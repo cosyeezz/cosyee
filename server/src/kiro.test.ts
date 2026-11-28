@@ -85,7 +85,7 @@ afterEach(() => {
     if (v === undefined) delete process.env[k];
     else process.env[k] = v;
   }
-  fs.rmSync(tmp, { recursive: true, force: true });
+  fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); // 后台写入可能还在收尾（CI 偶发 ENOTEMPTY）
 });
 
 function createFakeBin(name = 'kiro-rs-fake'): string {
