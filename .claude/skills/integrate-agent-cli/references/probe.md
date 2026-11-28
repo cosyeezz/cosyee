@@ -64,12 +64,26 @@ ACP 的最小握手是 `initialize` → `session/new` → `session/prompt`。用
 - `session/request_permission` 是否会出现、要怎么应答；
 - 系统提示词能不能通过 `_meta` 注入。
 
-## 5. 认证与凭据位置
+## 5. 账号隔离与登录（硬门槛：必须过，过不了就是阻塞项）
 
-- 配置目录，例如 `~/.codebuddy`、`~/.codex`、`~/.gemini`，里面放了哪些文件；凭据是文件还是系统钥匙串。
-- 能否通过环境变量把配置目录换成 `<cosyee>/<id>-accounts/<acct>/`，并且**强制把凭据存成文件**。
-- 登录方式：CLI 子命令（`login`、`auth`）、OAuth 回调端口、设备码、API Key 环境变量。
-- 额度或套餐查询接口（Codex 用 `account/rateLimits/read`，agy 用 language server 的 `GetUserStatus`）。
+**最先测这一项**。账号机制是这个后端能不能用的基础（契约见 [accounts.md](accounts.md)）。
+
+1. **找隔离入口**：
+   - 先看 `--help` 和官方文档里的「环境变量」页；
+   - 再在包代码里搜候选变量：`grep -rhoE "<CLI前缀>_[A-Z_]*(HOME|DIR|CONFIG|KEY|TOKEN|AUTH|CREDENTIAL|STORAGE)[A-Z_]*" "$(npm root -g)/<pkg>" | sort | uniq -c | sort -rn`；
+   - 同时搜 `keytar|keychain|safeStorage|wincred`，判断凭据会不会写进系统钥匙串。
+2. **验证隔离真的生效**：把候选变量指向一个临时空目录，跑一次协议握手或者 `-p`，然后 `ls` 这个目录，确认 CLI 的状态文件都写到了这里，而真正的 `~/.<cli>` 没有任何变化（可以对比修改时间）。
+3. **列出所有登录途径**，并决定 Cosyee 从哪条路在后台驱动登录：
+   - CLI 有没有 `login`、`auth` 子命令，是否支持设备码（`--device-auth`）、API Key（从 stdin 或环境变量读）；
+   - ACP 的 `initialize` 返回的 `authMethods` 有哪些，调用 `authenticate {methodId}` 后返回什么（url？本地回调端口？会不会自己弹浏览器？）；
+   - app-server 类 CLI 有没有 `account/login/*` 接口；
+   - 这些都没有的话，只剩用 PTY 驱动 TUI 里的 `/login`。这条路最脆弱，要在方案里标为风险。
+4. **在临时目录里真登录一次**。这一步需要用户配合，要先告诉用户需要做什么。登录完确认三件事：凭据文件叫什么名字、内容格式是什么（能不能解析出 email 或账号 id 来算身份哈希）、有没有写进钥匙串。然后验证：第二个临时目录的账号不受影响；删掉凭据文件后，CLI 变成未登录。
+5. **找零成本的登录态探测方式**（不调用模型）：凭据文件本身、`session/new` 返回的 auth 类错误、status 类 RPC 或命令。
+6. **额度和套餐接口**：
+   - 参考：Codex 用 `account/rateLimits/read`，agy 用 language server 的 `GetUserStatus`；
+   - 在新 CLI 里搜 `quota|credit|usage|plan|subscription|rateLimit` 相关的 RPC 或 HTTP；
+   - 找不到就写「无额度接口」。
 
 ## 6. 记录模板（填进 backends.md）
 
@@ -81,7 +95,10 @@ ACP 的最小握手是 `initialize` → `session/new` → `session/prompt`。用
 - 关键参数：跳过权限 / 只读 / 模型 / 强度 / 系统提示词 / 续聊 / 禁子代理
 - 帧与 Claude Code 的差异：
 - 用量口径：增量还是累计；input 是否含 cache；output 是否含 reasoning；窗口来源
-- 认证：方式、凭据位置、能否隔离
+- 隔离：变量或参数；实测是否生效；凭据存文件还是钥匙串
+- 登录：可用途径和 Cosyee 的驱动方式；凭据文件名和格式；身份字段
+- 登录态探测：
+- 额度：
 - 取消与退出：
 - 推荐模板 + 档位：
 - 已知坑：

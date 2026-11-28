@@ -15,9 +15,9 @@
 | `<id>Accounts.test.ts` | 凭据解析、去重哈希、登录/取消/超时/切换/移除、HTTP 路由 | 假进程 + 临时目录 |
 | `<id>Live.test.ts` / `<id>LiveSmoke.test.ts` | 真机冒烟 | 用环境变量控制开关 |
 
-此外还有通用测试，新后端也要在其中补用例：`delegateUsage.test.ts`、`subagentRoutes.test.ts`、`delegate.test.ts`、`delegateRecord.test.ts`、`ledger/collect/collect.test.ts`。web 侧要补 `cost.test.ts`、`Subagents.test.tsx`、`reducer.delegate.test.ts`，完整接入还要补 `<Id>Account*.test.tsx`。
+此外还有通用测试，新后端也要在其中补用例：`delegateUsage.test.ts`、`subagentRoutes.test.ts`、`delegate.test.ts`、`delegateRecord.test.ts`、`ledger/collect/collect.test.ts`。web 侧要补 `cost.test.ts`、`Subagents.test.tsx`、`reducer.delegate.test.ts`，还有 `<Id>Account*.test.tsx`。
 
-最小接入的底线是：事件翻译、用量适配、定位、一个假 CLI 子进程的 run/续聊/取消测试，再加上 live 冒烟。
+上面矩阵里的每一行都必须有。账号部分要测的场景清单见 [accounts.md](accounts.md) 第 9 节。
 
 Claude 类 stream-json 后端可以直接参考 `claudeBackend.test.ts` 和 `delegateClaudeBugs.test.ts`。后者就是用 `fake-claude.cjs` 测真实 spawn 的范例。
 

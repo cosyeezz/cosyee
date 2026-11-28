@@ -1,86 +1,131 @@
 ---
 name: integrate-agent-cli
-description: "把一个新的第三方 Agent CLI（如 CodeBuddy Code、Qwen Code、Gemini CLI、Kimi CLI、OpenCode 等）接入 Cosyee 作为子代理 / 委派后端（delegate backend）的标准流程，沉淀自 Claude、Antigravity(agy)、Codex 三次接入。Use when the user asks to 接入 / 支持 / 集成某个 CLI 作为子代理、委派后端、新的 agent 后端，或评估「能不能接入 xxx CLI」。"
+description: "把一个新的第三方 Agent CLI（如 CodeBuddy Code、Qwen Code、Gemini CLI、Kimi CLI、OpenCode 等）完整接入 Cosyee 作为子代理 / 委派后端（delegate backend），包括多账号登录、登录态与可用性、额度、委派运行、组件安装升级、用量账本和全套 UI。流程沉淀自 Claude、Antigravity(agy)、Codex 三次接入。Use when the user asks to 接入 / 支持 / 集成某个 CLI 作为子代理、委派后端、新的 agent 后端，或评估「能不能接入 xxx CLI」。"
 user-invocable: true
-argument-hint: "[CLI 名称或 npm 包名] [可选：最小接入 / 完整接入]"
+argument-hint: "[CLI 名称或 npm 包名]"
 ---
 
 # 接入第三方 Agent CLI 作为委派后端
 
-Cosyee 的委派（`delegate` / `delegate_send` MCP 工具）可以把任务交给不同的后端。目前有三个后端：
+目标：按本流程走一遍，**一次交付一个完备可用的后端**。所有新后端都按 Codex 的完整度接入，**不分档，不留「以后再加」**。
 
-| id | 协议 | 进程模型 | 主要文件 |
-|---|---|---|---|
-| `claude` | `claude -p --output-format stream-json`，stdin 传 prompt，续聊用 `--resume` | 每次 spawn 一个短进程 | `server/src/delegate/claudeBackend.ts` |
-| `agy` | ACP（`agy acp`，按行 JSON-RPC） | 常驻进程池 `AcpPool` | `server/src/delegate/acp.ts` |
-| `codex` | Codex app-server v2（`codex app-server --listen stdio://`） | 常驻进程池 `CodexPool` | `server/src/delegate/codexAppServer.ts` |
+其中，**多账号登录是基础**：
+- 后端的可用性完全由「Cosyee 里有没有已登录的账号」推导出来。
+- 不依赖、也不接管本机 CLI 的默认登录态。
+- CLI 如果做不到配置和凭据隔离，就是阻塞项。探测阶段要直接告诉用户，不要绕过去。
 
-新 CLI **一定要先选好最像的一个作为模板**，照着它抄结构，不要从零设计。整个接入按下面的阶段推进，**每个阶段完成后再进入下一个**，因为上层依赖下层的数据形状。
+## 现有后端（模板）
 
-## 参考资料（按需读）
+| id | 协议 | 进程模型 | 账号隔离 | 范例价值 |
+|---|---|---|---|---|
+| `codex` | app-server v2 JSON-RPC | 常驻池 `CodexPool` | `CODEX_HOME` + 凭据强制存文件 | **最完整**：账号、登录（OAuth/设备码/API Key）、额度、组件、账本，全部以它为准 |
+| `agy` | ACP | 常驻池 `AcpPool` | `--gemini-dir` + `--app-data-dir` | ACP 协议、只有总量的用量怎么分摊、额度从 language server 取 |
+| `claude` | `-p` stream-json | 每次短进程 | 和主会话共用凭据 | stream-json 事件翻译（`ClaudeStreamTranslator`）、`armResultGrace` |
 
-- [references/probe.md](references/probe.md)：阶段 0 的真机探测清单和记录模板
-- [references/touchpoints.md](references/touchpoints.md)：要改的文件清单（server / shared / web / client），分「必改」和「完整接入才改」
-- [references/pitfalls.md](references/pitfalls.md)：历史上踩过的坑，**写代码前必读**
-- [references/testing.md](references/testing.md)：测试矩阵、假 CLI 的写法、live 测试开关
-- [references/backends.md](references/backends.md)：每个已接入或已探测后端的档案。**接入完成后要把新后端补进去**
+## 参考资料（按阶段读，不要一次全读）
 
-## 阶段 0：真机探测（不写业务代码）
+| 阶段 | 读 |
+|---|---|
+| 0 探测 | [probe.md](references/probe.md)、[backends.md](references/backends.md)（看有没有现成的档案） |
+| 2 账号 | [accounts.md](references/accounts.md)：账号、登录、登录态、额度的完整契约 |
+| 1–7 实现 | [touchpoints.md](references/touchpoints.md)：改动点清单；[pitfalls.md](references/pitfalls.md)：**写代码前必读** |
+| 8 验证 | [testing.md](references/testing.md) |
 
-按 [probe.md](references/probe.md) 实测并填好档案，至少要回答下面这些问题：
+## 阶段 0：探测，并决定协议路线（大约 30 分钟，不写业务代码）
 
-1. 怎么安装：npm 包名和 bin 名；Windows 上是 `.cmd` 垫片还是原生 `.exe`；装在哪个目录；有没有自带的升级命令。
-2. 无头协议是哪一种：类 Claude 的 `stream-json`、ACP（`--acp` 或 `acp` 子命令）、JSON-RPC app-server，还是 HTTP/SSE。
-3. 关键参数：跳过权限、只读或沙箱、指定模型、思考强度、追加系统提示词、续聊（resume 或 session-id）、MCP 配置、禁用工具，以及**如何禁掉它自己的子代理**（防止套娃）。
-4. 认证：登录方式（OAuth、设备码、API Key）；凭据存在哪（配置目录、钥匙串）；**能不能用环境变量或参数把配置目录隔离出来做多账号**。
-5. 模型列表从哪来：静态写死、`--help` 里列出、RPC 返回，还是 `session/new` 返回。
-6. 用量口径：每次请求有没有 usage 事件；拿到的是增量还是累计；input 是否已经包含 cache；output 是否已经包含 reasoning；从哪拿上下文窗口；有没有额度或 credits 字段。
-7. 取消：怎么中断一轮（杀进程、`session/cancel`、`turn/interrupt`）；收到 `result` 之后进程会不会自己退出。
+按 [probe.md](references/probe.md) 在临时目录实测，填好档案。**下面 4 个门槛必须全部有答案**：
 
-**选模板的规则**：
-- 支持 `-p --output-format stream-json`，并且帧结构和 Claude Code 一致（`system/init` → `assistant`/`user` → `result`）：**以 `claudeBackend.ts` 为模板**。新建一个独立的 `<id>Backend.ts`，复用 `ClaudeStreamTranslator` 和 `ClaudeUsageAdapter`。**不要直接改 `ClaudeBackend`**，因为它和 Claude 账号、Kiro、`PRIMARY_MODELS` 绑得很深。
-- 支持标准 ACP：以 `acp.ts` 为模板。`AcpProc`/`AcpPool` 里写死了 agy 的启动参数、`_meta.antigravity.systemPrompt`、`plan model not specified` 重试和 `AgyUsageAdapter`。先把这些抽成配置项（启动命令、env、系统提示词注入方式、模型解析、用量适配器工厂），再给新后端用。传输层优先换成通用的 `jsonRpc.ts`（`JsonRpcConnection`）。
-- 自有 JSON-RPC 或 app-server 协议：以 Codex 为模板（`codexProtocol.ts` + `codexEvents.ts` + `codexAppServer.ts`）。
-- 两种协议都有时：**优先选改动面小的那个**。一般是 stream-json，代价是每次委派都冷启动；只有冷启动明显慢（超过约 5 秒）或者需要进程内多路复用时，才选常驻协议。
+1. **隔离**：能否用环境变量或参数，把配置目录和凭据整体指到 `<cosyee>/<id>-accounts/<acct>/`？凭据能否强制存成文件（不进系统钥匙串）？
+2. **无头登录**：Cosyee 能不能在后台驱动登录，并把登录链接、设备码交给前端？可能的途径按优先级排列：
+   - CLI 的 `login` 子命令；
+   - 协议层的认证接口（ACP 的 `authenticate`，app-server 的 `account/login/*`）；
+   - API Key 环境变量；
+   - 最后才考虑用 PTY 驱动 TUI 里的 `/login`。
+3. **登录态判定**：只看凭据文件，或者做一次轻量的协议调用（比如 ACP 的 `session/new` 会返回 `Authentication required` 类错误），能否判断出已登录、过期、未登录？要求不调用模型、不产生费用。
+4. **委派运行**：无头协议、跳过权限、只读、模型、思考强度、系统提示词、续聊、取消、禁用它自带的子代理。
 
-把探测结论和推荐的接入档位（见下）写给用户，**用户确认后才开工**（见记忆「先讨论再审批」）。
+**选协议路线**：
+- 有常驻协议（ACP 或 app-server），并且登录和账号接口也在这个协议里：走常驻路线（以 Codex/agy 为模板）。账号、额度、模型列表、委派共用一套连接，这是首选。
+- 只有 stream-json：以 `claudeBackend.ts` 为模板，新建独立的 `<id>Backend.ts`，复用 `ClaudeStreamTranslator` 和 `ClaudeUsageAdapter`。**不要改 `ClaudeBackend` 本身**。
+- 走 ACP 路线时，先把 `acp.ts` 里写死的 agy 细节抽成配置项，再复用 `AcpPool`：启动参数和环境变量、`_meta.antigravity.systemPrompt`、`plan model not specified` 重试、`AgyUsageAdapter`、模型解析。传输层用 `jsonRpc.ts`。
 
-## 接入档位
+### 开工前给用户的方案（模板）
 
-- **最小接入**：能在子代理路线里选到这个后端，能委派、续聊、停止，过程能在界面上显示，用量能进 `cosyee_usage`。账号直接用本机默认登录态，只提供一个 `default` 账号选项；不做组件管理和账本。
-- **完整接入**（对齐 Codex）：在最小接入之外，再加上 Cosyee 内多账号登录和隔离、额度显示、组件检查/安装/升级、订阅用量账本、客户端组件白名单。
+```
+后端 id / 显示名 / 图标来源
+协议路线 + 理由
+账号：隔离方式；登录方式（逐个列出，说明各自怎么驱动）；登录态判定；额度来源（没有就写「无额度接口」）
+委派：参数映射表（readOnly / effort / systemPrompt / resume / 禁子代理）
+用量：口径（增量还是累计、是否含 cache 和 reasoning、窗口来源、计费单位）
+组件：安装和升级渠道
+风险和阻塞项
+```
 
-## 阶段 1–7：实现顺序
+用户说「可以」之后再开工（见记忆「先讨论再审批」）。**开工以后就一口气做完，中途不再逐步确认**。
 
-1. **shared 类型**：在 `protocol.ts` 的 `DelegateBackendId`、`DELEGATE_BACKEND_IDS`、`SubagentAccountOption['group']`、`SubagentCost['source']` 里补上新 id。完整接入还要补 `ComponentId`/`COMPONENT_IDS`、`ledger.ts` 的 `LedgerBackend`、`pricing.ts` 的价格和 `modelKey` 别名，以及 `usage.ts` 的 `contextWindowOf`。
-2. **纯模块先行，并配单测**：
-   - `server/src/delegate/<id>.ts`：定位可执行文件，优先级为 `COSYEE_<ID>` > PATH > 默认安装目录。Windows 上能穿透 npm 垫片的，就直接找到原生 `.exe` 来 spawn。
-   - 事件翻译器：把 CLI 事件翻成 ACP `session/update`，包括 `agent_message_chunk`、`agent_thought_chunk`、`tool_call`、`tool_call_update`、`plan`。要写成**不做 IO 的纯状态机**。
-   - `server/src/delegate/usage/<id>Usage.ts`：实现 `UsageAdapter`，每次请求产出一个 `CachePoint`。**`id` 必须带 `<id>:` 前缀**，因为 `record.ts` 的 `inferSourceFromPoints` 会把 `msg_` 开头的 id 当成 claude。
-3. **账号隔离**（完整接入才做）：`accounts/<id>-env.ts`、`<id>-status.ts`、`<id>.ts`，再加上 `paths.ts` 的 `<id>AccountsRoot()` 和 `workspaces.ts` 的持久化与 sanitize。
-4. **Backend 本体**：实现 `DelegateBackend`（`backend.ts`），要求如下：
-   - `onSession` 必须在发 prompt **之前**调用。
-   - 失败时抛 `BackendError`，并带上 `sessionId`/`accountId`，这样重试才能续接。
-   - 监听 `signal`，响应取消。
-   - 收到 `result` 之后启动宽限计时器，到时间进程还没退就强杀（参考 `armResultGrace`）。
-   - 用 `readOnly` 和 `agentReadOnly` 映射 CLI 的只读或沙箱能力。
-   - 禁掉 CLI 自带的子代理工具，并注入「你是执行者」的角色说明（参考 `DELEGATE_ROLE_INSTRUCTIONS`）。
-5. **组件管理**（完整接入才做）：`delegate/<id>Cli.ts` 负责版本检查、安装和升级，用 **npm 的绝对路径**执行；`components/<id>.ts` 做适配，并注册到 `components/cli.ts` 的 `standaloneAdapters()` 和 `server.ts` 的 `ComponentUpdater`。升级后调用 `retireAll()`，淘汰旧进程。
-6. **装配**：在 [touchpoints.md](references/touchpoints.md) 的「必改·装配」里逐项补齐。凡是写成 `'claude' | 'agy' | 'codex'` 的三元表达式或白名单，能顺手改成查表或 `DELEGATE_BACKEND_IDS` 的就改掉，下次接入的人会轻松很多。
-7. **前端**：加品牌图标（`BrandIcon.tsx` + `brand/<id>.svg`），然后补 `Subagents.tsx` 的 `ACCOUNT_GROUPS`、`SubagentStatsDock.tsx` 的 `BACKEND_LABEL` 和 `resolveSubagentBilling`、`cost.ts` 里的 6 处、`api.ts` 的 `delegateModels` 参数类型。完整接入还有账号管理 UI、账本，以及 `client/` 组件白名单（`local.rs` 的 `COMPONENT_IDS` 和 `client/ui/index.html` 的组件行）。
+## 阶段 1–7：实现
 
-**最快的定位手段**：拿 `codex` 当参照物，执行 `git grep -nE "'codex'|\"codex\"|codex" -- server/src shared/src web/src client`。凡是 codex 出现、新后端也需要的地方，都要补一份。也可以 `git show --stat 57393d3`，查看 Codex 完整接入改过哪些文件。
+依赖顺序是 shared → 纯模块 → 账号 → 后端 → 组件和账本 → 装配 → 前端。每完成一层就跑一次 typecheck。
 
-## 阶段 8：验证（必须实际跑通）
+1. **shared 类型**：`protocol.ts`（后端 id、账号/登录/额度/CLI 状态类型、`ComponentId`、`ServerMsg`）、`ledger.ts`、`pricing.ts`、`usage.ts`。
+2. **纯模块，配单测**：
+   - 可执行文件定位：`delegate/<id>.ts`；
+   - 协议类型和解析；
+   - 事件翻译：翻成 ACP `session/update`，写成纯状态机；
+   - `usage/<id>Usage.ts`：`CachePoint.id` 带 `<id>:` 前缀；
+   - 凭据和额度解析：`accounts/<id>-status.ts`，只做纯解析。
+3. **账号**：严格按 [accounts.md](references/accounts.md) 实现 `accounts/<id>-env.ts`、`accounts/<id>.ts`、`paths.ts`、`workspaces.ts`、HTTP 路由和 WS 通知。
+4. **后端本体**：实现 `DelegateBackend`。要求如下：
+   - `available()`、`availability()`、`accountAvailability(id)` 都从账号状态推导；
+   - `onSession` 在发 prompt 之前调用；
+   - 失败时抛 `BackendError`，带上 `sessionId` 和 `accountId`；
+   - 响应 `signal` 取消；
+   - 收到 `result` 后有宽限期兜底，或者走协议层的中断；
+   - 映射只读能力；
+   - 禁掉 CLI 自带的子代理，并注入 `DELEGATE_ROLE_INSTRUCTIONS`；
+   - 常驻路线额外实现 `prewarm` 和 `hold`。
+5. **组件和账本**：
+   - 组件：`delegate/<id>Cli.ts`（npm 用绝对路径，升级后调用 `retireAll()`）、`components/<id>.ts`，并注册到 `standaloneAdapters()` 和 `ComponentUpdater`。
+   - 账本：`ledger/collect/<id>.ts`（额度快照），并在 `ledger/collect/delegate.ts` 里补上新后端。
+6. **装配**：逐项过 [touchpoints.md](references/touchpoints.md)。顺手把三元表达式和写死的白名单改成查表。
+7. **前端**：
+   - 品牌图标；
+   - 添加账号的入口（`AddTargetSeg`）和 `<Id>AccountDialog`；
+   - 账号菜单、管理卡片、额度展示；
+   - 子代理路线；
+   - 花费统计和账本；
+   - dev mock；
+   - `client/` 组件白名单。
 
-1. 在根目录跑 `npm run typecheck`（覆盖 shared、server、web、desktop）和 `npm test`，必须全部通过。如果改了 `client/src-tauri`，还要跑 `cargo test`（其中包括 `component_id_whitelist`）。
-2. 新增的单测：事件翻译、用量适配、可执行文件定位、假 CLI 子进程（见 [testing.md](references/testing.md)）。
-3. live 冒烟测试：用 `COSYEE_<ID>_LIVE=1` 开关，在临时目录里真跑一次委派、一次 `delegate_send` 续聊、一次停止，再跑一次只读模式，确认写不进文件。
-4. 在 Cosyee 界面里实际委派一次（可以借助 `cosyee:browser` skill）：子代理浮层能显示过程，停止后不再显示「后台运行」，花费和上下文图表有数据，品牌图标在深色和浅色主题下都正常。
-5. 把新后端的档案补进 [backends.md](references/backends.md)；接入中新踩到的坑，补进 [pitfalls.md](references/pitfalls.md)。
+   UI 要精致，深色和浅色主题都要验证（见记忆「UI 质量与动效」）。
+
+### 并行拆分（用 delegate，文件互不重叠）
+
+阶段 1 和 2 完成、类型定下来以后，可以分成 3 个委派并行做：
+
+| 委派 | 负责文件 | 交付物 |
+|---|---|---|
+| A 后端与组件 | `server/src/delegate/<id>*`、`usage/<id>Usage.ts`、`components/<id>.ts`、`ledger/collect/<id>.ts` 及对应测试 | 能 run、续聊、取消；可以升级 |
+| B 账号 | `server/src/accounts/<id>*`、`paths.ts`、`workspaces.ts` 账号段、`http.ts` 账号路由及测试 | 登录、登录态、额度、增删改 |
+| C 前端 | `web/src/**` 相关文件、`client/` 白名单 | 全套 UI 和测试 |
+
+装配（`server.ts`、`manager.ts`、`runner.ts`、`routes.ts`、`record.ts`）由主线程最后统一做，避免冲突。给每个委派的提示词里都要附上：探测档案、shared 类型、对应的 reference 文件路径、要模仿的 Codex 文件。
+
+## 阶段 8：验证（完成定义，每一项都要实际跑过）
+
+- [ ] 根目录 `npm run typecheck` 和 `npm test` 全部通过；如果改了 `client/src-tauri`，`cargo test` 也要通过。
+- [ ] 单测覆盖 [testing.md](references/testing.md) 里列出的全部矩阵。
+- [ ] `COSYEE_<ID>_LIVE=1` 冒烟测试，在临时账号目录里跑通：登录流程能拿到链接或设备码、取消登录；委派一次、续聊一次、停止一次；只读模式写不进文件。
+- [ ] 在 Cosyee 界面里实际走一遍（用 `cosyee:browser`）：
+  - 添加账号，完成登录，账号卡片显示身份和额度；
+  - 没有账号时，后端在路线里不可选，也不弹登录提示；
+  - 选这个后端发起委派：浮层能显示过程，停止后不再显示后台运行，花费和上下文有数据；
+  - 组件页能检查版本；
+  - 用量账本里有记录；
+  - 深色和浅色主题下，图标和对话框都正常。
+- [ ] 补充 [backends.md](references/backends.md) 的档案，状态改为「已接入」；新踩到的坑补进 [pitfalls.md](references/pitfalls.md)；如果改动点有变化，更新 [touchpoints.md](references/touchpoints.md)。
 
 ## 提交
 
-- 提交信息用中文，格式为 `feat: 接入 <名称> 作为子代理后端（<协议/进程模型>、<多账号/额度/组件管理等范围>）`。正文用 `- ` 列表逐条写模块改动和设计原因。
-- 修 bug 的提交写成 `fix: <现象>（<根因>）`。
-- 按记忆「直接交付可用结果」的要求，验证通过后直接提交并推送。
+- 提交信息用中文，格式为 `feat: 接入 <名称> 作为子代理后端（<协议/进程模型>、多账号、额度、组件管理）`。正文用 `- ` 列表逐条写模块改动和设计原因。
+- 验证通过后，直接提交并推送（见记忆「直接交付可用结果」）。

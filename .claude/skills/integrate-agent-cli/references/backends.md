@@ -29,21 +29,27 @@
 - 组件：`codexCli.ts` 用 npm 绝对路径升级，升级后调用 `retireAll()`。
 - 提交：`57393d3`（完整接入）、`d69e8c8`。
 
-### CodeBuddy Code（`codebuddy`，暂定 id）— 探测中
-- 包：`@tencent-ai/codebuddy-code`，bin 为 `codebuddy` 或 `cbc`。本机测试版本 2.184.0，npm 最新版 2.187.0（2026-11-28）。
-- 无头协议有三种：
-  1. 类 Claude 的 stream-json：`-p --output-format stream-json [--input-format stream-json] [--include-partial-messages]`，帧结构和 Claude Code 一致。
-  2. ACP：`--acp`（stdio）或 `--acp-transport streamable-http`。
-  3. HTTP：`--serve`，提供 REST 和基于 SSE 的 ACP。
-- 关键参数与 Claude Code 基本同名：`-y/--dangerously-skip-permissions`（注意 HIGH/CRITICAL 级别仍会询问）、`--permission-mode`（acceptEdits/bypassPermissions/default/plan/dontAsk/auto）、`--model`、`--effort`（minimal 到 max）、`--append-system-prompt`、`--resume`、`--session-id`、`--mcp-config`、`--strict-mcp-config`、`--tools`、`--disallowedTools`、`--max-turns`、`--setting-sources`、`--no-session-persistence`。还有 `--subagent-permission-mode`。
-- 模型：`--help` 里列出了 auto、hy3、deepseek、gpt、gemini、glm、kimi 等，没有找到 RPC 可以拉取模型列表。
-- 帧与 Claude Code 的差异：
+### CodeBuddy Code（`codebuddy`，暂定 id）— 探测中（2026-11-28）
+- 包：`@tencent-ai/codebuddy-code`，bin 为 `codebuddy`、`cbc`（还有 `codebuddy-code`）。本机测试版本 2.184.0，npm 最新 2.187.0。自带 `codebuddy update` 和 `install` 子命令。
+- **隔离：`CODEBUDDY_CONFIG_DIR` 已实测生效**。指向空目录后，CLI 会在里面建 `channels/`、`local_storage/`、`logs/`、`projects/`、`sessions/` 等。凭据会不会进钥匙串还没确认：包里引用了 keytar，另外有 `CODEBUDDY_CREDENTIALS_IN_MEMORY`。
+  - 需要从宿主环境剥离的变量（候选）：`CODEBUDDY_API_KEY`、`CODEBUDDY_AUTH_TOKEN`、`CODEBUDDY_HOME`、`CODEBUDDY_CONFIG_DIR`、`CODEBUDDY_AUTH_SNAPSHOT_PATH`。
+- **登录**：
+  - 没有 `login` 子命令，TUI 里用 `/login`。
+  - ACP `initialize` 返回的 `authMethods` 有：`iOA`、`external`（Google/Github）、`internal`（微信）、`selfhosted`（企业域名）。要走 ACP 的 `authenticate` 驱动登录，**返回什么还没测**（url？本地回调？自动弹浏览器？）。
+  - 另外支持 `CODEBUDDY_API_KEY` 环境变量。
+- **登录态探测**：ACP `session/new` 在未登录时返回 `{code:-32000, message:"Authentication required", data:{category:"auth"}}`，不调用模型。`-p` 模式下未登录时返回 assistant 文本 "Authentication required…"，同时 `result.subtype=error_during_execution`、`is_error:true`。
+- **无头协议**有三种：
+  1. 类 Claude 的 stream-json：`-p --output-format stream-json [--input-format stream-json] [--include-partial-messages]`；
+  2. ACP：`--acp`（stdio）或 `--acp-transport streamable-http`；`agentCapabilities` 里有 `loadSession`、`delegateToolsSupport`、`metaPromptSupport`；
+  3. `--serve`：HTTP REST 加基于 SSE 的 ACP。
+- **关键参数**和 Claude Code 基本同名：`-y`（注意 HIGH/CRITICAL 级别仍会询问）、`--permission-mode`（含 plan、dontAsk）、`--model`、`--effort`（minimal 到 max）、`--append-system-prompt`、`--resume`、`--session-id`、`--mcp-config`、`--strict-mcp-config`、`--tools`、`--disallowedTools`、`--max-turns`、`--setting-sources`、`--no-session-persistence`、`--subagent-permission-mode`。
+- **模型**：`--help` 里列出了 auto、hy3、deepseek、gpt、gemini、glm、kimi 等。ACP 的 `session/new` 是否返回可选模型，需要登录后再测。
+- **stream-json 和 Claude Code 的差异**：
   - 多了 `system/status` 和 `system/usage_update`；
-  - 每帧都带 `_meta`（`codebuddy.ai/conversationRequestId`、`turnUsage`）和 `_requestId`、`__timestamp`；
-  - `init` 带 `apiKeySource`；
-  - `result.modelUsage[model].contextWindow` 有值；
-  - 认证失败时不报协议错误，而是以 assistant 文本形式返回 "Authentication required…"，同时 `result.subtype = error_during_execution`、`is_error: true`。
-- 用量：`usage_update` 和 `result.usage` 不能相加；计费单位是 credits，不写进 `total_cost_usd`。
-- 子代理：工具列表里有 `Agent`、`Team*`、`A2A*`、`Workflow` 等，委派时需要通过 `--disallowedTools` 或 `--tools` 禁掉。
-- 配置目录：`~/.codebuddy`。能否通过环境变量隔离多账号，待查（文档有「环境变量」一页）。
-- 推荐模板：`claudeBackend.ts`（stream-json）。先做最小接入。
+  - 每帧带 `_meta`（`conversationRequestId`、`turnUsage`），还有 `_requestId`、`__timestamp`；
+  - `init` 里有 `apiKeySource`；
+  - `result.modelUsage[model].contextWindow` 有值。
+- **用量**：`usage_update` 和 `result.usage` 不能相加；计费单位是 credits，不写进 `total_cost_usd`。
+- **子代理**：工具列表里有 `Agent`、`Team*`、`A2A*`、`Workflow`、`*Colleague*` 等，委派时要禁掉。
+- **初步路线**：ACP 常驻。理由是登录（`authenticate`）、登录态（`session/new` 的 auth 错误）、续聊（`loadSession`）、委派可以共用一个协议，对应 agy 的路线，需要先把 `acp.ts` 里写死的 agy 细节抽成配置项。备选是 stream-json 跑委派、ACP 只管账号。
+- **待测**：`authenticate` 的交互方式、凭据文件的名字和是否进钥匙串、ACP 的模型列表和用量字段、额度或 credits 查询接口、`-y` 下高危命令的行为。
