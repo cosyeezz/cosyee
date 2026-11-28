@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   DEFAULT_SUBAGENTS,
+  DELEGATE_BACKEND_IDS,
   type DelegateBackendId,
   type DelegateNotification,
   type ModelAlias,
@@ -685,7 +686,7 @@ export class Manager {
 
   /** 计算指定后端账号的计费类型（账本用） */
   private resolveLedgerAccountKind(backend: LedgerBackend, accountId: string, claudeDir?: string | null): LedgerAccountKind {
-    if (backend === 'agy') return 'subscription';
+    if (backend === 'agy' || backend === 'codebuddy') return 'subscription';
     if (backend === 'codex') {
       try {
         return this.codexAccountKind?.(accountId) ?? 'subscription';
@@ -1325,7 +1326,7 @@ export class Manager {
     const config = this.subagents?.get() ?? DEFAULT_SUBAGENTS;
     const deps = {
       backendFor: (id: string) =>
-        id === 'claude' || id === 'agy' || id === 'codex' ? (this.delegateBackends?.[id] ?? null) : null,
+        (DELEGATE_BACKEND_IDS as readonly string[]).includes(id) ? (this.delegateBackends?.[id as DelegateBackendId] ?? null) : null,
     };
     const delegateDisabled = this.tools?.get().includes(DELEGATE_TOOL_NAME) ?? false;
     let effective: SubagentMode = config.mode;
@@ -1814,6 +1815,11 @@ export class Manager {
   /** 通知所有前端：Codex 账号列表 / 当前账号 / 登录状态 / 额度 / 组件变了 */
   notifyCodex(): void {
     this.broadcast({ t: 'codex.changed' });
+  }
+
+  /** 通知所有前端：CodeBuddy 账号列表 / 当前账号 / 登录状态 / 观测到的额度变了 */
+  notifyCodeBuddy(): void {
+    this.broadcast({ t: 'codebuddy.changed' });
   }
 
   /** 通知所有前端：子代理配置 / 代理类型开关 / 后端可用性变了 */

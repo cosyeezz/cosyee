@@ -4,7 +4,7 @@
 // 状态和接口调用都在 AccountMenu 里，这里只负责展示和回调；kiro.rs 引擎状态自己读。
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import type { AccountDedupeResult, AccountEntry, AccountList, AgyAccountEntry, AgyAccountList, CodexAccountEntry, CodexAccountList, ComponentStatus } from '@cosyee/shared';
+import type { AccountDedupeResult, AccountEntry, AccountList, AgyAccountEntry, AgyAccountList, CodeBuddyAccountEntry, CodeBuddyAccountList, CodexAccountEntry, CodexAccountList, ComponentStatus } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { BrandIcon } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
@@ -12,10 +12,10 @@ import { LedgerPanel, type LedgerTarget } from '../ledger/LedgerPanel';
 import { useMorph } from '../motion/morph';
 import { loginExpiry, subscriptionEstimate } from '../usage/format';
 import { ConfirmActionButton } from './ActionButtons';
-import { AccountQuota, AgyQuotaView, CodexQuotaView, codexWindows, KiroQuotaView, type KiroBalanceState, type QuotaState } from './AccountQuota';
+import { AccountQuota, AgyQuotaView, CodeBuddyQuotaView, CodexQuotaView, codexWindows, KiroQuotaView, type KiroBalanceState, type QuotaState } from './AccountQuota';
 import {
   agyRemoveBlock, agyTitle, apiHost, apiMapNote, claudeKind, claudeRemoveBlock, claudeUsable,
-  codexPlan, codexRemoveBlock, codexTitle, DuplicateNote, entryTitle, kiroIssue, msg, PlanChip, planChip, type ClaudeKind,
+  codebuddyRemoveBlock, codebuddyTitle, codexPlan, codexRemoveBlock, codexTitle, DuplicateNote, entryTitle, kiroIssue, msg, PlanChip, planChip, type ClaudeKind,
 } from './accountParts';
 import { useDismiss } from './useDismiss';
 import { useFocusTrap } from './useFocusTrap';
@@ -26,12 +26,13 @@ function dupCount(data: AccountList, kind: ClaudeKind): number {
   return kind === 'claude' ? data.duplicates ?? 0 : 0;
 }
 
-export type AddDialogKind = 'login' | 'api' | 'kiro' | 'agy' | 'codex';
+export type AddDialogKind = 'login' | 'api' | 'kiro' | 'agy' | 'codex' | 'codebuddy';
 
 export interface AccountManagerProps {
   data: AccountList | null;
   agyData: AgyAccountList | null;
   codexData?: CodexAccountList | null;
+  codebuddyData?: CodeBuddyAccountList | null;
   error: string | null;
   quotas: Record<string, QuotaState>;
   kiroBalances: Record<string, KiroBalanceState>;
@@ -41,6 +42,7 @@ export interface AccountManagerProps {
   switching: string | null;
   agySwitching: string | null;
   codexSwitching?: string | null;
+  codebuddySwitching?: string | null;
   /** 上面叠着添加 / 重新登录对话框：Esc、点外面、Tab 循环都让给它 */
   covered: boolean;
   /** 切换确认、错误提示等（放在标题下面） */
@@ -64,22 +66,29 @@ export interface AccountManagerProps {
   onRenameCodex?: (a: CodexAccountEntry, label: string) => Promise<boolean>;
   onRemoveCodex?: (a: CodexAccountEntry) => void;
   onDedupeCodex?: () => Promise<AccountDedupeResult>;
+  onSwitchCodeBuddy?: (a: CodeBuddyAccountEntry) => void;
+  onReloginCodeBuddy?: (a: CodeBuddyAccountEntry) => void;
+  onRenameCodeBuddy?: (a: CodeBuddyAccountEntry, label: string) => Promise<boolean>;
+  onRemoveCodeBuddy?: (a: CodeBuddyAccountEntry) => void;
+  onDedupeCodeBuddy?: () => Promise<AccountDedupeResult>;
 }
 
-const SECTIONS: { kind: ClaudeKind | 'agy' | 'codex'; title: string; tip: string; add: string; dialog: AddDialogKind; empty: string }[] = [
+const SECTIONS: { kind: ClaudeKind | 'agy' | 'codex' | 'codebuddy'; title: string; tip: string; add: string; dialog: AddDialogKind; empty: string }[] = [
   { kind: 'claude', title: 'Claude 订阅', tip: 'claude.ai 订阅账号', add: '用 claude.ai 登录', dialog: 'login', empty: '还没有 Claude 订阅账号' },
   { kind: 'api', title: 'API', tip: '用 API Key 按量计费，可配置模型映射', add: '添加 API Key', dialog: 'api', empty: '还没有 API 账号' },
   { kind: 'kiro', title: 'Kiro', tip: '经 kiro.rs 代理使用 Kiro 额度', add: '登录 Kiro', dialog: 'kiro', empty: '还没有 Kiro 账号' },
   { kind: 'agy', title: 'Antigravity', tip: '委派任务用的账号：新的委派使用选中的账号，已有的委派继续用原来的账号', add: '登录 Antigravity', dialog: 'agy', empty: '' },
   { kind: 'codex', title: 'Codex', tip: '委派任务用的 OpenAI Codex 账号：新的委派使用选中的账号，已有的委派继续用原来的账号', add: '登录 Codex', dialog: 'codex', empty: '' },
+  { kind: 'codebuddy', title: 'CodeBuddy', tip: '委派任务用的腾讯 CodeBuddy Code 账号：新的委派使用选中的账号，已有的委派继续用原来的账号', add: '添加 CodeBuddy', dialog: 'codebuddy', empty: '' },
 ];
 
-const REMOVE_NOTE: Record<ClaudeKind | 'agy' | 'codex', string> = {
+const REMOVE_NOTE: Record<ClaudeKind | 'agy' | 'codex' | 'codebuddy', string> = {
   claude: '只删除该账号的登录信息；skill、设置和会话历史是共享的，不受影响',
   api: '会删除该账号保存的 API Key；skill、设置和会话历史是共享的，不受影响',
   kiro: '会删除该账号保存的 Kiro 凭据；skill、设置和会话历史是共享的，不受影响',
   agy: '会删除该账号的登录信息和它的委派会话记录',
   codex: '会删除该账号的登录信息和它的委派会话记录',
+  codebuddy: '会删除该账号在 Cosyee 里的登录副本和它的数据目录；本机 CodeBuddy 自己的登录不受影响',
 };
 
 /** 卡片里改备注名：Enter 保存，Esc 取消（通过 useDismiss 分层，不关外层面板） */
@@ -264,7 +273,7 @@ function KiroEngineNote({ version }: { version: number }) {
 }
 
 export function AccountManager(p: AccountManagerProps) {
-  const { data, agyData, codexData = null, quotas, kiroBalances, now, switching, agySwitching, codexSwitching = null, covered } = p;
+  const { data, agyData, codexData = null, quotas, kiroBalances, now, switching, agySwitching, codexSwitching = null, codebuddyData = null, codebuddySwitching = null, covered } = p;
   const scrimRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const { requestClose } = useMorph(panelRef, { scrimRef, restoreFocus: true });
@@ -526,6 +535,82 @@ export function AccountManager(p: AccountManagerProps) {
     );
   };
 
+  const codebuddyCard = (a: CodeBuddyAccountEntry) => {
+    const title = codebuddyTitle(a);
+    const off = a.loggedIn === false;
+    const sub = [
+      a.running > 0 ? `${a.running} 个委派执行中` : null,
+      a.nickname && a.nickname !== title ? a.nickname : null,
+      a.source === 'importLocal' ? '复制本机登录' : null,
+      a.loggedIn === null ? '正在检测…' : null,
+    ].filter(Boolean).join(' · ');
+    const badge = off ? { text: '需要登录', danger: true } : a.active ? { text: '当前' } : null;
+    const quota = off ? null : <CodeBuddyQuotaView quota={a.quota} now={now} />;
+    const removeBlock = codebuddyRemoveBlock(a);
+    const key = `b:${a.id}`;
+    return (
+      <Card
+        key={a.id}
+        title={title}
+        plan={a.plan}
+        sub={sub}
+        active={a.active}
+        off={off}
+        badge={badge}
+        meta={null}
+        quota={quota}
+        editing={editing === key ? (
+          <RenameField
+            initial={a.label}
+            onCancel={() => setEditing(null)}
+            onSave={async (v) => {
+              const ok = await (p.onRenameCodeBuddy?.(a, v) ?? Promise.resolve(false));
+              if (ok) setEditing(null);
+              return ok;
+            }}
+          />
+        ) : null}
+      >
+        {off ? (
+          <button type="button" className="cz-acct-mgr__btn is-primary" onClick={() => p.onReloginCodeBuddy?.(a)}>重新登录</button>
+        ) : !a.active && a.loggedIn === true && (
+          <button type="button" className="cz-acct-mgr__btn" disabled={codebuddySwitching !== null} onClick={() => p.onSwitchCodeBuddy?.(a)}>
+            {codebuddySwitching === a.id ? '切换中…' : '切换'}
+          </button>
+        )}
+        <button type="button" className="cz-acct-mgr__btn" onClick={() => setEditing(key)}>改名</button>
+        <button
+          type="button"
+          className="cz-acct-mgr__btn cz-acct-mgr__btn--ico"
+          aria-label={`查看「${title}」用量统计`}
+          title="查看用量统计"
+          onClick={() => setLedgerTarget({
+            backend: 'codebuddy',
+            account: a.id,
+            accountName: title,
+            brand: 'codebuddy',
+            plan: a.plan,
+          })}
+        >
+          <Icon name="chart" size={11} />
+          用量
+        </button>
+        <ConfirmActionButton
+          icon="trash"
+          text="移除"
+          className="cz-acct-mgr__btn is-danger"
+          label={`移除账号「${title}」`}
+          confirmText={`移除账号「${title}」？`}
+          note={REMOVE_NOTE.codebuddy}
+          confirmLabel="移除"
+          disabled={removeBlock !== null}
+          disabledTitle={removeBlock ?? undefined}
+          onConfirm={() => p.onRemoveCodeBuddy?.(a)}
+        />
+      </Card>
+    );
+  };
+
   return (
     <>
       {createPortal(
@@ -578,6 +663,26 @@ export function AccountManager(p: AccountManagerProps) {
                 </div>
                 {codexData.installed && rows.length > 0 && <div className="cz-acct-mgr__cards">{rows.map(codexCard)}</div>}
                 {codexData.installed && p.onDedupeCodex && <DuplicateNote count={codexData.duplicates ?? 0} onClean={p.onDedupeCodex} />}
+              </section>
+            );
+          }
+          if (s.kind === 'codebuddy') {
+            if (codebuddyData === null) return null;
+            const rows = codebuddyData.list;
+            return (
+              <section key={s.kind} className="cz-acct-mgr__sec" aria-label={s.title}>
+                <div className="cz-acct-mgr__sec-head">
+                  <h3><BrandIcon kind={s.kind} size={15} />{s.title}</h3>
+                  {codebuddyData.installed && <span className="cz-acct-mgr__count">{rows.length}</span>}
+                  <span className="cz-acct-mgr__tip" title={s.tip}>{codebuddyData.installed ? s.tip : '没有安装 CodeBuddy Code'}</span>
+                  {codebuddyData.installed && (
+                    <button type="button" className="cz-acct-mgr__add" onClick={() => p.onAdd(s.dialog)}>
+                      <Icon name="plus" size={12} />{s.add}
+                    </button>
+                  )}
+                </div>
+                {codebuddyData.installed && rows.length > 0 && <div className="cz-acct-mgr__cards">{rows.map(codebuddyCard)}</div>}
+                {codebuddyData.installed && p.onDedupeCodeBuddy && <DuplicateNote count={codebuddyData.duplicates ?? 0} onClean={p.onDedupeCodeBuddy} />}
               </section>
             );
           }

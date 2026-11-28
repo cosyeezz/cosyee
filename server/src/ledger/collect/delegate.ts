@@ -1,5 +1,5 @@
 // 委派任务用量采集（jobs.ts 的 onUsage 挂钩）：
-// 支持 claude / codex / agy 三个委派后端；Kiro 账号走 claude 后端、accountKind='kiro'。
+// 支持 claude / codex / agy / codebuddy 四个委派后端；Kiro 账号走 claude 后端、accountKind='kiro'。
 // 所有函数内部 try/catch，绝不抛错、绝不阻塞。
 import type { CachePoint, LedgerAccountKind, LedgerBackend } from '@cosyee/shared';
 import { cachePointToRequest, emitLedgerRequest } from './common.js';
@@ -34,7 +34,7 @@ export function resolveDelegateRequestId(
 }
 
 export function isLedgerBackend(id: string): id is LedgerBackend {
-  return id === 'claude' || id === 'codex' || id === 'agy';
+  return id === 'claude' || id === 'codex' || id === 'agy' || id === 'codebuddy';
 }
 
 /** 将委派后端上报的单个 CachePoint 写入账本 */

@@ -1,0 +1,1579 @@
+// 通用 ACP（Agent Client Protocol）常驻进程池与后端骨架：
+// 按 可执行文件 + 账号 + cwd 分桶，每进程多并发 + 弹性扩容，绝不跨账号或跨 cwd 复用。
+// 各 CLI 差异通过 AcpFlavor 注入（启动参数/env、session/new 附加参数、会话配置钩子、权限应答、模型解析、用量适配器、认证/重试判定等）。
+import { type ChildProcess, spawn as nodeSpawn } from 'node:child_process';
+import path from 'node:path';
+import type { DelegateModelList, SubagentAvailability } from '@cosyee/shared';
+import { DEFAULT_ID } from '../accounts/index.js';
+import { killTree, killTreeSync, spawnSpec } from '../claude/bin.js';
+import { type Json, LineSplitter } from '../transcript.js';
+import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
+import { type UsageAdapter, safePush } from './usage/index.js';
+
+export interface AcpAccountRef {
+  id: string;
+  /** 账号数据目录；null 表示 CLI 自己的默认目录 */
+  dir: string | null;
+  label?: string;
+}
+
+export const DEFAULT_ACP_ACCOUNT: AcpAccountRef = { id: DEFAULT_ID, dir: null };
+
+export interface AcpAccountSource {
+  /** 当前账号；一个账号都没有返回 null */
+  activeAccount(): AcpAccountRef | null;
+  accountFor(id: string): AcpAccountRef | null;
+  /** 当前账号是否已登录（false = 未登录；true = 已登录；null = 未知） */
+  isLoggedIn?(): boolean | null;
+  /** 指定账号是否已登录（同上）；不传 = 未知 */
+  isAccountLoggedIn?(id: string): boolean | null;
+}
+
+/** 保留 JSON-RPC error 的 code 与 data，供认证错误等分类判定使用 */
+export class AcpRpcError extends Error {
+  constructor(
+    message: string,
+    readonly code?: number,
+    readonly data?: unknown,
+  ) {
+    super(message);
+    this.name = 'AcpRpcError';
+  }
+}
+
+export interface AcpUsageAdapter extends UsageAdapter {
+  /** 指定用量点对应的推理 token 数（已含在 output 中，账本展示用） */
+  reasoningOf?(id: string): number;
+}
+
+export interface AcpParsedModels {
+  /** 供界面展示的标准模型列表 */
+  list: DelegateModelList;
+  /** 本次会话当前的原始 modelId（供 session.model 使用） */
+  currentModelId?: string;
+  /** flavor 自定义的原始缓存数据（例如模型元数据 / effort 映射等） */
+  raw?: unknown;
+}
+
+export interface AcpCachedModels {
+  list: DelegateModelList;
+  currentModelId: string | null;
+  raw?: unknown;
+  at: number;
+}
+
+export interface AcpSessionRpc {
+  readonly sessionId: string;
+  readonly account: AcpAccountRef;
+  /** 当前会话记录的模型 id（来自 session/new / session/load 或上次更新），钩子可读写 */
+  model: string | undefined;
+  request(method: string, params: Json, timeoutMs?: number): Promise<Json>;
+  notify(method: string, params: Json): void;
+}
+
+export interface AcpSessionParamsContext {
+  cwd: string;
+  account: AcpAccountRef;
+  /** 仅新会话（且非 prewarm / models 临时会话）可能传入 */
+  systemPrompt?: string;
+  /** 仅实际 run 场景传入；prewarm / models 临时会话时为 undefined */
+  runOptions?: AcpRunOptions;
+}
+
+export interface AcpLoadSessionParamsContext {
+  sessionId: string;
+  cwd: string;
+  account: AcpAccountRef;
+  runOptions?: AcpRunOptions;
+}
+
+export interface AcpConfigureSessionContext {
+  session: AcpSessionRpc;
+  runOptions: AcpRunOptions;
+  /** 是否为新会话（!runOptions.sessionId） */
+  isNewSession: boolean;
+  /** 是否为本次 run 的首次配置（重试循环后续迭代为 false） */
+  isFirstAttempt: boolean;
+  /** 最近一次 session/new 或 session/load 的原始返回（若本次刚新建或刚加载） */
+  sessionResponse?: Json;
+  getCachedModels: () => AcpCachedModels | undefined;
+  ensureModels: () => Promise<AcpCachedModels | undefined>;
+}
+
+export interface AcpFlavor {
+  /** 稳定后端 id，存进配置与任务映射（如 'agy'、'codebuddy'） */
+  readonly id: string;
+  /** 界面显示名（如 'Antigravity'、'CodeBuddy'）；不给模型看 */
+  readonly label: string;
+  /** 默认可执行文件解析函数；不传则需通过 AcpBackendOptions.binPath / resolve 提供 */
+  resolveBin?: () => string | null;
+  /** 未安装 CLI 时 run / models 的报错文案 */
+  cliMissingMessage?: string;
+  /** 未安装 CLI 时 availability 的 reason */
+  cliUnavailableReason?: string;
+  /** 接了账号管理但一个账号都没有时的提示 */
+  noAccountMessage?: string;
+  /** availability / accountAvailability 的未登录 reason */
+  notLoggedInReason?: string;
+  /** accountAvailability 未接账号管理且非默认账号的 reason */
+  accountNotFoundReason?: string;
+  /** accountAvailability 账号已移除的 reason */
+  accountRemovedReason?: string;
+  /** 按账号构造传给可执行文件的启动参数 */
+  spawnArgs(account: AcpAccountRef): string[];
+  /** 按账号构造子进程环境变量；缺省继承 process.env */
+  spawnEnv?(account: AcpAccountRef): NodeJS.ProcessEnv;
+  /** 把可执行文件与参数转成实际 spawn 的命令（如 node 脚本要用 node 启动）；缺省 spawnSpec */
+  spawnCommand?(binPath: string, args: string[]): { command: string; args: string[]; verbatim: boolean };
+  /** initialize 请求参数；缺省用标准 ACP v1 客户端能力声明 */
+  initializeParams?: () => Json;
+  /** session/new 附加参数（合并到 { cwd, mcpServers: [] } 之上，如系统提示词注入、_meta） */
+  newSessionParams?(ctx: AcpSessionParamsContext): Json | undefined;
+  /** session/load 附加参数（合并到 { sessionId, cwd, mcpServers: [] } 之上） */
+  loadSessionParams?(ctx: AcpLoadSessionParamsContext): Json | undefined;
+  /** 会话建立后、发送 prompt 前的配置钩子（如设置模型、effort、权限模式 session/set_mode 等） */
+  configureSession?(ctx: AcpConfigureSessionContext): Promise<void>;
+  /** 可选：发送 session/prompt 前调整文本内容 */
+  preparePromptText?(text: string, ctx: { runOptions: AcpRunOptions; isNewSession: boolean; isCrashRetry: boolean }): string;
+  /** agent -> client 的 session/request_permission 应答策略；缺省自动放行 */
+  handlePermissionRequest?(params: Json, ctx: { sessionId?: string; account: AcpAccountRef }): Json | Promise<Json>;
+  /** 会话被 session/cancel 之后，下一次在同一会话上 prompt 前至少等多久（毫秒）。
+   *  CodeBuddy 取消后立刻再发 prompt 会直接返回 cancelled，需要等它把上一轮收尾；缺省 0 */
+  cancelSettleMs?: number;
+  /** prompt 正常返回后是否需要 close + load 重试一次（例如 agy 冷启动 plan model not specified） */
+  shouldReloadAndRetry?(result: Omit<BackendResult, 'sessionId'>, ctx: { totalToolCalls: number; reloaded: boolean }): boolean;
+  /** stderr 内容是否表明认证失败；缺省匹配 /Authentication required/i */
+  isAuthStderr?(stderrTail: string): boolean;
+  /** JSON-RPC 错误或异常是否属于认证失败；缺省检查 data.category === 'auth' 及常见文案 */
+  isAuthError?(err: unknown): boolean;
+  /** 账号未登录时的报错文案 */
+  notLoggedInMessage(account: AcpAccountRef): string;
+  /** 解析 session/new 或 session/load 返回的 models 字段；返回 null 表示冷启动列表为空 */
+  parseModels(models: Json | undefined, at: number): AcpParsedModels | null;
+  /** 创建逐次请求用量适配器；不提供则不上报 onUsage */
+  createUsageAdapter?(ctx: {
+    sessionId: string;
+    model: string | null;
+    account: AcpAccountRef;
+    cachedModels?: AcpCachedModels;
+  }): AcpUsageAdapter;
+}
+
+const isWin = process.platform === 'win32';
+const STDERR_TAIL_BYTES = 4 * 1024;
+/** 算作「有进度」的 update 类型，其它（usage_update 等）不算 */
+const PROGRESS_UPDATES = new Set(['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update', 'plan']);
+/** 进程意外退出后自动重试一次时，加在原 prompt 前的提示 */
+export const CRASH_RETRY_PREFIX =
+  '(Your previous run of this task was interrupted because your process exited unexpectedly. Before continuing, check what has already been done, such as files changed and commands run, and do not repeat completed steps.)\n\n';
+
+export function defaultPermissionResult(params: Json): Json {
+  const opts: Json[] = Array.isArray(params?.options) ? params.options : [];
+  const pick = opts.find((o) => o.kind === 'allow_once') ?? opts.find((o) => o.kind === 'allow_always') ?? opts[0];
+  const outcome = pick ? { outcome: 'selected', optionId: pick.optionId } : { outcome: 'cancelled' };
+  return { outcome };
+}
+
+export function defaultIsAuthStderr(stderrTail: string): boolean {
+  return /Authentication required/i.test(stderrTail);
+}
+
+export function defaultIsAuthError(err: unknown): boolean {
+  if (err instanceof AcpRpcError && err.data && typeof err.data === 'object') {
+    const cat = (err.data as Json).category;
+    if (typeof cat === 'string' && cat.toLowerCase() === 'auth') return true;
+  }
+  return /auth|log ?in|not logged/i.test(errMsg(err));
+}
+
+export interface AcpRunOptions extends BackendRunOptions {
+  /** 可执行文件路径（推荐） */
+  binPath?: string;
+  /** @deprecated 向后兼容旧字段，请使用 binPath */
+  agyPath?: string;
+  /** 本次调用使用的账号；不传 = 默认账号 */
+  account?: AcpAccountRef;
+}
+
+export interface AcpModelsOptions {
+  /** 可执行文件路径（推荐） */
+  binPath?: string;
+  /** @deprecated 向后兼容旧字段，请使用 binPath */
+  agyPath?: string;
+  cwd: string;
+  refresh?: boolean;
+  account?: AcpAccountRef;
+}
+
+export interface AcpPoolBaseOptions {
+  spawn?: typeof nodeSpawn;
+  kill?: (pid: number) => void;
+  now?: () => number;
+  /** 当前活跃的账号 id（用于 hold 语义：切账号后只保活新账号的桶，旧账号的桶按空闲时间正常回收） */
+  activeAccountId?: () => string;
+  /** 需要保活的账号 id（委派路线里用到的）；传了就代替 activeAccountId 判断 hold */
+  heldAccountIds?: () => readonly string[];
+  sessionIdleMs?: number;
+  processIdleMs?: number;
+  extraProcessIdleMs?: number;
+  sweepMs?: number;
+  firstUpdateMs?: number;
+  /** 运行中无工具调用时，多久无任何 session update 视为卡死，默认 10 分钟 */
+  idleUpdateMs?: number;
+  cancelGraceMs?: number;
+  requestTimeoutMs?: number;
+  /** 模型列表为空（冷启动竞态）时的重试间隔 */
+  modelsRetryMs?: number;
+  /** 单个进程最多同时跑几个 prompt，默认 8 */
+  maxPromptsPerProc?: number;
+  /** 单个工作区最多起几个进程，默认 3 */
+  maxProcsPerCwd?: number;
+  /** 委派进程完成 initialize 就绪时回调 */
+  onProcReady?: (accountId: string, pid: number) => void;
+  /** 一轮委派执行结束时回调 */
+  onRunFinished?: (accountId: string) => void;
+}
+
+export interface AcpPoolOptions extends AcpPoolBaseOptions {
+  flavor: AcpFlavor;
+}
+
+interface Session {
+  busy: boolean;
+  lastUsed: number;
+  model?: string;
+}
+
+interface Pending {
+  resolve: (v: Json) => void;
+  reject: (e: Error) => void;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
+interface Lease {
+  proc: AcpProc;
+  release: () => void;
+}
+
+interface Waiter {
+  sessionId?: string;
+  signal: AbortSignal;
+  resolve: (lease: Lease) => void;
+  reject: (e: Error) => void;
+  onAbort: () => void;
+}
+
+interface CwdPool {
+  readonly accountId: string;
+  readonly cwdKey: string;
+  procs: AcpProc[];
+  waiters: Waiter[];
+}
+
+interface Ctx {
+  flavor: AcpFlavor;
+  spawn: typeof nodeSpawn;
+  kill: (pid: number) => void;
+  killSync: (pid: number) => void;
+  now: () => number;
+  requestTimeoutMs: number;
+  /** 进程不再可用时通知池移除 */
+  onGone: (p: AcpProc) => void;
+  /** 进程 initialize 完成时回调 */
+  onReady?: (p: AcpProc) => void;
+}
+
+function errMsg(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+const cancelled = () => new Error('已取消');
+
+/** 可取消的延时：cancel 后 promise 永不 resolve */
+function delay(ms: number): { p: Promise<'timeout'>; cancel: () => void } {
+  let t: ReturnType<typeof setTimeout> | undefined;
+  const p = new Promise<'timeout'>((r) => {
+    t = setTimeout(() => r('timeout'), ms);
+  });
+  return { p, cancel: () => t && clearTimeout(t) };
+}
+
+function abortPromise(signal: AbortSignal): { p: Promise<'abort'>; off: () => void } {
+  let off = () => {};
+  const p = new Promise<'abort'>((r) => {
+    if (signal.aborted) return r('abort');
+    const f = () => r('abort');
+    signal.addEventListener('abort', f, { once: true });
+    off = () => signal.removeEventListener('abort', f);
+  });
+  return { p, off };
+}
+
+/** 一个常驻 ACP 进程 + 它上面的 JSON-RPC 连接 */
+class AcpProc {
+  readonly sessions = new Map<string, Session>();
+  /** 正在 prompt 的会话 -> update 回调；没有监听者的 update（比如 load 回放）直接丢弃 */
+  readonly listeners = new Map<string, (u: Json) => void>();
+  lastActivity: number;
+  /** 没有打开会话的起始时间（用于额外进程的 2 分钟空闲回收） */
+  emptySince: number | null;
+  /** 已预留的并发槽位数（含正在等 initialize 的调用） */
+  slots = 0;
+  initialized = false;
+  ready!: Promise<void>;
+  draining = false;
+  dead = false;
+  unexpectedExit = false;
+  private deathError: Error | null = null;
+  private exited = false;
+  private nextId = 1;
+  private readonly pending = new Map<number, Pending>();
+  private readonly splitter = new LineSplitter();
+  readonly notLoggedInMsg: string;
+  private stderrTail = '';
+  private readonly proc: ChildProcess;
+
+  constructor(
+    readonly key: string,
+    binPath: string,
+    cwd: string,
+    readonly account: AcpAccountRef,
+    readonly generation: number,
+    private readonly ctx: Ctx,
+  ) {
+    const { flavor } = ctx;
+    this.notLoggedInMsg = flavor.notLoggedInMessage(account);
+    this.lastActivity = ctx.now();
+    this.emptySince = this.lastActivity;
+    const spec = flavor.spawnCommand ? flavor.spawnCommand(binPath, flavor.spawnArgs(account)) : spawnSpec(binPath, flavor.spawnArgs(account));
+    try {
+      this.proc = ctx.spawn(spec.command, spec.args, {
+        cwd,
+        env: flavor.spawnEnv ? flavor.spawnEnv(account) : process.env,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+        windowsVerbatimArguments: spec.verbatim,
+      });
+    } catch (e) {
+      throw new Error(`无法启动委派进程: ${errMsg(e)}`);
+    }
+    const proc = this.proc;
+    const isAuthStderr = flavor.isAuthStderr ?? defaultIsAuthStderr;
+    proc.stdout?.on('data', (d: Buffer | string) => {
+      for (const l of this.splitter.push(d)) this.onLine(l);
+    });
+    proc.stderr?.on('data', (d: Buffer | string) => {
+      this.stderrTail = (this.stderrTail + d.toString()).slice(-STDERR_TAIL_BYTES);
+      if (!this.dead && isAuthStderr(this.stderrTail)) this.shutdown(new Error(this.notLoggedInMsg));
+    });
+    proc.stdin?.on('error', () => { /* 进程已退出的 EPIPE，由 close 处理 */ });
+    proc.on('error', (err) => {
+      this.exited = true;
+      this.shutdown(new Error(`无法启动委派进程: ${err.message}`), { unexpected: true });
+    });
+    proc.on('close', (code) => {
+      this.exited = true;
+      const tail = this.stderrTail.trim();
+      this.shutdown(new Error(`委派进程退出（退出码 ${code}）${tail ? `\n${tail}` : ''}`), { unexpected: true });
+    });
+    const initParams = flavor.initializeParams?.() ?? {
+      protocolVersion: 1,
+      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+      clientInfo: { name: 'cosyee', version: '1' },
+    };
+    this.ready = this.request('initialize', initParams).then(
+      () => {
+        this.initialized = true;
+        if (!this.dead) {
+          try {
+            this.ctx.onReady?.(this);
+          } catch { /* 回调出错不影响进程就绪 */ }
+        }
+      },
+      (e) => {
+        this.shutdown(e instanceof Error ? e : new Error(String(e)));
+        throw e;
+      },
+    );
+    this.ready.catch(() => {});
+  }
+
+  get pid(): number | undefined {
+    return this.proc.pid;
+  }
+
+  get busy(): boolean {
+    for (const s of this.sessions.values()) if (s.busy) return true;
+    return false;
+  }
+
+  setSession(id: string, s: Session): void {
+    this.sessions.set(id, s);
+    this.emptySince = null;
+  }
+
+  deleteSession(id: string): void {
+    this.sessions.delete(id);
+    if (this.sessions.size === 0) this.emptySince = this.ctx.now();
+  }
+
+  /** 发请求；timeoutMs 缺省用全局，0 表示不设超时（prompt） */
+  request(method: string, params: Json, timeoutMs = this.ctx.requestTimeoutMs): Promise<Json> {
+    if (this.dead) return Promise.reject(this.deathError ?? new Error('委派进程已退出'));
+    const id = this.nextId++;
+    return new Promise<Json>((resolve, reject) => {
+      const entry: Pending = { resolve, reject };
+      if (timeoutMs > 0) {
+        entry.timer = setTimeout(() => {
+          this.pending.delete(id);
+          reject(new Error(`${method} 超时（${Math.round(timeoutMs / 1000)}s）`));
+        }, timeoutMs);
+      }
+      this.pending.set(id, entry);
+      this.write({ jsonrpc: '2.0', id, method, params });
+    });
+  }
+
+  notify(method: string, params: Json): void {
+    this.write({ jsonrpc: '2.0', method, params });
+  }
+
+  private write(msg: Json): void {
+    this.lastActivity = this.ctx.now();
+    try {
+      this.proc.stdin?.write(JSON.stringify(msg) + '\n');
+    } catch { /* 由 close 处理 */ }
+  }
+
+  private onLine(line: string): void {
+    let m: Json;
+    try {
+      m = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (!m || typeof m !== 'object') return;
+    const hasId = m.id !== undefined && m.id !== null;
+    if (typeof m.method === 'string') {
+      if (hasId) this.onAgentRequest(m);
+      else if (m.method === 'session/update') this.onUpdate(m.params);
+      return;
+    }
+    if (!hasId) return;
+    const p = this.pending.get(m.id);
+    if (!p) return;
+    this.pending.delete(m.id);
+    if (p.timer) clearTimeout(p.timer);
+    if (m.error) {
+      const e = m.error;
+      if (typeof e === 'object' && e) {
+        const msg = String(e.message ?? JSON.stringify(e));
+        const code = typeof e.code === 'number' ? e.code : undefined;
+        p.reject(new AcpRpcError(msg, code, e.data));
+      } else {
+        p.reject(new AcpRpcError(String(e)));
+      }
+    } else {
+      p.resolve(m.result ?? {});
+    }
+  }
+
+  private onUpdate(params: Json | undefined): void {
+    const sid = params?.sessionId;
+    const update = params?.update;
+    if (typeof sid !== 'string' || !update || typeof update !== 'object') return;
+    this.listeners.get(sid)?.(update);
+  }
+
+  /** agent -> client 的请求：权限走 flavor 策略（默认自动放行），其它方法不支持 */
+  private onAgentRequest(m: Json): void {
+    if (m.method === 'session/request_permission') {
+      const handler = this.ctx.flavor.handlePermissionRequest ?? defaultPermissionResult;
+      const sessionId = typeof m.params?.sessionId === 'string' ? m.params.sessionId : undefined;
+      const reply = (result: Json) => {
+        if (!this.dead) this.write({ jsonrpc: '2.0', id: m.id, result });
+      };
+      const fail = (e: unknown) => {
+        if (!this.dead) this.write({ jsonrpc: '2.0', id: m.id, error: { code: -32603, message: errMsg(e) } });
+      };
+      try {
+        const r = handler(m.params ?? {}, { sessionId, account: this.account });
+        if (r && typeof (r as Promise<Json>).then === 'function') {
+          (r as Promise<Json>).then(reply, fail);
+        } else {
+          reply(r as Json);
+        }
+      } catch (e) {
+        fail(e);
+      }
+    } else {
+      this.write({ jsonrpc: '2.0', id: m.id, error: { code: -32601, message: `Method not found: ${m.method}` } });
+    }
+  }
+
+  /** 结束进程：所有 pending 以 err 失败，通知池移除 */
+  shutdown(err: Error, opts: { sync?: boolean; unexpected?: boolean } = {}): void {
+    if (this.dead) return;
+    this.dead = true;
+    this.unexpectedExit = !!opts.unexpected;
+    this.deathError = err;
+    this.ctx.onGone(this);
+    for (const [, p] of this.pending) {
+      if (p.timer) clearTimeout(p.timer);
+      p.reject(err);
+    }
+    this.pending.clear();
+    if (!this.exited && this.proc.pid) {
+      try {
+        (opts.sync ? this.ctx.killSync : this.ctx.kill)(this.proc.pid);
+      } catch { /* ignore */ }
+    }
+  }
+}
+
+type WatchdogReason = 'first' | 'idle';
+
+type PromptOutcome =
+  | { kind: 'done'; result: Omit<BackendResult, 'sessionId'> }
+  | { kind: 'stuck'; returned: boolean; reason: WatchdogReason; toolCalls: number }
+  | { kind: 'crashed'; error: Error; toolCalls: number };
+
+export class AcpPool {
+  readonly flavor: AcpFlavor;
+  private readonly buckets = new Map<string, CwdPool>();
+  /** 按 cwd（不含账号）统计的保活引用计数：切账号后新账号的桶也被保活，旧账号的桶按空闲时间正常回收 */
+  private readonly cwdHolds = new Map<string, number>();
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private readonly spawn: typeof nodeSpawn;
+  private readonly kill: (pid: number) => void;
+  private readonly now: () => number;
+  private readonly activeAccountId: () => string;
+  private readonly heldAccountIds?: () => readonly string[];
+  private readonly sessionIdleMs: number;
+  private readonly processIdleMs: number;
+  private readonly extraProcessIdleMs: number;
+  private readonly sweepMs: number;
+  private readonly firstUpdateMs: number;
+  private readonly idleUpdateMs: number;
+  private readonly cancelGraceMs: number;
+  private readonly requestTimeoutMs: number;
+  private readonly modelsRetryMs: number;
+  private readonly maxPromptsPerProc: number;
+  private readonly maxProcsPerCwd: number;
+  private readonly onProcReady?: (accountId: string, pid: number) => void;
+  private readonly onRunFinished?: (accountId: string) => void;
+  /** (binPath + accountId) → 最近一次会话报告的可用模型（账号级，与工作区无关） */
+  private readonly modelCache = new Map<string, AcpCachedModels>();
+  /** sessionId -> 最近一次发 session/cancel 的时间，用于 flavor.cancelSettleMs */
+  private readonly cancelledAt = new Map<string, number>();
+  /** 进程代际：CLI 升级后递增，旧代进程不再复用并在当前任务结束后自动回收 */
+  private generation = 0;
+
+  constructor(opts: AcpPoolOptions) {
+    this.flavor = opts.flavor;
+    this.spawn = opts.spawn ?? nodeSpawn;
+    this.kill = opts.kill ?? killTree;
+    this.now = opts.now ?? Date.now;
+    this.activeAccountId = opts.activeAccountId ?? (() => DEFAULT_ID);
+    this.heldAccountIds = opts.heldAccountIds;
+    this.sessionIdleMs = opts.sessionIdleMs ?? 5 * 60_000;
+    this.processIdleMs = opts.processIdleMs ?? 10 * 60_000;
+    this.extraProcessIdleMs = opts.extraProcessIdleMs ?? 2 * 60_000;
+    this.sweepMs = opts.sweepMs ?? 60_000;
+    this.firstUpdateMs = opts.firstUpdateMs ?? 90_000;
+    this.idleUpdateMs = opts.idleUpdateMs ?? 600_000;
+    this.cancelGraceMs = opts.cancelGraceMs ?? 10_000;
+    this.requestTimeoutMs = opts.requestTimeoutMs ?? 60_000;
+    this.modelsRetryMs = opts.modelsRetryMs ?? 1_000;
+    this.maxPromptsPerProc = opts.maxPromptsPerProc ?? 8;
+    this.maxProcsPerCwd = opts.maxProcsPerCwd ?? 3;
+    this.onProcReady = opts.onProcReady;
+    this.onRunFinished = opts.onRunFinished;
+  }
+
+  private requireBinPath(o: { binPath?: string; agyPath?: string }): string {
+    const p = o.binPath ?? o.agyPath;
+    if (!p) throw new Error(this.flavor.cliMissingMessage ?? `没有安装 ${this.flavor.label} CLI`);
+    return p;
+  }
+
+  private isAuthError(e: unknown): boolean {
+    return (this.flavor.isAuthError ?? defaultIsAuthError)(e);
+  }
+
+  private cwdKeyOf(binPath: string, cwd: string): string {
+    const abs = path.resolve(cwd);
+    return binPath + '\0' + (isWin ? abs.toLowerCase() : abs);
+  }
+
+  private keyOf(binPath: string, cwd: string, accountId: string): string {
+    const abs = path.resolve(cwd);
+    return binPath + '\0' + accountId + '\0' + (isWin ? abs.toLowerCase() : abs);
+  }
+
+  private modelKeyOf(binPath: string, accountId: string): string {
+    return binPath + '\0' + accountId;
+  }
+
+  private getBucket(key: string, accountId: string, cwdKey: string): CwdPool {
+    let b = this.buckets.get(key);
+    if (!b) {
+      b = { accountId, cwdKey, procs: [], waiters: [] };
+      this.buckets.set(key, b);
+    }
+    return b;
+  }
+
+  private maybeCleanBucket(key: string): void {
+    const b = this.buckets.get(key);
+    if (b && b.procs.length === 0 && b.waiters.length === 0) {
+      this.buckets.delete(key);
+    }
+    let anyProcs = false;
+    for (const bucket of this.buckets.values()) {
+      if (bucket.procs.length > 0) {
+        anyProcs = true;
+        break;
+      }
+    }
+    if (!anyProcs) this.stopTimer();
+  }
+
+  private spawnProc(key: string, bucket: CwdPool, binPath: string, cwd: string, account: AcpAccountRef): AcpProc {
+    const p = new AcpProc(key, binPath, cwd, account, this.generation, {
+      flavor: this.flavor,
+      spawn: this.spawn,
+      kill: this.kill,
+      killSync: this.kill === killTree ? killTreeSync : this.kill,
+      now: this.now,
+      requestTimeoutMs: this.requestTimeoutMs,
+      onGone: (gone) => {
+        const idx = bucket.procs.indexOf(gone);
+        if (idx >= 0) bucket.procs.splice(idx, 1);
+        this.drainWaiters(key, binPath, cwd, account);
+        this.maybeCleanBucket(key);
+      },
+      onReady: (readyProc) => {
+        if (readyProc.pid) this.onProcReady?.(account.id, readyProc.pid);
+      },
+    });
+    bucket.procs.push(p);
+    this.startTimer();
+    return p;
+  }
+
+  private makeLease(proc: AcpProc, key: string, binPath: string, cwd: string, account: AcpAccountRef): Lease {
+    let released = false;
+    return {
+      proc,
+      release: () => {
+        if (released) return;
+        released = true;
+        proc.slots = Math.max(0, proc.slots - 1);
+        if ((proc.draining || proc.generation !== this.generation) && proc.slots === 0 && !proc.dead) {
+          proc.shutdown(new Error('委派进程排空完成，已终止'));
+        } else {
+          this.drainWaiters(key, binPath, cwd, account);
+        }
+      },
+    };
+  }
+
+  /** 尝试同步占一个并发槽位；没有空位且已达进程上限返回 null */
+  private tryAcquire(key: string, bucket: CwdPool, binPath: string, cwd: string, account: AcpAccountRef, sessionId?: string): Lease | null {
+    const retired = (p: AcpProc) => p.draining || p.generation !== this.generation;
+    let owner: AcpProc | undefined;
+    if (sessionId) {
+      owner = bucket.procs.find((p) => !p.dead && p.sessions.has(sessionId));
+      if (owner) {
+        if (owner.sessions.get(sessionId)!.busy) {
+          throw new BackendError('该 conversation_id 正在执行中', sessionId, account.id);
+        }
+        if (!retired(owner) && owner.slots < this.maxPromptsPerProc) {
+          owner.slots++;
+          return this.makeLease(owner, key, binPath, cwd, account);
+        }
+      }
+    }
+
+    let best: AcpProc | null = null;
+    for (const p of bucket.procs) {
+      if (p.dead || retired(p) || p.slots >= this.maxPromptsPerProc) continue;
+      if (!best || p.slots < best.slots) best = p;
+    }
+    if (best) {
+      if (owner && owner !== best && sessionId) {
+        owner.deleteSession(sessionId);
+        owner.request('session/close', { sessionId }).catch(() => {});
+      }
+      best.slots++;
+      return this.makeLease(best, key, binPath, cwd, account);
+    }
+
+    const activeProcs = bucket.procs.filter((p) => !p.dead && !retired(p)).length;
+    if (activeProcs < this.maxProcsPerCwd) {
+      const p = this.spawnProc(key, bucket, binPath, cwd, account);
+      if (owner && sessionId) {
+        owner.deleteSession(sessionId);
+        owner.request('session/close', { sessionId }).catch(() => {});
+      }
+      p.slots++;
+      return this.makeLease(p, key, binPath, cwd, account);
+    }
+
+    return null;
+  }
+
+  private drainWaiters(key: string, binPath: string, cwd: string, account: AcpAccountRef): void {
+    const bucket = this.buckets.get(key);
+    if (!bucket) return;
+    while (bucket.waiters.length > 0) {
+      const w = bucket.waiters[0]!;
+      if (w.signal.aborted) {
+        bucket.waiters.shift();
+        continue;
+      }
+      let lease: Lease | null;
+      try {
+        lease = this.tryAcquire(key, bucket, binPath, cwd, account, w.sessionId);
+      } catch (e) {
+        bucket.waiters.shift();
+        w.signal.removeEventListener('abort', w.onAbort);
+        w.reject(e instanceof Error ? e : new Error(String(e)));
+        continue;
+      }
+      if (!lease) break;
+      bucket.waiters.shift();
+      w.signal.removeEventListener('abort', w.onAbort);
+      w.resolve(lease);
+    }
+  }
+
+  /** 占一个进程槽位（必要时扩容或 FIFO 排队），并等进程 initialize 完成 */
+  private async acquireSlot(binPath: string, cwd: string, account: AcpAccountRef, signal: AbortSignal, sessionId?: string): Promise<Lease> {
+    if (signal.aborted) throw cancelled();
+    const key = this.keyOf(binPath, cwd, account.id);
+    const bucket = this.getBucket(key, account.id, this.cwdKeyOf(binPath, cwd));
+    let lease = this.tryAcquire(key, bucket, binPath, cwd, account, sessionId);
+    if (!lease) {
+      lease = await new Promise<Lease>((resolve, reject) => {
+        const waiter: Waiter = {
+          sessionId,
+          signal,
+          resolve,
+          reject,
+          onAbort: () => {
+            const idx = bucket.waiters.indexOf(waiter);
+            if (idx >= 0) bucket.waiters.splice(idx, 1);
+            this.maybeCleanBucket(key);
+            reject(cancelled());
+          },
+        };
+        signal.addEventListener('abort', waiter.onAbort, { once: true });
+        bucket.waiters.push(waiter);
+      });
+    }
+    const ab = abortPromise(signal);
+    try {
+      const res = await Promise.race([
+        lease.proc.ready.then(() => 'ready' as const),
+        ab.p,
+      ]);
+      if (res === 'abort') {
+        lease.release();
+        throw cancelled();
+      }
+      return lease;
+    } catch (e) {
+      lease.release();
+      throw e;
+    } finally {
+      ab.off();
+    }
+  }
+
+  /** 仅用于 models() 读取：取现有进程或起一个，不占 prompt 槽位 */
+  private async getAnyProc(binPath: string, cwd: string, account: AcpAccountRef): Promise<AcpProc> {
+    const key = this.keyOf(binPath, cwd, account.id);
+    const bucket = this.getBucket(key, account.id, this.cwdKeyOf(binPath, cwd));
+    let p = bucket.procs.find((x) => !x.dead && !x.draining && x.generation === this.generation);
+    if (!p) p = this.spawnProc(key, bucket, binPath, cwd, account);
+    await p.ready;
+    return p;
+  }
+
+  /** 后台预热该工作区：还没有活进程就起一个，建并关一个临时会话触发后端冷启动，失败静默 */
+  prewarm(binPath: string, cwd: string, account: AcpAccountRef = DEFAULT_ACP_ACCOUNT): void {
+    const key = this.keyOf(binPath, cwd, account.id);
+    const bucket = this.getBucket(key, account.id, this.cwdKeyOf(binPath, cwd));
+    if (bucket.procs.some((p) => !p.dead && !p.draining && p.generation === this.generation)) return;
+    try {
+      const p = this.spawnProc(key, bucket, binPath, cwd, account);
+      void p.ready
+        .then(async () => {
+          if (p.dead || p.draining) return;
+          const { sid } = await this.newSession(p, binPath, cwd);
+          await p.request('session/close', { sessionId: sid });
+        })
+        .catch(() => {});
+    } catch { /* 静默 */ }
+  }
+
+  /** 持有期间不回收该工作区当前活跃账号的热进程；返回幂等释放函数 */
+  hold(binPath: string, cwd: string): () => void {
+    const cwdKey = this.cwdKeyOf(binPath, cwd);
+    this.cwdHolds.set(cwdKey, (this.cwdHolds.get(cwdKey) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const next = (this.cwdHolds.get(cwdKey) ?? 0) - 1;
+      if (next <= 0) this.cwdHolds.delete(cwdKey);
+      else this.cwdHolds.set(cwdKey, next);
+    };
+  }
+
+  private startTimer(): void {
+    if (this.timer) return;
+    this.timer = setInterval(() => this.sweep(), this.sweepMs);
+    this.timer.unref?.();
+  }
+
+  private stopTimer(): void {
+    if (!this.timer) return;
+    clearInterval(this.timer);
+    this.timer = null;
+  }
+
+  /** 读取可用模型；没有缓存（或要求刷新）时在 cwd 的进程上开一个临时会话读取 */
+  async models(o: AcpModelsOptions): Promise<DelegateModelList> {
+    const binPath = this.requireBinPath(o);
+    const account = o.account ?? DEFAULT_ACP_ACCOUNT;
+    const mKey = this.modelKeyOf(binPath, account.id);
+    const before = this.modelCache.get(mKey);
+    if (o.refresh || !before?.currentModelId) {
+      for (let i = 0; i < 3; i++) {
+        const proc = await this.getAnyProc(binPath, o.cwd, account);
+        const { sid, res } = await this.newSession(proc, binPath, o.cwd);
+        proc.request('session/close', { sessionId: sid }).catch(() => {});
+        const parsed = this.flavor.parseModels(res.models, this.now());
+        if (parsed && parsed.list.models.length > 0) break;
+        // 冷启动时模型配置可能还没拉到，等一下再要
+        await delay(this.modelsRetryMs).p;
+      }
+    }
+    const c = this.modelCache.get(mKey);
+    if (!c) throw new Error('没有返回模型列表，请稍后重试');
+    return c.list;
+  }
+
+  /** 记下会话报告的模型列表，返回该会话当前的模型。冷启动竞态时列表为空，不记；load 的当前模型是那个会话自己的，不算默认值 */
+  private noteModels(binPath: string, accountId: string, models: Json | undefined, isNew: boolean): string | undefined {
+    const now = this.now();
+    const parsed = this.flavor.parseModels(models, now);
+    if (parsed && parsed.list.models.length > 0) {
+      const mKey = this.modelKeyOf(binPath, accountId);
+      const prev = this.modelCache.get(mKey);
+      const current = isNew ? (parsed.list.current ?? null) : (prev?.list.current ?? null);
+      const currentModelId = isNew ? (parsed.currentModelId ?? null) : (prev?.currentModelId ?? null);
+      this.modelCache.set(mKey, {
+        list: { ...parsed.list, current, at: now },
+        currentModelId,
+        raw: parsed.raw,
+        at: now,
+      });
+    }
+    if (parsed?.currentModelId) return parsed.currentModelId;
+    return typeof models?.currentModelId === 'string' && models.currentModelId ? models.currentModelId : undefined;
+  }
+
+  /** 发 prompt 前调用 flavor 会话配置钩子（模型 / 强度 / 权限模式等） */
+  private async configureSession(
+    proc: AcpProc,
+    sid: string,
+    o: AcpRunOptions,
+    binPath: string,
+    isFirstAttempt: boolean,
+    sessionResponse?: Json,
+  ): Promise<void> {
+    const sess = proc.sessions.get(sid);
+    if (!sess) return;
+    if (!this.flavor.configureSession) {
+      if (sess.model) {
+        try {
+          o.onModel?.({ model: sess.model, effort: null });
+        } catch { /* 展示出错不影响执行 */ }
+      }
+      return;
+    }
+    const mKey = this.modelKeyOf(binPath, proc.account.id);
+    const sessionRpc: AcpSessionRpc = {
+      sessionId: sid,
+      account: proc.account,
+      get model() {
+        return sess.model;
+      },
+      set model(v: string | undefined) {
+        sess.model = v;
+      },
+      request: (method, params, timeoutMs) => proc.request(method, params, timeoutMs),
+      notify: (method, params) => proc.notify(method, params),
+    };
+    await this.flavor.configureSession({
+      session: sessionRpc,
+      runOptions: o,
+      isNewSession: !o.sessionId,
+      isFirstAttempt,
+      sessionResponse,
+      getCachedModels: () => this.modelCache.get(mKey),
+      ensureModels: async () => {
+        if (!this.modelCache.has(mKey)) {
+          await this.models({ binPath, cwd: o.cwd, account: proc.account }).catch(() => {});
+        }
+        return this.modelCache.get(mKey);
+      },
+    });
+  }
+
+  async run(o: AcpRunOptions): Promise<BackendResult> {
+    if (o.signal.aborted) throw cancelled();
+    const binPath = this.requireBinPath(o);
+    const account = o.account ?? DEFAULT_ACP_ACCOUNT;
+    const authMsg = this.flavor.notLoggedInMessage(account);
+    let lease = await this.acquireSlot(binPath, o.cwd, account, o.signal, o.sessionId);
+    let sid: string | undefined;
+    let reloaded = false;
+    let stuckCount = 0;
+    let crashed = false;
+    let totalToolCalls = 0;
+    let isFirstAttempt = true;
+    let promptText = this.flavor.preparePromptText
+      ? this.flavor.preparePromptText(o.prompt, { runOptions: o, isNewSession: !o.sessionId, isCrashRetry: false })
+      : o.prompt;
+    try {
+      if (o.signal.aborted) throw cancelled();
+      const opened = await this.openSession(lease.proc, binPath, o);
+      sid = opened.sid;
+      let lastSessionRes = opened.res;
+      try {
+        o.onSession?.(sid, account.id);
+      } catch { /* 回调出错不影响执行 */ }
+      for (;;) {
+        if (o.signal.aborted) throw cancelled();
+        await this.configureSession(lease.proc, sid, o, binPath, isFirstAttempt, lastSessionRes);
+        isFirstAttempt = false;
+        if (o.signal.aborted) throw cancelled();
+        await this.waitCancelSettle(sid, o.signal);
+        const out = await this.promptOnce(lease.proc, sid, binPath, o, promptText);
+        if (out.kind === 'done') {
+          lease.proc.lastActivity = this.now();
+          if (this.flavor.shouldReloadAndRetry?.(out.result, { totalToolCalls, reloaded })) {
+            reloaded = true;
+            await lease.proc.request('session/close', { sessionId: sid }).catch(() => {});
+            lease.proc.deleteSession(sid);
+            if (o.signal.aborted) throw cancelled();
+            lastSessionRes = await this.loadSession(lease.proc, sid, binPath, o);
+            continue;
+          }
+          return { ...out.result, toolCalls: totalToolCalls + out.result.toolCalls, sessionId: sid, accountId: account.id };
+        }
+        if (out.kind === 'crashed') {
+          totalToolCalls += out.toolCalls;
+          if (crashed) {
+            throw new BackendError(`委派进程意外退出: ${errMsg(out.error)}`, sid, account.id);
+          }
+          crashed = true;
+          lease.release();
+          if (o.signal.aborted) throw cancelled();
+          lease = await this.acquireSlot(binPath, o.cwd, account, o.signal, sid);
+          if (o.signal.aborted) throw cancelled();
+          lastSessionRes = await this.loadSession(lease.proc, sid, binPath, o);
+          const crashBase = CRASH_RETRY_PREFIX + o.prompt;
+          promptText = this.flavor.preparePromptText
+            ? this.flavor.preparePromptText(crashBase, { runOptions: o, isNewSession: !o.sessionId, isCrashRetry: true })
+            : crashBase;
+          continue;
+        }
+        // 卡死：已经 cancel 过；没返回就将进程标为排空，不杀其它在跑的会话
+        totalToolCalls += out.toolCalls;
+        if (!out.returned) {
+          lease.proc.draining = true;
+          lease.proc.deleteSession(sid);
+        }
+        if (stuckCount >= 1) {
+          const desc =
+            out.reason === 'first'
+              ? `${Math.round(this.firstUpdateMs / 1000)}s 内`
+              : this.idleUpdateMs >= 60_000
+                ? `${Math.round(this.idleUpdateMs / 60_000)} 分钟内`
+                : `${Math.max(1, Math.round(this.idleUpdateMs / 1000))}s 内`;
+          throw new BackendError(
+            `委派任务无响应（${desc}没有任何输出），可以用 conversation_id 重试`,
+            sid,
+            account.id,
+          );
+        }
+        stuckCount++;
+        if (!out.returned) {
+          // 换进程，load 回原会话再试
+          lease.release();
+          lease = await this.acquireSlot(binPath, o.cwd, account, o.signal, sid);
+          if (o.signal.aborted) throw cancelled();
+          lastSessionRes = await this.loadSession(lease.proc, sid, binPath, o);
+        }
+      }
+    } catch (e) {
+      if (e instanceof BackendError || (e instanceof Error && (e.message === '已取消' || e.message === authMsg))) throw e;
+      if (this.isAuthError(e)) throw new Error(authMsg);
+      if (sid) throw new BackendError(errMsg(e), sid, account.id);
+      throw e instanceof Error ? e : new Error(String(e));
+    } finally {
+      if (sid) {
+        const s = lease.proc.sessions.get(sid);
+        if (s) {
+          s.busy = false;
+          s.lastUsed = this.now();
+        }
+      }
+      lease.proc.lastActivity = this.now();
+      lease.release();
+      if (sid) {
+        try {
+          this.onRunFinished?.(account.id);
+        } catch { /* 回调出错不影响委派结果 */ }
+      }
+    }
+  }
+
+  /** 选定/创建会话，返回 sessionId 与原始响应；返回时该会话已标记 busy */
+  private async openSession(proc: AcpProc, binPath: string, o: AcpRunOptions): Promise<{ sid: string; res?: Json }> {
+    const id = o.sessionId;
+    if (!id) {
+      const { sid, res, model } = await this.newSession(proc, binPath, o.cwd, o.systemPrompt, o);
+      proc.setSession(sid, { busy: true, lastUsed: this.now(), ...(model ? { model } : {}) });
+      return { sid, res };
+    }
+    const s = proc.sessions.get(id);
+    if (s) {
+      if (s.busy) throw new BackendError('该 conversation_id 正在执行中', id, proc.account.id);
+      s.busy = true;
+      return { sid: id };
+    }
+    const res = await this.loadSession(proc, id, binPath, o);
+    return { sid: id, res };
+  }
+
+  private async newSession(
+    proc: AcpProc,
+    binPath: string,
+    cwd: string,
+    systemPrompt?: string,
+    runOptions?: AcpRunOptions,
+  ): Promise<{ sid: string; res: Json; model: string | undefined }> {
+    let res: Json;
+    try {
+      const extra = this.flavor.newSessionParams?.({ cwd, account: proc.account, systemPrompt, runOptions });
+      const params: Json = {
+        cwd,
+        mcpServers: [],
+        ...(extra ?? {}),
+      };
+      res = await proc.request('session/new', params);
+    } catch (e) {
+      if (this.isAuthError(e)) throw new Error(proc.notLoggedInMsg);
+      throw e;
+    }
+    const sid = res.sessionId;
+    if (typeof sid !== 'string' || !sid) throw new Error('session/new 没有返回 sessionId');
+    return { sid, res, model: this.noteModels(binPath, proc.account.id, res.models, true) };
+  }
+
+  private async loadSession(proc: AcpProc, id: string, binPath: string, o: AcpRunOptions): Promise<Json> {
+    // 先占位（busy），避免同 id 并发时重复 load
+    const sess: Session = { busy: true, lastUsed: this.now() };
+    proc.setSession(id, sess);
+    try {
+      const extra = this.flavor.loadSessionParams?.({ sessionId: id, cwd: o.cwd, account: proc.account, runOptions: o });
+      const params: Json = {
+        sessionId: id,
+        cwd: o.cwd,
+        mcpServers: [],
+        ...(extra ?? {}),
+      };
+      const res = await proc.request('session/load', params);
+      const model = this.noteModels(binPath, proc.account.id, res.models, false);
+      if (model) sess.model = model;
+      return res;
+    } catch (e) {
+      proc.deleteSession(id);
+      if (this.isAuthError(e)) throw new Error(proc.notLoggedInMsg);
+      const msg = errMsg(e);
+      // 会话根本不存在时不附 id，免得上层拿它重试
+      throw new BackendError(`无法恢复会话 ${id}: ${msg}`, /not found/i.test(msg) ? undefined : id, proc.account.id);
+    }
+  }
+
+  /** 发一次 prompt 并等结果；卡死时 cancel 后报告是否返回 */
+  /** 同一会话刚被取消过时，等够 flavor.cancelSettleMs 再发下一次 prompt（可被 abort 打断） */
+  private async waitCancelSettle(sid: string, signal: AbortSignal): Promise<void> {
+    const settle = this.flavor.cancelSettleMs ?? 0;
+    const at = this.cancelledAt.get(sid);
+    if (!settle || at === undefined) return;
+    this.cancelledAt.delete(sid);
+    const left = at + settle - this.now();
+    if (left <= 0) return;
+    const d = delay(left);
+    const ab = abortPromise(signal);
+    try {
+      if ((await Promise.race([d.p, ab.p])) === 'abort') throw cancelled();
+    } finally {
+      d.cancel();
+      ab.off();
+    }
+  }
+
+  private async promptOnce(proc: AcpProc, sid: string, binPath: string, o: AcpRunOptions, promptText: string): Promise<PromptOutcome> {
+    let allText = '';
+    let afterToolText = '';
+    const tools = new Set<string>();
+    const activeTools = new Set<string>();
+    const mKey = this.modelKeyOf(binPath, proc.account.id);
+    const usageAdapter =
+      o.onUsage && this.flavor.createUsageAdapter
+        ? this.flavor.createUsageAdapter({
+            sessionId: sid,
+            model: proc.sessions.get(sid)?.model ?? null,
+            account: proc.account,
+            cachedModels: this.modelCache.get(mKey),
+          })
+        : null;
+    let gotFirst = false;
+    let wdTimer: ReturnType<typeof setTimeout> | undefined;
+    let fireWd!: (reason: WatchdogReason) => void;
+    const wdPromise = new Promise<{ t: 'stuck'; reason: WatchdogReason }>((r) => {
+      fireWd = (reason) => r({ t: 'stuck', reason });
+    });
+    const clearWd = () => {
+      if (wdTimer !== undefined) {
+        clearTimeout(wdTimer);
+        wdTimer = undefined;
+      }
+    };
+    const armWd = (ms: number, reason: WatchdogReason) => {
+      clearWd();
+      wdTimer = setTimeout(() => {
+        wdTimer = undefined;
+        fireWd(reason);
+      }, ms);
+    };
+    armWd(this.firstUpdateMs, 'first');
+    const ab = abortPromise(o.signal);
+    proc.listeners.set(sid, (u) => {
+      const t = u.sessionUpdate;
+      if (!gotFirst && PROGRESS_UPDATES.has(t)) gotFirst = true;
+      if (t === 'tool_call' || t === 'tool_call_update') {
+        afterToolText = '';
+        if (u.toolCallId != null) {
+          const tid = String(u.toolCallId);
+          if (u.status === 'completed' || u.status === 'failed') {
+            tools.add(tid);
+            activeTools.delete(tid);
+          } else {
+            activeTools.add(tid);
+          }
+        }
+      }
+      if (gotFirst) {
+        if (activeTools.size > 0) clearWd();
+        else armWd(this.idleUpdateMs, 'idle');
+      }
+      if (t === 'agent_message_chunk' && u.content?.type === 'text' && typeof u.content.text === 'string') {
+        allText += u.content.text;
+        afterToolText += u.content.text;
+      }
+      try {
+        o.onUpdate?.(u);
+      } catch { /* 展示出错不影响执行 */ }
+      if (usageAdapter && (t === 'usage_update' || t === 'tool_call')) {
+        for (const pt of safePush(usageAdapter, u)) {
+          try {
+            const reasoning = usageAdapter.reasoningOf?.(pt.id);
+            if (reasoning && reasoning > 0) o.onUsage?.(pt, usageAdapter.window(), { reasoning });
+            else o.onUsage?.(pt, usageAdapter.window());
+          } catch { /* 展示出错不影响执行 */ }
+        }
+      }
+    });
+    const done = proc
+      .request('session/prompt', { sessionId: sid, prompt: [{ type: 'text', text: promptText }] }, 0)
+      .then((v) => ({ t: 'done' as const, v }), (e) => ({ t: 'err' as const, e: e as Error }));
+    try {
+      const first = await Promise.race([done, ab.p, wdPromise]);
+      if (typeof first === 'object' && first.t !== 'stuck') {
+        if (first.t === 'err') {
+          if (this.isAuthError(first.e)) throw new Error(proc.notLoggedInMsg);
+          if (proc.unexpectedExit && !o.signal.aborted && first.e.message !== proc.notLoggedInMsg) {
+            return { kind: 'crashed', error: first.e, toolCalls: tools.size };
+          }
+          throw first.e;
+        }
+        const usage = first.v.usage;
+        if (usageAdapter && usage && typeof usage === 'object') {
+          for (const pt of safePush(usageAdapter, { type: 'prompt_response', usage })) {
+            try {
+              const extra = usageAdapter.reasoningOf ? { reasoning: usageAdapter.reasoningOf(pt.id) } : undefined;
+              o.onUsage?.(pt, usageAdapter.window(), extra);
+            } catch { /* 展示出错不影响执行 */ }
+          }
+        }
+        return {
+          kind: 'done',
+          result: {
+            stopReason: String(first.v.stopReason ?? 'end_turn'),
+            response: afterToolText.trim() ? afterToolText : allText,
+            toolCalls: tools.size,
+            ...(usage && typeof usage === 'object' ? { usage } : {}),
+          },
+        };
+      }
+      // 取消或卡死：都先发 cancel，再等 prompt 返回
+      proc.notify('session/cancel', { sessionId: sid });
+      if (this.flavor.cancelSettleMs) {
+        const t = this.now();
+        for (const [k, v] of this.cancelledAt) if (t - v > this.flavor.cancelSettleMs) this.cancelledAt.delete(k);
+        this.cancelledAt.set(sid, t);
+      }
+      const grace = delay(this.cancelGraceMs);
+      try {
+        if (first === 'abort') {
+          const r = await Promise.race([done, grace.p]);
+          if (r === 'timeout') {
+            proc.draining = true;
+            proc.deleteSession(sid);
+          }
+          throw cancelled();
+        }
+        const second = await Promise.race([done, grace.p, ab.p]);
+        if (second === 'abort') {
+          proc.draining = true;
+          proc.deleteSession(sid);
+          throw cancelled();
+        }
+        if (second === 'timeout') return { kind: 'stuck', returned: false, reason: first.reason, toolCalls: tools.size };
+        if (second.t === 'err') {
+          if (this.isAuthError(second.e)) throw new Error(proc.notLoggedInMsg);
+          if (proc.unexpectedExit && !o.signal.aborted && second.e.message !== proc.notLoggedInMsg) {
+            return { kind: 'crashed', error: second.e, toolCalls: tools.size };
+          }
+          throw second.e;
+        }
+        return { kind: 'stuck', returned: true, reason: first.reason, toolCalls: tools.size };
+      } finally {
+        grace.cancel();
+      }
+    } finally {
+      clearWd();
+      ab.off();
+      proc.listeners.delete(sid);
+    }
+  }
+
+  /** 立即执行一次回收 */
+  sweep(): void {
+    const now = this.now();
+    const heldIds = this.heldAccountIds ? this.heldAccountIds() : [this.activeAccountId()];
+    for (const [key, bucket] of [...this.buckets]) {
+      const held = heldIds.includes(bucket.accountId) && (this.cwdHolds.get(bucket.cwdKey) ?? 0) > 0;
+      const primary = bucket.procs.find((p) => !p.dead && !p.draining);
+      for (const proc of [...bucket.procs]) {
+        if (proc.dead) continue;
+        if (proc.draining) {
+          if (proc.slots === 0) proc.shutdown(new Error('委派进程排空完成，已终止'));
+          continue;
+        }
+        if (!proc.initialized) continue;
+        // 先取空闲时间：下面发 session/close 会刷新 lastActivity
+        const idle = now - proc.lastActivity;
+        for (const [id, s] of [...proc.sessions]) {
+          if (!s.busy && now - s.lastUsed > this.sessionIdleMs) {
+            proc.deleteSession(id);
+            proc.request('session/close', { sessionId: id }).catch(() => {});
+          }
+        }
+        if (held || proc.busy || proc.slots > 0) continue;
+        if (proc === primary) {
+          if (idle > this.processIdleMs) proc.shutdown(new Error('空闲回收'));
+        } else if (proc.sessions.size === 0 && proc.emptySince !== null && now - proc.emptySince > this.extraProcessIdleMs) {
+          proc.shutdown(new Error('空闲回收'));
+        }
+      }
+      this.maybeCleanBucket(key);
+    }
+  }
+
+  private clearModelCache(accountId: string): void {
+    const suffix = '\0' + accountId;
+    for (const k of [...this.modelCache.keys()]) {
+      if (k.endsWith(suffix)) this.modelCache.delete(k);
+    }
+  }
+
+  /** 某账号当前存活且已完成初始化的常驻进程 pid 列表 */
+  livePids(accountId: string): number[] {
+    const pids: number[] = [];
+    for (const bucket of this.buckets.values()) {
+      if (bucket.accountId !== accountId) continue;
+      for (const p of bucket.procs) {
+        if (!p.dead && p.initialized && p.pid) pids.push(p.pid);
+      }
+    }
+    return pids;
+  }
+
+  /** 正在执行的委派任务数（含排队中）；传 accountId 时只统计该账号，不传统计全部 */
+  runningCount(accountId?: string): number {
+    let n = 0;
+    for (const bucket of this.buckets.values()) {
+      if (accountId !== undefined && bucket.accountId !== accountId) continue;
+      n += bucket.waiters.length;
+      for (const p of bucket.procs) {
+        if (!p.dead) n += p.slots;
+      }
+    }
+    return n;
+  }
+
+  /** CLI 更新完成后：递增代际、清空模型缓存、立即回收空闲进程，执行中进程标为排空（不再复用，结束后自动退出） */
+  retireAll(): void {
+    this.generation++;
+    this.modelCache.clear();
+    const err = new Error('CLI 已更新，回收旧版委派进程');
+    for (const bucket of [...this.buckets.values()]) {
+      for (const p of [...bucket.procs]) {
+        if (p.dead) continue;
+        if (p.busy || p.slots > 0) p.draining = true;
+        else p.shutdown(err);
+      }
+    }
+  }
+
+  /** 回收全部常驻进程；force=false 且仍有执行中任务时不动并返回 { stopped: false, running } */
+  stopAll(force = false): { stopped: boolean; running: number } {
+    const running = this.runningCount();
+    if (!force && running > 0) return { stopped: false, running };
+    this.generation++;
+    this.modelCache.clear();
+    const err = new Error(force ? '委派进程已强制重启' : '委派进程已重启');
+    for (const [key, bucket] of [...this.buckets]) {
+      for (const w of bucket.waiters.splice(0)) {
+        w.signal.removeEventListener('abort', w.onAbort);
+        w.reject(err);
+      }
+      for (const p of [...bucket.procs]) {
+        if (!p.dead) p.shutdown(err);
+      }
+      this.maybeCleanBucket(key);
+    }
+    return { stopped: true, running };
+  }
+
+  /** 移除账号前结束该账号所有空闲进程；若仍有执行中任务则不动并返回 false */
+  stopAccount(accountId: string): boolean {
+    const targets: CwdPool[] = [];
+    for (const bucket of this.buckets.values()) {
+      if (bucket.accountId !== accountId) continue;
+      if (bucket.waiters.length > 0) return false;
+      for (const p of bucket.procs) {
+        if (!p.dead && (p.busy || p.slots > 0)) return false;
+      }
+      targets.push(bucket);
+    }
+    const err = new Error('账号已移除');
+    for (const bucket of targets) {
+      for (const p of [...bucket.procs]) {
+        if (!p.dead) p.shutdown(err);
+      }
+    }
+    this.clearModelCache(accountId);
+    return true;
+  }
+
+  /** 重新登录后：丢弃该账号空闲进程、忙进程标记 draining、清空模型缓存 */
+  resetAccount(accountId: string): void {
+    this.clearModelCache(accountId);
+    const err = new Error('账号已重新登录');
+    for (const bucket of [...this.buckets.values()]) {
+      if (bucket.accountId !== accountId) continue;
+      for (const p of [...bucket.procs]) {
+        if (p.dead) continue;
+        if (p.busy || p.slots > 0) p.draining = true;
+        else p.shutdown(err);
+      }
+    }
+  }
+
+  /** 杀掉所有进程、清定时器 */
+  dispose(sync = false): void {
+    this.stopTimer();
+    const err = new Error('已关闭');
+    for (const bucket of [...this.buckets.values()]) {
+      for (const w of bucket.waiters.splice(0)) {
+        w.signal.removeEventListener('abort', w.onAbort);
+        w.reject(err);
+      }
+      for (const proc of [...bucket.procs]) proc.shutdown(err, { sync });
+    }
+    this.buckets.clear();
+  }
+
+  stats(): { processes: number; sessions: number; busy: number } {
+    let processes = 0;
+    let sessions = 0;
+    let busy = 0;
+    for (const bucket of this.buckets.values()) {
+      processes += bucket.procs.length;
+      for (const p of bucket.procs) {
+        sessions += p.sessions.size;
+        for (const s of p.sessions.values()) if (s.busy) busy++;
+      }
+    }
+    return { processes, sessions, busy };
+  }
+}
+
+export interface AcpBackendOptions {
+  flavor: AcpFlavor;
+  pool: AcpPool;
+  /** 测试用：固定可执行文件路径（null = 不可用）；不传则每次按需调用 resolve / flavor.resolveBin */
+  binPath?: string | null;
+  resolve?: () => string | null;
+  /** 多账号来源；不传则始终使用默认账号 */
+  accounts?: AcpAccountSource;
+}
+
+export class AcpBackend implements DelegateBackend {
+  readonly id: string;
+  readonly label: string;
+  protected readonly flavor: AcpFlavor;
+  protected readonly pool: AcpPool;
+  private readonly fixedPath: string | null | undefined;
+  private readonly resolveFn: () => string | null;
+  private readonly accounts?: AcpAccountSource;
+
+  constructor(opts: AcpBackendOptions) {
+    this.flavor = opts.flavor;
+    this.id = opts.flavor.id;
+    this.label = opts.flavor.label;
+    this.pool = opts.pool;
+    this.fixedPath = opts.binPath;
+    this.resolveFn = opts.resolve ?? opts.flavor.resolveBin ?? (() => null);
+    this.accounts = opts.accounts;
+  }
+
+  protected getPath(): string | null {
+    if (this.fixedPath !== undefined) return this.fixedPath;
+    return this.resolveFn();
+  }
+
+  protected noAccountMessage(): string {
+    return this.flavor.noAccountMessage ?? `没有 ${this.label} 账号：请在左下角账号菜单「管理账号」里登录`;
+  }
+
+  protected cliMissingMessage(): string {
+    return this.flavor.cliMissingMessage ?? `没有安装 ${this.label} CLI`;
+  }
+
+  private resolveAccount(accountId?: string): AcpAccountRef {
+    if (accountId !== undefined) {
+      if (this.accounts) {
+        const acc = this.accounts.accountFor(accountId);
+        if (!acc) throw new Error('创建这个委派会话的账号已移除，请新建委派');
+        return acc;
+      }
+      if (accountId === DEFAULT_ID) return DEFAULT_ACP_ACCOUNT;
+      throw new Error('创建这个委派会话的账号已移除，请新建委派');
+    }
+    if (!this.accounts) return DEFAULT_ACP_ACCOUNT;
+    const acc = this.accounts.activeAccount();
+    if (!acc) throw new Error(this.noAccountMessage());
+    return acc;
+  }
+
+  /** 新会话的账号：委派路线里选的（不存在报错）> 当前账号 */
+  private routeAccount(routeAccountId?: string): AcpAccountRef {
+    if (routeAccountId === undefined) return this.resolveAccount();
+    if (!this.accounts) {
+      if (routeAccountId === DEFAULT_ID) return DEFAULT_ACP_ACCOUNT;
+      throw new Error('子代理账号不存在，请在子代理设置里重新选择');
+    }
+    const acc = this.accounts.accountFor(routeAccountId);
+    if (!acc) throw new Error('子代理账号不存在，请在子代理设置里重新选择');
+    return acc;
+  }
+
+  availability(): SubagentAvailability {
+    if (this.getPath() === null) {
+      return { ok: false, reason: this.flavor.cliUnavailableReason ?? `未安装 ${this.label} CLI` };
+    }
+    if (this.accounts && !this.accounts.activeAccount()) {
+      return { ok: false, reason: this.noAccountMessage() };
+    }
+    if (this.accounts?.isLoggedIn?.() === false) {
+      return { ok: false, reason: this.flavor.notLoggedInReason ?? `${this.label} 账号未登录` };
+    }
+    return { ok: true };
+  }
+
+  accountAvailability(accountId: string): SubagentAvailability {
+    if (this.getPath() === null) {
+      return { ok: false, reason: this.flavor.cliUnavailableReason ?? `未安装 ${this.label} CLI` };
+    }
+    if (!this.accounts) {
+      return accountId === DEFAULT_ID
+        ? { ok: true }
+        : { ok: false, reason: this.flavor.accountNotFoundReason ?? `${this.label} 账号不存在` };
+    }
+    if (!this.accounts.accountFor(accountId)) {
+      return { ok: false, reason: this.flavor.accountRemovedReason ?? `${this.label} 账号已移除` };
+    }
+    if (this.accounts.isAccountLoggedIn?.(accountId) === false) {
+      return { ok: false, reason: this.flavor.notLoggedInReason ?? `${this.label} 账号未登录` };
+    }
+    return { ok: true };
+  }
+
+  available(): boolean {
+    return this.availability().ok;
+  }
+
+  async models(o: { cwd: string; refresh?: boolean; accountId?: string }): Promise<DelegateModelList> {
+    const binPath = this.getPath();
+    if (!binPath) throw new Error(this.cliMissingMessage());
+    return this.pool.models({ binPath, cwd: o.cwd, refresh: o.refresh, account: this.routeAccount(o.accountId) });
+  }
+
+  async run(o: BackendRunOptions): Promise<BackendResult> {
+    const binPath = this.getPath();
+    if (!binPath) throw new Error(this.cliMissingMessage());
+    const account = o.accountId !== undefined ? this.resolveAccount(o.accountId) : this.routeAccount(o.routeAccountId);
+    return this.pool.run({ ...o, binPath, account });
+  }
+
+  prewarm(cwd: string, accountId?: string): void {
+    const binPath = this.getPath();
+    if (!binPath) return;
+    let account: AcpAccountRef;
+    try {
+      account = this.routeAccount(accountId);
+    } catch {
+      return;
+    }
+    this.pool.prewarm(binPath, cwd, account);
+  }
+
+  hold(cwd: string): () => void {
+    const binPath = this.getPath();
+    if (!binPath) return () => {};
+    return this.pool.hold(binPath, cwd);
+  }
+}

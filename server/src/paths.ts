@@ -80,6 +80,11 @@ export function codexAccountsRoot(): string {
   return process.env.COSYEE_CODEX_ACCOUNTS_DIR || path.join(cosyeeHome(), 'codex-accounts');
 }
 
+/** CodeBuddy Code 账号的数据目录根（每个账号一个子目录，作为该账号的假 home）。可用 COSYEE_CODEBUDDY_ACCOUNTS_DIR 覆盖（测试用）。 */
+export function codebuddyAccountsRoot(): string {
+  return process.env.COSYEE_CODEBUDDY_ACCOUNTS_DIR || path.join(cosyeeHome(), 'codebuddy-accounts');
+}
+
 /** 本机 codex 自己的数据目录（默认账号）：CODEX_HOME 或 ~/.codex */
 export function baseCodexHome(): string {
   return process.env.CODEX_HOME || path.join(os.homedir(), '.codex');

@@ -1,6 +1,6 @@
 ---
 name: integrate-agent-cli
-description: "把一个新的第三方 Agent CLI（如 CodeBuddy Code、Qwen Code、Gemini CLI、Kimi CLI、OpenCode 等）完整接入 Cosyee 作为子代理 / 委派后端（delegate backend），包括多账号登录、登录态与可用性、额度、委派运行、组件安装升级、用量账本和全套 UI。流程沉淀自 Claude、Antigravity(agy)、Codex 三次接入。Use when the user asks to 接入 / 支持 / 集成某个 CLI 作为子代理、委派后端、新的 agent 后端，或评估「能不能接入 xxx CLI」。"
+description: "把一个新的第三方 Agent CLI（如 Qwen Code、Gemini CLI、Kimi CLI、OpenCode 等）完整接入 Cosyee 作为子代理 / 委派后端（delegate backend），包括多账号登录、登录态与可用性、额度、委派运行、组件安装升级、用量账本和全套 UI。流程沉淀自 Claude、Antigravity(agy)、Codex、CodeBuddy 四次接入。Use when the user asks to 接入 / 支持 / 集成某个 CLI 作为子代理、委派后端、新的 agent 后端，或评估「能不能接入 xxx CLI」。"
 user-invocable: true
 argument-hint: "[CLI 名称或 npm 包名]"
 ---
@@ -20,6 +20,7 @@ argument-hint: "[CLI 名称或 npm 包名]"
 |---|---|---|---|---|
 | `codex` | app-server v2 JSON-RPC | 常驻池 `CodexPool` | `CODEX_HOME` + 凭据强制存文件 | **最完整**：账号、登录（OAuth/设备码/API Key）、额度、组件、账本，全部以它为准 |
 | `agy` | ACP | 常驻池 `AcpPool` | `--gemini-dir` + `--app-data-dir` | ACP 协议、只有总量的用量怎么分摊、额度从 language server 取 |
+| `codebuddy` | ACP | 通用 `AcpPool` + `codebuddyAcpFlavor` | 账号目录当假 home（`USERPROFILE`/`HOME`）+ `CODEBUDDY_CONFIG_DIR` | **ACP 类首选模板**：只写一个 flavor；复制本机登录、空目录网页登录、无额度接口时从用量帧观测额度、取消收尾等待 |
 | `claude` | `-p` stream-json | 每次短进程 | 和主会话共用凭据 | stream-json 事件翻译（`ClaudeStreamTranslator`）、`armResultGrace` |
 
 ## 参考资料（按阶段读，不要一次全读）
@@ -47,7 +48,7 @@ argument-hint: "[CLI 名称或 npm 包名]"
 **选协议路线**：
 - 有常驻协议（ACP 或 app-server），并且登录和账号接口也在这个协议里：走常驻路线（以 Codex/agy 为模板）。账号、额度、模型列表、委派共用一套连接，这是首选。
 - 只有 stream-json：以 `claudeBackend.ts` 为模板，新建独立的 `<id>Backend.ts`，复用 `ClaudeStreamTranslator` 和 `ClaudeUsageAdapter`。**不要改 `ClaudeBackend` 本身**。
-- 走 ACP 路线时，先把 `acp.ts` 里写死的 agy 细节抽成配置项，再复用 `AcpPool`：启动参数和环境变量、`_meta.antigravity.systemPrompt`、`plan model not specified` 重试、`AgyUsageAdapter`、模型解析。传输层用 `jsonRpc.ts`。
+- 走 ACP 路线时，直接写一个 `AcpFlavor`（`delegate/acpPool.ts`，以 `codebuddyAcp.ts` / `agyAcp.ts` 为模板），不要再改 `AcpPool` 本体；钩子清单见 [touchpoints.md](references/touchpoints.md) 的「ACP 类 CLI 的快捷路线」。
 
 ### 开工前给用户的方案（模板）
 

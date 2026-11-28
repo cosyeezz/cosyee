@@ -5,7 +5,7 @@
 // 颜色阈值沿用输入框里的额度面板（severity：normal / warning / critical → 主题色 / 警告色 / 危险色）。
 // 进度条第一次出现时从 0 长到目标值（transform: scaleX + @starting-style），数据刷新时从当前值平滑过渡，减少动态效果时不动。
 import type { CSSProperties, ReactNode } from 'react';
-import type { AgyQuota, CodexQuota, KiroBalance, UsageInfo, UsageSeverity } from '@cosyee/shared';
+import type { AgyQuota, CodeBuddyQuotaObserved, CodexQuota, KiroBalance, UsageInfo, UsageSeverity } from '@cosyee/shared';
 import { limitShortTitle, resetBrief, resetShort } from '../usage/format';
 import { formatAbsoluteTime, formatRelativeTime } from './formatTime';
 
@@ -54,6 +54,22 @@ export function agyWindows(q: AgyQuota): QuotaWindow[] {
       group: g.name,
     })),
   );
+}
+
+/**
+ * CodeBuddy 委派时从用量帧里观测到的各计费模型额度（CodeBuddy 没有查询额度的接口）。
+ * 已过重置时间的观测值不再可信，直接去掉。
+ */
+export function codebuddyWindows(q: readonly CodeBuddyQuotaObserved[], now = Date.now()): QuotaWindow[] {
+  return q
+    .filter((x) => x.resetAt === null || x.resetAt > now)
+    .map((x) => ({
+      key: `cb:${x.model}`,
+      label: x.model,
+      percent: x.percent,
+      severity: codexSeverity(x.percent),
+      resetsAt: x.resetAt,
+    }));
 }
 
 const codexSeverity = (usedPercent: number): UsageSeverity =>
@@ -236,6 +252,25 @@ export function CodexQuotaView({ quota, now }: { quota: CodexQuota; now?: number
   const ws = codexWindows(quota);
   if (!ws.length) return <span className="cz-acctq__hint">暂无额度信息</span>;
   return <QuotaLines windows={ws} now={now} />;
+}
+
+/**
+ * CodeBuddy 账号的额度（管理面板 / 悬浮卡）：只有委派时观测到的值，底部注明「观测于 x 前」；
+ * 还没观测到时说明没有额度查询接口。
+ */
+export function CodeBuddyQuotaView({ quota, now }: { quota: readonly CodeBuddyQuotaObserved[] | undefined; now?: number }) {
+  const ws = codebuddyWindows(quota ?? [], now);
+  if (!ws.length) {
+    return <span className="cz-acctq__hint" title="CodeBuddy 没有查询额度的接口；委派任务运行后会显示观测到的已用比例">无额度接口 · 委派后显示观测值</span>;
+  }
+  const at = Math.max(...(quota ?? []).map((x) => x.at));
+  const ago = at > 0 ? formatRelativeTime(at, now) : null;
+  const footer = (
+    <span className="cz-acctq__updated" title={`CodeBuddy 没有查询额度的接口，这是委派时从用量里观测到的值${at > 0 ? `（${formatAbsoluteTime(at)}）` : ''}`}>
+      {ago ? (ago === '刚刚' ? '刚刚观测' : `${ago}观测`) : '观测值'} · 无额度接口
+    </span>
+  );
+  return <QuotaLines windows={ws} now={now} footer={footer} />;
 }
 
 /** Kiro 账号的额度（管理面板）；失败时显示「额度读取失败」 */

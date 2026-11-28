@@ -1,31 +1,33 @@
 // 左下角账户栏 + 账号弹层（向上弹出）。
 // 弹层顶部是模式切换（切换模式 / 并行模式）+ 已登录的 Claude 订阅 / API / Kiro 分组（点击切换主账号），
 // 每个账号一行名字 + 一条最先重置的额度「5h ━━━ 94% 2小时14分后」，悬停显示详情卡（AccountCard）；
-// 下面用分隔线隔开 Antigravity 分组（仅展示额度与悬停详情，不可点击切换；未安装或无已登录账号时不显示）；
+// 下面用分隔线隔开 Antigravity / Codex / CodeBuddy 分组（仅展示额度与悬停详情，不可点击切换；未安装或无已登录账号时不显示）；
 // 底部是「管理账号」（AccountManager：全部账号的卡片、添加、编辑、改名、移除、清理重复、kiro.rs 引擎）、外观。
 // 状态和接口调用都在这里，弹层和管理面板共用。
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import {
   type Account, type AccountApiInfo, type AccountEntry, type AccountList, type AccountLogin,
   type AgyAccountEntry, type AgyAccountList, type CodexAccountEntry, type CodexAccountList,
+  type CodeBuddyAccountEntry, type CodeBuddyAccountList,
 } from '@cosyee/shared';
 import { leavingProps, usePresence } from '../motion/usePresence';
 import { api, ApiError } from '../../core/api';
 import { BrandIcon } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
-import { AccountCardLayer, AgyCardBody, ClaudeCardBody, CodexCardBody, useAccountCard } from './AccountCard';
+import { AccountCardLayer, AgyCardBody, ClaudeCardBody, CodeBuddyCardBody, CodexCardBody, useAccountCard } from './AccountCard';
 import { AccountDialog } from './AccountDialog';
 import { AgyAccountDialog } from './AgyAccountDialog';
 import { ApiAccountDialog } from './ApiAccountDialog';
+import { CodeBuddyAccountDialog } from './CodeBuddyAccountDialog';
 import { CodexAccountDialog } from './CodexAccountDialog';
 import { KiroAccountDialog } from './KiroAccountDialog';
 import { AccountManager, type AddDialogKind } from './AccountManager';
 import { AccountModeSwitch } from './AccountModeSwitch';
 import {
-  agyWindows, claudeWindows, codexWindows, kiroWindow, nearestWindow, QuotaBrief, type KiroBalanceState, type QuotaState,
+  agyWindows, claudeWindows, codebuddyWindows, codexWindows, kiroWindow, nearestWindow, QuotaBrief, type KiroBalanceState, type QuotaState,
 } from './AccountQuota';
 import {
-  ActiveMark, agyTitle, Avatar, claudeKind, claudeUsable, codexPlan, codexTitle, entryTitle, IssueChip, kiroIssue, loginPending, msg, PlanChip, planChip, type ClaudeKind,
+  ActiveMark, agyTitle, Avatar, claudeKind, claudeUsable, codebuddyTitle, codexPlan, codexTitle, entryTitle, IssueChip, kiroIssue, loginPending, msg, PlanChip, planChip, type ClaudeKind,
 } from './accountParts';
 import { ThemeSwitch } from './ThemeSwitch';
 import { useDismiss } from './useDismiss';
@@ -136,12 +138,14 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
   const [data, setData] = useState<AccountList | null>(null);
   const [agyData, setAgyData] = useState<AgyAccountList | null>(null);
   const [codexData, setCodexData] = useState<CodexAccountList | null>(null);
+  const [codebuddyData, setCodeBuddyData] = useState<CodeBuddyAccountList | null>(null);
   const [error, setError] = useState<string | null>(null);
   /** 切换被执行中的会话拦下：等用户决定是否强制切换 */
   const [confirm, setConfirm] = useState<{ id: string; running: number } | null>(null);
   const [switching, setSwitching] = useState<string | null>(null);
   const [agySwitching, setAgySwitching] = useState<string | null>(null);
   const [codexSwitching, setCodexSwitching] = useState<string | null>(null);
+  const [codebuddySwitching, setCodeBuddySwitching] = useState<string | null>(null);
   const [dialog, setDialog] = useState<DialogState | null>(null);
   /** 弹层或管理面板开着时每分钟推进一次，驱动额度重置倒计时与到期提示刷新 */
   const [now, setNow] = useState(() => Date.now());
@@ -151,6 +155,7 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
   const claudeSeq = useRef(0);
   const agySeq = useRef(0);
   const codexSeq = useRef(0);
+  const codebuddySeq = useRef(0);
   useEffect(() => {
     aliveRef.current = true;
     return () => { aliveRef.current = false; };
@@ -220,11 +225,30 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
       },
     );
   }, []);
+  const loadCodeBuddy = useCallback(() => {
+    const seq = ++codebuddySeq.current;
+    // refresh：昵称 / 账号类型过期的账号后台重新探测，结果通过 codebuddy.changed → version 再读一次
+    api.codebuddyAccounts(true).then(
+      (res) => {
+        if (!aliveRef.current || seq !== codebuddySeq.current) return;
+        if (res && typeof res.installed === 'boolean' && Array.isArray(res.list)) {
+          setCodeBuddyData(res);
+        } else {
+          setCodeBuddyData(null);
+        }
+      },
+      () => {
+        if (!aliveRef.current || seq !== codebuddySeq.current) return;
+        setCodeBuddyData(null);
+      },
+    );
+  }, []);
   const load = useCallback(() => {
     loadClaude();
     loadAgy();
     loadCodex();
-  }, [loadClaude, loadAgy, loadCodex]);
+    loadCodeBuddy();
+  }, [loadClaude, loadAgy, loadCodex, loadCodeBuddy]);
 
   useEffect(() => {
     if (shown) load();
@@ -241,6 +265,7 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
   const list = data?.list ?? [];
   const agyList = agyData?.list ?? [];
   const codexList = codexData?.list ?? [];
+  const codebuddyList = codebuddyData?.list ?? [];
 
   /** 每个可用的 claude.ai 订阅账号的额度：弹层或管理面板开着时并行读取 */
   const [quotas, setQuotas] = useState<Record<string, QuotaState>>({});
@@ -323,6 +348,21 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
     }
   };
 
+  const doSwitchCodeBuddy = async (id: string) => {
+    setError(null);
+    setCodeBuddySwitching(id);
+    try {
+      await api.switchCodeBuddyAccount(id);
+      if (!aliveRef.current) return;
+      loadCodeBuddy();
+    } catch (e) {
+      if (!aliveRef.current) return;
+      setError(msg(e));
+    } finally {
+      if (aliveRef.current) setCodeBuddySwitching(null);
+    }
+  };
+
   const pick = (a: AccountEntry) => {
     if (switching) return;
     if (a.active) {
@@ -340,6 +380,11 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
   const pickCodex = (a: CodexAccountEntry) => {
     if (codexSwitching || a.active) return;
     void doSwitchCodex(a.id);
+  };
+
+  const pickCodeBuddy = (a: CodeBuddyAccountEntry) => {
+    if (codebuddySwitching || a.active) return;
+    void doSwitchCodeBuddy(a.id);
   };
 
   /** 这次对话框里登录成功了（Claude 当前账号重新登录成功后要刷新整页，名字 / 套餐可能变了） */
@@ -383,6 +428,18 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
     void doSwitchCodex(id);
   };
 
+  const dialogSwitchCodeBuddy = (id: string) => {
+    setDialog(null);
+    if (!manage) setOpen(true);
+    void doSwitchCodeBuddy(id);
+  };
+
+  const codebuddyReloginOf = (l: AccountLogin | null | undefined) => {
+    if (!l?.accountId) return undefined;
+    const hit = codebuddyList.find((x) => x.id === l.accountId);
+    return { id: l.accountId, title: hit ? codebuddyTitle(hit) : l.accountId, active: !!hit?.active };
+  };
+
   const claudeReloginOf = (l: AccountLogin | null | undefined) => {
     if (!l?.accountId) return undefined;
     const hit = list.find((x) => x.id === l.accountId);
@@ -415,6 +472,10 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
       const l = codexData?.login ?? null;
       const resume = loginPending(l) ? l : null;
       openDialog({ kind, relogin: codexReloginOf(resume), resume });
+    } else if (kind === 'codebuddy') {
+      const l = codebuddyData?.login ?? null;
+      const resume = loginPending(l) ? l : null;
+      openDialog({ kind, relogin: codebuddyReloginOf(resume), resume });
     } else openDialog({ kind, resume: null });
   };
 
@@ -426,6 +487,9 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
 
   const reloginCodex = (a: CodexAccountEntry) =>
     openDialog({ kind: 'codex', relogin: { id: a.id, title: codexTitle(a), active: a.active }, resume: null });
+
+  const reloginCodeBuddy = (a: CodeBuddyAccountEntry) =>
+    openDialog({ kind: 'codebuddy', relogin: { id: a.id, title: codebuddyTitle(a), active: a.active }, resume: null });
 
   const editApi = (a: AccountEntry) => {
     if (!a.api) return;
@@ -468,6 +532,18 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
     }
   };
 
+  const renameCodeBuddy = async (a: CodeBuddyAccountEntry, label: string) => {
+    setError(null);
+    try {
+      await api.setCodeBuddyLabel(a.id, label);
+      loadCodeBuddy();
+      return true;
+    } catch (e) {
+      setError(msg(e));
+      return false;
+    }
+  };
+
   const remove = (a: AccountEntry) => {
     setError(null);
     api.removeAccount(a.id).then(loadClaude, (e) => setError(msg(e)));
@@ -481,6 +557,11 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
   const removeCodex = (a: CodexAccountEntry) => {
     setError(null);
     api.removeCodexAccount(a.id).then(loadCodex, (e) => setError(msg(e)));
+  };
+
+  const removeCodeBuddy = (a: CodeBuddyAccountEntry) => {
+    setError(null);
+    api.removeCodeBuddyAccount(a.id).then(loadCodeBuddy, (e) => setError(msg(e)));
   };
 
   const confirmEntry = confirm ? list.find((a) => a.id === confirm.id) : undefined;
@@ -547,15 +628,18 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
 
   const usableAgy = agyData?.installed ? agyList.filter((a) => a.loggedIn === true) : [];
   const usableCodex = codexData?.installed ? codexList.filter((a) => a.loggedIn === true) : [];
+  const usableCodeBuddy = codebuddyData?.installed ? codebuddyList.filter((a) => a.loggedIn === true) : [];
 
   // 悬浮详情卡的内容：从最新列表里取，额度读回来后跟着更新；账号不在了就不显示
   const cardClaude = list.find((a) => `c:${a.id}` === card.hover.key);
   const cardAgy = usableAgy.find((a) => `g:${a.id}` === card.hover.key);
   const cardCodex = usableCodex.find((a) => `x:${a.id}` === card.hover.key);
+  const cardCodeBuddy = usableCodeBuddy.find((a) => `b:${a.id}` === card.hover.key);
   const cardBody = cardClaude ? (
     <ClaudeCardBody a={cardClaude} quota={quotas[cardClaude.id]} balance={kiroBalances[cardClaude.id]} parallel={parallel} now={now} />
   ) : cardAgy ? <AgyCardBody a={cardAgy} now={now} />
-    : cardCodex ? <CodexCardBody a={cardCodex} now={now} /> : null;
+    : cardCodex ? <CodexCardBody a={cardCodex} now={now} />
+    : cardCodeBuddy ? <CodeBuddyCardBody a={cardCodeBuddy} now={now} /> : null;
 
   return (
     <div className="cz-sidebar__account-wrap" ref={wrapRef}>
@@ -667,6 +751,30 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
                 </div>
               </>
             )}
+            {usableCodeBuddy.length > 0 && (
+              <>
+                <div className="cz-sidebar__menu-sep" />
+                <div className="cz-acct-pick-sec cz-acct-pick-sec--readonly" role="group" aria-label="CodeBuddy">
+                  <div className="cz-acct-pick-grp" title="子代理委派账号可在右侧子代理面板中配置">
+                    <BrandIcon kind="codebuddy" size={13} />
+                    <span>CodeBuddy</span>
+                    <span className="cz-acct-pick-grp__tag">仅展示</span>
+                  </div>
+                  {usableCodeBuddy.map((a) => {
+                    const win = nearestWindow(codebuddyWindows(a.quota ?? [], now));
+                    return (
+                      <DisplayRow
+                        key={a.id}
+                        title={codebuddyTitle(a)}
+                        plan={a.plan}
+                        quota={win ? <QuotaBrief win={win} now={now} /> : null}
+                        card={card.bind(`b:${a.id}`)}
+                      />
+                    );
+                  })}
+                </div>
+              </>
+            )}
           </div>
 
           {!manage && notice}
@@ -695,6 +803,7 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
           data={data}
           agyData={agyData}
           codexData={codexData}
+          codebuddyData={codebuddyData}
           error={error}
           quotas={quotas}
           kiroBalances={kiroBalances}
@@ -703,6 +812,7 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
           switching={switching}
           agySwitching={agySwitching}
           codexSwitching={codexSwitching}
+          codebuddySwitching={codebuddySwitching}
           covered={!!dialog}
           notice={notice}
           onClose={() => {
@@ -741,6 +851,15 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
             loadCodex();
             return r;
           }}
+          onSwitchCodeBuddy={pickCodeBuddy}
+          onReloginCodeBuddy={reloginCodeBuddy}
+          onRenameCodeBuddy={renameCodeBuddy}
+          onRemoveCodeBuddy={removeCodeBuddy}
+          onDedupeCodeBuddy={async () => {
+            const r = await api.dedupeCodeBuddyAccounts();
+            loadCodeBuddy();
+            return r;
+          }}
         />
       )}
 
@@ -758,6 +877,16 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
       )}
       {dialog?.kind === 'codex' && (
         <CodexAccountDialog relogin={dialog.relogin} resume={dialog.resume} remote={remote} onClose={closeDialog} onDone={onDialogDone} onSwitch={dialogSwitchCodex} />
+      )}
+      {dialog?.kind === 'codebuddy' && (
+        <CodeBuddyAccountDialog
+          relogin={dialog.relogin}
+          resume={dialog.resume}
+          localImport={codebuddyData?.localImport ?? null}
+          onClose={closeDialog}
+          onDone={onDialogDone}
+          onSwitch={dialogSwitchCodeBuddy}
+        />
       )}
     </div>
   );

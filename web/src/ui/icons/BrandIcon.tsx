@@ -2,12 +2,13 @@
 // Anthropic 的标志是单色的，内联跟随文字颜色，深浅主题都看得清。
 import antigravity from './brand/antigravity.svg';
 import claude from './brand/claude.svg';
+import codebuddy from './brand/codebuddy.svg';
 import kiro from './brand/kiro.svg';
 
-/** claude = Claude；api = Anthropic；kiro = Kiro；agy = Google Antigravity；codex = OpenAI Codex */
-export type BrandKind = 'claude' | 'api' | 'kiro' | 'agy' | 'codex';
+/** claude = Claude；api = Anthropic；kiro = Kiro；agy = Google Antigravity；codex = OpenAI Codex；codebuddy = 腾讯 CodeBuddy */
+export type BrandKind = 'claude' | 'api' | 'kiro' | 'agy' | 'codex' | 'codebuddy';
 
-const SRC: Record<Exclude<BrandKind, 'api' | 'codex'>, string> = { claude, kiro, agy: antigravity };
+const SRC: Record<Exclude<BrandKind, 'api' | 'codex'>, string> = { claude, kiro, agy: antigravity, codebuddy };
 
 export function BrandIcon({ kind, size = 14 }: { kind: BrandKind; size?: number }) {
   if (kind === 'api') {

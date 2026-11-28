@@ -57,6 +57,8 @@ export interface PersistedState {
   agyAccounts: { list: StoredAccount[]; active: string | null };
   /** Codex 额外账号（默认账号 = 本机 CODEX_HOME / ~/.codex，不在列表里）；active 为 null 表示默认账号 */
   codexAccounts: { list: StoredAccount[]; active: string | null };
+  /** CodeBuddy Code 账号（没有本机默认账号，全部在 Cosyee 里添加：网页登录或复制本机登录） */
+  codebuddyAccounts: { list: StoredAccount[]; active: string | null };
   /** 会话因错误停止的记录（自动重试 / 显示错误原因），按 sessionId 索引 */
   stops: Record<string, StopInfo>;
   /** 执行中的轮次，服务关闭/崩溃后启动时据此补记中断 */
@@ -73,6 +75,8 @@ export interface StoredAccount {
   createdAt: number;
   /** 仅服务端用于判重的身份哈希（如邮箱 sha256），绝不下发 */
   identityHash?: string;
+  /** 怎么加进来的（目前只有 CodeBuddy 记录：browser = 网页登录，importLocal = 复制本机登录） */
+  source?: 'browser' | 'importLocal';
 }
 
 /** 账号 id：只允许短的安全字符（同时是目录名） */
@@ -251,7 +255,7 @@ const MODEL_ID_RE = /^[A-Za-z0-9._\[\]-]{1,100}$/;
 const IDENTITY_HASH_RE = /^[0-9a-f]{64}$/;
 
 function emptyState(): PersistedState {
-  return { workspaces: [], current: null, unread: {}, defaults: null, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, sessionConfigs: {}, forks: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], compactWindow: null, subagents: structuredClone(DEFAULT_SUBAGENTS), accounts: { list: [], active: null, mode: 'switch', sessions: {}, subagent: { claude: 'default' } }, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, stops: {}, inflight: {} };
+  return { workspaces: [], current: null, unread: {}, defaults: null, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, sessionConfigs: {}, forks: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], compactWindow: null, subagents: structuredClone(DEFAULT_SUBAGENTS), accounts: { list: [], active: null, mode: 'switch', sessions: {}, subagent: { claude: 'default' } }, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, stops: {}, inflight: {} };
 }
 
 function entries(v: unknown): [string, Record<string, unknown>][] {
@@ -406,6 +410,28 @@ function sanitize(raw: unknown): PersistedState {
       }
     }
     if (typeof cx.active === 'string' && s.codexAccounts.list.some((x) => x.id === cx.active)) s.codexAccounts.active = cx.active;
+  }
+  const cb = o.codebuddyAccounts as Record<string, unknown> | undefined;
+  if (cb && typeof cb === 'object') {
+    if (Array.isArray(cb.list)) {
+      for (const a of cb.list as Record<string, unknown>[]) {
+        if (!a || typeof a !== 'object') continue;
+        if (typeof a.id !== 'string' || !ACCOUNT_ID_RE.test(a.id) || typeof a.dir !== 'string' || !path.isAbsolute(a.dir)) continue;
+        const dir = a.dir;
+        if (s.codebuddyAccounts.list.some((x) => x.id === a.id || pathKey(x.dir) === pathKey(dir))) continue;
+        const hash = typeof a.identityHash === 'string' && IDENTITY_HASH_RE.test(a.identityHash) ? a.identityHash : undefined;
+        const source = a.source === 'browser' || a.source === 'importLocal' ? a.source : undefined;
+        s.codebuddyAccounts.list.push({
+          id: a.id,
+          label: typeof a.label === 'string' ? a.label.slice(0, 40) : '',
+          dir: a.dir,
+          createdAt: num(a.createdAt, 0),
+          ...(hash ? { identityHash: hash } : {}),
+          ...(source ? { source } : {}),
+        });
+      }
+    }
+    if (typeof cb.active === 'string' && s.codebuddyAccounts.list.some((x) => x.id === cb.active)) s.codebuddyAccounts.active = cb.active;
   }
   if (o.stops && typeof o.stops === 'object' && !Array.isArray(o.stops)) {
     for (const [sid, v] of Object.entries(o.stops as Record<string, unknown>)) {

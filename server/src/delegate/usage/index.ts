@@ -13,6 +13,13 @@ export interface UsageAdapter {
 export { ClaudeUsageAdapter } from './claudeUsage.js';
 export { CodexUsageAdapter, type CodexUsageAdapterOptions, type CodexUsageInput } from './codexUsage.js';
 export { AgyUsageAdapter, type AgyUsageAdapterOptions, type AgyUsageInput } from './agyUsage.js';
+export {
+  CodeBuddyUsageAdapter,
+  type CodeBuddyQuota,
+  type CodeBuddyUsageAdapterOptions,
+  type CodeBuddyUsageInput,
+  parseCodeBuddyQuota,
+} from './codebuddyUsage.js';
 
 /** 用量解析只为展示 / 记账：适配器出错一律吞掉，返回空，不影响委派执行 */
 export function safePush(a: { push(raw: unknown): CachePoint[] }, raw: unknown): CachePoint[] {

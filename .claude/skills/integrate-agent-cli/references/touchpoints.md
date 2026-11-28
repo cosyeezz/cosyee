@@ -62,6 +62,19 @@
 - `client/ui/index.html`：组件列表 UI 数组
 - `desktop/`：一般不用改
 
+## ACP 类 CLI 的快捷路线
+
+如果 CLI 支持 ACP，后端本体就不用从头写了：新建 `delegate/<id>Acp.ts`，实现一个 `AcpFlavor`（定义在 `delegate/acpPool.ts`），再 `new AcpBackend` / `new AcpPool` 即可。可以参考 `agyAcp.ts` 和 `codebuddyAcp.ts`。flavor 提供的钩子：
+
+- 启动：`spawnArgs`、`spawnEnv`、`spawnCommand`（node 脚本入口用 node 直接跑）
+- 会话：`initializeParams`、`newSessionParams`、`loadSessionParams`、`configureSession`（模式、模型、强度）
+- 提示词：`preparePromptText`（系统提示词被忽略时拼在首条 prompt 前）
+- 权限：`handlePermissionRequest`（只读时拒绝）
+- 重试与认证：`shouldReloadAndRetry`、`cancelSettleMs`、`isAuthStderr`、`isAuthError`、`notLoggedInMessage`
+- 模型与用量：`parseModels`、`createUsageAdapter`
+
 ## 推荐顺手重构
+
+CodeBuddy 接入时，`runner.ts`（`backendFor`、`anyAvailableBackend`）、`manager.ts`（`subagentState`）和 `http.ts`（backend 白名单）已经改成遍历 `DELEGATE_BACKEND_IDS` 或查 `delegateBackends`。`server.ts` 里的 `delegateAccounts`、`delegateModels`、`heldAccountsFor` 仍然按后端分支写，因为各后端的账号形状不同，暂不强行抽象。下次接入前先 `git grep "'codebuddy'"`，看还剩哪些写死的分支。
 
 每次接入都要在 `server.ts`、`runner.ts`、`manager.ts`、`http.ts` 的三元表达式和白名单里各补一个分支。碰到这些地方就改成查 `delegateBackends` 映射或 `DELEGATE_BACKEND_IDS`，这样以后再接新后端，「必改·装配」这一节会越来越短。改完后更新本文件。

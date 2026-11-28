@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import {
   classifyBackgroundTask,
   DEFAULT_SUBAGENTS,
+  DELEGATE_BACKEND_IDS,
   type AppliedSettings,
   type AskQuestion,
   type BackgroundTaskKind,
@@ -379,10 +380,8 @@ export class Runner {
   }
 
   private backendFor(kind: string): DelegateBackend | null {
-    if (kind === 'claude') return this.backends.claude ?? null;
-    if (kind === 'agy') return this.backends.agy ?? null;
-    if (kind === 'codex') return this.backends.codex ?? null;
-    return null;
+    if (!(DELEGATE_BACKEND_IDS as readonly string[]).includes(kind)) return null;
+    return this.backends[kind as DelegateBackendId] ?? null;
   }
 
   private readonly routeDeps = { backendFor: (id: string) => this.backendFor(id) };
@@ -395,9 +394,10 @@ export class Runner {
       const b = this.backendFor(def.backend);
       if (b) return b;
     }
-    if (this.backends.claude?.available()) return this.backends.claude;
-    if (this.backends.agy?.available()) return this.backends.agy;
-    if (this.backends.codex?.available()) return this.backends.codex;
+    for (const id of DELEGATE_BACKEND_IDS) {
+      const b = this.backends[id];
+      if (b?.available()) return b;
+    }
     return null;
   }
 

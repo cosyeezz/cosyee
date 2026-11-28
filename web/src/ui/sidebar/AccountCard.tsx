@@ -6,14 +6,14 @@ import {
   type CSSProperties, type FocusEvent, type PointerEvent, type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
-import type { AccountEntry, AgyAccountEntry, ApiModelMap, ApiModelTarget, CodexAccountEntry } from '@cosyee/shared';
+import type { AccountEntry, AgyAccountEntry, ApiModelMap, ApiModelTarget, CodeBuddyAccountEntry, CodexAccountEntry } from '@cosyee/shared';
 import { BrandIcon, type BrandKind } from '../icons/BrandIcon';
 import { viewportBounds } from '../layout/viewport';
 import { reducedMotion } from '../motion/reduced';
 import { leavingProps, usePresence } from '../motion/usePresence';
 import { loginExpiry, subscriptionEstimate } from '../usage/format';
-import { AccountQuota, AgyQuotaView, CodexQuotaView, codexWindows, KiroQuotaView, type KiroBalanceState, type QuotaState } from './AccountQuota';
-import { agyTitle, claudeKind, codexPlan, codexTitle, entryTitle, PlanChip, planChip } from './accountParts';
+import { AccountQuota, AgyQuotaView, CodeBuddyQuotaView, CodexQuotaView, codexWindows, KiroQuotaView, type KiroBalanceState, type QuotaState } from './AccountQuota';
+import { agyTitle, claudeKind, codebuddyTitle, codexPlan, codexTitle, entryTitle, PlanChip, planChip } from './accountParts';
 import { formatFullTime } from './formatTime';
 import {
   COLD_DELAY_MS, computePosition, ensureModalityListeners, isKeyboardFocus, LEAVE_GRACE_MS, WARM_DELAY_MS, WARM_WINDOW_MS,
@@ -368,6 +368,28 @@ export function CodexCardBody({ a, now }: { a: CodexAccountEntry; now: number })
       active={a.active}
       status={a.active ? '新委派使用' : '可切换'}
       quota={quota}
+      facts={facts}
+    />
+  );
+}
+
+export function CodeBuddyCardBody({ a, now }: { a: CodeBuddyAccountEntry; now: number }) {
+  const title = codebuddyTitle(a);
+  const facts: Fact[] = [];
+  if (a.nickname && a.nickname !== title) facts.push({ label: '昵称', value: a.nickname });
+  if (a.plan) facts.push({ label: '账号类型', value: a.plan });
+  if (a.source) facts.push({ label: '添加方式', value: a.source === 'importLocal' ? '复制本机登录' : '网页登录' });
+  if (a.loggedIn === false) facts.push({ label: '登录状态', value: '需要重新登录' });
+  facts.push({ label: '委派任务', value: a.running > 0 ? `${a.running} 个执行中` : '没有执行中的' });
+  return (
+    <Body
+      brand="codebuddy"
+      group="CodeBuddy"
+      title={title}
+      plan={a.plan}
+      active={a.active}
+      status={a.active ? '新委派使用' : '可切换'}
+      quota={<CodeBuddyQuotaView quota={a.quota} now={now} />}
       facts={facts}
     />
   );

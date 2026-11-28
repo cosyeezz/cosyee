@@ -42,7 +42,7 @@ export interface PersistedJobs {
   pendingNotifications: DelegateNotification[];
 }
 
-export type DelegateUsageSource = 'claude' | 'codex' | 'agy';
+export type DelegateUsageSource = 'claude' | 'codex' | 'agy' | 'codebuddy';
 
 export interface DelegateUsageRecord {
   /** 委派任务 conversationId；没有 jobs.json 元信息时回退为 toolUseId */
@@ -57,7 +57,7 @@ export interface DelegateUsageRecord {
   points: CachePoint[];
 }
 
-const DELEGATE_SOURCES = new Set<DelegateUsageSource>(['claude', 'codex', 'agy']);
+const DELEGATE_SOURCES = new Set<DelegateUsageSource>(['claude', 'codex', 'agy', 'codebuddy']);
 
 function asDelegateSource(v: unknown): DelegateUsageSource | undefined {
   return typeof v === 'string' && DELEGATE_SOURCES.has(v as DelegateUsageSource) ? (v as DelegateUsageSource) : undefined;
@@ -67,6 +67,7 @@ function inferSourceFromPoints(points: readonly CachePoint[]): DelegateUsageSour
   for (const p of points) {
     if (p.id.startsWith('codex:')) return 'codex';
     if (p.id.startsWith('agy:')) return 'agy';
+    if (p.id.startsWith('codebuddy:')) return 'codebuddy';
     if (p.id.startsWith('msg_')) return 'claude';
   }
   return undefined;

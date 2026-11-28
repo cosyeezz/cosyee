@@ -1,10 +1,10 @@
-// 添加账号对话框顶部的「添加到」分组选择：Claude / Antigravity，复用 GooeyIndicator 做粘性融合胶囊。
+// 添加账号对话框顶部的「添加到」分组选择：Claude / Antigravity / Codex / CodeBuddy，复用 GooeyIndicator 做粘性融合胶囊。
 // 切换组时组件会换挂载：传 fromTarget 让指示器首帧停在旧位置、下一帧滑向新位置，保持胶囊连贯。
 import { useEffect, useState, type KeyboardEvent } from 'react';
 import { GooeyIndicator } from '../motion/GooeyIndicator';
 import { motionOK } from '../motion/reduced';
 
-export type AddTarget = 'claude' | 'agy' | 'codex';
+export type AddTarget = 'claude' | 'agy' | 'codex' | 'codebuddy';
 
 export interface AddTargetSegProps {
   target: AddTarget;
@@ -13,6 +13,8 @@ export interface AddTargetSegProps {
   agyDisabled?: boolean;
   /** 本机没装 Codex CLI：禁用 Codex 选项并给出说明 */
   codexDisabled?: boolean;
+  /** 本机没装 CodeBuddy Code：禁用 CodeBuddy 选项并给出说明 */
+  codebuddyDisabled?: boolean;
   /** 从另一组切过来时的旧值，用于触发胶囊滑动 */
   fromTarget?: AddTarget;
 }
@@ -21,9 +23,10 @@ const TARGETS: { id: AddTarget; label: string }[] = [
   { id: 'claude', label: 'Claude' },
   { id: 'agy', label: 'Antigravity' },
   { id: 'codex', label: 'Codex' },
+  { id: 'codebuddy', label: 'CodeBuddy' },
 ];
 
-export function AddTargetSeg({ target, onChange, agyDisabled, codexDisabled, fromTarget }: AddTargetSegProps) {
+export function AddTargetSeg({ target, onChange, agyDisabled, codexDisabled, codebuddyDisabled, fromTarget }: AddTargetSegProps) {
   const [shown, setShown] = useState<AddTarget>(() => (fromTarget && fromTarget !== target && motionOK() ? fromTarget : target));
 
   useEffect(() => {
@@ -50,9 +53,9 @@ export function AddTargetSeg({ target, onChange, agyDisabled, codexDisabled, fro
       <div className="cz-sidebar__seg" role="radiogroup" aria-label="添加到">
         <GooeyIndicator activeKey={shown} selector=".cz-sidebar__seg-btn.is-on" />
         {TARGETS.map((o) => {
-          const disabled = (o.id === 'agy' && !!agyDisabled) || (o.id === 'codex' && !!codexDisabled);
+          const disabled = (o.id === 'agy' && !!agyDisabled) || (o.id === 'codex' && !!codexDisabled) || (o.id === 'codebuddy' && !!codebuddyDisabled);
           const on = target === o.id;
-          const disabledTip = o.id === 'agy' ? '没有安装 Antigravity CLI' : o.id === 'codex' ? '没有安装 Codex CLI' : undefined;
+          const disabledTip = o.id === 'agy' ? '没有安装 Antigravity CLI' : o.id === 'codex' ? '没有安装 Codex CLI' : o.id === 'codebuddy' ? '没有安装 CodeBuddy Code' : undefined;
           return (
             <button
               key={o.id}
@@ -73,6 +76,7 @@ export function AddTargetSeg({ target, onChange, agyDisabled, codexDisabled, fro
       </div>
       {agyDisabled && <div className="cz-acct-dlg__target-note">没有安装 Antigravity CLI，暂不能添加 Antigravity 账号</div>}
       {codexDisabled && <div className="cz-acct-dlg__target-note">没有安装 Codex CLI，暂不能添加 Codex 账号</div>}
+      {codebuddyDisabled && <div className="cz-acct-dlg__target-note">没有安装 CodeBuddy Code，暂不能添加 CodeBuddy 账号</div>}
     </div>
   );
 }

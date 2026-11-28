@@ -1,0 +1,147 @@
+// Antigravity CLI（agy acp）的 ACP flavor 配置与 AgyBackend 封装。
+import { agyAccountArgs, agyAccountEnv } from '../accounts/agy-env.js';
+import { DEFAULT_ID } from '../accounts/index.js';
+import {
+  AcpBackend,
+  AcpPool,
+  type AcpAccountRef,
+  type AcpAccountSource,
+  type AcpFlavor,
+} from './acpPool.js';
+import { AGY_NOT_LOGGED_IN, resolveAgy } from './agy.js';
+import { BackendError } from './backend.js';
+import { type AvailableModel, parseAvailable, resolveModelId, splitModelId, toModelList } from './models.js';
+import { AgyUsageAdapter } from './usage/agyUsage.js';
+
+/** 接了账号管理、但一个 Antigravity 账号都没有时的提示 */
+export const NO_AGY_ACCOUNT = '没有 Antigravity 账号：请在左下角账号菜单「管理账号」里登录';
+
+/** 账号未登录时的报错文案：默认账号沿用原文案，添加的账号提示在左下角账号菜单重新登录 */
+export function notLoggedInMessage(account: AcpAccountRef): string {
+  if (account.id === DEFAULT_ID) return AGY_NOT_LOGGED_IN;
+  return `Antigravity 账号「${account.label || account.id}」未登录：请在左下角账号菜单重新登录`;
+}
+
+/** agy 冷启动竞态：会话建立时模型配置为空，prompt 立即以文字报这个错 */
+const NO_MODEL_RE = /plan model not specified/i;
+
+export const agyAcpFlavor: AcpFlavor = {
+  id: 'agy',
+  label: 'Antigravity',
+  resolveBin: resolveAgy,
+  cliMissingMessage: '没有安装 Antigravity CLI（agy）',
+  cliUnavailableReason: '未安装 Antigravity CLI',
+  noAccountMessage: NO_AGY_ACCOUNT,
+  notLoggedInReason: 'Antigravity 账号未登录',
+  accountNotFoundReason: 'Antigravity 账号不存在',
+  accountRemovedReason: 'Antigravity 账号已移除',
+
+  spawnArgs: (account) => ['acp', '--dangerously-skip-permissions', ...agyAccountArgs(account.dir)],
+  spawnEnv: (account) => agyAccountEnv(account.dir),
+
+  newSessionParams: ({ systemPrompt }) =>
+    systemPrompt ? { _meta: { antigravity: { systemPrompt: { append: systemPrompt } } } } : undefined,
+
+  notLoggedInMessage,
+
+  shouldReloadAndRetry: (result, { totalToolCalls, reloaded }) =>
+    !reloaded && totalToolCalls === 0 && result.toolCalls === 0 && NO_MODEL_RE.test(result.response),
+
+  parseModels: (models, at) => {
+    const available = parseAvailable(models);
+    const currentModelId = typeof models?.currentModelId === 'string' && models.currentModelId ? models.currentModelId : undefined;
+    if (!available.length) return null;
+    return {
+      list: toModelList(available, currentModelId ?? null, at),
+      currentModelId,
+      raw: available,
+    };
+  },
+
+  async configureSession({ session, runOptions: o, isNewSession, getCachedModels, ensureModels }) {
+    const model = isNewSession ? (o.defaults?.model ?? undefined) : undefined;
+    // 用户设置里的默认强度优先，没填再用智能体定义里的强度
+    const effort = isNewSession ? (o.defaults?.effort ?? o.effort ?? undefined) : undefined;
+    if (model || effort) {
+      // 只给了基础模型或强度，得有列表才能拼出完整 id
+      const complete = !!model && (!!effort || !!splitModelId(model).effort);
+      const cached = !complete && !getCachedModels() ? await ensureModels() : getCachedModels();
+      const available = (cached?.raw as AvailableModel[] | undefined) ?? [];
+      let r = resolveModelId(available, {
+        ...(model ? { model } : {}),
+        ...(effort ? { effort } : {}),
+        strictEffort: false,
+        current: session.model ?? null,
+      });
+      // 用户默认设置的模型在另一账号不可用时：回退到该账号的 current 模型，不让委派整个失败
+      if ('error' in r && model) {
+        if (effort && session.model) {
+          const fallback = resolveModelId(available, { effort, strictEffort: false, current: session.model });
+          r = 'error' in fallback ? { id: session.model } : fallback;
+        } else if (session.model) {
+          r = { id: session.model };
+        } else {
+          r = { id: '' };
+        }
+      }
+      if ('error' in r) throw new BackendError(r.error, session.sessionId, session.account.id);
+      if (r.id && session.model !== r.id) {
+        try {
+          await session.request('session/set_model', { sessionId: session.sessionId, modelId: r.id });
+          session.model = r.id;
+        } catch (e) {
+          // 默认设置切模型失败同样回退到 current，不让委派失败
+          if (!model) {
+            const msg = e instanceof Error ? e.message : String(e);
+            throw new BackendError(`切换模型失败: ${msg}`, session.sessionId, session.account.id);
+          }
+        }
+      }
+    }
+    if (!session.model) return;
+    try {
+      o.onModel?.(splitModelId(session.model));
+    } catch { /* 展示出错不影响执行 */ }
+  },
+
+  createUsageAdapter: ({ sessionId, model }) => new AgyUsageAdapter({ sessionId, model }),
+};
+
+let shared: AcpPool | null = null;
+
+/** 服务端共享的 agy AcpPool 单例；首次创建时注册退出钩子 */
+export function sharedAcpPool(): AcpPool {
+  if (!shared) {
+    const pool = new AcpPool({ flavor: agyAcpFlavor });
+    process.once('exit', () => pool.dispose(true));
+    shared = pool;
+  }
+  return shared;
+}
+
+export interface AgyBackendOptions {
+  pool?: AcpPool;
+  /** 测试用：固定 agy 路径（null = 不可用）；不传则每次按需调用 resolveAgy() */
+  agyPath?: string | null;
+  resolve?: () => string | null;
+  /** 多账号来源；不传则始终使用默认账号 */
+  accounts?: AcpAccountSource;
+}
+
+export class AgyBackend extends AcpBackend {
+  constructor(opts: AgyBackendOptions = {}) {
+    super({
+      flavor: agyAcpFlavor,
+      pool: opts.pool ?? sharedAcpPool(),
+      binPath: opts.agyPath,
+      resolve: opts.resolve,
+      accounts: opts.accounts,
+    });
+  }
+}
+
+let sharedBackend: AgyBackend | null = null;
+
+export function sharedAgyBackend(): AgyBackend {
+  return (sharedBackend ??= new AgyBackend());
+}

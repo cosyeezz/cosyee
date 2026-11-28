@@ -3,7 +3,7 @@
 import type { Effort, SubagentAvailability, SubagentConfig, SubagentRoute } from '@cosyee/shared';
 import type { BackendDefaults, DelegateBackend } from './backend.js';
 
-const LABEL: Record<string, string> = { claude: 'Claude', agy: 'Antigravity', codex: 'Codex' };
+const LABEL: Record<string, string> = { claude: 'Claude', agy: 'Antigravity', codex: 'Codex', codebuddy: 'CodeBuddy' };
 
 export interface RouteDeps {
   backendFor(id: string): DelegateBackend | null;

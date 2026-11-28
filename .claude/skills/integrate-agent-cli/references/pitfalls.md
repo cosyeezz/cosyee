@@ -38,6 +38,10 @@
    - 修法：在 `web/src/core/reducer/live.ts` 里，如果 `delegateEnded(s, scope)` 为真就忽略这类事件。
    - 新后端如果停止后还会吐尾帧，要确认这条仍然有效。
    - 出处：`2b2bfd3`。
+9a. **取消后立刻续接，返回 cancelled**
+   - 现象：CodeBuddy 发完 `session/cancel` 后，立刻在同一会话上 prompt，会直接以 `cancelled` 返回、内容为空。即使 close + load 再试一次也一样，约 3 秒后才恢复。
+   - 修法：给 flavor 设 `cancelSettleMs`。`AcpPool` 会记下每个会话的取消时间，下次 prompt 前等够（可被 abort 打断）。
+   - 真机测试要覆盖「abort 后马上续接同一会话」。
 
 ## 沙箱、权限与递归
 
@@ -51,9 +55,25 @@
 12. **跳过权限并不等于全放行**
     - 有的 CLI 加了 `-y` 后，对 HIGH 或 CRITICAL 级别的操作仍然会询问（CodeBuddy 就是这样）。无头模式下这种询问会直接卡死。
     - 探测时要专门测一条高危命令，确认它是被拒绝、会卡住，还是有专门的放行参数。
+    - CodeBuddy ACP 的 `bypassPermissions` 模式同样会对高危命令发 `request_permission`，要换成 `fullAccess` 才完全不问。只读用 `plan` 模式，并在 `handlePermissionRequest` 里一律拒绝。
+25. **禁用工具的参数在 ACP 下不生效**
+    - 现象：CodeBuddy 用 `--acp` 启动时，`--disallowedTools` 被忽略，子代理工具照样可用。
+    - 修法：写进账号目录自己的配置文件（CodeBuddy 是 `<acct>/.codebuddy/settings.json` 的 `permissions.deny`），每次 spawn 前都确保写好。
+26. **系统提示词参数被忽略**
+    - 现象：CodeBuddy 的 `session/new` 不认 `systemPrompt` 和 `_meta`。
+    - 修法：用 flavor 的 `preparePromptText`，在新会话第一条 prompt 前面拼上角色指令。崩溃重试时也要拼。
+    - 探测时要真的问一句「你的角色指令是什么」来验证，不要只看参数被接受。
 
 ## 账号隔离
 
+13a. **凭据不在配置目录里**
+    - 现象：CodeBuddy 设了 `CODEBUDDY_CONFIG_DIR` 之后，登录凭据仍然写到 `os.homedir()` 下的 `CodeBuddyExtension/…/auth`，多账号会互相覆盖。
+    - 修法：把账号目录当成假 home。Windows 设 `USERPROFILE`，posix 设 `HOME`，并用 `GIT_CONFIG_GLOBAL` 指回真实 gitconfig，免得工具里跑的 git 丢失用户身份。
+    - 探测时要在**空 home** 里登录一次，然后 `find` 新出现的文件，确认凭据到底落在哪里。
+13b. **对已登录的 home 调 authenticate 会把它登出**
+    - 现象：CodeBuddy 的 ACP `authenticate` 会先登出当前账号，再发登录链接。在一次探测中，用户本机的登录就这样被清掉了，只好从备份恢复。
+    - 修法：网页登录**只在全新空目录里**调用。探测阶段碰本机凭据前先备份；对本机 home 只读不写。
+    - 退出登录时 CLI 可能不删凭据，只写标记文件（CodeBuddy 写的是 `.logged-out` 和 `.logout-origin.json`），判断登录态时要检查这些标记。
 13. **环境变量串号**
     - 现象：宿主环境里的 `OPENAI_API_KEY`、`CODEX_HOME`、`CLAUDE_*`、`COSYEE_*` 会覆盖掉隔离账号的设置。
     - 修法：在 `<id>-env.ts` 里**不区分大小写**地删除这些变量，再注入隔离目录（先建好 `0700` 权限的目录）。
@@ -91,4 +111,9 @@
 23. **时间单位**
     - 现象：Codex 的 `resetsAt` 是秒级时间戳。
     - 修法：小于 `1e12` 的值乘以 1000。部分推送只包含部分额度分组，要按 `limitId` 增量合并，不能整体覆盖。
+23a. **prompt 响应里没有 usage**
+    - 现象：CodeBuddy 的 `session/prompt` 返回值不带 `usage`，只有每次模型请求结束时的 `usage_update._meta.usage` 才有。
+    - 修法：用量适配器只吃 `usage_update`。测试里断言 `onUsage` 回调，不要断言 `result.usage`。
+23b. **没有额度接口时从用量帧里捎带**
+    - CodeBuddy 的 `_meta.usage.quota {model, percent, reset_at}` 是该模型的已用百分比。通过 flavor 的 sink 交给账号管理，记为「最近一次观测」，只放内存，界面上注明「无额度接口」。
 24. **credits 和 USD**：有的 CLI 用 credits 计费，不会写进 `total_cost_usd`。界面的计费类型要通过 `resolveSubagentBilling` 明确设置。

@@ -1,0 +1,476 @@
+import { EventEmitter } from 'node:events';
+import { PassThrough, Writable } from 'node:stream';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { CachePoint, DelegateEffort } from '@cosyee/shared';
+import {
+  AcpBackend,
+  AcpPool,
+  AcpRpcError,
+  type AcpAccountRef,
+  type AcpFlavor,
+  type AcpPoolOptions,
+  type AcpUsageAdapter,
+} from './delegate/acpPool.js';
+
+type Json = Record<string, any>;
+type Reply = { result: Json } | { error: Json } | 'none' | undefined;
+type Handler = (m: Json, c: FakeChild) => Reply;
+
+interface FakeChild extends EventEmitter {
+  stdout: PassThrough;
+  stderr: PassThrough;
+  stdin: Writable;
+  pid: number;
+  msgs: Json[];
+  replies: Json[];
+  send(o: Json): void;
+  reply(id: number, result: Json): void;
+  update(sessionId: string, update: Json): void;
+  methods(): string[];
+}
+
+function createFakeFlavor(overrides: Partial<AcpFlavor> = {}): AcpFlavor {
+  return {
+    id: 'mockcli',
+    label: 'MockCLI',
+    spawnArgs: (account) => ['--acp', ...(account.dir ? ['--profile', account.id] : [])],
+    spawnEnv: (account) => ({
+      ...process.env,
+      ...(account.dir ? { MOCKCLI_CONFIG_DIR: account.dir } : {}),
+    }),
+    newSessionParams: ({ systemPrompt }) =>
+      systemPrompt ? { _meta: { mockcli: { appendSystemPrompt: systemPrompt } } } : undefined,
+    loadSessionParams: ({ account }) => ({ _meta: { mockcli: { loadedFor: account.id } } }),
+    notLoggedInMessage: (account: AcpAccountRef) =>
+      account.id === 'default' ? 'MockCLI 未登录' : `MockCLI 账号「${account.label || account.id}」未登录`,
+    parseModels: (models, at) => {
+      const list: Json[] = Array.isArray(models?.availableModels) ? models.availableModels : [];
+      if (!list.length) return null;
+      const currentModelId = typeof models?.currentModelId === 'string' && models.currentModelId ? models.currentModelId : undefined;
+      const metaById = new Map<string, Json>();
+      const parsed = list.map((m) => {
+        if (m._meta) metaById.set(m.modelId, m._meta);
+        const effortOpts: Json[] = Array.isArray(m._meta?.effortOptions) ? m._meta.effortOptions : [];
+        const efforts = effortOpts.map((e) => e.value as DelegateEffort);
+        return { value: m.modelId as string, displayName: (m.name as string) || (m.modelId as string), efforts };
+      });
+      return {
+        list: {
+          models: parsed,
+          current: currentModelId ? { model: currentModelId, effort: null } : null,
+          at,
+        },
+        currentModelId,
+        raw: metaById,
+      };
+    },
+    async configureSession({ session, runOptions, isNewSession, isFirstAttempt }) {
+      if (isFirstAttempt) {
+        const modeId = runOptions.readOnly || runOptions.agentReadOnly ? 'plan' : 'bypassPermissions';
+        await session.request('session/set_mode', { sessionId: session.sessionId, modeId });
+      }
+      if (isNewSession && runOptions.defaults?.model && runOptions.defaults.model !== session.model) {
+        await session.request('session/set_model', { sessionId: session.sessionId, modelId: runOptions.defaults.model });
+        session.model = runOptions.defaults.model;
+      }
+      const effort = isNewSession ? (runOptions.defaults?.effort ?? runOptions.effort ?? null) : null;
+      if (effort) {
+        await session.request('session/set_config_option', {
+          sessionId: session.sessionId,
+          configId: 'reasoning_effort',
+          value: effort,
+        });
+      }
+      if (session.model) {
+        runOptions.onModel?.({ model: session.model, effort });
+      }
+    },
+    createUsageAdapter: ({ sessionId, model, cachedModels }): AcpUsageAdapter => {
+      const metaById = cachedModels?.raw as Map<string, Json> | undefined;
+      let ctxWin: number | null = model ? (metaById?.get(model)?.maxInputTokens ?? null) : null;
+      const reasoningById = new Map<string, number>();
+      return {
+        window: () => ctxWin,
+        reasoningOf: (id) => reasoningById.get(id) ?? 0,
+        push: (raw): CachePoint[] => {
+          const u = raw as Json;
+          if (u?.sessionUpdate !== 'usage_update') return [];
+          if (typeof u.size === 'number' && u.size > 0) ctxWin = u.size;
+          const msgId = u._meta?.['mockcli.ai/messageId'];
+          const usage = u._meta?.usage;
+          if (!msgId || !usage) return [];
+          const id = `mockcli:${sessionId}:${msgId}`;
+          const reasoning = Number(usage.completion_tokens_details?.reasoning_tokens ?? 0);
+          if (reasoning > 0) reasoningById.set(id, reasoning);
+          const read = Number(usage.prompt_tokens_details?.cached_tokens ?? 0);
+          const input = Math.max(0, Number(usage.prompt_tokens ?? 0) - read);
+          const denom = input + read;
+          return [
+            {
+              id,
+              turn: 0,
+              input,
+              create: 0,
+              read,
+              rate: denom > 0 ? (read / denom) * 100 : 0,
+              output: Number(usage.completion_tokens ?? 0),
+              ...(model ? { model } : {}),
+            },
+          ];
+        },
+      };
+    },
+    ...overrides,
+  };
+}
+
+function harness(flavor: AcpFlavor, opts: Partial<AcpPoolOptions> = {}, handler: Handler = () => undefined) {
+  const children: FakeChild[] = [];
+  let sessionCounter = 0;
+  const kill = vi.fn();
+  const spawn = vi.fn(() => {
+    const c = new EventEmitter() as FakeChild;
+    c.stdout = new PassThrough();
+    c.stderr = new PassThrough();
+    c.pid = 2000 + children.length;
+    c.msgs = [];
+    c.replies = [];
+    c.send = (o) => void c.stdout.write(JSON.stringify(o) + '\n');
+    c.reply = (id, result) => c.send({ jsonrpc: '2.0', id, result });
+    c.update = (sessionId, update) => c.send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update } });
+    c.methods = () => c.msgs.filter((m) => m.method).map((m) => m.method);
+    let buf = '';
+    c.stdin = new Writable({
+      write(chunk, _enc, cb) {
+        buf += chunk.toString();
+        let i;
+        while ((i = buf.indexOf('\n')) >= 0) {
+          const text = buf.slice(0, i);
+          buf = buf.slice(i + 1);
+          const m = JSON.parse(text);
+          c.msgs.push(m);
+          if (m.method === undefined) {
+            c.replies.push(m);
+            continue;
+          }
+          const r = handler(m, c);
+          if (r === 'none' || m.id === undefined) continue;
+          if (r && 'error' in r) c.send({ jsonrpc: '2.0', id: m.id, error: r.error });
+          else if (r) c.reply(m.id, r.result);
+          else if (m.method === 'session/new') c.reply(m.id, { sessionId: `ms${++sessionCounter}` });
+          else if (m.method === 'session/prompt') c.reply(m.id, { stopReason: 'end_turn' });
+          else c.reply(m.id, {});
+        }
+        cb();
+      },
+    });
+    children.push(c);
+    return c;
+  }) as any;
+  const pool = new AcpPool({ flavor, spawn, kill, firstUpdateMs: 10_000, cancelGraceMs: 10_000, ...opts });
+  return { pool, spawn, kill, children };
+}
+
+const pools: AcpPool[] = [];
+afterEach(() => {
+  for (const p of pools.splice(0)) p.dispose();
+});
+
+describe('通用 AcpFlavor 抽象', () => {
+  it('spawnArgs / spawnEnv / newSessionParams / configureSession / parseModels / createUsageAdapter 全部正确触发', async () => {
+    const flavor = createFakeFlavor();
+    const modelsPayload = {
+      currentModelId: 'glm-5',
+      availableModels: [
+        {
+          modelId: 'glm-5',
+          name: 'GLM-5',
+          _meta: {
+            maxInputTokens: 200000,
+            effortOptions: [
+              { value: 'low', name: 'Low' },
+              { value: 'high', name: 'High' },
+            ],
+            credits: 1,
+          },
+        },
+        {
+          modelId: 'deepseek-v3',
+          name: 'DeepSeek V3',
+          _meta: { maxInputTokens: 128000, effortOptions: [] },
+        },
+      ],
+    };
+
+    const { pool, spawn, children } = harness(flavor, {}, (m, c) => {
+      if (m.method === 'session/new') return { result: { sessionId: 'cb-1', models: modelsPayload } };
+      if (m.method === 'session/prompt') {
+        c.update('cb-1', {
+          sessionUpdate: 'usage_update',
+          used: 1500,
+          size: 200000,
+          _meta: {
+            'mockcli.ai/messageId': 'msg-1',
+            usage: {
+              prompt_tokens: 1000,
+              completion_tokens: 500,
+              prompt_tokens_details: { cached_tokens: 400 },
+              completion_tokens_details: { reasoning_tokens: 120 },
+            },
+          },
+        });
+        c.update('cb-1', { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } });
+        return { result: { stopReason: 'end_turn' } };
+      }
+      return undefined;
+    });
+    pools.push(pool);
+
+    const acc: AcpAccountRef = { id: 'acc-cb', dir: '/tmp/cb-acc', label: '测试号' };
+    const reportedModels: unknown[] = [];
+    const reportedUsage: Array<{ point: CachePoint; window: number | null; extra?: { reasoning?: number } }> = [];
+
+    const res = await pool.run({
+      binPath: 'mockcli',
+      cwd: process.cwd(),
+      account: acc,
+      prompt: '写代码',
+      systemPrompt: '你是专家',
+      readOnly: true,
+      defaults: { model: 'deepseek-v3', effort: 'high' },
+      signal: new AbortController().signal,
+      onModel: (m) => reportedModels.push(m),
+      onUsage: (point, window, extra) => reportedUsage.push({ point, window, extra }),
+    });
+
+    expect(res).toMatchObject({ stopReason: 'end_turn', response: 'done', sessionId: 'cb-1', accountId: 'acc-cb' });
+
+    // 验证 spawn 参数与 env
+    const [, args, spawnOpts] = spawn.mock.calls[0]!;
+    expect(args).toEqual(['--acp', '--profile', 'acc-cb']);
+    expect(spawnOpts.env.MOCKCLI_CONFIG_DIR).toBe('/tmp/cb-acc');
+
+    // 验证 session/new 附加参数
+    const newReq = children[0]!.msgs.find((m) => m.method === 'session/new')!;
+    expect(newReq.params).toEqual({
+      cwd: process.cwd(),
+      mcpServers: [],
+      _meta: { mockcli: { appendSystemPrompt: '你是专家' } },
+    });
+
+    // 验证 configureSession 调用了 set_mode / set_model / set_config_option
+    expect(children[0]!.methods()).toEqual([
+      'initialize',
+      'session/new',
+      'session/set_mode',
+      'session/set_model',
+      'session/set_config_option',
+      'session/prompt',
+    ]);
+    expect(children[0]!.msgs[2]!.params).toEqual({ sessionId: 'cb-1', modeId: 'plan' });
+    expect(children[0]!.msgs[3]!.params).toEqual({ sessionId: 'cb-1', modelId: 'deepseek-v3' });
+    expect(children[0]!.msgs[4]!.params).toEqual({ sessionId: 'cb-1', configId: 'reasoning_effort', value: 'high' });
+    expect(reportedModels).toEqual([{ model: 'deepseek-v3', effort: 'high' }]);
+
+    // 验证 parseModels 缓存生效（非后缀分组）
+    const list = await pool.models({ binPath: 'mockcli', cwd: process.cwd(), account: acc });
+    expect(list.models).toEqual([
+      { value: 'glm-5', displayName: 'GLM-5', efforts: ['low', 'high'] },
+      { value: 'deepseek-v3', displayName: 'DeepSeek V3', efforts: [] },
+    ]);
+    expect(list.current).toEqual({ model: 'glm-5', effort: null });
+
+    // 验证 createUsageAdapter 逐次增量 usage + reasoning
+    expect(reportedUsage).toHaveLength(1);
+    expect(reportedUsage[0]!.window).toBe(200000);
+    expect(reportedUsage[0]!.extra).toEqual({ reasoning: 120 });
+    expect(reportedUsage[0]!.point).toMatchObject({
+      id: 'mockcli:cb-1:msg-1',
+      input: 600,
+      read: 400,
+      output: 500,
+      rate: 40,
+      model: 'deepseek-v3',
+    });
+  });
+
+  it('认证失败识别：JSON-RPC error data.category === "auth" 与自定义 isAuthStderr 均上抛为 notLoggedInMessage', async () => {
+    const isAuthErrorSpy = vi.fn((err: unknown) => {
+      return err instanceof AcpRpcError && (err.data as Json)?.category === 'auth';
+    });
+    const flavor = createFakeFlavor({
+      isAuthError: isAuthErrorSpy,
+      isAuthStderr: (s) => /TOKEN_EXPIRED/.test(s),
+    });
+
+    // Case 1: session/new 返回 { code: -32000, message: '...', data: { category: 'auth' } }（即使 message 不含 auth）
+    const h1 = harness(flavor, {}, (m) =>
+      m.method === 'session/new' ? { error: { code: -32000, message: 'Unauthorized', data: { category: 'auth' } } } : undefined,
+    );
+    pools.push(h1.pool);
+    const acc: AcpAccountRef = { id: 'acc-1', dir: '/tmp/a1', label: '团队号' };
+    await expect(
+      h1.pool.run({ binPath: 'mockcli', cwd: process.cwd(), account: acc, prompt: 'hi', signal: new AbortController().signal }),
+    ).rejects.toThrow('MockCLI 账号「团队号」未登录');
+    expect(isAuthErrorSpy).toHaveBeenCalled();
+
+    // Case 2: 默认 isAuthError 也能直接识别 data.category === 'auth'
+    const defaultAuthFlavor = createFakeFlavor();
+    const h2 = harness(defaultAuthFlavor, {}, (m) =>
+      m.method === 'session/new' ? { error: { code: -32000, message: 'Need credentials', data: { category: 'auth' } } } : undefined,
+    );
+    pools.push(h2.pool);
+    await expect(
+      h2.pool.run({ binPath: 'mockcli', cwd: process.cwd(), prompt: 'hi', signal: new AbortController().signal }),
+    ).rejects.toThrow('MockCLI 未登录');
+
+    // Case 3: 自定义 isAuthStderr
+    const h3 = harness(flavor, {}, (m) => (m.method === 'session/prompt' ? 'none' : undefined));
+    pools.push(h3.pool);
+    const p = h3.pool
+      .run({ binPath: 'mockcli', cwd: process.cwd(), account: acc, prompt: 'hi', signal: new AbortController().signal })
+      .catch((e) => e);
+    await new Promise((r) => setTimeout(r, 20));
+    h3.children[0]!.stderr.write('FATAL: TOKEN_EXPIRED\n');
+    expect((await p).message).toBe('MockCLI 账号「团队号」未登录');
+  });
+
+  it('自定义 handlePermissionRequest、loadSessionParams 与 shouldReloadAndRetry', async () => {
+    const handlePermissionRequest = vi.fn((params: Json) => ({
+      outcome: { outcome: 'selected', optionId: params.options?.[0]?.optionId ?? 'custom-allow' },
+    }));
+    const shouldReloadAndRetry = vi.fn((result, ctx) => !ctx.reloaded && result.response.includes('RETRY_ME'));
+    const flavor = createFakeFlavor({ handlePermissionRequest, shouldReloadAndRetry });
+
+    let promptCount = 0;
+    const { pool, children } = harness(flavor, {}, (m, c) => {
+      if (m.method === 'session/prompt') {
+        promptCount++;
+        if (promptCount === 1) {
+          c.send({
+            jsonrpc: '2.0',
+            id: 99,
+            method: 'session/request_permission',
+            params: { sessionId: m.params.sessionId, options: [{ optionId: 'opt-1', kind: 'allow_always' }] },
+          });
+          c.update(m.params.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'RETRY_ME' } });
+        } else {
+          c.update(m.params.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'SUCCESS' } });
+        }
+        return { result: { stopReason: 'end_turn' } };
+      }
+      return undefined;
+    });
+    pools.push(pool);
+
+    const acc: AcpAccountRef = { id: 'acc-x', dir: '/tmp/x' };
+    const r = await pool.run({
+      binPath: 'mockcli',
+      cwd: process.cwd(),
+      account: acc,
+      prompt: 'test',
+      signal: new AbortController().signal,
+    });
+
+    expect(r.response).toBe('SUCCESS');
+    expect(handlePermissionRequest).toHaveBeenCalledTimes(1);
+    expect(children[0]!.replies.find((x) => x.id === 99)?.result).toEqual({
+      outcome: { outcome: 'selected', optionId: 'opt-1' },
+    });
+    expect(shouldReloadAndRetry).toHaveBeenCalledTimes(2);
+    const loadReq = children[0]!.msgs.find((m) => m.method === 'session/load')!;
+    expect(loadReq.params).toEqual({
+      sessionId: 'ms1',
+      cwd: process.cwd(),
+      mcpServers: [],
+      _meta: { mockcli: { loadedFor: 'acc-x' } },
+    });
+  });
+
+  it('cancelSettleMs：会话取消后，下一次在同一会话上 prompt 要等够收尾时间', async () => {
+    const flavor = createFakeFlavor({ cancelSettleMs: 300 });
+    let pendingPrompt: number | undefined;
+    const times: Record<string, number[]> = { cancel: [], prompt: [] };
+    const { pool, children } = harness(flavor, {}, (m, c) => {
+      if (m.method === 'session/prompt') {
+        times.prompt!.push(Date.now());
+        if (pendingPrompt === undefined && times.prompt!.length === 1) {
+          pendingPrompt = m.id;
+          return 'none';
+        }
+        return { result: { stopReason: 'end_turn' } };
+      }
+      if (m.method === 'session/cancel') {
+        times.cancel!.push(Date.now());
+        if (pendingPrompt !== undefined) c.reply(pendingPrompt, { stopReason: 'cancelled' });
+      }
+      return undefined;
+    });
+    pools.push(pool);
+    const ac = new AbortController();
+    let sid = '';
+    const first = pool.run({
+      binPath: 'mockcli',
+      cwd: process.cwd(),
+      prompt: 'long',
+      signal: ac.signal,
+      onSession: (id) => void (sid = id),
+    });
+    await vi.waitFor(() => expect(children[0]?.methods()).toContain('session/prompt'));
+    ac.abort();
+    await expect(first).rejects.toThrow(/取消/);
+    const r = await pool.run({ binPath: 'mockcli', cwd: process.cwd(), prompt: 'next', sessionId: sid, signal: new AbortController().signal });
+    expect(r.stopReason).toBe('end_turn');
+    expect(times.prompt!.length).toBe(2);
+    expect(times.prompt![1]! - times.cancel![0]!).toBeGreaterThanOrEqual(280);
+
+    // 已经等过一次，再跑不重复等待
+    const t0 = Date.now();
+    const r3 = await pool.run({ binPath: 'mockcli', cwd: process.cwd(), prompt: 'x', sessionId: sid, signal: new AbortController().signal });
+    expect(r3.stopReason).toBe('end_turn');
+    expect(Date.now() - t0).toBeLessThan(250);
+  });
+
+  it('AcpBackend 通用后端：availability / accountAvailability / run / prewarm / hold', async () => {
+    const flavor = createFakeFlavor();
+    const { pool, spawn } = harness(flavor);
+    pools.push(pool);
+
+    const noCli = new AcpBackend({ flavor, pool, binPath: null });
+    expect(noCli.id).toBe('mockcli');
+    expect(noCli.label).toBe('MockCLI');
+    expect(noCli.available()).toBe(false);
+    expect(noCli.availability()).toEqual({ ok: false, reason: '未安装 MockCLI CLI' });
+
+    const acc1: AcpAccountRef = { id: 'a1', dir: '/tmp/a1', label: '一号' };
+    let loggedIn: boolean | null = true;
+    const backend = new AcpBackend({
+      flavor,
+      pool,
+      binPath: 'mockcli',
+      accounts: {
+        activeAccount: () => acc1,
+        accountFor: (id) => (id === 'a1' ? acc1 : null),
+        isLoggedIn: () => loggedIn,
+        isAccountLoggedIn: (id) => (id === 'a1' ? loggedIn : null),
+      },
+    });
+
+    expect(backend.available()).toBe(true);
+    expect(backend.accountAvailability('a1')).toEqual({ ok: true });
+    expect(backend.accountAvailability('missing')).toEqual({ ok: false, reason: 'MockCLI 账号已移除' });
+
+    loggedIn = false;
+    expect(backend.availability()).toEqual({ ok: false, reason: 'MockCLI 账号未登录' });
+    expect(backend.accountAvailability('a1')).toEqual({ ok: false, reason: 'MockCLI 账号未登录' });
+
+    loggedIn = true;
+    const release = backend.hold(process.cwd());
+    backend.prewarm(process.cwd());
+    expect(spawn).toHaveBeenCalledTimes(1);
+    const res = await backend.run({ cwd: process.cwd(), prompt: 'hello', signal: new AbortController().signal });
+    expect(res.stopReason).toBe('end_turn');
+    expect(res.accountId).toBe('a1');
+    release();
+  });
+});

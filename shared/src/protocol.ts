@@ -189,9 +189,9 @@ export interface CliModelList {
 export type SubagentMode = 'native' | 'delegate';
 export const SUBAGENT_MODES: readonly SubagentMode[] = ['native', 'delegate'];
 
-/** 委派后端：claude = Claude CLI（无头 claude -p）；agy = Antigravity（agy acp）；codex = OpenAI Codex（codex app-server） */
-export type DelegateBackendId = 'claude' | 'agy' | 'codex';
-export const DELEGATE_BACKEND_IDS: readonly DelegateBackendId[] = ['claude', 'agy', 'codex'];
+/** 委派后端：claude = Claude CLI（无头 claude -p）；agy = Antigravity（agy acp）；codex = OpenAI Codex（codex app-server）；codebuddy = 腾讯 CodeBuddy Code（codebuddy --acp） */
+export type DelegateBackendId = 'claude' | 'agy' | 'codex' | 'codebuddy';
+export const DELEGATE_BACKEND_IDS: readonly DelegateBackendId[] = ['claude', 'agy', 'codex', 'codebuddy'];
 
 /**
  * 委派路线：某个代理类型由哪个后端的哪个账号、用什么模型执行。
@@ -199,6 +199,7 @@ export const DELEGATE_BACKEND_IDS: readonly DelegateBackendId[] = ['claude', 'ag
  *   effort null = 跟随主会话（仅允许 Effort）。
  * - agy：accountId 是 AgyAccountEntry.id；model 是基础模型（DelegateModel.value），null = 用 agy 自己的默认；effort null = 默认。
  * - codex：accountId 是 CodexAccountEntry.id；model 是模型 id，null = 用该账号的默认模型；effort null = 默认（支持 DelegateEffort）。
+ * - codebuddy：accountId 是 CodeBuddyAccountEntry.id；model 是模型 id，null = 用该账号的默认模型；effort null = 默认（按模型支持的档位就近取）。
  * 生效优先级：类型自己的路线 > 智能体定义里的 model / effort > 默认路线。
  */
 export interface SubagentRoute {
@@ -274,7 +275,7 @@ export interface SubagentAccountOption {
   /** 显示名（备注名 > 登录名） */
   label: string;
   /** 分组：Claude 订阅 / API / Kiro / Antigravity / Codex */
-  group: 'claude' | 'api' | 'kiro' | 'agy' | 'codex';
+  group: 'claude' | 'api' | 'kiro' | 'agy' | 'codex' | 'codebuddy';
 }
 
 export interface SubagentState {
@@ -301,7 +302,7 @@ export interface DelegateModel {
 }
 
 /**
- * GET /api/delegate/models?backend=claude|agy|codex&account=<账号 id>&cwd=（?refresh=1 强制重新拉取）：该委派账号可用的模型。
+ * GET /api/delegate/models?backend=claude|agy|codex|codebuddy&account=<账号 id>&cwd=（?refresh=1 强制重新拉取）：该委派账号可用的模型。
  * 不传 backend = agy；不传 account = 该后端的当前账号。后端未安装 / 账号未登录时返回 503 + 错误信息。
  */
 export interface DelegateModelList {
@@ -456,9 +457,28 @@ export interface CodexCliStatus {
   job: { kind: 'install' | 'update'; state: 'running' | 'failed'; error: string | null } | null;
 }
 
+/** 腾讯 CodeBuddy Code CLI（codebuddy）本体的版本与运行情况；字段语义同 CodexCliStatus */
+export interface CodeBuddyCliStatus {
+  installed: boolean;
+  /** COSYEE_CODEBUDDY 指定的程序：只显示，不安装 / 升级 */
+  custom: boolean;
+  /** 安装方式：npm 全局包 / 其它（官方安装包、包管理器）/ 自定义路径；没装为 undefined */
+  installKind?: 'npm' | 'standalone' | 'custom';
+  version: string | null;
+  /** npm 上的最新版；没查过或查不到 = null */
+  latest: string | null;
+  updateAvailable: boolean;
+  checkedAt: number | null;
+  checkError: string | null;
+  /** Cosyee 持有的 codebuddy --acp 常驻进程数，其中正在执行任务的数量 */
+  processes: number;
+  busy: number;
+  job: { kind: 'install' | 'update'; state: 'running' | 'failed'; error: string | null } | null;
+}
+
 /** 本机组件：Claude CLI、kiro.rs 引擎、Antigravity CLI、Codex CLI、内置浏览器（agent-browser）、cosyee 服务端 */
-export type ComponentId = 'claude' | 'kiro' | 'agy' | 'codex' | 'browser' | 'server';
-export const COMPONENT_IDS: readonly ComponentId[] = ['claude', 'kiro', 'agy', 'codex', 'browser', 'server'];
+export type ComponentId = 'claude' | 'kiro' | 'agy' | 'codex' | 'codebuddy' | 'browser' | 'server';
+export const COMPONENT_IDS: readonly ComponentId[] = ['claude', 'kiro', 'agy', 'codex', 'codebuddy', 'browser', 'server'];
 
 /** 本机组件的版本与自动更新状态（GET /api/components） */
 export interface ComponentStatus {
@@ -717,6 +737,64 @@ export interface CodexAccountList {
   duplicates?: number;
 }
 
+/**
+ * CodeBuddy 账号的添加方式：
+ * - browser = 后台起一个隔离的 codebuddy --acp 走官方网页登录（给出登录链接，登录完自动结束）；
+ * - importLocal = 复制本机 CodeBuddy 已有的登录（不用再登录一次；复制后两边共用同一个登录会话）。
+ */
+export type CodeBuddyLoginMethod = 'browser' | 'importLocal';
+
+/** CodeBuddy 账号列表里的一项；委派任务用。不含令牌、手机号；昵称只用来显示。 */
+export interface CodeBuddyAccountEntry {
+  /** 在 Cosyee 里添加的账号 id（各自独立的数据目录）；没有「本机默认账号」 */
+  id: string;
+  /** 用户起的备注名；没填为空，界面显示昵称 */
+  label: string;
+  /** 账号类型 / 企业名（如「个人版」「某某企业」）；还没读到为 null */
+  plan: string | null;
+  /** 账号目录里有没有有效的凭据文件（不起进程判断） */
+  loggedIn: boolean | null;
+  /** 新的委派任务用这个账号 */
+  active: boolean;
+  /** 恒为 false（没有本机默认账号，字段与其它后端保持一致） */
+  isDefault: boolean;
+  /** 正在用该账号执行的委派任务数 */
+  running: number;
+  /** 登录的 CodeBuddy 昵称；读不到为 null。没起备注名时用它当标题 */
+  nickname?: string | null;
+  /** 怎么加进来的：复制本机登录 / 网页登录；旧数据没有 */
+  source?: CodeBuddyLoginMethod | null;
+  /**
+   * 额度：CodeBuddy 没有查询额度的接口，这里是委派时从用量帧里观测到的各计费模型已用百分比（最近一次，只在内存里）；
+   * 还没观测到为空数组。
+   */
+  quota?: CodeBuddyQuotaObserved[];
+}
+
+/** 委派时观测到的某个计费模型额度 */
+export interface CodeBuddyQuotaObserved {
+  /** 计费模型名（如 hy4-flash） */
+  model: string;
+  /** 已用百分比 0–100 */
+  percent: number;
+  /** 重置时间（毫秒时间戳）；未知为 null */
+  resetAt: number | null;
+  /** 观测时间 */
+  at: number;
+}
+
+export interface CodeBuddyAccountList {
+  /** 本机装了 codebuddy；没装时 list 为空，不能添加 */
+  installed: boolean;
+  list: CodeBuddyAccountEntry[];
+  /** 当前正在进行的登录，没有为 null */
+  login: AccountLogin | null;
+  /** 本机 CodeBuddy 已登录、可以直接复制登录（只看凭据文件是否存在且有效，不读令牌内容） */
+  localImport: { available: boolean; nickname: string | null; added: boolean };
+  /** list() 去重时隐藏的重复条目数；没有时省略或为 0 */
+  duplicates?: number;
+}
+
 export interface PickedItem {
   path: string;
   kind: 'file' | 'folder';
@@ -821,7 +899,7 @@ export interface SubagentCost {
   /** meta 里的 agentType，如 general-purpose / web-fetch；压缩等内部任务可能没有 */
   agentType?: string;
   /** 来源后端：native = 原生 Claude 子代理；其余为委派后端 */
-  source?: 'native' | 'claude' | 'codex' | 'agy';
+  source?: 'native' | 'claude' | 'codex' | 'agy' | 'codebuddy';
   /** 有 usage 的请求数 */
   requests: number;
   /** 能定价的请求的花费 */
@@ -1113,6 +1191,15 @@ export interface UsageInfo {
 // POST /api/agy-accounts/login/:loginId/cancel → { ok: true }
 // POST /api/agy-accounts/remove {id}        → { ok: true }   移除账号并删除它的数据目录；正在登录 / 有执行中任务的不能移除（409）；移除当前账号后自动换到下一个
 // POST /api/agy-accounts/label {id, label}  → { ok: true }   修改备注名
+// GET  /api/codebuddy-accounts              → CodeBuddyAccountList   在 Cosyee 里添加的 CodeBuddy 账号；登录状态看隔离目录里的凭据文件，
+//                                             昵称 / 账号类型后台用 _codebuddy.ai/getUserInfo 探测（不调用模型），变化时广播 codebuddy.changed
+// POST /api/codebuddy-accounts/switch {id}  → { ok: true }   新的委派任务改用该账号
+// POST /api/codebuddy-accounts/login {method, label?, accountId?} → AccountLogin   method = browser（网页登录，给出链接）或 importLocal（复制本机登录，立即完成）
+// GET  /api/codebuddy-accounts/login/:loginId → AccountLogin
+// POST /api/codebuddy-accounts/login/:loginId/cancel → { ok: true }
+// POST /api/codebuddy-accounts/remove {id}  → { ok: true }   移除账号并删除它的数据目录；正在登录 / 有执行中任务的不能移除（409）
+// POST /api/codebuddy-accounts/dedupe       → AccountDedupeResult
+// POST /api/codebuddy-accounts/label {id, label} → { ok: true }
 // POST /api/pick {mode?: 'mixed'|'files'|'folders'} → { items: PickedItem[]; supportsMixed: boolean }   系统对话框，仅本机连接
 // GET  /api/browse?path=                    → BrowseDir   网页版选择窗口（远程连接）：列出服务端目录
 // POST /api/pick/paths {paths: string[]}    → { items: PickedItem[]; supportsMixed: true }   登记网页里选好的路径
@@ -1420,6 +1507,7 @@ export type ServerMsg =
   /** Antigravity 账号列表 / 当前账号 / 登录状态变了：前端重取列表，并丢掉缓存的委派模型列表 */
   | { t: 'agy.changed' }
   | { t: 'codex.changed' }
+  | { t: 'codebuddy.changed' }
   /** 子代理配置或可用性变了（任一窗口改了设置、开关了代理类型、后端装上 / 卸载 / 登录状态变化）：前端重新 GET /api/subagents */
   | { t: 'subagents.changed' }
   /** 2FA 条目 / 分组 / 标签 / 同步状态变化：前端重新 GET /api/2fa/data */

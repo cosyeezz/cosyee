@@ -1,6 +1,6 @@
 // 前端访问后端的唯一入口。UI 组件只调用这里的函数；开发阶段可以用 web/src/mock 下的数据代替。
 import type {
-  AgyAccountList, BrowserHistoryItem, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, AccountMode, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, LedgerBackend, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SkillContent, SkillMode, SpeechKind, SpeechStatus, SubagentConfig, SubagentState, TtsPrepared, SubagentCost, ToolStats, UsageInfo, Workspace,
+  AgyAccountList, BrowserHistoryItem, CodeBuddyAccountList, CodeBuddyLoginMethod, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, AccountMode, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, LedgerBackend, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SkillContent, SkillMode, SpeechKind, SpeechStatus, SubagentConfig, SubagentState, TtsPrepared, SubagentCost, ToolStats, UsageInfo, Workspace,
 } from '@cosyee/shared';
 import { localPathHref } from '@cosyee/shared';
 import type {
@@ -159,7 +159,7 @@ export const api = {
     req<{ ok: true; state: SubagentState }>('POST', `/api/subagents${cwd ? `?${q({ cwd })}` : ''}`, c),
   /** 委派后端的可用模型；后端未安装 / 未登录时抛错 */
   /** 委派后端的模型列表：backend 缺省为 agy，account 缺省为该后端当前账号 */
-  delegateModels: (o: { backend?: 'claude' | 'agy' | 'codex'; account?: string | null; refresh?: boolean } = {}) => {
+  delegateModels: (o: { backend?: DelegateBackendId; account?: string | null; refresh?: boolean } = {}) => {
     const q = new URLSearchParams();
     if (o.backend) q.set('backend', o.backend);
     if (o.account) q.set('account', o.account);
@@ -211,6 +211,17 @@ export const api = {
   removeAgyAccount: (id: string) => reqDetailed<{ ok: true }>('POST', '/api/agy-accounts/remove', { id }),
   dedupeAgyAccounts: () => req<AccountDedupeResult>('POST', '/api/agy-accounts/dedupe', {}),
   setAgyLabel: (id: string, label: string) => req<{ ok: true }>('POST', '/api/agy-accounts/label', { id, label }),
+  /** CodeBuddy Code 多账号：列表、切换、登录（网页登录 / 复制本机登录）、取消、移除、去重、改备注名 */
+  codebuddyAccounts: (refresh = false) =>
+    req<CodeBuddyAccountList>('GET', refresh ? '/api/codebuddy-accounts?refresh=1' : '/api/codebuddy-accounts'),
+  switchCodeBuddyAccount: (id: string) => req<{ ok: true }>('POST', '/api/codebuddy-accounts/switch', { id }),
+  startCodeBuddyLogin: (o: { method: CodeBuddyLoginMethod; label?: string; accountId?: string }) =>
+    reqDetailed<AccountLogin>('POST', '/api/codebuddy-accounts/login', o),
+  codebuddyLogin: (loginId: string) => reqDetailed<AccountLogin>('GET', `/api/codebuddy-accounts/login/${encodeURIComponent(loginId)}`),
+  cancelCodeBuddyLogin: (loginId: string) => req<{ ok: true }>('POST', `/api/codebuddy-accounts/login/${encodeURIComponent(loginId)}/cancel`, {}),
+  removeCodeBuddyAccount: (id: string) => reqDetailed<{ ok: true }>('POST', '/api/codebuddy-accounts/remove', { id }),
+  dedupeCodeBuddyAccounts: () => req<AccountDedupeResult>('POST', '/api/codebuddy-accounts/dedupe', {}),
+  setCodeBuddyLabel: (id: string, label: string) => req<{ ok: true }>('POST', '/api/codebuddy-accounts/label', { id, label }),
   /** OpenAI Codex 多账号：列表、切换、登录（设备码 / 浏览器 / API Key）、取消、移除、去重、改备注名 */
   codexAccounts: (refresh = false) =>
     req<CodexAccountList>('GET', refresh ? '/api/codex-accounts?refresh=1' : '/api/codex-accounts'),

@@ -1,6 +1,6 @@
 // 账号弹层（AccountMenu）和管理面板（AccountManager）共用的小工具与小组件。
 import { useState, type CSSProperties } from 'react';
-import type { AccountApiInfo, AccountDedupeResult, AccountEntry, AccountLogin, AgyAccountEntry, CodexAccountEntry } from '@cosyee/shared';
+import type { AccountApiInfo, AccountDedupeResult, AccountEntry, AccountLogin, AgyAccountEntry, CodeBuddyAccountEntry, CodexAccountEntry } from '@cosyee/shared';
 import { Icon } from '../icons/Icon';
 import { avatarColor, avatarInitial } from './avatar';
 
@@ -57,6 +57,12 @@ export function agyRemoveBlock(a: AgyAccountEntry): string | null {
   return null;
 }
 
+/** CodeBuddy 账号不能移除的原因（和服务端一致）；能移除返回 null */
+export function codebuddyRemoveBlock(a: CodeBuddyAccountEntry): string | null {
+  if (a.running > 0) return `有 ${a.running} 个委派任务正在执行，结束后才能移除`;
+  return null;
+}
+
 /** Codex 账号不能移除的原因（和服务端一致）；能移除返回 null */
 export function codexRemoveBlock(a: CodexAccountEntry): string | null {
   if (a.isDefault) return '默认账号不能移除';
@@ -102,6 +108,20 @@ export function agySubtitle(a: AgyAccountEntry): string {
   const parts: string[] = [];
   if (a.running > 0) parts.push(`${a.running} 个执行中`);
   if (a.email && a.email !== agyTitle(a)) parts.push(a.email);
+  if (a.loggedIn === false) parts.push('需要登录');
+  return parts.join(' · ');
+}
+
+/** CodeBuddy 标题：备注名 → 昵称 → 「CodeBuddy 账号」 */
+export function codebuddyTitle(a: CodeBuddyAccountEntry): string {
+  return a.label || a.nickname || 'CodeBuddy 账号';
+}
+
+/** CodeBuddy 副标题：N 个执行中 · 昵称（标题是备注名时）· 需要登录 */
+export function codebuddySubtitle(a: CodeBuddyAccountEntry): string {
+  const parts: string[] = [];
+  if (a.running > 0) parts.push(`${a.running} 个执行中`);
+  if (a.nickname && a.nickname !== codebuddyTitle(a)) parts.push(a.nickname);
   if (a.loggedIn === false) parts.push('需要登录');
   return parts.join(' · ');
 }

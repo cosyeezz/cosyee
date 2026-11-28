@@ -80,6 +80,7 @@ const ACCOUNT_GROUPS: { group: SubagentAccountOption['group']; label: string; br
   { group: 'kiro', label: 'Kiro', brand: 'kiro' },
   { group: 'agy', label: 'Antigravity', brand: 'agy' },
   { group: 'codex', label: 'Codex', brand: 'codex' },
+  { group: 'codebuddy', label: 'CodeBuddy', brand: 'codebuddy' },
 ];
 
 const brandOf = (group: SubagentAccountOption['group']): BrandKind =>
@@ -358,7 +359,7 @@ function buildRouteControls(o: {
     return { modelLabel, effortText, modelItems, effortItems, showEffort, onOpenModel: openClaude, onOpenEffort: openClaude };
   }
 
-  // agy / codex 委派后端：按需拉取模型列表
+  // agy / codex / codebuddy 委派后端：按需拉取模型列表
   const entry = delegateModels?.[delegateCacheKey(route.backend, route.accountId)];
   const list = entry?.list ?? null;
   const error = entry?.error ?? null;

@@ -29,27 +29,35 @@
 - 组件：`codexCli.ts` 用 npm 绝对路径升级，升级后调用 `retireAll()`。
 - 提交：`57393d3`（完整接入）、`d69e8c8`。
 
-### CodeBuddy Code（`codebuddy`，暂定 id）— 探测中（2026-11-28）
-- 包：`@tencent-ai/codebuddy-code`，bin 为 `codebuddy`、`cbc`（还有 `codebuddy-code`）。本机测试版本 2.184.0，npm 最新 2.187.0。自带 `codebuddy update` 和 `install` 子命令。
-- **隔离：`CODEBUDDY_CONFIG_DIR` 已实测生效**。指向空目录后，CLI 会在里面建 `channels/`、`local_storage/`、`logs/`、`projects/`、`sessions/` 等。凭据会不会进钥匙串还没确认：包里引用了 keytar，另外有 `CODEBUDDY_CREDENTIALS_IN_MEMORY`。
-  - 需要从宿主环境剥离的变量（候选）：`CODEBUDDY_API_KEY`、`CODEBUDDY_AUTH_TOKEN`、`CODEBUDDY_HOME`、`CODEBUDDY_CONFIG_DIR`、`CODEBUDDY_AUTH_SNAPSHOT_PATH`。
+### CodeBuddy Code（`codebuddy`）— 已接入（2026-11-28，CLI 2.187.0）
+- 包：`@tencent-ai/codebuddy-code`，bin 为 `codebuddy` / `cbc` / `codebuddy-code`。入口是 node 脚本，`codebuddySpawnSpec` 用 node 直接跑，不经过 `.cmd` 垫片。
+- 协议：ACP，启动命令 `codebuddy --acp`。复用通用 `AcpPool` 加 `codebuddyAcpFlavor`（`delegate/codebuddyAcp.ts`）。agy 也已经改成 `agyAcpFlavor`，新的 ACP 类 CLI 照这两个写一个 flavor 即可。
+- **账号隔离（关键）**：
+  - 凭据**不在** `CODEBUDDY_CONFIG_DIR` 里，而是按 `os.homedir()` 定位：`<home>/AppData/Local/CodeBuddyExtension/Data/Public/auth/Tencent-Cloud.coding-copilot.info`（macOS 在 `~/Library/Application Support/…`，Linux 在 `~/.local/share/…`）。
+  - 所以要把每个账号目录当作假 home：Windows 设 `USERPROFILE`，其它平台设 `HOME`，并用 `GIT_CONFIG_GLOBAL` 指回真实的 gitconfig；同时设 `CODEBUDDY_CONFIG_DIR=<acct>/.codebuddy`。
+  - 剥离的变量：`CODEBUDDY_API_KEY`、`_AUTH_TOKEN`、`_HOME`、`_CONFIG_DIR`、`_AUTH_SNAPSHOT_PATH`、`_CREDENTIALS_IN_MEMORY`、`_BASE_URL`、`_INTERNET_ENVIRONMENT`。
+  - 退出登录时 CLI 不删凭据，而是写 `.logged-out` 和 `.logout-origin.json` 两个标记；判断登录态时要检查它们。
 - **登录**：
-  - 没有 `login` 子命令，TUI 里用 `/login`。
-  - ACP `initialize` 返回的 `authMethods` 有：`iOA`、`external`（Google/Github）、`internal`（微信）、`selfhosted`（企业域名）。要走 ACP 的 `authenticate` 驱动登录，**返回什么还没测**（url？本地回调？自动弹浏览器？）。
-  - 另外支持 `CODEBUDDY_API_KEY` 环境变量。
-- **登录态探测**：ACP `session/new` 在未登录时返回 `{code:-32000, message:"Authentication required", data:{category:"auth"}}`，不调用模型。`-p` 模式下未登录时返回 assistant 文本 "Authentication required…"，同时 `result.subtype=error_during_execution`、`is_error:true`。
-- **无头协议**有三种：
-  1. 类 Claude 的 stream-json：`-p --output-format stream-json [--input-format stream-json] [--include-partial-messages]`；
-  2. ACP：`--acp`（stdio）或 `--acp-transport streamable-http`；`agentCapabilities` 里有 `loadSession`、`delegateToolsSupport`、`metaPromptSupport`；
-  3. `--serve`：HTTP REST 加基于 SSE 的 ACP。
-- **关键参数**和 Claude Code 基本同名：`-y`（注意 HIGH/CRITICAL 级别仍会询问）、`--permission-mode`（含 plan、dontAsk）、`--model`、`--effort`（minimal 到 max）、`--append-system-prompt`、`--resume`、`--session-id`、`--mcp-config`、`--strict-mcp-config`、`--tools`、`--disallowedTools`、`--max-turns`、`--setting-sources`、`--no-session-persistence`、`--subagent-permission-mode`。
-- **模型**：`--help` 里列出了 auto、hy3、deepseek、gpt、gemini、glm、kimi 等。ACP 的 `session/new` 是否返回可选模型，需要登录后再测。
-- **stream-json 和 Claude Code 的差异**：
-  - 多了 `system/status` 和 `system/usage_update`；
-  - 每帧带 `_meta`（`conversationRequestId`、`turnUsage`），还有 `_requestId`、`__timestamp`；
-  - `init` 里有 `apiKeySource`；
-  - `result.modelUsage[model].contextWindow` 有值。
-- **用量**：`usage_update` 和 `result.usage` 不能相加；计费单位是 credits，不写进 `total_cost_usd`。
-- **子代理**：工具列表里有 `Agent`、`Team*`、`A2A*`、`Workflow`、`*Colleague*` 等，委派时要禁掉。
-- **初步路线**：ACP 常驻。理由是登录（`authenticate`）、登录态（`session/new` 的 auth 错误）、续聊（`loadSession`）、委派可以共用一个协议，对应 agy 的路线，需要先把 `acp.ts` 里写死的 agy 细节抽成配置项。备选是 stream-json 跑委派、ACP 只管账号。
-- **待测**：`authenticate` 的交互方式、凭据文件的名字和是否进钥匙串、ACP 的模型列表和用量字段、额度或 credits 查询接口、`-y` 下高危命令的行为。
+  - `importLocal`：复制本机凭据文件，只读不改。两边共用同一个登录会话，refresh token 轮换可能让一方失效。
+  - `browser`：在**全新空目录**里起进程，调 `authenticate {methodId:'internal'}`。登录链接通过 `_codebuddy.ai/authUrl` 通知给出，请求会一直挂到网页登录完成。
+  - **对已登录的 home 调 `authenticate` 会先把它登出。**
+- **登录态与资料**：
+  - 登录态只看凭据文件：没有登出标记、有 accessToken、refresh 未过期。
+  - 昵称和账号类型只读 `account.uid/nickname/type`，令牌和手机号绝不读出。
+  - 后台用 `_codebuddy.ai/getUserInfo` 确认登录（不调用模型）。判重用 uid 的 sha256。
+- **权限**：
+  - `bypassPermissions` 对高危命令仍会请求权限，要用 `session/set_mode fullAccess` 才完全不问。
+  - 只读用 `plan` 模式，并拒绝所有 `request_permission`。
+- **禁用工具**：ACP 模式下 `--disallowedTools` 不生效。改为写 `<acct>/.codebuddy/settings.json` 的 `permissions.deny`，禁掉 Agent、Team*、A2A*、Workflow 等。
+- **系统提示词**：`session/new` 的 `systemPrompt` 和 `_meta` 都会被忽略，只能拼在新会话第一条 prompt 前面（`preparePromptText`）。
+- **模型和强度**：
+  - 模型从 `session/new` 返回的 `models.availableModels` 读取，实测 17 个，含免费的 `hy4flash-free`；用 `session/set_model` 切换。
+  - 强度用 `session/set_config_option configId=thought_level`，取值来自模型 `_meta.effortOptions`。
+- **用量**：
+  - `session/prompt` 的响应里**没有 usage**。
+  - 只能从 `usage_update` 帧的 `_meta.usage` 读取（OpenAI 形状，`prompt_tokens` 已含 cached），按 `_meta["codebuddy.ai/messageId"]` 去重。
+  - 窗口取 `size`（如 960000）。
+  - 点 id 为 `codebuddy:<sessionId>:<messageId>`。
+- **额度**：没有查询接口。`_meta.usage.quota {model, percent, reset_at}` 会被记作「最近一次观测」，只放内存，界面标明「无额度接口」。
+- **取消**：取消后立刻在同一会话上 prompt 会直接返回 `cancelled`，约 3 秒后才恢复。flavor 设了 `cancelSettleMs: 3000`，另外还有一次 close + load 重试兜底。
+- 测试：`server/src/codebuddy.test.ts`（单测）；`server/src/codebuddyLive.test.ts`（真机测试，需 `COSYEE_CODEBUDDY_LIVE=1`，在临时账号目录里复制本机登录后跑免费模型）。

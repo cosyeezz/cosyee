@@ -23,6 +23,7 @@ const BACKEND_LABEL: Record<DelegateBackendId, string> = {
   claude: 'Claude',
   agy: 'Antigravity',
   codex: 'Codex',
+  codebuddy: 'CodeBuddy',
 };
 
 /** 查找委派子代理对应的配置路线 */
@@ -38,7 +39,7 @@ export function billingOfAccount(acc: AccountEntry | undefined): UsageBilling {
   return !base || /^https?:\/\/api\.anthropic\.com(\/|$)/i.test(base) ? 'api' : 'thirdParty';
 }
 
-/** 推算子代理的计费方式：原生跟随主会话；委派按路线账号类型（Claude 订阅/agy/codex/kiro → subscription，API → api/thirdParty） */
+/** 推算子代理的计费方式：原生跟随主会话；委派按路线账号类型（Claude 订阅/agy/codex/codebuddy/kiro → subscription，API → api/thirdParty） */
 export function resolveSubagentBilling(opts: {
   run: SubagentRun;
   subagents?: SubagentConfig | null;
@@ -50,7 +51,7 @@ export function resolveSubagentBilling(opts: {
   if (run.delegate !== true) return sessionBilling;
   const route = resolveDelegateRoute(run, subagents);
   if (!route) return sessionBilling;
-  if (route.backend === 'agy' || route.backend === 'codex') return 'subscription';
+  if (route.backend === 'agy' || route.backend === 'codex' || route.backend === 'codebuddy') return 'subscription';
   // claude 委派：优先查完整 AccountEntry（可区分官方 API 与第三方地址），否则退回 SubagentAccountOption.group
   const acc = accounts?.find((a) => a.id === route.accountId);
   if (acc) return billingOfAccount(acc);
