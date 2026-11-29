@@ -61,6 +61,7 @@ import type { Spawner } from './reveal.js';
 import { cosyeeHome, isSafeId } from './paths.js';
 import { AgyCli } from './delegate/agyCli.js';
 import { DelegateRecorder } from './delegate/record.js';
+import { delegateQuota } from './delegate/quota.js';
 import { TAILSCALE_MODE, connectionAllowed, listenAddress, originAllowed, requestAuthorized } from './security.js';
 import { Sessions } from './sessions.js';
 import { Trash } from './trash.js';
@@ -557,6 +558,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     manager.notifySubagents();
     manager.notifyAccount(false);
   };
+  // 额度用完 / 恢复（含到点自动失效）会改变各类型实际走的路线：让界面刷新子代理设置
+  const unsubQuota = delegateQuota.subscribe(() => manager.notifySubagents());
   // 账号信息与额度按账号分开缓存（并行模式下每个会话看它自己账号的）
   const accountInfos = new Map<string, AccountProvider>();
   const usages = new Map<string, UsageProvider>();
@@ -659,7 +662,12 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
         await accounts!.stopAccountProcesses(id);
       },
       commitNew: (id, dir, label) => accounts!.commitNewKiro(id, dir, label),
-      commitRelogin: (id, label) => accounts!.commitReloginKiro(id, label),
+      commitRelogin: (id, label) => {
+        // 重新登录后：Kiro CLI 进程里还是旧凭据，忙的排空、空闲的直接换掉
+        kiroTokens.forget(id);
+        kirocliPool.resetAccount(id);
+        accounts!.commitReloginKiro(id, label);
+      },
       discardDir: (dir) => accounts!.discardKiroDir(dir),
       modelsChanged: (id) => accounts!.kiroModelsChanged(id),
       infoChanged: () => accounts!.kiroInfoChanged(),
@@ -996,6 +1004,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       codexAccounts?.dispose();
       codexCli.dispose();
       setCodeBuddyQuotaSink(null);
+      unsubQuota();
       codebuddyAccounts?.dispose();
       codebuddyCli.dispose();
       kirocliCli.dispose();

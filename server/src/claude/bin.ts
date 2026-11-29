@@ -3,7 +3,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { applyApiEnv, apiSettingsEnv, readApiConfig } from '../accounts/api-config.js';
+import { applyApiEnv, apiSettingsEnv, readApiConfig, stripApiEnv } from '../accounts/api-config.js';
 import { activeConfigDir, cosyeeHome } from '../paths.js';
 
 const isWin = process.platform === 'win32';
@@ -87,6 +87,8 @@ export function claudeEnv(
     if (api0?.kiro) beforeClaudeEnvHook?.(apiDir);
     const api = api0?.kiro ? readApiConfig(apiDir) : api0;
     if (api) applyApiEnv(env, api);
+    // 添加的订阅账号：外部环境里的 ANTHROPIC_API_KEY / BASE_URL 会盖过它自己的登录，清掉
+    else if (dir) stripApiEnv(env);
   }
   return env;
 }
@@ -108,6 +110,7 @@ function runDir(): string {
 export function writePrivateSettings(name: string, settings: Record<string, unknown>): string {
   const dir = runDir();
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  sweepStalePrivateSettings(dir);
   const file = path.join(dir, `${name}.json`);
   const tmp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(settings), { encoding: 'utf8', mode: 0o600 });
@@ -118,6 +121,28 @@ export function writePrivateSettings(name: string, settings: Record<string, unkn
     throw e;
   }
   return file;
+}
+
+let swept = false;
+const STALE_PRIVATE_MS = 24 * 3600_000;
+
+/**
+ * 每个进程第一次写时清一次上次崩溃 / 被强杀留下的一次性文件（委派、拉模型列表用的，含密钥）：
+ * 只清 delegate-* / models-* 与写到一半的 .tmp，且超过一天没动过的（不会是正在用的）
+ */
+function sweepStalePrivateSettings(dir: string): void {
+  if (swept) return;
+  swept = true;
+  try {
+    const now = Date.now();
+    for (const n of fs.readdirSync(dir)) {
+      if (!/^(?:delegate-|models-)/.test(n) && !n.endsWith('.tmp')) continue;
+      const f = path.join(dir, n);
+      try {
+        if (now - fs.statSync(f).mtimeMs > STALE_PRIVATE_MS) fs.rmSync(f, { force: true });
+      } catch { /* ignore */ }
+    }
+  } catch { /* ignore */ }
 }
 
 /** 删掉 writePrivateSettings 写的文件（不存在就算了） */

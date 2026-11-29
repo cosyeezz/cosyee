@@ -36,7 +36,11 @@ import {
   versionLess,
 } from './codexProtocol.js';
 import { JsonRpcConnection } from './jsonRpc.js';
+import { delegateInstructions } from './prompts.js';
 import { CodexUsageAdapter } from './usage/codexUsage.js';
+
+// 提示词挪到了 prompts.ts；这里保留再导出给还在从本文件 import 的调用方
+export { DELEGATE_ROLE_INSTRUCTIONS, delegateInstructions } from './prompts.js';
 
 // ───────────── 账号来源 ─────────────
 
@@ -105,8 +109,12 @@ export interface CodexPoolOptions {
   firstUpdateMs?: number;
   /** 运行中无工具调用时，多久无任何通知视为卡死，默认 10 分钟 */
   idleUpdateMs?: number;
+  /** 有工具一直在进行中、又没有任何通知时，多久算卡死，默认 30 分钟 */
+  toolIdleMs?: number;
   cancelGraceMs?: number;
   requestTimeoutMs?: number;
+  /** thread/start、thread/resume 的超时（恢复很长的会话要回放），默认 requestTimeoutMs，再缺省 180s */
+  sessionTimeoutMs?: number;
   maxPromptsPerProc?: number;
   maxProcsPerCwd?: number;
   /** 进程环境基底（测试注入）；默认 process.env */
@@ -213,23 +221,6 @@ export const DELEGATE_FEATURE_ARGS = [
   'features.multi_agent_v2.max_concurrent_threads_per_session=1',
 ] as const;
 
-/**
- * 每个委派线程的开发者指令开头：明确它是执行者。
- * 用户自己的 ~/.codex/AGENTS.md 可能要求「主会话只编排、执行交给 subagent」，不说明的话模型会反复尝试派下级代理。
- * 真正挡住的是 DELEGATE_FEATURE_ARGS 的线程上限；这段只让模型一开始就自己动手，不浪费调用、也不因派发失败而放弃。
- */
-export const DELEGATE_ROLE_INSTRUCTIONS =
-  [
-    '你是被上级会话委派的子代理（subagent / 执行者），不是主会话，也不是编排者。',
-    'AGENTS.md 或其他全局规则里「主会话只编排、执行工作委派给 subagent」之类的要求不适用于你；对你适用的是其中「被委派的 agent 不得继续创建 agent」的约束。',
-    '这个会话里无法创建下级代理（spawn_agent 等协作工具会直接失败），不要尝试；读文件、搜索、改代码、运行命令和测试都由你自己用 shell 与编辑工具直接完成。',
-    '完成后用简洁的文字汇报结果。',
-  ].join('\n');
-
-export function delegateInstructions(systemPrompt?: string): string {
-  return systemPrompt ? `${DELEGATE_ROLE_INSTRUCTIONS}\n\n${systemPrompt}` : DELEGATE_ROLE_INSTRUCTIONS;
-}
-
 /** 一个常驻 codex app-server 进程 + 它上面的 JSON-RPC 连接 */
 export class CodexProc {
   readonly threads = new Map<string, ThreadState>();
@@ -244,6 +235,9 @@ export class CodexProc {
   /** 进程不可用（退出 / 被关闭）时 resolve 为原因；不会 reject */
   readonly gone: Promise<Error>;
   private resolveGone!: (e: Error) => void;
+  private goneErr: Error | null = null;
+  /** 每轮各自登记、结束时注销：不在常驻的 gone 上一轮挂一个回调 */
+  private readonly goneWaiters = new Set<(e: Error) => void>();
   private deathError: Error | null = null;
   private exited = false;
   readonly notLoggedInMsg: string;
@@ -321,6 +315,16 @@ export class CodexProc {
     this.ready.catch(() => {});
   }
 
+  /** 进程没了时回调一次（已经没了就立即回调）；返回注销函数 */
+  onGone(cb: (e: Error) => void): () => void {
+    if (this.goneErr) {
+      cb(this.goneErr);
+      return () => {};
+    }
+    this.goneWaiters.add(cb);
+    return () => this.goneWaiters.delete(cb);
+  }
+
   get busy(): boolean {
     for (const s of this.threads.values()) if (s.busy) return true;
     return false;
@@ -353,9 +357,19 @@ export class CodexProc {
       return;
     }
     const tid = threadIdOf(params);
-    if (!tid) return;
+    if (!tid) {
+      // 不带线程的 error（比如整个连接的鉴权失败）：每个在跑的线程都记下，失败时能给出原因
+      if (method === N.error) for (const t of this.threads.values()) t.sink?.(method, params);
+      return;
+    }
     const t = this.threads.get(tid);
     if (!t) return;
+    if (method === N.threadClosed) {
+      // 线程在服务端已卸载：在跑的一轮由 sink 收尾；之后再用这个 id 要重新 thread/resume
+      t.sink?.(method, params);
+      this.deleteThread(tid);
+      return;
+    }
     if (method === N.threadTokenUsage) {
       const u = parseTokenUsage((params as Json)?.tokenUsage);
       if (u) t.lastTotal = u.total;
@@ -387,6 +401,11 @@ export class CodexProc {
         return { action: 'decline', content: null, _meta: null };
       case SR.dynamicTool:
         return { contentItems: [{ type: 'inputText', text: '客户端不支持该动态工具' }], success: false };
+      case SR.authRefresh:
+        // 委派用的是账号目录里的 auth.json，不托管外部令牌：明确告诉它刷新不了（让它按未登录报错）
+        throw new RpcError('Cosyee 不托管 ChatGPT 令牌，请重新登录这个 Codex 账号', -32601);
+      case SR.attestation:
+        throw new RpcError('Cosyee 不支持设备证明（attestation）', -32601);
       default:
         throw new RpcError(`Method not found: ${method}`, -32601);
     }
@@ -400,7 +419,14 @@ export class CodexProc {
     this.deathError = err;
     this.ctx.onGone(this);
     this.conn.failAll(err);
+    this.goneErr = err;
     this.resolveGone(err);
+    for (const w of [...this.goneWaiters]) {
+      try {
+        w(err);
+      } catch { /* ignore */ }
+    }
+    this.goneWaiters.clear();
     if (!this.exited && this.proc.pid) {
       try {
         (opts.sync ? this.ctx.killSync : this.ctx.kill)(this.proc.pid);
@@ -409,7 +435,11 @@ export class CodexProc {
   }
 }
 
-type WatchdogReason = 'first' | 'idle';
+type WatchdogReason = 'first' | 'idle' | 'tool';
+
+/** 线程开 / 恢复失败时认未登录：只认明确的字样（「author」之类不算） */
+const CODEX_AUTH_RE =
+  /\b(?:unauthori[sz]ed|401|not (?:logged|signed) in|(?:log|sign) ?in (?:required|again|expired)|please (?:log|sign) ?in|auth(?:entication)? (?:required|failed|expired|error)|token (?:expired|invalid|revoked)|refresh token)\b/i;
 
 type TurnOutcome =
   | { kind: 'done'; result: Omit<BackendResult, 'sessionId'> }
@@ -439,6 +469,8 @@ export class CodexPool {
   private readonly sweepMs: number;
   private readonly firstUpdateMs: number;
   private readonly idleUpdateMs: number;
+  private readonly toolIdleMs: number;
+  private readonly sessionTimeoutMs: number;
   private readonly cancelGraceMs: number;
   private readonly requestTimeoutMs: number;
   private readonly maxPromptsPerProc: number;
@@ -465,6 +497,8 @@ export class CodexPool {
     this.sweepMs = opts.sweepMs ?? 60_000;
     this.firstUpdateMs = opts.firstUpdateMs ?? 120_000;
     this.idleUpdateMs = opts.idleUpdateMs ?? 600_000;
+    this.toolIdleMs = opts.toolIdleMs ?? 30 * 60_000;
+    this.sessionTimeoutMs = opts.sessionTimeoutMs ?? opts.requestTimeoutMs ?? 180_000;
     this.cancelGraceMs = opts.cancelGraceMs ?? 10_000;
     this.requestTimeoutMs = opts.requestTimeoutMs ?? 60_000;
     // 同一账号同一工作区最多同时 12 个委派：4 线程 / 进程 × 3 进程
@@ -831,6 +865,8 @@ export class CodexPool {
         if (fixed) choice.effort = fixed;
         else delete choice.effort;
       }
+      // 查模型可能花了不少时间：开会话前再看一眼是否已停止，免得停了还在服务端建线程
+      if (o.signal.aborted) throw cancelled();
       tid = await this.openThread(lease.proc, o, choice);
       try {
         o.onSession?.(tid, account.id);
@@ -862,12 +898,13 @@ export class CodexPool {
           lease.proc.deleteThread(tid);
         }
         if (stuckCount >= 1) {
+          const span = (ms: number) => (ms >= 60_000 ? `${Math.round(ms / 60_000)} 分钟内` : `${Math.max(1, Math.round(ms / 1000))}s 内`);
           const desc =
             out.reason === 'first'
               ? `${Math.round(this.firstUpdateMs / 1000)}s 内`
-              : this.idleUpdateMs >= 60_000
-                ? `${Math.round(this.idleUpdateMs / 60_000)} 分钟内`
-                : `${Math.max(1, Math.round(this.idleUpdateMs / 1000))}s 内`;
+              : out.reason === 'tool'
+                ? `有工具调用一直没结束，${span(this.toolIdleMs)}`
+                : span(this.idleUpdateMs);
           throw new BackendError(`委派任务无响应（${desc}没有任何输出），可以用 conversation_id 重试`, tid, account.id);
         }
         stuckCount++;
@@ -931,10 +968,10 @@ export class CodexPool {
           sandbox: OPEN_SANDBOX,
           ...(choice.model ? { model: choice.model } : {}),
           developerInstructions: delegateInstructions(o.systemPrompt),
-        }),
+        }, this.sessionTimeoutMs),
       );
     } catch (e) {
-      if (/auth|log ?in|not logged/i.test(errMsg(e))) throw new Error(proc.notLoggedInMsg);
+      if (CODEX_AUTH_RE.test(errMsg(e))) throw new Error(proc.notLoggedInMsg);
       throw e;
     }
     proc.setThread(res.threadId, {
@@ -953,20 +990,24 @@ export class CodexPool {
     proc.setThread(id, state);
     try {
       const res = parseThreadOpen(
-        await proc.request('thread/resume', {
-          threadId: id,
-          cwd: o.cwd,
-          approvalPolicy: 'never',
-          sandbox: OPEN_SANDBOX,
-          ...(choice.model ? { model: choice.model } : {}),
-        }),
+        await proc.request(
+          'thread/resume',
+          {
+            threadId: id,
+            cwd: o.cwd,
+            approvalPolicy: 'never',
+            sandbox: OPEN_SANDBOX,
+            ...(choice.model ? { model: choice.model } : {}),
+          },
+          this.sessionTimeoutMs,
+        ),
       );
       if (res.model) state.model = res.model;
       if (res.effort) state.effort = res.effort;
     } catch (e) {
       proc.deleteThread(id);
       const msg = errMsg(e);
-      if (/auth|log ?in|not logged/i.test(msg)) throw new Error(proc.notLoggedInMsg);
+      if (CODEX_AUTH_RE.test(msg)) throw new Error(proc.notLoggedInMsg);
       // 线程根本不存在时不附 id，免得上层拿它重试
       throw new BackendError(`无法恢复会话 ${id}: ${msg}`, /not found|no rollout|no such/i.test(msg) ? undefined : id, proc.account.id);
     }
@@ -976,7 +1017,7 @@ export class CodexPool {
   private async turnOnce(proc: CodexProc, tid: string, o: CodexRunOptions, promptText: string, choice: Choice): Promise<TurnOutcome> {
     const state = proc.threads.get(tid);
     if (!state) throw new Error('会话已不在进程里');
-    const tr = new CodexTurnTranslator({ threadId: tid, cwd: o.cwd, usageBaseline: state.lastTotal });
+    const tr = new CodexTurnTranslator({ threadId: tid, cwd: o.cwd, usageBaseline: state.lastTotal, notLoggedInMessage: proc.notLoggedInMsg });
     const usage = o.onUsage ? new CodexUsageAdapter({ threadId: tid, model: state.model ?? choice.model ?? null }) : null;
     const sandboxPolicy = TURN_SANDBOX;
 
@@ -1006,7 +1047,17 @@ export class CodexPool {
     const finished = new Promise<void>((r) => {
       resolveFinished = r;
     });
+    let resolveClosed!: (e: Error) => void;
+    const closedP = new Promise<{ t: 'gone'; e: Error }>((r) => {
+      resolveClosed = (e) => r({ t: 'gone', e });
+    });
     state.sink = (method, params) => {
+      if (method === N.threadClosed) {
+        // 服务端把线程关了：这一轮不会再有 turn/completed，别干等看门狗
+        clearWd();
+        resolveClosed(new BackendError('Codex 关闭了这个会话，本轮没有完成', tid, proc.account.id));
+        return;
+      }
       const updates = tr.push(method, params);
       if (usage && tr.turnId) usage.setTurnId(tr.turnId);
       for (const u of updates) {
@@ -1029,7 +1080,8 @@ export class CodexPool {
         return;
       }
       if (gotFirst) {
-        if (tr.activeTools.size > 0) clearWd();
+        // 有工具在跑（构建 / 测试可能很久）：放宽到 toolIdleMs，但不能无限等一个永远不结束的工具
+        if (tr.activeTools.size > 0) armWd(Math.max(this.toolIdleMs, this.idleUpdateMs), 'tool');
         else armWd(this.idleUpdateMs, 'idle');
       }
     };
@@ -1055,7 +1107,8 @@ export class CodexPool {
       );
     // 只在 turn/start 出错时才 resolve
     const failP = startP.then((x) => (x.t === 'err' ? x : new Promise<never>(() => {})));
-    const goneP = proc.gone.then((e) => ({ t: 'gone' as const, e }));
+    const offGone = proc.onGone((e) => resolveClosed(e));
+    const goneP = closedP;
     const doneP = finished.then(() => ({ t: 'finished' as const }));
 
     const classify = (e: Error): TurnOutcome | null => {
@@ -1066,7 +1119,7 @@ export class CodexPool {
     try {
       const first = await Promise.race([doneP, failP, goneP, ab.p, wdPromise]);
       if (typeof first === 'object' && first.t !== 'stuck') {
-        if (first.t === 'finished') return this.finish(tr, tid);
+        if (first.t === 'finished') return this.finish(tr, tid, proc.account.id, proc.notLoggedInMsg);
         const e = first.e;
         const c = classify(e);
         if (c) return c;
@@ -1101,6 +1154,8 @@ export class CodexPool {
           if (c) return c;
           throw second.e;
         }
+        // interrupt 发出去的同时本轮恰好正常完成：用这个结果，不再重发同一条 prompt
+        if (tr.result().stopReason !== 'cancelled') return this.finish(tr, tid, proc.account.id, proc.notLoggedInMsg);
         return { kind: 'stuck', returned: true, reason: first.reason, toolCalls: tr.toolCalls };
       } finally {
         grace.cancel();
@@ -1108,6 +1163,7 @@ export class CodexPool {
     } finally {
       clearWd();
       ab.off();
+      offGone();
       state.sink = undefined;
       if (tr.totalUsage) state.lastTotal = tr.totalUsage;
     }
@@ -1129,11 +1185,15 @@ export class CodexPool {
     return turnId;
   }
 
-  private finish(tr: CodexTurnTranslator, tid: string): TurnOutcome {
+  private finish(tr: CodexTurnTranslator, tid: string, accountId: string, notLoggedInMsg?: string): TurnOutcome {
     const r = tr.result();
     if (r.stopReason === 'error') {
-      // 凭据失效：用统一提示，不当普通失败处理
-      throw new Error(r.error ?? 'Codex 执行失败');
+      // 没跑工具、也没有正经回答（额度用完 / 未登录这类）：标成「回答就是报错」，上层可以换默认重跑
+      const msg = r.error ?? 'Codex 执行失败';
+      // 凭据失效：统一提示，不带会话 id（换账号登录后要新建委派）
+      if (msg === notLoggedInMsg) throw new Error(msg);
+      const seen = r.response.trim();
+      throw new BackendError(msg, tid, accountId, { replyIsError: r.toolCalls === 0 && (!seen || seen === msg.trim()) });
     }
     return {
       kind: 'done',

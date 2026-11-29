@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { RunningError } from './accounts/index.js';
 import { createCodexAdapter } from './components/codex.js';
 import { sanitizeLogLine } from './delegate/agyCli.js';
+import { createSyncVersionCache } from './delegate/cliCommon.js';
 import {
   CODEX_INSTALL_PS1_URL,
   CODEX_INSTALL_SH_URL,
@@ -186,5 +187,28 @@ describe('CodexCli 安装与升级渠道', () => {
     await adapter.update();
     expect(adapter.log(0).lines.length).toBeGreaterThan(0);
     cli.dispose();
+  });
+});
+
+describe('createSyncVersionCache', () => {
+  it('成功缓存到 clear()，失败过了重试间隔才再探测', () => {
+    let now = 0;
+    const cache = createSyncVersionCache({ retryMs: 1000, now: () => now });
+    const probe = vi.fn<() => string | null>(() => null);
+    expect(cache.get('a', probe)).toBeNull();
+    now = 999;
+    expect(cache.get('a', probe)).toBeNull();
+    expect(probe).toHaveBeenCalledTimes(1);
+
+    now = 1000;
+    probe.mockReturnValue('1.2.3');
+    expect(cache.get('a', probe)).toBe('1.2.3');
+    now = 999_999;
+    expect(cache.get('a', probe)).toBe('1.2.3');
+    expect(probe).toHaveBeenCalledTimes(2);
+
+    cache.clear();
+    probe.mockReturnValue('2.0.0');
+    expect(cache.get('a', probe)).toBe('2.0.0');
   });
 });

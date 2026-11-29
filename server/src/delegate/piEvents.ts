@@ -81,6 +81,8 @@ export function piToolOutput(result: unknown): string {
 export class PiEventTranslator {
   private allText = '';
   private afterToolText = '';
+  /** 当前这条助手消息有没有流过文字增量（没有的话 message_end 时从 content 里补） */
+  private msgStreamed = false;
   private readonly open = new Set<string>();
   private readonly finished = new Set<string>();
   /** 最后一条助手消息的结束信息（message_end） */
@@ -102,6 +104,7 @@ export class PiEventTranslator {
         if (e.type === 'text_delta') {
           const d = str(e.delta);
           if (d) {
+            this.msgStreamed = true;
             this.allText += d;
             this.afterToolText += d;
             out.push({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: d } });
@@ -135,9 +138,27 @@ export class PiEventTranslator {
         out.push({ sessionUpdate: 'tool_call_update', toolCallId: id, status: ev.isError === true ? 'failed' : 'completed', rawOutput: piToolOutput(ev.result) });
         break;
       }
+      case 'message_start':
+        this.msgStreamed = false;
+        break;
       case 'message_end': {
         const m = isObj(ev.message) ? ev.message : null;
         if (!m || m.role !== 'assistant') break;
+        // 有的提供方不流增量，只在结尾给整段：从 content 里补上文字
+        if (!this.msgStreamed && Array.isArray(m.content)) {
+          const text = m.content
+            .filter(isObj)
+            .map((c) => (c.type === 'text' ? str(c.text) : ''))
+            .filter(Boolean)
+            .join('\n');
+          if (text) {
+            const sep = this.afterToolText && !/\n\s*$/.test(this.afterToolText) ? '\n\n' : '';
+            this.allText += sep + text;
+            this.afterToolText += sep + text;
+            out.push({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: sep + text } });
+          }
+        }
+        this.msgStreamed = false;
         this.lastAssistant = {
           model: str(m.model) || null,
           provider: str(m.provider) || null,

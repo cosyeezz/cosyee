@@ -74,7 +74,10 @@ export interface TurnError {
 
 export interface TurnInfo {
   id: string;
+  /** 认不出的状态按 inProgress 记；原文见 rawStatus */
   status: TurnStatus;
+  /** 服务端给的状态原文（没给或不是字符串时为 null） */
+  rawStatus: string | null;
   error: TurnError | null;
 }
 
@@ -188,6 +191,7 @@ export function parseTurn(v: unknown): TurnInfo | null {
   return {
     id,
     status,
+    rawStatus: s,
     error: e ? { message: str(e.message) ?? '', codexErrorInfo: e.codexErrorInfo ?? null, additionalDetails: str(e.additionalDetails) } : null,
   };
 }

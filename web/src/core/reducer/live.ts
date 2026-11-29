@@ -168,11 +168,26 @@ function applySystem(s: ConvState, e: Record<string, unknown>, now: number): Con
     case 'cosyee_delegate_route': {
       // 委派实际用的后端 / 账号 / 模型（开始、换账号、确定实际模型时各来一次）
       const route = delegateRouteOf(e);
-      const d = route && openDraft(s, now);
-      const run = d && findRun(d, str(e.tool_use_id));
-      if (!d || !run || !route) return s;
-      run.route = route;
-      return commit(s, d);
+      if (!route) return s;
+      const id = str(e.tool_use_id);
+      const d = openDraft(s, now);
+      const run = d && findRun(d, id);
+      if (d && run) {
+        run.route = route;
+        return commit(s, d);
+      }
+      // 后台委派跨回合：换账号 / 确定实际模型的事件可能在后面的回合才到，回到发起它的那一轮去改
+      for (let i = s.turns.length - 2; i >= 0; i--) {
+        const t = s.turns[i]!;
+        const k = t.subagents.findIndex((r) => r.toolUseId === id);
+        if (k < 0) continue;
+        const subagents = t.subagents.slice();
+        subagents[k] = { ...subagents[k]!, route };
+        const turns = s.turns.slice();
+        turns[i] = { ...t, subagents };
+        return { ...s, turns };
+      }
+      return s;
     }
     case 'compact_boundary': {
       // 会话压缩：只记主线程（子代理自己的压缩不算）

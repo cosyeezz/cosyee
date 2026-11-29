@@ -220,6 +220,8 @@ export class PiBackend implements DelegateBackend {
   private readonly modelCache = new Map<string, { list: DelegateModelList; models: PiModelInfo[]; at: number }>();
   private readonly modelInflight = new Map<string, Promise<{ list: DelegateModelList; models: PiModelInfo[] }>>();
   private readonly sessions = new Map<string, SessionChoice>();
+  /** 会话 id → 还活着的 Pi 进程退出：同一会话不能有两个进程同时写记录 */
+  private readonly liveProcs = new Map<string, { exited: Promise<unknown>; proc: PiRpcProcess; at: number }>();
   private readonly live = new Set<PiRpcProcess>();
 
   constructor(o: PiBackendOptions = {}) {
@@ -363,6 +365,29 @@ export class PiBackend implements DelegateBackend {
     const sessionId = o.sessionId ?? randomUUID();
     if (this.accounts.loggedIn(account.id) === false) throw new BackendError(piNotLoggedInMessage(account), resume ? sessionId : undefined, account.id);
     if (o.signal.aborted) throw new BackendError('已取消', resume ? sessionId : undefined, account.id);
+    // 上一轮被停止后进程还没退出（杀进程慢 / 没杀掉）：等一会儿，还在就别再起一个写同一个会话
+    const prevProc = this.liveProcs.get(sessionId);
+    if (prevProc) {
+      const waitExit = async (ms: number): Promise<void> => {
+        let t: NodeJS.Timeout | null = null;
+        await Promise.race([prevProc.exited, new Promise<void>((r) => (t = setTimeout(r, ms)))]);
+        if (t) clearTimeout(t);
+      };
+      await waitExit(10_000);
+      if (this.liveProcs.get(sessionId) === prevProc) {
+        // 再杀一次再等一会
+        prevProc.proc.forceKill();
+        await waitExit(3_000);
+      }
+      if (this.liveProcs.get(sessionId) === prevProc) {
+        // 杀了几分钟都不退：不再拦着（不然这个会话永远续不上），按已退出处理
+        if (this.now() - prevProc.at < 5 * 60_000) {
+          throw new BackendError('这个会话上一轮的 Pi 进程还没退出，请稍后再用 conversation_id 继续', sessionId, account.id);
+        }
+        this.liveProcs.delete(sessionId);
+      }
+      if (o.signal.aborted) throw new BackendError('已取消', resume ? sessionId : undefined, account.id);
+    }
 
     let choice = this.sessions.get(sessionId);
     if (!choice) {
@@ -397,7 +422,14 @@ export class PiBackend implements DelegateBackend {
     let lastActivity = this.now();
     let settle: (() => void) | null = null;
     const settled = new Promise<void>((r) => (settle = r));
+    // 这次运行收尾后不再转发事件（被杀进程管道里剩下的输出不能落到下一轮）
+    let finished = false;
+    // 新会话只有报过 onSession 之后，出错时才带上会话 id（之前 Pi 还没写下这个会话，续聊会落空）
+    let reported = resume;
+    let wakeAbort: (() => void) | null = null;
+    const abortGiveUp = new Promise<'abort'>((r) => (wakeAbort = () => r('abort')));
     const onEvent = (ev: Obj): void => {
+      if (finished) return;
       lastActivity = this.now();
       const updates = translator.push(ev);
       for (const u of updates) {
@@ -418,19 +450,46 @@ export class PiBackend implements DelegateBackend {
 
     const args = piRunArgs({ dir: account.dir, sessionId, provider: account.provider, model: choice.model, level: choice.level, promptFile, offline: true });
     const release = this.accounts.track?.(account.id) ?? (() => {});
-    const proc = this.spawnRpc(info, account, o.cwd, args, onEvent);
+    if (o.signal.aborted) {
+      release();
+      throw new BackendError('已取消', resume ? sessionId : undefined, account.id);
+    }
+    let proc: PiRpcProcess;
+    try {
+      proc = this.spawnRpc(info, account, o.cwd, args, onEvent);
+    } catch (e) {
+      release();
+      throw new BackendError(`无法启动 Pi：${e instanceof Error ? e.message : String(e)}`, resume ? sessionId : undefined, account.id);
+    }
+    const live = { exited: proc.exited, proc, at: this.now() };
+    this.liveProcs.set(sessionId, live);
+    void live.exited.then(() => {
+      if (this.liveProcs.get(sessionId) === live) this.liveProcs.delete(sessionId);
+    });
     let aborting = false;
     let abortTimer: NodeJS.Timeout | null = null;
     const onAbort = (): void => {
       if (aborting) return;
       aborting = true;
       proc.write({ type: 'abort', id: randomUUID() });
-      abortTimer = setTimeout(() => proc.dispose(), this.abortGraceMs);
+      abortTimer = setTimeout(() => {
+        proc.dispose();
+        // 杀了还不退（子进程没杀掉 / 杀失败）：不再等它，直接按取消结束，免得一直占着名额
+        abortTimer = setTimeout(() => wakeAbort?.(), this.abortGraceMs);
+        abortTimer.unref?.();
+      }, this.abortGraceMs);
       abortTimer.unref?.();
     };
     let idleTimer: NodeJS.Timeout | null = null;
+    // 发 prompt 之前被停止：不用等 get_state 超时
+    let rejectEarly: ((e: Error) => void) | null = null;
+    const earlyAbort = new Promise<never>((_, rej) => (rejectEarly = rej));
+    earlyAbort.catch(() => {});
+    const onEarlyAbort = (): void => rejectEarly?.(new Error('已取消'));
+    o.signal.addEventListener('abort', onEarlyAbort, { once: true });
     try {
-      const st = await proc.request('get_state', {}, 30_000);
+      const st = await Promise.race([proc.request('get_state', {}, 30_000), earlyAbort]);
+      o.signal.removeEventListener('abort', onEarlyAbort);
       if (st.success && isObj(st.data)) {
         const sm = isObj(st.data.model) ? st.data.model : null;
         const model = sm && typeof sm.id === 'string' ? sm.id : null;
@@ -443,6 +502,7 @@ export class PiBackend implements DelegateBackend {
           } catch { /* ignore */ }
         }
       }
+      reported = true;
       try {
         o.onSession?.(sessionId, account.id);
       } catch { /* ignore */ }
@@ -469,7 +529,7 @@ export class PiBackend implements DelegateBackend {
         idleTimer.unref?.();
       }
       const exit = proc.exited.then(() => 'exit' as const);
-      const which = await Promise.race([settled.then(() => 'settled' as const), exit]);
+      const which = await Promise.race([settled.then(() => 'settled' as const), exit, abortGiveUp]);
       for (const u of translator.closeOpen(aborting ? '已中断' : '未完成')) {
         try {
           o.onUpdate?.(u);
@@ -484,12 +544,25 @@ export class PiBackend implements DelegateBackend {
       if (last?.stopReason === 'error' || last?.stopReason === 'aborted') {
         const msg = last.errorMessage || translator.lastRetryError || '模型请求失败';
         if (last.stopReason === 'aborted') throw new BackendError('已取消', sessionId, account.id);
+        // 没跑工具、也没有正经回答（或回答就是这段报错）：属于没能开始，上层可以换默认重跑
+        const seen = translator.response().trim();
+        const replyIsError = translator.toolCalls === 0 && (!seen || seen === msg.trim());
         if (isPiAuthError(msg)) {
           this.accounts.noteAuthError?.(account.id, msg);
           this.onChanged?.();
-          throw new BackendError(`${piNotLoggedInMessage(account)}（${msg.slice(0, 200)}）`, sessionId, account.id);
+          throw new BackendError(`${piNotLoggedInMessage(account)}（${msg.slice(0, 200)}）`, sessionId, account.id, { replyIsError });
         }
-        throw new BackendError(`Pi：${msg.slice(0, 500)}`, sessionId, account.id);
+        throw new BackendError(`Pi：${msg.slice(0, 500)}`, sessionId, account.id, { replyIsError });
+      }
+      if (!last && !translator.response() && translator.lastRetryError) {
+        // 一条助手消息都没有、只有重试报错：是请求一直失败，不是空回答
+        const msg = translator.lastRetryError;
+        if (isPiAuthError(msg)) {
+          this.accounts.noteAuthError?.(account.id, msg);
+          this.onChanged?.();
+          throw new BackendError(`${piNotLoggedInMessage(account)}（${msg.slice(0, 200)}）`, sessionId, account.id, { replyIsError: true });
+        }
+        throw new BackendError(`Pi：${msg.slice(0, 500)}`, sessionId, account.id, { replyIsError: true });
       }
       if (last) this.accounts.noteAuthOk?.(account.id);
       return {
@@ -502,9 +575,14 @@ export class PiBackend implements DelegateBackend {
       };
     } catch (e) {
       if (e instanceof BackendError) throw e;
-      if (o.signal.aborted || aborting) throw new BackendError('已取消', sessionId, account.id);
-      throw new BackendError(e instanceof Error ? e.message : String(e), sessionId, account.id);
+      const sid = reported ? sessionId : undefined;
+      if (o.signal.aborted || aborting) throw new BackendError('已取消', sid, account.id);
+      throw new BackendError(e instanceof Error ? e.message : String(e), sid, account.id);
     } finally {
+      finished = true;
+      // 从这一刻（要杀它了）开始算「迟迟不退」的时间
+      live.at = this.now();
+      o.signal.removeEventListener('abort', onEarlyAbort);
       o.signal.removeEventListener('abort', onAbort);
       if (abortTimer) clearTimeout(abortTimer);
       if (idleTimer) clearInterval(idleTimer);

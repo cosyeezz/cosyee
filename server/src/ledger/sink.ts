@@ -35,6 +35,8 @@ export interface LedgerRequest {
   usGeo: boolean;
   /** 按比例分摊的估算值（agy 一轮多次请求） */
   estimated: boolean;
+  /** 估算值里按整轮合计分摊出的最终拆分：写入时直接替换同主键的临时估算值（见 CachePoint.allocated） */
+  allocated?: boolean;
   /** 后端直接报的计费额（Kiro CLI：本轮 credits；不报 token） */
   credits?: number;
 }

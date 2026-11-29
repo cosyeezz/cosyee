@@ -244,8 +244,13 @@ export const PI_OAUTH_MODULES: Readonly<Record<string, { file: string; exportNam
   meta: { file: 'meta.js', exportName: 'metaProvider' },
 };
 
+const PI_QUOTA_RE = /quota|rate.?limit|usage limit|too many requests|\b429\b|billing|insufficient (?:credit|balance|funds)|credit balance|exceeded/i;
+const PI_HARD_AUTH_RE = /no api key found|\b401\b|invalid[_ ]api[_ ]key|incorrect api key|not logged in|token (?:has )?expired|invalid[_ ]?grant/i;
+
 /** 运行报错文字像不像认证失败（令牌失效 / Key 无效 / 没有凭据） */
 export function isPiAuthError(message: string | null | undefined): boolean {
   if (!message) return false;
+  // 额度 / 限流优先：「403 Forbidden: quota exceeded」这类不是登录失效，标成未登录会把账号整个停掉
+  if (PI_QUOTA_RE.test(message) && !PI_HARD_AUTH_RE.test(message)) return false;
   return /no api key found|\b401\b|unauthori[sz]ed|invalid[_ ]api[_ ]key|incorrect api key|invalid x-api-key|authentication[_ ]?(?:error|failed|required)|invalid[_ ]?(?:token|grant|authentication)|token (?:has )?expired|refresh token|re-?authenticate|not logged in|login required|oauth.*(?:expired|invalid|failed)|credentials? (?:not configured|invalid|expired)|\b403\b.*(?:forbidden|permission)/i.test(message);
 }

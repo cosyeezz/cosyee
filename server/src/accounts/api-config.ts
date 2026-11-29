@@ -211,6 +211,13 @@ function envModelValue(t: ApiModelTarget): string {
  * 有模型映射时再写 CLI 的别名重映射变量——菜单发出去的还是 sonnet / opus 这类别名，
  * 由 CLI 自己换成实际模型，所以订阅账号那条路完全不受影响。
  */
+const API_CRED_KEYS = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL'];
+
+/** 删掉外部环境里继承来的 API 凭据（Key / Token / Base URL）：订阅账号用自己的登录；模型相关变量保留 */
+export function stripApiEnv(env: NodeJS.ProcessEnv): void {
+  for (const k of Object.keys(env)) if (API_CRED_KEYS.includes(k.toUpperCase())) delete env[k];
+}
+
 export function applyApiEnv(env: NodeJS.ProcessEnv, cfg: ApiConfig): void {
   for (const k of Object.keys(env)) if (API_ENV_KEYS.includes(k.toUpperCase())) delete env[k];
   if (cfg.authType === 'authToken') env.ANTHROPIC_AUTH_TOKEN = cfg.apiKey;

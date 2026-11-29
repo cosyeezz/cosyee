@@ -7,6 +7,7 @@ import type { CachePoint, DelegateModelList, SubagentAvailability } from '@cosye
 import { DEFAULT_ID } from '../accounts/index.js';
 import { killTree, killTreeSync, spawnSpec } from '../claude/bin.js';
 import { type Json, LineSplitter } from '../transcript.js';
+import { redactSecrets } from './jsonRpc.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
 import { type UsageAdapter, safePush } from './usage/index.js';
 
@@ -242,9 +243,17 @@ export function rejectedContinuePrompt(rejected: readonly string[]): string {
   );
 }
 
+const REJECT_OPTION_RE = /reject|deny|cancel|disallow|^no\b/i;
+
+/** 子代理不拦权限：选允许的选项（allow_once 优先）；没有标准 kind 时选第一个不像拒绝的，全是拒绝就不选 */
 export function defaultPermissionResult(params: Json): Json {
   const opts: Json[] = Array.isArray(params?.options) ? params.options : [];
-  const pick = opts.find((o) => o.kind === 'allow_once') ?? opts.find((o) => o.kind === 'allow_always') ?? opts[0];
+  const kindOf = (o: Json) => (typeof o?.kind === 'string' ? o.kind : '');
+  const pick =
+    opts.find((o) => kindOf(o) === 'allow_once') ??
+    opts.find((o) => kindOf(o) === 'allow_always') ??
+    opts.find((o) => kindOf(o).startsWith('allow')) ??
+    opts.find((o) => !REJECT_OPTION_RE.test(kindOf(o)) && !REJECT_OPTION_RE.test(String(o?.optionId ?? '')) && !REJECT_OPTION_RE.test(String(o?.name ?? '')));
   const outcome = pick ? { outcome: 'selected', optionId: pick.optionId } : { outcome: 'cancelled' };
   return { outcome };
 }
@@ -258,8 +267,12 @@ export function defaultIsAuthError(err: unknown): boolean {
     const cat = (err.data as Json).category;
     if (typeof cat === 'string' && cat.toLowerCase() === 'auth') return true;
   }
-  return /auth|log ?in|not logged/i.test(errMsg(err));
+  return DEFAULT_AUTH_RE.test(errMsg(err));
 }
+
+/** 只认明确的鉴权失败字样（「author」「OAuth 配置说明」「blog in」之类不算） */
+const DEFAULT_AUTH_RE =
+  /\b(?:unauthori[sz]ed|authentication (?:required|failed|error)|auth(?:orization)? (?:required|failed|error|expired)|not (?:logged|signed) in|(?:log|sign) ?in (?:required|again|expired|failed)|please (?:log|sign) ?in|re-?authenticate|credentials? (?:expired|invalid|missing))\b/i;
 
 export interface AcpRunOptions extends BackendRunOptions {
   /** 可执行文件路径（推荐） */
@@ -278,6 +291,8 @@ export interface AcpModelsOptions {
   cwd: string;
   refresh?: boolean;
   account?: AcpAccountRef;
+  /** 委派途中顺带查模型时传入：停止后不再继续开临时会话 / 等待重试 */
+  signal?: AbortSignal;
 }
 
 export interface AcpPoolBaseOptions {
@@ -303,6 +318,12 @@ export interface AcpPoolBaseOptions {
   rejectedIdleMs?: number;
   cancelGraceMs?: number;
   requestTimeoutMs?: number;
+  /** initialize 的超时，默认 requestTimeoutMs，再缺省 120s */
+  initTimeoutMs?: number;
+  /** session/new、session/load 的超时，默认 requestTimeoutMs，再缺省 180s */
+  sessionTimeoutMs?: number;
+  /** 有工具一直在进行中、又没有任何 session update 时，多久算卡死，默认 30 分钟 */
+  toolIdleMs?: number;
   /** 模型列表为空（冷启动竞态）时的重试间隔 */
   modelsRetryMs?: number;
   /** 单个进程最多同时跑几个 prompt；默认取 flavor.maxPromptsPerProc，再缺省 DEFAULT_PROMPTS_PER_PROC */
@@ -358,6 +379,8 @@ interface Ctx {
   killSync: (pid: number) => void;
   now: () => number;
   requestTimeoutMs: number;
+  /** initialize 的超时（冷启动可能很慢） */
+  initTimeoutMs: number;
   /** 进程不再可用时通知池移除 */
   onGone: (p: AcpProc) => void;
   /** 进程 initialize 完成时回调 */
@@ -448,8 +471,13 @@ class AcpProc {
       for (const l of this.splitter.push(d)) this.onLine(l);
     });
     proc.stderr?.on('data', (d: Buffer | string) => {
-      this.stderrTail = (this.stderrTail + d.toString()).slice(-STDERR_TAIL_BYTES);
-      if (!this.dead && isAuthStderr(this.stderrTail)) this.shutdown(new Error(this.notLoggedInMsg));
+      const chunk = d.toString();
+      // 只看新来的内容（带一点上一段的结尾，接住被切开的字样）；之前已经看过的不会重复触发
+      const prev = this.stderrTail.slice(-256);
+      this.stderrTail = (this.stderrTail + chunk).slice(-STDERR_TAIL_BYTES);
+      if (this.dead || !isAuthStderr(prev + chunk) || isAuthStderr(prev)) return;
+      // 判定字样要足够具体（各 flavor 自己的 isAuthStderr）：命中就整个进程按未登录收掉，在跑的 prompt 立刻报未登录而不是等看门狗
+      this.shutdown(new Error(this.notLoggedInMsg));
     });
     proc.stdin?.on('error', () => { /* 进程已退出的 EPIPE，由 close 处理 */ });
     proc.on('error', (err) => {
@@ -458,7 +486,8 @@ class AcpProc {
     });
     proc.on('close', (code) => {
       this.exited = true;
-      const tail = this.stderrTail.trim();
+      for (const l of this.splitter.flush()) this.onLine(l);
+      const tail = redactSecrets(this.stderrTail.trim());
       this.shutdown(new Error(`委派进程退出（退出码 ${code}）${tail ? `\n${tail}` : ''}`), { unexpected: true });
     });
     const initParams = flavor.initializeParams?.() ?? {
@@ -466,7 +495,7 @@ class AcpProc {
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
       clientInfo: { name: 'cosyee', version: '1' },
     };
-    this.ready = this.request('initialize', initParams).then(
+    this.ready = this.request('initialize', initParams, ctx.initTimeoutMs).then(
       () => {
         this.initialized = true;
         if (!this.dead) {
@@ -502,19 +531,39 @@ class AcpProc {
     if (this.sessions.size === 0) this.emptySince = this.ctx.now();
   }
 
-  /** 发请求；timeoutMs 缺省用全局，0 表示不设超时（prompt） */
-  request(method: string, params: Json, timeoutMs = this.ctx.requestTimeoutMs): Promise<Json> {
+  /** 发请求；timeoutMs 缺省用全局，0 表示不设超时（prompt）；signal 中止时立即以「已取消」失败（不再等回复） */
+  request(method: string, params: Json, timeoutMs = this.ctx.requestTimeoutMs, signal?: AbortSignal): Promise<Json> {
     if (this.dead) return Promise.reject(this.deathError ?? new Error('委派进程已退出'));
+    if (signal?.aborted) return Promise.reject(cancelled());
     const id = this.nextId++;
     return new Promise<Json>((resolve, reject) => {
-      const entry: Pending = { resolve, reject };
+      const onAbort = () => {
+        const p = this.pending.get(id);
+        if (!p) return;
+        this.pending.delete(id);
+        if (p.timer) clearTimeout(p.timer);
+        reject(cancelled());
+      };
+      const off = () => signal?.removeEventListener('abort', onAbort);
+      const entry: Pending = {
+        resolve: (v) => {
+          off();
+          resolve(v);
+        },
+        reject: (e) => {
+          off();
+          reject(e);
+        },
+      };
       if (timeoutMs > 0) {
         entry.timer = setTimeout(() => {
           this.pending.delete(id);
+          off();
           reject(new Error(`${method} 超时（${Math.round(timeoutMs / 1000)}s）`));
         }, timeoutMs);
       }
       this.pending.set(id, entry);
+      signal?.addEventListener('abort', onAbort, { once: true });
       this.write({ jsonrpc: '2.0', id, method, params });
     });
   }
@@ -545,9 +594,11 @@ class AcpProc {
       return;
     }
     if (!hasId) return;
-    const p = this.pending.get(m.id);
+    // 有的实现把数字 id 原样回成字符串
+    const rid = typeof m.id === 'string' && /^\d+$/.test(m.id) ? Number(m.id) : m.id;
+    const p = this.pending.get(rid);
     if (!p) return;
-    this.pending.delete(m.id);
+    this.pending.delete(rid);
     if (p.timer) clearTimeout(p.timer);
     if (m.error) {
       const e = m.error;
@@ -655,7 +706,7 @@ class AcpProc {
   }
 }
 
-type WatchdogReason = 'first' | 'idle' | 'rejected';
+type WatchdogReason = 'first' | 'idle' | 'rejected' | 'tool';
 
 type PromptOutcome =
   | {
@@ -689,6 +740,9 @@ export class AcpPool {
   private readonly rejectedIdleMs: number;
   private readonly cancelGraceMs: number;
   private readonly requestTimeoutMs: number;
+  private readonly initTimeoutMs: number;
+  private readonly sessionTimeoutMs: number;
+  private readonly toolIdleMs: number;
   private readonly modelsRetryMs: number;
   private readonly maxPromptsPerProc: number;
   private readonly maxProcsPerCwd: number;
@@ -717,6 +771,10 @@ export class AcpPool {
     this.rejectedIdleMs = opts.rejectedIdleMs ?? 45_000;
     this.cancelGraceMs = opts.cancelGraceMs ?? 10_000;
     this.requestTimeoutMs = opts.requestTimeoutMs ?? 60_000;
+    // 冷启动 / 恢复很长的会话比一般请求慢得多：没单独指定时放宽（显式给了 requestTimeoutMs 就沿用它）
+    this.initTimeoutMs = opts.initTimeoutMs ?? opts.requestTimeoutMs ?? 120_000;
+    this.sessionTimeoutMs = opts.sessionTimeoutMs ?? opts.requestTimeoutMs ?? 180_000;
+    this.toolIdleMs = opts.toolIdleMs ?? 30 * 60_000;
     this.modelsRetryMs = opts.modelsRetryMs ?? 1_000;
     this.maxPromptsPerProc = Math.max(1, opts.maxPromptsPerProc ?? opts.flavor.maxPromptsPerProc ?? DEFAULT_PROMPTS_PER_PROC);
     this.maxProcsPerCwd = opts.maxProcsPerCwd ?? Math.ceil(MAX_DELEGATES_PER_CWD / this.maxPromptsPerProc);
@@ -789,6 +847,7 @@ export class AcpPool {
       killSync: this.kill === killTree ? killTreeSync : this.kill,
       now: this.now,
       requestTimeoutMs: this.requestTimeoutMs,
+      initTimeoutMs: this.initTimeoutMs,
       onGone: (gone) => {
         const idx = bucket.procs.indexOf(gone);
         if (idx >= 0) bucket.procs.splice(idx, 1);
@@ -897,7 +956,14 @@ export class AcpPool {
     if (signal.aborted) throw cancelled();
     const key = this.keyOf(binPath, cwd, account.id, variant);
     const bucket = this.getBucket(key, account.id, this.cwdKeyOf(binPath, cwd));
-    let lease = this.tryAcquire(key, bucket, binPath, cwd, account, sessionId, variant);
+    let lease: Lease | null;
+    try {
+      lease = this.tryAcquire(key, bucket, binPath, cwd, account, sessionId, variant);
+    } catch (e) {
+      // 起进程失败等：别留下空桶
+      this.maybeCleanBucket(key);
+      throw e;
+    }
     if (!lease) {
       lease = await new Promise<Lease>((resolve, reject) => {
         const waiter: Waiter = {
@@ -935,12 +1001,27 @@ export class AcpPool {
     }
   }
 
-  /** 仅用于 models() 读取：取现有进程或起一个，不占 prompt 槽位 */
+  /**
+   * 仅用于 models() 读取：取一个空闲的现有进程或起一个，不占 prompt 槽位。
+   * 单进程只跑一个 prompt 的后端（同进程并发会吞结果）不碰正在跑任务的进程
+   */
   private async getAnyProc(binPath: string, cwd: string, account: AcpAccountRef): Promise<AcpProc> {
     const key = this.keyOf(binPath, cwd, account.id);
     const bucket = this.getBucket(key, account.id, this.cwdKeyOf(binPath, cwd));
-    let p = bucket.procs.find((x) => !x.dead && !x.draining && x.generation === this.generation);
-    if (!p) p = this.spawnProc(key, bucket, binPath, cwd, account);
+    const usable = (x: AcpProc) => !x.dead && !x.draining && x.generation === this.generation;
+    let p =
+      bucket.procs.find((x) => usable(x) && x.slots === 0 && !x.busy) ??
+      (this.maxPromptsPerProc > 1 ? bucket.procs.find((x) => usable(x) && x.slots < this.maxPromptsPerProc) : undefined);
+    // 进程数已到上限：不再为查模型额外起进程，借一个现有的开临时会话（不发 prompt）
+    if (!p && bucket.procs.filter((x) => !x.dead && !x.draining).length >= this.maxProcsPerCwd) p = bucket.procs.find(usable);
+    if (!p) {
+      try {
+        p = this.spawnProc(key, bucket, binPath, cwd, account);
+      } catch (e) {
+        this.maybeCleanBucket(key);
+        throw e;
+      }
+    }
     await p.ready;
     return p;
   }
@@ -996,11 +1077,14 @@ export class AcpPool {
     const before = this.modelCache.get(mKey);
     if (o.refresh || !before?.currentModelId) {
       for (let i = 0; i < 3; i++) {
+        if (o.signal?.aborted) throw cancelled();
         const proc = await this.getAnyProc(binPath, o.cwd, account);
-        const { sid, res } = await this.newSession(proc, binPath, o.cwd);
+        if (o.signal?.aborted) throw cancelled();
+        const { sid, res } = await this.newSession(proc, binPath, o.cwd, undefined, undefined, o.signal);
         proc.request('session/close', { sessionId: sid }).catch(() => {});
         const parsed = this.flavor.parseModels(this.modelsOf(res), this.now());
         if (parsed && parsed.list.models.length > 0) break;
+        if (o.signal?.aborted) throw cancelled();
         // 冷启动时模型配置可能还没拉到，等一下再要
         await delay(this.modelsRetryMs).p;
       }
@@ -1071,7 +1155,7 @@ export class AcpPool {
       getCachedModels: () => this.modelCache.get(mKey),
       ensureModels: async () => {
         if (!this.modelCache.has(mKey)) {
-          await this.models({ binPath, cwd: o.cwd, account: proc.account }).catch(() => {});
+          await this.models({ binPath, cwd: o.cwd, account: proc.account, signal: o.signal }).catch(() => {});
         }
         return this.modelCache.get(mKey);
       },
@@ -1093,10 +1177,12 @@ export class AcpPool {
     let rejectedContinues = 0;
     let hadRejection = false;
     let isFirstAttempt = true;
-    let promptText = this.flavor.preparePromptText
-      ? this.flavor.preparePromptText(o.prompt, { runOptions: o, isNewSession: !o.sessionId, isCrashRetry: false })
-      : o.prompt;
+    let promptText = o.prompt;
     try {
+      // 放在 try 里：钩子抛错也要归还槽位
+      if (this.flavor.preparePromptText) {
+        promptText = this.flavor.preparePromptText(o.prompt, { runOptions: o, isNewSession: !o.sessionId, isCrashRetry: false });
+      }
       if (o.signal.aborted) throw cancelled();
       const opened = await this.openSession(lease.proc, binPath, o);
       sid = opened.sid;
@@ -1109,7 +1195,7 @@ export class AcpPool {
         await this.configureSession(lease.proc, sid, o, binPath, isFirstAttempt, lastSessionRes);
         isFirstAttempt = false;
         if (o.signal.aborted) throw cancelled();
-        await this.waitCancelSettle(sid, o.signal);
+        await this.waitCancelSettle(this.cancelKey(account.id, sid), o.signal);
         const out = await this.promptOnce(lease.proc, sid, binPath, o, promptText);
         if (out.kind === 'done') {
           lease.proc.lastActivity = this.now();
@@ -1126,7 +1212,7 @@ export class AcpPool {
             if (out.rejected.length > 0 && rejectedContinues < MAX_REJECTED_CONTINUES) {
               rejectedContinues++;
               totalToolCalls += out.result.toolCalls;
-              if (this.flavor.cancelSettleMs) this.cancelledAt.set(sid, this.now());
+              if (this.flavor.cancelSettleMs) this.cancelledAt.set(this.cancelKey(account.id, sid), this.now());
               promptText = rejectedContinuePrompt(out.rejected);
               continue;
             }
@@ -1184,12 +1270,13 @@ export class AcpPool {
           continue;
         }
         if (stuckCount >= 1) {
+          const span = (ms: number) => (ms >= 60_000 ? `${Math.round(ms / 60_000)} 分钟内` : `${Math.max(1, Math.round(ms / 1000))}s 内`);
           const desc =
             out.reason === 'first'
               ? `${Math.round(this.firstUpdateMs / 1000)}s 内`
-              : this.idleUpdateMs >= 60_000
-                ? `${Math.round(this.idleUpdateMs / 60_000)} 分钟内`
-                : `${Math.max(1, Math.round(this.idleUpdateMs / 1000))}s 内`;
+              : out.reason === 'tool'
+                ? `有工具调用一直没结束，${span(this.toolIdleMs)}`
+                : span(this.idleUpdateMs);
           throw new BackendError(
             `委派任务无响应（${desc}没有任何输出），可以用 conversation_id 重试`,
             sid,
@@ -1206,8 +1293,15 @@ export class AcpPool {
         }
       }
     } catch (e) {
-      if (e instanceof BackendError || (e instanceof Error && (e.message === '已取消' || e.message === authMsg))) throw e;
-      if (this.isAuthError(e)) throw new Error(authMsg);
+      if (e instanceof BackendError) throw e;
+      if (e instanceof Error && e.message === '已取消') throw e;
+      if ((e instanceof Error && e.message === authMsg) || this.isAuthError(e)) {
+        // 登录失效是整个进程（账号）的事：这个进程不再接新任务，重新登录后起的新进程才用得上新凭据；
+        // 带上会话 id，登录好以后还能接着这个会话
+        lease.proc.draining = true;
+        if (sid) throw new BackendError(authMsg, sid, account.id);
+        throw new Error(authMsg);
+      }
       if (sid) throw new BackendError(errMsg(e), sid, account.id);
       throw e instanceof Error ? e : new Error(String(e));
     } finally {
@@ -1252,6 +1346,7 @@ export class AcpPool {
     cwd: string,
     systemPrompt?: string,
     runOptions?: AcpRunOptions,
+    signal: AbortSignal | undefined = runOptions?.signal,
   ): Promise<{ sid: string; res: Json; model: string | undefined }> {
     let res: Json;
     try {
@@ -1261,8 +1356,9 @@ export class AcpPool {
         mcpServers: [],
         ...(extra ?? {}),
       };
-      res = await proc.request('session/new', params);
+      res = await proc.request('session/new', params, this.sessionTimeoutMs, signal);
     } catch (e) {
+      if (signal?.aborted) throw cancelled();
       if (this.isAuthError(e)) throw new Error(proc.notLoggedInMsg);
       throw e;
     }
@@ -1283,12 +1379,13 @@ export class AcpPool {
         mcpServers: [],
         ...(extra ?? {}),
       };
-      const res = await proc.request(this.flavor.loadSessionMethod ?? 'session/load', params);
+      const res = await proc.request(this.flavor.loadSessionMethod ?? 'session/load', params, this.sessionTimeoutMs, o.signal);
       const model = this.noteModels(binPath, proc.account.id, this.modelsOf(res), false);
       if (model) sess.model = model;
       return res;
     } catch (e) {
       proc.deleteSession(id);
+      if (o.signal.aborted) throw cancelled();
       if (this.isAuthError(e)) throw new Error(proc.notLoggedInMsg);
       const msg = errMsg(e);
       // 会话根本不存在时不附 id，免得上层拿它重试
@@ -1298,11 +1395,15 @@ export class AcpPool {
 
   /** 发一次 prompt 并等结果；卡死时 cancel 后报告是否返回 */
   /** 同一会话刚被取消过时，等够 flavor.cancelSettleMs 再发下一次 prompt（可被 abort 打断） */
-  private async waitCancelSettle(sid: string, signal: AbortSignal): Promise<void> {
+  private cancelKey(accountId: string, sid: string): string {
+    return accountId + '\0' + sid;
+  }
+
+  private async waitCancelSettle(key: string, signal: AbortSignal): Promise<void> {
     const settle = this.flavor.cancelSettleMs ?? 0;
-    const at = this.cancelledAt.get(sid);
+    const at = this.cancelledAt.get(key);
     if (!settle || at === undefined) return;
-    this.cancelledAt.delete(sid);
+    this.cancelledAt.delete(key);
     const left = at + settle - this.now();
     if (left <= 0) return;
     const d = delay(left);
@@ -1370,7 +1471,8 @@ export class AcpPool {
       if (gotFirst) {
         // 拒绝过权限后 CLI 可能既不结束其余工具也不返回本轮（见 rejectedIdleMs），不能因「有工具进行中」就不看
         if (proc.rejections.has(sid)) armWd(Math.min(this.rejectedIdleMs, this.idleUpdateMs), 'rejected');
-        else if (activeTools.size > 0) clearWd();
+        // 有工具在跑（构建 / 测试可能很久）：放宽到 toolIdleMs，但不能无限等一个永远不结束的工具
+        else if (activeTools.size > 0) armWd(Math.max(this.toolIdleMs, this.idleUpdateMs), 'tool');
         else armWd(this.idleUpdateMs, 'idle');
       }
       if (t === 'agent_message_chunk' && u.content?.type === 'text' && typeof u.content.text === 'string') {
@@ -1393,6 +1495,30 @@ export class AcpPool {
     const done = proc
       .request('session/prompt', { sessionId: sid, prompt: [{ type: 'text', text: promptText }] }, 0)
       .then((v) => ({ t: 'done' as const, v }), (e) => ({ t: 'err' as const, e: e as Error }));
+    /** 本轮正常结束时报最终用量（prompt_response 里的精确值 + 适配器自己的收尾） */
+    const reportFinalUsage = async (usage: unknown): Promise<void> => {
+      if (usageAdapter && usage && typeof usage === 'object') {
+        for (const pt of safePush(usageAdapter, { type: 'prompt_response', usage })) {
+          try {
+            const extra = usageAdapter.reasoningOf ? { reasoning: usageAdapter.reasoningOf(pt.id) } : undefined;
+            o.onUsage?.(pt, usageAdapter.window(), extra);
+          } catch { /* 展示出错不影响执行 */ }
+        }
+      }
+      if (usageAdapter?.settle) {
+        let settled: CachePoint[] = [];
+        try {
+          settled = await usageAdapter.settle();
+        } catch { /* 用量只为展示 / 记账 */ }
+        for (const pt of settled) {
+          try {
+            const reasoning = usageAdapter.reasoningOf?.(pt.id);
+            if (reasoning && reasoning > 0) o.onUsage?.(pt, usageAdapter.window(), { reasoning });
+            else o.onUsage?.(pt, usageAdapter.window());
+          } catch { /* 展示出错不影响执行 */ }
+        }
+      }
+    };
     try {
       const first = await Promise.race([done, ab.p, wdPromise]);
       if (typeof first === 'object' && first.t !== 'stuck') {
@@ -1404,27 +1530,7 @@ export class AcpPool {
           throw first.e;
         }
         const usage = first.v.usage;
-        if (usageAdapter && usage && typeof usage === 'object') {
-          for (const pt of safePush(usageAdapter, { type: 'prompt_response', usage })) {
-            try {
-              const extra = usageAdapter.reasoningOf ? { reasoning: usageAdapter.reasoningOf(pt.id) } : undefined;
-              o.onUsage?.(pt, usageAdapter.window(), extra);
-            } catch { /* 展示出错不影响执行 */ }
-          }
-        }
-        if (usageAdapter?.settle) {
-          let settled: CachePoint[] = [];
-          try {
-            settled = await usageAdapter.settle();
-          } catch { /* 用量只为展示 / 记账 */ }
-          for (const pt of settled) {
-            try {
-              const reasoning = usageAdapter.reasoningOf?.(pt.id);
-              if (reasoning && reasoning > 0) o.onUsage?.(pt, usageAdapter.window(), { reasoning });
-              else o.onUsage?.(pt, usageAdapter.window());
-            } catch { /* 展示出错不影响执行 */ }
-          }
-        }
+        await reportFinalUsage(usage);
         return {
           kind: 'done',
           result: {
@@ -1442,7 +1548,7 @@ export class AcpPool {
       if (this.flavor.cancelSettleMs) {
         const t = this.now();
         for (const [k, v] of this.cancelledAt) if (t - v > this.flavor.cancelSettleMs) this.cancelledAt.delete(k);
-        this.cancelledAt.set(sid, t);
+        this.cancelledAt.set(this.cancelKey(proc.account.id, sid), t);
       }
       const rejected = [...(proc.rejections.get(sid) ?? [])];
       // 拒绝后卡住的那种，CLI 那边本轮早已结束，cancel 基本等不来结果，少等一会
@@ -1478,6 +1584,23 @@ export class AcpPool {
               stopReason: 'cancelled',
               response: afterToolText.trim() ? afterToolText : allText,
               toolCalls: tools.size,
+            },
+            rejected,
+            finalText: afterToolText.trim() !== '',
+          };
+        }
+        // cancel 发出去的同时本轮恰好正常完成：用这个结果，不再重发同一条 prompt
+        const sr = second.v.stopReason;
+        if (typeof sr === 'string' && sr && sr !== 'cancelled') {
+          const usage = second.v.usage;
+          await reportFinalUsage(usage);
+          return {
+            kind: 'done',
+            result: {
+              stopReason: sr,
+              response: afterToolText.trim() ? afterToolText : allText,
+              toolCalls: tools.size,
+              ...(usage && typeof usage === 'object' ? { usage } : {}),
             },
             rejected,
             finalText: afterToolText.trim() !== '',

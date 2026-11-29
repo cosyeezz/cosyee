@@ -1,9 +1,10 @@
 // 委派路线的额度记忆：报错 / 事件 / 快照解析、失效、agy 模型族分池，以及路线选择据此跳过类型自己的路线。
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { DEFAULT_SUBAGENTS, type AgyQuota, type SubagentAvailability, type SubagentConfig } from '@cosyee/shared';
 import type { DelegateBackend } from './delegate/backend.js';
 import {
   agyModelPool,
+  CLAUDE_LIMIT_RE,
   claudeModelFamily,
   formatResetIn,
   parseHms,
@@ -64,6 +65,41 @@ describe('quota 解析', () => {
     // 光一个数字不可信
     expect(parseResetsClock('resets 5', T0)).toBeNull();
     expect(parseResetsClock('no reset here', T0)).toBeNull();
+  });
+
+  it('parseResetsClock：时区缩写与 UTC±n；认不出的时区返回 null，不按本机时区算', () => {
+    // T0 = 12:00Z = 04:00 PST = 07:00 EST = 20:00 UTC+8
+    for (const z of ['(PT)', '(PST)', '(PDT)', 'PT', 'PST']) {
+      expect(parseResetsClock(`resets 4:40am ${z}`, T0), z).toBe(T0 + 40 * M);
+    }
+    expect(parseResetsClock('resets 8am (ET)', T0)).toBe(T0 + H);
+    expect(parseResetsClock('resets 9pm (UTC+8)', T0)).toBe(T0 + H);
+    expect(parseResetsClock('resets 9pm (GMT+08:00)', T0)).toBe(T0 + H);
+    expect(parseResetsClock('resets 6:30pm (UTC+5:30)', T0)).toBe(T0 + H);
+    expect(parseResetsClock('try again at 5:12 PM PT.', T0)).toBe(T0 + 13 * H + 12 * M);
+    expect(parseResetsClock('resets 13:00 UTC', T0)).toBe(T0 + H);
+    for (const z of ['(CST)', '(XYZ)', '(Mars/Olympus)', '(local time)', 'IST', '(UTC+99)']) {
+      expect(parseResetsClock(`resets 4:40am ${z}`, T0), z).toBeNull();
+    }
+    // 认不出时区 → 额度记录按「重置时间未知」处理（15 分钟失效）
+    expect(parseQuotaError('claude', "You've hit your 5-hour limit · resets 4:40am (CST)", null, T0)).toEqual({ pool: '*', resetsAt: null });
+  });
+
+  it('parseResetsClock：夏令时切换前后按目标时刻的偏移算', () => {
+    // 2027-03-14 02:00 美西跳到 03:00：此刻 3 月 13 日 12:00 PST（20:00Z），次日 12:00 是 PDT（19:00Z）→ 23 小时
+    const spring = Date.UTC(2027, 2, 13, 20, 0);
+    expect(parseResetsClock('resets 12pm (PT)', spring)).toBe(Date.UTC(2027, 2, 14, 19, 0));
+    expect(parseResetsClock('resets Mar 14, 3am (America/Los_Angeles)', spring)).toBe(Date.UTC(2027, 2, 14, 10, 0));
+    // 2026-11-01 回拨：此刻 10 月 31 日 13:00 PDT（20:00Z），次日 13:00 是 PST（21:00Z）→ 25 小时
+    expect(parseResetsClock('resets 1pm (PT)', Date.UTC(2026, 9, 31, 20, 0))).toBe(Date.UTC(2026, 10, 1, 21, 0));
+    // 回拨日 1:30 出现两次：取现在之后最近的那个
+    expect(parseResetsClock('resets 1:30am (PT)', Date.UTC(2026, 10, 1, 8, 10))).toBe(Date.UTC(2026, 10, 1, 8, 30));
+    expect(parseResetsClock('resets 1:30am (PT)', Date.UTC(2026, 10, 1, 8, 40))).toBe(Date.UTC(2026, 10, 1, 9, 30));
+  });
+
+  it('CLAUDE_LIMIT_RE 导出可用', () => {
+    expect(CLAUDE_LIMIT_RE.test("You've hit your 5-hour limit")).toBe(true);
+    expect(CLAUDE_LIMIT_RE.test('429 rate limit')).toBe(false);
   });
 
   it('Claude：5 小时额度 / epoch 写法 / Opus 每周额度；普通 rate limit 与 Kiro 被拒不算', () => {
@@ -240,11 +276,121 @@ describe('QuotaMemory', () => {
     expect(calls).toHaveLength(2);
   });
 
-  it('noteSuccess 不清快照记录', () => {
+  it('Claude unifiedWindows：逐窗口记 / 清；顶层 allowed 不清被拒的按模型额度', () => {
+    const q = new QuotaMemory({ now: () => T0 });
+    const win = (status: string, at = T0 + 4 * H) => ({ status, utilization: status === 'rejected' ? 1 : 0.2, resetsAt: at / 1000 });
+    const send = (info: Record<string, unknown>) => q.noteClaudeRateLimitEvent({ type: 'rate_limit_event', rate_limit_info: info }, 'sub', 'subscription');
+    const blocked = (model: string | null) => q.check({ backend: 'claude', accountId: 'sub', model });
+
+    // 顶层 allowed，但 Opus 每周窗口被拒 → 只挡 Opus
+    send({
+      status: 'allowed',
+      rateLimitType: 'five_hour',
+      resetsAt: (T0 + 4 * H) / 1000,
+      unifiedWindows: { five_hour: win('allowed'), seven_day: win('allowed'), seven_day_opus: win('rejected', T0 + 48 * H), seven_day_oauth_apps: win('rejected') },
+    });
+    expect(blocked('opus')?.reason).toBe('Opus 每周额度已用完，约 2d 后重置');
+    expect(blocked('sonnet')).toBeNull();
+    expect(blocked(null)).toBeNull();
+
+    // 只有 unifiedWindows 的事件：总额度被拒挡整个账号（取最晚的重置时间）；没提到 Opus 的不动
+    send({ unifiedWindows: { five_hour: win('rejected', T0 + H), seven_day: win('rejected', T0 + 30 * H) } });
+    expect(blocked('sonnet')?.resetsAt).toBe(T0 + 30 * H);
+    expect(blocked('opus')).not.toBeNull();
+
+    // 顶层 allowed 但每周窗口仍被拒 → 整个账号不清
+    send({ status: 'allowed', rateLimitType: 'five_hour', unifiedWindows: { five_hour: win('allowed'), seven_day: win('rejected', T0 + 30 * H) } });
+    expect(blocked('sonnet')?.resetsAt).toBe(T0 + 30 * H);
+
+    // 全部可用 → 整个账号清掉；Opus 窗口没出现，保留
+    send({ unifiedWindows: { five_hour: win('allowed'), seven_day: win('allowed_warning') } });
+    expect(blocked('sonnet')).toBeNull();
+    expect(blocked('opus')).not.toBeNull();
+    send({ unifiedWindows: { seven_day_opus: win('allowed') } });
+    expect(blocked('opus')).toBeNull();
+
+    // 正在用超额计费：窗口标 rejected 也放行
+    expect(send({ status: 'allowed', rateLimitType: 'five_hour', isUsingOverage: true, unifiedWindows: { five_hour: win('rejected') } })).toBeNull();
+    expect(blocked('sonnet')).toBeNull();
+  });
+
+  it('noteSuccess：同池的快照记录也清掉；Kiro 两个后端共用凭据，另一边的快照记录一起清', () => {
     const q = new QuotaMemory({ now: () => T0 });
     q.noteKiroCredential('k1', 'quota');
+    q.record({ backend: 'claude', accountId: 'k1', pool: 'opus', source: 'error' });
     q.noteSuccess('kirocli', 'k1', null);
-    expect(q.check({ backend: 'kirocli', accountId: 'k1' })).not.toBeNull();
+    expect(q.check({ backend: 'kirocli', accountId: 'k1' })).toBeNull();
+    expect(q.check({ backend: 'claude', accountId: 'k1' })).toBeNull();
+    // 另一边按模型 / 报错记的不动
+    expect(q.check({ backend: 'claude', accountId: 'k1', model: 'opus' })).not.toBeNull();
+  });
+
+  it('noteSuccess：agy 快照记的池清掉，成功之前采集的缓存快照不会再记回来', () => {
+    const c = clock();
+    const q = new QuotaMemory({ now: c.now });
+    const full = (at: number): AgyQuota =>
+      ({
+        at,
+        groups: [
+          { name: 'Gemini', buckets: [{ window: '5h', percent: 100, severity: 'critical', resetsAt: T0 + 3 * H }] },
+          { name: 'Claude · GPT', buckets: [{ window: '5h', percent: 100, severity: 'critical', resetsAt: T0 + 3 * H }] },
+        ],
+      }) as AgyQuota;
+    const cached = full(c.now());
+    q.noteAgyQuota('acc', cached);
+    c.advance(1000);
+    q.noteSuccess('agy', 'acc', 'gemini-3-pro');
+    const gemini = () => q.check({ backend: 'agy', accountId: 'acc', model: 'gemini-3-pro' });
+    expect(gemini()).toBeNull();
+    expect(q.check({ backend: 'agy', accountId: 'acc', model: 'claude-sonnet-4-5' })).not.toBeNull();
+    q.noteAgyQuota('acc', cached);
+    expect(gemini()).toBeNull();
+    // 成功之后新采集的快照照常生效
+    c.advance(1000);
+    q.noteAgyQuota('acc', full(c.now()));
+    expect(gemini()).not.toBeNull();
+  });
+
+  it('subscribe：有实质变化才通知并按间隔合并；重复记录不通知；到期自动通知；退订后不再回调', () => {
+    vi.useFakeTimers({ now: T0 });
+    try {
+      const q = new QuotaMemory();
+      let n = 0;
+      const off = q.subscribe(() => n++, 1000);
+      q.record({ backend: 'codex', accountId: 'a', resetsAt: T0 + 60_000 });
+      q.record({ backend: 'codex', accountId: 'b', resetsAt: T0 + 90_000 });
+      expect(n).toBe(0);
+      vi.advanceTimersByTime(1000);
+      expect(n).toBe(1);
+      q.record({ backend: 'codex', accountId: 'a', resetsAt: T0 + 60_000 });
+      q.clear('codex', 'nobody');
+      vi.advanceTimersByTime(2000);
+      expect(n).toBe(1);
+      q.noteSuccess('codex', 'b', null);
+      vi.advanceTimersByTime(1000);
+      expect(n).toBe(2);
+      // a 到期：没人查询也会通知
+      vi.advanceTimersByTime(60_000);
+      expect(n).toBe(3);
+      expect(q.list()).toEqual([]);
+      off();
+      q.record({ backend: 'codex', accountId: 'c' });
+      vi.advanceTimersByTime(QUOTA_UNKNOWN_RESET_MS + 2000);
+      expect(n).toBe(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('accountState：整个账号 / 全部池用完为 exhausted；只有部分池给出范围', () => {
+    const q = new QuotaMemory({ now: () => T0 });
+    expect(q.accountState('agy', 'a')).toBeNull();
+    q.record({ backend: 'agy', accountId: 'a', pool: 'third-party', resetsAt: T0 + 2 * H });
+    expect(q.accountState('agy', 'a')).toEqual({ exhausted: false, resetsAt: T0 + 2 * H, scope: 'Claude 等第三方模型' });
+    q.record({ backend: 'agy', accountId: 'a', pool: 'gemini', resetsAt: T0 + 5 * H });
+    expect(q.accountState('agy', 'a')).toEqual({ exhausted: true, resetsAt: T0 + 5 * H, scope: '' });
+    q.record({ backend: 'codex', accountId: 'x' });
+    expect(q.accountState('codex', 'x')).toEqual({ exhausted: true, resetsAt: null, scope: '' });
   });
 });
 

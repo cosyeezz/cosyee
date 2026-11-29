@@ -227,14 +227,16 @@ export class DelegateRecorder {
   }
 
   /** 存一份任务结果。放在各会话之外：分支会话也能凭 id 取到来源会话里的结果 */
-  async saveResult(id: string, text: string): Promise<void> {
-    if (!isSafeId(id)) return;
+  async saveResult(id: string, text: string): Promise<boolean> {
+    if (!isSafeId(id)) return false;
     const dir = path.join(this.dir, 'results');
     try {
       await fs.promises.mkdir(dir, { recursive: true });
       await fs.promises.writeFile(path.join(dir, `${id}.txt`), text);
+      return true;
     } catch (e) {
       console.warn('[delegate] 写任务结果失败:', e instanceof Error ? e.message : e);
+      return false;
     }
   }
 

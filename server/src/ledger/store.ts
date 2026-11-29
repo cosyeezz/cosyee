@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS requests (
   fast INTEGER NOT NULL DEFAULT 0,
   us_geo INTEGER NOT NULL DEFAULT 0,
   estimated INTEGER NOT NULL DEFAULT 0,
+  allocated INTEGER NOT NULL DEFAULT 0,
   credits REAL NOT NULL DEFAULT 0,
   PRIMARY KEY (backend, id)
 );
@@ -104,11 +105,21 @@ CREATE INDEX IF NOT EXISTS idx_snapshots_at ON snapshots (at);
 
 // token：同为估算或同为精确时取较大值；估算 → 精确时以精确值为准（估算点常把整段上下文算进 input，取 max 会多记）；
 // 已经是精确值时，迟到的估算点不覆盖。estimated 一旦精确就不再回到估算。
+// 两边都是估算时：按整轮合计分摊出的最终拆分（allocated）直接替换临时估算值，之后迟到的临时估算点也不再盖回去。
+const TOKEN_COLUMNS = ['input', 'create5m', 'create1h', 'read', 'output', 'reasoning'] as const;
+const tokenUpsert = (col: string): string =>
+  `${col} = CASE` +
+  ` WHEN requests.estimated = 1 AND excluded.estimated = 0 THEN excluded.${col}` +
+  ` WHEN requests.estimated = 0 AND excluded.estimated = 1 THEN requests.${col}` +
+  ` WHEN excluded.allocated = 1 THEN excluded.${col}` +
+  ` WHEN requests.allocated = 1 AND excluded.estimated = 1 THEN requests.${col}` +
+  ` ELSE MAX(requests.${col}, excluded.${col}) END`;
+
 const UPSERT_REQUEST_SQL = `
 INSERT INTO requests (
   backend, id, at, account, account_kind, session, layer, agent, tool_use_id,
-  model, effort, input, create5m, create1h, read, output, reasoning, fast, us_geo, estimated, credits
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  model, effort, input, create5m, create1h, read, output, reasoning, fast, us_geo, estimated, allocated, credits
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(backend, id) DO UPDATE SET
   account = COALESCE(NULLIF(excluded.account, ''), requests.account),
   account_kind = COALESCE(NULLIF(excluded.account_kind, ''), requests.account_kind),
@@ -118,15 +129,11 @@ ON CONFLICT(backend, id) DO UPDATE SET
   tool_use_id = COALESCE(excluded.tool_use_id, requests.tool_use_id),
   model = COALESCE(excluded.model, requests.model),
   effort = COALESCE(excluded.effort, requests.effort),
-  input = CASE WHEN requests.estimated = 1 AND excluded.estimated = 0 THEN excluded.input WHEN requests.estimated = 0 AND excluded.estimated = 1 THEN requests.input ELSE MAX(requests.input, excluded.input) END,
-  create5m = CASE WHEN requests.estimated = 1 AND excluded.estimated = 0 THEN excluded.create5m WHEN requests.estimated = 0 AND excluded.estimated = 1 THEN requests.create5m ELSE MAX(requests.create5m, excluded.create5m) END,
-  create1h = CASE WHEN requests.estimated = 1 AND excluded.estimated = 0 THEN excluded.create1h WHEN requests.estimated = 0 AND excluded.estimated = 1 THEN requests.create1h ELSE MAX(requests.create1h, excluded.create1h) END,
-  read = CASE WHEN requests.estimated = 1 AND excluded.estimated = 0 THEN excluded.read WHEN requests.estimated = 0 AND excluded.estimated = 1 THEN requests.read ELSE MAX(requests.read, excluded.read) END,
-  output = CASE WHEN requests.estimated = 1 AND excluded.estimated = 0 THEN excluded.output WHEN requests.estimated = 0 AND excluded.estimated = 1 THEN requests.output ELSE MAX(requests.output, excluded.output) END,
-  reasoning = CASE WHEN requests.estimated = 1 AND excluded.estimated = 0 THEN excluded.reasoning WHEN requests.estimated = 0 AND excluded.estimated = 1 THEN requests.reasoning ELSE MAX(requests.reasoning, excluded.reasoning) END,
+  ${TOKEN_COLUMNS.map(tokenUpsert).join(',\n  ')},
   fast = excluded.fast,
   us_geo = excluded.us_geo,
   estimated = MIN(requests.estimated, excluded.estimated),
+  allocated = MAX(requests.allocated, excluded.allocated),
   credits = MAX(requests.credits, excluded.credits)
 `;
 
@@ -134,6 +141,7 @@ ON CONFLICT(backend, id) DO UPDATE SET
 function migrateRequestColumns(db: { prepare(sql: string): { all(...a: unknown[]): unknown[] }; exec(sql: string): void }): void {
   const cols = db.prepare('PRAGMA table_info(requests)').all() as Array<{ name?: unknown }>;
   if (!cols.some((c) => c.name === 'credits')) db.exec('ALTER TABLE requests ADD COLUMN credits REAL NOT NULL DEFAULT 0');
+  if (!cols.some((c) => c.name === 'allocated')) db.exec('ALTER TABLE requests ADD COLUMN allocated INTEGER NOT NULL DEFAULT 0');
 }
 
 const INSERT_SNAPSHOT_SQL = `
@@ -276,6 +284,7 @@ export class LedgerStore implements LedgerSink {
               r.fast ? 1 : 0,
               r.usGeo ? 1 : 0,
               r.estimated ? 1 : 0,
+              r.estimated && r.allocated ? 1 : 0,
               typeof r.credits === 'number' && Number.isFinite(r.credits) && r.credits > 0 ? r.credits : 0,
             );
           } else {

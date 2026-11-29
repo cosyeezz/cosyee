@@ -8,9 +8,12 @@
 //   是本轮所有请求合计（不含上一轮）；totalTokens = input + cachedRead + cachedWrite + output，output 已含 thought。
 // - 拆分策略：
 //   1. 每条 usage_update（used > 0）先产出一个估算点：input = used、create = 0、read = 0、output = 0、estimated: true；
-//   2. PromptResponse 到达时把本轮合计按各点 used 占比用最大余数法整数化分摊（保证各项之和严格等于本轮合计），用同 id 重发；
+//   2. PromptResponse 到达时把本轮合计按各点 used 占比用最大余数法整数化分摊（保证各项之和严格等于本轮合计），用同 id 重发，
+//      保留 estimated 并加 allocated 标记（账本据此直接替换第 1 步的临时值，不能与它取大，否则缓存读会被按 input 多记）；
 //   3. 本轮只有 1 次请求时分摊结果即精确值，去掉 estimated 标记；
 //   4. 若整轮未收到任何 usage_update 但 PromptResponse 带了 usage，则直接补发 1 个精确点。
+//   被中断的轮次（取消 / 卡死）拿不到 PromptResponse，也就没有本轮合计可拆：第 1 步的估算点原样保留
+//   （总量是本次请求的真实总量，只是全部记在 input 上）。
 // - tools 归属：实测日志显示 usage_update 在该次请求产出的 tool_call 之前到达（模型响应结束先报 usage_update，紧接着派发工具调用）；
 //   因此 usage_update 之后、下一次 usage_update 之前到达的 tool_call 归属到最近一个点（同 id 重发更新 tools）；
 //   若极少数情况下 tool_call 先于首次 usage_update 到达，则暂存到下一条 usage_update 补挂。
@@ -193,7 +196,9 @@ export class AgyUsageAdapter implements UsageAdapter {
       return [next];
     }
 
-    // 多次请求：按各点 used 占比整数化分摊本轮合计，保留 estimated: true
+    // 多次请求：按各点 used 占比整数化分摊本轮合计，保留 estimated: true、标 allocated。
+    // 合计是空的（中断时可能给全 0）就不分摊：allocated 会直接覆盖账本，不能拿 0 盖掉已有估算
+    if (totalContext <= 0) return [];
     const weights = this.entries.map((e) => e.used);
     const inputs = allocate(totalInput, weights);
     const creates = allocate(totalCreate, weights);
@@ -221,6 +226,7 @@ export class AgyUsageAdapter implements UsageAdapter {
         rate: denom > 0 ? (rd / denom) * 100 : 0,
         output: outTok,
         estimated: true,
+        allocated: true,
         ...(prev.tools ? { tools: prev.tools } : {}),
         ...(prev.model ? { model: prev.model } : {}),
       };

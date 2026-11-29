@@ -31,8 +31,10 @@ import { type BackendDefaults, BackendError, type BackendResult, type BackendRun
 import { type GitRunner, taskContext } from './context.js';
 import { agentParamsEvent, delegateRouteEvent, type RunFn } from './mcp.js';
 import { AcpProgress, delegateToolId } from './progress.js';
+import { delegateLimiter, type ReleaseSlot, type WorkspaceLimiter } from './limiter.js';
 import { delegateQuota, type QuotaMemory } from './quota.js';
 import type { DelegateIdRecord, PersistedJob, PersistedJobs } from './record.js';
+import { isErrorReply } from './replyCheck.js';
 
 /** 一次委派选用的后端 / 账号 / 默认值 */
 export interface DelegateRouteChoice {
@@ -81,7 +83,8 @@ export interface DelegateJobsOptions {
   /** 后台任务结束（done/error），或被用户停止时调用；模型主动停止、abortAll、前台任务不调用 */
   onFinish?: (n: DelegateNotification) => void;
   /** 任务结果的落盘（服务重启后仍能凭 result_id 取）；不传只存内存 */
-  results?: { saveResult(id: string, text: string): Promise<void>; readResult(id: string): Promise<string | null> };
+  /** saveResult 返回 false 表示没写成（jobs.json 里的待送达通知就保留全文） */
+  results?: { saveResult(id: string, text: string): Promise<void | boolean>; readResult(id: string): Promise<string | null> };
   /** conversation_id -> 后端会话映射的落盘（服务重启后仍能续聊）；不传只存内存 */
   ids?: { saveId(id: string, rec: DelegateIdRecord): Promise<void>; readId(id: string): Promise<DelegateIdRecord | null> };
   /** 会话任务表与未送达通知的落盘（服务重启恢复） */
@@ -102,6 +105,10 @@ export interface DelegateJobsOptions {
   onKiroTurnEnd?: (accountId: string) => void;
   /** 额度用完的记忆（失败时记、跑完时清；默认进程内共用的 delegateQuota，测试可注入） */
   quota?: QuotaMemory;
+  /** 工作区并发上限（默认进程内共用的 delegateLimiter：所有会话合计，同一工作区最多同时 12 个） */
+  limiter?: WorkspaceLimiter;
+  /** 续跑时最多等上一次运行收尾多久（后端不理会取消、一直不返回时不能把续跑也卡住），默认 30s */
+  prevRunWaitMs?: number;
 }
 
 export interface PendingNotification {
@@ -113,13 +120,20 @@ export interface PendingNotification {
 const DLG_RE = /^dlg_[0-9a-f]{24}$/;
 const LEGACY_CONV_RE = /^[A-Za-z0-9-]{8,128}$/;
 const RESULT_RE = /^res_[0-9a-f]{32}$/;
-/** 正常结束但被截断的 stopReason：照常返回内容，附一句说明 */
-const TRUNCATED = new Set(['max_tokens', 'max_turn_requests']);
+/** 正常结束但提前收尾的 stopReason（截断 / 模型拒答）：照常返回内容，附一句说明 */
+const TRUNCATED = new Set(['max_tokens', 'max_turn_requests', 'refusal']);
 const FILE_CHANGE_KINDS = new Set(['edit', 'delete', 'move']);
 const MAX_FILES_CHANGED = 20;
 const TAIL_MAX = 2000;
 const TURN_TEXT_MAX = 1_000_000;
 const MAX_JOBS = 50;
+/** conversation_id → 后端会话映射的内存缓存上限（多出的从磁盘重读） */
+const MAX_ID_CACHE = 500;
+/** jobs.json 里待送达通知的结果正文最多存多少字（全文已单独落盘，通知本身只用开头的错误原因） */
+const PERSIST_RESULT_MAX = 4000;
+const PERSIST_TRUNC_MARK = '\n…（全文见 delegate_result）';
+/** 出错 / 停止时没发出去的追加消息，每条在说明里最多显示多少字 */
+const DROPPED_PREVIEW = 300;
 /** delegate_result 一次最多返回的字数 */
 const RESULT_CHUNK = 20_000;
 const STEER_PREFIX =
@@ -131,6 +145,7 @@ const HANDBACK_HEADER =
 const PLAN_MODE_ERR =
   'Plan mode is read-only: only the Explore and Plan agents can run now. Exit plan mode to delegate implementation work.';
 const RESTART_ERROR = 'Interrupted because the service restarted';
+const QUEUED_NOTE = (n: number) => `排队中：同一工作区已有 ${n} 个委派在运行，空出名额后自动开始`;
 const RESTART_NOTIFY_TEXT =
   'The delegate was interrupted because the service restarted. Check what it already changed, then continue it with delegate_send if needed.';
 
@@ -147,6 +162,8 @@ interface RunStats {
   totalTokens?: number;
   /** 这次运行配置的路线没能开始、换了默认重跑：给主代理看的说明 */
   fallback?: string;
+  /** 运行出错 / 被停止时还没发出去的追加消息（delegate_send 排队或 steer 的） */
+  dropped?: string[];
 }
 
 function extractTotalTokens(usage: Json | undefined): number | undefined {
@@ -181,6 +198,10 @@ function handbackFooter(conv: string | null, stats?: RunStats, files?: readonly 
   if (conv) lines.push(`conversation_id: ${conv} (use delegate_send to continue this conversation)`);
   if (files && files.length > 0) lines.push(`files_changed: ${formatFilesChanged(files)}`);
   if (stats?.fallback) lines.push(`fallback: ${stats.fallback}`);
+  if (stats?.dropped?.length) {
+    const items = stats.dropped.map((t) => JSON.stringify(t.length > DROPPED_PREVIEW ? `${t.slice(0, DROPPED_PREVIEW)}…` : t));
+    lines.push(`unsent_messages: ${stats.dropped.length} message(s) sent with delegate_send were NOT delivered (the run ended first); resend if still needed: ${items.join(' | ')}`);
+  }
   if (stats) {
     const u: string[] = [];
     if (stats.totalTokens !== undefined) u.push(`total_tokens: ${stats.totalTokens}`);
@@ -275,6 +296,8 @@ interface QItem {
   text: string;
   /** steer 追加：发出时加上「上一轮被打断」的前缀；相邻的合并成一条 */
   steer: boolean;
+  /** 这次运行本身的任务（delegate 的 prompt / 续跑的那条消息），不是 delegate_send 追加的 */
+  initial?: boolean;
 }
 
 interface Job {
@@ -320,6 +343,10 @@ interface Job {
   lastTailEmit: number;
   /** 本次运行发生过回退（配置的路线没能开始，换默认重跑）时的说明；每次运行开始时清掉 */
   fallbackNote?: string;
+  /** 在等工作区名额时可以取消等待（stopJob 用） */
+  slotAbort: AbortController | null;
+  /** 这个会话之前用过的界面调用 id（续聊换了卡片 / delegate_send 续跑）：界面从这些卡片停止 / 追加也认 */
+  aliasToolUseIds: string[];
 }
 
 type WaitResult = Outcome | 'abort';
@@ -345,6 +372,10 @@ export class DelegateJobs {
   private pending: PendingNotification[] = [];
   /** 已送达但模型还没用 delegate_result 读过的通知（只在内存里，供压缩后提醒） */
   private readonly unread = new Map<string, DelegateNotification>();
+  /** 已确认写进 o.results 的结果：jobs.json 里对应的通知正文只存开头 */
+  private readonly savedResults = new Set<string>();
+  /** forget() 之后：晚到的后端回调不再发事件 / 写磁盘（免得把删掉的会话目录又建出来） */
+  private disposed = false;
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
   private lastPersistP: Promise<void> = Promise.resolve();
   private readonly now: () => number;
@@ -352,6 +383,10 @@ export class DelegateJobs {
   private readonly tailThrottleMs: number;
   private readonly steerWaitMs: number;
   private readonly persistDebounceMs: number;
+  private readonly prevRunWaitMs: number;
+  private readonly limiter: WorkspaceLimiter;
+  /** 任务当前占着的工作区名额：被停止后后端迟迟不返回时，过一会儿由 stopJob 代为归还 */
+  private readonly heldSlots = new WeakMap<Job, () => void>();
 
   constructor(private readonly o: DelegateJobsOptions = {}) {
     this.now = o.now ?? Date.now;
@@ -359,6 +394,8 @@ export class DelegateJobs {
     this.tailThrottleMs = o.tailThrottleMs ?? 1000;
     this.steerWaitMs = o.steerWaitMs ?? 30_000;
     this.persistDebounceMs = o.persistDebounceMs ?? 200;
+    this.prevRunWaitMs = o.prevRunWaitMs ?? 30_000;
+    this.limiter = o.limiter ?? delegateLimiter;
     this.restore();
   }
 
@@ -384,17 +421,30 @@ export class DelegateJobs {
   /** 界面上用户点停止 */
   stopByToolUse(toolUseId: string): boolean {
     if (!toolUseId) return false;
-    const job = this.jobs.find((j) => j.state === 'running' && j.toolUseId === toolUseId);
+    const job = this.runningByToolUse(toolUseId);
     return job ? this.stopJob(job, 'user') : false;
   }
 
   /** 界面上用户追加消息（默认 steer）；只对运行中的任务有效 */
   sendByToolUse(toolUseId: string, text: string, mode: DelegateSendMode = 'steer'): boolean {
     if (!toolUseId || !text.trim()) return false;
-    const job = this.jobs.find((j) => j.state === 'running' && j.toolUseId === toolUseId);
+    const job = this.runningByToolUse(toolUseId);
     if (!job) return false;
     this.append(job, text, mode);
     return true;
+  }
+
+  private runningByToolUse(toolUseId: string): Job | undefined {
+    return (
+      this.jobs.find((j) => j.state === 'running' && j.toolUseId === toolUseId) ??
+      this.jobs.find((j) => j.state === 'running' && j.aliasToolUseIds.includes(toolUseId))
+    );
+  }
+
+  private addAlias(job: Job, toolUseId: string): void {
+    if (!toolUseId || toolUseId === job.toolUseId || job.aliasToolUseIds.includes(toolUseId)) return;
+    job.aliasToolUseIds.push(toolUseId);
+    if (job.aliasToolUseIds.length > 20) job.aliasToolUseIds.shift();
   }
 
   list(): DelegateJobInfo[] {
@@ -475,6 +525,7 @@ export class DelegateJobs {
   forget(): void {
     this.pending = [];
     this.abortAll();
+    this.disposed = true;
   }
 
   // ───────────── 持久化与重启恢复 ─────────────
@@ -522,6 +573,8 @@ export class DelegateJobs {
         maxTimer: null,
         tailTimer: null,
         lastTailEmit: 0,
+        slotAbort: null,
+        aliasToolUseIds: [],
       };
       this.jobs.push(job);
       if (wasRunning) {
@@ -559,12 +612,17 @@ export class DelegateJobs {
     }));
     return {
       jobs,
-      pendingNotifications: this.pending.map((p) => p.n),
+      pendingNotifications: this.pending.map((p) => {
+        const n = p.n;
+        // 全文已单独落盘：jobs.json 只留开头（通知注入只用开头的错误原因，全文靠 delegate_result 取）
+        if (n.result.length <= PERSIST_RESULT_MAX || !n.resultId || !this.savedResults.has(n.resultId)) return n;
+        return { ...n, result: n.result.slice(0, PERSIST_RESULT_MAX) + PERSIST_TRUNC_MARK };
+      }),
     };
   }
 
   private schedulePersist(immediate: boolean): void {
-    if (!this.o.persist) return;
+    if (!this.o.persist || this.disposed) return;
     if (immediate) {
       if (this.persistTimer) {
         clearTimeout(this.persistTimer);
@@ -643,15 +701,24 @@ export class DelegateJobs {
     if (cid) {
       const rec = await this.resolveIdRecord(cid);
       if (!rec) return toolError(`Unknown conversation_id ${cid}`);
+      // 等磁盘的这段时间里可能已被另一个调用续跑
+      job = this.find(cid);
+      if (job?.state === 'running') {
+        return toolError(`Conversation ${cid} is still running. Use delegate_send to add instructions or delegate_stop to stop it.\n${handbackFooter(cid)}`);
+      }
+      if (signal.aborted) return toolError('已取消');
       if (ctx.readOnly) {
         if ((agent && !isReadOnly(agent)) || !this.isConversationReadOnly(ctx, job, rec)) {
           return toolError(PLAN_MODE_ERR);
         }
       }
       if (job) {
-        // 空闲任务续聊：界面上的那次调用换成这次；显式传了 agent 就切换，没传沿用原 agent
+        // 空闲任务续聊：界面上的那次调用换成这次；显式传了 agent 就切换，没传沿用原 agent；没传描述沿用原来的
+        const prevToolUse = job.toolUseId;
         job.toolUseId = toolUseId;
-        job.description = description;
+        this.addAlias(job, prevToolUse);
+        job.aliasToolUseIds = job.aliasToolUseIds.filter((t) => t !== toolUseId);
+        if (a.description !== undefined) job.description = description;
         if (agent) {
           job.agent = agent;
           job.restored = false;
@@ -719,18 +786,25 @@ export class DelegateJobs {
     if (typeof a.message !== 'string' || !a.message.trim()) return toolError('参数错误：message 必须是非空字符串');
     if (a.mode !== undefined && a.mode !== 'steer' && a.mode !== 'queue') return toolError("参数错误：mode 必须是 'steer' 或 'queue'");
     const cid: string = a.conversation_id;
-    const job = this.find(cid);
     const foot = handbackFooter(cid);
-    if (job?.state === 'running') {
+    const toRunning = (job: Job): Json => {
       if (ctx.readOnly && !this.isConversationReadOnly(ctx, job, null)) return toolError(PLAN_MODE_ERR);
       const how = this.append(job, a.message, a.mode ?? 'steer');
+      this.addAlias(job, toolUseId);
       return toolText(
         (how === 'steer'
           ? `Delivered to the running delegate: its current turn was interrupted and restarts with your message.`
-          : `Queued (${job.queue.length} pending): it will run after the delegate's current turn ends.`) + `\n${foot}`,
+          : `Queued (${job.queue.length} pending): it will run after the delegate's current turn ends` +
+            (a.mode === 'queue' ? '.' : ' (it could not be interrupted yet: no turn in flight or the backend session is not established).')) +
+          `\n${foot}`,
       );
-    }
+    };
+    let job = this.find(cid);
+    if (job?.state === 'running') return toRunning(job);
     const rec = await this.resolveIdRecord(cid);
+    // 等磁盘的这段时间里可能已被另一个调用续跑：改成追加
+    job = this.find(cid);
+    if (job?.state === 'running') return toRunning(job);
     if (!job && !rec) return toolError(`Unknown conversation_id ${cid}`);
     if (ctx.readOnly && !this.isConversationReadOnly(ctx, job, rec)) return toolError(PLAN_MODE_ERR);
     let target = job;
@@ -741,6 +815,7 @@ export class DelegateJobs {
       target.restored = false;
       target.progress = this.mkProgress(target.toolUseId, '');
     }
+    this.addAlias(target, toolUseId);
     this.start(target, a.message, ctx, { background: true });
     return toolText(
       `Continuing the delegate conversation in the background. A <cosyee-delegate-notification> with a result_id ` +
@@ -757,8 +832,9 @@ export class DelegateJobs {
     const tail = job.tail;
     const full = this.fullPartial(job);
     const files = [...job.filesChanged];
+    // 停止会清掉待发队列：先算统计，没发出去的追加消息要写进结果
+    const stats = this.statsOf(job, this.now());
     this.stopJob(job, 'model');
-    const stats = this.statsOf(job, job.endedAt ?? this.now());
     const foot = handbackFooter(job.conversationId, stats, files);
     const stored = `${full || '(no output)'}${foot ? `\n${foot}` : ''}`;
     const resultId = this.storeResult(stored);
@@ -780,9 +856,19 @@ export class DelegateJobs {
     if (a.offset !== undefined && (!Number.isInteger(a.offset) || a.offset < 0)) return toolError('参数错误：offset 必须是非负整数');
     const full = this.results.get(a.result_id) ?? (await this.o.results?.readResult(a.result_id)) ?? null;
     if (full === null) return toolError(`Unknown result_id ${a.result_id}`);
-    this.unread.delete(a.result_id);
     const from: number = a.offset ?? 0;
-    const end = Math.min(full.length, from + RESULT_CHUNK);
+    let end = Math.min(full.length, from + RESULT_CHUNK);
+    // 不在代理对中间切开（下一段开头会是半个字符）
+    if (end < full.length && end - 1 > from) {
+      const c = full.charCodeAt(end - 1);
+      if (c >= 0xd800 && c <= 0xdbff) end--;
+    }
+    // offset 越过了结尾：什么也没读到，告诉它全文多长（仍算没读过）
+    if (full.length > 0 && from >= full.length) {
+      return toolText(`offset ${from} is past the end of this result (${full.length} characters); read it with offset 0`);
+    }
+    // 读到结尾才算读过（压缩后的提醒里还要列出没读完的）
+    if (end >= full.length) this.unread.delete(a.result_id);
     const more = end < full.length ? `\n\n[characters ${from}-${end} of ${full.length}; continue with offset: ${end}]` : '';
     return toolText(full.slice(from, end) + more || '(empty)');
   }
@@ -790,8 +876,21 @@ export class DelegateJobs {
   // ───────────── id 映射 ─────────────
 
   private saveIdRecord(id: string, rec: DelegateIdRecord): void {
-    this.idMap.set(id, rec);
+    if (this.disposed) return;
+    this.cacheId(id, rec);
     void this.o.ids?.saveId(id, rec);
+  }
+
+  /** 放进内存缓存；超过上限丢掉最早放进去的（运行中的任务的不丢，丢掉的之后从磁盘重读） */
+  private cacheId(id: string, rec: DelegateIdRecord): void {
+    this.idMap.delete(id);
+    this.idMap.set(id, rec);
+    if (this.idMap.size <= MAX_ID_CACHE) return;
+    const running = new Set(this.jobs.filter((j) => j.state === 'running').map((j) => j.conversationId));
+    for (const k of this.idMap.keys()) {
+      if (this.idMap.size <= MAX_ID_CACHE) break;
+      if (!running.has(k) && k !== id) this.idMap.delete(k);
+    }
   }
 
   /** 回退重跑前：丢掉失败那次的后端会话，之后续接用回退后的会话 */
@@ -812,12 +911,17 @@ export class DelegateJobs {
     if (cached) return cached;
     if (DLG_RE.test(id)) {
       const disk = (await this.o.ids?.readId(id)) ?? null;
-      if (disk) this.idMap.set(id, disk);
+      if (disk) {
+        // 等磁盘期间可能已经写进了更新的记录
+        const fresh = this.idMap.get(id);
+        if (fresh) return fresh;
+        this.cacheId(id, disk);
+      }
       return disk;
     }
     if (LEGACY_CONV_RE.test(id)) {
       const legacy: DelegateIdRecord = { backend: 'agy', sessionId: id, agent: 'general-purpose', cwd: '', createdAt: 0 };
-      this.idMap.set(id, legacy);
+      this.cacheId(id, legacy);
       return legacy;
     }
     return null;
@@ -884,6 +988,8 @@ export class DelegateJobs {
       maxTimer: null,
       tailTimer: null,
       lastTailEmit: 0,
+      slotAbort: null,
+      aliasToolUseIds: [],
     };
     this.jobs.push(job);
     // 超过上限就淘汰最早结束的
@@ -921,15 +1027,70 @@ export class DelegateJobs {
     job.inProgressTools.clear();
     job.toolKinds.clear();
     job.pendingSteer = false;
-    job.queue = [{ text: prompt, steer: false }];
+    job.queue = [{ text: prompt, steer: false, initial: true }];
     this.clearTimers(job);
-    job.maxTimer = setTimeout(() => this.stopJob(job, 'timeout'), this.maxJobMs);
-    job.maxTimer.unref?.();
-    // 上一代的 prompt 可能还在收尾（被停止后等后端返回）：等它退出再发新 prompt，免得会话还在忙
-    job.loopP = job.loopP.then(() => this.loop(job, gen)).catch(() => {});
+    job.loopP = this.runGen(job, gen, job.loopP).catch(() => {});
     this.schedulePersist(true);
     this.changed();
     return gen;
+  }
+
+  /**
+   * 一次运行的外壳：等上一代收尾（有上限）→ 等工作区名额 → 计时 → 跑 loop；loop 意外抛错时按出错结束，名额总会归还
+   */
+  private async runGen(job: Job, gen: Gen, prev: Promise<void>): Promise<void> {
+    // 上一代的 prompt 可能还在收尾（被停止后等后端返回）：等它退出再发新 prompt，免得会话还在忙；
+    // 后端一直不理会取消时不能把续跑也卡死
+    let waitTimer: ReturnType<typeof setTimeout> | null = null;
+    await Promise.race([
+      prev,
+      new Promise<void>((r) => {
+        waitTimer = setTimeout(r, this.prevRunWaitMs);
+        waitTimer.unref?.();
+      }),
+    ]);
+    if (waitTimer) clearTimeout(waitTimer);
+    if (!this.live(job, gen)) return;
+    const key = pathKey(job.ctx?.cwd ?? '');
+    let release = this.limiter.tryAcquire(key);
+    if (!release) {
+      const ac = new AbortController();
+      job.slotAbort = ac;
+      job.tail = QUEUED_NOTE(this.limiter.limit);
+      this.changed();
+      // 排队也有上限：名额一直被占着时按超时结束，不无限等
+      const queueTimer = setTimeout(() => {
+        if (this.live(job, gen)) this.stopJob(job, 'timeout');
+      }, this.maxJobMs);
+      queueTimer.unref?.();
+      try {
+        release = await this.limiter.acquire(key, ac.signal);
+      } finally {
+        clearTimeout(queueTimer);
+      }
+      if (job.slotAbort === ac) job.slotAbort = null;
+      if (!release) return;
+      if (!this.live(job, gen)) {
+        release();
+        return;
+      }
+    }
+    const held = release;
+    this.heldSlots.set(job, held);
+    try {
+      if (job.tail === QUEUED_NOTE(this.limiter.limit)) {
+        job.tail = '';
+        this.changed();
+      }
+      job.maxTimer = setTimeout(() => this.stopJob(job, 'timeout'), this.maxJobMs);
+      job.maxTimer.unref?.();
+      await this.loop(job, gen);
+    } catch (e) {
+      this.endGen(job, gen, { state: 'error', response: '', error: errMsg(e), conv: job.conversationId || null });
+    } finally {
+      held();
+      if (this.heldSlots.get(job) === held) this.heldSlots.delete(job);
+    }
   }
 
   private live(job: Job, gen: Gen): boolean {
@@ -942,6 +1103,7 @@ export class DelegateJobs {
       durationMs: Math.max(0, endedAt - job.startedAt),
       ...(job.totalTokens !== undefined ? { totalTokens: job.totalTokens } : {}),
       ...(job.fallbackNote ? { fallback: job.fallbackNote } : {}),
+      ...(job.queue.some((q) => !q.initial) ? { dropped: job.queue.filter((q) => !q.initial).map((q) => q.text) } : {}),
     };
   }
 
@@ -1011,7 +1173,7 @@ export class DelegateJobs {
       const progress = job.progress;
       const toolUseId = job.toolUseId;
       const emit = (evs: Json[]) => {
-        if (evs.length) this.o.onEvents?.(evs);
+        if (evs.length && !this.disposed) this.o.onEvents?.(evs);
       };
       // 只读智能体不禁用任何工具（只读只靠提示词）；只传智能体 frontmatter 自己写的 disallowedTools
       const agentDisallowed: string[] = [];
@@ -1035,12 +1197,17 @@ export class DelegateJobs {
         const defaults = routed ? routed.defaults : ctx.defaults;
         let activeBackendId = baseBackend.id;
         /** 这次尝试实际用的账号 / 配置的模型，以及有没有真正开始（catch 里判断能否回退） */
+        // 主会话的账号只对 Claude 后端有意义；其它后端没路线账号时就是它的默认账号
+        const ctxAccount = baseBackend.id === 'claude' ? ctx.account?.id : undefined;
         const tried = {
-          accountId: rec?.accountId ?? routed?.accountId ?? ctx.account?.id ?? 'default',
+          accountId: rec?.accountId ?? routed?.accountId ?? ctxAccount ?? 'default',
           model: null as string | null,
+          /** 后端报上来的实际模型（没配模型时额度记忆按它记） */
+          actualModel: null as string | null,
           started: false,
           sawText: false,
         };
+        const quotaModel = () => tried.model ?? tried.actualModel;
         try {
           let runner = baseBackend;
           if (!this.o.run && rec?.sessionId && rec.backend && rec.backend !== baseBackend.id) {
@@ -1059,7 +1226,7 @@ export class DelegateJobs {
             const target = routeText({ backend: runner.id, accountId: tried.accountId, model: tried.model });
             job.fallbackNote = `${routeText(skipped.from)} 暂不可用（${skipped.reason}），已改用默认路线 ${target}`;
           }
-          let currentAccountId = rec?.accountId ?? routed?.accountId ?? ctx.account?.id ?? 'default';
+          let currentAccountId = tried.accountId;
           let currentBackendSessionId = rec?.sessionId ?? '';
           let currentEffort: string | null = resolvedDefaults?.effort ?? fallbackEffort ?? null;
           // 告诉前端（并写进过程记录）这次委派实际用的后端 / 账号 / 模型：设置以后再改，已派出的委派仍按这里显示
@@ -1090,7 +1257,7 @@ export class DelegateJobs {
           const opts: BackendRunOptions = {
             cwd: ctx.cwd,
             prompt: backendPrompt,
-            ...(rec?.sessionId ? { sessionId: rec.sessionId, accountId: rec.accountId ?? 'default' } : {}),
+            ...(rec?.sessionId ? { sessionId: rec.sessionId, accountId: rec.accountId ?? tried.accountId } : {}),
             ...(routed ? { routeAccountId: routed.accountId } : {}),
             ...(ctx.account ? { account: ctx.account } : {}),
             ...(ctx.readOnly ? { readOnly: true } : {}),
@@ -1146,7 +1313,7 @@ export class DelegateJobs {
             },
             onModel: (m: { model: string; effort?: string | null }) => {
               if (m.effort !== undefined) currentEffort = m.effort ?? null;
-              if (m.model) routeModel = m.model;
+              if (m.model) routeModel = tried.actualModel = m.model;
               emitRoute();
               if (!progress || !this.live(job, gen)) return;
               progress.model = m.model;
@@ -1191,12 +1358,40 @@ export class DelegateJobs {
           if (tok !== undefined) job.totalTokens = (job.totalTokens ?? 0) + tok;
           // 排队的追加会接着跑新的 prompt：前面的回答也要留在最终结果里
           const reply = r.response || job.turnText;
+          const normalEnd = r.stopReason === 'end_turn' || TRUNCATED.has(r.stopReason);
+          // steer 打断后后端按取消 / 其它原因收尾（没抛错）：同样当作被打断，接着发新消息
+          if (job.steered.has(ctl) && r.stopReason !== 'end_turn') {
+            if (reply.trim()) {
+              job.responses.push(`${reply}\n\n(interrupted by a new message)`);
+              job.lastResponse = job.responses.join('\n\n---\n\n');
+            }
+            continue turn;
+          }
+          // 不是我们取消的「cancelled」（CLI 自己的取消竞态 / Codex interrupted）：什么都没做就按没能开始处理，可以换默认重跑
+          if (r.stopReason === 'cancelled' && !ctl.signal.aborted && r.toolCalls === 0 && !tried.started && job.responses.length === 0) {
+            throw new BackendError(
+              reply.trim() ? `后端中途取消了这一轮：${reply.trim().slice(0, 500)}` : '后端中途取消了这一轮，没有返回内容',
+              r.sessionId || undefined,
+              r.accountId,
+              { replyIsError: true },
+            );
+          }
+          if (normalEnd && r.toolCalls === 0 && !tried.started) {
+            // 一上来就结束、什么也没给：当作没能开始（新委派可以换默认重跑）
+            if (!reply.trim() && isNewSession && job.responses.length === 0) {
+              throw new BackendError('后端没有返回任何内容就结束了', r.sessionId || undefined, r.accountId, { replyIsError: true });
+            }
+            // 回答其实就是后端的报错（额度用完 / 未登录 / 限流等）：按出错处理
+            if (reply.trim() && isErrorReply(activeBackendId, reply, quotaModel(), this.now())) {
+              throw new BackendError(reply.trim(), r.sessionId || undefined, r.accountId, { replyIsError: true });
+            }
+          }
           if (reply) job.responses.push(reply);
           job.lastResponse = job.responses.join('\n\n---\n\n');
           job.lastStop = r.stopReason;
           job.tail = reply.slice(-TAIL_MAX);
-          if (r.stopReason !== 'end_turn' && !TRUNCATED.has(r.stopReason)) {
-            quota.noteFailure(activeBackendId, currentAccountId, tried.model, r.response ?? '');
+          if (!normalEnd) {
+            quota.noteFailure(activeBackendId, currentAccountId, quotaModel(), r.response ?? '');
             this.endGen(job, gen, {
               state: 'error',
               response: r.response,
@@ -1207,12 +1402,12 @@ export class DelegateJobs {
             return;
           }
           // 正常跑完：这个账号（这个模型所在的额度池）之前记下的「额度用完」作废
-          quota.noteSuccess(activeBackendId, currentAccountId, routeModel ?? tried.model);
+          if (r.stopReason !== 'refusal') quota.noteSuccess(activeBackendId, currentAccountId, quotaModel());
         } catch (e) {
           if (!this.live(job, gen)) return;
           const msg = errMsg(e);
-          // steer 打断的取消：保留打断前已产出的文字，再进入下一轮
-          if (job.steered.has(ctl) && msg === '已取消') {
+          // steer 打断（不管后端报的是「已取消」还是别的）：保留打断前已产出的文字，再进入下一轮
+          if (job.steered.has(ctl)) {
             if (job.turnText.trim()) {
               job.responses.push(`${job.turnText}\n\n(interrupted by a new message)`);
               job.lastResponse = job.responses.join('\n\n---\n\n');
@@ -1222,7 +1417,7 @@ export class DelegateJobs {
           // 报错里有明确的额度用完：记下来，之后的路线选择在重置前直接走默认（认不出的不记）
           if (!ctl.signal.aborted && msg !== '已取消') {
             try {
-              quota.noteFailure(activeBackendId, (e instanceof BackendError && e.accountId) || tried.accountId, tried.model, msg);
+              quota.noteFailure(activeBackendId, (e instanceof BackendError && e.accountId) || tried.accountId, quotaModel(), msg);
             } catch { /* 记忆出错不影响委派 */ }
           }
           // 新委派的第一条 prompt 还没开始就失败：换默认重跑一次（取消不算失败；回退过的不再回退）
@@ -1250,15 +1445,19 @@ export class DelegateJobs {
           this.endGen(job, gen, { state: 'error', response: '', error, conv });
           return;
         } finally {
-          job.cur = null;
-          job.inProgressTools.clear();
-          job.toolKinds.clear();
-          job.pendingSteer = false;
-          if (job.steerTimer) {
-            clearTimeout(job.steerTimer);
-            job.steerTimer = null;
+          // 只收拾自己这次的：被停止后迟迟才返回的旧一代不能清掉新一代正在用的控制器 / 工具记录
+          if (job.cur === ctl) {
+            job.cur = null;
+            job.inProgressTools.clear();
+            job.toolKinds.clear();
+            job.pendingSteer = false;
+            if (job.steerTimer) {
+              clearTimeout(job.steerTimer);
+              job.steerTimer = null;
+            }
           }
-          if (progress) emit(progress.finish());
+          // 旧一代的进度块由还活着的那一代收尾：这里关掉会把新一代正在跑的工具标成中断
+          if (progress && this.live(job, gen)) emit(progress.finish());
         }
         break;
       }
@@ -1313,6 +1512,16 @@ export class DelegateJobs {
     job.pendingSteer = false;
     this.clearTimers(job);
     job.cur?.abort();
+    job.slotAbort?.abort();
+    job.slotAbort = null;
+    // 后端不理会取消、一直不返回时名额也不能永远占着：宽限一段时间后代为归还（归还是幂等的）
+    const held = this.heldSlots.get(job);
+    if (held) {
+      this.heldSlots.delete(job);
+      const t = setTimeout(held, this.prevRunWaitMs);
+      t.unref?.();
+    }
+    if (job.tail === QUEUED_NOTE(this.limiter.limit)) job.tail = '';
     const conv = job.conversationId || null;
     gen.resolve({ state: job.state, by, response: full, ...(timeout ? { error: '超时' } : {}), conv, stats, files });
     if (silent) return true;
@@ -1329,14 +1538,16 @@ export class DelegateJobs {
   /** 追加消息：steer 打断当前 prompt（若有进行中工具则等它结束或超时）并改发这条，queue 排在后面。返回实际生效的方式 */
   private append(job: Job, text: string, mode: DelegateSendMode): DelegateSendMode {
     // 后端会话还没建立 / 当前没有在飞的 prompt 时没法打断，退化成排队
-    const canSteer = mode === 'steer' && !!job.cur && !!this.idMap.get(job.conversationId)?.sessionId;
+    // 控制器已被停止（旧一代还没退出、新一代还没开始）：没有能打断的一轮，只能排队
+    const canSteer = mode === 'steer' && !!job.cur && !job.cur.signal.aborted && !!this.idMap.get(job.conversationId)?.sessionId;
     if (!canSteer) {
       job.queue.push({ text, steer: false });
       this.schedulePersist(false);
       this.changed();
       return 'queue';
     }
-    let i = 0;
+    // 还没发出去的首条 prompt 始终排第一
+    let i = job.queue[0]?.initial ? 1 : 0;
     while (job.queue[i]?.steer) i++;
     job.queue.splice(i, 0, { text, steer: true });
     if (job.inProgressTools.size === 0) {
@@ -1357,13 +1568,24 @@ export class DelegateJobs {
     const resultId = `res_${randomUUID().replace(/-/g, '')}`;
     this.results.set(resultId, text);
     if (this.results.size > MAX_JOBS) this.results.delete(this.results.keys().next().value!);
-    void this.o.results?.saveResult(resultId, text);
+    const saving = this.o.results?.saveResult(resultId, text);
+    if (saving) {
+      void saving
+        .then((ok) => {
+          if (ok === false) return;
+          this.savedResults.add(resultId);
+          while (this.savedResults.size > MAX_JOBS * 4) this.savedResults.delete(this.savedResults.values().next().value!);
+          // 待送达通知里有它：重写 jobs.json，正文改存开头
+          if (text.length > PERSIST_RESULT_MAX && this.pending.some((p) => p.n.resultId === resultId)) this.schedulePersist(false);
+        })
+        .catch(() => {});
+    }
     return resultId;
   }
 
   /** 发完成通知。result_id 这时才生成：任务没结束就没有可查的东西，模型无从轮询 */
   private notify(job: Job, status: DelegateNotification['status'], result: string): void {
-    if (!this.o.onFinish) return;
+    if (!this.o.onFinish || this.disposed) return;
     const resultId = this.storeResult(result);
     const n: DelegateNotification = {
       conversationId: job.conversationId,
@@ -1415,6 +1637,7 @@ export class DelegateJobs {
   }
 
   private changed(): void {
+    if (this.disposed) return;
     this.o.onChange?.(this.list());
   }
 

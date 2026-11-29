@@ -2,6 +2,7 @@
 // 使用子代理账号的独立配置空间（CLAUDE_CONFIG_DIR 指向子代理空间，API / Kiro 环境变量仍从主代理账号目录读取，
 // 登录凭据经 CLAUDE_SECURESTORAGE_CONFIG_DIR 与主代理账号共用），
 // 禁用 Agent 工具防止递归委派，并把 stream-json 事件翻译成 ACP session/update 形状。
+import { redactSecrets } from './jsonRpc.js';
 import { spawn as nodeSpawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
@@ -101,6 +102,20 @@ export class ClaudeStreamTranslator {
   private readonly streamedThinkForMsg = new Set<string>();
   private currentMsgId = '';
   private seq = 0;
+  /** 上一段文字所属的 API 消息 id：换了消息再出文字时补一个空行 */
+  private lastTextMsg: string | null = null;
+
+  /** 记一段回答文字；换了一条消息时先补空行分隔（返回要推给界面的文字） */
+  private addText(mid: string, text: string): string {
+    let out = text;
+    if (this.lastTextMsg !== null && mid !== this.lastTextMsg && this.afterToolText && !/\n\s*$/.test(this.afterToolText)) {
+      out = '\n\n' + text;
+    }
+    this.lastTextMsg = mid;
+    this.allText += out;
+    this.afterToolText += out;
+    return out;
+  }
 
   /** 到目前为止流出来的全部回答文字（判断「回答就是报错本身」用） */
   get seenText(): string {
@@ -150,9 +165,8 @@ export class ClaudeStreamTranslator {
         const d = ev.delta as Json;
         if (d.type === 'text_delta' && typeof d.text === 'string' && d.text) {
           if (apiMsgId) this.streamedTextForMsg.add(apiMsgId);
-          this.allText += d.text;
-          this.afterToolText += d.text;
-          step.updates.push({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: d.text } });
+          const t = this.addText(apiMsgId, d.text);
+          step.updates.push({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: t } });
         } else if (d.type === 'thinking_delta' && typeof d.thinking === 'string' && d.thinking) {
           if (apiMsgId) this.streamedThinkForMsg.add(apiMsgId);
           step.updates.push({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: d.thinking } });
@@ -177,12 +191,12 @@ export class ClaudeStreamTranslator {
           }
         } else if (b.type === 'text' && typeof b.text === 'string' && b.text) {
           if (!mid || !this.streamedTextForMsg.has(mid)) {
-            this.allText += b.text;
-            this.afterToolText += b.text;
-            step.updates.push({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: b.text } });
+            const t = this.addText(mid, b.text);
+            step.updates.push({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: t } });
           }
         } else if (b.type === 'tool_use') {
           this.afterToolText = '';
+          this.lastTextMsg = null;
           const toolCallId = typeof b.id === 'string' && b.id ? b.id : `c${this.seq++}`;
           const name = typeof b.name === 'string' && b.name ? b.name : 'tool';
           const input: Json = b.input && typeof b.input === 'object' && !Array.isArray(b.input) ? b.input : {};
@@ -231,7 +245,8 @@ export class ClaudeStreamTranslator {
         : '';
       const text = typeof msg.result === 'string' ? msg.result : '';
       const usage = msg.usage && typeof msg.usage === 'object' ? (msg.usage as Json) : undefined;
-      const stopReason = typeof msg.stop_reason === 'string' && msg.stop_reason ? msg.stop_reason : 'end_turn';
+      const rawStop = typeof msg.stop_reason === 'string' && msg.stop_reason ? msg.stop_reason : 'end_turn';
+      const stopReason = NORMAL_STOPS.has(rawStop) ? 'end_turn' : rawStop;
       const translated: TranslatedResult = {
         stopReason,
         response: text || this.finalText,
@@ -248,6 +263,8 @@ export class ClaudeStreamTranslator {
 }
 
 const CLAUDE_EFFORTS = new Set<string>(EFFORTS.map((e) => e.id));
+/** 当作正常结束的 API 停止原因（max_tokens / refusal 等保持原样，由上层标注提前结束） */
+const NORMAL_STOPS = new Set(['end_turn', 'tool_use', 'pause_turn', 'stop_sequence']);
 const asClaudeEffort = (e: string | null | undefined): Effort | null => (e && CLAUDE_EFFORTS.has(e) ? (e as Effort) : null);
 
 /** CLI 因 401/403 发起的第 2 次及以后的重试（stream-json 的 system/api_retry 事件） */
@@ -412,6 +429,10 @@ export interface ClaudeBackendOptions {
   kill?: (pid: number) => void;
   /** 收到 result / stdout 结束 / exit 后等待进程完全 close 的宽限时间（毫秒），默认 5000 */
   exitGraceMs?: number;
+  /** 多久没有任何输出（且没有工具在跑）算卡死，默认 10 分钟 */
+  idleOutputMs?: number;
+  /** 有工具在跑时多久没有任何输出算卡死，默认 30 分钟 */
+  toolIdleMs?: number;
 }
 
 const DEFAULT_EXIT_GRACE_MS = 5000;
@@ -433,6 +454,8 @@ export class ClaudeBackend implements DelegateBackend {
   private readonly spawnFn: typeof nodeSpawn;
   private readonly killFn: (pid: number) => void;
   private readonly exitGraceMs: number;
+  private readonly idleOutputMs: number;
+  private readonly toolIdleMs: number;
   /** 按账号 id 统计当前运行中的无头 Claude 子代理进程数 */
   private readonly activeByAccount = new Map<string, number>();
 
@@ -451,6 +474,8 @@ export class ClaudeBackend implements DelegateBackend {
     this.spawnFn = opts.spawn ?? nodeSpawn;
     this.killFn = opts.kill ?? killTree;
     this.exitGraceMs = opts.exitGraceMs ?? DEFAULT_EXIT_GRACE_MS;
+    this.idleOutputMs = opts.idleOutputMs ?? 10 * 60_000;
+    this.toolIdleMs = opts.toolIdleMs ?? 30 * 60_000;
   }
 
   private getPath(): string | null {
@@ -614,6 +639,8 @@ export class ClaudeBackend implements DelegateBackend {
       let reportedModel = false;
       let exitGraceTimer: ReturnType<typeof setTimeout> | null = null;
       let resultGraceTimer: ReturnType<typeof setTimeout> | null = null;
+      let idleTimer: ReturnType<typeof setTimeout> | null = null;
+      const runningTools = new Set<string>();
       let proc: ReturnType<typeof nodeSpawn> | null = null;
       const translator = new ClaudeStreamTranslator();
       const usage = o.onUsage ? new ClaudeUsageAdapter() : null;
@@ -656,6 +683,10 @@ export class ClaudeBackend implements DelegateBackend {
           clearTimeout(resultGraceTimer);
           resultGraceTimer = null;
         }
+        if (idleTimer) {
+          clearTimeout(idleTimer);
+          idleTimer = null;
+        }
         removePrivateSettings(settingsFile);
         settingsFile = null;
       };
@@ -677,7 +708,9 @@ export class ClaudeBackend implements DelegateBackend {
             const errText = res.errorMessage ?? 'Claude 委派执行失败';
             // 没调过工具、流出来的文字就是这条报错（如模型名不对时 CLI 以 assistant 文本回一句 API Error）：不算真正开始
             const seen = translator.seenText.trim();
-            const replyIsError = translator.toolCalls === 0 && (!seen || seen === errText.trim());
+            // 比较时忽略空白差异：多条消息之间补的空行不该让「回答就是报错」认不出来
+            const norm = (x: string) => x.replace(/\s+/g, ' ').trim();
+            const replyIsError = translator.toolCalls === 0 && (!seen || norm(seen) === norm(errText));
             return done(() => reject(new BackendError(errText, sid || undefined, account.id, { replyIsError })));
           }
           return done(() =>
@@ -702,7 +735,8 @@ export class ClaudeBackend implements DelegateBackend {
             }),
           );
         }
-        const tail = stderrTail.trim();
+        // 报错会给主代理和界面看：先把 Key / Token 之类遮掉
+        const tail = redactSecrets(stderrTail.trim());
         const why = whyOverride ?? (sig ? `被信号 ${sig} 终止` : `退出码 ${code}`);
         done(() =>
           reject(
@@ -713,6 +747,32 @@ export class ClaudeBackend implements DelegateBackend {
             ),
           ),
         );
+      };
+
+      /** 有输出就重新计时：长时间没有任何输出（API 重试也会有 system 事件）就杀掉进程按无响应结束 */
+      const armIdle = () => {
+        if (settled) return;
+        if (idleTimer) clearTimeout(idleTimer);
+        const tools = runningTools.size > 0;
+        const ms = tools ? Math.max(this.toolIdleMs, this.idleOutputMs) : this.idleOutputMs;
+        idleTimer = setTimeout(() => {
+          idleTimer = null;
+          if (settled) return;
+          if (proc?.pid) {
+            try {
+              this.killFn(proc.pid);
+            } catch { /* ignore */ }
+          }
+          finishAccountOnce();
+          const span = ms >= 60_000 ? `${Math.round(ms / 60_000)} 分钟内` : `${Math.max(1, Math.round(ms / 1000))}s 内`;
+          const sid = translator.sessionId ?? o.sessionId;
+          done(() =>
+            reject(
+              new BackendError(`委派任务无响应（${tools ? '有工具调用一直没结束，' : ''}${span}没有任何输出），可以用 conversation_id 重试`, sid || undefined, account.id),
+            ),
+          );
+        }, ms);
+        idleTimer.unref?.();
       };
 
       const armResultGrace = (reason: string) => {
@@ -788,6 +848,8 @@ export class ClaudeBackend implements DelegateBackend {
           } catch { /* 展示出错不影响执行 */ }
         }
         for (const u of step.updates) {
+          if (u.sessionUpdate === 'tool_call' && typeof u.toolCallId === 'string') runningTools.add(u.toolCallId);
+          else if (u.sessionUpdate === 'tool_call_update' && typeof u.toolCallId === 'string') runningTools.delete(u.toolCallId);
           try {
             o.onUpdate?.(u);
           } catch { /* 展示出错不影响执行 */ }
@@ -804,6 +866,7 @@ export class ClaudeBackend implements DelegateBackend {
 
       proc.stdout?.on('data', (d: Buffer | string) => {
         for (const line of splitter.push(d)) consumeLine(line);
+        armIdle();
       });
       proc.stdout?.on('end', () => {
         for (const line of splitter.flush()) consumeLine(line);
@@ -831,6 +894,7 @@ export class ClaudeBackend implements DelegateBackend {
         settleFromExit(code, sig);
       });
 
+      armIdle();
       // 通过 stdin 传入 prompt，避开 Windows 命令行长度与换行限制
       try {
         proc.stdin?.end(o.prompt);

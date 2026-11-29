@@ -14,6 +14,7 @@ import { resolveAgy } from './delegate/agy.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './delegate/backend.js';
 import type { GitRunner } from './delegate/context.js';
 import { type DelegateCtx, DelegateJobs, type DelegateJobsOptions, normFilePath } from './delegate/jobs.js';
+import { WorkspaceLimiter } from './delegate/limiter.js';
 import { CosyeeMcp, DELEGATE_TOOL_NAME, DELEGATE_TOOL_NAMES, DELEGATE_TOOLS, delegateTool } from './delegate/mcp.js';
 import { AcpProgress } from './delegate/progress.js';
 import type { DelegateIdRecord } from './delegate/record.js';
@@ -91,7 +92,7 @@ describe('CosyeeMcp', () => {
     agents: DelegateAgent[] = BUILTIN_AGENTS,
     ctxOver: Partial<DelegateCtx> = {},
   ) => {
-    const jobs = new DelegateJobs({ run, git: noGit, ...extra });
+    const jobs = new DelegateJobs({ run, git: noGit, limiter: new WorkspaceLimiter(), ...extra });
     const ctx = makeCtx(ctxOver);
     const mcp = new CosyeeMcp({ jobs, agents, ctx: () => ctx });
     return { mcp, run, jobs };
@@ -196,11 +197,22 @@ describe('CosyeeMcp', () => {
     expect(callArg.prompt.endsWith('\n\ndo work')).toBe(true);
   });
 
-  it('空报告输出占位行；max_tokens 等截断照常返回并附说明（不含 Antigravity）', async () => {
+  it('新委派一上来就空结束算出错；用过工具的空报告输出占位行；max_tokens / refusal 照常返回并附说明', async () => {
     const a = mk(vi.fn(async () => ({ stopReason: 'end_turn', response: '', sessionId: 's1', toolCalls: 0 })));
-    const outA: string = (await a.mcp.handle(call({ description: '', prompt: 'p' }))).result.content[0].text;
+    const resA0 = (await a.mcp.handle(call({ description: '', prompt: 'p' }))).result;
+    expect(resA0.isError).toBe(true);
+    expect(resA0.content[0].text).toContain('后端没有返回任何内容就结束了');
+
+    const a2 = mk(vi.fn(async () => ({ stopReason: 'end_turn', response: '', sessionId: 's1', toolCalls: 2 })));
+    const outA: string = (await a2.mcp.handle(call({ description: '', prompt: 'p' }))).result.content[0].text;
     expect(outA).toContain('  (Delegate completed but returned no output.)');
     expect(outA).not.toContain('total_tokens');
+
+    const rf = mk(vi.fn(async () => ({ ...okResult, stopReason: 'refusal', response: 'I cannot help with that.' })));
+    const resRf = (await rf.mcp.handle(call({ description: 'd', prompt: 'p' }))).result;
+    expect(resRf.isError).toBeFalsy();
+    expect(resRf.content[0].text).toContain('I cannot help with that.');
+    expect(resRf.content[0].text).toContain('委派任务提前结束：refusal');
 
     const b = mk(vi.fn(async () => ({ ...okResult, stopReason: 'max_tokens' })));
     const outB: string = (await b.mcp.handle(call({ description: '', prompt: 'p' }))).result.content[0].text;
@@ -243,10 +255,10 @@ describe('CosyeeMcp', () => {
   });
 
   it('其它 stopReason / 抛错 -> isError，BackendError 带页脚', async () => {
-    const a = mk(vi.fn(async () => ({ ...okResult, stopReason: 'refusal', response: '' })));
+    const a = mk(vi.fn(async () => ({ ...okResult, stopReason: 'error', response: '' })));
     const resA = (await a.mcp.handle(call({ description: 'd', prompt: 'p' }))).result;
     expect(resA.isError).toBe(true);
-    expect(resA.content[0].text).toContain('委派任务异常结束（refusal）');
+    expect(resA.content[0].text).toContain('委派任务异常结束（error）');
     expect(resA.content[0].text).not.toMatch(/Antigravity|Gemini/i);
 
     const b = mk(vi.fn(async () => { throw new Error('未登录'); }));
@@ -291,7 +303,7 @@ describe('CosyeeMcp', () => {
     expect(run.mock.calls[1]![0]).not.toHaveProperty('defaults');
   });
 
-  it('换了账号再报一次路线', async () => {
+  it('换了账号再报一次路线（主会话账号只对 Claude 后端算初始账号）', async () => {
     const run = vi.fn(async (o: BackendRunOptions) => {
       o.onSession?.('sess-1', 'acc-b');
       return { ...okResult, accountId: 'acc-b' };
@@ -302,7 +314,7 @@ describe('CosyeeMcp', () => {
     const args = { description: 'd', prompt: 'p', run_in_background: false };
     await mcp.handle({ ...call(args), params: { name: 'delegate', arguments: args, _meta: { 'claudecode/toolUseId': 'toolu_2' } } });
     const routes = evs.filter((e) => e.subtype === 'cosyee_delegate_route').map((e) => e.account_id);
-    expect(routes).toEqual(['acc-a', 'acc-b']);
+    expect(routes).toEqual(['default', 'acc-b']);
   });
 
   it('notifications/cancelled 中止对应前台调用；abortAll 中止全部前台调用', async () => {
@@ -385,6 +397,7 @@ describe('DelegateJobs', () => {
       onChange: (j) => changes.push(j),
       onFinish: (n) => finished.push(n),
       tailThrottleMs: 0,
+      limiter: new WorkspaceLimiter(),
       ...extra,
     });
     const tool = (name: string, args: Json, toolUseId = 'toolu_1', signal = sig(), customCtx = ctx) =>
@@ -514,6 +527,165 @@ describe('DelegateJobs', () => {
     s.calls[2]!.finish('第二步');
     await until(() => s.finished.length === 1);
     expect(s.finished[0]!.result).toContain('  第一步\n  \n  ---\n  \n  第二步');
+  });
+
+  it('同一工作区名额满了就排队（不计时、可停止），空出名额自动开始', async () => {
+    const s = setup({ limiter: new WorkspaceLimiter(1) });
+    await s.bg('toolu_1');
+    await until(() => s.calls.length === 1);
+    await s.bg('toolu_2');
+    await s.bg('toolu_3');
+    await tick();
+    expect(s.calls.length).toBe(1);
+    const [, j2, j3] = s.jobs.list();
+    expect(j2!.state).toBe('running');
+    expect(j2!.tail).toContain('排队中');
+    // 停掉排队中的第三个：不会再跑
+    expect(s.jobs.stopByToolUse('toolu_3')).toBe(true);
+    s.calls[0]!.finish('一');
+    await until(() => s.calls.length === 2);
+    expect(s.calls[1]!.o.prompt).toContain('do it');
+    s.calls[1]!.finish('二');
+    await until(() => s.finished.filter((n) => n.status === 'done').length === 2);
+    await tick();
+    expect(s.calls.length).toBe(2);
+    expect(s.jobs.list().find((j) => j.conversationId === j3!.conversationId)!.state).toBe('stopped');
+  });
+
+  it('steer 后后端没抛错而是按 cancelled 收尾：仍当作打断，接着发新消息', async () => {
+    const calls: BackendRunOptions[] = [];
+    const run = vi.fn(
+      (o: BackendRunOptions) =>
+        new Promise<BackendResult>((resolve) => {
+          calls.push(o);
+          o.onSession?.('sess-c');
+          if (calls.length === 1) {
+            o.onUpdate?.({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '前半段' } });
+            o.signal.addEventListener('abort', () => resolve({ stopReason: 'cancelled', response: '', sessionId: 'sess-c', toolCalls: 0 }));
+          } else {
+            resolve({ stopReason: 'end_turn', response: '改完了', sessionId: 'sess-c', toolCalls: 1 });
+          }
+        }),
+    );
+    const s = setup({ run });
+    await s.bg();
+    const id = s.jobs.list()[0]!.conversationId;
+    await until(() => calls.length === 1);
+    await s.tool('delegate_send', { conversation_id: id, message: '换方向' }, 'toolu_2');
+    await until(() => s.finished.length === 1);
+    expect(s.finished[0]!.status).toBe('done');
+    expect(calls[1]!.prompt).toBe(STEER_PREFIX + '换方向');
+    expect(s.finished[0]!.result).toContain('前半段');
+    expect(s.finished[0]!.result).toContain('改完了');
+  });
+
+  it('回答其实是额度 / 鉴权报错：按出错结束，不标完成', async () => {
+    const run = vi.fn(async () => ({ stopReason: 'end_turn', response: "You've hit your usage limit. Resets at 3pm", sessionId: 'sess-q', toolCalls: 0 }));
+    const s = setup({ run });
+    await s.bg();
+    await until(() => s.finished.length === 1);
+    expect(s.finished[0]!.status).toBe('error');
+    expect(s.finished[0]!.result).toContain('usage limit');
+
+    // 用过工具的长回答里提到报错字样：照常完成
+    const run2 = vi.fn(async () => ({ stopReason: 'end_turn', response: 'Error: 401 unauthorized 是登录过期导致的，已修好', sessionId: 'sess-q', toolCalls: 3 }));
+    const s2 = setup({ run: run2 });
+    await s2.bg();
+    await until(() => s2.finished.length === 1);
+    expect(s2.finished[0]!.status).toBe('done');
+  });
+
+  it('出错结束时没发出去的追加消息写进结果', async () => {
+    const s = setup();
+    await s.bg();
+    const id = s.jobs.list()[0]!.conversationId;
+    await until(() => s.calls.length === 1);
+    await s.tool('delegate_send', { conversation_id: id, message: '顺便更新文档', mode: 'queue' }, 'toolu_2');
+    s.calls[0]!.fail(new Error('boom'));
+    await until(() => s.finished.length === 1);
+    expect(s.finished[0]!.status).toBe('error');
+    expect(s.finished[0]!.result).toContain('unsent_messages: 1');
+    expect(s.finished[0]!.result).toContain('顺便更新文档');
+  });
+
+  it('两个 delegate_send 同时续跑同一个空闲会话：只起一次运行，另一条改成追加', async () => {
+    const idStore = new Map<string, DelegateIdRecord>();
+    const ids = {
+      saveId: async (id: string, rec: DelegateIdRecord) => void idStore.set(id, { ...rec }),
+      readId: async (id: string) => {
+        await new Promise((r) => setTimeout(r, 20));
+        return idStore.get(id) ?? null;
+      },
+    };
+    const s1 = setup({ ids });
+    await s1.bg();
+    const id = s1.jobs.list()[0]!.conversationId;
+    await until(() => s1.calls.length === 1);
+    s1.calls[0]!.finish('ok');
+    await until(() => s1.finished.length === 1);
+
+    const s2 = setup({ ids });
+    const [r1, r2] = await Promise.all([
+      s2.tool('delegate_send', { conversation_id: id, message: 'A', mode: 'queue' }, 'toolu_a'),
+      s2.tool('delegate_send', { conversation_id: id, message: 'B', mode: 'queue' }, 'toolu_b'),
+    ]);
+    expect(r1.isError).toBeUndefined();
+    expect(r2.isError).toBeUndefined();
+    expect(s2.jobs.list().length).toBe(1);
+    expect(text(r2)).toContain('Queued');
+    await until(() => s2.calls.length === 1);
+    s2.calls[0]!.finish('A done');
+    await until(() => s2.calls.length === 2);
+    expect(s2.calls[1]!.o.prompt).toBe('B');
+    s2.calls[1]!.finish('B done');
+    await until(() => s2.finished.length === 1);
+    // 界面从第二次调用的卡片也能找到这个任务
+    expect(s2.jobs.list()[0]!.state).toBe('done');
+  });
+
+  it('上一次运行不理会取消时，续跑最多等 prevRunWaitMs 就开始', async () => {
+    const calls: BackendRunOptions[] = [];
+    const run = vi.fn((o: BackendRunOptions) => {
+      calls.push(o);
+      o.onSession?.('sess-h');
+      if (calls.length === 1) return new Promise<BackendResult>(() => {});
+      return Promise.resolve({ stopReason: 'end_turn', response: '第二次', sessionId: 'sess-h', toolCalls: 1 });
+    });
+    const s = setup({ run, prevRunWaitMs: 30 });
+    await s.bg();
+    const id = s.jobs.list()[0]!.conversationId;
+    await until(() => calls.length === 1);
+    await s.tool('delegate_stop', { conversation_id: id });
+    await s.tool('delegate_send', { conversation_id: id, message: '继续' }, 'toolu_2');
+    await until(() => calls.length === 2, 1000);
+    await until(() => s.finished.length === 1);
+    expect(s.finished[0]!.result).toContain('第二次');
+  });
+
+  it('delegate_result 分段不切开代理对；没读到结尾不算读过', async () => {
+    const s = setup();
+    await s.bg();
+    await until(() => s.calls.length === 1);
+    const big = '字'.repeat(5) + '😀'.repeat(12_000);
+    s.calls[0]!.finish(big, 'end_turn', 1);
+    await until(() => s.finished.length === 1);
+    const n = s.finished[0]!;
+    s.jobs.ackNotification(n);
+    let offset = 0;
+    let all = '';
+    for (let i = 0; i < 10; i++) {
+      const r = await s.tool('delegate_result', { result_id: n.resultId, offset });
+      const t = text(r);
+      const m = /\[characters \d+-(\d+) of \d+; continue with offset: (\d+)\]$/.exec(t);
+      const chunk = m ? t.slice(0, t.lastIndexOf('\n\n[characters')) : t;
+      expect(/[\uD800-\uDBFF]$/.test(chunk)).toBe(false);
+      all += chunk;
+      if (!m) break;
+      expect(s.jobs.compactNote()).toContain(n.resultId!);
+      offset = Number(m[2]);
+    }
+    expect(all).toContain(big);
+    expect(s.jobs.compactNote()).toBeNull();
   });
 
   it('compactNote：列出在跑的任务与已送达未读的结果，读过即移除', async () => {

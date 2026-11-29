@@ -180,13 +180,57 @@ const promptBySession = new Map<string, string>();
 /** 账号 id -> 推算出的上下文窗口 */
 const windowByAccount = new Map<string, number>();
 
-function remember(sid: string, prompt: string): void {
+const PROMPT_DIR = 'cosyee-session-prompts';
+const SAFE_SID = /^[\w.-]{1,200}$/;
+
+function rememberInMemory(sid: string, prompt: string): void {
   promptBySession.delete(sid);
   promptBySession.set(sid, prompt);
   while (promptBySession.size > MAX_REMEMBERED) {
     const first = promptBySession.keys().next().value;
     if (first === undefined) break;
     promptBySession.delete(first);
+  }
+}
+
+function remember(sid: string, prompt: string, accountDir?: string | null): void {
+  rememberInMemory(sid, prompt);
+  // 也存进账号目录：服务重启后 load 回来的会话还是同一个智能体定义（不然会丢掉智能体正文与项目规则）
+  if (!accountDir || !SAFE_SID.test(sid)) return;
+  try {
+    const dir = path.join(accountDir, PROMPT_DIR);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, `${sid}.txt`), prompt);
+    const names = fs.readdirSync(dir);
+    if (names.length > MAX_REMEMBERED) {
+      const aged = names
+        .map((n) => {
+          try {
+            return { n, t: fs.statSync(path.join(dir, n)).mtimeMs };
+          } catch {
+            return { n, t: 0 };
+          }
+        })
+        .sort((a, b) => a.t - b.t);
+      for (const { n } of aged.slice(0, names.length - MAX_REMEMBERED)) {
+        try {
+          fs.rmSync(path.join(dir, n), { force: true });
+        } catch { /* ignore */ }
+      }
+    }
+  } catch { /* 存不下就只留内存里的 */ }
+}
+
+function recall(sid: string, accountDir?: string | null): string | undefined {
+  const mem = promptBySession.get(sid);
+  if (mem !== undefined) return mem;
+  if (!accountDir || !SAFE_SID.test(sid)) return undefined;
+  try {
+    const text = fs.readFileSync(path.join(accountDir, PROMPT_DIR, `${sid}.txt`), 'utf8');
+    rememberInMemory(sid, text);
+    return text;
+  } catch {
+    return undefined;
   }
 }
 
@@ -200,6 +244,12 @@ export function resetKirocliState(): void {
 
 const AUTH_RE =
   /getAccessToken|access ?token (?:is )?(?:missing|expired|invalid)|invalid.?token|token.?(?:expired|invalid)|not (?:logged in|authenticated)|unauthori[sz]ed|\b401\b|AccessDeniedException|could not load the available models|凭据不可用/i;
+
+/**
+ * stderr 用的更窄的版本：日志里随处可见的 401（工具抓网页等）和「拉不到模型列表」（网络抖动也会）不算登录失效
+ */
+const STDERR_AUTH_RE =
+  /getAccessToken|access ?token (?:is )?(?:missing|expired|invalid)|invalid.?token|token.?(?:expired|invalid)|not (?:logged in|authenticated)|AccessDeniedException|凭据不可用/i;
 
 export function isKirocliAuthError(err: unknown): boolean {
   if (err instanceof AcpRpcError) {
@@ -250,8 +300,8 @@ export const kirocliAcpFlavor: AcpFlavor = {
   // 免得默认模型在这个账号上没有时 session/new 直接失败
   newSessionParams: ({ systemPrompt }) => ({ _meta: kirocliSessionMeta(delegateInstructions(systemPrompt), 'auto') }),
 
-  loadSessionParams: ({ sessionId }) => ({
-    _meta: kirocliSessionMeta(promptBySession.get(sessionId) ?? delegateInstructions(), 'auto'),
+  loadSessionParams: ({ sessionId, account }) => ({
+    _meta: kirocliSessionMeta(recall(sessionId, account?.dir) ?? delegateInstructions(), 'auto'),
   }),
 
   handleAgentRequest: (method, _params, { account }) => {
@@ -264,7 +314,7 @@ export const kirocliAcpFlavor: AcpFlavor = {
   handlePermissionRequest: (params) => defaultPermissionResult(params),
 
   isAuthError: isKirocliAuthError,
-  isAuthStderr: (tail) => AUTH_RE.test(tail),
+  isAuthStderr: (tail) => STDERR_AUTH_RE.test(tail),
   notLoggedInMessage: kirocliNotLoggedInMessage,
 
   parseModels: (models, at) => {
@@ -285,7 +335,7 @@ export const kirocliAcpFlavor: AcpFlavor = {
     // 列表是占位的（fresh 为 null）时当前模型照样从 currentValue 读
     const freshCur = sessionResponse ? kiroCliCurrentModel(sessionResponse.configOptions) : null;
     if (isNewSession) {
-      remember(sid, delegateInstructions(o.systemPrompt));
+      remember(sid, delegateInstructions(o.systemPrompt), session.account?.dir);
       const raw = fresh ?? (getCachedModels()?.raw as KiroCliModelsRaw | undefined) ?? ((await ensureModels())?.raw as KiroCliModelsRaw | undefined);
       const want = wantModelFor(o.defaults?.model, raw);
       const cur = freshCur ?? session.model ?? null;

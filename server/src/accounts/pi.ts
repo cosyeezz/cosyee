@@ -49,6 +49,8 @@ const LOGIN_TIMEOUT_MS = 10 * 60_000;
 const ORPHAN_MAX_AGE_MS = 60 * 60_000;
 const CANCEL_KILL_GRACE_MS = 1500;
 const ANSWER_MAX = 8192;
+/** Pi 账号认证失败标记的有效期：过期后再试一次（凭据可能在外面刷新过） */
+const AUTH_ERROR_TTL = 15 * 60_000;
 const MODELS_FETCH_TIMEOUT_MS = 15_000;
 const METHODS: readonly PiLoginMethod[] = ['oauth', 'apiKey', 'custom'];
 
@@ -139,6 +141,8 @@ export class PiAccounts implements PiAccountSource {
   private serialQ: Promise<void> = Promise.resolve();
   private disposed = false;
   private readonly authErrors = new Map<string, string>();
+  /** 记下认证失败的时间：过了 AUTH_ERROR_TTL 自动失效，凭据在外面刷新过也能重新用上 */
+  private readonly authErrorAt = new Map<string, number>();
   private readonly runningCount = new Map<string, number>();
   private readonly now: () => number;
   private readonly resolveFn: () => PiInfo | null;
@@ -190,20 +194,34 @@ export class PiAccounts implements PiAccountSource {
   loggedIn(id: string): boolean | null {
     const a = this.find(id);
     if (!a) return null;
-    if (this.authErrors.has(id)) return false;
+    if (this.authErrorFresh(id)) return false;
     return readPiCredential(a.dir, a.provider) !== null;
   }
 
   noteAuthError(id: string, message: string): void {
     if (!this.find(id)) return;
     const msg = sanitizeLogLine(message).slice(0, 300) || '认证失败';
+    this.authErrorAt.set(id, this.now());
     if (this.authErrors.get(id) === msg) return;
     this.authErrors.set(id, msg);
     this.notify();
   }
 
   noteAuthOk(id: string): void {
+    this.authErrorAt.delete(id);
     if (this.authErrors.delete(id)) this.notify();
+  }
+
+  /** 认证失败标记还在有效期内（过期就清掉，下次运行再试一次） */
+  private authErrorFresh(id: string): boolean {
+    if (!this.authErrors.has(id)) return false;
+    const at = this.authErrorAt.get(id) ?? 0;
+    if (this.now() - at < AUTH_ERROR_TTL) return true;
+    this.authErrors.delete(id);
+    this.authErrorAt.delete(id);
+    // 状态变了（未登录 → 可再试）：界面也要刷新；放到下一拍，免得在读取状态的途中触发
+    queueMicrotask(() => this.notify());
+    return false;
   }
 
   track(id: string): () => void {
@@ -284,7 +302,7 @@ export class PiAccounts implements PiAccountSource {
 
   private entryOf(a: PiStoredAccount, activeId: string | null): PiAccountEntry {
     const cred = readPiCredential(a.dir, a.provider);
-    const authError = this.authErrors.get(a.id) ?? null;
+    const authError = this.authErrorFresh(a.id) ? (this.authErrors.get(a.id) ?? null) : null;
     const { email } = piIdentity(a.provider, cred);
     return {
       id: a.id,

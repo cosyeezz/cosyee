@@ -1,5 +1,6 @@
 // 一个 `pi --mode rpc` 进程：stdin 写 JSON 行命令，stdout 读 JSON 行（命令响应 + 事件）。
 // 每次委派 / 读模型列表起一个，用完杀进程树（Windows 上关 stdin 让它自己退出偶尔会崩溃退出，所以不靠 stdin EOF）。
+import { redactSecrets } from './jsonRpc.js';
 import { spawn as nodeSpawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { killTree } from '../claude/bin.js';
@@ -98,12 +99,14 @@ export class PiRpcProcess {
   }
 
   exitMessage(): string {
-    const tail = this.stderrTail().split(/\r?\n/).filter(Boolean).slice(-3).join(' ').slice(0, 500);
+    const tail = redactSecrets(this.stderrTail()).split(/\r?\n/).filter(Boolean).slice(-3).join(' ').slice(0, 500);
     const code = this.exitInfo ? (this.exitInfo.code ?? this.exitInfo.signal ?? '?') : '?';
     return tail ? `Pi 进程退出（${code}）：${tail}` : `Pi 进程意外退出（${code}）`;
   }
 
   private onData(d: string): void {
+    // 已经要杀掉了：管道里剩下的事件不再往外送（免得落到下一轮 / 回退重跑的结果里）
+    if (this.killed) return;
     this.buf += d;
     if (this.buf.length > MAX_LINE && this.buf.indexOf('\n') < 0) this.buf = '';
     let i: number;
@@ -158,6 +161,17 @@ export class PiRpcProcess {
       this.pending.set(id, { resolve, reject, timer });
       this.write({ ...params, id, type });
     });
+  }
+
+  /** 再杀一次（不管之前杀过没有）：上次没杀掉时用 */
+  forceKill(): void {
+    this.killed = true;
+    const pid = this.child.pid;
+    if (pid && this.alive) {
+      try {
+        this.kill(pid);
+      } catch { /* ignore */ }
+    }
   }
 
   /** 杀进程树（幂等） */

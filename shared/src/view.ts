@@ -198,6 +198,11 @@ export interface CachePoint {
    * 按各次请求总量占比分摊整轮合计得到；总量本身是准的。UI 悬停时注明「按本轮合计估算」
    */
   estimated?: true;
+  /**
+   * 估算点里「已按本轮合计分摊过」的最终值（同 id 重发，仍带 estimated）：账本用它直接替换之前
+   * 把整段上下文算进 input 的临时估算点，而不是两者取大
+   */
+  allocated?: true;
   /** 后端直接报的计费额（Kiro CLI：本轮消耗的 credits；它不报 token，token 字段都是 0） */
   credits?: number;
   /** 估算的上下文占用 token（后端不报 token、只报上下文百分比时用，如 Kiro CLI）：只给上下文展示，不计费 */

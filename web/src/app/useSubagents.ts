@@ -96,7 +96,14 @@ export function useSubagents(flash: (msg: string) => void, cwd?: string | null) 
       const nextFallbacks: Record<string, string> = {};
       for (const [name, reason] of Object.entries(prev.routeFallbacks)) {
         const nextRoute = c.delegate.agents?.[name];
-        if (nextRoute && !hasAccount(prev, nextRoute)) nextFallbacks[name] = reason;
+        if (!nextRoute) continue;
+        // 路线没变（比如只改了别的类型）：原因照旧（额度用完这类账号在也会退回的）；换了路线就等服务端重新判断
+        const prevRoute = prev.config.delegate.agents?.[name];
+        const same = !!prevRoute
+          && prevRoute.backend === nextRoute.backend
+          && prevRoute.accountId === nextRoute.accountId
+          && (prevRoute.model ?? null) === (nextRoute.model ?? null);
+        if (same || !hasAccount(prev, nextRoute)) nextFallbacks[name] = reason;
       }
       return {
         ...prev,

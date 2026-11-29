@@ -58,8 +58,8 @@ export const DELEGATE_SEND_TOOL = {
   description: [
     'Send a message to an existing delegate conversation, keeping its context.',
     '',
-    "- Running, mode steer (default): interrupts the agent's current turn and immediately re-prompts it with your message. Its history is kept; a tool call in progress gets up to 30 seconds to finish, then is aborted.",
-    '- Running, mode queue: runs after the current turn ends; the final result contains every reply.',
+    "- Running, mode steer (default): interrupts the agent's current turn and immediately re-prompts it with your message. Its history is kept; a tool call in progress gets up to 30 seconds to finish, then is aborted. If the turn cannot be interrupted yet (still starting up, or waiting for a free slot), the message is queued instead; the reply says which happened.",
+    '- Running, mode queue: runs after the current turn ends; the final result contains every reply. Messages still queued when the delegate stops or fails are listed in its result as unsent.',
     '- Finished or stopped: resumes the conversation in the background, and you are notified when it finishes.',
     '',
     'Returns immediately. Your plain text output is not visible to the agent; to send it a correction or more work, call this rather than launching a new delegate.',
@@ -81,7 +81,7 @@ export const DELEGATE_STOP_TOOL = {
   name: 'delegate_stop',
   description: [
     '- Stops a running delegate by its conversation_id, foreground or background',
-    '- Returns the output it produced so far; files it already changed stay changed',
+    '- Returns the tail of what it produced so far plus a result_id; read the full partial output with delegate_result. Files it already changed stay changed',
     '- No completion notification follows; resume it later with delegate_send',
   ].join('\n'),
   inputSchema: {

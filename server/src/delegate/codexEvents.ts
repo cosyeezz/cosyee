@@ -25,6 +25,8 @@ export interface TurnTranslatorOptions {
    * 不传（基线未知，如续接后没有任何回放）时，以第一条用量通知的 last 反推基线。
    */
   usageBaseline?: TokenUsageBreakdown | null;
+  /** 凭据失效时的提示（按账号区分）；不传 = 默认账号的提示 */
+  notLoggedInMessage?: string;
 }
 
 export interface TurnResult {
@@ -143,9 +145,11 @@ export class CodexTurnTranslator {
   private turnError: string | null = null;
   private lastError: string | null = null;
   private lastErrorInfo: unknown = null;
+  private readonly notLoggedInMessage: string;
 
   constructor(o: TurnTranslatorOptions) {
     this.threadId = o.threadId;
+    this.notLoggedInMessage = o.notLoggedInMessage ?? CODEX_NOT_LOGGED_IN;
     this.cwd = o.cwd;
     this.baseline = o.usageBaseline ?? null;
   }
@@ -216,7 +220,7 @@ export class CodexTurnTranslator {
 
   /** 失败原因（用户可读） */
   failureMessage(): string {
-    return describeTurnError(this.turnError ?? this.lastError ?? '', this.lastErrorInfo);
+    return describeTurnError(this.turnError || this.lastError || '', this.lastErrorInfo, this.notLoggedInMessage);
   }
 
   // ── 内部 ──
@@ -275,14 +279,28 @@ export class CodexTurnTranslator {
     return [];
   }
 
+  /** turn/completed 一律是终态：协议漂移（认不出的状态、缺字段）也不能让本轮一直挂着 */
   private onTurnCompleted(p: Json): Json[] {
     const t = parseTurn(p.turn);
-    if (!t) return [];
-    if (!this.turnId) this.turnId = t.id;
-    this.status = t.status === 'inProgress' ? 'completed' : t.status;
-    if (t.error) {
-      this.turnError = t.error.message;
-      this.lastErrorInfo = t.error.codexErrorInfo ?? this.lastErrorInfo;
+    if (!t) {
+      this.status = 'failed';
+      this.turnError = 'Codex 返回了无法识别的 turn/completed';
+    } else {
+      if (!this.turnId) this.turnId = t.id;
+      if (t.error) {
+        this.turnError = t.error.message;
+        this.lastErrorInfo = t.error.codexErrorInfo ?? this.lastErrorInfo;
+      }
+      if (t.status !== 'inProgress') {
+        // error 字段只在失败 / 中断时给：状态是 completed 却带着错误，按失败算
+        this.status = t.status === 'completed' && t.error ? 'failed' : t.status;
+      } else if (t.rawStatus === null || t.rawStatus === 'inProgress') {
+        this.status = t.error ? 'failed' : 'completed';
+      } else {
+        this.status = 'failed';
+        const detail = t.error?.message || this.lastError;
+        this.turnError = `Codex 返回了未知的 turn 状态「${t.rawStatus}」${detail ? `：${detail}` : ''}`;
+      }
     }
     // 收尾：还没结束的工具补上终态，避免界面一直转圈
     const out: Json[] = [];
@@ -464,11 +482,11 @@ export class CodexTurnTranslator {
 }
 
 /** 把 turn 错误翻成给用户 / 模型看的中文 */
-export function describeTurnError(message: string, info: unknown): string {
+export function describeTurnError(message: string, info: unknown, notLoggedInMessage: string = CODEX_NOT_LOGGED_IN): string {
   const key = typeof info === 'string' ? info : isObj(info) ? Object.keys(info)[0] : '';
   switch (key) {
     case 'unauthorized':
-      return CODEX_NOT_LOGGED_IN;
+      return notLoggedInMessage;
     case 'usageLimitExceeded':
       return `Codex 额度已用完${message ? `：${message}` : ''}`;
     case 'contextWindowExceeded':
