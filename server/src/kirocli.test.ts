@@ -12,6 +12,7 @@ import {
   isKirocliAuthError,
   kirocliAccountEnv,
   kirocliAcpFlavor,
+  kirocliCompactPercent,
   kirocliDelegateModels,
   kirocliSessionMeta,
   parseKiroCliModels,
@@ -357,6 +358,98 @@ describe('用量', () => {
     expect(req.credits).toBe(0.05);
     expect(windowRequestBackends({ backend: 'claude', accountKind: 'kiro' })).toEqual(['claude', 'kirocli']);
     expect(windowRequestBackends({ backend: 'claude', accountKind: 'subscription' })).toEqual(['claude']);
+  });
+});
+
+describe('自动压缩触发点', () => {
+  type Compaction = { enabled: boolean; autoCompactionThreshold: number } | undefined;
+  const compactionOf = (params: unknown): Compaction =>
+    (params as { _meta: { kiro: { settings?: { compaction?: Compaction } } } })._meta.kiro.settings?.compaction;
+  const on = (pct: number) => ({ enabled: true, autoCompactionThreshold: pct });
+
+  const account = () => {
+    const dir = path.join(tmp, 'compact-acct');
+    fs.mkdirSync(dir, { recursive: true });
+    return { id: 'c1', dir, label: '' };
+  };
+  type Account = ReturnType<typeof account>;
+  const newParams = (acct: Account, model?: string) =>
+    kirocliAcpFlavor.newSessionParams!({ cwd: tmp, account: acct, runOptions: model ? { defaults: { model } } : {} } as never);
+  const loadParams = (acct: Account, sessionId: string, model?: string) =>
+    kirocliAcpFlavor.loadSessionParams!({ sessionId, cwd: tmp, account: acct, runOptions: model ? { defaults: { model } } : {} } as never);
+  /** 喂一帧 context_usage，让用量适配器反推出 window */
+  const measure = (acct: Account, model: string, window: number) =>
+    kirocliAcpFlavor.createUsageAdapter!({ sessionId: 'm', model, account: acct }).push({
+      sessionUpdate: 'session_info_update',
+      _meta: { kiro: { kind: 'context_usage', usagePercentage: 5, breakdown: { a: { tokens: window / 20, percent: 5 } } } },
+    });
+  /** 新会话走一遍 configureSession，会话实际用 model */
+  const openSession = (acct: Account, sessionId: string, model: string) =>
+    kirocliAcpFlavor.configureSession!({
+      session: { sessionId, account: acct, model: undefined, request: async () => ({}) },
+      runOptions: {},
+      isNewSession: true,
+      sessionResponse: { configOptions: [{ id: 'model', currentValue: model, options: [{ value: model, name: model, description: 'd' }] }] },
+      getCachedModels: () => undefined,
+      ensureModels: async () => undefined,
+    } as never);
+
+  it('百分比 = 触发点 / 窗口，两位小数，夹到 [1, 80]；窗口未知返回 null', () => {
+    expect(kirocliCompactPercent(1_000_000)).toBe(19);
+    expect(kirocliCompactPercent(1_048_576)).toBe(18.12);
+    expect(kirocliCompactPercent(400_000)).toBe(47.5);
+    expect(kirocliCompactPercent(256_000)).toBe(74.22);
+    expect(kirocliCompactPercent(200_000)).toBe(80);
+    expect(kirocliCompactPercent(100_000_000)).toBe(1);
+    expect(kirocliCompactPercent(null)).toBeNull();
+    expect(kirocliCompactPercent(0)).toBeNull();
+  });
+
+  it('会话级设置合并进 _meta.kiro（智能体定义保留）；没有百分比就不带 settings', () => {
+    const meta = kirocliSessionMeta('P', 'auto', 19) as { kiro: Record<string, unknown> };
+    expect(meta.kiro).toMatchObject({ modeId: KIROCLI_AGENT_ID, settings: { compaction: on(19) } });
+    expect(meta.kiro.customAgents).toHaveLength(1);
+    expect(kirocliSessionMeta('P', 'auto').kiro).not.toHaveProperty('settings');
+    expect(kirocliSessionMeta('P', 'auto', null).kiro).not.toHaveProperty('settings');
+  });
+
+  it('没实测过：只有 claude-* 按模型 id 推算窗口，其它保留引擎默认', () => {
+    const a = account();
+    for (const m of [undefined, 'auto', 'glm-5', 'deepseek-3.2']) expect(compactionOf(newParams(a, m))).toBeUndefined();
+    expect(compactionOf(newParams(a, 'claude-sonnet-5'))).toEqual(on(19));
+    // 推算出来是 200k：夹到 80，和引擎默认一样
+    expect(compactionOf(newParams(a, 'claude-sonnet-4.5'))).toEqual(on(80));
+  });
+
+  it('实测窗口优先，按模型分开记（等于默认的 1M 也算实测），存进账号目录', () => {
+    const a = account();
+    measure(a, 'auto', 1_000_000);
+    measure(a, 'claude-sonnet-4.5', 1_000_000);
+    measure(a, 'glm-5', 200_000);
+    const check = () => {
+      expect(compactionOf(newParams(a))).toEqual(on(19));
+      expect(compactionOf(newParams(a, 'claude-sonnet-4.5'))).toEqual(on(19));
+      expect(compactionOf(newParams(a, 'glm-5'))).toEqual(on(80));
+      expect(compactionOf(newParams(a, 'qwen3-coder-next'))).toBeUndefined();
+      expect(compactionOf(newParams({ ...a, id: 'other', dir: path.join(tmp, 'other') }))).toBeUndefined();
+    };
+    check();
+    resetKirocliState(); // 相当于服务重启
+    check();
+    // 下一个适配器直接用上同模型的实测窗口
+    expect(kirocliAcpFlavor.createUsageAdapter!({ sessionId: 'n', model: 'glm-5', account: a }).window!()).toBe(200_000);
+  });
+
+  it('续聊 load：按会话原来的模型算（重启后也记得）；没记到退到默认模型', async () => {
+    const a = account();
+    measure(a, 'auto', 1_000_000);
+    await openSession(a, 'sess-a', 'auto');
+    await openSession(a, 'sess-g', 'glm-5');
+    resetKirocliState();
+    expect(compactionOf(loadParams(a, 'sess-a', 'glm-5'))).toEqual(on(19));
+    expect(compactionOf(loadParams(a, 'sess-g', 'auto'))).toBeUndefined();
+    expect(compactionOf(loadParams(a, 'sess-unknown', 'claude-sonnet-5'))).toEqual(on(19));
+    expect(compactionOf(loadParams(a, 'sess-unknown'))).toBeUndefined();
   });
 });
 

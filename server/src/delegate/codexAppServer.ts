@@ -12,6 +12,7 @@ import { CRASH_RETRY_PREFIX } from './acp.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
 import { safePush } from './usage/index.js';
 import { CODEX_NOT_LOGGED_IN, type CodexInfo, probeCodexVersion, resolveCodexInfo } from './codex.js';
+import { DELEGATE_AUTO_COMPACT_TOKENS } from './compact.js';
 import { CodexTurnTranslator, ZERO_USAGE, parseCodexModels } from './codexEvents.js';
 import {
   type CodexAccountInfo,
@@ -211,6 +212,8 @@ const OPEN_SANDBOX: SandboxMode = 'read-only';
  *   v1（features.multi_agent）关开关即可；v2 由模型目录的 multi_agent_version 强制开启，features.multi_agent_v2=false 关不掉，
  *   只能把每个会话的线程上限压到 1（只剩根线程），spawn_agent 会直接返回 "agent thread limit reached"。
  *   用户配置里 multi_agent_v2 写成布尔或表都能被这条覆盖（离线假模型实测）。
+ * 另外设自动压缩触发点（见 compact.ts）：model_auto_compact_token_limit 直接是 token 阈值，
+ * scope=total 按整个上下文的用量算。
  */
 export const DELEGATE_FEATURE_ARGS = [
   '-c',
@@ -219,6 +222,10 @@ export const DELEGATE_FEATURE_ARGS = [
   'features.multi_agent=false',
   '-c',
   'features.multi_agent_v2.max_concurrent_threads_per_session=1',
+  '-c',
+  `model_auto_compact_token_limit=${DELEGATE_AUTO_COMPACT_TOKENS}`,
+  '-c',
+  'model_auto_compact_token_limit_scope="total"',
 ] as const;
 
 /** 一个常驻 codex app-server 进程 + 它上面的 JSON-RPC 连接 */

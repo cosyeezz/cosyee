@@ -58,9 +58,9 @@ export function kiroTurnCredits(summaries: unknown): number {
 export interface KiroCliUsageAdapterOptions {
   sessionId: string;
   model?: string | null;
-  /** 之前已知的窗口（同账号上一轮推算出来的） */
+  /** 之前已知的窗口（同账号同模型上一轮推算出来的） */
   window?: number | null;
-  /** 推算出窗口时回调，供下次复用 */
+  /** 推算出窗口时回调（和默认值相同也回调：调用方要区分实测值和默认值），供下次复用 */
   onWindow?: (w: number) => void;
 }
 
@@ -69,6 +69,7 @@ export class KiroCliUsageAdapter implements UsageAdapter {
   private readonly model: string | null;
   private readonly onWindow?: (w: number) => void;
   private ctxWindow: number;
+  private reportedWindow: number | null = null;
   private ctxPercent: number | null = null;
   private readonly seenTurns = new Set<string>();
   private readonly seenTools = new Set<string>();
@@ -104,11 +105,14 @@ export class KiroCliUsageAdapter implements UsageAdapter {
     if (!meta) return [];
     if (meta.kind === 'context_usage') {
       const w = kiroWindowFromBreakdown(meta.breakdown);
-      if (w && w !== this.ctxWindow) {
+      if (w) {
         this.ctxWindow = w;
-        try {
-          this.onWindow?.(w);
-        } catch { /* ignore */ }
+        if (w !== this.reportedWindow) {
+          this.reportedWindow = w;
+          try {
+            this.onWindow?.(w);
+          } catch { /* ignore */ }
+        }
       }
       const p = typeof meta.usagePercentage === 'number' && Number.isFinite(meta.usagePercentage) ? meta.usagePercentage : null;
       if (p !== null) this.ctxPercent = Math.max(0, Math.min(100, p));

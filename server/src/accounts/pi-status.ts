@@ -17,11 +17,12 @@ export function modelsFile(dir: string): string {
   return path.join(dir, 'models.json');
 }
 
-function readObject(file: string): Record<string, unknown> | null {
+export function readObject(file: string): Record<string, unknown> | null {
   try {
     const st = fs.statSync(file);
     if (!st.isFile() || st.size > 4 * 1024 * 1024) return null;
-    const v = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;
+    // 带 BOM 的文件照样认（Pi 自己读配置时也去 BOM）
+    const v = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')) as unknown;
     return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
   } catch {
     return null;

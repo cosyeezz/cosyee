@@ -3,7 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { PI_CUSTOM_PROVIDER, PI_PROVIDERS } from '@cosyee/shared';
-import { isPiStrippedVar, piAccountEnv } from './accounts/pi-env.js';
+import { ensurePiCompactionSettings, isPiStrippedVar, piAccountEnv } from './accounts/pi-env.js';
+import { DELEGATE_AUTO_COMPACT_TOKENS } from './delegate/compact.js';
 import {
   decodeJwtPayload, isPiAuthError, normalizeBaseUrl, parseCredential, parseModelIds, parseModelsResponse, piIdentity,
   planOf, providerName, readCustomModels, readPiCredential, writeCustomModels, writePiCredential, PI_OAUTH_MODULES,
@@ -57,6 +58,85 @@ describe('pi-env：账号环境隔离', () => {
     expect(isPiStrippedVar('aws_bearer_token_bedrock')).toBe(true);
     expect(isPiStrippedVar('PATH')).toBe(false);
     expect(isPiStrippedVar('USERPROFILE')).toBe(false);
+  });
+});
+
+describe('pi-env：自动压缩设置', () => {
+  const MODELS = [
+    { provider: 'prov', id: 'big', contextWindow: 1_000_000 },
+    { provider: 'prov', id: 'mid', contextWindow: 200_000 },
+    { provider: 'prov', id: 'edge', contextWindow: DELEGATE_AUTO_COMPACT_TOKENS },
+    { provider: 'prov', id: 'small', contextWindow: 64_000 },
+    { provider: 'prov', id: 'unknown', contextWindow: null },
+  ];
+  const settingsFile = () => path.join(tmp, 'settings.json');
+  const readSettings = () => JSON.parse(fs.readFileSync(settingsFile(), 'utf8'));
+
+  it('新文件：只给窗口大于触发点的模型写 reserveTokens', () => {
+    expect(ensurePiCompactionSettings(tmp, MODELS)).toBe(true);
+    expect(readSettings()).toEqual({
+      compaction: {
+        enabled: true,
+        modelOverrides: {
+          'prov/big': { reserveTokens: 1_000_000 - DELEGATE_AUTO_COMPACT_TOKENS },
+          'prov/mid': { reserveTokens: 200_000 - DELEGATE_AUTO_COMPACT_TOKENS },
+        },
+      },
+    });
+  });
+
+  it('只有小窗口 / 未知窗口的模型：不写模型覆盖，用 Pi 默认', () => {
+    ensurePiCompactionSettings(tmp, MODELS.slice(2));
+    expect(readSettings()).toEqual({ compaction: { enabled: true } });
+  });
+
+  it('合并：保留其它键与覆盖项；窗口变小的模型删掉旧的 reserveTokens；带 BOM 也能读', () => {
+    fs.writeFileSync(settingsFile(), '\uFEFF' + JSON.stringify({
+      theme: 'dark',
+      compaction: {
+        enabled: false,
+        reserveTokens: 1234,
+        keepRecentTokens: 5678,
+        modelOverrides: {
+          'other/x': { reserveTokens: 1 },
+          'prov/big': { reserveTokens: 2, keepRecentTokens: 3 },
+          'prov/small': { reserveTokens: 810_000 },
+          'prov/unknown': { reserveTokens: 810_000, keepRecentTokens: 4 },
+        },
+      },
+    }));
+    expect(ensurePiCompactionSettings(tmp, MODELS)).toBe(true);
+    expect(readSettings()).toEqual({
+      theme: 'dark',
+      compaction: {
+        enabled: true,
+        reserveTokens: 1234,
+        keepRecentTokens: 5678,
+        modelOverrides: {
+          'other/x': { reserveTokens: 1 },
+          'prov/big': { reserveTokens: 1_000_000 - DELEGATE_AUTO_COMPACT_TOKENS, keepRecentTokens: 3 },
+          'prov/mid': { reserveTokens: 200_000 - DELEGATE_AUTO_COMPACT_TOKENS },
+          'prov/unknown': { keepRecentTokens: 4 },
+        },
+      },
+    });
+  });
+
+  it('解析失败或结构不对：原文件一字不动', () => {
+    for (const text of ['{ "theme": ', '[1]', '{"compaction":"off"}', '{"compaction":{"modelOverrides":[]}}']) {
+      fs.writeFileSync(settingsFile(), text);
+      expect(ensurePiCompactionSettings(tmp, MODELS), text).toBe(false);
+      expect(fs.readFileSync(settingsFile(), 'utf8')).toBe(text);
+    }
+  });
+
+  it('内容没变不写盘', () => {
+    ensurePiCompactionSettings(tmp, MODELS);
+    // 换一种排版：如果又写了一次，排版会被改回去
+    const oneLine = JSON.stringify(readSettings());
+    fs.writeFileSync(settingsFile(), oneLine);
+    expect(ensurePiCompactionSettings(tmp, MODELS)).toBe(false);
+    expect(fs.readFileSync(settingsFile(), 'utf8')).toBe(oneLine);
   });
 });
 

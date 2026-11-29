@@ -244,6 +244,25 @@ describe('PiBackend 委派', () => {
     expect(be.processes).toBe(0);
   });
 
+  it('自动压缩设置：读到模型列表就写；之后起委派进程前按缓存补写', async () => {
+    const file = path.join(acct.dir, 'settings.json');
+    const atSpawn: (string | null)[] = [];
+    const f = fakePi(scriptedTurn());
+    const spawn = ((...a: any[]) => {
+      atSpawn.push(fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null);
+      return f.spawn(...a);
+    }) as any;
+    const be = new PiBackend({ resolve: () => INFO, accounts: accounts(), spawn, kill: f.kill });
+    await be.models({ cwd: tmp });
+    const expected = { compaction: { enabled: true, modelOverrides: { 'prov/m-think': { reserveTokens: 10_000 } } } };
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual(expected);
+    fs.rmSync(file);
+    await be.run(runOpts());
+    // 用缓存的模型，不额外起进程；委派进程启动时文件已经在了
+    expect(f.spawned).toHaveLength(2);
+    expect(JSON.parse(atSpawn[1]!)).toEqual(expected);
+  });
+
   it('配置的模型不在账号提供方下：改用提供方的当前模型；读模型列表不传 --provider（Pi 要求必须配 --model）', async () => {
     const f = fakePi(scriptedTurn());
     const be = new PiBackend({ resolve: () => INFO, accounts: accounts(), spawn: f.spawn, kill: f.kill });

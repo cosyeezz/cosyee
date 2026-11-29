@@ -10,6 +10,7 @@ import {
 } from './acpPool.js';
 import { AGY_NOT_LOGGED_IN, resolveAgy } from './agy.js';
 import { BackendError } from './backend.js';
+import { DELEGATE_AUTO_COMPACT_TOKENS } from './compact.js';
 import { type AvailableModel, parseAvailable, resolveModelId, splitModelId, toModelList } from './models.js';
 import { AgyUsageAdapter } from './usage/agyUsage.js';
 
@@ -61,7 +62,8 @@ export const agyAcpFlavor: AcpFlavor = {
   accountRemovedReason: 'Antigravity 账号已移除',
 
   spawnArgs: (account) => ['acp', '--dangerously-skip-permissions', ...agyAccountArgs(account.dir)],
-  spawnEnv: (account) => agyAccountEnv(account.dir),
+  // 自动压缩触发点：agy 直接收 token 阈值；总是覆盖，不沿用宿主环境里的同名变量
+  spawnEnv: (account) => ({ ...agyAccountEnv(account.dir), AGY_CLI_AUTO_COMPACT_OVERRIDE: String(DELEGATE_AUTO_COMPACT_TOKENS) }),
 
   newSessionParams: ({ systemPrompt }) =>
     systemPrompt ? { _meta: { antigravity: { systemPrompt: { append: systemPrompt } } } } : undefined,

@@ -5,6 +5,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { cleanEnv } from '../claude/bin.js';
+import { DELEGATE_AUTO_COMPACT_TOKENS } from '../delegate/compact.js';
+import { readObject, writePrivateJson } from './pi-status.js';
 
 /** 不能带进子进程的 Cosyee 内部变量（含 token / 本机服务地址）；与 codex-env.ts 同一口径 */
 const COSYEE_SENSITIVE = /^COSYEE_(?:AGENT_TOKEN|API_URL|HOST|PORT|WEB_PORT|HOME|ACCOUNTS_DIR|[A-Z_]*ACCOUNTS_DIR|DEFS|TERM_[A-Z_]*|TERMINAL_CWD|KIRO_RS|SNIPPET|PICKER_PS)$|^COSYEE_[A-Z_]*(?:TOKEN|SECRET|KEY|PASSWORD)$/i;
@@ -47,4 +49,53 @@ export function piAccountEnv(dir: string, base: NodeJS.ProcessEnv = process.env)
 export function ensurePiAgentDir(dir: string): void {
   fs.mkdirSync(path.resolve(dir), { recursive: true, mode: 0o700 });
   fs.mkdirSync(path.join(path.resolve(dir), 'sessions'), { recursive: true, mode: 0o700 });
+}
+
+const isPlainObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+
+/**
+ * 让 Pi 在上下文用到 DELEGATE_AUTO_COMPACT_TOKENS 时自动压缩：写账号目录的 settings.json
+ * （只能走配置文件，没有命令行参数 / 环境变量；项目级 .pi/settings.json 因 --no-approve 不生效）。
+ * - Pi 的触发条件是 上下文 > 模型窗口 − reserveTokens，所以按模型写 compaction.modelOverrides["提供方/模型"].reserveTokens = 窗口 − 触发点；
+ * - 窗口不大于触发点或未知的模型用 Pi 默认：删掉它的 reserveTokens 覆盖（窗口变小后留着旧的大数值会一直压缩）；
+ * - 其它键、列表外模型的覆盖、同一模型的其它字段都保留；内容没变不写盘；
+ * - 现有文件读不出来（解析失败等）或结构不对就不动它；任何失败都不抛出，不能因此挡住委派。返回是否写了盘。
+ */
+export function ensurePiCompactionSettings(
+  dir: string,
+  models: readonly { provider: string; id: string; contextWindow: number | null }[],
+): boolean {
+  const file = path.join(dir, 'settings.json');
+  try {
+    const exists = fs.statSync(file, { throwIfNoEntry: false }) !== undefined;
+    const settings = exists ? readObject(file) : {};
+    if (!settings) return false;
+    const before = JSON.stringify(settings);
+    const compaction = settings.compaction ?? {};
+    if (!isPlainObject(compaction)) return false;
+    const overrides = compaction.modelOverrides ?? {};
+    if (!isPlainObject(overrides)) return false;
+    compaction.enabled = true;
+    for (const m of models) {
+      const key = `${m.provider}/${m.id}`;
+      const entry = overrides[key];
+      if (entry !== undefined && !isPlainObject(entry)) continue;
+      // Pi 只接受非负安全整数
+      const reserve = Math.floor((m.contextWindow ?? 0) - DELEGATE_AUTO_COMPACT_TOKENS);
+      if (reserve > 0 && Number.isSafeInteger(reserve)) {
+        overrides[key] = { ...entry, reserveTokens: reserve };
+      } else if (entry && 'reserveTokens' in entry) {
+        delete entry.reserveTokens;
+        if (!Object.keys(entry).length) delete overrides[key];
+      }
+    }
+    if (Object.keys(overrides).length) compaction.modelOverrides = overrides;
+    else delete compaction.modelOverrides;
+    settings.compaction = compaction;
+    if (exists && JSON.stringify(settings) === before) return false;
+    writePrivateJson(file, settings);
+    return true;
+  } catch {
+    return false;
+  }
 }

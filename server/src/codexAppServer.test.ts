@@ -160,7 +160,7 @@ describe('CodexPool 基本流程', () => {
     expect(sessions).toEqual([['th1', 'default']]);
     expect(models).toEqual([{ model: 'm-def', effort: 'high' }]); // onModel 报告服务端实际生效的模型
     expect(updates).toContain('agent_message_chunk');
-    expect(children[0]!.args).toEqual(['-c', 'features.computer_use=false', '-c', 'features.multi_agent=false', '-c', 'features.multi_agent_v2.max_concurrent_threads_per_session=1', 'app-server', '--listen', 'stdio://']);
+    expect(children[0]!.args).toEqual(['-c', 'features.computer_use=false', '-c', 'features.multi_agent=false', '-c', 'features.multi_agent_v2.max_concurrent_threads_per_session=1', '-c', 'model_auto_compact_token_limit=190000', '-c', 'model_auto_compact_token_limit_scope="total"', 'app-server', '--listen', 'stdio://']);
   });
 
   it('可写：每轮 danger-full-access（无人值守，写工作区外也不失败）；线程本身以只读打开，免得 Codex 把目录写进信任列表', async () => {

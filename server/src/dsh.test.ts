@@ -35,7 +35,16 @@ import {
   parseDshConfigOptions,
   resolveDshModelValue,
 } from './delegate/dshAcp.js';
-import { DSH_DISABLED_PLUGINS, DSH_PATCH_FILE, renderDshPatch, writeDshPatch } from './delegate/dshPatch.js';
+import { DELEGATE_AUTO_COMPACT_TOKENS } from './delegate/compact.js';
+import {
+  DSH_COMPACT_RETAIN_RATIO,
+  DSH_COMPACT_THRESHOLD_RATIO,
+  DSH_CONTEXT_WINDOW,
+  DSH_DISABLED_PLUGINS,
+  DSH_PATCH_FILE,
+  renderDshPatch,
+  writeDshPatch,
+} from './delegate/dshPatch.js';
 import { bareModel, decodeZstdFrames, DshUsageAdapter, findDshSessionLog, parseDshTurnUsage, readDshSessionLog } from './delegate/usage/dshUsage.js';
 import { createHandler } from './http.js';
 import { Pins } from './pins.js';
@@ -148,6 +157,18 @@ describe('覆盖层与账号环境', () => {
     writeDshPatch(dir, { baseUrl: 'https://relay.example.com' });
     expect(fs.statSync(p).mtimeMs).not.toBe(1000);
     void m1;
+  });
+
+  it('覆盖层把自动压缩触发点设到统一的 token 数（有没有自定义 Base URL 都写）', () => {
+    // 与插件同样的算法：floor(窗口 × thresholdRatio)；保留量按默认的 0.16 / 0.8 跟着缩小
+    expect(Math.floor(DSH_CONTEXT_WINDOW * DSH_COMPACT_THRESHOLD_RATIO)).toBe(DELEGATE_AUTO_COMPACT_TOKENS);
+    expect(DSH_COMPACT_RETAIN_RATIO).toBeLessThan(DSH_COMPACT_THRESHOLD_RATIO);
+    expect(DSH_COMPACT_RETAIN_RATIO / DSH_COMPACT_THRESHOLD_RATIO).toBeCloseTo(0.2, 4);
+    expect([DSH_COMPACT_THRESHOLD_RATIO, DSH_COMPACT_RETAIN_RATIO]).toEqual([0.181199, 0.03624]);
+    const entry = '- id: compaction-basic\n  name: "@deepseek-ai/dsh-compaction-basic"\n  config:\n    thresholdRatio: 0.181199\n    retainRatio: 0.03624\n';
+    expect(renderDshPatch()).toContain(entry);
+    expect(renderDshPatch({ baseUrl: 'https://relay.example.com/v1' })).toContain(entry);
+    expect(DSH_DISABLED_PLUGINS).not.toContain('compaction-basic');
   });
 
   it('环境：DSH_HOME 指向账号目录，剥离宿主 DSH_* / DEEPSEEK_* / Cosyee 内部变量，按变体设权限模式；启动参数带覆盖层', () => {

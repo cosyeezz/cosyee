@@ -3,6 +3,7 @@
 // - 会话：--session-dir <账号目录>/sessions + --session-id <uuid>，续聊用同一个 id（同一个工作区）；
 // - 只读：工具白名单只给 read / grep / find / ls；否则加 bash / edit / write（Windows 再加 powershell）；
 // - 禁用扩展 / 技能 / 提示模板 / MCP / 项目本地配置（Pi 没有内置子代理，扩展是唯一来源）；保留 AGENTS.md / CLAUDE.md；
+// - 自动压缩：按模型窗口写账号目录的 settings.json，让上下文用到统一触发点就压缩（见 ensurePiCompactionSettings）；
 // - 系统提示词（角色说明 + 智能体正文）写进账号目录里的文件，用 --append-system-prompt <文件> 传，续聊时再传同一个文件；
 // - 取消：发 abort，等 agent_settled，超时就杀进程。
 import fs from 'node:fs';
@@ -11,7 +12,7 @@ import { randomUUID } from 'node:crypto';
 import type { spawn as nodeSpawn } from 'node:child_process';
 import { DELEGATE_EFFORTS, type DelegateEffort, type DelegateModel, type DelegateModelList, type SubagentAvailability } from '@cosyee/shared';
 import type { Json } from '../transcript.js';
-import { piAccountEnv, ensurePiAgentDir } from '../accounts/pi-env.js';
+import { piAccountEnv, ensurePiAgentDir, ensurePiCompactionSettings } from '../accounts/pi-env.js';
 import { isPiAuthError } from '../accounts/pi-status.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
 import { DELEGATE_ROLE_INSTRUCTIONS } from './codexAppServer.js';
@@ -317,6 +318,7 @@ export class PiBackend implements DelegateBackend {
         const curModel = sm && sm.provider === account.provider && typeof sm.id === 'string' ? sm.id : parsed[0]?.id ?? null;
         const level = typeof st.thinkingLevel === 'string' ? st.thinkingLevel : null;
         if (!parsed.length) throw new Error('该账号的提供方没有可用模型');
+        ensurePiCompactionSettings(account.dir, parsed);
         const list = toPiModelList(parsed, curModel ? { model: curModel, level } : null, this.now());
         this.modelCache.set(key, { list, models: parsed, at: this.now() });
         return { list, models: parsed };
@@ -454,6 +456,9 @@ export class PiBackend implements DelegateBackend {
       release();
       throw new BackendError('已取消', resume ? sessionId : undefined, account.id);
     }
+    // pi 启动时读 settings.json：起进程前按缓存的模型列表补写压缩设置（过期的缓存也用，不为此多起进程）
+    const known = this.modelCache.get(account.id)?.models;
+    if (known) ensurePiCompactionSettings(account.dir, known);
     let proc: PiRpcProcess;
     try {
       proc = this.spawnRpc(info, account, o.cwd, args, onEvent);

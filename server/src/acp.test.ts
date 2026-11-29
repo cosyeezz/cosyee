@@ -1254,6 +1254,18 @@ describe('只读拒绝权限后 CLI 取消整轮：自动续跑', () => {
   });
 });
 
+describe('agyAcpFlavor spawnEnv', () => {
+  afterEach(() => void vi.unstubAllEnvs());
+
+  it('自动压缩阈值固定 190000，覆盖宿主环境里的同名变量', () => {
+    vi.stubEnv('AGY_CLI_AUTO_COMPACT_OVERRIDE', '999');
+    for (const dir of [null, '/x']) {
+      const env = agyAcpFlavor.spawnEnv!({ id: 'a1', dir });
+      expect(env.AGY_CLI_AUTO_COMPACT_OVERRIDE).toBe('190000');
+    }
+  });
+});
+
 describe('agy 额度用完：回答只有额度提示时按出错结束', () => {
   const QUOTA = '\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h36m4s.\n';
 

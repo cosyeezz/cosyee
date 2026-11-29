@@ -199,6 +199,14 @@ describe('codebuddyAcpFlavor', () => {
     expect(codebuddyAcpFlavor.parseModels!({ availableModels: [] }, 5)).toBeNull();
   });
 
+  it('spawnEnv：自动压缩窗口 200000 × 95%，保留账号隔离变量', () => {
+    const dir = path.join(tmp, 'acct');
+    const env = codebuddyAcpFlavor.spawnEnv!({ id: 'acct', dir, label: '' } as never) as NodeJS.ProcessEnv;
+    expect(env.CODEBUDDY_AUTO_COMPACT_WINDOW).toBe('200000');
+    expect(env.CODEBUDDY_AUTOCOMPACT_PCT_OVERRIDE).toBe('95');
+    expect(env.CODEBUDDY_CONFIG_DIR).toBe(path.join(path.resolve(dir), '.codebuddy'));
+  });
+
   it('nearestEffort / withSystemPrompt', () => {
     expect(nearestEffort(['low', 'medium', 'high'], 'xhigh')).toBe('high');
     expect(nearestEffort(['low', 'high'], 'medium')).toBe('low');

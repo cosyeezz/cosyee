@@ -28,9 +28,12 @@ import {
   defaultPermissionResult,
 } from './acpPool.js';
 import { codebuddySpawnSpec, resolveCodeBuddy } from './codebuddy.js';
+import { DELEGATE_AUTO_COMPACT_TOKENS } from './compact.js';
 import { type CodeBuddyQuota, CodeBuddyUsageAdapter } from './usage/codebuddyUsage.js';
 
 export const CODEBUDDY_LABEL = 'CodeBuddy';
+/** 自动压缩比例（百分数）；窗口按它从触发点反推 */
+const CODEBUDDY_COMPACT_PCT = 95;
 /** 接了账号管理、但一个 CodeBuddy 账号都没有时的提示 */
 export const NO_CODEBUDDY_ACCOUNT = '没有 CodeBuddy 账号：请在左下角账号菜单「管理账号」里登录或复制本机登录';
 
@@ -122,7 +125,11 @@ export const codebuddyAcpFlavor: AcpFlavor = {
   spawnArgs: () => ['--acp'],
   spawnEnv: (account) => {
     if (account.dir) ensureCodeBuddySettings(account.dir);
-    return codebuddyAccountEnv(account.dir);
+    const env = codebuddyAccountEnv(account.dir);
+    // 自动压缩触发点 = min(窗口, 模型预算) × 比例（CLI 默认 0.92）：200000 × 95% = 190000
+    env.CODEBUDDY_AUTO_COMPACT_WINDOW = String((DELEGATE_AUTO_COMPACT_TOKENS * 100) / CODEBUDDY_COMPACT_PCT);
+    env.CODEBUDDY_AUTOCOMPACT_PCT_OVERRIDE = String(CODEBUDDY_COMPACT_PCT);
+    return env;
   },
   spawnCommand: codebuddySpawnSpec,
 

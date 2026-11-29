@@ -402,6 +402,10 @@ process.stdin.on('end', () => {
     process.exit(42);
   }
   if (prompt.startsWith('ENV_AND_ECHO:')) {
+    // settings 文件在进程退出后会被删掉，要在运行期间读出内容
+    const si = process.argv.indexOf('--settings');
+    const settingsFile = si >= 0 ? process.argv[si + 1] : null;
+    const settings = settingsFile ? JSON.parse(require('fs').readFileSync(settingsFile, 'utf8')) : null;
     process.stdout.write(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'sid-env', model: 'claude-sonnet-5-5' }) + '\n');
     process.stdout.write(JSON.stringify({
       type: 'result',
@@ -412,6 +416,8 @@ process.stdin.on('end', () => {
       result: JSON.stringify({
         prompt,
         args: process.argv.slice(2),
+        settingsFile,
+        settings,
         configDir: process.env.CLAUDE_CONFIG_DIR ?? null,
         claudeCodeLeak: process.env.CLAUDECODE ?? process.env.CLAUDE_CODE_ENTRYPOINT ?? null,
       }),
@@ -549,6 +555,27 @@ process.stdin.on('end', () => {
       expect(await run({ defaults: { model: null, effort: null, parentModel: 'haiku' } })).toBe('haiku');
       expect(await run({ defaults: { model: 'deepseek-3.2', effort: null } })).toBe('deepseek-3.2');
       expect(await run({ sessionId: 's1', accountId: 'kiro1', defaults: { model: 'opus', effort: null } })).toBeNull();
+    });
+
+    it('每次都带 --settings 设自动压缩窗口（API 账号合并接入环境变量），退出后删掉文件', async () => {
+      const compactEnv = { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '223000' };
+      const run = async (mainDir: string | null) => {
+        const b = new ClaudeBackend({
+          claudePath: fakeBin,
+          ...(mainDir ? { prepareAccount: (id: string) => ({ id, dir: null, mainDir }) } : {}),
+        });
+        const res = await b.run({ cwd: tmp, prompt: 'ENV_AND_ECHO:x', ...(mainDir ? { routeAccountId: 'a1' } : {}), signal: new AbortController().signal });
+        return JSON.parse(res.response) as { settingsFile: string; settings: { env: Record<string, string>; autoCompactEnabled: boolean } };
+      };
+
+      const sub = await run(null);
+      expect(sub.settings).toEqual({ env: compactEnv, autoCompactEnabled: true });
+      expect(fs.existsSync(sub.settingsFile)).toBe(false);
+
+      const api = await run(apiDir);
+      expect(api.settings.autoCompactEnabled).toBe(true);
+      expect(api.settings.env).toMatchObject({ ...compactEnv, ANTHROPIC_BASE_URL: 'http://127.0.0.1:1', ANTHROPIC_API_KEY: 'test-key' });
+      expect(fs.existsSync(api.settingsFile)).toBe(false);
     });
 
     it('普通 API 账号不做模型预检（没配的别名是直通）', async () => {

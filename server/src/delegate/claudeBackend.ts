@@ -26,6 +26,7 @@ import { apiFlagEnv, claudeEnv, credStorageDirFor, findClaude, killTree, removeP
 import { recordClaudeRateLimitEvent } from '../ledger/collect/claudeSnapshots.js';
 import { type Json, LineSplitter, parseLine } from '../transcript.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
+import { DELEGATE_CLAUDE_COMPACT_WINDOW } from './compact.js';
 import { safePush } from './usage/index.js';
 import { NATIVE_SUBAGENT_TOOLS } from './mcp.js';
 import { ClaudeUsageAdapter } from './usage/claudeUsage.js';
@@ -618,9 +619,12 @@ export class ClaudeBackend implements DelegateBackend {
     let chosenEffort: Effort | null;
     let spec: ReturnType<typeof spawnSpec>;
     try {
-      if (apiEnv) {
-        settingsFile = writePrivateSettings(`delegate-${randomUUID()}`, { env: apiEnv });
-      }
+      // 自动压缩触发点 19 万（见 compact.ts）。走 flag settings 而不是进程环境变量：claudeEnv 会剥掉 CLAUDE_CODE_*，
+      // 且用户 settings.json 的 env 会盖过进程环境变量（同主代理 manager.ts compactFlagSettings），所以每次都写 settings 文件
+      settingsFile = writePrivateSettings(`delegate-${randomUUID()}`, {
+        env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(DELEGATE_CLAUDE_COMPACT_WINDOW), ...apiEnv },
+        autoCompactEnabled: true,
+      });
       ({ effort: chosenEffort } = resolveClaudeDelegateParams(o));
       const args = buildClaudeDelegateArgs(o, claudePath, settingsFile);
       spec = spawnSpec(claudePath, args);

@@ -16,7 +16,11 @@
 //   这一步会把模型重置成智能体的 model，所以先记下 load 返回的当前模型，切完再设回去。
 // - 取消：session/cancel 必须是通知（发请求回 -32603），约 30ms 收尾，之后立刻 prompt 正常。
 // - contentCollection 默认 enabled（上传对话内容用于改进服务）：每个会话都设成 disabled。
-import type { DelegateModel } from '@cosyee/shared';
+// - 自动压缩：引擎只认百分比（0–80，默认 80，超出范围 session/new 直接报错），阈值 = maxInputTokens × pct / 100。
+//   本地模式要走会话级设置 _meta.kiro.settings.compaction = { enabled: true, autoCompactionThreshold }，session/new 和
+//   session/load 都要带（实测少了 enabled: true 仍按 80；回显见 context_usage 帧的 summarizationThreshold）。
+//   每轮 session/prompt 的 _meta.kiro.__autoCompactionThreshold 只在引擎的 sandbox 执行环境读取，本地会被忽略，所以不用。
+import { contextWindowOf, type DelegateModel } from '@cosyee/shared';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Json } from '../transcript.js';
@@ -31,6 +35,7 @@ import {
   defaultPermissionResult,
 } from './acpPool.js';
 import { delegateInstructions } from './codexAppServer.js';
+import { DELEGATE_AUTO_COMPACT_TOKENS } from './compact.js';
 import { resolveKiroCli } from './kirocli.js';
 import { KiroCliUsageAdapter } from './usage/kirocliUsage.js';
 
@@ -168,8 +173,25 @@ export function kirocliAgent(prompt: string, model: string): Json {
   };
 }
 
-export function kirocliSessionMeta(prompt: string, model: string): Json {
-  return { kiro: { modeId: KIROCLI_AGENT_ID, customAgents: [kirocliAgent(prompt, model)] } };
+/** 引擎接受的自动压缩百分比上限（也是它的默认值） */
+export const KIROCLI_MAX_COMPACT_PERCENT = 80;
+
+/** 把统一的触发点换算成这个窗口下的百分比（两位小数，夹到 [1, 80]）；窗口未知返回 null */
+export function kirocliCompactPercent(window: number | null | undefined): number | null {
+  if (!window || !Number.isFinite(window) || window <= 0) return null;
+  const pct = Math.round((DELEGATE_AUTO_COMPACT_TOKENS / window) * 10_000) / 100;
+  return Math.min(KIROCLI_MAX_COMPACT_PERCENT, Math.max(1, pct));
+}
+
+/** compactPercent 为 null / 不传时不带 settings，沿用引擎默认的 80% */
+export function kirocliSessionMeta(prompt: string, model: string, compactPercent?: number | null): Json {
+  return {
+    kiro: {
+      modeId: KIROCLI_AGENT_ID,
+      customAgents: [kirocliAgent(prompt, model)],
+      ...(compactPercent != null ? { settings: { compaction: { enabled: true, autoCompactionThreshold: compactPercent } } } : {}),
+    },
+  };
 }
 
 // ───────────── 会话状态（进程内） ─────────────
@@ -177,8 +199,18 @@ export function kirocliSessionMeta(prompt: string, model: string): Json {
 const MAX_REMEMBERED = 500;
 /** sessionId -> 新建时的智能体 prompt（session/load 也得带上同一个智能体定义） */
 const promptBySession = new Map<string, string>();
-/** 账号 id -> 推算出的上下文窗口 */
-const windowByAccount = new Map<string, number>();
+const COMPACT_STATE_FILE = 'cosyee-compact.json';
+
+/** 换算压缩百分比要用的状态：百分比只能在 session/new、session/load 时给，那时就得知道模型和窗口 */
+interface CompactState {
+  /** 模型 id -> 用 context_usage 实测出来的窗口（不同模型窗口不一样，不能只按账号记） */
+  windows: Map<string, number>;
+  /** sessionId -> 会话用的模型（续聊发 load 时还没有响应可读） */
+  sessions: Map<string, string>;
+}
+
+/** 账号（id + 目录） -> 状态 */
+const compactStates = new Map<string, CompactState>();
 
 const PROMPT_DIR = 'cosyee-session-prompts';
 const SAFE_SID = /^[\w.-]{1,200}$/;
@@ -234,10 +266,58 @@ function recall(sid: string, accountDir?: string | null): string | undefined {
   }
 }
 
-/** 测试用 */
+/** 也存进账号目录：服务重启后马上能用上之前实测的窗口 */
+function compactStateOf(account: AcpAccountRef): CompactState {
+  const key = JSON.stringify([account.id, account.dir]);
+  let state = compactStates.get(key);
+  if (state) return state;
+  state = { windows: new Map(), sessions: new Map() };
+  if (account.dir) {
+    try {
+      const saved = JSON.parse(fs.readFileSync(path.join(account.dir, COMPACT_STATE_FILE), 'utf8')) as Json;
+      for (const [m, w] of Object.entries(saved?.windows ?? {})) if (typeof w === 'number' && w > 0) state.windows.set(m, w);
+      for (const [sid, m] of Object.entries(saved?.sessions ?? {})) if (typeof m === 'string' && m) state.sessions.set(sid, m);
+    } catch { /* 没存过或读不了 */ }
+  }
+  compactStates.set(key, state);
+  return state;
+}
+
+function saveCompactState(account: AcpAccountRef): void {
+  if (!account.dir) return;
+  const { windows, sessions } = compactStateOf(account);
+  try {
+    fs.writeFileSync(
+      path.join(account.dir, COMPACT_STATE_FILE),
+      JSON.stringify({ windows: Object.fromEntries(windows), sessions: Object.fromEntries(sessions) }),
+    );
+  } catch { /* 存不下就只留内存里的 */ }
+}
+
+/** 记一项并落盘；值没变不写 */
+function noteCompact<V>(account: AcpAccountRef, map: Map<string, V>, key: string, value: V): void {
+  if (map.get(key) === value) return;
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > MAX_REMEMBERED) map.delete(map.keys().next().value!);
+  saveCompactState(account);
+}
+
+/**
+ * 这个模型的压缩百分比。窗口实测优先，其次按模型 id 推算，都没有返回 null（不猜）。
+ * 推算只对 claude-* 用：Kiro 上其它模型的窗口不一定和官方一致（如 deepseek-3.2 会被按 DeepSeek 官方的 1M 算），
+ * 窗口估大了百分比就偏小，会过度压缩。
+ */
+function compactPercentFor(account: AcpAccountRef | undefined, model: string | null | undefined): number | null {
+  if (!model) return null;
+  const measured = account ? compactStateOf(account).windows.get(model) : undefined;
+  return kirocliCompactPercent(measured ?? (/^claude-/i.test(model) ? contextWindowOf(model) : null));
+}
+
+/** 测试用（只清内存，账号目录里存的不动） */
 export function resetKirocliState(): void {
   promptBySession.clear();
-  windowByAccount.clear();
+  compactStates.clear();
 }
 
 // ───────────── 认证错误 ─────────────
@@ -298,10 +378,18 @@ export const kirocliAcpFlavor: AcpFlavor = {
 
   // 智能体的 model 固定 auto（必须有，否则 model 选项消失）；要的模型在 configureSession 里按账号的模型列表再设，
   // 免得默认模型在这个账号上没有时 session/new 直接失败
-  newSessionParams: ({ systemPrompt }) => ({ _meta: kirocliSessionMeta(delegateInstructions(systemPrompt), 'auto') }),
+  // 压缩百分比按会话将要用的模型算（不指定模型时就是智能体的 auto）
+  newSessionParams: ({ systemPrompt, account, runOptions }) => ({
+    _meta: kirocliSessionMeta(delegateInstructions(systemPrompt), 'auto', compactPercentFor(account, runOptions?.defaults?.model || 'auto')),
+  }),
 
-  loadSessionParams: ({ sessionId, account }) => ({
-    _meta: kirocliSessionMeta(recall(sessionId, account?.dir) ?? delegateInstructions(), 'auto'),
+  // 续聊沿用会话原来的模型；没记到时退到这次的默认模型，再没有就不猜
+  loadSessionParams: ({ sessionId, account, runOptions }) => ({
+    _meta: kirocliSessionMeta(
+      recall(sessionId, account?.dir) ?? delegateInstructions(),
+      'auto',
+      compactPercentFor(account, (account && compactStateOf(account).sessions.get(sessionId)) || runOptions?.defaults?.model),
+    ),
   }),
 
   handleAgentRequest: (method, _params, { account }) => {
@@ -358,6 +446,7 @@ export const kirocliAcpFlavor: AcpFlavor = {
     }
     if (sessionResponse) await set('contentCollection', 'disabled').catch(() => {});
     if (!session.model) return;
+    if (sessionResponse && session.account) noteCompact(session.account, compactStateOf(session.account).sessions, sid, session.model);
     try {
       o.onModel?.({ model: session.model, effort: null });
     } catch { /* 展示出错不影响执行 */ }
@@ -367,8 +456,10 @@ export const kirocliAcpFlavor: AcpFlavor = {
     new KiroCliUsageAdapter({
       sessionId,
       model,
-      window: windowByAccount.get(account.id) ?? null,
-      onWindow: (w) => windowByAccount.set(account.id, w),
+      window: model ? (compactStateOf(account).windows.get(model) ?? null) : null,
+      onWindow: (w) => {
+        if (model) noteCompact(account, compactStateOf(account).windows, model, w);
+      },
     }),
 };
 
