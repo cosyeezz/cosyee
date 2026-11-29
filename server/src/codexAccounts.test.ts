@@ -211,12 +211,18 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     fs.utimesSync(orphanOld, oldTime, oldTime);
     const newTime = new Date(1_700_000_000_000 - 10 * 60_000);
     fs.utimesSync(orphanNew, newTime, newTime);
+    // 未登记但有 auth.json：是别的 state 里的真实账号，不能删
+    const orphanAuthed = path.join(root, 'cdef9012');
+    fs.mkdirSync(orphanAuthed, { recursive: true });
+    fs.writeFileSync(path.join(orphanAuthed, 'auth.json'), '{}');
+    fs.utimesSync(orphanAuthed, oldTime, oldTime);
     store.state.codexAccounts.active = 'missing1';
     acc.init();
     await new Promise((r) => setTimeout(r, 30));
     expect(store.state.codexAccounts.active).toBeNull();
     expect(fs.existsSync(orphanOld)).toBe(false);
     expect(fs.existsSync(orphanNew)).toBe(true);
+    expect(fs.existsSync(path.join(orphanAuthed, 'auth.json'))).toBe(true);
   });
 
   it('deviceAuth 登录：不泄漏宿主 API Key、解析 url/userCode、完成落盘；设备码未开启给中文提示', async () => {

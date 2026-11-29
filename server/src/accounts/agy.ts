@@ -372,7 +372,11 @@ export class AgyAccounts {
     this.cleanupOrphanDirs();
   }
 
-  /** 清理 agyAccountsRoot 下名字符合 ACCOUNT_ID_RE、不在 list 里、且 1 小时以上未改动的真实目录（不跟进链接） */
+  /**
+   * 清理 agyAccountsRoot 下名字符合 ACCOUNT_ID_RE、不在 list 里、且 1 小时以上未改动的真实目录（不跟进链接）。
+   * 有令牌文件的目录一律不删：真正的残留只会是没登录成功的临时目录；有令牌说明是某份 state 里的真实账号
+   * （另一份 state.json、手动挪动、测试只换了 stateFile 却读到真实根目录），删了就是把用户登出。
+   */
   private cleanupOrphanDirs(): void {
     const root = agyAccountsRoot();
     let names: string[];
@@ -390,6 +394,7 @@ export class AgyAccounts {
       const st = lstat(full);
       if (!st || st.isSymbolicLink() || !st.isDirectory()) continue;
       if (st.mtimeMs >= cutoff) continue;
+      if (hasTokenFile(full)) continue;
       void safeRemoveAccountDir(full, root).catch(() => {});
     }
   }

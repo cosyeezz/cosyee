@@ -319,6 +319,8 @@ export class CodexAccounts implements CodexAccountSource {
       const st = lstat(full);
       if (!st || st.isSymbolicLink() || !st.isDirectory()) continue;
       if (st.mtimeMs >= cutoff) continue;
+      // 有 auth.json 的不删：残留只会是没登录成功的临时目录，有凭据说明是某份 state 里的真实账号
+      if (hasCodexAuthFile(full)) continue;
       void safeRemoveAccountDir(full, root).catch(() => {});
     }
   }

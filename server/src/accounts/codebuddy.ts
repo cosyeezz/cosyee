@@ -414,6 +414,8 @@ export class CodeBuddyAccounts {
       const st = lstat(full);
       if (!st || st.isSymbolicLink() || !st.isDirectory()) continue;
       if (st.mtimeMs >= cutoff) continue;
+      // 有凭据文件的不删：残留只会是没登录成功的临时目录，有凭据说明是某份 state 里的真实账号
+      if (lstat(credFileIn(full))) continue;
       void safeRemoveAccountDir(full, root).catch(() => {});
     }
   }

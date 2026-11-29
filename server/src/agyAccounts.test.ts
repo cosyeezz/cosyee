@@ -532,16 +532,22 @@ describe('AgyAccounts 切换、移除与启动整理', () => {
     const linkDir = path.join(agyRoot, 'cccc3333');
     fs.symlinkSync(outside, linkDir, process.platform === 'win32' ? 'junction' : 'dir');
     const registered = addStored(h, 'dddd4444', 1);
+    // 未登记但有令牌：是别的 state 里的真实账号（例如测试只换了 stateFile），不能删
+    const tokened = path.join(agyRoot, 'eeee5555');
+    fs.mkdirSync(tokened);
+    fs.writeFileSync(path.join(tokened, 'antigravity-oauth-token'), '{}');
 
     const oldTime = new Date(now - 2 * 60 * 60_000);
     const freshTime = new Date(now - 10 * 60_000);
     fs.utimesSync(oldOrphan, oldTime, oldTime);
     fs.utimesSync(freshOrphan, freshTime, freshTime);
     fs.utimesSync(registered, oldTime, oldTime);
+    fs.utimesSync(tokened, oldTime, oldTime);
 
     h.accounts.init();
     await until(() => !fs.existsSync(oldOrphan));
     expect(fs.existsSync(freshOrphan)).toBe(true);
+    expect(fs.existsSync(path.join(tokened, 'antigravity-oauth-token'))).toBe(true);
     expect(fs.existsSync(nonIdDir)).toBe(true);
     expect(fs.existsSync(registered)).toBe(true);
     expect(fs.existsSync(path.join(outside, 'keep.txt'))).toBe(true);
