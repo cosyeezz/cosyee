@@ -662,14 +662,23 @@ pub async fn kiro_admin(app: tauri::AppHandle) -> Result<(), LocalApiError> {
 
 // ───────────── 本机组件（Claude CLI / kiro.rs / agy / codex / codebuddy / dsh / pi / 内置浏览器 / cosyee 服务端）版本管理 ─────────────
 
-const COMPONENT_IDS: [&str; 9] = ["claude", "kiro", "agy", "codex", "codebuddy", "dsh", "pi", "browser", "server"];
-
-/// id 只能是这几个固定值，拼进请求路径前先校验。
-fn component_id(id: &str) -> Result<&'static str, LocalApiError> {
-    COMPONENT_IDS.iter().copied().find(|c| *c == id).ok_or_else(|| LocalApiError::Other {
-        status: None,
-        error: format!("未知组件：{id}"),
-    })
+/// 组件 id 拼进请求路径、命令行参数前先校验字符集：小写字母或数字开头，只含小写字母、数字、`-`，最长 32。
+/// 不写死组件列表：服务端新接入的组件（新的子代理后端）旧版客户端也能检查、安装和更新，
+/// 是不是真有这个组件由服务端判断（没有就返回 404 / 命令行报未知组件）。
+fn component_id(id: &str) -> Result<String, LocalApiError> {
+    let b = id.as_bytes();
+    let ok = !b.is_empty()
+        && b.len() <= 32
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-');
+    if ok {
+        Ok(id.to_owned())
+    } else {
+        Err(LocalApiError::Other {
+            status: None,
+            error: format!("未知组件：{id}"),
+        })
+    }
 }
 
 /// 组件列表。服务端没运行时改用命令行入口读（带 offline: true），kiro.rs 没有 service 字段。
@@ -691,7 +700,7 @@ pub async fn components_status() -> Result<serde_json::Value, LocalApiError> {
 pub async fn component_check(id: String) -> Result<serde_json::Value, LocalApiError> {
     let id = component_id(&id)?;
     match local_api_request("POST", format!("/api/components/{id}/check"), Duration::from_secs(30)).await {
-        Err(LocalApiError::Offline { .. }) => offline_blocking(move || run_cli(&["check", id], |_| {})).await,
+        Err(LocalApiError::Offline { .. }) => offline_blocking(move || run_cli(&["check", &id], |_| {})).await,
         r => r,
     }
 }
@@ -699,7 +708,7 @@ pub async fn component_check(id: String) -> Result<serde_json::Value, LocalApiEr
 #[tauri::command]
 pub async fn component_update(id: String) -> Result<serde_json::Value, LocalApiError> {
     let id = component_id(&id)?;
-    if offline_job_running(id) {
+    if offline_job_running(&id) {
         return Err(LocalApiError::Other {
             status: Some(409),
             error: "正在更新中，请稍候".into(),
@@ -710,7 +719,7 @@ pub async fn component_update(id: String) -> Result<serde_json::Value, LocalApiE
         r => {
             // 服务端接手了：之前离线更新留下的失败记录不再显示
             if r.is_ok() {
-                clear_offline_job(id);
+                clear_offline_job(&id);
             }
             r
         }
@@ -740,11 +749,11 @@ pub async fn component_service(id: String, action: ServiceAction, force: Option<
 #[tauri::command]
 pub async fn component_log(id: String, from: usize) -> Result<serde_json::Value, LocalApiError> {
     let id = component_id(&id)?;
-    if offline_job_running(id) {
-        return Ok(offline_log(id, from));
+    if offline_job_running(&id) {
+        return Ok(offline_log(&id, from));
     }
     match local_api_request("GET", format!("/api/components/{id}/log?from={from}"), Duration::from_secs(5)).await {
-        Err(LocalApiError::Offline { .. }) => Ok(offline_log(id, from)),
+        Err(LocalApiError::Offline { .. }) => Ok(offline_log(&id, from)),
         r => r,
     }
 }
@@ -762,7 +771,7 @@ enum OfflineState {
 }
 
 struct OfflineJob {
-    id: &'static str,
+    id: String,
     kind: &'static str,
     state: OfflineState,
     log: Vec<String>,
@@ -906,12 +915,12 @@ fn run_cli(args: &[&str], mut on_log: impl FnMut(String)) -> Result<serde_json::
 }
 
 /// 离线更新：先读一次当前状态决定是安装还是更新，然后后台执行，立即返回带 running job 的状态
-fn start_offline_update(id: &'static str) -> Result<serde_json::Value, LocalApiError> {
+fn start_offline_update(id: String) -> Result<serde_json::Value, LocalApiError> {
     let list = run_cli(&["list"], |_| {})?;
     let mut item = list
         .get("list")
         .and_then(|l| l.as_array())
-        .and_then(|l| l.iter().find(|c| c.get("id").and_then(|i| i.as_str()) == Some(id)))
+        .and_then(|l| l.iter().find(|c| c.get("id").and_then(|i| i.as_str()) == Some(id.as_str())))
         .cloned()
         .ok_or_else(|| other_err("未找到"))?;
     let kind = if item.get("installed").and_then(|v| v.as_bool()) == Some(true) { "update" } else { "install" };
@@ -925,15 +934,15 @@ fn start_offline_update(id: &'static str) -> Result<serde_json::Value, LocalApiE
         }
         jobs.retain(|j| j.id != id);
         jobs.push(OfflineJob {
-            id,
+            id: id.clone(),
             kind,
             state: OfflineState::Running,
             log: Vec::new(),
         });
     }
     std::thread::spawn(move || {
-        let r = run_cli(&["update", id], |l| {
-            with_offline_job(id, |j| {
+        let r = run_cli(&["update", &id], |l| {
+            with_offline_job(&id, |j| {
                 if let Some(j) = j {
                     j.log.push(l);
                 }
@@ -946,7 +955,7 @@ fn start_offline_update(id: &'static str) -> Result<serde_json::Value, LocalApiE
                 other => format!("{other:?}"),
             }),
         };
-        with_offline_job(id, |j| {
+        with_offline_job(&id, |j| {
             if let Some(j) = j {
                 if let OfflineState::Failed(e) = &state {
                     j.log.push(e.clone());
@@ -1202,11 +1211,14 @@ mod tests {
     }
 
     #[test]
-    fn component_id_whitelist() {
-        for id in ["claude", "kiro", "agy", "codex", "codebuddy", "dsh", "pi", "browser", "server"] {
+    fn component_id_charset() {
+        // 现有组件和以后服务端新接入的组件都放行
+        for id in ["claude", "kiro", "agy", "codex", "codebuddy", "dsh", "pi", "browser", "server", "qwen-code", "k2"] {
             assert_eq!(component_id(id).unwrap(), id);
         }
-        for bad in ["", "Claude", "../x", "kiro/check", "agy?x=1", "other"] {
+        let long = "a".repeat(33);
+        for bad in ["", "Claude", "../x", "kiro/check", "agy?x=1", "-x", "a b", "a%2f", "pi
+", long.as_str()] {
             assert!(component_id(bad).is_err(), "{bad}");
         }
     }
@@ -1246,9 +1258,9 @@ mod tests {
         {
             let mut jobs = OFFLINE_JOBS.lock().unwrap();
             jobs.clear();
-            jobs.push(OfflineJob { id: "kiro", kind: "install", state: OfflineState::Running, log: vec!["a".into(), "b".into()] });
-            jobs.push(OfflineJob { id: "agy", kind: "update", state: OfflineState::Failed("网络不通".into()), log: vec![] });
-            jobs.push(OfflineJob { id: "claude", kind: "update", state: OfflineState::Done, log: vec!["完成".into()] });
+            jobs.push(OfflineJob { id: "kiro".into(), kind: "install", state: OfflineState::Running, log: vec!["a".into(), "b".into()] });
+            jobs.push(OfflineJob { id: "agy".into(), kind: "update", state: OfflineState::Failed("网络不通".into()), log: vec![] });
+            jobs.push(OfflineJob { id: "claude".into(), kind: "update", state: OfflineState::Done, log: vec!["完成".into()] });
         }
         let mut v = serde_json::json!({ "list": [
             { "id": "kiro", "job": null },

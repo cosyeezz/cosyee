@@ -98,7 +98,7 @@ argument-hint: "[CLI 名称或 npm 包名]"
    - 子代理路线；
    - 花费统计和账本；
    - dev mock；
-   - `client/` 组件白名单。
+   - `client/ui/index.html` 组件列表加一行。
 
    UI 要精致，深色和浅色主题都要验证（见记忆「UI 质量与动效」）。
 
@@ -110,7 +110,7 @@ argument-hint: "[CLI 名称或 npm 包名]"
 |---|---|---|
 | A 后端与组件 | `server/src/delegate/<id>*`、`usage/<id>Usage.ts`、`components/<id>.ts`、`ledger/collect/<id>.ts` 及对应测试 | 能 run、续聊、取消；可以升级 |
 | B 账号 | `server/src/accounts/<id>*`、`paths.ts`、`workspaces.ts` 账号段、`http.ts` 账号路由及测试 | 登录、登录态、额度、增删改 |
-| C 前端 | `web/src/**` 相关文件、`client/` 白名单 | 全套 UI 和测试 |
+| C 前端 | `web/src/**` 相关文件、`client/ui/index.html` 组件行 | 全套 UI 和测试 |
 
 装配（`server.ts`、`manager.ts`、`runner.ts`、`routes.ts`、`record.ts`）由主线程最后统一做，避免冲突。给每个委派的提示词里都要附上：探测档案、shared 类型、对应的 reference 文件路径、要模仿的 Codex 文件。
 

@@ -60,8 +60,9 @@
 
 ## client/
 
-- `client/src-tauri/src/local.rs`：`COMPONENT_IDS` 白名单，以及单测 `component_id_whitelist`
-- `client/ui/index.html`：组件列表 UI 数组
+- `client/ui/index.html`：组件列表 `compRows` 里加一行（定显示顺序和图标）。不加也能用：服务端列表里有、`compRows` 没写的组件会按服务端给的 `name` 自动补一行，排在内置浏览器前面。所以接入新后端后，用户装的旧版客户端也能看到并管理它
+- `client/src-tauri/src/local.rs`：不用改。`component_id` 只校验字符集，不再写死组件列表
+- 注意：桌面组件页在客户端安装包里，改了 `index.html` 要等客户端发版、用户更新后才生效
 - `desktop/`：一般不用改
 
 ## ACP 类 CLI 的快捷路线
