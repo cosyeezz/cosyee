@@ -660,7 +660,7 @@ pub async fn kiro_admin(app: tauri::AppHandle) -> Result<(), LocalApiError> {
     Ok(())
 }
 
-// ───────────── 本机组件（Claude CLI / kiro.rs / agy / codex / codebuddy / dsh / 内置浏览器 / cosyee 服务端）版本管理 ─────────────
+// ───────────── 本机组件（Claude CLI / kiro.rs / agy / codex / codebuddy / dsh / pi / 内置浏览器 / cosyee 服务端）版本管理 ─────────────
 
 const COMPONENT_IDS: [&str; 9] = ["claude", "kiro", "agy", "codex", "codebuddy", "dsh", "pi", "browser", "server"];
 
