@@ -1,7 +1,7 @@
 // 实时事件：CLI stdout 的一行 JSON（原样转发）+ 后端合成的 cosyee_user。
 // 所有函数都是纯函数：不认识的事件原样返回 s，不抛错。
 
-import { classifyBackgroundTask, COSYEE_USAGE_SUBTYPE, isCosyeeUsageEvent, parseDelegateNotification, type BackgroundTaskInfo, type CachePoint, type CliModelCost, type SessionMeta, type SubagentRun, type Turn } from '@cosyee/shared';
+import { classifyBackgroundTask, COSYEE_USAGE_SUBTYPE, delegateRouteOf, isCosyeeUsageEvent, parseDelegateNotification, type BackgroundTaskInfo, type CachePoint, type CliModelCost, type SessionMeta, type SubagentRun, type Turn } from '@cosyee/shared';
 import {
   addUserSkill,
   appendToolJson,
@@ -163,6 +163,15 @@ function applySystem(s: ConvState, e: Record<string, unknown>, now: number): Con
       if (!d || !run) return s;
       if (str(e.model)) run.model = str(e.model);
       if (str(e.effort)) run.effort = str(e.effort);
+      return commit(s, d);
+    }
+    case 'cosyee_delegate_route': {
+      // 委派实际用的后端 / 账号 / 模型（开始、换账号、确定实际模型时各来一次）
+      const route = delegateRouteOf(e);
+      const d = route && openDraft(s, now);
+      const run = d && findRun(d, str(e.tool_use_id));
+      if (!d || !run || !route) return s;
+      run.route = route;
       return commit(s, d);
     }
     case 'compact_boundary': {

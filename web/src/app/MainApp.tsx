@@ -2,7 +2,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   BUILTIN_PRICES, hasModelMapping,
-  type Account, type AccountList, type Attachment, type Bootstrap, type BrowserPickResult, type CachePoint, type CliModelList, type DelegateBackendId, type DelegateJobInfo, type DeletedSession, type PendingPrompt, type PriceTable, type PromptReply, type QueueMode,
+  type Account, type AccountList, type Attachment, type Bootstrap, type BrowserPickResult, type CachePoint, type CliModelList, type DelegateBackendId, type DelegateJobInfo, type DelegateRunRoute, type DeletedSession, type PendingPrompt, type PriceTable, type PromptReply, type QueueMode,
   type SessionConfig, type SessionSummary, type SkillMode, type SubagentCost, type SubagentRun, type ToolStats, type Workspace, type Turn,
 } from '@cosyee/shared';
 import { api, socket } from '../core/api';
@@ -15,7 +15,7 @@ import { uuid } from '../core/browser';
 import { readLayout, saveLayout } from '../core/layoutPrefs';
 import { readTerminalPrefs, saveTerminalPrefs } from '../core/terminalPrefs';
 import { expandLabels } from '../core/composer';
-import { recordFuller, rewindTo, subagentEffortFromHistory, subagentHistoryFromHistory, subagentModelFromHistory, withRecord } from '../core/reducer';
+import { delegateRouteFromHistory, recordFuller, rewindTo, subagentEffortFromHistory, subagentHistoryFromHistory, subagentModelFromHistory, withRecord } from '../core/reducer';
 import { AppShell } from '../ui/layout/AppShell';
 import { PinnedRail } from '../ui/sidebar/PinnedRail';
 import { Sidebar } from '../ui/sidebar/Sidebar';
@@ -1193,6 +1193,7 @@ export function MainApp() {
     contextWindow?: number;
     model?: string;
     effort?: string;
+    route?: DelegateRunRoute;
   } | null>(null);
   const liveRunRef = useRef(liveRun);
   liveRunRef.current = liveRun;
@@ -1214,6 +1215,7 @@ export function MainApp() {
             contextWindow: hist.contextWindow,
             model: subagentModelFromHistory(entries),
             effort: subagentEffortFromHistory(entries),
+            route: delegateRouteFromHistory(entries),
           });
           if (run.status === 'running' && recordFuller(run, hist.turn)) timer = setTimeout(load, 1500);
         })
@@ -1229,7 +1231,10 @@ export function MainApp() {
     const run = withRecord(liveRun, delegateRec.turn, { cache: delegateRec.cache, contextWindow: delegateRec.contextWindow });
     const model = run.model ?? delegateRec.model;
     const effort = run.effort ?? delegateRec.effort;
-    return model === run.model && effort === run.effort ? run : { ...run, ...(model ? { model } : {}), ...(effort ? { effort } : {}) };
+    const route = run.route ?? delegateRec.route;
+    return model === run.model && effort === run.effort && route === run.route
+      ? run
+      : { ...run, ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(route ? { route } : {}) };
   }, [loadedSub, liveRun, delegateRec]);
   const onOpenSubagent = useCallback((turnId: string, toolUseId: string) => setOpenSub({ turnId, toolUseId }), []);
   const closeSub = useCallback(() => setOpenSub(null), []);

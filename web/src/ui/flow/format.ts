@@ -376,6 +376,8 @@ export function effortText(effort: string | undefined): string {
 /** 子代理的模型 / 思考等级：实际值优先，还不知道时按类型用「子代理」设置里的值（fork 沿用主会话，设置不管它） */
 export function runParams(run: SubagentRun, cfg?: SubagentConfig | null): { model?: string; effort?: string } {
   const { model, effort } = run;
+  // 委派有服务端上报的实际路线：只用它，不拿当前设置顶（设置改了以后，已派出的委派仍显示当时的配置）
+  if (run.delegate === true && run.route) return { model: model ?? run.route.model, effort: effort ?? run.route.effort };
   if (!cfg || run.subagentType === 'fork') return { model, effort };
   if (run.delegate === true) {
     const route = (run.subagentType ? cfg.delegate.agents?.[run.subagentType] : undefined) ?? cfg.delegate.default;

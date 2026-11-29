@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { cosyeeUsageEvent, type CachePoint, type Turn } from '@cosyee/shared';
-import { applyEvent, applyEvents, applyReplay, applyStatus, fromHistory, initState, rewindTo, subagentEffortFromHistory, subagentHistoryFromHistory, subagentTurnFromHistory, toolSummary, withRecord, type ConvState } from './reducer';
+import { applyEvent, applyEvents, applyReplay, applyStatus, delegateRouteFromHistory, fromHistory, initState, rewindTo, subagentEffortFromHistory, subagentHistoryFromHistory, subagentTurnFromHistory, toolSummary, withRecord, type ConvState } from './reducer';
 import { isCosyeeTool, toolLabel } from './reducer/util';
 import { MAX_CACHE_POINTS, cachePointOf, pushCachePoint } from './reducer/cacheHit';
 import { cliCostOf } from './reducer/live';
@@ -964,6 +964,14 @@ describe('delegate 委派按子代理展示', () => {
     expect(s.turns[0].subagents[0]).toMatchObject({ model: 'gemini-4-neon', effort: 'high' });
     expect(subagentEffortFromHistory([{ type: 'user' }, { type: 'assistant', effort: 'low', message: {} }])).toBe('low');
     expect(subagentEffortFromHistory([])).toBeUndefined();
+  });
+
+  it('cosyee_delegate_route：记下实际后端 / 账号 / 模型，后来的覆盖前面的；过程记录取最后一条', () => {
+    const ev = { type: 'system', subtype: 'cosyee_delegate_route', tool_use_id: D, backend: 'codebuddy', account_id: 'cb-1', model: 'deepseek' };
+    const s = applyEvents(initState(), [user('x'), callMsg, { ...ev, tool_use_id: 'other' }, ev, { ...ev, account_id: 'cb-2', effort: 'high' }, { ...ev, backend: 'nope' }], 2_000_000);
+    expect(s.turns[0].subagents[0]!.route).toEqual({ backend: 'codebuddy', accountId: 'cb-2', model: 'deepseek', effort: 'high' });
+    expect(delegateRouteFromHistory([{ type: 'assistant' }, { ...ev, tool_use_id: undefined }, { ...ev, account_id: 'cb-3' }])).toEqual({ backend: 'codebuddy', accountId: 'cb-3', model: 'deepseek' });
+    expect(delegateRouteFromHistory([{ type: 'assistant' }])).toBeUndefined();
   });
 
   it('没收到过程（历史 / 未登录报错）：结果当回答，去掉 conversation_id 页脚', () => {

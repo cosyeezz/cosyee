@@ -276,11 +276,33 @@ describe('CosyeeMcp', () => {
     const args = { description: 'd', prompt: 'p', run_in_background: false };
     await mcp.handle({ ...call(args), params: { name: 'delegate', arguments: args, _meta: { 'claudecode/toolUseId': 'toolu_1' } } });
     expect(run.mock.calls[0]![0]).toMatchObject({ defaults: { model: 'neon', effort: null } });
-    expect(evs[0]).toEqual({ type: 'system', subtype: 'cosyee_agent_params', tool_use_id: 'toolu_1', model: 'gemini-4-neon', effort: 'high' });
-    expect(evs[1].event.message.model).toBe('gemini-4-neon');
+    // 实际路线：开始时按设置报一次，确定实际模型后再报一次（只给前端显示 / 落盘，与过程事件分开）
+    const routes = evs.filter((e) => e.subtype === 'cosyee_delegate_route');
+    const ctxBackend = makeCtx().backend.id;
+    expect(routes).toEqual([
+      { type: 'system', subtype: 'cosyee_delegate_route', tool_use_id: 'toolu_1', backend: ctxBackend, account_id: expect.any(String), model: 'neon' },
+      { type: 'system', subtype: 'cosyee_delegate_route', tool_use_id: 'toolu_1', backend: ctxBackend, account_id: expect.any(String), model: 'gemini-4-neon', effort: 'high' },
+    ]);
+    const rest = evs.filter((e) => e.subtype !== 'cosyee_delegate_route');
+    expect(rest[0]).toEqual({ type: 'system', subtype: 'cosyee_agent_params', tool_use_id: 'toolu_1', model: 'gemini-4-neon', effort: 'high' });
+    expect(rest[1].event.message.model).toBe('gemini-4-neon');
     agy = { model: null, effort: null };
     await mcp.handle(call({ description: 'd', prompt: 'p' }));
     expect(run.mock.calls[1]![0]).not.toHaveProperty('defaults');
+  });
+
+  it('换了账号再报一次路线', async () => {
+    const run = vi.fn(async (o: BackendRunOptions) => {
+      o.onSession?.('sess-1', 'acc-b');
+      return { ...okResult, accountId: 'acc-b' };
+    });
+    const evs: Json[] = [];
+    const jobs = new DelegateJobs({ run, git: noGit, onEvents: (e) => evs.push(...e) });
+    const mcp = new CosyeeMcp({ jobs, agents: BUILTIN_AGENTS, ctx: () => makeCtx({ account: { id: 'acc-a' } as any }) });
+    const args = { description: 'd', prompt: 'p', run_in_background: false };
+    await mcp.handle({ ...call(args), params: { name: 'delegate', arguments: args, _meta: { 'claudecode/toolUseId': 'toolu_2' } } });
+    const routes = evs.filter((e) => e.subtype === 'cosyee_delegate_route').map((e) => e.account_id);
+    expect(routes).toEqual(['acc-a', 'acc-b']);
   });
 
   it('notifications/cancelled 中止对应前台调用；abortAll 中止全部前台调用', async () => {

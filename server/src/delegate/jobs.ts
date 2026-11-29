@@ -29,7 +29,7 @@ import {
 } from './agents.js';
 import { type BackendDefaults, BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
 import { type GitRunner, taskContext } from './context.js';
-import { agentParamsEvent, type RunFn } from './mcp.js';
+import { agentParamsEvent, delegateRouteEvent, type RunFn } from './mcp.js';
 import { AcpProgress, delegateToolId } from './progress.js';
 import type { DelegateIdRecord, PersistedJob, PersistedJobs } from './record.js';
 
@@ -972,6 +972,18 @@ export class DelegateJobs {
         let currentAccountId = rec?.accountId ?? routed?.accountId ?? ctx.account?.id ?? 'default';
         let currentBackendSessionId = rec?.sessionId ?? '';
         let currentEffort: string | null = resolvedDefaults?.effort ?? fallbackEffort ?? null;
+        // 告诉前端（并写进过程记录）这次委派实际用的后端 / 账号 / 模型：设置以后再改，已派出的委派仍按这里显示
+        let routeModel: string | null = resolvedDefaults?.model ?? null;
+        let routeKey = '';
+        const emitRoute = () => {
+          if (!toolUseId || !this.live(job, gen)) return;
+          const ev = delegateRouteEvent(toolUseId, { backend: activeBackendId, accountId: currentAccountId, model: routeModel, effort: currentEffort });
+          const key = JSON.stringify(ev);
+          if (key === routeKey) return;
+          routeKey = key;
+          emit([ev]);
+        };
+        emitRoute();
         const resolveAccountKind = (backend: LedgerBackend, accId: string): LedgerAccountKind => {
           try {
             return this.o.accountKind?.(backend, accId) ?? 'subscription';
@@ -997,6 +1009,7 @@ export class DelegateJobs {
             currentBackendSessionId = backendSessionId;
             if (accountId) currentAccountId = accountId;
             if (job.gen !== gen) return;
+            emitRoute();
             this.recordBackendSession(job, backendSessionId, accountId, activeBackendId);
           },
           onUpdate: (u: Json) => {
@@ -1034,6 +1047,8 @@ export class DelegateJobs {
           },
           onModel: (m: { model: string; effort?: string | null }) => {
             if (m.effort !== undefined) currentEffort = m.effort ?? null;
+            if (m.model) routeModel = m.model;
+            emitRoute();
             if (!progress || !this.live(job, gen)) return;
             progress.model = m.model;
             emit([agentParamsEvent(toolUseId, m.model, m.effort)]);
@@ -1064,6 +1079,7 @@ export class DelegateJobs {
         };
         const r: BackendResult = await (this.o.run ? this.o.run(opts) : runner.run(opts));
         if (r.accountId) currentAccountId = r.accountId;
+        emitRoute();
         if (activeBackendId === 'claude' && resolveAccountKind('claude', currentAccountId) === 'kiro') {
           try {
             this.o.onKiroTurnEnd?.(currentAccountId);

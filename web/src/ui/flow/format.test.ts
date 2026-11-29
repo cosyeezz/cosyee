@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_SUBAGENTS, type SubagentConfig, type SubagentRun, type Turn } from '@cosyee/shared';
+import { DEFAULT_SUBAGENTS, type SubagentAccountOption, type SubagentConfig, type SubagentRun, type Turn } from '@cosyee/shared';
+import { resolveSubagentAccountText } from './SubagentStatsDock';
 import {
   describeToolInput,
   effortText,
@@ -84,6 +85,17 @@ describe('子代理的模型 / 思考等级', () => {
     };
     expect(runParams(run({ delegate: true, subagentType: 'Explore' }), codexCfg)).toEqual({ model: 'gpt-5.3-codex', effort: 'minimal' });
     expect(runParams(run({ delegate: true, subagentType: 'Explore', model: 'gpt-5.3-codex' }), codexCfg)).toEqual({ model: 'gpt-5.3-codex' });
+    // 委派有服务端上报的实际路线：只按它显示，设置改成别的也不变
+    const route = { backend: 'codebuddy' as const, accountId: 'cb-1', model: 'deepseek-v4.1-flash', effort: 'high' };
+    expect(runParams(run({ delegate: true, route }), codexCfg)).toEqual({ model: 'deepseek-v4.1-flash', effort: 'high' });
+    expect(runParams(run({ delegate: true, route: { backend: 'agy', accountId: 'a' } }), agyCfg)).toEqual({});
+    expect(runParams(run({ delegate: true, route, model: 'actual' }), codexCfg)).toEqual({ model: 'actual', effort: 'high' });
+    const accounts = [
+      { backend: 'codebuddy', id: 'cb-1', label: '旧账号' },
+      { backend: 'codex', id: 'default', label: '新账号' },
+    ] as unknown as SubagentAccountOption[];
+    expect(resolveSubagentAccountText({ run: run({ delegate: true, route }), subagents: codexCfg, subagentAccounts: accounts })).toBe('旧账号 (CodeBuddy)');
+    expect(resolveSubagentAccountText({ run: run({ delegate: true }), subagents: codexCfg, subagentAccounts: accounts })).toBe('新账号 (Codex)');
     expect(effortText('medium')).toBe('思考 中等');
     expect(effortText('none')).toBe('思考 关闭');
     expect(effortText('minimal')).toBe('思考 极低');

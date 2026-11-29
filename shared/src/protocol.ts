@@ -1649,6 +1649,34 @@ export interface DelegateNotification {
   error?: string;
 }
 
+/**
+ * 一次委派实际用的后端 / 账号 / 模型 / 强度。服务端在委派开始、换账号、确定实际模型时各发一次
+ * system 事件（subtype = DELEGATE_ROUTE_SUBTYPE，tool_use_id = delegate 调用 id），并写进过程记录。
+ * 界面以它为准，不再按「子代理」设置推算：设置改了以后，已经派出的委派仍显示当时的配置。
+ */
+export interface DelegateRunRoute {
+  backend: DelegateBackendId;
+  accountId: string;
+  model?: string;
+  effort?: string;
+}
+
+export const DELEGATE_ROUTE_SUBTYPE = 'cosyee_delegate_route';
+
+/** 从 system 事件 / 过程记录条目里取出委派路线；不是这种事件或字段不全返回 null */
+export function delegateRouteOf(e: unknown): DelegateRunRoute | null {
+  if (!e || typeof e !== 'object') return null;
+  const o = e as Record<string, unknown>;
+  if (o.type !== 'system' || o.subtype !== DELEGATE_ROUTE_SUBTYPE) return null;
+  if (!isDelegateBackendId(o.backend) || typeof o.account_id !== 'string' || !o.account_id) return null;
+  return {
+    backend: o.backend,
+    accountId: o.account_id,
+    ...(typeof o.model === 'string' && o.model ? { model: o.model } : {}),
+    ...(typeof o.effort === 'string' && o.effort ? { effort: o.effort } : {}),
+  };
+}
+
 /** 后台启动的 delegate 工具结果以这一行开头（前端据此让子代理保持运行中，不把它当回答） */
 export const DELEGATE_BG_MARKER = 'Delegate launched in background.';
 

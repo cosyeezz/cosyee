@@ -2,7 +2,7 @@
 // 纯函数、不可变更新、无 React/DOM 依赖；不认识的事件一律忽略，不抛错。规则见 SPEC.md §4。
 // 实现拆在 reducer/ 下：core（草稿与簿记）、live（实时事件）、history（历史条目）、util（摘要等小工具）。
 
-import type { RunStatus, Turn } from '@cosyee/shared';
+import { delegateRouteOf, type DelegateRunRoute, type RunStatus, type Turn } from '@cosyee/shared';
 import { batch, cloneTurn, finishTurn, isActive, type ConvState } from './reducer/core';
 import { buildFromHistory, buildSubagentHistory, buildSubagentTurn, type SubagentHistory } from './reducer/history';
 import { applyLive } from './reducer/live';
@@ -123,6 +123,13 @@ export function subagentEffortFromHistory(entries: unknown[]): string | undefine
     if (isObj(e) && e.type === 'assistant' && str(e.effort)) return str(e.effort);
   }
   return undefined;
+}
+
+/** 委派过程记录里实际用的后端 / 账号 / 模型（最后一条路线条目）；旧记录没有返回 undefined */
+export function delegateRouteFromHistory(entries: unknown[]): DelegateRunRoute | undefined {
+  let out: DelegateRunRoute | undefined;
+  for (const e of entries) out = delegateRouteOf(e) ?? out;
+  return out;
 }
 
 /** 子代理 jsonl 里实际使用的模型（第一条带 model 的 assistant 消息）；没有返回 undefined */

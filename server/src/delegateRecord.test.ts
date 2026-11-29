@@ -36,6 +36,17 @@ describe('DelegateRecorder', () => {
     expect(await new DelegateRecorder(dir).read(SID, 'toolu_1')).toEqual(await rec.read(SID, 'toolu_1'));
   });
 
+  it('实际路线（后端 / 账号 / 模型）落盘，重启后读得到；前端按最后一条显示', async () => {
+    const rec = new DelegateRecorder(dir);
+    rec.write(SID, [{ type: 'system', subtype: 'cosyee_delegate_route', tool_use_id: 'toolu_r', backend: 'codebuddy', account_id: 'cb-1', model: 'deepseek' }]);
+    rec.write(SID, [{ type: 'system', subtype: 'cosyee_delegate_route', tool_use_id: 'toolu_r', backend: 'codebuddy', account_id: 'cb-2', model: 'deepseek', effort: 'high' }]);
+    await rec.read(SID, 'toolu_r');
+    const got = (await new DelegateRecorder(dir).read(SID, 'toolu_r'))!;
+    expect(got).toHaveLength(2);
+    expect(got[1]).toMatchObject({ type: 'system', subtype: 'cosyee_delegate_route', backend: 'codebuddy', account_id: 'cb-2', effort: 'high' });
+    expect(got[1]).not.toHaveProperty('tool_use_id');
+  });
+
   it('先思考后文字：同一消息内 thinking 块关闭后不丢失后续文字，顺序与元信息完整保留', async () => {
     const rec = new DelegateRecorder(dir);
     const p = new AcpProgress('toolu_t1', 'claude-sonnet-5-5');

@@ -28,9 +28,11 @@ const BACKEND_LABEL: Record<DelegateBackendId, string> = {
   pi: 'Pi',
 };
 
-/** 查找委派子代理对应的配置路线 */
+/** 委派子代理的路线：服务端上报的实际值优先（设置以后改了也不变），旧记录没有时才按当前设置推算 */
 export function resolveDelegateRoute(run: SubagentRun, cfg?: SubagentConfig | null): SubagentRoute | null {
-  if (run.delegate !== true || !cfg) return null;
+  if (run.delegate !== true) return null;
+  if (run.route) return { backend: run.route.backend, accountId: run.route.accountId, model: run.route.model ?? null, effort: null };
+  if (!cfg) return null;
   return (run.subagentType ? cfg.delegate.agents?.[run.subagentType] : undefined) ?? cfg.delegate.default ?? null;
 }
 

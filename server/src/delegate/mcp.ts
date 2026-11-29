@@ -1,6 +1,7 @@
 // Cosyee 自己充当进程内（SDK 类型）MCP 服务器 "cosyee"，提供 delegate 系列工具。
 // claude CLI 经 control_request(mcp_message) 把 JSON-RPC 转给我们，runner 负责收发，这里只管协议层；
 // 工具逻辑与任务状态在 DelegateJobs（jobs.ts，由 Manager 持有，比 runner / CLI 进程活得久）。
+import { DELEGATE_ROUTE_SUBTYPE } from '@cosyee/shared';
 import type { Json } from '../transcript.js';
 import { agentNamesLine, BUILTIN_AGENTS, type DelegateAgent, listAgents } from './agents.js';
 import type { BackendResult, BackendRunOptions } from './backend.js';
@@ -149,6 +150,19 @@ export const NATIVE_SUBAGENT_TOOLS: readonly string[] = [
 /** 告诉前端某次子代理调用实际用的模型 / 强度（调用参数里看不到补上的默认值） */
 export function agentParamsEvent(toolUseId: string, model: string | null | undefined, effort: string | null | undefined): Json {
   return { type: 'system', subtype: 'cosyee_agent_params', tool_use_id: toolUseId, ...(model ? { model } : {}), ...(effort ? { effort } : {}) };
+}
+
+/** 委派实际用的后端 / 账号 / 模型 / 强度（DelegateRunRoute 的事件形状） */
+export function delegateRouteEvent(toolUseId: string, r: { backend: string; accountId: string; model?: string | null; effort?: string | null }): Json {
+  return {
+    type: 'system',
+    subtype: DELEGATE_ROUTE_SUBTYPE,
+    tool_use_id: toolUseId,
+    backend: r.backend,
+    account_id: r.accountId,
+    ...(r.model ? { model: r.model } : {}),
+    ...(r.effort ? { effort: r.effort } : {}),
+  };
 }
 
 export type RunFn = (o: BackendRunOptions) => Promise<BackendResult>;

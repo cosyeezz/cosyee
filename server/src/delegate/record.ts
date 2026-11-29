@@ -6,6 +6,7 @@ import path from 'node:path';
 import {
   type CachePoint,
   COSYEE_USAGE_SUBTYPE,
+  DELEGATE_ROUTE_SUBTYPE,
   type DelegateJobState,
   type DelegateNotification,
   isCosyeeUsageEvent,
@@ -114,6 +115,15 @@ export class DelegateRecorder {
       if (e?.type === 'system' && e.subtype === 'cosyee_agent_params') {
         const r = this.rec(sessionId, e.tool_use_id);
         if (r && typeof e.effort === 'string') r.effort = e.effort;
+        continue;
+      }
+      if (e?.type === 'system' && e.subtype === DELEGATE_ROUTE_SUBTYPE) {
+        // 实际用的后端 / 账号 / 模型：前端回放时取最后一条
+        const r = this.rec(sessionId, e.tool_use_id);
+        if (!r) continue;
+        const entry: Json = { ...e };
+        delete entry.tool_use_id;
+        this.append(r, entry);
         continue;
       }
       const r = this.rec(sessionId, e?.parent_tool_use_id);

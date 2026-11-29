@@ -2,6 +2,7 @@
 // web/src/ui/flow 只负责渲染。规则见 SPEC.md §4。
 import type { CliModelCost } from './pricing.ts';
 import type { BackgroundTaskKind } from './backgroundTask.ts';
+import type { DelegateRunRoute } from './protocol.ts';
 
 export interface BackgroundTaskInfo {
   id: string;
@@ -63,6 +64,8 @@ export interface SubagentRun {
   model?: string;
   /** 思考等级：调用时点名的、服务端按「子代理模型」设置补上的，或子代理记录里的；为空时 UI 显示设置里的值 */
   effort?: string;
+  /** 委派实际用的后端 / 账号 / 模型（服务端上报）；有它就按它显示，旧记录没有时才按设置推算 */
+  route?: DelegateRunRoute;
   status: 'running' | 'done' | 'error';
   /** 后台运行（delegate run_in_background / delegate_send 续跑）：主轮结束不影响它，状态由委派任务快照或完成通知决定 */
   background?: boolean;
