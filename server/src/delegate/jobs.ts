@@ -28,7 +28,6 @@ import {
   resolveAgent,
 } from './agents.js';
 import { type BackendDefaults, BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
-import { READ_ONLY_DISALLOWED_TOOLS } from './claudeBackend.js';
 import { type GitRunner, taskContext } from './context.js';
 import { agentParamsEvent, type RunFn } from './mcp.js';
 import { AcpProgress, delegateToolId } from './progress.js';
@@ -936,8 +935,8 @@ export class DelegateJobs {
       const routed = isNewSession ? (ctx.route?.(job.agent.name) ?? null) : null;
       const baseBackend = routed?.backend ?? ctx.backend;
       const defaults = routed ? routed.defaults : ctx.defaults;
+      // 只读智能体不禁用任何工具（只读只靠提示词）；只传智能体 frontmatter 自己写的 disallowedTools
       const agentDisallowed: string[] = [];
-      if (isReadOnly(job.agent)) agentDisallowed.push(...READ_ONLY_DISALLOWED_TOOLS);
       if (job.agent.disallowedTools?.length) {
         for (const t of job.agent.disallowedTools) {
           if (!agentDisallowed.includes(t)) agentDisallowed.push(t);

@@ -22,7 +22,7 @@
 ### Codex（`codex`）— 已接入（最完整的范例）
 - 协议：Codex app-server v2，启动命令 `codex app-server --listen stdio://`；传输层是 `jsonRpc.ts`。
 - 进程：`CodexPool` 常驻进程池，一个进程同时跑多个线程；看门狗；崩溃后 `thread/resume` 重试一次；取消走 `turn/interrupt`，宽限期过后标记 draining。
-- 沙箱：`thread/start`/`thread/resume` 一律只读，每轮用 `turn/start.sandboxPolicy` 覆盖真实权限；用 `DELEGATE_FEATURE_ARGS` 禁掉多代理和 computer_use。
+- 沙箱：`thread/start`/`thread/resume` 一律只读（只为不让它把 cwd 写进 config.toml 信任列表），每轮用 `turn/start.sandboxPolicy` 覆盖为 `dangerFullAccess`（只读也一样），审批一律放行；用 `DELEGATE_FEATURE_ARGS` 禁掉多代理和 computer_use。
 - 模型：通过 `model/list` RPC 分页拉取。
 - 用量：`thread/tokenUsage/updated` 每次请求一条，`last` 是本次、`total` 是累计；input 已包含 cached，output 已包含 reasoning；窗口取 `modelContextWindow`。
 - 账号：隔离用 `CODEX_HOME`，并加 `-c cli_auth_credentials_store="file"`；支持 OAuth、设备码、API Key 三种登录；额度用 `account/rateLimits/read`，`resetsAt` 是秒级时间戳。
@@ -47,8 +47,7 @@
   - 后台用 `_codebuddy.ai/getUserInfo` 确认登录（不调用模型）。判重用 uid 的 sha256。
 - **权限**：
   - `bypassPermissions` 对高危命令仍会请求权限，要用 `session/set_mode fullAccess` 才完全不问。
-  - 只读用 `plan` 模式，并拒绝所有 `request_permission`。
-  - 拒绝一次权限后，这一轮常以 `cancelled` 结束；模型答完了也照样报 `cancelled`。`AcpPool` 会自动续跑或改判为 `end_turn`，只读 prompt 里也加了 `READ_ONLY_NOTE`（见 pitfalls 12a）。
+  - 一律 `fullAccess`、`request_permission` 全部放行，只读只靠提示词。以前只读用 `plan` + 拒绝权限，并行工具里一个被拒就会让 CLI 吞掉本轮结果、进程从此卡死（见 pitfalls 12a / 12c）。
 - **工具事件**：参数流式补齐，第一帧 `rawInput` 为空；工具名在 `_meta["codebuddy.ai/toolName"]`，输出在 `rawOutput.text`（见 pitfalls 12b）。
 - **禁用工具**：ACP 模式下 `--disallowedTools` 不生效。改为写 `<acct>/.codebuddy/settings.json` 的 `permissions.deny`，禁掉 Agent、Team*、A2A*、Workflow 等。
 - **系统提示词**：`session/new` 的 `systemPrompt` 和 `_meta` 都会被忽略，只能拼在新会话第一条 prompt 前面（`preparePromptText`）。
@@ -75,7 +74,7 @@
   - `account`：DeepSeek 开放平台 OAuth PKCE，和 dsh 自己的 `/login` 同一套接口：`POST platform.deepseek.com/auth-api/v0/dsh/auth_init`（`redirect_uri` 是 Cosyee 起的 `http://127.0.0.1:<port>/oauth/callback`）→ 浏览器授权 → 回调带 code → `auth_exchange` 换令牌，按 dsh 格式写 `.credentials.yaml`；取消 / 超时调 `auth_cancel`。
   - `apiKey`：DeepSeek API Key，可选自定义 Base URL（兼容 Anthropic Messages 的中转）。官方地址先 `GET api.deepseek.com/user/balance` 验证；自定义地址不验证、不查余额。界面默认推荐 API Key（远程连接时 127.0.0.1 回调走不通）。
 - **登录态与余额**：凭据文件里有令牌或 key 即视为已登录；后台用 `users/current` + `get_user_summary`（平台账号）或 `/user/balance`（API Key）确认并读余额，都不调用模型。平台接口请求头 `x-dsh-auth-token`，业务码 40003 或 HTTP 401 = 凭据失效。判重用平台用户 id 或 key（+Base URL）的 sha256，state.json 只存哈希。
-- **权限**：权限模式只能用环境变量 `DSH_PERMISSION_MODE` 设，所以按变体分进程（flavor 的 `variantOf`）：`ro` = `read-only`（写文件被沙箱拒绝），`rw` = `danger-full-access`。
+- **权限**：权限模式只能用环境变量 `DSH_PERMISSION_MODE` 设，一律 `danger-full-access`，不分只读 / 可写进程。
 - **系统提示词**：没有参数，新会话第一条 prompt 前拼 `DELEGATE_ROLE_INSTRUCTIONS` 和智能体正文。
 - **模型和强度**：`session/new` / `session/resume` 返回 `configOptions`；模型值是 JSON 元组字符串，如 `'["deepseek-official","deepseek-v4-flash"]'`（路由组 + 模型），用 `session/set_config_option` 设；强度选项 `reasoning_effort`（none/low/high/max）。可选模型来自 dsh 自己请求 Base URL 源站的 `/models`，加上内置目录过滤。
 - **续聊**：`session/resume`（flavor 的 `loadSessionMethod`）。
@@ -98,7 +97,7 @@
 - 委派参数：
   - 模型：`--provider <p> --model <m>`。**`--provider` 必须和 `--model` 一起给**，单独给 `--provider` 会直接报错退出；路线里的模型不在这个账号的提供方下时，回退到提供方当前模型或列表第一个。
   - 思考强度：`--thinking off|minimal|low|medium|high|xhigh|max`，按模型的 `thinkingLevelMap` 落到它支持的最近一档；模型不支持选强度时不传。
-  - 只读：`--tools read,grep,find,ls`；可写时加 `bash,edit,write`（Windows 再加 `powershell`）。
+  - 工具一律 `--tools read,grep,find,ls,bash,edit,write`（Windows 再加 `powershell`），只读不缩减工具。
   - 系统提示词：写进账号目录里的文件，用 `--append-system-prompt <文件>`，续聊时再传同一个文件。
   - 续聊：`--session-dir <账号>/sessions --session-id <uuid>`，同一个 id 续上。
   - 禁子代理：Pi 没有内置子代理，扩展是唯一来源：`--no-extensions --no-skills --no-prompt-templates --no-themes --no-mcp --no-approve`；保留 AGENTS.md/CLAUDE.md。

@@ -5,9 +5,9 @@
 // - 账号隔离：codebuddyAccountEnv(<账号目录>)；隐藏工具写在 <账号目录>/.codebuddy/settings.json 的 permissions.deny
 //   （ACP 模式下 --disallowedTools 不生效）。
 // - 系统提示词：session/new 的 systemPrompt / _meta 都被忽略，只能拼在新会话第一条 prompt 前面。
-// - 权限：bypassPermissions 对高危命令仍会请求权限，fullAccess 才完全不问；只读用 plan 模式并拒绝所有权限请求。
-//   拒绝一次后这一轮常以 cancelled 结束（模型答完了也照样报 cancelled）：AcpPool 自动续跑或改判 end_turn；
-//   只读 prompt 里还拼了 READ_ONLY_NOTE，告诉模型别调 Bash / 写文件工具（实测加了就不再调）。
+// - 权限：bypassPermissions 对高危命令仍会请求权限，fullAccess 才完全不问。子代理一律不做工具权限拦截：
+//   只读（计划模式 / Explore / Plan）也用 fullAccess、权限请求全部放行，只读只靠智能体提示词约束。
+//   （曾用 plan 模式 + 拒绝权限：并行工具里一个被拒，CLI 会吞掉本轮结果永不返回，进程也从此不再执行 prompt。）
 // - 工具事件：第一帧 tool_call 的 rawInput 为空，参数由 tool_call_update 流式补齐，齐了再发一次同 id 的 tool_call；
 //   工具名在 _meta["codebuddy.ai/toolName"]，输出在 rawOutput.text。AcpProgress 等参数齐了再发 tool_use。
 // - 模型：session/set_model；强度：session/set_config_option configId=thought_level，取值是模型 _meta.effortOptions
@@ -25,7 +25,6 @@ import {
   type AcpFlavor,
   defaultPermissionResult,
 } from './acpPool.js';
-import { BackendError } from './backend.js';
 import { codebuddySpawnSpec, resolveCodeBuddy } from './codebuddy.js';
 import { type CodeBuddyQuota, CodeBuddyUsageAdapter } from './usage/codebuddyUsage.js';
 
@@ -98,34 +97,6 @@ export function withSystemPrompt(systemPrompt: string | undefined, text: string)
   return `<system-instructions>\n${sp}\n</system-instructions>\n\n${text}`;
 }
 
-/**
- * 只读会话给模型的说明。CodeBuddy 在 plan 模式下调 Bash 等会请求权限，我们一律拒绝；
- * 并行调用工具时被拒会让整轮以 cancelled 结束（AcpPool 会自动续跑，但白白多一轮），所以先讲清楚。
- */
-export const READ_ONLY_NOTE =
-  'This session is read-only. Bash, shell commands and tools that create or modify files are unavailable: ' +
-  'any call to them is rejected and interrupts your turn. Use only read-only tools such as Read, Grep and Glob.';
-
-/** 只读会话的 prompt：新会话把说明放进系统提示，续接 / 崩溃重试（系统提示不会再拼）放在 prompt 前面 */
-export function codebuddyPromptText(
-  text: string,
-  { systemPrompt, readOnly, withSystem }: { systemPrompt?: string; readOnly: boolean; withSystem: boolean },
-): string {
-  if (withSystem) {
-    const sp = readOnly ? [systemPrompt?.trim(), READ_ONLY_NOTE].filter(Boolean).join('\n\n') : systemPrompt;
-    return withSystemPrompt(sp, text);
-  }
-  return readOnly ? `<system-reminder>${READ_ONLY_NOTE}</system-reminder>\n\n${text}` : text;
-}
-
-/** 只读会话（计划模式 / 只读智能体）：权限请求一律拒绝 */
-const readOnlySessions = new Set<string>();
-
-export function rejectPermission(params: Json): Json {
-  const opts: Json[] = Array.isArray(params?.options) ? params.options : [];
-  const pick = opts.find((o) => o.kind === 'reject_once') ?? opts.find((o) => o.kind === 'reject_always');
-  return { outcome: pick ? { outcome: 'selected', optionId: pick.optionId } : { outcome: 'cancelled' } };
-}
 
 type QuotaSink = (accountId: string, q: CodeBuddyQuota) => void;
 let quotaSink: QuotaSink | null = null;
@@ -153,15 +124,12 @@ export const codebuddyAcpFlavor: AcpFlavor = {
   },
   spawnCommand: codebuddySpawnSpec,
 
+  // 系统提示只能拼在新会话第一条 prompt 前面（续接 / 崩溃重试时会话里已有）
   preparePromptText: (text, { runOptions, isNewSession, isCrashRetry }) =>
-    codebuddyPromptText(text, {
-      systemPrompt: runOptions.systemPrompt,
-      readOnly: !!(runOptions.readOnly || runOptions.agentReadOnly),
-      withSystem: isNewSession && !isCrashRetry,
-    }),
+    isNewSession && !isCrashRetry ? withSystemPrompt(runOptions.systemPrompt, text) : text,
 
-  handlePermissionRequest: (params, { sessionId }) =>
-    sessionId && readOnlySessions.has(sessionId) ? rejectPermission(params) : defaultPermissionResult(params),
+  // 子代理不做工具权限拦截：全部放行
+  handlePermissionRequest: (params) => defaultPermissionResult(params),
 
   // 取消后立刻在同一会话上 prompt 会直接返回 cancelled（实测需等约 3s），先等它收尾
   cancelSettleMs: 3_000,
@@ -184,18 +152,8 @@ export const codebuddyAcpFlavor: AcpFlavor = {
 
   async configureSession({ session, runOptions: o, isNewSession, getCachedModels, ensureModels }) {
     const sid = session.sessionId;
-    const readOnly = !!(o.readOnly || o.agentReadOnly);
-    if (readOnly) readOnlySessions.add(sid);
-    else readOnlySessions.delete(sid);
-    // 权限模式每轮都设（续接时主会话可能刚进 / 出计划模式）
-    try {
-      await session.request('session/set_mode', { sessionId: sid, modeId: readOnly ? 'plan' : 'fullAccess' });
-    } catch (e) {
-      if (readOnly) {
-        const msg = e instanceof Error ? e.message : String(e);
-        throw new BackendError(`无法进入只读模式: ${msg}`, sid, session.account.id);
-      }
-    }
+    // 每轮都设 fullAccess（续接的旧会话可能还停在以前的 plan 模式）；只读只靠提示词，不切权限模式
+    await session.request('session/set_mode', { sessionId: sid, modeId: 'fullAccess' }).catch(() => {});
 
     const wantModel = isNewSession ? (o.defaults?.model ?? undefined) : undefined;
     const wantEffort = isNewSession ? (o.defaults?.effort ?? o.effort ?? undefined) : undefined;

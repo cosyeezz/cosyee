@@ -180,14 +180,14 @@ describe('思考强度与模型列表', () => {
     expect(fitPiLevel(think, null)).toBeNull();
   });
 
-  it('piRunArgs：只读只给读工具，禁用扩展 / 技能 / MCP，续聊用同一会话 id', () => {
+  it('piRunArgs：工具一律全给（不按只读拦截），禁用扩展 / 技能 / MCP，续聊用同一会话 id', () => {
     const base = { dir: '/a', sessionId: 's', provider: 'prov', model: 'm', level: 'high' as const, promptFile: '/a/p.md', offline: true };
-    const ro = piRunArgs({ ...base, readOnly: true, platform: 'linux' });
-    expect(ro[ro.indexOf('--tools') + 1]).toBe('read,grep,find,ls');
+    const ro = piRunArgs({ ...base, platform: 'linux' });
+    expect(ro[ro.indexOf('--tools') + 1]).toBe('read,grep,find,ls,bash,edit,write');
     for (const f of ['--no-extensions', '--no-skills', '--no-prompt-templates', '--no-mcp', '--offline']) expect(ro).toContain(f);
     expect(ro.slice(ro.indexOf('--session-id'), ro.indexOf('--session-id') + 2)).toEqual(['--session-id', 's']);
     expect(ro).toEqual(expect.arrayContaining(['--provider', 'prov', '--model', 'm', '--thinking', 'high', '--append-system-prompt', '/a/p.md']));
-    const rw = piRunArgs({ ...base, readOnly: false, platform: 'win32', model: null, level: null, promptFile: null, offline: false });
+    const rw = piRunArgs({ ...base, platform: 'win32', model: null, level: null, promptFile: null, offline: false });
     expect(rw[rw.indexOf('--tools') + 1]).toBe('read,grep,find,ls,bash,edit,write,powershell');
     expect(rw).not.toContain('--model');
     expect(rw).not.toContain('--thinking');
@@ -253,10 +253,10 @@ describe('PiBackend 委派', () => {
     expect(a[a.indexOf('--provider') + 1]).toBe('prov');
     expect(a[a.indexOf('--model') + 1]).toMatch(/^m/);
     expect(f.spawned[0]!.args).not.toContain('--provider');
-    expect(piRunArgs({ dir: '/d', sessionId: 's', readOnly: true, provider: 'prov', model: null, level: null, promptFile: null, offline: true })).not.toContain('--provider');
+    expect(piRunArgs({ dir: '/d', sessionId: 's', provider: 'prov', model: null, level: null, promptFile: null, offline: true })).not.toContain('--provider');
   });
 
-  it('续聊：同一会话 id、沿用模型；只读切换生效；提示词文件复用', async () => {
+  it('续聊：同一会话 id、沿用模型；只读也给全部工具；提示词文件复用', async () => {
     const f = fakePi(scriptedTurn());
     const be = new PiBackend({ resolve: () => INFO, accounts: accounts(), spawn: f.spawn, kill: f.kill });
     const first = await be.run(runOpts({ defaults: { model: 'm-think', effort: 'low' } as any }));
@@ -264,7 +264,7 @@ describe('PiBackend 委派', () => {
     expect(second.sessionId).toBe(first.sessionId);
     const args = f.spawned.at(-1)!.args;
     expect(args).toEqual(expect.arrayContaining(['--session-id', first.sessionId, '--model', 'm-think', '--thinking', 'low']));
-    expect(args[args.indexOf('--tools') + 1]).toBe('read,grep,find,ls');
+    expect(args[args.indexOf('--tools') + 1]).toMatch(/^read,grep,find,ls,bash,edit,write/);
     // 续聊不再读模型列表
     expect(f.spawned).toHaveLength(3);
   });

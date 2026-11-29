@@ -28,7 +28,7 @@ Windows 上的 npm 垫片通常是 `<npm 前缀>/<bin>.cmd` → `node_modules/<p
 | 流式输入 | `--input-format stream-json` | 可以在一个进程里多轮对话 |
 | 增量 token | `--include-partial-messages` | 用来实时显示 thinking 和文本 |
 | 跳过权限 | `--dangerously-skip-permissions` / `--permission-mode` | 有些 CLI 对高危命令即使加了也会再问 |
-| 只读 | `--permission-mode plan` / sandbox / `--tools` 白名单 | 对应 `readOnly` |
+| 全放行 | `--permission-mode bypassPermissions` / full-access 沙箱 / 高危命令也不问的模式 | 子代理一律用它；`readOnly` 只进提示词，不映射成只读模式 |
 | 模型 | `--model`（可选值从哪来） | |
 | 思考强度 | `--effort` / 模型后缀 | 映射 `DelegateEffort` |
 | 系统提示词 | `--append-system-prompt` / `--system-prompt` | 用来注入角色说明 |

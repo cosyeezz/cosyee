@@ -70,10 +70,10 @@
 如果 CLI 支持 ACP，后端本体就不用从头写了：新建 `delegate/<id>Acp.ts`，实现一个 `AcpFlavor`（定义在 `delegate/acpPool.ts`），再 `new AcpBackend` / `new AcpPool` 即可。可以参考 `agyAcp.ts`、`codebuddyAcp.ts` 和 `dshAcp.ts`。flavor 提供的钩子：
 
 - 启动：`spawnArgs`、`spawnEnv`、`spawnCommand`（node 脚本入口用 node 直接跑）、`resolveBin`
-- 进程变体：`variantOf`（按运行参数分进程，池子键为 `账号 + 变体`；DSH 的权限模式只能用环境变量设，只读 / 可写各起一个进程）
+- 进程变体：`variantOf`（按运行参数分进程，池子键为 `账号 + 变体`；不要用来分只读 / 可写）
 - 会话：`initializeParams`、`newSessionParams`、`loadSessionParams`、`loadSessionMethod`（续聊方法名，默认 `session/load`，DSH 用 `session/resume`）、`sessionModels`（从 new / resume 的响应里取模型选项缓存，DSH 读 `configOptions`）、`configureSession`（模式、模型、强度）
 - 提示词：`preparePromptText`（系统提示词被忽略时拼在首条 prompt 前）
-- 权限：`handlePermissionRequest`（只读时拒绝）
+- 权限：`handlePermissionRequest`（一律放行，用 `defaultPermissionResult`；子代理不做权限拦截）
 - 重试与认证：`shouldReloadAndRetry`、`cancelSettleMs`、`isAuthStderr`、`isAuthError`、`notLoggedInMessage`
 - 模型与用量：`parseModels`、`createUsageAdapter`。用量适配器（`AcpUsageAdapter`）另有两个可选钩子：`wants(sessionUpdate)` 声明还要吃哪些 update（比如带 messageId 的消息块），`settle()` 在 prompt 返回后异步补精确点（DSH 读会话日志）
 - 文案：`cliMissingMessage`、`cliUnavailableReason`、`noAccountMessage`、`notLoggedInReason`、`accountNotFoundReason`、`accountRemovedReason`

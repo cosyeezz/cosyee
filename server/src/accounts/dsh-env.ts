@@ -13,15 +13,12 @@ const COSYEE_SENSITIVE = /^COSYEE_(?:AGENT_TOKEN|API_URL|HOST|PORT|WEB_PORT|HOME
 /** 宿主环境里会盖过账号自己凭据 / 配置的变量：DSH_*（含 DSH_HOME、DSH_PROFILE…）与 DEEPSEEK_*（API Key、Base URL） */
 const STRIPPED = /^(?:DSH_|DEEPSEEK_)/i;
 
-/** 进程变体：rw = 完全访问（默认），ro = 只读（dsh 的权限模式只能用环境变量设，所以按变体分进程） */
-export type DshVariant = 'rw' | 'ro';
-
 /**
  * 运行 / 探测 dsh 用的环境变量：
  * - cleanEnv（去 CLAUDE_CODE_*）、去 Cosyee 内部变量、去宿主的 DSH_* / DEEPSEEK_*；
- * - DSH_HOME / DSH_AGENTS_HOME 指向账号目录；关遥测；按变体设权限模式。
+ * - DSH_HOME / DSH_AGENTS_HOME 指向账号目录；关遥测；权限模式一律完全访问（子代理不做工具权限拦截，只读只靠提示词）。
  */
-export function dshAccountEnv(dir: string, variant: DshVariant = 'rw', base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+export function dshAccountEnv(dir: string, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env = cleanEnv(base);
   for (const k of Object.keys(env)) {
     if (COSYEE_SENSITIVE.test(k) || STRIPPED.test(k)) delete env[k];
@@ -30,7 +27,7 @@ export function dshAccountEnv(dir: string, variant: DshVariant = 'rw', base: Nod
   env.DSH_HOME = home;
   env.DSH_AGENTS_HOME = path.join(home, 'agents');
   env.DSH_TELEMETRY_DISABLED = '1';
-  env.DSH_PERMISSION_MODE = variant === 'ro' ? 'read-only' : 'danger-full-access';
+  env.DSH_PERMISSION_MODE = 'danger-full-access';
   return env;
 }
 

@@ -22,8 +22,6 @@ import {
   codebuddyAcpFlavor,
   nearestEffort,
   parseCodeBuddyModels,
-  READ_ONLY_NOTE,
-  rejectPermission,
   toDelegateModels,
   withSystemPrompt,
 } from './delegate/codebuddyAcp.js';
@@ -201,15 +199,12 @@ describe('codebuddyAcpFlavor', () => {
     expect(codebuddyAcpFlavor.parseModels!({ availableModels: [] }, 5)).toBeNull();
   });
 
-  it('nearestEffort / withSystemPrompt / rejectPermission', () => {
+  it('nearestEffort / withSystemPrompt', () => {
     expect(nearestEffort(['low', 'medium', 'high'], 'xhigh')).toBe('high');
     expect(nearestEffort(['low', 'high'], 'medium')).toBe('low');
     expect(nearestEffort([], 'high')).toBeNull();
     expect(withSystemPrompt('  ', 'hi')).toBe('hi');
     expect(withSystemPrompt('be brief', 'hi')).toBe('<system-instructions>\nbe brief\n</system-instructions>\n\nhi');
-    expect(rejectPermission({ options: [{ kind: 'allow_once', optionId: 'a' }, { kind: 'reject_once', optionId: 'r' }] }))
-      .toEqual({ outcome: { outcome: 'selected', optionId: 'r' } });
-    expect(rejectPermission({})).toEqual({ outcome: { outcome: 'cancelled' } });
   });
 
   it('系统提示词只拼在新会话首条；取消竞态才 reload 重试；只认登录类 stderr', () => {
@@ -218,20 +213,10 @@ describe('codebuddyAcpFlavor', () => {
     expect(prep('x', { runOptions: ro, isNewSession: true, isCrashRetry: false } as any)).toContain('SP');
     expect(prep('x', { runOptions: ro, isNewSession: false, isCrashRetry: false } as any)).toBe('x');
     expect(prep('x', { runOptions: ro, isNewSession: true, isCrashRetry: true } as any)).toBe('x');
-    // 只读：新会话说明进系统提示；续接 / 崩溃重试放在 prompt 前面
+    // 只读不额外拼说明（只读要求由智能体提示词自己带）
     const rdo = { systemPrompt: 'SP', agentReadOnly: true } as any;
-    const first = prep('x', { runOptions: rdo, isNewSession: true, isCrashRetry: false } as any);
-    expect(first).toBe(`<system-instructions>
-SP
-
-${READ_ONLY_NOTE}
-</system-instructions>
-
-x`);
-    expect(prep('x', { runOptions: rdo, isNewSession: false, isCrashRetry: false } as any)).toBe(`<system-reminder>${READ_ONLY_NOTE}</system-reminder>
-
-x`);
-    expect(prep('x', { runOptions: { readOnly: true } as any, isNewSession: true, isCrashRetry: false } as any)).toContain(READ_ONLY_NOTE);
+    expect(prep('x', { runOptions: rdo, isNewSession: true, isCrashRetry: false } as any)).toBe('<system-instructions>\nSP\n</system-instructions>\n\nx');
+    expect(prep('x', { runOptions: rdo, isNewSession: false, isCrashRetry: false } as any)).toBe('x');
     const retry = codebuddyAcpFlavor.shouldReloadAndRetry!;
     expect(retry({ stopReason: 'cancelled', toolCalls: 0 } as any, { reloaded: false } as any)).toBe(true);
     expect(retry({ stopReason: 'cancelled', toolCalls: 2 } as any, { reloaded: false } as any)).toBe(false);
@@ -241,7 +226,7 @@ x`);
     expect(codebuddyAcpFlavor.isAuthStderr!('some other error')).toBe(false);
   });
 
-  it('configureSession：只读用 plan 模式并拒绝权限；新会话设模型与就近档位', async () => {
+  it('configureSession：只读也用 fullAccess 并放行权限；新会话设模型与就近档位', async () => {
     const calls: [string, any][] = [];
     const session: any = {
       sessionId: 's1',
@@ -261,7 +246,7 @@ x`);
       getCachedModels: () => ({ raw } as any),
       ensureModels: async () => null,
     } as any);
-    expect(calls[0]).toEqual(['session/set_mode', { sessionId: 's1', modeId: 'plan' }]);
+    expect(calls[0]).toEqual(['session/set_mode', { sessionId: 's1', modeId: 'fullAccess' }]);
     expect(calls[1]).toEqual(['session/set_model', { sessionId: 's1', modelId: 'hy4flash' }]);
     expect(calls[2]).toEqual(['session/set_config_option', { sessionId: 's1', configId: 'thought_level', value: 'high' }]);
     expect(onModel).toHaveBeenCalledWith({ model: 'hy4flash', effort: 'high' });
@@ -269,7 +254,7 @@ x`);
       { options: [{ kind: 'allow_once', optionId: 'a' }, { kind: 'reject_once', optionId: 'r' }] },
       { sessionId: 's1' } as any,
     );
-    expect(perm).toEqual({ outcome: { outcome: 'selected', optionId: 'r' } });
+    expect(perm).toEqual({ outcome: { outcome: 'selected', optionId: 'a' } });
 
     // 可写：fullAccess；续接不改模型；账号没有的模型不设
     calls.length = 0;

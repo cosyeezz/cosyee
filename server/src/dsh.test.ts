@@ -30,7 +30,6 @@ import { nodeVersionOk, parseNodeVersion, readDshVersion, resolveDshInfo, resolv
 import {
   dshEffortOf,
   dshModelList,
-  dshPermissionResult,
   dshPromptText,
   isDshAuthError,
   parseDshConfigOptions,
@@ -161,7 +160,7 @@ describe('覆盖层与账号环境', () => {
       COSYEE_TOKEN: 'x',
       CLAUDE_CODE_ENTRYPOINT: 'cli',
     };
-    const rw = dshAccountEnv(dir, 'rw', base);
+    const rw = dshAccountEnv(dir, base);
     expect(rw.DSH_HOME).toBe(path.resolve(dir));
     expect(rw.DSH_AGENTS_HOME).toBe(path.join(path.resolve(dir), 'agents'));
     expect(rw.DSH_TELEMETRY_DISABLED).toBe('1');
@@ -171,7 +170,6 @@ describe('覆盖层与账号环境', () => {
     expect(rw.COSYEE_TOKEN).toBeUndefined();
     expect(rw.CLAUDE_CODE_ENTRYPOINT).toBeUndefined();
     expect(rw.PATH).toBe('/bin');
-    expect(dshAccountEnv(dir, 'ro', base).DSH_PERMISSION_MODE).toBe('read-only');
 
     fs.mkdirSync(dir);
     fs.writeFileSync(path.join(dir, DSH_ACCOUNT_META_FILE), JSON.stringify({ method: 'apiKey', baseUrl: 'https://relay.example.com/' }));
@@ -391,11 +389,7 @@ describe('dsh ACP 适配', () => {
     expect(dshEffortOf('none', ['high'])).toBe('high');
   });
 
-  it('只读进程拒绝权限；可写进程按默认；系统提示词只拼在新会话首条；认证错误识别', () => {
-    const params = { options: [{ optionId: 'a', kind: 'allow_once' }, { optionId: 'r1', kind: 'reject_always' }, { optionId: 'r0', kind: 'reject_once' }] };
-    expect(dshPermissionResult(params, 'ro')).toEqual({ outcome: { outcome: 'selected', optionId: 'r0' } });
-    expect(dshPermissionResult({ options: [{ optionId: 'a', kind: 'allow_once' }] }, 'ro')).toEqual({ outcome: { outcome: 'cancelled' } });
-    expect(dshPermissionResult(params, '')).not.toEqual({ outcome: { outcome: 'selected', optionId: 'r0' } });
+  it('系统提示词只拼在新会话首条；认证错误识别', () => {
 
     const first = dshPromptText('做事', '项目规则', true);
     expect(first).toMatch(/^<delegate-instructions>\n[\s\S]*项目规则\n<\/delegate-instructions>\n\n做事$/);

@@ -12,7 +12,6 @@ import {
 } from './delegate/acpPool.js';
 import { agyAcpFlavor } from './delegate/agyAcp.js';
 import { BackendError } from './delegate/backend.js';
-import { rejectPermission } from './delegate/codebuddyAcp.js';
 
 type Json = Record<string, any>;
 type Reply = { result: Json } | { error: Json } | 'none' | undefined;
@@ -1021,6 +1020,13 @@ describe('多账号分桶、模型缓存、hold、移除与默认模型回退', 
     expect(pool.livePids('agy-1')).toEqual([]);
   });
 });
+
+/** 模拟会拒绝权限的 flavor（内置后端已不拒绝，这里只验证通用的拒绝续跑兜底） */
+function rejectPermission(params: Json): Json {
+  const options: Json[] = Array.isArray(params?.options) ? params.options : [];
+  const pick = options.find((o) => o?.kind === 'reject_once') ?? options.find((o) => o?.kind === 'reject_always');
+  return pick ? { outcome: { outcome: 'selected', optionId: pick.optionId } } : { outcome: { outcome: 'cancelled' } };
+}
 
 describe('只读拒绝权限后 CLI 取消整轮：自动续跑', () => {
   const rejectFlavor = { ...agyAcpFlavor, handlePermissionRequest: (p: Json) => rejectPermission(p) };

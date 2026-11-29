@@ -144,7 +144,6 @@ const WRITE_TOOLS = ['bash', 'edit', 'write'];
 export function piRunArgs(o: {
   dir: string;
   sessionId: string;
-  readOnly: boolean;
   provider: string;
   model: string | null;
   level: PiThinkingLevel | null;
@@ -152,7 +151,8 @@ export function piRunArgs(o: {
   offline: boolean;
   platform?: NodeJS.Platform;
 }): string[] {
-  const tools = o.readOnly ? READ_TOOLS : [...READ_TOOLS, ...WRITE_TOOLS, ...((o.platform ?? process.platform) === 'win32' ? ['powershell'] : [])];
+  // 子代理不做工具权限拦截：只读（计划模式 / Explore / Plan）也给全部工具，只靠提示词约束
+  const tools = [...READ_TOOLS, ...WRITE_TOOLS, ...((o.platform ?? process.platform) === 'win32' ? ['powershell'] : [])];
   return [
     '--mode', 'rpc',
     ...(o.offline ? ['--offline'] : []),
@@ -185,7 +185,6 @@ function writePromptFile(dir: string, sessionId: string, systemPrompt: string | 
 interface SessionChoice {
   model: string | null;
   level: PiThinkingLevel | null;
-  readOnly: boolean;
 }
 
 export interface PiBackendOptions {
@@ -365,7 +364,6 @@ export class PiBackend implements DelegateBackend {
     if (this.accounts.loggedIn(account.id) === false) throw new BackendError(piNotLoggedInMessage(account), resume ? sessionId : undefined, account.id);
     if (o.signal.aborted) throw new BackendError('已取消', resume ? sessionId : undefined, account.id);
 
-    const readOnly = o.readOnly === true || o.agentReadOnly === true;
     let choice = this.sessions.get(sessionId);
     if (!choice) {
       let model: string | null = null;
@@ -382,10 +380,9 @@ export class PiBackend implements DelegateBackend {
         const target = found ?? fallback;
         level = fitPiLevel(target, o.defaults?.effort ?? o.effort ?? null);
       }
-      choice = { model, level, readOnly };
+      choice = { model, level };
+      this.sessions.set(sessionId, choice);
     }
-    choice = { ...choice, readOnly };
-    this.sessions.set(sessionId, choice);
 
     let promptFile: string | null = null;
     try {
@@ -419,7 +416,7 @@ export class PiBackend implements DelegateBackend {
       if (translator.settled) settle?.();
     };
 
-    const args = piRunArgs({ dir: account.dir, sessionId, readOnly, provider: account.provider, model: choice.model, level: choice.level, promptFile, offline: true });
+    const args = piRunArgs({ dir: account.dir, sessionId, provider: account.provider, model: choice.model, level: choice.level, promptFile, offline: true });
     const release = this.accounts.track?.(account.id) ?? (() => {});
     const proc = this.spawnRpc(info, account, o.cwd, args, onEvent);
     let aborting = false;

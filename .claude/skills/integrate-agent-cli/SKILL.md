@@ -21,7 +21,7 @@ argument-hint: "[CLI 名称或 npm 包名]"
 | `codex` | app-server v2 JSON-RPC | 常驻池 `CodexPool` | `CODEX_HOME` + 凭据强制存文件 | **最完整**：账号、登录（OAuth/设备码/API Key）、额度、组件、账本，全部以它为准 |
 | `agy` | ACP | 常驻池 `AcpPool` | `--gemini-dir` + `--app-data-dir` | ACP 协议、只有总量的用量怎么分摊、额度从 language server 取 |
 | `codebuddy` | ACP | 通用 `AcpPool` + `codebuddyAcpFlavor` | 账号目录当假 home（`USERPROFILE`/`HOME`）+ `CODEBUDDY_CONFIG_DIR` | **ACP 类首选模板**：只写一个 flavor；复制本机登录、空目录网页登录、无额度接口时从用量帧观测额度、取消收尾等待 |
-| `dsh` | ACP | 通用 `AcpPool` + `dshAcpFlavor`，按只读 / 可写分变体进程 | `DSH_HOME` 指向账号目录 + `--patch` 插件覆盖层 | 自建 OAuth PKCE 本机回调登录 + API Key（可自定义 Base URL）、余额查询、权限只能用环境变量设时怎么分进程、精确用量从会话日志补（`settle`） |
+| `dsh` | ACP | 通用 `AcpPool` + `dshAcpFlavor` | `DSH_HOME` 指向账号目录 + `--patch` 插件覆盖层 | 自建 OAuth PKCE 本机回调登录 + API Key（可自定义 Base URL）、余额查询、权限只能用环境变量设、精确用量从会话日志补（`settle`） |
 | `claude` | `-p` stream-json | 每次短进程 | 和主会话共用凭据 | stream-json 事件翻译（`ClaudeStreamTranslator`）、`armResultGrace` |
 | `pi` | `pi --mode rpc` JSON 行 | 每次短进程 | `PI_CODING_AGENT_DIR` | 短进程也能完整接入；一个账号一个提供方（OAuth 助手 / API Key / 自定义接口）；无额度接口 |
 
@@ -45,7 +45,7 @@ argument-hint: "[CLI 名称或 npm 包名]"
    - API Key 环境变量；
    - 最后才考虑用 PTY 驱动 TUI 里的 `/login`。
 3. **登录态判定**：只看凭据文件，或者做一次轻量的协议调用（比如 ACP 的 `session/new` 会返回 `Authentication required` 类错误），能否判断出已登录、过期、未登录？要求不调用模型、不产生费用。
-4. **委派运行**：无头协议、跳过权限、只读、模型、思考强度、系统提示词、续聊、取消、禁用它自带的子代理。
+4. **委派运行**：无头协议、跳过权限（子代理一律全放行，只读只靠提示词）、模型、思考强度、系统提示词、续聊、取消、禁用它自带的子代理。
 
 **选协议路线**：
 - 有常驻协议（ACP 或 app-server），并且登录和账号接口也在这个协议里：走常驻路线（以 Codex/agy 为模板）。账号、额度、模型列表、委派共用一套连接，这是首选。
@@ -58,7 +58,7 @@ argument-hint: "[CLI 名称或 npm 包名]"
 后端 id / 显示名 / 图标来源
 协议路线 + 理由
 账号：隔离方式；登录方式（逐个列出，说明各自怎么驱动）；登录态判定；额度来源（没有就写「无额度接口」）
-委派：参数映射表（readOnly / effort / systemPrompt / resume / 禁子代理）
+委派：参数映射表（全放行 / effort / systemPrompt / resume / 禁子代理；readOnly 不映射成权限）
 用量：口径（增量还是累计、是否含 cache 和 reasoning、窗口来源、计费单位）
 组件：安装和升级渠道
 风险和阻塞项
@@ -84,7 +84,7 @@ argument-hint: "[CLI 名称或 npm 包名]"
    - 失败时抛 `BackendError`，带上 `sessionId` 和 `accountId`；
    - 响应 `signal` 取消；
    - 收到 `result` 后有宽限期兜底，或者走协议层的中断；
-   - 映射只读能力；
+   - 用最宽的权限模式，高危命令也不能停下来问（只读只靠提示词，不做工具权限拦截）；
    - 禁掉 CLI 自带的子代理，并注入 `DELEGATE_ROLE_INSTRUCTIONS`；
    - 常驻路线额外实现 `prewarm` 和 `hold`。
 5. **组件和账本**：
@@ -118,7 +118,7 @@ argument-hint: "[CLI 名称或 npm 包名]"
 
 - [ ] 根目录 `npm run typecheck` 和 `npm test` 全部通过；如果改了 `client/src-tauri`，`cargo test` 也要通过。
 - [ ] 单测覆盖 [testing.md](references/testing.md) 里列出的全部矩阵。
-- [ ] `COSYEE_<ID>_LIVE=1` 冒烟测试，在临时账号目录里跑通：登录流程能拿到链接或设备码、取消登录；委派一次、续聊一次、停止一次；只读模式写不进文件。
+- [ ] `COSYEE_<ID>_LIVE=1` 冒烟测试，在临时账号目录里跑通：登录流程能拿到链接或设备码、取消登录；委派一次、续聊一次、停止一次；高危命令不卡在权限询问上。
 - [ ] 在 Cosyee 界面里实际走一遍（用 `cosyee:browser`）：
   - 添加账号，完成登录，账号卡片显示身份和额度；
   - 没有账号时，后端在路线里不可选，也不弹登录提示；

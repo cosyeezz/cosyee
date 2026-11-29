@@ -19,22 +19,6 @@ const isWin = process.platform === 'win32';
 const STDERR_TAIL_BYTES = 4 * 1024;
 const EDIT_TOOLS = new Set(['Edit', 'MultiEdit', 'Write', 'NotebookEdit']);
 
-/**
- * 与本机 Claude CLI 内置 Explore / Plan 的 disallowedTools 定义一致
- * （Agent 也在 NATIVE_SUBAGENT_TOOLS 中，合并时去重）
- */
-export const READ_ONLY_DISALLOWED_TOOLS: readonly string[] = [
-  'Agent',
-  'Artifact',
-  'ArtifactComments',
-  'ArtifactData',
-  'ArtifactCheck',
-  'ExitPlanMode',
-  'Edit',
-  'Write',
-  'NotebookEdit',
-];
-
 function errMsg(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
@@ -260,7 +244,7 @@ export function resolveClaudeDelegateParams(o: Pick<BackendRunOptions, 'sessionI
 
 /** 构造无头 claude 委派子进程的命令行参数（不含可执行文件；prompt 经 stdin 写入） */
 export function buildClaudeDelegateArgs(
-  o: Pick<BackendRunOptions, 'sessionId' | 'systemPrompt' | 'defaults' | 'effort' | 'readOnly' | 'tools' | 'disallowedTools'>,
+  o: Pick<BackendRunOptions, 'sessionId' | 'systemPrompt' | 'defaults' | 'effort' | 'tools' | 'disallowedTools'>,
   claudePath: string,
   settingsFile?: string | null,
 ): string[] {
@@ -276,7 +260,7 @@ export function buildClaudeDelegateArgs(
     '--output-format', 'stream-json',
     '--verbose',
     '--include-partial-messages',
-    // 禁止递归委派与原生子代理 / Agent Teams 工具（以及只读 / 自定义智能体禁用的工具）；子进程也不注册 cosyee MCP
+    // 禁止递归委派与原生子代理 / Agent Teams 工具（以及智能体 frontmatter 禁用的工具）；子进程也不注册 cosyee MCP
     '--disallowedTools', disallowed.join(','),
   ];
   // --tools 只管内置工具：MCP 工具名（mcp__*）不传，带规则的写法（如 Bash(git:*)）取工具名；
@@ -286,11 +270,8 @@ export function buildClaudeDelegateArgs(
     const allowed = [...new Set(rawTools.filter((t) => !t.startsWith('mcp__')).map((t) => t.replace(/\(.*$/, '').trim()).filter(Boolean))];
     args.push('--tools', allowed.join(','));
   }
-  if (o.readOnly) {
-    args.push('--permission-mode', 'plan');
-  } else {
-    args.push('--allow-dangerously-skip-permissions', '--permission-mode', 'bypassPermissions');
-  }
+  // 子代理一律不做工具权限拦截：只读（计划模式 / Explore / Plan）只靠提示词约束
+  args.push('--allow-dangerously-skip-permissions', '--permission-mode', 'bypassPermissions');
   const { model, effort } = resolveClaudeDelegateParams(o);
   if (model) args.push('--model', model);
   if (effort) args.push('--effort', effort);

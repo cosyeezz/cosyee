@@ -120,8 +120,6 @@ interface ThreadState {
   effort?: string;
   /** 本线程累计用量（含续接回放）；下一个 turn 的用量基线 */
   lastTotal: TokenUsageBreakdown | null;
-  /** 只读：审批类服务端请求一律拒绝 */
-  readOnly: boolean;
   /** 正在执行的 turn 的通知接收器 */
   sink?: (method: string, params: unknown) => void;
 }
@@ -183,13 +181,11 @@ function abortPromise(signal: AbortSignal): { p: Promise<'abort'>; off: () => vo
 }
 
 /**
- * 每轮 turn/start 的沙箱：只读（内置 Explore / Plan、主会话计划模式）→ readOnly；
- * 否则完全访问（对齐 Antigravity 的 --dangerously-skip-permissions 与原生子代理）：委派是无人值守的，
+ * 每轮 turn/start 的沙箱：一律完全访问（对齐 Antigravity 的 --dangerously-skip-permissions 与原生子代理）。
+ * 子代理不做工具权限拦截，只读（Explore / Plan、主会话计划模式）只靠提示词约束；委派是无人值守的，
  * approvalPolicy=never 下 workspace-write 写工作区外（npm 缓存、用户目录、上级 worktree）会直接失败。
  */
-export function sandboxFor(readOnly: boolean): SandboxPolicy {
-  return readOnly ? { type: 'readOnly', networkAccess: false } : { type: 'dangerFullAccess' };
-}
+export const TURN_SANDBOX: SandboxPolicy = { type: 'dangerFullAccess' };
 
 /**
  * thread/start、thread/resume 一律以只读打开，真正的权限由每轮 turn/start 的 sandboxPolicy 决定（每轮都传，覆盖线程设置）。
@@ -367,20 +363,17 @@ export class CodexProc {
     t.sink?.(method, params);
   }
 
-  /** 服务端发起的请求：无人值守，只读线程一律拒绝审批，可写线程放行；提问不阻塞；其它方法不支持 */
+  /** 服务端发起的请求：无人值守，审批一律放行（子代理不做工具权限拦截）；提问不阻塞；其它方法不支持 */
   private onServerRequest(method: string, params: any): unknown {
-    const key = typeof params?.threadId === 'string' ? params.threadId : typeof params?.conversationId === 'string' ? params.conversationId : undefined;
-    const t = key ? this.threads.get(key) : undefined;
-    const readOnly = t?.readOnly ?? true;
     switch (method) {
       case SR.commandApproval:
       case SR.fileApproval:
-        return { decision: readOnly ? 'decline' : 'accept' };
+        return { decision: 'accept' };
       case SR.legacyExecApproval:
       case SR.legacyPatchApproval:
-        return { decision: readOnly ? 'denied' : 'approved' };
+        return { decision: 'approved' };
       case SR.permissionsApproval:
-        return readOnly ? { permissions: {}, scope: 'turn' } : { permissions: params?.permissions ?? {}, scope: 'turn' };
+        return { permissions: params?.permissions ?? {}, scope: 'turn' };
       case SR.userInput: {
         const answers: Record<string, { answers: string[] }> = {};
         for (const q of Array.isArray(params?.questions) ? params.questions : []) {
@@ -801,7 +794,6 @@ export class CodexPool {
     if (o.signal.aborted) throw cancelled();
     const account = o.account ?? DEFAULT_ACCOUNT;
     const authMsg = codexNotLoggedInMessage(account);
-    const readOnly = !!(o.readOnly || o.agentReadOnly);
     let lease = await this.acquireSlot(o.execPath, o.cwd, account, o.signal, o.sessionId);
     let tid: string | undefined;
     let stuckCount = 0;
@@ -838,14 +830,14 @@ export class CodexPool {
         if (fixed) choice.effort = fixed;
         else delete choice.effort;
       }
-      tid = await this.openThread(lease.proc, o, readOnly, choice);
+      tid = await this.openThread(lease.proc, o, choice);
       try {
         o.onSession?.(tid, account.id);
       } catch { /* 回调出错不影响执行 */ }
       this.reportModel(lease.proc, tid, o, choice);
       for (;;) {
         if (o.signal.aborted) throw cancelled();
-        const out = await this.turnOnce(lease.proc, tid, o, promptText, readOnly, choice);
+        const out = await this.turnOnce(lease.proc, tid, o, promptText, choice);
         if (out.kind === 'done') {
           lease.proc.lastActivity = this.now();
           return { ...out.result, toolCalls: totalToolCalls + out.result.toolCalls, sessionId: tid, accountId: account.id };
@@ -858,7 +850,7 @@ export class CodexPool {
           if (o.signal.aborted) throw cancelled();
           lease = await this.acquireSlot(o.execPath, o.cwd, account, o.signal, tid);
           if (o.signal.aborted) throw cancelled();
-          await this.resumeThread(lease.proc, tid, o, readOnly, choice);
+          await this.resumeThread(lease.proc, tid, o, choice);
           promptText = CRASH_RETRY_PREFIX + o.prompt;
           continue;
         }
@@ -882,7 +874,7 @@ export class CodexPool {
           lease.release();
           lease = await this.acquireSlot(o.execPath, o.cwd, account, o.signal, tid);
           if (o.signal.aborted) throw cancelled();
-          await this.resumeThread(lease.proc, tid, o, readOnly, choice);
+          await this.resumeThread(lease.proc, tid, o, choice);
         }
       }
     } catch (e) {
@@ -915,21 +907,20 @@ export class CodexPool {
   }
 
   /** 选定 / 创建线程，返回 threadId；返回时该线程已标记 busy */
-  private async openThread(proc: CodexProc, o: CodexRunOptions, readOnly: boolean, choice: Choice): Promise<string> {
+  private async openThread(proc: CodexProc, o: CodexRunOptions, choice: Choice): Promise<string> {
     const id = o.sessionId;
-    if (!id) return this.startThread(proc, o, readOnly, choice);
+    if (!id) return this.startThread(proc, o, choice);
     const s = proc.threads.get(id);
     if (s) {
       if (s.busy) throw new BackendError('该 conversation_id 正在执行中', id, proc.account.id);
       s.busy = true;
-      s.readOnly = readOnly;
       return id;
     }
-    await this.resumeThread(proc, id, o, readOnly, choice);
+    await this.resumeThread(proc, id, o, choice);
     return id;
   }
 
-  private async startThread(proc: CodexProc, o: CodexRunOptions, readOnly: boolean, choice: Choice): Promise<string> {
+  private async startThread(proc: CodexProc, o: CodexRunOptions, choice: Choice): Promise<string> {
     let res: ThreadOpenResult;
     try {
       res = parseThreadOpen(
@@ -949,15 +940,14 @@ export class CodexPool {
       busy: true,
       lastUsed: this.now(),
       lastTotal: { ...ZERO_USAGE },
-      readOnly,
       ...(res.model ? { model: res.model } : choice.model ? { model: choice.model } : {}),
       ...(res.effort ? { effort: res.effort } : {}),
     });
     return res.threadId;
   }
 
-  private async resumeThread(proc: CodexProc, id: string, o: CodexRunOptions, readOnly: boolean, choice: Choice): Promise<void> {
-    const state: ThreadState = { busy: true, lastUsed: this.now(), lastTotal: null, readOnly };
+  private async resumeThread(proc: CodexProc, id: string, o: CodexRunOptions, choice: Choice): Promise<void> {
+    const state: ThreadState = { busy: true, lastUsed: this.now(), lastTotal: null };
     // 先占位（busy），避免同 id 并发时重复 resume；resume 期间的回放通知（tokenUsage）也要能被接收
     proc.setThread(id, state);
     try {
@@ -982,13 +972,12 @@ export class CodexPool {
   }
 
   /** 发一个 turn 并等结果；卡死时 interrupt 后报告是否返回 */
-  private async turnOnce(proc: CodexProc, tid: string, o: CodexRunOptions, promptText: string, readOnly: boolean, choice: Choice): Promise<TurnOutcome> {
+  private async turnOnce(proc: CodexProc, tid: string, o: CodexRunOptions, promptText: string, choice: Choice): Promise<TurnOutcome> {
     const state = proc.threads.get(tid);
     if (!state) throw new Error('会话已不在进程里');
-    state.readOnly = readOnly;
     const tr = new CodexTurnTranslator({ threadId: tid, cwd: o.cwd, usageBaseline: state.lastTotal });
     const usage = o.onUsage ? new CodexUsageAdapter({ threadId: tid, model: state.model ?? choice.model ?? null }) : null;
-    const sandboxPolicy = sandboxFor(readOnly);
+    const sandboxPolicy = TURN_SANDBOX;
 
     let gotFirst = false;
     let wdTimer: ReturnType<typeof setTimeout> | undefined;

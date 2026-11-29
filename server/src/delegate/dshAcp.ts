@@ -1,7 +1,7 @@
 // DeepSeek Harness（dsh --profile acp）的 ACP flavor 与 DshBackend。
 // 和 agy 的差别：
 // - 可执行文件是 node 脚本（lib/bin.js）：spawnCommand 换成 `node bin.js`；
-// - 权限模式只能用环境变量 DSH_PERMISSION_MODE 设：只读任务按变体 'ro' 单独起进程；
+// - 权限模式只能用环境变量 DSH_PERMISSION_MODE 设：一律 danger-full-access，权限请求全部放行（子代理不做工具权限拦截）；
 // - 恢复会话用 session/resume；模型 / 思考强度在 configOptions 里，用 session/set_config_option 设；
 // - 没有注入系统提示词的参数：新会话的第一条 prompt 前面拼上委派角色说明与智能体正文；
 // - 子代理、会话上传等插件靠 --patch 覆盖层禁用（见 dshPatch.ts）。
@@ -14,7 +14,6 @@ import {
   AcpBackend,
   AcpPool,
   AcpRpcError,
-  defaultPermissionResult,
   type AcpAccountRef,
   type AcpAccountSource,
   type AcpFlavor,
@@ -162,14 +161,6 @@ export function isDshAuthError(err: unknown): boolean {
   return typeof err === 'string' && AUTH_RE.test(err);
 }
 
-/** 只读进程里遇到的权限请求一律拒绝：优先「拒绝一次」，没有拒绝选项就取消 */
-export function dshPermissionResult(params: Json, variant: string): Json {
-  if (variant !== 'ro') return defaultPermissionResult(params);
-  const opts: Json[] = Array.isArray(params?.options) ? params.options : [];
-  const pick = opts.find((o) => o.kind === 'reject_once') ?? opts.find((o) => o.kind === 'reject_always');
-  return { outcome: pick ? { outcome: 'selected', optionId: pick.optionId } : { outcome: 'cancelled' } };
-}
-
 /** 新会话的第一条 prompt：委派角色说明 + 智能体正文 / 项目规则 + 任务 */
 export function dshPromptText(text: string, systemPrompt: string | undefined, isNewSession: boolean): string {
   if (!isNewSession) return text;
@@ -190,17 +181,14 @@ export const dshAcpFlavor: AcpFlavor = {
 
   // bin.js 是 node 脚本：用 node 直接起（不经 npm 垫片 / cmd.exe，killTree 能杀干净）
   spawnCommand: (binPath, args) => ({ command: resolveDshNode(binPath), args: [binPath, ...args], verbatim: false }),
-  variantOf: (o) => (o.readOnly || o.agentReadOnly ? 'ro' : ''),
   spawnArgs: (account) => dshAccountArgs(homeOf(account)),
-  spawnEnv: (account, variant) => dshAccountEnv(homeOf(account), variant === 'ro' ? 'ro' : 'rw'),
+  spawnEnv: (account) => dshAccountEnv(homeOf(account)),
 
   loadSessionMethod: 'session/resume',
   sessionModels: (res) => (Array.isArray(res?.configOptions) ? { configOptions: res.configOptions } : undefined),
 
   preparePromptText: (text, { runOptions, isNewSession, isCrashRetry }) =>
     dshPromptText(text, runOptions.systemPrompt, isNewSession && !isCrashRetry),
-
-  handlePermissionRequest: (params, { variant }) => dshPermissionResult(params, variant),
 
   isAuthError: isDshAuthError,
   isAuthStderr: (tail) => AUTH_RE.test(tail),

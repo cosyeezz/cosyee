@@ -15,7 +15,7 @@ import { ComponentUpdater } from './components/updater.js';
 import { AgyBackend } from './delegate/acp.js';
 import { listAllAgents } from './delegate/agents.js';
 import type { BackendResult, BackendRunOptions, DelegateBackend } from './delegate/backend.js';
-import { buildClaudeDelegateArgs, ClaudeBackend, READ_ONLY_DISALLOWED_TOOLS } from './delegate/claudeBackend.js';
+import { buildClaudeDelegateArgs, ClaudeBackend } from './delegate/claudeBackend.js';
 import { DelegateJobs } from './delegate/jobs.js';
 import { DELEGATE_TOOL_NAME, NATIVE_SUBAGENT_TOOLS } from './delegate/mcp.js';
 import { createHandler, type HttpDeps } from './http.js';
@@ -503,7 +503,7 @@ describe('委派后端优先级、续接、只读限制、自定义 tools 映射
     expect(runs[1]!.defaults).toEqual({ model: 'gemini-3-pro', effort: 'medium' });
   });
 
-  it('只读类型 Explore / Plan 在 Claude 后端追加 READ_ONLY_DISALLOWED_TOOLS，自定义 tools / disallowedTools 正确映射', async () => {
+  it('只读类型 Explore / Plan 在 Claude 后端不额外禁用工具（只靠提示词）、权限照样放行，自定义 tools / disallowedTools 正确映射', async () => {
     const dir = mkTmp();
     const cwd = path.join(dir, 'ws');
     fs.mkdirSync(cwd, { recursive: true });
@@ -537,10 +537,10 @@ describe('委派后端优先级、续接、只读限制、自定义 tools 映射
     const rExp = await jobs.callTool('delegate', { description: 'd', prompt: 'p', agent: 'Explore', run_in_background: false }, { cwd, backend, agents: scope }, 'tu1', new AbortController().signal);
     const expArgs = buildClaudeDelegateArgs(runs[0]!, 'claude');
     const expDisallowed = expArgs[expArgs.indexOf('--disallowedTools') + 1]!.split(',');
-    for (const t of [...NATIVE_SUBAGENT_TOOLS, ...READ_ONLY_DISALLOWED_TOOLS]) expect(expDisallowed).toContain(t);
-    expect(new Set(expDisallowed).size).toBe(expDisallowed.length);
+    expect(expDisallowed).toEqual([...NATIVE_SUBAGENT_TOOLS]);
+    expect(expArgs[expArgs.indexOf('--permission-mode') + 1]).toBe('bypassPermissions');
 
-    // 续接 Explore 依然保留只读 disallowedTools
+    // 续接 Explore 参数不变
     const expCid = /conversation_id: (dlg_[0-9a-f]{24})/.exec(rExp.content[0].text)![1]!;
     await jobs.callTool('delegate_send', { conversation_id: expCid, message: 'more' }, { cwd, backend, agents: scope }, 'tu1b', new AbortController().signal);
     for (let i = 0; i < 50 && runs.length < 2; i++) await new Promise((r) => setTimeout(r, 10));

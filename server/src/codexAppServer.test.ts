@@ -128,7 +128,7 @@ async function until(cond: () => boolean, ms = 2000) {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 describe('CodexPool 基本流程', () => {
-  it('握手顺序 + thread/start 参数（只读沙箱、developerInstructions、模型 / 强度）+ 汇总结果', async () => {
+  it('握手顺序 + thread/start 参数（只读也给完全访问沙箱、developerInstructions、模型 / 强度）+ 汇总结果', async () => {
     const { pool, children } = h();
     const updates: string[] = [];
     const models: any[] = [];
@@ -153,7 +153,7 @@ describe('CodexPool 基本流程', () => {
       threadId: 'th1',
       input: [{ type: 'text', text: '做点事' }],
       approvalPolicy: 'never',
-      sandboxPolicy: { type: 'readOnly', networkAccess: false },
+      sandboxPolicy: { type: 'dangerFullAccess' },
       model: 'gpt-x',
       effort: 'high',
     });
@@ -274,12 +274,12 @@ describe('服务端请求', () => {
     return by;
   }
 
-  it('只读：审批一律拒绝；提问不挂起；未知请求回 -32601', async () => {
+  it('只读也放行审批；提问不挂起；未知请求回 -32601', async () => {
     const by = await approvals(true);
-    expect(by(101).result).toEqual({ decision: 'decline' });
-    expect(by(102).result).toEqual({ decision: 'decline' });
-    expect(by(103).result).toEqual({ permissions: {}, scope: 'turn' });
-    expect(by(104).result).toEqual({ decision: 'denied' });
+    expect(by(101).result).toEqual({ decision: 'accept' });
+    expect(by(102).result).toEqual({ decision: 'accept' });
+    expect(by(103).result).toEqual({ permissions: { network: { enabled: true } }, scope: 'turn' });
+    expect(by(104).result).toEqual({ decision: 'approved' });
     expect(by(105).result.answers.q1.answers).toEqual(['选项A']);
     expect(by(105).result.answers.q2.answers[0]).toContain('无人值守');
     expect(by(106).result).toMatchObject({ action: 'decline' });

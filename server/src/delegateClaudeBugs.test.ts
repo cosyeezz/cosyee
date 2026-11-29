@@ -835,7 +835,9 @@ process.stdin.on('end', () => {
     );
     expect(r5.isError).toBeUndefined();
     expect(savedIds.get(cid)?.agent).toBe('Explore');
-    expect(runs[3]!.disallowedTools).toContain('Edit');
+    // 切到只读 Explore 也不额外禁用工具（只读只靠提示词）
+    expect(runs[3]!.disallowedTools).toBeUndefined();
+    expect(runs[3]!.agentReadOnly).toBe(true);
     expect(runs[3]!.tools).toBeUndefined();
   });
 

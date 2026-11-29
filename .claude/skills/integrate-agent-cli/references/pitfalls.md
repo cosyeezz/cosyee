@@ -55,6 +55,8 @@
 
 ## 沙箱、权限与递归
 
+> **硬规则：子代理一律不做工具权限拦截。** 所有后端都用最宽的权限模式 / 沙箱，`request_permission` 和审批一律放行；`readOnly` / `agentReadOnly`（计划模式、Explore、Plan）只靠提示词约束，不映射成 CLI 的只读模式、plan 模式、工具白名单或拒绝权限。只有防套娃的禁用（`NATIVE_SUBAGENT_TOOLS`、CodeBuddy 的隐藏工具）和用户 frontmatter 里自己写的 `tools` / `disallowedTools` 例外。
+
 10. **打开线程时给可写沙箱，污染了用户配置**
     - 现象：Codex 把 cwd 写进 `~/.codex/config.toml` 的信任列表。
     - 修法：会话创建和恢复时一律用只读，真实权限放在每一轮的 `sandboxPolicy` 里覆盖。
@@ -65,14 +67,13 @@
 12. **跳过权限并不等于全放行**
     - 有的 CLI 加了 `-y` 后，对 HIGH 或 CRITICAL 级别的操作仍然会询问（CodeBuddy 就是这样）。无头模式下这种询问会直接卡死。
     - 探测时要专门测一条高危命令，确认它是被拒绝、会卡住，还是有专门的放行参数。
-    - CodeBuddy ACP 的 `bypassPermissions` 模式同样会对高危命令发 `request_permission`，要换成 `fullAccess` 才完全不问。只读用 `plan` 模式，并在 `handlePermissionRequest` 里一律拒绝。
-12a. **只读会话拒绝一次权限，整轮被 CLI 取消**
+    - CodeBuddy ACP 的 `bypassPermissions` 模式同样会对高危命令发 `request_permission`，要换成 `fullAccess` 才完全不问。只读也用 `fullAccess`，权限请求全部放行。
+12a. **拒绝一次权限，整轮被 CLI 取消**（这是以前「只读拒绝权限」踩的坑，也是现在不做权限拦截的原因之一；`AcpPool` 的兜底仍保留，防 CLI 自己拒绝）
     - 现象：CodeBuddy 只读会话里模型调 Bash（常和 Grep 并行），我们拒绝权限后，这一轮以 `stopReason: cancelled` 结束、回答为空，委派报「异常结束（cancelled）」。更隐蔽的是，之后模型哪怕答完了，被拒的这一轮和续跑的那一轮也照样报 `cancelled`。被拒的工具也收不到失败结果，界面一直转圈。
     - 修法（`AcpPool` 通用）：
       - 记下每轮被拒的工具（`isRejectedPermission`），并给它补一个 `status: failed` 的 `tool_call_update`。
       - 没取消却报 `cancelled`、且本次运行有过拒绝时：最后一次工具调用之后有回答文字，就按 `end_turn` 返回；否则用 `rejectedContinuePrompt` 在同一会话续跑，最多 `MAX_REJECTED_CONTINUES` 次。
-      - 预防：只读时在 prompt 里写明「Bash 和写文件的工具不可用，调用会被拒绝并打断本轮」（CodeBuddy 的 `READ_ONLY_NOTE`）。实测加上这句后模型就不再调 Bash 了。
-    - 真机测试要专门让模型在只读下「并行跑 shell 和 Grep」，去掉提示语再测一次续跑。
+    - 现在内置后端都不再拒绝权限，这条兜底只在 CLI 自己拒绝时用到。
 12c. **并行工具里一个被拒，CLI 吞掉本轮结果、进程从此不再执行 prompt**
     - 现象（CodeBuddy 2.187.0）：模型并行调两个 Bash，拒绝第一个后 CLI 日志 `Session aborted during interruption loop, skipping remaining 1 tool approval(s)`、会话转 idle，但 `session/prompt` 的结果被 `RESULT: suppressed by interceptorGate` 吞掉，永不返回；第二个工具既没权限请求也没结束事件。旧看门狗在「有工具进行中」时整个关掉，委派无限挂住。同一进程之后的新 prompt 会被 `parkInQueue` 到旧会话队列，也不执行（下一个委派要等 90s 首包看门狗才换进程，看起来像「启动很慢」）。
     - 修法（`AcpPool` 通用）：本轮拒绝过权限后，看门狗不管有没有进行中的工具都按 `rejectedIdleMs`（默认 45s）计时；触发后发 cancel 短等，返回了就走 12a 的续跑，没返回就排空这个进程、换新进程 `session/load` 原会话再用 `rejectedContinuePrompt` 续跑，次数用完报错。
@@ -89,7 +90,7 @@
 
 30. **权限模式只能用环境变量设**
     - 现象：DSH 的权限模式只认 `DSH_PERMISSION_MODE`，ACP 里没有按会话切换的接口；常驻进程起好以后就改不了。
-    - 修法：flavor 的 `variantOf` 按 readOnly 分出 `ro` / `rw` 两个变体，池子按 `账号 + 变体` 分别起进程。只读要实测「写文件被沙箱拒绝」。
+    - 修法：一律设 `danger-full-access`（子代理不做权限拦截）。flavor 的 `variantOf` 机制还在，留给确实要按运行参数分进程的场景，但不要拿它分只读 / 可写。
 31. **用插件开关禁掉子代理和外发**
     - 现象：DSH 的工具和行为都由插件提供，命令行没有 `--disallowedTools`；`session-log-deepseek` 会把会话内容上传到 DeepSeek，`goal` / `plan-mode` / `user-questions` 会停下来等人回答。
     - 修法：每次 spawn 前写 `--patch` 覆盖层，按插件 id 设 `disabled: true`。注意同一能力往往拆成多个插件（如 `goal`、`tool-goal`、`goal-round-driver`、`command-goal`），要全部禁掉；用 mock 模型服务看请求里的 tools 列表来确认。

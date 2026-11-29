@@ -231,9 +231,10 @@ describe('Claude 委派参数解析', () => {
     expect(a[a.indexOf('--effort') + 1]).toBe('medium');
     expect(a[a.indexOf('--append-system-prompt') + 1]).toBe('sys prompt');
 
-    const ro = buildClaudeDelegateArgs({ readOnly: true }, 'claude');
-    expect(ro[ro.indexOf('--permission-mode') + 1]).toBe('plan');
-    expect(ro).not.toContain('--allow-dangerously-skip-permissions');
+    // 只读不切权限模式：照样 bypassPermissions，只靠提示词约束
+    const ro = buildClaudeDelegateArgs({ readOnly: true } as never, 'claude');
+    expect(ro[ro.indexOf('--permission-mode') + 1]).toBe('bypassPermissions');
+    expect(ro).toContain('--allow-dangerously-skip-permissions');
 
     const resume = buildClaudeDelegateArgs({ sessionId: 'sid-9', systemPrompt: 'ignored' }, 'claude');
     expect(resume[resume.indexOf('--resume') + 1]).toBe('sid-9');
