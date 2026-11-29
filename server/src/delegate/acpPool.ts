@@ -1102,7 +1102,7 @@ export class AcpPool {
             continue;
           }
           const resultErr = this.flavor.resultError?.(out.result, account);
-          if (resultErr) throw new BackendError(resultErr, sid, account.id);
+          if (resultErr) throw new BackendError(resultErr, sid, account.id, { replyIsError: true });
           return { ...out.result, toolCalls: totalToolCalls + out.result.toolCalls, sessionId: sid, accountId: account.id };
         }
         if (out.kind === 'crashed') {

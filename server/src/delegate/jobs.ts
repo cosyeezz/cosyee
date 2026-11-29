@@ -33,6 +33,15 @@ import { agentParamsEvent, delegateRouteEvent, type RunFn } from './mcp.js';
 import { AcpProgress, delegateToolId } from './progress.js';
 import type { DelegateIdRecord, PersistedJob, PersistedJobs } from './record.js';
 
+/** 一次委派选用的后端 / 账号 / 默认值 */
+export interface DelegateRouteChoice {
+  backend: DelegateBackend;
+  accountId: string;
+  defaults: BackendDefaults;
+  /** true = 不传模型，用账号自己的默认模型（回退用；智能体定义里的 model 与主会话模型都不再沿用） */
+  accountDefault?: boolean;
+}
+
 export interface DelegateCtx {
   cwd: string;
   backend: DelegateBackend;
@@ -44,6 +53,11 @@ export interface DelegateCtx {
    * 返回 null 或不传 = 用上面的 backend / defaults
    */
   route?: (agentName: string) => { backend: DelegateBackend; accountId: string; defaults: BackendDefaults } | null;
+  /**
+   * 新委派还没开始（没有模型输出 / 工具调用）就失败时换的路线：类型自己的路线 → 默认路线；默认路线 → 同账号默认模型
+   * （accountDefault = true，不传模型）。返回 null 或不传 = 不回退，直接报错
+   */
+  fallbackRoute?: (agentName: string) => DelegateRouteChoice | null;
   /** 主会话当前的 Claude 账号（Claude 委派新会话沿用） */
   account?: { id: string; dir: string | null };
   agents: AgentScope;
@@ -125,6 +139,8 @@ interface RunStats {
   toolUses: number;
   durationMs: number;
   totalTokens?: number;
+  /** 这次运行配置的路线没能开始、换了默认重跑：给主代理看的说明 */
+  fallback?: string;
 }
 
 function extractTotalTokens(usage: Json | undefined): number | undefined {
@@ -158,6 +174,7 @@ function handbackFooter(conv: string | null, stats?: RunStats, files?: readonly 
   const lines: string[] = [];
   if (conv) lines.push(`conversation_id: ${conv} (use delegate_send to continue this conversation)`);
   if (files && files.length > 0) lines.push(`files_changed: ${formatFilesChanged(files)}`);
+  if (stats?.fallback) lines.push(`fallback: ${stats.fallback}`);
   if (stats) {
     const u: string[] = [];
     if (stats.totalTokens !== undefined) u.push(`total_tokens: ${stats.totalTokens}`);
@@ -177,6 +194,46 @@ function formatHandback(report: string, conv: string | null, stats: RunStats, fi
     : '  (Delegate completed but returned no output.)';
   const foot = handbackFooter(conv, stats, files);
   return foot ? `${HANDBACK_HEADER}\n${body}\n${foot}` : `${HANDBACK_HEADER}\n${body}`;
+}
+
+/**
+ * 新会话传给后端的模型 / 强度：Claude 后端依次看类型路线 > 智能体定义 > 默认路线 > 主会话；其它后端看类型路线 > 默认路线，
+ * 智能体定义的强度另作兜底。accountDefault（回退到账号默认模型）时不传模型，强度照旧
+ */
+function runDefaults(
+  agent: DelegateAgent,
+  backendId: string,
+  defaults: BackendDefaults | null | undefined,
+  accountDefault: boolean,
+): { resolvedDefaults: BackendDefaults | undefined; fallbackEffort: BackendRunOptions['effort'] } {
+  const ov = defaults?.agents?.[agent.name];
+  let model: string | null;
+  let effort: BackendDefaults['effort'];
+  let fallbackEffort: BackendRunOptions['effort'];
+  if (backendId === 'claude') {
+    const fmModel = agent.model === 'inherit' ? (defaults?.parentModel ?? null) : (agent.model ?? null);
+    model = ov?.model ?? fmModel ?? defaults?.model ?? defaults?.parentModel ?? null;
+    effort = ov?.effort ?? agent.effort ?? defaults?.effort ?? defaults?.parentEffort ?? null;
+  } else {
+    model = ov?.model ?? defaults?.model ?? null;
+    effort = ov?.effort ?? defaults?.effort ?? null;
+    if (agent.effort) fallbackEffort = agent.effort;
+  }
+  if (accountDefault) model = null;
+  return { resolvedDefaults: model || effort ? { model, effort } : undefined, fallbackEffort };
+}
+
+/** 路线的简短写法（给主代理看）：后端/账号[/模型] */
+function routeText(r: { backend: string; accountId: string; model: string | null }): string {
+  return `${r.backend}/${r.accountId}${r.model ? `/${r.model}` : ''}`;
+}
+
+/** 委派回退：配置的路线没能开始（失败原因、原来实际用的后端 / 账号 / 模型），换了默认重跑 */
+interface DelegateFallback {
+  reason: string;
+  from: { backend: string; accountId: string; model: string | null };
+  /** default = 改走默认路线；accountDefault = 同账号改用账号默认模型 */
+  to: 'default' | 'accountDefault';
 }
 
 type StopBy = 'user' | 'model' | 'signal' | 'timeout' | 'abort';
@@ -253,6 +310,8 @@ interface Job {
   maxTimer: ReturnType<typeof setTimeout> | null;
   tailTimer: ReturnType<typeof setTimeout> | null;
   lastTailEmit: number;
+  /** 本次运行发生过回退（配置的路线没能开始，换默认重跑）时的说明；每次运行开始时清掉 */
+  fallbackNote?: string;
 }
 
 type WaitResult = Outcome | 'abort';
@@ -727,6 +786,19 @@ export class DelegateJobs {
     void this.o.ids?.saveId(id, rec);
   }
 
+  /** 回退重跑前：丢掉失败那次的后端会话，之后续接用回退后的会话 */
+  private resetBackendSession(job: Job, backendId: string): DelegateIdRecord {
+    const cur = this.idMap.get(job.conversationId);
+    const next: DelegateIdRecord = {
+      backend: backendId,
+      agent: cur?.agent ?? job.agent.name,
+      cwd: cur?.cwd ?? job.ctx?.cwd ?? '',
+      createdAt: cur?.createdAt ?? job.startedAt,
+    };
+    this.saveIdRecord(job.conversationId, next);
+    return next;
+  }
+
   private async resolveIdRecord(id: string): Promise<DelegateIdRecord | null> {
     const cached = this.idMap.get(id);
     if (cached) return cached;
@@ -836,6 +908,7 @@ export class DelegateJobs {
     job.lastStop = '';
     job.toolCalls = 0;
     job.totalTokens = undefined;
+    delete job.fallbackNote;
     job.filesChanged.clear();
     job.inProgressTools.clear();
     job.toolKinds.clear();
@@ -860,6 +933,7 @@ export class DelegateJobs {
       toolUses: job.toolCalls,
       durationMs: Math.max(0, endedAt - job.startedAt),
       ...(job.totalTokens !== undefined ? { totalTokens: job.totalTokens } : {}),
+      ...(job.fallbackNote ? { fallback: job.fallbackNote } : {}),
     };
   }
 
@@ -893,11 +967,11 @@ export class DelegateJobs {
 
   private async loop(job: Job, gen: Gen): Promise<void> {
     let firstInRun = true;
-    while (this.live(job, gen)) {
+    turn: while (this.live(job, gen)) {
       const prompt = this.nextPrompt(job);
       if (prompt === null) break;
       const ctx = job.ctx!;
-      const rec = await this.resolveIdRecord(job.conversationId);
+      let rec = await this.resolveIdRecord(job.conversationId);
       if (!this.live(job, gen)) return;
       const isNewSession = !rec?.sessionId;
       let backendPrompt = prompt;
@@ -931,10 +1005,6 @@ export class DelegateJobs {
       const emit = (evs: Json[]) => {
         if (evs.length) this.o.onEvents?.(evs);
       };
-      // 新会话按代理类型走委派路线（后端 / 账号 / 模型）；续接沿用记录里的后端与账号
-      const routed = isNewSession ? (ctx.route?.(job.agent.name) ?? null) : null;
-      const baseBackend = routed?.backend ?? ctx.backend;
-      const defaults = routed ? routed.defaults : ctx.defaults;
       // 只读智能体不禁用任何工具（只读只靠提示词）；只传智能体 frontmatter 自己写的 disallowedTools
       const agentDisallowed: string[] = [];
       if (job.agent.disallowedTools?.length) {
@@ -942,196 +1012,229 @@ export class DelegateJobs {
           if (!agentDisallowed.includes(t)) agentDisallowed.push(t);
         }
       }
-      let activeBackendId = baseBackend.id;
-      try {
-        let runner = baseBackend;
-        if (!this.o.run && rec?.sessionId && rec.backend && rec.backend !== baseBackend.id) {
-          const orig = ctx.backendFor?.(rec.backend);
-          if (!orig?.available()) {
-            throw new BackendError(`创建该委派会话的后端（${rec.backend}）当前不可用，请新建委派`, rec.sessionId, rec.accountId);
-          }
-          runner = orig;
-        }
-        activeBackendId = runner.id;
-        let resolvedDefaults: BackendDefaults | undefined;
-        let fallbackEffort: BackendRunOptions['effort'];
-        if (isNewSession) {
-          const ov = defaults?.agents?.[job.agent.name];
-          if (activeBackendId === 'claude') {
-            const fmModel = job.agent.model === 'inherit' ? (defaults?.parentModel ?? null) : (job.agent.model ?? null);
-            const model = ov?.model ?? fmModel ?? defaults?.model ?? defaults?.parentModel ?? null;
-            const effort = ov?.effort ?? job.agent.effort ?? defaults?.effort ?? defaults?.parentEffort ?? null;
-            if (model || effort) resolvedDefaults = { model, effort };
-          } else {
-            const model = ov?.model ?? defaults?.model ?? null;
-            const effort = ov?.effort ?? defaults?.effort ?? null;
-            if (model || effort) resolvedDefaults = { model, effort };
-            if (job.agent.effort) fallbackEffort = job.agent.effort;
-          }
-        }
-        let currentAccountId = rec?.accountId ?? routed?.accountId ?? ctx.account?.id ?? 'default';
-        let currentBackendSessionId = rec?.sessionId ?? '';
-        let currentEffort: string | null = resolvedDefaults?.effort ?? fallbackEffort ?? null;
-        // 告诉前端（并写进过程记录）这次委派实际用的后端 / 账号 / 模型：设置以后再改，已派出的委派仍按这里显示
-        let routeModel: string | null = resolvedDefaults?.model ?? null;
-        let routeKey = '';
-        const emitRoute = () => {
-          if (!toolUseId || !this.live(job, gen)) return;
-          const ev = delegateRouteEvent(toolUseId, { backend: activeBackendId, accountId: currentAccountId, model: routeModel, effort: currentEffort });
-          const key = JSON.stringify(ev);
-          if (key === routeKey) return;
-          routeKey = key;
-          emit([ev]);
+      // 新会话按代理类型走委派路线（后端 / 账号 / 模型）；续接沿用记录里的后端与账号。
+      // 新会话还没开始（没有模型输出 / 工具调用）就失败时换默认重跑一次（见 catch）；已经开始了就放弃
+      let routed: DelegateRouteChoice | null = isNewSession ? (ctx.route?.(job.agent.name) ?? null) : null;
+      let fellBack: DelegateFallback | null = null;
+      attempt: for (;;) {
+        job.cur = ctl;
+        const baseBackend = routed?.backend ?? ctx.backend;
+        const defaults = routed ? routed.defaults : ctx.defaults;
+        let activeBackendId = baseBackend.id;
+        /** 这次尝试实际用的账号 / 配置的模型，以及有没有真正开始（catch 里判断能否回退） */
+        const tried = {
+          accountId: rec?.accountId ?? routed?.accountId ?? ctx.account?.id ?? 'default',
+          model: null as string | null,
+          started: false,
+          sawText: false,
         };
-        emitRoute();
-        const resolveAccountKind = (backend: LedgerBackend, accId: string): LedgerAccountKind => {
-          try {
-            return this.o.accountKind?.(backend, accId) ?? 'subscription';
-          } catch {
-            return 'subscription';
+        try {
+          let runner = baseBackend;
+          if (!this.o.run && rec?.sessionId && rec.backend && rec.backend !== baseBackend.id) {
+            const orig = ctx.backendFor?.(rec.backend);
+            if (!orig?.available()) {
+              throw new BackendError(`创建该委派会话的后端（${rec.backend}）当前不可用，请新建委派`, rec.sessionId, rec.accountId);
+            }
+            runner = orig;
           }
-        };
-        const opts: BackendRunOptions = {
-          cwd: ctx.cwd,
-          prompt: backendPrompt,
-          ...(rec?.sessionId ? { sessionId: rec.sessionId, accountId: rec.accountId ?? 'default' } : {}),
-          ...(routed ? { routeAccountId: routed.accountId } : {}),
-          ...(ctx.account ? { account: ctx.account } : {}),
-          ...(ctx.readOnly ? { readOnly: true } : {}),
-          ...(isReadOnly(job.agent) ? { agentReadOnly: true } : {}),
-          ...(job.agent.tools !== undefined ? { tools: job.agent.tools } : {}),
-          ...(agentDisallowed.length ? { disallowedTools: agentDisallowed } : {}),
-          ...(isNewSession ? { systemPrompt: agentSystemPrompt(job.agent) } : {}),
-          ...(resolvedDefaults ? { defaults: resolvedDefaults } : {}),
-          ...(fallbackEffort ? { effort: fallbackEffort } : {}),
-          signal: ctl.signal,
-          onSession: (backendSessionId, accountId) => {
-            currentBackendSessionId = backendSessionId;
-            if (accountId) currentAccountId = accountId;
-            if (job.gen !== gen) return;
-            emitRoute();
-            this.recordBackendSession(job, backendSessionId, accountId, activeBackendId);
-          },
-          onUpdate: (u: Json) => {
-            if (!this.live(job, gen)) return;
-            if (progress) emit(progress.push(u));
-            const su = u?.sessionUpdate;
-            if (su === 'tool_call' || su === 'tool_call_update') {
-              const callId = u.toolCallId != null ? String(u.toolCallId) : '';
-              if (callId && typeof u.kind === 'string') job.toolKinds.set(callId, u.kind);
-              const kind = typeof u.kind === 'string' ? u.kind : (callId ? job.toolKinds.get(callId) : undefined);
-              // 仅收集工具结构化上报的文件变更（kind 为 edit/delete/move 的 locations[].path）；shell 命令改的文件无法覆盖
-              if (kind && FILE_CHANGE_KINDS.has(kind) && Array.isArray(u.locations)) {
-                for (const loc of u.locations) {
-                  const rawPath = typeof loc?.path === 'string' ? loc.path.trim() : '';
-                  if (!rawPath) continue;
-                  job.filesChanged.add(normFilePath(rawPath, ctx.cwd));
+          activeBackendId = runner.id;
+          const { resolvedDefaults, fallbackEffort } = isNewSession
+            ? runDefaults(job.agent, activeBackendId, defaults, routed?.accountDefault === true)
+            : { resolvedDefaults: undefined, fallbackEffort: undefined };
+          tried.model = resolvedDefaults?.model ?? null;
+          let currentAccountId = rec?.accountId ?? routed?.accountId ?? ctx.account?.id ?? 'default';
+          let currentBackendSessionId = rec?.sessionId ?? '';
+          let currentEffort: string | null = resolvedDefaults?.effort ?? fallbackEffort ?? null;
+          // 告诉前端（并写进过程记录）这次委派实际用的后端 / 账号 / 模型：设置以后再改，已派出的委派仍按这里显示
+          let routeModel: string | null = resolvedDefaults?.model ?? null;
+          let routeKey = '';
+          const emitRoute = () => {
+            if (!toolUseId || !this.live(job, gen)) return;
+            const ev = delegateRouteEvent(toolUseId, {
+              backend: activeBackendId,
+              accountId: currentAccountId,
+              model: routeModel,
+              effort: currentEffort,
+              ...(fellBack ? { fallback: fellBack } : {}),
+            });
+            const key = JSON.stringify(ev);
+            if (key === routeKey) return;
+            routeKey = key;
+            emit([ev]);
+          };
+          emitRoute();
+          const resolveAccountKind = (backend: LedgerBackend, accId: string): LedgerAccountKind => {
+            try {
+              return this.o.accountKind?.(backend, accId) ?? 'subscription';
+            } catch {
+              return 'subscription';
+            }
+          };
+          const opts: BackendRunOptions = {
+            cwd: ctx.cwd,
+            prompt: backendPrompt,
+            ...(rec?.sessionId ? { sessionId: rec.sessionId, accountId: rec.accountId ?? 'default' } : {}),
+            ...(routed ? { routeAccountId: routed.accountId } : {}),
+            ...(ctx.account ? { account: ctx.account } : {}),
+            ...(ctx.readOnly ? { readOnly: true } : {}),
+            ...(isReadOnly(job.agent) ? { agentReadOnly: true } : {}),
+            ...(job.agent.tools !== undefined ? { tools: job.agent.tools } : {}),
+            ...(agentDisallowed.length ? { disallowedTools: agentDisallowed } : {}),
+            ...(isNewSession ? { systemPrompt: agentSystemPrompt(job.agent) } : {}),
+            ...(resolvedDefaults ? { defaults: resolvedDefaults } : {}),
+            ...(fallbackEffort ? { effort: fallbackEffort } : {}),
+            signal: ctl.signal,
+            onSession: (backendSessionId, accountId) => {
+              currentBackendSessionId = backendSessionId;
+              if (accountId) currentAccountId = tried.accountId = accountId;
+              if (job.gen !== gen) return;
+              emitRoute();
+              this.recordBackendSession(job, backendSessionId, accountId, activeBackendId);
+            },
+            onUpdate: (u: Json) => {
+              if (!this.live(job, gen)) return;
+              if (progress) emit(progress.push(u));
+              const su = u?.sessionUpdate;
+              // 有思考 / 工具调用 / 回答文字就算已经开始（只有用量事件不算）；回答文字是不是其实就是报错，出错时再看 replyIsError
+              if (su === 'tool_call' || su === 'tool_call_update' || su === 'agent_thought_chunk') tried.started = true;
+              else if (su === 'agent_message_chunk' && typeof u?.content?.text === 'string' && u.content.text.trim()) tried.sawText = true;
+              if (su === 'tool_call' || su === 'tool_call_update') {
+                const callId = u.toolCallId != null ? String(u.toolCallId) : '';
+                if (callId && typeof u.kind === 'string') job.toolKinds.set(callId, u.kind);
+                const kind = typeof u.kind === 'string' ? u.kind : (callId ? job.toolKinds.get(callId) : undefined);
+                // 仅收集工具结构化上报的文件变更（kind 为 edit/delete/move 的 locations[].path）；shell 命令改的文件无法覆盖
+                if (kind && FILE_CHANGE_KINDS.has(kind) && Array.isArray(u.locations)) {
+                  for (const loc of u.locations) {
+                    const rawPath = typeof loc?.path === 'string' ? loc.path.trim() : '';
+                    if (!rawPath) continue;
+                    job.filesChanged.add(normFilePath(rawPath, ctx.cwd));
+                  }
+                }
+                if (callId) {
+                  if (u.status === 'completed' || u.status === 'failed') {
+                    job.inProgressTools.delete(callId);
+                    if (job.pendingSteer && job.inProgressTools.size === 0) this.fireSteer(job);
+                  } else {
+                    job.inProgressTools.add(callId);
+                  }
                 }
               }
-              if (callId) {
-                if (u.status === 'completed' || u.status === 'failed') {
-                  job.inProgressTools.delete(callId);
-                  if (job.pendingSteer && job.inProgressTools.size === 0) this.fireSteer(job);
-                } else {
-                  job.inProgressTools.add(callId);
-                }
+              const t = u?.content?.type === 'text' && typeof u.content.text === 'string' ? u.content.text : '';
+              if (su === 'agent_message_chunk' && t) {
+                job.turnText += t;
+                if (job.turnText.length > TURN_TEXT_MAX) job.turnText = job.turnText.slice(-TURN_TEXT_MAX);
+                job.tail = job.turnText.slice(-TAIL_MAX);
+                this.tailChanged(job);
               }
+            },
+            onModel: (m: { model: string; effort?: string | null }) => {
+              if (m.effort !== undefined) currentEffort = m.effort ?? null;
+              if (m.model) routeModel = m.model;
+              emitRoute();
+              if (!progress || !this.live(job, gen)) return;
+              progress.model = m.model;
+              emit([agentParamsEvent(toolUseId, m.model, m.effort)]);
+            },
+            onUsage: (point: CachePoint, win: number | null, extra?: { reasoning?: number }) => {
+              // 账本采集始终生效（即使无 progress / onEvents）；异常绝不外传
+              if (isLedgerBackend(activeBackendId)) {
+                recordDelegateUsage(point, {
+                  backend: activeBackendId,
+                  account: currentAccountId,
+                  accountKind: resolveAccountKind(activeBackendId, currentAccountId),
+                  session: this.o.sessionId ?? null,
+                  agent: job.agent.name,
+                  toolUseId: toolUseId || null,
+                  backendSessionId: currentBackendSessionId || null,
+                  effort: currentEffort,
+                  reasoning: extra?.reasoning,
+                  at: this.now(),
+                });
+              }
+              // 前端事件逻辑严格保持原有条件（有 progress 且当前代存活）
+              if (!progress || !this.live(job, gen)) return;
+              const mapped: CachePoint = point.tools?.length
+                ? { ...point, tools: point.tools.map((id) => delegateToolId(toolUseId, id)) }
+                : point;
+              emit([cosyeeUsageEvent(toolUseId, mapped, win ?? undefined)]);
+            },
+          };
+          const r: BackendResult = await (this.o.run ? this.o.run(opts) : runner.run(opts));
+          if (r.accountId) currentAccountId = tried.accountId = r.accountId;
+          emitRoute();
+          if (activeBackendId === 'claude' && resolveAccountKind('claude', currentAccountId) === 'kiro') {
+            try {
+              this.o.onKiroTurnEnd?.(currentAccountId);
+            } catch { /* ignore */ }
+          }
+          if (!this.live(job, gen)) return;
+          this.recordBackendSession(job, r.sessionId, r.accountId, activeBackendId);
+          job.toolCalls += r.toolCalls;
+          const tok = extractTotalTokens(r.usage);
+          if (tok !== undefined) job.totalTokens = (job.totalTokens ?? 0) + tok;
+          // 排队的追加会接着跑新的 prompt：前面的回答也要留在最终结果里
+          const reply = r.response || job.turnText;
+          if (reply) job.responses.push(reply);
+          job.lastResponse = job.responses.join('\n\n---\n\n');
+          job.lastStop = r.stopReason;
+          job.tail = reply.slice(-TAIL_MAX);
+          if (r.stopReason !== 'end_turn' && !TRUNCATED.has(r.stopReason)) {
+            this.endGen(job, gen, {
+              state: 'error',
+              response: r.response,
+              stopReason: r.stopReason,
+              error: `委派任务异常结束（${r.stopReason}）${r.response ? `：${r.response}` : ''}`,
+              conv: job.conversationId,
+            });
+            return;
+          }
+        } catch (e) {
+          if (!this.live(job, gen)) return;
+          const msg = errMsg(e);
+          // steer 打断的取消：保留打断前已产出的文字，再进入下一轮
+          if (job.steered.has(ctl) && msg === '已取消') {
+            if (job.turnText.trim()) {
+              job.responses.push(`${job.turnText}\n\n(interrupted by a new message)`);
+              job.lastResponse = job.responses.join('\n\n---\n\n');
             }
-            const t = u?.content?.type === 'text' && typeof u.content.text === 'string' ? u.content.text : '';
-            if (su === 'agent_message_chunk' && t) {
-              job.turnText += t;
-              if (job.turnText.length > TURN_TEXT_MAX) job.turnText = job.turnText.slice(-TURN_TEXT_MAX);
-              job.tail = job.turnText.slice(-TAIL_MAX);
-              this.tailChanged(job);
+            continue turn;
+          }
+          // 新委派的第一条 prompt 还没开始就失败：换默认重跑一次（取消不算失败；回退过的不再回退）
+          const replyIsError = e instanceof BackendError && e.replyIsError;
+          const notStarted = !tried.started && (!tried.sawText || replyIsError);
+          if (!fellBack && isNewSession && job.responses.length === 0 && notStarted && !ctl.signal.aborted && msg !== '已取消') {
+            const failed = { backend: activeBackendId, accountId: (e instanceof BackendError && e.accountId) || tried.accountId, model: tried.model };
+            const fb = ctx.fallbackRoute?.(job.agent.name) ?? null;
+            const fbModel = fb ? (runDefaults(job.agent, fb.backend.id, fb.defaults, fb.accountDefault === true).resolvedDefaults?.model ?? null) : null;
+            if (fb && !(fb.backend.id === failed.backend && fb.accountId === failed.accountId && fbModel === failed.model)) {
+              fellBack = { reason: msg, from: failed, to: fb.accountDefault ? 'accountDefault' : 'default' };
+              const target = routeText({ backend: fb.backend.id, accountId: fb.accountId, model: fbModel });
+              job.fallbackNote = `${routeText(failed)} 没能开始（${msg}），已改用${fb.accountDefault ? '同账号的默认模型' : '默认路线'} ${target} 重新运行`;
+              rec = this.resetBackendSession(job, fb.backend.id);
+              routed = fb;
+              job.turnText = '';
+              job.tail = '';
+              continue attempt;
             }
-          },
-          onModel: (m: { model: string; effort?: string | null }) => {
-            if (m.effort !== undefined) currentEffort = m.effort ?? null;
-            if (m.model) routeModel = m.model;
-            emitRoute();
-            if (!progress || !this.live(job, gen)) return;
-            progress.model = m.model;
-            emit([agentParamsEvent(toolUseId, m.model, m.effort)]);
-          },
-          onUsage: (point: CachePoint, win: number | null, extra?: { reasoning?: number }) => {
-            // 账本采集始终生效（即使无 progress / onEvents）；异常绝不外传
-            if (isLedgerBackend(activeBackendId)) {
-              recordDelegateUsage(point, {
-                backend: activeBackendId,
-                account: currentAccountId,
-                accountKind: resolveAccountKind(activeBackendId, currentAccountId),
-                session: this.o.sessionId ?? null,
-                agent: job.agent.name,
-                toolUseId: toolUseId || null,
-                backendSessionId: currentBackendSessionId || null,
-                effort: currentEffort,
-                reasoning: extra?.reasoning,
-                at: this.now(),
-              });
-            }
-            // 前端事件逻辑严格保持原有条件（有 progress 且当前代存活）
-            if (!progress || !this.live(job, gen)) return;
-            const mapped: CachePoint = point.tools?.length
-              ? { ...point, tools: point.tools.map((id) => delegateToolId(toolUseId, id)) }
-              : point;
-            emit([cosyeeUsageEvent(toolUseId, mapped, win ?? undefined)]);
-          },
-        };
-        const r: BackendResult = await (this.o.run ? this.o.run(opts) : runner.run(opts));
-        if (r.accountId) currentAccountId = r.accountId;
-        emitRoute();
-        if (activeBackendId === 'claude' && resolveAccountKind('claude', currentAccountId) === 'kiro') {
-          try {
-            this.o.onKiroTurnEnd?.(currentAccountId);
-          } catch { /* ignore */ }
-        }
-        if (!this.live(job, gen)) return;
-        this.recordBackendSession(job, r.sessionId, r.accountId, activeBackendId);
-        job.toolCalls += r.toolCalls;
-        const tok = extractTotalTokens(r.usage);
-        if (tok !== undefined) job.totalTokens = (job.totalTokens ?? 0) + tok;
-        // 排队的追加会接着跑新的 prompt：前面的回答也要留在最终结果里
-        const reply = r.response || job.turnText;
-        if (reply) job.responses.push(reply);
-        job.lastResponse = job.responses.join('\n\n---\n\n');
-        job.lastStop = r.stopReason;
-        job.tail = reply.slice(-TAIL_MAX);
-        if (r.stopReason !== 'end_turn' && !TRUNCATED.has(r.stopReason)) {
-          this.endGen(job, gen, {
-            state: 'error',
-            response: r.response,
-            stopReason: r.stopReason,
-            error: `委派任务异常结束（${r.stopReason}）${r.response ? `：${r.response}` : ''}`,
-            conv: job.conversationId,
-          });
+          }
+          if (e instanceof BackendError && e.sessionId) this.recordBackendSession(job, e.sessionId, e.accountId, activeBackendId);
+          const hasSession = !!this.idMap.get(job.conversationId)?.sessionId;
+          const conv = e instanceof BackendError ? (e.sessionId ? job.conversationId : null) : hasSession ? job.conversationId : null;
+          const error = fellBack ? `${msg}（这是回退后的重跑；原来的 ${routeText(fellBack.from)} 也没能开始：${fellBack.reason}）` : msg;
+          this.endGen(job, gen, { state: 'error', response: '', error, conv });
           return;
-        }
-      } catch (e) {
-        if (!this.live(job, gen)) return;
-        const msg = errMsg(e);
-        // steer 打断的取消：保留打断前已产出的文字，再进入下一轮
-        if (job.steered.has(ctl) && msg === '已取消') {
-          if (job.turnText.trim()) {
-            job.responses.push(`${job.turnText}\n\n(interrupted by a new message)`);
-            job.lastResponse = job.responses.join('\n\n---\n\n');
+        } finally {
+          job.cur = null;
+          job.inProgressTools.clear();
+          job.toolKinds.clear();
+          job.pendingSteer = false;
+          if (job.steerTimer) {
+            clearTimeout(job.steerTimer);
+            job.steerTimer = null;
           }
-          continue;
+          if (progress) emit(progress.finish());
         }
-        if (e instanceof BackendError && e.sessionId) this.recordBackendSession(job, e.sessionId, e.accountId, activeBackendId);
-        const hasSession = !!this.idMap.get(job.conversationId)?.sessionId;
-        const conv = e instanceof BackendError ? (e.sessionId ? job.conversationId : null) : hasSession ? job.conversationId : null;
-        this.endGen(job, gen, { state: 'error', response: '', error: msg, conv });
-        return;
-      } finally {
-        job.cur = null;
-        job.inProgressTools.clear();
-        job.toolKinds.clear();
-        job.pendingSteer = false;
-        if (job.steerTimer) {
-          clearTimeout(job.steerTimer);
-          job.steerTimer = null;
-        }
-        if (progress) emit(progress.finish());
+        break;
       }
     }
     this.endGen(job, gen, { state: 'done', response: job.lastResponse, stopReason: job.lastStop, conv: job.conversationId || null });

@@ -84,6 +84,26 @@ export function resolveSubagentAccountText(opts: {
   return label ? `${label} (${backend})` : backend;
 }
 
+/**
+ * 委派回退说明：配置的路线还没开始就失败、换了默认重跑时返回 { short, detail }，否则 null。
+ * short 放标题行，detail 放展开区（含原来的后端 / 账号 / 模型与失败原因）
+ */
+export function resolveSubagentFallback(opts: {
+  run: SubagentRun;
+  subagentAccounts?: readonly SubagentAccountOption[];
+}): { short: string; detail: string } | null {
+  const fb = opts.run.delegate === true ? opts.run.route?.fallback : undefined;
+  if (!fb) return null;
+  const backend = BACKEND_LABEL[fb.from.backend] ?? fb.from.backend;
+  const label = opts.subagentAccounts?.find((a) => a.backend === fb.from.backend && a.id === fb.from.accountId)?.label;
+  const from = [label ? `${backend}「${label}」` : backend, fb.from.model ? prettyModel(fb.from.model) : ''].filter(Boolean).join(' · ');
+  const to = fb.to === 'accountDefault' ? '同账号的默认模型' : '默认路线';
+  return {
+    short: `已改用${to}`,
+    detail: `配置的 ${from} 没能开始：${fb.reason.trim()}。已改用${to}重新运行。`,
+  };
+}
+
 export interface SubagentStatsDockProps {
   run: SubagentRun;
   turns: Turn[];
@@ -149,6 +169,7 @@ export function SubagentStatsDock({
   );
 
   const accountText = resolveSubagentAccountText({ run, subagents, subagentAccounts });
+  const fallback = resolveSubagentFallback({ run, subagentAccounts });
   const startedAt = job?.startedAt ?? (run.turn.startedAt > 0 ? run.turn.startedAt : undefined);
   const endedAt = job?.endedAt ?? run.turn.endedAt;
   const durationMs = startedAt != null ? (running ? Math.max(0, now - startedAt) : endedAt != null ? Math.max(0, endedAt - startedAt) : null) : null;
@@ -179,10 +200,20 @@ export function SubagentStatsDock({
       >
         <Chevron open={open} size={13} />
         <span className="cz-subdock__meta">{summary}</span>
+        {fallback && (
+          <span className="cz-subdock__fallback" title={fallback.detail}>
+            {fallback.short}
+          </span>
+        )}
       </button>
       <div id={bodyId} className={`cz-subdock__wrap${open ? ' is-open' : ''}`} aria-hidden={!open}>
         <div className="cz-subdock__inner">
           <div className="cz-subdock__body">
+            {fallback && (
+              <p className="cz-subdock__notice" role="note">
+                {fallback.detail}
+              </p>
+            )}
             {points.length > 0 ? (
               <UsageBoard
                 track={track}

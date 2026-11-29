@@ -31,7 +31,7 @@ import { DelegateJobs } from '../delegate/jobs.js';
 import { sharedAgyBackend } from '../delegate/acp.js';
 import { findDiskAgent } from '../delegate/agents.js';
 import type { DelegateBackend } from '../delegate/backend.js';
-import { delegateAvailability, resolveRoute, routeAvailability, routeBackendIds, routeDefaults } from '../delegate/routes.js';
+import { delegateAvailability, fallbackRoute, resolveRoute, routeAvailability, routeBackendIds, routeDefaults } from '../delegate/routes.js';
 import { baseClaudeHome } from '../paths.js';
 import { apiFlagEnv, claudeEnv, killTree, killTreeSync, removePrivateSettings, resolveClaude, spawnSpec, writePrivateSettings } from './bin.js';
 import { ControlTracker } from './control.js';
@@ -501,6 +501,12 @@ export class Runner {
             route: (agentName) => {
               const r = resolveRoute(cfg, agentName, this.routeDeps);
               return r ? { backend: r.backend, accountId: r.route.accountId, defaults: routeDefaults(r, agentName, parent) } : null;
+            },
+            fallbackRoute: (agentName) => {
+              const r = fallbackRoute(cfg, agentName, this.routeDeps);
+              return r
+                ? { backend: r.backend, accountId: r.route.accountId, defaults: routeDefaults(r, agentName, parent), accountDefault: r.accountDefault }
+                : null;
             },
             account: { id: this.accountId ?? DEFAULT_ID, dir: this.accountDir ?? null },
             agents: scope(),

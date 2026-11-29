@@ -1659,6 +1659,28 @@ export interface DelegateRunRoute {
   accountId: string;
   model?: string;
   effort?: string;
+  /** 配置的路线还没开始就失败、换了默认重跑（这里的 backend / accountId / model 是重跑用的） */
+  fallback?: DelegateRunFallback;
+}
+
+/** 委派回退：原来的路线、没能开始的原因；to = default 改走默认路线，accountDefault 同账号改用账号默认模型 */
+export interface DelegateRunFallback {
+  reason: string;
+  to: 'default' | 'accountDefault';
+  from: { backend: DelegateBackendId; accountId: string; model?: string };
+}
+
+function delegateFallbackOf(v: unknown): DelegateRunFallback | null {
+  if (!v || typeof v !== 'object') return null;
+  const o = v as Record<string, unknown>;
+  const from = o.from && typeof o.from === 'object' ? (o.from as Record<string, unknown>) : null;
+  if (typeof o.reason !== 'string' || (o.to !== 'default' && o.to !== 'accountDefault') || !from) return null;
+  if (!isDelegateBackendId(from.backend) || typeof from.account_id !== 'string' || !from.account_id) return null;
+  return {
+    reason: o.reason,
+    to: o.to,
+    from: { backend: from.backend, accountId: from.account_id, ...(typeof from.model === 'string' && from.model ? { model: from.model } : {}) },
+  };
 }
 
 export const DELEGATE_ROUTE_SUBTYPE = 'cosyee_delegate_route';
@@ -1669,11 +1691,13 @@ export function delegateRouteOf(e: unknown): DelegateRunRoute | null {
   const o = e as Record<string, unknown>;
   if (o.type !== 'system' || o.subtype !== DELEGATE_ROUTE_SUBTYPE) return null;
   if (!isDelegateBackendId(o.backend) || typeof o.account_id !== 'string' || !o.account_id) return null;
+  const fallback = delegateFallbackOf(o.fallback);
   return {
     backend: o.backend,
     accountId: o.account_id,
     ...(typeof o.model === 'string' && o.model ? { model: o.model } : {}),
     ...(typeof o.effort === 'string' && o.effort ? { effort: o.effort } : {}),
+    ...(fallback ? { fallback } : {}),
   };
 }
 

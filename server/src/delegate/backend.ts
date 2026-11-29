@@ -64,9 +64,15 @@ export interface BackendResult {
 
 /** 带后端会话 id 的错误：上层据此保留会话映射，让模型可以续接重试 */
 export class BackendError extends Error {
-  constructor(message: string, readonly sessionId?: string, readonly accountId?: string) {
+  /**
+   * true = 这一轮流出来的回答文字就是这条错误本身（如 agy 额度提示、Claude 的 API 报错），不算子代理真正开始干活：
+   * 委派任务据此判断还能不能换默认模型重跑（见 DelegateJobs 的回退）
+   */
+  readonly replyIsError: boolean;
+  constructor(message: string, readonly sessionId?: string, readonly accountId?: string, opts?: { replyIsError?: boolean }) {
     super(message);
     this.name = 'BackendError';
+    this.replyIsError = opts?.replyIsError === true;
   }
 }
 

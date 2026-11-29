@@ -73,3 +73,27 @@
   font-size: var(--fs-xs);
   text-align: center;
 }
+
+/* 委派回退：配置的路线没能开始、换了默认重跑 */
+.cz-subdock__fallback {
+  flex: none;
+  padding: 1px var(--sp-2);
+  border: 1px solid color-mix(in srgb, var(--warn) 38%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--warn) 10%, transparent);
+  color: var(--warn);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.cz-subdock__notice {
+  margin: 0 0 var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  border-left: 2px solid var(--warn);
+  border-radius: 0 var(--r-sm) var(--r-sm) 0;
+  background: color-mix(in srgb, var(--warn) 7%, transparent);
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}

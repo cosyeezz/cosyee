@@ -52,6 +52,29 @@ export function resolveRoute(cfg: SubagentConfig, agentName: string, deps: Route
   return { backend, route: def, own: false, ...(fallbackReason ? { fallbackReason } : {}) };
 }
 
+export interface FallbackRoute extends ResolvedRoute {
+  /** true = 同一后端同一账号，改用账号自己的默认模型（不传模型）；false = 改走默认路线 */
+  accountDefault: boolean;
+}
+
+/**
+ * 委派还没开始（没有模型输出 / 工具调用）就失败时换什么重跑：
+ * - 走的是类型自己的路线 → 默认路线（不可用则 null）；
+ * - 本来就走默认路线 → 同后端同账号、模型改为账号默认（route.model = null）。
+ * 和刚失败的是不是同一个由调用方按实际用的后端 / 账号 / 模型比较。
+ */
+export function fallbackRoute(cfg: SubagentConfig, agentName: string, deps: RouteDeps): FallbackRoute | null {
+  const r = resolveRoute(cfg, agentName, deps);
+  if (!r) return null;
+  if (r.own) {
+    const def = cfg.delegate.default;
+    const backend = def ? deps.backendFor(def.backend) : null;
+    if (!def || !backend || !routeAvailability(def, deps).ok) return null;
+    return { backend, route: def, own: false, accountDefault: false };
+  }
+  return { ...r, route: { ...r.route, model: null }, accountDefault: true };
+}
+
 /** 各类型自己的路线不可用、改用默认路线的原因（给界面显示） */
 export function routeFallbacks(cfg: SubagentConfig, deps: RouteDeps): Record<string, string> {
   const out: Record<string, string> = {};

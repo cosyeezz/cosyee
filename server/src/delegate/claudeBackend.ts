@@ -88,6 +88,11 @@ export class ClaudeStreamTranslator {
   private currentMsgId = '';
   private seq = 0;
 
+  /** 到目前为止流出来的全部回答文字（判断「回答就是报错本身」用） */
+  get seenText(): string {
+    return this.allText;
+  }
+
   get toolCalls(): number {
     return this.completedTools.size;
   }
@@ -526,7 +531,11 @@ export class ClaudeBackend implements DelegateBackend {
         const res = translator.result;
         if (res) {
           if (res.isError) {
-            return done(() => reject(new BackendError(res.errorMessage ?? 'Claude 委派执行失败', sid || undefined, account.id)));
+            const errText = res.errorMessage ?? 'Claude 委派执行失败';
+            // 没调过工具、流出来的文字就是这条报错（如模型名不对时 CLI 以 assistant 文本回一句 API Error）：不算真正开始
+            const seen = translator.seenText.trim();
+            const replyIsError = translator.toolCalls === 0 && (!seen || seen === errText.trim());
+            return done(() => reject(new BackendError(errText, sid || undefined, account.id, { replyIsError })));
           }
           return done(() =>
             resolve({
