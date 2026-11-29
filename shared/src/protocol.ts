@@ -189,9 +189,12 @@ export interface CliModelList {
 export type SubagentMode = 'native' | 'delegate';
 export const SUBAGENT_MODES: readonly SubagentMode[] = ['native', 'delegate'];
 
-/** 委派后端：claude = Claude CLI（无头 claude -p）；agy = Antigravity（agy acp）；codex = OpenAI Codex（codex app-server）；codebuddy = 腾讯 CodeBuddy Code（codebuddy --acp）；dsh = DeepSeek Harness（dsh --profile acp） */
-export type DelegateBackendId = 'claude' | 'agy' | 'codex' | 'codebuddy' | 'dsh';
-export const DELEGATE_BACKEND_IDS: readonly DelegateBackendId[] = ['claude', 'agy', 'codex', 'codebuddy', 'dsh'];
+/** 委派后端：claude = Claude CLI（无头 claude -p）；agy = Antigravity（agy acp）；codex = OpenAI Codex（codex app-server）；codebuddy = 腾讯 CodeBuddy Code（codebuddy --acp）；dsh = DeepSeek Harness（dsh --profile acp）；pi = Pi Agent（pi --mode rpc） */
+export type DelegateBackendId = 'claude' | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi';
+export const DELEGATE_BACKEND_IDS: readonly DelegateBackendId[] = ['claude', 'agy', 'codex', 'codebuddy', 'dsh', 'pi'];
+export function isDelegateBackendId(v: unknown): v is DelegateBackendId {
+  return typeof v === 'string' && (DELEGATE_BACKEND_IDS as readonly string[]).includes(v);
+}
 
 /**
  * 委派路线：某个代理类型由哪个后端的哪个账号、用什么模型执行。
@@ -201,6 +204,8 @@ export const DELEGATE_BACKEND_IDS: readonly DelegateBackendId[] = ['claude', 'ag
  * - codex：accountId 是 CodexAccountEntry.id；model 是模型 id，null = 用该账号的默认模型；effort null = 默认（支持 DelegateEffort）。
  * - codebuddy：accountId 是 CodeBuddyAccountEntry.id；model 是模型 id，null = 用该账号的默认模型；effort null = 默认（按模型支持的档位就近取）。
  * - dsh：accountId 是 DshAccountEntry.id；model 是模型名（如 deepseek-v4-pro），null = 用 dsh 的默认模型；effort null = 默认（off / low / high / max 就近取）。
+ * - pi：accountId 是 PiAccountEntry.id（一个账号 = 一个模型提供方的凭据）；model 是该提供方下的模型 id，
+ *   null = Pi 给该提供方选的默认模型；effort null = 默认（none → off，ultra → max）。
  * 生效优先级：类型自己的路线 > 智能体定义里的 model / effort > 默认路线。
  */
 export interface SubagentRoute {
@@ -271,12 +276,14 @@ export interface SubagentAvailability {
 /** 委派路线可选的账号（只列现在能用的：后端已安装、账号已登录） */
 export interface SubagentAccountOption {
   backend: DelegateBackendId;
-  /** AccountEntry.id、AgyAccountEntry.id 或 CodexAccountEntry.id */
+  /** AccountEntry.id、AgyAccountEntry.id、CodexAccountEntry.id 或 PiAccountEntry.id */
   id: string;
   /** 显示名（备注名 > 登录名） */
   label: string;
-  /** 分组：Claude 订阅 / API / Kiro / Antigravity / Codex */
-  group: 'claude' | 'api' | 'kiro' | 'agy' | 'codex' | 'codebuddy' | 'dsh';
+  /** 分组：Claude 订阅 / API / Kiro / Antigravity / Codex / CodeBuddy / Pi */
+  group: 'claude' | 'api' | 'kiro' | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi';
+  /** 是否按订阅计费（目前只有 Pi 给：订阅登录 = true，API Key / 自定义接口 = false） */
+  subscription?: boolean;
 }
 
 export interface SubagentState {
@@ -303,7 +310,7 @@ export interface DelegateModel {
 }
 
 /**
- * GET /api/delegate/models?backend=claude|agy|codex|codebuddy&account=<账号 id>&cwd=（?refresh=1 强制重新拉取）：该委派账号可用的模型。
+ * GET /api/delegate/models?backend=claude|agy|codex|codebuddy|pi&account=<账号 id>&cwd=（?refresh=1 强制重新拉取）：该委派账号可用的模型。
  * 不传 backend = agy；不传 account = 该后端的当前账号。后端未安装 / 账号未登录时返回 503 + 错误信息。
  */
 export interface DelegateModelList {
@@ -498,9 +505,28 @@ export interface DshCliStatus {
   job: { kind: 'install' | 'update'; state: 'running' | 'failed'; error: string | null } | null;
 }
 
-/** 本机组件：Claude CLI、kiro.rs 引擎、Antigravity CLI、Codex CLI、CodeBuddy Code、DeepSeek Harness、内置浏览器（agent-browser）、cosyee 服务端 */
-export type ComponentId = 'claude' | 'kiro' | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'browser' | 'server';
-export const COMPONENT_IDS: readonly ComponentId[] = ['claude', 'kiro', 'agy', 'codex', 'codebuddy', 'dsh', 'browser', 'server'];
+/** Pi Agent CLI（pi）本体的版本与运行情况；字段语义同 AgyCliStatus（每次委派一个短进程，没有常驻池） */
+export interface PiCliStatus {
+  installed: boolean;
+  /** COSYEE_PI 指定的程序：只显示，不安装 / 升级 */
+  custom: boolean;
+  /** 安装方式：npm 全局包 / 其它（官方安装器、源码等）/ 自定义路径；没装为 undefined */
+  installKind?: 'npm' | 'other' | 'custom';
+  version: string | null;
+  /** npm 上的最新稳定版；没查过或查不到 = null */
+  latest: string | null;
+  updateAvailable: boolean;
+  checkedAt: number | null;
+  checkError: string | null;
+  /** 正在执行的委派进程数（Pi 每次委派一个进程，processes 与 busy 相同） */
+  processes: number;
+  busy: number;
+  job: { kind: 'install' | 'update'; state: 'running' | 'failed'; error: string | null } | null;
+}
+
+/** 本机组件：Claude CLI、kiro.rs 引擎、Antigravity CLI、Codex CLI、CodeBuddy Code、DeepSeek Harness、Pi Agent、内置浏览器（agent-browser）、cosyee 服务端 */
+export type ComponentId = 'claude' | 'kiro' | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi' | 'browser' | 'server';
+export const COMPONENT_IDS: readonly ComponentId[] = ['claude', 'kiro', 'agy', 'codex', 'codebuddy', 'dsh', 'pi', 'browser', 'server'];
 
 /** 本机组件的版本与自动更新状态（GET /api/components） */
 export interface ComponentStatus {
@@ -632,6 +658,12 @@ export interface AccountLogin {
   userCode?: string | null;
   /** 登录方式：Codex 为 CodexLoginMethod，DeepSeek Harness 为 DshLoginMethod（其它后端不给） */
   method?: CodexLoginMethod | DshLoginMethod;
+  /** Pi 登录：模型提供方 id（如 'anthropic'、'openai-codex'）；其它后端不给 */
+  provider?: string;
+  /** Pi 登录：登录流程正在等用户回答的问题（选登录方式、粘贴授权码等）；没有为 null */
+  prompt?: AccountLoginPrompt | null;
+  /** Pi 登录：最近一条进度说明（如「正在换取令牌…」）；没有为 null */
+  progress?: string | null;
   loginId: string;
   status: 'starting' | 'waiting' | 'done' | 'failed';
   /** 浏览器没自动打开时手动打开的登录页 */
@@ -689,6 +721,101 @@ export interface AgyAccountList {
   /** 本机装了 agy；没装时 list 为空，不能添加 */
   installed: boolean;
   list: AgyAccountEntry[];
+  /** 当前正在进行的登录，没有为 null */
+  login: AccountLogin | null;
+  /** list() 去重时隐藏的重复条目数（同一个真实账号添加了多次）；没有时省略或为 0 */
+  duplicates?: number;
+}
+
+/**
+ * 登录流程里要用户回答的一个问题（Pi 的 OAuth 登录）。回答：POST /api/pi-accounts/login/:loginId/answer {id, value}
+ * - select：value 为选中项的 id；text / secret：输入的文字（可以为空）；code：浏览器里拿到的授权码或完整回调网址
+ */
+export interface AccountLoginPrompt {
+  id: string;
+  kind: 'select' | 'text' | 'secret' | 'code';
+  message: string;
+  placeholder?: string | null;
+  options?: { id: string; label: string; description?: string | null }[] | null;
+}
+
+/** Pi 登录方式：oauth = 提供方的订阅登录（浏览器 / 设备码）；apiKey = 内置提供方的 API Key；custom = 自定义 OpenAI 兼容接口（地址 + Key） */
+export type PiLoginMethod = 'oauth' | 'apiKey' | 'custom';
+
+/** Pi 支持登录的模型提供方 */
+export interface PiProviderInfo {
+  id: string;
+  name: string;
+  /** 支持订阅登录（OAuth）时的套餐说明，如「Claude Pro / Max」；不支持为 null */
+  oauth: string | null;
+  /** 支持 API Key */
+  apiKey: boolean;
+}
+
+/** Pi 内置的模型提供方（id 与 Pi 1.x 一致），常用的在前；oauth 不为 null 的支持订阅登录 */
+export const PI_PROVIDERS: readonly PiProviderInfo[] = [
+  { id: 'anthropic', name: 'Anthropic', oauth: 'Claude Pro / Max', apiKey: true },
+  { id: 'openai-codex', name: 'OpenAI Codex', oauth: 'ChatGPT Plus / Pro', apiKey: false },
+  { id: 'openai', name: 'OpenAI', oauth: 'ChatGPT 订阅', apiKey: true },
+  { id: 'github-copilot', name: 'GitHub Copilot', oauth: 'GitHub Copilot', apiKey: false },
+  { id: 'google', name: 'Google Gemini', oauth: null, apiKey: true },
+  { id: 'xai', name: 'xAI', oauth: 'SuperGrok / X Premium', apiKey: true },
+  { id: 'openrouter', name: 'OpenRouter', oauth: 'OpenRouter', apiKey: true },
+  { id: 'kimi-coding', name: 'Kimi Code', oauth: 'Kimi 会员', apiKey: true },
+  { id: 'meta', name: 'Meta', oauth: 'Muse 订阅', apiKey: true },
+  { id: 'deepseek', name: 'DeepSeek', oauth: null, apiKey: true },
+  { id: 'moonshotai-cn', name: 'Moonshot AI（国内）', oauth: null, apiKey: true },
+  { id: 'moonshotai', name: 'Moonshot AI', oauth: null, apiKey: true },
+  { id: 'zai-coding-cn', name: 'Z.AI Coding（国内）', oauth: null, apiKey: true },
+  { id: 'zai', name: 'Z.AI', oauth: null, apiKey: true },
+  { id: 'minimax-cn', name: 'MiniMax（国内）', oauth: null, apiKey: true },
+  { id: 'minimax', name: 'MiniMax', oauth: null, apiKey: true },
+  { id: 'qwen-token-plan-cn', name: 'Qwen Token Plan（国内）', oauth: null, apiKey: true },
+  { id: 'mistral', name: 'Mistral', oauth: null, apiKey: true },
+  { id: 'groq', name: 'Groq', oauth: null, apiKey: true },
+  { id: 'cerebras', name: 'Cerebras', oauth: null, apiKey: true },
+  { id: 'fireworks', name: 'Fireworks', oauth: null, apiKey: true },
+  { id: 'together', name: 'Together', oauth: null, apiKey: true },
+  { id: 'nvidia', name: 'NVIDIA', oauth: null, apiKey: true },
+  { id: 'huggingface', name: 'Hugging Face', oauth: null, apiKey: true },
+  { id: 'opencode', name: 'OpenCode Zen', oauth: null, apiKey: true },
+  { id: 'vercel-ai-gateway', name: 'Vercel AI Gateway', oauth: null, apiKey: true },
+];
+
+/** 自定义 OpenAI 兼容接口账号在 Pi 里的 provider id */
+export const PI_CUSTOM_PROVIDER = 'cosyee-custom';
+
+/** Pi 账号列表里的一项；委派任务用。一个账号 = 一个独立的 Pi 配置目录 + 一个提供方的凭据。不含令牌 / Key；邮箱只用来显示。 */
+export interface PiAccountEntry {
+  id: string;
+  /** 用户起的备注名；没填为空，界面显示邮箱或提供方名 */
+  label: string;
+  /** 提供方 id（PI_PROVIDERS 里的，或 PI_CUSTOM_PROVIDER） */
+  provider: string;
+  /** 提供方显示名（自定义接口为地址的主机名） */
+  providerName: string;
+  /** 凭据类型：订阅登录 / API Key / 自定义接口 */
+  authType: PiLoginMethod;
+  /** 套餐说明（订阅登录为 PiProviderInfo.oauth，如「Claude Pro / Max」）；API Key / 自定义接口为 null */
+  plan: string | null;
+  /** 账号目录里有这个提供方的凭据，且最近一次运行没有报认证失败 */
+  loggedIn: boolean;
+  /** 最近一次运行报了认证失败（令牌失效 / Key 无效）的原因，需要重新登录；正常时为 null */
+  authError?: string | null;
+  /** 新的委派任务用这个账号 */
+  active: boolean;
+  /** 正在用该账号执行的委派任务数 */
+  running: number;
+  /** 登录的邮箱（能从令牌里读到才有）；读不到为 null */
+  email?: string | null;
+  /** 恒为 null：Pi 没有额度接口（字段保留，与其它后端的账号卡片一致） */
+  quota?: null;
+}
+
+export interface PiAccountList {
+  /** 本机装了 pi；没装时 list 为空，不能添加 */
+  installed: boolean;
+  list: PiAccountEntry[];
   /** 当前正在进行的登录，没有为 null */
   login: AccountLogin | null;
   /** list() 去重时隐藏的重复条目数（同一个真实账号添加了多次）；没有时省略或为 0 */
@@ -983,7 +1110,7 @@ export interface SubagentCost {
   /** meta 里的 agentType，如 general-purpose / web-fetch；压缩等内部任务可能没有 */
   agentType?: string;
   /** 来源后端：native = 原生 Claude 子代理；其余为委派后端 */
-  source?: 'native' | 'claude' | 'codex' | 'agy' | 'codebuddy' | 'dsh';
+  source?: 'native' | 'claude' | 'codex' | 'agy' | 'codebuddy' | 'dsh' | 'pi';
   /** 有 usage 的请求数 */
   requests: number;
   /** 能定价的请求的花费 */
@@ -1284,6 +1411,19 @@ export interface UsageInfo {
 // POST /api/codebuddy-accounts/remove {id}  → { ok: true }   移除账号并删除它的数据目录；正在登录 / 有执行中任务的不能移除（409）
 // POST /api/codebuddy-accounts/dedupe       → AccountDedupeResult
 // POST /api/codebuddy-accounts/label {id, label} → { ok: true }
+// GET  /api/pi-accounts                     → PiAccountList   在 Cosyee 里登录的 Pi 账号（每个账号一个独立的 PI_CODING_AGENT_DIR）与进行中的登录；
+//                                             登录状态看凭据文件 + 最近一次运行是否报认证失败；没有额度接口；变化时广播 pi.changed
+// POST /api/pi-accounts/switch {id}         → { ok: true }   新的委派任务改用该账号；执行中的任务不受影响
+// POST /api/pi-accounts/login {method, provider?, label?, accountId?, apiKey?, baseUrl?, models?} → AccountLogin
+//                                             添加账号（或重新登录）：oauth 在后台跑 Pi 自带的登录流程，不打开本机浏览器，只给出登录链接 / 设备码，
+//                                             要选择 / 粘贴授权码时由 AccountLogin.prompt 给出问题；apiKey / custom 直接写入凭据
+//                                             （Key 只进账号目录里的文件，不进命令行和日志）；同一时间只允许一个
+// GET  /api/pi-accounts/login/:loginId      → AccountLogin
+// POST /api/pi-accounts/login/:loginId/answer {id, value} → { ok: true }   回答 AccountLogin.prompt；id 不是当前问题时 409
+// POST /api/pi-accounts/login/:loginId/cancel → { ok: true }
+// POST /api/pi-accounts/remove {id}         → { ok: true }   移除账号并删除它的数据目录；有执行中任务的不能移除（409）
+// POST /api/pi-accounts/dedupe              → AccountDedupeResult
+// POST /api/pi-accounts/label {id, label}   → { ok: true }   修改备注名
 // POST /api/pick {mode?: 'mixed'|'files'|'folders'} → { items: PickedItem[]; supportsMixed: boolean }   系统对话框，仅本机连接
 // GET  /api/browse?path=                    → BrowseDir   网页版选择窗口（远程连接）：列出服务端目录
 // POST /api/pick/paths {paths: string[]}    → { items: PickedItem[]; supportsMixed: true }   登记网页里选好的路径
@@ -1594,6 +1734,8 @@ export type ServerMsg =
   | { t: 'codebuddy.changed' }
   /** DeepSeek Harness 账号列表 / 当前账号 / 登录状态 / 余额变了 */
   | { t: 'dsh.changed' }
+  /** Pi 账号列表 / 当前账号 / 登录状态 / 组件变了：前端重取列表，并丢掉缓存的委派模型列表 */
+  | { t: 'pi.changed' }
   /** 子代理配置或可用性变了（任一窗口改了设置、开关了代理类型、后端装上 / 卸载 / 登录状态变化）：前端重新 GET /api/subagents */
   | { t: 'subagents.changed' }
   /** 2FA 条目 / 分组 / 标签 / 同步状态变化：前端重新 GET /api/2fa/data */

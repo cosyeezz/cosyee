@@ -1069,6 +1069,48 @@
 .cz-kiro-method__label { font-size: var(--fs-sm); font-weight: 500; color: var(--text); }
 .cz-kiro-method__miss { font-size: var(--fs-xs); color: var(--text-3); }
 .cz-kiro-method__desc { font-size: var(--fs-xs); line-height: 1.4; color: var(--text-3); }
+/* Pi：模型提供方网格（订阅 / API Key 两种方式下可选的提供方） */
+.cz-pi-provs {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
+  gap: 6px;
+  max-height: 188px;
+  overflow-y: auto;
+  padding: 1px 2px 1px 1px;
+  scrollbar-width: thin;
+}
+.cz-pi-prov {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 1px;
+  min-height: 38px;
+  padding: 6px 9px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+}
+.cz-pi-prov:hover:not(.is-on) { background: var(--bg-hover); }
+.cz-pi-prov.is-on {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+.cz-pi-prov:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.cz-pi-prov__name { font-size: var(--fs-sm); font-weight: 500; line-height: 1.3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cz-pi-prov__plan { font-size: var(--fs-xs); line-height: 1.3; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cz-pi-fixed {
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--bg-hover);
+  font-size: var(--fs-sm);
+  color: var(--text);
+}
+.cz-pi-prompt__msg { white-space: pre-wrap; line-height: 1.45; }
 .cz-kiro-warn {
   display: flex;
   flex-direction: column;

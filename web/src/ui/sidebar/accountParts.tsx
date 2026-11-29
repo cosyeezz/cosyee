@@ -1,6 +1,6 @@
 // 账号弹层（AccountMenu）和管理面板（AccountManager）共用的小工具与小组件。
 import { useState, type CSSProperties } from 'react';
-import type { AccountApiInfo, AccountDedupeResult, AccountEntry, AccountLogin, AgyAccountEntry, CodeBuddyAccountEntry, CodexAccountEntry, DshAccountEntry } from '@cosyee/shared';
+import type { AccountApiInfo, AccountDedupeResult, AccountEntry, AccountLogin, AgyAccountEntry, CodeBuddyAccountEntry, CodexAccountEntry, DshAccountEntry, PiAccountEntry } from '@cosyee/shared';
 import { Icon } from '../icons/Icon';
 import { avatarColor, avatarInitial } from './avatar';
 
@@ -260,4 +260,32 @@ export function DuplicateNote({ count, onClean }: { count: number; onClean: () =
       {note && <span className="cz-acct-dup__result">{note}</span>}
     </div>
   );
+}
+
+/** Pi 账号不能移除的原因（和服务端一致）；能移除返回 null */
+export function piRemoveBlock(a: PiAccountEntry): string | null {
+  if (a.running > 0) return `有 ${a.running} 个委派任务正在执行，结束后才能移除`;
+  return null;
+}
+
+/** Pi 套餐标签：订阅登录显示套餐，API Key / 自定义接口显示凭据类型 */
+export function piPlan(a: Pick<PiAccountEntry, 'plan' | 'authType'>): string | null {
+  if (a.authType === 'apiKey') return 'API Key';
+  if (a.authType === 'custom') return '自定义接口';
+  return a.plan ?? '订阅';
+}
+
+/** Pi 标题：备注名 → 登录邮箱 → 提供方名 */
+export function piTitle(a: PiAccountEntry): string {
+  return a.label || a.email || a.providerName || 'Pi 账号';
+}
+
+/** Pi 副标题：N 个执行中 · 提供方（标题不是提供方时）· 需要登录 */
+export function piSubtitle(a: PiAccountEntry): string {
+  const parts: string[] = [];
+  if (a.running > 0) parts.push(`${a.running} 个执行中`);
+  if (a.providerName && a.providerName !== piTitle(a)) parts.push(a.providerName);
+  if (a.email && a.email !== piTitle(a)) parts.push(a.email);
+  if (!a.loggedIn) parts.push('需要登录');
+  return parts.join(' · ');
 }

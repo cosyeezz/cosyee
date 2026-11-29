@@ -6,14 +6,14 @@ import {
   type CSSProperties, type FocusEvent, type PointerEvent, type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
-import type { AccountEntry, AgyAccountEntry, ApiModelMap, ApiModelTarget, CodeBuddyAccountEntry, CodexAccountEntry, DshAccountEntry } from '@cosyee/shared';
+import type { AccountEntry, AgyAccountEntry, ApiModelMap, ApiModelTarget, CodeBuddyAccountEntry, CodexAccountEntry, DshAccountEntry, PiAccountEntry } from '@cosyee/shared';
 import { BrandIcon, type BrandKind } from '../icons/BrandIcon';
 import { viewportBounds } from '../layout/viewport';
 import { reducedMotion } from '../motion/reduced';
 import { leavingProps, usePresence } from '../motion/usePresence';
 import { loginExpiry, subscriptionEstimate } from '../usage/format';
 import { AccountQuota, AgyQuotaView, CodeBuddyQuotaView, CodexQuotaView, DshQuotaView, codexWindows, KiroQuotaView, type KiroBalanceState, type QuotaState } from './AccountQuota';
-import { agyTitle, claudeKind, codebuddyTitle, codexPlan, codexTitle, dshTitle, entryTitle, PlanChip, planChip } from './accountParts';
+import { agyTitle, claudeKind, codebuddyTitle, codexPlan, codexTitle, dshTitle, entryTitle, piPlan, piTitle, PlanChip, planChip } from './accountParts';
 import { formatFullTime } from './formatTime';
 import {
   COLD_DELAY_MS, computePosition, ensureModalityListeners, isKeyboardFocus, LEAVE_GRACE_MS, WARM_DELAY_MS, WARM_WINDOW_MS,
@@ -413,6 +413,35 @@ export function DshCardBody({ a, now }: { a: DshAccountEntry; now: number }) {
       active={a.active}
       status={a.active ? '新委派使用' : '可切换'}
       quota={<DshQuotaView a={a} now={now} />}
+      facts={facts}
+    />
+  );
+}
+
+const PI_METHOD: Record<PiAccountEntry['authType'], string> = {
+  oauth: '订阅登录',
+  apiKey: 'API Key',
+  custom: '自定义接口',
+};
+
+export function PiCardBody({ a }: { a: PiAccountEntry }) {
+  const title = piTitle(a);
+  const facts: Fact[] = [];
+  if (a.email && a.email !== title) facts.push({ label: '邮箱', value: a.email });
+  facts.push({ label: '提供方', value: a.providerName || a.provider });
+  facts.push({ label: '登录方式', value: PI_METHOD[a.authType] });
+  if (a.authType === 'oauth' && a.plan) facts.push({ label: '套餐', value: a.plan });
+  if (a.authError) facts.push({ label: '状态', value: `需要重新登录：${a.authError}` });
+  facts.push({ label: '委派任务', value: a.running > 0 ? `${a.running} 个执行中` : '没有执行中的' });
+  return (
+    <Body
+      brand="pi"
+      group="Pi"
+      title={title}
+      plan={piPlan(a)}
+      active={a.active}
+      status={a.active ? '新委派使用' : '可切换'}
+      quota={<span className="cz-acctq__hint">{a.authType === 'oauth' ? '无额度接口' : '按量计费（无额度接口）'}</span>}
       facts={facts}
     />
   );

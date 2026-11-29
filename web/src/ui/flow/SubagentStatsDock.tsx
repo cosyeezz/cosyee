@@ -25,6 +25,7 @@ const BACKEND_LABEL: Record<DelegateBackendId, string> = {
   codex: 'Codex',
   codebuddy: 'CodeBuddy',
   dsh: 'DeepSeek',
+  pi: 'Pi',
 };
 
 /** 查找委派子代理对应的配置路线 */
@@ -54,6 +55,10 @@ export function resolveSubagentBilling(opts: {
   if (!route) return sessionBilling;
   if (route.backend === 'agy' || route.backend === 'codex' || route.backend === 'codebuddy') return 'subscription';
   if (route.backend === 'dsh') return 'api';
+  if (route.backend === 'pi') {
+    const opt = subagentAccounts?.find((a) => a.backend === 'pi' && a.id === route.accountId);
+    return opt?.subscription === true ? 'subscription' : 'api';
+  }
   // claude 委派：优先查完整 AccountEntry（可区分官方 API 与第三方地址），否则退回 SubagentAccountOption.group
   const acc = accounts?.find((a) => a.id === route.accountId);
   if (acc) return billingOfAccount(acc);

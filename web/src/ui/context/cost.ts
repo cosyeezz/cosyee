@@ -7,7 +7,7 @@ import {
   type SubagentAccountOption, type SubagentConfig, type SubagentCost, type SubagentRun, type Turn, type UsageBilling,
 } from '@cosyee/shared';
 
-export type CostSource = 'main' | 'native' | 'claude' | 'codex' | 'agy' | 'codebuddy' | 'dsh';
+export type CostSource = 'main' | 'native' | 'claude' | 'codex' | 'agy' | 'codebuddy' | 'dsh' | 'pi';
 export type SubagentCostSource = Exclude<CostSource, 'main'>;
 
 /** 单个子代理运行的花费摘要（用于点击打开浮层） */
@@ -122,7 +122,7 @@ const usageOf = (p: CachePoint, fallbackModel?: string) => ({
 
 const emptyTurn = (turn: number): TurnCost => ({ turn, main: ZERO_COST, sub: ZERO_COST, requests: 0, subRuns: 0 });
 
-const emptyBySource = (): Record<CostSource, number> => ({ main: 0, native: 0, claude: 0, codex: 0, agy: 0, codebuddy: 0, dsh: 0 });
+const emptyBySource = (): Record<CostSource, number> => ({ main: 0, native: 0, claude: 0, codex: 0, agy: 0, codebuddy: 0, dsh: 0, pi: 0 });
 
 /** 推断一个 SubagentRun 的来源后端 */
 function inferRunSource(run: SubagentRun, cfg?: SubagentConfig | null): SubagentCostSource {
@@ -149,6 +149,12 @@ function isSubSourceSubscription(
 ): boolean {
   if (src === 'agy' || src === 'codex' || src === 'codebuddy') return true;
   if (src === 'native') return inp.billing === 'subscription';
+  if (src === 'pi') {
+    // Pi：订阅登录按订阅计，API Key / 自定义接口按量计
+    const r = (agentType ? inp.subagents?.delegate.agents?.[agentType] : undefined) ?? inp.subagents?.delegate.default;
+    const opt = r?.backend === 'pi' ? inp.subagentAccounts?.find((a) => a.backend === 'pi' && a.id === r.accountId) : undefined;
+    return opt?.subscription === true;
+  }
   // claude 委派：查对应路线或默认路线
   const route =
     (agentType ? inp.subagents?.delegate.agents?.[agentType] : undefined) ??
@@ -337,7 +343,7 @@ export function sessionCost(inp: CostInput): SessionCost {
         hasNonSubBilling = true;
       }
     }
-    for (const src of ['native', 'claude', 'codex', 'agy', 'codebuddy', 'dsh'] as const) {
+    for (const src of ['native', 'claude', 'codex', 'agy', 'codebuddy', 'dsh', 'pi'] as const) {
       if (bySource[src] <= 0) continue;
       const flag = subBillBySource[src];
       if (flag?.sub) {
@@ -419,4 +425,5 @@ export const COST_SOURCES: { key: CostSource; label: string; color: string }[] =
   { key: 'agy', label: 'Antigravity', color: 'var(--cz-ctx-agents)' },
   { key: 'codebuddy', label: 'CodeBuddy', color: 'var(--cz-ctx-mcp-tools)' },
   { key: 'dsh', label: 'DeepSeek', color: 'var(--cz-ctx-dsh)' },
+  { key: 'pi', label: 'Pi', color: 'var(--cz-ctx-mcp-instr)' },
 ];

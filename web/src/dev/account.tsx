@@ -1,9 +1,9 @@
 // 账号菜单 + API 账号对话框（模型映射）+ Antigravity 多账号调试页：http://127.0.0.1:5173/?dev=account&w=240
 // 不连后端：替换 api 里账号相关的方法，返回假数据。
-// w = 侧栏宽度；dlg=api|edit|agy|kiro|codex 直接打开对话框；agy/codex=open|none|missing 控制分组状态；remote=1 模拟远程访问。
+// w = 侧栏宽度；dlg=api|edit|agy|kiro|codex|pi 直接打开对话框；agy/codex/pi=open|none|missing 控制分组状态；remote=1 模拟远程访问。
 import { useState } from 'react';
 import {
-  type AccountEntry, type AccountList, type AccountLogin, type AccountMode, type AgyAccountEntry, type AgyAccountList, type CodexAccountEntry, type CodexAccountList, type CodexLoginMethod, type ComponentList, type KiroBalance, type KiroStatus, type UsageInfo,
+  type AccountEntry, type AccountList, type AccountLogin, type AccountMode, type AgyAccountEntry, type AgyAccountList, type CodexAccountEntry, type CodexAccountList, type CodexLoginMethod, type ComponentList, type PiAccountEntry, type PiAccountList, type PiLoginMethod, type KiroBalance, type KiroStatus, type UsageInfo,
 } from '@cosyee/shared';
 import '../styles/tokens.css';
 import '../styles/motion.css';
@@ -16,10 +16,12 @@ import { AgyAccountDialog } from '../ui/sidebar/AgyAccountDialog';
 import { ApiAccountDialog } from '../ui/sidebar/ApiAccountDialog';
 import { CodexAccountDialog } from '../ui/sidebar/CodexAccountDialog';
 import { KiroAccountDialog } from '../ui/sidebar/KiroAccountDialog';
+import { PiAccountDialog } from '../ui/sidebar/PiAccountDialog';
 
 const params = new URLSearchParams(location.search);
 const agyParam = params.get('agy');
 const codexParam = params.get('codex');
+const piParam = params.get('pi');
 const remoteParam = params.get('remote') === '1';
 
 const H = 3_600_000;
@@ -312,6 +314,101 @@ a.setCodexLabel = (id: string, label: string) => {
   return delay({ ok: true });
 };
 
+// ---- Pi：订阅登录 / API Key / 自定义接口 三种账号；订阅登录模拟「选登录方式 → 打开链接 + 粘贴授权码」两步提问 ----
+const piInstalled = piParam !== 'missing';
+const piList: PiAccountEntry[] = piParam === 'none' || piParam === 'missing' ? [] : [
+  {
+    id: 'pi-claude', label: '', provider: 'anthropic', providerName: 'Anthropic', authType: 'oauth', plan: 'Claude Pro / Max',
+    loggedIn: true, active: true, running: 1, email: 'me@studio.dev', quota: null,
+  },
+  {
+    id: 'pi-ds', label: 'DeepSeek 备用', provider: 'deepseek', providerName: 'DeepSeek', authType: 'apiKey', plan: null,
+    loggedIn: true, active: false, running: 0, email: null, quota: null,
+  },
+  {
+    id: 'pi-gw', label: '公司网关', provider: 'cosyee-custom', providerName: 'llm.example.com', authType: 'custom', plan: null,
+    loggedIn: true, active: false, running: 0, email: null, quota: null,
+  },
+  {
+    id: 'pi-off', label: '', provider: 'openai-codex', providerName: 'ChatGPT Plus / Pro (Codex)', authType: 'oauth', plan: 'ChatGPT Plus / Pro',
+    loggedIn: false, authError: '令牌已失效', active: false, running: 0, email: 'old@example.com', quota: null,
+  },
+];
+let piLoginState: AccountLogin | null = null;
+let piLoginSeq = 0;
+let piLoginTimer: number | undefined;
+a.piAccounts = () => delay<PiAccountList>({
+  installed: piInstalled,
+  list: piList.map((e) => ({ ...e })),
+  login: piLoginState && (piLoginState.status === 'starting' || piLoginState.status === 'waiting') ? { ...piLoginState } : null,
+});
+a.switchPiAccount = (id: string) => {
+  for (const e of piList) e.active = e.id === id;
+  return delay({ ok: true });
+};
+const piFinish = (o: { provider: string; label?: string; accountId?: string; method: PiLoginMethod }) => {
+  const id = o.accountId ?? `pi-${piLoginSeq}`;
+  if (!piList.some((e) => e.id === id)) {
+    piList.push({
+      id, label: o.label ?? '', provider: o.provider, providerName: o.provider, authType: o.method, plan: null,
+      loggedIn: true, active: false, running: 0, email: null, quota: null,
+    });
+  }
+  piLoginState = { ...piLoginState!, status: 'done', accountId: id, prompt: null, progress: null };
+};
+a.startPiLogin = (o: { method: PiLoginMethod; provider: string; label?: string; accountId?: string }) => {
+  piLoginSeq += 1;
+  window.clearTimeout(piLoginTimer);
+  piLoginState = { loginId: `pi-L${piLoginSeq}`, provider: o.provider, status: 'starting', url: null, accountId: o.accountId ?? null, error: null, progress: '正在启动 Pi 登录…' };
+  if (o.method !== 'oauth') {
+    piFinish(o);
+    return delay({ ...piLoginState });
+  }
+  piLoginTimer = window.setTimeout(() => {
+    piLoginState = {
+      ...piLoginState!, status: 'waiting', progress: null,
+      prompt: { id: 'p1', kind: 'select', message: '选择登录方式', options: [
+        { id: 'browser', label: '浏览器登录', description: '本机打开浏览器授权' },
+        { id: 'manual', label: '手动粘贴授权码', description: '远程或无浏览器时使用' },
+      ] },
+    };
+  }, 600);
+  (a as { __piStart?: typeof o }).__piStart = o;
+  return delay({ ...piLoginState });
+};
+a.piLogin = () => delay(piLoginState ? { ...piLoginState } : { loginId: 'none', status: 'failed', url: null, accountId: null, error: '登录不存在' });
+a.answerPiLogin = (_loginId: string, promptId: string) => {
+  if (!piLoginState) return delay({ ok: true });
+  if (promptId === 'p1') {
+    piLoginState = {
+      ...piLoginState, status: 'waiting',
+      url: `https://claude.ai/oauth/authorize?code=true&state=mock${piLoginSeq}`,
+      prompt: { id: 'p2', kind: 'code', message: '在浏览器完成授权后，把页面上显示的授权码粘贴到这里' },
+    };
+  } else {
+    piLoginState = { ...piLoginState, prompt: null, progress: '正在换取令牌…' };
+    const start = (a as { __piStart?: { provider: string; label?: string; accountId?: string; method: PiLoginMethod } }).__piStart!;
+    piLoginTimer = window.setTimeout(() => piFinish(start), 900);
+  }
+  return delay({ ok: true });
+};
+a.cancelPiLogin = () => {
+  window.clearTimeout(piLoginTimer);
+  piLoginState = null;
+  return delay({ ok: true });
+};
+a.removePiAccount = (id: string) => {
+  const i = piList.findIndex((e) => e.id === id);
+  if (i >= 0) piList.splice(i, 1);
+  return delay({ ok: true });
+};
+a.dedupePiAccounts = () => delay({ removed: 0, skipped: 0 });
+a.setPiLabel = (id: string, label: string) => {
+  const hit = piList.find((e) => e.id === id);
+  if (hit) hit.label = label;
+  return delay({ ok: true });
+};
+
 export default function AccountDev() {
   const w = Number(params.get('w')) || 240;
   const dlg = params.get('dlg');
@@ -344,6 +441,14 @@ export default function AccountDev() {
           targetSeg={<AddTargetSeg target="codex" agyDisabled={!agyInstalled} codexDisabled={!codexInstalled} onChange={() => {}} />}
         />
       )}
+      {open && dlg === 'pi' && (
+        <PiAccountDialog
+          onClose={() => setOpen(false)}
+          onDone={() => {}}
+          onSwitch={() => {}}
+          targetSeg={<AddTargetSeg target="pi" agyDisabled={!agyInstalled} codexDisabled={!codexInstalled} piDisabled={!piInstalled} onChange={() => {}} />}
+        />
+      )}
       {open && dlg === 'kiro' && (
         <KiroAccountDialog
           onClose={() => setOpen(false)}
@@ -352,7 +457,7 @@ export default function AccountDev() {
           onChangeKind={() => {}}
         />
       )}
-      {open && dlg !== 'agy' && dlg !== 'kiro' && dlg !== 'codex' && (
+      {open && dlg !== 'agy' && dlg !== 'kiro' && dlg !== 'codex' && dlg !== 'pi' && (
         <ApiAccountDialog
           edit={dlg === 'edit' ? { id: rs.id, label: rs.label, title: 'RS', api: rs.api! } : undefined}
           onClose={() => setOpen(false)}

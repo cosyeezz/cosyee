@@ -10,6 +10,7 @@ import { AgyCli } from '../delegate/agyCli.js';
 import { CodeBuddyCli } from '../delegate/codebuddyCli.js';
 import { CodexCli } from '../delegate/codexCli.js';
 import { DshCli } from '../delegate/dshCli.js';
+import { PiCli } from '../delegate/piCli.js';
 import { KiroEngine } from '../kiro/engine.js';
 import { cosyeeHome } from '../paths.js';
 import { HttpError } from '../workspaces.js';
@@ -21,6 +22,7 @@ import { createCodexAdapter } from './codex.js';
 import { type ComponentAdapter, errText } from './common.js';
 import { createDshAdapter } from './dsh.js';
 import { createKiroEngineAdapter } from './kiro.js';
+import { createPiAdapter } from './pi.js';
 import { ComponentUpdater } from './updater.js';
 
 const LOG_POLL_MS = 300;
@@ -34,6 +36,7 @@ export function standaloneAdapters(home: () => string = cosyeeHome): ComponentAd
     createCodexAdapter(new CodexCli({})),
     createCodeBuddyAdapter(new CodeBuddyCli({})),
     createDshAdapter(new DshCli({})),
+    createPiAdapter(new PiCli({})),
     createBrowserAdapter(new BrowserInstall({ rootDir: () => path.join(home(), 'agent-browser') }), {
       busy: () => 0,
       close: async () => {},

@@ -1,0 +1,45 @@
+// Pi Agent 组件：包装 PiCli 的状态 / 检查 / 升级。
+import type { PiCli } from '../delegate/piCli.js';
+import { type AdapterInfo, type ComponentAdapter } from './common.js';
+
+export function createPiAdapter(
+  cli: Pick<PiCli, 'status' | 'check' | 'update' | 'waitForJob' | 'log'> & Partial<Pick<PiCli, 'restoreCheck'>>,
+): ComponentAdapter {
+  return {
+    id: 'pi',
+    name: 'Pi Agent',
+    updatedBy: 'server',
+    installable: true,
+
+    async info(): Promise<AdapterInfo> {
+      const s = await cli.status();
+      return {
+        installed: s.installed,
+        custom: s.custom,
+        version: s.version,
+        latest: s.latest,
+        updateAvailable: s.updateAvailable,
+        checkedAt: s.checkedAt,
+        checkError: s.checkError,
+        busy: s.busy,
+        job: s.job ? { kind: s.job.kind, state: s.job.state, error: s.job.error } : null,
+      };
+    },
+
+    async check(): Promise<void> {
+      const s = await cli.check();
+      if (s.checkError) throw new Error(s.checkError);
+    },
+
+    async update(): Promise<void> {
+      await cli.update();
+      await cli.waitForJob();
+      const job = (await cli.status()).job;
+      if (job?.state === 'failed') throw new Error(job.error ?? '升级失败');
+    },
+
+    restore: (latest, at) => cli.restoreCheck?.(latest, at),
+
+    log: (from) => cli.log(from),
+  };
+}

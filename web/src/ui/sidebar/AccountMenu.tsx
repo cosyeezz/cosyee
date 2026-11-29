@@ -9,18 +9,20 @@ import {
   type Account, type AccountApiInfo, type AccountEntry, type AccountList, type AccountLogin,
   type AgyAccountEntry, type AgyAccountList, type CodexAccountEntry, type CodexAccountList,
   type CodeBuddyAccountEntry, type CodeBuddyAccountList, type DshAccountEntry, type DshAccountList,
+  type PiAccountEntry, type PiAccountList, type PiLoginMethod,
 } from '@cosyee/shared';
 import { leavingProps, usePresence } from '../motion/usePresence';
 import { api, ApiError } from '../../core/api';
 import { BrandIcon } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
-import { AccountCardLayer, AgyCardBody, ClaudeCardBody, CodeBuddyCardBody, CodexCardBody, DshCardBody, useAccountCard } from './AccountCard';
+import { AccountCardLayer, AgyCardBody, ClaudeCardBody, CodeBuddyCardBody, CodexCardBody, DshCardBody, PiCardBody, useAccountCard } from './AccountCard';
 import { AccountDialog } from './AccountDialog';
 import { AgyAccountDialog } from './AgyAccountDialog';
 import { ApiAccountDialog } from './ApiAccountDialog';
 import { CodeBuddyAccountDialog } from './CodeBuddyAccountDialog';
 import { CodexAccountDialog } from './CodexAccountDialog';
 import { DshAccountDialog } from './DshAccountDialog';
+import { PiAccountDialog } from './PiAccountDialog';
 import { KiroAccountDialog } from './KiroAccountDialog';
 import { AccountManager, type AddDialogKind } from './AccountManager';
 import { AccountModeSwitch } from './AccountModeSwitch';
@@ -28,13 +30,13 @@ import {
   agyWindows, claudeWindows, codebuddyWindows, codexWindows, DshBalanceBrief, kiroWindow, nearestWindow, QuotaBrief, type KiroBalanceState, type QuotaState,
 } from './AccountQuota';
 import {
-  ActiveMark, agyTitle, Avatar, claudeKind, claudeUsable, codebuddyTitle, codexPlan, codexTitle, dshTitle, entryTitle, IssueChip, kiroIssue, loginPending, msg, PlanChip, planChip, type ClaudeKind,
+  ActiveMark, agyTitle, Avatar, claudeKind, claudeUsable, codebuddyTitle, codexPlan, codexTitle, dshTitle, entryTitle, piPlan, piTitle, IssueChip, kiroIssue, loginPending, msg, PlanChip, planChip, type ClaudeKind,
 } from './accountParts';
 import { ThemeSwitch } from './ThemeSwitch';
 import { useDismiss } from './useDismiss';
 
 export {
-  agyRemoveBlock, agySubtitle, agyTitle, apiHost, apiMapNote, claudeRemoveBlock, codexPlan, codexRemoveBlock, codexSubtitle, codexTitle, entrySubtitle, entryTitle, planChip,
+  agyRemoveBlock, agySubtitle, agyTitle, apiHost, apiMapNote, claudeRemoveBlock, codexPlan, codexRemoveBlock, codexSubtitle, codexTitle, entrySubtitle, entryTitle, piPlan, piRemoveBlock, piSubtitle, piTitle, planChip,
 } from './accountParts';
 
 export interface AccountMenuProps {
@@ -48,7 +50,7 @@ export interface AccountMenuProps {
 interface DialogState {
   /** login = claude.ai 登录；api = API 账号；kiro = Kiro 账号；agy = Antigravity 登录 */
   kind: AddDialogKind;
-  relogin?: { id: string; title: string; active: boolean };
+  relogin?: { id: string; title: string; active: boolean; provider?: string; authType?: PiLoginMethod };
   resume: AccountLogin | null;
   /** 修改的 API 账号 */
   editApi?: { id: string; label: string; title: string; api: AccountApiInfo };
@@ -143,6 +145,7 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
   const [codexData, setCodexData] = useState<CodexAccountList | null>(null);
   const [codebuddyData, setCodeBuddyData] = useState<CodeBuddyAccountList | null>(null);
   const [dshData, setDshData] = useState<DshAccountList | null>(null);
+  const [piData, setPiData] = useState<PiAccountList | null>(null);
   const [error, setError] = useState<string | null>(null);
   /** 切换被执行中的会话拦下：等用户决定是否强制切换 */
   const [confirm, setConfirm] = useState<{ id: string; running: number } | null>(null);
@@ -151,6 +154,7 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
   const [codexSwitching, setCodexSwitching] = useState<string | null>(null);
   const [codebuddySwitching, setCodeBuddySwitching] = useState<string | null>(null);
   const [dshSwitching, setDshSwitching] = useState<string | null>(null);
+  const [piSwitching, setPiSwitching] = useState<string | null>(null);
   const [dialog, setDialog] = useState<DialogState | null>(null);
   /** 弹层或管理面板开着时每分钟推进一次，驱动额度重置倒计时与到期提示刷新 */
   const [now, setNow] = useState(() => Date.now());
@@ -162,6 +166,7 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
   const codexSeq = useRef(0);
   const codebuddySeq = useRef(0);
   const dshSeq = useRef(0);
+  const piSeq = useRef(0);
   useEffect(() => {
     aliveRef.current = true;
     return () => { aliveRef.current = false; };
@@ -267,13 +272,31 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
       },
     );
   }, []);
+  const loadPi = useCallback(() => {
+    const seq = ++piSeq.current;
+    api.piAccounts().then(
+      (res) => {
+        if (!aliveRef.current || seq !== piSeq.current) return;
+        if (res && typeof res.installed === 'boolean' && Array.isArray(res.list)) {
+          setPiData(res);
+        } else {
+          setPiData(null);
+        }
+      },
+      () => {
+        if (!aliveRef.current || seq !== piSeq.current) return;
+        setPiData(null);
+      },
+    );
+  }, []);
   const load = useCallback(() => {
     loadClaude();
     loadAgy();
     loadCodex();
     loadCodeBuddy();
     loadDsh();
-  }, [loadClaude, loadAgy, loadCodex, loadCodeBuddy, loadDsh]);
+    loadPi();
+  }, [loadClaude, loadAgy, loadCodex, loadCodeBuddy, loadDsh, loadPi]);
 
   useEffect(() => {
     if (shown) load();
@@ -292,6 +315,7 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
   const codexList = codexData?.list ?? [];
   const codebuddyList = codebuddyData?.list ?? [];
   const dshList = dshData?.list ?? [];
+  const piList = piData?.list ?? [];
 
   /** 每个可用的 claude.ai 订阅账号的额度：弹层或管理面板开着时并行读取 */
   const [quotas, setQuotas] = useState<Record<string, QuotaState>>({});
@@ -433,6 +457,26 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
     void doSwitchDsh(a.id);
   };
 
+  const doSwitchPi = async (id: string) => {
+    setError(null);
+    setPiSwitching(id);
+    try {
+      await api.switchPiAccount(id);
+      if (!aliveRef.current) return;
+      loadPi();
+    } catch (e) {
+      if (!aliveRef.current) return;
+      setError(msg(e));
+    } finally {
+      if (aliveRef.current) setPiSwitching(null);
+    }
+  };
+
+  const pickPi = (a: PiAccountEntry) => {
+    if (piSwitching || a.active) return;
+    void doSwitchPi(a.id);
+  };
+
   /** 这次对话框里登录成功了（Claude 当前账号重新登录成功后要刷新整页，名字 / 套餐可能变了） */
   const loginDone = useRef(false);
   const onDialogDone = useCallback(() => {
@@ -498,6 +542,20 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
     return { id: l.accountId, title: hit ? dshTitle(hit) : l.accountId, active: !!hit?.active };
   };
 
+  const dialogSwitchPi = (id: string) => {
+    setDialog(null);
+    if (!manage) setOpen(true);
+    void doSwitchPi(id);
+  };
+
+  const piReloginOf = (l: AccountLogin | null | undefined) => {
+    if (!l?.accountId) return undefined;
+    const hit = piList.find((x) => x.id === l.accountId);
+    return hit
+      ? { id: hit.id, title: piTitle(hit), active: hit.active, provider: hit.provider, authType: hit.authType }
+      : { id: l.accountId, title: l.accountId, active: false, ...(l.provider ? { provider: l.provider } : {}) };
+  };
+
   const claudeReloginOf = (l: AccountLogin | null | undefined) => {
     if (!l?.accountId) return undefined;
     const hit = list.find((x) => x.id === l.accountId);
@@ -538,6 +596,10 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
       const l = dshData?.login ?? null;
       const resume = loginPending(l) ? l : null;
       openDialog({ kind, relogin: dshReloginOf(resume), resume });
+    } else if (kind === 'pi') {
+      const l = piData?.login ?? null;
+      const resume = loginPending(l) ? l : null;
+      openDialog({ kind, relogin: piReloginOf(resume), resume });
     } else openDialog({ kind, resume: null });
   };
 
@@ -646,6 +708,26 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
     api.removeDshAccount(a.id).then(loadDsh, (e) => setError(msg(e)));
   };
 
+  const reloginPi = (a: PiAccountEntry) =>
+    openDialog({ kind: 'pi', relogin: { id: a.id, title: piTitle(a), active: a.active, provider: a.provider, authType: a.authType }, resume: null });
+
+  const renamePi = async (a: PiAccountEntry, label: string) => {
+    setError(null);
+    try {
+      await api.setPiLabel(a.id, label);
+      loadPi();
+      return true;
+    } catch (e) {
+      setError(msg(e));
+      return false;
+    }
+  };
+
+  const removePi = (a: PiAccountEntry) => {
+    setError(null);
+    api.removePiAccount(a.id).then(loadPi, (e) => setError(msg(e)));
+  };
+
   const confirmEntry = confirm ? list.find((a) => a.id === confirm.id) : undefined;
   const confirmName = confirmEntry ? entryTitle(confirmEntry) : '该账号';
   const confirmBar = confirm && (
@@ -712,6 +794,7 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
   const usableCodex = codexData?.installed ? codexList.filter((a) => a.loggedIn === true) : [];
   const usableCodeBuddy = codebuddyData?.installed ? codebuddyList.filter((a) => a.loggedIn === true) : [];
   const usableDsh = dshData?.installed ? dshList.filter((a) => a.loggedIn === true) : [];
+  const usablePi = piData?.installed ? piList.filter((a) => a.loggedIn) : [];
 
   // 悬浮详情卡的内容：从最新列表里取，额度读回来后跟着更新；账号不在了就不显示
   const cardClaude = list.find((a) => `c:${a.id}` === card.hover.key);
@@ -719,12 +802,14 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
   const cardCodex = usableCodex.find((a) => `x:${a.id}` === card.hover.key);
   const cardCodeBuddy = usableCodeBuddy.find((a) => `b:${a.id}` === card.hover.key);
   const cardDsh = usableDsh.find((a) => `d:${a.id}` === card.hover.key);
+  const cardPi = usablePi.find((a) => `p:${a.id}` === card.hover.key);
   const cardBody = cardClaude ? (
     <ClaudeCardBody a={cardClaude} quota={quotas[cardClaude.id]} balance={kiroBalances[cardClaude.id]} parallel={parallel} now={now} />
   ) : cardAgy ? <AgyCardBody a={cardAgy} now={now} />
     : cardCodex ? <CodexCardBody a={cardCodex} now={now} />
     : cardCodeBuddy ? <CodeBuddyCardBody a={cardCodeBuddy} now={now} />
-    : cardDsh ? <DshCardBody a={cardDsh} now={now} /> : null;
+    : cardDsh ? <DshCardBody a={cardDsh} now={now} />
+    : cardPi ? <PiCardBody a={cardPi} /> : null;
 
   return (
     <div className="cz-sidebar__account-wrap" ref={wrapRef}>
@@ -881,6 +966,27 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
                 </div>
               </>
             )}
+            {usablePi.length > 0 && (
+              <>
+                <div className="cz-sidebar__menu-sep" />
+                <div className="cz-acct-pick-sec cz-acct-pick-sec--readonly" role="group" aria-label="Pi">
+                  <div className="cz-acct-pick-grp" title="子代理委派账号可在右侧子代理面板中配置">
+                    <BrandIcon kind="pi" size={13} />
+                    <span>Pi</span>
+                    <span className="cz-acct-pick-grp__tag">仅展示</span>
+                  </div>
+                  {usablePi.map((a) => (
+                    <DisplayRow
+                      key={a.id}
+                      title={piTitle(a)}
+                      plan={piPlan(a)}
+                      quota={null}
+                      card={card.bind(`p:${a.id}`)}
+                    />
+                  ))}
+                </div>
+              </>
+            )}
           </div>
 
           {!manage && notice}
@@ -977,6 +1083,17 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
             loadDsh();
             return r;
           }}
+          piData={piData}
+          piSwitching={piSwitching}
+          onSwitchPi={pickPi}
+          onReloginPi={reloginPi}
+          onRenamePi={renamePi}
+          onRemovePi={removePi}
+          onDedupePi={async () => {
+            const r = await api.dedupePiAccounts();
+            loadPi();
+            return r;
+          }}
         />
       )}
 
@@ -1015,6 +1132,9 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
           onDone={onDialogDone}
           onSwitch={dialogSwitchDsh}
         />
+      )}
+      {dialog?.kind === 'pi' && (
+        <PiAccountDialog relogin={dialog.relogin} resume={dialog.resume} onClose={closeDialog} onDone={onDialogDone} onSwitch={dialogSwitchPi} />
       )}
     </div>
   );

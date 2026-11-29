@@ -1,6 +1,6 @@
 // 前端访问后端的唯一入口。UI 组件只调用这里的函数；开发阶段可以用 web/src/mock 下的数据代替。
 import type {
-  AgyAccountList, BrowserHistoryItem, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, AccountMode, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, LedgerBackend, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SkillContent, SkillMode, SpeechKind, SpeechStatus, SubagentConfig, SubagentState, TtsPrepared, SubagentCost, ToolStats, UsageInfo, Workspace,
+  AgyAccountList, BrowserHistoryItem, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, AccountMode, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, LedgerBackend, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SkillContent, SkillMode, SpeechKind, SpeechStatus, SubagentConfig, SubagentState, TtsPrepared, SubagentCost, ToolStats, UsageInfo, Workspace,
 } from '@cosyee/shared';
 import { localPathHref } from '@cosyee/shared';
 import type {
@@ -244,6 +244,18 @@ export const api = {
   removeCodexAccount: (id: string) => reqDetailed<{ ok: true }>('POST', '/api/codex-accounts/remove', { id }),
   dedupeCodexAccounts: () => req<AccountDedupeResult>('POST', '/api/codex-accounts/dedupe', {}),
   setCodexLabel: (id: string, label: string) => req<{ ok: true }>('POST', '/api/codex-accounts/label', { id, label }),
+  /** Pi 多账号：列表、切换、登录（订阅 OAuth / API Key / 自定义 OpenAI 兼容接口）、回答登录提问、取消、移除、去重、改备注名 */
+  piAccounts: () => req<PiAccountList>('GET', '/api/pi-accounts'),
+  switchPiAccount: (id: string) => req<{ ok: true }>('POST', '/api/pi-accounts/switch', { id }),
+  startPiLogin: (o: { method: PiLoginMethod; provider: string; label?: string; accountId?: string; apiKey?: string; baseUrl?: string; models?: string }) =>
+    reqDetailed<AccountLogin>('POST', '/api/pi-accounts/login', o),
+  piLogin: (loginId: string) => reqDetailed<AccountLogin>('GET', `/api/pi-accounts/login/${encodeURIComponent(loginId)}`),
+  answerPiLogin: (loginId: string, promptId: string, value: string) =>
+    req<{ ok: true }>('POST', `/api/pi-accounts/login/${encodeURIComponent(loginId)}/answer`, { promptId, value }),
+  cancelPiLogin: (loginId: string) => req<{ ok: true }>('POST', `/api/pi-accounts/login/${encodeURIComponent(loginId)}/cancel`, {}),
+  removePiAccount: (id: string) => reqDetailed<{ ok: true }>('POST', '/api/pi-accounts/remove', { id }),
+  dedupePiAccounts: () => req<AccountDedupeResult>('POST', '/api/pi-accounts/dedupe', {}),
+  setPiLabel: (id: string, label: string) => req<{ ok: true }>('POST', '/api/pi-accounts/label', { id, label }),
   /** 本机组件：列表 / 安装或更新（内置浏览器面板里装 agent-browser 用；POST 仅本机连接，非本机 403） */
   components: () => req<ComponentList>('GET', '/api/components'),
   updateComponent: (id: ComponentId) => reqDetailed<ComponentStatus>('POST', `/api/components/${id}/update`),

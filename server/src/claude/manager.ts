@@ -85,6 +85,8 @@ export interface ManagerOptions {
   onKiroTurnEnd?: (accountId: string) => void;
   /** 查询 Codex 账号计费类型（账本用；不传默认 'subscription'） */
   codexAccountKind?: (accountId: string) => LedgerAccountKind;
+  /** 查询 Pi 账号计费类型（账本用；不传默认 'api'） */
+  piAccountKind?: (accountId: string) => LedgerAccountKind;
 }
 
 export interface ForkStore {
@@ -284,6 +286,7 @@ export class Manager {
   private readonly extraEnv: (() => Record<string, string>) | undefined;
   private readonly onKiroTurnEnd: ((accountId: string) => void) | undefined;
   private readonly codexAccountKind: ((accountId: string) => LedgerAccountKind) | undefined;
+  private readonly piAccountKind: ((accountId: string) => LedgerAccountKind) | undefined;
 
   constructor(opts: ManagerOptions) {
     this.dots = opts.dots;
@@ -295,6 +298,7 @@ export class Manager {
     this.timings = opts.timings;
     this.onKiroTurnEnd = opts.onKiroTurnEnd;
     this.codexAccountKind = opts.codexAccountKind;
+    this.piAccountKind = opts.piAccountKind;
     this.claudePath = opts.claudePath;
     this.skills = opts.skills;
     this.tools = opts.tools;
@@ -689,6 +693,13 @@ export class Manager {
     if (backend === 'agy' || backend === 'codebuddy') return 'subscription';
     // DeepSeek 只有按量计费（开放平台账号余额 / API Key）
     if (backend === 'dsh') return 'api';
+    if (backend === 'pi') {
+      try {
+        return this.piAccountKind?.(accountId) ?? 'api';
+      } catch {
+        return 'api';
+      }
+    }
     if (backend === 'codex') {
       try {
         return this.codexAccountKind?.(accountId) ?? 'subscription';
@@ -1827,6 +1838,11 @@ export class Manager {
   /** 通知所有前端：DeepSeek Harness 账号 / 登录 / 余额变了 */
   notifyDsh(): void {
     this.broadcast({ t: 'dsh.changed' });
+  }
+
+  /** 通知所有前端：Pi 账号列表 / 当前账号 / 登录状态 / 组件变了 */
+  notifyPi(): void {
+    this.broadcast({ t: 'pi.changed' });
   }
 
   /** 通知所有前端：子代理配置 / 代理类型开关 / 后端可用性变了 */

@@ -34,7 +34,7 @@ export function resolveDelegateRequestId(
 }
 
 export function isLedgerBackend(id: string): id is LedgerBackend {
-  return id === 'claude' || id === 'codex' || id === 'agy' || id === 'codebuddy' || id === 'dsh';
+  return id === 'claude' || id === 'codex' || id === 'agy' || id === 'codebuddy' || id === 'dsh' || id === 'pi';
 }
 
 /** 将委派后端上报的单个 CachePoint 写入账本 */

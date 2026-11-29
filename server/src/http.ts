@@ -10,6 +10,7 @@ import type { AgyAccounts } from './accounts/agy.js';
 import type { CodeBuddyAccounts } from './accounts/codebuddy.js';
 import type { DshAccounts } from './accounts/dsh.js';
 import type { CodexAccounts } from './accounts/codex.js';
+import type { PiAccounts } from './accounts/pi.js';
 import { type Accounts, RunningError } from './accounts/index.js';
 import type { KiroService } from './kiro/index.js';
 import type { LedgerService } from './ledger/service.js';
@@ -61,6 +62,8 @@ export interface HttpDeps {
   codebuddyAccounts?: CodeBuddyAccounts;
   /** DeepSeek Harness 多账号；不传则 dsh 账号相关接口返回 404（旧测试） */
   dshAccounts?: DshAccounts;
+  /** Pi 多账号；不传则 pi 账号相关接口返回 404（旧测试） */
+  piAccounts?: PiAccounts;
   /** 本机组件版本与自动更新；不传则 /api/components 返回 404（旧测试） */
   components?: ComponentUpdater;
   /** 内置浏览器（agent-browser）；不传则 /api/browser 接口返回 404（旧测试） */
@@ -505,6 +508,65 @@ export function createHandler(deps: HttpDeps) {
       const body = await readJson(req);
       if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
       codex.setLabel(body.id, body.label);
+      return sendJson(res, 200, { ok: true });
+    }
+    throw new HttpError(404, '未找到');
+  }
+
+  async function piAccountRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string): Promise<void> {
+    const pi = deps.piAccounts;
+    if (!pi) throw new HttpError(404, '未找到');
+    let m: RegExpExecArray | null;
+    if (method === 'GET' && p === '/api/pi-accounts') {
+      return sendJson(res, 200, pi.list());
+    }
+    if (method === 'POST' && p === '/api/pi-accounts/switch') {
+      const body = await readJson(req);
+      if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
+      await pi.switchTo(body.id);
+      return sendJson(res, 200, { ok: true });
+    }
+    if (method === 'POST' && p === '/api/pi-accounts/login') {
+      const body = await readJson(req);
+      return sendJson(
+        res,
+        200,
+        pi.startLogin({
+          method: body.method,
+          provider: body.provider,
+          label: body.label,
+          accountId: body.accountId,
+          apiKey: body.apiKey,
+          baseUrl: body.baseUrl,
+          models: body.models,
+        }),
+      );
+    }
+    if (method === 'GET' && (m = /^\/api\/pi-accounts\/login\/([a-z0-9]{1,32})$/.exec(p))) {
+      return sendJson(res, 200, pi.getLogin(m[1]!));
+    }
+    if (method === 'POST' && (m = /^\/api\/pi-accounts\/login\/([a-z0-9]{1,32})\/answer$/.exec(p))) {
+      const body = await readJson(req);
+      pi.answer(m[1]!, body.promptId, body.value);
+      return sendJson(res, 200, { ok: true });
+    }
+    if (method === 'POST' && (m = /^\/api\/pi-accounts\/login\/([a-z0-9]{1,32})\/cancel$/.exec(p))) {
+      pi.cancelLogin(m[1]!);
+      return sendJson(res, 200, { ok: true });
+    }
+    if (method === 'POST' && p === '/api/pi-accounts/remove') {
+      const body = await readJson(req);
+      if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
+      await pi.remove(body.id);
+      return sendJson(res, 200, { ok: true });
+    }
+    if (method === 'POST' && p === '/api/pi-accounts/dedupe') {
+      return sendJson(res, 200, await pi.dedupe());
+    }
+    if (method === 'POST' && p === '/api/pi-accounts/label') {
+      const body = await readJson(req);
+      if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
+      pi.setLabel(body.id, body.label);
       return sendJson(res, 200, { ok: true });
     }
     throw new HttpError(404, '未找到');
@@ -957,6 +1019,7 @@ export function createHandler(deps: HttpDeps) {
     if (p === '/api/codebuddy-accounts' || p.startsWith('/api/codebuddy-accounts/')) return codebuddyAccountRoutes(req, res, method, p);
     if (p === '/api/dsh-accounts' || p.startsWith('/api/dsh-accounts/')) return dshAccountRoutes(req, res, method, p);
     if (p === '/api/codex-accounts' || p.startsWith('/api/codex-accounts/')) return codexAccountRoutes(req, res, method, p, q);
+    if (p === '/api/pi-accounts' || p.startsWith('/api/pi-accounts/')) return piAccountRoutes(req, res, method, p);
     if (deps.components && (p === '/api/components' || p.startsWith('/api/components/'))) {
       const r = await componentRoutes(deps.components, { method, pathname: p, query: q, fromLocal: fromLocal(req) });
       if (!r) throw new HttpError(404, '未找到');

@@ -382,8 +382,8 @@ export function MainApp() {
         refreshSubagents();
         refreshSidebar();
       }
-    } else if (m.t === 'agy.changed' || m.t === 'codex.changed' || m.t === 'codebuddy.changed' || m.t === 'dsh.changed') {
-      // Antigravity / Codex / CodeBuddy / DeepSeek 账号变化：让开着的账号菜单重读列表，并清空已缓存的委派模型列表（不整页刷新）
+    } else if (m.t === 'agy.changed' || m.t === 'codex.changed' || m.t === 'codebuddy.changed' || m.t === 'dsh.changed' || m.t === 'pi.changed') {
+      // Antigravity / Codex / CodeBuddy / DeepSeek / Pi 账号变化：让开着的账号菜单重读列表，并清空已缓存的委派模型列表（不整页刷新）
       setAccountVersion((v) => v + 1);
       delegateEpoch.current += 1;
       setDelegateModels({});

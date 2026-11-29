@@ -80,3 +80,26 @@
 - **用量**：`usage_update {used,size}` 只有上下文占用估算 → 先出估算点；prompt 返回后 `settle()` 读 `$DSH_HOME/sessions/<cwd 编码>/<sid>/session.v4.jsonl.zstd`（多帧 zstd）里 `assistant/message` 的 `usage` 出精确点，同 id 覆盖。点 id 为 `dsh:<messageId>`。
 - **额度**：平台账号和官方 API Key 有余额（普通钱包和赠送钱包按币种合并显示）；自定义 Base URL 无。
 - 测试：`server/src/dsh.test.ts`（单测，含假平台 fetch 的整套登录流程）；`server/src/dshLive.test.ts`（`COSYEE_DSH_LIVE=1`，配 `COSYEE_DSH_LIVE_KEY` 走官方 API，或 `COSYEE_DSH_LIVE_BASE_URL` 指向本机 Anthropic SSE 假服务）。
+
+### Pi Agent（`pi`）— 已接入（2026-11-28）
+- 包：`@earendil-works/pi-coding-agent`，bin 为 `pi`。接入时本机 1.4.0，npm 最新 1.7.0。Windows 上 npm 只放 `.cmd`/`.ps1`/sh 垫片，`delegate/pi.ts` 解析到 `dist/bundle/cli.js`，用 `process.execPath` 直接跑（不经 cmd.exe）。
+- 协议：`pi --mode rpc`，stdin 写 JSON 行命令（`prompt`、`abort`、`get_state`、`get_available_models`），stdout 读 JSON 行（命令响应和事件）。
+- 进程：**每次委派一个短进程**（启动约 0.3 秒，不需要常驻池），跑完杀进程树。不要靠关 stdin 让它退出：Windows 上偶尔会崩溃退出。读模型列表也起一个短进程。
+- 结束判定：等 `agent_settled` 事件（不是 `agent_end`）；取消发 `{type:'abort'}`，等 `agent_settled`，超时再杀。
+- **隔离**：`PI_CODING_AGENT_DIR=<cosyee>/pi-accounts/<acct>/`，里面放 `auth.json`、`models.json`、`settings.json`、`sessions/`。Pi 会优先读环境里的各家 Key（`ANTHROPIC_API_KEY`、`OPENAI_API_KEY`…）和 `PI_*`，`accounts/pi-env.ts` 按前缀一律剥掉。
+- **一个账号 = 一个提供方的凭据**。三种添加方式：
+  - oauth：Pi 没有无头 `login` 子命令，TUI 的 `/login` 不好驱动。改为用 `node --input-type=module -e <piLoginHelper 源码>` 直接调用 Pi 包里 pi-ai 的提供方登录模块，把登录链接、设备码、需要回答的问题（选择题、粘贴授权码）用 JSON 行交给 Cosyee；令牌只写进 `auth.json`（原子写、0600），不经 stdout。
+  - apiKey：Key 直接写进账号目录的 `auth.json`（不进命令行、不进日志、不进 state.json）。
+  - custom：OpenAI 兼容的自定义接口。地址写 `models.json`（提供方名 `cosyee-custom`），Key 写 `auth.json`；模型列表用用户填的，或 `GET <base>/models`。
+- 登录态：`auth.json` 里有这个提供方的凭据，并且最近一次运行没有报认证失败。Pi 自己会刷新 OAuth 令牌。判重只存哈希。
+- 额度：**无额度接口**（界面显示「按量计费（无额度接口）」或订阅说明，账本没有快照采集）。
+- 委派参数：
+  - 模型：`--provider <p> --model <m>`。**`--provider` 必须和 `--model` 一起给**，单独给 `--provider` 会直接报错退出；路线里的模型不在这个账号的提供方下时，回退到提供方当前模型或列表第一个。
+  - 思考强度：`--thinking off|minimal|low|medium|high|xhigh|max`，按模型的 `thinkingLevelMap` 落到它支持的最近一档；模型不支持选强度时不传。
+  - 只读：`--tools read,grep,find,ls`；可写时加 `bash,edit,write`（Windows 再加 `powershell`）。
+  - 系统提示词：写进账号目录里的文件，用 `--append-system-prompt <文件>`，续聊时再传同一个文件。
+  - 续聊：`--session-dir <账号>/sessions --session-id <uuid>`，同一个 id 续上。
+  - 禁子代理：Pi 没有内置子代理，扩展是唯一来源：`--no-extensions --no-skills --no-prompt-templates --no-themes --no-mcp --no-approve`；保留 AGENTS.md/CLAUDE.md。
+- 用量：每条 `message_end`（role=assistant）带这次请求的 usage。Pi 已把各家口径归一：`input` 是未缓存输入，`cacheRead`/`cacheWrite` 分开，`output` 已含推理。窗口取 `get_state` 的 `contextWindow`。`CachePoint.id = pi:<sessionId>:<responseId>`。
+- 组件：`delegate/piCli.ts`，版本读包里的 `package.json`（不起进程），升级走 npm 绝对路径。短进程模型，升级后不需要 `retireAll()`。
+- 关键文件：`delegate/pi*.ts`、`delegate/usage/piUsage.ts`、`accounts/pi*.ts`、`components/pi.ts`、`web/src/ui/sidebar/PiAccountDialog.tsx`；冒烟测试 `server/src/piLive.test.ts`（`COSYEE_PI_LIVE=1`，内置 OpenAI SSE 模拟接口，不花钱）。

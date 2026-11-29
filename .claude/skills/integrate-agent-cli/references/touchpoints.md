@@ -21,6 +21,8 @@
 - `delegate/usage/<id>Usage.ts`：实现 `UsageAdapter`（`push`、`window`、`reasoningOf`），`CachePoint.id` 带 `<id>:` 前缀
 - `delegate/<id>Cli.ts`：版本检查（按文件 `mtimeMs+size` 缓存）、查最新版、安装和升级（npm 用绝对路径）、日志脱敏、`retireAll()`
 - `components/<id>.ts`：`ComponentAdapter`
+- 短进程类后端（如 Pi，每次委派一个进程）不需要进程池、`prewarm`/`hold` 和升级后的 `retireAll()`；没有额度接口时不建 `ledger/collect/<id>.ts`，界面显示「无额度接口」
+- 订阅登录没有无头子命令时：参考 `delegate/piLoginHelper.ts`，直接调用 CLI 包里的登录模块，用 JSON 行把链接、设备码、问题交给 Cosyee
 
 ### 装配（已有文件，补分支）
 - `server.ts`：在 `delegateBackends` 映射表里注册实例；`delegateAccounts` 回调至少返回一个账号条目，否则路线下拉选不到这个后端；`delegateModels` 的分发目前写成三元表达式，改成查表

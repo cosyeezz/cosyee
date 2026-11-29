@@ -38,9 +38,9 @@ export interface SubagentsProps {
   claudeModels?: Record<string, ClaudeAccountModels>;
   /** 打开某个 Claude 账号的模型菜单时按需拉取 */
   onLoadClaudeModels?: (accountId: string, refresh: boolean) => void;
-  /** 按 `${backend}:${accountId}` 缓存的委派模型列表（agy / codex） */
+  /** 按 `${backend}:${accountId}` 缓存的委派模型列表（agy / codex / pi） */
   delegateModels?: Record<string, DelegateModelsEntry>;
-  /** 打开 agy / codex 菜单时按需拉取；refresh = 强制重新拉 */
+  /** 打开 agy / codex / pi 菜单时按需拉取；refresh = 强制重新拉 */
   onLoadDelegateModels?: (backend: DelegateBackendId, accountId: string, refresh: boolean) => void;
   /** 当前会话 CLI 报告的智能体名（SessionMeta.agents）：原生模式额外合并，老服务端兜底；排除 fork */
   sessionAgents?: readonly string[];
@@ -82,6 +82,7 @@ const ACCOUNT_GROUPS: { group: SubagentAccountOption['group']; label: string; br
   { group: 'codex', label: 'Codex', brand: 'codex' },
   { group: 'codebuddy', label: 'CodeBuddy', brand: 'codebuddy' },
   { group: 'dsh', label: 'DeepSeek', brand: 'dsh' },
+  { group: 'pi', label: 'Pi', brand: 'pi' },
 ];
 
 const brandOf = (group: SubagentAccountOption['group']): BrandKind =>
@@ -360,7 +361,7 @@ function buildRouteControls(o: {
     return { modelLabel, effortText, modelItems, effortItems, showEffort, onOpenModel: openClaude, onOpenEffort: openClaude };
   }
 
-  // agy / codex / codebuddy / dsh 委派后端：按需拉取模型列表
+  // agy / codex / codebuddy / dsh / pi 委派后端：按需拉取模型列表
   const entry = delegateModels?.[delegateCacheKey(route.backend, route.accountId)];
   const list = entry?.list ?? null;
   const error = entry?.error ?? null;

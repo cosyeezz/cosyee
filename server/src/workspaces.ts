@@ -61,6 +61,8 @@ export interface PersistedState {
   codebuddyAccounts: { list: StoredAccount[]; active: string | null };
   /** DeepSeek Harness 账号（没有本机默认账号，全部在 Cosyee 里添加：开放平台账号或 API Key） */
   dshAccounts: { list: StoredAccount[]; active: string | null };
+  /** Pi 账号（只有在 Cosyee 里添加的，没有默认账号）；active 为 null 表示用列表里第一个已登录的 */
+  piAccounts: { list: PiStoredAccount[]; active: string | null };
   /** 会话因错误停止的记录（自动重试 / 显示错误原因），按 sessionId 索引 */
   stops: Record<string, StopInfo>;
   /** 执行中的轮次，服务关闭/崩溃后启动时据此补记中断 */
@@ -81,8 +83,20 @@ export interface StoredAccount {
   source?: 'browser' | 'importLocal';
 }
 
+/** Pi 账号：一个独立的 PI_CODING_AGENT_DIR + 一个提供方的凭据 */
+export interface PiStoredAccount extends StoredAccount {
+  /** auth.json 里的提供方 id */
+  provider: string;
+  authType: 'oauth' | 'apiKey' | 'custom';
+  /** 自定义接口的地址（只用于显示主机名） */
+  baseUrl?: string;
+}
+
 /** 账号 id：只允许短的安全字符（同时是目录名） */
 export const ACCOUNT_ID_RE = /^[a-z0-9]{4,32}$/;
+
+/** Pi 提供方 id */
+export const PI_PROVIDER_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 
 /** skill 名（含插件前缀）：只允许常见字符，避免拼进命令行时出问题 */
 export const SKILL_NAME_RE = /^[A-Za-z0-9._:@+/-]{1,200}$/;
@@ -257,7 +271,7 @@ const MODEL_ID_RE = /^[A-Za-z0-9._\[\]-]{1,100}$/;
 const IDENTITY_HASH_RE = /^[0-9a-f]{64}$/;
 
 function emptyState(): PersistedState {
-  return { workspaces: [], current: null, unread: {}, defaults: null, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, sessionConfigs: {}, forks: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], compactWindow: null, subagents: structuredClone(DEFAULT_SUBAGENTS), accounts: { list: [], active: null, mode: 'switch', sessions: {}, subagent: { claude: 'default' } }, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, stops: {}, inflight: {} };
+  return { workspaces: [], current: null, unread: {}, defaults: null, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, sessionConfigs: {}, forks: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], compactWindow: null, subagents: structuredClone(DEFAULT_SUBAGENTS), accounts: { list: [], active: null, mode: 'switch', sessions: {}, subagent: { claude: 'default' } }, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {} };
 }
 
 function entries(v: unknown): [string, Record<string, unknown>][] {
@@ -454,6 +468,32 @@ function sanitize(raw: unknown): PersistedState {
       }
     }
     if (typeof ds.active === 'string' && s.dshAccounts.list.some((x) => x.id === ds.active)) s.dshAccounts.active = ds.active;
+  }
+  const pi = o.piAccounts as Record<string, unknown> | undefined;
+  if (pi && typeof pi === 'object') {
+    if (Array.isArray(pi.list)) {
+      for (const a of pi.list as Record<string, unknown>[]) {
+        if (!a || typeof a !== 'object') continue;
+        if (typeof a.id !== 'string' || !ACCOUNT_ID_RE.test(a.id) || typeof a.dir !== 'string' || !path.isAbsolute(a.dir)) continue;
+        if (typeof a.provider !== 'string' || !PI_PROVIDER_RE.test(a.provider)) continue;
+        if (a.authType !== 'oauth' && a.authType !== 'apiKey' && a.authType !== 'custom') continue;
+        const dir = a.dir;
+        if (s.piAccounts.list.some((x) => x.id === a.id || pathKey(x.dir) === pathKey(dir))) continue;
+        const hash = typeof a.identityHash === 'string' && IDENTITY_HASH_RE.test(a.identityHash) ? a.identityHash : undefined;
+        const baseUrl = typeof a.baseUrl === 'string' && /^https?:\/\//i.test(a.baseUrl) && a.baseUrl.length <= 500 ? a.baseUrl : undefined;
+        s.piAccounts.list.push({
+          id: a.id,
+          label: typeof a.label === 'string' ? a.label.slice(0, 40) : '',
+          dir: a.dir,
+          createdAt: num(a.createdAt, 0),
+          provider: a.provider,
+          authType: a.authType,
+          ...(baseUrl ? { baseUrl } : {}),
+          ...(hash ? { identityHash: hash } : {}),
+        });
+      }
+    }
+    if (typeof pi.active === 'string' && s.piAccounts.list.some((x) => x.id === pi.active)) s.piAccounts.active = pi.active;
   }
   if (o.stops && typeof o.stops === 'object' && !Array.isArray(o.stops)) {
     for (const [sid, v] of Object.entries(o.stops as Record<string, unknown>)) {

@@ -4,7 +4,7 @@
 // 状态和接口调用都在 AccountMenu 里，这里只负责展示和回调；kiro.rs 引擎状态自己读。
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import type { AccountDedupeResult, AccountEntry, AccountList, AgyAccountEntry, AgyAccountList, CodeBuddyAccountEntry, CodeBuddyAccountList, CodexAccountEntry, CodexAccountList, ComponentStatus, DshAccountEntry, DshAccountList } from '@cosyee/shared';
+import type { AccountDedupeResult, AccountEntry, AccountList, AgyAccountEntry, AgyAccountList, CodeBuddyAccountEntry, CodeBuddyAccountList, CodexAccountEntry, CodexAccountList, ComponentStatus, DshAccountEntry, DshAccountList, PiAccountEntry, PiAccountList } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { BrandIcon } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
@@ -15,7 +15,7 @@ import { ConfirmActionButton } from './ActionButtons';
 import { AccountQuota, AgyQuotaView, CodeBuddyQuotaView, CodexQuotaView, codexWindows, DshQuotaView, KiroQuotaView, type KiroBalanceState, type QuotaState } from './AccountQuota';
 import {
   agyRemoveBlock, agyTitle, apiHost, apiMapNote, claudeKind, claudeRemoveBlock, claudeUsable,
-  codebuddyRemoveBlock, codebuddyTitle, codexPlan, codexRemoveBlock, codexTitle, dshRemoveBlock, dshTitle, DuplicateNote, entryTitle, kiroIssue, msg, PlanChip, planChip, type ClaudeKind,
+  codebuddyRemoveBlock, codebuddyTitle, codexPlan, codexRemoveBlock, codexTitle, dshRemoveBlock, dshTitle, DuplicateNote, entryTitle, piPlan, piRemoveBlock, piTitle, kiroIssue, msg, PlanChip, planChip, type ClaudeKind,
 } from './accountParts';
 import { useDismiss } from './useDismiss';
 import { useFocusTrap } from './useFocusTrap';
@@ -26,7 +26,7 @@ function dupCount(data: AccountList, kind: ClaudeKind): number {
   return kind === 'claude' ? data.duplicates ?? 0 : 0;
 }
 
-export type AddDialogKind = 'login' | 'api' | 'kiro' | 'agy' | 'codex' | 'codebuddy' | 'dsh';
+export type AddDialogKind = 'login' | 'api' | 'kiro' | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi';
 
 export interface AccountManagerProps {
   data: AccountList | null;
@@ -34,6 +34,7 @@ export interface AccountManagerProps {
   codexData?: CodexAccountList | null;
   codebuddyData?: CodeBuddyAccountList | null;
   dshData?: DshAccountList | null;
+  piData?: PiAccountList | null;
   error: string | null;
   quotas: Record<string, QuotaState>;
   kiroBalances: Record<string, KiroBalanceState>;
@@ -45,6 +46,7 @@ export interface AccountManagerProps {
   codexSwitching?: string | null;
   codebuddySwitching?: string | null;
   dshSwitching?: string | null;
+  piSwitching?: string | null;
   /** 上面叠着添加 / 重新登录对话框：Esc、点外面、Tab 循环都让给它 */
   covered: boolean;
   /** 切换确认、错误提示等（放在标题下面） */
@@ -78,9 +80,14 @@ export interface AccountManagerProps {
   onRenameDsh?: (a: DshAccountEntry, label: string) => Promise<boolean>;
   onRemoveDsh?: (a: DshAccountEntry) => void;
   onDedupeDsh?: () => Promise<AccountDedupeResult>;
+  onSwitchPi?: (a: PiAccountEntry) => void;
+  onReloginPi?: (a: PiAccountEntry) => void;
+  onRenamePi?: (a: PiAccountEntry, label: string) => Promise<boolean>;
+  onRemovePi?: (a: PiAccountEntry) => void;
+  onDedupePi?: () => Promise<AccountDedupeResult>;
 }
 
-const SECTIONS: { kind: ClaudeKind | 'agy' | 'codex' | 'codebuddy' | 'dsh'; title: string; tip: string; add: string; dialog: AddDialogKind; empty: string }[] = [
+const SECTIONS: { kind: ClaudeKind | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi'; title: string; tip: string; add: string; dialog: AddDialogKind; empty: string }[] = [
   { kind: 'claude', title: 'Claude 订阅', tip: 'claude.ai 订阅账号', add: '用 claude.ai 登录', dialog: 'login', empty: '还没有 Claude 订阅账号' },
   { kind: 'api', title: 'API', tip: '用 API Key 按量计费，可配置模型映射', add: '添加 API Key', dialog: 'api', empty: '还没有 API 账号' },
   { kind: 'kiro', title: 'Kiro', tip: '经 kiro.rs 代理使用 Kiro 额度', add: '登录 Kiro', dialog: 'kiro', empty: '还没有 Kiro 账号' },
@@ -88,9 +95,10 @@ const SECTIONS: { kind: ClaudeKind | 'agy' | 'codex' | 'codebuddy' | 'dsh'; titl
   { kind: 'codex', title: 'Codex', tip: '委派任务用的 OpenAI Codex 账号：新的委派使用选中的账号，已有的委派继续用原来的账号', add: '登录 Codex', dialog: 'codex', empty: '' },
   { kind: 'codebuddy', title: 'CodeBuddy', tip: '委派任务用的腾讯 CodeBuddy Code 账号：新的委派使用选中的账号，已有的委派继续用原来的账号', add: '添加 CodeBuddy', dialog: 'codebuddy', empty: '' },
   { kind: 'dsh', title: 'DeepSeek', tip: '委派任务用的 DeepSeek Harness 账号：新的委派使用选中的账号，已有的委派继续用原来的账号', add: '添加 DeepSeek', dialog: 'dsh', empty: '' },
+  { kind: 'pi', title: 'Pi', tip: '委派任务用的 Pi Agent 账号：每个账号是一个模型提供方的订阅或 API Key；新的委派使用选中的账号', add: '添加 Pi 账号', dialog: 'pi', empty: '' },
 ];
 
-const REMOVE_NOTE: Record<ClaudeKind | 'agy' | 'codex' | 'codebuddy' | 'dsh', string> = {
+const REMOVE_NOTE: Record<ClaudeKind | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi', string> = {
   claude: '只删除该账号的登录信息；skill、设置和会话历史是共享的，不受影响',
   api: '会删除该账号保存的 API Key；skill、设置和会话历史是共享的，不受影响',
   kiro: '会删除该账号保存的 Kiro 凭据；skill、设置和会话历史是共享的，不受影响',
@@ -98,6 +106,7 @@ const REMOVE_NOTE: Record<ClaudeKind | 'agy' | 'codex' | 'codebuddy' | 'dsh', st
   codex: '会删除该账号的登录信息和它的委派会话记录',
   codebuddy: '会删除该账号在 Cosyee 里的登录副本和它的数据目录；本机 CodeBuddy 自己的登录不受影响',
   dsh: '会让该账号的登录令牌失效，并删除它保存的凭据和委派会话记录；本机 dsh 自己的登录不受影响',
+  pi: '会删除该账号保存的凭据（订阅令牌或 API Key）和它的委派会话记录',
 };
 
 /** 卡片里改备注名：Enter 保存，Esc 取消（通过 useDismiss 分层，不关外层面板） */
@@ -282,7 +291,7 @@ function KiroEngineNote({ version }: { version: number }) {
 }
 
 export function AccountManager(p: AccountManagerProps) {
-  const { data, agyData, codexData = null, quotas, kiroBalances, now, switching, agySwitching, codexSwitching = null, codebuddyData = null, codebuddySwitching = null, dshData = null, dshSwitching = null, covered } = p;
+  const { data, agyData, codexData = null, quotas, kiroBalances, now, switching, agySwitching, codexSwitching = null, codebuddyData = null, codebuddySwitching = null, dshData = null, dshSwitching = null, piData = null, piSwitching = null, covered } = p;
   const scrimRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const { requestClose } = useMorph(panelRef, { scrimRef, restoreFocus: true });
@@ -699,6 +708,84 @@ export function AccountManager(p: AccountManagerProps) {
     );
   };
 
+  const piCard = (a: PiAccountEntry) => {
+    const title = piTitle(a);
+    const plan = piPlan(a);
+    const off = !a.loggedIn;
+    const sub = [
+      a.running > 0 ? `${a.running} 个委派执行中` : null,
+      a.providerName && a.providerName !== title ? a.providerName : null,
+      a.email && a.email !== title ? a.email : null,
+      off && a.authError ? a.authError : null,
+    ].filter(Boolean).join(' · ');
+    const badge = off ? { text: '需要登录', danger: true } : a.active ? { text: '当前' } : null;
+    const meta = off ? null : <span>{a.authType === 'oauth' ? '无额度接口' : '按量计费（无额度接口）'}</span>;
+    const removeBlock = piRemoveBlock(a);
+    const key = `p:${a.id}`;
+    return (
+      <Card
+        key={a.id}
+        title={title}
+        plan={plan}
+        sub={sub}
+        active={a.active}
+        off={off}
+        badge={badge}
+        meta={meta}
+        quota={null}
+        editing={editing === key ? (
+          <RenameField
+            initial={a.label}
+            onCancel={() => setEditing(null)}
+            onSave={async (v) => {
+              const ok = await (p.onRenamePi?.(a, v) ?? Promise.resolve(false));
+              if (ok) setEditing(null);
+              return ok;
+            }}
+          />
+        ) : null}
+      >
+        {off ? (
+          <button type="button" className="cz-acct-mgr__btn is-primary" onClick={() => p.onReloginPi?.(a)}>重新登录</button>
+        ) : !a.active && (
+          <button type="button" className="cz-acct-mgr__btn" disabled={piSwitching !== null} onClick={() => p.onSwitchPi?.(a)}>
+            {piSwitching === a.id ? '切换中…' : '切换'}
+          </button>
+        )}
+        {!off && <button type="button" className="cz-acct-mgr__btn" onClick={() => p.onReloginPi?.(a)}>{a.authType === 'oauth' ? '重新登录' : '更换 Key'}</button>}
+        <button type="button" className="cz-acct-mgr__btn" onClick={() => setEditing(key)}>改名</button>
+        <button
+          type="button"
+          className="cz-acct-mgr__btn cz-acct-mgr__btn--ico"
+          aria-label={`查看「${title}」用量统计`}
+          title="查看用量统计"
+          onClick={() => setLedgerTarget({
+            backend: 'pi',
+            account: a.id,
+            accountName: title,
+            brand: 'pi',
+            plan,
+          })}
+        >
+          <Icon name="chart" size={11} />
+          用量
+        </button>
+        <ConfirmActionButton
+          icon="trash"
+          text="移除"
+          className="cz-acct-mgr__btn is-danger"
+          label={`移除账号「${title}」`}
+          confirmText={`移除账号「${title}」？`}
+          note={REMOVE_NOTE.pi}
+          confirmLabel="移除"
+          disabled={removeBlock !== null}
+          disabledTitle={removeBlock ?? undefined}
+          onConfirm={() => p.onRemovePi?.(a)}
+        />
+      </Card>
+    );
+  };
+
   return (
     <>
       {createPortal(
@@ -791,6 +878,26 @@ export function AccountManager(p: AccountManagerProps) {
                 </div>
                 {dshData.installed && rows.length > 0 && <div className="cz-acct-mgr__cards">{rows.map(dshCard)}</div>}
                 {dshData.installed && p.onDedupeDsh && <DuplicateNote count={dshData.duplicates ?? 0} onClean={p.onDedupeDsh} />}
+              </section>
+            );
+          }
+          if (s.kind === 'pi') {
+            if (piData === null) return null;
+            const rows = piData.list;
+            return (
+              <section key={s.kind} className="cz-acct-mgr__sec" aria-label={s.title}>
+                <div className="cz-acct-mgr__sec-head">
+                  <h3><BrandIcon kind={s.kind} size={15} />{s.title}</h3>
+                  {piData.installed && <span className="cz-acct-mgr__count">{rows.length}</span>}
+                  <span className="cz-acct-mgr__tip" title={s.tip}>{piData.installed ? s.tip : '没有安装 Pi（可在「组件」里安装）'}</span>
+                  {piData.installed && (
+                    <button type="button" className="cz-acct-mgr__add" onClick={() => p.onAdd(s.dialog)}>
+                      <Icon name="plus" size={12} />{s.add}
+                    </button>
+                  )}
+                </div>
+                {piData.installed && rows.length > 0 && <div className="cz-acct-mgr__cards">{rows.map(piCard)}</div>}
+                {piData.installed && p.onDedupePi && <DuplicateNote count={piData.duplicates ?? 0} onClean={p.onDedupePi} />}
               </section>
             );
           }

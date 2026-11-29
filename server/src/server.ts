@@ -13,6 +13,7 @@ import { AgyAccounts } from './accounts/agy.js';
 import { CodeBuddyAccounts } from './accounts/codebuddy.js';
 import { DshAccounts } from './accounts/dsh.js';
 import { CodexAccounts } from './accounts/codex.js';
+import { PiAccounts } from './accounts/pi.js';
 import { Accounts, DEFAULT_ID } from './accounts/index.js';
 import { setBeforeClaudeEnv } from './claude/bin.js';
 import { Manager } from './claude/manager.js';
@@ -26,6 +27,8 @@ import { DshCli } from './delegate/dshCli.js';
 import { resolveCodexInfo } from './delegate/codex.js';
 import { CodexBackend, CodexPool } from './delegate/codexAppServer.js';
 import { CodexCli } from './delegate/codexCli.js';
+import { PiBackend } from './delegate/piBackend.js';
+import { PiCli } from './delegate/piCli.js';
 import { BrowserInstall } from './browser/install.js';
 import { BrowserManager } from './browser/manager.js';
 import { ensureBrowserPlugin } from './browser/skill.js';
@@ -35,6 +38,7 @@ import { createClaudeAdapter } from './components/claude.js';
 import { createCodeBuddyAdapter } from './components/codebuddy.js';
 import { createDshAdapter } from './components/dsh.js';
 import { createCodexAdapter } from './components/codex.js';
+import { createPiAdapter } from './components/pi.js';
 import { createKiroAdapter } from './components/kiro.js';
 import { createServerAdapter } from './components/server.js';
 import { ComponentUpdater } from './components/updater.js';
@@ -171,6 +175,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   let codexAccounts: CodexAccounts | null = null;
   let codebuddyAccounts: CodeBuddyAccounts | null = null;
   let dshAccounts: DshAccounts | null = null;
+  let piAccounts: PiAccounts | null = null;
   let kiro: KiroService | null = null;
   // 保活委派路线里用到的 agy / codex / codebuddy / dsh 账号（子代理模式为 delegate 时）
   const heldAccountsFor = (backend: 'agy' | 'codex' | 'codebuddy' | 'dsh'): string[] => {
@@ -290,6 +295,27 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       isAccountLoggedIn: (id) => dshAccounts?.loggedIn(id) ?? null,
     },
   });
+  // Pi：每次委派一个短进程（pi --mode rpc），账号状态全在 PiAccounts 里
+  let notifyPiChanged: () => void = () => {};
+  const piBackend = new PiBackend({
+    accounts: {
+      active: () => piAccounts?.active() ?? null,
+      accountFor: (id) => piAccounts?.accountFor(id) ?? null,
+      loggedIn: (id) => piAccounts?.loggedIn(id) ?? null,
+      noteAuthError: (id, msg) => piAccounts?.noteAuthError(id, msg),
+      noteAuthOk: (id) => piAccounts?.noteAuthOk(id),
+      track: (id) => piAccounts?.track(id) ?? (() => {}),
+    },
+    onChanged: () => notifyPiChanged(),
+  });
+  const piCli = new PiCli({
+    processes: () => piBackend.processes,
+    onUpdated: () => {
+      piBackend.invalidate();
+      notifyPiChanged();
+    },
+    onChanged: () => notifyPiChanged(),
+  });
   const claudeBackend = new ClaudeBackend({
     claudePath: opts.claudePath,
     subagentAccountId: () => accounts?.subagentClaudeId() ?? DEFAULT_ID,
@@ -329,6 +355,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const manager = new Manager({
     onKiroTurnEnd: (id) => kiroBalanceCollector.poll(id),
     codexAccountKind: (id) => codexAccounts?.accountKind(id) ?? 'subscription',
+    piAccountKind: (id) => piAccounts?.accountKind(id) ?? 'api',
     pluginDir: browserPlugin,
     extraEnv: () => ({
       COSYEE_API_URL: `http://${agentApiHost}:${actualPort}`,
@@ -339,7 +366,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     pins,
     stops,
     delegateRecord,
-    delegateBackends: { claude: claudeBackend, agy: agyBackend, codex: codexBackend, codebuddy: codebuddyBackend, dsh: dshBackend },
+    delegateBackends: { claude: claudeBackend, agy: agyBackend, codex: codexBackend, codebuddy: codebuddyBackend, dsh: dshBackend, pi: piBackend },
     delegateAccounts: () => {
       const out: SubagentAccountOption[] = [];
       for (const a of accounts?.list().list ?? [{ id: DEFAULT_ID, label: '默认账号', name: null, loggedIn: true, isDefault: true }]) {
@@ -362,6 +389,10 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       for (const a of dshAccounts?.list().list ?? []) {
         if (a.loggedIn === false) continue;
         out.push({ backend: 'dsh', id: a.id, label: a.label || a.email || (a.authMode === 'apiKey' ? (a.baseUrl ? `API Key · ${a.baseUrl}` : 'API Key') : a.id), group: 'dsh' });
+      }
+      for (const a of piAccounts?.list().list ?? []) {
+        if (!a.loggedIn) continue;
+        out.push({ backend: 'pi', id: a.id, label: a.label || a.email || a.providerName || a.id, group: 'pi', subscription: a.authType === 'oauth' });
       }
       return out;
     },
@@ -466,6 +497,10 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   };
   notifyDshChanged = () => {
     manager.notifyDsh();
+    manager.notifySubagents();
+  };
+  notifyPiChanged = () => {
+    manager.notifyPi();
     manager.notifySubagents();
   };
   // 账号信息与额度按账号分开缓存（并行模式下每个会话看它自己账号的）
@@ -610,6 +645,15 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     onChanged: () => notifyDshChanged(),
   });
   dshAccounts.init();
+  piAccounts = new PiAccounts({
+    store,
+    resetAccount: (id) => piBackend.invalidate(id),
+    onChanged: () => {
+      piBackend.invalidate();
+      notifyPiChanged();
+    },
+  });
+  piAccounts.init();
   const previews = new Previews();
   const pricing = opts.pricing ?? new PricingService({ file: path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'pricing.json') });
   pricing.start?.();
@@ -643,6 +687,10 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
           const a = codexAccounts?.list().list.find((x) => x.id === accountId);
           const name = a ? (a.label || a.email || (a.isDefault ? '默认账号' : null)) : null;
           return name ? { name } : null;
+        }
+        if (backend === 'pi') {
+          const info = piAccounts?.accountInfo(accountId);
+          return info ? { name: info.label } : null;
         }
         return null;
       },
@@ -692,6 +740,11 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
         notifyDshChanged();
         return;
       }
+      if (id === 'pi') {
+        piBackend.invalidate();
+        notifyPiChanged();
+        return;
+      }
       if (id === 'claude' || id === 'agy') manager.notifySubagents();
     },
     adapters: [
@@ -701,6 +754,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       createCodexAdapter(codexCli),
       createCodeBuddyAdapter(codebuddyCli),
       createDshAdapter(dshCli),
+      createPiAdapter(piCli),
       createBrowserAdapter(browserInstall, browser),
       createServerAdapter({
         version: opts.version ?? readVersion(),
@@ -721,7 +775,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const terminals = new TerminalManager({ workspaces, dataDir: dataHome });
   const handler = createHandler({
     delegateModels: (cwd, refresh, backend, account) =>
-      ({ claude: claudeBackend, agy: agyBackend, codex: codexBackend, codebuddy: codebuddyBackend, dsh: dshBackend } as const)[backend].models({ cwd, refresh, ...(account ? { accountId: account } : {}) }),
+      ({ claude: claudeBackend, agy: agyBackend, codex: codexBackend, codebuddy: codebuddyBackend, dsh: dshBackend, pi: piBackend } as const)[backend].models({ cwd, refresh, ...(account ? { accountId: account } : {}) }),
     port: () => actualPort,
     version: opts.version ?? readVersion(),
     webDist,
@@ -734,6 +788,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     codexAccounts,
     codebuddyAccounts,
     dshAccounts,
+    piAccounts,
     components,
     browser,
     kiro,
@@ -872,6 +927,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       codebuddyCli.dispose();
       dshAccounts?.dispose();
       dshCli.dispose();
+      piAccounts?.dispose();
+      piCli.dispose();
+      piBackend.dispose();
       components.stop();
       browser.dispose();
       browserWss.close();
