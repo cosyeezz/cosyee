@@ -275,6 +275,12 @@ export interface AcpPoolBaseOptions {
   firstUpdateMs?: number;
   /** 运行中无工具调用时，多久无任何 session update 视为卡死，默认 10 分钟 */
   idleUpdateMs?: number;
+  /**
+   * 本轮拒绝过权限后，多久无任何 session update 视为卡死（不管有没有进行中的工具），默认 45s。
+   * 实测 CodeBuddy 2.187.0：并行工具里一个被拒，它会中止整轮、跳过其余工具的审批，却吞掉 session/prompt 的结果永不返回，
+   * 而且这个进程之后的 prompt 也不再执行。
+   */
+  rejectedIdleMs?: number;
   cancelGraceMs?: number;
   requestTimeoutMs?: number;
   /** 模型列表为空（冷启动竞态）时的重试间隔 */
@@ -606,7 +612,7 @@ class AcpProc {
   }
 }
 
-type WatchdogReason = 'first' | 'idle';
+type WatchdogReason = 'first' | 'idle' | 'rejected';
 
 type PromptOutcome =
   | {
@@ -617,7 +623,7 @@ type PromptOutcome =
       /** 最后一次工具调用之后模型还输出了回答文字（说明这一轮是答完才结束的） */
       finalText: boolean;
     }
-  | { kind: 'stuck'; returned: boolean; reason: WatchdogReason; toolCalls: number }
+  | { kind: 'stuck'; returned: boolean; reason: WatchdogReason; toolCalls: number; rejected: string[] }
   | { kind: 'crashed'; error: Error; toolCalls: number };
 
 export class AcpPool {
@@ -637,6 +643,7 @@ export class AcpPool {
   private readonly sweepMs: number;
   private readonly firstUpdateMs: number;
   private readonly idleUpdateMs: number;
+  private readonly rejectedIdleMs: number;
   private readonly cancelGraceMs: number;
   private readonly requestTimeoutMs: number;
   private readonly modelsRetryMs: number;
@@ -664,6 +671,7 @@ export class AcpPool {
     this.sweepMs = opts.sweepMs ?? 60_000;
     this.firstUpdateMs = opts.firstUpdateMs ?? 90_000;
     this.idleUpdateMs = opts.idleUpdateMs ?? 600_000;
+    this.rejectedIdleMs = opts.rejectedIdleMs ?? 45_000;
     this.cancelGraceMs = opts.cancelGraceMs ?? 10_000;
     this.requestTimeoutMs = opts.requestTimeoutMs ?? 60_000;
     this.modelsRetryMs = opts.modelsRetryMs ?? 1_000;
@@ -1113,6 +1121,23 @@ export class AcpPool {
           lease.proc.draining = true;
           lease.proc.deleteSession(sid);
         }
+        if (out.reason === 'rejected') {
+          // 拒绝权限后 CLI 吞掉了本轮结果：这个进程之后的 prompt 也不会再执行（实测 CodeBuddy），
+          // 换新进程 load 回原会话，告诉模型哪里被拒、只能用只读工具，接着做
+          hadRejection = true;
+          if (rejectedContinues >= MAX_REJECTED_CONTINUES) {
+            throw new BackendError('委派任务在拒绝只读会话里的工具调用后无响应，可以用 conversation_id 重试', sid, account.id);
+          }
+          rejectedContinues++;
+          promptText = rejectedContinuePrompt(out.rejected.length ? out.rejected : ['a tool']);
+          if (!out.returned) {
+            lease.release();
+            lease = await this.acquireSlot(binPath, o.cwd, account, o.signal, sid, variant);
+            if (o.signal.aborted) throw cancelled();
+            lastSessionRes = await this.loadSession(lease.proc, sid, binPath, o);
+          }
+          continue;
+        }
         if (stuckCount >= 1) {
           const desc =
             out.reason === 'first'
@@ -1298,7 +1323,9 @@ export class AcpPool {
         }
       }
       if (gotFirst) {
-        if (activeTools.size > 0) clearWd();
+        // 拒绝过权限后 CLI 可能既不结束其余工具也不返回本轮（见 rejectedIdleMs），不能因「有工具进行中」就不看
+        if (proc.rejections.has(sid)) armWd(Math.min(this.rejectedIdleMs, this.idleUpdateMs), 'rejected');
+        else if (activeTools.size > 0) clearWd();
         else armWd(this.idleUpdateMs, 'idle');
       }
       if (t === 'agent_message_chunk' && u.content?.type === 'text' && typeof u.content.text === 'string') {
@@ -1372,7 +1399,9 @@ export class AcpPool {
         for (const [k, v] of this.cancelledAt) if (t - v > this.flavor.cancelSettleMs) this.cancelledAt.delete(k);
         this.cancelledAt.set(sid, t);
       }
-      const grace = delay(this.cancelGraceMs);
+      const rejected = [...(proc.rejections.get(sid) ?? [])];
+      // 拒绝后卡住的那种，CLI 那边本轮早已结束，cancel 基本等不来结果，少等一会
+      const grace = delay(first !== 'abort' && first.reason === 'rejected' ? Math.min(this.cancelGraceMs, 3_000) : this.cancelGraceMs);
       try {
         if (first === 'abort') {
           const r = await Promise.race([done, grace.p]);
@@ -1388,7 +1417,7 @@ export class AcpPool {
           proc.deleteSession(sid);
           throw cancelled();
         }
-        if (second === 'timeout') return { kind: 'stuck', returned: false, reason: first.reason, toolCalls: tools.size };
+        if (second === 'timeout') return { kind: 'stuck', returned: false, reason: first.reason, toolCalls: tools.size, rejected };
         if (second.t === 'err') {
           if (this.isAuthError(second.e)) throw new Error(proc.notLoggedInMsg);
           if (proc.unexpectedExit && !o.signal.aborted && second.e.message !== proc.notLoggedInMsg) {
@@ -1396,7 +1425,20 @@ export class AcpPool {
           }
           throw second.e;
         }
-        return { kind: 'stuck', returned: true, reason: first.reason, toolCalls: tools.size };
+        if (first.reason === 'rejected') {
+          // cancel 之后本轮返回了：当作被拒中断的一轮，交给 run() 的续跑逻辑
+          return {
+            kind: 'done',
+            result: {
+              stopReason: 'cancelled',
+              response: afterToolText.trim() ? afterToolText : allText,
+              toolCalls: tools.size,
+            },
+            rejected,
+            finalText: afterToolText.trim() !== '',
+          };
+        }
+        return { kind: 'stuck', returned: true, reason: first.reason, toolCalls: tools.size, rejected };
       } finally {
         grace.cancel();
       }

@@ -73,6 +73,9 @@
       - 没取消却报 `cancelled`、且本次运行有过拒绝时：最后一次工具调用之后有回答文字，就按 `end_turn` 返回；否则用 `rejectedContinuePrompt` 在同一会话续跑，最多 `MAX_REJECTED_CONTINUES` 次。
       - 预防：只读时在 prompt 里写明「Bash 和写文件的工具不可用，调用会被拒绝并打断本轮」（CodeBuddy 的 `READ_ONLY_NOTE`）。实测加上这句后模型就不再调 Bash 了。
     - 真机测试要专门让模型在只读下「并行跑 shell 和 Grep」，去掉提示语再测一次续跑。
+12c. **并行工具里一个被拒，CLI 吞掉本轮结果、进程从此不再执行 prompt**
+    - 现象（CodeBuddy 2.187.0）：模型并行调两个 Bash，拒绝第一个后 CLI 日志 `Session aborted during interruption loop, skipping remaining 1 tool approval(s)`、会话转 idle，但 `session/prompt` 的结果被 `RESULT: suppressed by interceptorGate` 吞掉，永不返回；第二个工具既没权限请求也没结束事件。旧看门狗在「有工具进行中」时整个关掉，委派无限挂住。同一进程之后的新 prompt 会被 `parkInQueue` 到旧会话队列，也不执行（下一个委派要等 90s 首包看门狗才换进程，看起来像「启动很慢」）。
+    - 修法（`AcpPool` 通用）：本轮拒绝过权限后，看门狗不管有没有进行中的工具都按 `rejectedIdleMs`（默认 45s）计时；触发后发 cancel 短等，返回了就走 12a 的续跑，没返回就排空这个进程、换新进程 `session/load` 原会话再用 `rejectedContinuePrompt` 续跑，次数用完报错。
 12b. **工具参数是流式补齐的，第一帧只有工具名**
     - 现象：CodeBuddy 先发 `rawInput: {}` 的 `tool_call`，再用 `tool_call_update` 逐步补参数（中间是半截值），参数齐了再发一次同 id 的 `tool_call`（`status: pending`，`_meta["codebuddy.ai/toolArgumentsComplete"]`）。工具名在 `_meta["codebuddy.ai/toolName"]`，输出在 `rawOutput: {type:'text', text}`。按第一帧发 `tool_use`，子代理面板就只有「Grep」「Read」，没有参数。
     - 修法：`AcpProgress` 对空参数的工具先挂起，直到收到完整信号、状态离开 `in_progress`、开始新工具或开始输出文字时再发 `tool_use`。新 ACP 后端要用真实事件跑 `AcpProgress` 回放，确认每个工具都带参数。

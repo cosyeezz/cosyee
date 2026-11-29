@@ -1160,6 +1160,84 @@ describe('只读拒绝权限后 CLI 取消整轮：自动续跑', () => {
     expect(children[0].prompts).toHaveLength(1);
   });
 
+  /** 实测 CodeBuddy 2.187.0：并行两个 Bash，拒绝第一个后整轮中止、跳过第二个的审批，session/prompt 永不返回 */
+  const rejectAndHang = (m: Json, c: FakeChild): Reply => {
+    const sid = m.params.sessionId;
+    c.update(sid, { sessionUpdate: 'tool_call', toolCallId: 'b1', title: 'Bash', status: 'pending', rawInput: {} });
+    c.update(sid, { sessionUpdate: 'tool_call', toolCallId: 'b2', title: 'Bash', status: 'pending', rawInput: {} });
+    c.send({
+      jsonrpc: '2.0',
+      id: 901,
+      method: 'session/request_permission',
+      params: { sessionId: sid, options: OPTIONS, toolCall: { toolCallId: 'b1', rawInput: { command: 'ls' }, _meta: { 'codebuddy.ai/toolName': 'Bash' } } },
+    });
+    return 'none';
+  };
+
+  it('并行工具一个被拒后 CLI 吞掉本轮结果：短看门狗触发，排空坏进程，换进程 load 原会话续跑', async () => {
+    let n = 0;
+    const { pool, children, kill } = h({ flavor: rejectFlavor, rejectedIdleMs: 60, cancelGraceMs: 60 }, (m, c) => {
+      if (m.method !== 'session/prompt') return undefined;
+      if (++n === 1) return rejectAndHang(m, c);
+      c.update(m.params.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完成' } });
+      return { result: { stopReason: 'end_turn' } };
+    });
+    const r = await pool.run(runOpts());
+    expect(r).toMatchObject({ stopReason: 'end_turn', response: '完成', sessionId: 's1' });
+    expect(children).toHaveLength(2);
+    expect(children[0].methods()).toContain('session/cancel');
+    expect(children[1].methods()).toContain('session/load');
+    expect(children[1].prompts).toHaveLength(1);
+    expect(children[1].prompts[0].params.prompt[0].text).toBe(rejectedContinuePrompt(['Bash (ls)']));
+    expect(kill).toHaveBeenCalledWith(children[0].pid);
+  });
+
+  it('拒绝后一直卡住：续跑次数用完报错，不无限等', async () => {
+    const { pool, children } = h({ flavor: rejectFlavor, rejectedIdleMs: 30, cancelGraceMs: 30 }, (m, c) =>
+      m.method === 'session/prompt' ? rejectAndHang(m, c) : undefined,
+    );
+    const e = await pool.run(runOpts()).catch((x) => x);
+    expect(e).toBeInstanceOf(BackendError);
+    expect(e.message).toContain('无响应');
+    expect(children).toHaveLength(1 + MAX_REJECTED_CONTINUES);
+  });
+
+  it('拒绝后卡住、cancel 之后本轮返回了：同一进程续跑', async () => {
+    let n = 0;
+    const { pool, children } = h({ flavor: rejectFlavor, rejectedIdleMs: 30 }, (m, c) => {
+      if (m.method === 'session/cancel') {
+        c.reply(c.prompts[0].id, { stopReason: 'cancelled' });
+        return undefined;
+      }
+      if (m.method !== 'session/prompt') return undefined;
+      if (++n === 1) return rejectAndHang(m, c);
+      c.update(m.params.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完成' } });
+      return { result: { stopReason: 'end_turn' } };
+    });
+    const r = await pool.run(runOpts());
+    expect(r).toMatchObject({ stopReason: 'end_turn', response: '完成' });
+    expect(children).toHaveLength(1);
+    expect(children[0].prompts).toHaveLength(2);
+    expect(children[0].methods()).not.toContain('session/load');
+  });
+
+  it('没有拒绝时，有工具进行中照旧不触发看门狗', async () => {
+    const { pool, children } = h({ flavor: rejectFlavor, rejectedIdleMs: 20, idleUpdateMs: 20 }, (m, c) => {
+      if (m.method !== 'session/prompt') return undefined;
+      const sid = m.params.sessionId;
+      c.update(sid, { sessionUpdate: 'tool_call', toolCallId: 't1', title: 'Grep', status: 'in_progress', rawInput: {} });
+      setTimeout(() => {
+        c.update(sid, { sessionUpdate: 'tool_call_update', toolCallId: 't1', status: 'completed' });
+        c.update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '好了' } });
+        c.reply(m.id, { stopReason: 'end_turn' });
+      }, 120);
+      return 'none';
+    });
+    const r = await pool.run(runOpts());
+    expect(r).toMatchObject({ stopReason: 'end_turn', response: '好了' });
+    expect(children[0].methods()).not.toContain('session/cancel');
+  });
+
   it('isRejectedPermission / describeRejectedTool', () => {
     expect(isRejectedPermission({ options: OPTIONS }, { outcome: { outcome: 'selected', optionId: 'reject' } })).toBe(true);
     expect(isRejectedPermission({ options: OPTIONS }, { outcome: { outcome: 'selected', optionId: 'allow' } })).toBe(false);
