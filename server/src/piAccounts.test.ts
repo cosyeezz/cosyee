@@ -70,10 +70,13 @@ function fakeJwt(payload: Record<string, unknown>): string {
 }
 
 let tmp: string;
+/** 本用例里建的 StateStore：删临时目录前先等它们落盘完，免得删完又写出 state.json */
+const stores: StateStore[] = [];
 beforeEach(() => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-pi-acc-'));
 });
 afterEach(async () => {
+  await Promise.all(stores.splice(0).map((s) => s.idle()));
   for (let i = 0; i < 5; i++) {
     try {
       fs.rmSync(tmp, { recursive: true, force: true });
@@ -86,6 +89,7 @@ afterEach(async () => {
 
 function setup(o: Partial<PiAccountsDeps> = {}) {
   const store = new StateStore(path.join(tmp, 'state.json'));
+  stores.push(store);
   const root = path.join(tmp, 'pi-accounts');
   fs.mkdirSync(root, { recursive: true });
   // 假的 Pi 安装：pi-ai 的 providers 目录里放登录模块
