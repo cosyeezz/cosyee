@@ -6,6 +6,10 @@
 //   （ACP 模式下 --disallowedTools 不生效）。
 // - 系统提示词：session/new 的 systemPrompt / _meta 都被忽略，只能拼在新会话第一条 prompt 前面。
 // - 权限：bypassPermissions 对高危命令仍会请求权限，fullAccess 才完全不问；只读用 plan 模式并拒绝所有权限请求。
+//   拒绝一次后这一轮常以 cancelled 结束（模型答完了也照样报 cancelled）：AcpPool 自动续跑或改判 end_turn；
+//   只读 prompt 里还拼了 READ_ONLY_NOTE，告诉模型别调 Bash / 写文件工具（实测加了就不再调）。
+// - 工具事件：第一帧 tool_call 的 rawInput 为空，参数由 tool_call_update 流式补齐，齐了再发一次同 id 的 tool_call；
+//   工具名在 _meta["codebuddy.ai/toolName"]，输出在 rawOutput.text。AcpProgress 等参数齐了再发 tool_use。
 // - 模型：session/set_model；强度：session/set_config_option configId=thought_level，取值是模型 _meta.effortOptions
 //   里的档位（low / medium / high / xhigh / max）或 enabled（模型默认）。
 // - 取消竞态：session/cancel 后立刻发的下一次 prompt 会直接以 cancelled 返回（实测等约 3s 才恢复），
@@ -94,6 +98,26 @@ export function withSystemPrompt(systemPrompt: string | undefined, text: string)
   return `<system-instructions>\n${sp}\n</system-instructions>\n\n${text}`;
 }
 
+/**
+ * 只读会话给模型的说明。CodeBuddy 在 plan 模式下调 Bash 等会请求权限，我们一律拒绝；
+ * 并行调用工具时被拒会让整轮以 cancelled 结束（AcpPool 会自动续跑，但白白多一轮），所以先讲清楚。
+ */
+export const READ_ONLY_NOTE =
+  'This session is read-only. Bash, shell commands and tools that create or modify files are unavailable: ' +
+  'any call to them is rejected and interrupts your turn. Use only read-only tools such as Read, Grep and Glob.';
+
+/** 只读会话的 prompt：新会话把说明放进系统提示，续接 / 崩溃重试（系统提示不会再拼）放在 prompt 前面 */
+export function codebuddyPromptText(
+  text: string,
+  { systemPrompt, readOnly, withSystem }: { systemPrompt?: string; readOnly: boolean; withSystem: boolean },
+): string {
+  if (withSystem) {
+    const sp = readOnly ? [systemPrompt?.trim(), READ_ONLY_NOTE].filter(Boolean).join('\n\n') : systemPrompt;
+    return withSystemPrompt(sp, text);
+  }
+  return readOnly ? `<system-reminder>${READ_ONLY_NOTE}</system-reminder>\n\n${text}` : text;
+}
+
 /** 只读会话（计划模式 / 只读智能体）：权限请求一律拒绝 */
 const readOnlySessions = new Set<string>();
 
@@ -130,7 +154,11 @@ export const codebuddyAcpFlavor: AcpFlavor = {
   spawnCommand: codebuddySpawnSpec,
 
   preparePromptText: (text, { runOptions, isNewSession, isCrashRetry }) =>
-    isNewSession && !isCrashRetry ? withSystemPrompt(runOptions.systemPrompt, text) : text,
+    codebuddyPromptText(text, {
+      systemPrompt: runOptions.systemPrompt,
+      readOnly: !!(runOptions.readOnly || runOptions.agentReadOnly),
+      withSystem: isNewSession && !isCrashRetry,
+    }),
 
   handlePermissionRequest: (params, { sessionId }) =>
     sessionId && readOnlySessions.has(sessionId) ? rejectPermission(params) : defaultPermissionResult(params),

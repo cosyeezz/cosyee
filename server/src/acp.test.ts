@@ -3,7 +3,16 @@ import { PassThrough, Writable } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AcpPool, type AcpPoolOptions, type AcpRunOptions, AgyBackend } from './delegate/acp.js';
 import { AGY_NOT_LOGGED_IN } from './delegate/agy.js';
+import {
+  describeRejectedTool,
+  isRejectedPermission,
+  MAX_REJECTED_CONTINUES,
+  REJECTED_TOOL_OUTPUT,
+  rejectedContinuePrompt,
+} from './delegate/acpPool.js';
+import { agyAcpFlavor } from './delegate/agyAcp.js';
 import { BackendError } from './delegate/backend.js';
+import { rejectPermission } from './delegate/codebuddyAcp.js';
 
 type Json = Record<string, any>;
 type Reply = { result: Json } | { error: Json } | 'none' | undefined;
@@ -1010,5 +1019,153 @@ describe('多账号分桶、模型缓存、hold、移除与默认模型回退', 
 
     pool.stopAccount('agy-1');
     expect(pool.livePids('agy-1')).toEqual([]);
+  });
+});
+
+describe('只读拒绝权限后 CLI 取消整轮：自动续跑', () => {
+  const rejectFlavor = { ...agyAcpFlavor, handlePermissionRequest: (p: Json) => rejectPermission(p) };
+  const OPTIONS = [
+    { kind: 'allow_once', optionId: 'allow' },
+    { kind: 'reject_once', optionId: 'reject' },
+  ];
+  /** 发一个 Bash 权限请求，紧接着以 cancelled 结束本轮（客户端按顺序处理，应答权限在前） */
+  const rejectAndCancel = (m: Json, c: FakeChild, id: number): Reply => {
+    const sid = m.params.sessionId;
+    c.update(sid, { sessionUpdate: 'tool_call', toolCallId: `b${id}`, title: 'Bash', status: 'in_progress', rawInput: {} });
+    c.send({
+      jsonrpc: '2.0',
+      id: 900 + id,
+      method: 'session/request_permission',
+      params: { sessionId: sid, options: OPTIONS, toolCall: { toolCallId: `b${id}`, rawInput: { command: 'git status' }, _meta: { 'codebuddy.ai/toolName': 'Bash' } } },
+    });
+    return { result: { stopReason: 'cancelled' } };
+  };
+
+  it('被拒后同一会话续发说明，续跑成功；被拒工具补失败结果', async () => {
+    let n = 0;
+    const { pool, children } = h({ flavor: rejectFlavor }, (m, c) => {
+      if (m.method !== 'session/prompt') return undefined;
+      if (++n === 1) return rejectAndCancel(m, c, n);
+      c.update(m.params.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完成' } });
+      return { result: { stopReason: 'end_turn' } };
+    });
+    const seen: Json[] = [];
+    const r = await pool.run(runOpts({ onUpdate: (u) => void seen.push(u) }));
+    expect(r).toMatchObject({ stopReason: 'end_turn', response: '完成', sessionId: 's1', toolCalls: 1 });
+    const prompts = children[0].prompts;
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1].params.sessionId).toBe('s1');
+    expect(prompts[1].params.prompt[0].text).toBe(rejectedContinuePrompt(['Bash (git status)']));
+    // 权限应答选的是 reject
+    expect(children[0].msgs.find((x) => x.id === 901 && !x.method)?.result).toEqual({ outcome: { outcome: 'selected', optionId: 'reject' } });
+    expect(seen).toContainEqual({ sessionUpdate: 'tool_call_update', toolCallId: 'b1', status: 'failed', rawOutput: REJECTED_TOOL_OUTPUT });
+    expect(children[0].methods()).not.toContain('session/load');
+  });
+
+  it(`最多续跑 ${MAX_REJECTED_CONTINUES} 次，之后照常以 cancelled 返回`, async () => {
+    let n = 0;
+    const { pool, children } = h({ flavor: rejectFlavor }, (m, c) => (m.method === 'session/prompt' ? rejectAndCancel(m, c, ++n) : undefined));
+    const r = await pool.run(runOpts());
+    expect(r.stopReason).toBe('cancelled');
+    expect(children[0].prompts).toHaveLength(1 + MAX_REJECTED_CONTINUES);
+  });
+
+  it('被拒后模型在同一轮里接着答完、CLI 仍报 cancelled：按 end_turn 返回，不续跑', async () => {
+    const { pool, children } = h({ flavor: rejectFlavor }, (m, c) => {
+      if (m.method !== 'session/prompt') return undefined;
+      const sid = m.params.sessionId;
+      c.update(sid, { sessionUpdate: 'tool_call', toolCallId: 'b1', title: 'Bash', status: 'in_progress', rawInput: {} });
+      c.send({
+        jsonrpc: '2.0',
+        id: 901,
+        method: 'session/request_permission',
+        params: { sessionId: sid, options: OPTIONS, toolCall: { toolCallId: 'b1', rawInput: { command: 'git status' } } },
+      });
+      c.update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '改用 Grep 找到了' } });
+      return { result: { stopReason: 'cancelled' } };
+    });
+    const r = await pool.run(runOpts());
+    expect(r).toMatchObject({ stopReason: 'end_turn', response: '改用 Grep 找到了' });
+    expect(children[0].prompts).toHaveLength(1);
+  });
+
+  it('续跑那一轮答完了、CLI 仍报 cancelled：按 end_turn 返回', async () => {
+    let n = 0;
+    const { pool, children } = h({ flavor: rejectFlavor }, (m, c) => {
+      if (m.method !== 'session/prompt') return undefined;
+      if (++n === 1) return rejectAndCancel(m, c, n);
+      c.update(m.params.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完成' } });
+      return { result: { stopReason: 'cancelled' } };
+    });
+    const r = await pool.run(runOpts());
+    expect(r).toMatchObject({ stopReason: 'end_turn', response: '完成', toolCalls: 1 });
+    expect(children[0].prompts).toHaveLength(2);
+  });
+
+  it('被拒后 cancelled 且最后一次工具调用之后没有回答：续跑而不是当成答完', async () => {
+    let n = 0;
+    const { pool, children } = h({ flavor: rejectFlavor }, (m, c) => {
+      if (m.method !== 'session/prompt') return undefined;
+      if (++n === 1) {
+        c.update(m.params.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '我先看看状态' } });
+        return rejectAndCancel(m, c, n);
+      }
+      c.update(m.params.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完成' } });
+      return { result: { stopReason: 'end_turn' } };
+    });
+    const r = await pool.run(runOpts());
+    expect(r).toMatchObject({ stopReason: 'end_turn', response: '完成' });
+    expect(children[0].prompts).toHaveLength(2);
+  });
+
+  it('没有被拒的权限请求时，cancelled 不续跑', async () => {
+    const { pool, children } = h({ flavor: rejectFlavor }, (m) => (m.method === 'session/prompt' ? { result: { stopReason: 'cancelled' } } : undefined));
+    const r = await pool.run(runOpts());
+    expect(r.stopReason).toBe('cancelled');
+    expect(children[0].prompts).toHaveLength(1);
+  });
+
+  it('放行的权限请求不算被拒', async () => {
+    const { pool, children } = h({}, (m, c) => {
+      if (m.method !== 'session/prompt') return undefined;
+      rejectAndCancel(m, c, 1);
+      return { result: { stopReason: 'cancelled' } };
+    });
+    const r = await pool.run(runOpts());
+    expect(r.stopReason).toBe('cancelled');
+    expect(children[0].prompts).toHaveLength(1);
+    expect(children[0].msgs.find((x) => x.id === 901 && !x.method)?.result).toEqual({ outcome: { outcome: 'selected', optionId: 'allow' } });
+  });
+
+  it('我们主动取消（abort）时不续跑', async () => {
+    const ctl = new AbortController();
+    const { pool, children } = h({ flavor: rejectFlavor }, (m, c) => {
+      if (m.method === 'session/prompt') {
+        const sid = m.params.sessionId;
+        c.send({
+          jsonrpc: '2.0',
+          id: 901,
+          method: 'session/request_permission',
+          params: { sessionId: sid, options: OPTIONS, toolCall: { toolCallId: 'b1', rawInput: { command: 'ls' } } },
+        });
+        return 'none';
+      }
+      if (m.method === 'session/cancel') c.reply(c.prompts[0].id, { stopReason: 'cancelled' });
+      return undefined;
+    });
+    const p = pool.run(runOpts({ signal: ctl.signal })).catch((e) => e);
+    await until(() => children[0]?.msgs.some((x) => x.id === 901 && !x.method));
+    ctl.abort();
+    expect((await p).message).toBe('已取消');
+    expect(children[0].prompts).toHaveLength(1);
+  });
+
+  it('isRejectedPermission / describeRejectedTool', () => {
+    expect(isRejectedPermission({ options: OPTIONS }, { outcome: { outcome: 'selected', optionId: 'reject' } })).toBe(true);
+    expect(isRejectedPermission({ options: OPTIONS }, { outcome: { outcome: 'selected', optionId: 'allow' } })).toBe(false);
+    expect(isRejectedPermission({}, { outcome: { outcome: 'cancelled' } })).toBe(true);
+    expect(isRejectedPermission({}, {})).toBe(false);
+    expect(describeRejectedTool({ toolCall: { title: 'Write', rawInput: { file_path: 'a' } } })).toBe('Write');
+    expect(describeRejectedTool({})).toBe('a tool');
   });
 });

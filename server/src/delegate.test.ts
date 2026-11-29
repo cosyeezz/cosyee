@@ -814,4 +814,55 @@ describe('AcpProgress', () => {
     expect(done[0].message.content[0]).toMatchObject({ content: 'out', is_error: false });
     expect(p.push(upd('c1', { status: 'completed', rawOutput: 'again' }))).toEqual([]);
   });
+
+  // 实测 CodeBuddy 2.187.0：先发空参数的 tool_call，再流式补半截参数，参数齐了重发同 id 的 tool_call（pending）
+  const META = (extra: Json = {}) => ({ _meta: { 'codebuddy.ai/toolName': 'Read', ...extra } });
+  const cbStart = (id: string, title = 'Read') => ({ sessionUpdate: 'tool_call', toolCallId: id, title, kind: 'other', status: 'in_progress', input: {}, rawInput: {}, _meta: { 'codebuddy.ai/toolName': title } });
+  const uses = (evs: Json[]) => evs.filter((e) => e.type === 'assistant').map((e) => e.message.content[0]);
+
+  it('CodeBuddy：参数流式补齐后才发 tool_use，带完整参数和工具名', () => {
+    const p = new AcpProgress('P');
+    expect(p.push(cbStart('r1'))).toEqual([]);
+    expect(p.push(upd('r1', { rawInput: { file_path: 'c:\Users\dane' }, ...META() }))).toEqual([]);
+    expect(p.push(upd('r1', { rawInput: { file_path: 'c:\w\hello.txt' }, ...META() }))).toEqual([]);
+    const ann = p.push({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'r1',
+      status: 'pending',
+      rawInput: { file_path: 'c:\w\hello.txt' },
+      title: 'Read c:\w\hello.txt',
+      kind: 'read',
+      ...META({ 'codebuddy.ai/toolArgumentsComplete': true }),
+    });
+    expect(uses(ann)).toEqual([{ type: 'tool_use', id: 'agy_P_r1', name: 'Read', input: { file_path: 'c:\w\hello.txt' } }]);
+    const done = p.push(upd('r1', { status: 'completed', rawOutput: { type: 'text', text: '   1→hello' } }));
+    expect(done[0].message.content[0]).toMatchObject({ tool_use_id: 'agy_P_r1', content: '   1→hello', is_error: false });
+  });
+
+  it('CodeBuddy：并行两个工具，第二个开始时补发第一个；完成事件直接带出 tool_use 与结果', () => {
+    const p = new AcpProgress('P');
+    p.push(cbStart('b1', 'Bash'));
+    p.push(upd('b1', { rawInput: { command: 'git status' } }));
+    const second = p.push(cbStart('g1', 'Grep'));
+    expect(uses(second)).toEqual([{ type: 'tool_use', id: 'agy_P_b1', name: 'Bash', input: { command: 'git status' } }]);
+    p.push(upd('g1', { rawInput: { pattern: 'needle' } }));
+    const done = p.push(upd('g1', { status: 'completed', rawOutput: { type: 'text', text: 'a.ts:1' } }));
+    expect(done.map((e) => e.type)).toEqual(['assistant', 'user']);
+    expect(uses(done)[0]).toMatchObject({ id: 'agy_P_g1', input: { pattern: 'needle' } });
+  });
+
+  it('等参数的工具：出现文字时先补发；finish 补发后再标已中断', () => {
+    const p = new AcpProgress('P');
+    p.push(cbStart('r1'));
+    p.push(upd('r1', { rawInput: { file_path: 'a.txt' } }));
+    const t = p.push(chunk('好'));
+    expect(t[0]).toMatchObject({ type: 'assistant', message: { content: [{ id: 'agy_P_r1', input: { file_path: 'a.txt' } }] } });
+    expect(t[1].event.type).toBe('message_start');
+
+    const q = new AcpProgress('Q');
+    q.push(cbStart('x1'));
+    const f = q.finish();
+    expect(f.map((e) => e.type)).toEqual(['assistant', 'user']);
+    expect(f[1].message.content[0]).toMatchObject({ content: '已中断', is_error: true });
+  });
 });

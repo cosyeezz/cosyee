@@ -66,6 +66,16 @@
     - 有的 CLI 加了 `-y` 后，对 HIGH 或 CRITICAL 级别的操作仍然会询问（CodeBuddy 就是这样）。无头模式下这种询问会直接卡死。
     - 探测时要专门测一条高危命令，确认它是被拒绝、会卡住，还是有专门的放行参数。
     - CodeBuddy ACP 的 `bypassPermissions` 模式同样会对高危命令发 `request_permission`，要换成 `fullAccess` 才完全不问。只读用 `plan` 模式，并在 `handlePermissionRequest` 里一律拒绝。
+12a. **只读会话拒绝一次权限，整轮被 CLI 取消**
+    - 现象：CodeBuddy 只读会话里模型调 Bash（常和 Grep 并行），我们拒绝权限后，这一轮以 `stopReason: cancelled` 结束、回答为空，委派报「异常结束（cancelled）」。更隐蔽的是，之后模型哪怕答完了，被拒的这一轮和续跑的那一轮也照样报 `cancelled`。被拒的工具也收不到失败结果，界面一直转圈。
+    - 修法（`AcpPool` 通用）：
+      - 记下每轮被拒的工具（`isRejectedPermission`），并给它补一个 `status: failed` 的 `tool_call_update`。
+      - 没取消却报 `cancelled`、且本次运行有过拒绝时：最后一次工具调用之后有回答文字，就按 `end_turn` 返回；否则用 `rejectedContinuePrompt` 在同一会话续跑，最多 `MAX_REJECTED_CONTINUES` 次。
+      - 预防：只读时在 prompt 里写明「Bash 和写文件的工具不可用，调用会被拒绝并打断本轮」（CodeBuddy 的 `READ_ONLY_NOTE`）。实测加上这句后模型就不再调 Bash 了。
+    - 真机测试要专门让模型在只读下「并行跑 shell 和 Grep」，去掉提示语再测一次续跑。
+12b. **工具参数是流式补齐的，第一帧只有工具名**
+    - 现象：CodeBuddy 先发 `rawInput: {}` 的 `tool_call`，再用 `tool_call_update` 逐步补参数（中间是半截值），参数齐了再发一次同 id 的 `tool_call`（`status: pending`，`_meta["codebuddy.ai/toolArgumentsComplete"]`）。工具名在 `_meta["codebuddy.ai/toolName"]`，输出在 `rawOutput: {type:'text', text}`。按第一帧发 `tool_use`，子代理面板就只有「Grep」「Read」，没有参数。
+    - 修法：`AcpProgress` 对空参数的工具先挂起，直到收到完整信号、状态离开 `in_progress`、开始新工具或开始输出文字时再发 `tool_use`。新 ACP 后端要用真实事件跑 `AcpProgress` 回放，确认每个工具都带参数。
 25. **禁用工具的参数在 ACP 下不生效**
     - 现象：CodeBuddy 用 `--acp` 启动时，`--disallowedTools` 被忽略，子代理工具照样可用。
     - 修法：写进账号目录自己的配置文件（CodeBuddy 是 `<acct>/.codebuddy/settings.json` 的 `permissions.deny`），每次 spawn 前都确保写好。

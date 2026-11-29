@@ -182,6 +182,45 @@ const PROGRESS_UPDATES = new Set(['agent_message_chunk', 'agent_thought_chunk', 
 /** 进程意外退出后自动重试一次时，加在原 prompt 前的提示 */
 export const CRASH_RETRY_PREFIX =
   '(Your previous run of this task was interrupted because your process exited unexpectedly. Before continuing, check what has already been done, such as files changed and commands run, and do not repeat completed steps.)\n\n';
+/** 因我们拒绝权限请求而被 CLI 中断的一轮，最多自动续跑几次 */
+export const MAX_REJECTED_CONTINUES = 2;
+/** 被拒工具调用在界面上显示的结果 */
+export const REJECTED_TOOL_OUTPUT = '已拒绝：当前会话只读，不能执行这个工具';
+
+/** 权限请求的应答是否为拒绝（选了 reject_* 选项，或 outcome=cancelled） */
+export function isRejectedPermission(params: Json, result: Json): boolean {
+  const o = result?.outcome;
+  if (!o || typeof o !== 'object') return false;
+  if (o.outcome === 'cancelled') return true;
+  if (o.outcome !== 'selected') return false;
+  const opts: Json[] = Array.isArray(params?.options) ? params.options : [];
+  const kind = opts.find((x) => x?.optionId === o.optionId)?.kind;
+  return typeof kind === 'string' && kind.startsWith('reject');
+}
+
+/** 被拒工具调用的简短描述，如 `Bash (git status)` */
+export function describeRejectedTool(params: Json): string {
+  const tc = params?.toolCall && typeof params.toolCall === 'object' ? params.toolCall : {};
+  const metaName = tc._meta?.['codebuddy.ai/toolName'];
+  const name =
+    (typeof metaName === 'string' && metaName) ||
+    (typeof tc.name === 'string' && tc.name) ||
+    (typeof tc.title === 'string' && tc.title) ||
+    (typeof tc.kind === 'string' && tc.kind) ||
+    'a tool';
+  const cmd = tc.rawInput?.command;
+  return typeof cmd === 'string' && cmd ? `${name} (${cmd.length > 120 ? `${cmd.slice(0, 120)}…` : cmd})` : name;
+}
+
+/** 被拒权限中断一轮之后自动续发的 prompt */
+export function rejectedContinuePrompt(rejected: readonly string[]): string {
+  const list = [...new Set(rejected)].join(', ');
+  return (
+    `(Your previous turn was interrupted because the call to ${list} was rejected: this session is read-only. ` +
+    'Do not use Bash, shell commands or any tool that changes files; use only read-only tools such as Read, Grep and Glob. ' +
+    'Continue the original task from where you stopped and do not repeat steps that already completed.)'
+  );
+}
 
 export function defaultPermissionResult(params: Json): Json {
   const opts: Json[] = Array.isArray(params?.options) ? params.options : [];
@@ -330,6 +369,8 @@ class AcpProc {
   readonly sessions = new Map<string, Session>();
   /** 正在 prompt 的会话 -> update 回调；没有监听者的 update（比如 load 回放）直接丢弃 */
   readonly listeners = new Map<string, (u: Json) => void>();
+  /** sessionId -> 本轮被我们拒绝的工具调用描述（promptOnce 开始时清空，结束时取走） */
+  readonly rejections = new Map<string, string[]>();
   lastActivity: number;
   /** 没有打开会话的起始时间（用于额外进程的 2 分钟空闲回收） */
   emptySince: number | null;
@@ -503,6 +544,21 @@ class AcpProc {
     this.listeners.get(sid)?.(update);
   }
 
+  /** 记下被我们拒绝的工具调用，并给它补一个失败结果（有的 CLI 被拒后不再发这个工具的结束事件，界面会一直转圈） */
+  private noteRejected(sid: string, params: Json): void {
+    const list = this.rejections.get(sid);
+    if (list) list.push(describeRejectedTool(params));
+    else this.rejections.set(sid, [describeRejectedTool(params)]);
+    const callId = params?.toolCall?.toolCallId;
+    if (typeof callId !== 'string' || !callId) return;
+    this.listeners.get(sid)?.({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: callId,
+      status: 'failed',
+      rawOutput: REJECTED_TOOL_OUTPUT,
+    });
+  }
+
   /** agent -> client 的请求：权限走 flavor 策略（默认自动放行），其它方法不支持 */
   private onAgentRequest(m: Json): void {
     if (m.method === 'session/request_permission') {
@@ -510,6 +566,7 @@ class AcpProc {
       const sessionId = typeof m.params?.sessionId === 'string' ? m.params.sessionId : undefined;
       const reply = (result: Json) => {
         if (!this.dead) this.write({ jsonrpc: '2.0', id: m.id, result });
+        if (sessionId && isRejectedPermission(m.params ?? {}, result)) this.noteRejected(sessionId, m.params ?? {});
       };
       const fail = (e: unknown) => {
         if (!this.dead) this.write({ jsonrpc: '2.0', id: m.id, error: { code: -32603, message: errMsg(e) } });
@@ -552,7 +609,14 @@ class AcpProc {
 type WatchdogReason = 'first' | 'idle';
 
 type PromptOutcome =
-  | { kind: 'done'; result: Omit<BackendResult, 'sessionId'> }
+  | {
+      kind: 'done';
+      result: Omit<BackendResult, 'sessionId'>;
+      /** 本轮被我们拒绝的工具调用 */
+      rejected: string[];
+      /** 最后一次工具调用之后模型还输出了回答文字（说明这一轮是答完才结束的） */
+      finalText: boolean;
+    }
   | { kind: 'stuck'; returned: boolean; reason: WatchdogReason; toolCalls: number }
   | { kind: 'crashed'; error: Error; toolCalls: number };
 
@@ -975,6 +1039,8 @@ export class AcpPool {
     let stuckCount = 0;
     let crashed = false;
     let totalToolCalls = 0;
+    let rejectedContinues = 0;
+    let hadRejection = false;
     let isFirstAttempt = true;
     let promptText = this.flavor.preparePromptText
       ? this.flavor.preparePromptText(o.prompt, { runOptions: o, isNewSession: !o.sessionId, isCrashRetry: false })
@@ -996,6 +1062,24 @@ export class AcpPool {
         const out = await this.promptOnce(lease.proc, sid, binPath, o, promptText);
         if (out.kind === 'done') {
           lease.proc.lastActivity = this.now();
+          // 只读会话拒绝了某个工具（实测 CodeBuddy 2.187.0）：被拒的这一轮常常被中断、以 cancelled 结束，
+          // 而且之后哪怕模型把话答完了，这一轮和续跑的一轮也照样报 cancelled。cancel 不是我们发的
+          // （我们发的 cancel 走 abort / 看门狗，到不了这里），所以：
+          // - 最后一次工具调用之后有回答文字：其实是答完了，按 end_turn 返回；
+          // - 否则告诉模型哪里被拒、只能用只读工具，在同一会话上续跑。
+          if (out.rejected.length > 0) hadRejection = true;
+          if (out.result.stopReason === 'cancelled' && hadRejection) {
+            if (out.finalText) {
+              return { ...out.result, stopReason: 'end_turn', toolCalls: totalToolCalls + out.result.toolCalls, sessionId: sid, accountId: account.id };
+            }
+            if (out.rejected.length > 0 && rejectedContinues < MAX_REJECTED_CONTINUES) {
+              rejectedContinues++;
+              totalToolCalls += out.result.toolCalls;
+              if (this.flavor.cancelSettleMs) this.cancelledAt.set(sid, this.now());
+              promptText = rejectedContinuePrompt(out.rejected);
+              continue;
+            }
+          }
           if (this.flavor.shouldReloadAndRetry?.(out.result, { totalToolCalls, reloaded })) {
             reloaded = true;
             await lease.proc.request('session/close', { sessionId: sid }).catch(() => {});
@@ -1196,6 +1280,7 @@ export class AcpPool {
       }, ms);
     };
     armWd(this.firstUpdateMs, 'first');
+    proc.rejections.delete(sid);
     const ab = abortPromise(o.signal);
     proc.listeners.set(sid, (u) => {
       const t = u.sessionUpdate;
@@ -1276,6 +1361,8 @@ export class AcpPool {
             toolCalls: tools.size,
             ...(usage && typeof usage === 'object' ? { usage } : {}),
           },
+          rejected: proc.rejections.get(sid) ?? [],
+          finalText: afterToolText.trim() !== '',
         };
       }
       // 取消或卡死：都先发 cancel，再等 prompt 返回
@@ -1317,6 +1404,7 @@ export class AcpPool {
       clearWd();
       ab.off();
       proc.listeners.delete(sid);
+      proc.rejections.delete(sid);
     }
   }
 

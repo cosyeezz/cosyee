@@ -22,6 +22,7 @@ import {
   codebuddyAcpFlavor,
   nearestEffort,
   parseCodeBuddyModels,
+  READ_ONLY_NOTE,
   rejectPermission,
   toDelegateModels,
   withSystemPrompt,
@@ -217,6 +218,20 @@ describe('codebuddyAcpFlavor', () => {
     expect(prep('x', { runOptions: ro, isNewSession: true, isCrashRetry: false } as any)).toContain('SP');
     expect(prep('x', { runOptions: ro, isNewSession: false, isCrashRetry: false } as any)).toBe('x');
     expect(prep('x', { runOptions: ro, isNewSession: true, isCrashRetry: true } as any)).toBe('x');
+    // 只读：新会话说明进系统提示；续接 / 崩溃重试放在 prompt 前面
+    const rdo = { systemPrompt: 'SP', agentReadOnly: true } as any;
+    const first = prep('x', { runOptions: rdo, isNewSession: true, isCrashRetry: false } as any);
+    expect(first).toBe(`<system-instructions>
+SP
+
+${READ_ONLY_NOTE}
+</system-instructions>
+
+x`);
+    expect(prep('x', { runOptions: rdo, isNewSession: false, isCrashRetry: false } as any)).toBe(`<system-reminder>${READ_ONLY_NOTE}</system-reminder>
+
+x`);
+    expect(prep('x', { runOptions: { readOnly: true } as any, isNewSession: true, isCrashRetry: false } as any)).toContain(READ_ONLY_NOTE);
     const retry = codebuddyAcpFlavor.shouldReloadAndRetry!;
     expect(retry({ stopReason: 'cancelled', toolCalls: 0 } as any, { reloaded: false } as any)).toBe(true);
     expect(retry({ stopReason: 'cancelled', toolCalls: 2 } as any, { reloaded: false } as any)).toBe(false);

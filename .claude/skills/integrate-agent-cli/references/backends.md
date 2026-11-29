@@ -48,6 +48,8 @@
 - **权限**：
   - `bypassPermissions` 对高危命令仍会请求权限，要用 `session/set_mode fullAccess` 才完全不问。
   - 只读用 `plan` 模式，并拒绝所有 `request_permission`。
+  - 拒绝一次权限后，这一轮常以 `cancelled` 结束；模型答完了也照样报 `cancelled`。`AcpPool` 会自动续跑或改判为 `end_turn`，只读 prompt 里也加了 `READ_ONLY_NOTE`（见 pitfalls 12a）。
+- **工具事件**：参数流式补齐，第一帧 `rawInput` 为空；工具名在 `_meta["codebuddy.ai/toolName"]`，输出在 `rawOutput.text`（见 pitfalls 12b）。
 - **禁用工具**：ACP 模式下 `--disallowedTools` 不生效。改为写 `<acct>/.codebuddy/settings.json` 的 `permissions.deny`，禁掉 Agent、Team*、A2A*、Workflow 等。
 - **系统提示词**：`session/new` 的 `systemPrompt` 和 `_meta` 都会被忽略，只能拼在新会话第一条 prompt 前面（`preparePromptText`）。
 - **模型和强度**：
