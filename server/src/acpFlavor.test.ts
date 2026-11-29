@@ -6,6 +6,8 @@ import {
   AcpBackend,
   AcpPool,
   AcpRpcError,
+  DEFAULT_PROMPTS_PER_PROC,
+  MAX_DELEGATES_PER_CWD,
   type AcpAccountRef,
   type AcpFlavor,
   type AcpPoolOptions,
@@ -429,6 +431,55 @@ describe('通用 AcpFlavor 抽象', () => {
     const r3 = await pool.run({ binPath: 'mockcli', cwd: process.cwd(), prompt: 'x', sessionId: sid, signal: new AbortController().signal });
     expect(r3.stopReason).toBe('end_turn');
     expect(Date.now() - t0).toBeLessThan(250);
+  });
+
+  it('maxPromptsPerProc：flavor 设 1 时每个委派各用一个进程，同工作区最多 MAX_DELEGATES_PER_CWD 个并发，其余排队', async () => {
+    const held: Array<{ c: FakeChild; id: number }> = [];
+    const { pool, children } = harness(createFakeFlavor({ maxPromptsPerProc: 1 }), {}, (m, c) => {
+      if (m.method === 'session/prompt') {
+        held.push({ c, id: m.id });
+        return 'none';
+      }
+      return undefined;
+    });
+    pools.push(pool);
+    const n = MAX_DELEGATES_PER_CWD + 1;
+    const runs = Array.from({ length: n }, (_, i) =>
+      pool.run({ binPath: 'mockcli', cwd: process.cwd(), prompt: `p${i}`, signal: new AbortController().signal }),
+    );
+    await vi.waitFor(() => expect(held.length).toBe(MAX_DELEGATES_PER_CWD));
+    expect(children.length).toBe(MAX_DELEGATES_PER_CWD);
+    // 每个进程上只有一个 prompt
+    expect(new Set(held.map((h) => h.c)).size).toBe(MAX_DELEGATES_PER_CWD);
+    // 第 13 个在排队：放掉一个才轮到它，并复用空出来的进程
+    held[0]!.c.reply(held[0]!.id, { stopReason: 'end_turn' });
+    await vi.waitFor(() => expect(held.length).toBe(n));
+    expect(children.length).toBe(MAX_DELEGATES_PER_CWD);
+    expect(held[n - 1]!.c).toBe(held[0]!.c);
+    for (const h of held.slice(1)) h.c.reply(h.id, { stopReason: 'end_turn' });
+    const rs = await Promise.all(runs);
+    expect(rs.every((r) => r.stopReason === 'end_turn')).toBe(true);
+  });
+
+  it('maxPromptsPerProc 缺省：一个进程同时跑 DEFAULT_PROMPTS_PER_PROC 个，满了再开进程，总数同样封顶', async () => {
+    const held: Array<{ c: FakeChild; id: number }> = [];
+    const { pool, children } = harness(createFakeFlavor(), {}, (m, c) => {
+      if (m.method === 'session/prompt') {
+        held.push({ c, id: m.id });
+        return 'none';
+      }
+      return undefined;
+    });
+    pools.push(pool);
+    const runs = Array.from({ length: MAX_DELEGATES_PER_CWD + 1 }, (_, i) =>
+      pool.run({ binPath: 'mockcli', cwd: process.cwd(), prompt: `p${i}`, signal: new AbortController().signal }),
+    );
+    await vi.waitFor(() => expect(held.length).toBe(MAX_DELEGATES_PER_CWD));
+    expect(children.length).toBe(MAX_DELEGATES_PER_CWD / DEFAULT_PROMPTS_PER_PROC);
+    held[0]!.c.reply(held[0]!.id, { stopReason: 'end_turn' });
+    await vi.waitFor(() => expect(held.length).toBe(MAX_DELEGATES_PER_CWD + 1));
+    for (const h of held.slice(1)) h.c.reply(h.id, { stopReason: 'end_turn' });
+    await Promise.all(runs);
   });
 
   it('AcpBackend 通用后端：availability / accountAvailability / run / prewarm / hold', async () => {

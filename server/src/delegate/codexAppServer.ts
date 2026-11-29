@@ -467,7 +467,8 @@ export class CodexPool {
     this.idleUpdateMs = opts.idleUpdateMs ?? 600_000;
     this.cancelGraceMs = opts.cancelGraceMs ?? 10_000;
     this.requestTimeoutMs = opts.requestTimeoutMs ?? 60_000;
-    this.maxPromptsPerProc = opts.maxPromptsPerProc ?? 8;
+    // 同一账号同一工作区最多同时 12 个委派：4 线程 / 进程 × 3 进程
+    this.maxPromptsPerProc = opts.maxPromptsPerProc ?? 4;
     this.maxProcsPerCwd = opts.maxProcsPerCwd ?? 3;
     this.baseEnv = opts.baseEnv ?? process.env;
   }

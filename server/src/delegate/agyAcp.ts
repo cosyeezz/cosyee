@@ -29,11 +29,15 @@ const NO_MODEL_RE = /plan model not specified/i;
 const QUOTA_RE = /^\s*(?:⚠️?\s*)?Individual quota reached\b/i;
 const RESETS_RE = /Resets in\s+([0-9hms ]+?)\s*\.?\s*$/i;
 
-/** 回答只有额度提示时的报错文案；不是额度提示返回 null */
+/** 账号被封：同样以 end_turn 回一句「⚠ This service has been disabled in this account for violation of Terms of Service. …」 */
+const DISABLED_RE = /^\s*(?:⚠️?\s*)?This service has been disabled in this account\b/i;
+
+/** 回答只有额度提示 / 封号提示时的报错文案；都不是返回 null */
 export function agyQuotaError(response: string, account: AcpAccountRef): string | null {
   const text = response.trim();
-  if (!QUOTA_RE.test(text)) return null;
   const who = account.id === DEFAULT_ID ? 'Antigravity 账号' : `Antigravity 账号「${account.label || account.id}」`;
+  if (DISABLED_RE.test(text)) return `${who}已被 Google 停用（违反服务条款）：请换一个账号，或按提示提交申诉`;
+  if (!QUOTA_RE.test(text)) return null;
   const resets = RESETS_RE.exec(text)?.[1]?.trim();
   return `${who}额度已用完${resets ? `，约 ${resets} 后重置` : ''}：请换一个账号或稍后再试`;
 }

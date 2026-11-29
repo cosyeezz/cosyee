@@ -12,6 +12,8 @@
 //   工具名在 _meta["codebuddy.ai/toolName"]，输出在 rawOutput.text。AcpProgress 等参数齐了再发 tool_use。
 // - 模型：session/set_model；强度：session/set_config_option configId=thought_level，取值是模型 _meta.effortOptions
 //   里的档位（low / medium / high / xhigh / max）或 enabled（模型默认）。
+// - 并发：同一进程只能同时跑一个 prompt，第二个会话的 prompt 立刻空返回 end_turn、第一个的结果被吞，
+//   所以 maxPromptsPerProc=1，多个委派各用各的进程。
 // - 取消竞态：session/cancel 后立刻发的下一次 prompt 会直接以 cancelled 返回（实测等约 3s 才恢复），
 //   所以 cancelSettleMs=3000：同一会话取消后先等够再发；仍遇到「没取消却 cancelled 且没跑工具」就 close + load 再发一次。
 import { DELEGATE_EFFORTS, type DelegateEffort, type DelegateModel } from '@cosyee/shared';
@@ -130,6 +132,10 @@ export const codebuddyAcpFlavor: AcpFlavor = {
 
   // 子代理不做工具权限拦截：全部放行
   handlePermissionRequest: (params) => defaultPermissionResult(params),
+
+  // 同进程两个会话同时 prompt：第二个立刻空返回 end_turn，第一个的结果被吞、永不返回（实测 2.187.0）。
+  // 一个进程只跑一个 prompt，并行靠多开进程
+  maxPromptsPerProc: 1,
 
   // 取消后立刻在同一会话上 prompt 会直接返回 cancelled（实测需等约 3s），先等它收尾
   cancelSettleMs: 3_000,

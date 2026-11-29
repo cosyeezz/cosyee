@@ -184,6 +184,9 @@ export const dshAcpFlavor: AcpFlavor = {
   spawnArgs: (account) => dshAccountArgs(homeOf(account)),
   spawnEnv: (account) => dshAccountEnv(homeOf(account)),
 
+  // 同进程多会话并发没验证过（CodeBuddy 就不支持，会吞结果）：保守起见一个进程只跑一个 prompt，并行靠多开进程
+  maxPromptsPerProc: 1,
+
   loadSessionMethod: 'session/resume',
   sessionModels: (res) => (Array.isArray(res?.configOptions) ? { configOptions: res.configOptions } : undefined),
 

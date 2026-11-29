@@ -1265,6 +1265,13 @@ describe('agy 额度用完：回答只有额度提示时按出错结束', () => 
     expect(agyQuotaError('', { id: 'a1', dir: '/x' })).toBeNull();
   });
 
+  it('agyQuotaError 识别账号被停用（违反服务条款）的提示', () => {
+    const DISABLED = '\n⚠ This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.\n';
+    expect(agyQuotaError(DISABLED, { id: 'a1', dir: '/x' })).toBe('Antigravity 账号「a1」已被 Google 停用（违反服务条款）：请换一个账号，或按提示提交申诉');
+    expect(agyQuotaError(DISABLED, { id: 'default', dir: null })).toContain('Antigravity 账号已被 Google 停用');
+    expect(agyQuotaError('日志里提到 This service has been disabled in this account 这句话', { id: 'a1', dir: '/x' })).toBeNull();
+  });
+
   it('pool 把额度提示变成 BackendError，带会话与账号', async () => {
     const { pool } = h({ flavor: agyAcpFlavor }, (m, c) => {
       if (m.method !== 'session/prompt') return undefined;

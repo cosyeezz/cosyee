@@ -153,6 +153,12 @@ export interface AcpFlavor {
   preparePromptText?(text: string, ctx: { runOptions: AcpRunOptions; isNewSession: boolean; isCrashRetry: boolean }): string;
   /** agent -> client 的 session/request_permission 应答策略；缺省自动放行 */
   handlePermissionRequest?(params: Json, ctx: { sessionId?: string; account: AcpAccountRef; variant: string }): Json | Promise<Json>;
+  /**
+   * 单个进程最多同时跑几个 prompt（不同会话）；缺省 DEFAULT_PROMPTS_PER_PROC。
+   * CLI 不支持同进程多会话并发时设 1，靠多开进程并行（实测 CodeBuddy 2.187.0：第二个 prompt 立刻空返回 end_turn，
+   * 第一个的 session/prompt 结果被吞、永不返回）。
+   */
+  maxPromptsPerProc?: number;
   /** 会话被 session/cancel 之后，下一次在同一会话上 prompt 前至少等多久（毫秒）。
    *  CodeBuddy 取消后立刻再发 prompt 会直接返回 cancelled，需要等它把上一轮收尾；缺省 0 */
   cancelSettleMs?: number;
@@ -182,6 +188,10 @@ export interface AcpFlavor {
 
 const isWin = process.platform === 'win32';
 const STDERR_TAIL_BYTES = 4 * 1024;
+/** 同一账号、同一工作区最多同时跑几个委派（超出的排队等空位） */
+export const MAX_DELEGATES_PER_CWD = 12;
+/** 支持同进程多会话并发的 CLI，单个进程默认同时跑几个 prompt */
+export const DEFAULT_PROMPTS_PER_PROC = 4;
 /** 算作「有进度」的 update 类型，其它（usage_update 等）不算 */
 const PROGRESS_UPDATES = new Set(['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update', 'plan']);
 /** 进程意外退出后自动重试一次时，加在原 prompt 前的提示 */
@@ -290,9 +300,9 @@ export interface AcpPoolBaseOptions {
   requestTimeoutMs?: number;
   /** 模型列表为空（冷启动竞态）时的重试间隔 */
   modelsRetryMs?: number;
-  /** 单个进程最多同时跑几个 prompt，默认 8 */
+  /** 单个进程最多同时跑几个 prompt；默认取 flavor.maxPromptsPerProc，再缺省 DEFAULT_PROMPTS_PER_PROC */
   maxPromptsPerProc?: number;
-  /** 单个工作区最多起几个进程，默认 3 */
+  /** 单个工作区（同账号）最多起几个进程；默认 MAX_DELEGATES_PER_CWD / 单进程并发数（向上取整） */
   maxProcsPerCwd?: number;
   /** 委派进程完成 initialize 就绪时回调 */
   onProcReady?: (accountId: string, pid: number) => void;
@@ -680,8 +690,8 @@ export class AcpPool {
     this.cancelGraceMs = opts.cancelGraceMs ?? 10_000;
     this.requestTimeoutMs = opts.requestTimeoutMs ?? 60_000;
     this.modelsRetryMs = opts.modelsRetryMs ?? 1_000;
-    this.maxPromptsPerProc = opts.maxPromptsPerProc ?? 8;
-    this.maxProcsPerCwd = opts.maxProcsPerCwd ?? 3;
+    this.maxPromptsPerProc = Math.max(1, opts.maxPromptsPerProc ?? opts.flavor.maxPromptsPerProc ?? DEFAULT_PROMPTS_PER_PROC);
+    this.maxProcsPerCwd = opts.maxProcsPerCwd ?? Math.ceil(MAX_DELEGATES_PER_CWD / this.maxPromptsPerProc);
     this.onProcReady = opts.onProcReady;
     this.onRunFinished = opts.onRunFinished;
   }
