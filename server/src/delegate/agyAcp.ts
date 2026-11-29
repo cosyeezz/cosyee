@@ -25,6 +25,19 @@ export function notLoggedInMessage(account: AcpAccountRef): string {
 /** agy 冷启动竞态：会话建立时模型配置为空，prompt 立即以文字报这个错 */
 const NO_MODEL_RE = /plan model not specified/i;
 
+/** 账号额度用完：agy 不报错，而是以 end_turn 回一句「⚠ Individual quota reached. … Resets in 3h36m4s.」 */
+const QUOTA_RE = /^\s*(?:⚠️?\s*)?Individual quota reached\b/i;
+const RESETS_RE = /Resets in\s+([0-9hms ]+?)\s*\.?\s*$/i;
+
+/** 回答只有额度提示时的报错文案；不是额度提示返回 null */
+export function agyQuotaError(response: string, account: AcpAccountRef): string | null {
+  const text = response.trim();
+  if (!QUOTA_RE.test(text)) return null;
+  const who = account.id === DEFAULT_ID ? 'Antigravity 账号' : `Antigravity 账号「${account.label || account.id}」`;
+  const resets = RESETS_RE.exec(text)?.[1]?.trim();
+  return `${who}额度已用完${resets ? `，约 ${resets} 后重置` : ''}：请换一个账号或稍后再试`;
+}
+
 export const agyAcpFlavor: AcpFlavor = {
   id: 'agy',
   label: 'Antigravity',
@@ -43,6 +56,8 @@ export const agyAcpFlavor: AcpFlavor = {
     systemPrompt ? { _meta: { antigravity: { systemPrompt: { append: systemPrompt } } } } : undefined,
 
   notLoggedInMessage,
+
+  resultError: (result, account) => agyQuotaError(result.response, account),
 
   shouldReloadAndRetry: (result, { totalToolCalls, reloaded }) =>
     !reloaded && totalToolCalls === 0 && result.toolCalls === 0 && NO_MODEL_RE.test(result.response),

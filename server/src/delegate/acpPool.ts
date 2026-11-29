@@ -158,6 +158,11 @@ export interface AcpFlavor {
   cancelSettleMs?: number;
   /** prompt 正常返回后是否需要 close + load 重试一次（例如 agy 冷启动 plan model not specified） */
   shouldReloadAndRetry?(result: Omit<BackendResult, 'sessionId'>, ctx: { totalToolCalls: number; reloaded: boolean }): boolean;
+  /**
+   * prompt 正常返回、但回答其实是 CLI 的报错文字（例如 agy 额度用完时以 end_turn 回一句「Individual quota reached」）：
+   * 返回要报给用户的错误，委派按出错结束，不把这句话当成子代理的回答；缺省不检查
+   */
+  resultError?(result: Omit<BackendResult, 'sessionId'>, account: AcpAccountRef): string | null;
   /** stderr 内容是否表明认证失败；缺省匹配 /Authentication required/i */
   isAuthStderr?(stderrTail: string): boolean;
   /** JSON-RPC 错误或异常是否属于认证失败；缺省检查 data.category === 'auth' 及常见文案 */
@@ -1096,6 +1101,8 @@ export class AcpPool {
             lastSessionRes = await this.loadSession(lease.proc, sid, binPath, o);
             continue;
           }
+          const resultErr = this.flavor.resultError?.(out.result, account);
+          if (resultErr) throw new BackendError(resultErr, sid, account.id);
           return { ...out.result, toolCalls: totalToolCalls + out.result.toolCalls, sessionId: sid, accountId: account.id };
         }
         if (out.kind === 'crashed') {

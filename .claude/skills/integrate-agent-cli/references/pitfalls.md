@@ -52,6 +52,10 @@
    - 现象：CodeBuddy 发完 `session/cancel` 后，立刻在同一会话上 prompt，会直接以 `cancelled` 返回、内容为空。即使 close + load 再试一次也一样，约 3 秒后才恢复。
    - 修法：给 flavor 设 `cancelSettleMs`。`AcpPool` 会记下每个会话的取消时间，下次 prompt 前等够（可被 abort 打断）。
    - 真机测试要覆盖「abort 后马上续接同一会话」。
+9b. **报错写在回答里、以 end_turn 结束**
+   - 现象：agy 账号额度用完时，prompt 照常以 `end_turn` 返回，回答只有一句「⚠ Individual quota reached. … Resets in 3h36m4s.」。委派因此被标成「完成」，结果就是这句话。
+   - 修法：flavor 的 `resultError` 检查回答，认出是报错就返回文案，`AcpPool` 会抛 `BackendError`，委派按出错结束（agy 的是 `agyQuotaError`）。
+   - 新 CLI 真机测试时要用额度用完、未登录的账号各跑一次，看报错是走协议的 error，还是写在回答文字里。
 
 ## 沙箱、权限与递归
 

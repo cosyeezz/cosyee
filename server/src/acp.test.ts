@@ -10,7 +10,7 @@ import {
   REJECTED_TOOL_OUTPUT,
   rejectedContinuePrompt,
 } from './delegate/acpPool.js';
-import { agyAcpFlavor } from './delegate/agyAcp.js';
+import { agyAcpFlavor, agyQuotaError } from './delegate/agyAcp.js';
 import { BackendError } from './delegate/backend.js';
 
 type Json = Record<string, any>;
@@ -1251,5 +1251,29 @@ describe('只读拒绝权限后 CLI 取消整轮：自动续跑', () => {
     expect(isRejectedPermission({}, {})).toBe(false);
     expect(describeRejectedTool({ toolCall: { title: 'Write', rawInput: { file_path: 'a' } } })).toBe('Write');
     expect(describeRejectedTool({})).toBe('a tool');
+  });
+});
+
+describe('agy 额度用完：回答只有额度提示时按出错结束', () => {
+  const QUOTA = '\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h36m4s.\n';
+
+  it('agyQuotaError 识别额度提示并带上重置时间；普通回答不受影响', () => {
+    expect(agyQuotaError(QUOTA, { id: 'default', dir: null })).toBe('Antigravity 账号额度已用完，约 3h36m4s 后重置：请换一个账号或稍后再试');
+    expect(agyQuotaError(QUOTA, { id: 'a1', dir: '/x', label: '工作号' })).toContain('Antigravity 账号「工作号」额度已用完');
+    expect(agyQuotaError('Individual quota reached.', { id: 'a1', dir: '/x' })).toBe('Antigravity 账号「a1」额度已用完：请换一个账号或稍后再试');
+    expect(agyQuotaError('结论：没有问题。Individual quota reached 只是日志里的一句', { id: 'a1', dir: '/x' })).toBeNull();
+    expect(agyQuotaError('', { id: 'a1', dir: '/x' })).toBeNull();
+  });
+
+  it('pool 把额度提示变成 BackendError，带会话与账号', async () => {
+    const { pool } = h({ flavor: agyAcpFlavor }, (m, c) => {
+      if (m.method !== 'session/prompt') return undefined;
+      c.update(m.params.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: QUOTA } });
+      return { result: { stopReason: 'end_turn' } };
+    });
+    const e = await pool.run(runOpts()).catch((x) => x);
+    expect(e).toBeInstanceOf(BackendError);
+    expect(e.message).toContain('额度已用完');
+    expect(e.sessionId).toBe('s1');
   });
 });
