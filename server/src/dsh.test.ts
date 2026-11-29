@@ -47,6 +47,8 @@ import { Trash } from './trash.js';
 import { StateStore, Workspaces } from './workspaces.js';
 
 let tmp: string;
+/** 本用例里建的 StateStore：删临时目录前先等它们落盘完，免得删完又写出 state.json */
+const stores: StateStore[] = [];
 const savedRoot = process.env.COSYEE_DSH_ACCOUNTS_DIR;
 beforeEach(() => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-dsh-'));
@@ -55,6 +57,7 @@ beforeEach(() => {
 afterEach(async () => {
   if (savedRoot === undefined) delete process.env.COSYEE_DSH_ACCOUNTS_DIR;
   else process.env.COSYEE_DSH_ACCOUNTS_DIR = savedRoot;
+  await Promise.all(stores.splice(0).map((s) => s.idle()));
   for (let i = 0; i < 10; i++) {
     try {
       fs.rmSync(tmp, { recursive: true, force: true });
@@ -455,6 +458,7 @@ function fakePlatform(): FakePlatform {
 
 function setup(over: Partial<ConstructorParameters<typeof DshAccounts>[0]> = {}) {
   const store = new StateStore(path.join(tmp, 'state.json'));
+  stores.push(store);
   const plat = fakePlatform();
   let running = 0;
   const changed = vi.fn();
