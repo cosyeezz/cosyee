@@ -1,6 +1,6 @@
 // 前端访问后端的唯一入口。UI 组件只调用这里的函数；开发阶段可以用 web/src/mock 下的数据代替。
 import type {
-  AgyAccountList, BrowserHistoryItem, CodeBuddyAccountList, CodeBuddyLoginMethod, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, AccountMode, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, LedgerBackend, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SkillContent, SkillMode, SpeechKind, SpeechStatus, SubagentConfig, SubagentState, TtsPrepared, SubagentCost, ToolStats, UsageInfo, Workspace,
+  AgyAccountList, BrowserHistoryItem, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, AccountMode, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, LedgerBackend, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SkillContent, SkillMode, SpeechKind, SpeechStatus, SubagentConfig, SubagentState, TtsPrepared, SubagentCost, ToolStats, UsageInfo, Workspace,
 } from '@cosyee/shared';
 import { localPathHref } from '@cosyee/shared';
 import type {
@@ -222,6 +222,17 @@ export const api = {
   removeCodeBuddyAccount: (id: string) => reqDetailed<{ ok: true }>('POST', '/api/codebuddy-accounts/remove', { id }),
   dedupeCodeBuddyAccounts: () => req<AccountDedupeResult>('POST', '/api/codebuddy-accounts/dedupe', {}),
   setCodeBuddyLabel: (id: string, label: string) => req<{ ok: true }>('POST', '/api/codebuddy-accounts/label', { id, label }),
+  /** DeepSeek Harness 多账号：列表、切换、登录（DeepSeek 账号网页登录 / API Key）、取消、移除、去重、改备注名 */
+  dshAccounts: (refresh = false) =>
+    req<DshAccountList>('GET', refresh ? '/api/dsh-accounts?refresh=1' : '/api/dsh-accounts'),
+  switchDshAccount: (id: string) => req<{ ok: true }>('POST', '/api/dsh-accounts/switch', { id }),
+  startDshLogin: (o: { method: DshLoginMethod; label?: string; accountId?: string; apiKey?: string; baseUrl?: string }) =>
+    reqDetailed<AccountLogin>('POST', '/api/dsh-accounts/login', o),
+  dshLogin: (loginId: string) => reqDetailed<AccountLogin>('GET', `/api/dsh-accounts/login/${encodeURIComponent(loginId)}`),
+  cancelDshLogin: (loginId: string) => req<{ ok: true }>('POST', `/api/dsh-accounts/login/${encodeURIComponent(loginId)}/cancel`, {}),
+  removeDshAccount: (id: string) => reqDetailed<{ ok: true }>('POST', '/api/dsh-accounts/remove', { id }),
+  dedupeDshAccounts: () => req<AccountDedupeResult>('POST', '/api/dsh-accounts/dedupe', {}),
+  setDshLabel: (id: string, label: string) => req<{ ok: true }>('POST', '/api/dsh-accounts/label', { id, label }),
   /** OpenAI Codex 多账号：列表、切换、登录（设备码 / 浏览器 / API Key）、取消、移除、去重、改备注名 */
   codexAccounts: (refresh = false) =>
     req<CodexAccountList>('GET', refresh ? '/api/codex-accounts?refresh=1' : '/api/codex-accounts'),

@@ -687,6 +687,8 @@ export class Manager {
   /** 计算指定后端账号的计费类型（账本用） */
   private resolveLedgerAccountKind(backend: LedgerBackend, accountId: string, claudeDir?: string | null): LedgerAccountKind {
     if (backend === 'agy' || backend === 'codebuddy') return 'subscription';
+    // DeepSeek 只有按量计费（开放平台账号余额 / API Key）
+    if (backend === 'dsh') return 'api';
     if (backend === 'codex') {
       try {
         return this.codexAccountKind?.(accountId) ?? 'subscription';
@@ -1820,6 +1822,11 @@ export class Manager {
   /** 通知所有前端：CodeBuddy 账号列表 / 当前账号 / 登录状态 / 观测到的额度变了 */
   notifyCodeBuddy(): void {
     this.broadcast({ t: 'codebuddy.changed' });
+  }
+
+  /** 通知所有前端：DeepSeek Harness 账号 / 登录 / 余额变了 */
+  notifyDsh(): void {
+    this.broadcast({ t: 'dsh.changed' });
   }
 
   /** 通知所有前端：子代理配置 / 代理类型开关 / 后端可用性变了 */

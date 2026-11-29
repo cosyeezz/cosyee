@@ -5,7 +5,7 @@
 // 颜色阈值沿用输入框里的额度面板（severity：normal / warning / critical → 主题色 / 警告色 / 危险色）。
 // 进度条第一次出现时从 0 长到目标值（transform: scaleX + @starting-style），数据刷新时从当前值平滑过渡，减少动态效果时不动。
 import type { CSSProperties, ReactNode } from 'react';
-import type { AgyQuota, CodeBuddyQuotaObserved, CodexQuota, KiroBalance, UsageInfo, UsageSeverity } from '@cosyee/shared';
+import type { AgyQuota, CodeBuddyQuotaObserved, CodexQuota, DshAccountEntry, DshQuota, DshWallet, KiroBalance, UsageInfo, UsageSeverity } from '@cosyee/shared';
 import { limitShortTitle, resetBrief, resetShort } from '../usage/format';
 import { formatAbsoluteTime, formatRelativeTime } from './formatTime';
 
@@ -271,6 +271,75 @@ export function CodeBuddyQuotaView({ quota, now }: { quota: readonly CodeBuddyQu
     </span>
   );
   return <QuotaLines windows={ws} now={now} footer={footer} />;
+}
+
+const CURRENCY_SIGN: Record<string, string> = { CNY: '¥', USD: '$' };
+
+/** 金额：¥12.34 / $0.50；未知币种写成「12.34 XXX」 */
+export function formatMoney(amount: number, currency: string): string {
+  const sign = CURRENCY_SIGN[currency.toUpperCase()];
+  const n = amount.toFixed(2);
+  return sign ? `${amount < 0 ? '-' : ''}${sign}${Math.abs(amount).toFixed(2)}` : `${n} ${currency}`;
+}
+
+/** DeepSeek 余额是否告急：接口说不可用，或所有钱包都花光了 */
+export function dshBalanceLow(q: DshQuota): boolean {
+  return q.available === false || (q.wallets.length > 0 && q.wallets.every((w) => w.total <= 0));
+}
+
+const walletDetail = (w: DshWallet): string =>
+  [
+    w.toppedUp !== null ? `充值 ${formatMoney(w.toppedUp, w.currency)}` : null,
+    w.granted !== null && w.granted > 0 ? `赠送 ${formatMoney(w.granted, w.currency)}` : null,
+  ].filter(Boolean).join(' · ');
+
+/** DeepSeek 账号弹层里的一行：「余额 ¥12.34 · 按量计费」；没有余额信息时不显示 */
+export function DshBalanceBrief({ a }: { a: DshAccountEntry }) {
+  const q = a.quota;
+  if (!q || !q.wallets.length) return null;
+  const low = dshBalanceLow(q);
+  const tip = q.wallets.map((w) => `${formatMoney(w.total, w.currency)}${walletDetail(w) ? `（${walletDetail(w)}）` : ''}`).join('，');
+  return (
+    <span className={`cz-acctq-brief cz-acctq-bal${low ? ' is-critical' : ''}`} title={`DeepSeek 按量计费，账户余额 ${tip}`}>
+      <span className="cz-acctq__name">余额</span>
+      <span className="cz-acctq-bal__amt">{q.wallets.map((w) => formatMoney(w.total, w.currency)).join(' / ')}</span>
+      <span className="cz-acctq-bal__note">{low ? '余额不足' : '按量计费'}</span>
+    </span>
+  );
+}
+
+/**
+ * DeepSeek 账号的余额（管理面板 / 悬浮卡）：每个币种一行「余额 ¥12.34 · 充值 ¥10.34 · 赠送 ¥2.00」，
+ * 底部注明更新时间；DeepSeek 按量计费，没有百分比额度。自定义 Base URL 的 API Key 不查余额。
+ */
+export function DshQuotaView({ a, now }: { a: DshAccountEntry; now?: number }) {
+  const q = a.quota;
+  if (a.baseUrl) {
+    return <span className="cz-acctq__hint" title={`请求发往 ${a.baseUrl}，不是 DeepSeek 官方地址，不查询余额`}>自定义地址 · 不查询余额</span>;
+  }
+  if (!q) {
+    return a.loggedIn === null ? <LinesSkeleton /> : <span className="cz-acctq__hint">暂无余额信息 · 按量计费</span>;
+  }
+  if (!q.wallets.length) return <span className="cz-acctq__hint">账户没有余额 · 按量计费</span>;
+  const low = dshBalanceLow(q);
+  const ago = formatRelativeTime(q.fetchedAt, now);
+  return (
+    <span className="cz-acctq-lines">
+      {q.wallets.map((w) => {
+        const detail = walletDetail(w);
+        return (
+          <span key={w.currency} className={`cz-acctq-bal cz-acctq-bal--line${low ? ' is-critical' : ''}`}>
+            <span className="cz-acctq__name">余额</span>
+            <span className="cz-acctq-bal__amt">{formatMoney(w.total, w.currency)}</span>
+            {detail && <span className="cz-acctq-bal__note" title={detail}>{detail}</span>}
+          </span>
+        );
+      })}
+      <span className="cz-acctq__updated" title={`更新于 ${formatAbsoluteTime(q.fetchedAt)}`}>
+        {low ? '余额不足，委派可能失败 · ' : ''}{ago === '刚刚' ? '刚刚更新' : `${ago}更新`} · 按量计费
+      </span>
+    </span>
+  );
 }
 
 /** Kiro 账号的额度（管理面板）；失败时显示「额度读取失败」 */

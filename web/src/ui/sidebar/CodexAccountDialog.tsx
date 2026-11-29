@@ -73,7 +73,7 @@ export function CodexAccountDialog({
   const reloginId = relogin?.id ?? (resume && pending(resume) && resume.accountId ? resume.accountId : null);
   const reloginTitle = relogin?.title ?? reloginId;
 
-  const [method, setMethod] = useState<CodexLoginMethod>(() => resume?.method ?? (remote ? 'deviceAuth' : 'chatgpt'));
+  const [method, setMethod] = useState<CodexLoginMethod>(() => (resume?.method as CodexLoginMethod | undefined) ?? (remote ? 'deviceAuth' : 'chatgpt'));
   const [label, setLabel] = useState('');
   const [apiKey, setApiKey] = useState('');
   const [login, setLogin] = useState<AccountLogin | null>(resume ?? null);

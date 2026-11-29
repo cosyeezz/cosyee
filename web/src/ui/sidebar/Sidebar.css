@@ -690,6 +690,34 @@
 /* 字段是纵向 flex：上面的 flex: 1 1 0 会把输入框高度压成 0 再按内容撑开（只剩约 20px），这里恢复固定高度 */
 .cz-acct-dlg__field > .cz-acct-dlg__input { flex: none; }
 .cz-acct-dlg__btns { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: var(--sp-2); }
+.cz-acct-dlg__input.is-invalid, .cz-acct-dlg__input.is-invalid:focus { border-color: var(--danger); }
+/* DeepSeek API Key 的「自定义 Base URL」折叠项：箭头转 90°，展开内容从上方轻轻落下 */
+.cz-dsh-adv {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: calc(-1 * var(--sp-1)) 0;
+  padding: 2px 4px 2px 2px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: none;
+  color: var(--text-3);
+  font: inherit;
+  font-size: var(--fs-xs);
+  cursor: pointer;
+  transition: color 150ms var(--ease-out), background-color 150ms var(--ease-out);
+}
+.cz-dsh-adv:hover { color: var(--text-2); background: var(--bg-hover); }
+.cz-dsh-adv:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.cz-dsh-adv svg { transition: transform 200ms var(--ease-out); }
+.cz-dsh-adv.is-open svg { transform: rotate(90deg); }
+.cz-dsh-adv__body {
+  transition: opacity 200ms var(--ease-out), transform 200ms var(--ease-out);
+}
+@starting-style { .cz-dsh-adv__body { opacity: 0; transform: translateY(-4px); } }
+.cz-dsh-adv__hint { font-size: 11px; line-height: 1.4; color: var(--text-3); }
+.cz-dsh-adv__hint.is-error { color: var(--danger); }
 
 /* 拆分布局：标题、按钮栏固定，只有中间内容滚动（映射表很长时也随时能保存）；
    内容区左右用负外边距贴到面板边，滚动条在面板边缘，输入框的聚焦描边不会被裁 */
@@ -1380,6 +1408,14 @@
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
+/* DeepSeek 按量计费：没有百分比，只显示余额（金额用等宽数字，余额告急变危险色） */
+.cz-acctq-bal { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+.cz-acctq-bal > .cz-acctq__name { flex: none; }
+.cz-acctq-bal__amt { flex: none; font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; transition: color 200ms var(--ease-out); }
+.cz-acctq-bal__note { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.cz-acctq-bal.is-critical .cz-acctq-bal__amt { color: var(--danger); }
+.cz-acctq-bal.is-critical .cz-acctq-bal__note { color: color-mix(in srgb, var(--danger) 80%, var(--text-3)); }
+.cz-acctq-bal--line .cz-acctq__name { width: 3.4em; }
 .cz-acctq-lines--loading { gap: 4px; }
 .cz-acctq-lines--loading .cz-acctq__skel { height: 10px; border-radius: 3px; }
 @media (hover: none), (pointer: coarse) {

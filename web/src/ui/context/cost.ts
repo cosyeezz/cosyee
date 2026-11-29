@@ -7,7 +7,7 @@ import {
   type SubagentAccountOption, type SubagentConfig, type SubagentCost, type SubagentRun, type Turn, type UsageBilling,
 } from '@cosyee/shared';
 
-export type CostSource = 'main' | 'native' | 'claude' | 'codex' | 'agy' | 'codebuddy';
+export type CostSource = 'main' | 'native' | 'claude' | 'codex' | 'agy' | 'codebuddy' | 'dsh';
 export type SubagentCostSource = Exclude<CostSource, 'main'>;
 
 /** 单个子代理运行的花费摘要（用于点击打开浮层） */
@@ -122,7 +122,7 @@ const usageOf = (p: CachePoint, fallbackModel?: string) => ({
 
 const emptyTurn = (turn: number): TurnCost => ({ turn, main: ZERO_COST, sub: ZERO_COST, requests: 0, subRuns: 0 });
 
-const emptyBySource = (): Record<CostSource, number> => ({ main: 0, native: 0, claude: 0, codex: 0, agy: 0, codebuddy: 0 });
+const emptyBySource = (): Record<CostSource, number> => ({ main: 0, native: 0, claude: 0, codex: 0, agy: 0, codebuddy: 0, dsh: 0 });
 
 /** 推断一个 SubagentRun 的来源后端 */
 function inferRunSource(run: SubagentRun, cfg?: SubagentConfig | null): SubagentCostSource {
@@ -337,7 +337,7 @@ export function sessionCost(inp: CostInput): SessionCost {
         hasNonSubBilling = true;
       }
     }
-    for (const src of ['native', 'claude', 'codex', 'agy', 'codebuddy'] as const) {
+    for (const src of ['native', 'claude', 'codex', 'agy', 'codebuddy', 'dsh'] as const) {
       if (bySource[src] <= 0) continue;
       const flag = subBillBySource[src];
       if (flag?.sub) {
@@ -410,7 +410,7 @@ export const COST_KINDS: { key: keyof CostParts; label: string; hint: string }[]
   { key: 'input', label: '未缓存输入', hint: '没命中也没写入缓存的输入' },
 ];
 
-/** 花费的六个来源（分段条与图例共用；颜色复用 ContextPanel.css 变量） */
+/** 花费的七个来源（分段条与图例共用；颜色复用 ContextPanel.css 变量） */
 export const COST_SOURCES: { key: CostSource; label: string; color: string }[] = [
   { key: 'main', label: '主线程', color: 'var(--cz-ctx-messages)' },
   { key: 'native', label: '原生子代理', color: 'var(--cz-ctx-sys-tools)' },
@@ -418,4 +418,5 @@ export const COST_SOURCES: { key: CostSource; label: string; color: string }[] =
   { key: 'codex', label: 'Codex', color: 'var(--cz-ctx-skills)' },
   { key: 'agy', label: 'Antigravity', color: 'var(--cz-ctx-agents)' },
   { key: 'codebuddy', label: 'CodeBuddy', color: 'var(--cz-ctx-mcp-tools)' },
+  { key: 'dsh', label: 'DeepSeek', color: 'var(--cz-ctx-dsh)' },
 ];

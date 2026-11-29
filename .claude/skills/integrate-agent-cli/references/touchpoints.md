@@ -64,17 +64,19 @@
 
 ## ACP 类 CLI 的快捷路线
 
-如果 CLI 支持 ACP，后端本体就不用从头写了：新建 `delegate/<id>Acp.ts`，实现一个 `AcpFlavor`（定义在 `delegate/acpPool.ts`），再 `new AcpBackend` / `new AcpPool` 即可。可以参考 `agyAcp.ts` 和 `codebuddyAcp.ts`。flavor 提供的钩子：
+如果 CLI 支持 ACP，后端本体就不用从头写了：新建 `delegate/<id>Acp.ts`，实现一个 `AcpFlavor`（定义在 `delegate/acpPool.ts`），再 `new AcpBackend` / `new AcpPool` 即可。可以参考 `agyAcp.ts`、`codebuddyAcp.ts` 和 `dshAcp.ts`。flavor 提供的钩子：
 
-- 启动：`spawnArgs`、`spawnEnv`、`spawnCommand`（node 脚本入口用 node 直接跑）
-- 会话：`initializeParams`、`newSessionParams`、`loadSessionParams`、`configureSession`（模式、模型、强度）
+- 启动：`spawnArgs`、`spawnEnv`、`spawnCommand`（node 脚本入口用 node 直接跑）、`resolveBin`
+- 进程变体：`variantOf`（按运行参数分进程，池子键为 `账号 + 变体`；DSH 的权限模式只能用环境变量设，只读 / 可写各起一个进程）
+- 会话：`initializeParams`、`newSessionParams`、`loadSessionParams`、`loadSessionMethod`（续聊方法名，默认 `session/load`，DSH 用 `session/resume`）、`sessionModels`（从 new / resume 的响应里取模型选项缓存，DSH 读 `configOptions`）、`configureSession`（模式、模型、强度）
 - 提示词：`preparePromptText`（系统提示词被忽略时拼在首条 prompt 前）
 - 权限：`handlePermissionRequest`（只读时拒绝）
 - 重试与认证：`shouldReloadAndRetry`、`cancelSettleMs`、`isAuthStderr`、`isAuthError`、`notLoggedInMessage`
-- 模型与用量：`parseModels`、`createUsageAdapter`
+- 模型与用量：`parseModels`、`createUsageAdapter`。用量适配器（`AcpUsageAdapter`）另有两个可选钩子：`wants(sessionUpdate)` 声明还要吃哪些 update（比如带 messageId 的消息块），`settle()` 在 prompt 返回后异步补精确点（DSH 读会话日志）
+- 文案：`cliMissingMessage`、`cliUnavailableReason`、`noAccountMessage`、`notLoggedInReason`、`accountNotFoundReason`、`accountRemovedReason`
 
 ## 推荐顺手重构
 
-CodeBuddy 接入时，`runner.ts`（`backendFor`、`anyAvailableBackend`）、`manager.ts`（`subagentState`）和 `http.ts`（backend 白名单）已经改成遍历 `DELEGATE_BACKEND_IDS` 或查 `delegateBackends`。`server.ts` 里的 `delegateAccounts`、`delegateModels`、`heldAccountsFor` 仍然按后端分支写，因为各后端的账号形状不同，暂不强行抽象。下次接入前先 `git grep "'codebuddy'"`，看还剩哪些写死的分支。
+CodeBuddy 接入时，`runner.ts`（`backendFor`、`anyAvailableBackend`）、`manager.ts`（`subagentState`）和 `http.ts`（backend 白名单）已经改成遍历 `DELEGATE_BACKEND_IDS` 或查 `delegateBackends`。`server.ts` 里的 `delegateAccounts`、`delegateModels`、`heldAccountsFor` 仍然按后端分支写，因为各后端的账号形状不同，暂不强行抽象。下次接入前先 `git grep "'dsh'"`（或 `'codebuddy'`），看还剩哪些写死的分支。
 
 每次接入都要在 `server.ts`、`runner.ts`、`manager.ts`、`http.ts` 的三元表达式和白名单里各补一个分支。碰到这些地方就改成查 `delegateBackends` 映射或 `DELEGATE_BACKEND_IDS`，这样以后再接新后端，「必改·装配」这一节会越来越短。改完后更新本文件。

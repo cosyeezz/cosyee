@@ -6,8 +6,8 @@
 //   GET /api/ledger/windows?backend=&account=&kind=   → LedgerWindowList（按 end 倒序）
 //   GET /api/ledger/windows/:id（id 需 encodeURIComponent） → LedgerWindowDetail；不存在 404
 
-/** 发出请求的后端：claude = Claude CLI（主会话 / 原生子代理 / Claude 委派，含 API 与 Kiro 账号）；codex / agy / codebuddy = 委派后端 */
-export type LedgerBackend = 'claude' | 'codex' | 'agy' | 'codebuddy';
+/** 发出请求的后端：claude = Claude CLI（主会话 / 原生子代理 / Claude 委派，含 API 与 Kiro 账号）；codex / agy / codebuddy / dsh = 委派后端 */
+export type LedgerBackend = 'claude' | 'codex' | 'agy' | 'codebuddy' | 'dsh';
 
 /** 账号计费类型：subscription = 订阅额度（Claude Pro/Max、Codex Plus/Pro、Antigravity）；api = API Key / 中转；kiro = Kiro credits */
 export type LedgerAccountKind = 'subscription' | 'api' | 'kiro';

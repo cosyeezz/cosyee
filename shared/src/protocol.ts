@@ -189,9 +189,9 @@ export interface CliModelList {
 export type SubagentMode = 'native' | 'delegate';
 export const SUBAGENT_MODES: readonly SubagentMode[] = ['native', 'delegate'];
 
-/** 委派后端：claude = Claude CLI（无头 claude -p）；agy = Antigravity（agy acp）；codex = OpenAI Codex（codex app-server）；codebuddy = 腾讯 CodeBuddy Code（codebuddy --acp） */
-export type DelegateBackendId = 'claude' | 'agy' | 'codex' | 'codebuddy';
-export const DELEGATE_BACKEND_IDS: readonly DelegateBackendId[] = ['claude', 'agy', 'codex', 'codebuddy'];
+/** 委派后端：claude = Claude CLI（无头 claude -p）；agy = Antigravity（agy acp）；codex = OpenAI Codex（codex app-server）；codebuddy = 腾讯 CodeBuddy Code（codebuddy --acp）；dsh = DeepSeek Harness（dsh --profile acp） */
+export type DelegateBackendId = 'claude' | 'agy' | 'codex' | 'codebuddy' | 'dsh';
+export const DELEGATE_BACKEND_IDS: readonly DelegateBackendId[] = ['claude', 'agy', 'codex', 'codebuddy', 'dsh'];
 
 /**
  * 委派路线：某个代理类型由哪个后端的哪个账号、用什么模型执行。
@@ -200,6 +200,7 @@ export const DELEGATE_BACKEND_IDS: readonly DelegateBackendId[] = ['claude', 'ag
  * - agy：accountId 是 AgyAccountEntry.id；model 是基础模型（DelegateModel.value），null = 用 agy 自己的默认；effort null = 默认。
  * - codex：accountId 是 CodexAccountEntry.id；model 是模型 id，null = 用该账号的默认模型；effort null = 默认（支持 DelegateEffort）。
  * - codebuddy：accountId 是 CodeBuddyAccountEntry.id；model 是模型 id，null = 用该账号的默认模型；effort null = 默认（按模型支持的档位就近取）。
+ * - dsh：accountId 是 DshAccountEntry.id；model 是模型名（如 deepseek-v4-pro），null = 用 dsh 的默认模型；effort null = 默认（off / low / high / max 就近取）。
  * 生效优先级：类型自己的路线 > 智能体定义里的 model / effort > 默认路线。
  */
 export interface SubagentRoute {
@@ -275,7 +276,7 @@ export interface SubagentAccountOption {
   /** 显示名（备注名 > 登录名） */
   label: string;
   /** 分组：Claude 订阅 / API / Kiro / Antigravity / Codex */
-  group: 'claude' | 'api' | 'kiro' | 'agy' | 'codex' | 'codebuddy';
+  group: 'claude' | 'api' | 'kiro' | 'agy' | 'codex' | 'codebuddy' | 'dsh';
 }
 
 export interface SubagentState {
@@ -476,9 +477,30 @@ export interface CodeBuddyCliStatus {
   job: { kind: 'install' | 'update'; state: 'running' | 'failed'; error: string | null } | null;
 }
 
-/** 本机组件：Claude CLI、kiro.rs 引擎、Antigravity CLI、Codex CLI、内置浏览器（agent-browser）、cosyee 服务端 */
-export type ComponentId = 'claude' | 'kiro' | 'agy' | 'codex' | 'codebuddy' | 'browser' | 'server';
-export const COMPONENT_IDS: readonly ComponentId[] = ['claude', 'kiro', 'agy', 'codex', 'codebuddy', 'browser', 'server'];
+/** DeepSeek Harness（dsh）本体的版本与运行情况；字段语义同 CodexCliStatus */
+export interface DshCliStatus {
+  installed: boolean;
+  /** COSYEE_DSH 指定的程序：只显示，不安装 / 升级 */
+  custom: boolean;
+  /** 安装方式：npm 全局包 / 自定义路径；没装为 undefined */
+  installKind?: 'npm' | 'custom';
+  version: string | null;
+  /** npm 上的最新版；没查过或查不到 = null */
+  latest: string | null;
+  updateAvailable: boolean;
+  checkedAt: number | null;
+  checkError: string | null;
+  /** 本机 Node.js 版本低于 dsh 要求（>= 24.9）时的提示；满足为 null */
+  nodeError?: string | null;
+  /** Cosyee 持有的 dsh acp 常驻进程数，其中正在执行任务的数量 */
+  processes: number;
+  busy: number;
+  job: { kind: 'install' | 'update'; state: 'running' | 'failed'; error: string | null } | null;
+}
+
+/** 本机组件：Claude CLI、kiro.rs 引擎、Antigravity CLI、Codex CLI、CodeBuddy Code、DeepSeek Harness、内置浏览器（agent-browser）、cosyee 服务端 */
+export type ComponentId = 'claude' | 'kiro' | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'browser' | 'server';
+export const COMPONENT_IDS: readonly ComponentId[] = ['claude', 'kiro', 'agy', 'codex', 'codebuddy', 'dsh', 'browser', 'server'];
 
 /** 本机组件的版本与自动更新状态（GET /api/components） */
 export interface ComponentStatus {
@@ -608,8 +630,8 @@ export interface KiroStatus {
 export interface AccountLogin {
   /** 设备码登录（Kiro）时要在网页上核对的验证码 */
   userCode?: string | null;
-  /** Codex 登录方式（其它后端不给） */
-  method?: CodexLoginMethod;
+  /** 登录方式：Codex 为 CodexLoginMethod，DeepSeek Harness 为 DshLoginMethod（其它后端不给） */
+  method?: CodexLoginMethod | DshLoginMethod;
   loginId: string;
   status: 'starting' | 'waiting' | 'done' | 'failed';
   /** 浏览器没自动打开时手动打开的登录页 */
@@ -795,6 +817,68 @@ export interface CodeBuddyAccountList {
   duplicates?: number;
 }
 
+/**
+ * DeepSeek Harness 登录方式：
+ * - account = DeepSeek 开放平台账号（浏览器授权，扣账号余额）；
+ * - apiKey = DeepSeek API Key（可选自定义 Base URL，如兼容 Anthropic 接口的中转）。
+ */
+export type DshLoginMethod = 'account' | 'apiKey';
+
+/** DeepSeek 一个币种的余额（元 / 美元）；total = 充值 + 赠送 */
+export interface DshWallet {
+  currency: string;
+  total: number;
+  /** 赠送余额；未知为 null */
+  granted: number | null;
+  /** 充值余额；未知为 null */
+  toppedUp: number | null;
+}
+
+/** DeepSeek 账户余额（按量计费，没有百分比额度） */
+export interface DshQuota {
+  wallets: DshWallet[];
+  /** 余额是否足够继续调用（API Key 的 is_available）；未知为 null */
+  available: boolean | null;
+  /** 采集时间，毫秒时间戳 */
+  fetchedAt: number;
+}
+
+/** DeepSeek Harness 账号列表里的一项；委派任务用。不含令牌 / API Key；邮箱只用来显示。 */
+export interface DshAccountEntry {
+  /** 在 Cosyee 里登录的账号 id（各自独立的 DSH_HOME）；没有「本机默认账号」 */
+  id: string;
+  /** 用户起的备注名；没填为空，界面显示邮箱 / 手机号 */
+  label: string;
+  /** 套餐名：DeepSeek 都是按量计费，恒为 null */
+  plan: string | null;
+  /** 凭据有效（探测过）为 true；没有凭据或已失效为 false；还没探测且无法从凭据判断为 null */
+  loggedIn: boolean | null;
+  /** 新的委派任务用这个账号 */
+  active: boolean;
+  /** 恒为 false（字段保留与其它账号列表对齐） */
+  isDefault: boolean;
+  /** 正在用该账号执行的委派任务数 */
+  running: number;
+  /** 开放平台账号的邮箱或打码手机号；API Key 账号为 null */
+  email?: string | null;
+  /** 登录方式；未知为 null */
+  authMode?: DshLoginMethod | null;
+  /** API Key 账号的自定义 Base URL（只显示 origin）；官方地址为 null */
+  baseUrl?: string | null;
+  /** 余额；还没读到 / 读取失败 / 自定义 Base URL 为 null */
+  quota?: DshQuota | null;
+}
+
+export interface DshAccountList {
+  /** 本机装了 dsh；没装时 list 为空，不能添加 */
+  installed: boolean;
+  list: DshAccountEntry[];
+  /** 当前正在进行的登录，没有为 null */
+  login: AccountLogin | null;
+  /** list() 去重时隐藏的重复条目数（同一个真实账号添加了多次）；没有时省略或为 0 */
+  duplicates?: number;
+}
+
 export interface PickedItem {
   path: string;
   kind: 'file' | 'folder';
@@ -899,7 +983,7 @@ export interface SubagentCost {
   /** meta 里的 agentType，如 general-purpose / web-fetch；压缩等内部任务可能没有 */
   agentType?: string;
   /** 来源后端：native = 原生 Claude 子代理；其余为委派后端 */
-  source?: 'native' | 'claude' | 'codex' | 'agy' | 'codebuddy';
+  source?: 'native' | 'claude' | 'codex' | 'agy' | 'codebuddy' | 'dsh';
   /** 有 usage 的请求数 */
   requests: number;
   /** 能定价的请求的花费 */
@@ -1508,6 +1592,8 @@ export type ServerMsg =
   | { t: 'agy.changed' }
   | { t: 'codex.changed' }
   | { t: 'codebuddy.changed' }
+  /** DeepSeek Harness 账号列表 / 当前账号 / 登录状态 / 余额变了 */
+  | { t: 'dsh.changed' }
   /** 子代理配置或可用性变了（任一窗口改了设置、开关了代理类型、后端装上 / 卸载 / 登录状态变化）：前端重新 GET /api/subagents */
   | { t: 'subagents.changed' }
   /** 2FA 条目 / 分组 / 标签 / 同步状态变化：前端重新 GET /api/2fa/data */

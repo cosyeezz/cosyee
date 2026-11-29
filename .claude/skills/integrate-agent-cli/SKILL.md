@@ -1,6 +1,6 @@
 ---
 name: integrate-agent-cli
-description: "把一个新的第三方 Agent CLI（如 Qwen Code、Gemini CLI、Kimi CLI、OpenCode 等）完整接入 Cosyee 作为子代理 / 委派后端（delegate backend），包括多账号登录、登录态与可用性、额度、委派运行、组件安装升级、用量账本和全套 UI。流程沉淀自 Claude、Antigravity(agy)、Codex、CodeBuddy 四次接入。Use when the user asks to 接入 / 支持 / 集成某个 CLI 作为子代理、委派后端、新的 agent 后端，或评估「能不能接入 xxx CLI」。"
+description: "把一个新的第三方 Agent CLI（如 Qwen Code、Gemini CLI、Kimi CLI、OpenCode 等）完整接入 Cosyee 作为子代理 / 委派后端（delegate backend），包括多账号登录、登录态与可用性、额度、委派运行、组件安装升级、用量账本和全套 UI。流程沉淀自 Claude、Antigravity(agy)、Codex、CodeBuddy、DeepSeek Harness(dsh) 五次接入。Use when the user asks to 接入 / 支持 / 集成某个 CLI 作为子代理、委派后端、新的 agent 后端，或评估「能不能接入 xxx CLI」。"
 user-invocable: true
 argument-hint: "[CLI 名称或 npm 包名]"
 ---
@@ -21,6 +21,7 @@ argument-hint: "[CLI 名称或 npm 包名]"
 | `codex` | app-server v2 JSON-RPC | 常驻池 `CodexPool` | `CODEX_HOME` + 凭据强制存文件 | **最完整**：账号、登录（OAuth/设备码/API Key）、额度、组件、账本，全部以它为准 |
 | `agy` | ACP | 常驻池 `AcpPool` | `--gemini-dir` + `--app-data-dir` | ACP 协议、只有总量的用量怎么分摊、额度从 language server 取 |
 | `codebuddy` | ACP | 通用 `AcpPool` + `codebuddyAcpFlavor` | 账号目录当假 home（`USERPROFILE`/`HOME`）+ `CODEBUDDY_CONFIG_DIR` | **ACP 类首选模板**：只写一个 flavor；复制本机登录、空目录网页登录、无额度接口时从用量帧观测额度、取消收尾等待 |
+| `dsh` | ACP | 通用 `AcpPool` + `dshAcpFlavor`，按只读 / 可写分变体进程 | `DSH_HOME` 指向账号目录 + `--patch` 插件覆盖层 | 自建 OAuth PKCE 本机回调登录 + API Key（可自定义 Base URL）、余额查询、权限只能用环境变量设时怎么分进程、精确用量从会话日志补（`settle`） |
 | `claude` | `-p` stream-json | 每次短进程 | 和主会话共用凭据 | stream-json 事件翻译（`ClaudeStreamTranslator`）、`armResultGrace` |
 
 ## 参考资料（按阶段读，不要一次全读）

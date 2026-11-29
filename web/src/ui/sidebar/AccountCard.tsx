@@ -6,14 +6,14 @@ import {
   type CSSProperties, type FocusEvent, type PointerEvent, type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
-import type { AccountEntry, AgyAccountEntry, ApiModelMap, ApiModelTarget, CodeBuddyAccountEntry, CodexAccountEntry } from '@cosyee/shared';
+import type { AccountEntry, AgyAccountEntry, ApiModelMap, ApiModelTarget, CodeBuddyAccountEntry, CodexAccountEntry, DshAccountEntry } from '@cosyee/shared';
 import { BrandIcon, type BrandKind } from '../icons/BrandIcon';
 import { viewportBounds } from '../layout/viewport';
 import { reducedMotion } from '../motion/reduced';
 import { leavingProps, usePresence } from '../motion/usePresence';
 import { loginExpiry, subscriptionEstimate } from '../usage/format';
-import { AccountQuota, AgyQuotaView, CodeBuddyQuotaView, CodexQuotaView, codexWindows, KiroQuotaView, type KiroBalanceState, type QuotaState } from './AccountQuota';
-import { agyTitle, claudeKind, codebuddyTitle, codexPlan, codexTitle, entryTitle, PlanChip, planChip } from './accountParts';
+import { AccountQuota, AgyQuotaView, CodeBuddyQuotaView, CodexQuotaView, DshQuotaView, codexWindows, KiroQuotaView, type KiroBalanceState, type QuotaState } from './AccountQuota';
+import { agyTitle, claudeKind, codebuddyTitle, codexPlan, codexTitle, dshTitle, entryTitle, PlanChip, planChip } from './accountParts';
 import { formatFullTime } from './formatTime';
 import {
   COLD_DELAY_MS, computePosition, ensureModalityListeners, isKeyboardFocus, LEAVE_GRACE_MS, WARM_DELAY_MS, WARM_WINDOW_MS,
@@ -390,6 +390,29 @@ export function CodeBuddyCardBody({ a, now }: { a: CodeBuddyAccountEntry; now: n
       active={a.active}
       status={a.active ? '新委派使用' : '可切换'}
       quota={<CodeBuddyQuotaView quota={a.quota} now={now} />}
+      facts={facts}
+    />
+  );
+}
+
+export function DshCardBody({ a, now }: { a: DshAccountEntry; now: number }) {
+  const title = dshTitle(a);
+  const facts: Fact[] = [];
+  if (a.email && a.email !== title) facts.push({ label: '账号', value: a.email });
+  facts.push({ label: '登录方式', value: a.authMode === 'apiKey' ? 'API Key' : 'DeepSeek 账号' });
+  if (a.baseUrl) facts.push({ label: '请求地址', value: a.baseUrl });
+  facts.push({ label: '计费', value: '按量计费（从账户余额扣）' });
+  if (a.loggedIn === false) facts.push({ label: '登录状态', value: a.authMode === 'apiKey' ? 'API Key 已失效' : '需要重新登录' });
+  facts.push({ label: '委派任务', value: a.running > 0 ? `${a.running} 个执行中` : '没有执行中的' });
+  return (
+    <Body
+      brand="dsh"
+      group="DeepSeek"
+      title={title}
+      plan={a.plan}
+      active={a.active}
+      status={a.active ? '新委派使用' : '可切换'}
+      quota={<DshQuotaView a={a} now={now} />}
       facts={facts}
     />
   );

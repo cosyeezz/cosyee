@@ -101,6 +101,8 @@ CREATE INDEX IF NOT EXISTS idx_snapshots_lookup ON snapshots (backend, account, 
 CREATE INDEX IF NOT EXISTS idx_snapshots_at ON snapshots (at);
 `;
 
+// token：同为估算或同为精确时取较大值；估算 → 精确时以精确值为准（估算点常把整段上下文算进 input，取 max 会多记）；
+// 已经是精确值时，迟到的估算点不覆盖。estimated 一旦精确就不再回到估算。
 const UPSERT_REQUEST_SQL = `
 INSERT INTO requests (
   backend, id, at, account, account_kind, session, layer, agent, tool_use_id,
@@ -115,15 +117,15 @@ ON CONFLICT(backend, id) DO UPDATE SET
   tool_use_id = COALESCE(excluded.tool_use_id, requests.tool_use_id),
   model = COALESCE(excluded.model, requests.model),
   effort = COALESCE(excluded.effort, requests.effort),
-  input = MAX(requests.input, excluded.input),
-  create5m = MAX(requests.create5m, excluded.create5m),
-  create1h = MAX(requests.create1h, excluded.create1h),
-  read = MAX(requests.read, excluded.read),
-  output = MAX(requests.output, excluded.output),
-  reasoning = MAX(requests.reasoning, excluded.reasoning),
+  input = CASE WHEN requests.estimated = 1 AND excluded.estimated = 0 THEN excluded.input WHEN requests.estimated = 0 AND excluded.estimated = 1 THEN requests.input ELSE MAX(requests.input, excluded.input) END,
+  create5m = CASE WHEN requests.estimated = 1 AND excluded.estimated = 0 THEN excluded.create5m WHEN requests.estimated = 0 AND excluded.estimated = 1 THEN requests.create5m ELSE MAX(requests.create5m, excluded.create5m) END,
+  create1h = CASE WHEN requests.estimated = 1 AND excluded.estimated = 0 THEN excluded.create1h WHEN requests.estimated = 0 AND excluded.estimated = 1 THEN requests.create1h ELSE MAX(requests.create1h, excluded.create1h) END,
+  read = CASE WHEN requests.estimated = 1 AND excluded.estimated = 0 THEN excluded.read WHEN requests.estimated = 0 AND excluded.estimated = 1 THEN requests.read ELSE MAX(requests.read, excluded.read) END,
+  output = CASE WHEN requests.estimated = 1 AND excluded.estimated = 0 THEN excluded.output WHEN requests.estimated = 0 AND excluded.estimated = 1 THEN requests.output ELSE MAX(requests.output, excluded.output) END,
+  reasoning = CASE WHEN requests.estimated = 1 AND excluded.estimated = 0 THEN excluded.reasoning WHEN requests.estimated = 0 AND excluded.estimated = 1 THEN requests.reasoning ELSE MAX(requests.reasoning, excluded.reasoning) END,
   fast = excluded.fast,
   us_geo = excluded.us_geo,
-  estimated = excluded.estimated
+  estimated = MIN(requests.estimated, excluded.estimated)
 `;
 
 const INSERT_SNAPSHOT_SQL = `

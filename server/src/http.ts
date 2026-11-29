@@ -8,6 +8,7 @@ import zlib from 'node:zlib';
 import { EXEC_CODE_LIMIT, SKILL_MODES, snippetShell, type Account, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, type DelegateBackendId, type LedgerBackend, type LedgerWindowKind, type SessionSummary, type SkillMode, type ToolStats, type CompactStats, type PreviewInfo, type PriceTable, type UsageInfo, type CliModelList, type DelegateModelList } from '@cosyee/shared';
 import type { AgyAccounts } from './accounts/agy.js';
 import type { CodeBuddyAccounts } from './accounts/codebuddy.js';
+import type { DshAccounts } from './accounts/dsh.js';
 import type { CodexAccounts } from './accounts/codex.js';
 import { type Accounts, RunningError } from './accounts/index.js';
 import type { KiroService } from './kiro/index.js';
@@ -58,6 +59,8 @@ export interface HttpDeps {
   codexAccounts?: CodexAccounts;
   /** CodeBuddy Code 多账号；不传则 codebuddy 账号相关接口返回 404（旧测试） */
   codebuddyAccounts?: CodeBuddyAccounts;
+  /** DeepSeek Harness 多账号；不传则 dsh 账号相关接口返回 404（旧测试） */
+  dshAccounts?: DshAccounts;
   /** 本机组件版本与自动更新；不传则 /api/components 返回 404（旧测试） */
   components?: ComponentUpdater;
   /** 内置浏览器（agent-browser）；不传则 /api/browser 接口返回 404（旧测试） */
@@ -412,6 +415,47 @@ export function createHandler(deps: HttpDeps) {
       return sendJson(res, 200, await cb.dedupe());
     }
     if (method === 'POST' && p === '/api/codebuddy-accounts/label') {
+      const body = await readJson(req);
+      if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
+      cb.setLabel(body.id, body.label);
+      return sendJson(res, 200, { ok: true });
+    }
+    throw new HttpError(404, '未找到');
+  }
+
+  async function dshAccountRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string): Promise<void> {
+    const cb = deps.dshAccounts;
+    if (!cb) throw new HttpError(404, '未找到');
+    let m: RegExpExecArray | null;
+    if (method === 'GET' && p === '/api/dsh-accounts') {
+      const refresh = new URL(req.url ?? '/', 'http://x').searchParams.get('refresh') === '1';
+      return sendJson(res, 200, cb.list({ refresh }));
+    }
+    if (method === 'POST' && p === '/api/dsh-accounts/switch') {
+      const body = await readJson(req);
+      if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
+      await cb.switchTo(body.id);
+      return sendJson(res, 200, { ok: true });
+    }
+    if (method === 'POST' && p === '/api/dsh-accounts/login') {
+      const body = await readJson(req);
+      return sendJson(res, 200, await cb.startLogin({ method: body.method, label: body.label, accountId: body.accountId, apiKey: body.apiKey, baseUrl: body.baseUrl }));
+    }
+    if (method === 'GET' && (m = /^\/api\/dsh-accounts\/login\/([a-z0-9]{1,32})$/.exec(p))) return sendJson(res, 200, cb.getLogin(m[1]!));
+    if (method === 'POST' && (m = /^\/api\/dsh-accounts\/login\/([a-z0-9]{1,32})\/cancel$/.exec(p))) {
+      cb.cancelLogin(m[1]!);
+      return sendJson(res, 200, { ok: true });
+    }
+    if (method === 'POST' && p === '/api/dsh-accounts/remove') {
+      const body = await readJson(req);
+      if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
+      await cb.remove(body.id);
+      return sendJson(res, 200, { ok: true });
+    }
+    if (method === 'POST' && p === '/api/dsh-accounts/dedupe') {
+      return sendJson(res, 200, await cb.dedupe());
+    }
+    if (method === 'POST' && p === '/api/dsh-accounts/label') {
       const body = await readJson(req);
       if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
       cb.setLabel(body.id, body.label);
@@ -911,6 +955,7 @@ export function createHandler(deps: HttpDeps) {
     if (p === '/api/accounts' || p.startsWith('/api/accounts/')) return accountRoutes(req, res, method, p);
     if (p === '/api/agy-accounts' || p.startsWith('/api/agy-accounts/')) return agyAccountRoutes(req, res, method, p);
     if (p === '/api/codebuddy-accounts' || p.startsWith('/api/codebuddy-accounts/')) return codebuddyAccountRoutes(req, res, method, p);
+    if (p === '/api/dsh-accounts' || p.startsWith('/api/dsh-accounts/')) return dshAccountRoutes(req, res, method, p);
     if (p === '/api/codex-accounts' || p.startsWith('/api/codex-accounts/')) return codexAccountRoutes(req, res, method, p, q);
     if (deps.components && (p === '/api/components' || p.startsWith('/api/components/'))) {
       const r = await componentRoutes(deps.components, { method, pathname: p, query: q, fromLocal: fromLocal(req) });

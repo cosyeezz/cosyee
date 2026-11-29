@@ -61,3 +61,22 @@
 - **额度**：没有查询接口。`_meta.usage.quota {model, percent, reset_at}` 会被记作「最近一次观测」，只放内存，界面标明「无额度接口」。
 - **取消**：取消后立刻在同一会话上 prompt 会直接返回 `cancelled`，约 3 秒后才恢复。flavor 设了 `cancelSettleMs: 3000`，另外还有一次 close + load 重试兜底。
 - 测试：`server/src/codebuddy.test.ts`（单测）；`server/src/codebuddyLive.test.ts`（真机测试，需 `COSYEE_CODEBUDDY_LIVE=1`，在临时账号目录里复制本机登录后跑免费模型）。
+
+### DeepSeek Harness（`dsh`）— 已接入（2026-11-28，0.2.2-rc.5）
+- 名字：用户口中的「DeepSeek Honeycomb / DSH」实际产品名是 **DeepSeek Harness**，npm 包 `@deepseek-ai/dsh`，bin 为 `dsh`。入口是 node 脚本 `lib/bin.js`，`spawnCommand` 用 node 直接跑。
+  - **需要 node ≥ 24.9**：`dshNodeError` 检查版本，不够就给出明确的不可用原因。
+  - npm 的 `latest` tag 本身就是预发布版（`0.2.2-rc.5`），版本比较要支持 semver 预发布段（`dshCli.ts` 的 `compareDshVersion`）。
+- 协议：ACP，启动命令 `node lib/bin.js --profile acp --patch <DSH_HOME>/cosyee.patch.yml`。复用 `AcpPool`，flavor 是 `dshAcpFlavor`（`delegate/dshAcp.ts`）。
+- **账号隔离**：`DSH_HOME=<cosyee>/dsh-accounts/<id>`（凭据 `.credentials.yaml`、profiles、sessions 都在里面），`DSH_AGENTS_HOME` 也指进去（不读用户的 `~/.agents`）。`DSH_TELEMETRY_DISABLED=1`。剥离宿主的 `DSH_*`、`DEEPSEEK_*`、`CLAUDE_CODE_*` 和 Cosyee 内部变量。
+- **插件覆盖层**：`--patch` 指向的 YAML（`dshPatch.ts`）按插件 id 禁用：子代理 / 团队 / 工作流、`session-log-deepseek`（会把会话上传到 DeepSeek）、otel、goal（含 `tool-goal`）、plan-mode、user-questions。自定义 Base URL 写进 `llm-deepseek` 条目的 `config.baseURL`。
+- **登录**（`accounts/dsh.ts`）：
+  - `account`：DeepSeek 开放平台 OAuth PKCE，和 dsh 自己的 `/login` 同一套接口：`POST platform.deepseek.com/auth-api/v0/dsh/auth_init`（`redirect_uri` 是 Cosyee 起的 `http://127.0.0.1:<port>/oauth/callback`）→ 浏览器授权 → 回调带 code → `auth_exchange` 换令牌，按 dsh 格式写 `.credentials.yaml`；取消 / 超时调 `auth_cancel`。
+  - `apiKey`：DeepSeek API Key，可选自定义 Base URL（兼容 Anthropic Messages 的中转）。官方地址先 `GET api.deepseek.com/user/balance` 验证；自定义地址不验证、不查余额。界面默认推荐 API Key（远程连接时 127.0.0.1 回调走不通）。
+- **登录态与余额**：凭据文件里有令牌或 key 即视为已登录；后台用 `users/current` + `get_user_summary`（平台账号）或 `/user/balance`（API Key）确认并读余额，都不调用模型。平台接口请求头 `x-dsh-auth-token`，业务码 40003 或 HTTP 401 = 凭据失效。判重用平台用户 id 或 key（+Base URL）的 sha256，state.json 只存哈希。
+- **权限**：权限模式只能用环境变量 `DSH_PERMISSION_MODE` 设，所以按变体分进程（flavor 的 `variantOf`）：`ro` = `read-only`（写文件被沙箱拒绝），`rw` = `danger-full-access`。
+- **系统提示词**：没有参数，新会话第一条 prompt 前拼 `DELEGATE_ROLE_INSTRUCTIONS` 和智能体正文。
+- **模型和强度**：`session/new` / `session/resume` 返回 `configOptions`；模型值是 JSON 元组字符串，如 `'["deepseek-official","deepseek-v4-flash"]'`（路由组 + 模型），用 `session/set_config_option` 设；强度选项 `reasoning_effort`（none/low/high/max）。可选模型来自 dsh 自己请求 Base URL 源站的 `/models`，加上内置目录过滤。
+- **续聊**：`session/resume`（flavor 的 `loadSessionMethod`）。
+- **用量**：`usage_update {used,size}` 只有上下文占用估算 → 先出估算点；prompt 返回后 `settle()` 读 `$DSH_HOME/sessions/<cwd 编码>/<sid>/session.v4.jsonl.zstd`（多帧 zstd）里 `assistant/message` 的 `usage` 出精确点，同 id 覆盖。点 id 为 `dsh:<messageId>`。
+- **额度**：平台账号和官方 API Key 有余额（普通钱包和赠送钱包按币种合并显示）；自定义 Base URL 无。
+- 测试：`server/src/dsh.test.ts`（单测，含假平台 fetch 的整套登录流程）；`server/src/dshLive.test.ts`（`COSYEE_DSH_LIVE=1`，配 `COSYEE_DSH_LIVE_KEY` 走官方 API，或 `COSYEE_DSH_LIVE_BASE_URL` 指向本机 Anthropic SSE 假服务）。

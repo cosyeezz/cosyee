@@ -1,33 +1,34 @@
 // 左下角账户栏 + 账号弹层（向上弹出）。
 // 弹层顶部是模式切换（切换模式 / 并行模式）+ 已登录的 Claude 订阅 / API / Kiro 分组（点击切换主账号），
 // 每个账号一行名字 + 一条最先重置的额度「5h ━━━ 94% 2小时14分后」，悬停显示详情卡（AccountCard）；
-// 下面用分隔线隔开 Antigravity / Codex / CodeBuddy 分组（仅展示额度与悬停详情，不可点击切换；未安装或无已登录账号时不显示）；
+// 下面用分隔线隔开 Antigravity / Codex / CodeBuddy / DeepSeek 分组（仅展示额度与悬停详情，不可点击切换；未安装或无已登录账号时不显示）；
 // 底部是「管理账号」（AccountManager：全部账号的卡片、添加、编辑、改名、移除、清理重复、kiro.rs 引擎）、外观。
 // 状态和接口调用都在这里，弹层和管理面板共用。
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import {
   type Account, type AccountApiInfo, type AccountEntry, type AccountList, type AccountLogin,
   type AgyAccountEntry, type AgyAccountList, type CodexAccountEntry, type CodexAccountList,
-  type CodeBuddyAccountEntry, type CodeBuddyAccountList,
+  type CodeBuddyAccountEntry, type CodeBuddyAccountList, type DshAccountEntry, type DshAccountList,
 } from '@cosyee/shared';
 import { leavingProps, usePresence } from '../motion/usePresence';
 import { api, ApiError } from '../../core/api';
 import { BrandIcon } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
-import { AccountCardLayer, AgyCardBody, ClaudeCardBody, CodeBuddyCardBody, CodexCardBody, useAccountCard } from './AccountCard';
+import { AccountCardLayer, AgyCardBody, ClaudeCardBody, CodeBuddyCardBody, CodexCardBody, DshCardBody, useAccountCard } from './AccountCard';
 import { AccountDialog } from './AccountDialog';
 import { AgyAccountDialog } from './AgyAccountDialog';
 import { ApiAccountDialog } from './ApiAccountDialog';
 import { CodeBuddyAccountDialog } from './CodeBuddyAccountDialog';
 import { CodexAccountDialog } from './CodexAccountDialog';
+import { DshAccountDialog } from './DshAccountDialog';
 import { KiroAccountDialog } from './KiroAccountDialog';
 import { AccountManager, type AddDialogKind } from './AccountManager';
 import { AccountModeSwitch } from './AccountModeSwitch';
 import {
-  agyWindows, claudeWindows, codebuddyWindows, codexWindows, kiroWindow, nearestWindow, QuotaBrief, type KiroBalanceState, type QuotaState,
+  agyWindows, claudeWindows, codebuddyWindows, codexWindows, DshBalanceBrief, kiroWindow, nearestWindow, QuotaBrief, type KiroBalanceState, type QuotaState,
 } from './AccountQuota';
 import {
-  ActiveMark, agyTitle, Avatar, claudeKind, claudeUsable, codebuddyTitle, codexPlan, codexTitle, entryTitle, IssueChip, kiroIssue, loginPending, msg, PlanChip, planChip, type ClaudeKind,
+  ActiveMark, agyTitle, Avatar, claudeKind, claudeUsable, codebuddyTitle, codexPlan, codexTitle, dshTitle, entryTitle, IssueChip, kiroIssue, loginPending, msg, PlanChip, planChip, type ClaudeKind,
 } from './accountParts';
 import { ThemeSwitch } from './ThemeSwitch';
 import { useDismiss } from './useDismiss';
@@ -51,6 +52,8 @@ interface DialogState {
   resume: AccountLogin | null;
   /** 修改的 API 账号 */
   editApi?: { id: string; label: string; title: string; api: AccountApiInfo };
+  /** DeepSeek 重新登录时默认选中的登录方式（API Key 账号直接换 Key） */
+  dshMethod?: 'account' | 'apiKey';
 }
 
 /** 整页刷新（单独放一个对象里，测试可以替换） */
@@ -139,6 +142,7 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
   const [agyData, setAgyData] = useState<AgyAccountList | null>(null);
   const [codexData, setCodexData] = useState<CodexAccountList | null>(null);
   const [codebuddyData, setCodeBuddyData] = useState<CodeBuddyAccountList | null>(null);
+  const [dshData, setDshData] = useState<DshAccountList | null>(null);
   const [error, setError] = useState<string | null>(null);
   /** 切换被执行中的会话拦下：等用户决定是否强制切换 */
   const [confirm, setConfirm] = useState<{ id: string; running: number } | null>(null);
@@ -146,6 +150,7 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
   const [agySwitching, setAgySwitching] = useState<string | null>(null);
   const [codexSwitching, setCodexSwitching] = useState<string | null>(null);
   const [codebuddySwitching, setCodeBuddySwitching] = useState<string | null>(null);
+  const [dshSwitching, setDshSwitching] = useState<string | null>(null);
   const [dialog, setDialog] = useState<DialogState | null>(null);
   /** 弹层或管理面板开着时每分钟推进一次，驱动额度重置倒计时与到期提示刷新 */
   const [now, setNow] = useState(() => Date.now());
@@ -156,6 +161,7 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
   const agySeq = useRef(0);
   const codexSeq = useRef(0);
   const codebuddySeq = useRef(0);
+  const dshSeq = useRef(0);
   useEffect(() => {
     aliveRef.current = true;
     return () => { aliveRef.current = false; };
@@ -243,12 +249,31 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
       },
     );
   }, []);
+  const loadDsh = useCallback(() => {
+    const seq = ++dshSeq.current;
+    // refresh：余额 / 登录态过期的账号后台重新探测，结果通过 dsh.changed → version 再读一次
+    api.dshAccounts(true).then(
+      (res) => {
+        if (!aliveRef.current || seq !== dshSeq.current) return;
+        if (res && typeof res.installed === 'boolean' && Array.isArray(res.list)) {
+          setDshData(res);
+        } else {
+          setDshData(null);
+        }
+      },
+      () => {
+        if (!aliveRef.current || seq !== dshSeq.current) return;
+        setDshData(null);
+      },
+    );
+  }, []);
   const load = useCallback(() => {
     loadClaude();
     loadAgy();
     loadCodex();
     loadCodeBuddy();
-  }, [loadClaude, loadAgy, loadCodex, loadCodeBuddy]);
+    loadDsh();
+  }, [loadClaude, loadAgy, loadCodex, loadCodeBuddy, loadDsh]);
 
   useEffect(() => {
     if (shown) load();
@@ -266,6 +291,7 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
   const agyList = agyData?.list ?? [];
   const codexList = codexData?.list ?? [];
   const codebuddyList = codebuddyData?.list ?? [];
+  const dshList = dshData?.list ?? [];
 
   /** 每个可用的 claude.ai 订阅账号的额度：弹层或管理面板开着时并行读取 */
   const [quotas, setQuotas] = useState<Record<string, QuotaState>>({});
@@ -363,6 +389,21 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
     }
   };
 
+  const doSwitchDsh = async (id: string) => {
+    setError(null);
+    setDshSwitching(id);
+    try {
+      await api.switchDshAccount(id);
+      if (!aliveRef.current) return;
+      loadDsh();
+    } catch (e) {
+      if (!aliveRef.current) return;
+      setError(msg(e));
+    } finally {
+      if (aliveRef.current) setDshSwitching(null);
+    }
+  };
+
   const pick = (a: AccountEntry) => {
     if (switching) return;
     if (a.active) {
@@ -385,6 +426,11 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
   const pickCodeBuddy = (a: CodeBuddyAccountEntry) => {
     if (codebuddySwitching || a.active) return;
     void doSwitchCodeBuddy(a.id);
+  };
+
+  const pickDsh = (a: DshAccountEntry) => {
+    if (dshSwitching || a.active) return;
+    void doSwitchDsh(a.id);
   };
 
   /** 这次对话框里登录成功了（Claude 当前账号重新登录成功后要刷新整页，名字 / 套餐可能变了） */
@@ -440,6 +486,18 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
     return { id: l.accountId, title: hit ? codebuddyTitle(hit) : l.accountId, active: !!hit?.active };
   };
 
+  const dialogSwitchDsh = (id: string) => {
+    setDialog(null);
+    if (!manage) setOpen(true);
+    void doSwitchDsh(id);
+  };
+
+  const dshReloginOf = (l: AccountLogin | null | undefined) => {
+    if (!l?.accountId) return undefined;
+    const hit = dshList.find((x) => x.id === l.accountId);
+    return { id: l.accountId, title: hit ? dshTitle(hit) : l.accountId, active: !!hit?.active };
+  };
+
   const claudeReloginOf = (l: AccountLogin | null | undefined) => {
     if (!l?.accountId) return undefined;
     const hit = list.find((x) => x.id === l.accountId);
@@ -476,6 +534,10 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
       const l = codebuddyData?.login ?? null;
       const resume = loginPending(l) ? l : null;
       openDialog({ kind, relogin: codebuddyReloginOf(resume), resume });
+    } else if (kind === 'dsh') {
+      const l = dshData?.login ?? null;
+      const resume = loginPending(l) ? l : null;
+      openDialog({ kind, relogin: dshReloginOf(resume), resume });
     } else openDialog({ kind, resume: null });
   };
 
@@ -490,6 +552,9 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
 
   const reloginCodeBuddy = (a: CodeBuddyAccountEntry) =>
     openDialog({ kind: 'codebuddy', relogin: { id: a.id, title: codebuddyTitle(a), active: a.active }, resume: null });
+
+  const reloginDsh = (a: DshAccountEntry) =>
+    openDialog({ kind: 'dsh', relogin: { id: a.id, title: dshTitle(a), active: a.active }, dshMethod: a.authMode ?? undefined, resume: null });
 
   const editApi = (a: AccountEntry) => {
     if (!a.api) return;
@@ -544,6 +609,18 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
     }
   };
 
+  const renameDsh = async (a: DshAccountEntry, label: string) => {
+    setError(null);
+    try {
+      await api.setDshLabel(a.id, label);
+      loadDsh();
+      return true;
+    } catch (e) {
+      setError(msg(e));
+      return false;
+    }
+  };
+
   const remove = (a: AccountEntry) => {
     setError(null);
     api.removeAccount(a.id).then(loadClaude, (e) => setError(msg(e)));
@@ -562,6 +639,11 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
   const removeCodeBuddy = (a: CodeBuddyAccountEntry) => {
     setError(null);
     api.removeCodeBuddyAccount(a.id).then(loadCodeBuddy, (e) => setError(msg(e)));
+  };
+
+  const removeDsh = (a: DshAccountEntry) => {
+    setError(null);
+    api.removeDshAccount(a.id).then(loadDsh, (e) => setError(msg(e)));
   };
 
   const confirmEntry = confirm ? list.find((a) => a.id === confirm.id) : undefined;
@@ -629,17 +711,20 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
   const usableAgy = agyData?.installed ? agyList.filter((a) => a.loggedIn === true) : [];
   const usableCodex = codexData?.installed ? codexList.filter((a) => a.loggedIn === true) : [];
   const usableCodeBuddy = codebuddyData?.installed ? codebuddyList.filter((a) => a.loggedIn === true) : [];
+  const usableDsh = dshData?.installed ? dshList.filter((a) => a.loggedIn === true) : [];
 
   // 悬浮详情卡的内容：从最新列表里取，额度读回来后跟着更新；账号不在了就不显示
   const cardClaude = list.find((a) => `c:${a.id}` === card.hover.key);
   const cardAgy = usableAgy.find((a) => `g:${a.id}` === card.hover.key);
   const cardCodex = usableCodex.find((a) => `x:${a.id}` === card.hover.key);
   const cardCodeBuddy = usableCodeBuddy.find((a) => `b:${a.id}` === card.hover.key);
+  const cardDsh = usableDsh.find((a) => `d:${a.id}` === card.hover.key);
   const cardBody = cardClaude ? (
     <ClaudeCardBody a={cardClaude} quota={quotas[cardClaude.id]} balance={kiroBalances[cardClaude.id]} parallel={parallel} now={now} />
   ) : cardAgy ? <AgyCardBody a={cardAgy} now={now} />
     : cardCodex ? <CodexCardBody a={cardCodex} now={now} />
-    : cardCodeBuddy ? <CodeBuddyCardBody a={cardCodeBuddy} now={now} /> : null;
+    : cardCodeBuddy ? <CodeBuddyCardBody a={cardCodeBuddy} now={now} />
+    : cardDsh ? <DshCardBody a={cardDsh} now={now} /> : null;
 
   return (
     <div className="cz-sidebar__account-wrap" ref={wrapRef}>
@@ -775,6 +860,27 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
                 </div>
               </>
             )}
+            {usableDsh.length > 0 && (
+              <>
+                <div className="cz-sidebar__menu-sep" />
+                <div className="cz-acct-pick-sec cz-acct-pick-sec--readonly" role="group" aria-label="DeepSeek">
+                  <div className="cz-acct-pick-grp" title="子代理委派账号可在右侧子代理面板中配置">
+                    <BrandIcon kind="dsh" size={13} />
+                    <span>DeepSeek</span>
+                    <span className="cz-acct-pick-grp__tag">仅展示</span>
+                  </div>
+                  {usableDsh.map((a) => (
+                    <DisplayRow
+                      key={a.id}
+                      title={dshTitle(a)}
+                      plan={a.authMode === 'apiKey' ? 'API' : null}
+                      quota={<DshBalanceBrief a={a} />}
+                      card={card.bind(`d:${a.id}`)}
+                    />
+                  ))}
+                </div>
+              </>
+            )}
           </div>
 
           {!manage && notice}
@@ -804,6 +910,7 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
           agyData={agyData}
           codexData={codexData}
           codebuddyData={codebuddyData}
+          dshData={dshData}
           error={error}
           quotas={quotas}
           kiroBalances={kiroBalances}
@@ -813,6 +920,7 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
           agySwitching={agySwitching}
           codexSwitching={codexSwitching}
           codebuddySwitching={codebuddySwitching}
+          dshSwitching={dshSwitching}
           covered={!!dialog}
           notice={notice}
           onClose={() => {
@@ -860,6 +968,15 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
             loadCodeBuddy();
             return r;
           }}
+          onSwitchDsh={pickDsh}
+          onReloginDsh={reloginDsh}
+          onRenameDsh={renameDsh}
+          onRemoveDsh={removeDsh}
+          onDedupeDsh={async () => {
+            const r = await api.dedupeDshAccounts();
+            loadDsh();
+            return r;
+          }}
         />
       )}
 
@@ -886,6 +1003,17 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
           onClose={closeDialog}
           onDone={onDialogDone}
           onSwitch={dialogSwitchCodeBuddy}
+        />
+      )}
+      {dialog?.kind === 'dsh' && (
+        <DshAccountDialog
+          relogin={dialog.relogin}
+          resume={dialog.resume}
+          method={dialog.dshMethod}
+          remote={remote}
+          onClose={closeDialog}
+          onDone={onDialogDone}
+          onSwitch={dialogSwitchDsh}
         />
       )}
     </div>

@@ -20,6 +20,7 @@ export {
   type CodeBuddyUsageInput,
   parseCodeBuddyQuota,
 } from './codebuddyUsage.js';
+export { DshUsageAdapter, type DshUsageAdapterOptions, type DshUsageInput } from './dshUsage.js';
 
 /** 用量解析只为展示 / 记账：适配器出错一律吞掉，返回空，不影响委派执行 */
 export function safePush(a: { push(raw: unknown): CachePoint[] }, raw: unknown): CachePoint[] {

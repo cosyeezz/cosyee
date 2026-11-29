@@ -3,7 +3,7 @@
 // 各 CLI 差异通过 AcpFlavor 注入（启动参数/env、session/new 附加参数、会话配置钩子、权限应答、模型解析、用量适配器、认证/重试判定等）。
 import { type ChildProcess, spawn as nodeSpawn } from 'node:child_process';
 import path from 'node:path';
-import type { DelegateModelList, SubagentAvailability } from '@cosyee/shared';
+import type { CachePoint, DelegateModelList, SubagentAvailability } from '@cosyee/shared';
 import { DEFAULT_ID } from '../accounts/index.js';
 import { killTree, killTreeSync, spawnSpec } from '../claude/bin.js';
 import { type Json, LineSplitter } from '../transcript.js';
@@ -44,6 +44,13 @@ export class AcpRpcError extends Error {
 export interface AcpUsageAdapter extends UsageAdapter {
   /** 指定用量点对应的推理 token 数（已含在 output 中，账本展示用） */
   reasoningOf?(id: string): number;
+  /** 除 usage_update / tool_call 外还想收到的 session/update 类型（如带 messageId 的 agent_message_chunk） */
+  wants?(sessionUpdate: string): boolean;
+  /**
+   * prompt 正常返回后调用一次（无论 PromptResponse 带不带 usage），返回需要补发 / 覆盖的点。
+   * 用于从 CLI 自己的会话日志读精确用量；出错或超时一律当空处理，不影响委派结果。
+   */
+  settle?(): Promise<CachePoint[]>;
 }
 
 export interface AcpParsedModels {
@@ -119,10 +126,19 @@ export interface AcpFlavor {
   accountNotFoundReason?: string;
   /** accountAvailability 账号已移除的 reason */
   accountRemovedReason?: string;
-  /** 按账号构造传给可执行文件的启动参数 */
-  spawnArgs(account: AcpAccountRef): string[];
-  /** 按账号构造子进程环境变量；缺省继承 process.env */
-  spawnEnv?(account: AcpAccountRef): NodeJS.ProcessEnv;
+  /**
+   * 进程变体：同账号同 cwd 下按变体再分桶（如只读 / 可写两种权限模式各起各的进程）。
+   * 缺省 ''（不分桶）；models / prewarm 一律用 ''。
+   */
+  variantOf?(runOptions: AcpRunOptions): string;
+  /** 按账号（和变体）构造传给可执行文件的启动参数 */
+  spawnArgs(account: AcpAccountRef, variant?: string): string[];
+  /** 按账号（和变体）构造子进程环境变量；缺省继承 process.env */
+  spawnEnv?(account: AcpAccountRef, variant?: string): NodeJS.ProcessEnv;
+  /** 恢复已有会话的方法名；缺省 'session/load'（有的 CLI 只支持 'session/resume'） */
+  loadSessionMethod?: string;
+  /** 从 session/new、session/load 的返回里取交给 parseModels 的字段；缺省取 res.models */
+  sessionModels?(res: Json): Json | undefined;
   /** 把可执行文件与参数转成实际 spawn 的命令（如 node 脚本要用 node 启动）；缺省 spawnSpec */
   spawnCommand?(binPath: string, args: string[]): { command: string; args: string[]; verbatim: boolean };
   /** initialize 请求参数；缺省用标准 ACP v1 客户端能力声明 */
@@ -136,7 +152,7 @@ export interface AcpFlavor {
   /** 可选：发送 session/prompt 前调整文本内容 */
   preparePromptText?(text: string, ctx: { runOptions: AcpRunOptions; isNewSession: boolean; isCrashRetry: boolean }): string;
   /** agent -> client 的 session/request_permission 应答策略；缺省自动放行 */
-  handlePermissionRequest?(params: Json, ctx: { sessionId?: string; account: AcpAccountRef }): Json | Promise<Json>;
+  handlePermissionRequest?(params: Json, ctx: { sessionId?: string; account: AcpAccountRef; variant: string }): Json | Promise<Json>;
   /** 会话被 session/cancel 之后，下一次在同一会话上 prompt 前至少等多久（毫秒）。
    *  CodeBuddy 取消后立刻再发 prompt 会直接返回 cancelled，需要等它把上一轮收尾；缺省 0 */
   cancelSettleMs?: number;
@@ -340,16 +356,18 @@ class AcpProc {
     readonly account: AcpAccountRef,
     readonly generation: number,
     private readonly ctx: Ctx,
+    readonly variant = '',
   ) {
     const { flavor } = ctx;
     this.notLoggedInMsg = flavor.notLoggedInMessage(account);
     this.lastActivity = ctx.now();
     this.emptySince = this.lastActivity;
-    const spec = flavor.spawnCommand ? flavor.spawnCommand(binPath, flavor.spawnArgs(account)) : spawnSpec(binPath, flavor.spawnArgs(account));
+    const args = flavor.spawnArgs(account, variant);
+    const spec = flavor.spawnCommand ? flavor.spawnCommand(binPath, args) : spawnSpec(binPath, args);
     try {
       this.proc = ctx.spawn(spec.command, spec.args, {
         cwd,
-        env: flavor.spawnEnv ? flavor.spawnEnv(account) : process.env,
+        env: flavor.spawnEnv ? flavor.spawnEnv(account, variant) : process.env,
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
         windowsVerbatimArguments: spec.verbatim,
@@ -497,7 +515,7 @@ class AcpProc {
         if (!this.dead) this.write({ jsonrpc: '2.0', id: m.id, error: { code: -32603, message: errMsg(e) } });
       };
       try {
-        const r = handler(m.params ?? {}, { sessionId, account: this.account });
+        const r = handler(m.params ?? {}, { sessionId, account: this.account, variant: this.variant });
         if (r && typeof (r as Promise<Json>).then === 'function') {
           (r as Promise<Json>).then(reply, fail);
         } else {
@@ -606,9 +624,18 @@ export class AcpPool {
     return binPath + '\0' + (isWin ? abs.toLowerCase() : abs);
   }
 
-  private keyOf(binPath: string, cwd: string, accountId: string): string {
+  private keyOf(binPath: string, cwd: string, accountId: string, variant = ''): string {
     const abs = path.resolve(cwd);
-    return binPath + '\0' + accountId + '\0' + (isWin ? abs.toLowerCase() : abs);
+    return binPath + '\0' + accountId + '\0' + (variant ? variant + '\0' : '') + (isWin ? abs.toLowerCase() : abs);
+  }
+
+  private variantOf(o: AcpRunOptions): string {
+    return this.flavor.variantOf?.(o) ?? '';
+  }
+
+  private modelsOf(res: Json | undefined): Json | undefined {
+    if (!res) return undefined;
+    return this.flavor.sessionModels ? this.flavor.sessionModels(res) : res.models;
   }
 
   private modelKeyOf(binPath: string, accountId: string): string {
@@ -639,7 +666,7 @@ export class AcpPool {
     if (!anyProcs) this.stopTimer();
   }
 
-  private spawnProc(key: string, bucket: CwdPool, binPath: string, cwd: string, account: AcpAccountRef): AcpProc {
+  private spawnProc(key: string, bucket: CwdPool, binPath: string, cwd: string, account: AcpAccountRef, variant = ''): AcpProc {
     const p = new AcpProc(key, binPath, cwd, account, this.generation, {
       flavor: this.flavor,
       spawn: this.spawn,
@@ -650,19 +677,20 @@ export class AcpPool {
       onGone: (gone) => {
         const idx = bucket.procs.indexOf(gone);
         if (idx >= 0) bucket.procs.splice(idx, 1);
-        this.drainWaiters(key, binPath, cwd, account);
+        this.drainWaiters(key, binPath, cwd, account, variant);
         this.maybeCleanBucket(key);
       },
       onReady: (readyProc) => {
         if (readyProc.pid) this.onProcReady?.(account.id, readyProc.pid);
       },
-    });
+    }, variant);
     bucket.procs.push(p);
     this.startTimer();
     return p;
   }
 
   private makeLease(proc: AcpProc, key: string, binPath: string, cwd: string, account: AcpAccountRef): Lease {
+    const variant = proc.variant;
     let released = false;
     return {
       proc,
@@ -673,14 +701,14 @@ export class AcpPool {
         if ((proc.draining || proc.generation !== this.generation) && proc.slots === 0 && !proc.dead) {
           proc.shutdown(new Error('委派进程排空完成，已终止'));
         } else {
-          this.drainWaiters(key, binPath, cwd, account);
+          this.drainWaiters(key, binPath, cwd, account, variant);
         }
       },
     };
   }
 
   /** 尝试同步占一个并发槽位；没有空位且已达进程上限返回 null */
-  private tryAcquire(key: string, bucket: CwdPool, binPath: string, cwd: string, account: AcpAccountRef, sessionId?: string): Lease | null {
+  private tryAcquire(key: string, bucket: CwdPool, binPath: string, cwd: string, account: AcpAccountRef, sessionId?: string, variant = ''): Lease | null {
     const retired = (p: AcpProc) => p.draining || p.generation !== this.generation;
     let owner: AcpProc | undefined;
     if (sessionId) {
@@ -712,7 +740,7 @@ export class AcpPool {
 
     const activeProcs = bucket.procs.filter((p) => !p.dead && !retired(p)).length;
     if (activeProcs < this.maxProcsPerCwd) {
-      const p = this.spawnProc(key, bucket, binPath, cwd, account);
+      const p = this.spawnProc(key, bucket, binPath, cwd, account, variant);
       if (owner && sessionId) {
         owner.deleteSession(sessionId);
         owner.request('session/close', { sessionId }).catch(() => {});
@@ -724,7 +752,7 @@ export class AcpPool {
     return null;
   }
 
-  private drainWaiters(key: string, binPath: string, cwd: string, account: AcpAccountRef): void {
+  private drainWaiters(key: string, binPath: string, cwd: string, account: AcpAccountRef, variant = ''): void {
     const bucket = this.buckets.get(key);
     if (!bucket) return;
     while (bucket.waiters.length > 0) {
@@ -735,7 +763,7 @@ export class AcpPool {
       }
       let lease: Lease | null;
       try {
-        lease = this.tryAcquire(key, bucket, binPath, cwd, account, w.sessionId);
+        lease = this.tryAcquire(key, bucket, binPath, cwd, account, w.sessionId, variant);
       } catch (e) {
         bucket.waiters.shift();
         w.signal.removeEventListener('abort', w.onAbort);
@@ -750,11 +778,11 @@ export class AcpPool {
   }
 
   /** 占一个进程槽位（必要时扩容或 FIFO 排队），并等进程 initialize 完成 */
-  private async acquireSlot(binPath: string, cwd: string, account: AcpAccountRef, signal: AbortSignal, sessionId?: string): Promise<Lease> {
+  private async acquireSlot(binPath: string, cwd: string, account: AcpAccountRef, signal: AbortSignal, sessionId?: string, variant = ''): Promise<Lease> {
     if (signal.aborted) throw cancelled();
-    const key = this.keyOf(binPath, cwd, account.id);
+    const key = this.keyOf(binPath, cwd, account.id, variant);
     const bucket = this.getBucket(key, account.id, this.cwdKeyOf(binPath, cwd));
-    let lease = this.tryAcquire(key, bucket, binPath, cwd, account, sessionId);
+    let lease = this.tryAcquire(key, bucket, binPath, cwd, account, sessionId, variant);
     if (!lease) {
       lease = await new Promise<Lease>((resolve, reject) => {
         const waiter: Waiter = {
@@ -856,7 +884,7 @@ export class AcpPool {
         const proc = await this.getAnyProc(binPath, o.cwd, account);
         const { sid, res } = await this.newSession(proc, binPath, o.cwd);
         proc.request('session/close', { sessionId: sid }).catch(() => {});
-        const parsed = this.flavor.parseModels(res.models, this.now());
+        const parsed = this.flavor.parseModels(this.modelsOf(res), this.now());
         if (parsed && parsed.list.models.length > 0) break;
         // 冷启动时模型配置可能还没拉到，等一下再要
         await delay(this.modelsRetryMs).p;
@@ -940,7 +968,8 @@ export class AcpPool {
     const binPath = this.requireBinPath(o);
     const account = o.account ?? DEFAULT_ACP_ACCOUNT;
     const authMsg = this.flavor.notLoggedInMessage(account);
-    let lease = await this.acquireSlot(binPath, o.cwd, account, o.signal, o.sessionId);
+    const variant = this.variantOf(o);
+    let lease = await this.acquireSlot(binPath, o.cwd, account, o.signal, o.sessionId, variant);
     let sid: string | undefined;
     let reloaded = false;
     let stuckCount = 0;
@@ -985,7 +1014,7 @@ export class AcpPool {
           crashed = true;
           lease.release();
           if (o.signal.aborted) throw cancelled();
-          lease = await this.acquireSlot(binPath, o.cwd, account, o.signal, sid);
+          lease = await this.acquireSlot(binPath, o.cwd, account, o.signal, sid, variant);
           if (o.signal.aborted) throw cancelled();
           lastSessionRes = await this.loadSession(lease.proc, sid, binPath, o);
           const crashBase = CRASH_RETRY_PREFIX + o.prompt;
@@ -1017,7 +1046,7 @@ export class AcpPool {
         if (!out.returned) {
           // 换进程，load 回原会话再试
           lease.release();
-          lease = await this.acquireSlot(binPath, o.cwd, account, o.signal, sid);
+          lease = await this.acquireSlot(binPath, o.cwd, account, o.signal, sid, variant);
           if (o.signal.aborted) throw cancelled();
           lastSessionRes = await this.loadSession(lease.proc, sid, binPath, o);
         }
@@ -1085,7 +1114,7 @@ export class AcpPool {
     }
     const sid = res.sessionId;
     if (typeof sid !== 'string' || !sid) throw new Error('session/new 没有返回 sessionId');
-    return { sid, res, model: this.noteModels(binPath, proc.account.id, res.models, true) };
+    return { sid, res, model: this.noteModels(binPath, proc.account.id, this.modelsOf(res), true) };
   }
 
   private async loadSession(proc: AcpProc, id: string, binPath: string, o: AcpRunOptions): Promise<Json> {
@@ -1100,8 +1129,8 @@ export class AcpPool {
         mcpServers: [],
         ...(extra ?? {}),
       };
-      const res = await proc.request('session/load', params);
-      const model = this.noteModels(binPath, proc.account.id, res.models, false);
+      const res = await proc.request(this.flavor.loadSessionMethod ?? 'session/load', params);
+      const model = this.noteModels(binPath, proc.account.id, this.modelsOf(res), false);
       if (model) sess.model = model;
       return res;
     } catch (e) {
@@ -1194,7 +1223,7 @@ export class AcpPool {
       try {
         o.onUpdate?.(u);
       } catch { /* 展示出错不影响执行 */ }
-      if (usageAdapter && (t === 'usage_update' || t === 'tool_call')) {
+      if (usageAdapter && (t === 'usage_update' || t === 'tool_call' || usageAdapter.wants?.(t))) {
         for (const pt of safePush(usageAdapter, u)) {
           try {
             const reasoning = usageAdapter.reasoningOf?.(pt.id);
@@ -1223,6 +1252,19 @@ export class AcpPool {
             try {
               const extra = usageAdapter.reasoningOf ? { reasoning: usageAdapter.reasoningOf(pt.id) } : undefined;
               o.onUsage?.(pt, usageAdapter.window(), extra);
+            } catch { /* 展示出错不影响执行 */ }
+          }
+        }
+        if (usageAdapter?.settle) {
+          let settled: CachePoint[] = [];
+          try {
+            settled = await usageAdapter.settle();
+          } catch { /* 用量只为展示 / 记账 */ }
+          for (const pt of settled) {
+            try {
+              const reasoning = usageAdapter.reasoningOf?.(pt.id);
+              if (reasoning && reasoning > 0) o.onUsage?.(pt, usageAdapter.window(), { reasoning });
+              else o.onUsage?.(pt, usageAdapter.window());
             } catch { /* 展示出错不影响执行 */ }
           }
         }

@@ -11,6 +11,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { AccountProvider } from './account.js';
 import { AgyAccounts } from './accounts/agy.js';
 import { CodeBuddyAccounts } from './accounts/codebuddy.js';
+import { DshAccounts } from './accounts/dsh.js';
 import { CodexAccounts } from './accounts/codex.js';
 import { Accounts, DEFAULT_ID } from './accounts/index.js';
 import { setBeforeClaudeEnv } from './claude/bin.js';
@@ -20,6 +21,8 @@ import { AcpPool, AgyBackend } from './delegate/acp.js';
 import { ClaudeBackend } from './delegate/claudeBackend.js';
 import { CodeBuddyBackend, codebuddyAcpFlavor, setCodeBuddyQuotaSink } from './delegate/codebuddyAcp.js';
 import { CodeBuddyCli } from './delegate/codebuddyCli.js';
+import { DshBackend, dshAcpFlavor } from './delegate/dshAcp.js';
+import { DshCli } from './delegate/dshCli.js';
 import { resolveCodexInfo } from './delegate/codex.js';
 import { CodexBackend, CodexPool } from './delegate/codexAppServer.js';
 import { CodexCli } from './delegate/codexCli.js';
@@ -30,6 +33,7 @@ import { createAgyAdapter } from './components/agy.js';
 import { createBrowserAdapter } from './components/browser.js';
 import { createClaudeAdapter } from './components/claude.js';
 import { createCodeBuddyAdapter } from './components/codebuddy.js';
+import { createDshAdapter } from './components/dsh.js';
 import { createCodexAdapter } from './components/codex.js';
 import { createKiroAdapter } from './components/kiro.js';
 import { createServerAdapter } from './components/server.js';
@@ -166,9 +170,10 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   let agyAccounts: AgyAccounts | null = null;
   let codexAccounts: CodexAccounts | null = null;
   let codebuddyAccounts: CodeBuddyAccounts | null = null;
+  let dshAccounts: DshAccounts | null = null;
   let kiro: KiroService | null = null;
-  // 保活委派路线里用到的 agy / codex / codebuddy 账号（子代理模式为 delegate 时）
-  const heldAccountsFor = (backend: 'agy' | 'codex' | 'codebuddy'): string[] => {
+  // 保活委派路线里用到的 agy / codex / codebuddy / dsh 账号（子代理模式为 delegate 时）
+  const heldAccountsFor = (backend: 'agy' | 'codex' | 'codebuddy' | 'dsh'): string[] => {
     const cfg = store.state.subagents;
     if (cfg.mode !== 'delegate') return [];
     const ids: string[] = [];
@@ -258,6 +263,33 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       isAccountLoggedIn: (id) => codebuddyAccounts?.loggedIn(id) ?? null,
     },
   });
+  const dshPool = new AcpPool({
+    flavor: dshAcpFlavor,
+    activeAccountId: () => dshAccounts?.activeId() ?? '',
+    heldAccountIds: () => heldAccountsFor('dsh'),
+    // 跑完一轮余额就变了：标记过期并后台重读
+    onRunFinished: (id) => {
+      dshAccounts?.noteRun(id);
+      void dshAccounts?.triggerRefresh(id);
+    },
+  });
+  const onExitDshPool = () => dshPool.dispose(true);
+  process.once('exit', onExitDshPool);
+  let notifyDshChanged: () => void = () => {};
+  const dshCli = new DshCli({
+    pool: dshPool,
+    onUpdated: () => notifyDshChanged(),
+    onChanged: () => notifyDshChanged(),
+  });
+  const dshBackend = new DshBackend({
+    pool: dshPool,
+    accounts: {
+      activeAccount: () => dshAccounts?.activeAccount() ?? null,
+      accountFor: (id) => dshAccounts?.accountFor(id) ?? null,
+      isLoggedIn: () => dshAccounts?.activeLoggedIn() ?? null,
+      isAccountLoggedIn: (id) => dshAccounts?.loggedIn(id) ?? null,
+    },
+  });
   const claudeBackend = new ClaudeBackend({
     claudePath: opts.claudePath,
     subagentAccountId: () => accounts?.subagentClaudeId() ?? DEFAULT_ID,
@@ -307,7 +339,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     pins,
     stops,
     delegateRecord,
-    delegateBackends: { claude: claudeBackend, agy: agyBackend, codex: codexBackend, codebuddy: codebuddyBackend },
+    delegateBackends: { claude: claudeBackend, agy: agyBackend, codex: codexBackend, codebuddy: codebuddyBackend, dsh: dshBackend },
     delegateAccounts: () => {
       const out: SubagentAccountOption[] = [];
       for (const a of accounts?.list().list ?? [{ id: DEFAULT_ID, label: '默认账号', name: null, loggedIn: true, isDefault: true }]) {
@@ -326,6 +358,10 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       for (const a of codebuddyAccounts?.list().list ?? []) {
         if (a.loggedIn === false) continue;
         out.push({ backend: 'codebuddy', id: a.id, label: a.label || a.nickname || a.id, group: 'codebuddy' });
+      }
+      for (const a of dshAccounts?.list().list ?? []) {
+        if (a.loggedIn === false) continue;
+        out.push({ backend: 'dsh', id: a.id, label: a.label || a.email || (a.authMode === 'apiKey' ? (a.baseUrl ? `API Key · ${a.baseUrl}` : 'API Key') : a.id), group: 'dsh' });
       }
       return out;
     },
@@ -426,6 +462,10 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   };
   notifyCodeBuddyChanged = () => {
     manager.notifyCodeBuddy();
+    manager.notifySubagents();
+  };
+  notifyDshChanged = () => {
+    manager.notifyDsh();
     manager.notifySubagents();
   };
   // 账号信息与额度按账号分开缓存（并行模式下每个会话看它自己账号的）
@@ -562,6 +602,14 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   });
   codebuddyAccounts.init();
   setCodeBuddyQuotaSink((id, q) => codebuddyAccounts?.noteQuota(id, q));
+  dshAccounts = new DshAccounts({
+    store,
+    running: (id) => dshPool.runningCount(id),
+    stopAccount: (id) => dshPool.stopAccount(id),
+    resetAccount: (id) => dshPool.resetAccount(id),
+    onChanged: () => notifyDshChanged(),
+  });
+  dshAccounts.init();
   const previews = new Previews();
   const pricing = opts.pricing ?? new PricingService({ file: path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'pricing.json') });
   pricing.start?.();
@@ -584,6 +632,10 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
           const a = codebuddyAccounts?.list().list.find((x) => x.id === accountId);
           const name = a ? (a.label || a.nickname || null) : null;
           return name ? { name } : null;
+        }
+        if (backend === 'dsh') {
+          const ref = dshAccounts?.accountFor(accountId);
+          return ref?.label ? { name: ref.label } : null;
         }
         if (backend === 'codex') {
           const ref = codexAccounts?.accountFor(accountId);
@@ -635,6 +687,11 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
         notifyCodeBuddyChanged();
         return;
       }
+      if (id === 'dsh') {
+        dshPool.retireAll();
+        notifyDshChanged();
+        return;
+      }
       if (id === 'claude' || id === 'agy') manager.notifySubagents();
     },
     adapters: [
@@ -643,6 +700,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       createAgyAdapter(agyCli),
       createCodexAdapter(codexCli),
       createCodeBuddyAdapter(codebuddyCli),
+      createDshAdapter(dshCli),
       createBrowserAdapter(browserInstall, browser),
       createServerAdapter({
         version: opts.version ?? readVersion(),
@@ -663,7 +721,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const terminals = new TerminalManager({ workspaces, dataDir: dataHome });
   const handler = createHandler({
     delegateModels: (cwd, refresh, backend, account) =>
-      ({ claude: claudeBackend, agy: agyBackend, codex: codexBackend, codebuddy: codebuddyBackend } as const)[backend].models({ cwd, refresh, ...(account ? { accountId: account } : {}) }),
+      ({ claude: claudeBackend, agy: agyBackend, codex: codexBackend, codebuddy: codebuddyBackend, dsh: dshBackend } as const)[backend].models({ cwd, refresh, ...(account ? { accountId: account } : {}) }),
     port: () => actualPort,
     version: opts.version ?? readVersion(),
     webDist,
@@ -675,6 +733,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     agyAccounts,
     codexAccounts,
     codebuddyAccounts,
+    dshAccounts,
     components,
     browser,
     kiro,
@@ -811,6 +870,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       setCodeBuddyQuotaSink(null);
       codebuddyAccounts?.dispose();
       codebuddyCli.dispose();
+      dshAccounts?.dispose();
+      dshCli.dispose();
       components.stop();
       browser.dispose();
       browserWss.close();
@@ -826,6 +887,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       codexPool.dispose();
       process.off('exit', onExitCodeBuddyPool);
       codebuddyPool.dispose();
+      process.off('exit', onExitDshPool);
+      dshPool.dispose();
       pricing.stop?.();
       ledgerProbes?.stop();
       setLedgerSink(null);

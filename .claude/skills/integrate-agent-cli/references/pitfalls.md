@@ -22,6 +22,16 @@
    - 修法：按行读取一律用 `LineSplitter`，它基于 `StringDecoder`。**不要 `chunk.toString().split('\n')`**。
    - 出处：`codexProcess.test.ts` 有对应测试。
 
+27. **npm 的 latest 是预发布版**
+    - 现象：DSH 的 `npm view @deepseek-ai/dsh version` 返回 `0.2.2-rc.5`，只支持 `x.y.z` 的版本解析会判成「无法识别」，或把 rc 当成比正式版新。
+    - 修法：版本比较按 semver 处理预发布段（`dshCli.ts` 的 `compareDshVersion`），测试里覆盖 `rc.5 < rc.10 < 正式版`。
+28. **CLI 对 node 版本有硬性要求**
+    - 现象：DSH 要求 node ≥ 24.9，低版本启动即崩，ACP 握手超时，看起来像「卡住」。
+    - 修法：起进程前先探测 node 版本（结果缓存），不满足时 `availability()` 给出明确原因，组件页也显示出来。
+29. **平台接口挡 curl**
+    - 现象：DeepSeek 开放平台的 WAF 会拦截 curl 的请求，探测时容易误以为接口不存在或要求登录。
+    - 修法：探测和实现都用 node 的 `fetch`。
+
 ## 进程生命周期
 
 6. **收到 `result` 后进程不退**
@@ -64,6 +74,13 @@
     - 修法：用 flavor 的 `preparePromptText`，在新会话第一条 prompt 前面拼上角色指令。崩溃重试时也要拼。
     - 探测时要真的问一句「你的角色指令是什么」来验证，不要只看参数被接受。
 
+30. **权限模式只能用环境变量设**
+    - 现象：DSH 的权限模式只认 `DSH_PERMISSION_MODE`，ACP 里没有按会话切换的接口；常驻进程起好以后就改不了。
+    - 修法：flavor 的 `variantOf` 按 readOnly 分出 `ro` / `rw` 两个变体，池子按 `账号 + 变体` 分别起进程。只读要实测「写文件被沙箱拒绝」。
+31. **用插件开关禁掉子代理和外发**
+    - 现象：DSH 的工具和行为都由插件提供，命令行没有 `--disallowedTools`；`session-log-deepseek` 会把会话内容上传到 DeepSeek，`goal` / `plan-mode` / `user-questions` 会停下来等人回答。
+    - 修法：每次 spawn 前写 `--patch` 覆盖层，按插件 id 设 `disabled: true`。注意同一能力往往拆成多个插件（如 `goal`、`tool-goal`、`goal-round-driver`、`command-goal`），要全部禁掉；用 mock 模型服务看请求里的 tools 列表来确认。
+
 ## 账号隔离
 
 13a. **凭据不在配置目录里**
@@ -92,6 +109,13 @@
     - 新后端不要提供 Codex 那种 `default`（本机默认账号）：它的形态复杂，和用户自己使用的 CLI 冲突，也没法隔离。
     - 没有账号时，后端就是不可用的，也不弹登录提示。
 
+32. **OAuth 回调是本机 127.0.0.1**
+    - 现象：DSH 的开放平台登录用 `http://127.0.0.1:<port>/oauth/callback` 接 code。用户通过 Tailscale 远程打开 Cosyee 时，浏览器在另一台机器上，回调永远到不了。
+    - 修法：对话框默认推荐 API Key；OAuth 选项保留但说明要在本机浏览器完成；登录有超时，取消时调平台的 `auth_cancel` 作废这次授权。
+33. **自定义 Base URL 没法验证 key**
+    - 现象：中转服务没有 `/user/balance`，拿官方接口验证会误报「key 无效」。
+    - 修法：自定义地址只校验 URL 形状（仅 http(s)，不带凭据、查询串、片段），不验证 key、不查余额，界面上写明。
+
 ## 用量与额度
 
 18. **累计值被当成增量**
@@ -107,7 +131,7 @@
     - CodeBuddy 文档明确说明，`usage_update`（`_meta["codebuddy.ai/turnUsage"]`）和 `result.usage` 不能相加。
     - 修法：只取一种来源，或者按 requestId 去重。
 22. **账本去重**
-    - SQLite 的 `requests` 表主键是 `(backend, id)`，同一 id 更新时取 MAX。所以 `CachePoint.id` **必须稳定、带后端前缀**，同一次请求重发时 id 不能变。
+    - SQLite 的 `requests` 表主键是 `(backend, id)`，同一 id 更新时取 MAX（估算 → 精确例外，见 24b）。所以 `CachePoint.id` **必须稳定、带后端前缀**，同一次请求重发时 id 不能变。
 23. **时间单位**
     - 现象：Codex 的 `resetsAt` 是秒级时间戳。
     - 修法：小于 `1e12` 的值乘以 1000。部分推送只包含部分额度分组，要按 `limitId` 增量合并，不能整体覆盖。
@@ -117,3 +141,9 @@
 23b. **没有额度接口时从用量帧里捎带**
     - CodeBuddy 的 `_meta.usage.quota {model, percent, reset_at}` 是该模型的已用百分比。通过 flavor 的 sink 交给账号管理，记为「最近一次观测」，只放内存，界面上注明「无额度接口」。
 24. **credits 和 USD**：有的 CLI 用 credits 计费，不会写进 `total_cost_usd`。界面的计费类型要通过 `resolveSubagentBilling` 明确设置。
+24a. **精确用量只在 CLI 自己的会话日志里**
+    - 现象：DSH 的 ACP 只发 `usage_update {used,size}`（上下文占用估算），prompt 响应里没有 usage。
+    - 修法：流式期间先出估算点；prompt 返回后读 `$DSH_HOME/sessions/…/session.v4.jsonl.zstd`（多帧 zstd，用 `zlib.zstdDecompressSync` 逐帧解）里的 `assistant/message.usage`，同 id 重发精确点。日志落盘有延迟，等最后一轮的 `turn/end` 出现（最多约 1.5 秒），读不到就保留估算值。
+24b. **账本 upsert 取 MAX 会把估算值留下来**
+    - 现象：估算点把整段上下文都记成 input（DSH 实测估算 4505、精确 1009），精确点用同 id 覆盖时，按 MAX 合并会留下估算值，多记费用。
+    - 修法：`ledger/store.ts` 的 upsert 规则改为：估算 → 精确时直接用精确值；已经是精确值时，迟到的估算点不覆盖；同为估算或同为精确时才取 MAX。

@@ -3,12 +3,13 @@
 import antigravity from './brand/antigravity.svg';
 import claude from './brand/claude.svg';
 import codebuddy from './brand/codebuddy.svg';
+import dsh from './brand/dsh.svg';
 import kiro from './brand/kiro.svg';
 
-/** claude = Claude；api = Anthropic；kiro = Kiro；agy = Google Antigravity；codex = OpenAI Codex；codebuddy = 腾讯 CodeBuddy */
-export type BrandKind = 'claude' | 'api' | 'kiro' | 'agy' | 'codex' | 'codebuddy';
+/** claude = Claude；api = Anthropic；kiro = Kiro；agy = Google Antigravity；codex = OpenAI Codex；codebuddy = 腾讯 CodeBuddy；dsh = DeepSeek Harness */
+export type BrandKind = 'claude' | 'api' | 'kiro' | 'agy' | 'codex' | 'codebuddy' | 'dsh';
 
-const SRC: Record<Exclude<BrandKind, 'api' | 'codex'>, string> = { claude, kiro, agy: antigravity, codebuddy };
+const SRC: Record<Exclude<BrandKind, 'api' | 'codex'>, string> = { claude, kiro, agy: antigravity, codebuddy, dsh };
 
 export function BrandIcon({ kind, size = 14 }: { kind: BrandKind; size?: number }) {
   if (kind === 'api') {

@@ -85,6 +85,11 @@ export function codebuddyAccountsRoot(): string {
   return process.env.COSYEE_CODEBUDDY_ACCOUNTS_DIR || path.join(cosyeeHome(), 'codebuddy-accounts');
 }
 
+/** DeepSeek Harness 账号的 DSH_HOME 根目录（每个账号一个子目录）。可用 COSYEE_DSH_ACCOUNTS_DIR 覆盖（测试用）。 */
+export function dshAccountsRoot(): string {
+  return process.env.COSYEE_DSH_ACCOUNTS_DIR || path.join(cosyeeHome(), 'dsh-accounts');
+}
+
 /** 本机 codex 自己的数据目录（默认账号）：CODEX_HOME 或 ~/.codex */
 export function baseCodexHome(): string {
   return process.env.CODEX_HOME || path.join(os.homedir(), '.codex');

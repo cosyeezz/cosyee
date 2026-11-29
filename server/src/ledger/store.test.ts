@@ -115,6 +115,25 @@ describe('LedgerStore', () => {
     }
   });
 
+  it('upsert：估算 → 精确以精确值为准；精确之后迟到的估算不覆盖', () => {
+    const store = new LedgerStore({ path: ':memory:', now: () => 1_700_000_100_000 });
+    try {
+      const est = { backend: 'dsh' as const, id: 'dsh:m1', input: 4505, create5m: 0, read: 0, output: 0, estimated: true };
+      store.record(makeReq(est));
+      store.record(makeReq({ backend: 'dsh', id: 'dsh:m1', input: 1009, create5m: 0, read: 500, output: 17, estimated: false }));
+      store.record(makeReq(est));
+      const [r] = store.queryRequests();
+      expect(r).toMatchObject({ input: 1009, read: 500, output: 17, estimated: false });
+
+      // 同为估算仍取较大值
+      store.record(makeReq({ backend: 'agy', id: 'agy:x', input: 100, read: 0, output: 0, estimated: true }));
+      store.record(makeReq({ backend: 'agy', id: 'agy:x', input: 300, read: 0, output: 0, estimated: true }));
+      expect(store.queryRequests().find((x) => x.backend === 'agy')).toMatchObject({ input: 300, estimated: true });
+    } finally {
+      store.close();
+    }
+  });
+
   it('批量 flush 与队列上限丢弃最旧条目', async () => {
     const store = new LedgerStore({
       path: ':memory:',

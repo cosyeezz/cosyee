@@ -175,5 +175,8 @@ export function contextWindowOf(model: string | undefined, hint?: { m1?: boolean
   if (/^gemini-4(?:\.\d+)?(?:$|-)/.test(base)) return 1_000_000;
   if (/^gemini-(?:3(?:\.\d+)?|2\.5|2\.0)(?:$|-)/.test(base)) return 1_048_576;
 
+  // DeepSeek（官方 1M 上下文，dsh 内置目录同为 1_048_576）
+  if (/^(?:deepseek-(?:official|account)\/)?deepseek-/.test(base)) return 1_048_576;
+
   return null;
 }

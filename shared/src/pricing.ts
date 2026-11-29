@@ -108,6 +108,12 @@ export const BUILTIN_PRICES: PriceTable = {
       long: { threshold: 200_000, input: 2.5, write5m: 2.5, write1h: 2.5, read: 0.25, output: 15 },
     }),
     p('gemini-2.5-flash', 'Gemini 2.5 Flash', 0.3, 0.3, 0.3, 0.03, 2.5),
+
+    // DeepSeek（https://api-docs.deepseek.com/quick_start/pricing ，2026-11-28 核对）
+    // 官方分高峰 / 平峰两档（平峰为一半），这里取高峰价（标价），宁高勿低；无单独缓存写价，write5m = write1h = input。
+    // deepseek-v4-flash 是旧名，按 deepseek-flash 计费。
+    p('deepseek-flash', 'DeepSeek V4.1 Flash', 0.3, 0.3, 0.3, 0.006, 1.2),
+    p('deepseek-v4-pro', 'DeepSeek V4 Pro', 1.32, 1.32, 1.32, 0.044, 3.96),
   ],
 };
 
@@ -118,6 +124,8 @@ const MODEL_KEY_ALIASES: Record<string, string> = {
   'gpt-5.2-codex': 'gpt-5.2',
   'gemini-3.7-flash': 'gemini-3.8-flash',
   'gemini-3.6-flash': 'gemini-3.8-flash',
+  'deepseek-v4-flash': 'deepseek-flash',
+  'deepseek-v4.1-flash': 'deepseek-flash',
 };
 
 /**
@@ -126,6 +134,7 @@ const MODEL_KEY_ALIASES: Record<string, string> = {
  *   归一成 claude-<系列>-<版本>
  * - OpenAI：gpt-5.6-terra / gpt-6.1-sol / gpt-5.3-codex / gpt-5-codex / gpt-5-2025-08-07 等，去掉日期、预览与强度后缀后归一
  * - Gemini：gemini-4-neon-high / gemini-3.1-pro-preview / gemini-2.5-pro-preview-05-06 等，去掉强度、预览与日期后缀后归一
+ * - DeepSeek：deepseek-flash / deepseek-v4-flash / deepseek-v4-pro / deepseek-official/deepseek-v4-pro，旧名归到现行计费名
  * 认不出（第三方模型、<synthetic>、旧式 claude-3-5-sonnet）返回 null。
  */
 export function modelKey(raw: string | null | undefined): string | null {
@@ -148,6 +157,9 @@ export function modelKey(raw: string | null | undefined): string | null {
     const id = gpt[2] ? `gpt-${gpt[1]}-${gpt[2]}` : `gpt-${gpt[1]}`;
     return MODEL_KEY_ALIASES[id] ?? id;
   }
+
+  const deepseek = /^(?:deepseek-(?:official|account)\/)?(deepseek-(?:v\d+(?:\.\d+)?-)?(?:flash|pro))(?:-\d{4})?$/.exec(cleaned);
+  if (deepseek) return MODEL_KEY_ALIASES[deepseek[1]] ?? deepseek[1];
 
   const gemini = /^gemini-(\d+(?:\.\d+)?)-(neon|carbon|argon|hydrogen|pro|flash|flash-lite)$/.exec(cleaned);
   if (gemini) {

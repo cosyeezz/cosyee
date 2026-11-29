@@ -70,7 +70,7 @@ export function parseWindowId(id: string): {
   const parts = id.split('|');
   if (parts.length !== 5) return null;
   const [backend, account, kind, rawGroup, rawEnd] = parts;
-  if (backend !== 'claude' && backend !== 'codex' && backend !== 'agy' && backend !== 'codebuddy') return null;
+  if (backend !== 'claude' && backend !== 'codex' && backend !== 'agy' && backend !== 'codebuddy' && backend !== 'dsh') return null;
   if (!account) return null;
   if (kind !== 'session' && kind !== 'weekly' && kind !== 'scoped' && kind !== 'monthly') return null;
   if (!rawEnd || !/^\d+$/.test(rawEnd)) return null;
