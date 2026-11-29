@@ -50,7 +50,16 @@ export interface UsageStats {
   };
   cost: SessionCost;
   perRequest: boolean;
+  /** 全部请求都只有 credits、没有 token（Kiro CLI）：上下文用 contextTokens，不显示命中率，花费按 credits 显示 */
+  creditsOnly: boolean;
 }
+
+const isCreditPoint = (p: CachePoint) =>
+  typeof p.credits === 'number' && p.credits > 0 && p.input + p.create + p.read + (p.output ?? 0) === 0;
+
+/** credits 点没有 token：上下文占用按 contextTokens 放进 input，走势图才有数据 */
+const asContextPoint = (p: CachePoint): CachePoint =>
+  isCreditPoint(p) && p.contextTokens != null && p.contextTokens > 0 ? { ...p, input: p.contextTokens } : p;
 
 /** 分类名 → 颜色变量（与 ContextPanel.css 对齐） */
 export function categoryColor(name: string): string {
@@ -76,7 +85,8 @@ export const CACHE_SEGMENT_COLORS = {
 
 /** 纯函数：计算统一的四块统计数据 */
 export function computeUsageStats(track: UsageTrack, opts: UsageStatsOptions): UsageStats {
-  const points = track.points;
+  const creditsOnly = track.points.length > 0 && track.points.every(isCreditPoint);
+  const points = creditsOnly ? track.points.map(asContextPoint) : track.points;
   const perRequest = opts.mode === 'subagent';
 
   let occupancy: OccupancyStats;
@@ -98,7 +108,9 @@ export function computeUsageStats(track: UsageTrack, opts: UsageStatsOptions): U
     const window = track.window != null && Number.isFinite(track.window) && track.window > 0 ? track.window : null;
     const percent = last && window !== null ? (used / window) * 100 : null;
     const segments: OccupancySegment[] = [];
-    if (last) {
+    if (last && creditsOnly) {
+      if (used > 0) segments.push({ key: 'context', label: '上下文', tokens: used, color: CACHE_SEGMENT_COLORS.read });
+    } else if (last) {
       if (last.read > 0) segments.push({ key: 'read', label: '读缓存', tokens: last.read, color: CACHE_SEGMENT_COLORS.read });
       if (last.input > 0) segments.push({ key: 'input', label: '未缓存', tokens: last.input, color: CACHE_SEGMENT_COLORS.input });
       if (last.create > 0) segments.push({ key: 'create', label: '写缓存', tokens: last.create, color: CACHE_SEGMENT_COLORS.create });
@@ -112,13 +124,15 @@ export function computeUsageStats(track: UsageTrack, opts: UsageStatsOptions): U
     totalRead += p.read;
     totalIn += inputOf(p);
   }
-  const hitRate = {
-    now: points.length > 0 ? points[points.length - 1]!.rate : null,
-    avg: totalIn > 0 ? (totalRead / totalIn) * 100 : null,
-  };
+  const hitRate = creditsOnly
+    ? { now: null, avg: null }
+    : {
+        now: points.length > 0 ? points[points.length - 1]!.rate : null,
+        avg: totalIn > 0 ? (totalRead / totalIn) * 100 : null,
+      };
 
   const rawCost = sessionCost({
-    points,
+    points: track.points,
     turns: opts.turns,
     compactions: track.compactions,
     subs: opts.subs,
@@ -133,7 +147,7 @@ export function computeUsageStats(track: UsageTrack, opts: UsageStatsOptions): U
   // 子代理不显示「下一次请求预估」
   const cost: SessionCost = perRequest ? { ...rawCost, next: null } : rawCost;
 
-  return { occupancy, trend: points, hitRate, cost, perRequest };
+  return { occupancy, trend: points, hitRate, cost, perRequest, creditsOnly };
 }
 
 /** Hook 包装：缓存计算结果 */

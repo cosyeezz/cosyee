@@ -189,9 +189,9 @@ export interface CliModelList {
 export type SubagentMode = 'native' | 'delegate';
 export const SUBAGENT_MODES: readonly SubagentMode[] = ['native', 'delegate'];
 
-/** 委派后端：claude = Claude CLI（无头 claude -p）；agy = Antigravity（agy acp）；codex = OpenAI Codex（codex app-server）；codebuddy = 腾讯 CodeBuddy Code（codebuddy --acp）；dsh = DeepSeek Harness（dsh --profile acp）；pi = Pi Agent（pi --mode rpc） */
-export type DelegateBackendId = 'claude' | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi';
-export const DELEGATE_BACKEND_IDS: readonly DelegateBackendId[] = ['claude', 'agy', 'codex', 'codebuddy', 'dsh', 'pi'];
+/** 委派后端：claude = Claude CLI（无头 claude -p）；agy = Antigravity（agy acp）；codex = OpenAI Codex（codex app-server）；codebuddy = 腾讯 CodeBuddy Code（codebuddy --acp）；dsh = DeepSeek Harness（dsh --profile acp）；pi = Pi Agent（pi --mode rpc）；kirocli = Kiro CLI（kiro-cli acp，v3 引擎，登录态与 kiro.rs 里的 Kiro 账号共用） */
+export type DelegateBackendId = 'claude' | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi' | 'kirocli';
+export const DELEGATE_BACKEND_IDS: readonly DelegateBackendId[] = ['claude', 'agy', 'codex', 'codebuddy', 'dsh', 'pi', 'kirocli'];
 export function isDelegateBackendId(v: unknown): v is DelegateBackendId {
   return typeof v === 'string' && (DELEGATE_BACKEND_IDS as readonly string[]).includes(v);
 }
@@ -206,6 +206,8 @@ export function isDelegateBackendId(v: unknown): v is DelegateBackendId {
  * - dsh：accountId 是 DshAccountEntry.id；model 是模型名（如 deepseek-v4-pro），null = 用 dsh 的默认模型；effort null = 默认（off / low / high / max 就近取）。
  * - pi：accountId 是 PiAccountEntry.id（一个账号 = 一个模型提供方的凭据）；model 是该提供方下的模型 id，
  *   null = Pi 给该提供方选的默认模型；effort null = 默认（none → off，ultra → max）。
+ * - kirocli：accountId 是 Kiro 账号的 AccountEntry.id（和 claude 后端的 Kiro 账号是同一个，共用 kiro.rs 里的凭据）；
+ *   model 是 Kiro 模型 id（如 auto、claude-sonnet-4.5），null = auto；effort 不生效（Kiro 的模型都不支持强度）。
  * 生效优先级：类型自己的路线 > 智能体定义里的 model / effort > 默认路线。
  */
 export interface SubagentRoute {
@@ -281,7 +283,7 @@ export interface SubagentAccountOption {
   /** 显示名（备注名 > 登录名） */
   label: string;
   /** 分组：Claude 订阅 / API / Kiro / Antigravity / Codex / CodeBuddy / Pi */
-  group: 'claude' | 'api' | 'kiro' | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi';
+  group: 'claude' | 'api' | 'kiro' | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi' | 'kirocli';
   /** 是否按订阅计费（目前只有 Pi 给：订阅登录 = true，API Key / 自定义接口 = false） */
   subscription?: boolean;
 }
@@ -310,7 +312,7 @@ export interface DelegateModel {
 }
 
 /**
- * GET /api/delegate/models?backend=claude|agy|codex|codebuddy|pi&account=<账号 id>&cwd=（?refresh=1 强制重新拉取）：该委派账号可用的模型。
+ * GET /api/delegate/models?backend=claude|agy|codex|codebuddy|dsh|pi|kirocli&account=<账号 id>&cwd=（?refresh=1 强制重新拉取）：该委派账号可用的模型。
  * 不传 backend = agy；不传 account = 该后端的当前账号。后端未安装 / 账号未登录时返回 503 + 错误信息。
  */
 export interface DelegateModelList {
@@ -378,7 +380,14 @@ export interface AccountKiroInfo {
   credentialReason?: string | null;
   /** 从服务 /v1/models 自动拉取生成的模型映射；还没拉到 = 没有，菜单用 CLI 内置别名 */
   models?: ApiModelMap;
+  /** 该账号能否作为 Kiro CLI 子代理后端（共用 kiro.rs 里的同一份凭据）：本机装了 kiro-cli 且凭据可用 */
+  kirocli?: boolean;
+  /** kirocli 为 false 时的原因（没装 kiro-cli / 旧版独立端口账号 / 凭据不可用） */
+  kirocliReason?: string | null;
 }
+
+/** kirocliReason：本机没装 kiro-cli（界面上不当成账号问题提示） */
+export const KIROCLI_NOT_INSTALLED = '未安装 Kiro CLI';
 
 /** ok = 可用；quota = 额度用完被 kiro.rs 停用；disabled = 因其它原因被停用；missing = 服务里没有这个凭据 */
 export type KiroCredentialState = 'ok' | 'quota' | 'disabled' | 'missing' | 'unknown';
@@ -484,6 +493,25 @@ export interface CodeBuddyCliStatus {
   job: { kind: 'install' | 'update'; state: 'running' | 'failed'; error: string | null } | null;
 }
 
+/** Kiro CLI（kiro-cli）本体的版本与运行情况；字段语义同 CodexCliStatus。登录态不归它管：账号共用 kiro.rs 的凭据 */
+export interface KiroCliStatus {
+  installed: boolean;
+  /** COSYEE_KIROCLI 指定的程序：只显示，不安装 / 升级 */
+  custom: boolean;
+  /** 安装方式：官方安装包 / 自定义路径；没装为 undefined */
+  installKind?: 'standalone' | 'custom';
+  version: string | null;
+  /** kiro-cli update --check 查到的最新版；没查过或查不到 = null */
+  latest: string | null;
+  updateAvailable: boolean;
+  checkedAt: number | null;
+  checkError: string | null;
+  /** Cosyee 持有的 kiro-cli acp 常驻进程数，其中正在执行任务的数量 */
+  processes: number;
+  busy: number;
+  job: { kind: 'install' | 'update'; state: 'running' | 'failed'; error: string | null } | null;
+}
+
 /** DeepSeek Harness（dsh）本体的版本与运行情况；字段语义同 CodexCliStatus */
 export interface DshCliStatus {
   installed: boolean;
@@ -524,9 +552,9 @@ export interface PiCliStatus {
   job: { kind: 'install' | 'update'; state: 'running' | 'failed'; error: string | null } | null;
 }
 
-/** 本机组件：Claude CLI、kiro.rs 引擎、Antigravity CLI、Codex CLI、CodeBuddy Code、DeepSeek Harness、Pi Agent、内置浏览器（agent-browser）、cosyee 服务端 */
-export type ComponentId = 'claude' | 'kiro' | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi' | 'browser' | 'server';
-export const COMPONENT_IDS: readonly ComponentId[] = ['claude', 'kiro', 'agy', 'codex', 'codebuddy', 'dsh', 'pi', 'browser', 'server'];
+/** 本机组件：Claude CLI、kiro.rs 引擎、Kiro CLI、Antigravity CLI、Codex CLI、CodeBuddy Code、DeepSeek Harness、Pi Agent、内置浏览器（agent-browser）、cosyee 服务端 */
+export type ComponentId = 'claude' | 'kiro' | 'kirocli' | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi' | 'browser' | 'server';
+export const COMPONENT_IDS: readonly ComponentId[] = ['claude', 'kiro', 'kirocli', 'agy', 'codex', 'codebuddy', 'dsh', 'pi', 'browser', 'server'];
 
 /** 本机组件的版本与自动更新状态（GET /api/components） */
 export interface ComponentStatus {
@@ -1110,7 +1138,7 @@ export interface SubagentCost {
   /** meta 里的 agentType，如 general-purpose / web-fetch；压缩等内部任务可能没有 */
   agentType?: string;
   /** 来源后端：native = 原生 Claude 子代理；其余为委派后端 */
-  source?: 'native' | 'claude' | 'codex' | 'agy' | 'codebuddy' | 'dsh' | 'pi';
+  source?: 'native' | 'claude' | 'codex' | 'agy' | 'codebuddy' | 'dsh' | 'pi' | 'kirocli';
   /** 有 usage 的请求数 */
   requests: number;
   /** 能定价的请求的花费 */
@@ -1121,6 +1149,8 @@ export interface SubagentCost {
   unpriced: number;
   /** 出现过的模型 id（原样） */
   models: string[];
+  /** 按 credits 计量的请求（Kiro CLI）消耗合计；这些请求不计入 requests / cost / unpriced */
+  credits?: number;
   /** 逐次 API 请求的用量记录（turn 一律为 0；同 id 已合并 tools 与最大 output） */
   points?: CachePoint[];
 }
@@ -1788,6 +1818,8 @@ export type ServerMsg =
   | { t: 'dsh.changed' }
   /** Pi 账号列表 / 当前账号 / 登录状态 / 组件变了：前端重取列表，并丢掉缓存的委派模型列表 */
   | { t: 'pi.changed' }
+  /** Kiro CLI 组件装上 / 卸载 / 升级，或 Kiro 账号的子代理可用性变了 */
+  | { t: 'kirocli.changed' }
   /** 子代理配置或可用性变了（任一窗口改了设置、开关了代理类型、后端装上 / 卸载 / 登录状态变化）：前端重新 GET /api/subagents */
   | { t: 'subagents.changed' }
   /** 2FA 条目 / 分组 / 标签 / 同步状态变化：前端重新 GET /api/2fa/data */

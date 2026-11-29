@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import type { AccountKiroInfo } from '@cosyee/shared';
-import { kiroStateFact } from './AccountCard';
+import { KIROCLI_NOT_INSTALLED, type AccountKiroInfo } from '@cosyee/shared';
+import { kirocliFact, kiroStateFact } from './AccountCard';
 
 const k = (over: Partial<AccountKiroInfo>): AccountKiroInfo => ({ method: 'builderId', proxy: 'ready', error: null, credential: 'ok', ...over });
 
@@ -18,5 +18,17 @@ describe('kiroStateFact：Kiro 账号详情卡的「状态」', () => {
     const balance = { status: 'ok' as const, info: { subscription: 'Kiro Pro', used: 500, limit: 500, resetsAt } };
     expect(kiroStateFact(k({ credential: 'quota' }), balance).value).toBe('额度已用完，12-01 重置');
     expect(kiroStateFact(k({ credential: 'quota' }), undefined).value).toBe('额度已用完');
+  });
+});
+
+describe('kirocliFact：Kiro 账号能否用作 Kiro CLI 子代理', () => {
+  it('没报字段不显示；可用 / 没装 / 不可用分别给出文案', () => {
+    expect(kirocliFact(k({}))).toBeNull();
+    expect(kirocliFact(k({ kirocli: true, kirocliReason: null }))).toEqual({ label: 'Kiro CLI', value: '可用作子代理' });
+    expect(kirocliFact(k({ kirocli: false, kirocliReason: KIROCLI_NOT_INSTALLED }))?.tone).toBeUndefined();
+    expect(kirocliFact(k({ kirocli: false, kirocliReason: '旧版独立端口账号：重新登录后才能用于 Kiro CLI' }))).toMatchObject({
+      value: '不可用：旧版独立端口账号：重新登录后才能用于 Kiro CLI',
+      tone: 'warn',
+    });
   });
 });

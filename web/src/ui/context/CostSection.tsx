@@ -9,7 +9,7 @@ import {
 import { CountUp } from '../motion/CountUp';
 import { LiquidCapsule } from '../motion/LiquidCapsule';
 import { CostChart } from './CostChart';
-import { COST_KINDS, COST_SOURCES, formatUsd, sessionCost, type CostSource } from './cost';
+import { COST_KINDS, COST_SOURCES, formatCredits, formatUsd, sessionCost, type CostSource } from './cost';
 import { formatPercent, formatTokens } from './formatTokens';
 
 /** 计费方式：API 密钥（官方地址）/ 订阅账号（按额度，显示等价 API 价）/ 第三方接口地址（按官方价估算） */
@@ -128,6 +128,12 @@ export function CostSection({
   if (c.unpriced > 0) {
     notes.push({ key: 'unpriced', warn: true, text: `${c.unpriced} 次请求的模型不在价格表里（${c.unpricedModels.join('、')}），没有计入` });
   }
+  if (c.credits > 0) {
+    notes.push({
+      key: 'credits',
+      text: `Kiro CLI 委派 ${c.creditRequests} 轮共用 ${formatCredits(c.credits)}，按 Kiro 月额度计，不折算成美元、不计入合计`,
+    });
+  }
   if (hasUncachedSubs && subs == null) notes.push({ key: 'subs', text: '子代理的花费还在读取，暂未计入' });
   if (other > 0) notes.push({ key: 'other', text: `其中 ${formatUsd(other)} 来自不属于某一轮的子代理（如压缩摘要），只计入合计` });
   if (c.mixedBilling) {
@@ -145,7 +151,7 @@ export function CostSection({
         : '价格来自内置价格表（暂时取不到官方最新价）',
   });
 
-  const empty = c.requests === 0 && c.unpriced === 0;
+  const empty = c.requests === 0 && c.unpriced === 0 && c.credits <= 0;
 
   return (
     <section className="cz-ctx__section cz-ctx__cost" aria-label={title}>

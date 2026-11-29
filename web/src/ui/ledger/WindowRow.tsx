@@ -2,7 +2,7 @@
 // 点击平滑展开明细（grid-template-rows 0fr ↔ 1fr），按需加载 /api/ledger/windows/:id 并渲染曲线与明细表。
 import type { CSSProperties } from 'react';
 import type { LedgerWindowDetail, LedgerWindowSummary } from '@cosyee/shared';
-import { formatUsd } from '../context/cost';
+import { formatCredits, formatUsd } from '../context/cost';
 import { Icon } from '../icons/Icon';
 import { Reveal } from '../motion/Reveal';
 import { BreakdownTable } from './BreakdownTable';
@@ -114,6 +114,14 @@ export function WindowRow({
                   title={`含 ${win.unpricedRequests} 个无价格请求，未计入等效花费`}
                 >
                   含无价格
+                </span>
+              )}
+              {win.credits != null && win.credits > 0 && (
+                <span
+                  className="cz-ledger-row__cli-credits"
+                  title={`Kiro CLI 委派按 credits 计量，消耗 ${formatCredits(win.credits)}（走本月 Kiro 额度，不折算美元）`}
+                >
+                  + {formatCredits(win.credits)}
                 </span>
               )}
             </span>

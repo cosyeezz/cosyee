@@ -108,6 +108,7 @@ export function cachePointToRequest(point: CachePoint, meta: PointRecordMeta): L
     fast: point.fast === true,
     usGeo: point.usGeo === true,
     estimated: point.estimated === true,
+    ...(posNum(point.credits) > 0 ? { credits: posNum(point.credits) } : {}),
   };
 }
 

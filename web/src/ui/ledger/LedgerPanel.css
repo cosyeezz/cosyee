@@ -1040,3 +1040,11 @@
     padding: 0 14px;
   }
 }
+
+/* Kiro CLI 委派按 credits 计量：跟在等效花费后面的小号弱化标注 */
+.cz-ledger-row__cli-credits {
+  font-size: 10.5px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}

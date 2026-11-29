@@ -191,3 +191,24 @@
     - 现象：`curl -d '{"label":"中文"}'` 存进去的备注名是乱码，看起来像服务端编码问题。
     - 根因：Windows 版 curl 按 ANSI 代码页转换命令行参数。
     - 修法：把请求体写成 UTF-8 文件，用 `--data-binary @file` 发送。
+
+## Kiro CLI 接入新增
+
+40. **共用别的组件的登录态时，测试不能碰真实凭据**
+    - 现象：kiro.rs 的 `POST /credentials/<id>/refresh` 会轮换 refresh token。拿用户真实的 kiro.rs 做探测，可能把用户的登录顶掉。
+    - 修法：探测和冒烟测试一律在临时目录另起一个 kiro.rs（另开端口、另一份管理密钥），只放一条假凭据，过期时间设在一小时后，这样不会触发刷新。测试结束按 PID 杀进程。探测输出只打印形状或脱敏后的值，探测用的令牌文件用完就删。
+41. **kiro.rs export 的形状和自己猜的不一样**
+    - 实测 0.9.9：`accounts[].id` 是 UUID，不是凭据序号；`credentials.expiresAt` 是毫秒数字，不是 ISO 字符串；`authMethod` 是 `social` / `IdC`；`?ids=N` 只返回那一条（`ids=1,2` 返回两条）。刷新失败返回 HTTP 500，body 是 `{error:{type:'internal_error', message}}`。
+    - 修法：按凭据 id 过滤后取唯一的一条，不要拿 `accounts[].id` 去匹配凭据号。解析时两种时间格式都要接受。
+42. **只报 credits、不报 token 的后端，所有「按 token 算钱」的地方都要放行**
+    - 现象：Kiro CLI 的点 token 全为 0。`sessionCost` 会跳过这些点，或者把它们记成「无价格请求」；上下文占用显示 0；账本的「全部无价格」判断也出错。
+    - 修法：
+      - `SubagentCost.credits` 和账本 `requests.credits` 列单独累计，不折算成美元，也不计入无价格。
+      - `usageStats` 的 `creditsOnly` 模式用 `contextTokens` 显示上下文，并隐藏缓存命中率。
+      - 花费卡改为显示「用量（Kiro credits）」。
+43. **英文报错要映射成能照着处理的中文提示**
+    - 现象：令牌被拒时，kiro-cli 不报 401，只报 `Kiro could not load the available models. Please try again.`。
+    - 修法：把它加进 flavor 的 `isAuthError` 正则，统一显示 `notLoggedInMessage`。真机冒烟测试里要断言最终的报错文案。
+44. **编辑工具链的小坑**
+    - Python 在 Windows 上写文件会变成 CRLF，改文件用 Node 或 Edit 工具，并且保留原来的换行。
+    - 批量替换的 spec 用 JSON 文件写时，正则里的 `\.` 不是合法的 JSON 转义，这类替换改用 Edit 工具。

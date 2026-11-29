@@ -78,6 +78,22 @@
 - 模型与用量：`parseModels`、`createUsageAdapter`。用量适配器（`AcpUsageAdapter`）另有两个可选钩子：`wants(sessionUpdate)` 声明还要吃哪些 update（比如带 messageId 的消息块），`settle()` 在 prompt 返回后异步补精确点（DSH 读会话日志）
 - 文案：`cliMissingMessage`、`cliUnavailableReason`、`noAccountMessage`、`notLoggedInReason`、`accountNotFoundReason`、`accountRemovedReason`
 
+## 复用已有账号的后端（Kiro CLI 模式）
+
+CLI 的登录态来自 Cosyee 里已有的另一类账号时（Kiro CLI 复用 Kiro 账号和 kiro.rs 凭据），不新建账号空间、登录对话框和 `<id>-accounts` 目录：
+- `accounts/<id>-env.ts`：写一个账号来源，从现有账号列表和它们的凭据状态推导可用性；CLI 自己的 home 放在 `<cosyee>/<id>/<账号 id>`
+- 令牌要由客户端应答时（ACP 反向请求），用 flavor 的 `handleAgentRequest`；令牌来源单独成模块（`kiro/accessToken.ts`），只在内存里缓存
+- `shared/src/protocol.ts`：在原账号的信息里加上这个 CLI 是否可用及原因（`AccountKiroInfo.kirocli` / `kirocliReason`，未安装用常量 `KIROCLI_NOT_INSTALLED`）
+- 前端不加添加入口：在原账号卡片里加一条事实（`kirocliFact`），在原分组下加一行组件说明（`KiroEngineNote` 已通用化）
+- 账本不建新窗口：`ledger/windows.ts` 的 `windowRequestBackends` 让原账号的窗口把新后端的请求一起算进来
+
+## 只报 credits 的后端
+
+- `protocol.ts` 的 `SubagentCost.credits`；`sessions.ts` 的 `pricePoints`（credits 点单独累计，不算请求花费）
+- 账本：`ledger/sink.ts` 的 `credits`、`ledger/store.ts` 的 `requests.credits` 列（自动迁移）、`LedgerWindowSummary.credits` / `LedgerBreakdownRow.credits`
+- 前端：`cost.ts`（`creditsOf`、`SessionCost.credits` / `creditRequests`、`formatCredits`）、`usageStats.ts` 的 `creditsOnly`、`UsageBoard.tsx` 用量卡、`CostSection.tsx` 说明、`WindowRow.tsx` / `BreakdownTable.tsx` 的 credits 显示
+- dev mock：`dev/shell.tsx` 的 `overlay=kirocli`、`dev/ledger.tsx` 的 Kiro 月度窗口
+
 ## 推荐顺手重构
 
 CodeBuddy 接入时，`runner.ts`（`backendFor`、`anyAvailableBackend`）、`manager.ts`（`subagentState`）和 `http.ts`（backend 白名单）已经改成遍历 `DELEGATE_BACKEND_IDS` 或查 `delegateBackends`。`server.ts` 里的 `delegateAccounts`、`delegateModels`、`heldAccountsFor` 仍然按后端分支写，因为各后端的账号形状不同，暂不强行抽象。下次接入前先 `git grep "'dsh'"`（或 `'codebuddy'`），看还剩哪些写死的分支。

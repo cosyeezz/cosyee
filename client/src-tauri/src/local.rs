@@ -660,7 +660,7 @@ pub async fn kiro_admin(app: tauri::AppHandle) -> Result<(), LocalApiError> {
     Ok(())
 }
 
-// ───────────── 本机组件（Claude CLI / kiro.rs / agy / codex / codebuddy / dsh / pi / 内置浏览器 / cosyee 服务端）版本管理 ─────────────
+// ───────────── 本机组件（Claude CLI / kiro.rs / Kiro CLI / agy / codex / codebuddy / dsh / pi / 内置浏览器 / cosyee 服务端）版本管理 ─────────────
 
 /// 组件 id 拼进请求路径、命令行参数前先校验字符集：小写字母或数字开头，只含小写字母、数字、`-`，最长 32。
 /// 不写死组件列表：服务端新接入的组件（新的子代理后端）旧版客户端也能检查、安装和更新，

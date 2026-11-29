@@ -1,6 +1,6 @@
 ---
 name: integrate-agent-cli
-description: "把一个新的第三方 Agent CLI（如 Qwen Code、Gemini CLI、Kimi CLI、OpenCode 等）完整接入 Cosyee 作为子代理 / 委派后端（delegate backend），包括多账号登录、登录态与可用性、额度、委派运行、组件安装升级、用量账本和全套 UI。流程沉淀自 Claude、Antigravity(agy)、Codex、CodeBuddy、DeepSeek Harness(dsh)、Pi 六次接入。Use when the user asks to 接入 / 支持 / 集成某个 CLI 作为子代理、委派后端、新的 agent 后端，或评估「能不能接入 xxx CLI」。"
+description: "把一个新的第三方 Agent CLI（如 Qwen Code、Gemini CLI、Kimi CLI、OpenCode 等）完整接入 Cosyee 作为子代理 / 委派后端（delegate backend），包括多账号登录、登录态与可用性、额度、委派运行、组件安装升级、用量账本和全套 UI。流程沉淀自 Claude、Antigravity(agy)、Codex、CodeBuddy、DeepSeek Harness(dsh)、Pi、Kiro CLI 七次接入。Use when the user asks to 接入 / 支持 / 集成某个 CLI 作为子代理、委派后端、新的 agent 后端，或评估「能不能接入 xxx CLI」。"
 user-invocable: true
 argument-hint: "[CLI 名称或 npm 包名]"
 ---
@@ -24,6 +24,7 @@ argument-hint: "[CLI 名称或 npm 包名]"
 | `dsh` | ACP | 通用 `AcpPool` + `dshAcpFlavor` | `DSH_HOME` 指向账号目录 + `--patch` 插件覆盖层 | 自建 OAuth PKCE 本机回调登录 + API Key（可自定义 Base URL）、余额查询、权限只能用环境变量设、精确用量从会话日志补（`settle`） |
 | `claude` | `-p` stream-json | 每次短进程 | 和主会话共用凭据 | stream-json 事件翻译（`ClaudeStreamTranslator`）、`armResultGrace` |
 | `pi` | `pi --mode rpc` JSON 行 | 每次短进程 | `PI_CODING_AGENT_DIR` | 短进程也能完整接入；一个账号一个提供方（OAuth 助手 / API Key / 自定义接口）；无额度接口 |
+| `kirocli` | ACP（v3 引擎） | 通用 `AcpPool` + `kirocliAcpFlavor` | `KIRO_HOME` 指向 `<cosyee>/kirocli/<账号>`；登录复用 Kiro 账号 | **复用已有账号**：不建账号空间，令牌由 `_kiro/auth/getAccessToken` 反向请求从 kiro.rs 取；只报 credits 不报 token；请求记进原 Kiro 账号的月度窗口 |
 
 ## 参考资料（按阶段读，不要一次全读）
 

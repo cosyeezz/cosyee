@@ -104,3 +104,29 @@
 - 用量：每条 `message_end`（role=assistant）带这次请求的 usage。Pi 已把各家口径归一：`input` 是未缓存输入，`cacheRead`/`cacheWrite` 分开，`output` 已含推理。窗口取 `get_state` 的 `contextWindow`。`CachePoint.id = pi:<sessionId>:<responseId>`。
 - 组件：`delegate/piCli.ts`，版本读包里的 `package.json`（不起进程），升级走 npm 绝对路径。短进程模型，升级后不需要 `retireAll()`。
 - 关键文件：`delegate/pi*.ts`、`delegate/usage/piUsage.ts`、`accounts/pi*.ts`、`components/pi.ts`、`web/src/ui/sidebar/PiAccountDialog.tsx`；冒烟测试 `server/src/piLive.test.ts`（`COSYEE_PI_LIVE=1`，内置 OpenAI SSE 模拟接口，不花钱）。
+
+### Kiro CLI（`kirocli`）— 已接入（2026-11-29，kiro-cli 3.7.1）
+- 安装：官方脚本，Windows 是 `irm https://cli.kiro.dev/install.ps1 | iex`，macOS / Linux 是 `curl -fsSL https://cli.kiro.dev/install | bash`。Windows 默认装到 `%LOCALAPPDATA%\Kiro-Cli\kiro-cli`。升级用 `kiro-cli update`（非交互），查新版用 `kiro-cli update --check`，自己不查网络。升级完成后要调 `retireAll()`。
+- 协议：ACP，启动命令 `kiro-cli acp --agent-engine v3 --auth-method client`。用通用 `AcpPool`，flavor 是 `kirocliAcpFlavor`（`delegate/kirocliAcp.ts`），常驻池。
+- **不另设账号，和 kiro.rs 共用登录态**：
+  - 账号就是 Cosyee 里已有的 Kiro 账号（claude 后端 group `kiro`）。`accounts/kirocli-env.ts` 的 `KirocliAccountSource` 从 kiro.rs 的凭据状态推导可用性：ok / quota 算已登录（quota 只表示额度用完），missing / disabled 不可用，服务没在跑算未知。旧版独立端口账号不可用。
+  - v3 引擎要令牌时，会反向发请求 `_kiro/auth/getAccessToken`。这个请求由 flavor 的 `handleAgentRequest` 应答，返回 `{accessToken, expiresAt(ISO，须晚于 now+180s), profileArn, authMethod: social|IdC, provider: Google|BuilderId…}`。
+  - 令牌来自 `kiro/accessToken.ts` 的 `KiroTokenSource`：先调 kiro.rs Admin API `GET /credentials/export?ids=<凭据 id>`；剩余不到 5 分钟时，先 `POST /credentials/<id>/refresh` 再导出。同一账号的并发请求合并成一次。令牌只在内存里短暂缓存，不落盘、不写日志。
+  - API Key（`ksk_`）账号不走令牌：从 kiro.rs 的 `credentials.json` 读 `kiroApiKey`，通过环境变量 `KIRO_API_KEY` 传入。非 API Key 账号要剥掉继承来的 `KIRO_API_KEY`（大小写不敏感）。
+- **隔离**：`KIRO_HOME` / `KIRO_TEST_DB_PATH` 指向 `~/.cosyee/kirocli/<账号 id>`（必须是绝对路径；测试用 `COSYEE_KIROCLI_DIR` 覆盖），不碰本机 `~/.kiro` 和 kiro-cli 自己的登录。
+- **角色指令和禁子代理**：在 `session/new` 的 `_meta.kiro` 里定义自定义智能体 `cosyee-delegate`，再用 modeId 选中它。
+  - 它的 prompt 是委派角色说明加上智能体正文。
+  - `excludedTools` 排除 `invoke_sub_agent` / `delegate` / `run_workflow` / `subagent_*`。
+  - 智能体必须带 `model`（固定 `auto`），否则 configOptions 里的 model 选项会消失。
+- **权限**：v3 的每次工具调用都会发 `session/request_permission`，一律放行。只读只靠提示词约束。
+- **模型**：`session/new` 不返回 models，模型在 `configOptions` 里（`id = model`），选项的 `_meta.kiro.rateMultiplier` 是 credits 倍率。切换用 `session/set_config_option configId=model`。**没有思考强度**。
+- **续聊**：`session/load` 会回放历史。load 之后 mode 会回到 vibe，要再设一次 `mode=cosyee-delegate`；这一步会把模型重置成智能体的 `auto`，所以要先记下 load 返回的当前模型，切完再设回去。
+- **取消**：`session/cancel` 必须以通知发送（作为请求发会回 -32603），约 30ms 收尾，之后可以立刻再 prompt。
+- **隐私**：`contentCollection` 默认是 enabled（上传对话内容用于改进服务），每个会话都设成 disabled。
+- **用量**：**只报 credits，不报 token**。
+  - 每轮结束时有一条 `session_info_update`，`_meta.kiro.kind='turn_completion'`，其中 `promptTurnSummaries[{unit:'credit', usage}]` 是本轮 credits。被取消的轮这一项为空，不计费。
+  - 上下文来自 `kind='context_usage'` 的 `usagePercentage`。窗口按 breakdown 的 tokens ÷ percent 推算，再贴到常见窗口（约 1M）。
+  - 点 id 是 `kirocli:<sid>:<turnId>`，所有 token 字段都是 0，`credits` 记本轮合计，`contextTokens` 只用于上下文展示。回放的旧 turn 按 turnId 去重。
+- **额度**：没有单独的额度。Kiro CLI 的请求记进同一 Kiro 账号的月度窗口：`windowRequestBackends` 对 Kiro 账号返回 `['claude','kirocli']`，界面上额外显示「+ N credits」。credits 不折算成美元。
+- 报错：令牌被拒时，kiro-cli 报 `Kiro could not load the available models`，归为认证错误，显示中文的「凭据不可用」提示。
+- 测试：`server/src/kirocli.test.ts`（单测，含 kiro.rs 0.9.9 实测的 export 形状）；`server/src/kirocliLive.test.ts`（`COSYEE_KIROCLI_LIVE=1`）。冒烟测试在临时目录另起一个 kiro.rs，只放一条假凭据，走真的 Admin API 和真的 kiro-cli。它验证三件事：令牌应答链路通；假令牌被拒后按出错结束；取消能及时收尾。真实回答、续聊和 credits 要有真 Kiro 账号，只能在 Cosyee 里实际跑一次委派来验证。

@@ -7,7 +7,7 @@ import {
   type SubagentAccountOption, type SubagentConfig, type SubagentCost, type SubagentRun, type Turn, type UsageBilling,
 } from '@cosyee/shared';
 
-export type CostSource = 'main' | 'native' | 'claude' | 'codex' | 'agy' | 'codebuddy' | 'dsh' | 'pi';
+export type CostSource = 'main' | 'native' | 'claude' | 'codex' | 'agy' | 'codebuddy' | 'dsh' | 'pi' | 'kirocli';
 export type SubagentCostSource = Exclude<CostSource, 'main'>;
 
 /** 单个子代理运行的花费摘要（用于点击打开浮层） */
@@ -18,6 +18,8 @@ export interface SubagentRunCostItem {
   agentType: string;
   source: SubagentCostSource;
   cost: number;
+  /** 按 credits 计量的消耗（Kiro CLI）；没有为 0 */
+  credits: number;
 }
 
 /** 按（来源 + 子代理类型）聚合的花费明细 */
@@ -26,6 +28,8 @@ export interface SubagentTypeCost {
   source: SubagentCostSource;
   count: number;
   cost: number;
+  /** 按 credits 计量的消耗合计（Kiro CLI） */
+  credits: number;
   toolUseIds: string[];
   runs: SubagentRunCostItem[];
 }
@@ -79,6 +83,10 @@ export interface SessionCost {
   unpriced: number;
   /** 没算进来的模型（原样 id） */
   unpricedModels: string[];
+  /** 按 credits 计量的消耗合计（Kiro CLI，走 Kiro 月额度，不折算美元） */
+  credits: number;
+  /** 按 credits 计量的请求数（不计入 requests / unpriced） */
+  creditRequests: number;
   /** 每轮的花费，下标 = 第几轮；没有请求的轮也占一格 */
   turns: TurnCost[];
   /** 找不到所属轮的子代理（如压缩时的摘要代理）的花费 */
@@ -122,13 +130,17 @@ const usageOf = (p: CachePoint, fallbackModel?: string) => ({
 
 const emptyTurn = (turn: number): TurnCost => ({ turn, main: ZERO_COST, sub: ZERO_COST, requests: 0, subRuns: 0 });
 
-const emptyBySource = (): Record<CostSource, number> => ({ main: 0, native: 0, claude: 0, codex: 0, agy: 0, codebuddy: 0, dsh: 0, pi: 0 });
+const emptyBySource = (): Record<CostSource, number> => ({ main: 0, native: 0, claude: 0, codex: 0, agy: 0, codebuddy: 0, dsh: 0, pi: 0, kirocli: 0 });
+
+/** 按 credits 计量的点（Kiro CLI）：没有 token，不按价格表定价 */
+const creditsOf = (p: CachePoint): number => (typeof p.credits === 'number' && p.credits > 0 ? p.credits : 0);
 
 /** 推断一个 SubagentRun 的来源后端 */
 function inferRunSource(run: SubagentRun, cfg?: SubagentConfig | null): SubagentCostSource {
   if (run.delegate !== true) return 'native';
   const route = (run.subagentType ? cfg?.delegate.agents?.[run.subagentType] : undefined) ?? cfg?.delegate.default;
   if (route) return route.backend;
+  if (run.cache?.some((p) => creditsOf(p) > 0)) return 'kirocli';
   const m = (run.cache?.length ? run.cache[run.cache.length - 1]!.model : undefined) ?? run.model ?? '';
   if (/gemini/i.test(m)) return 'agy';
   if (/gpt|codex|^o[34]/i.test(m)) return 'codex';
@@ -147,7 +159,7 @@ function isSubSourceSubscription(
   agentType: string | undefined,
   inp: Pick<CostInput, 'billing' | 'subagents' | 'accounts' | 'subagentAccounts'>,
 ): boolean {
-  if (src === 'agy' || src === 'codex' || src === 'codebuddy') return true;
+  if (src === 'agy' || src === 'codex' || src === 'codebuddy' || src === 'kirocli') return true;
   if (src === 'native') return inp.billing === 'subscription';
   if (src === 'pi') {
     // Pi：订阅登录按订阅计，API Key / 自定义接口按量计
@@ -177,12 +189,20 @@ export function sessionCost(inp: CostInput): SessionCost {
   let uncached = 0;
   let requests = 0;
   let unpriced = 0;
+  let credits = 0;
+  let creditRequests = 0;
   const unpricedModels = new Set<string>();
   const bySource = emptyBySource();
   const maxTurn = Math.max(turnList.length - 1, ...points.map((p) => p.turn));
   const turns: TurnCost[] = Array.from({ length: Math.max(0, maxTurn + 1) }, (_, i) => emptyTurn(i));
 
   for (const p of points) {
+    const cr = creditsOf(p);
+    if (cr > 0) {
+      credits += cr;
+      creditRequests++;
+      continue;
+    }
     const u = usageOf(p, inp.fallbackModel);
     const c = requestCost(inp.table, u);
     if (!c) {
@@ -226,11 +246,12 @@ export function sessionCost(inp: CostInput): SessionCost {
     const k = `${item.source}:${item.agentType}`;
     let g = typeMap.get(k);
     if (!g) {
-      g = { agentType: item.agentType, source: item.source, count: 0, cost: 0, toolUseIds: [], runs: [] };
+      g = { agentType: item.agentType, source: item.source, count: 0, cost: 0, credits: 0, toolUseIds: [], runs: [] };
       typeMap.set(k, g);
     }
     g.count++;
     g.cost += item.cost;
+    g.credits += item.credits;
     if (item.toolUseId && !g.toolUseIds.includes(item.toolUseId)) g.toolUseIds.push(item.toolUseId);
     g.runs.push(item);
 
@@ -251,21 +272,30 @@ export function sessionCost(inp: CostInput): SessionCost {
     unpriced += s.unpriced;
     if (s.unpriced > 0) for (const m of s.models) if (!findPrice(inp.table, m)) unpricedModels.add(m);
     const priced = s.requests - s.unpriced;
-    if (priced <= 0) continue;
-    requests += priced;
-    parts = addCost(parts, s.cost);
-    const sc = costTotal(s.cost);
-    sub += sc;
-    uncached += s.uncached;
+    const sCredits = s.credits ?? 0;
+    if (sCredits > 0) {
+      credits += sCredits;
+      creditRequests += s.points?.filter((p) => creditsOf(p) > 0).length ?? 0;
+    }
+    if (priced <= 0 && sCredits <= 0) continue;
+    const sc = priced > 0 ? costTotal(s.cost) : 0;
+    if (priced > 0) {
+      requests += priced;
+      parts = addCost(parts, s.cost);
+      sub += sc;
+      uncached += s.uncached;
+    }
     const hit = (s.toolUseId !== null ? byTool.get(s.toolUseId) : undefined) ?? byTask.get(s.agentId);
     const src: SubagentCostSource = s.source ?? (hit ? inferRunSource(hit.run, inp.subagents) : 'native');
     bySource[src] += sc;
     const t = hit !== undefined ? turns[hit.turnIdx] : undefined;
-    if (t) {
-      t.sub = addCost(t.sub, s.cost);
-      t.subRuns++;
-    } else {
-      other = addCost(other, s.cost);
+    if (priced > 0) {
+      if (t) {
+        t.sub = addCost(t.sub, s.cost);
+        t.subRuns++;
+      } else {
+        other = addCost(other, s.cost);
+      }
     }
     const agentType = s.agentType || hit?.run.subagentType || '其它';
     recordType({
@@ -275,6 +305,7 @@ export function sessionCost(inp: CostInput): SessionCost {
       agentType,
       source: src,
       cost: sc,
+      credits: sCredits,
     });
   }
 
@@ -290,7 +321,14 @@ export function sessionCost(inp: CostInput): SessionCost {
     let runParts: CostParts = ZERO_COST;
     let runUncached = 0;
     let runPriced = 0;
+    let runCredits = 0;
     for (const p of runPts) {
+      const cr = creditsOf(p);
+      if (cr > 0) {
+        runCredits += cr;
+        creditRequests++;
+        continue;
+      }
       const u = usageOf(p, loc.run.model ?? inp.fallbackModel);
       const c = requestCost(inp.table, u);
       if (!c) {
@@ -302,20 +340,25 @@ export function sessionCost(inp: CostInput): SessionCost {
       runParts = addCost(runParts, c);
       runUncached += uncachedCost(inp.table, u) ?? 0;
     }
-    if (runPriced <= 0) continue;
-    requests += runPriced;
-    parts = addCost(parts, runParts);
+    credits += runCredits;
+    if (runPriced <= 0 && runCredits <= 0) continue;
     const sc = costTotal(runParts);
-    sub += sc;
-    uncached += runUncached;
+    if (runPriced > 0) {
+      requests += runPriced;
+      parts = addCost(parts, runParts);
+      sub += sc;
+      uncached += runUncached;
+    }
     const src = inferRunSource(loc.run, inp.subagents);
     bySource[src] += sc;
     const t = turns[loc.turnIdx];
-    if (t) {
-      t.sub = addCost(t.sub, runParts);
-      t.subRuns++;
-    } else {
-      other = addCost(other, runParts);
+    if (runPriced > 0) {
+      if (t) {
+        t.sub = addCost(t.sub, runParts);
+        t.subRuns++;
+      } else {
+        other = addCost(other, runParts);
+      }
     }
     const agentType = loc.run.subagentType || '其它';
     recordType({
@@ -325,10 +368,11 @@ export function sessionCost(inp: CostInput): SessionCost {
       agentType,
       source: src,
       cost: sc,
+      credits: runCredits,
     });
   }
 
-  const byType = [...typeMap.values()].sort((a, b) => b.cost - a.cost);
+  const byType = [...typeMap.values()].sort((a, b) => b.cost - a.cost || b.credits - a.credits);
 
   // 统计各来源的订阅 / 非订阅分布，判断是否混合计费
   const subscriptionSources: CostSource[] = [];
@@ -343,7 +387,7 @@ export function sessionCost(inp: CostInput): SessionCost {
         hasNonSubBilling = true;
       }
     }
-    for (const src of ['native', 'claude', 'codex', 'agy', 'codebuddy', 'dsh', 'pi'] as const) {
+    for (const src of ['native', 'claude', 'codex', 'agy', 'codebuddy', 'dsh', 'pi', 'kirocli'] as const) {
       if (bySource[src] <= 0) continue;
       const flag = subBillBySource[src];
       if (flag?.sub) {
@@ -369,6 +413,8 @@ export function sessionCost(inp: CostInput): SessionCost {
     requests,
     unpriced,
     unpricedModels: [...unpricedModels],
+    credits: Math.round(credits * 1e4) / 1e4,
+    creditRequests,
     turns,
     other,
     next: nextEstimate(points, inp),
@@ -408,6 +454,13 @@ export function formatUsd(v: number): string {
   return `$${Math.round(v).toLocaleString('en-US')}`;
 }
 
+/** credits 显示（Kiro CLI）：「12.35 credits」，最多两位小数、去掉末尾 0 */
+export function formatCredits(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return '0 credits';
+  const s = n < 0.01 ? '<0.01' : n.toFixed(2).replace(/\.?0+$/, '');
+  return `${s} credits`;
+}
+
 /** 花费的四个类别（分段条与明细共用；顺序 = 条里从左到右） */
 export const COST_KINDS: { key: keyof CostParts; label: string; hint: string }[] = [
   { key: 'read', label: '读缓存', hint: '命中缓存的输入（最便宜）' },
@@ -416,7 +469,7 @@ export const COST_KINDS: { key: keyof CostParts; label: string; hint: string }[]
   { key: 'input', label: '未缓存输入', hint: '没命中也没写入缓存的输入' },
 ];
 
-/** 花费的七个来源（分段条与图例共用；颜色复用 ContextPanel.css 变量） */
+/** 花费的来源（分段条与图例共用；颜色复用 ContextPanel.css 变量） */
 export const COST_SOURCES: { key: CostSource; label: string; color: string }[] = [
   { key: 'main', label: '主线程', color: 'var(--cz-ctx-messages)' },
   { key: 'native', label: '原生子代理', color: 'var(--cz-ctx-sys-tools)' },
@@ -426,4 +479,5 @@ export const COST_SOURCES: { key: CostSource; label: string; color: string }[] =
   { key: 'codebuddy', label: 'CodeBuddy', color: 'var(--cz-ctx-mcp-tools)' },
   { key: 'dsh', label: 'DeepSeek', color: 'var(--cz-ctx-dsh)' },
   { key: 'pi', label: 'Pi', color: 'var(--cz-ctx-mcp-instr)' },
+  { key: 'kirocli', label: 'Kiro CLI', color: 'var(--cz-ctx-kirocli)' },
 ];

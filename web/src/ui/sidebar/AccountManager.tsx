@@ -4,6 +4,7 @@
 // 状态和接口调用都在 AccountMenu 里，这里只负责展示和回调；kiro.rs 引擎状态自己读。
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { KIROCLI_NOT_INSTALLED } from '@cosyee/shared';
 import type { AccountDedupeResult, AccountEntry, AccountList, AgyAccountEntry, AgyAccountList, CodeBuddyAccountEntry, CodeBuddyAccountList, CodexAccountEntry, CodexAccountList, ComponentStatus, DshAccountEntry, DshAccountList, PiAccountEntry, PiAccountList } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { BrandIcon } from '../icons/BrandIcon';
@@ -204,14 +205,17 @@ const SERVICE_TEXT: Record<NonNullable<ComponentStatus['service']>['state'], str
   failed: '启动失败',
 };
 
-/** kiro.rs 组件的一行状态：版本 · 服务状态 · 可用账号数；没装时给「安装」按钮，安装中每秒读一次状态。更新、启停在桌面客户端的组件页 */
-function KiroEngineNote({ version }: { version: number }) {
+/**
+ * Kiro 分组底下组件的一行状态：kiro.rs 是版本 · 服务状态 · 可用账号数；Kiro CLI 是版本 · 能否用作子代理。
+ * 没装时给「安装」按钮，安装中每秒读一次状态。更新、启停在桌面客户端的组件页
+ */
+function KiroEngineNote({ version, id = 'kiro', label = 'kiro.rs', idle }: { version: number; id?: 'kiro' | 'kirocli'; label?: string; idle?: string }) {
   const [comp, setComp] = useState<ComponentStatus | null>(null);
   const [installing, setInstalling] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [tick, setTick] = useState(0);
 
-  const load = () => api.components().then((l) => l.list.find((c) => c.id === 'kiro') ?? null);
+  const load = () => api.components().then((l) => l.list.find((c) => c.id === id) ?? null);
 
   useEffect(() => {
     let alive = true;
@@ -243,7 +247,7 @@ function KiroEngineNote({ version }: { version: number }) {
     setInstalling(true);
     setErr(null);
     try {
-      setComp(await api.updateComponent('kiro'));
+      setComp(await api.updateComponent(id));
     } catch (e) {
       setErr(msg(e));
     } finally {
@@ -258,12 +262,16 @@ function KiroEngineNote({ version }: { version: number }) {
     parts.push(svc.state === 'stopped' && !svc.enabled ? '已手动停止' : SERVICE_TEXT[svc.state]);
     if (svc.state === 'ready' && svc.accounts.total > 0) parts.push(`${svc.accounts.usable}/${svc.accounts.total} 账号可用`);
     if (svc.outdated) parts.push('重启后用新版');
+  } else if (comp.installed) {
+    if (comp.updateAvailable && comp.latest) parts.push(`可更新到 ${comp.latest}`);
+    else if (idle) parts.push(idle);
   }
+  const quiet = !svc && !comp.updateAvailable;
   const short = svc && svc.state === 'ready' && svc.accounts.usable < svc.accounts.total;
   return (
     <div className="cz-acct-mgr__note cz-kiro-eng">
       <div className="cz-kiro-eng__line">
-        <span className="cz-kiro-eng__ver">kiro.rs{comp.version ? ` ${shortCommit(comp.version)}` : ''}</span>
+        <span className="cz-kiro-eng__ver">{label}{comp.version ? ` ${shortCommit(comp.version)}` : ''}</span>
         {!comp.installed ? (
           running ? (
             <span className="cz-kiro-eng__step" role="status">正在安装…</span>
@@ -277,7 +285,7 @@ function KiroEngineNote({ version }: { version: number }) {
           )
         ) : (
           parts.length > 0 && (
-            <span className={`cz-kiro-eng__step${short ? ' is-warn' : ''}`} role="status" title={svc?.error ?? undefined}>
+            <span className={`cz-kiro-eng__step${short ? ' is-warn' : ''}${quiet ? ' is-quiet' : ''}`} role="status" title={svc?.error ?? undefined}>
               {parts.join(' · ')}
             </span>
           )
@@ -321,15 +329,20 @@ export function AccountManager(p: AccountManagerProps) {
     const badge = !a.loggedIn ? { text: '需要登录', danger: true }
       : !usable ? { text: '登录已失效', danger: true }
         : a.active ? { text: '当前' } : null;
+    // 只有已登录、本机装了 kiro-cli、但这个账号用不了时才提示（凭据本身的问题已经由 kiroIssue 显示）
+    const cliIssue = a.kiro && usable && a.kiro.kirocli === false && a.kiro.kirocliReason && a.kiro.kirocliReason !== KIROCLI_NOT_INSTALLED
+      && a.kiro.credential !== 'missing' && a.kiro.credential !== 'disabled'
+      ? a.kiro.kirocliReason : null;
     const meta = (
       <>
         {subEst && <span title={subEst.title}>{subEst.text}</span>}
         {exp && exp.tone !== 'danger' && <span className={exp.tone === 'warn' ? 'is-warn' : undefined}>{exp.text}</span>}
         {a.api && <span>{apiMapNote(a.api)}</span>}
         {a.kiro?.proxy === 'failed' && <span className="is-danger" role="status">代理异常：{a.kiro.error ?? '启动失败'}</span>}
+        {cliIssue && <span className="is-warn" title="这个 Kiro 账号暂时不能用作 Kiro CLI 子代理">Kiro CLI 不可用：{cliIssue}</span>}
       </>
     );
-    const hasMeta = !!(subEst || (exp && exp.tone !== 'danger') || a.api || a.kiro?.proxy === 'failed');
+    const hasMeta = !!(subEst || (exp && exp.tone !== 'danger') || a.api || a.kiro?.proxy === 'failed' || cliIssue);
     const quota = !usable ? null
       : kind === 'claude' ? <AccountQuota state={quotas[a.id] ?? { status: 'loading' }} now={now} />
         : kind === 'kiro' ? <KiroQuotaView state={kiroBalances[a.id] ?? { status: 'loading' }} now={now} />
@@ -918,6 +931,9 @@ export function AccountManager(p: AccountManagerProps) {
                 : <div className="cz-acct-mgr__empty">{s.empty}</div>}
               <DuplicateNote count={dupCount(data, s.kind)} onClean={p.onDedupe} />
               {s.kind === 'kiro' && hasKiro && <KiroEngineNote version={p.version} />}
+              {s.kind === 'kiro' && hasKiro && (
+                <KiroEngineNote version={p.version} id="kirocli" label="Kiro CLI" idle="已登录的 Kiro 账号可直接用作子代理" />
+              )}
             </section>
           );
         })}

@@ -89,3 +89,26 @@ describe('resolveSubagentContextWindow', () => {
     expect(resolveSubagentContextWindow({ run: { model: 'unknown-custom-model' } })).toBeNull();
   });
 });
+
+describe('computeUsageStats：Kiro CLI 只有 credits', () => {
+  it('上下文按 contextTokens 显示、没有命中率、花费按 credits', () => {
+    const p1 = pt({ id: 'kirocli:s:1', model: 'auto', credits: 0.42, contextTokens: 18_400 });
+    const p2 = pt({ id: 'kirocli:s:2', model: 'auto', credits: 0.31, contextTokens: 26_900 });
+    const track: UsageTrack = { points: [p1, p2], window: 200_000, billing: 'subscription' };
+    const stats = computeUsageStats(track, { pricing: BUILTIN_PRICES, mode: 'subagent' });
+    expect(stats.creditsOnly).toBe(true);
+    expect(stats.occupancy.used).toBe(26_900);
+    expect(stats.occupancy.percent).toBeCloseTo(13.45, 6);
+    expect(stats.occupancy.segments.map((s) => s.key)).toEqual(['context']);
+    expect(stats.trend.map((p) => p.input)).toEqual([18_400, 26_900]);
+    expect(stats.hitRate).toEqual({ now: null, avg: null });
+    expect(stats.cost.credits).toBeCloseTo(0.73, 6);
+    expect(stats.cost.total).toBe(0);
+    expect(stats.cost.unpriced).toBe(0);
+  });
+
+  it('有 token 的普通请求不算 creditsOnly', () => {
+    const track: UsageTrack = { points: [pt({ id: 'm1', input: 100 })], window: 200_000, billing: 'subscription' };
+    expect(computeUsageStats(track, { pricing: BUILTIN_PRICES, mode: 'subagent' }).creditsOnly).toBe(false);
+  });
+});

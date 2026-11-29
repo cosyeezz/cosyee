@@ -1042,6 +1042,7 @@
 .cz-kiro-eng__badge { color: var(--warn); font-weight: 500; }
 .cz-kiro-eng__step { margin-left: auto; color: var(--accent); overflow-wrap: anywhere; }
 .cz-kiro-eng__step.is-warn { color: var(--warn); }
+.cz-kiro-eng__step.is-quiet { color: var(--text-3); }
 .cz-kiro-eng__err { color: var(--danger); overflow-wrap: anywhere; }
 /* Kiro 添加 / 重新登录对话框：登录方式列表、共享令牌警告、设备码展示 */
 .cz-kiro-methods { display: flex; flex-direction: column; gap: 6px; }

@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS requests (
   fast INTEGER NOT NULL DEFAULT 0,
   us_geo INTEGER NOT NULL DEFAULT 0,
   estimated INTEGER NOT NULL DEFAULT 0,
+  credits REAL NOT NULL DEFAULT 0,
   PRIMARY KEY (backend, id)
 );
 CREATE INDEX IF NOT EXISTS idx_requests_lookup ON requests (backend, account, at);
@@ -106,8 +107,8 @@ CREATE INDEX IF NOT EXISTS idx_snapshots_at ON snapshots (at);
 const UPSERT_REQUEST_SQL = `
 INSERT INTO requests (
   backend, id, at, account, account_kind, session, layer, agent, tool_use_id,
-  model, effort, input, create5m, create1h, read, output, reasoning, fast, us_geo, estimated
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  model, effort, input, create5m, create1h, read, output, reasoning, fast, us_geo, estimated, credits
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(backend, id) DO UPDATE SET
   account = COALESCE(NULLIF(excluded.account, ''), requests.account),
   account_kind = COALESCE(NULLIF(excluded.account_kind, ''), requests.account_kind),
@@ -125,8 +126,15 @@ ON CONFLICT(backend, id) DO UPDATE SET
   reasoning = CASE WHEN requests.estimated = 1 AND excluded.estimated = 0 THEN excluded.reasoning WHEN requests.estimated = 0 AND excluded.estimated = 1 THEN requests.reasoning ELSE MAX(requests.reasoning, excluded.reasoning) END,
   fast = excluded.fast,
   us_geo = excluded.us_geo,
-  estimated = MIN(requests.estimated, excluded.estimated)
+  estimated = MIN(requests.estimated, excluded.estimated),
+  credits = MAX(requests.credits, excluded.credits)
 `;
+
+/** 旧库补列：CREATE TABLE IF NOT EXISTS 不会给已有表加列 */
+function migrateRequestColumns(db: { prepare(sql: string): { all(...a: unknown[]): unknown[] }; exec(sql: string): void }): void {
+  const cols = db.prepare('PRAGMA table_info(requests)').all() as Array<{ name?: unknown }>;
+  if (!cols.some((c) => c.name === 'credits')) db.exec('ALTER TABLE requests ADD COLUMN credits REAL NOT NULL DEFAULT 0');
+}
 
 const INSERT_SNAPSHOT_SQL = `
 INSERT INTO snapshots (
@@ -179,6 +187,7 @@ export class LedgerStore implements LedgerSink {
         db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 3000;');
       }
       db.exec(SCHEMA_SQL);
+      migrateRequestColumns(db);
       this.db = db;
       this.upsertReqStmt = db.prepare(UPSERT_REQUEST_SQL);
       this.insertSnapStmt = db.prepare(INSERT_SNAPSHOT_SQL);
@@ -267,6 +276,7 @@ export class LedgerStore implements LedgerSink {
               r.fast ? 1 : 0,
               r.usGeo ? 1 : 0,
               r.estimated ? 1 : 0,
+              typeof r.credits === 'number' && Number.isFinite(r.credits) && r.credits > 0 ? r.credits : 0,
             );
           } else {
             const s = item.data;
@@ -402,7 +412,7 @@ export class LedgerStore implements LedgerSink {
 
     const sql =
       `SELECT backend, id, at, account, account_kind, session, layer, agent, tool_use_id, model, effort, ` +
-      `input, create5m, create1h, read, output, reasoning, fast, us_geo, estimated FROM requests` +
+      `input, create5m, create1h, read, output, reasoning, fast, us_geo, estimated, credits FROM requests` +
       (where.length > 0 ? ` WHERE ${where.join(' AND ')}` : '') +
       ` ORDER BY at ASC`;
 
@@ -429,6 +439,7 @@ export class LedgerStore implements LedgerSink {
         fast: Number(row.fast) !== 0,
         usGeo: Number(row.us_geo) !== 0,
         estimated: Number(row.estimated) !== 0,
+        ...(Number(row.credits) > 0 ? { credits: Number(row.credits) } : {}),
       }));
     } catch (e) {
       this.disable('查询请求失败', e);

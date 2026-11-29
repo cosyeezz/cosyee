@@ -91,11 +91,21 @@ const devCodexDelegate: DelegateModelList = {
   at: 0,
 };
 
-/** ?dev=shell&stress=1：长名字、大数字，检查上下文栏在最窄时会不会溢出；&sub=claude|agy|unavail|fallback 切换子代理演示状态；&overlay=native|codex|agy|empty 打开子代理统计浮层 */
+const devKirocliDelegate: DelegateModelList = {
+  models: [
+    { value: 'auto', displayName: 'Auto', efforts: [] },
+    { value: 'claude-sonnet-4.5', displayName: 'Claude Sonnet 4.5', efforts: [] },
+    { value: 'claude-haiku-4.5', displayName: 'Claude Haiku 4.5', efforts: [] },
+  ],
+  current: { model: 'auto', effort: null },
+  at: 0,
+};
+
+/** ?dev=shell&stress=1：长名字、大数字，检查上下文栏在最窄时会不会溢出；&sub=claude|agy|unavail|fallback 切换子代理演示状态；&overlay=native|codex|agy|kirocli|empty 打开子代理统计浮层 */
 const devQuery = new URLSearchParams(location.search);
 const stress = devQuery.has('stress');
 const subMode = devQuery.get('sub');
-type OverlayDemoKind = 'native' | 'codex' | 'agy' | 'empty';
+type OverlayDemoKind = 'native' | 'codex' | 'agy' | 'kirocli' | 'empty';
 const overlayParam = devQuery.get('overlay') as OverlayDemoKind | null;
 
 const nowTs = Date.now();
@@ -206,6 +216,37 @@ const OVERLAY_DEMOS: Record<OverlayDemoKind, { label: string; run: SubagentRun; 
       },
     },
   },
+  kirocli: {
+    label: 'Kiro CLI（credits）',
+    run: {
+      toolUseId: 'demo-kirocli',
+      title: '核对 Kiro 月额度与账本口径',
+      subagentType: 'Explore',
+      delegate: true,
+      route: { backend: 'kirocli', accountId: 'kiro-1', model: 'auto' },
+      model: 'auto',
+      status: 'done',
+      contextWindow: 200_000,
+      cache: [
+        mkPt({ id: 'kirocli:s1:t1', input: 0, create: 0, read: 0, output: 0, model: 'auto', credits: 0.42, contextTokens: 18_400, tools: ['kt1'] }),
+        mkPt({ id: 'kirocli:s1:t2', input: 0, create: 0, read: 0, output: 0, model: 'auto', credits: 0.31, contextTokens: 26_900 }),
+      ],
+      turn: {
+        id: 'sub-demo-kirocli',
+        userText: '核对 Kiro 账号的月额度窗口是否把 Kiro CLI 委派也算进去',
+        attachments: [],
+        status: 'done',
+        statusText: '',
+        steps: [
+          { kind: 'tool', id: 'kt1', name: 'Read', input: { file_path: 'server/src/ledger/windows.ts' }, summary: 'Read: server/src/ledger/windows.ts', result: { content: '/* ... */', isError: false } },
+        ],
+        answer: 'Kiro CLI 只报 credits 和上下文占比，不报 token；花费卡显示 credits，上下文按占比估算。',
+        subagents: [],
+        startedAt: nowTs - 35_000,
+        endedAt: nowTs - 4_000,
+      },
+    },
+  },
   empty: {
     label: '无数据（运行中）',
     run: {
@@ -257,6 +298,7 @@ function initialSubagents(): SubagentState {
     { backend: 'claude', id: 'kiro-1', label: 'Kiro 代理', group: 'kiro' },
     { backend: 'agy', id: 'agy-1', label: 'alex.chen@example.com', group: 'agy' },
     { backend: 'codex', id: 'default', label: 'dev@openai.com', group: 'codex' },
+    { backend: 'kirocli', id: 'kiro-1', label: 'Kiro 代理', group: 'kirocli' },
   ];
   const baseConfig: SubagentConfig = {
     ...DEFAULT_SUBAGENTS,
@@ -616,6 +658,7 @@ export default function ShellDev() {
             delegateModels: {
               'agy:agy-1': { list: devDelegate, error: null, loading: false },
               'codex:default': { list: devCodexDelegate, error: null, loading: false },
+              'kirocli:kiro-1': { list: devKirocliDelegate, error: null, loading: false },
             },
             onLoadDelegateModels: () => undefined,
             sessionAgents: ['Explore', 'Plan', 'general-purpose', 'statusline-setup', 'fork'],

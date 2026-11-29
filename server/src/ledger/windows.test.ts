@@ -253,6 +253,25 @@ describe('windows 纯函数计算', () => {
     expect(wins[0]!.estimate.basisPercent).toBe(15);
   });
 
+  it('Kiro 月窗口同时统计 Kiro CLI 委派：credits 汇总，不算无价格；其它账号 / 其它后端不进', () => {
+    const end = Date.UTC(2026, 11, 1, 0, 0, 0);
+    const start = Date.UTC(2026, 10, 1, 0, 0, 0);
+    const monthly = (at: number, used: number) =>
+      snap({ backend: 'claude', account: 'kiro_1', accountKind: 'kiro', kind: 'monthly', at, percent: 0, resetsAt: end, windowMs: null, used, limit: 500 });
+    const kreq = (id: string, credits: number, account = 'kiro_1', backend: LedgerRequest['backend'] = 'kirocli') =>
+      req({ backend, account, accountKind: 'kiro', id, at: start + 36 * 3600_000, layer: 'delegate', model: 'auto', input: 0, output: 0, credits });
+    const wins = computeWindows(
+      [monthly(start + 24 * 3600_000, 50), monthly(start + 48 * 3600_000, 125)],
+      [kreq('a', 0.25), kreq('b', 0.5), kreq('c', 9, 'kiro_2'), kreq('d', 9, 'kiro_1', 'codex')],
+      { prices: BUILTIN_PRICES, now: start + 50 * 3600_000 },
+    );
+    expect(wins).toHaveLength(1);
+    expect(wins[0]!.requests).toBe(2);
+    expect(wins[0]!.credits).toBe(0.75);
+    expect(wins[0]!.unpricedRequests).toBe(0);
+    expect(parseWindowId('kirocli|x|monthly||1')).not.toBeNull();
+  });
+
   it('create5m/create1h 计费换算、未知模型 unpricedRequests、rows 按花费倒序聚合与 windowId 解析', () => {
     const end = BASE + FIVE_HOURS_MS;
     const r1 = req({

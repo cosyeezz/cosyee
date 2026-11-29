@@ -70,7 +70,7 @@ export function parseWindowId(id: string): {
   const parts = id.split('|');
   if (parts.length !== 5) return null;
   const [backend, account, kind, rawGroup, rawEnd] = parts;
-  if (backend !== 'claude' && backend !== 'codex' && backend !== 'agy' && backend !== 'codebuddy' && backend !== 'dsh' && backend !== 'pi') return null;
+  if (backend !== 'claude' && backend !== 'codex' && backend !== 'agy' && backend !== 'codebuddy' && backend !== 'dsh' && backend !== 'pi' && backend !== 'kirocli') return null;
   if (!account) return null;
   if (kind !== 'session' && kind !== 'weekly' && kind !== 'scoped' && kind !== 'monthly') return null;
   if (!rawEnd || !/^\d+$/.test(rawEnd)) return null;
@@ -205,6 +205,13 @@ export function sliceWindowShells(snapshots: readonly LedgerSnapshot[]): WindowS
   return shells;
 }
 
+/** 窗口统计哪些后端的请求：Kiro 月额度（claude + kiro）同时含 Kiro CLI 委派（同一个 Kiro 账号、同一份额度） */
+export function windowRequestBackends(shell: { backend: LedgerBackend; accountKind: LedgerAccountKind }): readonly LedgerBackend[] {
+  return shell.backend === 'claude' && shell.accountKind === 'kiro' ? ['claude', 'kirocli'] : [shell.backend];
+}
+
+const roundCredits = (n: number): number => Math.round(n * 1e6) / 1e6;
+
 function emptyTokens(): LedgerTokens {
   return { input: 0, create5m: 0, create1h: 0, read: 0, output: 0, reasoning: 0 };
 }
@@ -290,18 +297,23 @@ export function buildWindowDetail(
   let unpricedRequests = 0;
 
   const breakdownMap = new Map<string, LedgerBreakdownRow>();
+  const backends = windowRequestBackends(shell);
+  let credits = 0;
 
   for (const r of requests) {
-    if (r.backend !== shell.backend || r.account !== shell.account) continue;
+    if (!backends.includes(r.backend) || r.account !== shell.account) continue;
     if (!modelMatchesGroup(r.model, shell.group)) continue;
     accountMatched.push(r);
 
     // 汇总范围：[start, min(end, now)] 且严格 < end（防止跨窗口边界重复计数）
     if (r.at < shell.start || r.at > summaryEnd || r.at >= shell.end) continue;
 
-    const cost = calcRequestCost(prices, r);
+    // 直接按 credits 计费的请求（Kiro CLI）不报 token，也不按美元定价：不算「无价格」
+    const reqCredits = typeof r.credits === 'number' && r.credits > 0 ? r.credits : 0;
+    const cost = reqCredits > 0 ? 0 : calcRequestCost(prices, r);
     windowRequests.push({ req: r, cost });
     addTokens(tokens, r);
+    credits += reqCredits;
     if (cost === null) {
       unpricedRequests++;
     } else {
@@ -325,6 +337,7 @@ export function buildWindowDetail(
     }
     row.requests++;
     addTokens(row.tokens, r);
+    if (reqCredits > 0) row.credits = roundCredits((row.credits ?? 0) + reqCredits);
     if (cost === null) row.unpricedRequests++;
     else row.costUsd += cost;
     if (r.estimated) row.estimated = true;
@@ -360,7 +373,7 @@ export function buildWindowDetail(
   };
 
   const rows = [...breakdownMap.values()].sort(
-    (a, b) => b.costUsd - a.costUsd || b.requests - a.requests || (a.model ?? '').localeCompare(b.model ?? ''),
+    (a, b) => b.costUsd - a.costUsd || (b.credits ?? 0) - (a.credits ?? 0) || b.requests - a.requests || (a.model ?? '').localeCompare(b.model ?? ''),
   );
 
   const summary: LedgerWindowSummary = {
@@ -386,6 +399,7 @@ export function buildWindowDetail(
       : {}),
     requests: windowRequests.length,
     tokens,
+    ...(credits > 0 ? { credits: roundCredits(credits) } : {}),
     costUsd,
     unpricedRequests,
     estimate,

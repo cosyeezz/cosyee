@@ -6,6 +6,7 @@ import {
   type CSSProperties, type FocusEvent, type PointerEvent, type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
+import { KIROCLI_NOT_INSTALLED } from '@cosyee/shared';
 import type { AccountEntry, AgyAccountEntry, ApiModelMap, ApiModelTarget, CodeBuddyAccountEntry, CodexAccountEntry, DshAccountEntry, PiAccountEntry } from '@cosyee/shared';
 import { BrandIcon, type BrandKind } from '../icons/BrandIcon';
 import { viewportBounds } from '../layout/viewport';
@@ -193,6 +194,14 @@ export function AccountCardLayer({ ctrl, children }: { ctrl: ReturnType<typeof u
 
 type Fact = { label: string; value: ReactNode; tone?: 'warn' | 'danger'; title?: string };
 
+/** Kiro 账号能不能当 Kiro CLI 子代理（共用 kiro.rs 凭据）；服务端没报这个字段时不显示 */
+export function kirocliFact(k: NonNullable<AccountEntry['kiro']>): Fact | null {
+  if (k.kirocli === undefined) return null;
+  if (k.kirocli) return { label: 'Kiro CLI', value: '可用作子代理' };
+  if (k.kirocliReason === KIROCLI_NOT_INSTALLED) return { label: 'Kiro CLI', value: '未安装，可在组件页安装' };
+  return { label: 'Kiro CLI', value: k.kirocliReason ? `不可用：${k.kirocliReason}` : '不可用', tone: 'warn' };
+}
+
 function Body({
   brand, group, title, plan, active, status, quota, facts,
 }: {
@@ -306,6 +315,8 @@ export function ClaudeCardBody({
     if (sub) facts.push({ label: '订阅', value: sub });
     facts.push({ label: '登录方式', value: KIRO_METHOD[a.kiro.method] });
     facts.push(kiroStateFact(a.kiro, balance));
+    const cli = kirocliFact(a.kiro);
+    if (cli) facts.push(cli);
   }
   return (
     <Body

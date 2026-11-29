@@ -693,6 +693,8 @@ export class Manager {
     if (backend === 'agy' || backend === 'codebuddy') return 'subscription';
     // DeepSeek 只有按量计费（开放平台账号余额 / API Key）
     if (backend === 'dsh') return 'api';
+    // Kiro CLI 用的就是 Kiro 账号：按 Kiro 月额度计
+    if (backend === 'kirocli') return 'kiro';
     if (backend === 'pi') {
       try {
         return this.piAccountKind?.(accountId) ?? 'api';
@@ -1843,6 +1845,11 @@ export class Manager {
   /** 通知所有前端：Pi 账号列表 / 当前账号 / 登录状态 / 组件变了 */
   notifyPi(): void {
     this.broadcast({ t: 'pi.changed' });
+  }
+
+  /** 通知所有前端：Kiro CLI 组件（安装 / 版本）变了 */
+  notifyKirocli(): void {
+    this.broadcast({ t: 'kirocli.changed' });
   }
 
   /** 通知所有前端：子代理配置 / 代理类型开关 / 后端可用性变了 */

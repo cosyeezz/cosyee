@@ -2,7 +2,7 @@
 // 点击任意 token 表头或数值可在 自动 → M → B → 完整 间循环切换；悬停始终显示完整千分位 token 数。
 // 窄容器（@container max-width: 580px）自动折叠为紧凑卡片结构，避免横向滚动与截断。
 import type { LedgerBreakdownRow } from '@cosyee/shared';
-import { formatUsd } from '../context/cost';
+import { formatCredits, formatUsd } from '../context/cost';
 import {
   formatFullTokens,
   formatLedgerTokens,
@@ -100,7 +100,8 @@ export function BreakdownTable({ rows, tokenUnit, onCycleTokenUnit }: BreakdownT
         <tbody>
           {rows.map((r, i) => {
             const modelName = formatModelName(r.model);
-            const allUnpriced = r.unpricedRequests >= r.requests && r.costUsd <= 0;
+            const credits = r.credits != null && r.credits > 0 ? r.credits : 0;
+            const allUnpriced = credits <= 0 && r.unpricedRequests >= r.requests && r.costUsd <= 0;
             return (
               <tr key={`${r.model ?? 'unknown'}:${r.layer}:${r.agent ?? ''}:${i}`}>
                 <td className="cz-ledger-tbl__main">
@@ -147,8 +148,13 @@ export function BreakdownTable({ rows, tokenUnit, onCycleTokenUnit }: BreakdownT
                 <td className="cz-ledger-tbl__num cz-ledger-tbl__cost" data-label="花费">
                   {allUnpriced ? (
                     <span className="is-zero" title="价格表暂无该模型定价">—</span>
+                  ) : credits > 0 && r.costUsd <= 0 ? (
+                    <span title="Kiro CLI 按 credits 计量，走本月 Kiro 额度">{formatCredits(credits)}</span>
                   ) : (
-                    formatUsd(r.costUsd)
+                    <>
+                      {formatUsd(r.costUsd)}
+                      {credits > 0 && <span className="cz-ledger-tbl__sub">+ {formatCredits(credits)}</span>}
+                    </>
                   )}
                 </td>
               </tr>

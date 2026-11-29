@@ -10,6 +10,7 @@ import { AgyCli } from '../delegate/agyCli.js';
 import { CodeBuddyCli } from '../delegate/codebuddyCli.js';
 import { CodexCli } from '../delegate/codexCli.js';
 import { DshCli } from '../delegate/dshCli.js';
+import { KiroCli } from '../delegate/kirocliCli.js';
 import { PiCli } from '../delegate/piCli.js';
 import { KiroEngine } from '../kiro/engine.js';
 import { cosyeeHome } from '../paths.js';
@@ -22,6 +23,7 @@ import { createCodexAdapter } from './codex.js';
 import { type ComponentAdapter, errText } from './common.js';
 import { createDshAdapter } from './dsh.js';
 import { createKiroEngineAdapter } from './kiro.js';
+import { createKiroCliAdapter } from './kirocli.js';
 import { createPiAdapter } from './pi.js';
 import { ComponentUpdater } from './updater.js';
 
@@ -32,6 +34,7 @@ export function standaloneAdapters(home: () => string = cosyeeHome): ComponentAd
   return [
     createClaudeAdapter({ running: () => 0 }),
     createKiroEngineAdapter(new KiroEngine({ rootDir: () => path.join(home(), 'kiro-rs') })),
+    createKiroCliAdapter(new KiroCli({})),
     createAgyAdapter(new AgyCli({})),
     createCodexAdapter(new CodexCli({})),
     createCodeBuddyAdapter(new CodeBuddyCli({})),

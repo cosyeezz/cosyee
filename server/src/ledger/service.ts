@@ -14,6 +14,7 @@ import {
   parseWindowId,
   sliceWindowShells,
   toWindowSummary,
+  windowRequestBackends,
 } from './windows.js';
 
 export interface LedgerServiceOptions {
@@ -79,15 +80,18 @@ export function createLedger(opts: LedgerServiceOptions): LedgerService {
       // 按 (backend, account) 汇总最小/最大时间范围，利用 (backend, account, at) 索引分账号查询
       const ranges = new Map<string, { backend: LedgerBackend; account: string; minAt: number; maxAt: number }>();
       for (const sh of shells) {
-        const key = `${sh.backend}\0${sh.account}`;
-        const existing = ranges.get(key);
         const lo = sh.start - EXTERNAL_TOLERANCE_MS;
         const hi = Math.min(sh.end, currentNow) + EXTERNAL_TOLERANCE_MS;
-        if (!existing) {
-          ranges.set(key, { backend: sh.backend, account: sh.account, minAt: lo, maxAt: hi });
-        } else {
-          if (lo < existing.minAt) existing.minAt = lo;
-          if (hi > existing.maxAt) existing.maxAt = hi;
+        // Kiro 月窗口同时统计 Kiro CLI 委派（同一个 Kiro 账号）
+        for (const backend of windowRequestBackends(sh)) {
+          const key = `${backend}\0${sh.account}`;
+          const existing = ranges.get(key);
+          if (!existing) {
+            ranges.set(key, { backend, account: sh.account, minAt: lo, maxAt: hi });
+          } else {
+            if (lo < existing.minAt) existing.minAt = lo;
+            if (hi > existing.maxAt) existing.maxAt = hi;
+          }
         }
       }
 
@@ -113,7 +117,7 @@ export function createLedger(opts: LedgerServiceOptions): LedgerService {
       };
 
       const windows = shells.map((sh) => {
-        const reqs = requestsByAccount.get(`${sh.backend}\0${sh.account}`) ?? [];
+        const reqs = windowRequestBackends(sh).flatMap((b) => requestsByAccount.get(`${b}\0${sh.account}`) ?? []);
         return toWindowSummary(
           buildWindowDetail(sh, reqs, {
             prices,
@@ -146,12 +150,16 @@ export function createLedger(opts: LedgerServiceOptions): LedgerService {
       const shell = shells.find((sh) => sh.id === id);
       if (!shell) return null;
 
-      const requests = store.queryRequests({
-        backend: shell.backend,
-        account: shell.account,
-        sinceAt: shell.start - EXTERNAL_TOLERANCE_MS,
-        untilAt: Math.min(shell.end, currentNow) + EXTERNAL_TOLERANCE_MS,
-      });
+      const requests = windowRequestBackends(shell)
+        .flatMap((backend) =>
+          store.queryRequests({
+            backend,
+            account: shell.account,
+            sinceAt: shell.start - EXTERNAL_TOLERANCE_MS,
+            untilAt: Math.min(shell.end, currentNow) + EXTERNAL_TOLERANCE_MS,
+          }),
+        )
+        .sort((a, b) => a.at - b.at);
 
       return buildWindowDetail(shell, requests, {
         prices: opts.prices(),

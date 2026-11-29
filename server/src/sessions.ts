@@ -487,17 +487,18 @@ export class Sessions {
         for (const rec of recs) {
           if (seenTools.has(rec.toolUseId)) continue;
           seenTools.add(rec.toolUseId);
-          const { cost, uncached, unpriced, models } = this.pricePoints(rec.points, table);
+          const { cost, uncached, unpriced, models, credits, creditPoints } = this.pricePoints(rec.points, table);
           delegateCosts.push({
             agentId: rec.agentId,
             toolUseId: rec.toolUseId,
             ...(rec.agentType ? { agentType: rec.agentType } : {}),
             ...(rec.source ? { source: rec.source } : {}),
-            requests: rec.points.length,
+            requests: rec.points.length - creditPoints,
             cost,
             uncached,
             unpriced,
             models,
+            ...(credits > 0 ? { credits } : {}),
             points: rec.points,
           });
         }
@@ -512,13 +513,23 @@ export class Sessions {
     uncached: number;
     unpriced: number;
     models: string[];
+    credits: number;
+    creditPoints: number;
   } {
     let cost: CostParts = ZERO_COST;
     let uncached = 0;
     let unpriced = 0;
+    let credits = 0;
+    let creditPoints = 0;
     const models = new Set<string>();
     for (const p of points) {
       if (p.model) models.add(p.model);
+      // Kiro CLI 按 credits 计量、没有 token：单独累计，不按价格表折成美元，也不算「没定价」
+      if (typeof p.credits === 'number' && p.credits > 0) {
+        credits += p.credits;
+        creditPoints++;
+        continue;
+      }
       const req: RequestUsage = {
         model: p.model,
         input: p.input,
@@ -537,7 +548,7 @@ export class Sessions {
       cost = addCost(cost, c);
       uncached += uncachedCost(table, req) ?? 0;
     }
-    return { cost, uncached, unpriced, models: [...models].sort() };
+    return { cost, uncached, unpriced, models: [...models].sort(), credits: Math.round(credits * 1e4) / 1e4, creditPoints };
   }
 
   private async costOfAgent(file: string, agentId: string, meta: Json, table: PriceTable): Promise<SubagentCost> {

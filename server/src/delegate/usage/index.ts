@@ -22,6 +22,7 @@ export {
 } from './codebuddyUsage.js';
 export { DshUsageAdapter, type DshUsageAdapterOptions, type DshUsageInput } from './dshUsage.js';
 export { PiUsageAdapter, type PiUsageAdapterOptions } from './piUsage.js';
+export { KiroCliUsageAdapter, type KiroCliUsageAdapterOptions, kiroTurnCredits, kiroWindowFromBreakdown } from './kirocliUsage.js';
 
 /** 用量解析只为展示 / 记账：适配器出错一律吞掉，返回空，不影响委派执行 */
 export function safePush(a: { push(raw: unknown): CachePoint[] }, raw: unknown): CachePoint[] {

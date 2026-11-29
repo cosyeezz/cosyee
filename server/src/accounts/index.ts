@@ -48,7 +48,7 @@ export interface AccountsDeps {
   /** 测试替换：启动登录进程 */
   spawnLogin?: (env: NodeJS.ProcessEnv) => ChildProcess;
   /** Kiro 账号的服务与凭据状态（供 list() 下发 AccountKiroInfo） */
-  kiroState?: (id: string, dir: string) => Pick<AccountKiroInfo, 'proxy' | 'error' | 'credential' | 'credentialReason'>;
+  kiroState?: (id: string, dir: string) => Pick<AccountKiroInfo, 'proxy' | 'error' | 'credential' | 'credentialReason' | 'kirocli' | 'kirocliReason'>;
   /** 移除 Kiro 账号前，把它在内置 kiro.rs 服务里的凭据 / Key / 分组一并删掉（失败只记日志，不阻止移除） */
   removeKiroAccount?: (id: string, dir: string) => Promise<void>;
   /** 测试替换：子代理配置空间的平台与钥匙串适配器 */
@@ -627,6 +627,7 @@ export class Accounts {
             error: ps.error,
             credential: ps.credential,
             ...(ps.credentialReason ? { credentialReason: ps.credentialReason } : {}),
+            ...(ps.kirocli !== undefined ? { kirocli: ps.kirocli, kirocliReason: ps.kirocliReason ?? null } : {}),
             email,
             ...(api.models ? { models: api.models } : {}),
           },

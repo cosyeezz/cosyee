@@ -154,6 +154,11 @@ export interface AcpFlavor {
   /** agent -> client 的 session/request_permission 应答策略；缺省自动放行 */
   handlePermissionRequest?(params: Json, ctx: { sessionId?: string; account: AcpAccountRef; variant: string }): Json | Promise<Json>;
   /**
+   * 其它 agent -> client 请求（如 Kiro 的 _kiro/auth/getAccessToken 向客户端要令牌）：返回结果（可异步）即应答；
+   * 返回 undefined = 不处理，回 -32601；抛错 / reject = 回 -32603
+   */
+  handleAgentRequest?(method: string, params: Json, ctx: { sessionId?: string; account: AcpAccountRef; variant: string }): Json | Promise<Json> | undefined;
+  /**
    * 单个进程最多同时跑几个 prompt（不同会话）；缺省 DEFAULT_PROMPTS_PER_PROC。
    * CLI 不支持同进程多会话并发时设 1，靠多开进程并行（实测 CodeBuddy 2.187.0：第二个 prompt 立刻空返回 end_turn，
    * 第一个的 session/prompt 结果被吞、永不返回）。
@@ -580,31 +585,54 @@ class AcpProc {
     });
   }
 
-  /** agent -> client 的请求：权限走 flavor 策略（默认自动放行），其它方法不支持 */
+  /** agent -> client 的请求：权限走 flavor 策略（默认自动放行），其它方法交给 flavor.handleAgentRequest，没人处理回 -32601 */
   private onAgentRequest(m: Json): void {
-    if (m.method === 'session/request_permission') {
-      const handler = this.ctx.flavor.handlePermissionRequest ?? defaultPermissionResult;
-      const sessionId = typeof m.params?.sessionId === 'string' ? m.params.sessionId : undefined;
-      const reply = (result: Json) => {
-        if (!this.dead) this.write({ jsonrpc: '2.0', id: m.id, result });
-        if (sessionId && isRejectedPermission(m.params ?? {}, result)) this.noteRejected(sessionId, m.params ?? {});
-      };
-      const fail = (e: unknown) => {
-        if (!this.dead) this.write({ jsonrpc: '2.0', id: m.id, error: { code: -32603, message: errMsg(e) } });
-      };
-      try {
-        const r = handler(m.params ?? {}, { sessionId, account: this.account, variant: this.variant });
-        if (r && typeof (r as Promise<Json>).then === 'function') {
-          (r as Promise<Json>).then(reply, fail);
-        } else {
-          reply(r as Json);
-        }
-      } catch (e) {
-        fail(e);
-      }
-    } else {
-      this.write({ jsonrpc: '2.0', id: m.id, error: { code: -32601, message: `Method not found: ${m.method}` } });
+    if (m.method !== 'session/request_permission') {
+      this.onOtherAgentRequest(m);
+      return;
     }
+    const handler = this.ctx.flavor.handlePermissionRequest ?? defaultPermissionResult;
+    const sessionId = typeof m.params?.sessionId === 'string' ? m.params.sessionId : undefined;
+    const reply = (result: Json) => {
+      if (!this.dead) this.write({ jsonrpc: '2.0', id: m.id, result });
+      if (sessionId && isRejectedPermission(m.params ?? {}, result)) this.noteRejected(sessionId, m.params ?? {});
+    };
+    const fail = (e: unknown) => {
+      if (!this.dead) this.write({ jsonrpc: '2.0', id: m.id, error: { code: -32603, message: errMsg(e) } });
+    };
+    try {
+      const r = handler(m.params ?? {}, { sessionId, account: this.account, variant: this.variant });
+      if (r && typeof (r as Promise<Json>).then === 'function') {
+        (r as Promise<Json>).then(reply, fail);
+      } else {
+        reply(r as Json);
+      }
+    } catch (e) {
+      fail(e);
+    }
+  }
+
+  private onOtherAgentRequest(m: Json): void {
+    const fail = (e: unknown) => {
+      if (!this.dead) this.write({ jsonrpc: '2.0', id: m.id, error: { code: -32603, message: errMsg(e) } });
+    };
+    let r: Json | Promise<Json> | undefined;
+    try {
+      const sessionId = typeof m.params?.sessionId === 'string' ? m.params.sessionId : undefined;
+      r = this.ctx.flavor.handleAgentRequest?.(String(m.method), m.params ?? {}, { sessionId, account: this.account, variant: this.variant });
+    } catch (e) {
+      fail(e);
+      return;
+    }
+    if (r === undefined) {
+      this.write({ jsonrpc: '2.0', id: m.id, error: { code: -32601, message: `Method not found: ${m.method}` } });
+      return;
+    }
+    const reply = (result: Json) => {
+      if (!this.dead) this.write({ jsonrpc: '2.0', id: m.id, result });
+    };
+    if (typeof (r as Promise<Json>).then === 'function') (r as Promise<Json>).then(reply, fail);
+    else reply(r as Json);
   }
 
   /** 结束进程：所有 pending 以 err 失败，通知池移除 */

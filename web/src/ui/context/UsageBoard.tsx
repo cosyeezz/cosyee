@@ -7,7 +7,7 @@ import { CacheChart } from './CacheChart';
 import { ContextChart } from './ContextChart';
 import { CostChart } from './CostChart';
 import { UsageBar, usageDenom } from './ContextPanel';
-import { COST_SOURCES, formatUsd } from './cost';
+import { COST_SOURCES, formatCredits, formatUsd } from './cost';
 import { formatPercent, formatTokens } from './formatTokens';
 import { requestCostRows, useUsageStats } from './usageStats';
 import './ContextPanel.css';
@@ -149,55 +149,79 @@ export function UsageBoard({
             <ContextChart points={stats.trend} turns={turns} singleTurn={isDock} />
           </section>
 
-          <section className={cardCls} style={{ '--i': 2 } as CSSProperties}>
-            <h3 className="cz-ctx__sub">缓存命中率</h3>
-            <CacheChart points={stats.trend} singleTurn={isDock} />
-          </section>
+          {!stats.creditsOnly && (
+            <section className={cardCls} style={{ '--i': 2 } as CSSProperties}>
+              <h3 className="cz-ctx__sub">缓存命中率</h3>
+              <CacheChart points={stats.trend} singleTurn={isDock} />
+            </section>
+          )}
 
-          <section className={cardCls} style={{ '--i': 3 } as CSSProperties} aria-label={costTitle}>
-            <h3 className="cz-ctx__sub">{costTitle}</h3>
-            <div className="cz-ctx__cache-head">
-              <CountUp
-                className="cz-ctx__cache-now"
-                testId={isDock ? 'dock-cost' : 'crail-cost'}
-                value={stats.cost.total}
-                format={formatUsd}
-                play={false}
-              />
-              <span className="cz-ctx__cache-sub">
-                {isDock
-                  ? stats.cost.unpriced > 0 && stats.cost.requests === 0
-                    ? '未定价模型'
-                    : stats.cost.saved > 0
-                      ? `缓存省 ${formatUsd(stats.cost.saved)}`
-                      : '本次任务'
-                  : stats.cost.sub > 0
-                    ? `含子代理 ${formatUsd(stats.cost.sub)}`
-                    : '整个会话'}
-              </span>
-            </div>
-            {railSources.length > 0 && (
-              <div
-                className="cz-ctx__bar cz-ctx__cost-mix cz-crail__cost-bar"
-                role="img"
-                aria-label={`花费来源：${railSources.map((s) => `${s.label} ${formatUsd(stats.cost.bySource[s.key])}`).join('，')}`}
-              >
-                {railSources.map((s) => (
-                  <span
-                    key={s.key}
-                    className="cz-ctx__seg"
-                    style={{ width: `${(stats.cost.bySource[s.key] / stats.cost.total) * 100}%`, background: s.color }}
-                    title={`${s.label}：${formatUsd(stats.cost.bySource[s.key])}`}
-                  />
-                ))}
+          {stats.creditsOnly ? (
+            <section className={cardCls} style={{ '--i': 2 } as CSSProperties} aria-label="用量（Kiro credits）">
+              <h3 className="cz-ctx__sub">用量（Kiro credits）</h3>
+              <div className="cz-ctx__cache-head">
+                <CountUp
+                  className="cz-ctx__cache-now"
+                  testId={isDock ? 'dock-credits' : 'crail-credits'}
+                  value={stats.cost.credits}
+                  format={formatCredits}
+                  play={false}
+                />
+                <span className="cz-ctx__cache-sub">{stats.cost.creditRequests} 轮 · 走 Kiro 月额度</span>
               </div>
-            )}
-            {stats.perRequest && reqCost ? (
-              <CostChart mode="request" turns={reqCost.rows} estimated={reqCost.estimated} onJump={onJumpStep} />
-            ) : (
-              <CostChart turns={stats.cost.turns} flow={turns} compactions={track.compactions} onJump={onJumpTurn} />
-            )}
-          </section>
+              <div className="cz-ctx__cost-stats">Kiro CLI 只报 credits、不报 token，不折算成美元</div>
+            </section>
+          ) : (
+            <section className={cardCls} style={{ '--i': 3 } as CSSProperties} aria-label={costTitle}>
+              <h3 className="cz-ctx__sub">{costTitle}</h3>
+              <div className="cz-ctx__cache-head">
+                <CountUp
+                  className="cz-ctx__cache-now"
+                  testId={isDock ? 'dock-cost' : 'crail-cost'}
+                  value={stats.cost.total}
+                  format={formatUsd}
+                  play={false}
+                />
+                <span className="cz-ctx__cache-sub">
+                  {isDock
+                    ? stats.cost.unpriced > 0 && stats.cost.requests === 0
+                      ? '未定价模型'
+                      : stats.cost.saved > 0
+                        ? `缓存省 ${formatUsd(stats.cost.saved)}`
+                        : '本次任务'
+                    : stats.cost.sub > 0
+                      ? `含子代理 ${formatUsd(stats.cost.sub)}`
+                      : '整个会话'}
+                </span>
+              </div>
+              {railSources.length > 0 && (
+                <div
+                  className="cz-ctx__bar cz-ctx__cost-mix cz-crail__cost-bar"
+                  role="img"
+                  aria-label={`花费来源：${railSources.map((s) => `${s.label} ${formatUsd(stats.cost.bySource[s.key])}`).join('，')}`}
+                >
+                  {railSources.map((s) => (
+                    <span
+                      key={s.key}
+                      className="cz-ctx__seg"
+                      style={{ width: `${(stats.cost.bySource[s.key] / stats.cost.total) * 100}%`, background: s.color }}
+                      title={`${s.label}：${formatUsd(stats.cost.bySource[s.key])}`}
+                    />
+                  ))}
+                </div>
+              )}
+              {stats.perRequest && reqCost ? (
+                <CostChart mode="request" turns={reqCost.rows} estimated={reqCost.estimated} onJump={onJumpStep} />
+              ) : (
+                <CostChart turns={stats.cost.turns} flow={turns} compactions={track.compactions} onJump={onJumpTurn} />
+              )}
+              {stats.cost.credits > 0 && (
+                <div className="cz-ctx__cost-stats" data-testid="cost-credits">
+                  另有 Kiro CLI {formatCredits(stats.cost.credits)}（走 Kiro 月额度，不计入金额）
+                </div>
+              )}
+            </section>
+          )}
         </>
       )}
     </div>

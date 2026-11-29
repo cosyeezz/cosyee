@@ -83,6 +83,7 @@ const ACCOUNT_GROUPS: { group: SubagentAccountOption['group']; label: string; br
   { group: 'codebuddy', label: 'CodeBuddy', brand: 'codebuddy' },
   { group: 'dsh', label: 'DeepSeek', brand: 'dsh' },
   { group: 'pi', label: 'Pi', brand: 'pi' },
+  { group: 'kirocli', label: 'Kiro CLI', brand: 'kiro' },
 ];
 
 const brandOf = (group: SubagentAccountOption['group']): BrandKind =>
@@ -361,7 +362,7 @@ function buildRouteControls(o: {
     return { modelLabel, effortText, modelItems, effortItems, showEffort, onOpenModel: openClaude, onOpenEffort: openClaude };
   }
 
-  // agy / codex / codebuddy / dsh / pi 委派后端：按需拉取模型列表
+  // agy / codex / codebuddy / dsh / pi / kirocli 委派后端：按需拉取模型列表
   const entry = delegateModels?.[delegateCacheKey(route.backend, route.accountId)];
   const list = entry?.list ?? null;
   const error = entry?.error ?? null;
@@ -371,8 +372,8 @@ function buildRouteControls(o: {
   const nameOf = (v: string) => models.find((m) => m.value === v)?.displayName ?? v;
   const effortsOf = (v: string | undefined) => models.find((m) => m.value === v)?.efforts;
   const effortsList = effortsOf(route.model ?? cur?.model);
-  // 模型列表已加载且该模型没有 efforts 时隐藏强度菜单
-  const showEffort = !(effortsList && effortsList.length === 0);
+  // 模型列表已加载且该模型没有 efforts 时隐藏强度菜单；Kiro CLI 没有思考强度参数，一律不显示
+  const showEffort = route.backend !== 'kirocli' && !(effortsList && effortsList.length === 0);
 
   const statusEntries: MenuEntry[] = [];
   if (error) statusEntries.push({ kind: 'text', key: 'err', text: `读取模型列表失败：${error}` });

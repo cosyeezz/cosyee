@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -53,6 +54,31 @@ describe('LedgerStore', () => {
     vi.restoreAllMocks();
     for (const d of dirs.splice(0)) {
       fs.rmSync(d, { recursive: true, force: true });
+    }
+  });
+
+  it('credits：取较大值；旧库（没有 credits 列）打开时自动补列', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ledger-credits-'));
+    dirs.push(dir);
+    const file = path.join(dir, 'old.sqlite');
+    const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
+    const old = new DatabaseSync(file);
+    old.exec(`CREATE TABLE requests (backend TEXT NOT NULL, id TEXT NOT NULL, at INTEGER NOT NULL, account TEXT NOT NULL, account_kind TEXT NOT NULL,
+      session TEXT, layer TEXT NOT NULL, agent TEXT, tool_use_id TEXT, model TEXT, effort TEXT, input INTEGER NOT NULL DEFAULT 0,
+      create5m INTEGER NOT NULL DEFAULT 0, create1h INTEGER NOT NULL DEFAULT 0, read INTEGER NOT NULL DEFAULT 0, output INTEGER NOT NULL DEFAULT 0,
+      reasoning INTEGER NOT NULL DEFAULT 0, fast INTEGER NOT NULL DEFAULT 0, us_geo INTEGER NOT NULL DEFAULT 0, estimated INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (backend, id))`);
+    old.close();
+    const store = new LedgerStore({ path: file, now: () => 1_700_000_100_000 });
+    try {
+      store.record(makeReq({ backend: 'kirocli', id: 'kirocli:s:t', input: 0, output: 0, credits: 0.05 }));
+      store.record(makeReq({ backend: 'kirocli', id: 'kirocli:s:t', input: 0, output: 0, credits: 0.02 }));
+      store.record(makeReq({ id: 'plain' }));
+      const all = store.queryRequests();
+      expect(all.find((r) => r.id === 'kirocli:s:t')!.credits).toBe(0.05);
+      expect(all.find((r) => r.id === 'plain')!.credits).toBeUndefined();
+    } finally {
+      store.close();
     }
   });
 

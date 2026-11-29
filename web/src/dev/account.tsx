@@ -63,12 +63,12 @@ const list: AccountEntry[] = [
   },
   {
     id: 'k1', label: 'Kiro 个人', name: 'Kiro 个人', plan: null, loggedIn: true, active: false, isDefault: false,
-    kiro: { method: 'builderId', proxy: 'ready', error: null, credential: 'ok' },
+    kiro: { method: 'builderId', proxy: 'ready', error: null, credential: 'ok', kirocli: true, kirocliReason: null },
   },
   // 额度用完：名字长短不一（邮箱差一个字符），用来检查同组的标签、额度是否对齐
   ...['dev.team@example.com', 'dev.team2@example.com', 'ops@example.com'].map((email, i): AccountEntry => ({
     id: `kq${i}`, label: '', name: email, plan: 'Kiro', loggedIn: true, active: false, isDefault: false,
-    kiro: { method: 'idc', proxy: 'ready', error: null, credential: 'quota', credentialReason: 'QuotaExceeded', email },
+    kiro: { method: 'idc', proxy: 'ready', error: null, credential: 'quota', credentialReason: 'QuotaExceeded', email, kirocli: true, kirocliReason: '本月额度已用完' },
   })),
 ];
 const kiroBalances: Record<string, KiroBalance> = {
@@ -141,6 +141,9 @@ a.components = () => delay<ComponentList>({ list: [{
   id: 'kiro', name: 'kiro.rs', installed: true, custom: false, version: '0.9.9', latest: '0.9.9', updateAvailable: false,
   checkedAt: now - 10 * 60_000, checkError: null, autoUpdate: true, busy: 0, pending: false, updatedBy: 'server', installable: true, job: null,
   service: { state: 'ready', error: null, enabled: true, outdated: false, port: 21395, accounts: { total: 4, usable: 1 } },
+}, {
+  id: 'kirocli', name: 'Kiro CLI', installed: true, custom: false, version: '1.21.0', latest: '1.21.0', updateAvailable: false,
+  checkedAt: now - 10 * 60_000, checkError: null, autoUpdate: true, busy: 0, pending: false, updatedBy: 'server', installable: true, job: null,
 }] });
 a.kiroLogin = () => delay<AccountLogin>({ loginId: 'k-L1', status: 'waiting', userCode: 'ABCD-1234', url: 'https://view.awsapps.com/start/#/device', accountId: null, error: null });
 a.kiroLoginStatus = () => delay<AccountLogin>({ loginId: 'k-L1', status: 'waiting', userCode: 'ABCD-1234', url: 'https://view.awsapps.com/start/#/device', accountId: null, error: null });

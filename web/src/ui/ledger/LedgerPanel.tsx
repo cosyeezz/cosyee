@@ -427,7 +427,7 @@ export function LedgerPanel({
     }
   };
 
-  const brand: BrandKind = target.brand ?? (target.backend === 'claude' ? 'claude' : target.backend);
+  const brand: BrandKind = target.brand ?? (target.backend === 'claude' ? 'claude' : target.backend === 'kirocli' ? 'kiro' : target.backend);
 
   const panelBody = (
     <div

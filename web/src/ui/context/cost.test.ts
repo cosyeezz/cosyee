@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { BUILTIN_PRICES, type CachePoint, type CompactMark, type SubagentCost, type Turn } from '@cosyee/shared';
-import { formatUsd, sessionCost } from './cost';
+import { formatCredits, formatUsd, sessionCost } from './cost';
 
 const S45 = 'claude-sonnet-4-5-20250929';
 
@@ -248,5 +248,50 @@ describe('formatUsd', () => {
     [1234.5, '$1,235'],
   ])('%s → %s', (v, s) => {
     expect(formatUsd(v)).toBe(s);
+  });
+});
+
+describe('sessionCost：Kiro CLI 按 credits 计量', () => {
+  const kiroPt = (id: string, credits: number): CachePoint => pt({ id, turn: 0, model: 'auto', credits, contextTokens: 12_000 });
+
+  it('服务端已落盘的 credits 只进 credits，不算请求、不算没定价、不进美元合计', () => {
+    const c = sessionCost({
+      points: [pt({ id: 'm1', turn: 0, input: 1000, output: 100 })],
+      turns: [turn('t0', [{ toolUseId: 'tu-k' }])],
+      subs: [
+        sub({
+          agentId: 'k1', toolUseId: 'tu-k', source: 'kirocli', requests: 0, cost: { input: 0, write: 0, read: 0, output: 0 },
+          uncached: 0, models: ['auto'], credits: 0.73, points: [kiroPt('kirocli:s:1', 0.42), kiroPt('kirocli:s:2', 0.31)],
+        }),
+      ],
+      table: BUILTIN_PRICES,
+      billing: 'subscription',
+    });
+    expect(c.credits).toBeCloseTo(0.73, 6);
+    expect(c.creditRequests).toBe(2);
+    expect(c.unpriced).toBe(0);
+    expect(c.requests).toBe(1);
+    expect(c.bySource.kirocli).toBe(0);
+    expect(c.byType).toEqual([expect.objectContaining({ source: 'kirocli', credits: 0.73, cost: 0 })]);
+  });
+
+  it('运行中（只有 run.cache）也按 credits 累计，并按 credits 认出是 Kiro CLI', () => {
+    const t = turn('t0');
+    t.subagents = [{ toolUseId: 'tu-live', title: '', status: 'running', delegate: true, turn: {} as Turn, cache: [kiroPt('kirocli:s:1', 0.5)] }];
+    const c = sessionCost({ points: [], turns: [t], subs: [], table: BUILTIN_PRICES });
+    expect(c.credits).toBeCloseTo(0.5, 6);
+    expect(c.unpriced).toBe(0);
+    expect(c.total).toBe(0);
+    expect(c.byType[0]).toMatchObject({ source: 'kirocli', credits: 0.5 });
+  });
+
+  it.each([
+    [0, '0 credits'],
+    [0.004, '<0.01 credits'],
+    [0.42, '0.42 credits'],
+    [1.5, '1.5 credits'],
+    [12, '12 credits'],
+  ])('formatCredits(%s) → %s', (v, s) => {
+    expect(formatCredits(v)).toBe(s);
   });
 });

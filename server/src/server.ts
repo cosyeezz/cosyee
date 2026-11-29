@@ -6,7 +6,7 @@ import net from 'node:net';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { ClientMsg, PriceTable, ServerMsg, SubagentAccountOption } from '@cosyee/shared';
+import { KIROCLI_NOT_INSTALLED, type ClientMsg, type PriceTable, type ServerMsg, type SubagentAccountOption } from '@cosyee/shared';
 import { WebSocket, WebSocketServer } from 'ws';
 import { AccountProvider } from './account.js';
 import { AgyAccounts } from './accounts/agy.js';
@@ -22,6 +22,10 @@ import { AcpPool, AgyBackend } from './delegate/acp.js';
 import { ClaudeBackend } from './delegate/claudeBackend.js';
 import { CodeBuddyBackend, codebuddyAcpFlavor, setCodeBuddyQuotaSink } from './delegate/codebuddyAcp.js';
 import { CodeBuddyCli } from './delegate/codebuddyCli.js';
+import { KiroCliBackend, kirocliAcpFlavor, setKiroCliAuth } from './delegate/kirocliAcp.js';
+import { KiroCli } from './delegate/kirocliCli.js';
+import { KirocliAccountSource } from './accounts/kirocli-env.js';
+import { KiroTokenSource } from './kiro/accessToken.js';
 import { DshBackend, dshAcpFlavor } from './delegate/dshAcp.js';
 import { DshCli } from './delegate/dshCli.js';
 import { resolveCodexInfo } from './delegate/codex.js';
@@ -36,6 +40,7 @@ import { createAgyAdapter } from './components/agy.js';
 import { createBrowserAdapter } from './components/browser.js';
 import { createClaudeAdapter } from './components/claude.js';
 import { createCodeBuddyAdapter } from './components/codebuddy.js';
+import { createKiroCliAdapter } from './components/kirocli.js';
 import { createDshAdapter } from './components/dsh.js';
 import { createCodexAdapter } from './components/codex.js';
 import { createPiAdapter } from './components/pi.js';
@@ -178,7 +183,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   let piAccounts: PiAccounts | null = null;
   let kiro: KiroService | null = null;
   // 保活委派路线里用到的 agy / codex / codebuddy / dsh 账号（子代理模式为 delegate 时）
-  const heldAccountsFor = (backend: 'agy' | 'codex' | 'codebuddy' | 'dsh'): string[] => {
+  const heldAccountsFor = (backend: 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'kirocli'): string[] => {
     const cfg = store.state.subagents;
     if (cfg.mode !== 'delegate') return [];
     const ids: string[] = [];
@@ -295,6 +300,35 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       isAccountLoggedIn: (id) => dshAccounts?.loggedIn(id) ?? null,
     },
   });
+  // Kiro CLI：通用 AcpPool + kirocli flavor；账号就是 Kiro 账号，令牌从 kiro.rs 里同一份凭据取
+  const kirocliPool = new AcpPool({
+    flavor: kirocliAcpFlavor,
+    activeAccountId: () => kirocliAccounts.activeAccount()?.id ?? '',
+    heldAccountIds: () => heldAccountsFor('kirocli'),
+  });
+  const onExitKirocliPool = () => kirocliPool.dispose(true);
+  process.once('exit', onExitKirocliPool);
+  let notifyKirocliChanged: () => void = () => {};
+  const kirocliAccounts = new KirocliAccountSource({
+    listKiroAccounts: () => accounts?.listKiroAccounts() ?? [],
+    credentialState: (id, dir) => kiro?.accountState(id, dir).credential ?? 'unknown',
+  });
+  const kiroTokens = new KiroTokenSource({
+    request: (method, pathname, body) => {
+      if (!kiro) throw new Error('kiro.rs 服务未就绪');
+      return kiro.proxy.request(method, pathname, body);
+    },
+    dataDir: () => kiro?.proxy.dataDir() ?? path.join(cosyeeHome(), 'kiro-rs', 'service'),
+    accountDir: (id) => accounts?.listKiroAccounts().find((a) => a.id === id)?.dir ?? null,
+  });
+  setKiroCliAuth(kiroTokens);
+  const kirocliCli = new KiroCli({
+    pool: kirocliPool,
+    onUpdated: () => notifyKirocliChanged(),
+    onChanged: () => notifyKirocliChanged(),
+  });
+  kirocliCli.prefetchVersion();
+  const kirocliBackend = new KiroCliBackend({ pool: kirocliPool, accounts: kirocliAccounts });
   // Pi：每次委派一个短进程（pi --mode rpc），账号状态全在 PiAccounts 里
   let notifyPiChanged: () => void = () => {};
   const piBackend = new PiBackend({
@@ -366,7 +400,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     pins,
     stops,
     delegateRecord,
-    delegateBackends: { claude: claudeBackend, agy: agyBackend, codex: codexBackend, codebuddy: codebuddyBackend, dsh: dshBackend, pi: piBackend },
+    delegateBackends: { claude: claudeBackend, agy: agyBackend, codex: codexBackend, codebuddy: codebuddyBackend, dsh: dshBackend, pi: piBackend, kirocli: kirocliBackend },
     delegateAccounts: () => {
       const out: SubagentAccountOption[] = [];
       for (const a of accounts?.list().list ?? [{ id: DEFAULT_ID, label: '默认账号', name: null, loggedIn: true, isDefault: true }]) {
@@ -393,6 +427,13 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       for (const a of piAccounts?.list().list ?? []) {
         if (!a.loggedIn) continue;
         out.push({ backend: 'pi', id: a.id, label: a.label || a.email || a.providerName || a.id, group: 'pi', subscription: a.authType === 'oauth' });
+      }
+      // Kiro CLI：装了 kiro-cli 才列；账号就是 Kiro 账号（凭据不可用的不列）
+      if (kirocliCli.installed()) {
+        for (const a of accounts?.listKiroAccounts() ?? []) {
+          if (kirocliAccounts.check(a.id).usable === false || !kirocliAccounts.accountFor(a.id)) continue;
+          out.push({ backend: 'kirocli', id: a.id, label: a.label || a.id, group: 'kirocli' });
+        }
       }
       return out;
     },
@@ -503,6 +544,11 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     manager.notifyPi();
     manager.notifySubagents();
   };
+  notifyKirocliChanged = () => {
+    manager.notifyKirocli();
+    manager.notifySubagents();
+    manager.notifyAccount(false);
+  };
   // 账号信息与额度按账号分开缓存（并行模式下每个会话看它自己账号的）
   const accountInfos = new Map<string, AccountProvider>();
   const usages = new Map<string, UsageProvider>();
@@ -562,7 +608,12 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     running: claudeRunning,
     processes: (id) => manager.processCount(id),
     stop: (match) => (match ? manager.stopAccounts(match, 5000) : manager.resetAll(5000)),
-    kiroState: (id, dir) => kiro?.accountState(id, dir) ?? { proxy: 'stopped', error: null, credential: 'unknown' },
+    kiroState: (id, dir) => {
+      const st = kiro?.accountState(id, dir) ?? { proxy: 'stopped' as const, error: null, credential: 'unknown' as const };
+      if (!kirocliCli.installed()) return { ...st, kirocli: false, kirocliReason: KIROCLI_NOT_INSTALLED };
+      const c = kirocliAccounts.check(id);
+      return { ...st, kirocli: c.usable !== false, kirocliReason: c.reason };
+    },
     removeKiroAccount: (id, dir) => kiro?.removeAccount(id, dir) ?? Promise.resolve(),
     onChanged: (e) => {
       accounts?.invalidateLoginCache(e.reset);
@@ -593,8 +644,12 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       allocateNewDir: () => accounts!.allocateKiroDir(),
       existingKiroDir: (id) => accounts!.existingKiroDir(id),
       kiroEmailTaken: (email, except) => accounts!.kiroEmailTaken(email, except),
-      running: claudeRunning,
-      stopAccountProcesses: (id) => accounts!.stopAccountProcesses(id),
+      running: (id) => claudeRunning(id) + kirocliPool.runningCount(id),
+      stopAccountProcesses: async (id) => {
+        kiroTokens.forget(id);
+        kirocliPool.stopAccount(id);
+        await accounts!.stopAccountProcesses(id);
+      },
       commitNew: (id, dir, label) => accounts!.commitNewKiro(id, dir, label),
       commitRelogin: (id, label) => accounts!.commitReloginKiro(id, label),
       discardDir: (dir) => accounts!.discardKiroDir(dir),
@@ -692,6 +747,10 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
           const info = piAccounts?.accountInfo(accountId);
           return info ? { name: info.label } : null;
         }
+        if (backend === 'kirocli') {
+          const name = accounts?.displayName(accountId) ?? null;
+          return name ? { name } : null;
+        }
         return null;
       },
     });
@@ -745,11 +804,17 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
         notifyPiChanged();
         return;
       }
+      if (id === 'kirocli') {
+        kirocliPool.retireAll();
+        notifyKirocliChanged();
+        return;
+      }
       if (id === 'claude' || id === 'agy') manager.notifySubagents();
     },
     adapters: [
       createClaudeAdapter({ claudePath: opts.claudePath, running: () => manager.runningCount() }),
       createKiroAdapter(kiro),
+      createKiroCliAdapter(kirocliCli),
       createAgyAdapter(agyCli),
       createCodexAdapter(codexCli),
       createCodeBuddyAdapter(codebuddyCli),
@@ -775,7 +840,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const terminals = new TerminalManager({ workspaces, dataDir: dataHome });
   const handler = createHandler({
     delegateModels: (cwd, refresh, backend, account) =>
-      ({ claude: claudeBackend, agy: agyBackend, codex: codexBackend, codebuddy: codebuddyBackend, dsh: dshBackend, pi: piBackend } as const)[backend].models({ cwd, refresh, ...(account ? { accountId: account } : {}) }),
+      ({ claude: claudeBackend, agy: agyBackend, codex: codexBackend, codebuddy: codebuddyBackend, dsh: dshBackend, pi: piBackend, kirocli: kirocliBackend } as const)[backend].models({ cwd, refresh, ...(account ? { accountId: account } : {}) }),
     port: () => actualPort,
     version: opts.version ?? readVersion(),
     webDist,
@@ -925,6 +990,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       setCodeBuddyQuotaSink(null);
       codebuddyAccounts?.dispose();
       codebuddyCli.dispose();
+      kirocliCli.dispose();
+      setKiroCliAuth(null);
       dshAccounts?.dispose();
       dshCli.dispose();
       piAccounts?.dispose();
@@ -947,6 +1014,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       codebuddyPool.dispose();
       process.off('exit', onExitDshPool);
       dshPool.dispose();
+      process.off('exit', onExitKirocliPool);
+      kirocliPool.dispose();
       pricing.stop?.();
       ledgerProbes?.stop();
       setLedgerSink(null);

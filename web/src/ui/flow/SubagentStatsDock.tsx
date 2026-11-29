@@ -26,6 +26,7 @@ const BACKEND_LABEL: Record<DelegateBackendId, string> = {
   codebuddy: 'CodeBuddy',
   dsh: 'DeepSeek',
   pi: 'Pi',
+  kirocli: 'Kiro CLI',
 };
 
 /** 委派子代理的路线：服务端上报的实际值优先（设置以后改了也不变），旧记录没有时才按当前设置推算 */
@@ -43,7 +44,7 @@ export function billingOfAccount(acc: AccountEntry | undefined): UsageBilling {
   return !base || /^https?:\/\/api\.anthropic\.com(\/|$)/i.test(base) ? 'api' : 'thirdParty';
 }
 
-/** 推算子代理的计费方式：原生跟随主会话；委派按路线账号类型（Claude 订阅/agy/codex/codebuddy/kiro → subscription，dsh 按量 → api，API → api/thirdParty） */
+/** 推算子代理的计费方式：原生跟随主会话；委派按路线账号类型（Claude 订阅/agy/codex/codebuddy/kiro/Kiro CLI → subscription，dsh 按量 → api，API → api/thirdParty） */
 export function resolveSubagentBilling(opts: {
   run: SubagentRun;
   subagents?: SubagentConfig | null;
@@ -55,7 +56,7 @@ export function resolveSubagentBilling(opts: {
   if (run.delegate !== true) return sessionBilling;
   const route = resolveDelegateRoute(run, subagents);
   if (!route) return sessionBilling;
-  if (route.backend === 'agy' || route.backend === 'codex' || route.backend === 'codebuddy') return 'subscription';
+  if (route.backend === 'agy' || route.backend === 'codex' || route.backend === 'codebuddy' || route.backend === 'kirocli') return 'subscription';
   if (route.backend === 'dsh') return 'api';
   if (route.backend === 'pi') {
     const opt = subagentAccounts?.find((a) => a.backend === 'pi' && a.id === route.accountId);

@@ -1162,7 +1162,7 @@ export class DelegateJobs {
           const r: BackendResult = await (this.o.run ? this.o.run(opts) : runner.run(opts));
           if (r.accountId) currentAccountId = tried.accountId = r.accountId;
           emitRoute();
-          if (activeBackendId === 'claude' && resolveAccountKind('claude', currentAccountId) === 'kiro') {
+          if (activeBackendId === 'kirocli' || (activeBackendId === 'claude' && resolveAccountKind('claude', currentAccountId) === 'kiro')) {
             try {
               this.o.onKiroTurnEnd?.(currentAccountId);
             } catch { /* ignore */ }

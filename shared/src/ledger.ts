@@ -6,8 +6,8 @@
 //   GET /api/ledger/windows?backend=&account=&kind=   → LedgerWindowList（按 end 倒序）
 //   GET /api/ledger/windows/:id（id 需 encodeURIComponent） → LedgerWindowDetail；不存在 404
 
-/** 发出请求的后端：claude = Claude CLI（主会话 / 原生子代理 / Claude 委派，含 API 与 Kiro 账号）；codex / agy / codebuddy / dsh / pi = 委派后端 */
-export type LedgerBackend = 'claude' | 'codex' | 'agy' | 'codebuddy' | 'dsh' | 'pi';
+/** 发出请求的后端：claude = Claude CLI（主会话 / 原生子代理 / Claude 委派，含 API 与 Kiro 账号）；codex / agy / codebuddy / dsh / pi / kirocli = 委派后端（kirocli 与 claude 的 Kiro 账号共用同一个账号 id 和月额度窗口） */
+export type LedgerBackend = 'claude' | 'codex' | 'agy' | 'codebuddy' | 'dsh' | 'pi' | 'kirocli';
 
 /** 账号计费类型：subscription = 订阅额度（Claude Pro/Max、Codex Plus/Pro、Antigravity）；api = API Key / 中转；kiro = Kiro credits */
 export type LedgerAccountKind = 'subscription' | 'api' | 'kiro';
@@ -71,6 +71,8 @@ export interface LedgerWindowSummary {
   limit?: number | null;
   /** 窗口内账本请求数（该账号、该窗口匹配的请求） */
   requests: number;
+  /** Kiro CLI 直接报的 credits 合计（只有 kirocli 请求有；它不报 token） */
+  credits?: number;
   tokens: LedgerTokens;
   /** 等效 API 花费（美元，不含无价格的模型） */
   costUsd: number;
@@ -93,6 +95,8 @@ export interface LedgerBreakdownRow {
   /** 原生子代理的 subagent_type / 委派的 agent 名；主代理与内部调用为 null */
   agent: string | null;
   requests: number;
+  /** Kiro CLI 直接报的 credits 合计（只有 kirocli 请求有） */
+  credits?: number;
   tokens: LedgerTokens;
   costUsd: number;
   /** 价格表里找不到的请求数 */

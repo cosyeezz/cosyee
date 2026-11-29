@@ -90,6 +90,11 @@ export function dshAccountsRoot(): string {
   return process.env.COSYEE_DSH_ACCOUNTS_DIR || path.join(cosyeeHome(), 'dsh-accounts');
 }
 
+/** Kiro CLI 子代理的 KIRO_HOME 根目录（每个 Kiro 账号一个子目录，只放 Kiro CLI 自己的会话 / 设置；凭据在 kiro.rs 里）。可用 COSYEE_KIROCLI_DIR 覆盖（测试用）。 */
+export function kirocliHomeRoot(): string {
+  return path.resolve(process.env.COSYEE_KIROCLI_DIR || path.join(cosyeeHome(), 'kirocli'));
+}
+
 /** Pi 账号的 PI_CODING_AGENT_DIR 根目录（每个账号一个子目录）。可用 COSYEE_PI_ACCOUNTS_DIR 覆盖（测试用）。 */
 export function piAccountsRoot(): string {
   return process.env.COSYEE_PI_ACCOUNTS_DIR || path.join(cosyeeHome(), 'pi-accounts');

@@ -180,7 +180,8 @@ export function sanitizeRoute(v: unknown): SubagentRoute | null {
   if (!DELEGATE_BACKEND_IDS.includes(v.backend as DelegateBackendId)) return null;
   if (typeof v.accountId !== 'string' || !ROUTE_ACCOUNT_RE.test(v.accountId)) return null;
   const backend = v.backend as DelegateBackendId;
-  const allowedEfforts: readonly string[] = backend === 'claude' ? EFFORT_IDS : DELEGATE_EFFORTS;
+  // Kiro CLI 没有思考强度参数
+  const allowedEfforts: readonly string[] = backend === 'claude' ? EFFORT_IDS : backend === 'kirocli' ? [] : DELEGATE_EFFORTS;
   return {
     backend,
     accountId: v.accountId,
