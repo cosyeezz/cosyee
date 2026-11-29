@@ -7,6 +7,7 @@ import type { KiroBalance, KiroLoginMethod } from '@cosyee/shared';
 import { type KiroAccountMeta, cleanKiroEmail, isLegacyKiro, readApiConfig, writeApiConfig } from '../accounts/api-config.js';
 import { HttpError } from '../workspaces.js';
 import { recordKiroBalanceSnapshot } from '../ledger/collect/kiro.js';
+import { delegateQuota } from '../delegate/quota.js';
 import { fetchKiroModels, buildKiroModelMap } from './models.js';
 import { type AdminResponse, type KiroProxyManager, adminErrorMessage } from './proxy.js';
 import { type KiroCredentialEntry, sanitizeKiroError } from './sanitize.js';
@@ -329,6 +330,8 @@ export class KiroAccountAdmin {
       resetsAt: next,
     };
     if (accountId) recordKiroBalanceSnapshot(accountId, result, Date.now(), 'probe');
+    // 委派额度记忆用它的重置时间（凭据因额度用完被禁用时显示「约 … 后重置」）
+    if (accountId) delegateQuota.noteKiroBalance(accountId, result.resetsAt);
     return result;
   }
 

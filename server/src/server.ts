@@ -15,6 +15,7 @@ import { DshAccounts } from './accounts/dsh.js';
 import { CodexAccounts } from './accounts/codex.js';
 import { PiAccounts } from './accounts/pi.js';
 import { Accounts, DEFAULT_ID } from './accounts/index.js';
+import { readApiConfig } from './accounts/api-config.js';
 import { setBeforeClaudeEnv } from './claude/bin.js';
 import { Manager } from './claude/manager.js';
 import type { RunnerTimings } from './claude/runner.js';
@@ -357,6 +358,13 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     isAccountLoggedIn: (id) => (accounts ? accounts.claudeLoggedIn(id) : id === DEFAULT_ID ? true : null),
     prepareAccount: (id) => accounts?.prepareSubagent(id) ?? null,
     finishAccount: (id) => accounts?.syncSubagentBack(id),
+    // 委派模型列表按账号的模型映射（Kiro / 配了映射的 API 账号），强度取该账号的 CLI 模型表
+    apiConfigFor: (id) => {
+      const dir = accounts?.dirFor(id);
+      return dir ? readApiConfig(dir) : null;
+    },
+    cliModelList: (id, refresh) => cliModels.get(refresh, null, id).then((r) => r?.models ?? null).catch(() => null),
+    accountLabel: (id) => accounts?.displayName(id) ?? null,
   });
   sessions.setFlags({
     isDeleted: (id) => trash.isDeleted(id),

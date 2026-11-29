@@ -8,6 +8,7 @@ import type { Json } from './transcript.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './delegate/backend.js';
 import { type DelegateCtx, DelegateJobs, type DelegateRouteChoice } from './delegate/jobs.js';
 import type { DelegateIdRecord } from './delegate/record.js';
+import { QuotaMemory } from './delegate/quota.js';
 import { fallbackRoute } from './delegate/routes.js';
 
 const temps: string[] = [];
@@ -59,12 +60,18 @@ const quota = (id: string): Script => async (o) => {
   throw new BackendError('额度已用完', `${id}-${acc}-bad`, acc, { replyIsError: true });
 };
 
-function setup(route: (name: string) => DelegateRouteChoice | null, fb: (name: string) => DelegateRouteChoice | null, main: DelegateBackend) {
+function setup(
+  route: (name: string) => DelegateRouteChoice | null,
+  fb: (name: string, opts?: { onDefault?: boolean }) => DelegateRouteChoice | null,
+  main: DelegateBackend,
+) {
   const cwd = mkTmp();
   const events: Json[] = [];
   const ids = new Map<string, DelegateIdRecord>();
+  const quota = new QuotaMemory();
   const jobs = new DelegateJobs({
     git: noGit,
+    quota,
     onEvents: (evs) => events.push(...evs),
     ids: {
       saveId: async (id, rec) => {
@@ -83,7 +90,7 @@ function setup(route: (name: string) => DelegateRouteChoice | null, fb: (name: s
   const call = (agent: string, tu: string, signal = new AbortController().signal) =>
     jobs.callTool('delegate', { description: 'd', prompt: 'p', agent, run_in_background: false }, ctx(), tu, signal);
   const routeEvents = (tu: string) => events.filter((e) => e.subtype === DELEGATE_ROUTE_SUBTYPE && e.tool_use_id === tu);
-  return { jobs, ctx, call, events, ids, routeEvents };
+  return { jobs, ctx, call, events, ids, routeEvents, quota };
 }
 
 const textOf = (r: Json): string => r.content[0].text as string;
@@ -318,5 +325,99 @@ describe('routes.ts fallbackRoute', () => {
   it('自己的路线本来就不可用（已经走了默认路线）→ 按默认路线算：同账号默认模型', () => {
     const c = cfg({ backend: 'claude', accountId: 'b', model: 'opus', effort: null }, { Explore: { backend: 'agy', accountId: 'gone', model: 'g', effort: null } });
     expect(fallbackRoute(c, 'Explore', deps)).toMatchObject({ route: { backend: 'claude', accountId: 'b', model: null }, accountDefault: true });
+  });
+});
+
+describe('委派任务与额度记忆', () => {
+  it('明确的额度报错 → 记进额度记忆（agy 按所用模型归池）；之后正常跑完 → 清掉', async () => {
+    const agy = fake('agy', async (o) => {
+      throw new BackendError('Antigravity 账号 accA 的 Claude 等第三方模型额度已用完，约 2h 后重置：请改用 Gemini 模型', undefined, o.routeAccountId, { replyIsError: true });
+    });
+    const claude = fake('claude', ok('claude'));
+    const { call, quota } = setup(
+      () => ({ backend: agy.backend, accountId: 'accA', defaults: { model: 'claude-sonnet-4-5', effort: null } }),
+      () => ({ backend: claude.backend, accountId: 'accB', defaults: { model: null, effort: null } }),
+      claude.backend,
+    );
+    const r = await call('Explore', 'tq1');
+    expect(r.isError).toBeUndefined();
+    expect(quota.list()).toMatchObject([{ backend: 'agy', accountId: 'accA', pool: 'third-party', source: 'error' }]);
+    expect(quota.check({ backend: 'agy', accountId: 'accA', model: 'claude-opus-4-5' })?.reason).toMatch(/^Claude 等第三方模型额度已用完，约 (2h|1h59m) 后重置$/);
+    expect(quota.check({ backend: 'agy', accountId: 'accA', model: 'gemini-3-pro' })).toBeNull();
+
+    // 同池后来跑成功 → 记录作废
+    const agy2 = fake('agy', ok('agy'));
+    const s2 = setup(() => ({ backend: agy2.backend, accountId: 'accA', defaults: { model: 'claude-opus-4-5', effort: null } }), () => null, agy2.backend);
+    s2.quota.record({ backend: 'agy', accountId: 'accA', pool: 'third-party' });
+    expect((await s2.call('Explore', 'tq2')).isError).toBeUndefined();
+    expect(s2.quota.list()).toEqual([]);
+  });
+
+  it('认不出是额度的报错不记', async () => {
+    const agy = fake('agy', async (o) => {
+      throw new BackendError('账号未登录', undefined, o.routeAccountId);
+    });
+    const { call, quota } = setup(() => ({ backend: agy.backend, accountId: 'accA', defaults: { model: 'x', effort: null } }), () => null, agy.backend);
+    expect((await call('Explore', 'tq3')).isError).toBe(true);
+    expect(quota.list()).toEqual([]);
+  });
+
+  it('异常结束（非 end_turn）且回答是额度提示 → 也记', async () => {
+    const codexLike = fake('claude', async (o) => {
+      const acc = o.routeAccountId ?? 'default';
+      o.onSession?.('s', acc);
+      return { stopReason: 'refusal', response: "You've hit your 5-hour limit · resets 4:40am (UTC)", sessionId: 's', accountId: acc, toolCalls: 0 };
+    });
+    const { call, quota } = setup(() => ({ backend: codexLike.backend, accountId: 'sub', defaults: { model: 'opus', effort: null } }), () => null, codexLike.backend);
+    expect((await call('general-purpose', 'tq4')).isError).toBe(true);
+    expect(quota.list()).toMatchObject([{ backend: 'claude', accountId: 'sub', pool: '*' }]);
+  });
+
+  it('路线一开始就因额度跳过了自己的路线 → 路线事件带 skipped 回退、结果注明；失败时按「跑的是默认路线」要回退', async () => {
+    const claude = fake('claude', ok('claude'));
+    const { call, routeEvents } = setup(
+      () => ({
+        backend: claude.backend,
+        accountId: 'accB',
+        defaults: { model: 'opus', effort: null },
+        skipped: { reason: '额度已用完，约 4h32m 后重置', from: { backend: 'agy', accountId: 'accA', model: 'gemini-x' } },
+      }),
+      () => null,
+      claude.backend,
+    );
+    const r = await call('Explore', 'tq5');
+    expect(r.isError).toBeUndefined();
+    expect(claude.runs).toHaveLength(1);
+    expect(textOf(r)).toContain('fallback: agy/accA/gemini-x 暂不可用（额度已用完，约 4h32m 后重置），已改用默认路线 claude/accB/opus');
+    expect(delegateRouteOf(routeEvents('tq5').at(-1))).toMatchObject({
+      backend: 'claude',
+      accountId: 'accB',
+      fallback: { reason: '额度已用完，约 4h32m 后重置', to: 'default', skipped: true, from: { backend: 'agy', accountId: 'accA', model: 'gemini-x' } },
+    });
+
+    // 跳过后默认路线没开始就失败 → 仍能回退一次，且告诉 fallbackRoute 这次跑的是默认路线
+    const seen: Array<{ onDefault?: boolean } | undefined> = [];
+    const bad = fake('claude', async (o, n) => {
+      if (n === 1) throw new Error('无法启动');
+      return ok('claude')(o, n);
+    });
+    const s2 = setup(
+      () => ({
+        backend: bad.backend,
+        accountId: 'accB',
+        defaults: { model: 'opus', effort: null },
+        skipped: { reason: '额度已用完', from: { backend: 'agy', accountId: 'accA', model: null } },
+      }),
+      (_name, opts) => {
+        seen.push(opts);
+        return { backend: bad.backend, accountId: 'accB', defaults: { model: null, effort: null }, accountDefault: true };
+      },
+      bad.backend,
+    );
+    const r2 = await s2.call('Explore', 'tq6');
+    expect(r2.isError).toBeUndefined();
+    expect(bad.runs).toHaveLength(2);
+    expect(seen).toEqual([{ onDefault: true }]);
+    expect(textOf(r2)).toContain('已改用同账号的默认模型');
   });
 });

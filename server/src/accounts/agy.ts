@@ -21,6 +21,7 @@ import { hashEmail, lstat, mkdirPrivate, replaceAuthFiles as replaceAuthFilesIn,
 import { stripAnsi } from './index.js';
 import { removeLink } from './links.js';
 import { recordAgyQuotaSnapshot } from '../ledger/collect/agy.js';
+import { delegateQuota } from '../delegate/quota.js';
 
 const LABEL_MAX = 40;
 const LOGIN_TIMEOUT_MS = 10 * 60_000;
@@ -520,6 +521,12 @@ export class AgyAccounts {
     this.cache.set(id, next);
     // 账本：拿到新额度就记一个快照（旁路，不影响缓存与通知）
     if (res.ok && res.quota) recordAgyQuotaSnapshot(id, res.quota, 'probe');
+    // 委派额度记忆：某组模型额度已用满、还没到重置时间，类型自己走这个账号这组模型的路线先改走默认
+    if (res.ok && res.quota) {
+      try {
+        delegateQuota.noteAgyQuota(id, res.quota);
+      } catch { /* ignore */ }
+    }
 
     let identityChanged = false;
     if (res.ok && next.email && !acc.identityHash) {

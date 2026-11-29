@@ -103,11 +103,17 @@ export interface KiroCliModelsRaw {
   currentValue: string | null;
 }
 
-/** 从 configOptions 里取模型选项 */
+/**
+ * 从 configOptions 里取模型选项。
+ * 拉不到模型目录时（如令牌缺 profileArn、ListAvailableModels 失败）kiro-cli 会按工作区 .kiro/settings/cli.json 的
+ * chat.defaultModel 凑一个占位选项：只有 1 项、没有 description 也没有 _meta.kiro（真选项都带）。这种当“列表未知”返回 null，
+ * 免得被模型缓存当成真列表留住。
+ */
 export function parseKiroCliModels(configOptions: unknown): KiroCliModelsRaw | null {
   if (!Array.isArray(configOptions)) return null;
   const opt = (configOptions as Json[]).find((o) => o?.id === 'model');
   if (!opt || !Array.isArray(opt.options)) return null;
+  if (opt.options.length === 1 && isPlaceholderModelOption(opt.options[0])) return null;
   const models: KiroCliModel[] = [];
   for (const o of opt.options as Json[]) {
     const id = typeof o?.value === 'string' ? o.value : '';
@@ -122,6 +128,20 @@ export function parseKiroCliModels(configOptions: unknown): KiroCliModelsRaw | n
   if (!models.length) return null;
   const cur = typeof opt.currentValue === 'string' && opt.currentValue ? opt.currentValue : null;
   return { models, currentValue: cur };
+}
+
+/** 会话当前模型（model 选项的 currentValue）；占位列表也照读——那是会话实际在用的模型 */
+export function kiroCliCurrentModel(configOptions: unknown): string | null {
+  if (!Array.isArray(configOptions)) return null;
+  const opt = (configOptions as Json[]).find((o) => o?.id === 'model');
+  return typeof opt?.currentValue === 'string' && opt.currentValue ? opt.currentValue : null;
+}
+
+function isPlaceholderModelOption(o: Json): boolean {
+  if (!o || typeof o !== 'object') return true;
+  const hasDesc = typeof o.description === 'string' && o.description.trim() !== '';
+  const kiroMeta = o._meta && typeof o._meta === 'object' ? o._meta.kiro : undefined;
+  return !hasDesc && (kiroMeta === undefined || kiroMeta === null);
 }
 
 function fmtRate(r: number): string {
@@ -262,11 +282,13 @@ export const kirocliAcpFlavor: AcpFlavor = {
     const set = (configId: string, value: string) =>
       session.request('session/set_config_option', { sessionId: sid, configId, value });
     const fresh = sessionResponse ? parseKiroCliModels(sessionResponse.configOptions) : null;
+    // 列表是占位的（fresh 为 null）时当前模型照样从 currentValue 读
+    const freshCur = sessionResponse ? kiroCliCurrentModel(sessionResponse.configOptions) : null;
     if (isNewSession) {
       remember(sid, delegateInstructions(o.systemPrompt));
       const raw = fresh ?? (getCachedModels()?.raw as KiroCliModelsRaw | undefined) ?? ((await ensureModels())?.raw as KiroCliModelsRaw | undefined);
       const want = wantModelFor(o.defaults?.model, raw);
-      const cur = fresh?.currentValue ?? session.model ?? null;
+      const cur = freshCur ?? session.model ?? null;
       if (want && want !== cur) {
         try {
           await set('model', want);
@@ -275,7 +297,7 @@ export const kirocliAcpFlavor: AcpFlavor = {
       } else if (cur) session.model = cur;
     } else if (sessionResponse) {
       // 刚 load 回来：mode 回到了 vibe，切回委派智能体（会把模型重置成智能体的 model），再把原来的模型设回去
-      const before = fresh?.currentValue ?? session.model ?? null;
+      const before = freshCur ?? session.model ?? null;
       await set('mode', KIROCLI_AGENT_ID).catch(() => {});
       if (before && before !== 'auto') {
         try {

@@ -1697,6 +1697,8 @@ export interface DelegateRunRoute {
 export interface DelegateRunFallback {
   reason: string;
   to: 'default' | 'accountDefault';
+  /** true = 原路线一开始就判为不可用（未登录 / 额度用完等）、没去跑，直接走了默认；否则是跑了没能开始、换默认重跑 */
+  skipped?: boolean;
   from: { backend: DelegateBackendId; accountId: string; model?: string };
 }
 
@@ -1709,6 +1711,7 @@ function delegateFallbackOf(v: unknown): DelegateRunFallback | null {
   return {
     reason: o.reason,
     to: o.to,
+    ...(o.skipped === true ? { skipped: true } : {}),
     from: { backend: from.backend, accountId: from.account_id, ...(typeof from.model === 'string' && from.model ? { model: from.model } : {}) },
   };
 }

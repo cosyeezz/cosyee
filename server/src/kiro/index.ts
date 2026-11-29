@@ -11,6 +11,7 @@ import { KiroLogin, type KiroAccountHooks, type KiroLoginOptions, type StartKiro
 import { KiroProxyManager, type KiroProxyOptions } from './proxy.js';
 import { KIRO_ENGINE_MISSING } from './sanitize.js';
 import { KiroAccountAdmin, type KiroAccountAdminOptions } from './service-admin.js';
+import { delegateQuota } from '../delegate/quota.js';
 
 export interface KiroServiceAccounts extends KiroAccountHooks {
   /** 全部 Kiro 账号的 { id, dir, label } 列表 */
@@ -73,6 +74,8 @@ export class KiroService {
       admin: this.admin,
       accounts: this.accounts,
     });
+    // Kiro 委派被 kiro.rs 拒绝（原因说不准）时重读一次凭据状态：额度用完的话 noteKiroCredential 会记下来
+    delegateQuota.setKiroRefresher(this.refreshCredsForQuota);
   }
 
   /** 服务启动时调用：没装 kiro.rs 但有 Kiro 账号时后台下载；装了且没被手动停止就启动服务 */
@@ -159,6 +162,12 @@ export class KiroService {
           return !o || o.credential !== v.credential || o.reason !== v.reason;
         });
       this.creds = next;
+      // 委派额度记忆：kiro.rs 因月额度用完禁用了凭据（QuotaExceeded）→ 这个 Kiro 账号的 Claude / Kiro CLI 路线先改走默认
+      for (const [id, v] of next) {
+        try {
+          delegateQuota.noteKiroCredential(id, v.credential);
+        } catch { /* ignore */ }
+      }
       if (changed) this.accounts.infoChanged?.('');
     })()
       .catch(() => undefined)
@@ -243,7 +252,12 @@ export class KiroService {
   }
 
   /** 优雅关闭：中止编译 / 登录、停止全部代理 */
+  private readonly refreshCredsForQuota = (): void => {
+    if (this.proxy.serviceState().proxy === 'ready') void this.loadCredentials();
+  };
+
   async dispose(): Promise<void> {
+    delegateQuota.unsetKiroRefresher(this.refreshCredsForQuota);
     this.engine.dispose();
     this.login.dispose();
     await this.proxy.stop();
@@ -251,6 +265,7 @@ export class KiroService {
 
   /** 进程 exit 钩子里的同步强杀 */
   disposeSync(): void {
+    delegateQuota.unsetKiroRefresher(this.refreshCredsForQuota);
     this.engine.dispose();
     this.login.dispose();
     this.proxy.killSync();

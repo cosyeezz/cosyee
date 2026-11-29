@@ -68,6 +68,19 @@ export function modelLabel(id: string | undefined): string {
   return all.find((m) => m.id === id)?.label ?? id;
 }
 
+/**
+ * 完整的 Claude 模型 id → 显示名：内置表里有的用内置名；claude-sonnet-4.5（Kiro 的点号写法）、
+ * claude-sonnet-4-5、claude-haiku-4-5-20251001 拼成「Sonnet 4.5」；其它（第三方模型名）原样返回。
+ */
+export function claudeModelDisplayName(id: string): string {
+  const known = modelLabel(id);
+  if (known !== id) return known;
+  const m = /^claude-(opus|sonnet|fable|haiku)-(\d+)(?:[.-](\d{1,2}))?(?:-\d{8})?$/i.exec(id.trim());
+  if (!m) return id;
+  const fam = m[1]!.toLowerCase();
+  return `${fam[0]!.toUpperCase()}${fam.slice(1)} ${m[2]}${m[3] ? `.${m[3]}` : ''}`;
+}
+
 /** 映射表里有没有任何一项能进菜单（四个别名 + 自定义条目）。false = 不介入菜单 */
 export function hasModelMapping(map: ApiModelMap | undefined | null): boolean {
   if (!map) return false;

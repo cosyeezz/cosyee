@@ -31,6 +31,7 @@ import { type BackendDefaults, BackendError, type BackendResult, type BackendRun
 import { type GitRunner, taskContext } from './context.js';
 import { agentParamsEvent, delegateRouteEvent, type RunFn } from './mcp.js';
 import { AcpProgress, delegateToolId } from './progress.js';
+import { delegateQuota, type QuotaMemory } from './quota.js';
 import type { DelegateIdRecord, PersistedJob, PersistedJobs } from './record.js';
 
 /** 一次委派选用的后端 / 账号 / 默认值 */
@@ -40,6 +41,8 @@ export interface DelegateRouteChoice {
   defaults: BackendDefaults;
   /** true = 不传模型，用账号自己的默认模型（回退用；智能体定义里的 model 与主会话模型都不再沿用） */
   accountDefault?: boolean;
+  /** 类型自己的路线一开始就不可用（未登录 / 额度用完等），这里已经是默认路线：原因与原来的路线 */
+  skipped?: { reason: string; from: { backend: string; accountId: string; model: string | null } };
 }
 
 export interface DelegateCtx {
@@ -52,12 +55,13 @@ export interface DelegateCtx {
    * 委派路线：按代理类型名取新会话用的后端、账号与默认值（SubagentConfig.delegate）；
    * 返回 null 或不传 = 用上面的 backend / defaults
    */
-  route?: (agentName: string) => { backend: DelegateBackend; accountId: string; defaults: BackendDefaults } | null;
+  route?: (agentName: string) => Omit<DelegateRouteChoice, 'accountDefault'> | null;
   /**
    * 新委派还没开始（没有模型输出 / 工具调用）就失败时换的路线：类型自己的路线 → 默认路线；默认路线 → 同账号默认模型
-   * （accountDefault = true，不传模型）。返回 null 或不传 = 不回退，直接报错
+   * （accountDefault = true，不传模型）。返回 null 或不传 = 不回退，直接报错。
+   * opts.onDefault = 类型自己的路线一开始就因额度跳过、这次跑的是默认路线
    */
-  fallbackRoute?: (agentName: string) => DelegateRouteChoice | null;
+  fallbackRoute?: (agentName: string, opts?: { onDefault?: boolean }) => DelegateRouteChoice | null;
   /** 主会话当前的 Claude 账号（Claude 委派新会话沿用） */
   account?: { id: string; dir: string | null };
   agents: AgentScope;
@@ -96,6 +100,8 @@ export interface DelegateJobsOptions {
   accountKind?: (backend: LedgerBackend, accountId: string) => LedgerAccountKind;
   /** Kiro 账号完成一轮委派后触发余额节流查询（账本用） */
   onKiroTurnEnd?: (accountId: string) => void;
+  /** 额度用完的记忆（失败时记、跑完时清；默认进程内共用的 delegateQuota，测试可注入） */
+  quota?: QuotaMemory;
 }
 
 export interface PendingNotification {
@@ -234,6 +240,8 @@ interface DelegateFallback {
   from: { backend: string; accountId: string; model: string | null };
   /** default = 改走默认路线；accountDefault = 同账号改用账号默认模型 */
   to: 'default' | 'accountDefault';
+  /** true = 原路线一开始就判为不可用、没去跑（未登录 / 额度用完等）；否则是跑了没能开始 */
+  skipped?: boolean;
 }
 
 type StopBy = 'user' | 'model' | 'signal' | 'timeout' | 'abort';
@@ -1016,6 +1024,11 @@ export class DelegateJobs {
       // 新会话还没开始（没有模型输出 / 工具调用）就失败时换默认重跑一次（见 catch）；已经开始了就放弃
       let routed: DelegateRouteChoice | null = isNewSession ? (ctx.route?.(job.agent.name) ?? null) : null;
       let fellBack: DelegateFallback | null = null;
+      // 类型自己的路线一开始就不可用、直接走了默认：记进路线事件与回退说明（不占「没能开始换默认重跑一次」的机会）
+      const skipped: DelegateFallback | null = routed?.skipped
+        ? { reason: routed.skipped.reason, from: routed.skipped.from, to: 'default', skipped: true }
+        : null;
+      const quota = this.o.quota ?? delegateQuota;
       attempt: for (;;) {
         job.cur = ctl;
         const baseBackend = routed?.backend ?? ctx.backend;
@@ -1042,6 +1055,10 @@ export class DelegateJobs {
             ? runDefaults(job.agent, activeBackendId, defaults, routed?.accountDefault === true)
             : { resolvedDefaults: undefined, fallbackEffort: undefined };
           tried.model = resolvedDefaults?.model ?? null;
+          if (skipped && !fellBack) {
+            const target = routeText({ backend: runner.id, accountId: tried.accountId, model: tried.model });
+            job.fallbackNote = `${routeText(skipped.from)} 暂不可用（${skipped.reason}），已改用默认路线 ${target}`;
+          }
           let currentAccountId = rec?.accountId ?? routed?.accountId ?? ctx.account?.id ?? 'default';
           let currentBackendSessionId = rec?.sessionId ?? '';
           let currentEffort: string | null = resolvedDefaults?.effort ?? fallbackEffort ?? null;
@@ -1055,7 +1072,7 @@ export class DelegateJobs {
               accountId: currentAccountId,
               model: routeModel,
               effort: currentEffort,
-              ...(fellBack ? { fallback: fellBack } : {}),
+              ...(fellBack || skipped ? { fallback: (fellBack ?? skipped)! } : {}),
             });
             const key = JSON.stringify(ev);
             if (key === routeKey) return;
@@ -1179,6 +1196,7 @@ export class DelegateJobs {
           job.lastStop = r.stopReason;
           job.tail = reply.slice(-TAIL_MAX);
           if (r.stopReason !== 'end_turn' && !TRUNCATED.has(r.stopReason)) {
+            quota.noteFailure(activeBackendId, currentAccountId, tried.model, r.response ?? '');
             this.endGen(job, gen, {
               state: 'error',
               response: r.response,
@@ -1188,6 +1206,8 @@ export class DelegateJobs {
             });
             return;
           }
+          // 正常跑完：这个账号（这个模型所在的额度池）之前记下的「额度用完」作废
+          quota.noteSuccess(activeBackendId, currentAccountId, routeModel ?? tried.model);
         } catch (e) {
           if (!this.live(job, gen)) return;
           const msg = errMsg(e);
@@ -1199,12 +1219,18 @@ export class DelegateJobs {
             }
             continue turn;
           }
+          // 报错里有明确的额度用完：记下来，之后的路线选择在重置前直接走默认（认不出的不记）
+          if (!ctl.signal.aborted && msg !== '已取消') {
+            try {
+              quota.noteFailure(activeBackendId, (e instanceof BackendError && e.accountId) || tried.accountId, tried.model, msg);
+            } catch { /* 记忆出错不影响委派 */ }
+          }
           // 新委派的第一条 prompt 还没开始就失败：换默认重跑一次（取消不算失败；回退过的不再回退）
           const replyIsError = e instanceof BackendError && e.replyIsError;
           const notStarted = !tried.started && (!tried.sawText || replyIsError);
           if (!fellBack && isNewSession && job.responses.length === 0 && notStarted && !ctl.signal.aborted && msg !== '已取消') {
             const failed = { backend: activeBackendId, accountId: (e instanceof BackendError && e.accountId) || tried.accountId, model: tried.model };
-            const fb = ctx.fallbackRoute?.(job.agent.name) ?? null;
+            const fb = ctx.fallbackRoute?.(job.agent.name, skipped ? { onDefault: true } : undefined) ?? null;
             const fbModel = fb ? (runDefaults(job.agent, fb.backend.id, fb.defaults, fb.accountDefault === true).resolvedDefaults?.model ?? null) : null;
             if (fb && !(fb.backend.id === failed.backend && fb.accountId === failed.accountId && fbModel === failed.model)) {
               fellBack = { reason: msg, from: failed, to: fb.accountDefault ? 'accountDefault' : 'default' };

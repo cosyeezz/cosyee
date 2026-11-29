@@ -160,8 +160,8 @@ export function delegateRouteEvent(
     accountId: string;
     model?: string | null;
     effort?: string | null;
-    /** 配置的路线没能开始、换了默认重跑：原因与原来的后端 / 账号 / 模型 */
-    fallback?: { reason: string; from: { backend: string; accountId: string; model: string | null }; to: 'default' | 'accountDefault' };
+    /** 配置的路线没能开始、换了默认重跑（skipped = 一开始就判为不可用、没去跑）：原因与原来的后端 / 账号 / 模型 */
+    fallback?: { reason: string; from: { backend: string; accountId: string; model: string | null }; to: 'default' | 'accountDefault'; skipped?: boolean };
   },
 ): Json {
   return {
@@ -177,6 +177,7 @@ export function delegateRouteEvent(
           fallback: {
             reason: r.fallback.reason,
             to: r.fallback.to,
+            ...(r.fallback.skipped ? { skipped: true } : {}),
             from: { backend: r.fallback.from.backend, account_id: r.fallback.from.accountId, ...(r.fallback.from.model ? { model: r.fallback.from.model } : {}) },
           },
         }

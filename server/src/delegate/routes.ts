@@ -2,11 +2,36 @@
 // 这里只做纯计算：给定配置与后端集合，算出某个类型实际走哪条路线、委派模式整体能不能生效。
 import type { Effort, SubagentAvailability, SubagentConfig, SubagentRoute } from '@cosyee/shared';
 import type { BackendDefaults, DelegateBackend } from './backend.js';
+import { delegateQuota, type QuotaBlock, type QuotaRouteRef } from './quota.js';
 
 const LABEL: Record<string, string> = { claude: 'Claude', agy: 'Antigravity', codex: 'Codex', codebuddy: 'CodeBuddy', dsh: 'DeepSeek', pi: 'Pi', kirocli: 'Kiro CLI' };
 
 export interface RouteDeps {
   backendFor(id: string): DelegateBackend | null;
+  /** 路线是不是因额度用完暂时不能用（默认查进程内的额度记忆 delegateQuota；测试可注入） */
+  quota?(route: QuotaRouteRef): QuotaBlock | null;
+}
+
+/** 额度已知用完时的原因（没有记录 / 已到重置时间返回 null） */
+export function routeQuotaBlock(route: SubagentRoute | null | undefined, deps: RouteDeps): QuotaBlock | null {
+  if (!route) return null;
+  try {
+    return deps.quota ? deps.quota(route) : delegateQuota.check(route);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 类型自己的路线现在该不该走：先看后端 / 账号可用（routeAvailability），再看额度（已知用完且没到重置时间就不走）。
+ * 额度只用来决定「类型自己的路线 → 默认路线」：默认路线、账号列表、委派模式整体的可用性不看额度
+ * （默认路线额度用完也没别的可退，照样跑、照样报错）。
+ */
+export function ownRouteAvailability(route: SubagentRoute | null | undefined, deps: RouteDeps): SubagentAvailability {
+  const a = routeAvailability(route, deps);
+  if (!a.ok) return a;
+  const q = routeQuotaBlock(route, deps);
+  return q ? { ok: false, reason: q.reason } : a;
 }
 
 /** 一条路线现在能不能用：后端已安装、账号存在且已登录（不起进程不联网） */
@@ -31,6 +56,8 @@ export interface ResolvedRoute {
   own: boolean;
   /** 自己的路线不可用、退回默认路线的原因 */
   fallbackReason?: string;
+  /** 退回默认路线时，原来配置的那条路线 */
+  fallbackFrom?: SubagentRoute;
 }
 
 /**
@@ -40,7 +67,7 @@ export function resolveRoute(cfg: SubagentConfig, agentName: string, deps: Route
   const ownRoute = cfg.delegate.agents?.[agentName];
   let fallbackReason: string | undefined;
   if (ownRoute) {
-    const a = routeAvailability(ownRoute, deps);
+    const a = ownRouteAvailability(ownRoute, deps);
     const backend = deps.backendFor(ownRoute.backend);
     if (a.ok && backend) return { backend, route: ownRoute, own: true };
     fallbackReason = a.reason ?? '路线不可用';
@@ -49,7 +76,7 @@ export function resolveRoute(cfg: SubagentConfig, agentName: string, deps: Route
   const a = routeAvailability(def, deps);
   const backend = def ? deps.backendFor(def.backend) : null;
   if (!def || !a.ok || !backend) return null;
-  return { backend, route: def, own: false, ...(fallbackReason ? { fallbackReason } : {}) };
+  return { backend, route: def, own: false, ...(fallbackReason && ownRoute ? { fallbackReason, fallbackFrom: ownRoute } : {}) };
 }
 
 export interface FallbackRoute extends ResolvedRoute {
@@ -62,11 +89,15 @@ export interface FallbackRoute extends ResolvedRoute {
  * - 走的是类型自己的路线 → 默认路线（不可用则 null）；
  * - 本来就走默认路线 → 同后端同账号、模型改为账号默认（route.model = null）。
  * 和刚失败的是不是同一个由调用方按实际用的后端 / 账号 / 模型比较。
+ * 自己的路线刚因额度用完失败时额度记忆已经记下、resolveRoute 会判它不可用，这时仍按「跑的是自己的路线」算；
+ * opts.onDefault = 这次一开始就因额度跳过了自己的路线、跑的是默认路线（由委派任务告知）。
  */
-export function fallbackRoute(cfg: SubagentConfig, agentName: string, deps: RouteDeps): FallbackRoute | null {
+export function fallbackRoute(cfg: SubagentConfig, agentName: string, deps: RouteDeps, opts: { onDefault?: boolean } = {}): FallbackRoute | null {
   const r = resolveRoute(cfg, agentName, deps);
   if (!r) return null;
-  if (r.own) {
+  const ownRoute = cfg.delegate.agents?.[agentName];
+  const ranOwn = r.own || (!opts.onDefault && !!ownRoute && !!r.fallbackFrom && routeAvailability(ownRoute, deps).ok);
+  if (ranOwn) {
     const def = cfg.delegate.default;
     const backend = def ? deps.backendFor(def.backend) : null;
     if (!def || !backend || !routeAvailability(def, deps).ok) return null;
@@ -79,7 +110,7 @@ export function fallbackRoute(cfg: SubagentConfig, agentName: string, deps: Rout
 export function routeFallbacks(cfg: SubagentConfig, deps: RouteDeps): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [name, route] of Object.entries(cfg.delegate.agents ?? {})) {
-    const a = routeAvailability(route, deps);
+    const a = ownRouteAvailability(route, deps);
     if (!a.ok) out[name] = a.reason ?? '路线不可用';
   }
   return out;

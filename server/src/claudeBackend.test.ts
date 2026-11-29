@@ -4,10 +4,17 @@ import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { BackendError } from './delegate/backend.js';
 import { NATIVE_SUBAGENT_TOOLS } from './delegate/mcp.js';
+import { claudeModelDisplayName, type ApiModelMap, type CliModel } from '@cosyee/shared';
+import type { ApiConfig } from './accounts/api-config.js';
 import {
   buildClaudeDelegateArgs,
   ClaudeBackend,
   ClaudeStreamTranslator,
+  isAuthRetry,
+  kiroModelCheck,
+  mapDefaultModel,
+  mappedDelegateModels,
+  mapSupportsModel,
   resolveClaudeDelegateParams,
 } from './delegate/claudeBackend.js';
 import type { Json } from './transcript.js';
@@ -243,6 +250,81 @@ describe('Claude 委派参数解析', () => {
   });
 });
 
+// 与线上那个 Kiro 账号同形状的映射：只有 sonnet / haiku 两个别名 + 若干自定义条目
+const KIRO_MAP: ApiModelMap = {
+  alias: { sonnet: { id: 'claude-sonnet-4.5' }, haiku: { id: 'claude-haiku-4.5' } },
+  extra: [{ id: 'claude-sonnet-4' }, { id: 'deepseek-3.2' }, { id: 'qwen3-coder-next' }, { id: 'claude-sonnet-4.5' }],
+};
+const KIRO_CLI_LIST: CliModel[] = [
+  { value: 'default', displayName: 'Default (recommended)' },
+  { value: 'sonnet', resolvedModel: 'claude-sonnet-4.5', displayName: 'claude-sonnet-4.5', description: 'Custom Sonnet model' },
+  { value: 'haiku', resolvedModel: 'claude-haiku-4.5', displayName: 'claude-haiku-4.5', description: 'Custom Haiku model', efforts: ['low', 'high'] },
+];
+
+describe('Claude 委派的模型映射（Kiro / 配了映射的 API 账号）', () => {
+  it('claudeModelDisplayName：内置名 / Kiro 点号写法 / 连字符与日期 / 第三方原样', () => {
+    expect(claudeModelDisplayName('claude-opus-5-5')).toBe('Opus 5.5');
+    expect(claudeModelDisplayName('claude-sonnet-4.5')).toBe('Sonnet 4.5');
+    expect(claudeModelDisplayName('claude-haiku-4-5-20251001')).toBe('Haiku 4.5');
+    expect(claudeModelDisplayName('claude-sonnet-4')).toBe('Sonnet 4');
+    expect(claudeModelDisplayName('deepseek-3.2')).toBe('deepseek-3.2');
+  });
+
+  it('mappedDelegateModels：只列配过的别名（显示实际模型名）+ extra（实际 id，去重），强度按 CLI 列表', () => {
+    const list = mappedDelegateModels(KIRO_MAP, KIRO_CLI_LIST);
+    expect(list.map((m) => m.value)).toEqual(['sonnet', 'haiku', 'claude-sonnet-4', 'deepseek-3.2', 'qwen3-coder-next']);
+    expect(list.map((m) => m.displayName)).toEqual(['Sonnet 4.5', 'Haiku 4.5', 'claude-sonnet-4', 'deepseek-3.2', 'qwen3-coder-next']);
+    // 与前端同一套 effortsFor：sonnet 在 CLI 列表里但没有强度 = 不支持；haiku 用列表里的档位；
+    // claude-sonnet-4 经 canonicalModel 归到 sonnet 那项；认不出的第三方模型 = 全部 5 档
+    expect(list[0]!.efforts).toEqual([]);
+    expect(list[1]!.efforts).toEqual(['low', 'high']);
+    expect(list[2]!.efforts).toEqual([]);
+    expect(list[3]!.efforts).toHaveLength(5);
+    // 映射里的 label 优先
+    expect(mappedDelegateModels({ alias: { opus: { id: 'x-opus', label: '我的 Opus' } } }, null)[0]).toMatchObject({ value: 'opus', displayName: '我的 Opus' });
+  });
+
+  it('mapSupportsModel / mapDefaultModel', () => {
+    expect(mapSupportsModel(KIRO_MAP, 'sonnet')).toBe(true);
+    expect(mapSupportsModel(KIRO_MAP, 'claude-haiku-4.5')).toBe(true);
+    expect(mapSupportsModel(KIRO_MAP, 'deepseek-3.2')).toBe(true);
+    expect(mapSupportsModel(KIRO_MAP, 'sonnet[1m]')).toBe(true);
+    expect(mapSupportsModel(KIRO_MAP, 'opus')).toBe(false);
+    expect(mapSupportsModel(KIRO_MAP, 'claude-opus-5-5')).toBe(false);
+    expect(mapDefaultModel(KIRO_MAP)).toBe('sonnet');
+    expect(mapDefaultModel({ alias: { haiku: { id: 'h' } }, extra: [{ id: 'e' }] })).toBe('haiku');
+    expect(mapDefaultModel({ extra: [{ id: 'e' }] })).toBe('e');
+  });
+
+  it('kiroModelCheck：路线选了没有的模型报错；跟随主会话的模型没有时换默认；没模型时补默认', () => {
+    expect(kiroModelCheck(KIRO_MAP, { model: 'opus', effort: null })).toMatchObject({
+      error: 'opus',
+      available: ['sonnet', 'haiku', 'claude-sonnet-4', 'deepseek-3.2', 'qwen3-coder-next'],
+    });
+    const ok = kiroModelCheck(KIRO_MAP, { model: 'deepseek-3.2', effort: null });
+    expect(ok.model).toBeNull();
+    expect(ok.error).toBeUndefined();
+    const parent = kiroModelCheck(KIRO_MAP, { model: null, effort: null, parentModel: 'opus' });
+    expect(parent.model).toBe('sonnet');
+    expect(parent.error).toBeUndefined();
+    expect(kiroModelCheck(KIRO_MAP, { model: null, effort: null, parentModel: 'haiku' }).model).toBeNull();
+    expect(kiroModelCheck(KIRO_MAP, undefined).model).toBe('sonnet');
+    // 配了兜底（ANTHROPIC_DEFAULT_MODEL）时不补默认；没映射时不介入
+    expect(kiroModelCheck({ ...KIRO_MAP, fallback: 'claude-haiku-4.5' }, undefined).model).toBeNull();
+    expect(kiroModelCheck(undefined, { model: 'opus', effort: null })).toEqual({ model: null, available: [] });
+  });
+
+  it('isAuthRetry：只认 401/403 的第 2 次及以后重试', () => {
+    const r = (attempt: number, error_status: number) => ({ type: 'system', subtype: 'api_retry', attempt, error_status });
+    expect(isAuthRetry(r(1, 401))).toBe(false);
+    expect(isAuthRetry(r(2, 401))).toBe(true);
+    expect(isAuthRetry(r(3, 403))).toBe(true);
+    expect(isAuthRetry(r(5, 429))).toBe(false);
+    expect(isAuthRetry(r(5, 529))).toBe(false);
+    expect(isAuthRetry({ type: 'system', subtype: 'init' })).toBe(false);
+  });
+});
+
 describe('ClaudeBackend.run / models / available', () => {
   let tmp: string;
   let fakeBin: string;
@@ -259,6 +341,26 @@ process.stdin.on('end', () => {
   if (prompt === 'HANG') {
     process.stdout.write(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'sid-hang', model: 'claude-sonnet-5-5' }) + '\n');
     setInterval(() => {}, 1000);
+    return;
+  }
+  if (prompt === 'AUTH_RETRY' || prompt === 'AUTH_RETRY_THEN_OK') {
+    // 模拟 CLI 对 401 的退避重试：每 50ms 一条 api_retry，10 次后才以错误结束
+    process.stdout.write(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'sid-auth', model: 'claude-sonnet-4.5' }) + '\n');
+    let n = 0;
+    const t = setInterval(() => {
+      n++;
+      if (prompt === 'AUTH_RETRY_THEN_OK' && n === 3) {
+        clearInterval(t);
+        process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, stop_reason: 'end_turn', session_id: 'sid-auth', result: 'refreshed-ok' }) + '\n');
+        return;
+      }
+      if (n > 10) {
+        clearInterval(t);
+        process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: true, session_id: 'sid-auth', result: 'API Error: 401 No available credentials' }) + '\n');
+        return;
+      }
+      process.stdout.write(JSON.stringify({ type: 'system', subtype: 'api_retry', attempt: n, max_retries: 10, retry_delay_ms: 50, error_status: 401, error: 'authentication_failed' }) + '\n');
+    }, 50);
     return;
   }
   if (prompt === 'FAIL') {
@@ -351,6 +453,146 @@ process.stdin.on('end', () => {
     expect(b.available()).toBe(true);
     const list = await b.models();
     expect(list.models.map((m) => m.value)).toEqual(['opus', 'sonnet', 'fable', 'haiku']);
+  });
+
+  it('models：配了映射的账号只列映射里的模型，Kiro 报告默认模型；没映射 / 读不到配置仍是四个别名', async () => {
+    const kiroCfg: ApiConfig = {
+      baseUrl: 'http://127.0.0.1:1',
+      apiKey: 'k',
+      authType: 'apiKey',
+      models: KIRO_MAP,
+      kiro: { method: 'kiroCli', credentialId: 1, keyId: 1 },
+    };
+    const calls: [string, boolean][] = [];
+    const b = new ClaudeBackend({
+      claudePath: fakeBin,
+      subagentAccountId: () => 'kiro1',
+      apiConfigFor: (id) =>
+        id === 'kiro1' ? kiroCfg : id === 'api1' ? { baseUrl: '', apiKey: 'k', authType: 'apiKey', models: { alias: { opus: { id: 'glm-5' } } } } : null,
+      cliModelList: async (id, refresh) => {
+        calls.push([id, refresh]);
+        return id === 'kiro1' ? KIRO_CLI_LIST : null;
+      },
+    });
+    const k = await b.models({ cwd: tmp, refresh: true });
+    expect(calls).toEqual([['kiro1', true]]);
+    expect(k.models.map((m) => [m.value, m.displayName])).toEqual([
+      ['sonnet', 'Sonnet 4.5'],
+      ['haiku', 'Haiku 4.5'],
+      ['claude-sonnet-4', 'claude-sonnet-4'],
+      ['deepseek-3.2', 'deepseek-3.2'],
+      ['qwen3-coder-next', 'qwen3-coder-next'],
+    ]);
+    expect(k.current).toEqual({ model: 'sonnet', effort: null });
+    const a = await b.models({ cwd: tmp, accountId: 'api1' });
+    expect(a.models.map((m) => [m.value, m.displayName, m.efforts.length])).toEqual([['opus', 'glm-5', 5]]);
+    expect(a.current).toBeNull();
+    const d = await b.models({ cwd: tmp, accountId: 'default' });
+    expect(d.models.map((m) => m.value)).toEqual(['opus', 'sonnet', 'fable', 'haiku']);
+    // cliModelList / apiConfigFor 抛错时不影响列模型
+    const bad = new ClaudeBackend({
+      claudePath: fakeBin,
+      apiConfigFor: () => { throw new Error('x'); },
+      cliModelList: async () => { throw new Error('y'); },
+    });
+    expect((await bad.models({ cwd: tmp, accountId: 'kiro1' })).models.map((m) => m.value)).toEqual(['opus', 'sonnet', 'fable', 'haiku']);
+  });
+
+  describe('Kiro / API 账号', () => {
+    let kiroDir: string;
+    let apiDir: string;
+    beforeAll(() => {
+      kiroDir = fs.mkdtempSync(path.join(tmp, 'kiro-'));
+      apiDir = fs.mkdtempSync(path.join(tmp, 'api-'));
+      const base = { baseUrl: 'http://127.0.0.1:1', apiKey: 'test-key', authType: 'apiKey' };
+      fs.writeFileSync(path.join(kiroDir, 'cosyee-api.json'), JSON.stringify({ ...base, models: KIRO_MAP, kiro: { method: 'kiroCli', credentialId: 1, keyId: 1 } }));
+      fs.writeFileSync(path.join(apiDir, 'cosyee-api.json'), JSON.stringify(base));
+    });
+    const modelArg = (response: string) => {
+      const args = (JSON.parse(response) as { args: string[] }).args;
+      const i = args.indexOf('--model');
+      return i >= 0 ? args[i + 1] : null;
+    };
+
+    it('路线选了账号没有的模型：不启进程立即失败，replyIsError，带可用模型列表', async () => {
+      let spawned = 0;
+      const finished: string[] = [];
+      const b = new ClaudeBackend({
+        claudePath: fakeBin,
+        prepareAccount: (id) => ({ id, dir: null, mainDir: kiroDir }),
+        finishAccount: (id) => { finished.push(id); },
+        accountLabel: () => 'me@example',
+        spawn: (() => { spawned++; throw new Error('不该启进程'); }) as never,
+      });
+      const t0 = Date.now();
+      const err = await b
+        .run({ cwd: tmp, prompt: 'hi', routeAccountId: 'kiro1', defaults: { model: 'opus', effort: null }, signal: new AbortController().signal })
+        .catch((e: unknown) => e);
+      expect(Date.now() - t0).toBeLessThan(1000);
+      expect(err).toBeInstanceOf(BackendError);
+      const be = err as BackendError;
+      expect(be.message).toBe('Kiro 账号 me@example 没有 opus 模型（可用：sonnet、haiku、claude-sonnet-4、deepseek-3.2、qwen3-coder-next）');
+      expect(be.replyIsError).toBe(true);
+      expect(be.accountId).toBe('kiro1');
+      expect(be.sessionId).toBeUndefined();
+      expect(spawned).toBe(0);
+      expect(finished).toEqual(['kiro1']);
+      expect(b.runningCount()).toBe(0);
+    });
+
+    it('没指定模型 / 跟随主会话的模型账号没有：传账号默认模型；支持的模型原样传；续接不改', async () => {
+      const b = new ClaudeBackend({ claudePath: fakeBin, prepareAccount: (id) => ({ id, dir: null, mainDir: kiroDir }) });
+      const run = async (extra: Record<string, unknown>) =>
+        modelArg((await b.run({ cwd: tmp, prompt: 'ENV_AND_ECHO:x', routeAccountId: 'kiro1', signal: new AbortController().signal, ...extra })).response);
+      expect(await run({})).toBe('sonnet');
+      expect(await run({ defaults: { model: null, effort: null, parentModel: 'claude-opus-5-5' } })).toBe('sonnet');
+      expect(await run({ defaults: { model: null, effort: null, parentModel: 'haiku' } })).toBe('haiku');
+      expect(await run({ defaults: { model: 'deepseek-3.2', effort: null } })).toBe('deepseek-3.2');
+      expect(await run({ sessionId: 's1', accountId: 'kiro1', defaults: { model: 'opus', effort: null } })).toBeNull();
+    });
+
+    it('普通 API 账号不做模型预检（没配的别名是直通）', async () => {
+      const b = new ClaudeBackend({ claudePath: fakeBin, prepareAccount: (id) => ({ id, dir: null, mainDir: apiDir }) });
+      const res = await b.run({ cwd: tmp, prompt: 'ENV_AND_ECHO:x', routeAccountId: 'api1', defaults: { model: 'opus', effort: null }, signal: new AbortController().signal });
+      expect(modelArg(res.response)).toBe('opus');
+    });
+
+    it('Kiro / API 账号收到第 2 次 401 重试就杀进程失败（不等 CLI 重试 10 次）', async () => {
+      const cases = [
+        ['kiro1', kiroDir, 'Kiro 账号 kiro1@example 的请求被 kiro.rs 拒绝（401）'],
+        ['api1', apiDir, 'API 账号 api1@example 认证失败（401）'],
+      ] as const;
+      for (const [id, dir, prefix] of cases) {
+        const finished: string[] = [];
+        const b = new ClaudeBackend({
+          claudePath: fakeBin,
+          prepareAccount: (aid) => ({ id: aid, dir: null, mainDir: dir }),
+          finishAccount: (aid) => { finished.push(aid); },
+          accountLabel: (aid) => `${aid}@example`,
+        });
+        const updates: Json[] = [];
+        const err = await b
+          .run({ cwd: tmp, prompt: 'AUTH_RETRY', routeAccountId: id, defaults: { model: 'sonnet', effort: null }, signal: new AbortController().signal, onUpdate: (u) => updates.push(u) })
+          .catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(BackendError);
+        const be = err as BackendError;
+        expect(be.message.startsWith(prefix)).toBe(true);
+        expect(be.message).toContain('claude-sonnet-4.5');
+        // 不是 CLI 跑满 10 次后的那条 result 报错
+        expect(be.message).not.toContain('No available credentials');
+        expect(be.replyIsError).toBe(true);
+        expect(be.sessionId).toBe('sid-auth');
+        expect(be.accountId).toBe(id);
+        expect(finished).toEqual([id]);
+        expect(b.runningCount()).toBe(0);
+      }
+    });
+
+    it('订阅账号的 401 重试不拦（CLI 会刷新 OAuth 令牌后成功）', async () => {
+      const b = new ClaudeBackend({ claudePath: fakeBin });
+      const res = await b.run({ cwd: tmp, prompt: 'AUTH_RETRY_THEN_OK', account: { id: 'default', dir: null }, signal: new AbortController().signal });
+      expect(res.response).toBe('refreshed-ok');
+    });
   });
 
   it('正常执行：通过 stdin 传 prompt，上报 session / model / updates 与最终结果', async () => {

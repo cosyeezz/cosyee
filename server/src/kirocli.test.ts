@@ -149,6 +149,58 @@ describe('flavor', () => {
     expect(parseKiroCliModels([{ id: 'model', options: [] }])).toBeNull();
   });
 
+  // 实测：拉不到模型目录时 kiro-cli 按 .kiro/settings/cli.json 的 chat.defaultModel 凑的占位项
+  const placeholder = [{ type: 'select', id: 'model', currentValue: 'glm-5', options: [{ value: 'glm-5', name: 'glm-5' }] }];
+
+  it('模型列表：只有 1 项、没有 description 也没有 _meta.kiro 的占位列表当未知', () => {
+    expect(parseKiroCliModels(placeholder)).toBeNull();
+    expect(kirocliAcpFlavor.parseModels({ configOptions: placeholder } as never, 1)).toBeNull();
+    // 真列表只有 1 项也照常解析（带 _meta.kiro 或 description）
+    expect(parseKiroCliModels([{ id: 'model', currentValue: 'auto', options: [{ value: 'auto', name: 'Auto', _meta: { kiro: { rateMultiplier: 1 } } }] }])).toEqual({
+      models: [{ id: 'auto', name: 'Auto', rate: 1 }],
+      currentValue: 'auto',
+    });
+    expect(parseKiroCliModels([{ id: 'model', options: [{ value: 'm', name: 'M', description: 'desc' }] }])?.models).toEqual([{ id: 'm', name: 'M', rate: null }]);
+    // 真实形状：8 项都带 description 和 rateMultiplier
+    const real = [{
+      type: 'select',
+      id: 'model',
+      currentValue: 'auto',
+      options: ['auto', 'claude-sonnet-4.5', 'claude-haiku-4.5'].map((v, i) => ({ value: v, name: v, description: `d${i}`, _meta: { kiro: { rateMultiplier: i + 1 } } })),
+    }];
+    expect(parseKiroCliModels(real)?.models.map((m) => m.id)).toEqual(['auto', 'claude-sonnet-4.5', 'claude-haiku-4.5']);
+  });
+
+  it('新会话拿到占位列表：模型列表未知，要的模型照传；当前模型仍读 currentValue', async () => {
+    const a = fakeSession('p1');
+    const seen: unknown[] = [];
+    await kirocliAcpFlavor.configureSession!({
+      session: a.session,
+      runOptions: { defaults: { model: 'claude-sonnet-4.5' }, onModel: (m: unknown) => seen.push(m) },
+      isNewSession: true,
+      sessionResponse: { configOptions: placeholder },
+      getCachedModels: () => undefined,
+      ensureModels: async () => undefined,
+    } as never);
+    expect(a.calls.map((c) => [c[1].configId, c[1].value])).toEqual([
+      ['model', 'claude-sonnet-4.5'],
+      ['contentCollection', 'disabled'],
+    ]);
+    expect(seen).toEqual([{ model: 'claude-sonnet-4.5', effort: null }]);
+
+    const b = fakeSession('p2');
+    await kirocliAcpFlavor.configureSession!({
+      session: b.session,
+      runOptions: {},
+      isNewSession: true,
+      sessionResponse: { configOptions: placeholder },
+      getCachedModels: () => undefined,
+      ensureModels: async () => undefined,
+    } as never);
+    expect(b.calls.map((c) => c[1].configId)).toEqual(['contentCollection']);
+    expect(b.session.model).toBe('glm-5');
+  });
+
   it('_kiro/auth/getAccessToken 由 auth 应答；其它方法不认', async () => {
     const reply = { accessToken: 't', expiresAt: '2099-01-01T00:00:00.000Z', authMethod: 'social' as const, provider: 'Google' };
     setKiroCliAuth({ accessToken: async (id) => (id === 'a1' ? reply : Promise.reject(new Error('x'))), apiKey: () => null });
@@ -333,6 +385,7 @@ describe('令牌来源（共用 kiro.rs 凭据）', () => {
   function source(responses: Array<{ ok: boolean; status: number; json: unknown }>, kiro: Record<string, unknown> = { method: 'builderId', credentialId: 3, keyId: 1 }) {
     const dir = kiroAccountDir('k1', kiro);
     const calls: string[] = [];
+    const logs: string[] = [];
     const src = new KiroTokenSource({
       request: async (method, pathname) => {
         calls.push(`${method} ${pathname}`);
@@ -343,8 +396,9 @@ describe('令牌来源（共用 kiro.rs 凭据）', () => {
       dataDir: () => tmp,
       accountDir: (id) => (id === 'k1' ? dir : null),
       now: () => NOW,
+      log: (m) => logs.push(m),
     });
-    return { src, calls };
+    return { src, calls, logs };
   }
   const exp = (ms: number) => ({ ok: true, status: 200, json: { accounts: [{ id: 3, credentials: { accessToken: `tok${ms}`, expiresAt: new Date(NOW + ms).toISOString(), authMethod: 'idc' } }] } });
 
@@ -392,6 +446,61 @@ describe('令牌来源（共用 kiro.rs 凭据）', () => {
     // 刷新失败的真实返回：{ error: { type, message } }，HTTP 500
     const bad = source([real(60_000, { idp: 'Google', credentials: { authMethod: 'social' } }), { ok: false, status: 500, json: { error: { type: 'internal_error', message: '内部错误: refreshToken 已被截断（长度: 17 字符）。' } } }]);
     await expect(bad.src.accessToken('k1')).rejects.toThrow('Kiro 账号凭据不可用：内部错误: refreshToken 已被截断');
+  });
+
+  // kiro.rs 1.8.3 实测 export 形状（BuilderId / IdC）：accounts[].credentials 里没有 profileArn
+  const builderIdExport = (ms: number) => ({
+    ok: true,
+    status: 200,
+    json: {
+      version: '1.8.3',
+      accounts: [{
+        idp: 'BuilderId',
+        credentials: { accessToken: 'ATOK', csrfToken: '', refreshToken: 'R', clientId: 'c', clientSecret: 's', region: 'us-east-1', expiresAt: NOW + ms, authMethod: 'IdC' },
+        subscription: { title: 'KIRO FREE', type: 'Free' },
+      }],
+    },
+  });
+  const ARN = 'arn:aws:codewhisperer:us-east-1:000000000000:profile/TEST';
+
+  it('export 不带 profileArn：从 kiro.rs 的 credentials.json 按凭据 id 补上', async () => {
+    fs.writeFileSync(path.join(tmp, 'credentials.json'), JSON.stringify([
+      { id: 2, profileArn: 'arn:aws:codewhisperer:us-east-1:0:profile/OTHER' },
+      { id: 3, profileArn: ARN, refreshToken: 'R' },
+    ]));
+    const { src, logs } = source([builderIdExport(3_600_000)]);
+    expect(await src.accessToken('k1')).toEqual({
+      accessToken: 'ATOK',
+      expiresAt: new Date(NOW + 3_600_000).toISOString(),
+      profileArn: ARN,
+      authMethod: 'IdC',
+      provider: 'BuilderId',
+    });
+    expect(logs).toEqual([]);
+  });
+
+  it('export 自带 profileArn 时优先用导出的', async () => {
+    fs.writeFileSync(path.join(tmp, 'credentials.json'), JSON.stringify([{ id: 3, profileArn: ARN }]));
+    const withArn = builderIdExport(3_600_000);
+    (withArn.json.accounts[0]!.credentials as Record<string, unknown>).profileArn = 'arn:exported';
+    expect((await source([withArn]).src.accessToken('k1')).profileArn).toBe('arn:exported');
+  });
+
+  it('两处都没有 profileArn：不硬编码默认值，打一条不含敏感值的提示', async () => {
+    fs.writeFileSync(path.join(tmp, 'credentials.json'), JSON.stringify([{ id: 3, refreshToken: 'R' }]));
+    const a = source([builderIdExport(3_600_000)]);
+    const tok = await a.src.accessToken('k1');
+    expect(tok).not.toHaveProperty('profileArn');
+    expect(tok).toMatchObject({ accessToken: 'ATOK', authMethod: 'IdC', provider: 'BuilderId' });
+    expect(a.logs).toHaveLength(1);
+    expect(a.logs[0]).toContain('profileArn');
+    expect(a.logs[0]).not.toMatch(/ATOK|R"|clientSecret/);
+
+    // credentials.json 根本不存在也一样
+    fs.rmSync(path.join(tmp, 'credentials.json'));
+    const b = source([builderIdExport(3_600_000)]);
+    expect(await b.src.accessToken('k1')).not.toHaveProperty('profileArn');
+    expect(b.logs).toHaveLength(1);
   });
 
   it('不是 Kiro 账号 / 旧版账号 / API Key 账号不给令牌', async () => {

@@ -4,7 +4,7 @@
 // 全局设置（GET / POST /api/subagents），改动对运行中的会话立即生效。
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import {
-  DELEGATE_EFFORTS, EFFORTS, SUBAGENT_MODES, clampEffort, effortsFor, menuModelLabel, menuModels,
+  DELEGATE_EFFORTS, EFFORTS, SUBAGENT_MODES, claudeModelDisplayName, clampEffort, effortsFor, menuModelLabel, menuModels,
   type ApiModelMap, type CliModel, type DelegateBackendId, type DelegateEffort, type DelegateModelList,
   type Effort, type ModelAlias, type SubagentAccountOption, type SubagentConfig, type SubagentMode,
   type SubagentRoute, type SubagentState, type SubagentTypeInfo, type SubagentTypeOverride,
@@ -168,6 +168,17 @@ function resolveAgentTypes(
   return out;
 }
 
+/**
+ * 单独路线暂不可用时行内提示的文案。额度用完（服务端 reason 形如「Opus 每周额度已用完，约 4h32m 后重置」）
+ * 单独说明是暂时的并带上重置时间；其它原因照旧「已用默认路线：原因」
+ */
+export function routeFallbackText(reason: string): string {
+  const r = reason.trim();
+  if (!/额度已用完/.test(r)) return `已用默认路线：${r}`;
+  const reset = /约\s*(\S+?)\s*后重置/.exec(r)?.[1];
+  return `这条路线因额度用完暂时走默认，${reset ? `约 ${reset} 后重置` : '重置时间未知'}`;
+}
+
 /** 换账号时生成新路线：换了后端或原模型不在新账号的模型列表里时，model / effort 置为 null */
 function switchRouteAccount(
   prev: SubagentRoute | null,
@@ -282,7 +293,8 @@ function buildRouteControls(o: {
     const mm = menuModels(accList, accMap);
     const levels = route.model ? effortsFor(route.model, accList) : EFFORTS.map((e) => e.id);
     const showEffort = !!levels && levels.length > 0;
-    const modelLabel = route.model ? menuModelLabel(route.model, accList, accMap) : '跟随主会话';
+    // Kiro 等账号的模型 id 是 claude-sonnet-4.5 这种写法，显示成「Sonnet 4.5」；已有显示名 / 第三方模型名原样不变
+    const modelLabel = route.model ? claudeModelDisplayName(menuModelLabel(route.model, accList, accMap)) : '跟随主会话';
     const curEffort = asClaudeEffort(route.effort);
     const effortText = curEffort ? effortLabel(curEffort) : '跟随主会话';
 
@@ -302,7 +314,7 @@ function buildRouteControls(o: {
       },
       ...mm.primary.map((m): MenuEntry => ({
         key: `cm:${m.id}`,
-        label: m.label,
+        label: claudeModelDisplayName(m.label),
         note: m.note,
         checked: route.model === m.id,
         onSelect: () => selectClaudeModel(m.id),
@@ -314,7 +326,7 @@ function buildRouteControls(o: {
         label: mm.moreLabel,
         submenu: mm.more.map((m): MenuEntry => ({
           key: `cm:${m.id}`,
-          label: m.label,
+          label: claudeModelDisplayName(m.label),
           note: m.note,
           checked: route.model === m.id,
           onSelect: () => selectClaudeModel(m.id),
@@ -322,7 +334,7 @@ function buildRouteControls(o: {
       });
     }
     if (route.model && !allKnown.has(route.model)) {
-      modelItems.push({ key: 'cm:gone', label: route.model, note: '不在当前模型列表里', checked: true, disabled: true });
+      modelItems.push({ key: 'cm:gone', label: claudeModelDisplayName(route.model), note: '不在当前模型列表里', checked: true, disabled: true });
     }
     if (onLoadClaudeModels) {
       modelItems.push(
@@ -457,7 +469,7 @@ function formatRouteSummary(
   if (route.model) {
     if (route.backend === 'claude') {
       const accData = claudeModels?.[route.accountId];
-      modelText = menuModelLabel(route.model, accData ? accData.list : fallbackModelList, accData ? accData.map : fallbackModelMap);
+      modelText = claudeModelDisplayName(menuModelLabel(route.model, accData ? accData.list : fallbackModelList, accData ? accData.map : fallbackModelMap));
     } else {
       const list = delegateModels?.[delegateCacheKey(route.backend, route.accountId)]?.list;
       modelText = list?.models.find((m) => m.value === route.model)?.displayName ?? route.model;
@@ -1092,9 +1104,9 @@ function DelegateAgentRow({
             </span>
             {desc && <span className="cz-sub__agent-desc" title={desc}>{desc}</span>}
             {routeFallback && (
-              <span className="cz-sub__agent-fb" role="status">
+              <span className="cz-sub__agent-fb" role="status" title={routeFallback}>
                 <Icon name="info" size={12} />
-                <span>已用默认路线：{routeFallback}</span>
+                <span>{routeFallbackText(routeFallback)}</span>
               </span>
             )}
             {!expanded && summary && !routeFallback && (

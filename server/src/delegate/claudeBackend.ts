@@ -4,8 +4,22 @@
 // 禁用 Agent 工具防止递归委派，并把 stream-json 事件翻译成 ACP session/update 形状。
 import { spawn as nodeSpawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { EFFORTS, PRIMARY_MODELS, type DelegateModelList, type Effort, type LedgerAccountKind, type SubagentAvailability } from '@cosyee/shared';
-import { readApiConfig } from '../accounts/api-config.js';
+import {
+  ALIAS_ORDER,
+  claudeModelDisplayName,
+  EFFORTS,
+  effortsFor,
+  hasModelMapping,
+  PRIMARY_MODELS,
+  type ApiModelMap,
+  type CliModel,
+  type DelegateModel,
+  type DelegateModelList,
+  type Effort,
+  type LedgerAccountKind,
+  type SubagentAvailability,
+} from '@cosyee/shared';
+import { type ApiConfig, readApiConfig } from '../accounts/api-config.js';
 import { DEFAULT_ID } from '../accounts/index.js';
 import { apiFlagEnv, claudeEnv, credStorageDirFor, findClaude, killTree, removePrivateSettings, spawnSpec, writePrivateSettings } from '../claude/bin.js';
 import { recordClaudeRateLimitEvent } from '../ledger/collect/claudeSnapshots.js';
@@ -236,6 +250,14 @@ export class ClaudeStreamTranslator {
 const CLAUDE_EFFORTS = new Set<string>(EFFORTS.map((e) => e.id));
 const asClaudeEffort = (e: string | null | undefined): Effort | null => (e && CLAUDE_EFFORTS.has(e) ? (e as Effort) : null);
 
+/** CLI 因 401/403 发起的第 2 次及以后的重试（stream-json 的 system/api_retry 事件） */
+export function isAuthRetry(msg: Json): boolean {
+  if (msg?.type !== 'system' || msg.subtype !== 'api_retry') return false;
+  const status = Number(msg.error_status);
+  const attempt = Number(msg.attempt);
+  return (status === 401 || status === 403) && Number.isFinite(attempt) && attempt >= 2;
+}
+
 /** 计算本次 Claude 委派新会话实际采用的模型与强度 */
 export function resolveClaudeDelegateParams(o: Pick<BackendRunOptions, 'sessionId' | 'defaults' | 'effort'>): {
   model: string | null;
@@ -290,6 +312,71 @@ export function buildClaudeDelegateArgs(
   return args;
 }
 
+/**
+ * 配了映射的 API / Kiro 账号能用的模型（委派菜单用）：先按 ALIAS_ORDER 列配过的别名
+ * （value 仍是别名，由 CLI 按 ANTHROPIC_DEFAULT_*_MODEL 换成实际模型；显示名用映射 label → 实际模型的标准名），
+ * 再列 extra（value 是实际 id，直接当 --model；跳过与别名或别名目标重复的）。
+ * 强度沿用 effortsFor：CLI 列表没拉到 / 不在列表里 = 全部 5 档，列表里没有强度 = 不支持（空数组）。
+ */
+export function mappedDelegateModels(map: ApiModelMap, list: readonly CliModel[] | null | undefined): DelegateModel[] {
+  const out: DelegateModel[] = [];
+  const seen = new Set<string>();
+  for (const a of ALIAS_ORDER) {
+    const t = map.alias?.[a];
+    if (!t?.id) continue;
+    out.push({ value: a, displayName: t.label?.trim() || claudeModelDisplayName(t.id), efforts: [...(effortsFor(a, list) ?? [])] });
+    seen.add(a).add(t.id);
+  }
+  for (const e of map.extra ?? []) {
+    if (!e.id || seen.has(e.id)) continue;
+    seen.add(e.id);
+    out.push({ value: e.id, displayName: e.label?.trim() || e.id, efforts: [...(effortsFor(e.id, list) ?? [])] });
+  }
+  return out;
+}
+
+const stripContextSuffix = (m: string) => m.trim().replace(/\[[^\]]*\]$/, '');
+
+/** 模型名在映射里能不能用：配过的别名、别名的实际模型、extra 条目（忽略 [1m] 这类后缀） */
+export function mapSupportsModel(map: ApiModelMap, model: string): boolean {
+  const m = stripContextSuffix(model);
+  if (!m) return false;
+  for (const a of ALIAS_ORDER) {
+    const t = map.alias?.[a];
+    if (t?.id && (m === a || m === stripContextSuffix(t.id))) return true;
+  }
+  return !!map.extra?.some((e) => e.id && stripContextSuffix(e.id) === m);
+}
+
+/** 不传 --model 时 Kiro 账号的默认模型：sonnet → opus → fable → haiku → 第一个 extra；映射为空返回 null */
+export function mapDefaultModel(map: ApiModelMap): string | null {
+  for (const a of ['sonnet', 'opus', 'fable', 'haiku'] as const) if (map.alias?.[a]?.id) return a;
+  return map.extra?.find((e) => e.id)?.id ?? null;
+}
+
+/**
+ * Kiro 账号新会话的模型预检：映射来自 kiro.rs /v1/models，是该账号能用的全部模型。
+ * - 路线明确选的模型（defaults.model）不在映射里 → 返回 error（spawn 前就失败，交给委派的换默认重跑）
+ * - 跟随主会话的模型（parentModel）不在映射里 → 换成账号默认模型（这不是用户给这个账号选的）
+ * - 没有模型且映射没配兜底 → 用账号默认模型（CLI 自己的默认是 Opus 全名，Kiro 账号多半没有）
+ * 返回 model = 要传给 --model 的值（null = 不改）。普通 API 账号没配的别名是直通，不在这里校验。
+ */
+export function kiroModelCheck(
+  map: ApiModelMap | undefined,
+  defaults: BackendRunOptions['defaults'],
+): { model: string | null; error?: string; available: string[] } {
+  if (!map || !hasModelMapping(map)) return { model: null, available: [] };
+  const available = mappedDelegateModels(map, null).map((m) => m.value);
+  const fallback = map.fallback ? null : mapDefaultModel(map);
+  const explicit = defaults?.model?.trim();
+  if (explicit) {
+    return mapSupportsModel(map, explicit) ? { model: null, available } : { model: null, error: explicit, available };
+  }
+  const parent = defaults?.parentModel?.trim();
+  if (parent && mapSupportsModel(map, parent)) return { model: null, available };
+  return { model: fallback, available };
+}
+
 export interface SubagentAccountContext {
   id: string;
   /** 传给 CLAUDE_CONFIG_DIR 的目录（子代理配置空间；未启用子代理空间时可为 null） */
@@ -312,6 +399,12 @@ export interface ClaudeBackendOptions {
   prepareAccount?: (accountId: string) => SubagentAccountContext | null;
   /** 子代理进程退出后回写凭据（子→主，较新者胜） */
   finishAccount?: (accountId: string) => void;
+  /** 账号的 API / Kiro 配置（模型映射来源）；不传 = 只认 prepareAccount 返回的 mainDir（列模型时视为订阅账号） */
+  apiConfigFor?: (accountId: string) => ApiConfig | null;
+  /** 账号的 CLI 模型表（/api/models 那份；决定强度档位）；refresh=true 时 Kiro 账号会先重新拉映射。拿不到返回 null */
+  cliModelList?: (accountId: string, refresh: boolean) => Promise<readonly CliModel[] | null>;
+  /** 账号显示名（报错文案用） */
+  accountLabel?: (accountId: string) => string | null;
   /** 兼容旧调用：续接时按 accountId 找回账号目录；不传则只认主会话账号与默认账号 */
   resolveAccount?: (accountId: string) => { id: string; dir: string | null } | null;
   /** 测试用：替换 spawn / kill */
@@ -334,6 +427,9 @@ export class ClaudeBackend implements DelegateBackend {
   private readonly prepareAccountFn?: ClaudeBackendOptions['prepareAccount'];
   private readonly finishAccountFn?: ClaudeBackendOptions['finishAccount'];
   private readonly resolveAccountFn?: ClaudeBackendOptions['resolveAccount'];
+  private readonly apiConfigForFn?: ClaudeBackendOptions['apiConfigFor'];
+  private readonly cliModelListFn?: ClaudeBackendOptions['cliModelList'];
+  private readonly accountLabelFn?: ClaudeBackendOptions['accountLabel'];
   private readonly spawnFn: typeof nodeSpawn;
   private readonly killFn: (pid: number) => void;
   private readonly exitGraceMs: number;
@@ -349,6 +445,9 @@ export class ClaudeBackend implements DelegateBackend {
     this.prepareAccountFn = opts.prepareAccount;
     this.finishAccountFn = opts.finishAccount;
     this.resolveAccountFn = opts.resolveAccount;
+    this.apiConfigForFn = opts.apiConfigFor;
+    this.cliModelListFn = opts.cliModelList;
+    this.accountLabelFn = opts.accountLabel;
     this.spawnFn = opts.spawn ?? nodeSpawn;
     this.killFn = opts.kill ?? killTree;
     this.exitGraceMs = opts.exitGraceMs ?? DEFAULT_EXIT_GRACE_MS;
@@ -425,7 +524,31 @@ export class ClaudeBackend implements DelegateBackend {
     return total;
   }
 
-  async models(): Promise<DelegateModelList> {
+  /**
+   * 委派可选的模型。配了模型映射的 API / Kiro 账号只列映射里的模型（别名显示实际模型名，没配的别名不列，
+   * extra 用实际 id）；没配映射的账号（订阅、直通 API）仍是标准的四个别名。
+   */
+  async models(o: { cwd?: string; refresh?: boolean; accountId?: string } = {}): Promise<DelegateModelList> {
+    const accountId = o.accountId ?? this.subagentAccountIdFn?.() ?? DEFAULT_ID;
+    if (this.apiConfigForFn) {
+      // 先取 CLI 模型表：Kiro 账号刷新时会重新拉映射并写回配置，之后再读映射
+      let list: readonly CliModel[] | null = null;
+      try {
+        list = (await this.cliModelListFn?.(accountId, !!o.refresh)) ?? null;
+      } catch { /* 拿不到列表时强度按全部档位 */ }
+      let cfg: ApiConfig | null = null;
+      try {
+        cfg = this.apiConfigForFn(accountId);
+      } catch { /* 读不到配置按订阅账号处理 */ }
+      if (cfg?.models && hasModelMapping(cfg.models)) {
+        const def = cfg.kiro && !cfg.models.fallback ? mapDefaultModel(cfg.models) : null;
+        return {
+          models: mappedDelegateModels(cfg.models, list),
+          current: def ? { model: def, effort: null } : null,
+          at: Date.now(),
+        };
+      }
+    }
     const allEfforts = EFFORTS.map((e) => e.id);
     return {
       models: PRIMARY_MODELS.map((m) => ({ value: m.id, displayName: m.label, efforts: [...allEfforts] })),
@@ -442,6 +565,26 @@ export class ClaudeBackend implements DelegateBackend {
     const account = this.pickAccount(o);
     const apiCfg = readApiConfig(account.mainDir);
     const accountKind: LedgerAccountKind = apiCfg?.kiro ? 'kiro' : apiCfg ? 'api' : 'subscription';
+    const accountName = () => {
+      try {
+        return this.accountLabelFn?.(account.id) || account.id;
+      } catch {
+        return account.id;
+      }
+    };
+    // Kiro 账号：映射就是该账号能用的全部模型，没有的模型请求 kiro.rs 只会回 401（CLI 还会重试 10 次近 3 分钟），
+    // 所以启动前先校验，不支持就立即失败（委派会换默认重跑）；没指定模型时传账号默认模型，不让 CLI 落到 Opus 全名
+    if (apiCfg?.kiro && !o.sessionId) {
+      const check = kiroModelCheck(apiCfg.models, o.defaults);
+      if (check.error) {
+        try {
+          this.finishAccountFn?.(account.id);
+        } catch { /* ignore */ }
+        const avail = check.available.length ? `（可用：${check.available.join('、')}）` : '';
+        throw new BackendError(`Kiro 账号 ${accountName()} 没有 ${check.error} 模型${avail}`, undefined, account.id, { replyIsError: true });
+      }
+      if (check.model) o = { ...o, defaults: { ...(o.defaults ?? { model: null, effort: null }), model: check.model } };
+    }
     // 子代理空间与主代理共用凭据存储（同一份令牌、同一把刷新锁），不再各持一份 refresh token 互相踢掉
     const sharedCred = account.dir !== account.mainDir ? credStorageDirFor(account.mainDir) : undefined;
     const env = claudeEnv(account.dir, account.mainDir, sharedCred);
@@ -611,6 +754,25 @@ export class ClaudeBackend implements DelegateBackend {
         if (!msg) return;
         if (msg.type === 'rate_limit_event') {
           recordClaudeRateLimitEvent(msg, account.id, accountKind, Date.now());
+        }
+        if (apiCfg && isAuthRetry(msg)) {
+          // API / Kiro 账号是静态 Key：401/403 重试不会变好，CLI 却对 401 一律退避重试 10 次（约 170 秒）。
+          // 容忍一次偶发，第二次仍被拒就杀进程直接失败。订阅账号不走这里（CLI 的 401 重试会刷新 OAuth 令牌）
+          if (proc?.pid) {
+            try {
+              this.killFn(proc.pid);
+            } catch { /* ignore */ }
+          }
+          finishAccountOnce();
+          const seen = translator.seenText.trim();
+          const sid = translator.sessionId ?? o.sessionId;
+          const status = Number(msg.error_status);
+          const model = translator.model ?? resolveClaudeDelegateParams(o).model;
+          const why = apiCfg.kiro
+            ? `Kiro 账号 ${accountName()} 的请求被 kiro.rs 拒绝（${status}）：登录已失效、额度已用完，或该账号用不了${model ? `模型 ${model}` : '所选模型'}`
+            : `API 账号 ${accountName()} 认证失败（${status}）：API Key 无效 / 已过期，或该 Key 用不了${model ? `模型 ${model}` : '所选模型'}`;
+          done(() => reject(new BackendError(why, sid || undefined, account.id, { replyIsError: translator.toolCalls === 0 && !seen })));
+          return;
         }
         const step = translator.push(msg);
         if (step.sessionId && step.sessionId !== reportedSession) {

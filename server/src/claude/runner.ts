@@ -500,10 +500,19 @@ export class Runner {
             defaults: def ? routeDefaults(def, '', parent) : null,
             route: (agentName) => {
               const r = resolveRoute(cfg, agentName, this.routeDeps);
-              return r ? { backend: r.backend, accountId: r.route.accountId, defaults: routeDefaults(r, agentName, parent) } : null;
+              if (!r) return null;
+              return {
+                backend: r.backend,
+                accountId: r.route.accountId,
+                defaults: routeDefaults(r, agentName, parent),
+                // 类型自己的路线不可用（未登录 / 额度用完等）、一开始就走了默认：原因与原路线给过程记录与回退说明
+                ...(r.fallbackReason && r.fallbackFrom
+                  ? { skipped: { reason: r.fallbackReason, from: { backend: r.fallbackFrom.backend, accountId: r.fallbackFrom.accountId, model: r.fallbackFrom.model ?? null } } }
+                  : {}),
+              };
             },
-            fallbackRoute: (agentName) => {
-              const r = fallbackRoute(cfg, agentName, this.routeDeps);
+            fallbackRoute: (agentName, opts) => {
+              const r = fallbackRoute(cfg, agentName, this.routeDeps, opts);
               return r
                 ? { backend: r.backend, accountId: r.route.accountId, defaults: routeDefaults(r, agentName, parent), accountDefault: r.accountDefault }
                 : null;

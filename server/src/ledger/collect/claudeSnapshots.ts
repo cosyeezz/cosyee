@@ -4,6 +4,7 @@
 import type { LedgerAccountKind, LedgerWindowKind, UsageInfo } from '@cosyee/shared';
 import { FIVE_HOURS_MS, WEEK_MS, ledger } from '../sink.js';
 import { clampPercent, isObj, str, toEpochMs, utilizationToPercent } from './common.js';
+import { delegateQuota } from '../../delegate/quota.js';
 
 interface WindowSpec {
   kind: LedgerWindowKind;
@@ -42,6 +43,10 @@ export function recordClaudeRateLimitEvent(
 ): void {
   try {
     if (accountKind !== 'subscription') return;
+    // 额度被拒（status = rejected）记进委派的额度记忆：重置前类型自己走这个账号的路线直接改走默认
+    try {
+      delegateQuota.noteClaudeRateLimitEvent(ev, account, accountKind);
+    } catch { /* ignore */ }
     if (!isObj(ev) || ev.type !== 'rate_limit_event') return;
     const info = ev.rate_limit_info;
     if (!isObj(info)) return;

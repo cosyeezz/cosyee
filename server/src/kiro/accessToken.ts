@@ -4,6 +4,8 @@
 //   { accessToken, expiresAt(ISO), profileArn, authMethod: social | IdC, provider }；KAS 要求 expiresAt 晚于 now + 180s。
 // - 令牌从 kiro.rs Admin API 取：GET /credentials/export?ids=<凭据 id>（含 accessToken / refreshToken / expiresAt）；
 //   剩余不到 5 分钟就先 POST /credentials/<id>/refresh 再导出。同一账号并发请求合并成一次（single-flight）。
+// - export 的结果里没有 profileArn（实测 kiro.rs 导出格式不带），而 kiro-cli 缺它会 ListAvailableModels 400、
+//   对话报 "profileArn is required"：导出里没有就从 kiro.rs 的 credentials.json 按凭据 id 读 profileArn 补上。
 // - API Key（ksk_）账号不走令牌：spawnEnv 同步调 apiKey()，从 kiro.rs 的 credentials.json 里按凭据 id 读 kiroApiKey。
 // - 令牌只在内存里短暂缓存，不写日志、不落盘；报错文案经 sanitizeKiroError 脱敏。
 import fs from 'node:fs';
@@ -29,6 +31,8 @@ export interface KiroTokenSourceDeps {
   /** Kiro 账号 id → Cosyee 账号目录（不是 Kiro 账号返回 null） */
   accountDir(accountId: string): string | null;
   now?: () => number;
+  /** 日志（默认 console.warn）；消息不含令牌等敏感值 */
+  log?: (msg: string) => void;
 }
 
 /** 剩余有效期少于这个就先刷新（KAS 自己要求 > 180s） */
@@ -104,16 +108,26 @@ export function toAccessToken(item: Obj, method: KiroLoginMethod | null): { toke
   };
 }
 
-/** credentials.json 里按凭据 id 取 kiroApiKey（同步；读不到返回 null） */
-export function readKiroApiKey(credsFile: string, credentialId: number): string | null {
+/** credentials.json（数组）里按凭据 id 取某个字符串字段（同步；读不到返回 null） */
+function readCredField(credsFile: string, credentialId: number, field: string): string | null {
   try {
     const list = JSON.parse(fs.readFileSync(credsFile, 'utf8')) as unknown;
     if (!Array.isArray(list)) return null;
     const hit = list.find((c) => isObj(c) && c.id === credentialId);
-    return isObj(hit) ? str(hit.kiroApiKey) : null;
+    return isObj(hit) ? str(hit[field]) : null;
   } catch {
     return null;
   }
+}
+
+/** credentials.json 里按凭据 id 取 kiroApiKey（同步；读不到返回 null） */
+export function readKiroApiKey(credsFile: string, credentialId: number): string | null {
+  return readCredField(credsFile, credentialId, 'kiroApiKey');
+}
+
+/** credentials.json 里按凭据 id 取 profileArn（同步；读不到返回 null） */
+export function readKiroProfileArn(credsFile: string, credentialId: number): string | null {
+  return readCredField(credsFile, credentialId, 'profileArn');
 }
 
 export class KiroTokenSource {
@@ -170,7 +184,18 @@ export class KiroTokenSource {
     const r = await this.deps.request('GET', `/credentials/export?ids=${credentialId}`);
     if (!r.ok) throw new Error(adminErrorMessage(r, `读取 Kiro 凭据失败（HTTP ${r.status}）`));
     const item = pickExportedCredential(r.json, credentialId);
-    return item ? toAccessToken(item, method) : null;
+    const got = item ? toAccessToken(item, method) : null;
+    if (got && !got.token.profileArn) {
+      // export 不带 profileArn（实测 BuilderId / IdC 导出没有），从 credentials.json 按凭据 id 补
+      const arn = readKiroProfileArn(kiroCredsPath(this.deps.dataDir()), credentialId);
+      if (arn) got.token = { ...got.token, profileArn: arn };
+      else this.log(`凭据 #${credentialId} 没有 profileArn（导出结果和 credentials.json 里都没有），Kiro CLI 可能拉不到模型列表`);
+    }
+    return got;
+  }
+
+  private log(msg: string): void {
+    (this.deps.log ?? ((m: string) => console.warn(`[kiro] ${m}`)))(msg);
   }
 
   private async fetch(accountId: string): Promise<KiroAccessToken> {

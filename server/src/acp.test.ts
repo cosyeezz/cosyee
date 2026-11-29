@@ -1265,6 +1265,12 @@ describe('agy 额度用完：回答只有额度提示时按出错结束', () => 
     expect(agyQuotaError('', { id: 'a1', dir: '/x' })).toBeNull();
   });
 
+  it('agyQuotaError 识别第三方模型（Claude 等）额度用完的提示', () => {
+    const THIRD = '\n⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 4h32m15s.\n';
+    expect(agyQuotaError(THIRD, { id: 'a1', dir: '/x' })).toBe('Antigravity 账号「a1」的 Claude 等第三方模型额度已用完，约 4h32m15s 后重置：请改用 Gemini 模型、换一个账号或稍后再试');
+    expect(agyQuotaError('说明：Third-party quota reached 出现在日志里', { id: 'a1', dir: '/x' })).toBeNull();
+  });
+
   it('agyQuotaError 识别账号被停用（违反服务条款）的提示', () => {
     const DISABLED = '\n⚠ This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.\n';
     expect(agyQuotaError(DISABLED, { id: 'a1', dir: '/x' })).toBe('Antigravity 账号「a1」已被 Google 停用（违反服务条款）：请换一个账号，或按提示提交申诉');
