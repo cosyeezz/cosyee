@@ -1,4 +1,5 @@
-.cz-usage { position: relative; }
+/* 不设定位：面板相对输入框底栏（.cz-composer__foot）定位，宽度以输入框为上限，中间栏窄时不会伸出左边 */
+.cz-usage { position: static; }
 .cz-usage__btn,
 .cz-usage__row { --meter: var(--accent); }
 .cz-usage__btn.is-warning,
@@ -25,10 +26,11 @@
 
 .cz-usage__panel {
   position: absolute;
-  right: 0;
+  right: var(--sp-2);
   bottom: calc(100% + var(--sp-2));
   z-index: 900;
-  width: min(520px, calc(100vw - 32px));
+  width: min(520px, calc(100% - 2 * var(--sp-2)));
+  box-sizing: border-box;
   /* 矮屏（手机、键盘弹起）放不下时内部滚动，不钻出屏幕 */
   max-height: calc(var(--center-h, 100dvh) - var(--composer-h, 120px) - var(--sp-4));
   overflow-y: auto;
@@ -49,7 +51,8 @@
 }
 .cz-usage__row {
   display: grid;
-  grid-template-columns: 150px 1fr 76px;
+  /* 窄输入框里标题列先让出宽度，进度条至少留 40px */
+  grid-template-columns: minmax(96px, 150px) minmax(40px, 1fr) auto;
   align-items: center;
   gap: var(--sp-3);
 }

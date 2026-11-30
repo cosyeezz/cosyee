@@ -81,7 +81,7 @@
   pointer-events: none;
 }
 
-.cz-composer__foot { display: flex; align-items: center; justify-content: flex-end; gap: var(--sp-2); padding: var(--sp-1) var(--sp-2) 0; }
+.cz-composer__foot { position: relative; display: flex; align-items: center; justify-content: flex-end; gap: var(--sp-2); padding: var(--sp-1) var(--sp-2) 0; }
 /* 左下角的槽位：把模型菜单和额度推到右边 */
 .cz-composer__foot-left { margin-right: auto; min-width: 0; display: flex; align-items: center; }
 
