@@ -39,6 +39,9 @@ fn main() {
         "component_check",
         "component_update",
         "component_auto",
+        "component_part_install",
+        "component_part_enable",
+        "component_part_login",
         "component_service",
         "component_log",
         // 屏幕扫码：qr_scan_screen 给服务端页面（经 titlebar.js 桥接），qr_overlay_* 只给扫码覆盖层窗口

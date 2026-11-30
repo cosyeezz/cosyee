@@ -31,6 +31,13 @@ function writeFile(p: string, content: string): void {
 const md = (body: string) => `---\nname: x\ndescription: d\n---\n\n${body}\n`;
 
 describe('resolveDelegateSkills', () => {
+  it('管理包子 skill 按 <包>:<子skill> 从 packs/ 读；未下载或包名不认识算 unknown', () => {
+    writeFile(path.join(pluginDir, 'packs', 'offices', 'xlsx', 'SKILL.md'), md('xlsx body'));
+    const r = resolveDelegateSkills(['offices:xlsx', '/offices:xlsx', 'offices:docx', 'other:xlsx', 'offices:../x'], { configDir, cwd, pluginDir });
+    expect(r.skills.map((s) => [s.name, s.body.trim(), s.dir])).toEqual([['offices:xlsx', 'xlsx body', path.join(pluginDir, 'packs', 'offices', 'xlsx')]]);
+    expect(r.unknown).toEqual(['offices:docx', 'other:xlsx', 'offices:../x']);
+  });
+
   it('内置、用户、项目、插件 skill 都能解析；正文去掉 frontmatter，dir 为绝对目录；重复与开头的 / 忽略', () => {
     writeFile(path.join(pluginDir, 'skills', 'video', 'SKILL.md'), md('builtin body'));
     writeFile(path.join(configDir, 'skills', 'mine', 'SKILL.md'), md('user body'));

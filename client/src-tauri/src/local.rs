@@ -742,6 +742,14 @@ pub enum ServiceAction {
     Restart,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PartLoginAction {
+    Status,
+    Start,
+    Cancel,
+}
+
 fn decode_chunked(input: &str) -> Result<String, String> {
     let mut rest = input;
     let mut out = String::new();
@@ -986,6 +994,23 @@ fn component_id(id: &str) -> Result<String, LocalApiError> {
     }
 }
 
+/// 管理包部件 id 校验：字母或数字开头，只含 `[A-Za-z0-9_-]`，最长 64。
+fn component_part_id(part: &str) -> Result<String, LocalApiError> {
+    let b = part.as_bytes();
+    let ok = !b.is_empty()
+        && b.len() <= 64
+        && b[0].is_ascii_alphanumeric()
+        && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'-');
+    if ok {
+        Ok(part.to_owned())
+    } else {
+        Err(LocalApiError::Other {
+            status: None,
+            error: format!("未知部件：{part}"),
+        })
+    }
+}
+
 /// 组件列表。服务端没运行时改用命令行入口读（带 offline: true），kiro.rs 没有 service 字段。
 #[tauri::command]
 pub async fn components_status() -> Result<serde_json::Value, LocalApiError> {
@@ -1036,6 +1061,41 @@ pub async fn component_auto(id: String, enabled: bool) -> Result<serde_json::Val
     let id = component_id(&id)?;
     let flag = u8::from(enabled);
     local_api_request("POST", format!("/api/components/{id}/auto?enabled={flag}"), Duration::from_secs(5)).await
+}
+
+/// 安装或更新管理包的单个部件；服务端离线时直接返回错误。
+#[tauri::command]
+pub async fn component_part_install(id: String, part: String) -> Result<serde_json::Value, LocalApiError> {
+    let id = component_id(&id)?;
+    let part = component_part_id(&part)?;
+    local_api_request("POST", format!("/api/components/{id}/parts/{part}/install"), Duration::from_secs(15)).await
+}
+
+/// 开关管理包里的工具部件（kind = 'tool'），返回更新后的 ComponentStatus。
+#[tauri::command]
+pub async fn component_part_enable(id: String, part: String, enabled: bool) -> Result<serde_json::Value, LocalApiError> {
+    let id = component_id(&id)?;
+    let part = component_part_id(&part)?;
+    let flag = u8::from(enabled);
+    local_api_request("POST", format!("/api/components/{id}/parts/{part}/enable?enabled={flag}"), Duration::from_secs(5)).await
+}
+
+/// 管理包部件的登录流程：查询状态 / 开始登录 / 取消。
+#[tauri::command]
+pub async fn component_part_login(id: String, part: String, action: PartLoginAction) -> Result<serde_json::Value, LocalApiError> {
+    let id = component_id(&id)?;
+    let part = component_part_id(&part)?;
+    match action {
+        PartLoginAction::Status => {
+            local_api_request("GET", format!("/api/components/{id}/parts/{part}/login"), Duration::from_secs(5)).await
+        }
+        PartLoginAction::Start => {
+            local_api_request("POST", format!("/api/components/{id}/parts/{part}/login"), Duration::from_secs(15)).await
+        }
+        PartLoginAction::Cancel => {
+            local_api_request("POST", format!("/api/components/{id}/parts/{part}/login?cancel=1"), Duration::from_secs(5)).await
+        }
+    }
 }
 
 /// 带服务的组件（目前只有 kiro.rs）启动 / 停止 / 重启；有会话在执行且没带 force 时服务端返回 409。

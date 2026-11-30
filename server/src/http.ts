@@ -40,6 +40,8 @@ import { VideoFailure, type FrameMode, type InspectOptions, type VideoApi, type 
 import type { PlatformGate } from './video/gate.js';
 import type { StateStore, Workspaces } from './workspaces.js';
 import { type ComponentUpdater, componentRoutes } from './components/updater.js';
+import { packAgentRoutes } from './pack/api.js';
+import type { PackManager } from './pack/manager.js';
 import type { BrowserManager } from './browser/manager.js';
 import { elementTarget, elementText, toElement } from './browser/elements.js';
 import { SOCIAL_SITES, isSocialPlatform, loggedInFrom } from './browser/sites.js';
@@ -95,7 +97,7 @@ export interface HttpDeps {
   spawner?: Spawner;
   /** 桌面版访问令牌（见 security.ts）；不设置则不校验 */
   authToken?: string;
-  /** Agent 专用访问令牌（仅允许访问 /api/2fa/agent/*、/api/video/agent/* 与 /api/browser/agent/*，通过 x-cosyee-agent-token 请求头传递） */
+  /** Agent 专用访问令牌（仅允许访问 AGENT_ROUTE_PREFIXES 里的路由，含 /api/offices/agent/* 与 /api/toolkit/agent/*，通过 x-cosyee-agent-token 请求头传递） */
   agentToken?: string;
   /** 监听地址（决定 Host / Origin 白名单），默认 127.0.0.1 */
   host?: string;
@@ -111,6 +113,8 @@ export interface HttpDeps {
   twoFa?: TwoFaService;
   /** 视频理解服务（见 video/）；不传则 /api/video/* 返回 503 */
   video?: VideoApi;
+  /** 管理包（见 pack/），键是包 id；不传则 /api/offices/agent/*、/api/toolkit/agent/* 返回 503 */
+  packs?: Map<string, PackManager>;
   /** 社交平台风控冷却闸门（与视频模块共用）；不传则 sites 冷却为空，/api/browser/agent/sites/block 返回 503 */
   siteGate?: Pick<PlatformGate, 'status' | 'markBlocked'>;
   /** Tailscale HTTPS 入口（https://<机器名>.<tailnet>.ts.net），没有时 null */
@@ -1009,6 +1013,8 @@ export function createHandler(deps: HttpDeps) {
     throw new HttpError(404, '未找到');
   }
 
+  const packRoutes = packAgentRoutes(deps.packs ?? new Map());
+
   async function route(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
     const method = req.method ?? 'GET';
     const p = url.pathname;
@@ -1038,6 +1044,11 @@ export function createHandler(deps: HttpDeps) {
 
     if (p.startsWith('/api/video/')) {
       return videoRoutes(req, res, method, p, q);
+    }
+
+    if (PACK_AGENT_PREFIXES.some((prefix) => p.startsWith(prefix))) {
+      const r = await packRoutes({ method, pathname: p, query: q, body: () => readJson(req) });
+      if (r) return sendJson(res, r.status, r.body);
     }
 
     // 客户端「停止本地服务」：只认本机回环来的请求（Tailscale 模式下 tailnet 设备不能关掉服务）
@@ -1833,7 +1844,7 @@ export function createHandler(deps: HttpDeps) {
         return;
       }
       // 令牌放最前面：没带令牌的请求不暴露任何其它信息（请求头或 cookie 任一匹配即可）。
-      // Agent 令牌（x-cosyee-agent-token）只允许访问 /api/2fa/agent/*、/api/video/agent/*、/api/browser/agent/* 与 /api/delegate/agent/*，不能用于其它路由。
+      // Agent 令牌（x-cosyee-agent-token）只允许访问 /api/2fa/agent/*、/api/video/agent/*、/api/browser/agent/*、/api/delegate/agent/*、/api/offices/agent/* 与 /api/toolkit/agent/*，不能用于其它路由。
       const isAgentRoute = AGENT_ROUTE_PREFIXES.some((prefix) => url.pathname.startsWith(prefix));
       const agentHeader = req.headers['x-cosyee-agent-token'];
       if (isAgentRoute) {
@@ -1870,7 +1881,8 @@ function isSafe(id: string): boolean {
   return /^[A-Za-z0-9_-]{1,80}$/.test(id);
 }
 
-const AGENT_ROUTE_PREFIXES = ['/api/2fa/agent/', '/api/video/agent/', '/api/browser/agent/', '/api/delegate/agent/'] as const;
+const PACK_AGENT_PREFIXES = ['/api/offices/agent/', '/api/toolkit/agent/'] as const;
+const AGENT_ROUTE_PREFIXES = ['/api/2fa/agent/', '/api/video/agent/', '/api/browser/agent/', '/api/delegate/agent/', ...PACK_AGENT_PREFIXES] as const;
 
 export type ParsedRange = { start: number; end: number } | 'invalid' | null;
 

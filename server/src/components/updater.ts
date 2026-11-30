@@ -6,7 +6,7 @@ import { writeFileAtomic } from '../kiro/sanitize.js';
 import { cosyeeHome } from '../paths.js';
 import { RunningError } from '../accounts/index.js';
 import { HttpError } from '../workspaces.js';
-import { type AdapterInfo, type ComponentAdapter, errText } from './common.js';
+import { type AdapterInfo, type ComponentAdapter, type PartLoginStatus, errText } from './common.js';
 import { SERVER_UPDATE_BY_CLIENT } from './server.js';
 
 export const FIRST_TICK_MS = 5 * 60_000;
@@ -217,6 +217,7 @@ export class ComponentUpdater {
       ...(a.installable ? { installable: true } : {}),
       job,
       ...(a.service && info.installed ? { service: a.service.status() } : {}),
+      ...(info.parts ? { parts: info.parts } : {}),
     };
   }
 
@@ -316,6 +317,31 @@ export class ComponentUpdater {
     return this.status(id);
   }
 
+  /** 发起单个部件的安装 / 更新（后台执行）；组件没有部件时 404 */
+  async installPart(id: string, partId: string): Promise<ComponentStatus> {
+    await this.partsOf(id).install(partId);
+    return this.status(id);
+  }
+
+  async setPartEnabled(id: string, partId: string, enabled: boolean): Promise<ComponentStatus> {
+    await this.partsOf(id).setEnabled(partId, enabled);
+    return this.status(id);
+  }
+
+  async partLogin(id: string, partId: string, action: 'status' | 'start' | 'cancel'): Promise<PartLoginStatus> {
+    const login = this.partsOf(id).login;
+    if (!login) throw new HttpError(404, '未找到');
+    if (action === 'status') return login.status(partId);
+    if (action === 'cancel') return login.cancel(partId);
+    return login.start(partId);
+  }
+
+  private partsOf(id: string): NonNullable<ComponentAdapter['parts']> {
+    const parts = this.adapter(id).parts;
+    if (!parts) throw new HttpError(404, '未找到');
+    return parts;
+  }
+
   log(id: string, from: number): { lines: string[]; next: number } {
     return this.adapter(id).log(from);
   }
@@ -373,6 +399,26 @@ export interface ComponentRouteResponse {
 }
 
 const ROUTE_RE = /^\/api\/components\/([^/]+)\/(check|update|auto|log|start|stop|restart)$/;
+const PART_ROUTE_RE = /^\/api\/components\/([^/]+)\/parts\/([^/]+)\/(install|enable|login)$/;
+const PART_ID_RE = /^[a-z0-9][a-z0-9-]{0,40}$/;
+
+async function partRoute(
+  updater: ComponentUpdater,
+  req: ComponentRouteRequest,
+  [id, partId, op]: [string, string, string],
+): Promise<ComponentRouteResponse> {
+  if (!isComponentId(id)) throw new HttpError(404, '未找到');
+  if (!req.fromLocal) return { status: 403, body: { error: '该操作仅允许本机连接' } };
+  if (!PART_ID_RE.test(partId)) return { status: 400, body: { error: '部件 id 不合法' } };
+  if (op === 'install') return { status: 200, body: await updater.installPart(id, partId) };
+  if (op === 'login') {
+    const action = req.method === 'GET' ? 'status' : req.query.get('cancel') === '1' ? 'cancel' : 'start';
+    return { status: 200, body: await updater.partLogin(id, partId, action) };
+  }
+  const enabled = req.query.get('enabled');
+  if (enabled !== '0' && enabled !== '1') return { status: 400, body: { error: 'enabled 必须为 0 或 1' } };
+  return { status: 200, body: await updater.setPartEnabled(id, partId, enabled === '1') };
+}
 
 /** /api/components* 路由；未命中返回 null（调用方按 404 处理） */
 export async function componentRoutes(
@@ -382,6 +428,17 @@ export async function componentRoutes(
   const { method, pathname, query, fromLocal } = req;
   if (pathname === '/api/components') {
     return method === 'GET' ? { status: 200, body: await updater.list() } : null;
+  }
+  const part = PART_ROUTE_RE.exec(pathname);
+  if (part) {
+    const op = part[3]!;
+    if (op === 'login' ? method !== 'GET' && method !== 'POST' : method !== 'POST') return null;
+    try {
+      return await partRoute(updater, req, [part[1]!, part[2]!, op]);
+    } catch (e) {
+      if (e instanceof HttpError) return { status: e.status, body: { error: e.message } };
+      throw e;
+    }
   }
   const m = ROUTE_RE.exec(pathname);
   if (!m) return null;

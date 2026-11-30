@@ -1,5 +1,5 @@
 // 本机组件（Claude CLI / kiro.rs / agy / cosyee 服务端）的统一适配接口与公用工具。
-import type { ComponentId, ComponentService, ComponentStatus } from '@cosyee/shared';
+import type { ComponentId, ComponentPart, ComponentService, ComponentStatus } from '@cosyee/shared';
 import { readTextLimited, sanitizeLogLine } from '../delegate/agyCli.js';
 
 /** 适配器给调度器的原始信息（不含开关、pending 等调度层才知道的字段） */
@@ -15,6 +15,15 @@ export interface AdapterInfo {
   busy: number;
   /** 组件自己已有的任务状态（比如从旧接口 /api/agy/cli/update 发起的）；没有则 null */
   job: ComponentStatus['job'];
+  /** 管理包组件的各部件状态；其它组件不带 */
+  parts?: ComponentPart[];
+}
+
+export interface PartLoginStatus {
+  state: 'idle' | 'starting' | 'waiting' | 'done' | 'failed';
+  url?: string;
+  code?: string;
+  error?: string;
 }
 
 export interface ComponentAdapter {
@@ -42,6 +51,18 @@ export interface ComponentAdapter {
     start(): Promise<void>;
     stop(force: boolean): Promise<void>;
     restart(force: boolean): Promise<void>;
+  };
+  /** 管理包组件：单个部件的安装、开关与登录。部件不存在（或不支持）时抛 404 的 HttpError */
+  parts?: {
+    /** 只负责发起，后台跑，进度和失败原因体现在 part.job */
+    install(partId: string): Promise<void>;
+    setEnabled(partId: string, enabled: boolean): Promise<void>;
+    /** 支持登录的部件（如 context7）：查状态、开始登录、取消 */
+    login?: {
+      status(partId: string): Promise<PartLoginStatus>;
+      start(partId: string): Promise<PartLoginStatus>;
+      cancel(partId: string): Promise<PartLoginStatus>;
+    };
   };
 }
 

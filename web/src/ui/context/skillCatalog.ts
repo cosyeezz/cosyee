@@ -20,6 +20,8 @@ const OFF: SkillMode = 'off';
 
 export const SKILL_CATALOG: Record<string, SkillInfo> = {
   // —— 前端 / 开发流程（建议常开）——
+  offices: { purpose: '办公文档的读与写：PDF、Word、Excel、PPT 与扫描件 OCR（整合官方与社区文档技能，依赖按需自动安装）。', mode: ON, reason: '内置技能，碰到办公文件时自动使用；子技能不占上下文。' },
+  toolkit: { purpose: '开发效率工具集：查库 / 框架的最新文档（Context7），Bash 输出自动压缩省 token（RTK）。', mode: ON, reason: '内置技能，问库的用法时自动查最新文档。' },
   video: { purpose: '理解本地视频与主流平台视频链接（抽帧网格图、字幕与语音转写、片段放大）。', mode: ON, reason: '内置技能，发视频文件或视频链接时自动使用。' },
   impeccable: { purpose: '设计、重做、评审、打磨前端界面与设计系统（DESIGN.md）。', mode: ON, reason: '本项目经常改界面，让模型自动判断何时调用。' },
   verify: { purpose: '改完代码后实际运行程序，验证改动是否真的生效。', mode: ON, reason: '内置且几乎不占上下文，对质量有帮助。' },

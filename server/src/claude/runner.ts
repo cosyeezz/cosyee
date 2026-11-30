@@ -3,6 +3,7 @@
 import { type ChildProcess, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
 import {
   classifyBackgroundTask,
   DEFAULT_SUBAGENTS,
@@ -48,6 +49,7 @@ import { apiFlagEnv, claudeEnv, killTree, killTreeSync, removePrivateSettings, r
 import type { CompactAdvisor } from './compactAdvisor.js';
 import { ControlTracker } from './control.js';
 import { type Announced, changeNotice, gateReason, PLAN_APPROVED_NOTE, stateNote } from './notices.js';
+import { rtkRewrite } from '../toolkit/rtk.js';
 
 type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 
@@ -130,6 +132,8 @@ export interface RunnerInit {
   pluginDir?: () => string | null;
   /** 每次启动 claude 进程时额外注入的环境变量（如 COSYEE_API_URL / COSYEE_AGENT_TOKEN） */
   extraEnv?: () => Record<string, string>;
+  /** 工具包 RTK：已安装且开启时返回 rtk 可执行文件路径，否则 null；启动时决定是否注册 Bash 回调，回调时再查一次 */
+  rtkBin?: () => string | null;
   /** 用户消息写给 CLI 前的改写（附上句中引用的 skill 正文）；界面与排队列表仍用原文 */
   expandText?: (text: string) => string;
   /** 用哪个账号启动（多账号）：dir 为 null = 默认账号；不传 = 当前账号 */
@@ -180,6 +184,8 @@ const PROMPT_HOOK_ID = 'prompt-notice';
 const POST_TOOL_HOOK_ID = 'post-tool-notice';
 /** SessionStart(compact) hook 的回调 id：压缩后补回委派状态、当前工具限制、计划模式交接要求 */
 const COMPACT_HOOK_ID = 'delegate-compact';
+/** PreToolUse(Bash) hook：工具包 RTK 改写命令以压缩输出 */
+const RTK_HOOK_ID = 'rtk-rewrite';
 
 function sameStringSet(a: readonly string[], b: readonly string[]): boolean {
   const sa = new Set(a);
@@ -402,6 +408,7 @@ export class Runner {
     this.control = new ControlTracker((o) => this.writeLine(o), `cosyee-${this.sessionId.slice(0, 8)}`, this.timings.requestTimeoutMs);
     this.initArgs = { isNew: init.isNew, flagSettings: init.flagSettings, pluginDir: init.pluginDir };
     this.extraEnv = init.extraEnv;
+    this.rtkBin = init.rtkBin;
     this.expandText = init.expandText;
     this.agentDefaults = init.agentDefaults;
     this.delegateJobs = init.delegateJobs;
@@ -453,6 +460,7 @@ export class Runner {
   private readonly subagents?: () => SubagentConfig;
   private readonly expandText?: (text: string) => string;
   private readonly extraEnv?: () => Record<string, string>;
+  private readonly rtkBin?: () => string | null;
   private initArgs: { isNew: boolean; flagSettings?: () => Record<string, unknown>; pluginDir?: () => string | null };
   /** API / Kiro 账号这次启动用的私有 settings 文件（含密钥），进程退出后删掉 */
   private settingsFile: string | null = null;
@@ -717,6 +725,14 @@ export class Runner {
     // 先构造环境变量（Kiro 账号会在这里检查总开关并确保代理启动），若抛错避免泄漏 mcp / delegate hold
     const env = claudeEnv(this.accountDir);
     if (this.extraEnv) Object.assign(env, this.extraEnv());
+    // RTK 改写出的 `rtk …` 命令要在 Bash 里找得到托管的 rtk：把它所在目录放到 PATH 最前
+    try {
+      const rtk = this.rtkBin?.();
+      if (rtk) {
+        const key = Object.keys(env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH';
+        env[key] = [path.dirname(rtk), env[key]].filter(Boolean).join(path.delimiter);
+      }
+    } catch { /* 查不到就不加 */ }
     const startProfileId = this.getProfileId?.() ?? null;
     const flags = this.initArgs.flagSettings?.() ?? {};
     const configDir = this.accountDir ?? baseClaudeHome();
@@ -862,6 +878,9 @@ export class Runner {
     const init: Json = { sdkMcpServers: [MCP_SERVER] };
     const preHooks: Json[] = [{ hookCallbackIds: [GATE_HOOK_ID] }];
     if (this.agentDefaults) preHooks.push({ matcher: 'Agent|Task', hookCallbackIds: [AGENT_HOOK_ID] });
+    let rtkOn = false;
+    try { rtkOn = !!this.rtkBin?.(); } catch { /* 查不到就不注册 */ }
+    if (rtkOn) preHooks.push({ matcher: 'Bash', hookCallbackIds: [RTK_HOOK_ID] });
     const hooks: Json = {
       PreToolUse: preHooks,
       UserPromptSubmit: [{ hookCallbackIds: [PROMPT_HOOK_ID] }],
@@ -1256,6 +1275,24 @@ export class Runner {
     } catch { /* 进程已退出 */ }
   }
 
+  /**
+   * PreToolUse hook（Bash）：工具包 RTK 开着就让 rtk 改写命令（只取 updatedInput，不带权限决定）；
+   * 中途被关掉、没装、出错都返回空响应不介入。
+   */
+  private async onRtkHook(requestId: string, input: Json): Promise<void> {
+    let response: Json = {};
+    try {
+      const bin = this.rtkBin?.();
+      if (bin) {
+        const updated = await rtkRewrite(bin, input, { cwd: this.cwd });
+        if (updated) response = { hookSpecificOutput: { hookEventName: 'PreToolUse', updatedInput: updated } };
+      }
+    } catch { /* 出错就不介入 */ }
+    try {
+      this.writeLine({ type: 'control_response', response: { subtype: 'success', request_id: requestId, response } });
+    } catch { /* 进程已退出 */ }
+  }
+
   /** 汇总待附送给主线程的系统上下文：工具/子代理变更通知 + 压缩提醒 + 一次性提示（如计划批准） */
   private collectPendingContext(): string[] {
     const parts: string[] = [];
@@ -1619,6 +1656,8 @@ export class Runner {
           this.onPostToolHook(id, msg.request.input ?? {});
         } else if (typeof id === 'string' && msg.request?.subtype === 'hook_callback' && msg.request.callback_id === COMPACT_HOOK_ID) {
           this.onCompactHook(id);
+        } else if (typeof id === 'string' && msg.request?.subtype === 'hook_callback' && msg.request.callback_id === RTK_HOOK_ID) {
+          void this.onRtkHook(id, msg.request.input ?? {});
         } else if (typeof id === 'string') {
           try {
             this.writeLine({ type: 'control_response', response: { subtype: 'error', request_id: id, error: 'not supported by host' } });

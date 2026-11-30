@@ -14,7 +14,11 @@ import { KiroCli } from '../delegate/kirocliCli.js';
 import { PiCli } from '../delegate/piCli.js';
 import { GhEngine } from '../gh/engine.js';
 import { KiroEngine } from '../kiro/engine.js';
+import { officesPack } from '../offices/pack.js';
+import { createPackAdapter } from '../pack/adapter.js';
+import { PackManager } from '../pack/manager.js';
 import { cosyeeHome } from '../paths.js';
+import { toolkitPack } from '../toolkit/pack.js';
 import { FfmpegEngine } from '../video/ffmpegEngine.js';
 import { YtdlpEngine } from '../video/ytdlpEngine.js';
 import { HttpError } from '../workspaces.js';
@@ -49,6 +53,20 @@ export function standaloneAdapters(home: () => string = cosyeeHome): ComponentAd
     createGhAdapter(new GhEngine({ rootDir: () => path.join(home(), 'gh') })),
     createFfmpegAdapter(new FfmpegEngine({ rootDir: () => path.join(home(), 'ffmpeg') })),
     createYtdlpAdapter(new YtdlpEngine({ rootDir: () => path.join(home(), 'yt-dlp') })),
+    createPackAdapter(
+      new PackManager({
+        def: officesPack,
+        root: () => path.join(home(), 'offices'),
+        packsDir: () => path.join(home(), 'claude-plugin', 'packs', 'offices'),
+      }),
+    ),
+    createPackAdapter(
+      new PackManager({
+        def: toolkitPack,
+        root: () => path.join(home(), 'toolkit'),
+        packsDir: () => path.join(home(), 'claude-plugin', 'packs', 'toolkit'),
+      }),
+    ),
     createBrowserAdapter(new BrowserInstall({ rootDir: () => path.join(home(), 'agent-browser') }), {
       busy: () => 0,
       close: async () => {},

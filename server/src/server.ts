@@ -57,6 +57,13 @@ import { createPiAdapter } from './components/pi.js';
 import { createKiroAdapter } from './components/kiro.js';
 import { createServerAdapter } from './components/server.js';
 import { ComponentUpdater } from './components/updater.js';
+import { createPackAdapter } from './pack/adapter.js';
+import { PackManager } from './pack/manager.js';
+import { officesPack } from './offices/pack.js';
+import { ensureOfficesPlugin } from './offices/skill.js';
+import { createCtx7PartLogin } from './toolkit/ctx7Part.js';
+import { toolkitPack } from './toolkit/pack.js';
+import { ensureToolkitPlugin } from './toolkit/skill.js';
 import { createHandler, hostAllowed } from './http.js';
 import { KiroService } from './kiro/index.js';
 import { createLedger, type LedgerService } from './ledger/service.js';
@@ -414,6 +421,18 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     return skillDir ? evolveFooter({ pluginDir, repoRoot: sourceRepo, skillDir }) : undefined;
   };
   const browserInstall = new BrowserInstall({ rootDir: () => path.join(dataHome(), 'agent-browser') });
+  const officesRoot = () => path.join(dataHome(), 'offices');
+  const toolkitRoot = () => path.join(dataHome(), 'toolkit');
+  const officesPackManager = new PackManager({
+    def: officesPack,
+    root: officesRoot,
+    packsDir: () => path.join(dataHome(), 'claude-plugin', 'packs', 'offices'),
+  });
+  const toolkitPackManager = new PackManager({
+    def: toolkitPack,
+    root: toolkitRoot,
+    packsDir: () => path.join(dataHome(), 'claude-plugin', 'packs', 'toolkit'),
+  });
   // 每个 skill 单独兜底：源码模式下模型改坏某个 assets（如留下未替换的占位符）时，只记日志、保留上次渲染的文件，
   // 不能让整个插件目录生成失败，否则每次启动会话都会报错
   const renderSafely = (skill: string, fn: () => void): void => {
@@ -437,6 +456,12 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     renderSafely('2fa', () => ensureTwoFaPlugin({ pluginDir, evolveFooter: evolveFooterFor(pluginDir, 'cosyee:2fa') }));
     renderSafely('ship', () => ensureShipPlugin({ pluginDir, evolveFooter: evolveFooterFor(pluginDir, 'cosyee:ship') }));
     renderSafely('video', () => ensureVideoPlugin({ pluginDir, evolveFooter: evolveFooterFor(pluginDir, 'cosyee:video') }));
+    renderSafely('offices', () =>
+      ensureOfficesPlugin({ pluginDir, root: officesRoot(), evolveFooter: evolveFooterFor(pluginDir, 'cosyee:offices') }),
+    );
+    renderSafely('toolkit', () =>
+      ensureToolkitPlugin({ pluginDir, evolveFooter: evolveFooterFor(pluginDir, 'cosyee:toolkit') }),
+    );
     renderSafely('delegate-probe', () => ensureDelegateProbePlugin({ pluginDir, evolveFooter: evolveFooterFor(pluginDir, 'cosyee:delegate-probe') }));
     renderSafely('skill-evolve', () =>
       ensureEvolvePlugin({ pluginDir, repoRoot: sourceRepo, skills: sourceRepo ? getEvolveSkills() : undefined }),
@@ -461,6 +486,10 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       COSYEE_API_URL: `http://${agentApiHost}:${actualPort}`,
       COSYEE_AGENT_TOKEN: agentToken,
     }),
+    rtkBin: () => {
+      if (!toolkitPackManager.toolEnabled('rtk') || !toolkitPackManager.toolInstalled('rtk')) return null;
+      return path.join(toolkitRoot(), 'bin', process.platform === 'win32' ? 'rtk.exe' : 'rtk');
+    },
     dots,
     sessions,
     pins,
@@ -865,6 +894,12 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const ffmpegEngine = new FfmpegEngine({ rootDir: () => path.join(componentHome(), 'ffmpeg') });
   const ytdlpEngine = new YtdlpEngine({ rootDir: () => path.join(componentHome(), 'yt-dlp') });
 
+  const ctx7Login = createCtx7PartLogin({
+    toolkit: toolkitPackManager,
+    root: toolkitRoot,
+    openUrl: (url) => browser.session().newTab(url),
+  });
+
   // 本机组件版本与自动更新。服务端自己：源码运行（没有打包注入的版本）或桌面版（带访问令牌）只显示不更新
   const components = new ComponentUpdater({
     home: () => (opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome()),
@@ -920,6 +955,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       createGhAdapter(new GhEngine()),
       createFfmpegAdapter(ffmpegEngine),
       createYtdlpAdapter(ytdlpEngine),
+      createPackAdapter(officesPackManager),
+      createPackAdapter(toolkitPackManager, { logins: { context7: ctx7Login } }),
       createBrowserAdapter(browserInstall, browser),
       createServerAdapter({
         version: opts.version ?? readVersion(),
@@ -996,6 +1033,10 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     onShutdown: opts.onShutdown,
     speech,
     video,
+    packs: new Map([
+      ['offices', officesPackManager],
+      ['toolkit', toolkitPackManager],
+    ]),
     siteGate: video.gate,
     twoFa,
     httpsUrl: opts.httpsUrl,
@@ -1136,6 +1177,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       piCli.dispose();
       piBackend.dispose();
       components.stop();
+      officesPackManager.dispose();
+      toolkitPackManager.dispose();
       browser.dispose();
       browserWss.close();
       for (const ws of terminalWss.clients) ws.terminate();

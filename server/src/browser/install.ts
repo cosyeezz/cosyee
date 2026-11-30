@@ -11,7 +11,7 @@ import { execFile } from 'node:child_process';
 import { writeFileAtomic } from '../kiro/sanitize.js';
 import { cosyeeHome } from '../paths.js';
 import { fetchJsonLimited, LogBuffer } from '../components/common.js';
-import { readTextLimited } from '../delegate/agyCli.js';
+import { downloadSnapshot, readSnapshotVersion } from '../components/githubSnapshot.js';
 
 export const RELEASE_API = 'https://api.github.com/repos/vercel-labs/agent-browser/releases/latest';
 const BIN_MAX_BYTES = 200 * 1024 * 1024;
@@ -19,12 +19,11 @@ const DOWNLOAD_TIMEOUT_MS = 10 * 60_000;
 const TAG_RE = /^v?\d+\.\d+\.\d+(?:[-.][0-9A-Za-z.]+)?$/;
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const REPO = 'vercel-labs/agent-browser';
-/** skill-data 下的文件：最多 4 层、只含安全字符（不会写到目录外面） */
-const SKILL_PATH_RE = /^skill-data(?:\/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}){2,4}$/;
+/** skill-data/ 下的相对路径限 2～4 层（各段的安全字符由 downloadSnapshot 校验） */
+const SKILL_REL_PATH_RE = /^[^/]+(?:\/[^/]+){1,3}$/;
 const SKILL_FILE_MAX = 512 * 1024;
 const SKILL_TOTAL_MAX = 8 * 1024 * 1024;
 const SKILL_FILES_MAX = 300;
-const SKILL_VERSION_FILE = '.version';
 
 export interface BrowserInstallOptions {
   /** 安装目录，默认 <cosyee 目录>/agent-browser */
@@ -156,14 +155,6 @@ export class BrowserInstall {
     return path.join(this.root(), 'skill-data');
   }
 
-  private skillsVersion(): string | null {
-    try {
-      return fs.readFileSync(path.join(this.skillsDir(), SKILL_VERSION_FILE), 'utf8').trim() || null;
-    } catch {
-      return null;
-    }
-  }
-
   private skillsJob: Promise<void> | null = null;
 
   /**
@@ -173,7 +164,7 @@ export class BrowserInstall {
   ensureSkills(): Promise<void> {
     if (this.skillsJob) return this.skillsJob;
     const version = this.customPath() ? null : this.status().installed ? this.readMeta().version : null;
-    if (!version || this.skillsVersion() === version) return Promise.resolve();
+    if (!version || readSnapshotVersion(this.skillsDir()) === version) return Promise.resolve();
     this.skillsJob = this.downloadSkills(version)
       .catch((e: unknown) => this.logs.append(`[cosyee] 官方 skill 文档下载失败：${e instanceof Error ? e.message : String(e)}`))
       .finally(() => {
@@ -182,59 +173,22 @@ export class BrowserInstall {
     return this.skillsJob;
   }
 
-  /** 从 GitHub 取 tag 下 skill-data/ 的文件清单和内容，写进临时目录再整体换上 */
+  /** 把 tag 下的 skill-data/ 整体换到安装目录 */
   private async downloadSkills(version: string): Promise<void> {
     const tag = `v${version.replace(/^v/, '')}`;
     if (!TAG_RE.test(tag)) throw new Error('版本号无效');
-    const fetchFn = this.opts.fetch ?? globalThis.fetch;
-    const tree = await fetchJsonLimited(fetchFn, `https://api.github.com/repos/${REPO}/git/trees/${encodeURIComponent(tag)}?recursive=1`, {
-      maxBytes: 16 * 1024 * 1024,
+    const { files } = await downloadSnapshot({
+      fetchFn: this.opts.fetch ?? globalThis.fetch,
+      repo: REPO,
+      ref: tag,
+      prefix: 'skill-data',
+      dest: this.skillsDir(),
+      limits: { fileMax: SKILL_FILE_MAX, totalMax: SKILL_TOTAL_MAX, filesMax: SKILL_FILES_MAX },
+      pathAllow: SKILL_REL_PATH_RE,
+      required: ['core/SKILL.md'],
+      version,
     });
-    const items = (tree as { tree?: unknown } | null)?.tree;
-    if (!Array.isArray(items)) throw new Error('文件清单格式不对');
-    const files = items
-      .filter((t): t is { path: string; type: string; size?: unknown } => !!t && typeof t.path === 'string' && t.type === 'blob')
-      .filter((t) => t.path.startsWith('skill-data/'));
-    if (!files.some((f) => f.path === 'skill-data/core/SKILL.md')) throw new Error(`${tag} 里没有 skill-data/core/SKILL.md`);
-    if (files.length > SKILL_FILES_MAX) throw new Error('文件太多');
-    const root = this.root();
-    fs.mkdirSync(root, { recursive: true, mode: 0o700 });
-    const tmp = path.join(root, `.skill-data-${crypto.randomBytes(6).toString('hex')}`);
-    try {
-      let total = 0;
-      for (const f of files) {
-        if (!SKILL_PATH_RE.test(f.path)) continue; // 不认识的路径跳过，不写
-        if (typeof f.size === 'number' && f.size > SKILL_FILE_MAX) continue;
-        const text = await this.fetchText(fetchFn, `https://raw.githubusercontent.com/${REPO}/${encodeURIComponent(tag)}/${f.path}`);
-        total += Buffer.byteLength(text);
-        if (total > SKILL_TOTAL_MAX) throw new Error('文件总量过大');
-        const dest = path.join(tmp, f.path.slice('skill-data/'.length));
-        fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o700 });
-        fs.writeFileSync(dest, text, { mode: 0o600 });
-      }
-      fs.writeFileSync(path.join(tmp, SKILL_VERSION_FILE), version + '\n', { mode: 0o600 });
-      fs.rmSync(this.skillsDir(), { recursive: true, force: true });
-      fs.renameSync(tmp, this.skillsDir());
-      this.logs.append(`[cosyee] 已下载官方 skill 文档 ${tag}（${files.length} 个文件）`);
-    } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
-    }
-  }
-
-  private async fetchText(fetchFn: typeof globalThis.fetch, url: string): Promise<string> {
-    const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), 30_000);
-    timer.unref?.();
-    try {
-      const res = await fetchFn(url, { headers: { 'user-agent': 'cosyee' }, signal: ac.signal });
-      if (!res.ok) throw new Error(`下载失败（HTTP ${res.status}）`);
-      return await readTextLimited(res, SKILL_FILE_MAX);
-    } catch (e) {
-      if (ac.signal.aborted) throw new Error('下载超时');
-      throw e;
-    } finally {
-      clearTimeout(timer);
-    }
+    this.logs.append(`[cosyee] 已下载官方 skill 文档 ${tag}（${files} 个文件）`);
   }
 
   private metaFile(): string {

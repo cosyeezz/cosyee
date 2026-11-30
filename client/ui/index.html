@@ -516,6 +516,88 @@
     background: var(--bg-sidebar); border: 1px solid var(--border); border-radius: var(--r-md);
     font: 11.5px/1.6 var(--font-mono); color: var(--text-3); white-space: pre-wrap;
   }
+  .comp-exp svg { transition: transform .22s var(--ease-out); }
+  .comp-exp[aria-expanded="true"] svg { transform: rotate(90deg); }
+  .comp-exp[aria-expanded="true"] { color: var(--text); }
+  .comp-parts-in { padding: 2px 14px 12px 44px; }
+  .comp-parts-box {
+    display: flex; flex-direction: column; gap: 10px; padding: 10px 12px; border-radius: var(--r-md);
+    background: color-mix(in srgb, var(--bg-sidebar) 65%, transparent); border: 1px solid var(--border);
+  }
+  .comp-pg-hd { margin: 0 0 4px; font-size: 11px; font-weight: 600; color: var(--text-3); letter-spacing: .02em; }
+  .comp-pg-list { display: flex; flex-direction: column; }
+  .comp-part { padding: 7px 0; transition: opacity .18s var(--ease-out); }
+  .comp-part:first-child { padding-top: 2px; }
+  .comp-part:last-child { padding-bottom: 2px; }
+  .comp-part + .comp-part { border-top: 1px solid color-mix(in srgb, var(--border) 75%, transparent); }
+  .comp-part-row { display: flex; align-items: center; gap: 8px; min-height: 26px; flex-wrap: wrap; }
+  .comp-part-main { flex: 1 1 180px; min-width: 0; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .comp-part-name { font-size: 12.5px; font-weight: 500; color: var(--text); overflow-wrap: anywhere; }
+  .comp-part-ver { font: 11.5px/1.4 var(--font-mono); font-variant-numeric: tabular-nums; color: var(--text-3); transition: color .18s var(--ease); }
+  .comp-part-ver.up { color: var(--accent); }
+  .comp-part-st { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; line-height: 1.4; color: var(--text-3); transition: color .18s var(--ease); }
+  .comp-part-st.ok { color: var(--ok); }
+  .comp-part-st.up { color: var(--accent); }
+  .comp-part-st.warn { color: var(--warn); }
+  .comp-part-st.bad { color: var(--danger); }
+  .comp-part-st .spin { width: 11px; height: 11px; flex: none; }
+  .comp-part-login-st {
+    display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px;
+    font-size: 11px; line-height: 1.5; background: var(--bg-hover); color: var(--text-3);
+    transition: background-color .18s var(--ease), color .18s var(--ease);
+  }
+  .comp-part-login-st.ok { color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); }
+  .comp-part-acts { flex: none; display: flex; align-items: center; gap: 6px; margin-left: auto; }
+  .comp-part-btn { height: 24px; padding: 0 9px; font-size: 11.5px; border-radius: 7px; }
+  .comp-sw { display: inline-flex; align-items: center; cursor: pointer; }
+  .comp-sw input {
+    appearance: none; position: relative; width: 30px; height: 17px; margin: 0; border-radius: 999px; cursor: pointer;
+    background: var(--border-strong); transition: background-color .2s var(--ease), opacity .15s var(--ease);
+  }
+  .comp-sw input::after {
+    content: ''; position: absolute; top: 2px; left: 2px; width: 13px; height: 13px; border-radius: 50%;
+    background: #fff; box-shadow: 0 1px 2px rgb(0 0 0 / .35);
+    transition: translate .28s var(--spring);
+  }
+  .comp-sw input:checked { background: var(--accent); }
+  .comp-sw input:checked::after { translate: 13px 0; }
+  .comp-sw input:disabled { opacity: .45; cursor: default; }
+  .comp-sw input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .comp-part-note { margin: 4px 0 0; font-size: 11.5px; line-height: 1.5; color: var(--text-3); overflow-wrap: anywhere; }
+  .comp-part-err { margin: 4px 0 0; font-size: 11.5px; line-height: 1.5; color: var(--danger); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .comp-part-auth {
+    margin-top: 6px; padding: 9px 11px; border-radius: var(--r-sm);
+    background: color-mix(in srgb, var(--accent) 8%, var(--bg-elev));
+    border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
+    display: flex; flex-direction: column; gap: 6px;
+    transition: opacity .18s var(--ease-out), border-color .18s var(--ease);
+  }
+  .comp-part-auth.error {
+    background: color-mix(in srgb, var(--danger) 7%, var(--bg-elev));
+    border-color: color-mix(in srgb, var(--danger) 35%, var(--border));
+  }
+  .comp-part-auth-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--text-2); }
+  .comp-part-auth-top .spin { width: 12px; height: 12px; flex: none; }
+  .comp-part-auth-top > span:not(.spin) { flex: 1 1 140px; min-width: 0; }
+  .comp-part-auth.error .comp-part-auth-top { color: var(--danger); }
+  .comp-part-auth-code-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .comp-part-code {
+    display: inline-flex; align-items: center; gap: 8px; padding: 4px 10px;
+    font: 600 15px/1.3 var(--font-mono); letter-spacing: .1em; color: var(--text); cursor: pointer;
+    background: var(--bg-input); border: 1px solid var(--border-strong); border-radius: var(--r-sm);
+    transition: border-color .15s, transform .15s var(--ease-out);
+  }
+  .comp-part-code:hover { border-color: var(--accent); }
+  .comp-part-code:active { transform: scale(.98); }
+  .comp-part-code.copied { border-color: var(--ok); }
+  .comp-part-code svg { width: 14px; height: 14px; color: var(--text-3); }
+  .comp-part-code.copied svg { color: var(--ok); }
+  .comp-part-code-hint { font-size: 11.5px; color: var(--text-3); }
+  .comp-part-auth-url { font: 11px/1.4 var(--font-mono); color: var(--text-3); overflow-wrap: anywhere; user-select: all; }
+  :root[data-motion="reduce"] :is(.hflow, .hflow-in, .comp-exp svg, .comp-part, .comp-part-ver, .comp-part-st, .comp-part-login-st, .comp-sw input, .comp-sw input::after, .comp-part-auth, .comp-part-code) {
+    transition: none !important;
+    animation: none !important;
+  }
 
   footer { margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--border); color: var(--text-3); font-size: 12px; line-height: 2; }
   footer p { margin: 0; }
@@ -882,6 +964,7 @@
     .srv .mgr-btn { width: 32px; height: 32px; padding: 0; justify-content: center; }
     .srv .mgr-btn span { display: none; }
     .comp-gh { padding-left: 14px; padding-right: 14px; }
+    .comp-parts-in { padding-left: 14px; padding-right: 14px; }
     .gh-code { font-size: 22px; letter-spacing: .08em; }
   }
 </style>
@@ -4232,7 +4315,20 @@
     v.title = tips.join('\n');
     return v;
   }
-  /** 一行组件：名称、版本、状态文字、右侧按钮；下面的展开区平时收起，只在有日志 / 确认 / 错误时出现 */
+  var PART_GROUPS = [
+    { kind: 'skill', label: '子技能' },
+    { kind: 'tool', label: '工具' },
+    { kind: 'dep', label: '依赖' },
+  ];
+  function motionReduced() {
+    return document.documentElement.getAttribute('data-motion') === 'reduce';
+  }
+  function hasPartJobRunning(st) {
+    return !!(st && Array.isArray(st.parts) && st.parts.some(function (pt) {
+      return !!(pt && pt.job && pt.job.state === 'running');
+    }));
+  }
+  /** 一行组件：名称、版本、状态文字、右侧按钮；带 parts 时可展开管理部件；下面的展开区平时收起，只在有日志 / 确认 / 错误时出现 */
   function createCompRow(def) {
     var id = def.id;
     var root = h('div', 'comp-item');
@@ -4255,8 +4351,33 @@
     var bCheck = iconBtn('i-refresh', '检查更新');
     var bUpdate = h('button', 'btn primary comp-up');
     bUpdate.type = 'button';
-    btns.append(bStart, bStop, bRestart, bAdmin, bCheck, bUpdate);
+    var bParts = iconBtn('i-chev', '展开部件');
+    bParts.classList.add('comp-exp');
+    bParts.hidden = true;
+    bParts.setAttribute('aria-expanded', 'false');
+    btns.append(bStart, bStop, bRestart, bAdmin, bCheck, bUpdate, bParts);
     row.append(ico, h('b', 'comp-name', def.name), ver, state, addLink, btns);
+    var partsWrap = h('div', 'comp-parts');
+    var partsInner = h('div', 'comp-parts-in');
+    partsInner.id = 'comp-parts-' + id;
+    partsInner.hidden = true;
+    bParts.setAttribute('aria-controls', partsInner.id);
+    var partsBox = h('div', 'comp-parts-box');
+    partsInner.appendChild(partsBox);
+    partsWrap.appendChild(partsInner);
+    var partsFlow = heightFlow(partsWrap, partsInner);
+    var partsOpen = false;
+    var partGroups = Object.create(null);
+    PART_GROUPS.forEach(function (g) {
+      var gEl = h('div', 'comp-pg');
+      gEl.hidden = true;
+      var gHd = h('div', 'comp-pg-hd', g.label);
+      var gList = h('div', 'comp-pg-list');
+      gEl.append(gHd, gList);
+      partsBox.appendChild(gEl);
+      partGroups[g.kind] = { el: gEl, list: gList };
+    });
+    var partItems = Object.create(null);
     var more = h('div', 'comp-more');
     var msgEl = h('p', 'comp-msg');
     var conf = h('div', 'comp-confirm');
@@ -4268,7 +4389,7 @@
     conf.append(confText, confOk, confNo);
     var logBox = h('pre', 'comp-log');
     more.append(msgEl, conf, logBox);
-    root.append(row, more);
+    root.append(row, partsWrap, more);
     var log = createCompLog(id, logBox);
     var flashTimer = null;
     // GitHub CLI 这一行下面带账号：状态、设备码登录、退出
@@ -4293,12 +4414,386 @@
       ghVersion = version;
     }
 
+    /** 单个部件行：所有节点只建一次，状态刷新时增量更新属性，不重建 DOM */
+    function createPartItem(partId) {
+      var el = h('div', 'comp-part');
+      el.dataset.part = partId;
+      var prow = h('div', 'comp-part-row');
+      var pmain = h('div', 'comp-part-main');
+      var nameEl = h('span', 'comp-part-name');
+      var verEl = h('span', 'comp-part-ver');
+      var stEl = h('span', 'comp-part-st');
+      var stSpin = spinner();
+      stSpin.hidden = true;
+      var stSpan = h('span');
+      stEl.append(stSpin, stSpan);
+      var loginStEl = h('span', 'comp-part-login-st');
+      loginStEl.hidden = true;
+      pmain.append(nameEl, verEl, stEl, loginStEl);
+
+      var pacts = h('div', 'comp-part-acts');
+      var bInstall = h('button', 'btn primary comp-part-btn');
+      bInstall.type = 'button';
+      bInstall.hidden = true;
+      var bLogin = h('button', 'btn ghost comp-part-btn');
+      bLogin.type = 'button';
+      bLogin.hidden = true;
+      var swWrap = h('label', 'comp-sw');
+      swWrap.hidden = true;
+      var swInput = h('input');
+      swInput.type = 'checkbox';
+      swInput.setAttribute('role', 'switch');
+      swWrap.appendChild(swInput);
+      pacts.append(bInstall, bLogin, swWrap);
+      prow.append(pmain, pacts);
+
+      var noteEl = h('p', 'comp-part-note');
+      noteEl.hidden = true;
+      var errEl = h('p', 'comp-part-err');
+      errEl.hidden = true;
+
+      var authBox = h('div', 'comp-part-auth');
+      authBox.hidden = true;
+      var authTop = h('div', 'comp-part-auth-top');
+      var authSpin = spinner();
+      var authMsg = h('span');
+      var bCancelLogin = h('button', 'btn ghost comp-part-btn', '取消');
+      bCancelLogin.type = 'button';
+      authTop.append(authSpin, authMsg, bCancelLogin);
+      var authCodeRow = h('div', 'comp-part-auth-code-row');
+      authCodeRow.hidden = true;
+      var codeBtn = h('button', 'comp-part-code');
+      codeBtn.type = 'button';
+      codeBtn.title = '点击复制验证码';
+      var codeText = h('span');
+      var codeIcon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      codeIcon.setAttribute('class', 'i');
+      var codeUse = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+      codeUse.setAttribute('href', '#i-copy');
+      codeIcon.appendChild(codeUse);
+      codeBtn.append(codeText, codeIcon);
+      var codeHint = h('span', 'comp-part-code-hint', '点击复制验证码');
+      authCodeRow.append(codeBtn, codeHint);
+      var authUrl = h('div', 'comp-part-auth-url');
+      authUrl.hidden = true;
+      authBox.append(authTop, authCodeRow, authUrl);
+
+      el.append(prow, noteEl, errEl, authBox);
+
+      var cur = null, compBusy = false;
+      var partBusy = false, enableBusy = false, partErr = '';
+      var loginState = 'idle', loginCode = '', loginUrl = '', loginErr = '';
+      var loginTimer = null, loginGen = 0, copyTimer = null;
+
+      function stopLoginPoll() {
+        if (loginTimer) { clearTimeout(loginTimer); loginTimer = null; }
+      }
+      function renderItem() {
+        if (!cur) return;
+        var pt = cur;
+        var job = pt.job || null;
+        var jobRunning = !!(job && job.state === 'running');
+        var jobFailed = !!(job && job.state === 'failed');
+        var running = partBusy || jobRunning;
+
+        nameEl.textContent = pt.name || pt.id;
+
+        var verText = '', verUp = false;
+        if (pt.installed && pt.updateAvailable && pt.latest) {
+          verText = (shortVer(pt.version) || '已安装') + ' → ' + shortVer(pt.latest);
+          verUp = true;
+        } else if (pt.installed && pt.version) {
+          verText = shortVer(pt.version);
+        }
+        verEl.hidden = !verText;
+        verEl.textContent = verText;
+        verEl.className = 'comp-part-ver' + (verUp ? ' up' : '');
+
+        var stLabel = '', stTone = '';
+        if (running) {
+          stLabel = (job && job.kind === 'update') || (!job && pt.installed) ? '更新中…' : '安装中…';
+          stTone = 'up';
+        } else if (jobFailed) {
+          stLabel = job.kind === 'update' ? '更新失败' : '安装失败';
+          stTone = 'bad';
+        } else if (!pt.installed) {
+          stLabel = '未安装';
+          stTone = 'warn';
+        } else if (pt.system) {
+          stLabel = '系统自带';
+        } else if (pt.updateAvailable) {
+          stLabel = '有新版';
+          stTone = 'up';
+        } else {
+          stLabel = '已安装';
+          stTone = 'ok';
+        }
+        stSpin.hidden = !running;
+        stSpan.textContent = stLabel;
+        stEl.className = 'comp-part-st' + (stTone ? ' ' + stTone : '');
+
+        var hasLogin = !!(pt.login && pt.installed);
+        loginStEl.hidden = !hasLogin;
+        if (hasLogin) {
+          if (pt.login.loggedIn === true) {
+            loginStEl.textContent = pt.login.account ? '已登录 · ' + pt.login.account : '已登录';
+            loginStEl.className = 'comp-part-login-st ok';
+          } else if (pt.login.loggedIn === false) {
+            loginStEl.textContent = '未登录';
+            loginStEl.className = 'comp-part-login-st';
+          } else {
+            loginStEl.textContent = '登录状态未知';
+            loginStEl.className = 'comp-part-login-st';
+          }
+        }
+
+        var showInstall = running || !pt.installed || (pt.installed && pt.updateAvailable);
+        bInstall.hidden = !showInstall;
+        if (showInstall) {
+          bInstall.textContent = running ? ((job && job.kind === 'update') || (!job && pt.installed) ? '更新中…' : '安装中…') : (pt.installed ? '更新' : '安装');
+          bInstall.disabled = running || compBusy || compOffline;
+        }
+
+        var loginActive = loginState === 'starting' || loginState === 'waiting';
+        bLogin.hidden = !hasLogin;
+        if (hasLogin) {
+          bLogin.textContent = loginActive ? '登录中…' : (pt.login.loggedIn === true ? '重新登录' : '登录');
+          bLogin.disabled = loginActive || running || compOffline;
+        }
+
+        var isTool = pt.kind === 'tool';
+        swWrap.hidden = !isTool;
+        if (isTool) {
+          if (!enableBusy) swInput.checked = !!pt.enabled;
+          swInput.disabled = enableBusy || running || !pt.installed || compOffline;
+          swInput.setAttribute('aria-label', '启用' + (pt.name || pt.id));
+          swWrap.title = !pt.installed ? '未安装' : (pt.enabled ? '已启用' : '已停用');
+        }
+
+        noteEl.hidden = !pt.note;
+        noteEl.textContent = pt.note || '';
+
+        var errTextFull = partErr || (jobFailed ? (job.kind === 'update' ? '更新失败：' : '安装失败：') + (job.error || '未知错误') : '');
+        errEl.hidden = !errTextFull;
+        errEl.textContent = errTextFull;
+
+        var showAuth = loginActive || loginState === 'failed';
+        authBox.hidden = !showAuth;
+        if (showAuth) {
+          authBox.className = 'comp-part-auth' + (loginState === 'failed' ? ' error' : '');
+          authSpin.hidden = !loginActive;
+          if (loginState === 'starting') {
+            authMsg.textContent = '正在打开授权页…';
+            bCancelLogin.textContent = '取消';
+          } else if (loginState === 'waiting') {
+            authMsg.textContent = '已在内置浏览器打开授权页，请完成授权。';
+            bCancelLogin.textContent = '取消';
+          } else {
+            authMsg.textContent = '登录失败：' + (loginErr || '未知错误');
+            bCancelLogin.textContent = '关闭';
+          }
+          authCodeRow.hidden = !(loginState === 'waiting' && loginCode);
+          if (loginCode) codeText.textContent = loginCode;
+          authUrl.hidden = !(loginState === 'waiting' && loginUrl);
+          if (loginUrl) authUrl.textContent = loginUrl;
+        }
+      }
+
+      function applyLoginRes(res, gen) {
+        if (gen !== loginGen) return;
+        var s = res && typeof res.state === 'string' ? res.state : 'idle';
+        loginState = s;
+        loginCode = (res && res.code) || '';
+        loginUrl = (res && res.url) || '';
+        loginErr = (res && res.error) || '';
+        if (s === 'starting' || s === 'waiting') {
+          stopLoginPoll();
+          loginTimer = setTimeout(function () {
+            loginTimer = null;
+            if (gen !== loginGen) return;
+            invoke('component_part_login', { id: id, part: partId, action: 'status' }).then(
+              function (r) { applyLoginRes(r, gen); },
+              function (e) {
+                if (gen !== loginGen) return;
+                stopLoginPoll();
+                var info = apiErrInfo(e);
+                loginState = 'failed';
+                loginErr = info.error || errText(e);
+                renderItem();
+              }
+            );
+          }, 2000);
+        } else if (s === 'done') {
+          stopLoginPoll();
+          loginState = 'idle'; loginCode = ''; loginUrl = ''; loginErr = '';
+          compsFetch().catch(function () {});
+        } else if (s === 'failed') {
+          stopLoginPoll();
+          if (!loginErr) loginErr = '未知错误';
+        } else {
+          stopLoginPoll();
+          loginCode = ''; loginUrl = ''; loginErr = '';
+        }
+        renderItem();
+      }
+
+      bInstall.onclick = async function () {
+        if (!cur || partBusy) return;
+        var label = cur.installed ? '更新' : '安装';
+        partBusy = true;
+        partErr = '';
+        renderItem();
+        log.start(true);
+        p.render();
+        try {
+          var res = await invoke('component_part_install', { id: id, part: partId });
+          if (res && typeof res === 'object' && res.id) p.setStatus(res);
+          compsFetch().catch(function () {});
+        } catch (e) {
+          log.stop(false);
+          var info = apiErrInfo(e);
+          partErr = label + '失败：' + (info.error || errText(e));
+          if (info.kind === 'offline') compsFetch().catch(function () {});
+        } finally {
+          partBusy = false;
+          renderItem();
+          p.render();
+        }
+      };
+
+      swInput.onchange = async function () {
+        if (!cur || enableBusy) return;
+        var next = swInput.checked;
+        enableBusy = true;
+        partErr = '';
+        renderItem();
+        try {
+          var res = await invoke('component_part_enable', { id: id, part: partId, enabled: next });
+          if (res && typeof res === 'object' && res.id) p.setStatus(res);
+          else compsFetch().catch(function () {});
+        } catch (e) {
+          swInput.checked = !!cur.enabled;
+          var info = apiErrInfo(e);
+          partErr = (next ? '启用' : '停用') + '失败：' + (info.error || errText(e));
+          if (info.kind === 'offline') compsFetch().catch(function () {});
+        } finally {
+          enableBusy = false;
+          renderItem();
+        }
+      };
+
+      bLogin.onclick = function () {
+        if (!cur || loginState === 'starting' || loginState === 'waiting') return;
+        var gen = ++loginGen;
+        stopLoginPoll();
+        loginState = 'starting'; loginCode = ''; loginUrl = ''; loginErr = '';
+        renderItem();
+        invoke('component_part_login', { id: id, part: partId, action: 'start' }).then(
+          function (r) { applyLoginRes(r, gen); },
+          function (e) {
+            if (gen !== loginGen) return;
+            stopLoginPoll();
+            var info = apiErrInfo(e);
+            loginState = 'failed';
+            loginErr = info.error || errText(e);
+            if (info.kind === 'offline') compsFetch().catch(function () {});
+            renderItem();
+          }
+        );
+      };
+
+      bCancelLogin.onclick = function () {
+        var wasActive = loginState === 'starting' || loginState === 'waiting';
+        loginGen++;
+        stopLoginPoll();
+        loginState = 'idle'; loginCode = ''; loginUrl = ''; loginErr = '';
+        renderItem();
+        if (wasActive) {
+          invoke('component_part_login', { id: id, part: partId, action: 'cancel' }).catch(function () {});
+        }
+      };
+
+      codeBtn.onclick = function () {
+        if (!loginCode) return;
+        copyText(loginCode).then(function (ok) {
+          if (!ok) return;
+          codeBtn.classList.add('copied');
+          codeUse.setAttribute('href', '#i-check');
+          codeHint.textContent = '已复制';
+          if (copyTimer) clearTimeout(copyTimer);
+          copyTimer = setTimeout(function () {
+            codeBtn.classList.remove('copied');
+            codeUse.setAttribute('href', '#i-copy');
+            codeHint.textContent = '点击复制验证码';
+          }, 1800);
+        });
+      };
+
+      return {
+        el: el,
+        update: function (pt, busy) {
+          cur = pt;
+          compBusy = busy;
+          if (pt.job && pt.job.state === 'running') partErr = '';
+          renderItem();
+        },
+        destroy: function () {
+          loginGen++;
+          stopLoginPoll();
+          if (copyTimer) { clearTimeout(copyTimer); copyTimer = null; }
+          el.remove();
+        },
+      };
+    }
+
+    function renderParts(st, busy) {
+      var list = st && Array.isArray(st.parts) ? st.parts : null;
+      var hasParts = !!(list && list.length);
+      bParts.hidden = !hasParts;
+      bParts.setAttribute('aria-expanded', String(hasParts && partsOpen));
+      var expTitle = partsOpen ? '收起部件' : '展开部件';
+      bParts.title = expTitle;
+      bParts.setAttribute('aria-label', expTitle);
+      if (!hasParts) {
+        partsFlow.set(false, false);
+        return;
+      }
+      var buckets = { skill: [], tool: [], dep: [] };
+      var seen = Object.create(null);
+      list.forEach(function (pt) {
+        if (!pt || typeof pt.id !== 'string' || !pt.id) return;
+        seen[pt.id] = true;
+        var k = buckets[pt.kind] ? pt.kind : 'dep';
+        buckets[k].push(pt);
+      });
+      PART_GROUPS.forEach(function (g) {
+        var grp = partGroups[g.kind];
+        var arr = buckets[g.kind];
+        grp.el.hidden = !arr.length;
+        arr.forEach(function (pt, idx) {
+          var item = partItems[pt.id];
+          if (!item) item = partItems[pt.id] = createPartItem(pt.id);
+          item.update(pt, busy);
+          if (grp.list.children[idx] !== item.el) {
+            grp.list.insertBefore(item.el, grp.list.children[idx] || null);
+          }
+        });
+      });
+      Object.keys(partItems).forEach(function (pid) {
+        if (!seen[pid]) {
+          partItems[pid].destroy();
+          delete partItems[pid];
+        }
+      });
+      partsFlow.set(partsOpen, false);
+    }
+
     var p = {
       id: id, el: root, st: null, busy: false, busyText: '', msg: null, confirm: null, logOpen: false,
-      jobRunning: function () { return !!(p.st && p.st.job && p.st.job.state === 'running'); },
+      jobRunning: function () { return !!(p.st && ((p.st.job && p.st.job.state === 'running') || hasPartJobRunning(p.st))); },
       setStatus: function (st) {
         p.st = st;
-        var running = !!(st && st.job && st.job.state === 'running');
+        var running = !!(st && ((st.job && st.job.state === 'running') || hasPartJobRunning(st)));
         if (running) { if (!log.active()) log.start(false); }
         else if (log.active()) log.stop(true);
         var s = st && st.service && st.service.state;
@@ -4308,6 +4803,7 @@
       reset: function () {
         p.st = null; p.confirm = null; p.logOpen = false;
         log.stop(false);
+        Object.keys(partItems).forEach(function (pid) { partItems[pid].destroy(); delete partItems[pid]; });
         p.render();
       },
       flash: function (text) {
@@ -4327,11 +4823,13 @@
           ver.textContent = '—'; ver.className = 'comp-ver'; ver.title = '';
           stText.textContent = compIdleText(); state.className = 'comp-state'; state.title = '';
           dot.hidden = true; addLink.hidden = true; btns.hidden = true; more.hidden = true;
+          renderParts(null, false);
           return;
         }
         btns.hidden = false;
         var v = compView(st, !!def.service);
-        var busy = p.busy || v.running;
+        var partRunning = hasPartJobRunning(st);
+        var busy = p.busy || v.running || partRunning;
         root.classList.toggle('busy', busy);
         ver.textContent = v.ver;
         ver.className = 'comp-ver' + (v.verTone ? ' ' + v.verTone : '');
@@ -4359,6 +4857,7 @@
         [bStart, bStop, bRestart, bAdmin, bCheck, addLink].forEach(function (b) { b.disabled = busy; });
         if (v.svcOff) bStart.disabled = bAdmin.disabled = true;
         bUpdate.disabled = busy || v.blocked;
+        renderParts(st, p.busy || v.running);
         // 展开区
         var m = p.msg || (v.err ? { text: v.err, error: true } : null);
         msgEl.hidden = !m;
@@ -4370,7 +4869,7 @@
           confOk.textContent = p.confirm.okLabel;
           confOk.disabled = confNo.disabled = p.busy;
         }
-        logBox.hidden = !(v.running || p.logOpen);
+        logBox.hidden = !(v.running || partRunning || log.active() || p.logOpen);
         more.hidden = msgEl.hidden && conf.hidden && logBox.hidden;
       },
     };
@@ -4429,8 +4928,14 @@
     addLink.onclick = function () { connect(ensureLocalEntry(), '?add=kiro'); };
     confOk.onclick = function () { if (p.confirm) service(p.confirm.action, true); };
     confNo.onclick = function () { p.confirm = null; p.render(); };
+    bParts.onclick = function () {
+      if (!p.st || !Array.isArray(p.st.parts) || !p.st.parts.length) return;
+      partsOpen = !partsOpen;
+      partsFlow.set(partsOpen, !motionReduced());
+      p.render();
+    };
     state.onclick = async function () {
-      if (!p.st || (p.st.job && p.st.job.state === 'running')) return;
+      if (!p.st || (p.st.job && p.st.job.state === 'running') || hasPartJobRunning(p.st)) return;
       p.logOpen = !p.logOpen;
       p.render();
       if (p.logOpen && !logBox.textContent.trim()) {
@@ -4453,6 +4958,8 @@
     { id: 'gh', name: 'GitHub CLI', icon: 'i-github' },
     { id: 'ffmpeg', name: 'FFmpeg', icon: 'i-play' },
     { id: 'ytdlp', name: 'yt-dlp', icon: 'i-terminal' },
+    { id: 'offices', name: '办公', icon: 'i-file' },
+    { id: 'toolkit', name: '工具包', icon: 'i-package' },
     { id: 'browser', name: '内置浏览器', icon: 'i-globe' },
   ].map(createCompRow);
   compRows.forEach(function (r) { $('comp-list').appendChild(r.el); });

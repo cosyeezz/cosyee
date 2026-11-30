@@ -14,6 +14,8 @@ export const EVOLVE_FULL_SKILL = `${PLUGIN_NAME}:${EVOLVE_SKILL_NAME}`;
 export const DEFAULT_EVOLVE_SKILLS: readonly string[] = [
   'cosyee:browser',
   'cosyee:video',
+  'cosyee:offices',
+  'cosyee:toolkit',
   'cosyee:ship',
   'cosyee:2fa',
   'cosyee:skill-evolve',
@@ -23,6 +25,8 @@ export const DEFAULT_EVOLVE_SKILLS: readonly string[] = [
 export const EVOLVE_SKILL_DIRS: Readonly<Record<string, string>> = {
   'cosyee:browser': 'browser',
   'cosyee:video': 'video',
+  'cosyee:offices': 'offices',
+  'cosyee:toolkit': 'toolkit',
   'cosyee:ship': 'ship',
   'cosyee:2fa': 'twofa',
   'cosyee:delegate-probe': 'delegateProbe',

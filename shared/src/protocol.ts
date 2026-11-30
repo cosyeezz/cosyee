@@ -576,9 +576,31 @@ export interface PiCliStatus {
   job: { kind: 'install' | 'update'; state: 'running' | 'failed'; error: string | null } | null;
 }
 
-/** 本机组件：Claude CLI、kiro.rs 引擎、Kiro CLI、Antigravity CLI、Codex CLI、CodeBuddy Code、DeepSeek Harness、Pi Agent、GitHub CLI（gh）、内置浏览器（agent-browser）、cosyee 服务端 */
-export type ComponentId = 'claude' | 'kiro' | 'kirocli' | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi' | 'gh' | 'ffmpeg' | 'ytdlp' | 'browser' | 'server';
-export const COMPONENT_IDS: readonly ComponentId[] = ['claude', 'kiro', 'kirocli', 'agy', 'codex', 'codebuddy', 'dsh', 'pi', 'gh', 'ffmpeg', 'ytdlp', 'browser', 'server'];
+/** 本机组件：Claude CLI、kiro.rs 引擎、Kiro CLI、Antigravity CLI、Codex CLI、CodeBuddy Code、DeepSeek Harness、Pi Agent、GitHub CLI（gh）、办公管理包（offices）、工具包（toolkit）、内置浏览器（agent-browser）、cosyee 服务端 */
+export type ComponentId = 'claude' | 'kiro' | 'kirocli' | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi' | 'gh' | 'ffmpeg' | 'ytdlp' | 'offices' | 'toolkit' | 'browser' | 'server';
+export const COMPONENT_IDS: readonly ComponentId[] = ['claude', 'kiro', 'kirocli', 'agy', 'codex', 'codebuddy', 'dsh', 'pi', 'gh', 'ffmpeg', 'ytdlp', 'offices', 'toolkit', 'browser', 'server'];
+
+/** 管理包组件的一个部件：子 skill、工具开关项或托管依赖 */
+export type ComponentPart = {
+  id: string;
+  name: string;
+  kind: 'skill' | 'dep' | 'tool';
+  installed: boolean;
+  version: string | null;
+  /** 上次检查到的最新版；没查过或查不到 = null */
+  latest: string | null;
+  updateAvailable: boolean;
+  /** 只有 kind 'tool' 有：开关状态 */
+  enabled?: boolean;
+  /** 只有 kind 'dep' 会有：用的是系统里已有的，不由我们托管更新 */
+  system?: boolean;
+  /** 给界面显示的补充说明（如需要用系统包管理器安装） */
+  note?: string;
+  /** 这个部件正在进行（或上次失败）的安装 / 更新任务 */
+  job?: ComponentStatus['job'];
+  /** 支持登录的部件（如 toolkit 的 context7）：只本地读凭证，不联网 */
+  login?: { loggedIn: boolean | null; account?: string | null };
+};
 
 /** 本机组件的版本与自动更新状态（GET /api/components） */
 export interface ComponentStatus {
@@ -607,6 +629,8 @@ export interface ComponentStatus {
   job: { kind: 'install' | 'update'; state: 'running' | 'failed'; error: string | null } | null;
   /** 带常驻服务的组件（目前只有 kiro.rs）：服务状态，可以启动 / 停止 / 重启 */
   service?: ComponentService;
+  /** 管理包组件（offices / toolkit）：各部件的状态，可单独安装 / 开关 */
+  parts?: ComponentPart[];
 }
 
 export interface ComponentService {
@@ -1366,7 +1390,7 @@ export const AUTO_CONTINUE_TEXT = 'The conversation was compacted at your reques
 export type SkillMode = 'on' | 'user-invocable-only' | 'off';
 export const SKILL_MODES: readonly SkillMode[] = ['on', 'user-invocable-only', 'off'];
 /** Cosyee 内置的 skill：默认开启（盖过用户 settings.json），面板里可以改成手动 / 关；列表上显示完整名 */
-export const BUILTIN_SKILLS: readonly string[] = ['cosyee:browser', 'cosyee:video', 'cosyee:ship'];
+export const BUILTIN_SKILLS: readonly string[] = ['cosyee:browser', 'cosyee:video', 'cosyee:offices', 'cosyee:toolkit', 'cosyee:ship'];
 export const isBuiltinSkill = (name: string): boolean => BUILTIN_SKILLS.includes(name);
 
 export interface ContextSkill {
@@ -1542,7 +1566,15 @@ export interface UsageInfo {
 // POST /api/components/<id>/start           → ComponentStatus   启动组件的服务（kiro：打开总开关并启动 kiro.rs；没装 409）；仅本机连接；没有服务的组件 404
 // POST /api/components/<id>/stop[?force=1]  → ComponentStatus   停止服务（kiro：关闭总开关并持久化）；有执行中的会话且没带 force 时 409 { error, running }；仅本机连接
 // POST /api/components/<id>/restart[?force=1] → ComponentStatus 用当前版本重启服务；409 同上；仅本机连接
+// POST /api/components/<id>/parts/<part>/install          → ComponentStatus  后台安装 / 更新一个部件（进度见 parts[].job）；仅本机连接；组件没有部件或部件不存在 404
+// POST /api/components/<id>/parts/<part>/enable?enabled=0|1 → ComponentStatus 工具开关（持久化）；仅本机连接；只有 kind 'tool' 的部件有开关，其它 404
 //                                             components/* 的 POST 都没有请求体；<id> 不是 ComponentId 时 404
+// ── 管理包 agent 接口（<pack> = offices | toolkit，由 cosyee-<pack> CLI 调用）：{ ok: true, data } / { ok: false, error: { code, message, hint? } }
+// GET  /api/<pack>/agent/doctor              → data: 子 skill 路径与版本、依赖状态、工具开关、平台提示
+// POST /api/<pack>/agent/install {target}    → data: { job }    target 是子 skill / 工具 / 依赖 id；同一目标进行中复用同一任务
+// GET  /api/<pack>/agent/job?id=&wait=<ms>   → data: { job, detail }   wait 最多 30000；detail 是任务最近一行日志
+// POST /api/<pack>/agent/prepare {cmd}       → data: { job: PackJob | null }   运行命令前按需补装依赖；不用装时 job 为 null
+// GET  /api/<pack>/agent/env                 → data: Record<string,string>   相对服务进程有变化的环境变量（空串 = 去掉这个变量）
 // POST /api/kiro/login {method, label?, accountId?, startUrl?, region?, apiKey?} → AccountLogin   添加或重新登录 Kiro 账号；同一时间只允许一个
 // GET  /api/kiro/login/:loginId             → AccountLogin
 // POST /api/kiro/login/:loginId/cancel      → { ok: true }

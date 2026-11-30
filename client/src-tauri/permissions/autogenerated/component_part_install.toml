@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-component-part-install"
+description = "Enables the component_part_install command without any pre-configured scope."
+commands.allow = ["component_part_install"]
+
+[[permission]]
+identifier = "deny-component-part-install"
+description = "Denies the component_part_install command without any pre-configured scope."
+commands.deny = ["component_part_install"]

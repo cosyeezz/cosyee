@@ -40,6 +40,7 @@ import type { Pins } from '../pins.js';
 import type { Sessions } from '../sessions.js';
 import { type DiskSkill, listDiskAgentDescriptions, listDiskSkills, listSyncedSkills, readSkillContent, removeDiskSkill, skillDescription } from '../skillsDisk.js';
 import { type MentionedSkill, appendSkills } from '../skillMention.js';
+import { parsePackSkill, readPackSkill } from '../pack/subSkill.js';
 import { stripAdded } from '../transcript.js';
 import type { DotState } from '../state.js';
 import { MAX_AUTO_RETRIES, RATE_LIMIT_BUFFER_MS, RATE_LIMIT_FALLBACK_MS, type StopStore, transientRetryDelay } from '../stops.js';
@@ -115,6 +116,8 @@ export interface ManagerOptions {
   sourceMode?: boolean;
   /** 注入给 claude 子进程的额外环境变量（如 2FA agent 接口地址与令牌） */
   extraEnv?: () => Record<string, string>;
+  /** 工具包 RTK 可执行文件（已安装且开启时），主会话 Bash 用它改写命令 */
+  rtkBin?: () => string | null;
   /** Kiro 账号每轮结束回调（账本用，内部节流查余额，不阻塞） */
   onKiroTurnEnd?: (accountId: string) => void;
   /** 查询 Codex 账号计费类型（账本用；不传默认 'subscription'） */
@@ -337,6 +340,7 @@ export class Manager {
   private readonly pluginDir: (() => string | null) | undefined;
   private readonly sourceMode: boolean;
   private readonly extraEnv: (() => Record<string, string>) | undefined;
+  private readonly rtkBin: (() => string | null) | undefined;
   private readonly onKiroTurnEnd: ((accountId: string) => void) | undefined;
   private readonly codexAccountKind: ((accountId: string) => LedgerAccountKind) | undefined;
   private readonly piAccountKind: ((accountId: string) => LedgerAccountKind) | undefined;
@@ -377,6 +381,7 @@ export class Manager {
     this.pluginDir = opts.pluginDir;
     this.sourceMode = !!opts.sourceMode;
     this.extraEnv = opts.extraEnv;
+    this.rtkBin = opts.rtkBin;
     this.autoTitle = new AutoTitle({
       hasTitle: async (id, cwd) => {
         const s = await this.sessions.scan(id, cwd);
@@ -1210,6 +1215,7 @@ export class Manager {
       flagSettings: () => ({ ...this.skillFlagSettings(id, cwd), ...this.toolFlagSettings(id), ...this.compactFlagSettings() }),
       ...(this.pluginDir ? { pluginDir: this.pluginDir } : {}),
       extraEnv: () => ({ ...(this.extraEnv?.() ?? {}), COSYEE_SESSION_ID: id }),
+      ...(this.rtkBin ? { rtkBin: this.rtkBin } : {}),
       hooks: {
         onEvent: (e) => {
           this.emit(id, { t: 'event', sessionId: id, e });
@@ -1449,6 +1455,13 @@ export class Manager {
 
   /** 状态为「手动」、且磁盘上有正文的 skill；其它返回 null（关闭的不给，开着的模型自己会调） */
   private manualSkill(sessionId: string, cwd: string, name: string): MentionedSkill | null {
+    // 管理包子 skill（/offices:xlsx）：入口 skill 没关就按名读快照
+    const pack = parsePackSkill(name);
+    if (pack) {
+      if (this.skills?.get()[`cosyee:${pack.pack}`] === 'off') return null;
+      const hit = readPackSkill(name, this.pluginDir?.());
+      if (hit) return hit;
+    }
     const mode = this.skills?.get()[name] ?? this.contextCache.get(sessionId)?.skills.find((s) => s.name === name)?.mode;
     if (mode !== 'user-invocable-only') return null;
     return readSkillContent(name, this.accounts?.resolve(sessionId)?.dir ?? baseClaudeHome(), cwd);

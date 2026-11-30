@@ -4,6 +4,7 @@ import path from 'node:path';
 import { availableMcpNames, readMainMcpServers } from './mcpSync.js';
 import { renderSkillBlock, TASK_SKILL_NOTE, type MentionedSkill } from '../skillMention.js';
 import { readSkillContent, splitFrontmatter } from '../skillsDisk.js';
+import { parsePackSkill, readPackSkill } from '../pack/subSkill.js';
 
 /** 内置插件目录里的 skill 名带这个前缀 */
 const BUILTIN_PREFIX = 'cosyee:';
@@ -36,6 +37,8 @@ export function resolveDelegateSkills(
     let hit: MentionedSkill | null;
     if (name.startsWith(BUILTIN_PREFIX)) {
       hit = readBuiltinSkill(name, o.pluginDir);
+    } else if (parsePackSkill(name)) {
+      hit = readPackSkill(name, o.pluginDir);
     } else {
       const s = readSkillContent(name, o.configDir, o.cwd || null);
       hit = s ? { name: s.name, body: s.body, dir: path.resolve(s.dir) } : null;
