@@ -505,12 +505,11 @@ describe('ContextPanel 上下文与缓存合并图', () => {
     return svg;
   };
 
-  it('在 Token 用量与 Skills 上方显示；同时给出最新上下文、命中率、堆叠柱与折线', () => {
+  it('在用量与花费、Skills 上方显示；同时给出最新上下文、命中率、堆叠柱与折线', () => {
     const el = mountCombined(series);
     const subs = [...el.querySelectorAll('.cz-ctx__sub, .cz-ctx__fold-title')].map((n) => n.textContent);
     expect(subs.indexOf('上下文与缓存')).toBeGreaterThanOrEqual(0);
-    expect(subs.indexOf('上下文与缓存')).toBeLessThan(subs.indexOf('Token 用量'));
-    expect(subs.indexOf('Token 用量')).toBeLessThan(subs.indexOf('花费'));
+    expect(subs.indexOf('上下文与缓存')).toBeLessThan(subs.indexOf('用量与花费'));
     expect(subs.indexOf('上下文与缓存')).toBeLessThan(subs.indexOf('Skills'));
     expect(el.querySelector('[data-testid="ctx-now"]')?.textContent).toBe('31.5k');
     expect(el.querySelector('[data-testid="cache-now"]')?.textContent).toBe('98%');
@@ -578,7 +577,8 @@ describe('ContextPanel 上下文与缓存合并图', () => {
   });
 });
 
-describe('ContextPanel 花费', () => {
+describe('ContextPanel 用量与花费', () => {
+  afterEach(() => localStorage.clear());
   const S45 = 'claude-sonnet-4-5';
   const pt = (id: string, turn: number, over: Partial<CachePoint> = {}): CachePoint => ({
     id, turn, input: 0, create: 0, read: 0, rate: 0, output: 0, model: S45, ...over,
@@ -602,7 +602,7 @@ describe('ContextPanel 花费', () => {
   it('排在缓存命中率之后；显示合计、本轮、每次请求均与缓存已省', () => {
     const el = render(panel());
     const subs = [...el.querySelectorAll('.cz-ctx__sub')].map((n) => n.textContent);
-    expect(subs.indexOf('花费')).toBeGreaterThan(subs.indexOf('缓存命中率'));
+    expect(subs.indexOf('用量与花费')).toBeGreaterThan(subs.indexOf('上下文与缓存'));
     expect(el.querySelector('[data-testid="cost-total"]')?.textContent).toBe('$0.36');
     const stats = section(el).querySelector('.cz-ctx__cost-stats')!.textContent!;
     expect(stats).toContain('本轮 $0.04');
@@ -614,7 +614,7 @@ describe('ContextPanel 花费', () => {
 
   it('订阅账号标题标「等价 API 价格」；第三方地址加提示', () => {
     const el = render(panel({ billing: 'subscription' }));
-    expect(section(el).querySelector('.cz-ctx__sub')?.textContent).toBe('花费（等价 API 价格）');
+    expect(section(el).querySelector('.cz-ctx__sub')?.textContent).toBe('用量与花费（等价 API 价格）');
     expect(section(el).textContent).toContain('订阅账号按额度计费');
     act(() => root!.render(panel({ billing: 'thirdParty' })));
     expect(section(el).textContent).toContain('第三方接口地址');
@@ -688,6 +688,7 @@ describe('ContextPanel 花费', () => {
     );
     expect(section(el).textContent).not.toContain('子代理的花费还在读取');
     expect(section(el).textContent).toContain('整个会话');
+    click(section(el).querySelector('.cz-ctx__usage-sum')!);
     expect(section(el).textContent).toContain('原生子代理');
     expect(section(el).textContent).toContain('$1.00');
     expect(section(el).querySelector('rect.cz-ctx__cost-bar.is-sub')).not.toBeNull();

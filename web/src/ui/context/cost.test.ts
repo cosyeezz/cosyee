@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { BUILTIN_PRICES, type CachePoint, type CompactMark, type SubagentCost, type Turn } from '@cosyee/shared';
+import { BUILTIN_PRICES, costTotal, requestCost, type CachePoint, type CompactMark, type SubagentCost, type Turn } from '@cosyee/shared';
 import { formatCredits, formatUsd, sessionCost } from './cost';
 
 const S45 = 'claude-sonnet-4-5-20250929';
@@ -198,6 +198,94 @@ describe('sessionCost', () => {
     // 混合计费：主线程与原生是 api，codex 与 agy 是订阅
     expect(r.mixedBilling).toBe(true);
     expect(r.subscriptionSources).toEqual(['codex', 'agy']);
+  });
+});
+
+describe('sessionCost：按类别与按模型拆分', () => {
+  const H55 = 'claude-haiku-5-5';
+  const CODEX = 'gpt-5.3-codex';
+  const priceOf = (p: CachePoint) =>
+    costTotal(requestCost(BUILTIN_PRICES, { model: p.model, input: p.input, create: p.create, read: p.read, output: p.output ?? 0 })!);
+
+  it('各 parts 的合计等于对应金额，mainParts + subParts = 总额', () => {
+    const t = turn('t0', [{ toolUseId: 'tu1' }, { toolUseId: 'tu-live' }]);
+    t.subagents[1] = {
+      ...t.subagents[1]!,
+      delegate: true,
+      subagentType: 'Plan',
+      model: CODEX,
+      cache: [pt({ id: 'l1', turn: 0, input: 100_000, output: 1000, model: CODEX })],
+    };
+    const r = sessionCost({
+      table: BUILTIN_PRICES,
+      turns: [t],
+      points: [pt({ id: 'm1', turn: 0, input: 1000, create: 2000, read: 3000, output: 400 })],
+      subs: [
+        sub({ agentId: 'ag1', toolUseId: 'tu1', agentType: 'Explore', source: 'native', cost: { input: 0.01, write: 0.02, read: 0.03, output: 0.04 } }),
+        sub({ agentId: 'ag2', agentType: 'Explore', source: 'native', cost: { input: 0, write: 0, read: 0, output: 0.5 } }),
+      ],
+    });
+
+    expect(costTotal(r.mainParts)).toBeCloseTo(r.main, 9);
+    expect(costTotal(r.subParts)).toBeCloseTo(r.sub, 9);
+    expect(costTotal(r.mainParts) + costTotal(r.subParts)).toBeCloseTo(r.total, 9);
+    for (const k of ['input', 'write', 'read', 'output'] as const) {
+      expect(r.mainParts[k] + r.subParts[k]).toBeCloseTo(r.parts[k], 9);
+    }
+    for (const [src, v] of Object.entries(r.bySource)) {
+      expect(costTotal(r.bySourceParts[src as keyof typeof r.bySource])).toBeCloseTo(v, 9);
+    }
+    expect(r.bySourceParts.native).toEqual({ input: 0.01, write: 0.02, read: 0.03, output: 0.54 });
+    expect(r.byType).toHaveLength(2);
+    for (const g of r.byType) {
+      expect(costTotal(g.parts)).toBeCloseTo(g.cost, 9);
+      for (const run of g.runs) expect(costTotal(run.parts)).toBeCloseTo(run.cost, 9);
+    }
+    expect(r.byModel.reduce((a, m) => a + m.cost, 0)).toBeGreaterThan(0);
+    expect(r.byModel.filter((m) => m.side === 'main').reduce((a, m) => a + m.cost, 0)).toBeCloseTo(r.main, 9);
+    // 没有逐次记录的服务端子代理整笔记到第一个模型
+    expect(r.byModel.find((m) => m.side === 'sub' && m.model === S45)!.cost).toBeCloseTo(0.1 + 0.5, 9);
+    expect(r.byModel.find((m) => m.side === 'sub' && m.model === CODEX)!.cost).toBeCloseTo(0.189, 9);
+  });
+
+  it('byModel：主线程与子代理分开，逐次请求单独定价（不触发长上下文价）', () => {
+    const a = pt({ id: 'a', turn: 0, input: 60_000, model: H55 });
+    const b = pt({ id: 'b', turn: 0, input: 60_000, model: H55 });
+    const s1 = pt({ id: 's1', turn: 0, input: 60_000, model: H55 });
+    const s2 = pt({ id: 's2', turn: 0, input: 60_000, model: undefined });
+    const each = priceOf(a);
+    const r = sessionCost({
+      table: BUILTIN_PRICES,
+      points: [a, b],
+      subs: [sub({ agentId: 'x', requests: 2, models: [H55], cost: { input: each * 2, write: 0, read: 0, output: 0 }, points: [s1, s2] })],
+    });
+    expect(r.byModel).toHaveLength(2);
+    for (const side of ['main', 'sub'] as const) {
+      const row = r.byModel.find((m) => m.side === side)!;
+      expect(row.model).toBe(H55);
+      expect(row.cost).toBeCloseTo(each * 2, 9);
+      expect(row.cost).toBeLessThan(priceOf({ ...a, input: 120_000 }));
+    }
+  });
+
+  it('byModel：credits 记到对应模型；点里没带 credits 时记到第一个模型', () => {
+    const r = sessionCost({
+      table: BUILTIN_PRICES,
+      points: [pt({ id: 'm', turn: 0, model: 'auto', credits: 0.1 })],
+      subs: [
+        sub({
+          agentId: 'k1', source: 'kirocli', requests: 0, cost: { input: 0, write: 0, read: 0, output: 0 }, uncached: 0,
+          models: ['auto'], credits: 0.5, points: [pt({ id: 'k', turn: 0, model: 'auto', credits: 0.5 })],
+        }),
+        sub({ agentId: 'k2', source: 'kirocli', requests: 0, cost: { input: 0, write: 0, read: 0, output: 0 }, uncached: 0, models: ['kiro-x'], credits: 0.25 }),
+      ],
+    });
+    expect(r.byModel).toEqual([
+      { side: 'sub', model: 'auto', cost: 0, credits: 0.5 },
+      { side: 'sub', model: 'kiro-x', cost: 0, credits: 0.25 },
+      { side: 'main', model: 'auto', cost: 0, credits: 0.1 },
+    ]);
+    expect(r.byType[0]!.parts).toEqual({ input: 0, write: 0, read: 0, output: 0 });
   });
 });
 

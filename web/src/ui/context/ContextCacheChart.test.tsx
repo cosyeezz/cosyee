@@ -1,10 +1,9 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import type { CachePoint, CompactMark, SubagentCost, Turn } from '@cosyee/shared';
+import type { CachePoint, CompactMark } from '@cosyee/shared';
 import { ContextCacheChart } from './ContextCacheChart';
-import { TokenUsageSection } from './TokenUsageSection';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -61,60 +60,5 @@ describe('ContextCacheChart', () => {
     svg.getBoundingClientRect = () => ({ left: 0, top: 0, width: 280, height: 76, right: 280, bottom: 76, x: 0, y: 0, toJSON: () => ({}) });
     act(() => { svg.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 120 })); });
     expect(el.querySelector('[data-testid="ctx-growth"]')).toBeNull();
-  });
-});
-
-describe('TokenUsageSection', () => {
-  const pts: CachePoint[] = [
-    { id: 'm0', turn: 0, input: 1000, create: 4000, read: 5000, rate: 50, output: 500, model: 'claude-sonnet-4-5-20250929' },
-  ];
-  const turns: Turn[] = [
-    {
-      id: 't0', userText: 'hello', attachments: [], status: 'done', statusText: '', steps: [], answer: '', startedAt: 0,
-      subagents: [
-        {
-          toolUseId: 'tu-1', title: '查一下接口', subagentType: 'Explore', delegate: true,
-          route: { backend: 'agy', accountId: 'a1', model: 'gemini-4-neon' },
-          model: 'gemini-4-neon', status: 'done',
-          turn: { id: 'sub0', userText: '', attachments: [], status: 'done', statusText: '', steps: [], answer: '', subagents: [], startedAt: 0 },
-        },
-      ],
-    },
-  ];
-  const subs: SubagentCost[] = [
-    {
-      agentId: 'ag-1', toolUseId: 'tu-1', agentType: 'Explore', source: 'agy', requests: 1,
-      cost: { input: 0, write: 0, read: 0, output: 0 }, uncached: 0, unpriced: 0, models: ['gemini-4-neon'],
-      points: [{ id: 's0', turn: 0, input: 2000, create: 0, read: 3000, rate: 60, output: 400, model: 'gemini-4-neon', estimated: true }],
-    },
-  ];
-
-  it('总览显示主会话/子代理/合计三行，支持切到模型与子代理并点击跳转', () => {
-    const onOpenSubagent = vi.fn();
-    const onJumpTurn = vi.fn();
-    const el = mount(
-      <TokenUsageSection points={pts} turns={turns} subs={subs} onOpenSubagent={onOpenSubagent} onJumpTurn={onJumpTurn} />,
-    );
-    expect(el.querySelector('[data-testid="tok-row-main"]')?.textContent).toContain('10.5k');
-    expect(el.querySelector('[data-testid="tok-row-sub"]')?.textContent).toContain('≈5.4k');
-    expect(el.querySelector('[data-testid="tok-row-total"]')?.textContent).toContain('≈15.9k');
-
-    // 切换到「模型」tab
-    const tabs = [...el.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
-    act(() => { tabs[1]!.click(); });
-    const modelRows = el.querySelectorAll('[data-testid="tok-model-row"]');
-    expect(modelRows).toHaveLength(2);
-    expect(el.textContent).toContain('Sonnet 4.5');
-
-    // 切换到「子代理」tab 并展开点击
-    act(() => { tabs[2]!.click(); });
-    const grpBtn = el.querySelector<HTMLButtonElement>('.cz-ctx__tok-sub-head')!;
-    act(() => { grpBtn.click(); });
-    const runBtn = el.querySelector<HTMLButtonElement>('.cz-ctx__tok-run')!;
-    act(() => { runBtn.click(); });
-    expect(onOpenSubagent).toHaveBeenCalledWith('t0', 'tu-1');
-    const jumpBtn = el.querySelector<HTMLButtonElement>('.cz-ctx__tok-jump')!;
-    act(() => { jumpBtn.click(); });
-    expect(onJumpTurn).toHaveBeenCalledWith(0);
   });
 });

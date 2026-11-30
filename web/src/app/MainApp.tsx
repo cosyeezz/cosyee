@@ -26,7 +26,7 @@ import { SessionHeader } from '../ui/header/SessionHeader';
 import { ContextPanel } from '../ui/context/ContextPanel';
 import type { ClaudeAccountModels, DelegateModelsEntry } from '../ui/context/Subagents';
 import { ChartRail } from '../ui/context/ChartRail';
-import type { Billing } from '../ui/context/CostSection';
+import type { Billing } from '../ui/context/UsageSection';
 import { isHiddenTurn } from '../ui/flow/format';
 import { scrollBehavior } from '../ui/flow/motion';
 import { ConversationView } from '../ui/flow/ConversationView';

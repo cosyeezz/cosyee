@@ -15,8 +15,7 @@ import { useWake } from '../motion/useWake';
 import { useHeld } from '../motion/useHeld';
 import { Subagents, type SubagentsProps } from './Subagents';
 import { ContextCacheChart } from './ContextCacheChart';
-import { TokenUsageSection } from './TokenUsageSection';
-import { CostSection, type Billing } from './CostSection';
+import { UsageSection, type Billing } from './UsageSection';
 import { Chevron, Fold, Reveal } from './Fold';
 import { Switch } from './Switch';
 import { VideoSection } from '../video/VideoSection';
@@ -77,7 +76,7 @@ export interface ContextPanelProps {
   cliCost?: CliModelCost[];
   /** 会话的模型（请求里没带模型时按它定价） */
   model?: string;
-  /** 计费方式，决定花费一节的标题与说明 */
+  /** 计费方式，决定用量与花费一节的标题与说明 */
   billing?: Billing;
   /** 「子代理」（智能体下方）；不传则不显示 */
   subagents?: SubagentsProps | null;
@@ -339,21 +338,9 @@ export function ContextPanel({
           </section>
         )}
 
-        {/* Token 用量：总览 / 按模型 / 按子代理 */}
-        <TokenUsageSection
+        {/* 用量与花费：token 用量与按价格表算的会话金额，按层级 / 模型查看 */}
+        <UsageSection
           snapshot={sessionUsage}
-          points={cache}
-          turns={turns}
-          subs={subCosts}
-          subagents={subagents?.state.config}
-          fallbackModel={model}
-          intro={waking}
-          onJumpTurn={onJumpTurn}
-          onOpenSubagent={onOpenSubagent}
-        />
-
-        {/* 花费：按价格表算的会话金额 */}
-        <CostSection
           points={cache}
           turns={turns}
           compactions={compactions}

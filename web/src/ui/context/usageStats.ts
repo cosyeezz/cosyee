@@ -76,7 +76,7 @@ export function categoryColor(name: string): string {
   return 'var(--cz-ctx-other)';
 }
 
-/** 缓存三段颜色（读缓存 / 未缓存 / 写缓存），与 CostSection 视觉一致 */
+/** 缓存三段颜色（读缓存 / 未缓存 / 写缓存），与上下文栏的花费配色一致 */
 export const CACHE_SEGMENT_COLORS = {
   read: 'var(--cz-ctx-messages)',
   input: 'var(--cz-ctx-other)',

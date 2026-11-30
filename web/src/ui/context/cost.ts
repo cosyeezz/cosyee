@@ -20,6 +20,8 @@ export interface SubagentRunCostItem {
   cost: number;
   /** 按 credits 计量的消耗（Kiro CLI）；没有为 0 */
   credits: number;
+  /** cost 按类别拆分 */
+  parts: CostParts;
 }
 
 /** 按（来源 + 子代理类型）聚合的花费明细 */
@@ -32,6 +34,17 @@ export interface SubagentTypeCost {
   credits: number;
   toolUseIds: string[];
   runs: SubagentRunCostItem[];
+  /** cost 按类别拆分 */
+  parts: CostParts;
+}
+
+/** 按（主线程 / 子代理 + 模型）聚合的花费；金额按每次请求单独定价后相加 */
+export interface ModelCost {
+  side: 'main' | 'sub';
+  /** 模型 id（原样）；未知时为 'unknown' */
+  model: string;
+  cost: number;
+  credits: number;
 }
 
 export interface TurnCost {
@@ -67,6 +80,14 @@ export interface SessionCost {
   sub: number;
   /** 按来源拆分的花费合计 */
   bySource: Record<CostSource, number>;
+  /** main 按类别拆分 */
+  mainParts: CostParts;
+  /** sub 按类别拆分 */
+  subParts: CostParts;
+  /** bySource 按类别拆分 */
+  bySourceParts: Record<CostSource, CostParts>;
+  /** 按模型拆分（主线程与子代理分开），按金额降序 */
+  byModel: ModelCost[];
   /** 按子代理类型（含来源归属）聚合的明细，按金额降序 */
   byType: SubagentTypeCost[];
   /** 有花费且按订阅计费（等价 API 价）的来源列表 */
@@ -132,6 +153,11 @@ const emptyTurn = (turn: number): TurnCost => ({ turn, main: ZERO_COST, sub: ZER
 
 const emptyBySource = (): Record<CostSource, number> => ({ main: 0, native: 0, claude: 0, codex: 0, agy: 0, codebuddy: 0, dsh: 0, pi: 0, kirocli: 0 });
 
+const emptyBySourceParts = (): Record<CostSource, CostParts> => ({
+  main: ZERO_COST, native: ZERO_COST, claude: ZERO_COST, codex: ZERO_COST, agy: ZERO_COST,
+  codebuddy: ZERO_COST, dsh: ZERO_COST, pi: ZERO_COST, kirocli: ZERO_COST,
+});
+
 /** 按 credits 计量的点（Kiro CLI）：没有 token，不按价格表定价 */
 const creditsOf = (p: CachePoint): number => (typeof p.credits === 'number' && p.credits > 0 ? p.credits : 0);
 
@@ -193,6 +219,21 @@ export function sessionCost(inp: CostInput): SessionCost {
   let creditRequests = 0;
   const unpricedModels = new Set<string>();
   const bySource = emptyBySource();
+  const bySourceParts = emptyBySourceParts();
+  let mainParts: CostParts = ZERO_COST;
+  let subParts: CostParts = ZERO_COST;
+  const modelMap = new Map<string, ModelCost>();
+  const addModel = (side: ModelCost['side'], model: string | undefined, cost: number, cr = 0) => {
+    const name = model || 'unknown';
+    const k = `${side}:${name}`;
+    let m = modelMap.get(k);
+    if (!m) {
+      m = { side, model: name, cost: 0, credits: 0 };
+      modelMap.set(k, m);
+    }
+    m.cost += cost;
+    m.credits += cr;
+  };
   const maxTurn = Math.max(turnList.length - 1, ...points.map((p) => p.turn));
   const turns: TurnCost[] = Array.from({ length: Math.max(0, maxTurn + 1) }, (_, i) => emptyTurn(i));
 
@@ -201,6 +242,7 @@ export function sessionCost(inp: CostInput): SessionCost {
     if (cr > 0) {
       credits += cr;
       creditRequests++;
+      addModel('main', p.model || inp.fallbackModel, 0, cr);
       continue;
     }
     const u = usageOf(p, inp.fallbackModel);
@@ -214,6 +256,8 @@ export function sessionCost(inp: CostInput): SessionCost {
     parts = addCost(parts, c);
     const v = costTotal(c);
     main += v;
+    mainParts = addCost(mainParts, c);
+    addModel('main', u.model, v);
     uncached += uncachedCost(inp.table, u) ?? 0;
     const t = turns[p.turn];
     if (t) {
@@ -222,6 +266,7 @@ export function sessionCost(inp: CostInput): SessionCost {
     }
   }
   bySource.main = main;
+  bySourceParts.main = mainParts;
 
   // 子代理 → 所属轮（同一 toolUseId 跨轮复制时以最新一轮为准，其 cache 最全）
   interface RunLoc {
@@ -246,12 +291,13 @@ export function sessionCost(inp: CostInput): SessionCost {
     const k = `${item.source}:${item.agentType}`;
     let g = typeMap.get(k);
     if (!g) {
-      g = { agentType: item.agentType, source: item.source, count: 0, cost: 0, credits: 0, toolUseIds: [], runs: [] };
+      g = { agentType: item.agentType, source: item.source, count: 0, cost: 0, credits: 0, toolUseIds: [], runs: [], parts: ZERO_COST };
       typeMap.set(k, g);
     }
     g.count++;
     g.cost += item.cost;
     g.credits += item.credits;
+    g.parts = addCost(g.parts, item.parts);
     if (item.toolUseId && !g.toolUseIds.includes(item.toolUseId)) g.toolUseIds.push(item.toolUseId);
     g.runs.push(item);
 
@@ -282,12 +328,38 @@ export function sessionCost(inp: CostInput): SessionCost {
     if (priced > 0) {
       requests += priced;
       parts = addCost(parts, s.cost);
+      subParts = addCost(subParts, s.cost);
       sub += sc;
       uncached += s.uncached;
     }
     const hit = (s.toolUseId !== null ? byTool.get(s.toolUseId) : undefined) ?? byTask.get(s.agentId);
     const src: SubagentCostSource = s.source ?? (hit ? inferRunSource(hit.run, inp.subagents) : 'native');
     bySource[src] += sc;
+    if (priced > 0) bySourceParts[src] = addCost(bySourceParts[src], s.cost);
+
+    // 按模型：有逐次记录就逐次定价（长上下文价按单次请求判断），否则整笔记到第一个模型
+    let creditsByPoint = false;
+    if (s.points?.length) {
+      const fallback = hit?.run.model ?? s.models[0] ?? inp.fallbackModel;
+      for (const p of s.points) {
+        const cr = creditsOf(p);
+        if (cr > 0) {
+          if (sCredits > 0) {
+            addModel('sub', p.model || fallback, 0, cr);
+            creditsByPoint = true;
+          }
+          continue;
+        }
+        if (priced <= 0) continue;
+        const u = usageOf(p, fallback);
+        const c = requestCost(inp.table, u);
+        if (c) addModel('sub', u.model || fallback, costTotal(c));
+      }
+    } else if (priced > 0) {
+      addModel('sub', s.models[0], sc);
+    }
+    if (sCredits > 0 && !creditsByPoint) addModel('sub', s.models[0], 0, sCredits);
+
     const t = hit !== undefined ? turns[hit.turnIdx] : undefined;
     if (priced > 0) {
       if (t) {
@@ -306,6 +378,7 @@ export function sessionCost(inp: CostInput): SessionCost {
       source: src,
       cost: sc,
       credits: sCredits,
+      parts: priced > 0 ? s.cost : ZERO_COST,
     });
   }
 
@@ -327,6 +400,7 @@ export function sessionCost(inp: CostInput): SessionCost {
       if (cr > 0) {
         runCredits += cr;
         creditRequests++;
+        addModel('sub', p.model || (loc.run.model ?? inp.fallbackModel), 0, cr);
         continue;
       }
       const u = usageOf(p, loc.run.model ?? inp.fallbackModel);
@@ -338,6 +412,7 @@ export function sessionCost(inp: CostInput): SessionCost {
       }
       runPriced++;
       runParts = addCost(runParts, c);
+      addModel('sub', u.model, costTotal(c));
       runUncached += uncachedCost(inp.table, u) ?? 0;
     }
     credits += runCredits;
@@ -346,11 +421,13 @@ export function sessionCost(inp: CostInput): SessionCost {
     if (runPriced > 0) {
       requests += runPriced;
       parts = addCost(parts, runParts);
+      subParts = addCost(subParts, runParts);
       sub += sc;
       uncached += runUncached;
     }
     const src = inferRunSource(loc.run, inp.subagents);
     bySource[src] += sc;
+    bySourceParts[src] = addCost(bySourceParts[src], runParts);
     const t = turns[loc.turnIdx];
     if (runPriced > 0) {
       if (t) {
@@ -369,6 +446,7 @@ export function sessionCost(inp: CostInput): SessionCost {
       source: src,
       cost: sc,
       credits: runCredits,
+      parts: runParts,
     });
   }
 
@@ -405,6 +483,12 @@ export function sessionCost(inp: CostInput): SessionCost {
     main,
     sub,
     bySource,
+    mainParts,
+    subParts,
+    bySourceParts,
+    byModel: [...modelMap.values()]
+      .map((m) => ({ ...m, credits: Math.round(m.credits * 1e4) / 1e4 }))
+      .sort((a, b) => b.cost - a.cost || b.credits - a.credits),
     byType,
     subscriptionSources,
     mixedBilling: hasSubBilling && hasNonSubBilling,

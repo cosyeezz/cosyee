@@ -5,7 +5,7 @@ import { useMemo, useRef, useState } from 'react';
 import type { AccountEntry, CachePoint, CompactMark, ContextUsage, PriceTable, SubagentAccountOption, SubagentConfig, SubagentCost, Turn, UsageTrack } from '@cosyee/shared';
 import { leavingProps, usePresence } from '../motion/usePresence';
 import { UsageBoard } from './UsageBoard';
-import type { Billing } from './CostSection';
+import type { Billing } from './UsageSection';
 import './ContextPanel.css';
 import './ChartRail.css';
 
