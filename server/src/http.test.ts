@@ -108,9 +108,9 @@ describe('REST', () => {
       mode: 'delegate',
       native: { model: 'opus', effort: 'high' },
       delegate: {
-        default: { backend: 'claude', accountId: 'default', model: 'haiku', effort: 'low' },
+        default: { backend: 'claude', group: 'claude', model: 'haiku', effort: 'low' },
         agents: {
-          Explore: { backend: 'agy', accountId: 'agy1', model: 'gemini-4-neon', effort: 'low' },
+          Explore: { backend: 'agy', group: 'agy', model: 'gemini-4-neon', effort: 'low' },
         },
       },
     };
@@ -218,13 +218,13 @@ describe('REST', () => {
       expect(init.config).toEqual({
         mode: 'delegate',
         native: { model: 'opus', effort: 'high' },
-        delegate: { default: { backend: 'agy', accountId: 'agy1', model: 'gemini-4-neon', effort: 'low' } },
+        delegate: { default: { backend: 'agy', group: 'agy', model: 'gemini-4-neon', effort: 'low' } },
       });
       // 并发连续切换，验证不损坏 state.json 且 GET 与磁盘一致
       const mk = (mode: 'native' | 'delegate', backend: 'claude' | 'agy' = 'claude') => ({
         ...init.config,
         mode,
-        delegate: { default: { backend, accountId: backend === 'agy' ? 'agy1' : 'default', model: null, effort: null } },
+        delegate: { default: { backend, group: backend, model: null, effort: null } },
       });
       const resps = await Promise.all([
         fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(mk('delegate', 'claude')) }),

@@ -5,7 +5,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { KIROCLI_NOT_INSTALLED } from '@cosyee/shared';
-import type { AccountDedupeResult, AccountEntry, AccountList, AgyAccountEntry, AgyAccountList, CodeBuddyAccountEntry, CodeBuddyAccountList, CodexAccountEntry, CodexAccountList, ComponentStatus, DshAccountEntry, DshAccountList, PiAccountEntry, PiAccountList } from '@cosyee/shared';
+import type { AccountDedupeResult, AccountEntry, AccountList, AgyAccountEntry, AgyAccountList, CodeBuddyAccountEntry, CodeBuddyAccountList, CodexAccountEntry, CodexAccountList, ComponentStatus, DelegateAccountGroup, DshAccountEntry, DshAccountList, PiAccountEntry, PiAccountList } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { BrandIcon } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
@@ -86,6 +86,9 @@ export interface AccountManagerProps {
   onRenamePi?: (a: PiAccountEntry, label: string) => Promise<boolean>;
   onRemovePi?: (a: PiAccountEntry) => void;
   onDedupePi?: () => Promise<AccountDedupeResult>;
+  /** 正在设置默认委派账号的 key（`${group}:${accountId}`） */
+  delegateDefaultBusy?: string | null;
+  onSetDelegateDefault?: (group: DelegateAccountGroup, accountId: string | null) => void;
 }
 
 const SECTIONS: { kind: ClaudeKind | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi'; title: string; tip: string; add: string; dialog: AddDialogKind; empty: string }[] = [
@@ -161,6 +164,8 @@ interface CardProps {
   /** 不能直接使用（没登录 / 登录已失效） */
   off: boolean;
   badge?: { text: string; danger?: boolean } | null;
+  /** 委派默认徽标（如「委派默认」「Kiro CLI 默认」） */
+  delegateBadges?: string[];
   meta?: ReactNode;
   quota?: ReactNode;
   /** 改备注名时替换名字那一块 */
@@ -168,7 +173,8 @@ interface CardProps {
   children: ReactNode;
 }
 
-function Card({ title, plan, issue, sub, active, off, badge, meta, quota, editing, children }: CardProps) {
+function Card({ title, plan, issue, sub, active, off, badge, delegateBadges, meta, quota, editing, children }: CardProps) {
+  const hasBadges = !!(badge || issue || (delegateBadges && delegateBadges.length > 0));
   return (
     <div className={`cz-acct-card${active ? ' is-active' : ''}${off ? ' is-off' : ''}`} aria-current={active ? 'true' : undefined}>
       <div className="cz-acct-card__top">
@@ -182,9 +188,12 @@ function Card({ title, plan, issue, sub, active, off, badge, meta, quota, editin
           </div>
         )}
         {/* 右上角的状态徽标：问题标签放最后，同一组卡片里都贴着右边 */}
-        {!editing && (badge || issue) && (
+        {!editing && hasBadges && (
           <span className="cz-acct-card__badges">
             {badge && <span className={`cz-acct-card__badge${badge.danger ? ' is-danger' : ''}`}>{badge.text}</span>}
+            {delegateBadges?.map((text) => (
+              <span key={text} className="cz-acct-card__badge is-delegate">{text}</span>
+            ))}
             {issue && <span className="cz-acct-card__badge is-danger">{issue}</span>}
           </span>
         )}
@@ -315,6 +324,21 @@ export function AccountManager(p: AccountManagerProps) {
   const list = data?.list ?? [];
   const hasKiro = list.some((a) => !!a.kiro);
 
+  const delegateBtn = (group: DelegateAccountGroup, accountId: string, label: string) => {
+    if (!p.onSetDelegateDefault) return null;
+    const busyKey = `${group}:${accountId}`;
+    return (
+      <button
+        type="button"
+        className="cz-acct-mgr__btn"
+        disabled={p.delegateDefaultBusy != null}
+        onClick={() => p.onSetDelegateDefault?.(group, accountId)}
+      >
+        {p.delegateDefaultBusy === busyKey ? '设置中…' : label}
+      </button>
+    );
+  };
+
   const claudeCard = (a: AccountEntry) => {
     const kind = claudeKind(a);
     const title = entryTitle(a);
@@ -329,6 +353,9 @@ export function AccountManager(p: AccountManagerProps) {
     const badge = !a.loggedIn ? { text: '需要登录', danger: true }
       : !usable ? { text: '登录已失效', danger: true }
         : a.active ? { text: '当前' } : null;
+    const delegateBadges: string[] = [];
+    if (usable && a.delegateDefault) delegateBadges.push('委派默认');
+    if (kind === 'kiro' && usable && a.kiro?.kirocliDelegateDefault) delegateBadges.push('Kiro CLI 默认');
     // 只有已登录、本机装了 kiro-cli、但这个账号用不了时才提示（凭据本身的问题已经由 kiroIssue 显示）
     const cliIssue = a.kiro && usable && a.kiro.kirocli === false && a.kiro.kirocliReason && a.kiro.kirocliReason !== KIROCLI_NOT_INSTALLED
       && a.kiro.credential !== 'missing' && a.kiro.credential !== 'disabled'
@@ -359,6 +386,7 @@ export function AccountManager(p: AccountManagerProps) {
         active={a.active}
         off={!usable}
         badge={badge}
+        delegateBadges={delegateBadges}
         meta={hasMeta ? meta : null}
         quota={quota}
         editing={editing === key ? (
@@ -380,6 +408,8 @@ export function AccountManager(p: AccountManagerProps) {
             {switching === a.id ? '切换中…' : '切换'}
           </button>
         )}
+        {usable && !a.delegateDefault && delegateBtn(kind, a.id, '设为委派默认')}
+        {kind === 'kiro' && usable && a.kiro?.kirocli === true && !a.kiro?.kirocliDelegateDefault && delegateBtn('kirocli', a.id, '设为 Kiro CLI 默认')}
         {a.api && <button type="button" className="cz-acct-mgr__btn" onClick={() => p.onEditApi(a)}>编辑</button>}
         {kind === 'kiro' && usable && <button type="button" className="cz-acct-mgr__btn" onClick={() => p.onRelogin(a)}>重新登录</button>}
         {!a.isDefault && !a.api && <button type="button" className="cz-acct-mgr__btn" onClick={() => setEditing(key)}>改名</button>}
@@ -434,6 +464,7 @@ export function AccountManager(p: AccountManagerProps) {
         active={a.active}
         off={off}
         badge={badge}
+        delegateBadges={!off && a.delegateDefault ? ['委派默认'] : undefined}
         quota={!off && a.quota && a.quota.groups.length > 0 ? <AgyQuotaView quota={a.quota} now={now} showUpdated /> : null}
         editing={editing === key ? (
           <RenameField
@@ -454,6 +485,7 @@ export function AccountManager(p: AccountManagerProps) {
             {agySwitching === a.id ? '切换中…' : '切换'}
           </button>
         )}
+        {!off && a.loggedIn === true && !a.delegateDefault && delegateBtn('agy', a.id, '设为委派默认')}
         <button type="button" className="cz-acct-mgr__btn" onClick={() => setEditing(key)}>改名</button>
         <button
           type="button"
@@ -512,6 +544,7 @@ export function AccountManager(p: AccountManagerProps) {
         active={a.active}
         off={off}
         badge={badge}
+        delegateBadges={!off && a.delegateDefault ? ['委派默认'] : undefined}
         meta={meta}
         quota={quota}
         editing={editing === key ? (
@@ -533,6 +566,7 @@ export function AccountManager(p: AccountManagerProps) {
             {codexSwitching === a.id ? '切换中…' : '切换'}
           </button>
         )}
+        {!off && a.loggedIn === true && !a.delegateDefault && delegateBtn('codex', a.id, '设为委派默认')}
         {!a.isDefault && <button type="button" className="cz-acct-mgr__btn" onClick={() => setEditing(key)}>改名</button>}
         <button
           type="button"
@@ -588,6 +622,7 @@ export function AccountManager(p: AccountManagerProps) {
         active={a.active}
         off={off}
         badge={badge}
+        delegateBadges={!off && a.delegateDefault ? ['委派默认'] : undefined}
         meta={null}
         quota={quota}
         editing={editing === key ? (
@@ -609,6 +644,7 @@ export function AccountManager(p: AccountManagerProps) {
             {codebuddySwitching === a.id ? '切换中…' : '切换'}
           </button>
         )}
+        {!off && a.loggedIn === true && !a.delegateDefault && delegateBtn('codebuddy', a.id, '设为委派默认')}
         <button type="button" className="cz-acct-mgr__btn" onClick={() => setEditing(key)}>改名</button>
         <button
           type="button"
@@ -665,6 +701,7 @@ export function AccountManager(p: AccountManagerProps) {
         active={a.active}
         off={off}
         badge={badge}
+        delegateBadges={!off && a.delegateDefault ? ['委派默认'] : undefined}
         meta={null}
         quota={quota}
         editing={editing === key ? (
@@ -688,6 +725,7 @@ export function AccountManager(p: AccountManagerProps) {
             {dshSwitching === a.id ? '切换中…' : '切换'}
           </button>
         )}
+        {!off && a.loggedIn === true && !a.delegateDefault && delegateBtn('dsh', a.id, '设为委派默认')}
         <button type="button" className="cz-acct-mgr__btn" onClick={() => setEditing(key)}>改名</button>
         <button
           type="button"
@@ -744,6 +782,7 @@ export function AccountManager(p: AccountManagerProps) {
         active={a.active}
         off={off}
         badge={badge}
+        delegateBadges={!off && a.delegateDefault ? ['委派默认'] : undefined}
         meta={meta}
         quota={null}
         editing={editing === key ? (
@@ -765,6 +804,7 @@ export function AccountManager(p: AccountManagerProps) {
             {piSwitching === a.id ? '切换中…' : '切换'}
           </button>
         )}
+        {!off && !a.delegateDefault && delegateBtn('pi', a.id, '设为委派默认')}
         {!off && <button type="button" className="cz-acct-mgr__btn" onClick={() => p.onReloginPi?.(a)}>{a.authType === 'oauth' ? '重新登录' : '更换 Key'}</button>}
         <button type="button" className="cz-acct-mgr__btn" onClick={() => setEditing(key)}>改名</button>
         <button

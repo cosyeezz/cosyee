@@ -6,7 +6,7 @@ import net from 'node:net';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isDelegateBackendId, KIROCLI_NOT_INSTALLED, type ClientMsg, type DelegateBackendId, type PriceTable, type ServerMsg, type SubagentAccountOption } from '@cosyee/shared';
+import { isDelegateBackendId, KIROCLI_NOT_INSTALLED, type ClientMsg, type DelegateAccountGroup, type DelegateBackendId, type PriceTable, type ServerMsg, type SubagentAccountOption } from '@cosyee/shared';
 import { WebSocket, WebSocketServer } from 'ws';
 import { AccountProvider } from './account.js';
 import { AgyAccounts } from './accounts/agy.js';
@@ -34,6 +34,7 @@ import { CodexBackend, CodexPool } from './delegate/codexAppServer.js';
 import { CodexCli } from './delegate/codexCli.js';
 import { PiBackend } from './delegate/piBackend.js';
 import { PiCli } from './delegate/piCli.js';
+import { accountCandidates, setDefaultRouteDeps } from './delegate/routes.js';
 import { BrowserInstall } from './browser/install.js';
 import { BrowserManager } from './browser/manager.js';
 import { ensureBrowserPlugin } from './browser/skill.js';
@@ -209,13 +210,16 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   let dshAccounts: DshAccounts | null = null;
   let piAccounts: PiAccounts | null = null;
   let kiro: KiroService | null = null;
-  // 保活委派路线里用到的 agy / codex / codebuddy / dsh 账号（子代理模式为 delegate 时）
+  // 保活委派路线里用到的 agy / codex / codebuddy / dsh / kirocli 账号（子代理模式为 delegate 时）
   const heldAccountsFor = (backend: 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'kirocli'): string[] => {
     const cfg = store.state.subagents;
     if (cfg.mode !== 'delegate') return [];
     const ids: string[] = [];
     for (const r of [cfg.delegate.default, ...Object.values(cfg.delegate.agents ?? {})]) {
-      if (r?.backend === backend && !ids.includes(r.accountId)) ids.push(r.accountId);
+      if (r?.backend === backend) {
+        const first = accountCandidates(r.group, { model: r.model })[0];
+        if (first && !ids.includes(first)) ids.push(first);
+      }
     }
     return ids;
   };
@@ -475,6 +479,48 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   // 监听 0.0.0.0 或 tailscale 时 127.0.0.1 可达且通过 hostAllowed；监听指定非回环 IPv4 时用该 IP
   const agentApiHost = bindHost === '0.0.0.0' || bindHost === TAILSCALE_MODE ? '127.0.0.1' : bindHost;
   const toolProfiles = new ToolProfiles(store.state, () => store.save());
+  const delegateBackends = { claude: claudeBackend, agy: agyBackend, codex: codexBackend, codebuddy: codebuddyBackend, dsh: dshBackend, pi: piBackend, kirocli: kirocliBackend };
+  const delegateAccounts = (): SubagentAccountOption[] => {
+    const out: SubagentAccountOption[] = [];
+    for (const a of accounts?.list().list ?? [{ id: DEFAULT_ID, label: '默认账号', name: null, loggedIn: true, isDefault: true }]) {
+      if (!a.loggedIn) continue;
+      const e = a as { api?: unknown; kiro?: unknown };
+      out.push({ backend: 'claude', id: a.id, label: a.label || a.name || (a.isDefault ? '默认账号' : a.id), group: e.kiro ? 'kiro' : e.api ? 'api' : 'claude' });
+    }
+    for (const a of agyAccounts?.list().list ?? []) {
+      if (a.loggedIn === false) continue;
+      out.push({ backend: 'agy', id: a.id, label: a.label || a.email || a.id, group: 'agy' });
+    }
+    for (const a of codexAccounts?.list().list ?? []) {
+      if (a.loggedIn === false) continue;
+      out.push({ backend: 'codex', id: a.id, label: a.label || a.email || (a.isDefault ? '默认账号' : a.id), group: 'codex' });
+    }
+    for (const a of codebuddyAccounts?.list().list ?? []) {
+      if (a.loggedIn === false) continue;
+      out.push({ backend: 'codebuddy', id: a.id, label: a.label || a.nickname || a.id, group: 'codebuddy' });
+    }
+    for (const a of dshAccounts?.list().list ?? []) {
+      if (a.loggedIn === false) continue;
+      out.push({ backend: 'dsh', id: a.id, label: a.label || a.email || (a.authMode === 'apiKey' ? (a.baseUrl ? `API Key · ${a.baseUrl}` : 'API Key') : a.id), group: 'dsh' });
+    }
+    for (const a of piAccounts?.list().list ?? []) {
+      if (!a.loggedIn) continue;
+      out.push({ backend: 'pi', id: a.id, label: a.label || a.email || a.providerName || a.id, group: 'pi', subscription: a.authType === 'oauth' });
+    }
+    // Kiro CLI：装了 kiro-cli 才列；账号就是 Kiro 账号（凭据不可用的不列）
+    if (kirocliCli.installed()) {
+      for (const a of accounts?.listKiroAccounts() ?? []) {
+        if (kirocliAccounts.check(a.id).usable === false || !kirocliAccounts.accountFor(a.id)) continue;
+        out.push({ backend: 'kirocli', id: a.id, label: a.label || a.id, group: 'kirocli' });
+      }
+    }
+    return out;
+  };
+  setDefaultRouteDeps({
+    backendFor: (id) => (isDelegateBackendId(id) ? delegateBackends[id] : null),
+    accountsForGroup: (group) => delegateAccounts().filter((a) => a.group === group).map((a) => a.id),
+    defaultAccountForGroup: (group) => store.state.delegateDefaultAccounts[group] ?? null,
+  });
   const manager = new Manager({
     toolProfiles,
     onKiroTurnEnd: (id) => kiroBalanceCollector.poll(id),
@@ -495,43 +541,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     pins,
     stops,
     delegateRecord,
-    delegateBackends: { claude: claudeBackend, agy: agyBackend, codex: codexBackend, codebuddy: codebuddyBackend, dsh: dshBackend, pi: piBackend, kirocli: kirocliBackend },
-    delegateAccounts: () => {
-      const out: SubagentAccountOption[] = [];
-      for (const a of accounts?.list().list ?? [{ id: DEFAULT_ID, label: '默认账号', name: null, loggedIn: true, isDefault: true }]) {
-        if (!a.loggedIn) continue;
-        const e = a as { api?: unknown; kiro?: unknown };
-        out.push({ backend: 'claude', id: a.id, label: a.label || a.name || (a.isDefault ? '默认账号' : a.id), group: e.kiro ? 'kiro' : e.api ? 'api' : 'claude' });
-      }
-      for (const a of agyAccounts?.list().list ?? []) {
-        if (a.loggedIn === false) continue;
-        out.push({ backend: 'agy', id: a.id, label: a.label || a.email || a.id, group: 'agy' });
-      }
-      for (const a of codexAccounts?.list().list ?? []) {
-        if (a.loggedIn === false) continue;
-        out.push({ backend: 'codex', id: a.id, label: a.label || a.email || (a.isDefault ? '默认账号' : a.id), group: 'codex' });
-      }
-      for (const a of codebuddyAccounts?.list().list ?? []) {
-        if (a.loggedIn === false) continue;
-        out.push({ backend: 'codebuddy', id: a.id, label: a.label || a.nickname || a.id, group: 'codebuddy' });
-      }
-      for (const a of dshAccounts?.list().list ?? []) {
-        if (a.loggedIn === false) continue;
-        out.push({ backend: 'dsh', id: a.id, label: a.label || a.email || (a.authMode === 'apiKey' ? (a.baseUrl ? `API Key · ${a.baseUrl}` : 'API Key') : a.id), group: 'dsh' });
-      }
-      for (const a of piAccounts?.list().list ?? []) {
-        if (!a.loggedIn) continue;
-        out.push({ backend: 'pi', id: a.id, label: a.label || a.email || a.providerName || a.id, group: 'pi', subscription: a.authType === 'oauth' });
-      }
-      // Kiro CLI：装了 kiro-cli 才列；账号就是 Kiro 账号（凭据不可用的不列）
-      if (kirocliCli.installed()) {
-        for (const a of accounts?.listKiroAccounts() ?? []) {
-          if (kirocliAccounts.check(a.id).usable === false || !kirocliAccounts.accountFor(a.id)) continue;
-          out.push({ backend: 'kirocli', id: a.id, label: a.label || a.id, group: 'kirocli' });
-        }
-      }
-      return out;
-    },
+    delegateBackends,
+    delegateAccounts,
+    delegateDefaultAccounts: () => store.state.delegateDefaultAccounts,
     timings: opts.timings,
     claudePath: opts.claudePath,
     configs: {
@@ -816,6 +828,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     },
   });
   piAccounts.init();
+  manager.recoverInterruptedDelegates();
   const previews = new Previews();
   const pricing = opts.pricing ?? new PricingService({ file: path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'pricing.json') });
   pricing.start?.();
@@ -1000,6 +1013,35 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     },
     delegateModels: (cwd, refresh, backend, account) =>
       ({ claude: claudeBackend, agy: agyBackend, codex: codexBackend, codebuddy: codebuddyBackend, dsh: dshBackend, pi: piBackend, kirocli: kirocliBackend } as const)[backend].models({ cwd, refresh, ...(account ? { accountId: account } : {}) }),
+    onDelegateDefaultChanged: (group: DelegateAccountGroup) => {
+      manager.notifySubagents();
+      switch (group) {
+        case 'claude':
+        case 'api':
+        case 'kiro':
+          manager.notifyAccount(false);
+          break;
+        case 'kirocli':
+          manager.notifyAccount(false);
+          manager.notifyKirocli();
+          break;
+        case 'agy':
+          manager.notifyAgy();
+          break;
+        case 'codex':
+          manager.notifyCodex();
+          break;
+        case 'codebuddy':
+          manager.notifyCodeBuddy();
+          break;
+        case 'dsh':
+          manager.notifyDsh();
+          break;
+        case 'pi':
+          manager.notifyPi();
+          break;
+      }
+    },
     port: () => actualPort,
     version: opts.version ?? readVersion(),
     webDist,

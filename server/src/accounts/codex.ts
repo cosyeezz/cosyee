@@ -16,7 +16,7 @@ import { type CodexAccountInfo, N } from '../delegate/codexProtocol.js';
 import { JsonRpcConnection } from '../delegate/jsonRpc.js';
 import { recordCodexRateLimits } from '../ledger/collect/codex.js';
 import { codexAccountsRoot, codexDefaultAccountHome, pathKey } from '../paths.js';
-import { ACCOUNT_ID_RE, HttpError, type StateStore, type StoredAccount } from '../workspaces.js';
+import { ACCOUNT_ID_RE, HttpError, effectiveDefaultAccount, type StateStore, type StoredAccount } from '../workspaces.js';
 import { codexAccountArgs, codexAccountEnv, ensureCodexHome } from './codex-env.js';
 import {
   CODEX_AUTH_FILE,
@@ -600,6 +600,8 @@ export class CodexAccounts implements CodexAccountSource {
       }
     }
     const { kept, hiddenIds } = this.partition();
+    const defId = effectiveDefaultAccount(this.deps.store.state.delegateDefaultAccounts.codex, kept);
+    for (const e of kept) if (e.id === defId) e.delegateDefault = true;
     return {
       installed: true,
       list: kept,
@@ -651,6 +653,7 @@ export class CodexAccounts implements CodexAccountSource {
     await safeRemoveAccountDir(a.dir, this.accountsRootFn());
     this.cache.delete(id);
     this.s.list = this.s.list.filter((x) => x.id !== id);
+    this.deps.store.clearDelegateDefaultAccount('codex', id);
     if (this.s.active === id) this.s.active = null;
   }
 

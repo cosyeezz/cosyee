@@ -1312,4 +1312,78 @@ describe('账号弹层分组与边界', () => {
     expect(menu()).toBeNull();
     expect(manager()).not.toBeNull();
   });
+
+  it('管理账号面板：展示委派默认徽标并可设为默认委派账号（Kiro 与 Kiro CLI 独立设置）', async () => {
+    let claudeDefault = 'default';
+    let kiroDefault = 'k1';
+    let kirocliDefault = 'k1';
+    let agyDefault = 'g1';
+    routes = {
+      'GET /api/accounts': () => ({
+        body: list([
+          entry({ id: 'default', name: 'cosyeey', active: true, isDefault: true, delegateDefault: claudeDefault === 'default' }),
+          entry({ id: 'a1', label: '工作', name: 'Bob', active: false, isDefault: false, delegateDefault: claudeDefault === 'a1' }),
+          entry({ id: 'a3', label: '没登录', name: null, plan: null, loggedIn: false, active: false, isDefault: false }),
+          entry({
+            id: 'k1', name: 'Kiro 一号', plan: 'Kiro', active: false, isDefault: false,
+            delegateDefault: kiroDefault === 'k1',
+            kiro: { method: 'builderId', proxy: 'ready', error: null, credential: 'ok', kirocli: true, kirocliDelegateDefault: kirocliDefault === 'k1' },
+          }),
+          entry({
+            id: 'k2', name: 'Kiro 二号', plan: 'Kiro', active: false, isDefault: false,
+            delegateDefault: kiroDefault === 'k2',
+            kiro: { method: 'builderId', proxy: 'ready', error: null, credential: 'ok', kirocli: true, kirocliDelegateDefault: kirocliDefault === 'k2' },
+          }),
+        ]),
+      }),
+      'GET /api/agy-accounts?refresh=1': () => ({
+        body: {
+          installed: true,
+          list: [
+            { id: 'g1', label: '', email: 'a@example.com', plan: 'Pro', loggedIn: true, active: true, isDefault: false, running: 0, delegateDefault: agyDefault === 'g1' },
+            { id: 'g2', label: '备用', email: 'b@example.com', plan: 'Pro', loggedIn: true, active: false, isDefault: false, running: 0, delegateDefault: agyDefault === 'g2' },
+          ],
+          login: null,
+        } satisfies AgyAccountList,
+      }),
+      'POST /api/delegate-default-account': (body) => {
+        const b = body as { group: string; accountId: string | null };
+        if (b.group === 'claude' && b.accountId) claudeDefault = b.accountId;
+        if (b.group === 'kiro' && b.accountId) kiroDefault = b.accountId;
+        if (b.group === 'kirocli' && b.accountId) kirocliDefault = b.accountId;
+        if (b.group === 'agy' && b.accountId) agyDefault = b.accountId;
+        return { body: { ok: true, group: b.group, accountId: b.accountId, defaultAccounts: {} } };
+      },
+    };
+    await openManager();
+
+    const delegateBadges = (c: HTMLElement | undefined) =>
+      [...(c?.querySelectorAll('.cz-acct-card__badge.is-delegate') ?? [])].map((el) => el.textContent);
+
+    // 默认账号显示「委派默认」徽标且不显示「设为委派默认」；未登录账号不显示
+    expect(delegateBadges(cardOf('Claude 订阅', 'cosyeey'))).toEqual(['委派默认']);
+    expect(btnIn(cardOf('Claude 订阅', 'cosyeey'), '设为委派默认')).toBeUndefined();
+    expect(btnIn(cardOf('Claude 订阅', '没登录'), '设为委派默认')).toBeUndefined();
+
+    // 把 Bob 设为 Claude 订阅委派默认
+    click(btnIn(cardOf('Claude 订阅', 'Bob'), '设为委派默认')!);
+    await flush();
+    expect(calls.find((c) => c.url === '/api/delegate-default-account')?.body).toEqual({ group: 'claude', accountId: 'a1' });
+    expect(delegateBadges(cardOf('Claude 订阅', 'Bob'))).toEqual(['委派默认']);
+    expect(delegateBadges(cardOf('Claude 订阅', 'cosyeey'))).toEqual([]);
+
+    // Kiro 一号同时有「委派默认」与「Kiro CLI 默认」，Kiro 二号有两个独立按钮
+    expect(delegateBadges(cardOf('Kiro', 'Kiro 一号'))).toEqual(['委派默认', 'Kiro CLI 默认']);
+    click(btnIn(cardOf('Kiro', 'Kiro 二号'), '设为 Kiro CLI 默认')!);
+    await flush();
+    expect(calls.filter((c) => c.url === '/api/delegate-default-account').at(-1)?.body).toEqual({ group: 'kirocli', accountId: 'k2' });
+    expect(delegateBadges(cardOf('Kiro', 'Kiro 二号'))).toEqual(['Kiro CLI 默认']);
+    expect(delegateBadges(cardOf('Kiro', 'Kiro 一号'))).toEqual(['委派默认']);
+
+    // Antigravity 设置委派默认
+    click(btnIn(cardOf('Antigravity', '备用'), '设为委派默认')!);
+    await flush();
+    expect(calls.filter((c) => c.url === '/api/delegate-default-account').at(-1)?.body).toEqual({ group: 'agy', accountId: 'g2' });
+    expect(delegateBadges(cardOf('Antigravity', '备用'))).toEqual(['委派默认']);
+  });
 });

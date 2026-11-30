@@ -1,7 +1,8 @@
 // 工作空间列表与持久化：~/.cosyee/state.json = { workspaces, current, unread }，原子写。
 import fs from 'node:fs';
 import path from 'node:path';
-import { DEFAULT_SUBAGENTS, DEFAULT_VIDEO_SETTINGS, DELEGATE_BACKEND_IDS, sanitizeDelegateTuning, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SUBAGENT_MODES, isCosyeeSkill, type AccountMode, type DelegateBackendId, type DelegateEffort, type Effort, type ModelAlias, type SessionConfig, type SkillMode, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentTypeOverrides, type ToolProfile, type VideoSettings, type Workspace } from '@cosyee/shared';
+import { DEFAULT_SUBAGENTS, DEFAULT_VIDEO_SETTINGS, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SUBAGENT_MODES, backendForGroup, isCosyeeSkill, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountMode, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type ModelAlias, type SessionConfig, type SkillMode, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentTypeOverrides, type ToolProfile, type VideoSettings, type Workspace } from '@cosyee/shared';
+import { readApiConfig } from './accounts/api-config.js';
 import { DEFAULT_EVOLVE_SKILLS } from './evolve/skill.js';
 import { cosyeeHome, isSafeId, normalizeDir, pathKey } from './paths.js';
 import { ToolProfiles, type ToolProfileState } from './toolProfiles.js';
@@ -63,8 +64,11 @@ export interface PersistedState {
     active: string | null;
     mode: AccountMode;
     sessions: Record<string, string>;
-    subagent: { claude: string };
+    /** @deprecated 旧版兜底字段，仅迁移读取，不再使用 */
+    subagent?: { claude: string };
   };
+  /** 各账号类型的默认委派账号 id（没设或对应账号不可用时回落为列表第一个） */
+  delegateDefaultAccounts: Partial<Record<DelegateAccountGroup, string>>;
   /** Antigravity（agy）额外账号（默认账号 = 本机系统凭据，不在列表里）；active 为 null 表示默认账号 */
   agyAccounts: { list: StoredAccount[]; active: string | null };
   /** Codex 额外账号（默认账号目录 = ~/.cosyee/codex-accounts/default，不在列表里）；active 为 null 表示默认账号 */
@@ -239,26 +243,65 @@ function isPlainObj(x: unknown): x is Record<string, unknown> {
   return !!x && typeof x === 'object' && !Array.isArray(x);
 }
 
-const ROUTE_ACCOUNT_RE = /^[A-Za-z0-9._-]{1,80}$/;
+export const ROUTE_ACCOUNT_RE = /^[A-Za-z0-9._-]{1,80}$/;
 
-/** 一条委派路线：后端 / 账号不合法返回 null；模型、强度不合法落回 null（= 默认）。claude 仅允许 Effort，agy/codex 允许 DelegateEffort */
-export function sanitizeRoute(v: unknown): SubagentRoute | null {
+export interface RouteSanitizeOptions {
+  /** 允许把旧格式（backend + accountId，无 group）迁移为新格式（backend + group） */
+  migrate?: boolean;
+  /** 迁移 backend='claude' 的旧路线时，根据账号 id 判定它实际所属类型（claude / api / kiro） */
+  claudeGroup?: (accountId: string) => 'claude' | 'api' | 'kiro';
+  /** 迁移旧路线时回调其原来的 accountId，供写入该类型的默认账号 */
+  onLegacyAccount?: (group: DelegateAccountGroup, accountId: string) => void;
+}
+
+/** 校验各账号类型的默认委派账号映射 */
+export function sanitizeDelegateDefaultAccounts(v: unknown): Partial<Record<DelegateAccountGroup, string>> {
+  const out: Partial<Record<DelegateAccountGroup, string>> = {};
+  if (!isPlainObj(v)) return out;
+  for (const group of DELEGATE_ACCOUNT_GROUPS) {
+    const id = v[group];
+    if (typeof id === 'string' && ROUTE_ACCOUNT_RE.test(id)) out[group] = id;
+  }
+  return out;
+}
+
+/** 从配置值与当前列表算出该账号类型生效的默认账号 id（没设或不在列表里则回落为列表第一个已登录账号 / 第一个账号） */
+export function effectiveDefaultAccount(
+  configured: string | undefined,
+  items: readonly { id: string; loggedIn?: boolean | null }[],
+): string | null {
+  if (configured && items.some((x) => x.id === configured)) return configured;
+  const firstLoggedIn = items.find((x) => x.loggedIn !== false);
+  return firstLoggedIn?.id ?? items[0]?.id ?? null;
+}
+
+/** 一条委派路线：类型（group）不合法返回 null；模型、强度不合法落回 null（= 默认）。claude 仅允许 Effort，kirocli 不支持强度 */
+export function sanitizeRoute(v: unknown, opts?: RouteSanitizeOptions): SubagentRoute | null {
   if (!isPlainObj(v)) return null;
-  if (!DELEGATE_BACKEND_IDS.includes(v.backend as DelegateBackendId)) return null;
-  if (typeof v.accountId !== 'string' || !ROUTE_ACCOUNT_RE.test(v.accountId)) return null;
-  const backend = v.backend as DelegateBackendId;
+  let group: DelegateAccountGroup | null = null;
+  if (isDelegateAccountGroup(v.group)) {
+    const expected = backendForGroup(v.group);
+    if (v.backend !== undefined && v.backend !== expected) return null;
+    group = v.group;
+  } else if (opts?.migrate && isDelegateBackendId(v.backend) && typeof v.accountId === 'string' && ROUTE_ACCOUNT_RE.test(v.accountId)) {
+    group = v.backend === 'claude' ? (opts.claudeGroup?.(v.accountId) ?? 'claude') : v.backend;
+    opts.onLegacyAccount?.(group, v.accountId);
+  } else {
+    return null;
+  }
+  const backend = backendForGroup(group);
   // Kiro CLI 没有思考强度参数
   const allowedEfforts: readonly string[] = backend === 'claude' ? EFFORT_IDS : backend === 'kirocli' ? [] : DELEGATE_EFFORTS;
   return {
     backend,
-    accountId: v.accountId,
+    group,
     model: typeof v.model === 'string' && DELEGATE_MODEL_RE.test(v.model) ? v.model : null,
     effort: typeof v.effort === 'string' && allowedEfforts.includes(v.effort) ? (v.effort as DelegateEffort) : null,
   };
 }
 
 /** 子代理配置：非法的字段落回默认值；agents 内的非法项或全 null 项直接丢弃 */
-export function sanitizeSubagents(v: unknown): SubagentConfig {
+export function sanitizeSubagents(v: unknown, opts?: RouteSanitizeOptions): SubagentConfig {
   const obj = (x: unknown): Record<string, unknown> => (isPlainObj(x) ? x : {});
   const root = obj(v);
   const native = obj(root.native);
@@ -266,12 +309,14 @@ export function sanitizeSubagents(v: unknown): SubagentConfig {
   const d = DEFAULT_SUBAGENTS;
   const checkAlias = (m: unknown): ModelAlias | null => (MODEL_ALIASES.includes(m as ModelAlias) ? (m as ModelAlias) : null);
   const nativeAgents = sanitizeAgentOverrides(native.agents, checkAlias);
+  // 先处理默认路线再处理各类型路线，确保迁移时默认路线的旧 accountId 优先成为该类型的默认账号
+  const defRoute = sanitizeRoute(delegate.default, opts);
   const routes: Record<string, SubagentRoute> = {};
   let count = 0;
   for (const [name, r] of Object.entries(obj(delegate.agents))) {
     if (count >= MAX_SUBAGENT_OVERRIDES) break;
     if (!AGENT_NAME_RE.test(name)) continue;
-    const route = sanitizeRoute(r);
+    const route = sanitizeRoute(r, opts);
     if (!route) continue;
     routes[name] = route;
     count++;
@@ -284,7 +329,7 @@ export function sanitizeSubagents(v: unknown): SubagentConfig {
       ...(nativeAgents ? { agents: nativeAgents } : {}),
     },
     delegate: {
-      default: sanitizeRoute(delegate.default),
+      default: defRoute,
       ...(count ? { agents: routes } : {}),
     },
   };
@@ -295,7 +340,7 @@ export function sanitizeSubagents(v: unknown): SubagentConfig {
  * kind 不是 native 的转成 delegate，默认路线用原来选的后端（Claude 用 subagent.claude 那个账号，agy 用当前账号），
  * 该后端的按类型覆盖搬成各类型自己的路线（没写的字段跟随该后端的默认）。codex 没有接入：退回原生。
  */
-function migrateLegacySubagents(old: Record<string, unknown>, raw: Record<string, unknown>): SubagentConfig {
+function migrateLegacySubagents(old: Record<string, unknown>, raw: Record<string, unknown>, opts: RouteSanitizeOptions): SubagentConfig {
   const obj = (x: unknown): Record<string, unknown> => (isPlainObj(x) ? x : {});
   const native = obj(old.native);
   const base = sanitizeSubagents({ mode: 'native', native, delegate: { default: null } });
@@ -314,25 +359,26 @@ function migrateLegacySubagents(old: Record<string, unknown>, raw: Record<string
   }
   if (!accountId) return base;
   const sec = obj(old[kind]);
-  const def = sanitizeRoute({ backend: kind, accountId, model: sec.model, effort: sec.effort });
+  const def = sanitizeRoute({ backend: kind, accountId, model: sec.model, effort: sec.effort }, opts);
   if (!def) return base;
   const agents: Record<string, unknown> = {};
   for (const [name, ov] of Object.entries(obj(sec.agents))) {
     const o = obj(ov);
-    agents[name] = { backend: kind, accountId, model: o.model ?? def.model, effort: o.effort ?? def.effort };
+    agents[name] = { backend: def.backend, group: def.group, model: o.model ?? def.model, effort: o.effort ?? def.effort };
   }
-  return sanitizeSubagents({ mode: 'delegate', native, delegate: { default: def, agents } });
+  return sanitizeSubagents({ mode: 'delegate', native, delegate: { default: def, agents } }, opts);
 }
 
-/** 从持久化对象读取子代理配置；旧版（kind 结构）转成新版；没有 subagents 时从更早的 agentModels + nativeAgents 迁移 */
-export function migrateSubagents(raw: Record<string, unknown>): SubagentConfig {
+/** 从持久化对象读取子代理配置；旧版（kind 结构或带 accountId 的旧路线）转成新版；没有 subagents 时从更早的 agentModels + nativeAgents 迁移 */
+export function migrateSubagents(raw: Record<string, unknown>, opts?: RouteSanitizeOptions): SubagentConfig {
+  const mOpts: RouteSanitizeOptions = { migrate: true, ...opts };
   if (isPlainObj(raw.subagents)) {
     const sub = raw.subagents;
-    if (sub.mode === undefined && sub.kind !== undefined) return migrateLegacySubagents(sub, raw);
-    return sanitizeSubagents(sub);
+    if (sub.mode === undefined && sub.kind !== undefined) return migrateLegacySubagents(sub, raw, mOpts);
+    return sanitizeSubagents(sub, mOpts);
   }
   const old = isPlainObj(raw.agentModels) ? raw.agentModels : {};
-  return migrateLegacySubagents({ kind: raw.nativeAgents === false ? 'agy' : 'native', native: old.claude, agy: old.agy }, raw);
+  return migrateLegacySubagents({ kind: raw.nativeAgents === false ? 'agy' : 'native', native: old.claude, agy: old.agy }, raw, mOpts);
 }
 
 const MODEL_ID_RE = /^[A-Za-z0-9._\[\]-]{1,100}$/;
@@ -341,7 +387,7 @@ const IDENTITY_HASH_RE = /^[0-9a-f]{64}$/;
 function emptyState(): PersistedState {
   const subagents = structuredClone(DEFAULT_SUBAGENTS);
   const profiles = ToolProfiles.migrate({ subagents, disabledTools: [], disabledAgents: [] });
-  return { workspaces: [], current: null, unread: {}, defaults: null, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveSkills: [...DEFAULT_EVOLVE_SKILLS], sessionConfigs: {}, forks: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, mode: 'switch', sessions: {}, subagent: { claude: 'default' } }, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {} };
+  return { workspaces: [], current: null, unread: {}, defaults: null, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveSkills: [...DEFAULT_EVOLVE_SKILLS], sessionConfigs: {}, forks: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, mode: 'switch', sessions: {} }, delegateDefaultAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {} };
 }
 
 function entries(v: unknown): [string, Record<string, unknown>][] {
@@ -431,59 +477,7 @@ function sanitize(raw: unknown): PersistedState {
     }
   }
   s.compactWindow = sanitizeCompactWindow(o.compactWindow);
-  s.subagents = migrateSubagents(o);
-  let rawProfiles: Partial<ToolProfileState> | undefined;
-  if (isPlainObj(o.toolProfiles) && typeof o.currentProfile === 'string') {
-    const toolProfiles: Record<string, ToolProfile> = {};
-    for (const [id, v] of Object.entries(o.toolProfiles)) {
-      if (!id || id.length > 64 || !isPlainObj(v)) continue;
-      const disabledTools: string[] = [];
-      if (Array.isArray(v.disabledTools)) {
-        for (const t of v.disabledTools) {
-          if (typeof t === 'string' && TOOL_NAME_RE.test(t) && !disabledTools.includes(t)) disabledTools.push(t);
-        }
-      }
-      const disabledAgents: string[] = [];
-      if (Array.isArray(v.disabledAgents)) {
-        for (const t of v.disabledAgents) {
-          if (typeof t === 'string' && AGENT_NAME_RE.test(t) && !disabledAgents.includes(t)) disabledAgents.push(t);
-        }
-      }
-      toolProfiles[id] = {
-        subagents: sanitizeSubagents(v.subagents),
-        disabledTools,
-        disabledAgents,
-      };
-    }
-    const sessionProfiles: Record<string, string> = {};
-    if (isPlainObj(o.sessionProfiles)) {
-      for (const [sid, pid] of Object.entries(o.sessionProfiles)) {
-        if (isSafeId(sid) && typeof pid === 'string') sessionProfiles[sid] = pid;
-      }
-    }
-    rawProfiles = {
-      toolProfiles,
-      currentProfile: o.currentProfile,
-      legacyProfile: typeof o.legacyProfile === 'string' ? o.legacyProfile : null,
-      sessionProfiles,
-    };
-  }
-  const migratedProfiles = ToolProfiles.migrate(
-    { subagents: s.subagents, disabledTools: s.disabledTools, disabledAgents: s.disabledAgents },
-    rawProfiles,
-  );
-  s.toolProfiles = migratedProfiles.toolProfiles;
-  s.currentProfile = migratedProfiles.currentProfile;
-  s.legacyProfile = migratedProfiles.legacyProfile;
-  s.sessionProfiles = migratedProfiles.sessionProfiles;
-  // 旧平铺字段保持为当前快照的镜像，兼容旧版客户端直接读取 state.json
-  const curProf = migratedProfiles.toolProfiles[migratedProfiles.currentProfile]!;
-  s.subagents = structuredClone(curProf.subagents);
-  s.disabledTools = [...curProf.disabledTools];
-  s.disabledAgents = [...curProf.disabledAgents];
-  s.video = sanitizeVideoSettings(o.video, DEFAULT_VIDEO_SETTINGS);
-  s.delegateTuning = sanitizeDelegateTuning(o.delegateTuning);
-  s.delegateProbe = sanitizeDelegateProbe(o.delegateProbe);
+  // 先读 accounts.list，供下面迁移旧路线（backend='claude' + accountId）判定账号实际类型（claude / api / kiro）
   const acc = o.accounts as Record<string, unknown> | undefined;
   if (acc && typeof acc === 'object') {
     if (Array.isArray(acc.list)) {
@@ -507,16 +501,88 @@ function sanitize(raw: unknown): PersistedState {
         if (v === 'default' || s.accounts.list.some((x) => x.id === v)) s.accounts.sessions[sid] = v;
       }
     }
-    if (acc.subagent === undefined) {
-      // 老数据没有 subagent：迁移当时取主代理的 active 账号，没有就 'default'
-      s.accounts.subagent.claude = s.accounts.active ?? 'default';
-    } else if (acc.subagent && typeof acc.subagent === 'object' && !Array.isArray(acc.subagent)) {
-      const cid = (acc.subagent as Record<string, unknown>).claude;
-      if (typeof cid === 'string' && (cid === 'default' || s.accounts.list.some((x) => x.id === cid))) {
-        s.accounts.subagent.claude = cid;
+  }
+  s.delegateDefaultAccounts = sanitizeDelegateDefaultAccounts(o.delegateDefaultAccounts);
+  const claudeGroupOf = (accountId: string): 'claude' | 'api' | 'kiro' => {
+    if (accountId === 'default') return 'claude';
+    const found = s.accounts.list.find((x) => x.id === accountId);
+    if (!found) return 'claude';
+    const api = readApiConfig(found.dir);
+    if (api?.kiro) return 'kiro';
+    if (api) return 'api';
+    return 'claude';
+  };
+  const routeMigrateOpts: RouteSanitizeOptions = {
+    migrate: true,
+    claudeGroup: claudeGroupOf,
+    onLegacyAccount: (group, accountId) => {
+      if (!s.delegateDefaultAccounts[group]) s.delegateDefaultAccounts[group] = accountId;
+    },
+  };
+  let rawProfiles: Partial<ToolProfileState> | undefined;
+  if (isPlainObj(o.toolProfiles) && typeof o.currentProfile === 'string') {
+    const toolProfiles: Record<string, ToolProfile> = {};
+    // 当前快照优先迁移，确保其旧路线的 accountId 优先成为对应类型的默认账号
+    const profEntries = Object.entries(o.toolProfiles);
+    profEntries.sort(([a], [b]) => (a === o.currentProfile ? -1 : b === o.currentProfile ? 1 : 0));
+    for (const [id, v] of profEntries) {
+      if (!id || id.length > 64 || !isPlainObj(v)) continue;
+      const disabledTools: string[] = [];
+      if (Array.isArray(v.disabledTools)) {
+        for (const t of v.disabledTools) {
+          if (typeof t === 'string' && TOOL_NAME_RE.test(t) && !disabledTools.includes(t)) disabledTools.push(t);
+        }
+      }
+      const disabledAgents: string[] = [];
+      if (Array.isArray(v.disabledAgents)) {
+        for (const t of v.disabledAgents) {
+          if (typeof t === 'string' && AGENT_NAME_RE.test(t) && !disabledAgents.includes(t)) disabledAgents.push(t);
+        }
+      }
+      toolProfiles[id] = {
+        subagents: sanitizeSubagents(v.subagents, routeMigrateOpts),
+        disabledTools,
+        disabledAgents,
+      };
+    }
+    const sessionProfiles: Record<string, string> = {};
+    if (isPlainObj(o.sessionProfiles)) {
+      for (const [sid, pid] of Object.entries(o.sessionProfiles)) {
+        if (isSafeId(sid) && typeof pid === 'string') sessionProfiles[sid] = pid;
       }
     }
+    rawProfiles = {
+      toolProfiles,
+      currentProfile: o.currentProfile,
+      legacyProfile: typeof o.legacyProfile === 'string' ? o.legacyProfile : null,
+      sessionProfiles,
+    };
   }
+  s.subagents = migrateSubagents(o, routeMigrateOpts);
+  // 旧的 accounts.subagent.claude 兜底字段：迁移时若对应类型还没有默认账号就用它，之后不再读取
+  if (acc && isPlainObj(acc.subagent)) {
+    const cid = acc.subagent.claude;
+    if (typeof cid === 'string' && ROUTE_ACCOUNT_RE.test(cid) && (cid === 'default' || s.accounts.list.some((x) => x.id === cid))) {
+      const g = claudeGroupOf(cid);
+      if (!s.delegateDefaultAccounts[g]) s.delegateDefaultAccounts[g] = cid;
+    }
+  }
+  const migratedProfiles = ToolProfiles.migrate(
+    { subagents: s.subagents, disabledTools: s.disabledTools, disabledAgents: s.disabledAgents },
+    rawProfiles,
+  );
+  s.toolProfiles = migratedProfiles.toolProfiles;
+  s.currentProfile = migratedProfiles.currentProfile;
+  s.legacyProfile = migratedProfiles.legacyProfile;
+  s.sessionProfiles = migratedProfiles.sessionProfiles;
+  // 旧平铺字段保持为当前快照的镜像，兼容旧版客户端直接读取 state.json
+  const curProf = migratedProfiles.toolProfiles[migratedProfiles.currentProfile]!;
+  s.subagents = structuredClone(curProf.subagents);
+  s.disabledTools = [...curProf.disabledTools];
+  s.disabledAgents = [...curProf.disabledAgents];
+  s.video = sanitizeVideoSettings(o.video, DEFAULT_VIDEO_SETTINGS);
+  s.delegateTuning = sanitizeDelegateTuning(o.delegateTuning);
+  s.delegateProbe = sanitizeDelegateProbe(o.delegateProbe);
   const agy = o.agyAccounts as Record<string, unknown> | undefined;
   if (agy && typeof agy === 'object') {
     if (Array.isArray(agy.list)) {
@@ -744,6 +810,29 @@ export class StateStore {
     (this.data.delegateProbe ??= {})[backend] = r;
     this.save();
     return { ...r };
+  }
+
+  /** 读取各账号类型的默认委派账号（副本） */
+  getDelegateDefaultAccounts(): Partial<Record<DelegateAccountGroup, string>> {
+    return { ...this.data.delegateDefaultAccounts };
+  }
+
+  /** 设置或清除某账号类型的默认委派账号并落盘 */
+  setDelegateDefaultAccount(group: DelegateAccountGroup, accountId: string | null): Partial<Record<DelegateAccountGroup, string>> {
+    if (!accountId) {
+      delete this.data.delegateDefaultAccounts[group];
+    } else {
+      this.data.delegateDefaultAccounts[group] = accountId;
+    }
+    this.save();
+    return { ...this.data.delegateDefaultAccounts };
+  }
+
+  /** 账号被删除时，若它是该类型的默认委派账号则清掉（不自动落盘，随移除操作一起 save） */
+  clearDelegateDefaultAccount(group: DelegateAccountGroup, accountId: string): boolean {
+    if (this.data.delegateDefaultAccounts[group] !== accountId) return false;
+    delete this.data.delegateDefaultAccounts[group];
+    return true;
   }
 
   /** 修改后调用，异步原子落盘（不阻塞调用方）。 */

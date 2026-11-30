@@ -67,17 +67,17 @@ describe('配置校验与落盘（agents 类型覆写）', () => {
         },
       },
       delegate: {
-        default: { backend: 'claude', accountId: 'default', model: 'sonnet', effort: 'medium' },
+        default: { backend: 'claude', group: 'claude', model: 'sonnet', effort: 'medium' },
         agents: {
-          'my-agent': { backend: 'claude', accountId: 'default', model: 'opus', effort: null },
-          'plugin:review': { backend: 'claude', accountId: 'acc1', model: 'sonnet', effort: 'max' },
-          Explore: { backend: 'agy', accountId: 'agy1', model: 'gemini-3-flash', effort: 'low' },
-          'too-long': { backend: 'agy', accountId: 'agy1', model: 'a'.repeat(121), effort: null },
-          'max-len': { backend: 'agy', accountId: 'agy1', model: 'a'.repeat(120), effort: null },
-          'with-space': { backend: 'agy', accountId: 'agy1', model: 'bad model', effort: 'high' },
-          'bad-backend': { backend: 'unknown', accountId: 'x', model: null, effort: null },
-          'bad-account': { backend: 'claude', accountId: 'bad id!', model: null, effort: null },
-          'bad name': { backend: 'claude', accountId: 'default', model: 'opus', effort: null },
+          'my-agent': { backend: 'claude', group: 'claude', model: 'opus', effort: null },
+          'plugin:review': { backend: 'claude', group: 'api', model: 'sonnet', effort: 'max' },
+          Explore: { backend: 'agy', group: 'agy', model: 'gemini-3-flash', effort: 'low' },
+          'too-long': { backend: 'agy', group: 'agy', model: 'a'.repeat(121), effort: null },
+          'max-len': { backend: 'agy', group: 'agy', model: 'a'.repeat(120), effort: null },
+          'with-space': { backend: 'agy', group: 'agy', model: 'bad model', effort: 'high' },
+          'bad-backend': { backend: 'unknown', group: 'unknown', model: null, effort: null },
+          'bad-group': { backend: 'claude', group: 'agy', model: null, effort: null },
+          'bad name': { backend: 'claude', group: 'claude', model: 'opus', effort: null },
         },
       },
     };
@@ -88,12 +88,12 @@ describe('配置校验与落盘（agents 类型覆写）', () => {
       Plan: { model: null, effort: 'high' },
     });
     expect(parsed!.delegate.agents).toEqual({
-      'my-agent': { backend: 'claude', accountId: 'default', model: 'opus', effort: null },
-      'plugin:review': { backend: 'claude', accountId: 'acc1', model: 'sonnet', effort: 'max' },
-      Explore: { backend: 'agy', accountId: 'agy1', model: 'gemini-3-flash', effort: 'low' },
-      'too-long': { backend: 'agy', accountId: 'agy1', model: null, effort: null },
-      'max-len': { backend: 'agy', accountId: 'agy1', model: 'a'.repeat(120), effort: null },
-      'with-space': { backend: 'agy', accountId: 'agy1', model: null, effort: 'high' },
+      'my-agent': { backend: 'claude', group: 'claude', model: 'opus', effort: null },
+      'plugin:review': { backend: 'claude', group: 'api', model: 'sonnet', effort: 'max' },
+      Explore: { backend: 'agy', group: 'agy', model: 'gemini-3-flash', effort: 'low' },
+      'too-long': { backend: 'agy', group: 'agy', model: null, effort: null },
+      'max-len': { backend: 'agy', group: 'agy', model: 'a'.repeat(120), effort: null },
+      'with-space': { backend: 'agy', group: 'agy', model: null, effort: 'high' },
     });
   });
 
@@ -260,10 +260,10 @@ describe('GET / POST /api/subagents?cwd= 与代理类型列表', () => {
         ...structuredClone(DEFAULT_SUBAGENTS),
         mode: 'delegate',
         delegate: {
-          default: { backend: 'claude', accountId: 'default', model: 'sonnet', effort: 'medium' },
+          default: { backend: 'claude', group: 'claude', model: 'sonnet', effort: 'medium' },
           agents: {
-            Explore: { backend: 'claude', accountId: 'default', model: 'haiku', effort: 'low' },
-            'bad name': { backend: 'claude', accountId: 'default', model: 'opus', effort: 'high' } as any,
+            Explore: { backend: 'claude', group: 'claude', model: 'haiku', effort: 'low' },
+            'bad name': { backend: 'claude', group: 'claude', model: 'opus', effort: 'high' } as any,
           },
         },
       };
@@ -276,7 +276,7 @@ describe('GET / POST /api/subagents?cwd= 与代理类型列表', () => {
       const body = (await postRes.json()) as { ok: boolean; state: SubagentState };
       expect(body.ok).toBe(true);
       expect(body.state.config.delegate.agents).toEqual({
-        Explore: { backend: 'claude', accountId: 'default', model: 'haiku', effort: 'low' },
+        Explore: { backend: 'claude', group: 'claude', model: 'haiku', effort: 'low' },
       });
       expect(body.state.agents?.some((a) => a.name === 'reviewer')).toBe(true);
       expect(body.state.disabledAgents).toEqual(['Explore', 'reviewer']);
@@ -643,7 +643,7 @@ describe('多窗口同步（subagents.changed 广播）', () => {
     await manager.setSubagents({
       ...structuredClone(DEFAULT_SUBAGENTS),
       mode: 'delegate',
-      delegate: { default: { backend: 'claude', accountId: 'default', model: null, effort: null } },
+      delegate: { default: { backend: 'claude', group: 'claude', model: null, effort: null } },
     });
     expect(countSub()).toBe(1);
 
@@ -820,7 +820,7 @@ describe('登录检测（防抖动）与 fallbackReason', () => {
     const delegateCfg = (backend: 'claude' | 'agy'): SubagentConfig => ({
       ...structuredClone(DEFAULT_SUBAGENTS),
       mode: 'delegate',
-      delegate: { default: { backend, accountId: 'default', model: null, effort: null } },
+      delegate: { default: { backend, group: backend, model: null, effort: null } },
     });
 
     // 1. 选 claude 但未登录 -> 退回 native，带 fallbackReason

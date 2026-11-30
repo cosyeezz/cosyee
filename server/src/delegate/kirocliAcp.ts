@@ -462,6 +462,16 @@ export const kirocliAcpFlavor: AcpFlavor = {
         if (model) noteCompact(account, compactStateOf(account).windows, model, w);
       },
     }),
+
+  onForgetSession(accountId, sessionId) {
+    promptBySession.delete(sessionId);
+    for (const key of [...compactStates.keys()]) {
+      try {
+        const parsed = JSON.parse(key) as [string, string | null];
+        if (parsed[0] === accountId) compactStates.delete(key);
+      } catch { /* ignore */ }
+    }
+  },
 };
 
 let shared: AcpPool | null = null;

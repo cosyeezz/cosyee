@@ -14,7 +14,7 @@ import { killTree, spawnSpec } from '../claude/bin.js';
 import { resolveAgy } from '../delegate/agy.js';
 import { agyAccountsRoot, isSessionUuid, pathKey } from '../paths.js';
 import { type Json, LineSplitter } from '../transcript.js';
-import { ACCOUNT_ID_RE, HttpError, type StateStore, type StoredAccount } from '../workspaces.js';
+import { ACCOUNT_ID_RE, HttpError, effectiveDefaultAccount, type StateStore, type StoredAccount } from '../workspaces.js';
 import { agyAccountArgs, agyAccountEnv, agyLoginEnv } from './agy-env.js';
 import { type AgyStatus, fetchAgyStatus, findLsPort } from './agy-status.js';
 import { hashEmail, lstat, mkdirPrivate, replaceAuthFiles as replaceAuthFilesIn, retrySilently, safeRemoveAccountDir, safeRemoveTreeSync } from './fs.js';
@@ -464,6 +464,8 @@ export class AgyAccounts {
       return { installed: false, list: [], login: null };
     }
     const { kept, hiddenIds } = this.partition({ probe: true, refresh: opts.refresh });
+    const defId = effectiveDefaultAccount(this.deps.store.state.delegateDefaultAccounts.agy, kept);
+    for (const e of kept) if (e.id === defId) e.delegateDefault = true;
     return {
       installed: true,
       list: kept,
@@ -846,6 +848,7 @@ export class AgyAccounts {
     await this.waitDirCleanups(a.dir);
     await safeRemoveAccountDir(a.dir, agyAccountsRoot());
     this.s.list = this.s.list.filter((x) => x.id !== id);
+    this.deps.store.clearDelegateDefaultAccount('agy', id);
     this.bumpGen(id);
     this.cache.delete(id);
     this.syncActive();

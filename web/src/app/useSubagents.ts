@@ -1,6 +1,9 @@
 // 子代理全局状态管理：读取、乐观更新、竞态保护、异常结构防御与失败回滚。
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { SUBAGENT_MODES, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentState } from '@cosyee/shared';
+import {
+  SUBAGENT_MODES, isDelegateAccountGroup,
+  type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentState,
+} from '@cosyee/shared';
 import { api } from '../core/api';
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -9,7 +12,7 @@ const isMode = (x: unknown): x is SubagentMode => typeof x === 'string' && (SUBA
 const isRoute = (x: unknown): x is SubagentRoute =>
   isObj(x)
   && typeof x.backend === 'string'
-  && typeof x.accountId === 'string'
+  && isDelegateAccountGroup(x.group)
   && (x.model === null || typeof x.model === 'string')
   && (x.effort === null || typeof x.effort === 'string');
 
@@ -27,12 +30,12 @@ export function isSubagentState(x: unknown): x is SubagentState {
 }
 
 const hasAccount = (state: SubagentState, route: SubagentRoute | null | undefined): boolean =>
-  !!route && state.accounts.some((a) => a.backend === route.backend && a.id === route.accountId);
+  !!route && state.accounts.some((a) => a.group === route.group);
 
-/** 两条路线指向同一个后端 / 账号 / 模型（可用性与思考强度无关）；两边都没选也算相同 */
+/** 两条路线指向同一个账号类型 / 后端 / 模型（可用性与思考强度无关）；两边都没选也算相同 */
 const sameTarget = (a: SubagentRoute | null | undefined, b: SubagentRoute | null | undefined): boolean =>
   a && b
-    ? a.backend === b.backend && a.accountId === b.accountId && (a.model ?? null) === (b.model ?? null)
+    ? a.group === b.group && a.backend === b.backend && (a.model ?? null) === (b.model ?? null)
     : !a && !b;
 
 /** routeStatus 的 key（'default' / `agent:<类型名>`）在配置里对应的路线 */

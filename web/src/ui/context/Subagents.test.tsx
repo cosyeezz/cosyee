@@ -33,10 +33,10 @@ const agyList: DelegateModelList = {
 };
 
 const sampleAccounts: SubagentAccountOption[] = [
-  { backend: 'claude', id: 'default', label: 'cosyeey', group: 'claude' },
-  { backend: 'claude', id: 'api-1', label: '官方 API', group: 'api' },
-  { backend: 'claude', id: 'kiro-1', label: 'Kiro 代理', group: 'kiro' },
-  { backend: 'agy', id: 'agy-1', label: 'alex@example.com', group: 'agy' },
+  { backend: 'claude', id: 'default', label: 'cosyeey', group: 'claude', delegateDefault: true },
+  { backend: 'claude', id: 'api-1', label: '官方 API', group: 'api', delegateDefault: true },
+  { backend: 'claude', id: 'kiro-1', label: 'Kiro 代理', group: 'kiro', delegateDefault: true },
+  { backend: 'agy', id: 'agy-1', label: 'alex@example.com', group: 'agy', delegateDefault: true },
 ];
 
 const sampleTypes: SubagentTypeInfo[] = [
@@ -112,14 +112,14 @@ describe('子代理 · 原生与委派切换', () => {
     expect(host.textContent).toContain('委派工具 关');
   });
 
-  it('切到委派且 default 为 null 时，自动选 state.accounts 第一个可用账号作为默认路线；键盘方向键也可切换', () => {
+  it('切到委派且 default 为 null 时，自动选 state.accounts 第一个可用账号的类型作为默认路线；键盘方向键也可切换', () => {
     const p = mount();
     act(() => radioBy('委派').click());
     expect(p.onChange).toHaveBeenLastCalledWith({
       ...DEFAULT_SUBAGENTS,
       mode: 'delegate',
       delegate: {
-        default: { backend: 'claude', accountId: 'default', model: null, effort: null },
+        default: { backend: 'claude', group: 'claude', model: null, effort: null },
       },
     });
 
@@ -132,7 +132,7 @@ describe('子代理 · 原生与委派切换', () => {
       ...DEFAULT_SUBAGENTS,
       mode: 'delegate',
       delegate: {
-        default: { backend: 'claude', accountId: 'default', model: null, effort: null },
+        default: { backend: 'claude', group: 'claude', model: null, effort: null },
       },
     });
   });
@@ -180,7 +180,7 @@ describe('子代理 · 原生与委派切换', () => {
       state: mkState({
         config: withCfg({
           mode: 'delegate',
-          delegate: { default: { backend: 'agy', accountId: 'agy-1', model: 'neon', effort: 'high' } },
+          delegate: { default: { backend: 'agy', group: 'agy', model: 'neon', effort: 'high' } },
         }),
         effective: 'native',
         fallbackReason: '委派工具已在工具面板停用',
@@ -208,48 +208,58 @@ describe('子代理 · 原生与委派切换', () => {
   });
 });
 
-describe('子代理 · 委派默认路线与账号分组', () => {
+describe('子代理 · 委派默认路线与账号类型选择', () => {
   const delegateCfg = (over?: Partial<SubagentConfig['delegate']>): SubagentConfig => ({
     ...DEFAULT_SUBAGENTS,
     mode: 'delegate',
     delegate: {
-      default: { backend: 'claude', accountId: 'default', model: 'opus', effort: 'high' },
+      default: { backend: 'claude', group: 'claude', model: 'opus', effort: 'high' },
       ...over,
     },
   });
 
-  it('账号菜单按 group 分组并只列出 state.accounts；换到不同后端账号时 model / effort 置为 null', () => {
+  it('账号类型菜单展示全部类型（带账号数与默认账号名，无账号类型置灰提示）；换到不同后端类型时 model / effort 置为 null；显示故障自动切换提示', () => {
     const p = mount({
       state: mkState({
         config: delegateCfg(),
         accounts: [
           { backend: 'claude', id: 'default', label: 'cosyeey', group: 'claude' },
+          { backend: 'claude', id: 'c2', label: '备用号', group: 'claude', delegateDefault: true },
           { backend: 'claude', id: 'api-1', label: '官方 API', group: 'api' },
           { backend: 'agy', id: 'agy-1', label: 'alex@example.com', group: 'agy' },
         ],
+        defaultAccounts: { claude: 'c2', api: 'api-1', agy: 'agy-1' },
       }),
     });
     expect(host.textContent).toContain('委派工具 开');
     expect(host.textContent).toContain('Agent 工具 关');
+    expect(host.textContent).toContain('失败会自动切换同类型其它账号并续接原会话');
 
-    open('默认委派账号');
-    // 只出现有账号的分组（没有 Kiro），且只列 state.accounts
-    expect(menuTexts()).toEqual(['Claude 订阅', 'API', 'Antigravity']);
-    expect(labels()).toEqual(['cosyeey', '官方 API', 'alex@example.com']);
+    open('默认委派账号类型');
+    expect(labels()).toEqual(['Claude 订阅', 'API', 'Kiro', 'Antigravity', 'Codex', 'CodeBuddy', 'DeepSeek', 'Pi', 'Kiro CLI']);
+    const claudeRow = rows().find((r) => r.querySelector('.cz-menu__label')!.textContent === 'Claude 订阅')!;
+    expect(claudeRow.textContent).toContain('2 个账号 · 默认 备用号');
+    expect(claudeRow.getAttribute('aria-disabled')).toBeNull();
+    const kiroRow = rows().find((r) => r.querySelector('.cz-menu__label')!.textContent === 'Kiro')!;
+    expect(kiroRow.textContent).toContain('暂无可用账号');
+    expect(kiroRow.getAttribute('aria-disabled')).toBe('true');
 
-    // 换到 Antigravity 账号：后端不同，model / effort 置 null
-    pick('alex@example.com');
-    expect(p.onChange).toHaveBeenLastCalledWith(
+    // 换到 Antigravity 类型：后端不同，model / effort 置 null，提交不含 accountId
+    pick('Antigravity');
+    const emitted = (p.onChange as ReturnType<typeof vi.fn>).mock.calls.at(-1)![0] as SubagentConfig;
+    expect(emitted).toEqual(
       delegateCfg({
-        default: { backend: 'agy', accountId: 'agy-1', model: null, effort: null },
+        default: { backend: 'agy', group: 'agy', model: null, effort: null },
       }),
     );
+    expect('accountId' in emitted.delegate.default!).toBe(false);
   });
 
-  it('Claude 委派默认行：选模型与强度（含「跟随主会话」），打开菜单按需拉取该账号模型', () => {
+  it('Claude 委派默认行：选模型与强度（含「跟随主会话」），打开菜单按该类型默认账号拉取模型', () => {
     const p = mount({
       state: mkState({
-        config: delegateCfg({ default: { backend: 'claude', accountId: 'api-1', model: null, effort: null } }),
+        config: delegateCfg({ default: { backend: 'claude', group: 'api', model: null, effort: null } }),
+        defaultAccounts: { api: 'api-1' },
       }),
     });
     open('默认委派模型');
@@ -258,21 +268,22 @@ describe('子代理 · 委派默认路线与账号分组', () => {
     expect(labels()).toContain('Opus 5.5');
     pick('Opus 5.5');
     expect(p.onChange).toHaveBeenLastCalledWith(
-      delegateCfg({ default: { backend: 'claude', accountId: 'api-1', model: 'opus', effort: null } }),
+      delegateCfg({ default: { backend: 'claude', group: 'api', model: 'opus', effort: null } }),
     );
 
     open('默认委派思考强度');
     expect(labels()[0]).toBe('跟随主会话');
     pick('高');
     expect(p.onChange).toHaveBeenLastCalledWith(
-      delegateCfg({ default: { backend: 'claude', accountId: 'api-1', model: null, effort: 'high' } }),
+      delegateCfg({ default: { backend: 'claude', group: 'api', model: null, effort: 'high' } }),
     );
   });
 
-  it('Antigravity 委派默认行：选模型；模型无 efforts 时隐藏思考强度菜单；打开未缓存菜单时按需拉取并可刷新', () => {
+  it('Antigravity 委派默认行：选模型；模型无 efforts 时隐藏思考强度菜单；打开未缓存菜单时按默认账号拉取并可刷新', () => {
     const p = mount({
       state: mkState({
-        config: delegateCfg({ default: { backend: 'agy', accountId: 'agy-1', model: 'neon', effort: 'high' } }),
+        config: delegateCfg({ default: { backend: 'agy', group: 'agy', model: 'neon', effort: 'high' } }),
+        defaultAccounts: { agy: 'agy-1' },
       }),
     });
     expect(host.querySelector('[aria-label^="默认委派思考强度："]')).not.toBeNull();
@@ -281,7 +292,7 @@ describe('子代理 · 委派默认路线与账号分组', () => {
     expect(rows()[0]!.textContent).toContain('跟随后端默认：Gemini Neon');
     pick('Orchestrator');
     expect(p.onChange).toHaveBeenLastCalledWith(
-      delegateCfg({ default: { backend: 'agy', accountId: 'agy-1', model: 'orch', effort: null } }),
+      delegateCfg({ default: { backend: 'agy', group: 'agy', model: 'orch', effort: null } }),
     );
 
     // 切到无 efforts 的 Orchestrator 后，强度下拉隐藏
@@ -294,7 +305,8 @@ describe('子代理 · 委派默认路线与账号分组', () => {
         subagents={{
           ...p,
           state: mkState({
-            config: delegateCfg({ default: { backend: 'agy', accountId: 'agy-1', model: 'orch', effort: null } }),
+            config: delegateCfg({ default: { backend: 'agy', group: 'agy', model: 'orch', effort: null } }),
+            defaultAccounts: { agy: 'agy-1' },
           }),
         }}
       />,
@@ -306,7 +318,8 @@ describe('子代理 · 委派默认路线与账号分组', () => {
     host.remove();
     const p2 = mount({
       state: mkState({
-        config: delegateCfg({ default: { backend: 'agy', accountId: 'agy-1', model: 'old-model', effort: null } }),
+        config: delegateCfg({ default: { backend: 'agy', group: 'agy', model: 'old-model', effort: null } }),
+        defaultAccounts: { agy: 'agy-1' },
       }),
       delegateModels: { 'agy:agy-1': { list: null, error: '未安装 agy', loading: false } },
     });
@@ -325,10 +338,10 @@ describe('子代理 · 路线可用性标注', () => {
     ...DEFAULT_SUBAGENTS,
     mode: 'delegate',
     delegate: {
-      default: { backend: 'claude', accountId: 'default', model: null, effort: null },
+      default: { backend: 'claude', group: 'claude', model: null, effort: null },
       agents: {
-        Explore: { backend: 'agy', accountId: 'agy-1', model: 'neon', effort: 'low' },
-        Plan: { backend: 'claude', accountId: 'api-1', model: null, effort: null },
+        Explore: { backend: 'agy', group: 'agy', model: 'neon', effort: 'low' },
+        Plan: { backend: 'claude', group: 'api', model: null, effort: null },
       },
     },
   };
@@ -349,7 +362,7 @@ describe('子代理 · 路线可用性标注', () => {
     expect(alert.textContent).toContain('跟随默认路线的子代理可能派发失败');
     expect(host.querySelector('.cz-sub__route-head')!.textContent).toContain('不可用');
     expect(host.querySelector('.cz-sub__route-down')!.textContent).toBe('Opus 每周额度已用完，约 4h 后重置');
-    expect(fold().textContent).toContain('默认路线不可用 · cosyeey');
+    expect(fold().textContent).toContain('默认路线不可用 · Claude 订阅');
 
     rerender(p, mkState({ config: cfg, agents: sampleTypes, routeStatus: { default: { ok: true } } }));
     expect(host.querySelector('.cz-sub__banner')).toBeNull();
@@ -467,7 +480,7 @@ describe('子代理 · 代理类型列表与单独路线', () => {
           state: mkState({
             config: withCfg({
               mode: 'delegate',
-              delegate: { default: { backend: 'claude', accountId: 'default', model: null, effort: null } },
+              delegate: { default: { backend: 'claude', group: 'claude', model: null, effort: null } },
             }),
             agents: sampleTypes,
             disabledAgents: ['sec-scan'],
@@ -478,15 +491,15 @@ describe('子代理 · 代理类型列表与单独路线', () => {
     expect(names()).toEqual(['Explore', 'Plan', 'code-reviewer', 'sec-scan']);
   });
 
-  it('委派类型行：选择独立账号与模型；选「跟随默认」删掉该类型覆盖；显示 routeFallbacks 回落标注', () => {
+  it('委派类型行：选择独立账号类型与模型；选「跟随默认」删掉该类型覆盖；显示 routeFallbacks 回落标注', () => {
     const cfg: SubagentConfig = {
       ...DEFAULT_SUBAGENTS,
       mode: 'delegate',
       delegate: {
-        default: { backend: 'claude', accountId: 'default', model: null, effort: null },
+        default: { backend: 'claude', group: 'claude', model: null, effort: null },
         agents: {
-          Explore: { backend: 'agy', accountId: 'agy-1', model: 'neon', effort: 'low' },
-          Plan: { backend: 'agy', accountId: 'missing-acc', model: null, effort: null },
+          Explore: { backend: 'agy', group: 'agy', model: 'neon', effort: 'low' },
+          Plan: { backend: 'codex', group: 'codex', model: null, effort: null },
         },
       },
     };
@@ -495,32 +508,32 @@ describe('子代理 · 代理类型列表与单独路线', () => {
         config: cfg,
         agents: sampleTypes,
         disabledAgents: [],
-        routeFallbacks: { Plan: 'Antigravity 账号未登录' },
+        routeFallbacks: { Plan: 'Codex 账号未登录' },
       }),
     });
 
     // Plan 显示回落提示
-    expect(agentRow('Plan').textContent).toContain('已用默认路线：Antigravity 账号未登录');
+    expect(agentRow('Plan').textContent).toContain('已用默认路线：Codex 账号未登录');
     // Explore 收起时显示独立路线摘要
-    expect(agentRow('Explore').querySelector('.cz-sub__agent-ov')?.textContent).toContain('alex@example.com · Gemini Neon · 低');
+    expect(agentRow('Explore').querySelector('.cz-sub__agent-ov')?.textContent).toContain('Antigravity · Gemini Neon · 低');
 
-    // 展开 Explore，在账号菜单里选「跟随默认」→ 删掉 delegate.agents.Explore
+    // 展开 Explore，在账号类型菜单里选「跟随默认」→ 删掉 delegate.agents.Explore
     act(() => agentRow('Explore').querySelector<HTMLButtonElement>('.cz-sub__agent-toggle')!.click());
-    open('Explore 账号');
+    open('Explore 账号类型');
     expect(labels()[0]).toBe('跟随默认');
     pick('跟随默认');
     const afterFollow = (p.onChange as ReturnType<typeof vi.fn>).mock.calls.at(-1)![0] as SubagentConfig;
-    expect(afterFollow.delegate.agents).toEqual({ Plan: { backend: 'agy', accountId: 'missing-acc', model: null, effort: null } });
+    expect(afterFollow.delegate.agents).toEqual({ Plan: { backend: 'codex', group: 'codex', model: null, effort: null } });
 
-    // 展开 code-reviewer（当前跟随默认），选一个账号 → 新增独立路线
+    // 展开 code-reviewer（当前跟随默认），选一个账号类型 → 新增独立路线
     act(() => agentRow('code-reviewer').querySelector<HTMLButtonElement>('.cz-sub__agent-toggle')!.click());
-    expect(host.querySelector('[aria-label="code-reviewer 账号：跟随默认"]')).not.toBeNull();
-    open('code-reviewer 账号');
-    pick('官方 API');
+    expect(host.querySelector('[aria-label="code-reviewer 账号类型：跟随默认"]')).not.toBeNull();
+    open('code-reviewer 账号类型');
+    pick('API');
     const afterAssign = (p.onChange as ReturnType<typeof vi.fn>).mock.calls.at(-1)![0] as SubagentConfig;
     expect(afterAssign.delegate.agents?.['code-reviewer']).toEqual({
       backend: 'claude',
-      accountId: 'api-1',
+      group: 'api',
       model: null,
       effort: null,
     });
@@ -584,9 +597,10 @@ describe('子代理 · 代理类型列表与单独路线', () => {
     const p = mount({
       state: mkState({
         accounts,
+        defaultAccounts: { codex: 'default' },
         config: withCfg({
           mode: 'delegate',
-          delegate: { default: { backend: 'codex', accountId: 'default', model: 'gpt-5.3-codex', effort: 'medium' } },
+          delegate: { default: { backend: 'codex', group: 'codex', model: 'gpt-5.3-codex', effort: 'medium' } },
         }),
       }),
       delegateModels: { 'codex:default': { list: codexList, error: null, loading: false } },
@@ -598,7 +612,7 @@ describe('子代理 · 代理类型列表与单独路线', () => {
     pick('极低');
     expect(p.onChange).toHaveBeenLastCalledWith(
       expect.objectContaining({
-        delegate: { default: { backend: 'codex', accountId: 'default', model: 'gpt-5.3-codex', effort: 'minimal' } },
+        delegate: { default: { backend: 'codex', group: 'codex', model: 'gpt-5.3-codex', effort: 'minimal' } },
       }),
     );
 

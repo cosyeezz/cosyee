@@ -56,6 +56,8 @@ export interface QuotaRouteRef {
   backend: string;
   accountId: string;
   model?: string | null;
+  /** 直接指定额度池（如 'gemini' / 'third-party' / 'opus' / 'sonnet'）；指定时优先于 routePool(backend, model) */
+  pool?: string | null;
 }
 
 /** agy 模型 id 属于哪个额度池；没有模型为 null */
@@ -268,7 +270,7 @@ export class QuotaMemory {
     };
     const whole = mine.filter((e) => e.pool === WHOLE_ACCOUNT);
     if (whole.length) return pick(whole);
-    const pool = routePool(route.backend, route.model);
+    const pool = route.pool || routePool(route.backend, route.model);
     if (pool) return pick(mine.filter((e) => e.pool === pool));
     const known = KNOWN_POOLS[route.backend];
     if (known && known.every((p) => mine.some((e) => e.pool === p))) return pick(mine);
@@ -546,7 +548,7 @@ export function parseResetsClock(text: string, now: number): number | null {
 }
 
 /** 「try again in 2 days 3 hours」「try again in 45 minutes」→ 毫秒 */
-function parseTryAgainIn(text: string, now: number): number | null {
+export function parseTryAgainIn(text: string, now: number): number | null {
   const m = /try again in\s+((?:\d+\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)[\s,]*(?:and\s+)?)+)/i.exec(text);
   if (!m) return null;
   let ms = 0;

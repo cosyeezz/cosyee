@@ -260,7 +260,7 @@ process.stdin.on('end', () => {
       subagents: () => ({
         mode: 'delegate',
         native: { model: 'sonnet', effort: 'medium' },
-        delegate: { default: { backend: 'agy', accountId: 'default', model: null, effort: null } },
+        delegate: { default: { backend: 'agy', group: 'agy', model: null, effort: null } },
       }),
       flagSettings: () => (denied.length ? { permissions: { deny: denied } } : {}),
       hooks: {
@@ -313,7 +313,7 @@ process.stdin.on('end', () => {
     const delegateCfg = (backend: 'claude' | 'agy'): SubagentConfig => ({
       ...structuredClone(DEFAULT_SUBAGENTS),
       mode: 'delegate',
-      delegate: { default: { backend, accountId: 'default', model: null, effort: null } },
+      delegate: { default: { backend, group: backend, model: null, effort: null } },
     });
 
     // 1. 切到 claude：补齐全部原生子代理工具，SendMessage 不重复，保留用户停用的 Glob
@@ -350,7 +350,7 @@ process.stdin.on('end', () => {
     let subCfg: SubagentConfig = {
       ...structuredClone(DEFAULT_SUBAGENTS),
       mode: 'delegate',
-      delegate: { default: { backend: 'claude', accountId: 'default', model: null, effort: null } },
+      delegate: { default: { backend: 'claude', group: 'claude', model: null, effort: null } },
     };
     const okBackend = (id: string): DelegateBackend => ({
       id,
@@ -446,7 +446,7 @@ process.stdin.on('end', () => {
     const p1 = m.setSubagents({
       ...structuredClone(DEFAULT_SUBAGENTS),
       mode: 'delegate',
-      delegate: { default: { backend: 'claude', accountId: 'default', model: null, effort: null } },
+      delegate: { default: { backend: 'claude', group: 'claude', model: null, effort: null } },
     });
     await new Promise((r) => setTimeout(r, 10));
     expect(resolvers).toHaveLength(1);

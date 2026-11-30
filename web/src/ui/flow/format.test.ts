@@ -45,10 +45,10 @@ describe('子代理的模型 / 思考等级', () => {
       mode: 'delegate',
       native: { model: 'sonnet', effort: 'medium', agents: { Explore: { model: 'haiku', effort: 'low' } } },
       delegate: {
-        default: { backend: 'agy', accountId: 'agy-1', model: 'neon', effort: 'low' },
+        default: { backend: 'agy', group: 'agy', model: 'neon', effort: 'low' },
         agents: {
-          Plan: { backend: 'claude', accountId: 'acc-1', model: 'opus', effort: 'high' },
-          Review: { backend: 'claude', accountId: 'acc-1', model: null, effort: null },
+          Plan: { backend: 'claude', group: 'claude', model: 'opus', effort: 'high' },
+          Review: { backend: 'claude', group: 'claude', model: null, effort: null },
         },
       },
     };
@@ -80,7 +80,7 @@ describe('子代理的模型 / 思考等级', () => {
       mode: 'delegate',
       native: { model: 'sonnet', effort: 'medium' },
       delegate: {
-        default: { backend: 'codex', accountId: 'default', model: 'gpt-5.3-codex', effort: 'minimal' },
+        default: { backend: 'codex', group: 'codex', model: 'gpt-5.3-codex', effort: 'minimal' },
       },
     };
     expect(runParams(run({ delegate: true, subagentType: 'Explore' }), codexCfg)).toEqual({ model: 'gpt-5.3-codex', effort: 'minimal' });
@@ -91,9 +91,9 @@ describe('子代理的模型 / 思考等级', () => {
     expect(runParams(run({ delegate: true, route: { backend: 'agy', accountId: 'a' } }), agyCfg)).toEqual({});
     expect(runParams(run({ delegate: true, route, model: 'actual' }), codexCfg)).toEqual({ model: 'actual', effort: 'high' });
     const accounts = [
-      { backend: 'codebuddy', id: 'cb-1', label: '旧账号' },
-      { backend: 'codex', id: 'default', label: '新账号' },
-    ] as unknown as SubagentAccountOption[];
+      { backend: 'codebuddy', id: 'cb-1', label: '旧账号', group: 'codebuddy' },
+      { backend: 'codex', id: 'default', label: '新账号', group: 'codex' },
+    ] as SubagentAccountOption[];
     expect(resolveSubagentAccountText({ run: run({ delegate: true, route }), subagents: codexCfg, subagentAccounts: accounts })).toBe('旧账号 (CodeBuddy)');
     expect(resolveSubagentAccountText({ run: run({ delegate: true }), subagents: codexCfg, subagentAccounts: accounts })).toBe('新账号 (Codex)');
     expect(effortText('medium')).toBe('思考 中等');

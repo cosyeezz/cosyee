@@ -92,7 +92,7 @@ describe('CosyeeMcp', () => {
     agents: DelegateAgent[] = BUILTIN_AGENTS,
     ctxOver: Partial<DelegateCtx> = {},
   ) => {
-    const jobs = new DelegateJobs({ run, git: noGit, limiter: new WorkspaceLimiter(), ...extra });
+    const jobs = new DelegateJobs({ run, git: noGit, limiter: new WorkspaceLimiter(), retryDelaysMs: [0, 0, 0], ...extra });
     const ctx = makeCtx(ctxOver);
     const mcp = new CosyeeMcp({ jobs, agents, ctx: () => ctx });
     return { mcp, run, jobs };

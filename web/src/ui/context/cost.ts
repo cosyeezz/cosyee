@@ -193,22 +193,24 @@ function isSubSourceSubscription(
   actual?: DelegateRunRoute,
 ): boolean {
   const configured = (agentType ? inp.subagents?.delegate.agents?.[agentType] : undefined) ?? inp.subagents?.delegate.default;
-  const used = actual?.backend === src ? actual : configured;
   if (src === 'agy' || src === 'codex' || src === 'codebuddy' || src === 'kirocli') return true;
   if (src === 'native') return inp.billing === 'subscription';
   if (src === 'pi') {
     // Pi：订阅登录按订阅计，API Key / 自定义接口按量计
-    const r = used;
-    const opt = r?.backend === 'pi' ? inp.subagentAccounts?.find((a) => a.backend === 'pi' && a.id === r.accountId) : undefined;
+    const opt = actual?.backend === 'pi'
+      ? inp.subagentAccounts?.find((a) => a.backend === 'pi' && a.id === actual.accountId)
+      : inp.subagentAccounts?.find((a) => a.group === 'pi' && a.delegateDefault)
+        ?? inp.subagentAccounts?.find((a) => a.group === 'pi');
     return opt?.subscription === true;
   }
-  // claude 委派：查对应路线或默认路线
-  const route = used;
-  if (route && route.backend === 'claude') {
-    const acc = inp.accounts?.find((a) => a.id === route.accountId);
+  // claude 委派：有 actual 按 actual.accountId 查；否则按配置的账号类型判断
+  if (actual?.backend === 'claude') {
+    const acc = inp.accounts?.find((a) => a.id === actual.accountId);
     if (acc) return accountBilling(acc) === 'subscription';
-    const opt = inp.subagentAccounts?.find((a) => a.backend === 'claude' && a.id === route.accountId);
+    const opt = inp.subagentAccounts?.find((a) => a.backend === 'claude' && a.id === actual.accountId);
     if (opt) return opt.group !== 'api';
+  } else if (configured?.backend === 'claude') {
+    return configured.group !== 'api';
   }
   return inp.billing === 'subscription';
 }

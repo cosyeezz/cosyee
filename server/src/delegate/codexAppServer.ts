@@ -800,6 +800,11 @@ export class CodexPool {
 
   // ── 模型 / 账号读取 ──
 
+  /** 读进程内已缓存的模型列表（不起进程不联网） */
+  cachedModels(execPath: string, accountId: string): DelegateModelList | null {
+    return this.modelCache.get(this.modelKeyOf(execPath, accountId)) ?? null;
+  }
+
   /** Codex 的可用模型（model/list 分页拉全）；没有缓存（或要求刷新）时在 cwd 的进程上读取 */
   async models(o: { execPath: string; cwd: string; refresh?: boolean; account?: CodexAccountRef }): Promise<DelegateModelList> {
     const account = o.account ?? defaultAccount();
@@ -1363,6 +1368,18 @@ export class CodexPool {
     }
   }
 
+  /** 会话迁移到目标账号后，让目标账号进程池里该线程的内存缓存失效，强制重新 thread/resume */
+  forgetSession(accountId: string, sessionId: string): void {
+    if (!sessionId) return;
+    for (const bucket of this.buckets.values()) {
+      if (bucket.accountId !== accountId) continue;
+      for (const proc of bucket.procs) {
+        if (proc.dead || !proc.threads.has(sessionId)) continue;
+        if (!proc.threads.get(sessionId)!.busy) this.closeThreadQuietly(proc, sessionId);
+      }
+    }
+  }
+
   /** 杀掉所有进程、清定时器 */
   dispose(sync = false): void {
     this.stopTimer();
@@ -1517,6 +1534,17 @@ export class CodexBackend implements DelegateBackend {
     }
   }
 
+  cachedModels(accountId?: string): DelegateModelList | null {
+    const info = this.info();
+    if (!info) return null;
+    try {
+      const account = this.routeAccount(accountId);
+      return this.pool.cachedModels(info.execPath, account.id);
+    } catch {
+      return null;
+    }
+  }
+
   async run(o: BackendRunOptions): Promise<BackendResult> {
     const info = this.info();
     if (!info) throw new Error('没有安装 Codex CLI');
@@ -1545,6 +1573,10 @@ export class CodexBackend implements DelegateBackend {
     const info = this.info();
     if (!info) return () => {};
     return this.pool.hold(info.execPath, cwd);
+  }
+
+  forgetSession(accountId: string, sessionId: string): void {
+    this.pool.forgetSession(accountId, sessionId);
   }
 }
 

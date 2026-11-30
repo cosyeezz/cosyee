@@ -328,14 +328,20 @@ function initialSubagents(): SubagentState {
     ...DEFAULT_SUBAGENTS,
     native: { ...DEFAULT_SUBAGENTS.native, agents: { Explore: { model: 'haiku', effort: 'low' } } },
     delegate: {
-      default: { backend: 'claude', accountId: 'default', model: null, effort: null },
+      default: { backend: 'claude', group: 'claude', model: null, effort: null },
       agents: {
-        Explore: { backend: 'agy', accountId: 'agy-1', model: 'gemini-4-neon', effort: 'low' },
-        'code-reviewer': { backend: 'claude', accountId: 'api-1', model: 'opus', effort: 'high' },
+        Explore: { backend: 'agy', group: 'agy', model: 'gemini-4-neon', effort: 'low' },
+        'code-reviewer': { backend: 'claude', group: 'api', model: 'opus', effort: 'high' },
       },
     },
   };
-  const common = { accounts, routeFallbacks: {}, agents: devSubagentTypes, disabledAgents: ['security-audit'] };
+  const common = {
+    accounts,
+    defaultAccounts: { claude: 'default', api: 'api-1', kiro: 'kiro-1', agy: 'agy-1', codex: 'default', kirocli: 'kiro-1' },
+    routeFallbacks: {},
+    agents: devSubagentTypes,
+    disabledAgents: ['security-audit'],
+  };
   if (subMode === 'delegate' || subMode === 'claude') {
     return { config: { ...baseConfig, mode: 'delegate' }, effective: 'delegate', ...common };
   }
@@ -346,7 +352,7 @@ function initialSubagents(): SubagentState {
         mode: 'delegate',
         delegate: {
           ...baseConfig.delegate,
-          default: { backend: 'agy', accountId: 'agy-1', model: 'gemini-4-neon', effort: 'high' },
+          default: { backend: 'agy', group: 'agy', model: 'gemini-4-neon', effort: 'high' },
         },
       },
       effective: 'delegate',
@@ -360,7 +366,7 @@ function initialSubagents(): SubagentState {
         mode: 'delegate',
         delegate: {
           ...baseConfig.delegate,
-          default: { backend: 'codex', accountId: 'default', model: 'gpt-5.3-codex', effort: 'high' },
+          default: { backend: 'codex', group: 'codex', model: 'gpt-5.3-codex', effort: 'high' },
         },
       },
       effective: 'delegate',
@@ -707,7 +713,7 @@ export default function ShellDev() {
           ...subagents.config.delegate,
           agents: {
             ...subagents.config.delegate.agents,
-            'general-purpose': { backend: 'codex', accountId: 'default', model: 'gpt-5.3-codex', effort: 'high' },
+            'general-purpose': { backend: 'codex', group: 'codex', model: 'gpt-5.3-codex', effort: 'high' },
           },
         },
       }}

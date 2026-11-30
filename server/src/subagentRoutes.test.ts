@@ -5,15 +5,17 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { DEFAULT_SUBAGENTS, type SubagentAvailability, type SubagentConfig, type SubagentRoute } from '@cosyee/shared';
+import { backendForGroup, DEFAULT_SUBAGENTS, type DelegateAccountGroup, type SubagentAvailability, type SubagentConfig, type SubagentRoute } from '@cosyee/shared';
+import { writeApiConfig } from './accounts/api-config.js';
 import { AgyBackend } from './delegate/acp.js';
 import type { BackendResult, BackendRunOptions, DelegateBackend } from './delegate/backend.js';
 import { ClaudeBackend } from './delegate/claudeBackend.js';
 import { DelegateJobs } from './delegate/jobs.js';
 import type { DelegateIdRecord } from './delegate/record.js';
 import { QuotaMemory } from './delegate/quota.js';
-import { delegateAvailability, resolveRoute, routeAvailability, routeBackendIds, routeDefaults, routeFallbacks, routeStatus } from './delegate/routes.js';
+import { accountCandidates, delegateAvailability, modelForAccount, resolveRoute, routeAvailability, routeBackendIds, routeDefaults, routeFallbacks, routeStatus, type RouteDeps } from './delegate/routes.js';
 import { createHandler, type HttpDeps } from './http.js';
+import { Manager } from './claude/manager.js';
 import { migrateSubagents, parseSubagents, sanitizeRoute, StateStore, Workspaces } from './workspaces.js';
 
 const temps: string[] = [];
@@ -71,24 +73,28 @@ describe('delegate/routes.ts 路线计算', () => {
         agyDead: { ok: false, reason: 'Antigravity 账号已移除' },
       },
     });
-    const deps = { backendFor: (id: string) => (id === 'claude' ? claude : id === 'agy' ? agy : null) };
+    const deps: RouteDeps = {
+      backendFor: (id: string) => (id === 'claude' ? claude : id === 'agy' ? agy : null),
+      accountsForGroup: (g) => (g === 'claude' ? ['accOk'] : g === 'agy' ? ['agyOk'] : g === 'api' ? ['accBad'] : []),
+    };
 
     const cfg: SubagentConfig = {
       mode: 'delegate',
       native: { model: 'sonnet', effort: 'medium' },
       delegate: {
-        default: { backend: 'claude', accountId: 'accOk', model: 'sonnet', effort: 'medium' },
+        default: { backend: 'claude', group: 'claude', model: 'sonnet', effort: 'medium' },
         agents: {
-          Explore: { backend: 'agy', accountId: 'agyOk', model: 'gemini-4-neon', effort: 'low' },
-          Plan: { backend: 'agy', accountId: 'agyDead', model: 'gemini-4-pro', effort: 'high' },
+          Explore: { backend: 'agy', group: 'agy', model: 'gemini-4-neon', effort: 'low' },
+          Plan: { backend: 'claude', group: 'api', model: 'opus', effort: 'high' },
         },
       },
     };
 
-    // 1. 类型自有路线可用 -> own: true
+    // 1. 类型自有路线可用 -> own: true，并给出首选 accountId
     const rExplore = resolveRoute(cfg, 'Explore', deps);
     expect(rExplore).toMatchObject({
       backend: agy,
+      accountId: 'agyOk',
       route: cfg.delegate.agents!.Explore,
       own: true,
     });
@@ -98,80 +104,91 @@ describe('delegate/routes.ts 路线计算', () => {
     const rPlan = resolveRoute(cfg, 'Plan', deps);
     expect(rPlan).toMatchObject({
       backend: claude,
+      accountId: 'accOk',
       route: cfg.delegate.default,
       own: false,
-      fallbackReason: 'Antigravity 账号已移除',
+      fallbackReason: 'API 没有已登录账号',
     });
 
     // 3. 未单独配置的类型 -> 跟随默认路线，无 fallbackReason
     const rGeneral = resolveRoute(cfg, 'general-purpose', deps);
     expect(rGeneral).toMatchObject({
       backend: claude,
+      accountId: 'accOk',
       route: cfg.delegate.default,
       own: false,
     });
     expect(rGeneral?.fallbackReason).toBeUndefined();
 
     // 4. routeFallbacks 只包含不可用的自有路线
-    expect(routeFallbacks(cfg, deps)).toEqual({ Plan: 'Antigravity 账号已移除' });
+    expect(routeFallbacks(cfg, deps)).toEqual({ Plan: 'API 没有已登录账号' });
 
     // 5. 默认路线也不可用 -> resolveRoute 返回 null，delegateAvailability 返回 ok: false
+    const brokenDeps: RouteDeps = {
+      backendFor: (id: string) => (id === 'claude' ? claude : id === 'agy' ? agy : null),
+      accountsForGroup: (g) => (g === 'claude' ? ['accBad'] : g === 'agy' ? ['agyDead'] : []),
+    };
     const brokenCfg: SubagentConfig = {
       ...cfg,
       delegate: {
-        default: { backend: 'claude', accountId: 'accBad', model: null, effort: null },
-        agents: { Plan: { backend: 'agy', accountId: 'agyDead', model: null, effort: null } },
+        default: { backend: 'claude', group: 'claude', model: null, effort: null },
+        agents: { Plan: { backend: 'agy', group: 'agy', model: null, effort: null } },
       },
     };
-    expect(delegateAvailability(brokenCfg, deps)).toEqual({ ok: false, reason: 'Claude 账号未登录' });
-    expect(resolveRoute(brokenCfg, 'Plan', deps)).toBeNull();
-    expect(resolveRoute(brokenCfg, 'general-purpose', deps)).toBeNull();
+    expect(delegateAvailability(brokenCfg, brokenDeps)).toEqual({ ok: false, reason: 'Claude 没有已登录账号' });
+    expect(resolveRoute(brokenCfg, 'Plan', brokenDeps)).toBeNull();
+    expect(resolveRoute(brokenCfg, 'general-purpose', brokenDeps)).toBeNull();
 
     // 6. routeAvailability / routeBackendIds 边界
     expect(routeAvailability(null, deps)).toEqual({ ok: false, reason: '还没有选择委派账号' });
-    expect(routeAvailability({ backend: 'claude', accountId: 'accOk', model: null, effort: null }, { backendFor: () => null })).toEqual({
+    expect(routeAvailability({ backend: 'claude', group: 'claude', model: null, effort: null }, { backendFor: () => null })).toEqual({
       ok: false,
       reason: 'Claude 委派不可用',
     });
     expect(routeBackendIds(cfg)).toEqual(['claude', 'agy']);
   });
 
-  it('routeStatus：默认路线与类型路线分别标出正常 / 未登录 / 额度耗尽；agy 带 mcp: false', () => {
+  it('routeStatus：默认路线与类型路线分别标出正常 / 无已登录账号 / 全部额度耗尽；agy 带 mcp: false', () => {
     const claude = makeFakeBackend('claude', { avail: { accOk: { ok: true }, accOut: { ok: false, reason: 'Claude 账号未登录' } } });
     const agy = makeFakeBackend('agy');
     const memory = new QuotaMemory({ now: () => 1_000_000 });
     memory.record({ backend: 'agy', accountId: 'agy1', pool: 'gemini', resetsAt: 1_000_000 + 3_600_000 });
-    const deps = {
+    const deps: RouteDeps = {
       backendFor: (id: string) => (id === 'claude' ? claude : id === 'agy' ? agy : null),
-      quota: (r: { backend: string; accountId: string; model?: string | null }) => memory.check(r),
+      accountsForGroup: (g) => (g === 'claude' ? ['accOk'] : g === 'api' ? ['accOut'] : g === 'agy' ? ['agy1'] : []),
+      quota: (r) => memory.check(r),
     };
-    const route = (backend: SubagentRoute['backend'], accountId: string, model: string | null = null): SubagentRoute =>
-      ({ backend, accountId, model, effort: null });
+    const route = (group: DelegateAccountGroup, model: string | null = null): SubagentRoute =>
+      ({ backend: backendForGroup(group), group, model, effort: null });
     const cfg: SubagentConfig = {
       mode: 'delegate',
       native: { model: 'sonnet', effort: 'medium' },
       delegate: {
-        default: route('claude', 'accOk'),
+        default: route('claude'),
         agents: {
-          Plan: route('claude', 'accOut'),
-          Explore: route('agy', 'agy1', 'gemini-4-pro'),
+          Plan: route('api'),
+          Explore: route('agy', 'gemini-4-pro'),
           // 同一账号、另一个额度池：不受影响
-          other: route('agy', 'agy1', 'claude-opus'),
-          gone: route('codex', 'x'),
+          other: route('agy', 'claude-opus'),
+          gone: route('codex'),
         },
       },
     };
 
     expect(routeStatus(cfg, deps)).toEqual({
       default: { ok: true },
-      'agent:Plan': { ok: false, reason: 'Claude 账号未登录' },
+      'agent:Plan': { ok: false, reason: 'API 没有已登录账号' },
       'agent:Explore': { ok: false, reason: 'Gemini 模型额度已用完，约 1h 后重置', mcp: false },
       'agent:other': { ok: true, mcp: false },
       'agent:gone': { ok: false, reason: 'Codex 委派不可用' },
     });
 
+    // 同类型还有另一个没用完额度的账号时：整条路线仍算可用
+    const twoAgyDeps: RouteDeps = { ...deps, accountsForGroup: (g) => (g === 'agy' ? ['agy1', 'agy2'] : deps.accountsForGroup!(g)) };
+    expect(routeStatus(cfg, twoAgyDeps)['agent:Explore']).toEqual({ ok: true, mcp: false });
+
     // 默认路线也看额度（delegateAvailability 不看）
-    const onQuota: SubagentConfig = { ...cfg, delegate: { default: route('agy', 'agy1', 'gemini-4-pro') } };
+    const onQuota: SubagentConfig = { ...cfg, delegate: { default: route('agy', 'gemini-4-pro') } };
     expect(routeStatus(onQuota, deps).default).toMatchObject({ ok: false, mcp: false });
     expect(delegateAvailability(onQuota, deps)).toEqual({ ok: true });
 
@@ -184,7 +201,7 @@ describe('delegate/routes.ts 路线计算', () => {
     const agy = makeFakeBackend('agy');
 
     const ownClaude = routeDefaults(
-      { backend: claude, route: { backend: 'claude', accountId: 'default', model: 'opus', effort: null }, own: true },
+      { backend: claude, accountId: 'default', route: { backend: 'claude', group: 'claude', model: 'opus', effort: null }, own: true },
       'Plan',
       { model: 'sonnet', effort: 'high' },
     );
@@ -197,7 +214,7 @@ describe('delegate/routes.ts 路线计算', () => {
     });
 
     const defClaude = routeDefaults(
-      { backend: claude, route: { backend: 'claude', accountId: 'default', model: null, effort: 'low' }, own: false },
+      { backend: claude, accountId: 'default', route: { backend: 'claude', group: 'claude', model: null, effort: 'low' }, own: false },
       'general-purpose',
       { model: 'opus', effort: 'max' },
     );
@@ -209,7 +226,7 @@ describe('delegate/routes.ts 路线计算', () => {
     });
 
     const ownAgy = routeDefaults(
-      { backend: agy, route: { backend: 'agy', accountId: 'agy1', model: 'gemini-4-neon', effort: 'low' }, own: true },
+      { backend: agy, accountId: 'agy1', route: { backend: 'agy', group: 'agy', model: 'gemini-4-neon', effort: 'low' }, own: true },
       'Explore',
       { model: 'opus', effort: 'max' },
     );
@@ -222,17 +239,76 @@ describe('delegate/routes.ts 路线计算', () => {
     expect(ownAgy.parentEffort).toBeUndefined();
 
     const defAgy = routeDefaults(
-      { backend: agy, route: { backend: 'agy', accountId: 'agy1', model: 'gemini-4-pro', effort: null }, own: false },
+      { backend: agy, accountId: 'agy1', route: { backend: 'agy', group: 'agy', model: 'gemini-4-pro', effort: null }, own: false },
       'general-purpose',
       { model: 'opus', effort: 'max' },
     );
     expect(defAgy).toEqual({ model: 'gemini-4-pro', effort: null });
   });
+
+  it('accountCandidates：默认账号优先、未设默认取列表第一个、额度用完的挪到末尾（不剔除）', () => {
+    const agy = makeFakeBackend('agy', {
+      avail: {
+        a1: { ok: true },
+        a2: { ok: true },
+        a3: { ok: true },
+        off: { ok: false, reason: '未登录' },
+      },
+    });
+    const memory = new QuotaMemory({ now: () => 1_000_000 });
+    let def: string | null = null;
+    const deps: RouteDeps = {
+      backendFor: (id) => (id === 'agy' ? agy : null),
+      accountsForGroup: () => ['a1', 'off', 'a2', 'a3'],
+      defaultAccountForGroup: () => def,
+      quota: (r) => memory.check(r),
+    };
+
+    // 1. 没设默认 -> 列表顺序（过滤掉未登录的 off）
+    expect(accountCandidates('agy', { deps })).toEqual(['a1', 'a2', 'a3']);
+
+    // 2. 设 a2 为默认 -> a2 排第一，其余保持原顺序
+    def = 'a2';
+    expect(accountCandidates('agy', { deps })).toEqual(['a2', 'a1', 'a3']);
+
+    // 3. a2 的 gemini 池额度用完 -> 指定 pool='gemini' 时 a2 挪到末尾；指定 pool='third-party' 时不受影响
+    memory.record({ backend: 'agy', accountId: 'a2', pool: 'gemini', resetsAt: 1_000_000 + 3_600_000 });
+    expect(accountCandidates('agy', { pool: 'gemini', deps })).toEqual(['a1', 'a3', 'a2']);
+    expect(accountCandidates('agy', { pool: 'third-party', deps })).toEqual(['a2', 'a1', 'a3']);
+
+    // 4. a1 整账号额度用完 -> a1 也挪到末尾，且 a2 与 a1 都保留在列表末尾不剔除
+    memory.record({ backend: 'agy', accountId: 'a1', resetsAt: 1_000_000 + 3_600_000 });
+    expect(accountCandidates('agy', { pool: 'gemini', deps })).toEqual(['a3', 'a2', 'a1']);
+
+    // 5. 全部都额度用完 -> 按原默认优先顺序返回（全部不剔除）
+    memory.record({ backend: 'agy', accountId: 'a3', pool: 'gemini', resetsAt: 1_000_000 + 3_600_000 });
+    expect(accountCandidates('agy', { pool: 'gemini', deps })).toEqual(['a2', 'a1', 'a3']);
+  });
+
+  it('modelForAccount：拿不到列表原样返回，模型在列表中原样返回，不在列表中返回 null', () => {
+    const deps: RouteDeps = {
+      backendFor: () => null,
+      cachedModels: (_backend, accountId) => {
+        if (accountId === 'pi-openai') {
+          return { models: [{ value: 'gpt-5', displayName: 'GPT-5', efforts: [] }], current: null, at: 1 };
+        }
+        if (accountId === 'pi-anthropic') {
+          return { models: [{ value: 'claude-sonnet-4-6', displayName: 'Sonnet', efforts: [] }], current: null, at: 1 };
+        }
+        return null;
+      },
+    };
+    const piRoute: SubagentRoute = { backend: 'pi', group: 'pi', model: 'gpt-5', effort: null };
+    expect(modelForAccount(piRoute, 'pi-openai', deps)).toBe('gpt-5');
+    expect(modelForAccount(piRoute, 'pi-anthropic', deps)).toBeNull();
+    expect(modelForAccount(piRoute, 'pi-uncached', deps)).toBe('gpt-5');
+    expect(modelForAccount({ ...piRoute, model: null }, 'pi-anthropic', deps)).toBeNull();
+  });
 });
 
 describe('workspaces 旧版 subagents 迁移与校验', () => {
   it('migrateSubagents：旧 kind=claude / agy / codex / native 及 agents 覆写迁移', () => {
-    // 1. kind=claude：取 accounts.subagent.claude，agents 覆盖搬成自有路线且缺省字段跟随默认
+    // 1. kind=claude：转成 group='claude'，agents 覆盖搬成自有路线且缺省字段跟随默认
     expect(
       migrateSubagents({
         accounts: { subagent: { claude: 'subAcc1' } },
@@ -253,22 +329,22 @@ describe('workspaces 旧版 subagents 迁移与校验', () => {
       mode: 'delegate',
       native: { model: 'opus', effort: 'high' },
       delegate: {
-        default: { backend: 'claude', accountId: 'subAcc1', model: 'sonnet', effort: 'medium' },
+        default: { backend: 'claude', group: 'claude', model: 'sonnet', effort: 'medium' },
         agents: {
-          Explore: { backend: 'claude', accountId: 'subAcc1', model: 'haiku', effort: 'medium' },
-          Plan: { backend: 'claude', accountId: 'subAcc1', model: 'sonnet', effort: 'max' },
+          Explore: { backend: 'claude', group: 'claude', model: 'haiku', effort: 'medium' },
+          Plan: { backend: 'claude', group: 'claude', model: 'sonnet', effort: 'max' },
         },
       },
     });
 
-    // kind=claude 无 accounts.subagent.claude 时退回 'default'
+    // kind=claude 无 accounts.subagent.claude 时同样转成 group='claude'
     expect(
       migrateSubagents({
         subagents: { kind: 'claude', claude: { model: null, effort: null } },
       }).delegate.default,
-    ).toEqual({ backend: 'claude', accountId: 'default', model: null, effort: null });
+    ).toEqual({ backend: 'claude', group: 'claude', model: null, effort: null });
 
-    // 2. kind=agy：有 active 用 active，无 active 用 list 第一个，agents 覆盖搬成自有路线
+    // 2. kind=agy：agents 覆盖搬成自有路线，转为 group='agy'
     expect(
       migrateSubagents({
         agyAccounts: {
@@ -294,9 +370,9 @@ describe('workspaces 旧版 subagents 迁移与校验', () => {
       mode: 'delegate',
       native: { model: 'sonnet', effort: 'medium' },
       delegate: {
-        default: { backend: 'agy', accountId: 'agy2', model: 'gemini-4-pro', effort: 'high' },
+        default: { backend: 'agy', group: 'agy', model: 'gemini-4-pro', effort: 'high' },
         agents: {
-          Explore: { backend: 'agy', accountId: 'agy2', model: 'gemini-4-flash', effort: 'low' },
+          Explore: { backend: 'agy', group: 'agy', model: 'gemini-4-flash', effort: 'low' },
         },
       },
     });
@@ -313,7 +389,7 @@ describe('workspaces 旧版 subagents 迁移与校验', () => {
     ).toEqual({
       mode: 'delegate',
       native: { model: 'sonnet', effort: 'medium' },
-      delegate: { default: { backend: 'agy', accountId: 'agyFirst', model: 'm1', effort: null } },
+      delegate: { default: { backend: 'agy', group: 'agy', model: 'm1', effort: null } },
     });
 
     // 3. kind=codex -> 退回原生模式，保留 native 配置
@@ -346,16 +422,110 @@ describe('workspaces 旧版 subagents 迁移与校验', () => {
     });
   });
 
-  it('sanitizeRoute 与 parseSubagents 校验非法输入', () => {
+  it('StateStore 迁移：旧路线 accountId 按实际类型转成 group、写入 delegateDefaultAccounts、toolProfiles 与 accounts.subagent.claude 一起迁移', () => {
+    const dir = mkTmp('cosyee-migrate-groups-');
+    const apiDir = path.join(dir, 'api1');
+    const kiroDir = path.join(dir, 'kiro1');
+    const subDir = path.join(dir, 'sub1');
+    fs.mkdirSync(apiDir, { recursive: true });
+    fs.mkdirSync(kiroDir, { recursive: true });
+    fs.mkdirSync(subDir, { recursive: true });
+    writeApiConfig(apiDir, { baseUrl: 'https://api.example.com', authType: 'apiKey', apiKey: 'sk-test-1234' });
+    writeApiConfig(kiroDir, {
+      baseUrl: 'http://127.0.0.1:18080',
+      authType: 'authToken',
+      apiKey: 'kiro-key',
+      kiro: { method: 'builderId', credentialId: 1, keyId: 2 },
+    });
+
+    const stateFile = path.join(dir, 'state.json');
+    fs.writeFileSync(
+      stateFile,
+      JSON.stringify({
+        accounts: {
+          list: [
+            { id: 'api1', label: 'API', dir: apiDir, createdAt: 1 },
+            { id: 'kiro1', label: 'Kiro', dir: kiroDir, createdAt: 2 },
+            { id: 'sub1', label: 'Sub', dir: subDir, createdAt: 3 },
+          ],
+          active: null,
+          mode: 'switch',
+          sessions: {},
+          subagent: { claude: 'sub1' },
+        },
+        currentProfile: 'p2',
+        toolProfiles: {
+          p1: {
+            disabledTools: [],
+            disabledAgents: [],
+            subagents: {
+              mode: 'delegate',
+              native: { model: 'sonnet', effort: 'medium' },
+              delegate: {
+                default: { backend: 'claude', accountId: 'kiro1', model: 'sonnet', effort: null },
+              },
+            },
+          },
+          p2: {
+            disabledTools: [],
+            disabledAgents: [],
+            subagents: {
+              mode: 'delegate',
+              native: { model: 'sonnet', effort: 'medium' },
+              delegate: {
+                default: { backend: 'claude', accountId: 'api1', model: 'opus', effort: 'high' },
+                agents: {
+                  Explore: { backend: 'agy', accountId: 'agy1', model: 'gemini-4-pro', effort: 'low' },
+                },
+              },
+            },
+          },
+        },
+      }),
+    );
+
+    const store = new StateStore(stateFile);
+    // 当前快照 p2 的路线已迁移为 group，不再保留 accountId
+    expect(store.state.subagents.delegate.default).toEqual({
+      backend: 'claude',
+      group: 'api',
+      model: 'opus',
+      effort: 'high',
+    });
+    expect(store.state.subagents.delegate.agents?.Explore).toEqual({
+      backend: 'agy',
+      group: 'agy',
+      model: 'gemini-4-pro',
+      effort: 'low',
+    });
+    // 历史快照 p1 也一起迁移
+    expect(store.state.toolProfiles.p1?.subagents.delegate.default).toEqual({
+      backend: 'claude',
+      group: 'kiro',
+      model: 'sonnet',
+      effort: null,
+    });
+    // 各类型默认账号：p2 的 api1 / agy1、p1 的 kiro1、兜底 subagent.claude 的 sub1 均已迁移
+    expect(store.state.delegateDefaultAccounts).toEqual({
+      api: 'api1',
+      agy: 'agy1',
+      kiro: 'kiro1',
+      claude: 'sub1',
+    });
+  });
+
+  it('sanitizeRoute 与 parseSubagents 校验非法输入并忽略废弃的 accountId', () => {
     expect(sanitizeRoute(null)).toBeNull();
     expect(sanitizeRoute([])).toBeNull();
-    expect(sanitizeRoute({ backend: 'unknown', accountId: 'a', model: null, effort: null })).toBeNull();
-    expect(sanitizeRoute({ backend: 'claude', accountId: '', model: null, effort: null })).toBeNull();
-    expect(sanitizeRoute({ backend: 'claude', accountId: 'bad/id', model: null, effort: null })).toBeNull();
-    expect(sanitizeRoute({ backend: 'agy', accountId: 'a'.repeat(81), model: null, effort: null })).toBeNull();
-    expect(sanitizeRoute({ backend: 'agy', accountId: 'acc_1.ok-2', model: 'bad model!', effort: 'bogus-effort' })).toEqual({
+    expect(sanitizeRoute({ backend: 'unknown', group: 'unknown', model: null, effort: null })).toBeNull();
+    // 缺少 group（不传 migrate）返回 null
+    expect(sanitizeRoute({ backend: 'claude', accountId: 'default', model: null, effort: null })).toBeNull();
+    // backend 与 group 不匹配返回 null
+    expect(sanitizeRoute({ backend: 'agy', group: 'claude', model: null, effort: null })).toBeNull();
+    // 合法 group 忽略 accountId，非法 model/effort 落回 null
+    expect(sanitizeRoute({ backend: 'agy', group: 'agy', accountId: 'ignored', model: 'bad model!', effort: 'bogus-effort' })).toEqual({
       backend: 'agy',
-      accountId: 'acc_1.ok-2',
+      group: 'agy',
       model: null,
       effort: null,
     });
@@ -363,13 +533,13 @@ describe('workspaces 旧版 subagents 迁移与校验', () => {
     const valid: SubagentConfig = {
       ...structuredClone(DEFAULT_SUBAGENTS),
       mode: 'delegate',
-      delegate: { default: { backend: 'claude', accountId: 'default', model: null, effort: null } },
+      delegate: { default: { backend: 'claude', group: 'claude', model: null, effort: null } },
     };
     expect(parseSubagents(valid)).toEqual(valid);
     expect(parseSubagents({ ...valid, mode: 'claude' })).toBeNull();
     expect(parseSubagents({ ...valid, native: { model: 'bad', effort: 'medium' } })).toBeNull();
-    expect(parseSubagents({ ...valid, delegate: { default: { backend: 'unknown', accountId: 'x', model: null, effort: null } } })).toBeNull();
-    expect(parseSubagents({ ...valid, delegate: { default: { backend: 'agy', accountId: 'bad id', model: null, effort: null } } })).toBeNull();
+    expect(parseSubagents({ ...valid, delegate: { default: { backend: 'unknown', group: 'unknown', model: null, effort: null } } })).toBeNull();
+    expect(parseSubagents({ ...valid, delegate: { default: { backend: 'agy', group: 'claude', model: null, effort: null } } })).toBeNull();
   });
 });
 
@@ -589,5 +759,110 @@ describe('AgyBackend / ClaudeBackend accountAvailability', () => {
     expect(claude.accountAvailability('unknown')).toEqual({ ok: false, reason: 'Claude 账号已移除' });
     expect(claude.accountAvailability('unlogged')).toEqual({ ok: false, reason: 'Claude 账号未登录' });
     expect(claude.accountAvailability('default')).toEqual({ ok: true });
+  });
+});
+
+describe('POST /api/delegate-default-account 与默认账号删除回落', () => {
+  it('POST 设置默认账号：校验 group/accountId/存在性、落盘、广播、反映在 GET /api/subagents 与账号列表', async () => {
+    const dir = mkTmp('cosyee-def-acc-');
+    const store = new StateStore(path.join(dir, 'state.json'));
+    const workspaces = new Workspaces(store);
+    const agyBackend = makeFakeBackend('agy');
+    const agyList = [
+      { id: 'agy1', label: 'A1', plan: null, loggedIn: true, active: true, isDefault: false, running: 0 },
+      { id: 'agy2', label: 'A2', plan: null, loggedIn: true, active: false, isDefault: false, running: 0 },
+    ];
+    const manager = new Manager({
+      dots: {} as never,
+      sessions: {} as never,
+      delegateBackends: { agy: agyBackend },
+      delegateAccounts: () => agyList.map((a) => ({ backend: 'agy' as const, id: a.id, label: a.label, group: 'agy' as const })),
+      delegateDefaultAccounts: () => store.state.delegateDefaultAccounts,
+      subagents: {
+        get: () => store.state.subagents,
+        set: (c) => {
+          store.state.subagents = structuredClone(c);
+          store.save();
+        },
+      },
+    });
+    const broadcasts: DelegateAccountGroup[] = [];
+    let port = 0;
+    const handler = createHandler({
+      port: () => port,
+      version: '0.0.0-test',
+      webDist: null,
+      workspaces,
+      sessions: {} as HttpDeps['sessions'],
+      manager,
+      account: { get: async () => null },
+      agyAccounts: { list: () => ({ installed: true, list: agyList, login: null }) } as unknown as HttpDeps['agyAccounts'],
+      usage: { get: async () => null },
+      store,
+      previews: {} as HttpDeps['previews'],
+      pins: {} as HttpDeps['pins'],
+      trash: {} as HttpDeps['trash'],
+      pricing: { table: () => ({ source: 'builtin', updatedAt: '', fetchedAt: 0, models: [] }) },
+      onDelegateDefaultChanged: (g) => {
+        broadcasts.push(g);
+        manager.notifySubagents();
+      },
+    });
+
+    const server = http.createServer((req, res) => void handler(req, res));
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    port = (server.address() as AddressInfo).port;
+    const base = `http://127.0.0.1:${port}`;
+    const post = (body: unknown) =>
+      fetch(`${base}/api/delegate-default-account`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: base },
+        body: JSON.stringify(body),
+      });
+
+    try {
+      // 1. 未设置默认时，GET /api/subagents 列表第一个为默认
+      const st0 = (await (await fetch(`${base}/api/subagents`)).json()) as {
+        defaultAccounts?: Record<string, string>;
+        accounts: { id: string; delegateDefault?: boolean }[];
+      };
+      expect(st0.defaultAccounts).toEqual({ agy: 'agy1' });
+      expect(st0.accounts.find((a) => a.id === 'agy1')?.delegateDefault).toBe(true);
+      expect(st0.accounts.find((a) => a.id === 'agy2')?.delegateDefault).toBeUndefined();
+
+      // 2. 设置 agy2 为默认 -> 200，落盘，广播，GET /api/subagents 反映新默认
+      const ok = await post({ group: 'agy', accountId: 'agy2' });
+      expect(ok.status).toBe(200);
+      expect(await ok.json()).toEqual({ ok: true, group: 'agy', accountId: 'agy2', defaultAccounts: { agy: 'agy2' } });
+      expect(store.state.delegateDefaultAccounts.agy).toBe('agy2');
+      expect(broadcasts).toEqual(['agy']);
+
+      const st1 = (await (await fetch(`${base}/api/subagents`)).json()) as {
+        defaultAccounts?: Record<string, string>;
+        accounts: { id: string; delegateDefault?: boolean }[];
+      };
+      expect(st1.defaultAccounts).toEqual({ agy: 'agy2' });
+      expect(st1.accounts.find((a) => a.id === 'agy2')?.delegateDefault).toBe(true);
+      expect(st1.accounts.find((a) => a.id === 'agy1')?.delegateDefault).toBeUndefined();
+
+      // 3. 删除默认账号 agy2 后清掉默认 -> 回落为列表第一个 agy1
+      agyList.splice(1, 1);
+      expect(store.clearDelegateDefaultAccount('agy', 'agy2')).toBe(true);
+      expect(store.state.delegateDefaultAccounts.agy).toBeUndefined();
+      const st2 = (await (await fetch(`${base}/api/subagents`)).json()) as {
+        defaultAccounts?: Record<string, string>;
+        accounts: { id: string; delegateDefault?: boolean }[];
+      };
+      expect(st2.defaultAccounts).toEqual({ agy: 'agy1' });
+      expect(st2.accounts.find((a) => a.id === 'agy1')?.delegateDefault).toBe(true);
+
+      // 4. 非法参数 -> 400；不存在账号 -> 404
+      expect((await post({ group: 'invalid', accountId: 'agy1' })).status).toBe(400);
+      expect((await post({ group: 'agy', accountId: 'bad id!' })).status).toBe(400);
+      expect((await post({ group: 'agy', accountId: 'missing99' })).status).toBe(404);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await store.idle();
+    }
   });
 });

@@ -22,7 +22,7 @@ const sampleAccounts: SubagentAccountOption[] = [
   { backend: 'claude', id: 'default', label: 'cosyeey', group: 'claude' },
   { backend: 'agy', id: 'agy-1', label: 'alex@example.com', group: 'agy' },
 ];
-const claudeRoute: SubagentRoute = { backend: 'claude', accountId: 'default', model: null, effort: null };
+const claudeRoute: SubagentRoute = { backend: 'claude', group: 'claude', model: null, effort: null };
 
 const mkCfg = (over: Partial<SubagentConfig> = {}): SubagentConfig => ({
   ...DEFAULT_SUBAGENTS,

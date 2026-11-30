@@ -12,6 +12,7 @@ import {
   type AskQuestion,
   type BackgroundTaskKind,
   type CosyeeUserEvent,
+  type DelegateAccountGroup,
   type DelegateBackendId,
   type PendingPrompt,
   type PermissionMode,
@@ -21,6 +22,7 @@ import {
   type RunStatus,
   type SessionConfig,
   type StopKind,
+  type SubagentAccountOption,
   type SubagentConfig,
   type SubagentMode,
   appendHandoff,
@@ -43,7 +45,7 @@ import { DelegateJobs } from '../delegate/jobs.js';
 import { sharedAgyBackend } from '../delegate/acp.js';
 import { findDiskAgent, listAgents } from '../delegate/agents.js';
 import type { DelegateBackend } from '../delegate/backend.js';
-import { delegateAvailability, fallbackRoute, resolveRoute, routeAvailability, routeBackendIds, routeDefaults } from '../delegate/routes.js';
+import { accountCandidates, delegateAvailability, fallbackRoute, resolveRoute, routeAvailability, routeBackendIds, routeDefaults, type RouteDeps } from '../delegate/routes.js';
 import { baseClaudeHome } from '../paths.js';
 import { apiFlagEnv, claudeEnv, killTree, killTreeSync, removePrivateSettings, resolveClaude, spawnSpec, writePrivateSettings } from './bin.js';
 import type { CompactAdvisor } from './compactAdvisor.js';
@@ -140,6 +142,10 @@ export interface RunnerInit {
   account?: { id: string; dir: string | null };
   /** 委派后端集合（按类型动态选用）；不传则只挂默认 agy 单例 */
   delegateBackends?: Partial<Record<DelegateBackendId, DelegateBackend | null>>;
+  /** 委派路线的候选账号 */
+  delegateAccounts?: () => SubagentAccountOption[];
+  /** 各账号类型的默认委派账号 id */
+  delegateDefaultAccounts?: () => Partial<Record<DelegateAccountGroup, string>>;
   /** 已关闭的智能体名，每次调用时读取 */
   disabledAgents?: () => readonly string[];
   /** 子代理配置，每次调用时读取（改设置立即生效）；不传 = 默认（native） */
@@ -403,6 +409,8 @@ export class Runner {
     this.timings = { ...DEFAULT_TIMINGS, ...init.timings };
     this.claudePath = init.claudePath ?? resolveClaude();
     this.backends = init.delegateBackends ?? { agy: sharedAgyBackend() };
+    this.delegateAccounts = init.delegateAccounts;
+    this.delegateDefaultAccounts = init.delegateDefaultAccounts;
     this.disabledAgents = init.disabledAgents;
     this.subagents = init.subagents;
     this.control = new ControlTracker((o) => this.writeLine(o), `cosyee-${this.sessionId.slice(0, 8)}`, this.timings.requestTimeoutMs);
@@ -567,12 +575,20 @@ export class Runner {
     return { status: this._status, events: this.buffer.slice() };
   }
 
+  private readonly delegateAccounts?: () => SubagentAccountOption[];
+  private readonly delegateDefaultAccounts?: () => Partial<Record<DelegateAccountGroup, string>>;
+
   private backendFor(kind: string): DelegateBackend | null {
     if (!(DELEGATE_BACKEND_IDS as readonly string[]).includes(kind)) return null;
     return this.backends[kind as DelegateBackendId] ?? null;
   }
 
-  private readonly routeDeps = { backendFor: (id: string) => this.backendFor(id) };
+  private readonly routeDeps: RouteDeps = {
+    backendFor: (id: string) => this.backendFor(id),
+    accountsForGroup: (group: DelegateAccountGroup) =>
+      this.delegateAccounts ? this.delegateAccounts().filter((a) => a.group === group).map((a) => a.id) : ['default'],
+    defaultAccountForGroup: (group: DelegateAccountGroup) => this.delegateDefaultAccounts?.()[group] ?? null,
+  };
 
   /** 注册 cosyee MCP 用的后端：默认路线可用时用它，否则任意一个可用的后端（运行中切到委派时 ctx() 再按路线取） */
   private anyAvailableBackend(): DelegateBackend | null {
@@ -697,17 +713,18 @@ export class Runner {
     this.delegateHoldKey = key;
   }
 
-  /** 后台预热委派路线用到的后端与账号（不阻塞；已热则无操作） */
+  /** 后台预热委派路线用到的后端与首选账号（不阻塞；已热则无操作） */
   private prewarmRoutes(): void {
     const cfg = this.subagents?.() ?? DEFAULT_SUBAGENTS;
     const seen = new Set<string>();
     for (const r of [cfg.delegate.default, ...Object.values(cfg.delegate.agents ?? {})]) {
       if (!r) continue;
-      const k = `${r.backend}\0${r.accountId}`;
+      const accountId = accountCandidates(r.group, { model: r.model, deps: this.routeDeps })[0];
+      if (!accountId) continue;
+      const k = `${r.backend}\0${accountId}`;
       if (seen.has(k)) continue;
       seen.add(k);
-      if (!routeAvailability(r, this.routeDeps).ok) continue;
-      this.backendFor(r.backend)?.prewarm?.(this.cwd, r.accountId);
+      this.backendFor(r.backend)?.prewarm?.(this.cwd, accountId);
     }
   }
 
@@ -756,24 +773,34 @@ export class Runner {
           cwd: this.cwd,
           backend,
           backendFor: (id) => this.backendFor(id),
-          defaults: def ? routeDefaults(def, '', parent) : null,
+          defaults: def ? routeDefaults(def, '', parent, this.routeDeps) : null,
+          routeDeps: this.routeDeps,
           route: (agentName) => {
             const r = resolveRoute(cfg, agentName, this.routeDeps);
             if (!r) return null;
             return {
               backend: r.backend,
-              accountId: r.route.accountId,
-              defaults: routeDefaults(r, agentName, parent),
+              accountId: r.accountId,
+              group: r.route.group,
+              route: r.route,
+              defaults: routeDefaults(r, agentName, parent, this.routeDeps),
               // 类型自己的路线不可用（未登录 / 额度用完等）、一开始就走了默认：原因与原路线给过程记录与回退说明
               ...(r.fallbackReason && r.fallbackFrom
-                ? { skipped: { reason: r.fallbackReason, from: { backend: r.fallbackFrom.backend, accountId: r.fallbackFrom.accountId, model: r.fallbackFrom.model ?? null } } }
+                ? { skipped: { reason: r.fallbackReason, from: { backend: r.fallbackFrom.backend, accountId: r.fallbackFrom.group, model: r.fallbackFrom.model ?? null } } }
                 : {}),
             };
           },
           fallbackRoute: (agentName, opts) => {
             const r = fallbackRoute(cfg, agentName, this.routeDeps, opts);
             return r
-              ? { backend: r.backend, accountId: r.route.accountId, defaults: routeDefaults(r, agentName, parent), accountDefault: r.accountDefault }
+              ? {
+                  backend: r.backend,
+                  accountId: r.accountId,
+                  group: r.route.group,
+                  route: r.route,
+                  defaults: routeDefaults(r, agentName, parent, this.routeDeps),
+                  accountDefault: r.accountDefault,
+                }
               : null;
           },
           account: { id: this.accountId ?? DEFAULT_ID, dir: this.accountDir ?? null },

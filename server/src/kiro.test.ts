@@ -735,7 +735,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     expect(entry.api).toBeUndefined();
     expect(entry.plan).toBe('Kiro');
     expect(entry.name).toBe('Key账号');
-    expect(entry.kiro).toEqual({ method: 'apiKey', proxy: 'ready', error: null, credential: 'unknown', email: null, models: api.models });
+    expect(entry.kiro).toEqual({ method: 'apiKey', proxy: 'ready', error: null, credential: 'unknown', email: null, models: api.models, kirocliDelegateDefault: true });
     // 凭据状态读出来后变成 ok
     await h.kiro.loadCredentials();
     expect(h.accounts.list().list.find((x) => x.id === id)!.kiro?.credential).toBe('ok');

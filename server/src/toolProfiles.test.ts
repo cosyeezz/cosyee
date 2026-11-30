@@ -24,7 +24,7 @@ describe('applyToolPatch', () => {
     const nextSub: SubagentConfig = {
       mode: 'delegate',
       native: { model: 'opus', effort: 'high' },
-      delegate: { default: { backend: 'agy', accountId: 'a1', model: null, effort: null } },
+      delegate: { default: { backend: 'agy', group: 'agy', model: null, effort: null } },
     };
     const patch = { subagents: nextSub, tools: { Bash: false }, agents: { Plan: false } };
 

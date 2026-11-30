@@ -632,6 +632,12 @@
   font-size: var(--fs-xs);
   line-height: 1.45;
 }
+.cz-sub__route-hint {
+  margin: 2px 0 0;
+  color: var(--text-3);
+  font-size: 11px;
+  line-height: 1.45;
+}
 .cz-sub__menu-acct {
   display: inline-flex;
   align-items: center;

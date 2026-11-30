@@ -604,6 +604,25 @@ export class ClaudeBackend implements DelegateBackend {
     };
   }
 
+  /** 配了模型映射的 API / Kiro 账号返回映射里的模型列表；无映射（订阅 / 直通 API）返回 null 表示不限 */
+  cachedModels(accountId?: string): DelegateModelList | null {
+    if (!this.apiConfigForFn) return null;
+    const id = accountId ?? this.subagentAccountIdFn?.() ?? DEFAULT_ID;
+    let cfg: ApiConfig | null = null;
+    try {
+      cfg = this.apiConfigForFn(id);
+    } catch {
+      return null;
+    }
+    if (!cfg?.models || !hasModelMapping(cfg.models)) return null;
+    const def = cfg.kiro && !cfg.models.fallback ? mapDefaultModel(cfg.models) : null;
+    return {
+      models: mappedDelegateModels(cfg.models, null),
+      current: def ? { model: def, effort: null } : null,
+      at: 0,
+    };
+  }
+
   async run(o: BackendRunOptions): Promise<BackendResult> {
     if (o.signal.aborted) throw new Error('已取消');
     const claudePath = this.getPath();

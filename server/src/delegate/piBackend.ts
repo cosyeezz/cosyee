@@ -341,7 +341,16 @@ export class PiBackend implements DelegateBackend {
     return (await this.loadModels(info, account, o.cwd)).list;
   }
 
-  private async cachedModels(info: PiInfo, account: PiAccountRef, cwd: string): Promise<PiModelInfo[] | null> {
+  cachedModels(accountId?: string): DelegateModelList | null {
+    try {
+      const account = this.routeAccount(accountId);
+      return this.modelCache.get(account.id)?.list ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async ensureCachedModels(info: PiInfo, account: PiAccountRef, cwd: string): Promise<PiModelInfo[] | null> {
     const hit = this.modelCache.get(account.id);
     if (hit && this.now() - hit.at < this.modelTtlMs) return hit.models;
     try {
@@ -396,7 +405,7 @@ export class PiBackend implements DelegateBackend {
       let model: string | null = null;
       let level: PiThinkingLevel | null = null;
       if (!resume) {
-        const models = await this.cachedModels(info, account, o.cwd);
+        const models = await this.ensureCachedModels(info, account, o.cwd);
         const requested = o.defaults?.model ?? null;
         const found = requested && models ? models.find((m) => m.id === requested) : undefined;
         // 配置的模型不在这个账号的提供方下时，用提供方默认模型（不传 --model）

@@ -60,9 +60,9 @@ describe('子代理配置与迁移', () => {
       mode: 'delegate',
       native: { model: 'opus', effort: 'max' },
       delegate: {
-        default: { backend: 'claude', accountId: 'default', model: 'sonnet', effort: 'high' },
+        default: { backend: 'claude', group: 'claude', model: 'sonnet', effort: 'high' },
         agents: {
-          Explore: { backend: 'agy', accountId: 'agy1', model: 'gemini-4-neon', effort: 'low' },
+          Explore: { backend: 'agy', group: 'agy', model: 'gemini-4-neon', effort: 'low' },
         },
       },
     };
@@ -71,7 +71,7 @@ describe('子代理配置与迁移', () => {
     const withNulls: SubagentConfig = {
       mode: 'delegate',
       native: { model: 'opus', effort: 'max' },
-      delegate: { default: { backend: 'agy', accountId: 'agy1', model: null, effort: null } },
+      delegate: { default: { backend: 'agy', group: 'agy', model: null, effort: null } },
     };
     expect(parseSubagents(withNulls)).toEqual(withNulls);
     expect(parseSubagents({ ...ok, delegate: { default: null } })).toEqual({
@@ -111,7 +111,7 @@ describe('子代理配置与迁移', () => {
     ).toEqual({
       mode: 'delegate',
       native: { model: 'opus', effort: 'high' },
-      delegate: { default: { backend: 'agy', accountId: 'agy1', model: 'gemini-4-neon', effort: 'low' } },
+      delegate: { default: { backend: 'agy', group: 'agy', model: 'gemini-4-neon', effort: 'low' } },
     });
     // nativeAgents: false 但无 agy 账号 -> 退回 native
     expect(
@@ -154,7 +154,7 @@ describe('子代理配置与迁移', () => {
     ).toEqual({
       mode: 'delegate',
       native: { model: 'sonnet', effort: 'medium' },
-      delegate: { default: { backend: 'claude', accountId: 'acc1', model: 'haiku', effort: 'low' } },
+      delegate: { default: { backend: 'claude', group: 'claude', model: 'haiku', effort: 'low' } },
     });
   });
 });

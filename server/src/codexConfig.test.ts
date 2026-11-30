@@ -73,30 +73,30 @@ describe('codex paths', () => {
 
 describe('DelegateEffort 校验', () => {
   it('codex/agy 路线接受 none/minimal/ultra，claude 路线拒绝并落回 null，native 拒绝 ultra', () => {
-    expect(sanitizeRoute({ backend: 'codex', accountId: 'default', model: 'gpt-5', effort: 'ultra' })).toEqual({
+    expect(sanitizeRoute({ backend: 'codex', group: 'codex', model: 'gpt-5', effort: 'ultra' })).toEqual({
       backend: 'codex',
-      accountId: 'default',
+      group: 'codex',
       model: 'gpt-5',
       effort: 'ultra',
     });
-    expect(sanitizeRoute({ backend: 'codex', accountId: 'default', model: null, effort: 'none' })?.effort).toBe('none');
-    expect(sanitizeRoute({ backend: 'codex', accountId: 'default', model: null, effort: 'minimal' })?.effort).toBe('minimal');
-    expect(sanitizeRoute({ backend: 'agy', accountId: 'acc1', model: null, effort: 'ultra' })?.effort).toBe('ultra');
-    expect(sanitizeRoute({ backend: 'claude', accountId: 'default', model: 'sonnet', effort: 'ultra' })).toEqual({
+    expect(sanitizeRoute({ backend: 'codex', group: 'codex', model: null, effort: 'none' })?.effort).toBe('none');
+    expect(sanitizeRoute({ backend: 'codex', group: 'codex', model: null, effort: 'minimal' })?.effort).toBe('minimal');
+    expect(sanitizeRoute({ backend: 'agy', group: 'agy', model: null, effort: 'ultra' })?.effort).toBe('ultra');
+    expect(sanitizeRoute({ backend: 'claude', group: 'claude', model: 'sonnet', effort: 'ultra' })).toEqual({
       backend: 'claude',
-      accountId: 'default',
+      group: 'claude',
       model: 'sonnet',
       effort: null,
     });
-    expect(sanitizeRoute({ backend: 'claude', accountId: 'default', model: 'sonnet', effort: 'none' })?.effort).toBeNull();
-    expect(sanitizeRoute({ backend: 'claude', accountId: 'default', model: 'sonnet', effort: 'high' })?.effort).toBe('high');
+    expect(sanitizeRoute({ backend: 'claude', group: 'claude', model: 'sonnet', effort: 'none' })?.effort).toBeNull();
+    expect(sanitizeRoute({ backend: 'claude', group: 'claude', model: 'sonnet', effort: 'high' })?.effort).toBe('high');
     // native 拒绝 ultra
     expect(parseSubagents({ mode: 'native', native: { model: 'sonnet', effort: 'ultra' }, delegate: { default: null } })).toBeNull();
     // delegate 默认路线支持 codex + ultra
     const parsed = parseSubagents({
       mode: 'delegate',
       native: { model: 'sonnet', effort: 'medium' },
-      delegate: { default: { backend: 'codex', accountId: 'default', model: 'gpt-5', effort: 'ultra' } },
+      delegate: { default: { backend: 'codex', group: 'codex', model: 'gpt-5', effort: 'ultra' } },
     });
     expect(parsed?.delegate.default?.effort).toBe('ultra');
   });

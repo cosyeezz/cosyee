@@ -27,7 +27,7 @@ import { codebuddySpawnSpec, resolveCodeBuddy } from '../delegate/codebuddy.js';
 import type { CodeBuddyQuota } from '../delegate/usage/codebuddyUsage.js';
 import { codebuddyAccountsRoot, pathKey } from '../paths.js';
 import { type Json, LineSplitter } from '../transcript.js';
-import { ACCOUNT_ID_RE, HttpError, type StateStore, type StoredAccount } from '../workspaces.js';
+import { ACCOUNT_ID_RE, HttpError, effectiveDefaultAccount, type StateStore, type StoredAccount } from '../workspaces.js';
 import {
   CODEBUDDY_CRED_FILE,
   CODEBUDDY_LOGGED_OUT_MARKERS,
@@ -511,6 +511,8 @@ export class CodeBuddyAccounts {
       }
     }
     const { kept, hiddenIds } = this.partition({ probe: true });
+    const defId = effectiveDefaultAccount(this.deps.store.state.delegateDefaultAccounts.codebuddy, kept);
+    for (const e of kept) if (e.id === defId) e.delegateDefault = true;
     return {
       installed: true,
       list: kept,
@@ -640,6 +642,7 @@ export class CodeBuddyAccounts {
     await this.probing.get(id)?.catch(() => {});
     await safeRemoveAccountDir(a.dir, codebuddyAccountsRoot());
     this.s.list = this.s.list.filter((x) => x.id !== id);
+    this.deps.store.clearDelegateDefaultAccount('codebuddy', id);
     this.bumpGen(id);
     this.cache.delete(id);
     this.quota.delete(id);

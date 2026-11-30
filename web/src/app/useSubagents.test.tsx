@@ -16,8 +16,8 @@ const sampleAccounts: SubagentAccountOption[] = [
   { backend: 'agy', id: 'agy-1', label: 'alex@example.com', group: 'agy' },
 ];
 
-const claudeRoute: SubagentRoute = { backend: 'claude', accountId: 'default', model: null, effort: null };
-const agyRoute: SubagentRoute = { backend: 'agy', accountId: 'agy-1', model: 'neon', effort: 'high' };
+const claudeRoute: SubagentRoute = { backend: 'claude', group: 'claude', model: null, effort: null };
+const agyRoute: SubagentRoute = { backend: 'agy', group: 'agy', model: 'neon', effort: 'high' };
 
 const mkCfg = (mode: SubagentMode = 'native', def: SubagentRoute | null = mode === 'delegate' ? claudeRoute : null): SubagentConfig => ({
   ...DEFAULT_SUBAGENTS,

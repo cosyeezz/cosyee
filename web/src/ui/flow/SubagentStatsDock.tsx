@@ -3,8 +3,8 @@
 import { useEffect, useId, useMemo, useState } from 'react';
 import {
   BUILTIN_PRICES,
-  type AccountEntry, type ApiModelMap, type CliModelCost, type DelegateBackendId, type DelegateJobInfo,
-  type PriceTable, type SubagentAccountOption, type SubagentConfig, type SubagentRoute, type SubagentRun,
+  type AccountEntry, type ApiModelMap, type CliModelCost, type DelegateAccountGroup, type DelegateBackendId, type DelegateJobInfo,
+  type PriceTable, type SubagentAccountOption, type SubagentConfig, type SubagentRun,
   type Turn, type UsageBilling, type UsageTrack,
 } from '@cosyee/shared';
 import { Chevron } from '../context/Fold';
@@ -29,13 +29,29 @@ const BACKEND_LABEL: Record<DelegateBackendId, string> = {
   kirocli: 'Kiro CLI',
 };
 
-/** 委派子代理的路线：服务端上报的实际值优先（设置以后改了也不变），旧记录没有时才按当前设置推算 */
-export function resolveDelegateRoute(run: SubagentRun, cfg?: SubagentConfig | null): SubagentRoute | null {
-  if (run.delegate !== true) return null;
-  if (run.route) return { backend: run.route.backend, accountId: run.route.accountId, model: run.route.model ?? null, effort: null };
-  if (!cfg) return null;
-  return (run.subagentType ? cfg.delegate.agents?.[run.subagentType] : undefined) ?? cfg.delegate.default ?? null;
+export interface ResolvedDelegateRoute {
+  backend: DelegateBackendId;
+  group?: DelegateAccountGroup;
+  accountId?: string;
+  model: string | null;
+  effort: string | null;
 }
+
+/** 委派子代理的路线：服务端上报的实际值优先（设置以后改了也不变），旧记录没有时才按当前设置推算 */
+export function resolveDelegateRoute(run: SubagentRun, cfg?: SubagentConfig | null): ResolvedDelegateRoute | null {
+  if (run.delegate !== true) return null;
+  if (run.route) return { backend: run.route.backend, accountId: run.route.accountId, model: run.route.model ?? null, effort: run.route.effort ?? null };
+  if (!cfg) return null;
+  const r = (run.subagentType ? cfg.delegate.agents?.[run.subagentType] : undefined) ?? cfg.delegate.default ?? null;
+  return r ? { backend: r.backend, group: r.group, model: r.model, effort: r.effort } : null;
+}
+
+const defaultGroupOption = (
+  subagentAccounts: readonly SubagentAccountOption[] | undefined,
+  group: DelegateAccountGroup,
+): SubagentAccountOption | undefined =>
+  subagentAccounts?.find((a) => a.group === group && a.delegateDefault)
+  ?? subagentAccounts?.find((a) => a.group === group);
 
 /** 根据 AccountEntry 判断计费方式（与主会话 MainApp 一致） */
 export function billingOfAccount(acc: AccountEntry | undefined): UsageBilling {
@@ -59,14 +75,25 @@ export function resolveSubagentBilling(opts: {
   if (route.backend === 'agy' || route.backend === 'codex' || route.backend === 'codebuddy' || route.backend === 'kirocli') return 'subscription';
   if (route.backend === 'dsh') return 'api';
   if (route.backend === 'pi') {
-    const opt = subagentAccounts?.find((a) => a.backend === 'pi' && a.id === route.accountId);
+    const opt = route.accountId
+      ? subagentAccounts?.find((a) => a.backend === 'pi' && a.id === route.accountId)
+      : defaultGroupOption(subagentAccounts, 'pi');
     return opt?.subscription === true ? 'subscription' : 'api';
   }
-  // claude 委派：优先查完整 AccountEntry（可区分官方 API 与第三方地址），否则退回 SubagentAccountOption.group
-  const acc = accounts?.find((a) => a.id === route.accountId);
-  if (acc) return billingOfAccount(acc);
-  const opt = subagentAccounts?.find((a) => a.backend === 'claude' && a.id === route.accountId);
-  if (opt) return opt.group === 'api' ? 'api' : 'subscription';
+  // claude 委派：有实际 accountId 优先查完整 AccountEntry（可区分官方 API 与第三方地址），否则按配置的账号类型判断
+  if (route.accountId) {
+    const acc = accounts?.find((a) => a.id === route.accountId);
+    if (acc) return billingOfAccount(acc);
+    const opt = subagentAccounts?.find((a) => a.backend === 'claude' && a.id === route.accountId);
+    if (opt) return opt.group === 'api' ? 'api' : 'subscription';
+  } else if (route.group) {
+    if (route.group === 'api') {
+      const opt = defaultGroupOption(subagentAccounts, 'api');
+      const acc = opt ? accounts?.find((a) => a.id === opt.id) : undefined;
+      return acc ? billingOfAccount(acc) : 'api';
+    }
+    return 'subscription';
+  }
   return sessionBilling;
 }
 
@@ -81,7 +108,11 @@ export function resolveSubagentAccountText(opts: {
   const route = resolveDelegateRoute(run, subagents);
   if (!route) return '委派账号';
   const backend = BACKEND_LABEL[route.backend];
-  const label = subagentAccounts?.find((a) => a.backend === route.backend && a.id === route.accountId)?.label;
+  const label = route.accountId
+    ? subagentAccounts?.find((a) => a.backend === route.backend && a.id === route.accountId)?.label
+    : route.group
+      ? defaultGroupOption(subagentAccounts, route.group)?.label
+      : undefined;
   return label ? `${label} (${backend})` : backend;
 }
 

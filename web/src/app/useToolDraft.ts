@@ -39,8 +39,8 @@ function sameRoute(a: SubagentRoute | null | undefined, b: SubagentRoute | null 
   if (!a && !b) return true;
   if (!a || !b) return false;
   return (
-    a.backend === b.backend
-    && a.accountId === b.accountId
+    a.group === b.group
+    && a.backend === b.backend
     && (a.model ?? null) === (b.model ?? null)
     && (a.effort ?? null) === (b.effort ?? null)
   );

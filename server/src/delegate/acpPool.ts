@@ -191,6 +191,8 @@ export interface AcpFlavor {
     account: AcpAccountRef;
     cachedModels?: AcpCachedModels;
   }): AcpUsageAdapter;
+  /** 会话迁移到目标账号后，清理 flavor 自己的内存缓存（如 compactStates / promptBySession） */
+  onForgetSession?(accountId: string, sessionId: string): void;
 }
 
 const isWin = process.platform === 'win32';
@@ -1074,6 +1076,11 @@ export class AcpPool {
     this.timer = null;
   }
 
+  /** 读进程内已缓存的模型列表（不起进程不联网） */
+  cachedModels(binPath: string, accountId: string): DelegateModelList | null {
+    return this.modelCache.get(this.modelKeyOf(binPath, accountId))?.list ?? null;
+  }
+
   /** 读取可用模型；没有缓存（或要求刷新）时在 cwd 的进程上开一个临时会话读取 */
   async models(o: AcpModelsOptions): Promise<DelegateModelList> {
     const binPath = this.requireBinPath(o);
@@ -1769,6 +1776,22 @@ export class AcpPool {
     }
   }
 
+  /** 会话迁移到目标账号后，让目标账号进程池里该会话的内存缓存失效，并通知 flavor 清理缓存 */
+  forgetSession(accountId: string, sessionId: string): void {
+    if (!sessionId) return;
+    for (const bucket of this.buckets.values()) {
+      if (bucket.accountId !== accountId) continue;
+      for (const proc of bucket.procs) {
+        if (proc.dead || !proc.sessions.has(sessionId)) continue;
+        if (!proc.sessions.get(sessionId)!.busy) {
+          proc.deleteSession(sessionId);
+          proc.request('session/close', { sessionId }).catch(() => {});
+        }
+      }
+    }
+    this.flavor.onForgetSession?.(accountId, sessionId);
+  }
+
   /** 杀掉所有进程、清定时器 */
   dispose(sync = false): void {
     this.stopTimer();
@@ -1909,6 +1932,17 @@ export class AcpBackend implements DelegateBackend {
     return this.pool.models({ binPath, cwd: o.cwd, refresh: o.refresh, account: this.routeAccount(o.accountId) });
   }
 
+  cachedModels(accountId?: string): DelegateModelList | null {
+    const binPath = this.getPath();
+    if (!binPath) return null;
+    try {
+      const account = this.routeAccount(accountId);
+      return this.pool.cachedModels(binPath, account.id);
+    } catch {
+      return null;
+    }
+  }
+
   async run(o: BackendRunOptions): Promise<BackendResult> {
     const binPath = this.getPath();
     if (!binPath) throw new Error(this.cliMissingMessage());
@@ -1932,5 +1966,9 @@ export class AcpBackend implements DelegateBackend {
     const binPath = this.getPath();
     if (!binPath) return () => {};
     return this.pool.hold(binPath, cwd);
+  }
+
+  forgetSession(accountId: string, sessionId: string): void {
+    this.pool.forgetSession(accountId, sessionId);
   }
 }

@@ -18,7 +18,7 @@ import path from 'node:path';
 import type { AccountDedupeResult, AccountLogin, DshAccountEntry, DshAccountList, DshLoginMethod, DshQuota } from '@cosyee/shared';
 import { readDshVersion, resolveDsh } from '../delegate/dsh.js';
 import { dshAccountsRoot, pathKey } from '../paths.js';
-import { ACCOUNT_ID_RE, HttpError, type StateStore, type StoredAccount } from '../workspaces.js';
+import { ACCOUNT_ID_RE, HttpError, effectiveDefaultAccount, type StateStore, type StoredAccount } from '../workspaces.js';
 import { ensureDshHome } from './dsh-env.js';
 import {
   baseUrlDisplay,
@@ -367,6 +367,8 @@ export class DshAccounts {
       }
     }
     const { kept, hiddenIds } = this.partition({ probe: true });
+    const defId = effectiveDefaultAccount(this.deps.store.state.delegateDefaultAccounts.dsh, kept);
+    for (const e of kept) if (e.id === defId) e.delegateDefault = true;
     return {
       installed: true,
       list: kept,
@@ -582,6 +584,7 @@ export class DshAccounts {
     this.logoutToken(a.dir);
     await safeRemoveAccountDir(a.dir, dshAccountsRoot());
     this.s.list = this.s.list.filter((x) => x.id !== id);
+    this.deps.store.clearDelegateDefaultAccount('dsh', id);
     this.bumpGen(id);
     this.cache.delete(id);
     this.syncActive();

@@ -31,10 +31,9 @@ afterEach(() => {
 
 const routeOf = (
   backend: 'claude' | 'agy',
-  accountId = 'default',
   model: string | null = null,
   effort: SubagentConfig['native']['effort'] | null = null,
-) => ({ backend, accountId, model, effort });
+) => ({ backend, group: backend, model, effort });
 
 const cfgOf = (mode: SubagentConfig['mode'], overrides: Partial<SubagentConfig> = {}): SubagentConfig => ({
   ...structuredClone(DEFAULT_SUBAGENTS),
@@ -42,8 +41,8 @@ const cfgOf = (mode: SubagentConfig['mode'], overrides: Partial<SubagentConfig> 
   ...overrides,
 });
 
-const delegateCfg = (backend: 'claude' | 'agy', accountId = 'default'): SubagentConfig =>
-  cfgOf('delegate', { delegate: { default: routeOf(backend, accountId) } });
+const delegateCfg = (backend: 'claude' | 'agy'): SubagentConfig =>
+  cfgOf('delegate', { delegate: { default: routeOf(backend) } });
 
 describe('StateStore 老配置迁移与健壮性', () => {
   it('只有 agentModels：保留 native 模型，mode 默认 native，不丢其它状态', async () => {
@@ -150,7 +149,8 @@ describe('StateStore 老配置迁移与健壮性', () => {
     fs.writeFileSync(f2, JSON.stringify({ nativeAgents: true }));
     fs.writeFileSync(f3, JSON.stringify({ nativeAgents: false }));
 
-    expect(new StateStore(f1).state.subagents).toEqual(delegateCfg('agy', 'agy1'));
+    expect(new StateStore(f1).state.subagents).toEqual(delegateCfg('agy'));
+    expect(new StateStore(f1).state.delegateDefaultAccounts.agy).toBe('agy1');
     expect(new StateStore(f2).state.subagents).toEqual(cfgOf('native'));
     expect(new StateStore(f3).state.subagents).toEqual(cfgOf('native'));
   });
@@ -166,7 +166,7 @@ describe('StateStore 老配置迁移与健壮性', () => {
     ).toEqual({
       mode: 'delegate',
       native: { model: 'haiku', effort: 'xhigh' },
-      delegate: { default: { backend: 'agy', accountId: 'agy1', model: null, effort: null } },
+      delegate: { default: { backend: 'agy', group: 'agy', model: null, effort: null } },
     });
 
     // nativeAgents=true：保持 native，不生成 delegate 路线
@@ -219,8 +219,8 @@ describe('StateStore 老配置迁移与健壮性', () => {
     const current = cfgOf('delegate', {
       native: { model: 'haiku', effort: 'low' },
       delegate: {
-        default: routeOf('claude', 'default', 'opus', 'max'),
-        agents: { Explore: routeOf('agy', 'agy1', 'gemini-4-neon', 'medium') },
+        default: routeOf('claude', 'opus', 'max'),
+        agents: { Explore: routeOf('agy', 'gemini-4-neon', 'medium') },
       },
     });
     fs.writeFileSync(
@@ -255,16 +255,16 @@ describe('StateStore 老配置迁移与健壮性', () => {
     expect(parseSubagents({ ...base, delegate: { default: { backend: 'claude', accountId: 'bad id!', model: null, effort: null } } })).toBeNull();
     expect(parseSubagents({ ...base, delegate: { default: null, agents: [] } })).toBeNull();
     expect(
-      parseSubagents({ ...base, delegate: { default: { backend: 'agy', accountId: 'agy1', model: 'a'.repeat(120), effort: null } } }),
+      parseSubagents({ ...base, delegate: { default: { backend: 'agy', group: 'agy', model: 'a'.repeat(120), effort: null } } }),
     ).not.toBeNull();
     expect(
       sanitizeSubagents({
         mode: 'delegate',
-        delegate: { default: { backend: 'agy', accountId: 'agy1', model: 'a'.repeat(121), effort: 'high' } },
+        delegate: { default: { backend: 'agy', group: 'agy', model: 'a'.repeat(121), effort: 'high' } },
       }).delegate.default,
     ).toEqual({
       backend: 'agy',
-      accountId: 'agy1',
+      group: 'agy',
       model: null,
       effort: 'high',
     });

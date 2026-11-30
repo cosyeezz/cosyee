@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
-import { EXEC_CODE_LIMIT, SKILL_MODES, isCosyeeSkill, snippetShell, type Account, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, isDelegateBackendId, type DelegateBackendId, type SubagentState, type LedgerBackend, type LedgerWindowKind, type SessionSummary, type SkillMode, type ToolProfilePatch, type ToolStats, type CompactStats, type PreviewInfo, type PriceTable, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings } from '@cosyee/shared';
+import { EXEC_CODE_LIMIT, SKILL_MODES, isCosyeeSkill, isDelegateAccountGroup, snippetShell, type Account, type DelegateAccountGroup, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, isDelegateBackendId, type DelegateBackendId, type SubagentState, type LedgerBackend, type LedgerWindowKind, type SessionSummary, type SkillMode, type ToolProfilePatch, type ToolStats, type CompactStats, type PreviewInfo, type PriceTable, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings } from '@cosyee/shared';
 import type { AgyAccounts } from './accounts/agy.js';
 import type { CodeBuddyAccounts } from './accounts/codebuddy.js';
 import type { DshAccounts } from './accounts/dsh.js';
@@ -38,7 +38,7 @@ import type { Trash } from './trash.js';
 import { TWOFA_IMPORT_BODY_LIMIT, TwoFaConflictError, type TwoFaService } from './twofa/index.js';
 import { VideoFailure, type FrameMode, type InspectOptions, type VideoApi, type ZoomRequest } from './video/api.js';
 import type { PlatformGate } from './video/gate.js';
-import type { StateStore, Workspaces } from './workspaces.js';
+import { ROUTE_ACCOUNT_RE, type StateStore, type Workspaces } from './workspaces.js';
 import { type ComponentUpdater, componentRoutes } from './components/updater.js';
 import { packAgentRoutes } from './pack/api.js';
 import type { PackManager } from './pack/manager.js';
@@ -83,6 +83,8 @@ export interface HttpDeps {
   cliModels?: { get(refresh: boolean, session?: string | null, account?: string | null): Promise<CliModelList | null> };
   /** 委派后端的可用模型；不传则 GET /api/delegate/models 返回 404（旧测试） */
   delegateModels?: (cwd: string, refresh: boolean, backend: DelegateBackendId, account: string | null) => Promise<DelegateModelList>;
+  /** 默认委派账号变化时的广播钩子（同时广播 subagents.changed 与对应类型的账号列表变化事件） */
+  onDelegateDefaultChanged?: (group: DelegateAccountGroup) => void;
   /** 各委派后端现在装的 CLI 版本（未安装 / 读不到为 null）：对比上次探测启动成本时的版本 */
   delegateVersions?: () => Promise<Partial<Record<DelegateBackendId, string | null>>>;
   store: StateStore;
@@ -1373,6 +1375,57 @@ export function createHandler(deps: HttpDeps) {
         setDelegateTuning(next);
         return sendJson(res, 200, { ok: true, data: delegateTuningView(next) });
       }
+    }
+
+    // 设置某账号类型的默认委派账号（落盘并广播 subagents.changed 与对应账号列表变化事件）
+    if (method === 'POST' && p === '/api/delegate-default-account') {
+      const body = await readJson(req);
+      if (!isDelegateAccountGroup(body.group)) throw new HttpError(400, 'group 不合法');
+      const group = body.group;
+      let accountId: string | null;
+      if (body.accountId === null || body.accountId === '') {
+        accountId = null;
+      } else if (typeof body.accountId === 'string' && ROUTE_ACCOUNT_RE.test(body.accountId)) {
+        accountId = body.accountId;
+      } else {
+        throw new HttpError(400, 'accountId 不合法');
+      }
+      if (accountId !== null) {
+        const exists = ((): boolean | null => {
+          switch (group) {
+            case 'claude':
+              if (!deps.accounts) return null;
+              return accountId === 'default' || deps.accounts.list().list.some((a) => a.id === accountId && !a.api && !a.kiro);
+            case 'api':
+              if (!deps.accounts) return null;
+              return deps.accounts.list().list.some((a) => a.id === accountId && !!a.api);
+            case 'kiro':
+            case 'kirocli':
+              if (!deps.accounts) return null;
+              return deps.accounts.list().list.some((a) => a.id === accountId && !!a.kiro);
+            case 'agy':
+              if (!deps.agyAccounts) return null;
+              return deps.agyAccounts.list().list.some((a) => a.id === accountId);
+            case 'codex':
+              if (!deps.codexAccounts) return null;
+              return accountId === 'default' || deps.codexAccounts.list().list.some((a) => a.id === accountId);
+            case 'codebuddy':
+              if (!deps.codebuddyAccounts) return null;
+              return deps.codebuddyAccounts.list().list.some((a) => a.id === accountId);
+            case 'dsh':
+              if (!deps.dshAccounts) return null;
+              return deps.dshAccounts.list().list.some((a) => a.id === accountId);
+            case 'pi':
+              if (!deps.piAccounts) return null;
+              return deps.piAccounts.list().list.some((a) => a.id === accountId);
+          }
+        })();
+        if (exists === false) throw new HttpError(404, '账号不存在或不属于该类型');
+      }
+      const defaultAccounts = deps.store.setDelegateDefaultAccount(group, accountId);
+      if (deps.onDelegateDefaultChanged) deps.onDelegateDefaultChanged(group);
+      else deps.manager.notifySubagents();
+      return sendJson(res, 200, { ok: true, group, accountId, defaultAccounts });
     }
 
     // 子代理配置与状态（全局：native / delegate 及各路线配置）；提交后对运行中的会话立即推送 deny

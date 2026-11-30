@@ -97,6 +97,8 @@ export interface AccountEntry {
   loggedIn: boolean;
   active: boolean;
   isDefault: boolean;
+  /** 是否为本账号类型（claude / api / kiro）的默认委派账号；与 isDefault（基础配置目录账号）无关 */
+  delegateDefault?: boolean;
   /** 订阅开始时间，毫秒（来自登录信息）。官方不提供到期日，前端据此按月推算并标明是推算；读不到为 null / 不带 */
   subscribedAt?: number | null;
   /** 登录凭据的失效时间，毫秒（到时需要重新登录）；读不到为 null / 不带 */
@@ -196,23 +198,55 @@ export function isDelegateBackendId(v: unknown): v is DelegateBackendId {
   return typeof v === 'string' && (DELEGATE_BACKEND_IDS as readonly string[]).includes(v);
 }
 
+/** 委派账号类型（group 唯一决定 backend） */
+export type DelegateAccountGroup = 'claude' | 'api' | 'kiro' | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi' | 'kirocli';
+export const DELEGATE_ACCOUNT_GROUPS: readonly DelegateAccountGroup[] = [
+  'claude',
+  'api',
+  'kiro',
+  'agy',
+  'codex',
+  'codebuddy',
+  'dsh',
+  'pi',
+  'kirocli',
+];
+export const DELEGATE_GROUP_BACKEND: Readonly<Record<DelegateAccountGroup, DelegateBackendId>> = {
+  claude: 'claude',
+  api: 'claude',
+  kiro: 'claude',
+  agy: 'agy',
+  codex: 'codex',
+  codebuddy: 'codebuddy',
+  dsh: 'dsh',
+  pi: 'pi',
+  kirocli: 'kirocli',
+};
+export function isDelegateAccountGroup(v: unknown): v is DelegateAccountGroup {
+  return typeof v === 'string' && (DELEGATE_ACCOUNT_GROUPS as readonly string[]).includes(v);
+}
+export function backendForGroup(group: DelegateAccountGroup): DelegateBackendId {
+  return DELEGATE_GROUP_BACKEND[group];
+}
+
 /**
- * 委派路线：某个代理类型由哪个后端的哪个账号、用什么模型执行。
- * - claude：accountId 是 AccountEntry.id（claude.ai 登录 / API / Kiro 都行）；model 是别名或模型 id，null = 跟随主会话当前的模型；
- *   effort null = 跟随主会话（仅允许 Effort）。
- * - agy：accountId 是 AgyAccountEntry.id；model 是基础模型（DelegateModel.value），null = 用 agy 自己的默认；effort null = 默认。
- * - codex：accountId 是 CodexAccountEntry.id；model 是模型 id，null = 用该账号的默认模型；effort null = 默认（支持 DelegateEffort）。
- * - codebuddy：accountId 是 CodeBuddyAccountEntry.id；model 是模型 id，null = 用该账号的默认模型；effort null = 默认（按模型支持的档位就近取）。
- * - dsh：accountId 是 DshAccountEntry.id；model 是模型名（如 deepseek-v4-pro），null = 用 dsh 的默认模型；effort null = 默认（off / low / high / max 就近取）。
- * - pi：accountId 是 PiAccountEntry.id（一个账号 = 一个模型提供方的凭据）；model 是该提供方下的模型 id，
- *   null = Pi 给该提供方选的默认模型；effort null = 默认（none → off，ultra → max）。
- * - kirocli：accountId 是 Kiro 账号的 AccountEntry.id（和 claude 后端的 Kiro 账号是同一个，共用 kiro.rs 里的凭据）；
- *   model 是 Kiro 模型 id（如 auto、claude-sonnet-4.5），null = auto；effort 不生效（Kiro 的模型都不支持强度）。
+ * 委派路线：某个代理类型由哪个账号类型（group，唯一决定 backend）、用什么模型与强度执行。
+ * 不再绑定具体账号；运行时按该账号类型的「默认账号 → 其余已登录账号」顺序选择。
+ * - claude / api / kiro（backend = 'claude'）：model 是别名或模型 id，null = 跟随主会话当前的模型；effort null = 跟随主会话（仅允许 Effort）。
+ * - agy：model 是基础模型（DelegateModel.value），null = 用 agy 自己的默认；effort null = 默认。
+ * - codex：model 是模型 id，null = 用该账号的默认模型；effort null = 默认（支持 DelegateEffort）。
+ * - codebuddy：model 是模型 id，null = 用该账号的默认模型；effort null = 默认（按模型支持的档位就近取）。
+ * - dsh：model 是模型名（如 deepseek-v4-pro），null = 用 dsh 的默认模型；effort null = 默认（off / low / high / max 就近取）。
+ * - pi：model 是提供方下的模型 id，null = Pi 给该提供方选的默认模型；effort null = 默认（none → off，ultra → max）。
+ * - kirocli：model 是 Kiro 模型 id（如 auto、claude-sonnet-4.5），null = auto；effort 不生效（Kiro 的模型都不支持强度）。
  * 生效优先级：类型自己的路线 > 智能体定义里的 model / effort > 默认路线。
  */
 export interface SubagentRoute {
   backend: DelegateBackendId;
-  accountId: string;
+  /** 账号类型（唯一决定 backend） */
+  group: DelegateAccountGroup;
+  /** @deprecated 不再绑定具体账号，服务端忽略；保留可选字段仅作兼容 */
+  accountId?: string;
   model: string | null;
   effort: DelegateEffort | null;
 }
@@ -282,10 +316,12 @@ export interface SubagentAccountOption {
   id: string;
   /** 显示名（备注名 > 登录名） */
   label: string;
-  /** 分组：Claude 订阅 / API / Kiro / Antigravity / Codex / CodeBuddy / Pi */
-  group: 'claude' | 'api' | 'kiro' | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi' | 'kirocli';
+  /** 分组：Claude 订阅 / API / Kiro / Antigravity / Codex / CodeBuddy / DeepSeek / Pi / Kiro CLI */
+  group: DelegateAccountGroup;
   /** 是否按订阅计费（目前只有 Pi 给：订阅登录 = true，API Key / 自定义接口 = false） */
   subscription?: boolean;
+  /** 是否为本账号类型（group）的默认委派账号 */
+  delegateDefault?: boolean;
 }
 
 export interface SubagentState {
@@ -296,6 +332,8 @@ export interface SubagentState {
   effective: SubagentMode;
   /** 委派路线可选的账号（只含能用的） */
   accounts: SubagentAccountOption[];
+  /** 各账号类型当前生效的默认委派账号 id（显式设置或列表第一个可用账号）；该类型无可用账号时省略 */
+  defaultAccounts?: Partial<Record<DelegateAccountGroup, string>>;
   /** 自己的路线不可用、改用默认路线的代理类型 → 原因；没有为空对象 */
   routeFallbacks: Record<string, string>;
   /**
@@ -408,6 +446,8 @@ export interface AccountKiroInfo {
   kirocli?: boolean;
   /** kirocli 为 false 时的原因（没装 kiro-cli / 旧版独立端口账号 / 凭据不可用） */
   kirocliReason?: string | null;
+  /** 是否为 kirocli 账号类型的默认委派账号 */
+  kirocliDelegateDefault?: boolean;
 }
 
 /** kirocliReason：本机没装 kiro-cli（界面上不当成账号问题提示） */
@@ -811,6 +851,8 @@ export interface AgyAccountEntry {
   active: boolean;
   /** 恒为 false（旧版本的本机默认账号已去掉，字段保留兼容） */
   isDefault: boolean;
+  /** 是否为 agy 账号类型的默认委派账号 */
+  delegateDefault?: boolean;
   /** 正在用该账号执行的委派任务数 */
   running: number;
   /** 登录的 Google 账号邮箱（优先读自令牌文件，探测结果可作补充，不落盘）；读不到为 null。没起备注名时用它当标题 */
@@ -906,6 +948,8 @@ export interface PiAccountEntry {
   authError?: string | null;
   /** 新的委派任务用这个账号 */
   active: boolean;
+  /** 是否为 pi 账号类型的默认委派账号 */
+  delegateDefault?: boolean;
   /** 正在用该账号执行的委派任务数 */
   running: number;
   /** 登录的邮箱（能从令牌里读到才有）；读不到为 null */
@@ -966,6 +1010,8 @@ export interface CodexAccountEntry {
   /** 新的委派任务用这个账号 */
   active: boolean;
   isDefault: boolean;
+  /** 是否为 codex 账号类型的默认委派账号；与 isDefault（基础配置目录账号）无关 */
+  delegateDefault?: boolean;
   /** 正在用该账号执行的委派任务数 */
   running: number;
   /** 登录的邮箱；还没读到为 null。没起备注名时用它当标题 */
@@ -1009,6 +1055,8 @@ export interface CodeBuddyAccountEntry {
   active: boolean;
   /** 恒为 false（没有本机默认账号，字段与其它后端保持一致） */
   isDefault: boolean;
+  /** 是否为 codebuddy 账号类型的默认委派账号 */
+  delegateDefault?: boolean;
   /** 正在用该账号执行的委派任务数 */
   running: number;
   /** 登录的 CodeBuddy 昵称；读不到为 null。没起备注名时用它当标题 */
@@ -1086,6 +1134,8 @@ export interface DshAccountEntry {
   active: boolean;
   /** 恒为 false（字段保留与其它账号列表对齐） */
   isDefault: boolean;
+  /** 是否为 dsh 账号类型的默认委派账号 */
+  delegateDefault?: boolean;
   /** 正在用该账号执行的委派任务数 */
   running: number;
   /** 开放平台账号的邮箱或打码手机号；API Key 账号为 null */

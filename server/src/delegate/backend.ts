@@ -92,6 +92,8 @@ export interface DelegateBackend {
   accountAvailability?(accountId: string): SubagentAvailability;
   /** 可用模型；refresh = 强制重新拉取；accountId 不传 = 当前账号 */
   models(o: { cwd: string; refresh?: boolean; accountId?: string }): Promise<DelegateModelList>;
+  /** 进程内已缓存的可用模型列表（不起进程不联网）；未缓存或无限制时返回 null */
+  cachedModels?(accountId?: string): DelegateModelList | null;
   run(o: BackendRunOptions): Promise<BackendResult>;
   /** 后台预热该工作区（可用时才做，失败静默）；不阻塞调用方。accountId 不传 = 当前账号 */
   prewarm?(cwd: string, accountId?: string): void;
@@ -100,4 +102,6 @@ export interface DelegateBackend {
    * 返回释放函数，重复调用无害。
    */
   hold?(cwd: string): () => void;
+  /** 让进程池 / 后端忘记某账号上某会话的内存缓存（会话迁移到该账号后调用，避免命中旧缓存） */
+  forgetSession?(accountId: string, sessionId: string): void;
 }

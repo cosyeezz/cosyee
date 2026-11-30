@@ -1102,7 +1102,7 @@ describe('delegate（cosyee MCP）', () => {
         : {
             mode: 'delegate' as const,
             native: { model: 'sonnet' as const, effort: 'medium' as const },
-            delegate: { default: { backend: kind, accountId: 'default', model: null, effort: null } },
+            delegate: { default: { backend: kind, group: kind, model: null, effort: null } },
           };
     const allDelegate = [
       'mcp__cosyee__delegate',

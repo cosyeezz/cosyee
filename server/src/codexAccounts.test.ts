@@ -570,13 +570,14 @@ describe('HTTP 路由与 Manager codex 路线选择', () => {
         body: JSON.stringify({
           mode: 'delegate',
           native: { model: 'sonnet', effort: 'medium' },
-          delegate: { default: { backend: 'codex', accountId: 'default', model: 'gpt-5', effort: 'ultra' } },
+          delegate: { default: { backend: 'codex', group: 'codex', model: 'gpt-5', effort: 'ultra' } },
         }),
       });
       expect(postRes.status).toBe(200);
       const postJson = (await postRes.json()) as any;
       expect(postJson.state.effective).toBe('delegate');
-      expect(postJson.state.accounts).toEqual([{ backend: 'codex', id: 'default', label: '默认账号', group: 'codex' }]);
+      expect(postJson.state.accounts).toEqual([{ backend: 'codex', id: 'default', label: '默认账号', group: 'codex', delegateDefault: true }]);
+      expect(postJson.state.defaultAccounts).toEqual({ codex: 'default' });
 
       // codex 不可用时回退 native 并报告 fallbackReason
       codexAvail = { ok: false, reason: 'Codex 账号未登录' };

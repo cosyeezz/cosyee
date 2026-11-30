@@ -153,7 +153,7 @@ describe('POST /api/tools', () => {
       await post('/api/subagents', {
         ...structuredClone(DEFAULT_SUBAGENTS),
         mode: 'delegate',
-        delegate: { default: { backend: 'claude', accountId: 'default', model: null, effort: null } },
+        delegate: { default: { backend: 'claude', group: 'claude', model: null, effort: null } },
       });
       const dlgSid = '0b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9a91';
       await post(`/api/context/${dlgSid}/refresh`, { cwd, draft: true });
@@ -239,10 +239,10 @@ describe('POST /api/subagents', () => {
   type Ctx = { nativeAgents?: boolean; disabledTools?: string[]; disabledAgents?: string[] };
   const refresh = async (sid: string) => (await (await post(`/api/context/${sid}/refresh`, { cwd, draft: true })).json()) as Ctx;
   const nativeCfg = (): SubagentConfig => structuredClone(DEFAULT_SUBAGENTS);
-  const delegateCfg = (backend: 'claude' | 'agy', accountId = backend === 'agy' ? 'abcd1234' : 'default'): SubagentConfig => ({
+  const delegateCfg = (backend: 'claude' | 'agy', _accountId?: string): SubagentConfig => ({
     ...structuredClone(DEFAULT_SUBAGENTS),
     mode: 'delegate',
-    delegate: { default: { backend, accountId, model: null, effort: null } },
+    delegate: { default: { backend, group: backend, model: null, effort: null } },
   });
 
   it('非法配置返回 400；默认 native，deny 含 delegate 系列', async () => {

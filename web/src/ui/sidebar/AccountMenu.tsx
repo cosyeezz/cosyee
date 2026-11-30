@@ -8,7 +8,7 @@ import { useCallback, useEffect, useRef, useState, type CSSProperties, type Reac
 import {
   type Account, type AccountApiInfo, type AccountEntry, type AccountList, type AccountLogin,
   type AgyAccountEntry, type AgyAccountList, type CodexAccountEntry, type CodexAccountList,
-  type CodeBuddyAccountEntry, type CodeBuddyAccountList, type DshAccountEntry, type DshAccountList,
+  type CodeBuddyAccountEntry, type CodeBuddyAccountList, type DelegateAccountGroup, type DshAccountEntry, type DshAccountList,
   type PiAccountEntry, type PiAccountList, type PiLoginMethod,
 } from '@cosyee/shared';
 import { leavingProps, usePresence } from '../motion/usePresence';
@@ -155,6 +155,7 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
   const [codebuddySwitching, setCodeBuddySwitching] = useState<string | null>(null);
   const [dshSwitching, setDshSwitching] = useState<string | null>(null);
   const [piSwitching, setPiSwitching] = useState<string | null>(null);
+  const [delegateDefaultBusy, setDelegateDefaultBusy] = useState<string | null>(null);
   const [dialog, setDialog] = useState<DialogState | null>(null);
   /** 弹层或管理面板开着时每分钟推进一次，驱动额度重置倒计时与到期提示刷新 */
   const [now, setNow] = useState(() => Date.now());
@@ -728,6 +729,26 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
     api.removePiAccount(a.id).then(loadPi, (e) => setError(msg(e)));
   };
 
+  const setDelegateDefault = async (group: DelegateAccountGroup, accountId: string | null) => {
+    setError(null);
+    setDelegateDefaultBusy(`${group}:${accountId ?? ''}`);
+    try {
+      await api.setDelegateDefaultAccount(group, accountId);
+      if (!aliveRef.current) return;
+      if (group === 'claude' || group === 'api' || group === 'kiro' || group === 'kirocli') loadClaude();
+      else if (group === 'agy') loadAgy();
+      else if (group === 'codex') loadCodex();
+      else if (group === 'codebuddy') loadCodeBuddy();
+      else if (group === 'dsh') loadDsh();
+      else if (group === 'pi') loadPi();
+    } catch (e) {
+      if (!aliveRef.current) return;
+      setError(msg(e));
+    } finally {
+      if (aliveRef.current) setDelegateDefaultBusy(null);
+    }
+  };
+
   const confirmEntry = confirm ? list.find((a) => a.id === confirm.id) : undefined;
   const confirmName = confirmEntry ? entryTitle(confirmEntry) : '该账号';
   const confirmBar = confirm && (
@@ -1094,6 +1115,8 @@ export function AccountMenu({ account, version = 0, remote = false }: AccountMen
             loadPi();
             return r;
           }}
+          delegateDefaultBusy={delegateDefaultBusy}
+          onSetDelegateDefault={(group, accountId) => void setDelegateDefault(group, accountId)}
         />
       )}
 

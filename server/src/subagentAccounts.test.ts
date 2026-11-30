@@ -163,7 +163,7 @@ describe('StateStore 迁移与 sanitize（accounts.subagent）', () => {
       },
     });
     const store1 = new StateStore(file);
-    expect(store1.state.accounts.subagent).toEqual({ claude: 'acc001' });
+    expect(store1.state.delegateDefaultAccounts.claude).toBeUndefined();
 
     const file2 = path.join(tmp, 'state-migrate-default.json');
     writeJson(file2, {
@@ -175,10 +175,10 @@ describe('StateStore 迁移与 sanitize（accounts.subagent）', () => {
       },
     });
     const store2 = new StateStore(file2);
-    expect(store2.state.accounts.subagent).toEqual({ claude: 'default' });
+    expect(store2.state.delegateDefaultAccounts.claude).toBeUndefined();
   });
 
-  it('subagent.claude 指向不存在的账号 id 时退回 default；存在时保留', () => {
+  it('旧 subagent.claude 指向不存在的账号 id 时忽略；存在时迁移进 delegateDefaultAccounts.claude', () => {
     const file = path.join(tmp, 'state-sanitize.json');
     const dirA = path.join(root, 'acc001');
     writeJson(file, {
@@ -190,7 +190,7 @@ describe('StateStore 迁移与 sanitize（accounts.subagent）', () => {
         subagent: { claude: 'ghost99' },
       },
     });
-    expect(new StateStore(file).state.accounts.subagent).toEqual({ claude: 'default' });
+    expect(new StateStore(file).state.delegateDefaultAccounts.claude).toBeUndefined();
 
     writeJson(file, {
       accounts: {
@@ -201,7 +201,7 @@ describe('StateStore 迁移与 sanitize（accounts.subagent）', () => {
         subagent: { claude: 'acc001' },
       },
     });
-    expect(new StateStore(file).state.accounts.subagent).toEqual({ claude: 'acc001' });
+    expect(new StateStore(file).state.delegateDefaultAccounts.claude).toBe('acc001');
   });
 });
 
@@ -249,7 +249,7 @@ describe('POST /api/accounts/subagent', () => {
       const ok = await req('POST', '/api/accounts/subagent', { id: work.id });
       expect(ok.status).toBe(200);
       expect(ok.json.subagent).toEqual({ claude: work.id });
-      expect(a.store.state.accounts.subagent.claude).toBe(work.id);
+      expect(a.store.state.delegateDefaultAccounts.claude).toBe(work.id);
       expect(a.events).toEqual(['refresh']);
 
       const missing = await req('POST', '/api/accounts/subagent', { id: 'nope99' });
@@ -460,7 +460,7 @@ describe('账号移除清理与主代理模式隔离', () => {
     await a.accounts.remove(work.id);
     expect(fs.existsSync(prep.dir)).toBe(false);
     expect(a.accounts.list().subagent?.claude).toBe(DEFAULT_ID);
-    expect(a.store.state.accounts.subagent.claude).toBe(DEFAULT_ID);
+    expect(a.store.state.delegateDefaultAccounts.claude).toBeUndefined();
     // 基础目录的共享项毫发无损
     expect(fs.existsSync(path.join(base, 'skills', 'keep-me'))).toBe(true);
     expect(fs.readFileSync(path.join(base, 'settings.json'), 'utf8')).toBe('{"keep":true}');

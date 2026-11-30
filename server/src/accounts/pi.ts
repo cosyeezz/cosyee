@@ -27,7 +27,7 @@ import { piAiProvidersDir, resolvePiInfo, type PiInfo } from '../delegate/pi.js'
 import type { PiAccountRef, PiAccountSource } from '../delegate/piBackend.js';
 import { parseHelperLine, PI_LOGIN_HELPER_SOURCE } from '../delegate/piLoginHelper.js';
 import { piAccountsRoot, pathKey } from '../paths.js';
-import { ACCOUNT_ID_RE, HttpError, PI_PROVIDER_RE, type PiStoredAccount, type StateStore } from '../workspaces.js';
+import { ACCOUNT_ID_RE, HttpError, PI_PROVIDER_RE, effectiveDefaultAccount, type PiStoredAccount, type StateStore } from '../workspaces.js';
 import { lstat, mkdirPrivate, replaceAuthFiles, safeRemoveAccountDir } from './fs.js';
 import { ensurePiAgentDir, piAccountEnv } from './pi-env.js';
 import {
@@ -347,9 +347,12 @@ export class PiAccounts implements PiAccountSource {
     if (!this.installed()) return { installed: false, list: [], login: this.login ? { ...this.login.state } : null };
     const activeId = this.activeId();
     const { kept, hiddenIds } = this.partition();
+    const list = kept.map((a) => this.entryOf(a, activeId));
+    const defId = effectiveDefaultAccount(this.deps.store.state.delegateDefaultAccounts.pi, list);
+    for (const e of list) if (e.id === defId) e.delegateDefault = true;
     return {
       installed: true,
-      list: kept.map((a) => this.entryOf(a, activeId)),
+      list,
       login: this.login ? { ...this.login.state } : null,
       ...(hiddenIds.length ? { duplicates: hiddenIds.length } : {}),
     };
@@ -385,6 +388,7 @@ export class PiAccounts implements PiAccountSource {
     await safeRemoveAccountDir(a.dir, this.rootFn());
     this.authErrors.delete(id);
     this.s.list = this.s.list.filter((x) => x.id !== id);
+    this.deps.store.clearDelegateDefaultAccount('pi', id);
     if (this.s.active === id) this.s.active = null;
     this.deps.resetAccount?.(id);
   }

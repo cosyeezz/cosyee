@@ -72,6 +72,7 @@ function setup(
   const jobs = new DelegateJobs({
     git: noGit,
     quota,
+    retryDelaysMs: [0, 0, 0],
     onEvents: (evs) => events.push(...evs),
     ids: {
       saveId: async (id, rec) => {
@@ -303,7 +304,10 @@ describe('委派回退', () => {
 describe('routes.ts fallbackRoute', () => {
   const agy = fake('agy', ok('agy'), { gone: { ok: false, reason: '账号已移除' } }).backend;
   const claude = fake('claude', ok('claude'), { off: { ok: false, reason: '未登录' } }).backend;
-  const deps = { backendFor: (id: string) => (id === 'agy' ? agy : id === 'claude' ? claude : null) };
+  const deps = {
+    backendFor: (id: string) => (id === 'agy' ? agy : id === 'claude' ? claude : null),
+    accountsForGroup: (g: string) => (g === 'agy' ? ['a'] : g === 'claude' ? ['b'] : []),
+  };
   const cfg = (def: SubagentConfig['delegate']['default'], agents: SubagentConfig['delegate']['agents'] = {}): SubagentConfig => ({
     ...structuredClone(DEFAULT_SUBAGENTS),
     mode: 'delegate',
@@ -311,20 +315,22 @@ describe('routes.ts fallbackRoute', () => {
   });
 
   it('类型自己的路线 → 默认路线；默认路线 → 同账号账号默认模型', () => {
-    const c = cfg({ backend: 'claude', accountId: 'b', model: 'opus', effort: 'high' }, { Explore: { backend: 'agy', accountId: 'a', model: 'g', effort: null } });
-    expect(fallbackRoute(c, 'Explore', deps)).toMatchObject({ backend: claude, route: { backend: 'claude', accountId: 'b', model: 'opus' }, own: false, accountDefault: false });
-    expect(fallbackRoute(c, 'Plan', deps)).toMatchObject({ backend: claude, route: { backend: 'claude', accountId: 'b', model: null, effort: 'high' }, accountDefault: true });
+    const c = cfg({ backend: 'claude', group: 'claude', model: 'opus', effort: 'high' }, { Explore: { backend: 'agy', group: 'agy', model: 'g', effort: null } });
+    expect(fallbackRoute(c, 'Explore', deps)).toMatchObject({ backend: claude, accountId: 'b', route: { backend: 'claude', group: 'claude', model: 'opus' }, own: false, accountDefault: false });
+    expect(fallbackRoute(c, 'Plan', deps)).toMatchObject({ backend: claude, accountId: 'b', route: { backend: 'claude', group: 'claude', model: null, effort: 'high' }, accountDefault: true });
   });
 
   it('自己的路线可用但默认路线不可用 → null；都不可用 → null', () => {
-    const c = cfg({ backend: 'claude', accountId: 'off', model: null, effort: null }, { Explore: { backend: 'agy', accountId: 'a', model: 'g', effort: null } });
-    expect(fallbackRoute(c, 'Explore', deps)).toBeNull();
-    expect(fallbackRoute(c, 'Plan', deps)).toBeNull();
+    const offDeps = { ...deps, accountsForGroup: (g: string) => (g === 'agy' ? ['a'] : ['off']) };
+    const c = cfg({ backend: 'claude', group: 'claude', model: null, effort: null }, { Explore: { backend: 'agy', group: 'agy', model: 'g', effort: null } });
+    expect(fallbackRoute(c, 'Explore', offDeps)).toBeNull();
+    expect(fallbackRoute(c, 'Plan', offDeps)).toBeNull();
   });
 
   it('自己的路线本来就不可用（已经走了默认路线）→ 按默认路线算：同账号默认模型', () => {
-    const c = cfg({ backend: 'claude', accountId: 'b', model: 'opus', effort: null }, { Explore: { backend: 'agy', accountId: 'gone', model: 'g', effort: null } });
-    expect(fallbackRoute(c, 'Explore', deps)).toMatchObject({ route: { backend: 'claude', accountId: 'b', model: null }, accountDefault: true });
+    const goneDeps = { ...deps, accountsForGroup: (g: string) => (g === 'agy' ? ['gone'] : ['b']) };
+    const c = cfg({ backend: 'claude', group: 'claude', model: 'opus', effort: null }, { Explore: { backend: 'agy', group: 'agy', model: 'g', effort: null } });
+    expect(fallbackRoute(c, 'Explore', goneDeps)).toMatchObject({ accountId: 'b', route: { backend: 'claude', group: 'claude', model: null }, accountDefault: true });
   });
 });
 

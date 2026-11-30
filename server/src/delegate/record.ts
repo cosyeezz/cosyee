@@ -7,10 +7,14 @@ import {
   type CachePoint,
   COSYEE_USAGE_SUBTYPE,
   DELEGATE_ROUTE_SUBTYPE,
+  type DelegateAccountGroup,
   type DelegateJobState,
   type DelegateNotification,
   isCosyeeUsageEvent,
+  isDelegateAccountGroup,
+  isDelegateBackendId,
   pushCachePoint,
+  type SubagentRoute,
 } from '@cosyee/shared';
 import { isSafeId } from '../paths.js';
 import { parseLine, type Json } from '../transcript.js';
@@ -18,8 +22,10 @@ import { ACCOUNT_ID_RE } from '../workspaces.js';
 
 export interface DelegateIdRecord {
   backend: string;
+  /** 账号类型（group）；旧记录缺失时按 backend / 账号推断 */
+  group?: DelegateAccountGroup;
   sessionId?: string;
-  /** 创建该委派会话的后端账号 id；旧记录缺失视为 'default' */
+  /** 创建或当前续接该委派会话的后端账号 id；旧记录缺失视为 'default' */
   accountId?: string;
   agent: string;
   cwd: string;
@@ -36,6 +42,11 @@ export interface PersistedJob {
   startedAt: number;
   endedAt?: number;
   error?: string;
+  /** 原始任务参数：服务重启恢复 running 任务时用于续接或重发 */
+  prompt?: string;
+  cwd?: string;
+  route?: SubagentRoute | null;
+  skills?: string[];
 }
 
 export interface PersistedJobs {
@@ -98,6 +109,74 @@ interface Rec {
   open: { id: string; model?: string; kind: 'text' | 'thinking'; text: string; at: string } | null;
   effort?: string;
   chain: Promise<void>;
+}
+
+const EDIT_TOOL_NAMES = new Set(['Edit', 'MultiEdit', 'Write', 'NotebookEdit', 'edit', 'write', 'delete', 'move']);
+
+function parsePersistedRoute(v: unknown): SubagentRoute | null | undefined {
+  if (v === undefined) return undefined;
+  if (v === null) return null;
+  if (!v || typeof v !== 'object') return undefined;
+  const r = v as Partial<SubagentRoute>;
+  if (!isDelegateBackendId(r.backend) || !isDelegateAccountGroup(r.group)) return undefined;
+  return {
+    backend: r.backend,
+    group: r.group,
+    model: typeof r.model === 'string' ? r.model : null,
+    effort: typeof r.effort === 'string' ? r.effort : null,
+  };
+}
+
+/**
+ * 从委派过程记录（jsonl 条目）中提取前一会话已完成工作的摘要（最后的回答文本 + 改过的文件），
+ * 控制总长度，用于会话迁移失败时的兜底新会话提示词。
+ */
+export function extractTranscriptSummary(
+  entries: readonly Json[] | null | undefined,
+  opts: { maxChars?: number; extraFiles?: readonly string[]; extraText?: string } = {},
+): string {
+  const maxChars = opts.maxChars ?? 3000;
+  const texts: string[] = [];
+  const files = new Set<string>(opts.extraFiles ?? []);
+
+  for (const e of entries ?? []) {
+    if (e?.type !== 'assistant') continue;
+    const content = e.message?.content;
+    if (!Array.isArray(content)) continue;
+    for (const block of content) {
+      if (!block || typeof block !== 'object') continue;
+      if (block.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
+        texts.push(block.text.trim());
+      } else if (block.type === 'tool_use' && typeof block.name === 'string') {
+        const input = block.input && typeof block.input === 'object' ? (block.input as Record<string, unknown>) : null;
+        if (EDIT_TOOL_NAMES.has(block.name) && input) {
+          const fp = input.file_path ?? input.notebook_path ?? input.path;
+          if (typeof fp === 'string' && fp.trim()) files.add(fp.trim());
+        }
+      }
+    }
+  }
+
+  if (opts.extraText?.trim()) {
+    const extra = opts.extraText.trim();
+    if (!texts.length || texts[texts.length - 1] !== extra) texts.push(extra);
+  }
+
+  const parts: string[] = [];
+  if (files.size > 0) {
+    const list = [...files].slice(0, 30);
+    const more = files.size > 30 ? `（另有 ${files.size - 30} 个文件）` : '';
+    parts.push(`已修改的文件：${list.join(', ')}${more}`);
+  }
+  const budget = Math.max(400, maxChars - parts.join('\n').length - 40);
+  if (texts.length > 0) {
+    let joined = texts.join('\n\n');
+    if (joined.length > budget) {
+      joined = `…${joined.slice(-(budget - 1))}`;
+    }
+    parts.push(`最后的进展/回答：\n${joined}`);
+  }
+  return parts.join('\n\n');
 }
 
 export class DelegateRecorder {
@@ -272,8 +351,10 @@ export class DelegateRecorder {
         typeof raw.accountId === 'string' && (raw.accountId === 'default' || ACCOUNT_ID_RE.test(raw.accountId))
           ? raw.accountId
           : undefined;
+      const group = isDelegateAccountGroup(raw.group) ? raw.group : undefined;
       return {
         backend: raw.backend,
+        ...(group ? { group } : {}),
         ...(typeof raw.sessionId === 'string' ? { sessionId: raw.sessionId } : {}),
         ...(accountId ? { accountId } : {}),
         agent: raw.agent,
@@ -329,6 +410,10 @@ export class DelegateRecorder {
         ) {
           continue;
         }
+        const route = parsePersistedRoute((j as Partial<PersistedJob>).route);
+        const skills = Array.isArray((j as Partial<PersistedJob>).skills)
+          ? (j as Partial<PersistedJob>).skills!.filter((s): s is string => typeof s === 'string' && s.length > 0)
+          : undefined;
         jobs.push({
           conversationId: j.conversationId,
           toolUseId: j.toolUseId,
@@ -339,6 +424,10 @@ export class DelegateRecorder {
           startedAt: j.startedAt,
           ...(typeof j.endedAt === 'number' ? { endedAt: j.endedAt } : {}),
           ...(typeof j.error === 'string' ? { error: j.error } : {}),
+          ...(typeof (j as Partial<PersistedJob>).prompt === 'string' ? { prompt: (j as Partial<PersistedJob>).prompt } : {}),
+          ...(typeof (j as Partial<PersistedJob>).cwd === 'string' ? { cwd: (j as Partial<PersistedJob>).cwd } : {}),
+          ...(route !== undefined ? { route } : {}),
+          ...(skills && skills.length ? { skills } : {}),
         });
       }
       const pendingNotifications: DelegateNotification[] = [];
@@ -368,6 +457,25 @@ export class DelegateRecorder {
     } catch {
       return null;
     }
+  }
+
+/** 列出所有存在 jobs.json 的会话 id（服务启动时主动扫描恢复 running 任务用） */
+  listJobSessions(): string[] {
+    let names: string[];
+    try {
+      names = fs.readdirSync(this.dir);
+    } catch {
+      return [];
+    }
+    const out: string[] = [];
+    for (const name of names) {
+      if (name === 'ids' || name === 'results' || !isSafeId(name)) continue;
+      const file = path.join(this.dir, name, 'jobs.json');
+      try {
+        if (fs.statSync(file).isFile()) out.push(name);
+      } catch { /* ignore */ }
+    }
+    return out;
   }
 
   /** 永久删除会话时清除该会话的全部委派落盘目录 <dir>/<sessionId>/ */

@@ -1,29 +1,171 @@
-// 委派路线：每个代理类型由哪个后端的哪个账号、用什么模型执行（SubagentConfig.delegate）。
-// 这里只做纯计算：给定配置与后端集合，算出某个类型实际走哪条路线、委派模式整体能不能生效。
-import type { Effort, SubagentAvailability, SubagentConfig, SubagentRoute, SubagentState } from '@cosyee/shared';
+// 委派路线：每个代理类型由哪个账号类型（group，唯一决定 backend）、用什么模型执行（SubagentConfig.delegate）。
+// 这里只做纯计算：给定配置与后端集合，算出候选账号顺序、某个类型实际走哪条路线、委派模式整体能不能生效。
+import {
+  backendForGroup,
+  type DelegateAccountGroup,
+  type DelegateBackendId,
+  type DelegateModelList,
+  type Effort,
+  type SubagentAvailability,
+  type SubagentConfig,
+  type SubagentRoute,
+  type SubagentState,
+} from '@cosyee/shared';
 import type { BackendDefaults, DelegateBackend } from './backend.js';
+import { splitModelId } from './models.js';
 import { delegateQuota, type QuotaBlock, type QuotaRouteRef } from './quota.js';
 
-const LABEL: Record<string, string> = { claude: 'Claude', agy: 'Antigravity', codex: 'Codex', codebuddy: 'CodeBuddy', dsh: 'DeepSeek', pi: 'Pi', kirocli: 'Kiro CLI' };
+const LABEL: Record<string, string> = {
+  claude: 'Claude',
+  agy: 'Antigravity',
+  codex: 'Codex',
+  codebuddy: 'CodeBuddy',
+  dsh: 'DeepSeek',
+  pi: 'Pi',
+  kirocli: 'Kiro CLI',
+};
+
+const GROUP_LABEL: Record<DelegateAccountGroup, string> = {
+  claude: 'Claude',
+  api: 'API',
+  kiro: 'Kiro',
+  agy: 'Antigravity',
+  codex: 'Codex',
+  codebuddy: 'CodeBuddy',
+  dsh: 'DeepSeek',
+  pi: 'Pi',
+  kirocli: 'Kiro CLI',
+};
 
 export interface RouteDeps {
   backendFor(id: string): DelegateBackend | null;
-  /** 路线是不是因额度用完暂时不能用（默认查进程内的额度记忆 delegateQuota；测试可注入） */
+  /** 某账号类型下当前账号 id 列表（按列表顺序）；不传时退回单账号 'default'（兼容旧测试） */
+  accountsForGroup?(group: DelegateAccountGroup): readonly string[];
+  /** 某账号类型的默认委派账号 id；没设返回 null / undefined */
+  defaultAccountForGroup?(group: DelegateAccountGroup): string | null | undefined;
+  /** 路线 / 账号是不是因额度用完暂时不能用（默认查进程内的额度记忆 delegateQuota；测试可注入） */
   quota?(route: QuotaRouteRef): QuotaBlock | null;
+  /** 读某后端某账号的已缓存模型列表（默认调 backend.cachedModels?.(accountId)；测试可注入） */
+  cachedModels?(backend: DelegateBackendId, accountId: string): DelegateModelList | null;
 }
 
-/** 额度已知用完时的原因（没有记录 / 已到重置时间返回 null） */
-export function routeQuotaBlock(route: SubagentRoute | null | undefined, deps: RouteDeps): QuotaBlock | null {
-  if (!route) return null;
+let defaultRouteDeps: RouteDeps | null = null;
+
+/** 注册进程级默认路线依赖（server.ts 启动时注册；未显式传 deps 时 accountCandidates / modelForAccount 使用） */
+export function setDefaultRouteDeps(deps: RouteDeps | null): void {
+  defaultRouteDeps = deps;
+}
+
+function checkQuota(ref: QuotaRouteRef, deps: RouteDeps): QuotaBlock | null {
   try {
-    return deps.quota ? deps.quota(route) : delegateQuota.check(route);
+    return deps.quota ? deps.quota(ref) : delegateQuota.check(ref);
   } catch {
     return null;
   }
 }
 
+export interface AccountCandidatesOptions {
+  /** 额度池（如 'gemini' / 'third-party' / 'opus' / 'sonnet'）；指定时按该池 + 整账号判断是否额度用完 */
+  pool?: string | null;
+  /** 路线模型（未指定 pool 时用于推算额度池） */
+  model?: string | null;
+  /** 可选注入依赖；不传时使用 setDefaultRouteDeps 注册的进程默认依赖 */
+  deps?: RouteDeps;
+}
+
 /**
- * 类型自己的路线现在该不该走：先看后端 / 账号可用（routeAvailability），再看额度（已知用完且没到重置时间就不走）。
+ * 返回某账号类型下当前可用（已登录）的候选账号 id：
+ * - 顺序：默认账号 → 其余账号按列表顺序（没设默认 = 列表第一个当默认）；
+ * - quota.ts 记录为额度用完（对给定 pool 或整账号）的账号挪到末尾（不剔除），组内保持原顺序。
+ */
+export function accountCandidates(group: DelegateAccountGroup, opts?: AccountCandidatesOptions): string[] {
+  const deps = opts?.deps ?? defaultRouteDeps;
+  if (!deps) return [];
+  const backendId = backendForGroup(group);
+  const backend = deps.backendFor(backendId);
+  if (!backend) return [];
+
+  const isUsable = (id: string): boolean => {
+    if (backend.accountAvailability) return backend.accountAvailability(id).ok;
+    if (backend.availability) return backend.availability().ok;
+    return backend.available();
+  };
+
+  const rawIds: readonly string[] = deps.accountsForGroup ? deps.accountsForGroup(group) : ['default'];
+  const available: string[] = [];
+  const seen = new Set<string>();
+  for (const id of rawIds) {
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    if (isUsable(id)) available.push(id);
+  }
+  if (!available.length) return [];
+
+  const defId = deps.defaultAccountForGroup?.(group) ?? null;
+  let ordered = available;
+  if (defId) {
+    const idx = available.indexOf(defId);
+    if (idx > 0) {
+      ordered = [defId, ...available.slice(0, idx), ...available.slice(idx + 1)];
+    }
+  }
+
+  const okList: string[] = [];
+  const exhaustedList: string[] = [];
+  for (const id of ordered) {
+    const ref: QuotaRouteRef = {
+      backend: backendId,
+      accountId: id,
+      ...(opts?.pool ? { pool: opts.pool } : { model: opts?.model ?? null }),
+    };
+    if (checkQuota(ref, deps)) exhaustedList.push(id);
+    else okList.push(id);
+  }
+  return [...okList, ...exhaustedList];
+}
+
+/**
+ * 判断路线的 model 在候选账号上是否可用：
+ * - route.model 为 null → 返回 null
+ * - 拿不到该账号的已缓存模型列表（或列表为空）→ 原样返回 route.model
+ * - route.model 在该账号可用模型列表里 → 返回 route.model
+ * - 不在列表里（例如 pi / api 类型下不同账号是不同提供方）→ 返回 null（使用该账号默认模型）
+ */
+export function modelForAccount(route: SubagentRoute, accountId: string, deps?: RouteDeps): string | null {
+  if (!route.model) return null;
+  const d = deps ?? defaultRouteDeps;
+  if (!d) return route.model;
+  const list = d.cachedModels
+    ? d.cachedModels(route.backend, accountId)
+    : (d.backendFor(route.backend)?.cachedModels?.(accountId) ?? null);
+  if (!list || !list.models.length) return route.model;
+  const want = route.model;
+  if (list.models.some((m) => m.value === want)) return want;
+  if (route.backend === 'agy') {
+    const base = splitModelId(want).model;
+    if (list.models.some((m) => m.value === base)) return want;
+  }
+  return null;
+}
+
+/** 额度已知用完时的原因：仅当该类型下全部候选账号都额度用完才返回 QuotaBlock；只要还有一个没用完就返回 null */
+export function routeQuotaBlock(route: SubagentRoute | null | undefined, deps: RouteDeps): QuotaBlock | null {
+  if (!route) return null;
+  const candidates = accountCandidates(route.group, { model: route.model, deps });
+  if (!candidates.length) return null;
+  const blocks: QuotaBlock[] = [];
+  for (const accountId of candidates) {
+    const m = modelForAccount(route, accountId, deps);
+    const q = checkQuota({ backend: route.backend, accountId, model: m }, deps);
+    if (!q) return null;
+    blocks.push(q);
+  }
+  // 全部候选都用完：取最早重置的那个（那之后该类型就会恢复可用）；未知重置时间的排最后
+  return blocks.reduce((best, b) => ((b.resetsAt ?? Infinity) < (best.resetsAt ?? Infinity) ? b : best));
+}
+
+/**
+ * 类型自己的路线现在该不该走：先看后端 / 账号可用（routeAvailability），再看额度（全部候选账号都用完且没到重置时间就不走）。
  * 额度只用来决定「类型自己的路线 → 默认路线」：默认路线、账号列表、委派模式整体的可用性不看额度
  * （默认路线额度用完也没别的可退，照样跑、照样报错）。
  */
@@ -34,14 +176,20 @@ export function ownRouteAvailability(route: SubagentRoute | null | undefined, de
   return q ? { ok: false, reason: q.reason } : a;
 }
 
-/** 一条路线现在能不能用：后端已安装、账号存在且已登录（不起进程不联网） */
+/** 一条路线现在能不能用：后端已安装、且该账号类型下至少有一个已登录账号（不起进程不联网） */
 export function routeAvailability(route: SubagentRoute | null | undefined, deps: RouteDeps): SubagentAvailability {
   if (!route) return { ok: false, reason: '还没有选择委派账号' };
   const backend = deps.backendFor(route.backend);
   if (!backend) return { ok: false, reason: `${LABEL[route.backend] ?? route.backend} 委派不可用` };
-  if (backend.accountAvailability) return backend.accountAvailability(route.accountId);
-  if (backend.availability) return backend.availability();
-  return backend.available() ? { ok: true } : { ok: false, reason: `${backend.label} 不可用` };
+  if (accountCandidates(route.group, { deps }).length > 0) return { ok: true };
+  if (!deps.accountsForGroup && backend.accountAvailability) return backend.accountAvailability('default');
+  if (backend.availability) {
+    const ba = backend.availability();
+    if (!ba.ok) return ba;
+  } else if (!backend.available()) {
+    return { ok: false, reason: `${backend.label} 不可用` };
+  }
+  return { ok: false, reason: `${GROUP_LABEL[route.group] ?? LABEL[route.backend] ?? route.group} 没有已登录账号` };
 }
 
 /** 委派模式整体能否生效：看默认路线（类型自己的路线不可用时都要退回它） */
@@ -52,6 +200,8 @@ export function delegateAvailability(cfg: SubagentConfig, deps: RouteDeps): Suba
 export interface ResolvedRoute {
   backend: DelegateBackend;
   route: SubagentRoute;
+  /** 本次首选账号 id（= accountCandidates(route.group) 第一个） */
+  accountId: string;
   /** true = 该类型自己配置了路线（且可用）；false = 跟随默认路线 */
   own: boolean;
   /** 自己的路线不可用、退回默认路线的原因 */
@@ -69,14 +219,22 @@ export function resolveRoute(cfg: SubagentConfig, agentName: string, deps: Route
   if (ownRoute) {
     const a = ownRouteAvailability(ownRoute, deps);
     const backend = deps.backendFor(ownRoute.backend);
-    if (a.ok && backend) return { backend, route: ownRoute, own: true };
+    const accountId = a.ok && backend ? accountCandidates(ownRoute.group, { model: ownRoute.model, deps })[0] : undefined;
+    if (a.ok && backend && accountId) return { backend, route: ownRoute, accountId, own: true };
     fallbackReason = a.reason ?? '路线不可用';
   }
   const def = cfg.delegate.default;
   const a = routeAvailability(def, deps);
   const backend = def ? deps.backendFor(def.backend) : null;
-  if (!def || !a.ok || !backend) return null;
-  return { backend, route: def, own: false, ...(fallbackReason && ownRoute ? { fallbackReason, fallbackFrom: ownRoute } : {}) };
+  const accountId = def && a.ok && backend ? accountCandidates(def.group, { model: def.model, deps })[0] : undefined;
+  if (!def || !a.ok || !backend || !accountId) return null;
+  return {
+    backend,
+    route: def,
+    accountId,
+    own: false,
+    ...(fallbackReason && ownRoute ? { fallbackReason, fallbackFrom: ownRoute } : {}),
+  };
 }
 
 export interface FallbackRoute extends ResolvedRoute {
@@ -100,8 +258,9 @@ export function fallbackRoute(cfg: SubagentConfig, agentName: string, deps: Rout
   if (ranOwn) {
     const def = cfg.delegate.default;
     const backend = def ? deps.backendFor(def.backend) : null;
-    if (!def || !backend || !routeAvailability(def, deps).ok) return null;
-    return { backend, route: def, own: false, accountDefault: false };
+    const accountId = def && backend && routeAvailability(def, deps).ok ? accountCandidates(def.group, { model: def.model, deps })[0] : undefined;
+    if (!def || !backend || !accountId) return null;
+    return { backend, route: def, accountId, own: false, accountDefault: false };
   }
   return { ...r, route: { ...r.route, model: null }, accountDefault: true };
 }
@@ -117,7 +276,7 @@ export function routeFallbacks(cfg: SubagentConfig, deps: RouteDeps): Record<str
 }
 
 /**
- * 配置里每条路线现在能不能用（账号登录状态 + 按路线模型归池的额度窗口，只读本地状态、不发请求）。
+ * 配置里每条路线现在能不能用（账号登录状态 + 全部候选账号的额度窗口，只读本地状态、不发请求）。
  * key：默认路线 'default'（没选也给，原因是还没选账号），类型自己的路线 `agent:<类型名>`。
  * 和 delegateAvailability 不同，默认路线这里也看额度：只用于界面提示，不影响实际走哪条路线。
  * mcp = false 表示该后端的子代理用不了 MCP（目前只有 agy），其它后端不给。
@@ -147,17 +306,20 @@ export function routeBackendIds(cfg: SubagentConfig): string[] {
  * 把路线换成后端认的默认值：
  * - 类型自己的路线：放进 agents[类型名]，优先于智能体定义里的 model / effort；
  * - 跟随默认：放在 model / effort，排在智能体定义之后。
+ * 路线 model 在首选账号上不可用时自动降为 null（使用该账号默认模型）。
  * Claude 后端另带主会话当前的模型 / 强度（路线为 null 时跟随主会话）。
  */
 export function routeDefaults(
   r: ResolvedRoute,
   agentName: string,
   parent: { model?: string | null; effort?: Effort | null },
+  deps?: RouteDeps,
 ): BackendDefaults {
   const claude = r.backend.id === 'claude';
+  const model = modelForAccount(r.route, r.accountId, deps);
   const out: BackendDefaults = r.own
-    ? { model: null, effort: null, agents: { [agentName]: { model: r.route.model, effort: r.route.effort } } }
-    : { model: r.route.model, effort: r.route.effort };
+    ? { model: null, effort: null, agents: { [agentName]: { model, effort: r.route.effort } } }
+    : { model, effort: r.route.effort };
   if (claude) {
     out.parentModel = parent.model ?? null;
     out.parentEffort = parent.effort ?? null;

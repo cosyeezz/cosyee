@@ -4,7 +4,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   AUTO_CONTINUE_TEXT,
+  DELEGATE_ACCOUNT_GROUPS,
   DELEGATE_BACKEND_IDS,
+  type DelegateAccountGroup,
   type DelegateBackendId,
   type DelegateNotification,
   type ModelAlias,
@@ -31,10 +33,10 @@ import { DEFAULT_EVOLVE_SKILLS } from '../evolve/skill.js';
 import { TranscriptToolLoadCache } from '../toolLoad.js';
 import { listAllAgents, toSubagentTypeInfo } from '../delegate/agents.js';
 import type { DelegateBackend } from '../delegate/backend.js';
-import { DelegateJobs } from '../delegate/jobs.js';
+import { type DelegateCtx, DelegateJobs } from '../delegate/jobs.js';
 import { DELEGATE_AUX_TOOL_NAMES, DELEGATE_TOOL_NAME } from '../delegate/mcp.js';
-import { delegateAvailability, routeAvailability, routeFallbacks, routeStatus } from '../delegate/routes.js';
-import type { DelegateRecorder } from '../delegate/record.js';
+import { accountCandidates, delegateAvailability, fallbackRoute, resolveRoute, routeDefaults, routeFallbacks, routeStatus, type RouteDeps } from '../delegate/routes.js';
+import type { DelegateRecorder, PersistedJob } from '../delegate/record.js';
 import { baseClaudeHome, claudeJsonPath, cosyeeHome, isSafeId, isSessionUuid, normalizeDir } from '../paths.js';
 import type { Pins } from '../pins.js';
 import type { Sessions } from '../sessions.js';
@@ -110,6 +112,8 @@ export interface ManagerOptions {
   delegateBackends?: Partial<Record<DelegateBackendId, DelegateBackend>>;
   /** 委派路线的候选账号（Claude 账号列表 + Antigravity 账号列表）；manager 只返回其中现在能用的。不传 = 没有可选账号（旧测试） */
   delegateAccounts?: () => SubagentAccountOption[];
+  /** 各账号类型的默认委派账号 id（来自 state.json delegateDefaultAccounts） */
+  delegateDefaultAccounts?: () => Partial<Record<DelegateAccountGroup, string>>;
   /** Cosyee 生成的 Claude 插件目录（内置浏览器的 skill），每次启动时读取；返回 null 不带（旧测试） */
   pluginDir?: () => string | null;
   /** 是否处于源码模式（仅源码模式下启用内置 skill 自我优化） */
@@ -342,6 +346,7 @@ export class Manager {
   private readonly delegateRecord: DelegateRecorder | undefined;
   private readonly delegateBackends: Partial<Record<DelegateBackendId, DelegateBackend>> | undefined;
   private readonly delegateAccounts?: () => SubagentAccountOption[];
+  private readonly delegateDefaultAccounts?: () => Partial<Record<DelegateAccountGroup, string>>;
   private readonly pluginDir: (() => string | null) | undefined;
   private readonly sourceMode: boolean;
   private readonly extraEnv: (() => Record<string, string>) | undefined;
@@ -383,6 +388,7 @@ export class Manager {
     this.delegateRecord = opts.delegateRecord;
     this.delegateBackends = opts.delegateBackends;
     this.delegateAccounts = opts.delegateAccounts;
+    this.delegateDefaultAccounts = opts.delegateDefaultAccounts;
     this.pluginDir = opts.pluginDir;
     this.sourceMode = !!opts.sourceMode;
     this.extraEnv = opts.extraEnv;
@@ -1064,12 +1070,19 @@ export class Manager {
           const cwd = this.cwdOf.get(id);
           if (dotChanged && cwd) this.changed(cwd);
         },
-        onFinish: (n) => void this.notifyDelegate(id, n),
+        onFinish: (n, opts) => void this.notifyDelegate(id, n, opts),
         onProgress: (n) => this.notifyDelegateProgress(id, n.text),
+        ...(this.delegateBackends
+          ? {
+              routeDeps: this.routeDeps(),
+              resolveResumeCtx: (pj: PersistedJob) => this.buildResumeCtx(id, pj),
+            }
+          : {}),
         ...(this.delegateRecord
           ? {
               results: this.delegateRecord,
               ids: this.delegateRecord,
+              readRecord: (tu: string) => this.delegateRecord!.read(id, tu),
               persist: {
                 save: (data) => this.delegateRecord!.saveJobs(id, data),
                 load: () => this.delegateRecord!.readJobs(id),
@@ -1082,13 +1095,100 @@ export class Manager {
     return jobs;
   }
 
+  /** 服务启动时主动扫描所有会话的 jobs.json，对状态为 running 的任务优先续接 */
+  recoverInterruptedDelegates(): void {
+    if (!this.delegateRecord || !this.delegateBackends) return;
+    for (const sessionId of this.delegateRecord.listJobSessions()) {
+      if (this.delegateJobs.has(sessionId)) continue;
+      const saved = this.delegateRecord.readJobs(sessionId);
+      if (saved?.jobs.some((j) => j.state === 'running')) {
+        this.jobsFor(sessionId);
+      }
+    }
+  }
+
+  /** 为重启恢复的 running 任务构造执行上下文（不拉起主会话进程） */
+  private async buildResumeCtx(sessionId: string, pj: PersistedJob): Promise<DelegateCtx | null> {
+    if (!this.delegateBackends) return null;
+    let cwd = pj.cwd || this.cwdOf.get(sessionId);
+    if (!cwd && this.sessions?.findCwd) {
+      try {
+        cwd = (await this.sessions.findCwd(sessionId)) ?? undefined;
+        if (cwd) this.cwdOf.set(sessionId, cwd);
+      } catch { /* ignore */ }
+    }
+    if (!cwd) return null;
+    const deps = this.routeDeps();
+    const cfg = this.profileOf(sessionId).subagents;
+    const savedCfg = this.configs?.get(sessionId);
+    const parent = { model: savedCfg?.model ?? null, effort: savedCfg?.effort ?? null };
+    const def = resolveRoute(cfg, '', deps);
+    const persistedBackend = pj.route ? deps.backendFor(pj.route.backend) : null;
+    const backend = persistedBackend ?? def?.backend ?? Object.values(this.delegateBackends).find((b) => b?.available()) ?? null;
+    if (!backend) return null;
+    const account = this.accounts?.resolve(sessionId) ?? { id: DEFAULT_ID, dir: null };
+    const configDir = account.dir ?? baseClaudeHome();
+    return {
+      cwd,
+      backend,
+      backendFor: (bid) => deps.backendFor(bid),
+      defaults: def ? routeDefaults(def, '', parent, deps) : null,
+      routeDeps: deps,
+      route: (agentName) => {
+        if (pj.route) {
+          const b = deps.backendFor(pj.route.backend);
+          const acc = accountCandidates(pj.route.group, { model: pj.route.model, deps })[0];
+          if (b && acc) {
+            const r = { backend: b, route: pj.route, accountId: acc, own: true };
+            return {
+              backend: b,
+              accountId: acc,
+              group: pj.route.group,
+              route: pj.route,
+              defaults: routeDefaults(r, agentName, parent, deps),
+            };
+          }
+        }
+        const r = resolveRoute(cfg, agentName, deps);
+        if (!r) return null;
+        return {
+          backend: r.backend,
+          accountId: r.accountId,
+          group: r.route.group,
+          route: r.route,
+          defaults: routeDefaults(r, agentName, parent, deps),
+          ...(r.fallbackReason && r.fallbackFrom
+            ? { skipped: { reason: r.fallbackReason, from: { backend: r.fallbackFrom.backend, accountId: r.fallbackFrom.group, model: r.fallbackFrom.model ?? null } } }
+            : {}),
+        };
+      },
+      fallbackRoute: (agentName, opts) => {
+        const r = fallbackRoute(cfg, agentName, deps, opts);
+        return r
+          ? {
+              backend: r.backend,
+              accountId: r.accountId,
+              group: r.route.group,
+              route: r.route,
+              defaults: routeDefaults(r, agentName, parent, deps),
+              accountDefault: r.accountDefault,
+            }
+          : null;
+      },
+      account,
+      agents: { configDir, cwd, disabled: this.profileOf(sessionId).disabledAgents },
+      readOnly: (savedCfg?.permissionMode ?? 'auto') === 'plan',
+    };
+  }
+
   /**
    * 后台委派任务结束：把结果作为一条用户消息注入 CLI，模型据此收到通知。
    * 只有 r.inject() 成功后才算送达并移出 pending；任何失败（缺 cwd、进程正在关闭、inject 抛错）都保留在 pending（随 jobs.json 落盘）待重发。
+   * 重启恢复的任务结束时不拉起主会话进程（allowSpawn: false），由现有 flushPending 在会话活跃时投递。
    */
-  private async notifyDelegate(id: string, n: DelegateNotification): Promise<void> {
+  private async notifyDelegate(id: string, n: DelegateNotification, opts?: { fromRestart?: boolean }): Promise<void> {
     if (this.shuttingDown) return;
-    await this.deliverNotification(id, n, { allowSpawn: true });
+    await this.deliverNotification(id, n, { allowSpawn: !opts?.fromRestart });
   }
 
   /** 后台委派用量 / 时长越过阈值：只发给还活着的主会话进程，送不到就丢弃（结束时仍有完成通知） */
@@ -1206,6 +1306,8 @@ export class Manager {
       // 探测进程也要传：它收到消息会直接转正成对话进程
       delegateJobs: this.jobsFor(id),
       ...(this.delegateBackends !== undefined ? { delegateBackends: this.delegateBackends } : {}),
+      ...(this.delegateAccounts !== undefined ? { delegateAccounts: this.delegateAccounts } : {}),
+      ...(this.delegateDefaultAccounts !== undefined ? { delegateDefaultAccounts: this.delegateDefaultAccounts } : {}),
       disabledAgents: () => this.profileOf(id).disabledAgents,
       subagents: () => this.profileOf(id).subagents,
       ...(this.subagents || this.customProfiles ? { agentDefaults: () => this.agentDefaults(id, account?.dir) } : {}),
@@ -1736,6 +1838,22 @@ export class Manager {
     return clean;
   }
 
+  private routeDeps(): RouteDeps {
+    return {
+      backendFor: (id: string) =>
+        (DELEGATE_BACKEND_IDS as readonly string[]).includes(id) ? (this.delegateBackends?.[id as DelegateBackendId] ?? null) : null,
+      ...(this.delegateAccounts
+        ? {
+            accountsForGroup: (group: DelegateAccountGroup) =>
+              this.delegateAccounts!().filter((a) => a.group === group).map((a) => a.id),
+          }
+        : {}),
+      ...(this.delegateDefaultAccounts
+        ? { defaultAccountForGroup: (group: DelegateAccountGroup) => this.delegateDefaultAccounts!()[group] ?? null }
+        : {}),
+    };
+  }
+
   /** 按给定快照计算实际生效的子代理模式与退回原因 */
   private effectiveSubagentOf(profile: ToolProfile): { effective: SubagentMode; fallbackReason?: string } {
     const config = profile.subagents;
@@ -1743,10 +1861,7 @@ export class Manager {
     if (profile.disabledTools.includes(DELEGATE_TOOL_NAME)) {
       return { effective: 'native', fallbackReason: '委派工具已在工具面板停用' };
     }
-    const deps = {
-      backendFor: (id: string) =>
-        (DELEGATE_BACKEND_IDS as readonly string[]).includes(id) ? (this.delegateBackends?.[id as DelegateBackendId] ?? null) : null,
-    };
+    const deps = this.routeDeps();
     const avail = delegateAvailability(config, deps);
     if (!avail.ok) {
       return { effective: 'native', fallbackReason: avail.reason ?? '默认委派账号不可用' };
@@ -1879,13 +1994,25 @@ export class Manager {
   subagentState(cwd?: string | null, sessionId?: string | null): SubagentState {
     const cur = this.profiles.current();
     const config = cur.profile.subagents;
-    const deps = {
-      backendFor: (id: string) =>
-        (DELEGATE_BACKEND_IDS as readonly string[]).includes(id) ? (this.delegateBackends?.[id as DelegateBackendId] ?? null) : null,
-    };
+    const deps = this.routeDeps();
     const { effective, fallbackReason } = this.effectiveSubagentOf(cur.profile);
-    const accounts = (this.delegateAccounts?.() ?? []).filter((a) =>
-      routeAvailability({ backend: a.backend, accountId: a.id, model: null, effort: null }, deps).ok,
+    const rawAccounts = (this.delegateAccounts?.() ?? []).filter((a) => {
+      const b = deps.backendFor(a.backend);
+      if (!b) return false;
+      if (b.accountAvailability) return b.accountAvailability(a.id).ok;
+      if (b.availability) return b.availability().ok;
+      return b.available();
+    });
+    const configuredDefaults = this.delegateDefaultAccounts?.() ?? {};
+    const defaultAccounts: Partial<Record<DelegateAccountGroup, string>> = {};
+    for (const group of DELEGATE_ACCOUNT_GROUPS) {
+      const groupAccs = rawAccounts.filter((a) => a.group === group);
+      if (!groupAccs.length) continue;
+      const def = configuredDefaults[group];
+      defaultAccounts[group] = def && groupAccs.some((a) => a.id === def) ? def : groupAccs[0]!.id;
+    }
+    const accounts: SubagentAccountOption[] = rawAccounts.map((a) =>
+      defaultAccounts[a.group] === a.id ? { ...a, delegateDefault: true } : a,
     );
     let validCwd = '';
     if (typeof cwd === 'string' && cwd.trim()) {
@@ -1903,6 +2030,7 @@ export class Manager {
       ...(sessionStale ? { sessionStale: true } : {}),
       effective,
       accounts,
+      defaultAccounts,
       routeFallbacks: config.mode === 'delegate' ? routeFallbacks(config, deps) : {},
       routeStatus: routeStatus(config, deps),
       ...(fallbackReason ? { fallbackReason } : {}),

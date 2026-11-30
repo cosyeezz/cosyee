@@ -14,7 +14,7 @@ import type { AccountDedupeResult, AccountEntry, AccountKiroInfo, AccountList, A
 import { nameFromOauth, planLabel, readClaudeJson } from '../account.js';
 import { claudeEnv, resolveClaude, spawnSpec } from '../claude/bin.js';
 import { accountsRoot, baseClaudeHome, claudeJsonPath, pathKey, setActiveConfigDir } from '../paths.js';
-import { ACCOUNT_ID_RE, HttpError, type StateStore, type StoredAccount } from '../workspaces.js';
+import { ACCOUNT_ID_RE, HttpError, effectiveDefaultAccount, type StateStore, type StoredAccount } from '../workspaces.js';
 import { type ApiConfig, apiHost, apiInfo, isLegacyKiro, normalizeApiKey, normalizeBaseUrl, normalizeModelMap, readApiConfig, writeApiConfig } from './api-config.js';
 import { ensureLinks, removeLink, unlinkShared } from './links.js';
 import { fetchModelList } from './model-list.js';
@@ -368,10 +368,10 @@ export class Accounts {
     return this.s.mode;
   }
 
-  /** Claude 委派子代理当前选用的账号 id（账号不在时退回 'default'） */
+  /** Claude 委派子代理当前选用的默认账号 id（账号不在时退回 'default'） */
   subagentClaudeId(): string {
-    const id = this.s.subagent.claude;
-    return this.has(id) ? id : DEFAULT_ID;
+    const id = this.deps.store.state.delegateDefaultAccounts.claude;
+    return id && this.has(id) ? id : DEFAULT_ID;
   }
 
   private loginCache = new Map<string, { loggedIn: boolean; at: number }>();
@@ -470,11 +470,12 @@ export class Accounts {
       dirty = true;
       dir = null;
     }
-    const subId = this.s.subagent.claude;
-    if (subId !== DEFAULT_ID) {
+    for (const g of ['claude', 'api', 'kiro', 'kirocli'] as const) {
+      const subId = this.deps.store.state.delegateDefaultAccounts[g];
+      if (!subId || subId === DEFAULT_ID) continue;
       const subMainDir = this.dirFor(subId);
       if (!subMainDir || !fs.existsSync(subMainDir)) {
-        this.s.subagent.claude = DEFAULT_ID;
+        delete this.deps.store.state.delegateDefaultAccounts[g];
         dirty = true;
       }
     }
@@ -553,12 +554,12 @@ export class Accounts {
     }
   }
 
-  /** 设置 Claude 委派子代理使用的账号（只影响新的委派，与主代理模式和当前账号无关） */
+  /** 设置 Claude 委派子代理使用的默认账号（旧接口兼容；只影响新的委派，与主代理模式和当前账号无关） */
   setSubagentClaude(id: string): AccountList {
     const dir = this.dirOf(id);
     if (dir && !fs.existsSync(dir)) throw new HttpError(410, '账号的配置目录不存在了，请移除后重新添加');
     if (!localInfo(dir).loggedIn) throw new HttpError(400, '该账号还没有登录');
-    this.s.subagent.claude = id;
+    this.deps.store.state.delegateDefaultAccounts.claude = id;
     this.subagentClaudeError = null;
     this.deps.store.save();
     this.deps.onChanged({ notify: 'refresh' });
@@ -679,6 +680,31 @@ export class Accounts {
 
   list(): AccountList {
     const { kept, hiddenIds, byKind } = this.partition();
+    const defs = this.deps.store.state.delegateDefaultAccounts;
+    const claudeDef = effectiveDefaultAccount(
+      defs.claude,
+      kept.filter((e) => !e.api && !e.kiro),
+    );
+    const apiDef = effectiveDefaultAccount(
+      defs.api,
+      kept.filter((e) => !!e.api),
+    );
+    const kiroItems = kept.filter((e) => !!e.kiro);
+    const kiroDef = effectiveDefaultAccount(defs.kiro, kiroItems);
+    const kirocliDef = effectiveDefaultAccount(
+      defs.kirocli,
+      kiroItems.map((e) => ({ id: e.id, loggedIn: e.kiro?.kirocli !== false && e.loggedIn })),
+    );
+    for (const e of kept) {
+      if (e.kiro) {
+        if (e.id === kiroDef) e.delegateDefault = true;
+        if (e.id === kirocliDef) e.kiro.kirocliDelegateDefault = true;
+      } else if (e.api) {
+        if (e.id === apiDef) e.delegateDefault = true;
+      } else {
+        if (e.id === claudeDef) e.delegateDefault = true;
+      }
+    }
     return {
       mode: this.s.mode,
       list: kept,
@@ -947,9 +973,10 @@ export class Accounts {
     this.removeDir(a.dir);
     this.s.list = this.s.list.filter((x) => x.id !== id);
     for (const [sid, acc] of Object.entries(this.s.sessions)) if (acc === id) delete this.s.sessions[sid];
-    if (this.s.subagent.claude === id) {
-      this.s.subagent.claude = DEFAULT_ID;
-      this.subagentClaudeError = null;
+    for (const g of ['claude', 'api', 'kiro', 'kirocli'] as const) {
+      if (this.deps.store.clearDelegateDefaultAccount(g, id) && g === 'claude') {
+        this.subagentClaudeError = null;
+      }
     }
   }
 
@@ -1160,7 +1187,7 @@ export class Accounts {
     if (!isDefault && !(job.target && (this.deps.processes?.(job.target) ?? 0) > 0)) this.sync(job.dir);
     // 重新登录：凭据变了，该账号的信息与额度要重取；下次启动子代理时会同步新凭据
     if (job.target) {
-      if (job.target === this.s.subagent.claude) this.subagentClaudeError = null;
+      if (job.target === this.subagentClaudeId()) this.subagentClaudeError = null;
       this.deps.onChanged({ reset: job.target });
     }
   }
