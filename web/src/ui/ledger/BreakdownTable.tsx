@@ -8,6 +8,8 @@ import {
   formatLedgerTokens,
   formatModelName,
   LAYER_LABEL,
+  splitUnpriced,
+  unpricedHint,
   type TokenUnitMode,
 } from './format';
 
@@ -102,6 +104,7 @@ export function BreakdownTable({ rows, tokenUnit, onCycleTokenUnit }: BreakdownT
             const modelName = formatModelName(r.model);
             const credits = r.credits != null && r.credits > 0 ? r.credits : 0;
             const allUnpriced = credits <= 0 && r.unpricedRequests >= r.requests && r.costUsd <= 0;
+            const unpriced = splitUnpriced(r);
             return (
               <tr key={`${r.model ?? 'unknown'}:${r.layer}:${r.agent ?? ''}:${i}`}>
                 <td className="cz-ledger-tbl__main">
@@ -118,17 +121,28 @@ export function BreakdownTable({ rows, tokenUnit, onCycleTokenUnit }: BreakdownT
                     {r.estimated && (
                       <span
                         className="cz-ledger-tag cz-ledger-tag--est"
-                        title="含按比例分摊的估算请求（单轮多次模型调用）"
+                        title="含估算请求：单轮多次模型调用按比例分摊，或被中断、未分摊"
                       >
                         估算
                       </span>
                     )}
-                    {r.unpricedRequests > 0 && (
+                    {unpriced.noPrice > 0 && (
                       <span
                         className="cz-ledger-tag cz-ledger-tag--warn"
-                        title={`有 ${r.unpricedRequests} 次请求未在价格表中找到定价，未计入花费`}
+                        title={unpricedHint({ unpricedRequests: unpriced.noPrice })}
                       >
                         无价格
+                      </span>
+                    )}
+                    {unpriced.unfinalized > 0 && (
+                      <span
+                        className="cz-ledger-tag cz-ledger-tag--warn"
+                        title={unpricedHint({
+                          unpricedRequests: unpriced.unfinalized,
+                          unfinalizedRequests: unpriced.unfinalized,
+                        })}
+                      >
+                        未定稿
                       </span>
                     )}
                   </div>
@@ -147,7 +161,7 @@ export function BreakdownTable({ rows, tokenUnit, onCycleTokenUnit }: BreakdownT
                 <td className="cz-ledger-tbl__num" data-label="请求">{r.requests}</td>
                 <td className="cz-ledger-tbl__num cz-ledger-tbl__cost" data-label="花费">
                   {allUnpriced ? (
-                    <span className="is-zero" title="价格表暂无该模型定价">—</span>
+                    <span className="is-zero" title={unpricedHint(r)}>—</span>
                   ) : credits > 0 && r.costUsd <= 0 ? (
                     <span title="Kiro CLI 按 credits 计量，走本月 Kiro 额度">{formatCredits(credits)}</span>
                   ) : (

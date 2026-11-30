@@ -131,6 +131,33 @@ export function formatModelName(model: string | null): string {
   return prettyModel(model) || model;
 }
 
+/** 推算不可靠的原因（仅在 reliable=false 时使用）：外部用量和 / 或未定稿估算 */
+export function unreliableReason(win: LedgerWindowSummary): string {
+  const reasons: string[] = [];
+  if (win.external) reasons.push('检测到外部用量');
+  if ((win.estimate.unfinalizedRequests ?? 0) > 0 || !win.external) {
+    reasons.push('含被中断、未定稿的估算请求');
+  }
+  return reasons.join('，且');
+}
+
+type UnpricedCounts = { unpricedRequests: number; unfinalizedRequests?: number };
+
+/** 把未计价请求按原因拆开：价格表无定价 / 估算未定稿 */
+export function splitUnpriced(item: UnpricedCounts): { noPrice: number; unfinalized: number } {
+  const unfinalized = item.unfinalizedRequests ?? 0;
+  return { noPrice: Math.max(0, item.unpricedRequests - unfinalized), unfinalized };
+}
+
+/** 未计价请求的说明文字（tooltip） */
+export function unpricedHint(item: UnpricedCounts): string {
+  const { noPrice, unfinalized } = splitUnpriced(item);
+  const parts: string[] = [];
+  if (noPrice > 0) parts.push(`${noPrice} 次请求的模型暂无定价`);
+  if (unfinalized > 0) parts.push(`${unfinalized} 次请求被中断、估算未定稿`);
+  return `${parts.join('，')}，未计入花费`;
+}
+
 /** 推算「100% ≈ $xx」的说明文字（tooltip） */
 export function estimateHint(win: LedgerWindowSummary): string {
   const { usdPer100, basisPercent, basisCost, reliable } = win.estimate;
@@ -138,7 +165,7 @@ export function estimateHint(win: LedgerWindowSummary): string {
     return '窗口内百分比增量不足 5% 或缺少有效额度快照，暂无法推算 100% 额度等效花费';
   }
   if (!reliable) {
-    return `检测到 Cosyee 外部用量，仅供参考（按增量 ${trimNum(basisPercent, 1)}% · ${formatUsd(basisCost)} 推算）`;
+    return `${unreliableReason(win)}，仅供参考（按增量 ${trimNum(basisPercent, 1)}% · ${formatUsd(basisCost)} 推算）`;
   }
   return `按窗口内 ${trimNum(basisPercent, 1)}% 增量（等效花费 ${formatUsd(basisCost)}）推算 100% 额度`;
 }

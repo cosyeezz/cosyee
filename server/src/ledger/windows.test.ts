@@ -272,6 +272,54 @@ describe('windows 纯函数计算', () => {
     expect(parseWindowId('kirocli|x|monthly||1')).not.toBeNull();
   });
 
+  it('未定稿估算点（总量全记在 input 上）不计价、影响 reliable；已分摊的估算点照常计价', () => {
+    const end = BASE + FIVE_HOURS_MS;
+    const snaps = [
+      snap({ backend: 'agy', at: BASE + 20 * MIN, percent: 10, resetsAt: end }),
+      snap({ backend: 'agy', at: BASE + 40 * MIN, percent: 30, resetsAt: end }),
+    ];
+    const agy = (id: string, at: number, extra: Partial<LedgerRequest>) =>
+      req({ backend: 'agy', id, at, input: 250_000, output: 0, estimated: true, ...extra });
+    const run = (reqs: LedgerRequest[]) =>
+      computeWindows(snaps, reqs, { prices: BUILTIN_PRICES, now: BASE + 60 * MIN })[0]!;
+
+    // 分摊过的点：带 allocated，或查询结果没带该标记但已拆出缓存读 / 输出，都照常计价
+    const priced = [
+      agy('flagged', BASE + 25 * MIN, { allocated: true }),
+      agy('split_output', BASE + 30 * MIN, { output: 100 }),
+      agy('split_read', BASE + 35 * MIN, { read: 100 }),
+    ];
+    const ok = run(priced);
+    expect(ok.unpricedRequests).toBe(0);
+    expect(ok.estimate.reliable).toBe(true);
+    expect(ok.costUsd).toBeGreaterThan(0);
+
+    const mixed = run([...priced, agy('interrupted', BASE + 32 * MIN, {})]);
+    expect(mixed.requests).toBe(4);
+    expect(mixed.unpricedRequests).toBe(1);
+    expect(mixed.tokens.input).toBe(1_000_000);
+    expect(mixed.costUsd).toBeCloseTo(ok.costUsd, 6);
+    expect(mixed.estimate.basisCost).toBeCloseTo(ok.estimate.basisCost, 6);
+    expect(mixed.estimate.reliable).toBe(false);
+    expect(mixed.external).toBe(false);
+    expect(mixed.rows[0]).toMatchObject({ unpricedRequests: 1, unfinalizedRequests: 1, estimated: true });
+    expect(mixed.unfinalizedRequests).toBe(1);
+    expect(mixed.estimate.unfinalizedRequests).toBe(1);
+    expect(ok.unfinalizedRequests).toBeUndefined();
+
+    // 落在推算区间之外：只是不计价，不影响推算可靠性
+    const outside = run([...priced, agy('late', BASE + 50 * MIN, {})]);
+    expect(outside.unpricedRequests).toBe(1);
+    expect(outside.estimate.reliable).toBe(true);
+    expect(outside.unfinalizedRequests).toBe(1);
+    expect(outside.estimate.unfinalizedRequests).toBeUndefined();
+
+    // 带 allocated 字段时只看标记，不看拆分形状
+    const explicit = run([agy('explicit', BASE + 30 * MIN, { allocated: false, read: 100, output: 100 })]);
+    expect(explicit.unfinalizedRequests).toBe(1);
+    expect(explicit.costUsd).toBe(0);
+  });
+
   it('create5m/create1h 计费换算、未知模型 unpricedRequests、rows 按花费倒序聚合与 windowId 解析', () => {
     const end = BASE + FIVE_HOURS_MS;
     const r1 = req({

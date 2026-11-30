@@ -12,8 +12,11 @@
 //      保留 estimated 并加 allocated 标记（账本据此直接替换第 1 步的临时值，不能与它取大，否则缓存读会被按 input 多记）；
 //   3. 本轮只有 1 次请求时分摊结果即精确值，去掉 estimated 标记；
 //   4. 若整轮未收到任何 usage_update 但 PromptResponse 带了 usage，则直接补发 1 个精确点。
-//   被中断的轮次（取消 / 卡死）拿不到 PromptResponse，也就没有本轮合计可拆：第 1 步的估算点原样保留
-//   （总量是本次请求的真实总量，只是全部记在 input 上）。
+//   被中断的轮次（取消 / 卡死）若拿不到 PromptResponse 的非空合计，就没有本轮合计可拆：第 1 步的估算点原样保留
+//   （总量是本次请求的真实总量，只是全部记在 input 上；账本对这种点不计价）。
+// - 新一轮开头可能重发上一轮最后一次的 usage_update（used 相同）：本轮首个非零 used 与之相同则丢弃。
+//   适配器每次 prompt 新建一个，上一轮的值按 sessionId 记在模块级表里；即使误丢了本轮唯一的请求，
+//   PromptResponse 到达时仍会按本轮合计补发精确点。
 // - tools 归属：实测日志显示 usage_update 在该次请求产出的 tool_call 之前到达（模型响应结束先报 usage_update，紧接着派发工具调用）；
 //   因此 usage_update 之后、下一次 usage_update 之前到达的 tool_call 归属到最近一个点（同 id 重发更新 tools）；
 //   若极少数情况下 tool_call 先于首次 usage_update 到达，则暂存到下一条 usage_update 补挂。
@@ -26,6 +29,20 @@ const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !
 const posNum = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
 
 let turnSeq = 0;
+
+/** 按 sessionId 记住上一 turn 最后一次非零 usage_update 的 used，用于过滤新 turn 开头重复上报的旧值 */
+const MAX_SESSION_MEMORY = 512;
+const lastUsedBySession = new Map<string, number>();
+
+function rememberLastUsed(sessionId: string, used: number): void {
+  if (!sessionId || used <= 0) return;
+  lastUsedBySession.delete(sessionId);
+  lastUsedBySession.set(sessionId, used);
+  if (lastUsedBySession.size > MAX_SESSION_MEMORY) {
+    const oldest = lastUsedBySession.keys().next().value;
+    if (oldest !== undefined) lastUsedBySession.delete(oldest);
+  }
+}
 
 /** 按权重用最大余数法把 total 整数化分摊到各项，保证每项 >= 0 且总和严格等于 Math.round(total) */
 function allocate(total: number, weights: readonly number[]): number[] {
@@ -53,6 +70,8 @@ export interface AgyUsageAdapterOptions {
   turnId?: string;
   /** 当前会话模型（session/new 的 currentModelId 或 set_model 后的值） */
   model?: string | null;
+  /** 上一 turn 最后一次 usage_update 的 used（未传时自动按 sessionId 读取最近记录，传 null 表示禁用前导去重） */
+  prevTurnLastUsed?: number | null;
 }
 
 export type AgyUsageInput =
@@ -75,11 +94,18 @@ export class AgyUsageAdapter implements UsageAdapter {
   private readonly seenTools = new Set<string>();
   private pendingTools: string[] = [];
   private readonly reasoningById = new Map<string, number>();
+  private prevTurnLastUsed: number | null;
 
   constructor(opts: AgyUsageAdapterOptions) {
     this.sessionId = opts.sessionId;
     this.turnId = opts.turnId ?? `${Date.now().toString(36)}-${(++turnSeq).toString(36)}`;
     this.model = opts.model && !opts.model.startsWith('<') ? opts.model : null;
+    if (opts.prevTurnLastUsed !== undefined) {
+      const n = posNum(opts.prevTurnLastUsed);
+      this.prevTurnLastUsed = n > 0 ? n : null;
+    } else {
+      this.prevTurnLastUsed = lastUsedBySession.get(opts.sessionId) ?? null;
+    }
   }
 
   setModel(model: string | null | undefined): void {
@@ -103,6 +129,18 @@ export class AgyUsageAdapter implements UsageAdapter {
       if (size > 0) this.ctxWindow = size;
       const used = posNum(raw.used);
       if (used <= 0) return [];
+      // 新 turn 开头 agy 可能先重发一次上一 turn 最后一次的 usage_update（相同 used）：跳过，不计入本 turn
+      if (
+        this.entries.length === 0 &&
+        this.pendingTools.length === 0 &&
+        this.prevTurnLastUsed !== null &&
+        used === this.prevTurnLastUsed
+      ) {
+        this.prevTurnLastUsed = null;
+        return [];
+      }
+      this.prevTurnLastUsed = null;
+      rememberLastUsed(this.sessionId, used);
       const tools = this.pendingTools.length ? this.pendingTools.slice() : undefined;
       this.pendingTools = [];
       const id = `agy:${this.sessionId}:${this.turnId}:${++this.seq}`;
@@ -175,6 +213,7 @@ export class AgyUsageAdapter implements UsageAdapter {
         ...(this.model ? { model: this.model } : {}),
       };
       this.entries.push({ used: totalContext + totalOutput, point: pt });
+      rememberLastUsed(this.sessionId, totalContext + totalOutput);
       return [pt];
     }
 

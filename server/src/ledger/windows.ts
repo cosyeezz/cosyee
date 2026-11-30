@@ -9,7 +9,8 @@
 //    - 首快照接近 0% 的补全口径：若首快照 startPercent ≤ 1% 且 [start, firstSnapshotAt) 之间已有本账本的匹配请求，
 //      则视为从窗口起点 0% 起算，取 basisStart = start、basisEnd = lastSnapshotAt、basisPercent = endPercent。
 //    - basisPercent < 5 个百分点时，样本增幅过小误差大，usdPer100 返回 null。
-//    - 若检测到外部用量（external = true），estimate.reliable = false，但仍给出 usdPer100 供参考（前端标灰）。
+//    - 若检测到外部用量（external = true），或推算区间内含未定稿估算点（只记了 input 总量，不计价），
+//      estimate.reliable = false，但仍给出 usdPer100 供参考（前端标灰）。
 import {
   costTotal,
   requestCost,
@@ -239,6 +240,16 @@ function calcRequestCost(table: PriceTable, r: LedgerRequest): number | null {
   return parts ? costTotal(parts) : null;
 }
 
+/**
+ * 未定稿估算点：没有按本轮合计分摊过的估算请求，整次总量全记在 input 上（如被中断的 agy 轮次）。
+ * 数据不带 allocated 字段时按形状兜底：已分摊的点一定拆出了缓存读写或输出。
+ */
+function isUnfinalizedEstimate(r: LedgerRequest): boolean {
+  if (!r.estimated) return false;
+  if (r.allocated !== undefined) return !r.allocated;
+  return r.read === 0 && r.output === 0 && r.create5m === 0 && r.create1h === 0;
+}
+
 /** 合并相邻同值快照（保留每段连续相同 percent 的第一个点） */
 function mergeAdjacentSnapshots(raw: readonly LedgerSnapshot[]): LedgerSnapshotPoint[] {
   const out: LedgerSnapshotPoint[] = [];
@@ -291,10 +302,11 @@ export function buildWindowDetail(
 
   // 同账号且满足分组条件的请求（含窗口边界前后容差，供 external 判定）
   const accountMatched: LedgerRequest[] = [];
-  const windowRequests: Array<{ req: LedgerRequest; cost: number | null }> = [];
+  const windowRequests: Array<{ req: LedgerRequest; cost: number | null; unfinalized: boolean }> = [];
   const tokens = emptyTokens();
   let costUsd = 0;
   let unpricedRequests = 0;
+  let unfinalizedRequests = 0;
 
   const breakdownMap = new Map<string, LedgerBreakdownRow>();
   const backends = windowRequestBackends(shell);
@@ -310,8 +322,11 @@ export function buildWindowDetail(
 
     // 直接按 credits 计费的请求（Kiro CLI）不报 token，也不按美元定价：不算「无价格」
     const reqCredits = typeof r.credits === 'number' && r.credits > 0 ? r.credits : 0;
-    const cost = reqCredits > 0 ? 0 : calcRequestCost(prices, r);
-    windowRequests.push({ req: r, cost });
+    // 未定稿估算点不能按全额新输入单价正式计费，降级为未计价（cost = null，不计入 costUsd / basisCost，
+    // 计入 unpricedRequests，行标 estimated: true）
+    const unfinalized = reqCredits === 0 && isUnfinalizedEstimate(r);
+    const cost = reqCredits > 0 ? 0 : unfinalized ? null : calcRequestCost(prices, r);
+    windowRequests.push({ req: r, cost, unfinalized });
     addTokens(tokens, r);
     credits += reqCredits;
     if (cost === null) {
@@ -319,6 +334,7 @@ export function buildWindowDetail(
     } else {
       costUsd += cost;
     }
+    if (unfinalized) unfinalizedRequests++;
 
     const rowKey = `${r.model ?? ''}\0${r.layer}\0${r.agent ?? ''}`;
     let row = breakdownMap.get(rowKey);
@@ -340,6 +356,7 @@ export function buildWindowDetail(
     if (reqCredits > 0) row.credits = roundCredits((row.credits ?? 0) + reqCredits);
     if (cost === null) row.unpricedRequests++;
     else row.costUsd += cost;
+    if (unfinalized) row.unfinalizedRequests = (row.unfinalizedRequests ?? 0) + 1;
     if (r.estimated) row.estimated = true;
   }
 
@@ -348,6 +365,7 @@ export function buildWindowDetail(
   // 推算 100% 额度等效美元
   let basisPercent = 0;
   let basisCost = 0;
+  let basisUnfinalized = 0;
   if (first && last) {
     const hasEarlierReq =
       first.percent <= NEAR_ZERO_PERCENT &&
@@ -357,9 +375,10 @@ export function buildWindowDetail(
     const basisEnd = last.at;
     basisPercent = Math.max(0, hasEarlierReq ? last.percent : last.percent - first.percent);
 
-    for (const { req, cost } of windowRequests) {
-      if (req.at >= basisStart && req.at <= basisEnd && cost !== null) {
-        basisCost += cost;
+    for (const { req, cost, unfinalized } of windowRequests) {
+      if (req.at >= basisStart && req.at <= basisEnd) {
+        if (cost !== null) basisCost += cost;
+        if (unfinalized) basisUnfinalized++;
       }
     }
   }
@@ -369,7 +388,8 @@ export function buildWindowDetail(
     usdPer100,
     basisPercent,
     basisCost,
-    reliable: !external,
+    reliable: !external && basisUnfinalized === 0,
+    ...(basisUnfinalized > 0 ? { unfinalizedRequests: basisUnfinalized } : {}),
   };
 
   const rows = [...breakdownMap.values()].sort(
@@ -402,6 +422,7 @@ export function buildWindowDetail(
     ...(credits > 0 ? { credits: roundCredits(credits) } : {}),
     costUsd,
     unpricedRequests,
+    ...(unfinalizedRequests > 0 ? { unfinalizedRequests } : {}),
     estimate,
     external,
   };

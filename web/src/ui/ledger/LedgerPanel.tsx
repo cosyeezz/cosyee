@@ -40,6 +40,7 @@ import {
   nextTokenUnit,
   saveTokenUnit,
   TOKEN_UNIT_LABEL,
+  unreliableReason,
   type TokenUnitMode,
 } from './format';
 import { WindowRow, type DetailState } from './WindowRow';
@@ -571,7 +572,7 @@ export function LedgerPanel({
                   summary.latestEst
                     ? summary.latestEst.estimate.reliable
                       ? '取最近一个有效推算窗口的 100% 额度等效花费'
-                      : '最近有效推算窗口检测到 Cosyee 外部用量，仅供参考'
+                      : `最近有效推算窗口${unreliableReason(summary.latestEst)}，仅供参考`
                     : '各窗口百分比增量均不足 5%，暂无法推算'
                 }
               >

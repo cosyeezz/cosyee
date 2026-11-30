@@ -525,3 +525,86 @@ describe('通用 AcpFlavor 抽象', () => {
     release();
   });
 });
+
+describe('取消 / 卡死时的最终用量上报', () => {
+  /** 记录每个适配器实例收到的收尾调用 */
+  function trackingFlavor() {
+    const turns: Array<{ responses: unknown[]; settles: number }> = [];
+    const flavor = createFakeFlavor({
+      createUsageAdapter: (): AcpUsageAdapter => {
+        const turn = { responses: [] as unknown[], settles: 0 };
+        turns.push(turn);
+        return {
+          window: () => null,
+          push: (raw) => {
+            const r = raw as Json;
+            if (r?.type !== 'prompt_response') return [];
+            turn.responses.push(r.usage);
+            return [{ id: 'final', turn: 0, input: 1, create: 0, read: 0, rate: 0, output: 1 }];
+          },
+          settle: async () => {
+            turn.settles++;
+            return [{ id: 'settled', turn: 0, input: 2, create: 0, read: 0, rate: 0, output: 2 }];
+          },
+        };
+      },
+    });
+    return { flavor, turns };
+  }
+
+  const usage = { inputTokens: 10, outputTokens: 2 };
+
+  it.each<[string, Json | null, unknown[], string[]]>([
+    ['cancel 后返回结果（带 usage）', { result: { stopReason: 'cancelled', usage } }, [usage], ['final', 'settled']],
+    ['cancel 后返回错误', { error: { code: -32000, message: 'cancelled' } }, [], ['settled']],
+    ['cancel 后一直不返回', null, [], ['settled']],
+  ])('用户取消：%s，只收尾一次', async (_name, reply, responses, ids) => {
+    const { flavor, turns } = trackingFlavor();
+    let promptId: number | undefined;
+    const { pool, children } = harness(flavor, { cancelGraceMs: 50 }, (m, c) => {
+      if (m.method === 'session/prompt') {
+        promptId = m.id;
+        return 'none';
+      }
+      if (m.method === 'session/cancel' && reply) c.send({ jsonrpc: '2.0', id: promptId, ...reply });
+      return undefined;
+    });
+    pools.push(pool);
+    const ac = new AbortController();
+    const got: string[] = [];
+    const p = pool.run({ binPath: 'mockcli', cwd: process.cwd(), prompt: 'long', signal: ac.signal, onUsage: (pt) => got.push(pt.id) });
+    const rejected = expect(p).rejects.toThrow(/取消/);
+    await vi.waitFor(() => expect(children[0]?.methods()).toContain('session/prompt'));
+    ac.abort();
+    await rejected;
+    expect(turns).toEqual([{ responses, settles: 1 }]);
+    expect(got).toEqual(ids);
+  });
+
+  it.each<[string, Json | null, number]>([
+    ['cancel 后返回 cancelled', { result: { stopReason: 'cancelled', usage } }, 1],
+    ['cancel 后恰好正常完成', { result: { stopReason: 'end_turn', usage } }, 1],
+    ['cancel 后返回错误', { error: { code: -32000, message: 'boom' } }, 0],
+    ['cancel 后一直不返回', null, 0],
+  ])('卡死：%s，每一轮都只收尾一次', async (_name, reply, responsesPerTurn) => {
+    const { flavor, turns } = trackingFlavor();
+    const promptIds = new Map<unknown, number>();
+    const { pool } = harness(flavor, { firstUpdateMs: 40, idleUpdateMs: 40, cancelGraceMs: 40 }, (m, c) => {
+      if (m.method === 'session/prompt') {
+        promptIds.set(c, m.id);
+        return 'none';
+      }
+      if (m.method === 'session/cancel' && reply) c.send({ jsonrpc: '2.0', id: promptIds.get(c), ...reply });
+      return undefined;
+    });
+    pools.push(pool);
+    await pool
+      .run({ binPath: 'mockcli', cwd: process.cwd(), prompt: 'long', signal: new AbortController().signal, onUsage: () => {} })
+      .catch(() => {});
+    expect(turns.length).toBeGreaterThan(0);
+    for (const t of turns) {
+      expect(t.settles).toBe(1);
+      expect(t.responses).toHaveLength(responsesPerTurn);
+    }
+  });
+});

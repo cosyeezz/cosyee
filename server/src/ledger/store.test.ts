@@ -82,6 +82,40 @@ describe('LedgerStore', () => {
     }
   });
 
+  it('allocated：查询带回标记；旧库里已拆分的估算行只回填一次', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ledger-allocated-'));
+    dirs.push(dir);
+    const file = path.join(dir, 'old.sqlite');
+    const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
+    const open = () => new LedgerStore({ path: file, now: () => 1_700_000_100_000 });
+    const est = { backend: 'agy' as const, create5m: 0, create1h: 0, read: 0, output: 0, estimated: true };
+    const flags = (s: LedgerStore) => Object.fromEntries(s.queryRequests().map((r) => [r.id, r.allocated]));
+
+    const first = open();
+    first.record(makeReq({ ...est, id: 'legacy_split', read: 100 }));
+    first.record(makeReq({ ...est, id: 'temp' }));
+    first.record(makeReq({ ...est, id: 'final', allocated: true }));
+    expect(flags(first)).toEqual({ legacy_split: false, temp: false, final: true });
+    first.close();
+
+    // 模拟回填前的旧库
+    const raw = new DatabaseSync(file);
+    raw.exec('PRAGMA user_version = 0');
+    raw.close();
+
+    const second = open();
+    expect(flags(second)).toEqual({ legacy_split: true, temp: false, final: true });
+    second.record(makeReq({ ...est, id: 'later', output: 5 }));
+    second.close();
+
+    const third = open();
+    try {
+      expect(flags(third).later).toBe(false);
+    } finally {
+      third.close();
+    }
+  });
+
   it('upsert：token 取 max，at 保留首次，非空字段覆盖，null 字段保留旧值', () => {
     const store = new LedgerStore({ path: ':memory:', now: () => 1_700_000_100_000 });
     try {

@@ -40,8 +40,10 @@ export interface LedgerEstimate {
   basisPercent: number;
   /** 推算所用的花费（美元） */
   basisCost: number;
-  /** false = 窗口内检测到 Cosyee 外部用量或其它不可靠因素（推算值仅供参考） */
+  /** false = 推算值仅供参考：窗口内检测到 Cosyee 外部用量，或推算区间内含未定稿估算请求 */
   reliable: boolean;
+  /** 推算区间内的未定稿估算请求数；没有时不设 */
+  unfinalizedRequests?: number;
 }
 
 export interface LedgerWindowSummary {
@@ -74,10 +76,12 @@ export interface LedgerWindowSummary {
   /** Kiro CLI 直接报的 credits 合计（只有 kirocli 请求有；它不报 token） */
   credits?: number;
   tokens: LedgerTokens;
-  /** 等效 API 花费（美元，不含无价格的模型） */
+  /** 等效 API 花费（美元，不含未计价请求） */
   costUsd: number;
-  /** 价格表里找不到的请求数 */
+  /** 未计价请求数：价格表里找不到模型，或是未定稿估算请求 */
   unpricedRequests: number;
+  /** unpricedRequests 中的未定稿估算请求数（被中断、没按本轮合计分摊，总量全记在输入上）；没有时不设 */
+  unfinalizedRequests?: number;
   estimate: LedgerEstimate;
   /** 检测到 Cosyee 外部用量：相邻快照之间百分比上涨 ≥ 2 个百分点，但账本里没有该账号的请求 */
   external: boolean;
@@ -99,9 +103,11 @@ export interface LedgerBreakdownRow {
   credits?: number;
   tokens: LedgerTokens;
   costUsd: number;
-  /** 价格表里找不到的请求数 */
+  /** 未计价请求数：价格表里找不到模型，或是未定稿估算请求 */
   unpricedRequests: number;
-  /** 含按比例分摊的估算请求（Antigravity 一轮多次请求） */
+  /** unpricedRequests 中的未定稿估算请求数；没有时不设 */
+  unfinalizedRequests?: number;
+  /** 含估算请求：按比例分摊（Antigravity 一轮多次请求），或被中断、未分摊 */
   estimated: boolean;
 }
 

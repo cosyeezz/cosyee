@@ -1495,8 +1495,11 @@ export class AcpPool {
     const done = proc
       .request('session/prompt', { sessionId: sid, prompt: [{ type: 'text', text: promptText }] }, 0)
       .then((v) => ({ t: 'done' as const, v }), (e) => ({ t: 'err' as const, e: e as Error }));
-    /** 本轮正常结束时报最终用量（prompt_response 里的精确值 + 适配器自己的收尾） */
+    /** 本轮结束（正常 / 取消 / 卡死）时报最终用量（prompt_response 里的精确值 + 适配器自己的收尾），幂等防重 */
+    let reportedFinal = false;
     const reportFinalUsage = async (usage: unknown): Promise<void> => {
+      if (reportedFinal) return;
+      reportedFinal = true;
       if (usageAdapter && usage && typeof usage === 'object') {
         for (const pt of safePush(usageAdapter, { type: 'prompt_response', usage })) {
           try {
@@ -1560,16 +1563,23 @@ export class AcpPool {
             proc.draining = true;
             proc.deleteSession(sid);
           }
+          await reportFinalUsage(r !== 'timeout' && r.t === 'done' ? r.v.usage : undefined);
           throw cancelled();
         }
         const second = await Promise.race([done, grace.p, ab.p]);
         if (second === 'abort') {
           proc.draining = true;
           proc.deleteSession(sid);
+          await reportFinalUsage(undefined);
           throw cancelled();
         }
-        if (second === 'timeout') return { kind: 'stuck', returned: false, reason: first.reason, toolCalls: tools.size, rejected };
+        if (second === 'timeout') {
+          await reportFinalUsage(undefined);
+          return { kind: 'stuck', returned: false, reason: first.reason, toolCalls: tools.size, rejected };
+        }
         if (second.t === 'err') {
+          // 有的 CLI 对 cancel 直接回错误：同样要收尾用量
+          await reportFinalUsage(undefined);
           if (this.isAuthError(second.e)) throw new Error(proc.notLoggedInMsg);
           if (proc.unexpectedExit && !o.signal.aborted && second.e.message !== proc.notLoggedInMsg) {
             return { kind: 'crashed', error: second.e, toolCalls: tools.size };
@@ -1578,6 +1588,7 @@ export class AcpPool {
         }
         if (first.reason === 'rejected') {
           // cancel 之后本轮返回了：当作被拒中断的一轮，交给 run() 的续跑逻辑
+          await reportFinalUsage(second.v.usage);
           return {
             kind: 'done',
             result: {
@@ -1606,6 +1617,7 @@ export class AcpPool {
             finalText: afterToolText.trim() !== '',
           };
         }
+        await reportFinalUsage(second.v.usage);
         return { kind: 'stuck', returned: true, reason: first.reason, toolCalls: tools.size, rejected };
       } finally {
         grace.cancel();

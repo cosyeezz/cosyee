@@ -21,6 +21,7 @@ import {
   LAYER_LABEL,
   nextTokenUnit,
   TOKEN_UNIT_STORAGE_KEY,
+  unpricedHint,
 } from './format';
 import { LedgerPanel } from './LedgerPanel';
 
@@ -96,7 +97,22 @@ describe('ledger/format', () => {
 
   it('推算提示覆盖 null 与不可靠场景', () => {
     expect(estimateHint(makeWindow({ estimate: { usdPer100: null, basisPercent: 2, basisCost: 0.2, reliable: true } }))).toContain('不足 5%');
-    expect(estimateHint(makeWindow({ estimate: { usdPer100: 8, basisPercent: 40, basisCost: 3.2, reliable: false } }))).toContain('外部用量');
+    const estimate = { usdPer100: 8, basisPercent: 40, basisCost: 3.2, reliable: false };
+    const external = estimateHint(makeWindow({ external: true, estimate }));
+    expect(external).toContain('外部用量');
+    expect(external).not.toContain('未定稿');
+    const unfinalized = estimateHint(makeWindow({ estimate: { ...estimate, unfinalizedRequests: 1 } }));
+    expect(unfinalized).toContain('未定稿');
+    expect(unfinalized).not.toContain('外部用量');
+    const both = estimateHint(makeWindow({ external: true, estimate: { ...estimate, unfinalizedRequests: 1 } }));
+    expect(both).toContain('外部用量');
+    expect(both).toContain('未定稿');
+  });
+
+  it('未计价说明区分无价格与估算未定稿', () => {
+    expect(unpricedHint({ unpricedRequests: 2 })).toBe('2 次请求的模型暂无定价，未计入花费');
+    expect(unpricedHint({ unpricedRequests: 1, unfinalizedRequests: 1 })).toBe('1 次请求被中断、估算未定稿，未计入花费');
+    expect(unpricedHint({ unpricedRequests: 3, unfinalizedRequests: 1 })).toContain('2 次请求的模型暂无定价');
   });
 
   it('层级标签为中文', () => {

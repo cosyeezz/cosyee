@@ -13,6 +13,9 @@ import {
   formatPercentRange,
   formatWindowRange,
   percentTone,
+  splitUnpriced,
+  unpricedHint,
+  unreliableReason,
   type TokenUnitMode,
 } from './format';
 import { SnapshotChart } from './SnapshotChart';
@@ -52,6 +55,7 @@ export function WindowRow({
   const estHint = estimateHint(win);
   const usd100 = win.estimate.usdPer100;
   const estUnreliable = usd100 !== null && !win.estimate.reliable;
+  const unpriced = splitUnpriced(win);
   const delayMs = Math.min(index, 6) * 36;
 
   return (
@@ -111,9 +115,9 @@ export function WindowRow({
               {win.unpricedRequests > 0 && (
                 <span
                   className="cz-ledger-row__unpriced"
-                  title={`含 ${win.unpricedRequests} 个无价格请求，未计入等效花费`}
+                  title={unpricedHint(win)}
                 >
-                  含无价格
+                  {unpriced.unfinalized === 0 ? '含无价格' : unpriced.noPrice === 0 ? '含未定稿' : '含未计价'}
                 </span>
               )}
               {win.credits != null && win.credits > 0 && (
@@ -160,7 +164,7 @@ export function WindowRow({
           {estUnreliable && (
             <div className="cz-ledger-detail__notice" role="note">
               <Icon name="alert" size={13} />
-              <span>检测到 Cosyee 外部用量，100% 额度推算仅供参考。</span>
+              <span>{unreliableReason(win)}，100% 额度推算仅供参考。</span>
             </div>
           )}
 

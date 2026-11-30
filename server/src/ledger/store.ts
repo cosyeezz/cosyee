@@ -142,6 +142,15 @@ function migrateRequestColumns(db: { prepare(sql: string): { all(...a: unknown[]
   const cols = db.prepare('PRAGMA table_info(requests)').all() as Array<{ name?: unknown }>;
   if (!cols.some((c) => c.name === 'credits')) db.exec('ALTER TABLE requests ADD COLUMN credits REAL NOT NULL DEFAULT 0');
   if (!cols.some((c) => c.name === 'allocated')) db.exec('ALTER TABLE requests ADD COLUMN allocated INTEGER NOT NULL DEFAULT 0');
+  // 一次性回填：allocated 列出现之前写入的分摊点补列后是 0，已拆出缓存或输出的估算行记为已分摊
+  const version = db.prepare('PRAGMA user_version').all() as Array<{ user_version?: unknown }>;
+  if (Number(version[0]?.user_version ?? 0) < 1) {
+    db.exec(
+      'BEGIN IMMEDIATE; ' +
+        'UPDATE requests SET allocated = 1 WHERE estimated = 1 AND allocated = 0 AND (read > 0 OR output > 0 OR create5m > 0 OR create1h > 0); ' +
+        'PRAGMA user_version = 1; COMMIT;',
+    );
+  }
 }
 
 const INSERT_SNAPSHOT_SQL = `
@@ -421,7 +430,7 @@ export class LedgerStore implements LedgerSink {
 
     const sql =
       `SELECT backend, id, at, account, account_kind, session, layer, agent, tool_use_id, model, effort, ` +
-      `input, create5m, create1h, read, output, reasoning, fast, us_geo, estimated, credits FROM requests` +
+      `input, create5m, create1h, read, output, reasoning, fast, us_geo, estimated, allocated, credits FROM requests` +
       (where.length > 0 ? ` WHERE ${where.join(' AND ')}` : '') +
       ` ORDER BY at ASC`;
 
@@ -448,6 +457,7 @@ export class LedgerStore implements LedgerSink {
         fast: Number(row.fast) !== 0,
         usGeo: Number(row.us_geo) !== 0,
         estimated: Number(row.estimated) !== 0,
+        allocated: Number(row.allocated) !== 0,
         ...(Number(row.credits) > 0 ? { credits: Number(row.credits) } : {}),
       }));
     } catch (e) {
