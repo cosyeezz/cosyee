@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
-import { EXEC_CODE_LIMIT, SKILL_MODES, snippetShell, type Account, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, type DelegateBackendId, type LedgerBackend, type LedgerWindowKind, type SessionSummary, type SkillMode, type ToolStats, type CompactStats, type PreviewInfo, type PriceTable, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings } from '@cosyee/shared';
+import { EXEC_CODE_LIMIT, SKILL_MODES, isCosyeeSkill, snippetShell, type Account, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, type DelegateBackendId, type LedgerBackend, type LedgerWindowKind, type SessionSummary, type SkillMode, type ToolStats, type CompactStats, type PreviewInfo, type PriceTable, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings } from '@cosyee/shared';
 import type { AgyAccounts } from './accounts/agy.js';
 import type { CodeBuddyAccounts } from './accounts/codebuddy.js';
 import type { DshAccounts } from './accounts/dsh.js';
@@ -1247,6 +1247,16 @@ export function createHandler(deps: HttpDeps) {
       if (!SKILL_MODES.includes(body.mode as SkillMode)) throw new HttpError(400, 'mode 不合法');
       await deps.manager.setSkillMode(body.name, body.mode as SkillMode);
       return sendJson(res, 200, { ok: true });
+    }
+
+    // 开关内置 skill 的源码模式自我优化（仅源码模式可用，只接受 cosyee: 前缀）
+    if (method === 'POST' && p === '/api/skills/evolve') {
+      const body = await readJson(req);
+      if (typeof body.name !== 'string' || !SKILL_NAME_RE.test(body.name)) throw new HttpError(400, 'skill 名不合法');
+      if (!isCosyeeSkill(body.name)) throw new HttpError(400, '只有内置 skill 支持自我优化');
+      if (typeof body.on !== 'boolean') throw new HttpError(400, 'on 不合法');
+      const evolveSkills = deps.manager.setEvolveSkill(body.name, body.on);
+      return sendJson(res, 200, { ok: true, evolveSkills });
     }
 
     // 启用 / 停用一个内置工具（全局保存；运行中的会话立即拦截，新启动的会话直接看不到）

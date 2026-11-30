@@ -20,7 +20,7 @@ import {
   type TwoFaTag,
   type VaultEnvelopeV2,
 } from './twofa/index.js';
-import { ensureTwoFaPlugin } from './twofa/skill.js';
+import { ensureTwoFaPlugin, twoFaSkillMarkdown } from './twofa/skill.js';
 
 // Vitest 2 不识别 node:sqlite，用 createRequire 加载（同 twofa/db.ts）
 const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
@@ -653,6 +653,7 @@ describe('TwoFa plugin generation & standalone decrypt script (v2)', () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
 
   it('decrypts v2 vault with base64 key or key file, resolves group path, and computes RFC 6238 TOTP', () => {
     const key = generateKey();

@@ -61,10 +61,10 @@ describe('ContextPanel Skills', () => {
     const el = mount2({ onSkillMode });
     const titles = [...el.querySelectorAll('.cz-ctx__fold-title')].map((t) => t.textContent);
     expect(titles.indexOf('Skills')).toBeLessThan(titles.indexOf('MCP'));
-    expect(el.textContent).toContain('3 开 · 1 手动 · 1 关');
+    expect(el.textContent).toContain('4 开 · 2 手动 · 1 关');
 
     openFold(el, 'Skills');
-    expect(el.querySelectorAll('.cz-ctx__skill').length).toBe(5);
+    expect(el.querySelectorAll('.cz-ctx__skill').length).toBe(7);
     // 不再有三段按钮；插件前缀不显示；关闭的行变淡
     expect(el.querySelector('.cz-ctx__seg3')).toBeNull();
     const xlsx = rowOf(el, 'xlsx');
@@ -138,9 +138,9 @@ describe('ContextPanel Skills', () => {
     expect(modeBtn('开').title).toBe('所选已全部是此状态');
     expect(modeBtn('手动').disabled).toBe(false);
 
-    // 全选 / 取消全选
+    // 全选 / 取消全选（锁定的内置 skill 不可勾选）
     click(allBox());
-    expect(el.querySelector('.cz-ctx__select-count')?.textContent).toBe('已选 5 项');
+    expect(el.querySelector('.cz-ctx__select-count')?.textContent).toBe('已选 6 项');
     expect(allBox().checked).toBe(true);
     expect(allBox().indeterminate).toBe(false);
     click(allBox());
@@ -265,7 +265,71 @@ describe('ContextPanel Skills', () => {
     const el = mount2({ usage });
     openFold(el, 'Skills');
     const names = [...el.querySelectorAll('.cz-ctx__skill .cz-ctx__item-name')].map((n) => n.textContent);
-    expect(names).toEqual(['anthropic-skills:skill-creator', 'skill-creator:skill-creator', 'pdf']);
+    expect(names).toEqual(['pdf', 'anthropic-skills:skill-creator', 'skill-creator:skill-creator']);
+  });
+
+  it('按内置组与状态排序，且切换 mode 乐观更新后立即重排', () => {
+    const initial: ContextUsage = {
+      ...mockContextUsage,
+      skills: [
+        { name: 'zeta', mode: 'off', tokens: null, source: 'userSettings' },
+        { name: 'alpha', mode: 'on', tokens: 50, source: 'userSettings' },
+        { name: 'cosyee:2fa', mode: 'off', tokens: null, source: 'plugin' },
+        { name: 'beta', mode: 'user-invocable-only', tokens: null, source: 'userSettings' },
+        { name: 'cosyee:browser', mode: 'on', tokens: 120, source: 'plugin', locked: true },
+      ],
+    };
+    const rowNames = (el: HTMLElement) => [...el.querySelectorAll('.cz-ctx__skill .cz-ctx__item-name')].map((n) => n.textContent);
+
+    const el = mount2({ usage: initial, onSkillMode: () => undefined });
+    openFold(el, 'Skills');
+    // 内置组（含 off）在前，非内置组按 on → user-invocable-only → off
+    expect(rowNames(el)).toEqual(['cosyee:browser', '2fa', 'alpha', 'beta', 'zeta']);
+
+    // 模拟 MainApp 乐观更新：把 alpha 改成 off，不改数组顺序直接重新渲染
+    const updated: ContextUsage = {
+      ...initial,
+      skills: initial.skills.map((s) => (s.name === 'alpha' ? { ...s, mode: 'off', tokens: null } : s)),
+    };
+    act(() => {
+      root!.render(<ContextPanel usage={updated} loading={false} onRefresh={() => undefined} onCompact={() => undefined} onSkillMode={() => undefined} />);
+    });
+    expect(rowNames(el)).toEqual(['cosyee:browser', '2fa', 'beta', 'alpha', 'zeta']);
+  });
+
+  it('自我优化开关：仅带 evolve 字段的行显示，点击回调 onSkillEvolve(名字, 目标状态)', () => {
+    const onSkillEvolve = vi.fn();
+    const usage: ContextUsage = {
+      ...mockContextUsage,
+      skills: [
+        { name: 'cosyee:browser', mode: 'on', tokens: 120, source: 'plugin', locked: true, evolve: true },
+        { name: 'cosyee:2fa', mode: 'user-invocable-only', tokens: null, source: 'plugin', evolve: false },
+        { name: 'alpha', mode: 'on', tokens: 50, source: 'userSettings' },
+      ],
+    };
+    const el = mount2({ usage, onSkillEvolve });
+    openFold(el, 'Skills');
+
+    const browserSw = rowOf(el, 'cosyee:browser').querySelector<HTMLButtonElement>('.cz-ctx__evolve');
+    const twofaSw = rowOf(el, '2fa').querySelector<HTMLButtonElement>('.cz-ctx__evolve');
+    const alphaSw = rowOf(el, 'alpha').querySelector<HTMLButtonElement>('.cz-ctx__evolve');
+    expect(browserSw).not.toBeNull();
+    expect(browserSw!.getAttribute('role')).toBe('switch');
+    expect(browserSw!.getAttribute('aria-checked')).toBe('true');
+    expect(twofaSw).not.toBeNull();
+    expect(twofaSw!.getAttribute('aria-checked')).toBe('false');
+    expect(alphaSw).toBeNull();
+
+    click(browserSw);
+    expect(onSkillEvolve).toHaveBeenLastCalledWith('cosyee:browser', false);
+    click(twofaSw);
+    expect(onSkillEvolve).toHaveBeenLastCalledWith('cosyee:2fa', true);
+
+    // 不传 onSkillEvolve 时禁用
+    act(() => {
+      root!.render(<ContextPanel usage={usage} loading={false} onRefresh={() => undefined} onCompact={() => undefined} />);
+    });
+    expect(rowOf(el, 'cosyee:browser').querySelector<HTMLButtonElement>('.cz-ctx__evolve')!.disabled).toBe(true);
   });
 });
 

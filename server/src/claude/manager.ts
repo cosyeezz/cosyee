@@ -15,7 +15,9 @@ import {
   formatDelegateNotification,
   hasModelMapping,
   BUILTIN_SKILLS,
+  compareSkills,
   isBuiltinSkill,
+  isCosyeeSkill,
   planHandoffMessage,
 } from '@cosyee/shared';
 import type { AppliedSettings, ClientMsg, ContextUsage, LedgerAccountKind, LedgerBackend, QueueMode, ServerMsg, SessionConfig, SkillMode, StopInfo, StopKind, VideoJobView } from '@cosyee/shared';
@@ -23,6 +25,7 @@ import { readApiConfig } from '../accounts/api-config.js';
 import { DEFAULT_ID } from '../accounts/index.js';
 import { ClaudeSessionCollector } from '../ledger/collect/claudeSession.js';
 import { skillBase, toContextUsage } from '../context.js';
+import { DEFAULT_EVOLVE_SKILLS } from '../evolve/skill.js';
 import { TranscriptToolLoadCache } from '../toolLoad.js';
 import { listAllAgents, toSubagentTypeInfo } from '../delegate/agents.js';
 import type { DelegateBackend } from '../delegate/backend.js';
@@ -82,6 +85,8 @@ export interface ManagerOptions {
   delegateAccounts?: () => SubagentAccountOption[];
   /** Cosyee 生成的 Claude 插件目录（内置浏览器的 skill），每次启动时读取；返回 null 不带（旧测试） */
   pluginDir?: () => string | null;
+  /** 是否处于源码模式（仅源码模式下启用内置 skill 自我优化） */
+  sourceMode?: boolean;
   /** 注入给 claude 子进程的额外环境变量（如 2FA agent 接口地址与令牌） */
   extraEnv?: () => Record<string, string>;
   /** Kiro 账号每轮结束回调（账本用，内部节流查余额，不阻塞） */
@@ -151,6 +156,9 @@ export interface SkillStore {
   setMany(modes: Record<string, SkillMode>): void;
   /** 删掉某个 skill 的已存状态（skill 被移除后不再留条目） */
   remove(name: string): void;
+  /** 源码模式下参与自我优化的内置 skill 名单（可选，未传时走默认名单） */
+  getEvolve?(): string[];
+  setEvolve?(names: string[]): void;
 }
 
 /** MCP 服务器还在连接（pending）时，隔多久再采一次上下文、最多几次 */
@@ -286,6 +294,7 @@ export class Manager {
   private readonly delegateBackends: Partial<Record<DelegateBackendId, DelegateBackend>> | undefined;
   private readonly delegateAccounts?: () => SubagentAccountOption[];
   private readonly pluginDir: (() => string | null) | undefined;
+  private readonly sourceMode: boolean;
   private readonly extraEnv: (() => Record<string, string>) | undefined;
   private readonly onKiroTurnEnd: ((accountId: string) => void) | undefined;
   private readonly codexAccountKind: ((accountId: string) => LedgerAccountKind) | undefined;
@@ -314,6 +323,7 @@ export class Manager {
     this.delegateBackends = opts.delegateBackends;
     this.delegateAccounts = opts.delegateAccounts;
     this.pluginDir = opts.pluginDir;
+    this.sourceMode = !!opts.sourceMode;
     this.extraEnv = opts.extraEnv;
     this.autoTitle = new AutoTitle({
       hasTitle: async (id, cwd) => {
@@ -1066,6 +1076,7 @@ export class Manager {
       agentDescriptions: desc.agents,
       sessionToolLoad,
       cachedDeferredTools: this.tools?.knownDeferred?.() ?? null,
+      evolveSkills: this.evolveSkills(),
     });
     this.contextCache.set(r.sessionId, usage);
     this.emit(r.sessionId, { t: 'context', sessionId: r.sessionId, usage });
@@ -1293,10 +1304,41 @@ export class Manager {
           ? skills.map((s) => (s.name === name ? { ...s, mode, tokens: mode === 'on' ? s.tokens : null } : s))
           : [...skills, { name, mode, tokens: null, source: name.includes(':') ? 'plugin' : null }];
       }
+      skills = [...skills].sort(compareSkills);
       const next = { ...usage, skills };
       this.contextCache.set(id, next);
       this.emit(id, { t: 'context', sessionId: id, usage: next });
     }
+  }
+
+  /** 当前参与自我优化的内置 skill 名单；非源码模式返回 null */
+  evolveSkills(): string[] | null {
+    if (!this.sourceMode) return null;
+    return [...(this.skills?.getEvolve?.() ?? DEFAULT_EVOLVE_SKILLS)];
+  }
+
+  /**
+   * 开关某个内置 skill 的自我优化（仅源码模式）：
+   * 保存名单 → 重渲染插件目录 → 更新每个会话缓存里该 skill 的 evolve 并推送给有订阅者的会话。
+   */
+  setEvolveSkill(name: string, on: boolean): string[] {
+    if (!this.sourceMode) throw new HttpError(409, '仅源码模式支持内置 skill 自我优化');
+    if (!isCosyeeSkill(name)) throw new HttpError(400, '只有内置 skill 支持自我优化');
+    if (!this.skills?.setEvolve) throw new HttpError(500, '未启用 skill 自我优化设置');
+    const cur = this.skills.getEvolve?.() ?? [...DEFAULT_EVOLVE_SKILLS];
+    const next = on
+      ? (cur.includes(name) ? [...cur] : [...cur, name])
+      : cur.filter((n) => n !== name);
+    this.skills.setEvolve(next);
+    this.pluginDir?.();
+    for (const [id, usage] of this.contextCache) {
+      if (!usage.skills.some((s) => s.name === name)) continue;
+      const skills = usage.skills.map((s) => (s.name === name ? { ...s, evolve: on } : s));
+      const updated = { ...usage, skills };
+      this.contextCache.set(id, updated);
+      if (this.hasSubscribers(id)) this.emit(id, { t: 'context', sessionId: id, usage: updated });
+    }
+    return next;
   }
 
   /**

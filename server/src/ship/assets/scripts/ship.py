@@ -1,6 +1,4 @@
-// ship skill 的脚本正文（Python 3 标准库 + git，GitHub 流水线用已登录的 gh）。
-// 由 ensureShipPlugin 写到 <插件目录>/skills/ship/scripts/ship.py。正文里不能出现反引号和 ${（String.raw 模板）。
-export const SHIP_PY = String.raw`#!/usr/bin/env python3
+#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """ship —— 把常用 git 流程脚本化：拉取合并 / push / 触发流水线，可任意组合。
 
@@ -794,4 +792,3 @@ def main(argv=None):
 
 if __name__ == "__main__":
     sys.exit(main())
-`;

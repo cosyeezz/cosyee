@@ -719,6 +719,48 @@ describe('POST /api/skills/reveal', () => {
   });
 });
 
+describe('POST /api/skills/evolve', () => {
+  it('源码模式可开关内置 skill 自我优化，非法参数或非内置 400；服务模式 409', async () => {
+    const stateFile = path.join(tmp, 'state-skill-evolve.json');
+    const post = (url: string, body: unknown) =>
+      fetch(url, { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+
+    // 源码模式（未传 version）
+    const src = await startServer({ port: 0, webDist: null, stateFile });
+    try {
+      const url = `http://127.0.0.1:${src.port}/api/skills/evolve`;
+      const off = await post(url, { name: 'cosyee:video', on: false });
+      expect(off.status).toBe(200);
+      const offBody = await off.json() as { ok: boolean; evolveSkills: string[] };
+      expect(offBody.ok).toBe(true);
+      expect(offBody.evolveSkills).not.toContain('cosyee:video');
+      expect(offBody.evolveSkills).toContain('cosyee:browser');
+
+      const on = await post(url, { name: 'cosyee:video', on: true });
+      expect(on.status).toBe(200);
+      const onBody = await on.json() as { ok: boolean; evolveSkills: string[] };
+      expect(onBody.evolveSkills).toContain('cosyee:video');
+
+      expect((await post(url, { name: 'pdf', on: true })).status).toBe(400);
+      expect((await post(url, { name: 'a b', on: true })).status).toBe(400);
+      expect((await post(url, { name: 'cosyee:video', on: 'yes' })).status).toBe(400);
+    } finally {
+      await src.stop();
+    }
+
+    // 服务模式（注入 version）
+    const svc = await startServer({ port: 0, webDist: null, stateFile, version: '1.0.0' });
+    try {
+      const r = await post(`http://127.0.0.1:${svc.port}/api/skills/evolve`, { name: 'cosyee:video', on: false });
+      expect(r.status).toBe(409);
+      const body = await r.json() as { error: string };
+      expect(body.error).toContain('源码模式');
+    } finally {
+      await svc.stop();
+    }
+  });
+});
+
 describe('sendJsonMaybeGzip', () => {
   function fake(remoteAddress: string, acceptEncoding?: string) {
     const req = { headers: acceptEncoding ? { 'accept-encoding': acceptEncoding } : {}, socket: { remoteAddress } } as unknown as http.IncomingMessage;

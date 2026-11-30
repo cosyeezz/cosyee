@@ -3,7 +3,7 @@
 import { DELEGATE_AUX_TOOL_NAMES, DELEGATE_TOOL_NAME, DELEGATE_TOOLS, MCP_SERVER } from './delegate/mcp.js';
 import type { DiskSkill } from './skillsDisk.js';
 import { allocateLargestRemainder, classifyTools, type TranscriptToolState, weightOfTool } from './toolLoad.js';
-import { isBuiltinSkill, type ContextMcpServer, type ContextSkill, type ContextUsage, type SkillMode, type ToolLoadEntry, type ToolLoadSource, type ToolTokenEntry } from '@cosyee/shared';
+import { compareSkills, isBuiltinSkill, isCosyeeSkill, skillBase, type ContextMcpServer, type ContextSkill, type ContextUsage, type SkillMode, type ToolLoadEntry, type ToolLoadSource, type ToolTokenEntry } from '@cosyee/shared';
 
 type Raw = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 
@@ -45,14 +45,15 @@ export interface ContextExtra {
   sessionToolLoad?: TranscriptToolState | null;
   /** state.json 缓存的上次观测到的懒加载工具名单（兜底用） */
   cachedDeferredTools?: readonly string[] | null;
+  /** 源码模式下参与自我优化的内置 skill 名单；非源码模式为 null / undefined（不下发 evolve 字段） */
+  evolveSkills?: readonly string[] | null;
 }
 
 /** 描述原文的长度上限（防止异常大的 frontmatter 撑大每次下发的上下文数据） */
 export const DESC_MAX = 4000;
 const clip = (s: string): string => (s.length > DESC_MAX ? `${s.slice(0, DESC_MAX)}…` : s);
 
-/** 插件 skill 名去掉前缀：anthropic-skills:pdf -> pdf */
-export const skillBase = (name: string): string => name.slice(name.lastIndexOf(':') + 1);
+export { skillBase };
 
 /** CLI 拼 MCP 工具名时对服务器名的规范化（mcp__<server>__<tool>） */
 export const normMcpName = (name: string): string => name.replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -75,6 +76,7 @@ function buildSkills(raw: Raw, extra: ContextExtra): ContextSkill[] {
   const hidden = new Set(extra.hidden ?? []);
   const disk = new Map((extra.diskSkills ?? []).map((d) => [d.name, d]));
   const synced = extra.syncedSkills ?? null;
+  const evolveSet = extra.evolveSkills != null ? new Set(extra.evolveSkills) : null;
   const out: ContextSkill[] = [];
   const seen = new Set<string>();
   const used = new Set<number>();
@@ -88,6 +90,7 @@ function buildSkills(raw: Raw, extra: ContextExtra): ContextSkill[] {
       tokens: f && mode === 'on' ? num(f.tokens) : null,
       source: typeof f?.source === 'string' ? f.source : (disk.get(name)?.source ?? (name.includes(':') ? 'plugin' : null)),
       ...(isBuiltinSkill(name) ? { locked: true } : {}),
+      ...(evolveSet && isCosyeeSkill(name) ? { evolve: evolveSet.has(name) } : {}),
       ...(extra.diskSkills ? { removable: disk.get(name)?.removable === true, onDisk: disk.has(name) || !!synced?.has(name) } : {}),
       ...descOf(name),
     });
@@ -129,9 +132,8 @@ function buildSkills(raw: Raw, extra: ContextExtra): ContextSkill[] {
     const m = toMode(v);
     if (m && m !== 'on' && SKILL_NAME_RE.test(k) && !seen.has(k) && !seenBase.has(skillBase(k))) push(k, null);
   }
-  // Cosyee 内置（cosyee: 前缀，含锁定的和可调状态的 2FA）置顶；其余按名字排序：开关后 init 里的顺序会变，排序让列表位置稳定
-  const pinned = (s: ContextSkill): number => (s.name.startsWith('cosyee:') ? 0 : 1);
-  return out.sort((x, y) => pinned(x) - pinned(y) || skillBase(x.name).localeCompare(skillBase(y.name)) || x.name.localeCompare(y.name));
+  // 内置组（cosyee: 前缀）置顶，组内按开 → 手动 → 关，再按短名与全名排序
+  return out.sort(compareSkills);
 }
 
 function buildMcpServers(mcpTools: { name: string; server: string; tokens: number }[], status: Raw | null | undefined): ContextMcpServer[] {

@@ -1,9 +1,9 @@
 // 右侧上下文面板：已用占比 / 分段条 / 分类明细 / deferred / Skills（三态）/ MCP（按服务器开关）/ 子代理 / 压缩。
 // 约定：ContextUsage.percent 与 categories[].percent 均按 0–100 解释（22.6 表示 22.6%）。
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import {
-  BUILTIN_PRICES,
+  BUILTIN_PRICES, compareSkills,
   type AccountEntry, type CachePoint, type CliModelCost, type CompactMark, type ContextMcpServer, type ContextSkill, type ContextUsage, type PriceTable,
   type SkillMode, type SubagentCost, type ToolLoadClass, type ToolLoadEntry, type ToolStats as ToolStatsData, type ToolTokenEntry, type Turn,
 } from '@cosyee/shared';
@@ -39,6 +39,8 @@ export interface ContextPanelProps {
   onSkillMode?: (name: string, mode: SkillMode) => void;
   /** 批量设置 skill 状态（勾选批量操作 / 撤销）；不传则批量操作不可用 */
   onSkillModes?: (modes: Record<string, SkillMode>) => void;
+  /** 开关内置 skill 的源码模式自我优化；不传则开关禁用 */
+  onSkillEvolve?: (name: string, on: boolean) => void;
   /** 移除用户级 / 项目级 skill（目录移到备份，不直接删除） */
   onSkillRemove?: (name: string) => void;
   /** 在文件管理器中打开 skill 的位置；远程连接不传，不显示该菜单项 */
@@ -121,7 +123,7 @@ function categoryColor(name: string): string {
 const isFree = (name: string) => name.toLowerCase().includes('free');
 
 export function ContextPanel({
-  usage: liveUsage, loading, onRefresh, onCompact, onSkillMode, onSkillModes, onSkillRemove, onSkillReveal, onMcpToggle, mcpBusy = null, tools: liveTools, onToolToggle, cache: liveCache, turns: liveTurns, toolStats = null, compactDisabled = false, onCompactWindow, onCollapse,
+  usage: liveUsage, loading, onRefresh, onCompact, onSkillMode, onSkillModes, onSkillEvolve, onSkillRemove, onSkillReveal, onMcpToggle, mcpBusy = null, tools: liveTools, onToolToggle, cache: liveCache, turns: liveTurns, toolStats = null, compactDisabled = false, onCompactWindow, onCollapse,
   compactions: liveCompactions, pricing = BUILTIN_PRICES, subCosts: liveSubCosts = null, cliCost: liveCliCost, model: liveModel, billing = 'api', onJumpTurn, onOpenSubagent, accounts, subagents,
 }: ContextPanelProps) {
   // 切换会话时新会话的上下文要晚到一点：这期间留着上一份（变淡），不闪成空态，也不从 0 重新滚一遍
@@ -176,17 +178,22 @@ export function ContextPanel({
   // 每个工具在本会话里的调用次数（会话流每次更新都会变，按 turns 记忆）
   const callCounts = useMemo(() => toolCallCounts(turns), [turns]);
   const skillCounts = useMemo(() => skillCallCounts(turns), [turns]);
+  // 按组与状态排序：乐观更新改了 mode 后立刻重排，不等服务端推送
+  const skills = useMemo(() => [...(usage?.skills ?? [])].sort(compareSkills), [usage?.skills]);
+  const skillListRef = useRef<HTMLUListElement>(null);
+  const skillOrderKey = useMemo(() => skills.map((s) => s.name).join('\0'), [skills]);
+  const captureSkillPositions = useSkillFlip(skillListRef, skillOrderKey, skillsOpen);
   // 去掉插件前缀后撞名的 skill 集合：撞名项改用完整名显示以消歧
   const dupSkillBases = useMemo(() => {
     const counts = new Map<string, number>();
-    for (const s of usage?.skills ?? []) {
+    for (const s of skills) {
       const b = skillLabel(s.name);
       counts.set(b, (counts.get(b) ?? 0) + 1);
     }
     const dup = new Set<string>();
     for (const [b, n] of counts) if (n > 1) dup.add(b);
     return dup;
-  }, [usage?.skills]);
+  }, [skills]);
 
   const refreshBtn = (
     <button
@@ -225,7 +232,6 @@ export function ContextPanel({
   }
 
   const denom = usageDenom(usage);
-  const skills = usage.skills ?? [];
   // Cosyee 自带的 MCP 服务器不在这里列：它的工具（delegate 等）归到「工具」一节，按工具开关
   const servers = (usage.mcpServers ?? []).filter((s) => s.name !== COSYEE_MCP_SERVER);
   // 本会话收到过 init 就用它；没收到（探测进程不发消息 / 页面重开错过了 init）用服务端记下的
@@ -330,6 +336,7 @@ export function ContextPanel({
           count={skills.length}
           extra={skillSummary(skills)}
           cols={{ total: !!toolStats?.skills, tokens: true }}
+          listRef={skillListRef}
           open={skillsOpen}
           onToggle={() => {
             if (skillsOpen) exitSelecting();
@@ -358,12 +365,16 @@ export function ContextPanel({
                   prev[s.name] = s.mode;
                 }
                 if (Object.keys(changes).length === 0) return;
+                captureSkillPositions();
                 setUndo(prev);
                 onSkillModes?.(changes);
                 setSelected(new Set());
               }}
               onUndo={() => {
-                if (undo) onSkillModes?.(undo);
+                if (undo) {
+                  captureSkillPositions();
+                  onSkillModes?.(undo);
+                }
                 setUndo(null);
               }}
             />
@@ -382,14 +393,17 @@ export function ContextPanel({
               onRemove={
                 onSkillRemove &&
                 ((name) => {
+                  captureSkillPositions();
                   setUndo(null);
                   onSkillRemove(name);
                 })
               }
               onReveal={onSkillReveal}
+              onEvolve={onSkillEvolve}
               onMode={
                 onSkillMode &&
                 ((name, mode) => {
+                  captureSkillPositions();
                   setUndo(null);
                   onSkillMode(name, mode);
                 })
@@ -761,7 +775,7 @@ function SkillToolbar({
 }
 
 function SkillRow({
-  skill, ambiguous, calls, total, selecting = false, checked = false, onToggleSelect, onMode, onRemove, onReveal,
+  skill, ambiguous, calls, total, selecting = false, checked = false, onToggleSelect, onMode, onEvolve, onRemove, onReveal,
 }: {
   skill: ContextSkill;
   /** 与列表中其他 skill 去掉前缀后同名：显示完整名消歧 */
@@ -774,6 +788,7 @@ function SkillRow({
   checked?: boolean;
   onToggleSelect?: (name: string) => void;
   onMode?: (name: string, mode: SkillMode) => void;
+  onEvolve?: (name: string, on: boolean) => void;
   onRemove?: (name: string) => void;
   onReveal?: (name: string) => void;
 }) {
@@ -836,7 +851,7 @@ function SkillRow({
   ];
 
   return (
-    <li ref={tip.ref} className={`cz-ctx__item cz-ctx__skill${skill.mode === 'on' ? '' : ' is-off'}${selecting && checked ? ' is-checked' : ''}`} {...tip.handlers}>
+    <li ref={tip.ref} data-skill={skill.name} className={`cz-ctx__item cz-ctx__skill${skill.mode === 'on' ? '' : ' is-off'}${selecting && checked ? ' is-checked' : ''}`} {...tip.handlers}>
       {selecting ? (
         <label className="cz-ctx__item-name cz-ctx__row-name cz-ctx__skill-name cz-ctx__skill-check">
           <input
@@ -865,23 +880,42 @@ function SkillRow({
         </span>
       )}
       <span className="cz-ctx__item-tokens">{skill.tokens === null ? '—' : formatTokens(skill.tokens)}</span>
-      <button
-        ref={btnRef}
-        type="button"
-        className={`cz-ctx__mode is-${skill.mode}${menuAt ? ' is-open' : ''}`}
-        aria-haspopup="menu"
-        aria-expanded={!!menuAt}
-        aria-label={skill.locked ? `${label}：Cosyee 内置，始终开启` : `${label}：当前「${cur.label}」，点击更改`}
-        title={skill.locked ? 'Cosyee 内置，始终开启，不能更改' : undefined}
-        disabled={!onMode || skill.locked}
-        onClick={() => {
-          tip.hide();
-          setMenuAt((v) => (v ? null : btnRef.current));
-        }}
-      >
-        <Icon name={cur.icon} size={15} />
-        <Icon name={skill.locked ? 'lock' : 'chevron-down'} size={11} />
-      </button>
+      <span className="cz-ctx__skill-acts">
+        {skill.evolve !== undefined && (
+          <button
+            type="button"
+            role="switch"
+            aria-checked={skill.evolve}
+            aria-label={`${label}：自我优化${skill.evolve ? '已开启' : '已关闭'}，点击切换`}
+            title={skill.evolve ? '自我优化：已开启（执行中或结束时复盘并改进源码）' : '自我优化：已关闭（点击开启）'}
+            className={`cz-ctx__evolve${skill.evolve ? ' is-on' : ''}`}
+            disabled={!onEvolve}
+            onClick={() => {
+              tip.hide();
+              onEvolve?.(skill.name, !skill.evolve);
+            }}
+          >
+            <Icon name="wand" size={13} />
+          </button>
+        )}
+        <button
+          ref={btnRef}
+          type="button"
+          className={`cz-ctx__mode is-${skill.mode}${menuAt ? ' is-open' : ''}`}
+          aria-haspopup="menu"
+          aria-expanded={!!menuAt}
+          aria-label={skill.locked ? `${label}：Cosyee 内置，始终开启` : `${label}：当前「${cur.label}」，点击更改`}
+          title={skill.locked ? 'Cosyee 内置，始终开启，不能更改' : undefined}
+          disabled={!onMode || skill.locked}
+          onClick={() => {
+            tip.hide();
+            setMenuAt((v) => (v ? null : btnRef.current));
+          }}
+        >
+          <Icon name={cur.icon} size={15} />
+          <Icon name={skill.locked ? 'lock' : 'chevron-down'} size={11} />
+        </button>
+      </span>
       {menuAt && <Menu anchor={menuAt} items={items} onClose={() => setMenuAt(null)} placement="bottom" align="end" minWidth={230} />}
       {!menuAt && !confirming && tip.node}
       <Reveal open={!selecting && open} id={detailId}>
@@ -1049,8 +1083,132 @@ function McpToolItem({
   );
 }
 
+const FLIP_MS = 280;
+
+function readTranslateY(el: HTMLElement): number {
+  const t = getComputedStyle(el).transform;
+  if (!t || t === 'none') return 0;
+  const m3 = t.match(/^matrix3d\((.+)\)$/);
+  if (m3) return Number(m3[1].split(',')[13]) || 0;
+  const m2 = t.match(/^matrix\((.+)\)$/);
+  if (m2) return Number(m2[1].split(',')[5]) || 0;
+  return 0;
+}
+
+/**
+ * Skills 列表重排 FLIP 过渡：只动 transform，快速连续切换从当前视觉位置接续，不随系统减少动态效果关闭。
+ * 返回 capture 供修改状态前主动采样（覆盖行内详情展开/收起后的最新位置）。
+ */
+function useSkillFlip(listRef: RefObject<HTMLUListElement>, orderKey: string, open: boolean): () => void {
+  const prevTops = useRef<Map<string, number>>(new Map());
+  const capturedTops = useRef<Map<string, number> | null>(null);
+  const prevOrder = useRef<string | null>(null);
+  const timer = useRef<number | undefined>(undefined);
+
+  const capture = useCallback(() => {
+    const list = listRef.current;
+    if (!list || !open) return;
+    const listTop = list.getBoundingClientRect().top;
+    const map = new Map<string, number>();
+    for (const li of list.querySelectorAll<HTMLLIElement>('[data-skill]')) {
+      const name = li.dataset.skill;
+      if (name) map.set(name, li.getBoundingClientRect().top - listTop);
+    }
+    capturedTops.current = map;
+  }, [listRef, open]);
+
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+
+  useLayoutEffect(() => {
+    if (!open) {
+      prevTops.current.clear();
+      capturedTops.current = null;
+      prevOrder.current = null;
+      window.clearTimeout(timer.current);
+      return;
+    }
+    const list = listRef.current;
+    if (!list) return;
+    const rows = [...list.querySelectorAll<HTMLLIElement>('[data-skill]')];
+    if (prevOrder.current === null) {
+      const listTop = list.getBoundingClientRect().top;
+      const tops = new Map<string, number>();
+      for (const li of rows) {
+        const name = li.dataset.skill;
+        if (name) tops.set(name, li.getBoundingClientRect().top - listTop);
+      }
+      prevTops.current = tops;
+      prevOrder.current = orderKey;
+      return;
+    }
+    if (prevOrder.current === orderKey) return;
+    prevOrder.current = orderKey;
+
+    const captured = capturedTops.current;
+    capturedTops.current = null;
+
+    // 1. 先读取每行当前视觉位置（若正在过渡则叠加实时 translateY，保证打断无缝接续）
+    const oldVisual = new Map<string, number>();
+    for (const li of rows) {
+      const name = li.dataset.skill;
+      if (!name) continue;
+      if (captured?.has(name)) oldVisual.set(name, captured.get(name)!);
+      else if (prevTops.current.has(name)) oldVisual.set(name, prevTops.current.get(name)! + readTranslateY(li));
+    }
+
+    // 2. 清掉旧过渡，量新布局位置
+    for (const li of rows) {
+      li.classList.remove('is-flipping', 'is-flipping-lead');
+      li.style.transition = 'none';
+      li.style.transform = '';
+    }
+    const nextListTop = list.getBoundingClientRect().top;
+    const nextTops = new Map<string, number>();
+    const moved: { li: HTMLLIElement; dy: number }[] = [];
+    for (const li of rows) {
+      const name = li.dataset.skill;
+      if (!name) continue;
+      const top = li.getBoundingClientRect().top - nextListTop;
+      nextTops.set(name, top);
+      const oldTop = oldVisual.get(name);
+      if (oldTop !== undefined) {
+        const dy = oldTop - top;
+        if (Math.abs(dy) >= 0.5) moved.push({ li, dy });
+      }
+    }
+    prevTops.current = nextTops;
+
+    if (moved.length === 0) {
+      for (const li of rows) li.style.transition = '';
+      return;
+    }
+
+    // 3. Invert：把移动的行放回原视觉位置，合并一次 reflow 后再释放过渡
+    const maxAbs = Math.max(...moved.map((m) => Math.abs(m.dy)));
+    const movedSet = new Set(moved.map((m) => m.li));
+    for (const { li, dy } of moved) li.style.transform = `translate3d(0, ${dy}px, 0)`;
+    for (const li of rows) if (!movedSet.has(li)) li.style.transition = '';
+    void list.offsetHeight;
+
+    // 4. Play：跨多行跃迁的主角行抬高 z-index，从上方滑过让位的行
+    for (const { li, dy } of moved) {
+      li.classList.add('is-flipping');
+      if (maxAbs > 36 && Math.abs(dy) === maxAbs) li.classList.add('is-flipping-lead');
+      li.style.transition = '';
+      li.style.transform = '';
+    }
+
+    window.clearTimeout(timer.current);
+    timer.current = window.setTimeout(() => {
+      for (const { li } of moved) li.classList.remove('is-flipping', 'is-flipping-lead');
+    }, FLIP_MS + 40);
+  }, [listRef, orderKey, open]);
+
+  return capture;
+}
+
 function Collapsible({
-  title, count, extra, open, onToggle, toolbar, cols, children,
+  title, count, extra, open, onToggle, toolbar, cols, listRef, children,
 }: {
   title: string;
   count: number;
@@ -1061,12 +1219,14 @@ function Collapsible({
   toolbar?: ReactNode;
   /** 各列的表头（调用次数等）；传了就按列对齐 */
   cols?: { total: boolean; tokens: boolean };
+  /** 列表容器 ref（用于 FLIP 行重排动画） */
+  listRef?: RefObject<HTMLUListElement>;
   children: ReactNode;
 }) {
   return (
     <Fold title={title} count={count} extra={extra} open={open} onToggle={onToggle}>
       {toolbar}
-      <ul className={`cz-ctx__list cz-ctx__list--plain${cols ? ' cz-ctx__list--cols' : ''}`}>
+      <ul ref={listRef} className={`cz-ctx__list cz-ctx__list--plain${cols ? ' cz-ctx__list--cols' : ''}`}>
         {cols && (
           <li className="cz-ctx__cols" aria-hidden="true">
             <span className="cz-ctx__tool-calls" title="本会话的调用次数">本会话</span>

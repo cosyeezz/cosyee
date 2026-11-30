@@ -1106,6 +1106,24 @@ export function MainApp() {
     });
   }, [sel, patch, flash, refreshContext]);
 
+  // 内置 skill 自我优化开关（仅源码模式）：乐观更新，失败时提示并重新采集纠正
+  const setSkillEvolve = useCallback((name: string, on: boolean) => {
+    const id = sel?.id;
+    if (id) {
+      patch((v) => {
+        if (v.id !== id || !v.context) return;
+        v.context = {
+          ...v.context,
+          skills: v.context.skills.map((s) => (s.name === name ? { ...s, evolve: on } : s)),
+        };
+      });
+    }
+    api.setSkillEvolve(name, on).catch((e) => {
+      flash(`设置自我优化失败：${errText(e)}`);
+      refreshContext();
+    });
+  }, [sel, patch, flash, refreshContext]);
+
   // 移除 skill：先让列表里的它消失；失败则提示并重新采集
   const removeSkill = useCallback((name: string) => {
     const id = sel?.id;
@@ -1676,6 +1694,7 @@ export function MainApp() {
             onCollapse={narrow ? closeDrawer : () => setCtxCollapsed(true)}
             onSkillMode={setSkillMode}
             onSkillModes={setSkillModes}
+            onSkillEvolve={setSkillEvolve}
             onSkillRemove={removeSkill}
             onSkillReveal={remote ? undefined : revealSkill}
             tools={sel && view?.id === sel.id ? view.conv.meta.tools : undefined}

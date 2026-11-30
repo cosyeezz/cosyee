@@ -144,6 +144,7 @@ describe('cosyee:browser 插件', () => {
     expect(fs.existsSync(path.join(dir, 'args.log'))).toBe(false);
     expect(run('--profile', 'deadbeef', 'get', 'url').status).toBe(0);
   });
+
 });
 
 describe('官方 skill 文档下载', () => {

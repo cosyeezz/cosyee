@@ -7,6 +7,7 @@ import path from 'node:path';
 import { PLUGIN_NAME, shq } from '../browser/skill.js';
 import { ghLoginHint, usableGhPath } from '../gh/hints.js';
 import type { ResolveGhOptions } from '../gh/locate.js';
+import { fillTemplate, readSkillAsset, renderSkillDir, writeIfChanged } from '../skillAssets.js';
 
 export const TWOFA_SKILL_NAME = '2fa';
 export const TWOFA_FULL_SKILL = `${PLUGIN_NAME}:${TWOFA_SKILL_NAME}`;
@@ -21,30 +22,13 @@ export interface TwoFaPluginOptions {
   isElectron?: boolean;
   /** 查找 gh 的参数（测试可替换） */
   gh?: ResolveGhOptions;
+  /** 仅源码模式：追加到 SKILL.md 末尾的自我优化复盘段落 */
+  evolveFooter?: string;
 }
 
 /** 写进脚本 / 文档里的路径：Windows 上换成正斜杠（Git Bash 认） */
 const posixPath = (p: string, platform: NodeJS.Platform): string =>
   platform === 'win32' ? p.replace(/\\/g, '/') : p;
-
-/** 内容不同才写（原子写入 + 权限设置） */
-function writeIfChanged(file: string, content: string, mode: number): void {
-  try {
-    if (fs.readFileSync(file, 'utf8') === content) {
-      if (process.platform !== 'win32' && (fs.statSync(file).mode & 0o777) !== mode) {
-        fs.chmodSync(file, mode);
-      }
-      return;
-    }
-  } catch {
-    /* 不存在：写入 */
-  }
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, content, { mode });
-  if (process.platform !== 'win32') fs.chmodSync(tmp, mode);
-  fs.renameSync(tmp, file);
-}
 
 /** POSIX sh 包装脚本：Windows 上 Claude 的 Bash 工具是 Git Bash */
 export function twoFaWrapperScript(opts: { nodeBin: string; cliScript: string; isElectron: boolean }): string {
@@ -257,77 +241,25 @@ function ghSetupSteps(gh: string | null, platform: NodeJS.Platform): string {
    - 如果未登录，把这句话转告用户：${ghLoginHint(gh, { platform })}。让用户自己完成，不要替用户跑交互式登录。`;
 }
 
+function twoFaSkillVars(
+  wrapper: string,
+  gh: string | null,
+  platform: NodeJS.Platform,
+): Record<string, string> {
+  return {
+    SKILL_NAME: TWOFA_SKILL_NAME,
+    W: shq(wrapper),
+    GH_SETUP_STEPS: ghSetupSteps(gh, platform),
+  };
+}
+
 /** SKILL.md：内置 2FA 技能说明（中文）。gh 是解析出的 gh 程序路径，没装时传 null */
 export function twoFaSkillMarkdown(
   wrapper: string,
   gh: string | null,
   platform: NodeJS.Platform = process.platform,
 ): string {
-  const W = shq(wrapper);
-  return `---
-name: ${TWOFA_SKILL_NAME}
-description: 内置 2FA（两步验证 / 动态验证码 / TOTP / OTP）助手。用于首次配置 GitHub 私有仓库加密同步、换机恢复、查询 2FA 条目、获取当前 6/8 位动态验证码，以及配合内置浏览器在登录页面自动填写两步验证码。
----
-
-# 内置 2FA 验证器
-
-本应用内置了本地 SQLite + GitHub 私有仓库自动加密同步的 2FA（TOTP）验证器。所有操作通过下面的命令执行（绝对路径，原样使用）：
-
-\`\`\`bash
-${W} <命令> [参数] [--json]
-\`\`\`
-
-## 一、首次配置流程
-
-当用户第一次使用、或请求配置 2FA 同步时，按顺序执行：
-
-${ghSetupSteps(gh, platform)}
-   - 如果用户还没有 GitHub 账号，引导前往 https://github.com/signup 注册，并提醒：**务必开启 GitHub 自己的两步验证，并把 GitHub 恢复码（Recovery Codes）离线保存在安全的地方，不要只存进这个 2FA 保管库里**（否则进不去 GitHub 就拿不到同步数据）。
-3. **初始化私有仓库与密钥**：确认 \`gh\` 已登录后，运行：
-   \`\`\`bash
-   ${W} setup
-   \`\`\`
-   它会自动检查/创建两个**私有**仓库（\`cosyee-2fa-vault\` 存放 AES-256-GCM 密文与应急解密脚本 \`decrypt.mjs\`，\`cosyee-2fa-key\` 存放随机生成的 256 位密钥 \`key.txt\`），并完成首次同步。
-4. **引导用户导入或添加条目**：
-   - 告诉用户点击应用窗口右上角「内置浏览器」旁边的 **2FA 盾牌钥匙图标**打开面板；
-   - **从 Chrome 插件导入**：在 Chrome 的 Authenticator 扩展里点右上角齿轮 →「备份」→「导出」（注意**不要勾选加密密码**），再在 2FA 面板的设置里导入该文件；
-   - **手动添加**：点右上角「＋」输入网站名、账号和密钥；
-   - 之后的任何修改都会自动防抖加密同步到 GitHub，无需手动维护密码。
-
-## 二、取码与列表
-
-\`\`\`bash
-${W} code github              # 按网站名 / 账号 / 备注 / 标签 / 分组路径模糊匹配
-${W} code --id <条目id>       # 多条匹配时按 id 精确取码
-${W} list                     # 列出全部条目名称、路径与标签（不含密钥）
-\`\`\`
-
-如果匹配到多条记录，命令不会直接返回验证码，而是列出候选项与 \`id\`；向用户确认是哪一个后再用 \`--id\` 取码。
-
-## 三、配合内置浏览器自动填码
-
-在内置浏览器里登录遇到 2FA 输入框时：
-
-1. 先用 \`${W} code <关键词> --json\` 获取 \`code\` 和 \`remaining\`（剩余有效秒数）。
-2. **如果 \`remaining < 5\`**，先等待 \`remaining + 1\` 秒再重新取下一个周期的验证码，避免刚填完就过期。
-3. 按内置浏览器技能 \`cosyee:browser\` 的用法：先 \`snapshot -i\` 找到验证码输入框的引用，再用它的 \`fill <ref> <code>\` 填入并提交（有的网站是 6 个单独的格子，逐格填或对第一格 \`type\`）。
-4. 提交后再 \`snapshot\` 确认是否登录成功；提示验证码错误时重新取码再试一次，不要反复重试。
-
-## 四、状态、同步与换机恢复
-
-\`\`\`bash
-${W} status                   # 查看同步配置、上次同步时间与错误信息
-${W} sync                     # 立即执行一次双向合并同步
-\`\`\`
-
-**换机恢复**：在新电脑的客户端组件面板里安装 GitHub CLI 并点「登录 GitHub」后，直接运行 \`${W} setup\`。它会自动检测到已有的 \`cosyee-2fa-key\` 和 \`cosyee-2fa-vault\` 私有仓库，下载密钥并拉取全部 2FA 数据。
-
-## 五、安全规则
-
-- **绝不输出**任何 TOTP 明文 \`secret\`、\`otpauth://\` 链接或加密密钥内容（命令行工具本身也不会返回这些敏感字段）。
-- **绝不向用户索要**网站登录密码或 GitHub 密码。
-- **可以向用户展示**当前动态验证码（6 位或 8 位数字）以及剩余有效秒数。
-`;
+  return fillTemplate(readSkillAsset('twofa'), twoFaSkillVars(wrapper, gh, platform));
 }
 
 /** 生成（或刷新）2FA 插件文件到共享插件目录 */
@@ -356,10 +288,11 @@ export function ensureTwoFaPlugin(o: TwoFaPluginOptions): string {
     );
   }
 
-  writeIfChanged(
-    path.join(o.pluginDir, 'skills', TWOFA_SKILL_NAME, 'SKILL.md'),
-    twoFaSkillMarkdown(posixPath(wrapper, platform), usableGhPath(o.gh), platform),
-    0o644,
-  );
+  renderSkillDir({
+    dir: 'twofa',
+    target: path.join(o.pluginDir, 'skills', TWOFA_SKILL_NAME),
+    vars: twoFaSkillVars(posixPath(wrapper, platform), usableGhPath(o.gh), platform),
+    footer: o.evolveFooter,
+  });
   return o.pluginDir;
 }

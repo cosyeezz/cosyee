@@ -42,6 +42,13 @@ await build({
 });
 fs.copyFileSync(path.join(serverRoot, 'src/picker/win.ps1'), path.join(out, 'win.ps1'));
 fs.copyFileSync(path.join(repo, 'scripts/cosyee-2fa-decrypt.mjs'), path.join(out, 'cosyee-2fa-decrypt.mjs'));
+for (const entry of fs.readdirSync(path.join(serverRoot, 'src'), { withFileTypes: true })) {
+  if (!entry.isDirectory()) continue;
+  const assets = path.join(serverRoot, 'src', entry.name, 'assets');
+  if (fs.existsSync(assets) && fs.statSync(assets).isDirectory()) {
+    fs.cpSync(assets, path.join(out, 'skill-assets', entry.name), { recursive: true });
+  }
+}
 fs.cpSync(webDist, path.join(out, 'web'), { recursive: true });
 
 // .cmd 用 CRLF；chcp 65001 让中文提示不乱码

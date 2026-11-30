@@ -95,4 +95,5 @@ describe('video 插件与 CLI 生成', () => {
     const cli = stripAllowed(videoCliSource());
     expect(cli).not.toMatch(forbidden);
   });
+
 });

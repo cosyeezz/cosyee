@@ -84,9 +84,9 @@ describe('toContextUsage', () => {
     );
     expect(r.skills).toEqual([
       { name: 'impeccable', mode: 'on', tokens: 60, source: 'userSettings' },
-      { name: 'init', mode: 'off', tokens: null, source: null },
       { name: 'anthropic-skills:pdf', mode: 'on', tokens: 50, source: 'syncedSkills' },
       { name: 'schedule', mode: 'user-invocable-only', tokens: null, source: null },
+      { name: 'init', mode: 'off', tokens: null, source: null },
       { name: 'anthropic-skills:xlsx', mode: 'off', tokens: null, source: 'plugin' },
     ]);
     // 刚从「关」切回「开」：init 里还没有，但 frontmatter 已有（不带前缀），合并成一条
@@ -106,13 +106,50 @@ describe('toContextUsage', () => {
     expect(r.skills).toEqual([{ name: 'cosyee:browser', mode: 'on', tokens: 120, source: 'plugin', locked: true }]);
   });
 
-  it('skills：Cosyee 内置（cosyee: 前缀）置顶，其余按名字排序', () => {
+  it('skills：内置组置顶且按开→手动→关排序，2fa 手动排在 browser/ship 之后', () => {
     const r = toContextUsage({}, 1, {
       initSkills: ['alpha', 'cosyee:ship', 'anthropic-skills:pdf', 'cosyee:2fa', 'zeta', 'cosyee:browser'],
       cosyeeOverrides: { 'cosyee:2fa': 'user-invocable-only' },
     });
-    expect(r.skills.map((s) => s.name)).toEqual(['cosyee:2fa', 'cosyee:browser', 'cosyee:ship', 'alpha', 'anthropic-skills:pdf', 'zeta']);
+    expect(r.skills.map((s) => s.name)).toEqual(['cosyee:browser', 'cosyee:ship', 'cosyee:2fa', 'alpha', 'anthropic-skills:pdf', 'zeta']);
     expect(r.skills.filter((s) => s.locked).map((s) => s.name)).toEqual(['cosyee:browser', 'cosyee:ship']);
+  });
+
+  it('skills：内置 off 仍排在非内置 on 之前，非内置组内按开→手动→关排序', () => {
+    const r = toContextUsage({}, 1, {
+      initSkills: ['zeta', 'alpha', 'cosyee:browser', 'beta'],
+      cosyeeOverrides: {
+        'cosyee:2fa': 'off',
+        'cosyee:skill-evolve': 'user-invocable-only',
+        beta: 'off',
+        zeta: 'user-invocable-only',
+      },
+    });
+    expect(r.skills.map((s) => `${s.name}:${s.mode}`)).toEqual([
+      'cosyee:browser:on',
+      'cosyee:skill-evolve:user-invocable-only',
+      'cosyee:2fa:off',
+      'alpha:on',
+      'zeta:user-invocable-only',
+      'beta:off',
+    ]);
+  });
+
+  it('skills：仅源码模式（evolveSkills 非空）给 cosyee: skill 带 evolve，非内置与服务模式不带', () => {
+    const src = toContextUsage({}, 1, {
+      initSkills: ['cosyee:browser', 'cosyee:2fa', 'alpha'],
+      evolveSkills: ['cosyee:browser'],
+    });
+    const byName = Object.fromEntries(src.skills.map((s) => [s.name, s]));
+    expect(byName['cosyee:browser']?.evolve).toBe(true);
+    expect(byName['cosyee:2fa']?.evolve).toBe(false);
+    expect('evolve' in byName['alpha']!).toBe(false);
+
+    const svc = toContextUsage({}, 1, {
+      initSkills: ['cosyee:browser', 'cosyee:2fa', 'alpha'],
+      evolveSkills: null,
+    });
+    for (const s of svc.skills) expect('evolve' in s).toBe(false);
   });
 
   it('skills：磁盘上的 skill 一并列出（含已关闭 / 还没加载的），标出能否移除；刚移除的藏起来', () => {

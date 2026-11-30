@@ -34,9 +34,16 @@ if (!mainOnly) {
     define: { __COSYEE_VERSION__: JSON.stringify(serverPkg.version ?? '0.0.0') },
     logLevel: 'info',
   });
-  // picker/win.ts 会在 bundle 同目录找 win.ps1；twofa 会在同目录找 cosyee-2fa-decrypt.mjs
+  // picker/win.ts 会在 bundle 同目录找 win.ps1；twofa 会在同目录找 cosyee-2fa-decrypt.mjs；skillAssets 会找 skill-assets/<dir>/
   fs.copyFileSync(path.join(repo, 'server/src/picker/win.ps1'), path.join(dist, 'server/win.ps1'));
   fs.copyFileSync(path.join(repo, 'scripts/cosyee-2fa-decrypt.mjs'), path.join(dist, 'server/cosyee-2fa-decrypt.mjs'));
+  for (const entry of fs.readdirSync(path.join(repo, 'server/src'), { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const assets = path.join(repo, 'server/src', entry.name, 'assets');
+    if (fs.existsSync(assets) && fs.statSync(assets).isDirectory()) {
+      fs.cpSync(assets, path.join(dist, 'server/skill-assets', entry.name), { recursive: true });
+    }
+  }
 }
 
 for (const [entry, out] of [['src/main.ts', 'main.cjs'], ['src/preload.ts', 'preload.cjs'], ['src/settings-preload.ts', 'settings-preload.cjs']]) {

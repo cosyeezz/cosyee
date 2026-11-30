@@ -500,6 +500,8 @@ export default function ShellDev() {
     enabled ? (off ?? []).filter((n) => n !== name) : [...(off ?? []), name];
   const setSkillModes = (modes: Record<string, SkillMode>) =>
     setUsage((u) => (u ? { ...u, skills: u.skills?.map((s) => (s.name in modes ? { ...s, mode: modes[s.name]! } : s)) } : u));
+  const setSkillEvolve = (name: string, on: boolean) =>
+    setUsage((u) => (u ? { ...u, skills: u.skills?.map((s) => (s.name === name ? { ...s, evolve: on } : s)) } : u));
 
   const compact = () => {
     setUsage((u) =>
@@ -629,6 +631,7 @@ export default function ShellDev() {
           onCollapse={() => (narrow ? setDrawer(null) : setCtxCollapsed(true))}
           onSkillMode={(name, mode) => setSkillModes({ [name]: mode })}
           onSkillModes={setSkillModes}
+          onSkillEvolve={setSkillEvolve}
           onSkillRemove={(name) => setUsage((u) => (u ? { ...u, skills: u.skills?.filter((s) => s.name !== name) } : u))}
           onSkillReveal={(name) => console.info('[dev] reveal skill', name)}
           onMcpToggle={(server, enabled) =>

@@ -254,6 +254,15 @@
 .cz-ctx__mcp > .cz-ctx__item { min-height: var(--cz-ctx-row); }
 /* 移除确认条要换到下一行，占满整行 */
 .cz-ctx__skill { flex-wrap: wrap; }
+/* Skills 行重排 FLIP 过渡：只动 transform，不随 prefers-reduced-motion 关闭 */
+.cz-ctx__skill.is-flipping {
+  transition: transform 280ms var(--ease-out), background var(--dur-fast) var(--ease);
+  will-change: transform;
+}
+.cz-ctx__skill.is-flipping-lead {
+  position: relative;
+  z-index: 2;
+}
 .cz-ctx__skill-name { line-height: 20px; }
 /* 表头 */
 .cz-ctx__cols { display: flex; justify-content: flex-end; gap: var(--sp-2); color: var(--text-3); }
@@ -274,9 +283,72 @@
   .cz-ctx__list--cols .cz-ctx__tool-total { grid-column: 3; }
   .cz-ctx__list--cols .cz-ctx__item-tokens { grid-column: 4; }
   .cz-ctx__list--cols :is(.cz-ctx__tool-calls, .cz-ctx__tool-total, .cz-ctx__item-tokens) { min-width: 0; margin-left: 10px; grid-row: 1; }
-  .cz-ctx__list--cols :is(.cz-ctx__mode, .cz-ctx__switch) { grid-column: 5; grid-row: 1; margin-left: 10px; justify-self: end; }
+  .cz-ctx__list--cols :is(.cz-ctx__mode, .cz-ctx__switch, .cz-ctx__skill-acts) { grid-column: 5; grid-row: 1; margin-left: 10px; justify-self: end; }
   .cz-ctx__list--cols .cz-ctx__confirm { grid-column: 1 / -1; }
 }
+.cz-ctx__skill-acts {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+/* 源码模式内置 skill 自我优化开关：叠加层交叉淡化 + 图标弹性回弹，不随 prefers-reduced-motion 关闭 */
+.cz-ctx__evolve {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--cz-ctx-ctl);
+  height: var(--cz-ctx-ctl);
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--bg);
+  color: var(--text-3);
+  cursor: pointer;
+  overflow: hidden;
+  transition: border-color 180ms var(--ease-out), color 180ms var(--ease-out), transform 140ms var(--ease-out);
+}
+.cz-ctx__evolve::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 36%, transparent);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 200ms var(--ease-out);
+}
+.cz-ctx__evolve svg {
+  position: relative;
+  z-index: 1;
+  opacity: .72;
+  transform: scale(.92) rotate(0deg);
+  transition: transform 260ms cubic-bezier(.34, 1.56, .64, 1), opacity 180ms var(--ease-out), color 180ms var(--ease-out);
+}
+.cz-ctx__evolve.is-on {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+  color: var(--accent);
+}
+.cz-ctx__evolve.is-on::before { opacity: 1; }
+.cz-ctx__evolve.is-on svg {
+  opacity: 1;
+  transform: scale(1) rotate(-10deg);
+}
+.cz-ctx__evolve:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  color: var(--text-2);
+}
+.cz-ctx__evolve.is-on:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--accent) 56%, var(--border));
+  color: var(--accent);
+}
+.cz-ctx__evolve:active:not(:disabled) { transform: scale(.93); }
+.cz-ctx__evolve:disabled { cursor: default; opacity: .55; }
+.cz-ctx__evolve:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .cz-ctx__mode {
   flex: none;
   display: inline-flex;
@@ -1548,7 +1620,7 @@
 }
 /* 极窄面板（240px）：收紧工具列间距与「已加载」标签，给工具名留出可读宽度 */
 @container cz-ctx (max-width: 259.9px) {
-  .cz-ctx__list--cols :is(.cz-ctx__tool-calls, .cz-ctx__item-tokens, .cz-ctx__switch) { margin-left: 6px; }
+  .cz-ctx__list--cols :is(.cz-ctx__tool-calls, .cz-ctx__item-tokens, .cz-ctx__switch, .cz-ctx__skill-acts) { margin-left: 6px; }
   .cz-ctx__list--cols .cz-ctx__item-tokens { font-size: var(--fs-xs); }
   .cz-ctx__tool-tag { padding: 1px 4px 2px; font-size: 9.5px; }
   .cz-ctx__row-name > .cz-ctx__tool-tag { margin-left: 3px; }

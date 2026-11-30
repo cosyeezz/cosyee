@@ -383,6 +383,8 @@ export const api = {
     req<ContextUsage | null>('POST', `/api/context/${id}/refresh`, { ...(cwd ? { cwd } : {}), ...(draft ? { draft: true } : {}) }),
   /** 设置 skill 状态（全局，立即下发给运行中的会话） */
   setSkillMode: (name: string, mode: SkillMode) => req<{ ok: true }>('POST', '/api/skills', { name, mode }),
+  /** 开关内置 skill 的源码模式自我优化（仅源码模式） */
+  setSkillEvolve: (name: string, on: boolean) => req<{ ok: true; evolveSkills: string[] }>('POST', '/api/skills/evolve', { name, on }),
   removeSkill: (name: string, session: string | null, cwd: string | null) =>
     req<{ ok: true; backup: string }>('POST', '/api/skills/remove', { name, session, cwd }),
   /** 在服务端文件管理器中选中该 skill 的 SKILL.md（仅服务端本机） */

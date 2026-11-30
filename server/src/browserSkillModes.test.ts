@@ -42,3 +42,59 @@ describe('官方 agent-browser skill 默认关闭', () => {
     expect(setMany).toHaveBeenCalledWith({ pdf: 'off' });
   });
 });
+
+describe('内置 skill 自我优化参与名单（evolveSkills / setEvolveSkill）', () => {
+  it('非源码模式返回 null，setEvolveSkill 抛 409', () => {
+    const m = new Manager({ sourceMode: false } as never);
+    expect(m.evolveSkills()).toBeNull();
+    expect(() => m.setEvolveSkill('cosyee:video', false)).toThrow(/源码模式/);
+  });
+
+  it('源码模式保存名单、重渲染插件目录、更新 contextCache 并推送给订阅者', () => {
+    let saved: string[] = ['cosyee:browser', 'cosyee:video'];
+    const pluginDir = vi.fn(() => '/tmp/plugin');
+    const m = new Manager({
+      sourceMode: true,
+      pluginDir,
+      skills: {
+        get: () => ({}),
+        set: () => {},
+        setMany: () => {},
+        remove: () => {},
+        getEvolve: () => saved,
+        setEvolve: (names: string[]) => { saved = names; },
+      },
+    } as never) as any;
+
+    const sent: unknown[] = [];
+    const client = { send: (msg: unknown) => sent.push(msg) };
+    m.subs.set('s1', new Set([client]));
+    m.contextCache.set('s1', {
+      usedTokens: 0,
+      totalTokens: 100,
+      percent: 0,
+      untilAutocompact: null,
+      categories: [],
+      mcpTools: [],
+      agents: [],
+      skills: [
+        { name: 'cosyee:video', mode: 'on', tokens: 10, source: 'plugin', evolve: true },
+        { name: 'alpha', mode: 'on', tokens: 5, source: 'userSettings' },
+      ],
+      mcpServers: [],
+      at: 1,
+    });
+
+    expect(m.evolveSkills()).toEqual(['cosyee:browser', 'cosyee:video']);
+    expect(() => m.setEvolveSkill('alpha', true)).toThrow(/内置/);
+
+    const next = m.setEvolveSkill('cosyee:video', false);
+    expect(next).toEqual(['cosyee:browser']);
+    expect(saved).toEqual(['cosyee:browser']);
+    expect(pluginDir).toHaveBeenCalledTimes(1);
+    expect(m.contextCache.get('s1').skills[0].evolve).toBe(false);
+    expect(sent).toHaveLength(1);
+    expect((sent[0] as any).t).toBe('context');
+    expect((sent[0] as any).usage.skills[0].evolve).toBe(false);
+  });
+});

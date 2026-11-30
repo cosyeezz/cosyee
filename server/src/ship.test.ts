@@ -3,8 +3,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { isBuiltinSkill } from '@cosyee/shared';
-import { SHIP_PY } from './ship/script.js';
+import { readSkillAsset } from './skillAssets.js';
 import { SHIP_FULL_SKILL, ensureShipPlugin, shipSkillMarkdown } from './ship/skill.js';
+
+const SHIP_PY = readSkillAsset('ship', 'scripts/ship.py');
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -43,4 +45,5 @@ describe('内置 ship skill', () => {
   it('路径里的单引号被转义', () => {
     expect(shipSkillMarkdown("/a/it's/ship.py")).toContain(`python '/a/it'\\''s/ship.py' status`);
   });
+
 });

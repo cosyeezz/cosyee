@@ -1290,6 +1290,8 @@ export interface ContextSkill {
    * 模型看到的那一行是「- 名字: 描述」。都取不到时不带
    */
   description?: string;
+  /** 仅源码模式下的内置 cosyee: skill 带，表示是否参与自我优化 */
+  evolve?: boolean;
 }
 
 /** 磁盘上的 SKILL.md（GET /api/skills/content） */

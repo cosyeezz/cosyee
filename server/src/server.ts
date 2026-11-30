@@ -84,6 +84,7 @@ import { Speech } from './speech/index.js';
 import { TwoFaService } from './twofa/index.js';
 import { ensureTwoFaPlugin } from './twofa/skill.js';
 import { ensureShipPlugin } from './ship/skill.js';
+import { EVOLVE_SKILL_DIRS, ensureEvolvePlugin, evolveFooter, watchSkillAssets } from './evolve/skill.js';
 import { TerminalManager } from './terminal/index.js';
 
 /** state.json 里最多保留多少个会话的配置记录（超出丢最久没用的） */
@@ -392,16 +393,44 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   });
   // 内置浏览器（agent-browser）与 2FA 共用 <数据目录>/claude-plugin 本地插件目录
   const dataHome = () => (opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome());
+  const sourceRepo = opts.version === undefined ? path.resolve(SERVER_ROOT, '..') : null;
+  const getEvolveSkills = (): string[] => manager.evolveSkills() ?? [];
+  const evolveFooterFor = (pluginDir: string, fullSkill: string): string | undefined => {
+    if (!sourceRepo) return undefined;
+    if (!getEvolveSkills().includes(fullSkill)) return undefined;
+    const skillDir = EVOLVE_SKILL_DIRS[fullSkill];
+    return skillDir ? evolveFooter({ pluginDir, repoRoot: sourceRepo, skillDir }) : undefined;
+  };
   const browserInstall = new BrowserInstall({ rootDir: () => path.join(dataHome(), 'agent-browser') });
+  // 每个 skill 单独兜底：源码模式下模型改坏某个 assets（如留下未替换的占位符）时，只记日志、保留上次渲染的文件，
+  // 不能让整个插件目录生成失败，否则每次启动会话都会报错
+  const renderSafely = (skill: string, fn: () => void): void => {
+    try {
+      fn();
+    } catch (e) {
+      console.error(`生成内置 skill ${skill} 失败，沿用上次的文件`, e);
+    }
+  };
   const browserPlugin = () => {
     void browserInstall.ensureSkills();
     const pluginDir = path.join(dataHome(), 'claude-plugin');
-    ensureBrowserPlugin({ pluginDir, dataDir: path.join(dataHome(), 'browser'), install: browserInstall });
-    ensureTwoFaPlugin({ pluginDir });
-    ensureShipPlugin({ pluginDir });
-    ensureVideoPlugin({ pluginDir });
+    renderSafely('browser', () =>
+      ensureBrowserPlugin({
+        pluginDir,
+        dataDir: path.join(dataHome(), 'browser'),
+        install: browserInstall,
+        evolveFooter: evolveFooterFor(pluginDir, 'cosyee:browser'),
+      }),
+    );
+    renderSafely('2fa', () => ensureTwoFaPlugin({ pluginDir, evolveFooter: evolveFooterFor(pluginDir, 'cosyee:2fa') }));
+    renderSafely('ship', () => ensureShipPlugin({ pluginDir, evolveFooter: evolveFooterFor(pluginDir, 'cosyee:ship') }));
+    renderSafely('video', () => ensureVideoPlugin({ pluginDir, evolveFooter: evolveFooterFor(pluginDir, 'cosyee:video') }));
+    renderSafely('skill-evolve', () =>
+      ensureEvolvePlugin({ pluginDir, repoRoot: sourceRepo, skills: sourceRepo ? getEvolveSkills() : undefined }),
+    );
     return pluginDir;
   };
+  const stopSkillWatcher = sourceRepo ? watchSkillAssets(sourceRepo, () => { browserPlugin(); }) : null;
   let actualPort = wantPort;
   const agentToken = opts.agentToken ?? crypto.randomBytes(32).toString('hex');
   // 监听 0.0.0.0 或 tailscale 时 127.0.0.1 可达且通过 hostAllowed；监听指定非回环 IPv4 时用该 IP
@@ -411,6 +440,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     codexAccountKind: (id) => codexAccounts?.accountKind(id) ?? 'subscription',
     piAccountKind: (id) => piAccounts?.accountKind(id) ?? 'api',
     pluginDir: browserPlugin,
+    sourceMode: !!sourceRepo,
     extraEnv: () => ({
       COSYEE_API_URL: `http://${agentApiHost}:${actualPort}`,
       COSYEE_AGENT_TOKEN: agentToken,
@@ -528,6 +558,11 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       },
       setMany: (modes) => {
         Object.assign(store.state.skillOverrides, modes);
+        store.save();
+      },
+      getEvolve: () => store.state.evolveSkills,
+      setEvolve: (names) => {
+        store.state.evolveSkills = [...names];
         store.save();
       },
     },
@@ -821,7 +856,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       if (id === 'gh') {
         // 2FA skill 里写着 gh 的实际路径：装好后立即刷新（之后每次启动会话进程也会刷新）
         try {
-          ensureTwoFaPlugin({ pluginDir: path.join(dataHome(), 'claude-plugin') });
+          const pluginDir = path.join(dataHome(), 'claude-plugin');
+          ensureTwoFaPlugin({ pluginDir, evolveFooter: evolveFooterFor(pluginDir, 'cosyee:2fa') });
         } catch (e) {
           console.error('刷新 2FA 插件失败', e);
         }
@@ -1044,6 +1080,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const stop = (): Promise<void> => {
     stopping ??= (async () => {
       clearInterval(heartbeat);
+      stopSkillWatcher?.();
       twoFa.dispose();
       video.dispose();
       pins.dispose();
