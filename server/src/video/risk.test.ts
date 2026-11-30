@@ -12,6 +12,14 @@ describe('detectRisk', () => {
     expect(detectRisk({ status: 200, body: '{"code":0}' })).toBeNull();
   });
 
+  it('URL 只看域名和路径，查询参数里的 verify 不算风控', () => {
+    const detail = 'https://www.douyin.com/aweme/v1/web/aweme/detail/?aweme_id=7712756720251318257&verifyFp=verify_mabc123&fp=verify_mabc123';
+    expect(detectRisk({ platform: 'douyin', status: 200, url: detail, body: '{"status_code":0}' })).toBeNull();
+    expect(detectRisk({ url: 'https://www.xiaohongshu.com/explore/abc?xsec_source=captcha' })).toBeNull();
+    expect(detectRisk({ url: 'https://verify.zijieapi.com/captcha/get?x=1' })).toBeTruthy();
+    expect(detectRisk({ url: '/verify/sec_sdk?x=1' })).toBeTruthy();
+  });
+
   it('识别小红书、抖音、YouTube、B站的风控正文与 stderr', () => {
     expect(detectRisk({ platform: 'xiaohongshu', body: '{"code":300017,"msg":"安全限制"}' })).toBeTruthy();
     expect(detectRisk({ platform: 'xiaohongshu', body: '当前访问频繁，请稍后再试' })).toBeTruthy();

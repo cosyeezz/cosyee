@@ -19,6 +19,19 @@ const XHS_RISK_RE = /(?:"code"\s*:\s*-?(?:300017|300031)\b|\b(?:300017|300031)\b
 const DOUYIN_RISK_RE = /(?:验证码中间页|"status_code"\s*:\s*(?:2151|2154|2483|10000)\b|"status_msg"\s*:\s*"[^"]*(?:验证|频繁|异常|限制))/;
 const BILI_RISK_RE = /(?:"code"\s*:\s*(?:-352|-412|-799)\b|风控校验失败|请求过于频繁)/;
 
+/**
+ * URL 只看域名和路径：抖音正常接口的查询参数里就带 `verifyFp=verify_xxx`，
+ * 对整条 URL 匹配会把普通请求误判成验证码页
+ */
+function riskyUrl(url: string): boolean {
+  try {
+    const u = new URL(url);
+    return RISK_URL_RE.test(u.hostname + u.pathname);
+  } catch {
+    return RISK_URL_RE.test(url.split(/[?#]/)[0]!);
+  }
+}
+
 /** 判断 yt-dlp stderr 中的 403 是否发生在 CDN 分片/媒体数据下载阶段（不算平台风控） */
 function isCdnFragment403(stderr: string): boolean {
   if (!/403/.test(stderr)) return false;
@@ -29,7 +42,7 @@ function isCdnFragment403(stderr: string): boolean {
 export function detectRisk(input: RiskInput): string | null {
   const { status, body, url, stderr, platform } = input;
 
-  if (url && RISK_URL_RE.test(url)) {
+  if (url && riskyUrl(url)) {
     return '触发验证码或安全验证页面';
   }
 
