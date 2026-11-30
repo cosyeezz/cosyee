@@ -12,7 +12,7 @@ import type {
   TokenTotals,
   Turn,
 } from '@cosyee/shared';
-import { COST_SOURCES, type SubagentCostSource } from './cost';
+import { COST_SOURCES, inferRunSource, type SubagentCostSource } from './cost';
 
 export interface TokenUsageInput {
   /** 服务端快照（GET /api/sessions/:id/usage）；未取到或失败时为 null/undefined */
@@ -169,14 +169,6 @@ function accumulatePoint(acc: TokenTotals, p: CachePoint): void {
   if (typeof p.credits === 'number' && Number.isFinite(p.credits) && p.credits > 0) {
     acc.credits = (acc.credits ?? 0) + p.credits;
   }
-}
-
-/** 推算实时 SubagentRun 的来源（与 cost.ts 一致） */
-function inferRunSource(run: SubagentRun, subagents?: SubagentConfig | null): SubagentCostSource {
-  if (run.delegate !== true) return 'native';
-  if (run.route?.backend) return run.route.backend;
-  const route = (run.subagentType ? subagents?.delegate.agents?.[run.subagentType] : undefined) ?? subagents?.delegate.default;
-  return route?.backend ?? 'claude';
 }
 
 function addModelPoint(map: Map<string, TokenTotals>, p: CachePoint, fallbackModel?: string): void {

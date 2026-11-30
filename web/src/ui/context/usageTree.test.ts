@@ -242,7 +242,7 @@ describe('computeUsageTree', () => {
     expectAdditive(r.total);
   });
 
-  it('两边推断的来源不同时只出现在一个来源里：有实际路线信路线', () => {
+  it('有实际路线时按路线归来源，不看设置', () => {
     const p = pt({ id: 'l', input: 1000, output: 100, model: CODEX });
     const r = computeUsageTree({
       table: BUILTIN_PRICES,
@@ -255,7 +255,7 @@ describe('computeUsageTree', () => {
     expectAdditive(r.total);
   });
 
-  it('两边推断的来源不同且没有实际路线：按模型名认', () => {
+  it('没有实际路线也没有设置时按模型名归来源', () => {
     const p = pt({ id: 'l', input: 1000, output: 100, model: CODEX });
     const r = computeUsageTree({
       table: BUILTIN_PRICES,

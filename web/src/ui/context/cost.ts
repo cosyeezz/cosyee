@@ -3,7 +3,7 @@
 // 纯函数，面板与测试共用。金额单位：美元。
 import {
   ZERO_COST, addCost, costTotal, effectivePrices, findPrice, requestCost, uncachedCost,
-  type AccountEntry, type CachePoint, type CompactMark, type CostParts, type PriceTable,
+  type AccountEntry, type CachePoint, type CompactMark, type DelegateRunRoute, type CostParts, type PriceTable,
   type SubagentAccountOption, type SubagentConfig, type SubagentCost, type SubagentRun, type Turn, type UsageBilling,
 } from '@cosyee/shared';
 
@@ -161,12 +161,17 @@ const emptyBySourceParts = (): Record<CostSource, CostParts> => ({
 /** 按 credits 计量的点（Kiro CLI）：没有 token，不按价格表定价 */
 const creditsOf = (p: CachePoint): number => (typeof p.credits === 'number' && p.credits > 0 ? p.credits : 0);
 
-/** 推断一个 SubagentRun 的来源后端 */
-function inferRunSource(run: SubagentRun, cfg?: SubagentConfig | null): SubagentCostSource {
+/**
+ * 推断一个 SubagentRun 的来源后端（花费与 token 用量共用）。按离真实数据由近到远：
+ * 服务端上报的实际路线 → 带 credits 的点（只有 Kiro CLI 有）→ 当前设置里的路线 → 模型名 → claude。
+ * 设置排在 credits 之后：设置可能在运行后改过；排在模型名之前：pi / dsh 等后端也会跑 gemini / gpt 模型。
+ */
+export function inferRunSource(run: SubagentRun, cfg?: SubagentConfig | null): SubagentCostSource {
   if (run.delegate !== true) return 'native';
+  if (run.route?.backend) return run.route.backend;
+  if (run.cache?.some((p) => creditsOf(p) > 0)) return 'kirocli';
   const route = (run.subagentType ? cfg?.delegate.agents?.[run.subagentType] : undefined) ?? cfg?.delegate.default;
   if (route) return route.backend;
-  if (run.cache?.some((p) => creditsOf(p) > 0)) return 'kirocli';
   const m = (run.cache?.length ? run.cache[run.cache.length - 1]!.model : undefined) ?? run.model ?? '';
   if (/gemini/i.test(m)) return 'agy';
   if (/gpt|codex|^o[34]/i.test(m)) return 'codex';
@@ -184,19 +189,21 @@ function isSubSourceSubscription(
   src: SubagentCostSource,
   agentType: string | undefined,
   inp: Pick<CostInput, 'billing' | 'subagents' | 'accounts' | 'subagentAccounts'>,
+  /** 服务端上报的实际路线；有它就按它的账号判断，没有才查设置 */
+  actual?: DelegateRunRoute,
 ): boolean {
+  const configured = (agentType ? inp.subagents?.delegate.agents?.[agentType] : undefined) ?? inp.subagents?.delegate.default;
+  const used = actual?.backend === src ? actual : configured;
   if (src === 'agy' || src === 'codex' || src === 'codebuddy' || src === 'kirocli') return true;
   if (src === 'native') return inp.billing === 'subscription';
   if (src === 'pi') {
     // Pi：订阅登录按订阅计，API Key / 自定义接口按量计
-    const r = (agentType ? inp.subagents?.delegate.agents?.[agentType] : undefined) ?? inp.subagents?.delegate.default;
+    const r = used;
     const opt = r?.backend === 'pi' ? inp.subagentAccounts?.find((a) => a.backend === 'pi' && a.id === r.accountId) : undefined;
     return opt?.subscription === true;
   }
   // claude 委派：查对应路线或默认路线
-  const route =
-    (agentType ? inp.subagents?.delegate.agents?.[agentType] : undefined) ??
-    inp.subagents?.delegate.default;
+  const route = used;
   if (route && route.backend === 'claude') {
     const acc = inp.accounts?.find((a) => a.id === route.accountId);
     if (acc) return accountBilling(acc) === 'subscription';
@@ -287,7 +294,7 @@ export function sessionCost(inp: CostInput): SessionCost {
   const typeMap = new Map<string, SubagentTypeCost>();
   const subBillBySource: Partial<Record<SubagentCostSource, { sub: boolean; nonSub: boolean }>> = {};
 
-  const recordType = (item: SubagentRunCostItem) => {
+  const recordType = (item: SubagentRunCostItem, actual?: DelegateRunRoute) => {
     const k = `${item.source}:${item.agentType}`;
     let g = typeMap.get(k);
     if (!g) {
@@ -301,7 +308,7 @@ export function sessionCost(inp: CostInput): SessionCost {
     if (item.toolUseId && !g.toolUseIds.includes(item.toolUseId)) g.toolUseIds.push(item.toolUseId);
     g.runs.push(item);
 
-    const isSub = isSubSourceSubscription(item.source, item.agentType, inp);
+    const isSub = isSubSourceSubscription(item.source, item.agentType, inp, actual);
     const flag = (subBillBySource[item.source] ??= { sub: false, nonSub: false });
     if (isSub) flag.sub = true;
     else flag.nonSub = true;
@@ -379,7 +386,7 @@ export function sessionCost(inp: CostInput): SessionCost {
       cost: sc,
       credits: sCredits,
       parts: priced > 0 ? s.cost : ZERO_COST,
-    });
+    }, hit?.run.route);
   }
 
   // 2) 运行中或 subCosts 尚未覆盖的子代理：用实时 run.cache 补算，按 toolUseId 去重
@@ -447,7 +454,7 @@ export function sessionCost(inp: CostInput): SessionCost {
       cost: sc,
       credits: runCredits,
       parts: runParts,
-    });
+    }, loc.run.route);
   }
 
   const byType = [...typeMap.values()].sort((a, b) => b.cost - a.cost || b.credits - a.credits);

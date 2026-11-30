@@ -202,11 +202,8 @@ export function computeUsageTree(inp: TokenUsageInput & CostInput): UsageTree {
     const loc = byTool.get(id);
     const { tokenRun, costRun } = m;
     const agentType = (costRun ?? tokenRun)!.agentType;
-    // 两边推断的来源可能不同（cost.ts 不看 run.route）：服务端上报了实际路线就信 token 侧，否则信 cost 侧（还会看 credits 与模型名）
-    const source: SubagentCostSource =
-      tokenRun && costRun
-        ? loc?.run.route?.backend ? tokenRun.source : costRun.source
-        : (costRun ?? tokenRun)!.source;
+    // 两边共用 cost.ts 的 inferRunSource，来源一致
+    const source: SubagentCostSource = (costRun ?? tokenRun)!.source;
     const title = (tokenRun ?? costRun)!.title;
     const turnId = tokenRun?.turnId ?? costRun?.turnId;
     let turnIdx = tokenRun?.turnIdx;

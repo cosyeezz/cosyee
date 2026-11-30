@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { BUILTIN_PRICES, costTotal, requestCost, type CachePoint, type CompactMark, type SubagentCost, type Turn } from '@cosyee/shared';
-import { formatCredits, formatUsd, sessionCost } from './cost';
+import { formatCredits, formatUsd, inferRunSource, sessionCost } from './cost';
 
 const S45 = 'claude-sonnet-4-5-20250929';
 
@@ -381,5 +381,50 @@ describe('sessionCost：Kiro CLI 按 credits 计量', () => {
     [12, '12 credits'],
   ])('formatCredits(%s) → %s', (v, s) => {
     expect(formatCredits(v)).toBe(s);
+  });
+});
+
+describe('inferRunSource：离真实数据由近到远', () => {
+  const run = (over: Record<string, unknown>) => ({ toolUseId: 'tu', title: '', status: 'done', delegate: true, ...over }) as never;
+  const cfg = { delegate: { default: { backend: 'claude', accountId: 'a' }, agents: { impl: { backend: 'pi', accountId: 'p' } } } } as never;
+
+  it('非委派为 native', () => {
+    expect(inferRunSource(run({ delegate: false, route: { backend: 'codex', accountId: 'c' } }), cfg)).toBe('native');
+  });
+  it('实际路线优先于设置', () => {
+    expect(inferRunSource(run({ subagentType: 'impl', route: { backend: 'codex', accountId: 'c' } }), cfg)).toBe('codex');
+  });
+  it('带 credits 的点优先于设置', () => {
+    expect(inferRunSource(run({ subagentType: 'impl', cache: [pt({ id: 'k', turn: 0, credits: 1.5 })] }), cfg)).toBe('kirocli');
+  });
+  it('设置优先于模型名（pi 也会跑 gpt 模型）', () => {
+    expect(inferRunSource(run({ subagentType: 'impl', model: 'gpt-5.3-codex' }), cfg)).toBe('pi');
+  });
+  it('都没有时按模型名，最后兜底 claude', () => {
+    expect(inferRunSource(run({ model: 'gemini-3.1-pro' }))).toBe('agy');
+    expect(inferRunSource(run({ model: 'gpt-5.3-codex' }))).toBe('codex');
+    expect(inferRunSource(run({}))).toBe('claude');
+  });
+
+  it('计费按实际路线的账号判断，不按设置', () => {
+    const t = turn('t0');
+    t.subagents = [{ toolUseId: 'tu', title: 'x', status: 'done', delegate: true, subagentType: 'impl', turn: t,
+      route: { backend: 'claude', accountId: 'api-acc' }, cache: [pt({ id: 's', turn: 0, input: 1000 })] } as never];
+    const base = {
+      table: BUILTIN_PRICES,
+      billing: 'subscription' as const,
+      points: [pt({ id: 'm', turn: 0, input: 1000 })],
+      turns: [t],
+      subagents: { delegate: { default: { backend: 'claude', accountId: 'sub-acc' } } } as never,
+      accounts: [
+        { id: 'sub-acc' },
+        { id: 'api-acc', api: { baseUrl: '' } },
+      ] as never,
+    };
+    const r = sessionCost(base);
+    // 主线程订阅、委派实际走 API 账号 → 混合计费，claude 来源不算订阅
+    expect(r.bySource.claude).toBeGreaterThan(0);
+    expect(r.mixedBilling).toBe(true);
+    expect(r.subscriptionSources).toEqual(['main']);
   });
 });
