@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
-import { EXEC_CODE_LIMIT, SKILL_MODES, isCosyeeSkill, snippetShell, type Account, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, type DelegateBackendId, type LedgerBackend, type LedgerWindowKind, type SessionSummary, type SkillMode, type ToolStats, type CompactStats, type PreviewInfo, type PriceTable, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings } from '@cosyee/shared';
+import { EXEC_CODE_LIMIT, SKILL_MODES, isCosyeeSkill, snippetShell, type Account, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, type DelegateBackendId, type LedgerBackend, type LedgerWindowKind, type SessionSummary, type SkillMode, type ToolProfilePatch, type ToolStats, type CompactStats, type PreviewInfo, type PriceTable, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings } from '@cosyee/shared';
 import type { AgyAccounts } from './accounts/agy.js';
 import type { CodeBuddyAccounts } from './accounts/codebuddy.js';
 import type { DshAccounts } from './accounts/dsh.js';
@@ -1323,16 +1323,47 @@ export function createHandler(deps: HttpDeps) {
       return sendJson(res, 200, { ok: true, window });
     }
 
-    // 子代理配置与状态（全局：native / claude / agy 三选一及各后端默认模型与强度）；提交后对运行中的会话立即推送 deny
+    // 子代理配置与状态（全局：native / delegate 及各路线配置）；提交后对运行中的会话立即推送 deny
     if (p === '/api/subagents') {
       const cwd = q.get('cwd');
-      if (method === 'GET') return sendJson(res, 200, deps.manager.subagentState(cwd));
+      if (method === 'GET') {
+        const rawSid = q.get('sessionId');
+        if (rawSid !== null && rawSid !== '' && !isSafe(rawSid)) throw new HttpError(400, 'sessionId 不合法');
+        return sendJson(res, 200, deps.manager.subagentState(cwd, rawSid || undefined));
+      }
       if (method === 'POST') {
         const config = parseSubagents(await readJson(req));
         if (!config) throw new HttpError(400, '子代理配置不合法');
         const state = await serializeDeny(() => deps.manager.setSubagents(config, cwd));
         return sendJson(res, 200, { ok: true, state });
       }
+    }
+
+    // 工具 / 子代理设置统一提交接口：按 apply（new / live / session）生效
+    if (method === 'POST' && p === '/api/tool-profile') {
+      const body = await readJson(req);
+      const apply = body.apply;
+      if (apply !== 'new' && apply !== 'live' && apply !== 'session') {
+        throw new HttpError(400, 'apply 只能是 new、live 或 session');
+      }
+      if (!body.patch || typeof body.patch !== 'object' || Array.isArray(body.patch)) {
+        throw new HttpError(400, 'patch 不合法');
+      }
+      let sessionId: string | undefined;
+      if (body.sessionId !== undefined && body.sessionId !== null) {
+        if (typeof body.sessionId !== 'string' || !isSafe(body.sessionId)) {
+          throw new HttpError(400, 'sessionId 不合法');
+        }
+        sessionId = body.sessionId;
+      }
+      if (apply === 'session' && !sessionId) {
+        throw new HttpError(400, 'apply 为 session 时必须提供 sessionId');
+      }
+      const cwd = typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd : undefined;
+      const result = await serializeDeny(() =>
+        deps.manager.applyToolProfile(body.patch as ToolProfilePatch, apply, sessionId, cwd),
+      );
+      return sendJson(res, 200, { ok: true, ...result });
     }
     if (method === 'GET' && p === '/api/delegate/models' && deps.delegateModels) {
       const raw = q.get('cwd');

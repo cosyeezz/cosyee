@@ -5,7 +5,7 @@ import { createPortal } from 'react-dom';
 import {
   BUILTIN_PRICES, compareSkills, isCosyeeSkill,
   type AccountEntry, type CachePoint, type CliModelCost, type CompactMark, type ContextMcpServer, type ContextSkill, type ContextUsage, type PriceTable,
-  type SkillMode, type SubagentCost, type ToolLoadClass, type ToolLoadEntry, type ToolStats as ToolStatsData, type ToolTokenEntry, type Turn,
+  type SkillMode, type SubagentCost, type ToolLoadClass, type ToolLoadEntry, type ToolProfileApply, type ToolStats as ToolStatsData, type ToolTokenEntry, type Turn,
 } from '@cosyee/shared';
 import { Icon, type IconName } from '../icons/Icon';
 import { viewportBounds } from '../layout/viewport';
@@ -85,6 +85,23 @@ export interface ContextPanelProps {
   onJumpTurn?: (turn: number) => void;
   /** 点击花费来源明细里的子代理打开其浮层 */
   onOpenSubagent?: (turnId: string, toolUseId: string) => void;
+  /** 工具 / 子代理草稿状态与生效操作（底部操作条 + 本会话旧设置横幅按钮） */
+  toolDraft?: ToolDraftProps;
+}
+
+export interface ToolDraftProps {
+  /** 面板上有未提交的工具 / 子代理修改 */
+  dirty: boolean;
+  /** 正在提交 */
+  busy?: boolean;
+  /** 本次修改包含「放开」方向（重新启用工具 / 智能体或切换子代理模式） */
+  hasEnable?: boolean;
+  /** 点击「新会话生效」或「实时生效」 */
+  onCommit: (apply: ToolProfileApply) => void;
+  /** 点击「取消」放弃未提交修改 */
+  onCancel: () => void;
+  /** 点击横幅「应用到本会话」 */
+  onApplySession?: () => void;
 }
 
 const SKILL_MODES: { mode: SkillMode; label: string; hint: string; icon: IconName }[] = [
@@ -124,7 +141,7 @@ const isFree = (name: string) => name.toLowerCase().includes('free');
 
 export function ContextPanel({
   usage: liveUsage, loading, onRefresh, onCompact, onSkillMode, onSkillModes, onSkillEvolve, onSkillRemove, onSkillReveal, onMcpToggle, mcpBusy = null, tools: liveTools, onToolToggle, cache: liveCache, turns: liveTurns, toolStats = null, compactDisabled = false, onCompactWindow, onCollapse,
-  compactions: liveCompactions, pricing = BUILTIN_PRICES, subCosts: liveSubCosts = null, cliCost: liveCliCost, model: liveModel, billing = 'api', onJumpTurn, onOpenSubagent, accounts, subagents,
+  compactions: liveCompactions, pricing = BUILTIN_PRICES, subCosts: liveSubCosts = null, cliCost: liveCliCost, model: liveModel, billing = 'api', onJumpTurn, onOpenSubagent, accounts, subagents, toolDraft,
 }: ContextPanelProps) {
   // 切换会话时新会话的上下文要晚到一点：这期间留着上一份（变淡），不闪成空态，也不从 0 重新滚一遍
   const live = useMemo(
@@ -277,6 +294,21 @@ export function ContextPanel({
       </div>
 
       <div className="cz-ctx__body">
+        {(usage.profileStale || subagents?.state.sessionStale) && (
+          <div className="cz-ctx__stale-banner" role="status">
+            <span className="cz-ctx__stale-text">本会话仍使用修改前的设置</span>
+            {toolDraft?.onApplySession && (
+              <button
+                type="button"
+                className="cz-ctx__confirm-btn is-accent"
+                disabled={toolDraft.busy}
+                onClick={toolDraft.onApplySession}
+              >
+                应用到本会话
+              </button>
+            )}
+          </div>
+        )}
         {/* 概览 */}
         <section className="cz-ctx__overview">
           <CountUp className="cz-ctx__percent" value={usage.percent} format={formatPercent} play={waking} duration={1000} />
@@ -429,7 +461,10 @@ export function ContextPanel({
             all={allCalls}
             sessions={toolStats?.sessions ?? 0}
           />
-          <p className="cz-ctx__note">停用后当前会话立即拦截调用；新会话里模型将看不到该工具。设置对所有会话生效。</p>
+          <p className="cz-ctx__note">修改后可在底部选择「新会话生效」或「实时生效」（实时生效立即拦截调用，下次压缩后释放占用）。</p>
+          {usage.resetPending && (
+            <p className="cz-ctx__note cz-ctx__note--pending" role="status">部分修改将在下次压缩后重建会话时生效</p>
+          )}
           {toolGroups ? (
             <div className="cz-ctx__tgroups">
               {toolGroups.map((g) => (
@@ -492,6 +527,42 @@ export function ContextPanel({
         {/* 可展开：视频理解设置（全局，不随会话变） */}
         <VideoSection />
       </div>
+
+      {/* 待生效的工具 / 子代理修改操作条（粘在底部，滚动时不滚走） */}
+      {toolDraft?.dirty && (
+        <div className="cz-ctx__draft" role="region" aria-label="待生效的工具与子代理设置">
+          <p className="cz-ctx__draft-hint">
+            新会话生效：已有会话保持原设置；实时生效：立即拦截调用，下次压缩后释放占用。
+            {toolDraft.hasEnable && '切换子代理模式 / 重新启用的工具，在会话下次压缩重建后才生效。'}
+          </p>
+          <div className="cz-ctx__draft-acts">
+            <button
+              type="button"
+              className="cz-ctx__confirm-btn"
+              disabled={toolDraft.busy}
+              onClick={() => toolDraft.onCommit('new')}
+            >
+              新会话生效
+            </button>
+            <button
+              type="button"
+              className="cz-ctx__confirm-btn is-accent"
+              disabled={toolDraft.busy}
+              onClick={() => toolDraft.onCommit('live')}
+            >
+              实时生效
+            </button>
+            <button
+              type="button"
+              className="cz-ctx__confirm-btn"
+              disabled={toolDraft.busy}
+              onClick={toolDraft.onCancel}
+            >
+              取消
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* 底部：自动压缩 */}
       <div className="cz-ctx__foot">
@@ -1636,7 +1707,8 @@ function ToolItem({
   const label = toolLabel(tool.name);
   const own = isCosyeeTool(tool.name);
   const hasAux = tool.name === DELEGATE_TOOL && !!auxTools && auxTools.length > 0;
-  const tok = tool.enabled ? (tokens?.tokens ?? def?.tokens ?? null) : null;
+  const isInactive = tokens?.inactive === true;
+  const tok = tool.enabled || isInactive ? (tokens?.tokens ?? def?.tokens ?? null) : null;
   const isDeferred = loadEntry ? loadEntry.load === 'deferred' : !!tokens?.deferred;
   const isLoaded = tool.enabled && isDeferred && (loadEntry?.loaded === true || tokens?.loaded === true);
   const isEstimated = tokens?.estimated === true;
@@ -1659,7 +1731,8 @@ function ToolItem({
       <div className='cz-ctx__tip-row'>
         <span className='cz-ctx__tip-k'>当前</span>
         <span className={`cz-ctx__tip-mode is-${tool.enabled ? 'on' : 'off'}`}>{tool.enabled ? '启用' : '已停用'}</span>
-        {isLoaded && <span className='cz-ctx__tool-tag'>已加载</span>}
+        {isInactive && <span className='cz-ctx__tool-tag is-inactive'>已停用，压缩后释放</span>}
+        {!isInactive && isLoaded && <span className='cz-ctx__tool-tag'>已加载</span>}
         {tipTokText && <span className='cz-ctx__tip-tok'>{tipTokText}</span>}
       </div>
       {hasAux && (
@@ -1690,7 +1763,13 @@ function ToolItem({
     <li ref={tip.ref} className={`cz-ctx__item cz-ctx__tool${tool.enabled ? '' : ' is-off'}`} {...tip.handlers}>
       <RowName
         label={label}
-        badge={isLoaded ? <span className="cz-ctx__tool-tag">已加载</span> : undefined}
+        badge={
+          isInactive
+            ? <span className="cz-ctx__tool-tag is-inactive">已停用，压缩后释放</span>
+            : isLoaded
+              ? <span className="cz-ctx__tool-tag">已加载</span>
+              : undefined
+        }
         open={open}
         controls={detailId}
         onToggle={() => { tip.hide(); setOpen((v) => !v); }}
@@ -1724,8 +1803,14 @@ function ToolItem({
             {hasAux && <DelegateAuxList aux={auxTools!} delegateEnabled={tool.enabled} delegateTokens={tok} />}
             <PromptDetail
               where="工具定义 · Cosyee 注册"
-              tokens={tool.enabled ? tok : null}
-              tokenNote={tool.enabled ? undefined : '已停用，不在上下文里'}
+              tokens={tool.enabled || isInactive ? tok : null}
+              tokenNote={
+                isInactive
+                  ? (tok !== null ? `已停用，压缩后释放（当前仍占 ${formatTokens(tok)}）` : '已停用，压缩后释放')
+                  : tool.enabled
+                    ? undefined
+                    : '已停用，不在上下文里'
+              }
               text={def?.description}
               empty="这次没有读到 Cosyee 工具的定义，刷新上下文后再试。"
               note="工具定义 = 名字 + 描述 + 参数 schema，每次请求随工具列表发给模型。"
@@ -1736,11 +1821,13 @@ function ToolItem({
             where="工具定义 · Claude Code 内置"
             tokens={tok !== null && !isEstimated ? tok : null}
             tokenNote={
-              !tool.enabled
-                ? '已停用，不在上下文里'
-                : tok !== null && isEstimated
-                  ? `约 ${tok.toLocaleString()} token（估算）`
-                  : `内置工具合计 常驻 ${sums.resident === null ? '—' : formatTokens(sums.resident)} · 懒加载 ${sums.deferred === null ? '—' : formatTokens(sums.deferred)}`
+              isInactive
+                ? (tok !== null ? `已停用，压缩后释放（当前仍占约 ${tok.toLocaleString()} token）` : '已停用，压缩后释放')
+                : !tool.enabled
+                  ? '已停用，不在上下文里'
+                  : tok !== null && isEstimated
+                    ? `约 ${tok.toLocaleString()} token（估算）`
+                    : `内置工具合计 常驻 ${sums.resident === null ? '—' : formatTokens(sums.resident)} · 懒加载 ${sums.deferred === null ? '—' : formatTokens(sums.deferred)}`
             }
             empty={`CLI 只报告全部内置工具定义的合计 token，不提供单个工具的定义原文。${info ? `\n用途：${info.purpose}` : ''}`}
             note={

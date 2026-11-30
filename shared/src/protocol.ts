@@ -290,6 +290,8 @@ export interface SubagentAccountOption {
 
 export interface SubagentState {
   config: SubagentConfig;
+  /** 查询时带了会话 id、且该会话仍在用修改前的设置（profile 与当前全局不同）时为 true */
+  sessionStale?: boolean;
   /** 实际生效的模式：委派的默认路线不可用（或委派工具被停用）时为 'native' */
   effective: SubagentMode;
   /** 委派路线可选的账号（只含能用的） */
@@ -1194,6 +1196,8 @@ export interface ToolTokenEntry {
   estimated?: true;
   /** 懒加载工具本会话已加载完整定义 */
   loaded?: true;
+  /** 运行中被停用：调用会被拦截，但定义仍在上下文里，压缩后重建进程才释放 */
+  inactive?: true;
 }
 
 export interface ToolLoadEntry {
@@ -1256,9 +1260,40 @@ export interface ContextUsage {
   autoCompactThreshold?: number;
   /** Cosyee 设置的自动压缩窗口（全局，CLAUDE_CODE_AUTO_COMPACT_WINDOW）；null = 不覆盖，沿用用户设置 / CLI 默认 */
   compactWindow?: number | null;
+  /** 本会话运行中被停用、但定义仍在上下文里的工具名（实时生效后、重建进程前） */
+  liveDisabled?: string[];
+  /** 本会话仍在用修改前的工具 / 子代理设置（与全局当前设置不同） */
+  profileStale?: boolean;
+  /** 等下一次压缩完成、会话空闲时重建进程以释放被停用工具的占用 */
+  resetPending?: boolean;
   /** 采集时间 */
   at: number;
 }
+
+/**
+ * 工具 / 子代理设置的一个快照（profile）。会话绑定到某个版本：「新会话生效」时旧会话保持原版本。
+ * disabledTools：停用的内置工具（含 mcp__cosyee__delegate）；disabledAgents：关闭的智能体名
+ */
+export interface ToolProfile {
+  subagents: SubagentConfig;
+  disabledTools: string[];
+  disabledAgents: string[];
+}
+
+/** 面板提交的修改（补丁）：只含改过的项，服务端按补丁叠加到对应快照上，避免回滚其它会话已生效的项 */
+export interface ToolProfilePatch {
+  subagents?: SubagentConfig;
+  /** 工具名 → 是否启用 */
+  tools?: Record<string, boolean>;
+  /** 智能体名 → 是否启用 */
+  agents?: Record<string, boolean>;
+}
+
+/** 生效方式：new = 新会话生效；live = 所有会话实时生效；session = 只应用到指定会话（同时更新全局） */
+export type ToolProfileApply = 'new' | 'live' | 'session';
+
+/** 模型请求压缩后、宿主自动发出的续接消息（模型可见，英文） */
+export const AUTO_CONTINUE_TEXT = 'The conversation was compacted at your request. Continue the task from the summary.';
 
 /**
  * skill 的三种状态，取值与 CLI 设置 skillOverrides 相同：
@@ -1655,6 +1690,11 @@ export interface CosyeeUserEvent {
    * later=follow-up，CLI 开始执行它时（echo 到达）发出。
    */
   mode?: 'start' | QueueMode;
+  /**
+   * 宿主自动发出的消息：compact-request = 模型请求的压缩（/compact）；compact-presend = 用户发消息前先压缩；
+   * continue = 压缩后的续接消息（前端渲染成系统提示，不显示成用户气泡）。用户自己发的没有
+   */
+  origin?: 'compact-request' | 'compact-presend' | 'continue';
 }
 
 /** 执行中发送的两种排队方式 */
@@ -1667,6 +1707,8 @@ export interface QueueItem {
   mode: QueueMode;
   /** 入队时间，毫秒时间戳 */
   at: number;
+  /** compact = 宿主暂存、等压缩完成后再发（还没写给 CLI，可撤回） */
+  held?: 'compact';
 }
 
 // ───────────── 委派任务（cosyee MCP 的 delegate 系列工具） ─────────────

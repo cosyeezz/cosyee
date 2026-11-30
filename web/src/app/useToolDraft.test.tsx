@@ -1,0 +1,215 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import {
+  DEFAULT_SUBAGENTS,
+  type ContextUsage,
+  type SubagentAccountOption,
+  type SubagentConfig,
+  type SubagentRoute,
+  type SubagentState,
+} from '@cosyee/shared';
+import { api } from '../core/api';
+import { useToolDraft, type ToolDraftBase, type ToolDraftOptions } from './useToolDraft';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let root: Root | null = null;
+let host: HTMLElement;
+
+const sampleAccounts: SubagentAccountOption[] = [
+  { backend: 'claude', id: 'default', label: 'cosyeey', group: 'claude' },
+  { backend: 'agy', id: 'agy-1', label: 'alex@example.com', group: 'agy' },
+];
+const claudeRoute: SubagentRoute = { backend: 'claude', accountId: 'default', model: null, effort: null };
+
+const mkCfg = (over: Partial<SubagentConfig> = {}): SubagentConfig => ({
+  ...DEFAULT_SUBAGENTS,
+  ...over,
+});
+
+const mkState = (over: Partial<SubagentState> = {}): SubagentState => ({
+  config: mkCfg(),
+  effective: 'native',
+  accounts: sampleAccounts,
+  routeFallbacks: {},
+  disabledAgents: [],
+  ...over,
+});
+
+const mkUsage = (over: Partial<ContextUsage> = {}): ContextUsage => ({
+  usedTokens: 10000,
+  totalTokens: 200000,
+  percent: 5,
+  categories: [],
+  deferred: [],
+  mcpTools: [],
+  agents: [],
+  skills: [],
+  mcpServers: [],
+  disabledTools: [],
+  disabledAgents: [],
+  untilAutocompact: 150000,
+  at: 1,
+  ...over,
+});
+
+beforeEach(() => {
+  host = document.createElement('div');
+  document.body.appendChild(host);
+  root = createRoot(host);
+});
+
+afterEach(() => {
+  act(() => root?.unmount());
+  host.remove();
+  vi.restoreAllMocks();
+});
+
+function mountDraft(initialBase: ToolDraftBase, initialOpts: ToolDraftOptions = {}) {
+  let current!: ReturnType<typeof useToolDraft>;
+  function Harness({ base, opts }: { base: ToolDraftBase; opts: ToolDraftOptions }) {
+    current = useToolDraft(base, opts);
+    return null;
+  }
+  act(() => root!.render(<Harness base={initialBase} opts={initialOpts} />));
+  return {
+    get: () => current,
+    rerender: (nextBase: ToolDraftBase, nextOpts: ToolDraftOptions = initialOpts) =>
+      act(() => root!.render(<Harness base={nextBase} opts={nextOpts} />)),
+  };
+}
+
+describe('useToolDraft', () => {
+  it('补丁式暂存工具、智能体、子代理修改；切回原值自动清除脏状态', () => {
+    const base: ToolDraftBase = {
+      subagents: mkState({ disabledAgents: ['Plan'] }),
+      disabledTools: ['WebSearch'],
+      disabledAgents: ['Plan'],
+    };
+    const h = mountDraft(base);
+    expect(h.get().dirty).toBe(false);
+    expect(h.get().patch).toEqual({});
+
+    // 停用 Bash、重新启用 WebSearch
+    act(() => h.get().setTool('Bash', false));
+    act(() => h.get().setTool('WebSearch', true));
+    expect(h.get().dirty).toBe(true);
+    expect(h.get().hasEnable).toBe(true);
+    expect(h.get().patch).toEqual({ tools: { Bash: false, WebSearch: true } });
+
+    // overlayContext 叠加补丁
+    const overlaid = h.get().overlayContext(mkUsage({ disabledTools: ['WebSearch'], disabledAgents: ['Plan'] }))!;
+    expect(overlaid.disabledTools).toEqual(['Bash']);
+
+    // 切回原值 → 从补丁中移除
+    act(() => h.get().setTool('Bash', true));
+    act(() => h.get().setTool('WebSearch', false));
+    expect(h.get().dirty).toBe(false);
+    expect(h.get().patch).toEqual({});
+
+    // 智能体开关与切回
+    act(() => h.get().setAgent('Explore', false));
+    expect(h.get().dirty).toBe(true);
+    expect(h.get().hasEnable).toBe(false);
+    expect(h.get().overlayState?.disabledAgents).toEqual(['Plan', 'Explore']);
+    act(() => h.get().setAgent('Explore', true));
+    expect(h.get().dirty).toBe(false);
+
+    // 子代理切换与切回
+    const delegateCfg = mkCfg({ mode: 'delegate', delegate: { default: claudeRoute } });
+    act(() => h.get().setSubagents(delegateCfg));
+    expect(h.get().dirty).toBe(true);
+    expect(h.get().hasEnable).toBe(true);
+    expect(h.get().overlayState?.effective).toBe('delegate');
+    act(() => h.get().setSubagents(mkCfg()));
+    expect(h.get().dirty).toBe(false);
+  });
+
+  it('委派辅助工具不能单独停用；启用 delegate 时顺手清掉残留辅助工具停用项', () => {
+    const base: ToolDraftBase = {
+      subagents: mkState(),
+      disabledTools: ['mcp__cosyee__delegate', 'mcp__cosyee__delegate_send'],
+      disabledAgents: [],
+    };
+    const h = mountDraft(base);
+
+    act(() => h.get().setTool('mcp__cosyee__delegate_stop', false));
+    expect(h.get().dirty).toBe(false);
+    expect(h.get().patch).toEqual({});
+
+    act(() => h.get().setTool('mcp__cosyee__delegate', true));
+    expect(h.get().dirty).toBe(true);
+    const overlaid = h.get().overlayContext(mkUsage({ disabledTools: base.disabledTools }))!;
+    expect(overlaid.disabledTools).toEqual([]);
+  });
+
+  it('cancel 清空草稿；commit 调用 api.applyToolProfile 并在成功后清空草稿并回调 onApplied', async () => {
+    const onApplied = vi.fn();
+    const base: ToolDraftBase = {
+      subagents: mkState(),
+      disabledTools: [],
+      disabledAgents: [],
+    };
+    const serverState = mkState({ config: mkCfg({ mode: 'delegate', delegate: { default: claudeRoute } }), effective: 'delegate' });
+    const spy = vi.spyOn(api, 'applyToolProfile').mockResolvedValueOnce({
+      ok: true,
+      state: serverState,
+      disabledTools: ['Bash'],
+      disabledAgents: ['Explore'],
+    });
+
+    const h = mountDraft(base, { sessionId: 's1', cwd: 'F:\\proj', onApplied });
+    act(() => h.get().setTool('Bash', false));
+    act(() => h.get().setAgent('Explore', false));
+    expect(h.get().dirty).toBe(true);
+
+    act(() => h.get().cancel());
+    expect(h.get().dirty).toBe(false);
+
+    act(() => h.get().setTool('Bash', false));
+    act(() => h.get().setAgent('Explore', false));
+    await act(async () => { await h.get().commit('live'); });
+
+    expect(spy).toHaveBeenCalledWith(
+      { tools: { Bash: false }, agents: { Explore: false } },
+      'live',
+      's1',
+      'F:\\proj',
+    );
+    expect(h.get().dirty).toBe(false);
+    expect(onApplied).toHaveBeenCalledWith(
+      { state: serverState, disabledTools: ['Bash'], disabledAgents: ['Explore'] },
+      'live',
+    );
+  });
+
+  it('commit 失败时保留草稿并触发 onError；apply=session 支持传入空补丁 {}', async () => {
+    const onError = vi.fn();
+    const spy = vi.spyOn(api, 'applyToolProfile')
+      .mockRejectedValueOnce(new Error('server down'))
+      .mockResolvedValueOnce({ ok: true, state: mkState(), disabledTools: [], disabledAgents: [] });
+
+    const h = mountDraft({ subagents: mkState(), disabledTools: [], disabledAgents: [] }, { sessionId: 's2', onError });
+    act(() => h.get().setTool('Bash', false));
+
+    let caught: unknown;
+    await act(async () => {
+      try {
+        await h.get().commit('new');
+      } catch (e) {
+        caught = e;
+      }
+    });
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).message).toBe('server down');
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(h.get().dirty).toBe(true);
+
+    // 横幅「应用到本会话」用空补丁 {}，不清空已有草稿
+    await act(async () => { await h.get().commit('session', {}); });
+    expect(spy).toHaveBeenLastCalledWith({}, 'session', 's2', undefined);
+    expect(h.get().dirty).toBe(true);
+  });
+});

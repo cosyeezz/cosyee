@@ -938,6 +938,136 @@ ${HANDOFF_BLOCK}`);
     r.handleMessage(hook({}, 'other'));
     expect(writes[0]).toMatchObject({ response: { subtype: 'error', request_id: 'h1' } });
   });
+
+  it('PreToolUse gate / UserPromptSubmit / PostToolUse / liveApply(E6) / request_compaction / canReset', async () => {
+    const { CompactAdvisor } = await import('./claude/compactAdvisor.js');
+    const { PLAN_APPROVED_NOTE } = await import('./claude/notices.js');
+    const { CosyeeMcp, REQUEST_COMPACTION_TOOL } = await import('./delegate/mcp.js');
+    let now = 1000;
+    const advisor = new CompactAdvisor({
+      limits: () => ({ autoAt: 100_000, window: 200_000 }),
+      now: () => now,
+    });
+    const { r, anyR, writes } = make();
+    anyR.advisor = advisor;
+    anyR.now = () => now;
+    // 模拟 native 启动快照 + init.tools
+    anyR._startSnapshot = { deny: ['Read'], mode: 'native', delegatePrompt: false, profileId: 'p0' };
+    anyR.liveMode = 'native';
+    anyR.liveBaseDeny = ['Read'];
+    anyR.desiredBaseDeny = ['Read'];
+    anyR.desiredMode = 'native';
+    anyR.desiredDelegatePrompt = false;
+    anyR.setAnnounced({ mode: 'native', deny: ['Read'], disabledAgents: [], delegatePromptSent: false });
+    r.handleMessage({ type: 'system', subtype: 'init', tools: ['Bash', 'WebFetch', 'Agent'] });
+    expect(r.wireTools?.has('WebFetch')).toBe(true);
+
+    // 1. liveApply：运行中停用 WebFetch（在 wire 上）+ 尝试放开启动时停用的 Read（不在 wire 上）
+    anyR.request = async () => ({});
+    now = 2000;
+    await r.liveApply(['WebFetch'], 'p1');
+    expect(r.liveDisabled).toEqual(['WebFetch']);
+    expect(r.resetPending).toBe(true);
+    expect(r.liveChangedAt).toBe(2000);
+    expect(r.profileId).toBe('p1');
+
+    // PreToolUse gate 拦截 WebFetch 并返回清晰英文理由
+    writes.length = 0;
+    r.handleMessage({
+      type: 'control_request',
+      request_id: 'g1',
+      request: { subtype: 'hook_callback', callback_id: 'tool-gate', input: { tool_name: 'WebFetch', tool_input: {} } },
+    });
+    expect(writes[0]?.response.response.hookSpecificOutput).toMatchObject({
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason: 'WebFetch is disabled in this session.',
+    });
+
+    // UserPromptSubmit 附带增量变更通知（只提 WebFetch 停用，不提不在 wire 上的 Read）
+    writes.length = 0;
+    r.handleMessage({
+      type: 'control_request',
+      request_id: 'p1',
+      request: { subtype: 'hook_callback', callback_id: 'prompt-notice', input: {} },
+    });
+    const promptCtx = writes[0]?.response.response.hookSpecificOutput?.additionalContext as string;
+    expect(promptCtx).toContain('WebFetch');
+    expect(promptCtx).not.toContain('Read');
+
+    // 2. 跨过压缩提醒阈值 + 计划批准提示 → 子代理 PostToolUse 不触发，主线程 PostToolUse 触发
+    r.handleMessage({
+      type: 'assistant',
+      parent_tool_use_id: 'sub_parent',
+      message: { content: [{ type: 'tool_use', id: 'tu_sub', name: 'Bash', input: {} }], usage: { input_tokens: 90_000 } },
+    });
+    expect(advisor.used).toBe(0); // 子代理 usage 不计入主线程
+    r.handleMessage({
+      type: 'assistant',
+      message: { content: [{ type: 'tool_use', id: 'tu_main', name: 'Bash', input: {} }], usage: { input_tokens: 70_000 } },
+    });
+    expect(advisor.used).toBe(70_000);
+    anyR.pendingNotes.push(PLAN_APPROVED_NOTE);
+
+    writes.length = 0;
+    r.handleMessage({
+      type: 'control_request',
+      request_id: 'pt_sub',
+      request: { subtype: 'hook_callback', callback_id: 'post-tool-notice', input: { tool_use_id: 'tu_sub' } },
+    });
+    expect(writes[0]?.response.response).toEqual({});
+
+    writes.length = 0;
+    r.handleMessage({
+      type: 'control_request',
+      request_id: 'pt_main',
+      request: { subtype: 'hook_callback', callback_id: 'post-tool-notice', input: { tool_use_id: 'tu_main' } },
+    });
+    const postCtx = writes[0]?.response.response.hookSpecificOutput?.additionalContext as string;
+    expect(postCtx).toContain('request_compaction');
+    expect(postCtx).toContain(PLAN_APPROVED_NOTE);
+
+    // 3. CosyeeMcp extra request_compaction：拒绝子代理、接受主线程
+    const mcp = new CosyeeMcp({
+      jobs: new DelegateJobs(),
+      ctx: () => { throw new Error('no backend'); },
+      extra: [
+        {
+          def: REQUEST_COMPACTION_TOOL,
+          call: async (args, meta) => {
+            const tu = meta.toolUseId ? anyR.toolUses.get(meta.toolUseId) : undefined;
+            if (tu && !tu.mainThread) return { content: [{ type: 'text', text: 'main only' }], isError: true };
+            advisor.request(String(args.focus ?? ''));
+            return { content: [{ type: 'text', text: 'Compaction scheduled. End your turn now with a one-line status.' }] };
+          },
+        },
+      ],
+    });
+    const subCall = await mcp.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'request_compaction', arguments: { focus: 'f' }, _meta: { 'claudecode/toolUseId': 'tu_sub' } } });
+    expect(subCall.result.isError).toBe(true);
+    expect(advisor.requested).toBe(false);
+
+    const mainCall = await mcp.handle({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'request_compaction', arguments: { focus: 'keep goal' }, _meta: { 'claudecode/toolUseId': 'tu_main' } } });
+    expect(mainCall.result.isError).toBeUndefined();
+    expect(advisor.takeRequest()).toBe('keep goal');
+
+    // 4. compact_boundary 更新 compactedAt 并清空 advisor；canReset 检查 status === 'idle' 和 tasks.size（含常驻任务）
+    now = 3000;
+    r.handleMessage({ type: 'system', subtype: 'compact_boundary' });
+    expect(r.compactedAt).toBe(3000);
+    expect(r.canReset()).toBe(false); // 仍在 running
+    r.handleMessage({ type: 'result', subtype: 'success' });
+    expect(r.canReset()).toBe(true);
+    r.handleMessage({ type: 'system', subtype: 'task_started', task_id: 'bg1', task_type: 'local_bash' });
+    expect(r.canReset()).toBe(false);
+    r.handleMessage({ type: 'system', subtype: 'task_notification', task_id: 'bg1' });
+    expect(r.canReset()).toBe(true);
+
+    // 5. send 支持 origin 字段
+    const { r: r2, log: log2 } = make();
+    r2.send('/compact focus', cfg, U1, undefined, 'compact-request');
+    expect(log2.events[0]).toMatchObject({ type: 'cosyee_user', origin: 'compact-request' });
+  });
 });
 
 describe('delegate（cosyee MCP）', () => {
@@ -981,17 +1111,13 @@ describe('delegate（cosyee MCP）', () => {
       'mcp__cosyee__delegate_result',
       'mcp__cosyee__delegate_agents',
     ];
-    // 没有注册 MCP：原样返回
+    // 始终注册 cosyee MCP：claude / agy 可用时停用全部原生子代理相关工具（不含 TaskStop / Monitor），永不停用 request_compaction
     anyR.backends = { claude: okBackend('claude'), agy: okBackend('agy') };
     anyR.subagents = () => mkCfg('claude');
-    expect(anyR.withSubagentDeny(['Glob'])).toEqual(['Glob']);
-
-    // 注册了 MCP：claude / agy 可用时停用全部原生子代理相关工具（不含 TaskStop / Monitor），不额外停用 delegate
-    anyR.mcp = {};
     expect(NATIVE_SUBAGENT_TOOLS).toEqual(['Agent', 'SendMessage', 'ListAgents', 'TeamCreate', 'TeamDelete']);
     expect(NATIVE_SUBAGENT_TOOLS).not.toContain('TaskStop');
     expect(NATIVE_SUBAGENT_TOOLS).not.toContain('Monitor');
-    expect(anyR.withSubagentDeny(['Glob'])).toEqual(['Glob', ...NATIVE_SUBAGENT_TOOLS]);
+    expect(anyR.withSubagentDeny(['Glob', 'mcp__cosyee__request_compaction'])).toEqual(['Glob', ...NATIVE_SUBAGENT_TOOLS]);
     // 用户自己停用了其中某些项时去重不重复
     expect(anyR.withSubagentDeny(['Agent', 'SendMessage'])).toEqual(['Agent', 'SendMessage', 'ListAgents', 'TeamCreate', 'TeamDelete']);
     anyR.subagents = () => mkCfg('agy');

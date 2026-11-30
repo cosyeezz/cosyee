@@ -240,4 +240,40 @@ describe('placeDividers', () => {
     expect(placed.beforeGroup[0]).toEqual([]);
     expect(placed.trailing.map((d) => d.key)).toEqual(['compact:c-high', 'model:m1']);
   });
+
+  it('进行中的 /compact 轮与 note=continue 轮不被 isHiddenTurn 隐藏，压缩分隔提示落在续接轮之前', () => {
+    const activeCompact = makeTurn('t1', {
+      local: true,
+      userText: '/compact focus',
+      status: 'understanding',
+      statusText: '正在压缩上下文…',
+      answer: '',
+    });
+    const doneCompact = makeTurn('t1', {
+      local: true,
+      userText: '/compact focus',
+      status: 'done',
+      answer: '',
+    });
+    const cont = makeTurn('t2', {
+      note: 'continue',
+      userText: 'The conversation was compacted at your request. Continue the task from the summary.',
+      answer: '继续执行',
+    });
+
+    expect(isHiddenTurn(activeCompact)).toBe(false);
+    expect(isHiddenTurn(doneCompact)).toBe(true);
+    expect(isHiddenTurn(cont)).toBe(false);
+
+    const allTurns = [makeTurn('t0'), doneCompact, cont];
+    const visible = allTurns.filter((t) => !isHiddenTurn(t));
+    expect(visible.map((t) => t.id)).toEqual(['t0', 't2']);
+    const groups = groupSteered(visible);
+    const meta: SessionMeta = {
+      cache: [pt('m0', 0, 'claude-sonnet-4-6')],
+      compactions: [cmp('c1', { turn: 1, trigger: 'manual', after: 'm0' })],
+    };
+    const placed = placeDividers(allTurns, groups, buildDividers(allTurns, meta));
+    expect(placed.beforeGroup[1]!.map((d) => d.key)).toEqual(['compact:c1']);
+  });
 });

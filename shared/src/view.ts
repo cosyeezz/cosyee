@@ -131,6 +131,8 @@ export interface Turn {
    * 仍然建一轮（后续事件落在它上面，不污染上一轮），但确认没有任何模型内容时整轮不渲染（见 web 的 isHiddenTurn）。
    */
   local?: boolean;
+  /** continue = 压缩后宿主自动发出的续接消息：渲染成系统提示，不显示成用户气泡 */
+  note?: 'continue';
   /** 用户消息正文（标签处为占位名，例如「比较 file1 和 folder1」） */
   userText: string;
   attachments: Attachment[];

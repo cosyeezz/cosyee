@@ -83,6 +83,7 @@ export const STATIC_RESIDENT_TOOLS: ReadonlySet<string> = new Set([
   'mcp__cosyee__delegate_send',
   'mcp__cosyee__delegate_stop',
   'mcp__cosyee__delegate_result',
+  'mcp__cosyee__request_compaction',
 ]);
 
 export interface TranscriptToolState {

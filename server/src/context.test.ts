@@ -532,4 +532,199 @@ describe('toContextUsage', () => {
     expect(off.toolLoad?.mcp__cosyee__delegate_agents).toEqual({ load: 'deferred', source: 'static' });
     expect((off.toolTokens ?? []).some((t) => t.name.startsWith('mcp__cosyee__'))).toBe(false);
   });
+
+  it('运行中停用的内置工具仍参与分摊并标 inactive，启动时停用的不分摊', () => {
+    const r = toContextUsage(
+      {
+        maxTokens: 100_000,
+        totalTokens: 15_000,
+        categories: [
+          { name: 'System tools', tokens: 6_000, kind: 'used' },
+          { name: 'System tools (deferred)', tokens: 4_000, kind: 'deferred' },
+        ],
+      },
+      1,
+      {
+        tools: ['Bash', 'Read', 'Agent', 'WebFetch', 'Monitor'],
+        disabledTools: ['Agent', 'WebFetch', 'WebSearch'],
+        liveDisabled: ['Agent', 'WebFetch'],
+        sessionToolLoad: {
+          seenDelta: true,
+          deferred: new Set(['WebFetch', 'Monitor']),
+          loaded: new Set(['WebFetch']),
+          weights: new Map(),
+        },
+        cachedDeferredTools: ['WebSearch'],
+      },
+    );
+
+    const by = new Map((r.toolTokens ?? []).map((t) => [t.name, t]));
+    // 运行中停用的常驻工具 Agent 仍参与 System tools 分摊且标 inactive
+    expect(by.get('Agent')).toMatchObject({ name: 'Agent', estimated: true, inactive: true });
+    expect(by.get('Agent')!.tokens).toBeGreaterThan(0);
+    // 运行中停用的懒加载工具 WebFetch 仍参与 System tools (deferred) 分摊，保留 loaded 与 inactive
+    expect(by.get('WebFetch')).toMatchObject({ name: 'WebFetch', deferred: true, estimated: true, loaded: true, inactive: true });
+    expect(by.get('WebFetch')!.tokens).toBeGreaterThan(0);
+    // 启用中的工具不带 inactive
+    expect(by.get('Bash')?.inactive).toBeUndefined();
+    expect(by.get('Monitor')?.inactive).toBeUndefined();
+    // 启动时停用的 WebSearch（不在 liveDisabled）不分摊
+    expect(by.has('WebSearch')).toBe(false);
+    // 合计严格对齐
+    const resSum = (r.toolTokens ?? []).filter((t) => !t.deferred).reduce((s, t) => s + t.tokens, 0);
+    const defSum = (r.toolTokens ?? []).filter((t) => t.deferred).reduce((s, t) => s + t.tokens, 0);
+    expect(resSum).toBe(6_000);
+    expect(defSum).toBe(4_000);
+
+    // CLI 直接给 systemTools / deferredBuiltinTools 时也标 inactive
+    const direct = toContextUsage(
+      {
+        systemTools: [{ name: 'Agent', tokens: 500 }, { name: 'Bash', tokens: 900 }],
+        deferredBuiltinTools: [{ name: 'WebFetch', tokens: 300, isLoaded: false }],
+      },
+      1,
+      { liveDisabled: ['Agent', 'WebFetch'] },
+    );
+    expect(direct.toolTokens).toEqual([
+      { name: 'Agent', tokens: 500, inactive: true },
+      { name: 'Bash', tokens: 900 },
+      { name: 'WebFetch', tokens: 300, deferred: true, inactive: true },
+    ]);
+  });
+
+  it('运行中停用的常驻 MCP 工具（CLI 漏计）按学到的 token 补回总量、分类与 toolTokens（inactive）', () => {
+    const learned = new Map<string, number>([
+      ['mcp__cosyee__delegate', 920],
+      ['mcp__cosyee__delegate_send', 680],
+      ['mcp__cosyee__delegate_stop', 260],
+      ['mcp__cosyee__delegate_result', 540],
+      ['mcp__cosyee__delegate_agents', 220],
+    ]);
+    const r = toContextUsage(
+      {
+        maxTokens: 100_000,
+        totalTokens: 10_000,
+        percentage: 10,
+        autoCompactThreshold: 67_000,
+        categories: [
+          { name: 'System tools', tokens: 3_000, kind: 'used' },
+          { name: 'Messages', tokens: 7_000, kind: 'used' },
+          { name: 'Autocompact buffer', tokens: 33_000, kind: 'buffer' },
+          { name: 'Free space', tokens: 57_000, kind: 'free' },
+        ],
+        mcpTools: [],
+      },
+      1,
+      {
+        tools: ['Bash', 'Read'],
+        disabledTools: ['mcp__cosyee__delegate'],
+        liveDisabled: ['mcp__cosyee__delegate'],
+        learnedToolTokens: learned,
+      },
+    );
+
+    // 4 个常驻 delegate 工具共 2400 token 补回；懒加载的 delegate_agents 不补回
+    expect(r.usedTokens).toBe(12_400);
+    expect(r.percent).toBeCloseTo(12.4, 5);
+    expect(r.untilAutocompact).toBe(67_000 - 12_400);
+    expect(r.categories).toEqual([
+      { name: 'System tools', tokens: 5_400, percent: expect.closeTo(5.4, 5) },
+      { name: 'Messages', tokens: 7_000, percent: expect.closeTo(7, 5) },
+      { name: 'Autocompact buffer', tokens: 33_000, percent: expect.closeTo(33, 5) },
+      { name: 'Free space', tokens: 54_600, percent: expect.closeTo(54.6, 5) },
+    ]);
+
+    const by = new Map((r.toolTokens ?? []).map((t) => [t.name, t]));
+    expect(by.get('mcp__cosyee__delegate')).toEqual({ name: 'mcp__cosyee__delegate', tokens: 920, inactive: true });
+    expect(by.get('mcp__cosyee__delegate_send')).toEqual({ name: 'mcp__cosyee__delegate_send', tokens: 680, inactive: true });
+    expect(by.get('mcp__cosyee__delegate_stop')).toEqual({ name: 'mcp__cosyee__delegate_stop', tokens: 260, inactive: true });
+    expect(by.get('mcp__cosyee__delegate_result')).toEqual({ name: 'mcp__cosyee__delegate_result', tokens: 540, inactive: true });
+    expect(by.has('mcp__cosyee__delegate_agents')).toBe(false);
+    // 内置工具只分摊原本的 3000，不被补回的 2400 撑大
+    expect((by.get('Bash')?.tokens ?? 0) + (by.get('Read')?.tokens ?? 0)).toBe(3_000);
+    const resSum = (r.toolTokens ?? []).filter((t) => !t.deferred).reduce((s, t) => s + t.tokens, 0);
+    expect(resSum).toBe(5_400);
+  });
+
+  it('第三方常驻 MCP 补回到 MCP tools 分类；CLI 仍上报时不重复计数；启动时停用不补回', () => {
+    // 1. 第三方常驻 MCP：原无 MCP tools 分类则在 buffer/free 前新建
+    const third = toContextUsage(
+      {
+        maxTokens: 100_000,
+        totalTokens: 5_000,
+        categories: [
+          { name: 'Messages', tokens: 5_000, kind: 'used' },
+          { name: 'Free space', tokens: 95_000, kind: 'free' },
+        ],
+        mcpTools: [],
+      },
+      1,
+      {
+        liveDisabled: ['mcp__github__search'],
+        learnedToolTokens: new Map([['mcp__github__search', 800]]),
+      },
+    );
+    expect(third.usedTokens).toBe(5_800);
+    expect(third.categories).toEqual([
+      { name: 'Messages', tokens: 5_000, percent: expect.closeTo(5, 5) },
+      { name: 'MCP tools', tokens: 800, percent: expect.closeTo(0.8, 5) },
+      { name: 'Free space', tokens: 94_200, percent: expect.closeTo(94.2, 5) },
+    ]);
+    expect(third.toolTokens).toEqual([{ name: 'mcp__github__search', tokens: 800, inactive: true }]);
+
+    // 2. CLI 仍上报该 MCP 工具：不重复加总，但在 toolTokens 里仍标 inactive
+    const stillReported = toContextUsage(
+      {
+        maxTokens: 100_000,
+        totalTokens: 5_000,
+        categories: [
+          { name: 'System tools', tokens: 2_000, kind: 'used' },
+          { name: 'MCP tools', tokens: 920, kind: 'used' },
+        ],
+        mcpTools: [{ name: 'mcp__cosyee__delegate', serverName: 'cosyee', tokens: 920, isLoaded: true }],
+      },
+      1,
+      {
+        tools: ['Bash'],
+        disabledTools: ['mcp__cosyee__delegate'],
+        liveDisabled: ['mcp__cosyee__delegate'],
+        learnedToolTokens: new Map([['mcp__cosyee__delegate', 920]]),
+      },
+    );
+    expect(stillReported.usedTokens).toBe(5_000);
+    const dlg = stillReported.toolTokens?.find((t) => t.name === 'mcp__cosyee__delegate');
+    expect(dlg).toEqual({ name: 'mcp__cosyee__delegate', tokens: 920, inactive: true });
+
+    // 3. 启动时已停用（不在 liveDisabled）：即使 learnedToolTokens 有记录也不补回
+    const startDenied = toContextUsage(
+      {
+        maxTokens: 100_000,
+        totalTokens: 5_000,
+        categories: [{ name: 'System tools', tokens: 2_000, kind: 'used' }],
+        mcpTools: [],
+      },
+      1,
+      {
+        tools: ['Bash'],
+        disabledTools: ['mcp__cosyee__delegate'],
+        learnedToolTokens: new Map([['mcp__cosyee__delegate', 920]]),
+      },
+    );
+    expect(startDenied.usedTokens).toBe(5_000);
+    expect((startDenied.toolTokens ?? []).some((t) => t.name.startsWith('mcp__cosyee__'))).toBe(false);
+  });
+
+  it('liveDisabled 与 resetPending 透传：仅在非空 / true 时出现在结果中', () => {
+    const on = toContextUsage({}, 1, { liveDisabled: ['Bash', 'Bash', 'Agent'], resetPending: true });
+    expect(on.liveDisabled).toEqual(['Bash', 'Agent']);
+    expect(on.resetPending).toBe(true);
+
+    const offEmpty = toContextUsage({}, 1, { liveDisabled: [], resetPending: false });
+    expect('liveDisabled' in offEmpty).toBe(false);
+    expect('resetPending' in offEmpty).toBe(false);
+
+    const offAbsent = toContextUsage({}, 1, {});
+    expect('liveDisabled' in offAbsent).toBe(false);
+    expect('resetPending' in offAbsent).toBe(false);
+  });
 });

@@ -1068,3 +1068,37 @@ describe('delegate 委派按子代理展示', () => {
     expect(s.turns[0].steps.some((x) => x.kind === 'tool' && x.id === 'T3' && x.summary === 'delegate_agents: Explore')).toBe(true);
   });
 });
+
+describe('动态压缩与续接事件（Part C）', () => {
+  it('cosyee_user origin=compact-request / compact-presend 生成 local 轮并带对应状态文案', () => {
+    const s1 = applyEvents(
+      initState(),
+      [{ type: 'cosyee_user', text: '/compact keep goal', at: 1000, origin: 'compact-request' }],
+      1000,
+    );
+    expect(s1.turns[0]).toMatchObject({ local: true, status: 'understanding', statusText: '正在压缩上下文…' });
+
+    const s2 = applyEvents(
+      initState(),
+      [{ type: 'cosyee_user', text: '/compact', at: 2000, origin: 'compact-presend' }],
+      2000,
+    );
+    expect(s2.turns[0]).toMatchObject({ local: true, status: 'understanding', statusText: '发送前先压缩上下文' });
+  });
+
+  it('cosyee_user origin=continue 以及历史回放中等于 AUTO_CONTINUE_TEXT 的消息标为 note=continue', () => {
+    const autoText = 'The conversation was compacted at your request. Continue the task from the summary.';
+    const live = applyEvents(
+      initState(),
+      [{ type: 'cosyee_user', text: autoText, at: 1000, origin: 'continue' }],
+      1000,
+    );
+    expect(live.turns[0]).toMatchObject({ note: 'continue', userText: autoText });
+
+    const hist = fromHistory([
+      { type: 'user', timestamp: '2026-11-30T10:00:00.000Z', sessionId: 'S', message: { role: 'user', content: autoText } },
+      { type: 'assistant', timestamp: '2026-11-30T10:00:02.000Z', message: { id: 'm1', role: 'assistant', content: [{ type: 'text', text: '好的，继续。' }] } },
+    ]);
+    expect(hist.turns[0]).toMatchObject({ note: 'continue', answer: '好的，继续。' });
+  });
+});

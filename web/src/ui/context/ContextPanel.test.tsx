@@ -1026,3 +1026,77 @@ describe('ContextPanel 工具', () => {
     expect(titles).toEqual(['Skills', '工具', 'MCP', '视频']);
   });
 });
+
+describe('ContextPanel 工具/子代理生效方式（Part A）', () => {
+  it('dirty 时底部显示粘性操作条（新会话生效 / 实时生效 / 取消），hasEnable 时补充重建提示', () => {
+    const onCommit = vi.fn();
+    const onCancel = vi.fn();
+    const el = render(
+      <ContextPanel
+        usage={mockContextUsage}
+        loading={false}
+        onRefresh={() => undefined}
+        onCompact={() => undefined}
+        toolDraft={{ dirty: true, hasEnable: true, onCommit, onCancel }}
+      />,
+    );
+    const bar = el.querySelector('.cz-ctx__draft')!;
+    expect(bar).not.toBeNull();
+    expect(bar.textContent).toContain('新会话生效：已有会话保持原设置');
+    expect(bar.textContent).toContain('切换子代理模式 / 重新启用的工具，在会话下次压缩重建后才生效');
+
+    const btn = (label: string) => [...bar.querySelectorAll('button')].find((b) => b.textContent === label)!;
+    act(() => btn('新会话生效').click());
+    expect(onCommit).toHaveBeenLastCalledWith('new');
+    act(() => btn('实时生效').click());
+    expect(onCommit).toHaveBeenLastCalledWith('live');
+    act(() => btn('取消').click());
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it('profileStale 时显示「本会话仍使用修改前的设置」横幅与「应用到本会话」按钮', () => {
+    const onApplySession = vi.fn();
+    const el = render(
+      <ContextPanel
+        usage={{ ...mockContextUsage, profileStale: true }}
+        loading={false}
+        onRefresh={() => undefined}
+        onCompact={() => undefined}
+        toolDraft={{ dirty: false, onCommit: vi.fn(), onCancel: vi.fn(), onApplySession }}
+      />,
+    );
+    const banner = el.querySelector('.cz-ctx__stale-banner')!;
+    expect(banner).not.toBeNull();
+    expect(banner.textContent).toContain('本会话仍使用修改前的设置');
+    const applyBtn = banner.querySelector<HTMLButtonElement>('button')!;
+    expect(applyBtn.textContent).toBe('应用到本会话');
+    act(() => applyBtn.click());
+    expect(onApplySession).toHaveBeenCalledTimes(1);
+  });
+
+  it('inactive 工具显示「已停用，压缩后释放」标签与仍占用的 token；resetPending 时工具区显示重建提示', () => {
+    const usage: ContextUsage = {
+      ...mockContextUsage,
+      disabledTools: ['WebSearch'],
+      resetPending: true,
+      toolTokens: [
+        { name: 'Bash', tokens: 1200 },
+        { name: 'WebSearch', tokens: 850, inactive: true },
+      ],
+    };
+    const el = render(
+      <ContextPanel
+        usage={usage}
+        loading={false}
+        onRefresh={() => undefined}
+        onCompact={() => undefined}
+        tools={['Bash', 'WebSearch']}
+      />,
+    );
+    openFold(el, '工具');
+    expect(el.querySelector('.cz-ctx__note--pending')?.textContent).toContain('部分修改将在下次压缩后重建会话时生效');
+    const wsRow = [...el.querySelectorAll('.cz-ctx__tool')].find((r) => r.querySelector('.cz-ctx__row-label')?.textContent === 'WebSearch')!;
+    expect(wsRow.querySelector('.cz-ctx__tool-tag.is-inactive')?.textContent).toBe('已停用，压缩后释放');
+    expect(wsRow.querySelector('.cz-ctx__item-tokens')?.textContent).toBe('850');
+  });
+});

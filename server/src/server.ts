@@ -74,6 +74,7 @@ import { TAILSCALE_MODE, connectionAllowed, listenAddress, originAllowed, reques
 import { Sessions } from './sessions.js';
 import { Trash } from './trash.js';
 import { StopStore } from './stops.js';
+import { ToolProfiles } from './toolProfiles.js';
 import { ToolStatsStore } from './toolStats.js';
 import { CompactStatsStore } from './compactStats.js';
 import { DotState } from './state.js';
@@ -442,7 +443,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const agentToken = opts.agentToken ?? crypto.randomBytes(32).toString('hex');
   // 监听 0.0.0.0 或 tailscale 时 127.0.0.1 可达且通过 hostAllowed；监听指定非回环 IPv4 时用该 IP
   const agentApiHost = bindHost === '0.0.0.0' || bindHost === TAILSCALE_MODE ? '127.0.0.1' : bindHost;
+  const toolProfiles = new ToolProfiles(store.state, () => store.save());
   const manager = new Manager({
+    toolProfiles,
     onKiroTurnEnd: (id) => kiroBalanceCollector.poll(id),
     codexAccountKind: (id) => codexAccounts?.accountKind(id) ?? 'subscription',
     piAccountKind: (id) => piAccounts?.accountKind(id) ?? 'api',

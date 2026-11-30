@@ -1,9 +1,10 @@
 // 工作空间列表与持久化：~/.cosyee/state.json = { workspaces, current, unread }，原子写。
 import fs from 'node:fs';
 import path from 'node:path';
-import { DEFAULT_SUBAGENTS, DEFAULT_VIDEO_SETTINGS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SUBAGENT_MODES, isCosyeeSkill, type AccountMode, type DelegateBackendId, type DelegateEffort, type Effort, type ModelAlias, type SessionConfig, type SkillMode, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentTypeOverrides, type VideoSettings, type Workspace } from '@cosyee/shared';
+import { DEFAULT_SUBAGENTS, DEFAULT_VIDEO_SETTINGS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SUBAGENT_MODES, isCosyeeSkill, type AccountMode, type DelegateBackendId, type DelegateEffort, type Effort, type ModelAlias, type SessionConfig, type SkillMode, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentTypeOverrides, type ToolProfile, type VideoSettings, type Workspace } from '@cosyee/shared';
 import { DEFAULT_EVOLVE_SKILLS } from './evolve/skill.js';
 import { cosyeeHome, isSafeId, normalizeDir, pathKey } from './paths.js';
+import { ToolProfiles, type ToolProfileState } from './toolProfiles.js';
 
 export interface PersistedState {
   workspaces: Workspace[];
@@ -41,8 +42,16 @@ export interface PersistedState {
    * null = 不覆盖（沿用 ~/.claude/settings.json 或 CLI 默认）
    */
   compactWindow: number | null;
-  /** 子代理配置（全局）：类型（native / claude / agy / codex）及各自的默认模型与强度 */
+  /** 子代理配置（全局，旧版镜像字段：与 currentProfile 保持同步，兼容旧版本读取） */
   subagents: SubagentConfig;
+  /** 工具 / 子代理设置的版本化快照表（按 id 索引） */
+  toolProfiles: Record<string, ToolProfile>;
+  /** 当前全局生效的快照 id */
+  currentProfile: string;
+  /** 首次「新会话生效」提交前的旧全局快照 id（供未显式绑定的已有会话沿用）；null 表示全部一致 */
+  legacyProfile: string | null;
+  /** 会话 id → 绑定的快照 id（LRU） */
+  sessionProfiles: Record<string, string>;
   /**
    * 额外账号（默认账号 = 基础配置目录，不在列表里）；active 为 null 表示默认账号。
    * mode：switch = 切换模式（默认），parallel = 并行模式（只管主代理）。
@@ -312,7 +321,9 @@ const MODEL_ID_RE = /^[A-Za-z0-9._\[\]-]{1,100}$/;
 const IDENTITY_HASH_RE = /^[0-9a-f]{64}$/;
 
 function emptyState(): PersistedState {
-  return { workspaces: [], current: null, unread: {}, defaults: null, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveSkills: [...DEFAULT_EVOLVE_SKILLS], sessionConfigs: {}, forks: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], compactWindow: null, subagents: structuredClone(DEFAULT_SUBAGENTS), accounts: { list: [], active: null, mode: 'switch', sessions: {}, subagent: { claude: 'default' } }, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS } };
+  const subagents = structuredClone(DEFAULT_SUBAGENTS);
+  const profiles = ToolProfiles.migrate({ subagents, disabledTools: [], disabledAgents: [] });
+  return { workspaces: [], current: null, unread: {}, defaults: null, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveSkills: [...DEFAULT_EVOLVE_SKILLS], sessionConfigs: {}, forks: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, mode: 'switch', sessions: {}, subagent: { claude: 'default' } }, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS } };
 }
 
 function entries(v: unknown): [string, Record<string, unknown>][] {
@@ -403,6 +414,55 @@ function sanitize(raw: unknown): PersistedState {
   }
   s.compactWindow = sanitizeCompactWindow(o.compactWindow);
   s.subagents = migrateSubagents(o);
+  let rawProfiles: Partial<ToolProfileState> | undefined;
+  if (isPlainObj(o.toolProfiles) && typeof o.currentProfile === 'string') {
+    const toolProfiles: Record<string, ToolProfile> = {};
+    for (const [id, v] of Object.entries(o.toolProfiles)) {
+      if (!id || id.length > 64 || !isPlainObj(v)) continue;
+      const disabledTools: string[] = [];
+      if (Array.isArray(v.disabledTools)) {
+        for (const t of v.disabledTools) {
+          if (typeof t === 'string' && TOOL_NAME_RE.test(t) && !disabledTools.includes(t)) disabledTools.push(t);
+        }
+      }
+      const disabledAgents: string[] = [];
+      if (Array.isArray(v.disabledAgents)) {
+        for (const t of v.disabledAgents) {
+          if (typeof t === 'string' && AGENT_NAME_RE.test(t) && !disabledAgents.includes(t)) disabledAgents.push(t);
+        }
+      }
+      toolProfiles[id] = {
+        subagents: sanitizeSubagents(v.subagents),
+        disabledTools,
+        disabledAgents,
+      };
+    }
+    const sessionProfiles: Record<string, string> = {};
+    if (isPlainObj(o.sessionProfiles)) {
+      for (const [sid, pid] of Object.entries(o.sessionProfiles)) {
+        if (isSafeId(sid) && typeof pid === 'string') sessionProfiles[sid] = pid;
+      }
+    }
+    rawProfiles = {
+      toolProfiles,
+      currentProfile: o.currentProfile,
+      legacyProfile: typeof o.legacyProfile === 'string' ? o.legacyProfile : null,
+      sessionProfiles,
+    };
+  }
+  const migratedProfiles = ToolProfiles.migrate(
+    { subagents: s.subagents, disabledTools: s.disabledTools, disabledAgents: s.disabledAgents },
+    rawProfiles,
+  );
+  s.toolProfiles = migratedProfiles.toolProfiles;
+  s.currentProfile = migratedProfiles.currentProfile;
+  s.legacyProfile = migratedProfiles.legacyProfile;
+  s.sessionProfiles = migratedProfiles.sessionProfiles;
+  // 旧平铺字段保持为当前快照的镜像，兼容旧版客户端直接读取 state.json
+  const curProf = migratedProfiles.toolProfiles[migratedProfiles.currentProfile]!;
+  s.subagents = structuredClone(curProf.subagents);
+  s.disabledTools = [...curProf.disabledTools];
+  s.disabledAgents = [...curProf.disabledAgents];
   s.video = sanitizeVideoSettings(o.video, DEFAULT_VIDEO_SETTINGS);
   const acc = o.accounts as Record<string, unknown> | undefined;
   if (acc && typeof acc === 'object') {

@@ -2,8 +2,8 @@
 // 约定：对外的 applyXxx 都是不可变更新——先 openDraft 克隆最后一轮，在草稿上随意改，再 commit 生成新状态。
 // 簿记只服务当前这一轮，开新轮时整体重置，所以克隆的开销不随会话长度增长。
 
-import { DELEGATE_BG_MARKER } from '@cosyee/shared';
-import type { BackgroundTaskInfo, SessionMeta, SkillLoad, Step, SubagentRun, ThinkingStep, ToolStep, Turn, TurnStatus } from '@cosyee/shared';
+import { AUTO_CONTINUE_TEXT, DELEGATE_BG_MARKER } from '@cosyee/shared';
+import type { BackgroundTaskInfo, CosyeeUserEvent, SessionMeta, SkillLoad, Step, SubagentRun, ThinkingStep, ToolStep, Turn, TurnStatus } from '@cosyee/shared';
 import { arr, DELEGATE_TOOL, isLocalCommand, isSubagentTool, isObj, peekJsonString, statusLine, str, textOf, toolSummary, tryParse } from './util';
 import { normalizeForeignTool } from './foreignTool';
 import { parseUserText } from '../composer';
@@ -159,17 +159,33 @@ export function commit(s: ConvState, d: Draft): ConvState {
 
 // ───────────── 轮的创建与收尾 ─────────────
 
-export function makeTurn(index: number, text: string, at: number, extra?: { userId?: string; steer?: boolean }): Turn {
+export function makeTurn(
+  index: number,
+  text: string,
+  at: number,
+  extra?: { userId?: string; steer?: boolean; origin?: CosyeeUserEvent['origin'] },
+): Turn {
   const { userText, attachments } = parseUserText(text);
+  const origin = extra?.origin;
+  const isContinue = origin === 'continue' || userText.trim() === AUTO_CONTINUE_TEXT;
+  const isCompactOrigin = origin === 'compact-request' || origin === 'compact-presend';
+  const local = isCompactOrigin || isLocalCommand(text);
+  const statusText =
+    origin === 'compact-presend'
+      ? '发送前先压缩上下文'
+      : origin === 'compact-request'
+        ? '正在压缩上下文…'
+        : '正在理解问题';
   return {
     id: `t${index}`,
     ...(extra?.userId ? { userId: extra.userId } : {}),
     ...(extra?.steer ? { steer: true } : {}),
-    ...(isLocalCommand(text) ? { local: true } : {}),
+    ...(local ? { local: true } : {}),
+    ...(isContinue ? { note: 'continue' as const } : {}),
     userText,
     attachments,
     status: 'understanding',
-    statusText: '正在理解问题',
+    statusText,
     steps: [],
     answer: '',
     subagents: [],

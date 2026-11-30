@@ -54,6 +54,7 @@ export const TOOL_CATALOG: Record<string, ToolInfo> = {
   mcp__cosyee__delegate_stop: { purpose: 'Cosyee 自带：停止一个正在运行的委派任务。', note: '依赖 delegate。停用后模型不能自己停掉委派任务（你仍可在界面上点停止）。' },
   mcp__cosyee__delegate_status: { purpose: 'Cosyee 旧版工具：查询委派任务的状态和最近输出。新版改为任务结束时自动发完成通知，已不再注册。', note: '只出现在旧会话的统计里；停用与否对新会话没有影响。' },
   mcp__cosyee__delegate_result: { purpose: 'Cosyee 自带：凭完成通知里的 result_id 读取后台委派任务的完整结果。任务结束前没有 id，不能用来查进度。', note: '依赖 delegate。完成通知里只有 id、没有正文，停用后模型读不到后台任务的结果。' },
+  mcp__cosyee__request_compaction: { purpose: 'Cosyee 自带：让模型在合适阶段主动请求压缩上下文，压缩完成后自动继续当前任务。', note: '停用后模型不会主动触发压缩，仍会按自动压缩阈值兜底。' },
   Skill: { purpose: '调用 skill（加载其说明后照做）。', note: '停用后所有 skill 都无法由模型调用。' },
   SlashCommand: { purpose: '由模型执行斜杠命令。' },
   propose_skills: { purpose: '从重复出现的流程中提炼可复用的 skill 草案，供你审核。' },

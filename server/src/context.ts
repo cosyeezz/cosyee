@@ -1,8 +1,8 @@
 // get_context_usage 响应 -> 前端的 ContextUsage（换算规则见 shared/src/protocol.ts 与 spike/FINDINGS2.md B1 §4）。
 // skills / mcpServers 另外合并 system/init 的 skills、get_settings 的 effective.skillOverrides 与 mcp_status。
-import { DELEGATE_AUX_TOOL_NAMES, DELEGATE_TOOL_NAME, DELEGATE_TOOLS, MCP_SERVER } from './delegate/mcp.js';
+import { DELEGATE_AUX_TOOL_NAMES, DELEGATE_TOOL_NAME, DELEGATE_TOOLS, MCP_SERVER, REQUEST_COMPACTION_TOOL } from './delegate/mcp.js';
 import type { DiskSkill } from './skillsDisk.js';
-import { allocateLargestRemainder, classifyTools, type TranscriptToolState, weightOfTool } from './toolLoad.js';
+import { allocateLargestRemainder, classifyTools, STATIC_DEFERRED_TOOLS, type TranscriptToolState, weightOfTool } from './toolLoad.js';
 import { compareSkills, isCosyeeSkill, skillBase, type ContextMcpServer, type ContextSkill, type ContextUsage, type SkillMode, type ToolLoadEntry, type ToolLoadSource, type ToolTokenEntry } from '@cosyee/shared';
 
 type Raw = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
@@ -47,6 +47,12 @@ export interface ContextExtra {
   cachedDeferredTools?: readonly string[] | null;
   /** 源码模式下参与自我优化的内置 skill 名单；非源码模式为 null / undefined（不下发 evolve 字段） */
   evolveSkills?: readonly string[] | null;
+  /** 本会话运行中被停用、但定义仍在 wire 上占上下文的工具名（实时生效后、重建进程前） */
+  liveDisabled?: readonly string[] | null;
+  /** 等下一次压缩完成、会话空闲时重建进程以释放被停用工具的占用 */
+  resetPending?: boolean | null;
+  /** 本会话早先学到的单工具精确 token 数（用于补回运行中停用后 CLI 漏计的常驻 MCP 工具） */
+  learnedToolTokens?: ReadonlyMap<string, number> | null;
 }
 
 /** 描述原文的长度上限（防止异常大的 frontmatter 撑大每次下发的上下文数据） */
@@ -187,7 +193,7 @@ function buildMcpServers(mcpTools: { name: string; server: string; tokens: numbe
 
 /** Cosyee 自带 MCP 工具的定义原文（描述 + 参数 schema）：就是注册给 CLI 的那份，mcp_status 不带描述时用它 */
 const COSYEE_DEFS = new Map(
-  DELEGATE_TOOLS.map((t) => [t.name, `${t.description}
+  [...DELEGATE_TOOLS, REQUEST_COMPACTION_TOOL].map((t) => [t.name, `${t.description}
 
 input_schema: ${JSON.stringify(t.inputSchema, null, 2)}`]),
 );
@@ -200,11 +206,31 @@ function withCosyeeDefs(servers: ContextMcpServer[]): ContextMcpServer[] {
   );
 }
 
+function mcpServerOf(toolName: string): string {
+  if (!toolName.startsWith('mcp__')) return '';
+  const rest = toolName.slice(5);
+  const idx = rest.indexOf('__');
+  return idx > 0 ? rest.slice(0, idx) : '';
+}
+
 /** 不下发 path 等本机路径字段，只取名字与 token 数。 */
 export function toContextUsage(raw: Raw, at: number = Date.now(), extra: ContextExtra = {}): ContextUsage {
   const max = num(raw.maxTokens);
-  const used = num(raw.totalTokens);
+  const rawUsed = num(raw.totalTokens);
   const cats: Raw[] = Array.isArray(raw.categories) ? raw.categories : [];
+
+  const liveDisabledList: string[] = [];
+  const seenLiveDisabled = new Set<string>();
+  for (const n of extra.liveDisabled ?? []) {
+    if (typeof n === 'string' && n && !seenLiveDisabled.has(n)) {
+      seenLiveDisabled.add(n);
+      liveDisabledList.push(n);
+    }
+  }
+  const liveDisabledSet = new Set<string>(liveDisabledList);
+  if (liveDisabledSet.has(DELEGATE_TOOL_NAME)) {
+    for (const aux of DELEGATE_AUX_TOOL_NAMES) liveDisabledSet.add(aux);
+  }
 
   const categories: ContextUsage['categories'] = cats
     .filter((c) => c.kind === 'used' || c.kind === 'buffer' || c.kind === 'free')
@@ -284,6 +310,60 @@ export function toContextUsage(raw: Raw, at: number = Date.now(), extra: Context
     }
   }
 
+  // 运行中被 deny 的常驻（alwaysLoad）MCP 工具仍留在 wire 上占上下文，但 CLI 的 get_context_usage 会把它从 MCP 计数里丢掉；
+  // 若本会话早先学到过它的 token 数且 CLI 此次未再上报，则补回 usedTokens、对应分类与 toolTokens（标 inactive: true）。
+  const reportedMcpNames = new Set(mcpTools.map((t) => t.name));
+  const cachedDefSet = new Set(extra.cachedDeferredTools ?? []);
+  const isDeferredMcp = (name: string): boolean => {
+    if (extra.sessionToolLoad?.seenDelta) {
+      return extra.sessionToolLoad.deferred.has(name) && !extra.sessionToolLoad.loaded.has(name);
+    }
+    if (cachedDefSet.has(name)) return true;
+    return STATIC_DEFERRED_TOOLS.has(name);
+  };
+  const addedBackMcp: { name: string; isCosyee: boolean; tokens: number }[] = [];
+  let addedCosyeeResident = 0;
+  let addedOtherMcp = 0;
+  if (liveDisabledSet.size > 0 && extra.learnedToolTokens?.size) {
+    for (const name of liveDisabledSet) {
+      if (!name.startsWith('mcp__') || reportedMcpNames.has(name) || isDeferredMcp(name)) continue;
+      const tok = num(extra.learnedToolTokens.get(name));
+      if (tok <= 0) continue;
+      const isCosyee = mcpServerOf(name) === MCP_SERVER;
+      addedBackMcp.push({ name, isCosyee, tokens: tok });
+      if (isCosyee) addedCosyeeResident += tok;
+      else addedOtherMcp += tok;
+    }
+  }
+  const addedBackTotal = addedCosyeeResident + addedOtherMcp;
+  const used = rawUsed + addedBackTotal;
+  if (addedBackTotal > 0) {
+    const addToCategory = (catName: string, delta: number): void => {
+      if (delta <= 0) return;
+      const dst = categories.find((c) => c.name === catName);
+      if (dst) {
+        dst.tokens += delta;
+        dst.percent = max > 0 ? (dst.tokens / max) * 100 : null;
+        return;
+      }
+      const entry: ContextUsage['categories'][number] = {
+        name: catName,
+        tokens: delta,
+        percent: max > 0 ? (delta / max) * 100 : null,
+      };
+      const tailIdx = categories.findIndex((c) => c.name === 'Autocompact buffer' || c.name === 'Free space');
+      if (tailIdx >= 0) categories.splice(tailIdx, 0, entry);
+      else categories.push(entry);
+    };
+    addToCategory('System tools', addedCosyeeResident);
+    addToCategory('MCP tools', addedOtherMcp);
+    const free = categories.find((c) => c.name === 'Free space');
+    if (free) {
+      free.tokens = Math.max(0, free.tokens - addedBackTotal);
+      free.percent = max > 0 ? (free.tokens / max) * 100 : null;
+    }
+  }
+
   const agents = (Array.isArray(raw.agents) ? (raw.agents as Raw[]) : []).map((a) => ({
     name: String(a.agentType ?? a.name ?? ''),
     tokens: num(a.tokens),
@@ -292,7 +372,8 @@ export function toContextUsage(raw: Raw, at: number = Date.now(), extra: Context
   // 单个内置工具的占用：
   // 1. CLI 直接给了 systemTools / deferredBuiltinTools 时优先用精确值；
   // 2. 否则按加载分类（常驻 / 懒加载）+ 定义长度权重从「System tools」/「System tools (deferred)」合计分摊，
-  //    Cosyee 自带 MCP 工具先扣除并保留精确值，其余内置工具标 estimated: true。
+  //    Cosyee 自带 MCP 工具先扣除并保留精确值，其余内置工具标 estimated: true；
+  //    运行中被停用但仍在 wire 上的工具仍参与分摊并标 inactive: true。
   const toolTokens: ToolTokenEntry[] = [];
   const seenTool = new Set<string>();
   const pushCliTools = (list: unknown, isDeferred: boolean): void => {
@@ -300,7 +381,12 @@ export function toContextUsage(raw: Raw, at: number = Date.now(), extra: Context
       const name = typeof t?.name === 'string' ? t.name : '';
       if (!name || seenTool.has(name)) continue;
       seenTool.add(name);
-      toolTokens.push({ name, tokens: num(t.tokens), ...(isDeferred && t.isLoaded !== true ? { deferred: true as const } : {}) });
+      toolTokens.push({
+        name,
+        tokens: num(t.tokens),
+        ...(isDeferred && t.isLoaded !== true ? { deferred: true as const } : {}),
+        ...(liveDisabledSet.has(name) ? { inactive: true as const } : {}),
+      });
     }
   };
   pushCliTools(raw.systemTools, false);
@@ -313,18 +399,22 @@ export function toContextUsage(raw: Raw, at: number = Date.now(), extra: Context
   if (delegateDisabled) {
     for (const aux of DELEGATE_AUX_TOOL_NAMES) disabledSet.add(aux);
   }
-  // 合并 extra.tools 与 raw.mcpTools 里的 cosyee 工具，保证 delegate 辅助工具始终进入 toolLoad 分类
-  const enabledSet = new Set<string>();
-  for (const n of extra.tools ?? []) if (!disabledSet.has(n)) enabledSet.add(n);
-  for (const n of cosyeeMcpTokens.keys()) if (!disabledSet.has(n)) enabledSet.add(n);
-  const enabledTools = [...enabledSet];
-  const hasToolList = enabledTools.length > 0 || disabledSet.size > 0;
+  // 合并仍在 wire 上的工具：启用的内置工具、运行中被停用但未重建进程的内置工具、以及 raw.mcpTools / 补回的 cosyee 工具
+  const onWireSet = new Set<string>();
+  for (const n of extra.tools ?? []) if (!disabledSet.has(n) || liveDisabledSet.has(n)) onWireSet.add(n);
+  for (const n of cosyeeMcpTokens.keys()) if (!disabledSet.has(n) || liveDisabledSet.has(n)) onWireSet.add(n);
+  for (const n of liveDisabledSet) if (!n.startsWith('mcp__')) onWireSet.add(n);
+  for (const t of addedBackMcp) if (t.isCosyee) onWireSet.add(t.name);
+  const onWireTools = [...onWireSet];
+  const trulyDisabled = [...disabledSet].filter((n) => !onWireSet.has(n));
+  const hasToolList = onWireTools.length > 0 || trulyDisabled.length > 0;
   if (hasToolList) {
     const cosyeeLoadedMap = new Map<string, boolean>();
     for (const [k, v] of cosyeeMcpTokens) cosyeeLoadedMap.set(k, v.isLoaded);
+    for (const t of addedBackMcp) if (t.isCosyee && !cosyeeLoadedMap.has(t.name)) cosyeeLoadedMap.set(t.name, true);
     const classified = classifyTools({
-      enabled: enabledTools,
-      disabled: [...disabledSet],
+      enabled: onWireTools,
+      disabled: trulyDisabled,
       session: extra.sessionToolLoad,
       cachedDeferred: extra.cachedDeferredTools,
       cosyeeMcpLoaded: cosyeeLoadedMap,
@@ -334,7 +424,7 @@ export function toContextUsage(raw: Raw, at: number = Date.now(), extra: Context
 
     if (toolTokens.length === 0) {
       // 先放 Cosyee 自带工具的精确值（含 delegate 及其辅助工具）
-      for (const name of enabledTools) {
+      for (const name of onWireTools) {
         const cm = cosyeeMcpTokens.get(name);
         if (!cm || seenTool.has(name)) continue;
         seenTool.add(name);
@@ -345,7 +435,13 @@ export function toContextUsage(raw: Raw, at: number = Date.now(), extra: Context
           tokens: cm.tokens,
           ...(isDef ? { deferred: true as const } : {}),
           ...(isDef && info?.loaded ? { loaded: true as const } : {}),
+          ...(liveDisabledSet.has(name) ? { inactive: true as const } : {}),
         });
+      }
+      for (const t of addedBackMcp) {
+        if (!t.isCosyee || seenTool.has(t.name)) continue;
+        seenTool.add(t.name);
+        toolTokens.push({ name: t.name, tokens: t.tokens, inactive: true });
       }
 
       // 再按定义长度权重分摊内置工具（非 mcp__）
@@ -355,7 +451,7 @@ export function toContextUsage(raw: Raw, at: number = Date.now(), extra: Context
 
       const residentBuiltins: { name: string; weight: number }[] = [];
       const deferredBuiltins: { name: string; weight: number }[] = [];
-      for (const name of enabledTools) {
+      for (const name of onWireTools) {
         if (name.startsWith('mcp__') || seenTool.has(name)) continue;
         const info = toolLoad[name];
         if (info?.load === 'resident') residentBuiltins.push({ name, weight: weightOfTool(name, runtimeWeights) });
@@ -363,11 +459,16 @@ export function toContextUsage(raw: Raw, at: number = Date.now(), extra: Context
       }
 
       if (sysResCat && residentBuiltins.length > 0) {
-        const budget = Math.max(0, sysResCat.tokens - movedCosyeeResident);
+        const budget = Math.max(0, sysResCat.tokens - movedCosyeeResident - addedCosyeeResident);
         const alloc = allocateLargestRemainder(budget, residentBuiltins);
         for (const it of residentBuiltins) {
           seenTool.add(it.name);
-          toolTokens.push({ name: it.name, tokens: alloc.get(it.name) ?? 0, estimated: true });
+          toolTokens.push({
+            name: it.name,
+            tokens: alloc.get(it.name) ?? 0,
+            estimated: true,
+            ...(liveDisabledSet.has(it.name) ? { inactive: true as const } : {}),
+          });
         }
       }
       if (sysDefCat && deferredBuiltins.length > 0) {
@@ -382,10 +483,17 @@ export function toContextUsage(raw: Raw, at: number = Date.now(), extra: Context
             deferred: true,
             estimated: true,
             ...(info?.loaded ? { loaded: true as const } : {}),
+            ...(liveDisabledSet.has(it.name) ? { inactive: true as const } : {}),
           });
         }
       }
     }
+  }
+
+  for (const t of addedBackMcp) {
+    if (seenTool.has(t.name)) continue;
+    seenTool.add(t.name);
+    toolTokens.push({ name: t.name, tokens: t.tokens, inactive: true });
   }
 
   const threshold = raw.autoCompactThreshold;
@@ -395,7 +503,7 @@ export function toContextUsage(raw: Raw, at: number = Date.now(), extra: Context
   return {
     usedTokens: used,
     totalTokens: max,
-    percent: typeof raw.percentage === 'number' ? raw.percentage : max > 0 ? (used / max) * 100 : 0,
+    percent: addedBackTotal > 0 ? (max > 0 ? (used / max) * 100 : 0) : typeof raw.percentage === 'number' ? raw.percentage : max > 0 ? (used / max) * 100 : 0,
     categories,
     deferred,
     mcpTools,
@@ -415,6 +523,8 @@ export function toContextUsage(raw: Raw, at: number = Date.now(), extra: Context
     untilAutocompact,
     ...(raw.isAutoCompactEnabled !== false && typeof threshold === 'number' ? { autoCompactThreshold: threshold } : {}),
     compactWindow: extra.compactWindow ?? null,
+    ...(liveDisabledList.length ? { liveDisabled: liveDisabledList } : {}),
+    ...(extra.resetPending ? { resetPending: true } : {}),
     at,
   };
 }

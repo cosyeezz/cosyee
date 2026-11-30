@@ -108,6 +108,10 @@
   color: var(--text-3);
 }
 .cz-queue__tag--next { color: var(--accent); }
+.cz-queue__tag--compact {
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 12%, transparent);
+}
 .cz-queue__text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cz-queue__btn {
   flex: none;

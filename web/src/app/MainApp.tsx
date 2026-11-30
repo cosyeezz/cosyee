@@ -56,6 +56,7 @@ import { Composer, type ComposerHandle } from '../ui/composer/Composer';
 import { PromptPanel } from '../ui/prompt/PromptPanel';
 import { useSessionStream } from './useSessionStream';
 import { useSubagents } from './useSubagents';
+import { useToolDraft } from './useToolDraft';
 import { motionOK } from '../ui/motion/reduced';
 import { useCssHeight } from '../ui/layout/useCssHeight';
 import { NARROW_QUERY, useMediaQuery } from '../ui/layout/useMediaQuery';
@@ -351,8 +352,9 @@ export function MainApp() {
     window.setTimeout(() => setNotice((n) => (n === msg ? null : n)), 4000);
   }, []);
 
-  // 子代理（全局 + 按当前工作区读取项目级代理类型）：老服务端没有这个接口时不显示这一节
-  const { subagents, changeSubagents, refreshSubagents, toggleAgent: toggleSubagent } = useSubagents(flash, selCwd);
+  // 子代理（全局 + 按当前工作区读取项目级代理类型 + 带当前会话 id 判断是否仍用旧设置）：老服务端没有这个接口时不显示这一节
+  const activeSessionId = sel && !isDraft(sel) ? sel.id : null;
+  const { subagents, refreshSubagents, applySubagentState } = useSubagents(flash, selCwd, activeSessionId);
 
   // ───────────── 启动 ─────────────
 
@@ -697,7 +699,7 @@ export function MainApp() {
    * 会话流里没显示的本地命令轮（/compact、/model 等）也不列出
    */
   const rewindTargets = useMemo(
-    () => shownTurns.filter((t) => t.userId && !t.steer).map((t) => ({ id: t.userId!, text: t.userText })),
+    () => shownTurns.filter((t) => t.userId && !t.steer && !t.local && t.note !== 'continue').map((t) => ({ id: t.userId!, text: t.userText })),
     [shownTurns],
   );
   /** 进行中的 rewind 请求 id，用来对应 rewind.result */
@@ -1149,38 +1151,48 @@ export function MainApp() {
       .catch((e) => flash(`打开文件位置失败：${errText(e)}`));
   }, [sel, flash]);
 
-  // 内置工具开关：乐观更新；失败则提示并重新采集
-  const toggleTool = useCallback((name: string, enabled: boolean) => {
-    const id = sel?.id;
-    if (id) {
-      patch((v) => {
-        if (v.id !== id || !v.context) return;
-        const rest = (v.context.disabledTools ?? []).filter((n) => n !== name);
-        v.context = { ...v.context, disabledTools: enabled ? rest : [...rest, name] };
-      });
-    }
-    api.setTool(name, enabled)
-      .then(() => { if (name === 'mcp__cosyee__delegate') refreshSubagents(); })
-      .catch((e) => {
-        flash(`${enabled ? '启用' : '停用'}工具失败：${errText(e)}`);
-        refreshContext();
-      });
-  }, [sel, patch, flash, refreshContext, refreshSubagents]);
-
-  // 智能体开关：乐观更新上下文与子代理状态，走 POST /api/agents，成功后刷新子代理，失败回滚
-  const toggleAgent = useCallback((name: string, enabled: boolean) => {
-    const id = sel?.id;
-    if (id) {
-      patch((v) => {
-        if (v.id !== id || !v.context) return;
-        const rest = (v.context.disabledAgents ?? []).filter((n) => n !== name);
-        v.context = { ...v.context, disabledAgents: enabled ? rest : [...rest, name] };
-      });
-    }
-    void toggleSubagent(name, enabled).then((ok) => {
-      if (!ok) refreshContext();
-    });
-  }, [sel, patch, toggleSubagent, refreshContext]);
+  // 工具 / 子代理草稿：开关与子代理修改先写入补丁式草稿，点底部「新会话生效 / 实时生效」统一提交
+  const liveContext = sel && view?.id === sel.id ? view.context : null;
+  const toolDraft = useToolDraft(
+    {
+      subagents,
+      disabledTools: liveContext?.disabledTools ?? [],
+      disabledAgents: subagents?.disabledAgents ?? liveContext?.disabledAgents ?? [],
+    },
+    {
+      sessionId: activeSessionId,
+      cwd: selCwd,
+      onApplied: (res, apply) => {
+        applySubagentState(res.state);
+        const id = sel?.id;
+        if (id) {
+          patch((v) => {
+            if (v.id !== id || !v.context) return;
+            v.context = {
+              ...v.context,
+              disabledTools: res.disabledTools,
+              disabledAgents: res.disabledAgents,
+              ...(apply === 'live' || apply === 'session' ? { profileStale: false } : {}),
+            };
+          });
+        }
+        if (apply === 'live' || apply === 'session') refreshContext();
+      },
+      onError: (e) => flash(`应用设置失败：${errText(e)}`),
+    },
+  );
+  const toggleTool = toolDraft.setTool;
+  const toggleAgent = toolDraft.setAgent;
+  const overlayUsage = useMemo(
+    () => toolDraft.overlayContext(liveContext),
+    [toolDraft.overlayContext, liveContext],
+  );
+  const onCommitToolDraft = useCallback((apply: 'new' | 'live' | 'session') => {
+    void toolDraft.commit(apply).catch(() => {});
+  }, [toolDraft.commit]);
+  const onApplySessionProfile = useCallback(() => {
+    void toolDraft.commit('session', {}).catch(() => {});
+  }, [toolDraft.commit]);
 
   // MCP 开关：切换期间禁用该开关，等后端返回切换后的上下文
   const [mcpBusy, setMcpBusy] = useState<string | null>(null);
@@ -1682,7 +1694,7 @@ export function MainApp() {
         }
         context={
           <ContextPanel
-            usage={sel && view?.id === sel.id ? view.context : null}
+            usage={overlayUsage}
             cache={sel && view?.id === sel.id ? view.conv.meta.cache : undefined}
             turns={sel && view?.id === sel.id ? view.conv.turns : undefined}
             toolStats={toolStats}
@@ -1710,9 +1722,9 @@ export function MainApp() {
             accounts={accounts?.list}
             onJumpTurn={jumpToTurn}
             onOpenSubagent={onOpenSubagent}
-            subagents={subagents && {
-              state: subagents,
-              onChange: changeSubagents,
+            subagents={toolDraft.overlayState && {
+              state: toolDraft.overlayState,
+              onChange: toolDraft.setSubagents,
               modelList,
               modelMap,
               claudeModels: claudeSubagentModels,
@@ -1721,6 +1733,14 @@ export function MainApp() {
               onLoadDelegateModels: loadDelegateModels,
               sessionAgents: sel && view?.id === sel.id ? view.conv.meta.agents : undefined,
               onToggleAgent: toggleAgent,
+            }}
+            toolDraft={{
+              dirty: toolDraft.dirty,
+              busy: toolDraft.busy,
+              hasEnable: toolDraft.hasEnable,
+              onCommit: onCommitToolDraft,
+              onCancel: toolDraft.cancel,
+              onApplySession: activeSessionId ? onApplySessionProfile : undefined,
             }}
           />
         }

@@ -236,6 +236,24 @@ describe('ConversationView：模型切换与上下文压缩分隔提示', () => 
     const seq = Array.from(stepsEl.children).map((el) => (el.getAttribute('role') === 'separator' ? 'sep' : el.textContent?.includes('Bash: a') ? 'a' : el.textContent?.includes('Bash: b') ? 'b' : '?'));
     expect(seq).toEqual(['a', 'sep', 'b']);
   });
+
+  it('进行中的压缩轮显示「正在压缩上下文…」/「发送前先压缩上下文」；continue 轮渲染系统提示而非用户气泡', async () => {
+    const turns = [
+      makeTurn('t0', { local: true, userText: '/compact focus', status: 'understanding', statusText: '正在压缩上下文…', answer: '' }),
+      makeTurn('t1', { local: true, userText: '/compact', status: 'running', statusText: '发送前先压缩上下文', answer: '' }),
+      makeTurn('t2', { note: 'continue', userText: 'The conversation was compacted at your request. Continue the task from the summary.', answer: '继续处理' }),
+    ];
+    await mount({ turns });
+
+    const compacting = Array.from(host!.querySelectorAll('[data-kind="compacting"]')).map((el) => el.textContent);
+    expect(compacting).toEqual(['正在压缩上下文…', '发送前先压缩上下文']);
+
+    const cont = host!.querySelector('[data-kind="continue"]');
+    expect(cont?.textContent).toBe('已按模型请求压缩上下文，继续任务');
+    // 不会渲染任何用户气泡
+    expect(host!.querySelectorAll('.cz-flow__bubble')).toHaveLength(0);
+    expect(host!.textContent).toContain('继续处理');
+  });
 });
 
 describe('ConversationView：助手回复下方分支（onForkAfter）', () => {

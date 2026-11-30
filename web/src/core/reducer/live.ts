@@ -1,7 +1,7 @@
 // 实时事件：CLI stdout 的一行 JSON（原样转发）+ 后端合成的 cosyee_user。
 // 所有函数都是纯函数：不认识的事件原样返回 s，不抛错。
 
-import { classifyBackgroundTask, COSYEE_USAGE_SUBTYPE, delegateRouteOf, isCosyeeUsageEvent, parseDelegateNotification, type BackgroundTaskInfo, type CachePoint, type CliModelCost, type SessionMeta, type SubagentRun, type Turn } from '@cosyee/shared';
+import { classifyBackgroundTask, COSYEE_USAGE_SUBTYPE, delegateRouteOf, isCosyeeUsageEvent, parseDelegateNotification, type BackgroundTaskInfo, type CachePoint, type CliModelCost, type CosyeeUserEvent, type SessionMeta, type SubagentRun, type Turn } from '@cosyee/shared';
 import {
   addUserSkill,
   appendToolJson,
@@ -49,7 +49,12 @@ const scopeOf = (e: Record<string, unknown>): string => (typeof e.parent_tool_us
  * opts.id：消息 uuid（记为 Turn.userId；同 id 的轮已存在时不重复建，例如历史已含 steering 的 queued_command）；
  * opts.steer：steering 插话——UI 上同样是新的一轮，之后 CLI 的 result 落在最后这一轮上。
  */
-export function startTurn(s: ConvState, text: string, at: number, opts: { id?: string; steer?: boolean } = {}): ConvState {
+export function startTurn(
+  s: ConvState,
+  text: string,
+  at: number,
+  opts: { id?: string; steer?: boolean; origin?: CosyeeUserEvent['origin'] } = {},
+): ConvState {
   if (opts.id && s.turns.some((t) => t.userId === opts.id)) return s;
   let turns = s.turns;
   const last = turns[turns.length - 1];
@@ -59,7 +64,7 @@ export function startTurn(s: ConvState, text: string, at: number, opts: { id?: s
     delete c.persistentTasks;
     turns = [...turns.slice(0, -1), c];
   }
-  const turn = makeTurn(turns.length, text, at, { userId: opts.id, steer: opts.steer });
+  const turn = makeTurn(turns.length, text, at, { userId: opts.id, steer: opts.steer, origin: opts.origin });
   // 用户输入「/技能名 参数」：CLI 实时不回传正文，只记一条没有 body 的手动加载
   const cmd = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(text.trim());
   if (cmd && s.meta.skills?.includes(cmd[1]!)) addUserSkill(turn, cmd[1]!, (cmd[2] ?? '').trim());
@@ -419,8 +424,17 @@ function applyResult(s0: ConvState, e: Record<string, unknown>, now: number): Co
 export function applyLive(s: ConvState, e: unknown, now: number): ConvState {
   if (!isObj(e)) return s;
   switch (e.type) {
-    case 'cosyee_user':
-      return startTurn(s, str(e.text), typeof e.at === 'number' ? e.at : now, { id: str(e.id) || undefined, steer: e.mode === 'next' });
+    case 'cosyee_user': {
+      const origin =
+        e.origin === 'compact-request' || e.origin === 'compact-presend' || e.origin === 'continue'
+          ? e.origin
+          : undefined;
+      return startTurn(s, str(e.text), typeof e.at === 'number' ? e.at : now, {
+        id: str(e.id) || undefined,
+        steer: e.mode === 'next',
+        origin,
+      });
+    }
     case 'system':
       return applySystem(s, e, now);
     case 'stream_event':

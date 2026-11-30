@@ -29,7 +29,53 @@ export function isSubagentState(x: unknown): x is SubagentState {
 const hasAccount = (state: SubagentState, route: SubagentRoute | null | undefined): boolean =>
   !!route && state.accounts.some((a) => a.backend === route.backend && a.id === route.accountId);
 
-export function useSubagents(flash: (msg: string) => void, cwd?: string | null) {
+/**
+ * 纯函数：把本地修改后的子代理配置（以及可选的 delegate 停用状态 / 已关闭智能体名单）叠加到服务端快照上，
+ * 供乐观更新与 useToolDraft 共用。
+ */
+export function overlaySubagentState(
+  prev: SubagentState,
+  c: SubagentConfig,
+  opts?: { delegateDisabled?: boolean; disabledAgents?: string[] },
+): SubagentState {
+  // 若未显式告知 delegate 是否停用，沿用既有启发式：之前默认路线本身可用但仍退回原生时保持退回态
+  const toolDisabled =
+    opts?.delegateDisabled !== undefined
+      ? opts.delegateDisabled
+      : prev.config.mode === 'delegate'
+        && prev.effective === 'native'
+        && hasAccount(prev, prev.config.delegate.default);
+  const defaultOk = hasAccount(prev, c.delegate.default);
+  const effective: SubagentMode = c.mode === 'native' || toolDisabled || !defaultOk ? 'native' : 'delegate';
+  const nextFallbacks: Record<string, string> = {};
+  for (const [name, reason] of Object.entries(prev.routeFallbacks)) {
+    const nextRoute = c.delegate.agents?.[name];
+    if (!nextRoute) continue;
+    // 路线没变（比如只改了别的类型）：原因照旧（额度用完这类账号在也会退回的）；换了路线就等服务端重新判断
+    const prevRoute = prev.config.delegate.agents?.[name];
+    const same = !!prevRoute
+      && prevRoute.backend === nextRoute.backend
+      && prevRoute.accountId === nextRoute.accountId
+      && (prevRoute.model ?? null) === (nextRoute.model ?? null);
+    if (same || !hasAccount(prev, nextRoute)) nextFallbacks[name] = reason;
+  }
+  const fallbackReason =
+    effective === c.mode
+      ? undefined
+      : toolDisabled
+        ? (prev.fallbackReason ?? '委派工具已在工具面板停用')
+        : prev.fallbackReason;
+  return {
+    ...prev,
+    config: c,
+    effective,
+    routeFallbacks: nextFallbacks,
+    fallbackReason,
+    ...(opts?.disabledAgents !== undefined ? { disabledAgents: opts.disabledAgents } : {}),
+  };
+}
+
+export function useSubagents(flash: (msg: string) => void, cwd?: string | null, sessionId?: string | null) {
   const [subagents, setSubagents] = useState<SubagentState | null>(null);
   const seqRef = useRef(0);
   /** 本窗口正在进行的保存 / 开关请求数：进行中时忽略外部广播触发的刷新，避免旧值盖掉乐观更新或废掉在途保存 */
@@ -42,9 +88,14 @@ export function useSubagents(flash: (msg: string) => void, cwd?: string | null) 
     return () => { aliveRef.current = false; };
   }, []);
 
+  const querySubagents = useCallback(
+    () => (sessionId ? api.subagents(cwd, sessionId) : api.subagents(cwd)),
+    [cwd, sessionId],
+  );
+
   const fetchSubagents = useCallback(() => {
     const seq = ++seqRef.current;
-    api.subagents(cwd)
+    querySubagents()
       .then((s) => {
         if (!aliveRef.current || seq !== seqRef.current) return;
         if (isSubagentState(s)) {
@@ -53,19 +104,27 @@ export function useSubagents(flash: (msg: string) => void, cwd?: string | null) 
         }
       })
       .catch(() => {});
-  }, [cwd]);
+  }, [querySubagents]);
 
   const refreshSubagents = useCallback(() => {
     if (pendingSavesRef.current > 0) return;
     fetchSubagents();
   }, [fetchSubagents]);
 
+  /** 由外部提交（如 useToolDraft.commit）拿到最新服务端状态时直接写入，避免额外往返 */
+  const applySubagentState = useCallback((s: SubagentState) => {
+    if (!isSubagentState(s)) return;
+    ++seqRef.current;
+    confirmedRef.current = s;
+    setSubagents(s);
+  }, []);
+
   useEffect(() => {
     fetchSubagents();
   }, [fetchSubagents]);
 
   const rollback = useCallback((seq: number) => {
-    api.subagents(cwd)
+    querySubagents()
       .then((s) => {
         if (!aliveRef.current || seq !== seqRef.current) return;
         if (isSubagentState(s)) {
@@ -79,40 +138,12 @@ export function useSubagents(flash: (msg: string) => void, cwd?: string | null) 
         if (!aliveRef.current || seq !== seqRef.current) return;
         if (confirmedRef.current) setSubagents(confirmedRef.current);
       });
-  }, [cwd]);
+  }, [querySubagents]);
 
   const changeSubagents = useCallback((c: SubagentConfig) => {
     const seq = ++seqRef.current;
     pendingSavesRef.current += 1;
-    setSubagents((prev) => {
-      if (!prev) return prev;
-      // 若之前默认路线本身可用但仍退回原生（例如委派工具被停用），保持退回态等待服务端确认
-      const toolDisabled =
-        prev.config.mode === 'delegate'
-        && prev.effective === 'native'
-        && hasAccount(prev, prev.config.delegate.default);
-      const defaultOk = hasAccount(prev, c.delegate.default);
-      const effective: SubagentMode = c.mode === 'native' || toolDisabled || !defaultOk ? 'native' : 'delegate';
-      const nextFallbacks: Record<string, string> = {};
-      for (const [name, reason] of Object.entries(prev.routeFallbacks)) {
-        const nextRoute = c.delegate.agents?.[name];
-        if (!nextRoute) continue;
-        // 路线没变（比如只改了别的类型）：原因照旧（额度用完这类账号在也会退回的）；换了路线就等服务端重新判断
-        const prevRoute = prev.config.delegate.agents?.[name];
-        const same = !!prevRoute
-          && prevRoute.backend === nextRoute.backend
-          && prevRoute.accountId === nextRoute.accountId
-          && (prevRoute.model ?? null) === (nextRoute.model ?? null);
-        if (same || !hasAccount(prev, nextRoute)) nextFallbacks[name] = reason;
-      }
-      return {
-        ...prev,
-        config: c,
-        effective,
-        routeFallbacks: nextFallbacks,
-        fallbackReason: effective === c.mode ? undefined : prev.fallbackReason,
-      };
-    });
+    setSubagents((prev) => (prev ? overlaySubagentState(prev, c) : prev));
     api.saveSubagents(c, cwd)
       .then((r) => {
         pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
@@ -164,5 +195,5 @@ export function useSubagents(flash: (msg: string) => void, cwd?: string | null) 
       });
   }, [flash, fetchSubagents, rollback]);
 
-  return { subagents, changeSubagents, refreshSubagents, toggleAgent };
+  return { subagents, changeSubagents, refreshSubagents, toggleAgent, applySubagentState };
 }

@@ -1,6 +1,6 @@
 // 前端访问后端的唯一入口。UI 组件只调用这里的函数；开发阶段可以用 web/src/mock 下的数据代替。
 import type {
-  AgyAccountList, BrowserHistoryItem, BrowserMarks, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, AccountMode, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, LedgerBackend, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SkillContent, SkillMode, SpeechKind, SpeechStatus, SubagentConfig, SubagentState, TtsPrepared, SubagentCost, ToolStats, UsageInfo, VideoSettings, VideoStatus, Workspace,
+  AgyAccountList, BrowserHistoryItem, BrowserMarks, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, AccountMode, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, LedgerBackend, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SkillContent, SkillMode, SpeechKind, SpeechStatus, SubagentConfig, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, UsageInfo, VideoSettings, VideoStatus, Workspace,
 } from '@cosyee/shared';
 import { localPathHref } from '@cosyee/shared';
 import type {
@@ -156,10 +156,24 @@ export const api = {
     const qs = q(p);
     return req<CliModelList | null>('GET', `/api/models${qs ? `?${qs}` : ''}`);
   },
-  /** 子代理配置与本机可用状态（全局；传 cwd 时附带该项目级智能体） */
-  subagents: (cwd?: string | null) => req<SubagentState>('GET', `/api/subagents${cwd ? `?${q({ cwd })}` : ''}`),
+  /** 子代理配置与本机可用状态（全局；传 cwd 时附带该项目级智能体；传 sessionId 时附带该会话是否仍用旧设置） */
+  subagents: (cwd?: string | null, sessionId?: string | null) => {
+    const p: Record<string, string> = {};
+    if (cwd) p.cwd = cwd;
+    if (sessionId) p.sessionId = sessionId;
+    const qs = q(p);
+    return req<SubagentState>('GET', `/api/subagents${qs ? `?${qs}` : ''}`);
+  },
   saveSubagents: (c: SubagentConfig, cwd?: string | null) =>
     req<{ ok: true; state: SubagentState }>('POST', `/api/subagents${cwd ? `?${q({ cwd })}` : ''}`, c),
+  /** 提交工具 / 子代理设置补丁（new = 仅新会话生效；live = 所有会话实时生效；session = 仅应用到指定会话） */
+  applyToolProfile: (patch: ToolProfilePatch, apply: ToolProfileApply, sessionId?: string | null, cwd?: string | null) =>
+    req<{ ok: true; state: SubagentState; disabledTools: string[]; disabledAgents: string[] }>('POST', '/api/tool-profile', {
+      patch,
+      apply,
+      ...(sessionId ? { sessionId } : {}),
+      ...(cwd ? { cwd } : {}),
+    }),
   /** 委派后端的可用模型；后端未安装 / 未登录时抛错 */
   /** 委派后端的模型列表：backend 缺省为 agy，account 缺省为该后端当前账号 */
   delegateModels: (o: { backend?: DelegateBackendId; account?: string | null; refresh?: boolean } = {}) => {

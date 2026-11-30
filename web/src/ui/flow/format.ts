@@ -180,6 +180,15 @@ export function getStatusLine(turn: Turn, now: number = Date.now()): StatusLine 
               : '等待后台任务';
         return { kind: 'active', phase: 'waiting', text, meta: parts.join(' · '), ...(desc ? { title: text } : {}) };
       }
+      // 进行中的 /compact 本地轮（宿主触发或手动）：显示压缩文案
+      if (isActiveCompactTurn(turn)) {
+        return {
+          kind: 'active',
+          phase: 'understanding',
+          text: compactTurnLabel(turn),
+          meta: parts.join(' · '),
+        };
+      }
       // 委派子代理（Agent 工具调用）与文字同等对待：显示最新的那个，同样用文字图标
       const line = latestOutputLine(turn);
       return line
@@ -235,11 +244,35 @@ export function getLiveText(turn: Pick<Turn, 'answer' | 'steps' | 'status'>, exp
   return '';
 }
 
+/** 进行中的 /compact 轮（模型请求压缩、发送前压缩或手动 /compact） */
+export function isActiveCompactTurn(turn: Pick<Turn, 'local' | 'status' | 'userText'>): boolean {
+  return (
+    turn.local === true &&
+    isTurnActive(turn) &&
+    /^\/compact(?:\s|$)/i.test(turn.userText.trim())
+  );
+}
+
+/** 进行中的压缩轮文案：发送前压缩显示「发送前先压缩上下文」，其余显示「正在压缩上下文…」 */
+export function compactTurnLabel(turn: Pick<Turn, 'statusText'>): string {
+  return turn.statusText === '发送前先压缩上下文' ? '发送前先压缩上下文' : '正在压缩上下文…';
+}
+
 /**
  * 整轮不渲染：CLI 自己处理的本地命令（/compact、/model 等，见 reducer 的 isLocalCommand），
- * 且确认没有产生任何模型内容。带内容的一律照常显示——命令名单万一收错，这一轮也不会凭空消失。
+ * 且确认没有产生任何模型内容。带内容、进行中的压缩轮、以及续接系统提示轮一律不隐藏。
  */
-export function isHiddenTurn(turn: Pick<Turn, 'local' | 'steps' | 'answer' | 'subagents' | 'skills'>): boolean {
+export function isHiddenTurn(
+  turn: Pick<Turn, 'local' | 'steps' | 'answer' | 'subagents' | 'skills'> & Partial<Pick<Turn, 'status' | 'userText' | 'note'>>,
+): boolean {
+  if (turn.note === 'continue') return false;
+  if (
+    turn.status !== undefined &&
+    turn.userText !== undefined &&
+    isActiveCompactTurn({ local: turn.local, status: turn.status, userText: turn.userText })
+  ) {
+    return false;
+  }
   return (
     turn.local === true &&
     turn.steps.length === 0 &&

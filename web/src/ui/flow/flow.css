@@ -914,3 +914,24 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* 进行中的上下文压缩提示与续接系统提示（只动 transform / opacity，不跟随减少动态效果） */
+.cz-flow__divider--compacting {
+  color: var(--text-2);
+  transition: opacity var(--dur) var(--ease), transform var(--dur) var(--ease);
+}
+@starting-style { .cz-flow__divider--compacting { opacity: 0; transform: translateY(4px); } }
+.cz-flow__compact-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--accent);
+  animation: cz-flow-compact-pulse 1.4s var(--ease) infinite;
+}
+@keyframes cz-flow-compact-pulse {
+  0%, 100% { opacity: .35; transform: scale(.85); }
+  50% { opacity: 1; transform: scale(1.1); }
+}
+.cz-flow__divider--note {
+  color: var(--text-3);
+}

@@ -158,6 +158,45 @@ describe('REST', () => {
     const persisted = JSON.parse(fs.readFileSync(path.join(tmp, 'state.json'), 'utf8')) as { subagents: unknown };
     expect(persisted.subagents).toEqual(next);
   });
+
+  it('POST /api/tool-profile 与 GET /api/subagents?sessionId：参数校验与生效方式', async () => {
+    const post = (b: unknown) =>
+      fetch(`${base}/api/tool-profile`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify(b) });
+
+    // 非法 apply / patch / sessionId / 工具名 / 智能体名 / 委派辅助工具
+    expect((await post({ patch: {}, apply: 'bad' })).status).toBe(400);
+    expect((await post({ patch: null, apply: 'live' })).status).toBe(400);
+    expect((await post({ patch: {}, apply: 'session' })).status).toBe(400);
+    expect((await post({ patch: {}, apply: 'session', sessionId: '../evil' })).status).toBe(400);
+    expect((await post({ patch: { tools: { mcp__other__x: false } }, apply: 'live' })).status).toBe(400);
+    expect((await post({ patch: { tools: { mcp__cosyee__delegate_result: false } }, apply: 'live' })).status).toBe(400);
+    expect((await post({ patch: { agents: { 'bad(name)': false } }, apply: 'live' })).status).toBe(400);
+    expect((await post({ patch: { subagents: { mode: 'bad' } }, apply: 'live' })).status).toBe(400);
+    expect((await fetch(`${base}/api/subagents?sessionId=../evil`, { headers: auth })).status).toBe(400);
+
+    // new 生效：未知已有会话 sessionStale = true；session 生效后变为 false
+    const sid = '22222222-2222-4222-8222-222222222222';
+    const rNew = await post({ patch: { tools: { WebFetch: false }, agents: { Explore: false } }, apply: 'new', sessionId: sid });
+    expect(rNew.status).toBe(200);
+    const jNew = (await rNew.json()) as { ok: boolean; disabledTools: string[]; disabledAgents: string[]; state: { sessionStale?: boolean } };
+    expect(jNew.ok).toBe(true);
+    expect(jNew.disabledTools).toContain('WebFetch');
+    expect(jNew.disabledAgents).toContain('Explore');
+    expect(jNew.state.sessionStale).toBe(true);
+
+    const subStale = (await (await fetch(`${base}/api/subagents?sessionId=${sid}`, { headers: auth })).json()) as { sessionStale?: boolean };
+    expect(subStale.sessionStale).toBe(true);
+
+    const rSess = await post({ patch: {}, apply: 'session', sessionId: sid });
+    expect(rSess.status).toBe(200);
+    const jSess = (await rSess.json()) as { ok: boolean; state: { sessionStale?: boolean } };
+    expect(jSess.ok).toBe(true);
+    expect(jSess.state.sessionStale).toBeUndefined();
+
+    // 清理：live 恢复
+    const rLive = await post({ patch: { tools: { WebFetch: true }, agents: { Explore: true } }, apply: 'live' });
+    expect(rLive.status).toBe(200);
+  });
   it('subagents 端到端：老 state.json 自动迁移 + 并发快速切换保持磁盘与内存一致', async () => {
     const sf = path.join(tmp, 'state-subagents-e2e.json');
     const agyDir = path.join(tmp, 'agy-e2e');

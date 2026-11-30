@@ -9,10 +9,28 @@ import type { DelegateCtx, DelegateJobs } from './jobs.js';
 
 export const MCP_SERVER = 'cosyee';
 export const DELEGATE_TOOL_NAME = 'mcp__cosyee__delegate';
+export const REQUEST_COMPACTION_TOOL_NAME = 'mcp__cosyee__request_compaction';
 
 /** 直接加载，不经 ToolSearch */
 const ALWAYS_LOAD = { 'anthropic/alwaysLoad': true };
 const READ_ONLY = { readOnlyHint: true };
+
+export const REQUEST_COMPACTION_TOOL = {
+  name: 'request_compaction',
+  description:
+    'Compact this conversation into a summary to free context. After calling, end your turn with a one-line status; you will be prompted to continue from the summary.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      focus: {
+        type: 'string',
+        description: 'What the summary must keep: goal, decisions, files changed, open problems, next steps.',
+      },
+    },
+    required: ['focus'],
+  },
+  _meta: ALWAYS_LOAD,
+};
 
 export function delegateTool(agents: DelegateAgent[]) {
   const others = agentNamesLine(agents);
@@ -189,24 +207,42 @@ export type RunFn = (o: BackendRunOptions) => Promise<BackendResult>;
 
 const toolError = (text: string): Json => ({ content: [{ type: 'text', text }], isError: true });
 
+export interface CosyeeMcpExtraTool {
+  def: Json;
+  call(args: Json, meta: { toolUseId: string | undefined }): Promise<Json>;
+}
+
 export class CosyeeMcp {
   private readonly jobs: DelegateJobs;
   private readonly ctx: () => DelegateCtx;
   private readonly getAgents: () => DelegateAgent[];
+  private readonly extra: CosyeeMcpExtraTool[];
   /** 进行中的 tools/call（前台调用）：JSON-RPC id -> 取消器 */
   private inflight = new Map<string, AbortController>();
 
   /** jobs：任务状态机（共享、长寿）；ctx：每次调用时读取工作目录 / 后端 / 默认模型 / 智能体范围；agents 缺省时每次 tools/list 按 ctx().agents 动态扫描 */
-  constructor(o: { jobs: DelegateJobs; ctx: () => DelegateCtx; agents?: DelegateAgent[] | (() => DelegateAgent[]) }) {
+  constructor(o: {
+    jobs: DelegateJobs;
+    ctx: () => DelegateCtx;
+    agents?: DelegateAgent[] | (() => DelegateAgent[]);
+    extra?: CosyeeMcpExtraTool[];
+  }) {
     this.jobs = o.jobs;
     this.ctx = o.ctx;
+    this.extra = o.extra ?? [];
     const raw = o.agents;
     this.getAgents =
       typeof raw === 'function'
         ? raw
         : Array.isArray(raw)
           ? () => raw
-          : () => listAgents(this.ctx().agents);
+          : () => {
+              try {
+                return listAgents(this.ctx().agents);
+              } catch {
+                return BUILTIN_AGENTS;
+              }
+            };
   }
 
   async handle(msg: Json): Promise<Json> {
@@ -228,7 +264,14 @@ export class CosyeeMcp {
         });
       case 'tools/list':
         return ok({
-          tools: [delegateTool(this.getAgents()), DELEGATE_SEND_TOOL, DELEGATE_STOP_TOOL, DELEGATE_RESULT_TOOL, DELEGATE_AGENTS_TOOL],
+          tools: [
+            delegateTool(this.getAgents()),
+            DELEGATE_SEND_TOOL,
+            DELEGATE_STOP_TOOL,
+            DELEGATE_RESULT_TOOL,
+            DELEGATE_AGENTS_TOOL,
+            ...this.extra.map((e) => e.def),
+          ],
         });
       case 'tools/call':
         return ok(await this.call(id, params));
@@ -244,10 +287,18 @@ export class CosyeeMcp {
 
   private async call(id: string | number, params: Json): Promise<Json> {
     const name = String(params.name);
-    if (!DELEGATE_TOOLS.some((t) => t.name === name)) return toolError(`未知工具: ${name}`);
     const a: Json = params.arguments && typeof params.arguments === 'object' ? params.arguments : {};
     const meta: Json = params._meta && typeof params._meta === 'object' ? params._meta : {};
     const toolUseId = typeof meta['claudecode/toolUseId'] === 'string' ? meta['claudecode/toolUseId'] : '';
+    const extraTool = this.extra.find((e) => e.def?.name === name);
+    if (extraTool) {
+      try {
+        return await extraTool.call(a, { toolUseId: toolUseId || undefined });
+      } catch (e) {
+        return toolError(e instanceof Error ? e.message : String(e));
+      }
+    }
+    if (!DELEGATE_TOOLS.some((t) => t.name === name)) return toolError(`未知工具: ${name}`);
     const key = String(id);
     const ctl = new AbortController();
     this.inflight.set(key, ctl);

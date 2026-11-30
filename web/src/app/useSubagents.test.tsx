@@ -4,7 +4,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { DEFAULT_SUBAGENTS, type SubagentAccountOption, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentState } from '@cosyee/shared';
 import { api } from '../core/api';
-import { isSubagentState, useSubagents } from './useSubagents';
+import { isSubagentState, overlaySubagentState, useSubagents } from './useSubagents';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -56,17 +56,18 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function mountHook(flash = vi.fn(), initialCwd?: string | null) {
+function mountHook(flash = vi.fn(), initialCwd?: string | null, initialSessionId?: string | null) {
   let current!: ReturnType<typeof useSubagents>;
-  function Harness({ cwd }: { cwd?: string | null }) {
-    current = useSubagents(flash, cwd);
+  function Harness({ cwd, sessionId }: { cwd?: string | null; sessionId?: string | null }) {
+    current = useSubagents(flash, cwd, sessionId);
     return null;
   }
-  act(() => root!.render(<Harness cwd={initialCwd} />));
+  act(() => root!.render(<Harness cwd={initialCwd} sessionId={initialSessionId} />));
   return {
     get: () => current,
     flash,
-    setCwd: (nextCwd?: string | null) => act(() => root!.render(<Harness cwd={nextCwd} />)),
+    setCwd: (nextCwd?: string | null, nextSessionId?: string | null) =>
+      act(() => root!.render(<Harness cwd={nextCwd} sessionId={nextSessionId} />)),
   };
 }
 
@@ -275,5 +276,29 @@ describe('useSubagents', () => {
     await flush();
     expect(getSpy).toHaveBeenCalledTimes(2);
     expect(h.get().subagents?.config.delegate.default).toEqual(agyRoute);
+  });
+
+  it('传 sessionId 时带给 api.subagents，且支持 applySubagentState 直接写入服务端状态', async () => {
+    const getSpy = vi.spyOn(api, 'subagents').mockResolvedValue(mkState('native', { sessionStale: true }));
+    const h = mountHook(vi.fn(), 'F:\\proj-a', 'sess-1');
+    await flush();
+    expect(getSpy).toHaveBeenLastCalledWith('F:\\proj-a', 'sess-1');
+    expect(h.get().subagents?.sessionStale).toBe(true);
+
+    const fresh = mkState('delegate', { config: mkCfg('delegate', claudeRoute), sessionStale: false });
+    act(() => h.get().applySubagentState(fresh));
+    expect(h.get().subagents).toEqual(fresh);
+  });
+
+  it('overlaySubagentState 纯函数正确计算 delegate 停用退回与 disabledAgents 叠加', () => {
+    const base = mkState('native', { disabledAgents: ['Plan'] });
+    const nextCfg = mkCfg('delegate', claudeRoute);
+    const ok = overlaySubagentState(base, nextCfg, { delegateDisabled: false, disabledAgents: ['Explore'] });
+    expect(ok.effective).toBe('delegate');
+    expect(ok.disabledAgents).toEqual(['Explore']);
+
+    const blocked = overlaySubagentState(base, nextCfg, { delegateDisabled: true });
+    expect(blocked.effective).toBe('native');
+    expect(blocked.fallbackReason).toBe('委派工具已在工具面板停用');
   });
 });

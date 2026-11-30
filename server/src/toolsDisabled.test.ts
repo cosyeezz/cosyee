@@ -1,5 +1,6 @@
 // 内置工具的启用 / 停用：POST /api/tools 校验、落盘、启动时经 --settings 的 permissions.deny 下发、
 // 运行中经 apply_flag_settings 整体替换，并随上下文用量带给前端。用假 claude 记录收到的参数与控制请求。
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -17,7 +18,10 @@ const saved: Record<string, string | undefined> = {};
 
 const FAKE = String.raw`
 const fs = require('fs');
-fs.appendFileSync(process.env.FAKE_LOG, 'ARGS ' + JSON.stringify(process.argv.slice(2)) + '\n');
+const argv = process.argv.slice(2);
+const sidIdx = argv.indexOf('--session-id') >= 0 ? argv.indexOf('--session-id') : argv.indexOf('--resume');
+const sid = sidIdx >= 0 ? argv[sidIdx + 1] : '';
+fs.appendFileSync(process.env.FAKE_LOG, 'ARGS ' + JSON.stringify(argv) + '\n');
 let buf = '';
 process.stdin.on('data', (d) => {
   buf += d;
@@ -25,9 +29,14 @@ process.stdin.on('data', (d) => {
   while ((i = buf.indexOf('\n')) >= 0) {
     const line = buf.slice(0, i); buf = buf.slice(i + 1);
     let m; try { m = JSON.parse(line); } catch { continue; }
+    if (m.type === 'user') {
+      process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: false }) + '\n');
+      continue;
+    }
     if (m.type !== 'control_request') continue;
     const sub = m.request.subtype;
     fs.appendFileSync(process.env.FAKE_LOG, 'CTRL ' + sub + ' ' + JSON.stringify(m.request.settings || null) + '\n');
+    fs.appendFileSync(process.env.FAKE_LOG, 'SCTRL ' + sid + ' ' + sub + ' ' + JSON.stringify(m.request.settings || null) + '\n');
     let body = {};
     if (sub === 'get_context_usage') body = { categories: [], totalTokens: 10, maxTokens: 100, percentage: 10 };
     process.stdout.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response: body } }) + '\n');
@@ -139,26 +148,37 @@ describe('POST /api/tools', () => {
       expect((await post('/api/tools', { name: aux, enabled: false })).status).toBe(400);
     }
 
-    // 模拟历史 state.json 中残留了单独停用的 delegate_result
-    await post('/api/subagents', {
-      ...structuredClone(DEFAULT_SUBAGENTS),
-      mode: 'delegate',
-      delegate: { default: { backend: 'claude', accountId: 'default', model: null, effort: null } },
-    });
-    srv.store.state.disabledTools = ['mcp__cosyee__delegate_result', 'Glob'];
-    const r = await post('/api/tools', { name: 'Glob', enabled: true });
-    expect(r.status).toBe(200);
-    const last = JSON.parse(
-      log().filter((l) => l.startsWith('CTRL apply_flag_settings ')).pop()!.slice('CTRL apply_flag_settings '.length),
-    ) as { permissions: { deny: string[] } };
-    // 委派模式下辅助工具跟随 delegate 一起放行，不被 deny
-    expect(last.permissions.deny).toEqual([...NATIVE_SUBAGENT_TOOLS]);
-    expect(last.permissions.deny).not.toContain('mcp__cosyee__delegate_result');
+    try {
+      // 切到委派模式并起一个新会话（E6：已启动的 native 进程保持 native，新会话以 delegate 启动）
+      await post('/api/subagents', {
+        ...structuredClone(DEFAULT_SUBAGENTS),
+        mode: 'delegate',
+        delegate: { default: { backend: 'claude', accountId: 'default', model: null, effort: null } },
+      });
+      const dlgSid = '0b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9a91';
+      await post(`/api/context/${dlgSid}/refresh`, { cwd, draft: true });
 
-    // 重新启用 delegate 时顺手清理残留的辅助工具停用项
-    const cleaned = (await (await post('/api/tools', { name: 'mcp__cosyee__delegate', enabled: true })).json()) as { disabledTools: string[] };
-    expect(cleaned.disabledTools).toEqual([]);
-    await post('/api/subagents', structuredClone(DEFAULT_SUBAGENTS));
+      // 模拟历史 state.json 中残留了单独停用的 delegate_result
+      srv.store.state.toolProfiles[srv.store.state.currentProfile]!.disabledTools = ['mcp__cosyee__delegate_result', 'Glob'];
+      srv.store.state.disabledTools = ['mcp__cosyee__delegate_result', 'Glob'];
+      const r = await post('/api/tools', { name: 'Glob', enabled: true });
+      expect(r.status).toBe(200);
+      const lastForDlg = JSON.parse(
+        log()
+          .filter((l) => l.startsWith(`SCTRL ${dlgSid} apply_flag_settings `))
+          .pop()!
+          .slice(`SCTRL ${dlgSid} apply_flag_settings `.length),
+      ) as { permissions: { deny: string[] } };
+      // 委派模式下辅助工具跟随 delegate 一起放行，不被 deny
+      expect(lastForDlg.permissions.deny).toEqual([...NATIVE_SUBAGENT_TOOLS]);
+      expect(lastForDlg.permissions.deny).not.toContain('mcp__cosyee__delegate_result');
+
+      // 重新启用 delegate 时顺手清理残留的辅助工具停用项
+      const cleaned = (await (await post('/api/tools', { name: 'mcp__cosyee__delegate', enabled: true })).json()) as { disabledTools: string[] };
+      expect(cleaned.disabledTools).toEqual([]);
+    } finally {
+      await post('/api/subagents', structuredClone(DEFAULT_SUBAGENTS));
+    }
   }, 30_000);
 
   it('探测进程收不到 init：上下文带上落盘的 knownTools', async () => {
@@ -170,8 +190,10 @@ describe('POST /api/tools', () => {
 });
 
 describe('POST /api/agents', () => {
-  const applies = () =>
-    log().filter((l) => l.startsWith('CTRL apply_flag_settings ')).map((l) => JSON.parse(l.slice('CTRL apply_flag_settings '.length)) as { permissions: { deny: string[] } });
+  const appliesForSid = () =>
+    log()
+      .filter((l) => l.startsWith(`SCTRL ${SID} apply_flag_settings `))
+      .map((l) => JSON.parse(l.slice(`SCTRL ${SID} apply_flag_settings `.length)) as { permissions: { deny: string[] } });
 
   it('校验：含括号 / 空白的名字与非布尔 enabled 返回 400', async () => {
     expect((await post('/api/agents', { name: 'a(b)', enabled: false })).status).toBe(400);
@@ -184,7 +206,7 @@ describe('POST /api/agents', () => {
     const r = await post('/api/agents', { name: 'Explore', enabled: false });
     expect(r.status).toBe(200);
     expect(((await r.json()) as { disabledAgents: string[] }).disabledAgents).toEqual(['Explore']);
-    expect(applies().pop()?.permissions.deny).toEqual(['Glob', 'Agent(Explore)', ...DELEGATE_TOOL_NAMES]);
+    expect(appliesForSid().pop()?.permissions.deny).toEqual(['Glob', 'Agent(Explore)', ...DELEGATE_TOOL_NAMES]);
     await vi.waitFor(() => {
       const o = JSON.parse(fs.readFileSync(stateFile, 'utf8')) as { disabledAgents?: string[] };
       expect(o.disabledAgents).toEqual(['Explore']);
@@ -199,9 +221,9 @@ describe('POST /api/agents', () => {
     expect(settings.permissions?.deny).toEqual(['Glob', 'Agent(Explore)', ...DELEGATE_TOOL_NAMES]);
 
     await post('/api/agents', { name: 'Explore', enabled: true });
-    expect(applies().pop()?.permissions.deny).toEqual(['Glob', ...DELEGATE_TOOL_NAMES]);
+    expect(appliesForSid().pop()?.permissions.deny).toEqual(['Glob', ...DELEGATE_TOOL_NAMES]);
     await post('/api/tools', { name: 'Glob', enabled: true });
-    expect(applies().pop()?.permissions.deny).toEqual([...DELEGATE_TOOL_NAMES]);
+    expect(appliesForSid().pop()?.permissions.deny).toEqual([...DELEGATE_TOOL_NAMES]);
   }, 30_000);
 });
 
@@ -229,13 +251,12 @@ describe('POST /api/subagents', () => {
     expect((await refresh('0b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9a14')).nativeAgents).toBe(true);
   }, 30_000);
 
-  it('切到 claude / agy 后落盘并立即停用整个 Agent、放行 delegate；新进程启动就带上；切回 native 后恢复', async () => {
+  it('切到 claude / agy 后落盘，新进程启动带上 NATIVE_SUBAGENT_TOOLS，已有 native 进程按 E6 保持 native 直到重建；切回 native 后恢复', async () => {
     const r = await post('/api/subagents', delegateCfg('claude'));
     expect(r.status).toBe(200);
     const body = (await r.json()) as { ok: boolean; state: SubagentState };
     expect(body.ok).toBe(true);
     expect(body.state.effective).toBe('delegate');
-    expect(lastDeny()).toEqual([...NATIVE_SUBAGENT_TOOLS]);
     await savedSub('delegate', 'claude');
 
     const ctx = await refresh('0b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9a15');
@@ -247,26 +268,40 @@ describe('POST /api/subagents', () => {
     expect(settings.permissions?.deny).toEqual([...NATIVE_SUBAGENT_TOOLS]);
 
     await post('/api/subagents', delegateCfg('agy'));
-    expect(lastDeny()).toEqual([...NATIVE_SUBAGENT_TOOLS]);
     await savedSub('delegate', 'agy');
 
     await post('/api/subagents', nativeCfg());
-    expect(lastDeny()).toEqual([...DELEGATE_TOOL_NAMES]);
     await savedSub('native');
+    const ctxBack = await refresh('0b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9a16');
+    expect(ctxBack.nativeAgents).toBe(true);
   }, 30_000);
 
-  it('委派模式下手动停用 delegate：立即退回 native（放行 Agent）；重新启用后又停用 Agent', async () => {
+  it('委派模式下手动停用 delegate：全局 effective 退回 native，委派进程立即停用 delegate；重新启用后恢复', async () => {
     await post('/api/subagents', delegateCfg('claude'));
-    srv.store.state.disabledTools = ['mcp__cosyee__delegate'];
+    const dlgSid = '0b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9a92';
+    await refresh(dlgSid);
+    await post('/api/tools', { name: 'mcp__cosyee__delegate', enabled: false });
     await post('/api/tools', { name: 'Glob', enabled: false });
-    expect(lastDeny()).toEqual(['mcp__cosyee__delegate', 'Glob', ...DELEGATE_TOOL_NAMES.slice(1)]);
-    srv.store.state.disabledTools = ['Glob'];
+    const lastForDlg = () =>
+      (
+        JSON.parse(
+          log()
+            .filter((l) => l.startsWith(`SCTRL ${dlgSid} apply_flag_settings `))
+            .pop()!
+            .slice(`SCTRL ${dlgSid} apply_flag_settings `.length),
+        ) as { permissions: { deny: string[] } }
+      ).permissions.deny;
+    expect(lastForDlg()).toContain('mcp__cosyee__delegate');
+    expect(lastForDlg()).toContain('Glob');
+    expect(srv.manager.subagentState().effective).toBe('native');
+    await post('/api/tools', { name: 'mcp__cosyee__delegate', enabled: true });
     await post('/api/tools', { name: 'Glob', enabled: true });
-    expect(lastDeny()).toEqual([...NATIVE_SUBAGENT_TOOLS]);
+    expect(lastForDlg()).toEqual([...NATIVE_SUBAGENT_TOOLS]);
+    expect(srv.manager.subagentState().effective).toBe('delegate');
     await post('/api/subagents', nativeCfg());
   }, 30_000);
 
-  it('不修改用户级 / 项目级 settings.json（含用户自定义 deny、注释、损坏 JSON），且多工作区运行中会话同时生效、无重复项', async () => {
+  it('不修改用户级 / 项目级 settings.json（含用户自定义 deny、注释、损坏 JSON），且多工作区运行中会话同时收到 liveApply、无重复项', async () => {
     const userSettingsPath = path.join(process.env.CLAUDE_CONFIG_DIR!, 'settings.json');
     const userContent = JSON.stringify({ permissions: { deny: ['Bash(rm -rf *)', 'CustomRule'] } }, null, 2);
     fs.writeFileSync(userSettingsPath, userContent);
@@ -289,15 +324,13 @@ describe('POST /api/subagents', () => {
       .filter((l) => l.startsWith('CTRL apply_flag_settings '))
       .slice(beforeApplies)
       .map((l) => (JSON.parse(l.slice('CTRL apply_flag_settings '.length)) as { permissions: { deny: string[] } }).permissions.deny);
-    // 多个运行中进程都立即收到 apply_flag_settings，且严格互斥（含 Agent，不含 delegate，无重复）
+    // 多个运行中进程都立即收到 apply_flag_settings，且无重复项（各进程按启动时模式保持互斥）
     expect(afterClaude.length).toBeGreaterThanOrEqual(2);
     for (const d of afterClaude) {
-      expect(d).toContain('Agent');
       expect(new Set(d).size).toBe(d.length);
-      for (const name of DELEGATE_TOOL_NAMES) expect(d).not.toContain(name);
     }
 
-    // 切回 native：所有运行中进程立即放行 Agent、停用全部 delegate，无重复
+    // 切回 native：同样推送且无重复
     const beforeNative = log().filter((l) => l.startsWith('CTRL apply_flag_settings ')).length;
     await post('/api/subagents', nativeCfg());
     const afterNative = log()
@@ -306,9 +339,7 @@ describe('POST /api/subagents', () => {
       .map((l) => (JSON.parse(l.slice('CTRL apply_flag_settings '.length)) as { permissions: { deny: string[] } }).permissions.deny);
     expect(afterNative.length).toBeGreaterThanOrEqual(2);
     for (const d of afterNative) {
-      expect(d).not.toContain('Agent');
       expect(new Set(d).size).toBe(d.length);
-      for (const name of DELEGATE_TOOL_NAMES) expect(d).toContain(name);
     }
 
     // 用户级与项目级 settings.json 纹丝未动
@@ -373,5 +404,155 @@ describe('POST /api/subagents', () => {
       else process.env.FAKE_LOG = prevFakeLog;
       fs.rmSync(tmp2, { recursive: true, force: true });
     }
+  }, 30_000);
+});
+
+describe('POST /api/tool-profile 与按会话快照解析', () => {
+  const get = (p: string) => fetch(`http://127.0.0.1:${srv.port}${p}`);
+  const sctrls = (sid: string) =>
+    log()
+      .filter((l) => l.startsWith(`SCTRL ${sid} apply_flag_settings `))
+      .map((l) => JSON.parse(l.slice(`SCTRL ${sid} apply_flag_settings `.length)) as { permissions: { deny: string[] } });
+  const argsFor = (sid: string) =>
+    log()
+      .filter((l) => l.startsWith('ARGS '))
+      .map((l) => JSON.parse(l.slice(5)) as string[])
+      .filter((argv) => argv.includes(sid));
+  const denyFromArgv = (argv: string[]): string[] => {
+    const idx = argv.indexOf('--settings');
+    if (idx < 0) return [];
+    const s = JSON.parse(argv[idx + 1]!) as { permissions?: { deny?: string[] } };
+    return s.permissions?.deny ?? [];
+  };
+  const sendAndWaitIdle = async (sid: string, isNew: boolean) => {
+    let idle = false;
+    const client = {
+      send: (msg: { t: string; sessionId?: string; status?: string }) => {
+        if (msg.t === 'status' && msg.sessionId === sid && msg.status === 'idle') idle = true;
+      },
+    };
+    srv.manager.handle(client, {
+      t: 'send',
+      id: randomUUID(),
+      sessionId: sid,
+      cwd,
+      text: 'hello',
+      isNew,
+      config: { model: 'sonnet', effort: 'medium' },
+    });
+    await vi.waitFor(() => expect(idle).toBe(true), { timeout: 10_000 });
+    srv.manager.removeClient(client);
+  };
+
+  it('new 生效：已有会话保持旧 deny 并标 sessionStale / profileStale，新草稿使用新 deny 且不标 stale', async () => {
+    // 先把全局清干净
+    await post('/api/tool-profile', { patch: { subagents: structuredClone(DEFAULT_SUBAGENTS), tools: { WebFetch: true, Glob: true, Read: true, Bash: true }, agents: { Explore: true } }, apply: 'live' });
+
+    const oldSid = '1b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9a01';
+    const newDraft = '1b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9a02';
+    // oldSid 发出首条消息 → 绑定到当前快照
+    await sendAndWaitIdle(oldSid, true);
+    const beforeCtrl = sctrls(oldSid).length;
+
+    // 新会话生效：停用 WebFetch
+    const r = await post('/api/tool-profile', { patch: { tools: { WebFetch: false } }, apply: 'new', sessionId: oldSid, cwd });
+    expect(r.status).toBe(200);
+    const body = (await r.json()) as { ok: boolean; state: SubagentState; disabledTools: string[]; disabledAgents: string[] };
+    expect(body.ok).toBe(true);
+    expect(body.disabledTools).toEqual(['WebFetch']);
+    expect(body.state.sessionStale).toBe(true);
+
+    // 已有会话没有收到 apply_flag_settings
+    expect(sctrls(oldSid).length).toBe(beforeCtrl);
+    // GET /api/subagents?sessionId=oldSid 返回 sessionStale: true
+    const subOld = (await (await get(`/api/subagents?sessionId=${oldSid}`)).json()) as SubagentState;
+    expect(subOld.sessionStale).toBe(true);
+    // oldSid 刷新上下文：disabledTools 显示全局当前值，同时带 profileStale: true
+    const ctxOld = (await (await post(`/api/context/${oldSid}/refresh`, { cwd })).json()) as { disabledTools?: string[]; profileStale?: boolean };
+    expect(ctxOld.disabledTools).toEqual(['WebFetch']);
+    expect(ctxOld.profileStale).toBe(true);
+
+    // 新草稿探测：启动参数带上新快照的 WebFetch，且不标 stale
+    const ctxNew = (await (await post(`/api/context/${newDraft}/refresh`, { cwd, draft: true })).json()) as { disabledTools?: string[]; profileStale?: boolean };
+    expect(ctxNew.disabledTools).toEqual(['WebFetch']);
+    expect(ctxNew.profileStale).toBeUndefined();
+    expect(denyFromArgv(argsFor(newDraft).pop()!)).toContain('WebFetch');
+    const subNew = (await (await get(`/api/subagents?sessionId=${newDraft}`)).json()) as SubagentState;
+    expect(subNew.sessionStale).toBeUndefined();
+  }, 30_000);
+
+  it('草稿探测进程在 new 变更后发送首条消息会因 profileId 不一致重建；live 生效更新 profileId 后发送不重建', async () => {
+    const draftSid = '1b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9a03';
+    // 先探测草稿（当前快照有 WebFetch）
+    await post(`/api/context/${draftSid}/refresh`, { cwd, draft: true });
+    expect(argsFor(draftSid)).toHaveLength(1);
+    expect(denyFromArgv(argsFor(draftSid)[0]!)).toContain('WebFetch');
+    expect(denyFromArgv(argsFor(draftSid)[0]!)).not.toContain('Glob');
+
+    // new 生效再停用 Glob → 草稿未发过消息，解析到的快照已变化
+    await post('/api/tool-profile', { patch: { tools: { Glob: false } }, apply: 'new' });
+    // 首条发送触发空闲进程重建，新进程带上 Glob
+    await sendAndWaitIdle(draftSid, true);
+    expect(argsFor(draftSid)).toHaveLength(2);
+    expect(denyFromArgv(argsFor(draftSid)[1]!)).toEqual(['WebFetch', 'Glob', ...DELEGATE_TOOL_NAMES]);
+
+    // live 生效停用 Read → 推送给所有存活进程并同步更新 r.profileId
+    const beforeLive = sctrls(draftSid).length;
+    await post('/api/tool-profile', { patch: { tools: { Read: false } }, apply: 'live' });
+    expect(sctrls(draftSid).length).toBe(beforeLive + 1);
+    expect(sctrls(draftSid).pop()!.permissions.deny).toEqual(['WebFetch', 'Glob', 'Read', ...DELEGATE_TOOL_NAMES]);
+
+    // 再次发送：r.profileId 已与最新快照一致，不触发重建（ARGS 仍为 2 次）
+    await sendAndWaitIdle(draftSid, false);
+    expect(argsFor(draftSid)).toHaveLength(2);
+  }, 30_000);
+
+  it('session 生效仅推送给目标会话并消除其 stale 标记，其它会话保持原状', async () => {
+    const s1 = '1b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9a04';
+    const s2 = '1b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9a05';
+    await sendAndWaitIdle(s1, true);
+    await sendAndWaitIdle(s2, true);
+    const s1Before = sctrls(s1).length;
+    const s2Before = sctrls(s2).length;
+
+    // 仅对 s1 生效：停用 Bash
+    const r = await post('/api/tool-profile', { patch: { tools: { Bash: false } }, apply: 'session', sessionId: s1 });
+    expect(r.status).toBe(200);
+    const body = (await r.json()) as { state: SubagentState; disabledTools: string[] };
+    expect(body.disabledTools).toContain('Bash');
+    expect(body.state.sessionStale).toBeUndefined();
+
+    // 只有 s1 收到 apply_flag_settings，s2 未收到且变为 stale
+    expect(sctrls(s1).length).toBe(s1Before + 1);
+    expect(sctrls(s1).pop()!.permissions.deny).toContain('Bash');
+    expect(sctrls(s2).length).toBe(s2Before);
+    const sub2 = (await (await get(`/api/subagents?sessionId=${s2}`)).json()) as SubagentState;
+    expect(sub2.sessionStale).toBe(true);
+  }, 30_000);
+
+  it('fork 继承来源会话的快照（不受后续 new 变更影响）', async () => {
+    const srcSid = '1b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9a06';
+    await post('/api/tool-profile', { patch: { tools: { WebFetch: false, Glob: true, Read: true, Bash: true } }, apply: 'live' });
+    await sendAndWaitIdle(srcSid, true);
+
+    // 写入一份最小 transcript 供 sessions.fork 复制
+    const projDir = path.join(process.env.CLAUDE_CONFIG_DIR!, 'projects', cwd.replace(/[^A-Za-z0-9]/g, '-'));
+    fs.mkdirSync(projDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(projDir, `${srcSid}.jsonl`),
+      `${JSON.stringify({ type: 'user', uuid: 'u1', message: { role: 'user', content: 'hi' } })}\n`,
+    );
+
+    // 之后 new 生效停用 Bash，srcSid 仍在旧快照（只有 WebFetch）
+    await post('/api/tool-profile', { patch: { tools: { Bash: false } }, apply: 'new' });
+    const { sessionId: forkedId } = await srv.manager.fork(srcSid, cwd);
+
+    // fork 出的会话继承 srcSid 的旧快照 → sessionStale 为 true，且探测启动参数不含 Bash
+    const subFork = (await (await get(`/api/subagents?sessionId=${forkedId}`)).json()) as SubagentState;
+    expect(subFork.sessionStale).toBe(true);
+    await post(`/api/context/${forkedId}/refresh`, { cwd });
+    const forkDeny = denyFromArgv(argsFor(forkedId).pop()!);
+    expect(forkDeny).toContain('WebFetch');
+    expect(forkDeny).not.toContain('Bash');
   }, 30_000);
 });

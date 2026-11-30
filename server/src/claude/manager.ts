@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  DEFAULT_SUBAGENTS,
+  AUTO_CONTINUE_TEXT,
   DELEGATE_BACKEND_IDS,
   type DelegateBackendId,
   type DelegateNotification,
@@ -12,6 +12,9 @@ import {
   type SubagentConfig,
   type SubagentMode,
   type SubagentState,
+  type ToolProfile,
+  type ToolProfileApply,
+  type ToolProfilePatch,
   formatDelegateNotification,
   hasModelMapping,
   BUILTIN_SKILLS,
@@ -19,7 +22,7 @@ import {
   isCosyeeSkill,
   planHandoffMessage,
 } from '@cosyee/shared';
-import type { AppliedSettings, ClientMsg, ContextUsage, LedgerAccountKind, LedgerBackend, QueueMode, ServerMsg, SessionConfig, SkillMode, StopInfo, StopKind, VideoJobView } from '@cosyee/shared';
+import type { AppliedSettings, ClientMsg, ContextUsage, CosyeeUserEvent, LedgerAccountKind, LedgerBackend, QueueItem, QueueMode, ServerMsg, SessionConfig, SkillMode, StopInfo, StopKind, VideoJobView } from '@cosyee/shared';
 import { readApiConfig } from '../accounts/api-config.js';
 import { DEFAULT_ID } from '../accounts/index.js';
 import { ClaudeSessionCollector } from '../ledger/collect/claudeSession.js';
@@ -40,9 +43,31 @@ import { type MentionedSkill, appendSkills } from '../skillMention.js';
 import { stripAdded } from '../transcript.js';
 import type { DotState } from '../state.js';
 import { MAX_AUTO_RETRIES, RATE_LIMIT_BUFFER_MS, RATE_LIMIT_FALLBACK_MS, type StopStore, transientRetryDelay } from '../stops.js';
-import { HttpError, TOOL_NAME_RE } from '../workspaces.js';
+import { ToolProfiles } from '../toolProfiles.js';
+import { AGENT_NAME_RE, HttpError, TOOL_NAME_RE, parseSubagents } from '../workspaces.js';
 import { AutoTitle } from './autotitle.js';
-import { type AgentDefaults, Runner, type RunnerStopInfo, type RunnerTimings, validateConfig } from './runner.js';
+import { CompactAdvisor, type CompactLimits } from './compactAdvisor.js';
+import type { Announced } from './notices.js';
+import { type AgentDefaults, Runner, type RunnerStopInfo, type RunnerTimings, type TurnEndInfo, validateConfig } from './runner.js';
+
+/** 宿主暂存、等压缩完成后再投递的用户消息 */
+interface HeldMessage {
+  id: string;
+  text: string;
+  cwd: string;
+  config: SessionConfig;
+  mode: QueueMode;
+  at: number;
+}
+
+/** 进行中的动态压缩流水线（按会话） */
+interface CompactFlow {
+  origin: 'request' | 'presend';
+  startedAt: number;
+  cwd: string;
+  config: SessionConfig;
+  held: HeldMessage[];
+}
 
 /** 一个 WebSocket 连接的抽象，便于测试。 */
 export interface Client {
@@ -70,6 +95,8 @@ export interface ManagerOptions {
   compactWindow?: CompactWindowStore;
   /** 子代理配置（类型与各后端默认模型 / 强度）的存取（全局）；不传则使用默认配置（旧测试） */
   subagents?: SubagentStore;
+  /** 工具 / 子代理设置的版本化快照存储；不传则由 tools / subagents 在内存中自动构造一份（旧测试） */
+  toolProfiles?: ToolProfiles;
   /** 多账号：会话用哪个账号启动；不传则沿用当前账号（旧测试） */
   accounts?: SessionAccounts;
   /** 每个会话最近一次使用的配置（模型 / 强度）的存取；不传则不记录（旧测试） */
@@ -260,6 +287,19 @@ export class Manager {
   private readonly tools?: ToolStore;
   private readonly compactWindow?: CompactWindowStore;
   private readonly subagents?: SubagentStore;
+  private readonly profiles: ToolProfiles;
+  /** 调用方显式传入了 toolProfiles（区别于旧测试无 store 时自动构造的内存实例） */
+  private readonly customProfiles: boolean;
+  /** 尚未发过首条消息的新会话草稿集合（含草稿探测进程）；首条消息发出后移出并绑定快照 */
+  private drafts = new Set<string>();
+  /** 按会话持有的动态压缩顾问（跨进程重建保留） */
+  private advisors = new Map<string, CompactAdvisor>();
+  /** 按会话记录 CLI 曾报告过的 MCP 工具 token 数（运行中停用后 CLI 不再计，用它补回） */
+  private learnedToolTokens = new Map<string, Map<string, number>>();
+  /** 按会话持有的上次已向模型通告的工具/子代理状态（跨进程重建保留） */
+  private announced = new Map<string, Announced>();
+  /** 进行中的动态压缩流水线（含宿主暂存的待发送用户消息） */
+  private compactFlows = new Map<string, CompactFlow>();
   private readonly accounts?: SessionAccounts;
   private readonly configs?: SessionConfigStore;
   private readonly forks?: ForkStore;
@@ -315,6 +355,17 @@ export class Manager {
     this.tools = opts.tools;
     this.compactWindow = opts.compactWindow;
     this.subagents = opts.subagents;
+    this.customProfiles = !!opts.toolProfiles;
+    this.profiles =
+      opts.toolProfiles ??
+      new ToolProfiles(
+        ToolProfiles.migrate({
+          subagents: this.subagents?.get(),
+          disabledTools: this.tools?.get(),
+          disabledAgents: this.tools?.agents?.(),
+        }),
+        () => {},
+      );
     this.accounts = opts.accounts;
     this.configs = opts.configs;
     this.forks = opts.forks;
@@ -409,6 +460,7 @@ export class Manager {
           break;
         case 'interrupt':
           this.requireId(msg.sessionId);
+          this.advisors.get(msg.sessionId)?.cancelRequest();
           this.runners.get(msg.sessionId)?.interrupt();
           break;
         case 'config':
@@ -522,7 +574,7 @@ export class Manager {
       if (snap.events.length > 0) this.safeSend(client, { t: 'replay', sessionId: id, events: snap.events, status: snap.status });
     }
     // 排队消息快照（紧跟 replay；没有排队也发空数组，前端据此清掉旧状态）
-    this.safeSend(client, { t: 'queue', sessionId: id, items: r ? r.queueItems() : [] });
+    this.safeSend(client, { t: 'queue', sessionId: id, items: this.mergedQueueItems(id) });
     // 待回应请求快照（同上，空数组也发）
     this.safeSend(client, { t: 'prompts', sessionId: id, items: r ? r.promptItems() : [] });
     // 委派任务快照（同上，空数组也发；有落盘记录时一并恢复展示）
@@ -557,18 +609,71 @@ export class Manager {
 
   /**
    * 内部发送入口（用户 send 与自动/手动重试共用）：不清除 stops、不修改订阅关系。
-   * 走正常的 r.send() 路径，会发出 cosyee_user 事件。
+   * 压缩流水线进行中或满足发送前压缩条件时，用户消息由宿主暂存，等压缩（及按需重建）完成后再投递。
    */
   private sendInternal(
     id: string,
     cwd: string,
     text: string,
     config: SessionConfig,
-    opts: { isNew?: boolean; msgId?: string; mode?: QueueMode } = {},
+    opts: { isNew?: boolean; msgId?: string; mode?: QueueMode; origin?: CosyeeUserEvent['origin']; skipCompactCheck?: boolean } = {},
   ): void {
+    if (!opts.origin && !opts.skipCompactCheck) {
+      const active = this.compactFlows.get(id);
+      if (active) {
+        const heldId = opts.msgId || randomUUID();
+        active.held.push({ id: heldId, text, cwd, config, mode: opts.mode ?? 'later', at: this.now() });
+        this.emitQueue(id);
+        this.configs?.set(id, config);
+        this.cwdOf.set(id, cwd);
+        return;
+      }
+      if (!text.trimStart().startsWith('/')) {
+        const existing = this.runners.get(id);
+        if (!existing || existing.status === 'idle') {
+          const resetPending = existing?.resetPending === true;
+          if (this.advisors.get(id)?.shouldPreCompact(resetPending)) {
+            const heldId = opts.msgId || randomUUID();
+            const flow: CompactFlow = {
+              origin: 'presend',
+              startedAt: this.now(),
+              cwd,
+              config,
+              held: [{ id: heldId, text, cwd, config, mode: opts.mode ?? 'later', at: this.now() }],
+            };
+            this.compactFlows.set(id, flow);
+            this.emitQueue(id);
+            try {
+              this.sendToRunner(id, cwd, '/compact', config, { isNew: opts.isNew, origin: 'compact-presend' });
+            } catch (e) {
+              if (this.compactFlows.get(id) === flow) {
+                this.compactFlows.delete(id);
+                this.emitQueue(id);
+              }
+              throw e;
+            }
+            return;
+          }
+        }
+      }
+    }
+    this.sendToRunner(id, cwd, text, config, opts);
+  }
+
+  /** 直接写入 runner 的发送路径（发出 cosyee_user 事件、维护草稿与账号绑定） */
+  private sendToRunner(
+    id: string,
+    cwd: string,
+    text: string,
+    config: SessionConfig,
+    opts: { isNew?: boolean; msgId?: string; mode?: QueueMode; origin?: CosyeeUserEvent['origin'] } = {},
+  ): void {
+    if (opts.isNew && !this.profiles.isBound(id)) this.drafts.add(id);
     let r = this.runners.get(id);
-    // 并行模式：空闲的进程不是这个会话现在该用的账号（例如新会话草稿的探测进程启动后换了账号）→ 换一个进程
-    if (r && this.accounts && r.status === 'idle' && r.accountId !== this.accounts.resolve(id).id) {
+    // 空闲的进程与当前应使用的账号或工具快照不符（例如新会话草稿的探测进程启动后换了账号或新会话设置）→ 换一个进程
+    const accountMismatch = !!(this.accounts && r && r.accountId !== this.accounts.resolve(id).id);
+    const profileMismatch = !!(r && r.profileId != null && r.profileId !== this.profileIdOf(id));
+    if (r && r.status === 'idle' && (accountMismatch || profileMismatch)) {
       const old = r;
       this.runners.delete(id);
       old.shutdown(2000);
@@ -576,14 +681,19 @@ export class Manager {
     }
     const created = !r;
     if (!r) {
-      r = this.createRunner(id, cwd, !!opts.isNew, config, false);
+      r = this.createRunner(id, cwd, !!opts.isNew || this.drafts.has(id), config, false);
       this.runners.set(id, r);
     }
     try {
-      r.send(text, config, opts.msgId, opts.mode);
+      if (opts.origin) r.send(text, config, opts.msgId, opts.mode, opts.origin);
+      else r.send(text, config, opts.msgId, opts.mode);
     } catch (e) {
       if (created && !r.alive) this.runners.delete(id);
       throw e;
+    }
+    if (opts.isNew || this.drafts.has(id)) {
+      this.drafts.delete(id);
+      this.profiles.bind(id, r.profileId ?? this.profiles.current().id);
     }
     this.configs?.set(id, config);
     this.cwdOf.set(id, r.cwd);
@@ -595,8 +705,34 @@ export class Manager {
 
   // ───────────── 排队消息 / 回退 ─────────────
 
-  /** 撤回一条排队消息：结果只回给发起的连接（text 是原文，前端填回输入框） */
+  private heldQueueItems(id: string): QueueItem[] {
+    const flow = this.compactFlows.get(id);
+    if (!flow || flow.held.length === 0) return [];
+    return flow.held.map((h) => ({ id: h.id, text: h.text, mode: h.mode, at: h.at, held: 'compact' as const }));
+  }
+
+  private mergedQueueItems(id: string, runnerItems?: QueueItem[]): QueueItem[] {
+    const base = runnerItems ?? (this.runners.get(id)?.queueItems?.() ?? []);
+    const held = this.heldQueueItems(id);
+    return held.length ? [...base, ...held] : base;
+  }
+
+  private emitQueue(id: string, runnerItems?: QueueItem[]): void {
+    this.emit(id, { t: 'queue', sessionId: id, items: this.mergedQueueItems(id, runnerItems) });
+  }
+
+  /** 撤回一条排队消息：先查宿主暂存的压缩等待项，再查 CLI 队列；text 是原文，前端填回输入框 */
   private async queueCancel(client: Client, sessionId: string, id: string): Promise<void> {
+    const flow = this.compactFlows.get(sessionId);
+    if (flow) {
+      const idx = flow.held.findIndex((h) => h.id === id);
+      if (idx >= 0) {
+        const [removed] = flow.held.splice(idx, 1);
+        this.emitQueue(sessionId);
+        this.safeSend(client, { t: 'queue.cancelled', sessionId, id, ok: true, text: removed!.text });
+        return;
+      }
+    }
     const r = this.runners.get(sessionId);
     let res: { ok: boolean; text?: string } = { ok: false };
     if (r?.alive) {
@@ -611,6 +747,10 @@ export class Manager {
 
   /** 立即发送一条排队消息：中断当前轮并马上执行它。失败（已不在排队）时重发一次队列快照让前端对齐 */
   private async queueSendNow(client: Client, sessionId: string, id: string): Promise<void> {
+    if (this.compactFlows.get(sessionId)?.held.some((h) => h.id === id)) {
+      this.safeSend(client, { t: 'queue', sessionId, items: this.mergedQueueItems(sessionId) });
+      return;
+    }
     const r = this.runners.get(sessionId);
     try {
       if (!r?.alive) throw new Error('会话没有在运行');
@@ -619,7 +759,7 @@ export class Manager {
     } catch (e) {
       this.safeSend(client, { t: 'error', message: `立即发送失败：${e instanceof Error ? e.message : String(e)}` });
     }
-    this.safeSend(client, { t: 'queue', sessionId, items: r ? r.queueItems() : [] });
+    this.safeSend(client, { t: 'queue', sessionId, items: this.mergedQueueItems(sessionId) });
   }
 
   /**
@@ -668,13 +808,159 @@ export class Manager {
     }
   }
 
+  /** 按会话取（或懒建）动态压缩顾问 */
+  private advisorFor(id: string): CompactAdvisor {
+    let a = this.advisors.get(id);
+    if (!a) {
+      a = new CompactAdvisor({
+        limits: () => this.advisorLimits(id),
+        now: this.now,
+      });
+      this.advisors.set(id, a);
+    }
+    return a;
+  }
+
+  /** 从会话最近一次采集的上下文用量推导压缩顾问的阈值上限 */
+  private advisorLimits(id: string): CompactLimits | null {
+    const ctx = this.contextCache.get(id);
+    if (!ctx || ctx.totalTokens <= 0) return null;
+    return {
+      autoAt: typeof ctx.autoCompactThreshold === 'number' ? ctx.autoCompactThreshold : null,
+      window: ctx.totalTokens,
+    };
+  }
+
+  /** 满足压缩后重建条件时关闭旧进程；有订阅者且非紧接着发消息时用新探测进程刷新上下文 */
+  private maybeResetRunner(id: string, r: Runner, cwd: string, opts?: { skipRefresh?: boolean }): boolean {
+    if (this.runners.get(id) !== r) return false;
+    if (!r.resetPending || r.compactedAt <= r.liveChangedAt || !r.canReset()) return false;
+    this.runners.delete(id);
+    r.shutdown(2000);
+    if (!opts?.skipRefresh && this.hasSubscribers(id)) {
+      void this.refreshContext(id, cwd, false).catch(() => {});
+    }
+    return true;
+  }
+
+  /** 回合结束编排：动态压缩流水线 → 自动压缩满足请求 → 发起模型请求的压缩 → 正常收尾与按需重建 */
+  private onRunnerTurnEnd(id: string, runner: Runner, cwd: string, info?: TurnEndInfo): void {
+    this.cancelLiveContext(id);
+
+    // 1. 刚结束的是宿主发起的 /compact 流水线轮
+    const flow = this.compactFlows.get(id);
+    if (flow) {
+      this.compactFlows.delete(id);
+      const held = flow.held;
+      if (held.length > 0) this.emitQueue(id);
+      if (this.shuttingDown) return;
+
+      const shouldContinue = flow.origin === 'request' && held.length === 0 && info?.ok !== false && !info?.interrupted;
+      const willSend = held.length > 0 || shouldContinue;
+      const reset = this.maybeResetRunner(id, runner, cwd, { skipRefresh: willSend });
+
+      if (willSend) {
+        if (!runner.alive && this.runners.get(id) === runner) this.runners.delete(id);
+        if (held.length > 0) {
+          for (const h of held) {
+            try {
+              this.sendToRunner(id, h.cwd, h.text, h.config, { msgId: h.id, mode: h.mode });
+            } catch (e) {
+              this.emit(id, { t: 'error', message: e instanceof Error ? e.message : String(e) });
+            }
+          }
+        } else {
+          try {
+            this.sendToRunner(id, flow.cwd, AUTO_CONTINUE_TEXT, flow.config, { origin: 'continue' });
+          } catch (e) {
+            this.emit(id, { t: 'error', message: e instanceof Error ? e.message : String(e) });
+          }
+        }
+        return;
+      }
+
+      this.dots.turnFinished(id, this.hasSubscribers(id));
+      this.pins?.touch(id);
+      this.changed(cwd);
+      if (!reset && runner.alive) void this.fetchContext(runner).catch(() => {});
+      if (!reset && runner.alive) void this.autoTitle.ensure(runner, cwd);
+      return;
+    }
+
+    // 2. 普通回合结束：检查模型是否通过 request_compaction 请求了压缩
+    if (!this.shuttingDown) {
+      const advisor = this.advisors.get(id);
+      const req = advisor?.takeRequest() ?? null;
+      const requested = req !== null || info?.compactRequestedInTurn === true;
+      if (requested && !info?.interrupted) {
+        const config = this.configs?.get(id) ?? runner.config ?? { model: 'sonnet', effort: 'medium' };
+        if (info?.compactedInTurn) {
+          // 本轮内 CLI 已自动压缩：不再发第二次 /compact，按需重建后直接续接
+          this.maybeResetRunner(id, runner, cwd, { skipRefresh: true });
+          if (!runner.alive && this.runners.get(id) === runner) this.runners.delete(id);
+          try {
+            this.sendToRunner(id, cwd, AUTO_CONTINUE_TEXT, config, { origin: 'continue' });
+          } catch (e) {
+            this.emit(id, { t: 'error', message: e instanceof Error ? e.message : String(e) });
+          }
+          return;
+        }
+        if (info?.ok !== false && req !== null && runner.alive) {
+          const nextFlow: CompactFlow = {
+            origin: 'request',
+            startedAt: this.now(),
+            cwd,
+            config,
+            held: [],
+          };
+          this.compactFlows.set(id, nextFlow);
+          const cmd = req ? `/compact ${req}` : '/compact';
+          try {
+            this.sendToRunner(id, cwd, cmd, config, { origin: 'compact-request' });
+          } catch (e) {
+            if (this.compactFlows.get(id) === nextFlow) this.compactFlows.delete(id);
+            this.emit(id, { t: 'error', message: e instanceof Error ? e.message : String(e) });
+            return;
+          }
+          return;
+        }
+      }
+    }
+
+    // 3. 常规收尾
+    this.dots.turnFinished(id, this.hasSubscribers(id));
+    this.pins?.touch(id);
+    this.changed(cwd);
+    const reset = this.maybeResetRunner(id, runner, cwd);
+    if (!reset && runner.alive) void this.fetchContext(runner).catch(() => {});
+    if (!reset && runner.alive) void this.autoTitle.ensure(runner, cwd);
+  }
+
+  /** 解析指定会话应使用的工具 / 子代理快照 id */
+  private profileIdOf(sessionId: string): string {
+    return this.profiles.resolve(sessionId, this.drafts.has(sessionId));
+  }
+
+  /** 解析指定会话应使用的工具 / 子代理快照内容 */
+  private profileOf(sessionId: string): ToolProfile {
+    return this.profiles.get(this.profileIdOf(sessionId));
+  }
+
+  /** 将当前全局快照镜像回旧的 tools / subagents store，兼容旧版 state.json 读取 */
+  private mirrorCurrentProfile(): void {
+    const { profile } = this.profiles.current();
+    this.tools?.set(profile.disabledTools);
+    this.tools?.setAgents?.(profile.disabledAgents);
+    this.subagents?.set(profile.subagents);
+  }
+
   /**
    * 原生子代理的默认模型 / 强度。API 账号可能自带子代理模型，或映射表里没有选中的别名（第三方网关不认 Claude 原名），
    * 这两种情况不补 model。设了 CLAUDE_CODE_EFFORT_LEVEL 时 CLI 全局锁定强度，Agent 工具没有 effort 参数，也不补。
    */
-  private agentDefaults(accountDir: string | null | undefined): AgentDefaults | null {
-    const cfg = this.subagents?.get();
-    if (!cfg) return null;
+  private agentDefaults(sessionId: string, accountDir: string | null | undefined): AgentDefaults | null {
+    if (!this.subagents && !this.customProfiles) return null;
+    const cfg = this.profileOf(sessionId).subagents;
     const map = readApiConfig(accountDir)?.models;
     const canUseModel = (m: ModelAlias): boolean => !(map && (map.subagent || (hasModelMapping(map) && !map.alias?.[m])));
     const canUseEffort = !process.env.CLAUDE_CODE_EFFORT_LEVEL;
@@ -858,6 +1144,7 @@ export class Manager {
   }
 
   private createRunner(id: string, cwd: string, isNew: boolean, config: ClientMsgConfig, probe: boolean): Runner {
+    if (isNew && !this.profiles.isBound(id)) this.drafts.add(id);
     const account = this.accounts?.resolve(id);
     if (account) {
       if (this.processCount(account.id) === 0) {
@@ -894,11 +1181,18 @@ export class Manager {
       // 探测进程也要传：它收到消息会直接转正成对话进程
       delegateJobs: this.jobsFor(id),
       ...(this.delegateBackends !== undefined ? { delegateBackends: this.delegateBackends } : {}),
-      disabledAgents: () => this.tools?.agents?.() ?? [],
-      subagents: () => this.subagents?.get() ?? DEFAULT_SUBAGENTS,
-      ...(this.subagents ? { agentDefaults: () => this.agentDefaults(account?.dir) } : {}),
+      disabledAgents: () => this.profileOf(id).disabledAgents,
+      subagents: () => this.profileOf(id).subagents,
+      ...(this.subagents || this.customProfiles ? { agentDefaults: () => this.agentDefaults(id, account?.dir) } : {}),
+      profileId: () => this.profileIdOf(id),
+      advisor: this.advisorFor(id),
+      announced: {
+        get: () => this.announced.get(id) ?? null,
+        set: (next) => this.announced.set(id, next),
+      },
+      now: this.now,
       expandText: (text) => appendSkills(text, (name) => this.manualSkill(id, cwd, name)),
-      flagSettings: () => ({ ...this.skillFlagSettings(id, cwd), ...this.toolFlagSettings(), ...this.compactFlagSettings() }),
+      flagSettings: () => ({ ...this.skillFlagSettings(id, cwd), ...this.toolFlagSettings(id), ...this.compactFlagSettings() }),
       ...(this.pluginDir ? { pluginDir: this.pluginDir } : {}),
       extraEnv: () => ({ ...(this.extraEnv?.() ?? {}), COSYEE_SESSION_ID: id }),
       hooks: {
@@ -941,7 +1235,7 @@ export class Manager {
           if (wasDot) this.changed(cwd);
           if (pinChanged) this.notifySidebar();
         },
-        onQueue: (items) => this.emit(id, { t: 'queue', sessionId: id, items }),
+        onQueue: (items) => this.emitQueue(id, items),
         onPrompts: (items) => this.emit(id, { t: 'prompts', sessionId: id, items }),
         onBackgroundTasks: (count) => {
           const wasRunning = this.dots.isRunning(id);
@@ -952,19 +1246,18 @@ export class Manager {
           }
           if (dotChanged) this.changed(cwd);
         },
+        onTasksEmpty: () => {
+          this.maybeResetRunner(id, runner, cwd);
+        },
         onSettings: (applied) => {
           this.settingsCache.set(id, { ...this.settingsCache.get(id), ...applied });
           this.emit(id, { t: 'settings', sessionId: id, applied });
         },
-        onTurnEnd: () => {
-          this.cancelLiveContext(id);
-          this.dots.turnFinished(id, this.hasSubscribers(id));
-          this.pins?.touch(id);
-          this.changed(cwd);
-          if (runner.alive) void this.fetchContext(runner).catch(() => {});
-          if (runner.alive) void this.autoTitle.ensure(runner, cwd);
+        onTurnEnd: (info) => this.onRunnerTurnEnd(id, runner, cwd, info),
+        onStopped: (ev) => {
+          const cur = this.runners.get(id);
+          if (!cur || cur === runner) this.onRunnerStopped(id, ev);
         },
-        onStopped: (ev) => this.onRunnerStopped(id, ev),
         onTurnOk: () => {
           this.stops?.clear(id);
         },
@@ -1023,8 +1316,8 @@ export class Manager {
   }
 
   /** 启动参数里的 --settings 附加项：已停用的工具与关闭的智能体（permissions.deny）。启动时下发，模型根本看不到它们 */
-  private toolFlagSettings(): Record<string, unknown> {
-    const list = this.denyList();
+  private toolFlagSettings(sessionId: string): Record<string, unknown> {
+    const list = this.denyList(this.profileOf(sessionId));
     return list.length ? { permissions: { deny: list } } : {};
   }
 
@@ -1057,6 +1350,12 @@ export class Manager {
     const disk = this.scanDiskSkills(r.sessionId, r.cwd);
     const synced = new Set(this.scanSyncedSkills(r.sessionId).keys());
     const desc = this.descriptions(r, init, disk);
+    const cur = this.profiles.current();
+    const sessionProfileId = this.profileIdOf(r.sessionId);
+    const sessionProfile = this.profiles.get(sessionProfileId);
+    const hasTools = !!(this.tools || this.customProfiles);
+    const hasAgents = !!(this.tools?.agents || this.customProfiles);
+    const hasSubagents = !!(this.subagents || this.customProfiles);
     const usage = toContextUsage(raw, Date.now(), {
       initSkills: this.initSkills.get(r.sessionId) ?? this.initSkillsByCwd.get(r.cwd) ?? null,
       overrides: eff && typeof eff === 'object' ? (eff as Record<string, unknown>) : null,
@@ -1065,9 +1364,9 @@ export class Manager {
       syncedSkills: synced,
       hidden: this.hiddenSkills(disk),
       mcpStatus: mcp,
-      disabledTools: this.tools?.get() ?? null,
-      disabledAgents: this.tools?.agents?.() ?? null,
-      nativeAgents: this.subagents ? r.runningSubagent(this.denyList()) === 'native' : null,
+      disabledTools: hasTools ? [...cur.profile.disabledTools] : null,
+      disabledAgents: hasAgents ? [...cur.profile.disabledAgents] : null,
+      nativeAgents: hasSubagents ? r.runningSubagent(this.denyList(sessionProfile)) === 'native' : null,
       tools: this.initTools.get(r.sessionId) ?? this.tools?.known?.() ?? null,
       slashCommands: this.initSlash.get(r.sessionId) ?? this.initSlashByCwd.get(r.cwd) ?? (init?.commandNames.length ? init.commandNames : null),
       compactWindow: this.compactWindow?.get() ?? null,
@@ -1076,7 +1375,16 @@ export class Manager {
       sessionToolLoad,
       cachedDeferredTools: this.tools?.knownDeferred?.() ?? null,
       evolveSkills: this.evolveSkills(),
+      liveDisabled: Array.isArray(r.liveDisabled) ? r.liveDisabled : null,
+      resetPending: r.resetPending === true,
+      learnedToolTokens: this.learnedToolTokens.get(r.sessionId) ?? null,
     });
+    if (usage.mcpTools.length > 0) {
+      let learned = this.learnedToolTokens.get(r.sessionId);
+      if (!learned) this.learnedToolTokens.set(r.sessionId, (learned = new Map()));
+      for (const t of usage.mcpTools) if (t.name && t.tokens > 0) learned.set(t.name, t.tokens);
+    }
+    if (sessionProfileId !== cur.id) usage.profileStale = true;
     this.contextCache.set(r.sessionId, usage);
     this.emit(r.sessionId, { t: 'context', sessionId: r.sessionId, usage });
     this.scheduleMcpRetry(r, usage);
@@ -1211,6 +1519,7 @@ export class Manager {
    * draft：前端新开、还没发过消息的会话（磁盘上没有记录）——用 --session-id 拉起，之后第一条消息直接复用这个进程。
    */
   async refreshContext(id: string, cwdHint?: string, draft = false): Promise<ContextUsage | null> {
+    if (draft && !this.profiles.isBound(id)) this.drafts.add(id);
     const r = this.runners.get(id);
     if (r) {
       if (!r.alive) return this.getContext(id);
@@ -1339,71 +1648,195 @@ export class Manager {
     return next;
   }
 
-  /**
-   * 启用 / 停用一个内置工具：先存下来（新启动的会话经 --settings 的 permissions.deny 带上），
-   * 再把完整名单下发给所有运行中的进程（apply_flag_settings 对 permissions.deny 是整体替换，实测空数组即清除）。
-   * 实测（claude 2.x）：运行中下发立即生效——被停用的工具再被调用会得到 "Permission to use X has been denied."，
-   * 但该工具仍留在模型的工具列表里（模型可能还会尝试一次）；重启 / 新会话后才会从列表里消失。
-   */
-  async setToolEnabled(name: string, enabled: boolean): Promise<string[]> {
-    if (!this.tools) throw new HttpError(500, '未启用工具设置');
-    if (DELEGATE_AUX_TOOL_NAMES.includes(name) && !enabled) {
-      throw new HttpError(400, '委派辅助工具跟随 delegate 一起启停，不能单独停用');
+  /** 校验工具 / 子代理补丁（与 /api/tools、/api/agents、/api/subagents 保持一致） */
+  private validateToolProfilePatch(patch: ToolProfilePatch): ToolProfilePatch {
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+      throw new HttpError(400, 'patch 不合法');
     }
-    const cur = this.tools.get();
-    const has = cur.includes(name);
-    // 重新启用 delegate 时顺手清掉历史残留的委派辅助工具停用项
-    const staleAux = name === DELEGATE_TOOL_NAME && enabled && cur.some((n) => DELEGATE_AUX_TOOL_NAMES.includes(n));
-    if (enabled === !has && !staleAux) return [...cur];
-    const next = enabled
-      ? cur.filter((n) => n !== name && !(name === DELEGATE_TOOL_NAME && DELEGATE_AUX_TOOL_NAMES.includes(n)))
-      : [...cur, name];
-    this.tools.set(next);
-    const list = [...this.tools.get()];
-    await this.pushDeny({
-      disabledTools: list,
-      ...(this.subagents ? { nativeAgents: this.subagentState().effective === 'native' } : {}),
-    });
-    if (name === DELEGATE_TOOL_NAME) this.notifySubagents();
-    return list;
+    const clean: ToolProfilePatch = {};
+    if (patch.tools !== undefined) {
+      if (!patch.tools || typeof patch.tools !== 'object' || Array.isArray(patch.tools)) {
+        throw new HttpError(400, 'tools 不合法');
+      }
+      const tools: Record<string, boolean> = {};
+      for (const [name, enabled] of Object.entries(patch.tools)) {
+        if (!TOOL_NAME_RE.test(name)) throw new HttpError(400, '工具名不合法');
+        if (typeof enabled !== 'boolean') throw new HttpError(400, 'enabled 不合法');
+        if (DELEGATE_AUX_TOOL_NAMES.includes(name) && !enabled) {
+          throw new HttpError(400, '委派辅助工具跟随 delegate 一起启停，不能单独停用');
+        }
+        tools[name] = enabled;
+      }
+      clean.tools = tools;
+    }
+    if (patch.agents !== undefined) {
+      if (!patch.agents || typeof patch.agents !== 'object' || Array.isArray(patch.agents)) {
+        throw new HttpError(400, 'agents 不合法');
+      }
+      const agents: Record<string, boolean> = {};
+      for (const [name, enabled] of Object.entries(patch.agents)) {
+        if (!AGENT_NAME_RE.test(name)) throw new HttpError(400, '智能体名不合法');
+        if (typeof enabled !== 'boolean') throw new HttpError(400, 'enabled 不合法');
+        agents[name] = enabled;
+      }
+      clean.agents = agents;
+    }
+    if (patch.subagents !== undefined) {
+      const parsed = parseSubagents(patch.subagents);
+      if (!parsed) throw new HttpError(400, '子代理配置不合法');
+      clean.subagents = parsed;
+    }
+    return clean;
   }
 
-  /**
-   * 开启 / 关闭一个智能体（子代理）：同工具开关，名单全局保存，以 Agent(名字) 规则并入 permissions.deny。
-   * 关闭后模型派发该智能体会被拒绝；新启动的会话里它不再出现在 Agent 工具的可选列表中。
-   */
-  async setAgentEnabled(name: string, enabled: boolean): Promise<string[]> {
-    if (!this.tools?.agents || !this.tools.setAgents) throw new HttpError(500, '未启用智能体设置');
-    const cur = this.tools.agents();
-    const has = cur.includes(name);
-    if (enabled === !has) return [...cur];
-    this.tools.setAgents(enabled ? cur.filter((n) => n !== name) : [...cur, name]);
-    const list = [...this.tools.agents()];
-    await this.pushDeny({ disabledAgents: list });
-    this.notifySubagents();
-    return list;
-  }
-
-  /** 当前子代理状态：配置、实际生效模式（默认路线不可用或手动停用 delegate 时退回 native）、退回原因、可选账号、代理类型列表与已关闭名单 */
-  subagentState(cwd?: string | null): SubagentState {
-    const config = this.subagents?.get() ?? DEFAULT_SUBAGENTS;
+  /** 按给定快照计算实际生效的子代理模式与退回原因 */
+  private effectiveSubagentOf(profile: ToolProfile): { effective: SubagentMode; fallbackReason?: string } {
+    const config = profile.subagents;
+    if (config.mode !== 'delegate') return { effective: 'native' };
+    if (profile.disabledTools.includes(DELEGATE_TOOL_NAME)) {
+      return { effective: 'native', fallbackReason: '委派工具已在工具面板停用' };
+    }
     const deps = {
       backendFor: (id: string) =>
         (DELEGATE_BACKEND_IDS as readonly string[]).includes(id) ? (this.delegateBackends?.[id as DelegateBackendId] ?? null) : null,
     };
-    const delegateDisabled = this.tools?.get().includes(DELEGATE_TOOL_NAME) ?? false;
-    let effective: SubagentMode = config.mode;
-    let fallbackReason: string | undefined;
-    if (config.mode === 'delegate') {
-      const avail = delegateAvailability(config, deps);
-      if (delegateDisabled) {
-        effective = 'native';
-        fallbackReason = '委派工具已在工具面板停用';
-      } else if (!avail.ok) {
-        effective = 'native';
-        fallbackReason = avail.reason ?? '默认委派账号不可用';
-      }
+    const avail = delegateAvailability(config, deps);
+    if (!avail.ok) {
+      return { effective: 'native', fallbackReason: avail.reason ?? '默认委派账号不可用' };
     }
+    return { effective: 'delegate' };
+  }
+
+  /** 是否存在任意存活进程仍在用旧快照 */
+  private hasStaleRunner(): boolean {
+    const curId = this.profiles.current().id;
+    for (const r of this.runners.values()) {
+      if (r.alive && r.profileId != null && r.profileId !== curId) return true;
+    }
+    return false;
+  }
+
+  /**
+   * 统一提交工具 / 子代理补丁并按生效方式应用：
+   * - new：只提交新快照，已有进程不受影响；
+   * - live：提交并向所有存活进程推送最新的 permissions.deny（同步更新 r.profileId）；
+   * - session：提交并仅向指定会话的存活进程推送（需传 sessionId）。
+   * 内部通过 denyChain 串行化，避免并发修改导致 apply_flag_settings 与 contextCache 乱序覆盖。
+   */
+  async applyToolProfile(
+    patch: ToolProfilePatch,
+    apply: ToolProfileApply,
+    sessionId?: string,
+    cwd?: string,
+  ): Promise<{ state: SubagentState; disabledTools: string[]; disabledAgents: string[] }> {
+    if (apply !== 'new' && apply !== 'live' && apply !== 'session') {
+      throw new HttpError(400, 'apply 只能是 new、live 或 session');
+    }
+    if (apply === 'session' && !sessionId) {
+      throw new HttpError(400, 'apply 为 session 时必须提供 sessionId');
+    }
+    const clean = this.validateToolProfilePatch(patch);
+    const run = async (): Promise<{ state: SubagentState; disabledTools: string[]; disabledAgents: string[] }> => {
+      const hadStale = this.hasStaleRunner();
+      const { id: newId, profile: current } = this.profiles.commit(clean, apply, sessionId);
+      this.mirrorCurrentProfile();
+
+      const targets: Runner[] =
+        apply === 'new'
+          ? []
+          : apply === 'live'
+            ? [...this.runners.values()].filter((r) => r.alive)
+            : (() => {
+                const t = this.runners.get(sessionId!);
+                return t?.alive ? [t] : [];
+              })();
+
+      if (targets.length > 0) {
+        const deny = this.denyList(current);
+        await Promise.all(targets.map((r) => r.liveApply(deny, newId)));
+      }
+
+      // 刷新有订阅者的会话上下文（有存活进程重采，无进程直接改缓存）
+      const hasTools = !!(this.tools || this.customProfiles);
+      const hasAgents = !!(this.tools?.agents || this.customProfiles);
+      const hasSubagents = !!(this.subagents || this.customProfiles);
+      for (const r of this.runners.values()) {
+        if (r.alive && this.hasSubscribers(r.sessionId)) {
+          void this.fetchContext(r).catch(() => {});
+        }
+      }
+      for (const [id, usage] of this.contextCache) {
+        if (this.runners.get(id)?.alive || !this.hasSubscribers(id)) continue;
+        const pid = this.profileIdOf(id);
+        const prof = this.profiles.get(pid);
+        const next: ContextUsage = {
+          ...usage,
+          ...(hasTools ? { disabledTools: [...current.disabledTools] } : {}),
+          ...(hasAgents ? { disabledAgents: [...current.disabledAgents] } : {}),
+          ...(hasSubagents ? { nativeAgents: this.effectiveSubagentOf(prof).effective === 'native' } : {}),
+        };
+        if (pid !== newId) next.profileStale = true;
+        else delete next.profileStale;
+        this.contextCache.set(id, next);
+        this.emit(id, { t: 'context', sessionId: id, usage: next });
+      }
+
+      const shouldNotifySubagents =
+        apply !== 'live' ||
+        hadStale ||
+        clean.subagents !== undefined ||
+        clean.agents !== undefined ||
+        (clean.tools !== undefined && DELEGATE_TOOL_NAME in clean.tools);
+      if (shouldNotifySubagents) this.notifySubagents();
+      return {
+        state: this.subagentState(cwd, sessionId),
+        disabledTools: [...current.disabledTools],
+        disabledAgents: [...current.disabledAgents],
+      };
+    };
+    const next = this.denyChain.then(run, run);
+    this.denyChain = next.then(() => {}, () => {});
+    return next;
+  }
+
+  /**
+   * 启用 / 停用一个内置工具（兼容旧接口，等价于 applyToolProfile(..., 'live')）。
+   */
+  async setToolEnabled(name: string, enabled: boolean): Promise<string[]> {
+    if (!this.tools && !this.customProfiles) throw new HttpError(500, '未启用工具设置');
+    if (DELEGATE_AUX_TOOL_NAMES.includes(name) && !enabled) {
+      throw new HttpError(400, '委派辅助工具跟随 delegate 一起启停，不能单独停用');
+    }
+    const cur = this.profiles.current().profile.disabledTools;
+    const has = cur.includes(name);
+    // 重新启用 delegate 时顺手清掉历史残留的委派辅助工具停用项
+    const staleAux = name === DELEGATE_TOOL_NAME && enabled && cur.some((n) => DELEGATE_AUX_TOOL_NAMES.includes(n));
+    if (enabled === !has && !staleAux && !this.hasStaleRunner()) return [...cur];
+    const res = await this.applyToolProfile({ tools: { [name]: enabled } }, 'live');
+    return res.disabledTools;
+  }
+
+  /**
+   * 开启 / 关闭一个智能体（兼容旧接口，等价于 applyToolProfile(..., 'live')）。
+   */
+  async setAgentEnabled(name: string, enabled: boolean): Promise<string[]> {
+    if ((!this.tools?.agents || !this.tools.setAgents) && !this.customProfiles) throw new HttpError(500, '未启用智能体设置');
+    const cur = this.profiles.current().profile.disabledAgents;
+    const has = cur.includes(name);
+    if (enabled === !has && !this.hasStaleRunner()) return [...cur];
+    const res = await this.applyToolProfile({ agents: { [name]: enabled } }, 'live');
+    return res.disabledAgents;
+  }
+
+  /** 当前子代理状态（按全局当前快照计算）；传 sessionId 时若该会话仍用旧快照则标 sessionStale: true */
+  subagentState(cwd?: string | null, sessionId?: string | null): SubagentState {
+    const cur = this.profiles.current();
+    const config = cur.profile.subagents;
+    const deps = {
+      backendFor: (id: string) =>
+        (DELEGATE_BACKEND_IDS as readonly string[]).includes(id) ? (this.delegateBackends?.[id as DelegateBackendId] ?? null) : null,
+    };
+    const { effective, fallbackReason } = this.effectiveSubagentOf(cur.profile);
     const accounts = (this.delegateAccounts?.() ?? []).filter((a) =>
       routeAvailability({ backend: a.backend, accountId: a.id, model: null, effort: null }, deps).ok,
     );
@@ -1416,9 +1849,11 @@ export class Manager {
     }
     const configDir = this.accounts?.activeDir?.() ?? baseClaudeHome();
     const agents = listAllAgents({ configDir, cwd: validCwd }).map(toSubagentTypeInfo);
-    const disabledAgents = [...(this.tools?.agents?.() ?? [])];
+    const disabledAgents = [...cur.profile.disabledAgents];
+    const sessionStale = typeof sessionId === 'string' && sessionId.length > 0 && this.profileIdOf(sessionId) !== cur.id;
     return {
       config: structuredClone(config),
+      ...(sessionStale ? { sessionStale: true } : {}),
       effective,
       accounts,
       routeFallbacks: config.mode === 'delegate' ? routeFallbacks(config, deps) : {},
@@ -1429,56 +1864,17 @@ export class Manager {
   }
 
   /**
-   * 更新子代理配置：先落盘，再向所有运行中的会话推送最新的 permissions.deny（Agent vs mcp__cosyee__*），
-   * 并同步热进程保活。系统提示词里的委派约定仅在新启动会话时按配置决定。
+   * 更新子代理配置（兼容旧接口，等价于 applyToolProfile(..., 'live')）。
    */
   async setSubagents(config: SubagentConfig, cwd?: string | null): Promise<SubagentState> {
-    if (!this.subagents) throw new HttpError(500, '未启用子代理设置');
-    this.subagents.set(config);
-    const state = this.subagentState(cwd);
-    await this.pushDeny({ nativeAgents: state.effective === 'native' });
-    this.notifySubagents();
-    return state;
+    if (!this.subagents && !this.customProfiles) throw new HttpError(500, '未启用子代理设置');
+    const res = await this.applyToolProfile({ subagents: config }, 'live', undefined, cwd ?? undefined);
+    return res.state;
   }
 
   /** 完整的 permissions.deny：停用的工具 + 关闭的智能体（Agent(名字)） */
-  private denyList(): string[] {
-    return [...(this.tools?.get() ?? []), ...(this.tools?.agents?.() ?? []).map((a) => `Agent(${a})`)];
-  }
-
-  /**
-   * 把完整的 deny 名单下发给所有运行中的进程，并刷新面板；没有进程、但面板开着的会话直接改缓存里的名单。
-   * apply_flag_settings 对 permissions.deny 是整体替换，实测空数组即清除，所以每次都发全量。
-   * 内部通过 denyChain 串行化并在 await 之后重读最新状态，避免并发修改导致乱序覆盖。
-   */
-  private pushDeny(_patch?: Pick<ContextUsage, 'disabledTools' | 'disabledAgents' | 'nativeAgents'>): Promise<void> {
-    const run = async () => {
-      const deny = this.denyList();
-      const alive = [...this.runners.values()].filter((r) => r.alive);
-      await Promise.all(
-        alive.map(async (r) => {
-          r.syncDelegateHold(deny);
-          try {
-            await r.request('apply_flag_settings', { settings: { permissions: { deny: r.withSubagentDeny(deny) } } });
-          } catch { /* 进程忙 / 已退出：下次启动时经 --settings 生效 */ }
-          if (this.hasSubscribers(r.sessionId)) void this.fetchContext(r).catch(() => {});
-        }),
-      );
-      const latestPatch: Partial<Pick<ContextUsage, 'disabledTools' | 'disabledAgents' | 'nativeAgents'>> = {
-        ...(this.tools ? { disabledTools: [...this.tools.get()] } : {}),
-        ...(this.tools?.agents ? { disabledAgents: [...this.tools.agents()] } : {}),
-        ...(this.subagents ? { nativeAgents: this.subagentState().effective === 'native' } : {}),
-      };
-      for (const [id, usage] of this.contextCache) {
-        if (this.runners.get(id)?.alive || !this.hasSubscribers(id)) continue;
-        const next = { ...usage, ...latestPatch };
-        this.contextCache.set(id, next);
-        this.emit(id, { t: 'context', sessionId: id, usage: next });
-      }
-    };
-    const next = this.denyChain.then(run, run);
-    this.denyChain = next.catch(() => {});
-    return next;
+  private denyList(profile: ToolProfile = this.profiles.current().profile): string[] {
+    return [...profile.disabledTools, ...profile.disabledAgents.map((a) => `Agent(${a})`)];
   }
 
   /**
@@ -1606,8 +2002,10 @@ export class Manager {
    */
   async fork(id: string, cwd: string, targetId?: string): Promise<{ sessionId: string }> {
     const dir = normalizeDir(cwd);
+    const srcProfileId = this.profileIdOf(id);
     const res = await this.sessions.fork(id, dir, targetId);
     this.forks?.set(res.sessionId, dir, id);
+    this.profiles.bind(res.sessionId, srcProfileId);
     this.changed(dir);
     return res;
   }
@@ -1650,6 +2048,11 @@ export class Manager {
 
   /** 永久删除会话时清理委派任务、待送达通知、停止记录与落盘目录；软删除不调用 */
   forgetSession(id: string): void {
+    this.drafts.delete(id);
+    this.advisors.delete(id);
+    this.learnedToolTokens.delete(id);
+    this.announced.delete(id);
+    this.compactFlows.delete(id);
     const jobs = this.delegateJobs.get(id);
     if (jobs) {
       jobs.forget();
@@ -1724,6 +2127,7 @@ export class Manager {
 
   /** 判断会话当前是否满足重试的空闲条件 */
   private isSessionIdleForRetry(id: string): boolean {
+    if (this.compactFlows.has(id)) return false;
     const r = this.runners.get(id);
     if (r) {
       if (!r.alive || r.status !== 'idle') return false;
@@ -1861,6 +2265,7 @@ export class Manager {
    * 后台委派任务继续跑（后端与 Claude 账号无关），完成通知在会话下次启动时送达。
    */
   async resetAll(timeoutMs = 5000): Promise<void> {
+    this.compactFlows.clear();
     await this.stopRunners(timeoutMs);
     for (const id of [...this.ctxLive.keys()]) this.cancelLiveContext(id);
     for (const id of [...this.mcpRetry.keys()]) this.cancelMcpRetry(id);
@@ -1872,6 +2277,9 @@ export class Manager {
     this.initSlash.clear();
     this.initSlashByCwd.clear();
     this.initTools.clear();
+    this.advisors.clear();
+    this.learnedToolTokens.clear();
+    this.announced.clear();
   }
 
   /**
@@ -1881,7 +2289,10 @@ export class Manager {
   async stopAccounts(match: (accountId: string | null) => boolean, timeoutMs = 5000): Promise<void> {
     const rs = [...this.runners.values()].filter((r) => match(r.accountId));
     if (!rs.length) return;
-    for (const r of rs) r.shutdown(Math.min(2000, timeoutMs));
+    for (const r of rs) {
+      this.compactFlows.delete(r.sessionId);
+      r.shutdown(Math.min(2000, timeoutMs));
+    }
     const deadline = Date.now() + timeoutMs;
     while (rs.some((r) => this.runners.get(r.sessionId) === r) && Date.now() < deadline) await new Promise((res) => setTimeout(res, 50));
     for (const r of rs) {
@@ -1898,6 +2309,10 @@ export class Manager {
       this.initSkills.delete(id);
       this.initSlash.delete(id);
       this.initTools.delete(id);
+      this.advisors.delete(id);
+      this.learnedToolTokens.delete(id);
+      this.announced.delete(id);
+      this.compactFlows.delete(id);
     }
   }
 

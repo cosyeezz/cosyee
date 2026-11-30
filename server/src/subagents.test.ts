@@ -87,6 +87,54 @@ describe('StateStore 老配置迁移与健壮性', () => {
     expect(reloaded.state.subagents).toEqual(store.state.subagents);
   });
 
+  it('旧 state.json 自动迁移出 toolProfiles，已有 toolProfiles 时保留并镜像到旧字段', async () => {
+    const dir = mkTmp();
+    const legacyFile = path.join(dir, 'legacy.json');
+    fs.writeFileSync(
+      legacyFile,
+      JSON.stringify({
+        disabledTools: ['WebFetch'],
+        disabledAgents: ['Explore'],
+        subagents: delegateCfg('claude'),
+      }),
+    );
+    const s1 = new StateStore(legacyFile);
+    expect(s1.state.currentProfile).toBe('p0');
+    expect(s1.state.legacyProfile).toBeNull();
+    expect(s1.state.sessionProfiles).toEqual({});
+    expect(s1.state.toolProfiles.p0).toEqual({
+      subagents: delegateCfg('claude'),
+      disabledTools: ['WebFetch'],
+      disabledAgents: ['Explore'],
+    });
+
+    // 已有 toolProfiles：清理非法项与悬空引用，并把 currentProfile 镜像回旧平铺字段
+    const v2File = path.join(dir, 'v2.json');
+    const sid = '11111111-1111-4111-8111-111111111111';
+    fs.writeFileSync(
+      v2File,
+      JSON.stringify({
+        disabledTools: ['StaleMirror'],
+        toolProfiles: {
+          p0: { subagents: cfgOf('native'), disabledTools: ['WebFetch', 'bad tool'], disabledAgents: ['Explore', 'bad(agent)'] },
+          p1: { subagents: delegateCfg('claude'), disabledTools: ['Glob'], disabledAgents: ['Plan'] },
+        },
+        currentProfile: 'p1',
+        legacyProfile: 'p0',
+        sessionProfiles: { [sid]: 'p0', ghost: 'missing' },
+      }),
+    );
+    const s2 = new StateStore(v2File);
+    expect(s2.state.currentProfile).toBe('p1');
+    expect(s2.state.legacyProfile).toBe('p0');
+    expect(s2.state.sessionProfiles).toEqual({ [sid]: 'p0' });
+    expect(s2.state.toolProfiles.p0?.disabledTools).toEqual(['WebFetch']);
+    expect(s2.state.toolProfiles.p0?.disabledAgents).toEqual(['Explore']);
+    expect(s2.state.disabledTools).toEqual(['Glob']);
+    expect(s2.state.disabledAgents).toEqual(['Plan']);
+    expect(s2.state.subagents).toEqual(delegateCfg('claude'));
+  });
+
   it('只有 nativeAgents=false：有 agy 账号时迁移为 delegate(agy)，无账号退回 native；nativeAgents=true 迁移为 native', () => {
     const dir = mkTmp();
     const f1 = path.join(dir, 's1.json');

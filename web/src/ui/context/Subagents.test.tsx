@@ -491,4 +491,29 @@ describe('子代理 · 代理类型列表与单独路线', () => {
     pick('刷新模型列表');
     expect(p.onLoadDelegateModels).toHaveBeenCalledWith('codex', 'default', true);
   });
+
+  it('subagents.state.sessionStale=true 时即使 usage 未标 profileStale 也显示旧设置横幅', () => {
+    const onApplySession = vi.fn();
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+    act(() => root!.render(
+      <ContextPanel
+        usage={mockContextUsage}
+        loading={false}
+        onRefresh={() => undefined}
+        onCompact={() => undefined}
+        subagents={{
+          state: mkState({ sessionStale: true }),
+          onChange: vi.fn(),
+        }}
+        toolDraft={{ dirty: false, onCommit: vi.fn(), onCancel: vi.fn(), onApplySession }}
+      />,
+    ));
+    const banner = host.querySelector('.cz-ctx__stale-banner')!;
+    expect(banner).not.toBeNull();
+    expect(banner.textContent).toContain('本会话仍使用修改前的设置');
+    act(() => banner.querySelector<HTMLButtonElement>('button')!.click());
+    expect(onApplySession).toHaveBeenCalledTimes(1);
+  });
 });

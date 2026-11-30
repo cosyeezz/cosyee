@@ -6,7 +6,7 @@ import type { SessionMeta, StopInfo, Turn } from '@cosyee/shared';
 import { canAnimate } from '../motion/reduced';
 import { buildDividers, placeDividers, type InlineDivider } from './dividers';
 import { FlowDivider } from './FlowDivider';
-import { isHiddenTurn, isTurnActive } from './format';
+import { compactTurnLabel, isActiveCompactTurn, isHiddenTurn, isTurnActive } from './format';
 import { groupSteered, type TurnGroup } from './mergeSteer';
 import { setFlowZoom, useFlowZoomControls } from './flowZoom';
 import { ScrollNav } from './ScrollNav';
@@ -90,18 +90,35 @@ const TurnItem = memo(function TurnItem({
 }) {
   const { parts, turn } = group;
   const active = isTurnActive(turn);
+  const compacting = isActiveCompactTurn(turn);
   const isRestartInterrupted = stop?.kind === 'interrupted';
   const displayTurn = useMemo<Turn>(
     () => (isRestartInterrupted && turn.status === 'done' ? { ...turn, status: 'interrupted', reason: '服务重启中断' } : turn),
     [turn, isRestartInterrupted],
   );
   const showStop = !!stop && !active && (turn.status === 'error' || isRestartInterrupted);
+  if (compacting) {
+    return (
+      <section className="cz-flow__item" data-turn-id={parts.map((p) => p.id).join(' ')}>
+        <div className="cz-flow__divider cz-flow__divider--compacting" role="status" data-kind="compacting">
+          <span className="cz-flow__compact-dot" aria-hidden="true" />
+          <span>{compactTurnLabel(turn)}</span>
+        </div>
+      </section>
+    );
+  }
   return (
     // 合并的组带上全部轮 id：花费图按原来的轮跳转，用 ~= 匹配
     <section className="cz-flow__item" data-turn-id={parts.map((p) => p.id).join(' ')}>
-      {parts.map((p) => (
-        <UserMessage key={p.id} text={p.userText} attachments={p.attachments} onFork={forkOf?.(p)} forkEmpty={p.id === firstId} />
-      ))}
+      {parts.map((p) =>
+        p.note === 'continue' ? (
+          <div key={p.id} className="cz-flow__divider cz-flow__divider--note" role="note" data-kind="continue">
+            <span>已按模型请求压缩上下文，继续任务</span>
+          </div>
+        ) : (
+          <UserMessage key={p.id} text={p.userText} attachments={p.attachments} onFork={forkOf?.(p)} forkEmpty={p.id === firstId} />
+        ),
+      )}
       <TurnView turn={displayTurn} dividers={dividers} onForkAfter={onForkAfter} />
       {showStop && <StopNotice stop={stop} onRetryNow={onRetryNow} onRetryCancel={onRetryCancel} />}
     </section>
