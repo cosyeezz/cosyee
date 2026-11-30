@@ -3,7 +3,7 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { ApiModelMap, CliModel, PickedItem, PreviewInfo, QueueItem, QueueMode, SessionConfig, UsageInfo } from '@cosyee/shared';
 import type { Attachment } from '@cosyee/shared';
-import { itemKind, labelChips, type ChipKind, parseUserText, serialize, splitMentions, toAttachments, trimSegments } from '../../core/composer';
+import { isVideoPath, itemKind, labelChips, type ChipKind, parseUserText, serialize, splitMentions, toAttachments, trimSegments } from '../../core/composer';
 import { buildQuotedMessage, type QuoteReply } from '../../core/quote';
 import { api } from '../../core/api';
 import { ensureSpeech } from '../../core/speech/ensure';
@@ -33,8 +33,11 @@ import './Composer.css';
 
 /** 双击 Esc 的最大间隔 */
 const DOUBLE_ESC_MS = 400;
-/** 从本设备上传的单个文件上限（与服务端 UPLOAD_LIMIT 一致） */
+/** 从本设备上传的单个文件上限（与服务端 UPLOAD_LIMIT 一致）：视频 2 GB，其它 100 MB */
 export const UPLOAD_LIMIT = 100 * 1024 * 1024;
+export const VIDEO_UPLOAD_LIMIT = 2 * 1024 * 1024 * 1024;
+const isVideoFile = (f: File) => f.type.startsWith('video/') || isVideoPath(f.name || '');
+export const uploadLimitFor = (f: File) => (isVideoFile(f) ? VIDEO_UPLOAD_LIMIT : UPLOAD_LIMIT);
 
 /** 拖放落点 → 编辑区里的光标位置；不在编辑区内返回 null（插到末尾） */
 function rangeFromPoint(ed: HTMLElement, x: number, y: number): Range | null {
@@ -736,13 +739,13 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     const upload = latest.current.upload;
     if (!ed || !upload || disabled || !files.length) return;
     const ok = files.filter((f) => {
-      if (f.size <= UPLOAD_LIMIT) return true;
-      showHint(`「${f.name || '文件'}」超过 100MB`);
+      if (f.size <= uploadLimitFor(f)) return true;
+      showHint(`「${f.name || '文件'}」超过 ${isVideoFile(f) ? '2GB' : '100MB'}`);
       return false;
     });
     if (!ok.length) return;
     if (isEditorEmpty(ed) && !ed.querySelector(`.${CHIP_CLASS}`)) ed.innerHTML = '';
-    const slots = ok.map((f) => createPendingChip(f.name || 'file', f.type.startsWith('image/')));
+    const slots = ok.map((f) => createPendingChip(f.name || 'file', f.type.startsWith('image/') ? 'img' : isVideoFile(f) ? 'video' : 'file'));
     const nodes: Node[] = [];
     for (const s of slots) nodes.push(s.el, document.createTextNode(' '));
     ed.focus();

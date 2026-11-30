@@ -55,6 +55,7 @@ export function ChipPreview({ anchor, chip: chipProp, onClose, onRemove, preview
   const [gone, setGone] = useState(() => !!upload && uploadExpired(upload));
   const token = gone ? undefined : chip.token;
   const isImage = chip.kind === 'img';
+  const isVideo = chip.kind === 'video';
   // 抓取的元素：描述文件旁边有同名截图（iframe / shadow DOM 里的元素没有截图，加载失败就不显示）
   const element = chip.kind === 'el' ? elementName(chip.path) : null;
   // 新版抓取的元素：标签里就是定位文字，拆成字段显示
@@ -62,6 +63,7 @@ export function ChipPreview({ anchor, chip: chipProp, onClose, onRemove, preview
   const [pos, setPos] = useState<Place>(() => place(anchor));
   const [info, setInfo] = useState<PreviewInfo | null>(null);
   const [imgFailed, setImgFailed] = useState(false);
+  const [videoFailed, setVideoFailed] = useState(false);
 
   // 取文件信息（大小 / 修改时间）
   useEffect(() => {
@@ -118,6 +120,7 @@ export function ChipPreview({ anchor, chip: chipProp, onClose, onRemove, preview
   }, [anchor, onClose]);
 
   const rawUrl = element ? api.elementRawUrl(`${element}.png`) : isImage && token ? previewRawUrl(token) : '';
+  const videoUrl = isVideo && token ? previewRawUrl(token) : '';
   const path = info?.path ?? chip.path;
   const meta: string[] = [];
   if (info?.size != null && info.kind === 'file') meta.push(formatSize(info.size));
@@ -128,12 +131,18 @@ export function ChipPreview({ anchor, chip: chipProp, onClose, onRemove, preview
       className="cz-preview"
       style={{ left: pos.left, top: pos.top, bottom: pos.bottom, maxHeight: pos.maxHeight }}
       onMouseDown={(e) => {
-        if (!(e.target as Element).closest('.cz-preview__path')) e.preventDefault();
+        // 视频控件需要正常的鼠标事件（拖动进度、音量）
+        if (!(e.target as Element).closest('.cz-preview__path, video')) e.preventDefault();
       }}
     >
       {rawUrl && !imgFailed && (
         <div className="cz-preview__thumb">
           <img src={rawUrl} alt={chip.label} onError={() => setImgFailed(true)} />
+        </div>
+      )}
+      {videoUrl && !videoFailed && (
+        <div className="cz-preview__thumb cz-preview__thumb--video">
+          <video src={videoUrl} preload="metadata" controls playsInline onError={() => setVideoFailed(true)} />
         </div>
       )}
       {ref ? (

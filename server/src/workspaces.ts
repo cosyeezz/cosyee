@@ -1,7 +1,7 @@
 // 工作空间列表与持久化：~/.cosyee/state.json = { workspaces, current, unread }，原子写。
 import fs from 'node:fs';
 import path from 'node:path';
-import { DEFAULT_SUBAGENTS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SUBAGENT_MODES, type AccountMode, type DelegateBackendId, type DelegateEffort, type Effort, type ModelAlias, type SessionConfig, type SkillMode, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentTypeOverrides, type Workspace } from '@cosyee/shared';
+import { DEFAULT_SUBAGENTS, DEFAULT_VIDEO_SETTINGS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SUBAGENT_MODES, type AccountMode, type DelegateBackendId, type DelegateEffort, type Effort, type ModelAlias, type SessionConfig, type SkillMode, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentTypeOverrides, type VideoSettings, type Workspace } from '@cosyee/shared';
 import { cosyeeHome, isSafeId, normalizeDir, pathKey } from './paths.js';
 
 export interface PersistedState {
@@ -67,6 +67,8 @@ export interface PersistedState {
   stops: Record<string, StopInfo>;
   /** 执行中的轮次，服务关闭/崩溃后启动时据此补记中断 */
   inflight: Record<string, { cwd: string; at: number }>;
+  /** 视频理解设置（代理、时长上限、每日上限） */
+  video?: VideoSettings;
 }
 
 export interface StoredAccount {
@@ -119,6 +121,41 @@ export function sanitizeCompactWindow(v: unknown): number | null {
   if (typeof v !== 'number' || !Number.isFinite(v)) return null;
   const n = Math.round(v);
   return n >= COMPACT_WINDOW_MIN && n <= COMPACT_WINDOW_MAX ? n : null;
+}
+
+const VIDEO_PROXY_RE = /^(?:https?|socks5h?):\/\//i;
+
+function validVideoProxy(v: unknown): string | null {
+  if (typeof v !== 'string') return null;
+  const s = v.trim();
+  if (s === 'system') return 'system';
+  // eslint-disable-next-line no-control-regex
+  if (!VIDEO_PROXY_RE.test(s) || /[\s\u0000-\u001f\u007f]/.test(s)) return null;
+  try {
+    const u = new URL(s);
+    return u.hostname ? s : null;
+  } catch {
+    return null;
+  }
+}
+
+function validVideoInt(v: unknown, min: number, max: number): number | null {
+  return typeof v === 'number' && Number.isInteger(v) && v >= min && v <= max ? v : null;
+}
+
+/** 校验并合并视频理解设置；未提供的字段沿用 current，非法值回落默认 */
+export function sanitizeVideoSettings(patch: unknown, current: VideoSettings = DEFAULT_VIDEO_SETTINGS): VideoSettings {
+  const base: VideoSettings = {
+    proxy: validVideoProxy(current?.proxy) ?? DEFAULT_VIDEO_SETTINGS.proxy,
+    maxMinutes: validVideoInt(current?.maxMinutes, 1, 180) ?? DEFAULT_VIDEO_SETTINGS.maxMinutes,
+    dailyLimit: validVideoInt(current?.dailyLimit, 1, 100) ?? DEFAULT_VIDEO_SETTINGS.dailyLimit,
+  };
+  if (!isPlainObj(patch)) return base;
+  return {
+    proxy: patch.proxy === undefined ? base.proxy : (validVideoProxy(patch.proxy) ?? DEFAULT_VIDEO_SETTINGS.proxy),
+    maxMinutes: patch.maxMinutes === undefined ? base.maxMinutes : (validVideoInt(patch.maxMinutes, 1, 180) ?? DEFAULT_VIDEO_SETTINGS.maxMinutes),
+    dailyLimit: patch.dailyLimit === undefined ? base.dailyLimit : (validVideoInt(patch.dailyLimit, 1, 100) ?? DEFAULT_VIDEO_SETTINGS.dailyLimit),
+  };
 }
 
 const DELEGATE_MODEL_RE = /^[A-Za-z0-9._:/@+-]{1,120}$/;
@@ -272,7 +309,7 @@ const MODEL_ID_RE = /^[A-Za-z0-9._\[\]-]{1,100}$/;
 const IDENTITY_HASH_RE = /^[0-9a-f]{64}$/;
 
 function emptyState(): PersistedState {
-  return { workspaces: [], current: null, unread: {}, defaults: null, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, sessionConfigs: {}, forks: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], compactWindow: null, subagents: structuredClone(DEFAULT_SUBAGENTS), accounts: { list: [], active: null, mode: 'switch', sessions: {}, subagent: { claude: 'default' } }, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {} };
+  return { workspaces: [], current: null, unread: {}, defaults: null, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, sessionConfigs: {}, forks: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], compactWindow: null, subagents: structuredClone(DEFAULT_SUBAGENTS), accounts: { list: [], active: null, mode: 'switch', sessions: {}, subagent: { claude: 'default' } }, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS } };
 }
 
 function entries(v: unknown): [string, Record<string, unknown>][] {
@@ -355,6 +392,7 @@ function sanitize(raw: unknown): PersistedState {
   }
   s.compactWindow = sanitizeCompactWindow(o.compactWindow);
   s.subagents = migrateSubagents(o);
+  s.video = sanitizeVideoSettings(o.video, DEFAULT_VIDEO_SETTINGS);
   const acc = o.accounts as Record<string, unknown> | undefined;
   if (acc && typeof acc === 'object') {
     if (Array.isArray(acc.list)) {
@@ -558,6 +596,19 @@ export class StateStore {
 
   get state(): PersistedState {
     return this.data;
+  }
+
+  /** 读取视频理解设置（副本） */
+  getVideoSettings(): VideoSettings {
+    return { ...(this.data.video ?? DEFAULT_VIDEO_SETTINGS) };
+  }
+
+  /** 更新视频理解设置（局部补丁，校验后原子落盘） */
+  setVideoSettings(patch: Partial<VideoSettings>): VideoSettings {
+    const next = sanitizeVideoSettings(patch, this.getVideoSettings());
+    this.data.video = next;
+    this.save();
+    return { ...next };
   }
 
   /** 修改后调用，异步原子落盘（不阻塞调用方）。 */

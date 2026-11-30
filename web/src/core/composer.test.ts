@@ -34,6 +34,7 @@ describe('itemKind / guessKind', () => {
     expect(itemKind({ path: 'a', kind: 'folder', previewToken: 't', isImage: false })).toBe('folder');
     expect(itemKind({ path: 'a.png', kind: 'file', previewToken: 't', isImage: true })).toBe('img');
     expect(itemKind({ path: 'a.ts', kind: 'file', previewToken: 't', isImage: false })).toBe('file');
+    expect(itemKind({ path: '/v/clip.MP4', kind: 'file', previewToken: 't', isImage: false })).toBe('video');
   });
   it('路径启发式', () => {
     expect(guessKind('C:\\a\\b.PNG')).toBe('img');
@@ -43,6 +44,8 @@ describe('itemKind / guessKind', () => {
     expect(guessKind('C:\\a\\b\\')).toBe('folder');
     expect(guessKind('/a/src')).toBe('folder');
     expect(guessKind('/a/.gitignore')).toBe('file');
+    expect(guessKind('/a/rec.mov')).toBe('video');
+    expect(guessKind('/a/rec.webm')).toBe('video');
   });
 });
 

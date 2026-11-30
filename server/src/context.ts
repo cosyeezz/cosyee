@@ -129,8 +129,9 @@ function buildSkills(raw: Raw, extra: ContextExtra): ContextSkill[] {
     const m = toMode(v);
     if (m && m !== 'on' && SKILL_NAME_RE.test(k) && !seen.has(k) && !seenBase.has(skillBase(k))) push(k, null);
   }
-  // 按名字排序：开关后 init 里的顺序会变，排序让列表位置稳定
-  return out.sort((x, y) => skillBase(x.name).localeCompare(skillBase(y.name)) || x.name.localeCompare(y.name));
+  // Cosyee 内置（cosyee: 前缀，含锁定的和可调状态的 2FA）置顶；其余按名字排序：开关后 init 里的顺序会变，排序让列表位置稳定
+  const pinned = (s: ContextSkill): number => (s.name.startsWith('cosyee:') ? 0 : 1);
+  return out.sort((x, y) => pinned(x) - pinned(y) || skillBase(x.name).localeCompare(skillBase(y.name)) || x.name.localeCompare(y.name));
 }
 
 function buildMcpServers(mcpTools: { name: string; server: string; tokens: number }[], status: Raw | null | undefined): ContextMcpServer[] {

@@ -553,8 +553,8 @@ export interface PiCliStatus {
 }
 
 /** 本机组件：Claude CLI、kiro.rs 引擎、Kiro CLI、Antigravity CLI、Codex CLI、CodeBuddy Code、DeepSeek Harness、Pi Agent、GitHub CLI（gh）、内置浏览器（agent-browser）、cosyee 服务端 */
-export type ComponentId = 'claude' | 'kiro' | 'kirocli' | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi' | 'gh' | 'browser' | 'server';
-export const COMPONENT_IDS: readonly ComponentId[] = ['claude', 'kiro', 'kirocli', 'agy', 'codex', 'codebuddy', 'dsh', 'pi', 'gh', 'browser', 'server'];
+export type ComponentId = 'claude' | 'kiro' | 'kirocli' | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi' | 'gh' | 'ffmpeg' | 'ytdlp' | 'browser' | 'server';
+export const COMPONENT_IDS: readonly ComponentId[] = ['claude', 'kiro', 'kirocli', 'agy', 'codex', 'codebuddy', 'dsh', 'pi', 'gh', 'ffmpeg', 'ytdlp', 'browser', 'server'];
 
 /** 本机组件的版本与自动更新状态（GET /api/components） */
 export interface ComponentStatus {
@@ -1050,6 +1050,8 @@ export interface PreviewInfo {
   /** 毫秒时间戳 */
   mtime: number | null;
   isImage: boolean;
+  /** 根据扩展名判断是否为视频（mp4/mov/mkv/webm/avi/m4v） */
+  isVideo?: boolean;
   /** 文件夹的直接子项数量；文件为 null */
   childCount?: number | null;
 }
@@ -1240,7 +1242,7 @@ export interface ContextUsage {
 export type SkillMode = 'on' | 'user-invocable-only' | 'off';
 export const SKILL_MODES: readonly SkillMode[] = ['on', 'user-invocable-only', 'off'];
 /** Cosyee 内置的 skill：始终开启，不能改状态（设置里存的值被忽略，界面上锁住） */
-export const BUILTIN_SKILLS: readonly string[] = ['cosyee:browser'];
+export const BUILTIN_SKILLS: readonly string[] = ['cosyee:browser', 'cosyee:video', 'cosyee:ship'];
 export const isBuiltinSkill = (name: string): boolean => BUILTIN_SKILLS.includes(name);
 
 export interface ContextSkill {
@@ -1785,7 +1787,84 @@ export function parseDelegateNotification(text: string): DelegateNotification | 
   };
 }
 
+// ───────────── 视频理解 ─────────────
+
+export type VideoPlatform = 'youtube' | 'tiktok' | 'douyin' | 'xiaohongshu' | 'bilibili' | 'generic';
+
+export type VideoErrorCode =
+  | 'AUTH_REQUIRED' | 'SECURITY_BLOCK' | 'COOLDOWN' | 'DAILY_LIMIT' | 'PAID_CONTENT' | 'UNAVAILABLE'
+  | 'UNSUPPORTED_URL' | 'TOO_LONG' | 'BROWSER_BUSY' | 'COMPONENT_MISSING' | 'NETWORK' | 'EMPTY_RESULT'
+  | 'CANCELLED' | 'INTERNAL';
+
+export interface VideoError {
+  code: VideoErrorCode;
+  message: string;
+  hint?: string;
+}
+
+export type VideoJobStage =
+  | 'queued' | 'installing' | 'waiting' | 'opening' | 'downloading' | 'frames' | 'transcribing'
+  | 'done' | 'error' | 'cancelled';
+
+export interface VideoJobView {
+  id: string;
+  /** 缓存键：file:<sha1> 或 <platform>:<id> */
+  key: string;
+  /** 用户给的来源：本地路径或规范化后的链接 */
+  source: string;
+  platform: VideoPlatform | 'file';
+  /** 发起任务的会话（CLI 从 COSYEE_SESSION_ID 带上）；没有时为 null，显示在所有会话 */
+  sessionId: string | null;
+  title?: string;
+  stage: VideoJobStage;
+  /** stage=waiting 时剩余等待毫秒（相对 updatedAt） */
+  waitMs?: number;
+  /** 当前阶段进度 0–100；未知为 null */
+  pct?: number | null;
+  /** 阶段补充说明，如「等待平台间隔」「安装 ffmpeg」 */
+  detail?: string;
+  error?: VideoError;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface VideoSettings {
+  /** 'system' = 跟随系统代理；否则为 http(s):// 或 socks5:// 代理地址 */
+  proxy: string;
+  /** 时长上限（分钟，1–180） */
+  maxMinutes: number;
+  /** 每平台每日上限（1–100） */
+  dailyLimit: number;
+}
+
+export const DEFAULT_VIDEO_SETTINGS: VideoSettings = { proxy: 'system', maxMinutes: 30, dailyLimit: 30 };
+
+export interface VideoPlatformStatus {
+  platform: VideoPlatform;
+  /** 冷却截止时间（毫秒时间戳）；不在冷却为 null */
+  cooldownUntil: number | null;
+  /** 冷却原因（风控信号摘要） */
+  cooldownReason?: string;
+  today: number;
+  limit: number;
+  /** 内置浏览器里该平台是否有登录 cookie；未知为 null */
+  loggedIn: boolean | null;
+  /** 登录用的站点首页 */
+  homeUrl: string;
+}
+
+export interface VideoStatus {
+  settings: VideoSettings;
+  platforms: VideoPlatformStatus[];
+  components: { ffmpeg: boolean; ytdlp: boolean };
+  /** 视频缓存总字节数 */
+  cacheBytes: number;
+  jobs: VideoJobView[];
+}
+
 export type ServerMsg =
+  /** 视频理解任务进度（全局广播；前端按 sessionId 过滤显示） */
+  | { t: 'video.job'; job: VideoJobView }
   /** CLI stdout 的一行 JSON，原样转发（包括 stream_event、system、assistant、user、result 等） */
   | { t: 'event'; sessionId: string; e: unknown }
   /**

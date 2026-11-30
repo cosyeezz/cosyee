@@ -1,7 +1,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import type { AddressInfo } from 'node:net';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { WebSocketServer } from 'ws';
 import { BrowserManager, DEFAULT_PROFILE, normalizeProfileName } from './manager.js';
 import type { BrowserInstall } from './install.js';
 
@@ -82,5 +84,88 @@ describe('内置浏览器身份', () => {
     expect(() => m.history('git', '../x')).toThrow('没有这个浏览器身份');
     expect(m.history('git')).toEqual([]);
     expect(m.history('git', m.createProfile('小号').id)).toEqual([]);
+  });
+});
+
+describe('BrowserSession 扩展方法', () => {
+  let dir: string;
+  let wss: WebSocketServer | null = null;
+  const make = () => new BrowserManager({ install: { binPath: () => null } as unknown as BrowserInstall, dataDir: () => dir });
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cz-browser-ext-'));
+  });
+  afterEach(async () => {
+    if (wss) {
+      await new Promise<void>((r) => wss!.close(() => r()));
+      wss = null;
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('isWindowMode 默认为 false', () => {
+    expect(make().session().isWindowMode()).toBe(false);
+  });
+
+  it('userAgent 优先读取 <dataDir>/ua.txt', async () => {
+    fs.writeFileSync(path.join(dir, 'ua.txt'), 'Mozilla/5.0 Chrome/150.0.0.0\n');
+    await expect(make().session().userAgent()).resolves.toBe('Mozilla/5.0 Chrome/150.0.0.0');
+  });
+
+  it('userAgent 缺少 ua.txt 时通过 CDP Browser.getVersion 获取并去掉 HeadlessChrome', async () => {
+    wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise<void>((r) => wss!.once('listening', () => r()));
+    wss.on('connection', (ws) => {
+      ws.on('message', (d) => {
+        const m = JSON.parse(String(d)) as { id: number; method: string };
+        if (m.method === 'Browser.getVersion') {
+          ws.send(JSON.stringify({ id: m.id, result: { userAgent: 'Mozilla/5.0 HeadlessChrome/151.0.0.0 Safari/537.36' } }));
+        }
+      });
+    });
+    const cdp = `ws://127.0.0.1:${(wss.address() as AddressInfo).port}/devtools/browser/v`;
+    const session = make().session();
+    vi.spyOn(session, 'cdpUrl').mockResolvedValue(cdp);
+    await expect(session.userAgent()).resolves.toBe('Mozilla/5.0 Chrome/151.0.0.0 Safari/537.36');
+  });
+
+  it('cookies 通过 CDP Storage.getCookies 读取完整字段（含 httpOnly 与 expires）', async () => {
+    wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise<void>((r) => wss!.once('listening', () => r()));
+    wss.on('connection', (ws) => {
+      ws.on('message', (d) => {
+        const m = JSON.parse(String(d)) as { id: number; method: string };
+        if (m.method === 'Storage.getCookies') {
+          ws.send(JSON.stringify({
+            id: m.id,
+            result: {
+              cookies: [
+                { name: 'sid', value: 'v1', domain: '.example.com', path: '/', expires: -1, session: true, httpOnly: true, secure: true },
+                { name: 'pref', value: 'dark', domain: 'example.com', path: '/a', expires: 1800000000, session: false, httpOnly: false, secure: false },
+              ],
+            },
+          }));
+        }
+      });
+    });
+    const cdp = `ws://127.0.0.1:${(wss.address() as AddressInfo).port}/devtools/browser/c`;
+    const session = make().session();
+    vi.spyOn(session, 'cdpUrl').mockResolvedValue(cdp);
+    await expect(session.cookies()).resolves.toEqual([
+      { name: 'sid', value: 'v1', domain: '.example.com', path: '/', expires: -1, httpOnly: true, secure: true },
+      { name: 'pref', value: 'dark', domain: 'example.com', path: '/a', expires: 1800000000, httpOnly: false, secure: false },
+    ]);
+  });
+
+  it('cdpUrl 拒绝非本机的 CDP 地址', async () => {
+    const session = make().session() as unknown as {
+      cdpUrl: () => Promise<string>;
+      run: (args: string[]) => Promise<Record<string, unknown>>;
+    };
+    vi.spyOn(session, 'run').mockImplementation(async (args: string[]) => {
+      if (args[0] === 'tab') return { tabs: [] };
+      return { cdpUrl: 'ws://evil.example.com:9222/devtools/browser/x' };
+    });
+    await expect(session.cdpUrl()).rejects.toThrow('无法获取浏览器 CDP 地址');
   });
 });

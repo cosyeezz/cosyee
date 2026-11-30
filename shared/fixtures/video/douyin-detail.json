@@ -1,0 +1,63 @@
+{
+  "status_code": 0,
+  "aweme_detail": {
+    "aweme_id": "7310000000000000001",
+    "desc": "周末徒步记录 #户外 #风景",
+    "create_time": 1701000000,
+    "duration": 45200,
+    "author": {
+      "nickname": "示例创作者"
+    },
+    "video": {
+      "duration": 45200,
+      "cover": {
+        "url_list": ["https://example.invalid/dy/cover.jpg"]
+      },
+      "play_addr": {
+        "height": 1080,
+        "url_list": ["https://example.invalid/dy/fallback_1080.mp4"]
+      },
+      "bit_rate": [
+        {
+          "gear_name": "normal_1080_0",
+          "is_bytevc1": 0,
+          "bit_rate": 2500000,
+          "play_addr": {
+            "height": 1080,
+            "url_list": ["https://example.invalid/dy/1080_h264.mp4"]
+          }
+        },
+        {
+          "gear_name": "normal_720_0",
+          "is_bytevc1": 1,
+          "bit_rate": 1200000,
+          "play_addr": {
+            "height": 720,
+            "url_list": ["https://example.invalid/dy/720_h265.mp4"]
+          }
+        },
+        {
+          "gear_name": "normal_720_0",
+          "is_bytevc1": 0,
+          "bit_rate": 1500000,
+          "play_addr": {
+            "height": 720,
+            "url_list": [
+              "https://example.invalid/dy/720_h264.mp4",
+              "https://example.invalid/dy/720_h264_backup.mp4"
+            ]
+          }
+        },
+        {
+          "gear_name": "normal_540_0",
+          "is_bytevc1": 0,
+          "bit_rate": 800000,
+          "play_addr": {
+            "height": 540,
+            "url_list": ["https://example.invalid/dy/540_h264.mp4"]
+          }
+        }
+      ]
+    }
+  }
+}

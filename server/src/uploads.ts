@@ -7,19 +7,28 @@ import path from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { type PasteKind, sniffImage } from './pastes.js';
+import { sniffMedia } from './files.js';
 import { cosyeeHome } from './paths.js';
 import { HttpError } from './workspaces.js';
 
-/** 单个文件的大小上限 */
+/** 单个文件的大小上限（非视频） */
 export const UPLOAD_LIMIT = 100 * 1024 * 1024;
+/** 单个视频文件的大小上限（2 GB） */
+export const VIDEO_UPLOAD_LIMIT = 2 * 1024 * 1024 * 1024;
 /** 上传多久后清理 */
 export const UPLOAD_TTL = 7 * 24 * 3600 * 1000;
 /** 每次上传一个子目录：<Date.now()>-<12 位 hex> */
 export const UPLOAD_DIR_RE = /^(\d{1,16})-[0-9a-f]{12}$/;
+const VIDEO_EXT = new Set(['.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v']);
 const TOO_BIG = '文件超过 100MB';
+const TOO_BIG_VIDEO = '视频文件超过 2GB';
 const GONE = '文件已清理或不存在';
 const NAME_MAX_BYTES = 180;
 const SWEEP_EVERY = 3600 * 1000;
+
+export function uploadLimitFor(rawName: string): number {
+  return VIDEO_EXT.has(path.extname(rawName).toLowerCase()) ? VIDEO_UPLOAD_LIMIT : UPLOAD_LIMIT;
+}
 
 export function uploadsDir(): string {
   return path.join(cosyeeHome(), 'uploads');
@@ -60,8 +69,10 @@ export function safeName(raw: string): string {
 
 /** 边收边写盘；超限或中断时删掉整个子目录。返回写入文件的绝对路径。 */
 export async function saveUpload(req: IncomingMessage, rawName: string): Promise<string> {
+  const limit = uploadLimitFor(rawName);
+  const tooBig = limit === VIDEO_UPLOAD_LIMIT ? TOO_BIG_VIDEO : TOO_BIG;
   const declared = Number(req.headers['content-length']);
-  if (Number.isFinite(declared) && declared > UPLOAD_LIMIT) throw new HttpError(413, TOO_BIG);
+  if (Number.isFinite(declared) && declared > limit) throw new HttpError(413, tooBig);
   const root = uploadsDir();
   await fs.promises.mkdir(root, { recursive: true, mode: 0o700 });
   const dir = path.join(root, `${Date.now()}-${crypto.randomBytes(6).toString('hex')}`);
@@ -71,7 +82,7 @@ export async function saveUpload(req: IncomingMessage, rawName: string): Promise
   const count = new Transform({
     transform(chunk: Buffer, _e, cb) {
       got += chunk.length;
-      if (got > UPLOAD_LIMIT) cb(new HttpError(413, TOO_BIG));
+      if (got > limit) cb(new HttpError(413, tooBig));
       else cb(null, chunk);
     },
   });
@@ -88,7 +99,7 @@ export async function saveUpload(req: IncomingMessage, rawName: string): Promise
 export async function uploadTarget(
   dir: string,
   name: string,
-): Promise<{ file: string; size: number; mtime: number; image: PasteKind | null }> {
+): Promise<{ file: string; size: number; mtime: number; image: PasteKind | null; video: string | null }> {
   if (!UPLOAD_DIR_RE.test(dir) || !name || safeName(name) !== name) throw new HttpError(404, GONE);
   const file = path.join(uploadsDir(), dir, name);
   let st: fs.Stats;
@@ -101,13 +112,16 @@ export async function uploadTarget(
   const fh = await fs.promises.open(file, 'r');
   let head: Buffer;
   try {
-    const buf = Buffer.alloc(16);
-    const { bytesRead } = await fh.read(buf, 0, 16, 0);
+    const buf = Buffer.alloc(64);
+    const { bytesRead } = await fh.read(buf, 0, 64, 0);
     head = buf.subarray(0, bytesRead);
   } finally {
     await fh.close();
   }
-  return { file, size: st.size, mtime: Math.round(st.mtimeMs), image: sniffImage(head) };
+  const image = sniffImage(head);
+  const media = image ? null : sniffMedia(head, path.extname(name).slice(1).toLowerCase());
+  const video = media?.kind === 'video' ? media.type : null;
+  return { file, size: st.size, mtime: Math.round(st.mtimeMs), image, video };
 }
 
 /** 删掉上传超过 UPLOAD_TTL 的子目录；不认识的东西不动。返回删了几个。 */

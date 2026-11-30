@@ -24,7 +24,7 @@ import './userMessage.css';
 /** 气泡内容高度超过该阈值时默认折叠到 240px（flow.css），避免长任务提示把下方内容顶走 */
 const COLLAPSE_THRESHOLD = 320;
 
-const KIND_ICON: Record<Attachment['kind'], IconName> = { file: 'file', img: 'image', folder: 'folder', el: 'pick' };
+const KIND_ICON: Record<Attachment['kind'], IconName> = { file: 'file', img: 'image', folder: 'folder', el: 'pick', video: 'video' };
 
 /** 粘贴的图片（存在 <cosyee 目录>/pastes/ 下、名字由服务端生成）→ 文件名；其它路径返回 null */
 export function pasteName(path: string): string | null {

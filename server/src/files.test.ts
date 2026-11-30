@@ -201,6 +201,34 @@ describe('读取与类型识别', () => {
     expect(sniffMedia(Buffer.from('hello'))).toBeNull();
   });
 
+  it('视频按魔数识别（mp4/mov/mkv/webm/avi）并可预览', async () => {
+    const mp4 = Buffer.from([0x00, 0x00, 0x00, 0x18, ...Buffer.from('ftypisom'), 0x00, 0x00, 0x02, 0x00]);
+    const mov = Buffer.from([0x00, 0x00, 0x00, 0x14, ...Buffer.from('ftypqt  '), 0x00, 0x00, 0x00, 0x00]);
+    const mkv = Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x82, 0x88, ...Buffer.from('matroska')]);
+    const webm = Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x82, 0x84, ...Buffer.from('webm')]);
+    const avi = Buffer.from([...Buffer.from('RIFF'), 0x24, 0x00, 0x00, 0x00, ...Buffer.from('AVI ')]);
+
+    expect(sniffMedia(mp4)).toEqual({ type: 'video/mp4', kind: 'video' });
+    expect(sniffMedia(mov)).toEqual({ type: 'video/quicktime', kind: 'video' });
+    expect(sniffMedia(mkv)).toEqual({ type: 'video/x-matroska', kind: 'video' });
+    expect(sniffMedia(webm)).toEqual({ type: 'video/webm', kind: 'video' });
+    expect(sniffMedia(avi)).toEqual({ type: 'video/x-msvideo', kind: 'video' });
+
+    fs.writeFileSync(path.join(cwd, 'clip.mp4'), mp4);
+    fs.writeFileSync(path.join(cwd, 'clip.mov'), mov);
+    fs.writeFileSync(path.join(cwd, 'clip.mkv'), mkv);
+    fs.writeFileSync(path.join(cwd, 'clip.webm'), webm);
+    fs.writeFileSync(path.join(cwd, 'clip.avi'), avi);
+    fs.writeFileSync(path.join(cwd, 'fake.mp4'), 'not a video');
+
+    expect(await previewFile(cwd, 'clip.mp4')).toMatchObject({ kind: 'video', mimeType: 'video/mp4' });
+    expect(await previewFile(cwd, 'clip.mov')).toMatchObject({ kind: 'video', mimeType: 'video/quicktime' });
+    expect(await previewFile(cwd, 'clip.mkv')).toMatchObject({ kind: 'video', mimeType: 'video/x-matroska' });
+    expect(await previewFile(cwd, 'clip.webm')).toMatchObject({ kind: 'video', mimeType: 'video/webm' });
+    expect(await previewFile(cwd, 'clip.avi')).toMatchObject({ kind: 'video', mimeType: 'video/x-msvideo' });
+    expect((await previewFile(cwd, 'fake.mp4')).kind).toBe('unsupported');
+  });
+
   it('超过 2MB 的文本 → unsupported + 原因，不读内容', async () => {
     fs.writeFileSync(path.join(cwd, 'big.log'), Buffer.alloc(TEXT_LIMIT + 1, 0x61));
     const r = await previewFile(cwd, 'big.log');

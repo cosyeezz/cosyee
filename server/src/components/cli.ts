@@ -15,6 +15,8 @@ import { PiCli } from '../delegate/piCli.js';
 import { GhEngine } from '../gh/engine.js';
 import { KiroEngine } from '../kiro/engine.js';
 import { cosyeeHome } from '../paths.js';
+import { FfmpegEngine } from '../video/ffmpegEngine.js';
+import { YtdlpEngine } from '../video/ytdlpEngine.js';
 import { HttpError } from '../workspaces.js';
 import { createAgyAdapter } from './agy.js';
 import { createBrowserAdapter } from './browser.js';
@@ -23,10 +25,12 @@ import { createCodeBuddyAdapter } from './codebuddy.js';
 import { createCodexAdapter } from './codex.js';
 import { type ComponentAdapter, errText } from './common.js';
 import { createDshAdapter } from './dsh.js';
+import { createFfmpegAdapter } from './ffmpeg.js';
 import { createGhAdapter } from './gh.js';
 import { createKiroEngineAdapter } from './kiro.js';
 import { createKiroCliAdapter } from './kirocli.js';
 import { createPiAdapter } from './pi.js';
+import { createYtdlpAdapter } from './ytdlp.js';
 import { ComponentUpdater } from './updater.js';
 
 const LOG_POLL_MS = 300;
@@ -43,6 +47,8 @@ export function standaloneAdapters(home: () => string = cosyeeHome): ComponentAd
     createDshAdapter(new DshCli({})),
     createPiAdapter(new PiCli({})),
     createGhAdapter(new GhEngine({ rootDir: () => path.join(home(), 'gh') })),
+    createFfmpegAdapter(new FfmpegEngine({ rootDir: () => path.join(home(), 'ffmpeg') })),
+    createYtdlpAdapter(new YtdlpEngine({ rootDir: () => path.join(home(), 'yt-dlp') })),
     createBrowserAdapter(new BrowserInstall({ rootDir: () => path.join(home(), 'agent-browser') }), {
       busy: () => 0,
       close: async () => {},

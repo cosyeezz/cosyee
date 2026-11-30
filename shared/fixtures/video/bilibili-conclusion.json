@@ -1,0 +1,27 @@
+{
+  "code": 0,
+  "message": "0",
+  "data": {
+    "code": 0,
+    "model_result": {
+      "summary": "视频讲解了异步任务队列的串行调度与冷却控制机制。",
+      "outline": [
+        {
+          "title": "基础概念",
+          "timestamp": 0,
+          "part_outline": [
+            { "content": "介绍单槽位排队原理", "timestamp": 12 },
+            { "content": "说明取消信号的处理方式", "timestamp": 58 }
+          ]
+        },
+        {
+          "title": "实战演示",
+          "timestamp": 160,
+          "part_outline": [
+            { "content": "演示风控冷却与跨日重置", "timestamp": 185 }
+          ]
+        }
+      ]
+    }
+  }
+}

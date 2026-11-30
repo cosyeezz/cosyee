@@ -18,7 +18,7 @@ import {
   isBuiltinSkill,
   planHandoffMessage,
 } from '@cosyee/shared';
-import type { AppliedSettings, ClientMsg, ContextUsage, LedgerAccountKind, LedgerBackend, QueueMode, ServerMsg, SessionConfig, SkillMode, StopInfo, StopKind } from '@cosyee/shared';
+import type { AppliedSettings, ClientMsg, ContextUsage, LedgerAccountKind, LedgerBackend, QueueMode, ServerMsg, SessionConfig, SkillMode, StopInfo, StopKind, VideoJobView } from '@cosyee/shared';
 import { readApiConfig } from '../accounts/api-config.js';
 import { DEFAULT_ID } from '../accounts/index.js';
 import { ClaudeSessionCollector } from '../ledger/collect/claudeSession.js';
@@ -365,6 +365,11 @@ export class Manager {
 
   private changed(cwd: string): void {
     this.broadcast({ t: 'sessions.changed', cwd });
+  }
+
+  /** 视频任务进度：推给所有前端（前端按会话过滤） */
+  notifyVideoJob(job: VideoJobView): void {
+    this.broadcast({ t: 'video.job', job });
   }
 
   /** 置顶 / 已删除集合变了（手动置顶、删除、恢复、自动置顶到期）：通知所有前端重取侧栏数据 */
@@ -886,7 +891,7 @@ export class Manager {
       expandText: (text) => appendSkills(text, (name) => this.manualSkill(id, cwd, name)),
       flagSettings: () => ({ ...this.skillFlagSettings(id, cwd), ...this.toolFlagSettings(), ...this.compactFlagSettings() }),
       ...(this.pluginDir ? { pluginDir: this.pluginDir } : {}),
-      ...(this.extraEnv ? { extraEnv: this.extraEnv } : {}),
+      extraEnv: () => ({ ...(this.extraEnv?.() ?? {}), COSYEE_SESSION_ID: id }),
       hooks: {
         onEvent: (e) => {
           this.emit(id, { t: 'event', sessionId: id, e });

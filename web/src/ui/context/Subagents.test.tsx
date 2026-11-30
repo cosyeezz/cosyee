@@ -93,11 +93,13 @@ const agentRow = (name: string) =>
   )!;
 
 describe('子代理 · 原生与委派切换', () => {
-  it('在面板主体最后一节（MCP 下方），默认折叠，展开为「原生 / 委派」两项切换', () => {
+  it('在 MCP 下方、视频上方，默认折叠，展开为「原生 / 委派」两项切换', () => {
     mount({}, false);
     const last = host.querySelector('.cz-ctx__body')!.lastElementChild!;
-    expect(last.textContent).toContain('子代理');
-    expect(last.previousElementSibling!.textContent).toContain('MCP');
+    expect(last.textContent).toContain('视频');
+    const sub = last.previousElementSibling!;
+    expect(sub.textContent).toContain('子代理');
+    expect(sub.previousElementSibling!.textContent).toContain('MCP');
     expect(fold().getAttribute('aria-expanded')).toBe('false');
     expect(fold().textContent).toBe('子代理原生 · Sonnet 5.5');
     expect(host.querySelector('[role="radiogroup"]')).toBeNull();

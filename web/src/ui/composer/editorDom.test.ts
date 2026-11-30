@@ -59,7 +59,7 @@ describe('标签', () => {
 
   it('上传中的占位标签：读内容时跳过，不参与编号', () => {
     const ed = editor('看 ');
-    const p = createPendingChip('截图.png', true);
+    const p = createPendingChip('截图.png', 'img');
     const a = createChipElement({ kind: 'file', path: '/x', label: 'file5' });
     ed.append(p.el, document.createTextNode(' '), a);
     relabelChips(ed);

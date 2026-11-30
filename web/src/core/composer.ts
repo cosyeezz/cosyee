@@ -4,20 +4,21 @@
 import { ELEMENT_REF_HEAD, isElementRef, stripHandoff, type Attachment, type PickedItem } from '@cosyee/shared';
 
 /** el = 内置浏览器里抓取的页面元素（path 是定位文字；早期版本是服务端生成的元素描述文件路径） */
-export type ChipKind = 'file' | 'img' | 'folder' | 'el';
+export type ChipKind = 'file' | 'img' | 'folder' | 'el' | 'video';
 
 export type Segment =
   | { t: 'text'; text: string }
   | { t: 'chip'; kind: ChipKind; path: string; label: string };
 
-/** 占位名前缀就是 kind 本身：file1 / img1 / folder1 / el1 */
+/** 占位名前缀就是 kind 本身：file1 / img1 / folder1 / el1 / video1 */
 export const labelOf = (kind: ChipKind, n: number): string => `${kind}${n}`;
 
 /** PickedItem → 标签类型 */
 export function itemKind(p: PickedItem): ChipKind {
   if (p.kind === 'folder') return 'folder';
   if (elementName(p.path)) return 'el';
-  return p.isImage ? 'img' : 'file';
+  if (p.isImage) return 'img';
+  return isVideoPath(p.path) ? 'video' : 'file';
 }
 
 /**
@@ -27,7 +28,7 @@ export function itemKind(p: PickedItem): ChipKind {
  * 返回新数组，不修改入参。
  */
 export function labelChips(segments: Segment[]): Segment[] {
-  const n: Record<ChipKind, number> = { file: 0, img: 0, folder: 0, el: 0 };
+  const n: Record<ChipKind, number> = { file: 0, img: 0, folder: 0, el: 0, video: 0 };
   return segments.map((s) => (s.t === 'chip' ? { ...s, label: labelOf(s.kind, ++n[s.kind]) } : s));
 }
 
@@ -81,6 +82,14 @@ export function serialize(segments: Segment[]): string {
 // ───────────── 解析 ─────────────
 
 const IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg']);
+export const VIDEO_EXT = new Set(['mp4', 'mov', 'mkv', 'webm', 'avi', 'm4v']);
+
+/** 按扩展名判断是否视频文件 */
+export function isVideoPath(path: string): boolean {
+  const base = path.split(/[\\/]/).pop() ?? '';
+  const dot = base.lastIndexOf('.');
+  return dot > 0 && VIDEO_EXT.has(base.slice(dot + 1).toLowerCase());
+}
 
 /** 抓取元素的描述文件：<cosyee 目录>/browser/elements/element-<毫秒>-<12 位 hex>.md（名字由服务端生成） */
 const ELEMENT_FILE_RE = /[\\/]browser[\\/]elements[\\/](element-\d{1,16}-[0-9a-f]{12})\.md$/;
@@ -93,7 +102,7 @@ export function elementName(path: string): string | null {
 /**
  * 路径 → kind 的启发式（历史消息里没有 stat 信息，只能猜）：
  *  - 内置浏览器抓取的元素描述文件 → el
- *  - 扩展名是图片 → img
+ *  - 扩展名是图片 → img；是视频 → video
  *  - 以 / 或 \ 结尾，或最后一段没有扩展名 → folder（所以无扩展名文件如 Makefile 会被当成文件夹）
  *  - 否则 file（以点开头的隐藏文件如 .gitignore 视为 file）
  */
@@ -106,7 +115,8 @@ export function guessKind(path: string): ChipKind {
   if (base.startsWith('.') && dot === 0) return 'file';
   if (dot <= 0 || dot === base.length - 1) return 'folder';
   const ext = base.slice(dot + 1).toLowerCase();
-  return IMAGE_EXT.has(ext) ? 'img' : 'file';
+  if (IMAGE_EXT.has(ext)) return 'img';
+  return VIDEO_EXT.has(ext) ? 'video' : 'file';
 }
 
 // 引用必须出现在行首 / 空白 / 开括号引号之后，避免误判 email@x.com
@@ -128,7 +138,7 @@ const TRAILING_PUNCT_RE = /[,.;:!?)\]}，。；：！？）]+$/;
  */
 export function parseUserText(text: string): { userText: string; attachments: Attachment[] } {
   const attachments: Attachment[] = [];
-  const n: Record<ChipKind, number> = { file: 0, img: 0, folder: 0, el: 0 };
+  const n: Record<ChipKind, number> = { file: 0, img: 0, folder: 0, el: 0, video: 0 };
   // 宿主附在消息末尾、只给模型看的计划交接要求不显示（服务端读会话记录时已剥离，这里兜底）
   const userText = stripHandoff(text).replace(MENTION_RE, (_all, quoted: string | undefined, bare: string | undefined, ref: string | undefined) => {
     let path = quoted ?? bare ?? ref ?? '';

@@ -20,6 +20,7 @@ const OFF: SkillMode = 'off';
 
 export const SKILL_CATALOG: Record<string, SkillInfo> = {
   // —— 前端 / 开发流程（建议常开）——
+  video: { purpose: '理解本地视频与主流平台视频链接（抽帧网格图、字幕与语音转写、片段放大）。', mode: ON, reason: '内置技能，发视频文件或视频链接时自动使用。' },
   impeccable: { purpose: '设计、重做、评审、打磨前端界面与设计系统（DESIGN.md）。', mode: ON, reason: '本项目经常改界面，让模型自动判断何时调用。' },
   verify: { purpose: '改完代码后实际运行程序，验证改动是否真的生效。', mode: ON, reason: '内置且几乎不占上下文，对质量有帮助。' },
   debug: { purpose: '开启调试日志，排查本次会话中 Claude Code 自身的问题。', mode: ON, reason: '内置且几乎不占上下文，出问题时模型可自行使用。' },

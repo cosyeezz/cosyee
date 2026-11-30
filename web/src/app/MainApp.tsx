@@ -31,6 +31,7 @@ import { scrollBehavior } from '../ui/flow/motion';
 import { ConversationView } from '../ui/flow/ConversationView';
 import { FlowSkeleton, useFlowSkeleton } from '../ui/flow/FlowSkeleton';
 import { SessionDock } from '../ui/flow/SessionDock';
+import { VideoJobs } from '../ui/video/VideoJobs';
 import { SubagentOverlay } from '../ui/flow/SubagentOverlay';
 import { FlowMetaContext, defaultSkillLoader, type FlowMeta } from '../ui/flow/flowContext';
 import { DelegateContext, type DelegateActions } from '../ui/flow/delegateContext';
@@ -1361,7 +1362,10 @@ export function MainApp() {
             onRetryCancel={onRetryCancel}
             footer={
               // 会话活动区（子代理 / 技能 / MCP）放在会话流末尾，跟着内容一起滚动
-              <SessionDock turns={turns} sessionKey={sel?.id ?? null} onOpenSubagent={onOpenSubagent} />
+              <>
+                <SessionDock turns={turns} sessionKey={sel?.id ?? null} onOpenSubagent={onOpenSubagent} />
+                <VideoJobs sessionKey={sel?.id ?? null} />
+              </>
             }
           />
         )}

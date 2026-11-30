@@ -41,6 +41,8 @@ export type IconName =
   | 'twofa' | 'lock' | 'key' | 'upload' | 'cloud' | 'more' | 'tag' | 'folder-plus'
   // 内置终端：历史、重新执行
   | 'history' | 'play'
+  // 视频文件 / 视频任务
+  | 'video'
   // 2FA 添加方式：扫码、链接
   | 'qr' | 'link'
   // 订阅用量统计：趋势柱状图、警告
@@ -373,6 +375,13 @@ const SIMPLE: Record<string, JSX.Element> = {
     </>
   ),
   play: <path d="M5 3.6l7.5 4.4L5 12.4z" fill="currentColor" stroke="none" />,
+  // 视频：圆角画框 + 居中播放三角
+  video: (
+    <>
+      <rect x="2" y="3" width="12" height="10" rx="2" />
+      <path d="M6.8 6.1v3.8L10 8z" fill="currentColor" />
+    </>
+  ),
   // 扫码：四个取景角 + 中间扫描线
   qr: <path d="M2.5 5.5v-2a1 1 0 011-1h2M10.5 2.5h2a1 1 0 011 1v2M13.5 10.5v2a1 1 0 01-1 1h-2M5.5 13.5h-2a1 1 0 01-1-1v-2M4.8 8h6.4" />,
   // 链接：两个互扣的链环

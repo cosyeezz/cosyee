@@ -6,7 +6,11 @@ import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import zlib from 'node:zlib';
 import { WebSocket } from 'ws';
-import { sendJsonMaybeGzip } from './http.js';
+import { createHandler, parseRange, parseVideoTime, sendJsonMaybeGzip } from './http.js';
+import type { HttpDeps } from './http.js';
+import { VideoFailure, type VideoApi } from './video/api.js';
+import type { VideoJobView, VideoSettings, VideoStatus } from '@cosyee/shared';
+import { DEFAULT_VIDEO_SETTINGS } from '@cosyee/shared';
 import { type Command, revealFileCommand } from './reveal.js';
 import { type RunningServer, startServer } from './server.js';
 
@@ -781,5 +785,261 @@ describe('语音接口（未下载模型）', () => {
     expect((await post('/api/tts', JSON.stringify({}))).status).toBe(400);
     expect((await post('/api/stt?rate=1', new Uint8Array(4), 'application/octet-stream')).status).toBe(400);
     expect((await fetch(`${base}/api/tts/0123456789abcdef/0`, { headers: auth })).status).toBe(404);
+  });
+});
+
+describe('parseRange / parseVideoTime', () => {
+  it('解析 bytes=a-b、bytes=a-、bytes=-n 以及非法区间', () => {
+    expect(parseRange(undefined, 100)).toBeNull();
+    expect(parseRange('bytes=0-9', 100)).toEqual({ start: 0, end: 9 });
+    expect(parseRange('bytes=10-200', 100)).toEqual({ start: 10, end: 99 });
+    expect(parseRange('bytes=50-', 100)).toEqual({ start: 50, end: 99 });
+    expect(parseRange('bytes=-20', 100)).toEqual({ start: 80, end: 99 });
+    expect(parseRange('bytes=-200', 100)).toEqual({ start: 0, end: 99 });
+    expect(parseRange('bytes=100-105', 100)).toBe('invalid');
+    expect(parseRange('bytes=20-10', 100)).toBe('invalid');
+    expect(parseRange('bytes=-0', 100)).toBe('invalid');
+    expect(parseRange('bytes=-', 100)).toBe('invalid');
+    expect(parseRange('items=0-1', 100)).toBe('invalid');
+    expect(parseRange('bytes=0-1, 2-3', 100)).toBe('invalid');
+    expect(parseRange('bytes=0-0', 0)).toBe('invalid');
+  });
+
+  it('parseVideoTime 支持秒数与 MM:SS / HH:MM:SS', () => {
+    expect(parseVideoTime(12.5)).toBe(12.5);
+    expect(parseVideoTime('45')).toBe(45);
+    expect(parseVideoTime('01:20')).toBe(80);
+    expect(parseVideoTime('01:02:03.5')).toBe(3723.5);
+    expect(parseVideoTime(-1)).toBeNull();
+    expect(parseVideoTime('bad')).toBeNull();
+    expect(parseVideoTime('')).toBeNull();
+  });
+});
+
+describe('Range 206 / 416 与视频上传预览', () => {
+  it('/api/uploads/:dir/:name/raw 支持视频与 Range 206 / 416', async () => {
+    const mp4Body = Buffer.concat([
+      Buffer.from([0x00, 0x00, 0x00, 0x18, ...Buffer.from('ftypisom'), 0x00, 0x00, 0x02, 0x00]),
+      Buffer.from('0123456789abcdef0123456789abcdef'),
+    ]);
+    const up = await fetch(`${base}/api/uploads?name=demo.mp4`, {
+      method: 'POST',
+      headers: { ...auth, 'content-type': 'application/octet-stream' },
+      body: mp4Body,
+    });
+    expect(up.status).toBe(200);
+    const { item } = (await up.json()) as { item: { path: string; previewToken: string } };
+    const dir = path.basename(path.dirname(item.path));
+    const name = path.basename(item.path);
+
+    const info = await (await fetch(`${base}/api/uploads/${dir}/${name}/info`, { headers: auth })).json() as { isVideo?: boolean };
+    expect(info.isVideo).toBe(true);
+
+    // 无 Range 返回 200 + accept-ranges: bytes
+    const full = await fetch(`${base}/api/uploads/${dir}/${name}/raw`, { headers: auth });
+    expect(full.status).toBe(200);
+    expect(full.headers.get('accept-ranges')).toBe('bytes');
+    expect(full.headers.get('content-type')).toBe('video/mp4');
+    expect(Buffer.from(await full.arrayBuffer()).equals(mp4Body)).toBe(true);
+
+    // 有 Range 返回 206 + content-range
+    const part = await fetch(`${base}/api/uploads/${dir}/${name}/raw`, { headers: { ...auth, Range: 'bytes=16-25' } });
+    expect(part.status).toBe(206);
+    expect(part.headers.get('content-range')).toBe(`bytes 16-25/${mp4Body.length}`);
+    expect(part.headers.get('accept-ranges')).toBe('bytes');
+    expect(Buffer.from(await part.arrayBuffer()).toString()).toBe('0123456789');
+
+    // 非法 Range 返回 416
+    const bad = await fetch(`${base}/api/uploads/${dir}/${name}/raw`, { headers: { ...auth, Range: 'bytes=9999-10000' } });
+    expect(bad.status).toBe(416);
+    expect(bad.headers.get('content-range')).toBe(`bytes */${mp4Body.length}`);
+  });
+
+  it('/api/files/raw 支持 Range 206 / 416 与 accept-ranges', async () => {
+    const wsDir = path.join(tmp, 'range-ws');
+    fs.mkdirSync(wsDir, { recursive: true });
+    const mp4 = Buffer.concat([
+      Buffer.from([0x00, 0x00, 0x00, 0x18, ...Buffer.from('ftypisom'), 0x00, 0x00, 0x02, 0x00]),
+      Buffer.from('ABCDEFGHIJKLMNOPQRSTUVWXYZ'),
+    ]);
+    fs.writeFileSync(path.join(wsDir, 'v.mp4'), mp4);
+    await fetch(`${base}/api/workspaces/current`, {
+      method: 'POST',
+      headers: { ...auth, 'content-type': 'application/json' },
+      body: JSON.stringify({ path: wsDir }),
+    });
+    const qs = `session=range-s1&cwd=${encodeURIComponent(wsDir)}&path=v.mp4`;
+
+    const full = await fetch(`${base}/api/files/raw?${qs}`, { headers: auth });
+    expect(full.status).toBe(200);
+    expect(full.headers.get('accept-ranges')).toBe('bytes');
+    expect(full.headers.get('content-type')).toBe('video/mp4');
+
+    const part = await fetch(`${base}/api/files/raw?${qs}`, { headers: { ...auth, Range: 'bytes=16-21' } });
+    expect(part.status).toBe(206);
+    expect(part.headers.get('content-range')).toBe(`bytes 16-21/${mp4.length}`);
+    expect(Buffer.from(await part.arrayBuffer()).toString()).toBe('ABCDEF');
+
+    const suffix = await fetch(`${base}/api/files/raw?${qs}`, { headers: { ...auth, Range: 'bytes=-4' } });
+    expect(suffix.status).toBe(206);
+    expect(Buffer.from(await suffix.arrayBuffer()).toString()).toBe('WXYZ');
+
+    const oob = await fetch(`${base}/api/files/raw?${qs}`, { headers: { ...auth, Range: 'bytes=999-' } });
+    expect(oob.status).toBe(416);
+  });
+});
+
+describe('视频理解路由与 Agent 令牌范围', () => {
+  it('服务端已接入 video：状态接口返回设置、平台与组件', async () => {
+    const r1 = await fetch(`${base}/api/video/status`, { headers: auth });
+    expect(r1.status).toBe(200);
+    const body = await r1.text();
+    expect(body).toContain('platforms');
+    expect(body).toContain('bilibili');
+  });
+
+  it('agent 令牌可访问 /api/video/agent/* 与 /api/2fa/agent/*，拒绝其它路由；视频接口与 VideoFailure 映射正确', async () => {
+    let settings: VideoSettings = { ...DEFAULT_VIDEO_SETTINGS };
+    let cleared = 0;
+    let lastFramesReq: unknown = null;
+    const job1: VideoJobView = {
+      id: 'j1',
+      key: 'file:abc',
+      source: '/tmp/a.mp4',
+      platform: 'file',
+      sessionId: 's1',
+      stage: 'done',
+      createdAt: 1,
+      updatedAt: 2,
+    };
+    const fakeStatus: VideoStatus = {
+      settings,
+      platforms: [],
+      components: { ffmpeg: true, ytdlp: true },
+      cacheBytes: 1234,
+      jobs: [job1],
+    };
+    const fakeVideo: VideoApi = {
+      inspect: (input, opts) => {
+        if (input === 'blocked') throw new VideoFailure('SECURITY_BLOCK', '触发平台风控', '请在内置浏览器手动确认');
+        return { ...job1, source: input, sessionId: opts.sessionId ?? null };
+      },
+      job: (id) => (id === 'j1' ? job1 : null),
+      result: (id) => (id === 'j1' ? { key: 'file:abc', dir: '/tmp/cache', indexPath: '/tmp/cache/index.md', sheets: ['/tmp/cache/s1.jpg'] } : null),
+      wait: async (id, _ms) => (id === 'j1' ? job1 : null),
+      frames: async (req) => {
+        lastFramesReq = req;
+        if (req.key === 'missing') throw new VideoFailure('EMPTY_RESULT', '缓存不存在');
+        return { dir: '/tmp/cache/zoom', frames: [{ path: '/tmp/cache/zoom/1.jpg', time: req.from }] };
+      },
+      status: async () => ({ ...fakeStatus, settings }),
+      cancel: (id) => id === 'j1',
+      clearCache: async () => { cleared++; },
+      settings: () => settings,
+      setSettings: (patch) => {
+        settings = { ...settings, ...patch };
+        return settings;
+      },
+    };
+
+    const AUTH = 'main-secret-token';
+    const AGENT = 'agent-secret-token';
+    let port = 0;
+    const handler = createHandler({
+      port: () => port,
+      version: '0.0.0',
+      webDist: null,
+      authToken: AUTH,
+      agentToken: AGENT,
+      video: fakeVideo,
+      twoFa: { getSyncStatus: () => ({ configured: false, syncing: false }) } as unknown as HttpDeps['twoFa'],
+    } as unknown as HttpDeps);
+    const server = http.createServer((req, res) => void handler(req, res));
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    port = (server.address() as { port: number }).port;
+    const u = `http://127.0.0.1:${port}`;
+
+    try {
+      // Agent token 鉴权边界
+      expect((await fetch(`${u}/api/video/agent/status`, { headers: { 'x-cosyee-agent-token': AGENT } })).status).toBe(200);
+      expect((await fetch(`${u}/api/2fa/agent/status`, { headers: { 'x-cosyee-agent-token': AGENT } })).status).toBe(200);
+      expect((await fetch(`${u}/api/video/agent/status`, { headers: { 'x-cosyee-agent-token': 'wrong' } })).status).toBe(403);
+      expect((await fetch(`${u}/api/video/status`, { headers: { 'x-cosyee-agent-token': AGENT } })).status).toBe(403);
+      expect((await fetch(`${u}/api/bootstrap`, { headers: { 'x-cosyee-agent-token': AGENT } })).status).toBe(403);
+
+      // Agent: inspect 成功 + done 时带 result
+      const ins = await fetch(`${u}/api/video/agent/inspect`, {
+        method: 'POST',
+        headers: { 'x-cosyee-agent-token': AGENT, 'content-type': 'application/json' },
+        body: JSON.stringify({ input: '/tmp/a.mp4', mode: 'screen', transcript: false, sessionId: 's1' }),
+      });
+      expect(ins.status).toBe(200);
+      expect(await ins.json()).toMatchObject({
+        ok: true,
+        data: { job: { id: 'j1', stage: 'done' }, result: { key: 'file:abc', indexPath: '/tmp/cache/index.md' } },
+      });
+
+      // Agent: VideoFailure → { ok: false, error: { code, message, hint } }
+      const blk = await fetch(`${u}/api/video/agent/inspect`, {
+        method: 'POST',
+        headers: { 'x-cosyee-agent-token': AGENT, 'content-type': 'application/json' },
+        body: JSON.stringify({ input: 'blocked' }),
+      });
+      expect(blk.status).toBe(403);
+      expect(await blk.json()).toEqual({
+        ok: false,
+        error: { code: 'SECURITY_BLOCK', message: '触发平台风控', hint: '请在内置浏览器手动确认' },
+      });
+
+      // Agent: job + wait
+      const jb = await fetch(`${u}/api/video/agent/job?id=j1&wait=500`, { headers: { 'x-cosyee-agent-token': AGENT } });
+      expect(jb.status).toBe(200);
+      expect(await jb.json()).toMatchObject({ ok: true, data: { job: { id: 'j1' }, result: { key: 'file:abc' } } });
+
+      // Agent: frames 支持 HH:MM:SS 字符串
+      const fr = await fetch(`${u}/api/video/agent/frames`, {
+        method: 'POST',
+        headers: { 'x-cosyee-agent-token': AGENT, 'content-type': 'application/json' },
+        body: JSON.stringify({ key: 'file:abc', from: '00:01:20', to: '00:01:40', fps: 2, maxEdge: 1280 }),
+      });
+      expect(fr.status).toBe(200);
+      expect(lastFramesReq).toEqual({ key: 'file:abc', from: 80, to: 100, fps: 2, maxEdge: 1280 });
+      expect(await fr.json()).toMatchObject({ ok: true, data: { frames: [{ time: 80 }] } });
+
+      // Agent: cancel
+      const cn = await fetch(`${u}/api/video/agent/cancel`, {
+        method: 'POST',
+        headers: { 'x-cosyee-agent-token': AGENT, 'content-type': 'application/json' },
+        body: JSON.stringify({ id: 'j1' }),
+      });
+      expect(cn.status).toBe(200);
+      expect(await cn.json()).toEqual({ ok: true, data: { cancelled: true } });
+
+      // UI 路由（普通会话鉴权）
+      const uiAuth = { 'x-cosyee-token': AUTH };
+      expect((await fetch(`${u}/api/video/status`, { headers: uiAuth })).status).toBe(200);
+      const stRes = await fetch(`${u}/api/video/settings`, {
+        method: 'POST',
+        headers: { ...uiAuth, 'content-type': 'application/json' },
+        body: JSON.stringify({ maxMinutes: 45 }),
+      });
+      expect(stRes.status).toBe(200);
+      expect(await stRes.json()).toMatchObject({ maxMinutes: 45 });
+
+      const uiCancel = await fetch(`${u}/api/video/cancel`, {
+        method: 'POST',
+        headers: { ...uiAuth, 'content-type': 'application/json' },
+        body: JSON.stringify({ id: 'j1' }),
+      });
+      expect(uiCancel.status).toBe(200);
+      expect(await uiCancel.json()).toEqual({ ok: true });
+
+      const uiClear = await fetch(`${u}/api/video/cache/clear`, { method: 'POST', headers: uiAuth });
+      expect(uiClear.status).toBe(200);
+      expect(await uiClear.json()).toEqual({ ok: true });
+      expect(cleared).toBe(1);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

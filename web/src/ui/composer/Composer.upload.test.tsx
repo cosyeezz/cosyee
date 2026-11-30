@@ -157,10 +157,18 @@ describe('Composer 从本设备上传', () => {
   it('超过 100MB 不发请求，直接提示', async () => {
     const { upload } = controlledUpload();
     const m = mount({ upload, remote: true });
-    await m.choose([file('big.mov', 100 * 1024 * 1024 + 1)]);
+    await m.choose([file('big.zip', 100 * 1024 * 1024 + 1)]);
     expect(upload).not.toHaveBeenCalled();
     expect(m.pending()).toHaveLength(0);
-    expect(m.host.querySelector('.cz-composer__hint')?.textContent).toBe('「big.mov」超过 100MB');
+    expect(m.host.querySelector('.cz-composer__hint')?.textContent).toBe('「big.zip」超过 100MB');
+  });
+
+  it('视频上限 2GB：超过才提示', async () => {
+    const { upload } = controlledUpload();
+    const m = mount({ upload, remote: true });
+    await m.choose([file('big.mov', 2 * 1024 * 1024 * 1024 + 1, 'video/quicktime')]);
+    expect(upload).not.toHaveBeenCalled();
+    expect(m.host.querySelector('.cz-composer__hint')?.textContent).toBe('「big.mov」超过 2GB');
   });
 
   it('上传途中占位被删掉：结果丢弃，不再插回标签', async () => {

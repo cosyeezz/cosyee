@@ -106,6 +106,15 @@ describe('toContextUsage', () => {
     expect(r.skills).toEqual([{ name: 'cosyee:browser', mode: 'on', tokens: 120, source: 'plugin', locked: true }]);
   });
 
+  it('skills：Cosyee 内置（cosyee: 前缀）置顶，其余按名字排序', () => {
+    const r = toContextUsage({}, 1, {
+      initSkills: ['alpha', 'cosyee:ship', 'anthropic-skills:pdf', 'cosyee:2fa', 'zeta', 'cosyee:browser'],
+      cosyeeOverrides: { 'cosyee:2fa': 'user-invocable-only' },
+    });
+    expect(r.skills.map((s) => s.name)).toEqual(['cosyee:2fa', 'cosyee:browser', 'cosyee:ship', 'alpha', 'anthropic-skills:pdf', 'zeta']);
+    expect(r.skills.filter((s) => s.locked).map((s) => s.name)).toEqual(['cosyee:browser', 'cosyee:ship']);
+  });
+
   it('skills：磁盘上的 skill 一并列出（含已关闭 / 还没加载的），标出能否移除；刚移除的藏起来', () => {
     const disk = [
       { name: 'mine', source: 'userSettings' as const, dir: '/u/mine', removable: true },

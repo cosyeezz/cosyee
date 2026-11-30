@@ -28,6 +28,13 @@
   object-fit: contain;
   border-radius: var(--r-sm);
 }
+.cz-preview__thumb--video { background: #000; overflow: hidden; }
+.cz-preview__thumb video {
+  display: block;
+  width: 100%;
+  max-height: 200px;
+  background: #000;
+}
 .cz-preview__head { display: flex; align-items: flex-start; gap: var(--sp-2); color: var(--text-2); }
 .cz-preview__head .icon { margin-top: 3px; }
 .cz-preview__path {

@@ -284,6 +284,12 @@ export function FilePreview({ session, cwd, path, line, nonce, onClose }: FilePr
         <img src={api.fileRawUrl(req)} alt={data.name} />
       </div>
     );
+  } else if (data.kind === 'video') {
+    body = (
+      <div className="cz-fp__media">
+        <video className="cz-fp__video" src={api.fileRawUrl(req)} controls preload="metadata" playsInline />
+      </div>
+    );
   } else if (data.kind === 'pdf') {
     body = <iframe className="cz-fp__frame" title={data.name} src={api.fileRawUrl(req)} />;
   } else if (data.kind === 'directory') {
@@ -343,7 +349,7 @@ export function FilePreview({ session, cwd, path, line, nonce, onClose }: FilePr
     >
       <header className="cz-fp__head">
         <div className="cz-fp__title">
-          <Icon name={data?.kind === 'directory' ? 'folder' : data?.kind === 'image' ? 'image' : 'file'} size={16} />
+          <Icon name={data?.kind === 'directory' ? 'folder' : data?.kind === 'image' ? 'image' : data?.kind === 'video' ? 'video' : 'file'} size={16} />
           <span className="cz-fp__name" title={name}>
             {name}
           </span>

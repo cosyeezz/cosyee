@@ -13,6 +13,7 @@ import { cosyeeHome } from '../paths.js';
 import { HttpError } from '../workspaces.js';
 import type { BrowserInstall } from './install.js';
 import { parseRawPick, pickScript, type RawPick } from './elements.js';
+import { cdpCall, hasBackgroundTargets, isBackgroundTarget } from './cdpTab.js';
 import { searchHistory } from './history.js';
 import { CHROME_ARGS } from './skill.js';
 import { findChrome, LoginWindow, WINDOW_MARKER } from './window.js';
@@ -138,8 +139,19 @@ interface SessionOptions {
   uaFile: string;
 }
 
+export interface BrowserCookie {
+  name: string;
+  value: string;
+  domain: string;
+  path: string;
+  /** 过期时间（Unix 时间戳秒），会话 cookie 为 -1 */
+  expires: number;
+  httpOnly: boolean;
+  secure: boolean;
+}
+
 /** 一个身份对应的浏览器：命令串行执行，画面推流转发给前端 */
-class BrowserSession {
+export class BrowserSession {
   private queue: Promise<unknown> = Promise.resolve();
   private started = false;
   private ua: string | null = null;
@@ -158,6 +170,11 @@ class BrowserSession {
 
   inWindow(): boolean {
     return this.win !== null;
+  }
+
+  /** 是否处于「窗口登录」模式 */
+  isWindowMode(): boolean {
+    return this.inWindow();
   }
 
   /** 程序路径（写进元素描述，让 Claude 能接着操作同一个浏览器） */
@@ -341,14 +358,75 @@ class BrowserSession {
     return { ...this.last };
   }
 
+  private async fetchCdpUrl(): Promise<string | null> {
+    const cdpUrl = (await this.run(['get', 'cdp-url'], OPEN_TIMEOUT_MS)).cdpUrl;
+    return typeof cdpUrl === 'string' && LOCAL_CDP.test(cdpUrl) ? cdpUrl : null;
+  }
+
+  /** 浏览器级 CDP WebSocket 地址（仅允许本机）；浏览器未运行时会先启动 */
+  cdpUrl(): Promise<string> {
+    return this.serial(async () => {
+      if (!this.started) await this.run(['tab', 'list'], OPEN_TIMEOUT_MS);
+      const url = await this.fetchCdpUrl();
+      if (!url) throw new HttpError(502, '无法获取浏览器 CDP 地址');
+      return url;
+    });
+  }
+
+  /** 读取当前身份的全部 Cookie（走浏览器级 CDP Storage.getCookies，确保 httpOnly / expires 齐全） */
+  async cookies(): Promise<BrowserCookie[]> {
+    const url = await this.cdpUrl();
+    const res = await cdpCall<{ cookies?: unknown }>(url, 'Storage.getCookies');
+    const raw = Array.isArray(res.cookies) ? res.cookies : [];
+    const out: BrowserCookie[] = [];
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') continue;
+      const c = item as Record<string, unknown>;
+      if (typeof c.name !== 'string') continue;
+      const session = c.session === true;
+      const exp = typeof c.expires === 'number' && Number.isFinite(c.expires) && c.expires > 0 ? c.expires : -1;
+      out.push({
+        name: c.name,
+        value: typeof c.value === 'string' ? c.value : '',
+        domain: typeof c.domain === 'string' ? c.domain : '',
+        path: typeof c.path === 'string' ? c.path : '/',
+        expires: session ? -1 : exp,
+        httpOnly: Boolean(c.httpOnly),
+        secure: Boolean(c.secure),
+      });
+    }
+    return out;
+  }
+
+  /** 读取浏览器 UA：优先读 <dataDir>/ua.txt，没有则通过 CDP Browser.getVersion 获取 */
+  async userAgent(): Promise<string | null> {
+    try {
+      const s = fs.readFileSync(this.opts.uaFile, 'utf8').trim();
+      if (s && s.length < 500 && !/[\r\n]/.test(s)) return s;
+    } catch { /* 没有 ua.txt：改走 CDP */ }
+    if (this.ua) return this.ua;
+    try {
+      const url = await this.cdpUrl();
+      if (this.ua) return this.ua;
+      const res = await cdpCall<{ userAgent?: unknown }>(url, 'Browser.getVersion');
+      const ua = typeof res.userAgent === 'string' ? res.userAgent.trim() : '';
+      return ua ? ua.replace(/HeadlessChrome\//g, 'Chrome/') : null;
+    } catch {
+      return null;
+    }
+  }
+
   /** 活动页的 targetId 和浏览器的 CDP 地址（tab list 会在浏览器没启动时先启动它） */
   private async cdpTarget(): Promise<{ cdpUrl: string; targetId: string } | null> {
     const tabs = (await this.run(['tab', 'list'], OPEN_TIMEOUT_MS)).tabs;
-    const active = Array.isArray(tabs) ? (tabs as Record<string, unknown>[]).find((t) => t && t.active === true && t.type === 'page') : undefined;
+    const list = Array.isArray(tabs) ? (tabs as Record<string, unknown>[]) : [];
+    const isUserPage = (t: Record<string, unknown> | undefined): boolean =>
+      !!t && t.type === 'page' && typeof t.targetId === 'string' && !!t.targetId && !isBackgroundTarget(t.targetId);
+    const active = list.find((t) => isUserPage(t) && t.active === true) ?? list.find((t) => isUserPage(t));
     const targetId = active?.targetId;
     if (typeof targetId !== 'string' || !targetId) return null;
-    const cdpUrl = (await this.run(['get', 'cdp-url'])).cdpUrl;
-    if (typeof cdpUrl !== 'string' || !LOCAL_CDP.test(cdpUrl)) return null;
+    const cdpUrl = await this.fetchCdpUrl();
+    if (!cdpUrl) return null;
     return { cdpUrl, targetId };
   }
 
@@ -464,7 +542,12 @@ class BrowserSession {
     if (client.readyState !== WebSocket.OPEN) return cleanup();
     upstream = new WebSocket(`ws://127.0.0.1:${port}/?maxFps=30&pacing=ack`, { maxPayload: 32 * 1024 * 1024 });
     upstream.on('message', (data, isBinary) => {
-      if (client.readyState === WebSocket.OPEN) client.send(data, { binary: isBinary });
+      if (client.readyState !== WebSocket.OPEN) return;
+      if (!isBinary && hasBackgroundTargets()) {
+        client.send(filterStreamTabsMessage(String(data)), { binary: false });
+        return;
+      }
+      client.send(data, { binary: isBinary });
     });
     upstream.on('close', cleanup);
     upstream.on('error', cleanup);
@@ -503,6 +586,25 @@ class BrowserSession {
     for (const c of this.clients) c.terminate();
     this.clients.clear();
   }
+}
+
+/** 过滤推流里混入的后台标签（如视频理解临时打开的 CDP 后台页），避免前端标签栏闪烁 */
+export function filterStreamTabsMessage(raw: string): string {
+  if (!raw.includes('"tabs"')) return raw;
+  let m: Record<string, unknown>;
+  try {
+    m = JSON.parse(raw) as Record<string, unknown>;
+  } catch {
+    return raw;
+  }
+  if (m.type !== 'tabs' || !Array.isArray(m.tabs)) return raw;
+  const orig = m.tabs as Record<string, unknown>[];
+  const kept = orig.filter((t) => !(t && typeof t === 'object' && typeof t.targetId === 'string' && isBackgroundTarget(t.targetId)));
+  if (kept.length === orig.length) return raw;
+  if (kept.length > 0 && !kept.some((t) => t && t.active === true)) {
+    kept[0] = { ...kept[0], active: true };
+  }
+  return JSON.stringify({ ...m, tabs: kept });
 }
 
 /** 身份名：去掉首尾空白，不能为空、不能有控制字符 */

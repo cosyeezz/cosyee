@@ -11,6 +11,34 @@ import { appendSilence, encodeWav, joinTranscripts, normalizeLoudness, pcm16ToFl
 /** 未下载好模型时调用合成 / 识别（HTTP 层转成 409） */
 export class SpeechNotReady extends Error {}
 
+/** 带时间戳的语音转写段落 */
+export interface TranscriptSegment {
+  start: number;
+  end: number;
+  text: string;
+}
+
+function abortError(): Error {
+  const err = new Error('操作已取消');
+  err.name = 'AbortError';
+  return err;
+}
+
+function sleepSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(abortError());
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortError());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 /** 朗读文字上限：再长的交付也只念前面这些 */
 const MAX_TEXT = 20_000;
 /** 语音输入上限：3 分钟（超 20s 服务端自动按低能量点切块识别） */
@@ -252,5 +280,62 @@ export class Speech {
       if (text) parts.push(text);
     }
     return joinTranscripts(parts);
+  }
+
+  /**
+   * 识别 16kHz 单声道浮点样本，按低能量点切块（每块 ≤ 25 秒）并记录每块起止时间（秒）。
+   * 空文本块会丢弃；模型未就绪时抛 SpeechNotReady。
+   */
+  async transcribeSamples(
+    samples: Float32Array,
+    sampleRate: 16000 = 16000,
+    onProgress?: (pct: number) => void,
+    signal?: AbortSignal,
+  ): Promise<TranscriptSegment[]> {
+    if (signal?.aborted) throw abortError();
+    const rec = await this.loadStt();
+    if (signal?.aborted) throw abortError();
+    if (samples.length < sampleRate * 0.2) {
+      onProgress?.(100);
+      return [];
+    }
+    const chunks = splitAudioChunks(samples, sampleRate);
+    const segments: TranscriptSegment[] = [];
+    let offset = 0;
+    for (const chunk of chunks) {
+      if (signal?.aborted) throw abortError();
+      const start = offset / sampleRate;
+      const end = (offset + chunk.length) / sampleRate;
+      offset += chunk.length;
+      if (chunk.length >= sampleRate * 0.2) {
+        const s = rec.createStream();
+        s.acceptWaveform({ samples: chunk, sampleRate });
+        const r = await rec.decodeAsync(s);
+        if (signal?.aborted) throw abortError();
+        const text = (r.text ?? '').trim();
+        if (text) segments.push({ start, end, text });
+      }
+      onProgress?.(Math.min(100, Math.round((offset / samples.length) * 100)));
+    }
+    return segments;
+  }
+
+  /** 确保语音识别模型已就绪：若尚未下载则触发 prepare('stt') 并轮询直到 ready 或报错 */
+  async ensureStt(signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) throw abortError();
+    if (this.ready('stt')) return;
+    this.prepare('stt');
+    for (;;) {
+      if (signal?.aborted) throw abortError();
+      const st = this.status().stt;
+      if (st.phase === 'ready') return;
+      if (st.phase === 'error') {
+        throw new Error(st.error || '语音识别模型下载失败');
+      }
+      if (st.phase === 'missing') {
+        this.prepare('stt');
+      }
+      await sleepSignal(250, signal);
+    }
   }
 }

@@ -19,6 +19,7 @@ import { ContextChart } from './ContextChart';
 import { CostSection, type Billing } from './CostSection';
 import { Chevron, Fold, Reveal } from './Fold';
 import { Switch } from './Switch';
+import { VideoSection } from '../video/VideoSection';
 import { toolInfo } from './toolCatalog';
 import { COSYEE_TOOL_PREFIX, isCosyeeTool } from '../../core/reducer/util';
 import {
@@ -473,6 +474,9 @@ export function ContextPanel({
         </Collapsible>
 
         {subagents && <Subagents {...subagents} fallbackDisabledAgents={subagents.fallbackDisabledAgents ?? usage.disabledAgents} />}
+
+        {/* 可展开：视频理解设置（全局，不随会话变） */}
+        <VideoSection />
       </div>
 
       {/* 底部：自动压缩 */}

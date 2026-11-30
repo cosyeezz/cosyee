@@ -110,9 +110,9 @@ export interface SkillLoad {
 }
 
 export interface Attachment {
-  /** el = 内置浏览器里抓取的页面元素（路径指向元素描述文件） */
-  kind: 'file' | 'img' | 'folder' | 'el';
-  /** 占位名：file1 / img1 / folder1 / el1，每条消息内编号 */
+  /** el = 内置浏览器里抓取的页面元素（路径指向元素描述文件）；video = 视频文件 */
+  kind: 'file' | 'img' | 'folder' | 'el' | 'video';
+  /** 占位名：file1 / img1 / folder1 / el1 / video1，每条消息内编号 */
   label: string;
   path: string;
 }

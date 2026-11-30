@@ -1,0 +1,180 @@
+/* 视频理解任务卡：会话流末尾，跟着内容滚动。动画不随「减少动态效果」关闭（自有类名，不在 motion.css 的关闭名单里）。 */
+
+.cz-vjobs {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-2) 0;
+  min-width: 0;
+}
+
+/* 外层用 grid 行高 0fr↔1fr 做高度展开 / 收起，内层做位移与透明度 */
+.cz-vjob {
+  display: grid;
+  grid-template-rows: 1fr;
+  min-width: 0;
+  animation: cz-vjob-in 360ms cubic-bezier(.16, 1, .3, 1) both;
+  transition: grid-template-rows 280ms cubic-bezier(.16, 1, .3, 1), opacity 220ms ease, margin 280ms cubic-bezier(.16, 1, .3, 1);
+}
+.cz-vjob.is-leaving {
+  grid-template-rows: 0fr;
+  opacity: 0;
+  margin-bottom: calc(-1 * var(--sp-2));
+  pointer-events: none;
+}
+@keyframes cz-vjob-in {
+  from { grid-template-rows: 0fr; opacity: 0; }
+  to { grid-template-rows: 1fr; opacity: 1; }
+}
+
+.cz-vjob__inner {
+  overflow: hidden;
+  min-height: 0;
+  position: relative;
+  padding: var(--sp-2) var(--sp-3);
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  font-size: var(--fs-sm);
+  color: var(--text);
+  transition: border-color 240ms ease, background-color 240ms ease;
+}
+.cz-vjob--error .cz-vjob__inner { border-color: color-mix(in srgb, var(--danger) 45%, var(--border)); }
+.cz-vjob--done .cz-vjob__inner { border-color: color-mix(in srgb, var(--accent) 40%, var(--border)); }
+
+.cz-vjob__row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+.cz-vjob__icon {
+  flex: none;
+  display: inline-flex;
+  color: var(--accent);
+}
+.cz-vjob--error .cz-vjob__icon { color: var(--danger); }
+.cz-vjob--waiting .cz-vjob__icon,
+.cz-vjob--queued .cz-vjob__icon { color: var(--text-3); }
+.cz-vjob--downloading .cz-vjob__icon,
+.cz-vjob--opening .cz-vjob__icon,
+.cz-vjob--frames .cz-vjob__icon,
+.cz-vjob--transcribing .cz-vjob__icon,
+.cz-vjob--installing .cz-vjob__icon { animation: cz-vjob-pulse 1.6s ease-in-out infinite; }
+@keyframes cz-vjob-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: .55; transform: scale(.9); }
+}
+
+.cz-vjob__platform {
+  flex: none;
+  padding: 0 6px;
+  line-height: 18px;
+  border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+  font-size: var(--fs-xs);
+}
+.cz-vjob--error .cz-vjob__platform { background: color-mix(in srgb, var(--danger) 12%, transparent); color: var(--danger); }
+.cz-vjob__title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.cz-vjob__btn,
+.cz-vjob__close {
+  flex: none;
+  border: 1px solid transparent;
+  background: none;
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--fs-xs);
+  border-radius: var(--r-sm);
+  cursor: pointer;
+  transition: background-color 160ms ease, color 160ms ease, transform 120ms ease;
+}
+.cz-vjob__btn { padding: 2px 8px; }
+.cz-vjob__close { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; padding: 0; }
+.cz-vjob__btn:hover { background: color-mix(in srgb, var(--danger) 12%, transparent); color: var(--danger); }
+.cz-vjob__close:hover { background: var(--bg-input, rgba(127, 127, 127, .12)); color: var(--text); }
+.cz-vjob__btn:active,
+.cz-vjob__close:active { transform: scale(.94); }
+.cz-vjob__btn:focus-visible,
+.cz-vjob__close:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+.cz-vjob__meta {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+  margin-top: 4px;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+}
+.cz-vjob__stage {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  animation: cz-vjob-stage 260ms cubic-bezier(.16, 1, .3, 1) both;
+}
+.cz-vjob--done .cz-vjob__stage { color: var(--accent); }
+.cz-vjob--error .cz-vjob__stage { color: var(--danger); }
+@keyframes cz-vjob-stage {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: none; }
+}
+.cz-vjob__detail {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--text-3);
+}
+
+.cz-vjob__error {
+  margin-top: 6px;
+  font-size: var(--fs-xs);
+  line-height: 1.55;
+  animation: cz-vjob-stage 260ms cubic-bezier(.16, 1, .3, 1) both;
+}
+.cz-vjob__error p { margin: 0; color: var(--text); }
+.cz-vjob__error .cz-vjob__hint { margin-top: 2px; color: var(--text-2); }
+
+/* 进度条：确定进度用 scaleX 平滑过渡；未知进度用流光条 */
+.cz-vjob__bar {
+  position: relative;
+  height: 3px;
+  margin-top: 8px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+.cz-vjob__fill {
+  position: absolute;
+  inset: 0;
+  transform-origin: left center;
+  background: var(--accent);
+  border-radius: inherit;
+  transition: transform 420ms cubic-bezier(.16, 1, .3, 1);
+}
+.cz-vjob__bar.is-indeterminate .cz-vjob__fill {
+  width: 40%;
+  right: auto;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  animation: cz-vjob-sweep 1.3s cubic-bezier(.45, 0, .55, 1) infinite;
+  transition: none;
+}
+.cz-vjob--waiting .cz-vjob__bar.is-indeterminate .cz-vjob__fill,
+.cz-vjob--queued .cz-vjob__bar.is-indeterminate .cz-vjob__fill {
+  background: linear-gradient(90deg, transparent, var(--text-3), transparent);
+  animation-duration: 2.2s;
+}
+@keyframes cz-vjob-sweep {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(250%); }
+}

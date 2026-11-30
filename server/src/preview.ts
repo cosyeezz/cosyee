@@ -23,10 +23,24 @@ export function imageType(p: string): string | null {
   return IMAGE_TYPES[path.extname(p).toLowerCase()] ?? null;
 }
 
+const VIDEO_TYPES: Record<string, string> = {
+  '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.mkv': 'video/x-matroska',
+  '.webm': 'video/webm',
+  '.avi': 'video/x-msvideo',
+};
+
+export function videoType(p: string): string | null {
+  return VIDEO_TYPES[path.extname(p).toLowerCase()] ?? null;
+}
+
 interface Entry {
   path: string;
   kind: 'file' | 'folder';
   isImage: boolean;
+  isVideo: boolean;
 }
 
 export class Previews {
@@ -36,8 +50,9 @@ export class Previews {
   register(items: PickedItem[]): ProtoPickedItem[] {
     return items.map((it) => {
       const isImage = it.kind === 'file' && imageType(it.path) !== null;
+      const isVideo = it.kind === 'file' && !isImage && videoType(it.path) !== null;
       const previewToken = crypto.randomBytes(18).toString('base64url');
-      this.map.set(previewToken, { path: it.path, kind: it.kind, isImage });
+      this.map.set(previewToken, { path: it.path, kind: it.kind, isImage, isVideo });
       while (this.map.size > MAX_TOKENS) {
         const first = this.map.keys().next().value;
         if (first === undefined) break;
@@ -64,14 +79,14 @@ export class Previews {
       if (e.kind === 'file') size = st.size;
       else childCount = (await fs.promises.readdir(e.path)).length;
     } catch { /* 文件已被移走：只返回路径 */ }
-    return { path: e.path, kind: e.kind, size, mtime, isImage: e.isImage, childCount };
+    return { path: e.path, kind: e.kind, size, mtime, isImage: e.isImage, ...(e.isVideo ? { isVideo: true } : {}), childCount };
   }
 
-  /** 返回图片的 Content-Type、大小与文件路径；非图片 / 过大抛错。 */
-  async rawTarget(token: string): Promise<{ file: string; type: string; size: number; svg: boolean }> {
+  /** 返回图片 / 视频的 Content-Type、大小与文件路径；非图片/视频或图片过大抛错（视频流式读取不限 20MB）。 */
+  async rawTarget(token: string): Promise<{ file: string; type: string; size: number; svg: boolean; isVideo: boolean }> {
     const e = this.get(token);
-    const type = e.isImage ? imageType(e.path) : null;
-    if (!e.isImage || !type) throw new HttpError(404, '该文件不支持预览');
+    const type = e.isImage ? imageType(e.path) : e.isVideo ? videoType(e.path) : null;
+    if (!type) throw new HttpError(404, '该文件不支持预览');
     let st: fs.Stats;
     try {
       st = await fs.promises.stat(e.path);
@@ -79,7 +94,7 @@ export class Previews {
       throw new HttpError(404, '文件不存在');
     }
     if (!st.isFile()) throw new HttpError(404, '文件不存在');
-    if (st.size > MAX_RAW_BYTES) throw new HttpError(413, '文件超过 20MB，不提供预览');
-    return { file: e.path, type, size: st.size, svg: type === 'image/svg+xml' };
+    if (!e.isVideo && st.size > MAX_RAW_BYTES) throw new HttpError(413, '文件超过 20MB，不提供预览');
+    return { file: e.path, type, size: st.size, svg: type === 'image/svg+xml', isVideo: e.isVideo };
   }
 }

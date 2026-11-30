@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
-import { EXEC_CODE_LIMIT, SKILL_MODES, snippetShell, type Account, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, type DelegateBackendId, type LedgerBackend, type LedgerWindowKind, type SessionSummary, type SkillMode, type ToolStats, type CompactStats, type PreviewInfo, type PriceTable, type UsageInfo, type CliModelList, type DelegateModelList } from '@cosyee/shared';
+import { EXEC_CODE_LIMIT, SKILL_MODES, snippetShell, type Account, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, type DelegateBackendId, type LedgerBackend, type LedgerWindowKind, type SessionSummary, type SkillMode, type ToolStats, type CompactStats, type PreviewInfo, type PriceTable, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings } from '@cosyee/shared';
 import type { AgyAccounts } from './accounts/agy.js';
 import type { CodeBuddyAccounts } from './accounts/codebuddy.js';
 import type { DshAccounts } from './accounts/dsh.js';
@@ -34,6 +34,7 @@ import type { Speech } from './speech/index.js';
 import { MAX_STT_SECONDS, SpeechNotReady } from './speech/index.js';
 import type { Trash } from './trash.js';
 import { TWOFA_IMPORT_BODY_LIMIT, TwoFaConflictError, type TwoFaService } from './twofa/index.js';
+import { VideoFailure, type FrameMode, type InspectOptions, type VideoApi, type ZoomRequest } from './video/api.js';
 import type { StateStore, Workspaces } from './workspaces.js';
 import { type ComponentUpdater, componentRoutes } from './components/updater.js';
 import type { BrowserManager } from './browser/manager.js';
@@ -88,7 +89,7 @@ export interface HttpDeps {
   spawner?: Spawner;
   /** 桌面版访问令牌（见 security.ts）；不设置则不校验 */
   authToken?: string;
-  /** 2FA Agent 专用访问令牌（仅允许访问 /api/2fa/agent/*，通过 x-cosyee-agent-token 请求头传递） */
+  /** Agent 专用访问令牌（仅允许访问 /api/2fa/agent/* 与 /api/video/agent/*，通过 x-cosyee-agent-token 请求头传递） */
   agentToken?: string;
   /** 监听地址（决定 Host / Origin 白名单），默认 127.0.0.1 */
   host?: string;
@@ -102,6 +103,8 @@ export interface HttpDeps {
   speech?: Speech;
   /** 2FA 保管库与 GitHub 同步（见 twofa/）；不传则 /api/2fa 接口 404 */
   twoFa?: TwoFaService;
+  /** 视频理解服务（见 video/）；不传则 /api/video/* 返回 503 */
+  video?: VideoApi;
   /** Tailscale HTTPS 入口（https://<机器名>.<tailnet>.ts.net），没有时 null */
   httpsUrl?: () => string | null;
 }
@@ -825,6 +828,96 @@ export function createHandler(deps: HttpDeps) {
     throw new HttpError(404, '未找到');
   }
 
+  async function videoRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string, q: URLSearchParams): Promise<void> {
+    const isAgent = p.startsWith('/api/video/agent/');
+    const video = deps.video;
+    if (!video) {
+      if (isAgent) return sendJson(res, 503, { ok: false, error: { code: 'INTERNAL', message: '视频理解服务未启用' } });
+      throw new HttpError(503, '视频理解服务未启用');
+    }
+    try {
+      if (isAgent) {
+        if (method === 'POST' && p === '/api/video/agent/inspect') {
+          const body = await readJson(req);
+          const input = typeof body.input === 'string' ? body.input.trim() : '';
+          if (!input) throw new VideoFailure('UNSUPPORTED_URL', '缺少视频路径或链接');
+          const opts: InspectOptions = {};
+          if (body.mode !== undefined) {
+            if (body.mode !== 'screen' && body.mode !== 'general') throw new VideoFailure('UNSUPPORTED_URL', 'mode 只支持 screen 或 general');
+            opts.mode = body.mode as FrameMode;
+          }
+          if (typeof body.transcript === 'boolean') opts.transcript = body.transcript;
+          if (typeof body.sessionId === 'string' && body.sessionId.trim()) opts.sessionId = body.sessionId.trim();
+          const job = video.inspect(input, opts);
+          const result = job.stage === 'done' ? video.result(job.id) : null;
+          return sendJson(res, 200, { ok: true, data: result ? { job, result } : { job } });
+        }
+        if (method === 'GET' && p === '/api/video/agent/job') {
+          const id = q.get('id')?.trim();
+          if (!id) throw new VideoFailure('EMPTY_RESULT', '缺少任务 id');
+          const rawWait = q.get('wait');
+          const waitMs = rawWait !== null && rawWait !== '' ? Math.max(0, Math.min(30_000, Math.floor(Number(rawWait) || 0))) : 0;
+          const job = waitMs > 0 ? await video.wait(id, waitMs) : video.job(id);
+          if (!job) throw new VideoFailure('EMPTY_RESULT', '任务不存在');
+          const result = job.stage === 'done' ? video.result(job.id) : null;
+          return sendJson(res, 200, { ok: true, data: result ? { job, result } : { job } });
+        }
+        if (method === 'POST' && p === '/api/video/agent/frames') {
+          const body = await readJson(req);
+          const key = typeof body.key === 'string' ? body.key.trim() : '';
+          if (!key) throw new VideoFailure('EMPTY_RESULT', '缺少视频 key');
+          const from = parseVideoTime(body.from);
+          const to = parseVideoTime(body.to);
+          if (from === null || to === null || to < from) throw new VideoFailure('UNSUPPORTED_URL', '时间范围不合法');
+          const reqObj: ZoomRequest = { key, from, to };
+          if (typeof body.fps === 'number' && Number.isFinite(body.fps) && body.fps > 0) reqObj.fps = body.fps;
+          if (typeof body.count === 'number' && Number.isFinite(body.count) && body.count > 0) reqObj.count = Math.floor(body.count);
+          if (typeof body.maxEdge === 'number' && Number.isFinite(body.maxEdge) && body.maxEdge > 0) reqObj.maxEdge = Math.floor(body.maxEdge);
+          const data = await video.frames(reqObj);
+          return sendJson(res, 200, { ok: true, data });
+        }
+        if (method === 'GET' && p === '/api/video/agent/status') {
+          return sendJson(res, 200, { ok: true, data: await video.status() });
+        }
+        if (method === 'POST' && p === '/api/video/agent/cancel') {
+          const body = await readJson(req);
+          const id = typeof body.id === 'string' ? body.id.trim() : '';
+          if (!id) throw new VideoFailure('EMPTY_RESULT', '缺少任务 id');
+          return sendJson(res, 200, { ok: true, data: { cancelled: video.cancel(id) } });
+        }
+        return sendJson(res, 404, { ok: false, error: { code: 'EMPTY_RESULT', message: '未找到' } });
+      }
+
+      if (method === 'GET' && p === '/api/video/status') {
+        return sendJson(res, 200, await video.status());
+      }
+      if (method === 'POST' && p === '/api/video/settings') {
+        const body = await readJson(req);
+        return sendJson(res, 200, video.setSettings(body as Partial<VideoSettings>));
+      }
+      if (method === 'POST' && p === '/api/video/cancel') {
+        const body = await readJson(req);
+        const id = typeof body.id === 'string' ? body.id.trim() : '';
+        if (!id) throw new HttpError(400, '缺少任务 id');
+        video.cancel(id);
+        return sendJson(res, 200, { ok: true });
+      }
+      if (method === 'POST' && p === '/api/video/cache/clear') {
+        await video.clearCache();
+        return sendJson(res, 200, { ok: true });
+      }
+    } catch (e) {
+      if (e instanceof VideoFailure) {
+        return sendJson(res, videoFailureStatus(e.code), { ok: false, error: e.toView() });
+      }
+      if (isAgent && e instanceof HttpError) {
+        return sendJson(res, e.status, { ok: false, error: { code: 'INTERNAL', message: e.message } });
+      }
+      throw e;
+    }
+    throw new HttpError(404, '未找到');
+  }
+
   async function route(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
     const method = req.method ?? 'GET';
     const p = url.pathname;
@@ -850,6 +943,10 @@ export function createHandler(deps: HttpDeps) {
 
     if (p.startsWith('/api/speech/') || p === '/api/tts' || p.startsWith('/api/tts/') || p === '/api/stt') {
       return speechRoutes(req, res, method, p, q);
+    }
+
+    if (p.startsWith('/api/video/')) {
+      return videoRoutes(req, res, method, p, q);
     }
 
     // 客户端「停止本地服务」：只认本机回环来的请求（Tailscale 模式下 tailnet 设备不能关掉服务）
@@ -1266,28 +1363,27 @@ export function createHandler(deps: HttpDeps) {
     if (method === 'POST' && p === '/api/uploads') {
       const name = q.get('name');
       if (!name?.trim()) throw new HttpError(400, '缺少文件名');
+      req.setTimeout(0);
+      res.setTimeout(0);
       const file = await saveUpload(req, name);
       const [item] = deps.previews.register([{ path: file, kind: 'file' }]);
       return sendJson(res, 200, { item });
     }
 
-    // 按「子目录 / 文件名」读上传的文件（历史消息的标签没有预览令牌）；raw 只给图片（缩略图用）
+    // 按「子目录 / 文件名」读上传的文件（历史消息的标签没有预览令牌）；raw 给图片和视频（支持 Range）
     if (method === 'GET' && (m = /^\/api\/uploads\/([^/]+)\/([^/]+)\/(info|raw)$/.exec(p))) {
       const t = await uploadTarget(decodeURIComponent(m[1]!), decodeURIComponent(m[2]!));
       if (m[3] === 'info') {
-        const info: PreviewInfo = { path: t.file, kind: 'file', size: t.size, mtime: t.mtime, isImage: !!t.image, childCount: null };
+        const info: PreviewInfo = { path: t.file, kind: 'file', size: t.size, mtime: t.mtime, isImage: !!t.image, ...(t.video ? { isVideo: true } : {}), childCount: null };
         return sendJson(res, 200, info);
       }
-      if (!t.image) throw new HttpError(404, '不是图片');
-      res.writeHead(200, {
-        'content-type': t.image.mime,
-        'content-length': t.size,
+      const mime = t.image?.mime ?? t.video;
+      if (!mime) throw new HttpError(404, '不是图片或视频');
+      sendPathRange(req, res, t.file, t.size, {
+        'content-type': mime,
         'cache-control': 'private, max-age=3600',
         'x-content-type-options': 'nosniff',
       });
-      const stream = fs.createReadStream(t.file);
-      stream.on('error', () => res.destroy());
-      stream.pipe(res);
       return;
     }
 
@@ -1299,15 +1395,11 @@ export function createHandler(deps: HttpDeps) {
       const t = await deps.previews.rawTarget(decodeURIComponent(m[1]!));
       const headers: Record<string, string | number> = {
         'content-type': t.type,
-        'content-length': t.size,
         'cache-control': 'private, max-age=60',
         'x-content-type-options': 'nosniff',
       };
       if (t.svg) headers['content-security-policy'] = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:";
-      res.writeHead(200, headers);
-      const stream = fs.createReadStream(t.file);
-      stream.on('error', () => res.destroy());
-      stream.pipe(res);
+      sendPathRange(req, res, t.file, t.size, headers);
       return;
     }
 
@@ -1323,22 +1415,11 @@ export function createHandler(deps: HttpDeps) {
       const t = await openRaw(cwd, q.get('path'), mentionedIn(q.get('session')!));
       const headers: Record<string, string | number> = {
         'content-type': t.type,
-        'content-length': t.size,
         'cache-control': 'private, no-cache',
         'x-content-type-options': 'nosniff',
       };
       if (t.svg) headers['content-security-policy'] = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:";
-      res.writeHead(200, headers);
-      // 句柄已按 O_NOFOLLOW + dev/ino 校验过；流结束 / 出错 / 客户端断开时由 autoClose 关闭
-      const stream = t.handle.createReadStream({ start: 0, end: Math.max(0, t.size - 1), autoClose: true });
-      if (t.size === 0) {
-        void t.handle.close();
-        res.end();
-        return;
-      }
-      stream.on('error', () => res.destroy());
-      res.on('close', () => stream.destroy());
-      stream.pipe(res);
+      sendHandleRange(req, res, t.handle, t.size, headers);
       return;
     }
 
@@ -1594,10 +1675,10 @@ export function createHandler(deps: HttpDeps) {
         return;
       }
       // 令牌放最前面：没带令牌的请求不暴露任何其它信息（请求头或 cookie 任一匹配即可）。
-      // 2FA Agent 令牌（x-cosyee-agent-token）只允许访问 /api/2fa/agent/*，不能用于其它路由。
-      const isAgentTwoFa = url.pathname.startsWith('/api/2fa/agent/');
+      // Agent 令牌（x-cosyee-agent-token）只允许访问 /api/2fa/agent/* 与 /api/video/agent/*，不能用于其它路由。
+      const isAgentRoute = AGENT_ROUTE_PREFIXES.some((prefix) => url.pathname.startsWith(prefix));
       const agentHeader = req.headers['x-cosyee-agent-token'];
-      if (isAgentTwoFa) {
+      if (isAgentRoute) {
         const agentOk = Boolean(deps.agentToken && tokenOk(agentHeader, deps.agentToken));
         if (agentHeader !== undefined) {
           if (!agentOk) throw new HttpError(403, '缺少或错误的代理访问令牌');
@@ -1629,6 +1710,154 @@ export function createHandler(deps: HttpDeps) {
 
 function isSafe(id: string): boolean {
   return /^[A-Za-z0-9_-]{1,80}$/.test(id);
+}
+
+const AGENT_ROUTE_PREFIXES = ['/api/2fa/agent/', '/api/video/agent/'] as const;
+
+export type ParsedRange = { start: number; end: number } | 'invalid' | null;
+
+/** 解析 HTTP Range 请求头（支持 bytes=a-b、bytes=a-、bytes=-n）；无 Range 返回 null，非法/越界返回 'invalid' */
+export function parseRange(header: string | undefined, size: number): ParsedRange {
+  if (!header) return null;
+  const m = /^bytes=(\d*)-(\d*)$/i.exec(header.trim());
+  if (!m || size <= 0) return 'invalid';
+  const [, a, b] = m;
+  if (!a && !b) return 'invalid';
+  if (!a) {
+    const suffix = Number(b);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return 'invalid';
+    return { start: Math.max(0, size - suffix), end: size - 1 };
+  }
+  const start = Number(a);
+  if (!Number.isSafeInteger(start) || start >= size) return 'invalid';
+  if (!b) return { start, end: size - 1 };
+  const rawEnd = Number(b);
+  if (!Number.isSafeInteger(rawEnd) || rawEnd < start) return 'invalid';
+  return { start, end: Math.min(rawEnd, size - 1) };
+}
+
+function sendPathRange(
+  req: IncomingMessage,
+  res: ServerResponse,
+  file: string,
+  size: number,
+  baseHeaders: Record<string, string | number>,
+): void {
+  const r = parseRange(typeof req.headers.range === 'string' ? req.headers.range : undefined, size);
+  if (r === 'invalid') {
+    res.writeHead(416, { 'content-range': `bytes */${size}`, 'accept-ranges': 'bytes', 'content-length': 0 });
+    res.end();
+    return;
+  }
+  if (r) {
+    res.writeHead(206, {
+      ...baseHeaders,
+      'accept-ranges': 'bytes',
+      'content-range': `bytes ${r.start}-${r.end}/${size}`,
+      'content-length': r.end - r.start + 1,
+    });
+    const stream = fs.createReadStream(file, { start: r.start, end: r.end });
+    stream.on('error', () => res.destroy());
+    res.on('close', () => stream.destroy());
+    stream.pipe(res);
+    return;
+  }
+  res.writeHead(200, { ...baseHeaders, 'accept-ranges': 'bytes', 'content-length': size });
+  if (size === 0) {
+    res.end();
+    return;
+  }
+  const stream = fs.createReadStream(file);
+  stream.on('error', () => res.destroy());
+  res.on('close', () => stream.destroy());
+  stream.pipe(res);
+}
+
+function sendHandleRange(
+  req: IncomingMessage,
+  res: ServerResponse,
+  handle: fs.promises.FileHandle,
+  size: number,
+  baseHeaders: Record<string, string | number>,
+): void {
+  const r = parseRange(typeof req.headers.range === 'string' ? req.headers.range : undefined, size);
+  if (r === 'invalid') {
+    void handle.close();
+    res.writeHead(416, { 'content-range': `bytes */${size}`, 'accept-ranges': 'bytes', 'content-length': 0 });
+    res.end();
+    return;
+  }
+  if (r) {
+    res.writeHead(206, {
+      ...baseHeaders,
+      'accept-ranges': 'bytes',
+      'content-range': `bytes ${r.start}-${r.end}/${size}`,
+      'content-length': r.end - r.start + 1,
+    });
+    const stream = handle.createReadStream({ start: r.start, end: r.end, autoClose: true });
+    stream.on('error', () => res.destroy());
+    res.on('close', () => stream.destroy());
+    stream.pipe(res);
+    return;
+  }
+  res.writeHead(200, { ...baseHeaders, 'accept-ranges': 'bytes', 'content-length': size });
+  if (size === 0) {
+    void handle.close();
+    res.end();
+    return;
+  }
+  // 句柄已按 O_NOFOLLOW + dev/ino 校验过；流结束 / 出错 / 客户端断开时由 autoClose 关闭
+  const stream = handle.createReadStream({ start: 0, end: size - 1, autoClose: true });
+  stream.on('error', () => res.destroy());
+  res.on('close', () => stream.destroy());
+  stream.pipe(res);
+}
+
+/** 解析视频时间戳：支持秒数（number 或纯数字字符串）以及 MM:SS(.ms) / HH:MM:SS(.ms) */
+export function parseVideoTime(v: unknown): number | null {
+  if (typeof v === 'number') return Number.isFinite(v) && v >= 0 ? v : null;
+  if (typeof v !== 'string') return null;
+  const s = v.trim();
+  if (!s) return null;
+  if (/^\d+(?:\.\d+)?$/.test(s)) {
+    const n = Number(s);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  }
+  const parts = s.split(':');
+  if (parts.length !== 2 && parts.length !== 3) return null;
+  if (!parts.every((p) => /^\d+(?:\.\d+)?$/.test(p))) return null;
+  const nums = parts.map(Number);
+  if (nums.some((n) => !Number.isFinite(n) || n < 0)) return null;
+  if (parts.length === 2) return nums[0]! * 60 + nums[1]!;
+  return nums[0]! * 3600 + nums[1]! * 60 + nums[2]!;
+}
+
+function videoFailureStatus(code: VideoErrorCode): number {
+  switch (code) {
+    case 'UNSUPPORTED_URL':
+    case 'TOO_LONG':
+      return 400;
+    case 'AUTH_REQUIRED':
+      return 401;
+    case 'SECURITY_BLOCK':
+    case 'PAID_CONTENT':
+      return 403;
+    case 'UNAVAILABLE':
+    case 'EMPTY_RESULT':
+      return 404;
+    case 'BROWSER_BUSY':
+    case 'CANCELLED':
+      return 409;
+    case 'COOLDOWN':
+    case 'DAILY_LIMIT':
+      return 429;
+    case 'NETWORK':
+      return 502;
+    case 'COMPONENT_MISSING':
+      return 503;
+    default:
+      return 500;
+  }
 }
 
 function parseMode(v: unknown): PickMode {

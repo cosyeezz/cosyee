@@ -41,7 +41,7 @@ const MARKDOWN_EXT = new Set(['md', 'markdown', 'mdown']);
 const BINARY_EXT = new Set([
   'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'zip', 'gz', 'tgz', '7z', 'rar', 'tar', 'xz', 'bz2', 'zst',
   'exe', 'dll', 'so', 'dylib', 'msi', 'dmg', 'iso', 'img', 'deb', 'rpm', 'pkg', 'apk', 'aab', 'ipa', 'appimage',
-  'ico', 'woff', 'woff2', 'ttf', 'otf', 'mp4', 'mov', 'mkv', 'mp3', 'wav', 'flac', 'db', 'sqlite', 'wasm', 'class', 'jar',
+  'ico', 'woff', 'woff2', 'ttf', 'otf', 'mp3', 'wav', 'flac', 'db', 'sqlite', 'wasm', 'class', 'jar',
 ]);
 
 /** 扩展名 → 高亮语言（无则 undefined）；`Dockerfile` / `Makefile` 这类无扩展名文件按全名 */
@@ -79,17 +79,30 @@ export function decodeFileText(bytes: Buffer): { text: string; encoding: string 
   return { text, encoding: encoding.toUpperCase() + (encoding === 'gb18030' ? ' · 自动识别' : '') };
 }
 
-/** 按文件头魔数识别图片 / PDF（不信扩展名）；SVG 靠扩展名 + 内容里有 `<svg`，由调用方另判 */
-export function sniffMedia(head: Buffer): { type: string; kind: 'image' | 'pdf' } | null {
+/** 按文件头魔数识别图片 / PDF / 视频（不信扩展名）；SVG 靠扩展名 + 内容里有 `<svg`，由调用方另判 */
+export function sniffMedia(head: Buffer, ext?: string): { type: string; kind: 'image' | 'pdf' | 'video' } | null {
   if (head.length >= 8 && head.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return { type: 'image/png', kind: 'image' };
   if (head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) return { type: 'image/jpeg', kind: 'image' };
   if (/^GIF8[79]a$/.test(head.subarray(0, 6).toString('latin1'))) return { type: 'image/gif', kind: 'image' };
   if (head.subarray(0, 4).toString('latin1') === 'RIFF' && head.subarray(8, 12).toString('latin1') === 'WEBP') return { type: 'image/webp', kind: 'image' };
   if (head[0] === 0x42 && head[1] === 0x4d) return { type: 'image/bmp', kind: 'image' };
   if (head.subarray(0, 5).toString('latin1') === '%PDF-') return { type: 'application/pdf', kind: 'pdf' };
+  // 视频：ISO BMFF (mp4 / mov / m4v)、EBML (mkv / webm)、RIFF AVI
+  if (head.length >= 12 && head.subarray(4, 8).toString('latin1') === 'ftyp') {
+    const brand = head.subarray(8, 12).toString('latin1');
+    const isQt = brand === 'qt  ' || ext === 'mov';
+    return { type: isQt ? 'video/quicktime' : 'video/mp4', kind: 'video' };
+  }
+  if (head.length >= 4 && head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3) {
+    const isWebm = head.subarray(0, 64).includes(Buffer.from('webm')) || ext === 'webm';
+    return { type: isWebm ? 'video/webm' : 'video/x-matroska', kind: 'video' };
+  }
+  if (head.length >= 12 && head.subarray(0, 4).toString('latin1') === 'RIFF' && head.subarray(8, 12).toString('latin1') === 'AVI ') {
+    return { type: 'video/x-msvideo', kind: 'video' };
+  }
   return null;
 }
-const MEDIA_EXT = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'pdf']);
+const MEDIA_EXT = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'pdf', 'mp4', 'mov', 'mkv', 'webm', 'avi', 'm4v']);
 const looksLikeSvg = (head: Buffer): boolean => /<svg[\s>]/i.test(head.toString('utf8', 0, 4096));
 
 // ───────────── 路径解析与授权 ─────────────
@@ -307,9 +320,9 @@ export function previewFile(cwd: string, input: unknown, outsideOk?: OutsideChec
       const before = await h.stat();
       const head = Buffer.alloc(Math.min(4096, before.size));
       if (head.length) await h.read(head, 0, head.length, 0);
-      const media = sniffMedia(head);
+      const media = sniffMedia(head, ext);
       if (media) {
-        if (before.size > MAX_RAW_BYTES) return { ...base, reason: '文件超过 20MB，不提供预览。' };
+        if (media.kind !== 'video' && before.size > MAX_RAW_BYTES) return { ...base, reason: '文件超过 20MB，不提供预览。' };
         await verifyUnchanged(cwd, t, h, before);
         return { ...base, kind: media.kind, mimeType: media.type };
       }
@@ -357,14 +370,16 @@ export async function openRaw(cwd: string, input: unknown, outsideOk?: OutsideCh
     const info = await h.stat();
     const head = Buffer.alloc(Math.min(4096, info.size));
     if (head.length) await h.read(head, 0, head.length, 0);
-    let type = sniffMedia(head)?.type ?? null;
+    const ext = path.extname(t.abs).slice(1).toLowerCase();
+    const media = sniffMedia(head, ext);
+    let type = media?.type ?? null;
     let svg = false;
-    if (!type && path.extname(t.abs).toLowerCase() === '.svg' && looksLikeSvg(head)) {
+    if (!type && ext === 'svg' && looksLikeSvg(head)) {
       type = 'image/svg+xml';
       svg = true;
     }
     if (!type) throw new HttpError(404, '该文件不支持预览');
-    if (info.size > MAX_RAW_BYTES) throw new HttpError(413, '文件超过 20MB，不提供预览');
+    if (media?.kind !== 'video' && info.size > MAX_RAW_BYTES) throw new HttpError(413, '文件超过 20MB，不提供预览');
     await verifyUnchanged(cwd, t, h, info);
     return { handle: h, type, size: info.size, svg };
   } catch (e) {

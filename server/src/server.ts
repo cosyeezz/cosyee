@@ -45,6 +45,12 @@ import { createKiroCliAdapter } from './components/kirocli.js';
 import { createDshAdapter } from './components/dsh.js';
 import { createGhAdapter } from './components/gh.js';
 import { GhEngine } from './gh/engine.js';
+import { createFfmpegAdapter } from './components/ffmpeg.js';
+import { createYtdlpAdapter } from './components/ytdlp.js';
+import { FfmpegEngine } from './video/ffmpegEngine.js';
+import { YtdlpEngine } from './video/ytdlpEngine.js';
+import { VideoService } from './video/service.js';
+import { ensureVideoPlugin } from './video/skill.js';
 import { createCodexAdapter } from './components/codex.js';
 import { createPiAdapter } from './components/pi.js';
 import { createKiroAdapter } from './components/kiro.js';
@@ -77,6 +83,7 @@ import { HttpError, StateStore, Workspaces } from './workspaces.js';
 import { Speech } from './speech/index.js';
 import { TwoFaService } from './twofa/index.js';
 import { ensureTwoFaPlugin } from './twofa/skill.js';
+import { ensureShipPlugin } from './ship/skill.js';
 import { TerminalManager } from './terminal/index.js';
 
 /** state.json 里最多保留多少个会话的配置记录（超出丢最久没用的） */
@@ -391,6 +398,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     const pluginDir = path.join(dataHome(), 'claude-plugin');
     ensureBrowserPlugin({ pluginDir, dataDir: path.join(dataHome(), 'browser'), install: browserInstall });
     ensureTwoFaPlugin({ pluginDir });
+    ensureShipPlugin({ pluginDir });
+    ensureVideoPlugin({ pluginDir });
     return pluginDir;
   };
   let actualPort = wantPort;
@@ -796,6 +805,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const stopUploadSweeper = startUploadSweeper();
 
   const browser = new BrowserManager({ install: browserInstall, dataDir: () => path.join(dataHome(), 'browser') });
+  const componentHome = () => (opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome());
+  const ffmpegEngine = new FfmpegEngine({ rootDir: () => path.join(componentHome(), 'ffmpeg') });
+  const ytdlpEngine = new YtdlpEngine({ rootDir: () => path.join(componentHome(), 'yt-dlp') });
 
   // 本机组件版本与自动更新。服务端自己：源码运行（没有打包注入的版本）或桌面版（带访问令牌）只显示不更新
   const components = new ComponentUpdater({
@@ -849,6 +861,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       createPiAdapter(piCli),
       // 目录固定为 <COSYEE_HOME>/gh：2FA 同步和桌面客户端按同一约定查找
       createGhAdapter(new GhEngine()),
+      createFfmpegAdapter(ffmpegEngine),
+      createYtdlpAdapter(ytdlpEngine),
       createBrowserAdapter(browserInstall, browser),
       createServerAdapter({
         version: opts.version ?? readVersion(),
@@ -860,6 +874,21 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   components.start();
 
   const speech = new Speech();
+  const video = new VideoService({
+    cacheDir: path.join(dataHome(), 'video-cache'),
+    ffmpeg: ffmpegEngine,
+    ytdlp: ytdlpEngine,
+    browser: {
+      running: () => browser.session().status().running,
+      isWindowMode: () => browser.session().isWindowMode(),
+      cdpUrl: () => browser.session().cdpUrl(),
+      cookies: () => browser.session().cookies(),
+      userAgent: () => browser.session().userAgent(),
+    },
+    speech,
+    settings: { get: () => store.getVideoSettings(), set: (patch) => store.setVideoSettings(patch) },
+    onJob: (job) => manager.notifyVideoJob(job),
+  });
   const twoFa = new TwoFaService({
     dir: () => path.join(dataHome(), '2fa'),
     fetch: opts.twoFaFetch,
@@ -902,6 +931,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     host: bindHost,
     onShutdown: opts.onShutdown,
     speech,
+    video,
     twoFa,
     httpsUrl: opts.httpsUrl,
   });
@@ -1010,6 +1040,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     stopping ??= (async () => {
       clearInterval(heartbeat);
       twoFa.dispose();
+      video.dispose();
       pins.dispose();
       accounts?.dispose();
       agyAccounts?.dispose();
