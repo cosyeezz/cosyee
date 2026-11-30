@@ -336,6 +336,7 @@ export function ContextPanel({
           count={skills.length}
           extra={skillSummary(skills)}
           cols={{ total: !!toolStats?.skills, tokens: true }}
+          listClass="cz-ctx__list--skills"
           listRef={skillListRef}
           open={skillsOpen}
           onToggle={() => {
@@ -871,15 +872,24 @@ function SkillRow({
       ) : (
         <RowName label={label} badge={builtinBadge} open={open} controls={detailId} onToggle={() => { tip.hide(); setOpen((v) => !v); }} className="cz-ctx__skill-name" />
       )}
-      <span className={`cz-ctx__tool-calls${here === 0 ? ' is-zero' : ''}`} aria-label={`本会话调用 ${here} 次`}>
-        {here > 0 ? `×${here}` : '—'}
-      </span>
-      {total !== null && (
-        <span className={`cz-ctx__tool-total${total === 0 ? ' is-zero' : ''}`} aria-label={`累计调用 ${total} 次`}>
-          {total > 0 ? formatCount(total) : '—'}
+      {/* 宽面板：display: contents，三格各自对齐表头；窄面板：名字下方的一行小字 */}
+      <span className="cz-ctx__skill-meta">
+        <span className={`cz-ctx__tool-calls${here === 0 ? ' is-zero' : ''}`} data-label="本会话" aria-label={`本会话调用 ${here} 次`}>
+          {here > 0 ? `×${here}` : '—'}
         </span>
-      )}
-      <span className="cz-ctx__item-tokens">{skill.tokens === null ? '—' : formatTokens(skill.tokens)}</span>
+        {total !== null && (
+          <span className={`cz-ctx__tool-total${total === 0 ? ' is-zero' : ''}`} data-label="累计" aria-label={`累计调用 ${total} 次`}>
+            {total > 0 ? formatCount(total) : '—'}
+          </span>
+        )}
+        <span
+          className={`cz-ctx__item-tokens${skill.tokens === null ? ' is-empty' : ''}`}
+          data-label="占用"
+          data-empty={skill.mode === 'on' ? undefined : '不占上下文'}
+        >
+          {skill.tokens === null ? '—' : formatTokens(skill.tokens)}
+        </span>
+      </span>
       <span className="cz-ctx__skill-acts">
         {skill.evolve !== undefined && (
           <button
@@ -1205,8 +1215,10 @@ function useSkillFlip(listRef: RefObject<HTMLUListElement>, orderKey: string, op
 }
 
 function Collapsible({
-  title, count, extra, open, onToggle, toolbar, cols, listRef, children,
+  title, count, extra, open, onToggle, toolbar, cols, listClass, listRef, children,
 }: {
+  /** 列表额外的类名（按列表单独调整布局） */
+  listClass?: string;
   title: string;
   count: number;
   extra?: string;
@@ -1223,7 +1235,7 @@ function Collapsible({
   return (
     <Fold title={title} count={count} extra={extra} open={open} onToggle={onToggle}>
       {toolbar}
-      <ul ref={listRef} className={`cz-ctx__list cz-ctx__list--plain${cols ? ' cz-ctx__list--cols' : ''}`}>
+      <ul ref={listRef} className={`cz-ctx__list cz-ctx__list--plain${cols ? ' cz-ctx__list--cols' : ''}${listClass ? ` ${listClass}` : ''}`}>
         {cols && (
           <li className="cz-ctx__cols" aria-hidden="true">
             <span className="cz-ctx__tool-calls" title="本会话的调用次数">本会话</span>

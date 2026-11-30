@@ -286,6 +286,7 @@
   .cz-ctx__list--cols :is(.cz-ctx__mode, .cz-ctx__switch, .cz-ctx__skill-acts) { grid-column: 5; grid-row: 1; margin-left: 10px; justify-self: end; }
   .cz-ctx__list--cols .cz-ctx__confirm { grid-column: 1 / -1; }
 }
+.cz-ctx__skill-meta { display: contents; }
 .cz-ctx__skill-acts {
   flex: none;
   display: inline-flex;
@@ -303,21 +304,21 @@
   width: var(--cz-ctx-ctl);
   height: var(--cz-ctx-ctl);
   padding: 0;
-  border: 1px solid var(--border);
+  /* 一整列都有这个按钮：不画描边，关 = 淡灰图标，开 = 主题色浅底 */
+  border: 1px solid transparent;
   border-radius: var(--r-sm);
-  background: var(--bg);
+  background: transparent;
   color: var(--text-3);
   cursor: pointer;
   overflow: hidden;
-  transition: border-color 180ms var(--ease-out), color 180ms var(--ease-out), transform 140ms var(--ease-out);
+  transition: border-color 180ms var(--ease-out), background 180ms var(--ease-out), color 180ms var(--ease-out), transform 140ms var(--ease-out);
 }
 .cz-ctx__evolve::before {
   content: "";
   position: absolute;
   inset: 0;
   border-radius: inherit;
-  background: color-mix(in srgb, var(--accent) 14%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 36%, transparent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
   opacity: 0;
   pointer-events: none;
   transition: opacity 200ms var(--ease-out);
@@ -325,25 +326,23 @@
 .cz-ctx__evolve svg {
   position: relative;
   z-index: 1;
-  opacity: .72;
+  opacity: .6;
   transform: scale(.92) rotate(0deg);
   transition: transform 260ms cubic-bezier(.34, 1.56, .64, 1), opacity 180ms var(--ease-out), color 180ms var(--ease-out);
 }
-.cz-ctx__evolve.is-on {
-  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
-  color: var(--accent);
-}
+.cz-ctx__evolve.is-on { color: var(--accent); }
 .cz-ctx__evolve.is-on::before { opacity: 1; }
 .cz-ctx__evolve.is-on svg {
   opacity: 1;
   transform: scale(1) rotate(-10deg);
 }
 .cz-ctx__evolve:hover:not(:disabled) {
-  border-color: var(--border-strong);
+  background: var(--bg-hover);
   color: var(--text-2);
 }
 .cz-ctx__evolve.is-on:hover:not(:disabled) {
-  border-color: color-mix(in srgb, var(--accent) 56%, var(--border));
+  background: transparent;
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
   color: var(--accent);
 }
 .cz-ctx__evolve:active:not(:disabled) { transform: scale(.93); }
@@ -1629,6 +1628,58 @@
   .cz-ctx__prompt { margin-left: 8px; padding: 6px; }
   .cz-ctx__aux-tag { padding: 1px 4px 2px; font-size: 9.5px; }
 }
+/* Skills 窄于 400px：表格挤不下名字（内置 skill 带 cosyee: 前缀 + 标记），改成两行——
+   名字占满左侧，调用次数 / 占用作为下方一行小字，按钮竖直居中跨两行；展开详情在第 3 行，不推动前两行 */
+@container cz-ctx (max-width: 399.9px) {
+  .cz-ctx__list--skills > .cz-ctx__cols { display: none; }
+  .cz-ctx__list--skills > .cz-ctx__skill {
+    display: grid;
+    grid-column: 1 / -1;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: "name acts" "meta acts";
+    column-gap: var(--sp-2);
+    row-gap: 0;
+    align-items: center;
+    /* 名字 20 + 小字 16，上下补到一行的标准高度（触屏 44） */
+    padding-block: max(2px, calc((var(--cz-ctx-row) - 36px) / 2));
+  }
+  .cz-ctx__list--skills .cz-ctx__skill-name { grid-area: name; min-height: 20px; }
+  .cz-ctx__list--skills .cz-ctx__skill-acts { grid-area: acts; margin-left: 0; align-self: center; }
+  .cz-ctx__list--skills > li > .cz-ctx__reveal { grid-column: 1 / -1; grid-row: 3; }
+  .cz-ctx__list--skills .cz-ctx__skill-meta {
+    grid-area: meta;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 10px;
+    min-width: 0;
+    /* 与名字文字对齐（箭头 11px + 间距 3px）；勾选模式下对齐复选框后的文字 */
+    padding-left: 14px;
+    overflow: hidden;
+    color: var(--text-3);
+    font-size: 11px;
+    line-height: 16px;
+    white-space: nowrap;
+  }
+  .cz-ctx__list--skills .cz-ctx__skill-meta > * {
+    display: inline;
+    min-width: 0;
+    margin: 0;
+    color: inherit;
+    font-size: inherit;
+    text-align: left;
+    opacity: 1;
+  }
+  /* 勾选模式：对齐复选框（16px，触屏 20px）+ 6px 间距后的名字 */
+  .cz-ctx__list--skills .cz-ctx__skill:has(> .cz-ctx__skill-check) .cz-ctx__skill-meta { padding-left: 22px; }
+  .cz-ctx__list--skills .cz-ctx__skill-meta > .is-zero { display: none; }
+  .cz-ctx__list--skills .cz-ctx__skill-meta > [data-label]::before { content: attr(data-label) " "; }
+  .cz-ctx__list--skills .cz-ctx__skill-meta > .cz-ctx__tool-calls:not(.is-zero) { color: var(--text-2); }
+  /* 不在清单里的 skill：「占用 —」换成一句说明 */
+  .cz-ctx__list--skills .cz-ctx__skill-meta > .is-empty[data-empty] { font-size: 0; line-height: 0; }
+  /* 父级字号为 0 时行内文字会和 0 号字的基线错开把行撑高，做成块 */
+  .cz-ctx__list--skills .cz-ctx__skill-meta > .is-empty[data-empty]::before { content: attr(data-empty); display: block; font-size: 11px; line-height: 16px; }
+}
+
 /* 宽面板：统计四项排成一行 */
 @container cz-ctx (min-width: 320px) {
   .cz-ctx__tool-stats dl { grid-template-columns: repeat(4, minmax(0, 1fr)); }
@@ -1656,6 +1707,7 @@
   .cz-ctx__select-all,
   .cz-ctx__undo { min-height: 40px; }
   .cz-ctx__check { width: 20px; height: 20px; }
+  .cz-ctx__list--skills .cz-ctx__skill:has(> .cz-ctx__skill-check) .cz-ctx__skill-meta { padding-left: 26px; }
   .cz-ctx__btn { min-height: 44px; }
   .cz-ctx__mode:not(.cz-ctx__pick) { min-width: 48px; justify-content: center; }
   .cz-sub__opt { min-height: 50px; }
