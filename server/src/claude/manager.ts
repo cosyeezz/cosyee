@@ -197,7 +197,7 @@ const OFFICIAL_BROWSER_SKILL = 'agent-browser';
 const BUILTIN_TWOFA_SKILL = 'cosyee:2fa';
 /** 默认手动的内置 skill：模型看不到，只能 /名字 调用（用户在面板里改过就以改过的为准） */
 const BUILTIN_MANUAL_SKILLS = [BUILTIN_TWOFA_SKILL, 'cosyee:delegate-probe'] as const;
-/** 管理包已整合的上游 skill 名：包开着时同名的外部 skill 默认关闭 */
+/** 管理包已整合的上游 skill 名：包开着时同名的外部 skill 关掉且不在列表里显示 */
 const PACK_OVERLAP_SKILLS: Record<string, readonly string[]> = {
   'cosyee:offices': ['docx', 'pdf', 'pptx', 'xlsx', 'markitdown', 'mineru'],
   'cosyee:toolkit': ['find-docs', 'context7'],
@@ -1338,14 +1338,20 @@ export class Manager {
     if (this.pluginDir) {
       for (const n of BUILTIN_MANUAL_SKILLS) if (!(n in stored)) out[n] = 'user-invocable-only';
     }
-    // 管理包开着时，和它子 skill 同名的外部 skill（云端同步的 anthropic-skills:xlsx、插件或全局装的 find-docs 等）默认关掉，免得重复
-    const overlap = new Set<string>();
-    for (const [pack, subs] of Object.entries(PACK_OVERLAP_SKILLS)) if (out[pack] !== 'off') for (const s of subs) overlap.add(s);
-    if (overlap.size) {
-      const names = [...(this.scanDiskSkills(sessionId, cwd) ?? []).map((d) => d.name), ...this.scanSyncedSkills(sessionId).keys()];
-      for (const n of names) if (!n.startsWith('cosyee:') && overlap.has(skillBase(n)) && !(n in stored)) out[n] = 'off';
-    }
+    for (const n of this.packDuplicateSkills(sessionId, cwd, out)) out[n] = 'off';
     return out;
+  }
+
+  /**
+   * 管理包开着时，和它整合的子 skill 同类的外部 skill（云端同步的 anthropic-skills:xlsx、插件或全局装的 find-docs 等）：
+   * 下发时关掉，技能列表里也不显示（不算用户的选项）；包关掉后恢复原样
+   */
+  private packDuplicateSkills(sessionId: string, cwd: string | null, modes: Record<string, SkillMode>): string[] {
+    const overlap = new Set<string>();
+    for (const [pack, subs] of Object.entries(PACK_OVERLAP_SKILLS)) if (modes[pack] !== 'off') for (const s of subs) overlap.add(s);
+    if (!overlap.size) return [];
+    const names = [...(this.scanDiskSkills(sessionId, cwd) ?? []).map((d) => d.name), ...this.scanSyncedSkills(sessionId).keys()];
+    return [...new Set(names.filter((n) => !isCosyeeSkill(n) && overlap.has(skillBase(n))))];
   }
 
   /** 启动参数里的 --settings 附加项：已停用的工具与关闭的智能体（permissions.deny）。启动时下发，模型根本看不到它们 */
@@ -1389,13 +1395,14 @@ export class Manager {
     const hasTools = !!(this.tools || this.customProfiles);
     const hasAgents = !!(this.tools?.agents || this.customProfiles);
     const hasSubagents = !!(this.subagents || this.customProfiles);
+    const modes = this.skills ? this.skillModes(r.sessionId, r.cwd) : null;
     const usage = toContextUsage(raw, Date.now(), {
       initSkills: this.initSkills.get(r.sessionId) ?? this.initSkillsByCwd.get(r.cwd) ?? null,
       overrides: eff && typeof eff === 'object' ? (eff as Record<string, unknown>) : null,
-      cosyeeOverrides: this.skills ? this.skillModes(r.sessionId, r.cwd) : null,
+      cosyeeOverrides: modes,
       diskSkills: disk,
       syncedSkills: synced,
-      hidden: this.hiddenSkills(disk),
+      hidden: [...this.hiddenSkills(disk), ...(modes ? this.packDuplicateSkills(r.sessionId, r.cwd, modes) : [])],
       mcpStatus: mcp,
       disabledTools: hasTools ? [...cur.profile.disabledTools] : null,
       disabledAgents: hasAgents ? [...cur.profile.disabledAgents] : null,

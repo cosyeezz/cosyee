@@ -14,8 +14,8 @@ describe('官方 agent-browser skill 默认关闭', () => {
   };
 
   it('磁盘上有、用户没设过：关掉（含插件里的同名 skill）', () => {
-    expect(make({ pdf: 'on' }, ['agent-browser', 'vercel:agent-browser', 'pdf'])()).toEqual({
-      pdf: 'on',
+    expect(make({ foo: 'on' }, ['agent-browser', 'vercel:agent-browser', 'foo'])()).toEqual({
+      foo: 'on',
       ...ON,
       'agent-browser': 'off',
       'vercel:agent-browser': 'off',
@@ -32,17 +32,13 @@ describe('官方 agent-browser skill 默认关闭', () => {
     expect(make(null, ['agent-browser'])()).toEqual({ ...ON });
   });
 
-  it('办公 / 工具包开着时，同名的外部 skill（云端同步、插件、全局）默认关；包关掉或用户设过就不动', () => {
+  it('办公 / 工具包开着时，同类的外部 skill（云端同步、插件、全局）一律关掉；包关掉后恢复用户设置', () => {
     const disk = ['pdf', 'document-skills:xlsx', 'find-docs', 'foo'];
     const synced = ['anthropic-skills:docx', 'anthropic-skills:pdf', 'anthropic-skills:skill-creator'];
-    expect(make({}, disk, synced)()).toEqual({
-      ...ON,
-      pdf: 'off',
-      'document-skills:xlsx': 'off',
-      'find-docs': 'off',
-      'anthropic-skills:docx': 'off',
-      'anthropic-skills:pdf': 'off',
-    });
+    const dup = { pdf: 'off', 'document-skills:xlsx': 'off', 'find-docs': 'off', 'anthropic-skills:docx': 'off', 'anthropic-skills:pdf': 'off' };
+    expect(make({}, disk, synced)()).toEqual({ ...ON, ...dup });
+    // 以前设成「开」的也关：它们不再作为选项出现
+    expect(make({ 'anthropic-skills:pdf': 'on' }, disk, synced)()).toEqual({ ...ON, ...dup });
     expect(make({ 'cosyee:offices': 'off', 'anthropic-skills:pdf': 'on' }, disk, synced)()).toEqual({
       ...ON,
       'cosyee:offices': 'off',
