@@ -748,8 +748,8 @@ describe('POST /api/skills/evolve', () => {
       await src.stop();
     }
 
-    // 服务模式（注入 version）
-    const svc = await startServer({ port: 0, webDist: null, stateFile, version: '1.0.0' });
+    // 服务模式（安装版：注入 version，附近没有源码仓库）
+    const svc = await startServer({ port: 0, webDist: null, stateFile, version: '1.0.0', sourceRepo: null });
     try {
       const r = await post(`http://127.0.0.1:${svc.port}/api/skills/evolve`, { name: 'cosyee:video', on: false });
       expect(r.status).toBe(409);

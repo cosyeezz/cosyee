@@ -8,9 +8,41 @@ import { fileURLToPath } from 'node:url';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const MANIFEST_NAME = '.rendered.json';
 
-/** 定位某个内置 skill 的 assets 目录（先打包布局，再源码布局）；找不到返回 null */
+/** 源码模式下的仓库根目录：设置后优先读仓库里的 assets（从源码编译出的服务包也能编辑即生效） */
+let sourceRepoRoot: string | null = null;
+export function setSourceRepo(root: string | null): void {
+  sourceRepoRoot = root;
+}
+
+const isFile = (p: string): boolean => {
+  try {
+    return fs.statSync(p).isFile();
+  } catch {
+    return false;
+  }
+};
+
+/** 是 Cosyee 源码仓库：有 .git 和内置 skill 的源码 assets */
+export function isSourceRepo(dir: string): boolean {
+  return fs.existsSync(path.join(dir, '.git')) && isFile(path.join(dir, 'server', 'src', 'evolve', 'assets', 'SKILL.md'));
+}
+
+/** 从 from 往上找源码仓库（从源码编译出的服务包在 <仓库>/server/dist/cosyee-server/ 下）；最多找 4 层，找不到返回 null */
+export function findSourceRepo(from: string): string | null {
+  let dir = path.resolve(from);
+  for (let i = 0; i < 5; i++) {
+    if (isSourceRepo(dir)) return dir;
+    const up = path.dirname(dir);
+    if (up === dir) break;
+    dir = up;
+  }
+  return null;
+}
+
+/** 定位某个内置 skill 的 assets 目录（源码模式先仓库，再打包布局，再源码布局）；找不到返回 null */
 export function assetDir(dir: string): string | null {
   const candidates = [
+    ...(sourceRepoRoot ? [path.join(sourceRepoRoot, 'server', 'src', dir, 'assets')] : []),
     path.join(HERE, 'skill-assets', dir),
     path.join(HERE, dir, 'assets'),
     path.resolve(HERE, '..', 'src', dir, 'assets'),

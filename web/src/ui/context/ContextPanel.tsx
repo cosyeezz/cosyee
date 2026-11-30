@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import {
-  BUILTIN_PRICES, compareSkills, isBuiltinSkill,
+  BUILTIN_PRICES, compareSkills, isCosyeeSkill,
   type AccountEntry, type CachePoint, type CliModelCost, type CompactMark, type ContextMcpServer, type ContextSkill, type ContextUsage, type PriceTable,
   type SkillMode, type SubagentCost, type ToolLoadClass, type ToolLoadEntry, type ToolStats as ToolStatsData, type ToolTokenEntry, type Turn,
 } from '@cosyee/shared';
@@ -791,8 +791,10 @@ function SkillRow({
   onRemove?: (name: string) => void;
   onReveal?: (name: string) => void;
 }) {
-  // 内置的显示完整名（cosyee:browser），一眼看出是 Cosyee 自带的
-  const label = ambiguous || isBuiltinSkill(skill.name) ? skill.name : skillLabel(skill.name);
+  // 内置的显示完整名（cosyee:browser）并带「内置」标记，一眼看出是自带的
+  const builtin = isCosyeeSkill(skill.name);
+  const label = ambiguous || builtin ? skill.name : skillLabel(skill.name);
+  const builtinBadge = builtin ? <span className="cz-ctx__badge cz-ctx__skill-builtin">内置</span> : null;
   const info = skillInfo(skill.name);
   const [menuAt, setMenuAt] = useState<HTMLElement | null>(null);
   const [confirming, setConfirming] = useState(false);
@@ -864,9 +866,10 @@ function SkillRow({
             }}
           />
           <span className="cz-ctx__row-label">{label}</span>
+          {builtinBadge}
         </label>
       ) : (
-        <RowName label={label} open={open} controls={detailId} onToggle={() => { tip.hide(); setOpen((v) => !v); }} className="cz-ctx__skill-name" />
+        <RowName label={label} badge={builtinBadge} open={open} controls={detailId} onToggle={() => { tip.hide(); setOpen((v) => !v); }} className="cz-ctx__skill-name" />
       )}
       <span className={`cz-ctx__tool-calls${here === 0 ? ' is-zero' : ''}`} aria-label={`本会话调用 ${here} 次`}>
         {here > 0 ? `×${here}` : '—'}

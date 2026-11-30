@@ -84,6 +84,7 @@ import { Speech } from './speech/index.js';
 import { TwoFaService } from './twofa/index.js';
 import { ensureTwoFaPlugin } from './twofa/skill.js';
 import { ensureShipPlugin } from './ship/skill.js';
+import { findSourceRepo, setSourceRepo } from './skillAssets.js';
 import { EVOLVE_SKILL_DIRS, ensureEvolvePlugin, evolveFooter, watchSkillAssets } from './evolve/skill.js';
 import { TerminalManager } from './terminal/index.js';
 
@@ -105,6 +106,8 @@ export interface StartOptions {
   stateFile?: string;
   /** 版本号；不传则读 server/package.json（打包成单文件后读不到，由调用方传入） */
   version?: string;
+  /** 源码仓库根目录（源码模式：内置 skill 可自我优化）；不传则按运行位置判断，null 表示安装版 */
+  sourceRepo?: string | null;
   /** 桌面版访问令牌：设置后每个 HTTP 请求与 WS 升级都必须带 x-cosyee-token 头，否则 403；不设置则行为不变（网页版） */
   authToken?: string;
   /**
@@ -393,7 +396,11 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   });
   // 内置浏览器（agent-browser）与 2FA 共用 <数据目录>/claude-plugin 本地插件目录
   const dataHome = () => (opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome());
-  const sourceRepo = opts.version === undefined ? path.resolve(SERVER_ROOT, '..') : null;
+  // 源码模式：tsx 直接跑源码，或从源码仓库编译出的服务包（服务管理里的「源码」启动）；安装版找不到仓库
+  const sourceRepo = opts.sourceRepo !== undefined
+    ? opts.sourceRepo
+    : opts.version === undefined ? path.resolve(SERVER_ROOT, '..') : findSourceRepo(HERE);
+  setSourceRepo(opts.version === undefined ? null : sourceRepo);
   const getEvolveSkills = (): string[] => manager.evolveSkills() ?? [];
   const evolveFooterFor = (pluginDir: string, fullSkill: string): string | undefined => {
     if (!sourceRepo) return undefined;

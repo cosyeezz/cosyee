@@ -1431,6 +1431,7 @@
   cursor: pointer;
 }
 .cz-ctx__row-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cz-ctx__skill-builtin { margin-left: 3px; }
 .cz-ctx__row-name > .cz-ctx__chev { opacity: .45; transition: transform 220ms var(--ease-out), opacity var(--dur-fast) var(--ease); }
 .cz-ctx__row-name[aria-expanded="true"] { color: var(--text); }
 .cz-ctx__row-name[aria-expanded="true"] > .cz-ctx__chev { opacity: .9; }

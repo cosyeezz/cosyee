@@ -54,7 +54,7 @@ describe('ContextPanel Skills', () => {
   const mount2 = (extra: Partial<React.ComponentProps<typeof ContextPanel>> = {}) =>
     render(<ContextPanel usage={mockContextUsage} loading={false} onRefresh={() => undefined} onCompact={() => undefined} {...extra} />);
   const rowOf = (el: HTMLElement, name: string) =>
-    [...el.querySelectorAll('.cz-ctx__skill')].find((r) => r.querySelector('.cz-ctx__item-name')?.textContent === name)!;
+    [...el.querySelectorAll('.cz-ctx__skill')].find((r) => r.querySelector('.cz-ctx__row-label')?.textContent === name)!;
 
   it('Skills 在 MCP 上方；每行一个状态按钮，点开下拉选别的状态回调 onSkillMode', () => {
     const onSkillMode = vi.fn();
@@ -279,12 +279,14 @@ describe('ContextPanel Skills', () => {
         { name: 'cosyee:browser', mode: 'on', tokens: 120, source: 'plugin' },
       ],
     };
-    const rowNames = (el: HTMLElement) => [...el.querySelectorAll('.cz-ctx__skill .cz-ctx__item-name')].map((n) => n.textContent);
+    const rowNames = (el: HTMLElement) => [...el.querySelectorAll('.cz-ctx__skill .cz-ctx__row-label')].map((n) => n.textContent);
 
     const el = mount2({ usage: initial, onSkillMode: () => undefined });
     openFold(el, 'Skills');
     // 内置组（含 off）在前，非内置组按 on → user-invocable-only → off
-    expect(rowNames(el)).toEqual(['cosyee:browser', '2fa', 'alpha', 'beta', 'zeta']);
+    expect(rowNames(el)).toEqual(['cosyee:browser', 'cosyee:2fa', 'alpha', 'beta', 'zeta']);
+    // cosyee: 开头的都带「内置」标记
+    expect([...el.querySelectorAll('.cz-ctx__skill-builtin')].length).toBe(2);
 
     // 模拟 MainApp 乐观更新：把 alpha 改成 off，不改数组顺序直接重新渲染
     const updated: ContextUsage = {
@@ -294,7 +296,7 @@ describe('ContextPanel Skills', () => {
     act(() => {
       root!.render(<ContextPanel usage={updated} loading={false} onRefresh={() => undefined} onCompact={() => undefined} onSkillMode={() => undefined} />);
     });
-    expect(rowNames(el)).toEqual(['cosyee:browser', '2fa', 'beta', 'alpha', 'zeta']);
+    expect(rowNames(el)).toEqual(['cosyee:browser', 'cosyee:2fa', 'beta', 'alpha', 'zeta']);
   });
 
   it('自我优化开关：仅带 evolve 字段的行显示，点击回调 onSkillEvolve(名字, 目标状态)', () => {
@@ -311,7 +313,7 @@ describe('ContextPanel Skills', () => {
     openFold(el, 'Skills');
 
     const browserSw = rowOf(el, 'cosyee:browser').querySelector<HTMLButtonElement>('.cz-ctx__evolve');
-    const twofaSw = rowOf(el, '2fa').querySelector<HTMLButtonElement>('.cz-ctx__evolve');
+    const twofaSw = rowOf(el, 'cosyee:2fa').querySelector<HTMLButtonElement>('.cz-ctx__evolve');
     const alphaSw = rowOf(el, 'alpha').querySelector<HTMLButtonElement>('.cz-ctx__evolve');
     expect(browserSw).not.toBeNull();
     expect(browserSw!.getAttribute('role')).toBe('switch');
