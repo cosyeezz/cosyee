@@ -13,6 +13,7 @@ import { resolveSessionConfig } from '../core/sessionConfig';
 import { addQuote, type QuoteReply } from '../core/quote';
 import { uuid } from '../core/browser';
 import { readLayout, saveLayout } from '../core/layoutPrefs';
+import { readLastSession, saveLastSession } from '../core/lastSession';
 import { readTerminalPrefs, saveTerminalPrefs } from '../core/terminalPrefs';
 import { expandLabels } from '../core/composer';
 import { delegateRouteFromHistory, recordFuller, rewindTo, subagentEffortFromHistory, subagentHistoryFromHistory, subagentModelFromHistory, withRecord } from '../core/reducer';
@@ -553,9 +554,10 @@ export function MainApp() {
   }, [flash, remote, askPaths]);
 
   /** dirHint：列表里还没有这个会话时用它的工作目录（刚分支出来的会话，侧栏可能还没刷新到） */
-  const selectSession = useCallback((id: string, dirHint?: string) => {
+  /** found：调用方已经拿到的会话摘要（启动恢复时列表可能还没进 state） */
+  const selectSession = useCallback((id: string, dirHint?: string, found?: SessionSummary) => {
     // 会话可能来自当前工作空间的列表，也可能来自「置顶」（任何工作空间）
-    const hit = allSessions.find((s) => s.id === id) ?? pins.find((s) => s.id === id);
+    const hit = found ?? allSessions.find((s) => s.id === id) ?? pins.find((s) => s.id === id);
     const dir = hit?.cwd ?? dirHint ?? cwd;
     if (!dir) return;
     setSel({ id, cwd: dir, fresh: false });
@@ -581,31 +583,71 @@ export function MainApp() {
     setConfig(boot?.defaults ?? FALLBACK_CONFIG);
   }, [boot]);
 
-  // 启动时：有置顶就打开第一个置顶会话（置顶可来自任何工作空间，先切到它所属的工作空间）；没有置顶走下面的老逻辑。
+  // 记下打开的会话，刷新 / 重开页面后回到它（草稿只记工作空间）
+  useEffect(() => {
+    if (sel) saveLastSession({ id: sel.id, cwd: sel.cwd, draft: isDraft(sel) });
+  }, [sel]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // 启动时：先回到上次打开的会话；它已不存在（被删、工作空间已移除）时，有置顶就打开第一个置顶会话
+  // （置顶可来自任何工作空间，先切到它所属的工作空间）；都没有走下面的老逻辑。
   // 只在启动时做一次；之后用户主动切换工作空间仍打开该工作空间列表里的第一个
   const startupPick = useRef(true);
+  /** 启动时的选择（含异步核对上次会话是否还在）已做完：之后才允许「自动打开第一个」 */
+  const [startupDone, setStartupDone] = useState(false);
+  const selRef = useRef(sel);
+  selRef.current = sel;
+  const selectSessionRef = useRef(selectSession);
+  selectSessionRef.current = selectSession;
   useEffect(() => {
     if (!startupPick.current || !boot || !pinsLoaded || !wsLoaded) return;
     startupPick.current = false;
-    const first = pins[0];
-    if (!first) return;
-    autoPick.current = false;
-    if (samePath(first.cwd, cwd)) {
-      selectSession(first.id);
-      return;
+    const finish = () => setStartupDone(true);
+    const openFirstPin = () => {
+      const first = pins[0];
+      if (!first) return finish();
+      autoPick.current = false;
+      if (samePath(first.cwd, cwd)) {
+        selectSessionRef.current(first.id);
+        return finish();
+      }
+      api.setCurrentWorkspace(first.cwd)
+        .then(() => setWsState((w) => ({
+          current: first.cwd,
+          list: w.list.some((x) => samePath(x.path, first.cwd)) ? w.list : [...w.list, { path: first.cwd, name: first.cwd.split(/[\\/]/).filter(Boolean).pop() ?? first.cwd }],
+        })))
+        .catch(() => { /* 工作空间已不在列表里：只打开会话，不改当前工作空间 */ })
+        .finally(() => { selectSessionRef.current(first.id); finish(); });
+    };
+    const last = readLastSession();
+    if (!last) return openFirstPin();
+    const pinned = pins.find((p) => p.id === last.id);
+    if (pinned) {
+      autoPick.current = false;
+      selectSessionRef.current(pinned.id, pinned.cwd, pinned);
+      return finish();
     }
-    api.setCurrentWorkspace(first.cwd)
-      .then(() => setWsState((w) => ({
-        current: first.cwd,
-        list: w.list.some((x) => samePath(x.path, first.cwd)) ? w.list : [...w.list, { path: first.cwd, name: first.cwd.split(/[\\/]/).filter(Boolean).pop() ?? first.cwd }],
-      })))
-      .catch(() => { /* 工作空间已不在列表里：只打开会话，不改当前工作空间 */ })
-      .finally(() => selectSession(first.id));
-  }, [boot, pins, pinsLoaded, wsLoaded, cwd, selectSession]);
+    const knownDir = (cwd && samePath(last.cwd, cwd)) || wsState.list.some((w) => samePath(w.path, last.cwd));
+    if (!knownDir) return openFirstPin();
+    if (last.draft) {
+      autoPick.current = false;
+      setSel(draftSel(last.cwd));
+      return finish();
+    }
+    // 核对会话还在（没被删除）再打开，否则会打开一个读不出记录的空会话
+    api.sessions(last.cwd)
+      .then((list) => list.find((s) => s.id === last.id) ?? null, () => null)
+      .then((hit) => {
+        if (selRef.current) return finish(); // 核对期间用户已经自己选了
+        if (!hit) return openFirstPin();
+        autoPick.current = false;
+        selectSessionRef.current(hit.id, hit.cwd ?? last.cwd, hit);
+        finish();
+      });
+  }, [boot, pins, pinsLoaded, wsLoaded, cwd, wsState.list]);
 
   // 启动 / 切换工作空间后，列表加载完且没有选中会话时，自动打开列表（显示顺序）里的第一个
   useEffect(() => {
-    if (startupPick.current || !autoPick.current || !cwd || !samePath(sessionsFor.current, cwd)) return; // 列表还没为当前工作空间加载完
+    if (!startupDone || !autoPick.current || !cwd || !samePath(sessionsFor.current, cwd)) return; // 列表还没为当前工作空间加载完
     autoPick.current = false; // 每次只尝试一次（空列表也算），之后不再抢用户的选择
     if (sel) return;
     const first = listed[0];
@@ -614,7 +656,7 @@ export function MainApp() {
       // 工作空间里还没有会话：直接进入新会话草稿
       setSel(draftSel(cwd));
     }
-  }, [listed, cwd, sel, selectSession, pinsLoaded, wsLoaded]);
+  }, [listed, cwd, sel, selectSession, startupDone]);
 
   // ───────────── 发送、中断、配置 ─────────────
 
@@ -633,6 +675,7 @@ export function MainApp() {
       isNew = true;
     }
     sentIds.current.add(id);
+    saveLastSession({ id, cwd: selCwd, draft: false }); // 草稿发出首条消息后就是真会话了
     configs.current.set(id, config); // 这个会话此刻显示的配置就是实际执行的配置
     // 消息 id 由前端生成：CLI 以它作为 user 消息的 uuid，也是之后 rewind / 撤回 / 立即发送的目标
     const msgId = uuid();
