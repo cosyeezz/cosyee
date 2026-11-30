@@ -75,16 +75,20 @@ const StatusRow = memo(function StatusRow({
   open,
   onToggle,
   rowRef,
+  compacts,
 }: {
   turn: Turn;
   expandable: boolean;
   open: boolean;
   onToggle: () => void;
   rowRef: RefObject<HTMLElement>;
+  /** 这一轮中途的上下文压缩次数（分隔线只在展开时显示，这里给个计数） */
+  compacts: number;
 }) {
   const active = isTurnActive(turn);
   const now = useTicker(active);
-  const status = getStatusLine(turn, now);
+  const line = getStatusLine(turn, now);
+  const status = compacts > 0 ? { ...line, meta: [line.meta, `压缩 ${compacts} 次`].filter(Boolean).join(' · ') } : line;
   const content = (
     <>
       {statusIcon(status)}
@@ -116,7 +120,7 @@ const StatusRow = memo(function StatusRow({
 
 export interface TurnViewProps {
   turn: Turn;
-  /** 轮中途发生的模型切换 / 上下文压缩：展开时插在对应步骤之间，收起时排在状态行与答复之间 */
+  /** 轮中途发生的模型切换 / 上下文压缩：展开时插在对应步骤之间；收起时模型切换排在状态行与答复之间，压缩只在状态行计数 */
   dividers?: readonly InlineDivider[];
   /** 从这条回复之后分支：stay=true 表示分支完留在当前会话 */
   onForkAfter?: (stay: boolean) => void;
@@ -154,10 +158,11 @@ export const TurnView = memo(function TurnView({ turn, dividers = NO_DIVIDERS, o
 
   // 交付文字：执行中为空，回合结束才出现（见 getLiveText）
   const delivered = getLiveText(turn, open);
+  const compacts = dividers.reduce((n, d) => (d.item.kind === 'compact' ? n + 1 : n), 0);
 
   return (
     <div ref={rootRef} className={`cz-flow__turn is-${turn.status}`}>
-      <StatusRow turn={turn} expandable={expandable} open={open} onToggle={toggle} rowRef={rowRef} />
+      <StatusRow turn={turn} expandable={expandable} open={open} onToggle={toggle} rowRef={rowRef} compacts={compacts} />
 
       {open ? (
         <div className="cz-flow__steps">
@@ -170,7 +175,7 @@ export const TurnView = memo(function TurnView({ turn, dividers = NO_DIVIDERS, o
           {dividers.map((d) => (d.at >= turn.steps.length ? <FlowDivider key={d.item.key} item={d.item} /> : null))}
         </div>
       ) : (
-        dividers.map((d) => <FlowDivider key={d.item.key} item={d.item} />)
+        dividers.map((d) => (d.item.kind === 'compact' ? null : <FlowDivider key={d.item.key} item={d.item} />))
       )}
 
       {delivered && <Markdown text={delivered} className="cz-flow__answer" />}

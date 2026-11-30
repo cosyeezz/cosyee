@@ -190,7 +190,7 @@ describe('ConversationView：模型切换与上下文压缩分隔提示', () => 
     ]);
   });
 
-  it('轮中途自动压缩渲染在该轮内：收起时在状态行与答复之间，展开时在对应步骤之后', async () => {
+  it('轮中途自动压缩只在展开的过程里显示（对应步骤之后），收起时状态行显示压缩次数', async () => {
     const tool = (id: string) => ({ kind: 'tool' as const, id, name: 'Bash', input: {}, summary: `Bash: ${id}` });
     const turns = [
       makeTurn('t0', { answer: '第一轮', steps: [tool('a'), tool('b')] }),
@@ -221,12 +221,9 @@ describe('ConversationView：模型切换与上下文压缩分隔提示', () => 
     // 轮间不再有分隔提示
     expect(col.querySelectorAll(':scope > [role="separator"]')).toHaveLength(0);
     const turnEl = col.querySelector('[data-turn-id="t0"] .cz-flow__turn')!;
-    const kids = Array.from(turnEl.children);
-    const sepIdx = kids.findIndex((el) => el.getAttribute('role') === 'separator');
-    const answerIdx = kids.findIndex((el) => el.classList.contains('cz-flow__answer'));
-    expect(kids[sepIdx]!.textContent).toBe('已自动压缩上下文 · 182k → 24k · 12 秒');
-    expect(sepIdx).toBeGreaterThan(0);
-    expect(sepIdx).toBeLessThan(answerIdx);
+    // 收起：不渲染压缩分隔线，状态行带上次数
+    expect(turnEl.querySelectorAll('[role="separator"]')).toHaveLength(0);
+    expect(turnEl.querySelector('.cz-flow__status .cz-st-meta')!.textContent).toContain('压缩 1 次');
 
     // 展开：分隔提示位于两个工具步骤之间
     await act(async () => {
@@ -235,6 +232,7 @@ describe('ConversationView：模型切换与上下文压缩分隔提示', () => 
     const stepsEl = turnEl.querySelector('.cz-flow__steps')!;
     const seq = Array.from(stepsEl.children).map((el) => (el.getAttribute('role') === 'separator' ? 'sep' : el.textContent?.includes('Bash: a') ? 'a' : el.textContent?.includes('Bash: b') ? 'b' : '?'));
     expect(seq).toEqual(['a', 'sep', 'b']);
+    expect(stepsEl.querySelector('[role="separator"]')!.textContent).toBe('已自动压缩上下文 · 182k → 24k · 12 秒');
   });
 
   it('进行中的压缩轮显示「正在压缩上下文…」/「发送前先压缩上下文」；continue 轮渲染系统提示而非用户气泡', async () => {
