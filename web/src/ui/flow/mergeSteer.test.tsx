@@ -135,3 +135,19 @@ describe('ConversationView：插话合并', () => {
     expect(h.querySelector('.cz-flow__answer')!.textContent).toContain('最终答复');
   });
 });
+
+describe('压缩续接轮', () => {
+  it('并进前一组：前一轮的答复转成过程文字，只交付续接轮的答复；不并进可见的压缩轮', () => {
+    const before = turn('t0', { userId: 'u0', steps: [tool('x')], answer: '两路调研还在跑' });
+    const cont = turn('t2', { note: 'continue', userText: 'continue', steps: [tool('y')], answer: '都完成了' });
+    const [g, ...rest] = groupSteered([before, cont]);
+    expect(rest).toEqual([]);
+    expect(g!.parts.map((p) => p.id)).toEqual(['t0', 't2']);
+    expect(g!.bases).toEqual([0, 2]);
+    expect(g!.turn.steps).toEqual([tool('x'), text('两路调研还在跑'), tool('y')]);
+    expect(g!.turn.answer).toBe('都完成了');
+
+    const compacting = turn('t1', { local: true, userText: '/compact', status: 'running' });
+    expect(groupSteered([before, compacting, cont]).map((x) => x.parts.map((p) => p.id))).toEqual([['t0'], ['t1'], ['t2']]);
+  });
+});

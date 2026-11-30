@@ -169,6 +169,8 @@ export function buildDividers(_allTurns: readonly Turn[], meta: SessionMeta | un
  * -「第 N 轮之后」且第 N 轮可见（轮中途发生）：插进该组轮内，排在 d.tools 里最先能在步骤中找到的工具之后，
  *   都找不到则排在第 N 轮自己的步骤开头
  * -「第 N 轮之前」且第 N 轮是合并组里的插话轮：同样插进组内，排在第 N 轮自己的步骤开头
+ * - 第 N 轮是夹在同一组两轮之间的隐藏轮（如压缩续接组里的压缩轮）：插进组内，排在后一轮的步骤开头
+ * - 压缩锚在「第 N 轮之后」且组内下一轮是压缩续接轮：排在第 N 轮末尾（它的答复已转成过程文字）
  * -「第 N 轮之前」：插到第一个包含原始下标 ≥ N 的可见轮的组之前；若后面没有可见轮，落到 trailing（footer 之前）
  * -「第 N 轮之后」且第 N 轮不可见（隐藏轮）：插到包含原始下标 ≤ N 的最后一个可见轮的组之后；若 N < 0 则忽略
  */
@@ -192,23 +194,41 @@ export function placeDividers(
     idxById.set(t.id, i);
   }
 
-  // 每组所覆盖的原始下标范围（parts 按时间递增），以及每个可见轮所在的组、在组内的序号与步骤起点
-  const home = new Map<number, { group: number; part: number; base: number }>();
+  // 每组所覆盖的原始下标范围（parts 按时间递增），以及每个可见轮所在的组、在组内的序号与步骤起止
+  const home = new Map<number, { group: number; part: number; base: number; end: number }>();
+  /** 每组各轮的原始下标（与 parts 一一对应，找不到为 -1） */
+  const partIdx: number[][] = [];
   const ranges = groups.map((g, gi) => {
     let min = Infinity;
     let max = -Infinity;
-    let base = 0;
+    const idxs: number[] = [];
     g.parts.forEach((p, pi) => {
       const idx = idxByRef.get(p) ?? idxById.get(p.id);
+      idxs.push(idx ?? -1);
       if (idx !== undefined) {
-        home.set(idx, { group: gi, part: pi, base });
+        const base = g.bases[pi] ?? 0;
+        const end = g.bases[pi + 1] ?? g.turn.steps.length;
+        home.set(idx, { group: gi, part: pi, base, end });
         if (idx < min) min = idx;
         if (idx > max) max = idx;
       }
-      base += p.steps.length;
     });
+    partIdx.push(idxs);
     return { min, max };
   });
+
+  /** 落在组内两轮之间的隐藏轮（如压缩轮）：返回其后第一个可见轮的位置（插在它自己的步骤开头） */
+  const between = (n: number, inclusive: boolean): { group: number; at: number } | null => {
+    for (let gi = 0; gi < ranges.length; gi++) {
+      const r = ranges[gi]!;
+      if (!(r.min < n && n < r.max) && !(inclusive && r.min < n && n === r.max)) continue;
+      const idxs = partIdx[gi]!;
+      for (let pi = 0; pi < idxs.length; pi++) {
+        if (idxs[pi]! >= n + (inclusive ? 0 : 1)) return { group: gi, at: groups[gi]!.bases[pi] ?? 0 };
+      }
+    }
+    return null;
+  };
 
   // 每组的工具 id → 合并后步骤下标
   const toolIdx = new Map<number, Map<string, number>>();
@@ -237,6 +257,13 @@ export function placeDividers(
     const h = home.get(n);
 
     if (d.anchor.pos === 'after' && h) {
+      const g = groups[h.group]!;
+      const next = g.parts[h.part + 1];
+      if (d.kind === 'compact' && next?.note === 'continue') {
+        // 模型请求的压缩：发生在这一轮说完之后、续接轮之前，放在这一轮（含转成过程的答复）末尾
+        pushInline(h.group, h.end, d);
+        continue;
+      }
       const steps = stepsOf(h.group);
       let at = h.base;
       for (const id of d.tools ?? []) {
@@ -249,6 +276,10 @@ export function placeDividers(
       pushInline(h.group, at, d);
     } else if (d.anchor.pos === 'before' && h && h.part > 0) {
       pushInline(h.group, h.base, d);
+    } else if (!h && between(n, d.anchor.pos === 'before')) {
+      // 锚在组内两轮之间的隐藏轮（压缩轮）上：插进组内，排在后一轮的步骤开头
+      const b = between(n, d.anchor.pos === 'before')!;
+      pushInline(b.group, b.at, d);
     } else if (d.anchor.pos === 'before') {
       const target = ranges.findIndex((r) => r.max >= n);
       if (target >= 0) beforeGroup[target]!.push(d);

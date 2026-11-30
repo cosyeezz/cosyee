@@ -110,11 +110,14 @@ const TurnItem = memo(function TurnItem({
   return (
     // 合并的组带上全部轮 id：花费图按原来的轮跳转，用 ~= 匹配
     <section className="cz-flow__item" data-turn-id={parts.map((p) => p.id).join(' ')}>
-      {parts.map((p) =>
+      {parts.map((p, i) =>
         p.note === 'continue' ? (
+          // 并进前一组的续接轮：压缩分隔线已在组内实际发生的位置，这里不再单独占一行
+          i > 0 ? null : (
           <div key={p.id} className="cz-flow__divider cz-flow__divider--note" role="note" data-kind="continue">
             <span>已按模型请求压缩上下文，继续任务</span>
           </div>
+          )
         ) : (
           <UserMessage key={p.id} text={p.userText} attachments={p.attachments} onFork={forkOf?.(p)} forkEmpty={p.id === firstId} />
         ),

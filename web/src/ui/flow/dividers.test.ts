@@ -241,7 +241,7 @@ describe('placeDividers', () => {
     expect(placed.trailing.map((d) => d.key)).toEqual(['compact:c-high', 'model:m1']);
   });
 
-  it('进行中的 /compact 轮与 note=continue 轮不被 isHiddenTurn 隐藏，压缩分隔提示落在续接轮之前', () => {
+  it('进行中的 /compact 轮与 note=continue 轮不被 isHiddenTurn 隐藏；续接轮并进前一组，压缩分隔提示落在组内续接轮的步骤开头', () => {
     const activeCompact = makeTurn('t1', {
       local: true,
       userText: '/compact focus',
@@ -273,7 +273,18 @@ describe('placeDividers', () => {
       cache: [pt('m0', 0, 'claude-sonnet-4-6')],
       compactions: [cmp('c1', { turn: 1, trigger: 'manual', after: 'm0' })],
     };
+    expect(groups).toHaveLength(1);
+    expect(groups[0]!.parts.map((t) => t.id)).toEqual(['t0', 't2']);
     const placed = placeDividers(allTurns, groups, buildDividers(allTurns, meta));
-    expect(placed.beforeGroup[1]!.map((d) => d.key)).toEqual(['compact:c1']);
+    expect(placed.beforeGroup[0]).toEqual([]);
+    expect(placed.inGroup[0]!.map((d) => [d.at, d.item.key])).toEqual([[groups[0]!.bases[1], 'compact:c1']]);
+
+    // 压缩锚在前一轮「之后」（历史里压缩轮没成轮时）：同样落在前一轮末尾、续接轮之前
+    const meta2: SessionMeta = {
+      cache: [{ ...pt('m0', 0, 'claude-sonnet-4-6'), tools: ['x'] }],
+      compactions: [cmp('c2', { turn: 0, trigger: 'manual', after: 'm0' })],
+    };
+    const placed2 = placeDividers(allTurns, groups, buildDividers(allTurns, meta2));
+    expect(placed2.inGroup[0]!.map((d) => [d.at, d.item.key])).toEqual([[groups[0]!.bases[1], 'compact:c2']]);
   });
 });
