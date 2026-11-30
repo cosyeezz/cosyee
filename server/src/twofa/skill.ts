@@ -46,7 +46,7 @@ function writeIfChanged(file: string, content: string, mode: number): void {
 export function twoFaWrapperScript(opts: { nodeBin: string; cliScript: string; isElectron: boolean }): string {
   const electronLine = opts.isElectron ? 'export ELECTRON_RUN_AS_NODE=1\n' : '';
   return `#!/bin/sh
-# 由 Cosyee 生成，每次启动会话时刷新，不要手改。
+# 自动生成，每次启动会话时刷新，不要手改。
 ${electronLine}exec ${shq(opts.nodeBin)} ${shq(opts.cliScript)} "$@"
 `;
 }
@@ -54,7 +54,7 @@ ${electronLine}exec ${shq(opts.nodeBin)} ${shq(opts.cliScript)} "$@"
 /** 零依赖 CLI（cosyee-2fa.mjs）：读 COSYEE_API_URL / COSYEE_AGENT_TOKEN，调用 /api/2fa/agent/* */
 export function twoFaCliSource(): string {
   return `#!/usr/bin/env node
-// Cosyee 2FA CLI（由 Cosyee 自动生成，零依赖）
+// 2FA CLI（自动生成，零依赖）
 const apiUrl = (process.env.COSYEE_API_URL || '').replace(/\\/+$/, '');
 const token = process.env.COSYEE_AGENT_TOKEN || '';
 
@@ -84,7 +84,7 @@ const cmd = rest[0];
 if (!cmd || cmd === '-h' || cmd === '--help') usage(cmd ? 0 : 2);
 
 if (!apiUrl || !token) {
-  process.stderr.write('缺少 COSYEE_API_URL 或 COSYEE_AGENT_TOKEN，请在 Cosyee 会话中使用。\\n');
+  process.stderr.write('缺少 COSYEE_API_URL 或 COSYEE_AGENT_TOKEN，请在应用内的会话中使用。\\n');
   process.exit(2);
 }
 
@@ -100,7 +100,7 @@ async function callApi(method, pathname) {
     });
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
-    process.stderr.write(\`无法连接 Cosyee 服务（\${apiUrl}）：\${msg}\\n\`);
+    process.stderr.write(\`无法连接本地服务（\${apiUrl}）：\${msg}\\n\`);
     process.exit(1);
   }
   const text = await res.text();
@@ -239,12 +239,12 @@ export function twoFaSkillMarkdown(wrapper: string): string {
   const W = shq(wrapper);
   return `---
 name: ${TWOFA_SKILL_NAME}
-description: Cosyee 内置 2FA（两步验证 / 动态验证码 / TOTP / OTP）助手。用于首次配置 GitHub 私有仓库加密同步、换机恢复、查询 2FA 条目、获取当前 6/8 位动态验证码，以及配合 Cosyee 内置浏览器在登录页面自动填写两步验证码。
+description: 内置 2FA（两步验证 / 动态验证码 / TOTP / OTP）助手。用于首次配置 GitHub 私有仓库加密同步、换机恢复、查询 2FA 条目、获取当前 6/8 位动态验证码，以及配合内置浏览器在登录页面自动填写两步验证码。
 ---
 
-# Cosyee 内置 2FA 验证器
+# 内置 2FA 验证器
 
-Cosyee 内置了本地 SQLite + GitHub 私有仓库自动加密同步的 2FA（TOTP）验证器。所有操作通过下面的命令执行（绝对路径，原样使用）：
+本应用内置了本地 SQLite + GitHub 私有仓库自动加密同步的 2FA（TOTP）验证器。所有操作通过下面的命令执行（绝对路径，原样使用）：
 
 \`\`\`bash
 ${W} <命令> [参数] [--json]
@@ -265,8 +265,8 @@ ${W} <命令> [参数] [--json]
    \`\`\`
    它会自动检查/创建两个**私有**仓库（\`cosyee-2fa-vault\` 存放 AES-256-GCM 密文与应急解密脚本 \`decrypt.mjs\`，\`cosyee-2fa-key\` 存放随机生成的 256 位密钥 \`key.txt\`），并完成首次同步。
 4. **引导用户导入或添加条目**：
-   - 告诉用户点击 Cosyee 窗口右上角「内置浏览器」旁边的 **2FA 盾牌钥匙图标**打开面板；
-   - **从 Chrome 插件导入**：在 Chrome 的 Authenticator 扩展里点右上角齿轮 →「备份」→「导出」（注意**不要勾选加密密码**），再在 Cosyee 2FA 面板的设置里导入该文件；
+   - 告诉用户点击应用窗口右上角「内置浏览器」旁边的 **2FA 盾牌钥匙图标**打开面板；
+   - **从 Chrome 插件导入**：在 Chrome 的 Authenticator 扩展里点右上角齿轮 →「备份」→「导出」（注意**不要勾选加密密码**），再在 2FA 面板的设置里导入该文件；
    - **手动添加**：点右上角「＋」输入网站名、账号和密钥；
    - 之后的任何修改都会自动防抖加密同步到 GitHub，无需手动维护密码。
 
@@ -282,7 +282,7 @@ ${W} list                     # 列出全部条目名称、路径与标签（不
 
 ## 三、配合内置浏览器自动填码
 
-在 Cosyee 内置浏览器里登录遇到 2FA 输入框时：
+在内置浏览器里登录遇到 2FA 输入框时：
 
 1. 先用 \`${W} code <关键词> --json\` 获取 \`code\` 和 \`remaining\`（剩余有效秒数）。
 2. **如果 \`remaining < 5\`**，先等待 \`remaining + 1\` 秒再重新取下一个周期的验证码，避免刚填完就过期。
@@ -327,7 +327,7 @@ export function ensureTwoFaPlugin(o: TwoFaPluginOptions): string {
   if (!fs.existsSync(manifestPath)) {
     writeIfChanged(
       manifestPath,
-      JSON.stringify({ name: PLUGIN_NAME, description: 'Cosyee 内置工具', version: '1.0.0' }, null, 2) + '\n',
+      JSON.stringify({ name: PLUGIN_NAME, description: '内置工具', version: '1.0.0' }, null, 2) + '\n',
       0o644,
     );
   }

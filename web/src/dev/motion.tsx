@@ -174,6 +174,7 @@ function DemoDialog({ onClose }: { onClose: () => void }) {
 }
 
 let promptSeq = 0;
+let handoffSeq = 0;
 function fakePrompt(kind: 'question' | 'plan'): PendingPrompt {
   const id = `p${++promptSeq}`;
   if (kind === 'plan') {
@@ -211,7 +212,15 @@ function PopupCards() {
         <button type="button" className="mx-btn" onClick={() => add('plan')}>来一个计划</button>
       </div>
       <div className="mx-prompt">
-        <PromptPanel items={prompts} onReply={(id) => setPrompts((ps) => ps.filter((p) => p.id !== id))} />
+        <PromptPanel
+          items={prompts}
+          onReply={(id) => setPrompts((ps) => ps.filter((p) => p.id !== id))}
+          // 演示：先转一会儿，奇数次失败（看错误提示），偶数次成功后收起
+          onHandoff={(id) => new Promise<void>((ok, fail) => setTimeout(() => {
+            if (++handoffSeq % 2) fail(new Error('演示用的失败'));
+            else { setPrompts((ps) => ps.filter((p) => p.id !== id)); ok(); }
+          }, 900))}
+        />
         <div className="mx-prompt__composer mx-muted">（输入框位置）</div>
       </div>
       {dlg && <DemoDialog onClose={() => setDlg(false)} />}

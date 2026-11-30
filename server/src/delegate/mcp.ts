@@ -29,7 +29,7 @@ export function delegateTool(agents: DelegateAgent[]) {
       '- It starts cold and cannot see this conversation, so the prompt must be complete.',
       '- A new call starts fresh. To continue an earlier one with its context intact, use delegate_send.',
       "- The agent's final reply is not shown to the user: relay what matters, and review what it changed yourself.",
-      '- Runs in the background by default: the call returns a conversation_id at once, so carry on with other work (or end your turn if there is none). On completion a <cosyee-delegate-notification> with a result_id arrives automatically; read it with delegate_result when you are ready for it.',
+      '- Runs in the background by default: the call returns a conversation_id at once, so carry on with other work (or end your turn if there is none). On completion a <delegate-notification> with a result_id arrives automatically; read it with delegate_result when you are ready for it.',
       '- Independent delegates launched in the same message run in parallel.',
       '- Pass run_in_background: false only when your very next action depends on the result and nothing else could usefully happen meanwhile; the call then blocks and returns the final reply.',
       "- Never fabricate or predict a pending delegate's result. If the user asks before it arrives, say it is still running.",
@@ -96,7 +96,7 @@ export const DELEGATE_STOP_TOOL = {
 export const DELEGATE_RESULT_TOOL = {
   name: 'delegate_result',
   description: [
-    'Read the full result of a finished background delegate by the result_id in its <cosyee-delegate-notification>.',
+    'Read the full result of a finished background delegate by the result_id in its <delegate-notification>.',
     '',
     '- A result_id exists only once the delegate has finished, so this cannot check progress: wait for the notification.',
     '- The notification carries only the id so it does not derail you: read the result when you reach the point of using it, and before you report on or build upon that work.',

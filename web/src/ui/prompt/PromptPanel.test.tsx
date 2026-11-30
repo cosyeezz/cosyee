@@ -11,12 +11,12 @@ import { PromptPanel } from './PromptPanel';
 let root: Root | null = null;
 let host: HTMLElement | null = null;
 
-function mount(items: PendingPrompt[]) {
+function mount(items: PendingPrompt[], extra: { onHandoff?: (id: string) => Promise<void> } = {}) {
   const onReply = vi.fn();
   host = document.createElement('div');
   document.body.appendChild(host);
   root = createRoot(host);
-  act(() => root!.render(<PromptPanel items={items} onReply={onReply} />));
+  act(() => root!.render(<PromptPanel items={items} onReply={onReply} onHandoff={extra.onHandoff} />));
   const btn = (text: string) => [...host!.querySelectorAll('button')].find((b) => b.textContent?.includes(text))!;
   const click = (el: Element) => act(() => { (el as HTMLElement).click(); });
   const type = (el: HTMLInputElement | HTMLTextAreaElement, v: string) =>
@@ -92,6 +92,28 @@ describe('PromptPanel 计划', () => {
     expect(m.host.textContent).toContain('C:/x/plan.md');
     m.click(m.btn('批准并执行'));
     expect(m.onReply).toHaveBeenCalledWith('pl', { kind: 'approve' });
+  });
+
+  it('新会话执行：不传 onHandoff 时不显示', () => {
+    const m = mount([plan]);
+    expect([...m.host.querySelectorAll('button')].some((b) => b.textContent?.includes('新会话执行'))).toBe(false);
+  });
+
+  it('新会话执行：进行中禁用三个按钮，失败后恢复并显示原因', async () => {
+    let fail!: (e: Error) => void;
+    const onHandoff = vi.fn(() => new Promise<void>((_ok, f) => { fail = f; }));
+    const m = mount([plan], { onHandoff });
+    const btn = m.btn('新会话执行') as HTMLButtonElement;
+    expect(btn.title).toBe('在新会话里按计划执行，当前会话保留');
+    m.click(btn);
+    expect(onHandoff).toHaveBeenCalledWith('pl');
+    for (const name of ['继续完善', '新会话执行', '批准并执行']) expect((m.btn(name) as HTMLButtonElement).disabled).toBe(true);
+    m.click(m.btn('新会话执行'));
+    expect(onHandoff).toHaveBeenCalledTimes(1);
+    await act(async () => { fail(new Error('计划请求已失效')); });
+    expect((m.btn('新会话执行') as HTMLButtonElement).disabled).toBe(false);
+    expect(m.host.querySelector('[role="alert"]')?.textContent).toContain('计划请求已失效');
+    expect(m.onReply).not.toHaveBeenCalled();
   });
 
   /** 意见框就是主输入框（contenteditable）：直接改 DOM 后触发 input */

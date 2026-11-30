@@ -410,9 +410,9 @@ export class CodexProc {
         return { contentItems: [{ type: 'inputText', text: '客户端不支持该动态工具' }], success: false };
       case SR.authRefresh:
         // 委派用的是账号目录里的 auth.json，不托管外部令牌：明确告诉它刷新不了（让它按未登录报错）
-        throw new RpcError('Cosyee 不托管 ChatGPT 令牌，请重新登录这个 Codex 账号', -32601);
+        throw new RpcError('本应用不托管 ChatGPT 令牌，请重新登录这个 Codex 账号', -32601);
       case SR.attestation:
-        throw new RpcError('Cosyee 不支持设备证明（attestation）', -32601);
+        throw new RpcError('不支持设备证明（attestation）', -32601);
       default:
         throw new RpcError(`Method not found: ${method}`, -32601);
     }

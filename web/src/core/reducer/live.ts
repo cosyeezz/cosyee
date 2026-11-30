@@ -442,7 +442,7 @@ export function applyLive(s: ConvState, e: unknown, now: number): ConvState {
       // 后台委派的完成通知（服务端注入给 CLI 的 user 消息，若被回放出来）：不开轮、不显示，只给委派子代理落定结果
       if (scopeOf(e) === '' && isObj(e.message)) {
         const nt = textOf(e.message.content);
-        const note = nt.includes('cosyee-delegate-notification') ? parseDelegateNotification(nt) : null;
+        const note = nt.includes('delegate-notification') ? parseDelegateNotification(nt) : null;
         if (note) return applyDelegateNotification(s, note, now);
       }
       // 技能正文：CLI 合成的 user 消息（isSynthetic），归给该代理最近一个等正文的 Skill 调用

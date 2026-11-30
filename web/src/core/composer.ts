@@ -1,7 +1,7 @@
 // 输入框的文档模型与序列化（纯函数，无副作用）。
 // 发送时：标签 → `@"<绝对路径>"`；加载历史 / 实时回显时：把 `@"..."` 还原成占位名 + attachments。
 // 内置浏览器抓取的元素（el）例外：标签里存的是一行定位文字 ⟦内置浏览器元素｜…⟧，发出去就是这行文字本身。
-import { ELEMENT_REF_HEAD, isElementRef, type Attachment, type PickedItem } from '@cosyee/shared';
+import { ELEMENT_REF_HEAD, isElementRef, stripHandoff, type Attachment, type PickedItem } from '@cosyee/shared';
 
 /** el = 内置浏览器里抓取的页面元素（path 是定位文字；早期版本是服务端生成的元素描述文件路径） */
 export type ChipKind = 'file' | 'img' | 'folder' | 'el';
@@ -129,7 +129,8 @@ const TRAILING_PUNCT_RE = /[,.;:!?)\]}，。；：！？）]+$/;
 export function parseUserText(text: string): { userText: string; attachments: Attachment[] } {
   const attachments: Attachment[] = [];
   const n: Record<ChipKind, number> = { file: 0, img: 0, folder: 0, el: 0 };
-  const userText = text.replace(MENTION_RE, (_all, quoted: string | undefined, bare: string | undefined, ref: string | undefined) => {
+  // 宿主附在消息末尾、只给模型看的计划交接要求不显示（服务端读会话记录时已剥离，这里兜底）
+  const userText = stripHandoff(text).replace(MENTION_RE, (_all, quoted: string | undefined, bare: string | undefined, ref: string | undefined) => {
     let path = quoted ?? bare ?? ref ?? '';
     let tail = '';
     if (bare !== undefined) {

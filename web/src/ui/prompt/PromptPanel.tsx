@@ -13,6 +13,8 @@ export interface PromptPanelProps {
   items: PendingPrompt[];
   /** 回应其中一个（id = PendingPrompt.id） */
   onReply: (id: string, reply: PromptReply) => void;
+  /** 计划卡「新会话执行」（id = PendingPrompt.id）；不传则不显示该按钮。失败时 reject，卡片内显示原因 */
+  onHandoff?: (id: string) => Promise<void>;
   /** 修改意见框（与主输入框同一个组件）选文件 / 粘贴图片 / 预览标签用；不传则「+」选不到文件、不接受粘贴图片 */
   editor?: PromptEditorDeps;
 }
@@ -31,7 +33,7 @@ const NO_EDITOR: PromptEditorDeps = {
 const NO_CONFIG: SessionConfig = { model: '', effort: 'medium' };
 const NONE: string[] = [];
 
-export function PromptPanel({ items, onReply, editor = NO_EDITOR }: PromptPanelProps) {
+export function PromptPanel({ items, onReply, onHandoff, editor = NO_EDITOR }: PromptPanelProps) {
   const ref = useRef<HTMLElement>(null);
   // 退场期间 items 已经空了：继续显示最后一份
   const last = useRef(items);
@@ -50,6 +52,7 @@ export function PromptPanel({ items, onReply, editor = NO_EDITOR }: PromptPanelP
   const more = shown.length - 1;
   // 退场中不再接受回应（数字键快捷键是全局监听的）
   const reply = leaving ? noop : onReply;
+  const handoff = leaving || !onHandoff ? undefined : onHandoff;
   const cardCls = swap ? ' is-swap' : '';
   return (
     <section
@@ -62,7 +65,7 @@ export function PromptPanel({ items, onReply, editor = NO_EDITOR }: PromptPanelP
       {cur.kind === 'question' ? (
         <QuestionCard key={cur.id} id={cur.id} questions={cur.questions} onReply={reply} cls={cardCls} />
       ) : (
-        <PlanCard key={cur.id} id={cur.id} plan={cur.plan} planFilePath={cur.planFilePath} onReply={reply} cls={cardCls} editor={editor} />
+        <PlanCard key={cur.id} id={cur.id} plan={cur.plan} planFilePath={cur.planFilePath} onReply={reply} onHandoff={handoff} cls={cardCls} editor={editor} />
       )}
       {more > 0 && <div className="cz-prompt__more">还有 {more} 个待处理</div>}
     </section>
@@ -217,8 +220,28 @@ function QuestionCard({ id, questions, onReply, cls }: { id: string; questions: 
 
 // ───────────── 计划 ─────────────
 
-function PlanCard({ id, plan, planFilePath, onReply, cls, editor }: { id: string; plan: string; planFilePath?: string; onReply: PromptPanelProps['onReply']; cls: string; editor: PromptEditorDeps }) {
+function PlanCard({ id, plan, planFilePath, onReply, onHandoff, cls, editor }: { id: string; plan: string; planFilePath?: string; onReply: PromptPanelProps['onReply']; onHandoff?: PromptPanelProps['onHandoff']; cls: string; editor: PromptEditorDeps }) {
   const [revising, setRevising] = useState(false);
+  const [handing, setHanding] = useState(false);
+  const [error, setError] = useState('');
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true; // StrictMode 下会先卸载再挂载一次
+    return () => { alive.current = false; };
+  }, []);
+  const handoff = () => {
+    if (!onHandoff || handing) return;
+    setHanding(true);
+    setError('');
+    onHandoff(id).then(
+      () => { if (alive.current) setHanding(false); },
+      (e: unknown) => {
+        if (!alive.current) return;
+        setHanding(false);
+        setError(`新会话执行失败：${e instanceof Error ? e.message : String(e)}`);
+      },
+    );
+  };
   const [empty, setEmpty] = useState(true);
   const ref = useRef<ComposerHandle>(null);
   // 意见里的 `@"路径"`（文件 / 粘贴的图片）原样发出，模型自己去读
@@ -237,6 +260,7 @@ function PlanCard({ id, plan, planFilePath, onReply, cls, editor }: { id: string
         <Markdown text={plan} className="cz-flow__md--small" />
       </div>
       {planFilePath && <div className="cz-prompt__path" title={planFilePath}>{planFilePath}</div>}
+      {error && <div className="cz-prompt__error" role="alert">{error}</div>}
       {revising && (
         <div className="cz-prompt__feedback">
           <Composer
@@ -265,8 +289,21 @@ function PlanCard({ id, plan, planFilePath, onReply, cls, editor }: { id: string
           </>
         ) : (
           <>
-            <button type="button" className="cz-prompt__btn" onClick={() => setRevising(true)}>继续完善</button>
-            <button type="button" className="cz-prompt__btn cz-prompt__btn--primary" title="批准后切换到自动模式执行" onClick={() => onReply(id, { kind: 'approve' })}>
+            <button type="button" className="cz-prompt__btn" disabled={handing} onClick={() => setRevising(true)}>继续完善</button>
+            {onHandoff && (
+              <button
+                type="button"
+                className={`cz-prompt__btn${handing ? ' is-busy' : ''}`}
+                title="在新会话里按计划执行，当前会话保留"
+                disabled={handing}
+                aria-busy={handing}
+                onClick={handoff}
+              >
+                {handing && <span className="cz-prompt__spin" aria-hidden="true" />}
+                新会话执行
+              </button>
+            )}
+            <button type="button" className="cz-prompt__btn cz-prompt__btn--primary" title="批准后切换到自动模式执行" disabled={handing} onClick={() => onReply(id, { kind: 'approve' })}>
               批准并执行
             </button>
           </>

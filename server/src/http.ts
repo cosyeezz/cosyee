@@ -1002,6 +1002,15 @@ export function createHandler(deps: HttpDeps) {
       return sendJson(res, 200, await deps.manager.fork(id, needCwd(body.cwd), body.targetId));
     }
 
+    // 计划审批卡片「新会话执行」：中断原会话，新建 auto 会话按计划执行，返回新会话 id
+    if (method === 'POST' && (m = /^\/api\/sessions\/([^/]+)\/plan-handoff$/.exec(p))) {
+      const body = await readJson(req);
+      const id = decodeURIComponent(m[1]!);
+      if (!isSafe(id)) throw new HttpError(400, '会话 id 不合法');
+      if (typeof body.promptId !== 'string' || !body.promptId) throw new HttpError(400, 'promptId 不合法');
+      return sendJson(res, 200, await deps.manager.planHandoff(id, body.promptId));
+    }
+
     if (method === 'POST' && (m = /^\/api\/sessions\/([^/]+)\/viewed$/.exec(p))) {
       const body = await readJson(req);
       const id = decodeURIComponent(m[1]!);

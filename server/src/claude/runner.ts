@@ -22,6 +22,8 @@ import {
   type StopKind,
   type SubagentConfig,
   type SubagentMode,
+  appendHandoff,
+  HANDOFF_BLOCK,
 } from '@cosyee/shared';
 import { DEFAULT_ID } from '../accounts/index.js';
 import { LineSplitter, parseLine } from '../transcript.js';
@@ -131,7 +133,7 @@ export interface AgentDefaults {
 
 /** 注册给 CLI 的 PreToolUse hook 的回调 id */
 const AGENT_HOOK_ID = 'agent-defaults';
-/** SessionStart(compact) hook 的回调 id：压缩后补回委派状态 */
+/** SessionStart(compact) hook 的回调 id：压缩后补回委派状态、计划模式下的交接要求 */
 const COMPACT_HOOK_ID = 'delegate-compact';
 
 const EVENT_BUFFER_MAX = 100_000;
@@ -269,6 +271,8 @@ export class Runner {
   /** 等用户回应的 can_use_tool 请求（AskUserQuestion / ExitPlanMode），及各自的原始工具输入（构造 updatedInput 用） */
   private prompts: PendingPrompt[] = [];
   private promptInputs = new Map<string, Json>();
+  /** 本次进入计划模式后是否已经在用户消息末尾附过交接要求（离开计划模式时清掉，下次进入再附） */
+  private handoffNoted = false;
 
   // 回合状态
   private turnSeq = 0;
@@ -356,6 +360,11 @@ export class Runner {
   }
 
   /** 进程是否在（可以收发 control_request） */
+  /** 当前已生效的会话配置（拷贝） */
+  get config(): SessionConfig {
+    return { ...this.applied };
+  }
+
   get alive(): boolean {
     return this.proc !== null && !this.closed && !this.intentional;
   }
@@ -584,7 +593,8 @@ export class Runner {
     if (delegate) init.sdkMcpServers = [MCP_SERVER];
     const hooks: Json = {};
     if (this.agentDefaults) hooks.PreToolUse = [{ matcher: 'Agent|Task', hookCallbackIds: [AGENT_HOOK_ID] }];
-    if (delegate) hooks.SessionStart = [{ matcher: 'compact', hookCallbackIds: [COMPACT_HOOK_ID] }];
+    // 压缩后补委派状态 / 计划交接要求；hook 只能在这里注册，运行中切到计划模式也要用到，所以无条件注册
+    hooks.SessionStart = [{ matcher: 'compact', hookCallbackIds: [COMPACT_HOOK_ID] }];
     if (Object.keys(hooks).length) init.hooks = hooks;
     // 没有要注册的也发一次：响应里的 commands / agents 带描述原文（上下文面板展开显示系统提示词里的那段）
     this.initResp = this.control.request('initialize', init).catch((e) => {
@@ -634,6 +644,7 @@ export class Runner {
     const eff = this.mcp ? this.effectiveSubagent() : 'native';
     if (eff !== 'native') this.prewarmRoutes();
     const uuid = id || randomUUID();
+    const wire = this.wireText(text, config);
 
     if (this._status === 'idle' && !fresh) {
       // 新一轮
@@ -645,13 +656,25 @@ export class Runner {
       // 运行中：排队，等 lifecycle started / 回显
       const m: QueueMode = mode === 'later' ? 'later' : 'next';
       this.setQueue([...this.queue, { id: uuid, text, mode: m, at: Date.now() }]);
-      this.queueWrite(this.outgoing(text), config, uuid, m);
+      this.queueWrite(wire, config, uuid, m);
       return;
     }
 
     const ev: CosyeeUserEvent = { type: 'cosyee_user', text, at: Date.now(), id: uuid, mode: 'start' };
     this.pushEvent(ev);
-    this.queueWrite(this.outgoing(text), config, uuid);
+    this.queueWrite(wire, config, uuid);
+  }
+
+  /** 用户消息真正写给 CLI 的文字：skill 展开，计划模式下（每次进入后的第一条）再附交接要求 */
+  private wireText(text: string, config: SessionConfig): string {
+    const out = this.outgoing(text);
+    if ((config.permissionMode ?? 'auto') !== 'plan') {
+      this.handoffNoted = false;
+      return out;
+    }
+    if (this.handoffNoted) return out;
+    this.handoffNoted = true;
+    return appendHandoff(out);
   }
 
   /** 真正写给 CLI 的文字；改写失败就发原文 */
@@ -946,12 +969,18 @@ export class Runner {
     } catch { /* 进程已退出 */ }
   }
 
-  /** 压缩后（SessionStart compact）：把在跑的委派与未读结果作为 additionalContext 补给模型，没有就不介入 */
+  /**
+   * 压缩后（SessionStart compact）：把在跑的委派与未读结果作为 additionalContext 补给模型；
+   * 计划模式下再补上交接要求（压缩可能把之前附在用户消息里的那段压掉）。都没有就不介入
+   */
   private onCompactHook(requestId: string): void {
     let response: Json = {};
     try {
+      const parts: string[] = [];
       const note = this.mcp ? (this.delegateJobs ?? this.localJobs)?.compactNote() : null;
-      if (note) response = { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: note } };
+      if (note) parts.push(note);
+      if ((this.applied.permissionMode ?? 'auto') === 'plan') parts.push(HANDOFF_BLOCK);
+      if (parts.length) response = { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: parts.join('\n\n') } };
     } catch { /* 出错就不介入 */ }
     try {
       this.writeLine({ type: 'control_response', response: { subtype: 'success', request_id: requestId, response } });
@@ -1038,6 +1067,7 @@ export class Runner {
     if (switchToAuto) {
       // 批准后 CLI 自己落到 default 模式，再切到 bypassPermissions（= auto）
       this.applied.permissionMode = 'auto';
+      this.handoffNoted = false;
       this.chain = this.chain
         .then(() => (this.alive ? this.control.request('set_permission_mode', { mode: 'bypassPermissions' }).then(() => undefined) : undefined))
         .catch((e) => console.warn(`[runner ${this.sessionId.slice(0, 8)}] 切换权限模式失败:`, e instanceof Error ? e.message : e));
@@ -1192,7 +1222,7 @@ export class Runner {
           this.onCompactHook(id);
         } else if (typeof id === 'string') {
           try {
-            this.writeLine({ type: 'control_response', response: { subtype: 'error', request_id: id, error: 'not supported by cosyee host' } });
+            this.writeLine({ type: 'control_response', response: { subtype: 'error', request_id: id, error: 'not supported by host' } });
           } catch { /* ignore */ }
         }
         return;

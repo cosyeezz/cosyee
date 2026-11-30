@@ -45,8 +45,8 @@ export interface WrapperPaths {
 /** 包装脚本。启动参数必须和 BrowserSession.launchArgs 一致，否则 agent-browser 会重启浏览器、面板断开 */
 export function wrapperScript(p: WrapperPaths): string {
   return `#!/bin/sh
-# 由 Cosyee 生成，每次启动会话时覆盖，不要手改。
-# 用 Cosyee 内置浏览器（和 Cosyee 浏览器面板里显示的是同一个 Chrome）执行 agent-browser 命令。
+# 自动生成，每次启动会话时覆盖，不要手改。
+# 用内置浏览器（和浏览器面板里显示的是同一个 Chrome）执行 agent-browser 命令。
 #   cosyee-browser [--profile <身份 id>] <agent-browser 命令…>   不写 --profile = 默认身份
 #   cosyee-browser profiles                                     列出身份（id 和名称）
 #   cosyee-browser skills get core [--ref commands | --full]    官方 agent-browser 文档
@@ -56,7 +56,7 @@ SKILLS=${shq(p.skillsDir)}
 ARGS=${shq(CHROME_ARGS)}
 
 if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
-  echo "Cosyee 内置浏览器还没有安装：请用户在 Cosyee 的浏览器面板（Mac ⇧⌘P / Windows Ctrl+Shift+P）里点「安装」。" >&2
+  echo "内置浏览器还没有安装：请用户在浏览器面板（Mac ⇧⌘P / Windows Ctrl+Shift+P）里点「安装」。" >&2
   exit 3
 fi
 [ -f "$SKILLS/core/SKILL.md" ] && export AGENT_BROWSER_SKILLS_DIR="$SKILLS"
@@ -76,9 +76,9 @@ case "$1" in
     exit 0 ;;
   skills) exec "$BIN" "$@" ;;
   close|quit|exit)
-    echo "不要关闭内置浏览器：用户正在 Cosyee 面板里看着它。用完留着即可（空闲 1 小时自动退出）。" >&2; exit 2 ;;
+    echo "不要关闭内置浏览器：用户正在浏览器面板里看着它。用完留着即可（空闲 1 小时自动退出）。" >&2; exit 2 ;;
   install|upgrade)
-    echo "内置浏览器由 Cosyee 管理安装和更新，请让用户在 Cosyee 里操作。" >&2; exit 2 ;;
+    echo "内置浏览器的安装和更新由本应用管理，请让用户在应用里操作。" >&2; exit 2 ;;
 esac
 
 # 启动参数由本脚本固定：命令里再带这些会让浏览器重启、面板断开，或者开到别的浏览器上
@@ -127,12 +127,12 @@ export function skillMarkdown(wrapper: string, platform: NodeJS.Platform): strin
   const key = platform === 'darwin' ? '⇧⌘P' : 'Ctrl+Shift+P';
   return `---
 name: ${SKILL_NAME}
-description: Cosyee 内置浏览器（用户在 Cosyee 里能实时看到、登录状态长期保存的 Chrome）的唯一入口。凡是要用浏览器都用它：调试网页 / 前端 / 本地开发服务、在应用内打开网站、复现和验证页面问题、看控制台和网络请求、截图、填表点击、读取需要登录的网站、让程序或脚本驱动浏览器。用户消息里出现「⟦内置浏览器元素｜…⟧」时，那是用户在内置浏览器里抓取的页面元素，先读本 skill 再处理。
+description: 内置浏览器（用户在应用窗口里能实时看到、登录状态长期保存的 Chrome）的唯一入口。凡是要用浏览器都用它：调试网页 / 前端 / 本地开发服务、在应用内打开网站、复现和验证页面问题、看控制台和网络请求、截图、填表点击、读取需要登录的网站、让程序或脚本驱动浏览器。用户消息里出现「⟦内置浏览器元素｜…⟧」时，那是用户在内置浏览器里抓取的页面元素，先读本 skill 再处理。
 ---
 
-# Cosyee 内置浏览器
+# 内置浏览器
 
-Cosyee 自带一个专用 Chrome（由 agent-browser 驱动，无界面运行），画面实时显示在 Cosyee 窗口右侧的浏览器面板里（快捷键 ${key}）。你执行的每一步用户都能看到，用户也可以直接在面板里操作同一个页面。浏览器的登录状态（Cookie、localStorage 等）长期保存在本机，关掉 Cosyee 也不会丢。
+本应用自带一个专用 Chrome（由 agent-browser 驱动，无界面运行），画面实时显示在应用窗口右侧的浏览器面板里（快捷键 ${key}）。你执行的每一步用户都能看到，用户也可以直接在面板里操作同一个页面。浏览器的登录状态（Cookie、localStorage 等）长期保存在本机，关掉应用也不会丢。
 
 所有浏览器操作都通过这个包装脚本执行（绝对路径，原样使用）：
 
@@ -174,7 +174,7 @@ ${W} skills list                           # 其他官方 skill：electron、dog
 ${W} skills get electron                   # 读某一个
 \`\`\`
 
-官方文档里的命令写的是 \`agent-browser …\`，执行时一律换成 \`${W} …\`。官方文档里关于会话名（\`session id\`、\`--session\`）、安装（\`install\`、\`upgrade\`）、关闭浏览器（\`close\`）和 \`--restore\` 的建议不适用：这些由 Cosyee 管理，包装脚本会拒绝。
+官方文档里的命令写的是 \`agent-browser …\`，执行时一律换成 \`${W} …\`。官方文档里关于会话名（\`session id\`、\`--session\`）、安装（\`install\`、\`upgrade\`）、关闭浏览器（\`close\`）和 \`--restore\` 的建议不适用：这些由本应用管理，包装脚本会拒绝。
 
 ## 用户抓取的页面元素
 
@@ -197,7 +197,7 @@ ${W} skills get electron                   # 读某一个
 
 每个身份是一份独立的浏览器数据：同一个网站可以在不同身份里登录不同账号，多个身份可以同时运行。\`${W} profiles\` 列出身份（id 和名称），默认身份的 id 是 \`default\`。用户说「用小号」之类时，按名称找到 id 再用 \`--profile\`。
 
-- 需要登录的网站：先打开看看是否已经登录（登录状态是保存着的）。没登录时，让用户在 Cosyee 浏览器面板里自己登录（输入密码、扫码、短信验证码、二次验证都由用户完成），登录好告诉你后再继续。不要向用户索要密码，也不要把密码写进命令。
+- 需要登录的网站：先打开看看是否已经登录（登录状态是保存着的）。没登录时，让用户在浏览器面板里自己登录（输入密码、扫码、短信验证码、二次验证都由用户完成），登录好告诉你后再继续。不要向用户索要密码，也不要把密码写进命令。
 - Google 账号等会拦截内置浏览器的登录（提示「此浏览器或应用可能不安全」）：让用户点面板工具栏的「窗口登录」，在弹出的 Chrome 窗口里登录，登录好后点面板上的「登录完成」就回到内置浏览器，登录状态是同一份。窗口开着时包装脚本会报错退出（退出码 4），等用户说登录好了再继续。
 - 登录后可以照常读取和操作网站内容（订单、后台、控制台、数据报表等），只做用户要求的事；提交、付款、发消息、删除这类有外部影响的操作，先向用户确认。
 - 新建、改名、删除身份只能由用户在面板里操作；你不要删除或改动身份目录里的文件。
@@ -252,7 +252,7 @@ export function ensureBrowserPlugin(o: BrowserPluginOptions): string {
   );
   writeIfChanged(
     path.join(o.pluginDir, '.claude-plugin', 'plugin.json'),
-    JSON.stringify({ name: PLUGIN_NAME, description: 'Cosyee 内置浏览器', version: '1.0.0' }, null, 2) + '\n',
+    JSON.stringify({ name: PLUGIN_NAME, description: '内置浏览器', version: '1.0.0' }, null, 2) + '\n',
     0o644,
   );
   writeIfChanged(path.join(o.pluginDir, 'skills', SKILL_NAME, 'SKILL.md'), skillMarkdown(posixPath(wrapper, platform), platform), 0o644);

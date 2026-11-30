@@ -3,8 +3,12 @@
 // 且 CLI 判断「用户本轮是否输入过 /名字」时不看执行中的插话（queued_command 附件），会直接拒绝调用（2.1.326 / 2.1.332 实测）。
 // 附加内容只给模型看：界面、排队列表用原文，读会话记录时由 stripSkillBlock 去掉。
 
-const OPEN = '<cosyee-skill>';
-const CLOSE = '</cosyee-skill>';
+/** 标记对：第一对用于生成，其余是旧版本写进会话记录的，只用来剥离 */
+const TAGS = [
+  ['<skill-content>', '</skill-content>'],
+  ['<cosyee-skill>', '</cosyee-skill>'],
+] as const;
+const [OPEN, CLOSE] = TAGS[0];
 const NOTE =
   'The user invoked the skill(s) below by typing /name in the message above. The full instructions are included: follow them directly, and do not call the Skill tool for them.';
 /** 正文超过这个字数就不附全文，只让模型去读文件 */
@@ -39,7 +43,7 @@ export function appendSkills(text: string, resolve: (name: string) => MentionedS
         ? `(Too long to include: read ${dir}/SKILL.md before continuing.)`
         : s.body
             .replaceAll('${CLAUDE_SKILL_DIR}', () => dir)
-            .replaceAll(CLOSE, '<\\/cosyee-skill>') // 正文里不能出现结束标签，否则剥离不干净
+            .replaceAll(CLOSE, '<\\/skill-content>') // 正文里不能出现结束标签，否则剥离不干净
             .trim();
     parts.push(`Skill: ${s.name}\nBase directory for this skill: ${dir}\n\n${body}`);
   }
@@ -48,12 +52,14 @@ export function appendSkills(text: string, resolve: (name: string) => MentionedS
 
 /** 去掉 appendSkills 附加的部分，还原用户的原文（CLI 可能把几条消息合并成一条，所以去掉每一处） */
 export function stripSkillBlock(text: string): string {
-  const head = `\n\n${OPEN}\n${NOTE}`;
   let out = text;
-  for (let i = out.indexOf(head); i >= 0; i = out.indexOf(head, i)) {
-    const end = out.indexOf(CLOSE, i);
-    if (end < 0) break;
-    out = out.slice(0, i) + out.slice(end + CLOSE.length);
+  for (const [open, close] of TAGS) {
+    const head = `\n\n${open}\n${NOTE}`;
+    for (let i = out.indexOf(head); i >= 0; i = out.indexOf(head, i)) {
+      const end = out.indexOf(close, i);
+      if (end < 0) break;
+      out = out.slice(0, i) + out.slice(end + close.length);
+    }
   }
   return out;
 }

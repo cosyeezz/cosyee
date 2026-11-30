@@ -1,8 +1,13 @@
 // 会话记录 jsonl 的纯函数：行解析、标题 / 活动时间提取、历史过滤。
 // 规则来自 spike/FINDINGS2.md（B2）。这里不做 IO，方便单测。
 import { StringDecoder } from 'node:string_decoder';
-import type { SessionDetail } from '@cosyee/shared';
+import { stripHandoff, type SessionDetail } from '@cosyee/shared';
 import { stripSkillBlock } from './skillMention.js';
+
+/** 去掉宿主附在用户消息里、只给模型看的部分（skill 正文、计划交接要求），还原用户原文 */
+export function stripAdded(text: string): string {
+  return stripHandoff(stripSkillBlock(text));
+}
 
 /** 把字节流切成行：处理半行、\r\n、多字节字符被切断。 */
 export class LineSplitter {
@@ -77,7 +82,7 @@ export function newScan(): Scan {
 
 const SKIP_PREFIXES = [
   '<bash-', '<local-command-', '<task-notification', '<system-reminder', '<tick', '<teammate-message',
-  '<cross-session-message', '<cosyee-delegate-notification', '[Request interrupted',
+  '<cross-session-message', '<delegate-notification', '<cosyee-delegate-notification', '[Request interrupted',
 ];
 
 export const TITLE_MAX = 200;
@@ -91,7 +96,7 @@ function truncate(s: string, max = TITLE_MAX): string {
 
 /** 清洗用户原始文本：排除空文本与系统注入前缀，将 <command-*> 还原为 /name args。 */
 function cleanUserText(raw: string): { text: string; command: boolean } | null {
-  const text = stripSkillBlock(raw).trim();
+  const text = stripAdded(raw).trim();
   if (!text) return null;
   if (SKIP_PREFIXES.some((p) => text.startsWith(p))) return null;
   if (text.startsWith('<command-')) {
@@ -241,7 +246,7 @@ function stripTextBlocks(content: unknown[]): unknown[] {
   const out = content.map((c) => {
     const b = c as Json;
     if (b?.type !== 'text' || typeof b.text !== 'string') return c;
-    const text = stripSkillBlock(b.text);
+    const text = stripAdded(b.text);
     if (text === b.text) return c;
     changed = true;
     return { ...b, text };
@@ -271,7 +276,7 @@ function queuedPrompt(e: Json): Json | null {
     sessionId: e.sessionId,
     timestamp: e.timestamp,
     ...(e.isSidechain ? { isSidechain: true } : {}),
-    attachment: { type: 'queued_command', commandMode: 'prompt', prompt: stripSkillBlock(text), ...(typeof a.source_uuid === 'string' ? { source_uuid: a.source_uuid } : {}) },
+    attachment: { type: 'queued_command', commandMode: 'prompt', prompt: stripAdded(text), ...(typeof a.source_uuid === 'string' ? { source_uuid: a.source_uuid } : {}) },
   };
 }
 
@@ -295,7 +300,7 @@ export function filterEntry(e: Json, toolName: (id: string) => string | undefine
   }
   if (out.type === 'user' && out.message?.content) {
     const raw = out.message.content;
-    const content = typeof raw === 'string' ? stripSkillBlock(raw) : Array.isArray(raw) ? stripTextBlocks(dropImages(raw, toolName)) : raw;
+    const content = typeof raw === 'string' ? stripAdded(raw) : Array.isArray(raw) ? stripTextBlocks(dropImages(raw, toolName)) : raw;
     if (content !== out.message.content) out.message = { ...out.message, content };
   }
   return out;

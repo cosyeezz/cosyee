@@ -122,6 +122,9 @@ export const api = {
   /** 分支：把 targetId 这条用户消息之前（省略 targetId 则整份）的记录复制成一个新会话（源会话不变），返回新会话 id */
   forkSession: (id: string, cwd: string, targetId?: string) =>
     req<{ sessionId: string }>('POST', `/api/sessions/${id}/fork`, targetId !== undefined ? { cwd, targetId } : { cwd }),
+  /** 计划审批卡「新会话执行」：中断原会话，在同一工作区新开 auto 会话按计划执行 */
+  planHandoff: (id: string, promptId: string) =>
+    req<{ sessionId: string; cwd: string }>('POST', `/api/sessions/${id}/plan-handoff`, { promptId }),
   viewed: (id: string, cwd: string) => req<{ ok: true }>('POST', `/api/sessions/${id}/viewed`, { cwd }),
   git: (cwd: string) => req<{ branch: string | null }>('GET', `/api/git?${q({ cwd })}`),
   /** 额度：传会话 id 时取该会话所用账号的额度（并行模式下各会话账号可能不同） */

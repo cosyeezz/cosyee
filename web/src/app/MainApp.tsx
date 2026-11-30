@@ -695,6 +695,20 @@ export function MainApp() {
     if (reply.kind === 'approve') onConfigChange({ ...config, permissionMode: 'auto' });
   }, [sel, config, onConfigChange]);
 
+  /** 计划审批卡「新会话执行」：服务端中断原会话并以计划为首条消息新开会话，这里切过去订阅它的实时流 */
+  const onPlanHandoff = useCallback(async (promptId: string) => {
+    if (!sel) return;
+    const { sessionId, cwd: dir } = await api.planHandoff(sel.id, promptId);
+    const c: SessionConfig = { ...config, permissionMode: 'auto' };
+    configs.current.set(sessionId, c);
+    // 首条消息已由服务端发出：按「草稿发出首条消息后」的状态切过去（记录可能还没落盘，不拉历史，靠订阅的 replay）
+    sentIds.current.add(sessionId);
+    autoPick.current = false;
+    setSel({ id: sessionId, cwd: dir, fresh: true });
+    setOpenSub(null);
+    setConfig(c);
+  }, [sel, config]);
+
   const onRename = useCallback((title: string) => {
     if (!sel) return;
     if (!current) { flash('会话还没有记录，发送第一条消息后才能改名'); return; }
@@ -1385,6 +1399,7 @@ export function MainApp() {
         <PromptPanel
           items={view?.prompts ?? NO_PROMPTS}
           onReply={onPromptReply}
+          onHandoff={onPlanHandoff}
           editor={{ pick: pickFiles, paste: api.paste, upload: api.upload, remote, supportsMixed: boot.supportsMixedPick, previewInfo: api.previewInfo, previewRawUrl: api.previewRawUrl }}
         />
         <CallBar

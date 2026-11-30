@@ -23,7 +23,7 @@ import { parseDelegateStop, settleFromNotification } from './delegate';
 import { cachePointOf, compactMarkOf, pushCachePoint, pushCompactMark } from './cacheHit';
 
 /** 不是用户说的话的 user 文本（标签开头） */
-const NOISE_RE = /^\s*<(?:bash-[\w-]+|local-command-[\w-]+|task-notification|system-reminder|tick|teammate-message|cross-session-message|cosyee-delegate-notification|command-[\w-]+)[\s>]/;
+const NOISE_RE = /^\s*<(?:bash-[\w-]+|local-command-[\w-]+|task-notification|system-reminder|tick|teammate-message|cross-session-message|(?:cosyee-)?delegate-notification|command-[\w-]+)[\s>]/;
 const INTERRUPT_PREFIX = '[Request interrupted by user';
 const CMD_NAME_RE = /<command-name>\s*([^<]*?)\s*<\/command-name>/;
 const CMD_ARGS_RE = /<command-args>([\s\S]*?)<\/command-args>/;
@@ -207,7 +207,7 @@ function processEntries(entries: unknown[], sub: boolean, running: boolean): Ctx
         // 后台委派的完成通知：不是用户说的话，不开轮；只用它给对应的委派子代理落定结果
         if (!sub) {
           const nt = userText(isObj(raw.message) ? raw.message.content : undefined);
-          const note = nt !== null && nt.includes('cosyee-delegate-notification') ? parseDelegateNotification(nt) : null;
+          const note = nt !== null && nt.includes('delegate-notification') ? parseDelegateNotification(nt) : null;
           if (note) {
             settleFromNotification(ctx.cur ? [...ctx.turns, ctx.cur.turn] : ctx.turns, note, at);
             break;

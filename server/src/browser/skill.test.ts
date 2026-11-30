@@ -117,7 +117,7 @@ describe('cosyee:browser 插件', () => {
       [['--profile', '../x', 'get', 'url'], '没有这个身份'],
       [['close'], '不要关闭'],
       [['quit'], '不要关闭'],
-      [['install'], '由 Cosyee 管理'],
+      [['install'], '由本应用管理'],
       [['open', 'x', '--session', 's'], '不要带 --session：'],
       [['open', 'x', '--cdp=9222'], '不要带 --cdp=9222：'],
       [['open', 'x', '--headed'], '不要带 --headed：'],

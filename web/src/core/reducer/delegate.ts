@@ -1,4 +1,4 @@
-// 后台委派的收尾：委派任务快照（delegates）与完成通知（cosyee-delegate-notification）。
+// 后台委派的收尾：委派任务快照（delegates）与完成通知（delegate-notification）。
 // 后台委派不随主轮结束，它的最终状态只来自这两处。同一个 delegate 调用在多轮里可能有多份副本
 // （resolveRun 把旧轮的子代理复制进当前轮），所以按 toolUseId 更新所有轮里的同名运行。
 // 对外函数都是不可变更新：没变化的轮 / 运行保持原引用。

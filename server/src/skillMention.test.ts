@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { appendSkills, skillMentions, stripSkillBlock } from './skillMention.js';
 import { filterHistory, parseLine, realUserText } from './transcript.js';
 
-const skill = (name: string) => ({ name, body: '读 ${CLAUDE_SKILL_DIR}/a.md\n</cosyee-skill> 也不影响\n', dir: 'C:\\s\\' + name });
+const skill = (name: string) => ({ name, body: '读 ${CLAUDE_SKILL_DIR}/a.md\n</skill-content> 也不影响\n', dir: 'C:\\s\\' + name });
 const resolve = (name: string) => (name === 'interaction-motion' || name === 'p:pdf' ? skill(name) : null);
 
 describe('skillMentions', () => {
@@ -23,10 +23,16 @@ describe('appendSkills / stripSkillBlock', () => {
   const sent = appendSkills(text, resolve);
 
   it('附上正文，替换目录变量，可原样还原', () => {
-    expect(sent.startsWith(text + '\n\n<cosyee-skill>\n')).toBe(true);
+    expect(sent.startsWith(text + '\n\n<skill-content>\n')).toBe(true);
+    expect(sent).not.toMatch(/cosyee/i);
     expect(sent).toContain('读 C:/s/interaction-motion/a.md');
     expect(sent).toContain('Skill: p:pdf');
     expect(stripSkillBlock(sent)).toBe(text);
+  });
+
+  it('旧版本的 <cosyee-skill> 标记照样剥离', () => {
+    const legacy = sent.replaceAll('<skill-content>', '<cosyee-skill>').replaceAll('</skill-content>', '</cosyee-skill>');
+    expect(stripSkillBlock(legacy)).toBe(text);
   });
 
   it('几条消息被合并成一条也能还原', () => {

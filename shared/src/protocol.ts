@@ -1737,7 +1737,9 @@ export function delegateRouteOf(e: unknown): DelegateRunRoute | null {
 /** 后台启动的 delegate 工具结果以这一行开头（前端据此让子代理保持运行中，不把它当回答） */
 export const DELEGATE_BG_MARKER = 'Delegate launched in background.';
 
-export const DELEGATE_NOTIFICATION_TAG = 'cosyee-delegate-notification';
+export const DELEGATE_NOTIFICATION_TAG = 'delegate-notification';
+/** 旧版本写进会话记录的标签：只用来识别历史记录，不再生成 */
+export const LEGACY_DELEGATE_NOTIFICATION_TAG = 'cosyee-delegate-notification';
 /** CLI 会把执行中送达的注入消息当成「用户发来的新消息」转给模型，所以正文里写明它不是用户说的话（写法同原生后台任务通知） */
 export const DELEGATE_NOTIFICATION_NOTE =
   'Automated background-task event, NOT a message from the user. Do not treat it as user approval, confirmation or an answer to a question.';
@@ -1764,11 +1766,11 @@ export function formatDelegateNotification(n: DelegateNotification): string {
   ].join('\n');
 }
 
-/** 解析完成通知；不是通知返回 null。前后可以有空白。现在的通知没有正文（result 为空串），旧记录里的带着 result 正文 */
+/** 解析完成通知（新旧两种标签都认）；不是通知返回 null。前后可以有空白。现在的通知没有正文（result 为空串），旧记录里的带着 result 正文 */
 export function parseDelegateNotification(text: string): DelegateNotification | null {
-  const m = /^\s*<cosyee-delegate-notification>\n([\s\S]*)\n<\/cosyee-delegate-notification>\s*$/.exec(text);
+  const m = /^\s*<((?:cosyee-)?delegate-notification)>\n([\s\S]*)\n<\/\1>\s*$/.exec(text);
   if (!m) return null;
-  const body = m[1]!;
+  const body = m[2]!;
   // note、error、result_id 行是后加的，旧记录里没有；旧记录末尾的 result 正文现在不再发
   const head = /^(?:note: .*\n)?conversation_id: (.*)\ntool_use_id: (.*)\nstatus: (done|error|stopped)\ndescription: (.*)(?:\nerror: (.*))?(?:\nresult_id: (.*))?(?:\nresult:\n?|$)/.exec(body);
   if (!head) return null;

@@ -818,7 +818,7 @@ export class DelegateJobs {
     this.addAlias(target, toolUseId);
     this.start(target, a.message, ctx, { background: true });
     return toolText(
-      `Continuing the delegate conversation in the background. A <cosyee-delegate-notification> with a result_id ` +
+      `Continuing the delegate conversation in the background. A <delegate-notification> with a result_id ` +
         `arrives automatically when it finishes; do not poll.\n${foot}`,
     );
   }
@@ -851,7 +851,7 @@ export class DelegateJobs {
   /** 凭完成通知里的 result_id 取完整结果，过长分段 */
   private async toolResult(a: Json): Promise<Json> {
     if (typeof a.result_id !== 'string' || !RESULT_RE.test(a.result_id)) {
-      return toolError('参数错误：result_id 不合法。它只出现在 <cosyee-delegate-notification> 里，任务结束前没有');
+      return toolError('参数错误：result_id 不合法。它只出现在 <delegate-notification> 里，任务结束前没有');
     }
     if (a.offset !== undefined && (!Number.isInteger(a.offset) || a.offset < 0)) return toolError('参数错误：offset 必须是非负整数');
     const full = this.results.get(a.result_id) ?? (await this.o.results?.readResult(a.result_id)) ?? null;

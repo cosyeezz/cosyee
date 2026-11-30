@@ -945,6 +945,11 @@ describe('DelegateJobs', () => {
     expect(wire).not.toContain('第一行');
     expect(wire).toContain('delegate_result');
     expect(parseDelegateNotification(wire)).toEqual({ ...s.finished[0], result: '' });
+    // 标签不带品牌名；旧版本写进记录的标签照样解析
+    expect(wire.startsWith('<delegate-notification>\n')).toBe(true);
+    const legacy = wire.replace('<delegate-notification>', '<cosyee-delegate-notification>').replace('</delegate-notification>', '</cosyee-delegate-notification>');
+    expect(parseDelegateNotification(legacy)).toEqual({ ...s.finished[0], result: '' });
+    expect(parseDelegateNotification(wire.replace('</delegate-notification>', '</cosyee-delegate-notification>'))).toBeNull();
   });
 
   it('会话账号绑定：新会话随 onSession 落盘 accountId，续接时传回原 accountId（旧记录缺失视为 default）', async () => {

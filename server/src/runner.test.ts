@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { appendHandoff, HANDOFF_BLOCK } from '@cosyee/shared';
 import { BUILTIN_AGENTS } from './delegate/agents.js';
 import type { DelegateBackend } from './delegate/backend.js';
 import { CosyeeMcp, DELEGATE_TOOL_NAMES, NATIVE_SUBAGENT_TOOLS } from './delegate/mcp.js';
@@ -494,11 +495,13 @@ describe('Runner 待回应请求（can_use_tool）', () => {
   it('ExitPlanMode 批准：写 allow，再发 set_permission_mode bypassPermissions', async () => {
     const { r, anyR, writes } = make();
     anyR.applied.permissionMode = 'plan';
+    anyR.handoffNoted = true;
     r.handleMessage(plan());
     expect(r.promptItems()[0]).toMatchObject({ kind: 'plan', id: 'p1', plan: '# P', planFilePath: '/x/p.md' });
     expect(r.reply('p1', { kind: 'approve' })).toBe(true);
     expect(resp(writes[0]!)).toMatchObject({ behavior: 'allow', updatedInput: { plan: '# P' } });
     expect(anyR.applied.permissionMode).toBe('auto');
+    expect(anyR.handoffNoted).toBe(false); // 之后再进计划模式会重新附交接要求
     await flush();
     expect(writes[1]).toMatchObject({ type: 'control_request', request: { subtype: 'set_permission_mode', mode: 'bypassPermissions' } });
     expect(r.promptItems()).toEqual([]);
@@ -650,6 +653,29 @@ describe('排队消息（steering / follow-up / 撤回 / 立即发送 / 回退�
     };
     expect(await run((t) => `${t}+`)).toEqual(['开轮+', '插话+', '通知']);
     expect(await run(() => { throw new Error('x'); })).toEqual(['开轮', '插话', '通知']);
+  });
+
+  it('计划模式：只在进入后的第一条消息末尾附交接要求，界面 / 排队 / 注入用原文；离开后再进入重新附', async () => {
+    const plan = { ...cfg, permissionMode: 'plan' } as const;
+    const { r, anyR, log, writes } = make();
+    const sent = () => writes.filter((w) => w.type === 'user').map((w) => w.message.content[0].text);
+    // 已处于对应模式（不触发 set_permission_mode，假进程不回控制请求）
+    anyR.applied.permissionMode = 'plan';
+    r.send('规划', plan, U1);
+    r.send('补充', plan, U2);
+    r.inject('通知', plan);
+    await flush();
+    expect(sent()).toEqual([appendHandoff('规划'), '补充', '通知']);
+    expect(users(log.events).map((e) => e.text)).toEqual(['规划']);
+    expect(log.queues.at(-1)!.map((q) => q.text)).toEqual(['补充']);
+    // auto 不附，并且清掉标记：再进计划模式重新附
+    anyR.applied.permissionMode = 'auto';
+    r.send('执行', cfg, U3);
+    await flush();
+    anyR.applied.permissionMode = 'plan';
+    r.send('再规划', plan, '44444444-4444-4444-8444-444444444444');
+    await flush();
+    expect(sent().slice(3)).toEqual(['执行', appendHandoff('再规划')]);
   });
 
   it('运行中发送：写入带 priority（缺省 next），进排队列表，不发 cosyee_user', async () => {
@@ -888,6 +914,25 @@ describe('子代理默认模型 / 强度（PreToolUse hook）', () => {
     b.r.handleMessage(compact);
     expect(b.writes[0]!.response.response).toEqual({});
   });
+  it('SessionStart(compact)：计划模式下补交接要求（没有委派也注册、也补），和委派状态用空行连接', () => {
+    const compact = { type: 'control_request', request_id: 'c1', request: { subtype: 'hook_callback', callback_id: 'delegate-compact', input: { hook_event_name: 'SessionStart', source: 'compact' } } };
+    const ctx = (w: Json) => w.response.response.hookSpecificOutput?.additionalContext;
+    const a = make();
+    a.anyR.applied.permissionMode = 'plan';
+    a.r.handleMessage(compact);
+    expect(ctx(a.writes[0]!)).toBe(HANDOFF_BLOCK);
+    const b = make();
+    b.anyR.mcp = {};
+    b.anyR.delegateJobs = { compactNote: () => 'NOTE' };
+    b.anyR.applied.permissionMode = 'plan';
+    b.r.handleMessage(compact);
+    expect(ctx(b.writes[0]!)).toBe(`NOTE
+
+${HANDOFF_BLOCK}`);
+    const c = make();
+    c.r.handleMessage(compact);
+    expect(c.writes[0]!.response.response).toEqual({});
+  });
   it('不认识的 hook 回错误', () => {
     const { r, writes } = make();
     r.handleMessage(hook({}, 'other'));
@@ -1002,7 +1047,7 @@ describe('delegate（cosyee MCP）', () => {
     const { r, writes } = make();
     r.handleMessage(mcpReq({ jsonrpc: '2.0', id: 1, method: 'tools/list' }));
     await flush();
-    expect(writes).toEqual([{ type: 'control_response', response: { subtype: 'error', request_id: 'm1', error: 'not supported by cosyee host' } }]);
+    expect(writes).toEqual([{ type: 'control_response', response: { subtype: 'error', request_id: 'm1', error: 'not supported by host' } }]);
   });
 });
 
@@ -1012,11 +1057,11 @@ describe('inject（委派任务完成通知）', () => {
 
   it('空闲且进程在：只写入 stdin，不进排队列表、不发 cosyee_user；CLI 开轮后才 running', async () => {
     const { r, log, writes } = make();
-    r.inject('<cosyee-delegate-notification>x</cosyee-delegate-notification>', cfg);
+    r.inject('<delegate-notification>x</delegate-notification>', cfg);
     await flush();
     const fs_ = frames(writes);
     expect(fs_).toHaveLength(1);
-    expect(text(fs_[0]!)).toContain('cosyee-delegate-notification');
+    expect(text(fs_[0]!)).toContain('delegate-notification');
     expect(fs_[0]!.priority).toBeUndefined();
     expect(r.queueItems()).toEqual([]);
     expect(log.queues).toEqual([]);

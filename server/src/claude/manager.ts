@@ -1,4 +1,5 @@
 // 会话进程管理 + WebSocket 订阅分发。一个会话一个 Runner；订阅者按会话分组。
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -15,6 +16,7 @@ import {
   hasModelMapping,
   BUILTIN_SKILLS,
   isBuiltinSkill,
+  planHandoffMessage,
 } from '@cosyee/shared';
 import type { AppliedSettings, ClientMsg, ContextUsage, LedgerAccountKind, LedgerBackend, QueueMode, ServerMsg, SessionConfig, SkillMode, StopInfo, StopKind } from '@cosyee/shared';
 import { readApiConfig } from '../accounts/api-config.js';
@@ -32,7 +34,8 @@ import { baseClaudeHome, claudeJsonPath, cosyeeHome, isSafeId, isSessionUuid, no
 import type { Pins } from '../pins.js';
 import type { Sessions } from '../sessions.js';
 import { type DiskSkill, listDiskAgentDescriptions, listDiskSkills, listSyncedSkills, readSkillContent, removeDiskSkill, skillDescription } from '../skillsDisk.js';
-import { type MentionedSkill, appendSkills, stripSkillBlock } from '../skillMention.js';
+import { type MentionedSkill, appendSkills } from '../skillMention.js';
+import { stripAdded } from '../transcript.js';
 import type { DotState } from '../state.js';
 import { MAX_AUTO_RETRIES, RATE_LIMIT_BUFFER_MS, RATE_LIMIT_FALLBACK_MS, type StopStore, transientRetryDelay } from '../stops.js';
 import { HttpError, TOOL_NAME_RE } from '../workspaces.js';
@@ -641,7 +644,7 @@ export class Manager {
       const res = await r.rewind(msg.targetId);
       if (res.rewound === true) {
         this.stops?.clear(id);
-        reply(true, { prefillText: typeof res.prefillText === 'string' ? stripSkillBlock(res.prefillText) : '' });
+        reply(true, { prefillText: typeof res.prefillText === 'string' ? stripAdded(res.prefillText) : '' });
         this.changed(r.cwd);
       } else {
         reply(false, { error: String(res.error ?? res.reason ?? '回退失败') });
@@ -1562,6 +1565,42 @@ export class Manager {
     this.forks?.set(res.sessionId, dir, id);
     this.changed(dir);
     return res;
+  }
+
+  // ───────────── 计划：新会话执行 ─────────────
+
+  /**
+   * 计划审批卡片的「新会话执行」：中断原会话（拒掉这个 ExitPlanMode），在同一工作区新建一个 auto 会话，
+   * 首条消息是计划全文 + 计划文件路径 + 原会话记录路径。原会话保持计划模式、配置不动；新会话沿用原账号。
+   */
+  async planHandoff(id: string, promptId: string): Promise<{ sessionId: string; cwd: string }> {
+    const r = this.runners.get(id);
+    const prompt = r?.promptItems().find((p) => p.id === promptId);
+    if (!r || !prompt || prompt.kind !== 'plan') throw new HttpError(409, '计划请求已失效');
+    let plan = prompt.plan.trim();
+    if (!plan && prompt.planFilePath) {
+      try {
+        plan = (await fs.promises.readFile(prompt.planFilePath, 'utf8')).trim();
+      } catch { /* 读不到按空处理 */ }
+    }
+    if (!plan) throw new HttpError(400, '计划内容为空');
+    const cwd = r.cwd;
+    let transcript: string | null = null;
+    try {
+      transcript = (await this.sessions.locate(id, this.cwdOf.get(id) ?? cwd))?.file ?? null;
+    } catch { /* 找不到就省略 */ }
+    // 等磁盘期间请求可能已被回应 / 取消
+    if (!r.promptItems().some((p) => p.id === promptId)) throw new HttpError(409, '计划请求已失效');
+
+    const { permissionMode: _pm, ...base } = this.configs?.get(id) ?? r.config;
+    const config: SessionConfig = base;
+    r.interrupt();
+
+    const newId = randomUUID();
+    if (this.accounts && r.accountId) this.accounts.bind(newId, r.accountId);
+    const text = planHandoffMessage({ plan, planFilePath: prompt.planFilePath, transcript });
+    this.sendInternal(newId, cwd, text, config, { isNew: true, msgId: randomUUID() });
+    return { sessionId: newId, cwd };
   }
 
   /** 永久删除会话时清理委派任务、待送达通知、停止记录与落盘目录；软删除不调用 */

@@ -104,6 +104,7 @@ describe('标题与活动时间', () => {
     expect(realUserText(mk([{ type: 'text', text: '你好' }]))).toEqual({ text: '你好', command: false });
     // 委派任务完成通知是 Cosyee 注入的系统消息，不能当标题 / 预览
     expect(realUserText(mk('<cosyee-delegate-notification>\nDelegate job x done\n</cosyee-delegate-notification>'))).toBeNull();
+    expect(realUserText(mk('<delegate-notification>\nDelegate job x done\n</delegate-notification>'))).toBeNull();
     const n = scanLines([
       JSON.stringify(mk('<cosyee-delegate-notification>x</cosyee-delegate-notification>', { timestamp: '2026-01-01T00:00:00Z' })),
       JSON.stringify(mk('真正的问题', { timestamp: '2026-01-01T00:00:01Z' })),

@@ -117,7 +117,20 @@
 .cz-prompt__feedback { width: 100%; }
 .cz-prompt__feedback .cz-composer__box { box-shadow: var(--mat-hi); }
 
-.cz-prompt__actions { display: flex; justify-content: flex-end; gap: var(--sp-2); }
+.cz-prompt__actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--sp-2); }
+/* 进行中：按钮里转一个小圈（不跟随减少动态效果） */
+.cz-prompt__btn.is-busy { display: inline-flex; align-items: center; gap: 6px; }
+.cz-prompt__spin {
+  width: 11px;
+  height: 11px;
+  border: 1.5px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: cz-prompt-spin 700ms linear infinite, cz-prompt-fade 160ms var(--ease-out);
+}
+@keyframes cz-prompt-spin { to { transform: rotate(360deg); } }
+@keyframes cz-prompt-fade { from { opacity: 0; } }
+.cz-prompt__error { font-size: var(--fs-xs); color: var(--danger); animation: cz-prompt-fade 160ms var(--ease-out); }
 .cz-prompt__btn {
   padding: 5px var(--sp-4);
   border: 1px solid var(--border-strong);

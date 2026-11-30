@@ -165,7 +165,7 @@ export function kirocliDelegateModels(raw: KiroCliModelsRaw): DelegateModel[] {
 export function kirocliAgent(prompt: string, model: string): Json {
   return {
     id: KIROCLI_AGENT_ID,
-    description: 'Cosyee delegated sub-agent',
+    description: 'Delegated sub-agent',
     prompt,
     tools: '*',
     model,
