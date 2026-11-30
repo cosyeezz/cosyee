@@ -4,7 +4,7 @@ import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocketServer } from 'ws';
-import { BrowserManager, DEFAULT_PROFILE, normalizeProfileName } from './manager.js';
+import { BrowserManager, DEFAULT_PROFILE, agentProfilePath, normalizeProfileName } from './manager.js';
 import type { BrowserInstall } from './install.js';
 
 describe('内置浏览器身份', () => {
@@ -167,5 +167,12 @@ describe('BrowserSession 扩展方法', () => {
       return { cdpUrl: 'ws://evil.example.com:9222/devtools/browser/x' };
     });
     await expect(session.cdpUrl()).rejects.toThrow('无法获取浏览器 CDP 地址');
+  });
+});
+
+describe('agentProfilePath', () => {
+  it('Windows 上转成正斜杠，和包装脚本传的 --profile 逐字一致', () => {
+    expect(agentProfilePath('C:\\Users\\a\\.cosyee\\browser\\profile', 'win32')).toBe('C:/Users/a/.cosyee/browser/profile');
+    expect(agentProfilePath('/home/a/.cosyee/browser/profile', 'linux')).toBe('/home/a/.cosyee/browser/profile');
   });
 });

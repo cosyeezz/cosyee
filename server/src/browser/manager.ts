@@ -44,6 +44,14 @@ export interface BrowserManagerOptions {
   namespace?: string;
 }
 
+/**
+ * 传给 agent-browser 的 --profile：Windows 上统一成正斜杠，和包装脚本里的写法逐字一致；
+ * 两边字符串不同时 agent-browser 会认为换了 profile 而重启浏览器
+ */
+export function agentProfilePath(dir: string, platform: NodeJS.Platform = process.platform): string {
+  return platform === 'win32' ? dir.replace(/\\/g, '/') : dir;
+}
+
 /** 地址栏输入 → 可打开的地址；不接受 http(s) / about:blank 以外的协议 */
 export function normalizeUrl(input: string): string {
   const s = input.trim();
@@ -246,7 +254,7 @@ export class BrowserSession {
 
   /** 启动参数：每条命令都要一致，否则 agent-browser 会重启浏览器 */
   private launchArgs(withUa: boolean): string[] {
-    const args = ['--namespace', this.opts.namespace, '--session', this.opts.session, '--profile', this.opts.profileDir, '--idle-timeout', '1h', '--args', CHROME_ARGS];
+    const args = ['--namespace', this.opts.namespace, '--session', this.opts.session, '--profile', agentProfilePath(this.opts.profileDir), '--idle-timeout', '1h', '--args', CHROME_ARGS];
     if (withUa && this.ua) args.push('--user-agent', this.ua);
     return args;
   }
