@@ -10,6 +10,8 @@ import { isFile, killTree, spawnSpec } from '../claude/bin.js';
 import { HttpError } from '../workspaces.js';
 
 const JOB_TIMEOUT_MS = 10 * 60_000;
+/** 要下载几百 MB 安装包的升级（kiro-cli / agy）：慢线路上 10 分钟下不完，且不能续传 */
+export const DOWNLOAD_JOB_TIMEOUT_MS = 45 * 60_000;
 const LOG_MAX_LINES = 2000;
 const LOG_LINE_MAX_CHARS = 2000;
 const OUTPUT_CAPTURE_MAX = 64 * 1024;
@@ -464,7 +466,89 @@ export interface CliJobContext {
   /** 「安装」或「升级」，拼错误信息用 */
   verb: '安装' | '升级';
   /** 执行安装 / 升级命令，输出写进日志；成功返回 null，退出码非 0 返回失败原因 */
-  exec(cmd: string, args: string[]): Promise<string | null>;
+  exec(cmd: string, args: string[], opts?: CliExecOpts): Promise<string | null>;
+}
+
+export interface CliExecOpts {
+  /** 返回正在下载的临时文件路径（还没出现返回 null）；执行期间定时读它的大小，把下载进度写进日志 */
+  watchDownload?: () => string | null;
+  /** 查安装包总大小（字节）；查不到返回 null。和命令并行执行，查到后进度里带总量、百分比和剩余时间 */
+  totalSize?: () => Promise<number | null>;
+}
+
+/** HEAD 请求取 Content-Length；任何失败返回 null（只用于显示进度，不影响升级） */
+export async function fetchContentLength(
+  fetchFn: typeof globalThis.fetch,
+  url: string,
+  timeoutMs = 8_000,
+): Promise<number | null> {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  timer.unref?.();
+  try {
+    const res = await fetchFn(url, { method: 'HEAD', headers: { 'User-Agent': 'cosyee-update-check/1.0' }, signal: ac.signal });
+    if (!res.ok) return null;
+    const n = Number(res.headers.get('content-length'));
+    return Number.isFinite(n) && n > 0 ? n : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function formatEta(seconds: number): string {
+  if (seconds < 90) return `${Math.max(1, Math.round(seconds))} 秒`;
+  return `${Math.ceil(seconds / 60)} 分钟`;
+}
+
+const PROGRESS_INTERVAL_MS = 5_000;
+
+function formatBytes(n: number): string {
+  if (n >= 1024 * 1024 * 1024) return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
+  if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
+  return `${Math.round(n / 1024)} KB`;
+}
+
+/** 定时读下载临时文件的大小并回调一行进度；返回停止函数。文件没出现或大小没变时不输出 */
+export function watchDownloadProgress(
+  watch: () => string | null,
+  write: (line: string) => void,
+  intervalMs = PROGRESS_INTERVAL_MS,
+  now: () => number = Date.now,
+  getTotal: () => number | null = () => null,
+): () => void {
+  let lastSize = -1;
+  let lastAt = now();
+  let lastPath = '';
+  const timer = setInterval(() => {
+    try {
+      const file = watch();
+      if (!file) return;
+      const size = fs.statSync(file).size;
+      const at = now();
+      if (file !== lastPath) {
+        lastPath = file;
+        lastSize = size;
+        lastAt = at;
+      } else if (size !== lastSize) {
+        const speed = ((size - lastSize) / Math.max(1, at - lastAt)) * 1000;
+        const total = getTotal();
+        const rate = `${formatBytes(Math.max(0, speed))}/s`;
+        if (total && total >= size) {
+          const pct = Math.min(100, Math.floor((size / total) * 100));
+          const eta = speed > 0 ? `，剩余约 ${formatEta((total - size) / speed)}` : '';
+          write(`下载中：${formatBytes(size)} / ${formatBytes(total)}（${pct}%），${rate}${eta}`);
+        } else {
+          write(`下载中：已下载 ${formatBytes(size)}，${rate}`);
+        }
+        lastSize = size;
+        lastAt = at;
+      }
+    } catch { /* 文件消失或读取失败：下一轮再试 */ }
+  }, intervalMs);
+  timer.unref?.();
+  return () => clearInterval(timer);
 }
 
 /** 任务体的结果：字符串是失败原因；函数表示成功，在任务状态清掉之后执行（回收进程、触发钩子） */
@@ -641,8 +725,23 @@ export abstract class CliManager<S> {
       const outcome = await body({
         kind,
         verb,
-        exec: async (cmd, args) => {
-          const res = await this.runCmd(cmd, args, { env, signal: ac.signal, onLine: (line) => this.logs.append(line) });
+        exec: async (cmd, args, execOpts) => {
+          let total: number | null = null;
+          if (execOpts?.watchDownload && execOpts.totalSize) {
+            void execOpts.totalSize().then(
+              (n) => { total = n; },
+              () => {},
+            );
+          }
+          const stopWatch = execOpts?.watchDownload
+            ? watchDownloadProgress(execOpts.watchDownload, (line) => this.logs.append(line), undefined, undefined, () => total)
+            : null;
+          let res: CliCommandResult;
+          try {
+            res = await this.runCmd(cmd, args, { env, signal: ac.signal, onLine: (line) => this.logs.append(line) });
+          } finally {
+            stopWatch?.();
+          }
           if (res.code === 0) return null;
           const detail = lastNonEmptyLine(res.stderr) ?? lastNonEmptyLine(res.stdout);
           return detail ? `${verb}失败（退出码 ${res.code}）: ${detail}` : `${verb}失败（退出码 ${res.code}）`;

@@ -2,7 +2,9 @@
 // 安装与升级都走官方渠道（已安装运行 agy update，未安装执行官方安装脚本），绝不修改 agy 自身文件。
 // 各家 CLI 共用的部分（版本缓存、检查与任务状态机、日志）在 cliCommon.ts。
 import fs from 'node:fs';
+import path from 'node:path';
 import type { AgyCliStatus } from '@cosyee/shared';
+import { fetchJsonLimited } from '../components/common.js';
 import { resolveAgy } from './agy.js';
 import {
   type CliCommandOpts,
@@ -10,6 +12,8 @@ import {
   type CliCommandRunner,
   type CliFileStat,
   CliManager,
+  DOWNLOAD_JOB_TIMEOUT_MS,
+  fetchContentLength,
   type CliPool,
   CliVersionProbe,
   compareSemver,
@@ -124,7 +128,7 @@ export class AgyCli extends CliManager<AgyCliStatus> {
   private checkAbort: AbortController | null = null;
 
   constructor(opts: AgyCliOptions = {}) {
-    super(opts);
+    super({ ...opts, jobTimeoutMs: opts.jobTimeoutMs ?? DOWNLOAD_JOB_TIMEOUT_MS });
     this.pool = opts.pool;
     this.resolveAgyFn = opts.resolveAgy ?? resolveAgy;
     this.fetchFn = opts.fetch ?? globalThis.fetch;
@@ -230,7 +234,12 @@ export class AgyCli extends CliManager<AgyCliStatus> {
       const { cmd, args } = agyPath
         ? { cmd: agyPath, args: ['update'] }
         : officialScriptCommand(this.platform, INSTALL_PS1_URL, INSTALL_SH_URL);
-      const failure = await job.exec(cmd, args);
+      // agy update 把安装包下载到可执行文件同目录的 .new.tar.gz
+      const tmpFile = agyPath ? path.join(path.dirname(agyPath), '.new.tar.gz') : null;
+      const failure = await job.exec(cmd, args, {
+        watchDownload: tmpFile ? () => (fs.existsSync(tmpFile) ? tmpFile : null) : undefined,
+        totalSize: () => this.downloadSize(),
+      });
       if (failure) return failure;
 
       // 成功后清理版本缓存并重新定位 / 读取版本
@@ -244,6 +253,19 @@ export class AgyCli extends CliManager<AgyCliStatus> {
       // 回收空闲常驻进程，执行中的任务不打断（结束后不再复用并自动退出）
       return () => this.pool?.retireAll();
     });
+  }
+
+  /** 官方清单里安装包的大小（HEAD 取 Content-Length）；取不到返回 null */
+  private async downloadSize(): Promise<number | null> {
+    const plat = manifestPlatform(this.platform, this.arch, this.isMuslFn());
+    if (!plat) return null;
+    try {
+      const data = await fetchJsonLimited(this.fetchFn, `${MANIFEST_BASE_URL}/${plat}.json`, { timeoutMs: 8_000, maxBytes: MANIFEST_MAX_BYTES });
+      const url = data && typeof data === 'object' ? (data as Record<string, unknown>).url : null;
+      return typeof url === 'string' && url.startsWith('https://') ? await fetchContentLength(this.fetchFn, url) : null;
+    } catch {
+      return null;
+    }
   }
 
   /** 回收常驻 agy acp 进程；有执行中任务且未 force 时抛 409 RunningError */

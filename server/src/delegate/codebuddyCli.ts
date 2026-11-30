@@ -18,7 +18,7 @@ import {
   poolUsage,
   stopPool,
 } from './cliCommon.js';
-import { CODEBUDDY_PKG, type CodeBuddyInfo, codebuddySpawnSpec, parseCodeBuddyVersion, resolveCodeBuddyInfo } from './codebuddy.js';
+import { CODEBUDDY_PKG, type CodeBuddyInfo, codebuddyNpmPrefix, codebuddySpawnSpec, parseCodeBuddyVersion, resolveCodeBuddyInfo } from './codebuddy.js';
 
 /** npm 官方 latest tag（稳定版） */
 export const CODEBUDDY_NPM_LATEST_URL = 'https://registry.npmjs.org/@tencent-ai/codebuddy-code/latest';
@@ -160,7 +160,9 @@ export class CodeBuddyCli extends CliManager<CodeBuddyCliStatus> {
       if (info && info.installKind !== 'npm') return '升级失败：CodeBuddy Code 不是通过 npm 安装的，请用原来的安装方式升级';
       const npmPath = this.findNpmFn(env, this.platform);
       if (!npmPath) return `${job.verb}失败：找不到 npm（CodeBuddy Code 通过 npm 安装，请先安装 Node.js）`;
-      const failure = await job.exec(npmPath, ['install', '-g', `${CODEBUDDY_PKG}@latest`]);
+      // 已安装的按它所在的前缀升级，避免装进 npm 默认前缀而旧版本原地不动
+      const prefix = info ? codebuddyNpmPrefix(info.execPath) : null;
+      const failure = await job.exec(npmPath, ['install', '-g', ...(prefix ? ['--prefix', prefix] : []), `${CODEBUDDY_PKG}@latest`]);
       if (failure) return failure;
 
       // 成功后清理版本缓存并重新定位 / 读取版本

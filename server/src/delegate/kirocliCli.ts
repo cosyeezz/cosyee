@@ -2,12 +2,17 @@
 // - 检查：kiro-cli update --check（"Update available: 3.6.0 → 3.7.1" / "You are on the current version (3.7.1)"），不用自己查网络；
 // - 升级：kiro-cli update（非交互，3.7.1 实测 2.35.1 → 3.7.1），完成后 retireAll() 让常驻进程换新版；
 // - 安装：官方脚本（Windows：irm https://cli.kiro.dev/install.ps1 | iex；macOS / Linux：curl -fsSL https://cli.kiro.dev/install | bash）。
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import type { KiroCliStatus } from '@cosyee/shared';
 import {
   type CliCommandRunner,
   type CliFileStat,
   type CliJobKind,
   CliManager,
+  DOWNLOAD_JOB_TIMEOUT_MS,
+  fetchContentLength,
   type CliPool,
   CliVersionProbe,
   compareSemver,
@@ -22,9 +27,12 @@ import {
   sanitizeLogLine,
   stopPool,
 } from './cliCommon.js';
+import { fetchJsonLimited } from '../components/common.js';
 import { type KiroCliInfo, parseKiroCliVersion, resolveKiroCliInfo } from './kirocli.js';
 
 export const KIROCLI_INSTALL_PS1_URL = 'https://cli.kiro.dev/install.ps1';
+/** 官方安装包清单（每个包带 size） */
+export const KIROCLI_MANIFEST_URL = 'https://prod.download.cli.kiro.dev/stable/latest/manifest.json';
 export const KIROCLI_INSTALL_SH_URL = 'https://cli.kiro.dev/install';
 
 const VERSION_TIMEOUT_MS = 8_000;
@@ -39,6 +47,10 @@ export interface KiroCliOptions {
   statFile?: (filePath: string) => CliFileStat | null;
   runCommand?: CliCommandRunner;
   platform?: NodeJS.Platform;
+  /** CPU 架构（测试可注入）；默认 process.arch */
+  arch?: string;
+  /** HTTP 请求（查安装包大小）；默认 globalThis.fetch */
+  fetch?: typeof globalThis.fetch;
   now?: () => number;
   versionTimeoutMs?: number;
   checkTimeoutMs?: number;
@@ -62,11 +74,15 @@ export class KiroCli extends CliManager<KiroCliStatus> {
   private readonly pool?: KiroCliPool;
   private readonly resolveFn: (env?: NodeJS.ProcessEnv) => KiroCliInfo | null;
   private readonly checkTimeoutMs: number;
+  private readonly fetchFn: typeof globalThis.fetch;
+  private readonly arch: string;
   private readonly versions: CliVersionProbe;
 
   constructor(opts: KiroCliOptions = {}) {
-    super(opts);
+    super({ ...opts, jobTimeoutMs: opts.jobTimeoutMs ?? DOWNLOAD_JOB_TIMEOUT_MS });
     this.pool = opts.pool;
+    this.fetchFn = opts.fetch ?? globalThis.fetch;
+    this.arch = opts.arch ?? process.arch;
     this.resolveFn = opts.resolveKiroCli ?? resolveKiroCliInfo;
     this.checkTimeoutMs = opts.checkTimeoutMs ?? CHECK_TIMEOUT_MS;
     this.versions = new CliVersionProbe({
@@ -157,7 +173,8 @@ export class KiroCli extends CliManager<KiroCliStatus> {
     const kind: CliJobKind = info ? 'update' : 'install';
     return this.startJob(kind, kind === 'install' ? '开始安装 Kiro CLI…' : '开始升级 Kiro CLI…', env, async (job) => {
       const { cmd, args } = this.jobCommand(job.kind, info);
-      const failure = await job.exec(cmd, args);
+      const startedAt = this.nowFn();
+      const failure = await job.exec(cmd, args, { watchDownload: () => findKiroDownload(startedAt), totalSize: () => this.downloadSize() });
       if (failure) return failure;
       this.versions.clear();
       const nextInfo = this.resolveFn(this.envFn());
@@ -181,6 +198,16 @@ export class KiroCli extends CliManager<KiroCliStatus> {
     return officialScriptCommand(this.platform, KIROCLI_INSTALL_PS1_URL, KIROCLI_INSTALL_SH_URL);
   }
 
+  /** 官方清单里本机对应安装包的大小；取不到（含 Windows 的 msi 等不确定的包）返回 null */
+  private async downloadSize(): Promise<number | null> {
+    try {
+      const data = await fetchJsonLimited(this.fetchFn, KIROCLI_MANIFEST_URL, { timeoutMs: 8_000 });
+      return pickKiroPackageSize(data, this.platform, this.arch);
+    } catch {
+      return null;
+    }
+  }
+
   /** 回收常驻 kiro-cli acp 进程；有执行中任务且未 force 时抛 409 */
   async restart(opts?: { force?: boolean }): Promise<KiroCliStatus> {
     stopPool(this.pool, Boolean(opts?.force));
@@ -190,4 +217,39 @@ export class KiroCli extends CliManager<KiroCliStatus> {
   protected override abortReads(): void {
     this.versions.abort();
   }
+}
+
+/** kiro-cli update 把安装包下载到 <tmp>/kiro-cli-updates-<uid>/*.part；取本次任务开始后最新改动的那个 */
+export function findKiroDownload(sinceMs: number, tmpDir: string = os.tmpdir()): string | null {
+  let best: { file: string; mtimeMs: number } | null = null;
+  try {
+    for (const d of fs.readdirSync(tmpDir)) {
+      if (!d.startsWith('kiro-cli-updates')) continue;
+      const dir = path.join(tmpDir, d);
+      for (const f of fs.readdirSync(dir)) {
+        if (!f.endsWith('.part')) continue;
+        const file = path.join(dir, f);
+        const st = fs.statSync(file);
+        if (st.mtimeMs >= sinceMs && (!best || st.mtimeMs > best.mtimeMs)) best = { file, mtimeMs: st.mtimeMs };
+      }
+    }
+  } catch { /* 目录还没建好 */ }
+  return best?.file ?? null;
+}
+
+/** 从官方清单里挑本机对应的 tar.gz 包，返回它的字节数；挑不到返回 null（只用于显示进度） */
+export function pickKiroPackageSize(manifest: unknown, platform: NodeJS.Platform, arch: string): number | null {
+  const pkgs = manifest && typeof manifest === 'object' ? (manifest as Record<string, unknown>).packages : null;
+  if (!Array.isArray(pkgs)) return null;
+  const os = platform === 'darwin' ? 'macos' : platform === 'linux' ? 'linux' : null;
+  const cpu = arch === 'arm64' ? 'aarch64' : arch === 'x64' ? 'x86_64' : null;
+  if (!os || !cpu) return null;
+  const hit = pkgs.find((p) => {
+    if (!p || typeof p !== 'object') return false;
+    const r = p as Record<string, unknown>;
+    if (r.os !== os || r.fileType !== 'tarGz' || typeof r.size !== 'number') return false;
+    if (os === 'macos') return r.architecture === 'universal';
+    return r.architecture === cpu && typeof r.targetTriple === 'string' && r.targetTriple.endsWith('-gnu');
+  }) as Record<string, unknown> | undefined;
+  return hit ? (hit.size as number) : null;
 }

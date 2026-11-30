@@ -49,6 +49,22 @@ function resolveNpmShim(raw: string): string | null {
   return null;
 }
 
+/**
+ * 入口脚本所在的 npm 全局前缀（npm install -g 的 --prefix）；不是 npm 全局布局返回 null。
+ * Unix：<prefix>/lib/node_modules/@tencent-ai/codebuddy-code/bin/codebuddy
+ * Windows：<prefix>/node_modules/@tencent-ai/codebuddy-code/bin/codebuddy
+ * 用户可能把它装在自定义前缀（如 ~/.local/share/codebuddy-cli/2.179.0），升级必须装回原处，
+ * 否则装进 npm 默认前缀，Cosyee 启动的仍是旧版本。
+ */
+export function codebuddyNpmPrefix(execPath: string): string | null {
+  const pkgRoot = path.dirname(path.dirname(execPath));
+  const nodeModules = path.dirname(path.dirname(pkgRoot));
+  if (path.basename(pkgRoot) !== 'codebuddy-code' || path.basename(path.dirname(pkgRoot)) !== '@tencent-ai') return null;
+  if (path.basename(nodeModules) !== 'node_modules') return null;
+  const parent = path.dirname(nodeModules);
+  return path.basename(parent) === 'lib' ? path.dirname(parent) : parent;
+}
+
 /** 是不是要用 node 启动的脚本（npm 包里的入口，或首行 #!…node 的文件） */
 export function isNodeScript(p: string): boolean {
   if (/\.(c|m)?js$/i.test(p)) return true;
