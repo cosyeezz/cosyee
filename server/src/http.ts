@@ -35,10 +35,12 @@ import { MAX_STT_SECONDS, SpeechNotReady } from './speech/index.js';
 import type { Trash } from './trash.js';
 import { TWOFA_IMPORT_BODY_LIMIT, TwoFaConflictError, type TwoFaService } from './twofa/index.js';
 import { VideoFailure, type FrameMode, type InspectOptions, type VideoApi, type ZoomRequest } from './video/api.js';
+import type { PlatformGate } from './video/gate.js';
 import type { StateStore, Workspaces } from './workspaces.js';
 import { type ComponentUpdater, componentRoutes } from './components/updater.js';
 import type { BrowserManager } from './browser/manager.js';
 import { elementTarget, elementText, toElement } from './browser/elements.js';
+import { SOCIAL_SITES, isSocialPlatform, loggedInFrom } from './browser/sites.js';
 import { COMPACT_WINDOW_MAX, COMPACT_WINDOW_MIN, HttpError, SKILL_NAME_RE, TOOL_NAME_RE, AGENT_NAME_RE, parseSubagents, sanitizeCompactWindow } from './workspaces.js';
 
 export const BODY_LIMIT = 1024 * 1024;
@@ -89,7 +91,7 @@ export interface HttpDeps {
   spawner?: Spawner;
   /** 桌面版访问令牌（见 security.ts）；不设置则不校验 */
   authToken?: string;
-  /** Agent 专用访问令牌（仅允许访问 /api/2fa/agent/* 与 /api/video/agent/*，通过 x-cosyee-agent-token 请求头传递） */
+  /** Agent 专用访问令牌（仅允许访问 /api/2fa/agent/*、/api/video/agent/* 与 /api/browser/agent/*，通过 x-cosyee-agent-token 请求头传递） */
   agentToken?: string;
   /** 监听地址（决定 Host / Origin 白名单），默认 127.0.0.1 */
   host?: string;
@@ -105,6 +107,8 @@ export interface HttpDeps {
   twoFa?: TwoFaService;
   /** 视频理解服务（见 video/）；不传则 /api/video/* 返回 503 */
   video?: VideoApi;
+  /** 社交平台风控冷却闸门（与视频模块共用）；不传则 sites 冷却为空，/api/browser/agent/sites/block 返回 503 */
+  siteGate?: Pick<PlatformGate, 'status' | 'markBlocked'>;
   /** Tailscale HTTPS 入口（https://<机器名>.<tailnet>.ts.net），没有时 null */
   httpsUrl?: () => string | null;
 }
@@ -779,6 +783,39 @@ export function createHandler(deps: HttpDeps) {
       stream.on('error', () => res.destroy());
       stream.pipe(res);
       return;
+    }
+    if (method === 'GET' && p === '/api/browser/agent/sites') {
+      const q = new URL(req.url ?? '/', 'http://x').searchParams;
+      const profile = q.get('profile') || 'default';
+      const s = browser.session(profile);
+      const cookies = await s.cookies().catch(() => null);
+      const gateStatus = deps.siteGate?.status();
+      const sites = SOCIAL_SITES.map((site) => {
+        const g = gateStatus?.[site.platform];
+        return {
+          platform: site.platform,
+          name: site.name,
+          home: site.home,
+          loggedIn: cookies ? loggedInFrom(cookies, site.platform) : null,
+          cooldownUntil: g?.cooldownUntil ?? null,
+          ...(g?.cooldownReason ? { cooldownReason: g.cooldownReason } : {}),
+        };
+      });
+      return sendJson(res, 200, { profile, sites });
+    }
+    if (method === 'POST' && p === '/api/browser/agent/sites/block') {
+      if (!deps.siteGate) throw new HttpError(503, '平台冷却服务未启用');
+      const b = await readJson(req);
+      if (!isSocialPlatform(b.platform)) throw new HttpError(400, `不支持的平台：${String(b.platform ?? '')}`);
+      const reason = typeof b.reason === 'string' && b.reason.trim() ? b.reason.trim().slice(0, 200) : '浏览器触发风控';
+      deps.siteGate.markBlocked(b.platform, reason);
+      const st = deps.siteGate.status()[b.platform];
+      return sendJson(res, 200, {
+        ok: true,
+        platform: b.platform,
+        cooldownUntil: st.cooldownUntil,
+        ...(st.cooldownReason ? { cooldownReason: st.cooldownReason } : {}),
+      });
     }
     throw new HttpError(404, '未找到');
   }
@@ -1724,7 +1761,7 @@ export function createHandler(deps: HttpDeps) {
         return;
       }
       // 令牌放最前面：没带令牌的请求不暴露任何其它信息（请求头或 cookie 任一匹配即可）。
-      // Agent 令牌（x-cosyee-agent-token）只允许访问 /api/2fa/agent/* 与 /api/video/agent/*，不能用于其它路由。
+      // Agent 令牌（x-cosyee-agent-token）只允许访问 /api/2fa/agent/*、/api/video/agent/* 与 /api/browser/agent/*，不能用于其它路由。
       const isAgentRoute = AGENT_ROUTE_PREFIXES.some((prefix) => url.pathname.startsWith(prefix));
       const agentHeader = req.headers['x-cosyee-agent-token'];
       if (isAgentRoute) {
@@ -1761,7 +1798,7 @@ function isSafe(id: string): boolean {
   return /^[A-Za-z0-9_-]{1,80}$/.test(id);
 }
 
-const AGENT_ROUTE_PREFIXES = ['/api/2fa/agent/', '/api/video/agent/'] as const;
+const AGENT_ROUTE_PREFIXES = ['/api/2fa/agent/', '/api/video/agent/', '/api/browser/agent/'] as const;
 
 export type ParsedRange = { start: number; end: number } | 'invalid' | null;
 

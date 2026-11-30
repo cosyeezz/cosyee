@@ -1,10 +1,19 @@
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BrowserInstall } from './install.js';
-import { CHROME_ARGS, ensureBrowserPlugin, skillMarkdown, wrapperScript } from './skill.js';
+import { CHROME_ARGS, CHROME_DISABLE_FEATURES, CHROME_SCREEN_INFO, buildChromeArgs, chromeArgs, ensureBrowserPlugin, resolveBrowserLang, skillMarkdown, wrapperScript } from './skill.js';
+
+function findSh(): string | null {
+  if (process.platform !== 'win32') return 'sh';
+  for (const p of ['C:\\Program Files\\Git\\bin\\sh.exe', 'C:\\Program Files\\Git\\usr\\bin\\sh.exe']) {
+    if (fs.existsSync(p)) return p;
+  }
+  return null;
+}
 
 let dir: string;
 beforeEach(() => {
@@ -92,11 +101,11 @@ describe('cosyee:browser 插件', () => {
     expect(fs.readFileSync(path.join(dataDir, 'ua.txt'), 'utf8')).toBe('Mozilla/5.0 Chrome/158.0.0.0 Safari/537.36\n');
     const [boot, first] = calls();
     expect(boot).toEqual(['AGENT_BROWSER_SKILLS_DIR=', '--json', '--namespace', 'cosyee', '--session', 'cosyee', '--profile', path.join(dataDir, 'profile'), '--idle-timeout', '1h', '--args', CHROME_ARGS, 'eval', 'navigator.userAgent']);
-    expect(first).toEqual(['AGENT_BROWSER_SKILLS_DIR=', '--namespace', 'cosyee', '--session', 'cosyee', '--profile', path.join(dataDir, 'profile'), '--idle-timeout', '1h', '--args', CHROME_ARGS, '--user-agent', 'Mozilla/5.0 Chrome/158.0.0.0 Safari/537.36', 'get', 'url']);
+    expect(first).toEqual(['AGENT_BROWSER_SKILLS_DIR=', '--namespace', 'cosyee', '--session', 'cosyee', '--profile', path.join(dataDir, 'profile'), '--idle-timeout', '1h', '--args', chromeArgs('Mozilla/5.0 Chrome/158.0.0.0 Safari/537.36'), 'get', 'url']);
     expect(run('--profile', 'deadbeef', 'click', '#a b').status).toBe(0);
     expect(run('--profile=deadbeef', 'get', 'url').status).toBe(0);
     const c = calls();
-    expect(c[2]!.slice(1, 11)).toEqual(['--namespace', 'cosyee', '--session', 'cosyee-deadbeef', '--profile', path.join(dataDir, 'profiles', 'deadbeef'), '--idle-timeout', '1h', '--args', CHROME_ARGS]);
+    expect(c[2]!.slice(1, 11)).toEqual(['--namespace', 'cosyee', '--session', 'cosyee-deadbeef', '--profile', path.join(dataDir, 'profiles', 'deadbeef'), '--idle-timeout', '1h', '--args', chromeArgs('Mozilla/5.0 Chrome/158.0.0.0 Safari/537.36')]);
     expect(c[2]!.slice(-2)).toEqual(['click', '#a b']);
     expect(c[3]!.slice(-2)).toEqual(['get', 'url']);
     expect(fs.statSync(path.join(dataDir, 'profiles', 'deadbeef')).mode & 0o777).toBe(0o700);
@@ -145,6 +154,156 @@ describe('cosyee:browser 插件', () => {
     expect(run('--profile', 'deadbeef', 'get', 'url').status).toBe(0);
   });
 
+  it('CHROME_ARGS / chromeArgs：反自动化参数、系统语言解析与 UA 拼接和包装脚本一致', () => {
+    expect(resolveBrowserLang({ locale: 'zh-Hans-CN', env: {}, platform: 'darwin' })).toEqual({ lang: 'zh-CN', acceptLang: 'zh-CN,zh' });
+    expect(resolveBrowserLang({ locale: 'zh-TW', env: {}, platform: 'darwin' })).toEqual({ lang: 'zh-TW', acceptLang: 'zh-TW,zh' });
+    expect(resolveBrowserLang({ locale: 'en-US', env: { LANG: 'zh_CN.UTF-8' }, platform: 'linux' })).toEqual({ lang: 'zh-CN', acceptLang: 'zh-CN,zh' });
+    expect(resolveBrowserLang({ locale: 'en-US', env: {}, platform: 'darwin' })).toEqual({ lang: 'en-US', acceptLang: 'en-US,en' });
+    expect(resolveBrowserLang({ env: {}, platform: 'win32', winLocale: () => 'zh-CN' })).toEqual({ lang: 'zh-CN', acceptLang: 'zh-CN,zh' });
+
+    const built = buildChromeArgs({ lang: 'zh-CN', acceptLang: 'zh-CN,zh' });
+    expect(built).toBe([
+      CHROME_DISABLE_FEATURES,
+      '--disable-blink-features=AutomationControlled',
+      '--lang=zh-CN',
+      '--accept-lang=zh-CN,zh',
+      CHROME_SCREEN_INFO,
+    ].join(','));
+
+    const ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36';
+    expect(chromeArgs(null)).toBe(CHROME_ARGS);
+    expect(chromeArgs(ua)).toBe(`${CHROME_ARGS},--user-agent=${ua}`);
+
+    const script = wrapperScript({ bin: '/b/ab', dataDir: '/d', skillsDir: '/s' });
+    expect(script).toContain('--args "$ARGS,--user-agent=$UA" "$@"');
+    expect(script).not.toContain('--args "$ARGS" --user-agent "$UA"');
+  });
+
+  it('SKILL.md 含社交平台 sites 说明与 references/social.md 指引，且不含品牌名', () => {
+    const md = skillMarkdown('/tmp/cosyee-browser', 'darwin');
+    expect(md).toContain('references/social.md');
+    expect(md).toContain('sites');
+    expect(md).toContain('sites block');
+    expect(md).not.toMatch(/Cosyee/);
+  });
+
+  it('sites 与 sites block 子命令：鉴权、profile 传递、JSON 转义与错误提示', async () => {
+    const sh = findSh();
+    if (!sh) return;
+    const pluginDir = path.join(dir, 'plugin-sites');
+    const dataDir = path.join(dir, 'data-sites');
+    fs.mkdirSync(dataDir, { recursive: true });
+    ensureBrowserPlugin({ pluginDir, dataDir, install: install(fakeBin()), platform: process.platform });
+    const wrapper = path.join(pluginDir, 'bin', 'cosyee-browser');
+    execFileSync(sh, ['-n', wrapper]);
+
+    const runSh = (args: string[], env: NodeJS.ProcessEnv = process.env) =>
+      new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+        const child = spawn(sh, [wrapper, ...args], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+        let stdout = '';
+        let stderr = '';
+        child.stdout.setEncoding('utf8');
+        child.stderr.setEncoding('utf8');
+        child.stdout.on('data', (d: string) => { stdout += d; });
+        child.stderr.on('data', (d: string) => { stderr += d; });
+        child.on('error', reject);
+        child.on('close', (status) => resolve({ status, stdout, stderr }));
+      });
+
+    // 无参数打印用法包含 sites 且不含 BIN=
+    const usage = await runSh([]);
+    expect(usage.status).toBe(2);
+    expect(usage.stdout).toContain('cosyee-browser [--profile <身份 id>] sites');
+    expect(usage.stdout).toContain('cosyee-browser sites block');
+    expect(usage.stdout).not.toContain('BIN=');
+
+    // 缺少环境变量报错 exit 2
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.COSYEE_API_URL;
+    delete cleanEnv.COSYEE_AGENT_TOKEN;
+    const noEnv = await runSh(['sites'], cleanEnv);
+    expect(noEnv.status).toBe(2);
+    expect(noEnv.stderr).toContain('COSYEE_API_URL');
+
+    // 缺少 curl 报错 exit 2（在已启动的 shell 内清空 PATH，避免 Git Bash 启动时自动补回 /usr/bin）
+    const noCurl = spawnSync(sh, ['-c', 'W="$1"; PATH=/nonexistent; set -- sites; . "$W"', '_', wrapper], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        COSYEE_API_URL: 'http://127.0.0.1:1',
+        COSYEE_AGENT_TOKEN: 'tok',
+      },
+    });
+    expect(noCurl.status).toBe(2);
+    expect(noCurl.stderr).toContain('curl');
+
+    // 启动本地模拟 HTTP 服务测试真实 curl 请求
+    const received: Array<{ method: string; url: string; token: string | undefined; body: string }> = [];
+    const server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const body = Buffer.concat(chunks).toString('utf8');
+        received.push({
+          method: req.method ?? '',
+          url: req.url ?? '',
+          token: typeof req.headers['x-cosyee-agent-token'] === 'string' ? req.headers['x-cosyee-agent-token'] : undefined,
+          body,
+        });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, echo: { url: req.url, body: body ? JSON.parse(body) : null } }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as { port: number }).port;
+    const apiEnv = {
+      ...process.env,
+      COSYEE_API_URL: `http://127.0.0.1:${port}/`,
+      COSYEE_AGENT_TOKEN: 'secret-agent-tok',
+    };
+
+    try {
+      // GET sites（默认身份）
+      const r1 = await runSh(['sites'], apiEnv);
+      expect(r1.status, r1.stderr).toBe(0);
+      expect(JSON.parse(r1.stdout)).toMatchObject({ ok: true });
+      expect(received[0]).toEqual({
+        method: 'GET',
+        url: '/api/browser/agent/sites?profile=default',
+        token: 'secret-agent-tok',
+        body: '',
+      });
+
+      // GET --profile deadbeef sites
+      const r2 = await runSh(['--profile', 'deadbeef', 'sites'], apiEnv);
+      expect(r2.status, r2.stderr).toBe(0);
+      expect(received[1]).toMatchObject({
+        method: 'GET',
+        url: '/api/browser/agent/sites?profile=deadbeef',
+        token: 'secret-agent-tok',
+      });
+
+      // POST sites block：原因含双引号、反斜杠与多词空格，JSON 转义必须合法
+      const r3 = await runSh(['sites', 'block', 'xiaohongshu', '触发', '"滑块验证码"', '路径\\test'], apiEnv);
+      expect(r3.status, r3.stderr).toBe(0);
+      expect(received[2]).toMatchObject({
+        method: 'POST',
+        url: '/api/browser/agent/sites/block',
+        token: 'secret-agent-tok',
+      });
+      expect(JSON.parse(received[2]!.body)).toEqual({
+        platform: 'xiaohongshu',
+        reason: '触发 "滑块验证码" 路径\\test',
+      });
+
+      // POST sites block 缺参数报 exit 2
+      const r4 = await runSh(['sites', 'block', 'bilibili'], apiEnv);
+      expect(r4.status).toBe(2);
+      expect(r4.stderr).toContain('原因');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });
 
 describe('官方 skill 文档下载', () => {

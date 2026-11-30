@@ -16,7 +16,7 @@ import { parseRawPick, pickScript, type RawPick } from './elements.js';
 import { cdpCall, hasBackgroundTargets, isBackgroundTarget } from './cdpTab.js';
 import { searchHistory } from './history.js';
 import { MarksStore, placeholderTitle, TARGET_ID, type LiveTab } from './marks.js';
-import { CHROME_ARGS } from './skill.js';
+import { chromeArgs } from './skill.js';
 import { findChrome, LoginWindow, WINDOW_MARKER } from './window.js';
 
 const NAMESPACE = 'cosyee';
@@ -254,9 +254,13 @@ export class BrowserSession {
 
   /** 启动参数：每条命令都要一致，否则 agent-browser 会重启浏览器 */
   private launchArgs(withUa: boolean): string[] {
-    const args = ['--namespace', this.opts.namespace, '--session', this.opts.session, '--profile', agentProfilePath(this.opts.profileDir), '--idle-timeout', '1h', '--args', CHROME_ARGS];
-    if (withUa && this.ua) args.push('--user-agent', this.ua);
-    return args;
+    return [
+      '--namespace', this.opts.namespace,
+      '--session', this.opts.session,
+      '--profile', agentProfilePath(this.opts.profileDir),
+      '--idle-timeout', '1h',
+      '--args', chromeArgs(withUa ? this.ua : null),
+    ];
   }
 
   private baseArgs(withUa: boolean): string[] {
@@ -299,7 +303,7 @@ export class BrowserSession {
 
   /**
    * 无界面 Chrome 的 UA 带 HeadlessChrome，不少网站会拦。首次运行读出真实 UA 改成 Chrome 存下来，
-   * 之后每条命令都带同一个 --user-agent（值一变 agent-browser 就会重启浏览器，所以必须固定）。
+   * 之后每条命令都通过 Chrome 的 --user-agent 启动参数（拼在 --args 里）固定传入（值一变 agent-browser 就会重启浏览器，所以必须固定）。
    */
   private async ensureUa(): Promise<void> {
     if (this.ua) return;

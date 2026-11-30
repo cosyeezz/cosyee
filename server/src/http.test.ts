@@ -9,10 +9,13 @@ import { WebSocket } from 'ws';
 import { createHandler, parseRange, parseVideoTime, sendJsonMaybeGzip } from './http.js';
 import type { HttpDeps } from './http.js';
 import { VideoFailure, type VideoApi } from './video/api.js';
+import { PlatformGate } from './video/gate.js';
+import type { BrowserCookie, BrowserManager } from './browser/manager.js';
 import type { VideoJobView, VideoSettings, VideoStatus } from '@cosyee/shared';
 import { DEFAULT_VIDEO_SETTINGS } from '@cosyee/shared';
 import { type Command, revealFileCommand } from './reveal.js';
 import { type RunningServer, startServer } from './server.js';
+import { HttpError } from './workspaces.js';
 
 let tmp: string;
 let web: string;
@@ -1082,6 +1085,149 @@ describe('视频理解路由与 Agent 令牌范围', () => {
       expect(cleared).toBe(1);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('agent 令牌可访问 /api/browser/agent/sites 与 /api/browser/agent/sites/block，共享冷却且不泄露 cookie 值', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cz-http-sites-'));
+    const now = 1_700_000_000_000;
+    const gate = new PlatformGate({ file: path.join(tmpDir, 'gate.json'), now: () => now });
+    const SECRET_COOKIE = 'super-secret-sessdata-value';
+    const cookiesByProfile: Record<string, BrowserCookie[] | 'fail'> = {
+      default: [
+        { name: 'SESSDATA', value: SECRET_COOKIE, domain: '.bilibili.com', path: '/', expires: -1, httpOnly: true, secure: true },
+        { name: 'web_session', value: 'guest', domain: '.xiaohongshu.com', path: '/', expires: -1, httpOnly: true, secure: true },
+      ],
+      deadbeef: [
+        { name: 'id_token', value: 'xhs-logged-in', domain: '.xiaohongshu.com', path: '/', expires: -1, httpOnly: true, secure: true },
+      ],
+      broken: 'fail',
+    };
+    const fakeBrowser = {
+      status: () => ({ installed: true, profiles: [] }),
+      session: (id = 'default') => {
+        if (!(id in cookiesByProfile)) throw new HttpError(404, '没有这个浏览器身份');
+        return {
+          cookies: async () => {
+            const c = cookiesByProfile[id];
+            if (c === 'fail') throw new Error('cdp offline');
+            return c;
+          },
+        };
+      },
+    } as unknown as BrowserManager;
+
+    const AUTH = 'main-secret-token';
+    const AGENT = 'agent-secret-token';
+    let port = 0;
+    const handler = createHandler({
+      port: () => port,
+      version: '0.0.0',
+      webDist: null,
+      authToken: AUTH,
+      agentToken: AGENT,
+      browser: fakeBrowser,
+      siteGate: gate,
+    } as unknown as HttpDeps);
+    const server = http.createServer((req, res) => void handler(req, res));
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    port = (server.address() as { port: number }).port;
+    const u = `http://127.0.0.1:${port}`;
+
+    try {
+      // 鉴权边界：agentToken 不能访问非 agent 浏览器接口，错误 token 403
+      expect((await fetch(`${u}/api/browser`, { headers: { 'x-cosyee-agent-token': AGENT } })).status).toBe(403);
+      expect((await fetch(`${u}/api/browser/agent/sites`, { headers: { 'x-cosyee-agent-token': 'wrong' } })).status).toBe(403);
+
+      // 默认身份：bilibili 已登录、xiaohongshu 未登录，且响应体绝不含 cookie 值
+      const r1 = await fetch(`${u}/api/browser/agent/sites`, { headers: { 'x-cosyee-agent-token': AGENT } });
+      expect(r1.status).toBe(200);
+      const raw1 = await r1.text();
+      expect(raw1).not.toContain(SECRET_COOKIE);
+      const d1 = JSON.parse(raw1) as { profile: string; sites: Array<{ platform: string; name: string; home: string; loggedIn: boolean | null; cooldownUntil: number | null; cooldownReason?: string }> };
+      expect(d1.profile).toBe('default');
+      expect(d1.sites).toHaveLength(5);
+      expect(d1.sites.find((s) => s.platform === 'bilibili')).toMatchObject({ name: 'B站', loggedIn: true, cooldownUntil: null });
+      expect(d1.sites.find((s) => s.platform === 'xiaohongshu')).toMatchObject({ name: '小红书', loggedIn: false, cooldownUntil: null });
+
+      // POST /api/browser/agent/sites/block：非法平台 400
+      const bad = await fetch(`${u}/api/browser/agent/sites/block`, {
+        method: 'POST',
+        headers: { 'x-cosyee-agent-token': AGENT, 'content-type': 'application/json' },
+        body: JSON.stringify({ platform: 'generic', reason: '测试' }),
+      });
+      expect(bad.status).toBe(400);
+
+      // POST /api/browser/agent/sites/block：标记小红书风控冷却
+      const blk = await fetch(`${u}/api/browser/agent/sites/block`, {
+        method: 'POST',
+        headers: { 'x-cosyee-agent-token': AGENT, 'content-type': 'application/json' },
+        body: JSON.stringify({ platform: 'xiaohongshu', reason: '出现滑块验证码' }),
+      });
+      expect(blk.status).toBe(200);
+      expect(await blk.json()).toEqual({
+        ok: true,
+        platform: 'xiaohongshu',
+        cooldownUntil: now + 60 * 60 * 1000,
+        cooldownReason: '出现滑块验证码',
+      });
+
+      // 切换身份 deadbeef：小红书已登录，且共享同一份风控冷却
+      const r2 = await fetch(`${u}/api/browser/agent/sites?profile=deadbeef`, { headers: { 'x-cosyee-agent-token': AGENT } });
+      expect(r2.status).toBe(200);
+      const d2 = (await r2.json()) as typeof d1;
+      expect(d2.profile).toBe('deadbeef');
+      expect(d2.sites.find((s) => s.platform === 'xiaohongshu')).toMatchObject({
+        loggedIn: true,
+        cooldownUntil: now + 60 * 60 * 1000,
+        cooldownReason: '出现滑块验证码',
+      });
+      expect(d2.sites.find((s) => s.platform === 'bilibili')?.loggedIn).toBe(false);
+
+      // 读 cookie 失败：loggedIn 为 null，冷却仍正常返回
+      const r3 = await fetch(`${u}/api/browser/agent/sites?profile=broken`, { headers: { 'x-cosyee-agent-token': AGENT } });
+      expect(r3.status).toBe(200);
+      const d3 = (await r3.json()) as typeof d1;
+      expect(d3.sites.every((s) => s.loggedIn === null)).toBe(true);
+      expect(d3.sites.find((s) => s.platform === 'xiaohongshu')?.cooldownUntil).toBe(now + 60 * 60 * 1000);
+
+      // 不存在的身份返回 404
+      expect((await fetch(`${u}/api/browser/agent/sites?profile=nope`, { headers: { 'x-cosyee-agent-token': AGENT } })).status).toBe(404);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('未注入 browser 或 siteGate 时 /api/browser/agent/sites* 返回 404 / 503', async () => {
+    const AGENT = 'agent-secret-token';
+    const fakeBrowser = {
+      session: () => ({ cookies: async () => [] }),
+    } as unknown as BrowserManager;
+
+    let p1 = 0;
+    const hNoBrowser = createHandler({ port: () => p1, version: '0.0.0', webDist: null, agentToken: AGENT } as unknown as HttpDeps);
+    const s1 = http.createServer((req, res) => void hNoBrowser(req, res));
+    await new Promise<void>((resolve) => s1.listen(0, '127.0.0.1', resolve));
+    p1 = (s1.address() as { port: number }).port;
+
+    let p2 = 0;
+    const hNoGate = createHandler({ port: () => p2, version: '0.0.0', webDist: null, agentToken: AGENT, browser: fakeBrowser } as unknown as HttpDeps);
+    const s2 = http.createServer((req, res) => void hNoGate(req, res));
+    await new Promise<void>((resolve) => s2.listen(0, '127.0.0.1', resolve));
+    p2 = (s2.address() as { port: number }).port;
+
+    try {
+      expect((await fetch(`http://127.0.0.1:${p1}/api/browser/agent/sites`, { headers: { 'x-cosyee-agent-token': AGENT } })).status).toBe(404);
+      expect((await fetch(`http://127.0.0.1:${p2}/api/browser/agent/sites`, { headers: { 'x-cosyee-agent-token': AGENT } })).status).toBe(200);
+      expect((await fetch(`http://127.0.0.1:${p2}/api/browser/agent/sites/block`, {
+        method: 'POST',
+        headers: { 'x-cosyee-agent-token': AGENT, 'content-type': 'application/json' },
+        body: JSON.stringify({ platform: 'bilibili', reason: '验证码' }),
+      })).status).toBe(503);
+    } finally {
+      await new Promise<void>((resolve) => s1.close(() => resolve()));
+      await new Promise<void>((resolve) => s2.close(() => resolve()));
     }
   });
 });

@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { VideoPlatform } from '@cosyee/shared';
+import { SOCIAL_SITE_BY_PLATFORM } from '../browser/sites.js';
 import { VideoFailure } from './api.js';
 
 export type Platform = VideoPlatform;
@@ -17,13 +18,13 @@ export const ALL_PLATFORMS: readonly Platform[] = [
   'generic',
 ];
 
-/** 各平台登录首页（供内置浏览器打开登录） */
+/** 各平台登录首页（供内置浏览器打开登录，从 browser/sites.ts 派生） */
 export const PLATFORM_HOME: Record<Platform, string> = {
-  youtube: 'https://www.youtube.com/',
-  tiktok: 'https://www.tiktok.com/',
-  douyin: 'https://www.douyin.com/',
-  xiaohongshu: 'https://www.xiaohongshu.com/',
-  bilibili: 'https://www.bilibili.com/',
+  youtube: SOCIAL_SITE_BY_PLATFORM.youtube.home,
+  tiktok: SOCIAL_SITE_BY_PLATFORM.tiktok.home,
+  douyin: SOCIAL_SITE_BY_PLATFORM.douyin.home,
+  xiaohongshu: SOCIAL_SITE_BY_PLATFORM.xiaohongshu.home,
+  bilibili: SOCIAL_SITE_BY_PLATFORM.bilibili.home,
   generic: '',
 };
 

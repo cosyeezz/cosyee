@@ -5,6 +5,7 @@
 // 官方 agent-browser skill 只作为软引用：包装脚本设好 AGENT_BROWSER_SKILLS_DIR，模型按需
 // `cosyee-browser skills get core` 读官方文档（skill-data 由 BrowserInstall 下载）；官方 skill 本身默认关掉。
 // 每次启动 claude 进程时调用，内容没变不重写。包装脚本是 POSIX sh（Windows 上 Claude 的 Bash 工具是 Git Bash）。
+import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import type { BrowserInstall } from './install.js';
 import { fillTemplate, readSkillAsset, renderSkillDir, writeIfChanged } from '../skillAssets.js';
@@ -24,12 +25,104 @@ export interface BrowserPluginOptions {
 }
 
 /**
- * 传给 Chrome 的启动参数（agent-browser --args）。面板和包装脚本必须一致，否则 agent-browser 会重启浏览器。
  * Chrome 154 起默认「始终使用安全连接」：http 地址先升级成 https，升级失败就弹警告页，无界面浏览器里直接报
  * net::ERR_BLOCKED_BY_CLIENT，只开 http 的内网站点打不开。HttpsUpgrades 关自动升级，HttpsFirstBalancedModeAutoEnable 关警告页。
  * 这条 --disable-features 排在 agent-browser 自带的 --disable-features=Translate 后面、会覆盖它，所以要把 Translate 带上。
+ * 有界面登录窗口（window.ts）也共用这一条。
  */
-export const CHROME_ARGS = '--disable-features=Translate,HttpsUpgrades,HttpsFirstBalancedModeAutoEnable';
+export const CHROME_DISABLE_FEATURES = '--disable-features=Translate,HttpsUpgrades,HttpsFirstBalancedModeAutoEnable';
+
+/** 无界面浏览器虚拟屏幕尺寸（含底部 40px 任务栏工作区），保证 ≥ 面板常见窗口尺寸，避免 screen 800×600 小于窗口 */
+export const CHROME_SCREEN_INFO = '--screen-info={2560x1440 workAreaBottom=40}';
+
+const WIN_ZH_LCID: Record<string, string> = {
+  '0804': 'zh-CN',
+  '0404': 'zh-TW',
+  '0c04': 'zh-HK',
+  '1004': 'zh-SG',
+  '1404': 'zh-MO',
+};
+
+/** Windows 下部分中文用户使用英文界面 + 中文系统区域（Intl 返回 en-US）：读一次系统区域 LCID 兜底 */
+function readWindowsSystemLocale(): string | null {
+  try {
+    const out = execFileSync(
+      'reg',
+      ['query', 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Nls\\Language', '/v', 'Default'],
+      { encoding: 'utf8', timeout: 2_000, windowsHide: true },
+    );
+    const m = /\bDefault\s+REG_SZ\s+([0-9a-fA-F]{4})\b/.exec(out);
+    return m ? (WIN_ZH_LCID[m[1]!.toLowerCase()] ?? null) : null;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeLocale(raw: string): string | null {
+  const cleaned = raw.trim().split('.')[0]?.split('@')[0]?.replace(/_/g, '-') ?? '';
+  if (!cleaned || /^(?:c|posix)$/i.test(cleaned)) return null;
+  if (/^zh(?:-(?:hans|cn|sg))?$/i.test(cleaned) || /^zh-hans-/i.test(cleaned)) return 'zh-CN';
+  if (/^zh-(?:hant-)?tw$/i.test(cleaned)) return 'zh-TW';
+  if (/^zh-(?:hant-)?hk$/i.test(cleaned)) return 'zh-HK';
+  if (/^zh-hant$/i.test(cleaned)) return 'zh-TW';
+  const parts = cleaned.split('-').filter(Boolean);
+  if (parts.length >= 2 && /^[a-z]{2,3}$/i.test(parts[0]!) && /^[a-z]{2}$/i.test(parts[1]!)) {
+    return `${parts[0]!.toLowerCase()}-${parts[1]!.toUpperCase()}`;
+  }
+  if (/^[a-z]{2,3}$/i.test(parts[0] ?? '')) return parts[0]!.toLowerCase();
+  return null;
+}
+
+/** 从系统区域推导 Chrome 的 --lang 与 --accept-lang */
+export function resolveBrowserLang(opts?: {
+  locale?: string;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  winLocale?: () => string | null;
+}): { lang: string; acceptLang: string } {
+  const env = opts?.env ?? process.env;
+  const platform = opts?.platform ?? process.platform;
+  const envRaw = env.LC_ALL || env.LC_MESSAGES || env.LANG || '';
+  const intlRaw = opts?.locale ?? Intl.DateTimeFormat().resolvedOptions().locale;
+  let lang = normalizeLocale(envRaw) ?? normalizeLocale(intlRaw) ?? 'en-US';
+  if (!lang.startsWith('zh') && platform === 'win32' && opts?.locale === undefined) {
+    const winZh = (opts?.winLocale ?? readWindowsSystemLocale)();
+    if (winZh) lang = winZh;
+  }
+  const base = lang.split('-')[0]!;
+  const acceptLang = base !== lang ? `${lang},${base}` : lang;
+  return { lang, acceptLang };
+}
+
+/** 构造传给 agent-browser --args 的 Chrome 启动参数（逗号分隔，各值内逗号由 agent-browser 保留） */
+export function buildChromeArgs(opts?: { lang?: string; acceptLang?: string }): string {
+  const { lang, acceptLang } = opts?.lang && opts?.acceptLang
+    ? { lang: opts.lang, acceptLang: opts.acceptLang }
+    : resolveBrowserLang();
+  return [
+    CHROME_DISABLE_FEATURES,
+    '--disable-blink-features=AutomationControlled',
+    `--lang=${lang}`,
+    `--accept-lang=${acceptLang}`,
+    CHROME_SCREEN_INFO,
+  ].join(',');
+}
+
+/**
+ * 传给 Chrome 的启动参数（agent-browser --args）。面板和包装脚本必须一致，否则 agent-browser 会重启浏览器。
+ * 包含反自动化特征（关 navigator.webdriver）、系统语言（navigator.languages / Accept-Language）与虚拟屏幕尺寸。
+ */
+export const CHROME_ARGS = buildChromeArgs();
+
+/**
+ * 拼上固定 UA 后的完整 --args 字符串。
+ * 通过 Chrome 自身的 --user-agent 启动参数（而非 agent-browser 的 --user-agent）覆盖 UA：
+ * agent-browser 的 --user-agent 走无 metadata 的 Emulation.setUserAgentOverride，会清空 userAgentData.brands 与 sec-ch-ua，
+ * 且不覆盖 CDP 后台标签；Chrome 启动参数对所有标签页与 HTTP 请求全局生效，并保留正常 brands 与 sec-ch-ua。
+ */
+export function chromeArgs(ua?: string | null): string {
+  return ua ? `${CHROME_ARGS},--user-agent=${ua}` : CHROME_ARGS;
+}
 
 /** sh 单引号转义 */
 export const shq = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`;
@@ -51,6 +144,8 @@ export function wrapperScript(p: WrapperPaths): string {
 # 用内置浏览器（和浏览器面板里显示的是同一个 Chrome）执行 agent-browser 命令。
 #   cosyee-browser [--profile <身份 id>] <agent-browser 命令…>   不写 --profile = 默认身份
 #   cosyee-browser profiles                                     列出身份（id 和名称）
+#   cosyee-browser [--profile <身份 id>] sites                  查看社交平台登录态与风控冷却
+#   cosyee-browser sites block <平台> <原因…>                   标记平台触发风控（进入冷却）
 #   cosyee-browser skills get core [--ref commands | --full]    官方 agent-browser 文档
 BIN=${p.bin ? shq(p.bin) : "''"}
 DATA=${shq(p.dataDir)}
@@ -71,11 +166,43 @@ case "$1" in
 esac
 
 case "$1" in
-  '') sed -n '2,6p' "$0" | sed 's/^# \\{0,1\\}//'; exit 2 ;;
+  '') sed -n '2,8p' "$0" | sed 's/^# \\{0,1\\}//'; exit 2 ;;
   profiles)
     if [ -f "$DATA/profiles.json" ]; then cat "$DATA/profiles.json"
     else echo '{ "profiles": [ { "id": "default", "name": "默认" } ] }'; fi
     exit 0 ;;
+  sites)
+    if [ -z "\${COSYEE_API_URL:-}" ] || [ -z "\${COSYEE_AGENT_TOKEN:-}" ]; then
+      echo "缺少 COSYEE_API_URL 或 COSYEE_AGENT_TOKEN，请在应用内的会话中使用。" >&2; exit 2
+    fi
+    if ! command -v curl >/dev/null 2>&1; then
+      echo "找不到 curl 命令，无法查询或上报平台状态。" >&2; exit 2
+    fi
+    API_BASE=\${COSYEE_API_URL%/}
+    shift
+    if [ "$1" = block ]; then
+      shift
+      PLAT=$1
+      [ -n "$PLAT" ] || { echo "用法：cosyee-browser sites block <平台> <原因…>" >&2; exit 2; }
+      shift
+      REASON=$*
+      [ -n "$REASON" ] || { echo "请提供触发风控的原因：cosyee-browser sites block <平台> <原因…>" >&2; exit 2; }
+      ESC_PLAT=$( { printf '%s' "$PLAT" | tr '\\r\\n\\t' '   '; printf '\\n'; } | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g' )
+      ESC_REASON=$( { printf '%s' "$REASON" | tr '\\r\\n\\t' '   '; printf '\\n'; } | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g' )
+      printf '{"platform":"%s","reason":"%s"}' "$ESC_PLAT" "$ESC_REASON" | curl -fsS -X POST \\
+        -H "x-cosyee-agent-token: $COSYEE_AGENT_TOKEN" \\
+        -H 'content-type: application/json' \\
+        --data-binary @- \\
+        "$API_BASE/api/browser/agent/sites/block"
+      exit $?
+    elif [ $# -eq 0 ]; then
+      exec curl -fsS -G \\
+        --data-urlencode "profile=$PROFILE" \\
+        -H "x-cosyee-agent-token: $COSYEE_AGENT_TOKEN" \\
+        "$API_BASE/api/browser/agent/sites"
+    else
+      echo "用法：cosyee-browser [--profile <身份 id>] sites | cosyee-browser sites block <平台> <原因…>" >&2; exit 2
+    fi ;;
   skills) exec "$BIN" "$@" ;;
   close|quit|exit)
     echo "不要关闭内置浏览器：用户正在浏览器面板里看着它。用完留着即可（空闲 1 小时自动退出）。" >&2; exit 2 ;;
@@ -105,7 +232,7 @@ if [ -f "$DIR/CosyeeWindow" ]; then
   echo "用户正在独立的 Chrome 窗口里登录这个身份，内置浏览器暂时不可用。请等用户登录完、在面板上点「登录完成」后再继续。" >&2; exit 4
 fi
 
-# 和面板一样把 HeadlessChrome 换成 Chrome 作为固定 UA（不少网站拦无界面浏览器）；面板首次运行时也会写这个文件
+# 和面板一样把 HeadlessChrome 换成 Chrome，通过 Chrome 的 --user-agent 启动参数固定传入（保留 userAgentData.brands / sec-ch-ua 且对所有标签生效）
 UA=$(head -n 1 "$DATA/ua.txt" 2>/dev/null)
 if [ -z "$UA" ]; then
   REAL=$("$BIN" --json --namespace cosyee --session "$SESSION" --profile "$DIR" --idle-timeout 1h --args "$ARGS" eval 'navigator.userAgent' 2>/dev/null \\
@@ -117,7 +244,7 @@ if [ -z "$UA" ]; then
 fi
 
 if [ -n "$UA" ]; then
-  exec "$BIN" --namespace cosyee --session "$SESSION" --profile "$DIR" --idle-timeout 1h --args "$ARGS" --user-agent "$UA" "$@"
+  exec "$BIN" --namespace cosyee --session "$SESSION" --profile "$DIR" --idle-timeout 1h --args "$ARGS,--user-agent=$UA" "$@"
 fi
 exec "$BIN" --namespace cosyee --session "$SESSION" --profile "$DIR" --idle-timeout 1h --args "$ARGS" "$@"
 `;

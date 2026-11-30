@@ -11,7 +11,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { WebSocket } from 'ws';
-import { CHROME_ARGS } from './skill.js';
+import { CHROME_DISABLE_FEATURES } from './skill.js';
 
 /** 窗口模式期间写在 profile 目录里的标记：包装脚本看到它就不启动无界面浏览器（同一个 profile 同时只能开一个 Chrome） */
 export const WINDOW_MARKER = 'CosyeeWindow';
@@ -46,7 +46,7 @@ export function windowArgs(profileDir: string, url: string | null, port: number)
     '--no-default-browser-check',
     '--use-mock-keychain',
     '--password-store=basic',
-    CHROME_ARGS,
+    CHROME_DISABLE_FEATURES,
     url && restorableUrl(url) ? url : 'about:blank',
   ];
 }

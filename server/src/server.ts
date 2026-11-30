@@ -980,6 +980,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     onShutdown: opts.onShutdown,
     speech,
     video,
+    siteGate: video.gate,
     twoFa,
     httpsUrl: opts.httpsUrl,
   });

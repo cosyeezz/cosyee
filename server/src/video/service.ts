@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { VideoJobStage, VideoJobView, VideoPlatformStatus, VideoSettings, VideoStatus } from '@cosyee/shared';
 import { DEFAULT_VIDEO_SETTINGS } from '@cosyee/shared';
+import { loggedInFrom } from '../browser/sites.js';
 import { VideoFailure, type InspectOptions, type VideoApi, type VideoResult, type ZoomRequest, type ZoomResult } from './api.js';
 import type { BrowserCookie } from './cookies.js';
 import type { FfmpegEngine, FfmpegPair } from './ffmpegEngine.js';
@@ -103,25 +104,7 @@ class Mutex {
   }
 }
 
-/** 平台登录态的 cookie 标记（拿不准的平台返回 null） */
-const LOGIN_COOKIE: Partial<Record<Platform, { domain: string; names: string[] }>> = {
-  youtube: { domain: 'youtube.com', names: ['SAPISID', '__Secure-3PAPISID', 'LOGIN_INFO'] },
-  bilibili: { domain: 'bilibili.com', names: ['SESSDATA'] },
-  douyin: { domain: 'douyin.com', names: ['sessionid', 'sessionid_ss'] },
-  tiktok: { domain: 'tiktok.com', names: ['sessionid', 'sessionid_ss'] },
-  // 游客也会拿到 web_session，扫码 / 短信登录后才写入 id_token
-  xiaohongshu: { domain: 'xiaohongshu.com', names: ['id_token'] },
-};
-
-export function loggedInFrom(cookies: BrowserCookie[], p: Platform): boolean | null {
-  const rule = LOGIN_COOKIE[p];
-  if (!rule) return null;
-  const now = Date.now() / 1000;
-  return cookies.some((c) => {
-    const d = c.domain.replace(/^\./, '').toLowerCase();
-    return (d === rule.domain || d.endsWith(`.${rule.domain}`)) && rule.names.includes(c.name) && !!c.value && (c.expires <= 0 || c.expires > now);
-  });
-}
+export { loggedInFrom } from '../browser/sites.js';
 
 function dirSize(dir: string): number {
   let total = 0;
@@ -159,7 +142,7 @@ function toFailure(e: unknown): VideoFailure {
 
 export class VideoService implements VideoApi {
   private readonly jobs = new Map<string, Job>();
-  private readonly gate: PlatformGate;
+  readonly gate: PlatformGate;
   private readonly local = new Mutex();
   private readonly now: () => number;
   private readonly fetchers: Record<Platform, Fetcher>;

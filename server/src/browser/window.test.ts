@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { CHROME_ARGS } from './skill.js';
+import { CHROME_DISABLE_FEATURES } from './skill.js';
 import { findChrome, freePort, restorableUrl, windowArgs } from './window.js';
 
 describe('登录窗口', () => {
@@ -22,7 +22,7 @@ describe('登录窗口', () => {
     expect(a).toContain('--remote-debugging-port=9555');
     expect(a).toContain('--use-mock-keychain');
     expect(a).toContain('--password-store=basic');
-    expect(a).toContain(CHROME_ARGS);
+    expect(a).toContain(CHROME_DISABLE_FEATURES);
     expect(a.at(-1)).toBe('https://accounts.google.com/');
     expect(a.some((x) => /headless|enable-automation/.test(x))).toBe(false);
     expect(windowArgs('/d', null, 9555).at(-1)).toBe('about:blank');
