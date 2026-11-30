@@ -6,6 +6,26 @@ import { leavingProps, usePresence } from '../motion/usePresence';
 
 const REVEAL_MS = 220;
 
+/**
+ * 展开后把内容滚进上下文栏的可视区：只纵向滚最近的滚动容器，不用 scrollIntoView——
+ * 它会连带滚动所有祖先（包括 overflow 不可见的外壳），窄屏收起的抽屉停在屏幕右侧外，
+ * 一滚就把整个界面横向卷走。栏不可见（收起 / 抽屉关着）时不滚。
+ */
+export function revealInPanel(el: HTMLElement | null, smooth: boolean) {
+  if (!el?.isConnected) return;
+  if (el.checkVisibility?.({ visibilityProperty: true }) === false) return;
+  let box = el.parentElement;
+  while (box && !/(auto|scroll)/.test(getComputedStyle(box).overflowY)) box = box.parentElement;
+  if (!box) return;
+  const b = box.getBoundingClientRect();
+  const r = el.getBoundingClientRect();
+  // 同 block: 'nearest'：下面露不全就往上滚，比可视区高的保持顶部在上
+  let d = 0;
+  if (r.bottom > b.bottom) d = Math.min(r.bottom - b.bottom, r.top - b.top);
+  else if (r.top < b.top) d = r.top - b.top;
+  if (d) box.scrollBy({ top: d, behavior: smooth ? 'smooth' : 'auto' });
+}
+
 /** 展开 / 收起一块内容（样式见 ContextPanel.css 的 .cz-ctx__reveal）；用 transition，中途反向会从当前高度接着走 */
 export function Reveal({ open, id, children }: { open: boolean; id?: string; children: ReactNode }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -51,7 +71,7 @@ export function Fold({
     if (!opened) return;
     const smooth = motionOK();
     const t = window.setTimeout(
-      () => ref.current?.scrollIntoView?.({ block: 'nearest', behavior: smooth ? 'smooth' : 'auto' }),
+      () => revealInPanel(ref.current, smooth),
       smooth ? REVEAL_MS : 0,
     );
     return () => window.clearTimeout(t);

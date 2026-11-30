@@ -16,7 +16,7 @@ import { LiquidCapsule } from '../motion/LiquidCapsule';
 import { motionOK } from '../motion/reduced';
 import { CostChart } from './CostChart';
 import { formatCredits, formatUsd } from './cost';
-import { Chevron, Reveal } from './Fold';
+import { Chevron, Reveal, revealInPanel } from './Fold';
 import { formatPercent, formatTokens } from './formatTokens';
 import { addedTokens, hitRateOf, processedTokens } from './tokenUsage';
 import { OTHER_HINT, computeUsageTree, type UsageModelRow, type UsageNode } from './usageTree';
@@ -114,7 +114,7 @@ function useScrollOnOpen(ref: RefObject<HTMLElement>, open: boolean) {
     was.current = open;
     if (!opened) return;
     const t = window.setTimeout(
-      () => ref.current?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' }),
+      () => revealInPanel(ref.current, motionOK()),
       motionOK() ? REVEAL_MS : 0,
     );
     return () => window.clearTimeout(t);

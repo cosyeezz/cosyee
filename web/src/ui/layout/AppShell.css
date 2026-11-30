@@ -7,7 +7,10 @@
   /* 环境光铺在最底下，两侧磨砂栏与顶栏、输入框透出它 */
   background: var(--ambient), var(--bg);
   color: var(--text);
+  /* clip 而不是 hidden：hidden 仍是可被程序滚动的容器，窄屏收起的抽屉停在屏幕外，
+     里面的 scrollIntoView / focus 会把整个外壳横向卷走且手动滚不回来 */
   overflow: hidden;
+  overflow: clip;
 }
 
 /* 两侧栏的磨砂面：半透明底 + 颗粒；画在伪元素上，不让栏内的弹出菜单被当成背景模糊的子层 */
