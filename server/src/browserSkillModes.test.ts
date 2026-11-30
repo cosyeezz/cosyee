@@ -4,7 +4,7 @@ import { Manager } from './claude/manager.js';
 
 // 官方 agent-browser skill 默认关掉，只留 cosyee:browser 作为浏览器入口；用户自己设过的以用户为准
 describe('官方 agent-browser skill 默认关闭', () => {
-  // 内置 skill（cosyee:browser、cosyee:ship…）始终下发为「开」
+  // 内置 skill（cosyee:browser、cosyee:ship…）没设过时下发为「开」
   const ON = Object.fromEntries(BUILTIN_SKILLS.map((n) => [n, 'on']));
   const make = (stored: Record<string, SkillMode> | null, disk: string[]) => {
     const m = new Manager((stored ? { skills: { get: () => stored } } : {}) as never) as any;
@@ -31,15 +31,13 @@ describe('官方 agent-browser skill 默认关闭', () => {
     expect(make(null, ['agent-browser'])()).toEqual({ ...ON });
   });
 
-  it('内置的 cosyee:browser 始终开启：存下的「手动」不生效，也改不了', async () => {
+  it('内置的 cosyee:browser 默认开启，存下的「手动」生效，也能改', async () => {
     const stored: Record<string, SkillMode> = { 'cosyee:browser': 'user-invocable-only' };
-    expect(make(stored, [])()).toEqual({ ...ON });
+    expect(make(stored, [])()).toEqual({ ...ON, 'cosyee:browser': 'user-invocable-only' });
     const setMany = vi.fn();
     const m = new Manager({ skills: { get: () => ({}), setMany } } as never);
-    await m.setSkillModes({ 'cosyee:browser': 'off' });
-    expect(setMany).not.toHaveBeenCalled();
     await m.setSkillModes({ 'cosyee:browser': 'off', pdf: 'off' });
-    expect(setMany).toHaveBeenCalledWith({ pdf: 'off' });
+    expect(setMany).toHaveBeenCalledWith({ 'cosyee:browser': 'off', pdf: 'off' });
   });
 });
 

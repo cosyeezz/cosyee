@@ -102,7 +102,7 @@ export const mockContextUsage: ContextUsage = {
     Plan: 'Software architect agent for designing implementation plans.',
   },
   skills: [
-    { name: 'cosyee:browser', mode: 'on', tokens: 120, source: 'plugin', locked: true, evolve: true, description: '内置浏览器自动化' },
+    { name: 'cosyee:browser', mode: 'on', tokens: 120, source: 'plugin', evolve: true, description: '内置浏览器自动化' },
     { name: 'cosyee:2fa', mode: 'user-invocable-only', tokens: null, source: 'plugin', evolve: false, description: '两步验证（2FA）管理工具' },
     { name: 'anthropic-skills:docx', mode: 'on', tokens: 210, source: 'syncedSkills', description: 'Use this skill whenever the user wants to create, read, edit, or manipulate Word documents (.docx files). Triggers include any mention of "Word doc", "word document", ".docx", or requests to produce professional documents with formatting like tables of contents, headings, page numbers, or letterheads.' },
     { name: 'impeccable', mode: 'on', tokens: 67, source: 'userSettings', removable: true, onDisk: true, description: 'Polish UI details until they feel inevitable.' },

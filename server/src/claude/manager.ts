@@ -16,7 +16,6 @@ import {
   hasModelMapping,
   BUILTIN_SKILLS,
   compareSkills,
-  isBuiltinSkill,
   isCosyeeSkill,
   planHandoffMessage,
 } from '@cosyee/shared';
@@ -1009,8 +1008,8 @@ export class Manager {
   private skillModes(sessionId: string, cwd: string | null): Record<string, SkillMode> {
     const stored = this.skills?.get() ?? {};
     const out: Record<string, SkillMode> = { ...stored };
-    // 内置 skill 始终开启：盖过以前存下的「手动 / 关」和用户 settings.json 里的设置
-    for (const n of BUILTIN_SKILLS) out[n] = 'on';
+    // 内置 skill 默认开启（盖过用户 settings.json 里的设置）；在面板里改过就以改过的为准
+    for (const n of BUILTIN_SKILLS) if (!(n in stored)) out[n] = 'on';
     if (!this.skills) return out;
     if (!(OFFICIAL_BROWSER_SKILL in stored)) {
       for (const d of this.scanDiskSkills(sessionId, cwd) ?? []) {
@@ -1282,8 +1281,7 @@ export class Manager {
   /** 批量设置（勾选批量操作 / 撤销用）：只落盘、下发、采集一次 */
   async setSkillModes(modes: Record<string, SkillMode>): Promise<void> {
     if (!this.skills) throw new HttpError(500, '未启用 skill 设置');
-    // 内置 skill 不能改状态：忽略
-    const entries = Object.entries(modes).filter(([n]) => !isBuiltinSkill(n));
+    const entries = Object.entries(modes);
     if (entries.length === 0) return;
     this.skills.setMany(Object.fromEntries(entries));
     const alive = [...this.runners.values()].filter((r) => r.alive);

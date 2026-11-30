@@ -14,7 +14,7 @@ afterEach(() => {
 });
 
 describe('内置 ship skill', () => {
-  it('是锁定的内置 skill：cosyee:ship', () => {
+  it('是内置 skill：cosyee:ship', () => {
     expect(SHIP_FULL_SKILL).toBe('cosyee:ship');
     expect(isBuiltinSkill(SHIP_FULL_SKILL)).toBe(true);
   });

@@ -97,13 +97,13 @@ describe('toContextUsage', () => {
     expect(back.skills).toEqual([{ name: 'anthropic-skills:xlsx', mode: 'on', tokens: 9, source: 'syncedSkills' }]);
   });
 
-  it('skills：内置的 cosyee:browser 标为锁定，始终是「开」', () => {
+  it('skills：内置的 cosyee:browser 也按 Cosyee 存的状态显示，可以是「手动」', () => {
     const r = toContextUsage({ skills: { skillFrontmatter: [{ name: 'browser', source: 'plugin', tokens: 120 }] } }, 1, {
       initSkills: ['cosyee:browser'],
       overrides: { 'cosyee:browser': 'off', browser: 'off' },
       cosyeeOverrides: { 'cosyee:browser': 'user-invocable-only' },
     });
-    expect(r.skills).toEqual([{ name: 'cosyee:browser', mode: 'on', tokens: 120, source: 'plugin', locked: true }]);
+    expect(r.skills).toEqual([{ name: 'cosyee:browser', mode: 'user-invocable-only', tokens: null, source: 'plugin' }]);
   });
 
   it('skills：内置组置顶且按开→手动→关排序，2fa 手动排在 browser/ship 之后', () => {
@@ -112,7 +112,6 @@ describe('toContextUsage', () => {
       cosyeeOverrides: { 'cosyee:2fa': 'user-invocable-only' },
     });
     expect(r.skills.map((s) => s.name)).toEqual(['cosyee:browser', 'cosyee:ship', 'cosyee:2fa', 'alpha', 'anthropic-skills:pdf', 'zeta']);
-    expect(r.skills.filter((s) => s.locked).map((s) => s.name)).toEqual(['cosyee:browser', 'cosyee:ship']);
   });
 
   it('skills：内置 off 仍排在非内置 on 之前，非内置组内按开→手动→关排序', () => {

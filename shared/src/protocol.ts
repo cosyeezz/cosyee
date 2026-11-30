@@ -1267,7 +1267,7 @@ export interface ContextUsage {
  */
 export type SkillMode = 'on' | 'user-invocable-only' | 'off';
 export const SKILL_MODES: readonly SkillMode[] = ['on', 'user-invocable-only', 'off'];
-/** Cosyee 内置的 skill：始终开启，不能改状态（设置里存的值被忽略，界面上锁住） */
+/** Cosyee 内置的 skill：默认开启（盖过用户 settings.json），面板里可以改成手动 / 关；列表上显示完整名 */
 export const BUILTIN_SKILLS: readonly string[] = ['cosyee:browser', 'cosyee:video', 'cosyee:ship'];
 export const isBuiltinSkill = (name: string): boolean => BUILTIN_SKILLS.includes(name);
 
@@ -1281,8 +1281,6 @@ export interface ContextSkill {
   source: string | null;
   /** 磁盘上是用户级 / 项目级 skill，可以移除（插件、内置的不行）；读不到磁盘信息时不带 */
   removable?: boolean;
-  /** Cosyee 内置（BUILTIN_SKILLS）：始终开启，不能改状态 */
-  locked?: boolean;
   /** 在磁盘上找得到目录（用户级 / 项目级 / 已安装插件 / 云端同步），可以打开文件位置；读不到磁盘信息时不带 */
   onDisk?: boolean;
   /**

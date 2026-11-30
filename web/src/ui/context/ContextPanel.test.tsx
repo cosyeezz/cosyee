@@ -138,9 +138,9 @@ describe('ContextPanel Skills', () => {
     expect(modeBtn('开').title).toBe('所选已全部是此状态');
     expect(modeBtn('手动').disabled).toBe(false);
 
-    // 全选 / 取消全选（锁定的内置 skill 不可勾选）
+    // 全选 / 取消全选（内置 skill 也能勾选）
     click(allBox());
-    expect(el.querySelector('.cz-ctx__select-count')?.textContent).toBe('已选 6 项');
+    expect(el.querySelector('.cz-ctx__select-count')?.textContent).toBe('已选 7 项');
     expect(allBox().checked).toBe(true);
     expect(allBox().indeterminate).toBe(false);
     click(allBox());
@@ -276,7 +276,7 @@ describe('ContextPanel Skills', () => {
         { name: 'alpha', mode: 'on', tokens: 50, source: 'userSettings' },
         { name: 'cosyee:2fa', mode: 'off', tokens: null, source: 'plugin' },
         { name: 'beta', mode: 'user-invocable-only', tokens: null, source: 'userSettings' },
-        { name: 'cosyee:browser', mode: 'on', tokens: 120, source: 'plugin', locked: true },
+        { name: 'cosyee:browser', mode: 'on', tokens: 120, source: 'plugin' },
       ],
     };
     const rowNames = (el: HTMLElement) => [...el.querySelectorAll('.cz-ctx__skill .cz-ctx__item-name')].map((n) => n.textContent);
@@ -302,7 +302,7 @@ describe('ContextPanel Skills', () => {
     const usage: ContextUsage = {
       ...mockContextUsage,
       skills: [
-        { name: 'cosyee:browser', mode: 'on', tokens: 120, source: 'plugin', locked: true, evolve: true },
+        { name: 'cosyee:browser', mode: 'on', tokens: 120, source: 'plugin', evolve: true },
         { name: 'cosyee:2fa', mode: 'user-invocable-only', tokens: null, source: 'plugin', evolve: false },
         { name: 'alpha', mode: 'on', tokens: 50, source: 'userSettings' },
       ],
