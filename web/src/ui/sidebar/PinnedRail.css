@@ -158,6 +158,3 @@
 }
 
 :root[data-motion="reduce"] :is(.cz-prail, .cz-prail__row, .cz-prail__btn, .cz-prail__title) { transition: none; animation: none; }
-@media (prefers-reduced-motion: reduce) {
-  :is(.cz-prail, .cz-prail__row, .cz-prail__btn, .cz-prail__title) { transition: none; animation: none; }
-}

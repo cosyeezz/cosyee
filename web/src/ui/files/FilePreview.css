@@ -22,7 +22,7 @@
 }
 @keyframes cz-fp-in { from { opacity: 0; transform: translateY(8px) scale(.985); } }
 .cz-fp.is-max { width: 100vw; height: 100vh; border-radius: 0; border: 0; }
-@media (prefers-reduced-motion: reduce) { .cz-fp { animation: none; } }
+:root[data-motion="reduce"] .cz-fp { animation: none; }
 
 /* 头部：图标 + 文件名 + 最大化 / 关闭；第二行是路径（带复制 / 显示 / 终端按钮） */
 .cz-fp__head {

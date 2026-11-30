@@ -1,6 +1,6 @@
 /* 交互动效的共用样式：液态玻璃胶囊、卡片聚光、边缘流光。
  * 颜色全部来自本文件顶部的变量，深浅主题各一套；组件只加类名。
- * 减少动效：应用内 data-motion="reduce" 或系统 prefers-reduced-motion，二者任一即降级。 */
+ * 减少动效：只认应用内 data-motion="reduce"，不读系统的减少动效设置。 */
 
 :root,
 :root[data-theme="dark"] {
@@ -211,11 +211,3 @@
 :root[data-motion="reduce"] .cz-spot::before,
 :root[data-motion="reduce"] .cz-spot::after { display: none; }
 :root[data-motion="reduce"] .cz-tilt { transform: none; }
-@media (prefers-reduced-motion: reduce) {
-  :is(.cz-pop, .cz-modal, .cz-modal-scrim, .cz-reveal) { transition: none; animation: none; }
-  .cz-tilt { transform: none; }
-  .cz-beam::after { display: none; }
-  .cz-beam.is-on { border-color: var(--beam-rest); mask: none; }
-  .cz-spot::before,
-  .cz-spot::after { display: none; }
-}

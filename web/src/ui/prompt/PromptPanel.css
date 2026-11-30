@@ -153,6 +153,3 @@
 @keyframes cz-prompt-swap { from { opacity: .35; transform: translateY(4px); } } /* 不从 0 开始：旧卡片是直接换掉的，从 0 起会闪一帧空白 */
 @keyframes cz-prompt-opt { from { opacity: 0; transform: translateY(6px); } }
 :root[data-motion="reduce"] :is(.cz-prompt, .cz-prompt__card, .cz-prompt__opt) { transition: none; animation: none; }
-@media (prefers-reduced-motion: reduce) {
-  :is(.cz-prompt, .cz-prompt__card, .cz-prompt__opt) { transition: none; animation: none; }
-}

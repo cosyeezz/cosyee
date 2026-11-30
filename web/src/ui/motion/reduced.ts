@@ -1,11 +1,7 @@
-// 减少动效：应用内显式 data-motion="reduce"，或系统设置了 prefers-reduced-motion。
+// 减少动效：只认应用内显式 data-motion="reduce"，不读系统设置，系统关闭动画时应用动画照常播放。
 export function reducedMotion(): boolean {
   if (typeof document === 'undefined') return true;
-  if (document.documentElement.dataset.motion === 'reduce') return true;
-  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-    return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  }
-  return false;
+  return document.documentElement.dataset.motion === 'reduce';
 }
 
 /** 现在适不适合播入场动效：不减少动效，且运行在真实浏览器里（测试环境不播，断言直接看终值） */

@@ -399,10 +399,6 @@
 :root[data-motion="reduce"] .mx-page *::before,
 :root[data-motion="reduce"] .mx-page *::after { animation: none !important; transition-duration: 0ms !important; }
 :root[data-motion="reduce"] .mx-flow__cover { -webkit-box-reflect: unset; }
-@media (prefers-reduced-motion: reduce) {
-  .mx-page *, .mx-page *::before, .mx-page *::after { animation: none !important; transition-duration: 0ms !important; }
-  .mx-page { scroll-behavior: auto; }
-}
 
 /* 弹窗卡片一节 */
 .mx-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3); }

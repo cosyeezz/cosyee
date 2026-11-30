@@ -127,7 +127,7 @@ argument-hint: "[编号或名称，如 1 / 液态玻璃 / border-beam] [目标�
     - 验证：脚本逐行量各部件相对行左端的位置，同组每行的列边界一致才算 subgrid 生效；再量徽标和名字的竖直中点是否相等。
   - 进度条填充用 `transform: scaleX(var(--p))` + `transform-origin: left`，配合 `@starting-style { scaleX(0) }`：第一次出现时长出来，约 600ms ease-out；数据刷新时从当前值过渡，不重播；减少动效时去掉 transition。
   - 「标签 + 分段控件」挤在一行时：容器用 `flex-wrap: wrap`，控件 `flex: 1 1 160px`，窄了自动换到第二行。左侧缩进放在标签上，别放在容器上，否则换行后控件被缩进挤溢出。
-  - 系统开了「减少动画」（Windows 动画效果关闭）时，无头 Edge 也会命中 `prefers-reduced-motion`，动画检查会全部失败：e2e 脚本开头要用 `Emulation.setEmulatedMedia` 强制 `no-preference`。只截静态图的脚本则反过来强制 `reduce`，让画面稳定。
+  - 系统开了「减少动画」（Windows 动画效果关闭）时，无头 Edge 也会命中 `prefers-reduced-motion`，动画检查会全部失败：e2e 脚本开头要用 `Emulation.setEmulatedMedia` 强制 `no-preference`。只截静态图要画面稳定时，在页面里设 `document.documentElement.dataset.motion = 'reduce'`：应用已不再读取系统 prefers-reduced-motion，只认这个开关（用户要求系统关了动画也照常播放）。
   - CDP 悬停前会先把元素滚进视野：检查「悬停不重排」要比较相对于行的坐标，不能比绝对坐标。改了调试页假数据（名字、条数），要同步改 e2e 里按名字找行的选择器。
 - 用于「列表行内展开详情 + 开关列」时（Cosyee 上下文栏工具 / skill / MCP / 智能体行实战）：
   - 一整列开关全是实心强调色会很吵：开 = 强调色浅底槽（约 15%）+ 强调色圆点，关 = 描边空槽 + 缩小（scale .66）的灰圆点。颜色变化用叠加层（槽的 `::before`、圆点的 `::before`）做 opacity 交叉淡化，不过渡 background。

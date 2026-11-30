@@ -99,6 +99,3 @@
 .cz-crail__card:first-child .cz-ctx__cache-tip { top: calc(100% + 4px); translate: 0 100%; }
 
 :root[data-motion="reduce"] :is(.cz-crail, .cz-crail__card) { transition: none; animation: none; }
-@media (prefers-reduced-motion: reduce) {
-  :is(.cz-crail, .cz-crail__card) { transition: none; animation: none; }
-}

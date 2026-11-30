@@ -48,6 +48,3 @@
 @keyframes cz-skel-in { from { opacity: 0; } }
 
 :root[data-motion="reduce"] .cz-skel__block { animation: none; background: var(--skel-base); }
-@media (prefers-reduced-motion: reduce) {
-  .cz-skel__block { animation: none; background: var(--skel-base); }
-}

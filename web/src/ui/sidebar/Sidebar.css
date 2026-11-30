@@ -790,10 +790,6 @@
 .cz-agy-step__copy { display: inline-flex; align-items: center; gap: 5px; }
 :root[data-motion="reduce"] :is(.cz-sidebar__acct-check, .cz-acct-dlg__swap),
 :root[data-motion="reduce"] :is(.cz-sidebar__account-chev, .cz-acctq__fill) { animation: none; transition: none; }
-@media (prefers-reduced-motion: reduce) {
-  .cz-sidebar__acct-check, .cz-acct-dlg__swap { animation: none; }
-  .cz-sidebar__account-chev, .cz-acctq__fill { transition: none; }
-}
 
 /* 模型映射表（API 账号对话框内）
    宽：五列表格「角色 | 显示名称 | 实际请求模型 | 1M | 删除」，所有行共用 --mmap-cols，上下对齐；
@@ -1151,7 +1147,6 @@
   animation: cz-acctq-pulse 1.4s var(--ease) infinite;
 }
 @keyframes cz-acctq-pulse { 50% { opacity: .45; } }
-@media (prefers-reduced-motion: reduce) { .cz-acctq__skel { animation: none; } }
 :root[data-motion="reduce"] .cz-acctq__skel { animation: none; }
 
 /* ───── 账号弹层：模式切换 → Claude / API / Kiro 分组 → 分隔线 → Antigravity（仅展示）→ 管理账号 / 外观 ───── */
@@ -1463,10 +1458,6 @@
 .cz-acctq-lines--loading .cz-acctq__skel { height: 10px; border-radius: 3px; }
 @media (hover: none), (pointer: coarse) {
   .cz-acct-pick { min-height: 36px; }
-}
-@media (prefers-reduced-motion: reduce) {
-  .cz-acctq-brief--loading { animation: none; }
-  .cz-acct-pick .cz-sidebar__acct-tag, .cz-acct-pick .cz-acct-chip.is-danger, .cz-acct-card__badge { transition: none; }
 }
 :root[data-motion="reduce"] .cz-acctq-brief--loading { animation: none; }
 :root[data-motion="reduce"] :is(.cz-acct-pick .cz-sidebar__acct-tag, .cz-acct-pick .cz-acct-chip.is-danger, .cz-acct-card__badge) { transition: none; }

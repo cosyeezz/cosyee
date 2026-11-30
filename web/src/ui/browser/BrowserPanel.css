@@ -19,7 +19,7 @@
 /* 独立窗口：整个窗口就是浏览器，不要滑入动画 */
 .cz-br.is-window { animation: none; }
 @keyframes cz-br-in { from { opacity: 0; transform: translateX(12px); } }
-@media (prefers-reduced-motion: reduce) { .cz-br { animation: none; } }
+:root[data-motion="reduce"] .cz-br { animation: none; }
 
 html.cz-browser-docked .cz-shell { margin-right: var(--cz-browser-w); }
 body.cz-br-resizing { cursor: ew-resize; user-select: none; }
@@ -264,7 +264,7 @@ body.cz-br-resizing .cz-br__stage { pointer-events: none; }
   transition: opacity var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
 }
 @starting-style { .cz-brp__menu { opacity: 0; transform: translateY(-4px) scale(.98); } }
-@media (prefers-reduced-motion: reduce) { .cz-brp__menu { transition: none; } }
+:root[data-motion="reduce"] .cz-brp__menu { transition: none; }
 .cz-brp__cap { padding: var(--sp-1) var(--sp-2) var(--sp-2); color: var(--text-3); font-size: var(--fs-xs); }
 .cz-brp__row {
   display: flex;

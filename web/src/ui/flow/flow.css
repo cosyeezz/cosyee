@@ -94,9 +94,7 @@
   0%, 40% { box-shadow: 0 0 0 2px var(--accent); }
   100% { box-shadow: 0 0 0 2px transparent; }
 }
-@media (prefers-reduced-motion: reduce) {
-  .cz-flow__item.is-flash .cz-flow__bubble { animation: none; outline: 2px solid var(--accent); }
-}
+:root[data-motion="reduce"] .cz-flow__item.is-flash .cz-flow__bubble { animation: none; outline: 2px solid var(--accent); }
 
 /* ---------- 用户消息 ---------- */
 .cz-flow__user {

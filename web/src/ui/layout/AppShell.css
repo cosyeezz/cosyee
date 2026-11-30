@@ -223,8 +223,6 @@
 .cz-shell--narrow .cz-shell__header { grid-area: 1 / 2; }
 .cz-shell--narrow .cz-shell__trail,
 .cz-shell--narrow .cz-shell__expand--right { grid-area: 1 / 3; }
-@media (prefers-reduced-motion: reduce) {
-  .cz-shell--narrow .cz-shell__sidebar,
-  .cz-shell--narrow .cz-shell__context,
-  .cz-shell__scrim { transition-duration: 0s !important; transition-delay: 0s !important; }
-}
+:root[data-motion="reduce"] .cz-shell--narrow .cz-shell__sidebar,
+:root[data-motion="reduce"] .cz-shell--narrow .cz-shell__context,
+:root[data-motion="reduce"] .cz-shell__scrim { transition-duration: 0s !important; transition-delay: 0s !important; }

@@ -384,9 +384,6 @@
   0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--danger) 35%, transparent); }
   50% { box-shadow: 0 0 0 5px transparent; }
 }
-@media (prefers-reduced-motion: reduce) {
-  .cz-composer__btn.is-recording { animation: none; }
-}
 :root[data-motion="reduce"] .cz-composer__btn.is-recording { animation: none; }
 
 /* 通话中的电话按钮 */

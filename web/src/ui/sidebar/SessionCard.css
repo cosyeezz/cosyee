@@ -288,13 +288,3 @@
   animation: none !important;
   background: var(--skel-base);
 }
-@media (prefers-reduced-motion: reduce) {
-  :is(.cz-scard-pos, .cz-scard, .cz-scard__scroll, .cz-scard__content, .cz-scard__skel, .cz-scard__stagger) {
-    transition: none !important;
-    animation: none !important;
-  }
-  .cz-scard__skel-bar {
-    animation: none !important;
-    background: var(--skel-base);
-  }
-}

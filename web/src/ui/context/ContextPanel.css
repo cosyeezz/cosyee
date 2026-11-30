@@ -2079,7 +2079,3 @@ button.cz-ctx__usage-row:focus-visible { outline: 2px solid var(--accent); outli
 /* ───── 减少动效 ───── */
 :root[data-motion="reduce"] :is(.cz-ctx__reveal, .cz-ctx__chev, .cz-ctx__knob, .cz-ctx__knob::before, .cz-ctx__switch::before, .cz-ctx__row-name > .cz-ctx__chev, .cz-ctx__tgrp-head, .cz-ctx__tip, .cz-ctx__seg, .cz-ctx__mode svg, .cz-sub__panel, .cz-sub__stage, .cz-sub__agent) { transition: none; }
 :root[data-motion="reduce"] .cz-ctx__icon-btn.is-busy svg { animation: none; opacity: .5; }
-@media (prefers-reduced-motion: reduce) {
-  :is(.cz-ctx__reveal, .cz-ctx__chev, .cz-ctx__knob, .cz-ctx__knob::before, .cz-ctx__switch::before, .cz-ctx__row-name > .cz-ctx__chev, .cz-ctx__tgrp-head, .cz-ctx__tip, .cz-ctx__seg, .cz-ctx__mode svg, .cz-sub__panel, .cz-sub__stage, .cz-sub__agent) { transition: none; }
-  .cz-ctx__icon-btn.is-busy svg { animation: none; opacity: .5; }
-}
