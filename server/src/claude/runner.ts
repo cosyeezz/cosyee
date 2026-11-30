@@ -1005,6 +1005,8 @@ export class Runner {
     } else {
       this.injected.add(uuid);
       this.queueWrite(text, config, uuid, 'next');
+      // result 后正在等（例如等后台委派的完成通知）：按「有待执行的消息」重新计时，别让短轮询在 CLI 开轮前收尾
+      if (this.limbo) this.armLimbo();
     }
   }
 
@@ -1030,7 +1032,7 @@ export class Runner {
 
   private dropInjected(id: string): void {
     if (!this.takeInjected(id)) return;
-    if (this.limbo && this.queue.length === 0 && this.injected.size === 0 && this.awaitedTaskCount() === 0) this.finishTurn();
+    if (this.limbo && this.queue.length === 0 && this.injected.size === 0 && this.awaitedTaskCount() === 0 && !this.awaitingDelegates()) this.finishTurn();
   }
 
   private beginTurn(): void {
@@ -1091,7 +1093,7 @@ export class Runner {
   /** 排队的消息没有开始就结束了（撤回 / 作废 / 拒绝）。若正等它续轮、已无别的可等，收尾本轮 */
   private dropQueued(id: string): void {
     if (!this.takeQueued(id)) return;
-    if (this.limbo && this.queue.length === 0 && this.injected.size === 0 && this.awaitedTaskCount() === 0) this.finishTurn();
+    if (this.limbo && this.queue.length === 0 && this.injected.size === 0 && this.awaitedTaskCount() === 0 && !this.awaitingDelegates()) this.finishTurn();
   }
 
   /** command_lifecycle 帧：按 command_uuid 维护排队列表。帧本身不转发给前端 */
@@ -1811,9 +1813,9 @@ export class Runner {
     // steering 并入当前轮的消息在 result 之前就 started 了，不在列表里，不会误判。
     const more = this.queue.length > 0 || this.injected.size > 0;
     this.expectNext = more;
-    // 还有排队的消息 / 等结果类（awaited）后台任务：保持 running，等 CLI 自动续轮；
+    // 还有排队的消息 / 等结果类（awaited）后台任务 / 后台委派：保持 running，等 CLI 自动续轮（委派完成通知注入后续轮）；
     // 只剩常驻任务（如开发服务器）时直接收尾回到 idle
-    if (more || this.awaitedTaskCount() > 0) {
+    if (more || this.awaitedTaskCount() > 0 || this.awaitingDelegates()) {
       this.limbo = true;
       this.armLimbo();
       return;
@@ -1822,13 +1824,31 @@ export class Runner {
     this.finishTurn();
   }
 
-  /** limbo：result 已到，但还在等续轮。没有任务时短等，有等结果任务时长等，期间任何输出都会重新计时。 */
+  /**
+   * 是否在等后台委派：有运行中的后台委派，结束时会注入完成通知让 CLI 续轮，本轮保持进行中、只交付一次。
+   * 例外：本轮模型请求过压缩——照常收尾让压缩流程走，压缩后的续接轮再接着等。
+   */
+  private awaitingDelegates(): boolean {
+    if (this.turnCompactRequested) return false;
+    return (this.delegateJobs ?? this.localJobs)?.hasBackground() === true;
+  }
+
+  /**
+   * limbo：result 已到，但还在等续轮。没有任务时短等，有等结果任务时长等，期间任何输出都会重新计时。
+   * 只在等后台委派时按短间隔轮询：委派还在跑就继续等（委派自带超时），跑完后通知已注入（injected 非空）或确实没东西可等再收尾。
+   */
   private armLimbo(): void {
     this.clearLimbo();
-    const ms = this.awaitedTaskCount() > 0 || this.expectNext ? this.timings.limboBusyMs : this.timings.limboQuietMs;
+    const busy = this.awaitedTaskCount() > 0 || this.expectNext || this.injected.size > 0;
+    const ms = busy ? this.timings.limboBusyMs : this.timings.limboQuietMs;
     this.limboTimer = setTimeout(() => {
       this.limboTimer = null;
-      if (this.limbo) this.finishTurn();
+      if (!this.limbo) return;
+      if (this.awaitingDelegates()) {
+        this.armLimbo();
+        return;
+      }
+      this.finishTurn();
     }, ms);
   }
 

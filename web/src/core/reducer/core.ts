@@ -42,6 +42,8 @@ export interface Book {
   asyncSubs: Record<string, true>;
   /** 活跃的 CLI 后台任务表（task_id → 分类与描述） */
   bgTasks: Record<string, BackgroundTaskInfo>;
+  /** result 时仍在运行的后台委派（含更早轮发起的）：等它们的完成通知续轮，期间整轮保持进行中 */
+  bgDelegates: BackgroundTaskInfo[];
   /** 主代理本轮 CLI 内部「一回合」是否进行中（result 置 false，有主代理内容置 true） */
   inRound: boolean;
   /** 已收到成功的 result，但还有后台子代理/任务没结束，等它们结束再收尾 */
@@ -78,6 +80,7 @@ export function newBook(now = 0): Book {
     taskMap: {},
     asyncSubs: {},
     bgTasks: {},
+    bgDelegates: [],
     inRound: true,
     pending: false,
     seq: 0,
@@ -99,6 +102,7 @@ function cloneBook(b: Book): Book {
     taskMap: { ...b.taskMap },
     asyncSubs: { ...b.asyncSubs },
     bgTasks: { ...b.bgTasks },
+    bgDelegates: b.bgDelegates.slice(),
   };
 }
 
@@ -252,28 +256,49 @@ export function syncTurnBgTasks(d: Draft): void {
 
   if (d.book.pending && !d.book.inRound && isActive(d.turn)) {
     const awaited = awaitedTasksOf(d.book);
-    if (awaited.length > 0) {
-      d.turn.waitingTasks = awaited;
-    } else {
-      const subs = d.turn.subagents
-        .filter((r) => r.status === 'running' && !r.background)
-        .map((r): BackgroundTaskInfo => ({
-          id: r.taskId || r.toolUseId,
-          kind: 'awaited',
-          description: r.title || r.subagentType || '子代理',
-        }));
-      if (subs.length > 0) d.turn.waitingTasks = subs;
-      else delete d.turn.waitingTasks;
-    }
+    const base =
+      awaited.length > 0
+        ? awaited
+        : d.turn.subagents
+            .filter((r) => r.status === 'running' && !r.background)
+            .map((r): BackgroundTaskInfo => ({
+              id: r.taskId || r.toolUseId,
+              kind: 'awaited',
+              description: r.title || r.subagentType || '子代理',
+            }));
+    const ids = new Set(base.map((x) => x.id));
+    const list = [...base, ...d.book.bgDelegates.filter((x) => !ids.has(x.id))];
+    if (list.length > 0) d.turn.waitingTasks = list.map((x) => ({ ...x }));
+    else delete d.turn.waitingTasks;
   } else {
     delete d.turn.waitingTasks;
   }
 }
 
-/** 有 result 之后、等结果类（awaited）后台任务全部结束且没有新回合时，收尾；只剩常驻任务直接收尾 */
+/**
+ * 所有轮里仍在运行的后台委派（按 toolUseId 去重；后台委派的进度会复制进当前轮，取最新那份）。
+ * latest：当前轮的草稿，代替 turns 里的最后一轮。
+ */
+export function runningBgDelegates(turns: readonly Turn[], latest?: Turn): BackgroundTaskInfo[] {
+  const list = latest ? [...turns.slice(0, -1), latest] : turns;
+  const byId = new Map<string, BackgroundTaskInfo>();
+  for (const t of list) {
+    for (const r of t.subagents) {
+      if (!r.background || !isDelegateRun(r)) continue;
+      if (r.status === 'running') byId.set(r.toolUseId, { id: r.toolUseId, kind: 'awaited', description: r.title || r.subagentType || '委派' });
+      else byId.delete(r.toolUseId);
+    }
+  }
+  return [...byId.values()];
+}
+
+/**
+ * 有 result 之后、等结果类（awaited）后台任务全部结束且没有新回合时，收尾；只剩常驻任务直接收尾。
+ * 后台委派（bgDelegates）同样算等结果：完成通知注入后 CLI 续轮，续轮的 result 再收尾，只交付一次。
+ */
 export function maybeFinishPending(d: Draft): void {
   const b = d.book;
-  if (!b.pending || b.inRound || awaitedTasksOf(b).length > 0) {
+  if (!b.pending || b.inRound || awaitedTasksOf(b).length > 0 || b.bgDelegates.length > 0) {
     syncTurnBgTasks(d);
     return;
   }

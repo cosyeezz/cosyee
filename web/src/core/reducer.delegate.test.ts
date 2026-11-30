@@ -30,8 +30,10 @@ const job = (over: Partial<DelegateJobInfo> = {}): DelegateJobInfo => ({
 const play = (events: unknown[], s: ConvState = initState()): ConvState => applyEvents(s, events, NOW);
 const runOf = (s: ConvState, turn = s.turns.length - 1) => s.turns[turn]!.subagents.find((r) => r.toolUseId === D)!;
 
-/** 后台启动后主轮正常结束 */
-const launchedAndDone = (): ConvState => play([user('后台做一下'), call(), bgResult(), { type: 'assistant', parent_tool_use_id: null, message: { id: 'm2', role: 'assistant', content: [{ type: 'text', text: '已在后台启动' }] } }, done]);
+/** 后台启动后主轮 result 到达：主轮等后台委派（保持 running） */
+const launchedAndWaiting = (): ConvState => play([user('后台做一下'), call(), bgResult(), { type: 'assistant', parent_tool_use_id: null, message: { id: 'm2', role: 'assistant', content: [{ type: 'text', text: '已在后台启动' }] } }, done]);
+/** 主轮已结束（服务端放弃等待回到 idle，例如本轮请求了压缩 / 用户中断），后台委派仍在跑 */
+const launchedAndDone = (): ConvState => applyStatus(launchedAndWaiting(), 'idle', undefined, NOW);
 
 describe('后台委派：启动', () => {
   it('回执（DELEGATE_BG_MARKER）不结束子代理，也不当回答', () => {
@@ -48,9 +50,17 @@ describe('后台委派：启动', () => {
     expect(run.background).toBeUndefined();
   });
 
-  it('主轮 result 后主轮 done，后台委派仍在运行', () => {
+  it('主轮 result 后仍有后台委派在跑：主轮保持 running，状态行列出等待的委派', () => {
+    const s = launchedAndWaiting();
+    expect(s.turns[0]!.status).toBe('running');
+    expect(s.turns[0]!.waitingTasks).toEqual([{ id: D, kind: 'awaited', description: '重构登录页' }]);
+    expect(runOf(s)).toMatchObject({ status: 'running', background: true });
+  });
+
+  it('服务端回到 idle（放弃等待）时主轮收尾为 done，后台委派仍在运行', () => {
     const s = launchedAndDone();
     expect(s.turns[0]!.status).toBe('done');
+    expect(s.turns[0]!.waitingTasks).toBeUndefined();
     expect(runOf(s)).toMatchObject({ status: 'running', background: true });
   });
 
@@ -112,7 +122,11 @@ describe('后台委派：主轮结束后的进度', () => {
   });
 
   it('后台委派在更早的轮里：进度复制进当前轮，当前轮结束后不被它重开', () => {
-    const s0 = play([user('x'), call(), bgResult(), done, user('第二问'), { type: 'assistant', parent_tool_use_id: null, message: { id: 'm9', role: 'assistant', content: [{ type: 'text', text: '好' }] } }, done]);
+    const s1 = play([user('x'), call(), bgResult(), done, user('第二问'), { type: 'assistant', parent_tool_use_id: null, message: { id: 'm9', role: 'assistant', content: [{ type: 'text', text: '好' }] } }, done]);
+    // 更早轮里的后台委派同样让当前轮等待（例如压缩后的续接轮）
+    expect(s1.turns[1]!.status).toBe('running');
+    expect(s1.turns[1]!.waitingTasks?.map((x) => x.id)).toEqual([D]);
+    const s0 = applyStatus(s1, 'idle', undefined, NOW);
     expect(s0.turns[1]!.status).toBe('done');
     const s = play([progress('后台又吐了一段')], s0);
     expect(s.turns).toHaveLength(2);
@@ -157,14 +171,22 @@ describe('后台委派：主轮结束后的进度', () => {
     expect(runOf(play([...closers, stream({ type: 'message_start', message: { id: 'agy-t2' } })], stopped))).toMatchObject({ status: 'running', background: true });
   });
 
-  it('完成通知触发的 CLI 自启动轮：照常重开主轮（现有路径），后台委派不影响收尾', () => {
+  it('完成通知触发的续轮：同一轮继续，先前文字转为过程，只交付一次', () => {
+    const s0 = launchedAndWaiting();
+    // 委派做完（快照先到）：主轮仍在等续轮，不提前收尾，等待列表清空
+    const s1 = applyDelegates(s0, [job({ state: 'done', endedAt: 5 })], NOW);
+    expect(s1.turns[0]!.status).toBe('running');
+    expect(runOf(s1).status).toBe('done');
+    expect(s1.turns[0]!.waitingTasks).toBeUndefined();
+    // 通知注入后 CLI 续轮
     const s = play(
       [{ type: 'stream_event', parent_tool_use_id: null, event: { type: 'message_start', message: { id: 'm-n' } } }, { type: 'assistant', parent_tool_use_id: null, message: { id: 'm-n', role: 'assistant', content: [{ type: 'text', text: '后台那边做完了' }] } }, done],
-      launchedAndDone(),
+      s1,
     );
+    expect(s.turns).toHaveLength(1);
     expect(s.turns[0]!.status).toBe('done');
-    expect(s.turns[0]!.steps.some((x) => x.kind === 'text' && x.text === '后台那边做完了') || s.turns[0]!.answer === '后台那边做完了').toBe(true);
-    expect(runOf(s).status).toBe('running');
+    expect(s.turns[0]!.answer).toBe('后台那边做完了');
+    expect(s.turns[0]!.steps.some((x) => x.kind === 'text' && x.text === '已在后台启动')).toBe(true);
   });
 });
 

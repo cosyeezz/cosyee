@@ -24,6 +24,7 @@ import {
   isDelegateRun,
   makeTurn,
   maybeFinishPending,
+  runningBgDelegates,
   newBook,
   openDraft,
   persistentTasksOf,
@@ -415,6 +416,7 @@ function applyResult(s0: ConvState, e: Record<string, unknown>, now: number): Co
       // 成功：还有等结果类（awaited）后台子代理/任务在跑时先不结束，整轮保持进行中；
       // 只剩常驻任务（如开发服务器）时直接收尾为 done
       d.book.pending = true;
+      d.book.bgDelegates = runningBgDelegates(s.turns, d.turn);
       maybeFinishPending(d);
     }
   }

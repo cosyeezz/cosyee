@@ -4,7 +4,7 @@
 // 对外函数都是不可变更新：没变化的轮 / 运行保持原引用。
 
 import type { CachePoint, DelegateJobInfo, DelegateNotification, SubagentRun, Turn } from '@cosyee/shared';
-import { cloneTurn, finishTurn, type ConvState } from './core';
+import { cloneTurn, finishTurn, isActive, runningBgDelegates, syncTurnBgTasks, type ConvState } from './core';
 import { mergeCachePoints } from './cacheHit';
 
 /** 停止的任务：回答为空时给尾部加这个前缀，让人看出不是正常做完 */
@@ -42,6 +42,19 @@ function settle(run: SubagentRun, st: Settle, now: number, overwrite: boolean): 
 function settled(run: SubagentRun, st: Settle, overwrite: boolean): boolean {
   if (run.status !== st.status || run.turn.status !== st.status) return false;
   return !(st.answer && (overwrite || !run.turn.answer.trim()) && run.turn.answer !== st.answer);
+}
+
+/**
+ * 委派状态变了：若主轮正等后台委派（result 已到、pending），刷新簿记里的后台委派与状态行的等待列表。
+ * 委派都结束了也不在这里收尾——完成通知注入后 CLI 会续轮，由续轮的 result（或服务端回到 idle）收尾，只交付一次。
+ */
+function refreshWaiting(s: ConvState, turns: Turn[], now: number): ConvState {
+  const last = turns[turns.length - 1];
+  if (turns === s.turns || !s.book?.pending || !last || !isActive(last)) return turns === s.turns ? s : { ...s, turns };
+  const book = { ...s.book, bgDelegates: runningBgDelegates(turns) };
+  const turn: Turn = { ...last };
+  syncTurnBgTasks({ turn, book, now });
+  return { ...s, turns: [...turns.slice(0, -1), turn], book };
 }
 
 function mapTurns(turns: Turn[], fn: (r: SubagentRun) => SubagentRun): Turn[] {
@@ -96,7 +109,7 @@ export function applyDelegates(s: ConvState, jobs: DelegateJobInfo[], now: numbe
     settle(c, st, job.endedAt ?? now, false);
     return c;
   });
-  return turns === s.turns ? s : { ...s, turns };
+  return refreshWaiting(s, turns, now);
 }
 
 /** 现在的通知没有正文，出错时只有一行原因 */
@@ -114,7 +127,7 @@ export function applyDelegateNotification(s: ConvState, n: DelegateNotification,
     settle(c, st, now, true);
     return c;
   });
-  return turns === s.turns ? s : { ...s, turns };
+  return refreshWaiting(s, turns, now);
 }
 
 /**

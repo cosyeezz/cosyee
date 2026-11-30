@@ -1299,16 +1299,91 @@ describe('inject（委派任务完成通知）', () => {
   it('空闲回收：有后台委派任务时不回收，没有了才回收', () => {
     vi.useFakeTimers();
     const { r, anyR } = make({ idleMs: 1000 });
-    let bg = true;
+    let bg = false;
     anyR.delegateJobs = { hasBackground: () => bg };
     r.handleMessage(init);
     r.handleMessage(result); // finishTurn → armIdle(1000)
+    expect(r.status).toBe('idle');
+    bg = true; // 空闲期间又有后台委派（例如 delegate_send 续跑）
     vi.advanceTimersByTime(3500);
     expect(anyR.intentional).toBe(false);
     expect(r.alive).toBe(true);
     bg = false;
     vi.advanceTimersByTime(1000);
     expect(anyR.intentional).toBe(true);
+  });
+});
+
+describe('等后台委派：整轮保持进行中，完成通知续轮后只收尾一次', () => {
+  const frames = (writes: Json[]) => writes.filter((w) => w.type === 'user');
+  const text = (w: Json) => w.message.content[0].text;
+  it('result 时有后台委派：不回 idle；委派一直在跑就一直等（不受 limbo 超时影响）', () => {
+    vi.useFakeTimers();
+    const { r, anyR, log } = make();
+    let bg = true;
+    anyR.delegateJobs = { hasBackground: () => bg };
+    r.handleMessage(init);
+    r.handleMessage(result);
+    expect(r.status).toBe('running');
+    vi.advanceTimersByTime(60_000); // 远超 limboBusyMs
+    expect(r.status).toBe('running');
+    expect(log.turnEnds).toBe(0);
+    // 委派结束却没有续轮（例如通知注入失败）：下一次轮询收尾
+    bg = false;
+    vi.advanceTimersByTime(1000);
+    expect(r.status).toBe('idle');
+    expect(log.turnEnds).toBe(1);
+  });
+
+  it('委派完成后注入通知：CLI 续轮仍算同一轮，续轮 result 后收尾', async () => {
+    vi.useFakeTimers();
+    const { r, anyR, log, writes } = make();
+    let bg = true;
+    anyR.delegateJobs = { hasBackground: () => bg };
+    r.send('go', cfg, U1);
+    await vi.advanceTimersByTimeAsync(0);
+    r.handleMessage(init);
+    r.handleMessage(result);
+    expect(r.status).toBe('running');
+    bg = false;
+    r.inject('NOTE', cfg);
+    await vi.advanceTimersByTimeAsync(0);
+    const inj = frames(writes).find((w) => text(w) === 'NOTE')!;
+    expect(inj.priority).toBe('next');
+    // 注入后、开轮前轮询到期也不收尾
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(r.status).toBe('running');
+    r.handleMessage(echo(inj.uuid));
+    r.handleMessage(init);
+    r.handleMessage(asst);
+    expect(r.status).toBe('running');
+    r.handleMessage(result);
+    expect(r.status).toBe('idle');
+    expect(log.turnEnds).toBe(1);
+    expect(users(log.events).map((e) => e.id)).toEqual([U1]);
+  });
+
+  it('本轮请求过压缩：照常收尾让压缩流程走', () => {
+    const { r, anyR, log } = make();
+    anyR.delegateJobs = { hasBackground: () => true };
+    r.handleMessage(init);
+    anyR.turnCompactRequested = true;
+    r.handleMessage(result);
+    expect(r.status).toBe('idle');
+    expect(log.turnEnds).toBe(1);
+  });
+
+  it('等待期间用户中断：中断确认后收尾', async () => {
+    const { r, anyR, log, writes } = make();
+    anyR.delegateJobs = { hasBackground: () => true };
+    r.handleMessage(init);
+    r.handleMessage(result);
+    expect(r.status).toBe('running');
+    r.interrupt();
+    respond(r, writes, 'interrupt', {});
+    await flush();
+    expect(r.status).toBe('idle');
+    expect(log.turnEnds).toBe(1);
   });
 });
 
