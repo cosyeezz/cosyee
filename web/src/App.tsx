@@ -2,10 +2,14 @@
 // 调试自己的组件：新建 web/src/dev/<名字>.tsx（默认导出一个组件），打开 http://127.0.0.1:5173/?dev=<名字>
 import { lazy, Suspense } from 'react';
 import { MainApp } from './app/MainApp';
+import { BrowserWindowApp } from './ui/browser/BrowserWindowApp';
+import { isPopoutPage } from './ui/browser/popout';
 
 const devPages = import.meta.glob<{ default: React.ComponentType }>('./dev/*.tsx');
 
 export function App() {
+  // 内置浏览器的独立窗口（桌面端「在独立窗口中打开」）
+  if (isPopoutPage()) return <BrowserWindowApp />;
   const dev = new URLSearchParams(location.search).get('dev');
   if (dev) {
     const loader = devPages[`./dev/${dev}.tsx`];

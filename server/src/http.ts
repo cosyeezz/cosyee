@@ -694,6 +694,45 @@ export function createHandler(deps: HttpDeps) {
       } else await session(b).closeWindow();
       return sendJson(res, 200, { ok: true });
     }
+    // 标签页：新建（可带地址）/ 切换 / 关闭；标签页列表本身走画面推流
+    if (method === 'POST' && p === '/api/browser/tab') {
+      const b = await readJson(req);
+      const s = session(b);
+      if (b.action === 'new') {
+        if (b.url !== undefined && typeof b.url !== 'string') throw new HttpError(400, 'url 不合法');
+        return sendJson(res, 200, { targetId: await s.newTab(b.url || undefined) });
+      }
+      if (typeof b.targetId !== 'string') throw new HttpError(400, '缺少 targetId');
+      if (b.action === 'switch') await s.switchTab(b.targetId);
+      else if (b.action === 'close') await s.closeTab(b.targetId);
+      else throw new HttpError(400, 'action 不合法');
+      return sendJson(res, 200, { ok: true });
+    }
+    // 收藏夹和固定的标签页（每个身份一份）；改动都返回改完的整份
+    if (method === 'GET' && p === '/api/browser/marks') {
+      const q = new URL(req.url ?? '/', 'http://x').searchParams;
+      return sendJson(res, 200, browser.marks(q.get('profile') || undefined));
+    }
+    if (method === 'POST' && p === '/api/browser/bookmarks') {
+      const b = await readJson(req);
+      return sendJson(res, 200, browser.addBookmark(profileOf(b), b.url, b.title));
+    }
+    if (method === 'POST' && p === '/api/browser/bookmarks/delete') {
+      const b = await readJson(req);
+      return sendJson(res, 200, browser.removeBookmark(profileOf(b), b.id));
+    }
+    if (method === 'POST' && p === '/api/browser/pins') {
+      const b = await readJson(req);
+      return sendJson(res, 200, browser.addPin(profileOf(b), b.targetId, b.url, b.title));
+    }
+    if (method === 'POST' && p === '/api/browser/pins/delete') {
+      const b = await readJson(req);
+      return sendJson(res, 200, browser.removePin(profileOf(b), b.id));
+    }
+    if (method === 'POST' && p === '/api/browser/pins/open') {
+      const b = await readJson(req);
+      return sendJson(res, 200, await browser.openPin(profileOf(b), b.id));
+    }
     if (method === 'POST' && p === '/api/browser/nav') {
       const b = await readJson(req);
       const action = b.action;

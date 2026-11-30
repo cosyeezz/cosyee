@@ -667,6 +667,32 @@ export interface BrowserPickResult {
 export interface BrowserHistoryItem {
   url: string;
   title: string;
+  /** 来自收藏夹（排在历史前面） */
+  bookmark?: boolean;
+}
+
+/** 收藏夹里的一项（每个身份一份） */
+export interface BrowserBookmark {
+  id: string;
+  url: string;
+  title: string;
+}
+
+/**
+ * 固定的标签页（每个身份一份，重启后还在）。targetId 是它当前对应的浏览器标签页（CDP targetId）；
+ * 浏览器重启后标签页没了，targetId 对不上任何标签页，点一下按 url 重新打开
+ */
+export interface BrowserPin {
+  id: string;
+  url: string;
+  title: string;
+  targetId: string | null;
+}
+
+/** GET /api/browser/marks：收藏夹和固定的标签页 */
+export interface BrowserMarks {
+  bookmarks: BrowserBookmark[];
+  pins: BrowserPin[];
 }
 
 export interface ComponentList {

@@ -1,14 +1,17 @@
 // 内置浏览器面板（agent-browser 驱动的 cosyee 专用 Chrome，登录状态长期保存）。
 // 宽屏时停靠在窗口右侧，把主界面往左挤（输入框始终可见，抓到的元素直接进输入框）；窄屏 / 最大化时铺满。
+// 桌面端还能弹出成独立窗口（mode='window'，见 popout.ts）：抓到的元素经 BroadcastChannel 送回主窗口的输入框。
 // 登录窗口：Google 等网站拦截内置（无界面、被自动化控制的）浏览器的登录，这时在本机桌面用同一个身份打开有界面的 Chrome 登录，
 // 用户登录好后点「登录完成」：窗口正常退出（Cookie 写盘）后回到这里，登录状态是同一份。窗口开着时面板只显示提示。
 // 什么时候用窗口由用户决定，不按网址自动判断。
 // 抓取模式：悬停高亮元素，点击后服务端生成一行定位文字（唯一选择器 / 文字 / 页面 / 身份），按附件标签插进输入框，发送时就是这行文字。
+// 多标签页、固定的标签页和收藏夹见 BrowserTabs.tsx；地址栏右边的星标收藏 / 取消收藏当前页。
 import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import type { BrowserHistoryItem, BrowserPickResult, BrowserProfileStatus, BrowserStatus } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { Icon } from '../icons/Icon';
 import { NARROW_QUERY, useMediaQuery } from '../layout/useMediaQuery';
+import { BookmarksBar, BrowserTabs, useBrowserMarks } from './BrowserTabs';
 import { BrowserView } from './BrowserView';
 import type { BrowserLink } from './links';
 import { ProfileMenu } from './ProfileMenu';
@@ -41,16 +44,23 @@ function readWidth(): number {
 }
 
 export interface BrowserPanelProps {
-  onClose: () => void;
-  /** 抓到元素：插进输入框；输入框当前不可用时返回 false */
-  onPick: (r: BrowserPickResult) => boolean;
+  /** 'panel'：主窗口里的停靠面板；'window'：独立窗口（popout.ts），铺满整个窗口，没有最大化 / 关闭按钮（用系统标题栏关） */
+  mode?: 'panel' | 'window';
+  onClose?: () => void;
+  /** 抓到元素：插进输入框；输入框当前不可用时返回 false（独立窗口里要等主窗口回复，所以可以是 Promise） */
+  onPick: (r: BrowserPickResult) => boolean | Promise<boolean>;
   /** 应用里点的链接：在当前身份的活动页里打开（seq 变了才打开） */
   link?: BrowserLink | null;
+  /** 面板模式：弹出成独立窗口（桌面端才有） */
+  onPopout?: () => void;
+  /** 独立窗口模式：停靠回主窗口；主窗口没有响应时返回 false */
+  onDock?: () => Promise<boolean>;
 }
 
-export function BrowserPanel({ onClose, onPick, link }: BrowserPanelProps) {
+export function BrowserPanel({ mode = 'panel', onClose, onPick, link, onPopout, onDock }: BrowserPanelProps) {
+  const isWindow = mode === 'window';
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const narrow = useMediaQuery(NARROW_QUERY);
+  const narrow = useMediaQuery(NARROW_QUERY) && !isWindow;
   const [status, setStatus] = useState<BrowserStatus | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
   const [installing, setInstalling] = useState(false);
@@ -105,6 +115,9 @@ export function BrowserPanel({ onClose, onPick, link }: BrowserPanelProps) {
 
   const stream = useBrowserStream(canvasRef, profile, !!status?.installed);
   const { tab, windowed, reconnect } = stream;
+  const [marks, setMarks] = useBrowserMarks(profile, installed);
+  const urlRef = useRef<HTMLInputElement>(null);
+  const focusUrl = useCallback(() => urlRef.current?.focus(), []);
 
   // 登录窗口：状态里的 window 是准的；推流先一步收到 cosyee_window 时立刻刷新状态
   const statusWindow = profiles?.find((p) => p.id === profile)?.window === true;
@@ -188,8 +201,8 @@ export function BrowserPanel({ onClose, onPick, link }: BrowserPanelProps) {
   }, [loadStatus, say]);
 
 
-  // 停靠：主界面右边让出面板宽度
-  const docked = !narrow && !maximized;
+  // 停靠：主界面右边让出面板宽度（独立窗口里没有主界面，铺满）
+  const docked = !isWindow && !narrow && !maximized;
   useEffect(() => {
     const root = document.documentElement;
     root.classList.toggle('cz-browser-docked', docked);
@@ -290,17 +303,57 @@ export function BrowserPanel({ onClose, onPick, link }: BrowserPanelProps) {
     api.browserNav(profile, action).catch((e: unknown) => say(msg(e), true));
   };
 
+  // 星标：收藏 / 取消收藏当前页（只有 http(s) 页面能收藏）
+  const pageUrl = tab && /^https?:\/\//i.test(tab.url) ? tab.url : null;
+  const bookmark = pageUrl ? marks?.bookmarks.find((b) => b.url === pageUrl) : undefined;
+  const [starBusy, setStarBusy] = useState(false);
+  const toggleStar = async () => {
+    if (!pageUrl || !tab) return;
+    setStarBusy(true);
+    try {
+      setMarks(bookmark ? await api.browserRemoveBookmark(profile, bookmark.id) : await api.browserAddBookmark(profile, pageUrl, tab.title));
+      say(bookmark ? '已取消收藏' : '已加入收藏栏');
+    } catch (e) {
+      say(msg(e), true);
+    } finally {
+      setStarBusy(false);
+    }
+  };
+
   const onPicked = useCallback((r: BrowserPickResult) => {
     const tag = r.element.tag.toLowerCase();
-    if (onPick(r)) say(`已加入输入框：<${tag}>`);
-    else say('输入框当前不可用，元素没有加入', true);
-  }, [onPick, say]);
+    void Promise.resolve(onPick(r)).then(
+      (ok) => (ok ? say(`已加入${isWindow ? '主窗口的' : ''}输入框：<${tag}>`) : say(isWindow ? '主窗口的输入框当前不可用（或主窗口已关闭），元素没有加入' : '输入框当前不可用，元素没有加入', true)),
+      () => say('元素没有加入输入框', true),
+    );
+  }, [onPick, say, isWindow]);
+  const [docking, setDocking] = useState(false);
+  const dock = useCallback(async () => {
+    if (!onDock) return;
+    setDocking(true);
+    try {
+      if (!(await onDock())) say('主窗口没有响应（可能已关闭），没能停靠回去', true);
+    } finally {
+      setDocking(false);
+    }
+  }, [onDock, say]);
   const cancelCapture = useCallback(() => setCapture(false), []);
 
-  const cls = `cz-br${docked ? ' is-docked' : ' is-full'}`;
+  const cls = `cz-br${docked ? ' is-docked' : ' is-full'}${isWindow ? ' is-window' : ''}`;
   return (
     <section className={cls} style={docked ? { width } : undefined} aria-label="内置浏览器">
       {docked && <div className="cz-br__resize" onPointerDown={onResizeDown} aria-hidden="true" />}
+      {installed && (
+        <BrowserTabs
+          profile={profile}
+          tabs={stream.tabs}
+          marks={marks}
+          onMarks={setMarks}
+          disabled={inWindow || stream.state !== 'open'}
+          onError={onError}
+          onNewBlank={focusUrl}
+        />
+      )}
       <header className="cz-br__bar">
         <button type="button" className="cz-br__btn" title="后退" aria-label="后退" disabled={!installed} onClick={() => nav('back')}>
           <Icon name="arrow-left" size={15} />
@@ -323,6 +376,7 @@ export function BrowserPanel({ onClose, onPick, link }: BrowserPanelProps) {
           }}
         >
           <input
+            ref={urlRef}
             value={url}
             disabled={!installed}
             placeholder="输入网址或搜索"
@@ -368,9 +422,26 @@ export function BrowserPanel({ onClose, onPick, link }: BrowserPanelProps) {
               }
             }}
           />
-          {loading && <span className="cz-br__spin" aria-label="正在打开" />}
+          {loading ? (
+            <span className="cz-br__spin" aria-label="正在打开" />
+          ) : (
+            pageUrl &&
+            !editing && (
+              <button
+                type="button"
+                className={`cz-br__star${bookmark ? ' is-on' : ''}`}
+                title={bookmark ? '取消收藏' : '收藏这个页面'}
+                aria-label={bookmark ? '取消收藏' : '收藏这个页面'}
+                aria-pressed={!!bookmark}
+                disabled={starBusy || !marks}
+                onClick={() => void toggleStar()}
+              >
+                <Icon name={bookmark ? 'star-on' : 'star'} size={14} />
+              </button>
+            )
+          )}
           {showSuggest && (
-            <ul className="cz-br__suggest" id="cz-br-suggest" role="listbox" aria-label="历史记录">
+            <ul className="cz-br__suggest" id="cz-br-suggest" role="listbox" aria-label="收藏和历史记录">
               {suggest.map((item, i) => (
                 <li
                   key={item.url}
@@ -383,7 +454,10 @@ export function BrowserPanel({ onClose, onPick, link }: BrowserPanelProps) {
                   onMouseEnter={() => setActive(i)}
                   onClick={() => pickSuggest(item)}
                 >
-                  <span className="cz-br__suggest-title">{item.title || item.url}</span>
+                  <span className="cz-br__suggest-title">
+                    {item.bookmark && <Icon name="star-on" size={11} className="cz-br__suggest-star" title="收藏" />}
+                    {item.title || item.url}
+                  </span>
                   {item.title && <span className="cz-br__suggest-url">{item.url}</span>}
                 </li>
               ))}
@@ -413,15 +487,33 @@ export function BrowserPanel({ onClose, onPick, link }: BrowserPanelProps) {
           <Icon name="pick" size={15} />
           <span>抓取</span>
         </button>
-        {!narrow && (
-          <button type="button" className="cz-br__btn" title={maximized ? '还原' : '最大化'} aria-label={maximized ? '还原' : '最大化'} onClick={() => setMaximized((m) => !m)}>
-            <Icon name={maximized ? 'window-restore' : 'maximize'} size={15} />
-          </button>
+        {isWindow ? (
+          onDock && (
+            <button type="button" className="cz-br__btn" title="停靠回主窗口" aria-label="停靠回主窗口" disabled={docking} onClick={() => void dock()}>
+              <Icon name="dock-in" size={15} />
+            </button>
+          )
+        ) : (
+          <>
+            {onPopout && (
+              <button type="button" className="cz-br__btn" title="在独立窗口中打开（可以拖到别的屏幕）" aria-label="在独立窗口中打开" onClick={onPopout}>
+                <Icon name="pop-out" size={15} />
+              </button>
+            )}
+            {!narrow && (
+              <button type="button" className="cz-br__btn" title={maximized ? '还原' : '最大化'} aria-label={maximized ? '还原' : '最大化'} onClick={() => setMaximized((m) => !m)}>
+                <Icon name={maximized ? 'window-restore' : 'maximize'} size={15} />
+              </button>
+            )}
+            <button type="button" className="cz-br__btn" title={`关闭（${MAC_TOGGLE}）`} aria-label="关闭浏览器" onClick={onClose}>
+              <Icon name="close" size={15} />
+            </button>
+          </>
         )}
-        <button type="button" className="cz-br__btn" title={`关闭（${MAC_TOGGLE}）`} aria-label="关闭浏览器" onClick={onClose}>
-          <Icon name="close" size={15} />
-        </button>
       </header>
+      {installed && marks && (
+        <BookmarksBar profile={profile} bookmarks={marks.bookmarks} onMarks={setMarks} disabled={inWindow} onOpen={(u) => void open(u)} onError={onError} />
+      )}
       {capture && <div className="cz-br__hint">抓取模式：移到元素上查看范围，点击加入输入框 · Esc 退出</div>}
       <div className="cz-br__body">
         {statusError ? (

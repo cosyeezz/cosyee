@@ -1,6 +1,6 @@
 // 前端访问后端的唯一入口。UI 组件只调用这里的函数；开发阶段可以用 web/src/mock 下的数据代替。
 import type {
-  AgyAccountList, BrowserHistoryItem, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, AccountMode, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, LedgerBackend, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SkillContent, SkillMode, SpeechKind, SpeechStatus, SubagentConfig, SubagentState, TtsPrepared, SubagentCost, ToolStats, UsageInfo, VideoSettings, VideoStatus, Workspace,
+  AgyAccountList, BrowserHistoryItem, BrowserMarks, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, AccountMode, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, LedgerBackend, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SkillContent, SkillMode, SpeechKind, SpeechStatus, SubagentConfig, SubagentState, TtsPrepared, SubagentCost, ToolStats, UsageInfo, VideoSettings, VideoStatus, Workspace,
 } from '@cosyee/shared';
 import { localPathHref } from '@cosyee/shared';
 import type {
@@ -315,6 +315,16 @@ export const api = {
     req<{ ok: true }>('POST', '/api/browser/viewport', { profile, width, height, scale }),
   browserHover: (profile: string, x: number, y: number) => req<BrowserHover | null>('POST', '/api/browser/hover', { profile, x, y }),
   browserPick: (profile: string, x: number, y: number) => req<BrowserPickResult>('POST', '/api/browser/pick', { profile, x, y }),
+  /** 标签页：新建（可带地址）/ 切换 / 关闭 */
+  browserTabNew: (profile: string, url?: string) => req<{ targetId: string }>('POST', '/api/browser/tab', { profile, action: 'new', url }),
+  browserTab: (profile: string, action: 'switch' | 'close', targetId: string) => req<{ ok: true }>('POST', '/api/browser/tab', { profile, action, targetId }),
+  /** 收藏夹和固定的标签页（每个身份一份；改动都返回改完的整份） */
+  browserMarks: (profile: string) => req<BrowserMarks>('GET', `/api/browser/marks?profile=${encodeURIComponent(profile)}`),
+  browserAddBookmark: (profile: string, url: string, title: string) => req<BrowserMarks>('POST', '/api/browser/bookmarks', { profile, url, title }),
+  browserRemoveBookmark: (profile: string, id: string) => req<BrowserMarks>('POST', '/api/browser/bookmarks/delete', { profile, id }),
+  browserAddPin: (profile: string, targetId: string, url: string, title: string) => req<BrowserMarks>('POST', '/api/browser/pins', { profile, targetId, url, title }),
+  browserRemovePin: (profile: string, id: string) => req<BrowserMarks>('POST', '/api/browser/pins/delete', { profile, id }),
+  browserOpenPin: (profile: string, id: string) => req<BrowserMarks>('POST', '/api/browser/pins/open', { profile, id }),
   browserStreamUrl: (profile: string) => `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/browser/stream?profile=${encodeURIComponent(profile)}`,
   /** 按文件名读抓取的元素（会话流里历史标签用）；name 是 element-….md / element-….png */
   elementInfo: (name: string) => req<PreviewInfo>('GET', `/api/browser/elements/${encodeURIComponent(name)}/info`),

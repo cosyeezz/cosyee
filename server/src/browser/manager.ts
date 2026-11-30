@@ -8,13 +8,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { WebSocket } from 'ws';
-import type { BrowserHistoryItem, BrowserHover, BrowserProfile, BrowserProfileStatus, BrowserStatus } from '@cosyee/shared';
+import type { BrowserHistoryItem, BrowserHover, BrowserMarks, BrowserProfile, BrowserProfileStatus, BrowserStatus } from '@cosyee/shared';
 import { cosyeeHome } from '../paths.js';
 import { HttpError } from '../workspaces.js';
 import type { BrowserInstall } from './install.js';
 import { parseRawPick, pickScript, type RawPick } from './elements.js';
 import { cdpCall, hasBackgroundTargets, isBackgroundTarget } from './cdpTab.js';
 import { searchHistory } from './history.js';
+import { MarksStore, placeholderTitle, TARGET_ID, type LiveTab } from './marks.js';
 import { CHROME_ARGS } from './skill.js';
 import { findChrome, LoginWindow, WINDOW_MARKER } from './window.js';
 
@@ -28,6 +29,8 @@ const MAX_NAME = 32;
 const CMD_TIMEOUT_MS = 30_000;
 const OPEN_TIMEOUT_MS = 60_000;
 const KEEPALIVE_MS = 5 * 60_000;
+/** 页面跳转后隔多久去取标题（等页面加载出标题），还是占位就再等一轮 */
+const TITLE_DELAYS_MS = [1500, 4000];
 /** 前端可以发给浏览器的消息类型（其余丢弃） */
 const INPUT_TYPES = new Set(['input_mouse', 'input_keyboard', 'input_touch', 'ack']);
 const CLIENT_MSG_MAX = 64 * 1024;
@@ -137,6 +140,51 @@ interface SessionOptions {
   profileDir: string;
   /** 改好的 UA（各身份共用一份） */
   uaFile: string;
+  /** 这个身份的收藏夹和固定的标签页 */
+  marks: MarksStore;
+}
+
+/** 推流 / tab list 里的标签页 → 只留页面（不含 worker 之类） */
+export function liveTabs(tabs: unknown): (LiveTab & { active: boolean })[] {
+  if (!Array.isArray(tabs)) return [];
+  return (tabs as Record<string, unknown>[])
+    .filter((t) => t && (t.type === undefined || t.type === 'page') && typeof t.targetId === 'string' && TARGET_ID.test(t.targetId))
+    .map((t) => ({
+      targetId: String(t.targetId),
+      url: typeof t.url === 'string' ? t.url : '',
+      title: typeof t.title === 'string' ? t.title : '',
+      active: t.active === true,
+    }));
+}
+
+/**
+ * 推流消息里的标签页信息：tabs 是整个列表，url 是活动页的主框架跳转（页面里点链接只有这条，没有 tabs）。
+ * 画面帧很大，先按字符串粗筛再解析
+ */
+function tabsMessage(s: string): { tabs: ReturnType<typeof liveTabs> } | { url: string } | null {
+  if (s.length > 64 * 1024 || !/"type":\s*"(tabs|url)"/.test(s)) return null;
+  try {
+    const m = JSON.parse(s) as { type?: unknown; tabs?: unknown; url?: unknown };
+    if (m.type === 'tabs') return { tabs: liveTabs(m.tabs) };
+    if (m.type === 'url' && typeof m.url === 'string') return { url: m.url };
+  } catch { /* 不是 JSON */ }
+  return null;
+}
+
+/** ws://127.0.0.1:端口/devtools/browser/… → http://127.0.0.1:端口 */
+export function cdpHttpBase(cdpUrl: string): string {
+  const u = new URL(cdpUrl);
+  return `http://${u.host}`;
+}
+
+/** Chrome /json/list 里的页面（标题是 Chrome 自己的，加载完就是真标题） */
+export function cdpPages(list: unknown): LiveTab[] {
+  if (!Array.isArray(list)) return [];
+  return (list as Record<string, unknown>[]).flatMap((t) =>
+    t && t.type === 'page' && typeof t.id === 'string' && TARGET_ID.test(t.id) && typeof t.url === 'string'
+      ? [{ targetId: t.id, url: t.url, title: typeof t.title === 'string' ? t.title : '' }]
+      : [],
+  );
 }
 
 export interface BrowserCookie {
@@ -156,6 +204,15 @@ export class BrowserSession {
   private started = false;
   private ua: string | null = null;
   private lastViewport = '';
+  /** 推流里最后看到的活动标签页：换了就把视口重设一遍（新开的标签页不一定沿用视口） */
+  private activeTab: string | null = null;
+  /**
+   * 标签页标题：agent-browser 的 tabs 消息里标题一直是去掉协议的地址，url 消息不带标题，
+   * 所以另外从 Chrome 的 DevTools 列表（/json/list）取，用 cosyee_titles 消息推给面板
+   */
+  private titlesTimer: NodeJS.Timeout | null = null;
+  private cdpHttp: string | null = null;
+  private cdpLookupAt = 0;
   private hoverBusy = false;
   private hoverNext: { x: number; y: number; resolve: (v: BrowserHover | null) => void } | null = null;
   private clients = new Set<WebSocket>();
@@ -300,6 +357,7 @@ export class BrowserSession {
       // 不看 started：服务重启后 agent-browser 的后台进程和无界面 Chrome 还在，started 却是 false。没在运行时 close 也是成功
       await this.exec(['close'], CMD_TIMEOUT_MS).catch(() => ({}));
       this.started = false;
+      this.cdpHttp = null;
       this.lastViewport = '';
       try {
         await w.start(url);
@@ -350,8 +408,17 @@ export class BrowserSession {
     // 只有查活动页和 CDP 地址在队列里（各约 10ms），跳转本身不占队列
     const target = await this.serial(() => this.cdpTarget()).catch(() => null);
     if (!target) return viaCli();
+    return this.navigate(target, url, viaCli);
+  }
+
+  /** 让指定的标签页跳到 url（已规范化）；CDP 没发出去时调 fallback */
+  private async navigate(
+    target: { cdpUrl: string; targetId: string },
+    url: string,
+    fallback: () => Promise<{ url: string | null; title: string | null }>,
+  ): Promise<{ url: string | null; title: string | null }> {
     const r = await cdpNavigate(target.cdpUrl, target.targetId, url);
-    if (!r) return viaCli();
+    if (!r) return fallback();
     this.last = { url, title: null };
     // ERR_ABORTED：被紧接着的另一次跳转顶掉了，不算失败
     if (r.errorText && !/ERR_ABORTED/.test(r.errorText)) throw new HttpError(502, `打开失败：${r.errorText.slice(0, 200)}`);
@@ -427,7 +494,60 @@ export class BrowserSession {
     if (typeof targetId !== 'string' || !targetId) return null;
     const cdpUrl = await this.fetchCdpUrl();
     if (!cdpUrl) return null;
+    this.cdpHttp = cdpHttpBase(cdpUrl);
     return { cdpUrl, targetId };
+  }
+
+  /** 所有标签页（tab list 会在浏览器没启动时先启动它） */
+  listTabs(): Promise<LiveTab[]> {
+    return this.serial(async () => liveTabs((await this.run(['tab', 'list'], OPEN_TIMEOUT_MS)).tabs));
+  }
+
+  /**
+   * 新标签页（成为活动页）。tab new 带地址时要等整页加载完才返回，所以先开空白页，再用 CDP 让这个标签页跳过去。
+   * 返回新标签页的 targetId
+   */
+  async newTab(input?: string): Promise<string> {
+    const url = input ? normalizeUrl(input) : null;
+    const { targetId, cdpUrl } = await this.serial(async () => {
+      const d = await this.run(['tab', 'new'], OPEN_TIMEOUT_MS);
+      const id = typeof d.targetId === 'string' && TARGET_ID.test(d.targetId) ? d.targetId : null;
+      if (!id) throw new HttpError(502, '新建标签页失败');
+      const cdp = url ? (await this.run(['get', 'cdp-url'])).cdpUrl : null;
+      const cdpUrl = typeof cdp === 'string' && LOCAL_CDP.test(cdp) ? cdp : null;
+      if (cdpUrl) this.cdpHttp = cdpHttpBase(cdpUrl);
+      return { targetId: id, cdpUrl };
+    });
+    if (url) {
+      const viaCli = () =>
+        this.serial(async () => {
+          await this.run(['tab', targetId]);
+          this.remember(await this.run(['open', '--', url], OPEN_TIMEOUT_MS));
+          return { ...this.last };
+        });
+      if (cdpUrl) await this.navigate({ cdpUrl, targetId }, url, viaCli);
+      else await viaCli();
+    }
+    return targetId;
+  }
+
+  /** 切到标签页 */
+  switchTab(targetId: string): Promise<void> {
+    if (!TARGET_ID.test(targetId)) return Promise.reject(new HttpError(400, '标签页无效'));
+    return this.serial(async () => {
+      this.remember(await this.run(['tab', targetId]));
+    });
+  }
+
+  /** 关掉标签页；是最后一个时先开一个空白页（浏览器里总要留一个标签页） */
+  closeTab(targetId: string): Promise<void> {
+    if (!TARGET_ID.test(targetId)) return Promise.reject(new HttpError(400, '标签页无效'));
+    return this.serial(async () => {
+      const tabs = liveTabs((await this.run(['tab', 'list'], OPEN_TIMEOUT_MS)).tabs);
+      if (!tabs.some((t) => t.targetId === targetId)) return;
+      if (tabs.length <= 1) await this.run(['tab', 'new']);
+      await this.run(['tab', 'close', targetId]);
+    });
   }
 
   nav(action: 'back' | 'forward' | 'reload'): Promise<void> {
@@ -452,6 +572,13 @@ export class BrowserSession {
       await this.run(['set', 'viewport', '--', String(w), String(h), String(s)]);
       this.lastViewport = key;
     });
+  }
+
+  /** 按记下的视口再设一遍（切换 / 新开标签页之后） */
+  private reapplyViewport(): void {
+    const m = /^(\d+)x(\d+)@(\d)$/.exec(this.lastViewport);
+    if (!m || this.win) return;
+    void this.serial(() => this.run(['set', 'viewport', '--', m[1], m[2], m[3]])).catch(() => { /* 下次面板改大小时再设 */ });
   }
 
   /** 抓取模式悬停：返回指针下元素的矩形；只保留一个进行中的请求，新的顶掉旧的 */
@@ -503,6 +630,7 @@ export class BrowserSession {
     if (!this.started || !this.binPath()) return;
     await this.serial(() => this.exec(['close'], CMD_TIMEOUT_MS).catch(() => ({})));
     this.started = false;
+    this.cdpHttp = null;
     this.lastViewport = '';
   }
 
@@ -542,12 +670,14 @@ export class BrowserSession {
     if (client.readyState !== WebSocket.OPEN) return cleanup();
     upstream = new WebSocket(`ws://127.0.0.1:${port}/?maxFps=30&pacing=ack`, { maxPayload: 32 * 1024 * 1024 });
     upstream.on('message', (data, isBinary) => {
-      if (client.readyState !== WebSocket.OPEN) return;
-      if (!isBinary && hasBackgroundTargets()) {
-        client.send(filterStreamTabsMessage(String(data)), { binary: false });
+      if (isBinary) {
+        if (client.readyState === WebSocket.OPEN) client.send(data, { binary: true });
         return;
       }
-      client.send(data, { binary: isBinary });
+      // 后台标签（视频理解等临时开的）不给前端看，也不记到固定页签上
+      const s = hasBackgroundTargets() ? filterStreamTabsMessage(String(data)) : String(data);
+      if (client.readyState === WebSocket.OPEN) client.send(s, { binary: false });
+      this.trackTabs(s);
     });
     upstream.on('close', cleanup);
     upstream.on('error', cleanup);
@@ -564,6 +694,75 @@ export class BrowserSession {
       if (!m || typeof m !== 'object' || !INPUT_TYPES.has(String((m as { type?: unknown }).type))) return;
       upstream.send(s);
     });
+  }
+
+  /** 标签页列表变了：固定的标签页跟着记下最后的地址和标题（多个窗口在看时每条消息都会收到多份，内容没变不写盘） */
+  private trackTabs(s: string): void {
+    const msg = tabsMessage(s);
+    if (!msg) return;
+    if ('url' in msg) {
+      if (!this.activeTab) return;
+      try {
+        this.opts.marks.track([{ targetId: this.activeTab, url: msg.url, title: '' }]);
+      } catch { /* 写盘失败：下次再记 */ }
+      this.titlesSoon(TITLE_DELAYS_MS);
+      return;
+    }
+    const tabs = msg.tabs;
+    const active = tabs.find((t) => t.active)?.targetId ?? null;
+    if (active && active !== this.activeTab) {
+      const first = this.activeTab === null;
+      this.activeTab = active;
+      if (!first) this.reapplyViewport();
+    }
+    try {
+      this.opts.marks.track(tabs);
+    } catch { /* 写盘失败：下次再记 */ }
+    this.titlesSoon([200]);
+  }
+
+  /** 过一会儿取一次标题；delays 后面的是标题还没出来时的重试（新的消息会顶掉还没到点的） */
+  private titlesSoon(delays: number[]): void {
+    if (this.titlesTimer) clearTimeout(this.titlesTimer);
+    const [ms, ...more] = delays;
+    if (ms === undefined) return;
+    this.titlesTimer = setTimeout(() => {
+      this.titlesTimer = null;
+      void this.pushTitles().then((pending) => {
+        if (pending && more.length && !this.titlesTimer) this.titlesSoon(more);
+      });
+    }, ms);
+    this.titlesTimer.unref?.();
+  }
+
+  /** 从 Chrome 取标签页标题推给面板、记到固定的标签页上；返回是否还有页面没出标题 */
+  private async pushTitles(): Promise<boolean> {
+    if (this.clients.size === 0 || this.win) return false;
+    if (!this.cdpHttp) {
+      // get cdp-url 本身也会让推流发 tabs 消息，限一下频率，免得来回触发
+      if (Date.now() - this.cdpLookupAt < 10_000) return false;
+      this.cdpLookupAt = Date.now();
+      try {
+        const u = (await this.serial(() => this.run(['get', 'cdp-url']))).cdpUrl;
+        if (typeof u === 'string' && LOCAL_CDP.test(u)) this.cdpHttp = cdpHttpBase(u);
+      } catch { /* 下次再说 */ }
+      if (!this.cdpHttp) return false;
+    }
+    let pages: LiveTab[];
+    try {
+      const r = await fetch(`${this.cdpHttp}/json/list`, { signal: AbortSignal.timeout(2000) });
+      if (!r.ok) throw new Error(String(r.status));
+      pages = cdpPages(await r.json()).filter((p) => !isBackgroundTarget(p.targetId));
+    } catch {
+      this.cdpHttp = null; // 浏览器重启过，端口变了
+      return false;
+    }
+    const msg = JSON.stringify({ type: 'cosyee_titles', tabs: pages });
+    for (const c of this.clients) if (c.readyState === WebSocket.OPEN) c.send(msg);
+    try {
+      this.opts.marks.track(pages);
+    } catch { /* 写盘失败：下次再记 */ }
+    return pages.some((p) => /^https?:/i.test(p.url) && placeholderTitle(p.title, p.url));
   }
 
   /** 有人在看时定期跑一条轻命令，免得 agent-browser 空闲 1 小时后自己退出 */
@@ -583,6 +782,8 @@ export class BrowserSession {
     this.win?.kill();
     if (this.keepalive) clearInterval(this.keepalive);
     this.keepalive = null;
+    if (this.titlesTimer) clearTimeout(this.titlesTimer);
+    this.titlesTimer = null;
     for (const c of this.clients) c.terminate();
     this.clients.clear();
   }
@@ -622,6 +823,7 @@ const PROFILE_ID = /^[0-9a-f]{8}$/;
 /** 内置浏览器：管理多个身份，每个身份一个 BrowserSession（按需创建，可同时运行） */
 export class BrowserManager {
   private sessions = new Map<string, BrowserSession>();
+  private marksStores = new Map<string, MarksStore>();
   private profiles: BrowserProfile[] | null = null;
 
   constructor(private readonly opts: BrowserManagerOptions) {
@@ -688,7 +890,58 @@ export class BrowserManager {
   /** 地址栏的历史联想：这个身份的 Chrome 访问过、和输入匹配的网址 */
   history(query: string, id: string = DEFAULT_PROFILE): BrowserHistoryItem[] {
     this.find(id);
-    return searchHistory(this.profileDir(id), query);
+    // 收藏的排在前面（最多 3 条），历史里同一个地址不再重复
+    const marked = this.marksOf(id).search(query, 3);
+    const seen = new Set(marked.map((x) => x.url));
+    return [...marked, ...searchHistory(this.profileDir(id), query).filter((x) => !seen.has(x.url))].slice(0, 8);
+  }
+
+  private marksOf(id: string): MarksStore {
+    let m = this.marksStores.get(id);
+    if (!m) {
+      m = new MarksStore(this.profileDir(id));
+      this.marksStores.set(id, m);
+    }
+    return m;
+  }
+
+  /** 收藏夹和固定的标签页 */
+  marks(id: string = DEFAULT_PROFILE): BrowserMarks {
+    this.find(id);
+    return this.marksOf(id).get();
+  }
+
+  addBookmark(id: string = DEFAULT_PROFILE, url: unknown, title: unknown): BrowserMarks {
+    this.find(id);
+    return this.marksOf(id).addBookmark(url, title);
+  }
+
+  removeBookmark(id: string = DEFAULT_PROFILE, bookmarkId: unknown): BrowserMarks {
+    this.find(id);
+    return this.marksOf(id).removeBookmark(bookmarkId);
+  }
+
+  addPin(id: string = DEFAULT_PROFILE, targetId: unknown, url: unknown, title: unknown): BrowserMarks {
+    this.find(id);
+    return this.marksOf(id).addPin(targetId, url, title);
+  }
+
+  removePin(id: string = DEFAULT_PROFILE, pinId: unknown): BrowserMarks {
+    this.find(id);
+    return this.marksOf(id).removePin(pinId);
+  }
+
+  /** 打开固定的标签页：对应的标签页还在就切过去，不在了（浏览器重启过）就按最后的地址新开一个 */
+  async openPin(id: string = DEFAULT_PROFILE, pinId: unknown): Promise<BrowserMarks> {
+    const store = this.marksOf(this.find(id).id);
+    const pin = store.pin(pinId);
+    const s = this.session(id);
+    if (pin.targetId && (await s.listTabs()).some((t) => t.targetId === pin.targetId)) {
+      await s.switchTab(pin.targetId);
+      return store.get();
+    }
+    const targetId = await s.newTab(pin.url);
+    return store.setPinTarget(pin.id, targetId);
   }
 
   /** 身份对应的浏览器；没传身份用默认身份 */
@@ -702,6 +955,7 @@ export class BrowserManager {
         session: id === DEFAULT_PROFILE ? SESSION : `${SESSION}-${id}`,
         profileDir: this.profileDir(id),
         uaFile: path.join(this.dataDir(), 'ua.txt'),
+        marks: this.marksOf(id),
       });
       this.sessions.set(id, s);
     }
@@ -760,6 +1014,7 @@ export class BrowserManager {
       s.dispose();
       this.sessions.delete(id);
     }
+    this.marksStores.delete(id);
     this.save(this.list().filter((p) => p.id !== id));
     fs.rmSync(this.profileDir(id), { recursive: true, force: true });
   }

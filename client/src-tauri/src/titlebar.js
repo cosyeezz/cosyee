@@ -48,6 +48,21 @@
     };
   }
 
+  // ── 内置浏览器独立窗口桥接（仅桌面，服务端页面）──
+  // 网页端（web/src/ui/browser/popout.ts）看到 __cosyeeBrowserWindow 才显示「在独立窗口中打开」。
+  // 原生流程见 src-tauri/src/browserwin.rs；远程页面开放了 browser_window 这一个命令（capabilities/remote.json）。
+  if (!mobile && !isHome) {
+    var browserWindowCall = function (action, url) {
+      var T = window.__TAURI__;
+      if (!T || !T.core || !T.core.invoke) return Promise.reject(new Error('当前环境不支持独立窗口'));
+      return T.core.invoke('browser_window', { action: action, url: url || null }).then(function () { return undefined; });
+    };
+    window.__cosyeeBrowserWindow = {
+      open: function (url) { return browserWindowCall('open', url); },
+      close: function () { return browserWindowCall('close'); }
+    };
+  }
+
   /** 页面当前是深色还是浅色：优先 data-theme，其次背景亮度 */
   function pageTheme() {
     var root = document.documentElement;

@@ -110,6 +110,8 @@ let port = 0;
 let quitState: 'idle' | 'confirming' | 'stopping' | 'done' = 'idle';
 let win: BrowserWindow | null = null;
 let settingsWin: BrowserWindow | null = null;
+/** 内置浏览器的独立窗口（页面 /?browser=1，见 web/src/ui/browser/popout.ts） */
+let browserWin: BrowserWindow | null = null;
 let tray: Tray | null = null;
 /** 主动停掉的后端（重启 / 退出），exit 时不当崩溃处理 */
 const intentional = new WeakSet<UtilityProcess>();
@@ -413,6 +415,7 @@ function createWindow(): BrowserWindow {
   });
   w.on('closed', () => {
     if (win === w) win = null;
+    closeBrowserWindow();
   });
 
   const wc = w.webContents;
@@ -437,10 +440,70 @@ function createWindow(): BrowserWindow {
 /** 显示主窗口：没有就创建，有就重新加载当前后端地址（重启后端 / 换端口之后）。 */
 function showMain(): void {
   if (!win || win.isDestroyed()) win = createWindow();
+  // 后端换了端口：独立窗口里还是旧地址，关掉（之后从新页面重新打开）
+  if (browserWin && !browserWin.isDestroyed() && !isOwnUrl(browserWin.webContents.getURL())) closeBrowserWindow();
   void win.loadURL(baseUrl()).catch((e) => log('loadURL 失败', String(e)));
   if (win.isMinimized()) win.restore();
   win.show();
   win.focus();
+}
+
+/** 独立浏览器窗口只能加载本站的 /?browser=1（可带 open=要打开的网址），其它一律拒绝 */
+function browserWindowUrl(u: unknown, own: (s: string) => boolean): string | null {
+  if (typeof u !== 'string' || u.length > 8192 || !own(u)) return null;
+  try {
+    const p = new URL(u);
+    if (p.pathname !== '/' || p.hash || p.searchParams.get('browser') !== '1') return null;
+    return p.toString();
+  } catch {
+    return null;
+  }
+}
+
+/** 打开内置浏览器的独立窗口；已经开着就切到前面（不换地址，链接由页面经 BroadcastChannel 转过去） */
+function openBrowserWindow(url: string): void {
+  if (browserWin && !browserWin.isDestroyed()) {
+    if (browserWin.isMinimized()) browserWin.restore();
+    browserWin.show();
+    browserWin.focus();
+    return;
+  }
+  const w = new BrowserWindow({
+    width: 1200,
+    height: 820,
+    minWidth: 480,
+    minHeight: 360,
+    title: '内置浏览器 · Cosyee',
+    icon: makeIcon(128),
+    show: false,
+    autoHideMenuBar: true,
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+  browserWin = w;
+  w.once('ready-to-show', () => w.show());
+  w.on('closed', () => {
+    if (browserWin === w) browserWin = null;
+  });
+  const wc = w.webContents;
+  wc.setWindowOpenHandler(({ url: u }) => {
+    if (!isOwnUrl(u)) openExternalSafe(u);
+    return { action: 'deny' };
+  });
+  wc.on('will-navigate', (e, u) => {
+    if (isOwnUrl(u)) return;
+    e.preventDefault();
+    openExternalSafe(u);
+  });
+  void w.loadURL(url).catch((e) => log('独立浏览器窗口 loadURL 失败', String(e)));
+}
+
+function closeBrowserWindow(): void {
+  if (browserWin && !browserWin.isDestroyed()) browserWin.close();
+  browserWin = null;
 }
 
 /** 托盘「打开窗口」：只把已有窗口拉到前台，不重新加载页面。 */
@@ -581,6 +644,14 @@ function registerIpc(): void {
     if (typeof startDir === 'string' && startDir) opts.defaultPath = startDir;
     const r = await dialog.showOpenDialog(win, opts);
     return r.filePaths;
+  });
+  // 内置浏览器的独立窗口：只认加载本站页面的主窗口
+  ipcMain.handle('desktop:browser-window', (e, action: unknown, url: unknown) => {
+    if (!win || e.sender !== win.webContents || !isOwnUrl(e.senderFrame?.url ?? '')) return;
+    if (action === 'close') return closeBrowserWindow();
+    if (action !== 'open') return;
+    const u = browserWindowUrl(url, isOwnUrl);
+    if (u) openBrowserWindow(u);
   });
   ipcMain.handle('settings:get', async (e) => {
     if (!fromSettings(e)) return null;

@@ -8,7 +8,7 @@ fn main() {
     }
     // 声明了 app manifest 之后，所有自定义命令都要有权限才能被前端调用（默认「全放行」不再生效）。
     // 每个命令生成一个 `allow-<命令名>` 权限：default.json 给本地页面全量授权，
-    // remote.json 只给远程（服务端）页面授权 allow-qr-scan-screen 一个。
+    // remote.json 只给远程（服务端）页面授权 allow-qr-scan-screen 和 allow-browser-window。
     const COMMANDS: &[&str] = &[
         "probe",
         "set_servers",
@@ -48,6 +48,8 @@ fn main() {
         "qr_overlay_crop",
         "qr_overlay_complete",
         "qr_overlay_cancel",
+        // 内置浏览器独立窗口：给服务端页面（经 titlebar.js 桥接），只能从主窗口调
+        "browser_window",
         // 本机管理（manage / pick_folder 仅桌面）和远程管理（桌面与手机）：只给本地页面，不进 remote.json
         "manage",
         "pick_folder",

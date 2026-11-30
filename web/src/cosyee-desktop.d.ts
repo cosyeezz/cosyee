@@ -4,6 +4,14 @@ interface CosyeeDesktop {
   openSettings(): void;
   /** 用 Electron 原生 dialog.showOpenDialog 选文件/文件夹 */
   pick(mode: string, title: string, startDir: string): Promise<string[]>;
+  /** 内置浏览器的独立窗口（ui/browser/popout.ts）；旧版桌面端没有 */
+  browserWindow?: CosyeeBrowserWindow;
+}
+
+/** 内置浏览器独立窗口的原生操作：Electron preload 的 cosyeeDesktop.browserWindow / Tauri titlebar.js 的 __cosyeeBrowserWindow */
+interface CosyeeBrowserWindow {
+  open(url: string): Promise<void>;
+  close(): Promise<void>;
 }
 
 interface CosyeeNative {
@@ -13,4 +21,5 @@ interface CosyeeNative {
 interface Window {
   cosyeeDesktop?: CosyeeDesktop;
   CosyeeNative?: CosyeeNative;
+  __cosyeeBrowserWindow?: CosyeeBrowserWindow;
 }

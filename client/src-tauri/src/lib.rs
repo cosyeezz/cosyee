@@ -4,6 +4,8 @@
 use tauri::{WebviewUrl, WebviewWindowBuilder};
 
 #[cfg(desktop)]
+mod browserwin;
+#[cfg(desktop)]
 mod config;
 #[cfg(desktop)]
 mod daemon;
@@ -151,6 +153,9 @@ fn watch_server<R: tauri::Runtime>(w: tauri::WebviewWindow<R>, p: tauri::webview
     if p.event() != PageLoadEvent::Started {
         return;
     }
+    // 换到了另一台服务器：内置浏览器独立窗口还连着旧的，关掉
+    #[cfg(desktop)]
+    browserwin::close_if_other_origin(w.app_handle(), &url);
     let (Some(host), Some(port)) = (url.host_str().map(|h| h.trim_matches(['[', ']']).to_string()), url.port_or_known_default())
     else {
         return;
@@ -217,6 +222,7 @@ pub fn run() {
         local::component_service,
         local::component_log,
         qrscan::qr_scan_screen,
+        browserwin::browser_window,
         qrscan::qr_overlay_init,
         qrscan::qr_overlay_ready,
         qrscan::qr_overlay_crop,
@@ -281,6 +287,16 @@ pub fn run() {
                 // 网页里的下载存进「下载」目录（WKWebView 没有下载处理时会直接取消）
                 .on_download(download::handle);
             let _window = builder.build()?;
+            // 主窗口关掉时一起关掉内置浏览器独立窗口（否则它单独留着，应用也不会退出）
+            #[cfg(desktop)]
+            {
+                let handle = app.handle().clone();
+                _window.on_window_event(move |e| {
+                    if let tauri::WindowEvent::Destroyed = e {
+                        browserwin::close(&handle);
+                    }
+                });
+            }
             #[cfg(target_os = "android")]
             if let Some(ref url) = proxy_url {
                 tailnet::apply_android_proxy(&_window, url);

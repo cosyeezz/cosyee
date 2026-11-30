@@ -41,6 +41,7 @@ import { BrowserPanel } from '../ui/browser/BrowserPanel';
 import { TerminalPanel } from '../ui/terminal/TerminalPanel';
 import { isBrowserToggle } from '../ui/browser/input';
 import { BROWSER_OPEN_EVENT, type BrowserLink, type BrowserOpenDetail } from '../ui/browser/links';
+import { ALIVE_MS, browserWindowBridge, openChannel, parseMessage, popoutUrl } from '../ui/browser/popout';
 import { Icon } from '../ui/icons/Icon';
 import { PickerDialog, type PickerMode } from '../ui/files/PickerDialog';
 import {
@@ -174,13 +175,75 @@ export function MainApp() {
   useEffect(() => {
     if (!browserOpen) setBrowserLink(null);
   }, [browserOpen]);
-  const onBrowserPick = useCallback(
-    (r: BrowserPickResult) => composerRef.current?.insertChips([{ kind: 'el', path: r.text }]) ?? false,
-    [],
+  const insertPicked = useCallback((text: string) => composerRef.current?.insertChips([{ kind: 'el', path: text }]) ?? false, []);
+  const onBrowserPick = useCallback((r: BrowserPickResult) => insertPicked(r.text), [insertPicked]);
+  /**
+   * 独立窗口（ui/browser/popout.ts，只在桌面端有）：开着时开关键 / 地球按钮切到那个窗口，应用里点的链接也在那里打开，
+   * 停靠面板不再打开。开没开看最近一次 hello（弹出窗口每 2 秒发一次），系统直接关掉窗口时最多 5 秒后就退回停靠面板。
+   */
+  const browserBridge = useMemo(browserWindowBridge, []);
+  const [popoutSeen, setPopoutSeen] = useState(0);
+  const [now, setNow] = useState(() => Date.now());
+  const popped = popoutSeen > 0 && now - popoutSeen < ALIVE_MS;
+  const poppedRef = useRef(false);
+  poppedRef.current = popped;
+  const browserChRef = useRef<BroadcastChannel | null>(null);
+  useEffect(() => {
+    if (!popped) return;
+    const t = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(t);
+  }, [popped]);
+  const openPopout = useCallback(
+    (link: string | null) => {
+      if (!browserBridge) return;
+      browserBridge.open(popoutUrl(link)).catch((e: unknown) => console.warn('打开内置浏览器窗口失败', e));
+    },
+    [browserBridge],
   );
+  const popOut = useCallback(() => {
+    // 面板当前的地址由服务端那边的浏览器记着，独立窗口连上同一个身份就是同一页，不用再带地址
+    setBrowserOpen(false);
+    const t = Date.now();
+    setNow(t);
+    setPopoutSeen(t);
+    openPopout(null);
+  }, [openPopout]);
+  useEffect(() => {
+    if (!browserBridge) return;
+    const ch = openChannel();
+    if (!ch) return;
+    browserChRef.current = ch;
+    const onMessage = (e: MessageEvent) => {
+      const m = parseMessage(e.data);
+      if (!m) return;
+      if (m.type === 'hello') {
+        const t = Date.now();
+        setNow(t);
+        setPopoutSeen(t);
+      } else if (m.type === 'bye') setPopoutSeen(0);
+      else if (m.type === 'pick') ch.postMessage({ type: 'ack', id: m.id, ok: insertPicked(m.text) });
+      else if (m.type === 'dock') {
+        ch.postMessage({ type: 'ack', id: m.id, ok: true });
+        setPopoutSeen(0);
+        setBrowserOpen(true);
+        browserBridge.close().catch((err: unknown) => console.warn('关闭内置浏览器窗口失败', err));
+      }
+    };
+    ch.addEventListener('message', onMessage);
+    // 主窗口刚加载（或刷新）：问一下独立窗口还在不在
+    ch.postMessage({ type: 'ping' });
+    return () => {
+      ch.removeEventListener('message', onMessage);
+      ch.close();
+      if (browserChRef.current === ch) browserChRef.current = null;
+    };
+  }, [browserBridge, insertPicked]);
   useEffect(() => {
     const mac = /Mac|iPhone|iPad/.test(navigator.platform);
-    const toggle = () => setBrowserOpen((o) => !o);
+    const toggle = () => {
+      if (poppedRef.current) openPopout(null);
+      else setBrowserOpen((o) => !o);
+    };
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.repeat || !isBrowserToggle(e, mac)) return;
       e.preventDefault();
@@ -191,6 +254,12 @@ export function MainApp() {
       const url = (e as CustomEvent<Partial<BrowserOpenDetail> | null>).detail?.url;
       if (typeof url !== 'string') return;
       e.preventDefault();
+      if (poppedRef.current) {
+        // 窗口还开着：消息里的链接由它打开，原生层只把它切到前面；窗口其实已经关了就带着地址重新打开
+        browserChRef.current?.postMessage({ type: 'link', url });
+        openPopout(url);
+        return;
+      }
       setBrowserLink((l) => ({ url, seq: (l?.seq ?? 0) + 1 }));
       setBrowserOpen(true);
     };
@@ -205,10 +274,12 @@ export function MainApp() {
       window.removeEventListener('keydown', onKey);
       window.removeEventListener(BROWSER_OPEN_EVENT, openLink);
     };
-  }, []);
+  }, [openPopout]);
+  // 标题栏地球按钮的高亮：停靠面板开着或独立窗口开着都算开
+  const browserShown = browserOpen || popped;
   useEffect(() => {
-    window.dispatchEvent(new CustomEvent('cosyee:browser-state', { detail: { open: browserOpen } }));
-  }, [browserOpen]);
+    window.dispatchEvent(new CustomEvent('cosyee:browser-state', { detail: { open: browserShown } }));
+  }, [browserShown]);
 
   /** 两步验证（2FA）面板：桌面端由标题栏按钮触发（cosyee:2fa），普通网页 / 手机端在顶栏右侧显示入口 */
   const [twoFaOpen, setTwoFaOpen] = useState(false);
@@ -1609,7 +1680,7 @@ export function MainApp() {
       {preview && selId && selDir && (
         <FilePreview session={selId} cwd={selDir} path={preview.path} line={preview.line} nonce={preview.nonce} onClose={closePreview} />
       )}
-      {browserOpen && <BrowserPanel onClose={closeBrowser} onPick={onBrowserPick} link={browserLink} />}
+      {browserOpen && <BrowserPanel onClose={closeBrowser} onPick={onBrowserPick} link={browserLink} onPopout={browserBridge ? popOut : undefined} />}
       {twoFaLoaded && (
         <Suspense fallback={null}>
           <TwoFactorPanel open={twoFaOpen} onClose={closeTwoFa} />

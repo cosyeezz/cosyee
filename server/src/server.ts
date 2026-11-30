@@ -804,7 +804,12 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     : null;
   const stopUploadSweeper = startUploadSweeper();
 
-  const browser = new BrowserManager({ install: browserInstall, dataDir: () => path.join(dataHome(), 'browser') });
+  // COSYEE_BROWSER_NAMESPACE：只给测试用（另起一个服务时用另一套 agent-browser 后台进程，不碰正在用的浏览器）
+  const browser = new BrowserManager({
+    install: browserInstall,
+    dataDir: () => path.join(dataHome(), 'browser'),
+    namespace: process.env.COSYEE_BROWSER_NAMESPACE || undefined,
+  });
   const componentHome = () => (opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome());
   const ffmpegEngine = new FfmpegEngine({ rootDir: () => path.join(componentHome(), 'ffmpeg') });
   const ytdlpEngine = new YtdlpEngine({ rootDir: () => path.join(componentHome(), 'yt-dlp') });
