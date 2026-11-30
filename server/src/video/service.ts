@@ -109,6 +109,8 @@ const LOGIN_COOKIE: Partial<Record<Platform, { domain: string; names: string[] }
   bilibili: { domain: 'bilibili.com', names: ['SESSDATA'] },
   douyin: { domain: 'douyin.com', names: ['sessionid', 'sessionid_ss'] },
   tiktok: { domain: 'tiktok.com', names: ['sessionid', 'sessionid_ss'] },
+  // 游客也会拿到 web_session，扫码 / 短信登录后才写入 id_token
+  xiaohongshu: { domain: 'xiaohongshu.com', names: ['id_token'] },
 };
 
 export function loggedInFrom(cookies: BrowserCookie[], p: Platform): boolean | null {

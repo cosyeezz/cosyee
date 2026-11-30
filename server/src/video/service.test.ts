@@ -165,6 +165,8 @@ describe('loggedInFrom', () => {
     expect(loggedInFrom([c('.bilibili.com', 'buvid3')], 'bilibili')).toBe(false);
     expect(loggedInFrom([c('.bilibili.com', 'SESSDATA', 1)], 'bilibili')).toBe(false);
     expect(loggedInFrom([c('.youtube.com', 'SAPISID')], 'youtube')).toBe(true);
-    expect(loggedInFrom([], 'xiaohongshu')).toBeNull();
+    expect(loggedInFrom([c('.xiaohongshu.com', 'web_session'), c('.xiaohongshu.com', 'id_token')], 'xiaohongshu')).toBe(true);
+    expect(loggedInFrom([c('.xiaohongshu.com', 'web_session'), c('.xiaohongshu.com', 'a1')], 'xiaohongshu')).toBe(false);
+    expect(loggedInFrom([], 'generic')).toBeNull();
   });
 });
