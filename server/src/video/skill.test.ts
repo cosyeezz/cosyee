@@ -43,6 +43,10 @@ describe('video 插件与 CLI 生成', () => {
     expect(md).toContain('AUTH_REQUIRED');
     expect(md).toContain('COMPONENT_MISSING');
     expect(md).toContain('frames');
+    expect(md).toContain('读画面里的小字');
+    expect(md).toContain('测试整条流程');
+    // 模型可见文本不带品牌名（命令名 cosyee-video 是机器标识，除外）
+    expect(md.replace(/cosyee-video/g, '')).not.toMatch(/cosyee/i);
 
     // node --check 校验生成的 CLI 语法
     execFileSync(process.execPath, ['--check', cli]);
