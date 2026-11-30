@@ -1,7 +1,7 @@
 // 子代理配置空间与登录态双向同步：
 // 每个被用作 Claude 委派子代理的账号在 ~/.claude-subagents/<accountId> 拥有独立配置空间：
-// - 共享（链接到基础配置目录，复用 links.ts）：skills、agents、commands、plugins、output-styles、hooks、settings.json、CLAUDE.md、keybindings.json；
-// - 隔离（子代理空间自己的）：projects、file-history、todos、plans、tasks、session-env、paste-cache、history.jsonl，以及 .claude.json 其余状态；
+// - 共享（链接到基础配置目录，复用 links.ts）：agents、commands、plugins、output-styles、hooks、settings.json、CLAUDE.md、keybindings.json；
+// - 隔离（子代理空间自己的，不再共享 skills，残留 skills 链接启动前解除）：projects、file-history、todos、plans、tasks、session-env、paste-cache、history.jsonl，以及 .claude.json 其余状态；
 // - 登录态：子代理进程用 CLAUDE_SECURESTORAGE_CONFIG_DIR 直接读写主代理空间的凭据（同一份令牌、同一把刷新锁，见 claudeBackend）；
 //   另外仍把 .credentials.json（macOS 钥匙串条目）复制到子空间并双向「较新者胜」同步，只给不认这个变量的旧版 CLI 兜底；
 //   .claude.json 只复制 oauthAccount、顶层 mcpServers、projects 下各项目的 MCP 字段，以及跳过首次引导所需的最少字段（hasCompletedOnboarding / lastOnboardingVersion / bypassPermissionsModeAccepted）；
@@ -13,7 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { baseClaudeHome, claudeJsonPath, isSafeId, pathKey, subagentAccountDir, subagentAccountsRoot } from '../paths.js';
 import { readApiConfig } from './api-config.js';
-import { ensureLinks, removeLink, SUBAGENT_SHARED_DIRS, SUBAGENT_SHARED_FILES, unlinkShared } from './links.js';
+import { ensureLinks, removeLink, SUBAGENT_SHARED_DIRS, SUBAGENT_SHARED_FILES, SUBAGENT_UNLINK_DIRS, unlinkShared } from './links.js';
 
 export const KEYCHAIN_ACCOUNT = 'claude-code-user';
 export const KEYCHAIN_PREFIX = 'Claude Code-credentials';
@@ -513,7 +513,8 @@ function syncCredDirection(
 
 /**
  * 启动子代理进程前准备子代理配置空间：
- * 1. 创建目录并链接共享配置项（skills / agents / commands / plugins / output-styles / hooks / settings.json / CLAUDE.md / keybindings.json）；
+ * 1. 创建目录并链接共享配置项（agents / commands / plugins / output-styles / hooks / settings.json / CLAUDE.md / keybindings.json），
+ *    并清理旧版残留的 skills 符号链接/junction（仅删链接本身，真实目录不动）；
  * 2. 同步 .claude.json 必要字段（oauthAccount / 跳过首次引导字段 / mcpServers）；
  * 3. 订阅账号同步凭据（主 → 子，较新者胜）；API / Kiro 账号跳过凭据复制。
  * 返回子代理配置空间路径。
@@ -525,7 +526,11 @@ export function prepareSubagentSpace(
 ): string {
   const subDir = subagentAccountDir(accountId);
   fs.mkdirSync(subDir, { recursive: true });
-  ensureLinks(baseClaudeHome(), subDir, { dirs: SUBAGENT_SHARED_DIRS, files: SUBAGENT_SHARED_FILES });
+  ensureLinks(baseClaudeHome(), subDir, {
+    dirs: SUBAGENT_SHARED_DIRS,
+    files: SUBAGENT_SHARED_FILES,
+    unlink: SUBAGENT_UNLINK_DIRS,
+  });
 
   const isApiOrKiro = readApiConfig(mainDir) !== null;
   const identityChanged = syncClaudeJsonToSubagent(mainDir, subDir, isApiOrKiro);

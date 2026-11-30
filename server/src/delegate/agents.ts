@@ -17,6 +17,8 @@ export interface DelegateAgent {
   tools?: string[];
   /** frontmatter disallowedTools:（黑名单；在 Claude 后端合并进 --disallowedTools） */
   disallowedTools?: string[];
+  /** frontmatter skills:（每次新会话都带给子代理的 skill 名） */
+  skills?: string[];
   omitClaudeMd: boolean;
   omitGitStatus: boolean;
 }
@@ -274,6 +276,7 @@ function scanAgentsDir(
     const effort = EFFORT_SET.has(rawEffort) ? (rawEffort as Effort) : undefined;
     const tools = parseFrontmatterList(head, 'tools');
     const disallowedTools = parseFrontmatterList(head, 'disallowedTools');
+    const skills = parseFrontmatterList(head, 'skills');
     const omitMatch = /^omitClaudeMd\s*:\s*(.+)$/m.exec(head);
     const omitClaudeMd = omitMatch?.[1] ? unquote(omitMatch[1]) === 'true' : false;
     out.set(name, {
@@ -285,6 +288,7 @@ function scanAgentsDir(
       ...(effort ? { effort } : {}),
       ...(tools !== undefined ? { tools } : {}),
       ...(disallowedTools?.length ? { disallowedTools } : {}),
+      ...(skills?.length ? { skills } : {}),
       omitClaudeMd,
       omitGitStatus: false,
     });

@@ -1,0 +1,114 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { injectSkills, missingMcp, resolveDelegateSkills, syncedMcpNames } from './delegate/skillInject.js';
+import { stripSkillBlock, TASK_SKILL_NOTE } from './skillMention.js';
+
+let tmp: string;
+let configDir: string;
+let cwd: string;
+let pluginDir: string;
+
+beforeEach(() => {
+  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'test-skill-inject-'));
+  configDir = path.join(tmp, 'config');
+  cwd = path.join(tmp, 'repo');
+  pluginDir = path.join(tmp, 'claude-plugin');
+  fs.mkdirSync(configDir, { recursive: true });
+  fs.mkdirSync(cwd, { recursive: true });
+});
+
+afterEach(() => {
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+function writeFile(p: string, content: string): void {
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  fs.writeFileSync(p, content, 'utf8');
+}
+
+const md = (body: string) => `---\nname: x\ndescription: d\n---\n\n${body}\n`;
+
+describe('resolveDelegateSkills', () => {
+  it('内置、用户、项目、插件 skill 都能解析；正文去掉 frontmatter，dir 为绝对目录；重复与开头的 / 忽略', () => {
+    writeFile(path.join(pluginDir, 'skills', 'video', 'SKILL.md'), md('builtin body'));
+    writeFile(path.join(configDir, 'skills', 'mine', 'SKILL.md'), md('user body'));
+    writeFile(path.join(cwd, '.claude', 'skills', 'local', 'SKILL.md'), md('project body'));
+    const installPath = path.join(tmp, 'acme');
+    writeFile(path.join(installPath, 'skills', 'pdf', 'SKILL.md'), md('plugin body'));
+    writeFile(
+      path.join(configDir, 'plugins', 'installed_plugins.json'),
+      JSON.stringify({ plugins: { 'acme@1': [{ installPath }] } }),
+    );
+
+    const r = resolveDelegateSkills(['cosyee:video', 'mine', '/local', 'acme:pdf', 'mine'], { configDir, cwd, pluginDir });
+    expect(r.unknown).toEqual([]);
+    expect(r.skills.map((s) => [s.name, s.body.trim()])).toEqual([
+      ['cosyee:video', 'builtin body'],
+      ['mine', 'user body'],
+      ['local', 'project body'],
+      ['acme:pdf', 'plugin body'],
+    ]);
+    expect(r.skills[0]!.dir).toBe(path.join(pluginDir, 'skills', 'video'));
+    for (const s of r.skills) expect(path.isAbsolute(s.dir)).toBe(true);
+  });
+
+  it('未知名字（含路径穿越、不带前缀的内置短名）进 unknown', () => {
+    writeFile(path.join(pluginDir, 'skills', 'video', 'SKILL.md'), md('b'));
+    writeFile(path.join(pluginDir, 'SKILL.md'), md('outside'));
+    const r = resolveDelegateSkills(['nope', 'video', 'cosyee:..', 'cosyee:missing'], { configDir, cwd, pluginDir });
+    expect(r.skills).toEqual([]);
+    expect(r.unknown).toEqual(['nope', 'video', 'cosyee:..', 'cosyee:missing']);
+  });
+});
+
+describe('missingMcp', () => {
+  it('提取 server 名、去重，只返回没有的', () => {
+    const skills = [
+      { name: 'a', dir: '/a', body: 'use mcp__github__create_issue and mcp__my-db__run__query' },
+      { name: 'b', dir: '/b', body: 'mcp__github__list, mcp__have__x' },
+    ];
+    expect(missingMcp(skills, new Set(['have']))).toEqual(['github', 'my-db']);
+    expect(missingMcp(skills, new Set(['have', 'github', 'my-db']))).toEqual([]);
+  });
+});
+
+describe('injectSkills', () => {
+  it('接在任务正文后面，说明为随任务提供；任务正文里的 /名字 不展开；可被 stripSkillBlock 去掉', () => {
+    const skills = [
+      { name: 'a', dir: 'C:\\s\\a', body: 'run ${CLAUDE_SKILL_DIR}/x.sh' },
+      { name: 'b', dir: '/s/b', body: 'second' },
+    ];
+    const out = injectSkills('do /a now', skills);
+    expect(out.startsWith('do /a now\n\n<skill-content>\n')).toBe(true);
+    expect(out).toContain('Skill: a\nBase directory for this skill: C:/s/a\n\nrun C:/s/a/x.sh\n\n---\n\nSkill: b\nBase directory for this skill: /s/b\n\nsecond\n</skill-content>');
+    expect(out.match(/<skill-content>/g)).toHaveLength(1);
+    expect(stripSkillBlock(out)).toBe('do /a now');
+    expect(injectSkills('plain', [])).toBe('plain');
+  });
+});
+
+describe('syncedMcpNames', () => {
+  it('账号 .claude.json 顶层与当前项目、项目 .mcp.json，去掉停用的；名字按工具名写法归一', () => {
+    writeFile(
+      path.join(configDir, '.claude.json'),
+      JSON.stringify({
+        mcpServers: { top: {}, off: {} },
+        projects: {
+          [cwd.replace(/\\/g, '/')]: { mcpServers: { 'proj.db': {} }, disabledMcpServers: ['off'] },
+          '/elsewhere': { mcpServers: { other: {} } },
+        },
+      }),
+    );
+    writeFile(path.join(cwd, '.mcp.json'), JSON.stringify({ mcpServers: { filed: {} } }));
+    const prev = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = path.join(tmp, 'no-base');
+    try {
+      expect([...syncedMcpNames({ cwd, accountDir: configDir })].sort()).toEqual(['filed', 'proj_db', 'top']);
+    } finally {
+      if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = prev;
+    }
+  });
+});

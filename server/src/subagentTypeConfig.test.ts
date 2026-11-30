@@ -15,7 +15,7 @@ import { ComponentUpdater } from './components/updater.js';
 import { AgyBackend } from './delegate/acp.js';
 import { listAllAgents } from './delegate/agents.js';
 import type { BackendResult, BackendRunOptions, DelegateBackend } from './delegate/backend.js';
-import { buildClaudeDelegateArgs, ClaudeBackend } from './delegate/claudeBackend.js';
+import { buildClaudeDelegateArgs, CLAUDE_DELEGATE_DISALLOWED_TOOLS, ClaudeBackend } from './delegate/claudeBackend.js';
 import { DelegateJobs } from './delegate/jobs.js';
 import { DELEGATE_TOOL_NAME, NATIVE_SUBAGENT_TOOLS } from './delegate/mcp.js';
 import { createHandler, type HttpDeps } from './http.js';
@@ -537,7 +537,7 @@ describe('委派后端优先级、续接、只读限制、自定义 tools 映射
     const rExp = await jobs.callTool('delegate', { description: 'd', prompt: 'p', agent: 'Explore', run_in_background: false }, { cwd, backend, agents: scope }, 'tu1', new AbortController().signal);
     const expArgs = buildClaudeDelegateArgs(runs[0]!, 'claude');
     const expDisallowed = expArgs[expArgs.indexOf('--disallowedTools') + 1]!.split(',');
-    expect(expDisallowed).toEqual([...NATIVE_SUBAGENT_TOOLS]);
+    expect(expDisallowed).toEqual([...NATIVE_SUBAGENT_TOOLS, ...CLAUDE_DELEGATE_DISALLOWED_TOOLS]);
     expect(expArgs[expArgs.indexOf('--permission-mode') + 1]).toBe('bypassPermissions');
 
     // 续接 Explore 参数不变
@@ -552,17 +552,17 @@ describe('委派后端优先级、续接、只读限制、自定义 tools 映射
     const planArgs = buildClaudeDelegateArgs(runs[2]!, 'claude');
     expect(planArgs[planArgs.indexOf('--disallowedTools') + 1]!.split(',')).toEqual(expDisallowed);
 
-    // 3. general-purpose（可写）：只有 NATIVE_SUBAGENT_TOOLS
+    // 3. general-purpose（可写）：只有 NATIVE_SUBAGENT_TOOLS + 委派噪声工具
     await jobs.callTool('delegate', { description: 'd', prompt: 'p', agent: 'general-purpose', run_in_background: false }, { cwd, backend, agents: scope }, 'tu3', new AbortController().signal);
     const gpArgs = buildClaudeDelegateArgs(runs[3]!, 'claude');
-    expect(gpArgs[gpArgs.indexOf('--disallowedTools') + 1]!.split(',')).toEqual([...NATIVE_SUBAGENT_TOOLS]);
+    expect(gpArgs[gpArgs.indexOf('--disallowedTools') + 1]!.split(',')).toEqual([...NATIVE_SUBAGENT_TOOLS, ...CLAUDE_DELEGATE_DISALLOWED_TOOLS]);
     expect(gpArgs).not.toContain('--tools');
 
     // 4. narrow（自定义 tools + disallowedTools）
     await jobs.callTool('delegate', { description: 'd', prompt: 'p', agent: 'narrow', run_in_background: false }, { cwd, backend, agents: scope }, 'tu4', new AbortController().signal);
     const narrowArgs = buildClaudeDelegateArgs(runs[4]!, 'claude');
     expect(narrowArgs[narrowArgs.indexOf('--tools') + 1]).toBe('Read,Grep,Glob');
-    expect(narrowArgs[narrowArgs.indexOf('--disallowedTools') + 1]!.split(',')).toEqual([...NATIVE_SUBAGENT_TOOLS, 'Bash', 'WebFetch']);
+    expect(narrowArgs[narrowArgs.indexOf('--disallowedTools') + 1]!.split(',')).toEqual([...NATIVE_SUBAGENT_TOOLS, ...CLAUDE_DELEGATE_DISALLOWED_TOOLS, 'Bash', 'WebFetch']);
 
     // 5. star（tools: * 不传 --tools）
     await jobs.callTool('delegate', { description: 'd', prompt: 'p', agent: 'star', run_in_background: false }, { cwd, backend, agents: scope }, 'tu5', new AbortController().signal);

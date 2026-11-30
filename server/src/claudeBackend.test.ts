@@ -8,6 +8,7 @@ import { claudeModelDisplayName, type ApiModelMap, type CliModel } from '@cosyee
 import type { ApiConfig } from './accounts/api-config.js';
 import {
   buildClaudeDelegateArgs,
+  CLAUDE_DELEGATE_DISALLOWED_TOOLS,
   ClaudeBackend,
   ClaudeStreamTranslator,
   isAuthRetry,
@@ -219,7 +220,7 @@ describe('Claude 委派参数解析', () => {
     ).toEqual({ model: null, effort: null });
   });
 
-  it('buildClaudeDelegateArgs：新会话 / 续接 / 只读权限 / 禁止 Agent', () => {
+  it('buildClaudeDelegateArgs：新会话 / 续接 / 只读权限 / 禁止 Agent 与噪声工具 / --disable-slash-commands', () => {
     const a = buildClaudeDelegateArgs(
       {
         systemPrompt: 'sys prompt',
@@ -228,9 +229,21 @@ describe('Claude 委派参数解析', () => {
       'claude',
     );
     expect(a).toContain('-p');
+    expect(a).toContain('--disable-slash-commands');
     expect(a).toContain('--disallowedTools');
+    expect(a).not.toContain('--tools');
     const disallowed = a[a.indexOf('--disallowedTools') + 1]!.split(',');
-    expect(disallowed).toEqual([...NATIVE_SUBAGENT_TOOLS]);
+    expect(disallowed).toEqual([...NATIVE_SUBAGENT_TOOLS, ...CLAUDE_DELEGATE_DISALLOWED_TOOLS]);
+    for (const t of [
+      'Workflow', 'ScheduleWakeup', 'ReportFindings', 'Skill',
+      'CronCreate', 'CronDelete', 'CronList', 'DesignSync',
+      'EnterWorktree', 'ExitWorktree', 'McpTaskCheck', 'PushNotification', 'RemoteTrigger',
+    ]) {
+      expect(disallowed).toContain(t);
+    }
+    expect(disallowed).not.toContain('Bash');
+    expect(disallowed).not.toContain('PowerShell');
+    expect(disallowed).not.toContain('ToolSearch');
     expect(disallowed).not.toContain('TaskStop');
     expect(disallowed).not.toContain('Monitor');
     expect(a[a.indexOf('--permission-mode') + 1]).toBe('bypassPermissions');
@@ -244,6 +257,7 @@ describe('Claude 委派参数解析', () => {
     expect(ro).toContain('--allow-dangerously-skip-permissions');
 
     const resume = buildClaudeDelegateArgs({ sessionId: 'sid-9', systemPrompt: 'ignored' }, 'claude');
+    expect(resume).toContain('--disable-slash-commands');
     expect(resume[resume.indexOf('--resume') + 1]).toBe('sid-9');
     expect(resume).not.toContain('--append-system-prompt');
     expect(resume).not.toContain('--model');

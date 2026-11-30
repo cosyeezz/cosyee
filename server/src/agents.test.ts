@@ -111,6 +111,19 @@ describe('listAgents & resolveAgent', () => {
     expect(list.find((a) => a.name === 'acme:helper')).toMatchObject({ source: 'plugin', effort: 'low' });
   });
 
+  it('frontmatter skills：逗号、内联数组、多行列表；没写则不带字段', () => {
+    const dir = path.join(cwd, '.claude', 'agents');
+    writeFile(path.join(dir, 'comma.md'), '---\ndescription: d\nskills: a, cosyee:video\n---\nbody');
+    writeFile(path.join(dir, 'inline.md'), '---\ndescription: d\nskills: ["a", b]\n---\nbody');
+    writeFile(path.join(dir, 'block.md'), '---\ndescription: d\nskills:\n  - a\n  - acme:pdf\nmodel: x\n---\nbody');
+    writeFile(path.join(dir, 'none.md'), '---\ndescription: d\n---\nbody');
+    const byName = new Map(listAgents({ configDir, cwd, disabled: [] }).map((a) => [a.name, a]));
+    expect(byName.get('comma')!.skills).toEqual(['a', 'cosyee:video']);
+    expect(byName.get('inline')!.skills).toEqual(['a', 'b']);
+    expect(byName.get('block')!.skills).toEqual(['a', 'acme:pdf']);
+    expect(byName.get('none')).not.toHaveProperty('skills');
+  });
+
   it('disabled 过滤掉指定智能体（含内置），且 resolveAgent 报“已停用”而不是未知', () => {
     const scope = { configDir, cwd, disabled: ['Explore', 'general-purpose'] };
     expect(listAgents(scope).map((a) => a.name)).toEqual(['Plan']);
@@ -198,7 +211,7 @@ describe('taskContext', () => {
     return v;
   };
 
-  it('完整块顺序：Environment + Instructions（root->cwd + memory 200行上限）+ gitStatus + Date', async () => {
+  it('完整块顺序：稳定 Environment + Instructions（root->cwd，不注入 MEMORY.md）+ 易变 gitStatus + Date', async () => {
     const parent = path.dirname(cwd);
     writeFile(path.join(configDir, 'CLAUDE.md'), 'global rule');
     writeFile(path.join(parent, 'CLAUDE.md'), 'parent rule');
@@ -222,13 +235,14 @@ describe('taskContext', () => {
     const blocks = out.split('</system-reminder>\n<system-reminder>');
     expect(blocks).toHaveLength(4);
 
-    // 1. Environment（含 environment: 尾随空格，不含平台/OS）
+    // 1. Environment（稳定段：含 environment: 尾随空格，不含平台/OS 及日期/分支等易变信息）
     expect(blocks[0]).toContain('You have been invoked in the following environment: ');
     expect(blocks[0]).toContain(` - Primary working directory: ${cwd}`);
     expect(blocks[0]).toContain(' - Is a git repository: true');
     expect(blocks[0]).not.toMatch(/Platform:|OS Version:|Shell:|Claude Code|Anthropic|Cosyee|Antigravity|Gemini/i);
+    expect(blocks[0]).not.toMatch(/feat\/x|2026-05-09|gitStatus|Today's date/);
 
-    // 2. Instructions 顺序：global -> parent -> cwd -> cwd/.claude -> cwd/local -> memory
+    // 2. Instructions 顺序：global -> parent -> cwd -> cwd/.claude -> cwd/local；不注入 MEMORY.md
     const b2 = blocks[1]!;
     const idx = (s: string) => b2.indexOf(s);
     expect(idx('global rule')).toBeGreaterThan(-1);
@@ -236,12 +250,12 @@ describe('taskContext', () => {
     expect(idx('parent rule')).toBeLessThan(idx('project rule'));
     expect(idx('project rule')).toBeLessThan(idx('dotclaude rule'));
     expect(idx('dotclaude rule')).toBeLessThan(idx('local rule'));
-    expect(idx('local rule')).toBeLessThan(idx('mem-1'));
-    expect(b2).toContain('mem-200');
-    expect(b2).not.toContain('mem-201');
-    expect(b2).toContain("(user's auto-memory, persists across conversations)");
+    expect(out).not.toContain('mem-1');
+    expect(out).not.toContain('MEMORY.md');
+    expect(out).not.toContain("(user's auto-memory, persists across conversations)");
 
-    // 3. Git status
+    // 3. 易变段在末尾：Git status -> Date
+    expect(blocks[2]).toContain('# gitStatus');
     expect(blocks[2]).toContain('Current branch: feat/x');
     expect(blocks[2]).toContain('Main branch (you will usually use this for PRs): main');
     expect(blocks[2]).toContain('Status:\n M a.ts');

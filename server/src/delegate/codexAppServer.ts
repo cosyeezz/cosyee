@@ -7,6 +7,7 @@ import type { DelegateModelList, SubagentAvailability } from '@cosyee/shared';
 import { codexAccountArgs, codexAccountEnv, ensureCodexHome } from '../accounts/codex-env.js';
 import { DEFAULT_ID } from '../accounts/index.js';
 import { killTree, killTreeSync, spawnSpec } from '../claude/bin.js';
+import { codexDefaultAccountHome } from '../paths.js';
 import type { Json } from '../transcript.js';
 import { CRASH_RETRY_PREFIX } from './acp.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
@@ -47,7 +48,7 @@ export { DELEGATE_ROLE_INSTRUCTIONS, delegateInstructions } from './prompts.js';
 
 export interface CodexAccountRef {
   id: string;
-  /** CODEX_HOME 目录；null = 默认账号（沿用宿主环境 / ~/.codex） */
+  /** CODEX_HOME 目录；null = 沿用宿主环境（委派账号都带独立目录，含默认账号） */
   dir: string | null;
   label?: string;
 }
@@ -64,11 +65,12 @@ export interface CodexAccountSource {
   loggedIn?(id: string): boolean | 'unknown' | null;
 }
 
-const DEFAULT_ACCOUNT: CodexAccountRef = { id: DEFAULT_ID, dir: null };
+/** 每次现算：账号根目录可被环境变量覆盖 */
+const defaultAccount = (): CodexAccountRef => ({ id: DEFAULT_ID, dir: codexDefaultAccountHome() });
 
 const DEFAULT_ACCOUNTS: CodexAccountSource = {
-  active: () => DEFAULT_ACCOUNT,
-  accountFor: (id) => (id === DEFAULT_ID ? DEFAULT_ACCOUNT : null),
+  active: () => defaultAccount(),
+  accountFor: (id) => (id === DEFAULT_ID ? defaultAccount() : null),
   activeLoggedIn: () => 'unknown',
 };
 
@@ -199,7 +201,7 @@ export const TURN_SANDBOX: SandboxPolicy = { type: 'dangerFullAccess' };
 /**
  * thread/start、thread/resume 一律以只读打开，真正的权限由每轮 turn/start 的 sandboxPolicy 决定（每轮都传，覆盖线程设置）。
  * 打开时就给 danger-full-access 的话，Codex 会把 git 仓库目录当成「用户信任的项目」写进 CODEX_HOME/config.toml
- * （默认账号就是用户自己的 ~/.codex），每个委派目录都会留下一条。
+ * （账号目录里的配置会被越写越长），每个委派目录都会留下一条。
  */
 const OPEN_SANDBOX: SandboxMode = 'read-only';
 
@@ -212,6 +214,8 @@ const OPEN_SANDBOX: SandboxMode = 'read-only';
  *   v1（features.multi_agent）关开关即可；v2 由模型目录的 multi_agent_version 强制开启，features.multi_agent_v2=false 关不掉，
  *   只能把每个会话的线程上限压到 1（只剩根线程），spawn_agent 会直接返回 "agent thread limit reached"。
  *   用户配置里 multi_agent_v2 写成布尔或表都能被这条覆盖（离线假模型实测）。
+ * - 其余是委派用不上、只会撑大首请求的内容：整块 skill 清单与自带 skill（委派只用主代理传入的），
+ *   以及目标、休眠、插件、应用、工具推荐、生图、浏览器这些功能的工具。
  * 另外设自动压缩触发点（见 compact.ts）：model_auto_compact_token_limit 直接是 token 阈值，
  * scope=total 按整个上下文的用量算。
  */
@@ -222,6 +226,24 @@ export const DELEGATE_FEATURE_ARGS = [
   'features.multi_agent=false',
   '-c',
   'features.multi_agent_v2.max_concurrent_threads_per_session=1',
+  '-c',
+  'skills.include_instructions=false',
+  '-c',
+  'skills.bundled.enabled=false',
+  '-c',
+  'features.goals=false',
+  '-c',
+  'features.sleep_tool=false',
+  '-c',
+  'features.plugins=false',
+  '-c',
+  'features.apps=false',
+  '-c',
+  'features.tool_suggest=false',
+  '-c',
+  'features.image_generation=false',
+  '-c',
+  'features.browser_use=false',
   '-c',
   `model_auto_compact_token_limit=${DELEGATE_AUTO_COMPACT_TOKENS}`,
   '-c',
@@ -725,7 +747,7 @@ export class CodexPool {
   }
 
   /** 后台预热该工作区：还没有活进程就起一个并完成握手，失败静默 */
-  prewarm(execPath: string, cwd: string, account: CodexAccountRef = DEFAULT_ACCOUNT): void {
+  prewarm(execPath: string, cwd: string, account: CodexAccountRef = defaultAccount()): void {
     const key = this.keyOf(execPath, cwd, account.id);
     const bucket = this.getBucket(key, account.id, this.cwdKeyOf(execPath, cwd));
     if (bucket.procs.some((p) => !p.dead && !p.draining && p.generation === this.generation)) return;
@@ -767,7 +789,7 @@ export class CodexPool {
 
   /** Codex 的可用模型（model/list 分页拉全）；没有缓存（或要求刷新）时在 cwd 的进程上读取 */
   async models(o: { execPath: string; cwd: string; refresh?: boolean; account?: CodexAccountRef }): Promise<DelegateModelList> {
-    const account = o.account ?? DEFAULT_ACCOUNT;
+    const account = o.account ?? defaultAccount();
     const mKey = this.modelKeyOf(o.execPath, account.id);
     const cached = this.modelCache.get(mKey);
     if (cached && !o.refresh) return cached;
@@ -798,7 +820,7 @@ export class CodexPool {
   /** account/read：账号登录态（用于探测是否已登录） */
   async readAccount(o: { execPath: string; cwd: string; account?: CodexAccountRef; refreshToken?: boolean }): Promise<CodexAccountInfo> {
     try {
-      const proc = await this.getAnyProc(o.execPath, o.cwd, o.account ?? DEFAULT_ACCOUNT);
+      const proc = await this.getAnyProc(o.execPath, o.cwd, o.account ?? defaultAccount());
       return parseAccount(await proc.request('account/read', { refreshToken: o.refreshToken === true }));
     } catch (e) {
       this.noteError(e);
@@ -809,7 +831,7 @@ export class CodexPool {
   /** account/rateLimits/read：原始响应（含 rateLimitsByLimitId 多组视图） */
   async readRateLimitsRaw(o: { execPath: string; cwd: string; account?: CodexAccountRef }): Promise<unknown> {
     try {
-      const proc = await this.getAnyProc(o.execPath, o.cwd, o.account ?? DEFAULT_ACCOUNT);
+      const proc = await this.getAnyProc(o.execPath, o.cwd, o.account ?? defaultAccount());
       return await proc.request('account/rateLimits/read');
     } catch (e) {
       this.noteError(e);
@@ -834,7 +856,7 @@ export class CodexPool {
 
   async run(o: CodexRunOptions): Promise<BackendResult> {
     if (o.signal.aborted) throw cancelled();
-    const account = o.account ?? DEFAULT_ACCOUNT;
+    const account = o.account ?? defaultAccount();
     const authMsg = codexNotLoggedInMessage(account);
     let lease = await this.acquireSlot(o.execPath, o.cwd, account, o.signal, o.sessionId);
     let tid: string | undefined;

@@ -35,12 +35,31 @@ ${electronLine}exec ${shq(opts.nodeBin)} ${shq(opts.cliScript)} "$@"
 `;
 }
 
-/** 零依赖 CLI（cosyee-video.mjs）：读 COSYEE_API_URL / COSYEE_AGENT_TOKEN，调用 /api/video/agent/* */
+/** 零依赖 CLI（cosyee-video.mjs）：优先读 COSYEE_API_URL / COSYEE_AGENT_TOKEN，缺失时回退读 ~/.cosyee/agent-api.json */
 export function videoCliSource(): string {
   return `#!/usr/bin/env node
 // 视频理解 CLI（自动生成，零依赖）
-const apiUrl = (process.env.COSYEE_API_URL || '').replace(/\\/+$/, '');
-const token = process.env.COSYEE_AGENT_TOKEN || '';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+function loadAgentApi() {
+  let url = (process.env.COSYEE_API_URL || '').trim();
+  let tok = (process.env.COSYEE_AGENT_TOKEN || '').trim();
+  if (!url || !tok) {
+    try {
+      const raw = fs.readFileSync(path.join(os.homedir(), '.cosyee', 'agent-api.json'), 'utf8');
+      const data = JSON.parse(raw);
+      if (!url && typeof data?.url === 'string') url = data.url.trim();
+      if (!tok && typeof data?.token === 'string') tok = data.token.trim();
+    } catch {
+      // 文件不存在或损坏，交给下方统一报错
+    }
+  }
+  return { apiUrl: url.replace(/\\/+$/, ''), token: tok };
+}
+
+const { apiUrl, token } = loadAgentApi();
 const sessionId = (process.env.COSYEE_SESSION_ID || '').trim() || undefined;
 
 const MAX_WAIT_MS = 8 * 60 * 1000;
@@ -75,7 +94,7 @@ function usage(exitCode = 0) {
 if (!cmd || cmd === '-h' || cmd === '--help') usage(cmd ? 0 : 2);
 
 if (!apiUrl || !token) {
-  fail('INTERNAL', '缺少 COSYEE_API_URL 或 COSYEE_AGENT_TOKEN，请在应用内的会话中使用。');
+  fail('INTERNAL', '未找到本机服务（agent-api.json），也未设置 COSYEE_API_URL / COSYEE_AGENT_TOKEN。');
 }
 
 async function callApi(method, pathname, body) {

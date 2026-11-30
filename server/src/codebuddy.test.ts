@@ -117,6 +117,7 @@ describe('账号隔离环境', () => {
     expect(win.USERPROFILE).toBe(path.resolve(home));
     expect(win.HOME).toBe('/home/real');
     expect(win.CODEBUDDY_CONFIG_DIR).toBe(path.join(path.resolve(home), '.codebuddy'));
+    expect(win.CODEBUDDY_DISABLE_AUTO_MEMORY).toBe('1');
     for (const k of Object.keys(win)) {
       expect(k.toUpperCase()).not.toBe('CODEBUDDY_API_KEY');
       expect(k.toUpperCase()).not.toBe('CODEBUDDY_AUTH_TOKEN');
@@ -124,9 +125,11 @@ describe('账号隔离环境', () => {
     }
     const nix = codebuddyAccountEnv(home, base, 'linux');
     expect(nix.HOME).toBe(path.resolve(home));
+    expect(nix.CODEBUDDY_DISABLE_AUTO_MEMORY).toBe('1');
     const none = codebuddyAccountEnv(null, base, 'win32');
     expect(none.CODEBUDDY_CONFIG_DIR).toBeUndefined();
     expect(none.USERPROFILE).toBe('C:\\Users\\real');
+    expect(none.CODEBUDDY_DISABLE_AUTO_MEMORY).toBe('1');
   });
 
   it('ensureCodeBuddySettings 补齐 permissions.deny，保留用户设置，幂等', () => {
@@ -139,6 +142,7 @@ describe('账号隔离环境', () => {
     expect(j.model).toBe('x');
     expect(j.permissions.allow).toEqual(['Read']);
     expect(j.permissions.deny[0]).toBe('Bash(rm:*)');
+    expect(CODEBUDDY_DENIED_TOOLS).toContain('Skill');
     for (const t of CODEBUDDY_DENIED_TOOLS) expect(j.permissions.deny).toContain(t);
     const m = fs.statSync(file).mtimeMs;
     ensureCodeBuddySettings(home);

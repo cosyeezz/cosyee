@@ -9,7 +9,7 @@ import { isFile, spawnSpec } from '../claude/bin.js';
 import { parseCodexVersion } from './codexProtocol.js';
 
 /** 未登录 Codex 时给用户 / 模型看的提示 */
-export const CODEX_NOT_LOGGED_IN = 'Codex 尚未登录：请先在设置里登录 Codex 账号（或在终端运行 codex login），再重试。';
+export const CODEX_NOT_LOGGED_IN = 'Codex 尚未登录：请先在设置里登录 Codex 账号，再重试。';
 
 export type CodexInstallKind = 'npm' | 'standalone' | 'custom';
 

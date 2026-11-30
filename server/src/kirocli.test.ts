@@ -112,6 +112,7 @@ describe('flavor', () => {
   });
 
   it('自定义智能体：委派说明当 prompt，去掉自带子代理工具，必须带 model', () => {
+    expect(KIROCLI_EXCLUDED_TOOLS).toContain('update_session_information');
     const meta = kirocliSessionMeta('PROMPT', 'auto') as { kiro: { modeId: string; customAgents: Array<Record<string, unknown>> } };
     expect(meta.kiro.modeId).toBe(KIROCLI_AGENT_ID);
     expect(meta.kiro.customAgents[0]).toMatchObject({ id: KIROCLI_AGENT_ID, prompt: 'PROMPT', tools: '*', model: 'auto', excludedTools: KIROCLI_EXCLUDED_TOOLS });

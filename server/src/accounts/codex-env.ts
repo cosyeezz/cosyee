@@ -20,8 +20,8 @@ function deleteEnvIgnoreCase(env: NodeJS.ProcessEnv, name: string): void {
 /**
  * 运行 / 探测 / 登录 codex 用的环境变量：
  * - 先 cleanEnv（去 CLAUDE_CODE_* / CLAUDECODE），再清 Cosyee 内部变量（token、本机服务地址等）。
- * - dir 为 null（默认账号）：其余保持宿主环境（含宿主自己的 CODEX_HOME / OPENAI_* ）。
- * - dir 非空（添加的账号）：删除 CODEX_HOME / CODEX_API_KEY / OPENAI_API_KEY / OPENAI_BASE_URL（忽略大小写），
+ * - dir 为 null（宿主环境，只用于版本探测这类与账号无关的调用）：其余保持宿主环境（含宿主自己的 CODEX_HOME / OPENAI_* ）。
+ * - dir 非空（任一委派账号，含默认账号）：删除 CODEX_HOME / CODEX_API_KEY / OPENAI_API_KEY / OPENAI_BASE_URL（忽略大小写），
  *   并设 CODEX_HOME=<dir 的绝对路径>，不让宿主的密钥泄漏给别的账号。
  */
 export function codexAccountEnv(dir: string | null, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
@@ -46,7 +46,18 @@ export function codexAccountArgs(dir: string | null): string[] {
   return ['-c', 'cli_auth_credentials_store="file"'];
 }
 
-/** CODEX_HOME 必须预先存在（codex 不会替我们创建）；目录权限 0700（Unix） */
+/** 账号目录首次生成的最小配置：不设模型，不带插件 / skill / MCP */
+const MINIMAL_CONFIG_TOML = `# 委派专用的 CODEX_HOME。首次自动生成，已存在时不会覆盖。
+cli_auth_credentials_store = "file"
+`;
+
+/** CODEX_HOME 必须预先存在（codex 不会替我们创建）；目录权限 0700（Unix）。缺 config.toml 时写一份最小的 */
 export function ensureCodexHome(dir: string): void {
-  fs.mkdirSync(path.resolve(dir), { recursive: true, mode: 0o700 });
+  const home = path.resolve(dir);
+  fs.mkdirSync(home, { recursive: true, mode: 0o700 });
+  try {
+    fs.writeFileSync(path.join(home, 'config.toml'), MINIMAL_CONFIG_TOML, { flag: 'wx', mode: 0o600 });
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException)?.code !== 'EEXIST') throw e;
+  }
 }

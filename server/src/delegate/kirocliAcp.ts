@@ -41,8 +41,8 @@ import { KiroCliUsageAdapter } from './usage/kirocliUsage.js';
 
 export const KIROCLI_LABEL = 'Kiro CLI';
 export const KIROCLI_AGENT_ID = 'cosyee-delegate';
-/** 委派会话里禁用的工具：Kiro 自带的子代理 / 工作流 */
-export const KIROCLI_EXCLUDED_TOOLS = ['invoke_sub_agent', 'delegate', 'run_workflow', 'subagent_*'];
+/** 委派会话里禁用的工具：Kiro 自带的子代理 / 工作流 / 会话信息更新 */
+export const KIROCLI_EXCLUDED_TOOLS = ['invoke_sub_agent', 'delegate', 'run_workflow', 'subagent_*', 'update_session_information'];
 export const KIROCLI_SPAWN_ARGS = ['acp', '--agent-engine', 'v3', '--auth-method', 'client'];
 export const NO_KIROCLI_ACCOUNT = '没有可用的 Kiro 账号：请在左下角账号菜单「管理账号」里添加 Kiro 账号';
 export const KIRO_ACCESS_TOKEN_METHOD = '_kiro/auth/getAccessToken';

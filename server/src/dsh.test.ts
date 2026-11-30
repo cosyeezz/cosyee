@@ -138,7 +138,11 @@ describe('dsh 定位', () => {
 describe('覆盖层与账号环境', () => {
   it('覆盖层禁子代理 / 会话上传 / 交互插件；自定义 Base URL 写到 llm-deepseek；内容不变不重写', () => {
     const plain = renderDshPatch();
-    for (const id of ['subagent', 'tool-subagent', 'workflow-ptc', 'session-log-deepseek', 'tool-goal', 'plan-mode', 'user-questions']) {
+    for (const id of [
+      'subagent', 'tool-subagent', 'workflow-ptc', 'session-log-deepseek',
+      'tool-goal', 'plan-mode', 'user-questions',
+      'skill', 'skill-filesystem', 'tool-skill', 'tool-todo',
+    ]) {
       expect(DSH_DISABLED_PLUGINS).toContain(id);
       expect(plain).toContain(`- id: ${id}\n  disabled: true`);
     }

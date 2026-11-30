@@ -66,10 +66,11 @@ import { PricingService } from './pricing.js';
 import { startUploadSweeper } from './uploads.js';
 import { Previews } from './preview.js';
 import type { Spawner } from './reveal.js';
-import { cosyeeHome, isSafeId } from './paths.js';
+import { codexDefaultAccountHome, cosyeeHome, isSafeId } from './paths.js';
 import { AgyCli } from './delegate/agyCli.js';
 import { DelegateRecorder } from './delegate/record.js';
 import { delegateQuota } from './delegate/quota.js';
+import { setDelegatePluginDir } from './delegate/jobs.js';
 import { TAILSCALE_MODE, connectionAllowed, listenAddress, originAllowed, requestAuthorized } from './security.js';
 import { Sessions } from './sessions.js';
 import { Trash } from './trash.js';
@@ -259,8 +260,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     resolve: resolveCodexInfo,
     version: () => codexCli.cachedVersion(),
     accounts: {
-      active: () => codexAccounts?.active() ?? { id: DEFAULT_ID, dir: null },
-      accountFor: (id) => codexAccounts?.accountFor(id) ?? (id === DEFAULT_ID ? { id: DEFAULT_ID, dir: null } : null),
+      active: () => codexAccounts?.active() ?? { id: DEFAULT_ID, dir: codexDefaultAccountHome() },
+      accountFor: (id) => codexAccounts?.accountFor(id) ?? (id === DEFAULT_ID ? { id: DEFAULT_ID, dir: codexDefaultAccountHome() } : null),
       activeLoggedIn: () => codexAccounts?.activeLoggedIn() ?? 'unknown',
       loggedIn: (id) => codexAccounts?.loggedIn(id) ?? (id === DEFAULT_ID ? 'unknown' : null),
     },
@@ -439,6 +440,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     return pluginDir;
   };
   const stopSkillWatcher = sourceRepo ? watchSkillAssets(sourceRepo, () => { browserPlugin(); }) : null;
+  setDelegatePluginDir(browserPlugin);
   let actualPort = wantPort;
   const agentToken = opts.agentToken ?? crypto.randomBytes(32).toString('hex');
   // 监听 0.0.0.0 或 tailscale 时 127.0.0.1 可达且通过 hostAllowed；监听指定非回环 IPv4 时用该 IP
@@ -1085,6 +1087,17 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     });
   });
   actualPort = (server.address() as AddressInfo).port;
+  try {
+    const homeDir = cosyeeHome();
+    fs.mkdirSync(homeDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(homeDir, 'agent-api.json'),
+      JSON.stringify({ url: `http://${agentApiHost}:${actualPort}`, token: agentToken, pid: process.pid }, null, 2) + '\n',
+      'utf8',
+    );
+  } catch (e) {
+    console.warn('写入 agent-api.json 失败', e);
+  }
   twoFa.start();
 
   let stopping: Promise<void> | null = null;

@@ -67,7 +67,7 @@ export interface PersistedState {
   };
   /** Antigravity（agy）额外账号（默认账号 = 本机系统凭据，不在列表里）；active 为 null 表示默认账号 */
   agyAccounts: { list: StoredAccount[]; active: string | null };
-  /** Codex 额外账号（默认账号 = 本机 CODEX_HOME / ~/.codex，不在列表里）；active 为 null 表示默认账号 */
+  /** Codex 额外账号（默认账号目录 = ~/.cosyee/codex-accounts/default，不在列表里）；active 为 null 表示默认账号 */
   codexAccounts: { list: StoredAccount[]; active: string | null };
   /** CodeBuddy Code 账号（没有本机默认账号，全部在 Cosyee 里添加：网页登录或复制本机登录） */
   codebuddyAccounts: { list: StoredAccount[]; active: string | null };

@@ -11,7 +11,8 @@ export const DSH_PATCH_FILE = 'cosyee.patch.yml';
  * - 子代理 / 团队 / 工作流：委派任务本身就是子代理，不许再往下分派（DELEGATE_ROLE_INSTRUCTIONS 同理）；
  * - session-log-deepseek：会把会话内容上传到 DeepSeek（日志里能看到 delivery-accepted），委派不该外发；
  * - 遥测（otel）：DSH_TELEMETRY_DISABLED 之外再兜一层；
- * - goal / plan-mode / user-questions：都要人在终端里交互，无头委派用不上，开着只会卡住等回答。
+ * - goal / plan-mode / user-questions：都要人在终端里交互，无头委派用不上，开着只会卡住等回答；
+ * - skill / skill-filesystem / tool-skill / tool-todo：委派不加载 CLI 自带 skill，也不用 todo 工具。
  */
 export const DSH_DISABLED_PLUGINS: readonly string[] = [
   'subagent',
@@ -33,6 +34,10 @@ export const DSH_DISABLED_PLUGINS: readonly string[] = [
   'command-goal',
   'plan-mode',
   'user-questions',
+  'skill',
+  'skill-filesystem',
+  'tool-skill',
+  'tool-todo',
 ];
 
 /** API Key 路由插件（自定义 Base URL 写到它的 config.baseURL） */

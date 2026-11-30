@@ -1,8 +1,13 @@
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ensureCodexHome } from './accounts/codex-env.js';
 import { BackendError } from './delegate/backend.js';
 import { CodexBackend, DELEGATE_FEATURE_ARGS, DELEGATE_ROLE_INSTRUCTIONS, type CodexAccountRef, type CodexAccountSource, CodexPool, type CodexPoolOptions, type CodexRunOptions } from './delegate/codexAppServer.js';
+import { codexDefaultAccountHome } from './paths.js';
 
 type Json = Record<string, any>;
 type Reply = { result: Json } | { error: Json } | 'none' | undefined;
@@ -160,7 +165,23 @@ describe('CodexPool 基本流程', () => {
     expect(sessions).toEqual([['th1', 'default']]);
     expect(models).toEqual([{ model: 'm-def', effort: 'high' }]); // onModel 报告服务端实际生效的模型
     expect(updates).toContain('agent_message_chunk');
-    expect(children[0]!.args).toEqual(['-c', 'features.computer_use=false', '-c', 'features.multi_agent=false', '-c', 'features.multi_agent_v2.max_concurrent_threads_per_session=1', '-c', 'model_auto_compact_token_limit=190000', '-c', 'model_auto_compact_token_limit_scope="total"', 'app-server', '--listen', 'stdio://']);
+    const overrides = [
+      'features.computer_use=false',
+      'features.multi_agent=false',
+      'features.multi_agent_v2.max_concurrent_threads_per_session=1',
+      'skills.include_instructions=false',
+      'skills.bundled.enabled=false',
+      'features.goals=false',
+      'features.sleep_tool=false',
+      'features.plugins=false',
+      'features.apps=false',
+      'features.tool_suggest=false',
+      'features.image_generation=false',
+      'features.browser_use=false',
+      'model_auto_compact_token_limit=190000',
+      'model_auto_compact_token_limit_scope="total"',
+    ];
+    expect(children[0]!.args).toEqual(['-c', 'cli_auth_credentials_store="file"', ...overrides.flatMap((v) => ['-c', v]), 'app-server', '--listen', 'stdio://']);
   });
 
   it('可写：每轮 danger-full-access（无人值守，写工作区外也不失败）；线程本身以只读打开，免得 Codex 把目录写进信任列表', async () => {
@@ -635,21 +656,39 @@ describe('回收 / 保活 / 账号', () => {
 });
 
 describe('进程环境', () => {
-  it('默认账号沿用宿主环境；添加的账号用自己的 CODEX_HOME 且不泄漏宿主密钥；Cosyee 内部变量一律清掉', async () => {
+  it('默认账号与添加的账号都用自己的 CODEX_HOME 且不泄漏宿主密钥；Cosyee 内部变量一律清掉', async () => {
     const { pool, children } = h();
     await pool.run(runOpts());
-    expect(children[0]!.env.CODEX_API_KEY).toBe('sk-secret-key-1');
+    const defaultHome = codexDefaultAccountHome();
+    expect(defaultHome).toBe(path.join(process.env.COSYEE_HOME!, 'codex-accounts', 'default'));
+    expect(children[0]!.env.CODEX_HOME).toBe(path.resolve(defaultHome));
+    expect(children[0]!.env.CODEX_API_KEY).toBeUndefined();
+    expect(children[0]!.env.OPENAI_API_KEY).toBeUndefined();
     expect(children[0]!.env.COSYEE_AGENT_TOKEN).toBeUndefined();
-    expect(children[0]!.args).toEqual([...DELEGATE_FEATURE_ARGS, 'app-server', '--listen', 'stdio://']);
+    expect(children[0]!.args).toEqual(['-c', 'cli_auth_credentials_store="file"', ...DELEGATE_FEATURE_ARGS, 'app-server', '--listen', 'stdio://']);
+    expect(fs.existsSync(path.join(defaultHome, 'config.toml'))).toBe(true);
 
-    const dir = require('node:path').join(require('node:os').tmpdir(), `cosyee-codex-env-${Date.now()}`);
+    const dir = path.join(os.tmpdir(), `cosyee-codex-env-${Date.now()}`);
     await pool.run(runOpts({ account: { id: 'acc', dir } }));
     const env = children[1]!.env;
-    expect(env.CODEX_HOME).toBe(require('node:path').resolve(dir));
+    expect(env.CODEX_HOME).toBe(path.resolve(dir));
     expect(env.CODEX_API_KEY).toBeUndefined();
     expect(env.OPENAI_API_KEY).toBeUndefined();
     expect(env.COSYEE_AGENT_TOKEN).toBeUndefined();
     expect(children[1]!.args).toEqual(['-c', 'cli_auth_credentials_store="file"', ...DELEGATE_FEATURE_ARGS, 'app-server', '--listen', 'stdio://']);
-    require('node:fs').rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('ensureCodexHome 首次生成最小 config.toml，已存在时不覆盖', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-codex-home-'));
+    const dir = path.join(root, 'default');
+    const file = path.join(dir, 'config.toml');
+    ensureCodexHome(dir);
+    const settings = fs.readFileSync(file, 'utf8').split('\n').filter((l) => l.trim() && !l.startsWith('#'));
+    expect(settings).toEqual(['cli_auth_credentials_store = "file"']);
+    fs.writeFileSync(file, 'model = "mine"\n');
+    ensureCodexHome(dir);
+    expect(fs.readFileSync(file, 'utf8')).toBe('model = "mine"\n');
+    fs.rmSync(root, { recursive: true, force: true });
   });
 });

@@ -33,7 +33,7 @@ import { listAllAgents, toSubagentTypeInfo } from '../delegate/agents.js';
 import type { DelegateBackend } from '../delegate/backend.js';
 import { DelegateJobs } from '../delegate/jobs.js';
 import { DELEGATE_AUX_TOOL_NAMES, DELEGATE_TOOL_NAME } from '../delegate/mcp.js';
-import { delegateAvailability, routeAvailability, routeFallbacks } from '../delegate/routes.js';
+import { delegateAvailability, routeAvailability, routeFallbacks, routeStatus } from '../delegate/routes.js';
 import type { DelegateRecorder } from '../delegate/record.js';
 import { baseClaudeHome, claudeJsonPath, cosyeeHome, isSafeId, isSessionUuid, normalizeDir } from '../paths.js';
 import type { Pins } from '../pins.js';
@@ -1053,6 +1053,7 @@ export class Manager {
           if (dotChanged && cwd) this.changed(cwd);
         },
         onFinish: (n) => void this.notifyDelegate(id, n),
+        onProgress: (n) => this.notifyDelegateProgress(id, n.text),
         ...(this.delegateRecord
           ? {
               results: this.delegateRecord,
@@ -1076,6 +1077,18 @@ export class Manager {
   private async notifyDelegate(id: string, n: DelegateNotification): Promise<void> {
     if (this.shuttingDown) return;
     await this.deliverNotification(id, n, { allowSpawn: true });
+  }
+
+  /** 后台委派用量 / 时长越过阈值：只发给还活着的主会话进程，送不到就丢弃（结束时仍有完成通知） */
+  private notifyDelegateProgress(id: string, text: string): void {
+    if (this.shuttingDown) return;
+    const r = this.runners.get(id);
+    if (!r?.alive) return;
+    try {
+      r.inject(text, this.configs?.get(id) ?? { model: 'sonnet', effort: 'medium' });
+    } catch (e) {
+      console.warn(`[manager] 委派进度提醒注入失败 (${id.slice(0, 8)}):`, e instanceof Error ? e.message : e);
+    }
   }
 
   private async deliverNotification(id: string, n: DelegateNotification, opts: { allowSpawn: boolean }): Promise<boolean> {
@@ -1857,6 +1870,7 @@ export class Manager {
       effective,
       accounts,
       routeFallbacks: config.mode === 'delegate' ? routeFallbacks(config, deps) : {},
+      routeStatus: routeStatus(config, deps),
       ...(fallbackReason ? { fallbackReason } : {}),
       agents,
       disabledAgents,

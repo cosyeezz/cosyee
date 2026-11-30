@@ -1,4 +1,7 @@
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AcpPool, type AcpPoolOptions, type AcpRunOptions, AgyBackend } from './delegate/acp.js';
@@ -832,12 +835,38 @@ describe('多账号分桶、模型缓存、hold、移除与默认模型回退', 
     // 校验 spawn 参数与 env
     const [, argsA, optsA] = spawn.mock.calls[0]!;
     const [, argsB, optsB] = spawn.mock.calls[1]!;
-    expect(argsA).toEqual(['acp', '--dangerously-skip-permissions']);
+    expect(argsA).toEqual(['acp', '--dangerously-skip-permissions', '--agent', 'delegate']);
     expect(optsA.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBeUndefined();
+    expect(argsB.slice(0, 4)).toEqual(['acp', '--dangerously-skip-permissions', '--agent', 'delegate']);
     expect(argsB).toContain('--gemini-dir');
     expect(argsB).toContain('--app-data-dir');
     expect(argsB).toContain('acc22222');
     expect(optsB.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe('1');
+  });
+
+  it('agyAcpFlavor.spawnArgs 在 spawn 前写入对应账号 gemini 目录的 delegate.md', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-agy-spawn-'));
+    try {
+      const accountDir = path.join(tmp, 'acc1');
+      const args = agyAcpFlavor.spawnArgs({ id: 'acc1', dir: accountDir });
+      expect(args).toEqual([
+        'acp',
+        '--dangerously-skip-permissions',
+        '--agent',
+        'delegate',
+        '--gemini-dir',
+        path.resolve(tmp),
+        '--app-data-dir',
+        'acc1',
+      ]);
+      const agentFile = path.join(tmp, 'config', 'agents', 'delegate.md');
+      expect(fs.existsSync(agentFile)).toBe(true);
+      expect(fs.readFileSync(agentFile, 'utf8')).toContain(
+        'tools: [read_file, write_file, edit_file, run_command, search_web]',
+      );
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
   it('hold 按 cwd 统计：切账号后新账号桶被保活、旧账号桶按空闲时间正常回收', async () => {

@@ -1,5 +1,5 @@
 // Antigravity CLI（agy acp）的 ACP flavor 配置与 AgyBackend 封装。
-import { agyAccountArgs, agyAccountEnv } from '../accounts/agy-env.js';
+import { AGY_DELEGATE_AGENT_NAME, agyAccountArgs, agyAccountEnv, agyGeminiDir, ensureAgyDelegateAgent } from '../accounts/agy-env.js';
 import { DEFAULT_ID } from '../accounts/index.js';
 import {
   AcpBackend,
@@ -61,7 +61,10 @@ export const agyAcpFlavor: AcpFlavor = {
   accountNotFoundReason: 'Antigravity 账号不存在',
   accountRemovedReason: 'Antigravity 账号已移除',
 
-  spawnArgs: (account) => ['acp', '--dangerously-skip-permissions', ...agyAccountArgs(account.dir)],
+  spawnArgs: (account) => {
+    ensureAgyDelegateAgent(agyGeminiDir(account.dir));
+    return ['acp', '--dangerously-skip-permissions', '--agent', AGY_DELEGATE_AGENT_NAME, ...agyAccountArgs(account.dir)];
+  },
   // 自动压缩触发点：agy 直接收 token 阈值；总是覆盖，不沿用宿主环境里的同名变量
   spawnEnv: (account) => ({ ...agyAccountEnv(account.dir), AGY_CLI_AUTO_COMPACT_OVERRIDE: String(DELEGATE_AUTO_COMPACT_TOKENS) }),
 

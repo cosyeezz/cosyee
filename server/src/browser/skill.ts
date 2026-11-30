@@ -173,7 +173,24 @@ case "$1" in
     exit 0 ;;
   sites)
     if [ -z "\${COSYEE_API_URL:-}" ] || [ -z "\${COSYEE_AGENT_TOKEN:-}" ]; then
-      echo "缺少 COSYEE_API_URL 或 COSYEE_AGENT_TOKEN，请在应用内的会话中使用。" >&2; exit 2
+      _API_FILE=
+      if [ -n "\${HOME:-}" ] && [ -f "$HOME/.cosyee/agent-api.json" ]; then
+        _API_FILE="$HOME/.cosyee/agent-api.json"
+      elif [ -n "\${USERPROFILE:-}" ] && [ -f "$USERPROFILE/.cosyee/agent-api.json" ]; then
+        _API_FILE="$USERPROFILE/.cosyee/agent-api.json"
+      fi
+      if [ -n "$_API_FILE" ] && command -v node >/dev/null 2>&1; then
+        _API_INFO=$(node -e 'try{const d=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.stdout.write((typeof d.url==="string"?d.url.trim():"")+"\\n"+(typeof d.token==="string"?d.token.trim():"")+"\\n")}catch{}' "$_API_FILE" 2>/dev/null)
+        if [ -n "$_API_INFO" ]; then
+          _API_URL=$(printf '%s\\n' "$_API_INFO" | sed -n '1p')
+          _API_TOK=$(printf '%s\\n' "$_API_INFO" | sed -n '2p')
+          [ -z "\${COSYEE_API_URL:-}" ] && [ -n "$_API_URL" ] && COSYEE_API_URL=$_API_URL
+          [ -z "\${COSYEE_AGENT_TOKEN:-}" ] && [ -n "$_API_TOK" ] && COSYEE_AGENT_TOKEN=$_API_TOK
+        fi
+      fi
+    fi
+    if [ -z "\${COSYEE_API_URL:-}" ] || [ -z "\${COSYEE_AGENT_TOKEN:-}" ]; then
+      echo "未找到本机服务（agent-api.json），也未设置 COSYEE_API_URL / COSYEE_AGENT_TOKEN。" >&2; exit 2
     fi
     if ! command -v curl >/dev/null 2>&1; then
       echo "找不到 curl 命令，无法查询或上报平台状态。" >&2; exit 2

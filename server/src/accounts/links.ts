@@ -25,15 +25,17 @@ export const SHARED_DIRS = [
 /** 共享文件：设置、全局 CLAUDE.md、输入历史、快捷键 */
 export const SHARED_FILES = ['settings.json', 'CLAUDE.md', 'history.jsonl', 'keybindings.json'] as const;
 
-/** 子代理配置空间共享的目录（隔离 projects / file-history / todos / plans / tasks / session-env / paste-cache） */
+/** 子代理配置空间共享的目录（隔离 projects / file-history / todos / plans / tasks / session-env / paste-cache / skills） */
 export const SUBAGENT_SHARED_DIRS = [
-  'skills',
   'agents',
   'commands',
   'plugins',
   'output-styles',
   'hooks',
 ] as const;
+
+/** 旧版子代理空间曾共享、现已取消共享的目录（准备子代理空间时若残留符号链接/junction 则仅移除链接本身） */
+export const SUBAGENT_UNLINK_DIRS = ['skills'] as const;
 
 /** 子代理配置空间共享的文件（隔离 history.jsonl） */
 export const SUBAGENT_SHARED_FILES = ['settings.json', 'CLAUDE.md', 'keybindings.json'] as const;
@@ -200,12 +202,13 @@ function ensureFileLink(base: string, dir: string, name: string): void {
 
 /**
  * 保证账号目录 dir 里的共享项都正确链接到基础目录 base。可重复调用（已正确的项不动）。
+ * opts.unlink 指定的条目若在 dir 中是符号链接/junction，则仅删除链接本身（绝不删目标内容，真实目录/文件不动）。
  * 单项失败不影响其它项；返回失败的项名。
  */
 export function ensureLinks(
   base: string,
   dir: string,
-  opts?: { dirs?: readonly string[]; files?: readonly string[] },
+  opts?: { dirs?: readonly string[]; files?: readonly string[]; unlink?: readonly string[] },
 ): string[] {
   if (samePath(base, dir)) return [];
   fs.mkdirSync(base, { recursive: true });
@@ -223,6 +226,14 @@ export function ensureLinks(
   for (const name of files) {
     try {
       ensureFileLink(base, dir, name);
+    } catch {
+      failed.push(name);
+    }
+  }
+  for (const name of opts?.unlink ?? []) {
+    try {
+      const at = path.join(dir, name);
+      if (lstat(at)?.isSymbolicLink()) removeLink(at);
     } catch {
       failed.push(name);
     }

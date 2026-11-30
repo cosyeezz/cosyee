@@ -1,5 +1,6 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -80,12 +81,13 @@ describe('video 插件与 CLI 生成', () => {
     expect(generated).not.toContain('\\Program Files');
   });
 
-  it('品牌词断言：SKILL.md 与 CLI 源码中不出现品牌名（允许命令名 cosyee-video 与环境变量/请求头）', () => {
+  it('品牌词断言：SKILL.md 与 CLI 源码中不出现品牌名（允许命令名 cosyee-video 与环境变量/请求头/.cosyee 路径）', () => {
     const stripAllowed = (text: string) =>
       text
         .replace(/cosyee-video(?:\.mjs)?/g, '')
         .replace(/COSYEE_(?:API_URL|AGENT_TOKEN|SESSION_ID)/g, '')
-        .replace(/x-cosyee-agent-token/g, '');
+        .replace(/x-cosyee-agent-token/g, '')
+        .replace(/\.cosyee/g, '');
 
     const forbidden = /\b(cosyee|claude|gemini|antigravity|agy)\b/i;
 
@@ -94,6 +96,79 @@ describe('video 插件与 CLI 生成', () => {
 
     const cli = stripAllowed(videoCliSource());
     expect(cli).not.toMatch(forbidden);
+  });
+
+  it('cosyee-video.mjs：env 缺失时回退读 ~/.cosyee/agent-api.json，env 优先，均缺失报错', async () => {
+    const pluginDir = path.join(dir, 'plugin-api');
+    ensureVideoPlugin({ pluginDir, platform: process.platform });
+    const cli = path.join(pluginDir, 'bin', 'cosyee-video.mjs');
+
+    const runCli = (args: string[], env: NodeJS.ProcessEnv) =>
+      new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+        const child = spawn(process.execPath, [cli, ...args], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+        let stdout = '';
+        let stderr = '';
+        child.stdout.setEncoding('utf8');
+        child.stderr.setEncoding('utf8');
+        child.stdout.on('data', (d: string) => { stdout += d; });
+        child.stderr.on('data', (d: string) => { stderr += d; });
+        child.on('error', reject);
+        child.on('close', (status) => resolve({ status, stdout, stderr }));
+      });
+
+    const emptyHome = path.join(dir, 'empty-home');
+    fs.mkdirSync(emptyHome, { recursive: true });
+    const cleanEnv: NodeJS.ProcessEnv = { ...process.env, HOME: emptyHome, USERPROFILE: emptyHome };
+    delete cleanEnv.COSYEE_API_URL;
+    delete cleanEnv.COSYEE_AGENT_TOKEN;
+    delete cleanEnv.COSYEE_SESSION_ID;
+
+    // 均缺失：退出码 1，返回未找到本机服务（agent-api.json）
+    const rMissing = await runCli(['status'], cleanEnv);
+    expect(rMissing.status).toBe(1);
+    expect(JSON.parse(rMissing.stdout)).toMatchObject({
+      ok: false,
+      error: { code: 'INTERNAL', message: expect.stringContaining('未找到本机服务（agent-api.json）') },
+    });
+
+    // 启动模拟 HTTP 服务
+    const received: Array<{ url: string; token: string | undefined }> = [];
+    const server = http.createServer((req, res) => {
+      received.push({
+        url: req.url ?? '',
+        token: typeof req.headers['x-cosyee-agent-token'] === 'string' ? req.headers['x-cosyee-agent-token'] : undefined,
+      });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, data: { ready: true } }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as { port: number }).port;
+
+    try {
+      const fileHome = path.join(dir, 'file-home');
+      fs.mkdirSync(path.join(fileHome, '.cosyee'), { recursive: true });
+      fs.writeFileSync(
+        path.join(fileHome, '.cosyee', 'agent-api.json'),
+        JSON.stringify({ url: `http://127.0.0.1:${port}`, token: 'video-file-tok', pid: process.pid }),
+      );
+      const fileEnv: NodeJS.ProcessEnv = { ...cleanEnv, HOME: fileHome, USERPROFILE: fileHome };
+
+      const rFile = await runCli(['status'], fileEnv);
+      expect(rFile.status, rFile.stderr).toBe(0);
+      expect(JSON.parse(rFile.stdout)).toEqual({ ok: true, data: { ready: true } });
+      expect(received[0]).toEqual({ url: '/api/video/agent/status', token: 'video-file-tok' });
+
+      // env 优先于 agent-api.json
+      const rEnv = await runCli(['status'], {
+        ...fileEnv,
+        COSYEE_API_URL: `http://127.0.0.1:${port}/`,
+        COSYEE_AGENT_TOKEN: 'video-env-tok',
+      });
+      expect(rEnv.status, rEnv.stderr).toBe(0);
+      expect(received[1]).toEqual({ url: '/api/video/agent/status', token: 'video-env-tok' });
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 
 });

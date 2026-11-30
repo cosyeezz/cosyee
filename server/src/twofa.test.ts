@@ -1,5 +1,7 @@
 // 2FA 服务端测试：合并逻辑、SQLite 事务与乐观锁、分组/标签级联、导入解析、AES-256-GCM 加解密、GitHub 同步与冲突重试、密钥自动恢复、Agent 鉴权与取码、独立解密脚本。
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -628,9 +630,19 @@ describe('TwoFa HTTP routes, SQLite CRUD, sync engine, and agent auth', () => {
       // 无匹配 -> 404
       const noneRes = await fetch(`${authBase}/api/2fa/agent/code?q=nonexistent`, { headers: agentH });
       expect(noneRes.status).toBe(404);
+
+      // 监听成功后应写入 <cosyeeHome()>/agent-api.json
+      const agentApiFile = path.join(tmp, 'home', 'agent-api.json');
+      expect(JSON.parse(fs.readFileSync(agentApiFile, 'utf8'))).toEqual({
+        url: authBase,
+        token: authSrv.agentToken,
+        pid: process.pid,
+      });
     } finally {
       await authSrv.stop();
     }
+    // 服务退出时不删除 agent-api.json
+    expect(fs.existsSync(path.join(tmp, 'home', 'agent-api.json'))).toBe(true);
   });
 });
 
@@ -650,6 +662,73 @@ describe('TwoFa plugin generation & standalone decrypt script (v2)', () => {
       expect(skill).toContain('cosyee:browser');
       expect(skill).toContain('fill <ref> <code>');
     } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('cosyee-2fa.mjs falls back to ~/.cosyee/agent-api.json when env is missing and prefers env', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-2fa-cli-'));
+    const received: Array<{ url: string; token: string | undefined }> = [];
+    const server = http.createServer((req, res) => {
+      received.push({
+        url: req.url ?? '',
+        token: typeof req.headers['x-cosyee-agent-token'] === 'string' ? req.headers['x-cosyee-agent-token'] : undefined,
+      });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ entries: [] }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as { port: number }).port;
+
+    const runCli = (cliPath: string, args: string[], env: NodeJS.ProcessEnv) =>
+      new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+        const child = spawn(process.execPath, [cliPath, ...args], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+        let stdout = '';
+        let stderr = '';
+        child.stdout.setEncoding('utf8');
+        child.stderr.setEncoding('utf8');
+        child.stdout.on('data', (d: string) => { stdout += d; });
+        child.stderr.on('data', (d: string) => { stderr += d; });
+        child.on('error', reject);
+        child.on('close', (status) => resolve({ status, stdout, stderr }));
+      });
+
+    try {
+      ensureTwoFaPlugin({ pluginDir: dir, platform: process.platform });
+      const cli = path.join(dir, 'bin', 'cosyee-2fa.mjs');
+
+      const emptyHome = path.join(dir, 'empty-home');
+      fs.mkdirSync(emptyHome, { recursive: true });
+      const cleanEnv: NodeJS.ProcessEnv = { ...process.env, HOME: emptyHome, USERPROFILE: emptyHome };
+      delete cleanEnv.COSYEE_API_URL;
+      delete cleanEnv.COSYEE_AGENT_TOKEN;
+
+      const rMissing = await runCli(cli, ['list'], cleanEnv);
+      expect(rMissing.status).toBe(2);
+      expect(rMissing.stderr).toContain('未找到本机服务（agent-api.json）');
+
+      const fileHome = path.join(dir, 'file-home');
+      fs.mkdirSync(path.join(fileHome, '.cosyee'), { recursive: true });
+      fs.writeFileSync(
+        path.join(fileHome, '.cosyee', 'agent-api.json'),
+        JSON.stringify({ url: `http://127.0.0.1:${port}`, token: 'twofa-file-tok', pid: process.pid }),
+      );
+      const fileEnv: NodeJS.ProcessEnv = { ...cleanEnv, HOME: fileHome, USERPROFILE: fileHome };
+
+      const rFile = await runCli(cli, ['list', '--json'], fileEnv);
+      expect(rFile.status, rFile.stderr).toBe(0);
+      expect(JSON.parse(rFile.stdout)).toEqual({ entries: [] });
+      expect(received[0]).toEqual({ url: '/api/2fa/agent/list', token: 'twofa-file-tok' });
+
+      const rEnv = await runCli(cli, ['list', '--json'], {
+        ...fileEnv,
+        COSYEE_API_URL: `http://127.0.0.1:${port}/`,
+        COSYEE_AGENT_TOKEN: 'twofa-env-tok',
+      });
+      expect(rEnv.status, rEnv.stderr).toBe(0);
+      expect(received[1]).toEqual({ url: '/api/2fa/agent/list', token: 'twofa-env-tok' });
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });

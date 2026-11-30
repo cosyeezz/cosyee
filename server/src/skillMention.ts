@@ -11,6 +11,10 @@ const TAGS = [
 const [OPEN, CLOSE] = TAGS[0];
 const NOTE =
   'The user invoked the skill(s) below by typing /name in the message above. The full instructions are included: follow them directly, and do not call the Skill tool for them.';
+/** 委派时随任务附上的 skill 用这句说明 */
+export const TASK_SKILL_NOTE =
+  'The skill(s) below were provided for this task. The full instructions are included: follow them directly when relevant.';
+const NOTES = [NOTE, TASK_SKILL_NOTE];
 /** 正文超过这个字数就不附全文，只让模型去读文件 */
 const BODY_MAX = 100_000;
 
@@ -33,10 +37,15 @@ export function skillMentions(text: string): string[] {
 
 /** 在消息末尾附上 skill 正文；resolve 返回 null 的名字不附。没有可附的返回原文 */
 export function appendSkills(text: string, resolve: (name: string) => MentionedSkill | null): string {
-  const parts: string[] = [];
-  for (const name of skillMentions(text)) {
-    const s = resolve(name);
-    if (!s) continue;
+  const skills = skillMentions(text)
+    .map(resolve)
+    .filter((s): s is MentionedSkill => s !== null);
+  return skills.length ? `${text}\n\n${renderSkillBlock(skills, NOTE)}` : text;
+}
+
+/** 生成 <skill-content> 段（含说明、各 skill 的目录与正文） */
+export function renderSkillBlock(skills: MentionedSkill[], note: string): string {
+  const parts = skills.map((s) => {
     const dir = s.dir.replace(/\\/g, '/');
     const body =
       s.body.length > BODY_MAX
@@ -45,20 +54,22 @@ export function appendSkills(text: string, resolve: (name: string) => MentionedS
             .replaceAll('${CLAUDE_SKILL_DIR}', () => dir)
             .replaceAll(CLOSE, '<\\/skill-content>') // 正文里不能出现结束标签，否则剥离不干净
             .trim();
-    parts.push(`Skill: ${s.name}\nBase directory for this skill: ${dir}\n\n${body}`);
-  }
-  return parts.length ? `${text}\n\n${OPEN}\n${NOTE}\n\n${parts.join('\n\n---\n\n')}\n${CLOSE}` : text;
+    return `Skill: ${s.name}\nBase directory for this skill: ${dir}\n\n${body}`;
+  });
+  return `${OPEN}\n${note}\n\n${parts.join('\n\n---\n\n')}\n${CLOSE}`;
 }
 
 /** 去掉 appendSkills 附加的部分，还原用户的原文（CLI 可能把几条消息合并成一条，所以去掉每一处） */
 export function stripSkillBlock(text: string): string {
   let out = text;
   for (const [open, close] of TAGS) {
-    const head = `\n\n${open}\n${NOTE}`;
-    for (let i = out.indexOf(head); i >= 0; i = out.indexOf(head, i)) {
-      const end = out.indexOf(close, i);
-      if (end < 0) break;
-      out = out.slice(0, i) + out.slice(end + close.length);
+    for (const note of NOTES) {
+      const head = `\n\n${open}\n${note}`;
+      for (let i = out.indexOf(head); i >= 0; i = out.indexOf(head, i)) {
+        const end = out.indexOf(close, i);
+        if (end < 0) break;
+        out = out.slice(0, i) + out.slice(end + close.length);
+      }
     }
   }
   return out;

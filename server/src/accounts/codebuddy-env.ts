@@ -54,7 +54,7 @@ export function localCredFile(): string {
 
 /**
  * 委派时隐藏的 CLI 自带工具（写进账号的 settings.json permissions.deny；ACP 模式下 --disallowedTools 不生效，实测这样可以）：
- * 子代理 / 团队 / 任务编排（防套娃）、计划模式进出、worktree、定时任务、推送、交互提问、生成类工具。
+ * 子代理 / 团队 / 任务编排（防套娃）、计划模式进出、worktree、定时任务、推送、交互提问、生成类工具、自带 skill。
  */
 export const CODEBUDDY_DENIED_TOOLS = [
   'Agent', 'Task', 'TeamCreate', 'TeamDelete', 'SendMessage',
@@ -64,6 +64,7 @@ export const CODEBUDDY_DENIED_TOOLS = [
   'EnterPlanMode', 'ExitPlanMode', 'EnterWorktree', 'LeaveWorktree',
   'PushNotification', 'AskUserQuestion', 'ReportFindings',
   'ImageGen', 'VideoGen', 'Artifact', 'ArtifactControl', 'LibraryUpload',
+  'Skill',
 ] as const;
 
 /** 账号目录的 CLI 配置目录 */
@@ -111,6 +112,7 @@ export function codebuddyAccountEnv(
   const env = cleanEnv(base);
   for (const n of STRIP) deleteEnvIgnoreCase(env, n);
   for (const k of Object.keys(env)) if (STRIP_RE.some((re) => re.test(k))) delete env[k];
+  env.CODEBUDDY_DISABLE_AUTO_MEMORY = '1';
   if (home === null) return env;
   const abs = path.resolve(home);
   if (platform === 'win32') {

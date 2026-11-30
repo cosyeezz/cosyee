@@ -415,6 +415,42 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     expect(acc.list().list[0]?.quota?.groups[0]?.primary?.usedPercent).toBe(55);
   });
 
+  it('默认账号用账号根目录下的 default，不碰 ~/.codex；未登录也不被当孤儿清理；重登写进该目录', async () => {
+    let procRef = makeFakeProc();
+    let lastHome = '';
+    const { acc, root, advance } = setup({
+      baseHome: undefined,
+      spawnLogin: (_exe, _args, env) => {
+        lastHome = env.CODEX_HOME!;
+        procRef = makeFakeProc();
+        return procRef.proc;
+      },
+    });
+    const defaultHome = path.join(root, 'default');
+    expect(acc.active()).toEqual({ id: 'default', dir: defaultHome });
+    expect(acc.accountFor('default')).toEqual({ id: 'default', dir: defaultHome });
+    expect(acc.loggedIn('default')).toBe(false);
+    expect(acc.list().list[0]).toMatchObject({ id: 'default', loggedIn: false });
+
+    fs.mkdirSync(defaultHome, { recursive: true });
+    advance(Date.now() - 1_700_000_000_000 + 2 * 60 * 60_000);
+    acc.init();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(fs.existsSync(defaultHome)).toBe(true);
+
+    // 默认目录还不存在时登录：先建目录和最小配置，再放入凭据
+    fs.rmSync(defaultHome, { recursive: true, force: true });
+    const st = acc.startLogin({ method: 'deviceAuth', accountId: 'default' });
+    expect(lastHome).not.toBe(defaultHome);
+    writeChatgptAuth(lastHome, 'main@example.com', 'ws-main');
+    procRef.close(0);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(acc.getLogin(st.loginId).status).toBe('done');
+    expect(readAuthJsonMeta(defaultHome)?.email).toBe('main@example.com');
+    expect(fs.existsSync(path.join(defaultHome, 'config.toml'))).toBe(true);
+    expect(acc.loggedIn('default')).toBe(true);
+  });
+
   it('remove 运行中拒绝 409；默认账号不能移除；dedupe 清理隐藏重复项', async () => {
     let busy = 1;
     const { acc, store, baseHome, root } = setup({

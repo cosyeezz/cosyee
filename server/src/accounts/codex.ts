@@ -1,5 +1,5 @@
-// OpenAI Codex CLI 多账号管理：默认账号（宿主 CODEX_HOME 或 ~/.codex）+ 在 Cosyee 里添加的独立账号。
-// 每个额外账号有独立的 CODEX_HOME（~/.cosyee/codex-accounts/<id>），登录凭据用 `-c cli_auth_credentials_store="file"` 落在 auth.json。
+// OpenAI Codex CLI 多账号管理：默认账号 + 在 Cosyee 里添加的独立账号。
+// 每个账号（含默认账号，id 为 default）有独立的 CODEX_HOME（~/.cosyee/codex-accounts/<id>），不复用 ~/.codex；登录凭据用 `-c cli_auth_credentials_store="file"` 落在 auth.json。
 // 支持三种登录：deviceAuth（设备码）、chatgpt（浏览器 OAuth via app-server）、apiKey（stdin 传给 --with-api-key）。
 // 绝不对外返回或记录 token / apiKey；判重只存哈希。
 import { type ChildProcess, spawn } from 'node:child_process';
@@ -15,7 +15,7 @@ import type { CodexAccountRef, CodexAccountSource } from '../delegate/codexAppSe
 import { type CodexAccountInfo, N } from '../delegate/codexProtocol.js';
 import { JsonRpcConnection } from '../delegate/jsonRpc.js';
 import { recordCodexRateLimits } from '../ledger/collect/codex.js';
-import { baseCodexHome, codexAccountsRoot, pathKey } from '../paths.js';
+import { codexAccountsRoot, codexDefaultAccountHome, pathKey } from '../paths.js';
 import { ACCOUNT_ID_RE, HttpError, type StateStore, type StoredAccount } from '../workspaces.js';
 import { codexAccountArgs, codexAccountEnv, ensureCodexHome } from './codex-env.js';
 import {
@@ -60,7 +60,7 @@ export interface CodexAccountsDeps {
   onChanged?: () => void;
   /** 测试替换：解析 codex */
   resolveCodex?: () => CodexInfo | null;
-  /** 测试替换：默认账号目录（默认 baseCodexHome） */
+  /** 测试替换：默认账号目录（默认 <账号根目录>/default） */
   baseHome?: () => string;
   /** 测试替换：额外账号根目录（默认 codexAccountsRoot） */
   accountsRoot?: () => string;
@@ -200,7 +200,7 @@ export class CodexAccounts implements CodexAccountSource {
   private readonly probing = new Map<string, Promise<void>>();
   private readonly now: () => number;
   private readonly resolveFn: () => CodexInfo | null;
-  private readonly baseHomeFn: () => string;
+  private readonly defaultHomeFn: () => string;
   private readonly accountsRootFn: () => string;
   private readonly loginTimeoutMs: number;
   private readonly baseEnv: NodeJS.ProcessEnv;
@@ -208,8 +208,8 @@ export class CodexAccounts implements CodexAccountSource {
   constructor(private readonly deps: CodexAccountsDeps) {
     this.now = deps.now ?? Date.now;
     this.resolveFn = deps.resolveCodex ?? (() => resolveCodexInfo());
-    this.baseHomeFn = deps.baseHome ?? baseCodexHome;
     this.accountsRootFn = deps.accountsRoot ?? codexAccountsRoot;
+    this.defaultHomeFn = deps.baseHome ?? (() => codexDefaultAccountHome(this.accountsRootFn()));
     this.loginTimeoutMs = deps.loginTimeoutMs ?? LOGIN_TIMEOUT_MS;
     this.baseEnv = deps.baseEnv ?? process.env;
   }
@@ -236,19 +236,23 @@ export class CodexAccounts implements CodexAccountSource {
   /** CodexAccountSource.active() */
   active(): CodexAccountRef {
     const id = this.activeId();
-    return this.accountFor(id) ?? { id: DEFAULT_ID, dir: null };
+    return this.accountFor(id) ?? this.defaultRef();
+  }
+
+  private defaultRef(): CodexAccountRef {
+    return { id: DEFAULT_ID, dir: this.defaultHomeFn() };
   }
 
   /** CodexAccountSource.accountFor(id) */
   accountFor(id: string): CodexAccountRef | null {
-    if (id === DEFAULT_ID) return { id: DEFAULT_ID, dir: null };
+    if (id === DEFAULT_ID) return this.defaultRef();
     const a = this.find(id);
     if (!a) return null;
     return { id: a.id, dir: a.dir, label: a.label };
   }
 
   private dirForMeta(id: string): string | null {
-    if (id === DEFAULT_ID) return this.baseHomeFn();
+    if (id === DEFAULT_ID) return this.defaultHomeFn();
     return this.find(id)?.dir ?? null;
   }
 
@@ -267,12 +271,10 @@ export class CodexAccounts implements CodexAccountSource {
     if (!acc) return null;
     const hit = this.cache.get(id);
     if (hit && this.cacheValid(hit)) return hit.loggedIn;
-    if (id !== DEFAULT_ID) {
-      if (!acc.dir || !hasCodexAuthFile(acc.dir)) return false;
-    } else {
-      // 默认账号未缓存时触发后台探测，不阻塞当前调用
-      if (this.installed()) void this.triggerProbe(acc, false);
-    }
+    // 账号目录都是独立的、凭据强制落文件：没有 auth.json 就是没登录
+    if (!acc.dir || !hasCodexAuthFile(acc.dir)) return false;
+    // 默认账号未缓存时触发后台探测，不阻塞当前调用
+    if (id === DEFAULT_ID && this.installed()) void this.triggerProbe(acc, false);
     const dir = this.dirForMeta(id);
     if (dir && hasCodexAuthFile(dir)) {
       const meta = readAuthJsonMeta(dir);
@@ -314,6 +316,8 @@ export class CodexAccounts implements CodexAccountSource {
     for (const name of names) {
       if (!ACCOUNT_ID_RE.test(name)) continue;
       const full = path.join(root, name);
+      // 'default' 也符合账号 id 的格式，但它是默认账号目录，没登录也要留着
+      if (name === DEFAULT_ID || pathKey(full) === pathKey(this.defaultHomeFn())) continue;
       if (this.s.list.some((a) => a.id === name || pathKey(a.dir) === pathKey(full))) continue;
       if (this.login && pathKey(this.login.loginDir) === pathKey(full)) continue;
       const st = lstat(full);
@@ -517,7 +521,7 @@ export class CodexAccounts implements CodexAccountSource {
       let loggedIn: boolean | null;
       if (c && this.cacheValid(c)) {
         loggedIn = c.loggedIn;
-      } else if (!isDefault && stored && !hasCodexAuthFile(stored.dir)) {
+      } else if (!hasCodexAuthFile(stored?.dir ?? this.defaultHomeFn())) {
         loggedIn = false;
       } else if (meta?.authMode) {
         loggedIn = true;
@@ -588,7 +592,8 @@ export class CodexAccounts implements CodexAccountSource {
     }
     const refresh = Boolean(opts.refresh);
     // 后台触发探测（单飞，不阻塞返回）
-    void this.triggerProbe({ id: DEFAULT_ID, dir: null }, refresh);
+    const def = this.defaultRef();
+    if (hasCodexAuthFile(def.dir!) || refresh) void this.triggerProbe(def, refresh);
     for (const a of this.s.list) {
       if (hasCodexAuthFile(a.dir) || refresh) {
         void this.triggerProbe({ id: a.id, dir: a.dir, label: a.label }, refresh);
@@ -1028,10 +1033,11 @@ export class CodexAccounts implements CodexAccountSource {
       const isDefault = job.target === DEFAULT_ID;
       const stored = isDefault ? undefined : this.find(job.target);
       if (!isDefault && !stored) return fail('账号不存在');
-      const targetDir = isDefault ? this.baseHomeFn() : stored!.dir;
+      const targetDir = isDefault ? this.defaultHomeFn() : stored!.dir;
 
       this.deps.resetAccount?.(job.target);
       try {
+        ensureCodexHome(targetDir);
         await replaceAuthJson(job.loginDir, targetDir);
       } catch {
         return fail('更新登录凭据失败，原登录未受影响');

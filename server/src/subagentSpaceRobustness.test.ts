@@ -14,7 +14,7 @@ import type { ChildProcess, SpawnSyncReturns } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgyAccounts } from './accounts/agy.js';
 import { Accounts, DEFAULT_ID } from './accounts/index.js';
-import { ensureLinks, SUBAGENT_SHARED_DIRS, SUBAGENT_SHARED_FILES } from './accounts/links.js';
+import { ensureLinks, SUBAGENT_SHARED_DIRS, SUBAGENT_SHARED_FILES, SUBAGENT_UNLINK_DIRS } from './accounts/links.js';
 import {
   createMacKeychainAdapter,
   isNewerCred,
@@ -323,32 +323,32 @@ describe('1. 双向令牌同步健壮性', () => {
 
 describe('2. 共享与隔离健壮性', () => {
   it('共享链接失效、目标被删、同名真实目录存在冲突、同一秒内多次备份均能正确恢复', () => {
-    fs.mkdirSync(path.join(base, 'skills', 's1'), { recursive: true });
-    fs.writeFileSync(path.join(base, 'skills', 's1', 'SKILL.md'), 'main-skill');
+    fs.mkdirSync(path.join(base, 'agents', 'a1'), { recursive: true });
+    fs.writeFileSync(path.join(base, 'agents', 'a1', 'AGENT.md'), 'main-agent');
     fs.writeFileSync(path.join(base, 'settings.json'), '{"theme":"light"}');
 
     const subDir = path.join(subRoot, 'acc1');
     expect(ensureLinks(base, subDir, { dirs: SUBAGENT_SHARED_DIRS, files: SUBAGENT_SHARED_FILES })).toEqual([]);
 
-    // 1) 主空间删掉 skills 目录后再次 ensureLinks：重建主目录且链接继续有效
-    fs.rmSync(path.join(base, 'skills'), { recursive: true, force: true });
+    // 1) 主空间删掉 agents 目录后再次 ensureLinks：重建主目录且链接继续有效
+    fs.rmSync(path.join(base, 'agents'), { recursive: true, force: true });
     expect(ensureLinks(base, subDir, { dirs: SUBAGENT_SHARED_DIRS, files: SUBAGENT_SHARED_FILES })).toEqual([]);
-    expect(fs.existsSync(path.join(base, 'skills'))).toBe(true);
-    expect(fs.lstatSync(path.join(subDir, 'skills')).isSymbolicLink()).toBe(true);
+    expect(fs.existsSync(path.join(base, 'agents'))).toBe(true);
+    expect(fs.lstatSync(path.join(subDir, 'agents')).isSymbolicLink()).toBe(true);
 
     // 2) 同名真实目录存在与主目录冲突的文件，且在同一秒内发生两次，不会因 orphan 撞名而失败
     for (let round = 1; round <= 2; round++) {
-      fs.writeFileSync(path.join(base, 'skills', 'conflict.txt'), 'base-v');
+      fs.writeFileSync(path.join(base, 'agents', 'conflict.txt'), 'base-v');
       // 把链接替换成真实目录，里面放同名冲突文件
-      const linkPath = path.join(subDir, 'skills');
+      const linkPath = path.join(subDir, 'agents');
       try { fs.unlinkSync(linkPath); } catch { fs.rmdirSync(linkPath); }
       fs.mkdirSync(linkPath, { recursive: true });
       fs.writeFileSync(path.join(linkPath, 'conflict.txt'), `sub-v-${round}`);
       expect(ensureLinks(base, subDir, { dirs: SUBAGENT_SHARED_DIRS, files: SUBAGENT_SHARED_FILES })).toEqual([]);
       expect(fs.lstatSync(linkPath).isSymbolicLink()).toBe(true);
-      expect(fs.readFileSync(path.join(base, 'skills', 'conflict.txt'), 'utf8')).toBe('base-v');
+      expect(fs.readFileSync(path.join(base, 'agents', 'conflict.txt'), 'utf8')).toBe('base-v');
     }
-    const orphans = fs.readdirSync(subDir).filter((n) => n.startsWith('skills.cosyee-orphan-'));
+    const orphans = fs.readdirSync(subDir).filter((n) => n.startsWith('agents.cosyee-orphan-'));
     expect(orphans.length).toBe(2);
 
     // 3) 隔离验证：在子空间写入 projects 与 history.jsonl 不会影响主空间
@@ -356,6 +356,37 @@ describe('2. 共享与隔离健壮性', () => {
     fs.writeFileSync(path.join(subDir, 'history.jsonl'), '{"sub":true}\n');
     expect(fs.existsSync(path.join(base, 'projects', 'sub-only'))).toBe(false);
     expect(fs.existsSync(path.join(base, 'history.jsonl'))).toBe(false);
+  });
+
+  it('ensureLinks unlink 只解除残留 skills 链接/junction（含悬空链接），绝不删目标目录，真实目录原样保留', () => {
+    const baseSkills = path.join(base, 'skills');
+    fs.mkdirSync(path.join(baseSkills, 'nested'), { recursive: true });
+    fs.writeFileSync(path.join(baseSkills, 'nested', 'SKILL.md'), 'keep-me');
+
+    const subDir = path.join(subRoot, 'unlink-test');
+    fs.mkdirSync(subDir, { recursive: true });
+    const subSkills = path.join(subDir, 'skills');
+
+    // 1) 指向 base/skills 的 junction/symlink：仅删链接本身，目标目录内容仍在
+    fs.symlinkSync(baseSkills, subSkills, process.platform === 'win32' ? 'junction' : 'dir');
+    expect(ensureLinks(base, subDir, { dirs: SUBAGENT_SHARED_DIRS, files: SUBAGENT_SHARED_FILES, unlink: SUBAGENT_UNLINK_DIRS })).toEqual([]);
+    expect(fs.existsSync(subSkills)).toBe(false);
+    expect(fs.readFileSync(path.join(baseSkills, 'nested', 'SKILL.md'), 'utf8')).toBe('keep-me');
+
+    // 2) 悬空链接（目标已删）：也能安全清除
+    const goneTarget = path.join(tmp, 'gone-skills');
+    fs.mkdirSync(goneTarget, { recursive: true });
+    fs.symlinkSync(goneTarget, subSkills, process.platform === 'win32' ? 'junction' : 'dir');
+    fs.rmSync(goneTarget, { recursive: true, force: true });
+    expect(ensureLinks(base, subDir, { dirs: SUBAGENT_SHARED_DIRS, files: SUBAGENT_SHARED_FILES, unlink: SUBAGENT_UNLINK_DIRS })).toEqual([]);
+    expect(() => fs.lstatSync(subSkills)).toThrow();
+
+    // 3) 真实目录（非链接）：原样保留
+    fs.mkdirSync(path.join(subSkills, 'custom'), { recursive: true });
+    fs.writeFileSync(path.join(subSkills, 'custom', 'SKILL.md'), 'local-real');
+    expect(ensureLinks(base, subDir, { dirs: SUBAGENT_SHARED_DIRS, files: SUBAGENT_SHARED_FILES, unlink: SUBAGENT_UNLINK_DIRS })).toEqual([]);
+    expect(fs.lstatSync(subSkills).isSymbolicLink()).toBe(false);
+    expect(fs.readFileSync(path.join(subSkills, 'custom', 'SKILL.md'), 'utf8')).toBe('local-real');
   });
 
   it('无符号链接权限时文件共享通过硬链接生效，双向读写一致', () => {

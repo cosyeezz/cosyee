@@ -8,7 +8,6 @@ import type { DelegateAgent } from './agents.js';
 export type GitRunner = (args: string[], cwd: string) => Promise<string>;
 
 const MAX_RULE_CHARS = 40_000;
-const MAX_MEMORY_LINES = 200;
 const MAX_GIT_STATUS_CHARS = 2000;
 const GIT_TIMEOUT_MS = 3000;
 const isWin = process.platform === 'win32';
@@ -32,7 +31,7 @@ async function runGit(git: GitRunner, args: string[], cwd: string): Promise<stri
 }
 
 function buildInstructionsBlock(configDir: string, cwd: string): string | null {
-  const candidates: { file: string; suffix: string; maxLines?: number }[] = [];
+  const candidates: { file: string; suffix: string }[] = [];
   if (configDir) {
     candidates.push({
       file: path.join(configDir, 'CLAUDE.md'),
@@ -68,14 +67,6 @@ function buildInstructionsBlock(configDir: string, cwd: string): string | null {
       });
     }
   }
-  if (configDir && cwd) {
-    const slug = cwd.replace(/[^A-Za-z0-9]/g, '-');
-    candidates.push({
-      file: path.join(configDir, 'projects', slug, 'memory', 'MEMORY.md'),
-      suffix: " (user's auto-memory, persists across conversations)",
-      maxLines: MAX_MEMORY_LINES,
-    });
-  }
 
   const seen = new Set<string>();
   const entries: string[] = [];
@@ -92,10 +83,7 @@ function buildInstructionsBlock(configDir: string, cwd: string): string | null {
     try {
       const st = fs.statSync(abs);
       if (!st.isFile()) continue;
-      let content = fs.readFileSync(abs, 'utf8');
-      if (c.maxLines !== undefined) {
-        content = content.split(/\r?\n/).slice(0, c.maxLines).join('\n');
-      }
+      const content = fs.readFileSync(abs, 'utf8');
       const trimmed = content.trim();
       if (!trimmed) continue;
       entries.push(`Contents of ${abs}${c.suffix}:\n\n${trimmed.slice(0, MAX_RULE_CHARS)}`);

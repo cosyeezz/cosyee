@@ -492,6 +492,92 @@ describe('DelegateJobs', () => {
     expect(s2.finished[0]!.conversationId).toBe(dlgId);
   });
 
+  it('skills：参数与智能体定义合并去重，只附在新会话首条消息后面；续聊不重复', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'delegate-skills-'));
+    try {
+      const write = (p: string, text: string) => {
+        fs.mkdirSync(path.dirname(p), { recursive: true });
+        fs.writeFileSync(p, text, 'utf8');
+      };
+      write(path.join(root, 'plugin', 'skills', 'video', 'SKILL.md'), '---\ndescription: d\n---\nVIDEO_BODY');
+      write(path.join(root, 'config', 'skills', 'mine', 'SKILL.md'), '---\ndescription: d\n---\nMINE_BODY');
+      write(path.join(root, 'config', 'agents', 'skilled.md'), '---\ndescription: d\nskills: mine\n---\nbody');
+      const skillCtx = makeCtx({ cwd: root, agents: { configDir: path.join(root, 'config'), cwd: root, disabled: [] } });
+      const s = setup({ pluginDir: () => path.join(root, 'plugin') });
+      const r = await s.tool(
+        'delegate',
+        { description: 'd', prompt: 'TASK_TEXT', agent: 'skilled', skills: ['cosyee:video', 'mine'] },
+        'toolu_1',
+        sig(),
+        skillCtx,
+      );
+      expect(r.isError).toBeUndefined();
+      await until(() => s.calls.length === 1);
+      const first = s.calls[0]!.o;
+      expect(first.prompt).toContain('TASK_TEXT\n\n<skill-content>');
+      expect(first.prompt.indexOf('<system-reminder>')).toBeLessThan(first.prompt.indexOf('TASK_TEXT'));
+      expect(first.prompt).toContain(`Base directory for this skill: ${path.join(root, 'plugin', 'skills', 'video').replace(/\\/g, '/')}`);
+      expect(first.prompt.match(/VIDEO_BODY/g)).toHaveLength(1);
+      expect(first.prompt.match(/MINE_BODY/g)).toHaveLength(1);
+      expect(first.systemPrompt).not.toMatch(/VIDEO_BODY|MINE_BODY/);
+
+      const id = s.jobs.list()[0]!.conversationId;
+      await s.tool('delegate_send', { conversation_id: id, message: 'more', mode: 'queue' }, 'toolu_2', sig(), skillCtx);
+      s.calls[0]!.finish('done 1');
+      await until(() => s.calls.length === 2);
+      expect(s.calls[1]!.o.prompt).toBe('more');
+      s.calls[1]!.finish('done 2');
+      await until(() => s.finished.length === 1);
+
+      await s.tool('delegate', { description: 'd', prompt: 'again', conversation_id: id, skills: ['cosyee:video'] }, 'toolu_3', sig(), skillCtx);
+      await until(() => s.calls.length === 3);
+      expect(s.calls[2]!.o.prompt).toBe('again');
+      s.calls[2]!.finish('done 3');
+      await until(() => s.finished.length === 2);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('skills：未知名字、缺 MCP server、类型不对都直接报错，不启动委派', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'delegate-skills-'));
+    try {
+      const skill = path.join(root, 'skills', 'needs-mcp', 'SKILL.md');
+      fs.mkdirSync(path.dirname(skill), { recursive: true });
+      fs.writeFileSync(skill, 'call mcp__tracker__create', 'utf8');
+      const skillCtx = makeCtx({
+        cwd: root,
+        agents: { configDir: root, cwd: root, disabled: [] },
+        account: { id: 'a', dir: root },
+      });
+      const s = setup();
+      const run = (skills: unknown) => s.tool('delegate', { description: 'd', prompt: 'p', skills }, 'toolu_1', sig(), skillCtx);
+
+      const unknown = await run(['needs-mcp', 'ghost', 'phantom']);
+      expect(unknown.isError).toBe(true);
+      expect(text(unknown)).toContain('Unknown skill(s): ghost, phantom.');
+      const missing = await run(['needs-mcp']);
+      expect(missing.isError).toBe(true);
+      expect(text(missing)).toContain('needs-mcp need MCP server(s) the delegate does not have: tracker.');
+      for (const r of [unknown, missing]) expect(text(r)).not.toMatch(/Cosyee/i);
+      expect((await run('needs-mcp')).isError).toBe(true);
+      expect(s.jobs.list()).toEqual([]);
+      expect(s.calls).toHaveLength(0);
+
+      fs.writeFileSync(path.join(root, '.mcp.json'), JSON.stringify({ mcpServers: { tracker: {} } }));
+      expect((await run(['needs-mcp'])).isError).toBeUndefined();
+      await until(() => s.calls.length === 1);
+      s.calls[0]!.finish('ok');
+      await until(() => s.finished.length === 1);
+
+      const schema = delegateTool(BUILTIN_AGENTS).inputSchema.properties.skills;
+      expect(schema).toMatchObject({ type: 'array', items: { type: 'string' } });
+      expect(schema.description).not.toMatch(/Cosyee/i);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('旧格式 UUID/字母数字 conversation_id 视作 legacy sessionId 续聊', async () => {
     const s = setup();
     const legacyId = '11111111-2222-4333-8444-555555555555';

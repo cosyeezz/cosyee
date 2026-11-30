@@ -287,13 +287,30 @@ export function resolveClaudeDelegateParams(o: Pick<BackendRunOptions, 'sessionI
   return { model, effort };
 }
 
+/** Claude 委派子代理额外禁用的噪声工具（委派场景不会调用，保留 Bash / PowerShell / ToolSearch） */
+export const CLAUDE_DELEGATE_DISALLOWED_TOOLS = [
+  'Workflow',
+  'ScheduleWakeup',
+  'ReportFindings',
+  'Skill',
+  'CronCreate',
+  'CronDelete',
+  'CronList',
+  'DesignSync',
+  'EnterWorktree',
+  'ExitWorktree',
+  'McpTaskCheck',
+  'PushNotification',
+  'RemoteTrigger',
+] as const;
+
 /** 构造无头 claude 委派子进程的命令行参数（不含可执行文件；prompt 经 stdin 写入） */
 export function buildClaudeDelegateArgs(
   o: Pick<BackendRunOptions, 'sessionId' | 'systemPrompt' | 'defaults' | 'effort' | 'tools' | 'disallowedTools'>,
   claudePath: string,
   settingsFile?: string | null,
 ): string[] {
-  const disallowed: string[] = [...NATIVE_SUBAGENT_TOOLS];
+  const disallowed: string[] = [...NATIVE_SUBAGENT_TOOLS, ...CLAUDE_DELEGATE_DISALLOWED_TOOLS];
   if (o.disallowedTools?.length) {
     for (const t of o.disallowedTools) {
       const name = t.trim();
@@ -305,7 +322,8 @@ export function buildClaudeDelegateArgs(
     '--output-format', 'stream-json',
     '--verbose',
     '--include-partial-messages',
-    // 禁止递归委派与原生子代理 / Agent Teams 工具（以及智能体 frontmatter 禁用的工具）；子进程也不注册 cosyee MCP
+    '--disable-slash-commands',
+    // 禁止递归委派、原生子代理 / Agent Teams 与委派不会调用的噪声工具（以及智能体 frontmatter 禁用的工具）；子进程也不注册 cosyee MCP
     '--disallowedTools', disallowed.join(','),
   ];
   // --tools 只管内置工具：MCP 工具名（mcp__*）不传，带规则的写法（如 Bash(git:*)）取工具名；

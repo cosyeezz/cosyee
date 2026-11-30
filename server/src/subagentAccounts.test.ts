@@ -268,9 +268,11 @@ describe('POST /api/accounts/subagent', () => {
 });
 
 describe('子代理配置空间：共享链接、隔离项、凭据复制与 .claude.json 过滤', () => {
-  it('共享项链接到基础目录，隔离项不链接，.credentials.json 原样复制，.claude.json 只带必要字段', () => {
+  it('共享项链接到基础目录，隔离项（含 skills）不链接，.credentials.json 原样复制，.claude.json 只带必要字段', () => {
     fs.mkdirSync(path.join(base, 'skills', 'my-skill'), { recursive: true });
     fs.writeFileSync(path.join(base, 'skills', 'my-skill', 'SKILL.md'), 'hello');
+    fs.mkdirSync(path.join(base, 'agents'), { recursive: true });
+    fs.writeFileSync(path.join(base, 'agents', 'my-agent.md'), '# agent');
     fs.writeFileSync(path.join(base, 'settings.json'), '{"theme":"dark"}');
     fs.writeFileSync(path.join(base, 'CLAUDE.md'), '# global');
     fs.writeFileSync(path.join(base, 'keybindings.json'), '[]');
@@ -285,19 +287,22 @@ describe('子代理配置空间：共享链接、隔离项、凭据复制与 .cl
     const subDir = prepareSubagentSpace(DEFAULT_ID, null, { platform: 'linux' });
     expect(subDir).toBe(subagentAccountDir(DEFAULT_ID));
 
-    // 共享目录都是符号链接且指向基础目录
+    // 共享目录都是符号链接且指向基础目录；skills 不再在共享列表中
+    expect(SUBAGENT_SHARED_DIRS).not.toContain('skills');
     for (const d of SUBAGENT_SHARED_DIRS) {
       expect(fs.lstatSync(path.join(subDir, d)).isSymbolicLink()).toBe(true);
     }
-    expect(fs.readFileSync(path.join(subDir, 'skills', 'my-skill', 'SKILL.md'), 'utf8')).toBe('hello');
+    expect(fs.readFileSync(path.join(subDir, 'agents', 'my-agent.md'), 'utf8')).toBe('# agent');
+    expect(fs.existsSync(path.join(subDir, 'skills'))).toBe(false);
+    expect(fs.readFileSync(path.join(base, 'skills', 'my-skill', 'SKILL.md'), 'utf8')).toBe('hello');
     // 共享文件内容一致
     for (const f of SUBAGENT_SHARED_FILES) {
       expect(fs.existsSync(path.join(subDir, f))).toBe(true);
     }
     expect(fs.readFileSync(path.join(subDir, 'settings.json'), 'utf8')).toBe('{"theme":"dark"}');
 
-    // 隔离项不存在链接（projects / file-history / todos / plans / tasks / session-env / paste-cache / history.jsonl）
-    for (const iso of ['projects', 'file-history', 'todos', 'plans', 'tasks', 'session-env', 'paste-cache', 'history.jsonl']) {
+    // 隔离项不存在链接（projects / file-history / todos / plans / tasks / session-env / paste-cache / history.jsonl / skills）
+    for (const iso of ['projects', 'file-history', 'todos', 'plans', 'tasks', 'session-env', 'paste-cache', 'history.jsonl', 'skills']) {
       expect(fs.existsSync(path.join(subDir, iso))).toBe(false);
     }
 
@@ -332,6 +337,33 @@ describe('子代理配置空间：共享链接、隔离项、凭据复制与 .cl
     expect(subJson.hasCompletedOnboarding).toBe(true);
     expect(subJson.bypassPermissionsModeAccepted).toBe(true);
     expect(subJson.oauthAccount).toBeUndefined();
+  });
+
+  it('prepareSubagentSpace 清理旧版残留的 skills 链接且不删目标目录内容；真实 skills 目录不动', () => {
+    const baseSkills = path.join(base, 'skills');
+    fs.mkdirSync(path.join(baseSkills, 'keep-skill'), { recursive: true });
+    fs.writeFileSync(path.join(baseSkills, 'keep-skill', 'SKILL.md'), 'precious-content');
+    writeLoginFiles(base, 'u-def', 'Main', { expiresAt: 10_000 });
+
+    // 1) 模拟旧版子代理空间中已存在指向主账号 skills 的链接/junction
+    const subDir = subagentAccountDir(DEFAULT_ID);
+    fs.mkdirSync(subDir, { recursive: true });
+    const staleLink = path.join(subDir, 'skills');
+    fs.symlinkSync(baseSkills, staleLink, process.platform === 'win32' ? 'junction' : 'dir');
+    expect(fs.lstatSync(staleLink).isSymbolicLink()).toBe(true);
+
+    prepareSubagentSpace(DEFAULT_ID, null, { platform: 'linux' });
+    // 残留链接已删除，且主账号的 skills 目标目录及文件完好无损
+    expect(fs.existsSync(staleLink)).toBe(false);
+    expect(fs.readFileSync(path.join(baseSkills, 'keep-skill', 'SKILL.md'), 'utf8')).toBe('precious-content');
+
+    // 2) 若子代理空间里 skills 是真实目录（非链接），不得删除
+    fs.mkdirSync(path.join(staleLink, 'local-only'), { recursive: true });
+    fs.writeFileSync(path.join(staleLink, 'local-only', 'SKILL.md'), 'real-dir-content');
+    prepareSubagentSpace(DEFAULT_ID, null, { platform: 'linux' });
+    expect(fs.lstatSync(staleLink).isSymbolicLink()).toBe(false);
+    expect(fs.lstatSync(staleLink).isDirectory()).toBe(true);
+    expect(fs.readFileSync(path.join(staleLink, 'local-only', 'SKILL.md'), 'utf8')).toBe('real-dir-content');
   });
 });
 

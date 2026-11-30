@@ -1,6 +1,57 @@
 // Antigravity CLI（agy）多账号的环境变量与额外参数：集中在这里，登录与运行都只走这里。
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { cleanEnv } from '../claude/bin.js';
+
+export const AGY_DELEGATE_AGENT_NAME = 'delegate';
+
+export const AGY_DELEGATE_AGENT_TOOLS = [
+  'read_file',
+  'write_file',
+  'edit_file',
+  'run_command',
+  'search_web',
+] as const;
+
+const AGY_DELEGATE_AGENT_CONTENT = [
+  '---',
+  `name: ${AGY_DELEGATE_AGENT_NAME}`,
+  'description: General-purpose delegated task agent.',
+  `tools: [${AGY_DELEGATE_AGENT_TOOLS.join(', ')}]`,
+  '---',
+  '',
+  'Execute the assigned task directly using the available tools.',
+  '',
+].join('\n');
+
+/**
+ * 账号对应的 agy `--gemini-dir` 目录：
+ * - dir 为 null（agy 默认目录）：~/.gemini
+ * - dir 非空（<root>/<id>）：<root>（与 agyAccountArgs 里 --gemini-dir 一致）
+ */
+export function agyGeminiDir(dir: string | null): string {
+  if (dir === null) return path.join(os.homedir(), '.gemini');
+  return path.dirname(path.resolve(dir));
+}
+
+/**
+ * 确保 `<geminiDir>/config/agents/delegate.md` 存在且内容最新（仅声明委派所需工具）。
+ * 内容一致时不重写；写失败不影响启动。
+ */
+export function ensureAgyDelegateAgent(geminiDir: string): void {
+  const dir = path.join(geminiDir, 'config', 'agents');
+  const file = path.join(dir, `${AGY_DELEGATE_AGENT_NAME}.md`);
+  try {
+    try {
+      const st = fs.lstatSync(file);
+      if (st.isSymbolicLink() || !st.isFile()) return;
+      if (fs.readFileSync(file, 'utf8') === AGY_DELEGATE_AGENT_CONTENT) return;
+    } catch { /* 文件不存在或不可读：继续创建/覆写 */ }
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(file, AGY_DELEGATE_AGENT_CONTENT, 'utf8');
+  } catch { /* 写不了就算了：不影响进程启动 */ }
+}
 
 /** 删除环境变量（忽略大小写，适配 Windows） */
 function deleteEnvIgnoreCase(env: NodeJS.ProcessEnv, name: string): void {

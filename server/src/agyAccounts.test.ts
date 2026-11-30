@@ -11,7 +11,7 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgyAccounts, extractIdentityHash, findAgyLoginUrl, hashEmail, readTokenEmail } from './accounts/agy.js';
-import { agyAccountArgs, agyAccountEnv, agyLoginEnv } from './accounts/agy-env.js';
+import { agyAccountArgs, agyAccountEnv, agyGeminiDir, agyLoginEnv, ensureAgyDelegateAgent } from './accounts/agy-env.js';
 import { type AgyStatus, findLsPort, parseQuota, quotaGroupName } from './accounts/agy-status.js';
 import type { AgyQuota } from '@cosyee/shared';
 import { createHandler } from './http.js';
@@ -204,6 +204,32 @@ describe('agy-env', () => {
     const accLogin = agyLoginEnv(dir, base);
     expect(accLogin.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe('1');
     expect(accLogin.SSH_CONNECTION).toBe('127.0.0.1 54321 127.0.0.1 22');
+    expect(agyGeminiDir(null)).toBe(path.join(os.homedir(), '.gemini'));
+    expect(agyGeminiDir(dir)).toBe(path.resolve(agyRoot));
+  });
+
+  it('ensureAgyDelegateAgent：写 config/agents/delegate.md、不含品牌名、仅内容不同才写', () => {
+    const geminiDir = path.join(tmp, 'gemini-home');
+    const agentFile = path.join(geminiDir, 'config', 'agents', 'delegate.md');
+
+    ensureAgyDelegateAgent(geminiDir);
+    const content = fs.readFileSync(agentFile, 'utf8');
+    expect(content).toContain('name: delegate');
+    expect(content).toMatch(/^description:\s+\S+/m);
+    expect(content).toContain('tools: [read_file, write_file, edit_file, run_command, search_web]');
+    expect(content.toLowerCase()).not.toContain('cosyee');
+
+    // 内容一致时不重写（保持旧 mtime）
+    const oldTime = new Date(Date.now() - 60_000);
+    fs.utimesSync(agentFile, oldTime, oldTime);
+    const mtimeBefore = fs.statSync(agentFile).mtimeMs;
+    ensureAgyDelegateAgent(geminiDir);
+    expect(fs.statSync(agentFile).mtimeMs).toBe(mtimeBefore);
+
+    // 内容变化时会覆盖回期望内容
+    fs.writeFileSync(agentFile, '---\nname: delegate\ntools: [read_file]\n---\n', 'utf8');
+    ensureAgyDelegateAgent(geminiDir);
+    expect(fs.readFileSync(agentFile, 'utf8')).toBe(content);
   });
 
   it('findAgyLoginUrl 与 extractIdentityHash（两种成功文案）', () => {

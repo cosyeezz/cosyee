@@ -217,13 +217,15 @@ describe('cosyee:browser 插件', () => {
     expect(usage.stdout).toContain('cosyee-browser sites block');
     expect(usage.stdout).not.toContain('BIN=');
 
-    // 缺少环境变量报错 exit 2
-    const cleanEnv = { ...process.env };
+    // 缺少环境变量且无 agent-api.json 报错 exit 2
+    const emptyHome = path.join(dir, 'empty-home');
+    fs.mkdirSync(emptyHome, { recursive: true });
+    const cleanEnv: NodeJS.ProcessEnv = { ...process.env, HOME: emptyHome, USERPROFILE: emptyHome };
     delete cleanEnv.COSYEE_API_URL;
     delete cleanEnv.COSYEE_AGENT_TOKEN;
     const noEnv = await runSh(['sites'], cleanEnv);
     expect(noEnv.status).toBe(2);
-    expect(noEnv.stderr).toContain('COSYEE_API_URL');
+    expect(noEnv.stderr).toContain('未找到本机服务（agent-api.json）');
 
     // 缺少 curl 报错 exit 2（在已启动的 shell 内清空 PATH，避免 Git Bash 启动时自动补回 /usr/bin）
     const noCurl = spawnSync(sh, ['-c', 'W="$1"; PATH=/nonexistent; set -- sites; . "$W"', '_', wrapper], {
@@ -300,6 +302,51 @@ describe('cosyee:browser 插件', () => {
       const r4 = await runSh(['sites', 'block', 'bilibili'], apiEnv);
       expect(r4.status).toBe(2);
       expect(r4.stderr).toContain('原因');
+
+      // env 缺失 + agent-api.json 存在：从 HOME/.cosyee/agent-api.json 取到 url 与 token
+      const fileHome = path.join(dir, 'file-home');
+      fs.mkdirSync(path.join(fileHome, '.cosyee'), { recursive: true });
+      fs.writeFileSync(
+        path.join(fileHome, '.cosyee', 'agent-api.json'),
+        JSON.stringify({ url: `http://127.0.0.1:${port}`, token: 'file-agent-tok', pid: process.pid }),
+      );
+      const fromHomeEnv: NodeJS.ProcessEnv = { ...process.env, HOME: fileHome, USERPROFILE: emptyHome };
+      delete fromHomeEnv.COSYEE_API_URL;
+      delete fromHomeEnv.COSYEE_AGENT_TOKEN;
+      const r5 = await runSh(['sites'], fromHomeEnv);
+      expect(r5.status, r5.stderr).toBe(0);
+      expect(received[3]).toEqual({
+        method: 'GET',
+        url: '/api/browser/agent/sites?profile=default',
+        token: 'file-agent-tok',
+        body: '',
+      });
+
+      // HOME 下无 agent-api.json 时回退到 USERPROFILE（含 Windows 反斜杠路径）
+      const fromUserProfileEnv: NodeJS.ProcessEnv = { ...process.env, HOME: emptyHome, USERPROFILE: fileHome };
+      delete fromUserProfileEnv.COSYEE_API_URL;
+      delete fromUserProfileEnv.COSYEE_AGENT_TOKEN;
+      const r6 = await runSh(['sites'], fromUserProfileEnv);
+      expect(r6.status, r6.stderr).toBe(0);
+      expect(received[4]).toMatchObject({
+        method: 'GET',
+        url: '/api/browser/agent/sites?profile=default',
+        token: 'file-agent-tok',
+      });
+
+      // 环境变量优先于 agent-api.json
+      const overrideEnv: NodeJS.ProcessEnv = {
+        ...fromHomeEnv,
+        COSYEE_API_URL: `http://127.0.0.1:${port}`,
+        COSYEE_AGENT_TOKEN: 'env-wins-tok',
+      };
+      const r7 = await runSh(['sites'], overrideEnv);
+      expect(r7.status, r7.stderr).toBe(0);
+      expect(received[5]).toMatchObject({
+        method: 'GET',
+        url: '/api/browser/agent/sites?profile=default',
+        token: 'env-wins-tok',
+      });
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

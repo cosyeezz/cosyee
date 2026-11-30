@@ -61,6 +61,12 @@ export function delegateTool(agents: DelegateAgent[]) {
         agent: { type: 'string', description: 'Agent name; default general-purpose' },
         conversation_id: { type: 'string', description: 'Continue an earlier delegate conversation instead of starting fresh' },
         run_in_background: { type: 'boolean', description: 'Default true: return at once and get notified when the task finishes. false blocks until it is done' },
+        skills: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            "Skills to give the delegate, by the names you know them by. Each one's instructions are appended to the first message of a new delegate conversation (ignored when continuing an existing one). The delegate has no other skills, so pass any the task needs",
+        },
       },
       required: ['description', 'prompt'],
     },

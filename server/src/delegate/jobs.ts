@@ -7,6 +7,8 @@ import {
   type CachePoint,
   cosyeeUsageEvent,
   DELEGATE_BG_MARKER,
+  DELEGATE_NOTIFICATION_NOTE,
+  DELEGATE_NOTIFICATION_TAG,
   type DelegateJobInfo,
   type DelegateJobState,
   type DelegateNotification,
@@ -35,6 +37,8 @@ import { delegateLimiter, type ReleaseSlot, type WorkspaceLimiter } from './limi
 import { delegateQuota, type QuotaMemory } from './quota.js';
 import type { DelegateIdRecord, PersistedJob, PersistedJobs } from './record.js';
 import { isErrorReply } from './replyCheck.js';
+import type { MentionedSkill } from '../skillMention.js';
+import { injectSkills, missingMcp, resolveDelegateSkills, syncedMcpNames } from './skillInject.js';
 
 /** 一次委派选用的后端 / 账号 / 默认值 */
 export interface DelegateRouteChoice {
@@ -76,12 +80,20 @@ export interface DelegateJobsOptions {
   run?: RunFn;
   /** 测试用：覆盖 taskContext 的 git 调用 */
   git?: GitRunner;
+  /** 内置插件目录（解析内置 skill 用）；不传用 setDelegatePluginDir 设的进程默认值 */
+  pluginDir?: () => string;
   /** 后端进度翻译成的子代理事件，交给 runner 推给前端 */
   onEvents?: (evs: Json[]) => void;
   /** 任务列表变化（状态 / 排队数立即发，尾部输出按 tailThrottleMs 节流），给完整快照 */
   onChange?: (jobs: DelegateJobInfo[]) => void;
   /** 后台任务结束（done/error），或被用户停止时调用；模型主动停止、abortAll、前台任务不调用 */
   onFinish?: (n: DelegateNotification) => void;
+  /** 后台任务超过 token / 时间阈值时的进度提醒（每次运行每档一次，不打断任务）；text 直接注入主会话 */
+  onProgress?: (n: DelegateProgressNotice) => void;
+  /** 单次运行累计 token（输入 + 缓存读写 + 输出）超过它时提醒，默认 500_000 */
+  warnTokens?: number;
+  /** 单次运行时长（不含排队等名额）超过它时提醒，默认 10 分钟 */
+  warnAfterMs?: number;
   /** 任务结果的落盘（服务重启后仍能凭 result_id 取）；不传只存内存 */
   /** saveResult 返回 false 表示没写成（jobs.json 里的待送达通知就保留全文） */
   results?: { saveResult(id: string, text: string): Promise<void | boolean>; readResult(id: string): Promise<string | null> };
@@ -109,6 +121,53 @@ export interface DelegateJobsOptions {
   limiter?: WorkspaceLimiter;
   /** 续跑时最多等上一次运行收尾多久（后端不理会取消、一直不返回时不能把续跑也卡住），默认 30s */
   prevRunWaitMs?: number;
+}
+
+let defaultPluginDir: (() => string) | undefined;
+
+/** 服务启动时设置进程内所有任务表默认使用的内置插件目录 */
+export function setDelegatePluginDir(fn: (() => string) | undefined): void {
+  defaultPluginDir = fn;
+}
+
+export type DelegateWarnKind = 'tokens' | 'time';
+
+/** 运行中委派的进度提醒。不落盘、不需要 ack：送不到就丢弃（任务结束时另有完成通知） */
+export interface DelegateProgressNotice {
+  conversationId: string;
+  toolUseId: string;
+  description: string;
+  kind: DelegateWarnKind;
+  /** 本次运行累计 token；后端不报 token 时缺省 */
+  tokens?: number;
+  elapsedMs: number;
+  /** 给主代理看的完整文本 */
+  text: string;
+}
+
+/**
+ * 沿用完成通知的标签（界面与会话标题按它隐藏）；status: running 让 parseDelegateNotification 返回 null，
+ * 不会被当成任务结束
+ */
+function formatProgressText(n: Omit<DelegateProgressNotice, 'text'>, limit: number): string {
+  const reason =
+    n.kind === 'tokens'
+      ? `this delegate has used more than ${limit} tokens`
+      : `this delegate has been running for more than ${limit >= 60_000 ? `${Math.round(limit / 60_000)} minutes` : `${limit} ms`}`;
+  return [
+    `<${DELEGATE_NOTIFICATION_TAG}>`,
+    `note: ${DELEGATE_NOTIFICATION_NOTE}`,
+    `conversation_id: ${n.conversationId}`,
+    `tool_use_id: ${n.toolUseId}`,
+    'status: running',
+    `description: ${n.description.replace(/\s+/g, ' ').trim()}`,
+    `tokens_used: ${n.tokens ?? 'unknown'}`,
+    `elapsed_ms: ${n.elapsedMs}`,
+    `Progress reminder: ${reason}. It is still running and has not been interrupted, so there is no result yet. ` +
+      'If it needs a change of course, send instructions with delegate_send or stop it with delegate_stop (use the conversation_id above); ' +
+      'otherwise do nothing, and you will be notified when it finishes.',
+    `</${DELEGATE_NOTIFICATION_TAG}>`,
+  ].join('\n');
 }
 
 export interface PendingNotification {
@@ -156,9 +215,21 @@ const toolError = (text: string): Json => ({ content: [{ type: 'text', text }], 
 const toolText = (text: string): Json => ({ content: [{ type: 'text', text }] });
 const errMsg = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
-interface RunStats {
+/** 与 CachePoint 同口径：input 不含缓存读写 */
+interface TokenSplit {
+  input: number;
+  cacheRead: number;
+  cacheWrite: number;
+  output: number;
+}
+
+const splitSum = (t: TokenSplit): number => t.input + t.cacheRead + t.cacheWrite + t.output;
+
+/** 本次运行累计；这些字段只在后端逐次上报过 token 用量时才有 */
+interface RunStats extends Partial<TokenSplit> {
   toolUses: number;
   durationMs: number;
+  /** 有逐次用量时 = 四项之和，否则取后端返回的整轮合计 */
   totalTokens?: number;
   /** 这次运行配置的路线没能开始、换了默认重跑：给主代理看的说明 */
   fallback?: string;
@@ -204,6 +275,10 @@ function handbackFooter(conv: string | null, stats?: RunStats, files?: readonly 
   }
   if (stats) {
     const u: string[] = [];
+    if (stats.input !== undefined) u.push(`input_tokens: ${stats.input}`);
+    if (stats.cacheRead !== undefined) u.push(`cache_read_tokens: ${stats.cacheRead}`);
+    if (stats.cacheWrite !== undefined) u.push(`cache_write_tokens: ${stats.cacheWrite}`);
+    if (stats.output !== undefined) u.push(`output_tokens: ${stats.output}`);
     if (stats.totalTokens !== undefined) u.push(`total_tokens: ${stats.totalTokens}`);
     u.push(`tool_uses: ${stats.toolUses}`);
     u.push(`duration_ms: ${stats.durationMs}`);
@@ -305,6 +380,8 @@ interface Job {
   conversationId: string;
   description: string;
   agent: DelegateAgent;
+  /** 新会话首条消息要附上的 skill */
+  skills: MentionedSkill[];
   /** true = 从 jobs.json 恢复，尚未在本次运行里按 ctx.agents 重新解析 */
   restored: boolean;
   background: boolean;
@@ -320,6 +397,15 @@ interface Job {
   lastStop: string;
   toolCalls: number;
   totalTokens: number | undefined;
+  /** 本次运行的逐次请求用量，按点 id 记：同 id 重发（流式补全、估算值换精确值）是覆盖，不重复累计 */
+  usagePoints: Map<string, TokenSplit>;
+  /** usagePoints 的合计；还没有任何 token 数据时为 null */
+  usageSum: TokenSplit | null;
+  /** 本次运行已经提醒过的阈值档 */
+  warned: Set<DelegateWarnKind>;
+  /** 拿到工作区名额、开始运行的时间 */
+  runningSince: number;
+  warnTimer: ReturnType<typeof setTimeout> | null;
   /** 本次运行期间由结构化编辑/删除/移动工具修改的文件路径（按顺序去重） */
   filesChanged: Set<string>;
   /** 当前 prompt 中尚未完成（非 completed/failed）的 toolCallId 集合 */
@@ -380,6 +466,8 @@ export class DelegateJobs {
   private lastPersistP: Promise<void> = Promise.resolve();
   private readonly now: () => number;
   private readonly maxJobMs: number;
+  private readonly warnTokens: number;
+  private readonly warnAfterMs: number;
   private readonly tailThrottleMs: number;
   private readonly steerWaitMs: number;
   private readonly persistDebounceMs: number;
@@ -391,6 +479,8 @@ export class DelegateJobs {
   constructor(private readonly o: DelegateJobsOptions = {}) {
     this.now = o.now ?? Date.now;
     this.maxJobMs = o.maxJobMs ?? 2 * 60 * 60_000;
+    this.warnTokens = o.warnTokens ?? 500_000;
+    this.warnAfterMs = o.warnAfterMs ?? 10 * 60_000;
     this.tailThrottleMs = o.tailThrottleMs ?? 1000;
     this.steerWaitMs = o.steerWaitMs ?? 30_000;
     this.persistDebounceMs = o.persistDebounceMs ?? 200;
@@ -545,6 +635,7 @@ export class DelegateJobs {
         conversationId: pj.conversationId,
         description: pj.description,
         agent: placeholderAgent(pj.agent),
+        skills: [],
         restored: true,
         background: pj.background,
         state: wasRunning ? 'error' : pj.state,
@@ -557,6 +648,11 @@ export class DelegateJobs {
         lastStop: '',
         toolCalls: 0,
         totalTokens: undefined,
+        usagePoints: new Map(),
+        usageSum: null,
+        warned: new Set(),
+        runningSince: pj.startedAt,
+        warnTimer: null,
         filesChanged: new Set(),
         inProgressTools: new Set(),
         toolKinds: new Map(),
@@ -669,6 +765,31 @@ export class DelegateJobs {
     return DEFAULT_AGENT;
   }
 
+  /** 解析要带给子代理的 skill（调用参数 + 智能体定义，合并去重）；有找不到的名字或缺依赖的 MCP 时返回错误 */
+  private resolveSkills(ctx: DelegateCtx, agent: DelegateAgent, requested: string[]): MentionedSkill[] | { error: string } {
+    const names = [...requested, ...(agent.skills ?? [])];
+    if (names.length === 0) return [];
+    const pluginDir = this.o.pluginDir ?? defaultPluginDir;
+    const { skills, unknown } = resolveDelegateSkills(names, {
+      configDir: ctx.agents.configDir,
+      cwd: ctx.cwd,
+      // 取目录会重新生成内置插件：用到内置 skill 时才取
+      pluginDir: names.some((n) => n.includes('cosyee:')) ? (pluginDir?.() ?? '') : '',
+    });
+    if (unknown.length) {
+      return { error: `Unknown skill(s): ${unknown.join(', ')}. Pass the exact names of skills available to you; the delegate was not started.` };
+    }
+    if (missingMcp(skills, new Set()).length === 0) return skills;
+    const missing = missingMcp(skills, syncedMcpNames({ cwd: ctx.cwd, accountDir: ctx.account?.dir ?? null }));
+    if (missing.length) {
+      const users = skills.filter((s) => missingMcp([s], new Set()).some((n) => missing.includes(n))).map((s) => s.name);
+      return {
+        error: `Skill(s) ${users.join(', ')} need MCP server(s) the delegate does not have: ${missing.join(', ')}. The delegate was not started.`,
+      };
+    }
+    return skills;
+  }
+
   private async toolDelegate(a: Json, ctx: DelegateCtx, toolUseId: string, signal: AbortSignal): Promise<Json> {
     if (typeof a.prompt !== 'string' || !a.prompt.trim()) return toolError('参数错误：prompt 必须是非空字符串');
     if (a.description !== undefined && typeof a.description !== 'string') return toolError('参数错误：description 必须是字符串');
@@ -677,8 +798,12 @@ export class DelegateJobs {
       return toolError('参数错误：conversation_id 不合法');
     }
     if (a.run_in_background !== undefined && typeof a.run_in_background !== 'boolean') return toolError('参数错误：run_in_background 必须是布尔值');
+    if (a.skills !== undefined && !(Array.isArray(a.skills) && a.skills.every((s: unknown) => typeof s === 'string'))) {
+      return toolError('参数错误：skills 必须是字符串数组');
+    }
     if (signal.aborted) return toolError('已取消');
 
+    const requestedSkills: string[] = a.skills ?? [];
     const cid: string | undefined = a.conversation_id;
     const description: string = a.description ?? '';
 
@@ -712,6 +837,16 @@ export class DelegateJobs {
           return toolError(PLAN_MODE_ERR);
         }
       }
+      // 后端会话已经建立的续聊不再带 skill；上次没能建立会话的按新会话处理（这次没给就沿用上次的）
+      let skills: MentionedSkill[] | null = null;
+      if (!rec.sessionId) {
+        const effective = agent ?? (job && !job.restored ? job.agent : this.resolveRecordedAgent(ctx, rec.agent));
+        if (requestedSkills.length || agent || !job?.skills.length) {
+          const r = this.resolveSkills(ctx, effective, requestedSkills);
+          if ('error' in r) return toolError(r.error);
+          skills = r;
+        }
+      }
       if (job) {
         // 空闲任务续聊：界面上的那次调用换成这次；显式传了 agent 就切换，没传沿用原 agent；没传描述沿用原来的
         const prevToolUse = job.toolUseId;
@@ -730,12 +865,15 @@ export class DelegateJobs {
       } else {
         job = this.create(ctx, toolUseId, description, cid, agent ?? this.resolveRecordedAgent(ctx, rec.agent));
       }
+      if (skills) job.skills = skills;
       if (agent && rec.agent !== agent.name) {
         this.saveIdRecord(cid, { ...rec, agent: agent.name });
       }
     } else {
       const chosen = agent ?? DEFAULT_AGENT;
       if (ctx.readOnly && !isReadOnly(chosen)) return toolError(PLAN_MODE_ERR);
+      const skills = this.resolveSkills(ctx, chosen, requestedSkills);
+      if ('error' in skills) return toolError(skills.error);
       const id = newConversationId();
       this.saveIdRecord(id, {
         backend: ctx.route?.(chosen.name)?.backend.id ?? ctx.backend.id,
@@ -744,6 +882,7 @@ export class DelegateJobs {
         createdAt: this.now(),
       });
       job = this.create(ctx, toolUseId, description, id, chosen);
+      job.skills = skills;
     }
 
     // 默认后台：不占着主会话，立刻分配 id 返回
@@ -962,6 +1101,7 @@ export class DelegateJobs {
       conversationId,
       description,
       agent,
+      skills: [],
       restored: false,
       background: false,
       state: 'done',
@@ -972,6 +1112,11 @@ export class DelegateJobs {
       lastStop: '',
       toolCalls: 0,
       totalTokens: undefined,
+      usagePoints: new Map(),
+      usageSum: null,
+      warned: new Set(),
+      runningSince: this.now(),
+      warnTimer: null,
       filesChanged: new Set(),
       inProgressTools: new Set(),
       toolKinds: new Map(),
@@ -1022,6 +1167,10 @@ export class DelegateJobs {
     job.lastStop = '';
     job.toolCalls = 0;
     job.totalTokens = undefined;
+    job.usagePoints = new Map();
+    job.usageSum = null;
+    job.warned = new Set();
+    job.runningSince = job.startedAt;
     delete job.fallbackNote;
     job.filesChanged.clear();
     job.inProgressTools.clear();
@@ -1084,6 +1233,12 @@ export class DelegateJobs {
       }
       job.maxTimer = setTimeout(() => this.stopJob(job, 'timeout'), this.maxJobMs);
       job.maxTimer.unref?.();
+      job.runningSince = this.now();
+      job.warnTimer = setTimeout(() => {
+        job.warnTimer = null;
+        if (this.live(job, gen)) this.warn(job, 'time');
+      }, this.warnAfterMs);
+      job.warnTimer.unref?.();
       await this.loop(job, gen);
     } catch (e) {
       this.endGen(job, gen, { state: 'error', response: '', error: errMsg(e), conv: job.conversationId || null });
@@ -1101,10 +1256,48 @@ export class DelegateJobs {
     return {
       toolUses: job.toolCalls,
       durationMs: Math.max(0, endedAt - job.startedAt),
-      ...(job.totalTokens !== undefined ? { totalTokens: job.totalTokens } : {}),
+      ...(job.usageSum
+        ? { ...job.usageSum, totalTokens: splitSum(job.usageSum) }
+        : job.totalTokens !== undefined
+          ? { totalTokens: job.totalTokens }
+          : {}),
       ...(job.fallbackNote ? { fallback: job.fallbackNote } : {}),
       ...(job.queue.some((q) => !q.initial) ? { dropped: job.queue.filter((q) => !q.initial).map((q) => q.text) } : {}),
     };
+  }
+
+  /** 累计一个用量点：同 id 以后到的为准（输出只增不减，同 pushCachePoint）；全 0 的新点（如只报 credits 的后端）不算有数据 */
+  private addUsage(job: Job, p: CachePoint): void {
+    const n = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
+    const old = job.usagePoints.get(p.id);
+    const next: TokenSplit = {
+      input: n(p.input),
+      cacheRead: n(p.read),
+      cacheWrite: n(p.create),
+      output: Math.max(old?.output ?? 0, n(p.output)),
+    };
+    if (!old && splitSum(next) === 0) return;
+    job.usagePoints.set(p.id, next);
+    const sum = (job.usageSum ??= { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 });
+    for (const k of ['input', 'cacheRead', 'cacheWrite', 'output'] as const) sum[k] += next[k] - (old?.[k] ?? 0);
+  }
+
+  /** 超过阈值：后台任务给主代理推一次进度提醒。前台调用期间主代理在等工具结果，提醒送到了也没法处理，不发 */
+  private warn(job: Job, kind: DelegateWarnKind): void {
+    if (!this.o.onProgress || this.disposed || !job.background || job.warned.has(kind)) return;
+    job.warned.add(kind);
+    const tokens = job.usageSum ? splitSum(job.usageSum) : job.totalTokens;
+    const n: Omit<DelegateProgressNotice, 'text'> = {
+      conversationId: job.conversationId,
+      toolUseId: job.toolUseId,
+      description: job.description,
+      kind,
+      ...(tokens !== undefined ? { tokens } : {}),
+      elapsedMs: Math.max(0, this.now() - job.runningSince),
+    };
+    try {
+      this.o.onProgress({ ...n, text: formatProgressText(n, kind === 'tokens' ? this.warnTokens : this.warnAfterMs) });
+    } catch { /* 提醒失败不影响委派 */ }
   }
 
   private fullPartial(job: Job): string {
@@ -1155,6 +1348,7 @@ export class DelegateJobs {
         });
         if (!this.live(job, gen)) return;
         if (ctxPrefix) backendPrompt = `${ctxPrefix}\n\n${prompt}`;
+        backendPrompt = injectSkills(backendPrompt, job.skills);
       }
       firstInRun = false;
 
@@ -1335,6 +1529,10 @@ export class DelegateJobs {
                   reasoning: extra?.reasoning,
                   at,
                 });
+              }
+              if (job.gen === gen) {
+                this.addUsage(job, point);
+                if (this.live(job, gen) && job.usageSum && splitSum(job.usageSum) > this.warnTokens) this.warn(job, 'tokens');
               }
               // 前端事件逻辑严格保持原有条件（有 progress 且当前代存活）
               if (!progress || !this.live(job, gen)) return;
@@ -1666,6 +1864,8 @@ export class DelegateJobs {
     if (job.maxTimer) clearTimeout(job.maxTimer);
     if (job.tailTimer) clearTimeout(job.tailTimer);
     if (job.steerTimer) clearTimeout(job.steerTimer);
+    if (job.warnTimer) clearTimeout(job.warnTimer);
+    job.warnTimer = null;
     job.maxTimer = null;
     job.tailTimer = null;
     job.steerTimer = null;

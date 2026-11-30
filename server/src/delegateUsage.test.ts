@@ -1,11 +1,11 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { BUILTIN_PRICES, COSYEE_USAGE_SUBTYPE, type CachePoint, ZERO_COST, addCost, cosyeeUsageEvent, isCosyeeUsageEvent, pushCachePoint, requestCost, uncachedCost } from '@cosyee/shared';
+import { BUILTIN_PRICES, COSYEE_USAGE_SUBTYPE, type CachePoint, type DelegateNotification, ZERO_COST, addCost, cosyeeUsageEvent, isCosyeeUsageEvent, parseDelegateNotification, pushCachePoint, requestCost, uncachedCost } from '@cosyee/shared';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { BackendRunOptions, DelegateBackend } from './delegate/backend.js';
 import { N, parseTokenUsage } from './delegate/codexProtocol.js';
-import { DelegateJobs } from './delegate/jobs.js';
+import { DelegateJobs, type DelegateProgressNotice } from './delegate/jobs.js';
 import { delegateToolId } from './delegate/progress.js';
 import { DelegateRecorder } from './delegate/record.js';
 import { AgyUsageAdapter } from './delegate/usage/agyUsage.js';
@@ -287,6 +287,49 @@ describe('AgyUsageAdapter', () => {
   });
 });
 
+describe('AgyUsageAdapter 新一轮开头重复上报过滤', () => {
+  const update = (used: number) => ({ sessionUpdate: 'usage_update', used, size: 1048576 });
+  const adapter = (sessionId: string, turnId: string, prevTurnLastUsed?: number | null) =>
+    new AgyUsageAdapter({ sessionId, turnId, ...(prevTurnLastUsed !== undefined ? { prevTurnLastUsed } : {}) });
+
+  it('丢弃与上一轮末值相同的首个 usage_update（中间的 used: 0 不影响），只丢一次、只认同一会话', () => {
+    const t1 = adapter('sess_dup', 't1');
+    t1.push(update(100));
+    t1.push(update(200));
+
+    expect(adapter('sess_other', 'o1').push(update(200))).toHaveLength(1);
+
+    const t2 = adapter('sess_dup', 't2');
+    expect(t2.push(update(0))).toEqual([]);
+    expect(t2.push(update(200))).toEqual([]);
+    expect(t2.push(update(200))).toHaveLength(1);
+    // 重放被丢弃后，本轮合计只分给真正属于本轮的点
+    const final = t2.push({ type: 'prompt_response', usage: { inputTokens: 150, outputTokens: 10, cachedReadTokens: 40 } });
+    expect(final).toHaveLength(1);
+    expect(final[0]).toMatchObject({ input: 150, read: 40, output: 10 });
+  });
+
+  it('首个值不同则之后出现旧值照常计入；整轮只有被丢的一条时仍按合计补发精确点', () => {
+    adapter('sess_dup2', 't1').push(update(300));
+    const t2 = adapter('sess_dup2', 't2');
+    expect(t2.push(update(310))).toHaveLength(1);
+    expect(t2.push(update(300))).toHaveLength(1);
+
+    const t3 = adapter('sess_dup2', 't3');
+    expect(t3.push(update(300))).toEqual([]);
+    const final = t3.push({ type: 'prompt_response', usage: { inputTokens: 250, outputTokens: 50 } });
+    expect(final).toHaveLength(1);
+    expect(final[0]).toMatchObject({ input: 250, output: 50 });
+    expect(final[0]!.estimated).toBeUndefined();
+  });
+
+  it('显式 prevTurnLastUsed 优先于按会话记录的值，传 null 关闭过滤', () => {
+    adapter('sess_dup3', 't1').push(update(500));
+    expect(adapter('sess_dup3', 't2', null).push(update(500))).toHaveLength(1);
+    expect(adapter('sess_dup3', 't3', 700).push(update(700))).toEqual([]);
+  });
+});
+
 describe('DelegateJobs + DelegateRecorder + 历史接口', () => {
   let tmp: string;
   let prevConfigDir: string | undefined;
@@ -554,5 +597,143 @@ describe('DelegateJobs + DelegateRecorder + 历史接口', () => {
     expect(agy.points).toHaveLength(1);
     expect(agy.points![0]).toMatchObject({ id: 'agy:s1:t1:1', input: 2000, read: 7500, output: 500 });
     expect(agy.points![0]!.estimated).toBeUndefined();
+  });
+});
+
+describe('DelegateJobs 用量页脚与进度提醒', () => {
+  const backend: DelegateBackend = {
+    id: 'fake',
+    label: 'Fake',
+    available: () => true,
+    models: async () => ({ models: [], current: null, at: 0 }),
+    run: async () => ({ stopReason: 'end_turn', response: 'ok', sessionId: 's1', toolCalls: 0 }),
+  };
+  const ctx = { cwd: '/work', backend, agents: { cwd: '', configDir: '', disabled: [] } };
+  const noGit = async () => {
+    throw new Error('no git');
+  };
+  const done = (usage?: Json) => ({ stopReason: 'end_turn', response: 'ok', sessionId: 's1', toolCalls: 1, ...(usage ? { usage } : {}) });
+  const pt = (id: string, over: Partial<CachePoint> = {}): CachePoint => ({ id, turn: 0, input: 0, create: 0, read: 0, rate: 0, output: 0, ...over });
+  const call = async (jobs: DelegateJobs, background = false): Promise<string> =>
+    (await jobs.callTool('delegate', { description: '查 日志', prompt: 'p', run_in_background: background }, ctx, 'toolu_u', new AbortController().signal))
+      .content[0].text;
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  it('<usage> 按点 id 累计：估算点换精确值 / 流式补全是覆盖，优先于后端整轮合计', async () => {
+    let t = 1000;
+    const jobs = new DelegateJobs({
+      git: noGit,
+      now: () => t,
+      run: async (o: BackendRunOptions) => {
+        // 两个估算点随后被分摊值同 id 替换
+        o.onUsage?.(pt('a', { input: 10273, estimated: true }), null);
+        o.onUsage?.(pt('b', { input: 11198, estimated: true }), null);
+        o.onUsage?.(pt('a', { input: 6000, read: 3900, output: 300, estimated: true, allocated: true }), null);
+        o.onUsage?.(pt('b', { input: 6865, read: 4014, output: 392, estimated: true, allocated: true }), null);
+        // 同一消息分段到达：输出只增不减
+        o.onUsage?.(pt('c', { input: 100, create: 500, read: 1400, output: 120 }), null);
+        o.onUsage?.(pt('c', { input: 100, create: 500, read: 1400, output: 50 }), null);
+        t = 1500;
+        return done({ totalTokens: 7 });
+      },
+    });
+    expect(await call(jobs)).toContain(
+      '<usage>input_tokens: 12965\ncache_read_tokens: 9314\ncache_write_tokens: 500\noutput_tokens: 812\ntotal_tokens: 23591\ntool_uses: 1\nduration_ms: 500</usage>',
+    );
+  });
+
+  it('后端不报 token（没有点或只报 credits）时四个字段缺省', async () => {
+    const jobs = new DelegateJobs({
+      git: noGit,
+      now: () => 0,
+      run: async (o: BackendRunOptions) => {
+        o.onUsage?.(pt('kiro', { credits: 0.05 }), null);
+        return done();
+      },
+    });
+    expect(await call(jobs)).toContain('<usage>tool_uses: 1\nduration_ms: 0</usage>');
+  });
+
+  it('token 阈值与时间阈值各只提醒一次，不打断任务；续跑重新计', async () => {
+    const notices: DelegateProgressNotice[] = [];
+    const finished: DelegateNotification[] = [];
+    let finish!: () => void;
+    let opts!: BackendRunOptions;
+    const jobs = new DelegateJobs({
+      git: noGit,
+      warnTokens: 1000,
+      warnAfterMs: 20,
+      onProgress: (n) => notices.push(n),
+      onFinish: (n) => finished.push(n),
+      run: (o: BackendRunOptions) => {
+        opts = o;
+        o.onSession?.('s1');
+        return new Promise((r) => (finish = () => r(done())));
+      },
+    });
+    await call(jobs, true);
+    for (let i = 0; i < 400 && !opts; i++) await wait(5);
+    // 同 id 重发不重复累计
+    opts.onUsage?.(pt('a', { input: 900 }), null);
+    opts.onUsage?.(pt('a', { input: 900 }), null);
+    expect(notices.filter((n) => n.kind === 'tokens')).toHaveLength(0);
+    opts.onUsage?.(pt('b', { read: 200, output: 1 }), null);
+    opts.onUsage?.(pt('c', { input: 5000 }), null);
+    for (let i = 0; i < 400 && notices.length < 2; i++) await wait(5);
+    await wait(60);
+    expect(notices.map((n) => n.kind).sort()).toEqual(['time', 'tokens']);
+    const cid = jobs.list()[0]!.conversationId;
+    const byTokens = notices.find((n) => n.kind === 'tokens')!;
+    expect(byTokens).toMatchObject({ conversationId: cid, toolUseId: 'toolu_u', description: '查 日志', tokens: 1101 });
+    expect(byTokens.text).toContain(`conversation_id: ${cid}`);
+    expect(byTokens.text).toContain('description: 查 日志');
+    expect(byTokens.text).toContain('tokens_used: 1101');
+    expect(byTokens.text).toMatch(/elapsed_ms: \d+/);
+    expect(byTokens.text).toContain('delegate_send');
+    expect(byTokens.text).toContain('delegate_stop');
+    for (const n of notices) {
+      expect(n.text).not.toMatch(/cosyee/i);
+      // 不能被认成完成通知
+      expect(parseDelegateNotification(n.text)).toBeNull();
+    }
+    expect(jobs.list()[0]!.state).toBe('running');
+    expect(opts.signal.aborted).toBe(false);
+    expect(finished).toHaveLength(0);
+    finish();
+    for (let i = 0; i < 400 && !finished.length; i++) await wait(5);
+    expect(finished).toHaveLength(1);
+
+    // 续跑是新的一次运行
+    notices.length = 0;
+    await jobs.callTool('delegate_send', { conversation_id: cid, message: 'more' }, ctx, 'toolu_u2', new AbortController().signal);
+    for (let i = 0; i < 400 && !notices.length; i++) await wait(5);
+    expect(notices.map((n) => n.kind)).toEqual(['time']);
+    expect(notices[0]!.tokens).toBeUndefined();
+    expect(notices[0]!.text).toContain('tokens_used: unknown');
+    finish();
+  });
+
+  it('前台委派不提醒；任务提前结束后时间提醒不再触发', async () => {
+    const notices: DelegateProgressNotice[] = [];
+    const make = (ms: number) =>
+      new DelegateJobs({
+        git: noGit,
+        warnTokens: 10,
+        warnAfterMs: 20,
+        onProgress: (n) => notices.push(n),
+        run: async (o: BackendRunOptions) => {
+          o.onUsage?.(pt('a', { input: 100 }), null);
+          await wait(ms);
+          return done();
+        },
+      });
+    await call(make(50));
+    expect(notices).toHaveLength(0);
+
+    const quick = make(0);
+    await call(quick, true);
+    for (let i = 0; i < 400 && quick.list()[0]!.state === 'running'; i++) await wait(5);
+    await wait(50);
+    expect(notices.map((n) => n.kind)).toEqual(['tokens']);
   });
 });
