@@ -320,6 +320,111 @@ describe('子代理 · 委派默认路线与账号分组', () => {
   });
 });
 
+describe('子代理 · 路线可用性标注', () => {
+  const cfg: SubagentConfig = {
+    ...DEFAULT_SUBAGENTS,
+    mode: 'delegate',
+    delegate: {
+      default: { backend: 'claude', accountId: 'default', model: null, effort: null },
+      agents: {
+        Explore: { backend: 'agy', accountId: 'agy-1', model: 'neon', effort: 'low' },
+        Plan: { backend: 'claude', accountId: 'api-1', model: null, effort: null },
+      },
+    },
+  };
+  const rerender = (p: Props, state: SubagentState) => act(() => root!.render(
+    <ContextPanel usage={mockContextUsage} loading={false} onRefresh={() => undefined} onCompact={() => undefined} subagents={{ ...p, state }} />,
+  ));
+
+  it('默认路线不可用（仍是委派生效）时顶部醒目警示、默认路线旁标原因、收起标题可见；恢复后撤掉', () => {
+    const p = mount({
+      state: mkState({
+        config: cfg,
+        agents: sampleTypes,
+        routeStatus: { default: { ok: false, reason: 'Opus 每周额度已用完，约 4h 后重置' } },
+      }),
+    });
+    const alert = host.querySelector('.cz-sub__banner[role="alert"]')!;
+    expect(alert.textContent).toContain('默认路线不可用 · Opus 每周额度已用完');
+    expect(alert.textContent).toContain('跟随默认路线的子代理可能派发失败');
+    expect(host.querySelector('.cz-sub__route-head')!.textContent).toContain('不可用');
+    expect(host.querySelector('.cz-sub__route-down')!.textContent).toBe('Opus 每周额度已用完，约 4h 后重置');
+    expect(fold().textContent).toContain('默认路线不可用 · cosyeey');
+
+    rerender(p, mkState({ config: cfg, agents: sampleTypes, routeStatus: { default: { ok: true } } }));
+    expect(host.querySelector('.cz-sub__banner')).toBeNull();
+    expect(host.querySelector('.cz-sub__route-down')).toBeNull();
+    expect(host.querySelector('.cz-sub__route-head')!.textContent).toBe('默认路线');
+  });
+
+  it('退回原生时只有一条警示，同时带默认路线原因与另外的退回原因；原生模式不提示', () => {
+    const routeStatus = { default: { ok: false, reason: 'Claude 账号未登录' } };
+    const p = mount({
+      state: mkState({ config: cfg, effective: 'native', fallbackReason: '委派工具已在工具面板停用', routeStatus }),
+    });
+    expect(host.querySelectorAll('.cz-sub__banner')).toHaveLength(1);
+    const text = host.querySelector('.cz-sub__banner')!.textContent;
+    expect(text).toContain('默认路线不可用 · Claude 账号未登录');
+    expect(text).toContain('已退回原生：委派工具已在工具面板停用');
+
+    rerender(p, mkState({ routeStatus }));
+    expect(host.querySelector('.cz-sub__banner')).toBeNull();
+  });
+
+  it('单独路线标出不可用原因与「不支持 MCP」；默认路线也不可用时不说已用默认路线', () => {
+    const routeStatus = {
+      default: { ok: true },
+      'agent:Explore': { ok: true, mcp: false },
+      'agent:Plan': { ok: false, reason: 'Claude 账号未登录' },
+    };
+    const p = mount({ state: mkState({ config: cfg, agents: sampleTypes, routeStatus }) });
+    expect(agentRow('Explore').querySelector('.is-nomcp')?.textContent).toBe('不支持 MCP');
+    expect(agentRow('Explore').querySelector('.cz-sub__agent-fb')).toBeNull();
+    expect(agentRow('Plan').querySelector('.is-nomcp')).toBeNull();
+    expect(agentRow('Plan').querySelector('.cz-sub__agent-fb')!.textContent).toBe('已用默认路线：Claude 账号未登录');
+    expect(agentRow('Plan').querySelector('.cz-sub__agent-ov')).toBeNull();
+
+    rerender(p, mkState({
+      config: cfg,
+      agents: sampleTypes,
+      routeStatus: { ...routeStatus, default: { ok: false, reason: '还没有选择委派账号' } },
+    }));
+    expect(agentRow('Plan').querySelector('.cz-sub__agent-fb')!.textContent)
+      .toBe('单独路线不可用：Claude 账号未登录（默认路线也不可用）');
+  });
+
+  it('支持 Web Animations 时：退场播完才卸载（期间 inert、保留原文字），中途恢复不卸载', () => {
+    const anims: { cancel: () => void; onfinish: (() => void) | null }[] = [];
+    const proto = HTMLElement.prototype as unknown as { animate?: unknown };
+    proto.animate = () => {
+      const a = { cancel: vi.fn(), onfinish: null };
+      anims.push(a);
+      return a;
+    };
+    try {
+      const down = mkState({ config: cfg, routeStatus: { default: { ok: false, reason: 'Claude 账号未登录' } } });
+      const up = mkState({ config: cfg, routeStatus: { default: { ok: true } } });
+      const p = mount({ state: down });
+      rerender(p, up);
+      const banner = () => host.querySelector('.cz-sub__banner');
+      expect(banner()!.textContent).toContain('Claude 账号未登录');
+      expect(banner()!.parentElement!.hasAttribute('inert')).toBe(true);
+      const leaving = anims.slice();
+
+      rerender(p, down);
+      expect(banner()!.parentElement!.hasAttribute('inert')).toBe(false);
+      act(() => leaving.forEach((a) => a.onfinish?.()));
+      expect(banner()).not.toBeNull();
+
+      rerender(p, up);
+      act(() => anims.forEach((a) => a.onfinish?.()));
+      expect(banner()).toBeNull();
+    } finally {
+      delete proto.animate;
+    }
+  });
+});
+
 describe('子代理 · 代理类型列表与单独路线', () => {
   it('原生模式合并会话类型并排除 fork；委派模式不合并会话额外类型；支持启用/停用开关', () => {
     const onToggleAgent = vi.fn();

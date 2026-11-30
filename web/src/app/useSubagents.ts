@@ -29,6 +29,16 @@ export function isSubagentState(x: unknown): x is SubagentState {
 const hasAccount = (state: SubagentState, route: SubagentRoute | null | undefined): boolean =>
   !!route && state.accounts.some((a) => a.backend === route.backend && a.id === route.accountId);
 
+/** 两条路线指向同一个后端 / 账号 / 模型（可用性与思考强度无关）；两边都没选也算相同 */
+const sameTarget = (a: SubagentRoute | null | undefined, b: SubagentRoute | null | undefined): boolean =>
+  a && b
+    ? a.backend === b.backend && a.accountId === b.accountId && (a.model ?? null) === (b.model ?? null)
+    : !a && !b;
+
+/** routeStatus 的 key（'default' / `agent:<类型名>`）在配置里对应的路线 */
+const routeOf = (c: SubagentConfig, key: string): SubagentRoute | null | undefined =>
+  key === 'default' ? c.delegate.default : c.delegate.agents?.[key.slice('agent:'.length)];
+
 /**
  * 纯函数：把本地修改后的子代理配置（以及可选的 delegate 停用状态 / 已关闭智能体名单）叠加到服务端快照上，
  * 供乐观更新与 useToolDraft 共用。
@@ -53,11 +63,15 @@ export function overlaySubagentState(
     if (!nextRoute) continue;
     // 路线没变（比如只改了别的类型）：原因照旧（额度用完这类账号在也会退回的）；换了路线就等服务端重新判断
     const prevRoute = prev.config.delegate.agents?.[name];
-    const same = !!prevRoute
-      && prevRoute.backend === nextRoute.backend
-      && prevRoute.accountId === nextRoute.accountId
-      && (prevRoute.model ?? null) === (nextRoute.model ?? null);
-    if (same || !hasAccount(prev, nextRoute)) nextFallbacks[name] = reason;
+    if (sameTarget(prevRoute, nextRoute) || !hasAccount(prev, nextRoute)) nextFallbacks[name] = reason;
+  }
+  // 路线可用性只沿用没改过的路线；换了账号 / 模型的等服务端重新判断。老服务端不给就一直不带
+  let nextStatus: SubagentState['routeStatus'];
+  if (prev.routeStatus) {
+    nextStatus = {};
+    for (const [key, status] of Object.entries(prev.routeStatus)) {
+      if (sameTarget(routeOf(prev.config, key), routeOf(c, key))) nextStatus[key] = status;
+    }
   }
   const fallbackReason =
     effective === c.mode
@@ -70,6 +84,7 @@ export function overlaySubagentState(
     config: c,
     effective,
     routeFallbacks: nextFallbacks,
+    ...(nextStatus ? { routeStatus: nextStatus } : {}),
     fallbackReason,
     ...(opts?.disabledAgents !== undefined ? { disabledAgents: opts.disabledAgents } : {}),
   };

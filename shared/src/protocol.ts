@@ -298,6 +298,11 @@ export interface SubagentState {
   accounts: SubagentAccountOption[];
   /** 自己的路线不可用、改用默认路线的代理类型 → 原因；没有为空对象 */
   routeFallbacks: Record<string, string>;
+  /**
+   * 配置里每条路线现在能不能用（账号登录状态与额度窗口）：默认路线的 key 是 'default'，类型自己的路线是 `agent:<类型名>`。
+   * 默认路线这里也算额度，所以可能 effective 仍是委派但 default.ok = false。mcp = false：该路线的子代理用不了 MCP。老服务端不给
+   */
+  routeStatus?: Record<string, SubagentAvailability & { mcp?: boolean }>;
   /** 可配置的代理类型（按当前工作区解析项目级智能体；GET /api/subagents?cwd=...）；老服务端不给 */
   agents?: SubagentTypeInfo[];
   /** 已关闭的代理类型名（全局，与 usage.disabledAgents 同源）；老服务端不给 */
@@ -909,7 +914,7 @@ export interface CodexQuota {
 
 /** Codex 账号列表里的一项；委派任务用。不含令牌；邮箱只用来显示。 */
 export interface CodexAccountEntry {
-  /** 'default' = 本机 codex 自己的登录（~/.codex 或 CODEX_HOME）；其它 = 在 Cosyee 里添加的账号（各自独立的 CODEX_HOME） */
+  /** 'default' = 默认账号（~/.cosyee/codex-accounts/default）；其它 = 另外添加的账号（各自独立的 CODEX_HOME） */
   id: string;
   /** 用户起的备注名；没填时服务端自动起「账号 2」这样的名字；默认账号为空 */
   label: string;

@@ -13,6 +13,7 @@ import { BrandIcon, type BrandKind } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
 import { Menu, type MenuEntry } from '../menus/Menu';
 import { LiquidCapsule } from '../motion/LiquidCapsule';
+import { leavingProps } from '../motion/usePresence';
 import { Chevron, Fold, Reveal } from './Fold';
 import { Switch } from './Switch';
 
@@ -177,6 +178,68 @@ export function routeFallbackText(reason: string): string {
   if (!/额度已用完/.test(r)) return `已用默认路线：${r}`;
   const reset = /约\s*(\S+?)\s*后重置/.exec(r)?.[1];
   return `这条路线因额度用完暂时走默认，${reset ? `约 ${reset} 后重置` : '重置时间未知'}`;
+}
+
+const APPEAR_MS = 220;
+
+/**
+ * 路线提示条的出现 / 消失：高度 + 淡入淡出，中途反向从当前状态接着走，退场播完才卸载。
+ * 用 Web Animations 而不是带「减少动效」降级的 CSS 类（不随该设置关闭）；挂载时就在的不播。
+ * gap = 父级 flex 间距，收起时用负外边距一起收掉，卸载时不跳。
+ */
+function Appear({ show, gap, children }: { show: boolean; gap: string; children: ReactNode }) {
+  const [mounted, setMounted] = useState(show);
+  if (show && !mounted) setMounted(true);
+  // 退场期间继续显示最后一次的内容
+  const kept = useRef(children);
+  if (show) kept.current = children;
+  const ref = useRef<HTMLSpanElement>(null);
+  const anim = useRef<Animation | null>(null);
+  const was = useRef(show);
+
+  useLayoutEffect(() => {
+    if (was.current === show) return;
+    was.current = show;
+    const el = ref.current;
+    if (!el || typeof el.animate !== 'function') {
+      if (!show) setMounted(false);
+      return;
+    }
+    let from: Keyframe | null = null;
+    if (anim.current) {
+      const cs = getComputedStyle(el);
+      from = { height: `${el.getBoundingClientRect().height}px`, opacity: cs.opacity, marginTop: cs.marginTop };
+      anim.current.cancel();
+    }
+    const hidden: Keyframe = { height: '0px', opacity: '0', marginTop: `calc(-1 * ${gap})` };
+    const natural: Keyframe = { height: `${el.offsetHeight}px`, opacity: '1', marginTop: '0px' };
+    const next = el.animate([from ?? (show ? hidden : natural), show ? natural : hidden], {
+      duration: APPEAR_MS,
+      easing: 'cubic-bezier(.16, 1, .3, 1)', // 同 motion.css 的 --ease-out（WAAPI 不认 var()）
+      fill: show ? 'none' : 'forwards',
+    });
+    anim.current = next;
+    next.onfinish = () => {
+      if (anim.current !== next) return;
+      anim.current = null;
+      if (!show) setMounted(false);
+    };
+  }, [show, gap]);
+
+  if (!mounted && !show) return null;
+  return (
+    <span
+      ref={ref}
+      style={{ display: 'flex', flexDirection: 'column', flex: 'none', minWidth: 0, overflow: 'hidden' }}
+      {...leavingProps(!show)}
+    >
+      {kept.current}
+    </span>
+  );
+}
+
+function NoMcpTag() {
+  return <span className="cz-sub__tag is-nomcp" title="这条路线的子代理不能使用 MCP 工具">不支持 MCP</span>;
 }
 
 /** 换账号时生成新路线：换了后端或原模型不在新账号的模型列表里时，model / effort 置为 null */
@@ -638,6 +701,12 @@ export function Subagents({
       })
     : null;
 
+  // 默认路线现在不可用的原因（只在委派模式提示；老服务端没有 routeStatus 时恒为 null）
+  const defaultStatus = state.routeStatus?.default;
+  const defaultDown = config.mode === 'delegate' && defaultStatus && !defaultStatus.ok
+    ? (defaultStatus.reason ?? '路线不可用')
+    : null;
+
   // 收起时标题右侧摘要
   const nativeLabel = menuModelLabel(config.native.model, modelList, modelMap);
   const delegateExtraParts = [defaultSummary.accountLabel, defaultSummary.modelText].filter(Boolean);
@@ -645,7 +714,9 @@ export function Subagents({
     ? `已退回原生 · ${nativeLabel}`
     : effective === 'native'
       ? `原生 · ${nativeLabel}`
-      : `委派 · ${delegateExtraParts.join(' · ')}`;
+      : defaultDown !== null
+        ? `默认路线不可用 · ${defaultSummary.accountLabel}`
+        : `委派 · ${delegateExtraParts.join(' · ')}`;
 
   const onRadioKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     const focused = SUBAGENT_MODES.find((m) => btnRefs.current[m] === document.activeElement);
@@ -667,6 +738,8 @@ export function Subagents({
   const fallbackText =
     state.fallbackReason
     || (accounts.length === 0 ? '暂无可用委派账号' : '默认路线不可用');
+  // 退回原生另有原因（如委派工具停用）时，和默认路线的原因一起说清楚
+  const extraFallback = state.fallbackReason && state.fallbackReason !== defaultDown ? state.fallbackReason : null;
 
   // 代理类型列表与开关状态
   const agentTypes = resolveAgentTypes(state.agents, sessionAgents, config.mode);
@@ -723,15 +796,27 @@ export function Subagents({
           })}
         </div>
 
-        {fallback && (
-          <div className="cz-sub__banner" role="status">
+        <Appear show={fallback || defaultDown !== null} gap="var(--sp-2)">
+          <div
+            className={`cz-sub__banner${defaultDown !== null ? ' is-route-down' : ''}`}
+            role={defaultDown !== null ? 'alert' : 'status'}
+            // 默认路线不可用比一般的退回提示更要紧：同一张提示卡换成危险色
+            style={defaultDown !== null ? ({ '--warn': 'var(--danger)' } as React.CSSProperties) : undefined}
+          >
             <Icon name="info" size={14} />
             <span className="cz-sub__banner-text">
-              <strong>已退回原生</strong>
-              <span>{' · '}{fallbackText}</span>
+              <strong>{defaultDown !== null ? '默认路线不可用' : '已退回原生'}</strong>
+              <span>{' · '}{defaultDown ?? fallbackText}</span>
+              {defaultDown !== null && (
+                <span style={{ display: 'block' }}>
+                  {fallback
+                    ? `已退回原生${extraFallback ? `：${extraFallback}` : ''}`
+                    : '跟随默认路线的子代理可能派发失败，可换一个默认账号。'}
+                </span>
+              )}
             </span>
           </div>
-        )}
+        </Appear>
 
         <div ref={panelRef} className="cz-sub__panel">
           <div
@@ -779,7 +864,24 @@ export function Subagents({
                 <div className="cz-sub__route">
                   <div className="cz-sub__route-head">
                     <span className="cz-sub__route-title">默认路线</span>
+                    <span style={{ display: 'inline-flex', gap: 4 }}>
+                      {defaultStatus?.mcp === false && <NoMcpTag />}
+                      {defaultDown !== null && (
+                        <span
+                          className="cz-sub__tag is-down"
+                          style={{ color: 'var(--danger)', background: 'color-mix(in srgb, var(--danger) 12%, transparent)' }}
+                        >
+                          不可用
+                        </span>
+                      )}
+                    </span>
                   </div>
+                  <Appear show={defaultDown !== null} gap="6px">
+                    <span className="cz-sub__agent-fb cz-sub__route-down" style={{ color: 'var(--danger)' }}>
+                      <Icon name="info" size={12} />
+                      <span>{defaultDown}</span>
+                    </span>
+                  </Appear>
                   {accounts.length === 0 && !defaultRoute ? (
                     <p className="cz-sub__route-empty">当前没有可用的委派账号，请先在账号管理中添加或登录，目前保持原生模式生效。</p>
                   ) : (
@@ -857,6 +959,8 @@ export function Subagents({
                         defaultRoute={defaultRoute}
                         defaultSummaryText={[defaultSummary.accountLabel, defaultSummary.modelText, defaultSummary.effortText].filter(Boolean).join(' · ')}
                         routeFallback={routeFallbacks[agent.name]}
+                        status={state.routeStatus?.[`agent:${agent.name}`]}
+                        defaultDown={defaultDown !== null}
                         accounts={accounts}
                         enabled={!disabledSet.has(agent.name)}
                         expanded={expandedAgents.has(agent.name)}
@@ -1029,6 +1133,10 @@ interface DelegateAgentRowProps {
   defaultRoute: SubagentRoute | null;
   defaultSummaryText: string;
   routeFallback?: string;
+  /** 该类型自己路线的可用性；没有单独路线或老服务端没给时为空 */
+  status?: NonNullable<SubagentState['routeStatus']>[string];
+  /** 默认路线也不可用：单独路线不可用时不能再说「已用默认路线」 */
+  defaultDown: boolean;
   accounts: readonly SubagentAccountOption[];
   enabled: boolean;
   expanded: boolean;
@@ -1044,7 +1152,7 @@ interface DelegateAgentRowProps {
 }
 
 function DelegateAgentRow({
-  agent, route, defaultRoute, defaultSummaryText, routeFallback, accounts, enabled, expanded,
+  agent, route, defaultRoute, defaultSummaryText, routeFallback, status, defaultDown, accounts, enabled, expanded,
   onToggleExpand, onToggleAgent, onChangeRoute, claudeModels, onLoadClaudeModels,
   delegateModels, onLoadDelegateModels, fallbackModelList, fallbackModelMap,
 }: DelegateAgentRowProps) {
@@ -1057,6 +1165,12 @@ function DelegateAgentRow({
     : null;
   const summaryParts = summary ? [summary.accountLabel, summary.modelText, summary.effortText].filter(Boolean) : [];
   const summaryText = summaryParts.join(' · ');
+  const downReason = routeFallback || (route && status && !status.ok ? (status.reason ?? '路线不可用') : undefined);
+  const downText = !downReason
+    ? ''
+    : defaultDown
+      ? `单独路线不可用：${downReason}（默认路线也不可用）`
+      : routeFallbackText(downReason);
 
   const followNote = defaultRoute ? `跟随默认：${defaultSummaryText}` : '跟随默认路线';
   const accountItems = buildAccountMenuItems({
@@ -1101,15 +1215,16 @@ function DelegateAgentRow({
               <span className="cz-sub__agent-name" title={agent.name}>{agent.name}</span>
               {agent.readOnly && <span className="cz-sub__tag is-ro" title="只读类型：不能修改文件">只读</span>}
               {sourceTag && <span className={`cz-sub__tag is-${agent.source}`} title={sourceTag.title}>{sourceTag.label}</span>}
+              {route && status?.mcp === false && <NoMcpTag />}
             </span>
             {desc && <span className="cz-sub__agent-desc" title={desc}>{desc}</span>}
-            {routeFallback && (
-              <span className="cz-sub__agent-fb" role="status" title={routeFallback}>
+            <Appear show={!!downReason} gap="2px">
+              <span className="cz-sub__agent-fb" role="status" title={downReason}>
                 <Icon name="info" size={12} />
-                <span>{routeFallbackText(routeFallback)}</span>
+                <span>{downText}</span>
               </span>
-            )}
-            {!expanded && summary && !routeFallback && (
+            </Appear>
+            {!expanded && summary && !downReason && (
               <span className="cz-sub__agent-ov" title={`单独路线：${summaryText}`}>
                 {summary.account && <BrandIcon kind={brandOf(summary.account.group)} size={12} />}
                 <span className="cz-sub__agent-ov-text">{summaryText}</span>

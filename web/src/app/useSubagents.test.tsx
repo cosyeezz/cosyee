@@ -301,4 +301,36 @@ describe('useSubagents', () => {
     expect(blocked.effective).toBe('native');
     expect(blocked.fallbackReason).toBe('委派工具已在工具面板停用');
   });
+
+  it('routeStatus：老服务端不给时叠加后仍没有该字段；给了只沿用账号 / 模型没改过的路线', () => {
+    const old = mkState('delegate');
+    expect(isSubagentState(old)).toBe(true);
+    expect('routeStatus' in overlaySubagentState(old, old.config)).toBe(false);
+
+    const cfg = mkCfg('delegate', claudeRoute);
+    cfg.delegate.agents = { Explore: agyRoute, Plan: claudeRoute };
+    const base = mkState('delegate', {
+      config: cfg,
+      routeStatus: {
+        default: { ok: false, reason: 'x' },
+        'agent:Explore': { ok: true, mcp: false },
+        'agent:Plan': { ok: true },
+      },
+    });
+
+    // 只改强度 / 模式：全部保留
+    const effortOnly = overlaySubagentState(base, {
+      ...cfg,
+      mode: 'native',
+      delegate: { ...cfg.delegate, default: { ...claudeRoute, effort: 'low' } },
+    });
+    expect(effortOnly.routeStatus).toEqual(base.routeStatus);
+
+    // 默认路线换账号、Plan 删掉单独路线：这两条丢掉
+    const changed = overlaySubagentState(base, {
+      ...cfg,
+      delegate: { default: agyRoute, agents: { Explore: agyRoute } },
+    });
+    expect(changed.routeStatus).toEqual({ 'agent:Explore': { ok: true, mcp: false } });
+  });
 });

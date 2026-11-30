@@ -1,6 +1,6 @@
 // 委派路线：每个代理类型由哪个后端的哪个账号、用什么模型执行（SubagentConfig.delegate）。
 // 这里只做纯计算：给定配置与后端集合，算出某个类型实际走哪条路线、委派模式整体能不能生效。
-import type { Effort, SubagentAvailability, SubagentConfig, SubagentRoute } from '@cosyee/shared';
+import type { Effort, SubagentAvailability, SubagentConfig, SubagentRoute, SubagentState } from '@cosyee/shared';
 import type { BackendDefaults, DelegateBackend } from './backend.js';
 import { delegateQuota, type QuotaBlock, type QuotaRouteRef } from './quota.js';
 
@@ -113,6 +113,22 @@ export function routeFallbacks(cfg: SubagentConfig, deps: RouteDeps): Record<str
     const a = ownRouteAvailability(route, deps);
     if (!a.ok) out[name] = a.reason ?? '路线不可用';
   }
+  return out;
+}
+
+/**
+ * 配置里每条路线现在能不能用（账号登录状态 + 按路线模型归池的额度窗口，只读本地状态、不发请求）。
+ * key：默认路线 'default'（没选也给，原因是还没选账号），类型自己的路线 `agent:<类型名>`。
+ * 和 delegateAvailability 不同，默认路线这里也看额度：只用于界面提示，不影响实际走哪条路线。
+ * mcp = false 表示该后端的子代理用不了 MCP（目前只有 agy），其它后端不给。
+ */
+export function routeStatus(cfg: SubagentConfig, deps: RouteDeps): NonNullable<SubagentState['routeStatus']> {
+  const one = (route: SubagentRoute | null) => ({
+    ...ownRouteAvailability(route, deps),
+    ...(route?.backend === 'agy' ? { mcp: false } : {}),
+  });
+  const out: NonNullable<SubagentState['routeStatus']> = { default: one(cfg.delegate.default) };
+  for (const [name, route] of Object.entries(cfg.delegate.agents ?? {})) out[`agent:${name}`] = one(route);
   return out;
 }
 

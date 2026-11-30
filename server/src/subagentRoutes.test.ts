@@ -11,7 +11,8 @@ import type { BackendResult, BackendRunOptions, DelegateBackend } from './delega
 import { ClaudeBackend } from './delegate/claudeBackend.js';
 import { DelegateJobs } from './delegate/jobs.js';
 import type { DelegateIdRecord } from './delegate/record.js';
-import { delegateAvailability, resolveRoute, routeAvailability, routeBackendIds, routeDefaults, routeFallbacks } from './delegate/routes.js';
+import { QuotaMemory } from './delegate/quota.js';
+import { delegateAvailability, resolveRoute, routeAvailability, routeBackendIds, routeDefaults, routeFallbacks, routeStatus } from './delegate/routes.js';
 import { createHandler, type HttpDeps } from './http.js';
 import { migrateSubagents, parseSubagents, sanitizeRoute, StateStore, Workspaces } from './workspaces.js';
 
@@ -133,6 +134,49 @@ describe('delegate/routes.ts 路线计算', () => {
       reason: 'Claude 委派不可用',
     });
     expect(routeBackendIds(cfg)).toEqual(['claude', 'agy']);
+  });
+
+  it('routeStatus：默认路线与类型路线分别标出正常 / 未登录 / 额度耗尽；agy 带 mcp: false', () => {
+    const claude = makeFakeBackend('claude', { avail: { accOk: { ok: true }, accOut: { ok: false, reason: 'Claude 账号未登录' } } });
+    const agy = makeFakeBackend('agy');
+    const memory = new QuotaMemory({ now: () => 1_000_000 });
+    memory.record({ backend: 'agy', accountId: 'agy1', pool: 'gemini', resetsAt: 1_000_000 + 3_600_000 });
+    const deps = {
+      backendFor: (id: string) => (id === 'claude' ? claude : id === 'agy' ? agy : null),
+      quota: (r: { backend: string; accountId: string; model?: string | null }) => memory.check(r),
+    };
+    const route = (backend: SubagentRoute['backend'], accountId: string, model: string | null = null): SubagentRoute =>
+      ({ backend, accountId, model, effort: null });
+    const cfg: SubagentConfig = {
+      mode: 'delegate',
+      native: { model: 'sonnet', effort: 'medium' },
+      delegate: {
+        default: route('claude', 'accOk'),
+        agents: {
+          Plan: route('claude', 'accOut'),
+          Explore: route('agy', 'agy1', 'gemini-4-pro'),
+          // 同一账号、另一个额度池：不受影响
+          other: route('agy', 'agy1', 'claude-opus'),
+          gone: route('codex', 'x'),
+        },
+      },
+    };
+
+    expect(routeStatus(cfg, deps)).toEqual({
+      default: { ok: true },
+      'agent:Plan': { ok: false, reason: 'Claude 账号未登录' },
+      'agent:Explore': { ok: false, reason: 'Gemini 模型额度已用完，约 1h 后重置', mcp: false },
+      'agent:other': { ok: true, mcp: false },
+      'agent:gone': { ok: false, reason: 'Codex 委派不可用' },
+    });
+
+    // 默认路线也看额度（delegateAvailability 不看）
+    const onQuota: SubagentConfig = { ...cfg, delegate: { default: route('agy', 'agy1', 'gemini-4-pro') } };
+    expect(routeStatus(onQuota, deps).default).toMatchObject({ ok: false, mcp: false });
+    expect(delegateAvailability(onQuota, deps)).toEqual({ ok: true });
+
+    // 还没选默认路线
+    expect(routeStatus(DEFAULT_SUBAGENTS, deps)).toEqual({ default: { ok: false, reason: '还没有选择委派账号' } });
   });
 
   it('routeDefaults：自有路线放 agents[name]，默认路线放顶层，Claude 附带 parentModel/parentEffort', () => {
