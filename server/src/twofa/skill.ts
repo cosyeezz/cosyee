@@ -5,6 +5,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { PLUGIN_NAME, shq } from '../browser/skill.js';
+import { ghLoginHint, usableGhPath } from '../gh/hints.js';
+import type { ResolveGhOptions } from '../gh/locate.js';
 
 export const TWOFA_SKILL_NAME = '2fa';
 export const TWOFA_FULL_SKILL = `${PLUGIN_NAME}:${TWOFA_SKILL_NAME}`;
@@ -17,6 +19,8 @@ export interface TwoFaPluginOptions {
   nodePath?: string;
   /** 当前是否运行在 Electron 下（需要 ELECTRON_RUN_AS_NODE=1） */
   isElectron?: boolean;
+  /** 查找 gh 的参数（测试可替换） */
+  gh?: ResolveGhOptions;
 }
 
 /** 写进脚本 / 文档里的路径：Windows 上换成正斜杠（Git Bash 认） */
@@ -234,8 +238,31 @@ main().catch((e) => {
 `;
 }
 
-/** SKILL.md：内置 2FA 技能说明（中文） */
-export function twoFaSkillMarkdown(wrapper: string): string {
+/** 首次配置里关于 gh 的两步：装了就用实际路径（它不一定在 PATH 上），没装就引导到客户端组件里安装 */
+function ghSetupSteps(gh: string | null, platform: NodeJS.Platform): string {
+  if (!gh) {
+    return `1. **GitHub CLI（\`gh\`）还没安装**：提示用户「在客户端的组件面板里安装 GitHub CLI」。不要自己用包管理器或其它方式安装。装好后重新读取本技能，这里会换成 \`gh\` 的实际路径。
+2. **登录**：安装完成后，请用户在客户端组件面板里的 GitHub CLI 点「登录 GitHub」（不要替用户跑交互式登录）。`;
+  }
+  const G = shq(posixPath(gh, platform));
+  return `1. **确认 GitHub CLI（\`gh\`）可用**：运行下面的命令。这是本应用使用的 \`gh\`（绝对路径，原样使用；它不一定在 PATH 上）。
+   \`\`\`bash
+   ${G} --version
+   \`\`\`
+   - 如果运行失败，提示用户「在客户端的组件面板里安装 GitHub CLI」，不要自己用包管理器或其它方式安装。
+2. **检查登录状态**：运行下面的命令。
+   \`\`\`bash
+   ${G} auth status
+   \`\`\`
+   - 如果未登录，把这句话转告用户：${ghLoginHint(gh, { platform })}。让用户自己完成，不要替用户跑交互式登录。`;
+}
+
+/** SKILL.md：内置 2FA 技能说明（中文）。gh 是解析出的 gh 程序路径，没装时传 null */
+export function twoFaSkillMarkdown(
+  wrapper: string,
+  gh: string | null,
+  platform: NodeJS.Platform = process.platform,
+): string {
   const W = shq(wrapper);
   return `---
 name: ${TWOFA_SKILL_NAME}
@@ -254,10 +281,7 @@ ${W} <命令> [参数] [--json]
 
 当用户第一次使用、或请求配置 2FA 同步时，按顺序执行：
 
-1. **检查 GitHub CLI（\`gh\`）是否安装**：运行 \`gh --version\`。
-   - 如果未安装，提示用户先安装：Windows 可运行 \`winget install GitHub.cli\`，或前往 https://cli.github.com 下载安装，装好后重新打开终端。
-2. **检查登录状态**：运行 \`gh auth status\`。
-   - 如果未登录，请用户在自己的终端里运行 \`gh auth login\` 完成登录（不要替用户跑交互式登录）。
+${ghSetupSteps(gh, platform)}
    - 如果用户还没有 GitHub 账号，引导前往 https://github.com/signup 注册，并提醒：**务必开启 GitHub 自己的两步验证，并把 GitHub 恢复码（Recovery Codes）离线保存在安全的地方，不要只存进这个 2FA 保管库里**（否则进不去 GitHub 就拿不到同步数据）。
 3. **初始化私有仓库与密钥**：确认 \`gh\` 已登录后，运行：
    \`\`\`bash
@@ -296,7 +320,7 @@ ${W} status                   # 查看同步配置、上次同步时间与错误
 ${W} sync                     # 立即执行一次双向合并同步
 \`\`\`
 
-**换机恢复**：在新电脑上安装并登录 \`gh auth login\` 后，直接运行 \`${W} setup\`。它会自动检测到已有的 \`cosyee-2fa-key\` 和 \`cosyee-2fa-vault\` 私有仓库，下载密钥并拉取全部 2FA 数据。
+**换机恢复**：在新电脑的客户端组件面板里安装 GitHub CLI 并点「登录 GitHub」后，直接运行 \`${W} setup\`。它会自动检测到已有的 \`cosyee-2fa-key\` 和 \`cosyee-2fa-vault\` 私有仓库，下载密钥并拉取全部 2FA 数据。
 
 ## 五、安全规则
 
@@ -334,7 +358,7 @@ export function ensureTwoFaPlugin(o: TwoFaPluginOptions): string {
 
   writeIfChanged(
     path.join(o.pluginDir, 'skills', TWOFA_SKILL_NAME, 'SKILL.md'),
-    twoFaSkillMarkdown(posixPath(wrapper, platform)),
+    twoFaSkillMarkdown(posixPath(wrapper, platform), usableGhPath(o.gh), platform),
     0o644,
   );
   return o.pluginDir;

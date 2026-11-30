@@ -358,6 +358,10 @@ pub async fn app_update_install(app: tauri::AppHandle) -> Result<(), String> {
         return Err("正在更新中，请稍候。".into());
     }
     let _guard = InstallingGuard;
+    // 安装更新要结束客户端程序，本机服务正在安装 / 编译时先不下载
+    if crate::local::busy() {
+        return Err(LOCAL_SERVICE_BUSY.into());
+    }
     set_progress("checking", 0, None);
 
     let updater = build_desktop_updater(&app)?;
@@ -371,8 +375,8 @@ pub async fn app_update_install(app: tauri::AppHandle) -> Result<(), String> {
 
     set_progress("downloading", 0, None);
     let downloaded = std::sync::atomic::AtomicU64::new(0);
-    update
-        .download_and_install(
+    let package = update
+        .download(
             |chunk_len, content_len| {
                 let total_dl = downloaded
                     .fetch_add(chunk_len as u64, Ordering::Relaxed)
@@ -385,12 +389,29 @@ pub async fn app_update_install(app: tauri::AppHandle) -> Result<(), String> {
             },
         )
         .await
-        .map_err(|e| format_updater_error("下载或安装更新失败", &e))?;
+        .map_err(|e| format_updater_error("下载更新失败", &e))?;
+
+    // 下载期间可能又开始了本机操作；拿住操作锁直到装完，守护进程也就开不了新任务
+    let guard = crate::local::take_busy().map_err(|_| LOCAL_SERVICE_BUSY.to_string())?;
+    // 远程管理守护进程和客户端是同一个程序文件，不退出就替换不了
+    tauri::async_runtime::spawn_blocking(crate::daemon::stop_and_wait)
+        .await
+        .map_err(|e| e.to_string())??;
+    // Windows 上 install 启动安装器后直接结束本进程
+    if let Err(e) = update.install(package) {
+        drop(guard);
+        let _ = tauri::async_runtime::spawn_blocking(crate::daemon::ensure_on_startup).await;
+        return Err(format_updater_error("安装更新失败", &e));
+    }
+    drop(guard);
 
     // 安装完成：先优雅停掉内置 Tailscale（若有），再重启应用
     let _ = crate::tailnet::app_relaunch(app).await;
     Ok(())
 }
+
+#[cfg(desktop)]
+const LOCAL_SERVICE_BUSY: &str = "本机服务正在安装/编译，完成后再更新客户端";
 
 /// 在系统默认浏览器中打开 Cosyee 的 GitHub Release 页面或安装包直链。
 #[tauri::command]

@@ -3,6 +3,8 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { GH_INSTALL_HINT, ghLoginHint } from '../gh/hints.js';
+import { resolveGh, type ResolveGhOptions } from '../gh/locate.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -36,7 +38,8 @@ export function sanitizeGitHubError(raw: unknown, token?: string): string {
     .replace(/\b(Bearer|Basic|token)\s+[\x21-\x7e]+/gi, '$1 ***')
     .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]+/g, '***')
     .replace(/\bgithub_pat_[A-Za-z0-9_]+/g, '***');
-  return s.length > 240 ? s.slice(0, 240) + '…' : s;
+  // 上限要放得下带完整 gh 路径的登录提示
+  return s.length > 600 ? s.slice(0, 600) + '…' : s;
 }
 
 function encodeContentsPath(filePath: string): string {
@@ -62,10 +65,10 @@ async function readGitHubDetail(res: Response): Promise<string | undefined> {
 }
 
 function githubStatusMessage(status: number, context: 'user' | 'repo' | 'contents', detail?: string): string {
-  if (status === 401) return 'GitHub 登录凭据无效或已过期，请重新运行 gh auth login';
+  if (status === 401) return `GitHub 登录凭据无效或已过期，${ghLoginHint()}`;
   if (status === 403) {
     if (detail && /rate limit/i.test(detail)) return 'GitHub API 请求频率受限，请稍后再试';
-    return 'GitHub 权限不足，请确认 gh auth login 已授予 repo 权限';
+    return `GitHub 权限不足（需要 repo 权限），重新授权：${ghLoginHint()}`;
   }
   if (status === 404) {
     if (context === 'repo') return '仓库不存在或无访问权限';
@@ -76,9 +79,13 @@ function githubStatusMessage(status: number, context: 'user' | 'repo' | 'content
   return `GitHub API 返回错误（HTTP ${status}）`;
 }
 
-/** 构造 gh 可执行文件候选列表：先 PATH 上的 gh，Windows 补充常见安装路径 */
-function ghCandidates(): string[] {
-  const list = ['gh'];
+/**
+ * 构造 gh 可执行文件候选列表：先按组件约定解析出的位置（COSYEE_GH → 本机组件里安装的 → PATH），
+ * 它启动不了（不存在）时再试 PATH 上的 gh，Windows 补充常见安装路径
+ */
+export function ghCandidates(opts: ResolveGhOptions = {}): string[] {
+  const resolved = resolveGh(opts);
+  const list = resolved ? [resolved.path, 'gh'] : ['gh'];
   if (process.platform === 'win32') {
     const candidates = [
       'C:\\Program Files\\GitHub CLI\\gh.exe',
@@ -109,7 +116,7 @@ export async function defaultGetGhToken(): Promise<string> {
       foundBinary = true;
       const tok = stdout.trim();
       if (tok) return tok;
-      throw new GitHubAuthError('gh 未登录（请运行 gh auth login）');
+      throw new GitHubAuthError(`gh 未登录，${ghLoginHint(bin)}`);
     } catch (e) {
       if (e instanceof GitHubAuthError) throw e;
       const err = e as NodeJS.ErrnoException;
@@ -118,14 +125,14 @@ export async function defaultGetGhToken(): Promise<string> {
         continue;
       }
       foundBinary = true;
-      throw new GitHubAuthError('gh 未登录（请运行 gh auth login）');
+      throw new GitHubAuthError(`gh 未登录，${ghLoginHint(bin)}`);
     }
   }
 
   if (!foundBinary && lastErr?.code === 'ENOENT') {
-    throw new GitHubAuthError('gh 未安装（请先安装 GitHub CLI：winget install GitHub.cli）');
+    throw new GitHubAuthError(`gh 未安装，${GH_INSTALL_HINT}`);
   }
-  throw new GitHubAuthError('gh 未登录（请运行 gh auth login）');
+  throw new GitHubAuthError(`gh 未登录，${ghLoginHint()}`);
 }
 
 export interface RemoteFile {
@@ -158,7 +165,7 @@ export class GitHubClient {
     if (!forceRefresh && this.cachedToken) return this.cachedToken;
     const getter = this.opts.getToken ?? defaultGetGhToken;
     const tok = (await getter()).trim();
-    if (!tok) throw new GitHubAuthError('gh 未登录（请运行 gh auth login）');
+    if (!tok) throw new GitHubAuthError(`gh 未登录，${ghLoginHint()}`);
     this.cachedToken = tok;
     return tok;
   }

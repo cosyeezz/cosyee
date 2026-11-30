@@ -48,6 +48,10 @@ fn main() {
         "qr_overlay_crop",
         "qr_overlay_complete",
         "qr_overlay_cancel",
+        // 本机管理（manage / pick_folder 仅桌面）和远程管理（桌面与手机）：只给本地页面，不进 remote.json
+        "manage",
+        "pick_folder",
+        "remote_manage",
     ];
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(COMMANDS)))
         .expect("tauri-build 失败");

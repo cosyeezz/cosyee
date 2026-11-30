@@ -132,7 +132,7 @@ node decrypt.mjs vault.json /path/to/key.txt
 
 ## 换机自动恢复
 
-在新设备上运行 \`gh auth login\` 后，在 Cosyee 中执行 \`/cosyee:2fa\` 配置命令（\`cosyee-2fa setup\`）即可自动拉取密钥与全部记录。
+在新设备的 Cosyee 客户端组件里安装 GitHub CLI 并点「登录 GitHub」（或在终端运行 \`gh auth login\`）后，在 Cosyee 中执行 \`/cosyee:2fa\` 配置命令（\`cosyee-2fa setup\`）即可自动拉取密钥与全部记录。
 
 ## 安全提示
 

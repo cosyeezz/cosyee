@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-remote-manage"
+description = "Enables the remote_manage command without any pre-configured scope."
+commands.allow = ["remote_manage"]
+
+[[permission]]
+identifier = "deny-remote-manage"
+description = "Denies the remote_manage command without any pre-configured scope."
+commands.deny = ["remote_manage"]

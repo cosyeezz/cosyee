@@ -552,9 +552,9 @@ export interface PiCliStatus {
   job: { kind: 'install' | 'update'; state: 'running' | 'failed'; error: string | null } | null;
 }
 
-/** 本机组件：Claude CLI、kiro.rs 引擎、Kiro CLI、Antigravity CLI、Codex CLI、CodeBuddy Code、DeepSeek Harness、Pi Agent、内置浏览器（agent-browser）、cosyee 服务端 */
-export type ComponentId = 'claude' | 'kiro' | 'kirocli' | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi' | 'browser' | 'server';
-export const COMPONENT_IDS: readonly ComponentId[] = ['claude', 'kiro', 'kirocli', 'agy', 'codex', 'codebuddy', 'dsh', 'pi', 'browser', 'server'];
+/** 本机组件：Claude CLI、kiro.rs 引擎、Kiro CLI、Antigravity CLI、Codex CLI、CodeBuddy Code、DeepSeek Harness、Pi Agent、GitHub CLI（gh）、内置浏览器（agent-browser）、cosyee 服务端 */
+export type ComponentId = 'claude' | 'kiro' | 'kirocli' | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi' | 'gh' | 'browser' | 'server';
+export const COMPONENT_IDS: readonly ComponentId[] = ['claude', 'kiro', 'kirocli', 'agy', 'codex', 'codebuddy', 'dsh', 'pi', 'gh', 'browser', 'server'];
 
 /** 本机组件的版本与自动更新状态（GET /api/components） */
 export interface ComponentStatus {
@@ -578,7 +578,7 @@ export interface ComponentStatus {
   pending: boolean;
   /** 谁执行更新：server 组件由桌面客户端停服务、npm 安装、再启动 */
   updatedBy: 'server' | 'client';
-  /** 没安装时能否在「本机组件」里直接安装（目前只有内置浏览器） */
+  /** 没安装时能否在「本机组件」里直接安装 */
   installable?: boolean;
   job: { kind: 'install' | 'update'; state: 'running' | 'failed'; error: string | null } | null;
   /** 带常驻服务的组件（目前只有 kiro.rs）：服务状态，可以启动 / 停止 / 重启 */

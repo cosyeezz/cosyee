@@ -29,6 +29,11 @@ tauri-plugin-updater = "2"
 # 二维码识别（纯 Rust）：rqrr 解码，image 做灰度 / 缩放 / PNG 编码
 rqrr = "0.11"
 image = { version = "0.25", default-features = false, features = ["png"] }
+# 本机管理：选择文件夹对话框；解 GitHub 源码压缩包；远程管理守护进程的监听套接字
+tauri-plugin-dialog = "2"
+tar = "0.4"
+flate2 = "1"
+socket2 = "0.6"
 
 # 屏幕二维码扫描：仅桌面（Windows / macOS）。xcap 在 Linux 上依赖 pipewire 等系统库，手机端更用不到
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]

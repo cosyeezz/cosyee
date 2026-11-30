@@ -43,6 +43,8 @@ import { createClaudeAdapter } from './components/claude.js';
 import { createCodeBuddyAdapter } from './components/codebuddy.js';
 import { createKiroCliAdapter } from './components/kirocli.js';
 import { createDshAdapter } from './components/dsh.js';
+import { createGhAdapter } from './components/gh.js';
+import { GhEngine } from './gh/engine.js';
 import { createCodexAdapter } from './components/codex.js';
 import { createPiAdapter } from './components/pi.js';
 import { createKiroAdapter } from './components/kiro.js';
@@ -799,6 +801,15 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const components = new ComponentUpdater({
     home: () => (opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome()),
     onUpdated: (id) => {
+      if (id === 'gh') {
+        // 2FA skill 里写着 gh 的实际路径：装好后立即刷新（之后每次启动会话进程也会刷新）
+        try {
+          ensureTwoFaPlugin({ pluginDir: path.join(dataHome(), 'claude-plugin') });
+        } catch (e) {
+          console.error('刷新 2FA 插件失败', e);
+        }
+        return;
+      }
       if (id === 'codex') {
         codexPool.retireAll();
         codexBackend.clearIncompatible();
@@ -836,6 +847,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       createCodeBuddyAdapter(codebuddyCli),
       createDshAdapter(dshCli),
       createPiAdapter(piCli),
+      // 目录固定为 <COSYEE_HOME>/gh：2FA 同步和桌面客户端按同一约定查找
+      createGhAdapter(new GhEngine()),
       createBrowserAdapter(browserInstall, browser),
       createServerAdapter({
         version: opts.version ?? readVersion(),

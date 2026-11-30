@@ -3,17 +3,50 @@
 // 客户端不处理任何业务逻辑，也没有令牌：访问控制由服务端的 Tailscale 模式负责。
 use tauri::{WebviewUrl, WebviewWindowBuilder};
 
+#[cfg(desktop)]
+mod config;
+#[cfg(desktop)]
+mod daemon;
 #[cfg(target_os = "macos")]
 mod download;
+#[cfg(desktop)]
+mod envpath;
+#[cfg(desktop)]
+mod fsbrowse;
+#[cfg(desktop)]
+mod gh;
 mod http_client;
 #[cfg(desktop)]
 mod local;
 #[cfg(desktop)]
+mod manage;
+#[cfg(desktop)]
 mod peers;
 #[cfg(desktop)]
 mod qrscan;
+mod remote;
+#[cfg(desktop)]
+mod source;
 mod tailnet;
 mod updater;
+
+/// `--daemon`：只跑远程管理守护进程，不建窗口
+#[cfg(desktop)]
+pub fn run_daemon() {
+    daemon::run();
+}
+
+/// `--daemon-stop`：让正在运行的守护进程退出并等它结束（安装器、卸载器用）。返回进程退出码
+#[cfg(desktop)]
+pub fn stop_daemon() -> i32 {
+    match daemon::stop_and_wait() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
 
 /// 本地页面的 origin（Windows / Android 是 http://tauri.localhost，macOS / Linux 是 tauri://localhost）。
 #[cfg(any(windows, target_os = "android"))]
@@ -143,6 +176,8 @@ pub fn run() {
     #[cfg(desktop)]
     let builder = builder
         .plugin(tauri_plugin_updater::Builder::new().build())
+        // 只在 Rust 里用（pick_folder 命令），页面没有直接调用对话框插件的权限
+        .plugin(tauri_plugin_dialog::init())
         .manage(qrscan::QrState::default())
         // 屏幕扫码覆盖层取冻结截图用的自定义协议
         .register_uri_scheme_protocol("qrshot", |ctx, req| qrscan::shot_protocol(ctx.app_handle(), req.uri().path()));
@@ -186,7 +221,10 @@ pub fn run() {
         qrscan::qr_overlay_ready,
         qrscan::qr_overlay_crop,
         qrscan::qr_overlay_complete,
-        qrscan::qr_overlay_cancel
+        qrscan::qr_overlay_cancel,
+        manage::manage,
+        manage::pick_folder,
+        remote::remote_manage
     ]);
     #[cfg(mobile)]
     let builder = builder.invoke_handler(tauri::generate_handler![
@@ -205,7 +243,8 @@ pub fn run() {
         tailnet::tailnet_logout,
         tailnet::tailnet_restart,
         tailnet::tailnet_log,
-        tailnet::app_relaunch
+        tailnet::app_relaunch,
+        remote::remote_manage
     ]);
     builder
         .setup(|app| {
@@ -249,6 +288,9 @@ pub fn run() {
             // 客户端开着时负责更新本机 npm 安装的 cosyee 服务端（服务端不能自己替换自己）
             #[cfg(desktop)]
             local::spawn_auto_update();
+            // 开着远程管理时，确保守护进程在运行（更新客户端时它会被先退掉）
+            #[cfg(desktop)]
+            std::thread::spawn(daemon::ensure_on_startup);
 
             // macOS：保留系统菜单（否则 ⌘C / ⌘V 不可用）并加「连接」菜单。Windows / Linux 不要菜单栏，
             // 同样的操作放在标题栏左上角的菜单里。

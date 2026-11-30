@@ -3,6 +3,8 @@
 //   npm install -g https://codeload.github.com/cosyeezz/cosyee/tar.gz/refs/heads/server-dist
 // 启动时直接 `node <npm 全局目录>/cosyee-server/server.mjs`，作为独立后台进程运行（关掉客户端不影响服务）；
 // 停止走服务端的 POST /api/shutdown（只接受本机回环，Windows 后台进程收不到信号）。
+// 配置成「源码模式」时改用 git 源码编译出的 server.mjs（下载、编译见 source.rs）。
+// 安装 / 编译 / 启动 / 停止同时受进程内标志和跨进程文件锁保护：图形客户端和远程管理守护进程共用这套逻辑。
 // 这些命令只对客户端自己的本地页面开放：Tauri 不允许远程页面（服务端网页）调用自定义命令。
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -15,6 +17,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
+use crate::config::{self, HostConfig, Mode};
+use crate::source;
+
 pub const PACKAGE_URL: &str = "https://codeload.github.com/cosyeezz/cosyee/tar.gz/refs/heads/server-dist";
 const PORT: u16 = 7878;
 
@@ -22,37 +27,80 @@ const PORT: u16 = 7878;
 static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static BUSY: AtomicBool = AtomicBool::new(false);
 
-fn log(line: impl Into<String>) {
+pub(crate) fn log(line: impl Into<String>) {
     if let Ok(mut l) = LOG.lock() {
         l.push(line.into());
     }
 }
 
-/// macOS / Linux 从 Dock 启动的 App 拿不到 shell 里配置的 PATH（nvm、Homebrew 等），从登录 shell 取一次。
-#[cfg(unix)]
-fn shell_path() -> Option<&'static str> {
-    static P: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    P.get_or_init(|| {
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-        let out = Command::new(shell)
-            .args(["-ilc", "printf '__COSYEE_PATH__%s__COSYEE_PATH__' \"$PATH\""])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        let s = String::from_utf8_lossy(&out.stdout).into_owned();
-        let mut parts = s.split("__COSYEE_PATH__");
-        parts.next()?;
-        let p = parts.next()?.trim().to_string();
-        let base = std::env::var("PATH").unwrap_or_default();
-        // 再补上常见位置，防止 shell 配置有问题
-        Some(format!("{p}:{base}:/opt/homebrew/bin:/usr/local/bin"))
-    })
-    .as_deref()
+fn log_line(line: String) {
+    log(line);
 }
 
-/// 构造子进程：Windows 上不弹黑窗口（.cmd 通过 cmd /C 执行），unix 上用登录 shell 的 PATH。
-fn command(program: &str, args: &[&str]) -> Command {
+/// 第 from 行之后的日志，以及下一次该从第几行读
+pub(crate) fn log_since(from: usize) -> (Vec<String>, usize) {
+    LOG.lock()
+        .map(|l| (l.get(from..).map(<[String]>::to_vec).unwrap_or_default(), l.len()))
+        .unwrap_or_default()
+}
+
+/// 当前（或上一个）耗时任务，保留到下一个任务开始
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct Job {
+    /// "install" | "update" | "build" | "clone" | "start"
+    pub kind: &'static str,
+    /// "running" | "done" | "failed"
+    pub state: &'static str,
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step: Option<&'static str>,
+}
+
+static JOB: Mutex<Option<Job>> = Mutex::new(None);
+
+fn job_slot() -> std::sync::MutexGuard<'static, Option<Job>> {
+    JOB.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn current_job() -> Option<Job> {
+    job_slot().clone()
+}
+
+fn clear_job() {
+    *job_slot() = None;
+}
+
+fn begin_job(kind: &'static str) {
+    clear_log();
+    *job_slot() = Some(Job { kind, state: "running", error: None, step: None });
+}
+
+fn set_step(step: &'static str) {
+    log(format!("== {step}"));
+    if let Some(j) = job_slot().as_mut() {
+        j.step = Some(step);
+    }
+}
+
+fn finish_job<T>(result: Result<T, String>) -> Result<T, String> {
+    // 先让缓存失效，页面看到任务结束时拿到的就是新状态
+    crate::manage::invalidate_source_info();
+    if let Err(e) = &result {
+        log(e.clone());
+    }
+    if let Some(j) = job_slot().as_mut() {
+        j.state = if result.is_ok() { "done" } else { "failed" };
+        j.error = result.as_ref().err().cloned();
+        // 成功后不再显示「正在…」；失败时保留，说明卡在哪一步
+        if result.is_ok() {
+            j.step = None;
+        }
+    }
+    result
+}
+
+/// 构造子进程：Windows 上不弹黑窗口（.cmd 通过 cmd /C 执行）；PATH 每次现拼（见 envpath.rs）。
+pub(crate) fn command(program: &str, args: &[&str]) -> Command {
     #[cfg(windows)]
     let mut c = {
         use std::os::windows::process::CommandExt;
@@ -67,18 +115,16 @@ fn command(program: &str, args: &[&str]) -> Command {
         c
     };
     #[cfg(unix)]
-    let mut c = {
-        let mut c = Command::new(program);
-        if let Some(p) = shell_path() {
-            c.env("PATH", p);
-        }
-        c
-    };
+    let mut c = Command::new(program);
+    // 设在子进程上的 PATH 也用来查找 program 本身
+    if let Some(p) = crate::envpath::child_path() {
+        c.env("PATH", p);
+    }
     c.args(args).stdin(Stdio::null());
     c
 }
 
-fn run(program: &str, args: &[&str]) -> Option<String> {
+pub(crate) fn run(program: &str, args: &[&str]) -> Option<String> {
     let out = command(program, args).stderr(Stdio::null()).output().ok()?;
     if !out.status.success() {
         return None;
@@ -87,18 +133,18 @@ fn run(program: &str, args: &[&str]) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-fn has_claude() -> bool {
+pub(crate) fn has_claude() -> bool {
     #[cfg(windows)]
     return run("where", &["claude"]).is_some();
     #[cfg(unix)]
     return run("sh", &["-c", "command -v claude"]).is_some();
 }
 
-fn npm_root() -> Option<PathBuf> {
+pub(crate) fn npm_root() -> Option<PathBuf> {
     run("npm", &["root", "-g"]).map(|s| PathBuf::from(s.lines().last().unwrap_or("").trim()))
 }
 
-fn installed_version(root: &Path) -> Option<String> {
+pub(crate) fn installed_version(root: &Path) -> Option<String> {
     let text = std::fs::read_to_string(root.join("cosyee-server").join("package.json")).ok()?;
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
     v.get("version")?.as_str().map(str::to_string)
@@ -120,19 +166,12 @@ fn is_ok(r: &str) -> bool {
     r.lines().next().is_some_and(|l| l.split(' ').nth(1) == Some("200"))
 }
 
-fn running() -> bool {
+pub(crate) fn running() -> bool {
     http_local("GET", "/api/running").is_some_and(|r| is_ok(&r) && r.contains("\"count\""))
 }
 
-fn home() -> PathBuf {
-    let h = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_default();
-    PathBuf::from(h)
-}
-
-fn log_file() -> PathBuf {
-    let dir = std::env::var_os("COSYEE_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".cosyee"));
-    let _ = std::fs::create_dir_all(&dir);
-    dir.join("server.log")
+pub(crate) fn log_file() -> PathBuf {
+    config::cosyee_home().join("server.log")
 }
 
 fn tail(path: &Path, lines: usize) -> String {
@@ -141,39 +180,14 @@ fn tail(path: &Path, lines: usize) -> String {
     all[all.len().saturating_sub(lines)..].join("\n")
 }
 
-#[derive(Serialize)]
-pub struct Status {
-    node: Option<String>,
-    npm: bool,
-    claude: bool,
-    installed: Option<String>,
-    running: bool,
-    busy: bool,
-    log_file: String,
-    package: &'static str,
-}
-
 fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> impl std::future::Future<Output = Result<T, String>> {
     let h = tauri::async_runtime::spawn_blocking(f);
     async move { h.await.map_err(|e| e.to_string()) }
 }
 
 #[tauri::command]
-pub async fn local_status() -> Result<Status, String> {
-    blocking(|| {
-        let root = npm_root();
-        Status {
-            node: run("node", &["--version"]),
-            npm: root.is_some(),
-            claude: has_claude(),
-            installed: root.as_deref().and_then(installed_version),
-            running: running(),
-            busy: BUSY.load(Ordering::SeqCst),
-            log_file: log_file().display().to_string(),
-            package: PACKAGE_URL,
-        }
-    })
-    .await
+pub async fn local_status() -> Result<crate::manage::Status, String> {
+    blocking(|| crate::manage::status(false)).await
 }
 
 /// 服务端最新版本清单（与服务端 components/server.ts 的 SERVER_LATEST_URL 相同）
@@ -197,33 +211,101 @@ fn parse_server_latest(body: &[u8]) -> Result<String, String> {
 }
 
 /// 客户端自己查服务端最新版（走公共 HTTP 客户端，自动支持系统代理），不需要服务端在运行
+fn fetch_server_latest() -> Result<String, String> {
+    let (agent, _) = crate::http_client::build_external_agent(Some(Duration::from_secs(15)));
+    let fail = |e: ureq::Error| crate::http_client::format_github_error("读取最新版本失败", "raw.githubusercontent.com", &e);
+    let bytes = agent
+        .get(SERVER_LATEST_URL)
+        .call()
+        .map_err(fail)?
+        .body_mut()
+        .with_config()
+        .limit(256 * 1024)
+        .read_to_vec()
+        .map_err(fail)?;
+    parse_server_latest(&bytes)
+}
+
+/// `X.Y.Z[-main.N]` 的可比较形式；同一个 X.Y.Z 下不带 -main 的最旧（与页面和服务端的比较规则一致）
+fn version_key(v: &str) -> Option<(u64, u64, u64, i64)> {
+    let v = v.trim();
+    let v = v.strip_prefix('v').unwrap_or(v);
+    let (base, main) = match v.split_once("-main.") {
+        Some((b, m)) => (b, m.parse::<i64>().ok()?),
+        None => (v, -1),
+    };
+    let mut it = base.split('.').map(|p| p.parse::<u64>().ok());
+    let key = (it.next()??, it.next()??, it.next()??, main);
+    it.next().is_none().then_some(key)
+}
+
+fn newer_version(latest: &str, current: &str) -> bool {
+    matches!((version_key(latest), version_key(current)), (Some(l), Some(c)) if l > c)
+}
+
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckResult {
+    pub mode: Mode,
+    pub latest: Option<String>,
+    pub current: Option<String>,
+    pub update_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub behind: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_subject: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// 有没有新版本。查不到（没网、还没下载源码）不算接口出错，原因放在 error 字段里。
+pub(crate) fn check_update(cfg: &HostConfig) -> CheckResult {
+    let mut r = CheckResult {
+        mode: cfg.mode,
+        latest: None,
+        current: None,
+        update_available: false,
+        behind: None,
+        latest_subject: None,
+        error: None,
+    };
+    match cfg.mode {
+        Mode::Package => {
+            r.current = npm_root().as_deref().and_then(installed_version);
+            match fetch_server_latest() {
+                Ok(latest) => {
+                    r.update_available = r.current.as_deref().is_some_and(|c| newer_version(&latest, c));
+                    r.latest = Some(latest);
+                }
+                Err(e) => r.error = Some(e),
+            }
+        }
+        Mode::Source => match source::check(&cfg.source) {
+            Ok(remote) => {
+                r.latest = remote.latest;
+                r.current = remote.current;
+                r.update_available = remote.update_available;
+                r.behind = remote.behind;
+                r.latest_subject = remote.subject;
+            }
+            Err(e) => {
+                r.current = source::inspect(&cfg.source.path, &cfg.source.repo).commit;
+                r.error = Some(e);
+            }
+        },
+    }
+    r
+}
+
+/// package 模式返回最新版本号（字符串）；source 模式返回与管理接口 /check 相同的结构
 #[tauri::command]
-pub async fn server_latest() -> Result<String, String> {
+pub async fn server_latest() -> Result<serde_json::Value, String> {
     blocking(|| {
-        let (agent, _) =
-            crate::http_client::build_external_agent(Some(Duration::from_secs(15)));
-        let bytes = agent
-            .get(SERVER_LATEST_URL)
-            .call()
-            .map_err(|e| {
-                crate::http_client::format_github_error(
-                    "读取最新版本失败",
-                    "raw.githubusercontent.com",
-                    &e,
-                )
-            })?
-            .body_mut()
-            .with_config()
-            .limit(256 * 1024)
-            .read_to_vec()
-            .map_err(|e| {
-                crate::http_client::format_github_error(
-                    "读取最新版本失败",
-                    "raw.githubusercontent.com",
-                    &e,
-                )
-            })?;
-        parse_server_latest(&bytes)
+        let cfg = config::load();
+        match cfg.mode {
+            Mode::Package => fetch_server_latest().map(serde_json::Value::String),
+            Mode::Source => serde_json::to_value(check_update(&cfg)).map_err(|e| e.to_string()),
+        }
     })
     .await?
 }
@@ -231,32 +313,68 @@ pub async fn server_latest() -> Result<String, String> {
 /// 读安装日志：返回第 from 行之后的内容
 #[tauri::command]
 pub fn local_log(from: usize) -> Vec<String> {
-    LOG.lock().map(|l| l.get(from..).map(<[String]>::to_vec).unwrap_or_default()).unwrap_or_default()
+    log_since(from).0
 }
 
-struct BusyGuard;
+pub(crate) struct BusyGuard {
+    _lock: config::ManageLock,
+}
 impl Drop for BusyGuard {
     fn drop(&mut self) {
         BUSY.store(false, Ordering::SeqCst);
     }
 }
-fn take_busy() -> Result<BusyGuard, String> {
+
+const BUSY_ELSEWHERE: &str = "另一个客户端正在操作本机服务";
+
+/// 本进程是否正在安装 / 启停
+pub(crate) fn busy_here() -> bool {
+    BUSY.load(Ordering::SeqCst)
+}
+
+/// 本进程或另一个客户端进程正在操作本机服务
+pub(crate) fn busy() -> bool {
+    busy_here() || config::manage_locked_at(&config::cosyee_home())
+}
+
+pub(crate) fn take_busy() -> Result<BusyGuard, String> {
     if BUSY.swap(true, Ordering::SeqCst) {
         return Err("另一个操作还在进行".into());
     }
-    Ok(BusyGuard)
+    match config::try_manage_lock_at(&config::cosyee_home()) {
+        Ok(Some(lock)) => Ok(BusyGuard { _lock: lock }),
+        other => {
+            BUSY.store(false, Ordering::SeqCst);
+            Err(match other {
+                Err(e) => format!("无法使用锁文件 manage.lock：{e}"),
+                _ => BUSY_ELSEWHERE.into(),
+            })
+        }
+    }
 }
 
-/// npm install -g（安装和更新是同一个命令；--prefer-online 保证拿到分支最新的包）
+/// 安装（更新）。package：npm install -g（安装和更新是同一个命令）；source：下载或拉取源码后编译。
+/// 不负责停启服务（页面自己做）；管理接口的 /install 见 request_install。
 #[tauri::command]
 pub async fn local_install() -> Result<String, String> {
     let guard = take_busy()?;
     blocking(move || {
         let _g = guard;
-        clear_log();
-        install_inner()
+        let cfg = config::load();
+        begin_job(install_kind(&cfg));
+        finish_job(match cfg.mode {
+            Mode::Package => install_inner(),
+            Mode::Source => fetch_source(&cfg).and_then(|()| compile(&cfg)).map(|()| {
+                source_label(source::inspect(&cfg.source.path, &cfg.source.repo).commit.as_deref())
+            }),
+        })
     })
     .await?
+}
+
+/// 源码模式下「已安装版本」的显示文字
+pub(crate) fn source_label(commit: Option<&str>) -> String {
+    format!("源码 · {}", commit.unwrap_or("未知版本"))
 }
 
 fn clear_log() {
@@ -298,55 +416,79 @@ fn install_inner() -> Result<String, String> {
     Ok(v)
 }
 
-fn start_params_file() -> PathBuf {
-    log_file().with_file_name("client-start.json")
-}
-
+/// 记下启动参数（只改 tailnet 一项，配置文件里的其它设置原样保留）
 fn remember_start(tailnet: bool) {
-    let _ = std::fs::write(start_params_file(), serde_json::json!({ "tailnet": tailnet }).to_string());
+    if let Err(e) = config::update(|o| {
+        o.insert("tailnet".into(), tailnet.into());
+    }) {
+        log(e);
+    }
 }
 
 /// 上次由客户端启动服务端时的 tailnet 参数；从没记录过（服务端不是客户端启动的）返回 None。
 fn last_start() -> Option<bool> {
-    let text = std::fs::read_to_string(start_params_file()).ok()?;
-    serde_json::from_str::<serde_json::Value>(&text).ok()?.get("tailnet")?.as_bool()
+    config::load().tailnet
+}
+
+/// 按配置的来源找服务端入口
+fn configured_entry(cfg: &HostConfig) -> Result<PathBuf, String> {
+    match cfg.mode {
+        Mode::Package => {
+            let entry = npm_root().ok_or("找不到 npm（先安装 Node.js 24+）")?.join("cosyee-server").join("server.mjs");
+            entry.exists().then_some(entry).ok_or_else(|| "还没安装服务端".into())
+        }
+        Mode::Source => {
+            let entry = source::server_entry(Path::new(&cfg.source.path));
+            entry.exists().then_some(entry).ok_or_else(|| "源码还没编译".into())
+        }
+    }
 }
 
 /// 后台启动服务端。tailnet=true 时监听 Tailscale（手机和其它电脑可连），否则只给本机用。
+/// 源码模式下还没编译过（或源码比编译结果新）会先编译。
 #[tauri::command]
 pub async fn local_start(tailnet: bool) -> Result<(), String> {
     let guard = take_busy()?;
     blocking(move || {
         let _g = guard;
-        start_inner(tailnet)
+        let cfg = config::load();
+        if cfg.mode == Mode::Source && !running() && needs_build(&cfg)? {
+            begin_job("build");
+            return finish_job(compile_and_start(&cfg, tailnet));
+        }
+        start_inner(&cfg, tailnet)?;
+        clear_job();
+        Ok(())
     })
     .await?
 }
 
 /// 启动成功后记下这次的启动参数，客户端自动更新服务端时按它重启（客户端重启后也沿用）。
-fn start_inner(tailnet: bool) -> Result<(), String> {
+fn start_inner(cfg: &HostConfig, tailnet: bool) -> Result<(), String> {
     // 服务端本来就在跑时不知道它的参数，不覆盖记录
-    if spawn_server(tailnet)? {
+    if running() {
+        return Ok(());
+    }
+    start_entry(&configured_entry(cfg)?, tailnet)
+}
+
+fn start_entry(entry: &Path, tailnet: bool) -> Result<(), String> {
+    if spawn_server(entry, tailnet)? {
         remember_start(tailnet);
     }
     Ok(())
 }
 
-fn spawn_server(tailnet: bool) -> Result<bool, String> {
+fn spawn_server(entry: &Path, tailnet: bool) -> Result<bool, String> {
     if running() {
         return Ok(false);
-    }
-    let root = npm_root().ok_or("找不到 npm（先安装 Node.js 24+）")?;
-    let entry = root.join("cosyee-server").join("server.mjs");
-    if !entry.exists() {
-        return Err("还没安装服务端".into());
     }
     let lf = log_file();
     let file = std::fs::File::create(&lf).map_err(|e| format!("无法写日志 {}：{e}", lf.display()))?;
     let file2 = file.try_clone().map_err(|e| e.to_string())?;
     let entry_s = entry.to_string_lossy().into_owned();
     let mut c = command("node", &[&entry_s]);
-    c.current_dir(home())
+    c.current_dir(config::user_home())
         .env("COSYEE_HOST", if tailnet { "tailscale" } else { "127.0.0.1" })
         .env("COSYEE_PORT", PORT.to_string())
         .stdout(Stdio::from(file))
@@ -390,7 +532,9 @@ pub async fn local_stop() -> Result<(), String> {
     let guard = take_busy()?;
     blocking(move || {
         let _g = guard;
-        stop_inner()
+        stop_inner()?;
+        clear_job();
+        Ok(())
     })
     .await?
 }
@@ -407,6 +551,167 @@ fn stop_inner() -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(300));
     }
+    Ok(())
+}
+
+// ───────────── 源码模式的编排，以及管理接口用的启动 / 停止 / 安装 ─────────────
+
+/// 源码模式启动前：没下载报错，返回是否需要先编译
+fn needs_build(cfg: &HostConfig) -> Result<bool, String> {
+    let info = source::inspect(&cfg.source.path, &cfg.source.repo);
+    if !info.is_repo {
+        return Err("还没下载源码，先点安装".into());
+    }
+    Ok(!info.built)
+}
+
+/// 装依赖 → 打包
+fn compile(cfg: &HostConfig) -> Result<(), String> {
+    let dir = Path::new(&cfg.source.path);
+    set_step("正在安装依赖");
+    source::install_deps(dir, &log_line)?;
+    set_step("正在编译");
+    source::pack(dir, &log_line)
+}
+
+fn compile_and_start(cfg: &HostConfig, tailnet: bool) -> Result<(), String> {
+    compile(cfg)?;
+    set_step("正在启动服务");
+    start_inner(cfg, tailnet)
+}
+
+/// 目录不存在或是空的就下载，已经是 Cosyee 源码就拉取最新
+fn fetch_source(cfg: &HostConfig) -> Result<(), String> {
+    let info = source::inspect(&cfg.source.path, &cfg.source.repo);
+    if !info.exists || info.empty {
+        set_step("正在下载源码");
+        source::download(&cfg.source, &log_line)?;
+    } else if !info.is_repo {
+        return Err("目录不为空且不是 Cosyee 源码：换一个目录".into());
+    } else {
+        set_step("正在拉取更新");
+        if info.origin_mismatch {
+            log(format!(
+                "注意：源码目录的 origin 是 {}，和设置里的仓库地址不同；按 origin 拉取",
+                info.origin.as_deref().unwrap_or("（没有）")
+            ));
+        }
+        source::update(&cfg.source, &log_line)?;
+    }
+    if !source::is_cosyee_repo(Path::new(&cfg.source.path)) {
+        return Err("下载的内容不是 Cosyee 源码，检查仓库地址和分支".into());
+    }
+    Ok(())
+}
+
+fn install_kind(cfg: &HostConfig) -> &'static str {
+    match cfg.mode {
+        Mode::Package if cached_npm_root().as_deref().and_then(installed_version).is_some() => "update",
+        Mode::Package => "install",
+        Mode::Source if std::fs::read_dir(&cfg.source.path).map_or(true, |mut d| d.next().is_none()) => "clone",
+        Mode::Source => "update",
+    }
+}
+
+/// 操作和重启都失败时两条原因都给出来
+fn both(operation: Result<(), String>, restart: Result<(), String>) -> Result<(), String> {
+    match (operation, restart) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(e), Ok(())) => Err(e),
+        (Ok(()), Err(e)) => Err(format!("已完成，但重新启动服务失败：{e}")),
+        (Err(a), Err(b)) => Err(format!("{a}；重新启动服务也失败：{b}")),
+    }
+}
+
+/// 停服务 → npm 安装 → 原来在跑就启动（装失败也把原来的版本启动回来）
+fn install_package(cfg: &HostConfig, tailnet: bool) -> Result<(), String> {
+    let was_running = running();
+    if was_running {
+        set_step("正在停止服务");
+        stop_inner()?;
+    }
+    set_step("正在安装服务端");
+    let installed = install_inner().map(|_| ());
+    if !was_running {
+        return installed;
+    }
+    set_step("正在启动服务");
+    both(installed, start_inner(cfg, tailnet))
+}
+
+/// 下载 / 拉取 → 装依赖（服务照常运行）→ 停服务 → 打包 → 原来在跑就启动。
+/// 打包失败时用上一次编译的结果启动；还没有源码编译结果（刚从安装包切过来）就用安装包的。
+fn install_source(cfg: &HostConfig, tailnet: bool) -> Result<(), String> {
+    fetch_source(cfg)?;
+    let dir = Path::new(&cfg.source.path);
+    set_step("正在安装依赖");
+    source::install_deps(dir, &log_line)?;
+    let was_running = running();
+    if was_running {
+        set_step("正在停止服务");
+        stop_inner()?;
+    }
+    set_step("正在编译");
+    let built = source::pack(dir, &log_line);
+    if !was_running {
+        return built;
+    }
+    set_step("正在启动服务");
+    let entry = configured_entry(cfg)
+        .or_else(|e| configured_entry(&HostConfig { mode: Mode::Package, ..cfg.clone() }).map_err(|_| e));
+    both(built, entry.and_then(|entry| start_entry(&entry, tailnet)))
+}
+
+#[derive(Debug)]
+pub(crate) enum OpError {
+    Busy(String),
+    Conflict(String),
+    Failed(String),
+}
+
+/// 后台跑一个任务；返回时任务状态已经是 running，结束后才释放操作锁
+fn spawn_job(kind: &'static str, guard: BusyGuard, f: impl FnOnce() -> Result<(), String> + Send + 'static) {
+    begin_job(kind);
+    std::thread::spawn(move || {
+        let _ = finish_job(f());
+        drop(guard);
+    });
+}
+
+/// 管理接口 /start：需要编译时转到后台，其它情况同步启动
+pub(crate) fn request_start(tailnet: Option<bool>) -> Result<(), OpError> {
+    let guard = take_busy().map_err(OpError::Busy)?;
+    let cfg = config::load();
+    let tailnet = tailnet.or(cfg.tailnet).unwrap_or(false);
+    if cfg.mode == Mode::Source && !running() && needs_build(&cfg).map_err(OpError::Conflict)? {
+        spawn_job("build", guard, move || compile_and_start(&cfg, tailnet));
+        return Ok(());
+    }
+    start_inner(&cfg, tailnet).map_err(OpError::Failed)?;
+    clear_job();
+    Ok(())
+}
+
+/// 管理接口 /stop
+pub(crate) fn request_stop() -> Result<(), OpError> {
+    let _guard = take_busy().map_err(OpError::Busy)?;
+    if !running() {
+        return Err(OpError::Conflict("服务端没有运行".into()));
+    }
+    stop_inner().map_err(OpError::Failed)?;
+    clear_job();
+    Ok(())
+}
+
+/// 管理接口 /install。服务端不是客户端启动的（没记录启动参数）时：远程管理中按 Tailscale 重启，保证还连得上
+pub(crate) fn request_install(from_daemon: bool) -> Result<(), OpError> {
+    let guard = take_busy().map_err(OpError::Busy)?;
+    let cfg = config::load();
+    let tailnet = cfg.tailnet.unwrap_or(from_daemon);
+    spawn_job(install_kind(&cfg), guard, move || match cfg.mode {
+        Mode::Package => install_package(&cfg, tailnet),
+        Mode::Source => install_source(&cfg, tailnet),
+    });
     Ok(())
 }
 
@@ -847,8 +1152,32 @@ fn supports_components_cli(pkg: &serde_json::Value) -> bool {
     pkg.pointer("/cosyee/componentsCli").and_then(|v| v.as_u64()).is_some_and(|v| v >= 1)
 }
 
+/// 是否有离线组件任务在跑（守护进程退出前要等它做完）
+pub(crate) fn offline_jobs_running() -> bool {
+    OFFLINE_JOBS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|j| j.state == OfflineState::Running)
+}
+
+/// 组件命令行入口所在的服务端包目录：源码模式用源码编译出来的；还没编译时退回 npm 装的那份
+/// （装 gh 后才能下载私有仓库，不能要求先编译）。
+fn cli_package_dir() -> Result<PathBuf, LocalApiError> {
+    let cfg = config::load();
+    if cfg.mode == Mode::Source {
+        let dist = source::dist_dir(Path::new(&cfg.source.path));
+        if dist.join("server.mjs").is_file() {
+            return Ok(dist);
+        }
+    }
+    let npm = cached_npm_root().map(|r| r.join("cosyee-server"));
+    match (npm, cfg.mode) {
+        (Some(dir), Mode::Source) if dir.join("server.mjs").is_file() => Ok(dir),
+        (_, Mode::Source) => Err(other_err("源码还没编译，编译后才能检查和更新组件")),
+        (Some(dir), Mode::Package) => Ok(dir),
+        (None, Mode::Package) => Err(other_err("找不到 npm（先安装 Node.js 24+）")),
+    }
+}
+
 fn cli_entry() -> Result<PathBuf, LocalApiError> {
-    let dir = cached_npm_root().ok_or_else(|| other_err("找不到 npm（先安装 Node.js 24+）"))?.join("cosyee-server");
+    let dir = cli_package_dir()?;
     let pkg = std::fs::read_to_string(dir.join("package.json"))
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
@@ -891,7 +1220,7 @@ fn run_cli(args: &[&str], mut on_log: impl FnMut(String)) -> Result<serde_json::
     let mut argv = vec![entry.as_str(), "components"];
     argv.extend_from_slice(args);
     let mut c = command("node", &argv);
-    c.current_dir(home()).stdout(Stdio::piped()).stderr(Stdio::null());
+    c.current_dir(config::user_home()).stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = c.spawn().map_err(|e| other_err(format!("无法运行 node：{e}")))?;
     let mut result = None;
     let mut error = None;
@@ -1006,6 +1335,11 @@ fn api_running_count() -> Option<u64> {
 
 /// 每小时一次的检查；返回时服务端要么没动，要么已经按原参数重新启动（失败会写日志）。
 fn auto_update_tick() {
+    // 源码模式由用户决定什么时候拉取和编译，不自动更新
+    let cfg = config::load();
+    if cfg.mode == Mode::Source {
+        return;
+    }
     let Some(components) = api_get("/api/components") else { return };
     if !should_auto_update_server(&components, api_running_count()) {
         return;
@@ -1037,7 +1371,7 @@ fn auto_update_tick() {
         Err(e) => log(format!("自动更新：安装失败：{e}")),
     }
     log("自动更新：启动服务端");
-    match start_inner(tailnet) {
+    match start_inner(&cfg, tailnet) {
         Ok(()) => log("自动更新：完成"),
         Err(e) => log(format!("自动更新：启动失败：{e}")),
     }
@@ -1221,6 +1555,77 @@ mod tests {
 ", long.as_str()] {
             assert!(component_id(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn package_version_comparison_matches_page_rules() {
+        assert!(newer_version("0.1.7", "0.1.6"));
+        assert!(newer_version("0.1.6-main.2", "0.1.6-main.1"));
+        assert!(newer_version("0.1.6-main.1", "0.1.6"));
+        assert!(newer_version("v0.2.0", "0.1.9-main.40"));
+        assert!(!newer_version("0.1.6", "0.1.6-main.1"));
+        assert!(!newer_version("0.1.6", "0.1.6"));
+        assert!(!newer_version("junk", "0.1.6"));
+    }
+
+    /// 手动端到端：按默认仓库真的下载并编译一次（要联网和 Node，几分钟）。只走「安装」用到的下载和编译，不启停服务。
+    /// 两个变量都指向临时目录：COSYEE_HOME=<临时目录> COSYEE_E2E_SRC=<还不存在的目录>
+    /// cargo test e2e_download_and_build -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn e2e_download_and_build() {
+        let (Some(src), Some(_)) = (std::env::var_os("COSYEE_E2E_SRC"), std::env::var_os("COSYEE_HOME")) else {
+            panic!("先把 COSYEE_E2E_SRC 和 COSYEE_HOME 指到临时目录");
+        };
+        let path = src.to_string_lossy().into_owned();
+        config::update(|o| {
+            o.insert("mode".into(), "source".into());
+            o.insert("source".into(), serde_json::json!({ "path": path }));
+        })
+        .unwrap();
+        let cfg = config::load();
+        let timed = |name: &str, f: &dyn Fn(&HostConfig) -> Result<(), String>| {
+            let from = log_since(0).1;
+            let t = std::time::Instant::now();
+            let result = f(&cfg);
+            let lines = log_since(from).0;
+            println!("== {name}: {:.1}s，日志 {} 行", t.elapsed().as_secs_f64(), lines.len());
+            for l in &lines[lines.len().saturating_sub(6)..] {
+                println!("   {l}");
+            }
+            result.unwrap_or_else(|e| panic!("{name}失败：{e}"));
+        };
+        assert_eq!(install_kind(&cfg), "clone");
+        assert!(needs_build(&cfg).is_err(), "没下载时不能启动");
+        timed("下载", &fetch_source);
+        let info = source::inspect(&cfg.source.path, &cfg.source.repo);
+        println!("{info:?}");
+        assert!(info.is_repo && info.is_git && !info.built && !info.dirty && !info.origin_mismatch);
+        assert_eq!(needs_build(&cfg), Ok(true));
+        timed("首次编译", &compile);
+        assert_eq!(needs_build(&cfg), Ok(false));
+        assert!(configured_entry(&cfg).unwrap().is_file());
+        println!("检查更新: {:?}", check_update(&cfg));
+        assert_eq!(install_kind(&cfg), "update");
+        timed("再次拉取", &fetch_source);
+        timed("再次编译", &compile);
+        assert!(log_since(0).0.iter().any(|l| l.contains("跳过 npm install")));
+        let after = source::inspect(&cfg.source.path, &cfg.source.repo);
+        assert!(after.built && !after.dirty, "{after:?}");
+        // 离线组件管理用的是源码编译出来的入口（只列出，不安装）
+        assert_eq!(cli_package_dir().unwrap(), source::dist_dir(Path::new(&cfg.source.path)));
+        match run_cli(&["list"], |_| {}) {
+            Ok(v) => println!("组件列表: {} 项", v["list"].as_array().map_or(0, Vec::len)),
+            Err(e) => panic!("组件命令行失败: {e:?}"),
+        }
+    }
+
+    #[test]
+    fn restart_errors_are_combined() {
+        assert_eq!(both(Ok(()), Ok(())), Ok(()));
+        assert_eq!(both(Err("a".into()), Ok(())), Err("a".into()));
+        let e = both(Err("a".into()), Err("b".into())).unwrap_err();
+        assert!(e.contains('a') && e.contains('b'));
     }
 
     #[test]

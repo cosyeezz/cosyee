@@ -689,6 +689,24 @@ pub fn builtin_peers() -> Option<(Option<SelfNode>, Vec<SelfNode>)> {
     Some((me, peers))
 }
 
+/// 建一条到 host:port 的 TCP 连接，分流规则与 probe_tcp 相同。
+pub async fn dial_tcp(host: &str, port: u16, timeout: std::time::Duration) -> Result<tokio::net::TcpStream, String> {
+    if let Some(mgr) = MANAGER.get() {
+        #[cfg(target_os = "android")]
+        let proxy_on = mgr.proxy_addr().is_some() && mgr.proxy_applied.load(Ordering::SeqCst);
+        #[cfg(not(target_os = "android"))]
+        let proxy_on = mgr.proxy_addr().is_some();
+
+        if proxy_on {
+            return proxy::dial_upstream(&mgr.socks_state, host, port, timeout).await;
+        }
+    }
+    tokio::time::timeout(timeout, tokio::net::TcpStream::connect((host, port)))
+        .await
+        .map_err(|_| format!("连接 {host}:{port} 超时"))?
+        .map_err(|e| format!("连接 {host}:{port} 失败：{e}"))
+}
+
 /// 探测 host:port 是否可达：代理开启时按相同分流规则决定走 SOCKS5 还是直连；未开启时纯直连。
 pub async fn probe_tcp(host: &str, port: u16) -> bool {
     if let Some(mgr) = MANAGER.get() {
