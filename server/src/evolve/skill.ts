@@ -25,6 +25,7 @@ export const EVOLVE_SKILL_DIRS: Readonly<Record<string, string>> = {
   'cosyee:video': 'video',
   'cosyee:ship': 'ship',
   'cosyee:2fa': 'twofa',
+  'cosyee:delegate-probe': 'delegateProbe',
   'cosyee:skill-evolve': 'evolve',
 };
 

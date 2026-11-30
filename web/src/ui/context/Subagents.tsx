@@ -187,6 +187,16 @@ const APPEAR_MS = 220;
  * 用 Web Animations 而不是带「减少动效」降级的 CSS 类（不随该设置关闭）；挂载时就在的不播。
  * gap = 父级 flex 间距，收起时用负外边距一起收掉，卸载时不跳。
  */
+const PROBE_BACKEND_LABEL: Record<string, string> = {
+  claude: 'Claude',
+  agy: 'Antigravity',
+  codex: 'Codex',
+  codebuddy: 'CodeBuddy',
+  dsh: 'DeepSeek',
+  pi: 'Pi',
+  kirocli: 'Kiro CLI',
+};
+
 function Appear({ show, gap, children }: { show: boolean; gap: string; children: ReactNode }) {
   const [mounted, setMounted] = useState(show);
   if (show && !mounted) setMounted(true);
@@ -707,6 +717,9 @@ export function Subagents({
     ? (defaultStatus.reason ?? '路线不可用')
     : null;
 
+  // 装的 CLI 自上次探测启动成本后升级了的委派后端（只在委派模式提醒）
+  const probeStale = config.mode === 'delegate' ? (state.probeStale ?? []) : [];
+
   // 收起时标题右侧摘要
   const nativeLabel = menuModelLabel(config.native.model, modelList, modelMap);
   const delegateExtraParts = [defaultSummary.accountLabel, defaultSummary.modelText].filter(Boolean);
@@ -814,6 +827,22 @@ export function Subagents({
                     : '跟随默认路线的子代理可能派发失败，可换一个默认账号。'}
                 </span>
               )}
+            </span>
+          </div>
+        </Appear>
+
+        <Appear show={probeStale.length > 0} gap="var(--sp-2)">
+          <div className="cz-sub__banner" role="status" style={{ '--warn': 'var(--accent)' } as React.CSSProperties}>
+            <Icon name="info" size={14} />
+            <span className="cz-sub__banner-text">
+              <strong>CLI 已更新</strong>
+              <span>
+                {' · '}
+                {probeStale.map((p) => `${PROBE_BACKEND_LABEL[p.backend] ?? p.backend} ${p.from} → ${p.to}`).join('、')}
+              </span>
+              <span style={{ display: 'block' }}>
+                工具清单可能变了，可在对话里运行 <code>/cosyee:delegate-probe</code> 重新测量启动成本并调整禁用名单。
+              </span>
             </span>
           </div>
         </Appear>

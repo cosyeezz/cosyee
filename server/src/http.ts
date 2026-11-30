@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
-import { EXEC_CODE_LIMIT, SKILL_MODES, isCosyeeSkill, snippetShell, type Account, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, type DelegateBackendId, type LedgerBackend, type LedgerWindowKind, type SessionSummary, type SkillMode, type ToolProfilePatch, type ToolStats, type CompactStats, type PreviewInfo, type PriceTable, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings } from '@cosyee/shared';
+import { EXEC_CODE_LIMIT, SKILL_MODES, isCosyeeSkill, snippetShell, type Account, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, isDelegateBackendId, type DelegateBackendId, type SubagentState, type LedgerBackend, type LedgerWindowKind, type SessionSummary, type SkillMode, type ToolProfilePatch, type ToolStats, type CompactStats, type PreviewInfo, type PriceTable, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings } from '@cosyee/shared';
 import type { AgyAccounts } from './accounts/agy.js';
 import type { CodeBuddyAccounts } from './accounts/codebuddy.js';
 import type { DshAccounts } from './accounts/dsh.js';
@@ -81,6 +81,8 @@ export interface HttpDeps {
   cliModels?: { get(refresh: boolean, session?: string | null, account?: string | null): Promise<CliModelList | null> };
   /** 委派后端的可用模型；不传则 GET /api/delegate/models 返回 404（旧测试） */
   delegateModels?: (cwd: string, refresh: boolean, backend: DelegateBackendId, account: string | null) => Promise<DelegateModelList>;
+  /** 各委派后端现在装的 CLI 版本（未安装 / 读不到为 null）：对比上次探测启动成本时的版本 */
+  delegateVersions?: () => Promise<Partial<Record<DelegateBackendId, string | null>>>;
   store: StateStore;
   previews: Previews;
   pins: Pins;
@@ -270,6 +272,17 @@ export function createHandler(deps: HttpDeps) {
       () => {},
     );
     return run;
+  };
+
+  /** 子代理状态带上「CLI 版本自上次探测后变了」的后端；读版本失败不影响主体 */
+  const withProbeStale = async (state: SubagentState): Promise<SubagentState> => {
+    if (!deps.delegateVersions) return state;
+    try {
+      const stale = deps.store.delegateProbeStale(await deps.delegateVersions());
+      return stale.length ? { ...state, probeStale: stale } : state;
+    } catch {
+      return state;
+    }
   };
 
   async function accountRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string): Promise<void> {
@@ -1330,6 +1343,17 @@ export function createHandler(deps: HttpDeps) {
       return sendJson(res, 200, { ok: true, window });
     }
 
+    // 探测完某个后端的启动成本后记下它现在的 CLI 版本（版本变了时面板提醒重新探测）
+    if (method === 'POST' && p === '/api/delegate/agent/probe') {
+      const body = await readJson(req);
+      if (!isDelegateBackendId(body.backend)) throw new HttpError(400, 'backend 不合法');
+      const version = (await deps.delegateVersions?.())?.[body.backend] ?? null;
+      if (!version) throw new HttpError(409, '读不到该后端的 CLI 版本（未安装？）');
+      const rec = deps.store.recordDelegateProbe(body.backend, version);
+      deps.manager.notifySubagents();
+      return sendJson(res, 200, { ok: true, data: { backend: body.backend, ...rec } });
+    }
+
     // 委派禁用名单覆盖：GET 看默认 / 覆盖 / 生效；POST 整体替换覆盖（新起的委派进程生效）
     if (p === '/api/delegate/agent/tuning') {
       if (method === 'GET') return sendJson(res, 200, { ok: true, data: delegateTuningView(deps.store.getDelegateTuning()) });
@@ -1346,13 +1370,13 @@ export function createHandler(deps: HttpDeps) {
       if (method === 'GET') {
         const rawSid = q.get('sessionId');
         if (rawSid !== null && rawSid !== '' && !isSafe(rawSid)) throw new HttpError(400, 'sessionId 不合法');
-        return sendJson(res, 200, deps.manager.subagentState(cwd, rawSid || undefined));
+        return sendJson(res, 200, await withProbeStale(deps.manager.subagentState(cwd, rawSid || undefined)));
       }
       if (method === 'POST') {
         const config = parseSubagents(await readJson(req));
         if (!config) throw new HttpError(400, '子代理配置不合法');
         const state = await serializeDeny(() => deps.manager.setSubagents(config, cwd));
-        return sendJson(res, 200, { ok: true, state });
+        return sendJson(res, 200, { ok: true, state: await withProbeStale(state) });
       }
     }
 
@@ -1380,7 +1404,7 @@ export function createHandler(deps: HttpDeps) {
       const result = await serializeDeny(() =>
         deps.manager.applyToolProfile(body.patch as ToolProfilePatch, apply, sessionId, cwd),
       );
-      return sendJson(res, 200, { ok: true, ...result });
+      return sendJson(res, 200, { ok: true, ...result, state: await withProbeStale(result.state) });
     }
     if (method === 'GET' && p === '/api/delegate/models' && deps.delegateModels) {
       const raw = q.get('cwd');

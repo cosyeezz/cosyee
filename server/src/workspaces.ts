@@ -1,7 +1,7 @@
 // 工作空间列表与持久化：~/.cosyee/state.json = { workspaces, current, unread }，原子写。
 import fs from 'node:fs';
 import path from 'node:path';
-import { DEFAULT_SUBAGENTS, DEFAULT_VIDEO_SETTINGS, DELEGATE_BACKEND_IDS, sanitizeDelegateTuning, type DelegateTuning, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SUBAGENT_MODES, isCosyeeSkill, type AccountMode, type DelegateBackendId, type DelegateEffort, type Effort, type ModelAlias, type SessionConfig, type SkillMode, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentTypeOverrides, type ToolProfile, type VideoSettings, type Workspace } from '@cosyee/shared';
+import { DEFAULT_SUBAGENTS, DEFAULT_VIDEO_SETTINGS, DELEGATE_BACKEND_IDS, sanitizeDelegateTuning, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SUBAGENT_MODES, isCosyeeSkill, type AccountMode, type DelegateBackendId, type DelegateEffort, type Effort, type ModelAlias, type SessionConfig, type SkillMode, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentTypeOverrides, type ToolProfile, type VideoSettings, type Workspace } from '@cosyee/shared';
 import { DEFAULT_EVOLVE_SKILLS } from './evolve/skill.js';
 import { cosyeeHome, isSafeId, normalizeDir, pathKey } from './paths.js';
 import { ToolProfiles, type ToolProfileState } from './toolProfiles.js';
@@ -83,6 +83,8 @@ export interface PersistedState {
   video?: VideoSettings;
   /** 委派各后端禁用名单的覆盖（默认在代码里；最终 = 默认 ∪ extraDenied − allowed） */
   delegateTuning?: DelegateTuning;
+  /** 各委派后端上次探测启动成本时的 CLI 版本；第一次见到某个后端时直接记下当前版本当基线 */
+  delegateProbe?: Partial<Record<DelegateBackendId, DelegateProbeRecord>>;
 }
 
 export interface StoredAccount {
@@ -155,6 +157,20 @@ function validVideoProxy(v: unknown): string | null {
 
 function validVideoInt(v: unknown, min: number, max: number): number | null {
   return typeof v === 'number' && Number.isInteger(v) && v >= min && v <= max ? v : null;
+}
+
+/** 校验各委派后端的探测版本记录 */
+export function sanitizeDelegateProbe(v: unknown): Partial<Record<DelegateBackendId, DelegateProbeRecord>> {
+  const out: Partial<Record<DelegateBackendId, DelegateProbeRecord>> = {};
+  if (!isPlainObj(v)) return out;
+  for (const id of DELEGATE_BACKEND_IDS) {
+    const r = v[id];
+    if (!isPlainObj(r)) continue;
+    if (typeof r.version !== 'string' || !r.version.trim() || r.version.length > 100) continue;
+    if (typeof r.at !== 'number' || !Number.isFinite(r.at)) continue;
+    out[id] = { version: r.version.trim(), at: r.at };
+  }
+  return out;
 }
 
 /** 校验并合并视频理解设置；未提供的字段沿用 current，非法值回落默认 */
@@ -325,7 +341,7 @@ const IDENTITY_HASH_RE = /^[0-9a-f]{64}$/;
 function emptyState(): PersistedState {
   const subagents = structuredClone(DEFAULT_SUBAGENTS);
   const profiles = ToolProfiles.migrate({ subagents, disabledTools: [], disabledAgents: [] });
-  return { workspaces: [], current: null, unread: {}, defaults: null, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveSkills: [...DEFAULT_EVOLVE_SKILLS], sessionConfigs: {}, forks: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, mode: 'switch', sessions: {}, subagent: { claude: 'default' } }, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, delegateTuning: { extraDenied: {}, allowed: {} } };
+  return { workspaces: [], current: null, unread: {}, defaults: null, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveSkills: [...DEFAULT_EVOLVE_SKILLS], sessionConfigs: {}, forks: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, mode: 'switch', sessions: {}, subagent: { claude: 'default' } }, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {} };
 }
 
 function entries(v: unknown): [string, Record<string, unknown>][] {
@@ -467,6 +483,7 @@ function sanitize(raw: unknown): PersistedState {
   s.disabledAgents = [...curProf.disabledAgents];
   s.video = sanitizeVideoSettings(o.video, DEFAULT_VIDEO_SETTINGS);
   s.delegateTuning = sanitizeDelegateTuning(o.delegateTuning);
+  s.delegateProbe = sanitizeDelegateProbe(o.delegateProbe);
   const acc = o.accounts as Record<string, unknown> | undefined;
   if (acc && typeof acc === 'object') {
     if (Array.isArray(acc.list)) {
@@ -696,6 +713,37 @@ export class StateStore {
     this.data.delegateTuning = next;
     this.save();
     return structuredClone(next);
+  }
+
+  /**
+   * 对比各委派后端现在装的 CLI 版本与上次探测时的版本，返回变了的。
+   * 没记录过的后端把当前版本记为基线（不提醒）；version 为 null（未安装 / 读不到）的跳过。
+   */
+  delegateProbeStale(versions: Partial<Record<DelegateBackendId, string | null>>, now = Date.now()): DelegateProbeStale[] {
+    const rec = (this.data.delegateProbe ??= {});
+    const out: DelegateProbeStale[] = [];
+    let changed = false;
+    for (const id of DELEGATE_BACKEND_IDS) {
+      const v = versions[id];
+      if (!v) continue;
+      const r = rec[id];
+      if (!r) {
+        rec[id] = { version: v, at: now };
+        changed = true;
+      } else if (r.version !== v) {
+        out.push({ backend: id, from: r.version, to: v });
+      }
+    }
+    if (changed) this.save();
+    return out;
+  }
+
+  /** 探测完某个后端后记下当前版本 */
+  recordDelegateProbe(backend: DelegateBackendId, version: string, now = Date.now()): DelegateProbeRecord {
+    const r = { version, at: now };
+    (this.data.delegateProbe ??= {})[backend] = r;
+    this.save();
+    return { ...r };
   }
 
   /** 修改后调用，异步原子落盘（不阻塞调用方）。 */

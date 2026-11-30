@@ -192,6 +192,8 @@ export interface SkillStore {
 const OFFICIAL_BROWSER_SKILL = 'agent-browser';
 /** 内置 2FA skill：默认设为仅手动触发（用户可在技能面板里改） */
 const BUILTIN_TWOFA_SKILL = 'cosyee:2fa';
+/** 默认手动的内置 skill：模型看不到，只能 /名字 调用（用户在面板里改过就以改过的为准） */
+const BUILTIN_MANUAL_SKILLS = [BUILTIN_TWOFA_SKILL, 'cosyee:delegate-probe'] as const;
 const MCP_PENDING_RETRY_MS = 3000;
 const MCP_PENDING_RETRIES = 5;
 
@@ -1308,7 +1310,7 @@ export class Manager {
   }
 
   /**
-   * 下发给某个会话的完整 skill 状态：Cosyee 保存的 + 默认关掉的官方 agent-browser skill + 默认手动的 cosyee:2fa
+   * 下发给某个会话的完整 skill 状态：Cosyee 保存的 + 默认关掉的官方 agent-browser skill + 默认手动的 cosyee:2fa / cosyee:delegate-probe
    * （只补用户没设过的；不存进设置，用户在面板里改过就以用户的为准）。
    */
   private skillModes(sessionId: string, cwd: string | null): Record<string, SkillMode> {
@@ -1322,8 +1324,8 @@ export class Manager {
         if (skillBase(d.name) === OFFICIAL_BROWSER_SKILL && !(d.name in stored)) out[d.name] = 'off';
       }
     }
-    if (this.pluginDir && !(BUILTIN_TWOFA_SKILL in stored)) {
-      out[BUILTIN_TWOFA_SKILL] = 'user-invocable-only';
+    if (this.pluginDir) {
+      for (const n of BUILTIN_MANUAL_SKILLS) if (!(n in stored)) out[n] = 'user-invocable-only';
     }
     return out;
   }

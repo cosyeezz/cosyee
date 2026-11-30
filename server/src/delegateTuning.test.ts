@@ -113,3 +113,73 @@ describe('持久化与视图', () => {
     }
   });
 });
+
+describe('探测版本记录（P2）', () => {
+  it('首次见到记基线不提醒，版本变了才提醒，记录后消失', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'test-probe-state-'));
+    try {
+      const file = path.join(dir, 'state.json');
+      const store = new StateStore(file);
+      expect(store.delegateProbeStale({ codex: '0.172.0', agy: null }, 1)).toEqual([]);
+      expect(store.delegateProbeStale({ codex: '0.173.0' }, 2)).toEqual([{ backend: 'codex', from: '0.172.0', to: '0.173.0' }]);
+      store.recordDelegateProbe('codex', '0.173.0', 3);
+      expect(store.delegateProbeStale({ codex: '0.173.0' }, 4)).toEqual([]);
+      await store.idle();
+      expect(new StateStore(file).state.delegateProbe).toEqual({ codex: { version: '0.173.0', at: 3 } });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('agent 接口 /api/delegate/agent/*', () => {
+  it('agent 令牌可读写覆盖、记录探测版本；子代理状态带上版本变化', async () => {
+    const { createHandler } = await import('./http.js');
+    const http = await import('node:http');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'test-tuning-http-'));
+    const store = new StateStore(path.join(dir, 'state.json'));
+    let codexVersion = '0.172.0';
+    let notified = 0;
+    const AGENT = 'agent-token';
+    let port = 0;
+    const handler = createHandler({
+      port: () => port,
+      version: '0.0.0',
+      webDist: null,
+      authToken: 'main-token',
+      agentToken: AGENT,
+      store,
+      manager: { notifySubagents: () => { notified++; }, subagentState: () => ({ config: {}, effective: 'native', accounts: [], routeFallbacks: {} }) },
+      delegateVersions: async () => ({ codex: codexVersion, agy: null }),
+    } as unknown as Parameters<typeof createHandler>[0]);
+    const server = http.createServer((req, res) => void handler(req, res));
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    port = (server.address() as { port: number }).port;
+    const u = `http://127.0.0.1:${port}`;
+    const h = { 'x-cosyee-agent-token': AGENT, 'content-type': 'application/json' };
+    try {
+      expect((await fetch(`${u}/api/delegate/agent/tuning`, { headers: { 'x-cosyee-agent-token': 'bad' } })).status).toBe(403);
+      const got = (await (await fetch(`${u}/api/delegate/agent/tuning`, { headers: h })).json()) as { data: ReturnType<typeof delegateTuningView> };
+      expect(got.data.backends.claude!.effective).toEqual([...CLAUDE_DELEGATE_DISALLOWED_TOOLS]);
+      const set = await fetch(`${u}/api/delegate/agent/tuning`, { method: 'POST', headers: h, body: JSON.stringify({ extraDenied: { codex: ['web_search'] }, allowed: {} }) });
+      expect(set.status).toBe(200);
+      expect(getDelegateTuning().extraDenied.codex).toEqual(['web_search']);
+      expect(store.getDelegateTuning().extraDenied.codex).toEqual(['web_search']);
+
+      // 子代理状态：第一次记基线，升级后提醒，探测记录后消失
+      const sub = async () => (await (await fetch(`${u}/api/subagents`, { headers: { authorization: 'Bearer main-token', 'x-cosyee-token': 'main-token' } })).json()) as { probeStale?: unknown };
+      expect((await sub()).probeStale).toBeUndefined();
+      codexVersion = '0.173.0';
+      expect((await sub()).probeStale).toEqual([{ backend: 'codex', from: '0.172.0', to: '0.173.0' }]);
+      expect((await fetch(`${u}/api/delegate/agent/probe`, { method: 'POST', headers: h, body: JSON.stringify({ backend: 'agy' }) })).status).toBe(409);
+      const pr = await fetch(`${u}/api/delegate/agent/probe`, { method: 'POST', headers: h, body: JSON.stringify({ backend: 'codex' }) });
+      expect(pr.status).toBe(200);
+      expect(notified).toBe(1);
+      expect((await sub()).probeStale).toBeUndefined();
+    } finally {
+      server.close();
+      await store.idle();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

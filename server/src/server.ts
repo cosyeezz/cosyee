@@ -6,7 +6,7 @@ import net from 'node:net';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { KIROCLI_NOT_INSTALLED, type ClientMsg, type PriceTable, type ServerMsg, type SubagentAccountOption } from '@cosyee/shared';
+import { isDelegateBackendId, KIROCLI_NOT_INSTALLED, type ClientMsg, type DelegateBackendId, type PriceTable, type ServerMsg, type SubagentAccountOption } from '@cosyee/shared';
 import { WebSocket, WebSocketServer } from 'ws';
 import { AccountProvider } from './account.js';
 import { AgyAccounts } from './accounts/agy.js';
@@ -51,6 +51,7 @@ import { FfmpegEngine } from './video/ffmpegEngine.js';
 import { YtdlpEngine } from './video/ytdlpEngine.js';
 import { VideoService } from './video/service.js';
 import { ensureVideoPlugin } from './video/skill.js';
+import { ensureDelegateProbePlugin } from './delegateProbe/skill.js';
 import { createCodexAdapter } from './components/codex.js';
 import { createPiAdapter } from './components/pi.js';
 import { createKiroAdapter } from './components/kiro.js';
@@ -436,6 +437,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     renderSafely('2fa', () => ensureTwoFaPlugin({ pluginDir, evolveFooter: evolveFooterFor(pluginDir, 'cosyee:2fa') }));
     renderSafely('ship', () => ensureShipPlugin({ pluginDir, evolveFooter: evolveFooterFor(pluginDir, 'cosyee:ship') }));
     renderSafely('video', () => ensureVideoPlugin({ pluginDir, evolveFooter: evolveFooterFor(pluginDir, 'cosyee:video') }));
+    renderSafely('delegate-probe', () => ensureDelegateProbePlugin({ pluginDir, evolveFooter: evolveFooterFor(pluginDir, 'cosyee:delegate-probe') }));
     renderSafely('skill-evolve', () =>
       ensureEvolvePlugin({ pluginDir, repoRoot: sourceRepo, skills: sourceRepo ? getEvolveSkills() : undefined }),
     );
@@ -952,6 +954,13 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   });
   const terminals = new TerminalManager({ workspaces, dataDir: dataHome });
   const handler = createHandler({
+    delegateVersions: async () => {
+      const out: Partial<Record<DelegateBackendId, string | null>> = {};
+      for (const c of (await components.list()).list) {
+        if (isDelegateBackendId(c.id)) out[c.id] = c.installed ? c.version : null;
+      }
+      return out;
+    },
     delegateModels: (cwd, refresh, backend, account) =>
       ({ claude: claudeBackend, agy: agyBackend, codex: codexBackend, codebuddy: codebuddyBackend, dsh: dshBackend, pi: piBackend, kirocli: kirocliBackend } as const)[backend].models({ cwd, refresh, ...(account ? { accountId: account } : {}) }),
     port: () => actualPort,

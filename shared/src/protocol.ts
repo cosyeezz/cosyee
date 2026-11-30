@@ -309,6 +309,23 @@ export interface SubagentState {
   disabledAgents?: string[];
   /** effective 与 config.mode 不同（退回原生）时的原因，给界面直接显示，如「默认账号未登录」「委派工具已在工具面板停用」 */
   fallbackReason?: string;
+  /** 上次探测启动成本之后 CLI 版本变了的委派后端（面板提醒运行探测 skill）；没有时不带 */
+  probeStale?: DelegateProbeStale[];
+}
+
+/** 委派后端 CLI 版本与上次探测时不同 */
+export interface DelegateProbeStale {
+  backend: DelegateBackendId;
+  /** 上次探测时的版本 */
+  from: string;
+  /** 现在装的版本 */
+  to: string;
+}
+
+/** 某个委派后端上次探测启动成本时的 CLI 版本（state.json delegateProbe） */
+export interface DelegateProbeRecord {
+  version: string;
+  at: number;
 }
 
 /** 委派后端的一个基础模型；efforts 为空 = 不分思考强度 */

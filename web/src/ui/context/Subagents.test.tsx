@@ -357,6 +357,16 @@ describe('子代理 · 路线可用性标注', () => {
     expect(host.querySelector('.cz-sub__route-head')!.textContent).toBe('默认路线');
   });
 
+  it('CLI 自上次探测后升级：委派模式提示重新探测，原生模式不提示', () => {
+    const probeStale = [{ backend: 'codex' as const, from: '0.172.0', to: '0.173.0' }, { backend: 'agy' as const, from: '1.2', to: '1.3' }];
+    const p = mount({ state: mkState({ config: cfg, agents: sampleTypes, probeStale }) });
+    const banner = host.querySelector('.cz-sub__banner[role="status"]')!;
+    expect(banner.textContent).toContain('CLI 已更新 · Codex 0.172.0 → 0.173.0、Antigravity 1.2 → 1.3');
+    expect(banner.textContent).toContain('/cosyee:delegate-probe');
+    rerender(p, mkState({ config: { ...cfg, mode: 'native' }, agents: sampleTypes, probeStale }));
+    expect(host.querySelector('.cz-sub__banner')).toBeNull();
+  });
+
   it('退回原生时只有一条警示，同时带默认路线原因与另外的退回原因；原生模式不提示', () => {
     const routeStatus = { default: { ok: false, reason: 'Claude 账号未登录' } };
     const p = mount({
