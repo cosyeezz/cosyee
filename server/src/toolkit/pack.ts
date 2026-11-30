@@ -51,6 +51,8 @@ export const toolkitPack: PackDef = {
   ],
   deps: [nodeDep, rtkDep],
   baseDeps: ['rtk'],
+  // rtk 的 hook 由会话经 SDK 注册，不提示去装全局 hook
+  env: () => ({ RTK_SUPPRESS_HOOK_WARNING: '1' }),
   commands: {
     ctx7: { npm: ['ctx7'] },
   },

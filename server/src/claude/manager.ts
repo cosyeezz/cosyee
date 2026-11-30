@@ -197,6 +197,11 @@ const OFFICIAL_BROWSER_SKILL = 'agent-browser';
 const BUILTIN_TWOFA_SKILL = 'cosyee:2fa';
 /** 默认手动的内置 skill：模型看不到，只能 /名字 调用（用户在面板里改过就以改过的为准） */
 const BUILTIN_MANUAL_SKILLS = [BUILTIN_TWOFA_SKILL, 'cosyee:delegate-probe'] as const;
+/** 管理包已整合的上游 skill 名：包开着时同名的外部 skill 默认关闭 */
+const PACK_OVERLAP_SKILLS: Record<string, readonly string[]> = {
+  'cosyee:offices': ['docx', 'pdf', 'pptx', 'xlsx', 'markitdown', 'mineru'],
+  'cosyee:toolkit': ['find-docs', 'context7'],
+};
 const MCP_PENDING_RETRY_MS = 3000;
 const MCP_PENDING_RETRIES = 5;
 
@@ -1332,6 +1337,13 @@ export class Manager {
     }
     if (this.pluginDir) {
       for (const n of BUILTIN_MANUAL_SKILLS) if (!(n in stored)) out[n] = 'user-invocable-only';
+    }
+    // 管理包开着时，和它子 skill 同名的外部 skill（云端同步的 anthropic-skills:xlsx、插件或全局装的 find-docs 等）默认关掉，免得重复
+    const overlap = new Set<string>();
+    for (const [pack, subs] of Object.entries(PACK_OVERLAP_SKILLS)) if (out[pack] !== 'off') for (const s of subs) overlap.add(s);
+    if (overlap.size) {
+      const names = [...(this.scanDiskSkills(sessionId, cwd) ?? []).map((d) => d.name), ...this.scanSyncedSkills(sessionId).keys()];
+      for (const n of names) if (!n.startsWith('cosyee:') && overlap.has(skillBase(n)) && !(n in stored)) out[n] = 'off';
     }
     return out;
   }

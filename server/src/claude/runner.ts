@@ -731,6 +731,8 @@ export class Runner {
       if (rtk) {
         const key = Object.keys(env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH';
         env[key] = [path.dirname(rtk), env[key]].filter(Boolean).join(path.delimiter);
+        // hook 由我们通过 SDK 注册，rtk 查不到全局 hook 会在输出里提示 `rtk init -g`，关掉以免模型照做
+        env.RTK_SUPPRESS_HOOK_WARNING = '1';
       }
     } catch { /* 查不到就不加 */ }
     const startProfileId = this.getProfileId?.() ?? null;

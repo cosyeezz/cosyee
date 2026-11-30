@@ -6,9 +6,10 @@ import { Manager } from './claude/manager.js';
 describe('官方 agent-browser skill 默认关闭', () => {
   // 内置 skill（cosyee:browser、cosyee:ship…）没设过时下发为「开」
   const ON = Object.fromEntries(BUILTIN_SKILLS.map((n) => [n, 'on']));
-  const make = (stored: Record<string, SkillMode> | null, disk: string[]) => {
+  const make = (stored: Record<string, SkillMode> | null, disk: string[], synced: string[] = []) => {
     const m = new Manager((stored ? { skills: { get: () => stored } } : {}) as never) as any;
     m.scanDiskSkills = () => disk.map((name) => ({ name }));
+    m.scanSyncedSkills = () => new Map(synced.map((n) => [n, `/s/${n}`]));
     return (): Record<string, SkillMode> => m.skillModes('sid', '/w');
   };
 
@@ -27,8 +28,27 @@ describe('官方 agent-browser skill 默认关闭', () => {
   });
 
   it('磁盘上没有不加；没有 skill 设置存储时不改', () => {
-    expect(make({}, ['pdf'])()).toEqual({ ...ON });
+    expect(make({}, ['foo'])()).toEqual({ ...ON });
     expect(make(null, ['agent-browser'])()).toEqual({ ...ON });
+  });
+
+  it('办公 / 工具包开着时，同名的外部 skill（云端同步、插件、全局）默认关；包关掉或用户设过就不动', () => {
+    const disk = ['pdf', 'document-skills:xlsx', 'find-docs', 'foo'];
+    const synced = ['anthropic-skills:docx', 'anthropic-skills:pdf', 'anthropic-skills:skill-creator'];
+    expect(make({}, disk, synced)()).toEqual({
+      ...ON,
+      pdf: 'off',
+      'document-skills:xlsx': 'off',
+      'find-docs': 'off',
+      'anthropic-skills:docx': 'off',
+      'anthropic-skills:pdf': 'off',
+    });
+    expect(make({ 'cosyee:offices': 'off', 'anthropic-skills:pdf': 'on' }, disk, synced)()).toEqual({
+      ...ON,
+      'cosyee:offices': 'off',
+      'anthropic-skills:pdf': 'on',
+      'find-docs': 'off',
+    });
   });
 
   it('内置的 cosyee:browser 默认开启，存下的「手动」生效，也能改', async () => {
