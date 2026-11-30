@@ -20,7 +20,7 @@
 //   本地模式要走会话级设置 _meta.kiro.settings.compaction = { enabled: true, autoCompactionThreshold }，session/new 和
 //   session/load 都要带（实测少了 enabled: true 仍按 80；回显见 context_usage 帧的 summarizationThreshold）。
 //   每轮 session/prompt 的 _meta.kiro.__autoCompactionThreshold 只在引擎的 sandbox 执行环境读取，本地会被忽略，所以不用。
-import { contextWindowOf, type DelegateModel } from '@cosyee/shared';
+import { contextWindowOf, tunedDenyList, type DelegateModel } from '@cosyee/shared';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Json } from '../transcript.js';
@@ -37,6 +37,7 @@ import {
 import { delegateInstructions } from './codexAppServer.js';
 import { DELEGATE_AUTO_COMPACT_TOKENS } from './compact.js';
 import { resolveKiroCli } from './kirocli.js';
+import { getDelegateTuning } from './tuning.js';
 import { KiroCliUsageAdapter } from './usage/kirocliUsage.js';
 
 export const KIROCLI_LABEL = 'Kiro CLI';
@@ -169,7 +170,7 @@ export function kirocliAgent(prompt: string, model: string): Json {
     prompt,
     tools: '*',
     model,
-    excludedTools: KIROCLI_EXCLUDED_TOOLS,
+    excludedTools: tunedDenyList(KIROCLI_EXCLUDED_TOOLS, 'kirocli', getDelegateTuning()),
   };
 }
 

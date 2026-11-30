@@ -2,7 +2,9 @@
 // 格式与 profiles/<profile>/cordis.patch.yml 相同：顶层 YAML 数组，每项 { id, name?, config?, disabled? }。
 import fs from 'node:fs';
 import path from 'node:path';
+import { tunedDenyList } from '@cosyee/shared';
 import { DELEGATE_AUTO_COMPACT_TOKENS } from './compact.js';
+import { getDelegateTuning } from './tuning.js';
 
 export const DSH_PATCH_FILE = 'cosyee.patch.yml';
 
@@ -79,7 +81,7 @@ export function renderDshPatch(o: { baseUrl?: string | null } = {}): string {
     `    thresholdRatio: ${DSH_COMPACT_THRESHOLD_RATIO}`,
     `    retainRatio: ${DSH_COMPACT_RETAIN_RATIO}`,
   );
-  for (const id of DSH_DISABLED_PLUGINS) lines.push(`- id: ${id}`, '  disabled: true');
+  for (const id of tunedDenyList(DSH_DISABLED_PLUGINS, 'dsh', getDelegateTuning())) lines.push(`- id: ${id}`, '  disabled: true');
   return lines.join('\n') + '\n';
 }
 

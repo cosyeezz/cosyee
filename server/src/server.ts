@@ -82,6 +82,7 @@ import { DotState } from './state.js';
 import { UsageProvider, fetchUsage } from './usage.js';
 import { CliModelsDisk, CliModelsProvider, fetchCliModels, type FetchedModels } from './cliModels.js';
 import { HttpError, StateStore, Workspaces } from './workspaces.js';
+import { setDelegateTuning } from './delegate/tuning.js';
 import { Speech } from './speech/index.js';
 import { TwoFaService } from './twofa/index.js';
 import { ensureTwoFaPlugin } from './twofa/skill.js';
@@ -180,6 +181,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const webDist = opts.webDist === undefined ? findWebDist() : opts.webDist;
 
   const store = new StateStore(opts.stateFile);
+  setDelegateTuning(store.getDelegateTuning());
   const workspaces = new Workspaces(store);
   const dots = new DotState(store);
   const sessions = new Sessions(dots);

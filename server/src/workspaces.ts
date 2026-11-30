@@ -1,7 +1,7 @@
 // 工作空间列表与持久化：~/.cosyee/state.json = { workspaces, current, unread }，原子写。
 import fs from 'node:fs';
 import path from 'node:path';
-import { DEFAULT_SUBAGENTS, DEFAULT_VIDEO_SETTINGS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SUBAGENT_MODES, isCosyeeSkill, type AccountMode, type DelegateBackendId, type DelegateEffort, type Effort, type ModelAlias, type SessionConfig, type SkillMode, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentTypeOverrides, type ToolProfile, type VideoSettings, type Workspace } from '@cosyee/shared';
+import { DEFAULT_SUBAGENTS, DEFAULT_VIDEO_SETTINGS, DELEGATE_BACKEND_IDS, sanitizeDelegateTuning, type DelegateTuning, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SUBAGENT_MODES, isCosyeeSkill, type AccountMode, type DelegateBackendId, type DelegateEffort, type Effort, type ModelAlias, type SessionConfig, type SkillMode, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentTypeOverrides, type ToolProfile, type VideoSettings, type Workspace } from '@cosyee/shared';
 import { DEFAULT_EVOLVE_SKILLS } from './evolve/skill.js';
 import { cosyeeHome, isSafeId, normalizeDir, pathKey } from './paths.js';
 import { ToolProfiles, type ToolProfileState } from './toolProfiles.js';
@@ -81,6 +81,8 @@ export interface PersistedState {
   inflight: Record<string, { cwd: string; at: number }>;
   /** 视频理解设置（代理、时长上限、每日上限） */
   video?: VideoSettings;
+  /** 委派各后端禁用名单的覆盖（默认在代码里；最终 = 默认 ∪ extraDenied − allowed） */
+  delegateTuning?: DelegateTuning;
 }
 
 export interface StoredAccount {
@@ -323,7 +325,7 @@ const IDENTITY_HASH_RE = /^[0-9a-f]{64}$/;
 function emptyState(): PersistedState {
   const subagents = structuredClone(DEFAULT_SUBAGENTS);
   const profiles = ToolProfiles.migrate({ subagents, disabledTools: [], disabledAgents: [] });
-  return { workspaces: [], current: null, unread: {}, defaults: null, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveSkills: [...DEFAULT_EVOLVE_SKILLS], sessionConfigs: {}, forks: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, mode: 'switch', sessions: {}, subagent: { claude: 'default' } }, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS } };
+  return { workspaces: [], current: null, unread: {}, defaults: null, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveSkills: [...DEFAULT_EVOLVE_SKILLS], sessionConfigs: {}, forks: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, mode: 'switch', sessions: {}, subagent: { claude: 'default' } }, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, delegateTuning: { extraDenied: {}, allowed: {} } };
 }
 
 function entries(v: unknown): [string, Record<string, unknown>][] {
@@ -464,6 +466,7 @@ function sanitize(raw: unknown): PersistedState {
   s.disabledTools = [...curProf.disabledTools];
   s.disabledAgents = [...curProf.disabledAgents];
   s.video = sanitizeVideoSettings(o.video, DEFAULT_VIDEO_SETTINGS);
+  s.delegateTuning = sanitizeDelegateTuning(o.delegateTuning);
   const acc = o.accounts as Record<string, unknown> | undefined;
   if (acc && typeof acc === 'object') {
     if (Array.isArray(acc.list)) {
@@ -680,6 +683,19 @@ export class StateStore {
     this.data.video = next;
     this.save();
     return { ...next };
+  }
+
+  /** 读取委派禁用名单覆盖（副本） */
+  getDelegateTuning(): DelegateTuning {
+    return structuredClone(sanitizeDelegateTuning(this.data.delegateTuning));
+  }
+
+  /** 整体替换委派禁用名单覆盖（校验后原子落盘） */
+  setDelegateTuning(t: unknown): DelegateTuning {
+    const next = sanitizeDelegateTuning(t);
+    this.data.delegateTuning = next;
+    this.save();
+    return structuredClone(next);
   }
 
   /** 修改后调用，异步原子落盘（不阻塞调用方）。 */

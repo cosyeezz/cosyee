@@ -22,6 +22,8 @@ import { mentionForms, openDownload, openRaw, previewFile, resolveForAction, typ
 import { gitBranch } from './git.js';
 import { baseClaudeHome, isSafeId, normalizeDir, pathKey } from './paths.js';
 import { readSkillContent } from './skillsDisk.js';
+import { setDelegateTuning } from './delegate/tuning.js';
+import { delegateTuningView } from './delegate/tuningView.js';
 import { PASTE_LIMIT, PasteTypeError, pasteTarget, savePaste } from './pastes.js';
 import { saveUpload, uploadTarget } from './uploads.js';
 import { type PickMode, pick, supportsMixed } from './picker/index.js';
@@ -1328,6 +1330,16 @@ export function createHandler(deps: HttpDeps) {
       return sendJson(res, 200, { ok: true, window });
     }
 
+    // 委派禁用名单覆盖：GET 看默认 / 覆盖 / 生效；POST 整体替换覆盖（新起的委派进程生效）
+    if (p === '/api/delegate/agent/tuning') {
+      if (method === 'GET') return sendJson(res, 200, { ok: true, data: delegateTuningView(deps.store.getDelegateTuning()) });
+      if (method === 'POST') {
+        const next = deps.store.setDelegateTuning(await readJson(req));
+        setDelegateTuning(next);
+        return sendJson(res, 200, { ok: true, data: delegateTuningView(next) });
+      }
+    }
+
     // 子代理配置与状态（全局：native / delegate 及各路线配置）；提交后对运行中的会话立即推送 deny
     if (p === '/api/subagents') {
       const cwd = q.get('cwd');
@@ -1797,7 +1809,7 @@ export function createHandler(deps: HttpDeps) {
         return;
       }
       // 令牌放最前面：没带令牌的请求不暴露任何其它信息（请求头或 cookie 任一匹配即可）。
-      // Agent 令牌（x-cosyee-agent-token）只允许访问 /api/2fa/agent/*、/api/video/agent/* 与 /api/browser/agent/*，不能用于其它路由。
+      // Agent 令牌（x-cosyee-agent-token）只允许访问 /api/2fa/agent/*、/api/video/agent/*、/api/browser/agent/* 与 /api/delegate/agent/*，不能用于其它路由。
       const isAgentRoute = AGENT_ROUTE_PREFIXES.some((prefix) => url.pathname.startsWith(prefix));
       const agentHeader = req.headers['x-cosyee-agent-token'];
       if (isAgentRoute) {
@@ -1834,7 +1846,7 @@ function isSafe(id: string): boolean {
   return /^[A-Za-z0-9_-]{1,80}$/.test(id);
 }
 
-const AGENT_ROUTE_PREFIXES = ['/api/2fa/agent/', '/api/video/agent/', '/api/browser/agent/'] as const;
+const AGENT_ROUTE_PREFIXES = ['/api/2fa/agent/', '/api/video/agent/', '/api/browser/agent/', '/api/delegate/agent/'] as const;
 
 export type ParsedRange = { start: number; end: number } | 'invalid' | null;
 

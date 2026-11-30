@@ -2,7 +2,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { tunedAllowList } from '@cosyee/shared';
 import { cleanEnv } from '../claude/bin.js';
+import { getDelegateTuning } from '../delegate/tuning.js';
 
 export const AGY_DELEGATE_AGENT_NAME = 'delegate';
 
@@ -14,16 +16,19 @@ export const AGY_DELEGATE_AGENT_TOOLS = [
   'search_web',
 ] as const;
 
-const AGY_DELEGATE_AGENT_CONTENT = [
-  '---',
-  `name: ${AGY_DELEGATE_AGENT_NAME}`,
-  'description: General-purpose delegated task agent.',
-  `tools: [${AGY_DELEGATE_AGENT_TOOLS.join(', ')}]`,
-  '---',
-  '',
-  'Execute the assigned task directly using the available tools.',
-  '',
-].join('\n');
+/** 子代理定义文件内容：工具表 = 默认 ∪ 覆盖放开的 − 覆盖禁用的 */
+export function agyDelegateAgentContent(): string {
+  return [
+    '---',
+    `name: ${AGY_DELEGATE_AGENT_NAME}`,
+    'description: General-purpose delegated task agent.',
+    `tools: [${tunedAllowList(AGY_DELEGATE_AGENT_TOOLS, 'agy', getDelegateTuning()).join(', ')}]`,
+    '---',
+    '',
+    'Execute the assigned task directly using the available tools.',
+    '',
+  ].join('\n');
+}
 
 /**
  * 账号对应的 agy `--gemini-dir` 目录：
@@ -42,14 +47,15 @@ export function agyGeminiDir(dir: string | null): string {
 export function ensureAgyDelegateAgent(geminiDir: string): void {
   const dir = path.join(geminiDir, 'config', 'agents');
   const file = path.join(dir, `${AGY_DELEGATE_AGENT_NAME}.md`);
+  const content = agyDelegateAgentContent();
   try {
     try {
       const st = fs.lstatSync(file);
       if (st.isSymbolicLink() || !st.isFile()) return;
-      if (fs.readFileSync(file, 'utf8') === AGY_DELEGATE_AGENT_CONTENT) return;
+      if (fs.readFileSync(file, 'utf8') === content) return;
     } catch { /* 文件不存在或不可读：继续创建/覆写 */ }
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(file, AGY_DELEGATE_AGENT_CONTENT, 'utf8');
+    fs.writeFileSync(file, content, 'utf8');
   } catch { /* 写不了就算了：不影响进程启动 */ }
 }
 

@@ -10,7 +10,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { tunedDenyList } from '@cosyee/shared';
 import { cleanEnv } from '../claude/bin.js';
+import { getDelegateTuning } from '../delegate/tuning.js';
 import { mkdirPrivate } from './fs.js';
 
 /** 凭据文件名（来自 CLI 的 product.json authentication.id） */
@@ -73,7 +75,7 @@ export function configDirOf(home: string): string {
 }
 
 /**
- * 确保账号的 settings.json 里 permissions.deny 包含 CODEBUDDY_DENIED_TOOLS（保留用户自己加的其它设置）。
+ * 确保账号的 settings.json 里 permissions.deny 包含 CODEBUDDY_DENIED_TOOLS 与覆盖配置追加的、去掉覆盖配置放开的（保留用户自己加的其它设置）。
  * 每次起进程前调用，幂等；写失败不影响启动。
  */
 export function ensureCodeBuddySettings(home: string): void {
@@ -92,9 +94,12 @@ export function ensureCodeBuddySettings(home: string): void {
       ? (cur.permissions as Record<string, unknown>)
       : {};
     const deny = Array.isArray(perms.deny) ? perms.deny.filter((x): x is string => typeof x === 'string') : [];
-    const missing = CODEBUDDY_DENIED_TOOLS.filter((t) => !deny.includes(t));
-    if (!missing.length && cur.permissions === perms) return;
-    const next = { ...cur, permissions: { ...perms, deny: [...deny, ...missing] } };
+    const tuning = getDelegateTuning();
+    const allowed = tuning.allowed.codebuddy ?? [];
+    const missing = tunedDenyList(CODEBUDDY_DENIED_TOOLS, 'codebuddy', tuning).filter((t) => !deny.includes(t));
+    const kept = deny.filter((t) => !allowed.includes(t));
+    if (!missing.length && kept.length === deny.length && cur.permissions === perms) return;
+    const next = { ...cur, permissions: { ...perms, deny: [...kept, ...missing] } };
     fs.writeFileSync(file, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
   } catch { /* 写不了就算了：只影响工具隐藏，委派仍可用 */ }
 }

@@ -3,7 +3,7 @@
 // 用「首次输出看门狗 + 空闲看门狗 + 崩溃重试一次」兜底。线路层是 jsonRpc.ts，事件翻译是 codexEvents.ts。
 import { type ChildProcess, spawn as nodeSpawn } from 'node:child_process';
 import path from 'node:path';
-import type { DelegateModelList, SubagentAvailability } from '@cosyee/shared';
+import { EMPTY_DELEGATE_TUNING, tunedDenyList, type DelegateModelList, type DelegateTuning, type SubagentAvailability } from '@cosyee/shared';
 import { codexAccountArgs, codexAccountEnv, ensureCodexHome } from '../accounts/codex-env.js';
 import { DEFAULT_ID } from '../accounts/index.js';
 import { killTree, killTreeSync, spawnSpec } from '../claude/bin.js';
@@ -13,6 +13,7 @@ import type { Json } from '../transcript.js';
 import { CRASH_RETRY_PREFIX } from './acp.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
 import { safePush } from './usage/index.js';
+import { getDelegateTuning } from './tuning.js';
 import { CODEX_NOT_LOGGED_IN, type CodexInfo, probeCodexVersion, resolveCodexInfo } from './codex.js';
 import { DELEGATE_AUTO_COMPACT_TOKENS } from './compact.js';
 import { CodexTurnTranslator, ZERO_USAGE, parseCodexModels } from './codexEvents.js';
@@ -226,36 +227,41 @@ function mcpConfigParam(o: CodexRunOptions): { config?: Record<string, unknown> 
  * 另外设自动压缩触发点（见 compact.ts）：model_auto_compact_token_limit 直接是 token 阈值，
  * scope=total 按整个上下文的用量算。
  */
-export const DELEGATE_FEATURE_ARGS = [
-  '-c',
-  'features.computer_use=false',
-  '-c',
-  'features.multi_agent=false',
-  '-c',
-  'features.multi_agent_v2.max_concurrent_threads_per_session=1',
-  '-c',
-  'skills.include_instructions=false',
-  '-c',
-  'skills.bundled.enabled=false',
-  '-c',
-  'features.goals=false',
-  '-c',
-  'features.sleep_tool=false',
-  '-c',
-  'features.plugins=false',
-  '-c',
-  'features.apps=false',
-  '-c',
-  'features.tool_suggest=false',
-  '-c',
-  'features.image_generation=false',
-  '-c',
-  'features.browser_use=false',
-  '-c',
-  `model_auto_compact_token_limit=${DELEGATE_AUTO_COMPACT_TOKENS}`,
-  '-c',
-  'model_auto_compact_token_limit_scope="total"',
+export const CODEX_DELEGATE_DISABLED_FEATURES = [
+  'computer_use',
+  'multi_agent',
+  'goals',
+  'sleep_tool',
+  'plugins',
+  'apps',
+  'tool_suggest',
+  'image_generation',
+  'browser_use',
 ] as const;
+
+/** 功能开关名单 = 默认 ∪ 覆盖禁用的 − 覆盖放开的；线程上限、skill、自动压缩这些固定参数不受覆盖影响 */
+export function codexDelegateFeatureArgs(tuning: DelegateTuning = EMPTY_DELEGATE_TUNING): string[] {
+  const args: string[] = [];
+  for (const f of tunedDenyList(CODEX_DELEGATE_DISABLED_FEATURES, 'codex', tuning)) {
+    if (/^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)*$/.test(f)) args.push('-c', `features.${f}=false`);
+  }
+  args.push(
+    '-c',
+    'features.multi_agent_v2.max_concurrent_threads_per_session=1',
+    '-c',
+    'skills.include_instructions=false',
+    '-c',
+    'skills.bundled.enabled=false',
+    '-c',
+    `model_auto_compact_token_limit=${DELEGATE_AUTO_COMPACT_TOKENS}`,
+    '-c',
+    'model_auto_compact_token_limit_scope="total"',
+  );
+  return args;
+}
+
+/** 没有覆盖时的参数 */
+export const DELEGATE_FEATURE_ARGS: readonly string[] = codexDelegateFeatureArgs();
 
 /** 一个常驻 codex app-server 进程 + 它上面的 JSON-RPC 连接 */
 export class CodexProc {
@@ -299,7 +305,7 @@ export class CodexProc {
         ensureCodexHome(account.dir);
       } catch { /* spawn 之后由 codex 自己报错 */ }
     }
-    const spec = spawnSpec(info.execPath, [...codexAccountArgs(account.dir), ...DELEGATE_FEATURE_ARGS, 'app-server', '--listen', 'stdio://']);
+    const spec = spawnSpec(info.execPath, [...codexAccountArgs(account.dir), ...codexDelegateFeatureArgs(getDelegateTuning()), 'app-server', '--listen', 'stdio://']);
     try {
       this.proc = ctx.spawn(spec.command, spec.args, {
         cwd,

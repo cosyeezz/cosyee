@@ -12,6 +12,7 @@ import {
   effortsFor,
   hasModelMapping,
   PRIMARY_MODELS,
+  tunedDenyList,
   type ApiModelMap,
   type CliModel,
   type DelegateModel,
@@ -28,6 +29,7 @@ import { type Json, LineSplitter, parseLine } from '../transcript.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
 import { DELEGATE_CLAUDE_COMPACT_WINDOW } from './compact.js';
 import { safePush } from './usage/index.js';
+import { getDelegateTuning } from './tuning.js';
 import { NATIVE_SUBAGENT_TOOLS } from './mcp.js';
 import { ClaudeUsageAdapter } from './usage/claudeUsage.js';
 
@@ -310,7 +312,8 @@ export function buildClaudeDelegateArgs(
   claudePath: string,
   settingsFile?: string | null,
 ): string[] {
-  const disallowed: string[] = [...NATIVE_SUBAGENT_TOOLS, ...CLAUDE_DELEGATE_DISALLOWED_TOOLS];
+  const disallowed: string[] = [...NATIVE_SUBAGENT_TOOLS];
+  for (const t of tunedDenyList(CLAUDE_DELEGATE_DISALLOWED_TOOLS, 'claude', getDelegateTuning())) if (!disallowed.includes(t)) disallowed.push(t);
   if (o.disallowedTools?.length) {
     for (const t of o.disallowedTools) {
       const name = t.trim();
