@@ -10,6 +10,7 @@ import { type Json, LineSplitter } from '../transcript.js';
 import { redactSecrets } from './jsonRpc.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
 import { type UsageAdapter, safePush } from './usage/index.js';
+import { acpMcpServers } from './mcpSync.js';
 
 export interface AcpAccountRef {
   id: string;
@@ -431,6 +432,8 @@ class AcpProc {
   dead = false;
   unexpectedExit = false;
   private deathError: Error | null = null;
+  /** initialize 声明的 MCP 传输能力（stdio 恒支持） */
+  mcpCaps = { http: false, sse: false };
   private exited = false;
   private nextId = 1;
   private readonly pending = new Map<number, Pending>();
@@ -496,7 +499,9 @@ class AcpProc {
       clientInfo: { name: 'cosyee', version: '1' },
     };
     this.ready = this.request('initialize', initParams, ctx.initTimeoutMs).then(
-      () => {
+      (res: Json) => {
+        const caps = res?.agentCapabilities?.mcpCapabilities;
+        this.mcpCaps = { http: caps?.http === true, sse: caps?.sse === true };
         this.initialized = true;
         if (!this.dead) {
           try {
@@ -1353,7 +1358,7 @@ export class AcpPool {
       const extra = this.flavor.newSessionParams?.({ cwd, account: proc.account, systemPrompt, runOptions });
       const params: Json = {
         cwd,
-        mcpServers: [],
+        mcpServers: acpMcpServers(runOptions?.mcpServers, proc.mcpCaps),
         ...(extra ?? {}),
       };
       res = await proc.request('session/new', params, this.sessionTimeoutMs, signal);
@@ -1376,7 +1381,7 @@ export class AcpPool {
       const params: Json = {
         sessionId: id,
         cwd: o.cwd,
-        mcpServers: [],
+        mcpServers: acpMcpServers(o.mcpServers, proc.mcpCaps),
         ...(extra ?? {}),
       };
       const res = await proc.request(this.flavor.loadSessionMethod ?? 'session/load', params, this.sessionTimeoutMs, o.signal);

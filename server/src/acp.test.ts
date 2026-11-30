@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import type { SyncedMcp } from './delegate/mcpSync.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -106,6 +107,26 @@ async function until(cond: () => boolean, ms = 2000) {
 const tick = () => new Promise((r) => setTimeout(r, 10));
 
 describe('AcpPool 基本流程', () => {
+  it('同步的 MCP：stdio 恒传，http / sse 只传 initialize 声明支持的；session/load 同样带上', async () => {
+    const mcpServers: SyncedMcp[] = [
+      { name: 'loc', type: 'stdio', command: 'node', args: ['a'], env: { K: 'v' } },
+      { name: 'web', type: 'http', url: 'https://x/mcp', headers: { H: '1' } },
+      { name: 'old', type: 'sse', url: 'https://x/sse', headers: {} },
+    ];
+    const { pool, children, all } = h({}, (m) =>
+      m.method === 'initialize' ? { result: { agentCapabilities: { mcpCapabilities: { http: true } } } } : undefined,
+    );
+    const r = await pool.run(runOpts({ mcpServers }));
+    const expected = [
+      { name: 'loc', command: 'node', args: ['a'], env: [{ name: 'K', value: 'v' }] },
+      { type: 'http', name: 'web', url: 'https://x/mcp', headers: [{ name: 'H', value: '1' }] },
+    ];
+    expect(all('session/new')[0].params.mcpServers).toEqual(expected);
+    pool.stopAll();
+    await pool.run(runOpts({ sessionId: r.sessionId, mcpServers }));
+    expect(children.at(-1)!.msgs.find((m) => m.method === 'session/load')!.params.mcpServers).toEqual(expected);
+  });
+
   it('冷启动：initialize -> session/new -> session/prompt，汇总结果；systemPrompt 只进 session/new', async () => {
     const { pool, children } = h({}, (m, c) => {
       if (m.method !== 'session/prompt') return undefined;

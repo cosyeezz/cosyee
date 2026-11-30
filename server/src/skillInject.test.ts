@@ -94,14 +94,14 @@ describe('syncedMcpNames', () => {
     writeFile(
       path.join(configDir, '.claude.json'),
       JSON.stringify({
-        mcpServers: { top: {}, off: {} },
+        mcpServers: { top: { command: 'a' }, off: { command: 'b' } },
         projects: {
-          [cwd.replace(/\\/g, '/')]: { mcpServers: { 'proj.db': {} }, disabledMcpServers: ['off'] },
-          '/elsewhere': { mcpServers: { other: {} } },
+          [cwd.replace(/\\/g, '/')]: { mcpServers: { 'proj.db': { type: 'http', url: 'https://x' } }, disabledMcpServers: ['off'] },
+          '/elsewhere': { mcpServers: { other: { command: 'o' } } },
         },
       }),
     );
-    writeFile(path.join(cwd, '.mcp.json'), JSON.stringify({ mcpServers: { filed: {} } }));
+    writeFile(path.join(cwd, '.mcp.json'), JSON.stringify({ mcpServers: { filed: { command: 'f' } } }));
     const prev = process.env.CLAUDE_CONFIG_DIR;
     process.env.CLAUDE_CONFIG_DIR = path.join(tmp, 'no-base');
     try {

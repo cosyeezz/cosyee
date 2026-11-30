@@ -3,6 +3,7 @@
 // 后端名（label）只给界面用，永远不进工具说明、提示词或返回给模型的文字。
 import type { CachePoint, DelegateEffort, DelegateModelList, Effort, SubagentAvailability, SubagentTypeOverrides } from '@cosyee/shared';
 import type { Json } from '../transcript.js';
+import type { SyncedMcp } from './mcpSync.js';
 
 export interface BackendDefaults {
   model: string | null;
@@ -39,6 +40,8 @@ export interface BackendRunOptions {
   defaults?: BackendDefaults;
   /** 智能体定义里的强度：用户设置没填强度时才用，只用于新会话 */
   effort?: DelegateEffort;
+  /** 同步给子代理的 MCP server（已按后端能接收的类型过滤；只在新建 / 恢复会话时生效） */
+  mcpServers?: readonly SyncedMcp[];
   signal: AbortSignal;
   /** 发 prompt 之前报告实际使用的模型（后端没报告时不调用） */
   onModel?: (m: { model: string; effort?: string | null }) => void;

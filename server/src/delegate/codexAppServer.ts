@@ -7,6 +7,7 @@ import type { DelegateModelList, SubagentAvailability } from '@cosyee/shared';
 import { codexAccountArgs, codexAccountEnv, ensureCodexHome } from '../accounts/codex-env.js';
 import { DEFAULT_ID } from '../accounts/index.js';
 import { killTree, killTreeSync, spawnSpec } from '../claude/bin.js';
+import { codexMcpConfig } from './mcpSync.js';
 import { codexDefaultAccountHome } from '../paths.js';
 import type { Json } from '../transcript.js';
 import { CRASH_RETRY_PREFIX } from './acp.js';
@@ -204,6 +205,12 @@ export const TURN_SANDBOX: SandboxPolicy = { type: 'dangerFullAccess' };
  * （账号目录里的配置会被越写越长），每个委派目录都会留下一条。
  */
 const OPEN_SANDBOX: SandboxMode = 'read-only';
+
+/** 同步的 MCP 作为线程级配置覆盖传入（每个线程各自起 MCP，不影响进程复用） */
+function mcpConfigParam(o: CodexRunOptions): { config?: Record<string, unknown> } {
+  const config = codexMcpConfig(o.mcpServers);
+  return config ? { config } : {};
+}
 
 // ───────────── 进程 ─────────────
 
@@ -997,6 +1004,7 @@ export class CodexPool {
           sandbox: OPEN_SANDBOX,
           ...(choice.model ? { model: choice.model } : {}),
           developerInstructions: delegateInstructions(o.systemPrompt),
+          ...mcpConfigParam(o),
         }, this.sessionTimeoutMs),
       );
     } catch (e) {
@@ -1027,6 +1035,7 @@ export class CodexPool {
             approvalPolicy: 'never',
             sandbox: OPEN_SANDBOX,
             ...(choice.model ? { model: choice.model } : {}),
+            ...mcpConfigParam(o),
           },
           this.sessionTimeoutMs,
         ),

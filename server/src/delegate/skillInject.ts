@@ -1,7 +1,7 @@
 // 传给委派子代理的 skill：按名解析主代理自己的 skill，检查依赖的 MCP，正文附在新会话首条消息末尾。
 import fs from 'node:fs';
 import path from 'node:path';
-import { claudeJsonPath, pathKey } from '../paths.js';
+import { availableMcpNames, readMainMcpServers } from './mcpSync.js';
 import { renderSkillBlock, TASK_SKILL_NOTE, type MentionedSkill } from '../skillMention.js';
 import { readSkillContent, splitFrontmatter } from '../skillsDisk.js';
 
@@ -66,36 +66,10 @@ export function injectSkills(text: string, skills: MentionedSkill[]): string {
 ${renderSkillBlock(skills, TASK_SKILL_NOTE)}`;
 }
 
-type Obj = Record<string, unknown>;
-
-const asObj = (v: unknown): Obj => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Obj) : {});
-
-function readJson(file: string): Obj {
-  try {
-    return asObj(JSON.parse(fs.readFileSync(file, 'utf8')));
-  } catch {
-    return {};
-  }
-}
-
 /**
- * 同步给子代理的 MCP server 名（写成工具名里的形式）。
- * TODO: 占位实现——这里返回的是主代理已配置的 MCP server（账号 .claude.json 的顶层与当前项目 mcpServers、
- * 项目的 .mcp.json，去掉项目里停用的），并不代表已经同步给了子代理；插件与云端连接器提供的不在内。
- * MCP 同步实现后换成实际同步的名单
+ * 子代理能用的 MCP server 名（写成工具名里的形式）：主代理已配置、且目标后端能接收的（见 mcpSync）。
+ * backendId 不传 = 不按后端过滤
  */
-export function syncedMcpNames(o: { cwd: string; accountDir: string | null }): Set<string> {
-  let json = readJson(claudeJsonPath(o.accountDir));
-  // 添加的账号自己没有时从默认账号的配置兜底（与子代理配置空间的同步规则一致）
-  const base = o.accountDir ? readJson(claudeJsonPath(null)) : {};
-  json = { mcpServers: json.mcpServers ?? base.mcpServers, projects: json.projects ?? base.projects };
-  const key = pathKey(o.cwd);
-  const project = asObj(Object.entries(asObj(json.projects)).find(([p]) => pathKey(p) === key)?.[1]);
-  const disabled = new Set(
-    [project.disabledMcpServers, project.disabledMcpjsonServers].flatMap((v) => (Array.isArray(v) ? v : [])),
-  );
-  const names = [json.mcpServers, project.mcpServers, readJson(path.join(o.cwd, '.mcp.json')).mcpServers].flatMap((v) =>
-    Object.keys(asObj(v)),
-  );
-  return new Set(names.filter((n) => !disabled.has(n)).map((n) => n.replace(/[^A-Za-z0-9_-]/g, '_')));
+export function syncedMcpNames(o: { cwd: string; accountDir: string | null; backendId?: string }): Set<string> {
+  return availableMcpNames(readMainMcpServers(o), o.backendId);
 }

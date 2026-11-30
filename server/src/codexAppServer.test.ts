@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import type { SyncedMcp } from './delegate/mcpSync.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -182,6 +183,26 @@ describe('CodexPool 基本流程', () => {
       'model_auto_compact_token_limit_scope="total"',
     ];
     expect(children[0]!.args).toEqual(['-c', 'cli_auth_credentials_store="file"', ...overrides.flatMap((v) => ['-c', v]), 'app-server', '--listen', 'stdio://']);
+  });
+
+  it('同步的 MCP 作为线程级 config 覆盖传给 thread/start 与 thread/resume；没有时不带 config', async () => {
+    const { pool, children } = h();
+    const mcpServers: SyncedMcp[] = [
+      { name: 'my.db', type: 'stdio', command: 'node', args: ['s.js'], env: { K: 'v' } },
+      { name: 'web', type: 'http', url: 'https://x/mcp', headers: { Authorization: 'Bearer t' } },
+    ];
+    const r = await pool.run(runOpts({ mcpServers }));
+    const config = {
+      'mcp_servers.my_db': { command: 'node', args: ['s.js'], env: { K: 'v' } },
+      'mcp_servers.web': { url: 'https://x/mcp', http_headers: { Authorization: 'Bearer t' } },
+    };
+    expect(children[0]!.msgs.find((m) => m.method === 'thread/start')!.params.config).toEqual(config);
+    pool.stopAll();
+    await pool.run(runOpts({ sessionId: r.sessionId, mcpServers }));
+    expect(children.at(-1)!.msgs.find((m) => m.method === 'thread/resume')!.params.config).toEqual(config);
+    await pool.run(runOpts());
+    const starts = children.flatMap((c) => c.msgs.filter((m) => m.method === 'thread/start'));
+    expect(starts.at(-1)!.params).not.toHaveProperty('config');
   });
 
   it('可写：每轮 danger-full-access（无人值守，写工作区外也不失败）；线程本身以只读打开，免得 Codex 把目录写进信任列表', async () => {

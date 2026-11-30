@@ -38,6 +38,7 @@ import { delegateQuota, type QuotaMemory } from './quota.js';
 import type { DelegateIdRecord, PersistedJob, PersistedJobs } from './record.js';
 import { isErrorReply } from './replyCheck.js';
 import type { MentionedSkill } from '../skillMention.js';
+import { mcpServersFor, readMainMcpServers, type SyncedMcp } from './mcpSync.js';
 import { injectSkills, missingMcp, resolveDelegateSkills, syncedMcpNames } from './skillInject.js';
 
 /** 一次委派选用的后端 / 账号 / 默认值 */
@@ -780,7 +781,8 @@ export class DelegateJobs {
       return { error: `Unknown skill(s): ${unknown.join(', ')}. Pass the exact names of skills available to you; the delegate was not started.` };
     }
     if (missingMcp(skills, new Set()).length === 0) return skills;
-    const missing = missingMcp(skills, syncedMcpNames({ cwd: ctx.cwd, accountDir: ctx.account?.dir ?? null }));
+    const backendId = ctx.route?.(agent.name)?.backend.id ?? ctx.backend.id;
+    const missing = missingMcp(skills, syncedMcpNames({ cwd: ctx.cwd, accountDir: ctx.account?.dir ?? null, backendId }));
     if (missing.length) {
       const users = skills.filter((s) => missingMcp([s], new Set()).some((n) => missing.includes(n))).map((s) => s.name);
       return {
@@ -1448,6 +1450,11 @@ export class DelegateJobs {
               return 'subscription';
             }
           };
+          // 主代理配置的 MCP 按后端能接收的类型带上（Claude 走配置空间同步，这里为空）；读失败不影响委派
+          let syncedMcp: SyncedMcp[] = [];
+          try {
+            syncedMcp = mcpServersFor(activeBackendId, readMainMcpServers({ cwd: ctx.cwd, accountDir: ctx.account?.dir ?? null }));
+          } catch { /* ignore */ }
           const opts: BackendRunOptions = {
             cwd: ctx.cwd,
             prompt: backendPrompt,
@@ -1461,6 +1468,7 @@ export class DelegateJobs {
             ...(isNewSession ? { systemPrompt: agentSystemPrompt(job.agent) } : {}),
             ...(resolvedDefaults ? { defaults: resolvedDefaults } : {}),
             ...(fallbackEffort ? { effort: fallbackEffort } : {}),
+            ...(syncedMcp.length ? { mcpServers: syncedMcp } : {}),
             signal: ctl.signal,
             onSession: (backendSessionId, accountId) => {
               currentBackendSessionId = backendSessionId;

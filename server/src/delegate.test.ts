@@ -549,9 +549,10 @@ describe('DelegateJobs', () => {
         cwd: root,
         agents: { configDir: root, cwd: root, disabled: [] },
         account: { id: 'a', dir: root },
+        backend: { ...makeFakeBackend(), id: 'codebuddy' },
       });
       const s = setup();
-      const run = (skills: unknown) => s.tool('delegate', { description: 'd', prompt: 'p', skills }, 'toolu_1', sig(), skillCtx);
+      const run = (skills: unknown, ctx = skillCtx) => s.tool('delegate', { description: 'd', prompt: 'p', skills }, 'toolu_1', sig(), ctx);
 
       const unknown = await run(['needs-mcp', 'ghost', 'phantom']);
       expect(unknown.isError).toBe(true);
@@ -564,9 +565,13 @@ describe('DelegateJobs', () => {
       expect(s.jobs.list()).toEqual([]);
       expect(s.calls).toHaveLength(0);
 
-      fs.writeFileSync(path.join(root, '.mcp.json'), JSON.stringify({ mcpServers: { tracker: {} } }));
+      fs.writeFileSync(path.join(root, '.mcp.json'), JSON.stringify({ mcpServers: { tracker: { command: 'tracker-mcp' } } }));
+      // 后端不接收 MCP（如 agy）时仍算缺
+      const agyCtx = { ...skillCtx, backend: { ...makeFakeBackend(), id: 'agy' } };
+      expect(text(await run(['needs-mcp'], agyCtx))).toContain('does not have: tracker.');
       expect((await run(['needs-mcp'])).isError).toBeUndefined();
       await until(() => s.calls.length === 1);
+      expect(s.calls[0]!.o.mcpServers).toEqual([{ name: 'tracker', type: 'stdio', command: 'tracker-mcp', args: [], env: {} }]);
       s.calls[0]!.finish('ok');
       await until(() => s.finished.length === 1);
 
