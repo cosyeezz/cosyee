@@ -101,39 +101,65 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
     socket.send({ t: 'subscribe', sessionId });
     commit();
 
-    if (!fresh) {
-      const isRunning = () => cur.status === 'running' || cur.status === 'starting';
+    const isRunning = () => cur.status === 'running' || cur.status === 'starting';
+    /** 拉历史并重建会话流，期间到达的 event / replay / status 排队，载入后按顺序应用 */
+    let loadSeq = 0;
+    const loadHistory = (quiet: boolean) => {
+      const seq = ++loadSeq;
+      const stale = () => !alive || seq !== loadSeq;
       const hit = getHistory(cwd, sessionId);
+      let ok = false;
       api.history(sessionId, cwd, hit?.version)
         .then(async (r) => {
-          if (!alive) return;
+          if (stale()) return;
           // 没变且进程不在跑：直接复用上次构建好的状态
           if (r.unchanged && hit && !isRunning()) {
             cur.conv = hit.conv;
+            ok = true;
             return;
           }
           // 没变但进程在跑（缓存是按「已结束」构建的，最后一轮要保持未结束）：重新拉完整历史
           if (!r.entries) r = await api.history(sessionId, cwd);
-          if (!alive) return;
+          if (stale()) return;
+          if (!r.entries) throw new Error('历史记录为空');
           const running = isRunning();
-          cur.conv = fromHistory(r.entries ?? [], { running });
+          cur.conv = fromHistory(r.entries, { running });
+          ok = true;
           if (r.version && !running) putHistory(cwd, sessionId, r.version, cur.conv);
           else dropHistory(cwd, sessionId);
         })
-        .catch((err: unknown) => { cur.loadError = err instanceof Error ? err.message : String(err); })
+        .catch((err: unknown) => {
+          // 重连后的补拉失败：保留当前会话流，只把排队的事件照旧应用上去
+          if (!stale() && !quiet) cur.loadError = err instanceof Error ? err.message : String(err);
+        })
         .finally(() => {
-          if (!alive) return;
+          if (stale()) return;
           loaded = true;
           cur.loading = false;
           // 加载期间排队的事件一次性应用（共享草稿，避免逐个克隆）
           const queued = pending;
           pending = [];
           batch(() => { for (const m of queued) apply(m); });
-          applyJobs(); // 历史载入前就到了的委派快照
+          if (ok) applyJobs(); // 历史载入前就到了的委派快照（会话流被整体替换过，要重放一遍）
           // 整段历史挂载很重（Markdown 解析）：用 transition 分片渲染，期间旧对话的淡出、胶囊流动不掉帧。
           // 每次 commit 都是完整快照，之后到达的实时事件即使抢先提交也不会丢数据
           startTransition(commit);
         });
+    };
+
+    // 断线重连（手机切后台 / 锁屏、网络切换、后端重启）：断线期间的实时事件都丢了，服务端只重放当前这一轮，
+    // 续轮或断线期间已结束的轮补不回来——在后台重拉一次历史再接上重放，画面保持不动（不清空、不出骨架）
+    const offReconnect = socket.onReconnect(() => {
+      if (!alive) return;
+      // 首次加载还没完成时重连：照常按首次加载处理（失败要报错，否则会停在空白）
+      const quiet = !cur.loading;
+      loaded = false;
+      pending = []; // 断线前排队的 status / replay 已过时，服务端会随重新订阅再发一遍
+      loadHistory(quiet);
+    });
+
+    if (!fresh) {
+      loadHistory(false);
       api.context(sessionId)
         .then((u) => { if (alive && u && !cur.context) cur.context = u; })
         .catch(() => { /* 没有缓存就算了 */ })
@@ -143,6 +169,7 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
     return () => {
       alive = false;
       off();
+      offReconnect();
       socket.send({ t: 'unsubscribe', sessionId });
     };
   }, [sessionId, cwd, fresh]);

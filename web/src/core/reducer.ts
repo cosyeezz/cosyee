@@ -3,7 +3,7 @@
 // 实现拆在 reducer/ 下：core（草稿与簿记）、live（实时事件）、history（历史条目）、util（摘要等小工具）。
 
 import { delegateRouteOf, type DelegateRunRoute, type RunStatus, type Turn } from '@cosyee/shared';
-import { batch, cloneTurn, finishTurn, isActive, type ConvState } from './reducer/core';
+import { batch, cloneTurn, commit, finishTurn, isActive, openDraft, touch, type ConvState } from './reducer/core';
 import { buildFromHistory, buildSubagentHistory, buildSubagentTurn, type SubagentHistory } from './reducer/history';
 import { applyLive } from './reducer/live';
 import { trimCache } from './reducer/cacheHit';
@@ -56,11 +56,13 @@ export function fromHistory(entries: unknown[], opts?: { running?: boolean }): C
  * replay 里含 cosyee_user 时：
  * - 带 id：历史里有 userId 相同的轮就从那一轮起丢掉（含其后的 steering 轮），没有就不丢（历史还没落盘）；
  * - 不带 id（旧数据）：只有历史最后一轮的用户消息与之相同才丢（历史还没落盘时不会误删上一轮）。
- * 不含 cosyee_user 时：有开轮事件（后台子代理完成后的自动续轮）才丢最后一轮；
- * 只有空闲时的零散事件（切权限模式带来的 system/status 等）不丢，否则只有一轮的会话会整个变空。
+ * 不含 cosyee_user 但有开轮事件时（后台子代理 / 委派完成后 CLI 自动续轮）：续轮在实时里不开新轮、在历史里也并在
+ * 最后一轮，且已落盘的部分历史里都有——既不能丢最后一轮（只有一轮的会话会整个变空、每重连一次少一轮），也不能再重放
+ * （内容重复）：只把最后一轮重新打开为进行中，之后的实时事件接着往上加。调用方负责在拉历史之后再应用 replay。
+ * 只有空闲时的零散事件（切权限模式带来的 system/status 等）照常应用到最后一轮。
  * 对同一份 replay 重复调用结果相同（断线重连安全）。
  */
-export function applyReplay(s: ConvState, events: unknown[]): ConvState {
+export function applyReplay(s: ConvState, events: unknown[], now: number = Date.now()): ConvState {
   if (events.length === 0) return s;
   let base = s;
   const last = s.turns[s.turns.length - 1];
@@ -70,12 +72,23 @@ export function applyReplay(s: ConvState, events: unknown[]): ConvState {
     if (id) {
       const at = s.turns.findIndex((t) => t.userId === id);
       if (at >= 0) base = { turns: s.turns.slice(0, at), meta: trimCache(s.meta, at), book: null };
-    } else if (first || events.some(isTurnStart)) {
-      const same = !isObj(first) || parseUserText(str(first.text)).userText === last.userText;
-      if (same) base = { turns: s.turns.slice(0, -1), meta: trimCache(s.meta, s.turns.length - 1), book: null };
+    } else if (isObj(first)) {
+      if (parseUserText(str(first.text)).userText === last.userText) {
+        base = { turns: s.turns.slice(0, -1), meta: trimCache(s.meta, s.turns.length - 1), book: null };
+      }
+    } else if (events.some(isTurnStart)) {
+      return resumeLast(s, now);
     }
   }
   return applyEvents(base, events);
+}
+
+/** 自动续轮的 replay：最后一轮重新打开为进行中（已在进行中则内容不变） */
+function resumeLast(s: ConvState, now: number): ConvState {
+  const d = openDraft(s, now);
+  if (!d) return s;
+  touch(d, '');
+  return commit(s, d);
 }
 
 /** 能开出一轮的 CLI 事件（与后端 runner 的判定一致）；只有 system/status 之类时不算 replay 了一轮 */

@@ -17,6 +17,7 @@ vi.mock('../core/api', () => ({
       return () => h.listeners.delete(fn);
     },
     send: vi.fn(),
+    onReconnect: () => () => {},
   },
 }));
 
