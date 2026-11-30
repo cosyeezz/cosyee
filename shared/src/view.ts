@@ -209,6 +209,8 @@ export interface CachePoint {
   credits?: number;
   /** 估算的上下文占用 token（后端不报 token、只报上下文百分比时用，如 Kiro CLI）：只给上下文展示，不计费 */
   contextTokens?: number;
+  /** 请求完成时间（毫秒时间戳，取记录行 timestamp 或实时收到时间）；旧数据没有 */
+  at?: number;
 }
 
 /** 一次会话压缩（compact_boundary）：只含主线程 */

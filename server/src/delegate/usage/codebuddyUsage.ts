@@ -133,6 +133,7 @@ export class CodeBuddyUsageAdapter implements UsageAdapter {
       read,
       rate: (read / total) * 100,
       output,
+      at: Date.now(),
       ...(tools?.length ? { tools } : {}),
       ...(this.model ? { model: this.model } : {}),
     };

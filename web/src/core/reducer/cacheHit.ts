@@ -12,17 +12,20 @@ export { MAX_CACHE_POINTS, cachePointOf, mergeTools, pushCachePoint };
 
 const tok = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
 
+const validAt = (at: number | undefined): number | undefined =>
+  typeof at === 'number' && Number.isFinite(at) && at > 0 ? at : undefined;
+
 /** 实时：记录一条主线程 assistant 消息，返回新的 meta（没变化时原样返回） */
-export function recordCache(meta: SessionMeta, message: unknown, turn: number): SessionMeta {
-  const p = cachePointOf(message, turn);
+export function recordCache(meta: SessionMeta, message: unknown, turn: number, at?: number): SessionMeta {
+  const p = cachePointOf(message, turn, at);
   if (!p) return meta;
   const list = (meta.cache ?? []).slice();
   return pushCachePoint(list, p) ? { ...meta, cache: list } : meta;
 }
 
 /** 实时：把一条 assistant 消息的用量写进子代理草稿的 run.cache（turn 一律为 0）；返回是否有变化 */
-export function recordRunCache(run: SubagentRun, message: unknown): boolean {
-  const p = cachePointOf(message, 0);
+export function recordRunCache(run: SubagentRun, message: unknown, at?: number): boolean {
+  const p = cachePointOf(message, 0, at);
   if (!p) return false;
   const list = (run.cache ?? []).slice();
   if (!pushCachePoint(list, p)) return false;
@@ -36,11 +39,11 @@ export function recordRunCache(run: SubagentRun, message: unknown): boolean {
  * 但 stdout 上的 assistant 事件已经按 message_start 的值发出去了，所以实时图会一直是 0。
  * 规则与 CLI 一致：delta 里 > 0 的字段覆盖，其余沿用。没有同 id 的点时新建一个。
  */
-export function applyCacheDelta(prev: readonly CachePoint[] | undefined, id: string, usage: unknown, turn: number): CachePoint[] | null {
+export function applyCacheDelta(prev: readonly CachePoint[] | undefined, id: string, usage: unknown, turn: number, at?: number): CachePoint[] | null {
   if (!id || !isObj(usage)) return null;
   const list = (prev ?? []).slice();
-  const at = list.findIndex((x) => x.id === id);
-  const o = at >= 0 ? list[at]! : null;
+  const idx = list.findIndex((x) => x.id === id);
+  const o = idx >= 0 ? list[idx]! : null;
   const pick = (v: unknown, old: number): number => (tok(v) > 0 ? tok(v) : old);
   const input = pick(usage.input_tokens, o?.input ?? 0);
   const create = pick(usage.cache_creation_input_tokens, o?.create ?? 0);
@@ -48,7 +51,10 @@ export function applyCacheDelta(prev: readonly CachePoint[] | undefined, id: str
   const output = pick(usage.output_tokens, o?.output ?? 0);
   const total = input + create + read;
   if (total <= 0) return null;
-  const n: CachePoint = o ? { ...o, input, create, read, output, rate: (read / total) * 100 } : { id, turn, input, create, read, output, rate: (read / total) * 100 };
+  const ts = o?.at ?? validAt(at);
+  const n: CachePoint = o
+    ? { ...o, input, create, read, output, rate: (read / total) * 100, ...(ts !== undefined ? { at: ts } : {}) }
+    : { id, turn, input, create, read, output, rate: (read / total) * 100, ...(ts !== undefined ? { at: ts } : {}) };
   const h1 = isObj(usage.cache_creation) ? tok(usage.cache_creation.ephemeral_1h_input_tokens) : 0;
   const create1h = h1 > 0 ? h1 : o?.create1h;
   if (create1h !== undefined) n.create1h = Math.min(create1h, create);
@@ -57,15 +63,15 @@ export function applyCacheDelta(prev: readonly CachePoint[] | undefined, id: str
   if (!o) return pushCachePoint(list, n) ? list : null;
   if (
     o.input === n.input && o.create === n.create && o.read === n.read && (o.output ?? 0) === n.output &&
-    o.create1h === n.create1h && o.fast === n.fast && o.usGeo === n.usGeo
+    o.create1h === n.create1h && o.fast === n.fast && o.usGeo === n.usGeo && o.at === n.at
   ) return null;
-  list[at] = n;
+  list[idx] = n;
   return list;
 }
 
 /** 实时：message_delta 补到主线程 meta.cache 上；没变化时原样返回 */
-export function recordCacheDelta(meta: SessionMeta, id: string, usage: unknown, turn: number): SessionMeta {
-  const list = applyCacheDelta(meta.cache, id, usage, turn);
+export function recordCacheDelta(meta: SessionMeta, id: string, usage: unknown, turn: number, at?: number): SessionMeta {
+  const list = applyCacheDelta(meta.cache, id, usage, turn, at);
   return list ? { ...meta, cache: list } : meta;
 }
 

@@ -5,7 +5,7 @@ import { createPortal } from 'react-dom';
 import {
   BUILTIN_PRICES, compareSkills, isCosyeeSkill,
   type AccountEntry, type CachePoint, type CliModelCost, type CompactMark, type ContextMcpServer, type ContextSkill, type ContextUsage, type PriceTable,
-  type SkillMode, type SubagentCost, type ToolLoadClass, type ToolLoadEntry, type ToolProfileApply, type ToolStats as ToolStatsData, type ToolTokenEntry, type Turn,
+  type SessionUsage, type SkillMode, type SubagentCost, type ToolLoadClass, type ToolLoadEntry, type ToolProfileApply, type ToolStats as ToolStatsData, type ToolTokenEntry, type Turn,
 } from '@cosyee/shared';
 import { Icon, type IconName } from '../icons/Icon';
 import { viewportBounds } from '../layout/viewport';
@@ -14,8 +14,8 @@ import { CountUp } from '../motion/CountUp';
 import { useWake } from '../motion/useWake';
 import { useHeld } from '../motion/useHeld';
 import { Subagents, type SubagentsProps } from './Subagents';
-import { CacheChart } from './CacheChart';
-import { ContextChart } from './ContextChart';
+import { ContextCacheChart } from './ContextCacheChart';
+import { TokenUsageSection } from './TokenUsageSection';
 import { CostSection, type Billing } from './CostSection';
 import { Chevron, Fold, Reveal } from './Fold';
 import { Switch } from './Switch';
@@ -71,6 +71,8 @@ export interface ContextPanelProps {
   pricing?: PriceTable;
   /** 子代理花费；还没取到为 null */
   subCosts?: SubagentCost[] | null;
+  /** 服务端会话 token 用量快照（GET /api/sessions/:id/usage）；未取到或旧服务端为 null */
+  sessionUsage?: SessionUsage | null;
   /** CLI result 报告的按模型花费（SessionMeta.cliCost），用来核对价格表 */
   cliCost?: CliModelCost[];
   /** 会话的模型（请求里没带模型时按它定价） */
@@ -141,7 +143,7 @@ const isFree = (name: string) => name.toLowerCase().includes('free');
 
 export function ContextPanel({
   usage: liveUsage, loading, onRefresh, onCompact, onSkillMode, onSkillModes, onSkillEvolve, onSkillRemove, onSkillReveal, onMcpToggle, mcpBusy = null, tools: liveTools, onToolToggle, cache: liveCache, turns: liveTurns, toolStats = null, compactDisabled = false, onCompactWindow, onCollapse,
-  compactions: liveCompactions, pricing = BUILTIN_PRICES, subCosts: liveSubCosts = null, cliCost: liveCliCost, model: liveModel, billing = 'api', onJumpTurn, onOpenSubagent, accounts, subagents, toolDraft,
+  compactions: liveCompactions, pricing = BUILTIN_PRICES, subCosts: liveSubCosts = null, sessionUsage: liveSessionUsage = null, cliCost: liveCliCost, model: liveModel, billing = 'api', onJumpTurn, onOpenSubagent, accounts, subagents, toolDraft,
 }: ContextPanelProps) {
   // 切换会话时新会话的上下文要晚到一点：这期间留着上一份（变淡），不闪成空态，也不从 0 重新滚一遍
   const live = useMemo(
@@ -149,14 +151,14 @@ export function ContextPanel({
       liveUsage
         ? {
             usage: liveUsage, cache: liveCache, turns: liveTurns, tools: liveTools,
-            compactions: liveCompactions, subCosts: liveSubCosts, cliCost: liveCliCost, model: liveModel,
+            compactions: liveCompactions, subCosts: liveSubCosts, sessionUsage: liveSessionUsage, cliCost: liveCliCost, model: liveModel,
           }
         : null,
-    [liveUsage, liveCache, liveTurns, liveTools, liveCompactions, liveSubCosts, liveCliCost, liveModel],
+    [liveUsage, liveCache, liveTurns, liveTools, liveCompactions, liveSubCosts, liveSessionUsage, liveCliCost, liveModel],
   );
   const held = useHeld(live);
   const usage = held.value?.usage ?? null;
-  const { cache, turns, tools, compactions, subCosts, cliCost, model } = held.value ?? {};
+  const { cache, turns, tools, compactions, subCosts, sessionUsage, cliCost, model } = held.value ?? {};
   const stale = held.stale;
   const [skillsOpen, setSkillsOpen] = useState(false);
   // 批量设置之前的状态，用于撤销；手动改任何一个 skill 或移除后失效
@@ -319,10 +321,10 @@ export function ContextPanel({
 
         <Breakdown usage={usage} denom={denom} />
 
-        {/* 上下文走势：每次请求的输入大小，点柱子看增长来自哪些工具 */}
+        {/* 上下文与缓存：堆叠柱（读/写/未命中）+ 命中率折线 + 压缩标注 */}
         <section className="cz-ctx__section">
-          <h3 className="cz-ctx__sub">上下文走势</h3>
-          <ContextChart points={cache} turns={turns} intro={waking} />
+          <h3 className="cz-ctx__sub">上下文与缓存</h3>
+          <ContextCacheChart points={cache} turns={turns} compactions={compactions} intro={waking} />
         </section>
 
         {/* deferred：延迟加载项的占用，单独一节 */}
@@ -337,11 +339,18 @@ export function ContextPanel({
           </section>
         )}
 
-        {/* 缓存命中率走势 */}
-        <section className="cz-ctx__section">
-          <h3 className="cz-ctx__sub">缓存命中率</h3>
-          <CacheChart points={cache} intro={waking} />
-        </section>
+        {/* Token 用量：总览 / 按模型 / 按子代理 */}
+        <TokenUsageSection
+          snapshot={sessionUsage}
+          points={cache}
+          turns={turns}
+          subs={subCosts}
+          subagents={subagents?.state.config}
+          fallbackModel={model}
+          intro={waking}
+          onJumpTurn={onJumpTurn}
+          onOpenSubagent={onOpenSubagent}
+        />
 
         {/* 花费：按价格表算的会话金额 */}
         <CostSection

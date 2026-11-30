@@ -2,7 +2,7 @@
  * 容器查询根据自身宽度自动在 4 列 / 2×2 / 1 列之间切换；配色变量沿用 ContextPanel.css。 */
 .cz-ub-dock {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: var(--sp-2);
   color: var(--text);
   font-size: var(--fs-sm);

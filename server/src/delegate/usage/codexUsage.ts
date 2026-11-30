@@ -122,6 +122,7 @@ export class CodexUsageAdapter implements UsageAdapter {
       read,
       rate: (read / total) * 100,
       output,
+      at: Date.now(),
       ...(tools ? { tools } : {}),
       ...(this.model ? { model: this.model } : {}),
     };

@@ -5,8 +5,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import {
-  type CachePoint, type CostParts, type PinKind, type PriceTable, type RequestUsage, type SessionConfig, type SessionDetail, type SessionSummary, type SubagentCost,
-  ZERO_COST, addCost, cachePointOf, mergeTools, pushCachePoint, requestCost, uncachedCost,
+  type CachePoint, type CostParts, type ModelTokenTotals, type PinKind, type PriceTable, type RequestUsage,
+  type SessionConfig, type SessionDetail, type SessionSummary, type SessionUsage, type SubagentCost, type TokenTotals, type TokenUsageSide,
+  ZERO_COST, addCost, cachePointOf, mergeTools, requestCost, uncachedCost,
 } from '@cosyee/shared';
 import type { DelegateUsageRecord } from './delegate/record.js';
 import { encodeCwdCandidates, isSafeId, isSessionUuid, projectsDir } from './paths.js';
@@ -34,6 +35,171 @@ interface DetailCacheEntry {
   mtimeMs: number;
   size: number;
   detail: SessionDetail;
+}
+
+interface MainUsageCacheEntry {
+  mtimeMs: number;
+  size: number;
+  side: TokenUsageSide;
+}
+
+function parseTimestamp(v: unknown): number | undefined {
+  if (typeof v !== 'string' || !v) return undefined;
+  const t = Date.parse(v);
+  return Number.isFinite(t) && t > 0 ? t : undefined;
+}
+
+/**
+ * 流式扫描一个 jsonl 记录文件，提取所有带 usage 的 assistant 请求并按 message.id 去重合并。
+ * 不受前端 MAX_CACHE_POINTS 上限限制；同 id 跨行合并 tools、output / at 取较大值。
+ */
+export async function readJsonlPoints(file: string, opts: { skipSidechain?: boolean } = {}): Promise<CachePoint[]> {
+  const points: CachePoint[] = [];
+  const byId = new Map<string, number>();
+  const pendingTools = new Map<string, string[]>();
+  let anon = 0;
+  const rl = readline.createInterface({ input: fs.createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity });
+  try {
+    for await (const line of rl) {
+      if (!line.includes('"usage"') && !line.includes('"tool_use"')) continue;
+      const e = parseLine(line);
+      if (!e || e.type !== 'assistant') continue;
+      if (opts.skipSidechain && e.isSidechain === true) continue;
+      const msg = e.message;
+      if (!msg || typeof msg !== 'object') continue;
+      if (typeof msg.model === 'string' && msg.model.startsWith('<')) continue;
+
+      const hasUsage = !!msg.usage && typeof msg.usage === 'object';
+      const rawId = typeof msg.id === 'string' && msg.id ? msg.id : '';
+      if (hasUsage) {
+        const at = parseTimestamp(e.timestamp);
+        const target = rawId ? msg : { ...msg, id: `#${anon++}` };
+        const pt = cachePointOf(target, 0, at);
+        if (pt) {
+          const extra = rawId ? pendingTools.get(rawId) : undefined;
+          if (extra) {
+            const merged = mergeTools(extra, pt.tools);
+            if (merged) pt.tools = merged;
+            pendingTools.delete(rawId);
+          }
+          const idx = byId.get(pt.id);
+          if (idx !== undefined) {
+            const o = points[idx]!;
+            const tools = mergeTools(o.tools, pt.tools);
+            const output = Math.max(o.output ?? 0, pt.output ?? 0);
+            const model = pt.model ?? o.model;
+            const create1h = pt.create1h ?? o.create1h;
+            const fast = pt.fast ?? o.fast;
+            const usGeo = pt.usGeo ?? o.usGeo;
+            const mergedAt = o.at !== undefined && pt.at !== undefined ? Math.max(o.at, pt.at) : (pt.at ?? o.at);
+            const n: CachePoint = { ...pt, turn: o.turn, output };
+            if (tools) n.tools = tools;
+            else delete n.tools;
+            if (model) n.model = model;
+            if (create1h !== undefined) n.create1h = create1h;
+            if (fast) n.fast = fast;
+            if (usGeo) n.usGeo = usGeo;
+            if (mergedAt !== undefined) n.at = mergedAt;
+            else delete n.at;
+            points[idx] = n;
+          } else {
+            byId.set(pt.id, points.length);
+            points.push(pt);
+          }
+        }
+      } else if (rawId && Array.isArray(msg.content)) {
+        const tids: string[] = [];
+        for (const b of msg.content) {
+          if (b && typeof b === 'object' && b.type === 'tool_use' && typeof b.id === 'string' && b.id) tids.push(b.id);
+        }
+        if (tids.length) {
+          const idx = byId.get(rawId);
+          if (idx !== undefined) {
+            const merged = mergeTools(points[idx]!.tools, tids);
+            if (merged && merged !== points[idx]!.tools) points[idx] = { ...points[idx]!, tools: merged };
+          } else {
+            pendingTools.set(rawId, mergeTools(pendingTools.get(rawId), tids) ?? tids);
+          }
+        }
+      }
+    }
+  } finally {
+    rl.close();
+  }
+  return points;
+}
+
+/** 按模型汇总一组 CachePoint 的 token 用量，models 按 input+create+read+output 降序排 */
+export function aggregatePoints(points: Iterable<CachePoint>): TokenUsageSide {
+  interface Bucket {
+    requests: number;
+    input: number;
+    create: number;
+    read: number;
+    output: number;
+    estimated: number;
+    credits: number;
+  }
+  const empty = (): Bucket => ({ requests: 0, input: 0, create: 0, read: 0, output: 0, estimated: 0, credits: 0 });
+  const totalB = empty();
+  const byModel = new Map<string, Bucket>();
+
+  const add = (b: Bucket, inp: number, cre: number, rd: number, out: number, hasTokens: boolean, estimated: boolean, credits: number) => {
+    if (hasTokens) {
+      b.requests++;
+      b.input += inp;
+      b.create += cre;
+      b.read += rd;
+      b.output += out;
+      if (estimated) b.estimated++;
+    }
+    if (credits > 0) b.credits += credits;
+  };
+
+  for (const p of points) {
+    const inp = p.input > 0 ? p.input : 0;
+    const cre = p.create > 0 ? p.create : 0;
+    const rd = p.read > 0 ? p.read : 0;
+    const out = (p.output ?? 0) > 0 ? (p.output ?? 0) : 0;
+    const hasTokens = inp + cre + rd + out > 0;
+    const credits = typeof p.credits === 'number' && Number.isFinite(p.credits) && p.credits > 0 ? p.credits : 0;
+    if (!hasTokens && credits <= 0) continue;
+
+    const model = p.model && !p.model.startsWith('<') ? p.model : 'unknown';
+    let mb = byModel.get(model);
+    if (!mb) {
+      mb = empty();
+      byModel.set(model, mb);
+    }
+    const est = p.estimated === true;
+    add(totalB, inp, cre, rd, out, hasTokens, est, credits);
+    add(mb, inp, cre, rd, out, hasTokens, est, credits);
+  }
+
+  const finish = (b: Bucket): TokenTotals => {
+    const roundedCredits = b.credits > 0 ? Math.round(b.credits * 1e6) / 1e6 : 0;
+    return {
+      requests: b.requests,
+      input: b.input,
+      create: b.create,
+      read: b.read,
+      output: b.output,
+      ...(b.estimated > 0 ? { estimated: b.estimated } : {}),
+      ...(roundedCredits > 0 ? { credits: roundedCredits } : {}),
+    };
+  };
+
+  const models: ModelTokenTotals[] = [...byModel.entries()]
+    .map(([model, b]) => ({ model, ...finish(b) }))
+    .sort((a, b) => {
+      const diff = (b.input + b.create + b.read + b.output) - (a.input + a.create + a.read + a.output);
+      if (diff !== 0) return diff;
+      const cdiff = (b.credits ?? 0) - (a.credits ?? 0);
+      if (cdiff !== 0) return cdiff;
+      return a.model.localeCompare(b.model);
+    });
+
+  return { total: finish(totalB), models };
 }
 
 async function exists(p: string): Promise<boolean> {
@@ -105,6 +271,8 @@ export class Sessions {
   private detailCache = new Map<string, DetailCacheEntry>();
   /** 同一文件（路径 + mtime + size）的并发详情读取合并成一次 */
   private detailInflight = new Map<string, Promise<SessionDetail>>();
+  private mainUsageCache = new Map<string, MainUsageCacheEntry>();
+  private mainUsageInflight = new Map<string, Promise<TokenUsageSide>>();
   /** 会话文件 → 已确认提到过的路径（mentions 的命中缓存） */
   private mentionHits = new Map<string, Set<string>>();
 
@@ -445,14 +613,9 @@ export class Sessions {
     throw new HttpError(404, '找不到该子代理的记录');
   }
 
-  /** 每个子代理的花费：原生 agent-<id>.jsonl + 委派记录 cosyee_usage，均按 forkChain 查找并按价格表计价 */
-  async subagentCosts(id: string, cwd: string, table: PriceTable): Promise<SubagentCost[]> {
-    const loc = await this.locate(id, cwd);
-    if (!loc) throw new HttpError(404, '会话不存在');
-    const chain = this.forkChain(id);
-
-    // 1) 原生子代理（subagents/agent-<id>.jsonl），沿分支链去重（当前会话优先）
-    const nativeTargets: { subDir: string; agentId: string }[] = [];
+  /** 收集分支链上所有原生子代理文件（按 agentId 去重，当前会话优先） */
+  private async collectNativeSubagents(loc: LocatedSession, chain: string[]): Promise<{ subDir: string; agentId: string }[]> {
+    const targets: { subDir: string; agentId: string }[] = [];
     const seenAgents = new Set<string>();
     for (const sid of chain) {
       const subDir = path.join(loc.dir, sid, 'subagents');
@@ -467,9 +630,94 @@ export class Sessions {
       for (const agentId of ids) {
         if (seenAgents.has(agentId)) continue;
         seenAgents.add(agentId);
-        nativeTargets.push({ subDir, agentId });
+        targets.push({ subDir, agentId });
       }
     }
+    return targets;
+  }
+
+  /** 收集分支链上所有委派子代理的逐次用量记录（按 toolUseId 去重，当前会话优先） */
+  private async collectDelegateUsages(chain: string[]): Promise<DelegateUsageRecord[]> {
+    if (!this.flags?.delegateUsages) return [];
+    const out: DelegateUsageRecord[] = [];
+    const seenTools = new Set<string>();
+    for (const sid of chain) {
+      const recs = await this.flags.delegateUsages(sid);
+      for (const rec of recs) {
+        if (seenTools.has(rec.toolUseId)) continue;
+        seenTools.add(rec.toolUseId);
+        out.push(rec);
+      }
+    }
+    return out;
+  }
+
+  /** 主会话完整 token 用量：按 mtimeMs + size 缓存，并发请求合并成一次流式读取 */
+  private async mainUsage(file: string): Promise<TokenUsageSide> {
+    let st: fs.Stats;
+    try {
+      st = await fs.promises.stat(file);
+    } catch {
+      throw new HttpError(404, '会话不存在');
+    }
+    const hit = this.mainUsageCache.get(file);
+    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.side;
+
+    const key = `${file}\0${st.mtimeMs}\0${st.size}`;
+    const pending = this.mainUsageInflight.get(key);
+    if (pending) return pending;
+
+    const job = readJsonlPoints(file, { skipSidechain: true })
+      .then((points) => {
+        const side = aggregatePoints(points);
+        this.mainUsageCache.delete(file);
+        this.mainUsageCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, side });
+        if (this.mainUsageCache.size > DETAIL_CACHE_MAX) {
+          const oldest = this.mainUsageCache.keys().next().value;
+          if (oldest !== undefined) this.mainUsageCache.delete(oldest);
+        }
+        return side;
+      })
+      .finally(() => {
+        this.mainUsageInflight.delete(key);
+      });
+    this.mainUsageInflight.set(key, job);
+    return job;
+  }
+
+  /** 会话完整 token 用量统计：主会话扫完整 jsonl（跳过 isSidechain），子代理复用原生 + 委派记录 */
+  async usage(id: string, cwd: string): Promise<SessionUsage> {
+    const loc = await this.locate(id, cwd);
+    if (!loc) throw new HttpError(404, '会话不存在');
+    const chain = this.forkChain(id);
+
+    const [main, nativeTargets, delegateRecs] = await Promise.all([
+      this.mainUsage(loc.file),
+      this.collectNativeSubagents(loc, chain),
+      this.collectDelegateUsages(chain),
+    ]);
+    const nativePointLists = await mapLimit(nativeTargets, CONCURRENCY, ({ subDir, agentId }) =>
+      readJsonlPoints(path.join(subDir, `agent-${agentId}.jsonl`)).catch(() => [] as CachePoint[]),
+    );
+    const subPoints: CachePoint[] = [];
+    for (const pts of nativePointLists) subPoints.push(...pts);
+    for (const rec of delegateRecs) subPoints.push(...rec.points);
+
+    return {
+      main,
+      subs: aggregatePoints(subPoints),
+      at: Date.now(),
+    };
+  }
+
+  /** 每个子代理的花费：原生 agent-<id>.jsonl + 委派记录 cosyee_usage，均按 forkChain 查找并按价格表计价 */
+  async subagentCosts(id: string, cwd: string, table: PriceTable): Promise<SubagentCost[]> {
+    const loc = await this.locate(id, cwd);
+    if (!loc) throw new HttpError(404, '会话不存在');
+    const chain = this.forkChain(id);
+
+    // 1) 原生子代理（subagents/agent-<id>.jsonl），沿分支链去重（当前会话优先）
+    const nativeTargets = await this.collectNativeSubagents(loc, chain);
     const nativeCosts = await mapLimit(nativeTargets, CONCURRENCY, async ({ subDir, agentId }) => {
       let meta: Json = {};
       try {
@@ -479,31 +727,23 @@ export class Sessions {
     });
 
     // 2) 委派子代理（~/.cosyee/delegates/<sid>/<toolUseId>.jsonl 里的 cosyee_usage），沿分支链去重
-    const delegateCosts: SubagentCost[] = [];
-    if (this.flags?.delegateUsages) {
-      const seenTools = new Set<string>();
-      for (const sid of chain) {
-        const recs = await this.flags.delegateUsages(sid);
-        for (const rec of recs) {
-          if (seenTools.has(rec.toolUseId)) continue;
-          seenTools.add(rec.toolUseId);
-          const { cost, uncached, unpriced, models, credits, creditPoints } = this.pricePoints(rec.points, table);
-          delegateCosts.push({
-            agentId: rec.agentId,
-            toolUseId: rec.toolUseId,
-            ...(rec.agentType ? { agentType: rec.agentType } : {}),
-            ...(rec.source ? { source: rec.source } : {}),
-            requests: rec.points.length - creditPoints,
-            cost,
-            uncached,
-            unpriced,
-            models,
-            ...(credits > 0 ? { credits } : {}),
-            points: rec.points,
-          });
-        }
-      }
-    }
+    const delegateRecs = await this.collectDelegateUsages(chain);
+    const delegateCosts: SubagentCost[] = delegateRecs.map((rec) => {
+      const { cost, uncached, unpriced, models, credits, creditPoints } = this.pricePoints(rec.points, table);
+      return {
+        agentId: rec.agentId,
+        toolUseId: rec.toolUseId,
+        ...(rec.agentType ? { agentType: rec.agentType } : {}),
+        ...(rec.source ? { source: rec.source } : {}),
+        requests: rec.points.length - creditPoints,
+        cost,
+        uncached,
+        unpriced,
+        models,
+        ...(credits > 0 ? { credits } : {}),
+        points: rec.points,
+      };
+    });
 
     return [...nativeCosts, ...delegateCosts];
   }
@@ -552,53 +792,7 @@ export class Sessions {
   }
 
   private async costOfAgent(file: string, agentId: string, meta: Json, table: PriceTable): Promise<SubagentCost> {
-    // 同一个 message.id 会被流式写多次（中途用量 + 最终用量，或分块含 tool_use）：跨行合并 tools、取最大 output
-    const points: CachePoint[] = [];
-    const pendingTools = new Map<string, string[]>();
-    let anon = 0;
-    const rl = readline.createInterface({ input: fs.createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity });
-    try {
-      for await (const line of rl) {
-        if (!line.includes('"usage"') && !line.includes('"tool_use"')) continue;
-        const e = parseLine(line);
-        if (!e || e.type !== 'assistant') continue;
-        const msg = e.message;
-        if (!msg || typeof msg !== 'object') continue;
-        if (msg.model === '<synthetic>') continue;
-
-        const hasUsage = !!msg.usage && typeof msg.usage === 'object';
-        const rawId = typeof msg.id === 'string' && msg.id ? msg.id : '';
-        if (hasUsage) {
-          const target = rawId ? msg : { ...msg, id: `#${anon++}` };
-          const pt = cachePointOf(target, 0);
-          if (pt) {
-            const extra = rawId ? pendingTools.get(rawId) : undefined;
-            if (extra) {
-              const merged = mergeTools(extra, pt.tools);
-              if (merged) pt.tools = merged;
-              pendingTools.delete(rawId);
-            }
-            pushCachePoint(points, pt);
-          }
-        } else if (rawId && Array.isArray(msg.content)) {
-          const tids: string[] = [];
-          for (const b of msg.content) {
-            if (b && typeof b === 'object' && b.type === 'tool_use' && typeof b.id === 'string' && b.id) tids.push(b.id);
-          }
-          if (tids.length) {
-            const at = points.findIndex((x) => x.id === rawId);
-            if (at >= 0) {
-              const merged = mergeTools(points[at]!.tools, tids);
-              if (merged && merged !== points[at]!.tools) points[at] = { ...points[at]!, tools: merged };
-            } else {
-              pendingTools.set(rawId, mergeTools(pendingTools.get(rawId), tids) ?? tids);
-            }
-          }
-        }
-      }
-    } finally {
-      rl.close();
-    }
+    const points = await readJsonlPoints(file);
     const { cost, uncached, unpriced, models } = this.pricePoints(points, table);
     return {
       agentId,

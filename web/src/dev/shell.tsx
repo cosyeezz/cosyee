@@ -1,7 +1,7 @@
 // 外壳调试页：http://127.0.0.1:5173/?dev=shell
 import { useMemo, useState } from 'react';
 import { BUILTIN_PRICES, DEFAULT_SUBAGENTS } from '@cosyee/shared';
-import type { CachePoint, ContextUsage, DelegateJobInfo, DelegateModelList, DeletedSession, SessionSummary, SkillMode, SubagentConfig, SubagentCost, SubagentRun, SubagentState, SubagentTypeInfo, Turn, Workspace } from '@cosyee/shared';
+import type { CachePoint, CompactMark, ContextUsage, DelegateJobInfo, DelegateModelList, DeletedSession, SessionSummary, SkillMode, SubagentConfig, SubagentCost, SubagentRun, SubagentState, SubagentTypeInfo, Turn, Workspace } from '@cosyee/shared';
 import { AppShell } from '../ui/layout/AppShell';
 import { NARROW_QUERY, useMediaQuery } from '../ui/layout/useMediaQuery';
 import { PinnedRail } from '../ui/sidebar/PinnedRail';
@@ -46,9 +46,33 @@ const devTurns: Turn[] = [
   },
 ];
 const devSubCosts: SubagentCost[] = [
-  { agentId: 'ag-native-1', toolUseId: 'demo-native', agentType: 'Explore', source: 'native', requests: 4, cost: { input: 0.02, write: 0.14, read: 0.03, output: 0.04 }, uncached: 0.35, unpriced: 0, models: ['claude-sonnet-4-5-20250929'] },
-  { agentId: 'ag-agy-1', toolUseId: 'demo-agy', agentType: 'Explore', source: 'agy', requests: 3, cost: { input: 0.11, write: 0, read: 0.01, output: 0.03 }, uncached: 0.22, unpriced: 0, models: ['gemini-4-neon'] },
-  { agentId: 'ag-codex-1', toolUseId: 'demo-codex', agentType: 'general-purpose', source: 'codex', requests: 3, cost: { input: 0.04, write: 0, read: 0.01, output: 0.04 }, uncached: 0.14, unpriced: 0, models: ['gpt-5.3-codex'] },
+  {
+    agentId: 'ag-native-1', toolUseId: 'demo-native', agentType: 'Explore', source: 'native', requests: 4,
+    cost: { input: 0.02, write: 0.14, read: 0.03, output: 0.04 }, uncached: 0.35, unpriced: 0, models: ['claude-sonnet-4-5-20250929'],
+    points: [
+      { id: 'dn1', turn: 0, input: 420, create: 22_000, read: 0, output: 380, rate: 0, model: 'claude-sonnet-4-5-20250929' },
+      { id: 'dn2', turn: 0, input: 160, create: 6_400, read: 22_420, output: 520, rate: 77.4, model: 'claude-sonnet-4-5-20250929' },
+    ],
+  },
+  {
+    agentId: 'ag-agy-1', toolUseId: 'demo-agy', agentType: 'Explore', source: 'agy', requests: 3,
+    cost: { input: 0.11, write: 0, read: 0.01, output: 0.03 }, uncached: 0.22, unpriced: 0, models: ['gemini-4-neon'],
+    points: [
+      { id: 'da1', turn: 0, input: 26_000, create: 0, read: 0, output: 450, rate: 0, model: 'gemini-4-neon', estimated: true },
+      { id: 'da2', turn: 0, input: 8_400, create: 0, read: 26_000, output: 720, rate: 75.6, model: 'gemini-4-neon', estimated: true },
+    ],
+  },
+  {
+    agentId: 'ag-codex-1', toolUseId: 'demo-codex', agentType: 'general-purpose', source: 'codex', requests: 3,
+    cost: { input: 0.04, write: 0, read: 0.01, output: 0.04 }, uncached: 0.14, unpriced: 0, models: ['gpt-5.3-codex'],
+    points: [
+      { id: 'dc1', turn: 0, input: 18_500, create: 0, read: 0, output: 640, rate: 0, model: 'gpt-5.3-codex' },
+      { id: 'dc2', turn: 0, input: 3_200, create: 0, read: 18_500, output: 1_120, rate: 85.3, model: 'gpt-5.3-codex' },
+    ],
+  },
+];
+const devCompactions: CompactMark[] = [
+  { id: 'cmp-1', turn: 1, trigger: 'auto', pre: 35_920, post: 18_400, durationMs: 3200, after: 'dm3', at: Date.now() - 60_000 },
 ];
 const devCache: CachePoint[] = [
   [0, 0, 18_000, 120, undefined],
@@ -578,6 +602,7 @@ export default function ShellDev() {
             usage={usage}
             cache={devCache}
             turns={devTurns}
+            compactions={devCompactions}
             subCosts={devSubCosts}
             subagents={subagents.config}
             subagentAccounts={subagents.accounts}
@@ -644,6 +669,7 @@ export default function ShellDev() {
           toolStats={stress ? { counts: { Bash: 123_456, Read: 8_921 }, skills: { impeccable: 1_234 }, sessions: 88, at: 0 } : null}
           cache={devCache}
           turns={devTurns}
+          compactions={devCompactions}
           subCosts={devSubCosts}
           billing={devQuery.get('billing') === 'subscription' ? 'subscription' : 'api'}
           onOpenSubagent={(_turnId, toolUseId) => {

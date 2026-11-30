@@ -69,6 +69,7 @@ describe('CodexUsageAdapter', () => {
       read: 15000,
       rate: (15000 / 21135) * 100,
       output: 151,
+      at: expect.any(Number),
       tools: ['cmd_1', 'patch_1:0'],
       model: 'gpt-5.4',
     });
@@ -274,6 +275,7 @@ describe('AgyUsageAdapter', () => {
       read: 8759,
       rate: (8759 / (2514 + 8759)) * 100,
       output: 68,
+      at: expect.any(Number),
       model: 'gemini-4-neon-high',
     });
     for (const p of t2Final) pushCachePoint(cache, p);
@@ -360,6 +362,7 @@ describe('DelegateJobs + DelegateRecorder + 历史接口', () => {
         rate: (500 / 1500) * 100,
         output: 80,
         model: 'gpt-5.4',
+        at: expect.any(Number),
         tools: [delegateToolId(TOOL_USE_ID, 'call_1')],
       },
       window: 272000,

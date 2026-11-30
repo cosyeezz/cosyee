@@ -287,13 +287,14 @@ function processEntries(entries: unknown[], sub: boolean, running: boolean): Ctx
         if (!ctx.cur) break;
         touch(ctx.cur, '');
         applyAssistantMessage(ctx.cur, '', raw.message);
-        const p = cachePointOf(raw.message, sub ? 0 : ctx.turns.length);
+        const p = cachePointOf(raw.message, sub ? 0 : ctx.turns.length, at);
         if (p) pushCachePoint((ctx.meta.cache ??= []), p);
         break;
       }
       case 'system': {
         if (sub && isCosyeeUsageEvent(raw)) {
-          const pt: CachePoint = raw.point.turn === 0 ? raw.point : { ...raw.point, turn: 0 };
+          const basePt: CachePoint = raw.point.turn === 0 ? raw.point : { ...raw.point, turn: 0 };
+          const pt: CachePoint = basePt.at === undefined && at > 0 ? { ...basePt, at } : basePt;
           pushCachePoint((ctx.meta.cache ??= []), pt);
           if (raw.window !== undefined) ctx.contextWindow = raw.window;
           break;

@@ -115,6 +115,7 @@ export class AgyUsageAdapter implements UsageAdapter {
         rate: 0,
         output: 0,
         estimated: true,
+        at: Date.now(),
         ...(tools ? { tools } : {}),
         ...(this.model ? { model: this.model } : {}),
       };
@@ -154,6 +155,7 @@ export class AgyUsageAdapter implements UsageAdapter {
     const totalThought = posNum(usage.thoughtTokens);
     const totalContext = totalInput + totalCreate + totalRead;
 
+    const now = Date.now();
     if (this.entries.length === 0) {
       if (totalContext <= 0) return [];
       const tools = this.pendingTools.length ? this.pendingTools.slice() : undefined;
@@ -168,6 +170,7 @@ export class AgyUsageAdapter implements UsageAdapter {
         read: totalRead,
         rate: (totalRead / totalContext) * 100,
         output: totalOutput,
+        at: now,
         ...(tools ? { tools } : {}),
         ...(this.model ? { model: this.model } : {}),
       };
@@ -189,6 +192,7 @@ export class AgyUsageAdapter implements UsageAdapter {
         read: totalRead,
         rate: (totalRead / totalContext) * 100,
         output: totalOutput,
+        at: Math.max(prev.at ?? 0, now),
         ...(prev.tools ? { tools: prev.tools } : {}),
         ...(prev.model ? { model: prev.model } : {}),
       };
@@ -227,6 +231,7 @@ export class AgyUsageAdapter implements UsageAdapter {
         output: outTok,
         estimated: true,
         allocated: true,
+        at: Math.max(prev.at ?? 0, now),
         ...(prev.tools ? { tools: prev.tools } : {}),
         ...(prev.model ? { model: prev.model } : {}),
       };

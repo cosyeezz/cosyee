@@ -83,6 +83,7 @@ export class PiUsageAdapter implements UsageAdapter {
       read,
       rate: (read / total) * 100,
       output,
+      at: Date.now(),
       ...(tools.length ? { tools } : {}),
       ...(model ? { model } : {}),
     }];

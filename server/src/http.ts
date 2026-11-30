@@ -1157,6 +1157,11 @@ export function createHandler(deps: HttpDeps) {
       return sendJsonMaybeGzip(req, res, 200, { items });
     }
 
+    if (method === 'GET' && (m = /^\/api\/sessions\/([^/]+)\/usage$/.exec(p))) {
+      const usage = await deps.sessions.usage(decodeURIComponent(m[1]!), needCwd(q.get('cwd')));
+      return sendJsonMaybeGzip(req, res, 200, usage);
+    }
+
     if (method === 'GET' && p === '/api/pricing') return sendJson(res, 200, deps.pricing.table());
 
     if (method === 'POST' && (m = /^\/api\/sessions\/([^/]+)\/rename$/.exec(p))) {

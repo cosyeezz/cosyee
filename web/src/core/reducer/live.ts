@@ -131,7 +131,8 @@ function applySystem(s: ConvState, e: Record<string, unknown>, now: number): Con
   switch (e.subtype) {
     case COSYEE_USAGE_SUBTYPE: {
       if (!isCosyeeUsageEvent(e)) return s;
-      const pt: CachePoint = e.point.turn === 0 ? e.point : { ...e.point, turn: 0 };
+      const basePt: CachePoint = e.point.turn === 0 ? e.point : { ...e.point, turn: 0 };
+      const pt: CachePoint = basePt.at === undefined && now > 0 ? { ...basePt, at: now } : basePt;
       const win = e.window;
       return mapSubagentRuns(s, e.parent_tool_use_id, (run) => {
         const list = (run.cache ?? []).slice();
@@ -296,11 +297,11 @@ function applyStream(s: ConvState, e: Record<string, unknown>, now: number): Con
     const scope = scopeOf(e);
     const id = str(e.api_message_id) || s.book?.curMsg[scope] || '';
     if (scope === '') {
-      const meta = recordCacheDelta(s.meta, id, ev.usage, s.turns.length - 1);
+      const meta = recordCacheDelta(s.meta, id, ev.usage, s.turns.length - 1, now);
       return meta === s.meta ? s : { ...s, meta };
     }
     return mapSubagentRuns(s, scope, (run) => {
-      const list = applyCacheDelta(run.cache, id, ev.usage, 0);
+      const list = applyCacheDelta(run.cache, id, ev.usage, 0, now);
       return list ? { ...run, cache: list } : run;
     });
   }
@@ -447,10 +448,10 @@ export function applyLive(s: ConvState, e: unknown, now: number): ConvState {
       if (scope !== '' && !run) return s;
       touch(d, scope);
       applyAssistantMessage(d, scope, e.message);
-      if (run) recordRunCache(run, isObj(e.message) ? e.message : null);
+      if (run) recordRunCache(run, isObj(e.message) ? e.message : null, now);
       const next = commit(s, d);
       // 缓存命中率：主线程记入 meta.cache，子代理记入 run.cache（不混入主线程）
-      return scope === '' ? { ...next, meta: recordCache(next.meta, isObj(e.message) ? e.message : null, next.turns.length - 1) } : next;
+      return scope === '' ? { ...next, meta: recordCache(next.meta, isObj(e.message) ? e.message : null, next.turns.length - 1, now) } : next;
     }
     case 'user': {
       // 后台委派的完成通知（服务端注入给 CLI 的 user 消息，若被回放出来）：不开轮、不显示，只给委派子代理落定结果

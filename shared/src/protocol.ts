@@ -1185,6 +1185,47 @@ export interface SubagentCost {
   points?: CachePoint[];
 }
 
+/** 一组 API 请求的 token 合计（按 message.id 去重后逐请求相加） */
+export interface TokenTotals {
+  /** 有 token 用量的请求数（不含只报 credits 的请求） */
+  requests: number;
+  /** 未命中缓存的输入 */
+  input: number;
+  /** 写缓存 */
+  create: number;
+  /** 读缓存 */
+  read: number;
+  /** 输出 */
+  output: number;
+  /** 其中拆分为估算值的请求数（agy 等）；没有时不设 */
+  estimated?: number;
+  /** 只报 credits 的请求（Kiro CLI）消耗合计，不计入上面各项；没有时不设 */
+  credits?: number;
+}
+
+export interface ModelTokenTotals extends TokenTotals {
+  /** 模型 id（原样）；未知时为 'unknown' */
+  model: string;
+}
+
+/** 一方（主会话或子代理）的 token 用量 */
+export interface TokenUsageSide {
+  total: TokenTotals;
+  /** 按 total 处理量（input+create+read+output）降序 */
+  models: ModelTokenTotals[];
+}
+
+/**
+ * 会话 token 用量（GET /api/sessions/:id/usage?cwd=）：服务端扫完整记录文件，不受前端 2000 点上限影响。
+ * main = 主会话记录里的 assistant 请求；subs = 原生子代理 + 委派子代理（与 subagent-costs 同一批数据）
+ */
+export interface SessionUsage {
+  main: TokenUsageSide;
+  subs: TokenUsageSide;
+  /** 生成时间 */
+  at: number;
+}
+
 export type ToolLoadClass = 'resident' | 'deferred' | 'unknown';
 export type ToolLoadSource = 'session' | 'cache' | 'static';
 

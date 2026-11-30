@@ -230,6 +230,7 @@ export class DshUsageAdapter implements UsageAdapter {
         rate: 0,
         output: 0,
         estimated: true,
+        at: Date.now(),
         ...(this.model ? { model: this.model } : {}),
       };
       this.points.set(id, point);
@@ -270,6 +271,8 @@ export class DshUsageAdapter implements UsageAdapter {
       const model = r.model ? bareModel(r.model) : this.model;
       if (model) this.model = model;
       if (r.reasoning > 0) this.reasoningById.set(id, r.reasoning);
+      const prev = this.points.get(id);
+      const now = Date.now();
       const point: CachePoint = {
         id,
         turn: 0,
@@ -278,6 +281,7 @@ export class DshUsageAdapter implements UsageAdapter {
         read: r.read,
         rate: context > 0 ? (r.read / context) * 100 : 0,
         output: r.output,
+        at: Math.max(prev?.at ?? 0, now),
         ...(r.tools.length ? { tools: r.tools } : {}),
         ...(model ? { model } : {}),
       };

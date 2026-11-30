@@ -3,7 +3,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useS
 import {
   BUILTIN_PRICES, hasModelMapping,
   type Account, type AccountList, type Attachment, type Bootstrap, type BrowserPickResult, type CachePoint, type CliModelList, type DelegateBackendId, type DelegateJobInfo, type DelegateRunRoute, type DeletedSession, type PendingPrompt, type PriceTable, type PromptReply, type QueueMode,
-  type SessionConfig, type SessionSummary, type SkillMode, type SubagentCost, type SubagentRun, type ToolStats, type Workspace, type Turn,
+  type SessionConfig, type SessionSummary, type SessionUsage, type SkillMode, type SubagentCost, type SubagentRun, type ToolStats, type Workspace, type Turn,
 } from '@cosyee/shared';
 import { api, socket } from '../core/api';
 import { upgradeToHttps } from '../core/speech/https';
@@ -920,8 +920,9 @@ export function MainApp() {
   useEffect(() => {
     api.getPricing().then(setPricing).catch(() => {});
   }, []);
-  // 子代理的花费由服务端读子代理记录算好：换会话、一轮结束时重取（记下是哪个会话的，切走后不串到别的会话上）
+  // 子代理的花费与完整 token 用量快照由服务端读记录算好：换会话、一轮结束时重取（记下是哪个会话的，切走后不串到别的会话上）
   const [subCosts, setSubCosts] = useState<{ id: string; items: SubagentCost[] } | null>(null);
+  const [sessionUsage, setSessionUsage] = useState<{ id: string; data: SessionUsage | null } | null>(null);
   const subCostSeq = useRef(0);
   const subCostCwd = sel && !isDraft(sel) ? sel.cwd : null;
   useEffect(() => {
@@ -930,6 +931,9 @@ export function MainApp() {
     api.subagentCosts(selKey, subCostCwd)
       .then((r) => { if (seq === subCostSeq.current) setSubCosts({ id: selKey, items: r.items }); })
       .catch(() => { if (seq === subCostSeq.current) setSubCosts({ id: selKey, items: [] }); });
+    api.sessionUsage(selKey, subCostCwd)
+      .then((data) => { if (seq === subCostSeq.current) setSessionUsage({ id: selKey, data }); })
+      .catch(() => { if (seq === subCostSeq.current) setSessionUsage({ id: selKey, data: null }); });
   }, [selKey, subCostCwd, running]);
   // 计费方式：会话用的账号是 API 账号（官方 / 第三方地址）还是订阅账号
   const [accounts, setAccounts] = useState<AccountList | null>(null);
@@ -1717,6 +1721,7 @@ export function MainApp() {
             cliCost={sel && view?.id === sel.id ? view.conv.meta.cliCost : undefined}
             model={sel && view?.id === sel.id ? view.conv.meta.model : undefined}
             subCosts={sel && subCosts?.id === sel.id ? subCosts.items : null}
+            sessionUsage={sel && sessionUsage?.id === sel.id ? sessionUsage.data : null}
             pricing={pricing}
             billing={billing}
             accounts={accounts?.list}

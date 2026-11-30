@@ -84,7 +84,7 @@ export class ClaudeUsageAdapter implements UsageAdapter {
       if (id) this.currentMsgId = id;
       const model = str(m.model);
       if (model && !model.startsWith('<')) this.currentModel = model;
-      const pt = cachePointOf(m, 0);
+      const pt = cachePointOf(m, 0, Date.now());
       return pt ? this.upsert(pt) : [];
     }
 
@@ -117,6 +117,7 @@ export class ClaudeUsageAdapter implements UsageAdapter {
         read: nextRead,
         rate: (nextRead / total) * 100,
         output: nextOutput,
+        at: Math.max(prev.at ?? 0, Date.now()),
       };
       if (samePoint(prev, next)) return [];
       this.byId.set(mid, next);
@@ -136,7 +137,7 @@ export class ClaudeUsageAdapter implements UsageAdapter {
     if (!isObj(message)) return [];
     const model = str(message.model);
     if (model && !model.startsWith('<')) this.currentModel = model;
-    const pt = cachePointOf(message, 0);
+    const pt = cachePointOf(message, 0, Date.now());
     if (pt) return this.upsert(pt);
     // 无 usage 但带 tool_use（分段帧）：把 tool_use id 补进已有同 id 的点
     const mid = str(message.id);
@@ -201,6 +202,7 @@ export class ClaudeUsageAdapter implements UsageAdapter {
     const create1h = pt.create1h ?? prev.create1h;
     const fast = pt.fast ?? prev.fast;
     const usGeo = pt.usGeo ?? prev.usGeo;
+    const at = prev.at !== undefined && pt.at !== undefined ? Math.max(prev.at, pt.at) : (pt.at ?? prev.at);
     const next: CachePoint = {
       id: pt.id,
       turn: 0,
@@ -214,6 +216,7 @@ export class ClaudeUsageAdapter implements UsageAdapter {
       ...(create1h !== undefined ? { create1h } : {}),
       ...(fast ? { fast } : {}),
       ...(usGeo ? { usGeo } : {}),
+      ...(at !== undefined ? { at } : {}),
     };
     if (samePoint(prev, next)) return [];
     this.byId.set(pt.id, next);

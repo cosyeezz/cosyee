@@ -13,7 +13,7 @@ const tok = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v)
 export const MAX_CACHE_POINTS = 2000;
 
 /** assistant message → 一个点；没有 id / usage 或分母为 0 返回 null */
-export function cachePointOf(message: unknown, turn: number): CachePoint | null {
+export function cachePointOf(message: unknown, turn: number, at?: number): CachePoint | null {
   if (!isObj(message)) return null;
   const id = str(message.id);
   const u = message.usage;
@@ -37,6 +37,7 @@ export function cachePointOf(message: unknown, turn: number): CachePoint | null 
   }
   if (u.speed === 'fast') p.fast = true;
   if (u.inference_geo === 'us') p.usGeo = true;
+  if (typeof at === 'number' && Number.isFinite(at) && at > 0) p.at = at;
   return p;
 }
 
@@ -51,22 +52,26 @@ export function mergeTools(a: string[] | undefined, b: string[] | undefined): st
 
 /** 就地加入一个点（同 id 已存在则更新那一点）；返回是否有变化。list 必须是调用方自己拥有的数组 */
 export function pushCachePoint(list: CachePoint[], p: CachePoint): boolean {
-  const at = list.findIndex((x) => x.id === p.id);
-  if (at >= 0) {
-    const o = list[at]!;
+  const idx = list.findIndex((x) => x.id === p.id);
+  if (idx >= 0) {
+    const o = list[idx]!;
     const tools = mergeTools(o.tools, p.tools);
     // 同一条消息分段到达时输出 token 只增不减（流式中间段的 usage 是部分值）
     const output = Math.max(o.output ?? 0, p.output ?? 0);
     const model = p.model ?? o.model;
+    const at = o.at !== undefined && p.at !== undefined ? Math.max(o.at, p.at) : (p.at ?? o.at);
     if (
       o.input === p.input && o.create === p.create && o.read === p.read && tools === o.tools &&
-      (o.output ?? 0) === output && o.model === model && o.create1h === p.create1h && o.fast === p.fast && o.usGeo === p.usGeo
+      (o.output ?? 0) === output && o.model === model && o.create1h === p.create1h && o.fast === p.fast && o.usGeo === p.usGeo &&
+      o.at === at
     ) return false;
     const n: CachePoint = { ...p, turn: o.turn, output };
     if (tools) n.tools = tools;
     else delete n.tools;
     if (model) n.model = model;
-    list[at] = n;
+    if (at !== undefined) n.at = at;
+    else delete n.at;
+    list[idx] = n;
     return true;
   }
   list.push(p);

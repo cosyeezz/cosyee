@@ -1,10 +1,9 @@
 // 统一用量统计看板：主会话右侧悬浮轨（layout="rail"）与子代理浮层底部统计区（layout="dock"）共用。
-// 渲染四块卡片：上下文占用、上下文走势、缓存命中率、花费。
+// 渲染三块卡片：上下文占用、上下文与缓存、花费。
 import { useMemo, useState, type CSSProperties } from 'react';
 import type { AccountEntry, PriceTable, SubagentAccountOption, SubagentConfig, SubagentCost, Turn, UsageTrack } from '@cosyee/shared';
 import { CountUp } from '../motion/CountUp';
-import { CacheChart } from './CacheChart';
-import { ContextChart } from './ContextChart';
+import { ContextCacheChart } from './ContextCacheChart';
 import { CostChart } from './CostChart';
 import { UsageBar, usageDenom } from './ContextPanel';
 import { COST_SOURCES, formatCredits, formatUsd } from './cost';
@@ -145,16 +144,16 @@ export function UsageBoard({
       {hasPoints && (
         <>
           <section className={cardCls} style={{ '--i': 1 } as CSSProperties}>
-            <h3 className="cz-ctx__sub">上下文走势</h3>
-            <ContextChart points={stats.trend} turns={turns} singleTurn={isDock} />
+            <h3 className="cz-ctx__sub">上下文与缓存</h3>
+            <ContextCacheChart
+              points={stats.trend}
+              turns={turns}
+              compactions={track.compactions}
+              singleTurn={isDock}
+              compact
+              creditsOnly={stats.creditsOnly}
+            />
           </section>
-
-          {!stats.creditsOnly && (
-            <section className={cardCls} style={{ '--i': 2 } as CSSProperties}>
-              <h3 className="cz-ctx__sub">缓存命中率</h3>
-              <CacheChart points={stats.trend} singleTurn={isDock} />
-            </section>
-          )}
 
           {stats.creditsOnly ? (
             <section className={cardCls} style={{ '--i': 2 } as CSSProperties} aria-label="用量（Kiro credits）">
@@ -172,7 +171,7 @@ export function UsageBoard({
               <div className="cz-ctx__cost-stats">Kiro CLI 只报 credits、不报 token，不折算成美元</div>
             </section>
           ) : (
-            <section className={cardCls} style={{ '--i': 3 } as CSSProperties} aria-label={costTitle}>
+            <section className={cardCls} style={{ '--i': 2 } as CSSProperties} aria-label={costTitle}>
               <h3 className="cz-ctx__sub">{costTitle}</h3>
               <div className="cz-ctx__cache-head">
                 <CountUp

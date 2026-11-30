@@ -74,6 +74,39 @@ describe('cachePointOf / mergeTools / pushCachePoint', () => {
     expect(list).toHaveLength(MAX_CACHE_POINTS);
     expect(list[0]!.id).toBe('p_5');
   });
+
+  it('cachePointOf 支持可选 at 参数；pushCachePoint 合并同 id 时取较大 at', () => {
+    const msg = {
+      id: 'msg_at',
+      model: 'claude-sonnet-4-5-20250929',
+      usage: { input_tokens: 100, cache_creation_input_tokens: 0, cache_read_input_tokens: 400, output_tokens: 20 },
+    };
+    // 不传或非正 / 非有限数时不写 at
+    expect(cachePointOf(msg, 1)!.at).toBeUndefined();
+    expect(cachePointOf(msg, 1, Number.NaN)!.at).toBeUndefined();
+    expect(cachePointOf(msg, 1, 0)!.at).toBeUndefined();
+    expect(cachePointOf(msg, 1, -10)!.at).toBeUndefined();
+
+    const p1 = cachePointOf(msg, 1, 1_700_000_001_000)!;
+    expect(p1.at).toBe(1_700_000_001_000);
+
+    const list: CachePoint[] = [];
+    expect(pushCachePoint(list, p1)).toBe(true);
+
+    // 同 id 更大的 at 触发更新并取较大值
+    const p2 = cachePointOf(msg, 1, 1_700_000_005_000)!;
+    expect(pushCachePoint(list, p2)).toBe(true);
+    expect(list[0]!.at).toBe(1_700_000_005_000);
+
+    // 同 id 更小的 at 或省略 at 时保留原较大值，无其它变化返回 false
+    const p3 = cachePointOf(msg, 1, 1_700_000_002_000)!;
+    expect(pushCachePoint(list, p3)).toBe(false);
+    expect(list[0]!.at).toBe(1_700_000_005_000);
+
+    const p4 = cachePointOf(msg, 1)!;
+    expect(pushCachePoint(list, p4)).toBe(false);
+    expect(list[0]!.at).toBe(1_700_000_005_000);
+  });
 });
 
 describe('cosyeeUsageEvent / isCosyeeUsageEvent', () => {

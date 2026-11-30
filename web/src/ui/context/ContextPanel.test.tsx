@@ -475,74 +475,10 @@ describe('ContextPanel 自动压缩窗口', () => {
   });
 });
 
-describe('ContextPanel 缓存命中率走势', () => {
-  const pt = (i: number, read: number, create: number, input: number): CachePoint => ({
-    id: 'm' + i, turn: Math.floor(i / 2), read, create, input, rate: (read / (read + create + input)) * 100,
-  });
-  const series = [pt(0, 0, 9000, 100), pt(1, 9000, 500, 50), pt(2, 9500, 400, 100), pt(3, 9900, 200, 10)];
-  const mountCache = (cache?: CachePoint[]) =>
-    render(<ContextPanel usage={mockContextUsage} loading={false} onRefresh={() => undefined} onCompact={() => undefined} cache={cache} />);
-
-  it('在 Skills 上方显示；最新值用大号百分比和实心圆点标出，svg 带文字替代', () => {
-    const el = mountCache(series);
-    const subs = [...el.querySelectorAll('.cz-ctx__sub, .cz-ctx__fold-title')].map((n) => n.textContent);
-    expect(subs.indexOf('缓存命中率')).toBeGreaterThanOrEqual(0);
-    expect(subs.indexOf('缓存命中率')).toBeLessThan(subs.indexOf('Skills'));
-    expect(el.querySelector('[data-testid="cache-now"]')?.textContent).toBe('98%');
-    const svg = el.querySelector('svg.cz-ctx__cache-svg')!;
-    expect(svg.getAttribute('role')).toBe('img');
-    expect(svg.getAttribute('aria-label')).toContain('共 4 次请求');
-    expect(svg.getAttribute('aria-label')).toContain('最新 98%');
-    expect(svg.getAttribute('aria-label')).toContain('最低 0%');
-    expect(svg.querySelector('path.cz-ctx__cache-line')).not.toBeNull();
-    const dot = svg.querySelector('[data-testid="cache-last"]')!;
-    expect(Number(dot.getAttribute('r'))).toBeGreaterThanOrEqual(4); // 直径 >= 8px
-    expect(el.querySelector('[data-testid="cache-tip"]')).toBeNull();
-  });
-
-  it('悬停吸附到最近的请求并显示命中率与 token 明细；离开后消失', () => {
-    const el = mountCache(series);
-    const svg = el.querySelector('svg.cz-ctx__cache-svg') as SVGSVGElement;
-    svg.getBoundingClientRect = () => ({ left: 0, top: 0, width: 280, height: 76, right: 280, bottom: 76, x: 0, y: 0, toJSON: () => ({}) });
-    // viewBox 宽 280 与实际宽度相同：x=95 约在 4 个点的第 2 个（x≈99.3）
-    act(() => { svg.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 95 })); });
-    const tip = el.querySelector('[data-testid="cache-tip"]')!;
-    expect(tip.textContent).toContain('第 2 次请求');
-    expect(tip.textContent).toContain('命中 94.2%');
-    expect(tip.textContent).toContain('读缓存 9k');
-    expect(tip.textContent).toContain('写缓存 500');
-    expect(tip.textContent).toContain('未缓存 50');
-    expect(el.querySelector('line.cz-ctx__cache-cross')).not.toBeNull();
-    act(() => { svg.dispatchEvent(new MouseEvent('pointerout', { bubbles: true })); });
-    expect(el.querySelector('[data-testid="cache-tip"]')).toBeNull();
-  });
-
-  it('键盘左右键切换请求，Esc 取消', () => {
-    const el = mountCache(series);
-    const svg = el.querySelector('svg.cz-ctx__cache-svg') as SVGSVGElement;
-    const key = (k: string) => act(() => { svg.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true })); });
-    key('ArrowLeft');
-    expect(el.querySelector('[data-testid="cache-tip"]')?.textContent).toContain('第 3 次请求');
-    key('Home');
-    expect(el.querySelector('[data-testid="cache-tip"]')?.textContent).toContain('第 1 次请求');
-    key('Escape');
-    expect(el.querySelector('[data-testid="cache-tip"]')).toBeNull();
-  });
-
-  it('只有一个点时不画折线，只标出圆点；没有数据时显示空态', () => {
-    const el = mountCache([series[1]]);
-    expect(el.querySelector('path.cz-ctx__cache-line')).toBeNull();
-    expect(el.querySelector('[data-testid="cache-last"]')).not.toBeNull();
-    expect(el.querySelector('[data-testid="cache-now"]')?.textContent).toBe('94%');
-    act(() => root!.render(<ContextPanel usage={mockContextUsage} loading={false} onRefresh={() => undefined} onCompact={() => undefined} />));
-    expect(el.querySelector('svg.cz-ctx__cache-svg')).toBeNull();
-    expect(el.textContent).toContain('发送消息后，这里显示缓存命中率走势');
-  });
-});
-
-describe('ContextPanel 上下文走势', () => {
-  const pt = (i: number, total: number, turn: number, tools?: string[]): CachePoint => ({
-    id: 'm' + i, turn, read: total, create: 0, input: 0, rate: 100, ...(tools ? { tools } : {}),
+describe('ContextPanel 上下文与缓存合并图', () => {
+  const pt = (i: number, read: number, create: number, input: number, turn = Math.floor(i / 2), tools?: string[]): CachePoint => ({
+    id: 'm' + i, turn, read, create, input, output: 300, model: 'claude-sonnet-4-5-20250929',
+    rate: (read / (read + create + input)) * 100, ...(tools ? { tools } : {}),
   });
   const turns: Turn[] = [
     {
@@ -554,58 +490,91 @@ describe('ContextPanel 上下文走势', () => {
     },
     { id: 't1', userText: '第二个问题', attachments: [], status: 'done', statusText: '', answer: '', subagents: [], startedAt: 0, steps: [] },
   ];
-  // m1 调用了 a、b → m2 涨 10k；m3 是新一轮
-  const series = [pt(0, 20_000, 0), pt(1, 21_000, 0, ['b', 'a']), pt(2, 31_000, 0), pt(3, 31_500, 1)];
-  const mountCtx = (cache?: CachePoint[]) =>
+  // m1 调用 a、b → m2 涨 10k（is-jump）；m3 新一轮
+  const series = [
+    pt(0, 0, 19_900, 100, 0),
+    pt(1, 20_000, 900, 100, 0, ['b', 'a']),
+    pt(2, 21_000, 9_900, 100, 0),
+    pt(3, 30_900, 500, 100, 1),
+  ];
+  const mountCombined = (cache?: CachePoint[]) =>
     render(<ContextPanel usage={mockContextUsage} loading={false} onRefresh={() => undefined} onCompact={() => undefined} cache={cache} turns={turns} />);
   const svgOf = (el: HTMLElement) => {
-    const svg = el.querySelector('svg.cz-ctx__ctx-svg') as SVGSVGElement;
-    svg.getBoundingClientRect = () => ({ left: 0, top: 0, width: 280, height: 76, right: 280, bottom: 76, x: 0, y: 0, toJSON: () => ({}) });
+    const svg = el.querySelector('svg.cz-ctx__cc-svg') as SVGSVGElement;
+    svg.getBoundingClientRect = () => ({ left: 0, top: 0, width: 280, height: 92, right: 280, bottom: 92, x: 0, y: 0, toJSON: () => ({}) });
     return svg;
   };
 
-  it('在缓存命中率上方；每次请求一根柱，涨幅大的标警示色；悬停显示较上次变化', () => {
-    const el = mountCtx(series);
-    const subs = [...el.querySelectorAll('.cz-ctx__sub')].map((n) => n.textContent);
-    expect(subs.indexOf('上下文走势')).toBeLessThan(subs.indexOf('缓存命中率'));
+  it('在 Token 用量与 Skills 上方显示；同时给出最新上下文、命中率、堆叠柱与折线', () => {
+    const el = mountCombined(series);
+    const subs = [...el.querySelectorAll('.cz-ctx__sub, .cz-ctx__fold-title')].map((n) => n.textContent);
+    expect(subs.indexOf('上下文与缓存')).toBeGreaterThanOrEqual(0);
+    expect(subs.indexOf('上下文与缓存')).toBeLessThan(subs.indexOf('Token 用量'));
+    expect(subs.indexOf('Token 用量')).toBeLessThan(subs.indexOf('花费'));
+    expect(subs.indexOf('上下文与缓存')).toBeLessThan(subs.indexOf('Skills'));
     expect(el.querySelector('[data-testid="ctx-now"]')?.textContent).toBe('31.5k');
-    const bars = el.querySelectorAll('.cz-ctx__ctx-bar');
-    expect(bars).toHaveLength(4);
-    expect([...bars].map((b) => b.classList.contains('is-jump'))).toEqual([false, false, true, false]);
-    const svg = svgOf(el);
-    // 4 个槽位，每个宽 67：x=170 落在第 3 个
-    act(() => { svg.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 170 })); });
-    expect(el.querySelector('[data-testid="ctx-tip"]')?.textContent).toContain('较上次 +10k');
+    expect(el.querySelector('[data-testid="cache-now"]')?.textContent).toBe('98%');
+    const svg = el.querySelector('svg.cz-ctx__cc-svg')!;
+    expect(svg.getAttribute('role')).toBe('img');
+    expect(svg.getAttribute('aria-label')).toContain('共 4 次请求');
+    expect(svg.getAttribute('aria-label')).toContain('最新命中率 98%');
+    expect(svg.querySelector('path.cz-ctx__cc-line')).not.toBeNull();
+    expect(svg.querySelector('[data-testid="cache-last"]')).not.toBeNull();
+    const cols = svg.querySelectorAll('.cz-ctx__cc-col');
+    expect(cols).toHaveLength(4);
+    expect([...cols].map((c) => c.classList.contains('is-jump'))).toEqual([false, false, true, false]);
+    expect(el.querySelector('[data-testid="ctx-tip"]')).toBeNull();
   });
 
-  it('点击柱子列出上一次请求调用的工具（按大小排序）；新一轮显示用户消息；再点收起', () => {
-    const el = mountCtx(series);
+  it('键盘左右键切换请求并显示完整明细，Esc 取消', () => {
+    const el = mountCombined(series);
     const svg = svgOf(el);
-    act(() => { svg.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 170 })); });
+    const key = (k: string) => act(() => { svg.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true })); });
+    key('ArrowLeft');
+    const tip = el.querySelector('[data-testid="ctx-tip"]')!;
+    expect(tip.textContent).toContain('第 3 次请求');
+    expect(tip.textContent).toContain('+10k');
+    expect(tip.textContent).toContain('读缓存 21k');
+    expect(tip.textContent).toContain('写缓存 9.9k');
+    expect(tip.textContent).toContain('未命中 100');
+    expect(tip.textContent).toContain('输出 300');
+    key('Home');
+    expect(el.querySelector('[data-testid="ctx-tip"]')?.textContent).toContain('第 1 次请求');
+    key('Escape');
+    expect(el.querySelector('[data-testid="ctx-tip"]')).toBeNull();
+  });
+
+  it('点击柱子列出上一次请求调用的工具（按大小排序）；新一轮显示用户消息；「最大增长」直达', () => {
+    const el = mountCombined(series);
+    const svg = svgOf(el);
+    // plotW = 280 - 6 - 30 = 244，4 个槽位每格 61，第 3 根中心约 6 + 61*2.5 = 158.5
+    act(() => { svg.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 158 })); });
     const g = el.querySelector('[data-testid="ctx-growth"]')!;
     expect(g.textContent).toContain('第 3 次请求');
     const names = [...g.querySelectorAll('.cz-ctx__item-name')].map((n) => n.textContent);
     expect(names).toEqual(['Read: big.ts', 'Glob: *']);
     expect(g.querySelector('.cz-ctx__item-tokens')?.textContent).toMatch(/约 10k/);
 
-    act(() => { svg.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 270 })); });
+    // 第 4 根中心约 6 + 61*3.5 = 219.5
+    act(() => { svg.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 220 })); });
     expect(el.querySelector('[data-testid="ctx-growth"]')?.textContent).toContain('第二个问题');
-    act(() => { svg.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 270 })); });
-    expect(el.querySelector('[data-testid="ctx-growth"]')).toBeNull();
-  });
+    act(() => { svg.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 220 })); });
+    expect(el.querySelector('.cz-reveal')?.classList.contains('is-leaving') || !el.querySelector('[data-testid="ctx-growth"]')).toBe(true);
 
-  it('「最大增长」按钮直接打开涨得最多的那次', () => {
-    const el = mountCtx(series);
     const btn = el.querySelector('.cz-ctx__grow-top')!;
     expect(btn.textContent).toContain('+10k');
     click(btn);
     expect(el.querySelector('[data-testid="ctx-growth"]')?.textContent).toContain('第 3 次请求');
   });
 
-  it('没有数据时显示空态', () => {
-    const el = mountCtx(undefined);
-    expect(el.querySelector('svg.cz-ctx__ctx-svg')).toBeNull();
-    expect(el.textContent).toContain('这里显示每次请求的上下文大小');
+  it('只有一个点时不画折线只标圆点；没有数据时显示空态', () => {
+    const el = mountCombined([series[1]!]);
+    expect(el.querySelector('path.cz-ctx__cc-line')).toBeNull();
+    expect(el.querySelector('[data-testid="cache-last"]')).not.toBeNull();
+    expect(el.querySelector('[data-testid="cache-now"]')?.textContent).toBe('95%');
+    act(() => root!.render(<ContextPanel usage={mockContextUsage} loading={false} onRefresh={() => undefined} onCompact={() => undefined} />));
+    expect(el.querySelector('svg.cz-ctx__cc-svg')).toBeNull();
+    expect(el.textContent).toContain('发送消息后，这里显示每次请求的上下文大小与缓存命中率');
   });
 });
 

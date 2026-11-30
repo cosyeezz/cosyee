@@ -325,7 +325,7 @@ describe('用量', () => {
     expect(a.push(ctx(2.5))).toEqual([]);
     const pts = a.push(done('t1', 0.0474));
     expect(pts).toEqual([
-      { id: 'kirocli:S:t1', turn: 0, input: 0, create: 0, read: 0, rate: 0, output: 0, credits: 0.0474, contextTokens: 25_000, tools: ['c1'], model: 'auto' },
+      { id: 'kirocli:S:t1', turn: 0, input: 0, create: 0, read: 0, rate: 0, output: 0, credits: 0.0474, at: expect.any(Number), contextTokens: 25_000, tools: ['c1'], model: 'auto' },
     ]);
     expect(a.push(done('t1', 0.0474))).toEqual([]);
     expect(a.push(done('t2', null))).toEqual([]);

@@ -340,7 +340,7 @@ describe('DshUsageAdapter', () => {
 
     const exact = await a.settle();
     expect(sleep).toHaveBeenCalled();
-    expect(exact).toEqual([{ id: 'dsh:m1', turn: 0, input: 50, create: 0, read: 950, rate: 95, output: 40, tools: ['call-1'], model: 'deepseek-v4-flash' }]);
+    expect(exact).toEqual([{ id: 'dsh:m1', turn: 0, input: 50, create: 0, read: 950, rate: 95, output: 40, at: expect.any(Number), tools: ['call-1'], model: 'deepseek-v4-flash' }]);
     expect(exact[0]!.estimated).toBeUndefined();
     expect(a.reasoningOf('dsh:m1')).toBe(12);
   });

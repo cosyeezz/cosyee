@@ -1320,6 +1320,7 @@ export class DelegateJobs {
               emit([agentParamsEvent(toolUseId, m.model, m.effort)]);
             },
             onUsage: (point: CachePoint, win: number | null, extra?: { reasoning?: number }) => {
+              const at = point.at ?? this.now();
               // 账本采集始终生效（即使无 progress / onEvents）；异常绝不外传
               if (isLedgerBackend(activeBackendId)) {
                 recordDelegateUsage(point, {
@@ -1332,14 +1333,16 @@ export class DelegateJobs {
                   backendSessionId: currentBackendSessionId || null,
                   effort: currentEffort,
                   reasoning: extra?.reasoning,
-                  at: this.now(),
+                  at,
                 });
               }
               // 前端事件逻辑严格保持原有条件（有 progress 且当前代存活）
               if (!progress || !this.live(job, gen)) return;
-              const mapped: CachePoint = point.tools?.length
-                ? { ...point, tools: point.tools.map((id) => delegateToolId(toolUseId, id)) }
-                : point;
+              const mapped: CachePoint = {
+                ...point,
+                ...(point.tools?.length ? { tools: point.tools.map((id) => delegateToolId(toolUseId, id)) } : {}),
+                at,
+              };
               emit([cosyeeUsageEvent(toolUseId, mapped, win ?? undefined)]);
             },
           };

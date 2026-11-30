@@ -137,6 +137,7 @@ export class KiroCliUsageAdapter implements UsageAdapter {
       rate: 0,
       output: 0,
       credits: Math.round(credits * 1e6) / 1e6,
+      at: Date.now(),
       ...(contextTokens !== undefined ? { contextTokens } : {}),
       ...(tools.length ? { tools } : {}),
       ...(this.model ? { model: this.model } : {}),
