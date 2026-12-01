@@ -10,11 +10,12 @@
 
 .cz-subdock__head {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: var(--sp-2);
   width: 100%;
   min-height: 36px;
-  padding: 0 var(--sp-4);
+  padding: 9px var(--sp-4);
+  line-height: 18px;
   border: 0;
   background: transparent;
   color: var(--text-2);
@@ -33,14 +34,16 @@
   outline-offset: -2px;
 }
 
+/* 信息过长时按条目换行（条目内部不断开），不截断 */
 .cz-subdock__meta {
   flex: 1 1 0;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
   font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
 }
+.cz-subdock__meta-item { display: inline-block; max-width: 100%; }
+/* 箭头与回退标记对齐首行 */
+.cz-subdock__head > .cz-ctx__chev { height: 18px; display: inline-flex; align-items: center; }
 
 /* 展开 / 收起平滑高度过渡（不跟随 prefers-reduced-motion 关闭） */
 .cz-subdock__wrap {

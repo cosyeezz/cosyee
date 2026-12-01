@@ -1,6 +1,6 @@
 // 子代理浮层底部固定统计区：标题行展示模型 / 思考强度 / 账号(后端) / 请求数 / 耗时 / 状态等元信息，
 // 整行可点击展开 / 收起（默认展开），展开内容复用 UsageBoard(layout="dock") 展示四块统计卡片。
-import { useEffect, useId, useMemo, useState } from 'react';
+import { Fragment, useEffect, useId, useMemo, useState } from 'react';
 import {
   BUILTIN_PRICES,
   type AccountEntry, type ApiModelMap, type CliModelCost, type DelegateAccountGroup, type DelegateBackendId, type DelegateJobInfo,
@@ -234,7 +234,16 @@ export function SubagentStatsDock({
         title={summary}
       >
         <Chevron open={open} size={13} />
-        <span className="cz-subdock__meta">{summary}</span>
+        <span className="cz-subdock__meta">
+          {metaItems.map((item, i) => (
+            <Fragment key={i}>
+              {i > 0 && ' '}
+              <span className="cz-subdock__meta-item">
+                {i < metaItems.length - 1 ? `${item} ·` : item}
+              </span>
+            </Fragment>
+          ))}
+        </span>
         {fallback && (
           <span className="cz-subdock__fallback" title={fallback.detail}>
             {fallback.short}
