@@ -3,7 +3,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { PendingPrompt } from '@cosyee/shared';
-import { DRAFT_KEY } from '../composer/draft';
 import { PromptPanel } from './PromptPanel';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -99,7 +98,7 @@ describe('PromptPanel 计划', () => {
     expect([...m.host.querySelectorAll('button')].some((b) => b.textContent?.includes('新会话执行'))).toBe(false);
   });
 
-  it('新会话执行：进行中禁用三个按钮，失败后恢复并显示原因', async () => {
+  it('新会话执行：进行中禁用两个按钮，失败后恢复并显示原因', async () => {
     let fail!: (e: Error) => void;
     const onHandoff = vi.fn(() => new Promise<void>((_ok, f) => { fail = f; }));
     const m = mount([plan], { onHandoff });
@@ -107,7 +106,7 @@ describe('PromptPanel 计划', () => {
     expect(btn.title).toBe('在新会话里按计划执行，当前会话保留');
     m.click(btn);
     expect(onHandoff).toHaveBeenCalledWith('pl');
-    for (const name of ['继续完善', '新会话执行', '批准并执行']) expect((m.btn(name) as HTMLButtonElement).disabled).toBe(true);
+    for (const name of ['新会话执行', '批准并执行']) expect((m.btn(name) as HTMLButtonElement).disabled).toBe(true);
     m.click(m.btn('新会话执行'));
     expect(onHandoff).toHaveBeenCalledTimes(1);
     await act(async () => { fail(new Error('计划请求已失效')); });
@@ -116,58 +115,10 @@ describe('PromptPanel 计划', () => {
     expect(m.onReply).not.toHaveBeenCalled();
   });
 
-  /** 意见框就是主输入框（contenteditable）：直接改 DOM 后触发 input */
-  const typeEditor = (ed: HTMLElement, text: string) =>
-    act(() => {
-      ed.textContent = text;
-      ed.dispatchEvent(new Event('input', { bubbles: true }));
-    });
-  const key = (el: Element, init: KeyboardEventInit) =>
-    act(() => { el.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init })); });
-
-  it('继续完善：意见框是主输入框，填写后发送', () => {
+  it('继续完善：卡片里没有意见框，提示到下方主输入框里说', () => {
     const m = mount([plan]);
-    m.click(m.btn('继续完善'));
-    const ed = m.host.querySelector<HTMLElement>('.cz-composer__editor')!;
-    expect(ed).toBeTruthy();
-    expect(document.activeElement).toBe(ed);
-    expect(ed.dataset.placeholder).toContain('说说想怎么改');
-    // 与主输入框同样有「+」添加文件和语音输入，但没有模型 / 模式底栏
-    expect(m.host.querySelector('[aria-label="添加文件"]')).toBeTruthy();
-    expect(m.host.querySelector('[aria-label="语音输入"]')).toBeTruthy();
-    expect(m.host.querySelector('.cz-composer__foot')).toBeNull();
-    expect((m.btn('发送意见') as HTMLButtonElement).disabled).toBe(true);
-    typeEditor(ed, '加上测试');
-    expect((m.btn('发送意见') as HTMLButtonElement).disabled).toBe(false);
-    m.click(m.btn('发送意见'));
-    expect(m.onReply).toHaveBeenCalledWith('pl', { kind: 'revise', feedback: '加上测试' });
-  });
-
-  it('意见框 Enter 发送，Shift+Enter 不发送，Esc 收起', () => {
-    const m = mount([plan]);
-    m.click(m.btn('继续完善'));
-    const ed = m.host.querySelector<HTMLElement>('.cz-composer__editor')!;
-    typeEditor(ed, '改');
-    key(ed, { key: 'Enter', shiftKey: true });
-    expect(m.onReply).not.toHaveBeenCalled();
-    key(ed, { key: 'Enter' });
-    expect(m.onReply).toHaveBeenCalledWith('pl', { kind: 'revise', feedback: '改' });
-
-    m.onReply.mockClear();
-    key(ed, { key: 'Escape' });
     expect(m.host.querySelector('.cz-composer__editor')).toBeNull();
-    expect(m.btn('继续完善')).toBeTruthy();
-  });
-
-  it('意见框不读写主输入框的草稿', () => {
-    localStorage.setItem(DRAFT_KEY, '主输入框的草稿');
-    const m = mount([plan]);
-    m.click(m.btn('继续完善'));
-    const ed = m.host.querySelector<HTMLElement>('.cz-composer__editor')!;
-    expect(ed.textContent).toBe('');
-    typeEditor(ed, '意见');
-    m.click(m.btn('发送意见'));
-    expect(localStorage.getItem(DRAFT_KEY)).toBe('主输入框的草稿');
-    localStorage.removeItem(DRAFT_KEY);
+    expect([...m.host.querySelectorAll('button')].some((b) => b.textContent?.includes('继续完善'))).toBe(false);
+    expect(m.host.querySelector('.cz-prompt__tip')?.textContent).toContain('下方输入框');
   });
 });

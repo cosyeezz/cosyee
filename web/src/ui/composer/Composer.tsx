@@ -122,19 +122,10 @@ export interface ComposerProps {
   onRewind?: (targetId: string) => void;
   /** 输入框下方一行的左侧内容（新会话时放工作空间选择器）；不传则不占位 */
   footLeft?: ReactNode;
-  /**
-   * 嵌在别处的输入框（如计划审批的修改意见）：不显示底栏（模型 / 模式 / 额度）、不读写草稿、
-   * Esc 调 onEscape 而不是打开回退浮层
-   */
-  inline?: boolean;
   /** 覆盖默认的占位提示 */
   placeholder?: string;
-  /** 挂载后聚焦编辑区 */
-  autoFocus?: boolean;
-  /** 有无内容（文字 / 标签）变化时通知 */
-  onEmptyChange?: (empty: boolean) => void;
-  /** inline 时按 Esc */
-  onEscape?: () => void;
+  /** 计划待审批：这里输入的内容作为修改意见发出（由外部 onSend 处理）；输入框加边缘流光 + 呼吸光晕 */
+  planReview?: boolean;
 }
 
 /** 给外部（选中回复）用的命令式接口 */
@@ -185,7 +176,7 @@ function QueueText({ text }: { text: string }) {
 }
 
 export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Composer(props, handleRef) {
-  const { onSend, onInterrupt, running, supportsMixed, slashCommands, skills, config, onConfigChange, disabled, inline } = props;
+  const { onSend, onInterrupt, running, supportsMixed, slashCommands, skills, config, onConfigChange, disabled } = props;
   const editorRef = useRef<HTMLDivElement>(null);
   const savedRange = useRef<Range | null>(null);
   const composing = useRef(false);
@@ -203,8 +194,6 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const slashRef = useRef<SlashState | null>(null);
   slashRef.current = slash;
   const [rewindOpen, setRewindOpen] = useState(false);
-  const onEmptyChange = props.onEmptyChange;
-  useEffect(() => { onEmptyChange?.(empty); }, [empty, onEmptyChange]);
   const lastEsc = useRef(0);
 
   // 把会变的回调放进 ref，给 ChipPreview 传稳定引用，避免它反复请求
@@ -225,16 +214,14 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     writeDraft(isEditorEmpty(ed) ? '' : serialize(readSegments(ed)));
   }, []);
   const scheduleDraft = useCallback(() => {
-    if (inline) return;
     if (draftTimer.current) clearTimeout(draftTimer.current);
     draftTimer.current = setTimeout(saveDraftNow, DRAFT_DELAY_MS);
-  }, [saveDraftNow, inline]);
+  }, [saveDraftNow]);
   const clearDraft = useCallback(() => {
-    if (inline) return;
     if (draftTimer.current) clearTimeout(draftTimer.current);
     draftTimer.current = null;
     writeDraft('');
-  }, [inline]);
+  }, []);
   useEffect(() => {
     // 页面关闭 / 切后台前补写一次，避免丢最后 300ms 的输入
     const flush = () => { if (draftTimer.current) saveDraftNow(); };
@@ -436,8 +423,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   useLayoutEffect(() => {
     const ed = editorRef.current;
     if (!ed) return;
-    if (props.autoFocus) ed.focus();
-    if (inline || !isEditorEmpty(ed)) return;
+    if (!isEditorEmpty(ed)) return;
     const d = readDraft();
     if (!d) return;
     ed.innerHTML = '';
@@ -567,11 +553,6 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         setSlash(null);
         return;
       }
-    }
-    if (e.key === 'Escape' && inline) {
-      e.preventDefault();
-      props.onEscape?.();
-      return;
     }
     if (e.key === 'Escape') {
       // 双击 Esc（400ms 内）：打开回退浮层。单击 Esc 不做任何事
@@ -910,7 +891,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         />
       )}
       <div
-        className={`cz-composer__box${disabled ? ' is-disabled' : ''}${dragging ? ' is-dragging' : ''}`}
+        className={`cz-composer__box${disabled ? ' is-disabled' : ''}${dragging ? ' is-dragging' : ''}${props.planReview ? ' is-review' : ''}`}
         onDragEnter={onDragEnter}
         onDragOver={onDragOver}
         onDragLeave={onDragLeave}
@@ -918,6 +899,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       >
         {/* 磨砂玻璃底（单独一层） */}
         <span className="cz-composer__glass" aria-hidden="true" />
+        {/* 等用户回应：呼吸光晕 + 沿边框绕圈的流光；常驻挂载，靠 is-on 淡入淡出 */}
+        <span className={`cz-composer__halo${props.planReview ? ' is-on' : ''}`} aria-hidden="true" />
+        <span className={`cz-beam cz-composer__beam${props.planReview ? ' is-on' : ''}`} aria-hidden="true" />
         {dragging && (
           <div className="cz-composer__drop" aria-hidden="true">
             <Icon name="upload" size={16} />
@@ -1001,7 +985,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             <button
               type="button"
               className="cz-composer__btn cz-composer__btn--send"
-              title={uploading > 0 ? '文件还在上传' : running ? '插话（Enter）· 排队（Ctrl+Enter）' : '发送（Enter）'}
+              title={uploading > 0 ? '文件还在上传' : props.planReview ? '发送修改意见（Enter）' : running ? '插话（Enter）· 排队（Ctrl+Enter）' : '发送（Enter）'}
               aria-label="发送"
               disabled={disabled || uploading > 0}
               onMouseDown={keepFocus}
@@ -1040,14 +1024,12 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       </div>
       </div>
       {hint && <div className="cz-composer__hint" role="status">{hint}</div>}
-      {!inline && (
-        <div className="cz-composer__foot">
-          {props.footLeft && <div className="cz-composer__foot-left">{props.footLeft}</div>}
-          <ModelMenu config={config} onChange={onConfigChange} disabled={disabled} ultracodeAvailable={props.ultracodeAvailable} modelMap={props.modelMap} modelList={props.modelList} onRefreshModels={props.onRefreshModels} />
-          <ModeMenu mode={config.permissionMode ?? 'auto'} onChange={(m) => onConfigChange({ ...config, permissionMode: m })} disabled={disabled} />
-          {props.loadUsage && <UsageMeter load={props.loadUsage} running={running} />}
-        </div>
-      )}
+      <div className="cz-composer__foot">
+        {props.footLeft && <div className="cz-composer__foot-left">{props.footLeft}</div>}
+        <ModelMenu config={config} onChange={onConfigChange} disabled={disabled} ultracodeAvailable={props.ultracodeAvailable} modelMap={props.modelMap} modelList={props.modelList} onRefreshModels={props.onRefreshModels} />
+        <ModeMenu mode={config.permissionMode ?? 'auto'} onChange={(m) => onConfigChange({ ...config, permissionMode: m })} disabled={disabled} />
+        {props.loadUsage && <UsageMeter load={props.loadUsage} running={running} />}
+      </div>
       {preview && (
         <ChipPreview
           anchor={preview}

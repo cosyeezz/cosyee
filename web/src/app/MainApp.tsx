@@ -1,7 +1,7 @@
 // 主界面接线：把 api / socket / reducer 与 C3–C5 的组件连起来。组件本身不直接访问后端。
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
-  BUILTIN_PRICES, hasModelMapping,
+  BUILTIN_PRICES, hasModelMapping, normalizeDisabledAgents,
   type Account, type AccountList, type Attachment, type Bootstrap, type BrowserPickResult, type CachePoint, type CliModelList, type DelegateBackendId, type DelegateJobInfo, type DelegateRunRoute, type DeletedSession, type PendingPrompt, type PriceTable, type PromptReply, type QueueMode,
   type SessionConfig, type SessionSummary, type SessionUsage, type SkillMode, type SubagentCost, type SubagentRun, type ToolStats, type Workspace, type Turn,
 } from '@cosyee/shared';
@@ -685,7 +685,16 @@ export function MainApp() {
     return msgId;
   }, [selCwd, sel, config]);
 
-  const onSend = useCallback((text: string, _attachments: Attachment[], mode?: QueueMode) => sendText(text, mode), [sendText]);
+  // 计划待审批（队首是计划卡）时，主输入框发出的内容就是「继续完善」的修改意见：`@"路径"`（文件 / 粘贴的图片）原样带上，模型自己去读
+  const reviewPlanId = view?.prompts?.[0]?.kind === 'plan' ? view.prompts[0].id : undefined;
+  const onSend = useCallback((text: string, _attachments: Attachment[], mode?: QueueMode) => {
+    if (reviewPlanId && sel) {
+      const feedback = text.trim();
+      if (feedback) socket.send({ t: 'prompt.reply', sessionId: sel.id, id: reviewPlanId, reply: { kind: 'revise', feedback } });
+      return undefined;
+    }
+    return sendText(text, mode);
+  }, [sendText, reviewPlanId, sel]);
 
   const onQueueSendNow = useCallback((id: string) => {
     if (sel) socket.send({ t: 'queue.sendNow', sessionId: sel.id, id });
@@ -1161,7 +1170,7 @@ export function MainApp() {
     {
       subagents,
       disabledTools: liveContext?.disabledTools ?? [],
-      disabledAgents: subagents?.disabledAgents ?? liveContext?.disabledAgents ?? [],
+      disabledAgents: normalizeDisabledAgents(subagents?.disabledAgents ?? liveContext?.disabledAgents),
     },
     {
       sessionId: activeSessionId,
@@ -1552,7 +1561,6 @@ export function MainApp() {
           items={view?.prompts ?? NO_PROMPTS}
           onReply={onPromptReply}
           onHandoff={onPlanHandoff}
-          editor={{ pick: pickFiles, paste: api.paste, upload: api.upload, remote, supportsMixed: boot.supportsMixedPick, previewInfo: api.previewInfo, previewRawUrl: api.previewRawUrl }}
         />
         <CallBar
           state={callState}
@@ -1569,6 +1577,8 @@ export function MainApp() {
           onEditQuoteReply={onEditQuoteReply}
           onClearQuotes={onClearQuotes}
           onSend={onSend}
+          planReview={!!reviewPlanId}
+          placeholder={reviewPlanId ? '继续完善：说说计划哪里要改（Enter 发送）' : undefined}
           queue={view?.queue}
           onQueueSendNow={onQueueSendNow}
           onQueueCancel={onQueueCancel}

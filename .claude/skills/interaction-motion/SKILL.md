@@ -76,6 +76,9 @@ argument-hint: "[编号或名称，如 1 / 液态玻璃 / border-beam] [目标�
 > 这张卡片加一个Border Beam 边缘流光。
 
 优化要点：需补充——流光颜色（取主题强调色）、长度、单圈时长、是否常驻；推荐 conic-gradient + `@property` 角度动画 + mask 只保留边框，不支持 `@property` 时降级为静态边框。
+- 项目已有现成的 `.cz-beam`（`web/src/styles/motion.css`，offset-path 绕边框 + mask 只露边框环，`is-on` 淡入淡出）：直接复用，用 `--beam-radius / --beam-period / --beam-size` 调参。
+- 用在矮控件上（Cosyee 计划待审批时的主输入框，单行约 50px 高）：默认方形光斑边长大于盒子高度，会同时扫到上下两条边，看起来像两段流光。改成扁条：`::after { aspect-ratio: auto; height: 24px; }`（小于盒子高度）。截图要隔 ~900ms 连拍 2–3 张确认只有一段在走。
+- 「需要你回应」的提示：流光 + 外圈呼吸光晕（强调色 3px 环 + 26px 柔光，opacity .35↔1、2.4s alternate）。光晕外层管出现 / 消失的 transition，呼吸画在 `::before` 上，两种 opacity 不打架；光晕放在玻璃层下面（z-index 低于玻璃）才不会盖住输入框内容。
 
 ### 4. 点击展开放大
 > 点击按钮原位放大为详情视图，关闭时原路收回。

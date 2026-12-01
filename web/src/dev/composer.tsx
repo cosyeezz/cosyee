@@ -1,21 +1,28 @@
 // 输入框调试页：http://127.0.0.1:5173/?dev=composer
 import { useRef, useState } from 'react';
-import type { Attachment, SessionConfig } from '@cosyee/shared';
+import type { Attachment, PendingPrompt, SessionConfig } from '@cosyee/shared';
 import '../styles/tokens.css';
 import { parseUserText } from '../core/composer';
 import { addQuote, type QuoteReply } from '../core/quote';
 import { Composer, type ComposerHandle } from '../ui/composer/Composer';
+import { PromptPanel } from '../ui/prompt/PromptPanel';
 import {
   MOCK_SKILLS, MOCK_SLASH_COMMANDS, mockPick, mockPreviewInfo, mockPreviewRawUrl, mockUpload,
 } from '../mock/composer';
 
 interface Sent { text: string; attachments: Attachment[] }
 
+const PLAN: PendingPrompt = {
+  kind: 'plan', id: 'dev-plan', at: 0, planFilePath: 'C:/Users/me/.claude/plans/demo-plan.md',
+  plan: ['# 委派子代理按读写拆分', '', '## Context', '', '委派模式下新增三个按职责划分的内置类型，agent 参数必须显式填写。', '', '- 类型开关按模式分开记住', '- 去掉 API 账号的子代理模型环境变量'].join(String.fromCharCode(10)),
+};
+
 export default function ComposerDev() {
   const [running, setRunning] = useState(false);
   const [mixed, setMixed] = useState(false);
   const [disabled, setDisabled] = useState(false);
   const [remote, setRemote] = useState(true);
+  const [review, setReview] = useState(false);
   const [config, setConfig] = useState<SessionConfig>({ model: 'sonnet', effort: 'medium' });
   const [sent, setSent] = useState<Sent | null>(null);
   const [log, setLog] = useState<string[]>([]);
@@ -35,6 +42,7 @@ export default function ComposerDev() {
         <button onClick={() => setRunning((v) => !v)}>running：{String(running)}</button>
         <label><input type="checkbox" checked={mixed} onChange={(e) => setMixed(e.target.checked)} /> supportsMixed</label>
         <label><input type="checkbox" checked={disabled} onChange={(e) => setDisabled(e.target.checked)} /> disabled</label>
+        <label><input type="checkbox" className="dev-review" checked={review} onChange={(e) => setReview(e.target.checked)} /> 计划待审批</label>
         <label title="远程连接：「+」可选从本设备上传；文件名含 fail 的上传会失败"><input type="checkbox" checked={remote} onChange={(e) => setRemote(e.target.checked)} /> 远程</label>
         <button
           onClick={() => {
@@ -57,13 +65,16 @@ export default function ComposerDev() {
         <div>事件日志</div>
         <pre style={pre}>{log.join('\n')}</pre>
       </div>
+      <PromptPanel items={review ? [PLAN] : []} onReply={(_id, r) => { setLog((l) => [...l.slice(-9), `prompt.reply ${JSON.stringify(r)}`]); setReview(false); }} onHandoff={async () => {}} />
       <Composer
         ref={composerRef}
+        planReview={review}
+        placeholder={review ? '继续完善：说说计划哪里要改（Enter 发送）' : undefined}
         quotes={quotes}
         onRemoveQuote={(i) => setQuotes((list) => list.filter((_, k) => k !== i))}
         onEditQuoteReply={(i, reply) => setQuotes((list) => list.map((q, k) => (k === i ? { ...q, reply } : q)))}
         onClearQuotes={() => { setQuotes([]); replyCount.current = 0; }}
-        onSend={(text, attachments) => setSent({ text, attachments })}
+        onSend={(text, attachments) => { if (review) { setLog((l) => [...l.slice(-9), `revise ${text}`]); setReview(false); } else setSent({ text, attachments }); }}
         onInterrupt={() => { setLog((l) => [...l.slice(-9), 'onInterrupt']); setRunning(false); }}
         running={running}
         pick={mockPick}

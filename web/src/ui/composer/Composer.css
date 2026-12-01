@@ -34,6 +34,42 @@
 /* 只让内容变淡，玻璃本身不变透明（否则加载时会话流会清晰地透出来） */
 .cz-composer__box.is-disabled > :not(.cz-composer__glass) { opacity: .55; }
 
+/* 计划待审批：边框染上强调色，外圈一层呼吸光晕，一段流光沿边框绕圈（.cz-beam 见 styles/motion.css）。
+   光晕外层只管出现 / 消失的淡入淡出（480ms），呼吸画在 ::before 上（2.4s 往返），两种 opacity 不打架 */
+.cz-composer__box.is-review { border-color: var(--beam-rest); }
+.cz-composer__box.is-review:focus-within { border-color: color-mix(in oklab, var(--accent) 45%, var(--border)); }
+.cz-composer__beam { --beam-radius: var(--r-xl); --beam-period: 3.6s; --beam-size: 140px; }
+/* 输入框只有一行高（约 50px）：方形光斑会同时扫到上下两条边，改成扁条（高度小于盒子高度） */
+.cz-composer__beam::after { aspect-ratio: auto; height: 24px; }
+.cz-composer__halo {
+  position: absolute;
+  inset: -1px;
+  z-index: -3;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 480ms var(--ease-out);
+}
+.cz-composer__halo::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow:
+    0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent),
+    0 0 26px -4px color-mix(in srgb, var(--accent) 45%, transparent);
+  animation: cz-composer-breathe 2.4s ease-in-out infinite alternate paused;
+}
+.cz-composer__halo.is-on { opacity: 1; }
+@starting-style { .cz-composer__halo.is-on { opacity: 0; } }
+.cz-composer__halo.is-on::before { animation-play-state: running; }
+@keyframes cz-composer-breathe {
+  from { opacity: .35; }
+  to { opacity: 1; }
+}
+:root[data-motion="reduce"] .cz-composer__halo::before { animation: none; opacity: .6; }
+:root[data-motion="reduce"] .cz-composer__halo { transition: none; }
+
 .cz-composer__btn {
   flex: none;
   display: inline-flex;
