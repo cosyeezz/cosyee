@@ -9,6 +9,16 @@ import { UsageSection, type UsageSectionProps } from './UsageSection';
 
 let root: Root | null = null;
 let host: HTMLElement | null = null;
+function render(props: Partial<UsageSectionProps>) {
+  host = document.createElement('div');
+  document.body.appendChild(host);
+  root = createRoot(host);
+  act(() => root!.render(<UsageSection table={BUILTIN_PRICES} {...props} />));
+  return host;
+}
+function rerender(props: Partial<UsageSectionProps>) {
+  act(() => root!.render(<UsageSection table={BUILTIN_PRICES} {...props} />));
+}
 function unmount() {
   act(() => root?.unmount());
   host?.remove();
@@ -18,14 +28,6 @@ afterEach(() => {
   unmount();
   localStorage.clear();
 });
-
-function render(props: Partial<UsageSectionProps>) {
-  host = document.createElement('div');
-  document.body.appendChild(host);
-  root = createRoot(host);
-  act(() => root!.render(<UsageSection table={BUILTIN_PRICES} {...props} />));
-  return host;
-}
 
 const click = (el: Element | null | undefined) => {
   expect(el).toBeTruthy();
@@ -42,6 +44,7 @@ const inner = {} as Turn;
 const e1Cache: CachePoint[] = [
   { id: 's1', turn: 0, input: 2_000, create: 3_000, read: 15_000, rate: 75, output: 500, model: S45 },
 ];
+const LONG_TITLE = '排查后端接口超时与缓存命中率骤降的根本原因并整理完整修复方案';
 const turns: Turn[] = [
   {
     id: 't0',
@@ -53,7 +56,7 @@ const turns: Turn[] = [
     answer: '',
     startedAt: 0,
     subagents: [
-      { toolUseId: 'tu_e1', title: '查目录结构', subagentType: 'Explore', status: 'done', model: S45, cache: e1Cache, turn: inner },
+      { toolUseId: 'tu_e1', title: LONG_TITLE, subagentType: 'Explore', status: 'done', model: S45, cache: e1Cache, turn: inner },
       { toolUseId: 'tu_e2', title: '查测试配置', subagentType: 'Explore', status: 'done', turn: inner },
       { toolUseId: 'tu_p1', title: '排计划', subagentType: 'Plan', status: 'done', turn: inner },
       { toolUseId: 'tu_agy', title: '前端调研', subagentType: 'Plan', delegate: true, status: 'done', turn: inner },
@@ -74,37 +77,68 @@ const subs: SubagentCost[] = [
 ];
 
 describe('UsageSection', () => {
-  it('顶部展示标题与 ⓘ 价格来源、主数字花费与处理量；无视图切换 tab，主会话行触发滚动聚焦回调', () => {
+  it('顶部展示标题与 ⓘ 价格来源、主数字花费与处理量；根层级展示面包屑、堆叠条与主会话/子代理行，主会话触发聚焦回调', () => {
     const onFocusMainTrend = vi.fn();
     const el = render({ points, turns, subs, billing: 'api', onFocusMainTrend });
 
     expect(el.querySelector('.cz-ctx__sub')?.textContent).toBe('用量与花费');
     expect(el.querySelectorAll('[role="tab"]')).toHaveLength(0);
     expect(el.querySelector('.cz-ctx__cost-src')).toBeNull();
-    expect(el.textContent).not.toContain('整个会话');
-    expect(el.textContent).not.toContain('新增');
+    expect(el.querySelector('[role="tree"]')).toBeNull();
 
     const tip = el.querySelector('.cz-ctx__info-tip');
     expect(tip?.getAttribute('title')).toContain('价格来自内置价格表（暂时取不到官方最新价）');
     expect(tip?.getAttribute('aria-label')).toContain('价格来自内置价格表（暂时取不到官方最新价）');
     expect(tip?.getAttribute('tabindex')).toBe('0');
 
-    // 合计 = 0.30 + 0.015(tu_e1 cache) + 0.10 + 0.05 + 0.15 = $0.615 -> $0.62（tu_e1 有 cache 点优先按 cache 算）
     expect(el.querySelector('[data-testid="cost-total"]')?.textContent).toMatch(/^\$/);
     expect(el.querySelector('[data-testid="usage-processed"]')?.textContent).toBe('120.5k');
     expect(el.querySelector('[data-testid="usage-processed"]')?.parentElement?.getAttribute('title')).toContain('处理量 = 读缓存 + 写缓存 + 未命中 + 输出');
 
-    const mainRow = el.querySelector<HTMLButtonElement>('[data-testid="usage-main"] .cz-ctx__usage-row')!;
+    // 面包屑：nav 且根层级只显示当前「全部」
+    const nav = el.querySelector('nav.cz-ctx__usage-crumb')!;
+    expect(nav).not.toBeNull();
+    expect(nav.querySelectorAll('button')).toHaveLength(0);
+    expect(nav.querySelector('.cz-ctx__usage-crumb-cur')?.textContent).toBe('全部');
+
+    // 堆叠占比条：主会话 + 子代理两段按钮
+    const segs = [...el.querySelectorAll<HTMLButtonElement>('.cz-ctx__usage-seg')];
+    expect(segs).toHaveLength(2);
+    expect(segs[0]?.getAttribute('aria-label')).toContain('主会话');
+    expect(segs[0]?.getAttribute('aria-label')).toContain('$0.30');
+    expect(segs[0]?.getAttribute('aria-label')).toContain('%');
+    expect(segs[1]?.getAttribute('aria-label')).toContain('子代理');
+
+    // 主会话行：无箭头，点击回调 onFocusMainTrend
+    const mainItem = el.querySelector<HTMLLIElement>('[data-testid="usage-main"]')!;
+    const mainRow = mainItem.querySelector<HTMLButtonElement>('.cz-ctx__usage-row')!;
     expect(mainRow.querySelector('.cz-ctx__usage-label')?.textContent).toBe('主会话');
     expect(mainRow.querySelector('.cz-ctx__usage-cost')?.textContent).toBe('$0.30');
+    expect(mainRow.querySelector('.cz-ctx__usage-share')?.textContent).toMatch(/%$/);
     expect(mainRow.querySelector('.cz-ctx__usage-tok')?.textContent).toBe('100k');
+    expect(mainRow.querySelector('.cz-ctx__usage-arrow')).toBeNull();
     click(mainRow);
     expect(onFocusMainTrend).toHaveBeenCalledTimes(1);
 
-    // 子代理行默认收起
-    const subsBtn = el.querySelector<HTMLButtonElement>('[data-testid="usage-subs"] > .cz-ctx__usage-row')!;
-    expect(subsBtn.getAttribute('aria-expanded')).toBe('false');
+    // 点击主会话占比条段同样触发回调
+    click(segs[0]);
+    expect(onFocusMainTrend).toHaveBeenCalledTimes(2);
+
+    // 子代理行：带下钻箭头，未下钻时不显示来源行
+    const subsRow = el.querySelector<HTMLButtonElement>('[data-testid="usage-subs"] > .cz-ctx__usage-row')!;
+    expect(subsRow.querySelector('.cz-ctx__usage-arrow')).not.toBeNull();
     expect(el.querySelector('.cz-ctx__usage-row.is-source')).toBeNull();
+
+    // 悬停占比条段高亮对应图例行，反之亦然
+    act(() => {
+      segs[1]!.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+    });
+    expect(el.querySelector('[data-testid="usage-subs"]')?.classList.contains('is-hot')).toBe(true);
+    expect(segs[1]!.classList.contains('is-hot')).toBe(true);
+    act(() => {
+      segs[1]!.dispatchEvent(new MouseEvent('mouseout', { bubbles: true }));
+    });
+    expect(el.querySelector('[data-testid="usage-subs"]')?.classList.contains('is-hot')).toBe(false);
   });
 
   it('无子代理时不显示子代理行；空态文案与官方价格表更新时间在 ⓘ 里', () => {
@@ -114,34 +148,42 @@ describe('UsageSection', () => {
       table: { source: 'official', fetchedAt: at, models: BUILTIN_PRICES.models },
     });
     expect(el.querySelector('[data-testid="usage-subs"]')).toBeNull();
+    expect(el.querySelectorAll('.cz-ctx__usage-seg')).toHaveLength(1);
     expect(el.querySelector('.cz-ctx__info-tip')?.getAttribute('title')).toContain('价格来自 Anthropic 官方价格页，11月3日 09:05 更新');
 
     unmount();
     const emptyEl = render({});
     expect(emptyEl.textContent).toContain('发送消息后，这里显示这个会话花了多少钱');
-    expect(emptyEl.querySelector('[role="tree"]')).toBeNull();
+    expect(emptyEl.querySelector('[data-testid="usage-drill"]')).toBeNull();
   });
 
-  it('子代理 → 来源 → 类型 → 单次调用逐层展开；有缓存点的调用展开 ContextTrend，无缓存点的不可展开；打开子代理与 #n 按钮生效', () => {
+  it('下钻到单次调用、面包屑返回、叶子展开 ContextTrend、长标题完整渲染无截断、无点调用不可展开、#n 与打开按钮生效', () => {
     const onOpenSubagent = vi.fn();
     const onJumpTurn = vi.fn();
     const el = render({ points, turns, subs, billing: 'api', onOpenSubagent, onJumpTurn });
 
-    // 展开子代理
-    const subsBtn = el.querySelector<HTMLButtonElement>('[data-testid="usage-subs"] > .cz-ctx__usage-row')!;
-    click(subsBtn);
-    expect(subsBtn.getAttribute('aria-expanded')).toBe('true');
+    // 下钻：全部 → 子代理
+    click(el.querySelector('[data-testid="usage-subs"] > .cz-ctx__usage-row'));
+    const crumbs1 = el.querySelector('nav.cz-ctx__usage-crumb')!;
+    expect([...crumbs1.querySelectorAll('button')].map((b) => b.textContent)).toEqual(['全部']);
+    expect(crumbs1.querySelector('.cz-ctx__usage-crumb-cur')?.textContent).toBe('子代理');
 
     const sources = [...el.querySelectorAll('.cz-ctx__usage-row.is-source')];
     expect(sources.map((r) => r.querySelector('.cz-ctx__usage-name')?.textContent)).toEqual(['原生子代理', 'Antigravity等价']);
 
-    // 展开原生子代理 → Explore → 单次调用
+    // 下钻：子代理 → 原生子代理 → Explore
     click(rowByLabel(el, '.cz-ctx__usage-row.is-source', '原生子代理'));
-    click(rowByLabel(el, '.cz-ctx__usage-row.is-type', 'Explore'));
+    expect([...el.querySelectorAll('nav.cz-ctx__usage-crumb button')].map((b) => b.textContent)).toEqual(['全部', '子代理']);
+    expect(el.querySelector('.cz-ctx__usage-crumb-cur')?.textContent).toBe('原生子代理');
 
-    // tu_e1 有 cache 点：可展开按钮 + Chevron
-    const e1Row = rowByLabel(el, '.cz-ctx__usage-row.is-run', '查目录结构');
+    click(rowByLabel(el, '.cz-ctx__usage-row.is-type', 'Explore'));
+    expect([...el.querySelectorAll('nav.cz-ctx__usage-crumb button')].map((b) => b.textContent)).toEqual(['全部', '子代理', '原生子代理']);
+    expect(el.querySelector('.cz-ctx__usage-crumb-cur')?.textContent).toBe('Explore');
+
+    // tu_e1 有 cache 点：完整渲染长标题、可展开按钮 + Chevron
+    const e1Row = rowByLabel(el, '.cz-ctx__usage-row.is-run', LONG_TITLE);
     expect(e1Row.tagName).toBe('BUTTON');
+    expect(e1Row.querySelector('.cz-ctx__usage-label')?.textContent).toBe(LONG_TITLE);
     expect(e1Row.getAttribute('aria-expanded')).toBe('false');
     expect(e1Row.querySelector('.cz-ctx__chev')).not.toBeNull();
 
@@ -154,25 +196,53 @@ describe('UsageSection', () => {
     // 点击 tu_e1 展开内联 ContextTrend
     click(e1Row);
     expect(e1Row.getAttribute('aria-expanded')).toBe('true');
-    const trend = e1Row.closest('.cz-ctx__usage-run-item')!.querySelector('.cz-ctx__usage-trend')!;
+    const e1Item = e1Row.closest('.cz-ctx__usage-item')!;
+    const trend = e1Item.querySelector('.cz-ctx__usage-trend')!;
     expect(trend).not.toBeNull();
-    // input(2k) + create(3k) + read(15k) = 20k，命中率 75%
     expect(trend.querySelector('[data-testid="ctx-now"]')?.textContent).toBe('20k');
     expect(trend.querySelector('[data-testid="cache-now"]')?.textContent).toBe('75%');
 
-    // 行尾打开子代理按钮
-    const openBtn = e1Row.parentElement!.querySelector<HTMLButtonElement>('button[aria-label="打开子代理"]')!;
+    // 第二行的打开子代理与 #1 按钮
+    const openBtn = e1Item.querySelector<HTMLButtonElement>('button[aria-label="打开子代理"]')!;
     click(openBtn);
     expect(onOpenSubagent).toHaveBeenCalledWith('t0', 'tu_e1');
 
-    // #1 跳到轮次按钮
-    const jumpBtn = e1Row.parentElement!.querySelector<HTMLButtonElement>('.cz-ctx__usage-jump')!;
+    const jumpBtn = e1Item.querySelector<HTMLButtonElement>('.cz-ctx__usage-jump')!;
     expect(jumpBtn.textContent).toBe('#1');
     click(jumpBtn);
     expect(onJumpTurn).toHaveBeenCalledWith(0);
+
+    // 面包屑跳回「子代理」
+    const backSubs = [...el.querySelectorAll<HTMLButtonElement>('nav.cz-ctx__usage-crumb button')].find((b) => b.textContent === '子代理')!;
+    click(backSubs);
+    expect(el.querySelector('.cz-ctx__usage-crumb-cur')?.textContent).toBe('子代理');
+    expect(el.querySelectorAll('.cz-ctx__usage-row.is-source')).toHaveLength(2);
+
+    // Antigravity 只有单个类型（Plan），下钻直接跳过类型层进入单次调用
+    click(rowByLabel(el, '.cz-ctx__usage-row.is-source', 'Antigravity'));
+    expect(el.querySelector('.cz-ctx__usage-crumb-cur')?.textContent).toBe('Antigravity');
+    expect(rowByLabel(el, '.cz-ctx__usage-row.is-run', '前端调研')).toBeTruthy();
+
+    // 面包屑跳回「全部」
+    click(el.querySelector('nav.cz-ctx__usage-crumb button'));
+    expect(el.querySelector('.cz-ctx__usage-crumb-cur')?.textContent).toBe('全部');
+    expect(el.querySelector('[data-testid="usage-main"]')).not.toBeNull();
   });
 
-  it('子代理缓存点回退到 SubagentCost.points 且保留估算 ≈ 标记', () => {
+  it('节点消失（如切换会话）时下钻状态自动重置回根层级', () => {
+    const el = render({ points, turns, subs, billing: 'api' });
+    click(el.querySelector('[data-testid="usage-subs"] > .cz-ctx__usage-row'));
+    click(rowByLabel(el, '.cz-ctx__usage-row.is-source', '原生子代理'));
+    expect(el.querySelector('.cz-ctx__usage-crumb-cur')?.textContent).toBe('原生子代理');
+
+    // 切换到没有子代理的新会话
+    rerender({ points, turns: [], subs: [], billing: 'api' });
+    expect(el.querySelector('.cz-ctx__usage-crumb-cur')?.textContent).toBe('全部');
+    expect(el.querySelector('[data-testid="usage-main"]')).not.toBeNull();
+    expect(el.querySelector('[data-testid="usage-subs"]')).toBeNull();
+  });
+
+  it('子代理花费全为 0 时占比条回退按 token 比例分配，并保留估算 ≈ 标记与 SubagentCost.points 回退', () => {
     const tokPoints: CachePoint[] = [
       { id: 'm0', turn: 0, input: 1000, create: 4000, read: 5000, rate: 50, output: 500, model: S45 },
     ];
@@ -200,6 +270,11 @@ describe('UsageSection', () => {
     expect(el.querySelector('[data-testid="usage-processed"]')?.parentElement?.getAttribute('title')).toContain('带 ≈ 的数值包含按本轮合计估算的请求');
 
     click(el.querySelector('[data-testid="usage-subs"] > .cz-ctx__usage-row'));
+    // 子代理层 cost 全为 0，应回退按 tokens 渲染占比条（100%）
+    const segs = el.querySelectorAll('.cz-ctx__usage-seg');
+    expect(segs).toHaveLength(1);
+    expect(segs[0]?.getAttribute('aria-label')).toContain('100%');
+
     click(el.querySelector('.cz-ctx__usage-row.is-source'));
     const runRow = rowByLabel(el, '.cz-ctx__usage-row.is-run', '查一下接口');
     expect(runRow.tagName).toBe('BUTTON');
@@ -222,6 +297,6 @@ describe('UsageSection', () => {
     const runRow = el.querySelector<HTMLElement>('.cz-ctx__usage-row.is-run')!;
     expect(runRow.tagName).toBe('DIV');
     expect(runRow.querySelector('.cz-ctx__chev')).toBeNull();
-    expect(runRow.parentElement!.querySelector('button[aria-label="打开子代理"]')).toBeNull();
+    expect(runRow.closest('.cz-ctx__usage-item')!.querySelector('button[aria-label="打开子代理"]')).toBeNull();
   });
 });

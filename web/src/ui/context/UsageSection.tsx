@@ -1,7 +1,7 @@
 // 上下文面板的「用量与花费」一节：
 // - 顶部：节标题 + ⓘ（价格来源与说明）；
 // - 主数字：总花费 + 总处理量；
-// - 下方：每轮花费柱状图 + 简洁层级列表（主会话点击滚到顶部上下文走势并高亮，子代理逐层展开，单次调用点击内联展开 ContextTrend）。
+// - 下方：每轮花费柱状图 + 可下钻的花费构成视图（面包屑 + 堆叠占比条 + 无缩进多行图例；主会话点击滚到顶部走势，有子级则下钻，单次调用点击内联展开 ContextTrend）。
 // 数据来自 usageTree.ts；estimated > 0 的 token 数字前加「≈」；credits 单独显示，不折算美元、不计入 token 合计。
 import { useEffect, useId, useMemo, useRef, useState, type RefObject } from 'react';
 import {
@@ -63,6 +63,58 @@ const EST_HINT = '带 ≈ 的数值包含按本轮合计估算的请求';
 /** 节点的金额文字：有美元显示美元，只有 credits 显示 credits，都没有（没定价）返回 null，不显示 $0 */
 const amountOf = (n: UsageNode) => (n.cost > 0 ? formatUsd(n.cost) : n.credits > 0 ? formatCredits(n.credits) : null);
 
+/** 复用 ContextPanel.css 已定义的语义色板，保证同级分块在深浅主题下都可区分 */
+const SIBLING_PALETTE = [
+  'var(--cz-ctx-sys-tools)',
+  'var(--cz-ctx-sys-prompt)',
+  'var(--cz-ctx-messages)',
+  'var(--cz-ctx-agents)',
+  'var(--cz-ctx-mcp-tools)',
+  'var(--cz-ctx-skills)',
+  'var(--cz-ctx-dsh)',
+  'var(--cz-ctx-mcp-instr)',
+  'var(--cz-ctx-kirocli)',
+];
+
+function assignColors(items: readonly UsageNode[]): string[] {
+  const defined = items.map((n) => n.color).filter((c): c is string => Boolean(c));
+  const allSameColor = items.length > 1 && defined.length === items.length && new Set(defined).size === 1;
+  if (allSameColor) {
+    const first = defined[0]!;
+    const pool = [first, ...SIBLING_PALETTE.filter((c) => c !== first)];
+    return items.map((_, i) => pool[i % pool.length]!);
+  }
+  const used = new Set(defined);
+  const fallback = SIBLING_PALETTE.filter((c) => !used.has(c));
+  const pool = fallback.length > 0 ? fallback : SIBLING_PALETTE;
+  let fi = 0;
+  return items.map((n) => {
+    if (n.color) return n.color;
+    if (n.key === 'subs:other') return 'var(--cz-ctx-other)';
+    const color = pool[fi % pool.length]!;
+    fi++;
+    return color;
+  });
+}
+
+type MetricKind = 'cost' | 'tokens' | 'credits' | 'none';
+
+function computeShares(items: readonly UsageNode[]): { metric: MetricKind; weights: number[]; total: number } {
+  const costs = items.map((n) => Math.max(0, n.cost));
+  const costSum = costs.reduce((a, b) => a + b, 0);
+  if (costSum > 0) return { metric: 'cost', weights: costs, total: costSum };
+
+  const toks = items.map((n) => Math.max(0, processedTokens(n.tokens)));
+  const tokSum = toks.reduce((a, b) => a + b, 0);
+  if (tokSum > 0) return { metric: 'tokens', weights: toks, total: tokSum };
+
+  const creds = items.map((n) => Math.max(0, n.credits));
+  const credSum = creds.reduce((a, b) => a + b, 0);
+  if (credSum > 0) return { metric: 'credits', weights: creds, total: credSum };
+
+  return { metric: 'none', weights: items.map(() => 0), total: 0 };
+}
+
 const pad = (n: number) => String(n).padStart(2, '0');
 function formatWhen(ts: number): string {
   const d = new Date(ts);
@@ -88,37 +140,6 @@ interface SubagentTrendData {
   points: CachePoint[];
   window: number | null;
   model?: string;
-}
-
-/** 行右侧：$cost · tokens */
-function RowValues({ node }: { node: UsageNode }) {
-  const amount = amountOf(node);
-  const processed = processedTokens(node.tokens);
-  const est = isEstimated(node.tokens);
-  const tok = processed > 0 ? fmtTok(processed, est) : null;
-  if (!amount && !tok) return null;
-  return (
-    <span className="cz-ctx__usage-vals">
-      {amount && <span className="cz-ctx__usage-cost">{amount}</span>}
-      {amount && tok && <span className="cz-ctx__usage-sep" aria-hidden="true">·</span>}
-      {tok && (
-        <span className="cz-ctx__usage-tok" title={est ? EST_HINT : undefined}>
-          {tok}
-        </span>
-      )}
-    </span>
-  );
-}
-
-interface TreeCtx {
-  open: ReadonlySet<string>;
-  toggle: (key: string) => void;
-  trendByTool: ReadonlyMap<string, SubagentTrendData>;
-  billing: Billing;
-  table: PriceTable;
-  turns?: Turn[];
-  onJumpTurn?: (turn: number) => void;
-  onOpenSubagent?: (turnId: string, toolUseId: string) => void;
 }
 
 /** 子代理单次调用展开后的缓存与上下文走势（复用 ContextTrend + UsageBar） */
@@ -181,164 +202,208 @@ function SubagentTrend({
   );
 }
 
-/** 子代理顶层行：默认收起，点击展开来源 / 类型树 */
-function SubsRow({ node, ctx }: { node: UsageNode; ctx: TreeCtx }) {
-  const id = useId();
-  const ref = useRef<HTMLLIElement>(null);
-  const open = ctx.open.has(node.key);
-  useScrollOnOpen(ref, open);
-  return (
-    <li ref={ref} role="treeitem" aria-level={1} data-testid="usage-subs">
-      <button
-        type="button"
-        className="cz-ctx__usage-row is-subs"
-        aria-expanded={open}
-        aria-controls={open ? id : undefined}
-        onClick={() => ctx.toggle(node.key)}
-      >
-        <Chevron open={open} size={11} />
-        <span className="cz-ctx__usage-name" title={node.label}>
-          <span className="cz-ctx__usage-label">{node.label}</span>
-          {node.equivalent && <span className="cz-ctx__cost-eq">等价</span>}
-        </span>
-        <RowValues node={node} />
-      </button>
-      <Reveal open={open} id={id}>
-        <ul className="cz-ctx__usage-group is-nested" role="group">
-          {node.children.map((n) => (
-            <TreeNode key={n.key} node={n} level={2} ctx={ctx} />
-          ))}
-        </ul>
-      </Reveal>
-    </li>
-  );
+interface DrillRowProps {
+  node: UsageNode;
+  color: string;
+  shareText: string | null;
+  hot: boolean;
+  onHot: (key: string | null) => void;
+  onDrill: (key: string) => void;
+  onFocusMainTrend?: () => void;
+  open: boolean;
+  onToggleRun: (key: string) => void;
+  trendData?: SubagentTrendData;
+  billing: Billing;
+  table: PriceTable;
+  turns?: Turn[];
+  onJumpTurn?: (turn: number) => void;
+  onOpenSubagent?: (turnId: string, toolUseId: string) => void;
 }
 
-function TreeNode({ node, level, ctx }: { node: UsageNode; level: number; ctx: TreeCtx }) {
-  if (node.run) return <RunRow node={node} level={level} ctx={ctx} />;
-  if (node.key === 'subs:other') {
+function rowKindClass(node: UsageNode): string {
+  if (node.key === 'main') return 'is-main';
+  if (node.key === 'subs') return 'is-subs';
+  if (node.key === 'subs:other') return 'is-other';
+  if (node.run) return 'is-run';
+  if (node.key.startsWith('src:')) return 'is-source';
+  return 'is-type';
+}
+
+function rowTestId(node: UsageNode): string | undefined {
+  if (node.key === 'main') return 'usage-main';
+  if (node.key === 'subs') return 'usage-subs';
+  return undefined;
+}
+
+function DrillRow({
+  node,
+  color,
+  shareText,
+  hot,
+  onHot,
+  onDrill,
+  onFocusMainTrend,
+  open,
+  onToggleRun,
+  trendData,
+  billing,
+  table,
+  turns,
+  onJumpTurn,
+  onOpenSubagent,
+}: DrillRowProps) {
+  const trendId = useId();
+  const itemRef = useRef<HTMLLIElement>(null);
+  const isRun = Boolean(node.run);
+  const expandable = isRun && Boolean(trendData && trendData.points.length > 0);
+  const isOpen = expandable && open;
+  useScrollOnOpen(itemRef, isOpen);
+
+  const amount = amountOf(node);
+  const processed = processedTokens(node.tokens);
+  const est = isEstimated(node.tokens);
+  const tok = processed > 0 ? fmtTok(processed, est) : null;
+  const kind = rowKindClass(node);
+  const testId = rowTestId(node);
+
+  const topContent = (
+    <span className="cz-ctx__usage-row-top">
+      <span className="cz-ctx__usage-dot" style={{ background: color }} aria-hidden="true" />
+      <span className="cz-ctx__usage-name">
+        <span className="cz-ctx__usage-label">{node.run ? node.run.title : node.label}</span>
+        {node.equivalent && <span className="cz-ctx__cost-eq">等价</span>}
+      </span>
+      {(amount || shareText) && (
+        <span className="cz-ctx__usage-vals">
+          {amount && <span className="cz-ctx__usage-cost">{amount}</span>}
+          {shareText && <span className="cz-ctx__usage-share">{shareText}</span>}
+        </span>
+      )}
+      {node.children.length > 0 && (
+        <span className="cz-ctx__usage-arrow" aria-hidden="true">
+          <Icon name="chevron-right" size={11} />
+        </span>
+      )}
+      {expandable && <Chevron open={isOpen} size={11} />}
+    </span>
+  );
+
+  if (isRun) {
+    const { turnId, toolUseId, turnIdx, title } = node.run!;
+    const jumps = turnIdx !== undefined && Boolean(onJumpTurn);
+    const opens = Boolean(turnId && toolUseId && onOpenSubagent);
+    const showMeta = Boolean(tok || jumps || opens);
     return (
-      <li role="treeitem" aria-level={level}>
-        <div className="cz-ctx__usage-row is-other" title={OTHER_HINT}>
-          <span className="cz-ctx__usage-name">
-            <span className="cz-ctx__usage-label">{node.label}</span>
-          </span>
-          <RowValues node={node} />
-        </div>
-      </li>
-    );
-  }
-  return <BranchRow node={node} level={level} ctx={ctx} />;
-}
-
-/** 来源 / 类型行：可展开 */
-function BranchRow({ node, level, ctx }: { node: UsageNode; level: number; ctx: TreeCtx }) {
-  const id = useId();
-  const ref = useRef<HTMLLIElement>(null);
-  const open = ctx.open.has(node.key);
-  useScrollOnOpen(ref, open);
-  const kind = node.key.startsWith('src:') ? 'source' : 'type';
-  return (
-    <li ref={ref} role="treeitem" aria-level={level}>
-      <button
-        type="button"
-        className={`cz-ctx__usage-row is-${kind}`}
-        aria-expanded={open}
-        aria-controls={open ? id : undefined}
-        onClick={() => ctx.toggle(node.key)}
+      <li
+        ref={itemRef}
+        className={`cz-ctx__usage-item is-run${hot ? ' is-hot' : ''}`}
+        onMouseEnter={() => onHot(node.key)}
+        onMouseLeave={() => onHot(null)}
       >
-        <Chevron open={open} size={11} />
-        <span className="cz-ctx__usage-name" title={node.label}>
-          <span className="cz-ctx__usage-label">{node.label}</span>
-          {node.equivalent && <span className="cz-ctx__cost-eq">等价</span>}
-        </span>
-        <RowValues node={node} />
-      </button>
-      <Reveal open={open} id={id}>
-        <ul className="cz-ctx__usage-group is-nested" role="group">
-          {node.children.map((n) => (
-            <TreeNode key={n.key} node={n} level={level + 1} ctx={ctx} />
-          ))}
-        </ul>
-      </Reveal>
-    </li>
-  );
-}
-
-/** 单次调用：有缓存点时点击行展开内联 ContextTrend；行尾图标按钮打开子代理浮层，#n 跳到那一轮 */
-function RunRow({ node, level, ctx }: { node: UsageNode; level: number; ctx: TreeCtx }) {
-  const id = useId();
-  const ref = useRef<HTMLLIElement>(null);
-  const run = node.run!;
-  const { turnId, toolUseId, turnIdx, title } = run;
-  const trendData = toolUseId ? ctx.trendByTool.get(toolUseId) : undefined;
-  const expandable = Boolean(trendData && trendData.points.length > 0);
-  const open = expandable && ctx.open.has(node.key);
-  useScrollOnOpen(ref, open);
-
-  const opens = Boolean(turnId && toolUseId && ctx.onOpenSubagent);
-  const jumps = turnIdx !== undefined && Boolean(ctx.onJumpTurn);
-
-  return (
-    <li ref={ref} className="cz-ctx__usage-run-item" role="treeitem" aria-level={level}>
-      <div className="cz-ctx__usage-run-head">
         {expandable ? (
           <button
             type="button"
-            className="cz-ctx__usage-row is-run"
-            aria-expanded={open}
-            aria-controls={open ? id : undefined}
-            onClick={() => ctx.toggle(node.key)}
-            title={title}
+            className={`cz-ctx__usage-row ${kind}`}
+            aria-expanded={isOpen}
+            aria-controls={isOpen ? trendId : undefined}
+            onClick={() => onToggleRun(node.key)}
           >
-            <Chevron open={open} size={11} />
-            <span className="cz-ctx__usage-name">
-              <span className="cz-ctx__usage-label">{title}</span>
-            </span>
-            <RowValues node={node} />
+            {topContent}
           </button>
         ) : (
-          <div className="cz-ctx__usage-row is-run is-static" title={title}>
-            <span className="cz-ctx__usage-name">
-              <span className="cz-ctx__usage-label">{title}</span>
-            </span>
-            <RowValues node={node} />
+          <div className={`cz-ctx__usage-row ${kind} is-static`}>
+            {topContent}
           </div>
         )}
-        {jumps && (
-          <button
-            type="button"
-            className="cz-ctx__usage-jump"
-            onClick={() => ctx.onJumpTurn!(turnIdx!)}
-            title={`跳到第 ${turnIdx! + 1} 轮`}
-            aria-label={`跳到第 ${turnIdx! + 1} 轮`}
-          >
-            #{turnIdx! + 1}
-          </button>
+        {showMeta && (
+          <div className="cz-ctx__usage-meta is-run-meta">
+            {tok && (
+              <span className="cz-ctx__usage-tok" title={est ? EST_HINT : undefined}>
+                {tok}
+              </span>
+            )}
+            {(jumps || opens) && (
+              <span className="cz-ctx__usage-actions">
+                {jumps && (
+                  <button
+                    type="button"
+                    className="cz-ctx__usage-jump"
+                    onClick={() => onJumpTurn!(turnIdx!)}
+                    title={`跳到第 ${turnIdx! + 1} 轮`}
+                    aria-label={`跳到第 ${turnIdx! + 1} 轮`}
+                  >
+                    #{turnIdx! + 1}
+                  </button>
+                )}
+                {opens && (
+                  <button
+                    type="button"
+                    className="cz-ctx__usage-open"
+                    onClick={() => onOpenSubagent!(turnId!, toolUseId!)}
+                    title={`打开子代理：${title}`}
+                    aria-label="打开子代理"
+                  >
+                    <Icon name="open-external" size={12} />
+                  </button>
+                )}
+              </span>
+            )}
+          </div>
         )}
-        {opens && (
-          <button
-            type="button"
-            className="cz-ctx__usage-open"
-            onClick={() => ctx.onOpenSubagent!(turnId!, toolUseId!)}
-            title={`打开子代理：${title}`}
-            aria-label="打开子代理"
-          >
-            <Icon name="open-external" size={12} />
-          </button>
+        {expandable && (
+          <Reveal open={isOpen} id={trendId}>
+            <SubagentTrend
+              points={trendData!.points}
+              window={trendData!.window}
+              billing={billing}
+              table={table}
+              fallbackModel={trendData!.model}
+              turns={turns}
+            />
+          </Reveal>
         )}
-      </div>
-      {expandable && (
-        <Reveal open={open} id={id}>
-          <SubagentTrend
-            points={trendData!.points}
-            window={trendData!.window}
-            billing={ctx.billing}
-            table={ctx.table}
-            fallbackModel={trendData!.model}
-            turns={ctx.turns}
-          />
-        </Reveal>
+      </li>
+    );
+  }
+
+  const metaEl = tok ? (
+    <span className="cz-ctx__usage-meta">
+      <span className="cz-ctx__usage-tok" title={est ? EST_HINT : undefined}>
+        {tok}
+      </span>
+    </span>
+  ) : null;
+
+  const isMain = node.key === 'main';
+  const drills = node.children.length > 0;
+  const clickable = isMain || drills;
+
+  return (
+    <li
+      ref={itemRef}
+      className={`cz-ctx__usage-item${hot ? ' is-hot' : ''}`}
+      data-testid={testId}
+      onMouseEnter={() => onHot(node.key)}
+      onMouseLeave={() => onHot(null)}
+    >
+      {clickable ? (
+        <button
+          type="button"
+          className={`cz-ctx__usage-row ${kind}`}
+          onClick={() => (isMain ? onFocusMainTrend?.() : onDrill(node.key))}
+          title={isMain ? '跳转到主会话上下文与缓存走势' : undefined}
+        >
+          {topContent}
+          {metaEl}
+        </button>
+      ) : (
+        <div
+          className={`cz-ctx__usage-row ${kind} is-static`}
+          title={node.key === 'subs:other' ? OTHER_HINT : undefined}
+        >
+          {topContent}
+          {metaEl}
+        </div>
       )}
     </li>
   );
@@ -362,7 +427,10 @@ export function UsageSection({
   onOpenSubagent,
   onFocusMainTrend,
 }: UsageSectionProps) {
-  const [openNodes, setOpenNodes] = useState<ReadonlySet<string>>(() => new Set());
+  const [path, setPath] = useState<string[]>([]);
+  const [navDir, setNavDir] = useState<'in' | 'out' | null>(null);
+  const [openRuns, setOpenRuns] = useState<ReadonlySet<string>>(() => new Set());
+  const [hotKey, setHotKey] = useState<string | null>(null);
 
   const tree = useMemo(
     () =>
@@ -418,6 +486,81 @@ export function UsageSection({
 
   const turnsArr = useMemo(() => (turns ? [...turns] : undefined), [turns]);
 
+  // 根据当前 path 解析面包屑与展示的子节点；节点消失（如切换会话）时立刻回退到根层级
+  const resolved = useMemo(() => {
+    const rootItems: UsageNode[] = tree.subs.children.length > 0 ? [tree.main, tree.subs] : [tree.main];
+    const crumbs: { key: string; label: string }[] = [{ key: 'root', label: '全部' }];
+    let items: UsageNode[] = rootItems;
+    for (const k of path) {
+      const found = items.find((n) => n.key === k && n.children.length > 0);
+      if (!found) {
+        return { valid: false, crumbs: [{ key: 'root', label: '全部' }], items: rootItems, levelKey: 'root' };
+      }
+      crumbs.push({ key: found.key, label: found.label });
+      items = found.children;
+    }
+    return { valid: true, crumbs, items, levelKey: path.length ? path.join('/') : 'root' };
+  }, [tree, path]);
+
+  useEffect(() => {
+    if (!resolved.valid && path.length > 0) {
+      setPath([]);
+      setNavDir(null);
+      setOpenRuns(new Set());
+      setHotKey(null);
+    }
+  }, [resolved.valid, path.length]);
+
+  const drillInto = (key: string) => {
+    setNavDir('in');
+    setPath((prev) => [...prev, key]);
+    setOpenRuns(new Set());
+    setHotKey(null);
+  };
+
+  const jumpCrumb = (idx: number) => {
+    setNavDir('out');
+    setPath((prev) => prev.slice(0, idx));
+    setOpenRuns(new Set());
+    setHotKey(null);
+  };
+
+  const toggleRun = (key: string) => {
+    setOpenRuns((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const colors = useMemo(() => assignColors(resolved.items), [resolved.items]);
+  const shares = useMemo(() => computeShares(resolved.items), [resolved.items]);
+
+  const handleSegmentClick = (node: UsageNode) => {
+    if (node.key === 'main') {
+      onFocusMainTrend?.();
+      return;
+    }
+    if (node.children.length > 0) {
+      drillInto(node.key);
+      return;
+    }
+    if (node.run?.toolUseId) {
+      const td = trendByTool.get(node.run.toolUseId);
+      if (td && td.points.length > 0) toggleRun(node.key);
+    }
+  };
+
+  const isNodeActionable = (node: UsageNode) => {
+    if (node.key === 'main' || node.children.length > 0) return true;
+    if (node.run?.toolUseId) {
+      const td = trendByTool.get(node.run.toolUseId);
+      return Boolean(td && td.points.length > 0);
+    }
+    return false;
+  };
+
   const c = tree.cost;
   const title = '用量与花费';
 
@@ -452,22 +595,7 @@ export function UsageSection({
     warns.push({ key: 'unpriced', text: `${c.unpriced} 次请求的模型不在价格表里（${c.unpricedModels.join('、')}），没有计入` });
   }
 
-  const treeCtx: TreeCtx = {
-    open: openNodes,
-    toggle: (key) =>
-      setOpenNodes((prev) => {
-        const next = new Set(prev);
-        if (next.has(key)) next.delete(key);
-        else next.add(key);
-        return next;
-      }),
-    trendByTool,
-    billing,
-    table,
-    turns: turnsArr,
-    onJumpTurn,
-    onOpenSubagent,
-  };
+  const barHasHot = hotKey !== null && resolved.items.some((n, i) => n.key === hotKey && shares.weights[i]! > 0);
 
   return (
     <section className="cz-ctx__section cz-ctx__usage cz-ctx__cost" aria-label={title}>
@@ -514,24 +642,104 @@ export function UsageSection({
 
           <CostChart turns={c.turns} flow={turns} compactions={compactions} intro={intro} onJump={onJumpTurn} />
 
-          <ul className="cz-ctx__usage-tree" role="tree" aria-label="用量层级">
-            <li role="treeitem" aria-level={1} data-testid="usage-main">
-              <button
-                type="button"
-                className="cz-ctx__usage-row is-main"
-                onClick={onFocusMainTrend}
-                title="跳转到主会话上下文与缓存走势"
+          <div className="cz-ctx__usage-drill" data-testid="usage-drill">
+            <nav className="cz-ctx__usage-crumb" aria-label="用量层级路径">
+              {resolved.crumbs.map((cr, idx) => {
+                const isLast = idx === resolved.crumbs.length - 1;
+                return (
+                  <span key={cr.key} className="cz-ctx__usage-crumb-item">
+                    {idx > 0 && (
+                      <span className="cz-ctx__usage-crumb-sep" aria-hidden="true">
+                        ›
+                      </span>
+                    )}
+                    {isLast ? (
+                      <span className="cz-ctx__usage-crumb-cur" aria-current="page">
+                        {cr.label}
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        className="cz-ctx__usage-crumb-btn"
+                        onClick={() => jumpCrumb(idx)}
+                      >
+                        {cr.label}
+                      </button>
+                    )}
+                  </span>
+                );
+              })}
+            </nav>
+
+            {shares.total > 0 && (
+              <div
+                className={`cz-ctx__usage-bar${barHasHot ? ' has-hot' : ''}`}
+                role="group"
+                aria-label="花费构成"
               >
-                <span className="cz-ctx__chev cz-ctx__usage-chev-pad" aria-hidden="true" />
-                <span className="cz-ctx__usage-name">
-                  <span className="cz-ctx__usage-label">{tree.main.label}</span>
-                  {tree.main.equivalent && <span className="cz-ctx__cost-eq">等价</span>}
-                </span>
-                <RowValues node={tree.main} />
-              </button>
-            </li>
-            {tree.subs.children.length > 0 && <SubsRow node={tree.subs} ctx={treeCtx} />}
-          </ul>
+                {resolved.items.map((node, i) => {
+                  const w = shares.weights[i]!;
+                  if (w <= 0) return null;
+                  const pct = (w / shares.total) * 100;
+                  const pctText = formatPercent(pct);
+                  const amount = amountOf(node);
+                  const tok = processedTokens(node.tokens) > 0 ? fmtTok(processedTokens(node.tokens), isEstimated(node.tokens)) : null;
+                  const name = node.run ? node.run.title : node.label;
+                  const segLabel = [name, amount ?? tok, pctText].filter(Boolean).join(' ');
+                  const actionable = isNodeActionable(node);
+                  return (
+                    <button
+                      key={node.key}
+                      type="button"
+                      className={`cz-ctx__usage-seg${hotKey === node.key ? ' is-hot' : ''}${actionable ? '' : ' is-static'}`}
+                      style={{ width: `${pct}%`, background: colors[i] }}
+                      aria-label={segLabel}
+                      title={segLabel}
+                      onMouseEnter={() => setHotKey(node.key)}
+                      onMouseLeave={() => setHotKey(null)}
+                      onFocus={() => setHotKey(node.key)}
+                      onBlur={() => setHotKey(null)}
+                      onClick={() => handleSegmentClick(node)}
+                    />
+                  );
+                })}
+              </div>
+            )}
+
+            <ul
+              key={resolved.levelKey}
+              className={`cz-ctx__usage-list${navDir ? ` is-${navDir}` : ''}`}
+              aria-label="花费构成明细"
+            >
+              {resolved.items.map((node, i) => {
+                const w = shares.weights[i]!;
+                const showShare =
+                  shares.total > 0 && !(shares.metric === 'cost' && node.cost <= 0 && node.credits > 0);
+                const shareText = showShare ? formatPercent((w / shares.total) * 100) : null;
+                const td = node.run?.toolUseId ? trendByTool.get(node.run.toolUseId) : undefined;
+                return (
+                  <DrillRow
+                    key={node.key}
+                    node={node}
+                    color={colors[i]!}
+                    shareText={shareText}
+                    hot={hotKey === node.key}
+                    onHot={setHotKey}
+                    onDrill={drillInto}
+                    onFocusMainTrend={onFocusMainTrend}
+                    open={openRuns.has(node.key)}
+                    onToggleRun={toggleRun}
+                    trendData={td}
+                    billing={billing}
+                    table={table}
+                    turns={turnsArr}
+                    onJumpTurn={onJumpTurn}
+                    onOpenSubagent={onOpenSubagent}
+                  />
+                );
+              })}
+            </ul>
+          </div>
         </>
       )}
 
