@@ -5,7 +5,7 @@ import {
   type Account, type AccountList, type Attachment, type Bootstrap, type BrowserPickResult, type CachePoint, type CliModelList, type DelegateBackendId, type DelegateJobInfo, type DelegateRunRoute, type DeletedSession, type DrainStateView, type PendingPrompt, type PriceTable, type PromptReply, type QueueMode, type ReplySource,
   type EvolveTarget, type SessionConfig, type SessionSummary, type SessionUsage, type SkillMode, type SubagentCost, type SubagentRun, type ToolStats, type Workspace, type Turn,
 } from '@cosyee/shared';
-import { api, socket } from '../core/api';
+import { api, isTransientDisconnectError, socket } from '../core/api';
 import { DrainContext, IDLE_DRAIN_STATE, normalizeDrainState } from '../core/drain';
 import { DrainBanner } from '../ui/app/DrainBanner';
 import { upgradeToHttps } from '../core/speech/https';
@@ -129,6 +129,8 @@ export function MainApp() {
   const [fatal, setFatal] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [wsConnected, setWsConnected] = useState(true);
+  const wsConnectedRef = useRef(wsConnected);
+  wsConnectedRef.current = wsConnected;
   const [wsState, setWsState] = useState<{ current: string | null; list: Workspace[] }>({ current: null, list: [] });
   /** 各工作空间的会话（侧栏按工作空间分组显示，所以每个工作空间都要读）；键见 pathKey */
   const [sessionMap, setSessionMap] = useState<Record<string, SessionSummary[]>>({});
@@ -423,6 +425,7 @@ export function MainApp() {
       if (samePath(cwdRef.current, dir)) sessionsFor.current = dir;
       setSessionMap((m) => ({ ...m, [key]: list }));
     }).catch((e) => {
+      if (isTransientDisconnectError(e, wsConnectedRef.current)) return;
       // 别的工作空间读不出来（比如文件夹已被删）不打扰用户，只在当前工作空间出错时提示
       if (samePath(cwdRef.current, dir)) flash(`读取会话列表失败：${errText(e)}`);
     });
@@ -446,11 +449,17 @@ export function MainApp() {
     const seq = ++pinsSeq.current;
     api.pins()
       .then((list) => { if (seq === pinsSeq.current) setPins(list); })
-      .catch((e) => flash(`读取置顶失败：${errText(e)}`))
+      .catch((e) => {
+        if (!isTransientDisconnectError(e, wsConnectedRef.current)) flash(`读取置顶失败：${errText(e)}`);
+      })
       .finally(() => setPinsLoaded(true));
   }, [flash]);
   const loadDeleted = useCallback(() => {
-    api.deleted().then(setDeleted).catch((e) => flash(`读取已删除列表失败：${errText(e)}`));
+    api.deleted()
+      .then(setDeleted)
+      .catch((e) => {
+        if (!isTransientDisconnectError(e, wsConnectedRef.current)) flash(`读取已删除列表失败：${errText(e)}`);
+      });
   }, [flash]);
   /** 置顶 / 删除 / 恢复之类的操作之后：三块数据一起重读 */
   const refreshSidebar = useCallback(() => {
@@ -505,12 +514,14 @@ export function MainApp() {
   // 服务端只在 active 时给新连接补发 drain.state，重连后先重置为 idle
   useEffect(() => socket.onReconnect(() => {
     setDrainState(IDLE_DRAIN_STATE);
+    ctxAutoTried.current = null;
     refreshSidebar();
     refreshSubagents();
   }), [refreshSidebar, refreshSubagents]);
 
   // WebSocket 连接状态（断线时在界面上提示，避免消息默默排队、用户以为发不了；断线后排空横幅由断线提示接管）
   useEffect(() => socket.onConnChange((connected) => {
+    wsConnectedRef.current = connected;
     setWsConnected(connected);
     if (!connected) setDrainState(IDLE_DRAIN_STATE);
   }), []);
@@ -1002,15 +1013,22 @@ export function MainApp() {
 
   // ───────────── 上下文面板 ─────────────
 
-  const refreshContext = useCallback(() => {
+  const refreshContext = useCallback((opts?: { background?: boolean }) => {
     if (!sel || (!current && !sel.fresh)) return;
     const id = sel.id;
     setCtxLoading(true);
     api.refreshContext(id, sel.cwd, isDraft(sel))
       .then((u) => { if (u) patch((v) => { if (v.id === id) v.context = u; }); })
-      .catch((e) => flash(`刷新上下文失败：${errText(e)}`))
+      .catch((e) => {
+        if (opts?.background && isTransientDisconnectError(e, wsConnectedRef.current)) {
+          if (ctxAutoTried.current === id) ctxAutoTried.current = null;
+          return;
+        }
+        flash(`刷新上下文失败：${errText(e)}`);
+      })
       .finally(() => setCtxLoading(false));
   }, [sel, current, patch, flash]);
+  const onRefreshContext = useCallback(() => refreshContext(), [refreshContext]);
 
   // 所有会话的工具累计调用次数：换会话、一轮结束（记录有新增）时重新取；服务端是增量扫描，开销很小。
   // 取不到（老服务端没有这个接口）就保持空，面板只显示本会话的次数。
@@ -1186,7 +1204,7 @@ export function MainApp() {
     if ((!sel.fresh && !current) || view?.id !== sel.id || !view.contextChecked || view.context) return;
     if (ctxAutoTried.current === sel.id) return;
     ctxAutoTried.current = sel.id;
-    refreshContext();
+    refreshContext({ background: true });
   }, [sel, current, view, refreshContext]);
 
   // skill 状态：乐观更新，后端随后推送新的 context 覆盖；失败时重新采集纠正
@@ -1203,7 +1221,7 @@ export function MainApp() {
     }
     api.setSkillMode(name, mode).catch((e) => {
       flash(`设置 skill 失败：${errText(e)}`);
-      refreshContext();
+      refreshContext({ background: true });
     });
   }, [sel, patch, flash, refreshContext]);
 
@@ -1224,7 +1242,7 @@ export function MainApp() {
     }
     api.setSkillModes(modes).catch((e) => {
       flash(`批量设置 skill 失败：${errText(e)}`);
-      refreshContext();
+      refreshContext({ background: true });
     });
   }, [sel, patch, flash, refreshContext]);
 
@@ -1242,7 +1260,7 @@ export function MainApp() {
       .then(() => flash(`已移除 skill「${name}」，已备份到 ~/.cosyee/removed-skills；新会话生效`))
       .catch((e) => {
         flash(`移除 skill 失败：${errText(e)}`);
-        refreshContext();
+        refreshContext({ background: true });
       });
   }, [sel, patch, flash, refreshContext]);
 
@@ -1278,7 +1296,7 @@ export function MainApp() {
             };
           });
         }
-        if (apply === 'live' || apply === 'session') refreshContext();
+        if (apply === 'live' || apply === 'session') refreshContext({ background: true });
       },
       onError: (e) => flash(`应用设置失败：${errText(e)}`),
     },
@@ -1316,7 +1334,7 @@ export function MainApp() {
       .then(() => { if (w === null) flash('已恢复默认压缩窗口；运行中的会话可能要重启后才完全回到默认'); })
       .catch((e) => {
         flash(`设置压缩窗口失败：${errText(e)}`);
-        refreshContext();
+        refreshContext({ background: true });
       });
   }, [sel, patch, flash, refreshContext]);
 
@@ -1834,7 +1852,7 @@ export function MainApp() {
             turns={sel && view?.id === sel.id ? view.conv.turns : undefined}
             toolStats={toolStats}
             loading={ctxLoading}
-            onRefresh={refreshContext}
+            onRefresh={onRefreshContext}
             onCompact={compact}
             onCompactWindow={setCompactWindow}
             compactDisabled={!sel || isDraft(sel) || running}

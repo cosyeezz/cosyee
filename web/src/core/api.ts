@@ -39,34 +39,52 @@ function fileQuery(t: FileTarget): string {
   return q.toString();
 }
 
-async function req<T>(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', url: string, body?: unknown): Promise<T> {
-  const res = await fetch(url, {
-    method,
-    headers: { 'content-type': 'application/json' },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error((data as { error?: string }).error ?? `HTTP ${res.status}`);
-  return data as T;
-}
-
-/** 带 HTTP 状态和响应体的错误（比如切换账号时的 409 { error, running }） */
+/** 带 HTTP 状态和响应体的错误（比如切换账号时的 409 { error, running }，或网关 502/503/504） */
 export class ApiError extends Error {
   constructor(message: string, readonly status: number, readonly data: Record<string, unknown>) {
     super(message);
   }
 }
 
-async function reqDetailed<T>(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', url: string, body?: unknown): Promise<T> {
+const TRANSIENT_HTTP_STATUSES = new Set([502, 503, 504]);
+const TRANSIENT_HTTP_RE = /\bHTTP\s+(502|503|504)\b/i;
+const NETWORK_ERR_RE = /\b(?:failed to fetch|networkerror|load failed|fetch failed)\b/i;
+
+/**
+ * 判断后台读取失败是否属于断线 / 服务重启期间的瞬时错误：
+ * - 当前 WebSocket 已断开或正在重连（wsConnected === false）
+ * - HTTP 网关 / 服务不可用（502 / 503 / 504）
+ * - fetch 抛出的网络错误（TypeError 或 Failed to fetch / NetworkError 等）
+ * 满足其一时后台列表、元数据读取应静默，待重连后统一重读；用户主动写操作不使用此判断。
+ */
+export function isTransientDisconnectError(err: unknown, wsConnected = true): boolean {
+  if (!wsConnected) return true;
+  if (err instanceof ApiError) return TRANSIENT_HTTP_STATUSES.has(err.status);
+  if (err instanceof TypeError) return true;
+  if (err && typeof err === 'object' && 'status' in err) {
+    const status = (err as { status?: unknown }).status;
+    if (typeof status === 'number' && TRANSIENT_HTTP_STATUSES.has(status)) return true;
+  }
+  const msg = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+  if (!msg) return false;
+  return TRANSIENT_HTTP_RE.test(msg) || NETWORK_ERR_RE.test(msg);
+}
+
+async function req<T>(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', url: string, body?: unknown): Promise<T> {
   const res = await fetch(url, {
     method,
     headers: { 'content-type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
-  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-  if (!res.ok) throw new ApiError(typeof data.error === 'string' ? data.error : `HTTP ${res.status}`, res.status, data);
-  return data as T;
+  const raw = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const data = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+    throw new ApiError(typeof data.error === 'string' ? data.error : `HTTP ${res.status}`, res.status, data);
+  }
+  return raw as T;
 }
+
+const reqDetailed = req;
 
 const q = (o: Record<string, string>) => new URLSearchParams(o).toString();
 
