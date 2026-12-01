@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { ToolStatsStore, countToolUses } from './toolStats.js';
+import { ToolStatsStore, countToolUses, summarizeInput } from './toolStats.js';
 
 let tmp: string;
 let root: string;
@@ -119,5 +119,194 @@ describe('ToolStatsStore', () => {
     const [a, b] = [store.get(), store.get()];
     expect(a).toBe(b);
     expect(await a).toMatchObject({ counts: {}, sessions: 0 });
+  });
+
+  it('recent 每文件截 5 条、跨文件合并按 at 倒序并受 limit 限制', async () => {
+    const mk = (ts: number, id: string, name: string, input: Record<string, unknown>) =>
+      JSON.stringify({
+        type: 'assistant',
+        timestamp: new Date(ts).toISOString(),
+        message: { role: 'assistant', content: [{ type: 'tool_use', id, name, input }] },
+      });
+
+    // s1 里 Bash 调用 7 次，只保留最近 5 条（t3..t7）
+    const s1Lines = [1, 2, 3, 4, 5, 6, 7].map((i) => mk(i * 1000, `b${i}`, 'Bash', { command: `cmd-${i}` }));
+    write('proj-a/s1.jsonl', s1Lines);
+    // s2 里 Bash 调用 2 次，时间穿插在中间和最新
+    write('proj-b/s2.jsonl', [
+      mk(4500, 'c1', 'Bash', { command: 'mid-cmd' }),
+      mk(9000, 'c2', 'Bash', { command: 'latest-cmd' }),
+    ]);
+
+    const store = new ToolStatsStore(() => root, cacheFile);
+    const all = await store.recent('tool', 'Bash', 10);
+    expect(all.name).toBe('Bash');
+    expect(all.kind).toBe('tool');
+    expect(all.total).toBe(9);
+    // 跨文件合并后共 5 + 2 = 7 条，按 at 倒序
+    expect(all.items).toEqual([
+      { at: 9000, summary: 'latest-cmd', sessionId: 's2', project: 'proj-b' },
+      { at: 7000, summary: 'cmd-7', sessionId: 's1', project: 'proj-a' },
+      { at: 6000, summary: 'cmd-6', sessionId: 's1', project: 'proj-a' },
+      { at: 5000, summary: 'cmd-5', sessionId: 's1', project: 'proj-a' },
+      { at: 4500, summary: 'mid-cmd', sessionId: 's2', project: 'proj-b' },
+      { at: 4000, summary: 'cmd-4', sessionId: 's1', project: 'proj-a' },
+      { at: 3000, summary: 'cmd-3', sessionId: 's1', project: 'proj-a' },
+    ]);
+
+    const top3 = await store.recent('tool', 'Bash', 3);
+    expect(top3.total).toBe(9);
+    expect(top3.items.map((x) => x.summary)).toEqual(['latest-cmd', 'cmd-7', 'cmd-6']);
+  });
+
+  it('增量扫描合并旧 recent 与新 recent 后截到 5 条，落盘后新实例可读', async () => {
+    const mk = (ts: number, id: string, filePath: string) =>
+      JSON.stringify({
+        type: 'assistant',
+        timestamp: new Date(ts).toISOString(),
+        message: { role: 'assistant', content: [{ type: 'tool_use', id, name: 'Read', input: { file_path: filePath } }] },
+      });
+
+    const f = write('proj/s1.jsonl', [
+      mk(1000, 'r1', 'a.ts'),
+      mk(2000, 'r2', 'b.ts'),
+      mk(3000, 'r3', 'c.ts'),
+      mk(4000, 'r4', 'd.ts'),
+    ]);
+    const store = new ToolStatsStore(() => root, cacheFile);
+    expect((await store.recent('tool', 'Read')).items.map((x) => x.summary)).toEqual(['d.ts', 'c.ts', 'b.ts', 'a.ts']);
+
+    // 追加 3 条 -> 旧 4 + 新 3 合并后只保留最近 5 条（c..g）
+    fs.appendFileSync(f, `${mk(5000, 'r5', 'e.ts')}\n${mk(6000, 'r6', 'f.ts')}\n${mk(7000, 'r7', 'g.ts')}\n`);
+    const res = await store.recent('tool', 'Read');
+    expect(res.total).toBe(7);
+    expect(res.items.map((x) => x.summary)).toEqual(['g.ts', 'f.ts', 'e.ts', 'd.ts', 'c.ts']);
+
+    // 新实例直接读 v3 缓存
+    const again = new ToolStatsStore(() => root, cacheFile);
+    const cached = await again.recent('tool', 'Read');
+    expect(cached.total).toBe(7);
+    expect(cached.items.map((x) => x.summary)).toEqual(['g.ts', 'f.ts', 'e.ts', 'd.ts', 'c.ts']);
+  });
+
+  it('v2 缓存直接丢弃重扫并升级为 v3', async () => {
+    const f = write('proj/s1.jsonl', [
+      JSON.stringify({
+        type: 'assistant',
+        timestamp: '2026-01-01T00:00:01.000Z',
+        message: { role: 'assistant', content: [{ type: 'tool_use', id: 'g1', name: 'Grep', input: { pattern: 'foo.*bar' } }] },
+      }),
+    ]);
+    const st = fs.statSync(f);
+    fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
+    // 写入一个 offset 已经到末尾的 v2 缓存（不含 recent）
+    fs.writeFileSync(
+      cacheFile,
+      JSON.stringify({ v: 2, files: { [f]: { offset: st.size, counts: { Grep: 99 }, skills: {} } } }),
+    );
+
+    const store = new ToolStatsStore(() => root, cacheFile);
+    const res = await store.recent('tool', 'Grep');
+    expect(res.total).toBe(1);
+    expect(res.items).toEqual([
+      {
+        at: Date.parse('2026-01-01T00:00:01.000Z'),
+        summary: 'foo.*bar',
+        sessionId: 's1',
+        project: 'proj',
+      },
+    ]);
+    const saved = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+    expect(saved.v).toBe(3);
+  });
+
+  it('summary 字段提取、截断与用户 /skill 参数、缺失 timestamp 处理', async () => {
+    expect(summarizeInput({ command: 'npm test' })).toBe('npm test');
+    expect(summarizeInput({ file_path: '/a/b.ts' })).toBe('/a/b.ts');
+    expect(summarizeInput({ path: 'src' })).toBe('src');
+    expect(summarizeInput({ pattern: '*.ts' })).toBe('*.ts');
+    expect(summarizeInput({ url: 'https://example.com' })).toBe('https://example.com');
+    expect(summarizeInput({ query: 'hello' })).toBe('hello');
+    expect(summarizeInput({ skill: 'pdf' })).toBe('pdf');
+    expect(summarizeInput({ description: 'desc' })).toBe('desc');
+    expect(summarizeInput({ prompt: 'do something' })).toBe('do something');
+    expect(summarizeInput({ custom: 42, ok: true })).toBe('{"custom":42,"ok":true}');
+    expect(summarizeInput({})).toBe('');
+
+    const longCmd = 'x'.repeat(200);
+    const truncated = summarizeInput({ command: longCmd });
+    expect(truncated.length).toBeLessThanOrEqual(120);
+    expect(truncated.endsWith('…')).toBe(true);
+
+    // 用户 /名字 调用 skill：带 <command-args> 与不带 <command-args>，以及缺失 timestamp
+    write('proj/s1.jsonl', [
+      JSON.stringify({
+        type: 'user',
+        timestamp: '2026-01-02T00:00:00.000Z',
+        message: {
+          role: 'user',
+          content: '<command-name>/review</command-name>\n<command-args>  src/app.ts\n--strict </command-args>',
+        },
+      }),
+      JSON.stringify({
+        type: 'user',
+        message: { role: 'user', content: '<command-name>/review</command-name>' },
+      }),
+    ]);
+
+    const store = new ToolStatsStore(() => root, cacheFile);
+    const res = await store.recent('skill', 'review');
+    expect(res.total).toBe(2);
+    expect(res.items).toEqual([
+      {
+        at: Date.parse('2026-01-02T00:00:00.000Z'),
+        summary: 'src/app.ts --strict',
+        sessionId: 's1',
+        project: 'proj',
+      },
+      {
+        at: 0,
+        summary: '',
+        sessionId: 's1',
+        project: 'proj',
+      },
+    ]);
+  });
+
+  it('subagent 记录识别所属会话目录名并标 subagent:true', async () => {
+    write('proj-x/sess-main.jsonl', [
+      JSON.stringify({
+        type: 'assistant',
+        timestamp: '2026-02-01T00:00:01.000Z',
+        message: { role: 'assistant', content: [{ type: 'tool_use', id: 'm1', name: 'Read', input: { file_path: 'main.ts' } }] },
+      }),
+    ]);
+    write('proj-x/sess-main/subagents/agent-abc.jsonl', [
+      JSON.stringify({
+        type: 'assistant',
+        timestamp: '2026-02-01T00:00:02.000Z',
+        message: { role: 'assistant', content: [{ type: 'tool_use', id: 'a1', name: 'Read', input: { file_path: 'sub.ts' } }] },
+      }),
+    ]);
+
+    const store = new ToolStatsStore(() => root, cacheFile);
+    const res = await store.recent('tool', 'Read');
+    expect(res.total).toBe(2);
+    expect(res.items).toEqual([
+      {
+        at: Date.parse('2026-02-01T00:00:02.000Z'),
+        summary: 'sub.ts',
+        sessionId: 'sess-main',
+        project: 'proj-x',
+        subagent: true,
+      },
+      {
+        at: Date.parse('2026-02-01T00:00:01.000Z'),
+        summary: 'main.ts',
+        sessionId: 'sess-main',
+        project: 'proj-x',
+      },
+    ]);
+    expect(res.items[1].subagent).toBeUndefined();
   });
 });

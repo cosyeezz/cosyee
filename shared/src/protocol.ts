@@ -1267,6 +1267,30 @@ export interface ToolStats {
   at: number;
 }
 
+/** 单次工具或 skill 的近期调用摘要（GET /api/usage/recent） */
+export interface RecentCall {
+  /** 调用时间，毫秒时间戳（缺失时为 0） */
+  at: number;
+  /** 输入的简短摘要（≤120 字符） */
+  summary: string;
+  /** 所属会话 id（子智能体记录取主会话 id） */
+  sessionId: string;
+  /** 项目目录名 */
+  project: string;
+  /** 来自子智能体记录时为 true */
+  subagent?: boolean;
+}
+
+/** 某个工具或 skill 的跨会话近期调用列表（GET /api/usage/recent） */
+export interface RecentCalls {
+  name: string;
+  kind: 'tool' | 'skill';
+  /** 该工具或 skill 的跨会话累计调用次数 */
+  total: number;
+  /** 按 at 倒序的最近若干次调用 */
+  items: RecentCall[];
+}
+
 /**
  * 一个子智能体（subagents/agent-<id>.jsonl）的累计花费，按服务端当前价格表计算（GET /api/sessions/:id/subagent-costs）。
  * 同一条消息在记录里分成多行时按 message.id 去重；只算有 usage 的 assistant 消息。
@@ -1502,6 +1526,38 @@ export interface SkillContent {
   dir: string;
 }
 
+/** skill 的 SKILL.md 全文与元信息（GET /api/skills/detail） */
+export interface SkillDetail {
+  name: string;
+  /** 含 frontmatter 的 SKILL.md 全文 */
+  raw: string;
+  frontmatter: Record<string, string>;
+  /** 去掉 frontmatter 的正文 */
+  body: string;
+  /** 与 ContextSkill.source 同口径 */
+  source: string;
+  dir: string | null;
+  /** 实际读取的 SKILL.md 绝对路径 */
+  path: string | null;
+  writable: boolean;
+  /** 只读原因（中文一句话） */
+  readonlyReason?: string;
+  mode: SkillMode;
+  tokens: number | null;
+  /** raw 的 sha256 hex 前 16 位 */
+  hash: string;
+  /** 内置 skill 是否存在用户副本 */
+  customized?: boolean;
+}
+
+/** 保存 / 重置 skill 后的响应（POST /api/skills/save） */
+export interface SkillSaveResult {
+  /** 保存后内容的 sha256 hex 前 16 位 */
+  hash: string;
+  /** 内置 skill 是否仍与出厂原文不同 */
+  customized?: boolean;
+}
+
 /** MCP 服务器：status 取 mcp_status 的 connected / pending / failed / needs-auth / disabled；读不到 mcp_status 时为 unknown */
 export interface ContextMcpServer {
   /** mcp_status 里的原名（mcp_toggle 用它） */
@@ -1707,6 +1763,8 @@ export interface UsageInfo {
 // POST /api/skills/reveal {name, session?, cwd?} → { ok: true }   在文件管理器中选中它的 SKILL.md；只允许服务端本机（远程 403）；磁盘上找不到 404
 // GET  /api/skills/content?name=&cwd=       → SkillContent   读磁盘上的 SKILL.md（技能面板展开时兜底：实时的 /技能 输入拿不到注入正文）；
 //                                             项目级优先于用户级，插件 skill 按 plugin:name 找；找不到 404
+// GET  /api/skills/detail?name=&session=&cwd= → SkillDetail  读 skill 的 SKILL.md 全文与元信息（含 frontmatter、可写性、hash 等）；找不到 404
+// POST /api/skills/save {name, session?, cwd?, raw?, baseHash?, reset?} → SkillSaveResult  保存或重置 skill 的 SKILL.md；冲突 409 返回 {error, hash}
 // POST /api/context/:id/mcp {cwd?, server, enabled} → ContextUsage | null   开关 MCP 服务器（CLI 的 mcp_toggle，
 //                                             与终端 /mcp 里的启用 / 禁用相同：按项目写进 ~/.claude.json）
 // GET  /api/context/:id                     → ContextUsage | null   最近一次采集的上下文数据

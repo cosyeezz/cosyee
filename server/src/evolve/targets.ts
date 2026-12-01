@@ -128,7 +128,7 @@ function isBinaryFile(fullPath: string): boolean {
 }
 
 /** 路径必须为 <dir>/<rel>，不含反斜杠、盘符、空段或以点开头的段（过滤 . / .. / .factory / .rendered.json） */
-function isSafeAssetPath(file: string): boolean {
+export function isSafeAssetPath(file: string): boolean {
   if (!file || /[\\:]/.test(file)) return false;
   const parts = file.split('/');
   return parts.length >= 2 && parts.every((p) => p.length > 0 && !p.startsWith('.'));

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
-import { EXEC_CODE_LIMIT, SKILL_MODES, SUBAGENT_MODES, isDelegateAccountGroup, snippetShell, type Account, type DelegateAccountGroup, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, isDelegateBackendId, type DelegateBackendId, type SubagentMode, type SubagentState, type LedgerBackend, type LedgerWindowKind, type SessionSummary, type SkillMode, type ToolProfilePatch, type ToolStats, type CompactStats, type PreviewInfo, type PriceTable, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings, type EvolveApplyInput, type EvolveReportInput, type IssueKind, type IssueLayer, type IssueStatus } from '@cosyee/shared';
+import { EXEC_CODE_LIMIT, SKILL_MODES, SUBAGENT_MODES, isDelegateAccountGroup, snippetShell, type Account, type DelegateAccountGroup, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, isDelegateBackendId, type DelegateBackendId, type SubagentMode, type SubagentState, type LedgerBackend, type LedgerWindowKind, type SessionSummary, type SkillMode, type ToolProfilePatch, type ToolStats, type RecentCalls, type CompactStats, type PreviewInfo, type PriceTable, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings, type EvolveApplyInput, type EvolveReportInput, type IssueKind, type IssueLayer, type IssueStatus } from '@cosyee/shared';
 import type { AgyAccounts } from './accounts/agy.js';
 import type { CodeBuddyAccounts } from './accounts/codebuddy.js';
 import type { DshAccounts } from './accounts/dsh.js';
@@ -22,6 +22,7 @@ import { mentionForms, openDownload, openRaw, previewFile, resolveForAction, typ
 import { gitBranch } from './git.js';
 import { baseClaudeHome, isSafeId, normalizeDir, pathKey } from './paths.js';
 import { readSkillContent } from './skillsDisk.js';
+import { SkillConflictError } from './skillDetail.js';
 import { setDelegateTuning } from './delegate/tuning.js';
 import { delegateTuningView } from './delegate/tuningView.js';
 import { PASTE_LIMIT, PasteTypeError, pasteTarget, savePaste } from './pastes.js';
@@ -105,8 +106,8 @@ export interface HttpDeps {
   agentToken?: string;
   /** 监听地址（决定 Host / Origin 白名单），默认 127.0.0.1 */
   host?: string;
-  /** 跨会话的工具累计调用次数；不传则 GET /api/tools/stats 返回 404 */
-  toolStats?: { get(): Promise<ToolStats> };
+  /** 跨会话的工具累计调用次数；不传则 GET /api/tools/stats 与 GET /api/usage/recent 返回 404 */
+  toolStats?: { get(): Promise<ToolStats>; recent(kind: 'tool' | 'skill', name: string, limit?: number): Promise<RecentCalls> };
   /** 跨会话的压缩效果统计；不传则 GET /api/compact/stats 返回 404 */
   compactStats?: { get(): Promise<CompactStats> };
   /** POST /api/shutdown（只接受本机回环连接）时调用；不传则该接口 404。客户端用它停止后台运行的本地服务。 */
@@ -1680,6 +1681,23 @@ export function createHandler(deps: HttpDeps) {
       return sendJson(res, 200, await deps.toolStats.get());
     }
 
+    // 单个工具 / skill 的跨会话近期调用记录
+    if (method === 'GET' && p === '/api/usage/recent' && deps.toolStats) {
+      const kind = q.get('kind');
+      if (kind !== 'tool' && kind !== 'skill') throw new HttpError(400, 'kind 只能是 tool 或 skill');
+      const name = (q.get('name') ?? '').trim();
+      if (!name || name.length > 200) throw new HttpError(400, 'name 不合法');
+      let limit: number | undefined;
+      const rawLimit = q.get('limit');
+      if (rawLimit !== null && rawLimit !== '') {
+        if (!/^\d+$/.test(rawLimit)) throw new HttpError(400, 'limit 必须为正整数');
+        const n = Number(rawLimit);
+        if (!Number.isSafeInteger(n) || n < 1 || n > 100) throw new HttpError(400, 'limit 必须在 1 到 100 之间');
+        limit = n;
+      }
+      return sendJson(res, 200, await deps.toolStats.recent(kind, name, limit));
+    }
+
     // 读磁盘上的 SKILL.md（技能面板兜底）：只服务磁盘扫描到的 skill，名字不拼进路径
     if (method === 'GET' && p === '/api/skills/content') {
       const name = q.get('name') ?? '';
@@ -1689,6 +1707,44 @@ export function createHandler(deps: HttpDeps) {
       const content = readSkillContent(name, baseClaudeHome(), cwd);
       if (!content) throw new HttpError(404, '找不到这个 skill');
       return sendJson(res, 200, content);
+    }
+
+    // 读 skill 的 SKILL.md 全文与元信息（供查看 / 编辑面板使用）
+    if (method === 'GET' && p === '/api/skills/detail') {
+      const name = q.get('name') ?? '';
+      if (!SKILL_NAME_RE.test(name)) throw new HttpError(400, 'skill 名不合法');
+      const rawSession = q.get('session');
+      const session = rawSession && isSafeId(rawSession) ? rawSession : null;
+      const rawCwd = q.get('cwd');
+      const cwd = rawCwd && rawCwd.trim() ? normalizeDir(rawCwd) : null;
+      return sendJson(res, 200, await deps.manager.readSkillDetail(session, name, cwd));
+    }
+
+    // 保存或恢复默认 skill 的 SKILL.md（409 冲突时附带当前磁盘 hash）
+    if (method === 'POST' && p === '/api/skills/save') {
+      const body = await readJson(req);
+      if (typeof body.name !== 'string' || !SKILL_NAME_RE.test(body.name)) throw new HttpError(400, 'skill 名不合法');
+      const session = typeof body.session === 'string' && isSafeId(body.session) ? body.session : null;
+      const cwd = typeof body.cwd === 'string' && body.cwd.trim() ? normalizeDir(body.cwd) : null;
+      const reset = body.reset === true;
+      if (!reset) {
+        if (typeof body.raw !== 'string') throw new HttpError(400, '缺少 raw');
+        if (typeof body.baseHash !== 'string') throw new HttpError(400, '缺少 baseHash');
+      }
+      try {
+        const result = await deps.manager.saveSkill(
+          session,
+          body.name,
+          cwd,
+          typeof body.raw === 'string' ? body.raw : '',
+          typeof body.baseHash === 'string' ? body.baseHash : '',
+          reset ? { reset: true } : undefined,
+        );
+        return sendJson(res, 200, result);
+      } catch (e) {
+        if (e instanceof SkillConflictError) return sendJson(res, 409, { error: e.message, hash: e.hash });
+        throw e;
+      }
     }
 
     // 移除用户级 / 项目级 skill（目录移到 ~/.cosyee/removed-skills 备份，不直接删除）

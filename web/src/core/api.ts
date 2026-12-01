@@ -1,6 +1,6 @@
 // 前端访问后端的唯一入口。UI 组件只调用这里的函数；开发阶段可以用 web/src/mock 下的数据代替。
 import type {
-  AgyAccountList, BrowserHistoryItem, BrowserMarks, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateAccountGroup, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, AccountMode, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, LedgerBackend, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SkillContent, SkillMode, SpeechKind, SpeechStatus, SubagentConfig, SubagentMode, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, UsageInfo, VideoSettings, VideoStatus, Workspace,
+  AgyAccountList, BrowserHistoryItem, BrowserMarks, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateAccountGroup, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, AccountMode, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, LedgerBackend, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechStatus, SubagentConfig, SubagentMode, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, UsageInfo, VideoSettings, VideoStatus, Workspace,
   EvolveApplyInput, EvolveChange, EvolveIssue, EvolveIssueList, EvolveListResult, EvolveReportInput, IssueLayer, IssueStatus, MonitorStats,
 } from '@cosyee/shared';
 import { localPathHref } from '@cosyee/shared';
@@ -415,6 +415,30 @@ export const api = {
     req<{ ok: true }>('POST', '/api/skills/reveal', { name, session, cwd }),
   /** 读磁盘上的 SKILL.md（技能面板兜底：实时的 /技能 输入拿不到注入正文）；cwd 用来找项目级 skill；找不到时抛错 */
   getSkillContent: (name: string, cwd?: string) => req<SkillContent>('GET', `/api/skills/content?${q(cwd ? { name, cwd } : { name })}`),
+  /** 读 skill 的 SKILL.md 全文与元信息（含 frontmatter、可写性、hash 等）；找不到时抛错 */
+  getSkillDetail: (name: string, session?: string | null, cwd?: string | null) =>
+    req<SkillDetail>(
+      'GET',
+      `/api/skills/detail?${q({ name, ...(session ? { session } : {}), ...(cwd ? { cwd } : {}) })}`,
+    ),
+  /** 保存或恢复默认 skill 的 SKILL.md；非 2xx 时抛出带 status（409 时带 hash）的 Error */
+  saveSkill: async (input: {
+    name: string;
+    session?: string | null;
+    cwd?: string | null;
+    raw?: string;
+    baseHash?: string;
+    reset?: boolean;
+  }): Promise<SkillSaveResult> => {
+    try {
+      return await reqDetailed<SkillSaveResult>('POST', '/api/skills/save', input);
+    } catch (e) {
+      if (e instanceof ApiError && typeof e.data.hash === 'string') {
+        (e as ApiError & { hash?: string }).hash = e.data.hash;
+      }
+      throw e;
+    }
+  },
   setSkillModes: (modes: Record<string, SkillMode>) => req<{ ok: true }>('POST', '/api/skills', { modes }),
   /** 启用 / 停用一个内置工具（全局保存）；返回当前的已停用名单 */
   setTool: (name: string, enabled: boolean) => req<{ ok: true; disabledTools: string[] }>('POST', '/api/tools', { name, enabled }),
@@ -429,6 +453,12 @@ export const api = {
     req<{ ok: true; disabledAgents: Record<SubagentMode, string[]> }>('POST', '/api/agents', { mode, name, enabled }),
   /** 所有会话的工具累计调用次数（服务端增量扫描会话记录）；老服务端没有这个接口时抛错 */
   getToolStats: () => req<ToolStats>('GET', '/api/tools/stats'),
+  /** 某个工具或 skill 的跨会话近期调用记录 */
+  getRecentCalls: (kind: 'tool' | 'skill', name: string, limit?: number) =>
+    req<RecentCalls>(
+      'GET',
+      `/api/usage/recent?${q({ kind, name, ...(limit !== undefined ? { limit: String(limit) } : {}) })}`,
+    ),
   /** 模型价格表（服务端定期抓官方页面，失败时是内置表） */
   getPricing: () => req<PriceTable>('GET', '/api/pricing'),
   /** 开关 MCP 服务器（按项目写进 ~/.claude.json）；返回切换后的上下文 */

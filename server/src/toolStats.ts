@@ -6,9 +6,19 @@
 // 斜杠命令里也有 /clear 之类的内置命令，这里不区分，前端只取 skill 列表里有的名字。
 import fs from 'node:fs';
 import path from 'node:path';
-import type { ToolStats } from '@cosyee/shared';
+import type { RecentCall, RecentCalls, ToolStats } from '@cosyee/shared';
 import { cosyeeHome, projectsDir } from './paths.js';
 import { parseLine } from './transcript.js';
+
+export interface RecentRecord {
+  at: number;
+  summary: string;
+}
+
+export interface FileRecent {
+  tools: Record<string, RecentRecord[]>;
+  skills: Record<string, RecentRecord[]>;
+}
 
 interface FileEntry {
   /** 已统计到的字节位置（总在某个换行之后） */
@@ -16,18 +26,97 @@ interface FileEntry {
   counts: Record<string, number>;
   /** skill 名 -> 调用次数（模型调用 + 用户 /名字） */
   skills: Record<string, number>;
+  /** 每个工具 / skill 在该文件里最近 5 条调用记录 */
+  recent: FileRecent;
 }
 
 interface CacheFile {
-  /** v2 起带 skills；v1 缓存直接丢弃重扫 */
-  v: 2;
+  /** v3 起带 recent；旧版本（含 v2）缓存直接丢弃重扫 */
+  v: 3;
   files: Record<string, FileEntry>;
 }
 
 const CHUNK = 4 * 1024 * 1024;
 const NL = 0x0a;
+const RECENT_PER_FILE = 5;
+const SUMMARY_MAX = 120;
+const SUMMARY_FIELDS = [
+  'command',
+  'file_path',
+  'path',
+  'pattern',
+  'url',
+  'query',
+  'skill',
+  'description',
+  'prompt',
+] as const;
 
 const CMD_NAME_RE = /<command-name>\s*\/?([^<\s]+)\s*<\/command-name>/;
+const CMD_ARGS_RE = /<command-args>([\s\S]*?)<\/command-args>/;
+
+/** 压成单行并截断到 SUMMARY_MAX 字符以内 */
+function truncateSummary(raw: string): string {
+  const s = raw.replace(/\s+/g, ' ').trim();
+  if (s.length <= SUMMARY_MAX) return s;
+  return `${s.slice(0, SUMMARY_MAX - 1)}…`;
+}
+
+/** 从 tool_use.input 提取简短摘要（≤120 字符） */
+export function summarizeInput(input: unknown): string {
+  if (typeof input === 'string') return truncateSummary(input);
+  if (!input || typeof input !== 'object') return '';
+  if (!Array.isArray(input)) {
+    const rec = input as Record<string, unknown>;
+    for (const k of SUMMARY_FIELDS) {
+      const v = rec[k];
+      if (typeof v === 'string' && v.trim()) return truncateSummary(v);
+    }
+    if (Object.keys(rec).length === 0) return '';
+  }
+  try {
+    return truncateSummary(JSON.stringify(input));
+  } catch {
+    return '';
+  }
+}
+
+function parseTimestamp(v: unknown): number {
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  if (typeof v === 'string') {
+    const t = Date.parse(v);
+    if (Number.isFinite(t)) return t;
+  }
+  return 0;
+}
+
+function pushRecent(map: Record<string, RecentRecord[]>, name: string, rec: RecentRecord): void {
+  const list = map[name];
+  if (!list) {
+    map[name] = [rec];
+  } else {
+    list.push(rec);
+    if (list.length > RECENT_PER_FILE) list.shift();
+  }
+}
+
+function cloneRecentMap(m: Record<string, RecentRecord[]> | undefined): Record<string, RecentRecord[]> {
+  const out: Record<string, RecentRecord[]> = {};
+  if (!m) return out;
+  for (const [k, v] of Object.entries(m)) out[k] = v.slice();
+  return out;
+}
+
+function parseFileMeta(root: string, file: string): { project: string; sessionId: string; subagent: boolean } {
+  const rel = path.relative(root, file);
+  const parts = rel.split(path.sep);
+  const project = parts[0] ?? '';
+  if (parts.length >= 4 && parts[2] === 'subagents') {
+    return { project, sessionId: parts[1] ?? '', subagent: true };
+  }
+  const base = parts[parts.length - 1] ?? '';
+  return { project, sessionId: base.replace(/\.jsonl$/, ''), subagent: false };
+}
 
 /** user 行的文字（字符串或 text 块拼接） */
 function userText(content: unknown): string {
@@ -39,25 +128,34 @@ function userText(content: unknown): string {
 /**
  * 统计一段完整行里的工具调用，累加到 counts；seen 用来去掉同一文件里重复的 tool_use id。
  * 传了 skills 时顺带按 skill 名计数（Skill 工具的 input.skill；用户输入的 /名字）。
+ * 传了 recent 时顺带为每个工具 / skill 保留最近 RECENT_PER_FILE 条调用记录。
  */
 export function countToolUses(
   lines: Iterable<string>,
   counts: Record<string, number>,
   seen?: Set<string>,
   skills?: Record<string, number>,
+  recent?: FileRecent,
 ): void {
-  const addSkill = (name: unknown): void => {
+  const addSkill = (name: unknown, at: number, summary: string): void => {
     if (!skills || typeof name !== 'string') return;
     const n = name.trim().replace(/^\//, '');
-    if (n) skills[n] = (skills[n] ?? 0) + 1;
+    if (!n) return;
+    skills[n] = (skills[n] ?? 0) + 1;
+    if (recent) pushRecent(recent.skills, n, { at, summary });
   };
   for (const line of lines) {
     // 用户输入 /名字：只看真实的 user 行（isMeta 是注入的正文，不算）
     if (skills && line.includes('<command-name>') && line.includes('"user"')) {
       const e = parseLine(line);
       if (e?.type === 'user' && !e.isMeta) {
-        const m = CMD_NAME_RE.exec(userText(e.message?.content));
-        if (m) addSkill(m[1]);
+        const text = userText(e.message?.content);
+        const m = CMD_NAME_RE.exec(text);
+        if (m) {
+          const argsMatch = CMD_ARGS_RE.exec(text);
+          const summary = argsMatch ? truncateSummary(argsMatch[1]) : '';
+          addSkill(m[1], parseTimestamp(e.timestamp), summary);
+        }
       }
       continue;
     }
@@ -65,6 +163,7 @@ export function countToolUses(
     if (!line.includes('"tool_use"') || !line.includes('"assistant"')) continue;
     const e = parseLine(line);
     if (e?.type !== 'assistant' || !Array.isArray(e.message?.content)) continue;
+    const at = parseTimestamp(e.timestamp);
     for (const b of e.message.content) {
       if (b?.type !== 'tool_use' || typeof b.name !== 'string' || !b.name) continue;
       if (seen && typeof b.id === 'string') {
@@ -72,7 +171,15 @@ export function countToolUses(
         seen.add(b.id);
       }
       counts[b.name] = (counts[b.name] ?? 0) + 1;
-      if (b.name === 'Skill') addSkill(b.input?.skill);
+      const summary = recent ? summarizeInput(b.input) : '';
+      if (recent) pushRecent(recent.tools, b.name, { at, summary });
+      if (b.name === 'Skill') {
+        const skillSummary =
+          recent && typeof b.input?.args === 'string' && b.input.args.trim()
+            ? truncateSummary(b.input.args)
+            : summary;
+        addSkill(b.input?.skill, at, skillSummary);
+      }
     }
   }
 }
@@ -84,6 +191,7 @@ async function scanFrom(
   size: number,
   counts: Record<string, number>,
   skills: Record<string, number>,
+  recent: FileRecent,
 ): Promise<number> {
   const fh = await fs.promises.open(file, 'r');
   const seen = new Set<string>();
@@ -101,7 +209,7 @@ async function scanFrom(
         carry = Buffer.from(data);
         continue;
       }
-      countToolUses(data.subarray(0, end).toString('utf8').split('\n'), counts, seen, skills);
+      countToolUses(data.subarray(0, end).toString('utf8').split('\n'), counts, seen, skills, recent);
       carry = Buffer.from(data.subarray(end + 1));
       offset = pos - carry.length;
     }
@@ -151,15 +259,44 @@ export class ToolStatsStore {
     return this.running;
   }
 
+  /** 跨会话查询单个工具或 skill 的近期调用记录（复用 get() 的增量扫描与并发去重） */
+  async recent(kind: 'tool' | 'skill', name: string, limit = 10): Promise<RecentCalls> {
+    const stats = await this.get();
+    const cache = this.cache;
+    const total = kind === 'tool' ? (stats.counts[name] ?? 0) : (stats.skills?.[name] ?? 0);
+    const items: RecentCall[] = [];
+    if (cache) {
+      const root = this.root();
+      for (const [file, ent] of Object.entries(cache.files)) {
+        const bucket = kind === 'tool' ? ent.recent?.tools : ent.recent?.skills;
+        const list = bucket?.[name];
+        if (!list?.length) continue;
+        const meta = parseFileMeta(root, file);
+        for (const r of list) {
+          items.push({
+            at: r.at,
+            summary: r.summary,
+            sessionId: meta.sessionId,
+            project: meta.project,
+            ...(meta.subagent ? { subagent: true } : {}),
+          });
+        }
+      }
+    }
+    items.sort((a, b) => b.at - a.at);
+    const capped = Math.max(0, Math.floor(limit));
+    return { name, kind, total, items: items.slice(0, capped) };
+  }
+
   private async load(): Promise<CacheFile> {
     if (this.cache) return this.cache;
     try {
       const j = JSON.parse(await fs.promises.readFile(this.cacheFile, 'utf8'));
-      if (j?.v === 2 && j.files && typeof j.files === 'object') return (this.cache = j as CacheFile);
+      if (j?.v === 3 && j.files && typeof j.files === 'object') return (this.cache = j as CacheFile);
     } catch {
       // 没有缓存或已损坏：从头扫
     }
-    return (this.cache = { v: 2, files: {} });
+    return (this.cache = { v: 3, files: {} });
   }
 
   private async scan(): Promise<ToolStats> {
@@ -171,14 +308,20 @@ export class ToolStatsStore {
       const st = await fs.promises.stat(f).catch(() => null);
       if (!st) continue;
       let ent = cache.files[f];
-      if (!ent || st.size < ent.offset) ent = { offset: 0, counts: {}, skills: {} };
+      if (!ent || st.size < ent.offset) {
+        ent = { offset: 0, counts: {}, skills: {}, recent: { tools: {}, skills: {} } };
+      }
       if (st.size > ent.offset) {
         const counts = { ...ent.counts };
         const skills = { ...ent.skills };
+        const recent: FileRecent = {
+          tools: cloneRecentMap(ent.recent?.tools),
+          skills: cloneRecentMap(ent.recent?.skills),
+        };
         try {
-          const offset = await scanFrom(f, ent.offset, st.size, counts, skills);
+          const offset = await scanFrom(f, ent.offset, st.size, counts, skills, recent);
           if (offset !== ent.offset) {
-            ent = { offset, counts, skills };
+            ent = { offset, counts, skills, recent };
             changed = true;
           }
         } catch {

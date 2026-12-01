@@ -48,7 +48,9 @@ export type IconName =
   // 2FA 添加方式：扫码、链接
   | 'qr' | 'link'
   // 订阅用量统计：趋势柱状图、警告
-  | 'chart' | 'alert';
+  | 'chart' | 'alert'
+  // Markdown 编辑器：左右互换、分栏、预览
+  | 'swap-h' | 'md-split' | 'md-preview';
 
 export interface IconProps {
   name: IconName;
@@ -425,6 +427,27 @@ const SIMPLE: Record<string, JSX.Element> = {
     <>
       <path d="M8 2.6L13.8 13H2.2z" />
       <path d="M8 6.4v3.2M8 11.4v.01" />
+    </>
+  ),
+  // 左右互换：上下两支反向水平箭头（分开命名，悬停时可各自做轻微方向位移）
+  'swap-h': (
+    <>
+      <path className="icon-part-a" d="M3 5.5h10M10.4 3L13 5.5 10.4 8" />
+      <path className="icon-part-b" d="M13 10.5H3M5.6 8L3 10.5 5.6 13" />
+    </>
+  ),
+  // 分栏：圆角画框 + 中间竖线
+  'md-split': (
+    <>
+      <rect x="2" y="2.5" width="12" height="11" rx="2.2" />
+      <path d="M8 2.5v11" />
+    </>
+  ),
+  // 预览：眼睛轮廓 + 瞳孔
+  'md-preview': (
+    <>
+      <path d="M1.8 8c1.5-2.9 3.7-4.3 6.2-4.3s4.7 1.4 6.2 4.3c-1.5 2.9-3.7 4.3-6.2 4.3S3.3 10.9 1.8 8z" />
+      <circle cx="8" cy="8" r="2" />
     </>
   ),
 };

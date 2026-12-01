@@ -25,7 +25,7 @@ import {
   isCosyeeSkill,
   planHandoffMessage,
 } from '@cosyee/shared';
-import type { AppliedSettings, ClientMsg, ContextUsage, CosyeeUserEvent, LedgerAccountKind, LedgerBackend, QueueItem, QueueMode, ReplySource, ServerMsg, SessionConfig, SkillMode, StopInfo, StopKind, VideoJobView } from '@cosyee/shared';
+import type { AppliedSettings, ClientMsg, ContextUsage, CosyeeUserEvent, LedgerAccountKind, LedgerBackend, QueueItem, QueueMode, ReplySource, ServerMsg, SessionConfig, SkillDetail, SkillMode, SkillSaveResult, StopInfo, StopKind, VideoJobView } from '@cosyee/shared';
 import { readApiConfig } from '../accounts/api-config.js';
 import { DEFAULT_ID } from '../accounts/index.js';
 import { ClaudeSessionCollector } from '../ledger/collect/claudeSession.js';
@@ -43,6 +43,7 @@ import type { Pins } from '../pins.js';
 import { sanitizeReplySources } from '../replies.js';
 import type { Sessions } from '../sessions.js';
 import { type DiskSkill, listDiskAgentDescriptions, listDiskSkills, listSyncedSkills, readSkillContent, removeDiskSkill, skillDescription } from '../skillsDisk.js';
+import { readSkillDetail as readSkillDetailFromDisk, saveSkillDetail, type ReadSkillDetailOptions } from '../skillDetail.js';
 import { type MentionedSkill, appendSkills } from '../skillMention.js';
 import { parsePackSkill, readPackSkill } from '../pack/subSkill.js';
 import { stripAdded } from '../transcript.js';
@@ -2208,6 +2209,66 @@ export class Manager {
   skillDir(sessionId: string | null, name: string, cwd: string | null): string | null {
     const dir = sessionId ? this.accounts?.resolve(sessionId)?.dir ?? null : null;
     return listDiskSkills(dir ?? baseClaudeHome(), cwd).find((s) => s.name === name)?.dir ?? this.scanSyncedSkills(sessionId).get(name) ?? null;
+  }
+
+  private skillDetailOptions(sessionId: string | null, name: string, cwd: string | null): ReadSkillDetailOptions {
+    const sid = sessionId ?? '';
+    const effectiveCwd = cwd ?? (sessionId ? this.runners.get(sessionId)?.cwd ?? null : null);
+    const accDir = sessionId ? this.accounts?.resolve(sessionId)?.dir ?? null : null;
+    const configDir = accDir ?? baseClaudeHome();
+    const disk = this.scanDiskSkills(sid, effectiveCwd) ?? [];
+    const synced = this.scanSyncedSkills(sessionId);
+    const modes = this.skillModes(sid, effectiveCwd);
+    const ctx = sessionId ? this.contextCache.get(sessionId) ?? null : null;
+    const contextSkill = ctx?.skills.find((s) => s.name === name) ?? null;
+    const initSkills =
+      (sessionId ? this.initSkills.get(sessionId) : null) ??
+      (effectiveCwd ? this.initSkillsByCwd.get(effectiveCwd) : null) ??
+      null;
+    const hiddenReason = this.managedHiddenReason(name, sessionId, effectiveCwd);
+    return {
+      name,
+      configDir,
+      cwd: effectiveCwd,
+      claudeJsonFile: claudeJsonPath(accDir),
+      pluginDir: this.pluginDir?.() ?? null,
+      diskSkills: disk,
+      syncedSkills: synced,
+      modes,
+      contextSkill,
+      initSkills,
+      hiddenReason,
+    };
+  }
+
+  /** 读取 skill 的 SKILL.md 全文与元信息；不存在时抛 404 */
+  async readSkillDetail(sessionId: string | null, name: string, cwd: string | null): Promise<SkillDetail> {
+    const detail = readSkillDetailFromDisk(this.skillDetailOptions(sessionId, name, cwd));
+    if (!detail) throw new HttpError(404, '找不到这个 skill');
+    return detail;
+  }
+
+  /** 保存或恢复默认 skill 的 SKILL.md；成功后触发活跃会话重新采集上下文 */
+  async saveSkill(
+    sessionId: string | null,
+    name: string,
+    cwd: string | null,
+    raw: string,
+    baseHash: string,
+    opts?: { reset?: boolean },
+  ): Promise<SkillSaveResult> {
+    const result = saveSkillDetail({
+      ...this.skillDetailOptions(sessionId, name, cwd),
+      raw,
+      baseHash,
+      reset: opts?.reset === true,
+    });
+    for (const r of this.runners.values()) {
+      if (r.alive && (r.sessionId === sessionId || this.hasSubscribers(r.sessionId))) {
+        void this.fetchContext(r).catch(() => {});
+      }
+    }
+    return result;
   }
 
   /**

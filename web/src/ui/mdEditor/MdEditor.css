@@ -1,0 +1,359 @@
+/* 通用 Markdown 编辑器（MdEditor）。前缀 cz-mde；颜色与间距全部读 tokens.css 变量。 */
+
+.cz-mde {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  overflow: hidden;
+}
+
+/* 拖动分隔条期间禁用过渡，避免跟手延迟 */
+.cz-mde.is-dragging,
+.cz-mde.is-dragging * {
+  transition: none !important;
+}
+
+body.cz-mde-resizing {
+  cursor: col-resize !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+
+/* ───── 顶栏 ───── */
+.cz-mde__bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  min-height: 40px;
+  padding: var(--sp-1) var(--sp-3);
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elev);
+}
+
+.cz-mde__bar-left,
+.cz-mde__bar-right {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+/* 分段控件（编辑 / 分栏 / 预览），参照 Sidebar.css 的 .cz-sidebar__seg + GooeyIndicator */
+.cz-mde__seg {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+  border: 1px solid var(--border);
+  --goo-radius: 7px;
+}
+
+.cz-mde__seg-btn {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  line-height: 1.35;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  transition: color var(--dur-fast) var(--ease);
+}
+
+.cz-mde__seg-btn:hover:not(.is-on) {
+  color: var(--text);
+}
+
+.cz-mde__seg-btn.is-on {
+  background: var(--goo-fill, var(--bg-hover));
+  color: var(--text);
+  font-weight: 500;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
+  cursor: default;
+}
+
+/* 有液态指示器时选中底色由 GooeyIndicator 来画，按钮本身透明 */
+.cz-mde__seg.has-goo .cz-mde__seg-btn.is-on {
+  background: transparent;
+  box-shadow: none;
+}
+
+.cz-mde__seg-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* 工具栏图标按钮（如左右互换） */
+.cz-mde__icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+  user-select: none;
+  transition: color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+}
+
+.cz-mde__icon-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+  border-color: var(--border);
+}
+
+.cz-mde__icon-btn:active {
+  transform: scale(0.96);
+}
+
+.cz-mde__icon-btn[aria-pressed="true"] {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 28%, transparent);
+}
+
+.cz-mde__icon-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* 未保存小点 */
+.cz-mde__dirty {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+  user-select: none;
+}
+
+.cz-mde__dirty-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--warn);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--warn) 22%, transparent);
+}
+
+/* ───── 主内容区（编辑 / 分栏 / 预览）───── */
+.cz-mde__stage {
+  flex: 1 1 0;
+  display: flex;
+  min-height: 0;
+  min-width: 0;
+  position: relative;
+  overflow: hidden;
+  background: var(--bg);
+}
+
+.cz-mde__pane {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  animation: cz-mde-pane-in 200ms var(--ease-out, cubic-bezier(.16, 1, .3, 1)) both;
+}
+
+.cz-mde__pane--full {
+  flex: 1 1 100%;
+}
+
+.cz-mde__pane--first {
+  flex: 0 0 calc(var(--mde-ratio, 50%) - 4px);
+}
+
+.cz-mde__pane--second {
+  flex: 1 1 0;
+}
+
+@keyframes cz-mde-pane-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* CodeMirror 宿主 */
+.cz-mde__cm {
+  flex: 1 1 0;
+  min-height: 0;
+  min-width: 0;
+  height: 100%;
+}
+
+.cz-mde__loading {
+  flex: 1 1 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+}
+
+/* ───── 分栏分隔条 ───── */
+.cz-mde__sep {
+  flex: none;
+  position: relative;
+  width: 8px;
+  cursor: col-resize;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  outline: none;
+  user-select: none;
+  touch-action: none;
+  z-index: 2;
+}
+
+/* 中间 1px 发丝线 */
+.cz-mde__sep::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 1px;
+  transform: translateX(-50%);
+  background: var(--border);
+  transition: background-color var(--dur-fast) var(--ease), width var(--dur-fast) var(--ease);
+}
+
+/* 中央握把微胶囊 */
+.cz-mde__sep::after {
+  content: '';
+  width: 3px;
+  height: 28px;
+  border-radius: 999px;
+  background: var(--border-strong);
+  opacity: 0.45;
+  transition: opacity var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease), background-color var(--dur-fast) var(--ease);
+}
+
+.cz-mde__sep:hover::before,
+.cz-mde__sep:focus-visible::before,
+.cz-mde__sep.is-dragging::before {
+  width: 2px;
+  background: var(--accent);
+}
+
+.cz-mde__sep:hover::after,
+.cz-mde__sep:focus-visible::after,
+.cz-mde__sep.is-dragging::after {
+  opacity: 1;
+  background: var(--accent);
+  transform: scaleY(1.18);
+}
+
+/* ───── 预览区 ───── */
+.cz-mde__preview-scroll {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: var(--sp-5) var(--sp-5) var(--sp-6);
+}
+
+.cz-mde__preview-inner {
+  max-width: var(--content-max);
+  margin: 0 auto;
+  min-width: 0;
+}
+
+.cz-mde__empty {
+  padding: var(--sp-5) 0;
+  text-align: center;
+  color: var(--text-3);
+  font-size: var(--fs-sm);
+}
+
+/* ───── Frontmatter 顶部键值小卡 ───── */
+.cz-mde__fm {
+  margin: 0 0 var(--sp-4);
+  padding: var(--sp-3) var(--sp-4);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--bg-elev);
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: var(--sp-4);
+  row-gap: 6px;
+  align-items: baseline;
+  font-size: var(--fs-xs);
+}
+
+.cz-mde__fm-key {
+  margin: 0;
+  color: var(--text-3);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.cz-mde__fm-val {
+  margin: 0;
+  color: var(--text);
+  min-width: 0;
+  word-break: break-word;
+  white-space: pre-wrap;
+  line-height: 1.5;
+}
+
+.cz-mde__fm-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.cz-mde__fm-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 26%, transparent);
+  color: var(--text);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+/* ───── 减少动效：只认应用显式 data-motion="reduce" ───── */
+:root[data-motion="reduce"] .cz-mde,
+:root[data-motion="reduce"] .cz-mde *,
+:root[data-motion="reduce"] .cz-mde *::before,
+:root[data-motion="reduce"] .cz-mde *::after {
+  animation-duration: 0.01ms !important;
+  transition-duration: 0.01ms !important;
+}
