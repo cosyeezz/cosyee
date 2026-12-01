@@ -1,9 +1,9 @@
-// 会话流中被回复原文的高亮（CSS Custom Highlight API）与右侧页边回复图标。
-// - 已发出的 replies 与当前草稿 quotes 里带 source 的段分别用 cz-reply-sent / cz-reply-draft 高亮；
-// - 图标 hover / 键盘 focus 时通过 cz-reply-hover 临时加深对应原文（约 160ms 淡入淡出），不影响其它图标；
-// - 图标对齐 Range 首行、放在回答右侧页边，纵向重叠时自动下移错开；
+// 会话流中被回复原文的下划线标记（CSS Custom Highlight API）与句尾上标批注气泡。
+// - 草稿态用虚线下划线（cz-reply-draft）+ 描边气泡，已发出用实线下划线（cz-reply-sent）+ 实心气泡；
+// - 图标悬停 / 键盘聚焦时通过 cz-reply-hover 把对应原文下划线加深到 100% 并叠极淡底色（约 160ms 淡入淡出）；
+// - 气泡定在 Range 最后一个 client rect 的右上角（上标位置，不压下一行），同位置多条横向错开 14px；
 // - 监听 DOM 变更（MutationObserver）与尺寸变化（ResizeObserver），rAF 合并重算；
-// - 通过 imperative handle 提供 jumpAndFlash(source) 供用户气泡引用块反向跳转（cz-reply-flash 约 1.2s）。
+// - 通过 imperative handle 提供 jumpAndFlash(source) 供用户气泡引用块反向跳转（cz-reply-flash 底色闪烁约 1.2s）。
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState, type RefObject } from 'react';
 import type { ReplyMap, ReplySource, Turn } from '@cosyee/shared';
 import type { QuoteReply } from '../../core/quote';
@@ -25,21 +25,27 @@ const HL_PRIORITY = {
   [HL_FLASH]: 3,
 } as const;
 
-/** 深浅主题各高亮层峰值不透明度（%），用于 rAF 驱动 ::highlight() 平滑淡入淡出 */
-const HL_PEAK = {
-  dark: { [HL_SENT]: 16, [HL_DRAFT]: 22, [HL_HOVER]: 42, [HL_FLASH]: 62 },
-  light: { [HL_SENT]: 13, [HL_DRAFT]: 19, [HL_HOVER]: 38, [HL_FLASH]: 55 },
-} as const;
-
 type HighlightName = keyof typeof HL_PRIORITY;
 
-const ICON_SIZE = 20;
-const ICON_GAP = 4;
-const ICON_STEP = ICON_SIZE + ICON_GAP;
+const ICON_SIZE = 16;
+const BADGE_SIZE = 11;
+/** 11px 视觉气泡居中放在 16px 热区内的单侧内边距 */
+const BADGE_INSET = (ICON_SIZE - BADGE_SIZE) / 2;
+const STAGGER_X = 14;
 const LEAVE_MS = 160;
 const FADE_IN_MS = 180;
 const HOVER_MS = 160;
 const FLASH_MS = 1200;
+
+/** 引文收尾标点（全角/半角）：中文标点字形在左下，右上为空，气泡可直接落入标点字框内 */
+const TRAILING_PUNCT = /[。，、；：！？.,;:!?）)\]」』”’〉》】〕〗〙〛｝}]/;
+
+function endsWithTrailingPunct(source: ReplySource, range: Range): boolean {
+  const exactTrim = source.exact.trimEnd();
+  const ch = exactTrim[exactTrim.length - 1];
+  if (!ch || !TRAILING_PUNCT.test(ch)) return false;
+  return range.toString().trimEnd().endsWith(ch);
+}
 
 interface HighlightInstance {
   priority?: number;
@@ -69,6 +75,28 @@ function isLightTheme(): boolean {
   return typeof document !== 'undefined' && document.documentElement.dataset.theme === 'light';
 }
 
+/** 生成动态 ::highlight() 规则体，使 rAF 每帧平滑驱动下划线与底色透明度 */
+function buildHighlightRule(name: HighlightName, alpha: number): string {
+  const a = Math.max(0, Math.min(1, alpha));
+  const light = isLightTheme();
+  if (name === HL_SENT) {
+    const linePct = (55 * a).toFixed(1);
+    return `::highlight(${name}){text-decoration:underline solid;text-decoration-color:color-mix(in srgb,var(--accent) ${linePct}%,transparent);text-decoration-thickness:1.5px;text-underline-offset:3px;}`;
+  }
+  if (name === HL_DRAFT) {
+    const linePct = (70 * a).toFixed(1);
+    return `::highlight(${name}){text-decoration:underline dashed;text-decoration-color:color-mix(in srgb,var(--accent) ${linePct}%,transparent);text-decoration-thickness:1.5px;text-underline-offset:3px;}`;
+  }
+  if (name === HL_HOVER) {
+    const linePct = (100 * a).toFixed(1);
+    const bgPct = (10 * a).toFixed(1);
+    return `::highlight(${name}){text-decoration:underline solid;text-decoration-color:color-mix(in srgb,var(--accent) ${linePct}%,transparent);text-decoration-thickness:1.5px;text-underline-offset:3px;background-color:color-mix(in srgb,var(--accent) ${bgPct}%,transparent);}`;
+  }
+  const flashPeak = light ? 50 : 58;
+  const bgPct = (flashPeak * a).toFixed(1);
+  return `:root ::highlight(${name}){text-decoration:underline solid;text-decoration-color:var(--accent);text-decoration-thickness:1.5px;text-underline-offset:3px;background-color:color-mix(in srgb,var(--accent) ${bgPct}%,transparent);}`;
+}
+
 export interface ReplyMarksHandle {
   /** 滚到被回复原文所在位置并让该段高亮短暂闪烁 */
   jumpAndFlash: (source: ReplySource) => void;
@@ -89,6 +117,8 @@ export interface ReplyMarksProps {
 interface MarkItem {
   key: string;
   kind: 'draft' | 'sent';
+  /** 是否收尾标点结尾（气泡放进标点右上留白区，无外环） */
+  punct: boolean;
   top: number;
   left: number;
   /** 草稿态对应 draftQuotes 下标 */
@@ -115,13 +145,13 @@ export const ReplyMarks = forwardRef<ReplyMarksHandle, ReplyMarksProps>(function
   const fadeRafs = useRef<{ sent?: number; draft?: number; hover?: number; flash?: number }>({});
   const flashTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // 动态 ::highlight() 规则容器：直接写纯百分比 color-mix，确保 Chromium 每帧立即重绘高亮透明度
+  // 动态 ::highlight() 规则容器：确保 Chromium 每帧立即重绘下划线 / 底色透明度
   const animStyleRef = useRef<HTMLStyleElement | null>(null);
   const animRulesRef = useRef<Partial<Record<HighlightName, string>>>({});
 
   const flushAnimStyle = useCallback(() => {
-    const entries = Object.entries(animRulesRef.current);
-    if (entries.length === 0) {
+    const rules = Object.values(animRulesRef.current);
+    if (rules.length === 0) {
       if (animStyleRef.current) animStyleRef.current.textContent = '';
       return;
     }
@@ -132,9 +162,7 @@ export const ReplyMarks = forwardRef<ReplyMarksHandle, ReplyMarksProps>(function
       animStyleRef.current = st;
     }
     if (animStyleRef.current) {
-      animStyleRef.current.textContent = entries
-        .map(([name, pct]) => `::highlight(${name}){background-color:color-mix(in srgb,var(--accent) ${pct}%,transparent);}`)
-        .join('');
+      animStyleRef.current.textContent = rules.join('');
     }
   }, []);
 
@@ -142,8 +170,7 @@ export const ReplyMarks = forwardRef<ReplyMarksHandle, ReplyMarksProps>(function
     if (alpha === null) {
       delete animRulesRef.current[name];
     } else {
-      const peak = (isLightTheme() ? HL_PEAK.light : HL_PEAK.dark)[name];
-      animRulesRef.current[name] = (peak * Math.max(0, Math.min(1, alpha))).toFixed(1);
+      animRulesRef.current[name] = buildHighlightRule(name, alpha);
     }
     flushAnimStyle();
   }, [flushAnimStyle]);
@@ -175,7 +202,7 @@ export const ReplyMarks = forwardRef<ReplyMarksHandle, ReplyMarksProps>(function
     fadeRafs.current[kind] = requestAnimationFrame(step);
   }, [setHighlightAlpha]);
 
-  /** 同步图标 hover / focus 对应的 cz-reply-hover 高亮（约 160ms 淡入淡出） */
+  /** 同步图标 hover / focus 对应的 cz-reply-hover（100% 实线下划线 + 极淡底色，约 160ms 淡入淡出） */
   const syncHoverHighlight = useCallback(() => {
     const hl = getHighlightApi();
     if (!hl) return;
@@ -221,7 +248,6 @@ export const ReplyMarks = forwardRef<ReplyMarksHandle, ReplyMarksProps>(function
       return;
     }
 
-    // 离开：淡出后移除 cz-reply-hover
     if (!hl.reg.has(HL_HOVER)) {
       hoverAlphaRef.current = 0;
       setHighlightAlpha(HL_HOVER, null);
@@ -253,7 +279,7 @@ export const ReplyMarks = forwardRef<ReplyMarksHandle, ReplyMarksProps>(function
     fadeRafs.current.hover = requestAnimationFrame(step);
   }, [setHighlightAlpha]);
 
-  /** 临时闪烁指定 Range 约 1.2s（明显加深 → 峰值停留 → 平滑回落） */
+  /** 临时闪烁指定 Range 约 1.2s（底色加深 → 峰值停留 → 平滑回落） */
   const flashRange = useCallback((range: Range) => {
     const hl = getHighlightApi();
     if (!hl) return;
@@ -323,7 +349,7 @@ export const ReplyMarks = forwardRef<ReplyMarksHandle, ReplyMarksProps>(function
     },
   }), [contentRef, flashRange]);
 
-  /** 重新定位所有高亮 Range 与右侧页边图标 */
+  /** 重新定位所有高亮 Range 与句尾上标批注气泡 */
   const recompute = useCallback(() => {
     const col = contentRef.current;
     const scroller = scrollRef.current;
@@ -348,22 +374,25 @@ export const ReplyMarks = forwardRef<ReplyMarksHandle, ReplyMarksProps>(function
 
     const placeMark = (
       range: Range,
-      answer: HTMLElement,
-      meta: Omit<MarkItem, 'top' | 'left'>,
+      source: ReplySource,
+      meta: Omit<MarkItem, 'top' | 'left' | 'punct'>,
     ) => {
       nextRanges.set(meta.key, range);
       const rects = Array.from(range.getClientRects()).filter((r) => r.width > 0 || r.height > 0);
-      const first = rects[0] ?? range.getBoundingClientRect();
-      const ansRect = answer.getBoundingClientRect();
-      const top = Math.round(first.top - colRect.top + (first.height - ICON_SIZE) / 2);
-      // 优先放在回答右侧页边外 6px；窄屏右侧空间不够时贴近列右缘，不裁出视口
-      const outside = scrollRect.right - ansRect.right >= ICON_SIZE + 8;
-      const left = Math.round(
-        outside
-          ? ansRect.right - colRect.left + 6
-          : Math.max(0, colRect.width - ICON_SIZE - 4),
-      );
-      nextRaw.push({ ...meta, top, left });
+      const last = rects[rects.length - 1] ?? range.getBoundingClientRect();
+      const punct = endsWithTrailingPunct(source, range);
+      let top: number;
+      let left: number;
+      if (punct) {
+        // 标点结尾：视觉气泡落进标点字框右上留白区，右边缘对齐 last.right - 0.5px，顶部对齐行盒文字顶部
+        top = Math.round(last.top - colRect.top - BADGE_INSET);
+        left = Math.floor(last.right - colRect.left - BADGE_INSET - BADGE_SIZE - 0.5);
+      } else {
+        // 非标点结尾：视觉气泡左缘在 last.right + 2px，下沿不超过文字顶部 + 3px
+        top = Math.floor(last.top - colRect.top + 3 - BADGE_INSET - BADGE_SIZE);
+        left = Math.round(last.right - colRect.left + 2 - BADGE_INSET);
+      }
+      nextRaw.push({ ...meta, punct, top, left });
     };
 
     // 1. 已发出的回复
@@ -376,7 +405,7 @@ export const ReplyMarks = forwardRef<ReplyMarksHandle, ReplyMarksProps>(function
           const range = locateReplyRange(answer, src);
           if (!range) return;
           sentRanges.push(range);
-          placeMark(range, answer, {
+          placeMark(range, src, {
             key: `sent:${replyMsgId}:${i}:${src.msgId}:${src.exact}`,
             kind: 'sent',
             replyMsgId,
@@ -394,7 +423,7 @@ export const ReplyMarks = forwardRef<ReplyMarksHandle, ReplyMarksProps>(function
         const range = locateReplyRange(answer, q.source);
         if (!range) return;
         draftRanges.push(range);
-        placeMark(range, answer, {
+        placeMark(range, q.source, {
           key: `draft:${idx}:${q.source.msgId}:${q.source.exact}`,
           kind: 'draft',
           quoteIndex: idx,
@@ -419,7 +448,6 @@ export const ReplyMarks = forwardRef<ReplyMarksHandle, ReplyMarksProps>(function
       } else {
         hl.reg.delete(HL_DRAFT);
       }
-      // 若当前正悬停 / 聚焦某个图标，用新 Range 同步 cz-reply-hover
       const activeKey = hoverKeyRef.current ?? focusKeyRef.current;
       if (activeKey) {
         const r = nextRanges.get(activeKey);
@@ -433,12 +461,39 @@ export const ReplyMarks = forwardRef<ReplyMarksHandle, ReplyMarksProps>(function
     }
     prevCounts.current = { sent: sentRanges.length, draft: draftRanges.length };
 
-    // 4. 纵向重叠时按 top 排序下移错开
-    nextRaw.sort((a, b) => a.top - b.top);
-    let prevTop = -Infinity;
+    // 4. 同一位置（结尾重合或相距 < 14px）向左依次错开 14px（往引文里面走，不压后面的字）；右边界内防裁切
+    nextRaw.sort((a, b) => (Math.abs(a.top - b.top) < 8 ? b.left - a.left : a.top - b.top));
+    const hasScrollWidth = scrollRect.width > 0;
+    const maxLeft = hasScrollWidth ? Math.max(0, Math.round(scrollRect.right - colRect.left - ICON_SIZE - 2)) : Infinity;
+    const placed: MarkItem[] = [];
     for (const m of nextRaw) {
-      if (m.top < prevTop + ICON_STEP) m.top = prevTop + ICON_STEP;
-      prevTop = m.top;
+      let left = Math.min(m.left, maxLeft);
+      let shifted = true;
+      while (shifted) {
+        shifted = false;
+        for (const p of placed) {
+          if (Math.abs(p.top - m.top) < ICON_SIZE && Math.abs(p.left - left) < STAGGER_X) {
+            left = p.left - STAGGER_X;
+            shifted = true;
+          }
+        }
+      }
+      // 仅在左移触及左边界（< 0）时兜底向右找空位
+      if (left < 0) {
+        left = 0;
+        let fwd = true;
+        while (fwd) {
+          fwd = false;
+          for (const p of placed) {
+            if (Math.abs(p.top - m.top) < ICON_SIZE && Math.abs(p.left - left) < STAGGER_X) {
+              left = Math.min(maxLeft, p.left + STAGGER_X);
+              fwd = true;
+            }
+          }
+        }
+      }
+      m.left = left;
+      placed.push(m);
     }
 
     // 5. 合并现存状态（支持退场延迟卸载）
@@ -447,7 +502,6 @@ export const ReplyMarks = forwardRef<ReplyMarksHandle, ReplyMarksProps>(function
       const out: MarkItem[] = [];
       let changed = false;
 
-      // 还在的项：取消可能存在的退场定时
       for (const m of nextRaw) {
         const timer = leaveTimers.current.get(m.key);
         if (timer) {
@@ -457,7 +511,6 @@ export const ReplyMarks = forwardRef<ReplyMarksHandle, ReplyMarksProps>(function
         out.push(m);
       }
 
-      // 消失的项：允许动效时先标 leaving，到点再移除
       const allowLeave = motionOK();
       for (const old of prev) {
         if (nextByKey.has(old.key)) continue;
@@ -488,6 +541,7 @@ export const ReplyMarks = forwardRef<ReplyMarksHandle, ReplyMarksProps>(function
             a.top !== b.top ||
             a.left !== b.left ||
             a.kind !== b.kind ||
+            a.punct !== b.punct ||
             a.leaving !== b.leaving ||
             a.quoteIndex !== b.quoteIndex ||
             a.replyMsgId !== b.replyMsgId
@@ -525,7 +579,6 @@ export const ReplyMarks = forwardRef<ReplyMarksHandle, ReplyMarksProps>(function
 
     const mo = typeof MutationObserver !== 'undefined'
       ? new MutationObserver((records) => {
-          // 忽略图标层自身的改动，避免循环触发
           for (const r of records) {
             const target = r.target as Element;
             if (target.nodeType === Node.ELEMENT_NODE && target.closest?.('.cz-reply-marks')) continue;
@@ -571,8 +624,13 @@ export const ReplyMarks = forwardRef<ReplyMarksHandle, ReplyMarksProps>(function
         hl.reg.delete(HL_HOVER);
         hl.reg.delete(HL_FLASH);
       }
+      animRulesRef.current = {};
       animStyleRef.current?.remove();
       animStyleRef.current = null;
+      prevCounts.current = { sent: 0, draft: 0 };
+      hoverAlphaRef.current = 0;
+      hoverKeyRef.current = null;
+      focusKeyRef.current = null;
       document.documentElement.style.removeProperty('--cz-reply-flash-a');
     };
   }, []);
@@ -588,7 +646,7 @@ export const ReplyMarks = forwardRef<ReplyMarksHandle, ReplyMarksProps>(function
           <button
             key={m.key}
             type="button"
-            className={`cz-reply-mark cz-reply-mark--${m.kind}${m.leaving ? ' is-leaving' : ''}`}
+            className={`cz-reply-mark cz-reply-mark--${m.kind} cz-reply-mark--${m.punct ? 'punct' : 'plain'}${m.leaving ? ' is-leaving' : ''}`}
             style={{ top: `${m.top}px`, left: `${m.left}px` }}
             title={label}
             aria-label={label}
@@ -620,7 +678,6 @@ export const ReplyMarks = forwardRef<ReplyMarksHandle, ReplyMarksProps>(function
               if (isDraft && m.quoteIndex !== undefined) {
                 latest.current.onFocusDraftQuote?.(m.quoteIndex);
               } else if (!isDraft && m.replyMsgId) {
-                // 优先走外部跳转回调；兜底在当前列内查找回复轮
                 if (latest.current.onJumpReply) {
                   latest.current.onJumpReply(m.replyMsgId);
                 } else {
@@ -641,7 +698,9 @@ export const ReplyMarks = forwardRef<ReplyMarksHandle, ReplyMarksProps>(function
               }
             }}
           >
-            <Icon name="reply" size={12} />
+            <span className="cz-reply-mark__badge">
+              <Icon name="comment" size={BADGE_SIZE} />
+            </span>
           </button>
         );
       })}

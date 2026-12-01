@@ -110,13 +110,19 @@ describe('ReplyMarks 高亮、页边图标与反向跳转', () => {
     const draftBtn = host.querySelector<HTMLButtonElement>('.cz-reply-mark--draft')!;
     expect(sentBtn).not.toBeNull();
     expect(draftBtn).not.toBeNull();
+    expect(sentBtn.querySelector('.icon-comment')).not.toBeNull();
+    expect(draftBtn.querySelector('.icon-comment')).not.toBeNull();
     expect(sentBtn.title).toBe('已回复，点击查看');
     expect(draftBtn.title).toBe('回复中（草稿）');
 
-    // 同一回答两个图标纵向重叠时应错开至少 24px
+    // 同位置两个气泡应向左错开 14px，不再纵向下移
     const top1 = parseInt(sentBtn.style.top, 10);
     const top2 = parseInt(draftBtn.style.top, 10);
-    expect(Math.abs(top2 - top1)).toBeGreaterThanOrEqual(24);
+    const left1 = parseInt(sentBtn.style.left, 10);
+    const left2 = parseInt(draftBtn.style.left, 10);
+    expect(top1).toBe(top2);
+    expect(Math.abs(left2 - left1)).toBeGreaterThanOrEqual(14);
+    expect(Math.min(left1, left2)).toBeLessThan(Math.max(left1, left2));
 
     act(() => sentBtn.click());
     expect(onJumpReply).toHaveBeenCalledWith('u2');
@@ -166,6 +172,29 @@ describe('ReplyMarks 高亮、页边图标与反向跳转', () => {
     expect(hl.map.has('cz-reply-hover')).toBe(false);
     expect(hl.map.has('cz-reply-flash')).toBe(false);
     hl.restore();
+  });
+
+  it('标点结尾走 punct 样式（贴入标点字框内），非标点结尾走 plain 样式', () => {
+    const turns: Turn[] = [
+      makeTurn('t1', 'u1', '问题', '标点结尾。非标点结尾后面还有字'),
+      makeTurn('t2', 'u2', '> 标点结尾。\n\n已发', '收到'),
+    ];
+    const replies: ReplyMap = { u2: [{ msgId: 'u1', exact: '标点结尾。' }] };
+    const draftQuotes: QuoteReply[] = [
+      { quote: '非标点结尾', reply: '草稿', source: { msgId: 'u1', exact: '非标点结尾' } },
+    ];
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+    act(() => {
+      root!.render(<ConversationView turns={turns} replies={replies} draftQuotes={draftQuotes} />);
+    });
+    const sent = host.querySelector<HTMLButtonElement>('.cz-reply-mark--sent')!;
+    const draft = host.querySelector<HTMLButtonElement>('.cz-reply-mark--draft')!;
+    expect(sent.classList.contains('cz-reply-mark--punct')).toBe(true);
+    expect(draft.classList.contains('cz-reply-mark--plain')).toBe(true);
+    // 标点结尾在 rect.right 左侧，非标点结尾在 rect.right 右侧
+    expect(parseInt(sent.style.left, 10)).toBeLessThan(parseInt(draft.style.left, 10));
   });
 
   it('浏览器不支持 CSS.highlights 时静默跳过高亮但图标照常显示', () => {

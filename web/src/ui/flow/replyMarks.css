@@ -1,33 +1,38 @@
-/* 被回复原文的高亮与右侧页边图标（ReplyMarks.tsx） */
+/* 被回复原文的下划线高亮与句尾上标批注气泡（ReplyMarks.tsx） */
 
-/* CSS Custom Highlight API：深浅主题均用强调色，层级 sent < draft < hover < flash */
+/* CSS Custom Highlight API：原文改用下划线，不铺底色；悬停叠极淡底色；跳转闪烁保留底色脉冲 */
 ::highlight(cz-reply-sent) {
-  background-color: color-mix(in srgb, var(--accent) 16%, transparent);
+  text-decoration: underline solid;
+  text-decoration-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 3px;
 }
 ::highlight(cz-reply-draft) {
-  background-color: color-mix(in srgb, var(--accent) 22%, transparent);
+  text-decoration: underline dashed;
+  text-decoration-color: color-mix(in srgb, var(--accent) 70%, transparent);
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 3px;
 }
 ::highlight(cz-reply-hover) {
-  background-color: color-mix(in srgb, var(--accent) 42%, transparent);
+  text-decoration: underline solid;
+  text-decoration-color: var(--accent);
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 3px;
+  background-color: color-mix(in srgb, var(--accent) 10%, transparent);
 }
 ::highlight(cz-reply-flash) {
-  background-color: color-mix(in srgb, var(--accent) 62%, transparent);
+  text-decoration: underline solid;
+  text-decoration-color: var(--accent);
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 3px;
+  background-color: color-mix(in srgb, var(--accent) 58%, transparent);
 }
 
-:root[data-theme="light"] ::highlight(cz-reply-sent) {
-  background-color: color-mix(in srgb, var(--accent) 13%, transparent);
-}
-:root[data-theme="light"] ::highlight(cz-reply-draft) {
-  background-color: color-mix(in srgb, var(--accent) 19%, transparent);
-}
-:root[data-theme="light"] ::highlight(cz-reply-hover) {
-  background-color: color-mix(in srgb, var(--accent) 38%, transparent);
-}
 :root[data-theme="light"] ::highlight(cz-reply-flash) {
-  background-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  background-color: color-mix(in srgb, var(--accent) 50%, transparent);
 }
 
-/* 图标浮层：覆盖在 .cz-flow__column 上，仅按钮自身可点 */
+/* 批注角标浮层：覆盖在 .cz-flow__column 上，仅按钮自身可点 */
 .cz-reply-marks {
   position: absolute;
   inset: 0;
@@ -35,17 +40,22 @@
   z-index: 2;
 }
 
+/* 16px 透明圆形热区；视觉气泡由内层 .cz-reply-mark__badge 呈现 */
 .cz-reply-mark {
   position: absolute;
-  width: 20px;
-  height: 20px;
+  width: 16px;
+  height: 16px;
   padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--accent);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border-radius: 999px;
   cursor: pointer;
   pointer-events: auto;
+  transform-origin: bottom left;
   opacity: 1;
   transform: scale(1);
   transition: opacity 180ms var(--ease-out), transform 180ms var(--ease-out);
@@ -53,38 +63,58 @@
 @starting-style {
   .cz-reply-mark {
     opacity: 0;
-    transform: scale(0.8);
+    transform: scale(0.6);
   }
 }
 .cz-reply-mark.is-leaving {
   opacity: 0;
-  transform: scale(0.85);
+  transform: scale(0.75);
   transition-duration: var(--dur-fast);
   pointer-events: none;
 }
 .cz-reply-mark:hover {
-  transform: scale(1.1);
+  transform: scale(1.14);
 }
 .cz-reply-mark:active {
-  transform: scale(0.95);
+  transform: scale(0.94);
 }
 .cz-reply-mark:focus-visible {
   outline: 2px solid var(--accent);
-  outline-offset: 2px;
+  outline-offset: 1px;
 }
 
-/* 草稿态：描边样式 */
-.cz-reply-mark--draft {
+/* 标点结尾：气泡落进标点右上留白区，不压任何字，不加底色外环 */
+.cz-reply-mark__badge {
+  width: 11px;
+  height: 11px;
+  border-radius: 3px;
+  background: transparent;
+  box-shadow: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* 非标点结尾：上标在文字右上方，仅加 1px 极细页面底色外环 */
+.cz-reply-mark--plain .cz-reply-mark__badge {
   background: var(--bg);
-  border: 1.5px solid var(--accent);
-  color: var(--accent);
+  box-shadow: 0 0 0 1px var(--bg);
 }
 
-/* 已发出：实心样式 */
-.cz-reply-mark--sent {
-  background: var(--accent);
-  border: 1px solid var(--accent);
-  color: var(--on-accent);
+/* 草稿态：描边气泡 */
+.cz-reply-mark--draft .icon-comment {
+  stroke-width: 1.7;
+}
+.cz-reply-mark--draft.cz-reply-mark--plain .icon-comment path {
+  fill: var(--bg);
+}
+
+/* 已发出态：实心强调色气泡 */
+.cz-reply-mark--sent .icon-comment {
+  stroke-width: 1.35;
+}
+.cz-reply-mark--sent .icon-comment path {
+  fill: currentColor;
 }
 
 /* 减少动效：只认 data-motion="reduce" */
