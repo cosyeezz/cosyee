@@ -557,6 +557,12 @@ describe('ContextPanel 上下文与缓存合并图', () => {
       />,
     );
     expect([...el.querySelectorAll('.cz-ctx__sub')].map((n) => n.textContent)).not.toContain('延迟加载（deferred）');
+    // 构成列表默认收起，点占比条展开
+    const toggle = el.querySelector<HTMLButtonElement>('.cz-ctx__bar-toggle')!;
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(el.querySelector('.cz-ctx__list--cats')).toBeNull();
+    act(() => toggle.click());
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
     const rows = [...el.querySelectorAll('.cz-ctx__list--cats > .cz-ctx__item')];
     const names = rows.map((r) => r.querySelector('.cz-ctx__item-name')!.textContent);
     expect(names.indexOf('System tools (deferred)')).toBe(names.indexOf('System tools') + 1);

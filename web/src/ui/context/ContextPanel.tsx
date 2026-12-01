@@ -684,15 +684,53 @@ function mergeDeferredCategories(
 }
 
 /** 分段条 + 分类明细（含延迟加载项）：指着某一类时，条上只亮这一段（反过来也一样） */
+const BREAKDOWN_KEY = 'cz-ctx-breakdown';
+
+/** 构成列表默认收起；展开状态记在本机 */
+function readBreakdownOpen(): boolean {
+  try {
+    return localStorage.getItem(BREAKDOWN_KEY) === 'open';
+  } catch {
+    return false;
+  }
+}
+
+function writeBreakdownOpen(open: boolean) {
+  try {
+    localStorage.setItem(BREAKDOWN_KEY, open ? 'open' : 'closed');
+  } catch {
+    // 存储不可用时只是不记住展开状态
+  }
+}
+
 function Breakdown({ usage, denom }: { usage: ContextUsage; denom: number }) {
   const [hot, setHot] = useState<string | null>(null);
   const items = useMemo(
     () => mergeDeferredCategories(usage.categories, usage.deferred),
     [usage.categories, usage.deferred],
   );
+  const [open, setOpen] = useState(readBreakdownOpen);
+  const listId = useId();
+  const toggle = () => {
+    setOpen((v) => {
+      writeBreakdownOpen(!v);
+      return !v;
+    });
+  };
   return (
     <>
-      <UsageBar usage={usage} denom={denom} hot={hot} onHot={setHot} />
+      <button
+        type="button"
+        className="cz-ctx__bar-toggle"
+        aria-expanded={open}
+        aria-controls={open ? listId : undefined}
+        aria-label={open ? '收起上下文构成' : '展开上下文构成'}
+        onClick={toggle}
+      >
+        <UsageBar usage={usage} denom={denom} hot={hot} onHot={setHot} />
+        <Chevron open={open} size={12} />
+      </button>
+      <Reveal open={open} id={listId}>
       <ul className="cz-ctx__list cz-ctx__list--cats">
         {items.map((it) =>
           it.kind === 'cat' ? (
@@ -702,6 +740,7 @@ function Breakdown({ usage, denom }: { usage: ContextUsage; denom: number }) {
           ),
         )}
       </ul>
+      </Reveal>
     </>
   );
 }

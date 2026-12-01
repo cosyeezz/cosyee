@@ -126,7 +126,25 @@
 .cz-ctx__overview-hit { white-space: nowrap; }
 .cz-ctx__overview-hit-val { color: var(--text-2); font-weight: 500; }
 .cz-ctx__overview-meta .cz-ctx__grow-top { margin-left: 0; margin-right: 0; padding: 1px 5px; }
-.cz-ctx__overview-sec > .cz-ctx__bar { margin-top: var(--sp-1); }
+.cz-ctx__overview-sec > .cz-ctx__bar-toggle { margin-top: var(--sp-1); }
+/* 占比条：点击展开 / 收起构成列表 */
+.cz-ctx__bar-toggle {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  width: 100%;
+  margin: 0;
+  padding: 4px 0;
+  border: 0;
+  background: none;
+  color: var(--text-3);
+  font: inherit;
+  cursor: pointer;
+  border-radius: 6px;
+}
+.cz-ctx__bar-toggle > .cz-ctx__bar { flex: 1 1 auto; min-width: 0; }
+.cz-ctx__bar-toggle:hover { color: var(--text); }
+.cz-ctx__bar-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .cz-ctx__overview-sec > .cz-ctx__cc { margin-top: var(--sp-1); }
 .cz-ctx__percent { font-size: 32px; font-weight: 600; line-height: 1.1; font-variant-numeric: tabular-nums; }
 .cz-ctx__used { color: var(--text-2); font-size: var(--fs-md); font-variant-numeric: tabular-nums; white-space: nowrap; }
@@ -1270,7 +1288,7 @@
   left: 4px;
   z-index: 1;
   display: flex;
-  flex-direction: column;
+  flex-direction: row;
   align-items: center;
   gap: 0;
   width: max-content;
@@ -1305,9 +1323,9 @@
 .cz-ctx__cc-sw.is-input { background: var(--cz-ctx-cc-input); }
 .cz-ctx__cc-leg-tip {
   position: absolute;
-  left: calc(100% + 6px);
-  top: 50%;
-  transform: translateY(-50%);
+  left: 0;
+  top: calc(100% + 6px);
+  transform: none;
   z-index: 3;
   padding: 2px 7px;
   border: 1px solid var(--border-strong);
@@ -1324,7 +1342,7 @@
   transition: opacity var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out);
 }
 @starting-style {
-  .cz-ctx__cc-leg-tip { opacity: 0; transform: translate(-4px, -50%); }
+  .cz-ctx__cc-leg-tip { opacity: 0; transform: translateY(-4px); }
 }
 :root[data-motion="reduce"] .cz-ctx__cc-leg-tip { transition: none; }
 .cz-ctx__cc-grid { stroke: color-mix(in srgb, var(--border-strong) 42%, transparent); stroke-width: 0.75; stroke-dasharray: 2 3; }
