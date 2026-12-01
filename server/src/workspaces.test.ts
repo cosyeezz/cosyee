@@ -114,4 +114,16 @@ describe('video 设置校验与持久化', () => {
     });
     expect(s2.state.disabledAgents).toEqual(['Plan']);
   });
+
+  it('evolveSkills 加载时忽略旧名 cosyee:skill-evolve 与 cosyee:evolve 本身', () => {
+    const file = path.join(tmp, 'state-evolve.json');
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        evolveSkills: ['cosyee:browser', 'cosyee:skill-evolve', 'cosyee:evolve', 'cosyee:video', 'other:foo'],
+      }),
+    );
+    const s = new StateStore(file);
+    expect(s.state.evolveSkills).toEqual(['cosyee:browser', 'cosyee:video']);
+  });
 });

@@ -1,6 +1,6 @@
 // get_context_usage 响应 -> 前端的 ContextUsage（换算规则见 shared/src/protocol.ts 与 spike/FINDINGS2.md B1 §4）。
 // skills / mcpServers 另外合并 system/init 的 skills、get_settings 的 effective.skillOverrides 与 mcp_status。
-import { DELEGATE_AUX_TOOL_NAMES, DELEGATE_TOOL_NAME, DELEGATE_TOOLS, MCP_SERVER, REQUEST_COMPACTION_TOOL } from './delegate/mcp.js';
+import { DELEGATE_AUX_TOOL_NAMES, DELEGATE_TOOL_NAME, DELEGATE_TOOLS, MCP_SERVER, REPORT_ISSUE_TOOL, REQUEST_COMPACTION_TOOL } from './delegate/mcp.js';
 import type { DiskSkill } from './skillsDisk.js';
 import { allocateLargestRemainder, classifyTools, STATIC_DEFERRED_TOOLS, type TranscriptToolState, weightOfTool } from './toolLoad.js';
 import { compareSkills, correctAgentTokens, isCosyeeSkill, skillBase, type ContextMcpServer, type ContextSkill, type ContextUsage, type SkillMode, type SubagentMode, type ToolLoadEntry, type ToolLoadSource, type ToolTokenEntry } from '@cosyee/shared';
@@ -195,7 +195,7 @@ function buildMcpServers(mcpTools: { name: string; server: string; tokens: numbe
 
 /** Cosyee 自带 MCP 工具的定义原文（描述 + 参数 schema）：就是注册给 CLI 的那份，mcp_status 不带描述时用它 */
 const COSYEE_DEFS = new Map(
-  [...DELEGATE_TOOLS, REQUEST_COMPACTION_TOOL].map((t) => [t.name, `${t.description}
+  [...DELEGATE_TOOLS, REQUEST_COMPACTION_TOOL, REPORT_ISSUE_TOOL].map((t) => [t.name, `${t.description}
 
 input_schema: ${JSON.stringify(t.inputSchema, null, 2)}`]),
 );

@@ -1,0 +1,536 @@
+// 优化改动的服务端校验、原子写入、变更历史记录、回退、出厂合并与源码回写。
+// 校验全部通过才落盘：白名单、before 一致性、字数/规则预算、tools.json Schema 覆盖、config.json 上下限、脚本语法检查。
+import { spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type {
+  EvolveApplyInput,
+  EvolveChange,
+  EvolveConfig,
+  EvolveFileInfo,
+  EvolveListResult,
+  EvolveTarget,
+} from '@cosyee/shared';
+import type { DelegateAgent } from '../delegate/agents.js';
+import {
+  AGENT_LIST_PLACEHOLDER,
+  DELEGATE_AGENTS_TOOL,
+  DELEGATE_RESULT_TOOL,
+  DELEGATE_SEND_TOOL,
+  DELEGATE_STOP_TOOL,
+  REQUEST_COMPACTION_TOOL,
+  delegateTool,
+} from '../delegate/mcp.js';
+import { applySchemaOverride, type ToolDef } from '../delegate/schemaOverride.js';
+import { CONFIG_BOUNDS, FACTORY_CONFIG } from '../delegate/texts.js';
+import { isSafeId } from '../paths.js';
+import { budgetLimits, checkBudget, countChars, countRules } from './budget.js';
+import type { IssueStore } from './issues.js';
+import {
+  OWN_TOOL_NAMES,
+  REPORT_ISSUE_TOOL,
+  isBuiltinTarget,
+  targetFiles,
+  targetOfFile,
+} from './targets.js';
+import {
+  ASSET_DIRS,
+  factoryText,
+  markMerged,
+  pendingUpstream,
+  promoteToFactory,
+  syncUserAssets,
+  userAssetsRoot,
+} from './userAssets.js';
+
+export class EvolveValidationError extends Error {
+  constructor(
+    message: string,
+    readonly details?: string[],
+  ) {
+    super(message);
+    this.name = 'EvolveValidationError';
+  }
+}
+
+export interface ApplyOptions {
+  /** <dataHome>/evolve/changes */
+  changesDir: string;
+  now?: () => number;
+}
+
+const OWN_TOOL_SET: ReadonlySet<string> = new Set(OWN_TOOL_NAMES);
+const JS_EXTS = new Set(['.js', '.mjs', '.cjs']);
+const SCRIPT_CHECK_TIMEOUT_MS = 10_000;
+const AGENT_LIST_SENTINEL = '__COSYEE_EVOLVE_AGENT_LIST_SENTINEL__';
+
+const normalizeLf = (text: string): string => text.replace(/\r\n/g, '\n');
+const isPlainObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+const modeOf = (file: string): number => {
+  const slash = file.indexOf('/');
+  const rel = slash >= 0 ? file.slice(slash + 1) : file;
+  return rel.startsWith('scripts/') ? 0o755 : 0o644;
+};
+
+function requireAssetsRoot(): string {
+  const root = userAssetsRoot();
+  if (!root) throw new EvolveValidationError('未设置用户资源目录');
+  return root;
+}
+
+function userFilePath(root: string, file: string): string {
+  return path.join(root, ...file.split('/'));
+}
+
+function dirOf(file: string): string {
+  const slash = file.indexOf('/');
+  return slash > 0 ? file.slice(0, slash) : '';
+}
+
+function readUserText(root: string, file: string): string | null {
+  try {
+    const buf = fs.readFileSync(userFilePath(root, file));
+    const len = Math.min(buf.length, 8000);
+    for (let i = 0; i < len; i++) {
+      if (buf[i] === 0) return null;
+    }
+    return normalizeLf(buf.toString('utf8'));
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw e;
+  }
+}
+
+function writeAtomic(file: string, content: string, mode: number): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(tmp, content, { encoding: 'utf8', mode });
+    if (process.platform !== 'win32') fs.chmodSync(tmp, mode);
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    fs.rmSync(tmp, { force: true });
+    throw e;
+  }
+}
+
+/** 还原 delegate 工具带 {{AGENT_LIST}} 占位符的出厂定义，与 mcp.ts 保持同步 */
+function delegateBaseTool(): ToolDef {
+  const expanded = delegateTool([{ name: 'research', description: AGENT_LIST_SENTINEL } as DelegateAgent]);
+  const clone = structuredClone(expanded) as unknown as ToolDef;
+  const agentProp = clone.inputSchema.properties?.agent;
+  if (agentProp?.description) {
+    agentProp.description = agentProp.description.replace(`- research: ${AGENT_LIST_SENTINEL}`, AGENT_LIST_PLACEHOLDER);
+  }
+  return clone;
+}
+
+function ownToolBaseDefs(): Record<string, { def: ToolDef; placeholders?: string[] }> {
+  return {
+    delegate: { def: delegateBaseTool(), placeholders: [AGENT_LIST_PLACEHOLDER] },
+    delegate_send: { def: DELEGATE_SEND_TOOL as unknown as ToolDef },
+    delegate_stop: { def: DELEGATE_STOP_TOOL as unknown as ToolDef },
+    delegate_result: { def: DELEGATE_RESULT_TOOL as unknown as ToolDef },
+    delegate_agents: { def: DELEGATE_AGENTS_TOOL as unknown as ToolDef },
+    request_compaction: { def: REQUEST_COMPACTION_TOOL as unknown as ToolDef },
+    report_issue: { def: REPORT_ISSUE_TOOL },
+  };
+}
+
+function validateToolsJson(raw: string): string[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (e) {
+    return [`delegate/tools.json: JSON 解析失败: ${e instanceof Error ? e.message : String(e)}`];
+  }
+  if (!isPlainObject(parsed)) return ['delegate/tools.json: 顶层必须是对象'];
+
+  const bases = ownToolBaseDefs();
+  const errors: string[] = [];
+  for (const [name, entry] of Object.entries(parsed)) {
+    if (!OWN_TOOL_SET.has(name)) {
+      errors.push(`delegate/tools.json: 未知或不允许覆盖的工具: ${name}`);
+      continue;
+    }
+    const base = bases[name]!;
+    const res = applySchemaOverride(base.def, entry, base.placeholders ? { placeholders: base.placeholders } : {});
+    if (!res.ok) {
+      for (const err of res.errors) errors.push(`delegate/tools.json (${name}): ${err}`);
+    }
+  }
+  return errors;
+}
+
+function validateConfigJson(raw: string): string[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (e) {
+    return [`delegate/config.json: JSON 解析失败: ${e instanceof Error ? e.message : String(e)}`];
+  }
+  if (!isPlainObject(parsed)) return ['delegate/config.json: 顶层必须是对象'];
+
+  const errors: string[] = [];
+  const effective = structuredClone(FACTORY_CONFIG) as unknown as Record<string, Record<string, number>>;
+  for (const [section, entries] of Object.entries(parsed)) {
+    if (!Object.hasOwn(CONFIG_BOUNDS, section) || !isPlainObject(entries)) {
+      errors.push(`delegate/config.json: 未知或格式错误的分组: ${section}`);
+      continue;
+    }
+    const bounds = CONFIG_BOUNDS[section as keyof EvolveConfig] as Record<string, readonly [number, number]>;
+    for (const [key, v] of Object.entries(entries)) {
+      if (!Object.hasOwn(bounds, key)) {
+        errors.push(`delegate/config.json: 未知配置项: ${section}.${key}`);
+        continue;
+      }
+      const [min, max] = bounds[key]!;
+      if (typeof v !== 'number' || !Number.isInteger(v) || v < min || v > max) {
+        errors.push(`delegate/config.json: ${section}.${key} 应为 ${min}..${max} 的整数`);
+      } else {
+        effective[section]![key] = v;
+      }
+    }
+  }
+  const mon = effective.monitor as EvolveConfig['monitor'];
+  if (mon.severeCallMs < mon.slowCallMs) {
+    errors.push('delegate/config.json: monitor.severeCallMs 不能小于 monitor.slowCallMs');
+  }
+  return errors;
+}
+
+function isScriptFile(file: string): boolean {
+  const slash = file.indexOf('/');
+  const rel = slash >= 0 ? file.slice(slash + 1) : '';
+  return rel.startsWith('scripts/') || rel.includes('/scripts/');
+}
+
+function validateScriptSyntax(file: string, content: string): string[] {
+  if (!isScriptFile(file)) return [];
+  const ext = path.extname(file).toLowerCase();
+  if (!JS_EXTS.has(ext) && ext !== '.py') return [];
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'evolve-check-'));
+  const tmpFile = path.join(tmpDir, `check${ext}`);
+  try {
+    fs.writeFileSync(tmpFile, content, 'utf8');
+    if (JS_EXTS.has(ext)) {
+      const r = spawnSync(process.execPath, ['--check', tmpFile], {
+        encoding: 'utf8',
+        timeout: SCRIPT_CHECK_TIMEOUT_MS,
+        windowsHide: true,
+      });
+      if (r.error) return [`${file}: JS 语法校验执行失败: ${r.error.message}`];
+      if (r.status !== 0) {
+        const msg = (r.stderr || r.stdout || `exit ${r.status}`).trim().slice(0, 300);
+        return [`${file}: JS 语法校验失败: ${msg}`];
+      }
+      return [];
+    }
+
+    // Python 脚本：先试 python，再回退 python3
+    let r = spawnSync('python', ['-I', '-m', 'py_compile', tmpFile], {
+      encoding: 'utf8',
+      timeout: SCRIPT_CHECK_TIMEOUT_MS,
+      windowsHide: true,
+    });
+    if (r.error && (r.error as NodeJS.ErrnoException).code === 'ENOENT') {
+      r = spawnSync('python3', ['-I', '-m', 'py_compile', tmpFile], {
+        encoding: 'utf8',
+        timeout: SCRIPT_CHECK_TIMEOUT_MS,
+        windowsHide: true,
+      });
+    }
+    if (r.error) return [`${file}: Python 语法校验执行失败: ${r.error.message}`];
+    if (r.status !== 0) {
+      const msg = (r.stderr || r.stdout || `exit ${r.status}`).trim().slice(0, 300);
+      return [`${file}: Python 语法校验失败: ${msg}`];
+    }
+    return [];
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+function validateContent(file: string, content: string, opts: { checkTextBudget: boolean; before?: string }): string[] {
+  if (content.includes('\0')) return [`${file}: 内容含有空字符`];
+  if (file === 'delegate/tools.json') return validateToolsJson(content);
+  if (file === 'delegate/config.json') return validateConfigJson(content);
+  if (file.endsWith('.json')) {
+    try {
+      JSON.parse(content);
+      return [];
+    } catch (e) {
+      return [`${file}: JSON 解析失败: ${e instanceof Error ? e.message : String(e)}`];
+    }
+  }
+  const errors: string[] = [];
+  if (opts.checkTextBudget) {
+    const factory = factoryText(file) ?? opts.before ?? content;
+    const budget = checkBudget({ factory, before: opts.before, after: content });
+    if (!budget.ok) {
+      for (const err of budget.errors) errors.push(`${file}: ${err}`);
+    }
+  }
+  errors.push(...validateScriptSyntax(file, content));
+  return errors;
+}
+
+/** 读取单个白名单文件的展示与预算信息 */
+export function readFileInfo(
+  file: string,
+  targetOverride?: EvolveTarget,
+  upstreamMap?: ReadonlyMap<string, { base: string; next: string }>,
+): EvolveFileInfo | null {
+  const root = userAssetsRoot();
+  if (!root) return null;
+  const target = targetOverride ?? targetOfFile(file);
+  if (!target) return null;
+  const content = readUserText(root, file);
+  if (content === null) return null;
+  const factory = factoryText(file) ?? content;
+  const limits = budgetLimits(factory);
+  const upstream = upstreamMap
+    ? upstreamMap.get(file)
+    : pendingUpstream().find((u) => u.file === file);
+  return {
+    target,
+    file,
+    path: userFilePath(root, file),
+    content,
+    chars: countChars(content),
+    factoryChars: countChars(factory),
+    charLimit: limits.chars,
+    rules: countRules(content),
+    factoryRules: countRules(factory),
+    ruleLimit: limits.rules,
+    ...(upstream ? { upstream: { base: upstream.base, next: upstream.next } } : {}),
+  };
+}
+
+/** cosyee-evolve list：列出未处理问题 + 对应文件的当前内容、字数/规则预算和出厂更新底稿 */
+export function listForCli(issues: IssueStore, target?: string): EvolveListResult {
+  if (target !== undefined && !isBuiltinTarget(target)) {
+    throw new EvolveValidationError(`不是可优化的内置对象: ${target}`);
+  }
+  const openIssues = issues.list('open').filter((i) => !target || i.target === target);
+
+  // 同步相关目录，保证用户副本与 upstreamPending 最新
+  if (target) {
+    const dirs = new Set(targetFiles(target).map(dirOf).filter(Boolean));
+    for (const d of dirs) syncUserAssets(d);
+    // skill 首次同步后 targetFiles 才会返回文件
+    if (target.startsWith('skill:cosyee:')) {
+      for (const f of targetFiles(target)) syncUserAssets(dirOf(f));
+    }
+  } else {
+    for (const d of ASSET_DIRS) {
+      if (d !== 'evolve') syncUserAssets(d);
+    }
+  }
+
+  const upstreamMap = new Map(pendingUpstream().map((u) => [u.file, { base: u.base, next: u.next }]));
+  const wanted = new Map<string, EvolveTarget>();
+
+  if (target) {
+    for (const f of targetFiles(target)) wanted.set(f, target as EvolveTarget);
+  } else {
+    for (const issue of openIssues) {
+      for (const f of targetFiles(issue.target)) {
+        if (!wanted.has(f)) wanted.set(f, issue.target);
+      }
+    }
+    for (const file of upstreamMap.keys()) {
+      const t = targetOfFile(file);
+      if (t && !wanted.has(file)) wanted.set(file, t);
+    }
+  }
+
+  const files: EvolveFileInfo[] = [];
+  for (const [file, t] of wanted) {
+    const info = readFileInfo(file, t, upstreamMap);
+    if (info) files.push(info);
+  }
+  return { issues: openIssues, files };
+}
+
+/** 校验全部通过后原子写入用户副本、落盘变更记录并把关联问题标为已解决 */
+export function applyChanges(input: EvolveApplyInput, issues: IssueStore, opts: ApplyOptions): EvolveChange {
+  const root = requireAssetsRoot();
+  if (!input || !Array.isArray(input.files) || input.files.length === 0) {
+    throw new EvolveValidationError('files 不能为空');
+  }
+  if (!Array.isArray(input.reasons) || !input.reasons.every((r) => typeof r === 'string')) {
+    throw new EvolveValidationError('reasons 必须是字符串数组');
+  }
+  if (!Array.isArray(input.issueIds) || !input.issueIds.every((id) => typeof id === 'string')) {
+    throw new EvolveValidationError('issueIds 必须是字符串数组');
+  }
+
+  const seen = new Set<string>();
+  const errors: string[] = [];
+  const prepared: { file: string; before: string; after: string }[] = [];
+
+  for (const entry of input.files) {
+    if (!entry || typeof entry.file !== 'string' || typeof entry.before !== 'string' || typeof entry.after !== 'string') {
+      errors.push('files 条目格式不合法，需包含 file / before / after 字符串');
+      continue;
+    }
+    const file = entry.file;
+    if (seen.has(file)) {
+      errors.push(`重复的文件条目: ${file}`);
+      continue;
+    }
+    seen.add(file);
+
+    if (!targetOfFile(file)) {
+      errors.push(`文件不在可优化白名单内: ${file}`);
+      continue;
+    }
+
+    const dir = dirOf(file);
+    if (dir) syncUserAssets(dir);
+    const current = readUserText(root, file);
+    if (current === null) {
+      errors.push(`用户目录中不存在该文本文件: ${file}`);
+      continue;
+    }
+
+    const normBefore = normalizeLf(entry.before);
+    const normAfter = normalizeLf(entry.after);
+    if (current !== normBefore) {
+      errors.push(`${file}: before 与当前用户副本内容不一致`);
+      continue;
+    }
+
+    const contentErrors = validateContent(file, normAfter, { checkTextBudget: true, before: current });
+    if (contentErrors.length) {
+      errors.push(...contentErrors);
+      continue;
+    }
+
+    prepared.push({ file, before: normBefore, after: normAfter });
+  }
+
+  if (errors.length) {
+    throw new EvolveValidationError(errors[0]!, errors);
+  }
+
+  for (const item of prepared) {
+    writeAtomic(userFilePath(root, item.file), item.after, modeOf(item.file));
+  }
+
+  const now = opts.now ?? Date.now;
+  const change: EvolveChange = {
+    id: `chg_${randomBytes(8).toString('hex')}`,
+    at: now(),
+    files: prepared,
+    reasons: [...input.reasons],
+    issueIds: [...input.issueIds],
+  };
+
+  writeAtomic(path.join(opts.changesDir, `${change.id}.json`), JSON.stringify(change, null, 2) + '\n', 0o644);
+  if (change.issueIds.length) issues.resolveMany(change.issueIds, change.id);
+  return change;
+}
+
+/** 回退一次变更：要求所有文件当前内容仍等于 after 才写回 before，标 revertedAt，关联问题改回 open */
+export function revertChange(changeId: string, issues: IssueStore, opts: ApplyOptions): EvolveChange {
+  const root = requireAssetsRoot();
+  if (!changeId || !isSafeId(changeId)) {
+    throw new EvolveValidationError(`不合法的变更 id: ${String(changeId)}`);
+  }
+  const recordFile = path.join(opts.changesDir, `${changeId}.json`);
+  let change: EvolveChange;
+  try {
+    change = JSON.parse(fs.readFileSync(recordFile, 'utf8')) as EvolveChange;
+  } catch {
+    throw new EvolveValidationError(`找不到变更记录: ${changeId}`);
+  }
+  if (change.revertedAt) {
+    throw new EvolveValidationError(`该变更已回退过: ${changeId}`);
+  }
+
+  const mismatches: string[] = [];
+  for (const f of change.files) {
+    if (!targetOfFile(f.file)) {
+      mismatches.push(`文件不在白名单内: ${f.file}`);
+      continue;
+    }
+    const current = readUserText(root, f.file);
+    if (current === null || current !== normalizeLf(f.after)) {
+      mismatches.push(`${f.file}: 当前内容与变更后的内容不一致，无法回退`);
+    }
+  }
+  if (mismatches.length) {
+    throw new EvolveValidationError(mismatches[0]!, mismatches);
+  }
+
+  for (const f of change.files) {
+    writeAtomic(userFilePath(root, f.file), normalizeLf(f.before), modeOf(f.file));
+  }
+
+  const now = opts.now ?? Date.now;
+  const updated: EvolveChange = { ...change, revertedAt: now() };
+  writeAtomic(recordFile, JSON.stringify(updated, null, 2) + '\n', 0o644);
+  for (const id of change.issueIds) {
+    issues.setStatus(id, 'open');
+  }
+  return updated;
+}
+
+/** 列出全部历史变更（按时间倒序） */
+export function listChanges(changesDir: string): EvolveChange[] {
+  let names: string[];
+  try {
+    names = fs.readdirSync(changesDir);
+  } catch {
+    return [];
+  }
+  const out: EvolveChange[] = [];
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(path.join(changesDir, name), 'utf8')) as Partial<EvolveChange>;
+      if (parsed && typeof parsed.id === 'string' && typeof parsed.at === 'number' && Array.isArray(parsed.files)) {
+        out.push(parsed as EvolveChange);
+      }
+    } catch {
+      /* 跳过损坏的记录文件 */
+    }
+  }
+  return out.sort((a, b) => b.at - a.at || b.id.localeCompare(a.id));
+}
+
+/** 合并出厂更新：写入合并结果到用户副本后推进底稿 */
+export function mergeUpstream(file: string, content: string): void {
+  const root = requireAssetsRoot();
+  if (!targetOfFile(file)) {
+    throw new EvolveValidationError(`文件不在可优化白名单内: ${file}`);
+  }
+  if (typeof content !== 'string') {
+    throw new EvolveValidationError('content 必须是字符串');
+  }
+  const dir = dirOf(file);
+  if (dir) syncUserAssets(dir);
+  if (!pendingUpstream().some((u) => u.file === file)) {
+    throw new EvolveValidationError(`没有待合并的出厂更新: ${file}`);
+  }
+  const norm = normalizeLf(content);
+  const errors = validateContent(file, norm, { checkTextBudget: false });
+  if (errors.length) {
+    throw new EvolveValidationError(errors[0]!, errors);
+  }
+  writeAtomic(userFilePath(root, file), norm, modeOf(file));
+  markMerged(file);
+}
+
+/** 仅源码模式：把用户副本回写为仓库里的出厂版本 */
+export function promote(file: string): void {
+  if (!targetOfFile(file)) {
+    throw new EvolveValidationError(`文件不在可优化白名单内: ${file}`);
+  }
+  promoteToFactory(file);
+}

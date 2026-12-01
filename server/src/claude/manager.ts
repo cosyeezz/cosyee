@@ -30,7 +30,8 @@ import { readApiConfig } from '../accounts/api-config.js';
 import { DEFAULT_ID } from '../accounts/index.js';
 import { ClaudeSessionCollector } from '../ledger/collect/claudeSession.js';
 import { skillBase, toContextUsage } from '../context.js';
-import { DEFAULT_EVOLVE_SKILLS } from '../evolve/skill.js';
+import { DEFAULT_EVOLVE_SKILLS, EVOLVE_FULL_SKILL, LEGACY_EVOLVE_FULL_SKILL } from '../evolve/skill.js';
+import type { EvolveService } from '../evolve/service.js';
 import { TranscriptToolLoadCache } from '../toolLoad.js';
 import { listAllAgents, toSubagentTypeInfo } from '../delegate/agents.js';
 import type { DelegateBackend } from '../delegate/backend.js';
@@ -129,6 +130,8 @@ export interface ManagerOptions {
   codexAccountKind?: (accountId: string) => LedgerAccountKind;
   /** 查询 Pi 账号计费类型（账本用；不传默认 'api'） */
   piAccountKind?: (accountId: string) => LedgerAccountKind;
+  /** 运行监控与问题清单服务（可选，供后续埋点使用） */
+  evolve?: EvolveService;
 }
 
 export interface ForkStore {
@@ -355,6 +358,7 @@ export class Manager {
   private readonly onKiroTurnEnd: ((accountId: string) => void) | undefined;
   private readonly codexAccountKind: ((accountId: string) => LedgerAccountKind) | undefined;
   private readonly piAccountKind: ((accountId: string) => LedgerAccountKind) | undefined;
+  readonly evolve: EvolveService | undefined;
 
   constructor(opts: ManagerOptions) {
     this.dots = opts.dots;
@@ -367,6 +371,7 @@ export class Manager {
     this.onKiroTurnEnd = opts.onKiroTurnEnd;
     this.codexAccountKind = opts.codexAccountKind;
     this.piAccountKind = opts.piAccountKind;
+    this.evolve = opts.evolve;
     this.claudePath = opts.claudePath;
     this.skills = opts.skills;
     this.tools = opts.tools;
@@ -1073,6 +1078,12 @@ export class Manager {
         },
         onFinish: (n, opts) => void this.notifyDelegate(id, n, opts),
         onProgress: (n) => this.notifyDelegateProgress(id, n.text),
+        ...(this.evolve
+          ? {
+              monitor: this.evolve.monitor,
+              onOrphans: (o, a) => this.evolve?.reportOrphans(o, a),
+            }
+          : {}),
         ...(this.delegateBackends
           ? {
               routeDeps: this.routeDeps(),
@@ -1324,6 +1335,7 @@ export class Manager {
       ...(this.pluginDir ? { pluginDir: this.pluginDir } : {}),
       extraEnv: () => ({ ...(this.extraEnv?.() ?? {}), COSYEE_SESSION_ID: id }),
       ...(this.rtkBin ? { rtkBin: this.rtkBin } : {}),
+      ...(this.evolve ? { evolve: this.evolve } : {}),
       hooks: {
         onEvent: (e) => {
           this.emit(id, { t: 'event', sessionId: id, e });
@@ -1772,21 +1784,25 @@ export class Manager {
     }
   }
 
-  /** 当前参与自我优化的内置 skill 名单；非源码模式返回 null */
-  evolveSkills(): string[] | null {
-    if (!this.sourceMode) return null;
-    return [...(this.skills?.getEvolve?.() ?? DEFAULT_EVOLVE_SKILLS)];
+  /** 当前参与自我优化问题记录的内置 skill 名单（源码与服务模式均可用，不含 cosyee:evolve） */
+  evolveSkills(): string[] {
+    const raw = this.skills?.getEvolve?.() ?? DEFAULT_EVOLVE_SKILLS;
+    return raw.filter((n) => n !== EVOLVE_FULL_SKILL && n !== LEGACY_EVOLVE_FULL_SKILL);
   }
 
   /**
-   * 开关某个内置 skill 的自我优化（仅源码模式）：
+   * 开关某个内置 skill 的自我优化问题记录页脚（源码与服务模式均可用）：
    * 保存名单 → 重渲染插件目录 → 更新每个会话缓存里该 skill 的 evolve 并推送给有订阅者的会话。
    */
   setEvolveSkill(name: string, on: boolean): string[] {
-    if (!this.sourceMode) throw new HttpError(409, '仅源码模式支持内置 skill 自我优化');
     if (!isCosyeeSkill(name)) throw new HttpError(400, '只有内置 skill 支持自我优化');
+    if (name === EVOLVE_FULL_SKILL || name === LEGACY_EVOLVE_FULL_SKILL) {
+      throw new HttpError(400, `${EVOLVE_FULL_SKILL} 本身不参与自我优化`);
+    }
     if (!this.skills?.setEvolve) throw new HttpError(500, '未启用 skill 自我优化设置');
-    const cur = this.skills.getEvolve?.() ?? [...DEFAULT_EVOLVE_SKILLS];
+    const cur = (this.skills.getEvolve?.() ?? [...DEFAULT_EVOLVE_SKILLS]).filter(
+      (n) => n !== EVOLVE_FULL_SKILL && n !== LEGACY_EVOLVE_FULL_SKILL,
+    );
     const next = on
       ? (cur.includes(name) ? [...cur] : [...cur, name])
       : cur.filter((n) => n !== name);

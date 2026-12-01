@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DEFAULT_SUBAGENTS, DEFAULT_VIDEO_SETTINGS, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SUBAGENT_MODES, backendForGroup, isCosyeeSkill, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountMode, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type ModelAlias, type SessionConfig, type SkillMode, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentTypeOverrides, type ToolProfile, type VideoSettings, type Workspace } from '@cosyee/shared';
 import { readApiConfig } from './accounts/api-config.js';
-import { DEFAULT_EVOLVE_SKILLS } from './evolve/skill.js';
+import { DEFAULT_EVOLVE_SKILLS, EVOLVE_FULL_SKILL, LEGACY_EVOLVE_FULL_SKILL } from './evolve/skill.js';
 import { cosyeeHome, isSafeId, normalizeDir, pathKey } from './paths.js';
 import { ToolProfiles, type ToolProfileState } from './toolProfiles.js';
 
@@ -21,7 +21,7 @@ export interface PersistedState {
   deleted: Record<string, { cwd: string; title: string; deletedAt: number }>;
   /** skill 状态（全局）：启动会话时经 --settings、运行中经 apply_flag_settings 下发；不写 ~/.claude 配置 */
   skillOverrides: Record<string, SkillMode>;
-  /** 源码模式下参与自我优化的内置 skill 名单（未设置时默认 DEFAULT_EVOLVE_SKILLS） */
+  /** 参与自我优化问题记录的内置 skill 名单（未设置时默认 DEFAULT_EVOLVE_SKILLS） */
   evolveSkills: string[];
   /** 每个会话最近一次使用的配置（模型 / 思考强度 / ultracode）：发送与切换配置时写入，刷新页面后据此还原 */
   sessionConfigs: Record<string, SessionConfig>;
@@ -454,7 +454,15 @@ function sanitize(raw: unknown): PersistedState {
   if (Array.isArray(o.evolveSkills)) {
     s.evolveSkills = [];
     for (const n of o.evolveSkills) {
-      if (typeof n === 'string' && SKILL_NAME_RE.test(n) && isCosyeeSkill(n) && !s.evolveSkills.includes(n)) {
+      // 旧名 cosyee:skill-evolve 与 cosyee:evolve 本身不是优化对象，加载时忽略
+      if (
+        typeof n === 'string' &&
+        SKILL_NAME_RE.test(n) &&
+        isCosyeeSkill(n) &&
+        n !== EVOLVE_FULL_SKILL &&
+        n !== LEGACY_EVOLVE_FULL_SKILL &&
+        !s.evolveSkills.includes(n)
+      ) {
         s.evolveSkills.push(n);
       }
     }

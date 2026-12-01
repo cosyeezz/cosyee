@@ -34,6 +34,7 @@ import { classifyStop, type RateLimitHint } from '../stops.js';
 import {
   agentParamsEvent,
   CosyeeMcp,
+  createReportIssueTool,
   DELEGATE_TOOL_NAME,
   DELEGATE_TOOL_NAMES,
   MCP_SERVER,
@@ -41,9 +42,11 @@ import {
   REQUEST_COMPACTION_TOOL,
   REQUEST_COMPACTION_TOOL_NAME,
 } from '../delegate/mcp.js';
+import type { EvolveService } from '../evolve/service.js';
 import { DelegateJobs } from '../delegate/jobs.js';
 import { sharedAgyBackend } from '../delegate/acp.js';
 import { findDiskAgent, listAgents } from '../delegate/agents.js';
+import { guidanceTemplate, renderGuidance } from '../delegate/texts.js';
 import type { DelegateBackend } from '../delegate/backend.js';
 import { accountCandidates, delegateAvailability, fallbackRoute, resolveRoute, routeAvailability, routeBackendIds, routeDefaults, type RouteDeps } from '../delegate/routes.js';
 import { baseClaudeHome } from '../paths.js';
@@ -162,6 +165,8 @@ export interface RunnerInit {
   announced?: { get(): Announced | null; set(next: Announced): void };
   /** 当前时间函数（测试可注入），默认 Date.now */
   now?: () => number;
+  /** 运行监控与问题清单服务（由 manager 持有） */
+  evolve?: EvolveService;
 }
 
 export interface RunnerStartSnapshot {
@@ -219,6 +224,57 @@ function splitBaseDeny(baseDeny: readonly string[]): { tools: string[]; agents: 
 
 const EVENT_BUFFER_MAX = 100_000;
 const STDERR_TAIL_BYTES = 8 * 1024;
+const MONITOR_SUMMARY_MAX = 300;
+const MONITOR_ERROR_MAX = 500;
+const BG_SUFFIX = ' run_in_background';
+
+/** 从主会话 tool_use.input 提取监控摘要（≤300 字符）；Bash 带 run_in_background 时末尾附标记供 isWaitTool 排除 */
+export function toolCallSummary(tool: string, input: unknown): string {
+  const clean = (v: unknown): string => (typeof v === 'string' ? v.replace(/[\r\n\t]+/g, ' ').trim() : '');
+  const obj = input && typeof input === 'object' && !Array.isArray(input) ? (input as Json) : null;
+  let base = '';
+  if (obj) {
+    if (tool === 'Bash') base = clean(obj.command);
+    else if (tool === 'Read' || tool === 'Edit' || tool === 'Write') base = clean(obj.file_path);
+    else if (tool === 'Grep') base = clean(obj.pattern);
+    if (!base) base = clean(obj.description) || clean(obj.title);
+    if (!base) {
+      for (const v of Object.values(obj)) {
+        const s = clean(v);
+        if (s) {
+          base = s;
+          break;
+        }
+      }
+    }
+  } else if (typeof input === 'string') {
+    base = clean(input);
+  }
+  if (tool === 'Bash' && !!obj?.run_in_background) {
+    if (!base) return 'run_in_background';
+    const maxBase = MONITOR_SUMMARY_MAX - BG_SUFFIX.length;
+    const clipped = base.length > maxBase ? base.slice(0, maxBase) : base;
+    return `${clipped}${BG_SUFFIX}`;
+  }
+  return base.length > MONITOR_SUMMARY_MAX ? base.slice(0, MONITOR_SUMMARY_MAX) : base;
+}
+
+function toolResultErrorSummary(b: Json): string | undefined {
+  let raw = '';
+  if (typeof b.content === 'string') {
+    raw = b.content;
+  } else if (Array.isArray(b.content)) {
+    const parts: string[] = [];
+    for (const part of b.content) {
+      if (typeof part === 'string') parts.push(part);
+      else if (part && typeof part === 'object' && typeof part.text === 'string') parts.push(part.text);
+    }
+    raw = parts.join('\n');
+  }
+  const text = raw.replace(/\s+/g, ' ').trim();
+  if (!text) return undefined;
+  return text.length > MONITOR_ERROR_MAX ? text.slice(0, MONITOR_ERROR_MAX) : text;
+}
 // 第三方兼容服务的模型名可能带 / : @ +（provider/model、model:tag），一并放过；仍然排除空白与引号
 const MODEL_RE = /^[A-Za-z0-9._:/@+[\]-]{1,120}$/;
 /** 思考显示模式：CLI 可选 summarized / omitted / highlights（highlights 仅 Anthropic 托管会话可用） */
@@ -276,27 +332,11 @@ const DELEGATE_CORE_AGENTS = ['research', 'verify', 'implement'] as const;
 /**
  * 有委派时追加：按已启用的核心类型（research / verify / implement）拼出分工句；三个都关闭时只保留通用部分。
  * 没有可用委派时不追加任何分工提示。模型 / 强度由配置决定，这里不提。
- * 不能含换行：claude 若解析到 .cmd / .bat，参数要经 cmd.exe 转发，换行会把整条命令行截断。
+ * 文字在委派资源的 prompts/guidance.md；渲染结果是单行（见 renderGuidance）。
+ * template：进程内冻结的那份（CosyeeMcp.guidance）；不传则读当前内容。
  */
-export function delegatePrompt(enabled: ReadonlySet<string>): string {
-  const head =
-    'Delegation: use mcp__cosyee__delegate proactively, without waiting for the user to ask, for research that takes more than a ' +
-    'few lookups (including tracing a bug), for running tests, builds or other checks, and for implementation you can specify up front ' +
-    '(including UI work); split such work into independent tasks first. Do yourself only one- or two-call lookups, edits of a few lines, ' +
-    'and decisions that cannot be specified in advance.';
-  const parts: string[] = [];
-  if (enabled.has('research')) parts.push(parts.length === 0 ? 'Investigation goes to agent research' : 'investigation to research');
-  if (enabled.has('verify')) parts.push(parts.length === 0 ? 'Running and checking go to agent verify' : 'running and checking to verify');
-  if (enabled.has('implement')) parts.push(parts.length === 0 ? 'Changes go to agent implement' : 'changes to implement');
-  let routing = '';
-  if (parts.length > 0) {
-    routing = parts.join(', ');
-    if (enabled.has('research') && enabled.has('implement')) {
-      routing += '; before dispatching implement, establish the facts with research and put its file:line findings into the implement task';
-    }
-    routing += '.';
-  }
-  return routing ? `${head} ${routing} You keep all final judgments.` : `${head} You keep all final judgments.`;
+export function delegatePrompt(enabled: ReadonlySet<string>, template: string = guidanceTemplate()): string {
+  return renderGuidance(template, enabled);
 }
 
 /** 构造 claude 命令行参数（不含可执行文件）。 */
@@ -391,6 +431,8 @@ export class Runner {
   private tasks = new Map<string, BackgroundTaskKind>();
   /** 最近见过的 tool_use id → { name, input, mainThread }，供 task_started 分类后台任务与 hook 区分主线程用 */
   private toolUses = new Map<string, { name: string; input: unknown; mainThread: boolean }>();
+  /** 已向 monitor.start 上报过的 tool_use id（去重，避免 replay / 重复帧二次 start） */
+  private monitoredToolUses = new Set<string>();
   private lastTaskCount = 0;
   private lastAllTaskCount = 0;
   /** 本轮最近一次 rate_limit_event（新一轮清空） */
@@ -441,12 +483,14 @@ export class Runner {
     this.advisor = init.advisor;
     this.announcedStore = init.announced;
     this.now = init.now ?? Date.now;
+    this.evolve = init.evolve;
   }
 
   private readonly getProfileId?: () => string;
   private readonly advisor?: CompactAdvisor;
   private readonly announcedStore?: { get(): Announced | null; set(next: Announced): void };
   private readonly now: () => number;
+  private readonly evolve?: EvolveService;
   private localAnnounced: Announced | null = null;
   private _profileId: string | null = null;
   private _startProfileId: string | null = null;
@@ -665,7 +709,7 @@ export class Runner {
   }
 
   private currentDelegatePrompt(mode: SubagentMode): string {
-    return mode === 'delegate' ? delegatePrompt(this.enabledDelegateCoreAgents()) : '';
+    return mode === 'delegate' ? delegatePrompt(this.enabledDelegateCoreAgents(), this.mcp?.guidance) : '';
   }
 
   /** 本进程当前向模型生效的状态（供 gate / changeNotice / stateNote 使用） */
@@ -863,6 +907,7 @@ export class Runner {
             };
           },
         },
+        createReportIssueTool(this.evolve, this.sessionId),
       ],
     });
     this.mcp = mcp;
@@ -1376,7 +1421,7 @@ export class Runner {
       if (prev) {
         const notice = changeNotice(prev, cur, {
           wireTools: this._wireTools,
-          delegatePrompt: this._startSnapshot.delegatePrompt ? '' : delegatePrompt(this.enabledDelegateCoreAgents()),
+          delegatePrompt: this._startSnapshot.delegatePrompt ? '' : delegatePrompt(this.enabledDelegateCoreAgents(), this.mcp?.guidance),
         });
         if (notice) parts.push(notice);
         this.setAnnounced({
@@ -1581,6 +1626,7 @@ export class Runner {
     this.turnInterrupted = true;
     this.turnCompactRequested = false;
     this.advisor?.cancelRequest();
+    this.evolve?.monitor.cancelOpen({ sessionId: this.sessionId, scope: 'main' });
     // 卡在等用户回应的工具先拒掉，CLI 才能顺利走中断流程
     for (const p of this.prompts) this.respondPrompt(p.id, { behavior: 'deny', message: 'The user interrupted.' });
     this.clearPrompts();
@@ -1777,6 +1823,8 @@ export class Runner {
       if (!msg.parent_tool_use_id && msg.message?.usage && typeof msg.message.usage === 'object') {
         this.advisor?.observeAssistant(msg.message.usage as Json);
       }
+    } else if (msg.type === 'user') {
+      this.recordToolResults(msg);
     }
     if (msg.type === 'system') {
       if (msg.subtype === 'init' && Array.isArray(msg.tools)) {
@@ -1806,13 +1854,45 @@ export class Runner {
     const content = msg.message?.content;
     if (!Array.isArray(content)) return;
     const mainThread = !msg.parent_tool_use_id;
+    const monitor = msg.isReplay === true ? undefined : this.evolve?.monitor;
+    const startedAt = monitor ? this.now() : 0;
     for (const b of content) {
       if (!b || typeof b !== 'object' || b.type !== 'tool_use' || typeof b.id !== 'string' || !b.id) continue;
-      this.toolUses.set(b.id, { name: typeof b.name === 'string' ? b.name : '', input: b.input, mainThread });
+      const name = typeof b.name === 'string' ? b.name : '';
+      this.toolUses.set(b.id, { name, input: b.input, mainThread });
       if (this.toolUses.size > 500) {
         const first = this.toolUses.keys().next().value;
         if (first !== undefined) this.toolUses.delete(first);
       }
+      if (monitor && name && !this.monitoredToolUses.has(b.id)) {
+        this.monitoredToolUses.add(b.id);
+        if (this.monitoredToolUses.size > 2000) {
+          const first = this.monitoredToolUses.keys().next().value;
+          if (first !== undefined) this.monitoredToolUses.delete(first);
+        }
+        monitor.start({
+          id: b.id,
+          sessionId: this.sessionId,
+          scope: 'main',
+          backend: 'claude',
+          tool: name,
+          summary: toolCallSummary(name, b.input),
+          startedAt,
+        });
+      }
+    }
+  }
+
+  private recordToolResults(msg: Json): void {
+    const monitor = this.evolve?.monitor;
+    if (!monitor) return;
+    const content = msg.message?.content;
+    if (!Array.isArray(content)) return;
+    const at = this.now();
+    for (const b of content) {
+      if (!b || typeof b !== 'object' || b.type !== 'tool_result' || typeof b.tool_use_id !== 'string' || !b.tool_use_id) continue;
+      const isError = b.is_error === true;
+      monitor.end(b.tool_use_id, isError ? 'error' : 'ok', isError ? toolResultErrorSummary(b) : undefined, at);
     }
   }
 
@@ -2000,6 +2080,7 @@ export class Runner {
     this.killTimer = null;
     this.buffer = [];
     this.clearPrompts();
+    this.evolve?.monitor.cancelOpen({ sessionId: this.sessionId, scope: 'main' });
     this.setStatus('idle');
     if (this.alive) this.armIdle(this.timings.idleMs);
     this.hooks.onTurnEnd(info);
@@ -2060,6 +2141,7 @@ export class Runner {
     this.releaseDelegateHolds = [];
     this.delegateHoldKey = '';
     for (const line of this.splitter.flush()) this.onLine(line);
+    this.evolve?.monitor.cancelOpen({ sessionId: this.sessionId, scope: 'main' });
     this.control.rejectAll('claude 进程已退出');
     this.setQueue([]); // 进程没了，排队的消息也没了
     this.injected.clear();

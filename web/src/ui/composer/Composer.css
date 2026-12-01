@@ -297,6 +297,7 @@
 }
 .cz-slash__item.is-active { background: var(--bg-hover); }
 .cz-slash__name { font-family: var(--font-mono); font-size: var(--fs-sm); }
+.cz-slash__desc { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-xs); color: var(--text-3); }
 .cz-slash__tag {
   padding: 0 6px;
   font-size: 11px;

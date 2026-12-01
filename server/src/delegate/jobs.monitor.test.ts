@@ -1,0 +1,596 @@
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { PassThrough } from 'node:stream';
+import type { JobRecord, OrphanProcess, ToolCallRecord } from '@cosyee/shared';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ProcessInfo } from '../claude/bin.js';
+import { Monitor, type MonitorSignal } from '../evolve/monitor.js';
+import { AcpPool, type AcpFlavor } from './acpPool.js';
+import type { BackendResult, BackendRunOptions, DelegateBackend } from './backend.js';
+import type { GitRunner } from './context.js';
+import { type DelegateCtx, DelegateJobs, type DelegateJobsOptions, type DelegateProgressNotice } from './jobs.js';
+import { WorkspaceLimiter } from './limiter.js';
+
+const noGit: GitRunner = async () => {
+  throw new Error('no git');
+};
+
+function makeBackend(
+  run?: (o: BackendRunOptions) => Promise<BackendResult>,
+  extra: Partial<DelegateBackend> = {},
+): DelegateBackend {
+  return {
+    id: 'fake',
+    label: 'Fake',
+    available: () => true,
+    models: async () => ({ models: [], current: null, at: 0 }),
+    run: run ?? (async () => ({ stopReason: 'end_turn', response: 'ok', sessionId: 'bs-1', toolCalls: 0 })),
+    ...extra,
+  };
+}
+
+function makeCtx(backend: DelegateBackend, over: Partial<DelegateCtx> = {}): DelegateCtx {
+  return {
+    cwd: '/work',
+    backend,
+    agents: { configDir: '', cwd: '', disabled: [] },
+    ...over,
+  };
+}
+
+function readJsonl(dir: string, sessionId: string): (ToolCallRecord | JobRecord)[] {
+  const file = path.join(dir, `${sessionId}.jsonl`);
+  if (!fs.existsSync(file)) return [];
+  return fs
+    .readFileSync(file, 'utf8')
+    .split('\n')
+    .filter(Boolean)
+    .map((l) => JSON.parse(l));
+}
+
+describe('DelegateJobs 监控埋点与孤儿检测', () => {
+  let rootDir: string;
+  let monDir: string;
+  let now: number;
+  let signals: MonitorSignal[];
+  let monitor: Monitor;
+
+  beforeEach(() => {
+    rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jobs-monitor-'));
+    monDir = path.join(rootDir, 'monitor');
+    now = 1_000_000;
+    signals = [];
+    monitor = new Monitor({
+      dir: monDir,
+      config: () => ({ slowCallMs: 60_000, severeCallMs: 120_000, repeatCount: 3 }),
+      now: () => now,
+      onSignal: (s) => signals.push(s),
+    });
+  });
+
+  afterEach(() => {
+    monitor.stopTimer();
+    vi.useRealTimers();
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  });
+
+  function mkJobs(extra: Partial<DelegateJobsOptions> = {}): DelegateJobs {
+    return new DelegateJobs({
+      sessionId: 'sess-1',
+      monitor,
+      git: noGit,
+      limiter: new WorkspaceLimiter(),
+      retryDelaysMs: [0, 0, 0],
+      now: () => now,
+      ...extra,
+    });
+  }
+
+  it('onUpdate 记录完整的开始、成功、失败与 CodeBuddy 补齐 summary，且 JobRecord 只写一次', async () => {
+    const backend = makeBackend(async (o) => {
+      // 1) 普通调用：开始 + 完成
+      o.onUpdate?.({
+        sessionUpdate: 'tool_call',
+        toolCallId: 'c1',
+        name: 'Bash',
+        status: 'in_progress',
+        rawInput: { command: 'npm test' },
+      });
+      now += 250;
+      o.onUpdate?.({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'c1',
+        status: 'completed',
+        rawOutput: 'pass',
+      });
+
+      // 2) CodeBuddy 风格：第一帧 rawInput 为空，后续 update 补齐，再发同 id 的 tool_call，最后 failed 带错误摘要
+      o.onUpdate?.({
+        sessionUpdate: 'tool_call',
+        toolCallId: 'c2',
+        _meta: { 'codebuddy.ai/toolName': 'Bash' },
+        title: 'Bash',
+        rawInput: {},
+        status: 'in_progress',
+      });
+      expect(monitor.runningFor('tu-1')?.summary).toBe('');
+      now += 100;
+      o.onUpdate?.({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'c2',
+        rawInput: { command: 'rg --foo' },
+        status: 'in_progress',
+      });
+      expect(monitor.runningFor('tu-1')?.summary).toBe('rg --foo');
+      o.onUpdate?.({
+        sessionUpdate: 'tool_call',
+        toolCallId: 'c2',
+        _meta: { 'codebuddy.ai/toolName': 'Bash' },
+        rawInput: { command: 'rg --foo src/' },
+        status: 'pending',
+      });
+      expect(monitor.runningFor('tu-1')?.summary).toBe('rg --foo src/');
+      now += 400;
+      o.onUpdate?.({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'c2',
+        status: 'failed',
+        rawOutput: { text: 'unrecognized flag --foo' },
+      });
+
+      // 3) 转后台调用（显式 backgrounded 与 run_in_background）
+      o.onUpdate?.({
+        sessionUpdate: 'tool_call',
+        toolCallId: 'c3',
+        name: 'Bash',
+        status: 'in_progress',
+        rawInput: { command: 'npm run dev', run_in_background: true },
+      });
+      now += 50;
+      o.onUpdate?.({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'c3',
+        status: 'completed',
+      });
+
+      return { stopReason: 'end_turn', response: 'done', sessionId: 'bs-1', toolCalls: 3 };
+    });
+
+    const jobs = mkJobs();
+    const res = await jobs.callTool(
+      'delegate',
+      { agent: 'research', description: 'check', prompt: 'run checks', run_in_background: false },
+      makeCtx(backend),
+      'tu-1',
+      new AbortController().signal,
+    );
+    expect(res.isError).toBeUndefined();
+
+    const entries = readJsonl(monDir, 'sess-1');
+    const calls = entries.filter((e): e is ToolCallRecord => e.kind === 'call');
+    const jobRecs = entries.filter((e): e is JobRecord => e.kind === 'job');
+
+    expect(calls).toHaveLength(3);
+    expect(calls[0]).toMatchObject({
+      id: 'tu-1:c1',
+      sessionId: 'sess-1',
+      scope: 'delegate',
+      jobId: 'tu-1',
+      backend: 'fake',
+      agent: 'research',
+      tool: 'Bash',
+      summary: 'npm test',
+      status: 'ok',
+      durationMs: 250,
+    });
+    expect(calls[1]).toMatchObject({
+      id: 'tu-1:c2',
+      tool: 'Bash',
+      summary: 'rg --foo src/',
+      status: 'error',
+      error: 'unrecognized flag --foo',
+      durationMs: 500,
+    });
+    expect(calls[2]).toMatchObject({
+      id: 'tu-1:c3',
+      tool: 'Bash',
+      summary: 'npm run dev',
+      status: 'backgrounded',
+      durationMs: 50,
+    });
+    expect(jobRecs).toHaveLength(1);
+    expect(jobRecs[0]).toMatchObject({
+      kind: 'job',
+      jobId: 'tu-1',
+      sessionId: 'sess-1',
+      agent: 'research',
+      backend: 'fake',
+      state: 'done',
+      retries: 0,
+    });
+    expect(monitor.running()).toEqual([]);
+  });
+
+  it('stopJob 先把未结束的调用标为 cancelled，再写一次 JobRecord（即使后端稍后才返回也不重复写）', async () => {
+    let releaseRun!: () => void;
+    let started!: () => void;
+    const toolStarted = new Promise<void>((r) => (started = r));
+
+    const backend = makeBackend(async (o) => {
+      o.onUpdate?.({
+        sessionUpdate: 'tool_call',
+        toolCallId: 'hang-1',
+        name: 'Bash',
+        status: 'in_progress',
+        rawInput: { command: 'sleep 999' },
+      });
+      started();
+      await new Promise<void>((r) => (releaseRun = r));
+      return { stopReason: 'end_turn', response: 'late', sessionId: 'bs-2', toolCalls: 0 };
+    });
+
+    const jobs = mkJobs();
+    const bgRes = await jobs.callTool(
+      'delegate',
+      { agent: 'research', description: 'slow', prompt: 'run slow cmd', run_in_background: true },
+      makeCtx(backend),
+      'tu-stop',
+      new AbortController().signal,
+    );
+    expect(bgRes.isError).toBeUndefined();
+    await toolStarted;
+    expect(monitor.runningFor('tu-stop')?.summary).toBe('sleep 999');
+
+    now += 3000;
+    expect(jobs.stopByToolUse('tu-stop')).toBe(true);
+    // 再次停止应为 no-op，不能多写 JobRecord
+    expect(jobs.stopByToolUse('tu-stop')).toBe(false);
+
+    // 后端迟到返回
+    releaseRun();
+    await new Promise((r) => setTimeout(r, 20));
+
+    const entries = readJsonl(monDir, 'sess-1');
+    const calls = entries.filter((e): e is ToolCallRecord => e.kind === 'call');
+    const jobRecs = entries.filter((e): e is JobRecord => e.kind === 'job');
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({
+      id: 'tu-stop:hang-1',
+      status: 'cancelled',
+      summary: 'sleep 999',
+      durationMs: 3000,
+    });
+    expect(jobRecs).toHaveLength(1);
+    expect(jobRecs[0]).toMatchObject({
+      kind: 'job',
+      jobId: 'tu-stop',
+      state: 'stopped',
+      stopBy: 'user',
+      durationMs: 3000,
+    });
+  });
+
+  it('新委派调用 noteDelegateStart（触发 redelegated），delegate_send 续聊不算新任务', async () => {
+    const spy = vi.spyOn(monitor, 'noteDelegateStart');
+    const backend = makeBackend(async () => ({ stopReason: 'end_turn', response: 'ok', sessionId: 'bs-3', toolCalls: 0 }));
+    const jobs = mkJobs();
+    const ctx = makeCtx(backend);
+    const prompt = 'Investigate why the build pipeline fails when compiling server package on windows';
+
+    // 第一次新任务
+    const r1 = await jobs.callTool(
+      'delegate',
+      { agent: 'research', description: 'first', prompt, run_in_background: false },
+      ctx,
+      'tu-a',
+      new AbortController().signal,
+    );
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy).toHaveBeenCalledWith('sess-1', 'tu-a', prompt);
+
+    const cidMatch = /conversation_id: (dlg_[0-9a-f]+)/.exec(r1.content[0].text);
+    expect(cidMatch).not.toBeNull();
+    const cid = cidMatch![1]!;
+
+    // 用 delegate_send 续聊：不应再调用 noteDelegateStart
+    const sendDone = new Promise<void>((r) => setTimeout(r, 20));
+    await jobs.callTool('delegate_send', { conversation_id: cid, message: prompt }, ctx, 'tu-send', new AbortController().signal);
+    await sendDone;
+    expect(spy).toHaveBeenCalledTimes(1);
+
+    // 用 delegate(conversation_id) 续聊：也不算新任务
+    await jobs.callTool(
+      'delegate',
+      { conversation_id: cid, description: 'cont', prompt, run_in_background: false },
+      ctx,
+      'tu-cont',
+      new AbortController().signal,
+    );
+    expect(spy).toHaveBeenCalledTimes(1);
+
+    // 第二次新任务（相似 prompt）→ 调用 noteDelegateStart 并发出 redelegated 信号
+    await jobs.callTool(
+      'delegate',
+      { agent: 'research', description: 'second', prompt, run_in_background: false },
+      ctx,
+      'tu-b',
+      new AbortController().signal,
+    );
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(signals.some((s) => s.type === 'redelegated' && s.jobId === 'tu-b')).toBe(true);
+  });
+
+  it('进度提醒 warn() 带上 monitor.runningFor(jobId) 的当前命令与已运行时长', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+    const notices: DelegateProgressNotice[] = [];
+    let releaseRun!: () => void;
+    let started!: () => void;
+    const toolStarted = new Promise<void>((r) => (started = r));
+
+    const backend = makeBackend(async (o) => {
+      o.onUpdate?.({
+        sessionUpdate: 'tool_call',
+        toolCallId: 'slow-1',
+        name: 'Bash',
+        status: 'in_progress',
+        rawInput: { command: 'grep -rE "(a+)+$" .' },
+      });
+      started();
+      await new Promise<void>((r) => (releaseRun = r));
+      return { stopReason: 'end_turn', response: 'ok', sessionId: 'bs-4', toolCalls: 1 };
+    });
+
+    const jobs = mkJobs({
+      warnAfterMs: 120_000,
+      onProgress: (n) => notices.push(n),
+    });
+
+    await jobs.callTool(
+      'delegate',
+      { agent: 'research', description: 'grep', prompt: 'search', run_in_background: true },
+      makeCtx(backend),
+      'tu-warn',
+      new AbortController().signal,
+    );
+    await toolStarted;
+
+    // 推进到超过 warnAfterMs（2 分钟）
+    now += 120_000;
+    await vi.advanceTimersByTimeAsync(120_000);
+
+    expect(notices).toHaveLength(1);
+    expect(notices[0]!.text).toContain('current tool: grep -rE "(a+)+$" . (running 2m)');
+
+    releaseRun();
+    await vi.advanceTimersByTimeAsync(10);
+  });
+
+  it('孤儿检测：stopped 时两次快照筛选仍存活的同 pid 同 cmd 进程，排除已退出、PID 复用与后端自身，且不杀进程', async () => {
+    vi.useFakeTimers();
+    const reported: Array<{ o: OrphanProcess; agent: string }> = [];
+    let started!: () => void;
+    const toolStarted = new Promise<void>((r) => (started = r));
+
+    const backend = makeBackend(async (o) => {
+      o.onPid?.(1000);
+      o.onUpdate?.({
+        sessionUpdate: 'tool_call',
+        toolCallId: 't1',
+        name: 'Bash',
+        status: 'in_progress',
+        rawInput: { command: 'sleep 999' },
+      });
+      started();
+      await new Promise<void>((_, rej) => o.signal.addEventListener('abort', () => rej(new Error('已取消')), { once: true }));
+      return { stopReason: 'end_turn', response: '', sessionId: 'bs-5', toolCalls: 0 };
+    });
+
+    let snapCall = 0;
+    // 工具调用之后启动的进程；会话初始化时就在的（MCP 服务等）启动时间早于第一次工具调用 → 排除
+    const late = Date.now() + 3_600_000;
+    const early = Date.now() - 3_600_000;
+    const snap1: ProcessInfo[] = [
+      { pid: 1000, ppid: 1, cmd: 'claude -p', startedAt: early },
+      { pid: 1001, ppid: 1000, cmd: 'bash -c sleep 999', startedAt: late },
+      { pid: 1002, ppid: 1001, cmd: 'sleep 999', startedAt: late },
+      { pid: 1003, ppid: 1000, cmd: 'short-helper', startedAt: late },
+      { pid: 1004, ppid: 1000, cmd: 'will-be-reused', startedAt: late },
+      { pid: 1005, ppid: 1000, cmd: 'mcp-server', startedAt: early },
+      { pid: 1006, ppid: 1000, cmd: 'no-start-time' },
+      { pid: 2000, ppid: 1, cmd: 'unrelated' },
+    ];
+    const snap2: ProcessInfo[] = [
+      { pid: 1000, ppid: 1, cmd: 'claude -p' }, // 后端自身必须排除
+      { pid: 1002, ppid: 1, cmd: 'sleep 999' }, // 即使父进程 1001 已退、被重新托管到 1，仍存活 → 孤儿
+      { pid: 1004, ppid: 1, cmd: 'different-cmd-reused-pid' }, // PID 复用但 cmd 不同 → 排除
+      { pid: 1005, ppid: 1000, cmd: 'mcp-server' }, // 第一次工具调用前就在 → 排除
+      { pid: 1006, ppid: 1000, cmd: 'no-start-time' }, // 取不到启动时间 → 不报
+      { pid: 2000, ppid: 1, cmd: 'unrelated' },
+    ];
+
+    const jobs = mkJobs({
+      orphanCheckDelayMs: 10_000,
+      listProcesses: async () => (snapCall++ === 0 ? snap1 : snap2),
+      onOrphans: (o, agent) => reported.push({ o, agent }),
+    });
+
+    await jobs.callTool(
+      'delegate',
+      { agent: 'implement', description: 'bg', prompt: 'start server', run_in_background: true },
+      makeCtx(backend),
+      'tu-orp',
+      new AbortController().signal,
+    );
+    await toolStarted;
+
+    jobs.stopByToolUse('tu-orp');
+    // 让第一次快照完成并注册 10s 定时器
+    await vi.advanceTimersByTimeAsync(1);
+    expect(reported).toHaveLength(0);
+
+    // 10 秒后二次快照
+    now += 10_000;
+    await vi.advanceTimersByTimeAsync(10_000);
+
+    expect(reported).toHaveLength(1);
+    expect(reported[0]).toEqual({
+      agent: 'implement',
+      o: {
+        jobId: 'tu-orp',
+        sessionId: 'sess-1',
+        at: now,
+        procs: [{ pid: 1002, ppid: 1001, cmd: 'sleep 999' }],
+      },
+    });
+  });
+
+  it('孤儿检测：正常 done 且无 cancelled/backgrounded 不检查；池化后端非独占进程跳过检查', async () => {
+    vi.useFakeTimers();
+    const listProcs = vi.fn(async (): Promise<ProcessInfo[]> => [
+      { pid: 500, ppid: 1, cmd: 'acp' },
+      { pid: 501, ppid: 500, cmd: 'sleep 999' },
+    ]);
+    const onOrphans = vi.fn();
+
+    // 1) 正常完成且无 cancelled/backgrounded：不调用 listProcesses
+    const okBackend = makeBackend(async (o) => {
+      o.onPid?.(500);
+      return { stopReason: 'end_turn', response: 'done', sessionId: 's-ok', toolCalls: 0 };
+    });
+    const jobs = mkJobs({ orphanCheckDelayMs: 10_000, listProcesses: listProcs, onOrphans });
+    await jobs.callTool(
+      'delegate',
+      { agent: 'research', description: 'ok', prompt: 'ok', run_in_background: false },
+      makeCtx(okBackend),
+      'tu-ok',
+      new AbortController().signal,
+    );
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(listProcs).not.toHaveBeenCalled();
+
+    // 2) 池化后端有其他活跃会话（exclusive: false）→ 即使 stopped 也跳过
+    let started!: () => void;
+    const p = new Promise<void>((r) => (started = r));
+    const sharedBackend = makeBackend(
+      async (o) => {
+        o.onSession?.('acp-s1', 'default');
+        started();
+        await new Promise<void>((_, rej) => o.signal.addEventListener('abort', () => rej(new Error('已取消')), { once: true }));
+        return { stopReason: 'end_turn', response: '', sessionId: 'acp-s1', toolCalls: 0 };
+      },
+      {
+        processFor: () => ({ pid: 500, activeSessions: 2, exclusive: false }),
+      },
+    );
+    await jobs.callTool(
+      'delegate',
+      { agent: 'research', description: 'shared', prompt: 'shared', run_in_background: true },
+      makeCtx(sharedBackend),
+      'tu-shared',
+      new AbortController().signal,
+    );
+    await p;
+    jobs.stopByToolUse('tu-shared');
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(listProcs).not.toHaveBeenCalled();
+    expect(onOrphans).not.toHaveBeenCalled();
+  });
+});
+
+describe('AcpPool.processFor', () => {
+  it('返回会话所在常驻进程的 pid、activeSessions 与 exclusive', async () => {
+    class FakeChild extends EventEmitter {
+      pid = 4321;
+      stdin = new PassThrough();
+      stdout = new PassThrough();
+      stderr = new PassThrough();
+      constructor(private readonly onMsg: (m: any, c: FakeChild) => void) {
+        super();
+        let buf = '';
+        this.stdin.on('data', (d) => {
+          buf += d.toString();
+          for (;;) {
+            const idx = buf.indexOf('\n');
+            if (idx < 0) break;
+            const line = buf.slice(0, idx).trim();
+            buf = buf.slice(idx + 1);
+            if (line) this.onMsg(JSON.parse(line), this);
+          }
+        });
+      }
+      send(m: any) {
+        this.stdout.write(JSON.stringify(m) + '\n');
+      }
+    }
+
+    const promptResolvers = new Map<string, () => void>();
+    let seq = 0;
+    const flavor: AcpFlavor = {
+      id: 'test-acp',
+      label: 'TestACP',
+      spawnArgs: () => ['acp'],
+      notLoggedInMessage: () => 'not logged in',
+      parseModels: () => null,
+    };
+
+    const pool = new AcpPool({
+      flavor,
+      kill: () => {},
+      spawn: (() =>
+        new FakeChild((m, c) => {
+          if (m.method === 'initialize') c.send({ jsonrpc: '2.0', id: m.id, result: {} });
+          else if (m.method === 'session/new') c.send({ jsonrpc: '2.0', id: m.id, result: { sessionId: `sid-${++seq}` } });
+          else if (m.method === 'session/prompt') {
+            promptResolvers.set(m.params.sessionId, () => c.send({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } }));
+          }
+        })) as any,
+    });
+
+    try {
+      const s1Ready = new Promise<string>((r) => {
+        void pool.run({
+          binPath: '/fake/acp',
+          cwd: '/work',
+          prompt: 'p1',
+          signal: new AbortController().signal,
+          onSession: (sid) => r(sid),
+        });
+      });
+      const sid1 = await s1Ready;
+      await new Promise((r) => setTimeout(r, 10));
+      // 独占一个会话
+      expect(pool.processFor(sid1, 'default')).toEqual({ pid: 4321, activeSessions: 1, exclusive: true });
+
+      // 同一进程再跑第二个会话 → 不再独占
+      const s2Ready = new Promise<string>((r) => {
+        void pool.run({
+          binPath: '/fake/acp',
+          cwd: '/work',
+          prompt: 'p2',
+          signal: new AbortController().signal,
+          onSession: (sid) => r(sid),
+        });
+      });
+      const sid2 = await s2Ready;
+      await new Promise((r) => setTimeout(r, 10));
+      expect(pool.processFor(sid1, 'default')).toEqual({ pid: 4321, activeSessions: 2, exclusive: false });
+      expect(pool.processFor(sid2, 'default')).toEqual({ pid: 4321, activeSessions: 2, exclusive: false });
+
+      // 结束 sid2 → sid1 恢复独占
+      promptResolvers.get(sid2)?.();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(pool.processFor(sid1, 'default')).toEqual({ pid: 4321, activeSessions: 1, exclusive: true });
+
+      // 结束 sid1 → 两个都不再 busy，但会话仍在池里，exclusive 仍为 true（activeSessions = 0）
+      promptResolvers.get(sid1)?.();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(pool.processFor(sid1, 'default')).toEqual({ pid: 4321, activeSessions: 0, exclusive: true });
+    } finally {
+      pool.dispose();
+    }
+  });
+});

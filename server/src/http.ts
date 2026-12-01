@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
-import { EXEC_CODE_LIMIT, SKILL_MODES, SUBAGENT_MODES, isCosyeeSkill, isDelegateAccountGroup, snippetShell, type Account, type DelegateAccountGroup, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, isDelegateBackendId, type DelegateBackendId, type SubagentMode, type SubagentState, type LedgerBackend, type LedgerWindowKind, type SessionSummary, type SkillMode, type ToolProfilePatch, type ToolStats, type CompactStats, type PreviewInfo, type PriceTable, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings } from '@cosyee/shared';
+import { EXEC_CODE_LIMIT, SKILL_MODES, SUBAGENT_MODES, isCosyeeSkill, isDelegateAccountGroup, snippetShell, type Account, type DelegateAccountGroup, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, isDelegateBackendId, type DelegateBackendId, type SubagentMode, type SubagentState, type LedgerBackend, type LedgerWindowKind, type SessionSummary, type SkillMode, type ToolProfilePatch, type ToolStats, type CompactStats, type PreviewInfo, type PriceTable, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings, type EvolveApplyInput, type EvolveReportInput, type IssueKind, type IssueLayer, type IssueStatus } from '@cosyee/shared';
 import type { AgyAccounts } from './accounts/agy.js';
 import type { CodeBuddyAccounts } from './accounts/codebuddy.js';
 import type { DshAccounts } from './accounts/dsh.js';
@@ -45,6 +45,8 @@ import type { PackManager } from './pack/manager.js';
 import type { BrowserManager } from './browser/manager.js';
 import { elementTarget, elementText, toElement } from './browser/elements.js';
 import { SOCIAL_SITES, isSocialPlatform, loggedInFrom } from './browser/sites.js';
+import { EvolveValidationError } from './evolve/apply.js';
+import type { EvolveService } from './evolve/service.js';
 import { COMPACT_WINDOW_MAX, COMPACT_WINDOW_MIN, HttpError, SKILL_NAME_RE, TOOL_NAME_RE, AGENT_NAME_RE, parseSubagents, sanitizeCompactWindow } from './workspaces.js';
 
 export const BODY_LIMIT = 1024 * 1024;
@@ -119,6 +121,8 @@ export interface HttpDeps {
   packs?: Map<string, PackManager>;
   /** 社交平台风控冷却闸门（与视频模块共用）；不传则 sites 冷却为空，/api/browser/agent/sites/block 返回 503 */
   siteGate?: Pick<PlatformGate, 'status' | 'markBlocked'>;
+  /** 运行监控与自我优化服务（见 evolve/）；不传则 /api/evolve/* 与 /api/monitor/* 返回 404 */
+  evolve?: EvolveService;
   /** Tailscale HTTPS 入口（https://<机器名>.<tailnet>.ts.net），没有时 null */
   httpsUrl?: () => string | null;
 }
@@ -1017,6 +1021,175 @@ export function createHandler(deps: HttpDeps) {
 
   const packRoutes = packAgentRoutes(deps.packs ?? new Map());
 
+  const EVOLVE_STATUSES: ReadonlySet<string> = new Set<IssueStatus>(['open', 'resolved', 'ignored', 'archived']);
+  const EVOLVE_LAYERS: ReadonlySet<string> = new Set<IssueLayer>(['text', 'schema', 'config', 'script', 'code']);
+
+  async function evolveRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string, q: URLSearchParams): Promise<void> {
+    const evolve = deps.evolve;
+    if (!evolve) throw new HttpError(404, '未找到');
+
+    if (method === 'GET' && p === '/api/evolve/issues') {
+      const rawStatus = q.get('status');
+      let status: IssueStatus | undefined;
+      if (rawStatus !== null && rawStatus !== '') {
+        if (!EVOLVE_STATUSES.has(rawStatus)) throw new HttpError(400, 'status 不合法');
+        status = rawStatus as IssueStatus;
+      }
+      return sendJson(res, 200, { issues: evolve.issues.list(status), summary: evolve.issues.summary() });
+    }
+
+    const issueMatch = /^\/api\/evolve\/issues\/([^/]+)$/.exec(p);
+    if (method === 'POST' && issueMatch) {
+      const id = issueMatch[1]!;
+      if (!isSafe(id)) throw new HttpError(400, '问题 id 不合法');
+      const body = await readJson(req);
+      const hasStatus = body.status !== undefined;
+      const hasLayer = body.layer !== undefined;
+      if (!hasStatus && !hasLayer) throw new HttpError(400, '缺少 status 或 layer');
+      if (hasStatus && (typeof body.status !== 'string' || !EVOLVE_STATUSES.has(body.status))) {
+        throw new HttpError(400, 'status 不合法');
+      }
+      if (hasLayer && (typeof body.layer !== 'string' || !EVOLVE_LAYERS.has(body.layer))) {
+        throw new HttpError(400, 'layer 不合法');
+      }
+      if (!evolve.issues.get(id)) throw new HttpError(404, '问题不存在');
+      let updated = evolve.issues.get(id)!;
+      if (hasStatus) updated = evolve.issues.setStatus(id, body.status as IssueStatus) ?? updated;
+      if (hasLayer) updated = evolve.issues.setLayer(id, body.layer as IssueLayer) ?? updated;
+      return sendJson(res, 200, updated);
+    }
+
+    if (method === 'POST' && p === '/api/evolve/report') {
+      const body = await readJson(req);
+      if (typeof body.target !== 'string' || typeof body.kind !== 'string' || typeof body.title !== 'string') {
+        return sendJson(res, 400, { error: '缺少 target / kind / title' });
+      }
+      if (body.suggestion !== undefined && typeof body.suggestion !== 'string') {
+        return sendJson(res, 400, { error: 'suggestion 必须是字符串' });
+      }
+      if (body.severe !== undefined && typeof body.severe !== 'boolean') {
+        return sendJson(res, 400, { error: 'severe 必须是布尔值' });
+      }
+      if (body.evidence_note !== undefined && typeof body.evidence_note !== 'string') {
+        return sendJson(res, 400, { error: 'evidence_note 必须是字符串' });
+      }
+      if (body.sessionId !== undefined && typeof body.sessionId !== 'string') {
+        return sendJson(res, 400, { error: 'sessionId 必须是字符串' });
+      }
+      if (body.jobId !== undefined && typeof body.jobId !== 'string') {
+        return sendJson(res, 400, { error: 'jobId 必须是字符串' });
+      }
+      const input: EvolveReportInput = {
+        target: body.target,
+        kind: body.kind as IssueKind,
+        title: body.title,
+        ...(body.suggestion !== undefined ? { suggestion: body.suggestion } : {}),
+        ...(body.severe !== undefined ? { severe: body.severe } : {}),
+        ...(body.evidence_note !== undefined ? { evidence_note: body.evidence_note } : {}),
+        ...(body.sessionId !== undefined ? { sessionId: body.sessionId } : {}),
+        ...(body.jobId !== undefined ? { jobId: body.jobId } : {}),
+      };
+      try {
+        const issue = evolve.reportIssue(input);
+        return sendJson(res, 200, { ok: true, issue });
+      } catch (e) {
+        return sendJson(res, 400, { error: e instanceof Error ? e.message : String(e) });
+      }
+    }
+
+    if (method === 'GET' && p === '/api/evolve/list') {
+      const rawTarget = q.get('target');
+      const target = rawTarget && rawTarget.trim() ? rawTarget.trim() : undefined;
+      try {
+        return sendJson(res, 200, evolve.listForCli(target));
+      } catch (e) {
+        if (e instanceof EvolveValidationError) return sendJson(res, 400, { error: e.message });
+        throw e;
+      }
+    }
+
+    if (method === 'POST' && p === '/api/evolve/apply') {
+      const body = await readJson(req);
+      try {
+        const change = evolve.applyChanges(body as EvolveApplyInput);
+        return sendJson(res, 200, { ok: true, change });
+      } catch (e) {
+        if (e instanceof EvolveValidationError) {
+          return sendJson(res, 400, { error: e.message, ...(e.details?.length ? { details: e.details } : {}) });
+        }
+        throw e;
+      }
+    }
+
+    if (method === 'POST' && p === '/api/evolve/revert') {
+      const body = await readJson(req);
+      if (typeof body.changeId !== 'string' || !body.changeId.trim()) {
+        return sendJson(res, 400, { error: '缺少 changeId' });
+      }
+      try {
+        evolve.revertChange(body.changeId.trim());
+        return sendJson(res, 200, { ok: true });
+      } catch (e) {
+        if (e instanceof EvolveValidationError) {
+          return sendJson(res, 400, { error: e.message, ...(e.details?.length ? { details: e.details } : {}) });
+        }
+        throw e;
+      }
+    }
+
+    if (method === 'POST' && p === '/api/evolve/merge') {
+      const body = await readJson(req);
+      if (typeof body.file !== 'string' || !body.file.trim()) return sendJson(res, 400, { error: '缺少 file' });
+      if (typeof body.content !== 'string') return sendJson(res, 400, { error: '缺少 content' });
+      try {
+        evolve.mergeUpstream(body.file.trim(), body.content);
+        return sendJson(res, 200, { ok: true });
+      } catch (e) {
+        return sendJson(res, 400, {
+          error: e instanceof Error ? e.message : String(e),
+          ...(e instanceof EvolveValidationError && e.details?.length ? { details: e.details } : {}),
+        });
+      }
+    }
+
+    if (method === 'POST' && p === '/api/evolve/promote') {
+      const body = await readJson(req);
+      if (typeof body.file !== 'string' || !body.file.trim()) return sendJson(res, 400, { error: '缺少 file' });
+      try {
+        evolve.promote(body.file.trim());
+        return sendJson(res, 200, { ok: true });
+      } catch (e) {
+        return sendJson(res, 400, { error: e instanceof Error ? e.message : String(e) });
+      }
+    }
+
+    if (method === 'GET' && p === '/api/evolve/changes') {
+      return sendJson(res, 200, { changes: evolve.listChanges() });
+    }
+
+    if (method === 'GET' && p === '/api/monitor/stats') {
+      const rawSince = q.get('sinceMs');
+      let sinceMs: number | undefined;
+      if (rawSince !== null && rawSince !== '') {
+        const n = Number(rawSince);
+        if (!Number.isFinite(n) || n < 0) throw new HttpError(400, 'sinceMs 不合法');
+        sinceMs = n;
+      }
+      return sendJson(res, 200, evolve.monitor.stats(sinceMs));
+    }
+
+    if (method === 'POST' && p === '/api/monitor/kill') {
+      const body = await readJson(req);
+      if (!Array.isArray(body.pids) || !body.pids.every((n: unknown) => typeof n === 'number' && Number.isInteger(n) && n > 0)) {
+        throw new HttpError(400, 'pids 必须是正整数数组');
+      }
+      const killed = evolve.killOrphans(body.pids as number[]);
+      return sendJson(res, 200, { ok: true, killed });
+    }
+
+    throw new HttpError(404, '未找到');
+  }
+
   async function route(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
     const method = req.method ?? 'GET';
     const p = url.pathname;
@@ -1046,6 +1219,10 @@ export function createHandler(deps: HttpDeps) {
 
     if (p.startsWith('/api/video/')) {
       return videoRoutes(req, res, method, p, q);
+    }
+
+    if (p.startsWith('/api/evolve/') || p.startsWith('/api/monitor/')) {
+      return evolveRoutes(req, res, method, p, q);
     }
 
     if (PACK_AGENT_PREFIXES.some((prefix) => p.startsWith(prefix))) {
@@ -1319,7 +1496,7 @@ export function createHandler(deps: HttpDeps) {
       return sendJson(res, 200, { ok: true });
     }
 
-    // 开关内置 skill 的源码模式自我优化（仅源码模式可用，只接受 cosyee: 前缀）
+    // 开关内置 skill 的自我优化问题记录页脚（源码与服务模式均可用，只接受可优化的 cosyee: 前缀）
     if (method === 'POST' && p === '/api/skills/evolve') {
       const body = await readJson(req);
       if (typeof body.name !== 'string' || !SKILL_NAME_RE.test(body.name)) throw new HttpError(400, 'skill 名不合法');
@@ -1902,8 +2079,10 @@ export function createHandler(deps: HttpDeps) {
         return;
       }
       // 令牌放最前面：没带令牌的请求不暴露任何其它信息（请求头或 cookie 任一匹配即可）。
-      // Agent 令牌（x-cosyee-agent-token）只允许访问 /api/2fa/agent/*、/api/video/agent/*、/api/browser/agent/*、/api/delegate/agent/*、/api/offices/agent/* 与 /api/toolkit/agent/*，不能用于其它路由。
-      const isAgentRoute = AGENT_ROUTE_PREFIXES.some((prefix) => url.pathname.startsWith(prefix));
+      // Agent 令牌（x-cosyee-agent-token）只允许访问 /api/2fa/agent/*、/api/video/agent/*、/api/browser/agent/*、/api/delegate/agent/*、/api/offices/agent/*、/api/toolkit/agent/* 与 evolve 包装脚本路由，不能用于其它路由。
+      const isAgentRoute =
+        AGENT_ROUTE_PREFIXES.some((prefix) => url.pathname.startsWith(prefix)) ||
+        AGENT_EXACT_ROUTES.has(url.pathname);
       const agentHeader = req.headers['x-cosyee-agent-token'];
       if (isAgentRoute) {
         const agentOk = Boolean(deps.agentToken && tokenOk(agentHeader, deps.agentToken));
@@ -1941,6 +2120,13 @@ function isSafe(id: string): boolean {
 
 const PACK_AGENT_PREFIXES = ['/api/offices/agent/', '/api/toolkit/agent/'] as const;
 const AGENT_ROUTE_PREFIXES = ['/api/2fa/agent/', '/api/video/agent/', '/api/browser/agent/', '/api/delegate/agent/', ...PACK_AGENT_PREFIXES] as const;
+const AGENT_EXACT_ROUTES: ReadonlySet<string> = new Set([
+  '/api/evolve/report',
+  '/api/evolve/list',
+  '/api/evolve/apply',
+  '/api/evolve/merge',
+  '/api/evolve/revert',
+]);
 
 export type ParsedRange = { start: number; end: number } | 'invalid' | null;
 

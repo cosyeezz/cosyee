@@ -1,0 +1,13 @@
+.cz-evolve-entry { position: relative; }
+.cz-evolve-entry__dot {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--bg-sidebar);
+  animation: cz-evolve-dot-in 260ms var(--ease-out);
+}
+@keyframes cz-evolve-dot-in { from { transform: scale(0); } }

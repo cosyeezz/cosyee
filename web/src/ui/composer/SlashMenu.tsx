@@ -29,6 +29,7 @@ export function SlashMenu({ items, activeIndex, onHover, onPick }: SlashMenuProp
             onClick={() => onPick(it)}
           >
             <span className="cz-slash__name">/{it.name}</span>
+            {it.description && <span className="cz-slash__desc">{it.description}</span>}
             {it.group === 'skill' && <span className="cz-slash__tag">skill</span>}
           </div>
         </div>

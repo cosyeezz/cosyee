@@ -1,0 +1,373 @@
+// 运行监控、问题清单与优化执行服务的统一编排层。
+// 职责：
+// - 持有 Monitor（30s 慢调用扫描）与 IssueStore（去重、阈值推送、自动归档）
+// - 注册委派覆盖文件校验失败的上报回调
+// - 把 Monitor 的可靠信号（排除等待类工具）升级为内置对象的问题
+// - 封装 apply / revert / list / merge / promote / killOrphans 供 HTTP 与后续埋点调用
+import path from 'node:path';
+import type {
+  Evidence,
+  EvolveApplyInput,
+  EvolveChange,
+  EvolveIssue,
+  EvolveListResult,
+  EvolveReportInput,
+  EvolveTarget,
+  EvolveTargetSummary,
+  OrphanProcess,
+  ServerMsg,
+  ToolCallRecord,
+} from '@cosyee/shared';
+import { killTree } from '../claude/bin.js';
+import { evolveConfig, setOverrideIssueReporter } from '../delegate/texts.js';
+import {
+  applyChanges as doApplyChanges,
+  listChanges as doListChanges,
+  listForCli as doListForCli,
+  mergeUpstream as doMergeUpstream,
+  promote as doPromote,
+  readFileInfo,
+  revertChange as doRevertChange,
+} from './apply.js';
+import { IssueStore } from './issues.js';
+import { Monitor, type MonitorSignal } from './monitor.js';
+import { isBuiltinTarget, targetFiles, targetLabel } from './targets.js';
+import { pendingUpstream } from './userAssets.js';
+
+export interface EvolveServiceOptions {
+  dataHome: string;
+  sourceMode: () => boolean;
+  broadcast: (msg: ServerMsg) => void;
+  now?: () => number;
+}
+
+/** 天生需要长时间等待用户输入 / 后台任务 / 权限确认的工具 */
+const WAIT_TOOLS: ReadonlySet<string> = new Set([
+  'AskUserQuestion',
+  'ExitPlanMode',
+  'EnterPlanMode',
+  'Monitor',
+  'TaskStop',
+  'TaskOutput',
+  'Sleep',
+  'Agent',
+  'Task',
+  'PermissionRequest',
+  'RequestPermission',
+]);
+
+const PERMISSION_TOOL_RE = /permission|can_use_tool/i;
+const PERMISSION_SUMMARY_RE = /\b(?:waiting[_ ]for[_ ]permission|permission_prompt|can_use_tool)\b|\[waiting_permission\]/i;
+const BASH_TOOL_RE = /^(?:Bash|Shell)$/i;
+const RUN_IN_BG_RE = /\brun_in_background\b/i;
+
+/**
+ * 是否为本来就长时间等待的工具调用（慢调用 / 卡住检测应排除，后续埋点也会复用）。
+ * 排除：主会话 mcp__cosyee__delegate*、AskUserQuestion、ExitPlanMode、等待权限确认、
+ * Monitor/TaskStop 等等待类工具、带 run_in_background 的 Bash。
+ */
+export function isWaitTool(tool: string, summary = ''): boolean {
+  if (!tool) return false;
+  if (tool.startsWith('mcp__cosyee__delegate')) return true;
+  if (WAIT_TOOLS.has(tool)) return true;
+  if (PERMISSION_TOOL_RE.test(tool)) return true;
+  if (summary && PERMISSION_SUMMARY_RE.test(summary)) return true;
+  if (BASH_TOOL_RE.test(tool) && summary && RUN_IN_BG_RE.test(summary)) return true;
+  return false;
+}
+
+const SKILL_DIR_RE = /claude-plugin[/\\]skills[/\\]([a-z0-9-]+)[/\\]/i;
+const SKILL_BIN_RE = /claude-plugin[/\\]bin[/\\]cosyee-([a-z0-9-]+?)(?:\.mjs)?(?=$|[\s"'`;&|)])/i;
+const SKILL_PACK_RE = /claude-plugin[/\\]packs[/\\]([a-z0-9-]+)[/\\]/i;
+
+/** 从主会话工具调用摘要里归因内置 skill（仅认 claude-plugin 下的 skills / bin / packs 路径） */
+export function skillTargetFromSummary(summary: string): EvolveTarget | null {
+  if (!summary) return null;
+  for (const re of [SKILL_DIR_RE, SKILL_BIN_RE, SKILL_PACK_RE]) {
+    const m = re.exec(summary);
+    if (!m) continue;
+    const candidate = `skill:cosyee:${m[1]!.toLowerCase()}`;
+    if (isBuiltinTarget(candidate)) return candidate;
+  }
+  return null;
+}
+
+const EMPTY_UPSTREAM = new Map<string, { base: string; next: string }>();
+
+function pickCall(c: ToolCallRecord): Pick<ToolCallRecord, 'tool' | 'summary' | 'durationMs' | 'status'> {
+  return {
+    tool: c.tool,
+    summary: c.summary,
+    ...(c.durationMs !== undefined ? { durationMs: c.durationMs } : {}),
+    status: c.status,
+  };
+}
+
+function clipTitlePart(s: string, max = 80): string {
+  const flat = s.replace(/\s+/g, ' ').trim();
+  return flat.length > max ? `${flat.slice(0, max)}…` : flat;
+}
+
+function formatDuration(ms: number): string {
+  if (ms >= 60_000) return `${Math.round(ms / 60_000)}m`;
+  return `${Math.round(ms / 1000)}s`;
+}
+
+function targetOfCall(call: ToolCallRecord): EvolveTarget | null {
+  if (call.scope === 'delegate') {
+    if (!call.agent) return null;
+    const t = `agent:${call.agent}`;
+    return isBuiltinTarget(t) ? t : null;
+  }
+  return skillTargetFromSummary(call.summary);
+}
+
+export class EvolveService {
+  readonly monitor: Monitor;
+  readonly issues: IssueStore;
+  readonly changesDir: string;
+  private readonly now: () => number;
+  private closed = false;
+
+  constructor(private readonly opts: EvolveServiceOptions) {
+    this.now = opts.now ?? Date.now;
+    this.changesDir = path.join(opts.dataHome, 'evolve', 'changes');
+
+    this.issues = new IssueStore({
+      file: path.join(opts.dataHome, 'evolve', 'issues.json'),
+      config: () => evolveConfig().issues,
+      now: this.now,
+      isBuiltinTarget,
+      targetLabel,
+      sourceMode: opts.sourceMode,
+      targetInfo: (t) => this.buildTargetInfo(t),
+      onSummary: (summary) => opts.broadcast({ t: 'evolve', summary }),
+    });
+
+    this.monitor = new Monitor({
+      dir: path.join(opts.dataHome, 'monitor'),
+      config: () => evolveConfig().monitor,
+      now: this.now,
+      onSignal: (s) => this.onSignal(s),
+    });
+
+    setOverrideIssueReporter((info) => {
+      if (this.closed || !isBuiltinTarget(info.target)) return;
+      this.issues.report({
+        target: info.target,
+        kind: 'invalid_override',
+        severe: true,
+        title: info.title,
+        evidence: { at: this.now(), sessionId: '', note: info.note },
+      });
+    });
+
+    this.monitor.startTimer();
+  }
+
+  /** 主动上报一条内置对象问题（/api/evolve/report 与 report_issue 工具用） */
+  reportIssue(input: EvolveReportInput): EvolveIssue {
+    const evidence: Evidence | undefined =
+      input.evidence_note || input.sessionId || input.jobId
+        ? {
+            at: this.now(),
+            sessionId: input.sessionId ?? '',
+            ...(input.jobId ? { jobId: input.jobId } : {}),
+            ...(input.evidence_note ? { note: input.evidence_note } : {}),
+          }
+        : undefined;
+    return this.issues.report({
+      target: input.target,
+      kind: input.kind,
+      title: input.title,
+      suggestion: input.suggestion,
+      severe: input.severe,
+      evidence,
+    });
+  }
+
+  /** 记录委派结束后残留的孤儿进程，并在 agent 为内置类型时记一条严重问题 */
+  reportOrphans(o: OrphanProcess, agent?: string): void {
+    this.monitor.noteOrphans(o);
+    if (!o.procs.length || !agent) return;
+    const target = `agent:${agent}`;
+    if (!isBuiltinTarget(target)) return;
+    const desc = o.procs.map((p) => `${p.pid}: ${p.cmd}`).join('; ');
+    this.issues.report({
+      target,
+      kind: 'orphan',
+      severe: true,
+      title: '委派结束后残留孤儿进程',
+      evidence: {
+        at: o.at,
+        sessionId: o.sessionId,
+        jobId: o.jobId,
+        note: desc.slice(0, 500),
+      },
+    });
+  }
+
+  listForCli(target?: string): EvolveListResult {
+    return doListForCli(this.issues, target);
+  }
+
+  applyChanges(input: EvolveApplyInput): EvolveChange {
+    return doApplyChanges(input, this.issues, { changesDir: this.changesDir, now: this.now });
+  }
+
+  revertChange(changeId: string): EvolveChange {
+    return doRevertChange(changeId, this.issues, { changesDir: this.changesDir, now: this.now });
+  }
+
+  listChanges(): EvolveChange[] {
+    return doListChanges(this.changesDir);
+  }
+
+  mergeUpstream(file: string, content: string): void {
+    doMergeUpstream(file, content);
+  }
+
+  promote(file: string): void {
+    doPromote(file);
+  }
+
+  /** 只允许杀 monitor.orphans() 里记录过的孤儿进程 PID，杀完从孤儿列表移除 */
+  killOrphans(pids: readonly number[], killFn: (pid: number) => void = killTree): number[] {
+    const allowed = new Set<number>();
+    for (const o of this.monitor.orphans()) {
+      for (const p of o.procs) allowed.add(p.pid);
+    }
+    const killed: number[] = [];
+    const seen = new Set<number>();
+    for (const pid of pids) {
+      if (!Number.isInteger(pid) || pid <= 0 || seen.has(pid) || !allowed.has(pid)) continue;
+      seen.add(pid);
+      killFn(pid);
+      killed.push(pid);
+    }
+    if (killed.length) this.monitor.clearOrphan(killed);
+    return killed;
+  }
+
+  close(): Promise<void> {
+    this.closed = true;
+    setOverrideIssueReporter(null);
+    this.monitor.stopTimer();
+    return this.issues.flush();
+  }
+
+  private onSignal(s: MonitorSignal): void {
+    switch (s.type) {
+      case 'slow':
+      case 'stuck': {
+        const call = s.call;
+        if (isWaitTool(call.tool, call.summary)) return;
+        const target = targetOfCall(call);
+        if (!target) return;
+        const severe = s.type === 'stuck';
+        const elapsed = call.durationMs ?? Math.max(0, this.now() - call.startedAt);
+        const detail = clipTitlePart(call.summary);
+        const prefix = severe ? '调用卡住' : '慢调用';
+        const title = detail ? `${prefix} (${call.tool}): ${detail}` : `${prefix}: ${call.tool}`;
+        this.issues.report({
+          target,
+          kind: severe ? 'stuck' : 'slow_call',
+          severe,
+          title,
+          evidence: {
+            at: this.now(),
+            sessionId: call.sessionId,
+            ...(call.jobId ? { jobId: call.jobId } : {}),
+            calls: [pickCall(call)],
+            note: `已运行 ${formatDuration(elapsed)}`,
+          },
+        });
+        return;
+      }
+      case 'repeat_cmd': {
+        const ref = s.calls[s.calls.length - 1];
+        if (!ref || isWaitTool(ref.tool, ref.summary)) return;
+        const target = targetOfCall(ref);
+        if (!target) return;
+        const detail = clipTitlePart(ref.summary);
+        this.issues.report({
+          target,
+          kind: 'repeat_cmd',
+          severe: false,
+          title: detail ? `重复执行命令 (${ref.tool}): ${detail}` : `重复调用工具: ${ref.tool}`,
+          evidence: {
+            at: this.now(),
+            sessionId: ref.sessionId,
+            ...(ref.jobId ? { jobId: ref.jobId } : {}),
+            calls: s.calls.map(pickCall),
+            note: `相同命令连续或多次执行 ${s.calls.length} 次`,
+          },
+        });
+        return;
+      }
+      case 'retry_loop': {
+        const ref = s.calls[s.calls.length - 1];
+        if (!ref || isWaitTool(ref.tool, ref.summary)) return;
+        const target = targetOfCall(ref);
+        if (!target) return;
+        const errPart = clipTitlePart(ref.error ?? ref.summary);
+        this.issues.report({
+          target,
+          kind: 'retry_loop',
+          severe: s.calls.length >= 3,
+          title: errPart ? `同类错误反复重试 (${ref.tool}): ${errPart}` : `反复失败重试: ${ref.tool}`,
+          evidence: {
+            at: this.now(),
+            sessionId: ref.sessionId,
+            ...(ref.jobId ? { jobId: ref.jobId } : {}),
+            calls: s.calls.map(pickCall),
+            ...(ref.error ? { note: ref.error } : {}),
+          },
+        });
+        return;
+      }
+      case 'redelegated': {
+        this.issues.report({
+          target: 'delegate:guidance',
+          kind: 'redelegated',
+          severe: false,
+          title: '短时间内重复委派相似任务',
+          evidence: {
+            at: this.now(),
+            sessionId: s.sessionId,
+            jobId: s.jobId,
+            note: `与先前任务 ${s.prevJobId} 高度相似`,
+          },
+        });
+        return;
+      }
+    }
+  }
+
+  private buildTargetInfo(target: EvolveTarget): Partial<EvolveTargetSummary> {
+    const files = targetFiles(target);
+    const fileSet = new Set(files);
+    const upstreamPending = pendingUpstream()
+      .filter((u) => fileSet.has(u.file))
+      .map((u) => u.file);
+
+    let current = 0;
+    let factory = 0;
+    let limit = 0;
+    let hasText = false;
+    for (const file of files) {
+      if (file.endsWith('.json')) continue;
+      const info = readFileInfo(file, target, EMPTY_UPSTREAM);
+      if (!info) continue;
+      hasText = true;
+      current += info.chars;
+      factory += info.factoryChars;
+      limit += info.charLimit;
+    }
+
+    return {
+      ...(hasText ? { chars: { current, factory, limit } } : {}),
+      ...(upstreamPending.length ? { upstreamPending } : {}),
+    };
+  }
+}

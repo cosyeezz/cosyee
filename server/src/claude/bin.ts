@@ -242,3 +242,147 @@ export function killTreeSync(pid: number): void {
     } catch { /* ignore */ }
   }
 }
+
+export interface ProcessInfo {
+  pid: number;
+  ppid: number;
+  cmd: string;
+  /** 进程启动时间（epoch 毫秒）；取不到时缺省 */
+  startedAt?: number;
+}
+
+/** 解析 Windows `Get-CimInstance Win32_Process | Select ProcessId,ParentProcessId,CommandLine | ConvertTo-Json` 输出 */
+export function parseWinProcessJson(raw: string): ProcessInfo[] {
+  const text = raw.replace(/^\uFEFF/, '').trim();
+  if (!text) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return [];
+  }
+  const items = Array.isArray(parsed) ? parsed : parsed && typeof parsed === 'object' ? [parsed] : [];
+  const out: ProcessInfo[] = [];
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const pid = Number(rec.ProcessId);
+    const ppid = Number(rec.ParentProcessId);
+    if (!Number.isInteger(pid) || pid <= 0 || !Number.isInteger(ppid) || ppid < 0) continue;
+    const cmd = typeof rec.CommandLine === 'string' ? rec.CommandLine.trim() : '';
+    const started = Number(rec.StartMs);
+    out.push({ pid, ppid, cmd, ...(rec.StartMs != null && Number.isFinite(started) && started > 0 ? { startedAt: started } : {}) });
+  }
+  return out;
+}
+
+/** ps 的 etime 格式 [[dd-]hh:]mm:ss → 毫秒；不是该格式返回 null */
+export function parseEtime(s: string): number | null {
+  const m = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/.exec(s);
+  if (!m) return null;
+  const n = (x: string | undefined) => Number(x ?? 0);
+  return (((n(m[1]) * 24 + n(m[2])) * 60 + n(m[3])) * 60 + n(m[4])) * 1000;
+}
+
+/** 解析类 Unix `ps -A -o pid=,ppid=,etime=,command=` 输出（也兼容不带 etime 的格式） */
+export function parsePsOutput(raw: string, now = Date.now()): ProcessInfo[] {
+  const out: ProcessInfo[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const m = /^\s*(\d+)\s+(\d+)(?:\s+(.*))?$/.exec(line);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    const ppid = Number(m[2]);
+    if (!Number.isInteger(pid) || pid <= 0 || !Number.isInteger(ppid) || ppid < 0) continue;
+    let cmd = (m[3] ?? '').trim();
+    let startedAt: number | undefined;
+    const sp = /^(\S+)(?:\s+(.*))?$/.exec(cmd);
+    const elapsed = sp ? parseEtime(sp[1]!) : null;
+    if (sp && elapsed !== null) {
+      startedAt = now - elapsed;
+      cmd = (sp[2] ?? '').trim();
+    }
+    out.push({ pid, ppid, cmd, ...(startedAt !== undefined ? { startedAt } : {}) });
+  }
+  return out;
+}
+
+/** 在进程快照里从 rootPid 往下递归收集全部子孙进程（不含 rootPid 本身，防环） */
+export function collectDescendants(rootPid: number, procs: readonly ProcessInfo[]): ProcessInfo[] {
+  if (!Number.isInteger(rootPid) || rootPid <= 0) return [];
+  const children = new Map<number, ProcessInfo[]>();
+  for (const p of procs) {
+    let list = children.get(p.ppid);
+    if (!list) children.set(p.ppid, (list = []));
+    list.push(p);
+  }
+  const visited = new Set<number>([rootPid]);
+  const out: ProcessInfo[] = [];
+  const queue: number[] = [rootPid];
+  for (let i = 0; i < queue.length; i++) {
+    const cur = queue[i]!;
+    const kids = children.get(cur);
+    if (!kids) continue;
+    for (const k of kids) {
+      if (visited.has(k.pid)) continue;
+      visited.add(k.pid);
+      out.push(k);
+      queue.push(k.pid);
+    }
+  }
+  return out;
+}
+
+function execStdout(cmd: string, args: string[], timeoutMs: number): Promise<string | null> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let out = '';
+    let child: ReturnType<typeof spawn>;
+    const finish = (v: string | null) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(v);
+    };
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      child = spawn(cmd, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    } catch {
+      finish(null);
+      return;
+    }
+    timer = setTimeout(() => {
+      try {
+        child.kill();
+      } catch { /* ignore */ }
+      finish(null);
+    }, timeoutMs);
+    timer.unref?.();
+    child.stdout?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk: string) => {
+      out += chunk;
+    });
+    child.on('error', () => finish(null));
+    child.on('close', (code) => finish(code === 0 ? out : null));
+  });
+}
+
+/** 取当前系统全部进程快照；失败或超时返回空数组 */
+export async function listProcesses(timeoutMs = 8000): Promise<ProcessInfo[]> {
+  if (process.platform === 'win32') {
+    const script =
+      '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ' +
+      'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CommandLine,' +
+      "@{n='StartMs';e={ if ($_.CreationDate) { [DateTimeOffset]::new($_.CreationDate).ToUnixTimeMilliseconds() } }} | ConvertTo-Json -Compress";
+    const raw = await execStdout('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], timeoutMs);
+    return raw ? parseWinProcessJson(raw) : [];
+  }
+  const raw = await execStdout('ps', ['-A', '-o', 'pid=,ppid=,etime=,command='], timeoutMs);
+  return raw ? parsePsOutput(raw) : [];
+}
+
+/** 收集指定 pid 的全部子孙进程（不含 pid 本身）；失败或超时返回空数组 */
+export async function listDescendants(pid: number, timeoutMs = 8000): Promise<ProcessInfo[]> {
+  if (!Number.isInteger(pid) || pid <= 0) return [];
+  const procs = await listProcesses(timeoutMs);
+  return collectDescendants(pid, procs);
+}

@@ -1,15 +1,21 @@
 // Cosyee 自己充当进程内（SDK 类型）MCP 服务器 "cosyee"，提供 delegate 系列工具。
 // claude CLI 经 control_request(mcp_message) 把 JSON-RPC 转给我们，runner 负责收发，这里只管协议层；
 // 工具逻辑与任务状态在 DelegateJobs（jobs.ts，由 Manager 持有，比 runner / CLI 进程活得久）。
-import { DELEGATE_ROUTE_SUBTYPE } from '@cosyee/shared';
+import { DELEGATE_ROUTE_SUBTYPE, type IssueKind } from '@cosyee/shared';
+import type { EvolveService } from '../evolve/service.js';
+import { BUILTIN_AGENT_NAMES, isBuiltinTarget, OWN_TOOL_NAMES, REPORT_ISSUE_TOOL, SKILL_DIR_BY_NAME } from '../evolve/targets.js';
 import type { Json } from '../transcript.js';
 import { BUILTIN_AGENTS, type DelegateAgent, listAgents } from './agents.js';
 import type { BackendResult, BackendRunOptions } from './backend.js';
 import type { DelegateCtx, DelegateJobs } from './jobs.js';
+import { applySchemaOverride, type ToolDef } from './schemaOverride.js';
+import { guidanceTemplate, reportInvalidToolOverride, toolOverrides } from './texts.js';
 
 export const MCP_SERVER = 'cosyee';
 export const DELEGATE_TOOL_NAME = 'mcp__cosyee__delegate';
 export const REQUEST_COMPACTION_TOOL_NAME = 'mcp__cosyee__request_compaction';
+export const REPORT_ISSUE_TOOL_NAME = 'mcp__cosyee__report_issue';
+export { REPORT_ISSUE_TOOL };
 
 /** 直接加载，不经 ToolSearch */
 const ALWAYS_LOAD = { 'anthropic/alwaysLoad': true };
@@ -34,50 +40,64 @@ export const REQUEST_COMPACTION_TOOL = {
 
 const FEATURED_AGENTS = ['research', 'verify', 'implement'] as const;
 
-export function delegateTool(agents: DelegateAgent[]) {
+/** delegate 的 agent 参数描述里由代码展开成可用类型列表的占位符（覆盖时必须保留） */
+export const AGENT_LIST_PLACEHOLDER = '{{AGENT_LIST}}';
+const AGENT_DESC_LISTED = [
+  'Which agent runs it, by name. Required for a new task (no default); omit when continuing with conversation_id to keep its agent. Choose by what the task needs:',
+  AGENT_LIST_PLACEHOLDER,
+  'Other agents: see delegate_agents.',
+].join('\n');
+const AGENT_DESC_PLAIN =
+  'Which agent runs it, by name. Required for a new task (no default); omit when continuing with conversation_id to keep its agent. See delegate_agents for the available agents.';
+
+/** delegate 的出厂定义（agent 描述是带占位符的模板）：覆盖按它校验 */
+const DELEGATE_TOOL_BASE = {
+  name: 'delegate',
+  description: [
+    'Launch a delegate agent on a self-contained task in the same directory. It can read and edit files and run commands there.',
+    '',
+    '- It starts cold and cannot see this conversation, so the prompt must be complete.',
+    '- A new call starts fresh. To continue an earlier one with its context intact, use delegate_send.',
+    "- The agent's final reply is not shown to the user: relay what matters, and review what it changed yourself.",
+    '- Runs in the background by default: the call returns a conversation_id at once, so carry on with other work (or end your turn if there is none). On completion a <delegate-notification> with a result_id arrives automatically; read it with delegate_result when you are ready for it.',
+    '- Independent delegates launched in the same message run in parallel.',
+    '- Pass run_in_background: false only when your very next action depends on the result and nothing else could usefully happen meanwhile; the call then blocks and returns the final reply.',
+    "- Never fabricate or predict a pending delegate's result. If the user asks before it arrives, say it is still running.",
+    '- Delegates share your working tree: do not edit the files a background one is working on, and give parallel delegates disjoint files.',
+  ].join('\n'),
+  inputSchema: {
+    type: 'object',
+    properties: {
+      description: { type: 'string', description: 'Short 3-6 word label shown in the UI' },
+      prompt: { type: 'string', description: 'Complete, self-contained instructions: the goal, the relevant files and any not to touch, acceptance criteria, and what to report back' },
+      agent: { type: 'string', description: AGENT_DESC_LISTED },
+      conversation_id: { type: 'string', description: 'Continue an earlier delegate conversation instead of starting fresh' },
+      run_in_background: { type: 'boolean', description: 'Default true: return at once and get notified when the task finishes. false blocks until it is done' },
+      skills: {
+        type: 'array',
+        items: { type: 'string' },
+        description:
+          "Skills to give the delegate, by the names you know them by. Each one's instructions are appended to the first message of a new delegate conversation (ignored when continuing an existing one). The delegate has no other skills, so pass any the task needs",
+      },
+    },
+    required: ['description', 'prompt'],
+  },
+  annotations: READ_ONLY,
+  _meta: ALWAYS_LOAD,
+};
+
+/** base：出厂定义，或套过覆盖的同结构定义 */
+export function delegateTool(agents: DelegateAgent[], base: typeof DELEGATE_TOOL_BASE = DELEGATE_TOOL_BASE) {
   const featured = FEATURED_AGENTS.map((name) => agents.find((a) => a.name === name)).filter(
     (a): a is DelegateAgent => !!a,
   );
-  const agentDesc = featured.length
-    ? [
-        'Which agent runs it, by name. Required for a new task (no default); omit when continuing with conversation_id to keep its agent. Choose by what the task needs:',
-        ...featured.map((a) => `- ${a.name}: ${a.description}`),
-        'Other agents: see delegate_agents.',
-      ].join('\n')
-    : 'Which agent runs it, by name. Required for a new task (no default); omit when continuing with conversation_id to keep its agent. See delegate_agents for the available agents.';
+  const agent = base.inputSchema.properties.agent;
+  const description = featured.length
+    ? agent.description.replace(AGENT_LIST_PLACEHOLDER, () => featured.map((a) => `- ${a.name}: ${a.description}`).join('\n'))
+    : AGENT_DESC_PLAIN;
   return {
-    name: 'delegate',
-    description: [
-      'Launch a delegate agent on a self-contained task in the same directory. It can read and edit files and run commands there.',
-      '',
-      '- It starts cold and cannot see this conversation, so the prompt must be complete.',
-      '- A new call starts fresh. To continue an earlier one with its context intact, use delegate_send.',
-      "- The agent's final reply is not shown to the user: relay what matters, and review what it changed yourself.",
-      '- Runs in the background by default: the call returns a conversation_id at once, so carry on with other work (or end your turn if there is none). On completion a <delegate-notification> with a result_id arrives automatically; read it with delegate_result when you are ready for it.',
-      '- Independent delegates launched in the same message run in parallel.',
-      '- Pass run_in_background: false only when your very next action depends on the result and nothing else could usefully happen meanwhile; the call then blocks and returns the final reply.',
-      "- Never fabricate or predict a pending delegate's result. If the user asks before it arrives, say it is still running.",
-      '- Delegates share your working tree: do not edit the files a background one is working on, and give parallel delegates disjoint files.',
-    ].join('\n'),
-    inputSchema: {
-      type: 'object',
-      properties: {
-        description: { type: 'string', description: 'Short 3-6 word label shown in the UI' },
-        prompt: { type: 'string', description: 'Complete, self-contained instructions: the goal, the relevant files and any not to touch, acceptance criteria, and what to report back' },
-        agent: { type: 'string', description: agentDesc },
-        conversation_id: { type: 'string', description: 'Continue an earlier delegate conversation instead of starting fresh' },
-        run_in_background: { type: 'boolean', description: 'Default true: return at once and get notified when the task finishes. false blocks until it is done' },
-        skills: {
-          type: 'array',
-          items: { type: 'string' },
-          description:
-            "Skills to give the delegate, by the names you know them by. Each one's instructions are appended to the first message of a new delegate conversation (ignored when continuing an existing one). The delegate has no other skills, so pass any the task needs",
-        },
-      },
-      required: ['description', 'prompt'],
-    },
-    annotations: READ_ONLY,
-    _meta: ALWAYS_LOAD,
+    ...base,
+    inputSchema: { ...base.inputSchema, properties: { ...base.inputSchema.properties, agent: { ...agent, description } } },
   };
 }
 
@@ -224,11 +244,83 @@ export interface CosyeeMcpExtraTool {
   call(args: Json, meta: { toolUseId: string | undefined }): Promise<Json>;
 }
 
+function validReportTargetsHint(): string {
+  const skills = Object.keys(SKILL_DIR_BY_NAME)
+    .map((n) => `skill:cosyee:${n}`)
+    .join(', ');
+  const agents = BUILTIN_AGENT_NAMES.map((n) => `agent:${n}`).join(', ');
+  const tools = OWN_TOOL_NAMES.map((n) => `tool:${n}`).join(', ');
+  return [
+    'Valid built-in targets:',
+    `- Skills: ${skills}`,
+    `- Agents: ${agents}`,
+    '- Delegate: delegate:guidance, delegate:progress, config:delegate',
+    `- Tools: ${tools}`,
+  ].join('\n');
+}
+
+/** 构造 report_issue 额外工具（延迟加载，不含 ALWAYS_LOAD；供 Runner 注册到 CosyeeMcp.extra） */
+export function createReportIssueTool(
+  evolve: Pick<EvolveService, 'reportIssue'> | undefined,
+  sessionId: string,
+): CosyeeMcpExtraTool {
+  return {
+    def: REPORT_ISSUE_TOOL as unknown as Json,
+    call: async (args) => {
+      if (!evolve) return toolError('Issue reporting service is not available.');
+      const target = typeof args?.target === 'string' ? args.target.trim() : '';
+      if (!isBuiltinTarget(target)) {
+        return toolError(
+          `Invalid target "${target}". Only built-in targets can be reported (not third-party skills/tools or evolve itself).\n${validReportTargetsHint()}`,
+        );
+      }
+      const kind = typeof args?.kind === 'string' ? args.kind.trim() : '';
+      const title = typeof args?.title === 'string' ? args.title.trim() : '';
+      const suggestion = typeof args?.suggestion === 'string' && args.suggestion.trim() ? args.suggestion.trim() : undefined;
+      const severe = typeof args?.severe === 'boolean' ? args.severe : undefined;
+      const evidence_note =
+        typeof args?.evidence_note === 'string' && args.evidence_note.trim() ? args.evidence_note.trim() : undefined;
+      const issue = evolve.reportIssue({
+        target,
+        kind: kind as IssueKind,
+        title,
+        ...(suggestion !== undefined ? { suggestion } : {}),
+        ...(severe !== undefined ? { severe } : {}),
+        ...(evidence_note !== undefined ? { evidence_note } : {}),
+        sessionId,
+      });
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Recorded issue ${issue.id} for ${issue.target} (kind: ${issue.kind}, count: ${issue.count}${issue.severe ? ', severe' : ''}).`,
+          },
+        ],
+      };
+    },
+  };
+}
+
+/** 套上 tools.json 里这个工具的覆盖；没有覆盖或覆盖不合法（上报）时用原定义 */
+function overridden<T>(base: T, overrides: Record<string, unknown>, placeholders?: string[]): T {
+  const def = base as unknown as ToolDef;
+  if (!Object.hasOwn(overrides, def.name)) return base;
+  const r = applySchemaOverride(def, overrides[def.name], placeholders ? { placeholders } : {});
+  if (r.ok) return r.tool as unknown as T;
+  reportInvalidToolOverride(def.name, r.errors);
+  return base;
+}
+
 export class CosyeeMcp {
   private readonly jobs: DelegateJobs;
   private readonly ctx: () => DelegateCtx;
   private readonly getAgents: () => DelegateAgent[];
   private readonly extra: CosyeeMcpExtraTool[];
+  /** 以下在构造时冻结，进程内不变（中途改会让提示词缓存整段失效）；新建实例才读新内容 */
+  readonly guidance: string;
+  private readonly delegateBase: typeof DELEGATE_TOOL_BASE;
+  private readonly staticDefs: Json[];
+  private readonly extraDefs: Json[];
   /** 进行中的 tools/call（前台调用）：JSON-RPC id -> 取消器 */
   private inflight = new Map<string, AbortController>();
 
@@ -242,6 +334,11 @@ export class CosyeeMcp {
     this.jobs = o.jobs;
     this.ctx = o.ctx;
     this.extra = o.extra ?? [];
+    this.guidance = guidanceTemplate();
+    const overrides = toolOverrides();
+    this.delegateBase = overridden(DELEGATE_TOOL_BASE, overrides, [AGENT_LIST_PLACEHOLDER]);
+    this.staticDefs = DELEGATE_TOOLS.slice(1).map((t) => overridden<Json>(t, overrides));
+    this.extraDefs = this.extra.map((e) => overridden<Json>(e.def, overrides));
     const raw = o.agents;
     this.getAgents =
       typeof raw === 'function'
@@ -275,16 +372,7 @@ export class CosyeeMcp {
           serverInfo: { name: MCP_SERVER, version: '1' },
         });
       case 'tools/list':
-        return ok({
-          tools: [
-            delegateTool(this.getAgents()),
-            DELEGATE_SEND_TOOL,
-            DELEGATE_STOP_TOOL,
-            DELEGATE_RESULT_TOOL,
-            DELEGATE_AGENTS_TOOL,
-            ...this.extra.map((e) => e.def),
-          ],
-        });
+        return ok({ tools: [delegateTool(this.getAgents(), this.delegateBase), ...this.staticDefs, ...this.extraDefs] });
       case 'tools/call':
         return ok(await this.call(id, params));
       default:

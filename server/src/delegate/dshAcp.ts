@@ -19,7 +19,7 @@ import {
   type AcpFlavor,
 } from './acpPool.js';
 import { BackendError, type BackendResult, type BackendRunOptions } from './backend.js';
-import { DELEGATE_ROLE_INSTRUCTIONS } from './codexAppServer.js';
+import { delegateInstructions } from './prompts.js';
 import { DSH_NOT_LOGGED_IN, dshNodeError, resolveDsh, resolveDshNode } from './dsh.js';
 import { DshUsageAdapter, bareModel } from './usage/dshUsage.js';
 
@@ -164,8 +164,7 @@ export function isDshAuthError(err: unknown): boolean {
 /** 新会话的第一条 prompt：委派角色说明 + 智能体正文 / 项目规则 + 任务 */
 export function dshPromptText(text: string, systemPrompt: string | undefined, isNewSession: boolean): string {
   if (!isNewSession) return text;
-  const head = systemPrompt ? `${DELEGATE_ROLE_INSTRUCTIONS}\n\n${systemPrompt}` : DELEGATE_ROLE_INSTRUCTIONS;
-  return `<delegate-instructions>\n${head}\n</delegate-instructions>\n\n${text}`;
+  return `<delegate-instructions>\n${delegateInstructions(systemPrompt)}\n</delegate-instructions>\n\n${text}`;
 }
 
 export const dshAcpFlavor: AcpFlavor = {

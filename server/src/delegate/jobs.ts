@@ -19,8 +19,11 @@ import {
   isDelegateBackendId,
   type LedgerAccountKind,
   type LedgerBackend,
+  type OrphanProcess,
   type SubagentRoute,
 } from '@cosyee/shared';
+import { collectDescendants, listProcesses, type ProcessInfo } from '../claude/bin.js';
+import type { Monitor } from '../evolve/monitor.js';
 import { isLedgerBackend, recordDelegateUsage } from '../ledger/collect/delegate.js';
 import { pathKey } from '../paths.js';
 import type { Json } from '../transcript.js';
@@ -54,6 +57,7 @@ import { accountCandidates, modelForAccount, type RouteDeps } from './routes.js'
 import type { MentionedSkill } from '../skillMention.js';
 import { mcpServersFor, readMainMcpServers, type SyncedMcp } from './mcpSync.js';
 import { injectSkills, missingMcp, resolveDelegateSkills, syncedMcpNames } from './skillInject.js';
+import { evolveConfig, progressTemplate, renderProgress } from './texts.js';
 
 /** 一次委派选用的后端 / 账号 / 默认值 */
 export interface DelegateRouteChoice {
@@ -154,6 +158,16 @@ export interface DelegateJobsOptions {
   limiter?: WorkspaceLimiter;
   /** 续跑时最多等上一次运行收尾多久（后端不理会取消、一直不返回时不能把续跑也卡住），默认 30s */
   prevRunWaitMs?: number;
+  /** 运行监控：记录每次子代理工具调用与委派任务结束 */
+  monitor?: Monitor;
+  /** 任务结束 10 秒后仍存活的孤儿进程上报回调（不自动杀进程） */
+  onOrphans?: (o: OrphanProcess, agent: string) => void;
+  /** 孤儿进程二次快照延迟（毫秒），默认 10s（测试可注入缩短） */
+  orphanCheckDelayMs?: number;
+  /** 测试用：替换系统进程快照查询 */
+  listProcesses?: () => Promise<ProcessInfo[]>;
+  /** 测试用：替换按 pid 查子孙进程 */
+  listDescendants?: (pid: number) => Promise<ProcessInfo[]>;
 }
 
 let defaultPluginDir: (() => string) | undefined;
@@ -182,11 +196,27 @@ export interface DelegateProgressNotice {
  * 沿用完成通知的标签（界面与会话标题按它隐藏）；status: running 让 parseDelegateNotification 返回 null，
  * 不会被当成任务结束
  */
-function formatProgressText(n: Omit<DelegateProgressNotice, 'text'>, limit: number): string {
-  const reason =
-    n.kind === 'tokens'
-      ? `this delegate has used more than ${limit} tokens`
-      : `this delegate has been running for more than ${limit >= 60_000 ? `${Math.round(limit / 60_000)} minutes` : `${limit} ms`}`;
+export function formatProgressText(
+  n: Omit<DelegateProgressNotice, 'text'>,
+  limit: number,
+  /** 正在执行的命令 / 工具调用与它已运行的时长；不传则不出现那一行 */
+  current?: { summary: string; runningMs: number },
+): string {
+  const lines = renderProgress(progressTemplate(), {
+    reason:
+      n.kind === 'tokens'
+        ? { kind: 'tokens', limit: String(limit) }
+        : { kind: 'time', duration: limit >= 60_000 ? `${Math.round(limit / 60_000)} minutes` : `${limit} ms` },
+    ...(current
+      ? {
+          current: {
+            // 命令原文来自子代理：压成一行，且不让它提前闭合通知标签
+            summary: current.summary.replace(/\s+/g, ' ').trim().slice(0, CURRENT_SUMMARY_MAX).replaceAll(`</${DELEGATE_NOTIFICATION_TAG}`, '<\\/'),
+            running: current.runningMs >= 60_000 ? `${Math.floor(current.runningMs / 60_000)}m` : `${Math.max(0, Math.floor(current.runningMs / 1000))}s`,
+          },
+        }
+      : {}),
+  });
   return [
     `<${DELEGATE_NOTIFICATION_TAG}>`,
     `note: ${DELEGATE_NOTIFICATION_NOTE}`,
@@ -196,9 +226,7 @@ function formatProgressText(n: Omit<DelegateProgressNotice, 'text'>, limit: numb
     `description: ${n.description.replace(/\s+/g, ' ').trim()}`,
     `tokens_used: ${n.tokens ?? 'unknown'}`,
     `elapsed_ms: ${n.elapsedMs}`,
-    `Progress reminder: ${reason}. It is still running and has not been interrupted, so there is no result yet. ` +
-      'If it needs a change of course, send instructions with delegate_send or stop it with delegate_stop (use the conversation_id above); ' +
-      'otherwise do nothing, and you will be notified when it finishes.',
+    ...lines,
     `</${DELEGATE_NOTIFICATION_TAG}>`,
   ].join('\n');
 }
@@ -226,6 +254,8 @@ const PERSIST_RESULT_MAX = 4000;
 const PERSIST_TRUNC_MARK = '\n…（全文见 delegate_result）';
 /** 出错 / 停止时没发出去的追加消息，每条在说明里最多显示多少字 */
 const DROPPED_PREVIEW = 300;
+/** 进度提醒里当前命令最多显示多少字 */
+const CURRENT_SUMMARY_MAX = 300;
 /** delegate_result 一次最多返回的字数 */
 const RESULT_CHUNK = 20_000;
 const STEER_PREFIX =
@@ -285,6 +315,96 @@ function extractTotalTokens(usage: Json | undefined): number | undefined {
   }
   if (typeof usage.input_tokens === 'number' && typeof usage.output_tokens === 'number') {
     return usage.input_tokens + usage.output_tokens;
+  }
+  return undefined;
+}
+
+function parseRawInput(v: unknown): Json | string | null {
+  if (v && typeof v === 'object' && !Array.isArray(v)) return v as Json;
+  if (typeof v === 'string') {
+    const s = v.trim();
+    if (!s) return null;
+    try {
+      const p = JSON.parse(s);
+      if (p && typeof p === 'object' && !Array.isArray(p)) return p as Json;
+    } catch { /* 非 JSON 字符串原样当摘要 */ }
+    return s;
+  }
+  return null;
+}
+
+function summarizeInput(raw: Json | string | null): string {
+  if (!raw) return '';
+  if (typeof raw === 'string') return raw;
+  const str = (k: string) => (typeof raw[k] === 'string' ? raw[k].trim() : '');
+  const cmd = str('command') || str('cmd');
+  if (cmd) return cmd;
+  const pattern = str('pattern');
+  const filePath = str('file_path') || str('notebook_path') || str('path');
+  if (pattern) return filePath ? `${pattern} (${filePath})` : pattern;
+  if (filePath) return filePath;
+  const url = str('url');
+  if (url) return url;
+  const query = str('query');
+  if (query) return query;
+  const desc = str('description');
+  if (desc) return desc;
+  if (Object.keys(raw).length === 0) return '';
+  try {
+    return JSON.stringify(raw);
+  } catch {
+    return '';
+  }
+}
+
+function toolNameFromUpdate(u: Json): string {
+  const metaName = u?._meta?.['codebuddy.ai/toolName'];
+  const raw =
+    (typeof u?.name === 'string' && u.name.trim()) ||
+    (typeof metaName === 'string' && metaName.trim()) ||
+    (typeof u?.title === 'string' && u.title.trim()) ||
+    (typeof u?.kind === 'string' && u.kind.trim()) ||
+    'tool';
+  return raw.slice(0, 120);
+}
+
+function toolSummaryFromUpdate(u: Json): string {
+  const fromInput = summarizeInput(parseRawInput(u?.rawInput ?? u?.args));
+  if (fromInput) return fromInput.replace(/\s+/g, ' ').trim().slice(0, CURRENT_SUMMARY_MAX);
+  const title = typeof u?.title === 'string' ? u.title.trim() : '';
+  const explicitName =
+    (typeof u?.name === 'string' && u.name.trim()) ||
+    (typeof u?._meta?.['codebuddy.ai/toolName'] === 'string' && u._meta['codebuddy.ai/toolName'].trim()) ||
+    '';
+  if (title && title !== explicitName) return title.replace(/\s+/g, ' ').trim().slice(0, CURRENT_SUMMARY_MAX);
+  return '';
+}
+
+function isRunInBackgroundInput(u: Json): boolean {
+  const raw = parseRawInput(u?.rawInput ?? u?.args);
+  return !!raw && typeof raw === 'object' && raw.run_in_background === true;
+}
+
+function toolErrorFromUpdate(u: Json): string | undefined {
+  if (typeof u?.error === 'string' && u.error.trim()) return u.error.trim().slice(0, 500);
+  if (u?.error && typeof u.error === 'object' && typeof u.error.message === 'string' && u.error.message.trim()) {
+    return u.error.message.trim().slice(0, 500);
+  }
+  const raw = u?.rawOutput;
+  if (typeof raw === 'string' && raw.trim()) return raw.trim().slice(0, 500);
+  if (raw && typeof raw === 'object') {
+    for (const k of ['error', 'message', 'output', 'text']) {
+      if (typeof raw[k] === 'string' && raw[k].trim()) return raw[k].trim().slice(0, 500);
+    }
+  }
+  if (Array.isArray(u?.content)) {
+    const parts: string[] = [];
+    for (const c of u.content) {
+      if (c?.type === 'content' && c.content?.type === 'text' && typeof c.content.text === 'string' && c.content.text.trim()) {
+        parts.push(c.content.text.trim());
+      }
+    }
+    if (parts.length) return parts.join('\n').slice(0, 500);
   }
   return undefined;
 }
@@ -398,12 +518,42 @@ interface Outcome {
 interface Gen {
   done: Promise<Outcome>;
   resolve: (o: Outcome) => void;
+  /** 本次运行在运行监控中的任务 id（toolUseId 优先，缺省退回 conversationId） */
+  jobId: string;
+  /** 保证每代只写一次 JobRecord */
+  jobRecorded: boolean;
+  /** 本次运行中因临时失败 / 换账号 / 回退触发的重试次数 */
+  retries: number;
+  /** 本次运行当前使用的后端 id */
+  backendId: string;
+  /** 本次运行中是否出现过 cancelled / backgrounded 的工具调用（触发孤儿检测） */
+  hadCancelledOrBackgrounded: boolean;
+  /** 当前正在执行的后端实例（池化后端查 processFor 用） */
+  activeRunner: DelegateBackend | null;
+  activeBackendSessionId: string;
+  activeAccountId: string;
+  /** 非池化后端（claude / pi 等）经 onPid 上报的独占子进程 pid */
+  activePid: number | null;
+  /** 本代次第一次工具调用的时间（墙钟）；孤儿检测只看这之后启动的进程，排除后端常驻进程与 MCP 服务 */
+  firstToolAt?: number;
 }
 
-function newGen(): Gen {
+function newGen(jobId = '', backendId = ''): Gen {
   let resolve!: (o: Outcome) => void;
   const done = new Promise<Outcome>((r) => (resolve = r));
-  return { done, resolve };
+  return {
+    done,
+    resolve,
+    jobId,
+    jobRecorded: false,
+    retries: 0,
+    backendId,
+    hadCancelledOrBackgrounded: false,
+    activeRunner: null,
+    activeBackendSessionId: '',
+    activeAccountId: '',
+    activePid: null,
+  };
 }
 
 interface QItem {
@@ -520,22 +670,27 @@ export class DelegateJobs {
   private readonly steerWaitMs: number;
   private readonly persistDebounceMs: number;
   private readonly prevRunWaitMs: number;
+  private readonly orphanCheckDelayMs: number;
   private readonly limiter: WorkspaceLimiter;
   private readonly retryDelaysMs: readonly number[];
   private readonly rateLimitMaxWaitMs: number;
   private readonly migrateFn: (backend: DelegateBackendId, opts: MigrateOptions) => Promise<MigrateResult>;
   /** 任务当前占着的工作区名额：被停止后后端迟迟不返回时，过一会儿由 stopJob 代为归还 */
   private readonly heldSlots = new WeakMap<Job, () => void>();
+  /** 等待二次快照的孤儿检测定时器（abortAll / forget 时清理） */
+  private readonly orphanTimers = new Set<ReturnType<typeof setTimeout>>();
 
   constructor(private readonly o: DelegateJobsOptions = {}) {
     this.now = o.now ?? Date.now;
-    this.maxJobMs = o.maxJobMs ?? 2 * 60 * 60_000;
-    this.warnTokens = o.warnTokens ?? 500_000;
-    this.warnAfterMs = o.warnAfterMs ?? 10 * 60_000;
+    const limits = evolveConfig().delegate;
+    this.maxJobMs = o.maxJobMs ?? limits.maxJobMs;
+    this.warnTokens = o.warnTokens ?? limits.warnTokens;
+    this.warnAfterMs = o.warnAfterMs ?? limits.warnAfterMs;
     this.tailThrottleMs = o.tailThrottleMs ?? 1000;
     this.steerWaitMs = o.steerWaitMs ?? 30_000;
     this.persistDebounceMs = o.persistDebounceMs ?? 200;
     this.prevRunWaitMs = o.prevRunWaitMs ?? 30_000;
+    this.orphanCheckDelayMs = o.orphanCheckDelayMs ?? 10_000;
     this.limiter = o.limiter ?? delegateLimiter;
     this.retryDelaysMs = o.retryDelaysMs ?? TRANSIENT_RETRY_DELAYS_MS;
     this.rateLimitMaxWaitMs = o.rateLimitMaxWaitMs ?? RATE_LIMIT_MAX_WAIT_MS;
@@ -662,6 +817,8 @@ export class DelegateJobs {
       clearTimeout(this.persistTimer);
       this.persistTimer = null;
     }
+    for (const t of this.orphanTimers) clearTimeout(t);
+    this.orphanTimers.clear();
     for (const j of this.jobs) this.stopJob(j, 'abort', true);
   }
 
@@ -1022,6 +1179,9 @@ export class DelegateJobs {
       !allowedInPlanMode(job.agent) &&
       this.jobs.some((j) => j !== job && j.state === 'running' && !allowedInPlanMode(j.agent) && !!j.ctx && pathKey(j.ctx.cwd) === pathKey(ctx.cwd));
     const gen = this.start(job, a.prompt, ctx, { background: bg });
+    if (!cid) {
+      this.o.monitor?.noteDelegateStart(this.o.sessionId ?? '', gen.jobId, a.prompt);
+    }
 
     if (bg) {
       const lines = [
@@ -1310,7 +1470,9 @@ export class DelegateJobs {
     ctx: DelegateCtx,
     o: { background: boolean; fromRestart?: boolean; originalPrompt?: string },
   ): Gen {
-    const gen = newGen();
+    const jobId = job.toolUseId || job.conversationId;
+    const initialBackend = this.idMap.get(job.conversationId)?.backend ?? ctx.route?.(job.agent.name)?.backend.id ?? ctx.backend.id;
+    const gen = newGen(jobId, initialBackend);
     job.gen = gen;
     job.state = 'running';
     job.background = o.background;
@@ -1451,6 +1613,7 @@ export class DelegateJobs {
   private warn(job: Job, kind: DelegateWarnKind): void {
     if (!this.o.onProgress || this.disposed || !job.background || job.warned.has(kind)) return;
     job.warned.add(kind);
+    const now = this.now();
     const tokens = job.usageSum ? splitSum(job.usageSum) : job.totalTokens;
     const n: Omit<DelegateProgressNotice, 'text'> = {
       conversationId: job.conversationId,
@@ -1458,10 +1621,14 @@ export class DelegateJobs {
       description: job.description,
       kind,
       ...(tokens !== undefined ? { tokens } : {}),
-      elapsedMs: Math.max(0, this.now() - job.runningSince),
+      elapsedMs: Math.max(0, now - job.runningSince),
     };
+    const running = this.o.monitor?.runningFor(job.gen.jobId);
+    const current = running
+      ? { summary: running.summary || running.tool, runningMs: Math.max(0, now - running.startedAt) }
+      : undefined;
     try {
-      this.o.onProgress({ ...n, text: formatProgressText(n, kind === 'tokens' ? this.warnTokens : this.warnAfterMs) });
+      this.o.onProgress({ ...n, text: formatProgressText(n, kind === 'tokens' ? this.warnTokens : this.warnAfterMs, current) });
     } catch { /* 提醒失败不影响委派 */ }
   }
 
@@ -1812,6 +1979,13 @@ export class DelegateJobs {
           }
           activeBackendId = runner.id;
           activeGroup = this.inferGroup(activeBackendId, tried.accountId, routed?.group ?? rec?.group);
+          gen.backendId = activeBackendId;
+          gen.activeRunner = runner;
+          gen.activeAccountId = tried.accountId;
+          gen.activeBackendSessionId = rec?.sessionId ?? '';
+          gen.activePid = null;
+          const monStartedTools = new Set<string>();
+          const monBgTools = new Set<string>();
           const { resolvedDefaults, fallbackEffort } = isNewSession
             ? runDefaults(job.agent, activeBackendId, defaults, routed?.accountDefault === true)
             : { resolvedDefaults: undefined, fallbackEffort: undefined };
@@ -1873,10 +2047,15 @@ export class DelegateJobs {
             ...(fallbackEffort ? { effort: fallbackEffort } : {}),
             ...(syncedMcp.length ? { mcpServers: syncedMcp } : {}),
             signal: ctl.signal,
+            onPid: (pid) => {
+              if (job.gen === gen && Number.isInteger(pid) && pid > 0) gen.activePid = pid;
+            },
             onSession: (backendSessionId, accountId) => {
               currentBackendSessionId = backendSessionId;
               if (accountId) currentAccountId = tried.accountId = accountId;
               if (job.gen !== gen) return;
+              gen.activeBackendSessionId = backendSessionId;
+              if (accountId) gen.activeAccountId = accountId;
               emitRoute();
               this.recordBackendSession(job, backendSessionId, accountId, activeBackendId, activeGroup);
             },
@@ -1900,11 +2079,51 @@ export class DelegateJobs {
                   }
                 }
                 if (callId) {
-                  if (u.status === 'completed' || u.status === 'failed') {
+                  if (isRunInBackgroundInput(u)) monBgTools.add(callId);
+                  const isTerminal =
+                    u.status === 'completed' ||
+                    u.status === 'failed' ||
+                    u.status === 'backgrounded' ||
+                    u.status === 'cancelled' ||
+                    u.status === 'canceled';
+                  if (isTerminal) {
                     job.inProgressTools.delete(callId);
                     if (job.pendingSteer && job.inProgressTools.size === 0) this.fireSteer(job);
                   } else {
                     job.inProgressTools.add(callId);
+                  }
+                  if (su === 'tool_call' && gen.firstToolAt === undefined) gen.firstToolAt = Date.now();
+                  const isBgEnd = u.status === 'backgrounded' || (u.status === 'completed' && monBgTools.has(callId));
+                  const isCancelledEnd = u.status === 'cancelled' || u.status === 'canceled';
+                  if (isBgEnd || isCancelledEnd) gen.hadCancelledOrBackgrounded = true;
+                  const mon = this.o.monitor;
+                  if (mon) {
+                    const monId = `${gen.jobId}:${callId}`;
+                    const summary = toolSummaryFromUpdate(u);
+                    if (su === 'tool_call') {
+                      if (!monStartedTools.has(callId)) {
+                        monStartedTools.add(callId);
+                        mon.start({
+                          id: monId,
+                          sessionId: this.o.sessionId ?? '',
+                          scope: 'delegate',
+                          jobId: gen.jobId,
+                          conversationId: job.conversationId,
+                          backend: activeBackendId,
+                          agent: job.agent.name,
+                          tool: toolNameFromUpdate(u),
+                          summary,
+                        });
+                      } else if (summary) {
+                        mon.update(monId, { summary });
+                      }
+                    } else if (summary) {
+                      mon.update(monId, { summary });
+                    }
+                    if (isBgEnd) mon.end(monId, 'backgrounded');
+                    else if (isCancelledEnd) mon.end(monId, 'cancelled');
+                    else if (u.status === 'completed') mon.end(monId, 'ok');
+                    else if (u.status === 'failed') mon.end(monId, 'error', toolErrorFromUpdate(u));
                   }
                 }
               }
@@ -1957,6 +2176,10 @@ export class DelegateJobs {
           };
           const r: BackendResult = await (this.o.run ? this.o.run(opts) : runner.run(opts));
           if (r.accountId) currentAccountId = tried.accountId = r.accountId;
+          if (job.gen === gen) {
+            if (r.sessionId) gen.activeBackendSessionId = r.sessionId;
+            if (r.accountId) gen.activeAccountId = r.accountId;
+          }
           emitRoute();
           if (activeBackendId === 'kirocli' || (activeBackendId === 'claude' && resolveAccountKind('claude', currentAccountId) === 'kiro')) {
             try {
@@ -2024,6 +2247,7 @@ export class DelegateJobs {
           }
           const failedAccId = (e instanceof BackendError && e.accountId) || tried.accountId;
           if (e instanceof BackendError && e.sessionId) {
+            if (job.gen === gen) gen.activeBackendSessionId = e.sessionId;
             this.recordBackendSession(job, e.sessionId, failedAccId, activeBackendId, activeGroup);
           }
           rec = this.idMap.get(job.conversationId) ?? rec;
@@ -2066,6 +2290,7 @@ export class DelegateJobs {
                 ? Math.min(this.rateLimitMaxWaitMs, cls.resetsAt - now)
                 : (this.retryDelaysMs[Math.min(sameAccountRetries, this.retryDelaysMs.length - 1)] ?? 60_000);
             sameAccountRetries++;
+            gen.retries++;
             const waitSec = Math.max(1, Math.ceil(waitMs / 1000));
             const retryNote = `账号 ${failedAccId} ${reasonLabel}，${waitSec}s 后第 ${sameAccountRetries} 次重试`;
             this.appendFallbackNote(job, retryNote);
@@ -2091,6 +2316,7 @@ export class DelegateJobs {
             const nextAcc = candidates.find((id) => !failedAccounts.has(id));
             if (nextAcc) {
               sameAccountRetries = 0;
+              gen.retries++;
               const sw = await this.switchAccount({
                 job,
                 gen,
@@ -2145,6 +2371,7 @@ export class DelegateJobs {
               attemptPrompt = backendPrompt;
               failedAccounts.clear();
               sameAccountRetries = 0;
+              gen.retries++;
               job.turnText = '';
               job.tail = '';
               continue attempt;
@@ -2176,12 +2403,111 @@ export class DelegateJobs {
             }
           }
           // 旧一代的进度块由还活着的那一代收尾：这里关掉会把新一代正在跑的工具标成中断
-          if (progress && this.live(job, gen)) emit(progress.finish());
+          if (this.live(job, gen)) {
+            if (this.o.monitor?.runningFor(gen.jobId)) {
+              gen.hadCancelledOrBackgrounded = true;
+              this.o.monitor.cancelOpen({ jobId: gen.jobId });
+            }
+            if (progress) emit(progress.finish());
+          }
         }
         break;
       }
     }
     this.endGen(job, gen, { state: 'done', response: job.lastResponse, stopReason: job.lastStop, conv: job.conversationId || null });
+  }
+
+  /** 结束监控：先把运行中的调用标为 cancelled，再写且仅写一次 JobRecord；返回是否还有未结束的调用 */
+  private finishMonitor(
+    job: Job,
+    gen: Gen,
+    info: { state: 'done' | 'error' | 'stopped'; stopBy?: StopBy; endedAt: number; error?: string },
+  ): boolean {
+    if (gen.jobRecorded) return false;
+    gen.jobRecorded = true;
+    const mon = this.o.monitor;
+    const hadOpen = !!mon?.runningFor(gen.jobId) || job.inProgressTools.size > 0;
+    if (mon) {
+      mon.cancelOpen({ jobId: gen.jobId });
+      mon.jobEnd({
+        kind: 'job',
+        jobId: gen.jobId,
+        sessionId: this.o.sessionId ?? '',
+        agent: job.agent.name,
+        backend: gen.backendId || job.ctx?.backend.id || 'unknown',
+        state: info.state,
+        ...(info.stopBy ? { stopBy: info.stopBy } : {}),
+        startedAt: job.startedAt,
+        durationMs: Math.max(0, info.endedAt - job.startedAt),
+        retries: gen.retries,
+        ...(info.error ? { error: info.error } : {}),
+      });
+    }
+    return hadOpen;
+  }
+
+  /** 取本任务独占的后端进程 pid；池化后端有其他活跃会话或拿不到 pid 时返回 null */
+  private exclusivePidOf(gen: Gen): number | null {
+    const runner = gen.activeRunner;
+    if (runner?.processFor) {
+      if (!gen.activeBackendSessionId) return null;
+      const info = runner.processFor(gen.activeBackendSessionId, gen.activeAccountId || undefined);
+      if (!info) return null;
+      const isExclusive = info.exclusive !== undefined ? info.exclusive : info.activeSessions <= 1;
+      return isExclusive && info.pid > 0 ? info.pid : null;
+    }
+    return gen.activePid && gen.activePid > 0 ? gen.activePid : null;
+  }
+
+  /**
+   * 孤儿进程检测：结束时先对独占进程取一次子孙快照，10 秒后再取快照；
+   * 第一次工具调用之后才启动、pid 与 cmd 均相同且仍存活的（排除后端进程本身）上报给 onOrphans，不自动杀进程。
+   */
+  private scheduleOrphanCheck(job: Job, gen: Gen, pid: number): void {
+    if (!this.o.onOrphans || this.disposed) return;
+    const sessionId = this.o.sessionId ?? '';
+    const jobId = gen.jobId;
+    const agent = job.agent.name;
+    const listProcs = this.o.listProcesses ?? listProcesses;
+    const listDesc = this.o.listDescendants;
+    const delayMs = this.orphanCheckDelayMs;
+    void (async () => {
+      let before: ProcessInfo[];
+      try {
+        before = listDesc ? await listDesc(pid) : collectDescendants(pid, await listProcs());
+      } catch {
+        return;
+      }
+      // 只看第一次工具调用之后启动的进程（留 2 秒误差）；取不到启动时间的不报，宁漏勿误
+      const since = gen.firstToolAt;
+      if (since === undefined) return;
+      before = before.filter((p) => p.pid !== pid && p.startedAt !== undefined && p.startedAt >= since - 2000);
+      if (!before.length || this.disposed) return;
+      const timer = setTimeout(() => {
+        this.orphanTimers.delete(timer);
+        if (this.disposed) return;
+        void (async () => {
+          let after: ProcessInfo[];
+          try {
+            after = listDesc ? await listDesc(pid) : await listProcs();
+          } catch {
+            return;
+          }
+          if (this.disposed) return;
+          const afterByPid = new Map(after.map((p) => [p.pid, p]));
+          const survived = before.filter((b) => {
+            const cur = afterByPid.get(b.pid);
+            return cur !== undefined && cur.cmd === b.cmd;
+          });
+          if (!survived.length) return;
+          try {
+            this.o.onOrphans?.({ jobId, sessionId, at: this.now(), procs: survived.map(({ pid, ppid, cmd }) => ({ pid, ppid, cmd })) }, agent);
+          } catch { /* 孤儿上报异常不影响主流程 */ }
+        })();
+      }, delayMs);
+      timer.unref?.();
+      this.orphanTimers.add(timer);
+    })();
   }
 
   /** 循环自然结束（队列清空 / 出错）：落定状态，后台任务发完成通知 */
@@ -2190,6 +2516,12 @@ export class DelegateJobs {
     const endedAt = this.now();
     const files = [...job.filesChanged];
     const o: Outcome = { ...raw, stats: this.statsOf(job, endedAt), files };
+    const pid = this.exclusivePidOf(gen);
+    const hadOpen = this.finishMonitor(job, gen, {
+      state: o.state,
+      endedAt,
+      ...(o.state === 'error' && o.error ? { error: o.error } : {}),
+    });
     job.state = o.state;
     job.endedAt = endedAt;
     if (o.state === 'error') job.error = o.error;
@@ -2198,6 +2530,9 @@ export class DelegateJobs {
     job.pendingSteer = false;
     this.clearTimers(job);
     gen.resolve(o);
+    if (pid !== null && (o.state === 'error' || hadOpen || gen.hadCancelledOrBackgrounded)) {
+      this.scheduleOrphanCheck(job, gen, pid);
+    }
     this.schedulePersist(true);
     this.changed();
     if (job.background) {
@@ -2223,7 +2558,16 @@ export class DelegateJobs {
     const stats = this.statsOf(job, endedAt);
     const full = this.fullPartial(job);
     const files = [...job.filesChanged];
-    job.state = timeout ? 'error' : 'stopped';
+    const nextState: 'error' | 'stopped' = timeout ? 'error' : 'stopped';
+    const pid = !silent && by !== 'abort' ? this.exclusivePidOf(gen) : null;
+    this.finishMonitor(job, gen, {
+      state: nextState,
+      stopBy: by,
+      endedAt,
+      ...(timeout ? { error: '超时' } : {}),
+    });
+    if (pid !== null) this.scheduleOrphanCheck(job, gen, pid);
+    job.state = nextState;
     if (timeout) job.error = '超时';
     job.endedAt = endedAt;
     job.queue = [];

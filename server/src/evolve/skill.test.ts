@@ -1,4 +1,6 @@
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -11,9 +13,13 @@ import {
   DEFAULT_EVOLVE_SKILLS,
   ensureEvolvePlugin,
   EVOLVE_FULL_SKILL,
+  EVOLVE_SKILL_DIRS,
   EVOLVE_SKILL_NAME,
   evolveFooter,
   evolveSkillMarkdown,
+  evolveWrapperScript,
+  LEGACY_EVOLVE_FULL_SKILL,
+  LEGACY_EVOLVE_SKILL_NAME,
   watchSkillAssets,
 } from './skill.js';
 
@@ -25,71 +31,88 @@ afterEach(() => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-describe('cosyee:skill-evolve 插件', () => {
-  it('源码模式生成 skills/skill-evolve/SKILL.md，包含源码目录对照表和复盘段', () => {
+describe('cosyee:evolve 插件', () => {
+  it('名称常量与参与名单已更新，且不包含 cosyee:evolve / 旧名', () => {
+    expect(EVOLVE_SKILL_NAME).toBe('evolve');
+    expect(EVOLVE_FULL_SKILL).toBe('cosyee:evolve');
+    expect(LEGACY_EVOLVE_SKILL_NAME).toBe('skill-evolve');
+    expect(LEGACY_EVOLVE_FULL_SKILL).toBe('cosyee:skill-evolve');
+
+    expect(DEFAULT_EVOLVE_SKILLS).not.toContain('cosyee:evolve');
+    expect(DEFAULT_EVOLVE_SKILLS).not.toContain('cosyee:skill-evolve');
+    expect(Object.keys(EVOLVE_SKILL_DIRS)).not.toContain('cosyee:evolve');
+    expect(Object.keys(EVOLVE_SKILL_DIRS)).not.toContain('cosyee:skill-evolve');
+  });
+
+  it('生成 skills/evolve/SKILL.md 与 bin/cosyee-evolve(.mjs)，不追加页脚，并清理旧版 skills/skill-evolve/', () => {
     const pluginDir = path.join(dir, 'plugin');
-    const repoRoot = path.join(dir, 'repo');
+    const legacyDir = path.join(pluginDir, 'skills', 'skill-evolve');
+    fs.mkdirSync(legacyDir, { recursive: true });
+    fs.writeFileSync(path.join(legacyDir, 'SKILL.md'), 'old\n');
+
     ensureEvolvePlugin({
       pluginDir,
-      repoRoot,
-      skills: DEFAULT_EVOLVE_SKILLS,
-      platform: 'darwin',
+      platform: 'win32',
+      nodePath: 'C:\\Program Files\\nodejs\\node.exe',
+      isElectron: false,
     });
 
-    expect(EVOLVE_SKILL_NAME).toBe('skill-evolve');
-    expect(EVOLVE_FULL_SKILL).toBe('cosyee:skill-evolve');
+    expect(fs.existsSync(legacyDir)).toBe(false);
 
-    const mdPath = path.join(pluginDir, 'skills', 'skill-evolve', 'SKILL.md');
+    const mdPath = path.join(pluginDir, 'skills', 'evolve', 'SKILL.md');
+    const wrapperPath = path.join(pluginDir, 'bin', 'cosyee-evolve');
+    const cliPath = path.join(pluginDir, 'bin', 'cosyee-evolve.mjs');
     expect(fs.existsSync(mdPath)).toBe(true);
+    expect(fs.existsSync(wrapperPath)).toBe(true);
+    expect(fs.existsSync(cliPath)).toBe(true);
+    expect(fs.existsSync(path.join(pluginDir, '.claude-plugin', 'plugin.json'))).toBe(true);
+
     const md = fs.readFileSync(mdPath, 'utf8');
-    expect(md).toMatch(/^---\nname: skill-evolve\ndescription: /);
-    expect(md).toContain('cosyee:browser');
-    expect(md).toContain('cosyee:video');
-    expect(md).toContain('cosyee:ship');
-    expect(md).toContain('cosyee:2fa');
-    expect(md).toContain('cosyee:skill-evolve');
-    expect(md).toContain(path.join(repoRoot, 'server', 'src', 'video', 'assets'));
-    expect(md).toContain('## 复盘与自我优化');
+    expect(md).toMatch(/^---\nname: evolve\ndescription: /);
+    expect(md).toContain('不要自动触发');
+    expect(md).toContain('EnterPlanMode');
+    expect(md).toContain('ExitPlanMode');
+    expect(md).toContain('不改的问题及原因');
+    expect(md).toContain('可以删的');
+    expect(md).toContain('出厂更新的三方对比');
+    expect(md).toContain('新会话生效');
+    expect(md).toContain('旧会话保持不变');
+    expect(md).toContain('已解决');
+    expect(md).toContain(wrapperPath.replace(/\\/g, '/'));
+    // evolve skill 本身不追加问题记录页脚
+    expect(md).not.toContain('## 问题记录');
+
+    const wrapperText = fs.readFileSync(wrapperPath, 'utf8');
+    expect(wrapperText).toContain('#!/bin/sh');
+    expect(wrapperText).toContain("exec 'C:/Program Files/nodejs/node.exe'");
+    expect(wrapperText).not.toContain('ELECTRON_RUN_AS_NODE');
+
+    const electronWrapper = evolveWrapperScript({
+      nodeBin: '/app/Electron',
+      cliScript: '/data/bin/cosyee-evolve.mjs',
+      isElectron: true,
+    });
+    expect(electronWrapper).toContain('export ELECTRON_RUN_AS_NODE=1');
   });
 
-  it('服务模式（repoRoot=null）时删除已存在的 skills/skill-evolve/', () => {
-    const pluginDir = path.join(dir, 'plugin');
-    ensureEvolvePlugin({ pluginDir, repoRoot: path.join(dir, 'repo'), skills: DEFAULT_EVOLVE_SKILLS });
-    const skillDir = path.join(pluginDir, 'skills', 'skill-evolve');
-    expect(fs.existsSync(skillDir)).toBe(true);
-
-    ensureEvolvePlugin({ pluginDir, repoRoot: null });
-    expect(fs.existsSync(skillDir)).toBe(false);
-  });
-
-  it('不在参与名单中时不追加复盘段', () => {
-    const pluginDir = path.join(dir, 'plugin');
-    ensureEvolvePlugin({ pluginDir, repoRoot: path.join(dir, 'repo'), skills: ['cosyee:video'] });
-    const md = fs.readFileSync(path.join(pluginDir, 'skills', 'skill-evolve', 'SKILL.md'), 'utf8');
-    expect(md).not.toContain('## 复盘与自我优化');
-  });
-
-  it('品牌词断言：SKILL.md 与 evolveFooter 不出现品牌名（允许 cosyee: 前缀/技能全名）', () => {
-    const stripAllowed = (text: string) => text.replace(/cosyee:[a-z0-9-]*/g, '');
+  it('品牌词断言：SKILL.md 与 evolveFooter 不出现品牌名（允许机器标识）', () => {
+    const stripAllowed = (text: string) =>
+      text
+        .replace(/mcp__cosyee__[a-z0-9_]*/g, '')
+        .replace(/cosyee:[a-z0-9-]*/g, '')
+        .replace(/cosyee-evolve/g, '')
+        .replace(/COSYEE_(?:API_URL|AGENT_TOKEN)/g, '');
     const forbidden = /\b(cosyee|claude|gemini|antigravity|agy)\b/i;
 
-    const md = stripAllowed(evolveSkillMarkdown('/repo/root', 'darwin'));
+    const md = stripAllowed(evolveSkillMarkdown('/data/bin/cosyee-evolve'));
     expect(md).not.toMatch(forbidden);
 
-    const footer = stripAllowed(
-      evolveFooter({
-        pluginDir: '/data/plugin',
-        repoRoot: '/repo/root',
-        skillDir: 'video',
-        platform: 'darwin',
-      }),
-    );
+    const footer = stripAllowed(evolveFooter('cosyee:video'));
     expect(footer).not.toMatch(forbidden);
   });
 
-  it('四个内置 skill 的 ensure* 支持按需追加与移除 evolveFooter', () => {
+  it('evolveFooter 为记录型页脚，且四个内置 skill 的 ensure* 支持按需追加与移除', () => {
     const pluginDir = path.join(dir, 'plugin');
-    const repoRoot = path.join(dir, 'repo');
     const fakeInstall = {
       binPath: () => null,
       skillsDir: () => path.join(dir, 'ab-skills'),
@@ -99,19 +122,21 @@ describe('cosyee:skill-evolve 插件', () => {
       pluginDir,
       dataDir: path.join(dir, 'browser'),
       install: fakeInstall,
-      evolveFooter: evolveFooter({ pluginDir, repoRoot, skillDir: 'browser' }),
+      evolveFooter: evolveFooter('cosyee:browser'),
     });
-    ensureVideoPlugin({ pluginDir, evolveFooter: evolveFooter({ pluginDir, repoRoot, skillDir: 'video' }) });
-    ensureShipPlugin({ pluginDir, evolveFooter: evolveFooter({ pluginDir, repoRoot, skillDir: 'ship' }) });
-    ensureTwoFaPlugin({ pluginDir, evolveFooter: evolveFooter({ pluginDir, repoRoot, skillDir: 'twofa' }) });
+    ensureVideoPlugin({ pluginDir, evolveFooter: evolveFooter('cosyee:video') });
+    ensureShipPlugin({ pluginDir, evolveFooter: evolveFooter('cosyee:ship') });
+    ensureTwoFaPlugin({ pluginDir, evolveFooter: evolveFooter('cosyee:2fa') });
 
-    for (const [name, skillDir] of [['browser', 'browser'], ['video', 'video'], ['ship', 'ship'], ['2fa', 'twofa']] as const) {
+    for (const name of ['browser', 'video', 'ship', '2fa']) {
       const md = fs.readFileSync(path.join(pluginDir, 'skills', name, 'SKILL.md'), 'utf8');
-      expect(md).toContain('## 复盘与自我优化');
-      expect(md).toContain(`server/src/${skillDir}/assets`);
+      expect(md).toContain('## 问题记录');
+      expect(md).toContain('mcp__cosyee__report_issue');
+      expect(md).toContain(`target: "skill:cosyee:${name}"`);
+      expect(md).toContain('不要直接修改技能文件');
     }
 
-    // 服务模式（不传 footer）重渲染后复盘段消失
+    // 关闭参与（不传 footer）重渲染后问题记录段消失
     ensureBrowserPlugin({ pluginDir, dataDir: path.join(dir, 'browser'), install: fakeInstall });
     ensureVideoPlugin({ pluginDir });
     ensureShipPlugin({ pluginDir });
@@ -119,7 +144,181 @@ describe('cosyee:skill-evolve 插件', () => {
 
     for (const name of ['browser', 'video', 'ship', '2fa']) {
       const md = fs.readFileSync(path.join(pluginDir, 'skills', name, 'SKILL.md'), 'utf8');
-      expect(md).not.toContain('## 复盘与自我优化');
+      expect(md).not.toContain('## 问题记录');
+    }
+  });
+
+  it('渲染出的 cosyee-evolve.mjs 语法正确、--help 可执行，且 list / apply / revert / merge 正确调接口', async () => {
+    const pluginDir = path.join(dir, 'plugin');
+    ensureEvolvePlugin({ pluginDir });
+    const cliPath = path.join(pluginDir, 'bin', 'cosyee-evolve.mjs');
+
+    // node --check 与 --help
+    execFileSync(process.execPath, ['--check', cliPath], { encoding: 'utf8' });
+    const help = spawnSync(process.execPath, [cliPath, '--help'], { encoding: 'utf8' });
+    expect(help.status).toBe(0);
+    expect(help.stdout).toContain('list');
+    expect(help.stdout).toContain('apply');
+    expect(help.stdout).toContain('revert');
+    expect(help.stdout).toContain('merge');
+
+    // 起一个本地假服务验证 HTTP 交互
+    const received: { method: string; url: string; token: string | undefined; body: unknown }[] = [];
+    const server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        const body = raw ? JSON.parse(raw) : undefined;
+        received.push({
+          method: req.method ?? '',
+          url: req.url ?? '',
+          token: req.headers['x-cosyee-agent-token'] as string | undefined,
+          body,
+        });
+        res.setHeader('content-type', 'application/json');
+        if (req.url?.startsWith('/api/evolve/list')) {
+          res.end(
+            JSON.stringify({
+              issues: [
+                {
+                  id: 'iss_1',
+                  key: 'k1',
+                  target: 'agent:research',
+                  kind: 'slow_call',
+                  layer: 'text',
+                  severe: true,
+                  title: '慢调用：grep 扫描全仓',
+                  suggestion: '先限定目录',
+                  count: 4,
+                  firstAt: 1700000000000,
+                  lastAt: 1700000001000,
+                  status: 'open',
+                  evidence: [
+                    {
+                      at: 1700000001000,
+                      sessionId: 'sess_1',
+                      note: '已运行 11m',
+                      calls: [{ tool: 'Bash', summary: 'grep -rn foo .', durationMs: 660000, status: 'ok' }],
+                    },
+                  ],
+                },
+              ],
+              files: [
+                {
+                  target: 'agent:research',
+                  file: 'delegate/prompts/agents/research.md',
+                  path: '/home/u/.cosyee/assets/delegate/prompts/agents/research.md',
+                  content: '# Research\nLine 1\n',
+                  chars: 18,
+                  factoryChars: 18,
+                  charLimit: 21,
+                  rules: 1,
+                  factoryRules: 1,
+                  ruleLimit: 4,
+                  upstream: { base: 'base text', next: 'next text' },
+                },
+              ],
+            }),
+          );
+          return;
+        }
+        if (req.url === '/api/evolve/apply') {
+          if ((body as { fail?: boolean })?.fail) {
+            res.statusCode = 400;
+            res.end(JSON.stringify({ error: '字数超出预算', details: ['detail A', 'detail B'] }));
+            return;
+          }
+          res.end(
+            JSON.stringify({
+              ok: true,
+              change: { id: 'chg_abc', at: 1, files: [{ file: 'delegate/prompts/agents/research.md', before: 'a', after: 'b' }], reasons: ['r1'], issueIds: ['iss_1'] },
+            }),
+          );
+          return;
+        }
+        if (req.url === '/api/evolve/revert' || req.url === '/api/evolve/merge') {
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        res.statusCode = 404;
+        res.end(JSON.stringify({ error: 'not found' }));
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    const env = { ...process.env, COSYEE_API_URL: `http://127.0.0.1:${port}`, COSYEE_AGENT_TOKEN: 'tok-test' };
+    const runCli = (args: string[]) =>
+      new Promise<{ status: number; stdout: string; stderr: string }>((resolve) => {
+        execFile(process.execPath, [cliPath, ...args], { encoding: 'utf8', env }, (err, stdout, stderr) => {
+          const code = err && typeof (err as NodeJS.ErrnoException & { code?: number }).code === 'number'
+            ? (err as unknown as { code: number }).code
+            : err ? 1 : 0;
+          resolve({ status: code, stdout, stderr });
+        });
+      });
+
+    try {
+      // 1. list 人类可读
+      const listHuman = await runCli(['list', '--target', 'agent:research']);
+      expect(listHuman.status).toBe(0);
+      expect(listHuman.stdout).toContain('iss_1');
+      expect(listHuman.stdout).toContain('slow_call');
+      expect(listHuman.stdout).toContain('×4');
+      expect(listHuman.stdout).toContain('[严重]');
+      expect(listHuman.stdout).toContain('慢调用：grep 扫描全仓');
+      expect(listHuman.stdout).toContain('先限定目录');
+      expect(listHuman.stdout).toContain('grep -rn foo .');
+      expect(listHuman.stdout).toContain('delegate/prompts/agents/research.md');
+      expect(listHuman.stdout).toContain('18 / 21');
+      expect(listHuman.stdout).toContain('1 / 4');
+      expect(listHuman.stdout).toContain('有（待合并）');
+      expect(listHuman.stdout).toContain('# Research');
+      expect(received[0]).toMatchObject({ method: 'GET', url: '/api/evolve/list?target=agent%3Aresearch', token: 'tok-test' });
+
+      // 2. list --json
+      const listJson = await runCli(['list', '--json']);
+      expect(listJson.status).toBe(0);
+      const parsed = JSON.parse(listJson.stdout);
+      expect(parsed.issues).toHaveLength(1);
+      expect(parsed.files).toHaveLength(1);
+
+      // 3. apply 成功
+      const okFile = path.join(dir, 'ok.json');
+      fs.writeFileSync(okFile, JSON.stringify({ files: [{ file: 'delegate/prompts/agents/research.md', before: 'a', after: 'b' }], reasons: ['r1'], issueIds: ['iss_1'] }));
+      const applyOk = await runCli(['apply', okFile]);
+      expect(applyOk.status).toBe(0);
+      expect(applyOk.stdout).toContain('chg_abc');
+
+      // 4. apply 失败：打印 error 和 details 并以非 0 退出
+      const badFile = path.join(dir, 'bad.json');
+      fs.writeFileSync(badFile, JSON.stringify({ fail: true }));
+      const applyBad = await runCli(['apply', badFile]);
+      expect(applyBad.status).not.toBe(0);
+      expect(applyBad.stderr).toContain('字数超出预算');
+      expect(applyBad.stderr).toContain('detail A');
+      expect(applyBad.stderr).toContain('detail B');
+
+      // 5. revert
+      const rev = await runCli(['revert', 'chg_abc']);
+      expect(rev.status).toBe(0);
+      expect(rev.stdout).toContain('chg_abc');
+      expect(received[received.length - 1]).toMatchObject({ method: 'POST', url: '/api/evolve/revert', body: { changeId: 'chg_abc' } });
+
+      // 6. merge
+      const mergedFile = path.join(dir, 'merged.md');
+      fs.writeFileSync(mergedFile, '# merged content\n');
+      const mrg = await runCli(['merge', 'delegate/prompts/agents/research.md', mergedFile]);
+      expect(mrg.status).toBe(0);
+      expect(received[received.length - 1]).toMatchObject({
+        method: 'POST',
+        url: '/api/evolve/merge',
+        body: { file: 'delegate/prompts/agents/research.md', content: '# merged content\n' },
+      });
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 
@@ -131,7 +330,7 @@ describe('cosyee:skill-evolve 插件', () => {
     fs.writeFileSync(targetFile, '# v1\n');
 
     let calls = 0;
-    const dispose = watchSkillAssets(repoRoot, () => { calls++; }, 50);
+    const dispose = watchSkillAssets({ repoRoot, userRoot: null }, () => { calls++; }, 50);
     try {
       // 连续改两次应合并成一次去抖回调
       fs.writeFileSync(targetFile, '# v2\n');
@@ -146,5 +345,30 @@ describe('cosyee:skill-evolve 插件', () => {
     fs.writeFileSync(targetFile, '# v4\n');
     await new Promise((r) => setTimeout(r, 150));
     expect(calls).toBe(1);
+  });
+
+  it('watchSkillAssets 服务模式监听用户目录，忽略 .factory 和 .factory.json', async () => {
+    const userRoot = path.join(dir, 'assets');
+    const videoDir = path.join(userRoot, 'video');
+    const baseDir = path.join(userRoot, '.factory', 'video');
+    fs.mkdirSync(videoDir, { recursive: true });
+    fs.mkdirSync(baseDir, { recursive: true });
+    // 等建目录本身的事件过去再开始监听
+    await new Promise((r) => setTimeout(r, 100));
+
+    let calls = 0;
+    const dispose = watchSkillAssets({ repoRoot: null, userRoot }, () => { calls++; }, 50);
+    try {
+      fs.writeFileSync(path.join(baseDir, 'SKILL.md'), 'base\n');
+      fs.writeFileSync(path.join(userRoot, '.factory.json'), '{}\n');
+      await new Promise((r) => setTimeout(r, 200));
+      expect(calls).toBe(0);
+
+      fs.writeFileSync(path.join(videoDir, 'SKILL.md'), '# user\n');
+      await new Promise((r) => setTimeout(r, 200));
+      expect(calls).toBe(1);
+    } finally {
+      dispose();
+    }
   });
 });

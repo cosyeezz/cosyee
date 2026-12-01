@@ -1,0 +1,364 @@
+// 问题清单：只收内置对象上能靠优化解决的问题，按 key 去重计数，攒够阈值后提醒。
+// 内存中维护，防抖后原子写到 <数据目录>/evolve/issues.json。
+import { randomBytes } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import type {
+  Evidence,
+  EvolveIssue,
+  EvolveSummary,
+  EvolveTarget,
+  EvolveTargetSummary,
+  IssueKind,
+  IssueLayer,
+  IssueStatus,
+} from '@cosyee/shared';
+
+export interface IssueStoreOptions {
+  /** <数据目录>/evolve/issues.json */
+  file: string;
+  config: () => { threshold: number; archiveDays: number };
+  now?: () => number;
+  /** 带 trigger = 有对象新达到阈值或出现新的严重问题；不带 = 静默刷新（已节流） */
+  onSummary?: (s: EvolveSummary) => void;
+  isBuiltinTarget: (t: string) => boolean;
+  targetLabel?: (t: EvolveTarget) => string;
+  sourceMode?: () => boolean;
+  targetInfo?: (t: EvolveTarget) => Partial<EvolveTargetSummary>;
+}
+
+export interface IssueReport {
+  target: string;
+  kind: IssueKind;
+  title: string;
+  layer?: IssueLayer;
+  severe?: boolean;
+  suggestion?: string;
+  evidence?: Evidence;
+}
+
+const KINDS: ReadonlySet<string> = new Set<IssueKind>([
+  'slow_call',
+  'stuck',
+  'repeat_cmd',
+  'retry_loop',
+  'redelegated',
+  'orphan',
+  'invalid_override',
+  'verify_mismatch',
+  'doc_mismatch',
+  'over_restrictive',
+  'other',
+]);
+const EVIDENCE_MAX = 5;
+const TITLE_MAX = 200;
+const SUGGESTION_MAX = 1000;
+const NOTE_MAX = 500;
+const DAY_MS = 24 * 60 * 60_000;
+const ARCHIVE_EVERY_MS = 60 * 60_000;
+const PERSIST_DEBOUNCE_MS = 200;
+const SUMMARY_THROTTLE_MS = 1000;
+
+/** 去掉标题里的大小写、路径、数字和空白差异；去完什么都不剩时保留原文，避免不相干的问题并到一起 */
+function normalizeTitle(title: string): string {
+  const lower = title.toLowerCase();
+  const stripped = lower
+    .replace(/(?:\b[a-z]:)?(?:[\w.~@-]*[\\/])+[\w.~@-]*/g, ' ')
+    .replace(/\d+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return stripped || lower.replace(/\s+/g, ' ').trim();
+}
+
+/** evolve skill 本身不能作为优化对象，不依赖调用方的名单 */
+const isEvolveSkill = (target: string): boolean => /^skill:.*evolve/i.test(target);
+
+function defaultLayer(target: string, kind: IssueKind): IssueLayer {
+  if (kind === 'orphan') return 'text';
+  if (target === 'config:delegate') return 'config';
+  if (kind === 'invalid_override' && target.startsWith('tool:')) return 'schema';
+  return 'text';
+}
+
+function trimEvidence(e: Evidence): Evidence {
+  const out = structuredClone(e);
+  if (out.note && out.note.length > NOTE_MAX) out.note = out.note.slice(0, NOTE_MAX);
+  return out;
+}
+
+export class IssueStore {
+  private readonly issues = new Map<string, EvolveIssue>();
+  private readonly now: () => number;
+  private archivedAt = -Infinity;
+  private dirty = false;
+  private persistTimer: ReturnType<typeof setTimeout> | null = null;
+  private writing: Promise<void> = Promise.resolve();
+  private cooldown: ReturnType<typeof setTimeout> | null = null;
+  private summaryPending = false;
+
+  constructor(private readonly opts: IssueStoreOptions) {
+    this.now = opts.now ?? Date.now;
+    this.load();
+    // 构造期间不推送：回调里可能引用还没赋值的实例
+    this.archivedAt = this.now();
+    if (this.archive()) this.schedulePersist();
+  }
+
+  /** 记一次问题；对象不在内置名单内或参数无效时抛错 */
+  report(input: IssueReport): EvolveIssue {
+    const target = input.target as EvolveTarget;
+    if (typeof target !== 'string' || !target || isEvolveSkill(target) || !this.opts.isBuiltinTarget(target)) {
+      throw new Error(`不是可优化的内置对象: ${String(input.target)}`);
+    }
+    if (!KINDS.has(input.kind)) throw new Error(`未知的问题类型: ${String(input.kind)}`);
+    const title = typeof input.title === 'string' ? input.title.replace(/\s+/g, ' ').trim().slice(0, TITLE_MAX) : '';
+    if (!title) throw new Error('问题标题不能为空');
+
+    this.archiveIfDue();
+    const now = this.now();
+    const key = `${target}|${input.kind}|${normalizeTitle(title)}`;
+    const wasDue = this.isDue(target);
+    let issue = [...this.issues.values()].find((i) => i.key === key);
+    const wasOpenSevere = issue?.status === 'open' && issue.severe;
+    const suggestion = input.suggestion?.trim().slice(0, SUGGESTION_MAX);
+
+    if (issue) {
+      issue.count++;
+      issue.lastAt = now;
+      issue.severe = issue.severe || !!input.severe;
+      if (suggestion) issue.suggestion = suggestion;
+      // 已解决 / 已归档的又出现了就重开；已忽略的只累加
+      if (issue.status === 'resolved' || issue.status === 'archived') {
+        issue.status = 'open';
+        delete issue.changeId;
+      }
+    } else {
+      issue = {
+        id: `iss_${randomBytes(8).toString('hex')}`,
+        key,
+        target,
+        kind: input.kind,
+        layer: input.layer ?? defaultLayer(target, input.kind),
+        severe: !!input.severe,
+        title,
+        ...(suggestion ? { suggestion } : {}),
+        count: 1,
+        firstAt: now,
+        lastAt: now,
+        status: 'open',
+        evidence: [],
+      };
+      this.issues.set(issue.id, issue);
+    }
+    if (input.evidence) issue.evidence = [...issue.evidence, trimEvidence(input.evidence)].slice(-EVIDENCE_MAX);
+
+    this.schedulePersist();
+    const newSevere = issue.status === 'open' && issue.severe && !wasOpenSevere;
+    if (newSevere || (!wasDue && this.isDue(target))) this.emitNow(target);
+    else this.emitThrottled();
+    return structuredClone(issue);
+  }
+
+  /** 按最近出现时间倒序 */
+  list(status?: IssueStatus): EvolveIssue[] {
+    return [...this.issues.values()]
+      .filter((i) => !status || i.status === status)
+      .sort((a, b) => b.lastAt - a.lastAt)
+      .map((i) => structuredClone(i));
+  }
+
+  get(id: string): EvolveIssue | undefined {
+    const issue = this.issues.get(id);
+    return issue && structuredClone(issue);
+  }
+
+  setStatus(id: string, status: IssueStatus, changeId?: string): EvolveIssue | undefined {
+    const issue = this.issues.get(id);
+    if (!issue) return undefined;
+    this.applyStatus(issue, status, changeId);
+    this.changed();
+    return structuredClone(issue);
+  }
+
+  setLayer(id: string, layer: IssueLayer): EvolveIssue | undefined {
+    const issue = this.issues.get(id);
+    if (!issue) return undefined;
+    issue.layer = layer;
+    this.changed();
+    return structuredClone(issue);
+  }
+
+  /** 把一次改动关联的问题标为已解决；不存在的 id 忽略 */
+  resolveMany(ids: readonly string[], changeId: string): EvolveIssue[] {
+    const done: EvolveIssue[] = [];
+    for (const id of ids) {
+      const issue = this.issues.get(id);
+      if (!issue) continue;
+      this.applyStatus(issue, 'resolved', changeId);
+      done.push(structuredClone(issue));
+    }
+    if (done.length) this.changed();
+    return done;
+  }
+
+  /** 超过 archiveDays 天仍只出现过 1 次的问题归档；返回归档条数 */
+  archiveStale(): number {
+    this.archivedAt = this.now();
+    const n = this.archive();
+    if (n) this.changed();
+    return n;
+  }
+
+  summary(): EvolveSummary {
+    const { threshold } = this.opts.config();
+    const agg = new Map<EvolveTarget, { count: number; severe: boolean }>();
+    for (const i of this.issues.values()) {
+      if (i.status !== 'open') continue;
+      const a = agg.get(i.target) ?? { count: 0, severe: false };
+      a.count += i.count;
+      a.severe = a.severe || i.severe;
+      agg.set(i.target, a);
+    }
+    const targets: EvolveTargetSummary[] = [...agg].map(([target, a]) => {
+      const info = this.opts.targetInfo?.(target) ?? {};
+      return {
+        ...info,
+        target,
+        label: info.label ?? this.opts.targetLabel?.(target) ?? target,
+        count: a.count,
+        severe: a.severe,
+        due: a.count >= threshold || a.severe,
+      };
+    });
+    targets.sort(
+      (a, b) => Number(b.due) - Number(a.due) || Number(b.severe) - Number(a.severe) || b.count - a.count || a.target.localeCompare(b.target),
+    );
+    return {
+      threshold,
+      targets,
+      due: targets.filter((t) => t.due).map((t) => t.target),
+      sourceMode: this.opts.sourceMode?.() ?? false,
+    };
+  }
+
+  /** 立即写盘并等写完（服务退出和测试用） */
+  flush(): Promise<void> {
+    if (this.persistTimer) clearTimeout(this.persistTimer);
+    this.persistTimer = null;
+    if (!this.dirty) return this.writing;
+    this.dirty = false;
+    const data = JSON.stringify({ issues: [...this.issues.values()] });
+    this.writing = this.writing.then(async () => {
+      const dir = path.dirname(this.opts.file);
+      const tmp = `${this.opts.file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+      try {
+        await fs.promises.mkdir(dir, { recursive: true });
+        await fs.promises.writeFile(tmp, data);
+        await fs.promises.rename(tmp, this.opts.file);
+      } catch (e) {
+        await fs.promises.unlink(tmp).catch(() => {});
+        console.warn('[evolve] 写问题清单失败:', e instanceof Error ? e.message : e);
+      }
+    });
+    return this.writing;
+  }
+
+  private load(): void {
+    let raw: string;
+    try {
+      raw = fs.readFileSync(this.opts.file, 'utf8');
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') {
+        console.warn('[evolve] 读问题清单失败:', e instanceof Error ? e.message : e);
+      }
+      return;
+    }
+    try {
+      const data = JSON.parse(raw) as { issues?: unknown };
+      if (!Array.isArray(data?.issues)) throw new Error('缺少 issues 数组');
+      for (const i of data.issues as Partial<EvolveIssue>[]) {
+        if (!i || typeof i.id !== 'string' || typeof i.key !== 'string' || typeof i.target !== 'string' || typeof i.count !== 'number') continue;
+        this.issues.set(i.id, { ...(i as EvolveIssue), evidence: Array.isArray(i.evidence) ? i.evidence : [] });
+      }
+    } catch (e) {
+      console.warn('[evolve] 问题清单损坏，另存后从空清单开始:', e instanceof Error ? e.message : e);
+      try {
+        fs.copyFileSync(this.opts.file, `${this.opts.file}.corrupt-${this.now()}`);
+      } catch { /* 备份失败也继续 */ }
+    }
+  }
+
+  private archiveIfDue(): void {
+    if (this.now() - this.archivedAt >= ARCHIVE_EVERY_MS) this.archiveStale();
+  }
+
+  private archive(): number {
+    const cutoff = this.now() - this.opts.config().archiveDays * DAY_MS;
+    let n = 0;
+    for (const issue of this.issues.values()) {
+      if (issue.status === 'open' && issue.count === 1 && (issue.reopenedAt ?? issue.firstAt) < cutoff) {
+        issue.status = 'archived';
+        n++;
+      }
+    }
+    return n;
+  }
+
+  private isDue(target: EvolveTarget): boolean {
+    let count = 0;
+    for (const i of this.issues.values()) {
+      if (i.target !== target || i.status !== 'open') continue;
+      if (i.severe) return true;
+      count += i.count;
+    }
+    return count > 0 && count >= this.opts.config().threshold;
+  }
+
+  private applyStatus(issue: EvolveIssue, status: IssueStatus, changeId?: string): void {
+    // 手动重开后重新计归档期限，不然下一次清理又被归档
+    if (status === 'open' && issue.status !== 'open') issue.reopenedAt = this.now();
+    issue.status = status;
+    if (changeId) issue.changeId = changeId;
+    else if (status === 'open') delete issue.changeId;
+  }
+
+  private changed(): void {
+    this.schedulePersist();
+    this.emitThrottled();
+  }
+
+  private schedulePersist(): void {
+    this.dirty = true;
+    this.persistTimer ??= setTimeout(() => void this.flush(), PERSIST_DEBOUNCE_MS);
+  }
+
+  private emitNow(trigger?: EvolveTarget): void {
+    // 这次推送带的就是最新状态，排队中的静默刷新不用再发
+    this.summaryPending = false;
+    if (!this.opts.onSummary) return;
+    try {
+      this.opts.onSummary({ ...this.summary(), ...(trigger ? { trigger } : {}) });
+    } catch (e) {
+      console.warn('[evolve] 推送问题汇总失败:', e instanceof Error ? e.message : e);
+    }
+  }
+
+  /** 静默刷新：立即发一次，之后 1 秒内的变化合并成一次 */
+  private emitThrottled(): void {
+    if (this.cooldown) {
+      this.summaryPending = true;
+      return;
+    }
+    // 先占住冷却期：onSummary 里再触发变化时不会递归推送
+    this.startCooldown();
+    this.emitNow();
+  }
+
+  private startCooldown(): void {
+    this.cooldown = setTimeout(() => {
+      this.cooldown = null;
+      if (this.summaryPending) this.emitThrottled();
+    }, SUMMARY_THROTTLE_MS);
+    this.cooldown.unref?.();
+  }
+}

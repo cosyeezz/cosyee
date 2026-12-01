@@ -1,0 +1,81 @@
+// 已解决页的一条变更：时间、原因、改了哪些文件（行级 diff，可展开）、单条回退。
+import { useMemo, useState } from 'react';
+import type { EvolveChange } from '@cosyee/shared';
+import { Chevron, Reveal } from '../context/Fold';
+import { ConfirmActionButton } from '../sidebar/ActionButtons';
+import { formatAbsoluteTime } from '../sidebar/formatTime';
+import { collapseDiff, diffLines, diffStat } from './model';
+
+function FileDiff({ file, before, after }: { file: string; before: string; after: string }) {
+  const [open, setOpen] = useState(false);
+  const { rows, add, del } = useMemo(() => {
+    const ops = diffLines(before, after);
+    return { rows: collapseDiff(ops), ...diffStat(ops) };
+  }, [before, after]);
+  return (
+    <div className="cz-evolve-file">
+      <button type="button" className="cz-evolve-file__head" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
+        <Chevron open={open} size={13} />
+        <span className="cz-evolve-file__name" title={file}>{file}</span>
+        <span className="cz-evolve-file__stat"><b className="is-add">+{add}</b> <b className="is-del">-{del}</b></span>
+      </button>
+      <Reveal open={open}>
+        <pre className="cz-evolve-diff">
+          {rows.map((r, i) =>
+            r.t === 'gap' ? (
+              <span className="cz-evolve-diff__gap" key={i}>… 省略 {r.n} 行未改动</span>
+            ) : (
+              <span className={`cz-evolve-diff__line is-${r.t}`} key={i}>
+                <i aria-hidden="true">{r.t === 'add' ? '+' : r.t === 'del' ? '-' : ' '}</i>
+                {r.text || ' '}
+              </span>
+            ),
+          )}
+        </pre>
+      </Reveal>
+    </div>
+  );
+}
+
+export function ChangeCard({
+  change,
+  busy,
+  onRevert,
+}: {
+  change: EvolveChange;
+  busy?: boolean;
+  onRevert: (id: string) => void;
+}) {
+  const reverted = typeof change.revertedAt === 'number';
+  return (
+    <article className={`cz-evolve-change${reverted ? ' is-reverted' : ''}`}>
+      <header className="cz-evolve-change__head">
+        <span className="cz-evolve-change__time">{formatAbsoluteTime(change.at)}</span>
+        <span className="cz-evolve-dim">{change.files.length} 个文件</span>
+        {reverted && <span className="cz-evolve-tag is-warn" title={formatAbsoluteTime(change.revertedAt!)}>已回退</span>}
+        <span className="cz-evolve-change__sp" />
+        {!reverted && (
+          <ConfirmActionButton
+            icon="undo"
+            text="回退"
+            className="cz-evolve-btn is-small"
+            safe
+            label="回退这条变更"
+            confirmText="回退这条变更？"
+            note="文件会恢复到这次改动之前的内容。"
+            confirmLabel="回退"
+            requireConfirm
+            disabled={busy}
+            onConfirm={() => onRevert(change.id)}
+          />
+        )}
+      </header>
+      {change.reasons.length > 0 && (
+        <ul className="cz-evolve-change__reasons">
+          {change.reasons.map((r, i) => <li key={i}>{r}</li>)}
+        </ul>
+      )}
+      {change.files.map((f) => <FileDiff key={f.file} file={f.file} before={f.before} after={f.after} />)}
+    </article>
+  );
+}

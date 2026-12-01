@@ -958,13 +958,13 @@ function SkillRow({
         </span>
       </span>
       <span className="cz-ctx__skill-acts">
-        {skill.evolve !== undefined && (
+        {skill.evolve !== undefined && skill.name !== 'cosyee:evolve' && (
           <button
             type="button"
             role="switch"
             aria-checked={skill.evolve}
             aria-label={`${label}：自我优化${skill.evolve ? '已开启' : '已关闭'}，点击切换`}
-            title={skill.evolve ? '自我优化：已开启（执行中或结束时复盘并改进源码）' : '自我优化：已关闭（点击开启）'}
+            title={skill.evolve ? '自我优化：已开启（遇到问题时自动记录，待 /evolve 审批优化）' : '自我优化：已关闭（点击开启）'}
             className={`cz-ctx__evolve${skill.evolve ? ' is-on' : ''}`}
             disabled={!onEvolve}
             onClick={() => {

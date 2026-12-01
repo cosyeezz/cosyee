@@ -51,6 +51,8 @@ export interface BackendRunOptions {
   onUsage?: (point: CachePoint, window: number | null, extra?: { reasoning?: number }) => void;
   /** 后端会话建立（或恢复）完成、开始 prompt 之前报告会话 id 与所属账号 id */
   onSession?: (sessionId: string, accountId?: string) => void;
+  /** 本次运行使用的后端子进程 PID（用于孤儿进程检测；进程重建时会再次回调） */
+  onPid?: (pid: number) => void;
 }
 
 export interface BackendResult {
@@ -104,4 +106,6 @@ export interface DelegateBackend {
   hold?(cwd: string): () => void;
   /** 让进程池 / 后端忘记某账号上某会话的内存缓存（会话迁移到该账号后调用，避免命中旧缓存） */
   forgetSession?(accountId: string, sessionId: string): void;
+  /** 池化后端查询某会话所在常驻进程的 PID、活跃会话数与是否独占该进程（孤儿进程检测用） */
+  processFor?(sessionId: string, accountId?: string): { pid: number; activeSessions: number; exclusive?: boolean } | null;
 }

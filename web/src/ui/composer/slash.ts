@@ -15,6 +15,24 @@ export function matchSlash(before: string): { start: number; query: string } | n
 export interface SlashItem {
   name: string;
   group: 'command' | 'skill';
+  /** 命令说明（只有本页自己提供的命令有） */
+  description?: string;
+}
+
+/** 页面自己提供的命令（后端的命令清单里没有）：名字 → 说明 */
+const LOCAL_COMMANDS: Record<string, string> = {
+  evolve: '发起内置能力自我优化',
+};
+
+/** 后端给的命令清单 + 页面自己的命令 */
+export function withLocalCommands(commands: string[]): string[] {
+  const have = new Set(commands.map((c) => c.replace(/^\//, '')));
+  return [...commands, ...Object.keys(LOCAL_COMMANDS).filter((n) => !have.has(n))];
+}
+
+/** 发出前改写：开头的 `/evolve [对象]` 实际执行的是内置 skill `/cosyee:evolve [对象]`；其余原样返回 */
+export function rewriteEvolve(text: string): string {
+  return text.replace(/^\s*\/evolve(?=\s|$)/, '/cosyee:evolve');
 }
 
 /** 命令在前、skill 在后；前缀匹配优先于包含匹配；name 去掉可能带的前导 / 并去重 */
@@ -29,7 +47,10 @@ export function filterSlash(commands: string[], skills: string[], query: string)
       .filter((n) => n.toLowerCase().includes(q));
     const prefix = hits.filter((n) => n.toLowerCase().startsWith(q));
     const rest = hits.filter((n) => !n.toLowerCase().startsWith(q));
-    return [...prefix, ...rest].map((name) => ({ name, group }));
+    return [...prefix, ...rest].map((name) => {
+      const description = group === 'command' ? LOCAL_COMMANDS[name] : undefined;
+      return description ? { name, group, description } : { name, group };
+    });
   };
   return [...build(commands, 'command'), ...build(skills, 'skill')];
 }

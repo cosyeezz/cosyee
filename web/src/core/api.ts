@@ -1,6 +1,7 @@
 // 前端访问后端的唯一入口。UI 组件只调用这里的函数；开发阶段可以用 web/src/mock 下的数据代替。
 import type {
   AgyAccountList, BrowserHistoryItem, BrowserMarks, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateAccountGroup, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, AccountMode, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, LedgerBackend, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SkillContent, SkillMode, SpeechKind, SpeechStatus, SubagentConfig, SubagentMode, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, UsageInfo, VideoSettings, VideoStatus, Workspace,
+  EvolveApplyInput, EvolveChange, EvolveIssue, EvolveIssueList, EvolveListResult, EvolveReportInput, IssueLayer, IssueStatus, MonitorStats,
 } from '@cosyee/shared';
 import { localPathHref } from '@cosyee/shared';
 import type {
@@ -404,7 +405,7 @@ export const api = {
     req<ContextUsage | null>('POST', `/api/context/${id}/refresh`, { ...(cwd ? { cwd } : {}), ...(draft ? { draft: true } : {}) }),
   /** 设置 skill 状态（全局，立即下发给运行中的会话） */
   setSkillMode: (name: string, mode: SkillMode) => req<{ ok: true }>('POST', '/api/skills', { name, mode }),
-  /** 开关内置 skill 的源码模式自我优化（仅源码模式） */
+  /** 开关内置 skill 的自我优化问题记录页脚 */
   setSkillEvolve: (name: string, on: boolean) => req<{ ok: true; evolveSkills: string[] }>('POST', '/api/skills/evolve', { name, on }),
   removeSkill: (name: string, session: string | null, cwd: string | null) =>
     req<{ ok: true; backup: string }>('POST', '/api/skills/remove', { name, session, cwd }),
@@ -460,6 +461,22 @@ export const api = {
     reqDetailed<TwoFaImportPreviewResult>('POST', '/api/2fa/import/preview', input),
   twoFaSync: () => reqDetailed<{ sync: TwoFaSync }>('POST', '/api/2fa/sync', {}),
   twoFaStatus: () => req<{ sync: TwoFaSync }>('GET', '/api/2fa/status'),
+  /** 内置能力自我优化（接口见 shared/src/evolve.ts）：问题清单、变更记录与回退、出厂版本合并 / 回写。推送走 socket 的 t:'evolve' */
+  evolveIssues: (status: IssueStatus) => req<EvolveIssueList>('GET', `/api/evolve/issues?${q({ status })}`),
+  evolveUpdateIssue: (id: string, patch: { status?: IssueStatus; layer?: IssueLayer }) =>
+    req<EvolveIssue>('POST', `/api/evolve/issues/${encodeURIComponent(id)}`, patch),
+  evolveReport: (input: EvolveReportInput) => req<{ ok: true; issue: EvolveIssue }>('POST', '/api/evolve/report', input),
+  evolveList: (target?: string) => req<EvolveListResult>('GET', `/api/evolve/list${target ? `?${q({ target })}` : ''}`),
+  evolveApply: (input: EvolveApplyInput) => req<{ ok: true; change: EvolveChange }>('POST', '/api/evolve/apply', input),
+  evolveRevert: (changeId: string) => req<{ ok: true }>('POST', '/api/evolve/revert', { changeId }),
+  evolveMerge: (file: string, content: string) => req<{ ok: true }>('POST', '/api/evolve/merge', { file, content }),
+  /** 仅源码模式：用户副本回写为仓库里的出厂版本 */
+  evolvePromote: (file: string) => req<{ ok: true }>('POST', '/api/evolve/promote', { file }),
+  evolveChanges: () => req<{ changes: EvolveChange[] }>('GET', '/api/evolve/changes'),
+  /** 运行监控：工具调用统计、慢调用与报错、孤儿进程（结束进程只由用户在面板上触发） */
+  monitorStats: (sinceMs?: number) =>
+    req<MonitorStats>('GET', `/api/monitor/stats${sinceMs === undefined ? '' : `?${q({ sinceMs: String(sinceMs) })}`}`),
+  monitorKill: (pids: number[]) => req<{ ok: true; killed: number[] }>('POST', '/api/monitor/kill', { pids }),
 };
 
 // ───────────── WebSocket ─────────────

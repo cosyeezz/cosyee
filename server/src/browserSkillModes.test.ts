@@ -58,13 +58,26 @@ describe('官方 agent-browser skill 默认关闭', () => {
 });
 
 describe('内置 skill 自我优化参与名单（evolveSkills / setEvolveSkill）', () => {
-  it('非源码模式返回 null，setEvolveSkill 抛 409', () => {
-    const m = new Manager({ sourceMode: false } as never);
-    expect(m.evolveSkills()).toBeNull();
-    expect(() => m.setEvolveSkill('cosyee:video', false)).toThrow(/源码模式/);
+  it('服务模式与源码模式均返回名单（自动排除 cosyee:evolve / 旧名），并拒绝将 evolve 本身加入名单', () => {
+    let saved: string[] = ['cosyee:browser', 'cosyee:skill-evolve', 'cosyee:evolve'];
+    const m = new Manager({
+      sourceMode: false,
+      skills: {
+        get: () => ({}),
+        set: () => {},
+        setMany: () => {},
+        remove: () => {},
+        getEvolve: () => saved,
+        setEvolve: (names: string[]) => { saved = names; },
+      },
+    } as never);
+    expect(m.evolveSkills()).toEqual(['cosyee:browser']);
+    expect(() => m.setEvolveSkill('cosyee:evolve', true)).toThrow(/不参与自我优化/);
+    expect(() => m.setEvolveSkill('cosyee:skill-evolve', true)).toThrow(/不参与自我优化/);
+    expect(m.setEvolveSkill('cosyee:video', true)).toEqual(['cosyee:browser', 'cosyee:video']);
   });
 
-  it('源码模式保存名单、重渲染插件目录、更新 contextCache 并推送给订阅者', () => {
+  it('保存名单、重渲染插件目录、更新 contextCache 并推送给订阅者', () => {
     let saved: string[] = ['cosyee:browser', 'cosyee:video'];
     const pluginDir = vi.fn(() => '/tmp/plugin');
     const m = new Manager({

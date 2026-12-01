@@ -39,8 +39,13 @@ export function findSourceRepo(from: string): string | null {
   return null;
 }
 
-/** 定位某个内置 skill 的 assets 目录（源码模式先仓库，再打包布局，再源码布局）；找不到返回 null */
-export function assetDir(dir: string): string | null {
+/** 当前设置的源码仓库根目录；安装版为 null */
+export function getSourceRepo(): string | null {
+  return sourceRepoRoot;
+}
+
+/** 定位某个内置 skill 的出厂 assets 目录（源码模式先仓库，再打包布局，再源码布局）；找不到返回 null */
+export function factoryDir(dir: string): string | null {
   const candidates = [
     ...(sourceRepoRoot ? [path.join(sourceRepoRoot, 'server', 'src', dir, 'assets')] : []),
     path.join(HERE, 'skill-assets', dir),
@@ -55,6 +60,17 @@ export function assetDir(dir: string): string | null {
     }
   }
   return null;
+}
+
+/** 用户目录资源层（evolve/userAssets.ts 的 setUserAssetsRoot 注入，避免循环 import） */
+let userResolver: ((dir: string) => string | null) | null = null;
+export function setAssetResolver(fn: ((dir: string) => string | null) | null): void {
+  userResolver = fn;
+}
+
+/** 运行时读取用的 assets 目录：设置了用户根目录时先同步出厂版本再返回用户目录，否则就是出厂目录 */
+export function assetDir(dir: string): string | null {
+  return userResolver ? userResolver(dir) : factoryDir(dir);
 }
 
 /** 读取某个 skill assets 下的文本文件（统一 LF 换行），不存在时抛错 */
@@ -118,7 +134,8 @@ export interface RenderSkillDirOptions {
   sourceDir?: string;
 }
 
-function collectFiles(root: string, prefix = ''): string[] {
+/** 目录下全部文件的相对路径（正斜杠），跳过渲染清单 */
+export function collectFiles(root: string, prefix = ''): string[] {
   const out: string[] = [];
   for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
     if (entry.name === MANIFEST_NAME) continue;
@@ -153,7 +170,8 @@ function readManifest(manifestPath: string): string[] {
   return [];
 }
 
-function removeEmptyParents(dir: string, stopAt: string): void {
+/** 从 dir 起向上删除空目录，到 stopAt 为止（不删 stopAt） */
+export function removeEmptyParents(dir: string, stopAt: string): void {
   const root = path.resolve(stopAt);
   let cur = path.resolve(dir);
   while (cur !== root && cur.startsWith(root + path.sep)) {

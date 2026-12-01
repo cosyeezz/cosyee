@@ -14,3 +14,4 @@ export * from './planHandoff.ts';
 export * from './skillOrder.ts';
 export * from './delegateTuning.ts';
 export * from './contextUsage.ts';
+export * from './evolve.ts';

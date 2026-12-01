@@ -1,0 +1,477 @@
+// 运行监控：记录每次工具调用（主会话和委派子代理）的耗时与状态，按规则发出信号。
+// 记录写到 <dir>/<会话 id>.jsonl（调用结束时追加完整记录，委派任务结束记录也追加进同一个文件）。
+// 这里只负责记录和检测，信号怎么升级为问题由调用方决定。
+import { randomBytes } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { JobRecord, MonitorStats, MonitorToolStat, OrphanProcess, ToolCallRecord, ToolCallStatus } from '@cosyee/shared';
+import { isSafeId } from '../paths.js';
+
+export type MonitorSignal =
+  /** 超过 slowCallMs，每条调用一次 */
+  | { type: 'slow'; call: ToolCallRecord }
+  /** 超过 severeCallMs，每条调用一次 */
+  | { type: 'stuck'; call: ToolCallRecord }
+  /** 同一条命令执行次数达到 repeatCount */
+  | { type: 'repeat_cmd'; calls: ToolCallRecord[] }
+  /** 同一工具以同一错误连续失败 3 次 */
+  | { type: 'retry_loop'; calls: ToolCallRecord[] }
+  /** 新委派与同会话里刚结束的任务高度相似 */
+  | { type: 'redelegated'; sessionId: string; jobId: string; prevJobId: string };
+
+export interface MonitorOptions {
+  /** <数据目录>/monitor */
+  dir: string;
+  config: () => { slowCallMs: number; severeCallMs: number; repeatCount: number };
+  now?: () => number;
+  onSignal?: (s: MonitorSignal) => void;
+}
+
+/** 每个会话保留的记录条数 */
+const MAX_RECORDS = 2000;
+/** 超出这么多条才重写一次文件，避免之后每次追加都重写 */
+const TRIM_SLACK = 200;
+const SUMMARY_MAX = 300;
+const ERROR_MAX = 500;
+const RECENT_MAX = 50;
+/** 主会话的重复检测、重复委派检测的时间窗口 */
+const WINDOW_MS = 30 * 60_000;
+const RETRY_COUNT = 3;
+const ERROR_SIG_CHARS = 120;
+const PROMPT_CHARS = 400;
+const SIMILARITY = 0.8;
+const DAY_MS = 24 * 60 * 60_000;
+const EXPIRE_DAYS = 30;
+const CJK_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu;
+
+interface Open {
+  rec: ToolCallRecord;
+  slowSent: boolean;
+  stuckSent: boolean;
+}
+
+/** 一个检测范围（委派任务，或主会话）的重复 / 重试状态 */
+interface Scope {
+  /** true = 主会话：只看最近 WINDOW_MS */
+  windowed: boolean;
+  /** tool + 规范化命令 → 最近几次执行 */
+  repeats: Map<string, ToolCallRecord[]>;
+  /** tool → 当前的连续同错误失败 */
+  streaks: Map<string, { sig: string; calls: ToolCallRecord[] }>;
+  /** 已经发过信号的 key */
+  fired: Set<string>;
+}
+
+interface DelegatePromptRec {
+  jobId: string;
+  words: Set<string>;
+  endedAt?: number;
+}
+
+interface CachedFile {
+  mtimeMs: number;
+  size: number;
+  calls: ToolCallRecord[];
+}
+
+const clip = (s: string, max: number): string => (s.length > max ? s.slice(0, max) : s);
+
+/** 前 400 字的词集：小写、去标点，按空白切词，CJK 逐字成词 */
+function promptWords(prompt: string): Set<string> {
+  const text = prompt
+    .toLowerCase()
+    .replace(/[\p{P}\p{S}]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const head = [...text].slice(0, PROMPT_CHARS).join('');
+  return new Set(head.replace(CJK_RE, ' $& ').split(' ').filter(Boolean));
+}
+
+function jaccard(a: Set<string>, b: Set<string>): number {
+  if (!a.size || !b.size) return 0;
+  let both = 0;
+  for (const w of a) if (b.has(w)) both++;
+  return both / (a.size + b.size - both);
+}
+
+/** 最近秩百分位；sorted 为升序 */
+function percentile(sorted: number[], p: number): number {
+  return sorted.length ? sorted[Math.max(0, Math.ceil(p * sorted.length) - 1)]! : 0;
+}
+
+function groupStats(calls: ToolCallRecord[], keyOf: (c: ToolCallRecord) => string): MonitorToolStat[] {
+  const groups = new Map<string, { count: number; errors: number; durations: number[] }>();
+  for (const c of calls) {
+    const key = keyOf(c);
+    let g = groups.get(key);
+    if (!g) groups.set(key, (g = { count: 0, errors: 0, durations: [] }));
+    g.count++;
+    if (c.status === 'error') g.errors++;
+    // 转后台的调用没跑完，耗时不代表执行时间
+    if (c.status !== 'backgrounded' && typeof c.durationMs === 'number') g.durations.push(c.durationMs);
+  }
+  return [...groups]
+    .map(([key, g]) => {
+      const sorted = g.durations.sort((a, b) => a - b);
+      return { key, count: g.count, errors: g.errors, p50: percentile(sorted, 0.5), p95: percentile(sorted, 0.95) };
+    })
+    .sort((a, b) => b.count - a.count || a.key.localeCompare(b.key));
+}
+
+const backendOf = (c: ToolCallRecord): string => c.backend ?? (c.scope === 'main' ? 'claude' : 'unknown');
+
+export class Monitor {
+  /** 运行中的调用；id 需全局唯一 */
+  private readonly open = new Map<string, Open>();
+  private readonly scopes = new Map<string, Scope>();
+  /** 会话 id → 委派过的任务提示词 */
+  private readonly delegations = new Map<string, DelegatePromptRec[]>();
+  private readonly orphanList = new Map<string, OrphanProcess>();
+  /** 会话文件里现有的行数 */
+  private readonly lineCounts = new Map<string, number>();
+  private readonly cache = new Map<string, CachedFile>();
+  private readonly now: () => number;
+  private timer: ReturnType<typeof setInterval> | null = null;
+
+  constructor(private readonly opts: MonitorOptions) {
+    this.now = opts.now ?? Date.now;
+    this.cleanupExpired();
+  }
+
+  /** 删除超过 maxAgeDays 天未更新的会话监控 jsonl（启动时自动跑一次） */
+  cleanupExpired(maxAgeDays = EXPIRE_DAYS): number {
+    let names: string[];
+    try {
+      names = fs.readdirSync(this.opts.dir);
+    } catch {
+      return 0;
+    }
+    const cutoff = this.now() - maxAgeDays * DAY_MS;
+    let removed = 0;
+    for (const name of names) {
+      if (!name.endsWith('.jsonl')) continue;
+      const file = path.join(this.opts.dir, name);
+      try {
+        const st = fs.statSync(file);
+        if (st.isFile() && st.mtimeMs < cutoff) {
+          fs.rmSync(file, { force: true });
+          this.cache.delete(file);
+          this.lineCounts.delete(file);
+          removed++;
+        }
+      } catch {
+        /* 忽略竞态删除或权限错误 */
+      }
+    }
+    return removed;
+  }
+
+  start(rec: Omit<ToolCallRecord, 'status' | 'startedAt'> & { startedAt?: number }): void {
+    const existing = this.open.get(rec.id);
+    if (existing) {
+      // 同一调用重复上报开始：只补上之前缺的命令
+      if (!existing.rec.summary && rec.summary) existing.rec.summary = clip(rec.summary, SUMMARY_MAX);
+      return;
+    }
+    this.open.set(rec.id, {
+      rec: {
+        ...rec,
+        kind: 'call',
+        ...(rec.scope === 'main' && !rec.backend ? { backend: 'claude' } : {}),
+        summary: clip(rec.summary ?? '', SUMMARY_MAX),
+        startedAt: rec.startedAt ?? this.now(),
+        status: 'running',
+      },
+      slowSent: false,
+      stuckSent: false,
+    });
+  }
+
+  update(id: string, patch: { summary?: string }): void {
+    const o = this.open.get(id);
+    if (o && patch.summary) o.rec.summary = clip(patch.summary, SUMMARY_MAX);
+  }
+
+  end(id: string, status: Exclude<ToolCallStatus, 'running'>, error?: string, at?: number): void {
+    const o = this.open.get(id);
+    if (!o) return;
+    this.open.delete(id);
+    const rec = o.rec;
+    const endedAt = at ?? this.now();
+    rec.status = status;
+    rec.endedAt = endedAt;
+    rec.durationMs = Math.max(0, endedAt - rec.startedAt);
+    if (error) rec.error = clip(error, ERROR_MAX);
+    // 两次扫描之间结束的慢调用在这里补判
+    this.checkDuration(o, rec.durationMs);
+    this.append(rec.sessionId, rec);
+    this.checkPatterns(rec);
+  }
+
+  /** 把匹配的运行中调用全部结束。条件全部满足才算匹配；未给出过滤条件时什么也不做 */
+  cancelOpen(
+    filter: { jobId?: string; sessionId?: string; scope?: ToolCallRecord['scope'] },
+    status: Exclude<ToolCallStatus, 'running'> = 'cancelled',
+  ): void {
+    if (!filter.jobId && !filter.sessionId && !filter.scope) return;
+    for (const [id, { rec }] of [...this.open]) {
+      if (filter.jobId && rec.jobId !== filter.jobId) continue;
+      if (filter.sessionId && rec.sessionId !== filter.sessionId) continue;
+      if (filter.scope && rec.scope !== filter.scope) continue;
+      this.end(id, status);
+    }
+  }
+
+  jobEnd(rec: JobRecord): void {
+    this.append(rec.sessionId, { ...rec, ...(rec.error ? { error: clip(rec.error, ERROR_MAX) } : {}) });
+    this.scopes.delete(`job:${rec.jobId}`);
+    const prev = this.delegations.get(rec.sessionId)?.find((d) => d.jobId === rec.jobId);
+    if (prev) prev.endedAt = this.now();
+  }
+
+  running(): ToolCallRecord[] {
+    return [...this.open.values()].map((o) => ({ ...o.rec })).sort((a, b) => a.startedAt - b.startedAt);
+  }
+
+  /** 该任务最早开始的运行中调用（进度提醒用） */
+  runningFor(jobId: string): ToolCallRecord | undefined {
+    return this.running().find((c) => c.jobId === jobId);
+  }
+
+  tick(): void {
+    const now = this.now();
+    for (const o of this.open.values()) this.checkDuration(o, now - o.rec.startedAt);
+    this.prune(now);
+  }
+
+  startTimer(intervalMs = 30_000): void {
+    this.stopTimer();
+    this.timer = setInterval(() => this.tick(), intervalMs);
+    this.timer.unref?.();
+  }
+
+  stopTimer(): void {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+  }
+
+  noteDelegateStart(sessionId: string, jobId: string, prompt: string): void {
+    const now = this.now();
+    const words = promptWords(prompt);
+    const list = (this.delegations.get(sessionId) ?? []).filter(
+      // 同一个任务续跑不和自己比
+      (d) => d.jobId !== jobId && (d.endedAt === undefined || now - d.endedAt <= WINDOW_MS),
+    );
+    let best: { jobId: string; score: number } | null = null;
+    for (const d of list) {
+      if (d.endedAt === undefined) continue;
+      const score = jaccard(words, d.words);
+      if (score >= SIMILARITY && (!best || score >= best.score)) best = { jobId: d.jobId, score };
+    }
+    list.push({ jobId, words });
+    this.delegations.set(sessionId, list);
+    if (best) this.emit({ type: 'redelegated', sessionId, jobId, prevJobId: best.jobId });
+  }
+
+  noteOrphans(o: OrphanProcess): void {
+    if (o.procs.length) this.orphanList.set(o.jobId, { ...o, procs: [...o.procs] });
+    else this.orphanList.delete(o.jobId);
+  }
+
+  orphans(): OrphanProcess[] {
+    return [...this.orphanList.values()].map((o) => ({ ...o, procs: [...o.procs] }));
+  }
+
+  clearOrphan(pids: number[]): void {
+    const gone = new Set(pids);
+    for (const [jobId, o] of [...this.orphanList]) {
+      const procs = o.procs.filter((p) => !gone.has(p.pid));
+      if (procs.length) this.orphanList.set(jobId, { ...o, procs });
+      else this.orphanList.delete(jobId);
+    }
+  }
+
+  /** sinceMs 是起始时间戳：只统计此后结束的调用；运行中的调用总是列出 */
+  stats(sinceMs?: number): MonitorStats {
+    const since = sinceMs ?? 0;
+    const finished = this.readCalls().filter((c) => (c.endedAt ?? c.startedAt) >= since);
+    const running = this.running();
+    return {
+      byTool: groupStats(finished, (c) => c.tool),
+      byBackend: groupStats(finished, backendOf),
+      slow: [...finished, ...running]
+        .filter((c) => c.slow)
+        .sort((a, b) => b.startedAt - a.startedAt)
+        .slice(0, RECENT_MAX),
+      errors: finished
+        .filter((c) => c.status === 'error')
+        .sort((a, b) => (b.endedAt ?? b.startedAt) - (a.endedAt ?? a.startedAt))
+        .slice(0, RECENT_MAX),
+      orphans: this.orphans(),
+      running,
+    };
+  }
+
+  private emit(s: MonitorSignal): void {
+    try {
+      this.opts.onSignal?.(s);
+    } catch (e) {
+      console.warn('[monitor] 处理信号失败:', e instanceof Error ? e.message : e);
+    }
+  }
+
+  private checkDuration(o: Open, elapsed: number): void {
+    const { slowCallMs, severeCallMs } = this.opts.config();
+    if (!o.slowSent && elapsed > slowCallMs) {
+      o.slowSent = true;
+      o.rec.slow = true;
+      this.emit({ type: 'slow', call: { ...o.rec } });
+    }
+    if (!o.stuckSent && elapsed > severeCallMs) {
+      o.stuckSent = true;
+      this.emit({ type: 'stuck', call: { ...o.rec } });
+    }
+  }
+
+  private scopeOf(rec: ToolCallRecord): Scope {
+    const key = rec.jobId ? `job:${rec.jobId}` : `session:${rec.sessionId}`;
+    let s = this.scopes.get(key);
+    if (!s) this.scopes.set(key, (s = { windowed: !rec.jobId, repeats: new Map(), streaks: new Map(), fired: new Set() }));
+    return s;
+  }
+
+  private checkPatterns(rec: ToolCallRecord): void {
+    const scope = this.scopeOf(rec);
+    const cutoff = scope.windowed ? rec.endedAt! - WINDOW_MS : -Infinity;
+    const copy = { ...rec };
+
+    const command = rec.summary.replace(/\s+/g, ' ').trim();
+    if (command) {
+      const key = JSON.stringify(['repeat', rec.tool, command]);
+      const need = Math.max(2, this.opts.config().repeatCount);
+      const calls = [...(scope.repeats.get(key) ?? []).filter((c) => c.endedAt! >= cutoff), copy].slice(-need);
+      scope.repeats.set(key, calls);
+      if (calls.length >= need && !scope.fired.has(key)) {
+        scope.fired.add(key);
+        this.emit({ type: 'repeat_cmd', calls: [...calls] });
+      }
+    }
+
+    // 取消和转后台既不算失败也不打断连续失败
+    if (rec.status === 'ok') scope.streaks.delete(rec.tool);
+    if (rec.status !== 'error') return;
+    const sig = (rec.error ?? '').trim().slice(0, ERROR_SIG_CHARS);
+    if (!sig) {
+      scope.streaks.delete(rec.tool);
+      return;
+    }
+    const prev = scope.streaks.get(rec.tool);
+    const kept = prev?.sig === sig ? prev.calls.filter((c) => c.endedAt! >= cutoff) : [];
+    const calls = [...kept, copy].slice(-RETRY_COUNT);
+    scope.streaks.set(rec.tool, { sig, calls });
+    const key = JSON.stringify(['retry', rec.tool, sig]);
+    if (calls.length >= RETRY_COUNT && !scope.fired.has(key)) {
+      scope.fired.add(key);
+      this.emit({ type: 'retry_loop', calls: [...calls] });
+    }
+  }
+
+  /** 清掉过期的主会话状态和委派提示词，长时间运行时内存不累积 */
+  private prune(now: number): void {
+    const cutoff = now - WINDOW_MS;
+    for (const scope of this.scopes.values()) {
+      if (!scope.windowed) continue;
+      for (const [key, calls] of scope.repeats) {
+        if (calls[calls.length - 1]!.endedAt! < cutoff) scope.repeats.delete(key);
+      }
+      for (const [tool, streak] of scope.streaks) {
+        if (streak.calls[streak.calls.length - 1]!.endedAt! < cutoff) scope.streaks.delete(tool);
+      }
+    }
+    for (const [sessionId, list] of this.delegations) {
+      const kept = list.filter((d) => d.endedAt === undefined || d.endedAt >= cutoff);
+      if (kept.length) this.delegations.set(sessionId, kept);
+      else this.delegations.delete(sessionId);
+    }
+  }
+
+  private fileOf(sessionId: string): string | null {
+    return isSafeId(sessionId) ? path.join(this.opts.dir, `${sessionId}.jsonl`) : null;
+  }
+
+  private append(sessionId: string, entry: ToolCallRecord | JobRecord): void {
+    const file = this.fileOf(sessionId);
+    if (!file) return;
+    try {
+      let count = this.lineCounts.get(file);
+      let prefix = '';
+      if (count === undefined) {
+        fs.mkdirSync(this.opts.dir, { recursive: true });
+        let raw = '';
+        try {
+          raw = fs.readFileSync(file, 'utf8');
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+        }
+        count = raw.split('\n').filter(Boolean).length;
+        // 上次进程中途退出可能留下半行
+        if (raw && !raw.endsWith('\n')) prefix = '\n';
+      }
+      fs.appendFileSync(file, `${prefix}${JSON.stringify(entry)}\n`);
+      count++;
+      this.lineCounts.set(file, count);
+      if (count > MAX_RECORDS + TRIM_SLACK) this.trim(file);
+    } catch (e) {
+      console.warn('[monitor] 写监控记录失败:', e instanceof Error ? e.message : e);
+    }
+  }
+
+  private trim(file: string): void {
+    const lines = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).slice(-MAX_RECORDS);
+    const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+    try {
+      fs.writeFileSync(tmp, `${lines.join('\n')}\n`);
+      fs.renameSync(tmp, file);
+    } catch (e) {
+      fs.rmSync(tmp, { force: true });
+      throw e;
+    }
+    this.lineCounts.set(file, lines.length);
+  }
+
+  /** 所有会话文件里的调用记录；按 mtime + 大小缓存解析结果 */
+  private readCalls(): ToolCallRecord[] {
+    let names: string[];
+    try {
+      names = fs.readdirSync(this.opts.dir);
+    } catch {
+      this.cache.clear();
+      return [];
+    }
+    const seen = new Set<string>();
+    const out: ToolCallRecord[] = [];
+    for (const name of names) {
+      if (!name.endsWith('.jsonl')) continue;
+      const file = path.join(this.opts.dir, name);
+      try {
+        const st = fs.statSync(file);
+        let c = this.cache.get(file);
+        if (!c || c.mtimeMs !== st.mtimeMs || c.size !== st.size) {
+          const calls: ToolCallRecord[] = [];
+          for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+            if (!line) continue;
+            try {
+              const r = JSON.parse(line) as ToolCallRecord | null;
+              if (r && r.kind === 'call' && typeof r.tool === 'string' && typeof r.startedAt === 'number') calls.push(r);
+            } catch { /* 跳过坏行 */ }
+          }
+          this.cache.set(file, (c = { mtimeMs: st.mtimeMs, size: st.size, calls }));
+        }
+        seen.add(file);
+        for (const r of c.calls) out.push(r);
+      } catch { /* 读的过程中文件被删 */ }
+    }
+    for (const file of this.cache.keys()) if (!seen.has(file)) this.cache.delete(file);
+    return out;
+  }
+}

@@ -97,6 +97,8 @@ import { TwoFaService } from './twofa/index.js';
 import { ensureTwoFaPlugin } from './twofa/skill.js';
 import { ensureShipPlugin } from './ship/skill.js';
 import { findSourceRepo, setSourceRepo } from './skillAssets.js';
+import { ASSET_DIRS, setUserAssetsRoot, syncUserAssets } from './evolve/userAssets.js';
+import { EvolveService } from './evolve/service.js';
 import { EVOLVE_SKILL_DIRS, ensureEvolvePlugin, evolveFooter, watchSkillAssets } from './evolve/skill.js';
 import { TerminalManager } from './terminal/index.js';
 
@@ -160,6 +162,7 @@ export interface RunningServer {
   pins: Pins;
   trash: Trash;
   stops: StopStore;
+  evolve: EvolveService;
   /** 优雅关闭：断开 WS、停止 HTTP、结束所有 claude 进程。 */
   stop(): Promise<void>;
 }
@@ -416,13 +419,30 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const sourceRepo = opts.sourceRepo !== undefined
     ? opts.sourceRepo
     : opts.version === undefined ? path.resolve(SERVER_ROOT, '..') : findSourceRepo(HERE);
-  setSourceRepo(opts.version === undefined ? null : sourceRepo);
+  // 出厂资源优先读仓库里的；「回写为出厂版本」也以此判断是否源码模式
+  setSourceRepo(sourceRepo);
+  // 运行时一律读用户目录里的资源副本（读取前同步出厂版本）
+  const userAssetsDir = path.join(dataHome(), 'assets');
+  setUserAssetsRoot(userAssetsDir);
+  // 启动时整体同步一次，出厂更新待合并的状态马上能在面板里看到
+  for (const d of ASSET_DIRS) {
+    try {
+      syncUserAssets(d);
+    } catch (e) {
+      console.warn(`[assets] 同步 ${d} 失败:`, e);
+    }
+  }
+  let broadcastGlobal: (msg: ServerMsg) => void = () => {};
+  const evolve = new EvolveService({
+    dataHome: dataHome(),
+    sourceMode: () => !!sourceRepo,
+    broadcast: (msg) => broadcastGlobal(msg),
+  });
   const getEvolveSkills = (): string[] => manager.evolveSkills() ?? [];
-  const evolveFooterFor = (pluginDir: string, fullSkill: string): string | undefined => {
-    if (!sourceRepo) return undefined;
+  const evolveFooterFor = (fullSkill: string): string | undefined => {
+    if (!EVOLVE_SKILL_DIRS[fullSkill]) return undefined;
     if (!getEvolveSkills().includes(fullSkill)) return undefined;
-    const skillDir = EVOLVE_SKILL_DIRS[fullSkill];
-    return skillDir ? evolveFooter({ pluginDir, repoRoot: sourceRepo, skillDir }) : undefined;
+    return evolveFooter(fullSkill);
   };
   const browserInstall = new BrowserInstall({ rootDir: () => path.join(dataHome(), 'agent-browser') });
   const officesRoot = () => path.join(dataHome(), 'offices');
@@ -454,25 +474,23 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
         pluginDir,
         dataDir: path.join(dataHome(), 'browser'),
         install: browserInstall,
-        evolveFooter: evolveFooterFor(pluginDir, 'cosyee:browser'),
+        evolveFooter: evolveFooterFor('cosyee:browser'),
       }),
     );
-    renderSafely('2fa', () => ensureTwoFaPlugin({ pluginDir, evolveFooter: evolveFooterFor(pluginDir, 'cosyee:2fa') }));
-    renderSafely('ship', () => ensureShipPlugin({ pluginDir, evolveFooter: evolveFooterFor(pluginDir, 'cosyee:ship') }));
-    renderSafely('video', () => ensureVideoPlugin({ pluginDir, evolveFooter: evolveFooterFor(pluginDir, 'cosyee:video') }));
+    renderSafely('2fa', () => ensureTwoFaPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:2fa') }));
+    renderSafely('ship', () => ensureShipPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:ship') }));
+    renderSafely('video', () => ensureVideoPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:video') }));
     renderSafely('offices', () =>
-      ensureOfficesPlugin({ pluginDir, root: officesRoot(), evolveFooter: evolveFooterFor(pluginDir, 'cosyee:offices') }),
+      ensureOfficesPlugin({ pluginDir, root: officesRoot(), evolveFooter: evolveFooterFor('cosyee:offices') }),
     );
     renderSafely('toolkit', () =>
-      ensureToolkitPlugin({ pluginDir, evolveFooter: evolveFooterFor(pluginDir, 'cosyee:toolkit') }),
+      ensureToolkitPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:toolkit') }),
     );
-    renderSafely('delegate-probe', () => ensureDelegateProbePlugin({ pluginDir, evolveFooter: evolveFooterFor(pluginDir, 'cosyee:delegate-probe') }));
-    renderSafely('skill-evolve', () =>
-      ensureEvolvePlugin({ pluginDir, repoRoot: sourceRepo, skills: sourceRepo ? getEvolveSkills() : undefined }),
-    );
+    renderSafely('delegate-probe', () => ensureDelegateProbePlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:delegate-probe') }));
+    renderSafely('evolve', () => ensureEvolvePlugin({ pluginDir }));
     return pluginDir;
   };
-  const stopSkillWatcher = sourceRepo ? watchSkillAssets(sourceRepo, () => { browserPlugin(); }) : null;
+  const stopSkillWatcher = watchSkillAssets({ repoRoot: sourceRepo, userRoot: userAssetsDir }, () => { browserPlugin(); });
   setDelegatePluginDir(browserPlugin);
   let actualPort = wantPort;
   const agentToken = opts.agentToken ?? crypto.randomBytes(32).toString('hex');
@@ -522,6 +540,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     defaultAccountForGroup: (group) => store.state.delegateDefaultAccounts[group] ?? null,
   });
   const manager = new Manager({
+    evolve,
     toolProfiles,
     onKiroTurnEnd: (id) => kiroBalanceCollector.poll(id),
     codexAccountKind: (id) => codexAccounts?.accountKind(id) ?? 'subscription',
@@ -921,7 +940,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
         // 2FA skill 里写着 gh 的实际路径：装好后立即刷新（之后每次启动会话进程也会刷新）
         try {
           const pluginDir = path.join(dataHome(), 'claude-plugin');
-          ensureTwoFaPlugin({ pluginDir, evolveFooter: evolveFooterFor(pluginDir, 'cosyee:2fa') });
+          ensureTwoFaPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:2fa') });
         } catch (e) {
           console.error('刷新 2FA 插件失败', e);
         }
@@ -1080,6 +1099,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       ['toolkit', toolkitPackManager],
     ]),
     siteGate: video.gate,
+    evolve,
     twoFa,
     httpsUrl: opts.httpsUrl,
   });
@@ -1097,6 +1117,16 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     if (!connectionAllowed(socket.localAddress, socket.remoteAddress, bindHost)) socket.destroy();
   });
   const wss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
+  broadcastGlobal = (msg) => {
+    const raw = JSON.stringify(msg);
+    for (const ws of wss.clients) {
+      if (ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(raw);
+        } catch { /* 连接已断 */ }
+      }
+    }
+  };
   // 内置浏览器画面：转发 agent-browser 的推流（帧是服务端发出的，前端只发输入，消息很小）
   const browserWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   const terminalWss = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 });
@@ -1245,6 +1275,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       try {
         ledger?.close();
       } catch { /* 忽略关闭失败 */ }
+      try {
+        await evolve.close();
+      } catch { /* 忽略关闭失败 */ }
       stopUploadSweeper();
       for (const ws of wss.clients) ws.terminate();
       wss.close();
@@ -1256,5 +1289,5 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     return stopping;
   };
 
-  return { port: actualPort, agentToken, manager, sessions, workspaces, store, pins, trash, stops, stop };
+  return { port: actualPort, agentToken, manager, sessions, workspaces, store, pins, trash, stops, evolve, stop };
 }

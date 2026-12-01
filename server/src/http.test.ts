@@ -763,7 +763,7 @@ describe('POST /api/skills/reveal', () => {
 });
 
 describe('POST /api/skills/evolve', () => {
-  it('源码模式可开关内置 skill 自我优化，非法参数或非内置 400；服务模式 409', async () => {
+  it('源码模式与服务模式均可开关内置 skill 自我优化，非法参数、非内置或 cosyee:evolve 本身 400', async () => {
     const stateFile = path.join(tmp, 'state-skill-evolve.json');
     const post = (url: string, body: unknown) =>
       fetch(url, { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify(body) });
@@ -784,6 +784,8 @@ describe('POST /api/skills/evolve', () => {
       const onBody = await on.json() as { ok: boolean; evolveSkills: string[] };
       expect(onBody.evolveSkills).toContain('cosyee:video');
 
+      expect((await post(url, { name: 'cosyee:evolve', on: true })).status).toBe(400);
+      expect((await post(url, { name: 'cosyee:skill-evolve', on: true })).status).toBe(400);
       expect((await post(url, { name: 'pdf', on: true })).status).toBe(400);
       expect((await post(url, { name: 'a b', on: true })).status).toBe(400);
       expect((await post(url, { name: 'cosyee:video', on: 'yes' })).status).toBe(400);
@@ -791,13 +793,14 @@ describe('POST /api/skills/evolve', () => {
       await src.stop();
     }
 
-    // 服务模式（安装版：注入 version，附近没有源码仓库）
+    // 服务模式（安装版：注入 version，附近没有源码仓库）同样支持开关
     const svc = await startServer({ port: 0, webDist: null, stateFile, version: '1.0.0', sourceRepo: null });
     try {
       const r = await post(`http://127.0.0.1:${svc.port}/api/skills/evolve`, { name: 'cosyee:video', on: false });
-      expect(r.status).toBe(409);
-      const body = await r.json() as { error: string };
-      expect(body.error).toContain('源码模式');
+      expect(r.status).toBe(200);
+      const body = await r.json() as { ok: boolean; evolveSkills: string[] };
+      expect(body.ok).toBe(true);
+      expect(body.evolveSkills).not.toContain('cosyee:video');
     } finally {
       await svc.stop();
     }

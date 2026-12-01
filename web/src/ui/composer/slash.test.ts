@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { filterSlash, matchSlash } from './slash';
+import { filterSlash, matchSlash, rewriteEvolve, withLocalCommands } from './slash';
 
 describe('matchSlash', () => {
   it('行首 / 空白后的 /', () => {
@@ -26,5 +26,23 @@ describe('filterSlash', () => {
   });
   it('空查询列出全部；去掉前导 /', () => {
     expect(filterSlash(['/help'], [], '').map((i) => i.name)).toEqual(['help']);
+  });
+});
+
+describe('/evolve', () => {
+  it('斜杠菜单带说明；后端已有同名命令时不重复加', () => {
+    expect(withLocalCommands(['compact'])).toEqual(['compact', 'evolve']);
+    expect(withLocalCommands(['/evolve'])).toEqual(['/evolve']);
+    expect(filterSlash(withLocalCommands([]), [], 'evo')).toEqual([
+      { name: 'evolve', group: 'command', description: '发起内置能力自我优化' },
+    ]);
+  });
+  it('发出前改写成内置 skill，只认开头的完整命令', () => {
+    expect(rewriteEvolve('/evolve')).toBe('/cosyee:evolve');
+    expect(rewriteEvolve('  /evolve agent:research')).toBe('/cosyee:evolve agent:research');
+    expect(rewriteEvolve(`/evolve${String.fromCharCode(10)}补充说明`)).toBe(`/cosyee:evolve${String.fromCharCode(10)}补充说明`);
+    expect(rewriteEvolve('/evolver')).toBe('/evolver');
+    expect(rewriteEvolve('先看看 /evolve')).toBe('先看看 /evolve');
+    expect(rewriteEvolve('/cosyee:evolve x')).toBe('/cosyee:evolve x');
   });
 });

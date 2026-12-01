@@ -15,7 +15,7 @@ import type { Json } from '../transcript.js';
 import { piAccountEnv, ensurePiAgentDir, ensurePiCompactionSettings } from '../accounts/pi-env.js';
 import { isPiAuthError } from '../accounts/pi-status.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
-import { DELEGATE_ROLE_INSTRUCTIONS } from './codexAppServer.js';
+import { delegateInstructions } from './prompts.js';
 import { PI_NOT_LOGGED_IN, piSpawnSpec, resolvePiInfo, type PiInfo } from './pi.js';
 import { PiEventTranslator } from './piEvents.js';
 import { PiRpcProcess } from './piRpc.js';
@@ -177,8 +177,7 @@ function promptFileOf(dir: string, sessionId: string): string {
 function writePromptFile(dir: string, sessionId: string, systemPrompt: string | undefined): string {
   const file = promptFileOf(dir, sessionId);
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const text = systemPrompt ? `${DELEGATE_ROLE_INSTRUCTIONS}\n\n${systemPrompt}` : DELEGATE_ROLE_INSTRUCTIONS;
-  fs.writeFileSync(file, text, { mode: 0o600 });
+  fs.writeFileSync(file, delegateInstructions(systemPrompt), { mode: 0o600 });
   return file;
 }
 
@@ -474,6 +473,11 @@ export class PiBackend implements DelegateBackend {
     } catch (e) {
       release();
       throw new BackendError(`无法启动 Pi：${e instanceof Error ? e.message : String(e)}`, resume ? sessionId : undefined, account.id);
+    }
+    if (proc.pid) {
+      try {
+        o.onPid?.(proc.pid);
+      } catch { /* 回调出错不影响执行 */ }
     }
     const live = { exited: proc.exited, proc, at: this.now() };
     this.liveProcs.set(sessionId, live);

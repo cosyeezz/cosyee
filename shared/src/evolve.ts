@@ -1,0 +1,234 @@
+// 内置能力的运行监控 + 问题清单 + 人工发起的自我优化：服务端 ↔ 前端 / 包装脚本的接口类型。
+//
+// 接口（全部 JSON；/api/evolve/report、/api/evolve/list、/api/evolve/apply、/api/evolve/merge 同时接受 agent token）：
+//   GET  /api/evolve/issues?status=open|resolved|ignored|archived  → EvolveIssueList
+//   POST /api/evolve/issues/:id  { status?, layer? }               → EvolveIssue
+//   POST /api/evolve/report      EvolveReportInput                  → { ok: true; issue: EvolveIssue } | 400 { error }
+//   GET  /api/evolve/list?target=                                   → EvolveListResult（cosyee-evolve list 用）
+//   POST /api/evolve/apply       EvolveApplyInput                   → { ok: true; change: EvolveChange } | 400 { error; details? }
+//   POST /api/evolve/revert      { changeId }                       → { ok: true } | 400 { error }
+//   POST /api/evolve/merge       { file; content }                  → { ok: true }（合并出厂更新：写入合并结果并把底稿推进到新出厂版本）
+//   POST /api/evolve/promote     { file }                           → { ok: true }（仅源码模式：用户副本回写为出厂版本）
+//   GET  /api/evolve/changes                                        → { changes: EvolveChange[] }
+//   GET  /api/monitor/stats?sinceMs=                                → MonitorStats
+//   POST /api/monitor/kill       { pids: number[] }                 → { ok: true; killed: number[] }
+// 推送：ServerMsg { t: 'evolve'; summary: EvolveSummary }
+
+/** 可被优化的内置对象 */
+export type EvolveTarget =
+  | `skill:${string}`
+  | `agent:${string}`
+  | 'delegate:guidance'
+  | 'delegate:progress'
+  | `tool:${string}`
+  | 'config:delegate';
+
+/** 对象的展示名（服务端汇总与前端兜底共用） */
+export function evolveTargetLabel(t: string): string {
+  if (t.startsWith('skill:cosyee:')) return `技能: ${t.slice('skill:cosyee:'.length)}`;
+  if (t.startsWith('agent:')) return `子代理: ${t.slice('agent:'.length)}`;
+  if (t === 'delegate:guidance') return '委派指引';
+  if (t === 'delegate:progress') return '进度提醒';
+  if (t.startsWith('tool:')) return `工具: ${t.slice('tool:'.length)}`;
+  if (t === 'config:delegate') return '委派配置';
+  return t;
+}
+
+export type IssueKind =
+  | 'slow_call'
+  | 'stuck'
+  | 'repeat_cmd'
+  | 'retry_loop'
+  | 'redelegated'
+  | 'orphan'
+  | 'invalid_override'
+  | 'verify_mismatch'
+  | 'doc_mismatch'
+  | 'over_restrictive'
+  | 'other';
+
+export type IssueLayer = 'text' | 'schema' | 'config' | 'script' | 'code';
+export type IssueStatus = 'open' | 'resolved' | 'ignored' | 'archived';
+
+export type ToolCallStatus = 'running' | 'ok' | 'error' | 'cancelled' | 'backgrounded';
+
+/** 单次工具调用（主会话或委派子代理，全部后端） */
+export interface ToolCallRecord {
+  kind?: 'call';
+  id: string;
+  sessionId: string;
+  scope: 'main' | 'delegate';
+  jobId?: string;
+  conversationId?: string;
+  backend?: string;
+  agent?: string;
+  tool: string;
+  /** 命令或标题，≤300 字符 */
+  summary: string;
+  startedAt: number;
+  endedAt?: number;
+  durationMs?: number;
+  status: ToolCallStatus;
+  /** 是否已超过 slowCallMs（运行中也会被定时器标上） */
+  slow?: boolean;
+  /** ≤500 字符 */
+  error?: string;
+}
+
+/** 委派任务结束记录 */
+export interface JobRecord {
+  kind: 'job';
+  jobId: string;
+  sessionId: string;
+  agent: string;
+  backend: string;
+  state: 'done' | 'error' | 'stopped';
+  stopBy?: string;
+  startedAt?: number;
+  durationMs: number;
+  retries: number;
+  error?: string;
+}
+
+export interface Evidence {
+  at: number;
+  sessionId: string;
+  jobId?: string;
+  calls?: Pick<ToolCallRecord, 'tool' | 'summary' | 'durationMs' | 'status'>[];
+  note?: string;
+}
+
+export interface EvolveIssue {
+  id: string;
+  /** target + kind + 规范化标题，用于去重 */
+  key: string;
+  target: EvolveTarget;
+  kind: IssueKind;
+  layer: IssueLayer;
+  severe: boolean;
+  title: string;
+  suggestion?: string;
+  count: number;
+  firstAt: number;
+  lastAt: number;
+  status: IssueStatus;
+  /** 手动改回未处理的时间；归档期限从这里重新算 */
+  reopenedAt?: number;
+  /** 最近 5 条 */
+  evidence: Evidence[];
+  changeId?: string;
+}
+
+export interface EvolveReportInput {
+  target: string;
+  kind: IssueKind;
+  title: string;
+  suggestion?: string;
+  severe?: boolean;
+  evidence_note?: string;
+  sessionId?: string;
+  jobId?: string;
+}
+
+/** 单个对象的汇总（面板左列、提醒） */
+export interface EvolveTargetSummary {
+  target: EvolveTarget;
+  /** 展示名 */
+  label: string;
+  /** 未处理问题的出现次数合计 */
+  count: number;
+  severe: boolean;
+  /** 达到阈值（count ≥ threshold 或有严重问题） */
+  due: boolean;
+  /** 对应用户目录文件的字数 / 出厂字数 / 预算上限（出厂 ×1.15） */
+  chars?: { current: number; factory: number; limit: number };
+  /** 有出厂版本更新待合并的文件（相对 assets 根目录，如 browser/SKILL.md） */
+  upstreamPending?: string[];
+}
+
+export interface EvolveSummary {
+  threshold: number;
+  targets: EvolveTargetSummary[];
+  /** 达到阈值的对象（提醒用；新出现时才推送） */
+  due: EvolveTarget[];
+  /** 本次推送是由哪个对象触发的（轻提示定位用） */
+  trigger?: EvolveTarget;
+  /** 是否源码模式（可回写出厂版本） */
+  sourceMode: boolean;
+}
+
+export interface EvolveIssueList {
+  issues: EvolveIssue[];
+  summary: EvolveSummary;
+}
+
+/** cosyee-evolve list 的结果：问题 + 目标文件当前内容 + 预算 */
+export interface EvolveListResult {
+  issues: EvolveIssue[];
+  files: EvolveFileInfo[];
+}
+
+export interface EvolveFileInfo {
+  target: EvolveTarget;
+  /** 相对 assets 根目录的路径，如 delegate/prompts/agents/research.md */
+  file: string;
+  /** 用户目录里的绝对路径 */
+  path: string;
+  content: string;
+  chars: number;
+  factoryChars: number;
+  charLimit: number;
+  rules: number;
+  factoryRules: number;
+  ruleLimit: number;
+  /** 出厂版本有更新时：底稿（上次同步的出厂原文）与新出厂原文 */
+  upstream?: { base: string; next: string };
+}
+
+export interface EvolveApplyInput {
+  files: { file: string; before: string; after: string }[];
+  reasons: string[];
+  issueIds: string[];
+}
+
+export interface EvolveChange {
+  id: string;
+  at: number;
+  files: { file: string; before: string; after: string }[];
+  reasons: string[];
+  issueIds: string[];
+  revertedAt?: number;
+}
+
+export interface MonitorToolStat {
+  key: string;
+  count: number;
+  errors: number;
+  p50: number;
+  p95: number;
+}
+
+export interface OrphanProcess {
+  jobId: string;
+  sessionId: string;
+  at: number;
+  procs: { pid: number; ppid: number; cmd: string }[];
+}
+
+export interface MonitorStats {
+  byTool: MonitorToolStat[];
+  byBackend: MonitorToolStat[];
+  /** 最近的慢调用（含正在运行的） */
+  slow: ToolCallRecord[];
+  /** 最近的报错 */
+  errors: ToolCallRecord[];
+  orphans: OrphanProcess[];
+  running: ToolCallRecord[];
+}
+
+/** config.json 里的数值配置（白名单，各自有上下限） */
+export interface EvolveConfig {
+  delegate: { warnAfterMs: number; warnTokens: number; maxJobMs: number };
+  monitor: { slowCallMs: number; severeCallMs: number; repeatCount: number };
+  issues: { threshold: number; archiveDays: number };
+}

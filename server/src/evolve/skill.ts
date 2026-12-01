@@ -1,16 +1,23 @@
-// 内置 skill 源码模式自我优化（cosyee:skill-evolve）：
-//   - 仅源码模式（opts.version === undefined）生成 skills/skill-evolve/SKILL.md，服务模式下若存在则删掉
-//   - 为参与名单里的内置 skill 生成末尾「复盘」段落（仅渲染时追加，不写入源码 assets）
-//   - 监听 5 个 skill 的源码 assets 目录，改动后去抖重渲染
+// 内置能力自我优化（cosyee:evolve）：
+//   - 源码与服务模式均在共享插件目录生成：
+//       bin/cosyee-evolve           POSIX sh 包装脚本（Electron 下加 ELECTRON_RUN_AS_NODE=1）
+//       bin/cosyee-evolve.mjs       零依赖 Node CLI，通过 COSYEE_API_URL + COSYEE_AGENT_TOKEN 访问 /api/evolve/*
+//       skills/evolve/SKILL.md      人工发起的优化流程说明（本身不是优化对象，不追加页脚）
+//   - 渲染时顺带清理旧版 skills/skill-evolve/ 目录
+//   - 为参与名单里的内置 skill 生成末尾「问题记录」段落（引导调用 mcp__cosyee__report_issue）
+//   - 监听源码 assets 目录与用户 assets 目录，改动后去抖重渲染
 import fs from 'node:fs';
 import path from 'node:path';
-import { PLUGIN_NAME } from '../browser/skill.js';
+import { PLUGIN_NAME, shq } from '../browser/skill.js';
 import { fillTemplate, readSkillAsset, renderSkillDir, writeIfChanged } from '../skillAssets.js';
+import { ASSET_DIRS } from './userAssets.js';
 
-export const EVOLVE_SKILL_NAME = 'skill-evolve';
+export const EVOLVE_SKILL_NAME = 'evolve';
 export const EVOLVE_FULL_SKILL = `${PLUGIN_NAME}:${EVOLVE_SKILL_NAME}`;
+export const LEGACY_EVOLVE_SKILL_NAME = 'skill-evolve';
+export const LEGACY_EVOLVE_FULL_SKILL = `${PLUGIN_NAME}:${LEGACY_EVOLVE_SKILL_NAME}`;
 
-/** 默认参与自我优化的内置 skill 名单 */
+/** 默认参与自我优化（追加问题记录页脚）的内置 skill 名单；不含 cosyee:evolve 本身 */
 export const DEFAULT_EVOLVE_SKILLS: readonly string[] = [
   'cosyee:browser',
   'cosyee:video',
@@ -18,10 +25,9 @@ export const DEFAULT_EVOLVE_SKILLS: readonly string[] = [
   'cosyee:toolkit',
   'cosyee:ship',
   'cosyee:2fa',
-  'cosyee:skill-evolve',
 ];
 
-/** 内置 skill 全名 → server/src 下的源码目录名 */
+/** 可参与自我优化的内置 skill 全名 → server/src 下的资源目录名（不含 cosyee:evolve） */
 export const EVOLVE_SKILL_DIRS: Readonly<Record<string, string>> = {
   'cosyee:browser': 'browser',
   'cosyee:video': 'video',
@@ -30,30 +36,19 @@ export const EVOLVE_SKILL_DIRS: Readonly<Record<string, string>> = {
   'cosyee:ship': 'ship',
   'cosyee:2fa': 'twofa',
   'cosyee:delegate-probe': 'delegateProbe',
-  'cosyee:skill-evolve': 'evolve',
 };
 
 export interface EvolvePluginOptions {
   /** 共享插件目录（<数据目录>/claude-plugin） */
   pluginDir: string;
-  /** 源码仓库根目录；为 null 表示服务模式，若存在 skills/skill-evolve/ 则删除 */
-  repoRoot: string | null;
-  /** 当前参与自我优化的 skill 全名列表 */
-  skills?: readonly string[];
   platform?: NodeJS.Platform;
+  /** Node / Electron 可执行文件路径，默认 process.execPath */
+  nodePath?: string;
+  /** 当前是否运行在 Electron 下（需要 ELECTRON_RUN_AS_NODE=1） */
+  isElectron?: boolean;
 }
 
-export interface EvolveFooterOptions {
-  /** 共享插件目录（<数据目录>/claude-plugin） */
-  pluginDir: string;
-  /** 源码仓库根目录 */
-  repoRoot: string;
-  /** 本 skill 对应的 server/src 子目录名（如 browser / video / ship / twofa / evolve） */
-  skillDir: string;
-  platform?: NodeJS.Platform;
-}
-
-/** 写进文档里的路径：Windows 上换成正斜杠 */
+/** 写进脚本 / 文档里的路径：Windows 上换成正斜杠（Git Bash 认） */
 const posixPath = (p: string, platform: NodeJS.Platform): string =>
   platform === 'win32' ? p.replace(/\\/g, '/') : p;
 
@@ -62,50 +57,330 @@ export function skillAssetsSourceDir(repoRoot: string, dir: string): string {
   return path.join(repoRoot, 'server', 'src', dir, 'assets');
 }
 
-function buildSkillDirTable(repoRoot: string, platform: NodeJS.Platform): string {
-  const header = ['| 技能名 | 源码 assets 目录 | 对应 TS 目录 |', '|---|---|---|'];
-  const rows = Object.entries(EVOLVE_SKILL_DIRS).map(([fullName, dir]) => {
-    const assetsPath = posixPath(skillAssetsSourceDir(repoRoot, dir), platform);
-    const tsPath = posixPath(path.join(repoRoot, 'server', 'src', dir), platform);
-    return `| \`${fullName}\` | \`${assetsPath}\` | \`${tsPath}\` |`;
-  });
-  return [...header, ...rows].join('\n');
-}
-
-function evolveSkillVars(repoRoot: string, platform: NodeJS.Platform): Record<string, string> {
+function evolveSkillVars(wrapper: string): Record<string, string> {
   return {
     SKILL_NAME: EVOLVE_SKILL_NAME,
-    SKILL_DIR_TABLE: buildSkillDirTable(repoRoot, platform),
+    W: shq(wrapper),
   };
 }
 
-/** 生成附加在参与优化的 skill 的 SKILL.md 末尾的复盘段落（仅源码模式使用） */
-export function evolveFooter(o: EvolveFooterOptions): string {
-  const platform = o.platform ?? process.platform;
-  const evolveDoc = posixPath(path.join(o.pluginDir, 'skills', EVOLVE_SKILL_NAME, 'SKILL.md'), platform);
-  const srcAssets = posixPath(skillAssetsSourceDir(o.repoRoot, o.skillDir), platform);
+/** 生成附加在参与优化的内置 skill 的 SKILL.md 末尾的问题记录段落（源码与服务模式均适用） */
+export function evolveFooter(fullSkill: string): string {
+  const normalized = fullSkill.startsWith(`${PLUGIN_NAME}:`) ? fullSkill : `${PLUGIN_NAME}:${fullSkill}`;
+  const target = `skill:${normalized}`;
   return [
-    '## 复盘与自我优化',
+    '## 问题记录',
     '',
-    `在执行过程中发现问题，或本次任务结束前，按 \`${EVOLVE_FULL_SKILL}\` 的规则复盘本技能（规则文件：\`${evolveDoc}\`）。`,
-    `有值得沉淀的通用改进时，直接修改源码目录 \`${srcAssets}\`；没有则无需修改。`,
+    `执行中遇到问题（说明与实际不符、命令很慢或卡住、反复失败、限制过严）时，调用 \`mcp__cosyee__report_issue\` 记录（\`target: "${target}"\`），不要直接修改技能文件。`,
   ].join('\n');
 }
 
-/** 渲染 skill-evolve 的 SKILL.md 正文 */
-export function evolveSkillMarkdown(repoRoot: string, platform: NodeJS.Platform = process.platform): string {
-  return fillTemplate(readSkillAsset('evolve'), evolveSkillVars(repoRoot, platform));
+/** POSIX sh 包装脚本：Windows 上 Bash 工具是 Git Bash */
+export function evolveWrapperScript(opts: { nodeBin: string; cliScript: string; isElectron: boolean }): string {
+  const electronLine = opts.isElectron ? 'export ELECTRON_RUN_AS_NODE=1\n' : '';
+  return `#!/bin/sh
+# 自动生成，每次启动会话时刷新，不要手改。
+${electronLine}exec ${shq(opts.nodeBin)} ${shq(opts.cliScript)} "$@"
+`;
 }
 
-/** 生成（源码模式）或清理（服务模式）skill-evolve 插件目录 */
-export function ensureEvolvePlugin(o: EvolvePluginOptions): string {
-  const target = path.join(o.pluginDir, 'skills', EVOLVE_SKILL_NAME);
-  if (!o.repoRoot) {
-    fs.rmSync(target, { recursive: true, force: true });
-    return o.pluginDir;
+/** 零依赖 CLI（cosyee-evolve.mjs）：优先读 COSYEE_API_URL / COSYEE_AGENT_TOKEN，缺失时回退读 ~/.cosyee/agent-api.json */
+export function evolveCliSource(): string {
+  return `#!/usr/bin/env node
+// 内置能力自我优化 CLI（自动生成，零依赖）
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+function loadAgentApi() {
+  let url = (process.env.COSYEE_API_URL || '').trim();
+  let tok = (process.env.COSYEE_AGENT_TOKEN || '').trim();
+  if (!url || !tok) {
+    try {
+      const raw = fs.readFileSync(path.join(os.homedir(), '.cosyee', 'agent-api.json'), 'utf8');
+      const data = JSON.parse(raw);
+      if (!url && typeof data?.url === 'string') url = data.url.trim();
+      if (!tok && typeof data?.token === 'string') tok = data.token.trim();
+    } catch {
+      // 文件不存在或损坏，交给下方统一报错
+    }
+  }
+  return { apiUrl: url.replace(/\\/+$/, ''), token: tok };
+}
+
+function usage(exitCode = 0) {
+  const msg = [
+    '用法: cosyee-evolve <命令> [参数] [--json]',
+    '  list [--target <对象>] [--json]               列出未处理问题、目标文件预算与当前内容',
+    '  apply <changes.json> [--json]                 校验并写入批准的优化改动',
+    '  revert <changeId> [--json]                    回退一次已应用的变更',
+    '  merge <file> <merged-content-file> [--json]   合并出厂更新并推进底稿',
+  ].join('\\n');
+  const out = exitCode === 0 ? process.stdout : process.stderr;
+  out.write(msg + '\\n');
+  process.exit(exitCode);
+}
+
+const rawArgs = process.argv.slice(2);
+let jsonOut = false;
+const rest = [];
+for (const a of rawArgs) {
+  if (a === '--json') jsonOut = true;
+  else rest.push(a);
+}
+
+const cmd = rest[0];
+if (!cmd) usage(2);
+if (cmd === '-h' || cmd === '--help' || rest.includes('-h') || rest.includes('--help')) usage(0);
+if (cmd !== 'list' && cmd !== 'apply' && cmd !== 'revert' && cmd !== 'merge') {
+  process.stderr.write(\`未知命令：\${cmd}\\n\`);
+  usage(2);
+}
+
+const { apiUrl, token } = loadAgentApi();
+if (!apiUrl || !token) {
+  process.stderr.write('未找到本机服务（agent-api.json），也未设置 COSYEE_API_URL / COSYEE_AGENT_TOKEN。\\n');
+  process.exit(2);
+}
+
+async function callApi(method, pathname, body) {
+  const headers = {
+    'x-cosyee-agent-token': token,
+    accept: 'application/json',
+  };
+  const init = { method, headers };
+  if (body !== undefined) {
+    headers['content-type'] = 'application/json';
+    init.body = JSON.stringify(body);
+  }
+  let res;
+  try {
+    res = await fetch(apiUrl + pathname, init);
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    process.stderr.write(\`无法连接本地服务（\${apiUrl}）：\${msg}\\n\`);
+    process.exit(1);
+  }
+  const text = await res.text();
+  let data = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = { error: text || \`HTTP \${res.status}\` };
+  }
+  if (!res.ok) {
+    const err = data && typeof data.error === 'string' ? data.error : \`请求失败（HTTP \${res.status}）\`;
+    const details = Array.isArray(data?.details) ? data.details : [];
+    if (jsonOut) {
+      console.log(JSON.stringify({ ok: false, status: res.status, error: err, ...(details.length ? { details } : {}) }, null, 2));
+    } else {
+      process.stderr.write(\`错误：\${err}\\n\`);
+      if (details.length) {
+        process.stderr.write('详情：\\n');
+        for (const d of details) process.stderr.write(\`  - \${d}\\n\`);
+      }
+    }
+    process.exit(1);
+  }
+  return data;
+}
+
+function formatDuration(ms) {
+  if (typeof ms !== 'number' || !Number.isFinite(ms)) return '';
+  if (ms >= 60_000) return \`\${(ms / 60_000).toFixed(1)}m\`;
+  if (ms >= 1000) return \`\${(ms / 1000).toFixed(1)}s\`;
+  return \`\${Math.round(ms)}ms\`;
+}
+
+function formatEvidence(ev) {
+  if (!ev || typeof ev !== 'object') return '';
+  const parts = [];
+  if (typeof ev.at === 'number') parts.push(new Date(ev.at).toISOString());
+  if (ev.sessionId) parts.push(\`session=\${ev.sessionId}\`);
+  if (ev.jobId) parts.push(\`job=\${ev.jobId}\`);
+  if (ev.note) parts.push(ev.note);
+  if (Array.isArray(ev.calls) && ev.calls.length) {
+    const c = ev.calls[ev.calls.length - 1];
+    const dur = formatDuration(c.durationMs);
+    const meta = [dur, c.status].filter(Boolean).join(', ');
+    parts.push(\`\${c.tool}: \${c.summary}\${meta ? \` (\${meta})\` : ''}\`);
+  }
+  return parts.join(' | ');
+}
+
+function printHumanList(data) {
+  const issues = Array.isArray(data?.issues) ? data.issues : [];
+  const files = Array.isArray(data?.files) ? data.files : [];
+
+  console.log(\`=== 待处理问题 (\${issues.length}) ===\`);
+  if (issues.length === 0) {
+    console.log('暂无待处理问题。');
+  } else {
+    for (const it of issues) {
+      const sev = it.severe ? ' [严重]' : '';
+      console.log(\`[\${it.id}] \${it.target} | \${it.kind} | ×\${it.count}\${sev} | 层级: \${it.layer}\`);
+      console.log(\`  标题: \${it.title}\`);
+      if (it.suggestion) console.log(\`  建议: \${it.suggestion}\`);
+      const ev = Array.isArray(it.evidence) && it.evidence.length ? it.evidence[it.evidence.length - 1] : null;
+      const evText = formatEvidence(ev);
+      if (evText) console.log(\`  证据: \${evText}\`);
+    }
   }
 
+  console.log('');
+  console.log(\`=== 目标文件 (\${files.length}) ===\`);
+  if (files.length === 0) {
+    console.log('暂无目标文件。');
+  } else {
+    for (const f of files) {
+      console.log(\`--- \${f.file} (\${f.target}) ---\`);
+      console.log(\`路径: \${f.path}\`);
+      console.log(\`字数: \${f.chars} / \${f.charLimit}（出厂 \${f.factoryChars}） | 规则: \${f.rules} / \${f.ruleLimit}（出厂 \${f.factoryRules}）\`);
+      console.log(\`出厂更新: \${f.upstream ? '有（待合并）' : '无'}\`);
+      console.log('当前内容:');
+      console.log('<<<CURRENT');
+      console.log(f.content);
+      console.log('CURRENT');
+      if (f.upstream) {
+        console.log('底稿（base）:');
+        console.log('<<<BASE');
+        console.log(f.upstream.base);
+        console.log('BASE');
+        console.log('新出厂版本（next）:');
+        console.log('<<<NEXT');
+        console.log(f.upstream.next);
+        console.log('NEXT');
+      }
+    }
+  }
+}
+
+async function main() {
+  if (cmd === 'list') {
+    let target = '';
+    for (let i = 1; i < rest.length; i++) {
+      const a = rest[i];
+      if (a === '--target') {
+        if (!rest[i + 1]) {
+          process.stderr.write('--target 后面要写对象名\\n');
+          process.exit(2);
+        }
+        target = rest[++i];
+      } else if (a.startsWith('--target=')) {
+        target = a.slice(9);
+      } else {
+        process.stderr.write(\`未知参数：\${a}\\n\`);
+        usage(2);
+      }
+    }
+    const qs = target ? \`?target=\${encodeURIComponent(target)}\` : '';
+    const data = await callApi('GET', \`/api/evolve/list\${qs}\`);
+    if (jsonOut) console.log(JSON.stringify(data, null, 2));
+    else printHumanList(data);
+    return;
+  }
+
+  if (cmd === 'apply') {
+    const filePath = rest[1];
+    if (!filePath || rest.length > 2) {
+      process.stderr.write('用法: cosyee-evolve apply <changes.json> [--json]\\n');
+      process.exit(2);
+    }
+    let payload;
+    try {
+      const raw = fs.readFileSync(filePath, 'utf8');
+      payload = JSON.parse(raw);
+    } catch (e) {
+      process.stderr.write(\`读取或解析 \${filePath} 失败：\${e instanceof Error ? e.message : String(e)}\\n\`);
+      process.exit(2);
+    }
+    const data = await callApi('POST', '/api/evolve/apply', payload);
+    if (jsonOut) {
+      console.log(JSON.stringify(data, null, 2));
+      return;
+    }
+    const chg = data?.change || {};
+    console.log(\`已应用变更: \${chg.id || ''}\`);
+    if (Array.isArray(chg.files)) {
+      console.log(\`修改文件 (\${chg.files.length}): \${chg.files.map((x) => x.file).join(', ')}\`);
+    }
+    if (Array.isArray(chg.issueIds) && chg.issueIds.length) {
+      console.log(\`已解决问题 (\${chg.issueIds.length}): \${chg.issueIds.join(', ')}\`);
+    }
+    return;
+  }
+
+  if (cmd === 'revert') {
+    const changeId = rest[1];
+    if (!changeId || rest.length > 2) {
+      process.stderr.write('用法: cosyee-evolve revert <changeId> [--json]\\n');
+      process.exit(2);
+    }
+    const data = await callApi('POST', '/api/evolve/revert', { changeId });
+    if (jsonOut) {
+      console.log(JSON.stringify(data, null, 2));
+      return;
+    }
+    console.log(\`已回退变更: \${changeId}\`);
+    return;
+  }
+
+  if (cmd === 'merge') {
+    const file = rest[1];
+    const contentFile = rest[2];
+    if (!file || !contentFile || rest.length > 3) {
+      process.stderr.write('用法: cosyee-evolve merge <file> <merged-content-file> [--json]\\n');
+      process.exit(2);
+    }
+    let content;
+    try {
+      content = fs.readFileSync(contentFile, 'utf8');
+    } catch (e) {
+      process.stderr.write(\`读取 \${contentFile} 失败：\${e instanceof Error ? e.message : String(e)}\\n\`);
+      process.exit(2);
+    }
+    const data = await callApi('POST', '/api/evolve/merge', { file, content });
+    if (jsonOut) {
+      console.log(JSON.stringify(data, null, 2));
+      return;
+    }
+    console.log(\`已合并出厂更新: \${file}\`);
+    return;
+  }
+}
+
+main().catch((e) => {
+  process.stderr.write(\`错误：\${e instanceof Error ? e.message : String(e)}\\n\`);
+  process.exit(1);
+});
+`;
+}
+
+/** 渲染 cosyee:evolve 的 SKILL.md 正文 */
+export function evolveSkillMarkdown(wrapper: string): string {
+  return fillTemplate(readSkillAsset('evolve'), evolveSkillVars(wrapper));
+}
+
+/** 生成（或刷新）cosyee:evolve 插件文件（源码与服务模式均渲染；清理旧版 skills/skill-evolve/） */
+export function ensureEvolvePlugin(o: EvolvePluginOptions): string {
   const platform = o.platform ?? process.platform;
+  const nodeBin = posixPath(o.nodePath ?? process.execPath, platform);
+  const isElectron = o.isElectron ?? Boolean(process.versions.electron);
+
+  const legacyTarget = path.join(o.pluginDir, 'skills', LEGACY_EVOLVE_SKILL_NAME);
+  if (fs.existsSync(legacyTarget)) {
+    fs.rmSync(legacyTarget, { recursive: true, force: true });
+  }
+
+  const cliScript = path.join(o.pluginDir, 'bin', 'cosyee-evolve.mjs');
+  const wrapper = path.join(o.pluginDir, 'bin', 'cosyee-evolve');
+  writeIfChanged(cliScript, evolveCliSource(), 0o644);
+  writeIfChanged(
+    wrapper,
+    evolveWrapperScript({ nodeBin, cliScript: posixPath(cliScript, platform), isElectron }),
+    0o755,
+  );
+
   const manifestPath = path.join(o.pluginDir, '.claude-plugin', 'plugin.json');
   if (!fs.existsSync(manifestPath)) {
     writeIfChanged(
@@ -115,26 +390,21 @@ export function ensureEvolvePlugin(o: EvolvePluginOptions): string {
     );
   }
 
-  const active = o.skills ?? DEFAULT_EVOLVE_SKILLS;
-  const footer = active.includes(EVOLVE_FULL_SKILL)
-    ? evolveFooter({ pluginDir: o.pluginDir, repoRoot: o.repoRoot, skillDir: 'evolve', platform })
-    : undefined;
-
+  // evolve skill 本身不是优化对象，不追加问题记录页脚
   renderSkillDir({
     dir: 'evolve',
-    target,
-    vars: evolveSkillVars(o.repoRoot, platform),
-    footer,
+    target: path.join(o.pluginDir, 'skills', EVOLVE_SKILL_NAME),
+    vars: evolveSkillVars(posixPath(wrapper, platform)),
   });
   return o.pluginDir;
 }
 
 /**
- * 源码模式下递归监听全部内置 skill 的 assets 目录，去抖后回调重新渲染。
- * 返回清理函数（服务关闭时调用）。
+ * 递归监听内置资源，去抖后回调重新渲染：源码仓库里的出厂 assets（repoRoot，服务模式为 null）
+ * 和用户目录 userRoot（忽略同步用的 .factory 目录和 .factory.json）。返回清理函数（服务关闭时调用）。
  */
 export function watchSkillAssets(
-  repoRoot: string,
+  roots: { repoRoot: string | null; userRoot: string | null },
   onChange: () => void,
   debounceMs = 200,
 ): () => void {
@@ -157,11 +427,12 @@ export function watchSkillAssets(
     timer.unref?.();
   };
 
-  for (const dir of new Set(Object.values(EVOLVE_SKILL_DIRS))) {
-    const assetsPath = skillAssetsSourceDir(repoRoot, dir);
-    if (!fs.existsSync(assetsPath)) continue;
+  const watch = (target: string, ignore?: (file: string) => boolean) => {
     try {
-      const w = fs.watch(assetsPath, { recursive: true }, () => schedule());
+      const w = fs.watch(target, { recursive: true }, (_event, file) => {
+        if (file && ignore?.(String(file))) return;
+        schedule();
+      });
       w.on('error', () => {
         /* 忽略监听错误（如目录被临时重建） */
       });
@@ -170,6 +441,22 @@ export function watchSkillAssets(
     } catch {
       /* 不支持递归监听或目录不可读时跳过 */
     }
+  };
+
+  if (roots.repoRoot) {
+    for (const dir of ASSET_DIRS) {
+      const assetsPath = skillAssetsSourceDir(roots.repoRoot, dir);
+      if (fs.existsSync(assetsPath)) watch(assetsPath);
+    }
+  }
+  if (roots.userRoot) {
+    try {
+      fs.mkdirSync(roots.userRoot, { recursive: true, mode: 0o700 });
+    } catch {
+      /* 建不出来时 watch 会失败并跳过 */
+    }
+    // 相对路径第一段以 .factory 开头的是同步自己写的底稿和记录
+    watch(roots.userRoot, (file) => file.startsWith('.factory'));
   }
 
   return () => {

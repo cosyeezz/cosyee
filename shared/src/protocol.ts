@@ -3,6 +3,7 @@
 // 鉴权：每个请求带 token（REST 用请求头 `x-cosyee-token`，WS 用 `/ws?token=`），并校验 Origin。
 import type { CostParts } from './pricing.ts';
 import type { CachePoint } from './view.ts';
+import type { EvolveSummary } from './evolve.ts';
 
 // ───────────── 基础数据 ─────────────
 
@@ -2154,4 +2155,6 @@ export type ServerMsg =
   | { t: 'settings'; sessionId: string; applied: AppliedSettings }
   /** 会话的停止记录（见 StopInfo）。变化时广播；订阅时紧跟 status 发一次（没有记录发 null） */
   | { t: 'stop'; sessionId: string; info: StopInfo | null }
+  /** 自我优化：有对象达到阈值 / 出现严重问题（新出现时推送一次），或问题清单变化（trigger 为空，前端静默刷新） */
+  | { t: 'evolve'; summary: EvolveSummary }
   | { t: 'error'; message: string };

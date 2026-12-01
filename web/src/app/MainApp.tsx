@@ -3,7 +3,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useS
 import {
   BUILTIN_PRICES, hasModelMapping, normalizeDisabledAgents,
   type Account, type AccountList, type Attachment, type Bootstrap, type BrowserPickResult, type CachePoint, type CliModelList, type DelegateBackendId, type DelegateJobInfo, type DelegateRunRoute, type DeletedSession, type PendingPrompt, type PriceTable, type PromptReply, type QueueMode,
-  type SessionConfig, type SessionSummary, type SessionUsage, type SkillMode, type SubagentCost, type SubagentRun, type ToolStats, type Workspace, type Turn,
+  type EvolveTarget, type SessionConfig, type SessionSummary, type SessionUsage, type SkillMode, type SubagentCost, type SubagentRun, type ToolStats, type Workspace, type Turn,
 } from '@cosyee/shared';
 import { api, socket } from '../core/api';
 import { upgradeToHttps } from '../core/speech/https';
@@ -53,6 +53,12 @@ import {
 
 const TwoFactorPanel = lazy(() => import('../ui/twofa/TwoFactorPanel'));
 import { Composer, type ComposerHandle } from '../ui/composer/Composer';
+import { rewriteEvolve, withLocalCommands } from '../ui/composer/slash';
+import { EvolveEntry } from '../ui/evolve/EvolveEntry';
+import { EvolvePanel } from '../ui/evolve/EvolvePanel';
+import { EvolveToast } from '../ui/evolve/EvolveToast';
+import { evolveCommand, targetLabel } from '../ui/evolve/model';
+import { useEvolveFeed } from '../ui/evolve/useEvolveFeed';
 import { PromptPanel } from '../ui/prompt/PromptPanel';
 import { useSessionStream } from './useSessionStream';
 import { useSubagents } from './useSubagents';
@@ -496,7 +502,7 @@ export function MainApp() {
     () => (view?.context?.skills ? view.context.skills.filter((s) => s.mode !== 'off').map((s) => s.name) : []),
     [view?.context?.skills],
   );
-  const slashCommands = meta?.slashCommands?.length
+  const rawSlashCommands = meta?.slashCommands?.length
     ? meta.slashCommands
     : view?.context?.slashCommands?.length
       ? view.context.slashCommands
@@ -506,7 +512,9 @@ export function MainApp() {
     : ctxSkills.length
       ? ctxSkills
       : lastMeta.current.skills;
-  if (slashCommands.length) lastMeta.current.slash = slashCommands;
+  if (rawSlashCommands.length) lastMeta.current.slash = rawSlashCommands;
+  // 页面自己提供的 /evolve 补进斜杠菜单（发出前改写成 /cosyee:evolve，见 onSend）
+  const slashCommands = useMemo(() => withLocalCommands(rawSlashCommands), [rawSlashCommands]);
   if (skills.length) lastMeta.current.skills = skills;
   const running = view?.status === 'running' || view?.status === 'starting';
   const current = sel ? allSessions.find((s) => s.id === sel.id) ?? pins.find((s) => s.id === sel.id) ?? null : null;
@@ -591,6 +599,20 @@ export function MainApp() {
     if (narrow) closeDrawer();
     composerRef.current?.restoreText(text, 'replace');
   }, [newSession, narrow, closeDrawer]);
+
+  // 自我优化：入口小圆点 / 轻提示来自服务端推送；面板里发起优化、跳转会话都走已有的新建 / 切换会话
+  const evolveFeed = useEvolveFeed();
+  const [evolveOpen, setEvolveOpen] = useState<{ target: EvolveTarget | null } | null>(null);
+  const openEvolve = useCallback((target: EvolveTarget | null = null) => setEvolveOpen({ target }), []);
+  const closeEvolve = useCallback(() => setEvolveOpen(null), []);
+  const launchEvolve = useCallback((target: EvolveTarget) => startInNewSession(evolveCommand(target)), [startInNewSession]);
+  const jumpToSession = useCallback((id: string): boolean => {
+    const hit = allSessions.find((s) => s.id === id) ?? pins.find((s) => s.id === id);
+    if (!hit) return false;
+    selectSession(id, undefined, hit);
+    if (narrow) closeDrawer();
+    return true;
+  }, [allSessions, pins, selectSession, narrow, closeDrawer]);
 
   // 记下打开的会话，刷新 / 重开页面后回到它（草稿只记工作空间）
   useEffect(() => {
@@ -700,7 +722,7 @@ export function MainApp() {
       if (feedback) socket.send({ t: 'prompt.reply', sessionId: sel.id, id: reviewPlanId, reply: { kind: 'revise', feedback } });
       return undefined;
     }
-    return sendText(text, mode);
+    return sendText(rewriteEvolve(text), mode);
   }, [sendText, reviewPlanId, sel]);
 
   const onQueueSendNow = useCallback((id: string) => {
@@ -1681,6 +1703,7 @@ export function MainApp() {
             remote={boot?.remote ?? false}
             onNewSession={narrow ? () => { closeDrawer(); newSession(); } : newSession}
             onCollapse={narrow ? closeDrawer : () => setCollapsed(true)}
+            footerActions={<EvolveEntry due={evolveFeed.summary?.due.length ?? 0} onOpen={() => openEvolve()} />}
             onSelectSession={narrow ? (id: string) => { closeDrawer(); selectSession(id); } : selectSession}
             onTogglePin={togglePin}
             onDeleteSession={deleteSession}
@@ -1786,6 +1809,24 @@ export function MainApp() {
         <FilePreview session={selId} cwd={selDir} path={preview.path} line={preview.line} nonce={preview.nonce} onClose={closePreview} />
       )}
       {browserOpen && <BrowserPanel onClose={closeBrowser} onPick={onBrowserPick} link={browserLink} onPopout={browserBridge ? popOut : undefined} />}
+      {evolveOpen && (
+        <EvolvePanel
+          summary={evolveFeed.summary}
+          rev={evolveFeed.rev}
+          focusTarget={evolveOpen.target}
+          onClose={closeEvolve}
+          onJumpSession={jumpToSession}
+          onStartInNewSession={startInNewSession}
+        />
+      )}
+      <EvolveToast
+        toast={evolveFeed.toast}
+        label={evolveFeed.toast ? targetLabel(evolveFeed.summary, evolveFeed.toast.target) : ''}
+        suppressed={!!evolveOpen}
+        onOpen={openEvolve}
+        onLaunch={launchEvolve}
+        onDismiss={evolveFeed.dismissToast}
+      />
       {twoFaLoaded && (
         <Suspense fallback={null}>
           <TwoFactorPanel open={twoFaOpen} onClose={closeTwoFa} />

@@ -1181,6 +1181,13 @@ export class AcpPool {
     const authMsg = this.flavor.notLoggedInMessage(account);
     const variant = this.variantOf(o);
     let lease = await this.acquireSlot(binPath, o.cwd, account, o.signal, o.sessionId, variant);
+    const reportPid = (p: AcpProc) => {
+      if (!p.pid) return;
+      try {
+        o.onPid?.(p.pid);
+      } catch { /* 回调出错不影响执行 */ }
+    };
+    reportPid(lease.proc);
     let sid: string | undefined;
     let reloaded = false;
     let stuckCount = 0;
@@ -1250,6 +1257,7 @@ export class AcpPool {
           lease.release();
           if (o.signal.aborted) throw cancelled();
           lease = await this.acquireSlot(binPath, o.cwd, account, o.signal, sid, variant);
+          reportPid(lease.proc);
           if (o.signal.aborted) throw cancelled();
           lastSessionRes = await this.loadSession(lease.proc, sid, binPath, o);
           const crashBase = CRASH_RETRY_PREFIX + o.prompt;
@@ -1276,6 +1284,7 @@ export class AcpPool {
           if (!out.returned) {
             lease.release();
             lease = await this.acquireSlot(binPath, o.cwd, account, o.signal, sid, variant);
+            reportPid(lease.proc);
             if (o.signal.aborted) throw cancelled();
             lastSessionRes = await this.loadSession(lease.proc, sid, binPath, o);
           }
@@ -1300,6 +1309,7 @@ export class AcpPool {
           // 换进程，load 回原会话再试
           lease.release();
           lease = await this.acquireSlot(binPath, o.cwd, account, o.signal, sid, variant);
+          reportPid(lease.proc);
           if (o.signal.aborted) throw cancelled();
           lastSessionRes = await this.loadSession(lease.proc, sid, binPath, o);
         }
@@ -1694,6 +1704,33 @@ export class AcpPool {
     return pids;
   }
 
+  /** 查询指定会话所在常驻进程的 PID、活跃会话数与是否独占该进程（不含本会话外的其他活跃会话） */
+  processFor(sessionId: string, accountId?: string): { pid: number; activeSessions: number; exclusive: boolean } | null {
+    if (!sessionId) return null;
+    for (const bucket of this.buckets.values()) {
+      if (accountId !== undefined && bucket.accountId !== accountId) continue;
+      for (const proc of bucket.procs) {
+        if (proc.dead || !proc.sessions.has(sessionId)) continue;
+        if (!proc.pid) return null;
+        let totalBusy = 0;
+        let otherBusy = 0;
+        for (const [id, s] of proc.sessions) {
+          if (!s.busy) continue;
+          totalBusy++;
+          if (id !== sessionId) otherBusy++;
+        }
+        const thisBusy = proc.sessions.get(sessionId)?.busy ? 1 : 0;
+        const otherSlots = Math.max(0, proc.slots - thisBusy);
+        return {
+          pid: proc.pid,
+          activeSessions: Math.max(totalBusy, proc.slots),
+          exclusive: otherBusy === 0 && otherSlots === 0,
+        };
+      }
+    }
+    return null;
+  }
+
   /** 正在执行的委派任务数（含排队中）；传 accountId 时只统计该账号，不传统计全部 */
   runningCount(accountId?: string): number {
     let n = 0;
@@ -1970,5 +2007,9 @@ export class AcpBackend implements DelegateBackend {
 
   forgetSession(accountId: string, sessionId: string): void {
     this.pool.forgetSession(accountId, sessionId);
+  }
+
+  processFor(sessionId: string, accountId?: string): { pid: number; activeSessions: number; exclusive: boolean } | null {
+    return this.pool.processFor(sessionId, accountId);
   }
 }

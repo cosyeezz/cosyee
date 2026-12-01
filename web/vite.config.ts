@@ -3,6 +3,9 @@ import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import path from 'node:path';
 
+// 后端端口：默认 7878；起隔离实例验证时用 COSYEE_PORT 指向它
+const api = Number(process.env.COSYEE_PORT) || 7878;
+
 export default defineConfig({
   plugins: [react()],
   resolve: { alias: { '@icons': path.resolve(__dirname, '../icons') } },
@@ -13,10 +16,10 @@ export default defineConfig({
     strictPort: true,
     fs: { allow: [path.resolve(__dirname, '..')] },
     proxy: {
-      '/api/browser/stream': { target: 'ws://127.0.0.1:7878', ws: true },
-      '/api/terminal/ws': { target: 'ws://127.0.0.1:7878', ws: true },
-      '/api': 'http://127.0.0.1:7878',
-      '/ws': { target: 'ws://127.0.0.1:7878', ws: true },
+      '/api/browser/stream': { target: `ws://127.0.0.1:${api}`, ws: true },
+      '/api/terminal/ws': { target: `ws://127.0.0.1:${api}`, ws: true },
+      '/api': `http://127.0.0.1:${api}`,
+      '/ws': { target: `ws://127.0.0.1:${api}`, ws: true },
     },
   },
   test: { environment: 'jsdom' },

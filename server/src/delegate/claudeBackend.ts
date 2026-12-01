@@ -850,6 +850,11 @@ export class ClaudeBackend implements DelegateBackend {
 
       activeTracked = true;
       this.activeByAccount.set(account.id, (this.activeByAccount.get(account.id) ?? 0) + 1);
+      if (proc.pid) {
+        try {
+          o.onPid?.(proc.pid);
+        } catch { /* 回调出错不影响执行 */ }
+      }
       o.signal.addEventListener('abort', onAbort, { once: true });
 
       const consumeLine = (line: string) => {

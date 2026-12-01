@@ -1,0 +1,384 @@
+import fs from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import type { ServerMsg } from '@cosyee/shared';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createHandler, type HttpDeps } from '../http.js';
+import { setSourceRepo } from '../skillAssets.js';
+import { EvolveService, isWaitTool, skillTargetFromSummary } from './service.js';
+import { setUserAssetsRoot, syncUserAssets } from './userAssets.js';
+
+let tmp: string;
+let repo: string;
+let dataHome: string;
+let now: number;
+let broadcasts: ServerMsg[];
+let service: EvolveService;
+
+const write = (file: string, content: string): void => {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, content);
+};
+
+const factoryFile = (dir: string, rel: string): string =>
+  path.join(repo, 'server', 'src', dir, 'assets', ...rel.split('/'));
+
+beforeEach(() => {
+  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'evolve-service-'));
+  repo = path.join(tmp, 'repo');
+  dataHome = path.join(tmp, 'data');
+  now = 1_700_000_000_000;
+  broadcasts = [];
+
+  fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+  write(factoryFile('evolve', 'SKILL.md'), '# Evolve\n');
+  write(factoryFile('browser', 'SKILL.md'), '# Browser\nInspect pages.\n');
+  write(factoryFile('video', 'SKILL.md'), '# Video\nInspect video.\n');
+  write(factoryFile('twofa', 'SKILL.md'), '# 2FA\nGet TOTP.\n');
+  write(factoryFile('delegate', 'prompts/agents/research.md'), 'You investigate and report back.\n');
+  write(factoryFile('delegate', 'prompts/guidance.md'), '<!-- section: main -->\nUse mcp__cosyee__delegate.\n');
+  write(factoryFile('delegate', 'prompts/role.md'), 'Role.\n');
+  write(factoryFile('delegate', 'prompts/system-notes.md'), 'Notes.\n');
+  write(factoryFile('delegate', 'prompts/progress.md'), 'Progress.\n');
+  write(factoryFile('delegate', 'tools.json'), '{}\n');
+  write(
+    factoryFile('delegate', 'config.json'),
+    JSON.stringify({
+      delegate: { warnAfterMs: 600_000, warnTokens: 500_000, maxJobMs: 7_200_000 },
+      monitor: { slowCallMs: 30_000, severeCallMs: 60_000, repeatCount: 3 },
+      issues: { threshold: 2, archiveDays: 30 },
+    }),
+  );
+
+  setSourceRepo(repo);
+  setUserAssetsRoot(path.join(dataHome, 'assets'));
+  for (const d of ['browser', 'video', 'twofa', 'evolve', 'delegate']) syncUserAssets(d);
+
+  service = new EvolveService({
+    dataHome,
+    sourceMode: () => true,
+    broadcast: (m) => broadcasts.push(m),
+    now: () => now,
+  });
+});
+
+afterEach(async () => {
+  await service.close();
+  setUserAssetsRoot(null);
+  setSourceRepo(null);
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+describe('isWaitTool 与 skillTargetFromSummary', () => {
+  it('排除主会话前台委派、交互等待、权限等待与后台 Bash', () => {
+    expect(isWaitTool('mcp__cosyee__delegate', 'research something')).toBe(true);
+    expect(isWaitTool('mcp__cosyee__delegate_send')).toBe(true);
+    expect(isWaitTool('AskUserQuestion')).toBe(true);
+    expect(isWaitTool('ExitPlanMode')).toBe(true);
+    expect(isWaitTool('Monitor')).toBe(true);
+    expect(isWaitTool('TaskStop')).toBe(true);
+    expect(isWaitTool('PermissionRequest')).toBe(true);
+    expect(isWaitTool('Bash', 'cmd [waiting_permission]')).toBe(true);
+    expect(isWaitTool('Bash', 'npm run dev (run_in_background: true)')).toBe(true);
+
+    expect(isWaitTool('Bash', 'grep -rn foo src/')).toBe(false);
+    expect(isWaitTool('Read', 'F:/Cosyee/README.md')).toBe(false);
+    expect(isWaitTool('mcp__cosyee__report_issue')).toBe(false);
+  });
+
+  it('仅把 claude-plugin 下的内置 skill / 包装脚本归因到对应 skill，排除 evolve', () => {
+    expect(skillTargetFromSummary('/home/u/.cosyee/claude-plugin/bin/cosyee-browser open https://a.com')).toBe('skill:cosyee:browser');
+    expect(skillTargetFromSummary('node C:\\Users\\u\\.cosyee\\claude-plugin\\bin\\cosyee-2fa.mjs code')).toBe('skill:cosyee:2fa');
+    expect(skillTargetFromSummary('python /x/claude-plugin/skills/video/scripts/extract.py')).toBe('skill:cosyee:video');
+    expect(skillTargetFromSummary('/x/claude-plugin/skills/evolve/SKILL.md')).toBeNull();
+    expect(skillTargetFromSummary('/x/claude-plugin/bin/cosyee-evolve list')).toBeNull();
+    expect(skillTargetFromSummary('git status')).toBeNull();
+  });
+});
+
+describe('EvolveService 信号升级、孤儿进程与推送', () => {
+  it('delegate 的 slow / stuck / repeat_cmd / retry_loop 升级为内置 agent 问题，忽略未知 agent 和等待工具', () => {
+    service.monitor.start({
+      id: 'c1',
+      sessionId: 's1',
+      scope: 'delegate',
+      jobId: 'j1',
+      agent: 'research',
+      backend: 'codex',
+      tool: 'Bash',
+      summary: 'grep -rn foo .',
+      startedAt: now,
+    });
+    now += 35_000;
+    service.monitor.tick();
+    expect(service.issues.list()).toMatchObject([{ target: 'agent:research', kind: 'slow_call', severe: false }]);
+
+    now += 35_000;
+    service.monitor.tick();
+    expect(service.issues.list().some((i) => i.target === 'agent:research' && i.kind === 'stuck' && i.severe)).toBe(true);
+    service.monitor.end('c1', 'ok');
+
+    // 等待工具即便超时也不升级
+    service.monitor.start({
+      id: 'w1',
+      sessionId: 's1',
+      scope: 'main',
+      tool: 'AskUserQuestion',
+      summary: 'confirm?',
+      startedAt: now,
+    });
+    now += 120_000;
+    service.monitor.tick();
+    service.monitor.end('w1', 'ok');
+    expect(service.issues.list().some((i) => i.title.includes('AskUserQuestion'))).toBe(false);
+
+    // 未知自定义 agent 不升级
+    service.monitor.start({
+      id: 'u1',
+      sessionId: 's1',
+      scope: 'delegate',
+      jobId: 'j2',
+      agent: 'custom-agent',
+      tool: 'Bash',
+      summary: 'sleep 100',
+      startedAt: now,
+    });
+    now += 120_000;
+    service.monitor.end('u1', 'ok');
+    expect(service.issues.list().some((i) => i.target === ('agent:custom-agent' as never))).toBe(false);
+
+    // retry_loop 连续 3 次 → severe
+    for (let i = 0; i < 3; i++) {
+      service.monitor.start({
+        id: `r${i}`,
+        sessionId: 's1',
+        scope: 'delegate',
+        jobId: 'j3',
+        agent: 'research',
+        tool: 'Bash',
+        summary: `cmd ${i}`,
+        startedAt: now,
+      });
+      now += 100;
+      service.monitor.end(`r${i}`, 'error', 'ENOENT: missing file');
+    }
+    expect(service.issues.list().find((i) => i.kind === 'retry_loop')).toMatchObject({
+      target: 'agent:research',
+      severe: true,
+    });
+  });
+
+  it('main scope 信号仅归因到内置 skill，普通命令只留监控', () => {
+    service.monitor.start({
+      id: 'm1',
+      sessionId: 's1',
+      scope: 'main',
+      tool: 'Bash',
+      summary: '/home/u/.cosyee/claude-plugin/bin/cosyee-browser open https://example.com',
+      startedAt: now,
+    });
+    now += 40_000;
+    service.monitor.end('m1', 'ok');
+    expect(service.issues.list()).toMatchObject([{ target: 'skill:cosyee:browser', kind: 'slow_call' }]);
+
+    service.monitor.start({
+      id: 'm2',
+      sessionId: 's1',
+      scope: 'main',
+      tool: 'Bash',
+      summary: 'npm run build',
+      startedAt: now,
+    });
+    now += 80_000;
+    service.monitor.end('m2', 'ok');
+    expect(service.issues.list()).toHaveLength(1);
+    expect(service.monitor.stats().slow.some((c) => c.id === 'm2')).toBe(true);
+  });
+
+  it('redelegated 归因到 delegate:guidance；reportOrphans 与 killOrphans 只杀记录过的 pid', () => {
+    const prompt = 'Check all HTTP routes under server/src and report file and line numbers.';
+    service.monitor.noteDelegateStart('s1', 'j1', prompt);
+    service.monitor.jobEnd({ kind: 'job', jobId: 'j1', sessionId: 's1', agent: 'research', backend: 'codex', state: 'done', durationMs: 100, retries: 0 });
+    service.monitor.noteDelegateStart('s1', 'j2', prompt);
+    expect(service.issues.list().some((i) => i.target === 'delegate:guidance' && i.kind === 'redelegated')).toBe(true);
+
+    service.reportOrphans(
+      { jobId: 'j2', sessionId: 's1', at: now, procs: [{ pid: 4242, ppid: 1, cmd: 'sleep 999' }] },
+      'research',
+    );
+    expect(service.issues.list().some((i) => i.target === 'agent:research' && i.kind === 'orphan' && i.severe)).toBe(true);
+    expect(broadcasts.some((m) => m.t === 'evolve' && m.summary.due.includes('agent:research'))).toBe(true);
+
+    const killedCalls: number[] = [];
+    const killed = service.killOrphans([4242, 99999], (pid) => killedCalls.push(pid));
+    expect(killed).toEqual([4242]);
+    expect(killedCalls).toEqual([4242]);
+    expect(service.monitor.orphans()).toEqual([]);
+  });
+
+  it('targetInfo 在 summary 中填充 chars 预算与 upstreamPending', () => {
+    write(path.join(dataHome, 'assets', 'browser', 'SKILL.md'), '# Browser\nMine.\n');
+    write(factoryFile('browser', 'SKILL.md'), '# Browser\nUpstream v2.\n');
+    syncUserAssets('browser');
+
+    service.reportIssue({ target: 'skill:cosyee:browser', kind: 'doc_mismatch', title: '文档过期' });
+    const summary = service.issues.summary();
+    const browserTarget = summary.targets.find((t) => t.target === 'skill:cosyee:browser')!;
+    expect(browserTarget.chars).toBeDefined();
+    expect(browserTarget.chars!.current).toBeGreaterThan(0);
+    expect(browserTarget.upstreamPending).toEqual(['browser/SKILL.md']);
+  });
+});
+
+describe('HTTP 路由与鉴权', () => {
+  let srv: http.Server;
+  let port = 0;
+  const AUTH_TOKEN = 'user-secret-token';
+  const AGENT_TOKEN = 'agent-secret-token';
+
+  beforeEach(async () => {
+    const handler = createHandler({
+      port: () => port,
+      version: 'test',
+      webDist: null,
+      workspaces: {} as HttpDeps['workspaces'],
+      sessions: {} as HttpDeps['sessions'],
+      manager: {} as HttpDeps['manager'],
+      account: { get: async () => null },
+      usage: { get: async () => null },
+      store: { state: {} } as HttpDeps['store'],
+      previews: {} as HttpDeps['previews'],
+      pins: {} as HttpDeps['pins'],
+      trash: {} as HttpDeps['trash'],
+      pricing: { table: () => ({ models: {}, fetchedAt: 0 } as never) },
+      authToken: AUTH_TOKEN,
+      agentToken: AGENT_TOKEN,
+      evolve: service,
+    });
+    srv = http.createServer((req, res) => void handler(req, res));
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+    port = (srv.address() as AddressInfo).port;
+  });
+
+  afterEach(async () => {
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+  });
+
+  const api = async (
+    method: string,
+    p: string,
+    opts: { body?: unknown; auth?: 'user' | 'agent' | 'none' } = {},
+  ): Promise<{ status: number; json: any }> => {
+    const headers: Record<string, string> = {};
+    if (opts.auth === 'user') headers['x-cosyee-token'] = AUTH_TOKEN;
+    if (opts.auth === 'agent') headers['x-cosyee-agent-token'] = AGENT_TOKEN;
+    if (opts.body !== undefined) headers['content-type'] = 'application/json';
+    const res = await fetch(`http://127.0.0.1:${port}${p}`, {
+      method,
+      headers,
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    });
+    return { status: res.status, json: await res.json() };
+  };
+
+  it('agent token 可访问 report/list/apply/merge/revert，但不能访问 promote/kill/issues/changes/stats', async () => {
+    // 1. report（agent token 允许；非内置对象返回 400）
+    const badReport = await api('POST', '/api/evolve/report', {
+      auth: 'agent',
+      body: { target: 'skill:cosyee:evolve', kind: 'other', title: 'no' },
+    });
+    expect(badReport.status).toBe(400);
+
+    const okReport = await api('POST', '/api/evolve/report', {
+      auth: 'agent',
+      body: { target: 'agent:research', kind: 'doc_mismatch', title: '提示不够清晰', evidence_note: 'observed in s1', sessionId: 's1' },
+    });
+    expect(okReport.status).toBe(200);
+    expect(okReport.json.ok).toBe(true);
+    expect(okReport.json.issue.evidence[0]).toMatchObject({ sessionId: 's1', note: 'observed in s1' });
+    const issueId = okReport.json.issue.id as string;
+
+    // 2. list（agent token 允许）
+    const listRes = await api('GET', '/api/evolve/list?target=agent:research', { auth: 'agent' });
+    expect(listRes.status).toBe(200);
+    expect(listRes.json.issues).toHaveLength(1);
+    const researchFile = listRes.json.files[0];
+
+    // 3. apply + revert（agent token 允许）
+    const applyRes = await api('POST', '/api/evolve/apply', {
+      auth: 'agent',
+      body: {
+        files: [
+          {
+            file: researchFile.file,
+            before: researchFile.content,
+            after: researchFile.content.replace('investigate', 'inspect'),
+          },
+        ],
+        reasons: ['精简'],
+        issueIds: [issueId],
+      },
+    });
+    expect(applyRes.status).toBe(200);
+    const changeId = applyRes.json.change.id as string;
+
+    const revertRes = await api('POST', '/api/evolve/revert', { auth: 'agent', body: { changeId } });
+    expect(revertRes.status).toBe(200);
+
+    // 4. 用户专属接口拒绝 agent token 与无 token
+    for (const [m, url, body] of [
+      ['POST', '/api/evolve/promote', { file: 'browser/SKILL.md' }],
+      ['POST', '/api/monitor/kill', { pids: [12345] }],
+      ['GET', '/api/evolve/issues', undefined],
+      ['GET', '/api/evolve/changes', undefined],
+      ['GET', '/api/monitor/stats', undefined],
+    ] as const) {
+      expect((await api(m, url, { auth: 'agent', body })).status).toBe(403);
+      expect((await api(m, url, { auth: 'none', body })).status).toBe(403);
+    }
+
+    // 5. 用户 token 正常访问全部接口
+    const issuesRes = await api('GET', '/api/evolve/issues?status=open', { auth: 'user' });
+    expect(issuesRes.status).toBe(200);
+    expect(issuesRes.json.issues).toHaveLength(1);
+
+    const patchRes = await api('POST', `/api/evolve/issues/${issueId}`, {
+      auth: 'user',
+      body: { status: 'ignored', layer: 'code' },
+    });
+    expect(patchRes.status).toBe(200);
+    expect(patchRes.json).toMatchObject({ status: 'ignored', layer: 'code' });
+
+    const changesRes = await api('GET', '/api/evolve/changes', { auth: 'user' });
+    expect(changesRes.status).toBe(200);
+    expect(changesRes.json.changes).toHaveLength(1);
+
+    const statsRes = await api('GET', '/api/monitor/stats', { auth: 'user' });
+    expect(statsRes.status).toBe(200);
+    expect(Array.isArray(statsRes.json.byTool)).toBe(true);
+
+    // 未记录过的 PID 不会被杀
+    const killRes = await api('POST', '/api/monitor/kill', { auth: 'user', body: { pids: [999999] } });
+    expect(killRes.status).toBe(200);
+    expect(killRes.json).toEqual({ ok: true, killed: [] });
+
+    // merge（agent token 允许）+ promote（仅用户 token）
+    write(path.join(dataHome, 'assets', 'browser', 'SKILL.md'), '# Browser\nMine.\n');
+    write(factoryFile('browser', 'SKILL.md'), '# Browser\nUpstream.\n');
+    syncUserAssets('browser');
+    const mergeRes = await api('POST', '/api/evolve/merge', {
+      auth: 'agent',
+      body: { file: 'browser/SKILL.md', content: '# Browser\nMerged.\n' },
+    });
+    expect(mergeRes.status).toBe(200);
+
+    const promoteRes = await api('POST', '/api/evolve/promote', {
+      auth: 'user',
+      body: { file: 'browser/SKILL.md' },
+    });
+    expect(promoteRes.status).toBe(200);
+    expect(fs.readFileSync(factoryFile('browser', 'SKILL.md'), 'utf8')).toBe('# Browser\nMerged.\n');
+  });
+});

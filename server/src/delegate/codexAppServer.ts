@@ -367,6 +367,10 @@ export class CodexProc {
     return () => this.goneWaiters.delete(cb);
   }
 
+  get pid(): number | undefined {
+    return this.proc.pid;
+  }
+
   get busy(): boolean {
     for (const s of this.threads.values()) if (s.busy) return true;
     return false;
@@ -877,6 +881,13 @@ export class CodexPool {
     const account = o.account ?? defaultAccount();
     const authMsg = codexNotLoggedInMessage(account);
     let lease = await this.acquireSlot(o.execPath, o.cwd, account, o.signal, o.sessionId);
+    const reportPid = (p: CodexProc) => {
+      if (!p.pid) return;
+      try {
+        o.onPid?.(p.pid);
+      } catch { /* 回调出错不影响执行 */ }
+    };
+    reportPid(lease.proc);
     let tid: string | undefined;
     let stuckCount = 0;
     let crashed = false;
@@ -933,6 +944,7 @@ export class CodexPool {
           lease.release();
           if (o.signal.aborted) throw cancelled();
           lease = await this.acquireSlot(o.execPath, o.cwd, account, o.signal, tid);
+          reportPid(lease.proc);
           if (o.signal.aborted) throw cancelled();
           await this.resumeThread(lease.proc, tid, o, choice);
           promptText = CRASH_RETRY_PREFIX + o.prompt;
@@ -958,6 +970,7 @@ export class CodexPool {
         if (!out.returned) {
           lease.release();
           lease = await this.acquireSlot(o.execPath, o.cwd, account, o.signal, tid);
+          reportPid(lease.proc);
           if (o.signal.aborted) throw cancelled();
           await this.resumeThread(lease.proc, tid, o, choice);
         }
@@ -1380,6 +1393,33 @@ export class CodexPool {
     }
   }
 
+  /** 查询指定线程所在常驻进程的 PID、活跃会话数与是否独占该进程 */
+  processFor(sessionId: string, accountId?: string): { pid: number; activeSessions: number; exclusive: boolean } | null {
+    if (!sessionId) return null;
+    for (const bucket of this.buckets.values()) {
+      if (accountId !== undefined && bucket.accountId !== accountId) continue;
+      for (const proc of bucket.procs) {
+        if (proc.dead || !proc.threads.has(sessionId)) continue;
+        if (!proc.pid) return null;
+        let totalBusy = 0;
+        let otherBusy = 0;
+        for (const [id, s] of proc.threads) {
+          if (!s.busy) continue;
+          totalBusy++;
+          if (id !== sessionId) otherBusy++;
+        }
+        const thisBusy = proc.threads.get(sessionId)?.busy ? 1 : 0;
+        const otherSlots = Math.max(0, proc.slots - thisBusy);
+        return {
+          pid: proc.pid,
+          activeSessions: Math.max(totalBusy, proc.slots),
+          exclusive: otherBusy === 0 && otherSlots === 0,
+        };
+      }
+    }
+    return null;
+  }
+
   /** 杀掉所有进程、清定时器 */
   dispose(sync = false): void {
     this.stopTimer();
@@ -1577,6 +1617,10 @@ export class CodexBackend implements DelegateBackend {
 
   forgetSession(accountId: string, sessionId: string): void {
     this.pool.forgetSession(accountId, sessionId);
+  }
+
+  processFor(sessionId: string, accountId?: string): { pid: number; activeSessions: number; exclusive: boolean } | null {
+    return this.pool.processFor(sessionId, accountId);
   }
 }
 

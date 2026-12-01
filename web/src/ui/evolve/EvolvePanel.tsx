@@ -1,0 +1,549 @@
+// 自我优化面板：左列内置对象（名称 / 次数 / 严重 / 阈值进度 / 字数预算 / 出厂更新），右列该对象的问题行；
+// 顶部分段「待处理 / 已解决 / 已忽略 / 运行监控」。已解决页看每次变更的 diff 并可回退；运行监控页看调用统计与孤儿进程。
+//
+// 动效（不跟随系统「减少动态效果」，只认应用内 data-motion="reduce"）：
+// 1. 打开：useMorph 从入口图标原位放大（FLIP）；找不到来源元素退回 scale .96 + 上移 6px + 淡入 220ms；遮罩在每条关闭路径同步淡出。
+// 2. 分段控件 / 对象选中：LiquidCapsule 液态胶囊（对象列表变成横排时改走 liquidFramesX）。
+// 3. 进度条 scaleX + @starting-style 从 0 长出 600ms；数据刷新时从当前值过渡，不重播。
+// 4. 行展开：Reveal（220ms）；新问题淡入上移 8px，次数 1 → 1.15 → 1；忽略 / 解决的行收起淡出。
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent,
+} from 'react';
+import { createPortal } from 'react-dom';
+import type { EvolveChange, EvolveFileInfo, EvolveIssue, EvolveSummary, EvolveTarget, EvolveTargetSummary, IssueLayer, IssueStatus } from '@cosyee/shared';
+import { api } from '../../core/api';
+import { copyText } from '../../core/browser';
+import { Icon } from '../icons/Icon';
+import { LiquidCapsule } from '../motion/LiquidCapsule';
+import { useMorph } from '../motion/morph';
+import { ConfirmActionButton } from '../sidebar/ActionButtons';
+import { useDismiss } from '../sidebar/useDismiss';
+import { useFocusTrap } from '../sidebar/useFocusTrap';
+import '../context/ContextPanel.css';
+import '../sidebar/Sidebar.css';
+import { ChangeCard } from './ChangeCard';
+import { Count, IssueRow } from './IssueRow';
+import { MonitorTab } from './MonitorTab';
+import { byLastAt, evolveCommand, changeTargets, isIssueList, STATUS_TAB, TAB_LABEL, targetLabel, taskText, type EvolveTab } from './model';
+import { useLeavingList } from './useLeavingList';
+import './EvolvePanel.css';
+
+export interface EvolvePanelProps {
+  /** 最新的摘要（来自启动读取与推送） */
+  summary: EvolveSummary | null;
+  /** 服务端每推送一次加一：静默刷新当前页 */
+  rev: number;
+  /** 打开后定位到这个对象（点轻提示进来时） */
+  focusTarget?: EvolveTarget | null;
+  onClose: () => void;
+  /** 跳转到会话；找不到该会话时返回 false（面板给出提示，不关闭） */
+  onJumpSession: (sessionId: string) => boolean;
+  /** 新建（或沿用空白）会话并把文字预填进输入框，用户按 Enter 才发送（MainApp 的 startInNewSession，与「在新会话中探测」同一条路） */
+  onStartInNewSession: (text: string) => void;
+}
+
+type ListStatus = 'open' | 'resolved' | 'ignored';
+const ALL = '__all__';
+const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+interface Entry {
+  key: string;
+  target: EvolveTarget | null;
+  label: string;
+  count: number;
+  severe: boolean;
+  due: boolean;
+  chars?: EvolveTargetSummary['chars'];
+  upstream: string[];
+}
+
+function Bar({ p, tone, mark, title }: { p: number; tone?: 'accent' | 'warn' | 'danger' | 'dim'; mark?: number; title?: string }) {
+  const v = Math.max(0, Math.min(1, Number.isFinite(p) ? p : 0));
+  return (
+    <span className={`cz-evolve-bar${tone ? ` is-${tone}` : ''}`} title={title}>
+      <span className="cz-evolve-bar__fill" style={{ '--p': v } as CSSProperties} />
+      {mark !== undefined && mark > 0 && mark < 1 && <span className="cz-evolve-bar__mark" style={{ left: `${mark * 100}%` }} />}
+    </span>
+  );
+}
+
+function charsTone(c: NonNullable<EvolveTargetSummary['chars']>) {
+  return c.current > c.limit ? 'danger' : c.current > c.factory ? 'accent' : 'dim';
+}
+
+export function EvolvePanel({ summary: summaryProp, rev, focusTarget, onClose, onJumpSession, onStartInNewSession }: EvolvePanelProps) {
+  const scrimRef = useRef<HTMLDivElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const { requestClose } = useMorph(panelRef, { scrimRef, restoreFocus: true });
+  const close = useCallback(() => requestClose(onClose), [requestClose, onClose]);
+  useFocusTrap(panelRef);
+  useDismiss(true, panelRef, close);
+  useEffect(() => {
+    if (!panelRef.current?.contains(document.activeElement)) panelRef.current?.focus({ preventScroll: true });
+  }, []);
+
+  const alive = useRef(true);
+  // StrictMode 开发期会卸载再挂载一次：挂载时要重新置 true，否则请求结果全被丢掉
+  useEffect(() => {
+    alive.current = true;
+    return () => { alive.current = false; };
+  }, []);
+
+  const [tab, setTab] = useState<EvolveTab>('open');
+  const [sel, setSel] = useState<string | null>(focusTarget ?? null);
+  const [summary, setSummary] = useState<EvolveSummary | null>(summaryProp);
+  useEffect(() => { if (summaryProp) setSummary(summaryProp); }, [summaryProp]);
+
+  const [lists, setLists] = useState<Partial<Record<ListStatus, EvolveIssue[]>>>({});
+  const listsRef = useRef(lists);
+  listsRef.current = lists;
+  const [errs, setErrs] = useState<Partial<Record<ListStatus, string | null>>>({});
+  const [loading, setLoading] = useState(false);
+  const [changes, setChanges] = useState<EvolveChange[] | null>(null);
+  const [busy, setBusy] = useState<Set<string>>(new Set());
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const [notice, setNotice] = useState<string | null>(null);
+  const noticeTimer = useRef<number>(0);
+  useEffect(() => () => window.clearTimeout(noticeTimer.current), []);
+  const flash = useCallback((msg: string) => {
+    setNotice(msg);
+    window.clearTimeout(noticeTimer.current);
+    noticeTimer.current = window.setTimeout(() => setNotice(null), 3200);
+  }, []);
+
+  const loadIssues = useCallback((status: ListStatus) => {
+    if (listsRef.current[status] === undefined) setLoading(true);
+    api.evolveIssues(status).then(
+      (r) => {
+        if (!alive.current) return;
+        setLoading(false);
+        if (isIssueList(r)) {
+          setLists((l) => ({ ...l, [status]: r.issues }));
+          setSummary(r.summary);
+          setErrs((e) => ({ ...e, [status]: null }));
+        } else setErrs((e) => ({ ...e, [status]: '返回的数据格式不对' }));
+      },
+      (e) => {
+        if (!alive.current) return;
+        setLoading(false);
+        setErrs((x) => ({ ...x, [status]: errText(e) }));
+      },
+    );
+  }, []);
+
+  const loadChanges = useCallback(() => {
+    api.evolveChanges().then(
+      (r) => { if (alive.current && r && Array.isArray(r.changes)) setChanges(r.changes); },
+      () => { if (alive.current) setChanges((c) => c ?? []); },
+    );
+  }, []);
+
+  // 当前页签的数据：切换时拉一次，服务端推送时静默再拉
+  useEffect(() => {
+    if (tab !== 'monitor') loadIssues(tab);
+    if (tab === 'resolved' || changes === null) loadChanges();
+  }, [tab, rev, loadIssues, loadChanges]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const refreshAll = useCallback(() => {
+    if (tab !== 'monitor') loadIssues(tab);
+    loadChanges();
+  }, [tab, loadIssues, loadChanges]);
+
+  const status: ListStatus | null = tab === 'monitor' ? null : tab;
+  const rawIssues = status ? lists[status] ?? null : null;
+  const shown = useLeavingList(rawIssues, (i) => i.id, tab);
+  const shownIssues = useMemo(() => shown.map((s) => s.item), [shown]);
+
+  // 左列
+  const entries: Entry[] = useMemo(() => {
+    const out = new Map<string, Entry>();
+    const fromIssues = (list: EvolveIssue[]) => {
+      for (const i of list) {
+        const e = out.get(i.target) ?? { key: i.target, target: i.target, label: targetLabel(summary, i.target), count: 0, severe: false, due: false, upstream: [] };
+        e.count += i.count;
+        e.severe ||= i.severe;
+        out.set(i.target, e);
+      }
+    };
+    if (tab === 'open') {
+      for (const t of summary?.targets ?? []) {
+        out.set(t.target, { key: t.target, target: t.target, label: t.label || t.target, count: t.count, severe: t.severe, due: t.due, chars: t.chars, upstream: t.upstreamPending ?? [] });
+      }
+      const extra = shownIssues.filter((i) => !out.has(i.target));
+      fromIssues(extra);
+    } else if (tab === 'ignored') {
+      fromIssues(shownIssues);
+      for (const e of out.values()) {
+        const t = summary?.targets.find((x) => x.target === e.target);
+        e.chars = t?.chars;
+      }
+    } else if (tab === 'resolved') {
+      fromIssues(shownIssues);
+      const all = [...shownIssues, ...(lists.open ?? []), ...(lists.ignored ?? [])];
+      for (const c of changes ?? []) {
+        for (const t of changeTargets(c, all)) {
+          if (!out.has(t)) out.set(t, { key: t, target: t, label: targetLabel(summary, t), count: 0, severe: false, due: false, upstream: [] });
+        }
+      }
+      for (const e of out.values()) e.count = shownIssues.filter((i) => i.target === e.target).length;
+    }
+    const list = [...out.values()];
+    if (tab === 'open') list.sort((a, b) => Number(b.due) - Number(a.due) || b.count - a.count || a.label.localeCompare(b.label));
+    else list.sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+    if (tab === 'resolved') list.unshift({ key: ALL, target: null, label: '全部改动', count: (changes ?? []).length, severe: false, due: false, upstream: [] });
+    return list;
+  }, [tab, summary, shownIssues, changes, lists.open, lists.ignored]);
+
+  const effKey = entries.some((e) => e.key === sel) ? sel : entries[0]?.key ?? null;
+  const entry = entries.find((e) => e.key === effKey) ?? null;
+
+  // 对象列表在窄宽度下变成横排（容器查询），液态胶囊随之换成横向流动
+  const [horizontal, setHorizontal] = useState(false);
+  useLayoutEffect(() => {
+    const el = listRef.current;
+    const box = panelRef.current;
+    if (!el || !box) return;
+    const f = () => setHorizontal(getComputedStyle(el).flexDirection === 'row');
+    f();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(f);
+    ro.observe(box);
+    return () => ro.disconnect();
+  }, []);
+
+  // 源码模式：选中对象的文件，用来找出被改过的（字数与出厂不同）
+  const [files, setFiles] = useState<Record<string, EvolveFileInfo[]>>({});
+  const [promoted, setPromoted] = useState<Set<string>>(new Set());
+  const sourceMode = !!summary?.sourceMode;
+  const selTarget = entry?.target ?? null;
+  useEffect(() => {
+    if (!sourceMode || tab !== 'open' || !selTarget) return;
+    api.evolveList(selTarget).then(
+      (r) => { if (alive.current && r && Array.isArray(r.files)) setFiles((f) => ({ ...f, [selTarget]: r.files })); },
+      () => {},
+    );
+  }, [sourceMode, tab, selTarget, rev]);
+  const modifiedFiles = useMemo(() => {
+    if (!sourceMode || !selTarget) return [] as string[];
+    const out = new Set<string>();
+    for (const f of files[selTarget] ?? []) if (f.chars !== f.factoryChars) out.add(f.file);
+    for (const c of changes ?? []) if (!c.revertedAt) for (const f of c.files) if ((files[selTarget] ?? []).some((x) => x.file === f.file)) out.add(f.file);
+    return [...out].filter((f) => !promoted.has(f));
+  }, [sourceMode, selTarget, files, changes, promoted]);
+
+  // 操作
+  const markBusy = (id: string, on: boolean) => setBusy((s) => { const n = new Set(s); if (on) n.add(id); else n.delete(id); return n; });
+  const setStatus = async (issue: EvolveIssue, next: IssueStatus) => {
+    markBusy(issue.id, true);
+    try {
+      await api.evolveUpdateIssue(issue.id, { status: next });
+      if (!alive.current) return;
+      if (status) setLists((l) => ({ ...l, [status]: (l[status] ?? []).filter((i) => i.id !== issue.id) }));
+      setExpanded((s) => { const n = new Set(s); n.delete(issue.id); return n; });
+      flash(next === 'ignored' ? '已忽略' : next === 'resolved' ? '已标为已解决' : '已重新打开');
+      refreshAll();
+    } catch (e) {
+      flash(`操作失败：${errText(e)}`);
+    } finally {
+      markBusy(issue.id, false);
+    }
+  };
+  const setLayer = async (issue: EvolveIssue, layer: IssueLayer) => {
+    markBusy(issue.id, true);
+    try {
+      const r = await api.evolveUpdateIssue(issue.id, { layer });
+      if (!alive.current) return;
+      const upd = r && typeof r === 'object' && 'id' in r ? r : { ...issue, layer };
+      if (status) setLists((l) => ({ ...l, [status]: (l[status] ?? []).map((i) => (i.id === issue.id ? upd : i)) }));
+    } catch (e) {
+      flash(`操作失败：${errText(e)}`);
+    } finally {
+      markBusy(issue.id, false);
+    }
+  };
+  const jump = (sessionId: string) => {
+    if (onJumpSession(sessionId)) close();
+    else flash('找不到这个会话（可能已被删除）');
+  };
+  const copyTask = async (issue: EvolveIssue) => {
+    const ok = await copyText(taskText(issue, targetLabel(summary, issue.target)));
+    flash(ok ? '已复制任务描述' : '复制失败，请手动选择文字');
+  };
+  const revert = async (id: string) => {
+    markBusy(id, true);
+    try {
+      await api.evolveRevert(id);
+      flash('已回退');
+      refreshAll();
+    } catch (e) {
+      flash(`回退失败：${errText(e)}`);
+    } finally {
+      markBusy(id, false);
+    }
+  };
+  const promote = async (file: string) => {
+    markBusy(file, true);
+    try {
+      await api.evolvePromote(file);
+      setPromoted((s) => new Set(s).add(file));
+      flash('已回写为出厂版本');
+    } catch (e) {
+      flash(`回写失败：${errText(e)}`);
+    } finally {
+      markBusy(file, false);
+    }
+  };
+  /** 发起优化：直接预填完整命令，然后关闭面板 */
+  const launch = (target: EvolveTarget) => {
+    onStartInNewSession(evolveCommand(target));
+    close();
+  };
+
+  const onTabKey = (e: KeyboardEvent<HTMLDivElement>) => {
+    const i = STATUS_TAB.indexOf(tab);
+    let n = i;
+    if (e.key === 'ArrowRight') n = (i + 1) % STATUS_TAB.length;
+    else if (e.key === 'ArrowLeft') n = (i - 1 + STATUS_TAB.length) % STATUS_TAB.length;
+    else if (e.key === 'Home') n = 0;
+    else if (e.key === 'End') n = STATUS_TAB.length - 1;
+    else return;
+    e.preventDefault();
+    setTab(STATUS_TAB[n]!);
+    e.currentTarget.querySelectorAll<HTMLButtonElement>('.cz-evolve-seg__btn')[n]?.focus();
+  };
+
+  // 右列内容
+  const visibleRows = shown.filter((s) => !selTarget || s.item.target === selTarget).sort((a, b) => byLastAt(a.item, b.item));
+  const error = status ? errs[status] ?? null : null;
+  const noData = status !== null && rawIssues === null;
+  const allIssuesForChanges = [...shownIssues, ...(lists.open ?? []), ...(lists.ignored ?? [])];
+  const visibleChanges = (changes ?? [])
+    .filter((c) => !selTarget || changeTargets(c, allIssuesForChanges).includes(selTarget))
+    .sort((a, b) => b.at - a.at);
+  const targetSummary = summary?.targets.find((t) => t.target === selTarget);
+
+  return createPortal(
+    <div ref={scrimRef} className="cz-evolve__scrim cz-modal-scrim">
+      <div ref={panelRef} className="cz-evolve cz-modal" role="dialog" aria-modal="true" aria-label="自我优化" tabIndex={-1}>
+        <header className="cz-evolve__head">
+          <div className="cz-evolve__title">
+            <span className="cz-evolve__title-ico"><Icon name="wand" size={15} /></span>
+            <h2>自我优化</h2>
+          </div>
+          <div className="cz-evolve-seg" role="tablist" aria-label="问题状态" onKeyDown={onTabKey}>
+            <LiquidCapsule activeKey={tab} selector=".cz-evolve-seg__btn.is-active" axis="x" />
+            {STATUS_TAB.map((t) => (
+              <button
+                key={t}
+                type="button"
+                role="tab"
+                aria-selected={t === tab}
+                tabIndex={t === tab ? 0 : -1}
+                className={`cz-evolve-seg__btn${t === tab ? ' is-active' : ''}`}
+                onClick={() => setTab(t)}
+              >
+                {TAB_LABEL[t]}
+              </button>
+            ))}
+          </div>
+          <div className="cz-evolve__head-acts">
+            <button type="button" className="cz-evolve-icon-btn" aria-label="刷新" title="刷新" onClick={refreshAll}>
+              <Icon name="refresh" size={14} />
+            </button>
+            <button type="button" className="cz-evolve-icon-btn" aria-label="关闭" title="关闭" onClick={close}>
+              <Icon name="close" size={14} />
+            </button>
+          </div>
+        </header>
+
+        {tab === 'monitor' ? (
+          <div className="cz-evolve__scroll">
+            <MonitorTab active rev={rev} onJump={jump} onNotice={flash} />
+          </div>
+        ) : (
+          <div className="cz-evolve__body">
+            <nav className="cz-evolve__aside" aria-label="内置对象">
+              <div ref={listRef} className="cz-evolve__objs">
+                <LiquidCapsule activeKey={effKey} selector=".cz-evolve-obj.is-active" axis={horizontal ? 'x' : 'y'} />
+                {entries.map((e) => (
+                  <div className="cz-evolve-obj-wrap" key={e.key}>
+                  <button
+                    type="button"
+                    className={`cz-evolve-obj${e.key === effKey ? ' is-active' : ''}`}
+                    aria-current={e.key === effKey}
+                    onClick={() => setSel(e.key)}
+                    title={e.target ? `${e.label}（${e.target}）` : e.label}
+                  >
+                    <span className="cz-evolve-obj__top">
+                      <span className="cz-evolve-obj__name">{e.label}</span>
+                      {e.severe && <span className="cz-evolve-dot is-severe" title="有严重问题" />}
+                      {e.upstream.length > 0 && <span className="cz-evolve-tag is-up" title={`出厂版本有更新：${e.upstream.join('、')}`}>有更新</span>}
+                      <Count value={e.count} className={`cz-evolve-obj__count${e.count === 0 ? ' is-zero' : ''}`} />
+                    </span>
+                    {tab === 'open' && summary && e.target && (
+                      <Bar
+                        p={e.count / Math.max(1, summary.threshold)}
+                        tone={e.severe ? 'danger' : e.due ? 'warn' : 'accent'}
+                        title={`${e.count} / ${summary.threshold}${e.due ? '，已达到优化阈值' : ''}`}
+                      />
+                    )}
+                    {e.chars && (
+                      <span className="cz-evolve-obj__chars">
+                        <Bar
+                          p={e.chars.current / Math.max(1, e.chars.limit)}
+                          mark={e.chars.factory / Math.max(1, e.chars.limit)}
+                          tone={charsTone(e.chars)}
+                          title={`字数 ${e.chars.current} / 预算 ${e.chars.limit}（出厂 ${e.chars.factory}）`}
+                        />
+                        <span className="cz-evolve-obj__chars-t">{e.chars.current}/{e.chars.limit}</span>
+                      </span>
+                    )}
+                  </button>
+                  {tab === 'open' && e.target && (
+                    <button
+                      type="button"
+                      className="cz-evolve-obj__go"
+                      title={`发起优化：新建会话并预填 ${evolveCommand(e.target)}`}
+                      aria-label={`发起优化 ${e.label}`}
+                      onClick={() => launch(e.target!)}
+                    >
+                      <Icon name="wand" size={13} />
+                    </button>
+                  )}
+                  </div>
+                ))}
+                {entries.length === 0 && <div className="cz-evolve__aside-empty">{noData ? '读取中…' : '没有对象'}</div>}
+              </div>
+            </nav>
+
+            <section className="cz-evolve__main" aria-live="polite">
+              {tab === 'open' && selTarget && (
+                <div className="cz-evolve-target">
+                  <div className="cz-evolve-target__line">
+                    <strong>{entry!.label}</strong>
+                    <code>{selTarget}</code>
+                  </div>
+                  {targetSummary?.chars && (
+                    <div className="cz-evolve-target__chars">
+                      <span>字数</span>
+                      <Bar
+                        p={targetSummary.chars.current / Math.max(1, targetSummary.chars.limit)}
+                        mark={targetSummary.chars.factory / Math.max(1, targetSummary.chars.limit)}
+                        tone={charsTone(targetSummary.chars)}
+                      />
+                      <span className="cz-evolve-dim">
+                        {targetSummary.chars.current} / 预算 {targetSummary.chars.limit}（出厂 {targetSummary.chars.factory}）
+                      </span>
+                    </div>
+                  )}
+                  {entry!.upstream.length > 0 && (
+                    <div className="cz-evolve-target__note">
+                      <Icon name="info" size={12} />
+                      出厂版本有更新：{entry!.upstream.join('、')}。合并交给 /evolve 流程处理。
+                    </div>
+                  )}
+                  {sourceMode && modifiedFiles.length > 0 && (
+                    <div className="cz-evolve-promote">
+                      {modifiedFiles.map((f) => (
+                        <div className="cz-evolve-promote__row" key={f}>
+                          <span className="cz-evolve-promote__file" title={f}>{f}</span>
+                          <ConfirmActionButton
+                            icon="undo"
+                            text="回写为出厂版本"
+                            className="cz-evolve-btn is-small"
+                            safe
+                            label={`把 ${f} 回写为出厂版本`}
+                            confirmText="把你本地的改动回写为出厂版本？"
+                            note="会改写仓库里的出厂文件。"
+                            confirmLabel="回写"
+                            requireConfirm
+                            disabled={busy.has(f)}
+                            onConfirm={() => void promote(f)}
+                          />
+                        </div>
+                      ))}
+                      <div className="cz-evolve-promote__hint">仓库 assets 的改动只对未本地修改的文件立即生效，已改过的需合并。</div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {error && noData && (
+                <div className="cz-evolve-state is-error" role="alert">
+                  <Icon name="alert" size={18} />
+                  <div className="cz-evolve-state__title">暂时读不到问题清单</div>
+                  <div className="cz-evolve-state__desc">{error}</div>
+                  <button type="button" className="cz-evolve-btn is-primary" onClick={refreshAll}>重试</button>
+                </div>
+              )}
+              {!error && noData && loading && (
+                <div className="cz-evolve-state" aria-busy="true"><div className="cz-evolve-state__desc">读取中…</div></div>
+              )}
+
+              {tab === 'resolved' && !noData && (
+                <div className="cz-evolve-changes">
+                  {visibleChanges.map((c) => <ChangeCard key={c.id} change={c} busy={busy.has(c.id)} onRevert={(id) => void revert(id)} />)}
+                  {visibleChanges.length === 0 && visibleRows.length === 0 && (
+                    <div className="cz-evolve-state"><div className="cz-evolve-state__title">还没有已解决的改动</div><div className="cz-evolve-state__desc">优化完成后，改动的内容和原因会记在这里，可以随时回退。</div></div>
+                  )}
+                </div>
+              )}
+
+              {!noData && (tab !== 'resolved' || visibleRows.length > 0) && (
+                <div className="cz-evolve__issues">
+                  {tab === 'resolved' && <h3 className="cz-evolve-sec__title">已解决的问题<em>{visibleRows.length}</em></h3>}
+                  {visibleRows.map(({ item, leaving, fresh }) => (
+                    <IssueRow
+                      key={item.id}
+                      issue={item}
+                      expanded={expanded.has(item.id) && !leaving}
+                      leaving={leaving}
+                      fresh={fresh}
+                      busy={busy.has(item.id)}
+                      onToggle={() => setExpanded((s) => { const n = new Set(s); if (n.has(item.id)) n.delete(item.id); else n.add(item.id); return n; })}
+                      onStatus={(s) => void setStatus(item, s)}
+                      onLayer={(l) => void setLayer(item, l)}
+                      onJump={jump}
+                      onCopyTask={() => void copyTask(item)}
+                    />
+                  ))}
+                  {visibleRows.length === 0 && tab !== 'resolved' && (
+                    <div className="cz-evolve-state">
+                      <div className="cz-evolve-state__title">{tab === 'open' ? '这个对象没有待处理的问题' : '没有已忽略的问题'}</div>
+                      <div className="cz-evolve-state__desc">
+                        {tab === 'open' ? '运行中发现的慢调用、卡住、重复重试等会汇总在这里。' : '被忽略的问题不再计入提醒，可以随时重新打开。'}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </section>
+          </div>
+        )}
+
+        {tab === 'open' && (
+          <footer className="cz-evolve__foot">
+            <span className="cz-evolve-dim">
+              {selTarget ? <>新建会话并预填 <code>{evolveCommand(selTarget)}</code>，按 Enter 才会发送</> : '选择左侧的对象后可以发起优化'}
+            </span>
+            <button type="button" className="cz-evolve-btn is-primary" disabled={!selTarget} onClick={() => selTarget && launch(selTarget)}>
+              <Icon name="wand" size={13} />
+              发起优化
+            </button>
+          </footer>
+        )}
+
+        {notice && <div className="cz-evolve__notice" role="status" key={notice}>{notice}</div>}
+      </div>
+    </div>,
+    document.body,
+  );
+}
