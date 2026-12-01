@@ -4,7 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { DelegateNotification } from '@cosyee/shared';
+import type { DelegateJobInfo, DelegateNotification } from '@cosyee/shared';
+import { pathKey } from '../paths.js';
 import { AcpBackend, AcpPool, type AcpFlavor } from './acpPool.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
 import { ClaudeBackend } from './claudeBackend.js';
@@ -777,5 +778,326 @@ describe('DelegateJobs.drain / cancelDrain', () => {
     expect(events).toEqual(['tool_result', 'kill:4400']);
     expect(report).toEqual({ paused: [cid], finished: [], forced: [] });
     expect(jobs.list().find((j) => j.conversationId === cid)?.state).toBe('paused');
+  });
+
+  it('D6: restore() 先置 resuming 并立即落盘推送，拉起后端（onSession）后转 running', async () => {
+    const dir = mkTmp();
+    const rec = new DelegateRecorder(dir);
+    const sid = 'sess-resume-1';
+    const cid = 'dlg_111111111111111111111111';
+    await rec.saveId(cid, { backend: 'fake', group: 'agy', sessionId: 'bk-s1', accountId: 'default', agent: 'general-purpose', cwd: '/work', createdAt: 100 });
+    await rec.saveJobs(sid, {
+      jobs: [
+        {
+          conversationId: cid,
+          toolUseId: 'tu-r1',
+          description: '重启任务',
+          agent: 'general-purpose',
+          background: true,
+          state: 'running',
+          startedAt: 100,
+          prompt: '原任务',
+          cwd: '/work',
+        },
+      ],
+      pendingNotifications: [],
+    });
+
+    const snapshots: DelegateJobInfo[][] = [];
+    let releaseCtx!: () => void;
+    const ctxGate = new Promise<void>((r) => (releaseCtx = r));
+    let runOpts: BackendRunOptions | null = null;
+    let finishRun!: (r: BackendResult) => void;
+
+    const jobs = new DelegateJobs({
+      git: noGit,
+      limiter: new WorkspaceLimiter(),
+      ids: rec,
+      persist: { save: (d) => rec.saveJobs(sid, d), load: () => rec.readJobs(sid) },
+      onChange: (list) => snapshots.push(list),
+      resolveResumeCtx: async () => {
+        await ctxGate;
+        return makeCtx();
+      },
+      run: (o) => {
+        runOpts = o;
+        return new Promise<BackendResult>((r) => (finishRun = r));
+      },
+    });
+
+    // restore() 同步完成后立刻处于 resuming，并已推送快照与落盘
+    expect(jobs.list().find((j) => j.conversationId === cid)?.state).toBe('resuming');
+    expect(snapshots[0]?.find((j) => j.conversationId === cid)?.state).toBe('resuming');
+    await jobs.flushPersist();
+    expect(rec.readJobs(sid)?.jobs.find((j) => j.conversationId === cid)?.state).toBe('resuming');
+
+    // 放行 resolveResumeCtx，进入 backend.run，但在收到会话/首个事件前仍保持 resuming
+    releaseCtx();
+    await waitUntil(() => runOpts !== null);
+    expect(jobs.list().find((j) => j.conversationId === cid)?.state).toBe('resuming');
+
+    // 后端真正拉起（触发 onSession）后转 running 并落盘推送
+    runOpts!.onSession?.('bk-s1', 'default');
+    expect(jobs.list().find((j) => j.conversationId === cid)?.state).toBe('running');
+    expect(snapshots[snapshots.length - 1]?.find((j) => j.conversationId === cid)?.state).toBe('running');
+    await jobs.flushPersist();
+    expect(rec.readJobs(sid)?.jobs.find((j) => j.conversationId === cid)?.state).toBe('running');
+
+    finishRun({ stopReason: 'end_turn', response: '完成', sessionId: 'bk-s1', toolCalls: 0 });
+    await waitUntil(() => jobs.list().find((j) => j.conversationId === cid)?.state === 'done');
+    await jobs.flushPersist();
+  });
+
+  it('D6: 续跑在工作区名额排队期间保持 resuming，拿到名额并收到事件后转 running', async () => {
+    const dir = mkTmp();
+    const rec = new DelegateRecorder(dir);
+    const sid = 'sess-resume-queue';
+    const cid = 'dlg_222222222222222222222222';
+    await rec.saveId(cid, { backend: 'fake', group: 'agy', sessionId: 'bk-q1', accountId: 'default', agent: 'general-purpose', cwd: '/work', createdAt: 100 });
+    await rec.saveJobs(sid, {
+      jobs: [
+        {
+          conversationId: cid,
+          toolUseId: 'tu-rq1',
+          description: '排队续跑',
+          agent: 'general-purpose',
+          background: true,
+          state: 'paused',
+          startedAt: 100,
+          prompt: '原任务',
+          cwd: '/work',
+        },
+      ],
+      pendingNotifications: [],
+    });
+
+    // 先占满唯一的工作区名额
+    const limiter = new WorkspaceLimiter(1);
+    const holder = limiter.tryAcquire(pathKey('/work'));
+    expect(holder).not.toBeNull();
+
+    let runOpts: BackendRunOptions | null = null;
+    let finishRun!: (r: BackendResult) => void;
+    const jobs = new DelegateJobs({
+      git: noGit,
+      limiter,
+      ids: rec,
+      persist: { save: (d) => rec.saveJobs(sid, d), load: () => rec.readJobs(sid) },
+      resolveResumeCtx: () => makeCtx(),
+      run: (o) => {
+        runOpts = o;
+        return new Promise<BackendResult>((r) => (finishRun = r));
+      },
+    });
+
+    // 排队等待名额期间一直保持 resuming，且未拉起后端
+    await tick(30);
+    expect(runOpts).toBeNull();
+    const queued = jobs.list().find((j) => j.conversationId === cid);
+    expect(queued?.state).toBe('resuming');
+    expect(queued?.tail).toContain('排队中');
+    await jobs.flushPersist();
+    expect(rec.readJobs(sid)?.jobs.find((j) => j.conversationId === cid)?.state).toBe('resuming');
+
+    // 释放名额后进入后端，收到首个事件（onUpdate）转 running
+    holder!();
+    await waitUntil(() => runOpts !== null);
+    expect(jobs.list().find((j) => j.conversationId === cid)?.state).toBe('resuming');
+    runOpts!.onUpdate?.({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '继续执行' } });
+    expect(jobs.list().find((j) => j.conversationId === cid)?.state).toBe('running');
+
+    finishRun({ stopReason: 'end_turn', response: '继续执行完毕', sessionId: 'bk-q1', toolCalls: 0 });
+    await waitUntil(() => jobs.list().find((j) => j.conversationId === cid)?.state === 'done');
+    await jobs.flushPersist();
+  });
+
+  it('D6: resuming 状态落盘后，服务再次重启与 running/paused 一样自动续跑', async () => {
+    const dir = mkTmp();
+    const rec = new DelegateRecorder(dir);
+    const sid = 'sess-resume-restart';
+    const cid = 'dlg_333333333333333333333333';
+    await rec.saveId(cid, { backend: 'fake', group: 'agy', sessionId: 'bk-r2', accountId: 'default', agent: 'general-purpose', cwd: '/work', createdAt: 100 });
+    await rec.saveJobs(sid, {
+      jobs: [
+        {
+          conversationId: cid,
+          toolUseId: 'tu-rr1',
+          description: '二次重启续跑',
+          agent: 'general-purpose',
+          background: true,
+          state: 'resuming',
+          startedAt: 100,
+          prompt: '原任务',
+          cwd: '/work',
+        },
+      ],
+      pendingNotifications: [],
+    });
+
+    // readJobs 正确读取 resuming
+    expect(rec.readJobs(sid)?.jobs[0]?.state).toBe('resuming');
+
+    // 第一次恢复时服务又关闭（abortAll 保留磁盘上的 resuming 状态）
+    const limiter1 = new WorkspaceLimiter(1);
+    const holder = limiter1.tryAcquire(pathKey('/work'));
+    const jobs1 = new DelegateJobs({
+      git: noGit,
+      limiter: limiter1,
+      ids: rec,
+      persist: { save: (d) => rec.saveJobs(sid, d), load: () => rec.readJobs(sid) },
+      resolveResumeCtx: () => makeCtx(),
+      run: () => new Promise<BackendResult>(() => {}),
+    });
+    await tick(20);
+    await jobs1.flushPersist();
+    jobs1.abortAll();
+    holder!();
+    expect(rec.readJobs(sid)?.jobs.find((j) => j.conversationId === cid)?.state).toBe('resuming');
+
+    // 第二次重启：从 resuming 自动续跑并完成
+    const notifications: DelegateNotification[] = [];
+    const jobs2 = new DelegateJobs({
+      git: noGit,
+      limiter: new WorkspaceLimiter(),
+      ids: rec,
+      persist: { save: (d) => rec.saveJobs(sid, d), load: () => rec.readJobs(sid) },
+      resolveResumeCtx: () => makeCtx(),
+      onFinish: (n) => notifications.push(n),
+      run: async (o) => {
+        o.onPid?.(12345);
+        return { stopReason: 'end_turn', response: '二次重启后完成', sessionId: o.sessionId ?? 'bk-r2', toolCalls: 0 };
+      },
+    });
+    await waitUntil(() => notifications.length === 1);
+    expect(jobs2.list().find((j) => j.conversationId === cid)?.state).toBe('done');
+    expect(notifications[0]?.status).toBe('done');
+    await jobs2.flushPersist();
+  });
+
+  it('D6: cancelDrain() 续跑先置 resuming 并落盘推送，拿到会话后转 running', async () => {
+    const dir = mkTmp();
+    const rec = new DelegateRecorder(dir);
+    const sid = 'sess-cancel-resuming';
+    const snapshots: DelegateJobInfo[][] = [];
+    let runCount = 0;
+    let firstOpts: BackendRunOptions | null = null;
+    let secondOpts: BackendRunOptions | null = null;
+    let finishSecond!: (r: BackendResult) => void;
+
+    const jobs = new DelegateJobs({
+      git: noGit,
+      limiter: new WorkspaceLimiter(),
+      ids: rec,
+      persist: { save: (d) => rec.saveJobs(sid, d), load: () => rec.readJobs(sid) },
+      onChange: (list) => snapshots.push(list),
+      run: (o) => {
+        runCount++;
+        if (runCount === 1) {
+          firstOpts = o;
+          o.onSession?.('bk-cd-1', 'default');
+          o.onUpdate?.({ sessionUpdate: 'tool_call', toolCallId: 'c1', name: 'Bash', status: 'in_progress' });
+          return new Promise<BackendResult>((_res, rej) => {
+            o.signal.addEventListener('abort', () => rej(new BackendError('已取消', 'bk-cd-1', 'default')), { once: true });
+          });
+        }
+        secondOpts = o;
+        return new Promise<BackendResult>((r) => (finishSecond = r));
+      },
+    });
+
+    const res = await jobs.callTool('delegate', { agent: 'general-purpose', prompt: '原任务', run_in_background: true }, makeCtx(), 'tu-cd1', new AbortController().signal);
+    const cid = extractConvId(res);
+    await waitUntil(() => firstOpts !== null);
+
+    const drainP = jobs.drain({ timeoutMs: 5000 });
+    firstOpts!.onUpdate?.({ sessionUpdate: 'tool_call_update', toolCallId: 'c1', status: 'completed' });
+    await drainP;
+    expect(jobs.list().find((j) => j.conversationId === cid)?.state).toBe('paused');
+
+    // cancelDrain 立即置 resuming 并落盘推送
+    jobs.cancelDrain();
+    expect(jobs.list().find((j) => j.conversationId === cid)?.state).toBe('resuming');
+    expect(snapshots[snapshots.length - 1]?.find((j) => j.conversationId === cid)?.state).toBe('resuming');
+    await jobs.flushPersist();
+    expect(rec.readJobs(sid)?.jobs.find((j) => j.conversationId === cid)?.state).toBe('resuming');
+
+    await waitUntil(() => secondOpts !== null);
+    secondOpts!.onSession?.('bk-cd-1', 'default');
+    expect(jobs.list().find((j) => j.conversationId === cid)?.state).toBe('running');
+
+    finishSecond({ stopReason: 'end_turn', response: '已恢复完成', sessionId: 'bk-cd-1', toolCalls: 0 });
+    await waitUntil(() => jobs.list().find((j) => j.conversationId === cid)?.state === 'done');
+    await jobs.flushPersist();
+  });
+
+  it('D7: unread 随 jobs.json 落盘往返、重启恢复，delegate_result 读完后标已读并落盘', async () => {
+    const dir = mkTmp();
+    const rec = new DelegateRecorder(dir);
+    const sid = 'sess-unread-1';
+    const finished: DelegateNotification[] = [];
+    // 超过 RESULT_CHUNK（20_000）的结果，便于验证分段读取未读完时不标已读
+    const longOutput = 'A'.repeat(25_000);
+
+    const jobs1 = new DelegateJobs({
+      git: noGit,
+      limiter: new WorkspaceLimiter(),
+      ids: rec,
+      results: rec,
+      persist: { save: (d) => rec.saveJobs(sid, d), load: () => rec.readJobs(sid) },
+      onFinish: (n) => finished.push(n),
+      run: async () => ({ stopReason: 'end_turn', response: longOutput, sessionId: 'bk-u1', toolCalls: 0 }),
+    });
+
+    await jobs1.callTool('delegate', { agent: 'general-purpose', prompt: '生成长输出', description: '长输出任务', run_in_background: true }, makeCtx(), 'tu-u1', new AbortController().signal);
+    await waitUntil(() => finished.length === 1);
+    const notif = finished[0]!;
+    expect(notif.resultId).toBeTruthy();
+
+    // ackNotification 将通知移入 unread 并落盘
+    jobs1.ackNotification(notif);
+    await jobs1.flushPersist();
+
+    const disk1 = rec.readJobs(sid);
+    expect(disk1?.pendingNotifications).toHaveLength(0);
+    expect(disk1?.unreadNotifications).toHaveLength(1);
+    expect(disk1?.unreadNotifications?.[0]?.resultId).toBe(notif.resultId);
+    expect(disk1?.unreadNotifications?.[0]?.description).toBe('长输出任务');
+    expect(disk1?.unreadNotifications?.[0]?.result).toBe('');
+
+    // 模拟重启：restore() 恢复 unread，compactNote() 仍列出该未读结果
+    const jobs2 = new DelegateJobs({
+      git: noGit,
+      limiter: new WorkspaceLimiter(),
+      ids: rec,
+      results: rec,
+      persist: { save: (d) => rec.saveJobs(sid, d), load: () => rec.readJobs(sid) },
+    });
+    const noteBefore = jobs2.compactNote();
+    expect(noteBefore).toContain(notif.resultId!);
+    expect(noteBefore).toContain('长输出任务');
+
+    // 只读第一段（offset 0，未到结尾）：仍保留在 unread 与磁盘上
+    const rPart1 = await jobs2.callTool('delegate_result', { result_id: notif.resultId, offset: 0 }, makeCtx(), 'tu-res1', new AbortController().signal);
+    expect(rPart1.content[0].text).toContain('continue with offset: 20000');
+    await jobs2.flushPersist();
+    expect(jobs2.compactNote()).toContain(notif.resultId!);
+    expect(rec.readJobs(sid)?.unreadNotifications).toHaveLength(1);
+
+    // 读完剩余段（offset 20000）：标已读并立即落盘
+    const rPart2 = await jobs2.callTool('delegate_result', { result_id: notif.resultId, offset: 20000 }, makeCtx(), 'tu-res2', new AbortController().signal);
+    expect(rPart2.isError).toBeUndefined();
+    await jobs2.flushPersist();
+    expect(jobs2.compactNote()).toBeNull();
+    expect(rec.readJobs(sid)?.unreadNotifications).toBeUndefined();
+
+    // 再次重启后不再出现已读结果
+    const jobs3 = new DelegateJobs({
+      git: noGit,
+      limiter: new WorkspaceLimiter(),
+      ids: rec,
+      results: rec,
+      persist: { save: (d) => rec.saveJobs(sid, d), load: () => rec.readJobs(sid) },
+    });
+    expect(jobs3.compactNote()).toBeNull();
   });
 });

@@ -56,6 +56,8 @@ export interface PersistedJob {
 export interface PersistedJobs {
   jobs: PersistedJob[];
   pendingNotifications: DelegateNotification[];
+  /** 已送达主会话但尚未用 delegate_result 读完的通知（重启保留，供压缩后提醒） */
+  unreadNotifications?: DelegateNotification[];
 }
 
 export type DelegateUsageSource = 'claude' | 'codex' | 'agy' | 'codebuddy' | 'dsh' | 'pi' | 'kirocli';
@@ -101,7 +103,7 @@ export interface DelegateRecorderOptions {
 const FILE_MAX = 8 * 1024 * 1024;
 /** 全局结果与 id 映射保留 30 天 */
 const RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
-const JOB_STATES = new Set<DelegateJobState>(['running', 'paused', 'done', 'error', 'stopped']);
+const JOB_STATES = new Set<DelegateJobState>(['running', 'resuming', 'paused', 'done', 'error', 'stopped']);
 
 interface Rec {
   file: string;
@@ -442,20 +444,22 @@ export class DelegateRecorder {
           ...(wasForeground ? { wasForeground } : {}),
         });
       }
-      const pendingNotifications: DelegateNotification[] = [];
-      if (Array.isArray(raw.pendingNotifications)) {
-        for (const n of raw.pendingNotifications) {
+      const parseNotifications = (list: unknown, requireResultId = false): DelegateNotification[] => {
+        const out: DelegateNotification[] = [];
+        if (!Array.isArray(list)) return out;
+        for (const n of list) {
           if (
             !n ||
             typeof n.conversationId !== 'string' ||
             typeof n.toolUseId !== 'string' ||
             (n.status !== 'done' && n.status !== 'error' && n.status !== 'stopped') ||
             typeof n.description !== 'string' ||
-            typeof n.result !== 'string'
+            typeof n.result !== 'string' ||
+            (requireResultId && (typeof n.resultId !== 'string' || !n.resultId))
           ) {
             continue;
           }
-          pendingNotifications.push({
+          out.push({
             conversationId: n.conversationId,
             toolUseId: n.toolUseId,
             status: n.status,
@@ -465,8 +469,15 @@ export class DelegateRecorder {
             ...(typeof n.error === 'string' ? { error: n.error } : {}),
           });
         }
-      }
-      return { jobs, pendingNotifications };
+        return out;
+      };
+      const pendingNotifications = parseNotifications(raw.pendingNotifications);
+      const unreadNotifications = parseNotifications(raw.unreadNotifications, true);
+      return {
+        jobs,
+        pendingNotifications,
+        ...(unreadNotifications.length ? { unreadNotifications } : {}),
+      };
     } catch {
       return null;
     }

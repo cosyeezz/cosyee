@@ -1967,7 +1967,7 @@ export interface QueueItem {
 
 // ───────────── 委派任务（cosyee MCP 的 delegate 系列工具） ─────────────
 
-export type DelegateJobState = 'running' | 'paused' | 'done' | 'error' | 'stopped';
+export type DelegateJobState = 'running' | 'resuming' | 'paused' | 'done' | 'error' | 'stopped';
 export type DelegateSendMode = 'steer' | 'queue';
 
 /** 一个委派任务（按委派 conversation_id 计；toolUseId 是界面上对应的那次 delegate 调用） */
@@ -1993,7 +1993,7 @@ export interface DelegateJobInfo {
 export interface DelegateNotification {
   conversationId: string;
   toolUseId: string;
-  status: Exclude<DelegateJobState, 'running' | 'paused'>;
+  status: Exclude<DelegateJobState, 'running' | 'resuming' | 'paused'>;
   description: string;
   /** 完整结果的 id，任务结束时才生成；模型凭它用 delegate_result 取全文。旧通知没有 */
   resultId?: string;

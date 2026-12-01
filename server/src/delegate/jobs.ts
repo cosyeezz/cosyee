@@ -550,7 +550,7 @@ type StopBy = 'user' | 'model' | 'signal' | 'timeout' | 'abort';
 
 /** 一次运行（从启动到结束 / 被停止）的结果 */
 interface Outcome {
-  state: Exclude<DelegateJobState, 'running'>;
+  state: Exclude<DelegateJobState, 'running' | 'resuming'>;
   by?: StopBy;
   response: string;
   stopReason?: string;
@@ -701,6 +701,8 @@ interface Job {
 
 type WaitResult = Outcome | 'abort';
 
+const isActiveState = (s: DelegateJobState): boolean => s === 'running' || s === 'resuming';
+
 /** 内置的只读智能体（Explore / Plan）；同名磁盘定义视为可写 */
 const isReadOnly = isReadOnlyAgent;
 
@@ -720,7 +722,7 @@ export class DelegateJobs {
   private readonly idMap = new Map<string, DelegateIdRecord>();
   /** 尚未成功注入主会话的完成通知（随 jobs.json 持久化） */
   private pending: PendingNotification[] = [];
-  /** 已送达但模型还没用 delegate_result 读过的通知（只在内存里，供压缩后提醒） */
+  /** 已送达但模型还没用 delegate_result 读过的通知（随 jobs.json 持久化，供压缩后提醒） */
   private readonly unread = new Map<string, DelegateNotification>();
   /** 已确认写进 o.results 的结果：jobs.json 里对应的通知正文只存开头 */
   private readonly savedResults = new Set<string>();
@@ -823,8 +825,8 @@ export class DelegateJobs {
 
   private runningByToolUse(toolUseId: string): Job | undefined {
     return (
-      this.jobs.find((j) => j.state === 'running' && j.toolUseId === toolUseId) ??
-      this.jobs.find((j) => j.state === 'running' && j.aliasToolUseIds.includes(toolUseId))
+      this.jobs.find((j) => isActiveState(j.state) && j.toolUseId === toolUseId) ??
+      this.jobs.find((j) => isActiveState(j.state) && j.aliasToolUseIds.includes(toolUseId))
     );
   }
 
@@ -850,7 +852,7 @@ export class DelegateJobs {
   }
 
   hasBackground(): boolean {
-    return this.jobs.some((j) => j.state === 'running' && j.background);
+    return this.jobs.some((j) => isActiveState(j.state) && j.background);
   }
 
   /** 尚未成功送达主会话的通知列表快照 */
@@ -875,11 +877,11 @@ export class DelegateJobs {
    * 压缩摘要可能丢掉这些 id，没有它们模型就没法续接或取结果。都没有时返回 null
    */
   compactNote(): string | null {
-    const running = this.jobs.filter((j) => j.state === 'running');
+    const running = this.jobs.filter((j) => isActiveState(j.state));
     if (running.length === 0 && this.unread.size === 0) return null;
     const lines = ['Delegate status after context compaction (host state, not a user message):'];
     for (const j of running) {
-      lines.push(`- running: conversation_id ${j.conversationId}, agent ${j.agent.name}${j.description ? `, "${j.description}"` : ''}`);
+      lines.push(`- ${j.state}: conversation_id ${j.conversationId}, agent ${j.agent.name}${j.description ? `, "${j.description}"` : ''}`);
     }
     for (const n of this.unread.values()) {
       lines.push(`- finished, result not read yet: result_id ${n.resultId}, status ${n.status}${n.description ? `, "${n.description}"` : ''}, conversation_id ${n.conversationId}`);
@@ -942,7 +944,7 @@ export class DelegateJobs {
 
     const toPauseImmediately: Job[] = [];
     for (const job of this.jobs) {
-      if (job.state !== 'running') continue;
+      if (!isActiveState(job.state)) continue;
       if (job.queuedForSlot) continue;
       watched.add(job);
       if (job.retryAbort) {
@@ -996,7 +998,7 @@ export class DelegateJobs {
     for (const job of this.jobs) {
       if (job.state !== 'paused') continue;
       const pj = this.toPersistedJob(job);
-      job.state = 'running';
+      job.state = 'resuming';
       toResume.push({ job, pj });
     }
     if (toResume.length > 0) {
@@ -1040,7 +1042,7 @@ export class DelegateJobs {
     if (!st || st.settled) return;
     st.timer = null;
     for (const job of [...st.watched]) {
-      if (job.state === 'running') {
+      if (isActiveState(job.state)) {
         this.pauseJob(job, job.gen, 'forced');
       } else {
         st.watched.delete(job);
@@ -1087,7 +1089,7 @@ export class DelegateJobs {
 
   /** 将排空停下的任务置为 paused：立即落盘，不发错误/完成通知，不进失败分类与换号逻辑 */
   private pauseJob(job: Job, gen: Gen, bucket: 'paused' | 'forced'): void {
-    if (job.gen !== gen || job.state !== 'running') return;
+    if (job.gen !== gen || !isActiveState(job.state)) return;
     const forced = bucket === 'forced';
     job.state = 'paused';
     if (!job.background) job.wasForeground = true;
@@ -1150,6 +1152,7 @@ export class DelegateJobs {
   /** 会话永久删除：静默停掉任务、清空待送达通知并取消落盘定时器 */
   forget(): void {
     this.pending = [];
+    this.unread.clear();
     this.abortAll();
     this.disposed = true;
   }
@@ -1185,13 +1188,14 @@ export class DelegateJobs {
   }
 
   private async resumeInterruptedJob(job: Job, pj: PersistedJob): Promise<void> {
-    if (this.disposed || this.closing || job.state !== 'running') return;
+    if (this.disposed || this.closing || job.state !== 'resuming') return;
     const rec = await this.resolveIdRecord(pj.conversationId);
-    if (this.disposed || this.closing || job.state !== 'running') return;
+    if (this.disposed || this.closing || job.state !== 'resuming') return;
     if (this.draining) {
       job.state = 'paused';
       this.schedulePersist(true);
       this.changed();
+      this.onDrainJobSettled(job, 'paused');
       return;
     }
     let ctx: DelegateCtx | null = null;
@@ -1200,11 +1204,12 @@ export class DelegateJobs {
     } catch {
       ctx = job.ctx;
     }
-    if (this.disposed || this.closing || job.state !== 'running') return;
+    if (this.disposed || this.closing || job.state !== 'resuming') return;
     if (this.draining) {
       job.state = 'paused';
       this.schedulePersist(true);
       this.changed();
+      this.onDrainJobSettled(job, 'paused');
       return;
     }
     const hasSession = !!rec?.sessionId;
@@ -1228,7 +1233,13 @@ export class DelegateJobs {
     job.progress = this.mkProgress(job.toolUseId, '');
     const promptToSend = hasSession ? RESTART_RESUME_PROMPT : pj.prompt!;
     const wasForeground = !pj.background || pj.wasForeground === true;
-    this.start(job, promptToSend, ctx, { background: true, fromRestart: true, wasForeground, originalPrompt: pj.prompt ?? '' });
+    this.start(job, promptToSend, ctx, {
+      background: true,
+      fromRestart: true,
+      wasForeground,
+      originalPrompt: pj.prompt ?? '',
+      initialState: 'resuming',
+    });
   }
 
   private restore(): void {
@@ -1237,10 +1248,17 @@ export class DelegateJobs {
     for (const n of saved.pendingNotifications) {
       this.pending.push({ n, fromRestart: true });
     }
+    if (saved.unreadNotifications) {
+      for (const n of saved.unreadNotifications) {
+        if (!n.resultId) continue;
+        this.unread.set(n.resultId, n);
+        while (this.unread.size > MAX_JOBS) this.unread.delete(this.unread.keys().next().value!);
+      }
+    }
     let dirty = false;
     const toResume: Array<{ job: Job; pj: PersistedJob }> = [];
     for (const pj of saved.jobs) {
-      const wasActive = pj.state === 'running' || pj.state === 'paused';
+      const wasActive = pj.state === 'running' || pj.state === 'resuming' || pj.state === 'paused';
       const canTryResume = wasActive && !!this.o.resolveResumeCtx;
       const endedAt = wasActive && !canTryResume ? this.now() : pj.endedAt;
       const wasForeground = (wasActive && !pj.background) || pj.wasForeground === true;
@@ -1252,7 +1270,7 @@ export class DelegateJobs {
         skills: [],
         restored: true,
         background: pj.background,
-        state: canTryResume ? 'running' : wasActive ? 'error' : pj.state,
+        state: canTryResume ? 'resuming' : wasActive ? 'error' : pj.state,
         startedAt: pj.startedAt,
         ...(endedAt !== undefined ? { endedAt } : {}),
         ...(wasActive && !canTryResume ? { error: RESTART_ERROR } : pj.error ? { error: pj.error } : {}),
@@ -1301,12 +1319,14 @@ export class DelegateJobs {
       this.jobs.push(job);
       if (canTryResume) {
         toResume.push({ job, pj });
+        dirty = true;
       } else if (wasActive) {
         dirty = true;
         this.markRestartInterrupted(job, pj);
       }
     }
     if (dirty) this.schedulePersist(true);
+    if (toResume.length > 0) this.changed();
     for (const item of toResume) {
       void this.resumeInterruptedJob(item.job, item.pj);
     }
@@ -1334,6 +1354,20 @@ export class DelegateJobs {
 
   private snapshotPersisted(): PersistedJobs {
     const jobs: PersistedJob[] = this.jobs.map((j) => this.toPersistedJob(j));
+    const unreadNotifications: DelegateNotification[] = [];
+    for (const n of this.unread.values()) {
+      if (!n.resultId) continue;
+      // unread 仅用于压缩后提醒，全文已单独落盘，快照里不重复存正文
+      unreadNotifications.push({
+        conversationId: n.conversationId,
+        toolUseId: n.toolUseId,
+        status: n.status,
+        description: n.description,
+        resultId: n.resultId,
+        result: '',
+        ...(n.error ? { error: n.error } : {}),
+      });
+    }
     return {
       jobs,
       pendingNotifications: this.pending.map((p) => {
@@ -1342,6 +1376,7 @@ export class DelegateJobs {
         if (n.result.length <= PERSIST_RESULT_MAX || !n.resultId || !this.savedResults.has(n.resultId)) return n;
         return { ...n, result: n.result.slice(0, PERSIST_RESULT_MAX) + PERSIST_TRUNC_MARK };
       }),
+      ...(unreadNotifications.length ? { unreadNotifications } : {}),
     };
   }
 
@@ -1452,7 +1487,7 @@ export class DelegateJobs {
     }
 
     let job = cid ? this.find(cid) : undefined;
-    if (job?.state === 'running') {
+    if (job && isActiveState(job.state)) {
       const foot = handbackFooter(cid!);
       return toolError(
         `Conversation ${cid} is still running (${job.background ? 'in the background' : 'in the foreground'}). ` +
@@ -1465,7 +1500,7 @@ export class DelegateJobs {
       if (!rec) return toolError(`Unknown conversation_id ${cid}`);
       // 等磁盘的这段时间里可能已被另一个调用续跑
       job = this.find(cid);
-      if (job?.state === 'running') {
+      if (job && isActiveState(job.state)) {
         return toolError(`Conversation ${cid} is still running. Use delegate_send to add instructions or delegate_stop to stop it.\n${handbackFooter(cid)}`);
       }
       if (signal.aborted) return toolError('已取消');
@@ -1538,7 +1573,7 @@ export class DelegateJobs {
     const sameCwdOther =
       bg &&
       !allowedInPlanMode(job.agent) &&
-      this.jobs.some((j) => j !== job && j.state === 'running' && !allowedInPlanMode(j.agent) && !!j.ctx && pathKey(j.ctx.cwd) === pathKey(ctx.cwd));
+      this.jobs.some((j) => j !== job && isActiveState(j.state) && !allowedInPlanMode(j.agent) && !!j.ctx && pathKey(j.ctx.cwd) === pathKey(ctx.cwd));
     const gen = this.start(job, a.prompt, ctx, { background: bg });
     if (!cid) {
       this.o.monitor?.noteDelegateStart(this.o.sessionId ?? '', gen.jobId, a.prompt);
@@ -1590,11 +1625,11 @@ export class DelegateJobs {
       );
     };
     let job = this.find(cid);
-    if (job?.state === 'running') return toRunning(job);
+    if (job && isActiveState(job.state)) return toRunning(job);
     const rec = await this.resolveIdRecord(cid);
     // 等磁盘的这段时间里可能已被另一个调用续跑：改成追加
     job = this.find(cid);
-    if (job?.state === 'running') return toRunning(job);
+    if (job && isActiveState(job.state)) return toRunning(job);
     if (!job && !rec) return toolError(`Unknown conversation_id ${cid}`);
     if (this.draining) return toolText(DRAINING_REJECT_TEXT);
     if (ctx.readOnly && !this.isConversationAllowedInPlanMode(ctx, job, rec)) return toolError(planModeErr(ctx));
@@ -1619,7 +1654,7 @@ export class DelegateJobs {
     const job = this.find(a.conversation_id);
     if (!job) return toolError(`Unknown conversation_id ${a.conversation_id}`);
     const simpleFoot = handbackFooter(job.conversationId);
-    if (job.state !== 'running') return toolText(`Delegate already ${job.state}; nothing to stop.\n${simpleFoot}`);
+    if (!isActiveState(job.state)) return toolText(`Delegate already ${job.state}; nothing to stop.\n${simpleFoot}`);
     const tail = job.tail;
     const full = this.fullPartial(job);
     const files = [...job.filesChanged];
@@ -1659,7 +1694,7 @@ export class DelegateJobs {
       return toolText(`offset ${from} is past the end of this result (${full.length} characters); read it with offset 0`);
     }
     // 读到结尾才算读过（压缩后的提醒里还要列出没读完的）
-    if (end >= full.length) this.unread.delete(a.result_id);
+    if (end >= full.length && this.unread.delete(a.result_id)) this.schedulePersist(true);
     const more = end < full.length ? `\n\n[characters ${from}-${end} of ${full.length}; continue with offset: ${end}]` : '';
     return toolText(full.slice(from, end) + more || '(empty)');
   }
@@ -1677,7 +1712,7 @@ export class DelegateJobs {
     this.idMap.delete(id);
     this.idMap.set(id, rec);
     if (this.idMap.size <= MAX_ID_CACHE) return;
-    const running = new Set(this.jobs.filter((j) => j.state === 'running' || j.state === 'paused').map((j) => j.conversationId));
+    const running = new Set(this.jobs.filter((j) => isActiveState(j.state) || j.state === 'paused').map((j) => j.conversationId));
     for (const k of this.idMap.keys()) {
       if (this.idMap.size <= MAX_ID_CACHE) break;
       if (!running.has(k) && k !== id) this.idMap.delete(k);
@@ -1824,7 +1859,7 @@ export class DelegateJobs {
       let idx = -1;
       for (let i = 0; i < this.jobs.length; i++) {
         const j = this.jobs[i]!;
-        if (j !== job && j.state !== 'running' && j.state !== 'paused' && (idx < 0 || (j.endedAt ?? 0) < (this.jobs[idx]!.endedAt ?? 0))) idx = i;
+        if (j !== job && !isActiveState(j.state) && j.state !== 'paused' && (idx < 0 || (j.endedAt ?? 0) < (this.jobs[idx]!.endedAt ?? 0))) idx = i;
       }
       if (idx < 0) break;
       this.jobs.splice(idx, 1);
@@ -1837,13 +1872,13 @@ export class DelegateJobs {
     job: Job,
     prompt: string,
     ctx: DelegateCtx,
-    o: { background: boolean; fromRestart?: boolean; wasForeground?: boolean; originalPrompt?: string },
+    o: { background: boolean; fromRestart?: boolean; wasForeground?: boolean; originalPrompt?: string; initialState?: 'running' | 'resuming' },
   ): Gen {
     const jobId = job.toolUseId || job.conversationId;
     const initialBackend = this.idMap.get(job.conversationId)?.backend ?? ctx.route?.(job.agent.name)?.backend.id ?? ctx.backend.id;
     const gen = newGen(jobId, initialBackend, prompt);
     job.gen = gen;
-    job.state = 'running';
+    job.state = o.initialState ?? 'running';
     job.background = o.background;
     job.fromRestart = o.fromRestart === true;
     job.wasForeground = o.fromRestart === true ? o.wasForeground === true : false;
@@ -1988,7 +2023,15 @@ export class DelegateJobs {
   }
 
   private live(job: Job, gen: Gen): boolean {
-    return !this.closing && job.gen === gen && job.state === 'running';
+    return !this.closing && job.gen === gen && isActiveState(job.state);
+  }
+
+  /** resuming 任务真正拉起后端进程（拿到 pid / 会话 / 首个事件）后转为 running，立即落盘并推送 */
+  private markRunning(job: Job, gen: Gen): void {
+    if (job.state !== 'resuming' || !this.live(job, gen)) return;
+    job.state = 'running';
+    this.schedulePersist(true);
+    this.changed();
   }
 
   private statsOf(job: Job, endedAt: number): RunStats {
@@ -2109,7 +2152,7 @@ export class DelegateJobs {
       job.steerTimer = null;
     }
     job.pendingSteer = false;
-    if (job.state === 'running' && job.cur && !job.cur.signal.aborted) {
+    if (isActiveState(job.state) && job.cur && !job.cur.signal.aborted) {
       job.steered.add(job.cur);
       job.cur.abort();
     }
@@ -2508,7 +2551,10 @@ export class DelegateJobs {
             ...(syncedMcp.length ? { mcpServers: syncedMcp } : {}),
             signal: ctl.signal,
             onPid: (pid) => {
-              if (job.gen === gen && Number.isInteger(pid) && pid > 0) gen.activePid = pid;
+              if (job.gen === gen && Number.isInteger(pid) && pid > 0) {
+                gen.activePid = pid;
+                this.markRunning(job, gen);
+              }
             },
             onSession: (backendSessionId, accountId) => {
               currentBackendSessionId = backendSessionId;
@@ -2516,11 +2562,13 @@ export class DelegateJobs {
               if (job.gen !== gen) return;
               gen.activeBackendSessionId = backendSessionId;
               if (accountId) gen.activeAccountId = accountId;
+              this.markRunning(job, gen);
               emitRoute();
               this.recordBackendSession(job, backendSessionId, accountId, activeBackendId, activeGroup);
             },
             onUpdate: (u: Json) => {
               if (!this.live(job, gen)) return;
+              this.markRunning(job, gen);
               if (progress) emit(progress.push(u));
               const su = u?.sessionUpdate;
               // 有思考 / 工具调用 / 回答文字就算已经开始（只有用量事件不算）；回答文字是不是其实就是报错，出错时再看 replyIsError
@@ -2609,6 +2657,7 @@ export class DelegateJobs {
             onModel: (m: { model: string; effort?: string | null }) => {
               if (m.effort !== undefined) currentEffort = m.effort ?? null;
               if (m.model) routeModel = tried.actualModel = m.model;
+              this.markRunning(job, gen);
               emitRoute();
               if (!progress || !this.live(job, gen)) return;
               progress.model = m.model;
@@ -2632,6 +2681,7 @@ export class DelegateJobs {
                 });
               }
               if (job.gen === gen) {
+                this.markRunning(job, gen);
                 this.addUsage(job, point);
                 const ctxTokens = contextTokensOf(point);
                 if (ctxTokens !== undefined) {
@@ -3064,9 +3114,9 @@ export class DelegateJobs {
     }
   }
 
-  /** 强制停止（用户 / 模型 / 调用被取消 / 超时 / 服务端关闭）。silent：不发 onChange / onFinish、不改内存与磁盘的 running 状态 */
+  /** 强制停止（用户 / 模型 / 调用被取消 / 超时 / 服务端关闭）。silent：不发 onChange / onFinish、不改内存与磁盘的 running/resuming 状态 */
   private stopJob(job: Job, by: StopBy, silent = false): boolean {
-    if (job.state !== 'running') return false;
+    if (!isActiveState(job.state)) return false;
     const gen = job.gen;
     const isSilent = silent || this.closing;
     if (isSilent && this.silentAborted.has(gen)) return false;
