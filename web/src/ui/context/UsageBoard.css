@@ -1,8 +1,8 @@
-/* 统一用量统计看板的底部网格布局（layout="dock"，用于子代理浮层底部统计区）。
- * 容器查询根据自身宽度自动在 2 列 / 1 列之间切换；配色变量沿用 ContextPanel.css。 */
+/* 统一用量统计看板的底部布局（layout="dock"，用于子代理浮层底部统计区）。
+ * 不分宽窄场景，卡片始终单列依次排列；配色变量沿用 ContextPanel.css。 */
 .cz-ub-dock {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  display: flex;
+  flex-direction: column;
   gap: var(--sp-2);
   color: var(--text);
   font-size: var(--fs-sm);
@@ -21,10 +21,3 @@
 }
 .cz-ub-dock__card:is(:hover, :focus-within) { z-index: 2; }
 .cz-ub-dock__card > .cz-ctx__sub { margin: 0; }
-
-/* 窄浮层与手机屏退化为单列 */
-@container cz-subdock (max-width: 479.9px) {
-  .cz-ub-dock {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}

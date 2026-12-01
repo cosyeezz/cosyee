@@ -58,12 +58,9 @@
   overflow: hidden;
 }
 
-/* 限高并内部滚动，确保不会把上方会话流挤没 */
+/* 不限高、不内部滚动，统计卡片全部展开显示 */
 .cz-subdock__body {
-  max-height: min(42vh, 320px);
-  overflow-y: auto;
   overflow-x: hidden;
-  overscroll-behavior: contain;
   padding: var(--sp-2) var(--sp-4) var(--sp-3);
 }
 
