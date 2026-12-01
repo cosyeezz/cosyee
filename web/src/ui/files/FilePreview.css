@@ -67,6 +67,15 @@ a.cz-fp__btn:hover,
 .cz-fp__entry:focus-visible,
 .cz-fp__more:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .cz-fp__btn.is-on { background: var(--bg-active); color: var(--text); }
+/* 图标悬停提示动作：最大化两支箭头外撑、还原内收，刷新顺时针转一下 */
+.cz-fp .icon-part-a,
+.cz-fp .icon-part-b,
+.cz-fp .icon-refresh { transition: transform var(--dur-fast) var(--ease); transform-origin: 50% 50%; }
+.cz-fp__icon-btn:hover .icon-maximize .icon-part-a { transform: translate(.8px, -.8px); }
+.cz-fp__icon-btn:hover .icon-maximize .icon-part-b { transform: translate(-.8px, .8px); }
+.cz-fp__icon-btn:hover .icon-window-restore .icon-part-a { transform: translate(-.8px, .8px); }
+.cz-fp__icon-btn:hover .icon-window-restore .icon-part-b { transform: translate(.8px, -.8px); }
+.cz-fp__icon-btn:hover .icon-refresh { transform: rotate(90deg); }
 @media (hover: none), (pointer: coarse) {
   .cz-fp__icon-btn { width: 44px; height: 44px; }
   .cz-fp__btn, .cz-fp__mode { min-height: 44px; padding: 0 var(--sp-3); }
