@@ -16,6 +16,8 @@ export interface UsageNode {
   label: string;
   /** 来源色（COST_SOURCES） */
   color?: string;
+  /** 子代理来源：来源 / 类型 / 调用节点有 */
+  source?: SubagentCostSource;
   tokens: TokenTotals;
   /** 美元 */
   cost: number;
@@ -32,8 +34,7 @@ export interface UsageNode {
     turnIdx?: number;
     title: string;
     model?: string;
-    /** 只在类型层被省掉（来源下只有一个类型）时带上 */
-    agentType?: string;
+    agentType: string;
   };
   children: UsageNode[];
 }
@@ -215,11 +216,12 @@ export function computeUsageTree(inp: TokenUsageInput & CostInput): UsageTree {
       key: isAnon(id) ? `run:#${id.slice(ANON.length)}` : `run:${id}`,
       label: title,
       color: SOURCE_META.get(source)?.color,
+      source,
       tokens: m.tokens,
       cost: m.cost,
       parts: m.parts,
       credits: round4(m.credits),
-      run: { toolUseId: realId(id), turnId, turnIdx, title, model: tokenRun?.model ?? loc?.run.model },
+      run: { toolUseId: realId(id), turnId, turnIdx, title, model: tokenRun?.model ?? loc?.run.model, agentType },
       children: [],
     };
     let types = tree.get(source);
@@ -238,6 +240,7 @@ export function computeUsageTree(inp: TokenUsageInput & CostInput): UsageTree {
       key: `type:${source}:${agentType}`,
       label: agentType,
       color: SOURCE_META.get(source)?.color,
+      source,
       ...sumNodes(runs),
       count: runs.length,
       children: runs.sort(byAmount),
@@ -248,10 +251,11 @@ export function computeUsageTree(inp: TokenUsageInput & CostInput): UsageTree {
       key: `src:${source}`,
       label: SOURCE_META.get(source)?.label ?? source,
       color: SOURCE_META.get(source)?.color,
+      source,
       ...sumNodes(typeNodes),
       count: typeNodes.reduce((n, t) => n + (t.count ?? 0), 0),
       equivalent: equivalent(source),
-      children: only ? only.children.map((r) => ({ ...r, run: { ...r.run!, agentType: only.label } })) : typeNodes,
+      children: only ? only.children : typeNodes,
     });
   }
   sources.sort(byAmount);

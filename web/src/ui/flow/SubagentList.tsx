@@ -2,8 +2,8 @@
 import { memo } from 'react';
 import type { DelegateJobState, SubagentConfig, SubagentRun } from '@cosyee/shared';
 import { DELEGATE_STATE_LABEL, isDelegateUnfinished, resolveDelegateState } from '../../core/delegateState';
-import { inferRunSource, type SubagentCostSource } from '../context/cost';
-import { BrandIcon, type BrandKind } from '../icons/BrandIcon';
+import { inferRunSource, sourceBrand } from '../context/cost';
+import { BrandIcon } from '../icons/BrandIcon';
 import { Icon, type IconName } from '../icons/Icon';
 import { useDelegateActions } from './delegateContext';
 import { useFlowMeta } from './flowContext';
@@ -47,12 +47,6 @@ export const DELEGATE_BADGE_STATE: Partial<Record<DelegateJobState, string>> = {
   paused: DELEGATE_STATE_LABEL.paused,
   stopped: DELEGATE_STATE_LABEL.stopped,
 };
-
-function sourceBrand(source: SubagentCostSource): BrandKind {
-  if (source === 'native' || source === 'claude') return 'claude';
-  if (source === 'kirocli') return 'kiro';
-  return source;
-}
 
 const SubagentRow = memo(function SubagentRow({
   turnId,

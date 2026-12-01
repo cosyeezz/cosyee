@@ -99,11 +99,11 @@ describe('computeUsageTree', () => {
     ]);
     const run = native.children[0]!.children[0]!;
     expect(run.key).toBe('run:tu-a2');
-    expect(run.run).toEqual({ toolUseId: 'tu-a2', turnId: 't0', turnIdx: 0, title: '规划', model: S45 });
-    expect(run.run).not.toHaveProperty('agentType');
+    expect(run.run).toEqual({ toolUseId: 'tu-a2', turnId: 't0', turnIdx: 0, title: '规划', model: S45, agentType: 'Plan' });
+    expect(run.source).toBe('native');
   });
 
-  it('来源下只有一个类型时扁平化，调用节点带上类型名', () => {
+  it('来源下只有一个类型时扁平化，调用节点带类型名与来源', () => {
     const codex = computeUsageTree(fixture()).subs.children[0]!;
     expect(codex.count).toBe(2);
     expect(codex.children.map((n) => n.key)).toEqual(['run:tu-c2', 'run:tu-c1']);

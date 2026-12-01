@@ -9,13 +9,15 @@ import {
   type AccountEntry, type CachePoint, type CliModelCost, type CompactMark, type PriceTable, type SessionUsage,
   type SubagentAccountOption, type SubagentConfig, type SubagentCost, type SubagentRun, type TokenTotals, type Turn, type UsageTrack,
 } from '@cosyee/shared';
+import { prettyModel, runParams } from '../flow/format';
+import { BrandIcon } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
 import { CountUp } from '../motion/CountUp';
 import { motionOK } from '../motion/reduced';
 import { UsageBar } from './ContextPanel';
 import { ContextTrend } from './ContextTrend';
 import { CostChart } from './CostChart';
-import { formatCredits, formatUsd } from './cost';
+import { formatCredits, formatUsd, sourceBrand } from './cost';
 import { Chevron, Reveal, revealInPanel } from './Fold';
 import { formatPercent, formatTokens } from './formatTokens';
 import { processedTokens } from './tokenUsage';
@@ -213,6 +215,8 @@ interface DrillRowProps {
   open: boolean;
   onToggleRun: (key: string) => void;
   trendData?: SubagentTrendData;
+  /** 调用节点自身没带模型时，按运行记录 / 子代理设置 / 服务端记录推断出的模型 */
+  runModel?: string;
   billing: Billing;
   table: PriceTable;
   turns?: Turn[];
@@ -246,6 +250,7 @@ function DrillRow({
   open,
   onToggleRun,
   trendData,
+  runModel,
   billing,
   table,
   turns,
@@ -266,9 +271,17 @@ function DrillRow({
   const kind = rowKindClass(node);
   const testId = rowTestId(node);
 
+  // 来源行在名称前带品牌图标；调用行的品牌图标放在下方信息行
+  const brand = kind === 'is-source' && node.source ? sourceBrand(node.source) : null;
+
   const topContent = (
     <span className="cz-ctx__usage-row-top">
       <span className="cz-ctx__usage-dot" style={{ background: color }} aria-hidden="true" />
+      {brand && (
+        <span className="cz-ctx__usage-brand">
+          <BrandIcon kind={brand} size={12} />
+        </span>
+      )}
       <span className="cz-ctx__usage-name">
         <span className="cz-ctx__usage-label">{node.run ? node.run.title : node.label}</span>
         {node.equivalent && <span className="cz-ctx__cost-eq">等价</span>}
@@ -289,10 +302,30 @@ function DrillRow({
   );
 
   if (isRun) {
-    const { turnId, toolUseId, turnIdx, title } = node.run!;
+    const { turnId, toolUseId, turnIdx, title, agentType } = node.run!;
     const jumps = turnIdx !== undefined && Boolean(onJumpTurn);
     const opens = Boolean(turnId && toolUseId && onOpenSubagent);
     const showMeta = Boolean(tok || jumps || opens);
+    const rawModel = node.run!.model ?? runModel;
+    const modelText = prettyModel(rawModel);
+    const runContent = (
+      <>
+        {topContent}
+        <span className="cz-ctx__usage-info">
+          {node.source && <BrandIcon kind={sourceBrand(node.source)} size={12} />}
+          {modelText && (
+            <span className="cz-ctx__usage-model" title={rawModel !== modelText ? rawModel : undefined}>
+              {modelText}
+            </span>
+          )}
+          {agentType && (
+            <span className="cz-ctx__usage-type" title={`子代理类型：${agentType}`}>
+              {agentType}
+            </span>
+          )}
+        </span>
+      </>
+    );
     return (
       <li
         ref={itemRef}
@@ -308,11 +341,11 @@ function DrillRow({
             aria-controls={isOpen ? trendId : undefined}
             onClick={() => onToggleRun(node.key)}
           >
-            {topContent}
+            {runContent}
           </button>
         ) : (
           <div className={`cz-ctx__usage-row ${kind} is-static`}>
-            {topContent}
+            {runContent}
           </div>
         )}
         {showMeta && (
@@ -483,6 +516,22 @@ export function UsageSection({
     }
     return out;
   }, [turns, subs, cliCost, fallbackModel]);
+
+  // 调用节点没带模型时的推断，优先级：服务端记录的实际模型 > 按子代理设置推断（同子代理列表）
+  const modelByTool = useMemo(() => {
+    const out = new Map<string, string>();
+    for (const t of turns ?? []) {
+      for (const r of t.subagents) {
+        const m = runParams(r, subagents).model;
+        if (m) out.set(r.toolUseId, m);
+      }
+    }
+    for (const s of subs ?? []) {
+      const m = s.models?.[s.models.length - 1];
+      if (s.toolUseId && m) out.set(s.toolUseId, m);
+    }
+    return out;
+  }, [turns, subs, subagents]);
 
   const turnsArr = useMemo(() => (turns ? [...turns] : undefined), [turns]);
 
@@ -730,6 +779,7 @@ export function UsageSection({
                     open={openRuns.has(node.key)}
                     onToggleRun={toggleRun}
                     trendData={td}
+                    runModel={node.run?.toolUseId ? modelByTool.get(node.run.toolUseId) : undefined}
                     billing={billing}
                     table={table}
                     turns={turnsArr}

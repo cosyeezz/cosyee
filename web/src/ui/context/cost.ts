@@ -7,8 +7,17 @@ import {
   type SubagentAccountOption, type SubagentConfig, type SubagentCost, type SubagentRun, type Turn, type UsageBilling,
 } from '@cosyee/shared';
 
+import type { BrandKind } from '../icons/BrandIcon';
+
 export type CostSource = 'main' | 'native' | 'claude' | 'codex' | 'agy' | 'codebuddy' | 'dsh' | 'pi' | 'kirocli';
 export type SubagentCostSource = Exclude<CostSource, 'main'>;
+
+/** 子代理来源对应的品牌图标 */
+export function sourceBrand(source: SubagentCostSource): BrandKind {
+  if (source === 'native' || source === 'claude') return 'claude';
+  if (source === 'kirocli') return 'kiro';
+  return source;
+}
 
 /** 单个子代理运行的花费摘要（用于点击打开浮层） */
 export interface SubagentRunCostItem {
