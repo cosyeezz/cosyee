@@ -33,7 +33,7 @@ function setup(over: Record<string, unknown> = {}) {
   return { m, call };
 }
 
-const code = (r: Awaited<ReturnType<ReturnType<typeof setup>['call']>>) => (r && !r.body.ok ? `${r.status} ${r.body.error.code}` : null);
+const code = (r: Awaited<ReturnType<ReturnType<typeof setup>['call']>>) => (r && !r.body.ok && 'error' in r.body ? `${r.status} ${r.body.error.code}` : null);
 
 describe('packAgentRoutes', () => {
   it('其它路径返回 null；没启用的包给 503', async () => {

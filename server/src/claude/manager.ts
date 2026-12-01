@@ -3492,6 +3492,33 @@ export class Manager {
     return this.cwdOf.get(id);
   }
 
+  /** 该会话是否已排期等待重启自动续接（recoverInterrupted 尚未触发） */
+  hasPendingResume(id: string): boolean {
+    return this.pendingResume.has(id);
+  }
+
+  /** 向指定会话补发一条内部系统通知（如编译重启结果或切换失败说明） */
+  async sendNotice(sessionId: string, text: string, fallbackCwd?: string): Promise<boolean> {
+    if (this.shuttingDown) return false;
+    try {
+      let cwd = this.cwdOf.get(sessionId);
+      if (!cwd && fallbackCwd && dirExists(fallbackCwd)) cwd = fallbackCwd;
+      if (!cwd && this.sessions?.findCwd) {
+        try {
+          cwd = (await this.sessions.findCwd(sessionId)) ?? undefined;
+          if (cwd) this.cwdOf.set(sessionId, cwd);
+        } catch { /* ignore */ }
+      }
+      if (!cwd || !dirExists(cwd)) return false;
+      const config = this.configs?.get(sessionId) ?? { model: 'sonnet', effort: 'medium' };
+      this.sendInternal(sessionId, cwd, text, config);
+      return true;
+    } catch (e) {
+      console.warn(`[manager] 补发内部通知失败 (${sessionId.slice(0, 8)}):`, e instanceof Error ? e.message : e);
+      return false;
+    }
+  }
+
   /** 正在执行（starting / running）的会话数；空闲的探测进程不算。传 accountId 只数该账号的。 */
   runningCount(accountId?: string): number {
     let n = 0;

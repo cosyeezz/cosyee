@@ -61,7 +61,10 @@ import { createKiroAdapter } from './components/kiro.js';
 import { createServerAdapter } from './components/server.js';
 import { ComponentUpdater } from './components/updater.js';
 import { createPackAdapter } from './pack/adapter.js';
+import { registerPackRebuild } from './pack/api.js';
 import { PackManager } from './pack/manager.js';
+import { DrainController } from './drain.js';
+import { RebuildOrchestrator } from './rebuild/index.js';
 import { officesPack } from './offices/pack.js';
 import { ensureOfficesPlugin } from './offices/skill.js';
 import { createCtx7PartLogin } from './toolkit/ctx7Part.js';
@@ -555,9 +558,15 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     accountsForGroup: (group) => delegateAccounts().filter((a) => a.group === group).map((a) => a.id),
     defaultAccountForGroup: (group) => store.state.delegateDefaultAccounts[group] ?? null,
   });
+  const rebuild = new RebuildOrchestrator({
+    sourceRepo,
+    stateDir: dots.stateDir,
+  });
+  await rebuild.prepareStartup();
   const manager = new Manager({
     evolve,
     toolProfiles,
+    resumeExtras: (sessionId) => rebuild.resumeExtras(sessionId),
     onKiroTurnEnd: (id) => kiroBalanceCollector.poll(id),
     codexAccountKind: (id) => codexAccounts?.accountKind(id) ?? 'subscription',
     piAccountKind: (id) => piAccounts?.accountKind(id) ?? 'api',
@@ -670,6 +679,15 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     },
     replies,
   });
+  const drain = new DrainController({
+    manager,
+    delegates: {
+      drain: (o) => manager.drainDelegates(o),
+      cancelDrain: () => manager.cancelDrainDelegates(),
+    },
+  });
+  rebuild.attach({ drain, manager });
+  registerPackRebuild(toolkitPackManager, (input) => rebuild.handle(input));
   notifySidebar = () => manager.notifySidebar();
   notifyCodexChanged = () => {
     manager.notifyCodex();
@@ -1122,6 +1140,11 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   }
 
   const server = http.createServer((req, res) => {
+    // 编译重启请求可能持续 10+ 分钟，单独关闭该路由的请求/响应超时
+    if (req.method === 'POST' && req.url?.split('?')[0] === '/api/toolkit/agent/rebuild') {
+      req.setTimeout(0);
+      res.setTimeout(0);
+    }
     void handler(req, res);
   });
   // Tailscale 模式：不是本机、也不是从 tailnet 打到本机 Tailscale 地址的连接，在 TCP 层直接断开
@@ -1235,6 +1258,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     console.warn('写入 agent-api.json 失败', e);
   }
   twoFa.start();
+  void rebuild.deliverStartupNoticeIfNotResuming();
 
   let stopping: Promise<void> | null = null;
   const stop = (): Promise<void> => {
