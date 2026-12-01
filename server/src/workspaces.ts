@@ -796,6 +796,11 @@ export class StateStore {
     return this.data;
   }
 
+  /** state.json 所在目录（同目录下存放 inflight.json 等独立恢复状态文件） */
+  get dir(): string {
+    return path.dirname(this.file);
+  }
+
   /** 读取视频理解设置（副本） */
   getVideoSettings(): VideoSettings {
     return { ...(this.data.video ?? DEFAULT_VIDEO_SETTINGS) };

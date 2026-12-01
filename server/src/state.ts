@@ -1,16 +1,130 @@
 // 会话状态点：running（进程或后台任务在跑）→ 绿；unread（一轮结束时没人订阅且未查看）→ 蓝；其余不显示。
+import fs from 'node:fs';
+import path from 'node:path';
 import type { SessionDot } from '@cosyee/shared';
+import { isSafeId } from './paths.js';
 import type { StateStore } from './workspaces.js';
 
 /** 后台任务来源：claude=Claude 原生后台子代理/命令（随进程退出清零）；delegate=Antigravity 委派任务（独立于进程） */
 export type BackgroundSource = 'claude' | 'delegate';
 
+/** 主会话执行阶段（落盘到 <state>/inflight.json，供服务重启后决定续接策略） */
+export type InflightPhase = 'generating' | 'tool-running' | 'tool-boundary' | 'waiting-user' | 'drained';
+
+export const INFLIGHT_PHASES: readonly InflightPhase[] = ['generating', 'tool-running', 'tool-boundary', 'waiting-user', 'drained'];
+
+export interface InflightRecord {
+  cwd: string;
+  at: number;
+  phase: InflightPhase;
+  toolUseId?: string;
+}
+
+export interface InflightEntry extends InflightRecord {
+  id: string;
+}
+
+const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+
+/** 同步原子写 JSON：临时文件 + fsync + rename（Windows EPERM/EBUSY 短暂重试） */
+export function writeJsonAtomicSync(file: string, data: unknown, tmpSuffix: string): void {
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = `${file}.${process.pid}.${Date.now()}.${tmpSuffix}.tmp`;
+  const json = JSON.stringify(data, null, 2);
+  const fd = fs.openSync(tmp, 'w');
+  try {
+    fs.writeFileSync(fd, json, 'utf8');
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  for (let i = 0; ; i++) {
+    try {
+      fs.renameSync(tmp, file);
+      return;
+    } catch (e) {
+      if (i >= 5) {
+        try {
+          fs.rmSync(tmp, { force: true });
+        } catch { /* ignore */ }
+        throw e;
+      }
+      try {
+        Atomics.wait(SLEEP_BUF, 0, 0, 10 * (i + 1));
+      } catch { /* ignore */ }
+    }
+  }
+}
+
+function sanitizeInflightMap(raw: unknown, deleted?: Record<string, unknown>): Record<string, InflightRecord> {
+  const out: Record<string, InflightRecord> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [id, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!isSafeId(id) || deleted?.[id]) continue;
+    const e = v as Record<string, unknown> | null;
+    if (!e || typeof e !== 'object' || typeof e.cwd !== 'string' || !e.cwd) continue;
+    const at = typeof e.at === 'number' && Number.isFinite(e.at) ? e.at : 0;
+    const rawPhase = typeof e.phase === 'string' ? e.phase : '';
+    const phase: InflightPhase = INFLIGHT_PHASES.includes(rawPhase as InflightPhase) ? (rawPhase as InflightPhase) : 'generating';
+    const toolUseId = phase === 'tool-running' && typeof e.toolUseId === 'string' && e.toolUseId.length > 0 ? e.toolUseId : undefined;
+    out[id] = { cwd: e.cwd, at, phase, ...(toolUseId ? { toolUseId } : {}) };
+  }
+  return out;
+}
+
 export class DotState {
   private running = new Set<string>();
   /** 按会话、按来源记录活跃后台任务数，不同来源互不覆盖 */
   private background = new Map<string, Partial<Record<BackgroundSource, number>>>();
+  private readonly inflightFile: string;
+  private inflight: Record<string, InflightRecord> = {};
+  private tmpSeq = 0;
 
-  constructor(private readonly store: StateStore) {}
+  constructor(private readonly store: StateStore) {
+    this.inflightFile = path.join(this.store.dir, 'inflight.json');
+    this.loadAndMigrateInflight();
+  }
+
+  /** inflight.json 绝对路径 */
+  get inflightPath(): string {
+    return this.inflightFile;
+  }
+
+  private loadAndMigrateInflight(): void {
+    const deleted = this.store.state.deleted;
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.inflightFile, 'utf8'));
+      this.inflight = sanitizeInflightMap(raw, deleted);
+    } catch {
+      this.inflight = {};
+    }
+    // 兼容旧版 state.json 里的 inflight：迁移一次到 inflight.json 并从 state.json 删除
+    const legacy = this.store.state.inflight;
+    if (legacy && Object.keys(legacy).length > 0) {
+      const migrated = sanitizeInflightMap(legacy, deleted);
+      let merged = false;
+      for (const [id, rec] of Object.entries(migrated)) {
+        if (!this.inflight[id]) {
+          this.inflight[id] = rec;
+          merged = true;
+        }
+      }
+      this.store.state.inflight = {};
+      this.store.save();
+      if (merged || fs.existsSync(this.inflightFile)) {
+        this.writeInflightSync();
+      }
+    }
+  }
+
+  private writeInflightSync(): void {
+    try {
+      writeJsonAtomicSync(this.inflightFile, this.inflight, String(++this.tmpSeq));
+    } catch (e) {
+      console.warn('[state] 写入 inflight.json 失败:', e instanceof Error ? e.message : e);
+    }
+  }
 
   /** manager 在会话状态变化时调用：running / starting 为 true。返回 dot 是否有变化。 */
   setRunning(id: string, running: boolean): boolean {
@@ -60,28 +174,53 @@ export class DotState {
     this.store.save();
   }
 
-  /** 标记会话正在执行中（落盘，用于服务关闭/崩溃重启后补记中断）；已存在则不重复写盘。 */
-  markInflight(id: string, cwd: string): void {
-    if (this.store.state.inflight[id]) return;
-    this.store.state.inflight[id] = { cwd, at: Date.now() };
-    this.store.save();
+  /**
+   * 标记或更新会话正在执行中的阶段（同步原子落盘到 inflight.json）。
+   * phase / cwd / toolUseId 均未变化时不重复写盘。
+   */
+  markInflight(id: string, cwd: string, phase: InflightPhase = 'generating', toolUseId?: string): void {
+    if (!isSafeId(id) || !cwd) return;
+    const tid = phase === 'tool-running' && typeof toolUseId === 'string' && toolUseId.length > 0 ? toolUseId : undefined;
+    const cur = this.inflight[id];
+    if (cur && cur.cwd === cwd && cur.phase === phase && cur.toolUseId === tid) return;
+    this.inflight[id] = { cwd, at: Date.now(), phase, ...(tid ? { toolUseId: tid } : {}) };
+    this.writeInflightSync();
   }
 
   /** 清除执行中标记；不存在则不写盘。 */
   clearInflight(id: string): void {
-    if (!this.store.state.inflight[id]) return;
-    delete this.store.state.inflight[id];
-    this.store.save();
+    if (!this.inflight[id]) return;
+    delete this.inflight[id];
+    this.writeInflightSync();
   }
 
-  /** 取出全部残留的执行中记录并清空（只写一次盘）。 */
-  takeInflight(): { id: string; cwd: string }[] {
-    const entries = Object.entries(this.store.state.inflight);
+  /** 读取单条执行中记录（副本） */
+  getInflight(id: string): InflightRecord | null {
+    const cur = this.inflight[id];
+    return cur ? { ...cur } : null;
+  }
+
+  /** 读取全部执行中记录（副本） */
+  allInflight(): Record<string, InflightRecord> {
+    const out: Record<string, InflightRecord> = {};
+    for (const [id, rec] of Object.entries(this.inflight)) out[id] = { ...rec };
+    return out;
+  }
+
+  /** 取出满足条件的残留执行中记录并从 inflight.json 移除（未命中的记录原样保留，只写一次盘）。 */
+  takeInflight(predicate?: (record: InflightRecord, id: string) => boolean): InflightEntry[] {
+    const entries = Object.entries(this.inflight);
     if (!entries.length) return [];
-    const list = entries.map(([id, e]) => ({ id, cwd: e.cwd }));
-    this.store.state.inflight = {};
-    this.store.save();
-    return list;
+    const taken: InflightEntry[] = [];
+    for (const [id, rec] of entries) {
+      if (!predicate || predicate(rec, id)) {
+        taken.push({ id, ...rec });
+        delete this.inflight[id];
+      }
+    }
+    if (!taken.length) return [];
+    this.writeInflightSync();
+    return taken;
   }
 
   hasBackground(id: string): boolean {

@@ -17,7 +17,16 @@ const FIX = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../sh
 
 /** 造一个带假进程的 Runner：不 spawn，只用 handleMessage 喂消息。 */
 function make(timings: Record<string, number> = {}, expandText?: (text: string) => string) {
-  const log = { status: [] as string[], events: [] as any[], turnEnds: 0, exits: 0, settings: [] as any[], queues: [] as any[][], prompts: [] as any[][] };
+  const log = {
+    status: [] as string[],
+    phases: [] as { phase: string; toolUseId?: string }[],
+    events: [] as any[],
+    turnEnds: 0,
+    exits: 0,
+    settings: [] as any[],
+    queues: [] as any[][],
+    prompts: [] as any[][],
+  };
   const writes: Json[] = [];
   const r = new Runner({
     sessionId: '11111111-2222-4333-8444-555555555555',
@@ -29,6 +38,7 @@ function make(timings: Record<string, number> = {}, expandText?: (text: string) 
     hooks: {
       onEvent: (e) => log.events.push(e),
       onStatus: (s) => log.status.push(s),
+      onPhase: (phase, toolUseId) => log.phases.push(toolUseId ? { phase, toolUseId } : { phase }),
       onSettings: (a) => log.settings.push(a),
       onQueue: (items) => log.queues.push(items),
       onPrompts: (items) => log.prompts.push(items),
@@ -1438,5 +1448,131 @@ describe('内置浏览器插件', () => {
     expect(a[a.indexOf('--plugin-dir') + 1]).toBe('/x/claude-plugin');
     expect(buildArgs('sid', true, cfg)).not.toContain('--plugin-dir');
     expect(buildArgs('sid', true, cfg, {}, { pluginDir: null })).not.toContain('--plugin-dir');
+  });
+});
+
+describe('执行阶段上报 (onPhase)', () => {
+  it('完整轮次：generating → tool-running(toolUseId) → tool-boundary → generating → 回合结束清零', () => {
+    const { r, log } = make();
+    r.send('hi', cfg, U1);
+    expect(r.phase).toBe('generating');
+    expect(log.phases).toEqual([{ phase: 'generating' }]);
+
+    // 主线程发起 tool_use → tool-running（带 toolUseId）
+    r.handleMessage({
+      type: 'assistant',
+      message: { content: [{ type: 'tool_use', id: 'tu_bash_1', name: 'Bash', input: { command: 'echo 1' } }] },
+    });
+    expect(r.phase).toBe('tool-running');
+    expect(r.phaseToolUseId).toBe('tu_bash_1');
+    expect(log.phases).toEqual([
+      { phase: 'generating' },
+      { phase: 'tool-running', toolUseId: 'tu_bash_1' },
+    ]);
+
+    // 收到 tool_result → tool-boundary（清掉 toolUseId）
+    r.handleMessage({
+      type: 'user',
+      message: { content: [{ type: 'tool_result', tool_use_id: 'tu_bash_1', content: '1' }] },
+    });
+    expect(r.phase).toBe('tool-boundary');
+    expect(r.phaseToolUseId).toBeUndefined();
+
+    // 模型继续流式输出 → generating
+    r.handleMessage({ type: 'stream_event', event: { type: 'content_block_delta' } });
+    expect(r.phase).toBe('generating');
+
+    // 重复收到 stream_event / 纯文本 assistant 不重复上报
+    const countBefore = log.phases.length;
+    r.handleMessage({ type: 'stream_event', event: { type: 'content_block_delta' } });
+    r.handleMessage({ type: 'assistant', message: { content: [{ type: 'text', text: 'done' }] } });
+    expect(log.phases.length).toBe(countBefore);
+
+    // 本轮结束 → phase 清空
+    r.handleMessage(result);
+    expect(r.status).toBe('idle');
+    expect(r.phase).toBeNull();
+    expect(r.phaseToolUseId).toBeUndefined();
+  });
+
+  it('并行工具调用：全部 tool_result 回来后才进入 tool-boundary；子代理 tool_use 不影响主线程阶段', () => {
+    const { r, log } = make();
+    r.send('parallel', cfg, U1);
+
+    // 子代理的 tool_use（带 parent_tool_use_id）不触发主线程 tool-running
+    r.handleMessage({
+      type: 'assistant',
+      parent_tool_use_id: 'tu_agent_parent',
+      message: { content: [{ type: 'tool_use', id: 'tu_sub_1', name: 'Read', input: {} }] },
+    });
+    expect(r.phase).toBe('generating');
+
+    // 主线程一次发两个 tool_use
+    r.handleMessage({
+      type: 'assistant',
+      message: {
+        content: [
+          { type: 'tool_use', id: 'tu_a', name: 'Read', input: {} },
+          { type: 'tool_use', id: 'tu_b', name: 'Read', input: {} },
+        ],
+      },
+    });
+    expect(r.phase).toBe('tool-running');
+    expect(r.phaseToolUseId).toBe('tu_b');
+
+    // 先回 tu_b，仍剩 tu_a → 仍为 tool-running，toolUseId 切到 tu_a
+    r.handleMessage({
+      type: 'user',
+      message: { content: [{ type: 'tool_result', tool_use_id: 'tu_b', content: 'ok' }] },
+    });
+    expect(r.phase).toBe('tool-running');
+    expect(r.phaseToolUseId).toBe('tu_a');
+
+    // 再回 tu_a → 全部完成，进入 tool-boundary
+    r.handleMessage({
+      type: 'user',
+      message: { content: [{ type: 'tool_result', tool_use_id: 'tu_a', content: 'ok' }] },
+    });
+    expect(r.phase).toBe('tool-boundary');
+    expect(log.phases.map((x) => x.phase)).toEqual(['generating', 'tool-running', 'tool-running', 'tool-boundary']);
+  });
+
+  it('待用户回应的 prompt（ExitPlanMode / AskUserQuestion）上报 waiting-user，回应后恢复 tool-running / tool-boundary', () => {
+    const { r, log } = make();
+    r.send('plan it', cfg, U1);
+
+    r.handleMessage({
+      type: 'assistant',
+      message: { content: [{ type: 'tool_use', id: 'tu_plan', name: 'ExitPlanMode', input: { plan: 'step 1' } }] },
+    });
+    expect(r.phase).toBe('tool-running');
+
+    // CLI 发 can_use_tool 请求用户确认计划 → waiting-user
+    r.handleMessage({
+      type: 'control_request',
+      request_id: 'req_plan_1',
+      request: { subtype: 'can_use_tool', tool_name: 'ExitPlanMode', tool_use_id: 'tu_plan', input: { plan: 'step 1' } },
+    });
+    expect(r.phase).toBe('waiting-user');
+    expect(r.phaseToolUseId).toBeUndefined();
+
+    // 用户批准后，tool_result 尚未到达 → 回到 tool-running
+    expect(r.reply('req_plan_1', { kind: 'approve' })).toBe(true);
+    expect(r.phase).toBe('tool-running');
+    expect(r.phaseToolUseId).toBe('tu_plan');
+
+    // tool_result 到达 → tool-boundary
+    r.handleMessage({
+      type: 'user',
+      message: { content: [{ type: 'tool_result', tool_use_id: 'tu_plan', content: 'approved' }] },
+    });
+    expect(r.phase).toBe('tool-boundary');
+    expect(log.phases).toEqual([
+      { phase: 'generating' },
+      { phase: 'tool-running', toolUseId: 'tu_plan' },
+      { phase: 'waiting-user' },
+      { phase: 'tool-running', toolUseId: 'tu_plan' },
+      { phase: 'tool-boundary' },
+    ]);
   });
 });

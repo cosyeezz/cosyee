@@ -47,7 +47,7 @@ import { readSkillDetail as readSkillDetailFromDisk, saveSkillDetail, type ReadS
 import { type MentionedSkill, appendSkills } from '../skillMention.js';
 import { parsePackSkill, readPackSkill } from '../pack/subSkill.js';
 import { stripAdded } from '../transcript.js';
-import type { DotState } from '../state.js';
+import type { DotState, InflightPhase } from '../state.js';
 import { MAX_AUTO_RETRIES, RATE_LIMIT_BUFFER_MS, RATE_LIMIT_FALLBACK_MS, type StopStore, transientRetryDelay } from '../stops.js';
 import { ToolProfiles } from '../toolProfiles.js';
 import { AGENT_NAME_RE, HttpError, TOOL_NAME_RE, parseSubagents } from '../workspaces.js';
@@ -135,7 +135,12 @@ export interface ManagerOptions {
   piAccountKind?: (accountId: string) => LedgerAccountKind;
   /** 运行监控与问题清单服务（可选，供后续埋点使用） */
   evolve?: EvolveService;
+  /** 重启自动续接时为指定会话追加的额外文案片段（如待投递的用户消息、编译重启结果），默认为空 */
+  resumeExtras?: ResumeExtrasProvider;
 }
+
+/** 重启自动续接的额外文案提供方：返回要追加到续接消息末尾的段落列表 */
+export type ResumeExtrasProvider = (sessionId: string) => string[];
 
 export interface ForkStore {
   set(sessionId: string, cwd: string, src: string): void;
@@ -230,6 +235,8 @@ const CONTEXT_LIVE_MS = 3000;
 const DELEGATE_SEND_MAX = 100_000;
 /** 自动重试轮询默认间隔（毫秒） */
 const DEFAULT_RETRY_POLL_MS = 60_000;
+/** 重启自动续接多会话之间的错峰间隔（毫秒） */
+export const RESUME_STAGGER_MS = 1_000;
 
 /** 根据错误类型构造重试消息文案 */
 export function retryPromptText(kind: StopKind): string {
@@ -242,6 +249,24 @@ export function retryPromptText(kind: StopKind): string {
       return '【重试】上一次请求出错中断，请从中断处继续，不要重复已完成的步骤。';
     case 'interrupted':
       return '【重试】上一次请求因服务重启中断，请从中断处继续，不要重复已完成的步骤。';
+  }
+}
+
+/** 根据重启前所处阶段构造主会话自动续接消息文案（不含产品品牌名） */
+export function resumePromptText(phase: InflightPhase, extras?: readonly string[]): string {
+  const base =
+    phase === 'tool-running'
+      ? '服务已重启，从中断处继续。上次的工具调用在执行中被中断，结果可能不完整，先核实再继续。'
+      : '服务已重启，从中断处继续。';
+  const parts = (extras ?? []).map((s) => s.trim()).filter(Boolean);
+  return parts.length > 0 ? `${base}\n\n${parts.join('\n\n')}` : base;
+}
+
+function dirExists(p: string): boolean {
+  try {
+    return !!p && fs.statSync(p).isDirectory();
+  } catch {
+    return false;
   }
 }
 
@@ -352,6 +377,8 @@ export class Manager {
   private retrying = new Set<string>();
   private retryTimer: NodeJS.Timeout | null = null;
   private unsubStops: (() => void) | null = null;
+  private resumeTimers = new Set<NodeJS.Timeout>();
+  private resumeExtrasProviders: ResumeExtrasProvider[] = [];
   private shuttingDown = false;
   /** permissions.deny 下发串行链：防止并发调用导致 apply_flag_settings 与 contextCache 乱序覆盖 */
   private denyChain: Promise<void> = Promise.resolve();
@@ -383,6 +410,7 @@ export class Manager {
     this.codexAccountKind = opts.codexAccountKind;
     this.piAccountKind = opts.piAccountKind;
     this.evolve = opts.evolve;
+    if (opts.resumeExtras) this.resumeExtrasProviders.push(opts.resumeExtras);
     this.claudePath = opts.claudePath;
     this.skills = opts.skills;
     this.tools = opts.tools;
@@ -1390,7 +1418,7 @@ export class Manager {
           const other = this.runners.get(id);
           const replaced = !!other && other !== runner;
           if (!replaced) {
-            if (running) this.dots.markInflight(id, cwd);
+            if (running) this.dots.markInflight(id, cwd, runner.phase ?? 'generating', runner.phaseToolUseId);
             else if (!this.shuttingDown) this.dots.clearInflight(id);
           }
           const wasDot = this.dots.setRunning(id, running);
@@ -1399,6 +1427,14 @@ export class Manager {
           this.emit(id, error ? { t: 'status', sessionId: id, status, error } : { t: 'status', sessionId: id, status });
           if (wasDot) this.changed(cwd);
           if (pinChanged) this.notifySidebar();
+        },
+        onPhase: (phase, toolUseId) => {
+          const other = this.runners.get(id);
+          if (other && other !== runner) return;
+          if (this.shuttingDown) return;
+          if (runner.status === 'running' || runner.status === 'starting') {
+            this.dots.markInflight(id, cwd, phase, toolUseId);
+          }
         },
         onQueue: (items) => this.emitQueue(id, items),
         onPrompts: (items) => this.emit(id, { t: 'prompts', sessionId: id, items }),
@@ -2388,27 +2424,93 @@ export class Manager {
       this.delegateJobs.delete(id);
     }
     this.stops?.clear(id);
+    this.dots?.clearInflight(id);
     this.dots?.setBackground(id, 0, 'delegate');
     void this.delegateRecord?.deleteSession(id);
   }
 
   // ───────────── 错误停止与自动重试 ─────────────
 
-  /** 服务重启后，把上次关闭/崩溃时尚在执行中的会话补记为中断并标未读 */
+  /** 注册重启自动续接消息的额外文案提供方（如待投递用户消息、编译重启结果）；返回取消注册函数 */
+  registerResumeExtras(provider: ResumeExtrasProvider): () => void {
+    this.resumeExtrasProviders.push(provider);
+    return () => {
+      const i = this.resumeExtrasProviders.indexOf(provider);
+      if (i >= 0) this.resumeExtrasProviders.splice(i, 1);
+    };
+  }
+
+  private collectResumeExtras(sessionId: string): string[] {
+    const out: string[] = [];
+    for (const fn of this.resumeExtrasProviders) {
+      try {
+        const items = fn(sessionId);
+        if (Array.isArray(items)) {
+          for (const s of items) {
+            if (typeof s === 'string' && s.trim()) out.push(s);
+          }
+        }
+      } catch { /* 单个扩展点异常不影响主流程续接 */ }
+    }
+    return out;
+  }
+
+  private fallbackRestartInterrupted(id: string): void {
+    if (this.stops && !this.stops.get(id)) {
+      this.stops.set(id, {
+        kind: 'interrupted',
+        reason: '服务重启，这一轮没有执行完',
+        attempts: 0,
+        state: 'stopped',
+        at: this.now(),
+      });
+    }
+    this.dots.markUnread(id);
+  }
+
+  /**
+   * 服务重启后恢复上次执行中的主会话：
+   * - waiting-user：不续跑，保留原 inflight 记录（由后续计划/问答恢复逻辑处理）。
+   * - 其余阶段：确认 cwd 存在且能拿到会话配置后，按 1 秒间隔错峰自动发续接消息；
+   *   条件不满足（cwd 不存在 / 拿不到配置 / 发送异常）时回退为补记「服务重启中断」stop 并标未读。
+   */
   private recoverInterrupted(): void {
     if (!this.dots?.takeInflight) return;
-    for (const { id, cwd } of this.dots.takeInflight()) {
+    const entries = this.dots.takeInflight((rec) => rec.phase !== 'waiting-user');
+    let delayIndex = 0;
+    for (const { id, cwd, phase } of entries) {
       this.cwdOf.set(id, cwd);
-      if (this.stops && !this.stops.get(id)) {
-        this.stops.set(id, {
-          kind: 'interrupted',
-          reason: '服务重启，这一轮没有执行完',
-          attempts: 0,
-          state: 'stopped',
-          at: this.now(),
-        });
+      // 已有等待自动重试的记录（如 rate_limit / transient）：交由重试轮询按原 retryAt 触发，不抢跑
+      if (this.stops?.get(id)?.state === 'waiting') {
+        this.dots.markUnread(id);
+        continue;
       }
-      this.dots.markUnread(id);
+      const config = this.configs?.get(id) ?? null;
+      if (!dirExists(cwd) || !config) {
+        this.fallbackRestartInterrupted(id);
+        continue;
+      }
+      const delay = delayIndex * RESUME_STAGGER_MS;
+      delayIndex++;
+      const timer = setTimeout(() => {
+        this.resumeTimers.delete(timer);
+        if (this.shuttingDown) return;
+        const existing = this.runners.get(id);
+        if (existing && existing.status !== 'idle') return;
+        if (!dirExists(cwd)) {
+          this.fallbackRestartInterrupted(id);
+          return;
+        }
+        const latestConfig = this.configs?.get(id) ?? config;
+        const text = resumePromptText(phase, this.collectResumeExtras(id));
+        try {
+          this.sendInternal(id, cwd, text, latestConfig);
+        } catch {
+          this.fallbackRestartInterrupted(id);
+        }
+      }, delay);
+      timer.unref?.();
+      this.resumeTimers.add(timer);
     }
   }
 
@@ -2587,6 +2689,8 @@ export class Manager {
       clearInterval(this.retryTimer);
       this.retryTimer = null;
     }
+    for (const t of this.resumeTimers) clearTimeout(t);
+    this.resumeTimers.clear();
     this.unsubStops?.();
     this.unsubStops = null;
     try {

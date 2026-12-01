@@ -30,6 +30,7 @@ import {
 } from '@cosyee/shared';
 import { DEFAULT_ID } from '../accounts/index.js';
 import { LineSplitter, parseLine } from '../transcript.js';
+import type { InflightPhase } from '../state.js';
 import { classifyStop, type RateLimitHint } from '../stops.js';
 import {
   agentParamsEvent,
@@ -80,6 +81,8 @@ export interface RunnerHooks {
   /** CLI 的一个事件（或合成的 cosyee_user），应广播给订阅者 */
   onEvent(e: unknown): void;
   onStatus(status: RunStatus, error?: string): void;
+  /** 本轮执行阶段变化（generating / tool-running / tool-boundary / waiting-user） */
+  onPhase?(phase: InflightPhase, toolUseId?: string): void;
   onSettings(applied: AppliedSettings): void;
   /** 一轮结束（回到 idle，或进程在回合中意外退出）；进程可能仍在，也可能已不在 */
   onTurnEnd(info?: TurnEndInfo): void;
@@ -437,6 +440,11 @@ export class Runner {
   private tasks = new Map<string, BackgroundTaskKind>();
   /** 最近见过的 tool_use id → { name, input, mainThread }，供 task_started 分类后台任务与 hook 区分主线程用 */
   private toolUses = new Map<string, { name: string; input: unknown; mainThread: boolean }>();
+  /** 本轮主线程尚未收到 tool_result 的 tool_use id（按发出顺序） */
+  private activeToolUses = new Set<string>();
+  /** 当前上报的执行阶段（空闲时为 null） */
+  private _phase: InflightPhase | null = null;
+  private _phaseToolUseId: string | undefined = undefined;
   /** 已向 monitor.start 上报过的 tool_use id（去重，避免 replay / 重复帧二次 start） */
   private monitoredToolUses = new Set<string>();
   private lastTaskCount = 0;
@@ -545,6 +553,16 @@ export class Runner {
 
   get status(): RunStatus {
     return this._status;
+  }
+
+  /** 当前执行阶段（仅回合进行中有值） */
+  get phase(): InflightPhase | null {
+    return this._phase;
+  }
+
+  /** 当前正在执行的工具调用 id（仅 phase === 'tool-running' 时有值） */
+  get phaseToolUseId(): string | undefined {
+    return this._phaseToolUseId;
   }
 
   /** 进程是否在（可以收发 control_request） */
@@ -1198,8 +1216,10 @@ export class Runner {
     this.turnCompacted = false;
     this.turnCompactRequested = false;
     this.turnInterrupted = false;
+    this.activeToolUses.clear();
     // 不清空 this.tasks：上一轮启动的后台子代理在新一轮开始时可能仍在运行
     this.clearLimbo();
+    this.setPhase('generating');
   }
 
   // ───────────── 排队消息（由 command_lifecycle 驱动） ─────────────
@@ -1360,6 +1380,9 @@ export class Runner {
     this.prompts = this.prompts.filter((_, j) => j !== i);
     this.promptInputs.delete(id);
     this.notifyPrompts();
+    if (!this.closed && (this._status === 'running' || this._status === 'starting')) {
+      this.syncPhase();
+    }
   }
 
   /** 写 can_use_tool 的 control_response（进程已不在则忽略） */
@@ -1586,6 +1609,7 @@ export class Runner {
     this.promptInputs.set(id, input);
     this.prompts = [...this.prompts, prompt];
     this.notifyPrompts();
+    this.syncPhase();
   }
 
   /**
@@ -1834,8 +1858,17 @@ export class Runner {
       this.clearLimbo();
     }
 
+    if (msg.type === 'stream_event' && !msg.parent_tool_use_id) {
+      if (this._phase === 'tool-boundary' && this.prompts.length === 0 && this.activeToolUses.size === 0) {
+        this.setPhase('generating');
+      }
+    }
+
     if (msg.type === 'assistant') {
-      this.recordToolUses(msg);
+      const addedTool = this.recordToolUses(msg);
+      if (!addedTool && !msg.parent_tool_use_id && msg.isReplay !== true && this._phase === 'tool-boundary' && this.prompts.length === 0 && this.activeToolUses.size === 0) {
+        this.setPhase('generating');
+      }
       if (!msg.parent_tool_use_id && msg.message?.usage && typeof msg.message.usage === 'object') {
         this.advisor?.observeAssistant(msg.message.usage as Json);
       }
@@ -1866,12 +1899,13 @@ export class Runner {
     else if (this.limbo) this.armLimbo();
   }
 
-  private recordToolUses(msg: Json): void {
+  private recordToolUses(msg: Json): boolean {
     const content = msg.message?.content;
-    if (!Array.isArray(content)) return;
+    if (!Array.isArray(content)) return false;
     const mainThread = !msg.parent_tool_use_id;
     const monitor = msg.isReplay === true ? undefined : this.evolve?.monitor;
     const startedAt = monitor ? this.now() : 0;
+    let addedMainTool = false;
     for (const b of content) {
       if (!b || typeof b !== 'object' || b.type !== 'tool_use' || typeof b.id !== 'string' || !b.id) continue;
       const name = typeof b.name === 'string' ? b.name : '';
@@ -1879,6 +1913,10 @@ export class Runner {
       if (this.toolUses.size > 500) {
         const first = this.toolUses.keys().next().value;
         if (first !== undefined) this.toolUses.delete(first);
+      }
+      if (mainThread && msg.isReplay !== true) {
+        this.activeToolUses.add(b.id);
+        addedMainTool = true;
       }
       if (monitor && name && !this.monitoredToolUses.has(b.id)) {
         this.monitoredToolUses.add(b.id);
@@ -1897,18 +1935,28 @@ export class Runner {
         });
       }
     }
+    if (addedMainTool) this.syncPhase();
+    return addedMainTool;
   }
 
   private recordToolResults(msg: Json): void {
-    const monitor = this.evolve?.monitor;
-    if (!monitor) return;
     const content = msg.message?.content;
     if (!Array.isArray(content)) return;
-    const at = this.now();
+    const monitor = this.evolve?.monitor;
+    const at = monitor ? this.now() : 0;
+    let resolvedMainTool = false;
     for (const b of content) {
       if (!b || typeof b !== 'object' || b.type !== 'tool_result' || typeof b.tool_use_id !== 'string' || !b.tool_use_id) continue;
-      const isError = b.is_error === true;
-      monitor.end(b.tool_use_id, isError ? 'error' : 'ok', isError ? toolResultErrorSummary(b) : undefined, at);
+      if (this.activeToolUses.delete(b.tool_use_id)) resolvedMainTool = true;
+      if (monitor) {
+        const isError = b.is_error === true;
+        monitor.end(b.tool_use_id, isError ? 'error' : 'ok', isError ? toolResultErrorSummary(b) : undefined, at);
+      }
+    }
+    if (resolvedMainTool && !this.closed) {
+      if (this.prompts.length > 0) this.setPhase('waiting-user');
+      else if (this.activeToolUses.size > 0) this.syncPhase();
+      else this.setPhase('tool-boundary');
     }
   }
 
@@ -2095,6 +2143,9 @@ export class Runner {
     if (this.killTimer) clearTimeout(this.killTimer);
     this.killTimer = null;
     this.buffer = [];
+    this.activeToolUses.clear();
+    this._phase = null;
+    this._phaseToolUseId = undefined;
     this.clearPrompts();
     this.evolve?.monitor.cancelOpen({ sessionId: this.sessionId, scope: 'main' });
     this.setStatus('idle');
@@ -2102,6 +2153,31 @@ export class Runner {
     this.hooks.onTurnEnd(info);
     if (stopped && this.status === 'idle') this.hooks.onStopped?.(stopped);
     else if (turnOk) this.hooks.onTurnOk?.();
+  }
+
+  private setPhase(phase: InflightPhase, toolUseId?: string): void {
+    const tid = phase === 'tool-running' && toolUseId ? toolUseId : undefined;
+    if (this._phase === phase && this._phaseToolUseId === tid) return;
+    this._phase = phase;
+    this._phaseToolUseId = tid;
+    this.hooks.onPhase?.(phase, tid);
+  }
+
+  private syncPhase(): void {
+    if (this.closed) return;
+    if (this.prompts.length > 0) {
+      this.setPhase('waiting-user');
+      return;
+    }
+    if (this.activeToolUses.size > 0) {
+      let lastId: string | undefined;
+      for (const id of this.activeToolUses) lastId = id;
+      this.setPhase('tool-running', lastId);
+      return;
+    }
+    if (this._phase !== 'tool-boundary') {
+      this.setPhase('generating');
+    }
   }
 
   private setStatus(s: RunStatus, error?: string): void {
@@ -2163,6 +2239,9 @@ export class Runner {
     this.injected.clear();
     this.tasks.clear();
     this.toolUses.clear();
+    this.activeToolUses.clear();
+    this._phase = null;
+    this._phaseToolUseId = undefined;
     this.notifyTasks();
     this.clearPrompts(); // 待回应的请求也随进程失效（没法再写回）
     this.clearTimers();

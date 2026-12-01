@@ -641,14 +641,15 @@ describe('Manager 错误停止与自动重试', () => {
     const runner1 = (m1 as any).createRunner(SID, dir, false, cfg, true);
     (m1 as any).runners.set(SID, runner1);
 
-    // 进入执行中 → 写入 inflight
+    // 进入执行中 → 写入 inflight.json
     runner1.hooks.onStatus('running');
-    expect(store1.state.inflight[SID]?.cwd).toBe(dir);
+    expect(dots1.getInflight(SID)?.cwd).toBe(dir);
+    expect(dots1.getInflight(SID)?.phase).toBe('generating');
     await store1.idle();
     (m1 as any).runners.delete(SID);
     await m1.shutdown(100);
 
-    // 用同一 state.json 模拟服务重启
+    // 用同一目录模拟服务重启（未传 configs 时回退为补记 interrupted）
     const T_BOOT = 1_700_000_050_000;
     const store2 = new StateStore(file);
     const dots2 = new DotState(store2);
@@ -664,7 +665,7 @@ describe('Manager 错误停止与自动重试', () => {
     });
     expect(dots2.dot(SID)).toBe('unread');
     expect(m2.knownCwd(SID)).toBe(dir);
-    expect(store2.state.inflight).toEqual({});
+    expect(dots2.allInflight()).toEqual({});
 
     await store2.idle();
     await m2.shutdown(100);
@@ -694,7 +695,7 @@ describe('Manager 错误停止与自动重试', () => {
       at: 1000,
     });
     expect(dots2.dot(SID)).toBe('unread');
-    expect(store2.state.inflight).toEqual({});
+    expect(dots2.allInflight()).toEqual({});
 
     await store2.idle();
     await m2.shutdown(100);
@@ -711,9 +712,9 @@ describe('Manager 错误停止与自动重试', () => {
     (m1 as any).runners.set(SID, runner1);
 
     runner1.hooks.onStatus('running');
-    expect(store1.state.inflight[SID]).toBeDefined();
+    expect(dots1.getInflight(SID)).not.toBeNull();
     runner1.hooks.onStatus('idle');
-    expect(store1.state.inflight[SID]).toBeUndefined();
+    expect(dots1.getInflight(SID)).toBeNull();
     await store1.idle();
     (m1 as any).runners.delete(SID);
     await m1.shutdown(100);
@@ -740,17 +741,17 @@ describe('Manager 错误停止与自动重试', () => {
 
     anyM.runners.set(SID, oldRunner);
     oldRunner.hooks.onStatus('running');
-    expect(store.state.inflight[SID]).toBeDefined();
+    expect(dots.getInflight(SID)).not.toBeNull();
 
     // 被新 runner 替换后，旧 runner 变 idle 不清标记
     anyM.runners.set(SID, newRunner);
     oldRunner.hooks.onStatus('idle');
-    expect(store.state.inflight[SID]).toBeDefined();
+    expect(dots.getInflight(SID)).not.toBeNull();
 
     // shuttingDown=true 时当前 runner 变 idle 不清标记
     anyM.shuttingDown = true;
     newRunner.hooks.onStatus('idle');
-    expect(store.state.inflight[SID]).toBeDefined();
+    expect(dots.getInflight(SID)).not.toBeNull();
     anyM.shuttingDown = false;
 
     await store.idle();
