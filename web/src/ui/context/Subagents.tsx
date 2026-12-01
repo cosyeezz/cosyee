@@ -49,6 +49,8 @@ export interface SubagentsProps {
   fallbackDisabledAgents?: Record<SubagentMode, readonly string[]> | readonly string[];
   /** 开关代理类型（按模式，POST /api/agents）；不传则开关只读 */
   onToggleAgent?: (mode: SubagentMode, name: string, enabled: boolean) => void;
+  /** 「CLI 已更新」提示里的按钮：打开新会话并把这段文字填进输入框；不传则不显示按钮 */
+  onStartInNewSession?: (text: string) => void;
   /** 初始展开状态（调试页使用） */
   defaultOpen?: boolean;
 }
@@ -594,7 +596,7 @@ function formatRouteSummary(
 
 export function Subagents({
   state, onChange, modelList, modelMap, claudeModels, onLoadClaudeModels, delegateModels, onLoadDelegateModels,
-  sessionAgents, fallbackDisabledAgents, onToggleAgent, defaultOpen = false,
+  sessionAgents, fallbackDisabledAgents, onToggleAgent, onStartInNewSession, defaultOpen = false,
 }: SubagentsProps) {
   const [open, setOpen] = useState(defaultOpen);
   const [expandedAgents, setExpandedAgents] = useState<ReadonlySet<string>>(() => new Set());
@@ -888,6 +890,16 @@ export function Subagents({
               <span style={{ display: 'block' }}>
                 工具清单可能变了，可在对话里运行 <code>/cosyee:delegate-probe</code> 重新测量启动成本并调整禁用名单。
               </span>
+              {onStartInNewSession && (
+                <button
+                  type="button"
+                  className="cz-sub__banner-btn"
+                  onClick={() => onStartInNewSession(`/cosyee:delegate-probe ${[...new Set(probeStale.map((p) => p.backend))].join(' ')}`)}
+                >
+                  <Icon name="plus" size={12} />
+                  在新会话中探测
+                </button>
+              )}
             </span>
           </div>
         </Appear>

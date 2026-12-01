@@ -585,6 +585,13 @@ export function MainApp() {
     setConfig(boot?.defaults ?? FALLBACK_CONFIG);
   }, [boot]);
 
+  /** 打开（或沿用）空白新会话，把一段文字填进输入框等用户确认发送；窄屏顺手收起抽屉 */
+  const startInNewSession = useCallback((text: string) => {
+    newSession();
+    if (narrow) closeDrawer();
+    composerRef.current?.restoreText(text, 'replace');
+  }, [newSession, narrow, closeDrawer]);
+
   // 记下打开的会话，刷新 / 重开页面后回到它（草稿只记工作空间）
   useEffect(() => {
     if (sel) saveLastSession({ id: sel.id, cwd: sel.cwd, draft: isDraft(sel) });
@@ -1748,6 +1755,7 @@ export function MainApp() {
               onLoadDelegateModels: loadDelegateModels,
               sessionAgents: sel && view?.id === sel.id ? view.conv.meta.agents : undefined,
               onToggleAgent: toggleAgent,
+              onStartInNewSession: startInNewSession,
             }}
             toolDraft={{
               dirty: toolDraft.dirty,

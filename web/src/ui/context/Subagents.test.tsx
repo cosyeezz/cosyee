@@ -378,8 +378,19 @@ describe('子代理 · 路线可用性标注', () => {
     const banner = host.querySelector('.cz-sub__banner[role="status"]')!;
     expect(banner.textContent).toContain('CLI 已更新 · Codex 0.172.0 → 0.173.0、Antigravity 1.2 → 1.3');
     expect(banner.textContent).toContain('/cosyee:delegate-probe');
+    expect(banner.querySelector('.cz-sub__banner-btn')).toBeNull(); // 没给回调不显示按钮
     rerender(p, mkState({ config: { ...cfg, mode: 'native' }, agents: sampleTypes, probeStale }));
     expect(host.querySelector('.cz-sub__banner')).toBeNull();
+  });
+
+  it('CLI 已更新提示的按钮：把探测命令连同升级的后端交给新会话', () => {
+    const probeStale = [{ backend: 'codex' as const, from: '0.172.0', to: '0.173.0' }, { backend: 'agy' as const, from: '1.2', to: '1.3' }];
+    const onStartInNewSession = vi.fn();
+    mount({ state: mkState({ config: cfg, agents: sampleTypes, probeStale }), onStartInNewSession });
+    const btn = host.querySelector<HTMLButtonElement>('.cz-sub__banner-btn')!;
+    expect(btn.textContent).toContain('在新会话中探测');
+    act(() => btn.click());
+    expect(onStartInNewSession).toHaveBeenCalledWith('/cosyee:delegate-probe codex agy');
   });
 
   it('退回原生时只有一条警示，同时带默认路线原因与另外的退回原因；原生模式不提示', () => {
