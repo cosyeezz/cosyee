@@ -9,10 +9,12 @@ export interface FilePathLinkProps {
   /** 解析后的完整路径（tooltip 与打开用） */
   path: string;
   line?: number;
+  /** 覆盖默认的 files.open 行为（例如图片链接打开灯箱查看器） */
+  onOpen?: (el: HTMLElement) => void;
   children: ReactNode;
 }
 
-export function FilePathLink({ path, line, children }: FilePathLinkProps) {
+export function FilePathLink({ path, line, onOpen, children }: FilePathLinkProps) {
   const files = useFiles();
   const title = line ? `${path}:${line}` : path;
   if (!files) {
@@ -28,7 +30,7 @@ export function FilePathLink({ path, line, children }: FilePathLinkProps) {
       className="cz-filelink"
       title={title}
       data-file-path={path}
-      onClick={(e) => files.open({ path, ...(line ? { line } : {}) }, e.currentTarget)}
+      onClick={(e) => (onOpen ? onOpen(e.currentTarget) : files.open({ path, ...(line ? { line } : {}) }, e.currentTarget))}
     >
       <Icon name="file" size={14} className="cz-filelink__icon" />
       <span className="cz-filelink__text">{children}</span>

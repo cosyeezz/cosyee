@@ -38,8 +38,9 @@ import { VideoJobs } from '../ui/video/VideoJobs';
 import { SubagentOverlay } from '../ui/flow/SubagentOverlay';
 import { FlowMetaContext, defaultSkillLoader, type FlowMeta } from '../ui/flow/flowContext';
 import { DelegateContext, type DelegateActions } from '../ui/flow/delegateContext';
-import { FilesContext, type FileOpenRequest, type FilesApi } from '../ui/files/FileContext';
+import { FilesContext, type FileOpenRequest, type FilesApi, type ImageOpenRequest } from '../ui/files/FileContext';
 import { FilePreview } from '../ui/files/FilePreview';
+import { ImageViewer } from '../ui/files/ImageViewer';
 import { BrowserPanel } from '../ui/browser/BrowserPanel';
 import { TerminalPanel } from '../ui/terminal/TerminalPanel';
 import { isBrowserToggle } from '../ui/browser/input';
@@ -1534,8 +1535,21 @@ export function MainApp() {
     jumpToSession(id);
     closeEntity(false);
   }, [jumpToSession, closeEntity]);
+  /** 当前打开的图片查看器（灯箱） */
+  const [imageViewer, setImageViewer] = useState<(ImageOpenRequest & { opener: HTMLElement | null; nonce: number }) | null>(null);
+  const openImage = useCallback((req: ImageOpenRequest, opener?: HTMLElement | null) => {
+    setImageViewer((v) => ({
+      paths: req.paths,
+      index: req.index,
+      opener: opener ?? (document.activeElement as HTMLElement | null),
+      nonce: (v?.nonce ?? 0) + 1,
+    }));
+  }, []);
+  const closeImage = useCallback(() => {
+    setImageViewer(null);
+  }, []);
   // 切换会话 / 工作空间：预览属于旧会话，直接关掉
-  useEffect(() => { setPreview(null); setEntity(null); openerRef.current = null; }, [selId]);
+  useEffect(() => { setPreview(null); setEntity(null); setImageViewer(null); openerRef.current = null; }, [selId]);
 
   const filesApi = useMemo<FilesApi | null>(() => {
     if (!selId || !selDir) return null;
@@ -1543,7 +1557,9 @@ export function MainApp() {
       cwd: selDir,
       session: selId,
       open: openPreview,
+      openImage,
       platform: boot?.platform,
+      rawUrl: (path: string) => api.fileRawUrl({ session: selId, cwd: selDir, path }),
       exec: (lang, code, onOutput, signal) => api.execSnippet({ session: selId, cwd: selDir, lang, code }, onOutput, signal),
       ...(remote
         ? {
@@ -1560,7 +1576,7 @@ export function MainApp() {
             },
           }),
     };
-  }, [selId, selDir, openPreview, flash, remote, boot?.platform]);
+  }, [selId, selDir, openPreview, openImage, flash, remote, boot?.platform]);
 
   // 技能 / MCP 面板用：MCP 服务器名（解析 mcp__ 工具名）
   const mcpKey = JSON.stringify(meta?.mcpServers?.map((m) => m.name) ?? []);
@@ -1876,6 +1892,15 @@ export function MainApp() {
       />
       {preview && selId && selDir && (
         <FilePreview session={selId} cwd={selDir} path={preview.path} line={preview.line} nonce={preview.nonce} onClose={closePreview} />
+      )}
+      {imageViewer && (
+        <ImageViewer
+          key={imageViewer.nonce}
+          paths={imageViewer.paths}
+          initialIndex={imageViewer.index}
+          opener={imageViewer.opener}
+          onClose={closeImage}
+        />
       )}
       {entity && (
         <Suspense fallback={null}>

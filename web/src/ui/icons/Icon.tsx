@@ -50,7 +50,9 @@ export type IconName =
   // 订阅用量统计：趋势柱状图、警告
   | 'chart' | 'alert'
   // Markdown 编辑器：左右互换、分栏、预览
-  | 'swap-h' | 'md-split' | 'md-preview';
+  | 'swap-h' | 'md-split' | 'md-preview'
+  // 图片查看器：缩小、左箭头
+  | 'minus' | 'chevron-left';
 
 export interface IconProps {
   name: IconName;
@@ -71,6 +73,7 @@ const hasDesign = (name: string): boolean =>
 /** 输入框与菜单用的简单线条图标（设计稿未提供前的实现），16×16 画布 */
 const SIMPLE: Record<string, JSX.Element> = {
   plus: <path d="M8 3v10M3 8h10" />,
+  minus: <path d="M3 8h10" />,
   // 权限模式：自动 = 闪电；计划 = 带勾选行的清单
   'mode-auto': <path d="M9 2L3.8 9h3.7L7 14l5.2-7H8.5z" />,
   'mode-plan': (
@@ -113,6 +116,7 @@ const SIMPLE: Record<string, JSX.Element> = {
       <path d="M6.1 3.7L3.4 6.4l2.7 2.7" />
     </>
   ),
+  'chevron-left': <path d="M10 4L6 8l4 4" />,
   'chevron-right': <path d="M6 4l4 4-4 4" />,
   // 新建会话：缺一角的方框 + 铅笔
   'new-chat': (

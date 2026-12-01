@@ -1,0 +1,288 @@
+/* 会话图片查看器（灯箱）：createPortal 到 body，z-index 高于 FilePreview（120），低于菜单（1000）。
+   颜色与间距只用 tokens.css 变量；打开/关闭动效不跟随「减少动态效果」设置。 */
+
+.cz-iv {
+  position: fixed;
+  inset: 0;
+  z-index: 130;
+  outline: none;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+  overflow: hidden;
+}
+.cz-iv.is-closing {
+  pointer-events: none;
+}
+
+.cz-iv__backdrop {
+  position: absolute;
+  inset: 0;
+  background: color-mix(in srgb, var(--bg-sidebar) 86%, transparent);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  opacity: 0;
+  transition: opacity 260ms var(--ease);
+}
+.cz-iv.is-open .cz-iv__backdrop { opacity: 1; }
+.cz-iv.is-closing .cz-iv__backdrop { opacity: 0; }
+
+.cz-iv__stage {
+  position: absolute;
+  inset: 0;
+  cursor: default;
+}
+.cz-iv__stage.is-pannable { cursor: grab; }
+.cz-iv__stage.is-dragging { cursor: grabbing; }
+
+.cz-iv__img {
+  position: absolute;
+  top: 0;
+  left: 0;
+  max-width: none;
+  max-height: none;
+  display: block;
+  transform-origin: 0 0;
+  will-change: transform;
+  box-shadow: var(--shadow);
+  border-radius: 2px;
+  -webkit-user-drag: none;
+}
+.cz-iv__img.is-anim-flip {
+  transition: transform 260ms var(--ease), opacity 260ms var(--ease);
+}
+.cz-iv__img.is-anim-zoom {
+  transition: transform 180ms var(--ease);
+}
+.cz-iv__img.is-pixelated {
+  image-rendering: pixelated;
+}
+.cz-iv__img.is-hidden {
+  opacity: 0;
+}
+
+/* 磨砂胶囊底 */
+.cz-iv__pill {
+  background: var(--mat-pop);
+  backdrop-filter: var(--mat-blur);
+  -webkit-backdrop-filter: var(--mat-blur);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--mat-hi), var(--shadow);
+  color: var(--text);
+  pointer-events: auto;
+}
+
+/* 顶部：左文件名、右序号 */
+.cz-iv__top {
+  position: absolute;
+  top: var(--sp-4);
+  left: var(--sp-4);
+  right: var(--sp-4);
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(-6px);
+  transition: opacity 220ms var(--ease), transform 220ms var(--ease);
+}
+.cz-iv.is-open .cz-iv__top {
+  opacity: 1;
+  transform: translateY(0);
+}
+.cz-iv.is-closing .cz-iv__top {
+  opacity: 0;
+  transform: translateY(-6px);
+}
+
+.cz-iv__name {
+  min-width: 0;
+  max-width: min(460px, 70vw);
+  padding: 6px var(--sp-3);
+  border-radius: 999px;
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--text);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.cz-iv__counter {
+  flex: none;
+  padding: 6px var(--sp-3);
+  border-radius: 999px;
+  font-size: var(--fs-xs);
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-2);
+}
+
+/* 多图左右切换箭头 */
+.cz-iv__nav {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 2;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  color: var(--text);
+  opacity: 0;
+  transition: opacity 220ms var(--ease), background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.cz-iv__nav.is-prev { left: var(--sp-4); }
+.cz-iv__nav.is-next { right: var(--sp-4); }
+.cz-iv.is-open .cz-iv__nav { opacity: 1; }
+.cz-iv.is-open .cz-iv__nav:disabled { opacity: .32; cursor: default; }
+.cz-iv__nav:hover:not(:disabled) { background: var(--bg-hover); }
+.cz-iv__nav:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* 底部居中毛玻璃胶囊工具栏 */
+.cz-iv__bar {
+  position: absolute;
+  left: 50%;
+  bottom: var(--sp-4);
+  transform: translateX(-50%) translateY(8px);
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  max-width: calc(100vw - var(--sp-4));
+  padding: 4px 6px;
+  border-radius: 999px;
+  opacity: 0;
+  transition: opacity 220ms var(--ease), transform 220ms var(--ease);
+}
+.cz-iv.is-open .cz-iv__bar {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
+}
+.cz-iv.is-closing .cz-iv__bar {
+  opacity: 0;
+  transform: translateX(-50%) translateY(8px);
+}
+
+.cz-iv__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  min-width: 32px;
+  height: 32px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--fs-xs);
+  line-height: 1;
+  cursor: pointer;
+  text-decoration: none;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+a.cz-iv__btn,
+a.cz-iv__btn:visited { color: var(--text-2); text-decoration: none; }
+.cz-iv__btn:hover:not(:disabled),
+a.cz-iv__btn:hover { background: var(--bg-hover); color: var(--text); }
+.cz-iv__btn:focus-visible,
+a.cz-iv__btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.cz-iv__btn:disabled { opacity: .35; cursor: default; }
+.cz-iv__btn.is-active { background: var(--bg-active); color: var(--text); }
+
+.cz-iv__pct {
+  min-width: 52px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  color: var(--text);
+}
+.cz-iv__one {
+  min-width: 36px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+}
+.cz-iv__sep {
+  width: 1px;
+  height: 16px;
+  margin: 0 3px;
+  background: var(--border-strong);
+  flex: none;
+}
+
+/* 加载中 / 加载失败状态 */
+.cz-iv__state {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-4) var(--sp-5);
+  border-radius: var(--r-lg);
+  text-align: center;
+  max-width: min(360px, calc(100vw - var(--sp-6)));
+}
+.cz-iv__spinner {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 2px solid var(--border-strong);
+  border-top-color: var(--text);
+  animation: cz-iv-spin 700ms linear infinite;
+}
+@keyframes cz-iv-spin {
+  to { transform: rotate(360deg); }
+}
+.cz-iv__state-text {
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+}
+.cz-iv__state.is-error .cz-iv__state-text {
+  color: var(--danger);
+}
+.cz-iv__fallback {
+  height: 32px;
+  padding: 0 var(--sp-3);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  background: var(--bg-elev);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-xs);
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease);
+}
+.cz-iv__fallback:hover { background: var(--bg-hover); }
+.cz-iv__fallback:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* 窄屏适配：工具栏与边栏留白更紧凑，避免 390px 溢出 */
+@media (max-width: 520px) {
+  .cz-iv__top { top: var(--sp-3); left: var(--sp-3); right: var(--sp-3); }
+  .cz-iv__bar { bottom: var(--sp-3); padding: 3px 5px; gap: 1px; }
+  .cz-iv__nav.is-prev { left: var(--sp-2); }
+  .cz-iv__nav.is-next { right: var(--sp-2); }
+  .cz-iv__pct { min-width: 44px; padding: 0 4px; }
+  .cz-iv__one { min-width: 32px; padding: 0 4px; }
+  .cz-iv__sep { margin: 0 2px; }
+}
+
+/* 触屏热区 ≥44px */
+@media (hover: none), (pointer: coarse) {
+  .cz-iv__btn { min-width: 44px; min-height: 44px; padding: 0 4px; }
+  .cz-iv__pct { min-width: 48px; }
+  .cz-iv__one { min-width: 44px; }
+  .cz-iv__nav { width: 44px; height: 44px; }
+  .cz-iv__fallback { min-height: 44px; padding: 0 var(--sp-4); }
+}

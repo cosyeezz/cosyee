@@ -60,3 +60,39 @@
 .cz-codepath { cursor: pointer; }
 .cz-codepath:hover { text-decoration: underline; text-underline-offset: 2px; }
 .cz-codepath:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* 会话里的图片缩略图：段落 / 列表项文字下方排一行；固定高度、宽度随图片比例，过宽时按比例留边 */
+.cz-thumbs { display: flex; flex-wrap: wrap; gap: var(--sp-2); margin: var(--sp-2) 0 var(--sp-3); }
+.cz-thumbs:empty { display: none; }
+/* 紧跟段落：和段落下边距折叠后间距为 --sp-2 */
+p + .cz-thumbs { margin-top: calc(var(--sp-2) - var(--sp-3)); }
+li > .cz-thumbs { margin: var(--sp-1) 0 var(--sp-2); }
+.cz-flow__md > .cz-thumbs:last-child { margin-bottom: 0; }
+.cz-thumb {
+  display: block;
+  height: 120px;
+  min-width: 72px;
+  max-width: min(320px, 100%);
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--bg-elev);
+  overflow: hidden;
+  cursor: zoom-in;
+  transition: border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
+}
+.cz-thumb img {
+  display: block;
+  width: auto;
+  height: 100%;
+  max-width: 100%;
+  object-fit: contain;
+  opacity: 0;
+  transition: opacity 180ms var(--ease);
+}
+.cz-thumb.is-loaded img { opacity: 1; }
+.cz-thumb:hover { border-color: var(--border-strong); box-shadow: 0 2px 8px rgb(0 0 0 / .12); }
+.cz-thumb:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (max-width: 520px) {
+  .cz-thumb { height: 96px; max-width: min(240px, 100%); }
+}

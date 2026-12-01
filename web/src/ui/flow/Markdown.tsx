@@ -1,7 +1,7 @@
 // Markdown 渲染：remark-gfm + rehype-highlight；代码块带语言标签和复制按钮。
 // 本地路径：链接里的本地文件路径渲染成 FilePathLink（点击打开预览浮窗）；行内代码里的路径保持代码样式，悬停显示完整路径，点击同样打开预览浮窗；
 // 远程链接只放行 http / https / mailto，其它（javascript: 等）退化成纯文本；http(s) 链接默认在内置浏览器面板里打开（ui/browser/links.ts）。
-import { createContext, isValidElement, memo, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { Children, createContext, isValidElement, memo, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import ReactMarkdown, { defaultUrlTransform, type Components, type UrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import rehypeHighlight from 'rehype-highlight';
@@ -10,6 +10,7 @@ import { copyText } from '../../core/browser';
 import { openInBrowserPanel } from '../browser/links';
 import { useFiles } from '../files/FileContext';
 import { FilePathLink } from '../files/FilePathLink';
+import { ImageThumbs, imageGroup, isImagePath } from '../files/ImageThumbs';
 
 const remarkPlugins = [remarkGfm];
 const rehypePlugins: any[] = [[rehypeHighlight, { ignoreMissing: true }]];
@@ -36,8 +37,12 @@ function MdLink({ children, href }: { children?: ReactNode; href?: string }) {
   const baseFile = useContext(BaseFileContext);
   const link = href ? localFileLink(href) : null;
   if (link) {
+    const resolved = fullPath(link.path, files?.cwd, baseFile);
+    const onOpen = files?.rawUrl && files.openImage && !link.line && isImagePath(link.path)
+      ? (el: HTMLElement) => files.openImage!(imageGroup(el, resolved), el)
+      : undefined;
     return (
-      <FilePathLink path={fullPath(link.path, files?.cwd, baseFile)} line={link.line}>
+      <FilePathLink path={resolved} line={link.line} onOpen={onOpen}>
         {children}
       </FilePathLink>
     );
@@ -51,6 +56,38 @@ function MdLink({ children, href }: { children?: ReactNode; href?: string }) {
   }
   return <span>{children}</span>;
 }
+
+/** 语法树节点（只用到这几个字段，免得引入 hast 类型依赖） */
+interface HastNode { type: string; tagName?: string; properties?: { href?: unknown }; children?: HastNode[] }
+
+/** 块里不往下找的子元素：嵌套列表 / 段落各自显示自己的缩略图，代码里的不算链接 */
+const THUMB_STOP = new Set(['ul', 'ol', 'li', 'p', 'pre', 'code', 'table', 'blockquote']);
+
+function imageHrefs(node: HastNode | undefined, out: string[] = []): string[] {
+  for (const c of node?.children ?? []) {
+    if (c.type !== 'element' || THUMB_STOP.has(c.tagName ?? '')) continue;
+    if (c.tagName === 'a' && typeof c.properties?.href === 'string') out.push(c.properties.href);
+    else imageHrefs(c, out);
+  }
+  return out;
+}
+
+/** 段落 / 列表项里直接提到的本地图片链接 → 文字下方的缩略图（按完整路径去重） */
+function BlockThumbs({ node }: { node?: HastNode }) {
+  const files = useFiles();
+  const baseFile = useContext(BaseFileContext);
+  if (!files?.rawUrl) return null;
+  const paths: string[] = [];
+  for (const href of imageHrefs(node)) {
+    const link = localFileLink(href);
+    if (!link || !isImagePath(link.path)) continue;
+    const p = fullPath(link.path, files.cwd, baseFile);
+    if (!paths.includes(p)) paths.push(p);
+  }
+  return <ImageThumbs paths={paths} />;
+}
+
+const isNestedList = (c: ReactNode) => isValidElement(c) && (c.type === 'ul' || c.type === 'ol');
 
 /** 开头像路径但不当路径的行内代码：只有一段的根路径（`/compact` 多半是斜杠命令）、带选项的命令行（`./run.sh --watch`） */
 const NOT_A_PATH = /^\/[^/\\]*$|\s--?[A-Za-z]/;
@@ -317,6 +354,28 @@ const components: Components = {
   },
   a({ children, href }) {
     return <MdLink href={href}>{children}</MdLink>;
+  },
+  p({ children, node }) {
+    return (
+      <>
+        <p>{children}</p>
+        <BlockThumbs node={node as HastNode | undefined} />
+      </>
+    );
+  },
+  li({ children, node, className }) {
+    // 缩略图放在本项文字之后、嵌套列表之前
+    const kids = Children.toArray(children);
+    const at = kids.findIndex(isNestedList);
+    const head = at < 0 ? kids : kids.slice(0, at);
+    const tail = at < 0 ? [] : kids.slice(at);
+    return (
+      <li className={className}>
+        {head}
+        <BlockThumbs node={node as HastNode | undefined} />
+        {tail}
+      </li>
+    );
   },
   code({ children, className }) {
     // 围栏代码块（带 language-/hljs 类，或含换行）原样输出，由上面的 pre 包装

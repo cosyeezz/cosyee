@@ -9,6 +9,13 @@ export interface FileOpenRequest {
   line?: number;
 }
 
+export interface ImageOpenRequest {
+  /** 同组全部图片路径 */
+  paths: string[];
+  /** 当前要打开的序号（0 起） */
+  index: number;
+}
+
 export interface FilesApi {
   /** 当前会话的工作目录：相对路径据此解析出完整路径（只用于展示，真正的授权在服务端） */
   cwd: string;
@@ -26,6 +33,10 @@ export interface FilesApi {
   openLocal?: (path: string) => void;
   /** 下载地址；只有远程连接才有，本机用 openLocal */
   downloadUrl?: (path: string) => string;
+  /** 图片原始内容地址（<img src>）：会话里的图片链接据此显示缩略图；没有时不显示 */
+  rawUrl?: (path: string) => string;
+  /** 打开图片查看器（灯箱）；有 rawUrl 时点击缩略图或 Markdown 图片链接走这里 */
+  openImage?: (req: ImageOpenRequest, opener?: HTMLElement | null) => void;
   /** 服务端平台（决定哪些代码块语言能运行，例如 cmd 只在 Windows 上） */
   platform?: string;
   /** 在会话工作目录里运行代码块（远程连接也有：输出回显在页面上）；不限时，输出逐块交给 onOutput，signal 中止即停止 */
