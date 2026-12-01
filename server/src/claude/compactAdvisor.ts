@@ -4,7 +4,14 @@
 const TTL_5M_MS = 5 * 60 * 1000;
 const TTL_1H_MS = 60 * 60 * 1000;
 const FIRST_THRESHOLD_PCT = 65;
+/** 首档上限：大窗口（如 1M）按比例算会到几十万才提醒，封顶到 15 万 */
+const FIRST_THRESHOLD_MAX = 150_000;
 const STEP_THRESHOLD_PCT = 13;
+
+/** 首档阈值：min(基准的 65%, 15 万) */
+function firstThreshold(base: number): number {
+  return Math.min((FIRST_THRESHOLD_PCT / 100) * base, FIRST_THRESHOLD_MAX);
+}
 
 export interface CompactLimits {
   autoAt: number | null;
@@ -50,7 +57,7 @@ export class CompactAdvisor {
   }
 
   /**
-   * 检查是否跨过新的提醒档位（k=0,1,2... 对应 (0.65 + 0.13k) × base）。
+   * 检查是否跨过新的提醒档位（k=0,1,2... 对应 min(0.65 × base, 15 万) + 0.13k × base）。
    * 若已有待执行的压缩请求、或无法取得窗口上限、或未跨过新档位，返回 null。
    */
   reminder(): string | null {
@@ -62,7 +69,7 @@ export class CompactAdvisor {
 
     let highest = -1;
     for (let k = 0; ; k++) {
-      const threshold = ((FIRST_THRESHOLD_PCT + STEP_THRESHOLD_PCT * k) / 100) * base;
+      const threshold = firstThreshold(base) + (STEP_THRESHOLD_PCT / 100) * base * k;
       if (this._used >= threshold) highest = k;
       else break;
     }
@@ -121,8 +128,7 @@ export class CompactAdvisor {
     if (!lim) return false;
     const base = lim.autoAt ?? lim.window;
     if (base <= 0) return false;
-    const firstThreshold = (FIRST_THRESHOLD_PCT / 100) * base;
-    return this._used >= firstThreshold && this.lastAt > 0 && (this.now() - this.lastAt > this._ttlMs || resetPending);
+    return this._used >= firstThreshold(base) && this.lastAt > 0 && (this.now() - this.lastAt > this._ttlMs || resetPending);
   }
 
   get used(): number {

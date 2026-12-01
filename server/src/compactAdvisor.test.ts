@@ -181,4 +181,20 @@ describe('CompactAdvisor', () => {
     now += 50 * 60 * 1000 + 1;
     expect(adv.shouldPreCompact(false)).toBe(true);
   });
+  it('大窗口首档封顶 15 万，后续仍按基准的 13% 递增；预压缩同样以 15 万为首档', () => {
+    const adv = new CompactAdvisor({ limits: () => ({ autoAt: 967_000, window: 1_000_000 }) });
+    adv.observeAssistant({ input_tokens: 149_999 });
+    expect(adv.reminder()).toBeNull();
+    expect(adv.shouldPreCompact(true)).toBe(false);
+
+    adv.observeAssistant({ input_tokens: 150_000 });
+    expect(adv.reminder()).toContain('Context: 150k of 1000k tokens used.');
+    expect(adv.shouldPreCompact(true)).toBe(true);
+
+    // 下一档 = 150_000 + 0.13 * 967_000 = 275_710
+    adv.observeAssistant({ input_tokens: 275_700 });
+    expect(adv.reminder()).toBeNull();
+    adv.observeAssistant({ input_tokens: 275_710 });
+    expect(adv.reminder()).toBe('Context: 276k of 1000k tokens used. request_compaction remains available.');
+  });
 });
