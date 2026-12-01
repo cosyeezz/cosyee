@@ -766,7 +766,7 @@ fn build_staged(cfg: &HostConfig) -> Result<(), String> {
     source::pack_staged(dir, &log_line)
 }
 
-/// 切换暂存的新版本并按需启动；启动失败自动回退上一版（或刚切到源码模式时回退安装包入口）并重新启动。
+/// 切换暂存的新版本并按需启动；切换或启动失败时自动回退/按原版本（或安装包入口）重新启动。
 fn activate_staged_with(
     dir: &Path,
     should_start: bool,
@@ -775,7 +775,30 @@ fn activate_staged_with(
     commit_fn: impl FnOnce(&Path) -> Result<(), String>,
     log_fn: &dyn Fn(String),
 ) -> Result<(), String> {
-    source::swap_staged(dir)?;
+    if let Err(swap_err) = source::swap_staged(dir) {
+        if !should_start {
+            return Err(swap_err);
+        }
+        log_fn(format!("切换到新版本失败：{swap_err}"));
+        log_fn("正在按原版本重新启动…".into());
+        let prev_entry = if source::server_entry(dir).is_file() {
+            Ok(source::server_entry(dir))
+        } else if let Some(fb) = fallback_entry.filter(|p| p.is_file()) {
+            Ok(fb)
+        } else {
+            Err("没有可启动的原版本".to_string())
+        };
+        return match prev_entry.and_then(|e| start_fn(&e)) {
+            Ok(()) => {
+                log_fn("已按原版本重新启动".into());
+                Err(format!("切换到新版本失败，已按原版本重新启动：{swap_err}"))
+            }
+            Err(restart_err) => {
+                log_fn(format!("按原版本重新启动也失败：{restart_err}"));
+                Err(format!("切换到新版本失败：{swap_err}；按原版本重新启动也失败：{restart_err}"))
+            }
+        };
+    }
     if !should_start {
         return commit_fn(dir);
     }
@@ -2076,6 +2099,96 @@ mod tests {
         assert!(!started);
         assert!(committed);
         assert_eq!(std::fs::read_to_string(source::server_entry(&src)).unwrap(), "v2");
+    }
+
+    #[test]
+    fn activate_staged_restarts_original_when_swap_fails_and_should_start() {
+        let t = config::testutil::TempDir::new("activate-swap-fail-start");
+        let src = t.0.join("src");
+        std::fs::create_dir_all(source::dist_dir(&src)).unwrap();
+        std::fs::write(source::server_entry(&src), "v1").unwrap();
+        // 故意不建 staged_dir，触发 swap_staged 失败
+
+        let mut started_paths = Vec::new();
+        let mut committed = false;
+        let logs = std::cell::RefCell::new(Vec::new());
+        let err = activate_staged_with(
+            &src,
+            true,
+            None,
+            |entry| {
+                started_paths.push(entry.to_path_buf());
+                Ok(())
+            },
+            |_| {
+                committed = true;
+                Ok(())
+            },
+            &|line| logs.borrow_mut().push(line),
+        )
+        .unwrap_err();
+
+        assert!(err.contains("已按原版本重新启动"), "{err}");
+        assert!(!committed, "swap 失败时不应该 commit");
+        assert_eq!(started_paths, vec![source::server_entry(&src)]);
+        assert!(logs.borrow().iter().any(|l| l.contains("已按原版本重新启动")));
+    }
+
+    #[test]
+    fn activate_staged_reports_both_errors_when_swap_and_restart_both_fail() {
+        let t = config::testutil::TempDir::new("activate-swap-restart-fail");
+        let src = t.0.join("src");
+        let pkg_entry = t.0.join("pkg").join("server.mjs");
+        std::fs::create_dir_all(pkg_entry.parent().unwrap()).unwrap();
+        std::fs::write(&pkg_entry, "pkg-v1").unwrap();
+        // 无 dist 且无 staged：swap 失败后应尝试 fallback_entry
+
+        let mut started_paths = Vec::new();
+        let err = activate_staged_with(
+            &src,
+            true,
+            Some(pkg_entry.clone()),
+            |entry| {
+                started_paths.push(entry.to_path_buf());
+                Err("old restart boom".into())
+            },
+            |_| Ok(()),
+            &|_| {},
+        )
+        .unwrap_err();
+
+        assert_eq!(started_paths, vec![pkg_entry]);
+        assert!(err.contains("切换到新版本失败") && err.contains("old restart boom"), "{err}");
+    }
+
+    #[test]
+    fn activate_staged_does_not_start_when_swap_fails_and_should_not_start() {
+        let t = config::testutil::TempDir::new("activate-swap-fail-stopped");
+        let src = t.0.join("src");
+        std::fs::create_dir_all(source::dist_dir(&src)).unwrap();
+        std::fs::write(source::server_entry(&src), "v1").unwrap();
+
+        let mut started = false;
+        let mut committed = false;
+        let err = activate_staged_with(
+            &src,
+            false,
+            None,
+            |_| {
+                started = true;
+                Ok(())
+            },
+            |_| {
+                committed = true;
+                Ok(())
+            },
+            &|_| {},
+        )
+        .unwrap_err();
+
+        assert!(!started);
+        assert!(!committed);
+        assert!(!err.contains("已按原版本重新启动"), "{err}");
     }
 
     #[test]

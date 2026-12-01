@@ -929,6 +929,28 @@ pub fn pack_staged(dir: &Path, log: Log) -> Result<(), String> {
     Ok(())
 }
 
+fn is_transient_fs_err(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::PermissionDenied
+        || (cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32)))
+}
+
+/// 目录改名 / 删除在 Windows 上可能因残留子进程或杀毒短暂占用被拒（PermissionDenied / os error 5、32），
+/// 逐步加大间隔重试（总计约 10 秒），其它错误立即返回。
+fn retry_fs_op(mut op: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    const DELAYS_MS: &[u64] = &[50, 100, 200, 350, 500, 800, 1000, 1500, 2000, 3500];
+    let mut attempt = 0;
+    loop {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(e) if is_transient_fs_err(&e) && attempt < DELAYS_MS.len() => {
+                std::thread::sleep(Duration::from_millis(DELAYS_MS[attempt]));
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// dist → cosyee-server.prev（先删旧 prev），next → dist；没有现有 dist 时直接 next → dist。
 pub fn swap_staged(dir: &Path) -> Result<(), String> {
     let dist = dist_dir(dir);
@@ -938,16 +960,19 @@ pub fn swap_staged(dir: &Path) -> Result<(), String> {
         return Err("没有已编译的新版本可供切换（先执行编译）".into());
     }
     if prev.exists() {
-        std::fs::remove_dir_all(&prev).map_err(|e| format!("无法删除旧备份 {}：{e}", prev.display()))?;
+        retry_fs_op(|| std::fs::remove_dir_all(&prev))
+            .map_err(|e| format!("无法删除旧备份 {}：{e}", prev.display()))?;
     }
     if dist.exists() {
-        std::fs::rename(&dist, &prev).map_err(|e| format!("无法备份当前版本 {}：{e}", dist.display()))?;
-        if let Err(e) = std::fs::rename(&next, &dist) {
-            let _ = std::fs::rename(&prev, &dist);
+        retry_fs_op(|| std::fs::rename(&dist, &prev))
+            .map_err(|e| format!("无法备份当前版本 {}：{e}", dist.display()))?;
+        if let Err(e) = retry_fs_op(|| std::fs::rename(&next, &dist)) {
+            let _ = retry_fs_op(|| std::fs::rename(&prev, &dist));
             return Err(format!("无法切换到新版本：{e}"));
         }
     } else {
-        std::fs::rename(&next, &dist).map_err(|e| format!("无法切换到新版本：{e}"))?;
+        retry_fs_op(|| std::fs::rename(&next, &dist))
+            .map_err(|e| format!("无法切换到新版本：{e}"))?;
     }
     Ok(())
 }
@@ -959,13 +984,17 @@ pub fn rollback_staged(dir: &Path) -> Result<bool, String> {
     let prev = prev_dir(dir);
     let failed = failed_dir(dir);
     if dist.exists() {
-        let _ = std::fs::remove_dir_all(&failed);
-        if std::fs::rename(&dist, &failed).is_err() {
-            std::fs::remove_dir_all(&dist).map_err(|e| format!("无法移除启动失败的新版本 {}：{e}", dist.display()))?;
+        if failed.exists() {
+            let _ = retry_fs_op(|| std::fs::remove_dir_all(&failed));
+        }
+        if retry_fs_op(|| std::fs::rename(&dist, &failed)).is_err() {
+            retry_fs_op(|| std::fs::remove_dir_all(&dist))
+                .map_err(|e| format!("无法移除启动失败的新版本 {}：{e}", dist.display()))?;
         }
     }
     if prev.exists() {
-        std::fs::rename(&prev, &dist).map_err(|e| format!("无法还原上一版 {}：{e}", prev.display()))?;
+        retry_fs_op(|| std::fs::rename(&prev, &dist))
+            .map_err(|e| format!("无法还原上一版 {}：{e}", prev.display()))?;
         Ok(true)
     } else {
         Ok(false)
@@ -1280,5 +1309,33 @@ mod tests {
 
         assert!(swap_staged(&src).is_err());
         assert_eq!(std::fs::read_to_string(server_entry(&src)).unwrap(), "v1");
+    }
+
+    #[test]
+    fn retry_fs_op_does_not_retry_non_transient_errors_and_retries_permission_denied() {
+        let t = TempDir::new("retry-fs-op");
+        let missing = t.0.join("does-not-exist");
+        let dest = t.0.join("dest");
+
+        let mut non_transient_calls = 0;
+        let err = retry_fs_op(|| {
+            non_transient_calls += 1;
+            std::fs::rename(&missing, &dest)
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(non_transient_calls, 1, "非瞬时错误应立即返回而不重试");
+
+        let mut transient_calls = 0;
+        retry_fs_op(|| {
+            transient_calls += 1;
+            if transient_calls < 3 {
+                Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "busy"))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(transient_calls, 3);
     }
 }
