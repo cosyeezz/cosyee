@@ -15,12 +15,6 @@ if (typeof globalThis.ResizeObserver === 'undefined') {
     disconnect() {}
   } as unknown as typeof ResizeObserver;
 }
-if (typeof Range !== 'undefined' && !Range.prototype.getClientRects) {
-  Range.prototype.getClientRects = (() => []) as unknown as typeof Range.prototype.getClientRects;
-}
-if (typeof Range !== 'undefined' && !Range.prototype.getBoundingClientRect) {
-  Range.prototype.getBoundingClientRect = (() => ({ top: 0, bottom: 20, left: 0, right: 100, width: 100, height: 20, x: 0, y: 0, toJSON: () => ({}) })) as unknown as typeof Range.prototype.getBoundingClientRect;
-}
 
 let root: Root | null = null;
 let host: HTMLElement | null = null;
@@ -65,20 +59,31 @@ function setupMockHighlights() {
   };
 }
 
+function makeRect(left: number, top: number, right: number, bottom: number): DOMRect {
+  return {
+    left, top, right, bottom,
+    width: right - left, height: bottom - top,
+    x: left, y: top,
+    toJSON: () => ({}),
+  } as DOMRect;
+}
+
 afterEach(() => {
   act(() => root?.unmount());
   host?.remove();
   root = null;
   host = null;
+  window.getSelection()?.removeAllRanges();
+  vi.restoreAllMocks();
 });
 
-describe('ReplyMarks 高亮、页边图标与反向跳转', () => {
-  it('同时渲染已发出与草稿态标记，点击分别触发跳转和聚焦引用卡片，卸载清理 highlights', () => {
+describe('ReplyMarks 无图标下划线高亮、命中交互与键盘可达', () => {
+  it('渲染高亮与 sr-only 按钮，悬停/点击命中并区分拖选与交互子元素，卸载清理状态', () => {
     const hl = setupMockHighlights();
     const onFocusDraftQuote = vi.fn();
     const onJumpReply = vi.fn();
     const turns: Turn[] = [
-      makeTurn('t1', 'u1', '问题1', '第一句被已发回复引用，第二句正在草稿回复中。'),
+      makeTurn('t1', 'u1', '问题1', '第一句被已发回复引用，第二句正在草稿回复中，含 `code`。'),
       makeTurn('t2', 'u2', '> 第一句被已发回复引用\n\n我的回复', '好的'),
     ];
     const replies: ReplyMap = {
@@ -87,6 +92,17 @@ describe('ReplyMarks 高亮、页边图标与反向跳转', () => {
     const draftQuotes: QuoteReply[] = [
       { quote: '第二句正在草稿回复中', reply: '草稿', source: { msgId: 'u1', exact: '第二句正在草稿回复中' } },
     ];
+
+    // 按 Range 内容返回不同矩形，方便精确测试命中与行尾空白防误判
+    const origGetRects = Range.prototype.getClientRects;
+    Range.prototype.getClientRects = function () {
+      const txt = this.toString();
+      if (txt === '第一句被已发回复引用') return [makeRect(10, 20, 110, 40)] as unknown as DOMRectList;
+      if (txt === '第二句正在草稿回复中') return [makeRect(130, 20, 240, 40)] as unknown as DOMRectList;
+      return [] as unknown as DOMRectList;
+    };
+    const origRaf = window.requestAnimationFrame;
+    window.requestAnimationFrame = (cb: FrameRequestCallback) => { cb(performance.now()); return 1; };
 
     host = document.createElement('div');
     document.body.appendChild(host);
@@ -103,101 +119,156 @@ describe('ReplyMarks 高亮、页边图标与反向跳转', () => {
       );
     });
 
+    // 无可见气泡按钮，仅保留视觉隐藏的 sr-only 按钮
+    expect(host.querySelector('.cz-reply-mark')).toBeNull();
+    const srBtns = [...host.querySelectorAll<HTMLButtonElement>('.cz-reply-sr')];
+    expect(srBtns).toHaveLength(2);
+    expect(srBtns.map((b) => b.getAttribute('aria-label'))).toEqual([
+      '已回复，点击查看回复',
+      '回复草稿，点击编辑',
+    ]);
     expect(hl.map.has('cz-reply-sent')).toBe(true);
     expect(hl.map.has('cz-reply-draft')).toBe(true);
 
-    const sentBtn = host.querySelector<HTMLButtonElement>('.cz-reply-mark--sent')!;
-    const draftBtn = host.querySelector<HTMLButtonElement>('.cz-reply-mark--draft')!;
-    expect(sentBtn).not.toBeNull();
-    expect(draftBtn).not.toBeNull();
-    expect(sentBtn.querySelector('.icon-comment')).not.toBeNull();
-    expect(draftBtn.querySelector('.icon-comment')).not.toBeNull();
-    expect(sentBtn.title).toBe('已回复，点击查看');
-    expect(draftBtn.title).toBe('回复中（草稿）');
+    const answer = host.querySelector<HTMLElement>('.cz-flow__answer')!;
+    const p = answer.querySelector('p')!;
+    const textNode = p.firstChild as Text;
+    answer.setAttribute('title', '原提示');
 
-    // 同位置两个气泡应向左错开 14px，不再纵向下移
-    const top1 = parseInt(sentBtn.style.top, 10);
-    const top2 = parseInt(draftBtn.style.top, 10);
-    const left1 = parseInt(sentBtn.style.left, 10);
-    const left2 = parseInt(draftBtn.style.left, 10);
-    expect(top1).toBe(top2);
-    expect(Math.abs(left2 - left1)).toBeGreaterThanOrEqual(14);
-    expect(Math.min(left1, left2)).toBeLessThan(Math.max(left1, left2));
+    // 模拟 caretPositionFromPoint（行尾空白 x=300 也故意返回 endOffset，验证 rect 校验拦截误判）
+    const origCaret = document.caretPositionFromPoint;
+    document.caretPositionFromPoint = ((x: number) => {
+      if (x <= 110) return { offsetNode: textNode, offset: 3, getClientRect: () => null };
+      if (x <= 240) return { offsetNode: textNode, offset: 14, getClientRect: () => null };
+      return { offsetNode: textNode, offset: 19, getClientRect: () => null };
+    }) as typeof document.caretPositionFromPoint;
 
-    act(() => sentBtn.click());
-    expect(onJumpReply).toHaveBeenCalledWith('u2');
+    try {
+      // 悬停命中已发标记
+      act(() => {
+        p.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 50, clientY: 30 }));
+      });
+      expect(answer.classList.contains('cz-flow__answer--reply-hit')).toBe(true);
+      expect(answer.getAttribute('title')).toBe('已回复，点击查看回复');
+      expect(hl.map.has('cz-reply-hover')).toBe(true);
+      expect(hl.map.get('cz-reply-hover')!.ranges[0]!.toString()).toBe('第一句被已发回复引用');
 
-    act(() => draftBtn.click());
-    expect(onFocusDraftQuote).toHaveBeenCalledWith(0);
+      // 移到行尾空白（caretPosition 仍在末尾，但超出 rect）→ 清除悬停并还原原 title
+      act(() => {
+        p.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 300, clientY: 30 }));
+      });
+      expect(answer.classList.contains('cz-flow__answer--reply-hit')).toBe(false);
+      expect(answer.getAttribute('title')).toBe('原提示');
+      expect(hl.map.has('cz-reply-hover')).toBe(false);
 
-    // hover / focus 图标时临时加深对应原文（cz-reply-hover），离开恢复，不影响其它图标
-    act(() => {
-      draftBtn.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
-    });
-    expect(hl.map.has('cz-reply-hover')).toBe(true);
-    expect(hl.map.get('cz-reply-hover')!.ranges).toHaveLength(1);
-    expect(hl.map.get('cz-reply-hover')!.ranges[0]!.toString()).toBe('第二句正在草稿回复中');
-    expect(hl.map.get('cz-reply-hover')!.priority!).toBeGreaterThan(hl.map.get('cz-reply-draft')!.priority!);
-    act(() => {
-      draftBtn.dispatchEvent(new MouseEvent('mouseout', { bubbles: true }));
-    });
-    expect(hl.map.has('cz-reply-hover')).toBe(false);
+      // 点击已发标记 → 跳到回复消息；点击草稿标记 → 聚焦引用卡片
+      act(() => {
+        p.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 50, clientY: 30 }));
+      });
+      expect(onJumpReply).toHaveBeenCalledWith('u2');
 
-    act(() => {
-      sentBtn.focus();
-    });
-    expect(hl.map.has('cz-reply-hover')).toBe(true);
-    expect(hl.map.get('cz-reply-hover')!.ranges[0]!.toString()).toBe('第一句被已发回复引用');
-    act(() => {
-      sentBtn.blur();
-    });
-    expect(hl.map.has('cz-reply-hover')).toBe(false);
+      act(() => {
+        p.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 180, clientY: 30 }));
+      });
+      expect(onFocusDraftQuote).toHaveBeenCalledWith(0);
 
-    // 反向跳转：点击 UserMessage 的 .cz-flow__qpart 滚动并触发 cz-reply-flash（最高优先级）
-    const scrollSpy = vi.fn();
-    Element.prototype.scrollIntoView = scrollSpy;
-    const qpart = host.querySelector<HTMLElement>('.cz-flow__qpart.is-link')!;
-    expect(qpart).not.toBeNull();
-    expect(qpart.getAttribute('role')).toBe('button');
-    act(() => qpart.click());
-    expect(scrollSpy).toHaveBeenCalledWith(expect.objectContaining({ block: 'center' }));
-    expect(hl.map.has('cz-reply-flash')).toBe(true);
-    expect(hl.map.get('cz-reply-flash')!.priority!).toBeGreaterThan(hl.map.get('cz-reply-sent')!.priority!);
+      // 点击落在 <code> 内不触发跳转
+      const codeEl = answer.querySelector('code')!;
+      act(() => {
+        codeEl.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 50, clientY: 30 }));
+      });
+      expect(onJumpReply).toHaveBeenCalledTimes(1);
 
-    // 卸载清理 highlights
-    act(() => root!.unmount());
-    root = null;
-    expect(hl.map.has('cz-reply-sent')).toBe(false);
-    expect(hl.map.has('cz-reply-draft')).toBe(false);
-    expect(hl.map.has('cz-reply-hover')).toBe(false);
-    expect(hl.map.has('cz-reply-flash')).toBe(false);
-    hl.restore();
+      // 非折叠选区（用户刚拖选完文字）点击不触发跳转
+      const selRange = document.createRange();
+      selRange.setStart(textNode, 0);
+      selRange.setEnd(textNode, 4);
+      const sel = window.getSelection()!;
+      sel.removeAllRanges();
+      sel.addRange(selRange);
+      act(() => {
+        p.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 50, clientY: 30 }));
+      });
+      expect(onJumpReply).toHaveBeenCalledTimes(1);
+      sel.removeAllRanges();
+
+      // 键盘 Tab 聚焦 sr-only 按钮 → 触发 hover 高亮与 data-reply-focus；激活触发跳转
+      act(() => srBtns[1]!.focus());
+      expect(hl.map.has('cz-reply-hover')).toBe(true);
+      expect(hl.map.get('cz-reply-hover')!.ranges[0]!.toString()).toBe('第二句正在草稿回复中');
+      expect(document.documentElement.dataset.replyFocus).toBe('1');
+      act(() => srBtns[1]!.click());
+      expect(onFocusDraftQuote).toHaveBeenCalledTimes(2);
+      act(() => srBtns[1]!.blur());
+      expect(document.documentElement.dataset.replyFocus).toBeUndefined();
+      expect(hl.map.has('cz-reply-hover')).toBe(false);
+
+      // 反向跳转：点击 UserMessage 的 .cz-flow__qpart 滚动并触发 cz-reply-flash
+      const scrollSpy = vi.fn();
+      Element.prototype.scrollIntoView = scrollSpy;
+      const qpart = host.querySelector<HTMLElement>('.cz-flow__qpart.is-link')!;
+      act(() => qpart.click());
+      expect(scrollSpy).toHaveBeenCalledWith(expect.objectContaining({ block: 'center' }));
+      expect(hl.map.has('cz-reply-flash')).toBe(true);
+      expect(hl.map.get('cz-reply-flash')!.priority!).toBeGreaterThan(hl.map.get('cz-reply-sent')!.priority!);
+
+      // 卸载清理 highlights 与焦点标记
+      act(() => root!.unmount());
+      root = null;
+      expect(hl.map.has('cz-reply-sent')).toBe(false);
+      expect(hl.map.has('cz-reply-draft')).toBe(false);
+      expect(hl.map.has('cz-reply-hover')).toBe(false);
+      expect(hl.map.has('cz-reply-flash')).toBe(false);
+    } finally {
+      document.caretPositionFromPoint = origCaret;
+      Range.prototype.getClientRects = origGetRects;
+      window.requestAnimationFrame = origRaf;
+      hl.restore();
+    }
   });
 
-  it('标点结尾走 punct 样式（贴入标点字框内），非标点结尾走 plain 样式', () => {
+  it('多个标记重叠命中时取范围最短的那个', () => {
+    const onFocusDraftQuote = vi.fn();
+    const onJumpReply = vi.fn();
     const turns: Turn[] = [
-      makeTurn('t1', 'u1', '问题', '标点结尾。非标点结尾后面还有字'),
-      makeTurn('t2', 'u2', '> 标点结尾。\n\n已发', '收到'),
+      makeTurn('t1', 'u1', '问', '一整句很长的引文里嵌着短语。'),
+      makeTurn('t2', 'u2', '> 一整句很长的引文里嵌着短语。\n\n已发', '收到'),
     ];
-    const replies: ReplyMap = { u2: [{ msgId: 'u1', exact: '标点结尾。' }] };
+    const replies: ReplyMap = { u2: [{ msgId: 'u1', exact: '一整句很长的引文里嵌着短语。' }] };
     const draftQuotes: QuoteReply[] = [
-      { quote: '非标点结尾', reply: '草稿', source: { msgId: 'u1', exact: '非标点结尾' } },
+      { quote: '嵌着短语', reply: '草稿', source: { msgId: 'u1', exact: '嵌着短语' } },
     ];
+
+    const origGetRects = Range.prototype.getClientRects;
+    Range.prototype.getClientRects = () => [makeRect(0, 0, 200, 20)] as unknown as DOMRectList;
+
     host = document.createElement('div');
     document.body.appendChild(host);
     root = createRoot(host);
     act(() => {
-      root!.render(<ConversationView turns={turns} replies={replies} draftQuotes={draftQuotes} />);
+      root!.render(
+        <ConversationView
+          turns={turns}
+          replies={replies}
+          draftQuotes={draftQuotes}
+          onFocusDraftQuote={onFocusDraftQuote}
+          onJumpReply={onJumpReply}
+        />,
+      );
     });
-    const sent = host.querySelector<HTMLButtonElement>('.cz-reply-mark--sent')!;
-    const draft = host.querySelector<HTMLButtonElement>('.cz-reply-mark--draft')!;
-    expect(sent.classList.contains('cz-reply-mark--punct')).toBe(true);
-    expect(draft.classList.contains('cz-reply-mark--plain')).toBe(true);
-    // 标点结尾在 rect.right 左侧，非标点结尾在 rect.right 右侧
-    expect(parseInt(sent.style.left, 10)).toBeLessThan(parseInt(draft.style.left, 10));
+
+    const p = host.querySelector<HTMLElement>('.cz-flow__answer p')!;
+    act(() => {
+      p.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 50, clientY: 10 }));
+    });
+    expect(onFocusDraftQuote).toHaveBeenCalledWith(0);
+    expect(onJumpReply).not.toHaveBeenCalled();
+
+    Range.prototype.getClientRects = origGetRects;
   });
 
-  it('浏览器不支持 CSS.highlights 时静默跳过高亮但图标照常显示', () => {
+  it('不支持 CSS.highlights 时静默跳过高亮，sr-only 按钮与点击仍正常工作', () => {
+    const onJumpReply = vi.fn();
     const turns: Turn[] = [
       makeTurn('t1', 'u1', '问题', '这里有一段答复'),
       makeTurn('t2', 'u2', '> 一段答复\n\n回复', '收到'),
@@ -207,8 +278,11 @@ describe('ReplyMarks 高亮、页边图标与反向跳转', () => {
     document.body.appendChild(host);
     root = createRoot(host);
     act(() => {
-      root!.render(<ConversationView turns={turns} replies={replies} />);
+      root!.render(<ConversationView turns={turns} replies={replies} onJumpReply={onJumpReply} />);
     });
-    expect(host.querySelector('.cz-reply-mark--sent')).not.toBeNull();
+    const sr = host.querySelector<HTMLButtonElement>('.cz-reply-sr')!;
+    expect(sr).not.toBeNull();
+    act(() => sr.click());
+    expect(onJumpReply).toHaveBeenCalledWith('u2');
   });
 });

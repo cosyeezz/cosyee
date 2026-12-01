@@ -16,7 +16,7 @@ export type IconName =
   | 'chevron-right' | 'settings' | 'branch' | 'plus' | 'mic' | 'send' | 'stop' | 'check' | 'info'
   | 'file' | 'image' | 'compact'
   // 选中回复
-  | 'reply' | 'copy' | 'comment'
+  | 'reply' | 'copy'
   // 朗读
   | 'volume'
   // 通话模式
@@ -267,8 +267,6 @@ const SIMPLE: Record<string, JSX.Element> = {
   stop: <rect x="3.5" y="3.5" width="9" height="9" rx="2" fill="currentColor" stroke="none" />,
   // 回复：向左弯的箭头
   reply: <path d="M6.5 3.5l-4 4 4 4M2.5 7.5H9a4.5 4.5 0 014.5 4.5v.5" />,
-  // 批注气泡：圆角矩形 + 左下小尾巴
-  comment: <path d="M4.6 2.6h6.8a2.1 2.1 0 012.1 2.1v4a2.1 2.1 0 01-2.1 2.1H6.2l-3.6 2.6.8-3a2.1 2.1 0 01-.9-1.7v-4a2.1 2.1 0 012.1-2.1z" />,
   // 朗读：喇叭 + 两道声波
   phone: <path d="M5.4 2.4l-2 .6c-.6.2-1 .8-.9 1.4.5 4.5 4.1 8.1 8.6 8.6.6.1 1.2-.3 1.4-.9l.6-2-2.7-1.5-1.3 1.3c-1.6-.7-2.9-2-3.6-3.6l1.3-1.3z" />,
   volume: (

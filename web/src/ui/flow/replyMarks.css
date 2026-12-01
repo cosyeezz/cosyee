@@ -1,24 +1,30 @@
-/* 被回复原文的下划线高亮与句尾上标批注气泡（ReplyMarks.tsx） */
+/* 被回复原文的下划线 + 淡底色高亮（ReplyMarks.tsx，无可见图标） */
 
-/* CSS Custom Highlight API：原文改用下划线，不铺底色；悬停叠极淡底色；跳转闪烁保留底色脉冲 */
+/* CSS Custom Highlight API：深浅主题均清晰克制；悬停加深；跳转保留底色闪烁 */
 ::highlight(cz-reply-sent) {
   text-decoration: underline solid;
-  text-decoration-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  text-decoration-color: color-mix(in srgb, var(--accent) 50%, transparent);
   text-decoration-thickness: 1.5px;
   text-underline-offset: 3px;
+  background-color: color-mix(in srgb, var(--accent) 10%, transparent);
 }
 ::highlight(cz-reply-draft) {
   text-decoration: underline dashed;
-  text-decoration-color: color-mix(in srgb, var(--accent) 70%, transparent);
+  text-decoration-color: color-mix(in srgb, var(--accent) 60%, transparent);
   text-decoration-thickness: 1.5px;
   text-underline-offset: 3px;
+  background-color: color-mix(in srgb, var(--accent) 8%, transparent);
 }
 ::highlight(cz-reply-hover) {
   text-decoration: underline solid;
   text-decoration-color: var(--accent);
   text-decoration-thickness: 1.5px;
   text-underline-offset: 3px;
-  background-color: color-mix(in srgb, var(--accent) 10%, transparent);
+  background-color: color-mix(in srgb, var(--accent) 18%, transparent);
+}
+/* 键盘聚焦隐藏按钮时：下划线加粗到 2px 作为焦点指示，不画遮字的焦点框 */
+:root[data-reply-focus] ::highlight(cz-reply-hover) {
+  text-decoration-thickness: 2px;
 }
 ::highlight(cz-reply-flash) {
   text-decoration: underline solid;
@@ -32,92 +38,24 @@
   background-color: color-mix(in srgb, var(--accent) 50%, transparent);
 }
 
-/* 批注角标浮层：覆盖在 .cz-flow__column 上，仅按钮自身可点 */
-.cz-reply-marks {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  z-index: 2;
-}
-
-/* 16px 透明圆形热区；视觉气泡由内层 .cz-reply-mark__badge 呈现 */
-.cz-reply-mark {
-  position: absolute;
-  width: 16px;
-  height: 16px;
-  padding: 0;
-  border: 0;
-  border-radius: 999px;
-  background: transparent;
-  color: var(--accent);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+/* 指针命中标记文字时，答复容器临时切换手型光标 */
+.cz-flow__answer--reply-hit {
   cursor: pointer;
-  pointer-events: auto;
-  transform-origin: bottom left;
-  opacity: 1;
-  transform: scale(1);
-  transition: opacity 180ms var(--ease-out), transform 180ms var(--ease-out);
-}
-@starting-style {
-  .cz-reply-mark {
-    opacity: 0;
-    transform: scale(0.6);
-  }
-}
-.cz-reply-mark.is-leaving {
-  opacity: 0;
-  transform: scale(0.75);
-  transition-duration: var(--dur-fast);
-  pointer-events: none;
-}
-.cz-reply-mark:hover {
-  transform: scale(1.14);
-}
-.cz-reply-mark:active {
-  transform: scale(0.94);
-}
-.cz-reply-mark:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
 }
 
-/* 标点结尾：气泡落进标点右上留白区，不压任何字，不加底色外环 */
-.cz-reply-mark__badge {
-  width: 11px;
-  height: 11px;
-  border-radius: 3px;
-  background: transparent;
-  box-shadow: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-
-/* 非标点结尾：上标在文字右上方，仅加 1px 极细页面底色外环 */
-.cz-reply-mark--plain .cz-reply-mark__badge {
-  background: var(--bg);
-  box-shadow: 0 0 0 1px var(--bg);
-}
-
-/* 草稿态：描边气泡 */
-.cz-reply-mark--draft .icon-comment {
-  stroke-width: 1.7;
-}
-.cz-reply-mark--draft.cz-reply-mark--plain .icon-comment path {
-  fill: var(--bg);
-}
-
-/* 已发出态：实心强调色气泡 */
-.cz-reply-mark--sent .icon-comment {
-  stroke-width: 1.35;
-}
-.cz-reply-mark--sent .icon-comment path {
-  fill: currentColor;
-}
-
-/* 减少动效：只认 data-motion="reduce" */
-:root[data-motion="reduce"] .cz-reply-mark {
-  transition: none;
+/* 视觉隐藏但键盘可达的标记按钮（不占位、不可见、无焦点框挡字） */
+.cz-reply-sr {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+  outline: none;
 }
