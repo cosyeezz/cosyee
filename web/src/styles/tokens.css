@@ -164,6 +164,9 @@ body {
 
 button { font: inherit; color: inherit; }
 
+/* 去掉浏览器默认的黑色焦点框（鼠标点选、程序聚焦时都会出现）；零优先级，各控件自己的键盘焦点样式照常生效 */
+:where(:focus, :focus-visible) { outline: none; }
+
 ::selection { background: color-mix(in srgb, var(--accent) 38%, transparent); color: var(--text); }
 input, textarea, [contenteditable] { caret-color: var(--accent); }
 
