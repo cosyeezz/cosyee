@@ -196,6 +196,18 @@ export function resolveAgentTypes(
   return out;
 }
 
+/** 已启用排在已关闭之前，两组内保持原有相对顺序 */
+function sortAgentTypes(agents: readonly SubagentTypeInfo[], disabled: ReadonlySet<string>): SubagentTypeInfo[] {
+  if (disabled.size === 0 || agents.length <= 1) return [...agents];
+  const enabled: SubagentTypeInfo[] = [];
+  const off: SubagentTypeInfo[] = [];
+  for (const a of agents) {
+    if (disabled.has(a.name)) off.push(a);
+    else enabled.push(a);
+  }
+  return [...enabled, ...off];
+}
+
 /**
  * 单独路线暂不可用时行内提示的文案。额度用完（服务端 reason 形如「Opus 每周额度已用完，约 4h32m 后重置」）
  * 单独说明是暂时的并带上重置时间；其它原因照旧「已用默认路线：原因」
@@ -801,9 +813,28 @@ export function Subagents({
   // 退回原生另有原因（如委派工具停用）时，和默认路线的原因一起说清楚
   const extraFallback = state.fallbackReason && state.fallbackReason !== defaultDown ? state.fallbackReason : null;
 
-  // 代理类型列表与开关状态
+  // 代理类型列表与开关状态：已启用排在已关闭之前（组内保序）。
+  // 面板展开期间冻结排序所用的停用名单，拨动开关时不跳动；切模式、类型集合变化或下次重新展开时再重排。
   const agentTypes = resolveAgentTypes(state.agents, sessionAgents, config.mode);
   const disabledSet = new Set(normalizeDisabledAgents(state.disabledAgents ?? fallbackDisabledAgents)[config.mode]);
+  const typeNamesKey = agentTypes.map((a) => a.name).sort().join('\0');
+  const prevOpenRef = useRef(open);
+  const sortSnapRef = useRef<{ mode: SubagentMode; namesKey: string; disabled: ReadonlySet<string> } | null>(null);
+  const justOpened = open && !prevOpenRef.current;
+  prevOpenRef.current = open;
+  if (
+    open
+    && (
+      justOpened
+      || !sortSnapRef.current
+      || sortSnapRef.current.mode !== config.mode
+      || sortSnapRef.current.namesKey !== typeNamesKey
+    )
+  ) {
+    sortSnapRef.current = { mode: config.mode, namesKey: typeNamesKey, disabled: new Set(disabledSet) };
+  }
+  const sortDisabled = sortSnapRef.current?.mode === config.mode ? sortSnapRef.current.disabled : disabledSet;
+  const orderedAgentTypes = sortAgentTypes(agentTypes, sortDisabled);
   const offTypesCount = agentTypes.filter((a) => disabledSet.has(a.name)).length;
   const toggleAgentExpand = (name: string) => {
     setExpandedAgents((prev) => {
@@ -1023,7 +1054,7 @@ export function Subagents({
                   </span>
                 </div>
                 <ul className="cz-sub__types-list">
-                  {agentTypes.map((agent) =>
+                  {orderedAgentTypes.map((agent) =>
                     config.mode === 'native' ? (
                       <NativeAgentRow
                         key={agent.name}

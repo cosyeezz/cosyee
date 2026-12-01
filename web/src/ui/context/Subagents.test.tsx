@@ -470,7 +470,7 @@ describe('子代理 · 代理类型列表与单独路线', () => {
       onToggleAgent,
     });
     const names = () => [...host.querySelectorAll('.cz-sub__agent-name')].map((el) => el.textContent);
-    expect(names()).toEqual(['Explore', 'Plan', 'code-reviewer', 'sec-scan', 'statusline-setup']);
+    expect(names()).toEqual(['Explore', 'Plan', 'code-reviewer', 'statusline-setup', 'sec-scan']);
     expect(agentRow('Explore').textContent).toContain('只读');
     expect(agentRow('code-reviewer').textContent).toContain('项目');
     expect(agentRow('sec-scan').classList.contains('is-off')).toBe(true);
@@ -502,11 +502,61 @@ describe('子代理 · 代理类型列表与单独路线', () => {
         }}
       />,
     ));
-    expect(names()).toEqual(['Explore', 'Plan', 'code-reviewer', 'sec-scan']);
+    expect(names()).toEqual(['Explore', 'code-reviewer', 'sec-scan', 'Plan']);
     expect(agentRow('sec-scan').classList.contains('is-off')).toBe(false);
     expect(agentRow('Plan').classList.contains('is-off')).toBe(true);
     act(() => agentRow('Explore').querySelector<HTMLButtonElement>('[role="switch"]')!.click());
     expect(onToggleAgent).toHaveBeenLastCalledWith('delegate', 'Explore', false);
+  });
+
+  it('代理类型按已启用在前、已关闭在后稳定排序；展开期间拨动开关不重排，下次重新展开后再重排', () => {
+    const types: SubagentTypeInfo[] = [
+      ...sampleTypes,
+      { name: 'perf-check', description: '性能检查', source: 'userSettings' },
+    ];
+    let disabledNative = ['Explore', 'code-reviewer'];
+    const renderWith = (onToggleAgent: (mode: 'native' | 'delegate', name: string, enabled: boolean) => void) =>
+      act(() => root!.render(
+        <ContextPanel
+          usage={mockContextUsage}
+          loading={false}
+          onRefresh={() => undefined}
+          onCompact={() => undefined}
+          subagents={{
+            state: mkState({ agents: types, disabledAgents: { native: disabledNative, delegate: [] } }),
+            onChange: vi.fn(),
+            onToggleAgent,
+          }}
+        />,
+      ));
+    const onToggleAgent = vi.fn((mode: 'native' | 'delegate', name: string, enabled: boolean) => {
+      if (mode !== 'native') return;
+      disabledNative = enabled ? disabledNative.filter((n) => n !== name) : [...disabledNative, name];
+      renderWith(onToggleAgent);
+    });
+    mount({
+      state: mkState({ agents: types, disabledAgents: { native: disabledNative, delegate: [] } }),
+      onToggleAgent,
+    });
+
+    const names = () => [...host.querySelectorAll('.cz-sub__agent-name')].map((el) => el.textContent);
+    // 已启用（Plan, sec-scan, perf-check）在前，已关闭（Explore, code-reviewer）在后，组内保序
+    expect(names()).toEqual(['Plan', 'sec-scan', 'perf-check', 'Explore', 'code-reviewer']);
+
+    // 关闭已启用的 Plan：状态切换为关闭，但顺序保持不变
+    act(() => agentRow('Plan').querySelector<HTMLButtonElement>('[role="switch"]')!.click());
+    expect(agentRow('Plan').classList.contains('is-off')).toBe(true);
+    expect(names()).toEqual(['Plan', 'sec-scan', 'perf-check', 'Explore', 'code-reviewer']);
+
+    // 开启已关闭的 Explore：状态切换为启用，顺序仍保持不变
+    act(() => agentRow('Explore').querySelector<HTMLButtonElement>('[role="switch"]')!.click());
+    expect(agentRow('Explore').classList.contains('is-off')).toBe(false);
+    expect(names()).toEqual(['Plan', 'sec-scan', 'perf-check', 'Explore', 'code-reviewer']);
+
+    // 收起再重新展开：按最新状态重排（Explore, sec-scan, perf-check 在前；Plan, code-reviewer 在后）
+    act(() => fold().click());
+    act(() => fold().click());
+    expect(names()).toEqual(['Explore', 'sec-scan', 'perf-check', 'Plan', 'code-reviewer']);
   });
 
   it('委派类型行：选择独立账号类型与模型；选「跟随默认」删掉该类型覆盖；显示 routeFallbacks 回落标注', () => {
