@@ -7,7 +7,8 @@
 // - session/prompt 的 PromptResponse.usage：{ inputTokens, outputTokens, cachedReadTokens, cachedWriteTokens, thoughtTokens, totalTokens }
 //   是本轮所有请求合计（不含上一轮）；totalTokens = input + cachedRead + cachedWrite + output，output 已含 thought。
 // - 拆分策略：
-//   1. 每条 usage_update（used > 0）先产出一个估算点：input = used、create = 0、read = 0、output = 0、estimated: true；
+//   1. 每条 usage_update（used > 0）先产出一个估算点：read = 前缀先验（首次 = 上一轮末次 used，之后 = 上一次 used，
+//      不超过本次 used）、input = used - read、create = 0、output = 0、estimated: true（轮内没有逐次缓存数，不能记 0% 命中）；
 //   2. PromptResponse 到达时把本轮合计拆到各点（最大余数法整数化，保证各项之和严格等于本轮合计），用同 id 重发，
 //      保留 estimated 并加 allocated 标记（账本据此直接替换第 1 步的临时值，不能与它取大，否则缓存读会被按 input 多记）。
 //      拆法按前缀缓存的规律（spike 日志实测：每轮首次请求常未命中，后续请求命中量≈上一次请求的总量）：
@@ -177,13 +178,17 @@ export class AgyUsageAdapter implements UsageAdapter {
       const tools = this.pendingTools.length ? this.pendingTools.slice() : undefined;
       this.pendingTools = [];
       const id = `agy:${this.sessionId}:${this.turnId}:${++this.seq}`;
+      // 轮内 agy 不给逐次缓存数：先按前缀缓存先验给临时缓存读（首次 = 上一轮末次 used，之后 = 上一次 used），
+      // 否则长轮次执行中每个点都是 0% 命中；轮末 PromptResponse 的分摊结果会按同 id 整体替换
+      const prev = this.entries[this.entries.length - 1];
+      const read = Math.min(used, prev ? prev.used : this.prefixSeed);
       const point: CachePoint = {
         id,
         turn: 0,
-        input: used,
+        input: used - read,
         create: 0,
-        read: 0,
-        rate: 0,
+        read,
+        rate: (read / used) * 100,
         output: 0,
         estimated: true,
         at: Date.now(),

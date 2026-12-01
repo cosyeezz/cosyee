@@ -308,6 +308,20 @@ describe('AgyUsageAdapter 多次请求按前缀缓存规律拆分', () => {
     expect(ps.every((p) => p.estimated === true && p.allocated === true)).toBe(true);
   });
 
+  it('轮内临时点（PromptResponse 前）按前缀先验给缓存读，不再一律 0% 命中', () => {
+    const a = new AgyUsageAdapter({ sessionId: 'prefix_live', turnId: 't2', prevTurnLastUsed: 17000 });
+    const [p1] = a.push({ sessionUpdate: 'usage_update', used: 17300 });
+    const [p2] = a.push({ sessionUpdate: 'usage_update', used: 17600 });
+    expect(p1).toMatchObject({ input: 300, read: 17000, estimated: true });
+    expect(p2).toMatchObject({ input: 300, read: 17300, estimated: true });
+    expect(p2!.rate).toBeGreaterThan(95);
+    const b = new AgyUsageAdapter({ sessionId: 'prefix_live2', turnId: 't1', prevTurnLastUsed: null });
+    const [q1] = b.push({ sessionUpdate: 'usage_update', used: 10273 });
+    const [q2] = b.push({ sessionUpdate: 'usage_update', used: 11198 });
+    expect(q1).toMatchObject({ input: 10273, read: 0 });
+    expect(q2).toMatchObject({ input: 925, read: 10273 });
+  });
+
   it('续轮：首次请求以上一轮最后一次总量为先验命中', () => {
     const a = new AgyUsageAdapter({ sessionId: 'prefix_2', turnId: 't2', prevTurnLastUsed: 17000 });
     a.push({ sessionUpdate: 'usage_update', used: 17300 });
