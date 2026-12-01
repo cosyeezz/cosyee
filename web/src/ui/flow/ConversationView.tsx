@@ -131,7 +131,9 @@ const TurnItem = memo(function TurnItem({
             <span>已按模型请求压缩上下文，继续任务</span>
           </div>
           )
-        ) : (
+        ) : p.local ? null : (
+          // 本地命令轮（含宿主自动发的 /compact <focus>）后续带出了内容（如后台任务完成后 CLI 自动续轮）时整轮会显示，
+          // 但命令本身不是用户说的话，不渲染成用户气泡
           <UserMessage
             key={p.id}
             text={p.userText}

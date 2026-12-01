@@ -271,6 +271,18 @@ describe('ConversationView：模型切换与上下文压缩分隔提示', () => 
     expect(host!.querySelectorAll('.cz-flow__bubble')).toHaveLength(0);
     expect(host!.textContent).toContain('继续处理');
   });
+
+  it('压缩轮结束后带出了内容（CLI 自动续轮）：显示内容但不把 /compact <focus> 渲染成用户气泡', async () => {
+    const turns = [
+      makeTurn('t0', { userText: '正常问题', answer: '正常回答' }),
+      makeTurn('t1', { local: true, userText: '/compact 目标：保留计划', answer: '续轮产出的回答' }),
+    ];
+    await mount({ turns });
+
+    expect(host!.querySelectorAll('.cz-flow__bubble')).toHaveLength(1);
+    expect(host!.textContent).not.toContain('/compact');
+    expect(host!.textContent).toContain('续轮产出的回答');
+  });
 });
 
 describe('ConversationView：助手回复下方分支（onForkAfter）', () => {
