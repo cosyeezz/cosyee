@@ -286,6 +286,15 @@ body.cz-mde-resizing {
   padding: var(--sp-5) var(--sp-5) var(--sp-6);
 }
 
+.cz-mde__pane[data-pane="preview"] { container: mde-preview / inline-size; }
+.cz-mde__preview-scroll { container: mde-preview / inline-size; }
+@container mde-preview (max-width: 300px) {
+  .cz-mde__preview-scroll { padding: var(--sp-3) var(--sp-3) var(--sp-4); }
+  .cz-mde__preview-scroll .cz-mde__fm { grid-template-columns: minmax(0, 1fr); row-gap: 2px; padding: var(--sp-2) var(--sp-3); }
+  .cz-mde__preview-scroll .cz-mde__fm-key { white-space: normal; }
+  .cz-mde__preview-scroll .cz-mde__fm > div + div > .cz-mde__fm-key { margin-top: var(--sp-2); }
+}
+
 .cz-mde__preview-inner {
   max-width: var(--content-max);
   margin: 0 auto;

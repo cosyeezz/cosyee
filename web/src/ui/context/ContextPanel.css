@@ -362,29 +362,6 @@
   z-index: 2;
 }
 .cz-ctx__skill-name { line-height: 20px; }
-/* 表头 */
-.cz-ctx__cols { display: flex; justify-content: flex-end; gap: var(--sp-2); color: var(--text-3); }
-.cz-ctx__list--cols .cz-ctx__cols > span { min-width: 0; color: var(--text-3); font-size: 11px; font-weight: 400; line-height: 18px; white-space: nowrap; }
-/* 各行共用一套列宽（subgrid）：名字吃掉剩余宽度，数字列按最宽的一格收紧；没有的列宽度为 0 */
-@supports (grid-template-columns: subgrid) {
-  .cz-ctx__list--cols { display: grid; grid-template-columns: minmax(0, 1fr) repeat(4, auto); row-gap: 1px; }
-  .cz-ctx__list--cols > li {
-    display: grid;
-    grid-template-columns: subgrid;
-    grid-column: 1 / -1;
-    align-items: center;
-    gap: 0;
-  }
-  .cz-ctx__list--cols > .cz-ctx__cols { margin-inline: calc(-1 * var(--sp-2)); padding-inline: var(--sp-2); }
-  .cz-ctx__list--cols .cz-ctx__item-name { grid-column: 1; }
-  .cz-ctx__list--cols .cz-ctx__tool-calls { grid-column: 2; }
-  .cz-ctx__list--cols .cz-ctx__tool-total { grid-column: 3; }
-  .cz-ctx__list--cols .cz-ctx__item-tokens { grid-column: 4; }
-  .cz-ctx__list--cols :is(.cz-ctx__tool-calls, .cz-ctx__tool-total, .cz-ctx__item-tokens) { min-width: 0; margin-left: 10px; grid-row: 1; }
-  .cz-ctx__list--cols :is(.cz-ctx__mode, .cz-ctx__switch, .cz-ctx__skill-acts) { grid-column: 5; grid-row: 1; margin-left: 10px; justify-self: end; }
-  .cz-ctx__list--cols .cz-ctx__confirm { grid-column: 1 / -1; }
-}
-.cz-ctx__skill-meta { display: contents; }
 .cz-ctx__skill-acts {
   flex: none;
   display: inline-flex;
@@ -1771,17 +1748,12 @@ button.cz-ctx__usage-row:focus-visible { outline: 2px solid var(--accent); outli
 @keyframes cz-wake-grow { from { transform: scaleY(0); } }
 @keyframes cz-wake-compact { from { opacity: 0; transform: scaleY(0); } }
 
-/* 工具：列表上方的占用 / 调用统计，行内的调用次数 */
+/* 工具：列表上方的占用 / 调用统计 */
 .cz-ctx__tool-stats { display: flex; flex-direction: column; gap: 2px; margin-top: 2px; }
 .cz-ctx__tool-stats dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-2); margin: 0; }
 .cz-ctx__tool-stats dl > div { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
 .cz-ctx__tool-stats dt { color: var(--text-3); font-size: var(--fs-xs); }
 .cz-ctx__tool-stats dd { margin: 0; color: var(--text); font-size: var(--fs-sm); font-weight: 500; font-variant-numeric: tabular-nums; }
-.cz-ctx__tool-calls { flex: none; min-width: 32px; color: var(--text-2); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; text-align: right; }
-.cz-ctx__tool-calls.is-zero { color: var(--text-3); }
-/* 累计次数：比本会话次数淡一档，固定宽度让各行对齐 */
-.cz-ctx__tool-total { flex: none; min-width: 40px; color: var(--text-3); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; text-align: right; }
-.cz-ctx__tool-total.is-zero { opacity: .6; }
 .cz-ctx__item-tokens.is-empty { color: var(--text-3); opacity: .6; }
 
 /* 工具分组（常驻 / 懒加载 / 未确定）：可折叠子节，默认展开 */
@@ -1840,9 +1812,8 @@ button.cz-ctx__usage-row:focus-visible { outline: 2px solid var(--accent); outli
   line-height: 1.25;
   white-space: nowrap;
 }
-.cz-ctx__row-name > .cz-ctx__tool-tag { margin-left: 4px; }
 
-/* ───── 可展开的行：名字是按钮（箭头 + 名字），下面展开它在上下文里的原文与 token ───── */
+/* ───── 可展开 / 可打开预览的行名字 ───── */
 .cz-ctx__row-name {
   display: flex;
   align-items: center;
@@ -1857,26 +1828,31 @@ button.cz-ctx__usage-row:focus-visible { outline: 2px solid var(--accent); outli
   text-align: left;
   cursor: pointer;
 }
+.cz-ctx__open-name { gap: var(--sp-1); }
+.cz-ctx__open-arrow {
+  flex: none;
+  color: var(--text-3);
+  opacity: 0;
+  transform: translateX(-2px);
+  transition: opacity var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+}
 .cz-ctx__row-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cz-ctx__skill-builtin { margin-left: 3px; }
 .cz-ctx__row-name > .cz-ctx__chev { opacity: .45; transition: transform 220ms var(--ease-out), opacity var(--dur-fast) var(--ease); }
 .cz-ctx__row-name[aria-expanded="true"] { color: var(--text); }
 .cz-ctx__row-name[aria-expanded="true"] > .cz-ctx__chev { opacity: .9; }
 @media (hover: hover) {
   .cz-ctx__item:hover > .cz-ctx__row-name > .cz-ctx__chev { opacity: .9; }
+  .cz-ctx__item:hover > .cz-ctx__open-name > .cz-ctx__open-arrow { opacity: .85; transform: translateX(0); }
   .cz-ctx__row-name:hover { color: var(--text); }
 }
+.cz-ctx__open-name:focus-visible > .cz-ctx__open-arrow { opacity: .85; transform: translateX(0); }
 .cz-ctx__row-name:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; border-radius: var(--r-sm); }
 .cz-ctx__list--cats .cz-ctx__item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
-/* 行内的详情占满整行：flex 行换到下一行，subgrid 行放到第 2 行 */
-.cz-ctx__tool,
+/* 行内的详情占满整行：flex 行换到下一行 */
 .cz-ctx__mcp-tool { flex-wrap: wrap; }
 .cz-ctx__item > .cz-ctx__reveal { flex: 1 1 100%; margin-inline: 0; }
 .cz-ctx__item > .cz-ctx__reveal > .cz-ctx__reveal-in { padding-inline: 0; }
-@supports (grid-template-columns: subgrid) {
-  .cz-ctx__list--cols > li > .cz-ctx__reveal { grid-column: 1 / -1; grid-row: 2; }
-}
 
 .cz-ctx__prompt {
   display: flex;
@@ -1928,183 +1904,20 @@ button.cz-ctx__usage-row:focus-visible { outline: 2px solid var(--accent); outli
 .cz-ctx__prompt-note { margin: 0; color: var(--text-3); white-space: pre-line; }
 .cz-ctx__prompt-empty { color: var(--text-2); }
 
-/* delegate 行展开：配套辅助工具只读子列表 + 定义原文 */
-.cz-ctx__detail-stack { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
-.cz-ctx__detail-stack > .cz-ctx__aux { margin-bottom: 0; }
-.cz-ctx__aux {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  min-width: 0;
-  margin: 0 0 var(--sp-2) 14px;
-  padding: var(--sp-2);
-  border-radius: var(--r-sm);
-  background: color-mix(in srgb, var(--text) 3.5%, transparent);
-  box-shadow: inset 0 0 0 1px var(--border);
-  color: var(--text-2);
-  font-size: 11px;
-  line-height: 1.45;
-  cursor: auto;
-}
-.cz-ctx__aux.is-off { opacity: .68; }
-.cz-ctx__aux-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 4px var(--sp-2);
-}
-.cz-ctx__aux-title { color: var(--text); font-weight: 600; }
-.cz-ctx__aux-status {
-  flex: none;
-  padding: 1px 5px 2px;
-  border-radius: 6px;
-  background: var(--bg-hover);
-  color: var(--text-3);
-  font-size: 10px;
-  line-height: 1.25;
-  white-space: nowrap;
-}
-.cz-ctx__aux-total {
-  color: var(--text-3);
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-  overflow-wrap: anywhere;
-}
-.cz-ctx__aux-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.cz-ctx__aux-item {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-  padding-top: 5px;
-  border-top: 1px solid var(--border);
-}
-.cz-ctx__aux-top {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
-}
-.cz-ctx__aux-name {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--text);
-  font-weight: 500;
-}
-.cz-ctx__aux-tag {
-  flex: none;
-  padding: 1px 5px 2px;
-  border-radius: 6px;
-  background: var(--bg-hover);
-  color: var(--text-3);
-  font-size: 10px;
-  font-weight: 500;
-  line-height: 1.25;
-  white-space: nowrap;
-}
-.cz-ctx__aux-tag.is-resident { color: var(--text-2); }
-.cz-ctx__aux-tag.is-deferred {
-  background: color-mix(in srgb, var(--warn) 12%, transparent);
-  color: var(--warn);
-}
-.cz-ctx__aux-tok {
-  flex: none;
-  margin-left: auto;
-  color: var(--text-2);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-.cz-ctx__aux-purpose {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--text-3);
-  font-size: 11px;
-}
-
-/* 悬浮提示：长描述截断（完整内容在展开里），底部一行操作提示 */
+/* 悬浮提示：长描述截断（完整内容在详情页里），底部一行操作提示 */
 .cz-ctx__tip-clamp { display: -webkit-box; -webkit-line-clamp: 6; line-clamp: 6; -webkit-box-orient: vertical; overflow: hidden; }
 .cz-ctx__tip-hint { margin-top: 2px; padding-top: 6px; border-top: 1px solid var(--border); color: var(--text-3); font-size: 11px; }
 
-/* ───── 窄面板（中小桌面窗口、最小的手机）：省掉「累计」列（悬浮提示里仍有），名字优先 ───── */
+/* ───── 窄面板（中小桌面窗口、最小的手机）：名字优先 ───── */
 @container cz-ctx (max-width: 289.9px) {
-  .cz-ctx__list--cols .cz-ctx__tool-total { display: none; }
   .cz-ctx__list--cats .cz-ctx__item { gap: 6px; }
   .cz-ctx__list--cats :is(.cz-ctx__item-tokens, .cz-ctx__item-pct) { min-width: 40px; font-size: var(--fs-xs); }
   .cz-ctx__cw-chip svg { display: none; }
 }
-/* 极窄面板（240px）：收紧工具列间距与「已加载」标签，给工具名留出可读宽度 */
+/* 极窄面板（240px） */
 @container cz-ctx (max-width: 259.9px) {
-  .cz-ctx__list--cols :is(.cz-ctx__tool-calls, .cz-ctx__item-tokens, .cz-ctx__switch, .cz-ctx__skill-acts) { margin-left: 6px; }
-  .cz-ctx__list--cols .cz-ctx__item-tokens { font-size: var(--fs-xs); }
   .cz-ctx__tool-tag { padding: 1px 4px 2px; font-size: 9.5px; }
-  .cz-ctx__row-name > .cz-ctx__tool-tag { margin-left: 3px; }
-  .cz-ctx__aux,
   .cz-ctx__prompt { margin-left: 8px; padding: 6px; }
-  .cz-ctx__aux-tag { padding: 1px 4px 2px; font-size: 9.5px; }
-}
-/* Skills 窄于 400px：表格挤不下名字（内置 skill 带 cosyee: 前缀 + 标记），改成两行——
-   名字占满左侧，调用次数 / 占用作为下方一行小字，按钮竖直居中跨两行；展开详情在第 3 行，不推动前两行 */
-@container cz-ctx (max-width: 399.9px) {
-  .cz-ctx__list--skills > .cz-ctx__cols { display: none; }
-  .cz-ctx__list--skills > .cz-ctx__skill {
-    display: grid;
-    grid-column: 1 / -1;
-    grid-template-columns: minmax(0, 1fr) auto;
-    grid-template-areas: "name acts" "meta acts";
-    column-gap: var(--sp-2);
-    row-gap: 0;
-    align-items: center;
-    /* 名字 20 + 小字 16，上下补到一行的标准高度（触屏 44） */
-    padding-block: max(2px, calc((var(--cz-ctx-row) - 36px) / 2));
-  }
-  .cz-ctx__list--skills .cz-ctx__skill-name { grid-area: name; min-height: 20px; }
-  .cz-ctx__list--skills .cz-ctx__skill-acts { grid-area: acts; margin-left: 0; align-self: center; }
-  .cz-ctx__list--skills > li > .cz-ctx__reveal { grid-column: 1 / -1; grid-row: 3; }
-  .cz-ctx__list--skills .cz-ctx__skill-meta {
-    grid-area: meta;
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0 10px;
-    min-width: 0;
-    /* 与名字文字对齐（箭头 11px + 间距 3px）；勾选模式下对齐复选框后的文字 */
-    padding-left: 14px;
-    overflow: hidden;
-    color: var(--text-3);
-    font-size: 11px;
-    line-height: 16px;
-    white-space: nowrap;
-  }
-  .cz-ctx__list--skills .cz-ctx__skill-meta > * {
-    display: inline;
-    min-width: 0;
-    margin: 0;
-    color: inherit;
-    font-size: inherit;
-    text-align: left;
-    opacity: 1;
-  }
-  /* 勾选模式：对齐复选框（16px，触屏 20px）+ 6px 间距后的名字 */
-  .cz-ctx__list--skills .cz-ctx__skill:has(> .cz-ctx__skill-check) .cz-ctx__skill-meta { padding-left: 22px; }
-  .cz-ctx__list--skills .cz-ctx__skill-meta > .is-zero { display: none; }
-  .cz-ctx__list--skills .cz-ctx__skill-meta > [data-label]::before { content: attr(data-label) " "; }
-  .cz-ctx__list--skills .cz-ctx__skill-meta > .cz-ctx__tool-calls:not(.is-zero) { color: var(--text-2); }
-  /* 不在清单里的 skill：「占用 —」换成一句说明 */
-  .cz-ctx__list--skills .cz-ctx__skill-meta > .is-empty[data-empty] { font-size: 0; line-height: 0; }
-  /* 父级字号为 0 时行内文字会和 0 号字的基线错开把行撑高，做成块 */
-  .cz-ctx__list--skills .cz-ctx__skill-meta > .is-empty[data-empty]::before { content: attr(data-empty); display: block; font-size: 11px; line-height: 16px; }
 }
 
 /* 宽面板：统计四项排成一行 */
@@ -2134,7 +1947,7 @@ button.cz-ctx__usage-row:focus-visible { outline: 2px solid var(--accent); outli
   .cz-ctx__select-all,
   .cz-ctx__undo { min-height: 40px; }
   .cz-ctx__check { width: 20px; height: 20px; }
-  .cz-ctx__list--skills .cz-ctx__skill:has(> .cz-ctx__skill-check) .cz-ctx__skill-meta { padding-left: 26px; }
+  .cz-ctx__open-arrow { opacity: .45; transform: none; }
   .cz-ctx__btn { min-height: 44px; }
   .cz-ctx__mode:not(.cz-ctx__pick) { min-width: 48px; justify-content: center; }
   .cz-sub__opt { min-height: 50px; }
@@ -2143,6 +1956,6 @@ button.cz-ctx__usage-row:focus-visible { outline: 2px solid var(--accent); outli
 }
 
 /* ───── 减少动效 ───── */
-:root[data-motion="reduce"] :is(.cz-ctx__reveal, .cz-ctx__chev, .cz-ctx__knob, .cz-ctx__knob::before, .cz-ctx__switch::before, .cz-ctx__row-name > .cz-ctx__chev, .cz-ctx__tgrp-head, .cz-ctx__tip, .cz-ctx__seg, .cz-ctx__usage-seg, .cz-ctx__mode svg, .cz-sub__panel, .cz-sub__stage, .cz-sub__agent, .cz-ctx__cc-cross, .cz-ctx__cc-dot-pos, .cz-ctx__cc-dot, .cz-ctx__cc-col, .cz-ctx__cc-seg) { transition: none; }
+:root[data-motion="reduce"] :is(.cz-ctx__reveal, .cz-ctx__chev, .cz-ctx__open-arrow, .cz-ctx__knob, .cz-ctx__knob::before, .cz-ctx__switch::before, .cz-ctx__row-name > .cz-ctx__chev, .cz-ctx__tgrp-head, .cz-ctx__tip, .cz-ctx__seg, .cz-ctx__usage-seg, .cz-ctx__mode svg, .cz-sub__panel, .cz-sub__stage, .cz-sub__agent, .cz-ctx__cc-cross, .cz-ctx__cc-dot-pos, .cz-ctx__cc-dot, .cz-ctx__cc-col, .cz-ctx__cc-seg) { transition: none; }
 :root[data-motion="reduce"] :is(.cz-ctx__usage-list.is-in, .cz-ctx__usage-list.is-out) { animation: none; }
 :root[data-motion="reduce"] .cz-ctx__icon-btn.is-busy svg { animation: none; opacity: .5; }

@@ -285,8 +285,9 @@ describe('ContextPanel Skills', () => {
     openFold(el, 'Skills');
     // 内置组（含 off）在前，非内置组按 on → user-invocable-only → off
     expect(rowNames(el)).toEqual(['cosyee:browser', 'cosyee:2fa', 'alpha', 'beta', 'zeta']);
-    // cosyee: 开头的都带「内置」标记
-    expect([...el.querySelectorAll('.cz-ctx__skill-builtin')].length).toBe(2);
+    // 行内精简：不再显示「内置」徽标、次数、token 或表头
+    expect(el.querySelector('.cz-ctx__skill-builtin')).toBeNull();
+    expect(el.querySelector('.cz-ctx__cols')).toBeNull();
 
     // 模拟 MainApp 乐观更新：把 alpha 改成 off，不改数组顺序直接重新渲染
     const updated: ContextUsage = {
@@ -297,6 +298,35 @@ describe('ContextPanel Skills', () => {
       root!.render(<ContextPanel usage={updated} loading={false} onRefresh={() => undefined} onCompact={() => undefined} onSkillMode={() => undefined} />);
     });
     expect(rowNames(el)).toEqual(['cosyee:browser', 'cosyee:2fa', 'beta', 'alpha', 'zeta']);
+  });
+
+  it('点 skill 名称回调 onOpenSkill(完整名, 触发元素)；批量勾选模式下点名称只切勾选不触发 onOpenSkill', () => {
+    const onOpenSkill = vi.fn();
+    const el = render(
+      <ContextPanel
+        usage={mockContextUsage}
+        loading={false}
+        onRefresh={() => undefined}
+        onCompact={() => undefined}
+        onSkillModes={() => undefined}
+        onOpenSkill={onOpenSkill}
+      />,
+    );
+    openFold(el, 'Skills');
+    const firstBtn = el.querySelector<HTMLButtonElement>('.cz-ctx__skill .cz-ctx__open-name')!;
+    const firstSkillName = firstBtn.closest('li')!.getAttribute('data-skill')!;
+    click(firstBtn);
+    expect(onOpenSkill).toHaveBeenCalledTimes(1);
+    expect(onOpenSkill).toHaveBeenLastCalledWith(firstSkillName, firstBtn);
+    expect(el.querySelector('.cz-ctx__skill .cz-ctx__prompt')).toBeNull();
+
+    // 进入批量操作模式后，点名称只切勾选，不触发 onOpenSkill
+    click(el.querySelector('.cz-ctx__batch-btn'));
+    const checkbox = el.querySelector<HTMLInputElement>('.cz-ctx__skill .cz-ctx__check')!;
+    expect(checkbox.checked).toBe(false);
+    click(checkbox);
+    expect(checkbox.checked).toBe(true);
+    expect(onOpenSkill).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -742,7 +772,7 @@ describe('ContextPanel 工具', () => {
     expect([...el.querySelectorAll('.cz-ctx__note')].some((n) => n.textContent?.includes('立即拦截'))).toBe(false);
   });
 
-  it('显示工具定义占用（常驻 / 懒加载）与每个工具在本会话的调用次数', () => {
+  it('显示工具定义占用（常驻 / 懒加载）与本会话调用汇总；行内精简不显示次数与 token 列', () => {
     const step = (name: string) => ({ kind: 'tool' as const, id: `${name}-${Math.random()}`, name, input: {}, summary: name });
     const base = { id: 't', userText: '', attachments: [], status: 'done' as const, statusText: '', answer: '', startedAt: 0 };
     const turns: Turn[] = [
@@ -757,19 +787,16 @@ describe('ContextPanel 工具', () => {
     expect(stats).toContain('常驻占用9.8k');
     expect(stats).toContain('懒加载5.7k');
     expect(stats).toContain('本会话调用4 次');
-    // 没拿到所有会话的统计：累计显示占位，行内不出累计列
     expect(stats).toContain('累计调用—');
-    expect(el.querySelector('.cz-ctx__tool-total')).toBeNull();
     expect(stats).not.toContain('分摊估算');
-    const estTok = [...el.querySelectorAll('.cz-ctx__tool .cz-ctx__item-tokens')].find((n) => n.textContent?.startsWith('~'));
-    expect(estTok?.getAttribute('title')).toBe('按定义长度权重从 CLI 合计中分摊估算');
-    const calls = Object.fromEntries(
-      [...el.querySelectorAll('.cz-ctx__tool')].map((r) => [r.querySelector('.cz-ctx__row-label')!.textContent, r.querySelector('.cz-ctx__tool-calls')!.textContent]),
-    );
-    expect(calls).toEqual({ Bash: '×2', Glob: '—', WebFetch: '—', Read: '×2', Notebook: '—' });
+    // 列表头与行内不再显示次数 / 累计 / token 列
+    expect(el.querySelector('.cz-ctx__cols')).toBeNull();
+    expect(el.querySelector('.cz-ctx__tool .cz-ctx__tool-calls')).toBeNull();
+    expect(el.querySelector('.cz-ctx__tool .cz-ctx__tool-total')).toBeNull();
+    expect(el.querySelector('.cz-ctx__tool .cz-ctx__item-tokens')).toBeNull();
   });
 
-  it('拿到所有会话的统计时，分别显示本会话调用与累计调用；Agent / Task 的累计合在一起', () => {
+  it('拿到所有会话的统计时，顶部汇总显示本会话与累计调用；Agent / Task 的累计合在一起', () => {
     const step = (name: string) => ({ kind: 'tool' as const, id: `${name}-${Math.random()}`, name, input: {}, summary: name });
     const base = { id: 't', userText: '', attachments: [], status: 'done' as const, statusText: '', answer: '', startedAt: 0 };
     const turns: Turn[] = [{ ...base, steps: [step('Bash')], subagents: [] }];
@@ -790,21 +817,19 @@ describe('ContextPanel 工具', () => {
     expect(stats).toContain('本会话调用1 次');
     // 只合计列表里的内置工具：12345 + 7 + 0 + (3 + 2)
     expect(stats).toContain('累计调用12.4k 次');
-    const row = (n: string) => [...el.querySelectorAll('.cz-ctx__tool')].find((r) => r.querySelector('.cz-ctx__row-label')!.textContent === n)!;
-    const cells = (n: string) => [row(n).querySelector('.cz-ctx__tool-calls')!.textContent, row(n).querySelector('.cz-ctx__tool-total')!.textContent];
-    expect(cells('Bash')).toEqual(['×1', '12.3k']);
-    expect(cells('Read')).toEqual(['—', '7']);
-    expect(cells('Glob')).toEqual(['—', '—']);
-    expect(cells('Agent')).toEqual(['—', '5']);
+    expect(el.querySelector('.cz-ctx__tool .cz-ctx__tool-calls')).toBeNull();
+    expect(el.querySelector('.cz-ctx__tool .cz-ctx__tool-total')).toBeNull();
   });
 
-  it('精确值不带 ~，估算值带 ~；分组头可折叠，懒加载已加载工具带「已加载」标签，每行均有悬浮提示', () => {
+  it('分组头保留合计与折叠，行内精简且点击名称回调 onOpenTool；每行均有悬浮提示', () => {
+    const onOpenTool = vi.fn();
     const el = render(
       <ContextPanel
         usage={{ ...mockContextUsage, disabledTools: ['WebSearch'] }}
         loading={false}
         onRefresh={() => undefined}
         onCompact={() => undefined}
+        onOpenTool={onOpenTool}
         tools={[
           'Bash', 'Read', 'Edit', 'Write', 'Glob', 'Grep',
           'mcp__cosyee__delegate', 'mcp__cosyee__delegate_send', 'mcp__cosyee__delegate_stop', 'mcp__cosyee__delegate_result', 'mcp__cosyee__delegate_agents',
@@ -824,15 +849,12 @@ describe('ContextPanel 工具', () => {
     expect(heads[1]!.querySelector('.cz-ctx__tgrp-tok')?.textContent).toBe('~5.7k');
     expect(heads[2]!.querySelector('.cz-ctx__tgrp-tok')).toBeNull();
 
-    // 行内 token：Bash 估算带 ~，delegate 精确不带 ~，WebFetch 懒加载带「已加载」与 ~
+    // 行内精简：不再显示 token 列、已加载标签与行内展开详情
     const rowOf = (label: string) =>
       [...el.querySelectorAll('.cz-ctx__tool')].find((r) => r.querySelector('.cz-ctx__row-label')?.textContent === label)!;
-    expect(rowOf('Bash').querySelector('.cz-ctx__item-tokens')?.textContent).toBe('~2.6k');
-    expect(rowOf('delegate').querySelector('.cz-ctx__item-tokens')?.textContent).toBe('920');
-    expect(rowOf('WebFetch').querySelector('.cz-ctx__tool-tag')?.textContent).toBe('已加载');
-    expect(rowOf('WebFetch').querySelector('.cz-ctx__item-tokens')?.textContent).toBe('~590');
-    expect(rowOf('Monitor').querySelector('.cz-ctx__tool-tag')).toBeNull();
-    expect(rowOf('WebSearch').querySelector('.cz-ctx__item-tokens')?.textContent).toBe('—');
+    expect(rowOf('Bash').querySelector('.cz-ctx__item-tokens')).toBeNull();
+    expect(rowOf('WebFetch').querySelector('.cz-ctx__tool-tag')).toBeNull();
+    expect(rowOf('delegate').querySelector('.cz-ctx__item-tokens')).toBeNull();
 
     // 每行（含分组头）派发 mouseover(relatedTarget: document.body) 都能显示 .cz-ctx__tip
     vi.useFakeTimers();
@@ -847,10 +869,10 @@ describe('ContextPanel 工具', () => {
       };
       const resTip = hoverEl(heads[0]!);
       expect(resTip).toContain('每次请求都随提示词发送完整定义');
-      expect(resTip).toContain('含委派辅助工具 3 个（在 delegate 行展开里）');
+      expect(resTip).toContain('含委派辅助工具 3 个（在 delegate 详情页里）');
       const defTip = hoverEl(heads[1]!);
       expect(defTip).toContain('ToolSearch');
-      expect(defTip).toContain('含委派辅助工具 1 个（在 delegate 行展开里）');
+      expect(defTip).toContain('含委派辅助工具 1 个（在 delegate 详情页里）');
       expect(hoverEl(rowOf('Bash'))).toContain('约 2,600 token（按定义长度从 CLI 合计中分摊的估算）');
       expect(hoverEl(rowOf('WebFetch'))).toContain('懒加载，定义约 590 token（未加载时只占名字）');
       const delTip = hoverEl(rowOf('delegate'));
@@ -862,22 +884,15 @@ describe('ContextPanel 工具', () => {
       vi.useRealTimers();
     }
 
-    // 展开 delegate 行：展示只读配套辅助工具子列表（无开关）、标签、精确 token、整套合计与定义原文
-    click(rowOf('delegate').querySelector('.cz-ctx__row-name'));
-    const auxBox = rowOf('delegate').querySelector('.cz-ctx__aux')!;
-    expect(auxBox).not.toBeNull();
-    expect(auxBox.querySelectorAll('[role="switch"]')).toHaveLength(0);
-    expect(auxBox.textContent).toContain('整套 5 个工具共 2,620 token（常驻 2,400 · 懒加载 220）');
-    const auxNames = [...auxBox.querySelectorAll('.cz-ctx__aux-name')].map((n) => n.textContent);
-    expect(auxNames).toEqual(['delegate_send', 'delegate_stop', 'delegate_result', 'delegate_agents']);
-    const auxTokens = [...auxBox.querySelectorAll('.cz-ctx__aux-tok')].map((n) => n.textContent);
-    expect(auxTokens).toEqual(['680', '260', '540', '220']);
-    const agentsItem = auxBox.querySelectorAll('.cz-ctx__aux-item')[3]!;
-    expect(agentsItem.querySelector('.cz-ctx__aux-tag')?.textContent).toBe('懒加载');
-    expect(agentsItem.querySelector('.cz-ctx__tool-tag')?.textContent).toBe('已加载');
-    expect(rowOf('delegate').querySelector('.cz-ctx__prompt')?.textContent).toContain('Launch a delegate agent');
+    // 点工具名称回调 onOpenTool(完整名, 触发元素)，不再行内展开 PromptDetail / DelegateAuxList
+    const delBtn = rowOf('delegate').querySelector<HTMLButtonElement>('.cz-ctx__open-name')!;
+    click(delBtn);
+    expect(onOpenTool).toHaveBeenCalledTimes(1);
+    expect(onOpenTool).toHaveBeenLastCalledWith('mcp__cosyee__delegate', delBtn);
+    expect(rowOf('delegate').querySelector('.cz-ctx__aux')).toBeNull();
+    expect(rowOf('delegate').querySelector('.cz-ctx__prompt')).toBeNull();
 
-    // delegate 停用时：子列表变暗显示「随 delegate 停用」，分组 token 合计不再计入委派整套 token
+    // delegate 停用时：分组 token 合计不再计入委派整套 token
     act(() =>
       root!.render(
         <ContextPanel
@@ -885,6 +900,7 @@ describe('ContextPanel 工具', () => {
           loading={false}
           onRefresh={() => undefined}
           onCompact={() => undefined}
+          onOpenTool={onOpenTool}
           tools={[
             'Bash', 'Read', 'Edit', 'Write', 'Glob', 'Grep',
             'WebFetch', 'Monitor', 'SendMessage', 'CustomProbe',
@@ -895,29 +911,31 @@ describe('ContextPanel 工具', () => {
     const headsOff = [...el.querySelectorAll<HTMLButtonElement>('.cz-ctx__tgrp-head')];
     expect(headsOff[0]!.querySelector('.cz-ctx__tgrp-tok')?.textContent).toBe('~7.4k');
     expect(headsOff[1]!.querySelector('.cz-ctx__tgrp-tok')?.textContent).toBe('~5.5k');
-    const auxOff = rowOf('delegate').querySelector('.cz-ctx__aux')!;
-    expect(auxOff.classList.contains('is-off')).toBe(true);
-    expect(auxOff.textContent).toContain('随 delegate 停用');
 
     // 点分组头收起
     click(headsOff[0]);
     expect(headsOff[0]!.getAttribute('aria-expanded')).toBe('false');
   });
 
-  it('CLI 给了单个工具精确占用时，行内显示不带 ~ 的 token，不显示估算提示', () => {
+  it('无分组模式下工具行也不显示 token 列，点名称回调 onOpenTool', () => {
+    const onOpenTool = vi.fn();
     const el = render(
       <ContextPanel
         usage={{ ...mockContextUsage, toolLoad: undefined, toolTokens: [{ name: 'Bash', tokens: 1_200 }] }}
         loading={false}
         onRefresh={() => undefined}
         onCompact={() => undefined}
+        onOpenTool={onOpenTool}
         tools={['Bash', 'Read']}
       />,
     );
     openFold(el, '工具');
     const rows = [...el.querySelectorAll('.cz-ctx__tool')];
-    expect(rows[0]!.querySelector('.cz-ctx__item-tokens')?.textContent).toBe('1.2k');
-    expect(rows[1]!.querySelector('.cz-ctx__item-tokens')?.textContent).toBe('—');
+    expect(rows[0]!.querySelector('.cz-ctx__item-tokens')).toBeNull();
+    expect(el.querySelector('.cz-ctx__cols')).toBeNull();
+    const bashBtn = rows[0]!.querySelector<HTMLButtonElement>('.cz-ctx__open-name')!;
+    click(bashBtn);
+    expect(onOpenTool).toHaveBeenCalledWith('Bash', bashBtn);
     expect(el.querySelector('.cz-ctx__tool-stats')!.textContent).not.toContain('分摊估算');
   });
 
@@ -1159,7 +1177,7 @@ describe('ContextPanel 工具/子代理生效方式（Part A）', () => {
     expect(onApplySession).toHaveBeenCalledTimes(1);
   });
 
-  it('inactive 工具显示「已停用，压缩后释放」标签与仍占用的 token；resetPending 时工具区显示重建提示', () => {
+  it('inactive 工具在悬浮提示里显示「已停用，压缩后释放」与仍占用的 token，行内不再显示；resetPending 时工具区显示重建提示', () => {
     const usage: ContextUsage = {
       ...mockContextUsage,
       disabledTools: ['WebSearch'],
@@ -1181,7 +1199,17 @@ describe('ContextPanel 工具/子代理生效方式（Part A）', () => {
     openFold(el, '工具');
     expect(el.querySelector('.cz-ctx__note--pending')?.textContent).toContain('部分修改将在下次压缩后重建会话时生效');
     const wsRow = [...el.querySelectorAll('.cz-ctx__tool')].find((r) => r.querySelector('.cz-ctx__row-label')?.textContent === 'WebSearch')!;
-    expect(wsRow.querySelector('.cz-ctx__tool-tag.is-inactive')?.textContent).toBe('已停用，压缩后释放');
-    expect(wsRow.querySelector('.cz-ctx__item-tokens')?.textContent).toBe('850');
+    expect(wsRow.querySelector('.cz-ctx__tool-tag')).toBeNull();
+    expect(wsRow.querySelector('.cz-ctx__item-tokens')).toBeNull();
+    vi.useFakeTimers();
+    try {
+      act(() => { wsRow.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, relatedTarget: document.body })); });
+      act(() => { vi.advanceTimersByTime(400); });
+      const tipText = document.querySelector('.cz-ctx__tip')?.textContent ?? '';
+      expect(tipText).toContain('已停用，压缩后释放');
+      expect(tipText).toContain('850');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

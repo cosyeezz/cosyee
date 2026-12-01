@@ -43,6 +43,8 @@ export interface ContextPanelProps {
   onSkillRemove?: (name: string) => void;
   /** 在文件管理器中打开 skill 的位置；远程连接不传，不显示该菜单项 */
   onSkillReveal?: (name: string) => void;
+  /** 点击 skill 名称打开详情预览浮窗 */
+  onOpenSkill?: (name: string, el: HTMLElement | null) => void;
   /** 开关 MCP 服务器；不传则只读 */
   onMcpToggle?: (server: string, enabled: boolean) => void;
   /** 正在切换的 MCP 服务器名（切换期间所有 MCP 开关禁用） */
@@ -51,6 +53,8 @@ export interface ContextPanelProps {
   tools?: string[];
   /** 启用 / 停用内置工具；不传则只读 */
   onToolToggle?: (name: string, enabled: boolean) => void;
+  /** 点击工具名称打开详情预览浮窗 */
+  onOpenTool?: (name: string, el: HTMLElement | null) => void;
   /** 缓存命中率走势（SessionMeta.cache）；不传或为空则显示空态 */
   cache?: CachePoint[];
   /** 会话流（上下文走势点开某次请求时，按 tool_use id 找工具摘要与结果大小） */
@@ -146,7 +150,7 @@ function categoryColor(name: string): string {
 const isFree = (name: string) => name.toLowerCase().includes('free');
 
 export function ContextPanel({
-  usage: liveUsage, loading, onRefresh, onCompact, onSkillMode, onSkillModes, onSkillRemove, onSkillReveal, onMcpToggle, mcpBusy = null, tools: liveTools, onToolToggle, cache: liveCache, turns: liveTurns, toolStats = null, compactDisabled = false, onCompactWindow, onCollapse,
+  usage: liveUsage, loading, onRefresh, onCompact, onSkillMode, onSkillModes, onSkillRemove, onSkillReveal, onOpenSkill, onMcpToggle, mcpBusy = null, tools: liveTools, onToolToggle, onOpenTool, cache: liveCache, turns: liveTurns, toolStats = null, compactDisabled = false, onCompactWindow, onCollapse,
   compactions: liveCompactions, pricing = BUILTIN_PRICES, subCosts: liveSubCosts = null, sessionUsage: liveSessionUsage = null, cliCost: liveCliCost, model: liveModel, billing = 'api', onJumpTurn, onOpenSubagent, accounts, subagents, toolDraft, evolve,
 }: ContextPanelProps) {
   // 切换会话时新会话的上下文要晚到一点：这期间留着上一份（变淡），不闪成空态，也不从 0 重新滚一遍
@@ -387,7 +391,6 @@ export function ContextPanel({
           title="Skills"
           count={skills.length}
           extra={skillSummary(skills)}
-          cols={{ total: !!toolStats?.skills, tokens: true }}
           listClass="cz-ctx__list--skills"
           listRef={skillListRef}
           open={skillsOpen}
@@ -451,6 +454,7 @@ export function ContextPanel({
                 })
               }
               onReveal={onSkillReveal}
+              onOpen={onOpenSkill}
               onMode={
                 onSkillMode &&
                 ((name, mode) => {
@@ -494,19 +498,13 @@ export function ContextPanel({
                   delegateAux={delegateAux}
                   callCounts={callCounts}
                   allCounts={allCounts}
-                  sums={toolTok}
-                  showTokens={toolTokOf.size > 0}
                   onToggle={onToolToggle}
+                  onOpen={onOpenTool}
                 />
               ))}
             </div>
           ) : (
-            <ul className="cz-ctx__list cz-ctx__list--plain cz-ctx__list--cols">
-              <li className="cz-ctx__cols" aria-hidden="true">
-                <span className="cz-ctx__tool-calls" title="本会话的调用次数">本会话</span>
-                {!!allCounts && <span className="cz-ctx__tool-total" title="所有会话累计的调用次数">累计</span>}
-                {toolTokOf.size > 0 && <span className="cz-ctx__item-tokens" title="占用的 token">占用</span>}
-              </li>
+            <ul className="cz-ctx__list cz-ctx__list--plain">
               {toolList.map((t) => (
                 <ToolItem
                   key={t.name}
@@ -515,11 +513,10 @@ export function ContextPanel({
                   total={allCounts ? totalCallsOf(allCounts, t.name) : null}
                   tokens={toolTokOf.get(t.name)}
                   loadEntry={usage.toolLoad?.[t.name]}
-                  showTokenCol={toolTokOf.size > 0}
                   def={cosyeeDefs.get(t.name)}
                   auxTools={t.name === DELEGATE_TOOL ? delegateAux : undefined}
-                  sums={toolTok}
                   onToggle={onToolToggle}
+                  onOpen={onOpenTool}
                 />
               ))}
             </ul>
@@ -971,7 +968,7 @@ function SkillToolbar({
 }
 
 function SkillRow({
-  skill, ambiguous, calls, total, selecting = false, checked = false, onToggleSelect, onMode, onRemove, onReveal,
+  skill, ambiguous, calls, total, selecting = false, checked = false, onToggleSelect, onMode, onRemove, onReveal, onOpen,
 }: {
   skill: ContextSkill;
   /** 与列表中其他 skill 去掉前缀后同名：显示完整名消歧 */
@@ -986,20 +983,17 @@ function SkillRow({
   onMode?: (name: string, mode: SkillMode) => void;
   onRemove?: (name: string) => void;
   onReveal?: (name: string) => void;
+  onOpen?: (name: string, el: HTMLElement | null) => void;
 }) {
-  // 内置的显示完整名（cosyee:browser）并带「内置」标记，一眼看出是自带的
+  // 内置的显示完整名（cosyee:browser），一眼看出是自带的
   const builtin = isCosyeeSkill(skill.name);
   const label = ambiguous || builtin ? skill.name : skillLabel(skill.name);
-  const builtinBadge = builtin ? <span className="cz-ctx__badge cz-ctx__skill-builtin">内置</span> : null;
   const info = skillInfo(skill.name);
   const [menuAt, setMenuAt] = useState<HTMLElement | null>(null);
   const [confirming, setConfirming] = useState(false);
   const btnRef = useRef<HTMLButtonElement>(null);
   const cur = MODE_INFO[skill.mode];
-  const here = calls.model + calls.user + calls.sub;
   const tip = useSkillTip(skill, label, calls, total);
-  const [open, setOpen] = useState(false);
-  const detailId = useId();
 
   const items: MenuEntry[] = [
     { kind: 'text', key: 'hd', text: `${label} 的状态` },
@@ -1062,29 +1056,17 @@ function SkillRow({
             }}
           />
           <span className="cz-ctx__row-label">{label}</span>
-          {builtinBadge}
         </label>
       ) : (
-        <RowName label={label} badge={builtinBadge} open={open} controls={detailId} onToggle={() => { tip.hide(); setOpen((v) => !v); }} className="cz-ctx__skill-name" />
+        <OpenName
+          label={label}
+          onOpen={(el) => {
+            tip.hide();
+            onOpen?.(skill.name, el);
+          }}
+          className="cz-ctx__skill-name"
+        />
       )}
-      {/* 宽面板：display: contents，三格各自对齐表头；窄面板：名字下方的一行小字 */}
-      <span className="cz-ctx__skill-meta">
-        <span className={`cz-ctx__tool-calls${here === 0 ? ' is-zero' : ''}`} data-label="本会话" aria-label={`本会话调用 ${here} 次`}>
-          {here > 0 ? `×${here}` : '—'}
-        </span>
-        {total !== null && (
-          <span className={`cz-ctx__tool-total${total === 0 ? ' is-zero' : ''}`} data-label="累计" aria-label={`累计调用 ${total} 次`}>
-            {total > 0 ? formatCount(total) : '—'}
-          </span>
-        )}
-        <span
-          className={`cz-ctx__item-tokens${skill.tokens === null ? ' is-empty' : ''}`}
-          data-label="占用"
-          data-empty={skill.mode === 'on' ? undefined : '不占上下文'}
-        >
-          {skill.tokens === null ? '—' : formatTokens(skill.tokens)}
-        </span>
-      </span>
       <span className="cz-ctx__skill-acts">
         <button
           ref={btnRef}
@@ -1105,22 +1087,6 @@ function SkillRow({
       </span>
       {menuAt && <Menu anchor={menuAt} items={items} onClose={() => setMenuAt(null)} placement="bottom" align="end" minWidth={230} />}
       {!menuAt && !confirming && tip.node}
-      <Reveal open={!selecting && open} id={detailId}>
-        <PromptDetail
-          where="Skill 清单（系统提示词）"
-          tokens={skill.mode === 'on' ? skill.tokens : null}
-          tokenNote={skill.mode === 'on' ? undefined : '不在系统提示词里'}
-          text={skill.description ? `- ${skill.name}: ${skill.description}` : undefined}
-          empty="CLI 没有报告这个 skill 的描述，磁盘上也读不到它的 SKILL.md。"
-          note={
-            skill.mode === 'on'
-              ? '模型看到的只是这一行；真正调用时才把 SKILL.md 正文作为消息加载（计入 Messages）。'
-              : skill.mode === 'user-invocable-only'
-                ? '仅手动：这一行不发给模型；你输入 /名字 时才加载 SKILL.md 正文。改成「开」后会加进 Skill 清单。'
-                : '已关闭：这一行不发给模型，/ 菜单里也没有。改成「开」后会加进 Skill 清单。'
-          }
-        />
-      </Reveal>
       {confirming && (
         <div className="cz-ctx__confirm" role="alertdialog" aria-label={`移除 ${label}`}>
           <span className="cz-ctx__confirm-text">移除「{label}」？目录会移到备份，新会话起不再加载</span>
@@ -1393,7 +1359,7 @@ function useSkillFlip(listRef: RefObject<HTMLUListElement>, orderKey: string, op
 }
 
 function Collapsible({
-  title, count, extra, open, onToggle, toolbar, cols, listClass, listRef, children,
+  title, count, extra, open, onToggle, toolbar, listClass, listRef, children,
 }: {
   /** 列表额外的类名（按列表单独调整布局） */
   listClass?: string;
@@ -1404,8 +1370,6 @@ function Collapsible({
   onToggle: () => void;
   /** 展开后显示在列表上方的操作条 */
   toolbar?: ReactNode;
-  /** 各列的表头（调用次数等）；传了就按列对齐 */
-  cols?: { total: boolean; tokens: boolean };
   /** 列表容器 ref（用于 FLIP 行重排动画） */
   listRef?: RefObject<HTMLUListElement>;
   children: ReactNode;
@@ -1413,14 +1377,7 @@ function Collapsible({
   return (
     <Fold title={title} count={count} extra={extra} open={open} onToggle={onToggle}>
       {toolbar}
-      <ul ref={listRef} className={`cz-ctx__list cz-ctx__list--plain${cols ? ' cz-ctx__list--cols' : ''}${listClass ? ` ${listClass}` : ''}`}>
-        {cols && (
-          <li className="cz-ctx__cols" aria-hidden="true">
-            <span className="cz-ctx__tool-calls" title="本会话的调用次数">本会话</span>
-            {cols.total && <span className="cz-ctx__tool-total" title="所有会话累计的调用次数">累计</span>}
-            {cols.tokens && <span className="cz-ctx__item-tokens" title="占用的 token">占用</span>}
-          </li>
-        )}
+      <ul ref={listRef} className={`cz-ctx__list cz-ctx__list--plain${listClass ? ` ${listClass}` : ''}`}>
         {children}
       </ul>
     </Fold>
@@ -1595,7 +1552,7 @@ const TOOL_GROUP_META: Record<ToolLoadClass, { title: string; tip: string }> = {
 };
 
 function ToolGroupSection({
-  group, toolLoad, toolTokOf, cosyeeDefs, delegateAux, callCounts, allCounts, sums, showTokens, onToggle,
+  group, toolLoad, toolTokOf, cosyeeDefs, delegateAux, callCounts, allCounts, onToggle, onOpen,
 }: {
   group: ToolGroup;
   toolLoad: Readonly<Record<string, ToolLoadEntry>> | undefined;
@@ -1604,9 +1561,8 @@ function ToolGroupSection({
   delegateAux: readonly DelegateAuxItem[];
   callCounts: ReadonlyMap<string, ToolCalls>;
   allCounts: Readonly<Record<string, number>> | undefined;
-  sums: { resident: number | null; deferred: number | null };
-  showTokens: boolean;
   onToggle?: (name: string, enabled: boolean) => void;
+  onOpen?: (name: string, el: HTMLElement | null) => void;
 }) {
   const [open, setOpen] = useState(true);
   const bodyId = useId();
@@ -1653,7 +1609,7 @@ function ToolGroupSection({
           {auxInGroup.length > 0 && (
             <>
               <br />
-              含委派辅助工具 {auxInGroup.length} 个（在 delegate 行展开里）
+              含委派辅助工具 {auxInGroup.length} 个（在 delegate 详情页里）
             </>
           )}
         </span>
@@ -1694,12 +1650,7 @@ function ToolGroupSection({
       </button>
       {tip.node}
       <Reveal open={open} id={bodyId}>
-        <ul className="cz-ctx__list cz-ctx__list--plain cz-ctx__list--cols">
-          <li className="cz-ctx__cols" aria-hidden="true">
-            <span className="cz-ctx__tool-calls" title="本会话的调用次数">本会话</span>
-            {!!allCounts && <span className="cz-ctx__tool-total" title="所有会话累计的调用次数">累计</span>}
-            {showTokens && <span className="cz-ctx__item-tokens" title="占用的 token">占用</span>}
-          </li>
+        <ul className="cz-ctx__list cz-ctx__list--plain">
           {group.rows.map((t) => (
             <ToolItem
               key={t.name}
@@ -1708,11 +1659,10 @@ function ToolGroupSection({
               total={allCounts ? totalCallsOf(allCounts, t.name) : null}
               tokens={toolTokOf.get(t.name)}
               loadEntry={toolLoad?.[t.name]}
-              showTokenCol={showTokens}
               def={cosyeeDefs.get(t.name)}
               auxTools={t.name === DELEGATE_TOOL ? delegateAux : undefined}
-              sums={sums}
               onToggle={onToggle}
+              onOpen={onOpen}
             />
           ))}
         </ul>
@@ -1726,71 +1676,8 @@ function formatCount(n: number): string {
   return n < 10_000 ? String(n) : formatTokens(n);
 }
 
-const AUX_LOAD_LABEL: Record<ToolLoadClass, string> = {
-  resident: '常驻',
-  deferred: '懒加载',
-  unknown: '未确定',
-};
-
-/** delegate 行展开后的只读配套辅助工具子列表 + 整套合计 */
-function DelegateAuxList({
-  aux, delegateEnabled, delegateTokens,
-}: {
-  aux: readonly DelegateAuxItem[];
-  delegateEnabled: boolean;
-  delegateTokens: number | null;
-}) {
-  if (aux.length === 0) return null;
-  let resSum = delegateEnabled && delegateTokens !== null ? delegateTokens : 0;
-  let defSum = 0;
-  let hasTok = delegateEnabled && delegateTokens !== null;
-  for (const a of aux) {
-    if (!delegateEnabled || a.tokens === null) continue;
-    hasTok = true;
-    if (a.load === 'deferred') defSum += a.tokens;
-    else resSum += a.tokens;
-  }
-  const setTotal = resSum + defSum;
-  const totalParts = [resSum > 0 && `常驻 ${resSum.toLocaleString()}`, defSum > 0 && `懒加载 ${defSum.toLocaleString()}`].filter(Boolean);
-
-  return (
-    <div className={`cz-ctx__aux${delegateEnabled ? '' : ' is-off'}`}>
-      <div className="cz-ctx__aux-head">
-        <span className="cz-ctx__aux-title">配套辅助工具（{aux.length} 个）</span>
-        {!delegateEnabled && <span className="cz-ctx__aux-status">随 delegate 停用</span>}
-      </div>
-      <div className="cz-ctx__aux-total">
-        {delegateEnabled
-          ? hasTok
-            ? `整套 ${1 + aux.length} 个工具共 ${setTotal.toLocaleString()} token${totalParts.length > 1 ? `（${totalParts.join(' · ')}）` : ''}`
-            : `整套 ${1 + aux.length} 个工具，随 delegate 一并启停`
-          : `整套 ${1 + aux.length} 个工具已随 delegate 停用，不在上下文里`}
-      </div>
-      <ul className="cz-ctx__aux-list">
-        {aux.map((a) => {
-          const label = toolLabel(a.name);
-          const purpose = toolInfo(a.name)?.purpose ?? genericToolPurpose(a.name);
-          return (
-            <li key={a.name} className="cz-ctx__aux-item">
-              <div className="cz-ctx__aux-top">
-                <span className="cz-ctx__aux-name" title={label}>{label}</span>
-                <span className={`cz-ctx__aux-tag is-${a.load}`}>{AUX_LOAD_LABEL[a.load]}</span>
-                {a.loaded && <span className="cz-ctx__tool-tag">已加载</span>}
-                <span className="cz-ctx__aux-tok" aria-label={delegateEnabled ? undefined : '随 delegate 停用'}>
-                  {delegateEnabled ? (a.tokens === null ? '—' : formatTokens(a.tokens)) : '—'}
-                </span>
-              </div>
-              <div className="cz-ctx__aux-purpose" title={purpose}>{purpose}</div>
-            </li>
-          );
-        })}
-      </ul>
-    </div>
-  );
-}
-
 function ToolItem({
-  tool, calls, total, tokens, loadEntry, showTokenCol = false, def, auxTools, sums, onToggle,
+  tool, calls, total, tokens, loadEntry, def, auxTools, onToggle, onOpen,
 }: {
   tool: ToolRow;
   /** 本会话的调用次数 */
@@ -1799,27 +1686,22 @@ function ToolItem({
   total: number | null;
   tokens?: ToolTokenEntry;
   loadEntry?: ToolLoadEntry;
-  showTokenCol?: boolean;
   /** Cosyee 自带工具：cosyee MCP 服务器报告的定义原文与 token */
   def?: { tokens: number | null; description?: string };
   /** 仅 mcp__cosyee__delegate：随它一起启停的配套辅助工具 */
   auxTools?: readonly DelegateAuxItem[];
-  /** 内置工具定义的合计（常驻 / 懒加载） */
-  sums: { resident: number | null; deferred: number | null };
   onToggle?: (name: string, enabled: boolean) => void;
+  onOpen?: (name: string, el: HTMLElement | null) => void;
 }) {
   const here = calls.main + calls.sub;
   const info = toolInfo(tool.name);
   const label = toolLabel(tool.name);
-  const own = isCosyeeTool(tool.name);
   const hasAux = tool.name === DELEGATE_TOOL && !!auxTools && auxTools.length > 0;
   const isInactive = tokens?.inactive === true;
   const tok = tool.enabled || isInactive ? (tokens?.tokens ?? def?.tokens ?? null) : null;
   const isDeferred = loadEntry ? loadEntry.load === 'deferred' : !!tokens?.deferred;
   const isLoaded = tool.enabled && isDeferred && (loadEntry?.loaded === true || tokens?.loaded === true);
   const isEstimated = tokens?.estimated === true;
-  const [open, setOpen] = useState(false);
-  const detailId = useId();
   const tipTokText =
     tok === null
       ? null
@@ -1862,40 +1744,18 @@ function ToolItem({
           {info?.core ? '核心工具，停用后模型多数任务都做不了，不建议停用。' : (info?.note ?? '停用后当前会话立即拦截调用，新会话里模型看不到它。')}
         </span>
       </div>
-      <div className='cz-ctx__tip-hint'>{hasAux ? '点击名字展开定义与配套辅助工具' : '点击名字展开它在上下文里的定义'}</div>
+      <div className='cz-ctx__tip-hint'>点击名字查看详情与调用记录</div>
     </>
   ));
   return (
     <li ref={tip.ref} className={`cz-ctx__item cz-ctx__tool${tool.enabled ? '' : ' is-off'}`} {...tip.handlers}>
-      <RowName
+      <OpenName
         label={label}
-        badge={
-          isInactive
-            ? <span className="cz-ctx__tool-tag is-inactive">已停用，压缩后释放</span>
-            : isLoaded
-              ? <span className="cz-ctx__tool-tag">已加载</span>
-              : undefined
-        }
-        open={open}
-        controls={detailId}
-        onToggle={() => { tip.hide(); setOpen((v) => !v); }}
+        onOpen={(el) => {
+          tip.hide();
+          onOpen?.(tool.name, el);
+        }}
       />
-      <span className={`cz-ctx__tool-calls${here === 0 ? ' is-zero' : ''}`} aria-label={`本会话调用 ${here} 次`}>
-        {here > 0 ? `×${here}` : '—'}
-      </span>
-      {total !== null && (
-        <span className={`cz-ctx__tool-total${total === 0 ? ' is-zero' : ''}`} aria-label={`累计调用 ${total} 次`}>
-          {total > 0 ? formatCount(total) : '—'}
-        </span>
-      )}
-      {showTokenCol && (
-        <span
-          className={`cz-ctx__item-tokens${tok === null ? ' is-empty' : ''}`}
-          title={tok !== null && isEstimated ? '按定义长度权重从 CLI 合计中分摊估算' : undefined}
-        >
-          {tok === null ? '—' : `${isEstimated ? '~' : ''}${formatTokens(tok)}`}
-        </span>
-      )}
       <Switch
         on={tool.enabled}
         label={`${tool.enabled ? '停用' : '启用'}工具 ${label}`}
@@ -1906,47 +1766,6 @@ function ToolItem({
         }}
       />
       {tip.node}
-      <Reveal open={open} id={detailId}>
-        {own ? (
-          <div className="cz-ctx__detail-stack">
-            {hasAux && <DelegateAuxList aux={auxTools!} delegateEnabled={tool.enabled} delegateTokens={tok} />}
-            <PromptDetail
-              where="工具定义 · Cosyee 注册"
-              tokens={tool.enabled || isInactive ? tok : null}
-              tokenNote={
-                isInactive
-                  ? (tok !== null ? `已停用，压缩后释放（当前仍占 ${formatTokens(tok)}）` : '已停用，压缩后释放')
-                  : tool.enabled
-                    ? undefined
-                    : '已停用，不在上下文里'
-              }
-              text={def?.description}
-              empty="这次没有读到 Cosyee 工具的定义，刷新上下文后再试。"
-              note="工具定义 = 名字 + 描述 + 参数 schema，每次请求随工具列表发给模型。"
-            />
-          </div>
-        ) : (
-          <PromptDetail
-            where="工具定义 · Claude Code 内置"
-            tokens={tok !== null && !isEstimated ? tok : null}
-            tokenNote={
-              isInactive
-                ? (tok !== null ? `已停用，压缩后释放（当前仍占约 ${tok.toLocaleString()} token）` : '已停用，压缩后释放')
-                : !tool.enabled
-                  ? '已停用，不在上下文里'
-                  : tok !== null && isEstimated
-                    ? `约 ${tok.toLocaleString()} token（估算）`
-                    : `内置工具合计 常驻 ${sums.resident === null ? '—' : formatTokens(sums.resident)} · 懒加载 ${sums.deferred === null ? '—' : formatTokens(sums.deferred)}`
-            }
-            empty={`CLI 只报告全部内置工具定义的合计 token，不提供单个工具的定义原文。${info ? `\n用途：${info.purpose}` : ''}`}
-            note={
-              isDeferred
-                ? '懒加载：平时只列名字，模型用 ToolSearch 加载后才放入完整定义。'
-                : '工具定义 = 名字 + 描述 + 参数 schema，每次请求随工具列表发给模型。'
-            }
-          />
-        )}
-      </Reveal>
     </li>
   );
 }
@@ -1957,6 +1776,26 @@ function genericToolPurpose(name: string): string {
   const m = /^mcp__(.+?)__(.+)$/.exec(name);
   if (m) return `MCP 服务器「${m[1]}」提供的工具 ${m[2]}。`;
   return `Claude Code 内置工具 ${name}（Cosyee 尚未收录中文说明）。停用后模型不能再调用它。`;
+}
+
+/** 可打开预览浮窗的行名字：点击打开详情页，悬停/聚焦时右侧淡入小箭头 */
+function OpenName({
+  label, onOpen, className = '',
+}: {
+  label: string;
+  onOpen?: (el: HTMLElement | null) => void;
+  className?: string;
+}) {
+  return (
+    <button
+      type="button"
+      className={`cz-ctx__item-name cz-ctx__row-name cz-ctx__open-name ${className}`}
+      onClick={(e) => onOpen?.(e.currentTarget)}
+    >
+      <span className="cz-ctx__row-label">{label}</span>
+      <Icon name="chevron-right" size={12} className="cz-ctx__open-arrow" />
+    </button>
+  );
 }
 
 /** 可展开行的名字：箭头 + 名字（单行省略），点击展开 / 收起下方详情 */

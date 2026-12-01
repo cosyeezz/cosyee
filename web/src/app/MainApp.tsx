@@ -54,6 +54,8 @@ import {
 } from '../core/twofa/titlebarCompat';
 
 const TwoFactorPanel = lazy(() => import('../ui/twofa/TwoFactorPanel'));
+import type { EntityTarget } from '../ui/preview/EntityPreview';
+const EntityPreview = lazy(() => import('../ui/preview/EntityPreview').then((m) => ({ default: m.EntityPreview })));
 import { Composer, type ComposerHandle } from '../ui/composer/Composer';
 import { rewriteEvolve, withLocalCommands } from '../ui/composer/slash';
 import { EvolvePanel } from '../ui/evolve/EvolvePanel';
@@ -1489,17 +1491,20 @@ export function MainApp() {
 
   // ───────────── 本地文件预览 ─────────────
 
-  /** 当前打开的预览（nonce：同一路径再次点击也会重新定位 / 刷新） */
+  /** 当前打开的文件预览（nonce：同一路径再次点击也会重新定位 / 刷新） */
   const [preview, setPreview] = useState<{ path: string; line?: number; nonce: number } | null>(null);
+  /** 当前打开的 skill / 工具预览浮窗 */
+  const [entity, setEntity] = useState<(EntityTarget & { nonce: number }) | null>(null);
   /** 触发预览的元素：关闭后焦点还给它 */
   const openerRef = useRef<HTMLElement | null>(null);
   const previewOpen = useRef(false);
-  previewOpen.current = preview != null;
+  previewOpen.current = preview != null || entity != null;
   const selDir = sel?.cwd ?? null;
 
   const openPreview = useCallback((req: FileOpenRequest, opener?: HTMLElement | null) => {
     // 预览里再点链接时不覆盖最初的触发元素
     if (!previewOpen.current) openerRef.current = opener ?? (document.activeElement as HTMLElement | null);
+    setEntity(null);
     setPreview((p) => ({ path: req.path, ...(req.line ? { line: req.line } : {}), nonce: (p?.nonce ?? 0) + 1 }));
   }, []);
   const closePreview = useCallback((restoreFocus: boolean) => {
@@ -1508,8 +1513,29 @@ export function MainApp() {
     openerRef.current = null;
     if (restoreFocus && el && el.isConnected) el.focus();
   }, []);
+  const openEntity = useCallback((target: EntityTarget, opener?: HTMLElement | null) => {
+    if (!previewOpen.current) openerRef.current = opener ?? (document.activeElement as HTMLElement | null);
+    setPreview(null);
+    setEntity((e) => ({ kind: target.kind, name: target.name, nonce: (e?.nonce ?? 0) + 1 }));
+  }, []);
+  const closeEntity = useCallback((restoreFocus: boolean) => {
+    setEntity(null);
+    const el = openerRef.current;
+    openerRef.current = null;
+    if (restoreFocus && el && el.isConnected) el.focus();
+  }, []);
+  const onOpenSkill = useCallback((name: string, el?: HTMLElement | null) => openEntity({ kind: 'skill', name }, el), [openEntity]);
+  const onOpenTool = useCallback((name: string, el?: HTMLElement | null) => openEntity({ kind: 'tool', name }, el), [openEntity]);
+  const sessionTitle = useCallback(
+    (id: string) => (allSessions.find((s) => s.id === id) ?? pins.find((s) => s.id === id))?.title,
+    [allSessions, pins],
+  );
+  const jumpEntitySession = useCallback((id: string) => {
+    jumpToSession(id);
+    closeEntity(false);
+  }, [jumpToSession, closeEntity]);
   // 切换会话 / 工作空间：预览属于旧会话，直接关掉
-  useEffect(() => { setPreview(null); openerRef.current = null; }, [selId]);
+  useEffect(() => { setPreview(null); setEntity(null); openerRef.current = null; }, [selId]);
 
   const filesApi = useMemo<FilesApi | null>(() => {
     if (!selId || !selDir) return null;
@@ -1789,8 +1815,10 @@ export function MainApp() {
             onSkillModes={setSkillModes}
             onSkillRemove={removeSkill}
             onSkillReveal={remote ? undefined : revealSkill}
+            onOpenSkill={onOpenSkill}
             tools={sel && view?.id === sel.id ? view.conv.meta.tools : undefined}
             onToolToggle={toggleTool}
+            onOpenTool={onOpenTool}
             onMcpToggle={toggleMcp}
             mcpBusy={mcpBusy}
             compactions={sel && view?.id === sel.id ? view.conv.meta.compactions : undefined}
@@ -1848,6 +1876,26 @@ export function MainApp() {
       />
       {preview && selId && selDir && (
         <FilePreview session={selId} cwd={selDir} path={preview.path} line={preview.line} nonce={preview.nonce} onClose={closePreview} />
+      )}
+      {entity && (
+        <Suspense fallback={null}>
+          <EntityPreview
+            target={{ kind: entity.kind, name: entity.name }}
+            nonce={entity.nonce}
+            session={selId}
+            cwd={selDir}
+            usage={overlayUsage ?? undefined}
+            tools={sel && view?.id === sel.id ? view.conv.meta.tools : undefined}
+            turns={sel && view?.id === sel.id ? view.conv.turns : undefined}
+            toolStats={toolStats ?? undefined}
+            onSkillMode={setSkillMode}
+            onToolToggle={toggleTool}
+            onSkillReveal={remote ? undefined : revealSkill}
+            sessionTitle={sessionTitle}
+            onJumpSession={jumpEntitySession}
+            onClose={closeEntity}
+          />
+        </Suspense>
       )}
       {browserOpen && <BrowserPanel onClose={closeBrowser} onPick={onBrowserPick} link={browserLink} onPopout={browserBridge ? popOut : undefined} />}
       {evolveOpen && (
