@@ -12,8 +12,8 @@ import { growthOf, inputOf } from './contextGrowth';
 import { formatTokens } from './formatTokens';
 
 const W = 280;
-const PAD_X = 6;
-const PAD_RIGHT_PLAIN = 6;
+const PAD_X = 0;
+const PAD_RIGHT_PLAIN = 0;
 const PAD_TOP = 10;
 const PAD_BOTTOM = 8;
 /** 堆叠柱绘图区高度（普通 / 紧凑） */

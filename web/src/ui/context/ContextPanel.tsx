@@ -728,7 +728,6 @@ function Breakdown({ usage, denom }: { usage: ContextUsage; denom: number }) {
         onClick={toggle}
       >
         <UsageBar usage={usage} denom={denom} hot={hot} onHot={setHot} />
-        <Chevron open={open} size={12} />
       </button>
       <Reveal open={open} id={listId}>
       <ul className="cz-ctx__list cz-ctx__list--cats">
