@@ -3,7 +3,7 @@
 import { DELEGATE_AUX_TOOL_NAMES, DELEGATE_TOOL_NAME, DELEGATE_TOOLS, MCP_SERVER, REPORT_ISSUE_TOOL, REQUEST_COMPACTION_TOOL } from './delegate/mcp.js';
 import type { DiskSkill } from './skillsDisk.js';
 import { allocateLargestRemainder, classifyTools, STATIC_DEFERRED_TOOLS, type TranscriptToolState, weightOfTool } from './toolLoad.js';
-import { compareSkills, correctAgentTokens, skillBase, type ContextMcpServer, type ContextSkill, type ContextUsage, type SkillMode, type SubagentMode, type ToolLoadEntry, type ToolLoadSource, type ToolTokenEntry } from '@cosyee/shared';
+import { compareSkills, correctAgentTokens, isCosyeeSkill, skillBase, type ContextMcpServer, type ContextSkill, type ContextUsage, type SkillMode, type SubagentMode, type ToolLoadEntry, type ToolLoadSource, type ToolTokenEntry } from '@cosyee/shared';
 
 type Raw = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 
@@ -21,8 +21,10 @@ export interface ContextExtra {
   diskSkills?: DiskSkill[] | null;
   /** 云端同步到磁盘的 skill 名（只用于判断能否打开文件位置，不额外增行也不影响可移除性） */
   syncedSkills?: ReadonlySet<string> | null;
-  /** 刚被移除的 skill（正在运行的进程里还加载着它，列表里要藏起来） */
+  /** 刚被移除或被服务端固定隐藏的 skill 名（带插件前缀时，若磁盘无同名自建 skill，也会一并藏掉同名裸名遗留键） */
   hidden?: string[] | null;
+  /** 被内置 skill 整合、按短名（skillBase）整组隐藏的非 cosyee: skill */
+  hiddenBases?: string[] | null;
   /** mcp_status 的响应 */
   mcpStatus?: Raw | null;
   /** Cosyee 保存的已停用内置工具 */
@@ -80,13 +82,22 @@ function buildSkills(raw: Raw, extra: ContextExtra): ContextSkill[] {
     return d ? { description: clip(d) } : {};
   };
   const hidden = new Set(extra.hidden ?? []);
+  const hiddenBases = new Set(extra.hiddenBases ?? []);
+  const hiddenPrefixedBases = new Set<string>();
+  for (const h of hidden) if (h.includes(':')) hiddenPrefixedBases.add(skillBase(h));
   const disk = new Map((extra.diskSkills ?? []).map((d) => [d.name, d]));
   const synced = extra.syncedSkills ?? null;
+  const isHidden = (name: string): boolean => {
+    if (isCosyeeSkill(name)) return false;
+    if (hidden.has(name) || hiddenBases.has(skillBase(name))) return true;
+    if (!name.includes(':') && hiddenPrefixedBases.has(name) && !disk.has(name)) return true;
+    return false;
+  };
   const out: ContextSkill[] = [];
   const seen = new Set<string>();
   const used = new Set<number>();
   const push = (name: string, f: Raw | null): void => {
-    if (!name || seen.has(name) || hidden.has(name)) return;
+    if (!name || seen.has(name) || isHidden(name)) return;
     seen.add(name);
     const mode = modeOf(name);
     out.push({
@@ -107,13 +118,13 @@ function buildSkills(raw: Raw, extra: ContextExtra): ContextSkill[] {
   };
 
   // 先 init 里的（带前缀的全名），再 Cosyee 设过状态的（已关闭的不在 init 里），各自按 base 名匹配 frontmatter 取 token
-  for (const n of extra.initSkills ?? []) if (typeof n === 'string') push(n, findFm(n));
+  for (const n of extra.initSkills ?? []) if (typeof n === 'string' && !isHidden(n)) push(n, findFm(n));
   const cosyeeKeys = Object.keys(extra.cosyeeOverrides ?? {});
   const prefixedBases = new Set<string>();
-  for (const n of extra.initSkills ?? []) if (typeof n === 'string' && n.includes(':')) prefixedBases.add(skillBase(n));
-  for (const n of cosyeeKeys) if (n.includes(':')) prefixedBases.add(skillBase(n));
+  for (const n of extra.initSkills ?? []) if (typeof n === 'string' && n.includes(':') && !isHidden(n)) prefixedBases.add(skillBase(n));
+  for (const n of cosyeeKeys) if (n.includes(':') && !isHidden(n)) prefixedBases.add(skillBase(n));
   for (const n of cosyeeKeys) {
-    if (seen.has(n)) continue;
+    if (seen.has(n) || isHidden(n)) continue;
     // 裸名已有带插件前缀的同名 skill 时，不作为独立条目列出（modeOf 仍会回退读取它的设置）
     if (!n.includes(':') && prefixedBases.has(n)) continue;
     const f = findFm(n);
@@ -128,7 +139,7 @@ function buildSkills(raw: Raw, extra: ContextExtra): ContextSkill[] {
     push(f.name, f);
   });
   // 磁盘上有、但没加载（已关闭、或本会话还没启动过）的 skill
-  for (const d of extra.diskSkills ?? []) push(d.name, findFm(d.name));
+  for (const d of extra.diskSkills ?? []) if (!isHidden(d.name)) push(d.name, findFm(d.name));
   // settings.json 里设成「手动 / 关」、但上面都没找到的（例如别的项目 / 已卸载的插件留下的条目）
   const seenBase = new Set(out.map((s) => skillBase(s.name)));
   for (const [k, v] of Object.entries(extra.overrides ?? {})) {

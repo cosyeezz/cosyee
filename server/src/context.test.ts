@@ -192,6 +192,80 @@ describe('toContextUsage', () => {
     expect(r3.skills).toEqual([{ name: 'schedule', mode: 'user-invocable-only', tokens: null, source: null }]);
   });
 
+  it('skills：hiddenBases 按短名隐藏裸名遗留键 / 前缀名 / settings / frontmatter，但不隐藏 cosyee: 内置 skill', () => {
+    const r = toContextUsage(
+      {
+        skills: {
+          skillFrontmatter: [
+            { name: 'xlsx', source: 'syncedSkills', tokens: 50 },
+            { name: 'ship', source: 'userSettings', tokens: 30 },
+            { name: 'docs', source: 'syncedSkills', tokens: 20 },
+          ],
+        },
+      },
+      1,
+      {
+        initSkills: ['cosyee:ship', 'cosyee:offices', 'anthropic-skills:xlsx', 'anthropic-skills:docs'],
+        overrides: { docx: 'off', pptx: 'user-invocable-only' },
+        cosyeeOverrides: { xlsx: 'off', docx: 'off', pptx: 'off', ship: 'off', 'cosyee:ship': 'on', 'cosyee:offices': 'on' },
+        diskSkills: [
+          { name: 'ship', source: 'userSettings', dir: '/u/ship', removable: true },
+          { name: 'document-skills:xlsx', source: 'plugin', dir: '/p/xlsx', removable: false },
+        ],
+        hiddenBases: ['xlsx', 'docx', 'pptx', 'ship'],
+      },
+    );
+    expect(r.skills.map((s) => s.name)).toEqual(['cosyee:offices', 'cosyee:ship', 'anthropic-skills:docs']);
+  });
+
+  it('skills：hidden 里的云端不可用 skill 同时隐藏无磁盘对应的裸名遗留键，不误杀真实磁盘自建 skill 与其它云端 skill', () => {
+    const r = toContextUsage(
+      {
+        skills: {
+          skillFrontmatter: [
+            { name: 'my-plugin:computer-use', source: 'plugin', tokens: 12 },
+            { name: 'computer-use', source: 'userSettings', tokens: 40 },
+            { name: 'import-memory', source: 'syncedSkills', tokens: 25 },
+          ],
+        },
+      },
+      1,
+      {
+        initSkills: [
+          'anthropic-skills:computer-use',
+          'anthropic-skills:import-memory',
+          'anthropic-skills:built-in-browser',
+          'anthropic-skills:chrome-browser',
+          'anthropic-skills:docs',
+          'anthropic-skills:skill-creator',
+          'my-plugin:computer-use',
+        ],
+        overrides: { 'built-in-browser': 'off', 'import-memory': 'off' },
+        cosyeeOverrides: {
+          'built-in-browser': 'off',
+          'chrome-browser': 'off',
+          'import-memory': 'off',
+          'computer-use': 'on',
+        },
+        diskSkills: [{ name: 'computer-use', source: 'userSettings', dir: '/u/computer-use', removable: true }],
+        hidden: [
+          'anthropic-skills:built-in-browser',
+          'anthropic-skills:chrome-browser',
+          'anthropic-skills:computer-use',
+          'anthropic-skills:import-memory',
+        ],
+      },
+    );
+    expect(r.skills.map((s) => s.name)).toEqual([
+      'computer-use',
+      'my-plugin:computer-use',
+      'anthropic-skills:docs',
+      'anthropic-skills:skill-creator',
+    ]);
+    // 真实磁盘自建的 computer-use 仍能匹配到自己的 frontmatter token
+    expect(r.skills.find((s) => s.name === 'computer-use')).toMatchObject({ mode: 'on', tokens: 40, removable: true, onDisk: true });
+  });
+
   it('mcpServers：以 mcp_status 为准，工具 token 按规范化名匹配', () => {
     const r = toContextUsage(
       {

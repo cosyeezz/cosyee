@@ -762,6 +762,25 @@ describe('POST /api/skills/reveal', () => {
   });
 });
 
+describe('POST /api/skills 与 /api/skills/remove 拒绝托管隐藏 skill', () => {
+  it('被内置整合或云端不可用的 skill 返回 400', async () => {
+    const post = (p: string, body: unknown) =>
+      fetch(`${base}${p}`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+
+    const r1 = await post('/api/skills', { name: 'anthropic-skills:xlsx', mode: 'on' });
+    expect(r1.status).toBe(400);
+    expect((await r1.json()).error).toContain('整合接管');
+
+    const r2 = await post('/api/skills', { modes: { foo: 'off', 'anthropic-skills:computer-use': 'on' } });
+    expect(r2.status).toBe(400);
+    expect((await r2.json()).error).toContain('不可用');
+
+    const r3 = await post('/api/skills/remove', { name: 'ship' });
+    expect(r3.status).toBe(400);
+    expect((await r3.json()).error).toContain('整合接管');
+  });
+});
+
 describe('GET/POST /api/evolve/settings 与内置 skill 页脚重渲染', () => {
   it('开启时全部内置 skill 均追加页脚，关闭时立即重渲染去掉页脚并持久化，非法参数返回 400', async () => {
     const stateDir = path.join(tmp, 'evolve-settings-home');

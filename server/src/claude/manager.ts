@@ -195,17 +195,23 @@ export interface SkillStore {
 }
 
 /** MCP 服务器还在连接（pending）时，隔多久再采一次上下文、最多几次 */
-/** 官方的 agent-browser skill：默认关掉，由 Cosyee 的 cosyee:browser 作为内置浏览器的唯一入口（用户在面板里设过就按用户的） */
+/** 官方的 agent-browser skill：内置 cosyee:browser 关掉时仍默认关掉（用户在面板里设过就按用户的） */
 const OFFICIAL_BROWSER_SKILL = 'agent-browser';
 /** 内置 2FA skill：默认设为仅手动触发（用户可在技能面板里改） */
 const BUILTIN_TWOFA_SKILL = 'cosyee:2fa';
 /** 默认手动的内置 skill：模型看不到，只能 /名字 调用（用户在面板里改过就以改过的为准） */
 const BUILTIN_MANUAL_SKILLS = [BUILTIN_TWOFA_SKILL, 'cosyee:delegate-probe'] as const;
-/** 管理包已整合的上游 skill 名：包开着时同名的外部 skill 关掉且不在列表里显示 */
-const PACK_OVERLAP_SKILLS: Record<string, readonly string[]> = {
+/** 内置 skill 已整合的外部 skill 短名：内置开着时（非 off）同名外部 skill 强制关掉且隐藏；内置关掉后恢复显示和可操作 */
+const BUILTIN_OVERLAP_SKILLS: Record<string, readonly string[]> = {
   'cosyee:offices': ['docx', 'pdf', 'pptx', 'xlsx', 'markitdown', 'mineru'],
   'cosyee:toolkit': ['find-docs', 'context7'],
+  'cosyee:ship': ['ship'],
+  'cosyee:browser': ['agent-browser', 'built-in-browser', 'chrome-browser'],
 };
+const CLOUD_SYNC_PREFIX = 'anthropic-skills:';
+/** 云端同步、在本应用 CLI 会话里一定用不了的 skill 短名（依赖 Claude 桌面版 / claude.ai 专属工具，且本应用不以 --chrome 启动）：不论内置开关一律强制 off + 隐藏 */
+const UNUSABLE_CLOUD_SKILLS = new Set(['built-in-browser', 'chrome-browser', 'computer-use', 'import-memory']);
+const UNUSABLE_CLOUD_SKILL_NAMES = [...UNUSABLE_CLOUD_SKILLS].map((n) => `${CLOUD_SYNC_PREFIX}${n}`);
 const MCP_PENDING_RETRY_MS = 3000;
 const MCP_PENDING_RETRIES = 5;
 
@@ -1442,28 +1448,81 @@ export class Manager {
     // 内置 skill 默认开启（盖过用户 settings.json 里的设置）；在面板里改过就以改过的为准
     for (const n of BUILTIN_SKILLS) if (!(n in stored)) out[n] = 'on';
     if (!this.skills) return out;
+    const disk = this.scanDiskSkills(sessionId, cwd) ?? [];
     if (!(OFFICIAL_BROWSER_SKILL in stored)) {
-      for (const d of this.scanDiskSkills(sessionId, cwd) ?? []) {
+      for (const d of disk) {
         if (skillBase(d.name) === OFFICIAL_BROWSER_SKILL && !(d.name in stored)) out[d.name] = 'off';
       }
     }
     if (this.pluginDir) {
       for (const n of BUILTIN_MANUAL_SKILLS) if (!(n in stored)) out[n] = 'user-invocable-only';
     }
-    for (const n of this.packDuplicateSkills(sessionId, cwd, out)) out[n] = 'off';
+    for (const n of this.forcedOffSkills(sessionId, cwd, out, disk)) out[n] = 'off';
     return out;
   }
 
-  /**
-   * 管理包开着时，和它整合的子 skill 同类的外部 skill（云端同步的 anthropic-skills:xlsx、插件或全局装的 find-docs 等）：
-   * 下发时关掉，技能列表里也不显示（不算用户的选项）；包关掉后恢复原样
-   */
-  private packDuplicateSkills(sessionId: string, cwd: string | null, modes: Record<string, SkillMode>): string[] {
+  /** 当前开着（非 off）的内置 skill 所整合的外部 skill 短名集合 */
+  private activeOverlapBases(modes: Record<string, SkillMode>): Set<string> {
     const overlap = new Set<string>();
-    for (const [pack, subs] of Object.entries(PACK_OVERLAP_SKILLS)) if (modes[pack] !== 'off') for (const s of subs) overlap.add(s);
-    if (!overlap.size) return [];
-    const names = [...(this.scanDiskSkills(sessionId, cwd) ?? []).map((d) => d.name), ...this.scanSyncedSkills(sessionId).keys()];
-    return [...new Set(names.filter((n) => !isCosyeeSkill(n) && overlap.has(skillBase(n))))];
+    for (const [builtin, subs] of Object.entries(BUILTIN_OVERLAP_SKILLS)) {
+      if (modes[builtin] !== 'off') for (const s of subs) overlap.add(s);
+    }
+    return overlap;
+  }
+
+  /**
+   * 必须强制关掉的外部 skill：
+   * 1) 云端同步但在本应用一定用不了的（anthropic-skills:<名> 及无真实磁盘 skill 对应的同名裸名遗留键）；
+   * 2) 当前开启的内置 skill 已整合的同类外部 skill（磁盘 / 云端同步 / 遗留设置 / init），内置关掉后恢复原样。
+   */
+  private forcedOffSkills(sessionId: string, cwd: string | null, modes: Record<string, SkillMode>, disk: DiskSkill[]): string[] {
+    const out = new Set<string>(UNUSABLE_CLOUD_SKILL_NAMES);
+    const diskNames = new Set(disk.map((d) => d.name));
+    for (const u of UNUSABLE_CLOUD_SKILLS) {
+      if (u in modes && !diskNames.has(u)) out.add(u);
+    }
+    const overlap = this.activeOverlapBases(modes);
+    if (overlap.size) {
+      const names = [
+        ...diskNames,
+        ...this.scanSyncedSkills(sessionId).keys(),
+        ...Object.keys(modes),
+        ...(this.initSkills.get(sessionId) ?? (cwd ? this.initSkillsByCwd.get(cwd) : null) ?? []),
+      ];
+      for (const n of names) {
+        if (!isCosyeeSkill(n) && overlap.has(skillBase(n))) out.add(n);
+      }
+    }
+    return [...out];
+  }
+
+  private hasDiskSkill(name: string, sessionId?: string | null, cwd?: string | null): boolean {
+    if (sessionId !== undefined || cwd !== undefined) {
+      return (this.scanDiskSkills(sessionId ?? '', cwd ?? null) ?? []).some((d) => d.name === name);
+    }
+    if ((this.scanDiskSkills('', null) ?? []).some((d) => d.name === name)) return true;
+    for (const r of this.runners.values()) {
+      if (r.alive && (this.scanDiskSkills(r.sessionId, r.cwd) ?? []).some((d) => d.name === name)) return true;
+    }
+    return false;
+  }
+
+  /** 若该 skill 当前被服务端托管隐藏（不可用云端 skill 或被内置 skill 整合），返回拒绝原因；否则返回 null */
+  private managedHiddenReason(name: string, sessionId?: string | null, cwd?: string | null): string | null {
+    if (isCosyeeSkill(name)) return null;
+    if (name.startsWith(CLOUD_SYNC_PREFIX) && UNUSABLE_CLOUD_SKILLS.has(name.slice(CLOUD_SYNC_PREFIX.length))) {
+      return `skill「${name}」在当前应用不可用，不能操作`;
+    }
+    if (!name.includes(':') && UNUSABLE_CLOUD_SKILLS.has(name) && !this.hasDiskSkill(name, sessionId, cwd)) {
+      return `skill「${name}」在当前应用不可用，不能操作`;
+    }
+    const stored = this.skills?.get() ?? {};
+    const modes: Record<string, SkillMode> = { ...stored };
+    for (const n of BUILTIN_SKILLS) if (!(n in stored)) modes[n] = 'on';
+    if (this.activeOverlapBases(modes).has(skillBase(name))) {
+      return `skill「${name}」已由内置 skill 整合接管，不能直接操作`;
+    }
+    return null;
   }
 
   /** 启动参数里的 --settings 附加项：已停用的工具与关闭的智能体（permissions.deny）。启动时下发，模型根本看不到它们 */
@@ -1515,7 +1574,8 @@ export class Manager {
       cosyeeOverrides: modes,
       diskSkills: disk,
       syncedSkills: synced,
-      hidden: [...this.hiddenSkills(disk), ...(modes ? this.packDuplicateSkills(r.sessionId, r.cwd, modes) : [])],
+      hidden: [...this.hiddenSkills(disk), ...UNUSABLE_CLOUD_SKILL_NAMES],
+      hiddenBases: modes ? [...this.activeOverlapBases(modes)] : null,
       mcpStatus: mcp,
       disabledTools: hasTools ? [...cur.profile.disabledTools] : null,
       disabledAgents: hasAgents
@@ -1570,7 +1630,7 @@ export class Manager {
   /** 磁盘上的全部 skill（会话所用账号的配置目录 + 项目目录）；扫描失败当作读不到 */
   private scanDiskSkills(sessionId: string, cwd: string | null): DiskSkill[] | null {
     try {
-      const dir = this.accounts?.resolve(sessionId)?.dir ?? null;
+      const dir = sessionId ? this.accounts?.resolve(sessionId)?.dir ?? null : null;
       return listDiskSkills(dir ?? baseClaudeHome(), cwd);
     } catch {
       return null;
@@ -1754,6 +1814,10 @@ export class Manager {
     if (!this.skills) throw new HttpError(500, '未启用 skill 设置');
     const entries = Object.entries(modes);
     if (entries.length === 0) return;
+    for (const [name] of entries) {
+      const reason = this.managedHiddenReason(name);
+      if (reason) throw new HttpError(400, reason);
+    }
     this.skills.setMany(Object.fromEntries(entries));
     const alive = [...this.runners.values()].filter((r) => r.alive);
     await Promise.all(
@@ -2095,6 +2159,8 @@ export class Manager {
    * 并让正在运行的进程也把它关掉（进程里已加载的内容要到新会话才会真正消失）。
    */
   async removeSkill(sessionId: string | null, name: string, cwd: string | null): Promise<{ backup: string }> {
+    const reason = this.managedHiddenReason(name, sessionId, cwd);
+    if (reason) throw new HttpError(400, reason);
     const dir = sessionId ? this.accounts?.resolve(sessionId)?.dir ?? null : null;
     let backup: string;
     try {
