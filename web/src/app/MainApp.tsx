@@ -10,6 +10,7 @@ import { upgradeToHttps } from '../core/speech/https';
 import * as call from '../core/speech/call';
 import { CallBar } from '../ui/call/CallBar';
 import { resolveSessionConfig } from '../core/sessionConfig';
+import { createPromptReplyTracker } from '../core/promptReply';
 import { addQuote, type QuoteReply } from '../core/quote';
 import { uuid } from '../core/browser';
 import { readLayout, saveLayout } from '../core/layoutPrefs';
@@ -753,12 +754,15 @@ export function MainApp() {
     return msgId;
   }, [selCwd, sel, config, patch]);
 
+  const promptRepliesRef = useRef<ReturnType<typeof createPromptReplyTracker> | null>(null);
+  if (!promptRepliesRef.current) promptRepliesRef.current = createPromptReplyTracker((m) => socket.send(m), uuid);
+
   // 计划待审批（队首是计划卡）时，主输入框发出的内容就是「继续完善」的修改意见：`@"路径"`（文件 / 粘贴的图片）原样带上，模型自己去读
   const reviewPlanId = view?.prompts?.[0]?.kind === 'plan' ? view.prompts[0].id : undefined;
   const onSend = useCallback((text: string, _attachments: Attachment[], mode?: QueueMode, replyTo?: ReplySource[]) => {
     if (reviewPlanId && sel) {
       const feedback = text.trim();
-      if (feedback) socket.send({ t: 'prompt.reply', sessionId: sel.id, id: reviewPlanId, reply: { kind: 'revise', feedback } });
+      if (feedback) promptRepliesRef.current!.send(sel.id, reviewPlanId, { kind: 'revise', feedback });
       return undefined;
     }
     return sendText(rewriteEvolve(text), mode, replyTo);
@@ -788,9 +792,10 @@ export function MainApp() {
     socket.send({ t: 'rewind', sessionId: sel.id, cwd: selCwd, config, targetId, reqId });
   }, [sel, selCwd, config]);
 
-  // 撤回 / 回退的结果：把原文填回输入框
+  // 撤回 / 回退 / prompt.reply 的结果：把原文填回输入框
   const selIdRef = useRef<string | null>(null);
   selIdRef.current = sel?.id ?? null;
+  const promptReplyConfigRef = useRef<{ config: SessionConfig; onConfigChange: (c: SessionConfig) => void } | null>(null);
   useEffect(() => socket.on((m) => {
     if (m.t === 'queue.cancelled') {
       if (m.sessionId !== selIdRef.current) return;
@@ -805,6 +810,21 @@ export function MainApp() {
       } else {
         flash(`回退失败：${m.error ?? '未知原因'}`);
       }
+    } else if (m.t === 'prompt.reply.result') {
+      promptRepliesRef.current?.handleResult(m, {
+        currentSessionId: () => selIdRef.current,
+        onApproveOk: (sessionId, isCurrent) => {
+          const live = promptReplyConfigRef.current;
+          if (isCurrent && live) {
+            live.onConfigChange({ ...live.config, permissionMode: 'auto' });
+          } else {
+            const prev = configs.current.get(sessionId);
+            if (prev) configs.current.set(sessionId, { ...prev, permissionMode: 'auto' });
+          }
+        },
+        restoreText: (text) => composerRef.current?.restoreText(text, 'append'),
+        flash,
+      });
     }
   }), [flash, patch]);
 
@@ -882,12 +902,13 @@ export function MainApp() {
     socket.send({ t: 'config', sessionId: sel.id, config: c });
   }, [sel, view]);
 
+  promptReplyConfigRef.current = { config, onConfigChange };
+
   const onPromptReply = useCallback((id: string, reply: PromptReply) => {
     if (!sel) return;
-    socket.send({ t: 'prompt.reply', sessionId: sel.id, id, reply });
-    // 批准计划后回到自动模式（服务端同样会切换）
-    if (reply.kind === 'approve') onConfigChange({ ...config, permissionMode: 'auto' });
-  }, [sel, config, onConfigChange]);
+    // 批准计划后等服务端回执 ok 再把本地权限模式切到 auto；stale 时不切配置，并退回用户输入
+    promptRepliesRef.current!.send(sel.id, id, reply);
+  }, [sel]);
 
   /** 计划审批卡「新会话执行」：服务端中断原会话并以计划为首条消息新开会话，这里切过去订阅它的实时流 */
   const onPlanHandoff = useCallback(async (promptId: string) => {

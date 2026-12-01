@@ -1874,8 +1874,8 @@ export type ClientMsg =
   | { t: 'rewind'; sessionId: string; cwd: string; config: SessionConfig; targetId: string; reqId: string }
   /** 修改模型、强度等，下一轮生效 */
   | { t: 'config'; sessionId: string; config: SessionConfig }
-  /** 回应一个待处理的请求（id = PendingPrompt.id）。已不存在（被取消 / 已回应）时忽略 */
-  | { t: 'prompt.reply'; sessionId: string; id: string; reply: PromptReply }
+  /** 回应一个待处理的请求（id = PendingPrompt.id）。reqId 可选，用于前端对应 prompt.reply.result */
+  | { t: 'prompt.reply'; sessionId: string; id: string; reply: PromptReply; reqId?: string }
   /** 停止一个委派任务（toolUseId = DelegateJobInfo.toolUseId）。前台任务的工具调用返回「用户已停止」 */
   | { t: 'delegate.stop'; sessionId: string; toolUseId: string }
   /** 给委派任务追加消息：steer=打断当前 prompt 立即带上这条重新执行（缺省）；queue=当前 prompt 结束后再执行 */
@@ -2208,6 +2208,9 @@ export type ServerMsg =
   | { t: 'queue.cancelled'; sessionId: string; id: string; ok: boolean; text?: string }
   /** rewind 的结果。ok=true 时 prefillText 为被回退消息的原文；失败时 error 为原因 */
   | { t: 'rewind.result'; sessionId: string; reqId: string; targetId: string; ok: boolean; prefillText?: string; error?: string }
+  /** prompt.reply 的结果。ok=false 且 reason='stale' 表示请求已不存在（服务重启、被取消或已回应） */
+  | { t: 'prompt.reply.result'; sessionId: string; id: string; reqId?: string; ok: true }
+  | { t: 'prompt.reply.result'; sessionId: string; id: string; reqId?: string; ok: false; reason: 'stale' }
   /** 会话列表需要刷新（新会话、状态点变化、改名） */
   | { t: 'sessions.changed'; cwd: string }
   /** 置顶 / 已删除集合变化（手动置顶、删除、恢复、自动置顶到期）：前端重取置顶、已删除与当前工作空间的会话列表 */

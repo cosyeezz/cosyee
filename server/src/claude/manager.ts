@@ -519,7 +519,7 @@ export class Manager {
           void this.rewind(client, msg);
           break;
         case 'prompt.reply':
-          this.promptReply(msg);
+          this.promptReply(client, msg);
           break;
         case 'delegate.stop':
           this.requireId(msg.sessionId);
@@ -558,10 +558,11 @@ export class Manager {
     if (!isSessionUuid(id)) throw new Error('消息 id 不合法');
   }
 
-  /** 回应 AskUserQuestion / ExitPlanMode。请求已不存在（被取消 / 已回应）时静默忽略 */
-  private promptReply(msg: Extract<ClientMsg, { t: 'prompt.reply' }>): void {
+  /** 回应 AskUserQuestion / ExitPlanMode。向发起客户端回传结果（ok / stale） */
+  private promptReply(client: Client, msg: Extract<ClientMsg, { t: 'prompt.reply' }>): void {
     this.requireId(msg.sessionId);
     if (typeof msg.id !== 'string' || !msg.id) throw new Error('请求 id 不合法');
+    if (msg.reqId !== undefined && (typeof msg.reqId !== 'string' || !msg.reqId)) throw new Error('reqId 不合法');
     const rp = msg.reply as unknown as Record<string, unknown> | null;
     if (!rp || typeof rp !== 'object') throw new Error('回应不合法');
     switch (rp.kind) {
@@ -581,11 +582,17 @@ export class Manager {
       default:
         throw new Error('回应类型不合法');
     }
-    const ok = this.runners.get(msg.sessionId)?.reply(msg.id, msg.reply);
+    const ok = this.runners.get(msg.sessionId)?.reply(msg.id, msg.reply) === true;
     if (ok && msg.reply.kind === 'approve') {
       // 批准计划后会话已切到 auto：记下，刷新页面后据此还原
       const cur = this.configs?.get(msg.sessionId);
       if (cur) this.configs?.set(msg.sessionId, { ...cur, permissionMode: 'auto' });
+    }
+    const reqId = msg.reqId !== undefined ? { reqId: msg.reqId } : {};
+    if (ok) {
+      this.safeSend(client, { t: 'prompt.reply.result', sessionId: msg.sessionId, id: msg.id, ...reqId, ok: true });
+    } else {
+      this.safeSend(client, { t: 'prompt.reply.result', sessionId: msg.sessionId, id: msg.id, ...reqId, ok: false, reason: 'stale' });
     }
   }
 
