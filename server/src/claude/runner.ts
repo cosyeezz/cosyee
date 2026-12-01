@@ -76,6 +76,8 @@ export interface TurnEndInfo {
   compactedInTurn: boolean;
   /** 本轮内主线程是否调用过 request_compaction（即使随后被同轮自动压缩消化） */
   compactRequestedInTurn: boolean;
+  /** 本轮是否因排空钩子（PreToolUse / PostToolUse）在工具边界被拦停 */
+  drainStopped?: boolean;
 }
 
 export interface RunnerHooks {
@@ -302,6 +304,9 @@ export function cliPermissionMode(m?: PermissionMode): 'plan' | 'bypassPermissio
 /** 服务优雅关闭时给挂起的待回应请求写回的 deny 文案（不含产品品牌名） */
 export const SHUTDOWN_PROMPT_DENY_MESSAGE = '服务重启，请求已暂停，等待用户在重启后确认。';
 
+/** 服务排空时给模型看的停止/拒绝理由（不含产品品牌名） */
+export const DRAIN_STOP_REASON = '服务即将重启，本轮在此暂停，重启后会自动续接。';
+
 /**
  * 追加到 CLI 系统提示词的路径引用约定（同 axiom2）：模型用 Markdown 链接引用文件，
  * 前端据此把路径渲染成可点击、可预览的文件按钮。正斜杠避免 `\.` 等被 Markdown 当转义吃掉，
@@ -503,6 +508,10 @@ export class Runner {
   private readonly promptStore?: PromptStore;
   /** 排空重启开关：打开后新收到的用户消息存为 held(restart) 落盘，不写 CLI stdin */
   private _holdForRestart = false;
+  /** 排空模式：打开后 PreToolUse 拒绝并停止、PostToolUse 返回停止、onResult 不进入 limbo 续轮 */
+  private _draining = false;
+  /** 本轮是否已通过排空钩子（PreToolUse / PostToolUse）返回 continue: false */
+  private _drainStoppedInTurn = false;
   /** 本进程启动时冻结的自我优化开关（已运行会话不受切换影响，新会话生效） */
   private evolveEnabled = true;
   private localAnnounced: Announced | null = null;
@@ -584,6 +593,27 @@ export class Runner {
   /** 开关排空重启模式（供服务排空阶段调用） */
   setHoldForRestart(enabled: boolean): void {
     this._holdForRestart = enabled;
+  }
+
+  /** 是否处于排空模式 */
+  get draining(): boolean {
+    return this._draining;
+  }
+
+  /** 开关排空模式（供服务排空阶段调用）：若已处于 limbo 等续轮，立即结束本轮不再续轮 */
+  setDraining(enabled: boolean): void {
+    this._draining = enabled;
+    if (!enabled) {
+      this._drainStoppedInTurn = false;
+    } else if (this.limbo) {
+      this.finishTurn();
+    }
+  }
+
+  /** 清除内存队列中因排空暂存的 held(restart) 条目（排空取消、准备放行投递前调用） */
+  clearHeldForRestart(): void {
+    if (!this.queue.some((q) => q.held === 'restart')) return;
+    this.setQueue(this.queue.filter((q) => q.held !== 'restart'));
   }
 
   /** 本进程当前已生效的工具 / 子代理快照 id（启动时读取，实时生效推送后由 manager 更新） */
@@ -1248,6 +1278,7 @@ export class Runner {
     this.turnCompacted = false;
     this.turnCompactRequested = false;
     this.turnInterrupted = false;
+    this._drainStoppedInTurn = false;
     this.activeToolUses.clear();
     // 不清空 this.tasks：上一轮启动的后台子代理在新一轮开始时可能仍在运行
     this.clearLimbo();
@@ -1545,22 +1576,35 @@ export class Runner {
     return parts;
   }
 
-  /** PreToolUse 拦截门：对主线程和原生子代理都生效，在 permissions.deny 前返回明确英文理由 */
+  /** PreToolUse 拦截门：排空时拒绝新工具并立即停本轮；否则对主线程和原生子代理在 permissions.deny 前返回明确英文理由 */
   private onGateHook(requestId: string, input: Json): void {
     let response: Json = {};
     try {
-      const tool = typeof input.tool_name === 'string' ? input.tool_name : '';
-      const ti: Json = input.tool_input && typeof input.tool_input === 'object' ? input.tool_input : {};
-      if (tool && this._startSnapshot) {
-        const reason = gateReason(tool, ti, this.currentAnnounced());
-        if (reason) {
-          response = {
-            hookSpecificOutput: {
-              hookEventName: 'PreToolUse',
-              permissionDecision: 'deny',
-              permissionDecisionReason: reason,
-            },
-          };
+      if (this._draining) {
+        this._drainStoppedInTurn = true;
+        response = {
+          continue: false,
+          stopReason: DRAIN_STOP_REASON,
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'deny',
+            permissionDecisionReason: DRAIN_STOP_REASON,
+          },
+        };
+      } else {
+        const tool = typeof input.tool_name === 'string' ? input.tool_name : '';
+        const ti: Json = input.tool_input && typeof input.tool_input === 'object' ? input.tool_input : {};
+        if (tool && this._startSnapshot) {
+          const reason = gateReason(tool, ti, this.currentAnnounced());
+          if (reason) {
+            response = {
+              hookSpecificOutput: {
+                hookEventName: 'PreToolUse',
+                permissionDecision: 'deny',
+                permissionDecisionReason: reason,
+              },
+            };
+          }
         }
       }
     } catch { /* 出错就不介入 */ }
@@ -1588,7 +1632,7 @@ export class Runner {
     } catch { /* 进程已退出 */ }
   }
 
-  /** PostToolUse hook：仅主线程调用时附送通知与提醒，忽略原生子代理的工具调用 */
+  /** PostToolUse hook：仅主线程调用时附送通知与提醒，忽略原生子代理的工具调用；排空时加 continue: false 立即收尾本轮 */
   private onPostToolHook(requestId: string, input: Json): void {
     let response: Json = {};
     try {
@@ -1603,6 +1647,14 @@ export class Runner {
               hookEventName: 'PostToolUse',
               additionalContext: parts.join('\n\n'),
             },
+          };
+        }
+        if (this._draining) {
+          this._drainStoppedInTurn = true;
+          response = {
+            ...response,
+            continue: false,
+            stopReason: DRAIN_STOP_REASON,
           };
         }
       }
@@ -2152,6 +2204,11 @@ export class Runner {
         this.pendingTurnOk = true;
       }
     }
+    // 排空期间不进入 limbo（不开续轮：排队消息、委派通知、后台任务留待重启后投递）
+    if (this._draining) {
+      this.finishTurn();
+      return;
+    }
     // 排队列表里还有已发给 CLI 但没开始的消息：CLI 会自动为它开下一轮（send_now 中断后、later 都是这样）。
     // held（未写给 CLI）与 steering 并入当前轮（已 started）的不计入。
     const more = this.queue.some((q) => !q.held) || this.injected.size > 0;
@@ -2209,12 +2266,14 @@ export class Runner {
       interrupted: this.turnInterrupted,
       compactedInTurn: this.turnCompacted,
       compactRequestedInTurn: this.turnCompactRequested,
+      drainStopped: this._drainStoppedInTurn,
     };
     this.pendingStop = null;
     this.pendingTurnOk = false;
     this.turnCompacted = false;
     this.turnCompactRequested = false;
     this.turnInterrupted = false;
+    this._drainStoppedInTurn = false;
     this.lastRateLimit = null;
     this.limbo = false;
     this.expectNext = false;
@@ -2350,10 +2409,12 @@ export class Runner {
       interrupted: this.turnInterrupted || this.intentional,
       compactedInTurn: this.turnCompacted,
       compactRequestedInTurn: this.turnCompactRequested,
+      drainStopped: this._drainStoppedInTurn,
     };
     this.turnCompacted = false;
     this.turnCompactRequested = false;
     this.turnInterrupted = false;
+    this._drainStoppedInTurn = false;
 
     if (this.intentional) {
       // 空闲回收 / 中断超时被杀 / 关闭：对前端表现为"空闲、可用 --resume 续聊"，不报 exited
