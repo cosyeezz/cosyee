@@ -130,6 +130,7 @@ describe('buildArgs / validateConfig', () => {
       }
     }
     expect(PATH_PROMPT).toContain('[filename](path)');
+    expect(PATH_PROMPT).toContain('```powershell');
     expect(PATH_PROMPT).not.toMatch(/delegat|subagent|sonnet/i);
   });
   it('权限模式：缺省 / auto 为 bypassPermissions，plan 为 plan；始终带 --permission-prompt-tool stdio', () => {

@@ -315,11 +315,14 @@ function sanitizeQuestions(raw: unknown[]): AskQuestion[] {
  * 追加到 CLI 系统提示词的路径引用约定（同 axiom2）：模型用 Markdown 链接引用文件，
  * 前端据此把路径渲染成可点击、可预览的文件按钮。正斜杠避免 `\.` 等被 Markdown 当转义吃掉，
  * 含空格的路径用 <> 包住，否则链接目标会在空格处截断。
+ * 让用户执行的命令要求写进带 shell 语言标签的围栏代码块：前端只给这种块显示「运行」按钮，行内代码不识别。
  */
 export const PATH_PROMPT =
   'When referencing files, use Markdown links: [filename](path). Prefer absolute paths with forward slashes ' +
   '(e.g. [runner.ts](F:/repo/src/runner.ts)); append :line for a specific line ([runner.ts](F:/repo/src/runner.ts:42)); ' +
-  'wrap the target in <> when the path contains spaces ([a b.md](<F:/repo/a b.md>)). Do not put file links inside backticks.';
+  'wrap the target in <> when the path contains spaces ([a b.md](<F:/repo/a b.md>)). Do not put file links inside backticks. ' +
+  'When you suggest a command for the user to run in a terminal, put it in a fenced code block tagged with its shell ' +
+  '(```powershell on Windows, ```bash elsewhere) instead of inline backticks, so it shows a Run button.';
 
 /** flag settings 的 permissions.deny 里是否整条停用了某个工具（不含 Agent(x) 这类带参数的规则） */
 export function isDenied(settings: Record<string, unknown>, tool: string): boolean {
