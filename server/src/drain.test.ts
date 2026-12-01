@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionConfig } from '@cosyee/shared';
-import { Manager } from './claude/manager.js';
+import { DRAIN_GENERATING_GRACE_MS, Manager } from './claude/manager.js';
 import { DRAIN_STOP_REASON, Runner } from './claude/runner.js';
 import { QueueStore } from './claude/queueStore.js';
 import { DrainController, type DrainDelegates, type DrainState } from './drain.js';
@@ -344,6 +344,129 @@ describe('DrainController 与主会话排空', () => {
     s2.r.handleMessage(resultOk);
     expect(h.dots.getInflight(SID1)).toMatchObject({ phase: 'tool-running', toolUseId: 'tu-slow-1' });
     expect(h.dots.getInflight(SID2)?.phase).toBe('generating');
+  });
+
+  it('生成中宽限期：generating 会话超过 DRAIN_GENERATING_GRACE_MS 后立刻强停并记 generating，不等总超时', async () => {
+    vi.useFakeTimers();
+    const h = makeFakeHarness(dir);
+    const { r, writes } = h.startSession(SID1, 'long-text');
+    expect(r.phase).toBe('generating');
+
+    const ctrl = new DrainController({ manager: h.manager });
+    const drainP = ctrl.begin('rebuild', { timeoutMs: 180_000 });
+
+    // 未超过宽限期：不发 interrupt，仍在排空中
+    await vi.advanceTimersByTimeAsync(DRAIN_GENERATING_GRACE_MS - 1);
+    expect(ctrl.state.phase).toBe('draining');
+    expect(writes.some((w) => w.type === 'control_request' && w.request?.subtype === 'interrupt')).toBe(false);
+
+    // 到达宽限期：立即强停，记 inflight 为 generating，结果 forced 且未触发总超时
+    await vi.advanceTimersByTimeAsync(1);
+    const report = await drainP;
+
+    expect(report.timedOut).toBe(false);
+    expect(report.sessions).toEqual({ [SID1]: 'forced' });
+    expect(writes.filter((w) => w.type === 'control_request' && w.request?.subtype === 'interrupt')).toHaveLength(1);
+    expect(h.dots.getInflight(SID1)?.phase).toBe('generating');
+
+    // 随后 CLI 返回 result 也不应清除强停记下的 inflight
+    r.handleMessage(resultOk);
+    expect(h.dots.getInflight(SID1)?.phase).toBe('generating');
+  });
+
+  it('生成中宽限期：tool-running 会话在宽限期不被强停；宽限期后转为 generating 时被强停', async () => {
+    vi.useFakeTimers();
+    const h = makeFakeHarness(dir);
+    const { r, writes } = h.startSession(SID1, 'long-tool');
+    r.handleMessage({
+      type: 'assistant',
+      message: { content: [{ type: 'tool_use', id: 'tu-long-1', name: 'Bash', input: { command: 'sleep 30' } }] },
+    });
+    expect(r.phase).toBe('tool-running');
+
+    const ctrl = new DrainController({ manager: h.manager });
+    const drainP = ctrl.begin('rebuild', { timeoutMs: 180_000 });
+
+    // 超过宽限期仍处于 tool-running：继续等待，不发 interrupt
+    await vi.advanceTimersByTimeAsync(DRAIN_GENERATING_GRACE_MS + 5_000);
+    expect(ctrl.state.phase).toBe('draining');
+    expect(writes.some((w) => w.type === 'control_request' && w.request?.subtype === 'interrupt')).toBe(false);
+    expect(h.dots.getInflight(SID1)).toMatchObject({ phase: 'tool-running', toolUseId: 'tu-long-1' });
+
+    // 工具跑完但未在边界停下，继续进入 generating 阶段
+    r.handleMessage({
+      type: 'user',
+      message: { content: [{ type: 'tool_result', tool_use_id: 'tu-long-1', content: 'done' }] },
+    });
+    r.handleMessage({
+      type: 'stream_event',
+      event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'continuing...' } },
+    });
+    expect(r.phase).toBe('generating');
+
+    // 宽限期已过，轮询检查到转为 generating 后立即强停
+    await vi.advanceTimersByTimeAsync(1_000);
+    const report = await drainP;
+
+    expect(report.timedOut).toBe(false);
+    expect(report.sessions).toEqual({ [SID1]: 'forced' });
+    expect(writes.filter((w) => w.type === 'control_request' && w.request?.subtype === 'interrupt')).toHaveLength(1);
+    expect(h.dots.getInflight(SID1)?.phase).toBe('generating');
+  });
+
+  it('生成中宽限期：宽限期内正常停下的会话不会被重复处理或误强停', async () => {
+    vi.useFakeTimers();
+    const h = makeFakeHarness(dir);
+
+    const s1 = h.startSession(SID1, 'quick-text');
+    expect(s1.r.phase).toBe('generating');
+
+    const s2 = h.startSession(SID2, 'slow-tool');
+    s2.r.handleMessage({
+      type: 'assistant',
+      message: { content: [{ type: 'tool_use', id: 'tu-slow-2', name: 'Bash', input: { command: 'sleep 30' } }] },
+    });
+    expect(s2.r.phase).toBe('tool-running');
+
+    const ctrl = new DrainController({ manager: h.manager });
+    const drainP = ctrl.begin('rebuild', { timeoutMs: 180_000 });
+
+    // SID1 在宽限期内正常结束
+    await vi.advanceTimersByTimeAsync(5_000);
+    s1.r.handleMessage(resultOk);
+    expect(h.dots.getInflight(SID1)?.phase).toBe('drained');
+
+    // 推进超过宽限期：SID1 不应被再次处理或强停，SID2（tool-running）也不应被强停
+    await vi.advanceTimersByTimeAsync(DRAIN_GENERATING_GRACE_MS);
+    expect(ctrl.state.phase).toBe('draining');
+    expect(s1.writes.some((w) => w.type === 'control_request' && w.request?.subtype === 'interrupt')).toBe(false);
+    expect(s2.writes.some((w) => w.type === 'control_request' && w.request?.subtype === 'interrupt')).toBe(false);
+    expect(h.dots.getInflight(SID1)?.phase).toBe('drained');
+
+    // SID2 在工具边界正常停下
+    s2.r.handleMessage({
+      type: 'user',
+      message: { content: [{ type: 'tool_result', tool_use_id: 'tu-slow-2', content: 'ok' }] },
+    });
+    s2.r.handleMessage({
+      type: 'control_request',
+      request_id: 'hook-post-slow-2',
+      request: {
+        subtype: 'hook_callback',
+        callback_id: 'post-tool-notice',
+        input: { tool_name: 'Bash', tool_use_id: 'tu-slow-2' },
+      },
+    });
+    s2.r.handleMessage(resultOk);
+
+    const report = await drainP;
+    expect(report.timedOut).toBe(false);
+    expect(report.sessions).toEqual({
+      [SID1]: 'text-done',
+      [SID2]: 'tool-boundary',
+    });
+    expect(h.dots.getInflight(SID1)?.phase).toBe('drained');
+    expect(h.dots.getInflight(SID2)?.phase).toBe('drained');
   });
 
   it('drained 记录在 manager.shutdown() 与进程退出后仍保留在磁盘上', async () => {

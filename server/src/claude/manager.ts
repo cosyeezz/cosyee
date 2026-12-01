@@ -151,6 +151,12 @@ export type ResumeExtrasProvider = (sessionId: string) => string[];
 /** 单个主会话排空的结果类型 */
 export type SessionDrainOutcome = 'idle' | 'waiting-user' | 'tool-boundary' | 'text-done' | 'forced';
 
+/** 排空时非工具执行阶段（generating 等）的宽限时长（毫秒），超过后立即强停 */
+export const DRAIN_GENERATING_GRACE_MS = 20_000;
+
+/** 宽限期过后轮询检查已离开 tool-running 阶段会话的间隔（毫秒） */
+const DRAIN_GRACE_POLL_MS = 1_000;
+
 /** Manager.drainSessions 的返回结果 */
 export interface DrainSessionsResult {
   sessions: Record<string, SessionDrainOutcome>;
@@ -575,15 +581,49 @@ export class Manager {
     let timedOut = false;
     let settled = false;
     let timer: NodeJS.Timeout | null = null;
+    let graceTimer: NodeJS.Timeout | null = null;
+    let graceInterval: NodeJS.Timeout | null = null;
     let resolveAll!: (res: DrainSessionsResult) => void;
 
-    const finish = () => {
-      if (settled) return;
-      settled = true;
+    const clearTimers = () => {
       if (timer) {
         clearTimeout(timer);
         timer = null;
       }
+      if (graceTimer) {
+        clearTimeout(graceTimer);
+        graceTimer = null;
+      }
+      if (graceInterval) {
+        clearInterval(graceInterval);
+        graceInterval = null;
+      }
+    };
+
+    const forceDrain = (id: string, w: { runner: Runner; resolve: (outcome: SessionDrainOutcome) => void }) => {
+      if (this.drainWaiters.get(id) !== w) return;
+      this.drainWaiters.delete(id);
+      const r = w.runner;
+      const curPhase: InflightPhase = r.phase === 'tool-running' ? 'tool-running' : 'generating';
+      const curToolUseId = curPhase === 'tool-running' ? r.phaseToolUseId : undefined;
+      this.dots.markInflight(id, r.cwd, curPhase, curToolUseId);
+      this.forcedDrainSessions.add(id);
+      r.interrupt();
+      w.resolve('forced');
+    };
+
+    const forceGeneratingWaiters = () => {
+      if (settled) return;
+      for (const [id, w] of [...this.drainWaiters.entries()]) {
+        const ph = w.runner.phase;
+        if (ph === 'generating' || ph === null) forceDrain(id, w);
+      }
+    };
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimers();
       if (this.activeDrain?.promise === promise) this.activeDrain = null;
       resolveAll({ sessions: { ...sessions }, timedOut });
     };
@@ -632,23 +672,38 @@ export class Manager {
       finish();
     } else {
       timer = setTimeout(() => {
-        timer = null;
+        clearTimers();
         if (settled) return;
         const remaining = [...this.drainWaiters.entries()];
         if (remaining.length === 0) return;
         timedOut = true;
         for (const [id, w] of remaining) {
-          this.drainWaiters.delete(id);
-          const r = w.runner;
-          const curPhase: InflightPhase = r.phase === 'tool-running' ? 'tool-running' : 'generating';
-          const curToolUseId = curPhase === 'tool-running' ? r.phaseToolUseId : undefined;
-          this.dots.markInflight(id, r.cwd, curPhase, curToolUseId);
-          this.forcedDrainSessions.add(id);
-          r.interrupt();
-          w.resolve('forced');
+          forceDrain(id, w);
         }
       }, timeoutMs);
       timer.unref?.();
+
+      if (DRAIN_GENERATING_GRACE_MS < timeoutMs) {
+        graceTimer = setTimeout(() => {
+          graceTimer = null;
+          if (settled) return;
+          forceGeneratingWaiters();
+          if (!settled && this.drainWaiters.size > 0) {
+            graceInterval = setInterval(() => {
+              if (settled || this.drainWaiters.size === 0) {
+                if (graceInterval) {
+                  clearInterval(graceInterval);
+                  graceInterval = null;
+                }
+                return;
+              }
+              forceGeneratingWaiters();
+            }, DRAIN_GRACE_POLL_MS);
+            graceInterval.unref?.();
+          }
+        }, DRAIN_GENERATING_GRACE_MS);
+        graceTimer.unref?.();
+      }
 
       void Promise.all(pendingPromises).then(() => finish());
     }
