@@ -937,8 +937,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         <ul className="cz-queue" aria-label="排队中的消息">
           {queueItems.map((q) => (
             <li key={q.id} className={`cz-queue__item${q.held ? ' is-held' : ''}`}>
-              <span className={`cz-queue__tag cz-queue__tag--${q.held === 'compact' ? 'compact' : q.mode}`}>
-                {q.held === 'compact' ? '压缩后发送' : q.mode === 'next' ? '插话' : '排队'}
+              <span className={`cz-queue__tag cz-queue__tag--${q.held ?? q.mode}`}>
+                {q.held === 'compact' ? '压缩后发送' : q.held === 'restart' ? '重启后发送' : q.mode === 'next' ? '插话' : '排队'}
               </span>
               <QueueText text={q.text} />
               {!q.held && (

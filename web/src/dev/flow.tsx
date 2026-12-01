@@ -1,16 +1,21 @@
 // 会话流调试页：http://127.0.0.1:5173/?dev=flow
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { SessionMeta, Step, Turn } from '@cosyee/shared';
+import type { PendingPrompt, QueueItem, SessionConfig, SessionMeta, Step, StopInfo, Turn } from '@cosyee/shared';
 import '../styles/tokens.css';
 import { ConversationView } from '../ui/flow/ConversationView';
 import { SessionDock } from '../ui/flow/SessionDock';
 import { SubagentOverlay } from '../ui/flow/SubagentOverlay';
+import { Composer, type ComposerHandle } from '../ui/composer/Composer';
+import { PromptPanel } from '../ui/prompt/PromptPanel';
 import { FilesContext, type FilesApi, type ImageOpenRequest } from '../ui/files/FileContext';
 import { FlowMetaContext, type FlowMeta } from '../ui/flow/flowContext';
 import { FilePreview } from '../ui/files/FilePreview';
 import { ImageViewer } from '../ui/files/ImageViewer';
 import { mockTurns } from '../mock/flow';
 import { mockWorkspaces } from '../mock/shell';
+import {
+  MOCK_SKILLS, MOCK_SLASH_COMMANDS, mockPick, mockPreviewInfo, mockPreviewRawUrl, mockUpload,
+} from '../mock/composer';
 
 // 调试页演示图：运行时用 canvas 生成高分辨率仿界面截图（带网格与小字号文字，便于验证缩放与像素化）
 let demoWideCache: string | null = null;
@@ -268,11 +273,133 @@ const SIM_ANSWER =
   Array.from({ length: 8 }, (_, i) => `${i + 1}. 第 ${i + 1} 条结论：模拟文字不断追加，列表会越来越长。`).join('\n') +
   '\n\n```ts\nconst done = true;\nconsole.log("流式结束");\n```\n\n以上。';
 
+type StopPreset = 'none' | 'waiting' | 'rate_limit' | 'retrying' | 'reconnected';
+type PromptPreset = 'none' | 'stale-plan' | 'stale-question';
+
+function makeStopPreset(preset: StopPreset): StopInfo | null {
+  const now = Date.now();
+  switch (preset) {
+    case 'none':
+      return null;
+    case 'waiting':
+      return {
+        kind: 'transient',
+        reason: 'API Error: 529 overloaded_error',
+        retryAt: now + 95_000,
+        attempts: 1,
+        state: 'waiting',
+        at: now - 5_000,
+      };
+    case 'rate_limit':
+      return {
+        kind: 'rate_limit',
+        reason: "You've hit your 5-hour limit",
+        retryAt: now + 45 * 60_000 + 20_000,
+        attempts: 0,
+        state: 'waiting',
+        at: now - 10_000,
+      };
+    case 'retrying':
+      return {
+        kind: 'transient',
+        reason: 'API Error: 529 overloaded_error',
+        attempts: 2,
+        state: 'retrying',
+        at: now,
+      };
+    case 'reconnected':
+      return {
+        kind: 'interrupted',
+        reason: '服务重启，这一轮没有执行完',
+        attempts: 0,
+        state: 'stopped',
+        at: now - 30_000,
+      };
+  }
+}
+
+const DEMO_RESTART_QUEUE: QueueItem[] = [
+  { id: 'dev-q-restart', text: '服务恢复后请继续跑完单测并汇总结果', mode: 'later', at: Date.now() - 20_000, held: 'restart' },
+  { id: 'dev-q-later', text: '顺便检查下类型定义是否完整', mode: 'later', at: Date.now() - 10_000 },
+];
+
+const DEMO_STALE_PLAN: PendingPrompt = {
+  kind: 'plan',
+  id: 'dev-stale-plan',
+  at: Date.now() - 120_000,
+  stale: true,
+  planFilePath: 'C:/Users/me/.claude/plans/recovery-demo.md',
+  plan: [
+    '# 重启恢复改造计划',
+    '',
+    '1. 会话停止提示条支持倒计时刷新与重试进行态',
+    '2. 排队消息对排空暂存项显示「重启后发送」并支持撤回编辑',
+    '3. 重启后恢复的计划与问答卡片标注「重启前未确认」',
+  ].join('\n'),
+};
+
+const DEMO_STALE_QUESTION: PendingPrompt = {
+  kind: 'question',
+  id: 'dev-stale-question',
+  at: Date.now() - 90_000,
+  stale: true,
+  questions: [
+    {
+      header: '重试策略',
+      question: '限流倒计时超过 1 小时时，是否仍然保持自动重试？',
+      options: [
+        { label: '保持自动重试', description: '到达重置时间后自动继续' },
+        { label: '改为手动重试', description: '仅保留提示条，等待手动触发' },
+      ],
+    },
+  ],
+};
+
+function initialRecoveryParams(): { stop: StopPreset; prompt: PromptPreset; queue: boolean } {
+  const sp = new URLSearchParams(window.location.search);
+  const s = sp.get('stop');
+  const p = sp.get('prompt');
+  const q = sp.get('queue');
+  const stop: StopPreset =
+    s === 'none' || s === 'waiting' || s === 'rate_limit' || s === 'retrying' || s === 'reconnected' ? s : 'waiting';
+  const prompt: PromptPreset =
+    p === 'none' || p === 'stale-plan' || p === 'stale-question' ? p : 'stale-plan';
+  const queue = q === '0' || q === 'false' ? false : true;
+  return { stop, prompt, queue };
+}
+
 export default function FlowDev() {
+  const init = useMemo(initialRecoveryParams, []);
   const [turns, setTurns] = useState<Turn[]>(() => [...mockTurns, PANEL_DEMO]);
   const [openSub, setOpenSub] = useState<{ turnId: string; toolUseId: string } | null>(null);
+  const [stopPreset, setStopPreset] = useState<StopPreset>(init.stop);
+  const [stopInfo, setStopInfo] = useState<StopInfo | null>(() => makeStopPreset(init.stop));
+  const [promptPreset, setPromptPreset] = useState<PromptPreset>(init.prompt);
+  const [queue, setQueue] = useState<QueueItem[]>(() => (init.queue ? DEMO_RESTART_QUEUE : []));
+  const [config, setConfig] = useState<SessionConfig>({ model: 'sonnet', effort: 'medium' });
+  const [recoveryLog, setRecoveryLog] = useState('');
+  const composerRef = useRef<ComposerHandle>(null);
   const timers = useRef<number[]>([]);
   const toolSeq = useRef(0);
+
+  const selectStopPreset = (next: StopPreset) => {
+    setStopPreset(next);
+    setStopInfo(makeStopPreset(next));
+    setRecoveryLog('');
+  };
+
+  // 有 stop 演示时，确保最后一轮为非活跃态（done），演示重连/刷新后提示条稳定展示
+  const viewTurns = useMemo<Turn[]>(() => {
+    if (!stopInfo || turns.length === 0) return turns;
+    const last = turns[turns.length - 1]!;
+    if (last.status !== 'running' && last.status !== 'understanding') return turns;
+    return [...turns.slice(0, -1), { ...last, status: 'done', endedAt: last.endedAt ?? Date.now() }];
+  }, [turns, stopInfo]);
+
+  const prompts = useMemo<PendingPrompt[]>(
+    () => (promptPreset === 'stale-plan' ? [DEMO_STALE_PLAN] : promptPreset === 'stale-question' ? [DEMO_STALE_QUESTION] : []),
+    [promptPreset],
+  );
 
   const patch = useCallback((id: string, fn: (t: Turn) => Turn) => {
     setTurns((ts) => ts.map((t) => (t.id === id ? fn(t) : t)));
@@ -377,6 +504,11 @@ export default function FlowDev() {
     clearTimers();
     setOpenSub(null);
     setTurns([...mockTurns, PANEL_DEMO]);
+    setStopPreset('waiting');
+    setStopInfo(makeStopPreset('waiting'));
+    setPromptPreset('stale-plan');
+    setQueue(DEMO_RESTART_QUEUE);
+    setRecoveryLog('');
   };
 
   const run = useMemo(() => {
@@ -433,16 +565,120 @@ export default function FlowDev() {
         <button onClick={appendTool} disabled={!target}>追加工具步骤</button>
         <button onClick={finish} disabled={!target}>结束为 done</button>
         <button onClick={reset}>重置</button>
-        <span style={{ color: 'var(--text-3)', fontSize: 12 }}>手动按钮作用于最后一个 running 的轮</span>
+        <span style={{ color: 'var(--text-3)', fontSize: 12 }}>|</span>
+        <span style={{ color: 'var(--text-3)', fontSize: 12 }}>停止提示：</span>
+        {(
+          [
+            ['none', '无'],
+            ['waiting', '倒计时中'],
+            ['rate_limit', '额度倒计时'],
+            ['retrying', '正在自动重试'],
+            ['reconnected', '重连后恢复'],
+          ] as const
+        ).map(([key, label]) => (
+          <button
+            key={key}
+            onClick={() => selectStopPreset(key)}
+            style={stopPreset === key ? { borderColor: 'var(--accent)', color: 'var(--accent)' } : undefined}
+          >
+            {label}
+          </button>
+        ))}
+        <span style={{ color: 'var(--text-3)', fontSize: 12 }}>|</span>
+        <label style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+          <input
+            type="checkbox"
+            checked={queue.length > 0}
+            onChange={(e) => setQueue(e.target.checked ? DEMO_RESTART_QUEUE : [])}
+          />
+          held=restart 排队
+        </label>
+        <label style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+          <input
+            type="checkbox"
+            checked={promptPreset === 'stale-plan'}
+            onChange={(e) => setPromptPreset(e.target.checked ? 'stale-plan' : 'none')}
+          />
+          stale 计划卡
+        </label>
+        <label style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+          <input
+            type="checkbox"
+            checked={promptPreset === 'stale-question'}
+            onChange={(e) => setPromptPreset(e.target.checked ? 'stale-question' : 'none')}
+          />
+          stale 问答卡
+        </label>
+        {recoveryLog && <span style={{ color: 'var(--accent)', fontSize: 12 }}>{recoveryLog}</span>}
         <span style={{ color: 'var(--text-3)', fontSize: 12 }}>
           选中回复：{lastReply ? `「${lastReply.quote}」→ ${lastReply.reply || '（空）'}` : '在答复里选中文字试试'}
         </span>
       </div>
       <div style={{ flex: 1, minHeight: 0 }}>
-        <ConversationView turns={turns} meta={DEV_SESSION_META} onReply={(quote, reply) => setLastReply({ quote, reply })} />
+        <ConversationView
+          turns={viewTurns}
+          meta={DEV_SESSION_META}
+          onReply={(quote, reply) => setLastReply({ quote, reply })}
+          stop={stopInfo}
+          onRetryNow={() => {
+            setStopPreset('retrying');
+            setStopInfo((prev) =>
+              prev ? { ...prev, state: 'retrying', attempts: prev.attempts + 1, at: Date.now() } : makeStopPreset('retrying'),
+            );
+            setRecoveryLog('已触发立即重试');
+          }}
+          onRetryCancel={() => {
+            setStopInfo((prev) => (prev ? { ...prev, state: 'stopped', retryAt: undefined } : null));
+            setRecoveryLog('已取消自动重试');
+          }}
+        />
       </div>
-      <div style={{ maxWidth: 'var(--content-max)', width: '100%', margin: '0 auto', padding: '0 var(--sp-4) var(--sp-3)', boxSizing: 'border-box' }}>
-        <SessionDock turns={turns} sessionKey="dev" onOpenSubagent={onOpen} />
+      <div style={{ maxWidth: 'var(--content-max)', width: '100%', margin: '0 auto', padding: '0 var(--sp-4) var(--sp-3)', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', gap: 'var(--sp-2)' }}>
+        <SessionDock turns={viewTurns} sessionKey="dev" onOpenSubagent={onOpen} />
+        <PromptPanel
+          items={prompts}
+          onReply={(_id, reply) => {
+            setRecoveryLog(`已回应卡片：${reply.kind}`);
+            setPromptPreset('none');
+          }}
+          onHandoff={async () => {
+            setRecoveryLog('已触发新会话执行');
+            setPromptPreset('none');
+          }}
+        />
+        <Composer
+          ref={composerRef}
+          running={false}
+          planReview={promptPreset === 'stale-plan'}
+          placeholder={promptPreset === 'stale-plan' ? '继续完善：说说计划哪里要改（Enter 发送）' : undefined}
+          queue={queue}
+          onQueueSendNow={(id) => {
+            setQueue((list) => list.filter((q) => q.id !== id));
+            setRecoveryLog(`立即发送排队项 ${id}`);
+          }}
+          onQueueCancel={(id) => {
+            const hit = queue.find((q) => q.id === id);
+            setQueue((list) => list.filter((q) => q.id !== id));
+            if (hit) {
+              composerRef.current?.restoreText(hit.text, 'append');
+              setRecoveryLog(`已撤回「${hit.text.slice(0, 12)}…」至输入框`);
+            }
+          }}
+          onSend={(text) => {
+            setRecoveryLog(`已发送：${text.slice(0, 20)}`);
+            if (promptPreset === 'stale-plan') setPromptPreset('none');
+          }}
+          onInterrupt={() => setRecoveryLog('已中断')}
+          pick={mockPick}
+          upload={mockUpload}
+          supportsMixed={false}
+          previewInfo={mockPreviewInfo}
+          previewRawUrl={mockPreviewRawUrl}
+          slashCommands={MOCK_SLASH_COMMANDS}
+          skills={MOCK_SKILLS}
+          config={config}
+          onConfigChange={setConfig}
+        />
       </div>
       <SubagentOverlay run={run} onClose={onClose} />
       {preview && <FilePreview session="dev" cwd={DEV_CWD} path={preview.path} line={preview.line} nonce={preview.nonce} onClose={closePreview} />}

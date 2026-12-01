@@ -80,6 +80,13 @@ describe('PromptPanel 提问', () => {
     m.click(m.btn('跳过'));
     expect(m.onReply).toHaveBeenCalledWith('p1', { kind: 'skip' });
   });
+
+  it('stale 问答卡显示「重启前未确认」标签且仍可正常作答', () => {
+    const m = mount([{ ...single, stale: true }]);
+    expect(m.host.querySelector('.cz-prompt__stale')?.textContent).toBe('重启前未确认');
+    m.click(m.btn('甲'));
+    expect(m.onReply).toHaveBeenCalledWith('p1', { kind: 'answer', answers: { '选哪个？': '甲' } });
+  });
 });
 
 describe('PromptPanel 计划', () => {
@@ -120,5 +127,12 @@ describe('PromptPanel 计划', () => {
     expect(m.host.querySelector('.cz-composer__editor')).toBeNull();
     expect([...m.host.querySelectorAll('button')].some((b) => b.textContent?.includes('继续完善'))).toBe(false);
     expect(m.host.querySelector('.cz-prompt__tip')?.textContent).toContain('下方输入框');
+  });
+
+  it('stale 计划卡显示「重启前未确认」标签且仍可正常批准', () => {
+    const m = mount([{ ...plan, stale: true }]);
+    expect(m.host.querySelector('.cz-prompt__stale')?.textContent).toBe('重启前未确认');
+    m.click(m.btn('批准并执行'));
+    expect(m.onReply).toHaveBeenCalledWith('pl', { kind: 'approve' });
   });
 });

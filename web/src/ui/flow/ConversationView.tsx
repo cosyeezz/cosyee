@@ -7,7 +7,7 @@ import type { QuoteReply } from '../../core/quote';
 import { canAnimate } from '../motion/reduced';
 import { buildDividers, placeDividers, type InlineDivider } from './dividers';
 import { FlowDivider } from './FlowDivider';
-import { compactTurnLabel, isActiveCompactTurn, isHiddenTurn, isTurnActive } from './format';
+import { compactTurnLabel, isActiveCompactTurn, isHiddenTurn, shouldShowStop } from './format';
 import { groupSteered, type TurnGroup } from './mergeSteer';
 import { setFlowZoom, useFlowZoomControls } from './flowZoom';
 import { ReplyMarks, type ReplyMarksHandle } from './ReplyMarks';
@@ -103,14 +103,13 @@ const TurnItem = memo(function TurnItem({
   onJumpSource?: (source: ReplySource) => void;
 }) {
   const { parts, turn } = group;
-  const active = isTurnActive(turn);
   const compacting = isActiveCompactTurn(turn);
   const isRestartInterrupted = stop?.kind === 'interrupted';
   const displayTurn = useMemo<Turn>(
     () => (isRestartInterrupted && turn.status === 'done' ? { ...turn, status: 'interrupted', reason: '服务重启中断' } : turn),
     [turn, isRestartInterrupted],
   );
-  const showStop = !!stop && !active && (turn.status === 'error' || isRestartInterrupted);
+  const showStop = shouldShowStop(turn, stop);
   if (compacting) {
     return (
       <section className="cz-flow__item" data-turn-id={parts.map((p) => p.id).join(' ')}>
@@ -145,7 +144,7 @@ const TurnItem = memo(function TurnItem({
         ),
       )}
       <TurnView turn={displayTurn} dividers={dividers} onForkAfter={onForkAfter} />
-      {showStop && <StopNotice stop={stop} onRetryNow={onRetryNow} onRetryCancel={onRetryCancel} />}
+      {showStop && stop && <StopNotice stop={stop} onRetryNow={onRetryNow} onRetryCancel={onRetryCancel} />}
     </section>
   );
 });

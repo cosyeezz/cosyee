@@ -147,7 +147,8 @@
   color: var(--text-3);
 }
 .cz-queue__tag--next { color: var(--accent); }
-.cz-queue__tag--compact {
+.cz-queue__tag--compact,
+.cz-queue__tag--restart {
   color: var(--warn);
   background: color-mix(in srgb, var(--warn) 12%, transparent);
 }

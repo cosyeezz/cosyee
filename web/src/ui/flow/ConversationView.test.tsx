@@ -109,7 +109,7 @@ describe('ConversationView：StopNotice 与重启中断展示', () => {
     }
   });
 
-  it('最后一轮 done + 非 interrupted stop：不显示提示条', async () => {
+  it('最后一轮 done + 非 interrupted stop（重连后恢复）：同样显示提示条', async () => {
     const turn = makeTurn('t-fatal', { status: 'done' });
     const fatalStop: StopInfo = {
       kind: 'fatal',
@@ -119,8 +119,27 @@ describe('ConversationView：StopNotice 与重启中断展示', () => {
       at: Date.now(),
     };
     await mount({ turns: [turn], stop: fatalStop, onRetryNow: vi.fn() });
-    expect(host!.querySelector('.cz-flow__stop')).toBeNull();
+    const stopEl = host!.querySelector('.cz-flow__stop');
+    expect(stopEl).not.toBeNull();
+    expect(stopEl?.textContent).toContain('Prompt is too long');
     expect(host!.querySelector('.cz-flow__turn.is-done')).not.toBeNull();
+  });
+
+  it('retrying 时在上一轮结束态显示「正在自动重试」，新一轮开始后隐藏', async () => {
+    const retryingStop: StopInfo = {
+      kind: 'transient',
+      state: 'retrying',
+      attempts: 1,
+      reason: '529 overloaded',
+      at: Date.now(),
+    };
+    const t1 = makeTurn('t1', { status: 'done' });
+    await mount({ turns: [t1], stop: retryingStop, onRetryNow: vi.fn() });
+    expect(host!.querySelector('.cz-flow__stop.is-retrying')?.textContent).toContain('正在自动重试');
+
+    const t2 = makeTurn('t2', { status: 'understanding', endedAt: undefined });
+    await act(async () => root!.render(<ConversationView turns={[t1, t2]} stop={retryingStop} onRetryNow={vi.fn()} />));
+    expect(host!.querySelector('.cz-flow__stop')).toBeNull();
   });
 });
 

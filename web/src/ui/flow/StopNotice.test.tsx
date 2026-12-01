@@ -10,6 +10,7 @@ import { StopNotice, type StopNoticeProps } from './StopNotice';
 let root: Root | null = null;
 let host: HTMLElement | null = null;
 afterEach(() => {
+  vi.useRealTimers();
   act(() => root?.unmount());
   host?.remove();
   root = host = null;
@@ -26,9 +27,9 @@ const click = async (el: Element) => act(async () => void el.dispatchEvent(new M
 const buttons = () => [...host!.querySelectorAll<HTMLButtonElement>('button')];
 
 describe('StopNotice', () => {
-  it('waiting（rate_limit）：显示时间与两个按钮，点击触发对应回调', async () => {
-    const now = new Date(2026, 10, 24, 14, 0).getTime();
-    const retryAt = new Date(2026, 10, 24, 21, 5).getTime();
+  it('waiting（rate_limit）：显示倒计时与两个按钮，点击触发对应回调', async () => {
+    const now = new Date(2026, 10, 24, 14, 0, 0).getTime();
+    const retryAt = now + 2 * 60_000 + 30_000;
     const onRetryNow = vi.fn();
     const onRetryCancel = vi.fn();
     const stop: StopInfo = {
@@ -41,7 +42,7 @@ describe('StopNotice', () => {
     };
 
     await mount({ stop, onRetryNow, onRetryCancel, now });
-    expect(host!.textContent).toContain('已达额度上限 · 21:05 自动重试');
+    expect(host!.textContent).toContain('已达额度上限 · 2 分 30 秒后自动重试');
     expect(host!.querySelector('.cz-flow__stop-text')?.getAttribute('title')).toBe(stop.reason);
 
     const btns = buttons();
@@ -52,20 +53,27 @@ describe('StopNotice', () => {
     expect(onRetryCancel).toHaveBeenCalledTimes(1);
   });
 
-  it('waiting（跨天 + transient）：显示 M月D日 HH:mm 与重试次数', async () => {
-    const now = new Date(2026, 10, 24, 23, 50).getTime();
-    const retryAt = new Date(2026, 10, 25, 0, 15).getTime();
+  it('waiting（transient）：秒级与分秒倒计时，每秒自动刷新直至即将自动重试', async () => {
+    vi.useFakeTimers();
+    const base = new Date(2026, 10, 24, 14, 0, 0).getTime();
+    vi.setSystemTime(base);
     const stop: StopInfo = {
       kind: 'transient',
       reason: 'API Error: 529 overloaded',
-      retryAt,
+      retryAt: base + 61_000,
       attempts: 1,
       state: 'waiting',
-      at: now,
+      at: base,
     };
 
-    await mount({ stop, onRetryNow: vi.fn(), onRetryCancel: vi.fn(), now });
-    expect(host!.textContent).toContain('请求异常中断 · 11月25日 00:15 自动重试（第 2 次）');
+    await mount({ stop, onRetryNow: vi.fn(), onRetryCancel: vi.fn() });
+    expect(host!.textContent).toContain('请求异常中断 · 1 分 1 秒后自动重试（第 2 次）');
+
+    await act(async () => { vi.advanceTimersByTime(2_000); });
+    expect(host!.textContent).toContain('请求异常中断 · 59 秒后自动重试（第 2 次）');
+
+    await act(async () => { vi.advanceTimersByTime(59_000); });
+    expect(host!.textContent).toContain('请求异常中断 · 即将自动重试（第 2 次）');
   });
 
   it('stopped：显示原因（title 为全文）与「重试」按钮', async () => {
@@ -102,7 +110,7 @@ describe('StopNotice', () => {
     expect(buttons().map((b) => b.textContent)).toEqual(['重试']);
   });
 
-  it('retrying：不渲染', async () => {
+  it('retrying：显示「正在自动重试」进行态，不渲染操作按钮', async () => {
     const stop: StopInfo = {
       kind: 'rate_limit',
       reason: 'limit',
@@ -112,7 +120,25 @@ describe('StopNotice', () => {
     };
 
     await mount({ stop, onRetryNow: vi.fn(), onRetryCancel: vi.fn() });
-    expect(host!.innerHTML).toBe('');
+    const el = host!.querySelector('.cz-flow__stop.is-retrying');
+    expect(el).not.toBeNull();
+    expect(el?.getAttribute('aria-busy')).toBe('true');
+    expect(host!.textContent).toContain('正在自动重试');
+    expect(buttons()).toHaveLength(0);
+  });
+
+  it('retrying（transient）：显示「正在自动重试」与重试次数', async () => {
+    const stop: StopInfo = {
+      kind: 'transient',
+      reason: '529',
+      attempts: 2,
+      state: 'retrying',
+      at: Date.now(),
+    };
+
+    await mount({ stop, onRetryNow: vi.fn(), onRetryCancel: vi.fn() });
+    expect(host!.textContent).toContain('正在自动重试（第 2 次）');
+    expect(buttons()).toHaveLength(0);
   });
 
   it('stopped（interrupted）：显示重启中断文案与「重试」按钮，点击触发 onRetryNow', async () => {
@@ -147,9 +173,9 @@ describe('StopNotice', () => {
     expect(host!.querySelector('.cz-flow__stop-text')?.textContent).toBe('服务重启，这一轮没有执行完');
   });
 
-  it('waiting（interrupted）：沿用 transient 的异常中断自动重试文案', async () => {
-    const now = new Date(2026, 10, 24, 14, 0).getTime();
-    const retryAt = new Date(2026, 10, 24, 14, 5).getTime();
+  it('waiting（interrupted）：沿用 transient 的异常中断倒计时文案', async () => {
+    const now = new Date(2026, 10, 24, 14, 0, 0).getTime();
+    const retryAt = now + 5 * 60_000;
     const stop: StopInfo = {
       kind: 'interrupted',
       reason: '服务重启',
@@ -160,6 +186,6 @@ describe('StopNotice', () => {
     };
 
     await mount({ stop, onRetryNow: vi.fn(), onRetryCancel: vi.fn(), now });
-    expect(host!.textContent).toContain('请求异常中断 · 14:05 自动重试（第 1 次）');
+    expect(host!.textContent).toContain('请求异常中断 · 5 分 0 秒后自动重试（第 1 次）');
   });
 });

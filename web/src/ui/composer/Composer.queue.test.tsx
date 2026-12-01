@@ -115,6 +115,23 @@ describe('Composer 队列列表', () => {
     act(() => item.querySelector('button')!.click());
     expect(onQueueCancel).toHaveBeenCalledWith('qh');
   });
+
+  it('held=restart 的排队项显示「重启后发送」标签、隐藏「立即发送」，仍可撤回编辑', () => {
+    const onQueueCancel = vi.fn();
+    const m = mount({
+      running: false,
+      queue: [{ id: 'qr', text: '等重启完再发', mode: 'later', at: 4, held: 'restart' }],
+      onQueueCancel,
+    });
+    const item = m.host.querySelector('.cz-queue__item')!;
+    const tag = item.querySelector('.cz-queue__tag')!;
+    expect(tag.textContent).toBe('重启后发送');
+    expect(tag.classList.contains('cz-queue__tag--restart')).toBe(true);
+    const btns = Array.from(item.querySelectorAll('button')).map((b) => b.textContent);
+    expect(btns).toEqual(['撤回编辑']);
+    act(() => item.querySelector('button')!.click());
+    expect(onQueueCancel).toHaveBeenCalledWith('qr');
+  });
 });
 
 describe('Composer.restoreText', () => {

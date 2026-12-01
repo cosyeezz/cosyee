@@ -1,5 +1,5 @@
 // 会话流用到的纯函数（无 React 依赖，便于单测）。
-import type { Attachment, SubagentConfig, SubagentRun, ToolStep, Turn } from '@cosyee/shared';
+import type { Attachment, StopInfo, SubagentConfig, SubagentRun, ToolStep, Turn } from '@cosyee/shared';
 import { EFFORTS, modelLabel } from '@cosyee/shared';
 import { toolLabel } from '../../core/reducer/util';
 
@@ -11,6 +11,22 @@ export function formatDuration(ms: number): string {
   if (total < 60) return `${total} 秒`;
   if (total < 3600) return `${Math.floor(total / 60)} 分 ${total % 60} 秒`;
   return `${Math.floor(total / 3600)} 小时 ${Math.floor((total % 3600) / 60)} 分`;
+}
+
+/**
+ * 倒计时剩余时长：<60s「12 秒」，<1h「3 分 5 秒」，否则「1 小时 2 分 3 秒」；
+ * 已到点或无效值返回空串（调用方显示「即将自动重试」）。
+ */
+export function formatCountdown(retryAt: number, now: number = Date.now()): string {
+  const diff = retryAt - now;
+  if (!Number.isFinite(diff) || diff <= 0) return '';
+  const total = Math.ceil(diff / 1000);
+  if (total < 60) return `${total} 秒`;
+  if (total < 3600) return `${Math.floor(total / 60)} 分 ${total % 60} 秒`;
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  return `${h} 小时 ${m} 分 ${s} 秒`;
 }
 
 /** 本地时间 HH:mm */
@@ -285,6 +301,11 @@ export function isHiddenTurn(
 /** 回合是否仍在进行 */
 export const isTurnActive = (turn: Pick<Turn, 'status'>): boolean =>
   turn.status === 'understanding' || turn.status === 'running';
+
+/** 是否在当前轮下方显示停止提示条：只要有 stop 记录且本轮不在执行中即显示（重连后不依赖 turn.status === 'error'） */
+export function shouldShowStop(turn: Pick<Turn, 'status'>, stop: StopInfo | null | undefined): boolean {
+  return !!stop && !isTurnActive(turn);
+}
 
 /** 工具结果内容（string / [{type:'text',text}] / 其他）转纯文本 */
 export function toolContentToText(content: unknown): string {

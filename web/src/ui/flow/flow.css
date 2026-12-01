@@ -462,6 +462,41 @@
 .cz-flow__agent-stop { flex: none; width: 24px; height: 24px; color: var(--text-3); }
 .cz-flow__agent-stop:hover { color: var(--danger); }
 .cz-flow__agent-bg { flex: none; }
+.cz-flow__ptag.cz-flow__agent-state { flex: none; margin-left: 0; white-space: nowrap; }
+.cz-flow__agent-state--resuming {
+  border-color: color-mix(in srgb, var(--warn) 50%, var(--border));
+  background: color-mix(in srgb, var(--warn) 12%, transparent);
+  color: var(--warn);
+  animation: cz-agent-pulse 2.2s ease-in-out infinite;
+}
+.cz-flow__agent-state--paused {
+  border-color: color-mix(in srgb, var(--warn) 36%, var(--border));
+  background: color-mix(in srgb, var(--warn) 6%, transparent);
+  color: var(--text-2);
+}
+.cz-flow__agent-state--stopped {
+  border-color: var(--border);
+  color: var(--text-3);
+}
+.cz-agent-icon--resuming {
+  color: var(--warn);
+  animation: cz-agent-spin 1.6s linear infinite;
+}
+.cz-agent-icon--paused {
+  color: var(--warn);
+  opacity: .85;
+}
+@keyframes cz-agent-spin {
+  to { transform: rotate(360deg); }
+}
+@keyframes cz-agent-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: .68; }
+}
+:root[data-motion="reduce"] .cz-agent-icon--resuming,
+:root[data-motion="reduce"] .cz-flow__agent-state--resuming {
+  animation: none;
+}
 .cz-flow__agent-model {
   flex: none;
   max-width: 14ch;

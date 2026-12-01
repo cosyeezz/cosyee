@@ -48,9 +48,9 @@ export function PromptPanel({ items, onReply, onHandoff }: PromptPanelProps) {
       {...leavingProps(leaving)}
     >
       {cur.kind === 'question' ? (
-        <QuestionCard key={cur.id} id={cur.id} questions={cur.questions} onReply={reply} cls={cardCls} />
+        <QuestionCard key={cur.id} id={cur.id} questions={cur.questions} stale={cur.stale} onReply={reply} cls={cardCls} />
       ) : (
-        <PlanCard key={cur.id} id={cur.id} plan={cur.plan} planFilePath={cur.planFilePath} onReply={reply} onHandoff={handoff} cls={cardCls} />
+        <PlanCard key={cur.id} id={cur.id} plan={cur.plan} planFilePath={cur.planFilePath} stale={cur.stale} onReply={reply} onHandoff={handoff} cls={cardCls} />
       )}
       {more > 0 && <div className="cz-prompt__more">还有 {more} 个待处理</div>}
     </section>
@@ -78,7 +78,7 @@ const isTextTarget = (t: EventTarget | null) => {
   return !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable);
 };
 
-function QuestionCard({ id, questions, onReply, cls }: { id: string; questions: AskQuestion[]; onReply: PromptPanelProps['onReply']; cls: string }) {
+function QuestionCard({ id, questions, stale, onReply, cls }: { id: string; questions: AskQuestion[]; stale?: boolean; onReply: PromptPanelProps['onReply']; cls: string }) {
   const [state, setState] = useState<QState[]>(() => questions.map(() => EMPTY_Q));
   const quick = questions.length === 1 && !questions[0]!.multiSelect;
   const answers = questions.map((q, i) => answerOf(q, state[i] ?? EMPTY_Q));
@@ -131,7 +131,10 @@ function QuestionCard({ id, questions, onReply, cls }: { id: string; questions: 
   const stagger = () => ({ '--i': seq++ }) as CSSProperties;
   return (
     <div className={`cz-prompt__card${cls}`}>
-      <div className="cz-prompt__title">Claude 想问你</div>
+      <div className="cz-prompt__title">
+        <span>Claude 想问你</span>
+        {stale && <span className="cz-prompt__stale">重启前未确认</span>}
+      </div>
       <div className="cz-prompt__body">
         {questions.map((q, i) => {
           const s = state[i] ?? EMPTY_Q;
@@ -206,7 +209,7 @@ function QuestionCard({ id, questions, onReply, cls }: { id: string; questions: 
 // ───────────── 计划 ─────────────
 
 // 修改意见不在卡片里填：直接写在下方的主输入框（占位提示「继续完善…」，发送即作为意见回给模型，见 MainApp）
-function PlanCard({ id, plan, planFilePath, onReply, onHandoff, cls }: { id: string; plan: string; planFilePath?: string; onReply: PromptPanelProps['onReply']; onHandoff?: PromptPanelProps['onHandoff']; cls: string }) {
+function PlanCard({ id, plan, planFilePath, stale, onReply, onHandoff, cls }: { id: string; plan: string; planFilePath?: string; stale?: boolean; onReply: PromptPanelProps['onReply']; onHandoff?: PromptPanelProps['onHandoff']; cls: string }) {
   const [handing, setHanding] = useState(false);
   const [error, setError] = useState('');
   const alive = useRef(true);
@@ -229,7 +232,10 @@ function PlanCard({ id, plan, planFilePath, onReply, onHandoff, cls }: { id: str
   };
   return (
     <div className={`cz-prompt__card${cls}`}>
-      <div className="cz-prompt__title">计划已就绪，等你批准</div>
+      <div className="cz-prompt__title">
+        <span>计划已就绪，等你批准</span>
+        {stale && <span className="cz-prompt__stale">重启前未确认</span>}
+      </div>
       <div className="cz-prompt__plan">
         <Markdown text={plan} className="cz-flow__md--small" />
       </div>

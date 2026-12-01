@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_SUBAGENTS, type SubagentAccountOption, type SubagentConfig, type SubagentRun, type Turn } from '@cosyee/shared';
+import { DEFAULT_SUBAGENTS, type StopInfo, type SubagentAccountOption, type SubagentConfig, type SubagentRun, type Turn } from '@cosyee/shared';
 import { resolveSubagentAccountText } from './SubagentStatsDock';
 import {
   describeToolInput,
@@ -10,6 +10,7 @@ import {
   planVerdict,
   toolLine,
   formatClock,
+  formatCountdown,
   formatDoneText,
   formatDuration,
   formatStamp,
@@ -19,6 +20,7 @@ import {
   latestTextLine,
   plainFirstLine,
   shortReason,
+  shouldShowStop,
   splitUserText,
   subagentProgress,
   thinkingPreview,
@@ -472,5 +474,28 @@ describe('AskUserQuestion / ExitPlanMode 展示', () => {
     expect(toolLine({ name: 'mcp__cosyee__delegate_send', input: {}, summary: '' })).toBe('delegate_send');
     expect(toolLine({ name: 'mcp__github__search', input: {}, summary: '' })).toBe('mcp__github__search');
     expect(toolLine({ name: 'mcp__cosyee__delegate_send', input: {}, summary: 'delegate_send: a1b2c3d4' })).toBe('delegate_send: a1b2c3d4');
+  });
+});
+
+describe('formatCountdown 与 shouldShowStop', () => {
+  it('formatCountdown：按秒 / 分秒 / 时分秒格式化，已到点返回空串', () => {
+    const now = 1_000_000;
+    expect(formatCountdown(now - 1000, now)).toBe('');
+    expect(formatCountdown(now, now)).toBe('');
+    expect(formatCountdown(now + 200, now)).toBe('1 秒');
+    expect(formatCountdown(now + 12_000, now)).toBe('12 秒');
+    expect(formatCountdown(now + 60_000, now)).toBe('1 分 0 秒');
+    expect(formatCountdown(now + 125_000, now)).toBe('2 分 5 秒');
+    expect(formatCountdown(now + 3661_000, now)).toBe('1 小时 1 分 1 秒');
+  });
+
+  it('shouldShowStop：有 stop 且本轮非活跃时显示，不依赖 status===error', () => {
+    const stop: StopInfo = { kind: 'transient', reason: '529', attempts: 0, state: 'waiting', at: 1 };
+    expect(shouldShowStop({ status: 'done' }, stop)).toBe(true);
+    expect(shouldShowStop({ status: 'error' }, stop)).toBe(true);
+    expect(shouldShowStop({ status: 'interrupted' }, stop)).toBe(true);
+    expect(shouldShowStop({ status: 'running' }, stop)).toBe(false);
+    expect(shouldShowStop({ status: 'understanding' }, stop)).toBe(false);
+    expect(shouldShowStop({ status: 'done' }, null)).toBe(false);
   });
 });
