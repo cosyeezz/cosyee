@@ -30,7 +30,6 @@ const DOT_R = 3.5;
 /** 比上一次多出这么多 token 就算「打大了」，柱子标警示标记 */
 export const JUMP_TOKENS = 5000;
 
-type LegendKey = 'read' | 'create' | 'input';
 
 const signed = (n: number) => `${n >= 0 ? '+' : '−'}${formatTokens(Math.abs(n))}`;
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}…` : s);
@@ -128,7 +127,6 @@ export const ContextCacheChart = forwardRef<ContextCacheChartHandle, ContextCach
   const list = points ?? [];
   const [hover, setHover] = useState<number | null>(null);
   const [hoverCompact, setHoverCompact] = useState<string | null>(null);
-  const [hotLegend, setHotLegend] = useState<LegendKey | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
   const rafRef = useRef<number | null>(null);
   const lastCrossXRef = useRef<number>(PAD_X);
@@ -350,12 +348,6 @@ export const ContextCacheChart = forwardRef<ContextCacheChartHandle, ContextCach
     lastCrossXRef.current = geo.cx[hover]!;
   }
 
-  const hasBars = geo.hs.some((h) => h > 0);
-  const legendItems: { key: LegendKey; label: string }[] = [
-    { key: 'read', label: '读缓存' },
-    { key: 'create', label: '写缓存' },
-    { key: 'input', label: '未命中' },
-  ];
 
   return (
     <div className={`cz-ctx__cache cz-ctx__cc${compact ? ' is-compact' : ''}`}>
@@ -390,39 +382,9 @@ export const ContextCacheChart = forwardRef<ContextCacheChartHandle, ContextCach
       )}
 
       <div className="cz-ctx__cache-plot">
-        {hasBars && (
-          <div
-            className="cz-ctx__cc-legend"
-            role="group"
-            aria-label="图例筛选高亮"
-            style={{ top: `${(geo.barTop / H) * 100}%` }}
-          >
-            {legendItems.map((it) => {
-              const hot = hotLegend === it.key;
-              return (
-                <button
-                  key={it.key}
-                  type="button"
-                  className={`cz-ctx__cc-leg${hot ? ' is-hot' : ''}${hotLegend && !hot ? ' is-dim' : ''}`}
-                  aria-label={it.label}
-                  aria-pressed={hot}
-                  onMouseEnter={() => setHotLegend(it.key)}
-                  onMouseLeave={() => setHotLegend((curKey) => (curKey === it.key ? null : curKey))}
-                  onFocus={() => setHotLegend(it.key)}
-                  onBlur={() => setHotLegend((curKey) => (curKey === it.key ? null : curKey))}
-                  onClick={() => setHotLegend((curKey) => (curKey === it.key ? null : it.key))}
-                >
-                  <i className={`cz-ctx__cc-sw is-${it.key}`} aria-hidden="true" />
-                  {hot && <span className="cz-ctx__cc-leg-tip" role="tooltip">{it.label}</span>}
-                </button>
-              );
-            })}
-          </div>
-        )}
         <svg
           ref={svgRef}
           className="cz-ctx__cc-svg"
-          data-hot={hotLegend ?? undefined}
           viewBox={`0 0 ${W} ${H}`}
           role="img"
           aria-label={label}

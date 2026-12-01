@@ -62,15 +62,7 @@ describe('ContextCacheChart', () => {
     const cols = el.querySelectorAll('.cz-ctx__cc-col');
     expect(cols).toHaveLength(3);
     expect(cols[2]!.classList.contains('is-est')).toBe(true);
-
-    // 图例叠在柱区左上角（仅色点，不含「命中率」），默认无提示文本；点击/聚焦后显示小提示并联动高亮
-    const legendBtns = [...el.querySelectorAll<HTMLButtonElement>('.cz-ctx__cache-plot .cz-ctx__cc-leg')];
-    expect(legendBtns.map((b) => b.getAttribute('aria-label'))).toEqual(['读缓存', '写缓存', '未命中']);
-    expect(el.querySelector('.cz-ctx__cc-leg-tip')).toBeNull();
-    const readBtn = legendBtns.find((b) => b.getAttribute('aria-label') === '读缓存')!;
-    act(() => { readBtn.click(); });
-    expect(svg.getAttribute('data-hot')).toBe('read');
-    expect(el.querySelector('.cz-ctx__cc-leg-tip')?.textContent).toBe('读缓存');
+    expect(el.querySelector('.cz-ctx__cc-legend')).toBeNull();
   });
 
   it('compact 模式下上下两区按比例缩小、隐藏最大增长按钮且点击不展开明细', () => {
@@ -98,15 +90,6 @@ describe('ContextCacheChart', () => {
     expect(svg.querySelector('.cz-ctx__cc-axis')).toBeNull();
     expect(svg.querySelector('.cz-ctx__cc-rate-layer')).toBeNull();
     expect(svg.querySelector('line.cz-ctx__cc-cross')!.getAttribute('y2')).toBe('82');
-    expect(el.querySelector('.cz-ctx__cache-plot .cz-ctx__cc-legend')).not.toBeNull();
-  });
-
-  it('没有柱子时不显示图例', () => {
-    const emptyBars: CachePoint[] = [
-      { id: 'z0', turn: 0, input: 0, create: 0, read: 0, rate: 0, output: 0, model: 'claude-sonnet-4-5' },
-    ];
-    const el = mount(<ContextCacheChart points={emptyBars} />);
-    expect(el.querySelector('.cz-ctx__cc-legend')).toBeNull();
   });
 
   it('header={false} 时隐藏自带标题数值行，可通过 ref.highlight 高亮柱子，cacheChartSummary 算出一致摘要', () => {
