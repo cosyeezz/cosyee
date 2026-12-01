@@ -1082,6 +1082,96 @@ describe('DelegateJobs', () => {
     expect(text(await s2.tool('delegate_result', { result_id: pending[0]!.n.resultId! }))).toContain('service restarted');
   });
 
+  it('closing 期间后端抛错 / 进程池已关闭 / 异常收尾一律按 silent abort 处理：内存与 jobs.json 保持 running，不发错误通知也不重试', async () => {
+    let saved: any = null;
+    const persist = {
+      save: async (d: any) => { saved = structuredClone(d); },
+      load: () => (saved ? structuredClone(saved) : null),
+    };
+    const fallbackRoute = vi.fn(() => ({
+      backend: makeFakeBackend(),
+      accountId: 'fallback-acc',
+      defaults: { model: null, effort: null },
+    }));
+
+    // 1) beginClosing 后后端抛「已关闭」与限流错误（模拟进程池 dispose 先于 abortAll）
+    let rejectPool: ((e: Error) => void) | null = null;
+    let resolveErr: ((r: BackendResult) => void) | null = null;
+    const runCalls: BackendRunOptions[] = [];
+    const customRun = vi.fn(
+      (o: BackendRunOptions) =>
+        new Promise<BackendResult>((resolve, reject) => {
+          runCalls.push(o);
+          o.onSession?.(`sess-${runCalls.length}`);
+          if (runCalls.length === 1) rejectPool = reject;
+          else resolveErr = resolve;
+        }),
+    );
+    const s1 = setup({ persist, run: customRun, retryDelaysMs: [0, 0, 0] });
+    const ctxWithFb = makeCtx({ fallbackRoute });
+    await s1.bg('toolu_pool_err', ctxWithFb);
+    await s1.bg('toolu_ret_err', ctxWithFb);
+    await until(() => runCalls.length === 2);
+    await s1.jobs.flushPersist();
+
+    const [j1, j2] = s1.jobs.list();
+    expect(j1!.state).toBe('running');
+    expect(j2!.state).toBe('running');
+    expect(saved.jobs.every((j: any) => j.state === 'running')).toBe(true);
+
+    s1.jobs.beginClosing();
+    // 进程池抛错（即使匹配 transient/rate_limit 也不得重试、换号或回退）
+    rejectPool!(new Error('已关闭'));
+    // 后端返回异常 stopReason
+    resolveErr!({ stopReason: 'error', response: 'rate limit 429', sessionId: 'sess-2', toolCalls: 0 });
+    await tick();
+    await s1.jobs.flushPersist();
+
+    // 内存与 jobs.json 均保持 running
+    expect(s1.jobs.list().find((j) => j.conversationId === j1!.conversationId)?.state).toBe('running');
+    expect(s1.jobs.list().find((j) => j.conversationId === j2!.conversationId)?.state).toBe('running');
+    expect(saved.jobs.find((j: any) => j.conversationId === j1!.conversationId).state).toBe('running');
+    expect(saved.jobs.find((j: any) => j.conversationId === j2!.conversationId).state).toBe('running');
+    // 未发错误通知、未生成待送达通知、未重试或回退
+    expect(s1.finished).toHaveLength(0);
+    expect(s1.jobs.pendingNotifications()).toHaveLength(0);
+    expect(runCalls).toHaveLength(2);
+    expect(fallbackRoute).not.toHaveBeenCalled();
+
+    // 2) abortAll 置 closing 后，后端再抛错同样保持内存与 jobs.json 为 running，且前台调用能正常解除等待
+    let saved2: any = null;
+    const persist2 = {
+      save: async (d: any) => { saved2 = structuredClone(d); },
+      load: () => (saved2 ? structuredClone(saved2) : null),
+    };
+    const rejects2: Array<(e: Error) => void> = [];
+    const customRun2 = vi.fn(
+      (o: BackendRunOptions) =>
+        new Promise<BackendResult>((_resolve, reject) => {
+          o.onSession?.(`sess2-${rejects2.length + 1}`);
+          rejects2.push(reject);
+        }),
+    );
+    const s2 = setup({ persist: persist2, run: customRun2 });
+    await s2.bg('toolu_bg');
+    const fgP = s2.tool('delegate', { agent: 'general-purpose', description: '前台', prompt: 'fg', run_in_background: false }, 'toolu_fg');
+    await until(() => rejects2.length === 2);
+    await s2.jobs.flushPersist();
+
+    s2.jobs.abortAll();
+    // 模拟随后进程池 dispose 拒绝所有在飞请求
+    for (const rej of rejects2) rej(new Error('已关闭'));
+    const fgRes = await fgP;
+    expect(fgRes.isError).toBe(true);
+    await tick();
+    await s2.jobs.flushPersist();
+
+    expect(s2.jobs.list().every((j) => j.state === 'running')).toBe(true);
+    expect(saved2.jobs.every((j: any) => j.state === 'running')).toBe(true);
+    expect(s2.finished).toHaveLength(0);
+    expect(s2.jobs.pendingNotifications()).toHaveLength(0);
+  });
+
   it('通知经 shared 的 format / parse 往返', async () => {
     const s = setup();
     await s.bg();

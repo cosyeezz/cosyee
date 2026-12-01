@@ -1241,6 +1241,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     stopping ??= (async () => {
       clearInterval(heartbeat);
       stopSkillWatcher?.();
+      // 先优雅停主会话与委派（abortAll 置 closing 并 silent abort，保留磁盘上的 running 状态），再销毁各进程池
+      await manager.shutdown(5000);
       twoFa.dispose();
       video.dispose();
       pins.dispose();
@@ -1295,7 +1297,6 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       wss.close();
       server.closeAllConnections?.();
       await new Promise<void>((r) => server.close(() => r()));
-      await manager.shutdown(5000);
       await store.idle();
     })();
     return stopping;
