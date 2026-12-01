@@ -98,7 +98,7 @@ export function WorkspaceMenu({
                       onClick={() => copy(w.path)}
                     />
                     {onReveal && <ActionButton icon="folder-reveal" label="打开工作空间文件夹" onClick={() => onReveal(w.path)} />}
-                    <ActionButton icon="pin" label="置于顶部" onClick={() => onMoveToTop(w.path)} />
+                    <ActionButton icon="bookmark" label="置于顶部" onClick={() => onMoveToTop(w.path)} />
                     <ConfirmActionButton
                       icon="trash"
                       label="从列表中移除"

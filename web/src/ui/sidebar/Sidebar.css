@@ -355,7 +355,8 @@
   transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 .cz-sidebar__act:hover { background: rgba(128, 128, 128, .22); color: var(--text); }
-.cz-sidebar__act.is-on { color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.cz-sidebar__act.is-on { color: var(--text); background: transparent; }
+.cz-sidebar__act.is-on:hover { background: rgba(128, 128, 128, .22); color: var(--text); }
 .cz-sidebar__act--danger:hover:not(:disabled) { color: var(--danger); }
 .cz-sidebar__act:disabled { opacity: .35; cursor: not-allowed; background: transparent; color: var(--text-3); }
 

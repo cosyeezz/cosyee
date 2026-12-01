@@ -826,7 +826,7 @@ export default function TwoFactorPanel({
         <div className="cz-2fa-row__info">
           <div className="cz-2fa-row__top">
             {entry.pinned && (
-              <Icon name="pin-on" size={11} className="cz-2fa-pin-mark" title="已置顶" />
+              <Icon name="bookmark-on" size={11} className="cz-2fa-pin-mark" title="已置顶" />
             )}
             <span className="cz-2fa-row__issuer" title={entry.issuer}>{entry.issuer}</span>
             {entryTags.length > 0 && (

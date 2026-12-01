@@ -66,7 +66,7 @@ export function SessionRow({ session: s, active, now, workspaceLabel, onSelect, 
       {/* 移过操作按钮是去卡片的必经之路，只在按下时关卡片 */}
       <div className="cz-sidebar__actions" onPointerDown={() => card?.closeNow()}>
         <ActionButton
-          icon={pinned ? 'pin-on' : 'pin'}
+          icon={pinned ? 'bookmark-on' : 'bookmark'}
           label={pinned ? '取消置顶' : '置顶'}
           on={pinned}
           onClick={() => onTogglePin(s)}

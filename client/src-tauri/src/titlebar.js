@@ -212,7 +212,9 @@
     check: '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
     copy: '<rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 8.5V6.5a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"/>',
     globe: '<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.6 2.4 3.9 5.2 3.9 8.5s-1.3 6.1-3.9 8.5c-2.6-2.4-3.9-5.2-3.9-8.5S9.4 5.9 12 3.5z"/>',
-    twofa: '<path d="M12 3.2 5.2 6v5.2c0 4.5 2.9 7.8 6.8 9.3 3.9-1.5 6.8-4.8 6.8-9.3V6z"/><circle cx="12" cy="10" r="2"/><path d="M12 12v4.2M12 14.5h1.8"/>'
+    twofa: '<path d="M12 3.2 5.2 6v5.2c0 4.5 2.9 7.8 6.8 9.3 3.9-1.5 6.8-4.8 6.8-9.3V6z"/><circle cx="12" cy="10" r="2"/><path d="M12 12v4.2M12 14.5h1.8"/>',
+    checkin: '<rect x="3.75" y="5.25" width="16.5" height="15" rx="2.7"/><path d="M8.25 3.15v3.75M15.75 3.15v3.75M3.75 10.5h16.5"/><path d="M8.7 15.3l2.25 2.25 4.35-4.5"/>',
+    toolbox: '<rect x="3.3" y="7.8" width="17.4" height="12" rx="2.4"/><path d="M9 7.8V5.7a1.5 1.5 0 0 1 1.5-1.5h3a1.5 1.5 0 0 1 1.5 1.5v2.1"/><path d="M3.3 12.9h6.6M14.1 12.9h6.6"/><rect x="9.9" y="11.4" width="4.2" height="3" rx=".9"/>'
   };
   function icon(name) {
     return '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + I[name] + '</svg>';
@@ -232,14 +234,14 @@
   var CSS = [
     ':host{all:initial;position:fixed;inset:0 0 auto 0;height:' + H + 'px;z-index:2147483646;display:block;',
     '  --_bg:var(--bg-sidebar,#141210);--_fg:var(--text,#ece9e5);--_fg2:var(--text-2,#bcb8b4);--_fg3:var(--text-3,#94908b);',
-    '  --_line:var(--border,#2e2b28);--_hover:var(--bg-hover,#302d2a);--_menu:var(--bg-menu,#2a2723);--_accent:var(--accent,#4a90e2);',
+    '  --_line:var(--border,#2e2b28);--_hover:var(--bg-hover,#302d2a);--_menu:var(--bg-menu,#2a2723);--_accent:var(--accent,#4a90e2);--_warn:var(--warn,#e5a044);',
     '  --_g-fill:var(--glass-fill,linear-gradient(180deg,rgb(255 246 236/.095),rgb(255 246 236/.04) 60%,rgb(255 246 236/.055)));',
     '  --_g-edge:var(--glass-edge,rgb(255 244 232/.1));--_g-hi:var(--glass-hi,rgb(255 255 255/.1));--_g-lo:var(--glass-lo,rgb(0 0 0/.28));',
     '  --_shadow:0 1px 2px rgb(0 0 0/.3),0 18px 40px -12px rgb(0 0 0/.6);',
     '  font:13px/1 Inter,"Noto Sans SC","Source Han Sans SC","Microsoft YaHei UI","PingFang SC",system-ui,sans-serif;',
     '  -webkit-font-smoothing:antialiased;color:var(--_fg);user-select:none;-webkit-user-select:none}',
     ':host([data-tone=light]){--_bg:var(--bg-sidebar,#f2f0eb);--_fg:var(--text,#1f1f1f);--_fg2:var(--text-2,#4b4b4b);--_fg3:var(--text-3,#7a7a7a);',
-    '  --_line:var(--border,#e3dfd6);--_hover:var(--bg-hover,#ece9e2);--_menu:var(--bg-menu,#fff);--_accent:var(--accent,#2f6fd1);',
+    '  --_line:var(--border,#e3dfd6);--_hover:var(--bg-hover,#ece9e2);--_menu:var(--bg-menu,#fff);--_accent:var(--accent,#2f6fd1);--_warn:var(--warn,#b56b13);',
     '  --_g-fill:var(--glass-fill,linear-gradient(180deg,rgb(255 255 255/.98),rgb(255 255 255/.78)));',
     '  --_g-edge:var(--glass-edge,rgb(60 40 20/.09));--_g-hi:var(--glass-hi,#fff);--_g-lo:var(--glass-lo,rgb(60 40 20/.05));',
     '  --_shadow:0 1px 2px rgb(60 40 20/.08),0 18px 40px -14px rgb(60 40 20/.28)}',
@@ -248,8 +250,11 @@
     'button:focus-visible{outline:2px solid var(--_accent);outline-offset:-2px}',
     '.bar{display:flex;align-items:center;height:100%;padding-left:' + (mac ? 84 : 6) + 'px;background:var(--_bg);',
     '  border-bottom:1px solid var(--_line);transition:background-color .2s,border-color .2s}',
-    '.ib{display:grid;place-items:center;width:30px;height:28px;border-radius:8px;color:var(--_fg3);',
+    '.ib{position:relative;display:grid;place-items:center;width:30px;height:28px;border-radius:8px;color:var(--_fg3);',
     '  transition:background-color .14s,color .14s,transform .12s cubic-bezier(.16,1,.3,1),box-shadow .14s}',
+    '.ib[hidden]{display:none}',
+    '.ib .dot{position:absolute;top:4px;right:4px;width:6px;height:6px;border-radius:999px;background:var(--_warn);box-shadow:0 0 0 1.5px var(--_bg);pointer-events:none}',
+    '.ib .dot[hidden]{display:none}',
     '.ib:hover,.ib[aria-expanded=true]{background:var(--_hover);color:var(--_fg)}',
     '.ib:active{transform:scale(.92)}',
     '.brand{display:flex;align-items:center;gap:7px;margin-left:6px;font-weight:600;letter-spacing:.01em;color:var(--_fg)}',
@@ -263,9 +268,9 @@
     '.grow{flex:1;align-self:stretch}',
     '.tools{display:flex;align-items:center;gap:2px;margin-right:' + (mac ? 8 : 4) + 'px}',
     '.tools[hidden]{display:none}',
-    '.ib[aria-pressed=true]{background:color-mix(in srgb,var(--_accent) 16%,transparent);color:var(--_accent);',
-    '  box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--_accent) 32%,transparent)}',
-    '.ib[aria-pressed=true]:hover{background:color-mix(in srgb,var(--_accent) 22%,transparent);color:var(--_accent)}',
+    '.ib[aria-pressed=true]{background:color-mix(in srgb,var(--_fg) 12%,transparent);color:var(--_fg);',
+    '  box-shadow:inset 0 0 0 1px var(--_line)}',
+    '.ib[aria-pressed=true]:hover{background:color-mix(in srgb,var(--_fg) 16%,transparent);color:var(--_fg)}',
     '.win{display:flex;align-self:stretch}',
     '.wb{display:grid;place-items:center;width:46px;height:100%;color:var(--_fg2);transition:background-color .1s,color .1s}',
     '.wb:hover{background:var(--_hover);color:var(--_fg)}',
@@ -341,11 +346,13 @@
         + icon('server') + '<span></span>' + icon('swap').replace('<svg ', '<svg class="sw" ') + '</button>';
     }
     html += '<div class="grow"></div>';
-    // 右侧工具：两步验证、内置浏览器。页面（cosyee 网页）支持时才显示：页面加载后发 cosyee:browser-ready
+    // 右侧工具：两步验证、内置浏览器、每日签到、工具箱。页面（cosyee 网页）支持时才显示：页面加载后发 cosyee:browser-ready
     if (!isHome) {
       html += '<div class="tools" hidden>'
         + '<button class="ib" id="t" aria-label="两步验证" aria-pressed="false" title="两步验证">' + icon('twofa') + '</button>'
         + '<button class="ib" id="b" aria-label="内置浏览器" aria-pressed="false" title="内置浏览器 ' + BROWSER_KEY + '">' + icon('globe') + '</button>'
+        + '<button class="ib" id="k" aria-label="每日签到" aria-pressed="false" title="每日签到" hidden>' + icon('checkin') + '<span class="dot" hidden></span></button>'
+        + '<button class="ib" id="x" aria-label="工具箱" aria-pressed="false" aria-haspopup="menu" aria-expanded="false" title="工具箱">' + icon('toolbox') + '<span class="dot" hidden></span></button>'
         + '</div>';
     }
     if (!mac) {
@@ -392,6 +399,37 @@
       window.addEventListener('cosyee:browser-state', function (e) {
         browserBtn.setAttribute('aria-pressed', String(!!(e.detail && e.detail.open)));
       });
+    }
+    var checkinBtn = root.getElementById('k');
+    var toolboxBtn = root.getElementById('x');
+    if (checkinBtn) {
+      checkinBtn.onclick = function () { window.dispatchEvent(new CustomEvent('cosyee:checkin')); };
+      window.addEventListener('cosyee:checkin-state', function (e) {
+        checkinBtn.setAttribute('aria-pressed', String(!!(e.detail && e.detail.open)));
+      });
+    }
+    if (toolboxBtn) {
+      var checkinDotEl = checkinBtn ? checkinBtn.querySelector('.dot') : null;
+      var toolboxDotEl = toolboxBtn.querySelector('.dot');
+      toolboxBtn.onclick = function () { window.dispatchEvent(new CustomEvent('cosyee:toolbox')); };
+      var applyToolboxState = function (d) {
+        if (!d) return;
+        var isOpen = !!d.open;
+        toolboxBtn.setAttribute('aria-pressed', String(isOpen));
+        toolboxBtn.setAttribute('aria-expanded', String(isOpen));
+        var p = d.placement;
+        if (p) {
+          if (twoFaBtn) twoFaBtn.hidden = !p.twofa;
+          if (browserBtn) browserBtn.hidden = !p.browser;
+          if (checkinBtn) checkinBtn.hidden = !p.checkin;
+        }
+        var hasDot = !!d.checkinDot;
+        var checkinInTop = !!(p && p.checkin);
+        if (checkinDotEl) checkinDotEl.hidden = !(hasDot && checkinInTop);
+        if (toolboxDotEl) toolboxDotEl.hidden = !(hasDot && !checkinInTop);
+      };
+      if (window.__cosyeeToolboxState) applyToolboxState(window.__cosyeeToolboxState);
+      window.addEventListener('cosyee:toolbox-state', function (e) { applyToolboxState(e.detail); });
     }
     items.forEach(function (b, i) {
       b.addEventListener('pointerenter', function () { setHot(i); });

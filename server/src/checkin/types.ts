@@ -1,0 +1,65 @@
+// WorkBuddy 每日签到：对外契约与内部类型定义。
+
+export type CheckinAccountState =
+  | 'checked'
+  | 'unchecked'
+  | 'signing'
+  | 'failed'
+  | 'expired'
+  | 'unavailable';
+
+export interface CheckinActivity {
+  active: boolean;
+  themeName: string;
+  season: number;
+  endTime: string;
+  dailyCredit: number;
+}
+
+export interface CheckinAccountEntry {
+  id: string;
+  nickname: string;
+  auto: boolean;
+  state: CheckinAccountState;
+  streakDays: number;
+  todayCredit: number;
+  totalCredits: number;
+  weekProgress: boolean[];
+  error?: string;
+  checkedAt?: number;
+}
+
+export interface CheckinNextRun {
+  accountId: string;
+  at: number;
+}
+
+export interface CheckinOverview {
+  activity: CheckinActivity | null;
+  accounts: CheckinAccountEntry[];
+  nextRun: CheckinNextRun | null;
+  todayCredit: number;
+  totalCredits: number;
+  refreshedAt: number | null;
+}
+
+/** 上游 CodeBuddy 账号列表的精简只读视图 */
+export interface CheckinAccountSource {
+  id: string;
+  dir: string;
+  label?: string;
+  nickname?: string | null;
+}
+
+/** 签到服务依赖（支持测试注入时间、随机源、fetch、sleep） */
+export interface CheckinServiceDeps {
+  listAccounts: () => CheckinAccountSource[];
+  /** 持久化文件路径，默认 ~/.cosyee/checkin.json */
+  file?: string;
+  fetch?: typeof fetch;
+  now?: () => number;
+  random?: () => number;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  requestTimeoutMs?: number;
+  statusThrottleMs?: number;
+}

@@ -55,8 +55,12 @@ import {
   installTitlebarTwoFaCompat,
   syncInjectedTitlebarState,
 } from '../core/twofa/titlebarCompat';
+import { hasPendingAutoCheckin, type CheckinOverview } from '../core/checkin/types';
+import { useToolboxPlacement, type ToolboxToolId } from '../core/toolbox/prefs';
+import { ToolboxMenu } from '../ui/toolbox/ToolboxMenu';
 
 const TwoFactorPanel = lazy(() => import('../ui/twofa/TwoFactorPanel'));
+const CheckinPanel = lazy(() => import('../ui/checkin/CheckinPanel'));
 import type { EntityTarget } from '../ui/preview/EntityPreview';
 const EntityPreview = lazy(() => import('../ui/preview/EntityPreview').then((m) => ({ default: m.EntityPreview })));
 import { Composer, type ComposerHandle } from '../ui/composer/Composer';
@@ -298,29 +302,98 @@ export function MainApp() {
     window.dispatchEvent(new CustomEvent('cosyee:browser-state', { detail: { open: browserShown } }));
   }, [browserShown]);
 
-  /** 两步验证（2FA）面板：桌面端由标题栏按钮触发（cosyee:2fa），普通网页 / 手机端在顶栏右侧显示入口 */
+  /** 两步验证（2FA）、每日签到、工具箱：桌面端由标题栏按钮触发（cosyee:* 事件），网页 / 手机端在顶栏右侧显示入口 */
   const [twoFaOpen, setTwoFaOpen] = useState(false);
   const [twoFaLoaded, setTwoFaLoaded] = useState(false);
   const twoFaOpenRef = useRef(false);
   twoFaOpenRef.current = twoFaOpen;
+
+  const [checkinOpen, setCheckinOpen] = useState(false);
+  const [checkinLoaded, setCheckinLoaded] = useState(false);
+  const [checkinOverview, setCheckinOverview] = useState<CheckinOverview | null>(null);
+
+  const [toolboxOpen, setToolboxOpen] = useState(false);
+  const [toolPlacement, setToolInTopbar] = useToolboxPlacement();
+  const checkinDot = hasPendingAutoCheckin(checkinOverview);
+
   const toggleTwoFa = useCallback(() => {
     setTwoFaLoaded(true);
-    setTwoFaOpen((o) => !o);
+    setTwoFaOpen((o) => {
+      const next = !o;
+      if (next) {
+        setToolboxOpen(false);
+        setCheckinOpen(false);
+      }
+      return next;
+    });
   }, []);
   const closeTwoFa = useCallback(() => setTwoFaOpen(false), []);
+
+  const toggleCheckin = useCallback(() => {
+    setCheckinLoaded(true);
+    setCheckinOpen((o) => {
+      const next = !o;
+      if (next) {
+        setToolboxOpen(false);
+        setTwoFaOpen(false);
+      }
+      return next;
+    });
+  }, []);
+  const closeCheckin = useCallback(() => setCheckinOpen(false), []);
+
+  const toggleToolbox = useCallback(() => {
+    setToolboxOpen((o) => !o);
+  }, []);
+  const closeToolbox = useCallback(() => setToolboxOpen(false), []);
+
+  const handleSelectToolboxTool = useCallback(
+    (id: ToolboxToolId) => {
+      if (id === 'twofa') {
+        toggleTwoFa();
+      } else if (id === 'browser') {
+        window.dispatchEvent(new CustomEvent('cosyee:browser'));
+      } else if (id === 'checkin') {
+        toggleCheckin();
+      }
+    },
+    [toggleTwoFa, toggleCheckin],
+  );
+
+  // 启动时静默拉一次签到缓存状态，用于顶栏 / 工具箱上的未签警告点
+  useEffect(() => {
+    let cancelled = false;
+    api.checkinStatus(false)
+      .then((data) => { if (!cancelled) setCheckinOverview(data); })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, []);
+
   const [hasTitlebar, setHasTitlebar] = useState(() => hasCosyeeTitlebar());
   useEffect(() => {
     window.addEventListener('cosyee:2fa', toggleTwoFa);
+    window.addEventListener('cosyee:checkin', toggleCheckin);
+    window.addEventListener('cosyee:toolbox', toggleToolbox);
     const stopCompat = installTitlebarTwoFaCompat(setHasTitlebar, () => twoFaOpenRef.current);
     return () => {
       window.removeEventListener('cosyee:2fa', toggleTwoFa);
+      window.removeEventListener('cosyee:checkin', toggleCheckin);
+      window.removeEventListener('cosyee:toolbox', toggleToolbox);
       stopCompat();
     };
-  }, [toggleTwoFa]);
+  }, [toggleTwoFa, toggleCheckin, toggleToolbox]);
   useEffect(() => {
     syncInjectedTitlebarState(twoFaOpen);
     window.dispatchEvent(new CustomEvent('cosyee:2fa-state', { detail: { open: twoFaOpen } }));
   }, [twoFaOpen]);
+  useEffect(() => {
+    window.dispatchEvent(new CustomEvent('cosyee:checkin-state', { detail: { open: checkinOpen } }));
+  }, [checkinOpen]);
+  useEffect(() => {
+    const detail = { open: toolboxOpen, placement: toolPlacement, checkinDot };
+    (window as { __cosyeeToolboxState?: typeof detail }).__cosyeeToolboxState = detail;
+    window.dispatchEvent(new CustomEvent('cosyee:toolbox-state', { detail }));
+  }, [toolboxOpen, toolPlacement, checkinDot]);
 
   const configs = useRef(new Map<string, SessionConfig>());
   /** 本页已发过消息的会话（决定 isNew） */
@@ -1795,17 +1868,62 @@ export function MainApp() {
         contextCollapsed={narrow ? drawer !== 'right' : ctxCollapsed}
         onToggleContext={() => (narrow ? setDrawer((d) => (d === 'right' ? null : 'right')) : setCtxCollapsed((v) => !v))}
         topActions={!hasTitlebar ? (
-          <button
-            type="button"
-            className="cz-shell__expand"
-            data-twofa-trigger=""
-            onClick={toggleTwoFa}
-            title="两步验证"
-            aria-label="两步验证"
-            aria-pressed={twoFaOpen}
-          >
-            <Icon name="twofa" size={18} />
-          </button>
+          <>
+            {toolPlacement.twofa && (
+              <button
+                type="button"
+                className="cz-shell__expand"
+                data-twofa-trigger=""
+                onClick={toggleTwoFa}
+                title="两步验证"
+                aria-label="两步验证"
+                aria-pressed={twoFaOpen}
+              >
+                <Icon name="twofa" size={18} />
+              </button>
+            )}
+            {toolPlacement.browser && (
+              <button
+                type="button"
+                className="cz-shell__expand"
+                data-browser-trigger=""
+                onClick={() => window.dispatchEvent(new CustomEvent('cosyee:browser'))}
+                title="内置浏览器"
+                aria-label="内置浏览器"
+                aria-pressed={browserShown}
+              >
+                <Icon name="globe" size={18} />
+              </button>
+            )}
+            {toolPlacement.checkin && (
+              <button
+                type="button"
+                className="cz-shell__expand"
+                data-checkin-trigger=""
+                onClick={toggleCheckin}
+                title="每日签到"
+                aria-label="每日签到"
+                aria-pressed={checkinOpen}
+              >
+                <Icon name="checkin" size={18} />
+                {checkinDot && <span className="cz-shell__dot" aria-hidden="true" />}
+              </button>
+            )}
+            <button
+              type="button"
+              className="cz-shell__expand"
+              data-toolbox-trigger=""
+              onClick={toggleToolbox}
+              title="工具箱"
+              aria-label="工具箱"
+              aria-haspopup="menu"
+              aria-expanded={toolboxOpen}
+              aria-pressed={toolboxOpen}
+            >
+              <Icon name="toolbox" size={18} />
+              {!toolPlacement.checkin && checkinDot && <span className="cz-shell__dot" aria-hidden="true" />}
+            </button>
+          </>
         ) : undefined}
         sidebar={
           <Sidebar
@@ -1977,9 +2095,28 @@ export function MainApp() {
         onLaunch={launchEvolve}
         onDismiss={evolveFeed.dismissToast}
       />
+      <ToolboxMenu
+        open={toolboxOpen}
+        onClose={closeToolbox}
+        placement={toolPlacement}
+        onToggleTopbar={setToolInTopbar}
+        onSelectTool={handleSelectToolboxTool}
+        checkinDot={checkinDot}
+        activeTool={checkinOpen ? 'checkin' : twoFaOpen ? 'twofa' : browserShown ? 'browser' : null}
+      />
       {twoFaLoaded && (
         <Suspense fallback={null}>
           <TwoFactorPanel open={twoFaOpen} onClose={closeTwoFa} />
+        </Suspense>
+      )}
+      {checkinLoaded && (
+        <Suspense fallback={null}>
+          <CheckinPanel
+            open={checkinOpen}
+            onClose={closeCheckin}
+            initialOverview={checkinOverview}
+            onOverviewChange={setCheckinOverview}
+          />
         </Suspense>
       )}
     </DelegateContext.Provider>

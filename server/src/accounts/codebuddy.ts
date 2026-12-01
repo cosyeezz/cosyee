@@ -522,6 +522,17 @@ export class CodeBuddyAccounts {
     };
   }
 
+  /** 只读枚举去重后的账号（不触发 CLI 探测、不依赖 CLI 是否已安装），供签到服务等消费 */
+  listRaw(): Array<{ id: string; dir: string; label: string; nickname: string | null }> {
+    const { kept } = this.partition({ probe: false });
+    const out: Array<{ id: string; dir: string; label: string; nickname: string | null }> = [];
+    for (const e of kept) {
+      const a = this.find(e.id);
+      if (a) out.push({ id: a.id, dir: a.dir, label: a.label, nickname: e.nickname ?? null });
+    }
+    return out;
+  }
+
   private shouldProbe(c: StatusCache | undefined, dir: string): boolean {
     if (!c) return true;
     if (c.credKey !== this.credKey(dir)) return true;

@@ -8,6 +8,7 @@ import zlib from 'node:zlib';
 import { EXEC_CODE_LIMIT, SKILL_MODES, SUBAGENT_MODES, isDelegateAccountGroup, snippetShell, type Account, type DelegateAccountGroup, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, isDelegateBackendId, type DelegateBackendId, type SubagentMode, type SubagentState, type LedgerBackend, type LedgerWindowKind, type SessionSummary, type SkillMode, type ToolProfilePatch, type ToolStats, type RecentCalls, type CompactStats, type PreviewInfo, type PriceTable, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings, type EvolveApplyInput, type EvolveReportInput, type IssueKind, type IssueLayer, type IssueStatus } from '@cosyee/shared';
 import type { AgyAccounts } from './accounts/agy.js';
 import type { CodeBuddyAccounts } from './accounts/codebuddy.js';
+import type { CheckinService } from './checkin/index.js';
 import type { DshAccounts } from './accounts/dsh.js';
 import type { CodexAccounts } from './accounts/codex.js';
 import type { PiAccounts } from './accounts/pi.js';
@@ -70,6 +71,8 @@ export interface HttpDeps {
   codexAccounts?: CodexAccounts;
   /** CodeBuddy Code 多账号；不传则 codebuddy 账号相关接口返回 404（旧测试） */
   codebuddyAccounts?: CodeBuddyAccounts;
+  /** WorkBuddy 每日签到服务；不传则 /api/checkin 接口返回 404（旧测试） */
+  checkin?: CheckinService;
   /** DeepSeek Harness 多账号；不传则 dsh 账号相关接口返回 404（旧测试） */
   dshAccounts?: DshAccounts;
   /** Pi 多账号；不传则 pi 账号相关接口返回 404（旧测试） */
@@ -454,6 +457,28 @@ export function createHandler(deps: HttpDeps) {
       const body = await readJson(req);
       if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
       cb.setLabel(body.id, body.label);
+      return sendJson(res, 200, { ok: true });
+    }
+    throw new HttpError(404, '未找到');
+  }
+
+  async function checkinRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string, q: URLSearchParams): Promise<void> {
+    const svc = deps.checkin;
+    if (!svc) throw new HttpError(404, '未找到');
+    if (method === 'GET' && p === '/api/checkin') {
+      const refresh = q.get('refresh') === '1';
+      return sendJson(res, 200, await svc.overview({ refresh }));
+    }
+    if (method === 'POST' && p === '/api/checkin/claim') {
+      const body = await readJson(req);
+      if (typeof body.id !== 'string' || !body.id.trim()) throw new HttpError(400, '缺少 id');
+      return sendJson(res, 200, await svc.claim(body.id));
+    }
+    if (method === 'POST' && p === '/api/checkin/auto') {
+      const body = await readJson(req);
+      if (typeof body.id !== 'string' || !body.id.trim()) throw new HttpError(400, '缺少 id');
+      if (typeof body.auto !== 'boolean') throw new HttpError(400, 'auto 必须是布尔值');
+      svc.setAuto(body.id, body.auto);
       return sendJson(res, 200, { ok: true });
     }
     throw new HttpError(404, '未找到');
@@ -1423,6 +1448,7 @@ export function createHandler(deps: HttpDeps) {
     if (p === '/api/accounts' || p.startsWith('/api/accounts/')) return accountRoutes(req, res, method, p);
     if (p === '/api/agy-accounts' || p.startsWith('/api/agy-accounts/')) return agyAccountRoutes(req, res, method, p);
     if (p === '/api/codebuddy-accounts' || p.startsWith('/api/codebuddy-accounts/')) return codebuddyAccountRoutes(req, res, method, p);
+    if (p === '/api/checkin' || p.startsWith('/api/checkin/')) return checkinRoutes(req, res, method, p, q);
     if (p === '/api/dsh-accounts' || p.startsWith('/api/dsh-accounts/')) return dshAccountRoutes(req, res, method, p);
     if (p === '/api/codex-accounts' || p.startsWith('/api/codex-accounts/')) return codexAccountRoutes(req, res, method, p, q);
     if (p === '/api/pi-accounts' || p.startsWith('/api/pi-accounts/')) return piAccountRoutes(req, res, method, p);

@@ -24,7 +24,7 @@ export type IconName =
   // 会话流滚动导航（回到上一个 / 下一个交付点）
   | 'arrow-up' | 'arrow-down'
   // 侧栏
-  | 'search' | 'pin' | 'pin-on' | 'trash' | 'restore' | 'folder-reveal' | 'pencil'
+  | 'search' | 'bookmark' | 'bookmark-on' | 'trash' | 'restore' | 'folder-reveal' | 'pencil'
   // 会话流里的「思考」行（线条火花，替代设计稿的 'thought' 云朵；'thought' 保留不删）
   | 'thinking'
   // Skills 面板：三种状态（开 / 手动 / 关）、撤销
@@ -54,7 +54,9 @@ export type IconName =
   // 图片查看器：缩小、左箭头
   | 'minus' | 'chevron-left'
   // 委派任务暂停
-  | 'pause';
+  | 'pause'
+  // 顶栏工具箱与每日签到
+  | 'toolbox' | 'checkin';
 
 export interface IconProps {
   name: IconName;
@@ -180,19 +182,24 @@ const SIMPLE: Record<string, JSX.Element> = {
       <path d="M10.4 10.4l3.1 3.1" />
     </>
   ),
-  // 置顶（Lucide 图钉，24→16 缩放 ×.575）与删除（垃圾桶）：竖向都是 y 2.5–14，视觉等高
-  pin: (
-    <g transform="translate(1.1 1.35) scale(.575)" strokeWidth="2.43">
-      <path d="M12 17v5" />
-      <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
-    </g>
+  // 置顶（S2 书签）：未置顶描边，已置顶实心填充
+  bookmark: <path d="M4.5 2.5h7v11L8 11l-3.5 2.5z" />,
+  'bookmark-on': <path d="M4.5 2.5h7v11L8 11l-3.5 2.5z" fill="currentColor" />,
+  // 顶栏工具箱（T1）与每日签到（C1 日历打勾）
+  toolbox: (
+    <>
+      <rect x="2.2" y="5.2" width="11.6" height="8" rx="1.6" />
+      <path d="M6 5.2V3.8a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.4" />
+      <path d="M2.2 8.6h4.4M9.4 8.6h4.4" />
+      <rect x="6.6" y="7.6" width="2.8" height="2" rx=".6" />
+    </>
   ),
-  // 置顶（已开启）：实心填充的图钉
-  'pin-on': (
-    <g transform="translate(1.1 1.35) scale(.575)" strokeWidth="2.43">
-      <path d="M12 17v5" />
-      <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" fill="currentColor" />
-    </g>
+  checkin: (
+    <>
+      <rect x="2.5" y="3.5" width="11" height="10" rx="1.8" />
+      <path d="M5.5 2.1v2.5M10.5 2.1v2.5M2.5 7h11" />
+      <path d="M5.8 10.2l1.5 1.5 2.9-3" />
+    </>
   ),
   trash: (
     <>

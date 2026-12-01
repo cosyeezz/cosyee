@@ -11,6 +11,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { AccountProvider } from './account.js';
 import { AgyAccounts } from './accounts/agy.js';
 import { CodeBuddyAccounts } from './accounts/codebuddy.js';
+import { CheckinService } from './checkin/index.js';
 import { DshAccounts } from './accounts/dsh.js';
 import { CodexAccounts } from './accounts/codex.js';
 import { PiAccounts } from './accounts/pi.js';
@@ -218,6 +219,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   let agyAccounts: AgyAccounts | null = null;
   let codexAccounts: CodexAccounts | null = null;
   let codebuddyAccounts: CodeBuddyAccounts | null = null;
+  let checkin: CheckinService | null = null;
   let dshAccounts: DshAccounts | null = null;
   let piAccounts: PiAccounts | null = null;
   let kiro: KiroService | null = null;
@@ -714,6 +716,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   notifyCodeBuddyChanged = () => {
     manager.notifyCodeBuddy();
     manager.notifySubagents();
+    checkin?.onAccountsChanged();
   };
   notifyDshChanged = () => {
     manager.notifyDsh();
@@ -878,6 +881,10 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   });
   codebuddyAccounts.init();
   setCodeBuddyQuotaSink((id, q) => codebuddyAccounts?.noteQuota(id, q));
+  checkin = new CheckinService({
+    listAccounts: () => codebuddyAccounts?.listRaw() ?? [],
+    file: path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'checkin.json'),
+  });
   dshAccounts = new DshAccounts({
     store,
     running: (id) => dshPool.runningCount(id),
@@ -1120,6 +1127,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     agyAccounts,
     codexAccounts,
     codebuddyAccounts,
+    checkin,
     dshAccounts,
     piAccounts,
     components,
@@ -1276,6 +1284,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     console.warn('写入 agent-api.json 失败', e);
   }
   twoFa.start();
+  checkin.start();
   void rebuild.deliverStartupNoticeIfNotResuming();
 
   let stopping: Promise<void> | null = null;
@@ -1286,6 +1295,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       // 先优雅停主会话与委派（abortAll 置 closing 并 silent abort，保留磁盘上的 running 状态），再销毁各进程池
       await manager.shutdown(5000);
       twoFa.dispose();
+      checkin?.stop();
       video.dispose();
       pins.dispose();
       accounts?.dispose();

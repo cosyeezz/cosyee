@@ -264,7 +264,7 @@ export function RowContextMenu({
       {shown.kind === 'entry' ? (
         <>
           <button type="button" className="cz-2fa-mi" role="menuitem" onClick={() => { onClose(); onPinEntry(shown.entry); }}>
-            <Icon name={shown.entry.pinned ? 'pin-on' : 'pin'} size={14} />
+            <Icon name={shown.entry.pinned ? 'bookmark-on' : 'bookmark'} size={14} />
             <span>{shown.entry.pinned ? '取消置顶' : '置顶'}</span>
           </button>
           <button type="button" className="cz-2fa-mi" role="menuitem" onClick={() => { onClose(); onEditEntry(shown.entry); }}>

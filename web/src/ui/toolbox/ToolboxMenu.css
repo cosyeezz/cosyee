@@ -1,0 +1,138 @@
+/* 右上角工具箱下拉菜单（基准对齐 .cz-2fa-pop，宽 244px，S-A 单色风格） */
+.cz-tbox-pop {
+  position: fixed;
+  top: calc(var(--cosyee-titlebar-h, 0px) + var(--cosyee-inset-top, 0px) + 8px);
+  right: 12px;
+  z-index: 62;
+  width: 244px;
+  max-width: calc(100vw - 24px);
+  border-radius: var(--r-lg);
+  border: 1px solid var(--border-strong);
+  background: color-mix(in srgb, var(--bg-menu) 86%, transparent);
+  -webkit-backdrop-filter: var(--mat-blur);
+  backdrop-filter: var(--mat-blur);
+  box-shadow:
+    var(--mat-hi),
+    0 2px 6px rgba(0, 0, 0, .14),
+    0 20px 48px -12px rgba(0, 0, 0, .42);
+  color: var(--text);
+  overflow: hidden;
+  transform-origin: top right;
+  transition: opacity 180ms var(--ease-out), transform 180ms var(--ease-out);
+}
+
+:root[data-theme="light"] .cz-tbox-pop {
+  background: color-mix(in srgb, var(--bg-menu) 92%, transparent);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, .95),
+    0 2px 8px rgba(20, 18, 15, .07),
+    0 22px 48px -14px rgba(20, 18, 15, .18);
+}
+
+.cz-tbox-pop.is-inline {
+  position: relative;
+  top: auto;
+  right: auto;
+  z-index: auto;
+}
+
+@starting-style {
+  .cz-tbox-pop:not(.is-inline) {
+    opacity: 0;
+    transform: translateY(-4px) scale(.96);
+  }
+}
+
+.cz-tbox-pop.is-leaving {
+  opacity: 0;
+  transform: translateY(-4px) scale(.96);
+  transition-duration: 120ms;
+  transition-timing-function: cubic-bezier(.4, 0, 1, 1);
+  pointer-events: none;
+}
+
+.cz-tbox-list {
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cz-tbox-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: 36px;
+  padding: 0 8px 0 10px;
+  border-radius: var(--r-sm);
+  cursor: pointer;
+  color: var(--text);
+  outline: none;
+  transition: background-color var(--dur-fast) var(--ease);
+}
+
+.cz-tbox-row:hover {
+  background: var(--bg-hover);
+}
+
+.cz-tbox-row:focus-visible {
+  background: var(--bg-hover);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+
+.cz-tbox-row.is-active {
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+}
+
+.cz-tbox-ic {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  color: var(--text-2);
+  flex: none;
+  transition: color var(--dur-fast) var(--ease);
+}
+
+.cz-tbox-row:hover .cz-tbox-ic,
+.cz-tbox-row.is-active .cz-tbox-ic {
+  color: var(--text);
+}
+
+.cz-tbox-dot {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--warn);
+  box-shadow: 0 0 0 1.5px var(--bg-menu);
+  pointer-events: none;
+}
+
+.cz-tbox-name {
+  flex: 1 1 0;
+  min-width: 0;
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cz-tbox-foot {
+  padding: 7px 12px 8px;
+  border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+  font-size: 11px;
+  color: var(--text-3);
+  line-height: 1.4;
+}
+
+:root[data-motion="reduce"] .cz-tbox-pop,
+:root[data-motion="reduce"] .cz-tbox-row {
+  transition-duration: 0.01ms !important;
+}

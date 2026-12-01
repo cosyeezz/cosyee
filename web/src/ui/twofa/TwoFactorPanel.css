@@ -570,8 +570,7 @@
 }
 .cz-2fa-pin-mark {
   flex: none;
-  color: color-mix(in srgb, var(--accent) 75%, var(--text-3));
-  transform: rotate(18deg);
+  color: var(--text-2);
 }
 .cz-2fa-row__issuer {
   min-width: 0;

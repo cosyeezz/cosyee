@@ -1,0 +1,50 @@
+export { CheckinService } from './service.js';
+export {
+  CheckinApiError,
+  WORKBUDDY_CLAIM_URL,
+  WORKBUDDY_STATUS_URL,
+  buildWorkbuddyHeaders,
+  fetchWorkbuddyClaim,
+  fetchWorkbuddyStatus,
+  normalizeWeekProgress,
+  readCheckinCredential,
+} from './client.js';
+export type {
+  CheckinCredentialOk,
+  CheckinCredentialResult,
+  WorkbuddyClaimResult,
+  WorkbuddyRequestOpts,
+  WorkbuddyStatusData,
+} from './client.js';
+export {
+  ACCOUNT_INTERVAL_JITTER_MS,
+  ACCOUNT_INTERVAL_MIN_MS,
+  AUTO_WINDOW_END_HOUR,
+  AUTO_WINDOW_START_HOUR,
+  CST_OFFSET_MS,
+  DAY_MS,
+  LATE_START_MAX_MS,
+  LATE_START_MIN_MS,
+  PRE_CLAIM_MAX_MS,
+  PRE_CLAIM_MIN_MS,
+  REFRESH_GAP_MAX_MS,
+  REFRESH_GAP_MIN_MS,
+  beijingDateKey,
+  beijingDayStartMs,
+  beijingWeekStartKey,
+  beijingWeekdayIndex,
+  computeAccountIntervalMs,
+  computeDayStartMs,
+  computeLateStartMs,
+  computePreClaimDelayMs,
+  computeRefreshGapMs,
+} from './time.js';
+export type {
+  CheckinAccountEntry,
+  CheckinAccountSource,
+  CheckinAccountState,
+  CheckinActivity,
+  CheckinNextRun,
+  CheckinOverview,
+  CheckinServiceDeps,
+} from './types.js';

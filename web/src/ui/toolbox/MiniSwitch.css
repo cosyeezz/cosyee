@@ -1,0 +1,65 @@
+/* 26×15 迷你开关（S-A 单色反白：无蓝色/--accent 填充，无光晕无阴影，::before 透明度交叉淡化） */
+.cz-msw {
+  position: relative;
+  flex: none;
+  display: inline-block;
+  width: 26px;
+  height: 15px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: color-mix(in srgb, var(--text) 14%, transparent);
+  cursor: pointer;
+  isolation: isolate;
+  box-shadow: none;
+  transition: border-color 160ms var(--ease-out), opacity 140ms var(--ease-out);
+}
+
+.cz-msw::before {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  background: var(--text);
+  opacity: 0;
+  transition: opacity 160ms var(--ease-out);
+  pointer-events: none;
+}
+
+.cz-msw.is-on::before {
+  opacity: 1;
+}
+
+.cz-msw__thumb {
+  position: absolute;
+  top: 50%;
+  left: 1px;
+  width: 11px;
+  height: 11px;
+  border-radius: 999px;
+  background: var(--text-3);
+  transform: translate(0, -50%);
+  box-shadow: none;
+  transition: transform 160ms var(--ease-out), background-color 160ms var(--ease-out);
+}
+
+.cz-msw.is-on .cz-msw__thumb {
+  background: var(--bg-menu);
+  transform: translate(11px, -50%);
+}
+
+.cz-msw:focus-visible {
+  outline: 1.5px solid var(--text);
+  outline-offset: 2px;
+}
+
+.cz-msw:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+:root[data-motion="reduce"] .cz-msw,
+:root[data-motion="reduce"] .cz-msw::before,
+:root[data-motion="reduce"] .cz-msw__thumb {
+  transition-duration: 0.01ms !important;
+}

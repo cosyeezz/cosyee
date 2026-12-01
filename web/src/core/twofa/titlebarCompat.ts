@@ -16,8 +16,8 @@ const COMPAT_CSS = [
   '#t{transition:background-color .14s,color .14s,transform .12s cubic-bezier(.16,1,.3,1),box-shadow .14s}',
   '#t:hover{background:var(--_hover);color:var(--_fg)}',
   '#t:active{transform:scale(.92)}',
-  '#t[aria-pressed=true]{background:color-mix(in srgb,var(--_accent) 16%,transparent);color:var(--_accent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--_accent) 32%,transparent)}',
-  '#t[aria-pressed=true]:hover{background:color-mix(in srgb,var(--_accent) 22%,transparent);color:var(--_accent)}',
+  '#t[aria-pressed=true]{background:color-mix(in srgb,var(--_fg) 12%,transparent);color:var(--_fg);box-shadow:inset 0 0 0 1px var(--_line)}',
+  '#t[aria-pressed=true]:hover{background:color-mix(in srgb,var(--_fg) 16%,transparent);color:var(--_fg)}',
 ].join('\n');
 
 /** 页面是否存在客户端标题栏（新版有 data-cosyee-titlebar="1"，旧版有 <cosyee-titlebar> 元素） */

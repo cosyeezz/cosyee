@@ -1,0 +1,904 @@
+import fs from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { CODEBUDDY_CRED_FILE, credFileIn } from './accounts/codebuddy-env.js';
+import {
+  ACCOUNT_INTERVAL_MIN_MS,
+  CheckinService,
+  WORKBUDDY_CLAIM_URL,
+  WORKBUDDY_STATUS_URL,
+  beijingDateKey,
+  beijingDayStartMs,
+  beijingWeekdayIndex,
+  buildWorkbuddyHeaders,
+  computeAccountIntervalMs,
+  computeDayStartMs,
+  computeLateStartMs,
+  computePreClaimDelayMs,
+  computeRefreshGapMs,
+  readCheckinCredential,
+  type CheckinAccountSource,
+} from './checkin/index.js';
+import { Manager } from './claude/manager.js';
+import { createHandler } from './http.js';
+import { Pins } from './pins.js';
+import { Previews } from './preview.js';
+import { Sessions } from './sessions.js';
+import { DotState } from './state.js';
+import { Trash } from './trash.js';
+import { HttpError, StateStore, Workspaces } from './workspaces.js';
+
+const SECRET_ACCESS = 'wb_secret_access_token_99887766';
+const SECRET_REFRESH = 'wb_secret_refresh_token_11223344';
+
+let tmp: string;
+const services: CheckinService[] = [];
+
+beforeEach(() => {
+  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-checkin-'));
+});
+
+afterEach(() => {
+  for (const s of services.splice(0)) s.stop();
+  vi.useRealTimers();
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+function track<T extends CheckinService>(s: T): T {
+  services.push(s);
+  return s;
+}
+
+/** 北京时间 YYYY-MM-DD HH:MM:SS 转 UTC 毫秒时间戳 */
+function bjMs(y: number, m: number, d: number, hh = 0, mm = 0, ss = 0): number {
+  return Date.UTC(y, m - 1, d, hh - 8, mm, ss, 0);
+}
+
+function makeAccountDir(
+  id: string,
+  opts: {
+    uid?: string;
+    nickname?: string;
+    domain?: string;
+    accessToken?: string | null;
+    expiresAt?: number;
+    refreshExpiresAt?: number;
+    loggedOut?: boolean;
+    noFile?: boolean;
+  } = {},
+): CheckinAccountSource {
+  const dir = path.join(tmp, 'accounts', id);
+  fs.mkdirSync(dir, { recursive: true });
+  if (!opts.noFile) {
+    const file = credFileIn(dir);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        account: {
+          uid: opts.uid ?? `uid-${id}`,
+          nickname: opts.nickname ?? `用户_${id}`,
+          type: 'personal',
+        },
+        auth: {
+          ...(opts.accessToken === null ? {} : { accessToken: opts.accessToken ?? `${SECRET_ACCESS}_${id}` }),
+          refreshToken: `${SECRET_REFRESH}_${id}`,
+          domain: opts.domain ?? 'www.codebuddy.cn',
+          expiresAt: opts.expiresAt ?? bjMs(2099, 1, 1),
+          refreshExpiresAt: opts.refreshExpiresAt ?? bjMs(2099, 1, 10),
+        },
+      }),
+    );
+    if (opts.loggedOut) {
+      fs.writeFileSync(path.join(path.dirname(file), `${CODEBUDDY_CRED_FILE}.logged-out`), '{}');
+    }
+  }
+  return { id, dir, label: '', nickname: opts.nickname ?? null };
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+function statusPayload(overrides: Record<string, unknown> = {}) {
+  return {
+    code: 0,
+    msg: 'OK',
+    requestId: 'req-status-1',
+    data: {
+      active: true,
+      today_checked_in: false,
+      streak_days: 5,
+      daily_credit: 100,
+      today_credit: 100,
+      week_progress: [true, false, false, false, false, false, false],
+      total_credits: 500,
+      theme_name: 'Buddy加油站',
+      season: 10,
+      start_time: '2026-09-30 00:00:00',
+      end_time: '2026-12-31 23:59:59',
+      ...overrides,
+    },
+  };
+}
+
+function claimPayload(overrides: Record<string, unknown> = {}) {
+  return {
+    code: 0,
+    msg: 'OK',
+    requestId: 'req-claim-1',
+    data: {
+      credit: 100,
+      streak_days: 6,
+      is_streak_day: false,
+      ...overrides,
+    },
+  };
+}
+
+// ───────────── 1. 时间计算与凭据读取 ─────────────
+
+describe('北京时间边界与调度间隔计算', () => {
+  it('按北京时间（UTC+8）划分跨日与周几索引', () => {
+    const beforeMidnight = Date.UTC(2026, 11, 1, 15, 59, 59); // 北京 2026-12-01 23:59:59（周二）
+    const atMidnight = Date.UTC(2026, 11, 1, 16, 0, 0); // 北京 2026-12-02 00:00:00（周三）
+    expect(beijingDateKey(beforeMidnight)).toBe('2026-12-01');
+    expect(beijingDateKey(atMidnight)).toBe('2026-12-02');
+    expect(beijingDayStartMs(beforeMidnight)).toBe(bjMs(2026, 12, 1, 0, 0, 0));
+    expect(beijingDayStartMs(atMidnight)).toBe(bjMs(2026, 12, 2, 0, 0, 0));
+    expect(beijingWeekdayIndex(beforeMidnight)).toBe(1); // 周二 = 1
+    expect(beijingWeekdayIndex(atMidnight)).toBe(2); // 周三 = 2
+    expect(beijingWeekdayIndex(bjMs(2026, 11, 30, 12, 0, 0))).toBe(0); // 周一 = 0
+    expect(beijingWeekdayIndex(bjMs(2026, 12, 6, 12, 0, 0))).toBe(6); // 周日 = 6
+  });
+
+  it('账号间隔严格落在 10–15 分钟，各随机窗口边界正确', () => {
+    for (const r of [0, 0.001, 0.5, 0.999999]) {
+      const interval = computeAccountIntervalMs(() => r);
+      expect(interval).toBeGreaterThanOrEqual(10 * 60_000);
+      expect(interval).toBeLessThanOrEqual(15 * 60_000);
+
+      const preClaim = computePreClaimDelayMs(() => r);
+      expect(preClaim).toBeGreaterThanOrEqual(2_000);
+      expect(preClaim).toBeLessThanOrEqual(5_000);
+
+      const refreshGap = computeRefreshGapMs(() => r);
+      expect(refreshGap).toBeGreaterThanOrEqual(300);
+      expect(refreshGap).toBeLessThanOrEqual(800);
+
+      const dayStart = bjMs(2026, 12, 1, 0, 0, 0);
+      const startAt = computeDayStartMs(dayStart, () => r);
+      expect(startAt).toBeGreaterThanOrEqual(bjMs(2026, 12, 1, 8, 0, 0));
+      expect(startAt).toBeLessThanOrEqual(bjMs(2026, 12, 1, 10, 0, 0));
+
+      const now = bjMs(2026, 12, 1, 11, 0, 0);
+      const late = computeLateStartMs(now, () => r);
+      expect(late).toBeGreaterThanOrEqual(now + 2 * 60_000);
+      expect(late).toBeLessThanOrEqual(now + 6 * 60_000);
+    }
+  });
+
+  it('凭据读取区分 ok / unavailable（无文件、.logged-out、缺 token）/ expired', () => {
+    const now = bjMs(2026, 12, 1, 9, 0, 0);
+    const okAcc = makeAccountDir('ok');
+    const noFileAcc = makeAccountDir('nofile', { noFile: true });
+    const loggedOutAcc = makeAccountDir('out', { loggedOut: true });
+    const noTokenAcc = makeAccountDir('notoken', { accessToken: null });
+    const expiredAcc = makeAccountDir('exp', { expiresAt: now - 1000 });
+    const refreshExpiredAcc = makeAccountDir('rexp', { refreshExpiresAt: now - 1000 });
+
+    const okRes = readCheckinCredential(okAcc.dir, now);
+    expect(okRes.kind).toBe('ok');
+    if (okRes.kind === 'ok') {
+      const headers = buildWorkbuddyHeaders(okRes);
+      expect(Object.keys(headers).sort()).toEqual([
+        'Accept',
+        'Authorization',
+        'Content-Type',
+        'User-Agent',
+        'X-Client-Platform',
+        'X-Client-Product',
+        'X-Client-Version',
+        'X-Domain',
+        'X-User-Id',
+      ]);
+      expect(headers['X-Client-Version']).toBe('5.11.3');
+      expect(headers['X-Client-Platform']).toBe('windows');
+      expect(headers['X-Client-Product']).toBe('workbuddy-desktop');
+      expect(headers['User-Agent']).toBe('axios/1.16.1');
+    }
+
+    expect(readCheckinCredential(noFileAcc.dir, now).kind).toBe('unavailable');
+    expect(readCheckinCredential(loggedOutAcc.dir, now).kind).toBe('unavailable');
+    expect(readCheckinCredential(noTokenAcc.dir, now).kind).toBe('unavailable');
+    expect(readCheckinCredential(expiredAcc.dir, now).kind).toBe('expired');
+    expect(readCheckinCredential(refreshExpiredAcc.dir, now).kind).toBe('expired');
+  });
+});
+
+// ───────────── 2. 核心安全规则：已签跳过、1001 视为已签、失败不重试、token 不泄露 ─────────────
+
+describe('CheckinService 核心行为与安全规则', () => {
+  it('手动签到：请求头严格匹配，先查状态再立即签到，已签返回 409 且不发请求', async () => {
+    const acc = makeAccountDir('a1', { nickname: '拾年' });
+    const calls: Array<{ url: string; headers: Record<string, string>; body: string; redirect?: string }> = [];
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({
+        url,
+        headers: init?.headers as Record<string, string>,
+        body: String(init?.body ?? ''),
+        redirect: init?.redirect,
+      });
+      if (url === WORKBUDDY_STATUS_URL) return jsonResponse(statusPayload({ today_checked_in: false }));
+      if (url === WORKBUDDY_CLAIM_URL) return jsonResponse(claimPayload({ credit: 100, streak_days: 6 }));
+      throw new Error('unexpected url');
+    });
+
+    const nowTs = bjMs(2026, 12, 1, 9, 30, 0); // 北京周二（index 1）
+    const file = path.join(tmp, 'checkin.json');
+    const svc = track(
+      new CheckinService({
+        listAccounts: () => [acc],
+        file,
+        fetch: fetchMock as unknown as typeof fetch,
+        now: () => nowTs,
+        sleep: async () => {
+          throw new Error('手动签到不应等待');
+        },
+      }),
+    );
+
+    const entry = await svc.claim('a1');
+    expect(entry.state).toBe('checked');
+    expect(entry.todayCredit).toBe(100);
+    expect(entry.streakDays).toBe(6);
+    expect(entry.totalCredits).toBe(600);
+    expect(entry.weekProgress[1]).toBe(true);
+    expect(entry.checkedAt).toBe(nowTs);
+    expect(calls.map((c) => c.url)).toEqual([WORKBUDDY_STATUS_URL, WORKBUDDY_CLAIM_URL]);
+    expect(calls[0]!.body).toBe('{}');
+    expect(calls[0]!.redirect).toBe('error');
+    expect(Object.keys(calls[0]!.headers).sort()).toEqual([
+      'Accept',
+      'Authorization',
+      'Content-Type',
+      'User-Agent',
+      'X-Client-Platform',
+      'X-Client-Product',
+      'X-Client-Version',
+      'X-Domain',
+      'X-User-Id',
+    ]);
+
+    // 再次 claim 直接 409，不发任何网络请求
+    const beforeCalls = calls.length;
+    await expect(svc.claim('a1')).rejects.toMatchObject({ status: 409, message: '今日已签到' });
+    expect(calls.length).toBe(beforeCalls);
+
+    // 持久化文件中不含任何 token
+    const rawFile = fs.readFileSync(file, 'utf8');
+    expect(rawFile).not.toContain(SECRET_ACCESS);
+    expect(rawFile).not.toContain(SECRET_REFRESH);
+  });
+
+  it('签到前查状态发现 today_checked_in 为真：直接 409，绝不发 daily-checkin 请求', async () => {
+    const acc = makeAccountDir('a1');
+    const urls: string[] = [];
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      urls.push(url);
+      if (url === WORKBUDDY_STATUS_URL) {
+        return jsonResponse(statusPayload({ today_checked_in: true, today_credit: 100, streak_days: 7, total_credits: 700 }));
+      }
+      throw new Error('不应调用 daily-checkin');
+    });
+
+    const svc = track(
+      new CheckinService({
+        listAccounts: () => [acc],
+        file: path.join(tmp, 'checkin.json'),
+        fetch: fetchMock as unknown as typeof fetch,
+        now: () => bjMs(2026, 12, 1, 10, 0, 0),
+      }),
+    );
+
+    await expect(svc.claim('a1')).rejects.toMatchObject({ status: 409, message: '今日已签到' });
+    expect(urls).toEqual([WORKBUDDY_STATUS_URL]);
+
+    const ov = await svc.overview();
+    expect(ov.accounts[0]!.state).toBe('checked');
+    expect(ov.accounts[0]!.todayCredit).toBe(100);
+    expect(ov.todayCredit).toBe(100);
+
+    // 再次 claim 命中缓存，不再发任何请求
+    await expect(svc.claim('a1')).rejects.toMatchObject({ status: 409, message: '今日已签到' });
+    expect(urls).toEqual([WORKBUDDY_STATUS_URL]);
+  });
+
+  it('业务码 1001 视为已签；后续再次 claim 直接返回 409 不发请求', async () => {
+    const acc = makeAccountDir('a1');
+    const urls: string[] = [];
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      urls.push(url);
+      if (url === WORKBUDDY_STATUS_URL) return jsonResponse(statusPayload({ today_checked_in: false, streak_days: 4, total_credits: 400 }));
+      if (url === WORKBUDDY_CLAIM_URL) return jsonResponse({ code: 1001, msg: '今日已领', data: null });
+      throw new Error('unexpected');
+    });
+
+    const svc = track(
+      new CheckinService({
+        listAccounts: () => [acc],
+        file: path.join(tmp, 'checkin.json'),
+        fetch: fetchMock as unknown as typeof fetch,
+        now: () => bjMs(2026, 12, 1, 10, 0, 0),
+      }),
+    );
+
+    const entry = await svc.claim('a1');
+    expect(entry.state).toBe('checked');
+    expect(entry.todayCredit).toBe(100);
+    expect(urls).toEqual([WORKBUDDY_STATUS_URL, WORKBUDDY_CLAIM_URL]);
+
+    // 再次 claim 直接 409 且不发请求
+    await expect(svc.claim('a1')).rejects.toMatchObject({ status: 409, message: '今日已签到' });
+    expect(urls).toEqual([WORKBUDDY_STATUS_URL, WORKBUDDY_CLAIM_URL]);
+  });
+
+  it('token 绝不出现在返回值、错误信息和持久化文件里（即便上游报错回显了 token）', async () => {
+    const acc = makeAccountDir('a1');
+    const token = `${SECRET_ACCESS}_a1`;
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url === WORKBUDDY_STATUS_URL) return jsonResponse(statusPayload({ today_checked_in: false }));
+      return jsonResponse({ code: 5000, msg: `invalid Bearer ${token} raw=${token}`, data: null });
+    });
+
+    const file = path.join(tmp, 'checkin.json');
+    const svc = track(
+      new CheckinService({
+        listAccounts: () => [acc],
+        file,
+        fetch: fetchMock as unknown as typeof fetch,
+        now: () => bjMs(2026, 12, 1, 10, 0, 0),
+      }),
+    );
+
+    let caught: unknown;
+    try {
+      await svc.claim('a1');
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBeInstanceOf(HttpError);
+    expect((caught as HttpError).status).toBe(502);
+    expect((caught as HttpError).message).not.toContain(token);
+    expect((caught as HttpError).message).not.toContain(SECRET_ACCESS);
+
+    const ovJson = JSON.stringify(await svc.overview());
+    expect(ovJson).not.toContain(token);
+    expect(ovJson).not.toContain(SECRET_ACCESS);
+    expect(ovJson).not.toContain(SECRET_REFRESH);
+
+    const disk = fs.readFileSync(file, 'utf8');
+    expect(disk).not.toContain(token);
+    expect(disk).not.toContain(SECRET_ACCESS);
+    expect(disk).not.toContain(SECRET_REFRESH);
+  });
+
+  it('同账号并发 claim 加锁：仅发一次签到请求，第二个返回 409，进行中状态为 signing', async () => {
+    const acc = makeAccountDir('a1');
+    let releaseStatus!: () => void;
+    const statusGate = new Promise<void>((r) => {
+      releaseStatus = r;
+    });
+    let statusCalls = 0;
+    let claimCalls = 0;
+
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url === WORKBUDDY_STATUS_URL) {
+        statusCalls++;
+        await statusGate;
+        return jsonResponse(statusPayload({ today_checked_in: false }));
+      }
+      if (url === WORKBUDDY_CLAIM_URL) {
+        claimCalls++;
+        return jsonResponse(claimPayload());
+      }
+      throw new Error('unexpected');
+    });
+
+    const svc = track(
+      new CheckinService({
+        listAccounts: () => [acc],
+        file: path.join(tmp, 'checkin.json'),
+        fetch: fetchMock as unknown as typeof fetch,
+        now: () => bjMs(2026, 12, 1, 10, 0, 0),
+      }),
+    );
+
+    const p1 = svc.claim('a1');
+    const p2 = svc.claim('a1');
+
+    // 等待 p1 进入 signing
+    await Promise.resolve();
+    const midOverview = await svc.overview();
+    expect(midOverview.accounts[0]!.state).toBe('signing');
+
+    releaseStatus();
+    const [r1, r2] = await Promise.allSettled([p1, p2]);
+    expect(r1.status).toBe('fulfilled');
+    expect(r2.status).toBe('rejected');
+    expect((r2 as PromiseRejectedResult).reason).toMatchObject({ status: 409, message: '今日已签到' });
+    expect(statusCalls).toBe(1);
+    expect(claimCalls).toBe(1);
+  });
+
+  it('refresh=1 顺序查状态（间隔 300–800ms），60 秒内节流命中缓存，跳过 unavailable/expired', async () => {
+    const a1 = makeAccountDir('a1');
+    const a2 = makeAccountDir('a2');
+    const a3 = makeAccountDir('a3', { loggedOut: true });
+    let nowTs = bjMs(2026, 12, 1, 10, 0, 0);
+    const sleeps: number[] = [];
+    const fetchedUids: string[] = [];
+
+    const fetchMock = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+      const headers = init?.headers as Record<string, string>;
+      fetchedUids.push(headers['X-User-Id']!);
+      return jsonResponse(statusPayload({ today_checked_in: false, total_credits: 300 }));
+    });
+
+    const svc = track(
+      new CheckinService({
+        listAccounts: () => [a1, a2, a3],
+        file: path.join(tmp, 'checkin.json'),
+        fetch: fetchMock as unknown as typeof fetch,
+        now: () => nowTs,
+        random: () => 0.5,
+        sleep: async (ms) => {
+          sleeps.push(ms);
+        },
+      }),
+    );
+
+    // 不带 refresh 不发网络请求
+    const cached = await svc.overview();
+    expect(fetchedUids).toEqual([]);
+    expect(cached.accounts.find((x) => x.id === 'a3')!.state).toBe('unavailable');
+
+    // 带 refresh=1 顺序查 a1、a2，跳过 a3；中间随机等 300–800ms
+    const r1 = await svc.overview({ refresh: true });
+    expect(fetchedUids).toEqual(['uid-a1', 'uid-a2']);
+    expect(sleeps.length).toBe(1);
+    expect(sleeps[0]!).toBeGreaterThanOrEqual(300);
+    expect(sleeps[0]!).toBeLessThanOrEqual(800);
+    expect(r1.activity?.themeName).toBe('Buddy加油站');
+    expect(r1.totalCredits).toBe(600);
+    expect(r1.todayCredit).toBe(0); // today_checked_in=false，今日已领为 0
+
+    // 30 秒内再次 refresh=1 命中节流，不再请求
+    nowTs += 30_000;
+    await svc.overview({ refresh: true });
+    expect(fetchedUids).toEqual(['uid-a1', 'uid-a2']);
+
+    // 超过 60 秒后再次 refresh=1 才会重新查询
+    nowTs += 31_000;
+    await svc.overview({ refresh: true });
+    expect(fetchedUids).toEqual(['uid-a1', 'uid-a2', 'uid-a1', 'uid-a2']);
+  });
+});
+
+// ───────────── 3. 自动调度：失败不重试、10–15 分钟间隔、重启约束、北京时间跨日 ─────────────
+
+describe('CheckinService 自动调度与重启安全', () => {
+  it('按随机窗口启动、每账号查状态→等 2–5s→签到，账号间隔 10–15 分钟，已签账号跳过不发签到', async () => {
+    vi.useFakeTimers();
+    const startTs = bjMs(2026, 12, 1, 7, 30, 0); // 北京 07:30（早于 08:00–10:00 窗口）
+    vi.setSystemTime(startTs);
+
+    const a1 = makeAccountDir('a1');
+    const a2 = makeAccountDir('a2');
+    const events: Array<{ at: number; url: string; uid: string }> = [];
+
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const uid = (init?.headers as Record<string, string>)['X-User-Id']!;
+      events.push({ at: Date.now(), url, uid });
+      if (url === WORKBUDDY_STATUS_URL) {
+        // 第一个账号模拟未签，第二个账号模拟已在别处签过
+        const checked = uid === 'uid-a2';
+        return jsonResponse(statusPayload({ today_checked_in: checked }));
+      }
+      if (url === WORKBUDDY_CLAIM_URL) return jsonResponse(claimPayload());
+      throw new Error('unexpected');
+    });
+
+    // random 固定 0.5：窗口起点 09:00，preClaim=3500ms，账号间隔=12.5 分钟
+    const svc = track(
+      new CheckinService({
+        listAccounts: () => [a1, a2],
+        file: path.join(tmp, 'checkin.json'),
+        fetch: fetchMock as unknown as typeof fetch,
+        random: () => 0.5,
+      }),
+    );
+
+    svc.start();
+    const nr1 = svc.nextRun();
+    expect(nr1).not.toBeNull();
+    expect(nr1!.at).toBe(bjMs(2026, 12, 1, 9, 0, 0));
+
+    // 推进到 09:00:00（刚好触发第一个账号查状态）
+    await vi.advanceTimersByTimeAsync(90 * 60_000);
+    // 推进 4 秒完成 2–5 秒等待并执行签到
+    await vi.advanceTimersByTimeAsync(4_000);
+
+    const firstEvents = events.filter((e) => e.uid === `uid-${nr1!.accountId}`);
+    expect(firstEvents.length).toBeGreaterThanOrEqual(1);
+    if (nr1!.accountId === 'a1') {
+      expect(firstEvents.map((e) => e.url)).toEqual([WORKBUDDY_STATUS_URL, WORKBUDDY_CLAIM_URL]);
+      const gap = firstEvents[1]!.at - firstEvents[0]!.at;
+      expect(gap).toBeGreaterThanOrEqual(2_000);
+      expect(gap).toBeLessThanOrEqual(5_000);
+    } else {
+      // a2 状态已签 → 绝不发 daily-checkin
+      expect(firstEvents.map((e) => e.url)).toEqual([WORKBUDDY_STATUS_URL]);
+    }
+
+    // 第二个账号应排在 10–15 分钟之后
+    const nr2 = svc.nextRun();
+    expect(nr2).not.toBeNull();
+    expect(nr2!.accountId).not.toBe(nr1!.accountId);
+    const interGap = nr2!.at - Date.now();
+    expect(interGap).toBeGreaterThanOrEqual(10 * 60_000 - 10_000);
+    expect(interGap).toBeLessThanOrEqual(15 * 60_000);
+
+    // 推进到第二个账号完成
+    await vi.advanceTimersByTimeAsync(15 * 60_000);
+    const a2Events = events.filter((e) => e.uid === 'uid-a2');
+    expect(a2Events.map((e) => e.url)).toEqual([WORKBUDDY_STATUS_URL]); // 已签不发 daily-checkin
+    expect(svc.nextRun()).toBeNull(); // 今日全部完成
+  });
+
+  it('自动签到失败绝不自动重试；重启后遵守 10 分钟间隔约束且不重复已签/已失败账号', async () => {
+    vi.useFakeTimers();
+    const startTs = bjMs(2026, 12, 1, 11, 0, 0); // 已过 08:00–10:00 窗口
+    vi.setSystemTime(startTs);
+
+    const a1 = makeAccountDir('a1');
+    const a2 = makeAccountDir('a2');
+    const file = path.join(tmp, 'checkin.json');
+    const calls: Array<{ uid: string; url: string; at: number }> = [];
+
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const uid = (init?.headers as Record<string, string>)['X-User-Id']!;
+      calls.push({ uid, url, at: Date.now() });
+      if (url === WORKBUDDY_STATUS_URL) return jsonResponse(statusPayload({ today_checked_in: false }));
+      // 第一个触发的账号失败（1002）
+      if (uid === 'uid-a1') return jsonResponse({ code: 1002, msg: 'not eligible', data: null });
+      return jsonResponse(claimPayload());
+    });
+
+    // random = 0 → shuffle 把 a1 放前面? Fisher-Yates i=1,j=0 交换 [a1,a2]→[a2,a1];
+    // random = 0.99 → j=1 不交换，顺序保持 [a1, a2]！
+    const svc1 = track(
+      new CheckinService({
+        listAccounts: () => [a1, a2],
+        file,
+        fetch: fetchMock as unknown as typeof fetch,
+        random: () => 0.99,
+      }),
+    );
+    svc1.start();
+
+    const firstRun = svc1.nextRun()!;
+    expect(firstRun.accountId).toBe('a1');
+    // 已过开始时间 → 启动后 2–6 分钟开始
+    expect(firstRun.at - startTs).toBeGreaterThanOrEqual(2 * 60_000);
+    expect(firstRun.at - startTs).toBeLessThanOrEqual(6 * 60_000);
+
+    // 推进到 a1 执行并失败
+    await vi.advanceTimersByTimeAsync(firstRun.at - startTs + 6_000);
+    const a1RunAt = calls[calls.length - 1]!.at;
+    const ov1 = await svc1.overview();
+    expect(ov1.accounts.find((x) => x.id === 'a1')!.state).toBe('failed');
+    expect(ov1.accounts.find((x) => x.id === 'a1')!.error).toBe('不符合签到条件');
+
+    // 模拟 3 分钟后服务重启
+    svc1.stop();
+    await vi.advanceTimersByTimeAsync(3 * 60_000);
+    const restartAt = Date.now();
+
+    const svc2 = track(
+      new CheckinService({
+        listAccounts: () => [a1, a2],
+        file,
+        fetch: fetchMock as unknown as typeof fetch,
+        random: () => 0, // late start 仅 2 分钟（restartAt + 2m < a1RunAt + 10m），应被重启间隔约束推迟！
+      }),
+    );
+    svc2.start();
+
+    const afterRestartRun = svc2.nextRun()!;
+    // a1 已失败不再碰，直接排 a2
+    expect(afterRestartRun.accountId).toBe('a2');
+    // 距上次自动签到至少 10 分钟
+    expect(afterRestartRun.at).toBeGreaterThanOrEqual(a1RunAt + ACCOUNT_INTERVAL_MIN_MS);
+    expect(afterRestartRun.at).toBeGreaterThan(restartAt + 2 * 60_000);
+
+    // 推进到当天结束前（再过 2 小时）：a2 完成签到，a1 绝不再被自动重试
+    await vi.advanceTimersByTimeAsync(2 * 60 * 60_000);
+    expect(calls.filter((c) => c.uid === 'uid-a1' && c.url === WORKBUDDY_CLAIM_URL).length).toBe(1);
+    expect(calls.filter((c) => c.uid === 'uid-a2' && c.url === WORKBUDDY_CLAIM_URL).length).toBe(1);
+    expect(svc2.nextRun()).toBeNull();
+
+    // 手动仍可点 a1（且不受自动间隔约束）
+    const recoverFetch = vi.fn(async (input: string | URL | Request) => {
+      if (String(input) === WORKBUDDY_STATUS_URL) return jsonResponse(statusPayload({ today_checked_in: false }));
+      return jsonResponse(claimPayload());
+    });
+    const svc3 = track(
+      new CheckinService({
+        listAccounts: () => [a1, a2],
+        file,
+        fetch: recoverFetch as unknown as typeof fetch,
+      }),
+    );
+    const manualRes = await svc3.claim('a1');
+    expect(manualRes.state).toBe('checked');
+  });
+
+  it('北京时间跨日后：昨日已签与昨日失败状态全部重置，次日 08:00–10:00 重新调度', async () => {
+    vi.useFakeTimers();
+    const day1Late = bjMs(2026, 12, 1, 23, 50, 0);
+    vi.setSystemTime(day1Late);
+
+    const a1 = makeAccountDir('a1');
+    const a2 = makeAccountDir('a2');
+    let day = 1;
+    const claimCalls: Array<{ day: number; uid: string }> = [];
+
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const uid = (init?.headers as Record<string, string>)['X-User-Id']!;
+      if (url === WORKBUDDY_STATUS_URL) return jsonResponse(statusPayload({ today_checked_in: false }));
+      claimCalls.push({ day, uid });
+      if (day === 1 && uid === 'uid-a2') return jsonResponse({ code: 1002, msg: 'fail day 1', data: null });
+      return jsonResponse(claimPayload());
+    });
+
+    const svc = track(
+      new CheckinService({
+        listAccounts: () => [a1, a2],
+        file: path.join(tmp, 'checkin.json'),
+        fetch: fetchMock as unknown as typeof fetch,
+        random: () => 0.5,
+      }),
+    );
+
+    // 第 1 天：a1 手动签到成功，a2 手动签到失败
+    await svc.claim('a1');
+    await expect(svc.claim('a2')).rejects.toMatchObject({ status: 502 });
+    svc.start();
+    // 第 1 天两个账号都已处理（一个 checked、一个 failed），今日无 nextRun
+    expect(svc.nextRun()).toBeNull();
+
+    // 推进 11 分钟 → 跨过北京时间 00:00 进入 2026-12-02 00:01
+    day = 2;
+    await vi.advanceTimersByTimeAsync(11 * 60_000);
+
+    const day2Overview = await svc.overview();
+    expect(day2Overview.accounts.find((x) => x.id === 'a1')!.state).toBe('unchecked');
+    expect(day2Overview.accounts.find((x) => x.id === 'a1')!.todayCredit).toBe(0);
+    expect(day2Overview.accounts.find((x) => x.id === 'a2')!.state).toBe('unchecked');
+    expect(day2Overview.accounts.find((x) => x.id === 'a2')!.error).toBeUndefined();
+    expect(day2Overview.nextRun).not.toBeNull();
+    expect(day2Overview.nextRun!.at).toBeGreaterThanOrEqual(bjMs(2026, 12, 2, 8, 0, 0));
+    expect(day2Overview.nextRun!.at).toBeLessThanOrEqual(bjMs(2026, 12, 2, 10, 0, 0));
+
+    // 第 2 天两个账号均可再次签到
+    await svc.claim('a1');
+    await svc.claim('a2');
+    expect(claimCalls.filter((c) => c.day === 2).map((c) => c.uid).sort()).toEqual(['uid-a1', 'uid-a2']);
+  });
+
+  it('自动签到 1001 视为已签；HTTP 401 标为 expired；手动签到或关闭 auto 立即更新 nextRun', async () => {
+    vi.useFakeTimers();
+    const startTs = bjMs(2026, 12, 1, 7, 30, 0);
+    vi.setSystemTime(startTs);
+
+    const a1 = makeAccountDir('a1');
+    const a2 = makeAccountDir('a2');
+    const a3 = makeAccountDir('a3');
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const uid = (init?.headers as Record<string, string>)['X-User-Id']!;
+      if (uid === 'uid-a2') return jsonResponse({ code: 401, msg: 'unauthorized' }, 401);
+      if (url === WORKBUDDY_STATUS_URL) return jsonResponse(statusPayload({ today_checked_in: false }));
+      if (uid === 'uid-a3') return jsonResponse({ code: 1001, msg: '今日已领', data: null });
+      return jsonResponse(claimPayload());
+    });
+
+    // random = 0.99 保持队列顺序 [a1, a2, a3]
+    const svc = track(
+      new CheckinService({
+        listAccounts: () => [a1, a2, a3],
+        file: path.join(tmp, 'checkin.json'),
+        fetch: fetchMock as unknown as typeof fetch,
+        random: () => 0.99,
+      }),
+    );
+    svc.start();
+    expect(svc.nextRun()?.accountId).toBe('a1');
+
+    // 手动签到 a1 后，nextRun 立即推进到 a2（当天自动流程跳过 a1）
+    await svc.claim('a1');
+    expect(svc.nextRun()?.accountId).toBe('a2');
+
+    // 推进到 a2 执行 → 收到 HTTP 401 → 标为 expired（"登录已过期"）
+    const a2At = svc.nextRun()!.at;
+    await vi.advanceTimersByTimeAsync(a2At - Date.now() + 1_000);
+    const ovMid = await svc.overview();
+    expect(ovMid.accounts.find((x) => x.id === 'a2')).toMatchObject({ state: 'expired', error: '登录已过期' });
+    expect(svc.nextRun()?.accountId).toBe('a3');
+
+    // 推进到 a3 执行 → 1001 视为已签
+    const a3At = svc.nextRun()!.at;
+    await vi.advanceTimersByTimeAsync(a3At - Date.now() + 6_000);
+    const ovEnd = await svc.overview();
+    expect(ovEnd.accounts.find((x) => x.id === 'a3')?.state).toBe('checked');
+    expect(svc.nextRun()).toBeNull();
+  });
+});
+
+// ───────────── 4. HTTP 路由契约测试 ─────────────
+
+describe('HTTP 路由 /api/checkin*', () => {
+  async function startHttpServer(svc: CheckinService) {
+    const store = new StateStore(path.join(tmp, 'state.json'));
+    const workspaces = new Workspaces(store);
+    const pins = new Pins(store);
+    const dots = new DotState(store);
+    const trash = new Trash(store, dots, pins);
+    const sessions = new Sessions(dots);
+    const manager = new Manager({ dots, sessions, pins });
+    const previews = new Previews();
+    let port = 0;
+    const handler = createHandler({
+      port: () => port,
+      version: 'test',
+      webDist: null,
+      workspaces,
+      sessions,
+      manager,
+      account: { get: async () => null },
+      usage: { get: async () => null },
+      pricing: { table: () => ({ fetchedAt: 0, source: 'builtin', models: [] }) },
+      store,
+      previews,
+      pins,
+      trash,
+      checkin: svc,
+    });
+    const server = http.createServer((req, res) => void handler(req, res));
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    port = (server.address() as AddressInfo).port;
+    const base = `http://127.0.0.1:${port}`;
+    return {
+      base,
+      close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    };
+  }
+
+  it('GET /api/checkin、POST /api/checkin/auto、POST /api/checkin/claim 契约与动态账号变化', async () => {
+    const a1 = makeAccountDir('a1', { nickname: '账号一' });
+    const a2 = makeAccountDir('a2', { nickname: '账号二' });
+    let list: CheckinAccountSource[] = [a1];
+
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const uid = (init?.headers as Record<string, string>)['X-User-Id']!;
+      if (url === WORKBUDDY_STATUS_URL) return jsonResponse(statusPayload({ today_checked_in: false }));
+      if (uid === 'uid-a2') return jsonResponse({ code: 1003, msg: 'ended', data: null });
+      return jsonResponse(claimPayload());
+    });
+
+    const svc = track(
+      new CheckinService({
+        listAccounts: () => list,
+        file: path.join(tmp, 'checkin.json'),
+        fetch: fetchMock as unknown as typeof fetch,
+        now: () => bjMs(2026, 12, 1, 9, 0, 0),
+        sleep: async () => {},
+      }),
+    );
+
+    const srv = await startHttpServer(svc);
+    try {
+      // 1) GET /api/checkin?refresh=1
+      const r1 = await fetch(`${srv.base}/api/checkin?refresh=1`);
+      expect(r1.status).toBe(200);
+      const ov1 = (await r1.json()) as Record<string, unknown>;
+      expect(Object.keys(ov1).sort()).toEqual([
+        'accounts',
+        'activity',
+        'nextRun',
+        'refreshedAt',
+        'todayCredit',
+        'totalCredits',
+      ]);
+      expect(ov1.activity).toEqual({
+        active: true,
+        themeName: 'Buddy加油站',
+        season: 10,
+        endTime: '2026-12-31 23:59:59',
+        dailyCredit: 100,
+      });
+
+      // 2) POST /api/checkin/auto
+      const rAutoBad = await fetch(`${srv.base}/api/checkin/auto`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ id: 'a1', auto: 'yes' }),
+      });
+      expect(rAutoBad.status).toBe(400);
+
+      const rAuto = await fetch(`${srv.base}/api/checkin/auto`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ id: 'a1', auto: false }),
+      });
+      expect(rAuto.status).toBe(200);
+      expect(await rAuto.json()).toEqual({ ok: true });
+
+      // 3) 动态新增账号 a2（默认 auto=true）
+      list = [a1, a2];
+      const ov2 = (await (await fetch(`${srv.base}/api/checkin`)).json()) as {
+        accounts: Array<{ id: string; auto: boolean }>;
+      };
+      expect(ov2.accounts.map((x) => ({ id: x.id, auto: x.auto }))).toEqual([
+        { id: 'a1', auto: false },
+        { id: 'a2', auto: true },
+      ]);
+
+      // 4) POST /api/checkin/claim 成功 → 200；重复 → 409；失败 → 502 带中文原因
+      const rClaim1 = await fetch(`${srv.base}/api/checkin/claim`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ id: 'a1' }),
+      });
+      expect(rClaim1.status).toBe(200);
+      const claimed = (await rClaim1.json()) as { id: string; state: string; todayCredit: number };
+      expect(claimed.id).toBe('a1');
+      expect(claimed.state).toBe('checked');
+      expect(claimed.todayCredit).toBe(100);
+
+      const rClaimDup = await fetch(`${srv.base}/api/checkin/claim`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ id: 'a1' }),
+      });
+      expect(rClaimDup.status).toBe(409);
+      expect(await rClaimDup.json()).toEqual({ error: '今日已签到' });
+
+      const rClaimFail = await fetch(`${srv.base}/api/checkin/claim`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ id: 'a2' }),
+      });
+      expect(rClaimFail.status).toBe(502);
+      expect(await rClaimFail.json()).toEqual({ error: '签到活动已结束' });
+    } finally {
+      await srv.close();
+    }
+  });
+});

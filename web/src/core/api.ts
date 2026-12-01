@@ -23,6 +23,7 @@ import type {
   TwoFaTag,
   TwoFaUsage,
 } from './twofa/types';
+import type { CheckinAccount, CheckinOverview } from './checkin/types';
 
 /** 文件预览请求的目标：session + cwd 用于服务端确定授权范围，path 是会话里出现的路径（相对 / 绝对均可） */
 export interface FileTarget {
@@ -302,6 +303,13 @@ export const api = {
   removePiAccount: (id: string) => reqDetailed<{ ok: true }>('POST', '/api/pi-accounts/remove', { id }),
   dedupePiAccounts: () => req<AccountDedupeResult>('POST', '/api/pi-accounts/dedupe', {}),
   setPiLabel: (id: string, label: string) => req<{ ok: true }>('POST', '/api/pi-accounts/label', { id, label }),
+  /** 每日签到：获取概览（缓存或 refresh=1 强刷）、手动签到、切换自动签到 */
+  checkinStatus: (refresh = false) =>
+    req<CheckinOverview>('GET', refresh ? '/api/checkin?refresh=1' : '/api/checkin'),
+  checkinClaim: (id: string) =>
+    reqDetailed<CheckinAccount>('POST', '/api/checkin/claim', { id }),
+  checkinAuto: (id: string, auto: boolean) =>
+    req<{ ok: true }>('POST', '/api/checkin/auto', { id, auto }),
   /** 本机组件：列表 / 安装或更新（内置浏览器面板里装 agent-browser 用；POST 仅本机连接，非本机 403） */
   components: () => req<ComponentList>('GET', '/api/components'),
   updateComponent: (id: ComponentId) => reqDetailed<ComponentStatus>('POST', `/api/components/${id}/update`),
