@@ -1162,7 +1162,8 @@ describe('DelegateJobs', () => {
     // 模拟随后进程池 dispose 拒绝所有在飞请求
     for (const rej of rejects2) rej(new Error('已关闭'));
     const fgRes = await fgP;
-    expect(fgRes.isError).toBe(true);
+    expect(fgRes.isError).toBeUndefined();
+    expect(text(fgRes)).toBe('委派因服务重启暂停，重启后会在后台续跑，完成后通知。');
     await tick();
     await s2.jobs.flushPersist();
 
@@ -1170,6 +1171,133 @@ describe('DelegateJobs', () => {
     expect(saved2.jobs.every((j: any) => j.state === 'running')).toBe(true);
     expect(s2.finished).toHaveLength(0);
     expect(s2.jobs.pendingNotifications()).toHaveLength(0);
+  });
+
+  it('出错与超时收尾结果包含已有 tail 与已完成轮次回答摘要，且通知 error 保持简短原因', async () => {
+    // 1) 后台任务：第一轮完成 + 第二轮输出部分 tail 后抛错
+    const s = setup();
+    await s.bg('toolu_err_tail');
+    const dlgId = s.jobs.list()[0]!.conversationId;
+    await until(() => s.calls.length === 1);
+    await s.tool('delegate_send', { conversation_id: dlgId, message: '第二步', mode: 'queue' });
+    s.calls[0]!.finish('第一轮已完成分析');
+    await until(() => s.calls.length === 2);
+    s.calls[1]!.chunk('第二轮正在写入关键变更...');
+    s.calls[1]!.fail(new Error('上游连接断开'));
+    await until(() => s.finished.length === 1);
+
+    const n = s.finished[0]!;
+    expect(n.status).toBe('error');
+    expect(n.error).toBe('上游连接断开');
+    const full = text(await s.tool('delegate_result', { result_id: n.resultId! }));
+    expect(full).toContain('上游连接断开');
+    expect(full).toContain('第一轮已完成分析');
+    expect(full).toContain('第二轮正在写入关键变更...');
+    const wire = formatDelegateNotification(n);
+    expect(wire).toContain('error: 上游连接断开\n');
+
+    // 2) 后台超时收尾同样保留已有输出
+    const s2 = setup({ maxJobMs: 40 });
+    await s2.bg('toolu_timeout_tail');
+    await until(() => s2.calls.length === 1);
+    s2.calls[0]!.chunk('超时前的阶段性输出');
+    await until(() => s2.finished.length === 1, 2000);
+    expect(s2.finished[0]!.status).toBe('error');
+    expect(s2.finished[0]!.error).toBe('超时');
+    const timeoutFull = text(await s2.tool('delegate_result', { result_id: s2.finished[0]!.resultId! }));
+    expect(timeoutFull).toContain('超时');
+    expect(timeoutFull).toContain('超时前的阶段性输出');
+  });
+
+  it('工具调用计数跨 gen 与跨服务重启累计并随 jobs.json 落盘恢复', async () => {
+    let saved: any = null;
+    const persist = {
+      save: async (d: any) => { saved = structuredClone(d); },
+      load: () => (saved ? structuredClone(saved) : null),
+    };
+    const idStore = new Map<string, DelegateIdRecord>();
+    const ids = {
+      saveId: async (id: string, rec: DelegateIdRecord) => void idStore.set(id, { ...rec }),
+      readId: async (id: string) => idStore.get(id) ?? null,
+    };
+
+    // 第一次运行：通过 onUpdate 上报 2 次工具调用后因服务关闭中断（run 未返回）
+    const s1 = setup({ persist, ids });
+    await s1.bg('toolu_tc');
+    await until(() => s1.calls.length === 1);
+    s1.calls[0]!.o.onSession?.('sess-tc-1');
+    s1.calls[0]!.o.onUpdate?.({ sessionUpdate: 'tool_call', toolCallId: 'tc1', kind: 'read', status: 'completed' });
+    s1.calls[0]!.o.onUpdate?.({ sessionUpdate: 'tool_call', toolCallId: 'tc2', kind: 'edit', status: 'in_progress' });
+    // beginClosing 会先刷掉防抖落盘，再置 closing，保证 toolCalls=2 落盘
+    s1.jobs.abortAll();
+    await s1.jobs.flushPersist();
+    expect(saved.jobs[0].toolCalls).toBe(2);
+
+    // 重启后恢复续跑：本代再产生 3 次工具调用，最终 tool_uses 应累计为 5
+    const s2 = setup({
+      persist,
+      ids,
+      resolveResumeCtx: async () => makeCtx(),
+    });
+    await until(() => s2.calls.length === 1);
+    s2.calls[0]!.o.onUpdate?.({ sessionUpdate: 'tool_call', toolCallId: 'tc3', kind: 'read', status: 'completed' });
+    s2.calls[0]!.finish('续跑完成', 'end_turn', 3);
+    await until(() => s2.finished.length === 1);
+    expect(s2.finished[0]!.result).toContain('tool_uses: 5');
+    await s2.jobs.flushPersist();
+    expect(saved.jobs[0].toolCalls).toBe(5);
+  });
+
+  it('前台委派因服务关闭中断返回暂停文本，重启续跑完成通知与结果正文注明原前台调用（描述与 toolUseId）', async () => {
+    let saved: any = null;
+    const persist = {
+      save: async (d: any) => { saved = structuredClone(d); },
+      load: () => (saved ? structuredClone(saved) : null),
+    };
+    const idStore = new Map<string, DelegateIdRecord>();
+    const ids = {
+      saveId: async (id: string, rec: DelegateIdRecord) => void idStore.set(id, { ...rec }),
+      readId: async (id: string) => idStore.get(id) ?? null,
+    };
+
+    const s1 = setup({ persist, ids });
+    const fgP = s1.tool('delegate', { agent: 'general-purpose', description: '检查构建产物', prompt: 'check build', run_in_background: false }, 'toolu_fg_orig');
+    await until(() => s1.calls.length === 1);
+    s1.calls[0]!.o.onSession?.('sess-fg-1');
+    await s1.jobs.flushPersist();
+
+    s1.jobs.abortAll();
+    const fgRes = await fgP;
+    expect(fgRes.isError).toBeUndefined();
+    expect(text(fgRes)).toBe('委派因服务重启暂停，重启后会在后台续跑，完成后通知。');
+    expect(saved.jobs[0]).toMatchObject({ toolUseId: 'toolu_fg_orig', description: '检查构建产物', background: false, state: 'running' });
+
+    // 第一次重启恢复为后台续跑后，落盘应记录 wasForeground: true；续跑完成后通知与结果都注明原前台调用
+    const s2 = setup({
+      persist,
+      ids,
+      resolveResumeCtx: async () => makeCtx(),
+    });
+    await until(() => s2.calls.length === 1);
+    await s2.jobs.flushPersist();
+    expect(saved.jobs[0]).toMatchObject({ background: true, wasForeground: true });
+
+    s2.calls[0]!.finish('构建检查全部通过');
+    await until(() => s2.finished.length === 1);
+    const n = s2.finished[0]!;
+    expect(n.toolUseId).toBe('toolu_fg_orig');
+    expect(n.description).toContain('检查构建产物');
+    expect(n.description).toContain('toolu_fg_orig');
+    expect(n.description).toContain('原前台委派');
+    const wire = formatDelegateNotification(n);
+    expect(wire).toContain('tool_use_id: toolu_fg_orig');
+    expect(wire).toContain('检查构建产物');
+    expect(wire).toContain('原前台委派');
+    const full = text(await s2.tool('delegate_result', { result_id: n.resultId! }));
+    expect(full).toContain('原前台委派续跑结果');
+    expect(full).toContain('检查构建产物');
+    expect(full).toContain('toolu_fg_orig');
+    expect(full).toContain('构建检查全部通过');
   });
 
   it('通知经 shared 的 format / parse 往返', async () => {

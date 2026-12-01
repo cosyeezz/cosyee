@@ -256,7 +256,7 @@ export function formatProgressText(
 
 export interface PendingNotification {
   n: DelegateNotification;
-  /** true = 从 jobs.json 恢复（含服务重启中断通知）；不得为了送达它而主动拉起进程 */
+  /** true = 从 jobs.json 恢复（含服务重启中断 / 续跑通知） */
   fromRestart: boolean;
 }
 
@@ -297,6 +297,7 @@ const QUEUED_NOTE = (n: number) => `排队中：同一工作区已有 ${n} 个�
 const RESTART_NOTIFY_TEXT =
   'The delegate was interrupted because the service restarted. Check what it already changed, then continue it with delegate_send if needed.';
 const RESTART_RESUME_PROMPT = '服务重启打断了执行，请检查当前进度并从中断处继续完成原任务。';
+const FG_RESTART_PAUSE_TEXT = '委派因服务重启暂停，重启后会在后台续跑，完成后通知。';
 const continuationPrompt = (reason: string) =>
   `上次执行因${reason}中断，请先检查当前进度，再从中断处继续完成原任务。`;
 
@@ -677,8 +678,10 @@ interface Job {
   cwd: string;
   persistedRoute: SubagentRoute | null;
   skillNames: string[];
-  /** true = 本次运行是服务重启后自动续接的（结束通知带 fromRestart: true，不拉起主会话进程） */
+  /** true = 本次运行是服务重启后自动续接的 */
   fromRestart: boolean;
+  /** true = 原为前台委派，因服务重启转为后台续跑（完成通知需注明原前台调用） */
+  wasForeground: boolean;
 }
 
 type WaitResult = Outcome | 'abort';
@@ -868,13 +871,15 @@ export class DelegateJobs {
     return this.lastPersistP;
   }
 
-  /** 标记服务正在关闭：停止后续落盘，且任何 gen 收尾都按 silent abort 处理，保持 running 状态 */
+  /** 标记服务正在关闭：先刷掉待防抖的落盘，再停止后续落盘，且任何 gen 收尾都按 silent abort 处理，保持 running 状态 */
   beginClosing(): void {
-    this.closing = true;
+    if (this.closing) return;
     if (this.persistTimer) {
       clearTimeout(this.persistTimer);
       this.persistTimer = null;
+      this.writePersist();
     }
+    this.closing = true;
   }
 
   /** 全部停掉，不发通知，也不覆写内存与磁盘上的 running 状态（服务端关闭：下次启动据此续跑或报告中断） */
@@ -898,8 +903,15 @@ export class DelegateJobs {
     job.state = 'error';
     job.endedAt = this.now();
     job.error = RESTART_ERROR;
+    const wasFg = job.wasForeground || !pj.background || pj.wasForeground === true;
     const foot = handbackFooter(pj.conversationId);
-    const resultText = foot ? `${RESTART_NOTIFY_TEXT}\n${foot}` : RESTART_NOTIFY_TEXT;
+    const baseText = foot ? `${RESTART_NOTIFY_TEXT}\n${foot}` : RESTART_NOTIFY_TEXT;
+    const resultText = wasFg
+      ? `[原前台委派中断] 对应调用：${pj.description || '(无描述)'} (tool_use_id: ${pj.toolUseId})\n\n${baseText}`
+      : baseText;
+    const description = wasFg
+      ? `${pj.description ? `${pj.description} ` : ''}(原前台委派，因服务重启中断，tool_use_id: ${pj.toolUseId})`
+      : pj.description;
     const resultId = this.storeResult(resultText);
     this.pending.push({
       fromRestart: true,
@@ -907,9 +919,10 @@ export class DelegateJobs {
         conversationId: pj.conversationId,
         toolUseId: pj.toolUseId,
         status: 'error',
-        description: pj.description,
+        description,
         resultId,
         result: resultText,
+        error: RESTART_NOTIFY_TEXT,
       },
     });
   }
@@ -945,7 +958,8 @@ export class DelegateJobs {
     }
     job.progress = this.mkProgress(job.toolUseId, '');
     const promptToSend = hasSession ? RESTART_RESUME_PROMPT : pj.prompt!;
-    this.start(job, promptToSend, ctx, { background: true, fromRestart: true, originalPrompt: pj.prompt ?? '' });
+    const wasForeground = !pj.background || pj.wasForeground === true;
+    this.start(job, promptToSend, ctx, { background: true, fromRestart: true, wasForeground, originalPrompt: pj.prompt ?? '' });
   }
 
   private restore(): void {
@@ -960,6 +974,7 @@ export class DelegateJobs {
       const wasRunning = pj.state === 'running';
       const canTryResume = wasRunning && !!this.o.resolveResumeCtx;
       const endedAt = wasRunning && !canTryResume ? this.now() : pj.endedAt;
+      const wasForeground = (wasRunning && !pj.background) || pj.wasForeground === true;
       const job: Job = {
         toolUseId: pj.toolUseId,
         conversationId: pj.conversationId,
@@ -976,7 +991,7 @@ export class DelegateJobs {
         responses: [],
         lastResponse: '',
         lastStop: '',
-        toolCalls: 0,
+        toolCalls: pj.toolCalls ?? 0,
         totalTokens: undefined,
         usagePoints: new Map(),
         usageSum: null,
@@ -1008,6 +1023,7 @@ export class DelegateJobs {
         persistedRoute: pj.route ?? null,
         skillNames: pj.skills ?? [],
         fromRestart: canTryResume,
+        wasForeground,
       };
       this.jobs.push(job);
       if (canTryResume) {
@@ -1038,6 +1054,8 @@ export class DelegateJobs {
       ...(j.cwd ? { cwd: j.cwd } : {}),
       ...(j.persistedRoute !== null ? { route: j.persistedRoute } : {}),
       ...(j.skillNames.length ? { skills: j.skillNames } : {}),
+      ...(j.toolCalls > 0 ? { toolCalls: j.toolCalls } : {}),
+      ...(j.wasForeground ? { wasForeground: true } : {}),
     }));
     return {
       jobs,
@@ -1261,11 +1279,12 @@ export class DelegateJobs {
       return toolText(lines.join('\n'));
     }
 
-    // 前台：调用被取消（CLI 取消 / 进程关闭）时同步停掉任务，不发通知
+    // 前台：调用被取消（CLI 取消 / 进程关闭）时同步停掉任务，不发通知；若是服务关闭中断则返回暂停说明
     const onAbort = () => void this.stopJob(job, 'signal');
     signal.addEventListener('abort', onAbort, { once: true });
     try {
       const r = await this.waitGen(gen, signal);
+      if (this.closing) return toolText(FG_RESTART_PAUSE_TEXT);
       if (r === 'abort') return toolError('已取消');
       return this.format(r);
     } finally {
@@ -1513,6 +1532,7 @@ export class DelegateJobs {
       persistedRoute: null,
       skillNames: [],
       fromRestart: false,
+      wasForeground: false,
     };
     this.jobs.push(job);
     // 超过上限就淘汰最早结束的
@@ -1533,7 +1553,7 @@ export class DelegateJobs {
     job: Job,
     prompt: string,
     ctx: DelegateCtx,
-    o: { background: boolean; fromRestart?: boolean; originalPrompt?: string },
+    o: { background: boolean; fromRestart?: boolean; wasForeground?: boolean; originalPrompt?: string },
   ): Gen {
     const jobId = job.toolUseId || job.conversationId;
     const initialBackend = this.idMap.get(job.conversationId)?.backend ?? ctx.route?.(job.agent.name)?.backend.id ?? ctx.backend.id;
@@ -1542,6 +1562,7 @@ export class DelegateJobs {
     job.state = 'running';
     job.background = o.background;
     job.fromRestart = o.fromRestart === true;
+    job.wasForeground = o.fromRestart === true ? o.wasForeground === true : false;
     job.ctx = ctx;
     job.cwd = ctx.cwd;
     if (o.originalPrompt !== undefined) {
@@ -1557,7 +1578,6 @@ export class DelegateJobs {
     job.responses = [];
     job.lastResponse = '';
     job.lastStop = '';
-    job.toolCalls = 0;
     job.totalTokens = undefined;
     job.usagePoints = new Map();
     job.usageSum = null;
@@ -1741,6 +1761,25 @@ export class DelegateJobs {
     const parts = [...job.responses];
     if (job.turnText) parts.push(job.turnText);
     return parts.join('\n\n---\n\n');
+  }
+
+  /** 出错 / 中断收尾时收集已有输出（已完成回答摘要 + 最近 tail），避免结果正文为空 */
+  private collectPartialOutput(job: Job, extraResponse = ''): string {
+    const full = this.fullPartial(job).trim();
+    const tail = job.tail && job.tail !== QUEUED_NOTE(this.limiter.limit) ? job.tail.trim() : '';
+    const lastResp = job.lastResponse.trim();
+    const extra = extraResponse.trim();
+    const sections: string[] = [];
+    if (full) {
+      sections.push(full);
+    } else {
+      if (lastResp) sections.push(lastResp);
+      if (extra && !sections.some((s) => s.includes(extra))) sections.push(extra);
+    }
+    if (tail && !sections.some((s) => s.includes(tail))) {
+      sections.push(tail);
+    }
+    return sections.join('\n\n');
   }
 
   /** 取下一条要发的 prompt：相邻的 steer 追加合并成一条并加前缀 */
@@ -2091,6 +2130,7 @@ export class DelegateJobs {
           gen.activePid = null;
           const monStartedTools = new Set<string>();
           const monBgTools = new Set<string>();
+          const turnSeenTools = new Set<string>();
           const { resolvedDefaults, fallbackEffort } = isNewSession
             ? runDefaults(job.agent, activeBackendId, defaults, routed?.accountDefault === true)
             : { resolvedDefaults: undefined, fallbackEffort: undefined };
@@ -2197,7 +2237,14 @@ export class DelegateJobs {
                   } else {
                     job.inProgressTools.add(callId);
                   }
-                  if (su === 'tool_call' && gen.firstToolAt === undefined) gen.firstToolAt = Date.now();
+                  if (su === 'tool_call') {
+                    if (gen.firstToolAt === undefined) gen.firstToolAt = Date.now();
+                    if (!turnSeenTools.has(callId)) {
+                      turnSeenTools.add(callId);
+                      job.toolCalls += 1;
+                      this.schedulePersist(false);
+                    }
+                  }
                   const isBgEnd = u.status === 'backgrounded' || (u.status === 'completed' && monBgTools.has(callId));
                   const isCancelledEnd = u.status === 'cancelled' || u.status === 'canceled';
                   if (isBgEnd || isCancelledEnd) gen.hadCancelledOrBackgrounded = true;
@@ -2305,7 +2352,8 @@ export class DelegateJobs {
             return;
           }
           this.recordBackendSession(job, r.sessionId, r.accountId ?? currentAccountId, activeBackendId, activeGroup);
-          job.toolCalls += r.toolCalls;
+          const extraTools = Math.max(0, r.toolCalls - turnSeenTools.size);
+          if (extraTools > 0) job.toolCalls += extraTools;
           const tok = extractTotalTokens(r.usage);
           if (tok !== undefined) job.totalTokens = (job.totalTokens ?? 0) + tok;
           // 排队的追加会接着跑新的 prompt：前面的回答也要留在最终结果里
@@ -2640,7 +2688,8 @@ export class DelegateJobs {
     if (!this.live(job, gen)) return;
     const endedAt = this.now();
     const files = [...job.filesChanged];
-    const o: Outcome = { ...raw, stats: this.statsOf(job, endedAt), files };
+    const response = raw.state === 'error' ? this.collectPartialOutput(job, raw.response) : raw.response;
+    const o: Outcome = { ...raw, response, stats: this.statsOf(job, endedAt), files };
     const pid = this.exclusivePidOf(gen);
     const hadOpen = this.finishMonitor(job, gen, {
       state: o.state,
@@ -2668,8 +2717,10 @@ export class DelegateJobs {
             : o.response;
         this.notify(job, 'done', formatHandback(body, o.conv, o.stats, o.files));
       } else {
+        const errText = o.error ?? '未知错误';
+        const body = o.response ? `${errText}\n\n已有输出：\n${o.response}` : errText;
         const foot = handbackFooter(o.conv, o.stats, o.files);
-        this.notify(job, 'error', `${o.error ?? '未知错误'}${foot ? `\n${foot}` : ''}`);
+        this.notify(job, 'error', `${body}${foot ? `\n${foot}` : ''}`, errText);
       }
     }
   }
@@ -2684,7 +2735,7 @@ export class DelegateJobs {
     const timeout = by === 'timeout';
     const endedAt = this.now();
     const stats = this.statsOf(job, endedAt);
-    const full = this.fullPartial(job);
+    const full = this.collectPartialOutput(job);
     const files = [...job.filesChanged];
     const nextState: 'error' | 'stopped' = timeout ? 'error' : 'stopped';
     const pid = !isSilent && by !== 'abort' ? this.exclusivePidOf(gen) : null;
@@ -2724,8 +2775,8 @@ export class DelegateJobs {
     this.changed();
     if (job.background && (by === 'user' || timeout)) {
       const foot = handbackFooter(conv, stats, files);
-      const base = timeout ? '超时' : full || '(no output)';
-      this.notify(job, by === 'user' ? 'stopped' : 'error', `${base}${foot ? `\n${foot}` : ''}`);
+      const base = timeout ? (full ? `超时\n\n已有输出：\n${full}` : '超时') : full || '(no output)';
+      this.notify(job, by === 'user' ? 'stopped' : 'error', `${base}${foot ? `\n${foot}` : ''}`, timeout ? '超时' : undefined);
     }
     return true;
   }
@@ -2779,16 +2830,23 @@ export class DelegateJobs {
   }
 
   /** 发完成通知。result_id 这时才生成：任务没结束就没有可查的东西，模型无从轮询 */
-  private notify(job: Job, status: DelegateNotification['status'], result: string): void {
+  private notify(job: Job, status: DelegateNotification['status'], result: string, error?: string): void {
     if (!this.o.onFinish || this.disposed || this.closing) return;
-    const resultId = this.storeResult(result);
+    const fullResult = job.wasForeground
+      ? `[原前台委派续跑结果] 对应调用：${job.description || '(无描述)'} (tool_use_id: ${job.toolUseId})\n\n${result}`
+      : result;
+    const description = job.wasForeground
+      ? `${job.description ? `${job.description} ` : ''}(原前台委派，因服务重启转为后台续跑，tool_use_id: ${job.toolUseId})`
+      : job.description;
+    const resultId = this.storeResult(fullResult);
     const n: DelegateNotification = {
       conversationId: job.conversationId,
       toolUseId: job.toolUseId,
       status,
-      description: job.description,
+      description,
       resultId,
-      result,
+      result: fullResult,
+      ...(error ? { error } : {}),
     };
     const fromRestart = job.fromRestart;
     this.pending.push({ n, fromRestart });
@@ -2824,11 +2882,13 @@ export class DelegateJobs {
         return toolText(formatHandback(body, o.conv, o.stats, o.files));
       }
       case 'stopped':
-        if (o.by === 'user') return toolError(withFoot('用户已停止'));
+        if (o.by === 'user') return toolError(withFoot(o.response ? `用户已停止\n\n已有输出：\n${o.response}` : '用户已停止'));
         if (o.by === 'model') return toolError(withFoot(`已被 delegate_stop 停止${o.response ? `\n部分输出：\n${o.response}` : ''}`));
         return toolError('已取消');
-      default:
-        return toolError(withFoot(o.error ?? '未知错误'));
+      default: {
+        const errText = o.error ?? '未知错误';
+        return toolError(withFoot(o.response ? `${errText}\n\n已有输出：\n${o.response}` : errText));
+      }
     }
   }
 

@@ -207,7 +207,7 @@ describe('Manager 的委派任务表', () => {
     expect(jobs.pendingNotifications()).toHaveLength(0);
   });
 
-  it('服务重启恢复的通知绝不主动拉起 runner；用户 send（或探测进程转正）时才送达', async () => {
+  it('服务重启恢复 / 续跑完成的通知允许拉起 runner 投递（allowSpawn: true）', async () => {
     const rec = new DelegateRecorder(dir);
     const dlgId = `dlg_${'e'.repeat(24)}`;
     await rec.saveJobs(SID, {
@@ -231,25 +231,55 @@ describe('Manager 的委派任务表', () => {
       return r;
     };
 
-    // 1. 恢复 jobs.json（running 变成 interrupted + pending），不拉起进程
+    // 1. 恢复 jobs.json（running 变成 interrupted + pending），同步恢复阶段不拉起进程
     const jobs = m.jobsFor(SID) as DelegateJobs;
     expect(jobs.list()[0]).toMatchObject({ state: 'error', error: 'Interrupted because the service restarted' });
     expect(jobs.pendingNotifications()).toHaveLength(1);
     await jobs.flushPersist();
     expect(createdRunners).toBe(0);
 
-    // 2. 即使 cwd 已知且 onExit 触发，也不会为了恢复的通知而拉起新进程
-    await m.flushPending(SID, { allowSpawn: true, onlyLiveSpawn: true });
-    expect(createdRunners).toBe(0);
-    expect(injected).toEqual([]);
-
-    // 3. 用户发送消息（拉起 runner 或探测进程转正）：通知随这次 send 送达
-    m.send({ send: () => {} }, { t: 'send', sessionId: SID, cwd: dir, text: 'hello', config: { model: 'sonnet', effort: 'medium' } });
-    await new Promise((r) => setTimeout(r, 20));
+    // 2. flushPending(allowSpawn: true) 会为恢复的 fromRestart 通知拉起主会话 runner 并投递
+    await m.flushPending(SID, { allowSpawn: true });
     await jobs.flushPersist();
     expect(createdRunners).toBe(1);
     expect(injected).toHaveLength(1);
     expect(injected[0]).toContain(dlgId);
+    expect(jobs.pendingNotifications()).toHaveLength(0);
+  });
+
+  it('notifyDelegate：续跑完成（fromRestart: true）在主会话未运行时自动拉起 runner 并投递通知', async () => {
+    const rec = new DelegateRecorder(dir);
+    const dots = new DotState(new StateStore(path.join(dir, 'state.json')));
+    const m = new Manager({ dots, delegateRecord: rec } as never) as any;
+    m.cwdOf.set(SID, dir);
+    let createdRunners = 0;
+    const injected: string[] = [];
+    const origCreate = m.createRunner.bind(m);
+    m.createRunner = (...args: any[]) => {
+      createdRunners++;
+      const r = origCreate(...args);
+      r.start = () => {};
+      r.send = () => {};
+      r.inject = (t: string) => injected.push(t);
+      Object.defineProperty(r, 'alive', { get: () => true });
+      return r;
+    };
+
+    const jobs = m.jobsFor(SID) as DelegateJobs;
+    const n = {
+      conversationId: `dlg_${'f'.repeat(24)}`,
+      toolUseId: 'toolu_resumed',
+      status: 'done' as const,
+      description: 'resumed task',
+      resultId: `res_${'f'.repeat(32)}`,
+      result: 'resumed ok',
+    };
+    (jobs as any).pending.push({ n, fromRestart: true });
+
+    await m.notifyDelegate(SID, n, { fromRestart: true });
+    expect(createdRunners).toBe(1);
+    expect(injected).toHaveLength(1);
+    expect(injected[0]).toContain(n.conversationId);
     expect(jobs.pendingNotifications()).toHaveLength(0);
   });
 

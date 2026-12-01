@@ -385,7 +385,7 @@ describe('DelegateJobs 重试、换账号迁移与兜底', () => {
 });
 
 describe('重启扫描恢复 running 任务与用户取消不续接', () => {
-  it('Manager.recoverInterruptedDelegates 主动扫描 jobs.json：running 任务自动续接且不拉起主会话进程；stopped 不续接', async () => {
+  it('Manager.recoverInterruptedDelegates 主动扫描 jobs.json：running 任务自动续接并在完成后拉起主会话投递通知；stopped 不续接', async () => {
     const dir = mkTmp('cosyee-recover-');
     const cwd = mkTmp('cosyee-cwd-');
     const rec = new DelegateRecorder(dir);
@@ -465,6 +465,7 @@ describe('重启扫描恢复 running 任务与用户取消不续接', () => {
     });
 
     let spawnedRunner = 0;
+    const injected: string[] = [];
     const manager = new Manager({
       dots: { setBackground: () => false, isRunning: () => false, turnFinished: () => false } as any,
       sessions: { findCwd: async () => cwd } as any,
@@ -481,18 +482,23 @@ describe('重启扫描恢复 running 任务与用户取消不续接', () => {
         set: () => {},
       },
     });
-    // 监视 createRunner，确保完成通知不会为了投递而拉起主会话进程
-    const origCreate = (manager as any).createRunner.bind(manager);
-    (manager as any).createRunner = (...args: any[]) => {
+    // 拦截 createRunner：返回假 runner，验证续跑完成会自动拉起主会话并注入通知
+    (manager as any).createRunner = (_id: string, runnerCwd: string) => {
       spawnedRunner++;
-      return origCreate(...args);
+      return {
+        cwd: runnerCwd,
+        alive: true,
+        accountId: 'acc1',
+        pushExternal: () => {},
+        inject: (t: string) => injected.push(t),
+      };
     };
 
     manager.recoverInterruptedDelegates();
 
-    // 等两个 running 任务自动跑完
-    for (let i = 0; i < 80 && fake.runs.length < 2; i++) await new Promise((r) => setTimeout(r, 15));
-    await new Promise((r) => setTimeout(r, 40));
+    // 等两个 running 任务自动跑完并投递通知
+    for (let i = 0; i < 80 && (fake.runs.length < 2 || injected.length < 2); i++) await new Promise((r) => setTimeout(r, 15));
+    await new Promise((r) => setTimeout(r, 30));
 
     // 只续接了 2 个 running 任务，stopped 任务未运行
     expect(fake.runs).toHaveLength(2);
@@ -503,14 +509,15 @@ describe('重启扫描恢复 running 任务与用户取消不续接', () => {
     expect(withoutSess).toBeDefined();
     expect(withoutSess!.prompt).toContain('重发原任务2');
 
-    // 任务完成后生成通知留在 pending（fromRestart: true），且绝未拉起主会话 runner
-    expect(spawnedRunner).toBe(0);
+    // 任务完成后自动拉起主会话 runner 并投递两条通知，pending 清空
+    expect(spawnedRunner).toBe(1);
+    expect(injected).toHaveLength(2);
+    expect(injected.some((t) => t.includes(runningCid))).toBe(true);
+    expect(injected.some((t) => t.includes(noSessCid))).toBe(true);
     const jobs = (manager as any).delegateJobs.get(sid) as DelegateJobs;
     expect(jobs.list().find((j) => j.conversationId === runningCid)?.state).toBe('done');
     expect(jobs.list().find((j) => j.conversationId === noSessCid)?.state).toBe('done');
     expect(jobs.list().find((j) => j.conversationId === stoppedCid)?.state).toBe('stopped');
-    const pending = jobs.pendingNotifications();
-    expect(pending).toHaveLength(2);
-    expect(pending.every((p) => p.fromRestart === true && p.n.status === 'done')).toBe(true);
+    expect(jobs.pendingNotifications()).toHaveLength(0);
   });
 });

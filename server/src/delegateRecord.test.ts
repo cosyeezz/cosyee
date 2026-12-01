@@ -234,4 +234,37 @@ describe('DelegateRecorder', () => {
     expect(fs.existsSync(oldId)).toBe(false);
     expect(fs.existsSync(freshId)).toBe(true);
   });
+
+  it('saveJobs / readJobs 往返保留 toolCalls、wasForeground 与 pendingNotifications.error', async () => {
+    const rec = new DelegateRecorder(dir);
+    await rec.saveJobs(SID, {
+      jobs: [
+        {
+          conversationId: `dlg_${'a'.repeat(24)}`,
+          toolUseId: 'toolu_fg_1',
+          description: '前台任务',
+          agent: 'general-purpose',
+          background: true,
+          state: 'running',
+          startedAt: 100,
+          toolCalls: 7,
+          wasForeground: true,
+        },
+      ],
+      pendingNotifications: [
+        {
+          conversationId: `dlg_${'b'.repeat(24)}`,
+          toolUseId: 'toolu_err_1',
+          status: 'error',
+          description: '出错任务',
+          resultId: `res_${'b'.repeat(32)}`,
+          result: '上游断开\n\n已有输出：\n部分结果',
+          error: '上游断开',
+        },
+      ],
+    });
+    const loaded = rec.readJobs(SID);
+    expect(loaded?.jobs[0]).toMatchObject({ toolCalls: 7, wasForeground: true });
+    expect(loaded?.pendingNotifications[0]).toMatchObject({ error: '上游断开' });
+  });
 });

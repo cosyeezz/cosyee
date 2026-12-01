@@ -47,6 +47,10 @@ export interface PersistedJob {
   cwd?: string;
   route?: SubagentRoute | null;
   skills?: string[];
+  /** 累计工具调用次数（跨 gen 累计，重启后恢复） */
+  toolCalls?: number;
+  /** 原为前台委派，因服务重启转为后台续跑 */
+  wasForeground?: boolean;
 }
 
 export interface PersistedJobs {
@@ -414,6 +418,12 @@ export class DelegateRecorder {
         const skills = Array.isArray((j as Partial<PersistedJob>).skills)
           ? (j as Partial<PersistedJob>).skills!.filter((s): s is string => typeof s === 'string' && s.length > 0)
           : undefined;
+        const rawToolCalls = (j as Partial<PersistedJob>).toolCalls;
+        const toolCalls =
+          typeof rawToolCalls === 'number' && Number.isFinite(rawToolCalls) && rawToolCalls >= 0
+            ? Math.floor(rawToolCalls)
+            : undefined;
+        const wasForeground = (j as Partial<PersistedJob>).wasForeground === true ? true : undefined;
         jobs.push({
           conversationId: j.conversationId,
           toolUseId: j.toolUseId,
@@ -428,6 +438,8 @@ export class DelegateRecorder {
           ...(typeof (j as Partial<PersistedJob>).cwd === 'string' ? { cwd: (j as Partial<PersistedJob>).cwd } : {}),
           ...(route !== undefined ? { route } : {}),
           ...(skills && skills.length ? { skills } : {}),
+          ...(toolCalls !== undefined ? { toolCalls } : {}),
+          ...(wasForeground ? { wasForeground } : {}),
         });
       }
       const pendingNotifications: DelegateNotification[] = [];
@@ -450,6 +462,7 @@ export class DelegateRecorder {
             description: n.description,
             ...(typeof n.resultId === 'string' ? { resultId: n.resultId } : {}),
             result: n.result,
+            ...(typeof n.error === 'string' ? { error: n.error } : {}),
           });
         }
       }

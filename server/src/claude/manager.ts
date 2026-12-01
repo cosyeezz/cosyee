@@ -1248,11 +1248,11 @@ export class Manager {
   /**
    * 后台委派任务结束：把结果作为一条用户消息注入 CLI，模型据此收到通知。
    * 只有 r.inject() 成功后才算送达并移出 pending；任何失败（缺 cwd、进程正在关闭、inject 抛错）都保留在 pending（随 jobs.json 落盘）待重发。
-   * 重启恢复的任务结束时不拉起主会话进程（allowSpawn: false），由现有 flushPending 在会话活跃时投递。
+   * 服务重启后续跑完成的任务也允许自动拉起主会话进程并投递通知（allowSpawn: true）。
    */
-  private async notifyDelegate(id: string, n: DelegateNotification, opts?: { fromRestart?: boolean }): Promise<void> {
+  private async notifyDelegate(id: string, n: DelegateNotification, _opts?: { fromRestart?: boolean }): Promise<void> {
     if (this.shuttingDown) return;
-    await this.deliverNotification(id, n, { allowSpawn: !opts?.fromRestart });
+    await this.deliverNotification(id, n, { allowSpawn: true });
   }
 
   /** 后台委派用量 / 时长越过阈值：只发给还活着的主会话进程，送不到就丢弃（结束时仍有完成通知） */
@@ -1310,8 +1310,8 @@ export class Manager {
     }
   }
 
-  /** 依次补发该会话待送达的委派通知；onlyLiveSpawn=true 时绝不为服务重启恢复的通知拉起进程 */
-  private async flushPending(id: string, opts: { allowSpawn: boolean; onlyLiveSpawn?: boolean }): Promise<void> {
+  /** 依次补发该会话待送达的委派通知（含服务重启恢复 / 续跑完成的通知） */
+  private async flushPending(id: string, opts: { allowSpawn: boolean }): Promise<void> {
     if (this.shuttingDown || this.flushing.has(id)) return;
     const jobs = this.peekJobs(id);
     if (!jobs) return;
@@ -1320,10 +1320,9 @@ export class Manager {
     this.flushing.add(id);
     try {
       for (const item of list) {
-        const canSpawn = opts.allowSpawn && (!opts.onlyLiveSpawn || !item.fromRestart);
-        const ok = await this.deliverNotification(id, item.n, { allowSpawn: canSpawn });
+        const ok = await this.deliverNotification(id, item.n, { allowSpawn: opts.allowSpawn });
         if (!ok) {
-          if (!canSpawn && !this.runners.get(id)) continue;
+          if (!opts.allowSpawn && !this.runners.get(id)) continue;
           break;
         }
       }
@@ -1479,8 +1478,8 @@ export class Manager {
           const d2 = this.dots.setBackground(id, 0, 'claude');
           this.pins?.onRunning(id, cwd, false);
           if (d1 || d2) this.changed(cwd);
-          // 关闭期间到达的委派完成通知：实时通知允许重新拉起进程，服务重启恢复的通知绝不主动拉起
-          void this.flushPending(id, { allowSpawn: true, onlyLiveSpawn: true });
+          // 关闭期间到达的委派完成通知（含服务重启续跑完成的通知）：允许重新拉起进程投递
+          void this.flushPending(id, { allowSpawn: true });
         },
       },
     });
