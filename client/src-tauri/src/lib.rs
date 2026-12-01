@@ -28,6 +28,8 @@ mod peers;
 mod qrscan;
 mod remote;
 #[cfg(desktop)]
+mod serverjob;
+#[cfg(desktop)]
 mod source;
 mod tailnet;
 mod updater;

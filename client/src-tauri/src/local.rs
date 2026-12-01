@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
 use crate::config::{self, HostConfig, Mode};
+use crate::serverjob;
 use crate::source;
 
 pub const PACKAGE_URL: &str = "https://codeload.github.com/cosyeezz/cosyee/tar.gz/refs/heads/server-dist";
@@ -524,19 +525,41 @@ fn spawn_server(entry: &Path, tailnet: bool) -> Result<bool, String> {
         c.process_group(0);
     }
     let mut child = c.spawn().map_err(|e| format!("无法启动 node：{e}"))?;
+    let job_id = match serverjob::attach_current(&child) {
+        Ok(id) => Some(id),
+        Err(e) => {
+            log(format!("警告：绑定服务进程到 Job Object 失败：{e}"));
+            None
+        }
+    };
     let started = Instant::now();
     loop {
         if running() {
-            // 回收子进程（服务端退出时不留僵尸进程）；客户端退出不影响服务端
+            // 回收子进程（服务端退出时不留僵尸进程）；客户端退出不影响服务端。
+            // 服务端异常退出（崩溃、被强杀）时清理其 Job Object 中的残留后代；正常退出（0）说明它已自行
+            // 清理子进程，只释放句柄，不误杀用户从应用里打开的终端等窗口。按实例 id 避免误清新实例。
             std::thread::spawn(move || {
-                let _ = child.wait();
+                let ok = child.wait().map(|st| st.success()).unwrap_or(false);
+                if let Some(id) = job_id {
+                    if ok {
+                        serverjob::release(id);
+                    } else {
+                        serverjob::terminate_and_clear(id);
+                    }
+                }
             });
             return Ok(true);
         }
         if let Ok(Some(st)) = child.try_wait() {
+            if let Some(id) = job_id {
+                serverjob::terminate_and_clear(id);
+            }
             return Err(format!("服务端退出了（{st}）：\n{}", tail(&lf, 12)));
         }
         if started.elapsed() > Duration::from_secs(15) {
+            if let Some(id) = job_id {
+                serverjob::terminate_and_clear(id);
+            }
             source::kill_tree(&mut child);
             return Err(format!("等了 15 秒服务端还没响应，已终止：\n{}", tail(&lf, 12)));
         }
@@ -564,10 +587,20 @@ fn stop_inner() -> Result<(), String> {
     let started = Instant::now();
     while running() {
         if started.elapsed() > Duration::from_secs(15) {
+            if serverjob::terminate_current() {
+                log("服务端 15 秒内未退出，已通过 Job Object 强制终止整棵进程树");
+                // 给内核一点时间释放监听端口，避免紧接着重启时撞端口
+                let wait_kill = Instant::now();
+                while running() && wait_kill.elapsed() < Duration::from_secs(3) {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                return Ok(());
+            }
             return Err("服务端 15 秒内没有退出".into());
         }
         std::thread::sleep(Duration::from_millis(300));
     }
+    // 正常停止：服务端已自行清理子进程，Job Object 由回收线程按退出码处理
     Ok(())
 }
 
