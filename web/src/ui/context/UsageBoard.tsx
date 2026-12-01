@@ -59,7 +59,13 @@ export function UsageBoard({
 
   const hasPoints = stats.trend.length > 0;
   const showOccupancy = track.breakdown ? true : isDock && hasPoints;
-  const costTitle = track.billing === 'subscription' && !stats.cost.mixedBilling ? '花费（等价 API 价格）' : '花费';
+  const billingNote = stats.cost.mixedBilling
+    ? '订阅部分按等价 API 价格'
+    : track.billing === 'subscription'
+      ? '等价 API 价格'
+      : track.billing === 'thirdParty'
+        ? '按官方价估算'
+        : null;
   const cardCls = isDock ? 'cz-ub-dock__card' : 'cz-crail__card';
   const listCls = isDock ? 'cz-ub-dock' : 'cz-crail__list';
   const railSources = !isDock && stats.cost.sub > 0 && stats.cost.total > 0
@@ -171,8 +177,8 @@ export function UsageBoard({
               <div className="cz-ctx__cost-stats">Kiro CLI 只报 credits、不报 token，不折算成美元</div>
             </section>
           ) : (
-            <section className={cardCls} style={{ '--i': 2 } as CSSProperties} aria-label={costTitle}>
-              <h3 className="cz-ctx__sub">{costTitle}</h3>
+            <section className={cardCls} style={{ '--i': 2 } as CSSProperties} aria-label="花费">
+              <h3 className="cz-ctx__sub">花费</h3>
               <div className="cz-ctx__cache-head">
                 <CountUp
                   className="cz-ctx__cache-now"
@@ -219,6 +225,7 @@ export function UsageBoard({
                   另有 Kiro CLI {formatCredits(stats.cost.credits)}（走 Kiro 月额度，不计入金额）
                 </div>
               )}
+              {billingNote && <p className="cz-ctx__note">{billingNote}</p>}
             </section>
           )}
         </>

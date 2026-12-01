@@ -36,20 +36,20 @@ describe('ContextCacheChart', () => {
     { id: 'c1', turn: 1, trigger: 'auto', pre: 25_000, post: 11_000, durationMs: 1200, after: 'p0', at: 20 },
   ];
 
-  it('渲染压缩虚线（含 after=null 最左侧）、Kiro 估算柱样式，以及图例高亮交互', () => {
+  it('渲染上下分区（上折线下柱）、压缩虚线（含 after=null 最左侧）、Kiro 估算柱样式，以及图例高亮交互', () => {
     const el = mount(<ContextCacheChart points={pts} compactions={compactions} />);
     const svg = el.querySelector('svg.cz-ctx__cc-svg')!;
-    // 普通模式（含命中率）：上区柱高 72 + 间距 10 + 下区折线 36 + 上下边距 18 = 136
+    // 普通模式（含命中率）：上区折线 36 + 间距 10 + 下区柱高 72 + 上下边距 18 = 136
     expect(svg.getAttribute('viewBox')).toBe('0 0 280 136');
 
-    // 上区柱底线在 y=82，下区折线在 y=92..128，互不重叠
+    // 上区折线在 y=10..46，下区柱底线在 y=128，互不重叠
     const bases = [...svg.querySelectorAll('line.cz-ctx__cache-base')].map((l) => Number(l.getAttribute('y1')));
-    expect(bases).toEqual([82, 128]);
+    expect(bases).toEqual([46, 128]);
     const grids = [...svg.querySelectorAll('line.cz-ctx__cc-grid')].map((l) => Number(l.getAttribute('y1')));
-    expect(grids).toEqual([92, 110]);
+    expect(grids).toEqual([10, 28]);
     const ticks = [...svg.querySelectorAll('text.cz-ctx__cc-tick')];
     expect(ticks.map((t) => t.textContent)).toEqual(['100%', '50%', '0%']);
-    expect(Number(ticks[0]!.getAttribute('y'))).toBeGreaterThan(bases[0]!);
+    expect(Number(ticks[2]!.getAttribute('y'))).toBeLessThan(56);
 
     // 压缩虚线与悬停竖线贯穿上下两区（到 y=128）
     const compactEls = el.querySelectorAll('[data-testid="cc-compact"]');
@@ -73,8 +73,10 @@ describe('ContextCacheChart', () => {
     const el = mount(<ContextCacheChart points={pts} compact />);
     expect(el.querySelector('.cz-ctx__grow-top')).toBeNull();
     const svg = el.querySelector('svg.cz-ctx__cc-svg') as SVGSVGElement;
-    // compact 模式（含命中率）：上区 54 + 间距 8 + 下区 28 + 上下边距 18 = 108
+    // compact 模式（含命中率）：上区 28 + 间距 8 + 下区 54 + 上下边距 18 = 108
     expect(svg.getAttribute('viewBox')).toBe('0 0 280 108');
+    const bases = [...svg.querySelectorAll('line.cz-ctx__cache-base')].map((l) => Number(l.getAttribute('y1')));
+    expect(bases).toEqual([38, 100]);
     svg.getBoundingClientRect = () => ({ left: 0, top: 0, width: 280, height: 108, right: 280, bottom: 108, x: 0, y: 0, toJSON: () => ({}) });
     act(() => { svg.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 120 })); });
     expect(el.querySelector('[data-testid="ctx-growth"]')).toBeNull();

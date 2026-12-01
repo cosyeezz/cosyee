@@ -323,23 +323,11 @@ export function ContextPanel({
 
         <Breakdown usage={usage} denom={denom} />
 
-        {/* 上下文与缓存：堆叠柱（读/写/未命中）+ 命中率折线 + 压缩标注 */}
+        {/* 上下文与缓存：命中率折线 + 堆叠柱（读/写/未命中）+ 压缩标注 */}
         <section className="cz-ctx__section">
           <h3 className="cz-ctx__sub">上下文与缓存</h3>
           <ContextCacheChart points={cache} turns={turns} compactions={compactions} intro={waking} />
         </section>
-
-        {/* deferred：延迟加载项的占用，单独一节 */}
-        {usage.deferred.length > 0 && (
-          <section className="cz-ctx__section">
-            <h3 className="cz-ctx__sub">延迟加载（deferred）</h3>
-            <ul className="cz-ctx__list cz-ctx__list--plain">
-              {usage.deferred.map((d) => (
-                <DeferredRow key={d.name} name={d.name} tokens={d.tokens} />
-              ))}
-            </ul>
-          </section>
-        )}
 
         {/* 用量与花费：token 用量与按价格表算的会话金额，按层级 / 模型查看 */}
         <UsageSection
@@ -617,16 +605,78 @@ export function UsageBar(props:
   );
 }
 
-/** 分段条 + 分类明细：指着某一类时，条上只亮这一段（反过来也一样） */
+type BreakdownItem =
+  | { kind: 'cat'; cat: ContextUsage['categories'][number] }
+  | { kind: 'deferred'; name: string; tokens: number };
+
+const isTailCategory = (name: string) => {
+  const k = name.trim().toLowerCase();
+  return k.includes('autocompact') || k.includes('buffer') || k.includes('free');
+};
+
+/**
+ * 将延迟加载项并入分类列表：
+ * - 名字形如「X (deferred)」且存在对应「X」行时，紧跟在「X」正下方；
+ * - 找不到对应行的，放在 Autocompact buffer / Free space 之前。
+ */
+function mergeDeferredCategories(
+  categories: readonly ContextUsage['categories'][number][],
+  deferred: readonly ContextUsage['deferred'][number][],
+): BreakdownItem[] {
+  if (deferred.length === 0) return categories.map((cat) => ({ kind: 'cat', cat }));
+  const catKeys = new Set(categories.map((c) => c.name.trim().toLowerCase()));
+  const attached = new Map<string, ContextUsage['deferred'][number][]>();
+  const unmatched: ContextUsage['deferred'][number][] = [];
+
+  for (const d of deferred) {
+    const m = /^(.+?)\s*\(deferred\)\s*$/i.exec(d.name.trim());
+    const base = m?.[1]?.trim().toLowerCase();
+    if (base && catKeys.has(base)) {
+      const list = attached.get(base);
+      if (list) list.push(d);
+      else attached.set(base, [d]);
+    } else {
+      unmatched.push(d);
+    }
+  }
+
+  const out: BreakdownItem[] = [];
+  let insertedUnmatched = false;
+  for (const cat of categories) {
+    if (!insertedUnmatched && unmatched.length > 0 && isTailCategory(cat.name)) {
+      for (const d of unmatched) out.push({ kind: 'deferred', name: d.name, tokens: d.tokens });
+      insertedUnmatched = true;
+    }
+    out.push({ kind: 'cat', cat });
+    const followers = attached.get(cat.name.trim().toLowerCase());
+    if (followers) {
+      for (const d of followers) out.push({ kind: 'deferred', name: d.name, tokens: d.tokens });
+    }
+  }
+  if (!insertedUnmatched && unmatched.length > 0) {
+    for (const d of unmatched) out.push({ kind: 'deferred', name: d.name, tokens: d.tokens });
+  }
+  return out;
+}
+
+/** 分段条 + 分类明细（含延迟加载项）：指着某一类时，条上只亮这一段（反过来也一样） */
 function Breakdown({ usage, denom }: { usage: ContextUsage; denom: number }) {
   const [hot, setHot] = useState<string | null>(null);
+  const items = useMemo(
+    () => mergeDeferredCategories(usage.categories, usage.deferred),
+    [usage.categories, usage.deferred],
+  );
   return (
     <>
       <UsageBar usage={usage} denom={denom} hot={hot} onHot={setHot} />
       <ul className="cz-ctx__list cz-ctx__list--cats">
-        {usage.categories.map((c) => (
-          <CategoryRow key={c.name} cat={c} denom={denom} hot={c.name === hot} onHot={setHot} />
-        ))}
+        {items.map((it) =>
+          it.kind === 'cat' ? (
+            <CategoryRow key={it.cat.name} cat={it.cat} denom={denom} hot={it.cat.name === hot} onHot={setHot} />
+          ) : (
+            <CategoryRow key={`def:${it.name}`} cat={{ name: it.name, tokens: it.tokens, percent: null }} denom={denom} hot={false} deferred />
+          ),
+        )}
       </ul>
     </>
   );
@@ -1924,70 +1974,60 @@ function categoryInfo(name: string): string {
 }
 
 function CategoryRow({
-  cat, denom, hot, onHot,
+  cat, denom, hot, onHot, deferred = false,
 }: {
   cat: ContextUsage['categories'][number];
   denom: number;
   hot: boolean;
-  onHot: (name: string | null) => void;
+  onHot?: (name: string | null) => void;
+  deferred?: boolean;
 }) {
-  const pct = cat.percent ?? (cat.tokens / denom) * 100;
+  const pct = deferred ? null : (cat.percent ?? (cat.tokens / denom) * 100);
   const tip = useRowTip(() => (
     <>
       <div className='cz-ctx__tip-name'>{cat.name}</div>
       <div className='cz-ctx__tip-purpose'>{categoryInfo(cat.name)}</div>
       <div className='cz-ctx__tip-row'>
-        <span className='cz-ctx__tip-k'>占用</span>
-        <span className='cz-ctx__tip-tok'>{cat.tokens.toLocaleString()} token · {formatPercent(pct)}</span>
+        <span className='cz-ctx__tip-k'>{deferred ? '全部加载' : '占用'}</span>
+        <span className='cz-ctx__tip-tok'>
+          {deferred
+            ? `${cat.tokens.toLocaleString()} token（不计入上面的已用）`
+            : `${cat.tokens.toLocaleString()} token · ${formatPercent(pct!)}`}
+        </span>
       </div>
     </>
   ));
   return (
     <li
       ref={tip.ref}
-      className={`cz-ctx__item${isFree(cat.name) ? ' is-free' : ''}${hot ? ' is-hot' : ''}`}
+      className={`cz-ctx__item${deferred ? ' is-deferred' : isFree(cat.name) ? ' is-free' : ''}${hot ? ' is-hot' : ''}`}
       onMouseEnter={() => {
-        onHot(cat.name);
+        onHot?.(cat.name);
         tip.handlers.onMouseEnter();
       }}
       onMouseLeave={() => {
-        onHot(null);
+        onHot?.(null);
         tip.handlers.onMouseLeave();
       }}
       onFocus={() => {
-        onHot(cat.name);
+        onHot?.(cat.name);
         tip.handlers.onFocus();
       }}
       onBlur={() => {
-        onHot(null);
+        onHot?.(null);
         tip.handlers.onBlur();
       }}
       tabIndex={0}
     >
-      <span className="cz-ctx__swatch" style={{ background: categoryColor(cat.name) }} />
+      <span
+        className="cz-ctx__swatch"
+        style={deferred ? { color: categoryColor(cat.name) } : { background: categoryColor(cat.name) }}
+      />
       <span className="cz-ctx__item-name">{cat.name}</span>
       <span className="cz-ctx__item-tokens">{formatTokens(cat.tokens)}</span>
-      <span className="cz-ctx__item-pct">{formatPercent(pct)}</span>
-      {tip.node}
-    </li>
-  );
-}
-
-function DeferredRow({ name, tokens }: { name: string; tokens: number }) {
-  const tip = useRowTip(() => (
-    <>
-      <div className='cz-ctx__tip-name'>{name}</div>
-      <div className='cz-ctx__tip-purpose'>{categoryInfo(name)}</div>
-      <div className='cz-ctx__tip-row'>
-        <span className='cz-ctx__tip-k'>全部加载</span>
-        <span className='cz-ctx__tip-tok'>{tokens.toLocaleString()} token（不计入上面的已用）</span>
-      </div>
-    </>
-  ));
-  return (
-    <li ref={tip.ref} className="cz-ctx__item cz-ctx__deferred" tabIndex={0} {...tip.handlers}>
-      <span className="cz-ctx__item-name">{name}</span>
-      <span className="cz-ctx__item-tokens">{formatTokens(tokens)}</span>
+      <span className="cz-ctx__item-pct" aria-hidden={deferred || undefined}>
+        {deferred ? '' : formatPercent(pct!)}
+      </span>
       {tip.node}
     </li>
   );

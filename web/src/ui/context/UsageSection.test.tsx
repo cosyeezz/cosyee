@@ -78,8 +78,7 @@ describe('UsageSection', () => {
     expect(el.querySelector('[data-testid="cost-total"]')?.textContent).toBe('$0.80');
     expect(el.querySelector('.cz-ctx__cache-sub')?.textContent).toBe('整个会话');
     expect(el.querySelector('.cz-ctx__sub')?.textContent).toBe('用量与花费');
-    expect(el.textContent).not.toContain('订阅账号部分按等价 API 价格计');
-    expect(el.querySelector('.cz-ctx__info-tip')?.getAttribute('title')).toContain('订阅账号部分按等价 API 价格计');
+    expect(el.querySelector('.cz-ctx__cost-src')?.textContent).toContain('订阅部分按等价 API 价格 · 价格来自内置价格表');
     expect(card(el).getAttribute('aria-expanded')).toBe('false');
     expect(el.querySelector('[role="tree"]')).toBeNull();
     // 四项明细带金额（取代旧「按类别」）

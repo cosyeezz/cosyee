@@ -508,27 +508,67 @@ describe('ContextPanel 上下文与缓存合并图', () => {
     expect(el.querySelector('[data-testid="ctx-tip"]')).toBeNull();
   });
 
-  it('点击柱子列出上一次请求调用的工具（按大小排序）；新一轮显示用户消息；「最大增长」直达', () => {
+  it('悬停/键盘在提示框内列出增长来源（按大小排序，最多 3 条）；点击柱子不展开面板；「最大增长」高亮对应柱并显示提示', () => {
     const el = mountCombined(series);
     const svg = svgOf(el);
-    // plotW = 280 - 6 - 30 = 244，4 个槽位每格 61，第 3 根中心约 6 + 61*2.5 = 158.5
+    // 点击柱子不再展开下方增长面板
     act(() => { svg.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 158 })); });
-    const g = el.querySelector('[data-testid="ctx-growth"]')!;
-    expect(g.textContent).toContain('第 3 次请求');
-    const names = [...g.querySelectorAll('.cz-ctx__item-name')].map((n) => n.textContent);
+    expect(el.querySelector('[data-testid="ctx-growth"]')).toBeNull();
+
+    // 键盘切到第 3 次请求：提示框内显示增长来源（按大小排序）
+    const key = (k: string) => act(() => { svg.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true })); });
+    key('ArrowLeft');
+    const tip3 = el.querySelector('[data-testid="ctx-tip"]')!;
+    expect(tip3.textContent).toContain('第 3 次请求');
+    const names = [...tip3.querySelectorAll('.cz-ctx__cc-tip-label')].map((n) => n.textContent);
     expect(names).toEqual(['Read: big.ts', 'Glob: *']);
-    expect(g.querySelector('.cz-ctx__item-tokens')?.textContent).toMatch(/约 10k/);
+    expect(tip3.querySelector('.cz-ctx__cc-tip-tok')?.textContent).toMatch(/约 10k/);
 
-    // 第 4 根中心约 6 + 61*3.5 = 219.5
-    act(() => { svg.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 220 })); });
-    expect(el.querySelector('[data-testid="ctx-growth"]')?.textContent).toContain('第二个问题');
-    act(() => { svg.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 220 })); });
-    expect(el.querySelector('.cz-reveal')?.classList.contains('is-leaving') || !el.querySelector('[data-testid="ctx-growth"]')).toBe(true);
+    // 第 4 次请求为新一轮：提示框内显示新消息
+    key('ArrowRight');
+    expect(el.querySelector('[data-testid="ctx-tip"]')?.textContent).toContain('第二个问题');
+    key('Escape');
+    expect(el.querySelector('[data-testid="ctx-tip"]')).toBeNull();
 
+    // 点「最大增长」直接高亮第 3 根柱并弹出提示框
     const btn = el.querySelector('.cz-ctx__grow-top')!;
     expect(btn.textContent).toContain('+10k');
     click(btn);
-    expect(el.querySelector('[data-testid="ctx-growth"]')?.textContent).toContain('第 3 次请求');
+    expect(el.querySelector('[data-testid="ctx-growth"]')).toBeNull();
+    expect(el.querySelectorAll('.cz-ctx__cc-col')[2]?.classList.contains('is-hover')).toBe(true);
+    expect(el.querySelector('[data-testid="ctx-tip"]')?.textContent).toContain('第 3 次请求');
+    expect(el.querySelector('[data-testid="ctx-tip"]')?.textContent).toContain('Read: big.ts');
+  });
+
+  it('延迟加载项并入上方分类列表（紧跟对应分类，未匹配项在 Autocompact buffer / Free space 之前），无独立节且不进占比条', () => {
+    const el = render(
+      <ContextPanel
+        usage={{
+          ...mockContextUsage,
+          deferred: [
+            ...mockContextUsage.deferred,
+            { name: 'Custom tools (deferred)', tokens: 1_200 },
+          ],
+        }}
+        loading={false}
+        onRefresh={() => undefined}
+        onCompact={() => undefined}
+      />,
+    );
+    expect([...el.querySelectorAll('.cz-ctx__sub')].map((n) => n.textContent)).not.toContain('延迟加载（deferred）');
+    const rows = [...el.querySelectorAll('.cz-ctx__list--cats > .cz-ctx__item')];
+    const names = rows.map((r) => r.querySelector('.cz-ctx__item-name')!.textContent);
+    expect(names.indexOf('System tools (deferred)')).toBe(names.indexOf('System tools') + 1);
+    expect(names.indexOf('MCP tools (deferred)')).toBe(names.indexOf('MCP tools') + 1);
+    expect(names.indexOf('Custom tools (deferred)')).toBeLessThan(names.indexOf('Autocompact buffer'));
+    expect(names.indexOf('Custom tools (deferred)')).toBeGreaterThan(names.indexOf('Messages'));
+
+    const defRow = rows[names.indexOf('System tools (deferred)')]!;
+    expect(defRow.classList.contains('is-deferred')).toBe(true);
+    expect(defRow.querySelector('.cz-ctx__item-pct')?.textContent).toBe('');
+    // 占比条不包含 deferred 项
+    const segTitles = [...el.querySelectorAll('.cz-ctx__bar .cz-ctx__seg')].map((s) => s.getAttribute('title') ?? '');
+    expect(segTitles.some((t) => t.includes('deferred'))).toBe(false);
   });
 
   it('只有一个点时不画折线只标圆点；没有数据时显示空态', () => {
@@ -577,13 +617,15 @@ describe('ContextPanel 用量与花费', () => {
     expect(section(el).textContent).toContain('价格来自内置价格表');
   });
 
-  it('订阅账号标题标「等价 API 价格」；第三方地址标「按官方价估算」', () => {
+  it('节标题一律为「用量与花费」，计费口径并入底部价格来源行', () => {
     const el = render(panel({ billing: 'subscription' }));
-    expect(section(el).querySelector('.cz-ctx__sub')?.textContent).toBe('用量与花费（等价 API 价格）');
-    expect(section(el).textContent).not.toContain('订阅账号按额度计费');
+    expect(section(el).querySelector('.cz-ctx__sub')?.textContent).toBe('用量与花费');
+    expect(section(el).querySelector('.cz-ctx__cost-src')?.textContent).toContain('等价 API 价格 · 价格来自内置价格表');
     act(() => root!.render(panel({ billing: 'thirdParty' })));
-    expect(section(el).querySelector('.cz-ctx__sub')?.textContent).toBe('用量与花费（按官方价估算）');
-    expect(section(el).textContent).not.toContain('第三方接口地址');
+    expect(section(el).querySelector('.cz-ctx__sub')?.textContent).toBe('用量与花费');
+    expect(section(el).querySelector('.cz-ctx__cost-src')?.textContent).toContain('按官方价估算 · 价格来自内置价格表');
+    act(() => root!.render(panel({ billing: 'api' })));
+    expect(section(el).querySelector('.cz-ctx__cost-src')?.textContent).toBe('价格来自内置价格表（暂时取不到官方最新价）');
   });
 
   it('官方价格表显示更新时间', () => {

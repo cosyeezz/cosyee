@@ -424,12 +424,7 @@ export function UsageSection({
   const mismatches = useMemo(() => (cliCost?.length ? cliCostMismatches(table, cliCost) : []), [table, cliCost]);
 
   const c = tree.cost;
-  const title =
-    !c.mixedBilling && billing === 'subscription'
-      ? '用量与花费（等价 API 价格）'
-      : !c.mixedBilling && billing === 'thirdParty'
-        ? '用量与花费（按官方价估算）'
-        : '用量与花费';
+  const title = '用量与花费';
 
   const treeShown = !tree.empty && view === 'tree' && prefs.open;
   const treeId = useId();
@@ -457,27 +452,31 @@ export function UsageSection({
   }
   if (hasUncachedSubs && subs == null) infoTips.push('子代理的花费还在读取，暂未计入');
   if (other > 0) infoTips.push(`其中 ${formatUsd(other)} 来自不属于某一轮的子代理（如压缩摘要），只计入合计`);
-  if (c.mixedBilling) infoTips.push('订阅账号部分按等价 API 价格计');
 
-  const notes: { key: string; text: string; warn?: boolean }[] = [];
+  const warns: { key: string; text: string }[] = [];
   if (mismatches.length > 0) {
     const m = mismatches[0]!;
-    notes.push({
+    warns.push({
       key: 'stale',
-      warn: true,
       text: `价格表可能过期：${m.model} 按价格表算 ${formatUsd(m.ours)}，CLI 报告 ${formatUsd(m.cli)}${mismatches.length > 1 ? `（另有 ${mismatches.length - 1} 个模型对不上）` : ''}`,
     });
   }
   if (c.unpriced > 0) {
-    notes.push({ key: 'unpriced', warn: true, text: `${c.unpriced} 次请求的模型不在价格表里（${c.unpricedModels.join('、')}），没有计入` });
+    warns.push({ key: 'unpriced', text: `${c.unpriced} 次请求的模型不在价格表里（${c.unpricedModels.join('、')}），没有计入` });
   }
-  notes.push({
-    key: 'src',
-    text:
-      table.source === 'official' && table.fetchedAt !== null
-        ? `价格来自 Anthropic 官方价格页，${formatWhen(table.fetchedAt)} 更新`
-        : '价格来自内置价格表（暂时取不到官方最新价）',
-  });
+
+  const billingPrefix = c.mixedBilling
+    ? '订阅部分按等价 API 价格'
+    : billing === 'subscription'
+      ? '等价 API 价格'
+      : billing === 'thirdParty'
+        ? '按官方价估算'
+        : null;
+  const srcText =
+    table.source === 'official' && table.fetchedAt !== null
+      ? `价格来自 Anthropic 官方价格页，${formatWhen(table.fetchedAt)} 更新`
+      : '价格来自内置价格表（暂时取不到官方最新价）';
+  const footText = billingPrefix ? `${billingPrefix} · ${srcText}` : srcText;
 
   const treeCtx: TreeCtx = {
     open: openNodes,
@@ -498,19 +497,7 @@ export function UsageSection({
   return (
     <section className="cz-ctx__section cz-ctx__usage cz-ctx__cost" aria-label={title}>
       <div className="cz-ctx__cost-top">
-        <div className="cz-ctx__cost-title">
-          <h3 className="cz-ctx__sub">{title}</h3>
-          {infoTips.length > 0 && (
-            <span
-              className="cz-ctx__info-tip"
-              title={infoTips.join('\n')}
-              aria-label={infoTips.join('；')}
-              tabIndex={0}
-            >
-              <Icon name="info" size={12} />
-            </span>
-          )}
-        </div>
+        <h3 className="cz-ctx__sub">{title}</h3>
         {!tree.empty && (
           <div className="cz-ctx__cost-seg" role="tablist" aria-label="用量与花费视图">
             <LiquidCapsule activeKey={view} selector=".cz-ctx__cost-opt.is-active" axis="x" />
@@ -605,11 +592,24 @@ export function UsageSection({
           <CostChart turns={c.turns} flow={turns} compactions={compactions} intro={intro} onJump={onJumpTurn} />
         </>
       )}
-      {notes.map((n) => (
-        <p key={n.key} className={`cz-ctx__note${n.warn ? ' is-warn' : ''}`}>
+      {warns.map((n) => (
+        <p key={n.key} className="cz-ctx__note is-warn">
           {n.text}
         </p>
       ))}
+      <p className="cz-ctx__note cz-ctx__cost-src">
+        <span>{footText}</span>
+        {infoTips.length > 0 && (
+          <span
+            className="cz-ctx__info-tip"
+            title={infoTips.join('\n')}
+            aria-label={infoTips.join('；')}
+            tabIndex={0}
+          >
+            <Icon name="info" size={12} />
+          </span>
+        )}
+      </p>
     </section>
   );
 }

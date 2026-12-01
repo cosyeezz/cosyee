@@ -152,7 +152,8 @@ describe('SubagentOverlay：委派停止与底部统计区', () => {
     expect(document.querySelectorAll('.cz-ub-dock__card')).toHaveLength(3);
     expect(q('[data-testid="dock-percent"]')!.textContent).toBe('10%');
     expect(q('[data-testid="dock-cost"]')).not.toBeNull();
-    expect(document.body.textContent).toContain('花费（等价 API 价格）');
+    expect(document.body.textContent).toContain('花费');
+    expect(document.body.textContent).toContain('等价 API 价格');
 
     // 点击标题行收起
     act(() => head.click());

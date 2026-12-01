@@ -1,15 +1,14 @@
 // 上下文与缓存上下分区走势：
-// 上区：每次 API 请求一根三段堆叠柱（底：读缓存、中：写缓存、顶：未命中），柱高 = 上下文大小；
-// 下区：命中率细折线（右侧 0–100% 刻度仅属于折线区；creditsOnly / 无命中率时隐藏不留白）；
+// 上区：命中率细折线（右侧 0–100% 刻度仅属于折线区；creditsOnly / 无命中率时隐藏不留白）；
+// 下区：每次 API 请求一根三段堆叠柱（底：读缓存、中：写缓存、顶：未命中），柱高 = 上下文大小；
 // 两区共用横向格子中心 PAD_X + slot * (i + 0.5)，悬停竖线与压缩竖虚线贯穿两区；
-// 保留点击展开增长来源（Reveal 过渡）、键盘导航、「最大增长」按钮、可交互图例与 is-jump 标记。
+// 悬停或键盘左右键切换时在提示框内一并展示增长来源（最多前 3 条），「最大增长」按钮直接高亮对应柱子并显示提示。
 import { useEffect, useId, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from 'react';
 import type { CachePoint, CompactMark, Turn } from '@cosyee/shared';
 import { prettyModel } from '../flow/format';
 import { CountUp } from '../motion/CountUp';
 import { ChartTip } from './ChartTip';
 import { growthOf, inputOf } from './contextGrowth';
-import { Reveal } from './Fold';
 import { formatTokens } from './formatTokens';
 
 const W = 280;
@@ -81,7 +80,6 @@ export function ContextCacheChart({
   const [hover, setHover] = useState<number | null>(null);
   const [hoverCompact, setHoverCompact] = useState<string | null>(null);
   const [hotLegend, setHotLegend] = useState<LegendKey | null>(null);
-  const [selId, setSelId] = useState<string | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
   const rafRef = useRef<number | null>(null);
   const lastCrossXRef = useRef<number>(PAD_X);
@@ -114,10 +112,11 @@ export function ContextCacheChart({
   const barH = compact ? BAR_H_COMPACT : BAR_H_FULL;
   const bandGap = compact ? BAND_GAP_COMPACT : BAND_GAP_FULL;
   const rateH = compact ? RATE_H_COMPACT : RATE_H_FULL;
-  const barBase = PAD_TOP + barH;
-  const rateTop = barBase + bandGap;
+  const rateTop = PAD_TOP;
   const rateBase = rateTop + rateH;
-  const plotBottom = hasRate ? rateBase : barBase;
+  const barTop = hasRate ? rateBase + bandGap : PAD_TOP;
+  const barBase = barTop + barH;
+  const plotBottom = barBase;
   const H = plotBottom + PAD_BOTTOM;
   const padR = hasRate ? PAD_RIGHT_AXIS : PAD_RIGHT_PLAIN;
   const plotW = W - PAD_X - padR;
@@ -168,13 +167,14 @@ export function ContextCacheChart({
       vals, cx, hs, bw, slot, deltas, segs, ys,
       lineD: rateCount > 1 ? pathParts.join(' ') : '',
       lastRateIdx,
+      barTop,
       barBase,
       rateTop,
       rateMid: rateTop + rateH / 2,
       rateBase,
       plotBottom,
     };
-  }, [list, barH, barBase, rateTop, rateH, rateBase, plotBottom, plotW, creditsOnly, hasRate]);
+  }, [list, barH, barTop, barBase, rateTop, rateH, rateBase, plotBottom, plotW, creditsOnly, hasRate]);
 
   const compactGroups = useMemo<CompactGroup[]>(() => {
     if (!compactions?.length || list.length === 0) return [];
@@ -200,15 +200,6 @@ export function ContextCacheChart({
     return [...grouped.values()];
   }, [compactions, list, geo.slot]);
 
-  // 记住最近一次展开的增长详情，让 Reveal 退场时内容平滑收起而不闪空
-  const sel = !compact && selId ? list.findIndex((p) => p.id === selId) : -1;
-  const growth = !compact && sel >= 0 ? growthOf(list, sel, turns ?? []) : null;
-  const heldGrowthRef = useRef<{ sel: number; val: number; growth: NonNullable<typeof growth> } | null>(null);
-  if (growth && sel >= 0) {
-    heldGrowthRef.current = { sel, val: geo.vals[sel]!, growth };
-  }
-  const shownGrowth = growth && sel >= 0 ? { sel, val: geo.vals[sel]!, growth } : heldGrowthRef.current;
-
   if (list.length === 0) {
     return <div className="cz-ctx__cache-empty">发送消息后，这里显示每次请求的上下文大小与缓存命中率</div>;
   }
@@ -223,12 +214,6 @@ export function ContextCacheChart({
     const box = svgRef.current?.getBoundingClientRect();
     if (!box || box.width <= 0) return null;
     return ((clientX - box.left) / box.width) * W;
-  };
-
-  const indexAt = (clientX: number): number | null => {
-    const x = svgXOf(clientX);
-    if (x === null) return null;
-    return Math.min(last, Math.max(0, Math.floor(((x - PAD_X) / Math.max(1, plotW)) * list.length)));
   };
 
   const applyPointerX = (clientX: number) => {
@@ -274,19 +259,13 @@ export function ContextCacheChart({
     setHoverCompact(null);
   };
 
-  const toggle = (i: number) => {
-    if (compact) return;
-    setSelId((cur) => (cur === list[i]!.id ? null : list[i]!.id));
-  };
-
   const onKey = (e: KeyboardEvent<SVGSVGElement>) => {
-    const at = hover ?? (sel >= 0 ? sel : last);
+    const at = hover ?? last;
     if (e.key === 'ArrowLeft') { setHoverCompact(null); setHover(Math.max(0, at - 1)); }
     else if (e.key === 'ArrowRight') { setHoverCompact(null); setHover(Math.min(last, at + 1)); }
     else if (e.key === 'Home') { setHoverCompact(null); setHover(0); }
     else if (e.key === 'End') { setHoverCompact(null); setHover(last); }
-    else if ((e.key === 'Enter' || e.key === ' ') && !compact) toggle(at);
-    else if (e.key === 'Escape') { setHover(null); setHoverCompact(null); setSelId(null); }
+    else if (e.key === 'Escape') { setHover(null); setHoverCompact(null); }
     else return;
     e.preventDefault();
   };
@@ -302,11 +281,12 @@ export function ContextCacheChart({
     (hasRate && rateVals.length > 1 && minRate !== null && maxRate !== null ? `（最低 ${pctInt(minRate)}，最高 ${pctInt(maxRate)}）` : '') +
     (top > 0 ? `，最大增长 ${signed(geo.deltas[top]!)}（第 ${top + 1} 次请求）` : '') +
     (compactGroups.length > 0 ? `，压缩 ${compactGroups.reduce((s, g) => s + g.marks.length, 0)} 次` : '') +
-    (compact ? '' : '。左右键选择，回车查看这次增长来自哪些工具');
+    '。左右键查看每次请求';
 
   const activeCompact = hoverCompact ? compactGroups.find((g) => g.key === hoverCompact) ?? null : null;
   const cur = hover !== null ? list[hover]! : null;
   const curModel = cur?.model ? prettyModel(cur.model) : '';
+  const curGrowth = !activeCompact && hover !== null ? growthOf(list, hover, turns ?? []) : null;
   const tipAt = activeCompact ? activeCompact.x / W : hover !== null ? geo.cx[hover]! / W : 0;
 
   if (hover !== null && geo.cx[hover] !== undefined) {
@@ -336,7 +316,15 @@ export function ContextCacheChart({
           )}
         </span>
         {!compact && top > 0 && (
-          <button type="button" className="cz-ctx__link cz-ctx__grow-top" onClick={() => setSelId(list[top]!.id)}>
+          <button
+            type="button"
+            className="cz-ctx__link cz-ctx__grow-top"
+            onClick={() => {
+              setHoverCompact(null);
+              setHover(top);
+              svgRef.current?.focus({ preventScroll: true });
+            }}
+          >
             最大增长 {signed(geo.deltas[top]!)}
           </button>
         )}
@@ -368,7 +356,7 @@ export function ContextCacheChart({
       <div className="cz-ctx__cache-plot">
         <svg
           ref={svgRef}
-          className={`cz-ctx__cc-svg${compact ? ' is-static' : ''}`}
+          className="cz-ctx__cc-svg"
           data-hot={hotLegend ?? undefined}
           viewBox={`0 0 ${W} ${H}`}
           role="img"
@@ -378,11 +366,6 @@ export function ContextCacheChart({
           onPointerLeave={clearHover}
           onBlur={clearHover}
           onKeyDown={onKey}
-          onClick={(e) => {
-            if (compact || activeCompact) return;
-            const i = indexAt(e.clientX) ?? hover;
-            if (i !== null) toggle(i);
-          }}
         >
           <defs>
             <pattern id={hatchId} width="4" height="4" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
@@ -391,7 +374,19 @@ export function ContextCacheChart({
             </pattern>
           </defs>
 
-          {/* 堆叠柱区底线 */}
+          {/* 上区：命中率参考线、右侧 0–100% 刻度与底线 */}
+          {hasRate && (
+            <g className="cz-ctx__cc-axis" aria-hidden="true">
+              <line className="cz-ctx__cc-grid" x1={PAD_X} x2={W - padR} y1={geo.rateTop} y2={geo.rateTop} />
+              <line className="cz-ctx__cc-grid" x1={PAD_X} x2={W - padR} y1={geo.rateMid} y2={geo.rateMid} />
+              <line className="cz-ctx__cache-base" x1={PAD_X} x2={W - padR} y1={geo.rateBase} y2={geo.rateBase} />
+              <text className="cz-ctx__cc-tick" x={W - 1} y={geo.rateTop + 3} textAnchor="end">100%</text>
+              <text className="cz-ctx__cc-tick" x={W - 1} y={geo.rateMid + 3} textAnchor="end">50%</text>
+              <text className="cz-ctx__cc-tick" x={W - 1} y={geo.rateBase + 2} textAnchor="end">0%</text>
+            </g>
+          )}
+
+          {/* 下区：堆叠柱底线 */}
           <line className="cz-ctx__cache-base" x1={PAD_X} x2={W - padR} y1={geo.barBase} y2={geo.barBase} />
 
           {/* 堆叠柱：每根柱三段包在同一 <g> 内整体长出 */}
@@ -401,13 +396,11 @@ export function ContextCacheChart({
             const x = geo.cx[i]! - geo.bw / 2;
             const seg = geo.segs[i]!;
             const isJump = geo.deltas[i]! >= JUMP_TOKENS;
-            const isSel = i === sel;
             const isHover = i === hover;
             const isNew = newIds.has(p.id);
             const colCls =
               'cz-ctx__cc-col' +
               (isJump ? ' is-jump' : '') +
-              (isSel ? ' is-sel' : '') +
               (isHover ? ' is-hover' : '') +
               (hover !== null && !isHover ? ' is-dim' : '') +
               (seg.estOnly ? ' is-est' : '') +
@@ -450,39 +443,17 @@ export function ContextCacheChart({
                   <rect
                     className="cz-ctx__cc-jump-cap"
                     x={x}
-                    y={Math.max(PAD_TOP - 2, geo.barBase - h - 2)}
+                    y={Math.max(geo.barTop - 2, geo.barBase - h - 2)}
                     width={geo.bw}
                     height={2}
                     rx={1}
-                  />
-                )}
-                {isSel && (
-                  <rect
-                    className="cz-ctx__cc-sel-ring"
-                    x={x - 1}
-                    y={geo.barBase - h - 1}
-                    width={geo.bw + 2}
-                    height={h + 2}
-                    rx={rx + 0.5}
                   />
                 )}
               </g>
             );
           })}
 
-          {/* 下区：命中率参考线、右侧 0–100% 刻度与底线 */}
-          {hasRate && (
-            <g className="cz-ctx__cc-axis" aria-hidden="true">
-              <line className="cz-ctx__cc-grid" x1={PAD_X} x2={W - padR} y1={geo.rateTop} y2={geo.rateTop} />
-              <line className="cz-ctx__cc-grid" x1={PAD_X} x2={W - padR} y1={geo.rateMid} y2={geo.rateMid} />
-              <line className="cz-ctx__cache-base" x1={PAD_X} x2={W - padR} y1={geo.rateBase} y2={geo.rateBase} />
-              <text className="cz-ctx__cc-tick" x={W - 1} y={geo.rateTop + 3} textAnchor="end">100%</text>
-              <text className="cz-ctx__cc-tick" x={W - 1} y={geo.rateMid + 3} textAnchor="end">50%</text>
-              <text className="cz-ctx__cc-tick" x={W - 1} y={geo.rateBase + 2} textAnchor="end">0%</text>
-            </g>
-          )}
-
-          {/* 压缩虚线标注：贯穿柱区与折线区 */}
+          {/* 压缩虚线标注：贯穿折线区与柱区 */}
           {compactGroups.map((g) => (
             <g
               key={g.key}
@@ -562,64 +533,27 @@ export function ContextCacheChart({
             )}
             {curModel && <div className="cz-ctx__cache-tip-row is-part">模型 {curModel}</div>}
             {cur.estimated && <div className="cz-ctx__cache-tip-row is-total">按本轮合计估算</div>}
-            {!compact && <div className="cz-ctx__cache-tip-row is-total">点击查看来自哪些工具</div>}
+            {curGrowth && (curGrowth.userText !== undefined || curGrowth.items.length > 0) && (
+              <div className="cz-ctx__cc-tip-src">
+                {curGrowth.userText !== undefined && (
+                  <div className="cz-ctx__cache-tip-row is-quote">
+                    新消息：「{clip(curGrowth.userText.trim() || '（空）', 24)}」
+                  </div>
+                )}
+                {curGrowth.items.slice(0, 3).map((t) => (
+                  <div key={t.id} className="cz-ctx__cc-tip-item">
+                    <span className="cz-ctx__cc-tip-label">{clip(t.label, 28)}</span>
+                    <span className="cz-ctx__cc-tip-tok">约 {formatTokens(t.tokens)}</span>
+                  </div>
+                ))}
+                {curGrowth.items.length > 3 && (
+                  <div className="cz-ctx__cache-tip-row is-total">另有 {curGrowth.items.length - 3} 个调用</div>
+                )}
+              </div>
+            )}
           </ChartTip>
         )}
       </div>
-
-      {!compact && (
-        <Reveal open={Boolean(growth && sel >= 0)}>
-          {shownGrowth && (
-            <div className="cz-ctx__grow" data-testid="ctx-growth">
-              <div className="cz-ctx__grow-head">
-                <span className="cz-ctx__grow-title">
-                  第 {shownGrowth.sel + 1} 次请求 · {formatTokens(shownGrowth.val)}
-                  {shownGrowth.growth.delta !== null && (
-                    <span className={`cz-ctx__grow-delta${shownGrowth.growth.delta >= JUMP_TOKENS ? ' is-jump' : ''}`}>
-                      {' '}{signed(shownGrowth.growth.delta)}
-                    </span>
-                  )}
-                </span>
-                <button type="button" className="cz-ctx__link" onClick={() => setSelId(null)} aria-label="关闭明细">
-                  收起
-                </button>
-              </div>
-              {shownGrowth.growth.delta === null ? (
-                <div className="cz-ctx__grow-note">会话的第一次请求：系统提示、工具定义和你的第一条消息</div>
-              ) : shownGrowth.growth.delta < 0 ? (
-                <div className="cz-ctx__grow-note">上下文变小了（通常是压缩了会话）</div>
-              ) : (
-                <>
-                  {shownGrowth.growth.userText !== undefined && (
-                    <div className="cz-ctx__grow-note">
-                      新的一轮，你的消息：「{clip(shownGrowth.growth.userText.trim() || '（空）', 60)}」
-                    </div>
-                  )}
-                  {shownGrowth.growth.items.length > 0 ? (
-                    <>
-                      <div className="cz-ctx__grow-note">上一次请求调用的工具（参数和结果都进了这次的上下文，大小为估算）：</div>
-                      <ul className="cz-ctx__list cz-ctx__list--plain">
-                        {shownGrowth.growth.items.map((t) => (
-                          <li key={t.id} className="cz-ctx__item">
-                            <span className="cz-ctx__item-name" title={t.label}>
-                              {t.label}
-                            </span>
-                            <span className="cz-ctx__item-tokens">约 {formatTokens(t.tokens)}</span>
-                          </li>
-                        ))}
-                      </ul>
-                    </>
-                  ) : (
-                    shownGrowth.growth.userText === undefined && (
-                      <div className="cz-ctx__grow-note">上一次请求没有调用工具，增长来自模型的回复（文字 / 思考）</div>
-                    )
-                  )}
-                </>
-              )}
-            </div>
-          )}
-        </Reveal>
-      )}
     </div>
   );
 }
