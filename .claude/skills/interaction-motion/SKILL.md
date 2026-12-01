@@ -146,6 +146,11 @@ argument-hint: "[编号或名称，如 1 / 液态玻璃 / border-beam] [目标�
   - 「滚动就关」只认包含触发元素的容器：捕获阶段监听全局 scroll 的话，会话流输出时自己滚也会把卡片关掉。
   - 卡片开着时数据刷新：同一对象先留旧内容，不退回骨架，刷新失败也不清掉。
   - 别的弹层（确认气泡、菜单）开着时不弹卡片，否则它会压住气泡、抢走 Esc（`hasOpenLayer()`）。
+- 用于「正文里标记一段文字 + 页边图标」时（Cosyee 回复原文标记实战，`web/src/ui/flow/ReplyMarks.tsx`，调试页 `?dev=reply`，脚本 `.shots/reply-verify.mjs <dark|light> <1280|760>`）：
+  - 高亮用 CSS Custom Highlight API（`CSS.highlights` + `::highlight()`），不改 Markdown 的 DOM。多层要显式设 `Highlight.priority`（常驻 < 草稿 < 悬停 < 闪烁），否则重算后常驻层会盖住闪烁。
+  - `::highlight()` 不吃 transition；写在 `:root` 的 CSS 变量配合 `color-mix(calc())` 改了也不重绘（闪烁截图里看不出来）。要动画就在 rAF 里直接改一个专用 `<style>` 里的 `::highlight()` 规则。
+  - 闪烁峰值要明显深于常驻高亮一档，悬停或聚焦图标时只加深它自己那段：同一行两段引用时第二个图标会被错开下移，不加深就分不清它对应哪句。
+  - 图标按 `range.getClientRects()[0]` 对齐首行；窄屏页边不够时贴内容列右缘，用逐行矩形检测确认不压字。
 
 ### 5. 玻璃停靠栏
 > 菜单做成底部居中的浮动玻璃停靠栏，只放图标；悬停时当前图标放大，相邻图标跟随放大；上方显示名称。
