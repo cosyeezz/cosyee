@@ -386,7 +386,8 @@ export function ContextCacheChart({
             </g>
           )}
 
-          {/* 下区：堆叠柱底线 */}
+          {/* 下区：堆叠柱参考线与底线 */}
+          <line className="cz-ctx__cc-bar-grid" x1={PAD_X} x2={W - padR} y1={geo.barTop + barH / 2} y2={geo.barTop + barH / 2} />
           <line className="cz-ctx__cache-base" x1={PAD_X} x2={W - padR} y1={geo.barBase} y2={geo.barBase} />
 
           {/* 堆叠柱：每根柱三段包在同一 <g> 内整体长出 */}

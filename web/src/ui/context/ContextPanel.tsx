@@ -2023,7 +2023,7 @@ function CategoryRow({
         className="cz-ctx__swatch"
         style={deferred ? { color: categoryColor(cat.name) } : { background: categoryColor(cat.name) }}
       />
-      <span className="cz-ctx__item-name">{cat.name}</span>
+      <span className="cz-ctx__item-name" title={cat.name}>{cat.name}</span>
       <span className="cz-ctx__item-tokens">{formatTokens(cat.tokens)}</span>
       <span className="cz-ctx__item-pct" aria-hidden={deferred || undefined}>
         {deferred ? '' : formatPercent(pct!)}

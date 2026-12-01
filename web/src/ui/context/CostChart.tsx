@@ -6,10 +6,10 @@ import { ChartTip } from './ChartTip';
 import { COST_KINDS, formatUsd, type TurnCost } from './cost';
 
 const W = 280;
-const H = 76;
+const H = 56;
 const PAD_X = 6;
-const PAD_TOP = 8;
-const PAD_BOTTOM = 8;
+const PAD_TOP = 6;
+const PAD_BOTTOM = 6;
 
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}…` : s);
 
@@ -103,7 +103,13 @@ export function CostChart({
   const isEst = hover !== null && estimated?.[hover] === true;
 
   return (
-    <div className="cz-ctx__cache">
+    <div className="cz-ctx__cache cz-ctx__cost-chart">
+      <div className="cz-ctx__cost-chart-head">
+        <span className="cz-ctx__cost-chart-label">{isReq ? '每次请求花费' : '每轮花费'}</span>
+        <span className="cz-ctx__cost-chart-val">
+          {isReq ? '最近一次' : '最近一轮'} {formatUsd(geo.vals[last]!)}
+        </span>
+      </div>
       <div className="cz-ctx__cache-plot">
         <svg
           ref={svgRef}

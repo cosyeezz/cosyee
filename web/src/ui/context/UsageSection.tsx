@@ -4,7 +4,7 @@
 // - 模型视图：每个模型一行，列出请求数、四项、命中率与金额；
 // - 下方常驻：每轮花费柱状图、价格来源与警告。
 // 数据来自 usageTree.ts；estimated > 0 的 token 数字前加「≈」；credits 单独显示，不折算美元、不计入 token 合计。
-import { Fragment, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react';
 import {
   cliCostMismatches, costTotal,
   type AccountEntry, type CachePoint, type CliModelCost, type CompactMark, type CostParts, type PriceTable, type SessionUsage,
@@ -488,39 +488,41 @@ export function UsageSection({
 
   return (
     <section className="cz-ctx__section cz-ctx__usage cz-ctx__cost" aria-label={title}>
-      <div className="cz-ctx__cost-top">
-        <h3 className="cz-ctx__sub">{title}</h3>
-        {!tree.empty && (
-          <div className="cz-ctx__cost-seg" role="tablist" aria-label="用量与花费视图">
-            <LiquidCapsule activeKey={view} selector=".cz-ctx__cost-opt.is-active" axis="x" />
-            {VIEWS.map((v) => (
-              <button
-                key={v.key}
-                type="button"
-                role="tab"
-                aria-selected={view === v.key}
-                className={`cz-ctx__cost-opt${view === v.key ? ' is-active' : ''}`}
-                onClick={() => update({ ...prefs, view: v.key })}
-              >
-                {v.label}
-              </button>
-            ))}
-          </div>
-        )}
+      <div className="cz-ctx__sec-head">
+        <div className="cz-ctx__cost-top">
+          <h3 className="cz-ctx__sub">{title}</h3>
+          {!tree.empty && (
+            <div className="cz-ctx__cost-seg" role="tablist" aria-label="用量与花费视图">
+              <LiquidCapsule activeKey={view} selector=".cz-ctx__cost-opt.is-active" axis="x" />
+              {VIEWS.map((v) => (
+                <button
+                  key={v.key}
+                  type="button"
+                  role="tab"
+                  aria-selected={view === v.key}
+                  className={`cz-ctx__cost-opt${view === v.key ? ' is-active' : ''}`}
+                  onClick={() => update({ ...prefs, view: v.key })}
+                >
+                  {v.label}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+        <p className="cz-ctx__note cz-ctx__cost-src">
+          <span>{srcText}</span>
+          {infoTips.length > 0 && (
+            <span
+              className="cz-ctx__info-tip"
+              title={infoTips.join('\n')}
+              aria-label={infoTips.join('；')}
+              tabIndex={0}
+            >
+              <Icon name="info" size={12} />
+            </span>
+          )}
+        </p>
       </div>
-      <p className="cz-ctx__note cz-ctx__cost-src">
-        <span>{srcText}</span>
-        {infoTips.length > 0 && (
-          <span
-            className="cz-ctx__info-tip"
-            title={infoTips.join('\n')}
-            aria-label={infoTips.join('；')}
-            tabIndex={0}
-          >
-            <Icon name="info" size={12} />
-          </span>
-        )}
-      </p>
 
       {!tree.empty && <CostChart turns={c.turns} flow={turns} compactions={compactions} intro={intro} onJump={onJumpTurn} />}
 
@@ -569,12 +571,11 @@ export function UsageSection({
               <Parts node={tree.total} />
               {stats.length > 0 && (
                 <span className="cz-ctx__cost-stats">
-                  {stats.map((t, i) => (
-                    <Fragment key={i}>
-                      {i > 0 && ' · '}
-                      <span className="cz-ctx__cost-stat">{t}</span>
-                    </Fragment>
-                  ))}
+                  <span className="cz-ctx__cost-stats-in">
+                    {stats.map((t, i) => (
+                      <span key={i} className="cz-ctx__cost-stat">{t}</span>
+                    ))}
+                  </span>
                 </span>
               )}
             </button>
