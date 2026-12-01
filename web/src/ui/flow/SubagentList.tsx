@@ -1,13 +1,14 @@
-// 子代理列表：每行一个子代理（后端图标 + 标题 + 状态徽章 + 模型 + 类型胶囊 + 后台标 + 状态图标 + 运行中委派的停止按钮），点击打开子代理浮层。
-import { memo } from 'react';
-import type { DelegateJobState, SubagentConfig, SubagentRun } from '@cosyee/shared';
+// 子代理列表：每行一个子代理（后端图标 + 标题 + 状态徽章 + 用时 / token / 花费 + 模型 + 类型胶囊 + 后台标 + 状态图标 + 运行中委派的停止按钮），点击打开子代理浮层。
+import { memo, useEffect, useMemo, useState } from 'react';
+import type { DelegateJobInfo, DelegateJobState, PriceTable, SubagentConfig, SubagentRun } from '@cosyee/shared';
 import { DELEGATE_STATE_LABEL, isDelegateUnfinished, resolveDelegateState } from '../../core/delegateState';
-import { inferRunSource, sourceBrand } from '../context/cost';
+import { formatCredits, formatUsd, inferRunSource, sessionCost, sourceBrand } from '../context/cost';
+import { formatTokens } from '../context/formatTokens';
 import { BrandIcon } from '../icons/BrandIcon';
 import { Icon, type IconName } from '../icons/Icon';
 import { useDelegateActions } from './delegateContext';
 import { useFlowMeta } from './flowContext';
-import { prettyModel, runParams } from './format';
+import { formatDuration, prettyModel, runParams } from './format';
 import type { ActivityRun } from './sessionActivity';
 import { BACKEND_LABEL } from './SubagentStatsDock';
 
@@ -48,28 +49,67 @@ export const DELEGATE_BADGE_STATE: Partial<Record<DelegateJobState, string>> = {
   stopped: DELEGATE_STATE_LABEL.stopped,
 };
 
+/** 行内用量：总 token（输入含缓存 + 输出）、花费（按价格表折算；Kiro CLI 只有 credits） */
+export function runUsageSummary(run: SubagentRun, pricing: PriceTable | undefined, fallbackModel: string | undefined) {
+  const points = run.cache ?? [];
+  let tokens = 0;
+  for (const p of points) tokens += p.input + p.create + p.read + (p.output ?? 0);
+  const cost = pricing && points.length > 0 ? sessionCost({ points, table: pricing, fallbackModel }) : null;
+  return { tokens, usd: cost?.total ?? 0, credits: cost?.credits ?? 0 };
+}
+
+/** 执行中 / 续跑中每秒刷新一次的当前时间；其他状态静止 */
+function useTickingNow(ticking: boolean): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!ticking) return;
+    setNow(Date.now());
+    const id = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [ticking]);
+  return now;
+}
+
 const SubagentRow = memo(function SubagentRow({
   turnId,
   run,
   cfg,
+  pricing,
+  job,
   onOpenSubagent,
   onStop,
 }: {
   turnId: string;
   run: SubagentRun;
   cfg?: SubagentConfig | null;
+  pricing?: PriceTable;
+  job?: DelegateJobInfo;
   onOpenSubagent?: (turnId: string, toolUseId: string) => void;
   onStop?: (toolUseId: string) => void;
 }) {
-  const state = resolveDelegateState(run);
+  const state = resolveDelegateState(run, job);
   const unfinished = isDelegateUnfinished(state);
   const stateBadge = DELEGATE_BADGE_STATE[state];
   const source = inferRunSource(run, cfg);
   const brand = sourceBrand(source);
   const backendLabel = source === 'native' ? BACKEND_LABEL.claude : BACKEND_LABEL[source];
-  const model = prettyModel(runParams(run, cfg).model);
+  const rawModel = runParams(run, cfg).model;
+  const model = prettyModel(rawModel);
   const agentType = run.subagentType || (run.delegate !== true ? 'general-purpose' : '');
-  const meta = [stateBadge, backendLabel, model, agentType].filter(Boolean).join(' · ');
+
+  const now = useTickingNow(state === 'running' || state === 'resuming');
+  const startedAt = job?.startedAt ?? (run.turn.startedAt > 0 ? run.turn.startedAt : undefined);
+  const endedAt = job?.endedAt ?? run.turn.endedAt;
+  const durationMs = startedAt == null
+    ? null
+    : unfinished ? Math.max(0, now - startedAt) : endedAt != null ? Math.max(0, endedAt - startedAt) : null;
+  const usage = useMemo(() => runUsageSummary(run, pricing, rawModel ?? undefined), [run, pricing, rawModel]);
+  const durationText = durationMs !== null ? formatDuration(durationMs) : '';
+  const tokensText = usage.tokens > 0 ? `${formatTokens(usage.tokens)} tokens` : '';
+  const costText = usage.usd > 0 ? formatUsd(usage.usd) : usage.credits > 0 ? formatCredits(usage.credits) : '';
+  const stats = [durationText, tokensText, costText].filter(Boolean);
+
+  const meta = [stateBadge, backendLabel, model, agentType, ...stats].filter(Boolean).join(' · ');
   const tip = `${run.title}${meta ? `｜${meta}` : ''}（点击查看子代理会话）`;
 
   return (
@@ -87,6 +127,13 @@ const SubagentRow = memo(function SubagentRow({
         {stateBadge && (
           <span className={`cz-flow__ptag cz-flow__agent-state cz-flow__agent-state--${state}`}>
             {stateBadge}
+          </span>
+        )}
+        {stats.length > 0 && (
+          <span className="cz-flow__agent-stats">
+            {durationText && <span className="cz-flow__agent-stat cz-flow__agent-time">{durationText}</span>}
+            {tokensText && <span className="cz-flow__agent-stat cz-flow__agent-tokens">{tokensText}</span>}
+            {costText && <span className="cz-flow__agent-stat cz-flow__agent-cost">{costText}</span>}
           </span>
         )}
         {model && <span className="cz-flow__agent-model">{model}</span>}
@@ -118,7 +165,7 @@ export const SubagentList = memo(function SubagentList({
   onOpenSubagent?: (turnId: string, toolUseId: string) => void;
 }) {
   const delegate = useDelegateActions();
-  const { subagentConfig } = useFlowMeta();
+  const { subagentConfig, pricing, delegates } = useFlowMeta();
   return (
     <ul className="cz-flow__agents-list">
       {runs.map(({ turnId, run }) => (
@@ -127,6 +174,8 @@ export const SubagentList = memo(function SubagentList({
           turnId={turnId}
           run={run}
           cfg={subagentConfig}
+          pricing={pricing}
+          job={run.delegate === true ? delegates?.find((j) => j.toolUseId === run.toolUseId) : undefined}
           onOpenSubagent={onOpenSubagent}
           onStop={delegate?.stop}
         />

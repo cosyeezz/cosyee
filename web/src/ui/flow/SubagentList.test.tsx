@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { act, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import type { DelegateBackendId, SubagentConfig, SubagentRun, Turn } from '@cosyee/shared';
+import { BUILTIN_PRICES, type DelegateBackendId, type SubagentConfig, type SubagentRun, type Turn } from '@cosyee/shared';
 import { defaultSkillLoader, FlowMetaContext } from './flowContext';
 import type { ActivityRun } from './sessionActivity';
 import { SubagentList } from './SubagentList';
@@ -110,7 +110,8 @@ describe('SubagentList', () => {
 
     // 悬停提示包含 后端 · 模型 · 类型
     expect(list[0].title).toBe('调研 reducer｜Claude · Sonnet 4.6 · Explore（点击查看子代理会话）');
-    expect(list[1].title).toBe('分析性能｜Antigravity · gemini-3-pro · research（点击查看子代理会话）');
+    // 运行中的行带用时
+    expect(list[1].title).toMatch(/^分析性能｜Antigravity · gemini-3-pro · research · .+（点击查看子代理会话）$/);
     expect(list[2].title).toBe('跑单测｜Codex · gpt-5.3-codex · verify（点击查看子代理会话）');
 
     // 后台标签仍在运行中项上
@@ -222,5 +223,31 @@ describe('SubagentList', () => {
     expect(rRun.lastElementChild?.querySelector('svg.ci-agent-running')).not.toBeNull();
     // 品牌图标在行首，不在行尾
     expect(rDone.firstElementChild?.getAttribute('data-brand')).toBe('claude');
+  });
+
+  it('行内显示用时 · 总 token · 花费；没有用量时只显示用时', () => {
+    const t0 = 1_700_000_000_000;
+    const turn = { ...mkTurn('sub-u'), startedAt: t0, endedAt: t0 + 192_000 };
+    const point = (id: string, over: Partial<NonNullable<SubagentRun['cache']>[number]> = {}) => ({
+      id, turn: 0, input: 1000, create: 2000, read: 40_000, rate: 93, output: 3000, model: 'claude-sonnet-4-6', ...over,
+    });
+    render(
+      <FlowMetaContext.Provider value={{ mcpServers: [], loadSkill: defaultSkillLoader, pricing: BUILTIN_PRICES }}>
+        <SubagentList
+          runs={[
+            mkItem('u', { title: '有用量', model: 'claude-sonnet-4-6', turn, cache: [point('p1'), point('p2')] }),
+            mkItem('n', { title: '无用量', turn: { ...mkTurn('sub-n'), startedAt: t0, endedAt: t0 + 5_000 } }),
+          ]}
+        />
+      </FlowMetaContext.Provider>,
+    );
+    const [rU, rN] = rows();
+    expect(rU.querySelector('.cz-flow__agent-time')?.textContent).toBe('3 分 12 秒');
+    expect(rU.querySelector('.cz-flow__agent-tokens')?.textContent).toBe('92k tokens');
+    expect(rU.querySelector('.cz-flow__agent-cost')?.textContent).toMatch(/^\$\d/);
+    expect(rU.title).toContain('3 分 12 秒 · 92k tokens · $');
+    expect(rN.querySelector('.cz-flow__agent-time')?.textContent).toBe('5 秒');
+    expect(rN.querySelector('.cz-flow__agent-tokens')).toBeNull();
+    expect(rN.querySelector('.cz-flow__agent-cost')).toBeNull();
   });
 });

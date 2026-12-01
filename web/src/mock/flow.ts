@@ -179,6 +179,9 @@ export const errorTurn: Turn = base({
 });
 
 // 6. 带 3 个子代理（done / running / error）
+/** 子代理请求用量（列表行的 token / 花费演示） */
+const usage = (id: string, model: string, read: number, output: number) =>
+  ({ id, turn: 0, input: 1200, create: 3000, read, rate: 90, output, model });
 const subTurn = (over: Partial<Turn> & Pick<Turn, 'id' | 'userText'>): Turn => base({ startedAt: NOW - min(3), ...over });
 
 const subagents: SubagentRun[] = [
@@ -188,6 +191,7 @@ const subagents: SubagentRun[] = [
     subagentType: 'Explore',
     model: 'claude-sonnet-4-6',
     status: 'done',
+    cache: [usage('m1', 'claude-sonnet-4-6', 18_000, 900), usage('m2', 'claude-sonnet-4-6', 24_000, 2_400)],
     turn: subTurn({
       id: 'sub-1',
       userText: '阅读 web/src/core 下的所有文件，总结 reducer 的职责与输入输出，不要修改任何文件。',
@@ -215,6 +219,7 @@ const subagents: SubagentRun[] = [
     model: 'gemini-3-pro',
     route: { backend: 'agy', accountId: 'agy-default', model: 'gemini-3-pro' },
     status: 'running',
+    cache: [usage('m3', 'gemini-3-pro', 120_000, 6_000)],
     turn: subTurn({
       id: 'sub-2',
       userText: '检查 icons/icons.css 里的动画，判断同时渲染 50 个会话时是否会掉帧。',
@@ -268,6 +273,7 @@ const subagents: SubagentRun[] = [
     model: 'claude-haiku-4-5',
     route: { backend: 'kirocli', accountId: 'kiro-default', model: 'claude-haiku-4-5' },
     status: 'done',
+    cache: [{ id: 'm4', turn: 0, input: 0, create: 0, read: 0, rate: 0, credits: 0.42 }],
     turn: subTurn({
       id: 'sub-4',
       userText: '扫描并清理历史构建缓存目录。',

@@ -508,8 +508,36 @@
   font-size: var(--fs-xs);
 }
 .cz-flow__ptag.cz-flow__agent-type { flex: none; margin-left: 0; }
+/* 用时 · token · 花费：弱化小字、等宽数字，运行中每秒跳动不抖 */
+.cz-flow__agent-stats {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.cz-flow__agent-stat + .cz-flow__agent-stat::before {
+  content: '·';
+  margin: 0 5px;
+  opacity: .7;
+}
+.cz-flow__agent-cost { color: var(--text-2); }
+/* 与后面的模型名之间一道细竖线，免得「$0.09 Sonnet 4.6」读成一串 */
+.cz-flow__agent-stats:has(+ .cz-flow__agent-model)::after {
+  content: '';
+  width: 1px;
+  height: 10px;
+  margin-left: var(--sp-2);
+  background: var(--border-strong);
+}
+@container (max-width: 560px) {
+  .cz-flow__agent-tokens { display: none; }
+}
 @container (max-width: 400px) {
-  .cz-flow__agent-model { display: none; }
+  .cz-flow__agent-model,
+  .cz-flow__agent-stats { display: none; }
 }
 .cz-flow__agent-row:hover { background: var(--bg-hover); }
 :root[data-input="keyboard"] .cz-flow__agent-row:focus-visible { outline: none; background: var(--focus-fill); }

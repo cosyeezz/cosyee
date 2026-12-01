@@ -1,6 +1,6 @@
 // 会话流调试页：http://127.0.0.1:5173/?dev=flow
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { PendingPrompt, QueueItem, SessionConfig, SessionMeta, Step, StopInfo, Turn } from '@cosyee/shared';
+import { BUILTIN_PRICES, type PendingPrompt, type QueueItem, type SessionConfig, type SessionMeta, type Step, type StopInfo, type Turn } from '@cosyee/shared';
 import '../styles/tokens.css';
 import { ConversationView } from '../ui/flow/ConversationView';
 import { SessionDock } from '../ui/flow/SessionDock';
@@ -243,6 +243,7 @@ const PANEL_DEMO: Turn = {
 };
 const DEV_FLOW_META: FlowMeta = {
   mcpServers: ['playwright', 'my-docs'],
+  pricing: BUILTIN_PRICES,
   loadSkill: async (name) => ({ name, description: '演示描述', body: `# ${name}\n\n（演示：来自磁盘的 SKILL.md）`, dir: '/demo' }),
 };
 // 调试页示例元信息：演示模型切换与自动压缩分隔提示
