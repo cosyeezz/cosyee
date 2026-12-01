@@ -110,3 +110,18 @@ export function shuffle<T>(items: readonly T[], rand: () => number): T[] {
   }
   return out;
 }
+
+/**
+ * 本周签到进度：上游 week_progress 实测常为全 false，按连续天数补齐本周内连续签到的日子。
+ * 今日已签时 streak 含今天；未签时 streak 截至昨天。
+ */
+export function mergeWeekWithStreak(upstream: boolean[], streakDays: number, checkedToday: boolean, ts: number): boolean[] {
+  const week = upstream.slice(0, 7);
+  while (week.length < 7) week.push(false);
+  const todayIdx = beijingWeekdayIndex(ts);
+  if (checkedToday) week[todayIdx] = true;
+  const streak = Math.max(0, Math.floor(streakDays || 0));
+  const end = checkedToday ? todayIdx : todayIdx - 1;
+  for (let i = end, n = 0; i >= 0 && n < streak; i--, n++) week[i] = true;
+  return week;
+}

@@ -22,6 +22,7 @@ import {
   beijingWeekStartKeyFromDate,
   beijingWeekdayIndex,
   computeAccountIntervalMs,
+  mergeWeekWithStreak,
   computeDayStartMs,
   computeLateStartMs,
   computePreClaimDelayMs,
@@ -345,7 +346,7 @@ export class CheckinService {
     rec.date = today;
     rec.streakDays = status.streak_days;
     rec.totalCredits = status.total_credits;
-    rec.weekProgress = normalizeWeekProgress(status.week_progress);
+    rec.weekProgress = mergeWeekWithStreak(normalizeWeekProgress(status.week_progress), status.streak_days, status.today_checked_in, ts);
 
     if (status.today_checked_in) {
       rec.state = 'checked';
@@ -405,6 +406,7 @@ export class CheckinService {
       rec.streakDays = claim.streak_days > 0 ? claim.streak_days : preStatus.streak_days + 1;
       rec.totalCredits = preStatus.total_credits + earned;
     }
+    rec.weekProgress = mergeWeekWithStreak(week, rec.streakDays ?? 0, true, ts);
 
     this.data.refreshedAt = ts;
     this.lastStatusAt.set(id, ts);
