@@ -316,3 +316,54 @@
 - 仓库是 npm workspaces，不要用 pnpm。
 - 模型能看到的文本（提示词、工具描述、注入内容）里不要出现产品品牌名。
 - 改 UI 的部分要截图对比验收。
+
+## 实测（2026-12）
+
+实验脚本在 `F:\tmp\restart-probe\` 下，未改动仓库。
+
+### claude（主会话与 claude 委派）
+
+钩子：
+
+- PostToolUse 回 `continue: false`：工具跑完后本轮立即结束（result 为 success，`terminal_reason: hook_stopped`）。tool_use / tool_result 成对；resume 正常，模型看得到工具结果和 stopReason（transcript 里记为 `hook_stopped_continuation` 附件）。
+- PreToolUse 只回 `continue: false`：拦不住，工具照样执行。
+- PreToolUse 回 `permissionDecision: deny` + `continue: false`：工具不执行，本轮立即结束；tool_result 为 `is_error`，内容是 deny 理由；resume 后模型知道工具没跑。
+- 只回 deny：模型会换个方式重试。
+
+结论：主会话排空时，新工具走 PreToolUse deny + `continue: false`，在跑的工具等它跑完由 PostToolUse 回 `continue: false`。
+
+interrupt 与杀进程：
+
+- 生成中 interrupt：result 为 `error_during_execution` / `aborted_streaming`，截断文本留在 transcript，resume 正常。
+- 工具中 interrupt：工具被终止，tool_result 文案要求等用户指示；resume 正常，续接消息要明确让模型继续。
+- 直接杀进程：留下孤儿 tool_use；resume 时自动补一条合成 tool_result（结果未知），能正常续接。
+- `taskkill /T /F` 会漏掉已脱离父进程链的子进程（实测漏了 sleep.exe），D5 需要 Job Object。
+
+### codex（app-server，codex-cli 0.172.0）
+
+真实账号额度用尽，模型层换成本地 mock Responses API，app-server、线程、命令执行都是真实进程。
+
+- 杀进程树后 `thread/resume`：能恢复，被杀的轮状态为 `interrupted`；items 至少含 userMessage，commandExecution 是否在内取决于被杀前是否落盘。之后 `turn/start` 正常，模型收到的工具输出是 `aborted`，看不到命令的 stdout。
+- 工具执行中 `turn/interrupt`：**命令不会被终止**。轮次很快以 `turn/completed` + `status: interrupted` 结束，同进程可立即开新轮（模型看到 `aborted by user`）；命令仍跑完，约 20 秒后给原 turnId 补发 `item/completed`（exit 0）。
+- 生成中 `turn/interrupt`：约 36ms 以 `interrupted` 结束，已流出的文本不形成 agentMessage 项。
+
+结论：codex 排空不能靠 `turn/interrupt` 中止工具。在跑的命令要么等它的 `item/completed` 再 interrupt，要么 interrupt 后自己清理命令进程（D5 的 Job Object）。重启续接时要在续接消息里说明上一条命令结果未知。
+
+### codebuddy（ACP）
+
+- `session/load` 能恢复，含被打断的那轮（工具标为 cancelled / session_interrupted）。
+- `session/cancel` 约 0.65 秒终止工具，返回 `stopReason: cancelled`，不再起新工具，同一会话可继续用。
+
+### agy（ACP）
+
+- `session/load` 能恢复，含被打断的那轮（工具标为 failed）。
+- `session/cancel` 约 20ms 终止工具，返回 `cancelled`，之后正常。
+
+### kirocli（ACP，kiro-cli 3.8.0，`--auth-method client`）
+
+- 杀进程树后 `session/load`：能恢复，回放含被打断的那轮；load 时自动补一条 failed 的工具结果（结果未知）。追问时模型如实说明命令被中断、结果未知，不会自行重跑。
+- `session/cancel`：约 16ms 终止工具（命令的副作用没有发生），prompt 返回 `stopReason: cancelled`，之后不再起新工具，同一会话可继续用。
+
+### dsh（ACP）
+
+凭据过期，未测成。按降级方案处理：用原 prompt 加已有输出摘要重跑。脚本 `F:\tmp\restart-probe\acp-dsh\probe.mjs` 已备好，凭据恢复后可补测。
