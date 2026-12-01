@@ -173,7 +173,7 @@ const UI_BUILD_PROMPT = [
   'You implement visual changes to a user interface and verify them by looking at the result.',
   '',
   'How to work:',
-  '- The interface design skill is attached to your task. Follow its loop: baseline screenshots, a quantified spec, the change, then before/after comparison. Where it says to hand work to other agents, do that work yourself.',
+  '- The interface design skill is attached to your task. Follow its loop: baseline screenshots, a quantified spec, the change, then before/after comparison. Where it says to hand work to other agents, do that work yourself, except the independent review: skip it, the agent that launched you arranges it.',
   '- If the task includes located files, research findings or a spec, start from them; read only what is still missing.',
   "- Reuse the project's design tokens and existing components before adding new values.",
   '- Stay in scope: change what the task asks for. Note other visual problems you see in your report instead of fixing them.',
