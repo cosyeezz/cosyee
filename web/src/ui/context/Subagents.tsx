@@ -14,8 +14,10 @@ import { Icon } from '../icons/Icon';
 import { Menu, type MenuEntry } from '../menus/Menu';
 import { LiquidCapsule } from '../motion/LiquidCapsule';
 import { leavingProps } from '../motion/usePresence';
+import { api } from '../../core/api';
 import { Chevron, Fold, Reveal } from './Fold';
 import { Switch } from './Switch';
+import './Subagents.css';
 
 export interface ClaudeAccountModels {
   list: readonly CliModel[] | null;
@@ -612,6 +614,15 @@ export function Subagents({
 }: SubagentsProps) {
   const [open, setOpen] = useState(defaultOpen);
   const [expandedAgents, setExpandedAgents] = useState<ReadonlySet<string>>(() => new Set());
+  // 「忽略本次」已记下的版本（backend → to）：服务端会广播 subagents.changed 刷新，本地同步隐藏保证立刻消失；下次再升级仍会提示
+  const [dismissedProbe, setDismissedProbe] = useState<Partial<Record<DelegateBackendId, string>>>({});
+  const [dismissingProbe, setDismissingProbe] = useState(false);
+  const [dismissProbeError, setDismissProbeError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
   const { config, effective, accounts, defaultAccounts, routeFallbacks } = state;
   const fallback = effective !== config.mode;
 
@@ -776,8 +787,53 @@ export function Subagents({
     ? (defaultStatus.reason ?? '路线不可用')
     : null;
 
-  // 装的 CLI 自上次探测启动成本后升级了的委派后端（只在委派模式提醒）
-  const probeStale = config.mode === 'delegate' ? (state.probeStale ?? []) : [];
+  // 装的 CLI 自上次探测启动成本后升级了的委派后端（只在委派模式提醒；已点「忽略本次」的同版本不再显示）
+  const probeStale = config.mode === 'delegate'
+    ? (state.probeStale ?? []).filter((p) => dismissedProbe[p.backend] !== p.to)
+    : [];
+
+  useEffect(() => {
+    if (probeStale.length === 0 && dismissProbeError) setDismissProbeError(null);
+  }, [probeStale.length, dismissProbeError]);
+
+  const dismissProbeStale = async () => {
+    if (dismissingProbe || probeStale.length === 0) return;
+    const items = probeStale;
+    const backends = [...new Set(items.map((p) => p.backend))];
+    setDismissingProbe(true);
+    setDismissProbeError(null);
+    try {
+      const results = await Promise.allSettled(
+        backends.map(async (backend) => {
+          await api.recordDelegateProbe(backend);
+          return backend;
+        }),
+      );
+      if (!mountedRef.current) return;
+      const okBackends = new Set<DelegateBackendId>();
+      const errs: string[] = [];
+      results.forEach((r, i) => {
+        if (r.status === 'fulfilled') okBackends.add(r.value);
+        else {
+          const msg = r.reason instanceof Error ? r.reason.message : String(r.reason ?? '请求失败');
+          const label = PROBE_BACKEND_LABEL[backends[i]] ?? backends[i];
+          errs.push(backends.length > 1 ? `${label}：${msg}` : msg);
+        }
+      });
+      if (okBackends.size > 0) {
+        setDismissedProbe((prev) => {
+          const next = { ...prev };
+          for (const item of items) {
+            if (okBackends.has(item.backend)) next[item.backend] = item.to;
+          }
+          return next;
+        });
+      }
+      if (errs.length > 0) setDismissProbeError(`忽略失败：${errs.join('；')}`);
+    } finally {
+      if (mountedRef.current) setDismissingProbe(false);
+    }
+  };
 
   // 收起时标题右侧摘要
   const nativeLabel = menuModelLabel(config.native.model, modelList, modelMap);
@@ -921,15 +977,29 @@ export function Subagents({
               <span style={{ display: 'block' }}>
                 工具清单可能变了，可在对话里运行 <code>/cosyee:delegate-probe</code> 重新测量启动成本并调整禁用名单。
               </span>
-              {onStartInNewSession && (
+              <span className="cz-sub__banner-actions">
+                {onStartInNewSession && (
+                  <button
+                    type="button"
+                    className="cz-sub__banner-btn"
+                    onClick={() => onStartInNewSession(`/cosyee:delegate-probe ${[...new Set(probeStale.map((p) => p.backend))].join(' ')}`)}
+                  >
+                    <Icon name="plus" size={12} />
+                    在新会话中探测
+                  </button>
+                )}
                 <button
                   type="button"
-                  className="cz-sub__banner-btn"
-                  onClick={() => onStartInNewSession(`/cosyee:delegate-probe ${[...new Set(probeStale.map((p) => p.backend))].join(' ')}`)}
+                  className="cz-sub__banner-dismiss"
+                  disabled={dismissingProbe}
+                  aria-busy={dismissingProbe || undefined}
+                  onClick={dismissProbeStale}
                 >
-                  <Icon name="plus" size={12} />
-                  在新会话中探测
+                  {dismissingProbe ? '处理中…' : '忽略本次'}
                 </button>
+              </span>
+              {dismissProbeError && (
+                <span className="cz-sub__banner-err" role="alert">{dismissProbeError}</span>
               )}
             </span>
           </div>

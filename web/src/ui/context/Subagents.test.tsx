@@ -10,6 +10,7 @@ import {
   type SubagentState,
   type SubagentTypeInfo,
 } from '@cosyee/shared';
+import { api } from '../../core/api';
 import { mockContextUsage } from '../../mock/shell';
 import { ContextPanel } from './ContextPanel';
 import { resolveAgentTypes, type Subagents } from './Subagents';
@@ -21,6 +22,7 @@ let host: HTMLElement;
 afterEach(() => {
   act(() => root?.unmount());
   host.remove();
+  vi.restoreAllMocks();
 });
 
 const agyList: DelegateModelList = {
@@ -391,6 +393,59 @@ describe('子代理 · 路线可用性标注', () => {
     expect(btn.textContent).toContain('在新会话中探测');
     act(() => btn.click());
     expect(onStartInNewSession).toHaveBeenCalledWith('/cosyee:delegate-probe codex agy');
+  });
+
+  it('CLI 已更新提示的「忽略本次」按钮：对每个后端去重调用接口、处理中禁用、成功后卡片消失，后续升新版本仍提示', async () => {
+    const probeStale = [
+      { backend: 'codex' as const, from: '0.172.0', to: '0.173.0' },
+      { backend: 'agy' as const, from: '1.2', to: '1.3' },
+      { backend: 'codex' as const, from: '0.172.0', to: '0.173.0' },
+    ];
+    const pending: Array<() => void> = [];
+    const probeSpy = vi.spyOn(api, 'recordDelegateProbe').mockImplementation(
+      (backend) => new Promise((resolve) => {
+        pending.push(() => resolve({ ok: true, data: { backend, version: '1.0', at: 1 } }));
+      }),
+    );
+    const p = mount({ state: mkState({ config: cfg, agents: sampleTypes, probeStale }), onStartInNewSession: vi.fn() });
+    const dismissBtn = host.querySelector<HTMLButtonElement>('.cz-sub__banner-dismiss')!;
+    expect(dismissBtn.textContent).toBe('忽略本次');
+
+    // 请求挂起时按钮禁用，再次点击不重复发请求
+    act(() => dismissBtn.click());
+    expect(dismissBtn.disabled).toBe(true);
+    act(() => dismissBtn.click());
+    expect(probeSpy).toHaveBeenCalledTimes(2);
+    expect(probeSpy.mock.calls.map((c) => c[0])).toEqual(['codex', 'agy']);
+
+    await act(async () => {
+      pending.forEach((fn) => fn());
+      await Promise.resolve();
+    });
+    expect(host.querySelector('.cz-sub__banner')).toBeNull();
+
+    // 之后 CLI 再升到更新版本，提示卡应重新出现
+    rerender(p, mkState({
+      config: cfg,
+      agents: sampleTypes,
+      probeStale: [{ backend: 'codex' as const, from: '0.173.0', to: '0.174.0' }],
+    }));
+    expect(host.querySelector('.cz-sub__banner')?.textContent).toContain('Codex 0.173.0 → 0.174.0');
+  });
+
+  it('CLI 已更新提示「忽略本次」请求失败时保留卡片并显示错误提示', async () => {
+    const probeStale = [{ backend: 'codex' as const, from: '0.172.0', to: '0.173.0' }];
+    vi.spyOn(api, 'recordDelegateProbe').mockRejectedValueOnce(new Error('读不到该后端的 CLI 版本'));
+    mount({ state: mkState({ config: cfg, agents: sampleTypes, probeStale }) });
+    const dismissBtn = host.querySelector<HTMLButtonElement>('.cz-sub__banner-dismiss')!;
+    await act(async () => {
+      dismissBtn.click();
+      await Promise.resolve();
+    });
+    const banner = host.querySelector('.cz-sub__banner[role="status"]')!;
+    expect(banner).not.toBeNull();
+    expect(banner.querySelector('.cz-sub__banner-err')?.textContent).toContain('读不到该后端的 CLI 版本');
+    expect(dismissBtn.disabled).toBe(false);
   });
 
   it('退回原生时只有一条警示，同时带默认路线原因与另外的退回原因；原生模式不提示', () => {

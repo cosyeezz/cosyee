@@ -187,6 +187,9 @@ export const api = {
     const qs = q.toString();
     return req<DelegateModelList>('GET', `/api/delegate/models${qs ? '?' + qs : ''}`);
   },
+  /** 记录某个委派后端当前 CLI 版本为已探测（也用于「忽略本次」CLI 更新提示，服务端广播 subagents.changed） */
+  recordDelegateProbe: (backend: DelegateBackendId) =>
+    req<{ ok: true; data: { backend: DelegateBackendId; version: string; at: number } }>('POST', '/api/delegate/agent/probe', { backend }),
   /** 记住模型与思考强度（全局） */
   saveDefaults: (c: SessionConfig) => req<{ ok: true }>('POST', '/api/defaults', { model: c.model, effort: c.effort }),
   account: () => req<Account | null>('GET', '/api/account'),

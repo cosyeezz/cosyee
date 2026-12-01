@@ -1,0 +1,57 @@
+/* 子代理面板独立样式（补充 ContextPanel.css） */
+
+/* CLI 更新提示卡：主按钮与次要「忽略本次」按钮并排对齐 */
+.cz-sub__banner-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+.cz-sub__banner-actions .cz-sub__banner-btn {
+  margin-top: 0;
+}
+.cz-sub__banner-dismiss {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  box-shadow: inset 0 0 0 1px transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background-color 160ms ease,
+    box-shadow 160ms ease,
+    color 160ms ease,
+    opacity 160ms ease,
+    transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.cz-sub__banner-dismiss:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--warn) 10%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warn) 22%, transparent);
+  color: var(--text);
+}
+.cz-sub__banner-dismiss:active:not(:disabled) {
+  background: color-mix(in srgb, var(--warn) 16%, transparent);
+  transform: scale(0.96);
+}
+.cz-sub__banner-dismiss:focus-visible {
+  outline: 2px solid var(--warn);
+  outline-offset: 2px;
+}
+.cz-sub__banner-dismiss:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+.cz-sub__banner-err {
+  display: block;
+  margin-top: 4px;
+  color: var(--danger);
+  font-size: 11px;
+  line-height: 1.4;
+}
