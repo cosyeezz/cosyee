@@ -287,6 +287,62 @@ describe('AgyUsageAdapter', () => {
   });
 });
 
+describe('AgyUsageAdapter 多次请求按前缀缓存规律拆分', () => {
+  const final = (a: AgyUsageAdapter, usage: Record<string, number>) => a.push({ type: 'prompt_response', usage });
+  const sum = (ps: CachePoint[], k: 'input' | 'read' | 'create' | 'output') => ps.reduce((s, p) => s + (p[k] ?? 0), 0);
+
+  it('会话首轮：缓存读落在后续请求上，首次请求不命中（不再按 used 平摊成同一命中率）', () => {
+    const a = new AgyUsageAdapter({ sessionId: 'prefix_1', turnId: 't1', prevTurnLastUsed: null });
+    a.push({ sessionUpdate: 'usage_update', used: 10273, size: 1048576 });
+    a.push({ sessionUpdate: 'usage_update', used: 11198, size: 1048576 });
+    const ps = final(a, { inputTokens: 12865, outputTokens: 692, cachedReadTokens: 7914, cachedWriteTokens: 0, thoughtTokens: 305, totalTokens: 21471 });
+    expect(ps).toHaveLength(2);
+    expect(ps[0]!.read).toBe(0);
+    expect(ps[1]!.read).toBe(7914);
+    expect(ps[0]!.output).toBe(346);
+    expect(ps[1]!.output).toBe(346);
+    // 各点总量与 usage_update 一致
+    expect(ps[0]!.input + ps[0]!.read + ps[0]!.output!).toBe(10273);
+    expect(ps[1]!.input + ps[1]!.read + ps[1]!.output!).toBe(11198);
+    expect(sum(ps, 'input')).toBe(12865);
+    expect(ps.every((p) => p.estimated === true && p.allocated === true)).toBe(true);
+  });
+
+  it('续轮：首次请求以上一轮最后一次总量为先验命中', () => {
+    const a = new AgyUsageAdapter({ sessionId: 'prefix_2', turnId: 't2', prevTurnLastUsed: 17000 });
+    a.push({ sessionUpdate: 'usage_update', used: 17300 });
+    a.push({ sessionUpdate: 'usage_update', used: 17600 });
+    const ps = final(a, { inputTokens: 3900, outputTokens: 200, cachedReadTokens: 30800, cachedWriteTokens: 0, thoughtTokens: 0, totalTokens: 34900 });
+    expect(ps[0]!.read + ps[1]!.read).toBe(30800);
+    expect(ps[0]!.read).toBeGreaterThan(15000);
+    expect(ps[1]!.read).toBeGreaterThan(15000);
+    expect(sum(ps, 'input')).toBe(3900);
+    expect(sum(ps, 'output')).toBe(200);
+  });
+
+  it('合计读超过先验（系统提示词跨会话命中）时多出的部分按剩余容量补给，各项和严格等于合计', () => {
+    const a = new AgyUsageAdapter({ sessionId: 'prefix_3', turnId: 't1', prevTurnLastUsed: null });
+    a.push({ sessionUpdate: 'usage_update', used: 17144 });
+    a.push({ sessionUpdate: 'usage_update', used: 17262 });
+    const ps = final(a, { inputTokens: 4214, outputTokens: 100, cachedReadTokens: 30092, cachedWriteTokens: 0, thoughtTokens: 0, totalTokens: 34406 });
+    expect(ps[0]!.read).toBeGreaterThan(12000);
+    expect(ps[1]!.read).toBeGreaterThan(ps[0]!.read);
+    expect(sum(ps, 'read')).toBe(30092);
+    expect(sum(ps, 'input')).toBe(4214);
+    expect(ps.every((p) => p.input >= 0 && p.read >= 0)).toBe(true);
+  });
+
+  it('三次请求合计读少于先验时按先验缩放，首次请求仍不命中', () => {
+    const a = new AgyUsageAdapter({ sessionId: 'prefix_4', turnId: 't1', prevTurnLastUsed: null });
+    for (const used of [16726, 17719, 18273]) a.push({ sessionUpdate: 'usage_update', used });
+    const ps = final(a, { inputTokens: 37000, outputTokens: 900, cachedReadTokens: 14818, cachedWriteTokens: 0, thoughtTokens: 0, totalTokens: 52718 });
+    expect(ps[0]!.read).toBe(0);
+    expect(sum(ps, 'read')).toBe(14818);
+    expect(sum(ps, 'input')).toBe(37000);
+    expect(sum(ps, 'output')).toBe(900);
+  });
+});
+
 describe('AgyUsageAdapter 新一轮开头重复上报过滤', () => {
   const update = (used: number) => ({ sessionUpdate: 'usage_update', used, size: 1048576 });
   const adapter = (sessionId: string, turnId: string, prevTurnLastUsed?: number | null) =>

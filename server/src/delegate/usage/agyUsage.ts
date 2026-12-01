@@ -8,8 +8,13 @@
 //   是本轮所有请求合计（不含上一轮）；totalTokens = input + cachedRead + cachedWrite + output，output 已含 thought。
 // - 拆分策略：
 //   1. 每条 usage_update（used > 0）先产出一个估算点：input = used、create = 0、read = 0、output = 0、estimated: true；
-//   2. PromptResponse 到达时把本轮合计按各点 used 占比用最大余数法整数化分摊（保证各项之和严格等于本轮合计），用同 id 重发，
-//      保留 estimated 并加 allocated 标记（账本据此直接替换第 1 步的临时值，不能与它取大，否则缓存读会被按 input 多记）；
+//   2. PromptResponse 到达时把本轮合计拆到各点（最大余数法整数化，保证各项之和严格等于本轮合计），用同 id 重发，
+//      保留 estimated 并加 allocated 标记（账本据此直接替换第 1 步的临时值，不能与它取大，否则缓存读会被按 input 多记）。
+//      拆法按前缀缓存的规律（spike 日志实测：每轮首次请求常未命中，后续请求命中量≈上一次请求的总量）：
+//      - output（含 thought）按请求数平均分，每点输入侧容量 = used - output；
+//      - 缓存读先验：第 1 次 = 本会话上一轮最后一次的 used（没有则 0），第 k 次 = 第 k-1 次的 used，均不超过本点容量；
+//        合计读 ≤ 先验总和时按先验占比缩放，超出部分按剩余容量补给各点（系统提示词跨会话命中的情况）；
+//      - 缓存写、input 再按各点剩余容量分摊。不再按 used 占比平摊，否则每次请求的命中率都一样。
 //   3. 本轮只有 1 次请求时分摊结果即精确值，去掉 estimated 标记；
 //   4. 若整轮未收到任何 usage_update 但 PromptResponse 带了 usage，则直接补发 1 个精确点。
 //   被中断的轮次（取消 / 卡死）若拿不到 PromptResponse 的非空合计，就没有本轮合计可拆：第 1 步的估算点原样保留
@@ -64,6 +69,31 @@ function allocate(total: number, weights: readonly number[]): number[] {
   return floors;
 }
 
+/** 同 allocate，但每项不超过 caps[i]；容量不够时溢出部分再按 weights（全 0 则平均）无上限分摊，保证总和严格等于 total */
+function allocateCapped(total: number, weights: readonly number[], caps: readonly number[]): number[] {
+  const n = weights.length;
+  const out = new Array<number>(n).fill(0);
+  let remaining = Math.max(0, Math.round(total));
+  let active = weights.map((_, i) => i).filter((i) => caps[i]! > 0);
+  while (remaining > 0 && active.length > 0) {
+    const w = active.map((i) => weights[i]!);
+    const part = allocate(remaining, w.some((x) => x > 0) ? w : active.map((i) => caps[i]!));
+    remaining = 0;
+    active.forEach((i, k) => {
+      const room = caps[i]! - out[i]!;
+      const give = Math.min(room, part[k]!);
+      out[i]! += give;
+      remaining += part[k]! - give;
+    });
+    active = active.filter((i) => caps[i]! - out[i]! > 0);
+  }
+  if (remaining > 0) {
+    const extra = allocate(remaining, weights);
+    for (let i = 0; i < n; i++) out[i]! += extra[i]!;
+  }
+  return out;
+}
+
 export interface AgyUsageAdapterOptions {
   sessionId: string;
   /** 本次 prompt 的唯一标识；测试可传入固定值 */
@@ -95,6 +125,8 @@ export class AgyUsageAdapter implements UsageAdapter {
   private pendingTools: string[] = [];
   private readonly reasoningById = new Map<string, number>();
   private prevTurnLastUsed: number | null;
+  /** 本轮开始前会话里最后一次请求的总量：本轮第 1 次请求的缓存读先验（前缀可命中的上限） */
+  private readonly prefixSeed: number;
 
   constructor(opts: AgyUsageAdapterOptions) {
     this.sessionId = opts.sessionId;
@@ -106,6 +138,7 @@ export class AgyUsageAdapter implements UsageAdapter {
     } else {
       this.prevTurnLastUsed = lastUsedBySession.get(opts.sessionId) ?? null;
     }
+    this.prefixSeed = this.prevTurnLastUsed ?? 0;
   }
 
   setModel(model: string | null | undefined): void {
@@ -239,15 +272,29 @@ export class AgyUsageAdapter implements UsageAdapter {
       return [next];
     }
 
-    // 多次请求：按各点 used 占比整数化分摊本轮合计，保留 estimated: true、标 allocated。
+    // 多次请求：按前缀缓存规律拆分本轮合计（见文件头），保留 estimated: true、标 allocated。
     // 合计是空的（中断时可能给全 0）就不分摊：allocated 会直接覆盖账本，不能拿 0 盖掉已有估算
     if (totalContext <= 0) return [];
-    const weights = this.entries.map((e) => e.used);
-    const inputs = allocate(totalInput, weights);
-    const creates = allocate(totalCreate, weights);
-    const reads = allocate(totalRead, weights);
-    const outputs = allocate(totalOutput, weights);
-    const thoughts = allocate(totalThought, weights);
+    const n = this.entries.length;
+    const used = this.entries.map((e) => e.used);
+    const even = new Array<number>(n).fill(1);
+    const outputs = allocateCapped(totalOutput, even, used);
+    const thoughts = allocateCapped(totalThought, even, outputs);
+    const caps = used.map((u, i) => Math.max(0, u - outputs[i]!));
+    const prior = caps.map((c, i) => Math.min(c, i === 0 ? this.prefixSeed : used[i - 1]!));
+    const priorSum = prior.reduce((a, b) => a + b, 0);
+    let reads: number[];
+    if (totalRead <= priorSum) {
+      reads = allocateCapped(totalRead, prior, prior);
+    } else {
+      const room = caps.map((c, i) => c - prior[i]!);
+      const extra = allocateCapped(totalRead - priorSum, room, room);
+      reads = prior.map((p, i) => p + extra[i]!);
+    }
+    const left1 = caps.map((c, i) => Math.max(0, c - reads[i]!));
+    const creates = allocateCapped(totalCreate, left1, left1);
+    const left2 = left1.map((c, i) => Math.max(0, c - creates[i]!));
+    const inputs = allocateCapped(totalInput, left2, left2.some((x) => x > 0) ? left2 : used);
 
     const out: CachePoint[] = [];
     for (let i = 0; i < this.entries.length; i++) {
