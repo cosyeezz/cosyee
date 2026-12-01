@@ -45,7 +45,8 @@ const RING_R = 19;
 const RING_CIRC = 2 * Math.PI * RING_R;
 
 function getTodayIndex(): number {
-  return (new Date().getDay() + 6) % 7;
+  // 活动按北京时间计日，周一 = 0 .. 周日 = 6
+  return (new Date(Date.now() + 8 * 3600_000).getUTCDay() + 6) % 7;
 }
 
 function accountInitial(nickname: string): string {
