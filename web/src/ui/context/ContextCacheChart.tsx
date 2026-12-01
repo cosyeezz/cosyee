@@ -1,7 +1,7 @@
-// 上下文与缓存合并走势：
-// 每次 API 请求一根三段堆叠柱（底：读缓存、中：写缓存、顶：未命中），柱高 = 上下文大小；
-// 叠加命中率细折线（右侧 0–100% 刻度），横轴统一按格子中心 PAD_X + slot * (i + 0.5) 对齐；
-// 压缩记录画成竖虚线（after=null 画在最左），悬停显示「压缩 pre→post」；
+// 上下文与缓存上下分区走势：
+// 上区：每次 API 请求一根三段堆叠柱（底：读缓存、中：写缓存、顶：未命中），柱高 = 上下文大小；
+// 下区：命中率细折线（右侧 0–100% 刻度仅属于折线区；creditsOnly / 无命中率时隐藏不留白）；
+// 两区共用横向格子中心 PAD_X + slot * (i + 0.5)，悬停竖线与压缩竖虚线贯穿两区；
 // 保留点击展开增长来源（Reveal 过渡）、键盘导航、「最大增长」按钮、可交互图例与 is-jump 标记。
 import { useEffect, useId, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from 'react';
 import type { CachePoint, CompactMark, Turn } from '@cosyee/shared';
@@ -13,13 +13,20 @@ import { Reveal } from './Fold';
 import { formatTokens } from './formatTokens';
 
 const W = 280;
-const H_FULL = 92;
-const H_COMPACT = 76;
 const PAD_X = 6;
 const PAD_RIGHT_AXIS = 30;
 const PAD_RIGHT_PLAIN = 6;
 const PAD_TOP = 10;
-const PAD_BOTTOM = 10;
+const PAD_BOTTOM = 8;
+/** 堆叠柱绘图区高度（普通 / 紧凑） */
+const BAR_H_FULL = 72;
+const BAR_H_COMPACT = 54;
+/** 柱区与折线区之间的间距 */
+const BAND_GAP_FULL = 10;
+const BAND_GAP_COMPACT = 8;
+/** 命中率折线区高度（普通 / 紧凑） */
+const RATE_H_FULL = 36;
+const RATE_H_COMPACT = 28;
 const DOT_R = 3.5;
 
 /** 比上一次多出这么多 token 就算「打大了」，柱子标警示标记 */
@@ -103,21 +110,26 @@ export function ContextCacheChart({
     }
   }, []);
 
-  const H = compact ? H_COMPACT : H_FULL;
   const hasRate = !creditsOnly && list.some((p) => inputOf(p) > 0);
+  const barH = compact ? BAR_H_COMPACT : BAR_H_FULL;
+  const bandGap = compact ? BAND_GAP_COMPACT : BAND_GAP_FULL;
+  const rateH = compact ? RATE_H_COMPACT : RATE_H_FULL;
+  const barBase = PAD_TOP + barH;
+  const rateTop = barBase + bandGap;
+  const rateBase = rateTop + rateH;
+  const plotBottom = hasRate ? rateBase : barBase;
+  const H = plotBottom + PAD_BOTTOM;
   const padR = hasRate ? PAD_RIGHT_AXIS : PAD_RIGHT_PLAIN;
   const plotW = W - PAD_X - padR;
 
   const geo = useMemo(() => {
     const n = list.length;
-    const innerH = H - PAD_TOP - PAD_BOTTOM;
-    const base = PAD_TOP + innerH;
     const vals = list.map(sizeOf);
     const max = Math.max(1, ...vals);
     const slot = plotW / Math.max(n, 1);
     const bw = Math.max(2, Math.min(14, slot > 3.5 ? slot - 1.5 : slot * 0.85));
     const cx = list.map((_, i) => PAD_X + slot * (i + 0.5));
-    const hs = vals.map((v) => (v > 0 ? Math.max(1.5, (innerH * v) / max) : 0));
+    const hs = vals.map((v) => (v > 0 ? Math.max(1.5, (barH * v) / max) : 0));
     const deltas = vals.map((v, i) => (i === 0 ? 0 : v - vals[i - 1]!));
 
     const segs = list.map((p, i) => {
@@ -132,9 +144,9 @@ export function ContextCacheChart({
     });
 
     const ys = list.map((p) => {
-      if (inputOf(p) <= 0) return null;
+      if (!hasRate || inputOf(p) <= 0) return null;
       const clamped = Math.min(100, Math.max(0, p.rate));
-      return PAD_TOP + innerH * (1 - clamped / 100);
+      return rateTop + rateH * (1 - clamped / 100);
     });
     const pathParts: string[] = [];
     let penDown = false;
@@ -156,11 +168,13 @@ export function ContextCacheChart({
       vals, cx, hs, bw, slot, deltas, segs, ys,
       lineD: rateCount > 1 ? pathParts.join(' ') : '',
       lastRateIdx,
-      base,
-      innerH,
-      midY: PAD_TOP + innerH / 2,
+      barBase,
+      rateTop,
+      rateMid: rateTop + rateH / 2,
+      rateBase,
+      plotBottom,
     };
-  }, [list, H, plotW, creditsOnly]);
+  }, [list, barH, barBase, rateTop, rateH, rateBase, plotBottom, plotW, creditsOnly, hasRate]);
 
   const compactGroups = useMemo<CompactGroup[]>(() => {
     if (!compactions?.length || list.length === 0) return [];
@@ -377,17 +391,8 @@ export function ContextCacheChart({
             </pattern>
           </defs>
 
-          {/* 右侧 0–100% 参考线与刻度 */}
-          {hasRate && (
-            <g className="cz-ctx__cc-axis" aria-hidden="true">
-              <line className="cz-ctx__cc-grid" x1={PAD_X} x2={W - padR} y1={PAD_TOP} y2={PAD_TOP} />
-              <line className="cz-ctx__cc-grid" x1={PAD_X} x2={W - padR} y1={geo.midY} y2={geo.midY} />
-              <text className="cz-ctx__cc-tick" x={W - 1} y={PAD_TOP + 3} textAnchor="end">100%</text>
-              <text className="cz-ctx__cc-tick" x={W - 1} y={geo.midY + 3} textAnchor="end">50%</text>
-              <text className="cz-ctx__cc-tick" x={W - 1} y={geo.base + 2} textAnchor="end">0%</text>
-            </g>
-          )}
-          <line className="cz-ctx__cache-base" x1={PAD_X} x2={W - padR} y1={geo.base} y2={geo.base} />
+          {/* 堆叠柱区底线 */}
+          <line className="cz-ctx__cache-base" x1={PAD_X} x2={W - padR} y1={geo.barBase} y2={geo.barBase} />
 
           {/* 堆叠柱：每根柱三段包在同一 <g> 内整体长出 */}
           {list.map((p, i) => {
@@ -416,7 +421,7 @@ export function ContextCacheChart({
                   <rect
                     className="cz-ctx__cc-seg is-est-only"
                     x={x}
-                    y={geo.base - h}
+                    y={geo.barBase - h}
                     width={geo.bw}
                     height={h}
                     rx={rx}
@@ -426,7 +431,7 @@ export function ContextCacheChart({
               );
             }
 
-            const yRead = geo.base - seg.read;
+            const yRead = geo.barBase - seg.read;
             const yCreate = yRead - seg.create;
             const yInput = yCreate - seg.input;
 
@@ -445,7 +450,7 @@ export function ContextCacheChart({
                   <rect
                     className="cz-ctx__cc-jump-cap"
                     x={x}
-                    y={Math.max(PAD_TOP - 2, geo.base - h - 2)}
+                    y={Math.max(PAD_TOP - 2, geo.barBase - h - 2)}
                     width={geo.bw}
                     height={2}
                     rx={1}
@@ -455,7 +460,7 @@ export function ContextCacheChart({
                   <rect
                     className="cz-ctx__cc-sel-ring"
                     x={x - 1}
-                    y={geo.base - h - 1}
+                    y={geo.barBase - h - 1}
                     width={geo.bw + 2}
                     height={h + 2}
                     rx={rx + 0.5}
@@ -465,25 +470,37 @@ export function ContextCacheChart({
             );
           })}
 
-          {/* 压缩虚线标注：柱子之后自上而下展开 */}
+          {/* 下区：命中率参考线、右侧 0–100% 刻度与底线 */}
+          {hasRate && (
+            <g className="cz-ctx__cc-axis" aria-hidden="true">
+              <line className="cz-ctx__cc-grid" x1={PAD_X} x2={W - padR} y1={geo.rateTop} y2={geo.rateTop} />
+              <line className="cz-ctx__cc-grid" x1={PAD_X} x2={W - padR} y1={geo.rateMid} y2={geo.rateMid} />
+              <line className="cz-ctx__cache-base" x1={PAD_X} x2={W - padR} y1={geo.rateBase} y2={geo.rateBase} />
+              <text className="cz-ctx__cc-tick" x={W - 1} y={geo.rateTop + 3} textAnchor="end">100%</text>
+              <text className="cz-ctx__cc-tick" x={W - 1} y={geo.rateMid + 3} textAnchor="end">50%</text>
+              <text className="cz-ctx__cc-tick" x={W - 1} y={geo.rateBase + 2} textAnchor="end">0%</text>
+            </g>
+          )}
+
+          {/* 压缩虚线标注：贯穿柱区与折线区 */}
           {compactGroups.map((g) => (
             <g
               key={g.key}
               className={`cz-ctx__cc-compact-g${hoverCompact === g.key ? ' is-hover' : ''}`}
               data-testid="cc-compact"
             >
-              <line className="cz-ctx__cc-compact" x1={g.x} x2={g.x} y1={PAD_TOP - 4} y2={geo.base} />
+              <line className="cz-ctx__cc-compact" x1={g.x} x2={g.x} y1={PAD_TOP - 4} y2={geo.plotBottom} />
               <circle className="cz-ctx__cc-compact-dot" cx={g.x} cy={PAD_TOP - 4} r={2.2} />
             </g>
           ))}
 
-          {/* 悬停竖向指示线：translateX 平滑跟随 */}
+          {/* 悬停竖向指示线：贯穿两区，translateX 平滑跟随 */}
           <line
             className={`cz-ctx__cache-cross cz-ctx__cc-cross${hover !== null ? ' is-on' : ''}`}
             x1={0}
             x2={0}
             y1={PAD_TOP}
-            y2={geo.base}
+            y2={geo.plotBottom}
             style={{ transform: `translateX(${lastCrossXRef.current}px)` }}
           />
 

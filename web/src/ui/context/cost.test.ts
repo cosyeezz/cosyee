@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { BUILTIN_PRICES, costTotal, requestCost, type CachePoint, type CompactMark, type SubagentCost, type Turn } from '@cosyee/shared';
+import { BUILTIN_PRICES, costTotal, requestCost, type CachePoint, type SubagentCost, type Turn } from '@cosyee/shared';
 import { formatCredits, formatUsd, inferRunSource, sessionCost } from './cost';
 
 const S45 = 'claude-sonnet-4-5-20250929';
@@ -84,7 +84,6 @@ describe('sessionCost', () => {
     expect(b.requests).toBe(0);
     expect(b.unpriced).toBe(2);
     expect(b.unpricedModels).toEqual(['glm-4.6', '未知模型']);
-    expect(b.next).toBeNull();
   });
 
   it('子代理按 toolUseId、再按 taskId 归到所属轮；找不到的进 other', () => {
@@ -286,41 +285,6 @@ describe('sessionCost：按类别与按模型拆分', () => {
       { side: 'main', model: 'auto', cost: 0, credits: 0.1 },
     ]);
     expect(r.byType[0]!.parts).toEqual({ input: 0, write: 0, read: 0, output: 0 });
-  });
-});
-
-describe('下一次请求预估', () => {
-  it('= 最后一次的输入 + 输出；热缓存按读价、冷缓存按写价，消息历史按读价', () => {
-    const r = sessionCost({
-      table: BUILTIN_PRICES,
-      historyTokens: 60_000,
-      points: [pt({ id: 'a', turn: 0, input: 100, create: 900, read: 99_000, output: 1000 })],
-    });
-    expect(r.next!.prompt).toBe(101_000);
-    expect(r.next!.warm).toBeCloseTo((101_000 * 0.3) / 1e6, 9);
-    expect(r.next!.cold).toBeCloseTo((101_000 * 3.75) / 1e6, 9);
-    expect(r.next!.history).toBeCloseTo((60_000 * 0.3) / 1e6, 9);
-  });
-
-  it('最后一次请求写的是 1 小时缓存时，冷缓存按 write1h 算；不知道消息历史时为 null', () => {
-    const r = sessionCost({ table: BUILTIN_PRICES, points: [pt({ id: 'a', turn: 0, create: 1000, create1h: 1000 })] });
-    expect(r.next!.cold).toBeCloseTo((1000 * 6) / 1e6, 9);
-    expect(r.next!.history).toBeNull();
-  });
-
-  it('最后一次请求之后压缩过：按压缩后的大小', () => {
-    const mark: CompactMark = { id: 'c', turn: 0, trigger: 'auto', pre: 150_000, post: 20_000, durationMs: 1, after: 'a', at: 0 };
-    const r = sessionCost({ table: BUILTIN_PRICES, compactions: [mark], points: [pt({ id: 'a', turn: 0, read: 150_000 })] });
-    expect(r.next!.prompt).toBe(20_000);
-  });
-
-  it('长上下文价按整次输入判断', () => {
-    const r = sessionCost({ table: BUILTIN_PRICES, points: [pt({ id: 'a', turn: 0, read: 200_000, model: 'claude-haiku-5-5' })] });
-    expect(r.next!.warm).toBeCloseTo((200_000 * 0.05) / 1e6, 9);
-  });
-
-  it('没有请求时为 null', () => {
-    expect(sessionCost({ table: BUILTIN_PRICES, points: undefined }).next).toBeNull();
   });
 });
 

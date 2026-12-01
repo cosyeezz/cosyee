@@ -38,10 +38,26 @@ describe('ContextCacheChart', () => {
 
   it('渲染压缩虚线（含 after=null 最左侧）、Kiro 估算柱样式，以及图例高亮交互', () => {
     const el = mount(<ContextCacheChart points={pts} compactions={compactions} />);
+    const svg = el.querySelector('svg.cz-ctx__cc-svg')!;
+    // 普通模式（含命中率）：上区柱高 72 + 间距 10 + 下区折线 36 + 上下边距 18 = 136
+    expect(svg.getAttribute('viewBox')).toBe('0 0 280 136');
+
+    // 上区柱底线在 y=82，下区折线在 y=92..128，互不重叠
+    const bases = [...svg.querySelectorAll('line.cz-ctx__cache-base')].map((l) => Number(l.getAttribute('y1')));
+    expect(bases).toEqual([82, 128]);
+    const grids = [...svg.querySelectorAll('line.cz-ctx__cc-grid')].map((l) => Number(l.getAttribute('y1')));
+    expect(grids).toEqual([92, 110]);
+    const ticks = [...svg.querySelectorAll('text.cz-ctx__cc-tick')];
+    expect(ticks.map((t) => t.textContent)).toEqual(['100%', '50%', '0%']);
+    expect(Number(ticks[0]!.getAttribute('y'))).toBeGreaterThan(bases[0]!);
+
+    // 压缩虚线与悬停竖线贯穿上下两区（到 y=128）
     const compactEls = el.querySelectorAll('[data-testid="cc-compact"]');
     expect(compactEls).toHaveLength(2);
-    // after=null 画在 PAD_X = 6
     expect(compactEls[0]!.querySelector('line')!.getAttribute('x1')).toBe('6');
+    expect(compactEls[0]!.querySelector('line')!.getAttribute('y2')).toBe('128');
+    expect(svg.querySelector('line.cz-ctx__cc-cross')!.getAttribute('y2')).toBe('128');
+
     // 第三根柱为纯 contextTokens 估算样式
     const cols = el.querySelectorAll('.cz-ctx__cc-col');
     expect(cols).toHaveLength(3);
@@ -50,15 +66,31 @@ describe('ContextCacheChart', () => {
     // 点击图例按钮切换筛选高亮
     const readBtn = [...el.querySelectorAll<HTMLButtonElement>('.cz-ctx__cc-leg')].find((b) => b.textContent === '读缓存')!;
     act(() => { readBtn.click(); });
-    expect(el.querySelector('svg.cz-ctx__cc-svg')!.getAttribute('data-hot')).toBe('read');
+    expect(svg.getAttribute('data-hot')).toBe('read');
   });
 
-  it('compact 模式下隐藏最大增长按钮且点击不展开明细', () => {
+  it('compact 模式下上下两区按比例缩小、隐藏最大增长按钮且点击不展开明细', () => {
     const el = mount(<ContextCacheChart points={pts} compact />);
     expect(el.querySelector('.cz-ctx__grow-top')).toBeNull();
     const svg = el.querySelector('svg.cz-ctx__cc-svg') as SVGSVGElement;
-    svg.getBoundingClientRect = () => ({ left: 0, top: 0, width: 280, height: 76, right: 280, bottom: 76, x: 0, y: 0, toJSON: () => ({}) });
+    // compact 模式（含命中率）：上区 54 + 间距 8 + 下区 28 + 上下边距 18 = 108
+    expect(svg.getAttribute('viewBox')).toBe('0 0 280 108');
+    svg.getBoundingClientRect = () => ({ left: 0, top: 0, width: 280, height: 108, right: 280, bottom: 108, x: 0, y: 0, toJSON: () => ({}) });
     act(() => { svg.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 120 })); });
     expect(el.querySelector('[data-testid="ctx-growth"]')).toBeNull();
+  });
+
+  it('creditsOnly 时只画柱区，不留折线区空白', () => {
+    const kiroPts: CachePoint[] = [
+      { id: 'k0', turn: 0, input: 0, create: 0, read: 0, rate: 0, contextTokens: 10_000, credits: 0.3, model: 'auto' },
+      { id: 'k1', turn: 1, input: 0, create: 0, read: 0, rate: 0, contextTokens: 14_000, credits: 0.4, model: 'auto' },
+    ];
+    const el = mount(<ContextCacheChart points={kiroPts} creditsOnly />);
+    const svg = el.querySelector('svg.cz-ctx__cc-svg')!;
+    // 只有柱区：PAD_TOP(10) + BAR_H_FULL(72) + PAD_BOTTOM(8) = 90
+    expect(svg.getAttribute('viewBox')).toBe('0 0 280 90');
+    expect(svg.querySelector('.cz-ctx__cc-axis')).toBeNull();
+    expect(svg.querySelector('.cz-ctx__cc-rate-layer')).toBeNull();
+    expect(svg.querySelector('line.cz-ctx__cc-cross')!.getAttribute('y2')).toBe('82');
   });
 });

@@ -861,7 +861,6 @@ export function Subagents({
     btnRefs.current[next]?.focus();
   };
 
-  const meta = MODE_META[config.mode];
   const effMeta = MODE_META[effective];
   const fallbackText =
     state.fallbackReason
@@ -904,6 +903,7 @@ export function Subagents({
   return (
     <Fold
       title="子代理"
+      tag={<span className="cz-sub__tag" title="对所有会话生效；派发时点名的模型优先">全局</span>}
       className="cz-ctx__agents"
       extra={extra}
       open={open}
@@ -1013,7 +1013,6 @@ export function Subagents({
             style={{ '--sub-dir': dirRef.current } as React.CSSProperties}
           >
             <div className={`cz-sub__card${fallback ? ' is-dim' : ''}`}>
-              <p className="cz-sub__desc">{meta.desc}</p>
               <div className="cz-sub__tools" aria-label="工具状态">
                 {/* 工具开关按实际生效的模式显示：退回原生时这里要和提示条一致 */}
                 <span className={`cz-sub__pill${effMeta.agentToolOn ? ' is-on' : ' is-off'}`}>
@@ -1171,8 +1170,6 @@ export function Subagents({
             )}
           </div>
         </div>
-
-        <p className="cz-ctx__note cz-sub__foot-note">对所有会话生效；派发时点名的模型优先。</p>
       </div>
     </Fold>
   );

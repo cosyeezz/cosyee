@@ -2,8 +2,8 @@
 // 子代理优先取服务端算好的 SubagentCost，运行中或尚未落盘的用 run.cache 实时补齐（按 toolUseId 去重）。
 // 纯函数，面板与测试共用。金额单位：美元。
 import {
-  ZERO_COST, addCost, costTotal, effectivePrices, findPrice, requestCost, uncachedCost,
-  type AccountEntry, type CachePoint, type CompactMark, type DelegateRunRoute, type CostParts, type PriceTable,
+  ZERO_COST, addCost, costTotal, findPrice, requestCost, uncachedCost,
+  type AccountEntry, type CachePoint, type DelegateRunRoute, type CostParts, type PriceTable,
   type SubagentAccountOption, type SubagentConfig, type SubagentCost, type SubagentRun, type Turn, type UsageBilling,
 } from '@cosyee/shared';
 
@@ -60,18 +60,6 @@ export interface TurnCost {
   subRuns: number;
 }
 
-/** 下一次请求的预估：整段上下文都要再送一遍 */
-export interface NextEstimate {
-  /** 下一次请求的输入大小（token） */
-  prompt: number;
-  /** 缓存还热（命中缓存）时约多少钱 */
-  warm: number;
-  /** 缓存过期（全部重新写入缓存）时约多少钱 */
-  cold: number;
-  /** 其中消息历史（压缩能省掉的大头）按命中缓存算约多少钱；不知道消息历史有多大时为 null */
-  history: number | null;
-}
-
 export interface SessionCost {
   /** 合计（主线程 + 子代理） */
   total: number;
@@ -112,7 +100,6 @@ export interface SessionCost {
   turns: TurnCost[];
   /** 找不到所属轮的子代理（如压缩时的摘要代理）的花费 */
   other: CostParts;
-  next: NextEstimate | null;
 }
 
 export interface CostInput {
@@ -120,12 +107,9 @@ export interface CostInput {
   /** 服务端算好的子代理花费；还没取到为 null / undefined */
   subs?: readonly SubagentCost[] | null;
   turns?: readonly Turn[];
-  compactions?: readonly CompactMark[];
   table: PriceTable;
   /** 点里没有模型时用的模型（会话的模型） */
   fallbackModel?: string;
-  /** 当前上下文里消息历史的 token（/context 的 Messages 分类）；不知道为 null */
-  historyTokens?: number | null;
   /** 子代理配置：用于推断实时委派 run 的后端来源与计费方式 */
   subagents?: SubagentConfig | null;
   /** 委派可选账号列表（用于判断 Claude 委派账号是否为 API） */
@@ -135,8 +119,6 @@ export interface CostInput {
   /** 主会话计费方式（用于判断是否混合计费以及哪些来源标「等价」） */
   billing?: UsageBilling;
 }
-
-const M = 1_000_000;
 
 const usageOf = (p: CachePoint, fallbackModel?: string) => ({
   model: p.model ?? fallbackModel,
@@ -510,31 +492,6 @@ export function sessionCost(inp: CostInput): SessionCost {
     creditRequests,
     turns,
     other,
-    next: nextEstimate(points, inp),
-  };
-}
-
-/**
- * 下一次请求的预估：最后一次请求的输入 + 它的输出（会成为下一次的输入）；
- * 最后一次请求之后压缩过，就按压缩后的大小。用最后一次请求的模型和计费方式（fast / 美国境内）。
- */
-function nextEstimate(points: readonly CachePoint[], inp: CostInput): NextEstimate | null {
-  const last = points[points.length - 1];
-  if (!last) return null;
-  const mp = findPrice(inp.table, last.model ?? inp.fallbackModel);
-  if (!mp) return null;
-  const mark = inp.compactions?.[inp.compactions.length - 1];
-  const compacted = mark && mark.after === last.id && mark.post !== null ? mark.post : null;
-  const prompt = compacted ?? last.input + last.create + last.read + (last.output ?? 0);
-  if (prompt <= 0) return null;
-  // 长上下文价按整次请求的输入判断：把 prompt 当作输入传进去
-  const t = effectivePrices(mp, { input: prompt, create: 0, read: 0, fast: last.fast, usGeo: last.usGeo });
-  const history = inp.historyTokens != null && inp.historyTokens >= 0 ? (Math.min(inp.historyTokens, prompt) * t.read) / M : null;
-  return {
-    prompt,
-    warm: (prompt * t.read) / M,
-    cold: (prompt * (last.create1h ? t.write1h : t.write5m)) / M,
-    history,
   };
 }
 

@@ -39,7 +39,7 @@ function openFold(el: HTMLElement, title: string) {
 describe('ContextPanel 空态', () => {
   it('还没有用量数据时面板照常显示：读取中显示加载提示', () => {
     const el = mount(true);
-    expect(el.querySelector('.cz-ctx__title')?.textContent).toBe('上下文');
+    expect(el.querySelector('.cz-ctx__title')).toBeNull();
     expect(el.textContent).toContain('正在读取上下文…');
   });
 
@@ -577,12 +577,13 @@ describe('ContextPanel 用量与花费', () => {
     expect(section(el).textContent).toContain('价格来自内置价格表');
   });
 
-  it('订阅账号标题标「等价 API 价格」；第三方地址加提示', () => {
+  it('订阅账号标题标「等价 API 价格」；第三方地址标「按官方价估算」', () => {
     const el = render(panel({ billing: 'subscription' }));
     expect(section(el).querySelector('.cz-ctx__sub')?.textContent).toBe('用量与花费（等价 API 价格）');
-    expect(section(el).textContent).toContain('订阅账号按额度计费');
+    expect(section(el).textContent).not.toContain('订阅账号按额度计费');
     act(() => root!.render(panel({ billing: 'thirdParty' })));
-    expect(section(el).textContent).toContain('第三方接口地址');
+    expect(section(el).querySelector('.cz-ctx__sub')?.textContent).toBe('用量与花费（按官方价估算）');
+    expect(section(el).textContent).not.toContain('第三方接口地址');
   });
 
   it('官方价格表显示更新时间', () => {
@@ -605,12 +606,9 @@ describe('ContextPanel 用量与花费', () => {
     expect(section(el).querySelector('.cz-ctx__note.is-warn')).toBeNull();
   });
 
-  it('下一次请求预估', () => {
+  it('不显示下一次请求预估', () => {
     const el = render(panel());
-    // 最后一次请求 create 10k → 下一次输入 10k：热 $0.003，冷 $0.0375（显示 $0.04）
-    const next = el.querySelector('[data-testid="cost-next"]')!.textContent!;
-    expect(next).toContain('下一次请求约 $0.003');
-    expect(next).toContain('缓存过期则约 $0.04');
+    expect(el.querySelector('[data-testid="cost-next"]')).toBeNull();
   });
 
   it('悬停显示这一轮的用户消息与明细；点击 / 回车跳到这一轮', () => {
@@ -639,10 +637,11 @@ describe('ContextPanel 用量与花费', () => {
     expect(el.querySelector('[data-testid="cost-tip"]')?.textContent).toContain('本轮压缩了会话（手动）');
   });
 
-  it('子代理花费按轮叠加；还没取到时提示', () => {
+  it('子代理花费按轮叠加；还没取到时在 ⓘ 提示', () => {
     const withSub = [turns[0]!, { ...turns[1]!, subagents: [{ toolUseId: 'tu1', title: '查资料', status: 'done' as const, turn: turn('s', '') }] }];
     const el = render(panel({ turns: withSub }));
-    expect(section(el).textContent).toContain('子代理的花费还在读取');
+    expect(section(el).textContent).not.toContain('子代理的花费还在读取');
+    expect(section(el).querySelector('.cz-ctx__info-tip')?.getAttribute('title')).toContain('子代理的花费还在读取');
     act(() =>
       root!.render(
         panel({
@@ -651,7 +650,7 @@ describe('ContextPanel 用量与花费', () => {
         }),
       ),
     );
-    expect(section(el).textContent).not.toContain('子代理的花费还在读取');
+    expect(section(el).querySelector('.cz-ctx__info-tip')).toBeNull();
     expect(section(el).textContent).toContain('整个会话');
     click(section(el).querySelector('.cz-ctx__usage-sum')!);
     expect(section(el).textContent).toContain('原生子代理');
@@ -687,7 +686,7 @@ describe('ContextPanel 工具', () => {
     expect(rowLabels(el)).toEqual(['Bash', 'Glob', 'Read', 'WebFetch', 'Notebook']);
     expect(toggles(el).map((b) => b.getAttribute('aria-checked'))).toEqual(['true', 'true', 'true', 'false', 'false']);
     expect(el.querySelector('.cz-ctx__tool.is-off .cz-ctx__row-label')?.textContent).toBe('WebFetch');
-    expect([...el.querySelectorAll('.cz-ctx__note')].some((n) => n.textContent?.includes('立即拦截'))).toBe(true);
+    expect([...el.querySelectorAll('.cz-ctx__note')].some((n) => n.textContent?.includes('立即拦截'))).toBe(false);
   });
 
   it('显示工具定义占用（常驻 / 懒加载）与每个工具在本会话的调用次数', () => {
@@ -708,7 +707,9 @@ describe('ContextPanel 工具', () => {
     // 没拿到所有会话的统计：累计显示占位，行内不出累计列
     expect(stats).toContain('累计调用—');
     expect(el.querySelector('.cz-ctx__tool-total')).toBeNull();
-    expect(stats).toContain('分摊估算');
+    expect(stats).not.toContain('分摊估算');
+    const estTok = [...el.querySelectorAll('.cz-ctx__tool .cz-ctx__item-tokens')].find((n) => n.textContent?.startsWith('~'));
+    expect(estTok?.getAttribute('title')).toBe('按定义长度权重从 CLI 合计中分摊估算');
     const calls = Object.fromEntries(
       [...el.querySelectorAll('.cz-ctx__tool')].map((r) => [r.querySelector('.cz-ctx__row-label')!.textContent, r.querySelector('.cz-ctx__tool-calls')!.textContent]),
     );

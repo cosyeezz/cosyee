@@ -35,7 +35,6 @@ export interface UsageStatsOptions {
   turns?: readonly Turn[];
   subs?: readonly SubagentCost[] | null;
   mode?: 'session' | 'subagent';
-  historyTokens?: number | null;
   subagents?: SubagentConfig | null;
   subagentAccounts?: readonly SubagentAccountOption[];
   accounts?: readonly AccountEntry[];
@@ -131,31 +130,27 @@ export function computeUsageStats(track: UsageTrack, opts: UsageStatsOptions): U
         avg: totalIn > 0 ? (totalRead / totalIn) * 100 : null,
       };
 
-  const rawCost = sessionCost({
+  const cost = sessionCost({
     points: track.points,
     turns: opts.turns,
-    compactions: track.compactions,
     subs: opts.subs,
     table: opts.pricing,
     fallbackModel: opts.fallbackModel,
-    historyTokens: opts.historyTokens ?? null,
     subagents: opts.subagents,
     subagentAccounts: opts.subagentAccounts,
     accounts: opts.accounts,
     billing: track.billing,
   });
-  // 子代理不显示「下一次请求预估」
-  const cost: SessionCost = perRequest ? { ...rawCost, next: null } : rawCost;
 
   return { occupancy, trend: points, hitRate, cost, perRequest, creditsOnly };
 }
 
 /** Hook 包装：缓存计算结果 */
 export function useUsageStats(track: UsageTrack, opts: UsageStatsOptions): UsageStats {
-  const { pricing, fallbackModel, turns, subs, mode, historyTokens, subagents, subagentAccounts, accounts } = opts;
+  const { pricing, fallbackModel, turns, subs, mode, subagents, subagentAccounts, accounts } = opts;
   return useMemo(
-    () => computeUsageStats(track, { pricing, fallbackModel, turns, subs, mode, historyTokens, subagents, subagentAccounts, accounts }),
-    [track, pricing, fallbackModel, turns, subs, mode, historyTokens, subagents, subagentAccounts, accounts],
+    () => computeUsageStats(track, { pricing, fallbackModel, turns, subs, mode, subagents, subagentAccounts, accounts }),
+    [track, pricing, fallbackModel, turns, subs, mode, subagents, subagentAccounts, accounts],
   );
 }
 

@@ -2,7 +2,7 @@
 // - 整体卡片：花费、处理量 / 新增量、四色占比条、四项明细（token · 金额）与统计行，点击展开层级树；
 // - 层级视图：主会话 / 子代理 → 来源 → 子代理类型 → 单次调用（逐层 Reveal 展开），点调用打开子代理浮层，点 #n 跳到那一轮；
 // - 模型视图：每个模型一行，列出请求数、四项、命中率与金额；
-// - 下方常驻：每轮花费柱状图、下一次请求预估、价格来源与提示。
+// - 下方常驻：每轮花费柱状图、价格来源与警告。
 // 数据来自 usageTree.ts；estimated > 0 的 token 数字前加「≈」；credits 单独显示，不折算美元、不计入 token 合计。
 import { Fragment, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react';
 import {
@@ -11,6 +11,7 @@ import {
   type SubagentAccountOption, type SubagentConfig, type SubagentCost, type TokenTotals, type Turn,
 } from '@cosyee/shared';
 import { prettyModel } from '../flow/format';
+import { Icon } from '../icons/Icon';
 import { CountUp } from '../motion/CountUp';
 import { LiquidCapsule } from '../motion/LiquidCapsule';
 import { motionOK } from '../motion/reduced';
@@ -35,8 +36,6 @@ export interface UsageSectionProps {
   table: PriceTable;
   /** 点里没带模型时按这个模型算（会话的模型） */
   fallbackModel?: string;
-  /** 当前上下文里消息历史的 token；不知道为 null */
-  historyTokens?: number | null;
   /** CLI result 报告的按模型花费，用来核对价格表 */
   cliCost?: readonly CliModelCost[];
   billing?: Billing;
@@ -89,6 +88,7 @@ const PARTS: readonly { key: 'input' | 'create' | 'read' | 'output'; cost: keyof
 
 const isEstimated = (t: TokenTotals) => (t.estimated ?? 0) > 0;
 const fmtTok = (n: number, est: boolean) => `${est && n > 0 ? '≈' : ''}${formatTokens(n)}`;
+const EST_HINT = '带 ≈ 的数值包含按本轮合计估算的请求';
 
 /** 节点的金额文字：有美元显示美元，只有 credits 显示 credits，都没有（没定价）返回 null，不显示 $0 */
 const amountOf = (n: UsageNode) => (n.cost > 0 ? formatUsd(n.cost) : n.credits > 0 ? formatCredits(n.credits) : null);
@@ -172,7 +172,7 @@ function Parts({ node }: { node: UsageNode }) {
         <span key={p.key} className="cz-ctx__usage-part" data-part={p.key}>
           <i className="cz-ctx__tok-dot" style={{ background: p.color }} />
           <span className="cz-ctx__usage-part-k">{p.label}</span>
-          <span className="cz-ctx__usage-part-v">
+          <span className="cz-ctx__usage-part-v" title={est && node.tokens[p.key] > 0 ? EST_HINT : undefined}>
             {fmtTok(node.tokens[p.key], est)}
             {node.parts[p.cost] > 0 ? ` · ${formatUsd(node.parts[p.cost])}` : ''}
           </span>
@@ -186,10 +186,15 @@ function Parts({ node }: { node: UsageNode }) {
 function RowValues({ node }: { node: UsageNode }) {
   const amount = amountOf(node);
   const processed = processedTokens(node.tokens);
+  const est = isEstimated(node.tokens);
   return (
     <span className="cz-ctx__usage-vals">
       {amount && <span className="cz-ctx__usage-cost">{amount}</span>}
-      {processed > 0 && <span className="cz-ctx__usage-tok">{fmtTok(processed, isEstimated(node.tokens))}</span>}
+      {processed > 0 && (
+        <span className="cz-ctx__usage-tok" title={est ? EST_HINT : undefined}>
+          {fmtTok(processed, est)}
+        </span>
+      )}
     </span>
   );
 }
@@ -312,9 +317,11 @@ function RunRow({ node, index, level, ctx }: { node: UsageNode; index: number; l
       >
         <span className="cz-ctx__usage-run-main">
           <span className="cz-ctx__usage-run-title">{title}</span>
-          {meta && <span className="cz-ctx__usage-run-sub">{meta}</span>}
+          {meta && <span className="cz-ctx__usage-run-sub" title={est && added > 0 ? EST_HINT : undefined}>{meta}</span>}
         </span>
-        <span className="cz-ctx__usage-run-val">{amountOf(node) ?? (processed > 0 ? fmtTok(processed, est) : '')}</span>
+        <span className="cz-ctx__usage-run-val" title={est && !amountOf(node) && processed > 0 ? EST_HINT : undefined}>
+          {amountOf(node) ?? (processed > 0 ? fmtTok(processed, est) : '')}
+        </span>
       </button>
       {opens && jumps && (
         <button
@@ -342,7 +349,9 @@ function ModelRow({ row, index }: { row: UsageModelRow; index: number }) {
         <span className="cz-ctx__tok-model-name" title={row.model}>{name}</span>
         <span className="cz-ctx__tok-model-right">
           {row.processed > 0 && (
-            <CountUp className="cz-ctx__tok-model-val" value={row.processed} format={(n) => fmtTok(n, est)} play={false} />
+            <span title={est ? EST_HINT : undefined}>
+              <CountUp className="cz-ctx__tok-model-val" value={row.processed} format={(n) => fmtTok(n, est)} play={false} />
+            </span>
           )}
           {credits > 0 && <span className="cz-ctx__tok-credits">{formatCredits(credits)}</span>}
           {row.cost !== null && <span className="cz-ctx__usage-model-cost">{formatUsd(row.cost)}</span>}
@@ -351,7 +360,7 @@ function ModelRow({ row, index }: { row: UsageModelRow; index: number }) {
       <div className="cz-ctx__tok-model-sub">
         <span>{row.totals.requests} 次请求</span>
         {row.hitRate !== null && <span>命中 {formatPercent(row.hitRate)}</span>}
-        {row.added > 0 && <span>新增 {fmtTok(row.added, est)}</span>}
+        {row.added > 0 && <span title={est ? EST_HINT : undefined}>新增 {fmtTok(row.added, est)}</span>}
       </div>
       {row.processed > 0 && <TokenBar totals={row.totals} compact />}
       {row.processed > 0 && (
@@ -360,7 +369,9 @@ function ModelRow({ row, index }: { row: UsageModelRow; index: number }) {
             <span key={p.key} className="cz-ctx__tok-part">
               <i className="cz-ctx__tok-dot" style={{ background: p.color }} />
               <span className="cz-ctx__tok-part-k">{p.label}</span>
-              <span className="cz-ctx__tok-part-v">{fmtTok(row.totals[p.key], est)}</span>
+              <span className="cz-ctx__tok-part-v" title={est && row.totals[p.key] > 0 ? EST_HINT : undefined}>
+                {fmtTok(row.totals[p.key], est)}
+              </span>
             </span>
           ))}
         </div>
@@ -377,7 +388,6 @@ export function UsageSection({
   subs,
   table,
   fallbackModel,
-  historyTokens = null,
   cliCost,
   billing = 'api',
   subagents,
@@ -401,22 +411,25 @@ export function UsageSection({
         snapshot,
         points,
         turns,
-        compactions,
         subs,
         table,
         fallbackModel,
-        historyTokens,
         subagents,
         subagentAccounts,
         accounts,
         billing,
       }),
-    [snapshot, points, turns, compactions, subs, table, fallbackModel, historyTokens, subagents, subagentAccounts, accounts, billing],
+    [snapshot, points, turns, subs, table, fallbackModel, subagents, subagentAccounts, accounts, billing],
   );
   const mismatches = useMemo(() => (cliCost?.length ? cliCostMismatches(table, cliCost) : []), [table, cliCost]);
 
   const c = tree.cost;
-  const title = billing === 'subscription' && !c.mixedBilling ? '用量与花费（等价 API 价格）' : '用量与花费';
+  const title =
+    !c.mixedBilling && billing === 'subscription'
+      ? '用量与花费（等价 API 价格）'
+      : !c.mixedBilling && billing === 'thirdParty'
+        ? '用量与花费（按官方价估算）'
+        : '用量与花费';
 
   const treeShown = !tree.empty && view === 'tree' && prefs.open;
   const treeId = useId();
@@ -438,6 +451,14 @@ export function UsageSection({
 
   const hasUncachedSubs = (turns ?? []).some((t) => t.subagents.some((r) => !r.cache?.length));
   const other = costTotal(c.other);
+  const infoTips: string[] = [];
+  if (c.credits > 0) {
+    infoTips.push(`Kiro CLI 委派 ${c.creditRequests} 轮共用 ${formatCredits(c.credits)}，按 Kiro 月额度计，不折算成美元、不计入合计`);
+  }
+  if (hasUncachedSubs && subs == null) infoTips.push('子代理的花费还在读取，暂未计入');
+  if (other > 0) infoTips.push(`其中 ${formatUsd(other)} 来自不属于某一轮的子代理（如压缩摘要），只计入合计`);
+  if (c.mixedBilling) infoTips.push('订阅账号部分按等价 API 价格计');
+
   const notes: { key: string; text: string; warn?: boolean }[] = [];
   if (mismatches.length > 0) {
     const m = mismatches[0]!;
@@ -449,21 +470,6 @@ export function UsageSection({
   }
   if (c.unpriced > 0) {
     notes.push({ key: 'unpriced', warn: true, text: `${c.unpriced} 次请求的模型不在价格表里（${c.unpricedModels.join('、')}），没有计入` });
-  }
-  if (c.credits > 0) {
-    notes.push({
-      key: 'credits',
-      text: `Kiro CLI 委派 ${c.creditRequests} 轮共用 ${formatCredits(c.credits)}，按 Kiro 月额度计，不折算成美元、不计入合计`,
-    });
-  }
-  if (hasUncachedSubs && subs == null) notes.push({ key: 'subs', text: '子代理的花费还在读取，暂未计入' });
-  if (other > 0) notes.push({ key: 'other', text: `其中 ${formatUsd(other)} 来自不属于某一轮的子代理（如压缩摘要），只计入合计` });
-  if (c.mixedBilling) {
-    notes.push({ key: 'bill', text: '订阅账号部分按等价 API 价格计' });
-  } else if (billing === 'subscription') {
-    notes.push({ key: 'bill', text: '订阅账号按额度计费，不按 token 扣钱；这里是同样用量按 API 价格算的金额。' });
-  } else if (billing === 'thirdParty') {
-    notes.push({ key: 'bill', text: '当前账号使用第三方接口地址，这里按 Anthropic 官方价估算，实际以服务商账单为准。' });
   }
   notes.push({
     key: 'src',
@@ -486,10 +492,25 @@ export function UsageSection({
     onOpenSubagent,
   };
 
+  const processed = processedTokens(totals);
+  const added = addedTokens(totals);
+
   return (
     <section className="cz-ctx__section cz-ctx__usage cz-ctx__cost" aria-label={title}>
       <div className="cz-ctx__cost-top">
-        <h3 className="cz-ctx__sub">{title}</h3>
+        <div className="cz-ctx__cost-title">
+          <h3 className="cz-ctx__sub">{title}</h3>
+          {infoTips.length > 0 && (
+            <span
+              className="cz-ctx__info-tip"
+              title={infoTips.join('\n')}
+              aria-label={infoTips.join('；')}
+              tabIndex={0}
+            >
+              <Icon name="info" size={12} />
+            </span>
+          )}
+        </div>
         {!tree.empty && (
           <div className="cz-ctx__cost-seg" role="tablist" aria-label="用量与花费视图">
             <LiquidCapsule activeKey={view} selector=".cz-ctx__cost-opt.is-active" axis="x" />
@@ -529,19 +550,22 @@ export function UsageSection({
                 </span>
                 <span className="cz-ctx__usage-sum-right">
                   <span className="cz-ctx__usage-sum-nums">
-                    <span title="处理量 = 读缓存 + 写缓存 + 未命中 + 输出">
+                    <span title={est && processed > 0 ? `处理量 = 读缓存 + 写缓存 + 未命中 + 输出\n${EST_HINT}` : '处理量 = 读缓存 + 写缓存 + 未命中 + 输出'}>
                       <CountUp
                         className="cz-ctx__usage-sum-proc"
                         testId="usage-processed"
-                        value={processedTokens(totals)}
+                        value={processed}
                         format={(n) => fmtTok(n, est)}
                         play={intro}
                         duration={1000}
                         delay={240}
                       />
                     </span>
-                    <span className="cz-ctx__usage-sum-added" title="新增量 = 未命中 + 写缓存 + 输出">
-                      新增 {fmtTok(addedTokens(totals), est)}
+                    <span
+                      className="cz-ctx__usage-sum-added"
+                      title={est && added > 0 ? `新增量 = 未命中 + 写缓存 + 输出\n${EST_HINT}` : '新增量 = 未命中 + 写缓存 + 输出'}
+                    >
+                      新增 {fmtTok(added, est)}
                     </span>
                   </span>
                   <Chevron open={treeShown} size={12} />
@@ -579,21 +603,6 @@ export function UsageSection({
           )}
 
           <CostChart turns={c.turns} flow={turns} compactions={compactions} intro={intro} onJump={onJumpTurn} />
-
-          {c.next && (
-            <div className="cz-ctx__cost-next" data-testid="cost-next">
-              <div>
-                下一次请求约 <b>{formatUsd(c.next.warm)}</b>
-                <span className="cz-ctx__cost-dim">（输入 {formatTokens(c.next.prompt)}；缓存过期则约 {formatUsd(c.next.cold)}）</span>
-              </div>
-              {c.next.history !== null && c.next.warm > 0 && c.next.history > 0 && (
-                <div className="cz-ctx__cost-dim">
-                  其中消息历史约 {formatUsd(c.next.history)}（{formatPercent((c.next.history / c.next.warm) * 100)}），压缩会话能省下大部分
-                </div>
-              )}
-            </div>
-          )}
-          {est && <p className="cz-ctx__note">带「≈」的数值包含按本轮合计估算的请求。</p>}
         </>
       )}
       {notes.map((n) => (

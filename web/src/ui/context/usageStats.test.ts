@@ -32,8 +32,6 @@ describe('computeUsageStats', () => {
     ]);
     expect(stats.hitRate.now).toBe(75);
     expect(stats.hitRate.avg).toBeCloseTo((15_000 / 21_200) * 100, 6);
-    // 子代理不显示下一次请求预估
-    expect(stats.cost.next).toBeNull();
     expect(stats.cost.total).toBeGreaterThan(0);
   });
 

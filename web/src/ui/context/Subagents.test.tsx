@@ -105,12 +105,17 @@ describe('子代理 · 原生与委派切换', () => {
     expect(sub.textContent).toContain('子代理');
     expect(sub.previousElementSibling!.textContent).toContain('MCP');
     expect(fold().getAttribute('aria-expanded')).toBe('false');
-    expect(fold().textContent).toBe('子代理原生 · Sonnet 5.5');
+    expect(fold().textContent).toBe('子代理全局原生 · Sonnet 5.5');
+    expect(fold().querySelector('.cz-sub__tag')?.getAttribute('title')).toBe('对所有会话生效；派发时点名的模型优先');
     expect(host.querySelector('[role="radiogroup"]')).toBeNull();
 
     act(() => fold().click());
     expect(fold().getAttribute('aria-expanded')).toBe('true');
     expect(radios().map((r) => r.textContent)).toEqual(['原生', '委派']);
+    expect(radios()[0]?.getAttribute('title')).toContain('Agent 工具');
+    expect(radios()[1]?.getAttribute('title')).toContain('委派工具');
+    expect(host.querySelector('.cz-sub__desc')).toBeNull();
+    expect(host.querySelector('.cz-sub__foot-note')).toBeNull();
     expect(host.querySelector('.cz-sub__acct')?.textContent).toBe('账号：跟随主会话账号');
     expect(host.textContent).toContain('Agent 工具 开');
     expect(host.textContent).toContain('委派工具 关');
@@ -192,7 +197,7 @@ describe('子代理 · 原生与委派切换', () => {
         fallbackReason: '委派工具已在工具面板停用',
       }),
     }, false);
-    expect(fold().textContent).toBe('子代理已退回原生 · Sonnet 5.5');
+    expect(fold().textContent).toBe('子代理全局已退回原生 · Sonnet 5.5');
     act(() => fold().click());
     expect(host.querySelector('.cz-sub__banner')?.textContent).toContain('委派工具已在工具面板停用');
     expect(host.textContent).toContain('Agent 工具 开');

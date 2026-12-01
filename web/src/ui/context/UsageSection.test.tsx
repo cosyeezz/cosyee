@@ -78,7 +78,8 @@ describe('UsageSection', () => {
     expect(el.querySelector('[data-testid="cost-total"]')?.textContent).toBe('$0.80');
     expect(el.querySelector('.cz-ctx__cache-sub')?.textContent).toBe('整个会话');
     expect(el.querySelector('.cz-ctx__sub')?.textContent).toBe('用量与花费');
-    expect(el.textContent).toContain('订阅账号部分按等价 API 价格计');
+    expect(el.textContent).not.toContain('订阅账号部分按等价 API 价格计');
+    expect(el.querySelector('.cz-ctx__info-tip')?.getAttribute('title')).toContain('订阅账号部分按等价 API 价格计');
     expect(card(el).getAttribute('aria-expanded')).toBe('false');
     expect(el.querySelector('[role="tree"]')).toBeNull();
     // 四项明细带金额（取代旧「按类别」）
@@ -155,7 +156,9 @@ describe('UsageSection', () => {
     const onJumpTurn = vi.fn();
     const el = render({ points: tokPoints, turns: tokTurns, subs: tokSubs, onOpenSubagent, onJumpTurn });
     expect(el.querySelector('[data-testid="usage-processed"]')?.textContent).toBe('≈15.9k');
-    expect(el.textContent).toContain('带「≈」的数值包含按本轮合计估算的请求');
+    expect(el.textContent).not.toContain('带「≈」的数值包含按本轮合计估算的请求');
+    expect(el.querySelector('[data-testid="usage-processed"]')?.parentElement?.getAttribute('title')).toContain('带 ≈ 的数值包含按本轮合计估算的请求');
+    expect(el.querySelector('.cz-ctx__usage-sum-added')?.getAttribute('title')).toContain('带 ≈ 的数值包含按本轮合计估算的请求');
     click(card(el));
     expect(el.querySelector('[data-testid="usage-main"]')?.textContent).toContain('10.5k');
     expect(el.querySelector('[data-testid="usage-subs"]')?.textContent).toContain('≈5.4k');

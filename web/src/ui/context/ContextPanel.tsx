@@ -240,10 +240,11 @@ export function ContextPanel({
   if (!usage) {
     return (
       <div className="cz-ctx">
-        <div className="cz-ctx__head">
-          <h2 className="cz-ctx__title">上下文</h2>
-          <div className="cz-ctx__head-actions">{collapseBtn}</div>
-        </div>
+        {collapseBtn && (
+          <div className="cz-ctx__head">
+            <div className="cz-ctx__head-actions">{collapseBtn}</div>
+          </div>
+        )}
         <div className="cz-ctx__empty">
           <div className="cz-ctx__empty-text">{loading ? '正在读取上下文…' : '暂无上下文数据'}</div>
           <button type="button" className="cz-ctx__btn" onClick={onRefresh} disabled={loading}>
@@ -262,7 +263,6 @@ export function ContextPanel({
   const toolList = toolRows(activeInitTools, usage.disabledTools);
   const toolTok = toolTokenSummary(usage);
   const toolTokOf = new Map((usage.toolTokens ?? []).map((t) => [t.name, t]));
-  const hasEstimatedTools = (usage.toolTokens ?? []).some((t) => t.estimated === true);
   const toolGroups = usage.toolLoad ? groupToolRows(toolList, usage.toolLoad) : null;
   // Cosyee 自带工具（mcp__cosyee__*）挂在 cosyee 这台 MCP 服务器下：定义原文与 token 从那里取
   const cosyeeDefs = new Map<string, ContextMcpServer['tools'][number]>(
@@ -291,14 +291,6 @@ export function ContextPanel({
 
   return (
     <div className={`cz-ctx${loading ? ' is-loading' : ''}${waking ? ' is-waking' : ''}${stale ? ' is-stale' : ''}`} aria-busy={stale || undefined}>
-      <div className="cz-ctx__head">
-        <h2 className="cz-ctx__title">上下文</h2>
-        <div className="cz-ctx__head-actions">
-          {refreshBtn}
-          {collapseBtn}
-        </div>
-      </div>
-
       <div className="cz-ctx__body">
         {(usage.profileStale || subagents?.state.sessionStale) && (
           <div className="cz-ctx__stale-banner" role="status">
@@ -317,9 +309,15 @@ export function ContextPanel({
         )}
         {/* 概览 */}
         <section className="cz-ctx__overview">
-          <CountUp className="cz-ctx__percent" value={usage.percent} format={formatPercent} play={waking} duration={1000} />
-          <div className="cz-ctx__used">
-            <CountUp value={usage.usedTokens} format={formatTokens} play={waking} duration={1000} /> / {formatTokens(usage.totalTokens)}
+          <div className="cz-ctx__overview-nums">
+            <CountUp className="cz-ctx__percent" value={usage.percent} format={formatPercent} play={waking} duration={1000} />
+            <div className="cz-ctx__used">
+              <CountUp value={usage.usedTokens} format={formatTokens} play={waking} duration={1000} /> / {formatTokens(usage.totalTokens)}
+            </div>
+          </div>
+          <div className="cz-ctx__head-actions">
+            {refreshBtn}
+            {collapseBtn}
           </div>
         </section>
 
@@ -352,7 +350,6 @@ export function ContextPanel({
           subs={subCosts}
           table={pricing}
           fallbackModel={model}
-          historyTokens={usage.categories.find((c) => c.name.trim().toLowerCase().includes('message'))?.tokens ?? null}
           cliCost={cliCost}
           billing={billing}
           subagents={subagents?.state.config}
@@ -456,12 +453,10 @@ export function ContextPanel({
             resident={toolTok.resident}
             deferred={toolTok.deferred}
             perTool={toolTokOf.size > 0}
-            estimated={hasEstimatedTools}
             session={sessionCalls}
             all={allCalls}
             sessions={toolStats?.sessions ?? 0}
           />
-          <p className="cz-ctx__note">修改后可在底部选择「新会话生效」或「实时生效」（实时生效立即拦截调用，下次压缩后释放占用）。</p>
           {usage.resetPending && (
             <p className="cz-ctx__note cz-ctx__note--pending" role="status">部分修改将在下次压缩后重建会话时生效</p>
           )}
@@ -555,6 +550,7 @@ export function ContextPanel({
               type="button"
               className="cz-ctx__confirm-btn is-accent"
               disabled={toolDraft.busy}
+              title="实时生效立即拦截调用，下次压缩后释放占用"
               onClick={() => toolDraft.onCommit('live')}
             >
               实时生效
@@ -1426,25 +1422,25 @@ function toolTokenSummary(usage: ContextUsage): { resident: number | null; defer
 
 /** 工具列表上方的统计：定义占用（常驻 / 懒加载）与调用次数（本会话 / 所有会话累计） */
 function ToolStats({
-  resident, deferred, perTool, estimated, session, all, sessions,
+  resident, deferred, perTool, session, all, sessions,
 }: {
   resident: number | null;
   deferred: number | null;
   perTool: boolean;
-  estimated: boolean;
   session: number;
   /** 所有会话累计；取不到为 null */
   all: number | null;
   sessions: number;
 }) {
+  const noPerToolSuffix = !perTool ? '；暂无单工具 token 数据' : '';
   return (
     <div className="cz-ctx__tool-stats">
       <dl>
-        <div title="每次请求都随提示词发送的内置工具定义（CLI 精确合计）">
+        <div title={`每次请求都随提示词发送的内置工具定义（CLI 精确合计）${noPerToolSuffix}`}>
           <dt>常驻占用</dt>
           <dd>{resident === null ? '—' : formatTokens(resident)}</dd>
         </div>
-        <div title="平时只列名字（几乎不占上下文），模型用 ToolSearch 加载后才放入完整定义（CLI 精确合计）">
+        <div title={`平时只列名字（几乎不占上下文），模型用 ToolSearch 加载后才放入完整定义（CLI 精确合计）${noPerToolSuffix}`}>
           <dt>懒加载</dt>
           <dd>{deferred === null ? '—' : formatTokens(deferred)}</dd>
         </div>
@@ -1457,11 +1453,6 @@ function ToolStats({
           <dd>{all === null ? '—' : `${formatCount(all)} 次`}</dd>
         </div>
       </dl>
-      {estimated ? (
-        <p className="cz-ctx__note">带 ~ 的单工具 token 按定义长度权重从 CLI 合计中分摊估算；Cosyee 自带工具为精确值。</p>
-      ) : (
-        !perTool && <p className="cz-ctx__note">暂无单工具 token 数据，上方常驻 / 懒加载为 CLI 报告的合计。</p>
-      )}
     </div>
   );
 }
@@ -1573,7 +1564,11 @@ function ToolGroupSection({
         <Chevron open={open} size={12} />
         <span className="cz-ctx__tgrp-title">{meta.title}</span>
         <span className="cz-ctx__tgrp-count">{countLabel}</span>
-        {tokenLabel && <span className="cz-ctx__tgrp-tok">{tokenLabel}</span>}
+        {tokenLabel && (
+          <span className="cz-ctx__tgrp-tok" title={anyEstimated ? '按定义长度权重从 CLI 合计中分摊估算' : undefined}>
+            {tokenLabel}
+          </span>
+        )}
       </button>
       {tip.node}
       <Reveal open={open} id={bodyId}>
@@ -1772,7 +1767,10 @@ function ToolItem({
         </span>
       )}
       {showTokenCol && (
-        <span className={`cz-ctx__item-tokens${tok === null ? ' is-empty' : ''}`}>
+        <span
+          className={`cz-ctx__item-tokens${tok === null ? ' is-empty' : ''}`}
+          title={tok !== null && isEstimated ? '按定义长度权重从 CLI 合计中分摊估算' : undefined}
+        >
           {tok === null ? '—' : `${isEstimated ? '~' : ''}${formatTokens(tok)}`}
         </span>
       )}

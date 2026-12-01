@@ -48,9 +48,11 @@ export function Chevron({ open, size = 14 }: { open: boolean; size?: number }) {
 }
 
 export function Fold({
-  title, dot, count, extra, open, onToggle, className, children,
+  title, tag, dot, count, extra, open, onToggle, className, children,
 }: {
   title: string;
+  /** 标题旁的小标签（如「全局」） */
+  tag?: ReactNode;
   /** 标题旁的强调色小圆点（如自我优化有对象达到阈值） */
   dot?: boolean;
   /** 条目数；0 时不可展开。不传则不显示数字、总能展开 */
@@ -113,6 +115,7 @@ export function Fold({
       >
         <Chevron open={shown} />
         <span className="cz-ctx__fold-title">{title}</span>
+        {tag}
         {dot && <span className="cz-ctx__fold-dot" aria-hidden="true" />}
         {extra && count !== 0 && <span className="cz-ctx__fold-extra" title={extra}>{extra}</span>}
         {count !== undefined && <span className="cz-ctx__fold-count">{count}</span>}
