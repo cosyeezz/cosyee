@@ -56,7 +56,8 @@ export class Vad {
       strictStartMs: 250,
       strictMultiplier: 2,
       hysteresis: 0.6,
-      endMs: 1300,
+      // 思考、换气的停顿常超过一两秒，安静满 5 秒才算说完，避免一句话被切成几段送去识别
+      endMs: 5000,
       minSpeechMs: 350,
       preRollMs: 400,
       maxMs: 180_000,

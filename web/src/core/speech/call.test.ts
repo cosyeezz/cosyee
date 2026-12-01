@@ -59,7 +59,7 @@ const frame = (amp: number) => Float32Array.from({ length: 1600 }, (_, i) => amp
 const say = (amp = 0.3, speechFrames = 10) => {
   for (let i = 0; i < 5; i++) h.onFrame!(frame(0.002));
   for (let i = 0; i < speechFrames; i++) h.onFrame!(frame(amp));
-  for (let i = 0; i < 16; i++) h.onFrame!(frame(0.002));
+  for (let i = 0; i < 51; i++) h.onFrame!(frame(0.002)); // 结尾静音 5.1s，越过 5s 断句
 };
 const flush = () => new Promise((r) => setTimeout(r, 0));
 
@@ -142,7 +142,7 @@ describe('全双工通话模式', () => {
     for (let i = 0; i < 4; i++) h.onFrame!(frame(0.3));
     expect(h.stop).toHaveBeenCalledTimes(1);
     expect(call.getState().user).toBe('talking');
-    for (let i = 0; i < 16; i++) h.onFrame!(frame(0.002));
+    for (let i = 0; i < 51; i++) h.onFrame!(frame(0.002)); // 结尾静音 5.1s，越过 5s 断句
     await flush();
     expect(send).toHaveBeenCalledWith('等下，改成用 vitest');
   });

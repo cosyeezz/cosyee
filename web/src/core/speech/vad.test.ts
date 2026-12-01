@@ -20,10 +20,10 @@ describe('Vad', () => {
     expect(feed(v, 0.002, 1000)).toEqual([]);
     expect(feed(v, 0.3, 1500)).toEqual([]);
     expect(v.active).toBe(true);
-    const outs = feed(v, 0.002, 1500);
+    const outs = feed(v, 0.002, 5500);
     expect(outs).toHaveLength(1);
     const ms = (outs[0]!.length * FRAME * 1000) / RATE;
-    expect(ms).toBeGreaterThanOrEqual(1500 + 1300); // 说话 + 结尾静音
+    expect(ms).toBeGreaterThanOrEqual(1500 + 5000); // 说话 + 结尾静音
     expect(v.active).toBe(false);
   });
 
@@ -35,13 +35,14 @@ describe('Vad', () => {
     expect(v.active).toBe(false);
   });
 
-  it('说话中间短暂停顿不会切断', () => {
+  it('说话中间停顿不满 5 秒不会切断', () => {
     const v = new Vad({ rate: RATE });
     feed(v, 0.002, 500);
     feed(v, 0.3, 800);
-    expect(feed(v, 0.002, 700)).toEqual([]);
+    expect(feed(v, 0.002, 4500)).toEqual([]);
+    expect(v.active).toBe(true);
     feed(v, 0.3, 800);
-    expect(feed(v, 0.002, 1500)).toHaveLength(1);
+    expect(feed(v, 0.002, 5500)).toHaveLength(1);
   });
 
   it('滞回：进入说话态后，介于 0.6× 与 1× 之间的轻声字尾仍维持说话', () => {
@@ -56,11 +57,11 @@ describe('Vad', () => {
     // 正常开口进入说话态
     feed(v, 0.05, 400);
     expect(v.active).toBe(true);
-    // 随后持续 2000ms 的轻声（高于滞回阈值），不应在 1300ms 处被切断
-    expect(feed(v, 0.014, 2000)).toEqual([]);
+    // 随后持续 6000ms 的轻声（高于滞回阈值），不应在 5000ms 处被切断
+    expect(feed(v, 0.014, 6000)).toEqual([]);
     expect(v.active).toBe(true);
     // 真正静音后才结束
-    expect(feed(v, 0.002, 1500)).toHaveLength(1);
+    expect(feed(v, 0.002, 5500)).toHaveLength(1);
   });
 
   it('严格模式：需要更高阈值与更长开始时间，且不污染底噪估计', () => {
@@ -88,7 +89,7 @@ describe('Vad', () => {
     const first = feed(v, 0.3, 4000);
     expect(first).toHaveLength(1);
     // 后续继续说并停顿，能收到第二段
-    const second = [...feed(v, 0.3, 1000), ...feed(v, 0.002, 1500)];
+    const second = [...feed(v, 0.3, 1000), ...feed(v, 0.002, 5500)];
     expect(second).toHaveLength(1);
   });
 });
