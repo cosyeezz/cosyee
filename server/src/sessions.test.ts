@@ -129,7 +129,8 @@ describe('Sessions', () => {
     const a = await sessions.historyVersioned(SID, CWD);
     expect(a.entries).toEqual(await sessions.history(SID, CWD));
     expect(a.version).toMatch(/^\d+\.\d+\./);
-    expect(await sessions.historyVersioned(SID, CWD, a.version)).toEqual({ version: a.version, unchanged: true });
+    expect(a.replies).toEqual({});
+    expect(await sessions.historyVersioned(SID, CWD, a.version)).toEqual({ version: a.version, unchanged: true, replies: {} });
     expect((await sessions.historyVersioned(SID, CWD, 'stale')).entries).toEqual(a.entries);
 
     const EMPTY = '99999999-0000-4000-8000-000000000000';

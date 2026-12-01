@@ -2,7 +2,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   BUILTIN_PRICES, hasModelMapping, normalizeDisabledAgents,
-  type Account, type AccountList, type Attachment, type Bootstrap, type BrowserPickResult, type CachePoint, type CliModelList, type DelegateBackendId, type DelegateJobInfo, type DelegateRunRoute, type DeletedSession, type PendingPrompt, type PriceTable, type PromptReply, type QueueMode,
+  type Account, type AccountList, type Attachment, type Bootstrap, type BrowserPickResult, type CachePoint, type CliModelList, type DelegateBackendId, type DelegateJobInfo, type DelegateRunRoute, type DeletedSession, type PendingPrompt, type PriceTable, type PromptReply, type QueueMode, type ReplySource,
   type EvolveTarget, type SessionConfig, type SessionSummary, type SessionUsage, type SkillMode, type SubagentCost, type SubagentRun, type ToolStats, type Workspace, type Turn,
 } from '@cosyee/shared';
 import { api, socket } from '../core/api';
@@ -30,6 +30,7 @@ import type { Billing } from '../ui/context/UsageSection';
 import { isHiddenTurn } from '../ui/flow/format';
 import { scrollBehavior } from '../ui/flow/motion';
 import { ConversationView } from '../ui/flow/ConversationView';
+import type { SelectionSource } from '../ui/flow/SelectionToolbar';
 import { FlowSkeleton, useFlowSkeleton } from '../ui/flow/FlowSkeleton';
 import { SessionDock } from '../ui/flow/SessionDock';
 import { VideoJobs } from '../ui/video/VideoJobs';
@@ -337,12 +338,27 @@ export function MainApp() {
   const selCwd = sel?.cwd ?? cwd;
   const { view, patch } = useSessionStream(sel?.id ?? null, selCwd, sel?.fresh ?? false);
 
-  // 切换会话 / 工作空间 / 新会话时清空引用
-  useEffect(() => { setQuotes((q) => (q.length ? [] : q)); }, [sel?.id]);
+  const viewTurnsRef = useRef<readonly Turn[]>([]);
+  viewTurnsRef.current = view?.conv.turns ?? [];
 
-  const onReply = useCallback((q: string, reply: string) => {
+  const onRestoreQuotes = useCallback((restored: QuoteReply[]) => {
+    setQuotes((prev) => (prev.length === 0 && restored.length === 0 ? prev : restored));
+  }, []);
+
+  const onReply = useCallback((q: string, reply: string, selSource?: SelectionSource) => {
     // 回复跟着它的引用走（不再拼进输入框，免得多段回复粘在一起、分不清对应哪段）；完全相同的引用不重复加
-    setQuotes((list) => addQuote(list, q, reply));
+    let source: ReplySource | undefined;
+    if (selSource?.turnId) {
+      const turn = viewTurnsRef.current.find((t) => t.id === selSource.turnId);
+      const msgId = turn?.userId || selSource.turnId;
+      source = {
+        msgId,
+        exact: selSource.exact,
+        ...(selSource.prefix ? { prefix: selSource.prefix } : {}),
+        ...(selSource.suffix ? { suffix: selSource.suffix } : {}),
+      };
+    }
+    setQuotes((list) => addQuote(list, q, reply, source));
     composerRef.current?.appendText(''); // 只聚焦输入框，Enter 即可发送
   }, []);
   const onRemoveQuote = useCallback((index: number) => setQuotes((list) => list.filter((_, i) => i !== index)), []);
@@ -351,6 +367,7 @@ export function MainApp() {
     [],
   );
   const onClearQuotes = useCallback(() => setQuotes((q) => (q.length ? [] : q)), []);
+  const onFocusDraftQuote = useCallback((index: number) => composerRef.current?.focusQuote(index), []);
 
   const flash = useCallback((msg: string) => {
     setNotice(msg);
@@ -698,7 +715,7 @@ export function MainApp() {
   // ───────────── 发送、中断、配置 ─────────────
 
   /** mode 只在执行中有意义：next=插话（并入当前这一轮），later=排队（这一轮结束后再发）；空闲时后端一律立即开始新一轮 */
-  const sendText = useCallback((text: string, mode?: QueueMode): string | undefined => {
+  const sendText = useCallback((text: string, mode?: QueueMode, replyTo?: ReplySource[]): string | undefined => {
     if (!selCwd) return undefined;
     // 任何方式发出消息，立刻停止正在进行的朗读（含手动朗读）并清空队列
     call.onUserTextSent();
@@ -716,19 +733,35 @@ export function MainApp() {
     configs.current.set(id, config); // 这个会话此刻显示的配置就是实际执行的配置
     // 消息 id 由前端生成：CLI 以它作为 user 消息的 uuid，也是之后 rewind / 撤回 / 立即发送的目标
     const msgId = uuid();
-    socket.send({ t: 'send', sessionId: id, cwd: selCwd, isNew, text, config, id: msgId, ...(mode ? { mode } : {}) });
+    const hasReplyTo = !!replyTo && replyTo.length > 0;
+    socket.send({
+      t: 'send',
+      sessionId: id,
+      cwd: selCwd,
+      isNew,
+      text,
+      config,
+      id: msgId,
+      ...(mode ? { mode } : {}),
+      ...(hasReplyTo ? { replyTo } : {}),
+    });
+    if (hasReplyTo) {
+      patch((v) => {
+        if (v.id === id) v.replies = { ...v.replies, [msgId]: replyTo };
+      });
+    }
     return msgId;
-  }, [selCwd, sel, config]);
+  }, [selCwd, sel, config, patch]);
 
   // 计划待审批（队首是计划卡）时，主输入框发出的内容就是「继续完善」的修改意见：`@"路径"`（文件 / 粘贴的图片）原样带上，模型自己去读
   const reviewPlanId = view?.prompts?.[0]?.kind === 'plan' ? view.prompts[0].id : undefined;
-  const onSend = useCallback((text: string, _attachments: Attachment[], mode?: QueueMode) => {
+  const onSend = useCallback((text: string, _attachments: Attachment[], mode?: QueueMode, replyTo?: ReplySource[]) => {
     if (reviewPlanId && sel) {
       const feedback = text.trim();
       if (feedback) socket.send({ t: 'prompt.reply', sessionId: sel.id, id: reviewPlanId, reply: { kind: 'revise', feedback } });
       return undefined;
     }
-    return sendText(rewriteEvolve(text), mode);
+    return sendText(rewriteEvolve(text), mode, replyTo);
   }, [sendText, reviewPlanId, sel]);
 
   const onQueueSendNow = useCallback((id: string) => {
@@ -1104,6 +1137,11 @@ export function MainApp() {
     el.classList.add('is-flash');
     window.setTimeout(() => el.classList.remove('is-flash'), 1400);
   }, [view, narrow]);
+  // 点已发出回复图标：跳到回复消息所在轮
+  const onJumpReply = useCallback((replyMsgId: string) => {
+    const idx = view?.conv.turns.findIndex((t) => t.userId === replyMsgId || t.id === replyMsgId) ?? -1;
+    if (idx >= 0) jumpToTurn(idx);
+  }, [view, jumpToTurn]);
 
   // 打开已有会话时后端若没有缓存（例如刚重启），自动采集一次，不用再点「刷新」；
   // 新会话草稿也自动采集（后端用 --session-id 拉起探测进程），这样发第一条消息前就能调整 skill / MCP。
@@ -1527,6 +1565,10 @@ export function MainApp() {
             turns={turns}
             meta={meta}
             onReply={onReply}
+            replies={view?.replies}
+            draftQuotes={quotes}
+            onFocusDraftQuote={onFocusDraftQuote}
+            onJumpReply={onJumpReply}
             onFork={onFork}
             onForkAfter={onForkAfter}
             sessionKey={sel?.id ?? null}
@@ -1593,6 +1635,7 @@ export function MainApp() {
           onRemoveQuote={onRemoveQuote}
           onEditQuoteReply={onEditQuoteReply}
           onClearQuotes={onClearQuotes}
+          onRestoreQuotes={onRestoreQuotes}
           onSend={onSend}
           planReview={!!reviewPlanId}
           placeholder={reviewPlanId ? '继续完善：说说计划哪里要改（Enter 发送）' : undefined}
@@ -1605,7 +1648,7 @@ export function MainApp() {
           running={running}
           onCall={onCall}
           callActive={callState.phase !== 'off'}
-          sessionKey={view?.id ?? null}
+          sessionKey={sel?.id ?? null}
           pick={pickFiles}
           paste={api.paste}
           upload={api.upload}

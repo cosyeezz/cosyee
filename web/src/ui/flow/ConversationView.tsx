@@ -2,15 +2,17 @@
 // 未交付就被插话接上的几轮合成一组，只显示一个状态行，见 mergeSteer.ts。
 // 本地命令（/compact、/model 等 CLI 自己处理、不产生模型回复的输入）整轮不渲染，见 isHiddenTurn。
 import { Fragment, memo, useCallback, useLayoutEffect, useMemo, useRef, type CSSProperties, type ReactNode } from 'react';
-import type { SessionMeta, StopInfo, Turn } from '@cosyee/shared';
+import type { ReplyMap, ReplySource, SessionMeta, StopInfo, Turn } from '@cosyee/shared';
+import type { QuoteReply } from '../../core/quote';
 import { canAnimate } from '../motion/reduced';
 import { buildDividers, placeDividers, type InlineDivider } from './dividers';
 import { FlowDivider } from './FlowDivider';
 import { compactTurnLabel, isActiveCompactTurn, isHiddenTurn, isTurnActive } from './format';
 import { groupSteered, type TurnGroup } from './mergeSteer';
 import { setFlowZoom, useFlowZoomControls } from './flowZoom';
+import { ReplyMarks, type ReplyMarksHandle } from './ReplyMarks';
 import { ScrollNav } from './ScrollNav';
-import { SelectionToolbar } from './SelectionToolbar';
+import { SelectionToolbar, type SelectionSource } from './SelectionToolbar';
 import { StopNotice } from './StopNotice';
 import { TurnView } from './TurnView';
 import { UserMessage } from './UserMessage';
@@ -21,8 +23,16 @@ export interface ConversationViewProps {
   turns: Turn[];
   /** 会话元信息（含模型记录与上下文压缩标记）；不传则不显示居中分隔提示 */
   meta?: SessionMeta;
-  /** 在答复里选中文字后点「回复」：quote 是选中的文字，reply 是弹层里输入的内容。不传则不出现选中浮条 */
-  onReply?: (quote: string, reply: string) => void;
+  /** 在答复里选中文字后点「回复」：quote 是选中的文字，reply 是弹层里输入的内容，source 是原文定位。不传则不出现选中浮条 */
+  onReply?: (quote: string, reply: string, source?: SelectionSource) => void;
+  /** 已发出的回复关系（回复消息 id → 原文定位列表） */
+  replies?: ReplyMap;
+  /** 当前草稿里的引用卡片（用于在原答复中显示草稿态高亮与页边图标） */
+  draftQuotes?: readonly QuoteReply[];
+  /** 点击草稿态页边图标：聚焦 Composer 里对应的引用卡片 */
+  onFocusDraftQuote?: (index: number) => void;
+  /** 点击已发出页边图标：跳到回复消息所在轮 */
+  onJumpReply?: (replyMsgId: string) => void;
   /** 会话标识，变化时关闭选中浮条 */
   sessionKey?: string | null;
   /** 挂载时为 true：从加载骨架过渡过来，视口里的内容自上而下逐块浮现（只在挂载那一刻读取） */
@@ -74,6 +84,8 @@ const TurnItem = memo(function TurnItem({
   onRetryNow,
   onRetryCancel,
   dividers,
+  replies,
+  onJumpSource,
 }: {
   group: TurnGroup;
   /** 组里每条用户消息（含插话）各自的分支回调；不传或返回 undefined 则不显示分支按钮 */
@@ -87,6 +99,8 @@ const TurnItem = memo(function TurnItem({
   stop?: StopInfo | null;
   onRetryNow?: () => void;
   onRetryCancel?: () => void;
+  replies?: ReplyMap;
+  onJumpSource?: (source: ReplySource) => void;
 }) {
   const { parts, turn } = group;
   const active = isTurnActive(turn);
@@ -119,7 +133,15 @@ const TurnItem = memo(function TurnItem({
           </div>
           )
         ) : (
-          <UserMessage key={p.id} text={p.userText} attachments={p.attachments} onFork={forkOf?.(p)} forkEmpty={p.id === firstId} />
+          <UserMessage
+            key={p.id}
+            text={p.userText}
+            attachments={p.attachments}
+            onFork={forkOf?.(p)}
+            forkEmpty={p.id === firstId}
+            replySources={replies?.[p.userId ?? p.id]}
+            onJumpSource={onJumpSource}
+          />
         ),
       )}
       <TurnView turn={displayTurn} dividers={dividers} onForkAfter={onForkAfter} />
@@ -132,6 +154,10 @@ export function ConversationView({
   turns: allTurns,
   meta,
   onReply,
+  replies,
+  draftQuotes,
+  onFocusDraftQuote,
+  onJumpReply,
   sessionKey,
   reveal = false,
   onFork,
@@ -187,7 +213,9 @@ export function ConversationView({
   // 回调稳定化，避免父组件每次传新函数导致所有轮重渲染
   const replyRef = useRef(onReply);
   replyRef.current = onReply;
-  const stableReply = useCallback((quote: string, reply: string) => replyRef.current?.(quote, reply), []);
+  const stableReply = useCallback((quote: string, reply: string, source?: SelectionSource) => replyRef.current?.(quote, reply, source), []);
+  const replyMarksRef = useRef<ReplyMarksHandle>(null);
+  const onJumpSource = useCallback((source: ReplySource) => replyMarksRef.current?.jumpAndFlash(source), []);
 
   // 每条用户消息一个固定引用的分支回调（UserMessage / TurnItem 按引用比较，每次新建会让所有轮重渲染）。
   // 有 userId（消息 uuid）的都能分支：插话按它的 queued_command 附件截断，第一轮由上层开空白新会话
@@ -272,6 +300,8 @@ export function ConversationView({
                   onRetryNow={isLast ? onRetryNow : undefined}
                   onRetryCancel={isLast ? onRetryCancel : undefined}
                   dividers={inlineFor(g.turn.id, placedDividers.inGroup[i])}
+                  replies={replies}
+                  onJumpSource={onJumpSource}
                 />
                 {after && after.length > 0 && after.map((d) => <FlowDivider key={d.key} item={d} />)}
               </Fragment>
@@ -279,6 +309,16 @@ export function ConversationView({
           })}
           {placedDividers.trailing.map((d) => <FlowDivider key={d.key} item={d} />)}
           {footer}
+          <ReplyMarks
+            ref={replyMarksRef}
+            scrollRef={scrollRef}
+            contentRef={contentRef}
+            turns={allTurns}
+            replies={replies}
+            draftQuotes={draftQuotes}
+            onFocusDraftQuote={onFocusDraftQuote}
+            onJumpReply={onJumpReply}
+          />
         </div>
       </div>
       <ScrollNav scrollRef={scrollRef} onJumpBottom={pinToBottom} />

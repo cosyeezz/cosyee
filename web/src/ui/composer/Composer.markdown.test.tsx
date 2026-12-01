@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createRef } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { Composer, type ComposerHandle, type ComposerProps } from './Composer';
-import { DRAFT_KEY } from './draft';
+import { DRAFT_KEY, draftKey, readSessionDraft, writeSessionDraft } from './draft';
 import { getSelectionOffsets, setSelectionOffsets } from './mdEditorDom';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -189,18 +189,21 @@ describe('Composer 删除标签', () => {
 });
 
 describe('Composer 草稿', () => {
+  const SID = 's1';
+  const KEY = draftKey(SID);
+
   it('输入 300ms 后写入 localStorage，期间不写', () => {
-    const m = mount();
+    const m = mount({ sessionKey: SID });
     m.type('草稿内容');
-    expect(localStorage.getItem(DRAFT_KEY)).toBeNull();
+    expect(localStorage.getItem(KEY)).toBeNull();
     act(() => { vi.advanceTimersByTime(299); });
-    expect(localStorage.getItem(DRAFT_KEY)).toBeNull();
+    expect(localStorage.getItem(KEY)).toBeNull();
     act(() => { vi.advanceTimersByTime(2); });
-    expect(localStorage.getItem(DRAFT_KEY)).toBe('草稿内容');
+    expect(readSessionDraft(SID).text).toBe('草稿内容');
   });
 
   it('连续输入只保存最后的内容（防抖）', () => {
-    const m = mount();
+    const m = mount({ sessionKey: SID });
     const spy = vi.spyOn(Storage.prototype, 'setItem');
     m.type('a');
     act(() => { vi.advanceTimersByTime(100); });
@@ -209,13 +212,14 @@ describe('Composer 草稿', () => {
     m.type('abc');
     act(() => { vi.advanceTimersByTime(400); });
     expect(spy).toHaveBeenCalledTimes(1);
-    expect(localStorage.getItem(DRAFT_KEY)).toBe('abc');
+    expect(readSessionDraft(SID).text).toBe('abc');
     spy.mockRestore();
   });
 
-  it('挂载时编辑区为空就恢复草稿（标签 + 着色）', () => {
+  it('挂载时恢复草稿（标签 + 着色），并迁移旧全局键', () => {
     localStorage.setItem(DRAFT_KEY, '- 看 @"/a/b.ts" **粗**');
-    const m = mount();
+    const m = mount({ sessionKey: SID });
+    expect(localStorage.getItem(DRAFT_KEY)).toBeNull();
     expect(m.ed().querySelector('.cz-chip')).not.toBeNull();
     expect(m.ed().querySelector('.cz-md-b')?.textContent).toBe('粗');
     expect(m.ed().dataset.empty).toBe('false');
@@ -223,49 +227,49 @@ describe('Composer 草稿', () => {
   });
 
   it('草稿里的标签写回时还是 @"路径"', () => {
-    localStorage.setItem(DRAFT_KEY, '看 @"/a/b.ts"');
-    const m = mount();
+    writeSessionDraft(SID, { text: '看 @"/a/b.ts"' });
+    const m = mount({ sessionKey: SID });
     m.type('x');
     unmount();
-    expect(localStorage.getItem(DRAFT_KEY)).toBe('看 @"/a/b.ts"'); // 卸载不改写
-    const m2 = mount();
+    expect(readSessionDraft(SID).text).toBe('看 @"/a/b.ts"'); // 未过防抖卸载不改写
+    const m2 = mount({ sessionKey: SID });
     m2.key('Enter');
     expect(m2.onSend.mock.calls[0][0]).toContain('@');
     void m;
   });
 
   it('发送后清除草稿', () => {
-    localStorage.setItem(DRAFT_KEY, '要发送的');
-    const m = mount();
+    writeSessionDraft(SID, { text: '要发送的' });
+    const m = mount({ sessionKey: SID });
     m.key('Enter');
     expect(m.onSend).toHaveBeenCalledTimes(1);
-    expect(localStorage.getItem(DRAFT_KEY)).toBeNull();
+    expect(localStorage.getItem(KEY)).toBeNull();
     act(() => { vi.advanceTimersByTime(1000); });
-    expect(localStorage.getItem(DRAFT_KEY)).toBeNull(); // 防抖定时器也被取消，不会把旧内容写回
+    expect(localStorage.getItem(KEY)).toBeNull(); // 防抖定时器也被取消，不会把旧内容写回
   });
 
   it('清空内容后草稿被删除', () => {
-    const m = mount();
+    const m = mount({ sessionKey: SID });
     m.type('abc');
     act(() => { vi.advanceTimersByTime(400); });
-    expect(localStorage.getItem(DRAFT_KEY)).toBe('abc');
+    expect(readSessionDraft(SID).text).toBe('abc');
     m.type('');
     act(() => { vi.advanceTimersByTime(400); });
-    expect(localStorage.getItem(DRAFT_KEY)).toBeNull();
+    expect(localStorage.getItem(KEY)).toBeNull();
   });
 
-  it('编辑区已有内容（挂载后）不会被草稿覆盖；引用不进草稿', () => {
-    const m = mount({ quotes: [{ quote: '被引用的话', reply: '' }] });
+  it('正文与引用一起写入当前会话草稿', () => {
+    const m = mount({ sessionKey: SID, quotes: [{ quote: '被引用的话', reply: '回复' }] });
     expect(m.text()).toBe('');
     m.type('正文');
     act(() => { vi.advanceTimersByTime(400); });
-    expect(localStorage.getItem(DRAFT_KEY)).toBe('正文');
+    expect(readSessionDraft(SID)).toEqual({ text: '正文', quotes: [{ quote: '被引用的话', reply: '回复' }] });
   });
 
   it('localStorage 不可用时静默降级', () => {
     const get = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('denied'); });
     const set = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('denied'); });
-    const m = mount();
+    const m = mount({ sessionKey: SID });
     expect(() => {
       m.type('abc');
       act(() => { vi.advanceTimersByTime(400); });

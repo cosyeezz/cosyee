@@ -1,7 +1,7 @@
 // 输入框：大圆角长条，左「+」、中间 contenteditable（文字与标签混排）、右侧麦克风与发送 / 停止，下方模型菜单。
 // 编辑区的内部 DOM 完全由本组件命令式维护（React 不渲染其子节点），内容变化后统一走 afterChange()。
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import type { ApiModelMap, CliModel, PickedItem, PreviewInfo, QueueItem, QueueMode, SessionConfig, UsageInfo } from '@cosyee/shared';
+import type { ApiModelMap, CliModel, PickedItem, PreviewInfo, QueueItem, QueueMode, ReplySource, SessionConfig, UsageInfo } from '@cosyee/shared';
 import type { Attachment } from '@cosyee/shared';
 import { isVideoPath, itemKind, labelChips, type ChipKind, parseUserText, serialize, splitMentions, toAttachments, trimSegments } from '../../core/composer';
 import { buildQuotedMessage, type QuoteReply } from '../../core/quote';
@@ -23,7 +23,7 @@ import { SlashMenu } from './SlashMenu';
 import { createChipElement, createPendingChip } from './chipElement';
 import { prepareUpload } from './compressImage';
 import { CHIP_CLASS, insertNodesAt, isEditorEmpty, isPendingChip, readSegments, relabelChips } from './editorDom';
-import { DRAFT_DELAY_MS, readDraft, writeDraft } from './draft';
+import { clearSessionDraft, DRAFT_DELAY_MS, readSessionDraft, writeSessionDraft } from './draft';
 import { applyTextEdit, charBeforeNode, getSelectionOffsets, highlightEditor, scanEditor, setEditorContent, setSelectionOffsets } from './mdEditorDom';
 import { CHIP_CHAR, tokenize } from './mdHighlight';
 import { listIndentEdit, listNewlineEdit } from './mdList';
@@ -61,8 +61,9 @@ function rangeFromPoint(ed: HTMLElement, x: number, y: number): Range | null {
 export interface ComposerProps {
   /**
    * 空闲时只传前两个参数；执行中 Enter 为 'next'（插话，并入当前这一轮），Ctrl+Enter 为 'later'（排队，这一轮结束后再发）。
+   * 若本次发送包含带定位来源的引用，第 4 参数为 replyTo。
    */
-  onSend: (text: string, attachments: Attachment[], mode?: QueueMode) => void;
+  onSend: (text: string, attachments: Attachment[], mode?: QueueMode, replyTo?: ReplySource[]) => void;
   onInterrupt: () => void;
   running: boolean;
   /** 通话模式：点电话按钮开始 / 挂断；不传则不显示按钮 */
@@ -110,6 +111,8 @@ export interface ComposerProps {
   onEditQuoteReply?: (index: number, reply: string) => void;
   /** 发送后调用，清掉全部引用 */
   onClearQuotes?: () => void;
+  /** 切换会话恢复草稿时，把该会话保存的引用卡片交回父组件 */
+  onRestoreQuotes?: (quotes: QuoteReply[]) => void;
   /** 已发给 CLI、还没开始执行的消息（后端推送的快照）：显示在输入框上方 */
   queue?: QueueItem[];
   /** 排队项的「立即发送」：中断当前这一轮，马上执行它 */
@@ -143,6 +146,8 @@ export interface ComposerHandle {
   submit: () => void;
   /** 在光标处（没有光标则末尾）插入标签并聚焦；输入框不可用时返回 false */
   insertChips: (chips: { kind: ChipKind; path: string; token?: string }[]) => boolean;
+  /** 聚焦指定下标的引用卡片回复输入框（找不到时聚焦主编辑区） */
+  focusQuote: (index: number) => void;
 }
 
 interface SlashState {
@@ -203,24 +208,36 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const previewRawUrl = useCallback((t: string) => latest.current.previewRawUrl(t), []);
   const closePreview = useCallback(() => setPreview(null), []);
 
-  // ───────────── 草稿（全局一份，防抖写 localStorage） ─────────────
+  // ───────────── 草稿（按会话存储，正文防抖写，引用增删改及切会话立即写） ─────────────
 
+  const sessionKey = props.sessionKey ?? null;
+  const quotesRef = useRef<HTMLDivElement>(null);
+  const prevSessionRef = useRef<string | null>(null);
+  const prevQuotesRef = useRef<readonly QuoteReply[]>(props.quotes ?? []);
+  const restoredQuotesRef = useRef<readonly QuoteReply[] | null>(null);
+  const quotesInitRef = useRef(true);
   const draftTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const saveDraftNow = useCallback(() => {
     if (draftTimer.current) clearTimeout(draftTimer.current);
     draftTimer.current = null;
+    const key = latest.current.sessionKey;
     const ed = editorRef.current;
-    if (!ed) return;
-    writeDraft(isEditorEmpty(ed) ? '' : serialize(readSegments(ed)));
+    if (!key || !ed) return;
+    writeSessionDraft(key, {
+      text: isEditorEmpty(ed) ? '' : serialize(readSegments(ed)),
+      quotes: latest.current.quotes ?? [],
+    });
   }, []);
   const scheduleDraft = useCallback(() => {
+    if (!latest.current.sessionKey) return;
     if (draftTimer.current) clearTimeout(draftTimer.current);
     draftTimer.current = setTimeout(saveDraftNow, DRAFT_DELAY_MS);
   }, [saveDraftNow]);
   const clearDraft = useCallback(() => {
     if (draftTimer.current) clearTimeout(draftTimer.current);
     draftTimer.current = null;
-    writeDraft('');
+    clearSessionDraft(latest.current.sessionKey);
   }, []);
   useEffect(() => {
     // 页面关闭 / 切后台前补写一次，避免丢最后 300ms 的输入
@@ -334,7 +351,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     }
     const segs = labelChips(trimSegments(readSegments(ed)));
     if (!segs.length && !hasQuote) return null; // 有引用时正文可以为空
-    const out = { text: buildQuotedMessage(quoteItems, serialize(segs)), attachments: toAttachments(segs) };
+    const replyTo = quoteItems.map((q) => q.source).filter((s): s is ReplySource => !!s);
+    const out = { text: buildQuotedMessage(quoteItems, serialize(segs)), attachments: toAttachments(segs), replyTo };
     ed.innerHTML = '';
     setEmpty(true);
     setSlash(null);
@@ -348,7 +366,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const send = useCallback((mode: QueueMode = 'next') => {
     const m = take();
     if (!m) return;
-    if (latest.current.running) onSend(m.text, m.attachments, mode);
+    if (m.replyTo.length > 0) onSend(m.text, m.attachments, latest.current.running ? mode : undefined, m.replyTo);
+    else if (latest.current.running) onSend(m.text, m.attachments, mode);
     else onSend(m.text, m.attachments);
   }, [take, onSend]);
 
@@ -417,20 +436,76 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       afterChange();
       return true;
     },
+    focusQuote(index: number) {
+      const ta = quotesRef.current?.querySelector<HTMLTextAreaElement>(
+        `[data-quote-index="${index}"] .cz-composer__quote-reply`,
+      );
+      if (ta) {
+        ta.scrollIntoView?.({ block: 'nearest' });
+        ta.focus();
+      } else {
+        editorRef.current?.focus();
+      }
+    },
   }), [disabled, afterChange, send]);
 
-  // 挂载时编辑区为空就恢复草稿（`@"路径"` 还原成标签，并套上 Markdown 着色）；不抢焦点
+  // 挂载及切换会话时恢复草稿：切走前先把当前内容写回旧会话，再读新会话的正文与引用；不抢焦点
   useLayoutEffect(() => {
     const ed = editorRef.current;
-    if (!ed) return;
-    if (!isEditorEmpty(ed)) return;
-    const d = readDraft();
-    if (!d) return;
+    const prev = prevSessionRef.current;
+    if (prev && prev !== sessionKey) {
+      if (draftTimer.current) {
+        clearTimeout(draftTimer.current);
+        draftTimer.current = null;
+      }
+      const oldText = ed && !isEditorEmpty(ed) ? serialize(readSegments(ed)) : '';
+      writeSessionDraft(prev, { text: oldText, quotes: prevQuotesRef.current });
+    }
+    prevSessionRef.current = sessionKey;
+    if (draftTimer.current) {
+      clearTimeout(draftTimer.current);
+      draftTimer.current = null;
+    }
+    if (!ed || !sessionKey) return;
+    const draft = readSessionDraft(sessionKey);
     ed.innerHTML = '';
-    ed.append(...textToNodes(d));
-    afterChange();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    if (draft.text) ed.append(...textToNodes(draft.text));
+    if (!composing.current) highlightEditor(ed);
+    relabelChips(ed);
+    setEmpty(isEditorEmpty(ed));
+    setPreview(null);
+    setSlash(null);
+    restoredQuotesRef.current = draft.quotes;
+    prevQuotesRef.current = draft.quotes;
+    latest.current.onRestoreQuotes?.(draft.quotes);
+  }, [sessionKey]);
+
+  // 引用增删改时同步写回当前会话草稿（恢复草稿本身不触发重写）
+  useEffect(() => {
+    const next = props.quotes ?? [];
+    if (quotesInitRef.current) {
+      quotesInitRef.current = false;
+      prevQuotesRef.current = next;
+      return;
+    }
+    if (next === restoredQuotesRef.current) {
+      restoredQuotesRef.current = null;
+      prevQuotesRef.current = next;
+      return;
+    }
+    restoredQuotesRef.current = null;
+    if (prevQuotesRef.current === next) return;
+    prevQuotesRef.current = next;
+    const key = latest.current.sessionKey;
+    const ed = editorRef.current;
+    if (!key || !ed) return;
+    if (draftTimer.current) {
+      clearTimeout(draftTimer.current);
+      draftTimer.current = null;
+    }
+    const text = isEditorEmpty(ed) ? '' : serialize(readSegments(ed));
+    writeSessionDraft(key, { text, quotes: next });
+  }, [props.quotes]);
 
   // ───────────── Markdown 列表：换行续写 / 退出、Tab 缩进 ─────────────
 
@@ -909,10 +984,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           </div>
         )}
         {hasQuote && (
-          <div className="cz-composer__quotes">
+          <div className="cz-composer__quotes" ref={quotesRef}>
             {quoteItems.map(({ quote, reply, index }) => (
               <QuoteRow
                 key={`${index}:${quote}`}
+                index={index}
                 quote={quote}
                 reply={reply}
                 disabled={!!disabled}
@@ -1052,8 +1128,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
 /** 一段引用：左侧引用文字（单行省略），右侧是对这段的回复（可编辑，Enter 发送整条消息） */
 function QuoteRow({
-  quote, reply, disabled, onReply, onRemove, onSend, keepFocus,
+  index, quote, reply, disabled, onReply, onRemove, onSend, keepFocus,
 }: {
+  index: number;
   quote: string;
   reply: string;
   disabled: boolean;
@@ -1079,7 +1156,7 @@ function QuoteRow({
     }
   };
   return (
-    <div className="cz-composer__quote">
+    <div className="cz-composer__quote" data-quote-index={index}>
       <Icon name="reply" size={14} className="cz-composer__quote-icon" />
       <span className="cz-composer__quote-text" title={quote}>{quote}</span>
       <textarea

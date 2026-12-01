@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import {
-  type CachePoint, type CostParts, type ModelTokenTotals, type PinKind, type PriceTable, type RequestUsage,
+  type CachePoint, type CostParts, type ModelTokenTotals, type PinKind, type PriceTable, type ReplyMap, type RequestUsage,
   type SessionConfig, type SessionDetail, type SessionSummary, type SessionUsage, type SubagentCost, type TokenTotals, type TokenUsageSide,
   ZERO_COST, addCost, cachePointOf, mergeTools, requestCost, uncachedCost,
 } from '@cosyee/shared';
@@ -264,6 +264,8 @@ export interface SessionFlags {
   accountOf?(id: string): string | null;
   /** 会话最近一次使用的配置（发送 / 切换时记下）；没有记录返回 null */
   configOf?(id: string): SessionConfig | null;
+  /** 会话记下的回复关系（消息 id → 被回复的原文列表）；没有记录返回 {} */
+  repliesOf?(id: string): ReplyMap;
 }
 
 export class Sessions {
@@ -540,7 +542,7 @@ export class Sessions {
    * since 与当前版本相同时不读文件，只回 unchanged，前端直接复用上次构建好的状态（切回刚看过的会话时省掉下载和重建）。
    * 先取版本再读文件：读的过程中文件又追加了，下次版本对不上会重新拉，不会漏。
    */
-  async historyVersioned(id: string, cwd: string, since?: string | null): Promise<{ version: string; entries?: Json[]; unchanged?: true }> {
+  async historyVersioned(id: string, cwd: string, since?: string | null): Promise<{ version: string; entries?: Json[]; unchanged?: true; replies: ReplyMap }> {
     const loc = await this.locate(id, cwd);
     if (!loc) throw new HttpError(404, '会话不存在');
     let st: fs.Stats;
@@ -550,8 +552,9 @@ export class Sessions {
       throw new HttpError(404, '会话不存在');
     }
     const version = `${HISTORY_FORMAT}.${st.size}.${st.mtimeMs}`;
-    if (since && since === version) return { version, unchanged: true };
-    return { version, entries: await this.filterFile(loc.file) };
+    const replies = this.flags?.repliesOf?.(id) ?? {};
+    if (since && since === version) return { version, unchanged: true, replies };
+    return { version, entries: await this.filterFile(loc.file), replies };
   }
 
   /**

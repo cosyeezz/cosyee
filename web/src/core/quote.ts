@@ -17,12 +17,16 @@
 // 拆分规则：「恰好一个空行 + 以 `> ` 开头的引用块（其后是空行或结尾）」视为下一段引用的开始（围栏代码里的不算）。
 // 所以回复 / 正文本身以 `>` 开头时，拼接会在它前面多空一行（两个空行），解析时两个及以上空行后的引用行不算分段。
 
+import type { ReplySource } from '@cosyee/shared';
+
 const NL = /\r\n?/g;
 
 /** 一段引用及对它的回复（回复可为空） */
 export interface QuoteReply {
   quote: string;
   reply: string;
+  /** 选中原文的定位信息（用于会话流高亮与发送 replyTo）；无定位时省略 */
+  source?: ReplySource;
 }
 
 /** 拆出来的一段：引用文字 + 紧跟其后的文字（最后一段的 text 含正文） */
@@ -41,16 +45,23 @@ export function normalizeQuote(text: string): string {
  * 引用与已有某段完全相同：不新增卡片，回复接在那段原有回复后面（换行分隔；回复为空或相同则不变）。
  * 没有变化时返回原数组（引用不变，React 不必重渲染）；保存的是规范化后的文字。
  */
-export function addQuote(list: readonly QuoteReply[], quote: string, reply = ''): readonly QuoteReply[] {
+export function addQuote(
+  list: readonly QuoteReply[],
+  quote: string,
+  reply = '',
+  source?: ReplySource,
+): readonly QuoteReply[] {
   const q = normalizeQuote(quote);
   const r = normalizeQuote(reply);
   if (!q) return list;
   const idx = list.findIndex((x) => x.quote === q);
-  if (idx < 0) return [...list, { quote: q, reply: r }];
-  const old = list[idx].reply;
-  if (!r || old === r) return list;
+  if (idx < 0) return [...list, source ? { quote: q, reply: r, source } : { quote: q, reply: r }];
+  const prev = list[idx];
+  const nextReply = !r || prev.reply === r ? prev.reply : prev.reply ? `${prev.reply}\n${r}` : r;
+  const nextSource = prev.source ?? source;
+  if (nextReply === prev.reply && nextSource === prev.source) return list;
   const next = list.slice();
-  next[idx] = { quote: q, reply: old ? `${old}\n${r}` : r };
+  next[idx] = nextSource ? { quote: q, reply: nextReply, source: nextSource } : { quote: q, reply: nextReply };
   return next;
 }
 

@@ -72,6 +72,7 @@ import { setLedgerSink } from './ledger/sink.js';
 import { KiroBalanceCollector, startLedgerProbes, wrapClaudeUsageFetch } from './ledger/collect/index.js';
 import { Pins } from './pins.js';
 import { PricingService } from './pricing.js';
+import { Replies } from './replies.js';
 import { startUploadSweeper } from './uploads.js';
 import { Previews } from './preview.js';
 import type { Spawner } from './reveal.js';
@@ -202,6 +203,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   let notifySidebar: () => void = () => {};
   const pins = new Pins(store, { onExpire: () => notifySidebar() });
   const stops = new StopStore(store);
+  const replies = new Replies(store);
   const trash = new Trash(store, dots, pins, undefined, stops);
   const toolStats = new ToolStatsStore();
   const compactStats = new CompactStatsStore();
@@ -404,6 +406,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     pinKind: (id) => pins.kind(id),
     configOf: (id) => store.state.sessionConfigs[id] ?? null,
     forkSrcOf: (id) => store.state.forks[id]?.src ?? null,
+    repliesOf: (id) => replies.get(id),
     delegateEntries: (id, toolUseId) => delegateRecord.read(id, toolUseId),
     delegateUsages: (id) => delegateRecord.listUsage(id),
     // 并行模式下会话列表标出账号：正在运行的进程用的账号优先，否则看绑定
@@ -659,6 +662,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
         store.save();
       },
     },
+    replies,
   });
   notifySidebar = () => manager.notifySidebar();
   notifyCodexChanged = () => {

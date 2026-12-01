@@ -1596,8 +1596,9 @@ export interface UsageInfo {
 // POST /api/workspaces/remove   {path}      → { current: string | null; list: Workspace[] }   仅从最近列表移除，不动磁盘；移除当前工作空间时 current 切到下一个（或 null）
 // POST /api/workspaces/reveal   {path}      → { ok: true }   在系统文件管理器里打开；path 必须在工作空间列表里
 // GET  /api/sessions?cwd=                   → SessionSummary[]   按 lastActiveAt 倒序
-// GET  /api/sessions/:id/history?cwd=&since= → { version: string; entries?: unknown[]; unchanged?: true }
+// GET  /api/sessions/:id/history?cwd=&since= → { version: string; entries?: unknown[]; unchanged?: true; replies: ReplyMap }
 //                                             主会话 jsonl 过滤后的条目；since 等于当前 version 时不返回 entries，只回 unchanged
+//                                             replies 总是返回（该会话记下的回复关系，没有为 {}）
 // GET  /api/sessions/:id/subagent/:toolUseId?cwd= → { entries: unknown[] }  子代理 jsonl 原始条目
 // GET  /api/sessions/:id/subagent-costs?cwd=  → { items: SubagentCost[] }  该会话所有子智能体的花费（没有子智能体为空数组）
 // GET  /api/pricing                            → PriceTable   当前价格表（官方页面抓取成功则为 official，否则内置）
@@ -1757,6 +1758,22 @@ export interface TtsPrepared {
   count: number;
 }
 
+// ───────────── 回复关系 ─────────────
+
+/**
+ * 一段被回复的原文。msgId 是原文所在那一轮的 Turn.userId（缺省时为 turn.id）；
+ * exact 为选中原文，prefix / suffix 为其前后约 32 字，用于在同一回答里重复出现时找准位置。
+ */
+export interface ReplySource {
+  msgId: string;
+  exact: string;
+  prefix?: string;
+  suffix?: string;
+}
+
+/** 回复消息 id（send.id）→ 它回复的原文列表 */
+export type ReplyMap = Record<string, ReplySource[]>;
+
 // ───────────── WebSocket ─────────────
 
 export type ClientMsg =
@@ -1783,6 +1800,8 @@ export type ClientMsg =
        * next=steering，并入当前这一轮（等当前工具返回后插入）；later=follow-up，这一轮结束后另开一轮。缺省 next。
        */
       mode?: QueueMode;
+      /** 这条消息回复了哪些原文（选中回答文字回复时带上）。服务端按会话记下，历史接口随 replies 返回 */
+      replyTo?: ReplySource[];
     }
   | { t: 'interrupt'; sessionId: string }
   /** 撤回一条还没开始执行的排队消息（CLI cancel_async_message）。结果用 queue.cancelled 回复 */

@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createRef } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { Composer, type ComposerHandle, type ComposerProps } from './Composer';
+import { draftKey, readSessionDraft, writeSessionDraft } from './draft';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -33,6 +34,10 @@ function mount(extra: Partial<ComposerProps>) {
   const chips = () => [...host!.querySelectorAll<HTMLElement>('.cz-composer__quote')];
   return { onSend, onRemoveQuote, onClearQuotes, onEditQuoteReply, ref, send, chips, host: host! };
 }
+
+beforeEach(() => {
+  localStorage.clear();
+});
 
 afterEach(() => {
   act(() => root?.unmount());
@@ -148,6 +153,57 @@ describe('Composer 每段引用带回复', () => {
     act(() => { ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
     expect(m.onSend).toHaveBeenCalledTimes(1);
     expect(m.onClearQuotes).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('Composer 按会话草稿与 replyTo', () => {
+  it('带 source 的引用发送时第 4 参数传 replyTo，并清空该会话草稿', () => {
+    const src = { msgId: 'm1', exact: '原文', prefix: '前', suffix: '后' };
+    writeSessionDraft('s1', { text: '我的正文', quotes: [{ quote: '原文', reply: '看法', source: src }] });
+    const m = mount({
+      sessionKey: 's1',
+      quotes: [{ quote: '原文', reply: '看法', source: src }],
+    });
+    expect(m.host.querySelector('.cz-composer__editor')?.textContent).toBe('我的正文');
+    act(() => m.send().click());
+    expect(m.onSend).toHaveBeenCalledWith('> 原文\n\n看法\n\n我的正文', [], undefined, [src]);
+    expect(localStorage.getItem(draftKey('s1'))).toBeNull();
+  });
+
+  it('切换 sessionKey 时把当前编辑区与引用写回旧会话，并恢复新会话的正文与引用', () => {
+    const q1 = [{ quote: '旧会话引用', reply: '旧回复' }];
+    const q2 = [{ quote: '新会话引用', reply: '新回复', source: { msgId: 'm2', exact: '新会话引用' } }];
+    writeSessionDraft('s2', { text: '新会话正文', quotes: q2 });
+    const onRestoreQuotes = vi.fn();
+
+    const m = mount({ sessionKey: 's1', quotes: q1, onRestoreQuotes });
+    act(() => m.ref.current!.appendText('旧会话未防抖输入'));
+
+    // 切到 s2
+    act(() => {
+      root!.render(
+        <Composer
+          ref={m.ref}
+          {...baseProps(m)}
+          sessionKey="s2"
+          quotes={q1}
+          onRestoreQuotes={onRestoreQuotes}
+        />,
+      );
+    });
+
+    // 旧会话内容已写回
+    expect(readSessionDraft('s1')).toEqual({ text: '旧会话未防抖输入', quotes: q1 });
+    // 新会话正文已恢复到编辑区，引用回调收到 q2
+    expect(m.host.querySelector('.cz-composer__editor')?.textContent).toBe('新会话正文');
+    expect(onRestoreQuotes).toHaveBeenLastCalledWith(q2);
+  });
+
+  it('focusQuote 聚焦对应下标引用卡片的回复输入框', () => {
+    const m = mount({ quotes: [{ quote: '甲', reply: '' }, { quote: '乙', reply: '' }] });
+    act(() => m.ref.current!.focusQuote(1));
+    const ta = m.chips()[1].querySelector<HTMLTextAreaElement>('.cz-composer__quote-reply')!;
+    expect(document.activeElement).toBe(ta);
   });
 });
 

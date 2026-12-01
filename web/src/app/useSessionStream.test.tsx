@@ -122,4 +122,17 @@ describe('useSessionStream 历史缓存', () => {
     await show(SID);
     expect(h.history).toHaveBeenLastCalledWith(SID, CWD, undefined);
   });
+
+  it('历史响应携带 replies 时写入 view.replies，unchanged:true 时也更新', async () => {
+    const r1 = { u2: [{ msgId: 'u1', exact: '在' }] };
+    const r2 = { u2: [{ msgId: 'u1', exact: '在' }], u3: [{ msgId: 'u1', exact: '在' }] };
+    h.history.mockResolvedValueOnce({ version: 'v1', entries, replies: r1 });
+    await show(SID);
+    expect(last!.replies).toEqual(r1);
+
+    await show(null);
+    h.history.mockResolvedValueOnce({ version: 'v1', unchanged: true, replies: r2 });
+    await show(SID);
+    expect(last!.replies).toEqual(r2);
+  });
 });

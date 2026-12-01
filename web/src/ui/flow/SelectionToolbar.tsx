@@ -8,11 +8,21 @@ import './selection.css';
 
 /** 只有助手答复的 Markdown 区域算数（不含用户气泡、展开区、输入框） */
 const ANSWER_SELECTOR = '.cz-flow__answer';
+const CONTEXT_LEN = 32;
 const GAP = 8;
 const EDGE = 8;
 
+/** 选区所在答复的原始定位信息（turnId 随后由上层按 turns 换算成 msgId） */
+export interface SelectionSource {
+  turnId: string;
+  exact: string;
+  prefix?: string;
+  suffix?: string;
+}
+
 interface Anchor {
   text: string;
+  source?: SelectionSource;
   /** 视口坐标：选区水平中心、首行顶部、末行底部 */
   cx: number;
   top: number;
@@ -33,11 +43,37 @@ function readAnchor(root: HTMLElement): Anchor | null {
   if (!answer || !root.contains(answer)) return null;
   const text = sel.toString().replace(/\r\n?/g, '\n').trim();
   if (!text) return null;
+  const item = answer.closest('.cz-flow__item');
+  const turnIds = item?.getAttribute('data-turn-id')?.trim().split(/\s+/).filter(Boolean) ?? [];
+  const turnId = turnIds[turnIds.length - 1] ?? '';
+  let source: SelectionSource | undefined;
+  if (turnId) {
+    let prefix = '';
+    let suffix = '';
+    try {
+      const before = document.createRange();
+      before.selectNodeContents(answer);
+      before.setEnd(range.startContainer, range.startOffset);
+      prefix = before.toString().slice(-CONTEXT_LEN);
+      const after = document.createRange();
+      after.selectNodeContents(answer);
+      after.setStart(range.endContainer, range.endOffset);
+      suffix = after.toString().slice(0, CONTEXT_LEN);
+    } catch {
+      /* 兜底忽略 */
+    }
+    source = {
+      turnId,
+      exact: text,
+      ...(prefix ? { prefix } : {}),
+      ...(suffix ? { suffix } : {}),
+    };
+  }
   const rects = Array.from(range.getClientRects()).filter((r) => r.width > 0 || r.height > 0);
   const box = range.getBoundingClientRect();
   const first = rects[0] ?? box;
   const last = rects[rects.length - 1] ?? box;
-  return { text, cx: box.left + box.width / 2, top: first.top, bottom: last.bottom };
+  return { text, source, cx: box.left + box.width / 2, top: first.top, bottom: last.bottom };
 }
 
 export interface SelectionToolbarProps {
@@ -45,8 +81,8 @@ export interface SelectionToolbarProps {
   scrollRef: RefObject<HTMLElement>;
   /** 变化时关闭（切换会话） */
   resetKey?: string | null;
-  /** 确认回复：quote 是选中的文字，reply 是弹层里输入的内容（可为空） */
-  onReply: (quote: string, reply: string) => void;
+  /** 确认回复：quote 是选中的文字，reply 是弹层里输入的内容（可为空），source 是原文定位 */
+  onReply: (quote: string, reply: string, source?: SelectionSource) => void;
 }
 
 export function SelectionToolbar({ scrollRef, resetKey, onReply }: SelectionToolbarProps) {
@@ -180,9 +216,9 @@ export function SelectionToolbar({ scrollRef, resetKey, onReply }: SelectionTool
           quote={st.anchor.text}
           onCancel={close}
           onConfirm={(text) => {
-            const quote = st.anchor.text;
+            const { text: quote, source } = st.anchor;
             close();
-            onReply(quote, text);
+            onReply(quote, text, source);
           }}
         />
       )}

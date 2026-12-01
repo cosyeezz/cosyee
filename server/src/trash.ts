@@ -122,6 +122,7 @@ export class Trash {
     delete st.deleted[id];
     delete st.unread[id];
     delete st.forks[id];
+    if (st.replies) delete st.replies[id];
     this.pins.clear(id);
     this.stops?.clear(id);
     this.store.save();

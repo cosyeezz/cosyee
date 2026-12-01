@@ -37,6 +37,7 @@
   outline: none;
 }
 .cz-flow__column {
+  position: relative;
   max-width: var(--content-max);
   margin: 0 auto;
   padding: var(--sp-5) var(--sp-4) var(--sp-6);
@@ -188,6 +189,9 @@
 .cz-flow__qpart > .cz-flow__quote { margin-bottom: var(--sp-1); }
 .cz-flow__qpart > .cz-flow__quote:last-child { margin-bottom: 0; }
 .cz-flow__qpart + .cz-flow__qpart { margin-top: var(--sp-3); }
+.cz-flow__qpart.is-link { cursor: pointer; border-radius: var(--r-sm); }
+.cz-flow__qpart.is-link:hover > .cz-flow__quote { border-left-color: var(--accent); color: var(--text-2); }
+.cz-flow__qpart.is-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 /* 与输入框里的标签保持一致：小圆角胶囊 */
 .cz-flow__tag {
   display: inline-flex;

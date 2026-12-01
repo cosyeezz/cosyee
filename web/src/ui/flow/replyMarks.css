@@ -1,0 +1,93 @@
+/* 被回复原文的高亮与右侧页边图标（ReplyMarks.tsx） */
+
+/* CSS Custom Highlight API：深浅主题均用强调色，层级 sent < draft < hover < flash */
+::highlight(cz-reply-sent) {
+  background-color: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+::highlight(cz-reply-draft) {
+  background-color: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+::highlight(cz-reply-hover) {
+  background-color: color-mix(in srgb, var(--accent) 42%, transparent);
+}
+::highlight(cz-reply-flash) {
+  background-color: color-mix(in srgb, var(--accent) 62%, transparent);
+}
+
+:root[data-theme="light"] ::highlight(cz-reply-sent) {
+  background-color: color-mix(in srgb, var(--accent) 13%, transparent);
+}
+:root[data-theme="light"] ::highlight(cz-reply-draft) {
+  background-color: color-mix(in srgb, var(--accent) 19%, transparent);
+}
+:root[data-theme="light"] ::highlight(cz-reply-hover) {
+  background-color: color-mix(in srgb, var(--accent) 38%, transparent);
+}
+:root[data-theme="light"] ::highlight(cz-reply-flash) {
+  background-color: color-mix(in srgb, var(--accent) 55%, transparent);
+}
+
+/* 图标浮层：覆盖在 .cz-flow__column 上，仅按钮自身可点 */
+.cz-reply-marks {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.cz-reply-mark {
+  position: absolute;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  cursor: pointer;
+  pointer-events: auto;
+  opacity: 1;
+  transform: scale(1);
+  transition: opacity 180ms var(--ease-out), transform 180ms var(--ease-out);
+}
+@starting-style {
+  .cz-reply-mark {
+    opacity: 0;
+    transform: scale(0.8);
+  }
+}
+.cz-reply-mark.is-leaving {
+  opacity: 0;
+  transform: scale(0.85);
+  transition-duration: var(--dur-fast);
+  pointer-events: none;
+}
+.cz-reply-mark:hover {
+  transform: scale(1.1);
+}
+.cz-reply-mark:active {
+  transform: scale(0.95);
+}
+.cz-reply-mark:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* 草稿态：描边样式 */
+.cz-reply-mark--draft {
+  background: var(--bg);
+  border: 1.5px solid var(--accent);
+  color: var(--accent);
+}
+
+/* 已发出：实心样式 */
+.cz-reply-mark--sent {
+  background: var(--accent);
+  border: 1px solid var(--accent);
+  color: var(--on-accent);
+}
+
+/* 减少动效：只认 data-motion="reduce" */
+:root[data-motion="reduce"] .cz-reply-mark {
+  transition: none;
+}

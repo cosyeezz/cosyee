@@ -25,7 +25,7 @@ import {
   isCosyeeSkill,
   planHandoffMessage,
 } from '@cosyee/shared';
-import type { AppliedSettings, ClientMsg, ContextUsage, CosyeeUserEvent, LedgerAccountKind, LedgerBackend, QueueItem, QueueMode, ServerMsg, SessionConfig, SkillMode, StopInfo, StopKind, VideoJobView } from '@cosyee/shared';
+import type { AppliedSettings, ClientMsg, ContextUsage, CosyeeUserEvent, LedgerAccountKind, LedgerBackend, QueueItem, QueueMode, ReplySource, ServerMsg, SessionConfig, SkillMode, StopInfo, StopKind, VideoJobView } from '@cosyee/shared';
 import { readApiConfig } from '../accounts/api-config.js';
 import { DEFAULT_ID } from '../accounts/index.js';
 import { ClaudeSessionCollector } from '../ledger/collect/claudeSession.js';
@@ -40,6 +40,7 @@ import { accountCandidates, delegateAvailability, fallbackRoute, resolveRoute, r
 import type { DelegateRecorder, PersistedJob } from '../delegate/record.js';
 import { baseClaudeHome, claudeJsonPath, cosyeeHome, isSafeId, isSessionUuid, normalizeDir } from '../paths.js';
 import type { Pins } from '../pins.js';
+import { sanitizeReplySources } from '../replies.js';
 import type { Sessions } from '../sessions.js';
 import { type DiskSkill, listDiskAgentDescriptions, listDiskSkills, listSyncedSkills, readSkillContent, removeDiskSkill, skillDescription } from '../skillsDisk.js';
 import { type MentionedSkill, appendSkills } from '../skillMention.js';
@@ -107,6 +108,8 @@ export interface ManagerOptions {
   configs?: SessionConfigStore;
   /** 分支关系（新会话 ← 来源会话）的记录；不传则不记录（旧测试），分支仍可用，只是分支点之前的子代理面板打不开 */
   forks?: ForkStore;
+  /** 回复关系（回复消息 id → 被回复原文列表）的记录；不传则不记录（旧测试） */
+  replies?: ReplyStore;
   /** 委派执行过程的落盘；不传则不记（旧测试） */
   delegateRecord?: DelegateRecorder;
   /** 委派后端集合（claude / agy / codex）；不传则由 runner 用默认单例（旧测试） */
@@ -135,6 +138,10 @@ export interface ManagerOptions {
 
 export interface ForkStore {
   set(sessionId: string, cwd: string, src: string): void;
+}
+
+export interface ReplyStore {
+  record(sessionId: string, msgId: string, sources: ReplySource[]): void;
 }
 
 export interface SessionConfigStore {
@@ -323,6 +330,7 @@ export class Manager {
   private readonly accounts?: SessionAccounts;
   private readonly configs?: SessionConfigStore;
   private readonly forks?: ForkStore;
+  private readonly replies?: ReplyStore;
   /** 会话最近一次 system/init 的 skills（带插件前缀），另按 cwd 存一份给探测进程（探测进程不发消息，收不到 init） */
   private initSkills = new Map<string, string[]>();
   private initSkillsByCwd = new Map<string, string[]>();
@@ -393,6 +401,7 @@ export class Manager {
     this.accounts = opts.accounts;
     this.configs = opts.configs;
     this.forks = opts.forks;
+    this.replies = opts.replies;
     this.delegateRecord = opts.delegateRecord;
     this.delegateBackends = opts.delegateBackends;
     this.delegateAccounts = opts.delegateAccounts;
@@ -629,6 +638,10 @@ export class Manager {
 
     // 用户手动发送消息：清除之前的错误停止记录
     this.stops?.clear(id);
+    if (msg.id && Array.isArray(msg.replyTo) && msg.replyTo.length > 0) {
+      const clean = sanitizeReplySources(msg.replyTo);
+      if (clean.length > 0) this.replies?.record(id, msg.id, clean);
+    }
     this.sendInternal(id, cwd, msg.text, msg.config, { isNew: !!msg.isNew, msgId: msg.id, mode: msg.mode });
     this.dots.viewed(id);
   }

@@ -5,7 +5,7 @@ import { createPortal } from 'react-dom';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import rehypeHighlight from 'rehype-highlight';
-import { isElementRef, type Attachment, type PreviewInfo } from '@cosyee/shared';
+import { isElementRef, type Attachment, type PreviewInfo, type ReplySource } from '@cosyee/shared';
 import { Icon, type IconName } from '../icons/Icon';
 import { parseQuotes } from '../../core/quote';
 import { api } from '../../core/api';
@@ -191,6 +191,8 @@ export const UserMessage = memo(function UserMessage({
   attachments,
   onFork,
   forkEmpty = false,
+  replySources,
+  onJumpSource,
 }: {
   text: string;
   attachments: Attachment[];
@@ -198,6 +200,10 @@ export const UserMessage = memo(function UserMessage({
   onFork?: (stay: boolean) => void;
   /** 会话的第一条消息：分支出的是空白新会话，不提供「留在当前会话」 */
   forkEmpty?: boolean;
+  /** 该消息各引用块对应的原文定位（与 parseQuotes 顺序一一对应） */
+  replySources?: readonly ReplySource[];
+  /** 点击引用块跳转到对应原文并短暂闪烁 */
+  onJumpSource?: (source: ReplySource) => void;
 }) {
   // 选中回复的消息（`> ` 引用开头，可有多段）：按段渲染「引用 + 紧跟其后的回复」；回复 / 正文照常还原路径标签
   const parts = useMemo(() => parseQuotes(text), [text]);
@@ -263,12 +269,34 @@ export const UserMessage = memo(function UserMessage({
       </div>
       <div className={`cz-flow__bubble cz-spot${collapsed ? ' is-collapsed' : ''}`} ref={bubbleRef}>
         {parts
-          ? parts.map((p, i) => (
-              <div key={i} className="cz-flow__qpart">
-                <div className="cz-flow__quote" title={p.quote}>{p.quote}</div>
-                {md(p.text)}
-              </div>
-            ))
+          ? parts.map((p, i) => {
+              const src = onJumpSource && replySources ? replySources[i] : undefined;
+              return (
+                <div
+                  key={i}
+                  className={`cz-flow__qpart${src ? ' is-link' : ''}`}
+                  role={src ? 'button' : undefined}
+                  tabIndex={src ? 0 : undefined}
+                  aria-label={src ? '跳转到被回复的原文' : undefined}
+                  onClick={src ? (e) => {
+                    if (window.getSelection()?.toString()) return;
+                    const hit = (e.target as Element).closest('a, button, [role="button"]');
+                    if (hit && hit !== e.currentTarget) return;
+                    onJumpSource!(src);
+                  } : undefined}
+                  onKeyDown={src ? (e) => {
+                    if (e.target !== e.currentTarget) return;
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      onJumpSource!(src);
+                    }
+                  } : undefined}
+                >
+                  <div className="cz-flow__quote" title={p.quote}>{p.quote}</div>
+                  {md(p.text)}
+                </div>
+              );
+            })
           : md(text)}
         {collapsed && <div className="cz-flow__bubble-fade" aria-hidden="true" />}
         {overflow && (
