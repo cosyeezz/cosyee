@@ -513,7 +513,7 @@
 }
 .cz-flow__agent-row:hover { background: var(--bg-hover); }
 :root[data-input="keyboard"] .cz-flow__agent-row:focus-visible { outline: none; background: var(--focus-fill); }
-.cz-flow__agent-row > svg { flex: none; }
+.cz-flow__agent-row > :is(svg, .icon) { flex: none; }
 .cz-flow__agent-title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--text); }
 .cz-flow__agent-row:hover .cz-flow__agent-title { text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--text-3); }
 /* ---------- 技能 / MCP 面板（复用子代理面板外观） ---------- */

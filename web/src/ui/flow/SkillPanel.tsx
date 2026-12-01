@@ -41,8 +41,8 @@ export function groupSkills(skills: readonly SkillLoad[]): SkillGroup[] {
 
 const STATUS_ICON: Record<SkillLoad['status'], IconName> = {
   loading: 'agent-running',
-  loaded: 'done',
-  error: 'error',
+  loaded: 'agent-done',
+  error: 'agent-error',
 };
 const TITLE_CLASS: Record<SkillLoad['status'], string> = {
   loading: 'cz-st-tool',

@@ -1,0 +1,424 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>子代理列表状态图标 · 候选方案（已完成 / 出错 / 已停止）</title>
+<style>
+:root,
+:root[data-theme="light"]{
+  --bg:#f4f5fa;--surface:#fff;--stage:#eceef6;--line:#dcdfeb;--fg:#161827;--muted:#646a83;color-scheme:light;
+  --tk-a:#6a4dff;--tk-b:#00a6d6;--tk-c:#ee2f8c;--tk-d:#f2960a;
+  --tk-ok:#0f9d63;--tk-err:#dc2f3f;--tk-ink:#8a8fa6;--tk-on:#fff;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg:#0c0d14;--surface:#151722;--stage:#0f1019;--line:#272b3c;--fg:#e9eaf3;--muted:#8f94ab;color-scheme:dark;
+    --tk-a:#8b7bff;--tk-b:#35d6ff;--tk-c:#ff6bb5;--tk-d:#ffc15e;
+    --tk-ok:#3ddc97;--tk-err:#ff5d5d;--tk-ink:#6f7490;--tk-on:#0c0d14;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#0c0d14;--surface:#151722;--stage:#0f1019;--line:#272b3c;--fg:#e9eaf3;--muted:#8f94ab;color-scheme:dark;
+  --tk-a:#8b7bff;--tk-b:#35d6ff;--tk-c:#ff6bb5;--tk-d:#ffc15e;
+  --tk-ok:#3ddc97;--tk-err:#ff5d5d;--tk-ink:#6f7490;--tk-on:#0c0d14;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.6 system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
+.page{max-width:1000px;margin:0 auto;padding:28px 16px 64px;display:flex;flex-direction:column;gap:20px}
+h1{font-size:22px;font-weight:600;margin:0}
+h2{font-size:15px;font-weight:600;margin:0;color:var(--muted)}
+.muted{color:var(--muted);font-size:13px;margin:0}
+.bar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;font-size:13px}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.seg button{all:unset;cursor:pointer;padding:4px 12px;color:var(--muted)}
+.seg button[aria-pressed="true"]{background:var(--tk-a);color:#fff}
+.btn{font:500 12px inherit;color:var(--fg);background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:4px 10px;cursor:pointer;white-space:nowrap}
+.btn:hover{border-color:var(--tk-a);color:var(--tk-a)}
+.btn:focus-visible,.seg button:focus-visible,.stage-item:focus-visible{outline:2px solid var(--tk-b);outline-offset:2px}
+svg{display:block;flex:none;overflow:visible}
+
+/* 顶部舞台 */
+.top{background:var(--stage);border:1px solid var(--line);border-radius:12px;padding:16px;display:grid;grid-template-columns:repeat(6,1fr);gap:10px}
+.stage-item{all:unset;box-sizing:border-box;cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:10px;padding:14px 8px 12px;border-radius:10px;background:var(--surface);border:1px solid var(--line);transition:border-color .15s}
+.stage-item:hover{border-color:var(--tk-a)}
+.stage-icon{width:48px;height:48px;display:grid;place-items:center}
+.stage-label{font-size:12px;font-weight:500;text-align:center;line-height:1.35;color:var(--fg)}
+.stage-num{color:var(--muted);font-weight:400;margin-right:3px}
+
+/* 实景区卡片 */
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:12px;overflow:hidden;display:flex;flex-direction:column}
+.card.baseline{grid-column:1 / -1;border-style:dashed}
+.card-head{display:flex;flex-direction:column;gap:4px;padding:10px 14px;background:var(--stage);border-bottom:1px solid var(--line)}
+.card-head-top{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.card-title{display:flex;align-items:center;gap:6px;font-size:13px;font-weight:600;white-space:nowrap}
+.card-sub{font-size:12px;font-weight:400;color:var(--muted);line-height:1.4}
+.badge{font-size:11px;font-weight:500;padding:1px 6px;border-radius:999px;background:color-mix(in srgb,var(--tk-ok),transparent 84%);color:var(--tk-ok);white-space:nowrap}
+.badge.base{background:color-mix(in srgb,var(--tk-ink),transparent 82%);color:var(--muted)}
+
+/* 模拟子代理列表 */
+.agent-list{margin:10px 14px 12px;padding-left:10px;border-left:2px solid var(--line);display:flex;flex-direction:column;gap:2px}
+.row{display:flex;align-items:center;gap:8px;height:28px;min-width:0}
+.row-ico{width:14px;height:14px;display:grid;place-items:center;flex:none}
+.brand{width:14px;height:14px;display:block;flex:none;object-fit:contain}
+.row-title{font-size:13px;color:var(--fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.row.is-stopped .row-title{color:var(--muted)}
+.row-model{font-size:12px;color:var(--muted);opacity:.82;white-space:nowrap;flex:none}
+.pill{font-size:11px;line-height:1.2;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:1px 7px;white-space:nowrap;flex:none;margin-left:auto}
+.row-state-tag{font-size:11px;color:var(--muted);opacity:.7;white-space:nowrap;flex:none;width:40px;text-align:right}
+@media (max-width:760px){
+  .top{grid-template-columns:repeat(3,1fr)}
+  .grid{grid-template-columns:1fr}
+}
+
+/* ── 现有图标样式（来自 icons/icons.css） ── */
+.ci-agent-running .t{fill:none;stroke:var(--tk-ink);stroke-opacity:.25;stroke-width:6}
+.ci-agent-running .a{fill:none;stroke:var(--tk-a);stroke-width:6;stroke-linecap:round}
+.ci-agent-running .s{transform-origin:32px 32px;animation:ci-spin 1s linear infinite}
+
+.ci-done .b{transform-origin:32px 32px;animation:ci-badge .45s cubic-bezier(.34,1.56,.64,1) both}
+.ci-done .c{fill:none;stroke:var(--tk-on);stroke-width:6;stroke-linecap:round;stroke-linejoin:round;stroke-dasharray:1;animation:ci-draw .3s .25s ease-out both}
+.ci-done .k{fill:none;stroke:var(--tk-ok);stroke-width:3;stroke-linecap:round;opacity:0;transform-origin:32px 32px;animation:ci-spark .6s .3s ease-out both}
+
+.ci-error .g{animation:ci-shake .5s .3s ease-in-out 1}
+.ci-error .b{transform-origin:32px 32px;animation:ci-badge .45s cubic-bezier(.34,1.56,.64,1) both}
+.ci-error .x{fill:none;stroke:var(--tk-on);stroke-width:6;stroke-linecap:round}
+.ci-error .d{fill:var(--tk-on)}
+
+.ci-stopped .g{transform-origin:32px 32px;animation:ci-pop .3s ease-out both}
+.ci-stopped .r{fill:none;stroke:var(--tk-ink);stroke-width:3.5}
+.ci-stopped .q{fill:var(--tk-ink)}
+
+@keyframes ci-spin{to{transform:rotate(360deg)}}
+@keyframes ci-draw{from{stroke-dashoffset:1}to{stroke-dashoffset:0}}
+@keyframes ci-badge{from{transform:scale(.3);opacity:0}}
+@keyframes ci-spark{0%{transform:scale(.6);opacity:0}30%{opacity:1}100%{transform:scale(1.12);opacity:0}}
+@keyframes ci-shake{20%{transform:translateX(-4px)}40%{transform:translateX(4px)}60%{transform:translateX(-2.5px)}80%{transform:translateX(1.5px)}}
+@keyframes ci-pop{from{transform:scale(.8);opacity:0}to{transform:scale(1);opacity:1}}
+
+/* ── 候选方案动效与基础类 ── */
+.c-ring{fill:none;stroke-width:6;stroke-linecap:round;stroke-linejoin:round}
+.c-track{fill:none;stroke:var(--tk-ink);stroke-opacity:.25;stroke-width:6}
+.c-draw{stroke-dasharray:1;animation:ci-draw var(--dur,.3s) var(--del,0s) ease-out both}
+
+/* 方案 3：右臂冲出缺口并回弹 2px */
+.c3-arm{animation:c3-overshoot .45s cubic-bezier(.22,1,.36,1) both}
+@keyframes c3-overshoot{
+  0%{transform:translate(0,0)}
+  62%{transform:translate(3px,-3px)}
+  100%{transform:translate(0,0)}
+}
+
+/* 方案 5：柳叶勾 clip-path 从左往右展开 */
+.c5-reveal{animation:c5-wipe .4s ease-out both}
+@keyframes c5-wipe{
+  from{clip-path:inset(0 100% 0 0)}
+  to{clip-path:inset(0 0 0 0)}
+}
+
+/* 方案 6：6 个小点从环上收到圆心（0.3s）合成一个点 */
+.c6-p{animation:c6-in .3s cubic-bezier(.4,0,.2,1) both}
+@keyframes c6-in{
+  0%{transform:translate(var(--x),var(--y)) scale(.72);opacity:.9}
+  85%{transform:translate(0,0) scale(.95);opacity:1}
+  100%{transform:translate(0,0) scale(.6);opacity:0}
+}
+.c6-core{transform-origin:32px 32px;animation:c6-merge .22s .24s cubic-bezier(.34,1.56,.64,1) both}
+@keyframes c6-merge{
+  0%{transform:scale(.35);opacity:0}
+  65%{transform:scale(1.18);opacity:1}
+  100%{transform:scale(1);opacity:1}
+}
+.c6-still{transform-origin:32px 32px;animation:ci-pop .28s ease-out both}
+</style>
+</head>
+<body>
+<div class="page">
+  <header>
+    <h1>子代理列表状态图标 · 6 套细线候选</h1>
+    <p class="muted" style="margin-top:4px">对齐现有「执行中」细线圆环（64×64、r=21、stroke 6），重新设计 已完成 / 出错 / 已停止。点顶部大图可重播完成动效；每张卡片可点「演示 执行中→已完成」体验衔接。</p>
+  </header>
+
+  <div class="bar">
+    <span>主题</span>
+    <span class="seg" id="theme"><button data-v="">跟随系统</button><button data-v="light">浅色</button><button data-v="dark">深色</button></span>
+    <button class="btn" id="replayAll" type="button">全部重播</button>
+  </div>
+
+  <section aria-label="顶部舞台">
+    <div class="top" id="stage"></div>
+  </section>
+
+  <section aria-label="实景对照">
+    <div class="grid" id="grid"></div>
+  </section>
+</div>
+
+<script>
+let uid = 0;
+
+// 现有「执行中」转圈弧（icons/icons.js L25-27, L73-76）
+const ARC = [[62, .22], [40, .45], [18, 1]]
+  .map(([len, op]) => `<circle class="a" cx="32" cy="32" r="21" pathLength="100" transform="rotate(-90 32 32)" style="stroke-opacity:${op};stroke-dasharray:0 ${100 - len} ${len} 0"/>`)
+  .join('');
+
+const runningSvg = (size = 14) =>
+  `<svg class="ci ci-agent-running" width="${size}" height="${size}" viewBox="0 0 64 64" aria-hidden="true"><circle class="t" cx="32" cy="32" r="21"/><g class="s">${ARC}</g></svg>`;
+
+// 现状对照（icons/icons.js done / error / stopped）
+const BASELINE = {
+  id: 'baseline',
+  name: '现状对照',
+  sub: '现有实心渐变徽章（done / error）与旧版 stopped',
+  done: (size) => {
+    const id = 'ci' + (++uid);
+    return `<svg class="ci ci-done" width="${size}" height="${size}" viewBox="0 0 64 64" aria-hidden="true">` +
+      `<defs><linearGradient id="${id}-g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" style="stop-color:var(--tk-ok)"/><stop offset="1" style="stop-color:var(--tk-b)"/></linearGradient></defs>` +
+      `<path class="k" d="M57.9 42.7L62.5 44.6M42.7 57.9L44.6 62.5M21.3 57.9L19.4 62.5M6.1 42.7L1.5 44.6M6.1 21.3L1.5 19.4M21.3 6.1L19.4 1.5M42.7 6.1L44.6 1.5M57.9 21.3L62.5 19.4"/>` +
+      `<circle class="b" cx="32" cy="32" r="24" fill="url(#${id}-g)"/><path class="c" pathLength="1" d="M21 33L29 41L44 25"/></svg>`;
+  },
+  error: (size) => {
+    const id = 'ci' + (++uid);
+    return `<svg class="ci ci-error" width="${size}" height="${size}" viewBox="0 0 64 64" aria-hidden="true">` +
+      `<defs><linearGradient id="${id}-g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" style="stop-color:var(--tk-d)"/><stop offset=".45" style="stop-color:var(--tk-err)"/><stop offset="1" style="stop-color:var(--tk-c)"/></linearGradient></defs>` +
+      `<g class="g"><circle class="b" cx="32" cy="32" r="24" fill="url(#${id}-g)"/><path class="x" d="M32 19V35"/><circle class="d" cx="32" cy="44.5" r="3.6"/></g></svg>`;
+  },
+  stopped: (size) =>
+    `<svg class="ci ci-stopped" width="${size}" height="${size}" viewBox="0 0 64 64" aria-hidden="true">` +
+    `<g class="g"><circle class="r" cx="32" cy="32" r="22"/><rect class="q" x="24.5" y="24.5" width="15" height="15" rx="3.5"/></g></svg>`,
+};
+
+const wrap = (size, body) =>
+  `<svg width="${size}" height="${size}" viewBox="0 0 64 64" aria-hidden="true">${body}</svg>`;
+
+// 方案 6 的 6 个起始点（r=21 环上均匀分布）
+const DOTS6 = [0, 60, 120, 180, 240, 300].map((deg) => {
+  const rad = (deg - 90) * Math.PI / 180;
+  return [(21 * Math.cos(rad)).toFixed(1), (21 * Math.sin(rad)).toFixed(1)];
+});
+
+const SCHEMES = [
+  {
+    num: 1,
+    name: '环合',
+    badge: '首推',
+    sub: '12点顺时针补满 0.3s → 画勾 0.2s；出错为12点断口+感叹点',
+    done: (size) => wrap(size,
+      `<circle class="c-ring c-draw" style="stroke:var(--tk-ok);--dur:.3s;--del:0s" cx="32" cy="32" r="21" pathLength="1" transform="rotate(-90 32 32)"/>` +
+      `<path class="c-ring c-draw" style="stroke:var(--tk-ok);stroke-width:5;--dur:.2s;--del:.3s" pathLength="1" d="M22.5 32.5L29 39L42 25.5"/>`),
+    error: (size) => wrap(size,
+      `<circle class="c-ring" style="stroke:var(--tk-err);stroke-dasharray:304 56" cx="32" cy="32" r="21" pathLength="360" transform="rotate(-62 32 32)"/>` +
+      `<path class="c-ring" style="stroke:var(--tk-err);stroke-width:5.5" d="M32 21V32.5"/>` +
+      `<circle style="fill:var(--tk-err)" cx="32" cy="43" r="3.4"/>`),
+    stopped: (size) => wrap(size,
+      `<circle class="c-ring" style="stroke:var(--tk-ink)" cx="32" cy="32" r="21"/>` +
+      `<rect style="fill:var(--tk-ink)" x="25" y="25" width="14" height="14" rx="3"/>`),
+  },
+  {
+    num: 2,
+    name: '一笔环勾',
+    sub: '左下起绕圆约 300° 一笔拐成对勾 / ×，0.5s 描完',
+    done: (size) => wrap(size,
+      `<path class="c-ring c-draw" style="stroke:var(--tk-ok);--dur:.5s;--del:0s" pathLength="1" d="M26.6 52.3A21 21 0 1 0 11.2 29.1L27.5 40L44 24.5"/>`),
+    error: (size) => wrap(size,
+      `<path class="c-ring" style="stroke:var(--tk-err)" d="M17.2 46.8A21 21 0 1 0 17.2 17.2L39.5 39.5"/>` +
+      `<path class="c-ring" style="stroke:var(--tk-err)" d="M39.5 24.5L24.5 39.5"/>`),
+    stopped: (size) => wrap(size,
+      `<circle class="c-ring" style="stroke:var(--tk-ink)" cx="32" cy="32" r="21"/>` +
+      `<path class="c-ring" style="stroke:var(--tk-ink)" d="M22 32H42"/>`),
+  },
+  {
+    num: 3,
+    name: '缺口勾',
+    sub: '右上 60° 缺口，对勾右臂冲出缺口并回弹 2px',
+    done: (size) => wrap(size,
+      `<path class="c-ring" style="stroke:var(--tk-ok)" d="M52.8 29.4A21 21 0 1 1 34.9 11.2"/>` +
+      `<g class="c3-arm"><path class="c-ring c-draw" style="stroke:var(--tk-ok);--dur:.32s;--del:.04s" pathLength="1" d="M21 32L29 40L54 14"/></g>`),
+    error: (size) => wrap(size,
+      `<path class="c-ring" style="stroke:var(--tk-err)" d="M52.8 29.4A21 21 0 1 1 34.9 11.2"/>` +
+      `<circle style="fill:var(--tk-err)" cx="47.5" cy="16.5" r="5"/>`),
+    stopped: (size) => wrap(size,
+      `<path class="c-ring" style="stroke:var(--tk-ink)" d="M52.8 29.4A21 21 0 1 1 34.9 11.2"/>`),
+  },
+  {
+    num: 4,
+    name: '灰环绿勾',
+    sub: '保留执行中的淡灰底环，只画绿色对勾 / 红色 ×',
+    done: (size) => wrap(size,
+      `<circle class="c-track" cx="32" cy="32" r="21"/>` +
+      `<path class="c-ring c-draw" style="stroke:var(--tk-ok);--dur:.35s;--del:0s" pathLength="1" d="M22 32.5L29 39.5L43 24.5"/>`),
+    error: (size) => wrap(size,
+      `<circle class="c-track" cx="32" cy="32" r="21"/>` +
+      `<path class="c-ring" style="stroke:var(--tk-err)" d="M23 23L41 41M41 23L23 41"/>`),
+    stopped: (size) => wrap(size,
+      `<circle class="c-track" cx="32" cy="32" r="21"/>` +
+      `<rect style="fill:var(--tk-ink)" x="24.5" y="24.5" width="15" height="15" rx="3"/>`),
+  },
+  {
+    num: 5,
+    name: '小叶勾',
+    sub: '无外框填充柳叶形，两头尖中间粗，clip-path 从左展开',
+    done: (size) => wrap(size,
+      `<path class="c5-reveal" style="fill:var(--tk-ok)" d="M10 33C16 39 21 47 26.5 50C34 41 45 27 55 15C44 22 33 31 26.5 38C21 34 15 31 10 33Z"/>`),
+    error: (size) => wrap(size,
+      `<g style="fill:var(--tk-err)">` +
+      `<path d="M13 13Q39.5 24.5 51 51Q24.5 39.5 13 13Z"/>` +
+      `<path d="M51 13Q39.5 39.5 13 51Q24.5 24.5 51 13Z"/></g>`),
+    stopped: (size) => wrap(size,
+      `<path style="fill:var(--tk-ink)" d="M11 32Q32 21 53 32Q32 43 11 32Z"/>`),
+  },
+  {
+    num: 6,
+    name: '点阵收拢',
+    sub: '6 个小点从环上收拢到圆心（0.3s），合成直径 12/64 实心点',
+    done: (size) => wrap(size,
+      DOTS6.map(([x, y]) => `<circle class="c6-p" style="fill:var(--tk-ok);--x:${x}px;--y:${y}px" cx="32" cy="32" r="4"/>`).join('') +
+      `<circle class="c6-core" style="fill:var(--tk-ok)" cx="32" cy="32" r="6"/>`),
+    error: (size) => wrap(size,
+      `<circle class="c6-still" style="fill:var(--tk-err)" cx="32" cy="32" r="6"/>`),
+    stopped: (size) => wrap(size,
+      `<circle class="c6-still" style="fill:var(--tk-ink)" cx="32" cy="32" r="6"/>`),
+  },
+];
+
+// 模拟子代理行数据（覆盖 6 个品牌图标）
+const ROWS_SETS = [
+  [
+    { state: 'running', brand: 'claude', title: '梳理会话流状态图标样式', model: 'claude-sonnet-4-6', type: 'Explore' },
+    { state: 'done',    brand: 'antigravity', title: '生成六套候选 SVG 与动效', model: 'gemini-2.5-pro', type: 'Builder' },
+    { state: 'error',   brand: 'codebuddy', title: '校验暗色模式对比度', model: 'gpt-5.2', type: 'Verifier' },
+    { state: 'stopped', brand: 'kiro', title: '批量导出历史图标快照', model: 'claude-haiku-4-5', type: 'Script' },
+  ],
+  [
+    { state: 'running', brand: 'dsh', title: '检查子代理列表行间距', model: 'claude-opus-4-6', type: 'Review' },
+    { state: 'done',    brand: 'pi', title: '对齐执行中圆环线宽', model: 'gpt-5.2-codex', type: 'Builder' },
+    { state: 'error',   brand: 'claude', title: '拉取远程品牌资源清单', model: 'claude-sonnet-4-6', type: 'Research' },
+    { state: 'stopped', brand: 'antigravity', title: '清理临时预览缓存', model: 'gemini-2.5-flash', type: 'Ops' },
+  ],
+];
+
+const brandImg = (name) =>
+  `<img class="brand" src="../web/src/ui/icons/brand/${name}.svg" alt="${name}" width="14" height="14">`;
+
+// 1. 顶部舞台
+const stageEl = document.getElementById('stage');
+const stageReplays = SCHEMES.map((s) => {
+  const btn = document.createElement('button');
+  btn.className = 'stage-item';
+  btn.type = 'button';
+  btn.title = '点击重播完成动效';
+  const iconBox = document.createElement('div');
+  iconBox.className = 'stage-icon';
+  const label = document.createElement('div');
+  label.className = 'stage-label';
+  label.innerHTML = `<span class="stage-num">${s.num}</span>${s.name}${s.badge ? '（首推）' : ''}`;
+  btn.append(iconBox, label);
+  const replay = () => { iconBox.innerHTML = s.done(48); };
+  btn.addEventListener('click', replay);
+  replay();
+  stageEl.append(btn);
+  return replay;
+});
+
+// 2. 实景区卡片（现状 + 6 个方案）
+const gridEl = document.getElementById('grid');
+const cardReplays = [];
+
+function buildCard(item, rowSetIdx, isBaseline = false) {
+  const card = document.createElement('article');
+  card.className = 'card' + (isBaseline ? ' baseline' : '');
+
+  const head = document.createElement('div');
+  head.className = 'card-head';
+
+  const headTop = document.createElement('div');
+  headTop.className = 'card-head-top';
+
+  const titleWrap = document.createElement('div');
+  titleWrap.className = 'card-title';
+  titleWrap.innerHTML = isBaseline
+    ? `<span>${item.name}</span><span class="badge base">现状</span>`
+    : `<span>${item.num} · ${item.name}</span>${item.badge ? `<span class="badge">${item.badge}</span>` : ''}`;
+
+  const demoBtn = document.createElement('button');
+  demoBtn.className = 'btn';
+  demoBtn.type = 'button';
+  demoBtn.textContent = '演示 执行中→已完成';
+  headTop.append(titleWrap, demoBtn);
+
+  const subEl = document.createElement('div');
+  subEl.className = 'card-sub';
+  subEl.textContent = item.sub;
+
+  head.append(headTop, subEl);
+
+  const list = document.createElement('div');
+  list.className = 'agent-list';
+
+  const rows = ROWS_SETS[rowSetIdx % ROWS_SETS.length];
+  let doneSlot = null;
+  let timer = null;
+
+  const renderIcon = (state) => {
+    if (state === 'running') return runningSvg(14);
+    return item[state](14);
+  };
+
+  const renderRows = () => {
+    if (timer) { clearTimeout(timer); timer = null; }
+    demoBtn.textContent = '演示 执行中→已完成';
+    list.innerHTML = '';
+    rows.forEach((r) => {
+      const row = document.createElement('div');
+      row.className = 'row' + (r.state === 'stopped' ? ' is-stopped' : '');
+      const ico = document.createElement('span');
+      ico.className = 'row-ico';
+      ico.innerHTML = renderIcon(r.state);
+      if (r.state === 'done') doneSlot = ico;
+      row.append(ico);
+      row.insertAdjacentHTML('beforeend',
+        `${brandImg(r.brand)}<span class="row-title">${r.title}</span>` +
+        `<span class="row-model">${r.model}</span><span class="pill">${r.type}</span>`);
+      list.append(row);
+    });
+  };
+
+  demoBtn.addEventListener('click', () => {
+    if (timer) { clearTimeout(timer); timer = null; }
+    if (!doneSlot) return;
+    doneSlot.innerHTML = runningSvg(14);
+    demoBtn.textContent = '执行中…';
+    timer = setTimeout(() => {
+      timer = null;
+      doneSlot.innerHTML = item.done(14);
+      demoBtn.textContent = '演示 执行中→已完成';
+    }, 1200);
+  });
+
+  renderRows();
+  card.append(head, list);
+  gridEl.append(card);
+  cardReplays.push(renderRows);
+}
+
+buildCard(BASELINE, 0, true);
+SCHEMES.forEach((s, i) => buildCard(s, i, false));
+
+document.getElementById('replayAll').addEventListener('click', () => {
+  stageReplays.forEach((fn) => fn());
+  cardReplays.forEach((fn) => fn());
+});
+
+// 主题切换
+const btns = [...document.getElementById('theme').children];
+const setTheme = (v) => {
+  if (v) document.documentElement.dataset.theme = v;
+  else delete document.documentElement.dataset.theme;
+  btns.forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.v === v)));
+};
+btns.forEach((b) => b.addEventListener('click', () => setTheme(b.dataset.v)));
+setTheme(document.documentElement.dataset.theme || '');
+</script>
+</body>
+</html>

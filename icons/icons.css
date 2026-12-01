@@ -59,6 +59,22 @@
 .ci-agent-running .a{fill:none;stroke:var(--tk-a);stroke-width:6;stroke-linecap:round}
 .ci-agent-running .s{transform-origin:32px 32px;animation:ci-spin 1s linear infinite}
 
+/* ── 子代理 / 技能：已完成（缺口对勾：画勾冲出缺口并回弹，一次性） ── */
+.ci-agent-done .r{fill:none;stroke:var(--tk-ok);stroke-width:6;stroke-linecap:round;stroke-linejoin:round}
+.ci-agent-done .arm{animation:ci-overshoot .45s cubic-bezier(.22,1,.36,1) both}
+.ci-agent-done .c{fill:none;stroke:var(--tk-ok);stroke-width:6;stroke-linecap:round;stroke-linejoin:round;stroke-dasharray:1;animation:ci-draw .32s .04s ease-out both}
+
+/* ── 子代理 / 技能：出错（圆角三角描边 → 感叹号弹入 → 轻抖，一次性） ── */
+.ci-agent-error .g{animation:ci-shake .32s .48s ease-in-out 1}
+.ci-agent-error .tri{fill:none;stroke:var(--tk-err);stroke-width:5.5;stroke-linecap:round;stroke-linejoin:round;stroke-dasharray:1;animation:ci-draw .35s ease-out both}
+.ci-agent-error .m{transform-origin:32px 36px;animation:ci-pop .2s .28s ease-out both}
+.ci-agent-error .x{fill:none;stroke:var(--tk-err);stroke-width:5;stroke-linecap:round}
+.ci-agent-error .d{fill:var(--tk-err)}
+
+/* ── 子代理：已停止（灰环补满 + 圆角方块弹入，一次性） ── */
+.ci-agent-stopped .r{fill:none;stroke:var(--tk-ink);stroke-width:6;stroke-linecap:round;stroke-dasharray:1;animation:ci-draw .3s ease-out both}
+.ci-agent-stopped .q{fill:var(--tk-ink);transform-origin:32px 32px;animation:ci-pop .25s ease-out both}
+
 /* ── 子代理：打开浮层 ↗（悬停时箭头飞出再回来） ── */
 .ci-open .arw{fill:none;stroke:currentColor;stroke-width:3.2;stroke-linecap:round;stroke-linejoin:round}
 :is(button,a,[role="button"]):is(:hover,:focus-visible) .ci-open .arw,
@@ -117,6 +133,7 @@
 @keyframes ci-glow{0%,100%{opacity:.4}50%{opacity:.75}}
 @keyframes ci-beat{0%,100%{transform:scaleY(.24)}50%{transform:scaleY(1)}}
 @keyframes ci-draw{from{stroke-dashoffset:1}to{stroke-dashoffset:0}}
+@keyframes ci-overshoot{0%{transform:translate(0,0)}62%{transform:translate(3px,-3px)}100%{transform:translate(0,0)}}
 @keyframes ci-badge{from{transform:scale(.3);opacity:0}}
 @keyframes ci-spark{0%{transform:scale(.6);opacity:0}30%{opacity:1}100%{transform:scale(1.12);opacity:0}}
 @keyframes ci-shake{20%{transform:translateX(-4px)}40%{transform:translateX(4px)}60%{transform:translateX(-2.5px)}80%{transform:translateX(1.5px)}}

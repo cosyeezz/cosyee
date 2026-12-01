@@ -202,4 +202,25 @@ describe('SubagentList', () => {
     expect(rTyped.querySelector('.cz-flow__agent-model')?.textContent).toBe('Opus 4.6');
     expect(rTyped.querySelector('.cz-flow__agent-type')?.textContent).toBe('research');
   });
+
+  it('状态图标位于按钮内最后一个元素，且使用新的 agent-* 图标类', () => {
+    render(
+      <SubagentList
+        runs={[
+          mkItem('done', { title: '已完成任务', status: 'done', model: 'claude-sonnet-4-6', subagentType: 'Explore' }),
+          mkItem('err', { title: '出错任务', status: 'error', delegate: true, subagentType: 'verify' }),
+          mkItem('stop', { title: '已停止任务', status: 'done', delegate: true, delegateState: 'stopped' }),
+          mkItem('run', { title: '运行中任务', status: 'running', delegate: true, background: true }),
+        ]}
+      />,
+    );
+
+    const [rDone, rErr, rStop, rRun] = rows();
+    expect(rDone.lastElementChild?.querySelector('svg.ci-agent-done')).not.toBeNull();
+    expect(rErr.lastElementChild?.querySelector('svg.ci-agent-error')).not.toBeNull();
+    expect(rStop.lastElementChild?.querySelector('svg.ci-agent-stopped')).not.toBeNull();
+    expect(rRun.lastElementChild?.querySelector('svg.ci-agent-running')).not.toBeNull();
+    // 品牌图标在行首，不在行尾
+    expect(rDone.firstElementChild?.getAttribute('data-brand')).toBe('claude');
+  });
 });

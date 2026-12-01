@@ -259,6 +259,24 @@ const subagents: SubagentRun[] = [
       ],
     }),
   },
+  {
+    toolUseId: 'tu_agent_4',
+    title: '清理临时预览缓存',
+    subagentType: 'ops',
+    delegate: true,
+    delegateState: 'stopped',
+    model: 'claude-haiku-4-5',
+    route: { backend: 'kirocli', accountId: 'kiro-default', model: 'claude-haiku-4-5' },
+    status: 'done',
+    turn: subTurn({
+      id: 'sub-4',
+      userText: '扫描并清理历史构建缓存目录。',
+      status: 'interrupted',
+      reason: '已被用户停止',
+      endedAt: NOW - min(3) + 5_000,
+      steps: [],
+    }),
+  },
 ];
 
 export const subagentTurn: Turn = base({

@@ -74,6 +74,18 @@ export const ICONS = {
     label: '子代理执行中', where: '子代理面板 · ⟳（标题行和每一行）', live: true,
     render: () => `<circle class="t" cx="32" cy="32" r="21"/><g class="s">${ARC}</g>`,
   },
+  'agent-done': {
+    label: '子代理已完成', where: '子代理行 / 技能行 · 缺口对勾',
+    render: () => `<path class="r" d="M52.8 29.4A21 21 0 1 1 34.9 11.2"/><g class="arm"><path class="c" pathLength="1" d="M21 32L29 40L54 14"/></g>`,
+  },
+  'agent-error': {
+    label: '子代理出错', where: '子代理行 / 技能行 · 三角感叹号',
+    render: () => `<g class="g"><path class="tri" pathLength="1" d="M32 10L55 52H9Z"/><g class="m"><path class="x" d="M32 25.5V35"/><circle class="d" cx="32" cy="44" r="3.1"/></g></g>`,
+  },
+  'agent-stopped': {
+    label: '子代理已停止', where: '子代理行 · 灰环方块',
+    render: () => `<circle class="r" cx="32" cy="32" r="21" pathLength="1" transform="rotate(-90 32 32)"/><rect class="q" x="25" y="25" width="14" height="14" rx="3"/>`,
+  },
   open: {
     label: '打开浮层', where: '子代理面板 · ↗',
     render: () => `<g class="arw"><path d="M21 43L43 21"/><path d="M25 21H43V39"/></g>`,
