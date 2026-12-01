@@ -96,6 +96,8 @@ function cloneStop(info: StopInfo): StopInfo {
     at: info.at,
   };
   if (typeof info.retryAt === 'number' && Number.isFinite(info.retryAt)) out.retryAt = info.retryAt;
+  if (typeof info.resetsAt === 'number' && Number.isFinite(info.resetsAt) && info.resetsAt > 0) out.resetsAt = info.resetsAt;
+  if (typeof info.cwd === 'string' && info.cwd.length > 0) out.cwd = info.cwd;
   return out;
 }
 
@@ -109,13 +111,29 @@ export class StopStore {
     this.recoverRetrying();
   }
 
-  /** 服务重启时，上一次进程已不在：把残留的 retrying 记录改回 waiting（1 分钟后重试） */
+  /**
+   * 服务重启时，上一次进程已不在：把残留的 retrying 记录改回 waiting。
+   * 优先沿用原 retryAt / resetsAt 排期（已过期则保持原值以便尽快重试），都没有原值时兜底 now + 60s。
+   */
   private recoverRetrying(): void {
     const stops = this.store.state.stops;
     let changed = false;
-    const retryAt = this.now() + RECOVER_RETRY_DELAY_MS;
+    const fallbackRetryAt = this.now() + RECOVER_RETRY_DELAY_MS;
     for (const [id, info] of Object.entries(stops)) {
       if (info.state === 'retrying') {
+        const hasRetryAt = typeof info.retryAt === 'number' && Number.isFinite(info.retryAt);
+        const hasReset = typeof info.resetsAt === 'number' && Number.isFinite(info.resetsAt) && info.resetsAt > 0;
+        const resetRetryAt = hasReset ? info.resetsAt! * 1000 + RATE_LIMIT_BUFFER_MS : undefined;
+        let retryAt: number;
+        if (hasRetryAt && resetRetryAt !== undefined) {
+          retryAt = Math.max(info.retryAt!, resetRetryAt);
+        } else if (hasRetryAt) {
+          retryAt = info.retryAt!;
+        } else if (resetRetryAt !== undefined) {
+          retryAt = resetRetryAt;
+        } else {
+          retryAt = fallbackRetryAt;
+        }
         stops[id] = { ...cloneStop(info), state: 'waiting', retryAt };
         changed = true;
       }

@@ -2414,6 +2414,7 @@ export class Manager {
     const attempts = prev?.state === 'retrying' ? prev.attempts : 0;
     let state: StopInfo['state'];
     let retryAt: number | undefined;
+    let resetsAt: number | undefined;
     if (ev.kind === 'fatal') {
       state = 'stopped';
     } else if (ev.kind === 'rate_limit') {
@@ -2421,7 +2422,8 @@ export class Manager {
       if (hasReset) {
         // 拿到新的 resetsAt 时不累计次数上限，等到额度重置后再试
         state = 'waiting';
-        retryAt = ev.resetsAt! * 1000 + RATE_LIMIT_BUFFER_MS;
+        resetsAt = ev.resetsAt!;
+        retryAt = resetsAt * 1000 + RATE_LIMIT_BUFFER_MS;
       } else if (attempts >= MAX_AUTO_RETRIES) {
         state = 'gave_up';
       } else {
@@ -2437,10 +2439,13 @@ export class Manager {
         retryAt = now + transientRetryDelay(attempts);
       }
     }
+    const cwd = this.runners.get(id)?.cwd ?? this.cwdOf.get(id) ?? prev?.cwd;
     this.stops.set(id, {
       kind: ev.kind,
       reason: ev.reason,
       ...(retryAt !== undefined ? { retryAt } : {}),
+      ...(resetsAt !== undefined ? { resetsAt } : {}),
+      ...(cwd ? { cwd } : {}),
       attempts,
       state,
       at: now,
@@ -2506,6 +2511,7 @@ export class Manager {
     this.stops.set(id, {
       kind: info.kind,
       reason: info.reason,
+      ...(info.cwd ? { cwd: info.cwd } : {}),
       attempts: info.attempts,
       state: 'stopped',
       at: info.at,
@@ -2518,14 +2524,28 @@ export class Manager {
     if (!this.isSessionIdleForRetry(id)) return { ok: false, error: '会话正在执行中，无法重试' };
     this.retrying.add(id);
     try {
-      let cwd = this.cwdOf.get(id);
+      let cwd = this.cwdOf.get(id) ?? this.runners.get(id)?.cwd ?? expected.cwd ?? this.stops.get(id)?.cwd;
       if (!cwd && this.sessions?.findCwd) {
         try {
           cwd = (await this.sessions.findCwd(id)) ?? undefined;
-          if (cwd) this.cwdOf.set(id, cwd);
         } catch { /* ignore */ }
       }
-      if (!cwd) return { ok: false, error: '找不到会话的工作目录' };
+      if (cwd) this.cwdOf.set(id, cwd);
+      if (!cwd) {
+        if (!this.shuttingDown) {
+          const latest = this.stops.get(id);
+          if (latest && latest.state === expected.state) {
+            this.stops.set(id, {
+              kind: latest.kind,
+              reason: latest.reason,
+              attempts: latest.attempts,
+              state: 'gave_up',
+              at: this.now(),
+            });
+          }
+        }
+        return { ok: false, error: '找不到会话的工作目录' };
+      }
       if (this.shuttingDown) return { ok: false, error: '服务正在关闭' };
       const latest = this.stops.get(id);
       if (!latest || latest.state !== expected.state) return { ok: false, error: '停止记录已变更' };
@@ -2535,6 +2555,9 @@ export class Manager {
       this.stops.set(id, {
         kind: latest.kind,
         reason: latest.reason,
+        ...(latest.retryAt !== undefined ? { retryAt: latest.retryAt } : {}),
+        ...(latest.resetsAt !== undefined ? { resetsAt: latest.resetsAt } : {}),
+        cwd,
         attempts: latest.attempts + 1,
         state: 'retrying',
         at: this.now(),

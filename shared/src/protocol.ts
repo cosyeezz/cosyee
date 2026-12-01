@@ -1899,8 +1899,12 @@ export interface StopInfo {
   kind: StopKind;
   /** 错误原文（额度提示 / API Error / 退出原因） */
   reason: string;
-  /** 下次自动重试的时间（毫秒时间戳）；state 不是 waiting 时没有 */
+  /** 下次自动重试的时间（毫秒时间戳）；retrying 期间保留原值以便重启后按原计划排期 */
   retryAt?: number;
+  /** 额度重置时间（epoch 秒，来自 CLI rate_limit_event） */
+  resetsAt?: number;
+  /** 会话工作目录（落盘保存，供服务重启后自动重试恢复使用） */
+  cwd?: string;
   /** 已自动重试的次数 */
   attempts: number;
   state: StopState;

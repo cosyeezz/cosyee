@@ -745,6 +745,8 @@ function sanitize(raw: unknown): PersistedState {
         at: num(e.at, 0),
       };
       if (typeof e.retryAt === 'number' && Number.isFinite(e.retryAt)) info.retryAt = e.retryAt;
+      if (typeof e.resetsAt === 'number' && Number.isFinite(e.resetsAt) && e.resetsAt > 0) info.resetsAt = e.resetsAt;
+      if (typeof e.cwd === 'string' && e.cwd.length > 0) info.cwd = e.cwd;
       s.stops[sid] = info;
     }
   }

@@ -120,7 +120,7 @@ describe('classifyStop', () => {
 // ───────────── StopStore 落盘与重启恢复 ─────────────
 
 describe('StopStore 持久化与重启恢复', () => {
-  it('set/get/list/clear 触发 onChange，重启时把 retrying 改回 waiting (now + 1min)', async () => {
+  it('set/get/list/clear 触发 onChange，重启时无原 retryAt/resetsAt 的 retrying 兜底为 now + 1min', async () => {
     const file = path.join(dir, 'state.json');
     const store1 = new StateStore(file);
     const changes: [string, StopInfo | null][] = [];
@@ -133,7 +133,7 @@ describe('StopStore 持久化与重启恢复', () => {
     expect(changes).toHaveLength(2);
     await store1.idle();
 
-    // 模拟服务重启
+    // 模拟服务重启：无原 retryAt / resetsAt → 兜底 now + 60s
     const T_BOOT = 10_000;
     const store2 = new StateStore(file);
     const stops2 = new StopStore(store2, { now: () => T_BOOT });
@@ -150,6 +150,84 @@ describe('StopStore 持久化与重启恢复', () => {
     expect(stops2.clear(SID)).toBe(true);
     expect(stops2.get(SID)).toBeNull();
     expect(stops2.clear(SID)).toBe(false);
+    await store2.idle();
+  });
+
+  it('重启时 retrying 保留原 retryAt / resetsAt / cwd：未到期按原值排期，已过期保持原值尽快重试', async () => {
+    const SID3 = '44444444-4444-4444-8444-444444444444';
+    const file = path.join(dir, 'state.json');
+    const T_BOOT = 1_700_000_000_000;
+    const futureResetsAt = Math.floor(T_BOOT / 1000) + 3600;
+    const futureRetryAt = futureResetsAt * 1000 + RATE_LIMIT_BUFFER_MS;
+    const pastRetryAt = T_BOOT - 5_000;
+    const onlyResetsAt = Math.floor(T_BOOT / 1000) + 1800;
+
+    const store1 = new StateStore(file);
+    const stops1 = new StopStore(store1);
+    stops1.set(SID, {
+      kind: 'rate_limit',
+      reason: 'hit limit',
+      retryAt: futureRetryAt,
+      resetsAt: futureResetsAt,
+      cwd: dir,
+      attempts: 1,
+      state: 'retrying',
+      at: T_BOOT - 10_000,
+    });
+    stops1.set(SID2, {
+      kind: 'transient',
+      reason: '529 overloaded',
+      retryAt: pastRetryAt,
+      cwd: dir,
+      attempts: 2,
+      state: 'retrying',
+      at: T_BOOT - 10_000,
+    });
+    stops1.set(SID3, {
+      kind: 'rate_limit',
+      reason: 'hit limit',
+      resetsAt: onlyResetsAt,
+      cwd: dir,
+      attempts: 1,
+      state: 'retrying',
+      at: T_BOOT - 10_000,
+    });
+    await store1.idle();
+
+    const store2 = new StateStore(file);
+    const stops2 = new StopStore(store2, { now: () => T_BOOT });
+    // 未到期：按原 retryAt 排期（不提前到 now + 60s），且保留 resetsAt / cwd
+    expect(stops2.get(SID)).toEqual({
+      kind: 'rate_limit',
+      reason: 'hit limit',
+      retryAt: futureRetryAt,
+      resetsAt: futureResetsAt,
+      cwd: dir,
+      attempts: 1,
+      state: 'waiting',
+      at: T_BOOT - 10_000,
+    });
+    // 已过期：保持原 retryAt (<= T_BOOT)，下次轮询立即重试
+    expect(stops2.get(SID2)).toEqual({
+      kind: 'transient',
+      reason: '529 overloaded',
+      retryAt: pastRetryAt,
+      cwd: dir,
+      attempts: 2,
+      state: 'waiting',
+      at: T_BOOT - 10_000,
+    });
+    // 仅有 resetsAt 时按 resetsAt*1000 + buffer 排期
+    expect(stops2.get(SID3)).toEqual({
+      kind: 'rate_limit',
+      reason: 'hit limit',
+      retryAt: onlyResetsAt * 1000 + RATE_LIMIT_BUFFER_MS,
+      resetsAt: onlyResetsAt,
+      cwd: dir,
+      attempts: 1,
+      state: 'waiting',
+      at: T_BOOT - 10_000,
+    });
     await store2.idle();
   });
 
@@ -396,18 +474,20 @@ describe('Manager 错误停止与自动重试', () => {
     expect(fake.sent).toHaveLength(0);
     jobs.list = origList;
 
-    // 全部空闲，定时器推进触发轮询 → 发出重试消息
+    // 全部空闲，定时器推进触发轮询 → 发出重试消息（retrying 保留原 retryAt 与 cwd）
+    const origRetryAt = now - 500;
     await vi.advanceTimersByTimeAsync(1000);
     expect(fake.sent).toHaveLength(1);
     expect(fake.sent[0]!.text).toBe(retryPromptText('transient'));
     expect(stops.get(SID)).toEqual({
       kind: 'transient',
       reason: '529 overloaded',
+      retryAt: origRetryAt,
+      cwd: dir,
       attempts: 1,
       state: 'retrying',
       at: now,
     });
-    expect(stops.get(SID)?.retryAt).toBeUndefined();
 
     vi.useRealTimers();
     anyM.runners.delete(SID);
@@ -474,15 +554,15 @@ describe('Manager 错误停止与自动重试', () => {
     anyM.onRunnerStopped(SID, { kind: 'transient', reason: '500' });
     expect(stops.get(SID)).toMatchObject({ state: 'waiting', attempts: 2, retryAt: now + 15 * 60_000 });
 
-    // 第 3 次自动重试 → 失败 → gave_up（无 retryAt）
+    // 第 3 次自动重试 → 失败 → gave_up（无 retryAt，保留 cwd）
     now += 15 * 60_000;
     await m.pollRetries();
     expect(stops.get(SID)).toMatchObject({ state: 'retrying', attempts: 3 });
     fake.status = 'idle';
     anyM.onRunnerStopped(SID, { kind: 'transient', reason: '500' });
-    expect(stops.get(SID)).toEqual({ kind: 'transient', reason: '500', attempts: 3, state: 'gave_up', at: now });
+    expect(stops.get(SID)).toEqual({ kind: 'transient', reason: '500', cwd: dir, attempts: 3, state: 'gave_up', at: now });
 
-    // rate_limit 且拿到新 resetsAt：即使 attempts 已 >= 3 仍进入 waiting
+    // rate_limit 且拿到新 resetsAt：即使 attempts 已 >= 3 仍进入 waiting，并落盘 resetsAt 与 cwd
     stops.set(SID, { kind: 'rate_limit', reason: 'limit', attempts: 3, state: 'retrying', at: now });
     const nextReset = Math.floor(now / 1000) + 3600;
     anyM.onRunnerStopped(SID, { kind: 'rate_limit', reason: 'limit again', resetsAt: nextReset });
@@ -490,6 +570,8 @@ describe('Manager 错误停止与自动重试', () => {
       kind: 'rate_limit',
       state: 'waiting',
       attempts: 3,
+      resetsAt: nextReset,
+      cwd: dir,
       retryAt: nextReset * 1000 + RATE_LIMIT_BUFFER_MS,
     });
 
@@ -676,7 +758,94 @@ describe('Manager 错误停止与自动重试', () => {
     await m.shutdown(100);
   });
 
-  it('retryPromptText(interrupted) 返回重试文案，workspaces sanitize 保留 interrupted 与 inflight', () => {
+  it('executeRetry：重启后内存无 cwd 时回退使用 stop.cwd；仍无 cwd 时转 gave_up 并推送前端', async () => {
+    const now = 1_700_000_000_000;
+    const store = new StateStore(path.join(dir, 'state.json'));
+    const dots = new DotState(store);
+    const stops = new StopStore(store, { now: () => now });
+    const sessions = { findCwd: async () => null } as any;
+    const m = new Manager({ dots, sessions, stops, retryPollMs: 60_000, now: () => now });
+    const anyM = m as any;
+
+    const clientMsgs: ServerMsg[] = [];
+    const client = { send: (msg: ServerMsg) => clientMsgs.push(msg) };
+    m.addClient(client);
+    anyM.subs.set(SID, new Set([client]));
+    anyM.subs.set(SID2, new Set([client]));
+
+    // 1) stop 里带有 cwd，即使 cwdOf 和 sessions.findCwd 都没有，也能正常重试
+    const fake = makeFakeRunner(SID, dir);
+    const sendCalls: { id: string; cwd: string; text: string }[] = [];
+    anyM.sendInternal = (id: string, cwd: string, text: string) => {
+      sendCalls.push({ id, cwd, text });
+      fake.status = 'running';
+    };
+    stops.set(SID, {
+      kind: 'rate_limit',
+      reason: 'limit',
+      retryAt: now - 1000,
+      resetsAt: Math.floor(now / 1000) - 61,
+      cwd: dir,
+      attempts: 0,
+      state: 'waiting',
+      at: now - 5000,
+    });
+    await m.pollRetries();
+    expect(sendCalls).toHaveLength(1);
+    expect(sendCalls[0]).toEqual({ id: SID, cwd: dir, text: retryPromptText('rate_limit') });
+    expect(m.knownCwd(SID)).toBe(dir);
+    expect(stops.get(SID)).toEqual({
+      kind: 'rate_limit',
+      reason: 'limit',
+      retryAt: now - 1000,
+      resetsAt: Math.floor(now / 1000) - 61,
+      cwd: dir,
+      attempts: 1,
+      state: 'retrying',
+      at: now,
+    });
+
+    // 2) stop、cwdOf、sessions.findCwd 都没有 cwd → 转 gave_up 并推送前端，后续轮询不再重复尝试
+    clientMsgs.length = 0;
+    stops.set(SID2, {
+      kind: 'transient',
+      reason: '500',
+      retryAt: now - 1000,
+      attempts: 1,
+      state: 'waiting',
+      at: now - 5000,
+    });
+    clientMsgs.length = 0;
+    await m.pollRetries();
+    expect(stops.get(SID2)).toEqual({
+      kind: 'transient',
+      reason: '500',
+      attempts: 1,
+      state: 'gave_up',
+      at: now,
+    });
+    expect(clientMsgs).toContainEqual({
+      t: 'stop',
+      sessionId: SID2,
+      info: {
+        kind: 'transient',
+        reason: '500',
+        attempts: 1,
+        state: 'gave_up',
+        at: now,
+      },
+    });
+
+    // 再次轮询不会再触发推送或发送
+    clientMsgs.length = 0;
+    await m.pollRetries();
+    expect(clientMsgs).toHaveLength(0);
+    expect(sendCalls).toHaveLength(1);
+
+    await m.shutdown(100);
+  });
+
+  it('retryPromptText(interrupted) 返回重试文案，workspaces sanitize 保留 interrupted、inflight、cwd 与 resetsAt', () => {
     const prompt = retryPromptText('interrupted');
     expect(prompt).toContain('服务重启');
     expect(prompt).toContain('重试');
@@ -686,7 +855,15 @@ describe('Manager 错误停止与自动重试', () => {
       file,
       JSON.stringify({
         stops: {
-          [SID]: { kind: 'interrupted', reason: '服务重启，这一轮没有执行完', attempts: 0, state: 'stopped', at: 1234 },
+          [SID]: {
+            kind: 'interrupted',
+            reason: '服务重启，这一轮没有执行完',
+            attempts: 0,
+            state: 'stopped',
+            at: 1234,
+            cwd: dir,
+            resetsAt: 1_700_005_000,
+          },
         },
         inflight: {
           [SID]: { cwd: dir, at: 5678 },
@@ -706,6 +883,8 @@ describe('Manager 错误停止与自动重试', () => {
       attempts: 0,
       state: 'stopped',
       at: 1234,
+      cwd: dir,
+      resetsAt: 1_700_005_000,
     });
     expect(store.state.inflight).toEqual({
       [SID]: { cwd: dir, at: 5678 },
