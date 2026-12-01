@@ -602,8 +602,15 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
           ...(c.ultracode ? { ultracode: true } : {}),
           ...(c.permissionMode === 'plan' ? { permissionMode: 'plan' as const } : {}), // auto 是缺省，不存
         };
+        // 淘汰最旧的条目；带非默认权限模式的不淘汰，避免模式回落成 auto
         const keys = Object.keys(store.state.sessionConfigs);
-        for (const k of keys.slice(0, Math.max(0, keys.length - MAX_SESSION_CONFIGS))) delete store.state.sessionConfigs[k];
+        let excess = keys.length - MAX_SESSION_CONFIGS;
+        for (const k of keys) {
+          if (excess <= 0) break;
+          if (store.state.sessionConfigs[k]?.permissionMode) continue;
+          delete store.state.sessionConfigs[k];
+          excess--;
+        }
         store.save();
       },
     },
