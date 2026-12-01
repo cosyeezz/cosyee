@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { compactDetail } from './orchestrator.js';
 import type { DrainBeginOptions, DrainReport } from '../drain.js';
 import { packAgentRoutes, registerPackRebuild } from '../pack/api.js';
 import type { PackManager } from '../pack/manager.js';
@@ -665,5 +666,21 @@ describe('packAgentRoutes POST rebuild', () => {
       typeof data.message === 'string';
     expect(recognizedByCli).toBe(true);
     expect(data.ok && data.stage === 'draining').toBe(true);
+  });
+});
+
+describe('compactDetail', () => {
+  it('去掉定位符行、截断压缩代码长行、只留末尾', () => {
+    const long = 'x'.repeat(5000);
+    const raw = `服务端退出了（exit code: 1）：\nfile:///a/server.mjs:1066\n${long}\n${' '.repeat(3000)}^\n\nError: 启动即崩溃\n    at file:///a/server.mjs:1066:8388`;
+    const out = compactDetail(raw);
+    expect(out).toContain('Error: 启动即崩溃');
+    expect(out).toContain('…（截断）');
+    expect(out).not.toMatch(/ {100}/);
+    expect(out.length).toBeLessThan(800);
+    const many = Array.from({ length: 60 }, (_, i) => `line${i}`).join('\n');
+    const t = compactDetail(many).split('\n');
+    expect(t[0]).toBe('…');
+    expect(t.at(-1)).toBe('line59');
   });
 });

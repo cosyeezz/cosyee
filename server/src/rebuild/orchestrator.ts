@@ -163,18 +163,36 @@ function formatFailureMessage(error: string | null | undefined, lines: string[])
   const base = (error && error.trim()) || '编译失败';
   if (lines.length === 0) return base;
   const tail = lines.slice(-FAILURE_LOG_TAIL_LINES);
-  return `${base}\n\n最近日志（末尾 ${tail.length} 行）：\n${tail.join('\n')}`;
+  return `${base}\n\n最近日志（末尾 ${tail.length} 行）：\n${tail.map((l) => (l.length > DETAIL_MAX_LINE ? `${l.slice(0, DETAIL_MAX_LINE)}…（截断）` : l)).join('\n')}`;
+}
+
+const DETAIL_MAX_LINE = 240;
+const DETAIL_MAX_LINES = 24;
+
+/**
+ * 精简启动失败原因：打包产物报错时 stderr 会带出整行压缩代码和满屏空格的定位符，
+ * 去掉空白/定位符行、单行截断、只留末尾若干行（报错与栈帧在末尾）。
+ */
+export function compactDetail(text: string): string {
+  const lines = text
+    .split(/\r?\n/)
+    .map((l) => l.trimEnd())
+    .filter((l) => l.trim() !== '' && !/^\s*[\^~]+\s*$/.test(l))
+    .map((l) => (l.length > DETAIL_MAX_LINE ? `${l.slice(0, DETAIL_MAX_LINE)}…（截断）` : l));
+  const tail = lines.length > DETAIL_MAX_LINES ? ['…', ...lines.slice(-DETAIL_MAX_LINES)] : lines;
+  return tail.join('\n');
 }
 
 function extractRollbackDetail(raw: string): string {
-  const trimmed = raw.trim();
+  let trimmed = raw.trim();
   const prefixes = ['新版本启动失败，已回退到上一版：', '新版本启动失败：'];
   for (const prefix of prefixes) {
     if (trimmed.startsWith(prefix)) {
-      return trimmed.slice(prefix.length).trim();
+      trimmed = trimmed.slice(prefix.length).trim();
+      break;
     }
   }
-  return trimmed;
+  return compactDetail(trimmed);
 }
 
 function formatRollbackNotice(detail: string | null): string {
