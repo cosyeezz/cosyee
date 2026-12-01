@@ -3,7 +3,7 @@
 // 下区：每次 API 请求一根三段堆叠柱（底：读缓存、中：写缓存、顶：未命中），柱高 = 上下文大小，左上角叠放竖排图例；
 // 两区共用横向格子中心 PAD_X + slot * (i + 0.5)，悬停竖线与压缩竖虚线贯穿两区；
 // 悬停或键盘左右键切换时在提示框内一并展示增长来源（最多前 3 条），「最大增长」按钮直接高亮对应柱子并显示提示。
-import { useEffect, useId, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from 'react';
+import { forwardRef, useEffect, useId, useImperativeHandle, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from 'react';
 import type { CachePoint, CompactMark, Turn } from '@cosyee/shared';
 import { prettyModel } from '../flow/format';
 import { CountUp } from '../motion/CountUp';
@@ -53,6 +53,53 @@ interface CompactGroup {
   marks: CompactMark[];
 }
 
+export interface CacheChartSummary {
+  /** 最新请求的上下文大小（无数据时为 null） */
+  lastSize: number | null;
+  /** 是否有有效命中率数据 */
+  hasRate: boolean;
+  /** 最新有效命中率（0–100，无数据时为 null） */
+  lastRate: number | null;
+  /** 最大正增长的请求下标（无正增长时为 -1） */
+  topIndex: number;
+  /** 最大正增长的 token 增量（无正增长时为 0） */
+  topDelta: number;
+}
+
+/** 从缓存走势点计算最新上下文大小、最新命中率与最大单次正增长（供面板顶部数值行与图表共用） */
+export function cacheChartSummary(points: readonly CachePoint[] | undefined, creditsOnly = false): CacheChartSummary {
+  const list = points ?? [];
+  if (list.length === 0) {
+    return { lastSize: null, hasRate: false, lastRate: null, topIndex: -1, topDelta: 0 };
+  }
+  const vals = list.map(sizeOf);
+  const hasRate = !creditsOnly && list.some((p) => inputOf(p) > 0);
+  let lastRate: number | null = null;
+  if (hasRate) {
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (inputOf(list[i]!) > 0) {
+        lastRate = list[i]!.rate;
+        break;
+      }
+    }
+  }
+  let topIndex = -1;
+  let topDelta = 0;
+  for (let i = 1; i < list.length; i++) {
+    const d = vals[i]! - vals[i - 1]!;
+    if (d > 0 && (topIndex < 0 || d > topDelta)) {
+      topIndex = i;
+      topDelta = d;
+    }
+  }
+  return { lastSize: vals[list.length - 1]!, hasRate, lastRate, topIndex, topDelta };
+}
+
+export interface ContextCacheChartHandle {
+  /** 高亮指定下标的柱子并聚焦图表（供外部「最大增长」按钮调用） */
+  highlight: (index: number) => void;
+}
+
 export interface ContextCacheChartProps {
   points: CachePoint[] | undefined;
   turns?: Turn[];
@@ -64,9 +111,11 @@ export interface ContextCacheChartProps {
   compact?: boolean;
   /** 全部只有 credits（Kiro CLI）：不画命中率折线和命中率数字 */
   creditsOnly?: boolean;
+  /** 是否显示图表自带的标题数值行（主面板已合并到顶部数值行时传 false，其余调用方默认 true） */
+  header?: boolean;
 }
 
-export function ContextCacheChart({
+export const ContextCacheChart = forwardRef<ContextCacheChartHandle, ContextCacheChartProps>(function ContextCacheChart({
   points,
   turns,
   compactions,
@@ -74,7 +123,8 @@ export function ContextCacheChart({
   singleTurn = false,
   compact = false,
   creditsOnly = false,
-}: ContextCacheChartProps) {
+  header = true,
+}, ref) {
   const list = points ?? [];
   const [hover, setHover] = useState<number | null>(null);
   const [hoverCompact, setHoverCompact] = useState<string | null>(null);
@@ -106,6 +156,14 @@ export function ContextCacheChart({
       rafRef.current = null;
     }
   }, []);
+
+  useImperativeHandle(ref, () => ({
+    highlight(index: number) {
+      setHoverCompact(null);
+      setHover(index);
+      svgRef.current?.focus({ preventScroll: true });
+    },
+  }), []);
 
   const hasRate = !creditsOnly && list.some((p) => inputOf(p) > 0);
   const barH = compact ? BAR_H_COMPACT : BAR_H_FULL;
@@ -301,33 +359,35 @@ export function ContextCacheChart({
 
   return (
     <div className={`cz-ctx__cache cz-ctx__cc${compact ? ' is-compact' : ''}`}>
-      <div className="cz-ctx__cache-head cz-ctx__cc-head">
-        <span className="cz-ctx__cc-metrics">
-          <CountUp className="cz-ctx__cache-now" testId="ctx-now" value={geo.vals[last]!} format={formatTokens} play={intro} duration={1000} delay={120} />
-          {hasRate && lastRate !== null && (
-            <>
-              <span className="cz-ctx__cc-sep" aria-hidden="true">·</span>
-              <span className="cz-ctx__cc-rate">
-                <CountUp className="cz-ctx__cc-rate-val" testId="cache-now" value={lastRate} format={pctInt} play={intro} duration={1000} delay={180} />
-                <span className="cz-ctx__cache-sub">命中</span>
-              </span>
-            </>
+      {header && (
+        <div className="cz-ctx__cache-head cz-ctx__cc-head">
+          <span className="cz-ctx__cc-metrics">
+            <CountUp className="cz-ctx__cache-now" testId="ctx-now" value={geo.vals[last]!} format={formatTokens} play={intro} duration={1000} delay={120} />
+            {hasRate && lastRate !== null && (
+              <>
+                <span className="cz-ctx__cc-sep" aria-hidden="true">·</span>
+                <span className="cz-ctx__cc-rate">
+                  <CountUp className="cz-ctx__cc-rate-val" testId="cache-now" value={lastRate} format={pctInt} play={intro} duration={1000} delay={180} />
+                  <span className="cz-ctx__cache-sub">命中</span>
+                </span>
+              </>
+            )}
+          </span>
+          {!compact && top > 0 && (
+            <button
+              type="button"
+              className="cz-ctx__link cz-ctx__grow-top"
+              onClick={() => {
+                setHoverCompact(null);
+                setHover(top);
+                svgRef.current?.focus({ preventScroll: true });
+              }}
+            >
+              最大增长 {signed(geo.deltas[top]!)}
+            </button>
           )}
-        </span>
-        {!compact && top > 0 && (
-          <button
-            type="button"
-            className="cz-ctx__link cz-ctx__grow-top"
-            onClick={() => {
-              setHoverCompact(null);
-              setHover(top);
-              svgRef.current?.focus({ preventScroll: true });
-            }}
-          >
-            最大增长 {signed(geo.deltas[top]!)}
-          </button>
-        )}
-      </div>
+        </div>
+      )}
 
       <div className="cz-ctx__cache-plot">
         {hasBars && (
@@ -337,22 +397,26 @@ export function ContextCacheChart({
             aria-label="图例筛选高亮"
             style={{ top: `${(geo.barTop / H) * 100}%` }}
           >
-            {legendItems.map((it) => (
-              <button
-                key={it.key}
-                type="button"
-                className={`cz-ctx__cc-leg${hotLegend === it.key ? ' is-hot' : ''}${hotLegend && hotLegend !== it.key ? ' is-dim' : ''}`}
-                onMouseEnter={() => setHotLegend(it.key)}
-                onMouseLeave={() => setHotLegend((curKey) => (curKey === it.key ? null : curKey))}
-                onFocus={() => setHotLegend(it.key)}
-                onBlur={() => setHotLegend((curKey) => (curKey === it.key ? null : curKey))}
-                onClick={() => setHotLegend((curKey) => (curKey === it.key ? null : it.key))}
-                aria-pressed={hotLegend === it.key}
-              >
-                <i className={`cz-ctx__cc-sw is-${it.key}`} aria-hidden="true" />
-                <span>{it.label}</span>
-              </button>
-            ))}
+            {legendItems.map((it) => {
+              const hot = hotLegend === it.key;
+              return (
+                <button
+                  key={it.key}
+                  type="button"
+                  className={`cz-ctx__cc-leg${hot ? ' is-hot' : ''}${hotLegend && !hot ? ' is-dim' : ''}`}
+                  aria-label={it.label}
+                  aria-pressed={hot}
+                  onMouseEnter={() => setHotLegend(it.key)}
+                  onMouseLeave={() => setHotLegend((curKey) => (curKey === it.key ? null : curKey))}
+                  onFocus={() => setHotLegend(it.key)}
+                  onBlur={() => setHotLegend((curKey) => (curKey === it.key ? null : curKey))}
+                  onClick={() => setHotLegend((curKey) => (curKey === it.key ? null : it.key))}
+                >
+                  <i className={`cz-ctx__cc-sw is-${it.key}`} aria-hidden="true" />
+                  {hot && <span className="cz-ctx__cc-leg-tip" role="tooltip">{it.label}</span>}
+                </button>
+              );
+            })}
           </div>
         )}
         <svg
@@ -554,4 +618,4 @@ export function ContextCacheChart({
       </div>
     </div>
   );
-}
+});

@@ -14,7 +14,7 @@ import { CountUp } from '../motion/CountUp';
 import { useWake } from '../motion/useWake';
 import { useHeld } from '../motion/useHeld';
 import { Subagents, type SubagentsProps } from './Subagents';
-import { ContextCacheChart } from './ContextCacheChart';
+import { cacheChartSummary, ContextCacheChart, type ContextCacheChartHandle } from './ContextCacheChart';
 import { UsageSection, type Billing } from './UsageSection';
 import { Chevron, Fold, Reveal } from './Fold';
 import { Switch } from './Switch';
@@ -198,6 +198,8 @@ export function ContextPanel({
   const [mcpOpen, setMcpOpen] = useState(false);
   // 数据第一次到达时：数字滚动、条形擦出、走势描出、各块依次出现
   const waking = useWake(!!usage);
+  const cacheChartRef = useRef<ContextCacheChartHandle>(null);
+  const cacheSummary = useMemo(() => cacheChartSummary(cache), [cache]);
   // 每个工具在本会话里的调用次数（会话流每次更新都会变，按 turns 记忆）
   const callCounts = useMemo(() => toolCallCounts(turns), [turns]);
   const skillCounts = useMemo(() => skillCallCounts(turns), [turns]);
@@ -307,26 +309,48 @@ export function ContextPanel({
             )}
           </div>
         )}
-        {/* 概览 */}
-        <section className="cz-ctx__overview">
-          <div className="cz-ctx__overview-nums">
-            <CountUp className="cz-ctx__percent" value={usage.percent} format={formatPercent} play={waking} duration={1000} />
-            <div className="cz-ctx__used">
-              <CountUp value={usage.usedTokens} format={formatTokens} play={waking} duration={1000} /> / {formatTokens(usage.totalTokens)}
+        {/* 上下文与缓存：标题 + 刷新/收起、当前上下文大小（唯一来源 usage.usedTokens）与命中率/最大增长、占比条与分类列表、命中率折线与堆叠柱 */}
+        <section className="cz-ctx__section cz-ctx__section--first cz-ctx__overview-sec" aria-label="上下文与缓存">
+          <div className="cz-ctx__sec-top">
+            <h3 className="cz-ctx__sub">上下文与缓存</h3>
+            <div className="cz-ctx__head-actions">
+              {refreshBtn}
+              {collapseBtn}
             </div>
           </div>
-          <div className="cz-ctx__head-actions">
-            {refreshBtn}
-            {collapseBtn}
+
+          <div className="cz-ctx__overview-nums">
+            <div className="cz-ctx__overview-main">
+              <CountUp className="cz-ctx__used-big" testId="ctx-now" value={usage.usedTokens} format={formatTokens} play={waking} duration={1000} />
+              <span className="cz-ctx__used-total">/ {formatTokens(usage.totalTokens)}</span>
+              <CountUp className="cz-ctx__percent-sub" value={usage.percent} format={formatPercent} play={waking} duration={1000} />
+            </div>
+            {(cacheSummary.lastRate !== null || cacheSummary.topIndex > 0) && (
+              <div className="cz-ctx__overview-meta">
+                {cacheSummary.lastRate !== null && (
+                  <span className="cz-ctx__overview-hit">
+                    命中 <CountUp className="cz-ctx__overview-hit-val" testId="cache-now" value={cacheSummary.lastRate} format={(n) => `${Math.round(n)}%`} play={waking} duration={1000} delay={180} />
+                  </span>
+                )}
+                {cacheSummary.lastRate !== null && cacheSummary.topIndex > 0 && (
+                  <span className="cz-ctx__cc-sep" aria-hidden="true">·</span>
+                )}
+                {cacheSummary.topIndex > 0 && (
+                  <button
+                    type="button"
+                    className="cz-ctx__link cz-ctx__grow-top"
+                    onClick={() => cacheChartRef.current?.highlight(cacheSummary.topIndex)}
+                  >
+                    最大增长 +{formatTokens(cacheSummary.topDelta)}
+                  </button>
+                )}
+              </div>
+            )}
           </div>
-        </section>
 
-        <Breakdown usage={usage} denom={denom} />
+          <Breakdown usage={usage} denom={denom} />
 
-        {/* 上下文与缓存：命中率折线 + 堆叠柱（读/写/未命中）+ 压缩标注 */}
-        <section className="cz-ctx__section">
-          <h3 className="cz-ctx__sub">上下文与缓存</h3>
-          <ContextCacheChart points={cache} turns={turns} compactions={compactions} intro={waking} />
+          <ContextCacheChart ref={cacheChartRef} points={cache} turns={turns} compactions={compactions} intro={waking} header={false} />
         </section>
 
         {/* 用量与花费：token 用量与按价格表算的会话金额，按层级 / 模型查看 */}

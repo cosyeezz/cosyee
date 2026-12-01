@@ -476,7 +476,8 @@ describe('ContextPanel 上下文与缓存合并图', () => {
     expect(subs.indexOf('上下文与缓存')).toBeGreaterThanOrEqual(0);
     expect(subs.indexOf('上下文与缓存')).toBeLessThan(subs.indexOf('用量与花费'));
     expect(subs.indexOf('上下文与缓存')).toBeLessThan(subs.indexOf('Skills'));
-    expect(el.querySelector('[data-testid="ctx-now"]')?.textContent).toBe('31.5k');
+    // 上下文大小统一取自 usage.usedTokens（不再显示图表末点的输入 token）
+    expect(el.querySelector('[data-testid="ctx-now"]')?.textContent).toBe('45.2k');
     expect(el.querySelector('[data-testid="cache-now"]')?.textContent).toBe('98%');
     const svg = el.querySelector('svg.cz-ctx__cc-svg')!;
     expect(svg.getAttribute('role')).toBe('img');

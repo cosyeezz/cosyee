@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it } from 'vitest';
 import { act } from 'react';
+import { createRef } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { CachePoint, CompactMark } from '@cosyee/shared';
-import { ContextCacheChart } from './ContextCacheChart';
+import { cacheChartSummary, ContextCacheChart, type ContextCacheChartHandle } from './ContextCacheChart';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -61,12 +62,14 @@ describe('ContextCacheChart', () => {
     expect(cols).toHaveLength(3);
     expect(cols[2]!.classList.contains('is-est')).toBe(true);
 
-    // 图例叠在柱区左上角（位于 .cz-ctx__cache-plot 内），不含「命中率」，点击切换筛选高亮
+    // 图例叠在柱区左上角（仅色点，不含「命中率」），默认无提示文本；点击/聚焦后显示小提示并联动高亮
     const legendBtns = [...el.querySelectorAll<HTMLButtonElement>('.cz-ctx__cache-plot .cz-ctx__cc-leg')];
-    expect(legendBtns.map((b) => b.textContent)).toEqual(['读缓存', '写缓存', '未命中']);
-    const readBtn = legendBtns.find((b) => b.textContent === '读缓存')!;
+    expect(legendBtns.map((b) => b.getAttribute('aria-label'))).toEqual(['读缓存', '写缓存', '未命中']);
+    expect(el.querySelector('.cz-ctx__cc-leg-tip')).toBeNull();
+    const readBtn = legendBtns.find((b) => b.getAttribute('aria-label') === '读缓存')!;
     act(() => { readBtn.click(); });
     expect(svg.getAttribute('data-hot')).toBe('read');
+    expect(el.querySelector('.cz-ctx__cc-leg-tip')?.textContent).toBe('读缓存');
   });
 
   it('compact 模式下上下两区按比例缩小、隐藏最大增长按钮且点击不展开明细', () => {
@@ -103,5 +106,22 @@ describe('ContextCacheChart', () => {
     ];
     const el = mount(<ContextCacheChart points={emptyBars} />);
     expect(el.querySelector('.cz-ctx__cc-legend')).toBeNull();
+  });
+
+  it('header={false} 时隐藏自带标题数值行，可通过 ref.highlight 高亮柱子，cacheChartSummary 算出一致摘要', () => {
+    const ref = createRef<ContextCacheChartHandle>();
+    const el = mount(<ContextCacheChart ref={ref} points={pts} header={false} />);
+    expect(el.querySelector('.cz-ctx__cc-head')).toBeNull();
+    expect(el.querySelector('[data-testid="ctx-now"]')).toBeNull();
+
+    const summary = cacheChartSummary(pts);
+    expect(summary.lastSize).toBe(14_000);
+    expect(summary.lastRate).toBe(90.5);
+    expect(summary.topIndex).toBe(2);
+    expect(summary.topDelta).toBe(2400);
+
+    act(() => { ref.current!.highlight(summary.topIndex); });
+    expect(el.querySelectorAll('.cz-ctx__cc-col')[2]?.classList.contains('is-hover')).toBe(true);
+    expect(el.querySelector('[data-testid="ctx-tip"]')?.textContent).toContain('第 3 次请求');
   });
 });
