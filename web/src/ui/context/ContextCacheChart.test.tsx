@@ -42,14 +42,12 @@ describe('ContextCacheChart', () => {
     // 普通模式（含命中率）：上区折线 36 + 间距 10 + 下区柱高 72 + 上下边距 18 = 136
     expect(svg.getAttribute('viewBox')).toBe('0 0 280 136');
 
-    // 上区折线在 y=10..46，下区柱底线在 y=128，互不重叠
+    // 上区折线在 y=10..46，下区柱底线在 y=128，互不重叠；无右侧百分比刻度文字
     const bases = [...svg.querySelectorAll('line.cz-ctx__cache-base')].map((l) => Number(l.getAttribute('y1')));
     expect(bases).toEqual([46, 128]);
     const grids = [...svg.querySelectorAll('line.cz-ctx__cc-grid')].map((l) => Number(l.getAttribute('y1')));
-    expect(grids).toEqual([10, 28]);
-    const ticks = [...svg.querySelectorAll('text.cz-ctx__cc-tick')];
-    expect(ticks.map((t) => t.textContent)).toEqual(['100%', '50%', '0%']);
-    expect(Number(ticks[2]!.getAttribute('y'))).toBeLessThan(56);
+    expect(grids).toEqual([28]);
+    expect(svg.querySelectorAll('text.cz-ctx__cc-tick')).toHaveLength(0);
 
     // 压缩虚线与悬停竖线贯穿上下两区（到 y=128）
     const compactEls = el.querySelectorAll('[data-testid="cc-compact"]');
@@ -63,8 +61,10 @@ describe('ContextCacheChart', () => {
     expect(cols).toHaveLength(3);
     expect(cols[2]!.classList.contains('is-est')).toBe(true);
 
-    // 点击图例按钮切换筛选高亮
-    const readBtn = [...el.querySelectorAll<HTMLButtonElement>('.cz-ctx__cc-leg')].find((b) => b.textContent === '读缓存')!;
+    // 图例叠在柱区左上角（位于 .cz-ctx__cache-plot 内），不含「命中率」，点击切换筛选高亮
+    const legendBtns = [...el.querySelectorAll<HTMLButtonElement>('.cz-ctx__cache-plot .cz-ctx__cc-leg')];
+    expect(legendBtns.map((b) => b.textContent)).toEqual(['读缓存', '写缓存', '未命中']);
+    const readBtn = legendBtns.find((b) => b.textContent === '读缓存')!;
     act(() => { readBtn.click(); });
     expect(svg.getAttribute('data-hot')).toBe('read');
   });
@@ -94,5 +94,14 @@ describe('ContextCacheChart', () => {
     expect(svg.querySelector('.cz-ctx__cc-axis')).toBeNull();
     expect(svg.querySelector('.cz-ctx__cc-rate-layer')).toBeNull();
     expect(svg.querySelector('line.cz-ctx__cc-cross')!.getAttribute('y2')).toBe('82');
+    expect(el.querySelector('.cz-ctx__cache-plot .cz-ctx__cc-legend')).not.toBeNull();
+  });
+
+  it('没有柱子时不显示图例', () => {
+    const emptyBars: CachePoint[] = [
+      { id: 'z0', turn: 0, input: 0, create: 0, read: 0, rate: 0, output: 0, model: 'claude-sonnet-4-5' },
+    ];
+    const el = mount(<ContextCacheChart points={emptyBars} />);
+    expect(el.querySelector('.cz-ctx__cc-legend')).toBeNull();
   });
 });

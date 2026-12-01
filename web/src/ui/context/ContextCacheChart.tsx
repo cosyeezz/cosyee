@@ -1,6 +1,6 @@
 // 上下文与缓存上下分区走势：
-// 上区：命中率细折线（右侧 0–100% 刻度仅属于折线区；creditsOnly / 无命中率时隐藏不留白）；
-// 下区：每次 API 请求一根三段堆叠柱（底：读缓存、中：写缓存、顶：未命中），柱高 = 上下文大小；
+// 上区：命中率细折线（creditsOnly / 无命中率时隐藏不留白）；
+// 下区：每次 API 请求一根三段堆叠柱（底：读缓存、中：写缓存、顶：未命中），柱高 = 上下文大小，左上角叠放竖排图例；
 // 两区共用横向格子中心 PAD_X + slot * (i + 0.5)，悬停竖线与压缩竖虚线贯穿两区；
 // 悬停或键盘左右键切换时在提示框内一并展示增长来源（最多前 3 条），「最大增长」按钮直接高亮对应柱子并显示提示。
 import { useEffect, useId, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from 'react';
@@ -13,7 +13,6 @@ import { formatTokens } from './formatTokens';
 
 const W = 280;
 const PAD_X = 6;
-const PAD_RIGHT_AXIS = 30;
 const PAD_RIGHT_PLAIN = 6;
 const PAD_TOP = 10;
 const PAD_BOTTOM = 8;
@@ -31,7 +30,7 @@ const DOT_R = 3.5;
 /** 比上一次多出这么多 token 就算「打大了」，柱子标警示标记 */
 export const JUMP_TOKENS = 5000;
 
-type LegendKey = 'read' | 'create' | 'input' | 'rate';
+type LegendKey = 'read' | 'create' | 'input';
 
 const signed = (n: number) => `${n >= 0 ? '+' : '−'}${formatTokens(Math.abs(n))}`;
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}…` : s);
@@ -118,7 +117,7 @@ export function ContextCacheChart({
   const barBase = barTop + barH;
   const plotBottom = barBase;
   const H = plotBottom + PAD_BOTTOM;
-  const padR = hasRate ? PAD_RIGHT_AXIS : PAD_RIGHT_PLAIN;
+  const padR = PAD_RIGHT_PLAIN;
   const plotW = W - PAD_X - padR;
 
   const geo = useMemo(() => {
@@ -293,11 +292,11 @@ export function ContextCacheChart({
     lastCrossXRef.current = geo.cx[hover]!;
   }
 
-  const legendItems: { key: LegendKey; label: string; kind: 'box' | 'line' }[] = [
-    { key: 'read', label: '读缓存', kind: 'box' },
-    { key: 'create', label: '写缓存', kind: 'box' },
-    { key: 'input', label: '未命中', kind: 'box' },
-    ...(hasRate ? [{ key: 'rate' as const, label: '命中率', kind: 'line' as const }] : []),
+  const hasBars = geo.hs.some((h) => h > 0);
+  const legendItems: { key: LegendKey; label: string }[] = [
+    { key: 'read', label: '读缓存' },
+    { key: 'create', label: '写缓存' },
+    { key: 'input', label: '未命中' },
   ];
 
   return (
@@ -330,30 +329,32 @@ export function ContextCacheChart({
         )}
       </div>
 
-      <div className="cz-ctx__cc-legend" role="group" aria-label="图例筛选高亮">
-        {legendItems.map((it) => (
-          <button
-            key={it.key}
-            type="button"
-            className={`cz-ctx__cc-leg${hotLegend === it.key ? ' is-hot' : ''}${hotLegend && hotLegend !== it.key ? ' is-dim' : ''}`}
-            onMouseEnter={() => setHotLegend(it.key)}
-            onMouseLeave={() => setHotLegend((curKey) => (curKey === it.key ? null : curKey))}
-            onFocus={() => setHotLegend(it.key)}
-            onBlur={() => setHotLegend((curKey) => (curKey === it.key ? null : curKey))}
-            onClick={() => setHotLegend((curKey) => (curKey === it.key ? null : it.key))}
-            aria-pressed={hotLegend === it.key}
-          >
-            {it.kind === 'line' ? (
-              <i className="cz-ctx__cc-sw-line" aria-hidden="true" />
-            ) : (
-              <i className={`cz-ctx__cc-sw is-${it.key}`} aria-hidden="true" />
-            )}
-            <span>{it.label}</span>
-          </button>
-        ))}
-      </div>
-
       <div className="cz-ctx__cache-plot">
+        {hasBars && (
+          <div
+            className="cz-ctx__cc-legend"
+            role="group"
+            aria-label="图例筛选高亮"
+            style={{ top: `${(geo.barTop / H) * 100}%` }}
+          >
+            {legendItems.map((it) => (
+              <button
+                key={it.key}
+                type="button"
+                className={`cz-ctx__cc-leg${hotLegend === it.key ? ' is-hot' : ''}${hotLegend && hotLegend !== it.key ? ' is-dim' : ''}`}
+                onMouseEnter={() => setHotLegend(it.key)}
+                onMouseLeave={() => setHotLegend((curKey) => (curKey === it.key ? null : curKey))}
+                onFocus={() => setHotLegend(it.key)}
+                onBlur={() => setHotLegend((curKey) => (curKey === it.key ? null : curKey))}
+                onClick={() => setHotLegend((curKey) => (curKey === it.key ? null : it.key))}
+                aria-pressed={hotLegend === it.key}
+              >
+                <i className={`cz-ctx__cc-sw is-${it.key}`} aria-hidden="true" />
+                <span>{it.label}</span>
+              </button>
+            ))}
+          </div>
+        )}
         <svg
           ref={svgRef}
           className="cz-ctx__cc-svg"
@@ -374,15 +375,11 @@ export function ContextCacheChart({
             </pattern>
           </defs>
 
-          {/* 上区：命中率参考线、右侧 0–100% 刻度与底线 */}
+          {/* 上区：命中率 50% 淡参考线与底线 */}
           {hasRate && (
             <g className="cz-ctx__cc-axis" aria-hidden="true">
-              <line className="cz-ctx__cc-grid" x1={PAD_X} x2={W - padR} y1={geo.rateTop} y2={geo.rateTop} />
               <line className="cz-ctx__cc-grid" x1={PAD_X} x2={W - padR} y1={geo.rateMid} y2={geo.rateMid} />
               <line className="cz-ctx__cache-base" x1={PAD_X} x2={W - padR} y1={geo.rateBase} y2={geo.rateBase} />
-              <text className="cz-ctx__cc-tick" x={W - 1} y={geo.rateTop + 3} textAnchor="end">100%</text>
-              <text className="cz-ctx__cc-tick" x={W - 1} y={geo.rateMid + 3} textAnchor="end">50%</text>
-              <text className="cz-ctx__cc-tick" x={W - 1} y={geo.rateBase + 2} textAnchor="end">0%</text>
             </g>
           )}
 
