@@ -10,11 +10,10 @@ import {
 import { Icon, type IconName } from '../icons/Icon';
 import { viewportBounds } from '../layout/viewport';
 import { Menu, type MenuEntry } from '../menus/Menu';
-import { CountUp } from '../motion/CountUp';
 import { useWake } from '../motion/useWake';
 import { useHeld } from '../motion/useHeld';
 import { Subagents, type SubagentsProps } from './Subagents';
-import { cacheChartSummary, ContextCacheChart, type ContextCacheChartHandle } from './ContextCacheChart';
+import { ContextTrend } from './ContextTrend';
 import { UsageSection, type Billing } from './UsageSection';
 import { Chevron, Fold, Reveal } from './Fold';
 import { Switch } from './Switch';
@@ -198,8 +197,6 @@ export function ContextPanel({
   const [mcpOpen, setMcpOpen] = useState(false);
   // 数据第一次到达时：数字滚动、条形擦出、走势描出、各块依次出现
   const waking = useWake(!!usage);
-  const cacheChartRef = useRef<ContextCacheChartHandle>(null);
-  const cacheSummary = useMemo(() => cacheChartSummary(cache), [cache]);
   // 每个工具在本会话里的调用次数（会话流每次更新都会变，按 turns 记忆）
   const callCounts = useMemo(() => toolCallCounts(turns), [turns]);
   const skillCounts = useMemo(() => skillCallCounts(turns), [turns]);
@@ -309,7 +306,7 @@ export function ContextPanel({
             )}
           </div>
         )}
-        {/* 上下文与缓存：标题 + 刷新/收起、当前上下文大小（唯一来源 usage.usedTokens）与命中率/最大增长、占比条与分类列表、命中率折线与堆叠柱 */}
+        {/* 上下文与缓存：标题 + 刷新/收起、ContextTrend（当前上下文大数字 + 可展开占比条 + 缓存命中折线 + 上下文堆叠柱） */}
         <section className="cz-ctx__section cz-ctx__section--first cz-ctx__overview-sec" aria-label="上下文与缓存">
           <div className="cz-ctx__sec-top">
             <h3 className="cz-ctx__sub">上下文与缓存</h3>
@@ -319,38 +316,16 @@ export function ContextPanel({
             </div>
           </div>
 
-          <div className="cz-ctx__overview-nums">
-            <div className="cz-ctx__overview-main">
-              <CountUp className="cz-ctx__used-big" testId="ctx-now" value={usage.usedTokens} format={formatTokens} play={waking} duration={1000} />
-              <span className="cz-ctx__used-total">/ {formatTokens(usage.totalTokens)}</span>
-              <CountUp className="cz-ctx__percent-sub" value={usage.percent} format={formatPercent} play={waking} duration={1000} />
-            </div>
-            {(cacheSummary.lastRate !== null || cacheSummary.topIndex > 0) && (
-              <div className="cz-ctx__overview-meta">
-                {cacheSummary.lastRate !== null && (
-                  <span className="cz-ctx__overview-hit">
-                    命中 <CountUp className="cz-ctx__overview-hit-val" testId="cache-now" value={cacheSummary.lastRate} format={(n) => `${Math.round(n)}%`} play={waking} duration={1000} delay={180} />
-                  </span>
-                )}
-                {cacheSummary.lastRate !== null && cacheSummary.topIndex > 0 && (
-                  <span className="cz-ctx__cc-sep" aria-hidden="true">·</span>
-                )}
-                {cacheSummary.topIndex > 0 && (
-                  <button
-                    type="button"
-                    className="cz-ctx__link cz-ctx__grow-top"
-                    onClick={() => cacheChartRef.current?.highlight(cacheSummary.topIndex)}
-                  >
-                    最大增长 +{formatTokens(cacheSummary.topDelta)}
-                  </button>
-                )}
-              </div>
-            )}
-          </div>
-
-          <Breakdown usage={usage} denom={denom} />
-
-          <ContextCacheChart ref={cacheChartRef} points={cache} turns={turns} compactions={compactions} intro={waking} header={false} />
+          <ContextTrend
+            used={usage.usedTokens}
+            window={usage.totalTokens}
+            percent={usage.percent}
+            points={cache}
+            turns={turns}
+            compactions={compactions}
+            intro={waking}
+            bar={<Breakdown usage={usage} denom={denom} />}
+          />
         </section>
 
         {/* 用量与花费：token 用量与按价格表算的会话金额，按层级 / 模型查看 */}

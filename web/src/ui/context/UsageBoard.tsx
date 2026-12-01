@@ -1,9 +1,10 @@
 // 统一用量统计看板：主会话右侧悬浮轨（layout="rail"）与子代理浮层底部统计区（layout="dock"）共用。
-// 渲染三块卡片：上下文占用、上下文与缓存、花费。
+// rail 布局渲染上下文占用、上下文与缓存、花费；dock 布局将占用与走势合并为 ContextTrend 卡片 + 花费卡片。
 import { useMemo, useState, type CSSProperties } from 'react';
 import type { AccountEntry, PriceTable, SubagentAccountOption, SubagentConfig, SubagentCost, Turn, UsageTrack } from '@cosyee/shared';
 import { CountUp } from '../motion/CountUp';
 import { ContextCacheChart } from './ContextCacheChart';
+import { ContextTrend } from './ContextTrend';
 import { CostChart } from './CostChart';
 import { UsageBar, usageDenom } from './ContextPanel';
 import { COST_SOURCES, formatCredits, formatUsd } from './cost';
@@ -58,7 +59,7 @@ export function UsageBoard({
   );
 
   const hasPoints = stats.trend.length > 0;
-  const showOccupancy = track.breakdown ? true : isDock && hasPoints;
+  const showOccupancy = !isDock && !!track.breakdown;
   const cardCls = isDock ? 'cz-ub-dock__card' : 'cz-crail__card';
   const listCls = isDock ? 'cz-ub-dock' : 'cz-crail__list';
   const railSources = !isDock && stats.cost.sub > 0 && stats.cost.total > 0
@@ -76,83 +77,80 @@ export function UsageBoard({
     <div className={listCls}>
       {showOccupancy && (
         <section className={cardCls} style={{ '--i': 0 } as CSSProperties} aria-label="上下文占用">
-          {isDock && <h3 className="cz-ctx__sub">上下文占用</h3>}
           <div className="cz-ctx__overview">
             {stats.occupancy.percent !== null ? (
               <>
                 <CountUp
-                  className={isDock ? 'cz-ub-dock__percent' : 'cz-crail__percent'}
-                  testId={isDock ? 'dock-percent' : undefined}
+                  className="cz-crail__percent"
                   value={stats.occupancy.percent}
                   format={formatPercent}
                   play={false}
                 />
-                <span className={isDock ? 'cz-ub-dock__used' : 'cz-crail__used'}>
+                <span className="cz-crail__used">
                   {formatTokens(stats.occupancy.used)} / {formatTokens(stats.occupancy.window!)}
                 </span>
               </>
             ) : (
               <>
                 <CountUp
-                  className={isDock ? 'cz-ub-dock__percent' : 'cz-crail__percent'}
-                  testId={isDock ? 'dock-used' : undefined}
+                  className="cz-crail__percent"
                   value={stats.occupancy.used}
                   format={formatTokens}
                   play={false}
                 />
-                <span className={isDock ? 'cz-ub-dock__used' : 'cz-crail__used'}>窗口未知</span>
+                <span className="cz-crail__used">窗口未知</span>
               </>
             )}
           </div>
-          {track.breakdown ? (
+          {track.breakdown && (
             <UsageBar usage={track.breakdown} denom={occDenom} hot={hot} onHot={setHot} />
-          ) : (
-            <>
-              <UsageBar
-                segments={stats.occupancy.segments}
-                denom={occDenom}
-                hot={hot}
-                onHot={setHot}
-                ariaLabel={
-                  stats.occupancy.percent !== null
-                    ? `已用 ${formatPercent(stats.occupancy.percent)}`
-                    : `已用 ${formatTokens(stats.occupancy.used)}`
-                }
-              />
-              {stats.occupancy.segments.length > 0 && (
-                <div className="cz-ub-dock__legend">
-                  {stats.occupancy.segments.map((s) => (
-                    <span
-                      key={s.key}
-                      className={`cz-ub-dock__leg${hot === s.key ? ' is-hot' : ''}`}
-                      onMouseEnter={() => setHot(s.key)}
-                      onMouseLeave={() => setHot(null)}
-                    >
-                      <span className="cz-ub-dock__dot" style={{ background: s.color }} />
-                      <span>{s.label}</span>
-                      <span className="cz-ub-dock__leg-val">{formatTokens(s.tokens)}</span>
-                    </span>
-                  ))}
-                </div>
-              )}
-            </>
           )}
         </section>
       )}
 
       {hasPoints && (
         <>
-          <section className={cardCls} style={{ '--i': 1 } as CSSProperties}>
-            <h3 className="cz-ctx__sub">上下文与缓存</h3>
-            <ContextCacheChart
-              points={stats.trend}
-              turns={turns}
-              compactions={track.compactions}
-              singleTurn={isDock}
-              compact
-              creditsOnly={stats.creditsOnly}
-            />
-          </section>
+          {isDock ? (
+            <section className={cardCls} style={{ '--i': 0 } as CSSProperties} aria-label="上下文与缓存">
+              <h3 className="cz-ctx__sub">上下文与缓存</h3>
+              <ContextTrend
+                used={stats.occupancy.used}
+                window={stats.occupancy.window}
+                percent={stats.occupancy.percent}
+                points={stats.trend}
+                turns={turns}
+                compactions={track.compactions}
+                compact
+                singleTurn
+                creditsOnly={stats.creditsOnly}
+                percentTestId="dock-percent"
+                bar={
+                  <UsageBar
+                    segments={stats.occupancy.segments}
+                    denom={occDenom}
+                    hot={hot}
+                    onHot={setHot}
+                    ariaLabel={
+                      stats.occupancy.percent !== null
+                        ? `已用 ${formatPercent(stats.occupancy.percent)}`
+                        : `已用 ${formatTokens(stats.occupancy.used)}`
+                    }
+                  />
+                }
+              />
+            </section>
+          ) : (
+            <section className={cardCls} style={{ '--i': 1 } as CSSProperties}>
+              <h3 className="cz-ctx__sub">上下文与缓存</h3>
+              <ContextCacheChart
+                points={stats.trend}
+                turns={turns}
+                compactions={track.compactions}
+                compact
+                creditsOnly={stats.creditsOnly}
+              />
+            </section>
+          )}
 
           {stats.creditsOnly ? (
             <section className={cardCls} style={{ '--i': 2 } as CSSProperties} aria-label="用量（Kiro credits）">

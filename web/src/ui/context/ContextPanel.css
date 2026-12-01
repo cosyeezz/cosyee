@@ -103,36 +103,50 @@
 /* 切换会话：新数据还没到，先留着上一份并压暗，到了再亮回来 */
 .cz-ctx.is-stale .cz-ctx__body { opacity: .42; filter: saturate(.6); pointer-events: none; }
 
-/* 概览（UsageBoard / ChartRail 仍复用 .cz-ctx__overview；主面板首节使用 .cz-ctx__overview-sec） */
+/* 概览（UsageBoard rail 仍复用 .cz-ctx__overview；主面板首节与子代理 dock 使用 .cz-ctx__trend） */
 .cz-ctx__overview { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--sp-2); }
 .cz-ctx__overview-sec { gap: var(--sp-2); }
 .cz-ctx__sec-top { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); min-height: 28px; }
-.cz-ctx__overview-nums { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .cz-ctx__overview-main { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 6px; min-width: 0; font-variant-numeric: tabular-nums; }
 .cz-ctx__used-big { font-size: 28px; font-weight: 600; line-height: 1.1; color: var(--text); white-space: nowrap; }
 .cz-ctx__used-total { color: var(--text-2); font-size: var(--fs-md); white-space: nowrap; }
 .cz-ctx__percent-sub { color: var(--text-3); font-size: var(--fs-xs); white-space: nowrap; margin-left: 2px; }
-.cz-ctx__overview-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 2px 6px;
-  min-width: 0;
-  color: var(--text-3);
-  font-size: var(--fs-xs);
-  line-height: 1.4;
-  font-variant-numeric: tabular-nums;
-}
-.cz-ctx__overview-hit { white-space: nowrap; }
-.cz-ctx__overview-hit-val { color: var(--text-2); font-weight: 500; }
-.cz-ctx__overview-meta .cz-ctx__grow-top { margin-left: 0; margin-right: 0; padding: 1px 5px; }
-/* 节内各图之间用细分割线隔开（比节分割线淡一档） */
-.cz-ctx__overview-sec > .cz-ctx__bar-toggle,
-.cz-ctx__overview-sec > .cz-ctx__cc {
-  margin-top: var(--sp-1);
+
+/* 上下文与缓存统一走势块（ContextTrend） */
+.cz-ctx__trend { display: flex; flex-direction: column; gap: var(--sp-3); min-width: 0; }
+.cz-ctx__trend-hero { display: flex; flex-direction: column; gap: var(--sp-2); min-width: 0; }
+.cz-ctx__trend .cz-ctx__bar { height: 6px; border-radius: 3px; gap: 1px; }
+.cz-ctx__trend.is-compact .cz-ctx__used-big { font-size: 22px; }
+.cz-ctx__trend.is-compact .cz-ctx__used-total { font-size: var(--fs-sm); }
+.cz-ctx__trend > .cz-ctx__cache-empty {
   padding-top: var(--sp-3);
   border-top: 1px solid color-mix(in srgb, var(--border) 64%, transparent);
 }
+.cz-ctx__trend-cap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 2px var(--sp-2);
+  margin-bottom: 4px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-3);
+}
+.cz-ctx__trend-cap-label { color: var(--text-3); }
+.cz-ctx__trend-cap-val { color: var(--text-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.cz-ctx__trend-cap-val.is-warn { color: var(--warn); }
+.cz-ctx__trend-cap .cz-ctx__grow-top {
+  margin-left: auto;
+  margin-right: -4px;
+  padding: 0 4px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+.cz-ctx__trend-cap .cz-ctx__grow-top:hover:not(:disabled) { color: var(--text); }
+
 /* 占比条：点击展开 / 收起构成列表 */
 .cz-ctx__bar-toggle {
   display: flex;
@@ -140,13 +154,13 @@
   gap: var(--sp-2);
   width: 100%;
   margin: 0;
-  padding: 4px 0;
+  padding: 2px 0;
   border: 0;
   background: none;
   color: var(--text-3);
   font: inherit;
   cursor: pointer;
-  border-radius: 6px;
+  border-radius: 3px;
 }
 .cz-ctx__bar-toggle > .cz-ctx__bar { flex: 1 1 auto; min-width: 0; }
 .cz-ctx__bar-toggle:hover { color: var(--text); }
@@ -1249,9 +1263,16 @@
 .cz-ctx__cc-svg:focus-visible,
 .cz-ctx__cost-svg:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .cz-ctx__cache-base { stroke: color-mix(in srgb, var(--border-strong) 80%, transparent); stroke-width: 1; }
-.cz-ctx__cache-line { fill: none; stroke: var(--cz-ctx-cc-line); stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+.cz-ctx__cache-line { fill: none; stroke: var(--ctx-3); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 .cz-ctx__cache-cross { stroke: var(--border-strong); stroke-width: 1; }
-.cz-ctx__cache-dot { fill: var(--cz-ctx-cc-line); stroke: var(--bg); stroke-width: 1.75; }
+.cz-ctx__cache-dot { fill: var(--cz-ctx-cc-read); stroke: var(--bg); stroke-width: 1.5; }
+.cz-ctx__cc-area { pointer-events: none; }
+.cz-ctx__cc-area-stop-top { stop-color: var(--ctx-3); stop-opacity: .22; }
+.cz-ctx__cc-area-stop-bot { stop-color: var(--ctx-3); stop-opacity: 0; }
+.cz-ctx__cc-dot-halo { fill: color-mix(in srgb, var(--cz-ctx-cc-read) 24%, transparent); pointer-events: none; }
+.cz-ctx__cc-dot-pos.is-warn .cz-ctx__cache-dot { fill: var(--warn); }
+.cz-ctx__cc-dot-pos.is-warn .cz-ctx__cc-dot-halo { fill: color-mix(in srgb, var(--warn) 24%, transparent); }
+.cz-ctx__cc-drop-dot { fill: var(--warn); stroke: var(--bg); stroke-width: 1; pointer-events: none; }
 .cz-ctx__cache-tip {
   position: absolute;
   top: -4px;
@@ -1287,9 +1308,17 @@
 .cz-ctx__cc-rate-val { font-size: 16px; font-weight: 600; line-height: 1.2; font-variant-numeric: tabular-nums; color: var(--text-2); }
 .cz-ctx__cc.is-compact .cz-ctx__cache-now { font-size: 19px; }
 .cz-ctx__cc.is-compact .cz-ctx__cc-rate-val { font-size: 14px; }
-.cz-ctx__cc-grid { stroke: color-mix(in srgb, var(--border-strong) 42%, transparent); stroke-width: 0.75; stroke-dasharray: 2 3; }
+.cz-ctx__cc.is-split { gap: var(--sp-3); }
+.cz-ctx__cc-band {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding-top: var(--sp-3);
+  border-top: 1px solid color-mix(in srgb, var(--border) 64%, transparent);
+}
+.cz-ctx__cc-grid { stroke: color-mix(in srgb, var(--border-strong) 34%, transparent); stroke-width: 0.75; stroke-dasharray: 2 3; }
 .cz-ctx__cc-divider { stroke: color-mix(in srgb, var(--border) 64%, transparent); stroke-width: 1; shape-rendering: crispEdges; }
-.cz-ctx__cc-bar-grid { stroke: color-mix(in srgb, var(--border-strong) 34%, transparent); stroke-width: 0.75; stroke-dasharray: 2 3; }
+.cz-ctx__cc-bar-grid { stroke: color-mix(in srgb, var(--border-strong) 28%, transparent); stroke-width: 0.75; stroke-dasharray: 2 3; }
 .cz-ctx__cc-col { transition: opacity var(--dur-fast) var(--ease); }
 .cz-ctx__cc-col.is-dim { opacity: .45; }
 .cz-ctx__cc-col.is-new {
@@ -1297,7 +1326,8 @@
   transform-origin: 50% 100%;
   animation: cz-wake-grow 260ms var(--ease-out) backwards;
 }
-.cz-ctx__cc-seg { transition: opacity var(--dur) var(--ease); }
+.cz-ctx__cc-seg { fill-opacity: .85; transition: opacity var(--dur) var(--ease), fill-opacity var(--dur-fast) var(--ease); }
+.cz-ctx__cc-col.is-hover .cz-ctx__cc-seg { fill-opacity: 1; }
 .cz-ctx__cc-seg.is-read { fill: var(--cz-ctx-cc-read); }
 .cz-ctx__cc-seg.is-create { fill: var(--cz-ctx-cc-create); }
 .cz-ctx__cc-seg.is-input { fill: var(--cz-ctx-cc-input); }
@@ -1593,9 +1623,9 @@ button.cz-ctx__usage-row:focus-visible { outline: 2px solid var(--accent); outli
   .cz-ctx__usage-part { flex-wrap: wrap; row-gap: 1px; }
   .cz-ctx__usage-part-v { flex-basis: 100%; margin-left: 0; }
 }
-/* 窄栏（≤299.9px）：「最大增长」换到第二行时左对齐，保持从上到下的阅读流 */
+/* 窄栏（≤299.9px）：非标题行内的「最大增长」换到第二行时左对齐，保持从上到下的阅读流 */
 @container cz-ctx (max-width: 299.9px) {
-  .cz-ctx__grow-top { margin-left: calc(-1 * var(--sp-2)); margin-right: 0; }
+  .cz-ctx__cc-head .cz-ctx__grow-top { margin-left: calc(-1 * var(--sp-2)); margin-right: 0; }
 }
 /* 窄栏（≤289.9px）：来源 / 类型行拆行叠放 */
 @container cz-ctx (max-width: 289.9px) {
@@ -1606,8 +1636,9 @@ button.cz-ctx__usage-row:focus-visible { outline: 2px solid var(--accent); outli
   /* 来源 / 类型行：金额与 token 上下叠放，把横向空间让给名称 */
   .cz-ctx__usage-row > .cz-ctx__usage-vals { flex-direction: column; align-items: flex-end; gap: 0; line-height: 1.25; }
 }
-/* 极窄栏（≤259.9px）：收紧汇总卡字号，避免大金额与 token 在 240px 处贴边 */
+/* 极窄栏（≤259.9px）：收紧汇总卡与顶部大数字字号，避免大金额与 token 在 240px 处贴边 */
 @container cz-ctx (max-width: 259.9px) {
+  .cz-ctx__used-big { font-size: 24px; }
   .cz-ctx__usage-sum .cz-ctx__cache-now { font-size: 20px; }
   .cz-ctx__usage-sum-proc { font-size: var(--fs-sm); }
   .cz-ctx__usage-parts { font-size: 10.5px; gap: 4px 6px; }
@@ -1743,9 +1774,10 @@ button.cz-ctx__usage-row:focus-visible { outline: 2px solid var(--accent); outli
 .cz-ctx.is-waking .cz-ctx__body > :nth-child(n + 7) { animation-delay: 360ms; }
 /* 分段条换成从左往右擦出（用量占比条走自己的分段错开 scaleX 动效） */
 .cz-ctx.is-waking .cz-ctx__bar:not(.cz-ctx__tok-bar) { animation: cz-wake-wipe 820ms var(--ease-out) 80ms backwards; }
-/* 命中率折线从左往右描出（延迟 380ms），描完最新点再 pop 出现（240ms） */
+/* 命中率折线从左往右描出（延迟 380ms），描完最新点与警示点再 pop 出现（240ms） */
 .cz-ctx.is-waking .cz-ctx__cache-line { stroke-dasharray: 1; animation: cz-wake-draw 900ms var(--ease-out) 380ms backwards; }
-.cz-ctx.is-waking .cz-ctx__cache-dot { transform-box: fill-box; transform-origin: center; animation: cz-wake-pop 240ms var(--ease-out) 1280ms backwards; }
+.cz-ctx.is-waking .cz-ctx__cc-area { animation: cz-wake-fade 420ms var(--ease-out) 820ms backwards; }
+.cz-ctx.is-waking :is(.cz-ctx__cache-dot, .cz-ctx__cc-dot-halo, .cz-ctx__cc-drop-dot) { transform-box: fill-box; transform-origin: center; animation: cz-wake-pop 240ms var(--ease-out) 1280ms backwards; }
 /* 压缩虚线在柱子之后自上而下出现 */
 .cz-ctx.is-waking .cz-ctx__cc-compact-g {
   transform-box: fill-box;
@@ -1770,6 +1802,7 @@ button.cz-ctx__usage-row:focus-visible { outline: 2px solid var(--accent); outli
 @keyframes cz-wake-wipe { from { clip-path: inset(0 100% 0 0 round 5px); } to { clip-path: inset(0 0 0 0 round 5px); } }
 @keyframes cz-wake-draw { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
 @keyframes cz-wake-pop { from { opacity: 0; transform: scale(.4); } }
+@keyframes cz-wake-fade { from { opacity: 0; } }
 @keyframes cz-wake-grow { from { transform: scaleY(0); } }
 @keyframes cz-wake-compact { from { opacity: 0; transform: scaleY(0); } }
 
@@ -2145,5 +2178,5 @@ button.cz-ctx__usage-row:focus-visible { outline: 2px solid var(--accent); outli
 }
 
 /* ───── 减少动效 ───── */
-:root[data-motion="reduce"] :is(.cz-ctx__reveal, .cz-ctx__chev, .cz-ctx__knob, .cz-ctx__knob::before, .cz-ctx__switch::before, .cz-ctx__row-name > .cz-ctx__chev, .cz-ctx__tgrp-head, .cz-ctx__tip, .cz-ctx__seg, .cz-ctx__mode svg, .cz-sub__panel, .cz-sub__stage, .cz-sub__agent) { transition: none; }
+:root[data-motion="reduce"] :is(.cz-ctx__reveal, .cz-ctx__chev, .cz-ctx__knob, .cz-ctx__knob::before, .cz-ctx__switch::before, .cz-ctx__row-name > .cz-ctx__chev, .cz-ctx__tgrp-head, .cz-ctx__tip, .cz-ctx__seg, .cz-ctx__mode svg, .cz-sub__panel, .cz-sub__stage, .cz-sub__agent, .cz-ctx__cc-cross, .cz-ctx__cc-dot-pos, .cz-ctx__cc-dot, .cz-ctx__cc-col, .cz-ctx__cc-seg) { transition: none; }
 :root[data-motion="reduce"] .cz-ctx__icon-btn.is-busy svg { animation: none; opacity: .5; }

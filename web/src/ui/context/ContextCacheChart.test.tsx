@@ -108,4 +108,43 @@ describe('ContextCacheChart', () => {
     expect(el.querySelectorAll('.cz-ctx__cc-col')[2]?.classList.contains('is-hover')).toBe(true);
     expect(el.querySelector('[data-testid="ctx-tip"]')?.textContent).toContain('第 3 次请求');
   });
+
+  it('split 模式拆分为两个共享悬停的 SVG，绘出渐变面积、末点光晕与命中骤降警示点（排除压缩后首次请求）', () => {
+    const dropPts: CachePoint[] = [
+      { id: 'd0', turn: 0, input: 100, create: 1000, read: 9000, rate: 89, output: 100 },
+      { id: 'd1', turn: 0, input: 100, create: 4000, read: 6000, rate: 59, output: 100 }, // 较前一点骤降 30pt → 警示点
+      { id: 'd2', turn: 1, input: 100, create: 9000, read: 1000, rate: 10, output: 100 }, // 紧跟压缩 cAfterD1 → 排除
+      { id: 'd3', turn: 1, input: 100, create: 1000, read: 12_000, rate: 92, output: 100 },
+    ];
+    const compactAfterD1: CompactMark[] = [
+      { id: 'c-d1', turn: 1, trigger: 'auto', pre: 10_100, post: 5000, durationMs: 800, after: 'd1', at: 30 },
+    ];
+    const el = mount(
+      <ContextCacheChart
+        points={dropPts}
+        compactions={compactAfterD1}
+        header={false}
+        split
+        rateCaption={<div data-testid="cap-rate">缓存命中</div>}
+        barCaption={<div data-testid="cap-bars">上下文</div>}
+      />,
+    );
+    expect(el.querySelector('[data-testid="cap-rate"]')).not.toBeNull();
+    expect(el.querySelector('[data-testid="cap-bars"]')).not.toBeNull();
+    const rateSvg = el.querySelector('svg.cz-ctx__cc-svg--rate') as SVGSVGElement;
+    const barsSvg = el.querySelector('svg.cz-ctx__cc-svg--bars') as SVGSVGElement;
+    expect(rateSvg).not.toBeNull();
+    expect(barsSvg).not.toBeNull();
+    expect(rateSvg.querySelector('path.cz-ctx__cc-area')).not.toBeNull();
+    expect(rateSvg.querySelector('circle.cz-ctx__cc-dot-halo')).not.toBeNull();
+    // 只有 d1 有警示点，d2 因在压缩后首次请求被排除
+    expect(rateSvg.querySelectorAll('[data-testid="cache-drop"]')).toHaveLength(1);
+
+    // 在折线 SVG 按键盘左键：联动高亮堆叠柱 SVG 对应列并点亮两区悬停竖线
+    act(() => { rateSvg.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true })); });
+    expect(barsSvg.querySelectorAll('.cz-ctx__cc-col')[2]?.classList.contains('is-hover')).toBe(true);
+    expect(rateSvg.querySelector('.cz-ctx__cc-cross')?.classList.contains('is-on')).toBe(true);
+    expect(barsSvg.querySelector('.cz-ctx__cc-cross')?.classList.contains('is-on')).toBe(true);
+    expect(el.querySelector('[data-testid="ctx-tip"]')?.textContent).toContain('第 3 次请求');
+  });
 });

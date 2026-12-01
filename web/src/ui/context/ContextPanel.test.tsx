@@ -479,13 +479,16 @@ describe('ContextPanel 上下文与缓存合并图', () => {
     // 上下文大小统一取自 usage.usedTokens（不再显示图表末点的输入 token）
     expect(el.querySelector('[data-testid="ctx-now"]')?.textContent).toBe('45.2k');
     expect(el.querySelector('[data-testid="cache-now"]')?.textContent).toBe('98%');
-    const svg = el.querySelector('svg.cz-ctx__cc-svg')!;
-    expect(svg.getAttribute('role')).toBe('img');
-    expect(svg.getAttribute('aria-label')).toContain('共 4 次请求');
-    expect(svg.getAttribute('aria-label')).toContain('最新命中率 98%');
-    expect(svg.querySelector('path.cz-ctx__cc-line')).not.toBeNull();
-    expect(svg.querySelector('[data-testid="cache-last"]')).not.toBeNull();
-    const cols = svg.querySelectorAll('.cz-ctx__cc-col');
+    const rateSvg = el.querySelector('svg.cz-ctx__cc-svg--rate')!;
+    const barsSvg = el.querySelector('svg.cz-ctx__cc-svg--bars')!;
+    expect(rateSvg.getAttribute('role')).toBe('img');
+    expect(rateSvg.getAttribute('aria-label')).toContain('共 4 次请求');
+    expect(rateSvg.getAttribute('aria-label')).toContain('最新命中率 98%');
+    expect(rateSvg.querySelector('path.cz-ctx__cc-line')).not.toBeNull();
+    expect(rateSvg.querySelector('[data-testid="cache-last"]')).not.toBeNull();
+    expect(barsSvg.getAttribute('role')).toBe('img');
+    expect(barsSvg.getAttribute('aria-label')).toContain('共 4 次请求');
+    const cols = barsSvg.querySelectorAll('.cz-ctx__cc-col');
     expect(cols).toHaveLength(4);
     expect([...cols].map((c) => c.classList.contains('is-jump'))).toEqual([false, false, true, false]);
     expect(el.querySelector('[data-testid="ctx-tip"]')).toBeNull();

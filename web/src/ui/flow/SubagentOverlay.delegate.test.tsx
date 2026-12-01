@@ -130,7 +130,7 @@ describe('SubagentOverlay：委派停止与底部统计区', () => {
     expect(meta).toContain('执行中');
   });
 
-  it('底部统计区默认展开，点击标题行可收起再展开，有数据时展示三块卡片', () => {
+  it('底部统计区默认展开，点击标题行可收起再展开，有数据时展示两块卡片（ContextTrend + 花费）', () => {
     const withStats = run({
       status: 'done',
       model: 'claude-sonnet-4-5-20250929',
@@ -149,8 +149,10 @@ describe('SubagentOverlay：委派停止与底部统计区', () => {
     expect(q('.cz-subdock__meta')!.textContent).toContain('1 次请求');
     expect(q('.cz-subdock__meta')!.textContent).toContain('12 秒');
     expect(q('.cz-subdock__meta')!.textContent).toContain('已完成');
-    expect(document.querySelectorAll('.cz-ub-dock__card')).toHaveLength(3);
+    expect(document.querySelectorAll('.cz-ub-dock__card')).toHaveLength(2);
+    expect(q('[data-testid="ctx-now"]')!.textContent).toBe('20k');
     expect(q('[data-testid="dock-percent"]')!.textContent).toBe('10%');
+    expect(q('[data-testid="cache-now"]')!.textContent).toBe('75%');
     expect(q('[data-testid="dock-cost"]')).not.toBeNull();
     expect(document.body.textContent).toContain('花费');
     expect(document.body.textContent).not.toContain('等价 API 价格');
