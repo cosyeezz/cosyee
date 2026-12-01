@@ -101,7 +101,7 @@ export interface DelegateRecorderOptions {
 const FILE_MAX = 8 * 1024 * 1024;
 /** 全局结果与 id 映射保留 30 天 */
 const RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
-const JOB_STATES = new Set<DelegateJobState>(['running', 'done', 'error', 'stopped']);
+const JOB_STATES = new Set<DelegateJobState>(['running', 'paused', 'done', 'error', 'stopped']);
 
 interface Rec {
   file: string;

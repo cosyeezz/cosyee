@@ -93,7 +93,7 @@ export function applyDelegates(s: ConvState, jobs: DelegateJobInfo[], now: numbe
       return c;
     }
     const bg = job.background && !run.background;
-    if (job.state === 'running') {
+    if (job.state === 'running' || job.state === 'paused') {
       // 前台调用不「复活」（主轮中断时它已被收尾为出错）；后台任务（含 delegate_send 续跑）才回到运行中
       if ((run.status === 'running' && !bg) || !job.background) return run;
       const c: SubagentRun = { ...run, background: job.background || run.background, turn: cloneTurn(run.turn) };

@@ -260,6 +260,12 @@ export interface PendingNotification {
   fromRestart: boolean;
 }
 
+export interface DrainDelegatesReport {
+  paused: string[];
+  finished: string[];
+  forced: string[];
+}
+
 const DLG_RE = /^dlg_[0-9a-f]{24}$/;
 const LEGACY_CONV_RE = /^[A-Za-z0-9-]{8,128}$/;
 const RESULT_RE = /^res_[0-9a-f]{32}$/;
@@ -298,6 +304,7 @@ const RESTART_NOTIFY_TEXT =
   'The delegate was interrupted because the service restarted. Check what it already changed, then continue it with delegate_send if needed.';
 const RESTART_RESUME_PROMPT = '服务重启打断了执行，请检查当前进度并从中断处继续完成原任务。';
 const FG_RESTART_PAUSE_TEXT = '委派因服务重启暂停，重启后会在后台续跑，完成后通知。';
+const DRAINING_REJECT_TEXT = '服务即将重启，重启后再试。';
 const continuationPrompt = (reason: string) =>
   `上次执行因${reason}中断，请先检查当前进度，再从中断处继续完成原任务。`;
 
@@ -682,6 +689,14 @@ interface Job {
   fromRestart: boolean;
   /** true = 原为前台委派，因服务重启转为后台续跑（完成通知需注明原前台调用） */
   wasForeground: boolean;
+  /** 正在等待工作区名额（或排空期间挂起等待名额），尚未进入执行循环 */
+  queuedForSlot: boolean;
+  /** 排空期间：等当前进行中的工具结束后再触发协议级取消 */
+  drainPendingCancel: boolean;
+  /** 排空取消微任务是否已排队 */
+  drainCancelScheduled: boolean;
+  /** 因排空主动 abort 的控制器（不走失败分类 / 重试 / 换号 / 通知） */
+  drainAborted: WeakSet<AbortController>;
 }
 
 type WaitResult = Outcome | 'abort';
@@ -713,6 +728,19 @@ export class DelegateJobs {
   private disposed = false;
   /** 服务正在关闭：此后任何 gen 以错误 / 退出 / 取消收尾都按 silent abort 处理，保留内存与磁盘上的 running 状态 */
   private closing = false;
+  /** 服务即将重启，正在排空委派任务 */
+  private draining = false;
+  /** 当前进行中的排空状态 */
+  private drainState: {
+    report: DrainDelegatesReport;
+    watched: Set<Job>;
+    promise: Promise<DrainDelegatesReport>;
+    resolve: (r: DrainDelegatesReport) => void;
+    timer: ReturnType<typeof setTimeout> | null;
+    settled: boolean;
+  } | null = null;
+  /** 排空期间挂起等待工作区名额的唤醒回调 */
+  private readonly drainHoldWaiters = new Set<() => void>();
   /** 已以 silent abort 方式收尾过的 gen，避免重复调用 stopJob */
   private readonly silentAborted = new WeakSet<Gen>();
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
@@ -882,9 +910,238 @@ export class DelegateJobs {
     this.closing = true;
   }
 
+  /**
+   * 计划重启前的排空：
+   * - 立即进入 draining，新委派一律不启动；已排队未开始的任务保持排队并落盘；
+   * - 纯文本回复中的任务等本轮自然返回（自然完成归 finished）；
+   * - 工具进行中的任务等所有进行中工具终态到达后随即协议级取消并置 paused（归 paused）；
+   * - 超过 timeoutMs 仍未停下的直接走 abort 强制停并置 paused（归 forced）；
+   * - 全部任务处于 paused / 终态 / 排队后 resolve。
+   */
+  drain(opts: { timeoutMs: number }): Promise<DrainDelegatesReport> {
+    if (this.drainState) return this.drainState.promise;
+    if (this.disposed || this.closing) {
+      return Promise.resolve({ paused: [], finished: [], forced: [] });
+    }
+    this.draining = true;
+    const report: DrainDelegatesReport = { paused: [], finished: [], forced: [] };
+    const watched = new Set<Job>();
+    let resolve!: (r: DrainDelegatesReport) => void;
+    const promise = new Promise<DrainDelegatesReport>((r) => {
+      resolve = r;
+    });
+    const state = {
+      report,
+      watched,
+      promise,
+      resolve,
+      timer: null as ReturnType<typeof setTimeout> | null,
+      settled: false,
+    };
+    this.drainState = state;
+
+    const toPauseImmediately: Job[] = [];
+    for (const job of this.jobs) {
+      if (job.state !== 'running') continue;
+      if (job.queuedForSlot) continue;
+      watched.add(job);
+      if (job.retryAbort) {
+        toPauseImmediately.push(job);
+      } else if (job.inProgressTools.size > 0) {
+        job.drainPendingCancel = true;
+      }
+    }
+
+    for (const job of toPauseImmediately) {
+      this.pauseJob(job, job.gen, 'paused');
+    }
+
+    if (watched.size === 0) {
+      this.finishDrain(state);
+    } else if (!state.settled) {
+      state.timer = setTimeout(() => this.forceDrainRemaining(), Math.max(0, opts.timeoutMs));
+      state.timer.unref?.();
+    }
+
+    return promise;
+  }
+
+  /** 排空被放弃时恢复正常：新委派放行，排队任务继续获取名额，paused 任务立即续跑 */
+  cancelDrain(): void {
+    const hasPaused = this.jobs.some((j) => j.state === 'paused');
+    if (!this.draining && !this.drainState && !hasPaused) return;
+    this.draining = false;
+    const st = this.drainState;
+    this.drainState = null;
+    if (st) {
+      if (st.timer) {
+        clearTimeout(st.timer);
+        st.timer = null;
+      }
+      st.watched.clear();
+      if (!st.settled) {
+        st.settled = true;
+        st.resolve(st.report);
+      }
+    }
+    for (const job of this.jobs) {
+      job.drainPendingCancel = false;
+      job.drainCancelScheduled = false;
+    }
+    const waiters = [...this.drainHoldWaiters];
+    this.drainHoldWaiters.clear();
+    for (const wake of waiters) wake();
+
+    const toResume: Array<{ job: Job; pj: PersistedJob }> = [];
+    for (const job of this.jobs) {
+      if (job.state !== 'paused') continue;
+      const pj = this.toPersistedJob(job);
+      job.state = 'running';
+      toResume.push({ job, pj });
+    }
+    if (toResume.length > 0) {
+      this.schedulePersist(true);
+      this.changed();
+      for (const item of toResume) {
+        void this.resumeInterruptedJob(item.job, item.pj);
+      }
+    }
+  }
+
+  private finishDrain(state: NonNullable<DelegateJobs['drainState']>): void {
+    if (state.settled) return;
+    state.settled = true;
+    if (state.timer) {
+      clearTimeout(state.timer);
+      state.timer = null;
+    }
+    // 确保 paused / 排队状态已落盘完成后再 resolve
+    void this.flushPersist().finally(() => {
+      state.resolve(state.report);
+    });
+  }
+
+  private checkDrainDone(): void {
+    const st = this.drainState;
+    if (!st || st.settled) return;
+    if (st.watched.size === 0) this.finishDrain(st);
+  }
+
+  private onDrainJobSettled(job: Job, bucket: 'paused' | 'finished' | 'forced'): void {
+    const st = this.drainState;
+    if (!st || !st.watched.has(job)) return;
+    st.watched.delete(job);
+    st.report[bucket].push(job.conversationId);
+    this.checkDrainDone();
+  }
+
+  private forceDrainRemaining(): void {
+    const st = this.drainState;
+    if (!st || st.settled) return;
+    st.timer = null;
+    for (const job of [...st.watched]) {
+      if (job.state === 'running') {
+        this.pauseJob(job, job.gen, 'forced');
+      } else {
+        st.watched.delete(job);
+      }
+    }
+    this.checkDrainDone();
+  }
+
+  private scheduleDrainCancel(job: Job, gen: Gen, ctl: AbortController): void {
+    if (job.drainCancelScheduled) return;
+    job.drainCancelScheduled = true;
+    queueMicrotask(() => {
+      job.drainCancelScheduled = false;
+      if (!this.draining || !this.live(job, gen) || !job.drainPendingCancel) return;
+      if (job.inProgressTools.size > 0) return;
+      if (job.cur !== ctl || ctl.signal.aborted) return;
+      job.drainPendingCancel = false;
+      job.drainAborted.add(ctl);
+      ctl.abort('drain');
+    });
+  }
+
+  private waitDrainRelease(job: Job, gen: Gen): Promise<boolean> {
+    if (!this.draining) return Promise.resolve(this.live(job, gen));
+    if (!this.live(job, gen)) return Promise.resolve(false);
+    const ac = new AbortController();
+    job.slotAbort = ac;
+    return new Promise<boolean>((resolve) => {
+      let done = false;
+      const finish = (ok: boolean) => {
+        if (done) return;
+        done = true;
+        this.drainHoldWaiters.delete(onWake);
+        ac.signal.removeEventListener('abort', onAbort);
+        if (job.slotAbort === ac) job.slotAbort = null;
+        resolve(ok && this.live(job, gen));
+      };
+      const onWake = () => finish(true);
+      const onAbort = () => finish(false);
+      this.drainHoldWaiters.add(onWake);
+      ac.signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
+  /** 将排空停下的任务置为 paused：立即落盘，不发错误/完成通知，不进失败分类与换号逻辑 */
+  private pauseJob(job: Job, gen: Gen, bucket: 'paused' | 'forced'): void {
+    if (job.gen !== gen || job.state !== 'running') return;
+    const forced = bucket === 'forced';
+    job.state = 'paused';
+    if (!job.background) job.wasForeground = true;
+    job.queue = [];
+    job.inProgressTools.clear();
+    job.pendingSteer = false;
+    job.drainPendingCancel = false;
+    job.drainCancelScheduled = false;
+    this.clearTimers(job);
+    if (forced) {
+      if (job.cur && !job.cur.signal.aborted) {
+        job.drainAborted.add(job.cur);
+        job.cur.abort('drain-force');
+      }
+      job.slotAbort?.abort();
+      job.slotAbort = null;
+    }
+    job.retryAbort?.abort();
+    job.retryAbort = null;
+    if (forced) {
+      const held = this.heldSlots.get(job);
+      if (held) {
+        this.heldSlots.delete(job);
+        const t = setTimeout(held, this.prevRunWaitMs);
+        t.unref?.();
+      }
+    }
+    const conv = job.conversationId || null;
+    const stats = this.statsOf(job, this.now());
+    const files = [...job.filesChanged];
+    gen.resolve({ state: 'paused', response: '', conv, stats, files });
+    this.schedulePersist(true);
+    this.changed();
+    this.onDrainJobSettled(job, bucket);
+  }
+
   /** 全部停掉，不发通知，也不覆写内存与磁盘上的 running 状态（服务端关闭：下次启动据此续跑或报告中断） */
   abortAll(): void {
     this.beginClosing();
+    if (this.drainState) {
+      const st = this.drainState;
+      this.drainState = null;
+      if (st.timer) {
+        clearTimeout(st.timer);
+        st.timer = null;
+      }
+      if (!st.settled) {
+        st.settled = true;
+        st.resolve(st.report);
+      }
+    }
+    const waiters = [...this.drainHoldWaiters];
+    this.drainHoldWaiters.clear();
+    for (const wake of waiters) wake();
     for (const t of this.orphanTimers) clearTimeout(t);
     this.orphanTimers.clear();
     for (const j of this.jobs) this.stopJob(j, 'abort', true);
@@ -931,13 +1188,25 @@ export class DelegateJobs {
     if (this.disposed || this.closing || job.state !== 'running') return;
     const rec = await this.resolveIdRecord(pj.conversationId);
     if (this.disposed || this.closing || job.state !== 'running') return;
+    if (this.draining) {
+      job.state = 'paused';
+      this.schedulePersist(true);
+      this.changed();
+      return;
+    }
     let ctx: DelegateCtx | null = null;
     try {
-      ctx = (await this.o.resolveResumeCtx?.(pj)) ?? null;
+      ctx = (await this.o.resolveResumeCtx?.(pj)) ?? job.ctx;
     } catch {
-      ctx = null;
+      ctx = job.ctx;
     }
     if (this.disposed || this.closing || job.state !== 'running') return;
+    if (this.draining) {
+      job.state = 'paused';
+      this.schedulePersist(true);
+      this.changed();
+      return;
+    }
     const hasSession = !!rec?.sessionId;
     const origPrompt = pj.prompt?.trim() ?? '';
     if (!ctx || (!hasSession && !origPrompt)) {
@@ -971,10 +1240,10 @@ export class DelegateJobs {
     let dirty = false;
     const toResume: Array<{ job: Job; pj: PersistedJob }> = [];
     for (const pj of saved.jobs) {
-      const wasRunning = pj.state === 'running';
-      const canTryResume = wasRunning && !!this.o.resolveResumeCtx;
-      const endedAt = wasRunning && !canTryResume ? this.now() : pj.endedAt;
-      const wasForeground = (wasRunning && !pj.background) || pj.wasForeground === true;
+      const wasActive = pj.state === 'running' || pj.state === 'paused';
+      const canTryResume = wasActive && !!this.o.resolveResumeCtx;
+      const endedAt = wasActive && !canTryResume ? this.now() : pj.endedAt;
+      const wasForeground = (wasActive && !pj.background) || pj.wasForeground === true;
       const job: Job = {
         toolUseId: pj.toolUseId,
         conversationId: pj.conversationId,
@@ -983,10 +1252,10 @@ export class DelegateJobs {
         skills: [],
         restored: true,
         background: pj.background,
-        state: canTryResume ? 'running' : wasRunning ? 'error' : pj.state,
+        state: canTryResume ? 'running' : wasActive ? 'error' : pj.state,
         startedAt: pj.startedAt,
         ...(endedAt !== undefined ? { endedAt } : {}),
-        ...(wasRunning && !canTryResume ? { error: RESTART_ERROR } : pj.error ? { error: pj.error } : {}),
+        ...(wasActive && !canTryResume ? { error: RESTART_ERROR } : pj.error ? { error: pj.error } : {}),
         tail: '',
         responses: [],
         lastResponse: '',
@@ -1024,11 +1293,15 @@ export class DelegateJobs {
         skillNames: pj.skills ?? [],
         fromRestart: canTryResume,
         wasForeground,
+        queuedForSlot: false,
+        drainPendingCancel: false,
+        drainCancelScheduled: false,
+        drainAborted: new WeakSet(),
       };
       this.jobs.push(job);
       if (canTryResume) {
         toResume.push({ job, pj });
-      } else if (wasRunning) {
+      } else if (wasActive) {
         dirty = true;
         this.markRestartInterrupted(job, pj);
       }
@@ -1039,8 +1312,8 @@ export class DelegateJobs {
     }
   }
 
-  private snapshotPersisted(): PersistedJobs {
-    const jobs: PersistedJob[] = this.jobs.map((j) => ({
+  private toPersistedJob(j: Job): PersistedJob {
+    return {
       conversationId: j.conversationId,
       toolUseId: j.toolUseId,
       description: j.description,
@@ -1056,7 +1329,11 @@ export class DelegateJobs {
       ...(j.skillNames.length ? { skills: j.skillNames } : {}),
       ...(j.toolCalls > 0 ? { toolCalls: j.toolCalls } : {}),
       ...(j.wasForeground ? { wasForeground: true } : {}),
-    }));
+    };
+  }
+
+  private snapshotPersisted(): PersistedJobs {
+    const jobs: PersistedJob[] = this.jobs.map((j) => this.toPersistedJob(j));
     return {
       jobs,
       pendingNotifications: this.pending.map((p) => {
@@ -1154,6 +1431,7 @@ export class DelegateJobs {
       return toolError('参数错误：skills 必须是字符串数组');
     }
     if (signal.aborted) return toolError('已取消');
+    if (this.draining) return toolText(DRAINING_REJECT_TEXT);
 
     const requestedSkills: string[] = a.skills ?? [];
     const cid: string | undefined = a.conversation_id;
@@ -1191,6 +1469,7 @@ export class DelegateJobs {
         return toolError(`Conversation ${cid} is still running. Use delegate_send to add instructions or delegate_stop to stop it.\n${handbackFooter(cid)}`);
       }
       if (signal.aborted) return toolError('已取消');
+    if (this.draining) return toolText(DRAINING_REJECT_TEXT);
       if (ctx.readOnly) {
         if ((agent && !allowedInPlanMode(agent)) || !this.isConversationAllowedInPlanMode(ctx, job, rec)) {
           return toolError(planModeErr(ctx));
@@ -1284,7 +1563,7 @@ export class DelegateJobs {
     signal.addEventListener('abort', onAbort, { once: true });
     try {
       const r = await this.waitGen(gen, signal);
-      if (this.closing) return toolText(FG_RESTART_PAUSE_TEXT);
+      if (this.closing || (r !== 'abort' && r.state === 'paused')) return toolText(FG_RESTART_PAUSE_TEXT);
       if (r === 'abort') return toolError('已取消');
       return this.format(r);
     } finally {
@@ -1317,6 +1596,7 @@ export class DelegateJobs {
     job = this.find(cid);
     if (job?.state === 'running') return toRunning(job);
     if (!job && !rec) return toolError(`Unknown conversation_id ${cid}`);
+    if (this.draining) return toolText(DRAINING_REJECT_TEXT);
     if (ctx.readOnly && !this.isConversationAllowedInPlanMode(ctx, job, rec)) return toolError(planModeErr(ctx));
     let target = job;
     if (!target) {
@@ -1397,7 +1677,7 @@ export class DelegateJobs {
     this.idMap.delete(id);
     this.idMap.set(id, rec);
     if (this.idMap.size <= MAX_ID_CACHE) return;
-    const running = new Set(this.jobs.filter((j) => j.state === 'running').map((j) => j.conversationId));
+    const running = new Set(this.jobs.filter((j) => j.state === 'running' || j.state === 'paused').map((j) => j.conversationId));
     for (const k of this.idMap.keys()) {
       if (this.idMap.size <= MAX_ID_CACHE) break;
       if (!running.has(k) && k !== id) this.idMap.delete(k);
@@ -1533,6 +1813,10 @@ export class DelegateJobs {
       skillNames: [],
       fromRestart: false,
       wasForeground: false,
+      queuedForSlot: false,
+      drainPendingCancel: false,
+      drainCancelScheduled: false,
+      drainAborted: new WeakSet(),
     };
     this.jobs.push(job);
     // 超过上限就淘汰最早结束的
@@ -1540,7 +1824,7 @@ export class DelegateJobs {
       let idx = -1;
       for (let i = 0; i < this.jobs.length; i++) {
         const j = this.jobs[i]!;
-        if (j !== job && j.state !== 'running' && (idx < 0 || (j.endedAt ?? 0) < (this.jobs[idx]!.endedAt ?? 0))) idx = i;
+        if (j !== job && j.state !== 'running' && j.state !== 'paused' && (idx < 0 || (j.endedAt ?? 0) < (this.jobs[idx]!.endedAt ?? 0))) idx = i;
       }
       if (idx < 0) break;
       this.jobs.splice(idx, 1);
@@ -1588,6 +1872,9 @@ export class DelegateJobs {
     job.inProgressTools.clear();
     job.toolKinds.clear();
     job.pendingSteer = false;
+    job.queuedForSlot = false;
+    job.drainPendingCancel = false;
+    job.drainCancelScheduled = false;
     job.queue = [{ text: prompt, steer: false, initial: true }];
     this.clearTimers(job);
     job.loopP = this.runGen(job, gen, job.loopP).catch(() => {});
@@ -1616,33 +1903,57 @@ export class DelegateJobs {
       return;
     }
     const key = pathKey(job.ctx?.cwd ?? '');
-    let release = this.limiter.tryAcquire(key);
-    if (!release) {
-      const ac = new AbortController();
-      job.slotAbort = ac;
-      job.tail = QUEUED_NOTE(this.limiter.limit);
-      this.changed();
-      // 排队也有上限：名额一直被占着时按超时结束，不无限等
-      const queueTimer = setTimeout(() => {
-        if (this.live(job, gen)) this.stopJob(job, 'timeout');
-      }, this.maxJobMs);
-      queueTimer.unref?.();
-      try {
-        release = await this.limiter.acquire(key, ac.signal);
-      } finally {
-        clearTimeout(queueTimer);
+    let release: ReleaseSlot | null = null;
+    for (;;) {
+      if (this.draining) {
+        job.queuedForSlot = true;
+        if (this.drainState?.watched.has(job)) {
+          this.drainState.watched.delete(job);
+          this.checkDrainDone();
+        }
+        const ok = await this.waitDrainRelease(job, gen);
+        if (!ok) {
+          if (this.closing) this.stopJob(job, 'abort', true);
+          return;
+        }
+        continue;
       }
-      if (job.slotAbort === ac) job.slotAbort = null;
+      release = this.limiter.tryAcquire(key);
       if (!release) {
-        if (this.closing) this.stopJob(job, 'abort', true);
-        return;
+        job.queuedForSlot = true;
+        const ac = new AbortController();
+        job.slotAbort = ac;
+        job.tail = QUEUED_NOTE(this.limiter.limit);
+        this.changed();
+        // 排队也有上限：名额一直被占着时按超时结束，不无限等
+        const queueTimer = setTimeout(() => {
+          if (this.live(job, gen)) this.stopJob(job, 'timeout');
+        }, this.maxJobMs);
+        queueTimer.unref?.();
+        try {
+          release = await this.limiter.acquire(key, ac.signal);
+        } finally {
+          clearTimeout(queueTimer);
+        }
+        if (job.slotAbort === ac) job.slotAbort = null;
+        if (!release) {
+          if (this.closing) this.stopJob(job, 'abort', true);
+          return;
+        }
+        if (!this.live(job, gen)) {
+          release();
+          if (this.closing) this.stopJob(job, 'abort', true);
+          return;
+        }
+        if (this.draining) {
+          release();
+          release = null;
+          continue;
+        }
       }
-      if (!this.live(job, gen)) {
-        release();
-        if (this.closing) this.stopJob(job, 'abort', true);
-        return;
-      }
+      break;
     }
+    job.queuedForSlot = false;
     const held = release;
     this.heldSlots.set(job, held);
     try {
@@ -1977,6 +2288,10 @@ export class DelegateJobs {
   private async loop(job: Job, gen: Gen): Promise<void> {
     let firstInRun = true;
     turn: while (this.live(job, gen)) {
+      if (!firstInRun && this.draining && job.queue.length > 0) {
+        this.pauseJob(job, gen, 'paused');
+        return;
+      }
       const prompt = this.nextPrompt(job);
       if (prompt === null) break;
       const ctx = job.ctx!;
@@ -2234,8 +2549,12 @@ export class DelegateJobs {
                   if (isTerminal) {
                     job.inProgressTools.delete(callId);
                     if (job.pendingSteer && job.inProgressTools.size === 0) this.fireSteer(job);
+                    if (this.draining && job.drainPendingCancel && job.inProgressTools.size === 0) {
+                      this.scheduleDrainCancel(job, gen, ctl);
+                    }
                   } else {
                     job.inProgressTools.add(callId);
+                    if (this.draining) job.drainPendingCancel = true;
                   }
                   if (su === 'tool_call') {
                     if (gen.firstToolAt === undefined) gen.firstToolAt = Date.now();
@@ -2352,6 +2671,11 @@ export class DelegateJobs {
             return;
           }
           this.recordBackendSession(job, r.sessionId, r.accountId ?? currentAccountId, activeBackendId, activeGroup);
+          // 排空协议级取消后后端正常返回（如 stopReason='cancelled'）：置 paused 并立即落盘，不走错误/完成通知与失败分类
+          if (job.drainAborted.has(ctl) && r.stopReason !== 'end_turn') {
+            this.pauseJob(job, gen, 'paused');
+            return;
+          }
           const extraTools = Math.max(0, r.toolCalls - turnSeenTools.size);
           if (extraTools > 0) job.toolCalls += extraTools;
           const tok = extractTotalTokens(r.usage);
@@ -2402,6 +2726,16 @@ export class DelegateJobs {
         } catch (e) {
           if (!this.live(job, gen)) {
             if (this.closing) this.stopJob(job, 'abort', true);
+            return;
+          }
+          // 排空协议级取消（工具终态后触发）：保留后端会话 id，置 paused 并立即落盘，不进失败分类/换号/通知
+          if (job.drainAborted.has(ctl)) {
+            const failedAccId = (e instanceof BackendError && e.accountId) || tried.accountId;
+            if (e instanceof BackendError && e.sessionId) {
+              if (job.gen === gen) gen.activeBackendSessionId = e.sessionId;
+              this.recordBackendSession(job, e.sessionId, failedAccId, activeBackendId, activeGroup);
+            }
+            this.pauseJob(job, gen, 'paused');
             return;
           }
           const msg = errMsg(e);
@@ -2565,6 +2899,8 @@ export class DelegateJobs {
             job.inProgressTools.clear();
             job.toolKinds.clear();
             job.pendingSteer = false;
+            job.drainPendingCancel = false;
+            job.drainCancelScheduled = false;
             if (job.steerTimer) {
               clearTimeout(job.steerTimer);
               job.steerTimer = null;
@@ -2684,7 +3020,7 @@ export class DelegateJobs {
   }
 
   /** 循环自然结束（队列清空 / 出错）：落定状态，后台任务发完成通知 */
-  private endGen(job: Job, gen: Gen, raw: Omit<Outcome, 'stats' | 'files'>): void {
+  private endGen(job: Job, gen: Gen, raw: Omit<Outcome, 'stats' | 'files' | 'state'> & { state: 'done' | 'error' | 'stopped' }): void {
     if (!this.live(job, gen)) return;
     const endedAt = this.now();
     const files = [...job.filesChanged];
@@ -2692,9 +3028,9 @@ export class DelegateJobs {
     const o: Outcome = { ...raw, response, stats: this.statsOf(job, endedAt), files };
     const pid = this.exclusivePidOf(gen);
     const hadOpen = this.finishMonitor(job, gen, {
-      state: o.state,
+      state: raw.state,
       endedAt,
-      ...(o.state === 'error' && o.error ? { error: o.error } : {}),
+      ...(raw.state === 'error' && o.error ? { error: o.error } : {}),
     });
     job.state = o.state;
     job.endedAt = endedAt;
@@ -2702,6 +3038,8 @@ export class DelegateJobs {
     job.queue = [];
     job.inProgressTools.clear();
     job.pendingSteer = false;
+    job.drainPendingCancel = false;
+    job.drainCancelScheduled = false;
     this.clearTimers(job);
     gen.resolve(o);
     if (pid !== null && (o.state === 'error' || hadOpen || gen.hadCancelledOrBackgrounded)) {
@@ -2709,6 +3047,7 @@ export class DelegateJobs {
     }
     this.schedulePersist(true);
     this.changed();
+    this.onDrainJobSettled(job, 'finished');
     if (job.background) {
       if (o.state === 'done') {
         const body =
@@ -2754,6 +3093,8 @@ export class DelegateJobs {
     job.queue = [];
     job.inProgressTools.clear();
     job.pendingSteer = false;
+    job.drainPendingCancel = false;
+    job.drainCancelScheduled = false;
     this.clearTimers(job);
     job.cur?.abort();
     job.slotAbort?.abort();
@@ -2773,6 +3114,7 @@ export class DelegateJobs {
     if (isSilent) return true;
     this.schedulePersist(true);
     this.changed();
+    this.onDrainJobSettled(job, 'finished');
     if (job.background && (by === 'user' || timeout)) {
       const foot = handbackFooter(conv, stats, files);
       const base = timeout ? (full ? `超时\n\n已有输出：\n${full}` : '超时') : full || '(no output)';
@@ -2881,6 +3223,8 @@ export class DelegateJobs {
             : o.response;
         return toolText(formatHandback(body, o.conv, o.stats, o.files));
       }
+      case 'paused':
+        return toolText(FG_RESTART_PAUSE_TEXT);
       case 'stopped':
         if (o.by === 'user') return toolError(withFoot(o.response ? `用户已停止\n\n已有输出：\n${o.response}` : '用户已停止'));
         if (o.by === 'model') return toolError(withFoot(`已被 delegate_stop 停止${o.response ? `\n部分输出：\n${o.response}` : ''}`));
