@@ -19,9 +19,9 @@ const PAD_BOTTOM = 8;
 /** 堆叠柱绘图区高度（普通 / 紧凑） */
 const BAR_H_FULL = 72;
 const BAR_H_COMPACT = 54;
-/** 柱区与折线区之间的间距 */
-const BAND_GAP_FULL = 10;
-const BAND_GAP_COMPACT = 8;
+/** 柱区与折线区之间的间距（中线画分割线） */
+const BAND_GAP_FULL = 20;
+const BAND_GAP_COMPACT = 14;
 /** 命中率折线区高度（普通 / 紧凑） */
 const RATE_H_FULL = 36;
 const RATE_H_COMPACT = 28;
@@ -439,11 +439,11 @@ export const ContextCacheChart = forwardRef<ContextCacheChartHandle, ContextCach
             </pattern>
           </defs>
 
-          {/* 上区：命中率 50% 淡参考线与底线 */}
+          {/* 上区：命中率 50% 淡参考线；与下区之间一条分割线 */}
           {hasRate && (
             <g className="cz-ctx__cc-axis" aria-hidden="true">
               <line className="cz-ctx__cc-grid" x1={PAD_X} x2={W - padR} y1={geo.rateMid} y2={geo.rateMid} />
-              <line className="cz-ctx__cache-base" x1={PAD_X} x2={W - padR} y1={geo.rateBase} y2={geo.rateBase} />
+              <line className="cz-ctx__cc-divider" x1={PAD_X} x2={W - padR} y1={geo.rateBase + bandGap / 2} y2={geo.rateBase + bandGap / 2} />
             </g>
           )}
 

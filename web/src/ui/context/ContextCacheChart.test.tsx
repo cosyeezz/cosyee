@@ -40,22 +40,23 @@ describe('ContextCacheChart', () => {
   it('渲染上下分区（上折线下柱）、压缩虚线（含 after=null 最左侧）、Kiro 估算柱样式，以及图例高亮交互', () => {
     const el = mount(<ContextCacheChart points={pts} compactions={compactions} />);
     const svg = el.querySelector('svg.cz-ctx__cc-svg')!;
-    // 普通模式（含命中率）：上区折线 36 + 间距 10 + 下区柱高 72 + 上下边距 18 = 136
-    expect(svg.getAttribute('viewBox')).toBe('0 0 280 136');
+    // 普通模式（含命中率）：上区折线 36 + 间距 20 + 下区柱高 72 + 上下边距 18 = 146
+    expect(svg.getAttribute('viewBox')).toBe('0 0 280 146');
 
-    // 上区折线在 y=10..46，下区柱底线在 y=128，互不重叠；无右侧百分比刻度文字
+    // 上区折线在 y=10..46，分割线在 y=56，下区柱底线在 y=138；无右侧百分比刻度文字
     const bases = [...svg.querySelectorAll('line.cz-ctx__cache-base')].map((l) => Number(l.getAttribute('y1')));
-    expect(bases).toEqual([46, 128]);
+    expect(bases).toEqual([138]);
+    expect(svg.querySelector('line.cz-ctx__cc-divider')!.getAttribute('y1')).toBe('56');
     const grids = [...svg.querySelectorAll('line.cz-ctx__cc-grid')].map((l) => Number(l.getAttribute('y1')));
     expect(grids).toEqual([28]);
     expect(svg.querySelectorAll('text.cz-ctx__cc-tick')).toHaveLength(0);
 
-    // 压缩虚线与悬停竖线贯穿上下两区（到 y=128）
+    // 压缩虚线与悬停竖线贯穿上下两区（到 y=138）
     const compactEls = el.querySelectorAll('[data-testid="cc-compact"]');
     expect(compactEls).toHaveLength(2);
-    expect(compactEls[0]!.querySelector('line')!.getAttribute('x1')).toBe('6');
-    expect(compactEls[0]!.querySelector('line')!.getAttribute('y2')).toBe('128');
-    expect(svg.querySelector('line.cz-ctx__cc-cross')!.getAttribute('y2')).toBe('128');
+    expect(compactEls[0]!.querySelector('line')!.getAttribute('x1')).toBe('0');
+    expect(compactEls[0]!.querySelector('line')!.getAttribute('y2')).toBe('138');
+    expect(svg.querySelector('line.cz-ctx__cc-cross')!.getAttribute('y2')).toBe('138');
 
     // 第三根柱为纯 contextTokens 估算样式
     const cols = el.querySelectorAll('.cz-ctx__cc-col');
@@ -76,11 +77,11 @@ describe('ContextCacheChart', () => {
     const el = mount(<ContextCacheChart points={pts} compact />);
     expect(el.querySelector('.cz-ctx__grow-top')).toBeNull();
     const svg = el.querySelector('svg.cz-ctx__cc-svg') as SVGSVGElement;
-    // compact 模式（含命中率）：上区 28 + 间距 8 + 下区 54 + 上下边距 18 = 108
-    expect(svg.getAttribute('viewBox')).toBe('0 0 280 108');
+    // compact 模式（含命中率）：上区 28 + 间距 14 + 下区 54 + 上下边距 18 = 114
+    expect(svg.getAttribute('viewBox')).toBe('0 0 280 114');
     const bases = [...svg.querySelectorAll('line.cz-ctx__cache-base')].map((l) => Number(l.getAttribute('y1')));
-    expect(bases).toEqual([38, 100]);
-    svg.getBoundingClientRect = () => ({ left: 0, top: 0, width: 280, height: 108, right: 280, bottom: 108, x: 0, y: 0, toJSON: () => ({}) });
+    expect(bases).toEqual([106]);
+    svg.getBoundingClientRect = () => ({ left: 0, top: 0, width: 280, height: 114, right: 280, bottom: 114, x: 0, y: 0, toJSON: () => ({}) });
     act(() => { svg.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 120 })); });
     expect(el.querySelector('[data-testid="ctx-growth"]')).toBeNull();
   });
