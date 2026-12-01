@@ -186,6 +186,7 @@ const subagents: SubagentRun[] = [
     toolUseId: 'tu_agent_1',
     title: '调研 reducer 的现有实现',
     subagentType: 'Explore',
+    model: 'claude-sonnet-4-6',
     status: 'done',
     turn: subTurn({
       id: 'sub-1',
@@ -209,7 +210,10 @@ const subagents: SubagentRun[] = [
   {
     toolUseId: 'tu_agent_2',
     title: '检查 icons 目录里的动画是否影响性能',
-    subagentType: 'general-purpose',
+    subagentType: 'research',
+    delegate: true,
+    model: 'gemini-3-pro',
+    route: { backend: 'agy', accountId: 'agy-default', model: 'gemini-3-pro' },
     status: 'running',
     turn: subTurn({
       id: 'sub-2',
@@ -232,7 +236,10 @@ const subagents: SubagentRun[] = [
   {
     toolUseId: 'tu_agent_3',
     title: '运行 e2e 测试',
-    subagentType: 'general-purpose',
+    subagentType: 'verify',
+    delegate: true,
+    model: 'gpt-5.3-codex',
+    route: { backend: 'codex', accountId: 'codex-default', model: 'gpt-5.3-codex' },
     status: 'error',
     turn: subTurn({
       id: 'sub-3',

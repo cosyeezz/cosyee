@@ -1,0 +1,205 @@
+// @vitest-environment jsdom
+import { afterEach, describe, expect, it } from 'vitest';
+import { act, type ReactNode } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import type { DelegateBackendId, SubagentConfig, SubagentRun, Turn } from '@cosyee/shared';
+import { defaultSkillLoader, FlowMetaContext } from './flowContext';
+import type { ActivityRun } from './sessionActivity';
+import { SubagentList } from './SubagentList';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const mkTurn = (id = 'sub'): Turn => ({
+  id,
+  userText: 'hi',
+  attachments: [],
+  status: 'done',
+  statusText: '',
+  steps: [],
+  answer: '',
+  subagents: [],
+  startedAt: 1,
+});
+
+const mkItem = (toolUseId: string, over: Partial<SubagentRun> = {}): ActivityRun => ({
+  turnId: 't1',
+  run: {
+    toolUseId,
+    title: `任务 ${toolUseId}`,
+    status: 'done',
+    turn: mkTurn(`sub-${toolUseId}`),
+    ...over,
+  },
+});
+
+let root: Root | null = null;
+let host: HTMLElement | null = null;
+function render(node: ReactNode) {
+  if (!host) {
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+  }
+  act(() => root!.render(node));
+}
+afterEach(() => {
+  act(() => root?.unmount());
+  host?.remove();
+  root = host = null;
+});
+
+const rows = () => [...host!.querySelectorAll<HTMLButtonElement>('.cz-flow__agent-row')];
+
+describe('SubagentList', () => {
+  it('展示后端品牌图标、格式化模型名、类型胶囊，且不污染标题 textContent', () => {
+    render(
+      <SubagentList
+        runs={[
+          mkItem('a', { title: '调研 reducer', subagentType: 'Explore', model: 'claude-sonnet-4-6' }),
+          mkItem('b', {
+            title: '分析性能',
+            delegate: true,
+            subagentType: 'research',
+            model: 'gemini-3-pro',
+            route: { backend: 'agy', accountId: 'agy-1', model: 'gemini-3-pro' },
+            status: 'running',
+            background: true,
+          }),
+          mkItem('c', {
+            title: '跑单测',
+            delegate: true,
+            subagentType: 'verify',
+            model: 'gpt-5.3-codex',
+            route: { backend: 'codex', accountId: 'codex-1', model: 'gpt-5.3-codex' },
+            status: 'error',
+          }),
+        ]}
+      />,
+    );
+
+    const list = rows();
+    expect(list).toHaveLength(3);
+
+    // 品牌图标 data-brand
+    expect(list.map((r) => r.querySelector('[data-brand]')?.getAttribute('data-brand'))).toEqual([
+      'claude',
+      'agy',
+      'codex',
+    ]);
+
+    // 标题 textContent 不含模型名和类型
+    expect(list.map((r) => r.querySelector('.cz-flow__agent-title')?.textContent)).toEqual([
+      '调研 reducer',
+      '分析性能',
+      '跑单测',
+    ]);
+
+    // 模型名
+    expect(list.map((r) => r.querySelector('.cz-flow__agent-model')?.textContent)).toEqual([
+      'Sonnet 4.6',
+      'gemini-3-pro',
+      'gpt-5.3-codex',
+    ]);
+
+    // 类型胶囊
+    expect(list.map((r) => r.querySelector('.cz-flow__agent-type')?.textContent)).toEqual([
+      'Explore',
+      'research',
+      'verify',
+    ]);
+
+    // 悬停提示包含 后端 · 模型 · 类型
+    expect(list[0].title).toBe('调研 reducer｜Claude · Sonnet 4.6 · Explore（点击查看子代理会话）');
+    expect(list[1].title).toBe('分析性能｜Antigravity · gemini-3-pro · research（点击查看子代理会话）');
+    expect(list[2].title).toBe('跑单测｜Codex · gpt-5.3-codex · verify（点击查看子代理会话）');
+
+    // 后台标签仍在运行中项上
+    expect(list[1].querySelector('.cz-flow__agent-bg')?.textContent).toBe('后台');
+  });
+
+  it('原生缺类型时兜底显示 general-purpose；委派缺类型时不渲染类型胶囊；模型为空时不渲染模型', () => {
+    render(
+      <SubagentList
+        runs={[
+          mkItem('native-no-type', { title: '原生任务' }),
+          mkItem('delegate-no-type', {
+            title: '委派任务',
+            delegate: true,
+            route: { backend: 'kirocli', accountId: 'k1' },
+          }),
+        ]}
+      />,
+    );
+
+    const [nativeRow, delegateRow] = rows();
+    expect(nativeRow.querySelector('[data-brand]')?.getAttribute('data-brand')).toBe('claude');
+    expect(nativeRow.querySelector('.cz-flow__agent-model')).toBeNull();
+    expect(nativeRow.querySelector('.cz-flow__agent-type')?.textContent).toBe('general-purpose');
+    expect(nativeRow.title).toBe('原生任务｜Claude · general-purpose（点击查看子代理会话）');
+
+    // kirocli 映射到 kiro 图标
+    expect(delegateRow.querySelector('[data-brand]')?.getAttribute('data-brand')).toBe('kiro');
+    expect(delegateRow.querySelector('.cz-flow__agent-model')).toBeNull();
+    expect(delegateRow.querySelector('.cz-flow__agent-type')).toBeNull();
+    expect(delegateRow.title).toBe('委派任务｜Kiro CLI（点击查看子代理会话）');
+  });
+
+  it('各委派后端的品牌图标映射正确', () => {
+    const cases: Array<[DelegateBackendId, string]> = [
+      ['claude', 'claude'],
+      ['kirocli', 'kiro'],
+      ['agy', 'agy'],
+      ['codex', 'codex'],
+      ['codebuddy', 'codebuddy'],
+      ['dsh', 'dsh'],
+      ['pi', 'pi'],
+    ];
+    render(
+      <SubagentList
+        runs={cases.map(([backend], i) =>
+          mkItem(`b-${i}`, { delegate: true, route: { backend, accountId: 'acc' } }),
+        )}
+      />,
+    );
+    expect(rows().map((r) => r.querySelector('[data-brand]')?.getAttribute('data-brand'))).toEqual(
+      cases.map(([, brand]) => brand),
+    );
+  });
+
+  it('旧记录没有 route / model 时，通过 FlowMetaContext.subagentConfig 推断后端与模型', () => {
+    const cfg: SubagentConfig = {
+      mode: 'delegate',
+      native: { model: 'haiku', effort: 'low' },
+      delegate: {
+        default: { backend: 'dsh', group: 'dsh', model: 'deepseek-reasoner', effort: null },
+        agents: {
+          research: { backend: 'pi', group: 'pi', model: 'claude-opus-4-6', effort: 'high' },
+        },
+      },
+    };
+    render(
+      <FlowMetaContext.Provider value={{ mcpServers: [], loadSkill: defaultSkillLoader, subagentConfig: cfg }}>
+        <SubagentList
+          runs={[
+            mkItem('old-native', { title: '旧原生' }),
+            mkItem('old-delegate-default', { title: '旧委派默认', delegate: true }),
+            mkItem('old-delegate-typed', { title: '旧委派调研', delegate: true, subagentType: 'research' }),
+          ]}
+        />
+      </FlowMetaContext.Provider>,
+    );
+
+    const [rNative, rDef, rTyped] = rows();
+    expect(rNative.querySelector('[data-brand]')?.getAttribute('data-brand')).toBe('claude');
+    expect(rNative.querySelector('.cz-flow__agent-model')?.textContent).toBe('Haiku 5.5');
+    expect(rNative.querySelector('.cz-flow__agent-type')?.textContent).toBe('general-purpose');
+
+    expect(rDef.querySelector('[data-brand]')?.getAttribute('data-brand')).toBe('dsh');
+    expect(rDef.querySelector('.cz-flow__agent-model')?.textContent).toBe('deepseek-reasoner');
+    expect(rDef.querySelector('.cz-flow__agent-type')).toBeNull();
+
+    expect(rTyped.querySelector('[data-brand]')?.getAttribute('data-brand')).toBe('pi');
+    expect(rTyped.querySelector('.cz-flow__agent-model')?.textContent).toBe('Opus 4.6');
+    expect(rTyped.querySelector('.cz-flow__agent-type')?.textContent).toBe('research');
+  });
+});

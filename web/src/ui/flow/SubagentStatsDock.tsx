@@ -19,7 +19,7 @@ const STATUS_LABEL: Record<SubagentRun['status'], string> = {
   error: '出错',
 };
 
-const BACKEND_LABEL: Record<DelegateBackendId, string> = {
+export const BACKEND_LABEL: Record<DelegateBackendId, string> = {
   claude: 'Claude',
   agy: 'Antigravity',
   codex: 'Codex',

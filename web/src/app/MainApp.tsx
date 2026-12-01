@@ -1581,8 +1581,8 @@ export function MainApp() {
   // 技能 / MCP 面板用：MCP 服务器名（解析 mcp__ 工具名）
   const mcpKey = JSON.stringify(meta?.mcpServers?.map((m) => m.name) ?? []);
   const flowMeta = useMemo<FlowMeta>(
-    () => ({ mcpServers: JSON.parse(mcpKey) as string[], loadSkill: defaultSkillLoader }),
-    [mcpKey],
+    () => ({ mcpServers: JSON.parse(mcpKey) as string[], loadSkill: defaultSkillLoader, subagentConfig: subagents?.config ?? null }),
+    [mcpKey, subagents?.config],
   );
 
   // 输入框是浮在会话流上的磨砂卡片：量出它的高度，会话流底部按 --composer-h 让出位置
