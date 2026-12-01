@@ -17,6 +17,8 @@ function assertPackName(pack: string): void {
 const CLI_TEMPLATE = String.raw`#!/usr/bin/env node
 // 管理包命令行（自动生成，零依赖）
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -26,8 +28,10 @@ const NAME = 'cosyee-' + PACK;
 const WIN = process.platform === 'win32';
 
 const MAX_WAIT_MS = 30 * 60 * 1000;
+const REBUILD_TIMEOUT_MS = 20 * 60 * 1000;
 const POLL_WAIT_MS = 10000;
 const HEARTBEAT_MS = 30000;
+const DRAINING_NOTICE = '已开始排空与重启，本轮将结束，重启后会自动续接。';
 
 function loadAgentApi() {
   let url = (process.env.COSYEE_API_URL || '').trim();
@@ -69,15 +73,18 @@ function outJson(obj) {
 }
 
 function usage(exitCode) {
-  const msg = [
+  const lines = [
     '用法: ' + NAME + ' <命令> [参数]',
     '  doctor                          查看子 skill、依赖与工具状态',
     '  install <目标>                  安装或更新子 skill、依赖、工具，并等到结束',
     '  wait <jobId>                    继续等待安装任务',
     '  run [--] <命令> [参数...]       按需补装依赖后，在托管环境里运行命令',
     '  env [--shell sh|powershell]     输出可 eval 的环境变量设置语句',
-  ].join('\n');
-  process.stderr.write(msg + '\n');
+  ];
+  if (PACK === 'toolkit') {
+    lines.push('  rebuild                         在源码仓库改完代码后，触发拉取、编译、排空并重启本服务');
+  }
+  process.stderr.write(lines.join('\n') + '\n');
   process.exit(exitCode);
 }
 
@@ -346,6 +353,111 @@ async function runCommand() {
   await execute(program, rest.slice(1), env);
 }
 
+// 编译可能耗时几分钟：用 http/https 直连，避开 fetch 默认 5 分钟 headersTimeout，单独放宽到 20 分钟
+function postRebuild(body) {
+  return new Promise((resolve, reject) => {
+    const target = new URL(apiUrl + '/api/' + PACK + '/agent/rebuild');
+    const mod = target.protocol === 'https:' ? https : http;
+    const payload = Buffer.from(JSON.stringify(body), 'utf8');
+    let settled = false;
+    let connected = false;
+    const done = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      fn(val);
+    };
+    const req = mod.request(
+      target,
+      {
+        method: 'POST',
+        headers: {
+          'x-cosyee-agent-token': token,
+          accept: 'application/json',
+          'content-type': 'application/json',
+          'content-length': String(payload.length),
+        },
+        timeout: REBUILD_TIMEOUT_MS,
+      },
+      (res) => {
+        connected = true;
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('error', (err) => done(resolve, { disconnected: true, err }));
+        res.on('close', () => {
+          if (!res.complete) done(resolve, { disconnected: true });
+        });
+        res.on('end', () => {
+          if (!res.complete) {
+            done(resolve, { disconnected: true });
+            return;
+          }
+          done(resolve, { disconnected: false, status: res.statusCode || 0, text: Buffer.concat(chunks).toString('utf8') });
+        });
+      },
+    );
+    req.on('socket', (sock) => {
+      sock.on('connect', () => {
+        connected = true;
+      });
+    });
+    req.on('timeout', () => {
+      const err = new Error('编译重启请求超时');
+      err.code = 'REBUILD_TIMEOUT';
+      req.destroy(err);
+    });
+    req.on('error', (err) => {
+      if (err && err.code !== 'REBUILD_TIMEOUT' && (connected || err.code === 'ECONNRESET' || err.code === 'EPIPE')) {
+        done(resolve, { disconnected: true, err });
+        return;
+      }
+      done(reject, err);
+    });
+    req.end(payload);
+  });
+}
+
+async function rebuildCommand() {
+  if (!apiUrl || !token) {
+    fail('INTERNAL', '未找到本机服务（agent-api.json），也未设置 COSYEE_API_URL / COSYEE_AGENT_TOKEN。');
+  }
+  let res;
+  try {
+    res = await postRebuild({
+      sessionId: process.env.COSYEE_SESSION_ID || undefined,
+      cwd: process.cwd(),
+    });
+  } catch (e) {
+    if (e && e.code === 'REBUILD_TIMEOUT') fail('TIMEOUT', e.message);
+    fail('NETWORK', '无法连接本地服务：' + (e instanceof Error ? e.message : String(e)));
+  }
+  if (res.disconnected) {
+    process.stdout.write(DRAINING_NOTICE + '\n');
+    return;
+  }
+  let data = null;
+  try {
+    data = res.text ? JSON.parse(res.text) : null;
+  } catch {
+    data = null;
+  }
+  if (data && typeof data === 'object' && typeof data.ok === 'boolean' && typeof data.message === 'string') {
+    if (data.message) {
+      process.stdout.write(data.message.endsWith('\n') ? data.message : data.message + '\n');
+    }
+    if (data.ok && data.stage === 'draining') {
+      process.stdout.write(DRAINING_NOTICE + '\n');
+    }
+    if (!data.ok) process.exitCode = 1;
+    return;
+  }
+  if (data && typeof data === 'object' && data.error) {
+    const err = data.error;
+    if (typeof err === 'object' && err.code && err.message) fail(err.code, err.message, err.hint);
+    fail('INTERNAL', String(err));
+  }
+  fail('INTERNAL', '请求失败（HTTP ' + res.status + '）');
+}
+
 async function main() {
   if (cmd === 'doctor') {
     outJson({ ok: true, data: await callApi('GET', 'doctor') });
@@ -385,6 +497,11 @@ async function main() {
 
   if (cmd === 'run') {
     await runCommand();
+    return;
+  }
+
+  if (PACK === 'toolkit' && cmd === 'rebuild') {
+    await rebuildCommand();
     return;
   }
 

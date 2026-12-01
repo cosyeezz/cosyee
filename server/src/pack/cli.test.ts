@@ -194,7 +194,14 @@ describe('生成的 CLI 对接 agent 接口', () => {
     const r = await run([]);
     expect(r.code).toBe(2);
     expect(r.stderr).toContain('cosyee-offices <命令>');
+    expect(r.stderr).not.toContain('rebuild');
     expect((await run(['--help'])).code).toBe(0);
+  });
+
+  it('非 toolkit 包不识别 rebuild', async () => {
+    const r = await run(['rebuild']);
+    expect(r.code).toBe(1);
+    expect(JSON.parse(r.stdout)).toMatchObject({ ok: false, error: { code: 'BAD_REQUEST', message: '未知命令：rebuild' } });
   });
 
   it('doctor 输出 JSON 信封；错误走统一格式', async () => {
@@ -326,5 +333,113 @@ describe('生成的 CLI 对接 agent 接口', () => {
     const r = await run(['run', 'first', 'a b']);
     expect(r.stdout.trim()).toBe('[a b]');
     expect(r.code).toBe(0);
+  });
+});
+
+describe('toolkit CLI rebuild 子命令', () => {
+  const TOKEN = 'rebuild-token';
+  let toolkitCli: string;
+  let server: http.Server;
+  let url: string;
+  let lastReq: { method: string; pathname: string; body: Record<string, unknown> } | null = null;
+  let handler: (req: http.IncomingMessage, res: http.ServerResponse, body: Record<string, unknown>) => void;
+
+  beforeAll(async () => {
+    toolkitCli = path.join(tmp, 'cosyee-toolkit.mjs');
+    fs.writeFileSync(toolkitCli, packCliSource('toolkit'));
+    server = http.createServer((req, res) => {
+      const u = new URL(req.url!, 'http://localhost');
+      if (req.headers['x-cosyee-agent-token'] !== TOKEN) {
+        res.writeHead(401, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: '未授权' }));
+        return;
+      }
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(c as Buffer));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as Record<string, unknown>;
+        lastReq = { method: req.method!, pathname: u.pathname, body };
+        handler(req, res, body);
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  });
+  afterAll(async () => {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  });
+  beforeEach(() => {
+    lastReq = null;
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, stage: 'draining', message: '编译完成' }));
+    };
+  });
+
+  function runToolkit(args: string[], extraEnv: NodeJS.ProcessEnv = {}): Promise<{ code: number | null; stdout: string; stderr: string }> {
+    return new Promise((resolve, reject) => {
+      const env: NodeJS.ProcessEnv = { ...process.env, HOME: tmp, USERPROFILE: tmp, COSYEE_API_URL: url, COSYEE_AGENT_TOKEN: TOKEN };
+      delete env.COSYEE_SESSION_ID;
+      Object.assign(env, extraEnv);
+      const child = spawn(process.execPath, [toolkitCli, ...args], {
+        cwd: tmp,
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (d) => (stdout += d));
+      child.stderr.on('data', (d) => (stderr += d));
+      child.on('error', reject);
+      child.on('close', (code) => resolve({ code, stdout, stderr }));
+    });
+  }
+
+  it('toolkit usage 包含 rebuild 说明', async () => {
+    const r = await runToolkit(['--help']);
+    expect(r.code).toBe(0);
+    expect(r.stderr).toContain('rebuild');
+    expect(r.stderr).not.toContain('Cosyee');
+  });
+
+  it('rebuild 发出正确请求体，draining 时打印 message 并追加续接提示', async () => {
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, stage: 'draining', message: '拉取并编译完成' }));
+    };
+    const r = await runToolkit(['rebuild'], { COSYEE_SESSION_ID: 'sess-42' });
+    expect(r.code).toBe(0);
+    expect(lastReq).toEqual({
+      method: 'POST',
+      pathname: '/api/toolkit/agent/rebuild',
+      body: { sessionId: 'sess-42', cwd: fs.realpathSync(tmp) },
+    });
+    expect(r.stdout).toBe('拉取并编译完成\n已开始排空与重启，本轮将结束，重启后会自动续接。\n');
+
+    // 未设置 COSYEE_SESSION_ID 时不带 sessionId
+    const r2 = await runToolkit(['rebuild']);
+    expect(r2.code).toBe(0);
+    expect(lastReq?.body).toEqual({ cwd: fs.realpathSync(tmp) });
+  });
+
+  it('rebuild 返回 ok=false 时原样打印 message 并以退出码 1 退出', async () => {
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, stage: 'build-failed', message: '编译失败：TS2307' }));
+    };
+    const r = await runToolkit(['rebuild']);
+    expect(r.code).toBe(1);
+    expect(r.stdout).toBe('编译失败：TS2307\n');
+    expect(r.stdout).not.toContain('已开始排空与重启');
+  });
+
+  it('rebuild 请求过程中连接被断开时按排空重启处理，退出码 0', async () => {
+    handler = (req) => {
+      req.socket.destroy();
+    };
+    const r = await runToolkit(['rebuild']);
+    expect(r.code).toBe(0);
+    expect(r.stdout).toBe('已开始排空与重启，本轮将结束，重启后会自动续接。\n');
   });
 });
