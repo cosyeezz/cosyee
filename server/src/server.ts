@@ -65,6 +65,7 @@ import { registerPackRebuild } from './pack/api.js';
 import { PackManager } from './pack/manager.js';
 import { DrainController } from './drain.js';
 import { RebuildOrchestrator } from './rebuild/index.js';
+import { cleanupPreviousChildren, initChildRegistry, removeOwnJournal } from './childRegistry.js';
 import { officesPack } from './offices/pack.js';
 import { ensureOfficesPlugin } from './offices/skill.js';
 import { createCtx7PartLogin } from './toolkit/ctx7Part.js';
@@ -563,6 +564,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     stateDir: dots.stateDir,
   });
   await rebuild.prepareStartup();
+  // 上次被强杀残留的后端子进程：必须在 Manager 构造（会立刻自动续跑旧会话）之前清干净
+  initChildRegistry(dots.stateDir);
+  await cleanupPreviousChildren().catch((e) => console.warn('清理残留子进程失败', e));
   const manager = new Manager({
     evolve,
     toolProfiles,
@@ -1321,6 +1325,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       dshPool.dispose();
       process.off('exit', onExitKirocliPool);
       kirocliPool.dispose();
+      removeOwnJournal();
       pricing.stop?.();
       ledgerProbes?.stop();
       setLedgerSink(null);

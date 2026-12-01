@@ -6,6 +6,7 @@ import path from 'node:path';
 import type { CachePoint, DelegateModelList, SubagentAvailability } from '@cosyee/shared';
 import { DEFAULT_ID } from '../accounts/index.js';
 import { killTree, killTreeSync, spawnSpec } from '../claude/bin.js';
+import { formatSpawnCmd, recordChild } from '../childRegistry.js';
 import { type Json, LineSplitter } from '../transcript.js';
 import { redactSecrets } from './jsonRpc.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
@@ -471,6 +472,7 @@ class AcpProc {
       throw new Error(`无法启动委派进程: ${errMsg(e)}`);
     }
     const proc = this.proc;
+    if (proc.pid) recordChild(proc.pid, 'acp', formatSpawnCmd(spec.command, spec.args));
     const isAuthStderr = flavor.isAuthStderr ?? defaultIsAuthStderr;
     proc.stdout?.on('data', (d: Buffer | string) => {
       for (const l of this.splitter.push(d)) this.onLine(l);

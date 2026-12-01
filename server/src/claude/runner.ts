@@ -50,6 +50,7 @@ import { guidanceTemplate, renderGuidance } from '../delegate/texts.js';
 import type { DelegateBackend } from '../delegate/backend.js';
 import { accountCandidates, delegateAvailability, fallbackRoute, resolveRoute, routeAvailability, routeBackendIds, routeDefaults, type RouteDeps } from '../delegate/routes.js';
 import { baseClaudeHome } from '../paths.js';
+import { formatSpawnCmd, recordChild } from '../childRegistry.js';
 import { apiFlagEnv, claudeEnv, killTree, killTreeSync, removePrivateSettings, resolveClaude, spawnSpec, writePrivateSettings } from './bin.js';
 import type { CompactAdvisor } from './compactAdvisor.js';
 import { ControlTracker } from './control.js';
@@ -1038,6 +1039,7 @@ export class Runner {
       windowsHide: true,
       windowsVerbatimArguments: spec.verbatim,
     });
+    if (proc.pid) recordChild(proc.pid, 'claude-main', formatSpawnCmd(spec.command, spec.args));
     this.proc = proc;
     this._startProfileId = startProfileId;
     this._profileId = startProfileId;

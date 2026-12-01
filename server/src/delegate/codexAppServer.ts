@@ -7,6 +7,7 @@ import { EMPTY_DELEGATE_TUNING, tunedDenyList, type DelegateModelList, type Dele
 import { codexAccountArgs, codexAccountEnv, ensureCodexHome } from '../accounts/codex-env.js';
 import { DEFAULT_ID } from '../accounts/index.js';
 import { killTree, killTreeSync, spawnSpec } from '../claude/bin.js';
+import { formatSpawnCmd, recordChild } from '../childRegistry.js';
 import { codexMcpConfig } from './mcpSync.js';
 import { codexDefaultAccountHome } from '../paths.js';
 import type { Json } from '../transcript.js';
@@ -318,6 +319,7 @@ export class CodexProc {
       throw new Error(`无法启动委派进程: ${errMsg(e)}`);
     }
     const proc = this.proc;
+    if (proc.pid) recordChild(proc.pid, 'codex', formatSpawnCmd(spec.command, spec.args));
     this.conn = new JsonRpcConnection({
       write: (line) => {
         this.lastActivity = ctx.now();

@@ -4,6 +4,7 @@ import { redactSecrets } from './jsonRpc.js';
 import { spawn as nodeSpawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { killTree } from '../claude/bin.js';
+import { formatSpawnCmd, recordChild } from '../childRegistry.js';
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -56,6 +57,7 @@ export class PiRpcProcess {
       windowsHide: true,
       windowsVerbatimArguments: spec.verbatim,
     });
+    if (this.child.pid) recordChild(this.child.pid, 'pi', formatSpawnCmd(spec.command, spec.args));
     this.exited = new Promise((resolve) => {
       let done = false;
       const finish = (code: number | null, signal: NodeJS.Signals | null) => {
