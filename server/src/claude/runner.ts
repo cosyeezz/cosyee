@@ -9,7 +9,6 @@ import {
   DEFAULT_SUBAGENTS,
   DELEGATE_BACKEND_IDS,
   type AppliedSettings,
-  type AskQuestion,
   type BackgroundTaskKind,
   type CosyeeUserEvent,
   type DelegateAccountGroup,
@@ -55,6 +54,7 @@ import { apiFlagEnv, claudeEnv, killTree, killTreeSync, removePrivateSettings, r
 import type { CompactAdvisor } from './compactAdvisor.js';
 import { ControlTracker } from './control.js';
 import { type Announced, changeNotice, gateReason, PLAN_APPROVED_NOTE, stateNote } from './notices.js';
+import { type PromptStore, sanitizeQuestions } from './promptStore.js';
 import type { QueueStore } from './queueStore.js';
 import { rtkRewrite } from '../toolkit/rtk.js';
 
@@ -173,6 +173,8 @@ export interface RunnerInit {
   evolve?: EvolveService;
   /** 消息队列持久化存储（可选；不传则仅内存队列） */
   queueStore?: QueueStore;
+  /** 待回应请求与待送达提示持久化存储（可选；不传则仅内存） */
+  promptStore?: PromptStore;
 }
 
 export interface RunnerStartSnapshot {
@@ -297,25 +299,8 @@ export function cliPermissionMode(m?: PermissionMode): 'plan' | 'bypassPermissio
   return m === 'plan' ? 'plan' : 'bypassPermissions';
 }
 
-/** AskUserQuestion 的 questions 输入清洗：只留字符串 / 布尔字段，丢弃畸形项 */
-function sanitizeQuestions(raw: unknown[]): AskQuestion[] {
-  const out: AskQuestion[] = [];
-  for (const q of raw) {
-    if (!q || typeof q !== 'object') continue;
-    const o = q as Json;
-    if (typeof o.question !== 'string' || !Array.isArray(o.options)) continue;
-    const options: AskQuestion['options'] = [];
-    for (const op of o.options) {
-      if (!op || typeof op !== 'object' || typeof op.label !== 'string') continue;
-      options.push(typeof op.description === 'string' ? { label: op.label, description: op.description } : { label: op.label });
-    }
-    const item: AskQuestion = { question: o.question, options };
-    if (typeof o.header === 'string') item.header = o.header;
-    if (typeof o.multiSelect === 'boolean') item.multiSelect = o.multiSelect;
-    out.push(item);
-  }
-  return out;
-}
+/** 服务优雅关闭时给挂起的待回应请求写回的 deny 文案（不含产品品牌名） */
+export const SHUTDOWN_PROMPT_DENY_MESSAGE = '服务重启，请求已暂停，等待用户在重启后确认。';
 
 /**
  * 追加到 CLI 系统提示词的路径引用约定（同 axiom2）：模型用 Markdown 链接引用文件，
@@ -503,6 +488,10 @@ export class Runner {
     this.evolve = init.evolve;
     this.evolveEnabled = init.evolve ? init.evolve.enabled : true;
     this.queueStore = init.queueStore;
+    this.promptStore = init.promptStore;
+    if (this.promptStore) {
+      this.pendingNotes = [...this.promptStore.read(this.sessionId).notes];
+    }
   }
 
   private readonly getProfileId?: () => string;
@@ -511,6 +500,7 @@ export class Runner {
   private readonly now: () => number;
   private readonly evolve?: EvolveService;
   private readonly queueStore?: QueueStore;
+  private readonly promptStore?: PromptStore;
   /** 排空重启开关：打开后新收到的用户消息存为 held(restart) 落盘，不写 CLI stdin */
   private _holdForRestart = false;
   /** 本进程启动时冻结的自我优化开关（已运行会话不受切换影响，新会话生效） */
@@ -1416,6 +1406,13 @@ export class Runner {
 
   // ───────────── 待回应的请求（AskUserQuestion / ExitPlanMode，经 can_use_tool） ─────────────
 
+  /** 追加一条待送达的一次性系统提示（按内容去重，并同步落盘） */
+  addPendingNote(note: string): void {
+    if (!note) return;
+    if (!this.pendingNotes.includes(note)) this.pendingNotes.push(note);
+    this.promptStore?.addNote(this.sessionId, note);
+  }
+
   /** 待回应列表（拷贝）：订阅时补发快照用 */
   promptItems(): PendingPrompt[] {
     return this.prompts.map((p) => ({ ...p }));
@@ -1425,15 +1422,20 @@ export class Runner {
     this.hooks.onPrompts?.(this.promptItems());
   }
 
-  private clearPrompts(): void {
+  private clearPrompts(opts: { persist?: boolean } = {}): void {
     if (this.prompts.length === 0) return;
+    const prev = this.prompts;
     this.prompts = [];
     this.promptInputs.clear();
+    if (opts.persist !== false && this.promptStore) {
+      for (const p of prev) this.promptStore.removePrompt(this.sessionId, p.id);
+    }
     this.notifyPrompts();
   }
 
-  private dropPrompt(id: string): void {
+  private dropPrompt(id: string, opts: { persist?: boolean } = {}): void {
     const i = this.prompts.findIndex((p) => p.id === id);
+    if (opts.persist !== false) this.promptStore?.removePrompt(this.sessionId, id);
     if (i < 0) return;
     this.prompts = this.prompts.filter((_, j) => j !== i);
     this.promptInputs.delete(id);
@@ -1531,8 +1533,13 @@ export class Runner {
     }
     const rem = this.advisor?.reminder();
     if (rem) parts.push(rem);
-    if (this.pendingNotes.length > 0) {
-      parts.push(...this.pendingNotes);
+    const diskNotes = this.promptStore ? this.promptStore.takeNotes(this.sessionId) : [];
+    if (this.pendingNotes.length > 0 || diskNotes.length > 0) {
+      const merged: string[] = [];
+      for (const n of [...this.pendingNotes, ...diskNotes]) {
+        if (n && !merged.includes(n)) merged.push(n);
+      }
+      if (merged.length > 0) parts.push(...merged);
       this.pendingNotes = [];
     }
     return parts;
@@ -1666,6 +1673,13 @@ export class Runner {
     }
     this.promptInputs.set(id, input);
     this.prompts = [...this.prompts, prompt];
+    this.promptStore?.upsertPrompt(this.sessionId, {
+      id,
+      kind: prompt.kind,
+      ...(toolUseId ? { toolUseId } : {}),
+      input: { ...input },
+      createdAt: prompt.at,
+    });
     this.notifyPrompts();
     this.syncPhase();
   }
@@ -1708,7 +1722,7 @@ export class Runner {
       // 批准后 CLI 自己落到 default 模式，再切到 bypassPermissions（= auto）
       this.applied.permissionMode = 'auto';
       this.handoffNoted = false;
-      this.pendingNotes.push(PLAN_APPROVED_NOTE);
+      this.addPendingNote(PLAN_APPROVED_NOTE);
       this.chain = this.chain
         .then(() => (this.alive ? this.control.request('set_permission_mode', { mode: 'bypassPermissions' }).then(() => undefined) : undefined))
         .catch((e) => console.warn(`[runner ${this.sessionId.slice(0, 8)}] 切换权限模式失败:`, e instanceof Error ? e.message : e));
@@ -1824,12 +1838,18 @@ export class Runner {
     if (pid && !this.closed) killTreeSync(pid);
   }
 
-  /** 优雅关闭：关 stdin，宽限期后强杀。 */
+  /** 优雅关闭：先对挂起的待回应请求写 deny 收尾（保留磁盘记录待重启恢复），再关 stdin，宽限期后强杀。 */
   shutdown(graceMs = 2000): void {
     this.intentional = true;
     this.clearTimers();
     const proc = this.proc;
     if (!proc || this.closed) return;
+    if (this.prompts.length > 0) {
+      for (const p of this.prompts) {
+        this.respondPrompt(p.id, { behavior: 'deny', message: SHUTDOWN_PROMPT_DENY_MESSAGE });
+      }
+      this.clearPrompts({ persist: false });
+    }
     try {
       proc.stdin!.end();
     } catch { /* ignore */ }
@@ -2311,7 +2331,7 @@ export class Runner {
     this._phase = null;
     this._phaseToolUseId = undefined;
     this.notifyTasks();
-    this.clearPrompts(); // 待回应的请求也随进程失效（没法再写回）
+    this.clearPrompts({ persist: false }); // 进程退出只清内存，保留磁盘记录供重启后恢复
     this.clearTimers();
     this.proc = null;
     removePrivateSettings(this.settingsFile);

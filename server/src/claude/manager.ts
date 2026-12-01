@@ -25,7 +25,7 @@ import {
   isCosyeeSkill,
   planHandoffMessage,
 } from '@cosyee/shared';
-import type { AppliedSettings, ClientMsg, ContextUsage, CosyeeUserEvent, LedgerAccountKind, LedgerBackend, QueueItem, QueueMode, ReplySource, ServerMsg, SessionConfig, SkillDetail, SkillMode, SkillSaveResult, StopInfo, StopKind, VideoJobView } from '@cosyee/shared';
+import type { AppliedSettings, ClientMsg, ContextUsage, CosyeeUserEvent, LedgerAccountKind, LedgerBackend, PendingPrompt, PromptReply, QueueItem, QueueMode, ReplySource, ServerMsg, SessionConfig, SkillDetail, SkillMode, SkillSaveResult, StopInfo, StopKind, VideoJobView } from '@cosyee/shared';
 import { readApiConfig } from '../accounts/api-config.js';
 import { DEFAULT_ID } from '../accounts/index.js';
 import { ClaudeSessionCollector } from '../ledger/collect/claudeSession.js';
@@ -53,7 +53,8 @@ import { ToolProfiles } from '../toolProfiles.js';
 import { AGENT_NAME_RE, HttpError, TOOL_NAME_RE, parseSubagents } from '../workspaces.js';
 import { AutoTitle } from './autotitle.js';
 import { CompactAdvisor, type CompactLimits } from './compactAdvisor.js';
-import type { Announced } from './notices.js';
+import { type Announced, PLAN_APPROVED_NOTE } from './notices.js';
+import { type PersistedPrompt, PromptStore, sanitizeQuestions, toPendingPrompt } from './promptStore.js';
 import { QueueStore, toQueueItems, type QueuedMessage } from './queueStore.js';
 import { type AgentDefaults, Runner, type RunnerStopInfo, type RunnerTimings, type TurnEndInfo, validateConfig } from './runner.js';
 
@@ -140,6 +141,8 @@ export interface ManagerOptions {
   resumeExtras?: ResumeExtrasProvider;
   /** 主会话消息队列持久化存储；不传时若 dots.stateDir 可用则自动创建 */
   queues?: QueueStore;
+  /** 主会话待回应请求与待送达提示持久化存储；不传时若 dots.stateDir 可用则自动创建 */
+  prompts?: PromptStore;
 }
 
 /** 重启自动续接的额外文案提供方：返回要追加到续接消息末尾的段落列表 */
@@ -265,6 +268,53 @@ export function resumePromptText(phase: InflightPhase, extras?: readonly string[
   return parts.length > 0 ? `${base}\n\n${parts.join('\n\n')}` : base;
 }
 
+/** 重启后批准待确认计划时发送给主会话的用户消息文案（不含产品品牌名） */
+export const STALE_PLAN_APPROVE_TEXT = '计划已批准，按计划执行。';
+
+/** 将重启后恢复的待回应请求（stale prompt）的用户回应转换为续接消息与权限切换标记；类型不匹配返回 null */
+export function formatStalePromptReply(
+  persisted: PersistedPrompt,
+  reply: PromptReply,
+): { text: string; switchToAuto: boolean } | null {
+  if (persisted.kind === 'plan' && reply.kind === 'approve') {
+    return { text: STALE_PLAN_APPROVE_TEXT, switchToAuto: true };
+  }
+  if (persisted.kind === 'plan' && reply.kind === 'revise') {
+    const fb = reply.feedback.trim();
+    const text = fb
+      ? `请根据以下意见修改计划：\n${fb}`
+      : '暂不批准当前计划，请继续完善计划或询问需要调整的地方。';
+    return { text, switchToAuto: false };
+  }
+  if (persisted.kind === 'question' && reply.kind === 'answer') {
+    const rawQuestions = Array.isArray(persisted.input.questions) ? persisted.input.questions : [];
+    const questions = sanitizeQuestions(rawQuestions);
+    const lines: string[] = [];
+    const used = new Set<string>();
+    for (const q of questions) {
+      if (Object.prototype.hasOwnProperty.call(reply.answers, q.question)) {
+        const ans = reply.answers[q.question]!.trim();
+        if (ans) lines.push(`- ${q.question}\n  回答：${ans}`);
+        used.add(q.question);
+      }
+    }
+    for (const [q, a] of Object.entries(reply.answers)) {
+      if (used.has(q)) continue;
+      const ans = a.trim();
+      if (ans) lines.push(`- ${q}\n  回答：${ans}`);
+    }
+    const text =
+      lines.length > 0
+        ? `关于之前的问题，我的回答如下：\n${lines.join('\n')}`
+        : '关于之前的问题，请按你的判断继续。';
+    return { text, switchToAuto: false };
+  }
+  if (persisted.kind === 'question' && reply.kind === 'skip') {
+    return { text: '跳过之前的问题，请按你的判断继续。', switchToAuto: false };
+  }
+  return null;
+}
+
 function dirExists(p: string): boolean {
   try {
     return !!p && fs.statSync(p).isDirectory();
@@ -384,6 +434,8 @@ export class Manager {
   private resumeExtrasProviders: ResumeExtrasProvider[] = [];
   /** 主会话消息队列持久化存储 */
   private readonly queueStore?: QueueStore;
+  /** 主会话待回应请求与待送达提示持久化存储 */
+  private readonly promptStore?: PromptStore;
   /** 排空重启开关：打开后新收到的用户消息存为 held(restart) 落盘，不写 stdin */
   private _holdForRestart = false;
   /** 正在等待 recoverInterrupted 错峰续接的会话 id */
@@ -453,6 +505,7 @@ export class Manager {
     this.extraEnv = opts.extraEnv;
     this.rtkBin = opts.rtkBin;
     this.queueStore = opts.queues ?? (opts.dots?.stateDir ? new QueueStore(opts.dots.stateDir) : undefined);
+    this.promptStore = opts.prompts ?? (opts.dots?.stateDir ? new PromptStore(opts.dots.stateDir) : undefined);
     this.autoTitle = new AutoTitle({
       hasTitle: async (id, cwd) => {
         const s = await this.sessions.scan(id, cwd);
@@ -612,6 +665,28 @@ export class Manager {
     if (!isSessionUuid(id)) throw new Error('消息 id 不合法');
   }
 
+  /** 合并活跃 runner 内存中的待回应请求与磁盘上重启残留的请求（磁盘残留项带 stale: true） */
+  private mergedPromptItems(id: string, runnerItems?: PendingPrompt[]): PendingPrompt[] {
+    const live = runnerItems ?? (this.runners.get(id)?.promptItems?.() ?? []);
+    const out: PendingPrompt[] = live.map((p) => ({ ...p }));
+    const liveIds = new Set(out.map((p) => p.id));
+    if (this.promptStore) {
+      for (const persisted of this.promptStore.read(id).prompts) {
+        if (liveIds.has(persisted.id)) continue;
+        const item = toPendingPrompt(persisted, { stale: true });
+        if (item) {
+          liveIds.add(item.id);
+          out.push(item);
+        }
+      }
+    }
+    return out;
+  }
+
+  private emitPrompts(id: string, runnerItems?: PendingPrompt[]): void {
+    this.emit(id, { t: 'prompts', sessionId: id, items: this.mergedPromptItems(id, runnerItems) });
+  }
+
   /** 回应 AskUserQuestion / ExitPlanMode。向发起客户端回传结果（ok / stale） */
   private promptReply(client: Client, msg: Extract<ClientMsg, { t: 'prompt.reply' }>): void {
     this.requireId(msg.sessionId);
@@ -637,17 +712,101 @@ export class Manager {
         throw new Error('回应类型不合法');
     }
     const ok = this.runners.get(msg.sessionId)?.reply(msg.id, msg.reply) === true;
-    if (ok && msg.reply.kind === 'approve') {
-      // 批准计划后会话已切到 auto：记下，刷新页面后据此还原
-      const cur = this.configs?.get(msg.sessionId);
-      if (cur) this.configs?.set(msg.sessionId, { ...cur, permissionMode: 'auto' });
-    }
     const reqId = msg.reqId !== undefined ? { reqId: msg.reqId } : {};
     if (ok) {
+      if (msg.reply.kind === 'approve') {
+        // 批准计划后会话已切到 auto：记下，刷新页面后据此还原
+        const cur = this.configs?.get(msg.sessionId);
+        if (cur) this.configs?.set(msg.sessionId, { ...cur, permissionMode: 'auto' });
+      }
       this.safeSend(client, { t: 'prompt.reply.result', sessionId: msg.sessionId, id: msg.id, ...reqId, ok: true });
-    } else {
-      this.safeSend(client, { t: 'prompt.reply.result', sessionId: msg.sessionId, id: msg.id, ...reqId, ok: false, reason: 'stale' });
+      return;
     }
+    // 活跃进程无此请求：检查磁盘上重启残留的 stale prompt
+    const persisted = this.promptStore?.read(msg.sessionId).prompts.find((p) => p.id === msg.id);
+    const formatted = persisted ? formatStalePromptReply(persisted, msg.reply) : null;
+    if (!persisted || !formatted) {
+      this.safeSend(client, { t: 'prompt.reply.result', sessionId: msg.sessionId, id: msg.id, ...reqId, ok: false, reason: 'stale' });
+      return;
+    }
+    const syncCwd =
+      this.cwdOf.get(msg.sessionId) ??
+      this.runners.get(msg.sessionId)?.cwd ??
+      this.dots.getInflight(msg.sessionId)?.cwd ??
+      this.stops?.get(msg.sessionId)?.cwd;
+    if (syncCwd) {
+      this.completeStalePromptReply(client, msg, persisted, formatted, syncCwd);
+    } else {
+      void this.resolveAndCompleteStalePromptReply(client, msg, persisted, formatted);
+    }
+  }
+
+  private async resolveAndCompleteStalePromptReply(
+    client: Client,
+    msg: Extract<ClientMsg, { t: 'prompt.reply' }>,
+    persisted: PersistedPrompt,
+    formatted: { text: string; switchToAuto: boolean },
+  ): Promise<void> {
+    const reqId = msg.reqId !== undefined ? { reqId: msg.reqId } : {};
+    let cwd: string | undefined;
+    try {
+      cwd = (await this.sessions?.findCwd?.(msg.sessionId)) ?? undefined;
+    } catch { /* ignore */ }
+    if (!cwd) {
+      this.safeSend(client, { t: 'prompt.reply.result', sessionId: msg.sessionId, id: msg.id, ...reqId, ok: false, reason: 'stale' });
+      return;
+    }
+    // 等待期间可能已被其它请求消费
+    if (!this.promptStore?.read(msg.sessionId).prompts.some((p) => p.id === persisted.id)) {
+      this.safeSend(client, { t: 'prompt.reply.result', sessionId: msg.sessionId, id: msg.id, ...reqId, ok: false, reason: 'stale' });
+      return;
+    }
+    this.completeStalePromptReply(client, msg, persisted, formatted, cwd);
+  }
+
+  private completeStalePromptReply(
+    client: Client,
+    msg: Extract<ClientMsg, { t: 'prompt.reply' }>,
+    persisted: PersistedPrompt,
+    formatted: { text: string; switchToAuto: boolean },
+    rawCwd: string,
+  ): void {
+    const id = msg.sessionId;
+    const reqId = msg.reqId !== undefined ? { reqId: msg.reqId } : {};
+    const cwd = normalizeDir(rawCwd);
+    // 发起客户端自动订阅，保证收到续接回合事件与新的 prompts 列表
+    let set = this.subs.get(id);
+    if (!set) this.subs.set(id, (set = new Set()));
+    set.add(client);
+
+    const prevCfg = this.configs?.get(id) ?? this.runners.get(id)?.config ?? { model: 'sonnet', effort: 'medium' };
+    const nextCfg: SessionConfig = formatted.switchToAuto ? { ...prevCfg, permissionMode: 'auto' } : prevCfg;
+    const prevNotes = this.promptStore?.read(id).notes ?? [];
+    if (formatted.switchToAuto) {
+      this.configs?.set(id, nextCfg);
+      // 通过 pendingNotes 在本轮 UserPromptSubmit hook 注入一次 PLAN_APPROVED_NOTE（按内容去重，避免重复注入）
+      this.promptStore?.addNote(id, PLAN_APPROVED_NOTE);
+      this.runners.get(id)?.addPendingNote(PLAN_APPROVED_NOTE);
+    }
+    this.stops?.clear(id);
+    try {
+      this.sendInternal(id, cwd, formatted.text, nextCfg, { isNew: false });
+    } catch (e) {
+      if (formatted.switchToAuto) {
+        this.configs?.set(id, prevCfg);
+        this.promptStore?.setNotes(id, prevNotes);
+      }
+      this.safeSend(client, { t: 'prompt.reply.result', sessionId: id, id: msg.id, ...reqId, ok: false, reason: 'stale' });
+      this.safeSend(client, { t: 'error', message: e instanceof Error ? e.message : String(e) });
+      return;
+    }
+    this.promptStore?.removePrompt(id, persisted.id);
+    this.emitPrompts(id);
+    this.dots.viewed(id);
+    if (this.dots.getInflight(id)?.phase === 'waiting-user') {
+      this.dots.clearInflight(id);
+    }
+    this.safeSend(client, { t: 'prompt.reply.result', sessionId: id, id: msg.id, ...reqId, ok: true });
   }
 
   private async subscribe(client: Client, id: string): Promise<void> {
@@ -672,8 +831,8 @@ export class Manager {
     }
     // 排队消息快照（紧跟 replay；没有排队也发空数组，前端据此清掉旧状态）
     this.safeSend(client, { t: 'queue', sessionId: id, items: this.mergedQueueItems(id) });
-    // 待回应请求快照（同上，空数组也发）
-    this.safeSend(client, { t: 'prompts', sessionId: id, items: r ? r.promptItems() : [] });
+    // 待回应请求快照（同上，空数组也发；含服务重启后从磁盘恢复的 stale 请求）
+    this.safeSend(client, { t: 'prompts', sessionId: id, items: this.mergedPromptItems(id) });
     // 委派任务快照（同上，空数组也发；有落盘记录时一并恢复展示）
     this.safeSend(client, { t: 'delegates', sessionId: id, jobs: this.peekJobs(id)?.list() ?? [] });
     const st = this.settingsCache.get(id);
@@ -1531,6 +1690,7 @@ export class Manager {
       ...(this.rtkBin ? { rtkBin: this.rtkBin } : {}),
       ...(this.evolve ? { evolve: this.evolve } : {}),
       ...(this.queueStore ? { queueStore: this.queueStore } : {}),
+      ...(this.promptStore ? { promptStore: this.promptStore } : {}),
       hooks: {
         onEvent: (e) => {
           this.emit(id, { t: 'event', sessionId: id, e });
@@ -1580,7 +1740,7 @@ export class Manager {
           }
         },
         onQueue: (items) => this.emitQueue(id, items),
-        onPrompts: (items) => this.emit(id, { t: 'prompts', sessionId: id, items }),
+        onPrompts: (items) => this.emitPrompts(id, items),
         onBackgroundTasks: (count) => {
           const wasRunning = this.dots.isRunning(id);
           let dotChanged = this.dots.setBackground(id, count, 'claude');
@@ -2527,8 +2687,17 @@ export class Manager {
    */
   async planHandoff(id: string, promptId: string): Promise<{ sessionId: string; cwd: string }> {
     const r = this.runners.get(id);
-    const prompt = r?.promptItems().find((p) => p.id === promptId);
-    if (!r || !prompt || prompt.kind !== 'plan') throw new HttpError(409, '计划请求已失效');
+    const livePrompt = r?.promptItems().find((p) => p.id === promptId);
+    let prompt: PendingPrompt | null = livePrompt ?? null;
+    let fromDisk = false;
+    if (!prompt && this.promptStore) {
+      const persisted = this.promptStore.read(id).prompts.find((p) => p.id === promptId);
+      if (persisted) {
+        prompt = toPendingPrompt(persisted, { stale: true });
+        fromDisk = true;
+      }
+    }
+    if (!prompt || prompt.kind !== 'plan') throw new HttpError(409, '计划请求已失效');
     let plan = prompt.plan.trim();
     if (!plan && prompt.planFilePath) {
       try {
@@ -2536,20 +2705,40 @@ export class Manager {
       } catch { /* 读不到按空处理 */ }
     }
     if (!plan) throw new HttpError(400, '计划内容为空');
-    const cwd = r.cwd;
+    const cwd =
+      r?.cwd ??
+      this.cwdOf.get(id) ??
+      this.dots.getInflight(id)?.cwd ??
+      this.stops?.get(id)?.cwd ??
+      (await this.sessions.findCwd(id));
+    if (!cwd) throw new HttpError(404, '找不到会话的工作目录');
     let transcript: string | null = null;
     try {
       transcript = (await this.sessions.locate(id, this.cwdOf.get(id) ?? cwd))?.file ?? null;
     } catch { /* 找不到就省略 */ }
     // 等磁盘期间请求可能已被回应 / 取消
-    if (!r.promptItems().some((p) => p.id === promptId)) throw new HttpError(409, '计划请求已失效');
+    if (fromDisk) {
+      if (!this.promptStore?.read(id).prompts.some((p) => p.id === promptId)) throw new HttpError(409, '计划请求已失效');
+    } else if (!r || !r.promptItems().some((p) => p.id === promptId)) {
+      throw new HttpError(409, '计划请求已失效');
+    }
 
-    const { permissionMode: _pm, ...base } = this.configs?.get(id) ?? r.config;
+    const baseCfg = this.configs?.get(id) ?? r?.config ?? { model: 'sonnet', effort: 'medium' };
+    const { permissionMode: _pm, ...base } = baseCfg;
     const config: SessionConfig = base;
-    r.interrupt();
+    if (fromDisk) {
+      this.promptStore?.removePrompt(id, promptId);
+      this.emitPrompts(id);
+      if (this.dots.getInflight(id)?.phase === 'waiting-user') {
+        this.dots.clearInflight(id);
+      }
+    } else {
+      r!.interrupt();
+    }
 
     const newId = randomUUID();
-    if (this.accounts && r.accountId) this.accounts.bind(newId, r.accountId);
+    const srcAccountId = r?.accountId ?? this.accounts?.resolve?.(id)?.id ?? null;
+    if (this.accounts && srcAccountId) this.accounts.bind(newId, srcAccountId);
     const text = planHandoffMessage({ plan, planFilePath: prompt.planFilePath, transcript });
     this.sendInternal(newId, cwd, text, config, { isNew: true, msgId: randomUUID() });
     return { sessionId: newId, cwd };
@@ -2571,6 +2760,7 @@ export class Manager {
     this.dots?.clearInflight(id);
     this.dots?.setBackground(id, 0, 'delegate');
     this.queueStore?.delete(id);
+    this.promptStore?.delete(id);
     void this.delegateRecord?.deleteSession(id);
   }
 
@@ -2693,6 +2883,12 @@ export class Manager {
   private recoverInterrupted(): void {
     if (!this.dots?.takeInflight) return;
     const entries = this.dots.takeInflight((rec) => rec.phase !== 'waiting-user');
+    // 保留 waiting-user 记录不自动续接，但先登记其 cwd，供重启后 stale prompt 回应或 planHandoff 使用
+    if (this.dots.allInflight) {
+      for (const [id, rec] of Object.entries(this.dots.allInflight())) {
+        if (rec.phase === 'waiting-user' && rec.cwd) this.cwdOf.set(id, rec.cwd);
+      }
+    }
     let delayIndex = 0;
     for (const { id, cwd, phase } of entries) {
       this.cwdOf.set(id, cwd);

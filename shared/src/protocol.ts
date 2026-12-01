@@ -1598,10 +1598,11 @@ export interface AskQuestion {
 /**
  * CLI 发来的 can_use_tool 中需要用户回应的那几种（其余工具一律自动放行）。
  * id = control_request 的 request_id；toolUseId = 对应 assistant tool_use 块的 id（前端可据此关联流里的工具步骤）。
+ * stale = 服务重启后从磁盘恢复的待回应请求（原 CLI 进程已退出，回应时由服务端用 --resume 续接处理）。
  */
 export type PendingPrompt =
-  | { kind: 'question'; id: string; toolUseId?: string; questions: AskQuestion[]; at: number }
-  | { kind: 'plan'; id: string; toolUseId?: string; plan: string; planFilePath?: string; at: number };
+  | { kind: 'question'; id: string; toolUseId?: string; questions: AskQuestion[]; at: number; stale?: boolean }
+  | { kind: 'plan'; id: string; toolUseId?: string; plan: string; planFilePath?: string; at: number; stale?: boolean };
 
 /**
  * 对一个 PendingPrompt 的回应：
