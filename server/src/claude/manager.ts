@@ -25,7 +25,7 @@ import {
   isCosyeeSkill,
   planHandoffMessage,
 } from '@cosyee/shared';
-import type { AppliedSettings, ClientMsg, ContextUsage, CosyeeUserEvent, LedgerAccountKind, LedgerBackend, PendingPrompt, PromptReply, QueueItem, QueueMode, ReplySource, ServerMsg, SessionConfig, SkillDetail, SkillMode, SkillSaveResult, StopInfo, StopKind, VideoJobView } from '@cosyee/shared';
+import type { AppliedSettings, ClientMsg, ContextUsage, CosyeeUserEvent, DrainStateView, LedgerAccountKind, LedgerBackend, PendingPrompt, PromptReply, QueueItem, QueueMode, ReplySource, ServerMsg, SessionConfig, SkillDetail, SkillMode, SkillSaveResult, StopInfo, StopKind, VideoJobView } from '@cosyee/shared';
 import { readApiConfig } from '../accounts/api-config.js';
 import { DEFAULT_ID } from '../accounts/index.js';
 import { ClaudeSessionCollector } from '../ledger/collect/claudeSession.js';
@@ -744,6 +744,15 @@ export class Manager {
 
   addClient(c: Client): void {
     this.clients.add(c);
+    if (this.drainView.active) this.safeSend(c, { t: 'drain.state', state: this.drainView });
+  }
+
+  private drainView: DrainStateView = { active: false, phase: 'idle' };
+
+  /** 排空状态变化：推给所有前端，新连接补发 */
+  notifyDrain(state: DrainStateView): void {
+    this.drainView = state;
+    this.broadcast({ t: 'drain.state', state });
   }
 
   removeClient(c: Client): void {

@@ -694,6 +694,13 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     },
   });
   rebuild.attach({ drain, manager });
+  drain.onChange((st) => manager.notifyDrain({
+    active: st.active,
+    phase: st.phase,
+    ...(st.reason ? { reason: st.reason } : {}),
+    ...(st.startedAt ? { startedAt: st.startedAt } : {}),
+    ...(st.deadlineAt ? { deadlineAt: st.deadlineAt } : {}),
+  }));
   registerPackRebuild(toolkitPackManager, (input) => rebuild.handle(input));
   notifySidebar = () => manager.notifySidebar();
   notifyCodexChanged = () => {

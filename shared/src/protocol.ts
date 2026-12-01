@@ -1967,6 +1967,15 @@ export interface QueueItem {
 
 // ───────────── 委派任务（cosyee MCP 的 delegate 系列工具） ─────────────
 
+/** 服务排空状态（前端展示用）。phase：draining 正在等会话与委派停到安全点；drained 已停好，等待切换重启 */
+export interface DrainStateView {
+  active: boolean;
+  phase: 'idle' | 'draining' | 'drained';
+  reason?: string;
+  startedAt?: number;
+  deadlineAt?: number;
+}
+
 export type DelegateJobState = 'running' | 'resuming' | 'paused' | 'done' | 'error' | 'stopped';
 export type DelegateSendMode = 'steer' | 'queue';
 
@@ -2216,6 +2225,8 @@ export type ServerMsg =
   | { t: 'sessions.changed'; cwd: string }
   /** 置顶 / 已删除集合变化（手动置顶、删除、恢复、自动置顶到期）：前端重取置顶、已删除与当前工作空间的会话列表 */
   | { t: 'sidebar.changed' }
+  /** 服务排空状态（编译重启前）：active 时前端显示「即将重启」横幅；连接建立时补发一次当前状态 */
+  | { t: 'drain.state'; state: DrainStateView }
   /** 当前账号变了：前端整页重新加载，避免残留上一个账号的任何数据 */
   /** 账号变了。reload = true：前端整页刷新（切换模式下切换账号）；false：只重取账号列表 / 会话列表 / 额度（并行模式） */
   | { t: 'account.changed'; reload: boolean }
