@@ -1,4 +1,4 @@
-// 委派智能体定义：内置（Explore / Plan / general-purpose / research / verify / implement）+ 磁盘自定义（项目 / 用户 / 插件）。
+// 委派智能体定义：内置（Explore / Plan / general-purpose / research / verify / implement / ui-build / ui-review）+ 磁盘自定义（项目 / 用户 / 插件）。
 // 智能体正文只注入后端会话的系统提示词，不进主会话。读取 name / description / body / model / effort / tools / disallowedTools / omitClaudeMd。
 import fs from 'node:fs';
 import path from 'node:path';
@@ -105,13 +105,36 @@ export const BUILTIN_AGENTS: DelegateAgent[] = [
     omitClaudeMd: false,
     omitGitStatus: false,
   },
+  {
+    name: 'ui-build',
+    description:
+      'Implements visual UI changes — layout, styling, visual fixes (overflow, alignment, theming), motion, icons — and checks them with before/after screenshots. Not for locating UI code or inspecting the current state (research / verify), or UI logic with no visual change (implement).',
+    get prompt() {
+      return agentPromptText('ui-build');
+    },
+    source: 'builtin',
+    skills: ['cosyee:ui-design'],
+    omitClaudeMd: false,
+    omitGitStatus: false,
+  },
+  {
+    name: 'ui-review',
+    description:
+      'Read-only visual review in a fresh conversation: given screenshot paths and acceptance criteria, lists visual defects with location and severity. Use after a UI change, before delivering. Does not take screenshots, read the implementation or fix anything.',
+    get prompt() {
+      return agentPromptText('ui-review');
+    },
+    source: 'builtin',
+    omitClaudeMd: true,
+    omitGitStatus: true,
+  },
 ];
 
 const BUILTIN_NAMES = new Set(BUILTIN_AGENTS.map((a) => a.name));
 
-/** 内置的只读智能体（Explore / Plan / research）；同名磁盘自定义定义视为可写 */
+/** 内置的只读智能体（Explore / Plan / research / ui-review）；同名磁盘自定义定义视为可写 */
 export function isReadOnlyAgent(a: DelegateAgent): boolean {
-  return a.source === 'builtin' && (a.name === 'Explore' || a.name === 'Plan' || a.name === 'research');
+  return a.source === 'builtin' && (a.name === 'Explore' || a.name === 'Plan' || a.name === 'research' || a.name === 'ui-review');
 }
 
 /** 计划模式下允许运行的内置智能体（只读 + verify）；不改代码，也不算并行写冲突的写入方 */

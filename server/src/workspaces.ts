@@ -406,10 +406,23 @@ function applySubagentPresets(cfg: SubagentConfig): void {
   }
 }
 
+const SUBAGENT_PRESETS_V2_KEYS = ['ui-build', 'ui-review'] as const;
+
+/** v2 预设迁移：为已有配置补齐新增的 ui-build / ui-review 委派路线（已有键原样保留，不碰其它类型） */
+function applySubagentPresetsV2(cfg: SubagentConfig): void {
+  const defDelegate = DEFAULT_SUBAGENTS.delegate.agents;
+  if (!defDelegate) return;
+  const da = (cfg.delegate.agents ??= {});
+  for (const k of SUBAGENT_PRESETS_V2_KEYS) {
+    const v = defDelegate[k];
+    if (v && !(k in da)) da[k] = { ...v };
+  }
+}
+
 function emptyState(): PersistedState {
   const subagents = structuredClone(DEFAULT_SUBAGENTS);
   const profiles = ToolProfiles.migrate({ subagents, disabledTools: [], disabledAgents: [] });
-  return { workspaces: [], current: null, unread: {}, defaults: null, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveEnabled: true, sessionConfigs: {}, forks: {}, replies: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 1, compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, mode: 'switch', sessions: {} }, delegateDefaultAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {} };
+  return { workspaces: [], current: null, unread: {}, defaults: null, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveEnabled: true, sessionConfigs: {}, forks: {}, replies: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, mode: 'switch', sessions: {} }, delegateDefaultAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {} };
 }
 
 function entries(v: unknown): [string, Record<string, unknown>][] {
@@ -613,7 +626,12 @@ function sanitize(raw: unknown): PersistedState {
       applySubagentPresets(prof.subagents);
     }
   }
-  s.subagentPresets = Math.max(presetsVer, 1);
+  if (presetsVer < 2) {
+    for (const prof of Object.values(s.toolProfiles)) {
+      applySubagentPresetsV2(prof.subagents);
+    }
+  }
+  s.subagentPresets = Math.max(presetsVer, 2);
   // 旧平铺字段保持为当前快照的镜像，兼容旧版客户端直接读取 state.json
   const curProf = migratedProfiles.toolProfiles[migratedProfiles.currentProfile]!;
   s.subagents = structuredClone(curProf.subagents);

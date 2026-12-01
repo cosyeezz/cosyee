@@ -110,6 +110,8 @@ describe('targets 白名单与映射', () => {
     expect(ids).toContain('skill:cosyee:ui-design');
     expect(ids).toContain('skill:cosyee:builtin-skill-creator');
     expect(ids).toContain('agent:research');
+    expect(ids).toContain('agent:ui-build');
+    expect(ids).toContain('agent:ui-review');
     expect(ids).toContain('delegate:guidance');
     expect(ids).toContain('delegate:progress');
     expect(ids).toContain('tool:delegate');
@@ -131,6 +133,8 @@ describe('targets 白名单与映射', () => {
     expect(targetOfFile('twofa/SKILL.md')).toBe('skill:cosyee:2fa');
     expect(targetOfFile('delegateProbe/SKILL.md')).toBe('skill:cosyee:delegate-probe');
     expect(targetOfFile('delegate/prompts/agents/research.md')).toBe('agent:research');
+    expect(targetOfFile('delegate/prompts/agents/ui-build.md')).toBe('agent:ui-build');
+    expect(targetOfFile('delegate/prompts/agents/ui-review.md')).toBe('agent:ui-review');
     expect(targetOfFile('delegate/prompts/guidance.md')).toBe('delegate:guidance');
     expect(targetOfFile('delegate/prompts/role.md')).toBe('delegate:guidance');
     expect(targetOfFile('delegate/prompts/system-notes.md')).toBe('delegate:guidance');

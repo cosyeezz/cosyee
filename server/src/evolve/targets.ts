@@ -24,7 +24,7 @@ export const SKILL_NAME_BY_DIR: Readonly<Record<string, string>> = Object.fromEn
   Object.entries(SKILL_DIR_BY_NAME).map(([name, dir]) => [dir, name]),
 );
 
-export const BUILTIN_AGENT_NAMES = ['Explore', 'Plan', 'general-purpose', 'research', 'verify', 'implement'] as const;
+export const BUILTIN_AGENT_NAMES = ['Explore', 'Plan', 'general-purpose', 'research', 'verify', 'implement', 'ui-build', 'ui-review'] as const;
 export type BuiltinAgentTargetName = (typeof BUILTIN_AGENT_NAMES)[number];
 
 export const OWN_TOOL_NAMES = [

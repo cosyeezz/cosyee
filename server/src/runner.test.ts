@@ -1083,7 +1083,7 @@ ${HANDOFF_BLOCK}`);
 
 describe('delegate（cosyee MCP）', () => {
   it('buildArgs delegate：带 --mcp-config 与追加提示词；delegatePrompt 为空串时只挂 MCP 不加委派提示词；默认不带', () => {
-    const full = delegatePrompt(new Set(['research', 'verify', 'implement']));
+    const full = delegatePrompt(new Set(['research', 'verify', 'implement', 'ui-build', 'ui-review']));
     const a = buildArgs('sid', true, cfg, {}, { delegate: true });
     expect(JSON.parse(a[a.indexOf('--mcp-config') + 1]!)).toEqual({ mcpServers: { cosyee: { type: 'sdk', name: 'cosyee' } } });
     const p = a[a.indexOf('--append-system-prompt') + 1]!;
@@ -1095,14 +1095,21 @@ describe('delegate（cosyee MCP）', () => {
     expect(buildArgs('sid', true, cfg)).not.toContain('--mcp-config');
   });
   it('delegatePrompt：按启用类型生成分工句，单行、无禁止词', () => {
-    const full = delegatePrompt(new Set(['research', 'verify', 'implement']));
+    const full = delegatePrompt(new Set(['research', 'verify', 'implement', 'ui-build', 'ui-review']));
     expect(full).not.toMatch(/[\r\n]/);
     expect(full).toContain('mcp__cosyee__delegate');
     expect(full).toContain('without waiting for the user to ask');
     expect(full).toContain('Investigation goes to agent research, running and checking to verify, changes to implement; before dispatching implement, establish the facts with research and put its file:line findings into the implement task.');
+    expect(full).toContain('go to agent ui-build, not implement');
+    expect(full).toContain('launch ui-review in a new conversation');
     expect(full).not.toMatch(/Antigravity|Gemini|\bagy\b|Claude|subagent|sonnet|opus|haiku|effort/i);
-    expect(full).not.toMatch(/delegate_(send|result|stop|status|agents)|result_id|conversation_id|background/);
+    expect(full).not.toMatch(/delegate_(result|stop|status|agents)|result_id|conversation_id|background/);
     expect(buildArgs('sid', true, cfg, {}, { delegate: true }).join(' ').length).toBeLessThan(8191);
+
+    const coreThree = delegatePrompt(new Set(['research', 'verify', 'implement']));
+    expect(coreThree).not.toMatch(/delegate_(send|result|stop|status|agents)|result_id|conversation_id|background/);
+    expect(coreThree).not.toContain('ui-build');
+    expect(coreThree).not.toContain('ui-review');
 
     const noResearch = delegatePrompt(new Set(['verify', 'implement']));
     expect(noResearch).toContain('Running and checking go to agent verify, changes to implement.');
@@ -1117,9 +1124,15 @@ describe('delegate（cosyee MCP）', () => {
     expect(onlyImpl).toContain('Changes go to agent implement.');
     expect(onlyImpl).not.toContain('before dispatching implement');
 
+    const onlyUiBuild = delegatePrompt(new Set(['ui-build']));
+    expect(onlyUiBuild).toContain('go to agent ui-build, not implement');
+    expect(onlyUiBuild).not.toContain('launch ui-review');
+    expect(onlyUiBuild).not.toMatch(/[\r\n]/);
+
     const none = delegatePrompt(new Set());
     expect(none).not.toContain('Investigation goes to');
     expect(none).not.toContain('before dispatching implement');
+    expect(none).not.toContain('ui-build');
     expect(none).toContain('You keep all final judgments.');
     expect(none).not.toMatch(/[\r\n]/);
   });
@@ -1135,7 +1148,7 @@ describe('delegate（cosyee MCP）', () => {
     });
     anyR.disabledAgents = (m: string) => (m === 'delegate' ? delegateDisabled : []);
     anyR.request = async () => ({});
-    const startPrompt = delegatePrompt(new Set(['research', 'verify', 'implement']));
+    const startPrompt = delegatePrompt(new Set(['research', 'verify', 'implement', 'ui-build', 'ui-review']));
     anyR._startSnapshot = { deny: [], mode: 'delegate', delegatePrompt: startPrompt, profileId: 'p0' };
     anyR.liveMode = 'delegate';
     anyR.desiredMode = 'delegate';
@@ -1145,7 +1158,7 @@ describe('delegate（cosyee MCP）', () => {
     delegateDisabled = ['research'];
     await r.liveApply([], 'p1');
     expect(r.resetPending).toBe(true);
-    expect(anyR.desiredDelegatePrompt).toBe(delegatePrompt(new Set(['verify', 'implement'])));
+    expect(anyR.desiredDelegatePrompt).toBe(delegatePrompt(new Set(['verify', 'implement', 'ui-build', 'ui-review'])));
   });
   it('withSubagentDeny：三种类型互斥；后端不可用或 delegate 被停用时退回 native；不重复', () => {
     const { anyR } = make();

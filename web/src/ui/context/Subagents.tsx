@@ -106,6 +106,8 @@ const BUILTIN_AGENTS: Record<string, string> = {
   research: '只读调研：查找、阅读、解释代码、配置、日志和文档，结论附 file:line 证据',
   verify: '运行测试、类型检查、构建等并汇报结果，不改代码',
   implement: '编写和修改代码、配置、文档，改完自己跑检查',
+  'ui-build': '界面视觉实现：布局、样式、溢出对齐等视觉修复、动效、图标，改完截图对比验收',
+  'ui-review': '只读视觉挑刺：只看截图和验收条目，列出问题位置与严重程度，不改代码',
   'statusline-setup': '配置 Claude Code 状态栏（statusLine）的子智能体。',
   'output-style-setup': '创建 Claude Code 输出风格（output style）的子智能体。',
   'claude-code-guide': '解答 Claude Code / Agent SDK / API 用法问题的子智能体。',
@@ -113,7 +115,7 @@ const BUILTIN_AGENTS: Record<string, string> = {
   'web-fetch': '抓取并阅读网页的子智能体（没有 WebFetch 工具时代替它）。',
 };
 
-const DELEGATE_ONLY_BUILTINS = new Set(['research', 'verify', 'implement']);
+const DELEGATE_ONLY_BUILTINS = new Set(['research', 'verify', 'implement', 'ui-build', 'ui-review']);
 
 const SOURCE_TAG: Partial<Record<SubagentTypeInfo['source'], { label: string; title: string }>> = {
   projectSettings: { label: '项目', title: '项目级自定义智能体' },
@@ -173,7 +175,7 @@ const resolveGroupDefaultAccountId = (
 ): string | undefined =>
   defaultAccounts?.[group] ?? resolveGroupDefaultAccount(group, accounts, defaultAccounts)?.id;
 
-/** 合并可配置的代理类型：state.agents 优先，原生额外合并会话报告的类型，老服务端用会话列表兜底，始终排除 fork；内置 research/verify/implement 仅在委派模式显示 */
+/** 合并可配置的代理类型：state.agents 优先，原生额外合并会话报告的类型，老服务端用会话列表兜底，始终排除 fork；内置 research/verify/implement/ui-build/ui-review 仅在委派模式显示 */
 export function resolveAgentTypes(
   stateAgents: readonly SubagentTypeInfo[] | undefined,
   sessionAgents: readonly string[] | undefined,

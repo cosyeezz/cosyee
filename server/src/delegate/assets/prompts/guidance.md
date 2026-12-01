@@ -20,3 +20,7 @@ changes to implement
 before dispatching implement, establish the facts with research and put its file:line findings into the implement task
 <!-- section: report-issue -->
 When a delegate's result fails verification, or a built-in skill's instructions do not match what actually happens, record it with mcp__cosyee__report_issue.
+<!-- section: ui-build -->
+Visual UI changes (layout, styling, visual fixes such as overflow or alignment, motion, icons) go to agent ui-build, not implement; locating UI code or inspecting the current state stays with research or verify, and UI logic with no visual change stays with implement.
+<!-- section: ui-review -->
+When ui-build returns, look at its comparison images, then launch ui-review in a new conversation with only the screenshot paths and acceptance criteria; judge each finding yourself and send fixes back to the same ui-build conversation with delegate_send.

@@ -38,7 +38,7 @@ export const REQUEST_COMPACTION_TOOL = {
   _meta: ALWAYS_LOAD,
 };
 
-const FEATURED_AGENTS = ['research', 'verify', 'implement'] as const;
+const FEATURED_AGENTS = ['research', 'verify', 'implement', 'ui-build', 'ui-review'] as const;
 
 /** delegate 的 agent 参数描述里由代码展开成可用类型列表的占位符（覆盖时必须保留） */
 export const AGENT_LIST_PLACEHOLDER = '{{AGENT_LIST}}';

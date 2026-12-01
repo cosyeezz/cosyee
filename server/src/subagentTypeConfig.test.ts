@@ -119,7 +119,7 @@ describe('配置校验与落盘（agents 类型覆写）', () => {
     // 老配置落盘与重载兼容
     const dir = mkTmp();
     const sf = path.join(dir, 'state.json');
-    fs.writeFileSync(sf, JSON.stringify({ subagents: base, subagentPresets: 1 }));
+    fs.writeFileSync(sf, JSON.stringify({ subagents: base, subagentPresets: 2 }));
     const store = new StateStore(sf);
     expect(store.state.subagents).toEqual(base);
   });

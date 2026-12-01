@@ -313,6 +313,8 @@ export const DEFAULT_SUBAGENTS: SubagentConfig = {
       research: { backend: 'claude', group: 'claude', model: 'haiku', effort: 'xhigh' },
       verify: { backend: 'claude', group: 'claude', model: 'haiku', effort: 'high' },
       implement: { backend: 'claude', group: 'claude', model: 'sonnet', effort: 'high' },
+      'ui-build': { backend: 'claude', group: 'claude', model: 'opus', effort: 'high' },
+      'ui-review': { backend: 'claude', group: 'claude', model: 'opus', effort: 'high' },
     },
   },
 };

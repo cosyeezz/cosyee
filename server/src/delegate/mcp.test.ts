@@ -105,6 +105,8 @@ describe('report_issue MCP 工具', () => {
       expect(text).toContain('Valid built-in targets');
       expect(text).toContain('skill:cosyee:browser');
       expect(text).toContain('agent:research');
+      expect(text).toContain('agent:ui-build');
+      expect(text).toContain('agent:ui-review');
       expect(text).toContain('delegate:guidance');
       expect(text).not.toMatch(/Cosyee/);
     }
