@@ -18,7 +18,7 @@ import { browseDir, statFolder, statPicked } from './browse.js';
 import { validateConfig } from './claude/runner.js';
 import type { Manager } from './claude/manager.js';
 import { runSnippet } from './exec.js';
-import { mentionForms, openDownload, openRaw, previewFile, resolveForAction, type OutsideCheck } from './files.js';
+import { openDownload, openRaw, previewFile, resolveForAction } from './files.js';
 import { gitBranch } from './git.js';
 import { baseClaudeHome, isSafeId, normalizeDir, pathKey } from './paths.js';
 import { readSkillContent } from './skillsDisk.js';
@@ -1866,16 +1866,16 @@ export function createHandler(deps: HttpDeps) {
       return;
     }
 
-    // 会话工作目录内（或会话记录里提到过）的文件预览。cwd 由服务端按会话 id 解析（运行中的会话 → 会话记录头部），
-    // 客户端传的 cwd 只在它是已打开的工作空间时才当作兜底（新会话还没有记录时）；授权规则见 files.ts。
+    // 本地文件预览（不限目录）。相对路径按会话 cwd 解析：cwd 由服务端按会话 id 解析（运行中的会话 → 会话记录头部），
+    // 客户端传的 cwd 只在它是已打开的工作空间时才当作兜底（新会话还没有记录时）。
     if (method === 'GET' && p === '/api/files/preview') {
       const cwd = await sessionCwd(q.get('session'), q.get('cwd'));
-      return sendJson(res, 200, await previewFile(cwd, q.get('path'), mentionedIn(q.get('session')!)));
+      return sendJson(res, 200, await previewFile(cwd, q.get('path')));
     }
 
     if (method === 'GET' && p === '/api/files/raw') {
       const cwd = await sessionCwd(q.get('session'), q.get('cwd'));
-      const t = await openRaw(cwd, q.get('path'), mentionedIn(q.get('session')!));
+      const t = await openRaw(cwd, q.get('path'));
       const headers: Record<string, string | number> = {
         'content-type': t.type,
         'cache-control': 'private, no-cache',
@@ -1888,7 +1888,7 @@ export function createHandler(deps: HttpDeps) {
 
     if (method === 'GET' && p === '/api/files/download') {
       const cwd = await sessionCwd(q.get('session'), q.get('cwd'));
-      const t = await openDownload(cwd, q.get('path'), mentionedIn(q.get('session')!));
+      const t = await openDownload(cwd, q.get('path'));
       if (res.destroyed) { // 打开文件期间客户端已断开：close 事件不会再来，自己释放句柄
         await t.handle.close();
         return;
@@ -1921,7 +1921,7 @@ export function createHandler(deps: HttpDeps) {
       onlyLocal(req);
       const body = await readJson(req);
       const cwd = await sessionCwd(body.session, body.cwd);
-      const target = await resolveForAction(cwd, body.path, mentionedIn(body.session as string));
+      const target = await resolveForAction(cwd, body.path);
       const spawner = deps.spawner ?? defaultSpawner;
       if (p === '/api/files/reveal') {
         if (!revealPath(target.abs, spawner)) throw new HttpError(404, '文件不存在');
@@ -2017,11 +2017,6 @@ export function createHandler(deps: HttpDeps) {
       if (ws) return normalizeDir(ws.path);
     }
     throw new HttpError(404, '找不到该会话的工作目录');
-  }
-
-  /** cwd 之外的路径：会话记录里原样提到过才放行（session 已由 sessionCwd 校验过） */
-  function mentionedIn(session: string): OutsideCheck {
-    return (abs) => deps.sessions.mentions(session, mentionForms(abs), process.platform === 'win32');
   }
 
   /** 在服务端桌面上弹窗口的操作只接受本机连接：远程设备看不到这些窗口（前端远程时也不显示这些按钮） */

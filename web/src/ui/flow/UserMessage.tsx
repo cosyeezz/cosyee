@@ -34,8 +34,8 @@ export function pasteName(path: string): string | null {
 
 /**
  * 附件标签：点击弹出和输入框里标签一样的预览浮窗（路径 / 大小 / 修改时间 / 图片缩略图）。
- * 历史消息没有预览令牌：粘贴的图片按文件名走粘贴图片接口，抓取的元素按文件名走元素接口；其它走「会话工作目录内的文件预览」接口，
- * 没有会话上下文或在工作目录之外时只显示路径。
+ * 历史消息没有预览令牌：粘贴的图片按文件名走粘贴图片接口，抓取的元素按文件名走元素接口；其它走文件预览接口，
+ * 没有会话上下文或文件取不到时只显示路径。
  */
 export const AttachmentTag = memo(function AttachmentTag({ attachment }: { attachment: Attachment }) {
   const files = useFiles();

@@ -1,4 +1,4 @@
-// 文件预览：路径授权（cwd 之内 / 之外 / .. / 符号链接 / junction / 设备名）、读取与解码、类型识别，
+// 文件预览：路径解析（cwd 之内 / 之外 / .. / 符号链接 / junction 不限；设备名拒绝）、读取与解码、类型识别，
 // 以及 /api/files/* 接口（含注入的 spawner：reveal / terminal 不会真的启动进程）。
 import fs from 'node:fs';
 import os from 'node:os';
@@ -99,37 +99,34 @@ describe('路径授权', () => {
     expect((await previewFile(cwd, 'a%23b.md')).name).toBe('a#b.md');
   });
 
-  it('cwd 之外的绝对路径 403', async () => {
-    expect(await status(previewFile(cwd, path.join(outside, 'secret.txt')))).toBe(403);
-    expect(await status(previewFile(cwd, path.parse(cwd).root))).toBe(403);
+  it('cwd 之外的绝对路径可以预览（文件 / 目录 / 盘符根）', async () => {
+    expect(await previewFile(cwd, path.join(outside, 'secret.txt'))).toMatchObject({ kind: 'text', text: 'TOP SECRET' });
+    expect((await previewFile(cwd, outside)).kind).toBe('directory');
+    expect((await previewFile(cwd, path.parse(cwd).root)).kind).toBe('directory');
   });
 
-  it('.. 逃逸 403（相对 / 绝对 / 混合分隔符）', async () => {
-    expect(await status(previewFile(cwd, '../outside/secret.txt'))).toBe(403);
-    expect(await status(previewFile(cwd, 'src/../../outside/secret.txt'))).toBe(403);
-    expect(await status(previewFile(cwd, '..\\outside\\secret.txt'))).toBe(403);
-    expect(await status(previewFile(cwd, '../'))).toBe(403);
+  it('.. 相对路径按 cwd 解析到外面（相对 / 混合分隔符）', async () => {
+    const want = path.join(outside, 'secret.txt');
+    expect((await previewFile(cwd, '../outside/secret.txt')).path).toBe(want);
+    expect((await previewFile(cwd, 'src/../../outside/secret.txt')).path).toBe(want);
+    if (isWin) expect((await previewFile(cwd, '..\\outside\\secret.txt')).path).toBe(want);
   });
 
-  it('前缀相同的兄弟目录不算在 cwd 内', async () => {
-    const sibling = `${cwd}-evil`;
-    fs.mkdirSync(sibling, { recursive: true });
-    fs.writeFileSync(path.join(sibling, 'x.txt'), 'x');
-    expect(await status(previewFile(cwd, path.join(sibling, 'x.txt')))).toBe(403);
-    expect(isInside(path.join(sibling, 'x.txt'), cwd)).toBe(false);
+  it('isInside：前缀相同的兄弟目录不算在内', () => {
+    expect(isInside(path.join(`${cwd}-evil`, 'x.txt'), cwd)).toBe(false);
     expect(isInside(path.join(cwd, 'x.txt'), cwd)).toBe(true);
     expect(isInside(cwd, cwd)).toBe(true);
   });
 
-  it('符号链接逃逸 403（文件）', async (ctx) => {
+  it('符号链接指向 cwd 之外也能预览（文件）', async (ctx) => {
     if (linkSkipped) return ctx.skip();
-    expect(await status(previewFile(cwd, 'link.txt'))).toBe(403);
+    expect((await previewFile(cwd, 'link.txt')).text).toBe('TOP SECRET');
   });
 
-  it('junction 逃逸 403（目录，及其下的文件）', async (ctx) => {
+  it('junction 指向 cwd 之外也能预览（目录，及其下的文件）', async (ctx) => {
     if (junctionSkipped) return ctx.skip();
-    expect(await status(previewFile(cwd, 'jump'))).toBe(403);
-    expect(await status(previewFile(cwd, 'jump/secret.txt'))).toBe(403);
+    expect((await previewFile(cwd, 'jump')).kind).toBe('directory');
+    expect((await previewFile(cwd, 'jump/secret.txt')).text).toBe('TOP SECRET');
   });
 
   it('不存在的文件 404；非本地路径 400', async () => {
@@ -382,9 +379,9 @@ describe('/api/files/* 接口', () => {
     expect(r.headers.get('cache-control')).toBe('no-store');
   });
 
-  it('preview：cwd 之外 / .. 逃逸 403；会话 id 不合法 400；未知会话 404', async () => {
-    expect((await prev(path.join(outside, 'secret.txt'))).status).toBe(403);
-    expect((await prev('../outside/secret.txt')).status).toBe(403);
+  it('preview：cwd 之外 / .. 也能看；会话 id 不合法 400；未知会话 404', async () => {
+    expect((await prev(path.join(outside, 'secret.txt'))).status).toBe(200);
+    expect((await prev('../outside/secret.txt')).status).toBe(200);
     expect((await prev('src/a.ts', '../x')).status).toBe(400);
     expect((await prev('src/a.ts', '4f3c2b1a-0000-4000-8000-0000000000ff')).status).toBe(404);
     expect((await fetch(`${base}/api/files/preview?path=a.ts`)).status).toBe(400);
@@ -399,16 +396,11 @@ describe('/api/files/* 接口', () => {
     expect((await fetch(u(outside))).status).toBe(404); // 不是工作空间：不能借此把 cwd 指到别处
   });
 
-  it('cwd 之外：会话记录里原样提到过的路径放行，没提到过的仍 403', async () => {
+  it('cwd 之外：会话里没提到过的文件 / 目录也能预览、取原图、在文件管理器中选中', async () => {
     const shots = path.join(tmp, 'shots');
     fs.mkdirSync(shots, { recursive: true });
     const shot = path.join(shots, 'shot.png');
     fs.writeFileSync(shot, PNG);
-    fs.writeFileSync(path.join(shots, 'shot.png.bak'), PNG);
-    fs.writeFileSync(path.join(shots, 'other.png'), PNG);
-    const file = path.join(tmp, 'claude', 'projects', encodeCwd(cwd), `${SID}.jsonl`);
-    const text = `截图已保存到 ${shot}，另一张 [链接](${encodeURI(path.join(shots, 'other.png').replace(/\\/g, '/'))})`;
-    fs.appendFileSync(file, JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text }] } }) + '\n');
 
     const r = await prev(shot);
     expect(r.status).toBe(200);
@@ -416,18 +408,13 @@ describe('/api/files/* 接口', () => {
     const img = await raw(shot);
     expect(img.status).toBe(200);
     expect(Buffer.from(await img.arrayBuffer()).equals(PNG)).toBe(true);
-    expect((await prev(path.join(shots, 'other.png'))).status).toBe(200); // Markdown 链接里的百分号编码
+    expect((await prev(shots)).status).toBe(200);
     calls.length = 0;
     expect((await post('reveal', { session: SID, path: shot })).status).toBe(200);
     expect(calls).toHaveLength(1);
-
-    expect((await prev(path.join(shots, 'shot.png.bak'))).status).toBe(403); // 只是前缀相同
-    expect((await prev(path.join(outside, 'secret.txt'))).status).toBe(403);
-    expect((await prev(shots)).status).toBe(403); // 提到文件不等于提到它所在目录
-    expect((await raw(path.join(outside, 'secret.txt'))).status).toBe(403);
   });
 
-  it('raw：图片带正确 content-type 与 nosniff；SVG 带沙箱 CSP；文本 404；越界 403', async () => {
+  it('raw：图片带正确 content-type 与 nosniff；SVG 带沙箱 CSP；文本 404', async () => {
     const png = await raw('pic.png');
     expect(png.status).toBe(200);
     expect(png.headers.get('content-type')).toBe('image/png');
@@ -440,7 +427,7 @@ describe('/api/files/* 接口', () => {
     expect((await raw('doc.pdf')).headers.get('content-type')).toBe('application/pdf');
     expect((await raw('notes.txt')).status).toBe(404);
     expect((await raw('fake.png')).status).toBe(404);
-    expect((await raw(path.join(outside, 'secret.txt'))).status).toBe(403);
+    expect((await raw(path.join(outside, 'secret.txt'))).status).toBe(404); // cwd 外的文本同样不走 raw
   });
 
   it('attachmentDisposition：中文 / 引号 / 反斜杠 / 换行 / RFC5987 符号 / 孤立代理项安全编码', () => {
@@ -513,7 +500,7 @@ describe('/api/files/* 接口', () => {
       fs.rmSync(bigPath, { force: true });
     }
 
-    // 会话提到过的 cwd 外文件可下载；带 x-forwarded-for 远程头也允许
+    // cwd 外文件可下载；带 x-forwarded-for 远程头也允许
     const shot = path.join(tmp, 'shots', 'shot.png');
     const remoteRes = await dl(shot, SID, { 'x-forwarded-for': '100.1.2.3' });
     expect(remoteRes.status).toBe(200);
@@ -521,10 +508,10 @@ describe('/api/files/* 接口', () => {
     expect(Buffer.from(await remoteRes.arrayBuffer()).equals(PNG)).toBe(true);
   });
 
-  it('download：目录 400、越界 403、不存在 404、会话 id 不合法 400', async () => {
+  it('download：目录 400、cwd 外可下载、不存在 404、会话 id 不合法 400', async () => {
     expect((await dl('src')).status).toBe(400);
-    expect((await dl(path.join(outside, 'secret.txt'))).status).toBe(403);
-    expect((await dl('../outside/secret.txt')).status).toBe(403);
+    expect(await (await dl(path.join(outside, 'secret.txt'))).text()).toBe('TOP SECRET');
+    expect(await (await dl('../outside/secret.txt')).text()).toBe('TOP SECRET');
     expect((await dl('nope.txt')).status).toBe(404);
     expect((await dl('README.md', '../x')).status).toBe(400);
     expect((await fetch(`${base}/api/files/download?path=README.md`)).status).toBe(400);
@@ -544,7 +531,7 @@ describe('/api/files/* 接口', () => {
     }
   });
 
-  it('terminal：文件用它所在目录，目录用自身；越界 403 且不 spawn', async () => {
+  it('terminal：文件用它所在目录，目录用自身；cwd 外也可；不存在 404 且不 spawn', async () => {
     calls.length = 0;
     expect((await post('terminal', { session: SID, path: 'src/a.ts' })).status).toBe(200);
     const want = terminalCommands(path.join(cwd, 'src'))[0]!;
@@ -553,8 +540,9 @@ describe('/api/files/* 接口', () => {
     expect((await post('terminal', { session: SID, path: 'src' })).status).toBe(200);
     expect(calls[0]!.args).toEqual(want.args);
     calls.length = 0;
-    expect((await post('terminal', { session: SID, path: outside })).status).toBe(403);
-    expect((await post('reveal', { session: SID, path: '../outside/secret.txt' })).status).toBe(403);
+    expect((await post('terminal', { session: SID, path: outside })).status).toBe(200);
+    expect(calls[0]!.args).toEqual(terminalCommands(outside)[0]!.args);
+    calls.length = 0;
     expect((await post('reveal', { session: SID, path: 'nope.txt' })).status).toBe(404);
     expect(calls).toEqual([]);
   });
@@ -598,16 +586,14 @@ describe('/api/files/* 接口', () => {
     expect(calls[0]).toMatchObject({ cmd: wantDir.cmd, args: wantDir.args });
   });
 
-  it('open：越界 403、不存在 404 且不 spawn；会话提到过的 cwd 外文件可打开；远程连接 403', async () => {
+  it('open：不存在 404 且不 spawn；cwd 外文件可打开；远程连接 403', async () => {
     calls.length = 0;
-    expect((await post('open', { session: SID, path: path.join(outside, 'secret.txt') })).status).toBe(403);
-    expect((await post('open', { session: SID, path: '../outside/secret.txt' })).status).toBe(403);
     expect((await post('open', { session: SID, path: 'nope.txt' })).status).toBe(404);
     expect((await post('open', { session: SID, path: 'app.apk' }, { 'x-forwarded-for': '100.1.2.3' })).status).toBe(403);
     expect((await post('open', { session: SID, path: 'app.apk' }, { 'tailscale-user-login': 'alice@example.com' })).status).toBe(403);
     expect(calls).toEqual([]);
 
-    // 会话里提到过的 cwd 外文件（shots/shot.png 已在前一个测试里写入会话记录）
+    // cwd 外文件（shots/shot.png 由前面的测试创建）
     const shot = path.join(tmp, 'shots', 'shot.png');
     const r = await post('open', { session: SID, path: shot });
     expect(r.status).toBe(200);

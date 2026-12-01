@@ -357,7 +357,7 @@ export const api = {
   previewInfo: (t: string) => req<PreviewInfo>('GET', `/api/preview/${t}/info`),
   /** 图片预览地址（<img src>） */
   previewRawUrl: (t: string) => `/api/preview/${t}/raw`,
-  /** 会话工作目录内的文件预览（文本 / 图片 / PDF / 目录）；工作目录之外服务端返回 403 */
+  /** 本地文件预览（文本 / 图片 / PDF / 目录）；相对路径按会话工作目录解析，不限目录 */
   filePreview: (t: FileTarget) => req<FilePreview>('GET', `/api/files/preview?${fileQuery(t)}`),
   /** 图片 / PDF 的原始内容地址（<img src> / <iframe src>） */
   fileRawUrl: (t: FileTarget) => `/api/files/raw?${fileQuery(t)}`,

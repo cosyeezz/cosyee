@@ -118,7 +118,7 @@ describe('FilePreview', () => {
     expect(onClose).toHaveBeenCalledWith(true);
   });
 
-  it('服务端拒绝（如工作目录之外 403）：显示错误和重试，不渲染内容且不显示打开按钮', async () => {
+  it('服务端拒绝（如设备路径 403）：显示错误和重试，不渲染内容且不显示打开按钮', async () => {
     files = { cwd: 'F:\\proj', open: vi.fn(), reveal: vi.fn(), terminal: vi.fn(), openLocal: vi.fn() };
     filePreview.mockRejectedValue(new Error('路径不在会话工作目录内'));
     const { el } = await mount();
