@@ -2179,9 +2179,12 @@ export class Manager {
   async fork(id: string, cwd: string, targetId?: string): Promise<{ sessionId: string }> {
     const dir = normalizeDir(cwd);
     const srcProfileId = this.profileIdOf(id);
+    // 分支沿用来源会话的账号：消息段的提示词缓存按组织隔离，换了账号首轮会把整段历史重写一遍
+    const srcAccountId = this.runners.get(id)?.accountId ?? this.accounts?.resolve(id).id ?? null;
     const res = await this.sessions.fork(id, dir, targetId);
     this.forks?.set(res.sessionId, dir, id);
     this.profiles.bind(res.sessionId, srcProfileId);
+    if (this.accounts && srcAccountId) this.accounts.bind(res.sessionId, srcAccountId);
     this.changed(dir);
     return res;
   }
