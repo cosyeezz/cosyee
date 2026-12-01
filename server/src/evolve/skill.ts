@@ -56,15 +56,29 @@ function evolveSkillVars(wrapper: string): Record<string, string> {
   };
 }
 
+const EVOLVE_FOOTER_HEADING = '## 问题记录';
+
 /** 生成附加在参与优化的内置 skill 的 SKILL.md 末尾的问题记录段落（源码与服务模式均适用） */
 export function evolveFooter(fullSkill: string): string {
   const normalized = fullSkill.startsWith(`${PLUGIN_NAME}:`) ? fullSkill : `${PLUGIN_NAME}:${fullSkill}`;
   const target = `skill:${normalized}`;
   return [
-    '## 问题记录',
+    EVOLVE_FOOTER_HEADING,
     '',
     `执行中遇到问题（说明与实际不符、命令很慢或卡住、反复失败、限制过严）时，调用 \`mcp__cosyee__report_issue\` 记录（\`target: "${target}"\`），不要直接修改技能文件。`,
   ].join('\n');
+}
+
+/**
+ * 去掉正文末尾由 evolveFooter 追加的问题记录段落（委派子代理没有上报工具，留着会被当成缺 MCP 而拒绝注入）。
+ * 只认最后一个该标题、且其后到结尾不再有二级标题并提到 report_issue 的段落
+ */
+export function stripEvolveFooter(body: string): string {
+  const at = body.lastIndexOf(`\n${EVOLVE_FOOTER_HEADING}\n`);
+  if (at < 0) return body;
+  const tail = body.slice(at + 1);
+  if (!tail.includes('mcp__cosyee__report_issue') || /\n## /.test(tail.slice(EVOLVE_FOOTER_HEADING.length))) return body;
+  return `${body.slice(0, at).replace(/\n+$/, '')}\n`;
 }
 
 /** POSIX sh 包装脚本：Windows 上 Bash 工具是 Git Bash */

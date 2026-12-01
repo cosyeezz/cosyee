@@ -5,6 +5,7 @@ import { availableMcpNames, readMainMcpServers } from './mcpSync.js';
 import { renderSkillBlock, TASK_SKILL_NOTE, type MentionedSkill } from '../skillMention.js';
 import { readSkillContent, splitFrontmatter } from '../skillsDisk.js';
 import { parsePackSkill, readPackSkill } from '../pack/subSkill.js';
+import { stripEvolveFooter } from '../evolve/skill.js';
 
 /** 内置插件目录里的 skill 名带这个前缀 */
 const BUILTIN_PREFIX = 'cosyee:';
@@ -16,7 +17,7 @@ function readBuiltinSkill(name: string, pluginDir: string): MentionedSkill | nul
   const dir = path.resolve(pluginDir, 'skills', short);
   try {
     const text = fs.readFileSync(path.join(dir, 'SKILL.md'), 'utf8');
-    return { name, body: splitFrontmatter(text).body, dir };
+    return { name, body: stripEvolveFooter(splitFrontmatter(text).body), dir };
   } catch {
     return null;
   }

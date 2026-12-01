@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { injectSkills, missingMcp, resolveDelegateSkills, syncedMcpNames } from './delegate/skillInject.js';
 import { stripSkillBlock, TASK_SKILL_NOTE } from './skillMention.js';
+import { evolveFooter } from './evolve/skill.js';
 
 let tmp: string;
 let configDir: string;
@@ -59,6 +60,14 @@ describe('resolveDelegateSkills', () => {
     ]);
     expect(r.skills[0]!.dir).toBe(path.join(pluginDir, 'skills', 'video'));
     for (const s of r.skills) expect(path.isAbsolute(s.dir)).toBe(true);
+  });
+
+  it('内置 skill 去掉末尾的问题记录段落，不再被当成依赖 cosyee MCP；中间同名标题的正文保留', () => {
+    const body = '# T\n\n正文\n\n## 问题记录\n\n这是正文自己的一节，没有上报工具。\n\n## 其它\n\n尾\n';
+    writeFile(path.join(pluginDir, 'skills', 'ui-design', 'SKILL.md'), `${md(body)}\n${evolveFooter('ui-design')}\n`);
+    const r = resolveDelegateSkills(['cosyee:ui-design'], { configDir, cwd, pluginDir });
+    expect(r.skills[0]!.body.trim()).toBe(body.trim());
+    expect(missingMcp(r.skills, new Set())).toEqual([]);
   });
 
   it('未知名字（含路径穿越、不带前缀的内置短名）进 unknown', () => {
