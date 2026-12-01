@@ -1205,48 +1205,6 @@ body.cz-term-resizing {
   height: 34px;
 }
 
-/* 新会话底部 WorkspaceMenu 旁的快捷终端入口 */
-.cz-term-wsrow {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
-}
-.cz-term-wsbtn {
-  flex: none;
-  display: inline-grid;
-  place-items: center;
-  width: 28px;
-  height: 28px;
-  padding: 0;
-  border: 1px solid transparent;
-  border-radius: var(--r-sm);
-  background: transparent;
-  color: var(--text-3);
-  cursor: pointer;
-  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
-}
-.cz-term-wsbtn:hover {
-  background: var(--bg-hover);
-  color: var(--text);
-}
-.cz-term-wsbtn.is-active {
-  background: color-mix(in srgb, var(--accent) 16%, transparent);
-  border-color: color-mix(in srgb, var(--accent) 34%, transparent);
-  color: var(--accent);
-}
-.cz-term-wsbtn:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-}
-@media (hover: none), (pointer: coarse) {
-  .cz-term-wsbtn {
-    width: 36px;
-    height: 36px;
-  }
-}
-
-
 /* ───── 多终端标签栏（嵌入标题栏左侧，不增加面板高度，动效始终开启） ───── */
 .cz-term-tabs {
   flex: 1 1 0;

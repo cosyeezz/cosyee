@@ -1668,29 +1668,15 @@ export function MainApp() {
           onRefreshModels={refreshModels}
           footLeft={showWorkspacePicker ? (
             // 只在新会话（还没发出第一条消息）时显示；会话开始后工作空间就固定了
-            <div className="cz-term-wsrow">
-              <WorkspaceMenu
-                workspaces={wsState.list}
-                currentWorkspace={selCwd}
-                onSelectWorkspace={selectWorkspace}
-                onOpenFolder={openFolder}
-                onMoveToTop={moveWorkspaceTop}
-                onRemove={removeWorkspace}
-                onReveal={remote ? undefined : revealWorkspace}
-              />
-              {selCwd && (
-                <button
-                  type="button"
-                  className={`cz-term-wsbtn${termPrefs.open ? ' is-active' : ''}`}
-                  aria-label={termPrefs.open ? '关闭内置终端' : '打开内置终端'}
-                  aria-pressed={termPrefs.open}
-                  title={termPrefs.open ? '关闭内置终端' : '打开内置终端'}
-                  onClick={toggleTerminal}
-                >
-                  <Icon name="terminal" size={14} />
-                </button>
-              )}
-            </div>
+            <WorkspaceMenu
+              workspaces={wsState.list}
+              currentWorkspace={selCwd}
+              onSelectWorkspace={selectWorkspace}
+              onOpenFolder={openFolder}
+              onMoveToTop={moveWorkspaceTop}
+              onRemove={removeWorkspace}
+              onReveal={remote ? undefined : revealWorkspace}
+            />
           ) : undefined}
         />
       </div>
