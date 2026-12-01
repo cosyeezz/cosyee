@@ -84,6 +84,9 @@
 .cz-composer__foot { position: relative; display: flex; align-items: center; justify-content: flex-end; gap: var(--sp-2); padding: var(--sp-1) var(--sp-2) 0; }
 /* 左下角的槽位：把模型菜单和额度推到右边 */
 .cz-composer__foot-left { margin-right: auto; min-width: 0; display: flex; align-items: center; }
+/* 工作空间菜单在侧栏里是 flex: none；放进底栏后要能被挤窄，名字走省略号，右侧模型 / 模式按钮不被压到折行 */
+.cz-composer__foot-left .cz-sidebar__ws { flex: 0 1 auto; }
+.cz-composer__foot-left .cz-sidebar__ws-btn { max-width: 100%; }
 
 /* 排队中的消息：输入框上方，一行一条（类型 + 单行截断文字 + 操作） */
 .cz-queue {

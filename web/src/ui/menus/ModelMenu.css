@@ -12,6 +12,9 @@
   background: transparent;
   color: var(--text-3);
   font-size: var(--fs-sm);
+  /* 窄屏底栏挤不下时不许把「Opus 5.5」「自动」折成两行：按钮保持一行，让左侧工作空间名省略 */
+  flex: none;
+  white-space: nowrap;
   cursor: pointer;
 }
 .cz-menu__trigger:hover,

@@ -52,6 +52,23 @@
   pointer-events: none; /* 两侧留白处的滚动 / 点击穿透给会话流 */
 }
 .cz-app__composer > * { pointer-events: auto; }
+/* 底部磨砂带：与顶栏同一材质（主背景色 72% + 14px 模糊，不加颗粒和高光），滚到下面的内容不再直接压在底栏文字下面。
+   横向铺满整个中间栏（cqw 取 .cz-app__main 的宽度），不只是居中的内容列；顶边往上多伸 14px 渐隐，内容慢慢没入 */
+.cz-app__composer::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  top: -14px;
+  bottom: 0;
+  left: calc(50% - 50cqw);
+  right: calc(50% - 50cqw);
+  -webkit-mask-image: linear-gradient(to top, #000 calc(100% - 14px), transparent);
+  mask-image: linear-gradient(to top, #000 calc(100% - 14px), transparent);
+  background: color-mix(in srgb, var(--bg) 72%, transparent);
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
+  pointer-events: none;
+}
 .cz-app__hint {
   margin: auto;
   color: var(--text-3);
