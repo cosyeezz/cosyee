@@ -665,6 +665,8 @@
   max-height: 420px;
 }
 .cz-flow__code-pre code { font-family: inherit; background: none; padding: 0; white-space: pre; }
+.cz-flow__code .cz-flow__code-pre.is-wrap, .cz-flow__code .cz-flow__code-pre.is-wrap code { white-space: pre-wrap; overflow-wrap: anywhere; }
+.cz-flow__code-copy.is-on { color: var(--accent); }
 /* highlight.js 配色 */
 .cz-flow .hljs-keyword, .cz-flow .hljs-selector-tag, .cz-flow .hljs-built_in, .cz-flow .hljs-literal, .cz-flow .hljs-type { color: var(--cz-hl-keyword); }
 .cz-flow .hljs-string, .cz-flow .hljs-regexp, .cz-flow .hljs-addition { color: var(--cz-hl-string); }

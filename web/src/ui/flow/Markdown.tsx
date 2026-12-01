@@ -208,6 +208,20 @@ export function CodeBlock({ lang, text, children, runnable = false }: { lang?: s
   const shell = runLang && files?.platform ? snippetShell(runLang, files.platform) : null;
   const runningRef = useRef<AbortController | null>(null);
   useEffect(() => () => runningRef.current?.abort(), []);
+  // 换行：内容横向溢出时头部出现「换行」按钮，开启后长行自动折行；开着时按钮一直在，方便关回去
+  const [wrap, setWrap] = useState(false);
+  const [overflow, setOverflow] = useState(false);
+  const preRef = useRef<HTMLPreElement>(null);
+  useLayoutEffect(() => {
+    const pre = preRef.current;
+    if (!pre || wrap) return;
+    const check = () => setOverflow(pre.scrollWidth > pre.clientWidth + 1);
+    check();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(check);
+    ro.observe(pre);
+    return () => ro.disconnect();
+  }, [wrap, text]);
   const onCopy = async () => {
     if (await copyText(text)) {
       setCopied(true);
@@ -255,12 +269,23 @@ export function CodeBlock({ lang, text, children, runnable = false }: { lang?: s
               {running ? '停止' : '运行'}
             </button>
           )}
+          {(overflow || wrap) && (
+            <button
+              type="button"
+              className={`cz-flow__code-copy${wrap ? ' is-on' : ''}`}
+              aria-pressed={wrap}
+              onClick={() => setWrap((w) => !w)}
+              title={wrap ? '取消自动换行' : '长行自动换行'}
+            >
+              换行
+            </button>
+          )}
           <button type="button" className="cz-flow__code-copy" onClick={onCopy}>
             {copied ? '已复制' : '复制'}
           </button>
         </span>
       </div>
-      <pre className="cz-flow__code-pre">{children}</pre>
+      <pre ref={preRef} className={`cz-flow__code-pre${wrap ? ' is-wrap' : ''}`}>{children}</pre>
       {run && <RunOutput state={run} onClose={() => setRun(null)} />}
     </div>
   );
