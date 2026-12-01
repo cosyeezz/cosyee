@@ -115,13 +115,20 @@ describe('委派指引', () => {
   const names = ['research', 'verify', 'implement'];
   const subsets = Array.from({ length: 8 }, (_, m) => new Set(names.filter((_, i) => m & (1 << i))));
 
-  it('八种启用组合都与改动前逐字一致，只多出记录问题那一句', () => {
+  it('八种启用组合都与改动前逐字一致，开启时附带记录问题那一句，关闭时不含该句', () => {
     for (const s of subsets) {
       const expected = `${legacyDelegatePrompt(s)} ${ADDED_SENTENCE}`;
       expect(delegatePrompt(s)).toBe(expected);
       expect(renderGuidance(FACTORY_TEXTS['prompts/guidance.md']!, s)).toBe(expected);
+      expect(renderGuidance(FACTORY_TEXTS['prompts/guidance.md']!, s, { reportIssue: true })).toBe(expected);
       // 工作区里可能是 CRLF
       expect(renderGuidance(FACTORY_TEXTS['prompts/guidance.md']!.replaceAll('\n', '\r\n'), s)).toBe(expected);
+
+      // 自我优化关闭时：不含 report_issue 提示句，与旧版逐字一致
+      const withoutReport = legacyDelegatePrompt(s);
+      expect(delegatePrompt(s, undefined, { reportIssue: false })).toBe(withoutReport);
+      expect(renderGuidance(FACTORY_TEXTS['prompts/guidance.md']!, s, { reportIssue: false })).toBe(withoutReport);
+      expect(withoutReport).not.toContain('report_issue');
     }
     expect(issues).toEqual([]);
   });
@@ -135,8 +142,10 @@ describe('委派指引', () => {
 
     for (const bad of [
       readFactory('prompts/guidance.md').replace('{{ROUTING}}', ''),
+      readFactory('prompts/guidance.md').replace('{{REPORT_ISSUE}}', ''),
       readFactory('prompts/guidance.md').replace('{{ROUTING}}', '{{ROUTING}} {{OTHER}}'),
       readFactory('prompts/guidance.md').replace('<!-- section: verify-next -->', ''),
+      readFactory('prompts/guidance.md').replace('<!-- section: report-issue -->', ''),
       `${readFactory('prompts/guidance.md')}<!-- section: extra -->\nx\n`,
     ]) {
       issues.length = 0;

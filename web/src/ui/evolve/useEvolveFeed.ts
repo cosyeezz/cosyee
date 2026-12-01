@@ -12,6 +12,8 @@ export interface EvolveFeed {
   /** 待展示的轻提示（对象 + 序号，同一对象再次触发会换序号重新弹） */
   toast: { target: EvolveTarget; seq: number } | null;
   dismissToast: () => void;
+  /** 切换全局自我优化开关（乐观更新，失败时回滚并抛出） */
+  setEnabled: (enabled: boolean) => Promise<void>;
 }
 
 export function useEvolveFeed(): EvolveFeed {
@@ -28,6 +30,7 @@ export function useEvolveFeed(): EvolveFeed {
           if (alive && isIssueList(r)) {
             setSummary(r.summary);
             setRev((n) => n + 1);
+            if (!r.summary.enabled) setToast(null);
           }
         },
         () => {}, // 接口还没有（404）或暂时失败：入口照常显示，面板里给空态
@@ -38,7 +41,8 @@ export function useEvolveFeed(): EvolveFeed {
       if (m.t !== 'evolve' || !isSummary(m.summary)) return;
       setSummary(m.summary);
       setRev((n) => n + 1);
-      if (m.summary.trigger) setToast({ target: m.summary.trigger, seq: ++seq.current });
+      if (!m.summary.enabled) setToast(null);
+      else if (m.summary.trigger) setToast({ target: m.summary.trigger, seq: ++seq.current });
     });
     const offReconnect = socket.onReconnect(load);
     return () => {
@@ -49,5 +53,20 @@ export function useEvolveFeed(): EvolveFeed {
   }, []);
 
   const dismissToast = useCallback(() => setToast(null), []);
-  return { summary, rev, toast, dismissToast };
+  const setEnabled = useCallback(async (enabled: boolean) => {
+    let prev: EvolveSummary | null = null;
+    setSummary((cur) => {
+      prev = cur;
+      return cur ? { ...cur, enabled } : cur;
+    });
+    if (!enabled) setToast(null);
+    try {
+      const res = await api.setEvolveSettings(enabled);
+      setSummary((cur) => (cur ? { ...cur, enabled: res.enabled } : cur));
+    } catch (e) {
+      setSummary((cur) => (prev && cur ? { ...cur, enabled: prev.enabled } : prev));
+      throw e;
+    }
+  }, []);
+  return { summary, rev, toast, dismissToast, setEnabled };
 }

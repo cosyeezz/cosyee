@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
-import { EXEC_CODE_LIMIT, SKILL_MODES, SUBAGENT_MODES, isCosyeeSkill, isDelegateAccountGroup, snippetShell, type Account, type DelegateAccountGroup, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, isDelegateBackendId, type DelegateBackendId, type SubagentMode, type SubagentState, type LedgerBackend, type LedgerWindowKind, type SessionSummary, type SkillMode, type ToolProfilePatch, type ToolStats, type CompactStats, type PreviewInfo, type PriceTable, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings, type EvolveApplyInput, type EvolveReportInput, type IssueKind, type IssueLayer, type IssueStatus } from '@cosyee/shared';
+import { EXEC_CODE_LIMIT, SKILL_MODES, SUBAGENT_MODES, isDelegateAccountGroup, snippetShell, type Account, type DelegateAccountGroup, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, isDelegateBackendId, type DelegateBackendId, type SubagentMode, type SubagentState, type LedgerBackend, type LedgerWindowKind, type SessionSummary, type SkillMode, type ToolProfilePatch, type ToolStats, type CompactStats, type PreviewInfo, type PriceTable, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings, type EvolveApplyInput, type EvolveReportInput, type IssueKind, type IssueLayer, type IssueStatus } from '@cosyee/shared';
 import type { AgyAccounts } from './accounts/agy.js';
 import type { CodeBuddyAccounts } from './accounts/codebuddy.js';
 import type { DshAccounts } from './accounts/dsh.js';
@@ -1028,6 +1028,18 @@ export function createHandler(deps: HttpDeps) {
     const evolve = deps.evolve;
     if (!evolve) throw new HttpError(404, '未找到');
 
+    if (p === '/api/evolve/settings') {
+      if (method === 'GET') {
+        return sendJson(res, 200, { enabled: evolve.enabled });
+      }
+      if (method === 'POST') {
+        const body = await readJson(req);
+        if (typeof body.enabled !== 'boolean') throw new HttpError(400, 'enabled 必须是布尔值');
+        const enabled = evolve.setEnabled(body.enabled);
+        return sendJson(res, 200, { ok: true, enabled });
+      }
+    }
+
     if (method === 'GET' && p === '/api/evolve/issues') {
       const rawStatus = q.get('status');
       let status: IssueStatus | undefined;
@@ -1091,6 +1103,7 @@ export function createHandler(deps: HttpDeps) {
       };
       try {
         const issue = evolve.reportIssue(input);
+        if (!issue) return sendJson(res, 200, { ok: true, ignored: true });
         return sendJson(res, 200, { ok: true, issue });
       } catch (e) {
         return sendJson(res, 400, { error: e instanceof Error ? e.message : String(e) });
@@ -1494,16 +1507,6 @@ export function createHandler(deps: HttpDeps) {
       if (!SKILL_MODES.includes(body.mode as SkillMode)) throw new HttpError(400, 'mode 不合法');
       await deps.manager.setSkillMode(body.name, body.mode as SkillMode);
       return sendJson(res, 200, { ok: true });
-    }
-
-    // 开关内置 skill 的自我优化问题记录页脚（源码与服务模式均可用，只接受可优化的 cosyee: 前缀）
-    if (method === 'POST' && p === '/api/skills/evolve') {
-      const body = await readJson(req);
-      if (typeof body.name !== 'string' || !SKILL_NAME_RE.test(body.name)) throw new HttpError(400, 'skill 名不合法');
-      if (!isCosyeeSkill(body.name)) throw new HttpError(400, '只有内置 skill 支持自我优化');
-      if (typeof body.on !== 'boolean') throw new HttpError(400, 'on 不合法');
-      const evolveSkills = deps.manager.setEvolveSkill(body.name, body.on);
-      return sendJson(res, 200, { ok: true, evolveSkills });
     }
 
     // 启用 / 停用一个内置工具（全局保存；运行中的会话立即拦截，新启动的会话直接看不到）

@@ -201,7 +201,7 @@ const GUIDANCE_DEFAULT = [
   'Do yourself only one- or two-call lookups, edits of a few lines, and decisions that cannot be specified in advance.',
   '{{ROUTING}}',
   'You keep all final judgments.',
-  "When a delegate's result fails verification, or a built-in skill's instructions do not match what actually happens, record it with mcp__cosyee__report_issue.",
+  '{{REPORT_ISSUE}}',
   '<!-- section: research-first -->',
   'Investigation goes to agent research',
   '<!-- section: research-next -->',
@@ -216,6 +216,8 @@ const GUIDANCE_DEFAULT = [
   'changes to implement',
   '<!-- section: research-before-implement -->',
   'before dispatching implement, establish the facts with research and put its file:line findings into the implement task',
+  '<!-- section: report-issue -->',
+  "When a delegate's result fails verification, or a built-in skill's instructions do not match what actually happens, record it with mcp__cosyee__report_issue.",
 ].join('\n');
 
 const PROGRESS_DEFAULT = [
@@ -380,7 +382,7 @@ const PLACEHOLDER_RE = /\{\{([A-Z_]+)\}\}/g;
 type SectionSpec = Record<string, readonly string[]>;
 
 const GUIDANCE_SPEC: SectionSpec = {
-  main: ['ROUTING'],
+  main: ['ROUTING', 'REPORT_ISSUE'],
   'research-first': [],
   'research-next': [],
   'verify-first': [],
@@ -388,6 +390,7 @@ const GUIDANCE_SPEC: SectionSpec = {
   'implement-first': [],
   'implement-next': [],
   'research-before-implement': [],
+  'report-issue': [],
 };
 
 const PROGRESS_SPEC: SectionSpec = {
@@ -470,10 +473,14 @@ export function guidanceTemplate(): string {
 }
 
 /**
- * 按已启用的核心类型拼出分工句填进 {{ROUTING}}；结果是单行
+ * 按已启用的核心类型拼出分工句填进 {{ROUTING}}；按 reportIssue 决定是否附带问题上报句；结果是单行
  * （claude 若解析到 .cmd / .bat，参数要经 cmd.exe 转发，换行会把整条命令行截断）。
  */
-export function renderGuidance(template: string, enabled: ReadonlySet<string>): string {
+export function renderGuidance(
+  template: string,
+  enabled: ReadonlySet<string>,
+  opts?: { reportIssue?: boolean },
+): string {
   const s = parseSections(template, GUIDANCE_SPEC);
   const parts: string[] = [];
   for (const name of ['research', 'verify', 'implement'] as const) {
@@ -485,8 +492,9 @@ export function renderGuidance(template: string, enabled: ReadonlySet<string>): 
     if (enabled.has('research') && enabled.has('implement')) routing += `; ${s['research-before-implement']!}`;
     routing += '.';
   }
-  // 没有分工句时占位符连同它旁边多出的空格一起去掉
-  return fill(s.main!, { ROUTING: routing }).replace(/ {2,}/g, ' ').trim();
+  const report = opts?.reportIssue === false ? '' : s['report-issue']!;
+  // 占位符为空时连同它旁边多出的空格一起去掉
+  return fill(s.main!, { ROUTING: routing, REPORT_ISSUE: report }).replace(/ {2,}/g, ' ').trim();
 }
 
 export function progressTemplate(): string {

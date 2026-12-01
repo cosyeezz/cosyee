@@ -762,47 +762,64 @@ describe('POST /api/skills/reveal', () => {
   });
 });
 
-describe('POST /api/skills/evolve', () => {
-  it('源码模式与服务模式均可开关内置 skill 自我优化，非法参数、非内置或 cosyee:evolve 本身 400', async () => {
-    const stateFile = path.join(tmp, 'state-skill-evolve.json');
-    const post = (url: string, body: unknown) =>
-      fetch(url, { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+describe('GET/POST /api/evolve/settings 与内置 skill 页脚重渲染', () => {
+  it('开启时全部内置 skill 均追加页脚，关闭时立即重渲染去掉页脚并持久化，非法参数返回 400', async () => {
+    const stateDir = path.join(tmp, 'evolve-settings-home');
+    fs.mkdirSync(stateDir, { recursive: true });
+    const stateFile = path.join(stateDir, 'state.json');
+    const pluginSkillsDir = path.join(stateDir, 'claude-plugin', 'skills');
+    const builtinSkillDirs = ['browser', 'video', 'offices', 'toolkit', 'ship', '2fa', 'delegate-probe'];
 
-    // 源码模式（未传 version）
-    const src = await startServer({ port: 0, webDist: null, stateFile });
+    const s = await startServer({ port: 0, webDist: null, stateFile });
     try {
-      const url = `http://127.0.0.1:${src.port}/api/skills/evolve`;
-      const off = await post(url, { name: 'cosyee:video', on: false });
-      expect(off.status).toBe(200);
-      const offBody = await off.json() as { ok: boolean; evolveSkills: string[] };
-      expect(offBody.ok).toBe(true);
-      expect(offBody.evolveSkills).not.toContain('cosyee:video');
-      expect(offBody.evolveSkills).toContain('cosyee:browser');
+      const url = `http://127.0.0.1:${s.port}/api/evolve/settings`;
+      const getRes = await fetch(url, { headers: auth });
+      expect(getRes.status).toBe(200);
+      expect(await getRes.json()).toEqual({ enabled: true });
 
-      const on = await post(url, { name: 'cosyee:video', on: true });
-      expect(on.status).toBe(200);
-      const onBody = await on.json() as { ok: boolean; evolveSkills: string[] };
-      expect(onBody.evolveSkills).toContain('cosyee:video');
+      // 非法参数返回 400
+      const bad = await fetch(url, {
+        method: 'POST',
+        headers: { ...auth, 'content-type': 'application/json' },
+        body: JSON.stringify({ enabled: 'yes' }),
+      });
+      expect(bad.status).toBe(400);
 
-      expect((await post(url, { name: 'cosyee:evolve', on: true })).status).toBe(400);
-      expect((await post(url, { name: 'cosyee:skill-evolve', on: true })).status).toBe(400);
-      expect((await post(url, { name: 'pdf', on: true })).status).toBe(400);
-      expect((await post(url, { name: 'a b', on: true })).status).toBe(400);
-      expect((await post(url, { name: 'cosyee:video', on: 'yes' })).status).toBe(400);
+      // 关闭 → 触发重渲染，全部内置 skill 都不含页脚
+      const offRes = await fetch(url, {
+        method: 'POST',
+        headers: { ...auth, 'content-type': 'application/json' },
+        body: JSON.stringify({ enabled: false }),
+      });
+      expect(offRes.status).toBe(200);
+      expect(await offRes.json()).toEqual({ ok: true, enabled: false });
+
+      for (const dirName of builtinSkillDirs) {
+        const md = fs.readFileSync(path.join(pluginSkillsDir, dirName, 'SKILL.md'), 'utf8');
+        expect(md, dirName).not.toContain('## 问题记录');
+      }
+      // evolve 自己仍存在且不含页脚（/evolve 照旧可用）
+      const evolveMdOff = fs.readFileSync(path.join(pluginSkillsDir, 'evolve', 'SKILL.md'), 'utf8');
+      expect(evolveMdOff).not.toContain('## 问题记录');
+
+      // 重新开启 → 触发重渲染，全部内置 skill（除 evolve 自己）均追加页脚
+      const onRes = await fetch(url, {
+        method: 'POST',
+        headers: { ...auth, 'content-type': 'application/json' },
+        body: JSON.stringify({ enabled: true }),
+      });
+      expect(onRes.status).toBe(200);
+      expect(await onRes.json()).toEqual({ ok: true, enabled: true });
+
+      for (const dirName of builtinSkillDirs) {
+        const md = fs.readFileSync(path.join(pluginSkillsDir, dirName, 'SKILL.md'), 'utf8');
+        expect(md, dirName).toContain('## 问题记录');
+        expect(md, dirName).toContain('mcp__cosyee__report_issue');
+      }
+      const evolveMdOn = fs.readFileSync(path.join(pluginSkillsDir, 'evolve', 'SKILL.md'), 'utf8');
+      expect(evolveMdOn).not.toContain('## 问题记录');
     } finally {
-      await src.stop();
-    }
-
-    // 服务模式（安装版：注入 version，附近没有源码仓库）同样支持开关
-    const svc = await startServer({ port: 0, webDist: null, stateFile, version: '1.0.0', sourceRepo: null });
-    try {
-      const r = await post(`http://127.0.0.1:${svc.port}/api/skills/evolve`, { name: 'cosyee:video', on: false });
-      expect(r.status).toBe(200);
-      const body = await r.json() as { ok: boolean; evolveSkills: string[] };
-      expect(body.ok).toBe(true);
-      expect(body.evolveSkills).not.toContain('cosyee:video');
-    } finally {
-      await svc.stop();
+      await s.stop();
     }
   });
 });

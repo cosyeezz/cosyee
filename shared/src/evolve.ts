@@ -1,9 +1,11 @@
 // 内置能力的运行监控 + 问题清单 + 人工发起的自我优化：服务端 ↔ 前端 / 包装脚本的接口类型。
 //
-// 接口（全部 JSON；/api/evolve/report、/api/evolve/list、/api/evolve/apply、/api/evolve/merge 同时接受 agent token）：
+// 接口（全部 JSON；/api/evolve/report、/api/evolve/list、/api/evolve/apply、/api/evolve/merge、/api/evolve/revert 同时接受 agent token）：
+//   GET  /api/evolve/settings                                       → { enabled: boolean }
+//   POST /api/evolve/settings    { enabled: boolean }               → { ok: true; enabled: boolean }
 //   GET  /api/evolve/issues?status=open|resolved|ignored|archived  → EvolveIssueList
 //   POST /api/evolve/issues/:id  { status?, layer? }               → EvolveIssue
-//   POST /api/evolve/report      EvolveReportInput                  → { ok: true; issue: EvolveIssue } | 400 { error }
+//   POST /api/evolve/report      EvolveReportInput                  → { ok: true; issue?: EvolveIssue; ignored?: true } | 400 { error }
 //   GET  /api/evolve/list?target=                                   → EvolveListResult（cosyee-evolve list 用）
 //   POST /api/evolve/apply       EvolveApplyInput                   → { ok: true; change: EvolveChange } | 400 { error; details? }
 //   POST /api/evolve/revert      { changeId }                       → { ok: true } | 400 { error }
@@ -147,6 +149,8 @@ export interface EvolveTargetSummary {
 }
 
 export interface EvolveSummary {
+  /** 是否开启自我优化（关闭后不再记录监控与问题，新会话不附带相关提示与工具） */
+  enabled: boolean;
   threshold: number;
   targets: EvolveTargetSummary[];
   /** 达到阈值的对象（提醒用；新出现时才推送） */

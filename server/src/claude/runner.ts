@@ -335,8 +335,12 @@ const DELEGATE_CORE_AGENTS = ['research', 'verify', 'implement'] as const;
  * 文字在委派资源的 prompts/guidance.md；渲染结果是单行（见 renderGuidance）。
  * template：进程内冻结的那份（CosyeeMcp.guidance）；不传则读当前内容。
  */
-export function delegatePrompt(enabled: ReadonlySet<string>, template: string = guidanceTemplate()): string {
-  return renderGuidance(template, enabled);
+export function delegatePrompt(
+  enabled: ReadonlySet<string>,
+  template: string = guidanceTemplate(),
+  opts?: { reportIssue?: boolean },
+): string {
+  return renderGuidance(template, enabled, opts);
 }
 
 /** 构造 claude 命令行参数（不含可执行文件）。 */
@@ -484,6 +488,7 @@ export class Runner {
     this.announcedStore = init.announced;
     this.now = init.now ?? Date.now;
     this.evolve = init.evolve;
+    this.evolveEnabled = init.evolve ? init.evolve.enabled : true;
   }
 
   private readonly getProfileId?: () => string;
@@ -491,6 +496,8 @@ export class Runner {
   private readonly announcedStore?: { get(): Announced | null; set(next: Announced): void };
   private readonly now: () => number;
   private readonly evolve?: EvolveService;
+  /** 本进程启动时冻结的自我优化开关（已运行会话不受切换影响，新会话生效） */
+  private evolveEnabled = true;
   private localAnnounced: Announced | null = null;
   private _profileId: string | null = null;
   private _startProfileId: string | null = null;
@@ -709,7 +716,9 @@ export class Runner {
   }
 
   private currentDelegatePrompt(mode: SubagentMode): string {
-    return mode === 'delegate' ? delegatePrompt(this.enabledDelegateCoreAgents(), this.mcp?.guidance) : '';
+    return mode === 'delegate'
+      ? delegatePrompt(this.enabledDelegateCoreAgents(), this.mcp?.guidance, { reportIssue: this.evolveEnabled })
+      : '';
   }
 
   /** 本进程当前向模型生效的状态（供 gate / changeNotice / stateNote 使用） */
@@ -840,6 +849,9 @@ export class Runner {
     const jobs = this.delegateJobs ?? (this.localJobs ??= new DelegateJobs({ onEvents: (evs) => evs.forEach((e) => this.pushExternal(e)) }));
     // 始终注册 cosyee MCP（提供常驻的 request_compaction 与按模式放行的 delegate 工具）；
     // 无可用委派后端时 ctx() 抛错，使委派工具返回工具错误，生效模式保持 native。
+    // 自我优化开关在进程启动时冻结：关闭时不注册 report_issue 且委派指引不提它，已运行会话不受后续切换影响。
+    const evolveEnabled = this.evolve ? this.evolve.enabled : true;
+    this.evolveEnabled = evolveEnabled;
     const mcp = new CosyeeMcp({
       jobs,
       agents: () => listAgents(scope()),
@@ -907,7 +919,7 @@ export class Runner {
             };
           },
         },
-        createReportIssueTool(this.evolve, this.sessionId),
+        ...(evolveEnabled ? [createReportIssueTool(this.evolve, this.sessionId)] : []),
       ],
     });
     this.mcp = mcp;
@@ -1421,7 +1433,9 @@ export class Runner {
       if (prev) {
         const notice = changeNotice(prev, cur, {
           wireTools: this._wireTools,
-          delegatePrompt: this._startSnapshot.delegatePrompt ? '' : delegatePrompt(this.enabledDelegateCoreAgents(), this.mcp?.guidance),
+          delegatePrompt: this._startSnapshot.delegatePrompt
+            ? ''
+            : delegatePrompt(this.enabledDelegateCoreAgents(), this.mcp?.guidance, { reportIssue: this.evolveEnabled }),
         });
         if (notice) parts.push(notice);
         this.setAnnounced({

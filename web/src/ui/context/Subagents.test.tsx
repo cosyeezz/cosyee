@@ -98,8 +98,10 @@ describe('子代理 · 原生与委派切换', () => {
   it('在 MCP 下方、视频上方，默认折叠，展开为「原生 / 委派」两项切换', () => {
     mount({}, false);
     const last = host.querySelector('.cz-ctx__body')!.lastElementChild!;
-    expect(last.textContent).toContain('视频');
-    const sub = last.previousElementSibling!;
+    expect(last.textContent).toContain('自我优化');
+    const video = last.previousElementSibling!;
+    expect(video.textContent).toContain('视频');
+    const sub = video.previousElementSibling!;
     expect(sub.textContent).toContain('子代理');
     expect(sub.previousElementSibling!.textContent).toContain('MCP');
     expect(fold().getAttribute('aria-expanded')).toBe('false');

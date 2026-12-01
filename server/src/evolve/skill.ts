@@ -4,7 +4,7 @@
 //       bin/cosyee-evolve.mjs       零依赖 Node CLI，通过 COSYEE_API_URL + COSYEE_AGENT_TOKEN 访问 /api/evolve/*
 //       skills/evolve/SKILL.md      人工发起的优化流程说明（本身不是优化对象，不追加页脚）
 //   - 渲染时顺带清理旧版 skills/skill-evolve/ 目录
-//   - 为参与名单里的内置 skill 生成末尾「问题记录」段落（引导调用 mcp__cosyee__report_issue）
+//   - 开启自我优化时为 EVOLVE_SKILL_DIRS 中的内置 skill 生成末尾「问题记录」段落（引导调用 mcp__cosyee__report_issue）
 //   - 监听源码 assets 目录与用户 assets 目录，改动后去抖重渲染
 import fs from 'node:fs';
 import path from 'node:path';
@@ -16,16 +16,6 @@ export const EVOLVE_SKILL_NAME = 'evolve';
 export const EVOLVE_FULL_SKILL = `${PLUGIN_NAME}:${EVOLVE_SKILL_NAME}`;
 export const LEGACY_EVOLVE_SKILL_NAME = 'skill-evolve';
 export const LEGACY_EVOLVE_FULL_SKILL = `${PLUGIN_NAME}:${LEGACY_EVOLVE_SKILL_NAME}`;
-
-/** 默认参与自我优化（追加问题记录页脚）的内置 skill 名单；不含 cosyee:evolve 本身 */
-export const DEFAULT_EVOLVE_SKILLS: readonly string[] = [
-  'cosyee:browser',
-  'cosyee:video',
-  'cosyee:offices',
-  'cosyee:toolkit',
-  'cosyee:ship',
-  'cosyee:2fa',
-];
 
 /** 可参与自我优化的内置 skill 全名 → server/src 下的资源目录名（不含 cosyee:evolve） */
 export const EVOLVE_SKILL_DIRS: Readonly<Record<string, string>> = {

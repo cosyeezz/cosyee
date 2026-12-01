@@ -298,41 +298,6 @@ describe('ContextPanel Skills', () => {
     });
     expect(rowNames(el)).toEqual(['cosyee:browser', 'cosyee:2fa', 'beta', 'alpha', 'zeta']);
   });
-
-  it('自我优化开关：仅带 evolve 字段的行显示，点击回调 onSkillEvolve(名字, 目标状态)', () => {
-    const onSkillEvolve = vi.fn();
-    const usage: ContextUsage = {
-      ...mockContextUsage,
-      skills: [
-        { name: 'cosyee:browser', mode: 'on', tokens: 120, source: 'plugin', evolve: true },
-        { name: 'cosyee:2fa', mode: 'user-invocable-only', tokens: null, source: 'plugin', evolve: false },
-        { name: 'alpha', mode: 'on', tokens: 50, source: 'userSettings' },
-      ],
-    };
-    const el = mount2({ usage, onSkillEvolve });
-    openFold(el, 'Skills');
-
-    const browserSw = rowOf(el, 'cosyee:browser').querySelector<HTMLButtonElement>('.cz-ctx__evolve');
-    const twofaSw = rowOf(el, 'cosyee:2fa').querySelector<HTMLButtonElement>('.cz-ctx__evolve');
-    const alphaSw = rowOf(el, 'alpha').querySelector<HTMLButtonElement>('.cz-ctx__evolve');
-    expect(browserSw).not.toBeNull();
-    expect(browserSw!.getAttribute('role')).toBe('switch');
-    expect(browserSw!.getAttribute('aria-checked')).toBe('true');
-    expect(twofaSw).not.toBeNull();
-    expect(twofaSw!.getAttribute('aria-checked')).toBe('false');
-    expect(alphaSw).toBeNull();
-
-    click(browserSw);
-    expect(onSkillEvolve).toHaveBeenLastCalledWith('cosyee:browser', false);
-    click(twofaSw);
-    expect(onSkillEvolve).toHaveBeenLastCalledWith('cosyee:2fa', true);
-
-    // 不传 onSkillEvolve 时禁用
-    act(() => {
-      root!.render(<ContextPanel usage={usage} loading={false} onRefresh={() => undefined} onCompact={() => undefined} />);
-    });
-    expect(rowOf(el, 'cosyee:browser').querySelector<HTMLButtonElement>('.cz-ctx__evolve')!.disabled).toBe(true);
-  });
 });
 
 describe('ContextPanel MCP', () => {
@@ -993,7 +958,103 @@ describe('ContextPanel 工具', () => {
     const el = render(<ContextPanel usage={mockContextUsage} loading={false} onRefresh={() => undefined} onCompact={() => undefined} />);
     const titles = [...el.querySelectorAll('.cz-ctx__fold-title')].map((t) => t.textContent);
     expect(titles).not.toContain('智能体');
-    expect(titles).toEqual(['Skills', '工具', 'MCP', '视频']);
+    expect(titles).toEqual(['Skills', '工具', 'MCP', '视频', '自我优化']);
+  });
+});
+
+describe('ContextPanel 自我优化节', () => {
+  it('开启且有对象达阈值时节标题亮圆点，展开显示问题概况，支持切换开关与打开面板', () => {
+    const onOpen = vi.fn();
+    const onToggle = vi.fn();
+    const el = render(
+      <ContextPanel
+        usage={mockContextUsage}
+        loading={false}
+        onRefresh={() => undefined}
+        onCompact={() => undefined}
+        evolve={{
+          summary: {
+            enabled: true,
+            threshold: 5,
+            due: ['skill:cosyee:browser'],
+            sourceMode: true,
+            targets: [
+              { target: 'skill:cosyee:browser', label: '技能: browser', count: 6, severe: false, due: true },
+              { target: 'agent:research', label: '子代理: research', count: 2, severe: false, due: false },
+            ],
+          },
+          onOpen,
+          onToggle,
+        }}
+      />,
+    );
+
+    const foldBtn = [...el.querySelectorAll<HTMLButtonElement>('.cz-ctx__fold')].find(
+      (b) => b.querySelector('.cz-ctx__fold-title')?.textContent === '自我优化',
+    )!;
+    expect(foldBtn).toBeDefined();
+    expect(foldBtn.querySelector('.cz-ctx__fold-dot')).not.toBeNull();
+    expect(foldBtn.textContent).toContain('1 项待优化');
+
+    openFold(el, '自我优化');
+    const body = el.querySelector('.cz-eset')!;
+    expect(body.textContent).toContain('1 个对象达到优化阈值');
+    expect(body.textContent).toContain('共 8 次未处理问题');
+
+    const sw = body.querySelector<HTMLButtonElement>('[role="switch"]')!;
+    expect(sw.getAttribute('aria-checked')).toBe('true');
+    act(() => sw.click());
+    expect(onToggle).toHaveBeenCalledWith(false);
+
+    const openBtn = body.querySelector<HTMLButtonElement>('.cz-eset__open')!;
+    expect(openBtn.textContent).toContain('打开面板');
+    act(() => openBtn.click());
+    expect(onOpen).toHaveBeenCalledTimes(1);
+  });
+
+  it('关闭时标题不亮圆点、隐藏问题概况，仍可点击开关重新开启并打开面板查看已有记录', () => {
+    const onOpen = vi.fn();
+    const onToggle = vi.fn();
+    const el = render(
+      <ContextPanel
+        usage={mockContextUsage}
+        loading={false}
+        onRefresh={() => undefined}
+        onCompact={() => undefined}
+        evolve={{
+          summary: {
+            enabled: false,
+            threshold: 5,
+            due: ['skill:cosyee:browser'],
+            sourceMode: false,
+            targets: [{ target: 'skill:cosyee:browser', label: '技能: browser', count: 6, severe: false, due: true }],
+          },
+          onOpen,
+          onToggle,
+        }}
+      />,
+    );
+
+    const foldBtn = [...el.querySelectorAll<HTMLButtonElement>('.cz-ctx__fold')].find(
+      (b) => b.querySelector('.cz-ctx__fold-title')?.textContent === '自我优化',
+    )!;
+    expect(foldBtn.querySelector('.cz-ctx__fold-dot')).toBeNull();
+    expect(foldBtn.textContent).toContain('已关闭');
+
+    openFold(el, '自我优化');
+    const body = el.querySelector('.cz-eset')!;
+    expect(body.querySelector('.cz-eset__stat')).toBeNull();
+    expect(body.textContent).toContain('已暂停监控');
+
+    const sw = body.querySelector<HTMLButtonElement>('[role="switch"]')!;
+    expect(sw.getAttribute('aria-checked')).toBe('false');
+    act(() => sw.click());
+    expect(onToggle).toHaveBeenCalledWith(true);
+
+    const openBtn = body.querySelector<HTMLButtonElement>('.cz-eset__open')!;
+    expect(openBtn.disabled).toBe(false);
+    act(() => openBtn.click());
+    expect(onOpen).toHaveBeenCalledTimes(1);
   });
 });
 

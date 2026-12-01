@@ -115,15 +115,20 @@ describe('video 设置校验与持久化', () => {
     expect(s2.state.disabledAgents).toEqual(['Plan']);
   });
 
-  it('evolveSkills 加载时忽略旧名 cosyee:skill-evolve 与 cosyee:evolve 本身', () => {
+  it('evolveEnabled 默认为 true，可持久化为 false，并忽略旧状态里的 evolveSkills 字段', () => {
     const file = path.join(tmp, 'state-evolve.json');
     fs.writeFileSync(
       file,
       JSON.stringify({
-        evolveSkills: ['cosyee:browser', 'cosyee:skill-evolve', 'cosyee:evolve', 'cosyee:video', 'other:foo'],
+        evolveSkills: ['cosyee:browser', 'cosyee:skill-evolve', 'cosyee:evolve'],
       }),
     );
     const s = new StateStore(file);
-    expect(s.state.evolveSkills).toEqual(['cosyee:browser', 'cosyee:video']);
+    expect(s.state.evolveEnabled).toBe(true);
+
+    const file2 = path.join(tmp, 'state-evolve-off.json');
+    fs.writeFileSync(file2, JSON.stringify({ evolveEnabled: false, evolveSkills: ['cosyee:browser'] }));
+    const s2 = new StateStore(file2);
+    expect(s2.state.evolveEnabled).toBe(false);
   });
 });

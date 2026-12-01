@@ -39,6 +39,10 @@ export interface EvolveServiceOptions {
   sourceMode: () => boolean;
   broadcast: (msg: ServerMsg) => void;
   now?: () => number;
+  /** 初始开关状态（缺省为 true） */
+  initialEnabled?: boolean;
+  /** 开关切换后的回调（持久化、重渲染内置 skill 插件等） */
+  onEnabledChange?: (enabled: boolean) => void;
 }
 
 /** 天生需要长时间等待用户输入 / 后台任务 / 权限确认的工具 */
@@ -127,10 +131,12 @@ export class EvolveService {
   readonly issues: IssueStore;
   readonly changesDir: string;
   private readonly now: () => number;
+  private _enabled: boolean;
   private closed = false;
 
   constructor(private readonly opts: EvolveServiceOptions) {
     this.now = opts.now ?? Date.now;
+    this._enabled = opts.initialEnabled ?? true;
     this.changesDir = path.join(opts.dataHome, 'evolve', 'changes');
 
     this.issues = new IssueStore({
@@ -140,6 +146,7 @@ export class EvolveService {
       isBuiltinTarget,
       targetLabel,
       sourceMode: opts.sourceMode,
+      enabled: () => this._enabled,
       targetInfo: (t) => this.buildTargetInfo(t),
       onSummary: (summary) => opts.broadcast({ t: 'evolve', summary }),
     });
@@ -148,11 +155,12 @@ export class EvolveService {
       dir: path.join(opts.dataHome, 'monitor'),
       config: () => evolveConfig().monitor,
       now: this.now,
+      enabled: () => this._enabled,
       onSignal: (s) => this.onSignal(s),
     });
 
     setOverrideIssueReporter((info) => {
-      if (this.closed || !isBuiltinTarget(info.target)) return;
+      if (this.closed || !this._enabled || !isBuiltinTarget(info.target)) return;
       this.issues.report({
         target: info.target,
         kind: 'invalid_override',
@@ -162,11 +170,33 @@ export class EvolveService {
       });
     });
 
-    this.monitor.startTimer();
+    if (this._enabled) this.monitor.startTimer();
   }
 
-  /** 主动上报一条内置对象问题（/api/evolve/report 与 report_issue 工具用） */
-  reportIssue(input: EvolveReportInput): EvolveIssue {
+  /** 当前是否开启自我优化 */
+  get enabled(): boolean {
+    return this._enabled;
+  }
+
+  /** 切换全局开关：持久化并重渲染插件，广播最新 summary；关闭时停表并丢弃未结束的运行中追踪 */
+  setEnabled(on: boolean): boolean {
+    const next = Boolean(on);
+    if (this._enabled === next) return this._enabled;
+    this._enabled = next;
+    if (!next) {
+      this.monitor.stopTimer();
+      this.monitor.discardOpen();
+    } else if (!this.closed) {
+      this.monitor.startTimer();
+    }
+    this.opts.onEnabledChange?.(next);
+    this.opts.broadcast({ t: 'evolve', summary: this.issues.summary() });
+    return this._enabled;
+  }
+
+  /** 主动上报一条内置对象问题（/api/evolve/report 与 report_issue 工具用）；关闭时直接不记录并返回 null */
+  reportIssue(input: EvolveReportInput): EvolveIssue | null {
+    if (!this._enabled) return null;
     const evidence: Evidence | undefined =
       input.evidence_note || input.sessionId || input.jobId
         ? {
@@ -186,8 +216,9 @@ export class EvolveService {
     });
   }
 
-  /** 记录委派结束后残留的孤儿进程，并在 agent 为内置类型时记一条严重问题 */
+  /** 记录委派结束后残留的孤儿进程，并在 agent 为内置类型时记一条严重问题；关闭时直接忽略 */
   reportOrphans(o: OrphanProcess, agent?: string): void {
+    if (!this._enabled) return;
     this.monitor.noteOrphans(o);
     if (!o.procs.length || !agent) return;
     const target = `agent:${agent}`;
@@ -257,6 +288,7 @@ export class EvolveService {
   }
 
   private onSignal(s: MonitorSignal): void {
+    if (!this._enabled) return;
     switch (s.type) {
       case 'slow':
       case 'stuck': {

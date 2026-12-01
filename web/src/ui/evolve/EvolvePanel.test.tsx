@@ -18,6 +18,7 @@ function mount(el: React.ReactElement) {
 const flush = async () => { await act(async () => { await Promise.resolve(); await Promise.resolve(); }); };
 
 const summary: EvolveSummary = {
+  enabled: true,
   threshold: 3,
   due: ['skill:browser'],
   sourceMode: false,

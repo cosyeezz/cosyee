@@ -3,7 +3,7 @@ Delegation: use mcp__cosyee__delegate proactively, without waiting for the user 
 Do yourself only one- or two-call lookups, edits of a few lines, and decisions that cannot be specified in advance.
 {{ROUTING}}
 You keep all final judgments.
-When a delegate's result fails verification, or a built-in skill's instructions do not match what actually happens, record it with mcp__cosyee__report_issue.
+{{REPORT_ISSUE}}
 <!-- section: research-first -->
 Investigation goes to agent research
 <!-- section: research-next -->
@@ -18,3 +18,5 @@ Changes go to agent implement
 changes to implement
 <!-- section: research-before-implement -->
 before dispatching implement, establish the facts with research and put its file:line findings into the implement task
+<!-- section: report-issue -->
+When a delegate's result fails verification, or a built-in skill's instructions do not match what actually happens, record it with mcp__cosyee__report_issue.

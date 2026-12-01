@@ -408,8 +408,6 @@ export const api = {
     req<ContextUsage | null>('POST', `/api/context/${id}/refresh`, { ...(cwd ? { cwd } : {}), ...(draft ? { draft: true } : {}) }),
   /** 设置 skill 状态（全局，立即下发给运行中的会话） */
   setSkillMode: (name: string, mode: SkillMode) => req<{ ok: true }>('POST', '/api/skills', { name, mode }),
-  /** 开关内置 skill 的自我优化问题记录页脚 */
-  setSkillEvolve: (name: string, on: boolean) => req<{ ok: true; evolveSkills: string[] }>('POST', '/api/skills/evolve', { name, on }),
   removeSkill: (name: string, session: string | null, cwd: string | null) =>
     req<{ ok: true; backup: string }>('POST', '/api/skills/remove', { name, session, cwd }),
   /** 在服务端文件管理器中选中该 skill 的 SKILL.md（仅服务端本机） */
@@ -464,11 +462,13 @@ export const api = {
     reqDetailed<TwoFaImportPreviewResult>('POST', '/api/2fa/import/preview', input),
   twoFaSync: () => reqDetailed<{ sync: TwoFaSync }>('POST', '/api/2fa/sync', {}),
   twoFaStatus: () => req<{ sync: TwoFaSync }>('GET', '/api/2fa/status'),
-  /** 内置能力自我优化（接口见 shared/src/evolve.ts）：问题清单、变更记录与回退、出厂版本合并 / 回写。推送走 socket 的 t:'evolve' */
+  /** 内置能力自我优化（接口见 shared/src/evolve.ts）：开关设置、问题清单、变更记录与回退、出厂版本合并 / 回写。推送走 socket 的 t:'evolve' */
+  evolveSettings: () => req<{ enabled: boolean }>('GET', '/api/evolve/settings'),
+  setEvolveSettings: (enabled: boolean) => req<{ ok: true; enabled: boolean }>('POST', '/api/evolve/settings', { enabled }),
   evolveIssues: (status: IssueStatus) => req<EvolveIssueList>('GET', `/api/evolve/issues?${q({ status })}`),
   evolveUpdateIssue: (id: string, patch: { status?: IssueStatus; layer?: IssueLayer }) =>
     req<EvolveIssue>('POST', `/api/evolve/issues/${encodeURIComponent(id)}`, patch),
-  evolveReport: (input: EvolveReportInput) => req<{ ok: true; issue: EvolveIssue }>('POST', '/api/evolve/report', input),
+  evolveReport: (input: EvolveReportInput) => req<{ ok: true; issue?: EvolveIssue; ignored?: true }>('POST', '/api/evolve/report', input),
   evolveList: (target?: string) => req<EvolveListResult>('GET', `/api/evolve/list${target ? `?${q({ target })}` : ''}`),
   evolveApply: (input: EvolveApplyInput) => req<{ ok: true; change: EvolveChange }>('POST', '/api/evolve/apply', input),
   evolveRevert: (changeId: string) => req<{ ok: true }>('POST', '/api/evolve/revert', { changeId }),

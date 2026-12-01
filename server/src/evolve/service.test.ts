@@ -230,6 +230,95 @@ describe('EvolveService 信号升级、孤儿进程与推送', () => {
     expect(browserTarget.chars!.current).toBeGreaterThan(0);
     expect(browserTarget.upstreamPending).toEqual(['browser/SKILL.md']);
   });
+
+  it('开关关闭时不记录监控与问题、不推送提醒，但已有数据仍保留可查看；重新开启后恢复记录', async () => {
+    // 先记录一条已有问题与一条已有监控调用
+    service.reportIssue({ target: 'agent:research', kind: 'doc_mismatch', title: '已有问题' });
+    service.monitor.start({
+      id: 'before_off',
+      sessionId: 's_prev',
+      scope: 'main',
+      tool: 'Read',
+      summary: 'a.ts',
+      startedAt: now,
+    });
+    now += 100;
+    service.monitor.end('before_off', 'ok');
+    expect(service.issues.list()).toHaveLength(1);
+    expect(service.monitor.stats().byTool).toHaveLength(1);
+
+    const toggled: boolean[] = [];
+    // 用带回调的新服务测试切换与持久化钩子
+    const s2 = new EvolveService({
+      dataHome,
+      sourceMode: () => true,
+      broadcast: (m) => broadcasts.push(m),
+      now: () => now,
+      onEnabledChange: (on) => toggled.push(on),
+    });
+    try {
+      broadcasts.length = 0;
+      expect(s2.enabled).toBe(true);
+      expect(s2.issues.summary().enabled).toBe(true);
+
+      // 关闭开关：回调触发并广播一次不带 trigger 的 summary
+      expect(s2.setEnabled(false)).toBe(false);
+      expect(toggled).toEqual([false]);
+      expect(broadcasts).toHaveLength(1);
+      expect(broadcasts[0]).toMatchObject({ t: 'evolve', summary: { enabled: false } });
+      expect((broadcasts[0] as { summary: { trigger?: string } }).summary.trigger).toBeUndefined();
+
+      broadcasts.length = 0;
+      // 关闭后：monitor 不记录也不落盘、reportIssue 返回 null 且不新增问题、reportOrphans 忽略、不推送提醒
+      s2.monitor.start({
+        id: 'while_off',
+        sessionId: 's_off',
+        scope: 'delegate',
+        jobId: 'j_off',
+        agent: 'research',
+        backend: 'codex',
+        tool: 'Bash',
+        summary: 'sleep 999',
+        startedAt: now,
+      });
+      now += 120_000;
+      s2.monitor.tick();
+      s2.monitor.end('while_off', 'error', 'boom');
+      s2.monitor.jobEnd({
+        kind: 'job',
+        jobId: 'j_off',
+        sessionId: 's_off',
+        agent: 'research',
+        backend: 'codex',
+        state: 'done',
+        durationMs: 1000,
+        retries: 0,
+      });
+      expect(fs.existsSync(path.join(dataHome, 'monitor', 's_off.jsonl'))).toBe(false);
+
+      expect(s2.reportIssue({ target: 'agent:research', kind: 'other', title: '关闭期间上报', severe: true })).toBeNull();
+      s2.reportOrphans(
+        { jobId: 'j_off', sessionId: 's_off', at: now, procs: [{ pid: 7777, ppid: 1, cmd: 'sleep 1' }] },
+        'research',
+      );
+      expect(s2.monitor.orphans()).toEqual([]);
+      expect(broadcasts).toEqual([]);
+
+      // 已有监控数据仍可查看
+      expect(s2.monitor.stats().byTool.some((t) => t.key === 'Read')).toBe(true);
+
+      // 重新开启后恢复记录并广播 enabled: true
+      expect(s2.setEnabled(true)).toBe(true);
+      expect(toggled).toEqual([false, true]);
+      expect(broadcasts.at(-1)).toMatchObject({ t: 'evolve', summary: { enabled: true } });
+
+      const added = s2.reportIssue({ target: 'agent:research', kind: 'other', title: '开启后上报' });
+      expect(added).not.toBeNull();
+      expect(added!.title).toBe('开启后上报');
+    } finally {
+      await s2.close();
+    }
+  });
 });
 
 describe('HTTP 路由与鉴权', () => {
@@ -329,6 +418,8 @@ describe('HTTP 路由与鉴权', () => {
 
     // 4. 用户专属接口拒绝 agent token 与无 token
     for (const [m, url, body] of [
+      ['GET', '/api/evolve/settings', undefined],
+      ['POST', '/api/evolve/settings', { enabled: false }],
       ['POST', '/api/evolve/promote', { file: 'browser/SKILL.md' }],
       ['POST', '/api/monitor/kill', { pids: [12345] }],
       ['GET', '/api/evolve/issues', undefined],
@@ -338,6 +429,33 @@ describe('HTTP 路由与鉴权', () => {
       expect((await api(m, url, { auth: 'agent', body })).status).toBe(403);
       expect((await api(m, url, { auth: 'none', body })).status).toBe(403);
     }
+
+    // 4.5 设置接口：GET / POST /api/evolve/settings 及关闭后 /api/evolve/report 不新增问题
+    const getSet1 = await api('GET', '/api/evolve/settings', { auth: 'user' });
+    expect(getSet1.status).toBe(200);
+    expect(getSet1.json).toEqual({ enabled: true });
+
+    const badSet = await api('POST', '/api/evolve/settings', { auth: 'user', body: { enabled: 'yes' } });
+    expect(badSet.status).toBe(400);
+
+    broadcasts.length = 0;
+    const offSet = await api('POST', '/api/evolve/settings', { auth: 'user', body: { enabled: false } });
+    expect(offSet.status).toBe(200);
+    expect(offSet.json).toEqual({ ok: true, enabled: false });
+    expect(broadcasts.at(-1)).toMatchObject({ t: 'evolve', summary: { enabled: false } });
+
+    const ignoredReport = await api('POST', '/api/evolve/report', {
+      auth: 'agent',
+      body: { target: 'agent:research', kind: 'doc_mismatch', title: '关闭时不应落库' },
+    });
+    expect(ignoredReport.status).toBe(200);
+    expect(ignoredReport.json).toEqual({ ok: true, ignored: true });
+    expect(service.issues.list().some((i) => i.title === '关闭时不应落库')).toBe(false);
+
+    const onSet = await api('POST', '/api/evolve/settings', { auth: 'user', body: { enabled: true } });
+    expect(onSet.status).toBe(200);
+    expect(onSet.json).toEqual({ ok: true, enabled: true });
+    expect((await api('GET', '/api/evolve/settings', { auth: 'user' })).json).toEqual({ enabled: true });
 
     // 5. 用户 token 正常访问全部接口
     const issuesRes = await api('GET', '/api/evolve/issues?status=open', { auth: 'user' });

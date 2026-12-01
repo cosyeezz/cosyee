@@ -202,6 +202,17 @@
 .cz-ctx__fold:hover:not(:disabled) { color: var(--text); background: var(--bg-hover); }
 .cz-ctx__fold:disabled { cursor: default; color: var(--text-3); }
 .cz-ctx__fold-title { flex: none; font-weight: 500; }
+.cz-ctx__fold-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--accent) 20%, transparent);
+  animation: cz-ctx-dot-in 260ms var(--ease-out);
+}
+@keyframes cz-ctx-dot-in { from { transform: scale(0); } }
+[data-motion="reduce"] .cz-ctx__fold-dot { animation: none; }
 .cz-ctx__fold-extra {
   flex: 1 1 0;
   min-width: 0;
@@ -300,60 +311,6 @@
   justify-content: flex-end;
   gap: 4px;
 }
-/* 源码模式内置 skill 自我优化开关：叠加层交叉淡化 + 图标弹性回弹，不随 prefers-reduced-motion 关闭 */
-.cz-ctx__evolve {
-  position: relative;
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: var(--cz-ctx-ctl);
-  height: var(--cz-ctx-ctl);
-  padding: 0;
-  /* 一整列都有这个按钮：不画描边，关 = 淡灰图标，开 = 主题色浅底 */
-  border: 1px solid transparent;
-  border-radius: var(--r-sm);
-  background: transparent;
-  color: var(--text-3);
-  cursor: pointer;
-  overflow: hidden;
-  transition: border-color 180ms var(--ease-out), background 180ms var(--ease-out), color 180ms var(--ease-out), transform 140ms var(--ease-out);
-}
-.cz-ctx__evolve::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  background: color-mix(in srgb, var(--accent) 12%, transparent);
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 200ms var(--ease-out);
-}
-.cz-ctx__evolve svg {
-  position: relative;
-  z-index: 1;
-  opacity: .6;
-  transform: scale(.92) rotate(0deg);
-  transition: transform 260ms cubic-bezier(.34, 1.56, .64, 1), opacity 180ms var(--ease-out), color 180ms var(--ease-out);
-}
-.cz-ctx__evolve.is-on { color: var(--accent); }
-.cz-ctx__evolve.is-on::before { opacity: 1; }
-.cz-ctx__evolve.is-on svg {
-  opacity: 1;
-  transform: scale(1) rotate(-10deg);
-}
-.cz-ctx__evolve:hover:not(:disabled) {
-  background: var(--bg-hover);
-  color: var(--text-2);
-}
-.cz-ctx__evolve.is-on:hover:not(:disabled) {
-  background: transparent;
-  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
-  color: var(--accent);
-}
-.cz-ctx__evolve:active:not(:disabled) { transform: scale(.93); }
-.cz-ctx__evolve:disabled { cursor: default; opacity: .55; }
-.cz-ctx__evolve:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .cz-ctx__mode {
   flex: none;
   display: inline-flex;

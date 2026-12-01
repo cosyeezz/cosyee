@@ -289,6 +289,11 @@ export function createReportIssueTool(
         ...(evidence_note !== undefined ? { evidence_note } : {}),
         sessionId,
       });
+      if (!issue) {
+        return {
+          content: [{ type: 'text', text: 'Self-improvement is currently disabled; issue was not recorded.' }],
+        };
+      }
       return {
         content: [
           {

@@ -24,6 +24,8 @@ export interface IssueStoreOptions {
   isBuiltinTarget: (t: string) => boolean;
   targetLabel?: (t: EvolveTarget) => string;
   sourceMode?: () => boolean;
+  /** 是否开启自我优化（写入 summary.enabled，关闭时推送不带 trigger） */
+  enabled?: () => boolean;
   targetInfo?: (t: EvolveTarget) => Partial<EvolveTargetSummary>;
 }
 
@@ -234,6 +236,7 @@ export class IssueStore {
       (a, b) => Number(b.due) - Number(a.due) || Number(b.severe) - Number(a.severe) || b.count - a.count || a.target.localeCompare(b.target),
     );
     return {
+      enabled: this.opts.enabled?.() ?? true,
       threshold,
       targets,
       due: targets.filter((t) => t.due).map((t) => t.target),
@@ -336,8 +339,9 @@ export class IssueStore {
     // 这次推送带的就是最新状态，排队中的静默刷新不用再发
     this.summaryPending = false;
     if (!this.opts.onSummary) return;
+    const effectiveTrigger = this.opts.enabled?.() === false ? undefined : trigger;
     try {
-      this.opts.onSummary({ ...this.summary(), ...(trigger ? { trigger } : {}) });
+      this.opts.onSummary({ ...this.summary(), ...(effectiveTrigger ? { trigger: effectiveTrigger } : {}) });
     } catch (e) {
       console.warn('[evolve] 推送问题汇总失败:', e instanceof Error ? e.message : e);
     }

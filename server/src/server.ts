@@ -433,15 +433,21 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     }
   }
   let broadcastGlobal: (msg: ServerMsg) => void = () => {};
+  let rerenderSkills: () => void = () => {};
   const evolve = new EvolveService({
     dataHome: dataHome(),
     sourceMode: () => !!sourceRepo,
     broadcast: (msg) => broadcastGlobal(msg),
+    initialEnabled: store.state.evolveEnabled,
+    onEnabledChange: (enabled) => {
+      store.state.evolveEnabled = enabled;
+      store.save();
+      rerenderSkills();
+    },
   });
-  const getEvolveSkills = (): string[] => manager.evolveSkills() ?? [];
   const evolveFooterFor = (fullSkill: string): string | undefined => {
+    if (!evolve.enabled) return undefined;
     if (!EVOLVE_SKILL_DIRS[fullSkill]) return undefined;
-    if (!getEvolveSkills().includes(fullSkill)) return undefined;
     return evolveFooter(fullSkill);
   };
   const browserInstall = new BrowserInstall({ rootDir: () => path.join(dataHome(), 'agent-browser') });
@@ -490,7 +496,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     renderSafely('evolve', () => ensureEvolvePlugin({ pluginDir }));
     return pluginDir;
   };
-  const stopSkillWatcher = watchSkillAssets({ repoRoot: sourceRepo, userRoot: userAssetsDir }, () => { browserPlugin(); });
+  rerenderSkills = () => { browserPlugin(); };
+  const stopSkillWatcher = watchSkillAssets({ repoRoot: sourceRepo, userRoot: userAssetsDir }, rerenderSkills);
   setDelegatePluginDir(browserPlugin);
   let actualPort = wantPort;
   const agentToken = opts.agentToken ?? crypto.randomBytes(32).toString('hex');
@@ -634,11 +641,6 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       },
       setMany: (modes) => {
         Object.assign(store.state.skillOverrides, modes);
-        store.save();
-      },
-      getEvolve: () => store.state.evolveSkills,
-      setEvolve: (names) => {
-        store.state.evolveSkills = [...names];
         store.save();
       },
     },

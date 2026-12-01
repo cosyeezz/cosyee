@@ -1,12 +1,35 @@
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { ToolCallRecord } from '@cosyee/shared';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EvolveService, isWaitTool } from '../evolve/service.js';
 import { CosyeeMcp, createReportIssueTool, REPORT_ISSUE_TOOL } from '../delegate/mcp.js';
 import { DelegateJobs } from '../delegate/jobs.js';
 import { Runner, toolCallSummary } from './runner.js';
+
+const spawnMock = vi.hoisted(() => ({
+  calls: [] as { cmd: string; args: string[] }[],
+}));
+
+vi.mock('node:child_process', async (importOriginal) => {
+  const orig = await importOriginal<typeof import('node:child_process')>();
+  return {
+    ...orig,
+    spawn: (cmd: string, args: string[] = []) => {
+      spawnMock.calls.push({ cmd, args: [...args] });
+      const proc = Object.assign(new EventEmitter(), {
+        pid: 12345,
+        stdin: Object.assign(new EventEmitter(), { writable: true, destroyed: false, write: () => true, end: () => {} }),
+        stdout: new EventEmitter(),
+        stderr: new EventEmitter(),
+        kill: () => true,
+      });
+      return proc;
+    },
+  };
+});
 
 type Json = Record<string, any>;
 
@@ -17,6 +40,7 @@ let now: number;
 let evolve: EvolveService;
 
 beforeEach(() => {
+  spawnMock.calls.length = 0;
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-runner-evolve-'));
   now = 1_000_000;
   evolve = new EvolveService({
@@ -291,5 +315,68 @@ describe('Runner 主会话埋点', () => {
     expect(text).toContain(issues[0]!.id);
     expect(text).toContain('count: 1');
     expect(REPORT_ISSUE_TOOL._meta).toBeUndefined();
+  });
+
+  it('自我优化关闭时新会话不注册 report_issue 且指引不含该句；开启时均包含，且已运行会话不受后续切换影响', async () => {
+    const okBackend = { id: 'claude' as const, label: 'claude', available: () => true };
+    const mkStartable = (svc: EvolveService) =>
+      new Runner({
+        sessionId: SESSION_ID,
+        cwd: process.cwd(),
+        isNew: true,
+        config: { model: 'haiku', effort: 'low' },
+        evolve: svc,
+        delegateBackends: { claude: okBackend as never },
+        subagents: () => ({
+          mode: 'delegate',
+          native: { model: 'sonnet', effort: 'medium' },
+          delegate: { default: { backend: 'claude', group: 'claude', model: null, effort: null } },
+        }),
+        now: () => now,
+        hooks: {
+          onEvent: () => {},
+          onStatus: () => {},
+          onSettings: () => {},
+          onTurnEnd: () => {},
+          onExit: () => {},
+        },
+      });
+
+    // 1. 关闭状态启动新会话：不注册 report_issue，委派指引不含 report_issue
+    evolve.setEnabled(false);
+    const rOff = mkStartable(evolve);
+    rOff.start();
+    const listOff = await (rOff as any).mcp.handle({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+    const namesOff = (listOff.result.tools as { name: string }[]).map((t) => t.name);
+    expect(namesOff).not.toContain('report_issue');
+    const argsOff = spawnMock.calls.at(-1)!.args;
+    const promptOff = argsOff[argsOff.indexOf('--append-system-prompt') + 1]!;
+    expect(promptOff).toContain('mcp__cosyee__delegate');
+    expect(promptOff).not.toContain('report_issue');
+
+    // 2. 开启状态启动新会话：注册 report_issue，委派指引包含 report_issue
+    evolve.setEnabled(true);
+    const rOn = mkStartable(evolve);
+    rOn.start();
+    const listOn = await (rOn as any).mcp.handle({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
+    const namesOn = (listOn.result.tools as { name: string }[]).map((t) => t.name);
+    expect(namesOn).toContain('report_issue');
+    const argsOn = spawnMock.calls.at(-1)!.args;
+    const promptOn = argsOn[argsOn.indexOf('--append-system-prompt') + 1]!;
+    expect(promptOn).toContain('mcp__cosyee__report_issue');
+
+    // 3. 运行中再关闭：已运行的会话（rOn）MCP 工具表与冻结的指引保持不变，但不再写入监控
+    evolve.setEnabled(false);
+    const listStill = await (rOn as any).mcp.handle({ jsonrpc: '2.0', id: 3, method: 'tools/list' });
+    expect((listStill.result.tools as { name: string }[]).map((t) => t.name)).toContain('report_issue');
+    rOn.handleMessage({
+      type: 'assistant',
+      message: { content: [{ type: 'tool_use', id: 'tu_after_off', name: 'Read', input: { file_path: 'a.ts' } }] },
+    });
+    rOn.handleMessage({
+      type: 'user',
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_after_off', content: 'ok' }] },
+    });
+    expect(readCalls()).toEqual([]);
   });
 });

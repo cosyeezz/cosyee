@@ -24,7 +24,8 @@ describe('diffLines', () => {
 describe('响应校验', () => {
   it('不完整的响应不当成有效数据', () => {
     expect(isIssueList({})).toBe(false);
-    expect(isIssueList({ issues: [], summary: { threshold: 3, targets: [], due: [], sourceMode: false } })).toBe(true);
+    expect(isIssueList({ issues: [], summary: { threshold: 3, targets: [], due: [], sourceMode: false } })).toBe(false);
+    expect(isIssueList({ issues: [], summary: { enabled: true, threshold: 3, targets: [], due: [], sourceMode: false } })).toBe(true);
     expect(isStats({ byTool: [] })).toBe(false);
   });
 });

@@ -54,7 +54,6 @@ import {
 const TwoFactorPanel = lazy(() => import('../ui/twofa/TwoFactorPanel'));
 import { Composer, type ComposerHandle } from '../ui/composer/Composer';
 import { rewriteEvolve, withLocalCommands } from '../ui/composer/slash';
-import { EvolveEntry } from '../ui/evolve/EvolveEntry';
 import { EvolvePanel } from '../ui/evolve/EvolvePanel';
 import { EvolveToast } from '../ui/evolve/EvolveToast';
 import { evolveCommand, targetLabel } from '../ui/evolve/model';
@@ -600,12 +599,19 @@ export function MainApp() {
     composerRef.current?.restoreText(text, 'replace');
   }, [newSession, narrow, closeDrawer]);
 
-  // 自我优化：入口小圆点 / 轻提示来自服务端推送；面板里发起优化、跳转会话都走已有的新建 / 切换会话
+  // 自我优化：达阈值圆点 / 轻提示来自服务端推送；面板里发起优化、跳转会话都走已有的新建 / 切换会话
   const evolveFeed = useEvolveFeed();
   const [evolveOpen, setEvolveOpen] = useState<{ target: EvolveTarget | null } | null>(null);
   const openEvolve = useCallback((target: EvolveTarget | null = null) => setEvolveOpen({ target }), []);
   const closeEvolve = useCallback(() => setEvolveOpen(null), []);
   const launchEvolve = useCallback((target: EvolveTarget) => startInNewSession(evolveCommand(target)), [startInNewSession]);
+  const toggleEvolve = useCallback(async (enabled: boolean) => {
+    try {
+      await evolveFeed.setEnabled(enabled);
+    } catch (e) {
+      flash(`设置自我优化失败：${errText(e)}`);
+    }
+  }, [evolveFeed.setEnabled, flash]);
   const jumpToSession = useCallback((id: string): boolean => {
     const hit = allSessions.find((s) => s.id === id) ?? pins.find((s) => s.id === id);
     if (!hit) return false;
@@ -1150,24 +1156,6 @@ export function MainApp() {
     });
   }, [sel, patch, flash, refreshContext]);
 
-  // 内置 skill 自我优化开关（仅源码模式）：乐观更新，失败时提示并重新采集纠正
-  const setSkillEvolve = useCallback((name: string, on: boolean) => {
-    const id = sel?.id;
-    if (id) {
-      patch((v) => {
-        if (v.id !== id || !v.context) return;
-        v.context = {
-          ...v.context,
-          skills: v.context.skills.map((s) => (s.name === name ? { ...s, evolve: on } : s)),
-        };
-      });
-    }
-    api.setSkillEvolve(name, on).catch((e) => {
-      flash(`设置自我优化失败：${errText(e)}`);
-      refreshContext();
-    });
-  }, [sel, patch, flash, refreshContext]);
-
   // 移除 skill：先让列表里的它消失；失败则提示并重新采集
   const removeSkill = useCallback((name: string) => {
     const id = sel?.id;
@@ -1703,7 +1691,6 @@ export function MainApp() {
             remote={boot?.remote ?? false}
             onNewSession={narrow ? () => { closeDrawer(); newSession(); } : newSession}
             onCollapse={narrow ? closeDrawer : () => setCollapsed(true)}
-            footerActions={<EvolveEntry due={evolveFeed.summary?.due.length ?? 0} onOpen={() => openEvolve()} />}
             onSelectSession={narrow ? (id: string) => { closeDrawer(); selectSession(id); } : selectSession}
             onTogglePin={togglePin}
             onDeleteSession={deleteSession}
@@ -1750,7 +1737,6 @@ export function MainApp() {
             onCollapse={narrow ? closeDrawer : () => setCtxCollapsed(true)}
             onSkillMode={setSkillMode}
             onSkillModes={setSkillModes}
-            onSkillEvolve={setSkillEvolve}
             onSkillRemove={removeSkill}
             onSkillReveal={remote ? undefined : revealSkill}
             tools={sel && view?.id === sel.id ? view.conv.meta.tools : undefined}
@@ -1788,6 +1774,11 @@ export function MainApp() {
               onCancel: toolDraft.cancel,
               onApplySession: activeSessionId ? onApplySessionProfile : undefined,
             }}
+            evolve={{
+              summary: evolveFeed.summary,
+              onOpen: () => openEvolve(),
+              onToggle: toggleEvolve,
+            }}
           />
         }
       />
@@ -1822,7 +1813,7 @@ export function MainApp() {
       <EvolveToast
         toast={evolveFeed.toast}
         label={evolveFeed.toast ? targetLabel(evolveFeed.summary, evolveFeed.toast.target) : ''}
-        suppressed={!!evolveOpen}
+        suppressed={!!evolveOpen || evolveFeed.summary?.enabled === false}
         onOpen={openEvolve}
         onLaunch={launchEvolve}
         onDismiss={evolveFeed.dismissToast}

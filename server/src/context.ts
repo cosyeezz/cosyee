@@ -3,7 +3,7 @@
 import { DELEGATE_AUX_TOOL_NAMES, DELEGATE_TOOL_NAME, DELEGATE_TOOLS, MCP_SERVER, REPORT_ISSUE_TOOL, REQUEST_COMPACTION_TOOL } from './delegate/mcp.js';
 import type { DiskSkill } from './skillsDisk.js';
 import { allocateLargestRemainder, classifyTools, STATIC_DEFERRED_TOOLS, type TranscriptToolState, weightOfTool } from './toolLoad.js';
-import { compareSkills, correctAgentTokens, isCosyeeSkill, skillBase, type ContextMcpServer, type ContextSkill, type ContextUsage, type SkillMode, type SubagentMode, type ToolLoadEntry, type ToolLoadSource, type ToolTokenEntry } from '@cosyee/shared';
+import { compareSkills, correctAgentTokens, skillBase, type ContextMcpServer, type ContextSkill, type ContextUsage, type SkillMode, type SubagentMode, type ToolLoadEntry, type ToolLoadSource, type ToolTokenEntry } from '@cosyee/shared';
 
 type Raw = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 
@@ -47,8 +47,6 @@ export interface ContextExtra {
   sessionToolLoad?: TranscriptToolState | null;
   /** state.json 缓存的上次观测到的懒加载工具名单（兜底用） */
   cachedDeferredTools?: readonly string[] | null;
-  /** 源码模式下参与自我优化的内置 skill 名单；非源码模式为 null / undefined（不下发 evolve 字段） */
-  evolveSkills?: readonly string[] | null;
   /** 本会话运行中被停用、但定义仍在 wire 上占上下文的工具名（实时生效后、重建进程前） */
   liveDisabled?: readonly string[] | null;
   /** 等下一次压缩完成、会话空闲时重建进程以释放被停用工具的占用 */
@@ -84,7 +82,6 @@ function buildSkills(raw: Raw, extra: ContextExtra): ContextSkill[] {
   const hidden = new Set(extra.hidden ?? []);
   const disk = new Map((extra.diskSkills ?? []).map((d) => [d.name, d]));
   const synced = extra.syncedSkills ?? null;
-  const evolveSet = extra.evolveSkills != null ? new Set(extra.evolveSkills) : null;
   const out: ContextSkill[] = [];
   const seen = new Set<string>();
   const used = new Set<number>();
@@ -97,7 +94,6 @@ function buildSkills(raw: Raw, extra: ContextExtra): ContextSkill[] {
       mode,
       tokens: f && mode === 'on' ? num(f.tokens) : null,
       source: typeof f?.source === 'string' ? f.source : (disk.get(name)?.source ?? (name.includes(':') ? 'plugin' : null)),
-      ...(evolveSet && isCosyeeSkill(name) ? { evolve: evolveSet.has(name) } : {}),
       ...(extra.diskSkills ? { removable: disk.get(name)?.removable === true, onDisk: disk.has(name) || !!synced?.has(name) } : {}),
       ...descOf(name),
     });

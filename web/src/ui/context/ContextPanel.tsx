@@ -4,7 +4,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useSta
 import { createPortal } from 'react-dom';
 import {
   BUILTIN_PRICES, compareSkills, isCosyeeSkill,
-  type AccountEntry, type CachePoint, type CliModelCost, type CompactMark, type ContextMcpServer, type ContextSkill, type ContextUsage, type PriceTable,
+  type AccountEntry, type CachePoint, type CliModelCost, type CompactMark, type ContextMcpServer, type ContextSkill, type ContextUsage, type EvolveSummary, type PriceTable,
   type SessionUsage, type SkillMode, type SubagentCost, type ToolLoadClass, type ToolLoadEntry, type ToolProfileApply, type ToolStats as ToolStatsData, type ToolTokenEntry, type Turn,
 } from '@cosyee/shared';
 import { Icon, type IconName } from '../icons/Icon';
@@ -18,6 +18,7 @@ import { ContextCacheChart } from './ContextCacheChart';
 import { UsageSection, type Billing } from './UsageSection';
 import { Chevron, Fold, Reveal } from './Fold';
 import { Switch } from './Switch';
+import { EvolveSection } from '../evolve/EvolveSection';
 import { VideoSection } from '../video/VideoSection';
 import { toolInfo } from './toolCatalog';
 import { COSYEE_TOOL_PREFIX, isCosyeeTool } from '../../core/reducer/util';
@@ -38,8 +39,6 @@ export interface ContextPanelProps {
   onSkillMode?: (name: string, mode: SkillMode) => void;
   /** 批量设置 skill 状态（勾选批量操作 / 撤销）；不传则批量操作不可用 */
   onSkillModes?: (modes: Record<string, SkillMode>) => void;
-  /** 开关内置 skill 的源码模式自我优化；不传则开关禁用 */
-  onSkillEvolve?: (name: string, on: boolean) => void;
   /** 移除用户级 / 项目级 skill（目录移到备份，不直接删除） */
   onSkillRemove?: (name: string) => void;
   /** 在文件管理器中打开 skill 的位置；远程连接不传，不显示该菜单项 */
@@ -88,6 +87,12 @@ export interface ContextPanelProps {
   onOpenSubagent?: (turnId: string, toolUseId: string) => void;
   /** 工具 / 子代理草稿状态与生效操作（底部操作条 + 本会话旧设置横幅按钮） */
   toolDraft?: ToolDraftProps;
+  /** 内置能力自我优化设置（摘要、开关切换与打开面板回调） */
+  evolve?: {
+    summary: EvolveSummary | null;
+    onOpen?: () => void;
+    onToggle?: (enabled: boolean) => void | Promise<void>;
+  };
 }
 
 export interface ToolDraftProps {
@@ -141,8 +146,8 @@ function categoryColor(name: string): string {
 const isFree = (name: string) => name.toLowerCase().includes('free');
 
 export function ContextPanel({
-  usage: liveUsage, loading, onRefresh, onCompact, onSkillMode, onSkillModes, onSkillEvolve, onSkillRemove, onSkillReveal, onMcpToggle, mcpBusy = null, tools: liveTools, onToolToggle, cache: liveCache, turns: liveTurns, toolStats = null, compactDisabled = false, onCompactWindow, onCollapse,
-  compactions: liveCompactions, pricing = BUILTIN_PRICES, subCosts: liveSubCosts = null, sessionUsage: liveSessionUsage = null, cliCost: liveCliCost, model: liveModel, billing = 'api', onJumpTurn, onOpenSubagent, accounts, subagents, toolDraft,
+  usage: liveUsage, loading, onRefresh, onCompact, onSkillMode, onSkillModes, onSkillRemove, onSkillReveal, onMcpToggle, mcpBusy = null, tools: liveTools, onToolToggle, cache: liveCache, turns: liveTurns, toolStats = null, compactDisabled = false, onCompactWindow, onCollapse,
+  compactions: liveCompactions, pricing = BUILTIN_PRICES, subCosts: liveSubCosts = null, sessionUsage: liveSessionUsage = null, cliCost: liveCliCost, model: liveModel, billing = 'api', onJumpTurn, onOpenSubagent, accounts, subagents, toolDraft, evolve,
 }: ContextPanelProps) {
   // 切换会话时新会话的上下文要晚到一点：这期间留着上一份（变淡），不闪成空态，也不从 0 重新滚一遍
   const live = useMemo(
@@ -427,7 +432,6 @@ export function ContextPanel({
                 })
               }
               onReveal={onSkillReveal}
-              onEvolve={onSkillEvolve}
               onMode={
                 onSkillMode &&
                 ((name, mode) => {
@@ -522,6 +526,13 @@ export function ContextPanel({
 
         {/* 可展开：视频理解设置（全局，不随会话变） */}
         <VideoSection />
+
+        {/* 可展开：内置能力自我优化（全局，不随会话变） */}
+        <EvolveSection
+          summary={evolve?.summary ?? null}
+          onOpen={evolve?.onOpen}
+          onToggle={evolve?.onToggle}
+        />
       </div>
 
       {/* 待生效的工具 / 子代理修改操作条（粘在底部，滚动时不滚走） */}
@@ -842,7 +853,7 @@ function SkillToolbar({
 }
 
 function SkillRow({
-  skill, ambiguous, calls, total, selecting = false, checked = false, onToggleSelect, onMode, onEvolve, onRemove, onReveal,
+  skill, ambiguous, calls, total, selecting = false, checked = false, onToggleSelect, onMode, onRemove, onReveal,
 }: {
   skill: ContextSkill;
   /** 与列表中其他 skill 去掉前缀后同名：显示完整名消歧 */
@@ -855,7 +866,6 @@ function SkillRow({
   checked?: boolean;
   onToggleSelect?: (name: string) => void;
   onMode?: (name: string, mode: SkillMode) => void;
-  onEvolve?: (name: string, on: boolean) => void;
   onRemove?: (name: string) => void;
   onReveal?: (name: string) => void;
 }) {
@@ -958,23 +968,6 @@ function SkillRow({
         </span>
       </span>
       <span className="cz-ctx__skill-acts">
-        {skill.evolve !== undefined && skill.name !== 'cosyee:evolve' && (
-          <button
-            type="button"
-            role="switch"
-            aria-checked={skill.evolve}
-            aria-label={`${label}：自我优化${skill.evolve ? '已开启' : '已关闭'}，点击切换`}
-            title={skill.evolve ? '自我优化：已开启（遇到问题时自动记录，待 /evolve 审批优化）' : '自我优化：已关闭（点击开启）'}
-            className={`cz-ctx__evolve${skill.evolve ? ' is-on' : ''}`}
-            disabled={!onEvolve}
-            onClick={() => {
-              tip.hide();
-              onEvolve?.(skill.name, !skill.evolve);
-            }}
-          >
-            <Icon name="wand" size={13} />
-          </button>
-        )}
         <button
           ref={btnRef}
           type="button"

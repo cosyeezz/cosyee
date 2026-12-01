@@ -10,7 +10,6 @@ import { ensureShipPlugin } from '../ship/skill.js';
 import { ensureTwoFaPlugin } from '../twofa/skill.js';
 import { ensureVideoPlugin } from '../video/skill.js';
 import {
-  DEFAULT_EVOLVE_SKILLS,
   ensureEvolvePlugin,
   EVOLVE_FULL_SKILL,
   EVOLVE_SKILL_DIRS,
@@ -32,16 +31,23 @@ afterEach(() => {
 });
 
 describe('cosyee:evolve 插件', () => {
-  it('名称常量与参与名单已更新，且不包含 cosyee:evolve / 旧名', () => {
+  it('名称常量与内置技能映射已更新，且不包含 cosyee:evolve / 旧名', () => {
     expect(EVOLVE_SKILL_NAME).toBe('evolve');
     expect(EVOLVE_FULL_SKILL).toBe('cosyee:evolve');
     expect(LEGACY_EVOLVE_SKILL_NAME).toBe('skill-evolve');
     expect(LEGACY_EVOLVE_FULL_SKILL).toBe('cosyee:skill-evolve');
 
-    expect(DEFAULT_EVOLVE_SKILLS).not.toContain('cosyee:evolve');
-    expect(DEFAULT_EVOLVE_SKILLS).not.toContain('cosyee:skill-evolve');
     expect(Object.keys(EVOLVE_SKILL_DIRS)).not.toContain('cosyee:evolve');
     expect(Object.keys(EVOLVE_SKILL_DIRS)).not.toContain('cosyee:skill-evolve');
+    expect(Object.keys(EVOLVE_SKILL_DIRS).sort()).toEqual([
+      'cosyee:2fa',
+      'cosyee:browser',
+      'cosyee:delegate-probe',
+      'cosyee:offices',
+      'cosyee:ship',
+      'cosyee:toolkit',
+      'cosyee:video',
+    ]);
   });
 
   it('生成 skills/evolve/SKILL.md 与 bin/cosyee-evolve(.mjs)，不追加页脚，并清理旧版 skills/skill-evolve/', () => {

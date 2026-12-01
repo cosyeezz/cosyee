@@ -49,7 +49,14 @@ export function targetLabel(summary: EvolveSummary | null, target: string): stri
 
 export function isSummary(v: unknown): v is EvolveSummary {
   const s = v as EvolveSummary | null;
-  return !!s && typeof s === 'object' && Array.isArray(s.targets) && Array.isArray(s.due) && typeof s.threshold === 'number';
+  return (
+    !!s &&
+    typeof s === 'object' &&
+    typeof s.enabled === 'boolean' &&
+    Array.isArray(s.targets) &&
+    Array.isArray(s.due) &&
+    typeof s.threshold === 'number'
+  );
 }
 
 export function isIssueList(v: unknown): v is { issues: EvolveIssue[]; summary: EvolveSummary } {

@@ -1,0 +1,117 @@
+/* 上下文面板「自我优化」小节（风格与「视频」节一致；动效不跟随系统 prefers-reduced-motion） */
+.cz-eset {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: var(--sp-1) 0 var(--sp-2);
+  font-size: var(--fs-sm);
+}
+
+.cz-eset__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  min-height: 28px;
+}
+
+.cz-eset__label {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.cz-eset__desc {
+  margin: 0;
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  line-height: 1.55;
+}
+
+.cz-eset__stat {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 2px var(--sp-2);
+  padding: 7px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--text) 3%, transparent);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+  animation: cz-eset-in 220ms cubic-bezier(.16, 1, .3, 1) both;
+  transition: border-color 180ms var(--ease-out), background-color 180ms var(--ease-out);
+}
+
+.cz-eset__stat.is-due {
+  border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+
+.cz-eset__stat-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-2);
+  min-width: 0;
+}
+
+.cz-eset__stat.is-due .cz-eset__stat-main {
+  color: var(--text);
+}
+
+.cz-eset__stat-main strong {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.cz-eset__stat.is-due .cz-eset__stat-main strong {
+  color: var(--accent);
+}
+
+.cz-eset__stat-sub,
+.cz-eset__stat-muted {
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.cz-eset__dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
+.cz-eset__acts {
+  display: flex;
+  padding-top: 2px;
+}
+
+.cz-eset__open.is-due {
+  border-color: color-mix(in srgb, var(--accent) 38%, transparent);
+  color: var(--accent);
+}
+
+.cz-eset__open.is-due:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+@keyframes cz-eset-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+[data-motion="reduce"] .cz-eset__stat {
+  animation: none;
+}
+
+/* 窄行里整段换行，不在词中间断开 */
+.cz-eset__stat-main, .cz-eset__stat-sub { white-space: nowrap; }

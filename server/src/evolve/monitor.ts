@@ -25,6 +25,8 @@ export interface MonitorOptions {
   config: () => { slowCallMs: number; severeCallMs: number; repeatCount: number };
   now?: () => number;
   onSignal?: (s: MonitorSignal) => void;
+  /** 是否开启运行监控（关闭时不记录、不落盘、不发信号；默认 true） */
+  enabled?: () => boolean;
 }
 
 /** 每个会话保留的记录条数 */
@@ -166,7 +168,17 @@ export class Monitor {
     return removed;
   }
 
+  private isEnabled(): boolean {
+    return this.opts.enabled ? this.opts.enabled() : true;
+  }
+
+  /** 关闭自我优化时丢弃内存里尚未结束的追踪，不落盘也不触发信号 */
+  discardOpen(): void {
+    this.open.clear();
+  }
+
   start(rec: Omit<ToolCallRecord, 'status' | 'startedAt'> & { startedAt?: number }): void {
+    if (!this.isEnabled()) return;
     const existing = this.open.get(rec.id);
     if (existing) {
       // 同一调用重复上报开始：只补上之前缺的命令
@@ -188,11 +200,16 @@ export class Monitor {
   }
 
   update(id: string, patch: { summary?: string }): void {
+    if (!this.isEnabled()) return;
     const o = this.open.get(id);
     if (o && patch.summary) o.rec.summary = clip(patch.summary, SUMMARY_MAX);
   }
 
   end(id: string, status: Exclude<ToolCallStatus, 'running'>, error?: string, at?: number): void {
+    if (!this.isEnabled()) {
+      this.open.delete(id);
+      return;
+    }
     const o = this.open.get(id);
     if (!o) return;
     this.open.delete(id);
@@ -214,15 +231,21 @@ export class Monitor {
     status: Exclude<ToolCallStatus, 'running'> = 'cancelled',
   ): void {
     if (!filter.jobId && !filter.sessionId && !filter.scope) return;
+    const enabled = this.isEnabled();
     for (const [id, { rec }] of [...this.open]) {
       if (filter.jobId && rec.jobId !== filter.jobId) continue;
       if (filter.sessionId && rec.sessionId !== filter.sessionId) continue;
       if (filter.scope && rec.scope !== filter.scope) continue;
-      this.end(id, status);
+      if (enabled) this.end(id, status);
+      else this.open.delete(id);
     }
   }
 
   jobEnd(rec: JobRecord): void {
+    if (!this.isEnabled()) {
+      this.scopes.delete(`job:${rec.jobId}`);
+      return;
+    }
     this.append(rec.sessionId, { ...rec, ...(rec.error ? { error: clip(rec.error, ERROR_MAX) } : {}) });
     this.scopes.delete(`job:${rec.jobId}`);
     const prev = this.delegations.get(rec.sessionId)?.find((d) => d.jobId === rec.jobId);
@@ -239,6 +262,7 @@ export class Monitor {
   }
 
   tick(): void {
+    if (!this.isEnabled()) return;
     const now = this.now();
     for (const o of this.open.values()) this.checkDuration(o, now - o.rec.startedAt);
     this.prune(now);
@@ -256,6 +280,7 @@ export class Monitor {
   }
 
   noteDelegateStart(sessionId: string, jobId: string, prompt: string): void {
+    if (!this.isEnabled()) return;
     const now = this.now();
     const words = promptWords(prompt);
     const list = (this.delegations.get(sessionId) ?? []).filter(
@@ -274,6 +299,7 @@ export class Monitor {
   }
 
   noteOrphans(o: OrphanProcess): void {
+    if (!this.isEnabled()) return;
     if (o.procs.length) this.orphanList.set(o.jobId, { ...o, procs: [...o.procs] });
     else this.orphanList.delete(o.jobId);
   }

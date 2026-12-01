@@ -2,7 +2,7 @@
 // 工作空间的选择在新会话的输入框左下角（WorkspaceMenu），不在侧栏里。
 // 批量操作放在各自区块的标题行上（悬停出现）：工作空间组头 = 删除这一组的全部会话；已删除标题 = 全部恢复 / 全部永久删除。
 // 受控组件，数据与回调全部来自 props；搜索词是纯界面状态，留在组件内。
-import { useState, type ReactNode } from 'react';
+import { useState } from 'react';
 import type { Account, DeletedSession, SessionSummary, Workspace } from '@cosyee/shared';
 import { Icon } from '../icons/Icon';
 import { AccountMenu } from './AccountMenu';
@@ -46,8 +46,6 @@ export interface SidebarProps {
   /** 已删除区头部的批量操作：当前显示的（搜索时只是匹配的）那些 id */
   onRestoreSessions: (ids: string[]) => void;
   onPurgeSessions: (ids: string[]) => void;
-  /** 底部账户栏里、账号菜单右边的额外按钮（如自我优化入口） */
-  footerActions?: ReactNode;
 }
 
 export function Sidebar({
@@ -69,7 +67,6 @@ export function Sidebar({
   onDeleteSessions,
   onRestoreSessions,
   onPurgeSessions,
-  footerActions,
 }: SidebarProps) {
   const [query, setQuery] = useState('');
   /** 被折叠的工作空间分组（路径）；默认全部展开。搜索时一律展开，免得匹配的会话被藏起来 */
@@ -186,7 +183,6 @@ export function Sidebar({
       {/* 底部账户栏 */}
       <div className="cz-sidebar__account">
         <AccountMenu account={account} version={accountVersion} remote={remote} />
-        {footerActions}
       </div>
       </div>
     </SessionCardProvider>

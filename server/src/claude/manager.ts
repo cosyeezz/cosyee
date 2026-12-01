@@ -30,7 +30,6 @@ import { readApiConfig } from '../accounts/api-config.js';
 import { DEFAULT_ID } from '../accounts/index.js';
 import { ClaudeSessionCollector } from '../ledger/collect/claudeSession.js';
 import { skillBase, toContextUsage } from '../context.js';
-import { DEFAULT_EVOLVE_SKILLS, EVOLVE_FULL_SKILL, LEGACY_EVOLVE_FULL_SKILL } from '../evolve/skill.js';
 import type { EvolveService } from '../evolve/service.js';
 import { TranscriptToolLoadCache } from '../toolLoad.js';
 import { listAllAgents, toSubagentTypeInfo } from '../delegate/agents.js';
@@ -193,9 +192,6 @@ export interface SkillStore {
   setMany(modes: Record<string, SkillMode>): void;
   /** 删掉某个 skill 的已存状态（skill 被移除后不再留条目） */
   remove(name: string): void;
-  /** 源码模式下参与自我优化的内置 skill 名单（可选，未传时走默认名单） */
-  getEvolve?(): string[];
-  setEvolve?(names: string[]): void;
 }
 
 /** MCP 服务器还在连接（pending）时，隔多久再采一次上下文、最多几次 */
@@ -1533,7 +1529,6 @@ export class Manager {
       agentDescriptions: desc.agents,
       sessionToolLoad,
       cachedDeferredTools: this.tools?.knownDeferred?.() ?? null,
-      evolveSkills: this.evolveSkills(),
       liveDisabled: Array.isArray(r.liveDisabled) ? r.liveDisabled : null,
       resetPending: r.resetPending === true,
       learnedToolTokens: this.learnedToolTokens.get(r.sessionId) ?? null,
@@ -1782,40 +1777,6 @@ export class Manager {
       this.contextCache.set(id, next);
       this.emit(id, { t: 'context', sessionId: id, usage: next });
     }
-  }
-
-  /** 当前参与自我优化问题记录的内置 skill 名单（源码与服务模式均可用，不含 cosyee:evolve） */
-  evolveSkills(): string[] {
-    const raw = this.skills?.getEvolve?.() ?? DEFAULT_EVOLVE_SKILLS;
-    return raw.filter((n) => n !== EVOLVE_FULL_SKILL && n !== LEGACY_EVOLVE_FULL_SKILL);
-  }
-
-  /**
-   * 开关某个内置 skill 的自我优化问题记录页脚（源码与服务模式均可用）：
-   * 保存名单 → 重渲染插件目录 → 更新每个会话缓存里该 skill 的 evolve 并推送给有订阅者的会话。
-   */
-  setEvolveSkill(name: string, on: boolean): string[] {
-    if (!isCosyeeSkill(name)) throw new HttpError(400, '只有内置 skill 支持自我优化');
-    if (name === EVOLVE_FULL_SKILL || name === LEGACY_EVOLVE_FULL_SKILL) {
-      throw new HttpError(400, `${EVOLVE_FULL_SKILL} 本身不参与自我优化`);
-    }
-    if (!this.skills?.setEvolve) throw new HttpError(500, '未启用 skill 自我优化设置');
-    const cur = (this.skills.getEvolve?.() ?? [...DEFAULT_EVOLVE_SKILLS]).filter(
-      (n) => n !== EVOLVE_FULL_SKILL && n !== LEGACY_EVOLVE_FULL_SKILL,
-    );
-    const next = on
-      ? (cur.includes(name) ? [...cur] : [...cur, name])
-      : cur.filter((n) => n !== name);
-    this.skills.setEvolve(next);
-    this.pluginDir?.();
-    for (const [id, usage] of this.contextCache) {
-      if (!usage.skills.some((s) => s.name === name)) continue;
-      const skills = usage.skills.map((s) => (s.name === name ? { ...s, evolve: on } : s));
-      const updated = { ...usage, skills };
-      this.contextCache.set(id, updated);
-      if (this.hasSubscribers(id)) this.emit(id, { t: 'context', sessionId: id, usage: updated });
-    }
-    return next;
   }
 
   /** 校验工具 / 子代理补丁（与 /api/tools、/api/agents、/api/subagents 保持一致） */

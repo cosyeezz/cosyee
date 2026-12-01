@@ -134,23 +134,6 @@ describe('toContextUsage', () => {
     ]);
   });
 
-  it('skills：仅源码模式（evolveSkills 非空）给 cosyee: skill 带 evolve，非内置与服务模式不带', () => {
-    const src = toContextUsage({}, 1, {
-      initSkills: ['cosyee:browser', 'cosyee:2fa', 'alpha'],
-      evolveSkills: ['cosyee:browser'],
-    });
-    const byName = Object.fromEntries(src.skills.map((s) => [s.name, s]));
-    expect(byName['cosyee:browser']?.evolve).toBe(true);
-    expect(byName['cosyee:2fa']?.evolve).toBe(false);
-    expect('evolve' in byName['alpha']!).toBe(false);
-
-    const svc = toContextUsage({}, 1, {
-      initSkills: ['cosyee:browser', 'cosyee:2fa', 'alpha'],
-      evolveSkills: null,
-    });
-    for (const s of svc.skills) expect('evolve' in s).toBe(false);
-  });
-
   it('skills：磁盘上的 skill 一并列出（含已关闭 / 还没加载的），标出能否移除；刚移除的藏起来', () => {
     const disk = [
       { name: 'mine', source: 'userSettings' as const, dir: '/u/mine', removable: true },
