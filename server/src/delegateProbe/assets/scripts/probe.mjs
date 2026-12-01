@@ -584,7 +584,10 @@ async function probeCodebuddy(ctx) {
     if (req.method === 'POST') {
       let json = null;
       try { json = JSON.parse(raw); } catch { /* ignore */ }
-      if (json && (Array.isArray(json.tools) || Array.isArray(json.messages))) {
+      // 标题生成等辅助请求会先于主请求（interactionType=prompt）到达，跳过它们只抓主请求
+      const interaction = String(json?.extra_vars?.interactionType ?? '');
+      const isAux = /title|summar|compact|suggest/i.test(interaction);
+      if (json && !isAux && (Array.isArray(json.tools) || Array.isArray(json.messages))) {
         resolveCap(json);
       }
       res.writeHead(400, { 'Content-Type': 'application/json' });
