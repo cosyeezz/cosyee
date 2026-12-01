@@ -48,7 +48,7 @@ export const TOOL_CATALOG: Record<string, ToolInfo> = {
   ListPeers: { purpose: '列出可通过 SendMessage 通信的子智能体与协作同伴（ListAgents 的旧名）。' },
   SubagentHandback: { purpose: '供子智能体将最终结果交还给父会话。' },
   Workflow: { purpose: '在后台运行确定性的 JavaScript 工作流脚本，编排多个子智能体协作。', note: '仅在启用工作流功能时用到。' },
-  mcp__cosyee__delegate: { purpose: 'Cosyee 自带：把任务交给委派智能体（按名字选 Explore / Plan / general-purpose 或自定义智能体）在同一目录里完成，默认后台、可并行，做完收到只带 result_id 的通知。', note: '需要本机装好可用的委派后端（Claude / Antigravity / Codex / Pi）并已登录。停用后新启动的会话不再注册它（也不往系统提示词里加它的用法）；重新启用后要等会话进程重启才回来。' },
+  mcp__cosyee__delegate: { purpose: 'Cosyee 自带：把任务交给委派智能体（按名字选择代理类型）在同一目录里完成，默认后台、可并行，做完收到只带 result_id 的通知。', note: '需要本机装好可用的委派后端（Claude / Antigravity / Codex / Pi）并已登录。停用后新启动的会话不再注册它（也不往系统提示词里加它的用法）；重新启用后要等会话进程重启才回来。' },
   mcp__cosyee__delegate_agents: { purpose: 'Cosyee 自带：列出可委派的智能体（名字与说明），可按关键词过滤；只读。', note: '依赖 delegate；平时不常驻，模型需要时经 ToolSearch 加载。' },
   mcp__cosyee__delegate_send: { purpose: 'Cosyee 自带：给已有的委派任务追加消息（steer 立即插话 / queue 排到当前这轮之后）；任务已结束时会在后台接着跑。', note: '依赖 delegate。停用后新启动的会话里模型不能再给委派任务追加消息。' },
   mcp__cosyee__delegate_stop: { purpose: 'Cosyee 自带：停止一个正在运行的委派任务。', note: '依赖 delegate。停用后模型不能自己停掉委派任务（你仍可在界面上点停止）。' },

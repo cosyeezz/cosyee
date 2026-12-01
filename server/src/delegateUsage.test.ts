@@ -384,7 +384,7 @@ describe('DelegateJobs + DelegateRecorder + 历史接口', () => {
 
     await jobs.callTool(
       'delegate',
-      { prompt: '检查文件', run_in_background: false },
+      { agent: 'general-purpose', prompt: '检查文件', run_in_background: false },
       { cwd, backend: stubBackend, agents: { cwd, configDir: tmp, disabled: [] } },
       TOOL_USE_ID,
       new AbortController().signal,
@@ -615,7 +615,7 @@ describe('DelegateJobs 用量页脚与进度提醒', () => {
   const done = (usage?: Json) => ({ stopReason: 'end_turn', response: 'ok', sessionId: 's1', toolCalls: 1, ...(usage ? { usage } : {}) });
   const pt = (id: string, over: Partial<CachePoint> = {}): CachePoint => ({ id, turn: 0, input: 0, create: 0, read: 0, rate: 0, output: 0, ...over });
   const call = async (jobs: DelegateJobs, background = false): Promise<string> =>
-    (await jobs.callTool('delegate', { description: '查 日志', prompt: 'p', run_in_background: background }, ctx, 'toolu_u', new AbortController().signal))
+    (await jobs.callTool('delegate', { agent: 'general-purpose', description: '查 日志', prompt: 'p', run_in_background: background }, ctx, 'toolu_u', new AbortController().signal))
       .content[0].text;
   const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 

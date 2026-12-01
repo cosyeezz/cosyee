@@ -193,7 +193,9 @@ describe('delegate/routes.ts 路线计算', () => {
     expect(delegateAvailability(onQuota, deps)).toEqual({ ok: true });
 
     // 还没选默认路线
-    expect(routeStatus(DEFAULT_SUBAGENTS, deps)).toEqual({ default: { ok: false, reason: '还没有选择委派账号' } });
+    expect(routeStatus({ mode: 'native', native: { model: 'sonnet', effort: 'medium' }, delegate: { default: null } }, deps)).toEqual({
+      default: { ok: false, reason: '还没有选择委派账号' },
+    });
   });
 
   it('routeDefaults：自有路线放 agents[name]，默认路线放顶层，Claude 附带 parentModel/parentEffort', () => {

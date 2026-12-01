@@ -207,7 +207,7 @@ process.stdin.on('end', () => {
     // 1. claude 首次启动失败，未拿到 sessionId
     const r1 = await jobs.callTool(
       'delegate',
-      { description: 'd', prompt: 'p1', run_in_background: false },
+      { agent: 'general-purpose', description: 'd', prompt: 'p1', run_in_background: false },
       { cwd: tmp, backend: claudeB, backendFor, agents: baseScope },
       't1',
       new AbortController().signal,
@@ -633,7 +633,7 @@ process.stdin.on('end', () => {
     // 1. 新建任务走 claude，随后切换默认后端为 agy，delegate_send 仍找回 claude 并传 --resume
     const r1 = await jobs.callTool(
       'delegate',
-      { description: 'first', prompt: 'STEP1', run_in_background: false },
+      { agent: 'general-purpose', description: 'first', prompt: 'STEP1', run_in_background: false },
       { cwd: tmp, backend: claudeB, backendFor, agents: scope },
       'tu-1',
       new AbortController().signal,
@@ -672,7 +672,7 @@ process.stdin.on('end', () => {
     // 3. 后台任务被 delegate_stop 停止：不发通知，重复 stop 安全返回
     const rHang = await jobs.callTool(
       'delegate',
-      { description: 'hang', prompt: 'SLOW_HANG', run_in_background: true },
+      { agent: 'general-purpose', description: 'hang', prompt: 'SLOW_HANG', run_in_background: true },
       { cwd: tmp, backend: claudeB, backendFor, agents: scope },
       'tu-hang',
       new AbortController().signal,
@@ -691,7 +691,7 @@ process.stdin.on('end', () => {
     // 4. 运行中 steer 打断并带 --resume 重跑
     const rSteer = await jobs.callTool(
       'delegate',
-      { description: 'steer', prompt: 'SLOW_HANG', run_in_background: true },
+      { agent: 'general-purpose', description: 'steer', prompt: 'SLOW_HANG', run_in_background: true },
       { cwd: tmp, backend: claudeB, backendFor, agents: scope },
       'tu-st',
       new AbortController().signal,
@@ -723,7 +723,7 @@ process.stdin.on('end', () => {
     });
     await timeoutJobs.callTool(
       'delegate',
-      { description: 'timeout', prompt: 'SLOW_HANG', run_in_background: true },
+      { agent: 'general-purpose', description: 'timeout', prompt: 'SLOW_HANG', run_in_background: true },
       { cwd: tmp, backend: claudeB, backendFor, agents: scope },
       'tu-to',
       new AbortController().signal,
@@ -774,7 +774,7 @@ process.stdin.on('end', () => {
     // 1. 新建：general-purpose
     const r1 = await jobs.callTool(
       'delegate',
-      { description: 'first', prompt: 'p1', run_in_background: false },
+      { agent: 'general-purpose', description: 'first', prompt: 'p1', run_in_background: false },
       { cwd: ws, backend: stubBackend, agents: scope },
       'tu-1',
       new AbortController().signal,
@@ -858,28 +858,43 @@ process.stdin.on('end', () => {
       ctx: () => ({ cwd: ws, backend: stubBackend, agents: { configDir: '', cwd: ws, disabled } }),
     });
 
-    const delegateDesc = async () => {
+    const delegateAgentDesc = async () => {
       const res = await mcp.handle({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
-      return (res.result.tools as { name: string; description: string }[]).find((t) => t.name === 'delegate')!.description;
+      const tool = (res.result.tools as { name: string; inputSchema: { properties: { agent: { description: string } } } }[]).find(
+        (t) => t.name === 'delegate',
+      )!;
+      return tool.inputSchema.properties.agent.description;
     };
 
-    // 1. 初始无自定义智能体
-    expect(await delegateDesc()).not.toContain('Others:');
+    // 1. 初始列出三个核心类型
+    const d0 = await delegateAgentDesc();
+    expect(d0).toContain('- research:');
+    expect(d0).toContain('- verify:');
+    expect(d0).toContain('- implement:');
+    expect(d0).toContain('Other agents: see delegate_agents.');
 
-    // 2. 运行中新增磁盘自定义智能体 -> 立即出现在 tools/list
+    // 2. 磁盘同名覆盖 research -> 描述立即更新
     fs.mkdirSync(agentsDir, { recursive: true });
-    const mdPath = path.join(agentsDir, 'hot-agent.md');
-    fs.writeFileSync(mdPath, ['---', 'name: hot-agent', 'description: Hot loaded agent', '---', 'Body'].join('\n'));
-    expect(await delegateDesc()).toContain('Others: hot-agent.');
+    const mdPath = path.join(agentsDir, 'research.md');
+    fs.writeFileSync(mdPath, ['---', 'name: research', 'description: Custom research override', '---', 'Body'].join('\n'));
+    expect(await delegateAgentDesc()).toContain('- research: Custom research override');
 
-    // 3. 禁用该智能体 -> 从 tools/list 消失
-    disabled = ['hot-agent'];
-    expect(await delegateDesc()).not.toContain('hot-agent');
+    // 3. 禁用 research -> 从 agent 参数说明消失
+    disabled = ['research'];
+    const dOff = await delegateAgentDesc();
+    expect(dOff).not.toContain('- research:');
+    expect(dOff).toContain('- verify:');
+    expect(dOff).toContain('- implement:');
 
-    // 4. 重新启用 -> 恢复；删除磁盘文件 -> 再次消失
+    // 4. 全部禁用三个核心类型 -> 降级为简短说明
+    disabled = ['research', 'verify', 'implement'];
+    expect(await delegateAgentDesc()).toBe(
+      'Which agent runs it, by name. Required for a new task (no default); omit when continuing with conversation_id to keep its agent. See delegate_agents for the available agents.',
+    );
+
+    // 5. 恢复并删除覆盖 -> 回到内置描述
     disabled = [];
-    expect(await delegateDesc()).toContain('Others: hot-agent.');
     fs.unlinkSync(mdPath);
-    expect(await delegateDesc()).not.toContain('hot-agent');
+    expect(await delegateAgentDesc()).toContain('- research: Read-only investigation:');
   });
 });

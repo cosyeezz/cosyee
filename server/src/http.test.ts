@@ -12,7 +12,7 @@ import { VideoFailure, type VideoApi } from './video/api.js';
 import { PlatformGate } from './video/gate.js';
 import type { BrowserCookie, BrowserManager } from './browser/manager.js';
 import type { VideoJobView, VideoSettings, VideoStatus } from '@cosyee/shared';
-import { DEFAULT_VIDEO_SETTINGS } from '@cosyee/shared';
+import { DEFAULT_SUBAGENTS, DEFAULT_VIDEO_SETTINGS } from '@cosyee/shared';
 import { type Command, revealFileCommand } from './reveal.js';
 import { type RunningServer, startServer } from './server.js';
 import { HttpError } from './workspaces.js';
@@ -96,11 +96,7 @@ describe('REST', () => {
     const post = (b: unknown) => fetch(url, { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify(b) });
     const get = async () => (await fetch(url, { headers: auth })).json() as Promise<any>;
     const init = await get();
-    expect(init.config).toEqual({
-      mode: 'native',
-      native: { model: 'sonnet', effort: 'medium' },
-      delegate: { default: null },
-    });
+    expect(init.config).toEqual(DEFAULT_SUBAGENTS);
     expect(Array.isArray(init.accounts)).toBe(true);
     expect(init.routeFallbacks).toEqual({});
     expect(init.effective).toBe('native');
@@ -219,8 +215,11 @@ describe('REST', () => {
       const init = (await (await fetch(url)).json()) as any;
       expect(init.config).toEqual({
         mode: 'delegate',
-        native: { model: 'opus', effort: 'high' },
-        delegate: { default: { backend: 'agy', group: 'agy', model: 'gemini-4-neon', effort: 'low' } },
+        native: { model: 'opus', effort: 'high', agents: DEFAULT_SUBAGENTS.native.agents },
+        delegate: {
+          default: { backend: 'agy', group: 'agy', model: 'gemini-4-neon', effort: 'low' },
+          agents: DEFAULT_SUBAGENTS.delegate.agents,
+        },
       });
       // 并发连续切换，验证不损坏 state.json 且 GET 与磁盘一致
       const mk = (mode: 'native' | 'delegate', backend: 'claude' | 'agy' = 'claude') => ({

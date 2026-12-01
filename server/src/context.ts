@@ -3,7 +3,7 @@
 import { DELEGATE_AUX_TOOL_NAMES, DELEGATE_TOOL_NAME, DELEGATE_TOOLS, MCP_SERVER, REQUEST_COMPACTION_TOOL } from './delegate/mcp.js';
 import type { DiskSkill } from './skillsDisk.js';
 import { allocateLargestRemainder, classifyTools, STATIC_DEFERRED_TOOLS, type TranscriptToolState, weightOfTool } from './toolLoad.js';
-import { compareSkills, isCosyeeSkill, skillBase, type ContextMcpServer, type ContextSkill, type ContextUsage, type SkillMode, type SubagentMode, type ToolLoadEntry, type ToolLoadSource, type ToolTokenEntry } from '@cosyee/shared';
+import { compareSkills, correctAgentTokens, isCosyeeSkill, skillBase, type ContextMcpServer, type ContextSkill, type ContextUsage, type SkillMode, type SubagentMode, type ToolLoadEntry, type ToolLoadSource, type ToolTokenEntry } from '@cosyee/shared';
 
 type Raw = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 
@@ -29,6 +29,8 @@ export interface ContextExtra {
   disabledTools?: string[] | null;
   /** Cosyee 保存的已关闭智能体（按模式分开） */
   disabledAgents?: Record<SubagentMode, readonly string[]> | null;
+  /** 本会话当前运行模式下实际生效的已关闭智能体名单（用于修正 Custom agents 统计；缺省时回退到 disabledAgents 对应模式） */
+  sessionDisabledAgents?: readonly string[] | null;
   /** Cosyee 保存的「原生子代理」开关 */
   nativeAgents?: boolean | null;
   /** 内置工具名（init.tools 去掉 mcp__ 工具） */
@@ -500,7 +502,7 @@ export function toContextUsage(raw: Raw, at: number = Date.now(), extra: Context
   const untilAutocompact =
     raw.isAutoCompactEnabled === false || typeof threshold !== 'number' ? null : Math.max(0, threshold - used);
 
-  return {
+  const usage: ContextUsage = {
     usedTokens: used,
     totalTokens: max,
     percent: addedBackTotal > 0 ? (max > 0 ? (used / max) * 100 : 0) : typeof raw.percentage === 'number' ? raw.percentage : max > 0 ? (used / max) * 100 : 0,
@@ -529,4 +531,10 @@ export function toContextUsage(raw: Raw, at: number = Date.now(), extra: Context
     ...(extra.resetPending ? { resetPending: true } : {}),
     at,
   };
+  if (typeof extra.nativeAgents === 'boolean') {
+    const mode: SubagentMode = extra.nativeAgents ? 'native' : 'delegate';
+    const disabled = extra.sessionDisabledAgents ?? extra.disabledAgents?.[mode] ?? [];
+    return correctAgentTokens(usage, { delegate: !extra.nativeAgents, disabledAgents: disabled });
+  }
+  return usage;
 }

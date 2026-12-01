@@ -38,6 +38,8 @@ export interface PersistedState {
   knownDeferredTools: string[];
   /** 被关闭的智能体名（全局）：以 Agent(名字) 并入 permissions.deny 下发 */
   disabledAgents: string[];
+  /** 已执行过的子代理出厂预设迁移版本号（< 1 时给各 profile 补齐默认预设） */
+  subagentPresets?: number;
   /**
    * 自动压缩窗口（全局，token 数）：经 --settings env.CLAUDE_CODE_AUTO_COMPACT_WINDOW 下发，运行中经 apply_flag_settings；
    * null = 不覆盖（沿用 ~/.claude/settings.json 或 CLI 默认）
@@ -384,10 +386,28 @@ export function migrateSubagents(raw: Record<string, unknown>, opts?: RouteSanit
 const MODEL_ID_RE = /^[A-Za-z0-9._\[\]-]{1,100}$/;
 const IDENTITY_HASH_RE = /^[0-9a-f]{64}$/;
 
+/** 补齐出厂子代理预设中缺少的键（已有键原样保留） */
+function applySubagentPresets(cfg: SubagentConfig): void {
+  const defNative = DEFAULT_SUBAGENTS.native.agents;
+  if (defNative) {
+    const na = (cfg.native.agents ??= {});
+    for (const [k, v] of Object.entries(defNative)) {
+      if (!(k in na)) na[k] = { ...v };
+    }
+  }
+  const defDelegate = DEFAULT_SUBAGENTS.delegate.agents;
+  if (defDelegate) {
+    const da = (cfg.delegate.agents ??= {});
+    for (const [k, v] of Object.entries(defDelegate)) {
+      if (!(k in da)) da[k] = { ...v };
+    }
+  }
+}
+
 function emptyState(): PersistedState {
   const subagents = structuredClone(DEFAULT_SUBAGENTS);
   const profiles = ToolProfiles.migrate({ subagents, disabledTools: [], disabledAgents: [] });
-  return { workspaces: [], current: null, unread: {}, defaults: null, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveSkills: [...DEFAULT_EVOLVE_SKILLS], sessionConfigs: {}, forks: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, mode: 'switch', sessions: {} }, delegateDefaultAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {} };
+  return { workspaces: [], current: null, unread: {}, defaults: null, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveSkills: [...DEFAULT_EVOLVE_SKILLS], sessionConfigs: {}, forks: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 1, compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, mode: 'switch', sessions: {} }, delegateDefaultAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {} };
 }
 
 function entries(v: unknown): [string, Record<string, unknown>][] {
@@ -590,6 +610,13 @@ function sanitize(raw: unknown): PersistedState {
   s.currentProfile = migratedProfiles.currentProfile;
   s.legacyProfile = migratedProfiles.legacyProfile;
   s.sessionProfiles = migratedProfiles.sessionProfiles;
+  const presetsVer = typeof o.subagentPresets === 'number' && Number.isFinite(o.subagentPresets) ? o.subagentPresets : 0;
+  if (presetsVer < 1) {
+    for (const prof of Object.values(s.toolProfiles)) {
+      applySubagentPresets(prof.subagents);
+    }
+  }
+  s.subagentPresets = Math.max(presetsVer, 1);
   // 旧平铺字段保持为当前快照的镜像，兼容旧版客户端直接读取 state.json
   const curProf = migratedProfiles.toolProfiles[migratedProfiles.currentProfile]!;
   s.subagents = structuredClone(curProf.subagents);

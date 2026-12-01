@@ -39,7 +39,8 @@ describe('后台委派：启动', () => {
   it('回执（DELEGATE_BG_MARKER）不结束子代理，也不当回答', () => {
     const s = play([user('x'), call(), bgResult()]);
     const run = runOf(s);
-    expect(run).toMatchObject({ status: 'running', background: true, delegate: true, subagentType: 'general-purpose' });
+    expect(run).toMatchObject({ status: 'running', background: true, delegate: true });
+    expect(run.subagentType).toBeUndefined();
     expect(run.turn.answer).toBe('');
     expect(run.turn.status).not.toBe('done');
   });

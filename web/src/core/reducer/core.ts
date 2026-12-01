@@ -457,7 +457,7 @@ function addSubagent(d: Draft, id: string, input: unknown, delegate = false): vo
     },
   };
   if (delegate) run.delegate = true;
-  const st = delegate ? (str(o.agent) || 'general-purpose') : str(o.subagent_type);
+  const st = delegate ? str(o.agent) : str(o.subagent_type);
   if (st) run.subagentType = st;
   applyRunParams(run, o);
   d.turn.subagents.push(run);

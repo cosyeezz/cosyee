@@ -1540,7 +1540,7 @@ export function MainApp() {
       {/* 上下文栏收起时右侧留白里浮出上下文占用和几张图（留白够宽才出现）；窄屏用抽屉，不显示 */}
       <ChartRail
         open={ctxCollapsed && !narrow}
-        usage={sel && view?.id === sel.id ? view.context : null}
+        usage={overlayUsage}
         cache={sel && view?.id === sel.id ? view.conv.meta.cache : undefined}
         turns={sel && view?.id === sel.id ? view.conv.turns : undefined}
         compactions={sel && view?.id === sel.id ? view.conv.meta.compactions : undefined}

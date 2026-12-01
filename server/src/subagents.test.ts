@@ -42,7 +42,7 @@ const cfgOf = (mode: SubagentConfig['mode'], overrides: Partial<SubagentConfig> 
 });
 
 const delegateCfg = (backend: 'claude' | 'agy'): SubagentConfig =>
-  cfgOf('delegate', { delegate: { default: routeOf(backend) } });
+  cfgOf('delegate', { delegate: { ...structuredClone(DEFAULT_SUBAGENTS.delegate), default: routeOf(backend) } });
 
 describe('StateStore 老配置迁移与健壮性', () => {
   it('只有 agentModels：保留 native 模型，mode 默认 native，不丢其它状态', async () => {
@@ -65,8 +65,8 @@ describe('StateStore 老配置迁移与健壮性', () => {
     const store = new StateStore(file);
     expect(store.state.subagents).toEqual({
       mode: 'native',
-      native: { model: 'opus', effort: 'high' },
-      delegate: { default: null },
+      native: { model: 'opus', effort: 'high', agents: DEFAULT_SUBAGENTS.native.agents },
+      delegate: { default: null, agents: DEFAULT_SUBAGENTS.delegate.agents },
     });
     // 其它用户数据完整保留
     expect(store.state.workspaces).toEqual([{ path: dir, name: 'ws' }]);
@@ -84,6 +84,66 @@ describe('StateStore 老配置迁移与健壮性', () => {
 
     const reloaded = new StateStore(file);
     expect(reloaded.state.subagents).toEqual(store.state.subagents);
+  });
+
+  it('出厂预设迁移：只补缺少的键、保留已有路线、只跑一次（删掉后不再补回）', async () => {
+    const dir = mkTmp();
+    const file = path.join(dir, 'presets.json');
+    const customExplore = { model: 'opus', effort: 'low' } as const;
+    const customResearch = { backend: 'agy', group: 'agy', model: 'gemini-4-neon', effort: 'low' } as const;
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        toolProfiles: {
+          p0: {
+            subagents: {
+              mode: 'delegate',
+              native: { model: 'sonnet', effort: 'medium', agents: { Explore: customExplore } },
+              delegate: {
+                default: routeOf('claude'),
+                agents: { research: customResearch, custom: routeOf('agy', 'gemini-4-pro', 'high') },
+              },
+            },
+            disabledTools: [],
+            disabledAgents: { native: [], delegate: [] },
+          },
+        },
+        currentProfile: 'p0',
+      }),
+    );
+
+    const store = new StateStore(file);
+    expect(store.state.subagentPresets).toBe(1);
+    const p0 = store.state.toolProfiles.p0!.subagents;
+    // 已有的键保持原样，缺少的键补齐
+    expect(p0.native.agents).toEqual({
+      Explore: customExplore,
+      Plan: { model: 'opus', effort: 'high' },
+      'general-purpose': { model: 'sonnet', effort: 'high' },
+    });
+    expect(p0.delegate.agents).toEqual({
+      research: customResearch,
+      custom: routeOf('agy', 'gemini-4-pro', 'high'),
+      verify: { backend: 'claude', group: 'claude', model: 'haiku', effort: 'high' },
+      implement: { backend: 'claude', group: 'claude', model: 'sonnet', effort: 'high' },
+    });
+    // 删除一条预设并落盘后，再次加载不会补回
+    delete p0.delegate.agents!.verify;
+    delete p0.native.agents!.Plan;
+    store.state.subagents = structuredClone(p0);
+    store.save();
+    await store.idle();
+
+    const reloaded = new StateStore(file);
+    expect(reloaded.state.subagentPresets).toBe(1);
+    expect(reloaded.state.toolProfiles.p0!.subagents.delegate.agents?.verify).toBeUndefined();
+    expect(reloaded.state.toolProfiles.p0!.subagents.native.agents?.Plan).toBeUndefined();
+    expect(reloaded.state.toolProfiles.p0!.subagents.delegate.agents?.implement).toEqual({
+      backend: 'claude',
+      group: 'claude',
+      model: 'sonnet',
+      effort: 'high',
+    });
   });
 
   it('旧 state.json 自动迁移出 toolProfiles，已有 toolProfiles 时保留并镜像到旧字段', async () => {
@@ -218,10 +278,10 @@ describe('StateStore 老配置迁移与健壮性', () => {
     const dir = mkTmp();
     const file = path.join(dir, 'state.json');
     const current = cfgOf('delegate', {
-      native: { model: 'haiku', effort: 'low' },
+      native: { model: 'haiku', effort: 'low', agents: structuredClone(DEFAULT_SUBAGENTS.native.agents) },
       delegate: {
         default: routeOf('claude', 'opus', 'max'),
-        agents: { Explore: routeOf('agy', 'gemini-4-neon', 'medium') },
+        agents: { ...structuredClone(DEFAULT_SUBAGENTS.delegate.agents), Explore: routeOf('agy', 'gemini-4-neon', 'medium') },
       },
     });
     fs.writeFileSync(

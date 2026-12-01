@@ -1499,6 +1499,7 @@ export class Manager {
     const hasAgents = !!(this.tools?.agents || this.customProfiles);
     const hasSubagents = !!(this.subagents || this.customProfiles);
     const modes = this.skills ? this.skillModes(r.sessionId, r.cwd) : null;
+    const runningMode = hasSubagents ? r.runningSubagent(this.denyList(sessionProfile)) : null;
     const usage = toContextUsage(raw, Date.now(), {
       initSkills: this.initSkills.get(r.sessionId) ?? this.initSkillsByCwd.get(r.cwd) ?? null,
       overrides: eff && typeof eff === 'object' ? (eff as Record<string, unknown>) : null,
@@ -1511,7 +1512,8 @@ export class Manager {
       disabledAgents: hasAgents
         ? { native: [...cur.profile.disabledAgents.native], delegate: [...cur.profile.disabledAgents.delegate] }
         : null,
-      nativeAgents: hasSubagents ? r.runningSubagent(this.denyList(sessionProfile)) === 'native' : null,
+      sessionDisabledAgents: runningMode !== null ? [...sessionProfile.disabledAgents[runningMode]] : null,
+      nativeAgents: runningMode !== null ? runningMode === 'native' : null,
       tools: this.initTools.get(r.sessionId) ?? this.tools?.known?.() ?? null,
       slashCommands: this.initSlash.get(r.sessionId) ?? this.initSlashByCwd.get(r.cwd) ?? (init?.commandNames.length ? init.commandNames : null),
       compactWindow: this.compactWindow?.get() ?? null,

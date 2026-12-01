@@ -101,7 +101,13 @@ describe('CosyeeMcp', () => {
     jsonrpc: '2.0',
     id,
     method: 'tools/call',
-    params: { name, arguments: name === 'delegate' ? { run_in_background: false, ...args } : args },
+    params: {
+      name,
+      arguments:
+        name === 'delegate'
+          ? { run_in_background: false, ...(!('conversation_id' in args) && !('agent' in args) ? { agent: 'general-purpose' } : {}), ...args }
+          : args,
+    },
   });
 
   it('initialize / tools/list：5 个工具全部 readOnlyHint，delegate_agents 无 alwaysLoad，无后端品牌字样，不含自定义正文与描述', async () => {
@@ -143,13 +149,27 @@ describe('CosyeeMcp', () => {
     expect(props).not.toHaveProperty('effort');
 
     const serialized = JSON.stringify(tools);
-    expect(serialized).toContain('Others: secret-auditor.');
     expect(serialized).not.toContain('UNIQUE_CUSTOM_DESCRIPTION_TEXT');
     expect(serialized).not.toContain('UNIQUE_CUSTOM_BODY_TEXT');
     expect(serialized).not.toMatch(/Antigravity|Gemini|\bagy\b/i);
 
-    // 没有自定义智能体时不含 Others:
-    expect(delegateTool(BUILTIN_AGENTS).description).not.toContain('Others:');
+    // agent 参数说明只列已启用的 research / verify / implement
+    expect(props.agent.description).toContain('- research:');
+    expect(props.agent.description).toContain('- verify:');
+    expect(props.agent.description).toContain('- implement:');
+    expect(props.agent.description).toContain('Other agents: see delegate_agents.');
+    expect(props.agent.description).not.toContain('secret-auditor');
+    expect(byName.get('delegate')!.inputSchema.required).toEqual(['description', 'prompt']);
+
+    // 部分启用 / 全部关闭三个核心类型
+    const onlyVerify = delegateTool(BUILTIN_AGENTS.filter((a) => a.name !== 'research' && a.name !== 'implement')).inputSchema.properties.agent.description;
+    expect(onlyVerify).not.toContain('- research:');
+    expect(onlyVerify).toContain('- verify:');
+    expect(onlyVerify).not.toContain('- implement:');
+    const noneCore = delegateTool(BUILTIN_AGENTS.filter((a) => !['research', 'verify', 'implement'].includes(a.name))).inputSchema.properties.agent.description;
+    expect(noneCore).toBe(
+      'Which agent runs it, by name. Required for a new task (no default); omit when continuing with conversation_id to keep its agent. See delegate_agents for the available agents.',
+    );
 
     expect(DELEGATE_TOOLS).toHaveLength(5);
     expect(DELEGATE_TOOL_NAMES).toEqual([
@@ -285,7 +305,7 @@ describe('CosyeeMcp', () => {
       agents: BUILTIN_AGENTS,
       ctx: () => makeCtx({ defaults: agy }),
     });
-    const args = { description: 'd', prompt: 'p', run_in_background: false };
+    const args = { agent: 'general-purpose', description: 'd', prompt: 'p', run_in_background: false };
     await mcp.handle({ ...call(args), params: { name: 'delegate', arguments: args, _meta: { 'claudecode/toolUseId': 'toolu_1' } } });
     expect(run.mock.calls[0]![0]).toMatchObject({ defaults: { model: 'neon', effort: null } });
     // 实际路线：开始时按设置报一次，确定实际模型后再报一次（只给前端显示 / 落盘，与过程事件分开）
@@ -311,7 +331,7 @@ describe('CosyeeMcp', () => {
     const evs: Json[] = [];
     const jobs = new DelegateJobs({ run, git: noGit, onEvents: (e) => evs.push(...e) });
     const mcp = new CosyeeMcp({ jobs, agents: BUILTIN_AGENTS, ctx: () => makeCtx({ account: { id: 'acc-a' } as any }) });
-    const args = { description: 'd', prompt: 'p', run_in_background: false };
+    const args = { agent: 'general-purpose', description: 'd', prompt: 'p', run_in_background: false };
     await mcp.handle({ ...call(args), params: { name: 'delegate', arguments: args, _meta: { 'claudecode/toolUseId': 'toolu_2' } } });
     const routes = evs.filter((e) => e.subtype === 'cosyee_delegate_route').map((e) => e.account_id);
     expect(routes).toEqual(['default', 'acc-b']);
@@ -403,7 +423,7 @@ describe('DelegateJobs', () => {
     const tool = (name: string, args: Json, toolUseId = 'toolu_1', signal = sig(), customCtx = ctx) =>
       jobs.callTool(name, args, customCtx, toolUseId, signal);
     const bg = (toolUseId = 'toolu_1', customCtx = ctx) =>
-      tool('delegate', { description: '写测试', prompt: 'do it' }, toolUseId, sig(), customCtx);
+      tool('delegate', { agent: 'general-purpose', description: '写测试', prompt: 'do it' }, toolUseId, sig(), customCtx);
     return { ...f, evs, finished, changes, jobs, tool, bg };
   };
 
@@ -552,7 +572,7 @@ describe('DelegateJobs', () => {
         backend: { ...makeFakeBackend(), id: 'codebuddy' },
       });
       const s = setup();
-      const run = (skills: unknown, ctx = skillCtx) => s.tool('delegate', { description: 'd', prompt: 'p', skills }, 'toolu_1', sig(), ctx);
+      const run = (skills: unknown, ctx = skillCtx) => s.tool('delegate', { agent: 'general-purpose', description: 'd', prompt: 'p', skills }, 'toolu_1', sig(), ctx);
 
       const unknown = await run(['needs-mcp', 'ghost', 'phantom']);
       expect(unknown.isError).toBe(true);
@@ -906,7 +926,7 @@ describe('DelegateJobs', () => {
 
   it('files_changed 页脚：收集 edit/delete/move 路径，无变更省略，超过 20 个截断并附 (+N more)', async () => {
     const s = setup();
-    const p = s.tool('delegate', { description: '改文件', prompt: 'edit', run_in_background: false });
+    const p = s.tool('delegate', { agent: 'general-purpose', description: '改文件', prompt: 'edit', run_in_background: false });
     await until(() => s.calls.length === 1);
     const upd = (u: Json) => s.calls[0]!.o.onUpdate?.(u);
     // 读操作不计入
@@ -938,7 +958,36 @@ describe('DelegateJobs', () => {
     }
   });
 
-  it('计划模式（ctx.readOnly）：拒绝可写智能体及续聊，放行内置 Explore / Plan', async () => {
+  it('新任务缺少 agent 报错并列出可用类型；续接不传 agent 沿用原类型', async () => {
+    const s = setup();
+    const miss = await s.tool('delegate', { description: 'd', prompt: 'p' });
+    expect(miss.isError).toBe(true);
+    expect(text(miss)).toContain('agent is required for a new task. Available agents:');
+    expect(text(miss)).toContain('- research:');
+    expect(text(miss)).toContain('- verify:');
+    expect(text(miss)).toContain('- implement:');
+
+    const blank = await s.tool('delegate', { description: 'd', prompt: 'p', agent: '   ' });
+    expect(blank.isError).toBe(true);
+    expect(text(blank)).toContain('agent is required for a new task.');
+
+    // 先用 research 启动并完成，再带 conversation_id 不传 agent 续接，沿用 research
+    const ok = await s.tool('delegate', { description: 'd', prompt: 'p1', agent: 'research' }, 'toolu_r1');
+    expect(ok.isError).toBeUndefined();
+    const cid = s.jobs.list()[0]!.conversationId;
+    await until(() => s.calls.length === 1);
+    expect(s.calls[0]!.o.agentReadOnly).toBe(true);
+    s.calls[0]!.finish('found');
+    await until(() => s.finished.length === 1);
+
+    const cont = await s.tool('delegate', { description: 'd2', prompt: 'p2', conversation_id: cid }, 'toolu_r2');
+    expect(cont.isError).toBeUndefined();
+    await until(() => s.calls.length === 2);
+    expect(s.calls[1]!.o.agentReadOnly).toBe(true);
+    s.calls[1]!.finish('more');
+  });
+
+  it('计划模式（ctx.readOnly）：拒绝可写智能体（含 implement）及续聊，放行内置 Explore / Plan / research / verify', async () => {
     const idStore = new Map<string, DelegateIdRecord>();
     const ids = {
       saveId: async (id: string, rec: DelegateIdRecord) => void idStore.set(id, { ...rec }),
@@ -947,10 +996,10 @@ describe('DelegateJobs', () => {
     const s = setup({ ids });
     const roCtx = makeCtx({ readOnly: true });
 
-    // 计划模式下默认 general-purpose 被拒
-    const err1 = await s.tool('delegate', { description: 'd', prompt: 'p' }, 'toolu_1', sig(), roCtx);
+    // 计划模式下 implement 被拒，动态列出计划模式可用的类型
+    const err1 = await s.tool('delegate', { description: 'd', prompt: 'p', agent: 'implement' }, 'toolu_1', sig(), roCtx);
     expect(err1.isError).toBe(true);
-    expect(text(err1)).toBe('Plan mode is read-only: only the Explore and Plan agents can run now. Exit plan mode to delegate implementation work.');
+    expect(text(err1)).toBe('Plan mode is read-only: only Explore, Plan, research, verify can run now. Exit plan mode to delegate implementation work.');
 
     // 内置 Explore 放行
     const okExplore = await s.tool('delegate', { description: 'd', prompt: 'p', agent: 'Explore' }, 'toolu_2', sig(), roCtx);
@@ -959,19 +1008,26 @@ describe('DelegateJobs', () => {
     await until(() => s.calls.length === 1);
     s.calls[0]!.finish('found');
 
-    // 正常模式启动一个 general-purpose，完成后切到计划模式续聊被拒
-    await s.tool('delegate', { description: 'd', prompt: 'p' }, 'toolu_3', sig(), ctx);
-    const gpId = s.jobs.list()[1]!.conversationId;
+    // 内置 verify 在计划模式放行，但 agentReadOnly 不为 true
+    const okVerify = await s.tool('delegate', { description: 'd', prompt: 'p', agent: 'verify' }, 'toolu_v', sig(), roCtx);
+    expect(okVerify.isError).toBeUndefined();
     await until(() => s.calls.length === 2);
-    s.calls[1]!.finish('edited');
+    expect(s.calls[1]!.o.agentReadOnly).toBeUndefined();
+    s.calls[1]!.finish('passed');
 
-    const errSend = await s.tool('delegate_send', { conversation_id: gpId, message: 'more' }, 'toolu_4', sig(), roCtx);
+    // 正常模式启动一个 implement，完成后切到计划模式续聊被拒
+    await s.tool('delegate', { description: 'd', prompt: 'p', agent: 'implement' }, 'toolu_3', sig(), ctx);
+    const implId = s.jobs.list()[2]!.conversationId;
+    await until(() => s.calls.length === 3);
+    s.calls[2]!.finish('edited');
+
+    const errSend = await s.tool('delegate_send', { conversation_id: implId, message: 'more' }, 'toolu_4', sig(), roCtx);
     expect(errSend.isError).toBe(true);
     expect(text(errSend)).toContain('Plan mode is read-only');
 
-    // 模拟重启后从 id 记录恢复的会话：Explore 允许在计划模式续聊，general-purpose 拒绝
+    // 模拟重启后从 id 记录恢复的会话：Explore 允许在计划模式续聊，implement 拒绝
     const s2 = setup({ ids });
-    const errRestored = await s2.tool('delegate_send', { conversation_id: gpId, message: 'more' }, 'toolu_5', sig(), roCtx);
+    const errRestored = await s2.tool('delegate_send', { conversation_id: implId, message: 'more' }, 'toolu_5', sig(), roCtx);
     expect(errRestored.isError).toBe(true);
     expect(text(errRestored)).toContain('Plan mode is read-only');
     const okRestored = await s2.tool('delegate_send', { conversation_id: exploreId, message: 'more' }, 'toolu_6', sig(), roCtx);
@@ -1063,7 +1119,7 @@ describe('DelegateJobs', () => {
     });
     const ctx = makeCtx();
     // 1) 新会话落盘 accountId
-    const r1 = await jobs.callTool('delegate', { description: 'd', prompt: 'p1', run_in_background: false }, ctx, 't1', new AbortController().signal);
+    const r1 = await jobs.callTool('delegate', { agent: 'general-purpose', description: 'd', prompt: 'p1', run_in_background: false }, ctx, 't1', new AbortController().signal);
     const cid = /conversation_id: (dlg_[0-9a-f]{24})/.exec(r1.content[0].text)![1]!;
     expect(savedIds.get(cid)?.accountId).toBe('acc22222');
     expect(calls[0]!.accountId).toBeUndefined();

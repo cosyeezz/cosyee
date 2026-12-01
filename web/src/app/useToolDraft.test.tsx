@@ -215,4 +215,68 @@ describe('useToolDraft', () => {
     expect(spy).toHaveBeenLastCalledWith({}, 'session', 's2', undefined);
     expect(h.get().dirty).toBe(true);
   });
+
+  it('overlayContext：只切模式或切换代理开关时立即修正 Custom agents、usedTokens、percent、untilAutocompact', () => {
+    const base: ToolDraftBase = {
+      subagents: mkState(),
+      disabledTools: [],
+      disabledAgents: { native: [], delegate: [] },
+    };
+    const usage = mkUsage({
+      usedTokens: 20000,
+      totalTokens: 100000,
+      percent: 20,
+      autoCompactThreshold: 67000,
+      untilAutocompact: 47000,
+      nativeAgents: true,
+      categories: [
+        { name: 'System tools', tokens: 10000, percent: 10 },
+        { name: 'Custom agents', tokens: 300, percent: 0.3 },
+        { name: 'Messages', tokens: 9700, percent: 9.7 },
+        { name: 'Free space', tokens: 80000, percent: 80 },
+      ],
+      agents: [
+        { name: 'alpha', tokens: 120 },
+        { name: 'beta', tokens: 180 },
+      ],
+    });
+    const h = mountDraft(base);
+
+    // 1. 只切换子代理模式（native -> delegate）：即使没有 tools/agents 补丁也要重算
+    act(() => h.get().setSubagents(mkCfg({ mode: 'delegate', delegate: { default: claudeRoute } })));
+    const delegated = h.get().overlayContext(usage)!;
+    expect(delegated.usedTokens).toBe(19700);
+    expect(delegated.percent).toBeCloseTo(19.7, 5);
+    expect(delegated.untilAutocompact).toBe(67000 - 19700);
+    expect(delegated.categories.find((c) => c.name === 'Custom agents')).toBeUndefined();
+    expect(delegated.categories.find((c) => c.name === 'Free space')).toEqual({
+      name: 'Free space',
+      tokens: 80300,
+      percent: expect.closeTo(80.3, 5),
+    });
+
+    // 2. 在委派模式下停用 delegate 工具 → effective 退回 native，恢复 Custom agents
+    act(() => h.get().setTool('mcp__cosyee__delegate', false));
+    const fallbackNative = h.get().overlayContext(delegated)!;
+    expect(fallbackNative.usedTokens).toBe(20000);
+    expect(fallbackNative.categories.find((c) => c.name === 'Custom agents')?.tokens).toBe(300);
+
+    // 3. 切回原生模式并关闭单个代理 alpha (120)
+    act(() => h.get().cancel());
+    act(() => h.get().setAgent('native', 'alpha', false));
+    const partial = h.get().overlayContext(usage)!;
+    expect(partial.usedTokens).toBe(19880);
+    expect(partial.percent).toBeCloseTo(19.88, 5);
+    expect(partial.untilAutocompact).toBe(67000 - 19880);
+    expect(partial.categories.find((c) => c.name === 'Custom agents')).toEqual({
+      name: 'Custom agents',
+      tokens: 180,
+      percent: expect.closeTo(0.18, 5),
+    });
+    expect(partial.categories.find((c) => c.name === 'Free space')).toEqual({
+      name: 'Free space',
+      tokens: 80120,
+      percent: expect.closeTo(80.12, 5),
+    });
+  });
 });

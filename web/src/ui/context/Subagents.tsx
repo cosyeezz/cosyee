@@ -99,12 +99,17 @@ const BUILTIN_AGENTS: Record<string, string> = {
   'general-purpose': '通用子智能体：调研复杂问题、搜索代码、执行多步骤任务。',
   Explore: '只读的快速搜索子智能体：按模式找文件、搜关键字，回答「X 定义在哪」。',
   Plan: '架构师子智能体：设计实现方案，列出步骤与关键文件。',
+  research: '只读调研：查找、阅读、解释代码、配置、日志和文档，结论附 file:line 证据',
+  verify: '运行测试、类型检查、构建等并汇报结果，不改代码',
+  implement: '编写和修改代码、配置、文档，改完自己跑检查',
   'statusline-setup': '配置 Claude Code 状态栏（statusLine）的子智能体。',
   'output-style-setup': '创建 Claude Code 输出风格（output style）的子智能体。',
   'claude-code-guide': '解答 Claude Code / Agent SDK / API 用法问题的子智能体。',
   claude: '兜底子智能体：没有更合适的智能体时使用。',
   'web-fetch': '抓取并阅读网页的子智能体（没有 WebFetch 工具时代替它）。',
 };
+
+const DELEGATE_ONLY_BUILTINS = new Set(['research', 'verify', 'implement']);
 
 const SOURCE_TAG: Partial<Record<SubagentTypeInfo['source'], { label: string; title: string }>> = {
   projectSettings: { label: '项目', title: '项目级自定义智能体' },
@@ -164,8 +169,8 @@ const resolveGroupDefaultAccountId = (
 ): string | undefined =>
   defaultAccounts?.[group] ?? resolveGroupDefaultAccount(group, accounts, defaultAccounts)?.id;
 
-/** 合并可配置的代理类型：state.agents 优先，原生额外合并会话报告的类型，老服务端用会话列表兜底，始终排除 fork */
-function resolveAgentTypes(
+/** 合并可配置的代理类型：state.agents 优先，原生额外合并会话报告的类型，老服务端用会话列表兜底，始终排除 fork；内置 research/verify/implement 仅在委派模式显示 */
+export function resolveAgentTypes(
   stateAgents: readonly SubagentTypeInfo[] | undefined,
   sessionAgents: readonly string[] | undefined,
   mode: SubagentMode,
@@ -174,6 +179,7 @@ function resolveAgentTypes(
   const seen = new Set<string>();
   const add = (info: SubagentTypeInfo) => {
     if (!info.name || info.name === 'fork' || seen.has(info.name)) return;
+    if (mode !== 'delegate' && info.source === 'builtin' && DELEGATE_ONLY_BUILTINS.has(info.name)) return;
     seen.add(info.name);
     out.push(info);
   };

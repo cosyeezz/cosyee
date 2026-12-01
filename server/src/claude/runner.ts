@@ -167,7 +167,7 @@ export interface RunnerInit {
 export interface RunnerStartSnapshot {
   deny: string[];
   mode: SubagentMode;
-  delegatePrompt: boolean;
+  delegatePrompt: string;
   profileId: string;
 }
 
@@ -271,16 +271,33 @@ export function isDenied(settings: Record<string, unknown>, tool: string): boole
   return Array.isArray(deny) && deny.includes(tool);
 }
 
+const DELEGATE_CORE_AGENTS = ['research', 'verify', 'implement'] as const;
+
 /**
- * 有委派时追加：只讲什么时候派、什么自己做；怎么派（参数、后台、读结果、续接）全在工具 schema 里。
+ * 有委派时追加：按已启用的核心类型（research / verify / implement）拼出分工句；三个都关闭时只保留通用部分。
  * 没有可用委派时不追加任何分工提示。模型 / 强度由配置决定，这里不提。
  * 不能含换行：claude 若解析到 .cmd / .bat，参数要经 cmd.exe 转发，换行会把整条命令行截断。
  */
-export const DELEGATE_PROMPT =
-  'Delegation: use mcp__cosyee__delegate proactively, without waiting for the user to ask, for research that takes more than a ' +
-  'few lookups (including tracing a bug) and for implementation you can specify up front (including UI work); split such work into ' +
-  'independent tasks first. Do yourself only one- or two-call lookups, edits of a few lines, and decisions that cannot be ' +
-  'specified in advance. Pure investigation goes to agent Explore. You keep all final judgments.';
+export function delegatePrompt(enabled: ReadonlySet<string>): string {
+  const head =
+    'Delegation: use mcp__cosyee__delegate proactively, without waiting for the user to ask, for research that takes more than a ' +
+    'few lookups (including tracing a bug), for running tests, builds or other checks, and for implementation you can specify up front ' +
+    '(including UI work); split such work into independent tasks first. Do yourself only one- or two-call lookups, edits of a few lines, ' +
+    'and decisions that cannot be specified in advance.';
+  const parts: string[] = [];
+  if (enabled.has('research')) parts.push(parts.length === 0 ? 'Investigation goes to agent research' : 'investigation to research');
+  if (enabled.has('verify')) parts.push(parts.length === 0 ? 'Running and checking go to agent verify' : 'running and checking to verify');
+  if (enabled.has('implement')) parts.push(parts.length === 0 ? 'Changes go to agent implement' : 'changes to implement');
+  let routing = '';
+  if (parts.length > 0) {
+    routing = parts.join(', ');
+    if (enabled.has('research') && enabled.has('implement')) {
+      routing += '; before dispatching implement, establish the facts with research and put its file:line findings into the implement task';
+    }
+    routing += '.';
+  }
+  return routing ? `${head} ${routing} You keep all final judgments.` : `${head} You keep all final judgments.`;
+}
 
 /** 构造 claude 命令行参数（不含可执行文件）。 */
 export function buildArgs(
@@ -290,13 +307,13 @@ export function buildArgs(
   extraSettings: Record<string, unknown> = {},
   /**
    * delegate：是否注册 cosyee MCP；
-   * delegatePrompt：是否在系统提示词追加委派使用约定（缺省跟随 delegate；--append-system-prompt 只能在启动时定，运行中切换子代理类型不会动态改它）；
+   * delegatePrompt：追加到系统提示词的委派使用约定（空串 = 不追加；缺省时若 delegate 为 true 则用全部核心类型的指引）；
    * settingsFile：settings 含密钥时把它写进私有文件，返回路径代替命令行里的 JSON；
    * pluginDir：Cosyee 生成的 Claude 插件目录（内置浏览器的 skill）
    */
-  opts: { delegate?: boolean; delegatePrompt?: boolean; settingsFile?: (settings: Record<string, unknown>) => string; pluginDir?: string | null } = {},
+  opts: { delegate?: boolean; delegatePrompt?: string; settingsFile?: (settings: Record<string, unknown>) => string; pluginDir?: string | null } = {},
 ): string[] {
-  const withPrompt = opts.delegatePrompt ?? opts.delegate;
+  const prompt = opts.delegatePrompt !== undefined ? opts.delegatePrompt : opts.delegate ? delegatePrompt(new Set(DELEGATE_CORE_AGENTS)) : '';
   const args = [
     '-p',
     '--input-format', 'stream-json',
@@ -316,7 +333,7 @@ export function buildArgs(
     '--model', config.model,
     '--effort', config.effort,
     // 每次启动都要带：--resume 不会沿用上次进程的追加提示词
-    '--append-system-prompt', withPrompt ? `${PATH_PROMPT} ${DELEGATE_PROMPT}` : PATH_PROMPT,
+    '--append-system-prompt', prompt ? `${PATH_PROMPT} ${prompt}` : PATH_PROMPT,
   ];
   if (opts.pluginDir) args.push('--plugin-dir', opts.pluginDir);
   if (opts.delegate) args.push('--mcp-config', JSON.stringify({ mcpServers: { [MCP_SERVER]: { type: 'sdk', name: MCP_SERVER } } }));
@@ -442,7 +459,7 @@ export class Runner {
   /** 最近一次期望的快照目标（用于与 startSnapshot 比较决定 resetPending） */
   private desiredBaseDeny: string[] = [];
   private desiredMode: SubagentMode = 'native';
-  private desiredDelegatePrompt = false;
+  private desiredDelegatePrompt = '';
   private _liveChangedAt = 0;
   private _compactedAt = 0;
   /** 一次性待附送的系统说明（如批准计划后的 PLAN_APPROVED_NOTE） */
@@ -637,6 +654,20 @@ export class Runner {
     return out;
   }
 
+  /** 当前委派模式下已启用的核心类型（research / verify / implement） */
+  private enabledDelegateCoreAgents(): Set<string> {
+    const disabled = new Set(this.disabledAgents?.('delegate') ?? []);
+    const out = new Set<string>();
+    for (const name of DELEGATE_CORE_AGENTS) {
+      if (!disabled.has(name)) out.add(name);
+    }
+    return out;
+  }
+
+  private currentDelegatePrompt(mode: SubagentMode): string {
+    return mode === 'delegate' ? delegatePrompt(this.enabledDelegateCoreAgents()) : '';
+  }
+
   /** 本进程当前向模型生效的状态（供 gate / changeNotice / stateNote 使用） */
   private currentAnnounced(): Announced {
     const { tools } = splitBaseDeny(this.liveBaseDeny);
@@ -669,7 +700,7 @@ export class Runner {
     const desiredMode = this.effectiveSubagent(cleanBase);
     this.desiredBaseDeny = [...cleanBase];
     this.desiredMode = desiredMode;
-    this.desiredDelegatePrompt = desiredMode === 'delegate';
+    this.desiredDelegatePrompt = this.currentDelegatePrompt(desiredMode);
 
     // E6：已启动的进程不切换子代理模式（另一侧工具启动时被 deny，运行中回不到 wire）
     const nextMode = this._startSnapshot ? this._startSnapshot.mode : desiredMode;
@@ -839,12 +870,12 @@ export class Runner {
     const perms = (flags.permissions ?? {}) as { deny?: string[] };
     const baseDeny = (perms.deny ?? []).filter((n) => n !== REQUEST_COMPACTION_TOOL_NAME);
     const startMode = this.effectiveSubagent(baseDeny);
-    const delegatePrompt = startMode === 'delegate';
+    const startDelegatePrompt = this.currentDelegatePrompt(startMode);
     const { agents: startAgents } = splitBaseDeny(baseDeny);
     this._startSnapshot = {
       deny: [...baseDeny],
       mode: startMode,
-      delegatePrompt,
+      delegatePrompt: startDelegatePrompt,
       profileId: startProfileId ?? '',
     };
     this._wireTools = null;
@@ -857,7 +888,7 @@ export class Runner {
         : [];
     this.desiredBaseDeny = [...baseDeny];
     this.desiredMode = startMode;
-    this.desiredDelegatePrompt = delegatePrompt;
+    this.desiredDelegatePrompt = startDelegatePrompt;
     this._liveChangedAt = 0;
     this._compactedAt = 0;
     if (!this.getAnnounced()) this.setAnnounced(this.currentAnnounced());
@@ -877,7 +908,12 @@ export class Runner {
     try {
       pluginDir = this.initArgs.pluginDir?.() ?? null;
     } catch { /* 插件生成失败：不带，不影响启动 */ }
-    const args = buildArgs(this.sessionId, this.initArgs.isNew, this.applied, settings, { delegate, delegatePrompt, settingsFile, pluginDir });
+    const args = buildArgs(this.sessionId, this.initArgs.isNew, this.applied, settings, {
+      delegate,
+      delegatePrompt: startDelegatePrompt,
+      settingsFile,
+      pluginDir,
+    });
     // delegate 要跑很久：没有显式设置时把 MCP 工具超时放宽到 1 小时
     if (!Object.keys(env).some((k) => k.toUpperCase() === 'MCP_TOOL_TIMEOUT')) env.MCP_TOOL_TIMEOUT = '3600000';
     const spec = spawnSpec(this.claudePath, args);
@@ -1340,7 +1376,7 @@ export class Runner {
       if (prev) {
         const notice = changeNotice(prev, cur, {
           wireTools: this._wireTools,
-          delegatePrompt: this._startSnapshot.delegatePrompt ? '' : DELEGATE_PROMPT,
+          delegatePrompt: this._startSnapshot.delegatePrompt ? '' : delegatePrompt(this.enabledDelegateCoreAgents()),
         });
         if (notice) parts.push(notice);
         this.setAnnounced({

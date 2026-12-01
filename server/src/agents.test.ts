@@ -3,11 +3,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
-  agentNamesLine,
   agentSystemPrompt,
+  allowedInPlanMode,
   BUILTIN_AGENTS,
   type DelegateAgent,
   formatAgentList,
+  isReadOnlyAgent,
   listAgents,
   resolveAgent,
 } from './delegate/agents.js';
@@ -37,10 +38,21 @@ function writeFile(p: string, content: string): void {
 describe('BUILTIN_AGENTS & agentSystemPrompt', () => {
   it('内置智能体有正确的 omit 标记，且不含宿主 / 平台 / 模型名', () => {
     const byName = new Map(BUILTIN_AGENTS.map((a) => [a.name, a]));
-    expect([...byName.keys()]).toEqual(['Explore', 'Plan', 'general-purpose']);
+    expect([...byName.keys()]).toEqual(['Explore', 'Plan', 'general-purpose', 'research', 'verify', 'implement']);
     expect(byName.get('Explore')).toMatchObject({ omitClaudeMd: true, omitGitStatus: true, source: 'builtin' });
     expect(byName.get('Plan')).toMatchObject({ omitClaudeMd: true, omitGitStatus: true, source: 'builtin' });
     expect(byName.get('general-purpose')).toMatchObject({ omitClaudeMd: false, omitGitStatus: false, source: 'builtin' });
+    expect(byName.get('research')).toMatchObject({ omitClaudeMd: true, omitGitStatus: true, source: 'builtin' });
+    expect(byName.get('verify')).toMatchObject({ omitClaudeMd: false, omitGitStatus: true, source: 'builtin' });
+    expect(byName.get('implement')).toMatchObject({ omitClaudeMd: false, omitGitStatus: false, source: 'builtin' });
+
+    expect(isReadOnlyAgent(byName.get('research')!)).toBe(true);
+    expect(isReadOnlyAgent(byName.get('verify')!)).toBe(false);
+    expect(isReadOnlyAgent(byName.get('implement')!)).toBe(false);
+    expect(allowedInPlanMode(byName.get('research')!)).toBe(true);
+    expect(allowedInPlanMode(byName.get('verify')!)).toBe(true);
+    expect(allowedInPlanMode(byName.get('implement')!)).toBe(false);
+    expect(allowedInPlanMode(byName.get('general-purpose')!)).toBe(false);
 
     const forbidden = /Claude|Anthropic|Cosyee|Antigravity|Gemini/i;
     for (const a of BUILTIN_AGENTS) {
@@ -88,7 +100,17 @@ describe('listAgents & resolveAgent', () => {
     );
 
     const list = listAgents({ configDir, cwd, disabled: [] });
-    expect(list.map((a) => a.name)).toEqual(['Explore', 'Plan', 'general-purpose', 'reviewer', 'empty-body', 'acme:helper']);
+    expect(list.map((a) => a.name)).toEqual([
+      'Explore',
+      'Plan',
+      'general-purpose',
+      'research',
+      'verify',
+      'implement',
+      'reviewer',
+      'empty-body',
+      'acme:helper',
+    ]);
 
     // 同名内置就地覆盖且保持首位
     expect(list[0]).toMatchObject({ name: 'Explore', description: 'Custom Explore', prompt: 'Custom explore body', source: 'projectSettings' });
@@ -126,21 +148,23 @@ describe('listAgents & resolveAgent', () => {
 
   it('disabled 过滤掉指定智能体（含内置），且 resolveAgent 报“已停用”而不是未知', () => {
     const scope = { configDir, cwd, disabled: ['Explore', 'general-purpose'] };
-    expect(listAgents(scope).map((a) => a.name)).toEqual(['Plan']);
+    expect(listAgents(scope).map((a) => a.name)).toEqual(['Plan', 'research', 'verify', 'implement']);
     const off = { error: 'Agent "Explore" is turned off in settings. Use another agent or do the work yourself.' };
     expect(resolveAgent(scope, 'Explore')).toEqual(off);
     expect(resolveAgent(scope, 'explore')).toEqual(off);
-    // 默认 general-purpose 被禁用也报错
-    expect(resolveAgent(scope, undefined)).toMatchObject({ error: expect.stringContaining('"general-purpose" is turned off') });
+    // 缺省不兜底，报必填错误
+    expect(resolveAgent(scope, undefined)).toMatchObject({ error: expect.stringContaining('agent is required') });
   });
 
-  it('resolveAgent：缺省用 general-purpose，精确优先再大小写无关，未知返回最接近的候选', () => {
+  it('resolveAgent：无默认值，精确优先再大小写无关，未知返回最接近的候选', () => {
     writeFile(path.join(cwd, '.claude', 'agents', 'code-reviewer.md'), '---\ndescription: Reviews code\n---\nbody');
     const scope = { configDir, cwd, disabled: [] };
-    expect((resolveAgent(scope, undefined) as DelegateAgent).name).toBe('general-purpose');
-    expect((resolveAgent(scope, '') as DelegateAgent).name).toBe('general-purpose');
+    expect(resolveAgent(scope, undefined)).toMatchObject({ error: expect.stringContaining('agent is required') });
+    expect(resolveAgent(scope, '')).toMatchObject({ error: expect.stringContaining('agent is required') });
+    expect(resolveAgent(scope, '   ')).toMatchObject({ error: expect.stringContaining('agent is required') });
     expect((resolveAgent(scope, 'explore') as DelegateAgent).name).toBe('Explore');
     expect((resolveAgent(scope, 'PLAN') as DelegateAgent).name).toBe('Plan');
+    expect((resolveAgent(scope, 'RESEARCH') as DelegateAgent).name).toBe('research');
 
     const miss = resolveAgent(scope, 'review');
     expect('error' in miss).toBe(true);
@@ -149,25 +173,6 @@ describe('listAgents & resolveAgent', () => {
       expect(miss.error).toContain('- code-reviewer: Reviews code');
       expect(miss.error).toContain('Call delegate_agents for the full list.');
     }
-  });
-
-  it('agentNamesLine：只列非内置，超 600 字符截断并附 (+N more)', () => {
-    expect(agentNamesLine(BUILTIN_AGENTS)).toBe('');
-    const many: DelegateAgent[] = [
-      ...BUILTIN_AGENTS,
-      ...Array.from({ length: 40 }, (_, i) => ({
-        name: `custom-agent-name-${String(i).padStart(2, '0')}`,
-        description: 'd',
-        prompt: 'p',
-        source: 'userSettings' as const,
-        omitClaudeMd: false,
-        omitGitStatus: false,
-      })),
-    ];
-    const line = agentNamesLine(many, 600);
-    expect(line.length).toBeLessThanOrEqual(600);
-    expect(line).toMatch(/\(\+\d+ more\)$/);
-    expect(line).not.toContain('Explore');
   });
 
   it('formatAgentList：单行折叠 + 300 字截断 + query 过滤与无匹配兜底', () => {

@@ -311,6 +311,9 @@ const devSubagentTypes: SubagentTypeInfo[] = [
   { name: 'Explore', description: 'Fast agent specialized for exploring codebases.', source: 'builtin', readOnly: true, model: 'haiku' },
   { name: 'Plan', description: 'Software architect agent for designing implementation plans.', source: 'builtin', readOnly: true },
   { name: 'general-purpose', description: 'General-purpose agent for complex multi-step tasks.', source: 'builtin' },
+  { name: 'research', description: 'Read-only investigation.', source: 'builtin', readOnly: true },
+  { name: 'verify', description: 'Runs things and reports results without changing code.', source: 'builtin' },
+  { name: 'implement', description: 'Makes changes and verifies them itself.', source: 'builtin' },
   { name: 'code-reviewer', description: '按团队规范审查 PR 变更与边界条件，指出潜在回归、类型问题和性能风险。', source: 'projectSettings', model: 'opus', effort: 'high' },
   { name: 'security-audit', description: '扫描敏感信息、权限绕过与不安全的依赖用法。', source: 'plugin', readOnly: true },
 ];

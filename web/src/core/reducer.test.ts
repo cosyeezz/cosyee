@@ -934,7 +934,8 @@ describe('delegate 委派按子代理展示', () => {
   it('实时：建子代理（标题 / prompt / 类型），合成事件进子代理，tool_result 结束', () => {
     let s = applyEvents(initState(), [user('让委派看看'), callMsg], 2_000_000);
     const run0 = s.turns[0].subagents[0]!;
-    expect(run0).toMatchObject({ toolUseId: D, title: '查一下依赖', delegate: true, subagentType: 'general-purpose', status: 'running' });
+    expect(run0).toMatchObject({ toolUseId: D, title: '查一下依赖', delegate: true, status: 'running' });
+    expect(run0.subagentType).toBeUndefined();
     expect(run0.turn.userText).toBe('列出 package.json 的依赖');
     expect(s.turns[0].steps.some((x) => x.kind === 'tool' && x.id === D)).toBe(false);
     s = applyEvents(s, [
@@ -981,7 +982,8 @@ describe('delegate 委派按子代理展示', () => {
       { ...result('有 3 个依赖\n\n[conversation_id: conv-1234-abcd]'), timestamp: '2026-11-16T10:00:09.000Z' },
     ]);
     const run = h.turns[0].subagents[0]!;
-    expect(run).toMatchObject({ title: '查一下依赖', delegate: true, subagentType: 'general-purpose', status: 'done' });
+    expect(run).toMatchObject({ title: '查一下依赖', delegate: true, status: 'done' });
+    expect(run.subagentType).toBeUndefined();
     expect(run.turn.answer).toBe('有 3 个依赖');
     let s = applyEvents(initState(), [user('x'), callMsg, result('委派后端未登录：请先在终端运行 agy 完成登录', true)], 2_000_000);
     const bad = s.turns[0].subagents[0]!;
@@ -989,7 +991,7 @@ describe('delegate 委派按子代理展示', () => {
     expect(bad.turn.answer).toContain('未登录');
   });
 
-  it('delegate 的 agent 字段决定 subagentType，缺省为 general-purpose；流式输入也更新', () => {
+  it('delegate 的 agent 字段决定 subagentType，缺省为空；流式输入也更新', () => {
     const withAgent = {
       type: 'assistant',
       parent_tool_use_id: null,
@@ -998,9 +1000,10 @@ describe('delegate 委派按子代理展示', () => {
     const s1 = applyEvents(initState(), [user('x'), withAgent], 2_000_000);
     expect(s1.turns[0].subagents[0]).toMatchObject({ toolUseId: 'D_exp', delegate: true, subagentType: 'Explore' });
 
-    // 缺省 agent → general-purpose
+    // 缺省 agent → 不再默认 general-purpose
     const s2 = applyEvents(initState(), [user('x'), callMsg], 2_000_000);
-    expect(s2.turns[0].subagents[0]).toMatchObject({ toolUseId: D, delegate: true, subagentType: 'general-purpose' });
+    expect(s2.turns[0].subagents[0]).toMatchObject({ toolUseId: D, delegate: true });
+    expect(s2.turns[0].subagents[0]!.subagentType).toBeUndefined();
 
     // 流式输入：content_block_start 时 input 为空，JSON 到达后 agent 更新 subagentType
     const s3 = applyEvents(initState(), [
@@ -1039,11 +1042,11 @@ describe('delegate 委派按子代理展示', () => {
       toolUseId: 'D_old',
       title: '旧委派',
       delegate: true,
-      subagentType: 'general-purpose',
       model: 'gemini-3-pro',
       effort: 'high',
       status: 'done',
     });
+    expect(h.turns[0].subagents[0]!.subagentType).toBeUndefined();
   });
 
   it('原生 Agent（subagent_type = Explore）不是委派运行', () => {

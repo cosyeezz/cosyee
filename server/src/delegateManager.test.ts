@@ -90,7 +90,7 @@ describe('Manager 的委派任务表', () => {
     };
     const jobs = m.jobsFor(SID) as DelegateJobs;
     const ctx = { cwd: dir, backend, agents: { configDir: dir, cwd: dir, disabled: [] } };
-    const r = await jobs.callTool('delegate', { description: 'd', prompt: 'p' }, ctx as never, 'toolu_bg', new AbortController().signal);
+    const r = await jobs.callTool('delegate', { agent: 'general-purpose', description: 'd', prompt: 'p' }, ctx as never, 'toolu_bg', new AbortController().signal);
     expect(JSON.stringify(r)).toContain('conversation_id: dlg_');
     // 首条 prompt 前要跑 git 收集上下文：等后端真正收到调用
     for (let i = 0; i < 200 && !finish; i++) await new Promise((res) => setTimeout(res, 10));
@@ -266,7 +266,7 @@ describe('Manager 的委派任务表', () => {
     };
     const jobs = m.jobsFor(SID) as DelegateJobs;
     const ctx = { cwd: dir, backend, agents: { configDir: dir, cwd: dir, disabled: [] } };
-    await jobs.callTool('delegate', { description: 'd', prompt: 'p' }, ctx as never, 'toolu_bg', new AbortController().signal);
+    await jobs.callTool('delegate', { agent: 'general-purpose', description: 'd', prompt: 'p' }, ctx as never, 'toolu_bg', new AbortController().signal);
     await jobs.flushPersist();
     expect(fs.existsSync(path.join(dir, SID, 'jobs.json'))).toBe(true);
     for (let i = 0; i < 100 && !(jobs as any).jobs[0].cur; i++) await new Promise((r) => setTimeout(r, 5));

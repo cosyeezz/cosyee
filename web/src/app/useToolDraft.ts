@@ -3,6 +3,7 @@
 import { useCallback, useMemo, useRef, useState } from 'react';
 import {
   SUBAGENT_MODES,
+  correctAgentTokens,
   normalizeDisabledAgents,
   type ContextUsage,
   type SubagentConfig,
@@ -246,14 +247,24 @@ export function useToolDraft(base: ToolDraftBase, opts: ToolDraftOptions = {}) {
   const overlayContext = useCallback(
     (usage: ContextUsage | null): ContextUsage | null => {
       if (!usage) return null;
-      if (!patch.tools && !patch.agents) return usage;
-      return {
-        ...usage,
-        ...(patch.tools ? { disabledTools: applyToolsPatch(usage.disabledTools ?? base.disabledTools, patch.tools) } : {}),
-        ...(patch.agents ? { disabledAgents: applyAgentsPatch(usage.disabledAgents ?? base.disabledAgents, patch.agents) } : {}),
-      };
+      if (!dirty) return usage;
+      const nextDisabledAgents = patch.agents
+        ? applyAgentsPatch(usage.disabledAgents ?? base.disabledAgents, patch.agents)
+        : undefined;
+      const overlaid: ContextUsage =
+        patch.tools || patch.agents
+          ? {
+              ...usage,
+              ...(patch.tools ? { disabledTools: applyToolsPatch(usage.disabledTools ?? base.disabledTools, patch.tools) } : {}),
+              ...(nextDisabledAgents ? { disabledAgents: nextDisabledAgents } : {}),
+            }
+          : usage;
+      const delegate = overlayState ? overlayState.effective === 'delegate' : overlaid.nativeAgents === false;
+      const mode: SubagentMode = delegate ? 'delegate' : 'native';
+      const disabledList = (nextDisabledAgents ?? effectiveDisabledAgents)[mode];
+      return correctAgentTokens(overlaid, { delegate, disabledAgents: disabledList });
     },
-    [patch.tools, patch.agents, base.disabledTools, base.disabledAgents],
+    [dirty, patch.tools, patch.agents, base.disabledTools, base.disabledAgents, overlayState, effectiveDisabledAgents],
   );
 
   const patchRef = useRef(patch);

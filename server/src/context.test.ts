@@ -3,7 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { toContextUsage } from './context.js';
-import type { SkillMode } from '@cosyee/shared';
+import { correctAgentTokens, type SkillMode } from '@cosyee/shared';
 
 const FIX = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../shared/fixtures');
 
@@ -726,5 +726,108 @@ describe('toContextUsage', () => {
     const offAbsent = toContextUsage({}, 1, {});
     expect('liveDisabled' in offAbsent).toBe(false);
     expect('resetPending' in offAbsent).toBe(false);
+  });
+
+  it('Custom agents 统计修正：原生无关闭保持 239 / 22746 / percent 15；委派模式扣减并移除分类；会话名单与展示名单分离', () => {
+    const nativeClean = toContextUsage(raw, 123, {
+      nativeAgents: true,
+      disabledAgents: { native: [], delegate: ['impeccable-documenter'] },
+      sessionDisabledAgents: [],
+    });
+    expect(nativeClean.usedTokens).toBe(22746);
+    expect(nativeClean.percent).toBe(15);
+    expect(nativeClean.categories.find((c) => c.name === 'Custom agents')?.tokens).toBe(239);
+
+    const delegated = toContextUsage(raw, 123, {
+      nativeAgents: false,
+      disabledAgents: { native: [], delegate: [] },
+      sessionDisabledAgents: [],
+    });
+    expect(delegated.usedTokens).toBe(22746 - 239);
+    expect(delegated.percent).toBeCloseTo(((22746 - 239) / 150000) * 100, 5);
+    expect(delegated.untilAutocompact).toBe(117000 - (22746 - 239));
+    expect(delegated.categories.find((c) => c.name === 'Custom agents')).toBeUndefined();
+    expect(delegated.categories.find((c) => c.name === 'Free space')).toEqual({
+      name: 'Free space',
+      tokens: 94254 + 239,
+      percent: expect.closeTo(((94254 + 239) / 150000) * 100, 5),
+      color: 'promptBorder',
+    });
+    expect(delegated.agents.length).toBe(4);
+
+    // 会话快照关闭了 impeccable-asset-producer (50)，而全局展示名单关闭的是 impeccable-documenter (64)
+    const stale = toContextUsage(raw, 123, {
+      nativeAgents: true,
+      disabledAgents: { native: ['impeccable-documenter'], delegate: [] },
+      sessionDisabledAgents: ['impeccable-asset-producer'],
+    });
+    expect(stale.usedTokens).toBe(22746 - 50);
+    expect(stale.categories.find((c) => c.name === 'Custom agents')?.tokens).toBe(189);
+    expect(stale.disabledAgents).toEqual({ native: ['impeccable-documenter'], delegate: [] });
+  });
+});
+
+describe('correctAgentTokens', () => {
+  const raw = realResponse();
+  const base = toContextUsage(raw, 123);
+
+  it('delta 为 0 时返回原对象引用，保留 CLI 的整数 percent', () => {
+    const out = correctAgentTokens(base, { delegate: false, disabledAgents: [] });
+    expect(out).toBe(base);
+    expect(out.percent).toBe(15);
+  });
+
+  it('委派模式：目标为 0 并移除 Custom agents 行，幂等且保留 agents', () => {
+    const out = correctAgentTokens(base, { delegate: true, disabledAgents: [] });
+    expect(out).not.toBe(base);
+    expect(out.usedTokens).toBe(22507);
+    expect(out.percent).toBeCloseTo((22507 / 150000) * 100, 5);
+    expect(out.untilAutocompact).toBe(117000 - 22507);
+    expect(out.categories.find((c) => c.name === 'Custom agents')).toBeUndefined();
+    const free = out.categories.find((c) => c.name === 'Free space')!;
+    expect(free.tokens).toBe(94254 + 239);
+    expect(free.percent).toBeCloseTo(((94254 + 239) / 150000) * 100, 5);
+    expect(out.agents).toEqual(base.agents);
+    // 幂等
+    expect(correctAgentTokens(out, { delegate: true, disabledAgents: [] })).toBe(out);
+    // 切回原生模式时还原 Custom agents
+    const restored = correctAgentTokens(out, { delegate: false, disabledAgents: [] });
+    expect(restored.usedTokens).toBe(22746);
+    expect(restored.categories.find((c) => c.name === 'Custom agents')?.tokens).toBe(239);
+    expect(restored.categories.find((c) => c.name === 'Free space')?.tokens).toBe(94254);
+  });
+
+  it('原生模式关闭部分代理：同步更新分类、总量、percent、untilAutocompact，且幂等', () => {
+    const disabled = ['impeccable-asset-producer', 'impeccable-finish-reviewer']; // 50 + 71 = 121
+    const out = correctAgentTokens(base, { delegate: false, disabledAgents: disabled });
+    expect(out.usedTokens).toBe(22746 - 121);
+    expect(out.percent).toBeCloseTo(((22746 - 121) / 150000) * 100, 5);
+    expect(out.untilAutocompact).toBe(117000 - (22746 - 121));
+    const custom = out.categories.find((c) => c.name === 'Custom agents')!;
+    expect(custom.tokens).toBe(118);
+    expect(custom.percent).toBeCloseTo((118 / 150000) * 100, 5);
+    expect(out.categories.find((c) => c.name === 'Free space')?.tokens).toBe(94254 + 121);
+    expect(out.agents).toEqual(base.agents);
+    // 幂等
+    expect(correctAgentTokens(out, { delegate: false, disabledAgents: disabled })).toBe(out);
+  });
+
+  it('边界：分类合计大于 agents 之和时仍按已启用代理之和取目标；无 autoCompactThreshold 时按 untilAutocompact + delta 推算', () => {
+    const custom = {
+      ...base,
+      autoCompactThreshold: undefined,
+      untilAutocompact: 50000,
+      categories: base.categories.map((c) => (c.name === 'Custom agents' ? { ...c, tokens: 300 } : c)),
+    };
+    const out = correctAgentTokens(custom, { delegate: false, disabledAgents: ['impeccable-asset-producer'] });
+    // agents 之和 239，关闭 50 → 目标 189，delta = 300 - 189 = 111
+    expect(out.categories.find((c) => c.name === 'Custom agents')?.tokens).toBe(189);
+    expect(out.usedTokens).toBe(22746 - 111);
+    expect(out.untilAutocompact).toBe(50111);
+    expect(correctAgentTokens(out, { delegate: false, disabledAgents: ['impeccable-asset-producer'] })).toBe(out);
+
+    // 自动压缩关闭时保持 null
+    const noCompact = { ...base, autoCompactThreshold: undefined, untilAutocompact: null };
+    expect(correctAgentTokens(noCompact, { delegate: true, disabledAgents: [] }).untilAutocompact).toBeNull();
   });
 });

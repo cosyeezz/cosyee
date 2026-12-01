@@ -297,8 +297,23 @@ export interface SubagentTypeInfo {
 
 export const DEFAULT_SUBAGENTS: SubagentConfig = {
   mode: 'native',
-  native: { model: 'sonnet', effort: 'medium' },
-  delegate: { default: null },
+  native: {
+    model: 'sonnet',
+    effort: 'medium',
+    agents: {
+      Explore: { model: 'haiku', effort: 'xhigh' },
+      Plan: { model: 'opus', effort: 'high' },
+      'general-purpose': { model: 'sonnet', effort: 'high' },
+    },
+  },
+  delegate: {
+    default: null,
+    agents: {
+      research: { backend: 'claude', group: 'claude', model: 'haiku', effort: 'xhigh' },
+      verify: { backend: 'claude', group: 'claude', model: 'haiku', effort: 'high' },
+      implement: { backend: 'claude', group: 'claude', model: 'sonnet', effort: 'high' },
+    },
+  },
 };
 
 /** 某种子代理在本机能不能用；reason = 不能用的原因（给界面显示，如「未安装 Antigravity CLI」） */

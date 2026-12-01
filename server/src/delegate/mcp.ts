@@ -3,7 +3,7 @@
 // 工具逻辑与任务状态在 DelegateJobs（jobs.ts，由 Manager 持有，比 runner / CLI 进程活得久）。
 import { DELEGATE_ROUTE_SUBTYPE } from '@cosyee/shared';
 import type { Json } from '../transcript.js';
-import { agentNamesLine, BUILTIN_AGENTS, type DelegateAgent, listAgents } from './agents.js';
+import { BUILTIN_AGENTS, type DelegateAgent, listAgents } from './agents.js';
 import type { BackendResult, BackendRunOptions } from './backend.js';
 import type { DelegateCtx, DelegateJobs } from './jobs.js';
 
@@ -32,18 +32,24 @@ export const REQUEST_COMPACTION_TOOL = {
   _meta: ALWAYS_LOAD,
 };
 
+const FEATURED_AGENTS = ['research', 'verify', 'implement'] as const;
+
 export function delegateTool(agents: DelegateAgent[]) {
-  const others = agentNamesLine(agents);
-  const agentBullet =
-    '- agent: which agent runs it, by name; default general-purpose. Choose by whether the task changes anything: Explore for read-only investigation (finding, reading, tracing and explaining code); Plan for read-only design; general-purpose only when it must edit files or run commands to verify.' +
-    (others ? ` Others: ${others}.` : '') +
-    ' Call delegate_agents to see what each one is for.';
+  const featured = FEATURED_AGENTS.map((name) => agents.find((a) => a.name === name)).filter(
+    (a): a is DelegateAgent => !!a,
+  );
+  const agentDesc = featured.length
+    ? [
+        'Which agent runs it, by name. Required for a new task (no default); omit when continuing with conversation_id to keep its agent. Choose by what the task needs:',
+        ...featured.map((a) => `- ${a.name}: ${a.description}`),
+        'Other agents: see delegate_agents.',
+      ].join('\n')
+    : 'Which agent runs it, by name. Required for a new task (no default); omit when continuing with conversation_id to keep its agent. See delegate_agents for the available agents.';
   return {
     name: 'delegate',
     description: [
       'Launch a delegate agent on a self-contained task in the same directory. It can read and edit files and run commands there.',
       '',
-      agentBullet,
       '- It starts cold and cannot see this conversation, so the prompt must be complete.',
       '- A new call starts fresh. To continue an earlier one with its context intact, use delegate_send.',
       "- The agent's final reply is not shown to the user: relay what matters, and review what it changed yourself.",
@@ -58,7 +64,7 @@ export function delegateTool(agents: DelegateAgent[]) {
       properties: {
         description: { type: 'string', description: 'Short 3-6 word label shown in the UI' },
         prompt: { type: 'string', description: 'Complete, self-contained instructions: the goal, the relevant files and any not to touch, acceptance criteria, and what to report back' },
-        agent: { type: 'string', description: 'Agent name; default general-purpose' },
+        agent: { type: 'string', description: agentDesc },
         conversation_id: { type: 'string', description: 'Continue an earlier delegate conversation instead of starting fresh' },
         run_in_background: { type: 'boolean', description: 'Default true: return at once and get notified when the task finishes. false blocks until it is done' },
         skills: {

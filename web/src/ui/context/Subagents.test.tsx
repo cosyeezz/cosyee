@@ -12,7 +12,7 @@ import {
 } from '@cosyee/shared';
 import { mockContextUsage } from '../../mock/shell';
 import { ContextPanel } from './ContextPanel';
-import type { Subagents } from './Subagents';
+import { resolveAgentTypes, type Subagents } from './Subagents';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -119,6 +119,7 @@ describe('子代理 · 原生与委派切换', () => {
       ...DEFAULT_SUBAGENTS,
       mode: 'delegate',
       delegate: {
+        ...DEFAULT_SUBAGENTS.delegate,
         default: { backend: 'claude', group: 'claude', model: null, effort: null },
       },
     });
@@ -132,6 +133,7 @@ describe('子代理 · 原生与委派切换', () => {
       ...DEFAULT_SUBAGENTS,
       mode: 'delegate',
       delegate: {
+        ...DEFAULT_SUBAGENTS.delegate,
         default: { backend: 'claude', group: 'claude', model: null, effort: null },
       },
     });
@@ -201,10 +203,10 @@ describe('子代理 · 原生与委派切换', () => {
     open('原生子代理模型');
     expect(labels()).toEqual(['Opus 5.5', 'Sonnet 5.5', 'Fable 5.2', 'Haiku 5.5']);
     pick('Opus 5.5');
-    expect(p.onChange).toHaveBeenLastCalledWith({ ...DEFAULT_SUBAGENTS, native: { model: 'opus', effort: 'medium' } });
+    expect(p.onChange).toHaveBeenLastCalledWith({ ...DEFAULT_SUBAGENTS, native: { ...DEFAULT_SUBAGENTS.native, model: 'opus', effort: 'medium' } });
     open('原生子代理思考强度');
     pick('最高');
-    expect(p.onChange).toHaveBeenLastCalledWith({ ...DEFAULT_SUBAGENTS, native: { model: 'sonnet', effort: 'max' } });
+    expect(p.onChange).toHaveBeenLastCalledWith({ ...DEFAULT_SUBAGENTS, native: { ...DEFAULT_SUBAGENTS.native, model: 'sonnet', effort: 'max' } });
   });
 });
 
@@ -649,5 +651,25 @@ describe('子代理 · 代理类型列表与单独路线', () => {
     expect(banner.textContent).toContain('本会话仍使用修改前的设置');
     act(() => banner.querySelector<HTMLButtonElement>('button')!.click());
     expect(onApplySession).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('resolveAgentTypes', () => {
+  const allBuiltins: SubagentTypeInfo[] = [
+    { name: 'Explore', description: 'e', source: 'builtin', readOnly: true },
+    { name: 'Plan', description: 'p', source: 'builtin', readOnly: true },
+    { name: 'general-purpose', description: 'g', source: 'builtin' },
+    { name: 'research', description: 'r', source: 'builtin', readOnly: true },
+    { name: 'verify', description: 'v', source: 'builtin' },
+    { name: 'implement', description: 'i', source: 'builtin' },
+    { name: 'custom-agent', description: 'c', source: 'projectSettings' },
+  ];
+
+  it('原生模式隐藏内置 research / verify / implement，委派模式全部显示', () => {
+    const nativeNames = resolveAgentTypes(allBuiltins, ['Explore', 'Plan', 'general-purpose'], 'native').map((a) => a.name);
+    expect(nativeNames).toEqual(['Explore', 'Plan', 'general-purpose', 'custom-agent']);
+
+    const delegateNames = resolveAgentTypes(allBuiltins, undefined, 'delegate').map((a) => a.name);
+    expect(delegateNames).toEqual(['Explore', 'Plan', 'general-purpose', 'research', 'verify', 'implement', 'custom-agent']);
   });
 });

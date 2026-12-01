@@ -206,7 +206,7 @@ describe('DelegateJobs 重试、换账号迁移与兜底', () => {
     });
 
     const { jobs, ctx, ids, migrateCalls } = harness(fake.backend, { accounts: ['acc1', 'acc2'], group: 'claude' });
-    const r = await jobs.callTool('delegate', { description: 't', prompt: '完成任务 X', run_in_background: false }, ctx(), 'tu1', new AbortController().signal);
+    const r = await jobs.callTool('delegate', { agent: 'general-purpose', description: 't', prompt: '完成任务 X', run_in_background: false }, ctx(), 'tu1', new AbortController().signal);
     expect(r.isError).toBeUndefined();
     expect(textOf(r)).toContain('acc2 完成');
 
@@ -240,7 +240,7 @@ describe('DelegateJobs 重试、换账号迁移与兜底', () => {
     });
 
     const { jobs, ctx, ids, quota, migrateCalls } = harness(fake.backend, { accounts: ['acc1', 'acc2'], group: 'claude' });
-    const r = await jobs.callTool('delegate', { description: 'q', prompt: '原任务', run_in_background: false }, ctx(), 'tu2', new AbortController().signal);
+    const r = await jobs.callTool('delegate', { agent: 'general-purpose', description: 'q', prompt: '原任务', run_in_background: false }, ctx(), 'tu2', new AbortController().signal);
     expect(r.isError).toBeUndefined();
     expect(fake.runs).toHaveLength(2); // acc1 1 次 + acc2 1 次，无同账号重试
     expect(migrateCalls).toHaveLength(1);
@@ -261,7 +261,7 @@ describe('DelegateJobs 重试、换账号迁移与兜底', () => {
       return { stopReason: 'end_turn', response: 'switched', sessionId: 's2', accountId: acc, toolCalls: 0 };
     });
     const h1 = harness(f1.backend, { accounts: ['acc1', 'acc2'], group: 'claude', jobsExtra: { now: () => now } });
-    const r1 = await h1.jobs.callTool('delegate', { description: 'rl', prompt: 'p', run_in_background: false }, h1.ctx(), 'tu3a', new AbortController().signal);
+    const r1 = await h1.jobs.callTool('delegate', { agent: 'general-purpose', description: 'rl', prompt: 'p', run_in_background: false }, h1.ctx(), 'tu3a', new AbortController().signal);
     expect(r1.isError).toBeUndefined();
     expect(f1.runs).toHaveLength(2);
     expect(f1.runs[1]!.routeAccountId).toBe('acc2');
@@ -275,7 +275,7 @@ describe('DelegateJobs 重试、换账号迁移与兜底', () => {
       return { stopReason: 'end_turn', response: 'retried-ok', sessionId: 's1', accountId: 'acc1', toolCalls: 0 };
     });
     const h2 = harness(f2.backend, { accounts: ['acc1', 'acc2'], group: 'claude', jobsExtra: { now: () => now } });
-    const r2 = await h2.jobs.callTool('delegate', { description: 'rl2', prompt: 'p', run_in_background: false }, h2.ctx(), 'tu3b', new AbortController().signal);
+    const r2 = await h2.jobs.callTool('delegate', { agent: 'general-purpose', description: 'rl2', prompt: 'p', run_in_background: false }, h2.ctx(), 'tu3b', new AbortController().signal);
     expect(r2.isError).toBeUndefined();
     expect(f2.runs).toHaveLength(2);
     expect(f2.runs[1]!.routeAccountId).toBe('acc1');
@@ -311,7 +311,7 @@ describe('DelegateJobs 重试、换账号迁移与兜底', () => {
       sessionId: sid,
       migrate: async () => ({ ok: false, reason: '源文件不存在' }),
     });
-    const r = await jobs.callTool('delegate', { description: 'fb', prompt: '重构 foo 模块', run_in_background: false }, ctx(), 'tu4', new AbortController().signal);
+    const r = await jobs.callTool('delegate', { agent: 'general-purpose', description: 'fb', prompt: '重构 foo 模块', run_in_background: false }, ctx(), 'tu4', new AbortController().signal);
     expect(r.isError).toBeUndefined();
     expect(fake.runs).toHaveLength(2);
     // 兜底新开会话：不带旧 sessionId
@@ -334,7 +334,7 @@ describe('DelegateJobs 重试、换账号迁移与兜底', () => {
       throw new BackendError('API Error: 401 token expired', undefined, 'acc2');
     });
     const { jobs, ctx } = harness(fake.backend, { accounts: ['acc1', 'acc2'], group: 'claude' });
-    const r = await jobs.callTool('delegate', { description: 'all', prompt: 'p', run_in_background: false }, ctx(), 'tu5', new AbortController().signal);
+    const r = await jobs.callTool('delegate', { agent: 'general-purpose', description: 'all', prompt: 'p', run_in_background: false }, ctx(), 'tu5', new AbortController().signal);
     expect(r.isError).toBe(true);
     expect(fake.runs).toHaveLength(2);
     expect(textOf(r)).toContain('所有候选账号均失败');
@@ -348,7 +348,7 @@ describe('DelegateJobs 重试、换账号迁移与兜底', () => {
       throw new BackendError('prompt is too long: 300000 tokens');
     });
     const h2 = harness(fatalFake.backend, { accounts: ['acc1', 'acc2'], group: 'claude' });
-    const r2 = await h2.jobs.callTool('delegate', { description: 'f', prompt: 'p', run_in_background: false }, h2.ctx(), 'tu5b', new AbortController().signal);
+    const r2 = await h2.jobs.callTool('delegate', { agent: 'general-purpose', description: 'f', prompt: 'p', run_in_background: false }, h2.ctx(), 'tu5b', new AbortController().signal);
     expect(r2.isError).toBe(true);
     expect(fatalFake.runs).toHaveLength(1);
   });
@@ -362,7 +362,7 @@ describe('DelegateJobs 重试、换账号迁移与兜底', () => {
     });
 
     const { jobs, ctx, ids, quota, migrateCalls } = harness(fake.backend, { accounts: ['acc1', 'acc2'], group: 'claude' });
-    const r1 = await jobs.callTool('delegate', { description: 's', prompt: '第一轮', run_in_background: false }, ctx(), 'tu6', new AbortController().signal);
+    const r1 = await jobs.callTool('delegate', { agent: 'general-purpose', description: 's', prompt: '第一轮', run_in_background: false }, ctx(), 'tu6', new AbortController().signal);
     expect(r1.isError).toBeUndefined();
     const cid = cidOf(r1);
     expect(ids.get(cid)).toMatchObject({ accountId: 'acc1', sessionId: 'sess-init' });

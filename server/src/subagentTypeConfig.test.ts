@@ -48,7 +48,7 @@ function writeAgentMd(dir: string, filename: string, content: string): void {
 }
 
 describe('配置校验与落盘（agents 类型覆写）', () => {
-  const base: SubagentConfig = structuredClone(DEFAULT_SUBAGENTS);
+  const base: SubagentConfig = { mode: 'native', native: { model: 'sonnet', effort: 'medium' }, delegate: { default: null } };
 
   it('合法的 agents 覆写通过校验并落盘；全 null 项与非法项静默丢弃不导致 400', () => {
     const input = {
@@ -119,7 +119,7 @@ describe('配置校验与落盘（agents 类型覆写）', () => {
     // 老配置落盘与重载兼容
     const dir = mkTmp();
     const sf = path.join(dir, 'state.json');
-    fs.writeFileSync(sf, JSON.stringify({ subagents: base }));
+    fs.writeFileSync(sf, JSON.stringify({ subagents: base, subagentPresets: 1 }));
     const store = new StateStore(sf);
     expect(store.state.subagents).toEqual(base);
   });
@@ -458,7 +458,7 @@ describe('委派后端优先级、续接、只读限制、自定义 tools 映射
     // 4. general-purpose -> 无 override 无 frontmatter -> 用 cfg.claude；若 cfg.claude 为 null -> 落到 parent
     const r4 = await jobs.callTool(
       'delegate',
-      { description: 'd', prompt: 'p', run_in_background: false },
+      { description: 'd', prompt: 'p', agent: 'general-purpose', run_in_background: false },
       { cwd, backend, defaults: { model: null, effort: null, parentModel: 'opus', parentEffort: 'high' }, agents: scope },
       'tu4',
       new AbortController().signal,

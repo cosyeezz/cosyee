@@ -55,7 +55,11 @@ describe('agy 模型 id', () => {
 
 describe('子代理配置与迁移', () => {
   it('sanitize 落回默认；parse 有非法字段就拒绝', () => {
-    expect(sanitizeSubagents(null)).toEqual(DEFAULT_SUBAGENTS);
+    expect(sanitizeSubagents(null)).toEqual({
+      mode: 'native',
+      native: { model: 'sonnet', effort: 'medium' },
+      delegate: { default: null },
+    });
     const ok: SubagentConfig = {
       mode: 'delegate',
       native: { model: 'opus', effort: 'max' },
@@ -96,8 +100,12 @@ describe('子代理配置与迁移', () => {
   });
 
   it('migrateSubagents：老数据从 agentModels + nativeAgents 迁移，已有 subagents 优先', () => {
-    // 空对象 -> 默认配置
-    expect(migrateSubagents({})).toEqual(DEFAULT_SUBAGENTS);
+    // 空对象 -> 默认基础配置（不含出厂预设，预设由 StateStore 一次性迁移补齐）
+    expect(migrateSubagents({})).toEqual({
+      mode: 'native',
+      native: { model: 'sonnet', effort: 'medium' },
+      delegate: { default: null },
+    });
     // nativeAgents: false 且有 agy 账号 -> mode: 'delegate'，老 agentModels.claude -> native，agentModels.agy -> delegate.default
     expect(
       migrateSubagents({
