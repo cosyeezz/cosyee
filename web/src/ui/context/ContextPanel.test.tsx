@@ -614,38 +614,36 @@ describe('ContextPanel 用量与花费', () => {
     return svg;
   };
 
-  it('排在缓存命中率之后；显示合计、本轮、每次请求均与缓存已省', () => {
+  it('排在缓存命中率之后；显示总花费、总处理量与每轮柱状图，价格来源收进 ⓘ', () => {
     const el = render(panel());
     const subs = [...el.querySelectorAll('.cz-ctx__sub')].map((n) => n.textContent);
     expect(subs.indexOf('用量与花费')).toBeGreaterThan(subs.indexOf('上下文与缓存'));
     expect(el.querySelector('[data-testid="cost-total"]')?.textContent).toBe('$0.36');
-    const stats = section(el).querySelector('.cz-ctx__cost-stats')!.textContent!;
-    expect(stats).toContain('本轮 $0.04');
-    expect(stats).toContain('每次请求均 $0.18');
-    expect(stats).toContain('缓存已省 $2.69');
+    expect(el.querySelector('[data-testid="usage-processed"]')?.textContent).toBe('1m');
     expect(section(el).querySelectorAll('.cz-ctx__cost-col')).toHaveLength(2);
-    expect(section(el).textContent).toContain('价格来自内置价格表');
+    expect(section(el).querySelector('.cz-ctx__info-tip')?.getAttribute('title')).toContain('价格来自内置价格表');
   });
 
-  it('节标题一律为「用量与花费」，价格来源紧跟标题、下面是每轮花费图，不显示计费口径', () => {
+  it('节标题一律为「用量与花费」，价格来源在标题旁 ⓘ 提示，下方依次为主数字与每轮花费图', () => {
     const el = render(panel({ billing: 'subscription' }));
     expect(section(el).querySelector('.cz-ctx__sub')?.textContent).toBe('用量与花费');
-    const head = section(el).querySelector('.cz-ctx__cost-top');
-    const src = head?.nextElementSibling;
-    expect(src?.classList.contains('cz-ctx__cost-src')).toBe(true);
-    expect(src?.nextElementSibling?.querySelector('.cz-ctx__cost-svg')).not.toBeNull();
-    expect(section(el).querySelector('.cz-ctx__cost-src')?.textContent).toBe('价格来自内置价格表（暂时取不到官方最新价）');
+    expect(section(el).querySelector('.cz-ctx__cost-src')).toBeNull();
+    const head = section(el).querySelector('.cz-ctx__usage-head');
+    expect(head?.querySelector('.cz-ctx__info-tip')?.getAttribute('title')).toBe('价格来自内置价格表（暂时取不到官方最新价）');
+    const hero = head?.nextElementSibling;
+    expect(hero?.classList.contains('cz-ctx__usage-hero')).toBe(true);
+    expect(hero?.nextElementSibling?.querySelector('.cz-ctx__cost-svg')).not.toBeNull();
     act(() => root!.render(panel({ billing: 'thirdParty' })));
     expect(section(el).querySelector('.cz-ctx__sub')?.textContent).toBe('用量与花费');
-    expect(section(el).querySelector('.cz-ctx__cost-src')?.textContent).toBe('价格来自内置价格表（暂时取不到官方最新价）');
+    expect(section(el).querySelector('.cz-ctx__info-tip')?.getAttribute('title')).toBe('价格来自内置价格表（暂时取不到官方最新价）');
     act(() => root!.render(panel({ billing: 'api' })));
-    expect(section(el).querySelector('.cz-ctx__cost-src')?.textContent).toBe('价格来自内置价格表（暂时取不到官方最新价）');
+    expect(section(el).querySelector('.cz-ctx__info-tip')?.getAttribute('title')).toBe('价格来自内置价格表（暂时取不到官方最新价）');
   });
 
-  it('官方价格表显示更新时间', () => {
+  it('官方价格表在 ⓘ 提示更新时间', () => {
     const at = new Date(2026, 10, 3, 9, 5).getTime();
     const el = render(panel({ pricing: { source: 'official', fetchedAt: at, models: BUILTIN_PRICES.models } }));
-    expect(section(el).textContent).toContain('价格来自 Anthropic 官方价格页，11月3日 09:05 更新');
+    expect(section(el).querySelector('.cz-ctx__info-tip')?.getAttribute('title')).toContain('价格来自 Anthropic 官方价格页，11月3日 09:05 更新');
   });
 
   it('不认识的模型提示没有计入；CLI 花费对不上时提示价格表可能过期', () => {
@@ -706,9 +704,8 @@ describe('ContextPanel 用量与花费', () => {
         }),
       ),
     );
-    expect(section(el).querySelector('.cz-ctx__info-tip')).toBeNull();
-    expect(section(el).textContent).toContain('整个会话');
-    click(section(el).querySelector('.cz-ctx__usage-sum')!);
+    expect(section(el).querySelector('.cz-ctx__info-tip')?.getAttribute('title')).not.toContain('子代理的花费还在读取');
+    click(section(el).querySelector('[data-testid="usage-subs"] > .cz-ctx__usage-row')!);
     expect(section(el).textContent).toContain('原生子代理');
     expect(section(el).textContent).toContain('$1.00');
     expect(section(el).querySelector('rect.cz-ctx__cost-bar.is-sub')).not.toBeNull();

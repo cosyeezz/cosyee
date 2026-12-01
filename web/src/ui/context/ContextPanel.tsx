@@ -12,6 +12,7 @@ import { viewportBounds } from '../layout/viewport';
 import { Menu, type MenuEntry } from '../menus/Menu';
 import { useWake } from '../motion/useWake';
 import { useHeld } from '../motion/useHeld';
+import { reducedMotion } from '../motion/reduced';
 import { Subagents, type SubagentsProps } from './Subagents';
 import { ContextTrend } from './ContextTrend';
 import { UsageSection, type Billing } from './UsageSection';
@@ -195,6 +196,35 @@ export function ContextPanel({
   }, []);
   const [toolsOpen, setToolsOpen] = useState(false);
   const [mcpOpen, setMcpOpen] = useState(false);
+  // 点击「用量与花费」里的「主会话」行：把顶部主会话走势滚进视野并短暂高亮
+  const overviewRef = useRef<HTMLElement>(null);
+  const [overviewFlash, setOverviewFlash] = useState(false);
+  const flashTimerRef = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+  }, []);
+  const focusMainTrend = useCallback(() => {
+    const el = overviewRef.current;
+    if (!el) return;
+    const box = el.closest('.cz-ctx__body');
+    const behavior: ScrollBehavior = reducedMotion() ? 'auto' : 'smooth';
+    if (box && typeof box.scrollTo === 'function') {
+      const padTop = Number.parseFloat(getComputedStyle(box).paddingTop) || 0;
+      box.scrollTo({ top: Math.max(0, el.offsetTop - padTop), behavior });
+    } else if (typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ behavior, block: 'start' });
+    }
+    if (reducedMotion()) return;
+    if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+    setOverviewFlash(false);
+    requestAnimationFrame(() => {
+      setOverviewFlash(true);
+      flashTimerRef.current = window.setTimeout(() => {
+        setOverviewFlash(false);
+        flashTimerRef.current = null;
+      }, 1200);
+    });
+  }, []);
   // 数据第一次到达时：数字滚动、条形擦出、走势描出、各块依次出现
   const waking = useWake(!!usage);
   // 每个工具在本会话里的调用次数（会话流每次更新都会变，按 turns 记忆）
@@ -307,7 +337,11 @@ export function ContextPanel({
           </div>
         )}
         {/* 上下文与缓存：标题 + 刷新/收起、ContextTrend（当前上下文大数字 + 可展开占比条 + 缓存命中折线 + 上下文堆叠柱） */}
-        <section className="cz-ctx__section cz-ctx__section--first cz-ctx__overview-sec" aria-label="上下文与缓存">
+        <section
+          ref={overviewRef}
+          className={`cz-ctx__section cz-ctx__section--first cz-ctx__overview-sec${overviewFlash ? ' is-flash' : ''}`}
+          aria-label="上下文与缓存"
+        >
           <div className="cz-ctx__sec-top">
             <h3 className="cz-ctx__sub">上下文与缓存</h3>
             <div className="cz-ctx__head-actions">
@@ -328,7 +362,7 @@ export function ContextPanel({
           />
         </section>
 
-        {/* 用量与花费：token 用量与按价格表算的会话金额，按层级 / 模型查看 */}
+        {/* 用量与花费：总花费与总处理量、每轮花费柱状图与主会话 / 子代理层级 */}
         <UsageSection
           snapshot={sessionUsage}
           points={cache}
@@ -345,6 +379,7 @@ export function ContextPanel({
           intro={waking}
           onJumpTurn={onJumpTurn}
           onOpenSubagent={onOpenSubagent}
+          onFocusMainTrend={focusMainTrend}
         />
 
         {/* 可展开：Skills（开 / 手动 / 关 三态） */}
