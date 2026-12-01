@@ -47,13 +47,24 @@ pub(crate) fn log_since(from: usize) -> (Vec<String>, usize) {
 /// 当前（或上一个）耗时任务，保留到下一个任务开始
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct Job {
-    /// "install" | "update" | "build" | "clone" | "start"
+    /// "install" | "update" | "build" | "clone" | "start" | "build-staged" | "restart-staged"
     pub kind: &'static str,
     /// "running" | "done" | "failed"
     pub state: &'static str,
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub step: Option<&'static str>,
+    #[serde(rename = "startedAt")]
+    pub started_at: u64,
+    #[serde(rename = "finishedAt", skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<u64>,
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 static JOB: Mutex<Option<Job>> = Mutex::new(None);
@@ -72,7 +83,14 @@ fn clear_job() {
 
 fn begin_job(kind: &'static str) {
     clear_log();
-    *job_slot() = Some(Job { kind, state: "running", error: None, step: None });
+    *job_slot() = Some(Job {
+        kind,
+        state: "running",
+        error: None,
+        step: None,
+        started_at: now_ms(),
+        finished_at: None,
+    });
 }
 
 fn set_step(step: &'static str) {
@@ -91,6 +109,7 @@ fn finish_job<T>(result: Result<T, String>) -> Result<T, String> {
     if let Some(j) = job_slot().as_mut() {
         j.state = if result.is_ok() { "done" } else { "failed" };
         j.error = result.as_ref().err().cloned();
+        j.finished_at = Some(now_ms());
         // 成功后不再显示「正在…」；失败时保留，说明卡在哪一步
         if result.is_ok() {
             j.step = None;
@@ -518,10 +537,8 @@ fn spawn_server(entry: &Path, tailnet: bool) -> Result<bool, String> {
             return Err(format!("服务端退出了（{st}）：\n{}", tail(&lf, 12)));
         }
         if started.elapsed() > Duration::from_secs(15) {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-            return Err(format!("等了 15 秒服务端还没响应：\n{}", tail(&lf, 12)));
+            source::kill_tree(&mut child);
+            return Err(format!("等了 15 秒服务端还没响应，已终止：\n{}", tail(&lf, 12)));
         }
         std::thread::sleep(Duration::from_millis(300));
     }
@@ -565,13 +582,15 @@ fn needs_build(cfg: &HostConfig) -> Result<bool, String> {
     Ok(!info.built)
 }
 
-/// 装依赖 → 打包
+/// 装依赖 → 暂存打包 → 切换并提交（服务未运行时使用）
 fn compile(cfg: &HostConfig) -> Result<(), String> {
     let dir = Path::new(&cfg.source.path);
     set_step("正在安装依赖");
     source::install_deps(dir, &log_line)?;
     set_step("正在编译");
-    source::pack(dir, &log_line)
+    source::pack_staged(dir, &log_line)?;
+    source::swap_staged(dir)?;
+    source::commit_staged(dir)
 }
 
 fn compile_and_start(cfg: &HostConfig, tailnet: bool) -> Result<(), String> {
@@ -623,43 +642,169 @@ fn both(operation: Result<(), String>, restart: Result<(), String>) -> Result<()
     }
 }
 
-/// 停服务 → npm 安装 → 原来在跑就启动（装失败也把原来的版本启动回来）
+fn restore_package_backup(pkg: &Path, prev: &Path) -> Result<(), String> {
+    if pkg.exists() {
+        std::fs::remove_dir_all(pkg).map_err(|e| format!("无法删除失败的新包 {}：{e}", pkg.display()))?;
+    }
+    std::fs::rename(prev, pkg).map_err(|e| format!("无法还原旧包 {}：{e}", prev.display()))
+}
+
+/// 停服务 → 备份旧包 → npm 安装 → 原来在跑就启动（新包启动失败自动回退旧包并重启；成功删备份）
 fn install_package(cfg: &HostConfig, tailnet: bool) -> Result<(), String> {
     let was_running = running();
     if was_running {
         set_step("正在停止服务");
         stop_inner()?;
     }
+    let backup = npm_root().and_then(|root| {
+        let pkg = root.join("cosyee-server");
+        if !pkg.join("server.mjs").is_file() {
+            return None;
+        }
+        let prev = root.join("cosyee-server.prev");
+        let _ = std::fs::remove_dir_all(&prev);
+        match source::copy_dir(&pkg, &prev) {
+            Ok(()) => Some((pkg, prev)),
+            Err(e) => {
+                log(format!("备份旧版安装包失败（继续安装）：{e}"));
+                None
+            }
+        }
+    });
     set_step("正在安装服务端");
     let installed = install_inner().map(|_| ());
+    if let Err(install_err) = installed {
+        if let Some((pkg, prev)) = &backup {
+            match restore_package_backup(pkg, prev) {
+                Ok(()) => log("已恢复旧版安装包"),
+                Err(e) => log(e),
+            }
+        }
+        if !was_running {
+            return Err(install_err);
+        }
+        set_step("正在启动服务");
+        return both(Err(install_err), start_inner(cfg, tailnet));
+    }
     if !was_running {
-        return installed;
+        if let Some((_, prev)) = &backup {
+            let _ = std::fs::remove_dir_all(prev);
+        }
+        return Ok(());
     }
     set_step("正在启动服务");
-    both(installed, start_inner(cfg, tailnet))
+    match start_inner(cfg, tailnet) {
+        Ok(()) => {
+            if let Some((_, prev)) = &backup {
+                let _ = std::fs::remove_dir_all(prev);
+            }
+            Ok(())
+        }
+        Err(start_err) => {
+            log(format!("新版本启动失败：{start_err}"));
+            let Some((pkg, prev)) = &backup else {
+                return Err(format!("已完成，但重新启动服务失败：{start_err}"));
+            };
+            log("正在回退到上一版…");
+            if let Err(rb_err) = restore_package_backup(pkg, prev) {
+                return Err(format!("新版本启动失败：{start_err}；回退文件也失败：{rb_err}"));
+            }
+            match start_entry(&pkg.join("server.mjs"), tailnet) {
+                Ok(()) => {
+                    log("已回退到上一版并重新启动");
+                    Err(format!("新版本启动失败，已回退到上一版：{start_err}"))
+                }
+                Err(rb_start_err) => {
+                    log(format!("回退后启动上一版也失败：{rb_start_err}"));
+                    Err(format!("新版本启动失败：{start_err}；回退后启动上一版也失败：{rb_start_err}"))
+                }
+            }
+        }
+    }
 }
 
-/// 下载 / 拉取 → 装依赖（服务照常运行）→ 停服务 → 打包 → 原来在跑就启动。
-/// 打包失败时用上一次编译的结果启动；还没有源码编译结果（刚从安装包切过来）就用安装包的。
-fn install_source(cfg: &HostConfig, tailnet: bool) -> Result<(), String> {
+/// 拉取源码 → 装依赖 → 暂存编译（不碰正在运行的 dist，也不停服务）
+fn build_staged(cfg: &HostConfig) -> Result<(), String> {
     fetch_source(cfg)?;
     let dir = Path::new(&cfg.source.path);
     set_step("正在安装依赖");
     source::install_deps(dir, &log_line)?;
+    set_step("正在编译");
+    source::pack_staged(dir, &log_line)
+}
+
+/// 切换暂存的新版本并按需启动；启动失败自动回退上一版（或刚切到源码模式时回退安装包入口）并重新启动。
+fn activate_staged_with(
+    dir: &Path,
+    should_start: bool,
+    fallback_entry: Option<PathBuf>,
+    mut start_fn: impl FnMut(&Path) -> Result<(), String>,
+    commit_fn: impl FnOnce(&Path) -> Result<(), String>,
+    log_fn: &dyn Fn(String),
+) -> Result<(), String> {
+    source::swap_staged(dir)?;
+    if !should_start {
+        return commit_fn(dir);
+    }
+    let new_entry = source::server_entry(dir);
+    match start_fn(&new_entry) {
+        Ok(()) => commit_fn(dir),
+        Err(start_err) => {
+            log_fn(format!("新版本启动失败：{start_err}"));
+            log_fn("正在回退到上一版…".into());
+            if let Err(rb_err) = source::rollback_staged(dir) {
+                return Err(format!("新版本启动失败：{start_err}；回退文件也失败：{rb_err}"));
+            }
+            let prev_entry = if source::server_entry(dir).is_file() {
+                Ok(source::server_entry(dir))
+            } else if let Some(fb) = fallback_entry.filter(|p| p.is_file()) {
+                Ok(fb)
+            } else {
+                Err("没有可回退的上一版本".to_string())
+            };
+            match prev_entry.and_then(|e| start_fn(&e)) {
+                Ok(()) => {
+                    log_fn("已回退到上一版并重新启动".into());
+                    Err(format!("新版本启动失败，已回退到上一版：{start_err}"))
+                }
+                Err(rb_start_err) => {
+                    log_fn(format!("回退后启动上一版也失败：{rb_start_err}"));
+                    Err(format!("新版本启动失败：{start_err}；回退后启动上一版也失败：{rb_start_err}"))
+                }
+            }
+        }
+    }
+}
+
+/// 停服务（若在跑）→ swap_staged → 启动（失败回退上一版）→ commit_staged。
+fn restart_staged(cfg: &HostConfig, tailnet: bool, start_if_stopped: bool) -> Result<(), String> {
+    let dir = Path::new(&cfg.source.path);
+    if !source::has_staged(dir) {
+        return Err("没有已编译的新版本可供切换（先执行编译）".into());
+    }
     let was_running = running();
     if was_running {
         set_step("正在停止服务");
         stop_inner()?;
     }
-    set_step("正在编译");
-    let built = source::pack(dir, &log_line);
-    if !was_running {
-        return built;
-    }
-    set_step("正在启动服务");
-    let entry = configured_entry(cfg)
-        .or_else(|e| configured_entry(&HostConfig { mode: Mode::Package, ..cfg.clone() }).map_err(|_| e));
-    both(built, entry.and_then(|entry| start_entry(&entry, tailnet)))
+    let should_start = was_running || start_if_stopped;
+    set_step(if should_start { "正在切换并启动服务" } else { "正在切换版本" });
+    let fallback = configured_entry(&HostConfig { mode: Mode::Package, ..cfg.clone() }).ok();
+    activate_staged_with(
+        dir,
+        should_start,
+        fallback,
+        |entry| start_entry(entry, tailnet),
+        source::commit_staged,
+        &log_line,
+    )
+}
+
+/// 下载 / 拉取 → 装依赖 → 暂存编译（服务照常运行）→ 停服务 → 切换 → 原来在跑就启动（失败自动回退上一版）。
+/// 原来没在跑：只 swap + commit，不启动。
+fn install_source(cfg: &HostConfig, tailnet: bool) -> Result<(), String> {
+    build_staged(cfg)?;
+    restart_staged(cfg, tailnet, false)
 }
 
 #[derive(Debug)]
@@ -712,6 +857,32 @@ pub(crate) fn request_install(from_daemon: bool) -> Result<(), OpError> {
         Mode::Package => install_package(&cfg, tailnet),
         Mode::Source => install_source(&cfg, tailnet),
     });
+    Ok(())
+}
+
+/// 管理接口 /build-staged：拉取 → 装依赖 → 暂存编译，不停服务
+pub(crate) fn request_build_staged() -> Result<(), OpError> {
+    let guard = take_busy().map_err(OpError::Busy)?;
+    let cfg = config::load();
+    if cfg.mode != Mode::Source {
+        return Err(OpError::Conflict("当前不是源码模式".into()));
+    }
+    spawn_job("build-staged", guard, move || build_staged(&cfg));
+    Ok(())
+}
+
+/// 管理接口 /restart-staged：停服务 → 切换暂存版本 → 启动（失败回退上一版）→ 提交
+pub(crate) fn request_restart_staged(from_daemon: bool) -> Result<(), OpError> {
+    let guard = take_busy().map_err(OpError::Busy)?;
+    let cfg = config::load();
+    if cfg.mode != Mode::Source {
+        return Err(OpError::Conflict("当前不是源码模式".into()));
+    }
+    if !source::has_staged(Path::new(&cfg.source.path)) {
+        return Err(OpError::Conflict("没有已编译的新版本可供切换（先执行编译）".into()));
+    }
+    let tailnet = cfg.tailnet.unwrap_or(from_daemon);
+    spawn_job("restart-staged", guard, move || restart_staged(&cfg, tailnet, true));
     Ok(())
 }
 
@@ -1417,23 +1588,11 @@ fn auto_update_tick() {
     if api_running_count() != Some(0) {
         return;
     }
-    clear_log();
+    begin_job("update");
     log("自动更新：发现服务端新版本，没有任务在执行，开始更新");
-    log("自动更新：停止服务端");
-    if let Err(e) = stop_inner() {
-        log(format!("自动更新：停止失败，放弃本次更新：{e}"));
-        return;
-    }
-    log("自动更新：安装新版本");
-    match install_inner() {
-        Ok(v) => log(format!("自动更新：已安装 {v}")),
-        // 装失败了也把原来的版本启动回来
-        Err(e) => log(format!("自动更新：安装失败：{e}")),
-    }
-    log("自动更新：启动服务端");
-    match start_inner(&cfg, tailnet) {
+    match finish_job(install_package(&cfg, tailnet)) {
         Ok(()) => log("自动更新：完成"),
-        Err(e) => log(format!("自动更新：启动失败：{e}")),
+        Err(e) => log(format!("自动更新：失败：{e}")),
     }
 }
 
@@ -1746,5 +1905,164 @@ mod tests {
         clear_offline_job("kiro");
         assert!(!offline_job_running("kiro"));
         OFFLINE_JOBS.lock().unwrap().clear();
+    }
+
+    #[test]
+    fn activate_staged_rolls_back_when_new_start_fails() {
+        let t = config::testutil::TempDir::new("activate-rb");
+        let src = t.0.join("src");
+        std::fs::create_dir_all(source::dist_dir(&src)).unwrap();
+        std::fs::write(source::server_entry(&src), "v1").unwrap();
+        std::fs::create_dir_all(source::staged_dir(&src)).unwrap();
+        std::fs::write(source::staged_entry(&src), "v2-broken").unwrap();
+
+        let mut started_contents = Vec::new();
+        let mut committed = false;
+        let logs = std::cell::RefCell::new(Vec::new());
+        let err = activate_staged_with(
+            &src,
+            true,
+            None,
+            |entry| {
+                let body = std::fs::read_to_string(entry).unwrap();
+                started_contents.push(body.clone());
+                if body == "v2-broken" {
+                    Err("port bind failed".into())
+                } else {
+                    Ok(())
+                }
+            },
+            |_| {
+                committed = true;
+                Ok(())
+            },
+            &|line| logs.borrow_mut().push(line),
+        )
+        .unwrap_err();
+
+        assert!(err.contains("新版本启动失败，已回退到上一版"), "{err}");
+        assert!(err.contains("port bind failed"), "{err}");
+        assert!(!committed, "失败回退时不应该 commit");
+        assert_eq!(started_contents, vec!["v2-broken", "v1"]);
+        assert_eq!(std::fs::read_to_string(source::server_entry(&src)).unwrap(), "v1");
+        assert!(!source::prev_dir(&src).exists());
+        assert!(logs.borrow().iter().any(|l| l.contains("port bind failed")));
+    }
+
+    #[test]
+    fn activate_staged_reports_both_errors_when_rollback_start_also_fails() {
+        let t = config::testutil::TempDir::new("activate-both-fail");
+        let src = t.0.join("src");
+        std::fs::create_dir_all(source::dist_dir(&src)).unwrap();
+        std::fs::write(source::server_entry(&src), "v1").unwrap();
+        std::fs::create_dir_all(source::staged_dir(&src)).unwrap();
+        std::fs::write(source::staged_entry(&src), "v2").unwrap();
+
+        let mut calls = 0;
+        let err = activate_staged_with(
+            &src,
+            true,
+            None,
+            |_| {
+                calls += 1;
+                if calls == 1 {
+                    Err("new crash".into())
+                } else {
+                    Err("old crash".into())
+                }
+            },
+            |_| Ok(()),
+            &|_| {},
+        )
+        .unwrap_err();
+
+        assert!(err.contains("new crash") && err.contains("old crash"), "{err}");
+        assert_eq!(std::fs::read_to_string(source::server_entry(&src)).unwrap(), "v1");
+    }
+
+    #[test]
+    fn activate_staged_falls_back_to_package_entry_when_no_prev_dist() {
+        let t = config::testutil::TempDir::new("activate-pkg-fb");
+        let src = t.0.join("src");
+        let pkg_entry = t.0.join("pkg").join("server.mjs");
+        std::fs::create_dir_all(pkg_entry.parent().unwrap()).unwrap();
+        std::fs::write(&pkg_entry, "pkg-v1").unwrap();
+        std::fs::create_dir_all(source::staged_dir(&src)).unwrap();
+        std::fs::write(source::staged_entry(&src), "src-bad").unwrap();
+
+        let mut started_paths = Vec::new();
+        let err = activate_staged_with(
+            &src,
+            true,
+            Some(pkg_entry.clone()),
+            |entry| {
+                started_paths.push(entry.to_path_buf());
+                if entry == source::server_entry(&src) {
+                    Err("bad source build".into())
+                } else {
+                    Ok(())
+                }
+            },
+            |_| Ok(()),
+            &|_| {},
+        )
+        .unwrap_err();
+
+        assert!(err.contains("新版本启动失败，已回退到上一版"), "{err}");
+        assert_eq!(started_paths, vec![source::server_entry(&src), pkg_entry]);
+        assert!(!source::server_entry(&src).exists());
+    }
+
+    #[test]
+    fn activate_staged_commits_without_starting_when_not_running() {
+        let t = config::testutil::TempDir::new("activate-stopped");
+        let src = t.0.join("src");
+        std::fs::create_dir_all(source::dist_dir(&src)).unwrap();
+        std::fs::write(source::server_entry(&src), "v1").unwrap();
+        std::fs::create_dir_all(source::staged_dir(&src)).unwrap();
+        std::fs::write(source::staged_entry(&src), "v2").unwrap();
+
+        let mut started = false;
+        let mut committed = false;
+        activate_staged_with(
+            &src,
+            false,
+            None,
+            |_| {
+                started = true;
+                Ok(())
+            },
+            |_| {
+                committed = true;
+                Ok(())
+            },
+            &|_| {},
+        )
+        .unwrap();
+
+        assert!(!started);
+        assert!(committed);
+        assert_eq!(std::fs::read_to_string(source::server_entry(&src)).unwrap(), "v2");
+    }
+
+    #[test]
+    fn job_records_finished_at_and_persists_after_finish() {
+        begin_job("restart-staged");
+        let running = current_job().unwrap();
+        assert_eq!(running.kind, "restart-staged");
+        assert_eq!(running.state, "running");
+        assert!(running.started_at > 0);
+        assert!(running.finished_at.is_none());
+
+        let _ = finish_job::<()>(Err("新版本启动失败，已回退到上一版：boom".into()));
+        let done = current_job().unwrap();
+        assert_eq!(done.kind, "restart-staged");
+        assert_eq!(done.state, "failed");
+        assert_eq!(done.error.as_deref(), Some("新版本启动失败，已回退到上一版：boom"));
+        assert!(done.finished_at.is_some_and(|t| t >= done.started_at));
+        let v = serde_json::to_value(&done).unwrap();
+        assert!(v.get("startedAt").and_then(|x| x.as_u64()).is_some());
+        assert!(v.get("finishedAt").and_then(|x| x.as_u64()).is_some());
+        clear_job();
     }
 }

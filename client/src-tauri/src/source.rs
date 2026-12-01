@@ -30,8 +30,28 @@ pub fn dist_dir(src: &Path) -> PathBuf {
     DIST_DIR.iter().fold(src.to_path_buf(), |p, s| p.join(s))
 }
 
+pub fn staged_dir(src: &Path) -> PathBuf {
+    dist_dir(src).with_file_name("cosyee-server.next")
+}
+
+pub fn prev_dir(src: &Path) -> PathBuf {
+    dist_dir(src).with_file_name("cosyee-server.prev")
+}
+
+fn failed_dir(src: &Path) -> PathBuf {
+    dist_dir(src).with_file_name("cosyee-server.failed")
+}
+
 pub fn server_entry(src: &Path) -> PathBuf {
     dist_dir(src).join("server.mjs")
+}
+
+pub fn staged_entry(src: &Path) -> PathBuf {
+    staged_dir(src).join("server.mjs")
+}
+
+pub fn has_staged(src: &Path) -> bool {
+    staged_entry(src).is_file()
 }
 
 // ───────────── 子进程 ─────────────
@@ -51,7 +71,7 @@ pub fn exe_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     c
 }
 
-fn kill_tree(child: &mut std::process::Child) {
+pub(crate) fn kill_tree(child: &mut std::process::Child) {
     #[cfg(windows)]
     {
         let _ = exe_command("taskkill")
@@ -870,7 +890,7 @@ pub fn install_deps(dir: &Path, log: Log) -> Result<(), String> {
     save_record(&home, dir, |r| r.lock_hash = hash)
 }
 
-fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for e in std::fs::read_dir(from)? {
         let e = e?;
@@ -888,37 +908,94 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// npm run pack:server。打包脚本一开始就清空输出目录，所以先备份上一次的结果，失败时放回去。
-pub fn pack(dir: &Path, log: Log) -> Result<(), String> {
-    let dist = dist_dir(dir);
-    let backup = dist.with_file_name("cosyee-server.prev");
-    let _ = std::fs::remove_dir_all(&backup);
-    let has_backup = server_entry(dir).exists() && copy_dir(&dist, &backup).is_ok();
+/// 在独立暂存目录（cosyee-server.next）里跑 `npm run pack:server`，不碰正在运行的 dist。
+pub fn pack_staged(dir: &Path, log: Log) -> Result<(), String> {
+    let next = staged_dir(dir);
+    if next.exists() {
+        std::fs::remove_dir_all(&next).map_err(|e| format!("无法清理旧的暂存目录 {}：{e}", next.display()))?;
+    }
     log("> npm run pack:server".into());
-    let mut result = run_logged(npm_command(dir, &["run", "pack:server"]), "编译（npm run pack:server）", PACK_TIMEOUT, log);
-    if result.is_ok() && !server_entry(dir).exists() {
-        result = Err("编译结束了，但没有生成 server.mjs".into());
+    let mut cmd = npm_command(dir, &["run", "pack:server"]);
+    cmd.env("COSYEE_BUNDLE_OUT", &next);
+    let result = run_logged(cmd, "编译（npm run pack:server）", PACK_TIMEOUT, log);
+    if let Err(e) = result {
+        let _ = std::fs::remove_dir_all(&next);
+        return Err(e);
     }
-    if result.is_err() {
-        if has_backup {
-            let _ = std::fs::remove_dir_all(&dist);
-            if std::fs::rename(&backup, &dist).is_ok() {
-                log("已恢复上一次编译的结果".into());
-            }
+    if !staged_entry(dir).is_file() {
+        let _ = std::fs::remove_dir_all(&next);
+        return Err("编译结束了，但没有生成 server.mjs".into());
+    }
+    Ok(())
+}
+
+/// dist → cosyee-server.prev（先删旧 prev），next → dist；没有现有 dist 时直接 next → dist。
+pub fn swap_staged(dir: &Path) -> Result<(), String> {
+    let dist = dist_dir(dir);
+    let next = staged_dir(dir);
+    let prev = prev_dir(dir);
+    if !staged_entry(dir).is_file() {
+        return Err("没有已编译的新版本可供切换（先执行编译）".into());
+    }
+    if prev.exists() {
+        std::fs::remove_dir_all(&prev).map_err(|e| format!("无法删除旧备份 {}：{e}", prev.display()))?;
+    }
+    if dist.exists() {
+        std::fs::rename(&dist, &prev).map_err(|e| format!("无法备份当前版本 {}：{e}", dist.display()))?;
+        if let Err(e) = std::fs::rename(&next, &dist) {
+            let _ = std::fs::rename(&prev, &dist);
+            return Err(format!("无法切换到新版本：{e}"));
         }
-        return result;
+    } else {
+        std::fs::rename(&next, &dist).map_err(|e| format!("无法切换到新版本：{e}"))?;
     }
-    let _ = std::fs::remove_dir_all(&backup);
+    Ok(())
+}
+
+/// 当前 dist 改名为 .failed（便于排查，失败则直接删），再把 prev → dist。
+/// 返回是否有上一版被还原（没有 prev 时返回 false，说明当前只是清掉了坏掉的新 dist）。
+pub fn rollback_staged(dir: &Path) -> Result<bool, String> {
+    let dist = dist_dir(dir);
+    let prev = prev_dir(dir);
+    let failed = failed_dir(dir);
+    if dist.exists() {
+        let _ = std::fs::remove_dir_all(&failed);
+        if std::fs::rename(&dist, &failed).is_err() {
+            std::fs::remove_dir_all(&dist).map_err(|e| format!("无法移除启动失败的新版本 {}：{e}", dist.display()))?;
+        }
+    }
+    if prev.exists() {
+        std::fs::rename(&prev, &dist).map_err(|e| format!("无法还原上一版 {}：{e}", prev.display()))?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+fn commit_staged_at(home: &Path, dir: &Path) -> Result<(), String> {
+    let prev = prev_dir(dir);
+    if prev.exists() {
+        let _ = std::fs::remove_dir_all(&prev);
+    }
+    let failed = failed_dir(dir);
+    if failed.exists() {
+        let _ = std::fs::remove_dir_all(&failed);
+    }
     let commit = if dir.join(".git").exists() {
         git_head(dir).map(|h| h.full)
     } else {
         archive_meta(dir).and_then(|m| m.commit)
     };
     let mtime = mtime_ms(&server_entry(dir));
-    save_record(&config::cosyee_home(), dir, |r| {
+    save_record(home, dir, |r| {
         r.commit = commit;
         r.mtime = mtime;
     })
+}
+
+/// 删 prev，记录编译产物对应的 commit 和 mtime。
+pub fn commit_staged(dir: &Path) -> Result<(), String> {
+    commit_staged_at(&config::cosyee_home(), dir)
 }
 
 /// git remote set-url origin（没有 origin 就添加）
@@ -1134,5 +1211,74 @@ mod tests {
         let t = TempDir::new("unpack");
         assert_eq!(unpack_archive(&bytes[..], &t.0).unwrap().as_deref(), Some(sha));
         assert_eq!(std::fs::read_to_string(t.0.join("dir").join("a.txt")).unwrap(), "hi");
+    }
+
+    #[test]
+    fn staged_swap_and_commit_replaces_dist_and_cleans_prev() {
+        let t = TempDir::new("staged-commit");
+        let home = t.0.join("home");
+        let src = t.0.join("src");
+        std::fs::create_dir_all(&home).unwrap();
+        fake_repo(&src);
+        std::fs::create_dir_all(dist_dir(&src)).unwrap();
+        std::fs::write(server_entry(&src), "v1").unwrap();
+        std::fs::create_dir_all(staged_dir(&src)).unwrap();
+        std::fs::write(staged_entry(&src), "v2").unwrap();
+        assert!(has_staged(&src));
+
+        swap_staged(&src).unwrap();
+        assert_eq!(std::fs::read_to_string(server_entry(&src)).unwrap(), "v2");
+        assert_eq!(std::fs::read_to_string(prev_dir(&src).join("server.mjs")).unwrap(), "v1");
+        assert!(!staged_dir(&src).exists());
+
+        commit_staged_at(&home, &src).unwrap();
+        assert!(!prev_dir(&src).exists());
+        let rec = build_record(&home, &src).unwrap();
+        assert_eq!(rec.mtime, mtime_ms(&server_entry(&src)));
+    }
+
+    #[test]
+    fn staged_swap_and_rollback_restores_prev_and_saves_failed() {
+        let t = TempDir::new("staged-rollback");
+        let src = t.0.join("src");
+        std::fs::create_dir_all(dist_dir(&src)).unwrap();
+        std::fs::write(server_entry(&src), "v1").unwrap();
+        std::fs::create_dir_all(staged_dir(&src)).unwrap();
+        std::fs::write(staged_entry(&src), "v2-bad").unwrap();
+
+        swap_staged(&src).unwrap();
+        assert_eq!(std::fs::read_to_string(server_entry(&src)).unwrap(), "v2-bad");
+
+        assert_eq!(rollback_staged(&src).unwrap(), true);
+        assert_eq!(std::fs::read_to_string(server_entry(&src)).unwrap(), "v1");
+        assert!(!prev_dir(&src).exists());
+        assert_eq!(std::fs::read_to_string(failed_dir(&src).join("server.mjs")).unwrap(), "v2-bad");
+    }
+
+    #[test]
+    fn staged_swap_without_existing_dist_and_rollback_removes_failed_dist() {
+        let t = TempDir::new("staged-first");
+        let src = t.0.join("src");
+        std::fs::create_dir_all(staged_dir(&src)).unwrap();
+        std::fs::write(staged_entry(&src), "v1").unwrap();
+
+        swap_staged(&src).unwrap();
+        assert_eq!(std::fs::read_to_string(server_entry(&src)).unwrap(), "v1");
+        assert!(!prev_dir(&src).exists());
+
+        assert_eq!(rollback_staged(&src).unwrap(), false);
+        assert!(!dist_dir(&src).exists());
+        assert_eq!(std::fs::read_to_string(failed_dir(&src).join("server.mjs")).unwrap(), "v1");
+    }
+
+    #[test]
+    fn staged_swap_fails_when_next_missing() {
+        let t = TempDir::new("staged-missing");
+        let src = t.0.join("src");
+        std::fs::create_dir_all(dist_dir(&src)).unwrap();
+        std::fs::write(server_entry(&src), "v1").unwrap();
+
+        assert!(swap_staged(&src).is_err());
+        assert_eq!(std::fs::read_to_string(server_entry(&src)).unwrap(), "v1");
     }
 }

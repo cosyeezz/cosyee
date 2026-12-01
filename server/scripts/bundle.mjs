@@ -14,7 +14,8 @@ import { fileURLToPath } from 'node:url';
 
 const serverRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const repo = path.resolve(serverRoot, '..');
-const out = path.join(serverRoot, 'dist', 'cosyee-server');
+const outOverride = process.env.COSYEE_BUNDLE_OUT?.trim();
+const out = outOverride ? path.resolve(repo, outOverride) : path.join(serverRoot, 'dist', 'cosyee-server');
 const webDist = path.join(repo, 'web', 'dist');
 
 if (!fs.existsSync(path.join(webDist, 'index.html'))) {

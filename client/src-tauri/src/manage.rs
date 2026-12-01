@@ -241,6 +241,8 @@ pub enum Route {
     Start,
     Stop,
     Install,
+    BuildStaged,
+    RestartStaged,
     Check,
     Log { from: usize },
     FsList { path: String },
@@ -305,6 +307,8 @@ pub fn parse_route(method: &str, path: &str) -> Result<Route, ApiErr> {
         ["start"] => vec![("POST", Route::Start)],
         ["stop"] => vec![("POST", Route::Stop)],
         ["install"] => vec![("POST", Route::Install)],
+        ["build-staged"] => vec![("POST", Route::BuildStaged)],
+        ["restart-staged"] => vec![("POST", Route::RestartStaged)],
         ["check"] => vec![("POST", Route::Check)],
         ["log"] => vec![("GET", Route::Log { from: from() })],
         ["fs", "list"] => vec![("GET", Route::FsList { path: param("path") })],
@@ -523,6 +527,14 @@ fn handle(route: Route, body: &Value, ctx: Ctx) -> Result<Value, ApiErr> {
             local::request_install(ctx.daemon)?;
             Ok(json!({ "started": true }))
         }
+        Route::BuildStaged => {
+            local::request_build_staged()?;
+            Ok(json!({ "started": true }))
+        }
+        Route::RestartStaged => {
+            local::request_restart_staged(ctx.daemon)?;
+            Ok(json!({ "started": true }))
+        }
         Route::Check => to_value(local::check_update(&config::load())),
         Route::Log { from } => {
             // 先读任务状态：看到「结束」时日志一定已经写全
@@ -617,6 +629,8 @@ mod tests {
             ("POST", "/start", Route::Start),
             ("POST", "/stop", Route::Stop),
             ("POST", "/install", Route::Install),
+            ("POST", "/build-staged", Route::BuildStaged),
+            ("POST", "/restart-staged", Route::RestartStaged),
             ("POST", "/check", Route::Check),
             ("GET", "/log?from=12", Route::Log { from: 12 }),
             ("GET", "/log", Route::Log { from: 0 }),
@@ -734,7 +748,14 @@ mod tests {
             busy: false,
             log_file: "l".into(),
             package: "pkg",
-            job: Some(local::Job { kind: "build", state: "running", error: None, step: None }),
+            job: Some(local::Job {
+                kind: "build",
+                state: "running",
+                error: None,
+                step: None,
+                started_at: 1000,
+                finished_at: None,
+            }),
             source_info: None,
         };
         let v = serde_json::to_value(&s).unwrap();
@@ -747,7 +768,7 @@ mod tests {
         want.sort_unstable();
         assert_eq!(keys, want);
         assert_eq!(v["mode"], "source");
-        assert_eq!(v["job"], json!({ "kind": "build", "state": "running", "error": null }));
+        assert_eq!(v["job"], json!({ "kind": "build", "state": "running", "error": null, "startedAt": 1000 }));
     }
 
     #[test]
