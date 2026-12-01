@@ -28,8 +28,9 @@ describe('normalizeModelMap', () => {
     expect(m?.extra).toEqual([{ id: 'a' }, { id: 'b', label: 'B' }]);
   });
 
-  it('subagent / fallback 只收合法 id', () => {
-    expect(normalizeModelMap({ subagent: 'deepseek-v3.2', fallback: 'bad name' })).toEqual({ subagent: 'deepseek-v3.2' });
+  it('fallback 只收合法 id', () => {
+    expect(normalizeModelMap({ fallback: 'deepseek-v3.2' })).toEqual({ fallback: 'deepseek-v3.2' });
+    expect(normalizeModelMap({ fallback: 'bad name' })).toBeNull();
   });
 });
 
@@ -71,7 +72,6 @@ describe('applyApiEnv 的模型映射', () => {
           sonnet: { id: 'deepseek-v3.2', label: 'DeepSeek', m1: true },
           haiku: { id: 'minimax-m2.5' },
         },
-        subagent: 'qwen3-coder-next',
         fallback: 'kimi-k2',
       },
     });
@@ -79,10 +79,19 @@ describe('applyApiEnv 的模型映射', () => {
     expect(env.ANTHROPIC_DEFAULT_SONNET_MODEL_NAME).toBe('DeepSeek');
     expect(env.ANTHROPIC_DEFAULT_HAIKU_MODEL).toBe('minimax-m2.5');
     expect(env.ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME).toBeUndefined();
-    expect(env.CLAUDE_CODE_SUBAGENT_MODEL).toBe('qwen3-coder-next');
     expect(env.ANTHROPIC_DEFAULT_MODEL).toBe('kimi-k2');
     // 没配的别名不写，保持 CLI 默认
     expect(env.ANTHROPIC_DEFAULT_OPUS_MODEL).toBeUndefined();
+  });
+
+  it('旧映射对象里残留 subagent 字段时不会写入 CLAUDE_CODE_SUBAGENT_MODEL', () => {
+    const env: NodeJS.ProcessEnv = {};
+    applyApiEnv(env, {
+      ...cfg,
+      models: { subagent: 'qwen3-coder-next', fallback: 'kimi-k2' } as unknown as NonNullable<Parameters<typeof applyApiEnv>[1]['models']>,
+    });
+    expect(env.CLAUDE_CODE_SUBAGENT_MODEL).toBeUndefined();
+    expect(env.ANTHROPIC_DEFAULT_MODEL).toBe('kimi-k2');
   });
 
   it('清掉外部环境继承来的模型变量（含会抢先于 HAIKU 的 SMALL_FAST_MODEL）', () => {

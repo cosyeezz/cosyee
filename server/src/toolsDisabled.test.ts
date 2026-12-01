@@ -195,17 +195,31 @@ describe('POST /api/agents', () => {
       .filter((l) => l.startsWith(`SCTRL ${SID} apply_flag_settings `))
       .map((l) => JSON.parse(l.slice(`SCTRL ${SID} apply_flag_settings `.length)) as { permissions: { deny: string[] } });
 
-  it('校验：含括号 / 空白的名字与非布尔 enabled 返回 400', async () => {
-    expect((await post('/api/agents', { name: 'a(b)', enabled: false })).status).toBe(400);
-    expect((await post('/api/agents', { name: 'a b', enabled: false })).status).toBe(400);
-    expect((await post('/api/agents', { name: 'Explore', enabled: 1 })).status).toBe(400);
+  it('校验：缺失/非法 mode、含括号 / 空白的名字与非布尔 enabled 返回 400', async () => {
+    expect((await post('/api/agents', { name: 'Explore', enabled: false })).status).toBe(400);
+    expect((await post('/api/agents', { mode: 'bad', name: 'Explore', enabled: false })).status).toBe(400);
+    expect((await post('/api/agents', { mode: 'native', name: 'a(b)', enabled: false })).status).toBe(400);
+    expect((await post('/api/agents', { mode: 'native', name: 'a b', enabled: false })).status).toBe(400);
+    expect((await post('/api/agents', { mode: 'native', name: 'Explore', enabled: 1 })).status).toBe(400);
   });
 
-  it('关闭后落盘，以 Agent(名字) 与停用工具一起整体下发；随上下文带上；重新开启后移除', async () => {
+  it('关闭后落盘，仅 native 名单以 Agent(名字) 与停用工具一起整体下发；随上下文按模式带上；重新开启后移除', async () => {
     await post('/api/tools', { name: 'Glob', enabled: false });
-    const r = await post('/api/agents', { name: 'Explore', enabled: false });
+    const rDel = await post('/api/agents', { mode: 'delegate', name: 'Plan', enabled: false });
+    expect(rDel.status).toBe(200);
+    expect(((await rDel.json()) as { disabledAgents: { native: string[]; delegate: string[] } }).disabledAgents).toEqual({
+      native: [],
+      delegate: ['Plan'],
+    });
+    // delegate 名单不进入 permissions.deny 的 Agent(x)
+    expect(appliesForSid().pop()?.permissions.deny).toEqual(['Glob', ...DELEGATE_TOOL_NAMES]);
+
+    const r = await post('/api/agents', { mode: 'native', name: 'Explore', enabled: false });
     expect(r.status).toBe(200);
-    expect(((await r.json()) as { disabledAgents: string[] }).disabledAgents).toEqual(['Explore']);
+    expect(((await r.json()) as { disabledAgents: { native: string[]; delegate: string[] } }).disabledAgents).toEqual({
+      native: ['Explore'],
+      delegate: ['Plan'],
+    });
     expect(appliesForSid().pop()?.permissions.deny).toEqual(['Glob', 'Agent(Explore)', ...DELEGATE_TOOL_NAMES]);
     await vi.waitFor(() => {
       const o = JSON.parse(fs.readFileSync(stateFile, 'utf8')) as { disabledAgents?: string[] };
@@ -213,14 +227,15 @@ describe('POST /api/agents', () => {
     });
 
     const sid = '0b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9a13';
-    const ctx = (await (await post(`/api/context/${sid}/refresh`, { cwd, draft: true })).json()) as { disabledAgents?: string[] };
-    expect(ctx.disabledAgents).toEqual(['Explore']);
+    const ctx = (await (await post(`/api/context/${sid}/refresh`, { cwd, draft: true })).json()) as { disabledAgents?: { native: string[]; delegate: string[] } };
+    expect(ctx.disabledAgents).toEqual({ native: ['Explore'], delegate: ['Plan'] });
     const args = log().filter((l) => l.startsWith('ARGS ')).pop()!;
     const argv = JSON.parse(args.slice(5)) as string[];
     const settings = JSON.parse(argv[argv.indexOf('--settings') + 1]!) as { permissions?: { deny?: string[] } };
     expect(settings.permissions?.deny).toEqual(['Glob', 'Agent(Explore)', ...DELEGATE_TOOL_NAMES]);
 
-    await post('/api/agents', { name: 'Explore', enabled: true });
+    await post('/api/agents', { mode: 'native', name: 'Explore', enabled: true });
+    await post('/api/agents', { mode: 'delegate', name: 'Plan', enabled: true });
     expect(appliesForSid().pop()?.permissions.deny).toEqual(['Glob', ...DELEGATE_TOOL_NAMES]);
     await post('/api/tools', { name: 'Glob', enabled: true });
     expect(appliesForSid().pop()?.permissions.deny).toEqual([...DELEGATE_TOOL_NAMES]);
@@ -236,7 +251,7 @@ describe('POST /api/subagents', () => {
       expect(sub?.mode).toBe(wantMode);
       if (wantBackend) expect(sub?.delegate.default?.backend).toBe(wantBackend);
     });
-  type Ctx = { nativeAgents?: boolean; disabledTools?: string[]; disabledAgents?: string[] };
+  type Ctx = { nativeAgents?: boolean; disabledTools?: string[]; disabledAgents?: { native: string[]; delegate: string[] } };
   const refresh = async (sid: string) => (await (await post(`/api/context/${sid}/refresh`, { cwd, draft: true })).json()) as Ctx;
   const nativeCfg = (): SubagentConfig => structuredClone(DEFAULT_SUBAGENTS);
   const delegateCfg = (backend: 'claude' | 'agy', _accountId?: string): SubagentConfig => ({
@@ -262,7 +277,7 @@ describe('POST /api/subagents', () => {
     const ctx = await refresh('0b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9a15');
     expect(ctx.nativeAgents).toBe(false);
     expect(ctx.disabledTools).toEqual([]);
-    expect(ctx.disabledAgents).toEqual([]);
+    expect(ctx.disabledAgents).toEqual({ native: [], delegate: [] });
     const argv = JSON.parse(log().filter((l) => l.startsWith('ARGS ')).pop()!.slice(5)) as string[];
     const settings = JSON.parse(argv[argv.indexOf('--settings') + 1]!) as { permissions?: { deny?: string[] } };
     expect(settings.permissions?.deny).toEqual([...NATIVE_SUBAGENT_TOOLS]);
@@ -446,7 +461,7 @@ describe('POST /api/tool-profile 与按会话快照解析', () => {
 
   it('new 生效：已有会话保持旧 deny 并标 sessionStale / profileStale，新草稿使用新 deny 且不标 stale', async () => {
     // 先把全局清干净
-    await post('/api/tool-profile', { patch: { subagents: structuredClone(DEFAULT_SUBAGENTS), tools: { WebFetch: true, Glob: true, Read: true, Bash: true }, agents: { Explore: true } }, apply: 'live' });
+    await post('/api/tool-profile', { patch: { subagents: structuredClone(DEFAULT_SUBAGENTS), tools: { WebFetch: true, Glob: true, Read: true, Bash: true }, agents: { native: { Explore: true }, delegate: { Explore: true } } }, apply: 'live' });
 
     const oldSid = '1b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9a01';
     const newDraft = '1b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9a02';
@@ -457,7 +472,7 @@ describe('POST /api/tool-profile 与按会话快照解析', () => {
     // 新会话生效：停用 WebFetch
     const r = await post('/api/tool-profile', { patch: { tools: { WebFetch: false } }, apply: 'new', sessionId: oldSid, cwd });
     expect(r.status).toBe(200);
-    const body = (await r.json()) as { ok: boolean; state: SubagentState; disabledTools: string[]; disabledAgents: string[] };
+    const body = (await r.json()) as { ok: boolean; state: SubagentState; disabledTools: string[]; disabledAgents: { native: string[]; delegate: string[] } };
     expect(body.ok).toBe(true);
     expect(body.disabledTools).toEqual(['WebFetch']);
     expect(body.state.sessionStale).toBe(true);

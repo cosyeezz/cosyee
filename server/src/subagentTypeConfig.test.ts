@@ -214,21 +214,21 @@ describe('GET / POST /api/subagents?cwd= 与代理类型列表', () => {
     const base = `http://127.0.0.1:${port}`;
 
     try {
-      // 关掉 Explore 与 reviewer
+      // 关掉 native 的 Explore 与 delegate 的 reviewer
       await fetch(`${base}/api/agents`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ name: 'Explore', enabled: false }),
+        body: JSON.stringify({ mode: 'native', name: 'Explore', enabled: false }),
       });
       await fetch(`${base}/api/agents`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ name: 'reviewer', enabled: false }),
+        body: JSON.stringify({ mode: 'delegate', name: 'reviewer', enabled: false }),
       });
 
       // 1. 带合法 cwd：含内置、项目级、用户级，且已关闭的仍在列表里
       const sWithCwd = (await (await fetch(`${base}/api/subagents?cwd=${encodeURIComponent(cwd)}`)).json()) as SubagentState;
-      expect(sWithCwd.disabledAgents).toEqual(['Explore', 'reviewer']);
+      expect(sWithCwd.disabledAgents).toEqual({ native: ['Explore'], delegate: ['reviewer'] });
       const byName = new Map((sWithCwd.agents ?? []).map((a) => [a.name, a]));
       expect(byName.get('Explore')).toMatchObject({ source: 'builtin', readOnly: true });
       expect(byName.get('Plan')).toMatchObject({ source: 'builtin', readOnly: true });
@@ -279,7 +279,7 @@ describe('GET / POST /api/subagents?cwd= 与代理类型列表', () => {
         Explore: { backend: 'claude', group: 'claude', model: 'haiku', effort: 'low' },
       });
       expect(body.state.agents?.some((a) => a.name === 'reviewer')).toBe(true);
-      expect(body.state.disabledAgents).toEqual(['Explore', 'reviewer']);
+      expect(body.state.disabledAgents).toEqual({ native: ['Explore'], delegate: ['reviewer'] });
 
       // 确认 listAllAgents 与 listAgents 区别
       expect(listAllAgents({ configDir, cwd }).some((a) => a.name === 'Explore')).toBe(true);
@@ -606,8 +606,14 @@ describe('委派后端优先级、续接、只读限制、自定义 tools 映射
         setAgents: (n) => { store.state.disabledAgents = [...n]; },
       },
     });
-    await manager.setAgentEnabled('Explore', false);
+    await manager.setAgentEnabled('delegate', 'Plan', false);
+    // delegate 名单不影响 native 的 denyList
+    expect((manager as any).denyList()).not.toContain('Agent(Plan)');
+
+    const afterNative = await manager.setAgentEnabled('native', 'Explore', false);
+    expect(afterNative).toEqual({ native: ['Explore'], delegate: ['Plan'] });
     expect((manager as any).denyList()).toContain('Agent(Explore)');
+    expect((manager as any).denyList()).not.toContain('Agent(Plan)');
   });
 });
 
@@ -648,11 +654,11 @@ describe('多窗口同步（subagents.changed 广播）', () => {
     expect(countSub()).toBe(1);
 
     // 2. setAgentEnabled 实际变化广播一次，重复设置相同值不再广播
-    await manager.setAgentEnabled('Explore', false);
+    await manager.setAgentEnabled('native', 'Explore', false);
     expect(countSub()).toBe(2);
-    await manager.setAgentEnabled('Explore', false);
+    await manager.setAgentEnabled('native', 'Explore', false);
     expect(countSub()).toBe(2);
-    await manager.setAgentEnabled('Explore', true);
+    await manager.setAgentEnabled('native', 'Explore', true);
     expect(countSub()).toBe(3);
 
     // 3. 开关普通工具不广播，开关 mcp__cosyee__delegate 广播一次

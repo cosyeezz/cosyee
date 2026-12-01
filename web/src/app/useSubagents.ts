@@ -1,7 +1,7 @@
 // 子代理全局状态管理：读取、乐观更新、竞态保护、异常结构防御与失败回滚。
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  SUBAGENT_MODES, isDelegateAccountGroup,
+  SUBAGENT_MODES, isDelegateAccountGroup, normalizeDisabledAgents,
   type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentState,
 } from '@cosyee/shared';
 import { api } from '../core/api';
@@ -49,7 +49,7 @@ const routeOf = (c: SubagentConfig, key: string): SubagentRoute | null | undefin
 export function overlaySubagentState(
   prev: SubagentState,
   c: SubagentConfig,
-  opts?: { delegateDisabled?: boolean; disabledAgents?: string[] },
+  opts?: { delegateDisabled?: boolean; disabledAgents?: Record<SubagentMode, string[]> },
 ): SubagentState {
   // 若未显式告知 delegate 是否停用，沿用既有启发式：之前默认路线本身可用但仍退回原生时保持退回态
   const toolDisabled =
@@ -111,14 +111,18 @@ export function useSubagents(flash: (msg: string) => void, cwd?: string | null, 
     [cwd, sessionId],
   );
 
+  const normalizeState = (s: SubagentState): SubagentState =>
+    s.disabledAgents !== undefined ? { ...s, disabledAgents: normalizeDisabledAgents(s.disabledAgents) } : s;
+
   const fetchSubagents = useCallback(() => {
     const seq = ++seqRef.current;
     querySubagents()
       .then((s) => {
         if (!aliveRef.current || seq !== seqRef.current) return;
         if (isSubagentState(s)) {
-          confirmedRef.current = s;
-          setSubagents(s);
+          const norm = normalizeState(s);
+          confirmedRef.current = norm;
+          setSubagents(norm);
         }
       })
       .catch(() => {});
@@ -132,9 +136,10 @@ export function useSubagents(flash: (msg: string) => void, cwd?: string | null, 
   /** 由外部提交（如 useToolDraft.commit）拿到最新服务端状态时直接写入，避免额外往返 */
   const applySubagentState = useCallback((s: SubagentState) => {
     if (!isSubagentState(s)) return;
+    const norm = normalizeState(s);
     ++seqRef.current;
-    confirmedRef.current = s;
-    setSubagents(s);
+    confirmedRef.current = norm;
+    setSubagents(norm);
   }, []);
 
   useEffect(() => {
@@ -146,8 +151,9 @@ export function useSubagents(flash: (msg: string) => void, cwd?: string | null, 
       .then((s) => {
         if (!aliveRef.current || seq !== seqRef.current) return;
         if (isSubagentState(s)) {
-          confirmedRef.current = s;
-          setSubagents(s);
+          const norm = normalizeState(s);
+          confirmedRef.current = norm;
+          setSubagents(norm);
         } else if (confirmedRef.current) {
           setSubagents(confirmedRef.current);
         }
@@ -167,8 +173,9 @@ export function useSubagents(flash: (msg: string) => void, cwd?: string | null, 
         pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
         if (!aliveRef.current || seq !== seqRef.current) return;
         if (isSubagentState(r?.state)) {
-          confirmedRef.current = r.state;
-          setSubagents(r.state);
+          const norm = normalizeState(r.state);
+          confirmedRef.current = norm;
+          setSubagents(norm);
         } else {
           fetchSubagents();
         }
@@ -181,23 +188,25 @@ export function useSubagents(flash: (msg: string) => void, cwd?: string | null, 
       });
   }, [cwd, flash, fetchSubagents, rollback]);
 
-  const toggleAgent = useCallback((name: string, enabled: boolean): Promise<boolean> => {
+  const toggleAgent = useCallback((mode: SubagentMode, name: string, enabled: boolean): Promise<boolean> => {
     const seq = ++seqRef.current;
     pendingSavesRef.current += 1;
     setSubagents((prev) => {
       if (!prev || !prev.disabledAgents) return prev;
-      const rest = prev.disabledAgents.filter((n) => n !== name);
-      return { ...prev, disabledAgents: enabled ? rest : [...rest, name] };
+      const cur = normalizeDisabledAgents(prev.disabledAgents);
+      const rest = cur[mode].filter((n) => n !== name);
+      return { ...prev, disabledAgents: { ...cur, [mode]: enabled ? rest : [...rest, name] } };
     });
-    return api.setAgent(name, enabled)
+    return api.setAgent(mode, name, enabled)
       .then((r) => {
         pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
         if (!aliveRef.current || seq !== seqRef.current) return true;
-        if (Array.isArray(r?.disabledAgents)) {
+        if (Array.isArray(r?.disabledAgents) || isObj(r?.disabledAgents)) {
+          const norm = normalizeDisabledAgents(r.disabledAgents);
           setSubagents((prev) => {
             if (!prev) return prev;
-            const next = { ...prev, disabledAgents: r.disabledAgents };
-            if (confirmedRef.current) confirmedRef.current = { ...confirmedRef.current, disabledAgents: r.disabledAgents };
+            const next = { ...prev, disabledAgents: norm };
+            if (confirmedRef.current) confirmedRef.current = { ...confirmedRef.current, disabledAgents: norm };
             return next;
           });
         }

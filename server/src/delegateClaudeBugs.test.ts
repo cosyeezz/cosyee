@@ -438,7 +438,7 @@ process.stdin.on('end', () => {
       skills: [],
       mcpServers: [],
       disabledTools: [],
-      disabledAgents: [],
+      disabledAgents: { native: [], delegate: [] },
       nativeAgents: true,
     });
 

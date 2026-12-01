@@ -1,6 +1,6 @@
 // 前端访问后端的唯一入口。UI 组件只调用这里的函数；开发阶段可以用 web/src/mock 下的数据代替。
 import type {
-  AgyAccountList, BrowserHistoryItem, BrowserMarks, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateAccountGroup, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, AccountMode, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, LedgerBackend, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SkillContent, SkillMode, SpeechKind, SpeechStatus, SubagentConfig, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, UsageInfo, VideoSettings, VideoStatus, Workspace,
+  AgyAccountList, BrowserHistoryItem, BrowserMarks, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateAccountGroup, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, AccountMode, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, LedgerBackend, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SkillContent, SkillMode, SpeechKind, SpeechStatus, SubagentConfig, SubagentMode, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, UsageInfo, VideoSettings, VideoStatus, Workspace,
 } from '@cosyee/shared';
 import { localPathHref } from '@cosyee/shared';
 import type {
@@ -170,7 +170,7 @@ export const api = {
     req<{ ok: true; state: SubagentState }>('POST', `/api/subagents${cwd ? `?${q({ cwd })}` : ''}`, c),
   /** 提交工具 / 子代理设置补丁（new = 仅新会话生效；live = 所有会话实时生效；session = 仅应用到指定会话） */
   applyToolProfile: (patch: ToolProfilePatch, apply: ToolProfileApply, sessionId?: string | null, cwd?: string | null) =>
-    req<{ ok: true; state: SubagentState; disabledTools: string[]; disabledAgents: string[] }>('POST', '/api/tool-profile', {
+    req<{ ok: true; state: SubagentState; disabledTools: string[]; disabledAgents: Record<SubagentMode, string[]> }>('POST', '/api/tool-profile', {
       patch,
       apply,
       ...(sessionId ? { sessionId } : {}),
@@ -423,7 +423,8 @@ export const api = {
   setVideoSettings: (patch: Partial<VideoSettings>) => req<VideoSettings>('POST', '/api/video/settings', patch),
   cancelVideoJob: (id: string) => req<{ ok: true }>('POST', '/api/video/cancel', { id }),
   clearVideoCache: () => req<{ ok: true }>('POST', '/api/video/cache/clear', {}),
-  setAgent: (name: string, enabled: boolean) => req<{ ok: true; disabledAgents: string[] }>('POST', '/api/agents', { name, enabled }),
+  setAgent: (mode: SubagentMode, name: string, enabled: boolean) =>
+    req<{ ok: true; disabledAgents: Record<SubagentMode, string[]> }>('POST', '/api/agents', { mode, name, enabled }),
   /** 所有会话的工具累计调用次数（服务端增量扫描会话记录）；老服务端没有这个接口时抛错 */
   getToolStats: () => req<ToolStats>('GET', '/api/tools/stats'),
   /** 模型价格表（服务端定期抓官方页面，失败时是内置表） */

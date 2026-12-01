@@ -7,11 +7,17 @@ function makeProfile(over: Partial<ToolProfile> = {}): ToolProfile {
   return {
     subagents: structuredClone(over.subagents ?? DEFAULT_SUBAGENTS),
     disabledTools: [...(over.disabledTools ?? [])],
-    disabledAgents: [...(over.disabledAgents ?? [])],
+    disabledAgents: {
+      native: [...(over.disabledAgents?.native ?? [])],
+      delegate: [...(over.disabledAgents?.delegate ?? [])],
+    },
   };
 }
 
-function makeStore(legacy: { subagents?: SubagentConfig; disabledTools?: string[]; disabledAgents?: string[] } = {}, max = 2000) {
+function makeStore(
+  legacy: { subagents?: SubagentConfig; disabledTools?: string[]; disabledAgents?: string[] | ToolProfile['disabledAgents'] } = {},
+  max = 2000,
+) {
   const state = ToolProfiles.migrate(legacy);
   const save = vi.fn();
   const store = new ToolProfiles(state, save, max);
@@ -20,13 +26,14 @@ function makeStore(legacy: { subagents?: SubagentConfig; disabledTools?: string[
 
 describe('applyToolPatch', () => {
   it('不修改入参 profile 和 patch，并深拷贝 subagents', () => {
-    const base = makeProfile({ disabledTools: ['WebFetch'], disabledAgents: ['Explore'] });
+    const base = makeProfile({ disabledTools: ['WebFetch'], disabledAgents: { native: ['Explore'], delegate: [] } });
     const nextSub: SubagentConfig = {
       mode: 'delegate',
       native: { model: 'opus', effort: 'high' },
       delegate: { default: { backend: 'agy', group: 'agy', model: null, effort: null } },
     };
-    const patch = { subagents: nextSub, tools: { Bash: false }, agents: { Plan: false } };
+    // 同时切到 delegate 并写 native 的开关：必须按 agents 的模式键写入 native，不按 patch.subagents.mode 推断
+    const patch = { subagents: nextSub, tools: { Bash: false }, agents: { native: { Plan: false } } };
 
     const out = applyToolPatch(base, patch);
     nextSub.native.model = 'haiku';
@@ -34,21 +41,28 @@ describe('applyToolPatch', () => {
 
     expect(base.subagents.mode).toBe('native');
     expect(base.disabledTools).toEqual(['WebFetch']);
-    expect(base.disabledAgents).toEqual(['Explore']);
+    expect(base.disabledAgents).toEqual({ native: ['Explore'], delegate: [] });
     expect(out.subagents.native.model).toBe('opus');
+    expect(out.disabledAgents).toEqual({ native: ['Explore', 'Plan'], delegate: [] });
   });
 
-  it('保持原有顺序、新停用项追加末尾并去重，启用时移除', () => {
+  it('保持原有顺序、新停用项追加末尾并去重，启用时移除；两种模式互不影响', () => {
     const base = makeProfile({
       disabledTools: ['WebFetch', 'Bash'],
-      disabledAgents: ['Explore', 'Plan'],
+      disabledAgents: { native: ['Explore', 'Plan'], delegate: ['Plan'] },
     });
     const out = applyToolPatch(base, {
       tools: { WebFetch: false, Read: false, Bash: true, Grep: false },
-      agents: { Explore: true, custom: false, Plan: false },
+      agents: {
+        native: { Explore: true, custom: false, Plan: false },
+        delegate: { reviewer: false },
+      },
     });
     expect(out.disabledTools).toEqual(['WebFetch', 'Read', 'Grep']);
-    expect(out.disabledAgents).toEqual(['Plan', 'custom']);
+    expect(out.disabledAgents).toEqual({
+      native: ['Plan', 'custom'],
+      delegate: ['Plan', 'reviewer'],
+    });
   });
 
   it('忽略单独停用委派辅助工具；重新启用 delegate 时顺带清除残留的辅助工具停用项', () => {
@@ -77,7 +91,7 @@ describe('sameProfile', () => {
         delegate: { default: null },
       },
       disabledTools: ['Bash', 'WebFetch', 'Bash'],
-      disabledAgents: ['Plan', 'Explore'],
+      disabledAgents: { native: ['Plan', 'Explore'], delegate: ['a', 'b'] },
     });
     const b = makeProfile({
       subagents: {
@@ -86,9 +100,12 @@ describe('sameProfile', () => {
         native: { effort: 'medium', model: 'sonnet', agents: { Explore: { effort: null, model: 'haiku' } } },
       },
       disabledTools: ['WebFetch', 'Bash'],
-      disabledAgents: ['Explore', 'Plan'],
+      disabledAgents: { native: ['Explore', 'Plan'], delegate: ['b', 'a'] },
     });
     expect(sameProfile(a, b)).toBe(true);
+
+    const diffDelegate = applyToolPatch(a, { agents: { delegate: { c: false } } });
+    expect(sameProfile(a, diffDelegate)).toBe(false);
 
     const c = applyToolPatch(a, { tools: { Read: false } });
     expect(sameProfile(a, c)).toBe(false);
@@ -196,7 +213,7 @@ describe('ToolProfiles', () => {
     expect(save).toHaveBeenCalledTimes(1);
   });
 
-  it('migrate 兼容旧版平铺字段，并清理 existing 中指向未知快照的引用', () => {
+  it('migrate 兼容旧版平铺字段与快照里的旧单一名单（复制到两种模式），并清理 existing 中指向未知快照的引用', () => {
     const fromLegacy = ToolProfiles.migrate({ disabledTools: ['WebFetch'], disabledAgents: ['Explore'] });
     expect(fromLegacy.currentProfile).toBe('p0');
     expect(fromLegacy.legacyProfile).toBeNull();
@@ -204,12 +221,14 @@ describe('ToolProfiles', () => {
     expect(fromLegacy.toolProfiles.p0).toEqual({
       subagents: DEFAULT_SUBAGENTS,
       disabledTools: ['WebFetch'],
-      disabledAgents: ['Explore'],
+      disabledAgents: { native: ['Explore'], delegate: ['Explore'] },
     });
+    // 两种模式的数组互相独立
+    expect(fromLegacy.toolProfiles.p0.disabledAgents.native).not.toBe(fromLegacy.toolProfiles.p0.disabledAgents.delegate);
 
     const partial: Partial<ToolProfileState> = {
       toolProfiles: {
-        p1: { subagents: DEFAULT_SUBAGENTS, disabledTools: ['Bash'], disabledAgents: [] },
+        p1: { subagents: DEFAULT_SUBAGENTS, disabledTools: ['Bash'], disabledAgents: ['Plan'] as unknown as ToolProfile['disabledAgents'] },
       },
       currentProfile: 'p1',
       legacyProfile: 'missing-legacy',
@@ -219,6 +238,7 @@ describe('ToolProfiles', () => {
     expect(migrated.currentProfile).toBe('p1');
     expect(migrated.legacyProfile).toBeNull();
     expect(migrated.sessionProfiles).toEqual({ s1: 'p1' });
+    expect(migrated.toolProfiles.p1.disabledAgents).toEqual({ native: ['Plan'], delegate: ['Plan'] });
 
     // existing 的 currentProfile 找不到时回退到 legacy 迁移
     const fallback = ToolProfiles.migrate({ disabledTools: ['Read'] }, {

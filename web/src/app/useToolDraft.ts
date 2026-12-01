@@ -1,14 +1,17 @@
 // 工具 / 子代理设置的补丁式草稿：面板上的修改先暂存为补丁（只含与当前基准不同的项），
 // 用户点击「新会话生效」或「实时生效」后统一提交到 POST /api/tool-profile；「取消」清空草稿。
 import { useCallback, useMemo, useRef, useState } from 'react';
-import type {
-  ContextUsage,
-  SubagentConfig,
-  SubagentRoute,
-  SubagentState,
-  SubagentTypeOverride,
-  ToolProfileApply,
-  ToolProfilePatch,
+import {
+  SUBAGENT_MODES,
+  normalizeDisabledAgents,
+  type ContextUsage,
+  type SubagentConfig,
+  type SubagentMode,
+  type SubagentRoute,
+  type SubagentState,
+  type SubagentTypeOverride,
+  type ToolProfileApply,
+  type ToolProfilePatch,
 } from '@cosyee/shared';
 import { api } from '../core/api';
 import { DELEGATE_AUX_ORDER, DELEGATE_TOOL } from '../ui/context/tools';
@@ -19,13 +22,13 @@ const DELEGATE_AUX_SET = new Set<string>([...DELEGATE_AUX_ORDER, 'mcp__cosyee__d
 export interface ToolDraftBase {
   subagents: SubagentState | null;
   disabledTools: string[];
-  disabledAgents: string[];
+  disabledAgents: Record<SubagentMode, string[]>;
 }
 
 export interface ToolDraftApplied {
   state: SubagentState;
   disabledTools: string[];
-  disabledAgents: string[];
+  disabledAgents: Record<SubagentMode, string[]>;
 }
 
 export interface ToolDraftOptions {
@@ -101,27 +104,34 @@ export function applyToolsPatch(
   return [...off];
 }
 
-/** 把智能体开关补丁应用到已关闭智能体名单上 */
+/** 把智能体开关补丁按模式应用到已关闭智能体名单上 */
 export function applyAgentsPatch(
-  disabledAgents: readonly string[],
-  agents: Record<string, boolean> | undefined,
-): string[] {
-  if (!agents || Object.keys(agents).length === 0) return [...disabledAgents];
-  const off = new Set(disabledAgents);
-  for (const [name, enabled] of Object.entries(agents)) {
-    if (enabled) off.delete(name);
-    else off.add(name);
+  disabledAgents: Record<SubagentMode, readonly string[]> | readonly string[],
+  agents: Partial<Record<SubagentMode, Record<string, boolean>>> | undefined,
+): Record<SubagentMode, string[]> {
+  const base = normalizeDisabledAgents(disabledAgents);
+  if (!agents) return base;
+  const out: Record<SubagentMode, string[]> = { native: [...base.native], delegate: [...base.delegate] };
+  for (const mode of SUBAGENT_MODES) {
+    const toggles = agents[mode];
+    if (!toggles || Object.keys(toggles).length === 0) continue;
+    const off = new Set(out[mode]);
+    for (const [name, enabled] of Object.entries(toggles)) {
+      if (enabled) off.delete(name);
+      else off.add(name);
+    }
+    out[mode] = [...off];
   }
-  return [...off];
+  return out;
 }
 
 interface RawDraft {
   subagents?: SubagentConfig;
   tools: Record<string, boolean>;
-  agents: Record<string, boolean>;
+  agents: Record<SubagentMode, Record<string, boolean>>;
 }
 
-const EMPTY_RAW: RawDraft = { tools: {}, agents: {} };
+const EMPTY_RAW: RawDraft = { tools: {}, agents: { native: {}, delegate: {} } };
 
 export function useToolDraft(base: ToolDraftBase, opts: ToolDraftOptions = {}) {
   const [raw, setRaw] = useState<RawDraft>(EMPTY_RAW);
@@ -148,11 +158,16 @@ export function useToolDraft(base: ToolDraftBase, opts: ToolDraftOptions = {}) {
     }
     if (Object.keys(tools).length > 0) out.tools = tools;
 
-    const baseAgentsOff = new Set(base.disabledAgents);
-    const agents: Record<string, boolean> = {};
-    for (const [name, enabled] of Object.entries(raw.agents)) {
-      const baseEnabled = !baseAgentsOff.has(name);
-      if (enabled !== baseEnabled) agents[name] = enabled;
+    const baseAgents = normalizeDisabledAgents(base.disabledAgents);
+    const agents: Partial<Record<SubagentMode, Record<string, boolean>>> = {};
+    for (const mode of SUBAGENT_MODES) {
+      const baseAgentsOff = new Set(baseAgents[mode]);
+      const modeAgents: Record<string, boolean> = {};
+      for (const [name, enabled] of Object.entries(raw.agents[mode])) {
+        const baseEnabled = !baseAgentsOff.has(name);
+        if (enabled !== baseEnabled) modeAgents[name] = enabled;
+      }
+      if (Object.keys(modeAgents).length > 0) agents[mode] = modeAgents;
     }
     if (Object.keys(agents).length > 0) out.agents = agents;
 
@@ -193,13 +208,14 @@ export function useToolDraft(base: ToolDraftBase, opts: ToolDraftOptions = {}) {
     });
   }, []);
 
-  const setAgent = useCallback((name: string, enabled: boolean) => {
+  const setAgent = useCallback((mode: SubagentMode, name: string, enabled: boolean) => {
     setRaw((prev) => {
-      const baseEnabled = !baseRef.current.disabledAgents.includes(name);
-      const nextAgents = { ...prev.agents };
-      if (enabled === baseEnabled) delete nextAgents[name];
-      else nextAgents[name] = enabled;
-      return { ...prev, agents: nextAgents };
+      const baseOff = normalizeDisabledAgents(baseRef.current.disabledAgents)[mode];
+      const baseEnabled = !baseOff.includes(name);
+      const nextMode = { ...prev.agents[mode] };
+      if (enabled === baseEnabled) delete nextMode[name];
+      else nextMode[name] = enabled;
+      return { ...prev, agents: { ...prev.agents, [mode]: nextMode } };
     });
   }, []);
 
@@ -213,7 +229,7 @@ export function useToolDraft(base: ToolDraftBase, opts: ToolDraftOptions = {}) {
   );
 
   const effectiveDisabledAgents = useMemo(
-    () => (patch.agents ? applyAgentsPatch(base.disabledAgents, patch.agents) : base.disabledAgents),
+    () => (patch.agents ? applyAgentsPatch(base.disabledAgents, patch.agents) : normalizeDisabledAgents(base.disabledAgents)),
     [base.disabledAgents, patch.agents],
   );
 
@@ -254,7 +270,7 @@ export function useToolDraft(base: ToolDraftBase, opts: ToolDraftOptions = {}) {
         {
           state: res.state,
           disabledTools: res.disabledTools,
-          disabledAgents: res.disabledAgents,
+          disabledAgents: normalizeDisabledAgents(res.disabledAgents),
         },
         apply,
       );

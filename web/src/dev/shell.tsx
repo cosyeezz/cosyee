@@ -340,7 +340,7 @@ function initialSubagents(): SubagentState {
     defaultAccounts: { claude: 'default', api: 'api-1', kiro: 'kiro-1', agy: 'agy-1', codex: 'default', kirocli: 'kiro-1' },
     routeFallbacks: {},
     agents: devSubagentTypes,
-    disabledAgents: ['security-audit'],
+    disabledAgents: { native: ['security-audit'], delegate: ['security-audit'] },
   };
   if (subMode === 'delegate' || subMode === 'claude') {
     return { config: { ...baseConfig, mode: 'delegate' }, effective: 'delegate', ...common };
@@ -697,8 +697,11 @@ export default function ShellDev() {
             },
             onLoadDelegateModels: () => undefined,
             sessionAgents: ['Explore', 'Plan', 'general-purpose', 'statusline-setup', 'fork'],
-            onToggleAgent: (name, enabled) =>
-              setSubagents((prev) => ({ ...prev, disabledAgents: flip(prev.disabledAgents, name, enabled) })),
+            onToggleAgent: (mode, name, enabled) =>
+              setSubagents((prev) => {
+                const cur = prev.disabledAgents ?? { native: [], delegate: [] };
+                return { ...prev, disabledAgents: { ...cur, [mode]: flip(cur[mode], name, enabled) } };
+              }),
             defaultOpen: !!subMode,
           }}
         />

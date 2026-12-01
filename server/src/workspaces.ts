@@ -533,11 +533,26 @@ function sanitize(raw: unknown): PersistedState {
           if (typeof t === 'string' && TOOL_NAME_RE.test(t) && !disabledTools.includes(t)) disabledTools.push(t);
         }
       }
-      const disabledAgents: string[] = [];
-      if (Array.isArray(v.disabledAgents)) {
-        for (const t of v.disabledAgents) {
-          if (typeof t === 'string' && AGENT_NAME_RE.test(t) && !disabledAgents.includes(t)) disabledAgents.push(t);
+      const sanitizeAgentList = (rawList: unknown): string[] => {
+        const out: string[] = [];
+        if (Array.isArray(rawList)) {
+          for (const t of rawList) {
+            if (typeof t === 'string' && AGENT_NAME_RE.test(t) && !out.includes(t)) out.push(t);
+          }
         }
+        return out;
+      };
+      let disabledAgents: Record<SubagentMode, string[]>;
+      if (Array.isArray(v.disabledAgents)) {
+        const list = sanitizeAgentList(v.disabledAgents);
+        disabledAgents = { native: [...list], delegate: [...list] };
+      } else if (isPlainObj(v.disabledAgents)) {
+        disabledAgents = {
+          native: sanitizeAgentList(v.disabledAgents.native),
+          delegate: sanitizeAgentList(v.disabledAgents.delegate),
+        };
+      } else {
+        disabledAgents = { native: [], delegate: [] };
       }
       toolProfiles[id] = {
         subagents: sanitizeSubagents(v.subagents, routeMigrateOpts),
@@ -579,7 +594,7 @@ function sanitize(raw: unknown): PersistedState {
   const curProf = migratedProfiles.toolProfiles[migratedProfiles.currentProfile]!;
   s.subagents = structuredClone(curProf.subagents);
   s.disabledTools = [...curProf.disabledTools];
-  s.disabledAgents = [...curProf.disabledAgents];
+  s.disabledAgents = [...curProf.disabledAgents[curProf.subagents.mode]];
   s.video = sanitizeVideoSettings(o.video, DEFAULT_VIDEO_SETTINGS);
   s.delegateTuning = sanitizeDelegateTuning(o.delegateTuning);
   s.delegateProbe = sanitizeDelegateProbe(o.delegateProbe);

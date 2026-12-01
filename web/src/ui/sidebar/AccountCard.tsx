@@ -253,7 +253,6 @@ function modelFact(m: ApiModelMap | undefined): Fact | null {
   const lines = [
     ...Object.entries(m?.alias ?? {}).flatMap(([k, t]) => (t ? [`${k} → ${targetText(t)}`] : [])),
     ...(m?.extra ?? []).map(targetText),
-    ...(m?.subagent ? [`子代理 → ${m.subagent}`] : []),
     ...(m?.fallback ? [`其它 → ${m.fallback}`] : []),
   ];
   if (!lines.length) return null;

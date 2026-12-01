@@ -144,8 +144,6 @@ export interface ApiModelTarget {
 export interface ApiModelMap {
   /** 别名 → 实际模型；某个别名没配 = 该别名不重映射，也不进菜单 */
   alias?: Partial<Record<ModelAlias, ApiModelTarget>>;
-  /** 子代理用的模型（不进菜单） */
-  subagent?: string;
   /** 兜底：映射表以外的模型名落到这里 */
   fallback?: string;
   /** 自由添加的条目，进菜单的「自定义模型」子菜单 */
@@ -284,7 +282,7 @@ export type SubagentTypeOverrides<M extends string = string, E extends string = 
  * 可配置的代理类型（GET /api/subagents 的 SubagentState.agents）：委派后端可用的智能体
  * （内置 Explore / Plan / general-purpose + 项目 / 用户 / 插件里的自定义智能体）。
  * 原生模式下 CLI 还会报告它自带的其它类型（SessionMeta.agents），前端合并显示。
- * 开关沿用全局的已关闭名单（POST /api/agents，SubagentState.disabledAgents），两种模式同时生效。
+ * 开关按模式（native / delegate）分开记录（POST /api/agents 传 mode，SubagentState.disabledAgents），两种模式互不影响。
  */
 export interface SubagentTypeInfo {
   name: string;
@@ -343,8 +341,8 @@ export interface SubagentState {
   routeStatus?: Record<string, SubagentAvailability & { mcp?: boolean }>;
   /** 可配置的代理类型（按当前工作区解析项目级智能体；GET /api/subagents?cwd=...）；老服务端不给 */
   agents?: SubagentTypeInfo[];
-  /** 已关闭的代理类型名（全局，与 usage.disabledAgents 同源）；老服务端不给 */
-  disabledAgents?: string[];
+  /** 按模式（native / delegate）分开记录的已关闭代理类型名（与 usage.disabledAgents 同源）；老服务端不给或返回数组 */
+  disabledAgents?: Record<SubagentMode, string[]>;
   /** effective 与 config.mode 不同（退回原生）时的原因，给界面直接显示，如「默认账号未登录」「委派工具已在工具面板停用」 */
   fallbackReason?: string;
   /** 上次探测启动成本之后 CLI 版本变了的委派后端（面板提醒运行探测 skill）；没有时不带 */
@@ -1362,10 +1360,12 @@ export interface ContextUsage {
   /** Cosyee 保存的「已停用的内置工具」名单（全局）；前端据此显示开关。停用后的工具不再出现在 init.tools 里，所以要单独带上 */
   disabledTools?: string[];
   /**
-   * Cosyee 保存的「已关闭的智能体」名单（全局，智能体名如 Explore、my-reviewer）。经 permissions.deny 的 Agent(名字) 下发：
-   * 模型看不到 / 派发不了这些智能体；关闭后它们可能不再出现在 init.agents 与 agents 里，前端据此保留在列表上
+   * Cosyee 保存的「已关闭的智能体」名单，按模式（native / delegate）分开记录（智能体名如 Explore、my-reviewer）：
+   * - native 名单经 permissions.deny 的 Agent(名字) 下发，模型看不到 / 派发不了这些智能体；
+   * - delegate 名单用于过滤委派工具可见的代理类型。
+   * 关闭后它们可能不再出现在 init.agents 与 agents 里，前端据此保留在列表上
    */
-  disabledAgents?: string[];
+  disabledAgents?: Record<SubagentMode, string[]>;
   /** Cosyee 保存的「原生子代理」开关（全局）；false = 有可用委派的会话停用整个 Agent 工具。旧服务端不带 */
   nativeAgents?: boolean;
   /** 智能体名 → 描述原文（CLI initialize 的 agents，含内置；已关闭的读磁盘上的定义）。Agent 工具里列给模型的就是它 */
@@ -1409,12 +1409,12 @@ export interface ContextUsage {
 
 /**
  * 工具 / 子代理设置的一个快照（profile）。会话绑定到某个版本：「新会话生效」时旧会话保持原版本。
- * disabledTools：停用的内置工具（含 mcp__cosyee__delegate）；disabledAgents：关闭的智能体名
+ * disabledTools：停用的内置工具（含 mcp__cosyee__delegate）；disabledAgents：按模式（native / delegate）分开记录的关闭智能体名
  */
 export interface ToolProfile {
   subagents: SubagentConfig;
   disabledTools: string[];
-  disabledAgents: string[];
+  disabledAgents: Record<SubagentMode, string[]>;
 }
 
 /** 面板提交的修改（补丁）：只含改过的项，服务端按补丁叠加到对应快照上，避免回滚其它会话已生效的项 */
@@ -1422,12 +1422,25 @@ export interface ToolProfilePatch {
   subagents?: SubagentConfig;
   /** 工具名 → 是否启用 */
   tools?: Record<string, boolean>;
-  /** 智能体名 → 是否启用 */
-  agents?: Record<string, boolean>;
+  /** 按模式（native / delegate）分组：智能体名 → 是否启用 */
+  agents?: Partial<Record<SubagentMode, Record<string, boolean>>>;
 }
 
 /** 生效方式：new = 新会话生效；live = 所有会话实时生效；session = 只应用到指定会话（同时更新全局） */
 export type ToolProfileApply = 'new' | 'live' | 'session';
+
+/** 把旧格式（单一名单 string[]）或按模式分组的对象统一规范化为 Record<SubagentMode, string[]> */
+export function normalizeDisabledAgents(
+  v: Partial<Record<SubagentMode, readonly string[]>> | readonly string[] | null | undefined,
+): Record<SubagentMode, string[]> {
+  if (!v) return { native: [], delegate: [] };
+  if (Array.isArray(v)) return { native: [...v], delegate: [...v] };
+  const map = v as Partial<Record<SubagentMode, readonly string[]>>;
+  return {
+    native: Array.isArray(map.native) ? [...map.native] : [],
+    delegate: Array.isArray(map.delegate) ? [...map.delegate] : [],
+  };
+}
 
 /** 模型请求压缩后、宿主自动发出的续接消息（模型可见，英文） */
 export const AUTO_CONTINUE_TEXT = 'The conversation was compacted at your request. Continue the task from the summary.';

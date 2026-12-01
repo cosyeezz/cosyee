@@ -214,37 +214,37 @@ describe('useSubagents', () => {
     expect(getSpy).toHaveBeenLastCalledWith('F:\\proj-b');
   });
 
-  it('开关代理类型：乐观更新 disabledAgents，成功后刷新；失败时提示并回滚', async () => {
-    const initial = mkState('native', { disabledAgents: ['Plan'] });
-    const afterOff = mkState('native', { disabledAgents: ['Plan', 'Explore'] });
+  it('开关代理类型：按模式乐观更新 disabledAgents，成功后刷新；失败时提示并回滚', async () => {
+    const initial = mkState('native', { disabledAgents: { native: ['Plan'], delegate: ['Explore'] } });
+    const afterOff = mkState('native', { disabledAgents: { native: ['Plan', 'Explore'], delegate: ['Explore'] } });
     const getSpy = vi.spyOn(api, 'subagents')
       .mockResolvedValueOnce(initial)
       .mockResolvedValueOnce(afterOff)
       .mockRejectedValueOnce(new Error('offline'));
     const setSpy = vi.spyOn(api, 'setAgent')
-      .mockResolvedValueOnce({ ok: true, disabledAgents: ['Plan', 'Explore'] })
+      .mockResolvedValueOnce({ ok: true, disabledAgents: { native: ['Plan', 'Explore'], delegate: ['Explore'] } })
       .mockRejectedValueOnce(new Error('denied'));
 
     const h = mountHook(vi.fn(), 'F:\\proj-a');
     await flush();
-    expect(h.get().subagents?.disabledAgents).toEqual(['Plan']);
+    expect(h.get().subagents?.disabledAgents).toEqual({ native: ['Plan'], delegate: ['Explore'] });
 
     let p1!: Promise<boolean>;
-    act(() => { p1 = h.get().toggleAgent('Explore', false); });
-    expect(h.get().subagents?.disabledAgents).toEqual(['Plan', 'Explore']);
+    act(() => { p1 = h.get().toggleAgent('native', 'Explore', false); });
+    expect(h.get().subagents?.disabledAgents).toEqual({ native: ['Plan', 'Explore'], delegate: ['Explore'] });
     await flush();
     expect(await p1).toBe(true);
-    expect(setSpy).toHaveBeenCalledWith('Explore', false);
+    expect(setSpy).toHaveBeenCalledWith('native', 'Explore', false);
     expect(getSpy).toHaveBeenCalledTimes(2);
-    expect(h.get().subagents?.disabledAgents).toEqual(['Plan', 'Explore']);
+    expect(h.get().subagents?.disabledAgents).toEqual({ native: ['Plan', 'Explore'], delegate: ['Explore'] });
 
     let p2!: Promise<boolean>;
-    act(() => { p2 = h.get().toggleAgent('Plan', true); });
-    expect(h.get().subagents?.disabledAgents).toEqual(['Explore']);
+    act(() => { p2 = h.get().toggleAgent('native', 'Plan', true); });
+    expect(h.get().subagents?.disabledAgents).toEqual({ native: ['Explore'], delegate: ['Explore'] });
     await flush();
     expect(await p2).toBe(false);
     expect(h.flash).toHaveBeenCalledWith('开启智能体失败：denied');
-    expect(h.get().subagents?.disabledAgents).toEqual(['Plan', 'Explore']);
+    expect(h.get().subagents?.disabledAgents).toEqual({ native: ['Plan', 'Explore'], delegate: ['Explore'] });
   });
 
   it('有未完成的保存请求时，外部广播触发的 refreshSubagents 不发请求、不覆盖乐观更新、不废掉在途保存', async () => {
@@ -291,11 +291,14 @@ describe('useSubagents', () => {
   });
 
   it('overlaySubagentState 纯函数正确计算 delegate 停用退回与 disabledAgents 叠加', () => {
-    const base = mkState('native', { disabledAgents: ['Plan'] });
+    const base = mkState('native', { disabledAgents: { native: ['Plan'], delegate: [] } });
     const nextCfg = mkCfg('delegate', claudeRoute);
-    const ok = overlaySubagentState(base, nextCfg, { delegateDisabled: false, disabledAgents: ['Explore'] });
+    const ok = overlaySubagentState(base, nextCfg, {
+      delegateDisabled: false,
+      disabledAgents: { native: ['Explore'], delegate: ['Plan'] },
+    });
     expect(ok.effective).toBe('delegate');
-    expect(ok.disabledAgents).toEqual(['Explore']);
+    expect(ok.disabledAgents).toEqual({ native: ['Explore'], delegate: ['Plan'] });
 
     const blocked = overlaySubagentState(base, nextCfg, { delegateDisabled: true });
     expect(blocked.effective).toBe('native');

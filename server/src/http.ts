@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
-import { EXEC_CODE_LIMIT, SKILL_MODES, isCosyeeSkill, isDelegateAccountGroup, snippetShell, type Account, type DelegateAccountGroup, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, isDelegateBackendId, type DelegateBackendId, type SubagentState, type LedgerBackend, type LedgerWindowKind, type SessionSummary, type SkillMode, type ToolProfilePatch, type ToolStats, type CompactStats, type PreviewInfo, type PriceTable, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings } from '@cosyee/shared';
+import { EXEC_CODE_LIMIT, SKILL_MODES, SUBAGENT_MODES, isCosyeeSkill, isDelegateAccountGroup, snippetShell, type Account, type DelegateAccountGroup, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, isDelegateBackendId, type DelegateBackendId, type SubagentMode, type SubagentState, type LedgerBackend, type LedgerWindowKind, type SessionSummary, type SkillMode, type ToolProfilePatch, type ToolStats, type CompactStats, type PreviewInfo, type PriceTable, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings } from '@cosyee/shared';
 import type { AgyAccounts } from './accounts/agy.js';
 import type { CodeBuddyAccounts } from './accounts/codebuddy.js';
 import type { DshAccounts } from './accounts/dsh.js';
@@ -1338,12 +1338,17 @@ export function createHandler(deps: HttpDeps) {
       return sendJson(res, 200, { ok: true, disabledTools });
     }
 
-    // 开启 / 关闭一个智能体（全局保存；经 permissions.deny 的 Agent(名字) 下发）
+    // 开启 / 关闭一个智能体（按模式分开保存；native 经 permissions.deny 的 Agent(名字) 下发，delegate 过滤委派可见列表）
     if (method === 'POST' && p === '/api/agents') {
       const body = await readJson(req);
+      if (typeof body.mode !== 'string' || !(SUBAGENT_MODES as readonly string[]).includes(body.mode)) {
+        throw new HttpError(400, 'mode 不合法');
+      }
       if (typeof body.name !== 'string' || !AGENT_NAME_RE.test(body.name)) throw new HttpError(400, '智能体名不合法');
       if (typeof body.enabled !== 'boolean') throw new HttpError(400, 'enabled 不合法');
-      const disabledAgents = await serializeDeny(() => deps.manager.setAgentEnabled(body.name, body.enabled));
+      const disabledAgents = await serializeDeny(() =>
+        deps.manager.setAgentEnabled(body.mode as SubagentMode, body.name, body.enabled),
+      );
       return sendJson(res, 200, { ok: true, disabledAgents });
     }
 

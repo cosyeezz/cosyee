@@ -146,8 +146,8 @@ export interface RunnerInit {
   delegateAccounts?: () => SubagentAccountOption[];
   /** 各账号类型的默认委派账号 id */
   delegateDefaultAccounts?: () => Partial<Record<DelegateAccountGroup, string>>;
-  /** 已关闭的智能体名，每次调用时读取 */
-  disabledAgents?: () => readonly string[];
+  /** 已关闭的智能体名（按模式分开），每次调用时读取 */
+  disabledAgents?: (mode: SubagentMode) => readonly string[];
   /** 子代理配置，每次调用时读取（改设置立即生效）；不传 = 默认（native） */
   subagents?: () => SubagentConfig;
   /** 原生子代理的默认模型 / 强度，每次调用时读取（改设置立即生效）；不传 = 不介入 */
@@ -464,7 +464,7 @@ export class Runner {
   private delegateHoldKey = '';
   private releaseDelegateHolds: (() => void)[] = [];
   private readonly backends: Partial<Record<DelegateBackendId, DelegateBackend | null>>;
-  private readonly disabledAgents?: () => readonly string[];
+  private readonly disabledAgents?: (mode: SubagentMode) => readonly string[];
   private readonly subagents?: () => SubagentConfig;
   private readonly expandText?: (text: string) => string;
   private readonly extraEnv?: () => Record<string, string>;
@@ -673,17 +673,22 @@ export class Runner {
 
     // E6：已启动的进程不切换子代理模式（另一侧工具启动时被 deny，运行中回不到 wire）
     const nextMode = this._startSnapshot ? this._startSnapshot.mode : desiredMode;
-    const { agents: desiredAgents } = splitBaseDeny(cleanBase);
+    const { agents: denyAgents } = splitBaseDeny(cleanBase);
+    const nextDisabledAgents = this.disabledAgents
+      ? [...this.disabledAgents(nextMode)]
+      : nextMode === 'native'
+        ? denyAgents
+        : [];
     const nextLiveBase = [...cleanBase];
     const changed =
       nextMode !== this.liveMode ||
       !sameStringSet(nextLiveBase, this.liveBaseDeny) ||
-      !sameStringSet(desiredAgents, this.liveDisabledAgents) ||
+      !sameStringSet(nextDisabledAgents, this.liveDisabledAgents) ||
       this.resetPending;
 
     this.liveMode = nextMode;
     this.liveBaseDeny = nextLiveBase;
-    this.liveDisabledAgents = [...desiredAgents];
+    this.liveDisabledAgents = nextDisabledAgents;
     if (changed) this._liveChangedAt = this.now();
 
     const deny = this.withSubagentDeny(nextLiveBase, nextMode);
@@ -755,7 +760,7 @@ export class Runner {
     const startProfileId = this.getProfileId?.() ?? null;
     const flags = this.initArgs.flagSettings?.() ?? {};
     const configDir = this.accountDir ?? baseClaudeHome();
-    const scope = () => ({ configDir, cwd: this.cwd, disabled: this.disabledAgents?.() ?? [] });
+    const scope = () => ({ configDir, cwd: this.cwd, disabled: this.disabledAgents?.('delegate') ?? [] });
     // 没有外部传入的任务表（测试）时自建一个，事件走本 runner
     const jobs = this.delegateJobs ?? (this.localJobs ??= new DelegateJobs({ onEvents: (evs) => evs.forEach((e) => this.pushExternal(e)) }));
     // 始终注册 cosyee MCP（提供常驻的 request_compaction 与按模式放行的 delegate 工具）；
@@ -845,7 +850,11 @@ export class Runner {
     this._wireTools = null;
     this.liveBaseDeny = [...baseDeny];
     this.liveMode = startMode;
-    this.liveDisabledAgents = startAgents.length ? startAgents : [...(this.disabledAgents?.() ?? [])];
+    this.liveDisabledAgents = this.disabledAgents
+      ? [...this.disabledAgents(startMode)]
+      : startMode === 'native'
+        ? startAgents
+        : [];
     this.desiredBaseDeny = [...baseDeny];
     this.desiredMode = startMode;
     this.desiredDelegatePrompt = delegatePrompt;

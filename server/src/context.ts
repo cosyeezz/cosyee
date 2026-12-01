@@ -3,7 +3,7 @@
 import { DELEGATE_AUX_TOOL_NAMES, DELEGATE_TOOL_NAME, DELEGATE_TOOLS, MCP_SERVER, REQUEST_COMPACTION_TOOL } from './delegate/mcp.js';
 import type { DiskSkill } from './skillsDisk.js';
 import { allocateLargestRemainder, classifyTools, STATIC_DEFERRED_TOOLS, type TranscriptToolState, weightOfTool } from './toolLoad.js';
-import { compareSkills, isCosyeeSkill, skillBase, type ContextMcpServer, type ContextSkill, type ContextUsage, type SkillMode, type ToolLoadEntry, type ToolLoadSource, type ToolTokenEntry } from '@cosyee/shared';
+import { compareSkills, isCosyeeSkill, skillBase, type ContextMcpServer, type ContextSkill, type ContextUsage, type SkillMode, type SubagentMode, type ToolLoadEntry, type ToolLoadSource, type ToolTokenEntry } from '@cosyee/shared';
 
 type Raw = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 
@@ -27,8 +27,8 @@ export interface ContextExtra {
   mcpStatus?: Raw | null;
   /** Cosyee 保存的已停用内置工具 */
   disabledTools?: string[] | null;
-  /** Cosyee 保存的已关闭智能体 */
-  disabledAgents?: string[] | null;
+  /** Cosyee 保存的已关闭智能体（按模式分开） */
+  disabledAgents?: Record<SubagentMode, readonly string[]> | null;
   /** Cosyee 保存的「原生子代理」开关 */
   nativeAgents?: boolean | null;
   /** 内置工具名（init.tools 去掉 mcp__ 工具） */
@@ -511,7 +511,9 @@ export function toContextUsage(raw: Raw, at: number = Date.now(), extra: Context
     skills: buildSkills(raw, extra),
     mcpServers: withCosyeeDefs(buildMcpServers(mcpTools, extra.mcpStatus)),
     ...(extra.disabledTools ? { disabledTools: [...extra.disabledTools] } : {}),
-    ...(extra.disabledAgents ? { disabledAgents: [...extra.disabledAgents] } : {}),
+    ...(extra.disabledAgents
+      ? { disabledAgents: { native: [...extra.disabledAgents.native], delegate: [...extra.disabledAgents.delegate] } }
+      : {}),
     ...(typeof extra.nativeAgents === 'boolean' ? { nativeAgents: extra.nativeAgents } : {}),
     ...(extra.agentDescriptions?.size
       ? { agentDescriptions: Object.fromEntries([...extra.agentDescriptions].map(([k, v]) => [k, clip(v)])) }

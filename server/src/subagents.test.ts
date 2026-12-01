@@ -104,7 +104,7 @@ describe('StateStore 老配置迁移与健壮性', () => {
     expect(s1.state.toolProfiles.p0).toEqual({
       subagents: delegateCfg('claude'),
       disabledTools: ['WebFetch'],
-      disabledAgents: ['Explore'],
+      disabledAgents: { native: ['Explore'], delegate: ['Explore'] },
     });
 
     // 已有 toolProfiles：清理非法项与悬空引用，并把 currentProfile 镜像回旧平铺字段
@@ -116,7 +116,7 @@ describe('StateStore 老配置迁移与健壮性', () => {
         disabledTools: ['StaleMirror'],
         toolProfiles: {
           p0: { subagents: cfgOf('native'), disabledTools: ['WebFetch', 'bad tool'], disabledAgents: ['Explore', 'bad(agent)'] },
-          p1: { subagents: delegateCfg('claude'), disabledTools: ['Glob'], disabledAgents: ['Plan'] },
+          p1: { subagents: delegateCfg('claude'), disabledTools: ['Glob'], disabledAgents: { native: ['Explore'], delegate: ['Plan'] } },
         },
         currentProfile: 'p1',
         legacyProfile: 'p0',
@@ -128,7 +128,8 @@ describe('StateStore 老配置迁移与健壮性', () => {
     expect(s2.state.legacyProfile).toBe('p0');
     expect(s2.state.sessionProfiles).toEqual({ [sid]: 'p0' });
     expect(s2.state.toolProfiles.p0?.disabledTools).toEqual(['WebFetch']);
-    expect(s2.state.toolProfiles.p0?.disabledAgents).toEqual(['Explore']);
+    expect(s2.state.toolProfiles.p0?.disabledAgents).toEqual({ native: ['Explore'], delegate: ['Explore'] });
+    expect(s2.state.toolProfiles.p1?.disabledAgents).toEqual({ native: ['Explore'], delegate: ['Plan'] });
     expect(s2.state.disabledTools).toEqual(['Glob']);
     expect(s2.state.disabledAgents).toEqual(['Plan']);
     expect(s2.state.subagents).toEqual(delegateCfg('claude'));
@@ -416,13 +417,16 @@ describe('HTTP 层 /api/subagents、/api/tools、/api/agents 并发串行化', (
         inFlight--;
         return enabled ? [] : [name];
       },
-      setAgentEnabled: async (name: string, enabled: boolean): Promise<string[]> => {
+      setAgentEnabled: async (mode: 'native' | 'delegate', name: string, enabled: boolean): Promise<{ native: string[]; delegate: string[] }> => {
         inFlight++;
         maxInFlight = Math.max(maxInFlight, inFlight);
-        order.push(`agent:${name}:${enabled}`);
+        order.push(`agent:${mode}:${name}:${enabled}`);
         await new Promise((r) => setTimeout(r, 10));
         inFlight--;
-        return enabled ? [] : [name];
+        return {
+          native: mode === 'native' && !enabled ? [name] : [],
+          delegate: mode === 'delegate' && !enabled ? [name] : [],
+        };
       },
     };
 

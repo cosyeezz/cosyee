@@ -75,13 +75,23 @@ describe('changeNotice', () => {
     );
   });
 
-  it('智能体开关变化按行输出', () => {
+  it('智能体开关变化按行输出；模式切换时不产生虚假的智能体增删通知', () => {
     const prev = base({ disabledAgents: ['Explore', 'Plan'] });
     const next = base({ disabledAgents: ['Plan', 'reviewer'] });
     const msg = changeNotice(prev, next, { wireTools: null, delegatePrompt: '' });
     expect(msg).toBe(
       'Subagent types disabled: reviewer.\n' +
         'Subagent types available again: Explore.',
+    );
+
+    const switched = changeNotice(
+      base({ mode: 'native', disabledAgents: ['Explore'] }),
+      base({ mode: 'delegate', disabledAgents: ['Plan'] }),
+      { wireTools: null, delegatePrompt: '' },
+    );
+    expect(switched).toBe(
+      'Subagent setup changed: Agent and SendMessage are unavailable. ' +
+        'For subagent work use mcp__cosyee__delegate (list agent types with mcp__cosyee__delegate_agents).',
     );
   });
 });

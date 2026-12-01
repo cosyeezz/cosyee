@@ -172,10 +172,10 @@ describe('映射对模型菜单的影响', () => {
   };
   const cfg = { model: 'sonnet', effort: 'medium' } as never;
 
-  it('hasModelMapping：只有 subagent / fallback 不算配了映射', () => {
+  it('hasModelMapping：只有 fallback 不算配了映射', () => {
     expect(hasModelMapping(null)).toBe(false);
     expect(hasModelMapping({})).toBe(false);
-    expect(hasModelMapping({ subagent: 'x', fallback: 'y' })).toBe(false);
+    expect(hasModelMapping({ fallback: 'y' })).toBe(false);
     expect(hasModelMapping(map)).toBe(true);
   });
 

@@ -157,8 +157,6 @@ export function normalizeModelMap(v: unknown): ApiModelMap | null {
     if (Object.keys(alias).length) out.alias = alias;
   }
 
-  const sub = cleanModelId(o.subagent);
-  if (sub) out.subagent = sub;
   const fb = cleanModelId(o.fallback);
   if (fb) out.fallback = fb;
 
@@ -190,7 +188,7 @@ const API_ENV_KEYS = [
   'ANTHROPIC_API_KEY',
   'ANTHROPIC_AUTH_TOKEN',
   'ANTHROPIC_BASE_URL',
-  // 模型相关：外部环境里继承来的一律清掉，只认本账号映射里写的
+  // 模型相关：外部环境里继承来的一律清掉（含 CLAUDE_CODE_SUBAGENT_MODEL，只清空不写入），别名与兜底只认本账号映射里写的
   'ANTHROPIC_MODEL',
   'ANTHROPIC_DEFAULT_MODEL',
   'ANTHROPIC_SMALL_FAST_MODEL',
@@ -233,7 +231,6 @@ export function applyApiEnv(env: NodeJS.ProcessEnv, cfg: ApiConfig): void {
     const label = t.label?.trim();
     if (label) env[`${ALIAS_ENV[a]}_NAME`] = label;
   }
-  if (m.subagent) env.CLAUDE_CODE_SUBAGENT_MODEL = m.subagent;
   if (m.fallback) env.ANTHROPIC_DEFAULT_MODEL = m.fallback;
 }
 

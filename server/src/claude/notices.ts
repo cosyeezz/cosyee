@@ -69,17 +69,19 @@ export function changeNotice(
     lines.push(`Available again: ${newlyAllowed.join(', ')}.`);
   }
 
-  const prevAgents = new Set(prev.disabledAgents);
-  const nextAgents = new Set(next.disabledAgents);
+  if (prev.mode === next.mode) {
+    const prevAgents = new Set(prev.disabledAgents);
+    const nextAgents = new Set(next.disabledAgents);
 
-  const newlyDisabledAgents = unique(next.disabledAgents.filter((a) => !prevAgents.has(a)));
-  if (newlyDisabledAgents.length > 0) {
-    lines.push(`Subagent types disabled: ${newlyDisabledAgents.join(', ')}.`);
-  }
+    const newlyDisabledAgents = unique(next.disabledAgents.filter((a) => !prevAgents.has(a)));
+    if (newlyDisabledAgents.length > 0) {
+      lines.push(`Subagent types disabled: ${newlyDisabledAgents.join(', ')}.`);
+    }
 
-  const reenabledAgents = unique(prev.disabledAgents.filter((a) => !nextAgents.has(a)));
-  if (reenabledAgents.length > 0) {
-    lines.push(`Subagent types available again: ${reenabledAgents.join(', ')}.`);
+    const reenabledAgents = unique(prev.disabledAgents.filter((a) => !nextAgents.has(a)));
+    if (reenabledAgents.length > 0) {
+      lines.push(`Subagent types available again: ${reenabledAgents.join(', ')}.`);
+    }
   }
 
   return lines.length > 0 ? lines.join('\n') : null;

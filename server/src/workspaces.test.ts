@@ -68,4 +68,50 @@ describe('video 设置校验与持久化', () => {
     const cleaned = new StateStore(file);
     expect(cleaned.getVideoSettings()).toEqual(DEFAULT_VIDEO_SETTINGS);
   });
+
+  it('toolProfiles.disabledAgents 迁移：旧版数组复制到两种模式，对象形式按模式清洗，平铺镜像取当前模式', () => {
+    const file = path.join(tmp, 'state-agents.json');
+
+    // 1. 旧版 toolProfiles.disabledAgents 为 string[]
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        currentProfile: 'p1',
+        toolProfiles: {
+          p1: {
+            subagents: { mode: 'native', native: { model: 'sonnet', effort: 'medium' }, delegate: { default: null } },
+            disabledTools: [],
+            disabledAgents: ['Explore', 'bad(name)', 'Plan'],
+          },
+        },
+      }),
+    );
+    const s1 = new StateStore(file);
+    expect(s1.state.toolProfiles.p1.disabledAgents).toEqual({
+      native: ['Explore', 'Plan'],
+      delegate: ['Explore', 'Plan'],
+    });
+    expect(s1.state.disabledAgents).toEqual(['Explore', 'Plan']);
+
+    // 2. 新版对象形式：分别清洗，平铺镜像取所选模式（delegate）
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        currentProfile: 'p2',
+        toolProfiles: {
+          p2: {
+            subagents: { mode: 'delegate', native: { model: 'sonnet', effort: 'medium' }, delegate: { default: null } },
+            disabledTools: [],
+            disabledAgents: { native: ['Explore', 'bad name'], delegate: ['Plan', 'a(b)'] },
+          },
+        },
+      }),
+    );
+    const s2 = new StateStore(file);
+    expect(s2.state.toolProfiles.p2.disabledAgents).toEqual({
+      native: ['Explore'],
+      delegate: ['Plan'],
+    });
+    expect(s2.state.disabledAgents).toEqual(['Plan']);
+  });
 });

@@ -4,7 +4,7 @@
 // 全局设置（GET / POST /api/subagents），改动对运行中的会话立即生效。
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import {
-  DELEGATE_EFFORTS, EFFORTS, SUBAGENT_MODES, backendForGroup, claudeModelDisplayName, clampEffort, effortsFor, menuModelLabel, menuModels,
+  DELEGATE_EFFORTS, EFFORTS, SUBAGENT_MODES, backendForGroup, claudeModelDisplayName, clampEffort, effortsFor, menuModelLabel, menuModels, normalizeDisabledAgents,
   type ApiModelMap, type CliModel, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateModelList,
   type Effort, type ModelAlias, type SubagentAccountOption, type SubagentConfig, type SubagentMode,
   type SubagentRoute, type SubagentState, type SubagentTypeInfo, type SubagentTypeOverride,
@@ -45,10 +45,10 @@ export interface SubagentsProps {
   onLoadDelegateModels?: (backend: DelegateBackendId, accountId: string, refresh: boolean) => void;
   /** 当前会话 CLI 报告的智能体名（SessionMeta.agents）：原生模式额外合并，老服务端兜底；排除 fork */
   sessionAgents?: readonly string[];
-  /** 老服务端没给 state.disabledAgents 时兜底（来自 usage.disabledAgents） */
-  fallbackDisabledAgents?: readonly string[];
-  /** 开关代理类型（POST /api/agents）；不传则开关只读 */
-  onToggleAgent?: (name: string, enabled: boolean) => void;
+  /** 老服务端没给 state.disabledAgents 时兜底（来自 usage.disabledAgents；兼容旧版数组格式） */
+  fallbackDisabledAgents?: Record<SubagentMode, readonly string[]> | readonly string[];
+  /** 开关代理类型（按模式，POST /api/agents）；不传则开关只读 */
+  onToggleAgent?: (mode: SubagentMode, name: string, enabled: boolean) => void;
   /** 初始展开状态（调试页使用） */
   defaultOpen?: boolean;
 }
@@ -795,7 +795,7 @@ export function Subagents({
 
   // 代理类型列表与开关状态
   const agentTypes = resolveAgentTypes(state.agents, sessionAgents, config.mode);
-  const disabledSet = new Set(state.disabledAgents ?? fallbackDisabledAgents ?? []);
+  const disabledSet = new Set(normalizeDisabledAgents(state.disabledAgents ?? fallbackDisabledAgents)[config.mode]);
   const offTypesCount = agentTypes.filter((a) => disabledSet.has(a.name)).length;
   const toggleAgentExpand = (name: string) => {
     setExpandedAgents((prev) => {
@@ -1014,7 +1014,7 @@ export function Subagents({
                         enabled={!disabledSet.has(agent.name)}
                         expanded={expandedAgents.has(agent.name)}
                         onToggleExpand={() => toggleAgentExpand(agent.name)}
-                        onToggleAgent={onToggleAgent}
+                        onToggleAgent={onToggleAgent ? (name, enabled) => onToggleAgent(config.mode, name, enabled) : undefined}
                         onOverride={(next) => setNativeAgentOverride(agent.name, next)}
                         primaryModels={primaryModels}
                         modelList={modelList}
@@ -1036,7 +1036,7 @@ export function Subagents({
                         enabled={!disabledSet.has(agent.name)}
                         expanded={expandedAgents.has(agent.name)}
                         onToggleExpand={() => toggleAgentExpand(agent.name)}
-                        onToggleAgent={onToggleAgent}
+                        onToggleAgent={onToggleAgent ? (name, enabled) => onToggleAgent(config.mode, name, enabled) : undefined}
                         onChangeRoute={(next) => setDelegateAgentRoute(agent.name, next)}
                         claudeModels={claudeModels}
                         onLoadClaudeModels={onLoadClaudeModels}

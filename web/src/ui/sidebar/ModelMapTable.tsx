@@ -1,4 +1,4 @@
-// API 账号的模型映射表：四个别名（Sonnet / Opus / Fable / Haiku）+ 子代理 + 默认兜底 + 自由添加的条目。
+// API 账号的模型映射表：四个别名（Sonnet / Opus / Fable / Haiku）+ 默认兜底 + 自由添加的条目。
 // 别名靠 CLI 原生的 ANTHROPIC_DEFAULT_<别名>_MODEL 重映射，所以菜单发出去的还是别名本身；
 // 自由添加的条目直接作为 --model 的值。空映射 = 不介入（订阅账号与没配映射的 API 账号行为不变）。
 import { useState } from 'react';
@@ -84,7 +84,7 @@ export function ModelMapTable({ value, onChange, options, onFetch, fetching, hin
   };
 
 
-  // 布局：一张五列表格「角色 | 显示名称 | 实际请求模型 | 1M | 删除」，别名行、子代理 / 兜底行、自定义行共用列宽，上下对齐。
+  // 布局：一张五列表格「角色 | 显示名称 | 实际请求模型 | 1M | 删除」，别名行、兜底行、自定义行共用列宽，上下对齐。
   // 窄（容器 < 560px，手机）时每行变成一个小块：角色 + 1M 一行，下面两个输入框各带可见的小标题（data-label）。
   return (
     <section className="cz-mmap" aria-label="模型映射">
@@ -164,23 +164,7 @@ export function ModelMapTable({ value, onChange, options, onFetch, fetching, hin
           );
         })}
 
-        <div className="cz-mmap__row cz-mmap__row--sep" role="group" aria-label="子代理">
-          <span className="cz-mmap__role">子代理</span>
-          <span className="cz-mmap__muted">不显示在模型菜单</span>
-          <div className="cz-mmap__cell cz-mmap__cell--target" data-label="实际请求模型">
-            <ModelPicker
-              value={value.subagent ?? ''}
-              options={options}
-              placeholder="留空 = 跟随会话模型"
-              ariaLabel="子代理实际请求模型"
-              onChange={(v) => onChange({ ...value, subagent: v.trim() || undefined })}
-            />
-          </div>
-          <span className="cz-mmap__gap" />
-          <span className="cz-mmap__gap" />
-        </div>
-
-        <div className="cz-mmap__row" role="group" aria-label="默认兜底">
+        <div className="cz-mmap__row cz-mmap__row--sep" role="group" aria-label="默认兜底">
           <span className="cz-mmap__role">默认兜底</span>
           <span className="cz-mmap__muted" title="映射表以外的模型名落到这里">映射表以外的模型名落到这里</span>
           <div className="cz-mmap__cell cz-mmap__cell--target" data-label="实际请求模型">

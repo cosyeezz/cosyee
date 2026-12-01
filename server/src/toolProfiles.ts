@@ -3,7 +3,9 @@
 import { randomBytes } from 'node:crypto';
 import {
   DEFAULT_SUBAGENTS,
+  SUBAGENT_MODES,
   type SubagentConfig,
+  type SubagentMode,
   type ToolProfile,
   type ToolProfileApply,
   type ToolProfilePatch,
@@ -94,14 +96,23 @@ export function applyToolPatch(p: ToolProfile, patch: ToolProfilePatch): ToolPro
     }
   }
 
-  let disabledAgents = dedupe(p.disabledAgents);
+  const disabledAgents: Record<SubagentMode, string[]> = {
+    native: dedupe(p.disabledAgents.native),
+    delegate: dedupe(p.disabledAgents.delegate),
+  };
   if (patch.agents) {
-    for (const [name, enabled] of Object.entries(patch.agents)) {
-      if (enabled) {
-        disabledAgents = disabledAgents.filter((n) => n !== name);
-      } else if (!disabledAgents.includes(name)) {
-        disabledAgents.push(name);
+    for (const mode of SUBAGENT_MODES) {
+      const toggles = patch.agents[mode];
+      if (!toggles) continue;
+      let list = disabledAgents[mode];
+      for (const [name, enabled] of Object.entries(toggles)) {
+        if (enabled) {
+          list = list.filter((n) => n !== name);
+        } else if (!list.includes(name)) {
+          list.push(name);
+        }
       }
+      disabledAgents[mode] = list;
     }
   }
 
@@ -113,7 +124,8 @@ export function sameProfile(a: ToolProfile, b: ToolProfile): boolean {
   return (
     deepEqual(a.subagents, b.subagents) &&
     sameSet(a.disabledTools, b.disabledTools) &&
-    sameSet(a.disabledAgents, b.disabledAgents)
+    sameSet(a.disabledAgents.native, b.disabledAgents.native) &&
+    sameSet(a.disabledAgents.delegate, b.disabledAgents.delegate)
   );
 }
 
@@ -256,9 +268,24 @@ export class ToolProfiles {
    * - 丢弃指向未知快照的 sessionProfiles / legacyProfile 引用。
    */
   static migrate(
-    legacy: { subagents?: SubagentConfig; disabledTools?: string[]; disabledAgents?: string[] },
+    legacy: { subagents?: SubagentConfig; disabledTools?: string[]; disabledAgents?: string[] | Record<SubagentMode, string[]> },
     existing?: Partial<ToolProfileState>,
   ): ToolProfileState {
+    const normalizeAgents = (raw: unknown): Record<SubagentMode, string[]> => {
+      if (Array.isArray(raw)) {
+        const list = dedupe(raw.filter((x): x is string => typeof x === 'string'));
+        return { native: [...list], delegate: [...list] };
+      }
+      if (raw && typeof raw === 'object') {
+        const o = raw as Record<string, unknown>;
+        return {
+          native: dedupe(Array.isArray(o.native) ? o.native.filter((x): x is string => typeof x === 'string') : []),
+          delegate: dedupe(Array.isArray(o.delegate) ? o.delegate.filter((x): x is string => typeof x === 'string') : []),
+        };
+      }
+      return { native: [], delegate: [] };
+    };
+
     if (
       existing?.toolProfiles &&
       existing.currentProfile &&
@@ -270,7 +297,7 @@ export class ToolProfiles {
         toolProfiles[id] = {
           subagents: structuredClone(prof.subagents ?? DEFAULT_SUBAGENTS),
           disabledTools: dedupe(Array.isArray(prof.disabledTools) ? prof.disabledTools : []),
-          disabledAgents: dedupe(Array.isArray(prof.disabledAgents) ? prof.disabledAgents : []),
+          disabledAgents: normalizeAgents((prof as { disabledAgents?: unknown }).disabledAgents),
         };
       }
       const currentProfile = existing.currentProfile;
@@ -292,7 +319,7 @@ export class ToolProfiles {
     const p0: ToolProfile = {
       subagents: structuredClone(legacy.subagents ?? DEFAULT_SUBAGENTS),
       disabledTools: dedupe(legacy.disabledTools ?? []),
-      disabledAgents: dedupe(legacy.disabledAgents ?? []),
+      disabledAgents: normalizeAgents(legacy.disabledAgents),
     };
     return {
       toolProfiles: { p0 },

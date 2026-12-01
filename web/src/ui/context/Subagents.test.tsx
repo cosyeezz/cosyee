@@ -449,10 +449,10 @@ describe('子代理 · 路线可用性标注', () => {
 });
 
 describe('子代理 · 代理类型列表与单独路线', () => {
-  it('原生模式合并会话类型并排除 fork；委派模式不合并会话额外类型；支持启用/停用开关', () => {
+  it('原生模式合并会话类型并排除 fork；委派模式不合并会话额外类型；支持按模式启用/停用开关', () => {
     const onToggleAgent = vi.fn();
     const p = mount({
-      state: mkState({ agents: sampleTypes, disabledAgents: ['sec-scan'] }),
+      state: mkState({ agents: sampleTypes, disabledAgents: { native: ['sec-scan'], delegate: ['Plan'] } }),
       sessionAgents: ['Explore', 'statusline-setup', 'fork'],
       onToggleAgent,
     });
@@ -461,14 +461,15 @@ describe('子代理 · 代理类型列表与单独路线', () => {
     expect(agentRow('Explore').textContent).toContain('只读');
     expect(agentRow('code-reviewer').textContent).toContain('项目');
     expect(agentRow('sec-scan').classList.contains('is-off')).toBe(true);
+    expect(agentRow('Plan').classList.contains('is-off')).toBe(false);
 
-    // 点开关只切开关不展开
+    // 点开关只切开关不展开，并传入当前模式 native
     const sw = agentRow('Explore').querySelector<HTMLButtonElement>('[role="switch"]')!;
     act(() => sw.click());
-    expect(onToggleAgent).toHaveBeenCalledWith('Explore', false);
+    expect(onToggleAgent).toHaveBeenCalledWith('native', 'Explore', false);
     expect(agentRow('Explore').querySelector('.cz-sub__agent-body')).toBeNull();
 
-    // 切到委派模式：只列 state.agents，不合并 statusline-setup
+    // 切到委派模式：只列 state.agents，不合并 statusline-setup；按 delegate 名单显示关闭状态
     act(() => root!.render(
       <ContextPanel
         usage={mockContextUsage}
@@ -483,12 +484,16 @@ describe('子代理 · 代理类型列表与单独路线', () => {
               delegate: { default: { backend: 'claude', group: 'claude', model: null, effort: null } },
             }),
             agents: sampleTypes,
-            disabledAgents: ['sec-scan'],
+            disabledAgents: { native: ['sec-scan'], delegate: ['Plan'] },
           }),
         }}
       />,
     ));
     expect(names()).toEqual(['Explore', 'Plan', 'code-reviewer', 'sec-scan']);
+    expect(agentRow('sec-scan').classList.contains('is-off')).toBe(false);
+    expect(agentRow('Plan').classList.contains('is-off')).toBe(true);
+    act(() => agentRow('Explore').querySelector<HTMLButtonElement>('[role="switch"]')!.click());
+    expect(onToggleAgent).toHaveBeenLastCalledWith('delegate', 'Explore', false);
   });
 
   it('委派类型行：选择独立账号类型与模型；选「跟随默认」删掉该类型覆盖；显示 routeFallbacks 回落标注', () => {
@@ -507,7 +512,7 @@ describe('子代理 · 代理类型列表与单独路线', () => {
       state: mkState({
         config: cfg,
         agents: sampleTypes,
-        disabledAgents: [],
+        disabledAgents: { native: [], delegate: [] },
         routeFallbacks: { Plan: 'Codex 账号未登录' },
       }),
     });
@@ -550,7 +555,7 @@ describe('子代理 · 代理类型列表与单独路线', () => {
           },
         }),
         agents: sampleTypes,
-        disabledAgents: [],
+        disabledAgents: { native: [], delegate: [] },
       }),
     });
     expect(agentRow('Explore').querySelector('.cz-sub__agent-ov')?.textContent).toBe('Haiku 5.5 · 低');
@@ -572,7 +577,7 @@ describe('子代理 · 代理类型列表与单独路线', () => {
         loading={false}
         onRefresh={() => undefined}
         onCompact={() => undefined}
-        subagents={{ ...p, state: mkState({ config: midCfg, agents: sampleTypes, disabledAgents: [] }) }}
+        subagents={{ ...p, state: mkState({ config: midCfg, agents: sampleTypes, disabledAgents: { native: [], delegate: [] } }) }}
       />,
     ));
     open('Explore 思考强度');

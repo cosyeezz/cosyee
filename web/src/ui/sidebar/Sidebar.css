@@ -818,7 +818,7 @@
 .cz-mmap__row--th { padding-bottom: 2px; }
 .cz-mmap__th { font-size: var(--fs-xs); color: var(--text-3); white-space: nowrap; }
 .cz-mmap__th--1m { text-align: center; cursor: help; }
-/* 子代理 / 兜底和四个别名之间留一道细线 */
+/* 兜底和四个别名之间留一道细线 */
 .cz-mmap__row--sep { margin-top: 4px; padding-top: 10px; border-top: 1px solid var(--border); }
 /* 自定义条目：显示名称占「角色 + 显示名称」两列，其余列与上面对齐 */
 .cz-mmap__row--extra > .cz-mmap__cell--name { grid-column: 1 / 3; }
