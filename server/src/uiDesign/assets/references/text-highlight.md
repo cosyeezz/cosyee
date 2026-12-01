@@ -14,14 +14,20 @@ function setFlashAlpha(el: HTMLStyleElement, alpha: number) {
 }
 ```
 
-## 引文下划线与末尾气泡
+## 引文标记：只用下划线 + 淡底，点文字本身
 
-相比铺底色 + 远端页边图标，轻量下划线加句尾气泡更克制不打断阅读。
+页边图标、句尾气泡角标都试过，用户都嫌丑：图标会抢视线，还会和正文抢位置。状态直接画在文字上，不加任何附属图标。
 
-- **分层样式**：常驻态用 `::highlight()` 的 `text-decoration`（草稿虚线、已确认实线，粗 `1.5px`、`text-underline-offset: 3px`）；悬停加深并铺约 `10%` 淡底；跳转闪烁才用明显底色。
-- **热区分离**：末尾气泡视觉尺寸约 `11px`，按钮保持至少 `16px` 透明点击热区。
-- **零压字定位**：
-  - 中文收尾标点（`。，；！？` 等，字形偏左下）结尾：气泡落进该标点字框右上留白，不加外环，压字面积为 `0`。
-  - 非标点结尾：放末行 `rect.right + 2px` 并略上抬至文字顶部以上，加 `1px` 底色外环隔离。
-  - 同位置多标记：向**左**（往引文内部）错开，不压向后方正文。
-- 几何重叠校验与 2× 局部截图见 `verify.md`。
+- **分层样式**（`::highlight()` 支持 `text-decoration`）：
+  - 草稿：强调色约 60% 的虚线下划线，加约 8% 的底色；
+  - 已确认：约 50% 的实线下划线，加约 10% 的底色；
+  - 悬停：100% 实线下划线，加约 18% 的底色，约 160ms 渐变（用上面 rAF 改规则的做法）；
+  - 跳转闪烁才用明显的底色。
+  - 下划线粗 `1.5px`，`text-underline-offset: 3px`。
+- **点击命中**（Highlight 本身不能点）：在滚动容器上委托监听 `pointermove`（rAF 合并）和 `click`。
+  - 用 `document.caretPositionFromPoint`（回退到 `caretRangeFromPoint`）取点，`Range.isPointInRange` 判断落在哪段，再用 `range.getClientRects()` 校验，排除行尾空白。
+  - 多段重叠时取最短的。
+  - 命中时容器加 `cursor: pointer`，临时设 `title` 说明点击后去哪，离开时还原。
+- **别误伤选字**：只在 `getSelection().isCollapsed` 为真时才算点击，在标记上拖动选字照常；`a, button, code, pre` 里的点击不处理；触屏点一下直接触发，不做悬停效果。
+- **键盘可达**：每段标记放一个 sr-only 按钮，`aria-label` 和 `title` 用同一句文案；focus 时等同悬停，下划线加粗到 `2px` 作焦点指示，不画可见的框。
+- 验证方法见 `verify.md`。

@@ -39,7 +39,7 @@ description: 设计、实现、打磨网页或桌面应用界面与交互动效�
 | 数据唤醒、信息流加载（骨架屏）、进度条 | `references/data-loading.md` |
 | 模块自由拖动、3D 透视轮播 | `references/drag-carousel.md` |
 | 窄栏、对齐、溢出截断、sticky、玻璃嵌套 | `references/layout-align.md` |
-| 文本高亮、页边标记 | `references/text-highlight.md` |
+| 文本高亮、引文标记（点文字跳转） | `references/text-highlight.md` |
 | 性能、键盘焦点、触屏、清理 | `references/engineering.md` |
 | 截图、录帧、采样的手法与坑 | `references/verify.md` |
 | 精致度自查 | `references/design-quality.md` |
