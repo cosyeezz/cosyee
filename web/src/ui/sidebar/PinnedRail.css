@@ -121,7 +121,7 @@
   text-align: left;
   cursor: pointer;
 }
-.cz-prail__btn:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+:root[data-input="keyboard"] .cz-prail__btn:focus-visible { outline: none; background: var(--focus-fill); }
 
 /* 悬停的那一块字号放大 1.12 倍：改字号而不是 transform，块的宽度（max-content）会把放大后的标题算进去 */
 .cz-prail__btn { overflow: hidden; transition: font-size 160ms var(--ease-out); }

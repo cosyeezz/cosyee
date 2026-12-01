@@ -164,8 +164,24 @@ body {
 
 button { font: inherit; color: inherit; }
 
-/* 去掉浏览器默认的黑色焦点框（鼠标点选、程序聚焦时都会出现）；零优先级，各控件自己的键盘焦点样式照常生效 */
+/* 焦点反馈规范：
+ * - 去掉浏览器默认的黑色焦点框；鼠标点选、点击后由代码转移焦点时一律不画框（data-input 由 core/inputModality 维护）。
+ * - 只在键盘 Tab 导航时显示柔和光晕：按钮、图标、链接用 outline + --focus-ring（跟随圆角）；
+ *   列表行、菜单项、选项卡用底色 --focus-fill 表示，不画框。
+ * - 文本输入框聚焦只改边框色为 --field-focus-border，不加外圈。 */
+:root {
+  --focus-ring: color-mix(in srgb, var(--accent) 50%, transparent);
+  --focus-fill: color-mix(in srgb, var(--accent) 12%, transparent);
+  --field-focus-border: color-mix(in srgb, var(--accent) 45%, var(--border-strong));
+  --selected-fill: color-mix(in srgb, var(--accent) 12%, transparent);
+}
 :where(:focus, :focus-visible) { outline: none; }
+:where(:root[data-input="keyboard"]) :where(:focus-visible):not(input, textarea, select, [contenteditable]) {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+/* 兜底：非键盘模式下，组件里写的焦点 outline 也不显示 */
+:root:not([data-input="keyboard"]) :focus-visible { outline: none !important; }
 
 ::selection { background: color-mix(in srgb, var(--accent) 38%, transparent); color: var(--text); }
 input, textarea, [contenteditable] { caret-color: var(--accent); }

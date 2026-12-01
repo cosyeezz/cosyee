@@ -111,12 +111,11 @@
   border-radius: 9px;
   background: color-mix(in srgb, var(--bg-input) 88%, transparent);
   border: 1px solid color-mix(in srgb, var(--border) 85%, transparent);
-  transition: border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease), background-color var(--dur-fast) var(--ease);
+  transition: border-color var(--dur-fast) var(--ease), background-color var(--dur-fast) var(--ease);
 }
 .cz-2fa-search:focus-within {
   background: var(--bg-input);
-  border-color: color-mix(in srgb, var(--accent) 65%, var(--border));
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 15%, transparent);
+  border-color: var(--field-focus-border);
 }
 .cz-2fa-search__ic {
   position: absolute;
@@ -309,8 +308,7 @@
   transform: scale(.96);
 }
 .cz-2fa-chip.is-on {
-  border-color: color-mix(in srgb, var(--tf-c, var(--accent)) 55%, transparent);
-  background: color-mix(in srgb, var(--tf-c, var(--accent)) 16%, transparent);
+  background: color-mix(in srgb, var(--tf-c, var(--accent)) 14%, transparent);
   color: var(--tf-c, var(--accent));
   font-weight: 500;
 }
@@ -522,6 +520,10 @@
 .cz-2fa-row:hover,
 .cz-2fa-row.is-active {
   background: color-mix(in srgb, var(--bg-hover) 78%, transparent);
+}
+:root[data-input="keyboard"] .cz-2fa-row:focus-visible {
+  outline: none;
+  background: var(--focus-fill);
 }
 .cz-2fa-row.is-copied {
   background: color-mix(in srgb, var(--dot-running) 10%, transparent);
@@ -1167,14 +1169,13 @@
   color: var(--text);
   font-size: 12.5px;
   outline: none;
-  transition: border-color var(--dur-fast), box-shadow var(--dur-fast);
+  transition: border-color var(--dur-fast);
 }
 .cz-2fa-input::placeholder {
   color: var(--text-3);
 }
 .cz-2fa-input:focus {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
+  border-color: var(--field-focus-border);
 }
 .cz-2fa-input.is-mono {
   font-family: var(--font-mono);
@@ -1377,6 +1378,10 @@
 .cz-2fa-mi:hover:not(:disabled) {
   background: var(--bg-hover);
   color: var(--text);
+}
+:root[data-input="keyboard"] .cz-2fa-mi:focus-visible {
+  outline: none;
+  background: var(--focus-fill);
 }
 .cz-2fa-mi:disabled {
   opacity: .45;
@@ -1586,6 +1591,10 @@
 .cz-2fa-tree-opt:hover:not(:disabled) {
   background: var(--bg-hover);
   color: var(--text);
+}
+:root[data-input="keyboard"] .cz-2fa-tree-opt:focus-visible {
+  outline: none;
+  background: var(--focus-fill);
 }
 .cz-2fa-tree-opt.is-current {
   color: var(--accent);

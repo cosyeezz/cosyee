@@ -103,7 +103,7 @@
 .cz-vjob__btn:active,
 .cz-vjob__close:active { transform: scale(.94); }
 .cz-vjob__btn:focus-visible,
-.cz-vjob__close:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.cz-vjob__close:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 
 .cz-vjob__meta {
   display: flex;

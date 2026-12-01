@@ -5,8 +5,10 @@ import './styles/motion.css';
 import { App } from './App.tsx';
 import { installSpotlight } from './ui/motion/spotlight';
 import { installTheme } from './core/theme';
+import { installInputModality } from './core/inputModality';
 
 installTheme();
+installInputModality();
 installSpotlight();
 
 createRoot(document.getElementById('root')!).render(

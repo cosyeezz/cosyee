@@ -65,8 +65,7 @@ body.cz-br-resizing .cz-br__stage { pointer-events: none; }
 .cz-br__action:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
 .cz-br__btn:disabled { opacity: .4; cursor: default; }
 .cz-br__btn:focus-visible,
-.cz-br__action:focus-visible,
-.cz-br__url input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.cz-br__action:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 .cz-br__pick { padding: 0 var(--sp-2); }
 .cz-br__pick.is-on { background: var(--accent); color: var(--bg); }
 .cz-br__pick.is-on:hover:not(:disabled) { background: var(--accent); color: var(--bg); opacity: .9; }
@@ -84,6 +83,7 @@ body.cz-br-resizing .cz-br__stage { pointer-events: none; }
   font: inherit;
   font-size: var(--fs-sm);
 }
+.cz-br__url input:focus { outline: none; border-color: var(--field-focus-border); }
 .cz-br__url input:disabled { opacity: .5; }
 .cz-br__suggest {
   position: absolute;
@@ -150,7 +150,6 @@ body.cz-br-resizing .cz-br__stage { pointer-events: none; }
   background: var(--bg-elev);
   outline: none;
 }
-.cz-br__stage.is-focused { box-shadow: inset 0 0 0 1px var(--accent); }
 .cz-br__stage.is-capture .cz-br__canvas { cursor: crosshair; }
 .cz-br__screen { position: relative; }
 .cz-br__canvas { display: block; width: 100%; height: 100%; touch-action: none; }
@@ -328,11 +327,10 @@ body.cz-br-resizing .cz-br__stage { pointer-events: none; }
 .cz-brp__txt.is-danger { color: var(--danger); }
 .cz-brp__ib:disabled,
 .cz-brp__txt:disabled { opacity: .35; cursor: default; }
-.cz-brp__pick:focus-visible,
-.cz-brp__new:focus-visible,
+:root[data-input="keyboard"] .cz-brp__pick:focus-visible,
+:root[data-input="keyboard"] .cz-brp__new:focus-visible { outline: none; background: var(--focus-fill); }
 .cz-brp__ib:focus-visible,
-.cz-brp__txt:focus-visible,
-.cz-brp__edit input:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.cz-brp__txt:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 .cz-brp__ask { flex: 1 1 140px; min-width: 0; color: var(--text); font-size: var(--fs-xs); padding: var(--sp-1) 0; }
 .cz-brp__edit { flex: 1; display: flex; align-items: center; gap: 2px; padding: 2px; }
 .cz-brp__edit input {
@@ -346,6 +344,7 @@ body.cz-br-resizing .cz-br__stage { pointer-events: none; }
   color: var(--text);
   font: inherit;
 }
+.cz-brp__edit input:focus { outline: none; border-color: var(--field-focus-border); }
 .cz-brp__hr { height: 1px; margin: var(--sp-1) var(--sp-2); background: var(--border); }
 /* 窄面板：身份按钮只留图标（名字在 title 和下拉里） */
 .cz-br__bar { container-type: inline-size; }
@@ -373,7 +372,7 @@ body.cz-br-resizing .cz-br__stage { pointer-events: none; }
 .cz-br__star:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
 .cz-br__star.is-on { color: var(--accent); }
 .cz-br__star:disabled { opacity: .4; cursor: default; }
-.cz-br__star:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.cz-br__star:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 0; }
 .cz-br__suggest-star { color: var(--accent); margin-right: 4px; vertical-align: -1px; }
 
 /* 页签栏（BrowserTabs）：固定的只显示字母，其余显示标题；放不下时横向滚动 */
@@ -428,9 +427,9 @@ body.cz-br-resizing .cz-br__stage { pointer-events: none; }
 .cz-brt__pin.is-active,
 .cz-brt__tab.is-active { background: var(--bg); color: var(--text); box-shadow: 0 -1px 0 var(--border) inset, 1px 0 0 var(--border), -1px 0 0 var(--border); }
 .cz-brt__pin:disabled { cursor: default; }
-.cz-brt__pin:focus-visible,
-.cz-brt__tab:focus-visible,
-.cz-brt__new:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+:root[data-input="keyboard"] .cz-brt__pin:focus-visible,
+:root[data-input="keyboard"] .cz-brt__tab:focus-visible { outline: none; background: var(--focus-fill); }
+.cz-brt__new:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 .cz-brt__title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: left; }
 .cz-brt__x,
 .cz-brt__new {
@@ -478,8 +477,8 @@ body.cz-br-resizing .cz-br__stage { pointer-events: none; }
   text-align: left;
   cursor: pointer;
 }
-.cz-brt__menu button:hover,
-.cz-brt__menu button:focus-visible { background: var(--bg-hover); outline: none; }
+.cz-brt__menu button:hover { background: var(--bg-hover); }
+:root[data-input="keyboard"] .cz-brt__menu button:focus-visible { outline: none; background: var(--focus-fill); }
 .cz-brt__menu button.is-danger { color: var(--danger); }
 
 /* 收藏栏（BookmarksBar） */
@@ -513,7 +512,7 @@ body.cz-br-resizing .cz-br__stage { pointer-events: none; }
 .cz-brb__item > span { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .cz-brb__item:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
 .cz-brb__item:disabled { opacity: .5; cursor: default; }
-.cz-brb__item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+:root[data-input="keyboard"] .cz-brb__item:focus-visible { outline: none; background: var(--focus-fill); }
 
 @media (hover: none), (pointer: coarse) {
   .cz-brt__pin, .cz-brt__tab { height: 40px; }

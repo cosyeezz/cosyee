@@ -85,7 +85,7 @@
   cursor: pointer;
   transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
-.cz-header__copy:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
+.cz-header__copy:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 .cz-header__copy:active { background: var(--bg-active, var(--bg-hover)); }
 
 /* 前导图标槽：分支 / 文件夹图标与复制 / 对勾图标叠在同一格，交叉淡化 + 缩放切换 */
@@ -133,10 +133,9 @@
 }
 .cz-header__term { margin-left: 2px; }
 .cz-header__term:hover { background: var(--bg-hover); color: var(--text); }
-.cz-header__term:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.cz-header__term:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 .cz-header__term.is-active {
-  background: color-mix(in srgb, var(--accent) 16%, transparent);
-  border-color: color-mix(in srgb, var(--accent) 34%, transparent);
+  background: var(--selected-fill);
   color: var(--accent);
 }
 .cz-header__term.is-active:hover { background: color-mix(in srgb, var(--accent) 22%, transparent); }

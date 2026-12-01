@@ -56,7 +56,7 @@
 .cz-pick__roots { flex: none; padding: 0 var(--sp-1); }
 .cz-pick__path { flex: 1 1 0; min-width: 0; padding: 0 var(--sp-2); font-family: var(--font-mono); }
 .cz-pick__roots:focus,
-.cz-pick__path:focus { border-color: var(--accent); }
+.cz-pick__path:focus { border-color: var(--field-focus-border); }
 
 .cz-pick__list { flex: 1 1 auto; min-height: 0; margin: 0; padding: var(--sp-1) var(--sp-2); list-style: none; overflow: auto; }
 .cz-pick__row { display: flex; align-items: center; gap: var(--sp-1); padding-left: var(--sp-2); border-radius: var(--r-sm); }

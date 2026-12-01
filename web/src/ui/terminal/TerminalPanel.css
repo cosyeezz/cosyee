@@ -313,7 +313,7 @@ body.cz-term-resizing {
 }
 .cz-term__btn:focus-visible,
 .cz-term__shell-btn:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
 }
 
@@ -368,6 +368,10 @@ body.cz-term-resizing {
 }
 .cz-term__menuitem:hover:not(:disabled) {
   background: var(--bg-hover);
+}
+:root[data-input="keyboard"] .cz-term__menuitem:focus-visible {
+  outline: none;
+  background: var(--focus-fill);
 }
 .cz-term__menuitem.is-active {
   background: var(--bg-active);
@@ -774,8 +778,7 @@ body.cz-term-resizing {
   transition: border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
 }
 .cz-term__stdinbar.is-active {
-  border-color: color-mix(in srgb, var(--accent) 50%, var(--border));
-  background: color-mix(in srgb, var(--accent) 9%, var(--bg-elev));
+  background: var(--selected-fill);
 }
 .cz-term__stdin-info {
   flex: 1 1 120px;
@@ -888,9 +891,8 @@ body.cz-term-resizing {
   background: var(--bg-hover);
 }
 .cz-term__tkey.is-on {
-  border-color: var(--accent);
   color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 12%, var(--bg-elev));
+  background: var(--selected-fill);
 }
 .cz-term__tkey.is-danger:not(:disabled) {
   color: var(--danger);
@@ -909,11 +911,10 @@ body.cz-term-resizing {
   border: 1px solid var(--border-strong);
   border-radius: var(--r-md);
   background: var(--term-input-bg);
-  transition: border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
+  transition: border-color var(--dur-fast) var(--ease);
 }
 .cz-term__inputbox:focus-within {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 18%, transparent);
+  border-color: var(--field-focus-border);
 }
 .cz-term__inputbox.is-stdin {
   border-color: color-mix(in srgb, var(--accent) 65%, var(--border));
@@ -1127,10 +1128,15 @@ body.cz-term-resizing {
   min-height: 30px;
   padding: 4px 8px;
   border: 0;
+  border-radius: var(--r-sm);
   background: transparent;
   color: var(--text);
   text-align: left;
   cursor: pointer;
+}
+:root[data-input="keyboard"] .cz-term-hist__pick:focus-visible {
+  outline: none;
+  background: var(--focus-fill);
 }
 .cz-term-hist__cmd {
   font-family: var(--font-mono);
@@ -1306,9 +1312,9 @@ body.cz-term-resizing {
 .cz-term-tab.is-renaming {
   max-width: 204px;
 }
-.cz-term-tab:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: -1px;
+:root[data-input="keyboard"] .cz-term-tab:focus-visible {
+  outline: none;
+  background: var(--focus-fill);
 }
 
 /* 拖动排序态 */
@@ -1383,7 +1389,7 @@ body.cz-term-resizing {
   max-width: 132px;
   height: 20px;
   padding: 0 5px;
-  border: 1px solid var(--accent);
+  border: 1px solid var(--field-focus-border);
   border-radius: 4px;
   background: var(--term-input-bg);
   color: var(--term-fg);
@@ -1391,8 +1397,7 @@ body.cz-term-resizing {
   font-size: var(--fs-xs);
   line-height: 18px;
   outline: none;
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent);
-  transition: box-shadow 150ms var(--ease-out), border-color 150ms var(--ease-out);
+  transition: border-color 150ms var(--ease-out);
 }
 .cz-term-tab__rename::placeholder {
   color: var(--text-3);
@@ -1503,11 +1508,16 @@ body.cz-term-resizing {
   min-height: 30px;
   padding: 0 8px;
   border: 0;
+  border-radius: var(--r-sm);
   background: transparent;
   color: var(--text);
   font-size: var(--fs-xs);
   text-align: left;
   cursor: pointer;
+}
+:root[data-input="keyboard"] .cz-term-tabs__mpick:focus-visible {
+  outline: none;
+  background: var(--focus-fill);
 }
 .cz-term-tabs__mrow.is-active .cz-term-tabs__mpick {
   color: var(--accent);
@@ -1569,7 +1579,7 @@ body.cz-term-resizing {
   cursor: not-allowed;
 }
 .cz-term-tabs__add:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
 }
 

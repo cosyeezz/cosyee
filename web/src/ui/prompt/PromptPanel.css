@@ -74,10 +74,10 @@
   cursor: pointer;
 }
 .cz-prompt__opt:hover { background: var(--bg-hover); }
-.cz-prompt__opt.is-on { border-color: var(--accent); background: var(--bg-active); }
+.cz-prompt__opt.is-on { background: var(--selected-fill); }
 .cz-prompt__opt:focus-visible,
 .cz-prompt__btn:focus-visible,
-.cz-prompt__markbtn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.cz-prompt__markbtn:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 .cz-prompt__opt--custom { align-items: center; cursor: default; }
 .cz-prompt__optmain { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
 .cz-prompt__label { font-size: var(--fs-sm); font-weight: 600; }

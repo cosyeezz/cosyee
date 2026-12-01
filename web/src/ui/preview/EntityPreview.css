@@ -108,7 +108,7 @@
 }
 
 .cz-ep__seg-btn:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
 }
 
@@ -190,7 +190,7 @@
 }
 
 .cz-ep .cz-ctx__switch:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
 
@@ -301,7 +301,7 @@
 }
 
 .cz-ep__banner-btn:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
 }
 
@@ -538,7 +538,7 @@
 }
 
 .cz-ep__save-btn:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
 }
 
@@ -918,9 +918,9 @@
   background: var(--bg-hover);
 }
 
-.cz-ep__call-btn:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
+:root[data-input="keyboard"] .cz-ep__call-btn:focus-visible {
+  outline: none;
+  background: var(--focus-fill);
 }
 
 .cz-ep__call-top {

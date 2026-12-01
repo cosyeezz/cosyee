@@ -29,9 +29,9 @@
   background: var(--bg-hover);
   color: var(--text);
 }
-.cz-subdock__head:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: -2px;
+:root[data-input="keyboard"] .cz-subdock__head:focus-visible {
+  outline: none;
+  background: var(--focus-fill);
 }
 
 /* 信息过长时按条目换行（条目内部不断开），不截断 */

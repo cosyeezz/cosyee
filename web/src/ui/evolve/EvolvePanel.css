@@ -35,7 +35,7 @@
 }
 .cz-evolve code { font-family: var(--font-mono); font-size: .92em; color: var(--text-2); }
 .cz-evolve button { font: inherit; }
-.cz-evolve :is(button):focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.cz-evolve :is(button):focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 
 /* ───── 顶栏 ───── */
 .cz-evolve__head {
@@ -148,6 +148,7 @@
 }
 .cz-evolve-obj:hover:not(.is-active) { background: var(--bg-hover); color: var(--text); }
 .cz-evolve-obj.is-active { color: var(--text); }
+:root[data-input="keyboard"] .cz-evolve-obj:focus-visible { outline: none; background: var(--focus-fill); }
 .cz-evolve-obj__top { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .cz-evolve-obj__name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 550; }
 .cz-evolve-obj__count {
@@ -302,7 +303,7 @@
   cursor: pointer;
 }
 .cz-evolve-issue__head:hover { background: color-mix(in srgb, var(--text) 3%, transparent); }
-.cz-evolve-issue__head:focus-visible { outline-offset: -2px; }
+:root[data-input="keyboard"] .cz-evolve-issue__head:focus-visible { outline: none; background: var(--focus-fill); }
 .cz-evolve-issue__main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .cz-evolve-issue__title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 550; color: var(--text); }
 .cz-evolve-issue__meta { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text-3); white-space: nowrap; overflow: hidden; }
@@ -376,7 +377,7 @@
   transition: background-color 140ms var(--ease), border-color 140ms var(--ease), color 140ms var(--ease);
 }
 .cz-evolve-chip:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
-.cz-evolve-chip.is-on { border-color: color-mix(in srgb, var(--accent) 50%, var(--border)); background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent); cursor: default; }
+.cz-evolve-chip.is-on { background: var(--selected-fill); color: var(--accent); cursor: default; }
 .cz-evolve-chip:disabled:not(.is-on) { opacity: .5; cursor: default; }
 
 /* ───── 按钮 ───── */

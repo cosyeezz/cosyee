@@ -61,4 +61,4 @@
   cursor: pointer;
 }
 .cz-evolve-toast__x:hover { background: var(--bg-hover); color: var(--text); }
-.cz-evolve-toast :is(button):focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.cz-evolve-toast :is(button):focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }

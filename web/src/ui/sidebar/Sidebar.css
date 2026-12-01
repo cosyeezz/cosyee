@@ -53,15 +53,15 @@
 .cz-sidebar__top .cz-sidebar__nav--new:hover,
 .cz-sidebar__top .cz-sidebar__icon-btn:hover { background: transparent; color: var(--text); }
 .cz-sidebar__top :is(.cz-sidebar__nav--new, .cz-sidebar__icon-btn):focus-visible {
-  outline: 1px solid var(--border-strong);
-  outline-offset: -1px;
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
 }
 /* 新建会话图标：默认跟文字同色（白），悬停整行时才变橙 */
 .cz-sidebar__new-icon { color: var(--text); transition: color var(--dur-fast) var(--ease); }
 .cz-sidebar__nav--new:hover .cz-sidebar__new-icon { color: var(--new-chat); }
 .cz-sidebar__nav--input,
 .cz-sidebar__nav--input:hover { background: var(--bg-hover); cursor: text; }
-.cz-sidebar__nav--input:focus-within { box-shadow: inset 0 0 0 1px var(--border-strong); }
+.cz-sidebar__nav--input:focus-within { box-shadow: inset 0 0 0 1px var(--field-focus-border); }
 .cz-sidebar__nav--input > .icon { color: var(--text-3); }
 .cz-sidebar__search-input {
   flex: 1 1 0;
@@ -451,7 +451,7 @@
   transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 .cz-sidebar__account-main:hover { background: var(--bg-hover); color: var(--text); }
-.cz-sidebar__account-main:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+:root[data-input="keyboard"] .cz-sidebar__account-main:focus-visible { outline: none; background: var(--focus-fill); }
 /* 头像：由名字算出的底色（--av）做成从左上提亮的渐变球 + 顶部内高光；没登录是虚线空圈 */
 .cz-sidebar__avatar {
   flex: none;
@@ -541,7 +541,7 @@
 /* 有指示器时选中底色由它来画，按钮本身透明 */
 .cz-sidebar__seg.has-goo .cz-sidebar__seg-btn.is-on { background: transparent; box-shadow: none; }
 .cz-sidebar__seg-btn:disabled:not(.is-on) { opacity: .5; cursor: default; }
-.cz-sidebar__seg-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.cz-sidebar__seg-btn:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 .cz-sidebar__mode .cz-sidebar__acct-confirm { margin-top: var(--sp-2); font-size: var(--fs-xs); }
 .cz-sidebar__mode .cz-sidebar__acct-note { margin-top: var(--sp-1); }
 .cz-sidebar__theme { padding-top: var(--sp-1); padding-bottom: var(--sp-1); }
@@ -686,7 +686,7 @@
   font-size: var(--fs-sm);
   outline: none;
 }
-.cz-acct-dlg__input:focus { border-color: var(--accent); }
+.cz-acct-dlg__input:focus { border-color: var(--field-focus-border); }
 /* 字段是纵向 flex：上面的 flex: 1 1 0 会把输入框高度压成 0 再按内容撑开（只剩约 20px），这里恢复固定高度 */
 .cz-acct-dlg__field > .cz-acct-dlg__input { flex: none; }
 .cz-acct-dlg__btns { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: var(--sp-2); }
@@ -709,7 +709,7 @@
   transition: color 150ms var(--ease-out), background-color 150ms var(--ease-out);
 }
 .cz-dsh-adv:hover { color: var(--text-2); background: var(--bg-hover); }
-.cz-dsh-adv:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.cz-dsh-adv:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 .cz-dsh-adv svg { transition: transform 200ms var(--ease-out); }
 .cz-dsh-adv.is-open svg { transform: rotate(90deg); }
 .cz-dsh-adv__body {
@@ -853,7 +853,7 @@
   transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 .cz-mmap__del:hover { background: var(--bg-hover); color: var(--danger); }
-.cz-mmap__del:focus-visible, .cz-mmap__1m:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 1px; border-radius: var(--r-sm); }
+.cz-mmap__del:focus-visible, .cz-mmap__1m:has(input:focus-visible) { outline: 2px solid var(--focus-ring); outline-offset: 1px; border-radius: var(--r-sm); }
 
 @container mmap (max-width: 559px) {
   .cz-mmap__row--th { display: none; }
@@ -962,7 +962,7 @@
   font-size: var(--fs-xs);
   outline: none;
 }
-.cz-mmap__search:focus { border-color: var(--accent); }
+.cz-mmap__search:focus { border-color: var(--field-focus-border); }
 .cz-mmap__list { max-height: 240px; overflow-y: auto; display: flex; flex-direction: column; }
 .cz-mmap__opt {
   padding: 6px var(--sp-2);
@@ -978,7 +978,8 @@
 .cz-mmap__drop.is-up { top: auto; bottom: calc(100% + 4px); }
 /* 叠在对话框（本身已是玻璃）里面：嵌套的 backdrop-filter 取不到对话框后面的内容，半透明底会透出下面的表格，改用实底 */
 .cz-acct-dlg .cz-mmap__drop { background: var(--bg-menu); -webkit-backdrop-filter: none; backdrop-filter: none; box-shadow: var(--mat-hi), var(--shadow); }
-.cz-mmap__opt:hover, .cz-mmap__opt:focus-visible { background: var(--bg-hover); outline: none; }
+.cz-mmap__opt:hover { background: var(--bg-hover); }
+:root[data-input="keyboard"] .cz-mmap__opt:focus-visible { outline: none; background: var(--focus-fill); }
 .cz-mmap__opt.is-on { color: var(--accent); }
 .cz-mmap__empty { padding: 6px var(--sp-2); font-size: var(--fs-xs); color: var(--text-3); }
 
@@ -1057,11 +1058,11 @@
 }
 .cz-kiro-method:hover:not(:disabled):not(.is-on) { background: var(--bg-hover); }
 .cz-kiro-method.is-on {
-  border-color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  background: var(--selected-fill);
 }
+.cz-kiro-method.is-on .cz-kiro-method__label { color: var(--accent); }
 .cz-kiro-method:disabled { opacity: .5; cursor: not-allowed; }
-.cz-kiro-method:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.cz-kiro-method:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 .cz-kiro-method__head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .cz-kiro-method__label { font-size: var(--fs-sm); font-weight: 500; color: var(--text); }
 .cz-kiro-method__miss { font-size: var(--fs-xs); color: var(--text-3); }
@@ -1093,10 +1094,10 @@
 }
 .cz-pi-prov:hover:not(.is-on) { background: var(--bg-hover); }
 .cz-pi-prov.is-on {
-  border-color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  background: var(--selected-fill);
+  color: var(--accent);
 }
-.cz-pi-prov:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.cz-pi-prov:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 .cz-pi-prov__name { font-size: var(--fs-sm); font-weight: 500; line-height: 1.3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cz-pi-prov__plan { font-size: var(--fs-xs); line-height: 1.3; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cz-pi-fixed {
@@ -1174,7 +1175,7 @@
   transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
 }
 .cz-acct-empty-btn:hover { background: var(--bg-hover); border-color: var(--accent); }
-.cz-acct-empty-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.cz-acct-empty-btn:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 /* 一组账号共用一套列：名字 | 套餐 | 空白 | 选中勾 / 切换中 / 问题标签。每行用 subgrid 接上这套列：
    名字列取组里最长的名字（放不下时整列一起截断），套餐标签排成一列，右端的标签和下面的百分比右对齐。
    列距用各项自己的 margin，整组都没有的列（如 Kiro 组没有套餐）不留缝 */
@@ -1201,7 +1202,7 @@
   transition: background var(--dur-fast) var(--ease);
 }
 .cz-acct-pick:hover:not(:disabled) { background: var(--bg-hover); }
-.cz-acct-pick:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+:root[data-input="keyboard"] .cz-acct-pick:focus-visible { outline: none; background: var(--focus-fill); }
 .cz-acct-pick:disabled { cursor: default; opacity: .6; }
 .cz-acct-pick.is-active { background: color-mix(in srgb, var(--accent) 9%, transparent); }
 /* 只读展示行（Antigravity）：不可点击切换、无悬停高亮，文字略柔和以区别于主账号 */
@@ -1261,7 +1262,7 @@
   cursor: pointer;
 }
 .cz-comp-entry:hover { background: var(--bg-hover); }
-.cz-comp-entry:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+:root[data-input="keyboard"] .cz-comp-entry:focus-visible { outline: none; background: var(--focus-fill); }
 .cz-acct-manage { color: var(--text-2); }
 .cz-acct-manage:hover { color: var(--text); }
 .cz-acct-manage > .cz-sidebar__menu-name { flex: 1; text-align: left; }
@@ -1344,7 +1345,7 @@
 .cz-acct-mgr__btn.is-primary:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 88%, var(--text)); color: var(--on-accent); }
 .cz-acct-mgr__btn.is-danger:hover:not(:disabled) { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 40%, transparent); }
 .cz-acct-mgr__btn:disabled { opacity: .45; cursor: not-allowed; }
-:is(.cz-acct-mgr__btn, .cz-acct-mgr__add, .cz-acct-mgr__x):focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+:is(.cz-acct-mgr__btn, .cz-acct-mgr__add, .cz-acct-mgr__x):focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 @media (pointer: coarse) {
   .cz-acct-mgr__btn, .cz-acct-mgr__add { height: 32px; padding: 0 10px; }
   .cz-acct-mgr__x { width: 36px; height: 36px; }
@@ -1374,8 +1375,7 @@
   background: var(--mat-card);
 }
 .cz-acct-card.is-active {
-  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
-  background: color-mix(in srgb, var(--accent) 6%, var(--mat-card));
+  background: var(--selected-fill);
 }
 .cz-acct-card.is-off { opacity: .8; }
 .cz-acct-card__top { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 7px; align-items: center; }

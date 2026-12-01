@@ -95,7 +95,7 @@
   0%, 40% { box-shadow: 0 0 0 2px var(--accent); }
   100% { box-shadow: 0 0 0 2px transparent; }
 }
-:root[data-motion="reduce"] .cz-flow__item.is-flash .cz-flow__bubble { animation: none; outline: 2px solid var(--accent); }
+:root[data-motion="reduce"] .cz-flow__item.is-flash .cz-flow__bubble { animation: none; background: var(--focus-fill); }
 
 /* ---------- 用户消息 ---------- */
 .cz-flow__user {
@@ -162,7 +162,7 @@
   cursor: pointer;
 }
 .cz-flow__bubble-toggle:hover { background: var(--bg-hover); color: var(--text); }
-.cz-flow__bubble-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.cz-flow__bubble-toggle:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 .cz-flow__bubble.is-collapsed .cz-flow__bubble-toggle {
   position: absolute;
   left: 50%;
@@ -191,7 +191,7 @@
 .cz-flow__qpart + .cz-flow__qpart { margin-top: var(--sp-3); }
 .cz-flow__qpart.is-link { cursor: pointer; border-radius: var(--r-sm); }
 .cz-flow__qpart.is-link:hover > .cz-flow__quote { border-left-color: var(--accent); color: var(--text-2); }
-.cz-flow__qpart.is-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.cz-flow__qpart.is-link:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 /* 与输入框里的标签保持一致：小圆角胶囊 */
 .cz-flow__tag {
   display: inline-flex;
@@ -210,7 +210,7 @@
   white-space: nowrap;
   cursor: pointer;
 }
-.cz-flow__tag:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.cz-flow__tag:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 .cz-flow__tag .icon { color: var(--text-2); }
 .cz-flow__tag--video .icon { color: var(--accent); }
 /* 从本设备上传、已被清理的文件：弱化 + 后缀 */
@@ -250,7 +250,7 @@
 .cz-flow__status:hover { background: color-mix(in srgb, var(--bg-hover) 70%, transparent); }
 .cz-flow__status[data-static] { cursor: default; }
 .cz-flow__status[data-static]:hover { background: none; }
-.cz-flow__status:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+:root[data-input="keyboard"] .cz-flow__status:focus-visible { outline: none; background: var(--focus-fill); }
 /* 展开后首行吸顶（粘在 .cz-flow__scroll 顶部，直到这一轮滚出视口），需要不透明底 */
 .cz-flow__status.is-open {
   position: sticky;
@@ -259,6 +259,7 @@
   background: var(--bg);
 }
 .cz-flow__status.is-open:hover { background: color-mix(in srgb, var(--bg-hover) 70%, var(--bg)); }
+:root[data-input="keyboard"] .cz-flow__status.is-open:focus-visible { background: color-mix(in srgb, var(--accent) 12%, var(--bg)); }
 .cz-flow__status-icon { flex: none; }
 /* 主短语 + 附加信息：主短语可被省略号截断（进行中是模型最近一段文字，可能很长），附加信息永远完整显示 */
 .cz-flow__status-text {
@@ -308,7 +309,7 @@
   cursor: pointer;
 }
 .cz-flow__row-btn:hover { background: var(--bg-hover); }
-.cz-flow__row-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.cz-flow__row-btn:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 .cz-flow__row-btn .cz-flow__chev { margin-left: auto; }
 
 /* 步骤前的小图标（思考 / 中间说明文字） */
@@ -391,7 +392,7 @@
   cursor: pointer;
 }
 .cz-flow__tool-path:hover { color: var(--accent); text-decoration: underline; }
-.cz-flow__tool-path:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; border-radius: var(--r-sm); }
+.cz-flow__tool-path:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; border-radius: var(--r-sm); }
 .cz-flow__tool.is-error .cz-flow__tool-path { color: var(--danger); }
 /* 触屏：所有步骤行统一加高、行距收紧。只加高带路径的行会让它和命令等普通行混排时间隙忽大忽小 */
 @media (hover: none), (pointer: coarse) {
@@ -511,7 +512,7 @@
   .cz-flow__agent-model { display: none; }
 }
 .cz-flow__agent-row:hover { background: var(--bg-hover); }
-.cz-flow__agent-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+:root[data-input="keyboard"] .cz-flow__agent-row:focus-visible { outline: none; background: var(--focus-fill); }
 .cz-flow__agent-row > svg { flex: none; }
 .cz-flow__agent-title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--text); }
 .cz-flow__agent-row:hover .cz-flow__agent-title { text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--text-3); }
@@ -547,7 +548,7 @@
   cursor: pointer;
 }
 .cz-flow__mcp-tool:hover, .cz-flow__mcp-tool.is-open { background: var(--bg-hover); color: var(--text); }
-.cz-flow__mcp-tool:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+:root[data-input="keyboard"] .cz-flow__mcp-tool:focus-visible { outline: none; background: var(--focus-fill); }
 .cz-flow__mcp-tool.is-error { color: var(--tk-err, #d4483b); }
 /* 展开区：浅底色块，与上下的行分开 */
 .cz-flow__pdetail {
@@ -780,7 +781,7 @@
   cursor: pointer;
 }
 .cz-flow__head-btn:hover { color: var(--danger); border-color: var(--danger); }
-.cz-flow__head-btn:focus-visible, .cz-flow__append-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.cz-flow__head-btn:focus-visible, .cz-flow__append-btn:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 /* 面板底部：追加消息 */
 .cz-flow__append {
   display: flex;
@@ -801,7 +802,7 @@
   font: inherit;
   font-size: var(--fs-sm);
 }
-.cz-flow__append-input:focus { outline: none; border-color: var(--accent); }
+.cz-flow__append-input:focus { outline: none; border-color: var(--field-focus-border); }
 .cz-flow__append-btn {
   height: 32px;
   padding: 0 var(--sp-3);
@@ -945,7 +946,7 @@
   color: var(--accent);
 }
 .cz-flow__stop-btn:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
 }
 

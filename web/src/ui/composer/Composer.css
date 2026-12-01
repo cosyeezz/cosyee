@@ -30,7 +30,7 @@
   align-items: flex-end;
   gap: var(--sp-1);
 }
-.cz-composer__box:focus-within { border-color: var(--border-strong); }
+.cz-composer__box:focus-within { border-color: var(--field-focus-border); }
 /* 只让内容变淡，玻璃本身不变透明（否则加载时会话流会清晰地透出来） */
 .cz-composer__box.is-disabled > :not(.cz-composer__glass) { opacity: .55; }
 

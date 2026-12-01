@@ -135,9 +135,8 @@
 .cz-ledger-unit-btn:focus-visible,
 .cz-ledger-tok-th:focus-visible,
 .cz-ledger-tok-btn:focus-visible,
-.cz-ledger-row__head:focus-visible,
 .cz-ledger-btn:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
 }
 
@@ -313,8 +312,7 @@
   border-color: var(--border-strong);
 }
 .cz-ledger-row.is-current {
-  border-color: color-mix(in srgb, var(--accent) 44%, var(--border));
-  background: color-mix(in srgb, var(--accent) 6%, var(--mat-card));
+  background: var(--selected-fill);
 }
 .cz-ledger-row.is-open {
   border-color: var(--border-strong);
@@ -336,6 +334,10 @@
 }
 .cz-ledger-row__head:hover {
   background: color-mix(in srgb, var(--text) 3%, transparent);
+}
+:root[data-input="keyboard"] .cz-ledger-row__head:focus-visible {
+  outline: none;
+  background: var(--focus-fill);
 }
 .cz-ledger-row__title {
   grid-column: 1;
@@ -602,7 +604,8 @@
   outline: none;
 }
 .cz-ledger-chart__svg:focus-visible {
-  outline: 1.5px solid var(--accent);
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
   border-radius: 4px;
 }
 .cz-ledger-chart__grid {

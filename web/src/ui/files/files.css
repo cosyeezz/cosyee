@@ -21,7 +21,7 @@
 .cz-pathact:focus-visible,
 .cz-pathact.is-copied { opacity: 1; }
 .cz-pathact:hover { background: var(--bg-hover); color: var(--text); }
-.cz-pathact:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.cz-pathact:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 .cz-pathact.is-copied { color: var(--tk-ok, var(--accent)); }
 /* 触屏 / 粗指针：常显，点击热区 44px（用负外边距让整行高度不变） */
 @media (hover: none), (pointer: coarse) {
@@ -52,14 +52,14 @@
   text-align: inherit;
 }
 .cz-filelink:hover .cz-filelink__text { text-decoration: underline; }
-.cz-filelink:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; border-radius: var(--r-sm); }
+.cz-filelink:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; border-radius: var(--r-sm); }
 .cz-filelink__icon { vertical-align: -2px; margin-right: 3px; }
 .cz-filelink.is-static { color: inherit; cursor: default; }
 
 /* 行内代码里的路径：保持代码样式，悬停出现下划线表示可点（点击打开预览浮窗） */
 .cz-codepath { cursor: pointer; }
 .cz-codepath:hover { text-decoration: underline; text-underline-offset: 2px; }
-.cz-codepath:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.cz-codepath:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 
 /* 会话里的图片缩略图：段落 / 列表项文字下方排一行；固定高度、宽度随图片比例，过宽时按比例留边 */
 .cz-thumbs { display: flex; flex-wrap: wrap; gap: var(--sp-2); margin: var(--sp-2) 0 var(--sp-3); }
@@ -92,7 +92,7 @@ li > .cz-thumbs { margin: var(--sp-1) 0 var(--sp-2); }
 }
 .cz-thumb.is-loaded img { opacity: 1; }
 .cz-thumb:hover { border-color: var(--border-strong); box-shadow: 0 2px 8px rgb(0 0 0 / .12); }
-.cz-thumb:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.cz-thumb:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 @media (max-width: 520px) {
   .cz-thumb { height: 96px; max-width: min(240px, 100%); }
 }

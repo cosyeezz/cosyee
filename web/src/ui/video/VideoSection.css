@@ -48,7 +48,7 @@
   transition: color 180ms ease;
 }
 .cz-vset__seg button.is-on { color: var(--text); }
-.cz-vset__seg button:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; border-radius: var(--r-sm); }
+.cz-vset__seg button:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; border-radius: var(--r-sm); }
 .cz-vset__seg-thumb {
   position: absolute;
   top: 2px;
@@ -82,9 +82,9 @@
   color: var(--text);
   font: inherit;
   font-size: var(--fs-sm);
-  transition: border-color 160ms ease, box-shadow 160ms ease;
+  transition: border-color 160ms ease;
 }
-.cz-vset__input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent); }
+.cz-vset__input:focus { outline: none; border-color: var(--field-focus-border); }
 .cz-vset__input.is-invalid { border-color: var(--danger); animation: cz-vset-shake 300ms cubic-bezier(.36, .07, .19, .97); }
 @keyframes cz-vset-shake {
   20%, 60% { transform: translateX(-3px); }

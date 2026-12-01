@@ -144,7 +144,7 @@
 .cz-iv.is-open .cz-iv__nav { opacity: 1; }
 .cz-iv.is-open .cz-iv__nav:disabled { opacity: .32; cursor: default; }
 .cz-iv__nav:hover:not(:disabled) { background: var(--bg-hover); }
-.cz-iv__nav:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.cz-iv__nav:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 
 /* 底部居中毛玻璃胶囊工具栏 */
 .cz-iv__bar {
@@ -195,7 +195,7 @@ a.cz-iv__btn:visited { color: var(--text-2); text-decoration: none; }
 .cz-iv__btn:hover:not(:disabled),
 a.cz-iv__btn:hover { background: var(--bg-hover); color: var(--text); }
 .cz-iv__btn:focus-visible,
-a.cz-iv__btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+a.cz-iv__btn:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 .cz-iv__btn:disabled { opacity: .35; cursor: default; }
 .cz-iv__btn.is-active { background: var(--bg-active); color: var(--text); }
 
@@ -265,7 +265,7 @@ a.cz-iv__btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1
   transition: background var(--dur-fast) var(--ease);
 }
 .cz-iv__fallback:hover { background: var(--bg-hover); }
-.cz-iv__fallback:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.cz-iv__fallback:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 
 /* 窄屏适配：工具栏与边栏留白更紧凑，避免 390px 溢出 */
 @media (max-width: 520px) {

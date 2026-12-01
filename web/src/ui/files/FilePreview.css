@@ -64,8 +64,8 @@ a.cz-fp__btn:hover,
 .cz-fp__icon-btn:focus-visible,
 .cz-fp__btn:focus-visible,
 .cz-fp__mode:focus-visible,
-.cz-fp__entry:focus-visible,
-.cz-fp__more:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.cz-fp__more:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+:root[data-input="keyboard"] .cz-fp__entry:focus-visible { outline: none; background: var(--focus-fill); }
 .cz-fp__btn.is-on { background: var(--bg-active); color: var(--text); }
 /* 图标悬停提示动作：最大化两支箭头外撑、还原内收，刷新顺时针转一下 */
 .cz-fp .icon-part-a,

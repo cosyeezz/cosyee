@@ -258,9 +258,8 @@
   transform: scale(.985);
 }
 .cz-2fa-imp__card:focus-visible {
-  outline: none;
-  border-color: var(--accent);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent);
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
 }
 .cz-2fa-imp__card:disabled {
   cursor: default;
@@ -417,13 +416,13 @@
   padding: 12px;
   gap: 4px;
 }
-.cz-2fa-imp__drop:hover,
-.cz-2fa-imp__drop:focus-visible {
+.cz-2fa-imp__drop:hover {
   border-color: color-mix(in srgb, var(--accent) 55%, var(--border-strong));
   background: color-mix(in srgb, var(--accent) 5%, var(--bg-elev));
 }
 .cz-2fa-imp__drop:focus-visible {
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent);
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
 }
 .cz-2fa-imp__drop.is-over {
   border-style: solid;
@@ -559,15 +558,14 @@
   resize: vertical;
   outline: none;
   overflow-wrap: anywhere;
-  transition: border-color var(--dur-fast), box-shadow var(--dur-fast);
+  transition: border-color var(--dur-fast);
 }
 .cz-2fa-imp__ta::placeholder {
   color: var(--text-3);
   opacity: .85;
 }
 .cz-2fa-imp__ta:focus {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 18%, transparent);
+  border-color: var(--field-focus-border);
 }
 .cz-2fa-imp__formats {
   list-style: none;
@@ -750,8 +748,9 @@
 .cz-2fa-imp__item.is-on .cz-2fa-imp__cb svg {
   stroke-dashoffset: 0;
 }
-.cz-2fa-imp__cb-in:focus-visible + .cz-2fa-imp__cb {
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 28%, transparent);
+:root[data-input="keyboard"] .cz-2fa-imp__cb-in:focus-visible + .cz-2fa-imp__cb {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
 }
 .cz-2fa-imp__item.is-dup .cz-2fa-imp__cb {
   opacity: .4;
