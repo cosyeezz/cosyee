@@ -160,6 +160,12 @@ export interface DelegateJobsOptions {
   prevRunWaitMs?: number;
   /** 运行监控：记录每次子代理工具调用与委派任务结束 */
   monitor?: Monitor;
+  /** 当前上下文占用超阈值（long_context）或单次运行过久（long_job）时的上报回调（每代每类一次） */
+  onLongRun?: (info: DelegateLongRunInfo, agent: string) => void;
+  /** 单次请求上下文占用超过它时上报 long_context，默认取 config.json monitor.longContextTokens */
+  longContextTokens?: number;
+  /** 单次运行时长（不含排队）超过它时上报 long_job，默认取 config.json monitor.longJobMs */
+  longJobMs?: number;
   /** 任务结束 10 秒后仍存活的孤儿进程上报回调（不自动杀进程） */
   onOrphans?: (o: OrphanProcess, agent: string) => void;
   /** 孤儿进程二次快照延迟（毫秒），默认 10s（测试可注入缩短） */
@@ -178,6 +184,23 @@ export function setDelegatePluginDir(fn: (() => string) | undefined): void {
 }
 
 export type DelegateWarnKind = 'tokens' | 'time';
+
+/** 运行中委派触发自我优化问题（上下文过长 / 单次任务运行过久）时的上报信息 */
+export interface DelegateLongRunInfo {
+  kind: 'long_context' | 'long_job';
+  sessionId: string;
+  jobId: string;
+  backend: string;
+  /** 触发时的当前上下文占用（long_context 时有值） */
+  contextTokens?: number;
+  /** 触发时的已运行时长（毫秒，不含排队） */
+  elapsedMs: number;
+  /** 触发所依据的阈值（token 数或毫秒数） */
+  threshold: number;
+  description: string;
+  prompt: string;
+  at: number;
+}
 
 /** 运行中委派的进度提醒。不落盘、不需要 ack：送不到就丢弃（任务结束时另有完成通知） */
 export interface DelegateProgressNotice {
@@ -293,6 +316,22 @@ interface TokenSplit {
 }
 
 const splitSum = (t: TokenSplit): number => t.input + t.cacheRead + t.cacheWrite + t.output;
+
+/**
+ * 从单个 CachePoint 取「当前上下文占用」（最近一次请求的输入侧总量：input + cacheRead + cacheWrite）：
+ * - claude / codex / pi / codebuddy：逐次请求精确输入侧总量（input + read + create）
+ * - dsh：流式期间 usage_update.used 放在 input（估算），settle() 后为逐次精确输入侧总量
+ * - agy：流式期间 usage_update.used 放在 input（含本次 output，最接近实时上下文）；
+ *   PromptResponse 后为单次精确或按占比分摊的输入侧总量（若整轮无 usage_update 则退化为本轮合计输入侧）
+ * - kirocli：不报 token 分项，直接取 point.contextTokens（按上下文百分比 × 窗口估算）
+ */
+function contextTokensOf(p: CachePoint): number | undefined {
+  const n = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
+  const inputSide = n(p.input) + n(p.read) + n(p.create);
+  if (inputSide > 0) return inputSide;
+  const ctx = n(p.contextTokens);
+  return ctx > 0 ? ctx : undefined;
+}
 
 /** 本次运行累计；这些字段只在后端逐次上报过 token 用量时才有 */
 interface RunStats extends Partial<TokenSplit> {
@@ -536,9 +575,15 @@ interface Gen {
   activePid: number | null;
   /** 本代次第一次工具调用的时间（墙钟）；孤儿检测只看这之后启动的进程，排除后端常驻进程与 MCP 服务 */
   firstToolAt?: number;
+  /** 本代次的原始 prompt（供 long_context / long_job 证据摘要） */
+  prompt: string;
+  /** 本代次观测到的单次请求上下文占用峰值（token） */
+  peakContextTokens?: number;
+  /** 本代次已上报过的长上下文 / 长耗时问题类型（每代每类最多报一次） */
+  longRunReported: Set<'long_context' | 'long_job'>;
 }
 
-function newGen(jobId = '', backendId = ''): Gen {
+function newGen(jobId = '', backendId = '', prompt = ''): Gen {
   let resolve!: (o: Outcome) => void;
   const done = new Promise<Outcome>((r) => (resolve = r));
   return {
@@ -553,6 +598,8 @@ function newGen(jobId = '', backendId = ''): Gen {
     activeBackendSessionId: '',
     activeAccountId: '',
     activePid: null,
+    prompt,
+    longRunReported: new Set(),
   };
 }
 
@@ -595,6 +642,7 @@ interface Job {
   /** 拿到工作区名额、开始运行的时间 */
   runningSince: number;
   warnTimer: ReturnType<typeof setTimeout> | null;
+  longJobTimer: ReturnType<typeof setTimeout> | null;
   /** 本次运行期间由结构化编辑/删除/移动工具修改的文件路径（按顺序去重） */
   filesChanged: Set<string>;
   /** 当前 prompt 中尚未完成（非 completed/failed）的 toolCallId 集合 */
@@ -666,6 +714,8 @@ export class DelegateJobs {
   private readonly maxJobMs: number;
   private readonly warnTokens: number;
   private readonly warnAfterMs: number;
+  private readonly longContextTokens: number;
+  private readonly longJobMs: number;
   private readonly tailThrottleMs: number;
   private readonly steerWaitMs: number;
   private readonly persistDebounceMs: number;
@@ -682,10 +732,13 @@ export class DelegateJobs {
 
   constructor(private readonly o: DelegateJobsOptions = {}) {
     this.now = o.now ?? Date.now;
-    const limits = evolveConfig().delegate;
+    const cfg = evolveConfig();
+    const limits = cfg.delegate;
     this.maxJobMs = o.maxJobMs ?? limits.maxJobMs;
     this.warnTokens = o.warnTokens ?? limits.warnTokens;
     this.warnAfterMs = o.warnAfterMs ?? limits.warnAfterMs;
+    this.longContextTokens = o.longContextTokens ?? cfg.monitor.longContextTokens;
+    this.longJobMs = o.longJobMs ?? cfg.monitor.longJobMs;
     this.tailThrottleMs = o.tailThrottleMs ?? 1000;
     this.steerWaitMs = o.steerWaitMs ?? 30_000;
     this.persistDebounceMs = o.persistDebounceMs ?? 200;
@@ -920,6 +973,7 @@ export class DelegateJobs {
         warned: new Set(),
         runningSince: pj.startedAt,
         warnTimer: null,
+        longJobTimer: null,
         filesChanged: new Set(),
         inProgressTools: new Set(),
         toolKinds: new Map(),
@@ -1424,6 +1478,7 @@ export class DelegateJobs {
       warned: new Set(),
       runningSince: this.now(),
       warnTimer: null,
+      longJobTimer: null,
       filesChanged: new Set(),
       inProgressTools: new Set(),
       toolKinds: new Map(),
@@ -1472,7 +1527,7 @@ export class DelegateJobs {
   ): Gen {
     const jobId = job.toolUseId || job.conversationId;
     const initialBackend = this.idMap.get(job.conversationId)?.backend ?? ctx.route?.(job.agent.name)?.backend.id ?? ctx.backend.id;
-    const gen = newGen(jobId, initialBackend);
+    const gen = newGen(jobId, initialBackend, prompt);
     job.gen = gen;
     job.state = 'running';
     job.background = o.background;
@@ -1566,6 +1621,11 @@ export class DelegateJobs {
         if (this.live(job, gen)) this.warn(job, 'time');
       }, this.warnAfterMs);
       job.warnTimer.unref?.();
+      job.longJobTimer = setTimeout(() => {
+        job.longJobTimer = null;
+        if (this.live(job, gen)) this.reportLongRun(job, gen, 'long_job');
+      }, this.longJobMs);
+      job.longJobTimer.unref?.();
       await this.loop(job, gen);
     } catch (e) {
       this.endGen(job, gen, { state: 'error', response: '', error: errMsg(e), conv: job.conversationId || null });
@@ -1630,6 +1690,30 @@ export class DelegateJobs {
     try {
       this.o.onProgress({ ...n, text: formatProgressText(n, kind === 'tokens' ? this.warnTokens : this.warnAfterMs, current) });
     } catch { /* 提醒失败不影响委派 */ }
+  }
+
+  /** 当前上下文占用超长或单次运行过久：每代每类最多上报一次，供自我优化分析 */
+  private reportLongRun(job: Job, gen: Gen, kind: 'long_context' | 'long_job', contextTokens?: number): void {
+    if (!this.o.onLongRun || this.disposed || gen.longRunReported.has(kind)) return;
+    gen.longRunReported.add(kind);
+    const now = this.now();
+    try {
+      this.o.onLongRun(
+        {
+          kind,
+          sessionId: this.o.sessionId ?? '',
+          jobId: gen.jobId,
+          backend: gen.backendId || job.ctx?.backend.id || 'unknown',
+          ...(contextTokens !== undefined ? { contextTokens } : {}),
+          elapsedMs: Math.max(0, now - job.runningSince),
+          threshold: kind === 'long_context' ? this.longContextTokens : this.longJobMs,
+          description: job.description,
+          prompt: gen.prompt || job.originalPrompt,
+          at: now,
+        },
+        job.agent.name,
+      );
+    } catch { /* 上报失败不影响委派 */ }
   }
 
   private fullPartial(job: Job): string {
@@ -2162,6 +2246,15 @@ export class DelegateJobs {
               }
               if (job.gen === gen) {
                 this.addUsage(job, point);
+                const ctxTokens = contextTokensOf(point);
+                if (ctxTokens !== undefined) {
+                  if (gen.peakContextTokens === undefined || ctxTokens > gen.peakContextTokens) {
+                    gen.peakContextTokens = ctxTokens;
+                  }
+                  if (this.live(job, gen) && ctxTokens > this.longContextTokens) {
+                    this.reportLongRun(job, gen, 'long_context', ctxTokens);
+                  }
+                }
                 if (this.live(job, gen) && job.usageSum && splitSum(job.usageSum) > this.warnTokens) this.warn(job, 'tokens');
               }
               // 前端事件逻辑严格保持原有条件（有 progress 且当前代存活）
@@ -2440,6 +2533,7 @@ export class DelegateJobs {
         startedAt: job.startedAt,
         durationMs: Math.max(0, info.endedAt - job.startedAt),
         retries: gen.retries,
+        ...(gen.peakContextTokens !== undefined ? { peakContextTokens: gen.peakContextTokens } : {}),
         ...(info.error ? { error: info.error } : {}),
       });
     }
@@ -2730,7 +2824,9 @@ export class DelegateJobs {
     if (job.tailTimer) clearTimeout(job.tailTimer);
     if (job.steerTimer) clearTimeout(job.steerTimer);
     if (job.warnTimer) clearTimeout(job.warnTimer);
+    if (job.longJobTimer) clearTimeout(job.longJobTimer);
     job.warnTimer = null;
+    job.longJobTimer = null;
     job.maxTimer = null;
     job.tailTimer = null;
     job.steerTimer = null;

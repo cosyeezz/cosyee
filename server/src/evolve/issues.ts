@@ -46,6 +46,8 @@ const KINDS: ReadonlySet<string> = new Set<IssueKind>([
   'retry_loop',
   'redelegated',
   'orphan',
+  'long_context',
+  'long_job',
   'invalid_override',
   'verify_mismatch',
   'doc_mismatch',

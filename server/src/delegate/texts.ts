@@ -234,14 +234,20 @@ const PROGRESS_DEFAULT = [
 
 const CONFIG_DEFAULT: EvolveConfig = {
   delegate: { warnAfterMs: 600_000, warnTokens: 500_000, maxJobMs: 7_200_000 },
-  monitor: { slowCallMs: 300_000, severeCallMs: 600_000, repeatCount: 3 },
+  monitor: { slowCallMs: 300_000, severeCallMs: 600_000, repeatCount: 3, longContextTokens: 300_000, longJobMs: 1_200_000 },
   issues: { threshold: 5, archiveDays: 30 },
 };
 
 /** 数值配置的 [下限, 上限]（整数）；越界的项退回默认 */
 export const CONFIG_BOUNDS: { [S in keyof EvolveConfig]: { [K in keyof EvolveConfig[S]]: readonly [number, number] } } = {
   delegate: { warnAfterMs: [60_000, 3_600_000], warnTokens: [50_000, 5_000_000], maxJobMs: [600_000, 21_600_000] },
-  monitor: { slowCallMs: [30_000, 3_600_000], severeCallMs: [30_000, 7_200_000], repeatCount: [2, 20] },
+  monitor: {
+    slowCallMs: [30_000, 3_600_000],
+    severeCallMs: [30_000, 7_200_000],
+    repeatCount: [2, 20],
+    longContextTokens: [50_000, 2_000_000],
+    longJobMs: [60_000, 14_400_000],
+  },
   issues: { threshold: [2, 50], archiveDays: [7, 365] },
 };
 

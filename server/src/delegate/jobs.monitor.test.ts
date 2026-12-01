@@ -10,7 +10,13 @@ import { Monitor, type MonitorSignal } from '../evolve/monitor.js';
 import { AcpPool, type AcpFlavor } from './acpPool.js';
 import type { BackendResult, BackendRunOptions, DelegateBackend } from './backend.js';
 import type { GitRunner } from './context.js';
-import { type DelegateCtx, DelegateJobs, type DelegateJobsOptions, type DelegateProgressNotice } from './jobs.js';
+import {
+  type DelegateCtx,
+  DelegateJobs,
+  type DelegateJobsOptions,
+  type DelegateLongRunInfo,
+  type DelegateProgressNotice,
+} from './jobs.js';
 import { WorkspaceLimiter } from './limiter.js';
 
 const noGit: GitRunner = async () => {
@@ -498,6 +504,161 @@ describe('DelegateJobs 监控埋点与孤儿检测', () => {
     await vi.advanceTimersByTimeAsync(15_000);
     expect(listProcs).not.toHaveBeenCalled();
     expect(onOrphans).not.toHaveBeenCalled();
+  });
+
+  it('长上下文与长耗时：超阈值各报一次且只报一次，按单次输入侧上下文计算，且 JobRecord 带峰值', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+    const longRuns: Array<{ info: DelegateLongRunInfo; agent: string }> = [];
+    let releaseRun!: () => void;
+    let emitUsage!: (pt: { id: string; input: number; read: number; create: number; output?: number; contextTokens?: number }) => void;
+    let started!: () => void;
+    const ready = new Promise<void>((r) => (started = r));
+
+    const backend = makeBackend(async (o) => {
+      emitUsage = (pt) =>
+        o.onUsage?.(
+          { id: pt.id, turn: 0, input: pt.input, read: pt.read, create: pt.create, rate: 0, output: pt.output ?? 0, ...(pt.contextTokens !== undefined ? { contextTokens: pt.contextTokens } : {}) },
+          1_000_000,
+        );
+      started();
+      await new Promise<void>((r) => (releaseRun = r));
+      return { stopReason: 'end_turn', response: 'done', sessionId: 'bs-lr', toolCalls: 0 };
+    });
+
+    const jobs = mkJobs({
+      longContextTokens: 300_000,
+      longJobMs: 1_200_000,
+      onLongRun: (info, agent) => longRuns.push({ info, agent }),
+    });
+
+    await jobs.callTool(
+      'delegate',
+      { agent: 'research', description: '分析大型仓库', prompt: '请排查全部模块', run_in_background: true },
+      makeCtx(backend),
+      'tu-long',
+      new AbortController().signal,
+    );
+    await ready;
+
+    // 两次单次请求各 200k：累计已 400k，但单次上下文未超 300k → 不报 long_context
+    emitUsage({ id: 'p1', input: 50_000, read: 100_000, create: 50_000, output: 150_000 });
+    emitUsage({ id: 'p2', input: 20_000, read: 180_000, create: 0, output: 200_000 });
+    expect(longRuns).toHaveLength(0);
+
+    // 第三次单次输入侧 320k（超过 300k）→ 首次上报 long_context
+    emitUsage({ id: 'p3', input: 20_000, read: 250_000, create: 50_000, output: 1_000 });
+    expect(longRuns).toHaveLength(1);
+    expect(longRuns[0]).toEqual({
+      agent: 'research',
+      info: {
+        kind: 'long_context',
+        sessionId: 'sess-1',
+        jobId: 'tu-long',
+        backend: 'fake',
+        contextTokens: 320_000,
+        elapsedMs: 0,
+        threshold: 300_000,
+        description: '分析大型仓库',
+        prompt: '请排查全部模块',
+        at: now,
+      },
+    });
+
+    // 第四次更高（450k）→ 不重复报，但峰值更新为 450k
+    emitUsage({ id: 'p4', input: 50_000, read: 400_000, create: 0, output: 500 });
+    expect(longRuns).toHaveLength(1);
+
+    // 推进到 20 分钟 → 上报一次 long_job
+    now += 1_200_000;
+    await vi.advanceTimersByTimeAsync(1_200_000);
+    expect(longRuns).toHaveLength(2);
+    expect(longRuns[1]!.info).toMatchObject({
+      kind: 'long_job',
+      jobId: 'tu-long',
+      elapsedMs: 1_200_000,
+      threshold: 1_200_000,
+    });
+
+    // 继续推进时间 → 不会重复上报 long_job
+    now += 1_200_000;
+    await vi.advanceTimersByTimeAsync(1_200_000);
+    expect(longRuns).toHaveLength(2);
+
+    releaseRun();
+    await vi.advanceTimersByTimeAsync(10);
+
+    const jobRecs = readJsonl(monDir, 'sess-1').filter((e): e is JobRecord => e.kind === 'job');
+    expect(jobRecs).toHaveLength(1);
+    expect(jobRecs[0]!.peakContextTokens).toBe(450_000);
+  });
+
+  it('长上下文支持 kirocli 的 contextTokens 口径；未超阈值不报，且结束后清理 longJobTimer', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+    const longRuns: Array<{ info: DelegateLongRunInfo; agent: string }> = [];
+
+    // 1) 未超阈值正常结束：不报，且结束后推进时间不再触发 long_job
+    const quickBackend = makeBackend(async (o) => {
+      o.onUsage?.({ id: 'q1', turn: 0, input: 10_000, read: 40_000, create: 0, rate: 80, output: 500 }, 200_000);
+      return { stopReason: 'end_turn', response: 'ok', sessionId: 'bs-q', toolCalls: 0 };
+    });
+    const jobs = mkJobs({
+      longContextTokens: 300_000,
+      longJobMs: 600_000,
+      onLongRun: (info, agent) => longRuns.push({ info, agent }),
+    });
+    await jobs.callTool(
+      'delegate',
+      { agent: 'research', description: 'quick', prompt: 'fast lookup', run_in_background: false },
+      makeCtx(quickBackend),
+      'tu-quick',
+      new AbortController().signal,
+    );
+    now += 1_200_000;
+    await vi.advanceTimersByTimeAsync(1_200_000);
+    expect(longRuns).toHaveLength(0);
+
+    // 2) kirocli 风格：token 全 0 但带 contextTokens → 正常触发并记峰值
+    const kiroBackend = makeBackend(async (o) => {
+      o.onUsage?.({ id: 'k1', turn: 0, input: 0, read: 0, create: 0, rate: 0, output: 0, credits: 0.05, contextTokens: 350_000 }, 1_000_000);
+      return { stopReason: 'end_turn', response: 'ok', sessionId: 'bs-k', toolCalls: 0 };
+    });
+    await jobs.callTool(
+      'delegate',
+      { agent: 'research', description: 'kiro', prompt: 'kiro task', run_in_background: false },
+      makeCtx(kiroBackend),
+      'tu-kiro',
+      new AbortController().signal,
+    );
+    expect(longRuns).toHaveLength(1);
+    expect(longRuns[0]!.info).toMatchObject({ kind: 'long_context', jobId: 'tu-kiro', contextTokens: 350_000 });
+
+    // 3) 运行中被停止：清理 longJobTimer，之后推进时间不再触发
+    let started!: () => void;
+    const ready = new Promise<void>((r) => (started = r));
+    const slowBackend = makeBackend(async (o) => {
+      started();
+      await new Promise<void>((_, rej) => o.signal.addEventListener('abort', () => rej(new Error('已取消')), { once: true }));
+      return { stopReason: 'end_turn', response: '', sessionId: 'bs-s', toolCalls: 0 };
+    });
+    await jobs.callTool(
+      'delegate',
+      { agent: 'research', description: 'stopped', prompt: 'stop early', run_in_background: true },
+      makeCtx(slowBackend),
+      'tu-stop-timer',
+      new AbortController().signal,
+    );
+    await ready;
+    expect(jobs.stopByToolUse('tu-stop-timer')).toBe(true);
+    now += 1_200_000;
+    await vi.advanceTimersByTimeAsync(1_200_000);
+    expect(longRuns).toHaveLength(1);
+
+    const jobRecs = readJsonl(monDir, 'sess-1').filter((e): e is JobRecord => e.kind === 'job');
+    expect(jobRecs.find((j) => j.jobId === 'tu-quick')?.peakContextTokens).toBe(50_000);
+    expect(jobRecs.find((j) => j.jobId === 'tu-kiro')?.peakContextTokens).toBe(350_000);
+    expect(jobRecs.find((j) => j.jobId === 'tu-stop-timer')?.peakContextTokens).toBeUndefined();
   });
 });
 

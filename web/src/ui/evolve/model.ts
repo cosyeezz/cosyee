@@ -17,6 +17,8 @@ export const KIND_LABEL: Record<IssueKind, string> = {
   retry_loop: '反复重试',
   redelegated: '重复委派',
   orphan: '孤儿进程',
+  long_context: '上下文超长',
+  long_job: '运行过久',
   invalid_override: '无效覆盖',
   verify_mismatch: '核验不一致',
   doc_mismatch: '文档不符',

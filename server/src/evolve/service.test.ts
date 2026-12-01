@@ -218,6 +218,146 @@ describe('EvolveService 信号升级、孤儿进程与推送', () => {
     expect(service.monitor.orphans()).toEqual([]);
   });
 
+  it('reportLongRun 记入规范化问题、附带最近 5 次调用与截断 prompt、同标题去重计数，关闭开关或非内置 agent 不报', () => {
+    // 造 6 次已完成调用 + 1 次运行中调用，验证只取最近 5 次
+    for (let i = 1; i <= 6; i++) {
+      service.monitor.start({
+        id: `lr-${i}`,
+        sessionId: 's-lr',
+        scope: 'delegate',
+        jobId: 'job-lr-1',
+        agent: 'research',
+        backend: 'codex',
+        tool: 'Read',
+        summary: `file-${i}.ts`,
+        startedAt: now + i * 100,
+      });
+      service.monitor.end(`lr-${i}`, 'ok', undefined, now + i * 100 + 50);
+    }
+    service.monitor.start({
+      id: 'lr-7',
+      sessionId: 's-lr',
+      scope: 'delegate',
+      jobId: 'job-lr-1',
+      agent: 'research',
+      backend: 'codex',
+      tool: 'Bash',
+      summary: 'npm test',
+      startedAt: now + 700,
+    });
+
+    const longPrompt = 'A'.repeat(260);
+    service.reportLongRun(
+      {
+        kind: 'long_context',
+        sessionId: 's-lr',
+        jobId: 'job-lr-1',
+        backend: 'codex',
+        contextTokens: 320_000,
+        elapsedMs: 120_000,
+        threshold: 300_000,
+        description: '排查接口',
+        prompt: longPrompt,
+        at: now + 800,
+      },
+      'research',
+    );
+    // 同 agent 再次触发 long_context（不同 jobId）→ 同标题去重、count 累加为 2
+    service.reportLongRun(
+      {
+        kind: 'long_context',
+        sessionId: 's-lr',
+        jobId: 'job-lr-2',
+        backend: 'claude',
+        contextTokens: 380_000,
+        elapsedMs: 90_000,
+        threshold: 300_000,
+        description: '二次排查',
+        prompt: 'short prompt',
+        at: now + 900,
+      },
+      'research',
+    );
+    // 触发 long_job
+    service.reportLongRun(
+      {
+        kind: 'long_job',
+        sessionId: 's-lr',
+        jobId: 'job-lr-1',
+        backend: 'codex',
+        elapsedMs: 1_260_000,
+        threshold: 1_200_000,
+        description: '排查接口',
+        prompt: 'long running task',
+        at: now + 1000,
+      },
+      'research',
+    );
+    // 非内置 agent → 忽略
+    service.reportLongRun(
+      {
+        kind: 'long_job',
+        sessionId: 's-lr',
+        jobId: 'job-custom',
+        backend: 'codex',
+        elapsedMs: 1_200_000,
+        threshold: 1_200_000,
+        description: 'custom',
+        prompt: 'custom',
+        at: now + 1100,
+      },
+      'custom-agent',
+    );
+
+    const ctxIssue = service.issues.list().find((i) => i.kind === 'long_context')!;
+    expect(ctxIssue).toMatchObject({
+      target: 'agent:research',
+      kind: 'long_context',
+      layer: 'text',
+      severe: false,
+      title: '上下文超过 30 万 token',
+      count: 2,
+    });
+    expect(ctxIssue.evidence).toHaveLength(2);
+    expect(ctxIssue.evidence[0]).toMatchObject({ sessionId: 's-lr', jobId: 'job-lr-1' });
+    expect(ctxIssue.evidence[0]!.calls?.map((c) => c.summary)).toEqual(['file-3.ts', 'file-4.ts', 'file-5.ts', 'file-6.ts', 'npm test']);
+    expect(ctxIssue.evidence[0]!.note).toContain('backend=codex');
+    expect(ctxIssue.evidence[0]!.note).toContain('320000 token');
+    expect(ctxIssue.evidence[0]!.note).toContain('排查接口');
+    expect(ctxIssue.evidence[0]!.note).toContain(`prompt: ${'A'.repeat(200)}`);
+    expect(ctxIssue.evidence[0]!.note).not.toContain('A'.repeat(201));
+
+    const jobIssue = service.issues.list().find((i) => i.kind === 'long_job')!;
+    expect(jobIssue).toMatchObject({
+      target: 'agent:research',
+      kind: 'long_job',
+      layer: 'text',
+      title: '单次任务超过 20 分钟',
+      count: 1,
+    });
+    expect(jobIssue.evidence[0]!.note).toContain('backend=codex');
+    expect(jobIssue.evidence[0]!.note).toContain('21 分钟');
+
+    // 关闭开关后不再记录
+    service.setEnabled(false);
+    service.reportLongRun(
+      {
+        kind: 'long_job',
+        sessionId: 's-lr',
+        jobId: 'job-off',
+        backend: 'codex',
+        elapsedMs: 1_200_000,
+        threshold: 1_200_000,
+        description: 'off',
+        prompt: 'off',
+        at: now + 1200,
+      },
+      'research',
+    );
+    expect(service.issues.list().find((i) => i.kind === 'long_job')!.count).toBe(1);
+    expect(service.issues.list().some((i) => i.target === ('agent:custom-agent' as never))).toBe(false);
+  });
+
   it('targetInfo 在 summary 中填充 chars 预算与 upstreamPending', () => {
     write(path.join(dataHome, 'assets', 'browser', 'SKILL.md'), '# Browser\nMine.\n');
     write(factoryFile('browser', 'SKILL.md'), '# Browser\nUpstream v2.\n');

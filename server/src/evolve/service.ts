@@ -19,6 +19,7 @@ import type {
   ToolCallRecord,
 } from '@cosyee/shared';
 import { killTree } from '../claude/bin.js';
+import type { DelegateLongRunInfo } from '../delegate/jobs.js';
 import { evolveConfig, setOverrideIssueReporter } from '../delegate/texts.js';
 import {
   applyChanges as doApplyChanges,
@@ -115,6 +116,22 @@ function clipTitlePart(s: string, max = 80): string {
 function formatDuration(ms: number): string {
   if (ms >= 60_000) return `${Math.round(ms / 60_000)}m`;
   return `${Math.round(ms / 1000)}s`;
+}
+
+function formatTokenThreshold(tokens: number): string {
+  if (tokens >= 10_000) {
+    const wan = tokens / 10_000;
+    return `${Number.isInteger(wan) ? wan : Number(wan.toFixed(1))} 万`;
+  }
+  return String(tokens);
+}
+
+function formatDurationZh(ms: number): string {
+  if (ms >= 60_000) {
+    const min = ms / 60_000;
+    return `${Number.isInteger(min) ? min : Number(min.toFixed(1))} 分钟`;
+  }
+  return `${Math.max(1, Math.round(ms / 1000))} 秒`;
 }
 
 function targetOfCall(call: ToolCallRecord): EvolveTarget | null {
@@ -234,6 +251,41 @@ export class EvolveService {
         sessionId: o.sessionId,
         jobId: o.jobId,
         note: desc.slice(0, 500),
+      },
+    });
+  }
+
+  /** 记录委派子代理上下文过长或单次任务运行过久的问题；关闭或非内置代理时直接忽略 */
+  reportLongRun(info: DelegateLongRunInfo, agent?: string): void {
+    if (!this._enabled || !agent) return;
+    const target = `agent:${agent}`;
+    if (!isBuiltinTarget(target)) return;
+    const title =
+      info.kind === 'long_context'
+        ? `上下文超过 ${formatTokenThreshold(info.threshold)} token`
+        : `单次任务超过 ${formatDurationZh(info.threshold)}`;
+    const metric =
+      info.kind === 'long_context'
+        ? `当前上下文 ${info.contextTokens ?? 0} token`
+        : `已运行 ${formatDurationZh(info.elapsedMs)}`;
+    const parts = [`backend=${info.backend}`, metric];
+    const desc = info.description.replace(/\s+/g, ' ').trim();
+    if (desc) parts.push(`描述: ${desc.slice(0, 100)}`);
+    const prompt = info.prompt.replace(/\s+/g, ' ').trim();
+    if (prompt) parts.push(`prompt: ${prompt.slice(0, 200)}`);
+    const calls = this.monitor.recentCallsFor(info.jobId, 5, info.sessionId || undefined).map(pickCall);
+    this.issues.report({
+      target,
+      kind: info.kind,
+      layer: 'text',
+      severe: false,
+      title,
+      evidence: {
+        at: info.at,
+        sessionId: info.sessionId,
+        jobId: info.jobId,
+        ...(calls.length ? { calls } : {}),
+        note: parts.join('；'),
       },
     });
   }

@@ -261,6 +261,16 @@ export class Monitor {
     return this.running().find((c) => c.jobId === jobId);
   }
 
+  /** 取指定委派任务最近的 N 次工具调用（含已完成与运行中，按开始时间升序返回最后 limit 条） */
+  recentCallsFor(jobId: string, limit = 5, sessionId?: string): ToolCallRecord[] {
+    if (!jobId || limit <= 0) return [];
+    const file = sessionId ? this.fileOf(sessionId) : null;
+    const finished = (file ? this.readFileCalls(file) : this.readCalls()).filter((c) => c.jobId === jobId);
+    const running = this.running().filter((c) => c.jobId === jobId);
+    const all = [...finished, ...running].sort((a, b) => a.startedAt - b.startedAt);
+    return all.slice(-limit);
+  }
+
   tick(): void {
     if (!this.isEnabled()) return;
     const now = this.now();
@@ -465,6 +475,29 @@ export class Monitor {
     this.lineCounts.set(file, lines.length);
   }
 
+  /** 读单个会话文件里的调用记录；按 mtime + 大小缓存解析结果 */
+  private readFileCalls(file: string): ToolCallRecord[] {
+    try {
+      const st = fs.statSync(file);
+      let c = this.cache.get(file);
+      if (!c || c.mtimeMs !== st.mtimeMs || c.size !== st.size) {
+        const calls: ToolCallRecord[] = [];
+        for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+          if (!line) continue;
+          try {
+            const r = JSON.parse(line) as ToolCallRecord | null;
+            if (r && r.kind === 'call' && typeof r.tool === 'string' && typeof r.startedAt === 'number') calls.push(r);
+          } catch { /* 跳过坏行 */ }
+        }
+        this.cache.set(file, (c = { mtimeMs: st.mtimeMs, size: st.size, calls }));
+      }
+      return c.calls;
+    } catch {
+      /* 文件不存在或读的过程中被删 */
+      return [];
+    }
+  }
+
   /** 所有会话文件里的调用记录；按 mtime + 大小缓存解析结果 */
   private readCalls(): ToolCallRecord[] {
     let names: string[];
@@ -479,23 +512,9 @@ export class Monitor {
     for (const name of names) {
       if (!name.endsWith('.jsonl')) continue;
       const file = path.join(this.opts.dir, name);
-      try {
-        const st = fs.statSync(file);
-        let c = this.cache.get(file);
-        if (!c || c.mtimeMs !== st.mtimeMs || c.size !== st.size) {
-          const calls: ToolCallRecord[] = [];
-          for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
-            if (!line) continue;
-            try {
-              const r = JSON.parse(line) as ToolCallRecord | null;
-              if (r && r.kind === 'call' && typeof r.tool === 'string' && typeof r.startedAt === 'number') calls.push(r);
-            } catch { /* 跳过坏行 */ }
-          }
-          this.cache.set(file, (c = { mtimeMs: st.mtimeMs, size: st.size, calls }));
-        }
-        seen.add(file);
-        for (const r of c.calls) out.push(r);
-      } catch { /* 读的过程中文件被删 */ }
+      const calls = this.readFileCalls(file);
+      if (this.cache.has(file)) seen.add(file);
+      for (const r of calls) out.push(r);
     }
     for (const file of this.cache.keys()) if (!seen.has(file)) this.cache.delete(file);
     return out;

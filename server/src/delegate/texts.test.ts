@@ -212,13 +212,13 @@ describe('config.json', () => {
       'config.json',
       JSON.stringify({
         delegate: { warnAfterMs: 120_000, warnTokens: 1, maxJobMs: '9' },
-        monitor: { slowCallMs: 60_000, severeCallMs: 90_000, repeatCount: 2.5 },
+        monitor: { slowCallMs: 60_000, severeCallMs: 90_000, repeatCount: 2.5, longContextTokens: 100, longJobMs: 120_000 },
         issues: { threshold: 51, archiveDays: 14, extra: 1 },
       }),
     );
     expect(evolveConfig()).toEqual({
       delegate: { warnAfterMs: 120_000, warnTokens: 500_000, maxJobMs: 7_200_000 },
-      monitor: { slowCallMs: 60_000, severeCallMs: 90_000, repeatCount: 3 },
+      monitor: { slowCallMs: 60_000, severeCallMs: 90_000, repeatCount: 3, longContextTokens: 300_000, longJobMs: 120_000 },
       issues: { threshold: 5, archiveDays: 14 },
     });
     expect(issues.map((i) => i.target)).toEqual(['config:delegate']);
@@ -239,9 +239,27 @@ describe('config.json', () => {
   });
 
   it('DelegateJobs 没显式传入的阈值取自配置', () => {
-    write('config.json', JSON.stringify({ delegate: { warnAfterMs: 120_000, warnTokens: 60_000, maxJobMs: 900_000 } }));
-    expect(new DelegateJobs()).toMatchObject({ warnAfterMs: 120_000, warnTokens: 60_000, maxJobMs: 900_000 });
-    expect(new DelegateJobs({ warnTokens: 10, maxJobMs: 300 })).toMatchObject({ warnAfterMs: 120_000, warnTokens: 10, maxJobMs: 300 });
+    write(
+      'config.json',
+      JSON.stringify({
+        delegate: { warnAfterMs: 120_000, warnTokens: 60_000, maxJobMs: 900_000 },
+        monitor: { longContextTokens: 180_000, longJobMs: 300_000 },
+      }),
+    );
+    expect(new DelegateJobs()).toMatchObject({
+      warnAfterMs: 120_000,
+      warnTokens: 60_000,
+      maxJobMs: 900_000,
+      longContextTokens: 180_000,
+      longJobMs: 300_000,
+    });
+    expect(new DelegateJobs({ warnTokens: 10, maxJobMs: 300, longContextTokens: 80_000 })).toMatchObject({
+      warnAfterMs: 120_000,
+      warnTokens: 10,
+      maxJobMs: 300,
+      longContextTokens: 80_000,
+      longJobMs: 300_000,
+    });
   });
 });
 

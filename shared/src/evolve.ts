@@ -43,6 +43,10 @@ export type IssueKind =
   | 'retry_loop'
   | 'redelegated'
   | 'orphan'
+  /** 委派子代理当前上下文占用超过 monitor.longContextTokens */
+  | 'long_context'
+  /** 单次委派任务运行超过 monitor.longJobMs */
+  | 'long_job'
   | 'invalid_override'
   | 'verify_mismatch'
   | 'doc_mismatch'
@@ -89,6 +93,8 @@ export interface JobRecord {
   startedAt?: number;
   durationMs: number;
   retries: number;
+  /** 本次运行期间单次请求上下文占用的峰值（token）；后端未上报用量时缺省 */
+  peakContextTokens?: number;
   error?: string;
 }
 
@@ -233,6 +239,6 @@ export interface MonitorStats {
 /** config.json 里的数值配置（白名单，各自有上下限） */
 export interface EvolveConfig {
   delegate: { warnAfterMs: number; warnTokens: number; maxJobMs: number };
-  monitor: { slowCallMs: number; severeCallMs: number; repeatCount: number };
+  monitor: { slowCallMs: number; severeCallMs: number; repeatCount: number; longContextTokens: number; longJobMs: number };
   issues: { threshold: number; archiveDays: number };
 }

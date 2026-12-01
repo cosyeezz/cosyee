@@ -70,6 +70,8 @@ export const REPORT_ISSUE_TOOL: ToolDef = {
           'retry_loop',
           'redelegated',
           'orphan',
+          'long_context',
+          'long_job',
           'invalid_override',
           'verify_mismatch',
           'doc_mismatch',
