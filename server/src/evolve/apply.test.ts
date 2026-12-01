@@ -107,6 +107,8 @@ describe('targets 白名单与映射', () => {
     expect(ids).toContain('skill:cosyee:browser');
     expect(ids).toContain('skill:cosyee:2fa');
     expect(ids).toContain('skill:cosyee:delegate-probe');
+    expect(ids).toContain('skill:cosyee:ui-design');
+    expect(ids).toContain('skill:cosyee:builtin-skill-creator');
     expect(ids).toContain('agent:research');
     expect(ids).toContain('delegate:guidance');
     expect(ids).toContain('delegate:progress');

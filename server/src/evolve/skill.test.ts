@@ -42,10 +42,12 @@ describe('cosyee:evolve 插件', () => {
     expect(Object.keys(EVOLVE_SKILL_DIRS).sort()).toEqual([
       'cosyee:2fa',
       'cosyee:browser',
+      'cosyee:builtin-skill-creator',
       'cosyee:delegate-probe',
       'cosyee:offices',
       'cosyee:ship',
       'cosyee:toolkit',
+      'cosyee:ui-design',
       'cosyee:video',
     ]);
   });

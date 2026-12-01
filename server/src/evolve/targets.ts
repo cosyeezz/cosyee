@@ -15,6 +15,8 @@ export const SKILL_DIR_BY_NAME: Readonly<Record<string, string>> = {
   ship: 'ship',
   '2fa': 'twofa',
   'delegate-probe': 'delegateProbe',
+  'builtin-skill-creator': 'builtinSkillCreator',
+  'ui-design': 'uiDesign',
 };
 
 /** assets 目录名 → 内置 skill 名 */

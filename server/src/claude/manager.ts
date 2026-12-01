@@ -207,12 +207,13 @@ const OFFICIAL_BROWSER_SKILL = 'agent-browser';
 /** 内置 2FA skill：默认设为仅手动触发（用户可在技能面板里改） */
 const BUILTIN_TWOFA_SKILL = 'cosyee:2fa';
 /** 默认手动的内置 skill：模型看不到，只能 /名字 调用（用户在面板里改过就以改过的为准） */
-const BUILTIN_MANUAL_SKILLS = [BUILTIN_TWOFA_SKILL, 'cosyee:delegate-probe'] as const;
+export const BUILTIN_MANUAL_SKILLS = [BUILTIN_TWOFA_SKILL, 'cosyee:delegate-probe', 'cosyee:builtin-skill-creator'] as const;
 /** 内置 skill 已整合的外部 skill 短名：内置开着时（非 off）同名外部 skill 强制关掉且隐藏；内置关掉后恢复显示和可操作 */
 const BUILTIN_OVERLAP_SKILLS: Record<string, readonly string[]> = {
   'cosyee:offices': ['docx', 'pdf', 'pptx', 'xlsx', 'markitdown', 'mineru'],
   'cosyee:toolkit': ['find-docs', 'context7'],
   'cosyee:browser': ['agent-browser'],
+  'cosyee:ui-design': ['interaction-motion', 'impeccable', 'frontend-design'],
 };
 const CLOUD_SYNC_PREFIX = 'anthropic-skills:';
 /** 云端同步、在本应用 CLI 会话里用不了的 skill 短名（依赖 Claude 桌面版 / claude.ai 专属工具与连接器，且本应用不以 --chrome 启动）：不论内置开关一律强制 off + 隐藏 */

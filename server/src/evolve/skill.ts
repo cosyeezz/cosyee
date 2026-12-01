@@ -26,6 +26,8 @@ export const EVOLVE_SKILL_DIRS: Readonly<Record<string, string>> = {
   'cosyee:ship': 'ship',
   'cosyee:2fa': 'twofa',
   'cosyee:delegate-probe': 'delegateProbe',
+  'cosyee:builtin-skill-creator': 'builtinSkillCreator',
+  'cosyee:ui-design': 'uiDesign',
 };
 
 export interface EvolvePluginOptions {

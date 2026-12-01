@@ -53,6 +53,8 @@ import { YtdlpEngine } from './video/ytdlpEngine.js';
 import { VideoService } from './video/service.js';
 import { ensureVideoPlugin } from './video/skill.js';
 import { ensureDelegateProbePlugin } from './delegateProbe/skill.js';
+import { ensureBuiltinSkillCreatorPlugin } from './builtinSkillCreator/skill.js';
+import { ensureUiDesignPlugin } from './uiDesign/skill.js';
 import { createCodexAdapter } from './components/codex.js';
 import { createPiAdapter } from './components/pi.js';
 import { createKiroAdapter } from './components/kiro.js';
@@ -496,6 +498,10 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       ensureToolkitPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:toolkit') }),
     );
     renderSafely('delegate-probe', () => ensureDelegateProbePlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:delegate-probe') }));
+    renderSafely('ui-design', () => ensureUiDesignPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:ui-design') }));
+    renderSafely('builtin-skill-creator', () =>
+      ensureBuiltinSkillCreatorPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:builtin-skill-creator') }),
+    );
     renderSafely('evolve', () => ensureEvolvePlugin({ pluginDir }));
     return pluginDir;
   };
