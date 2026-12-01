@@ -58,20 +58,6 @@ describe('内置 skill 整合、云端不可用集合与 API 保护', () => {
     });
   });
 
-  it('cosyee:ship 开启时，外部 ship 强制关闭；cosyee:ship 关掉后恢复', () => {
-    expect(makeManager({ ship: 'on' }, ['ship']).modes()).toEqual({
-      ...ON,
-      ...UNUSABLE_OFF,
-      ship: 'off',
-    });
-    expect(makeManager({ 'cosyee:ship': 'off', ship: 'on' }, ['ship']).modes()).toEqual({
-      ...ON,
-      ...UNUSABLE_OFF,
-      'cosyee:ship': 'off',
-      ship: 'on',
-    });
-  });
-
   it('磁盘上没有不加额外项；没有 skill 设置存储时不改', () => {
     expect(makeManager({}, ['foo']).modes()).toEqual({ ...ON, ...UNUSABLE_OFF });
     expect(makeManager(null, ['agent-browser']).modes()).toEqual({ ...ON });
@@ -141,11 +127,10 @@ describe('内置 skill 整合、云端不可用集合与 API 保护', () => {
   });
 
   it('API 兜底：setSkillMode / setSkillModes / removeSkill 拒绝被隐藏管理的 skill，内置关掉后允许操作', async () => {
-    const { m, setMany } = makeManager({}, ['ship', 'agent-browser', 'pdf']);
+    const { m, setMany } = makeManager({}, ['agent-browser', 'pdf']);
     for (const blocked of [
       'pdf',
       'anthropic-skills:xlsx',
-      'ship',
       'agent-browser',
       'anthropic-skills:computer-use',
       'anthropic-skills:import-memory',
@@ -161,18 +146,17 @@ describe('内置 skill 整合、云端不可用集合与 API 保护', () => {
     expect(setMany).not.toHaveBeenCalled();
 
     // removeSkill 也拒绝当前被整合或不可用的 skill
-    await expect(m.removeSkill('sid', 'ship', '/w')).rejects.toMatchObject({ status: 400 });
     await expect(m.removeSkill('sid', 'agent-browser', '/w')).rejects.toMatchObject({ status: 400 });
     await expect(m.removeSkill('sid', 'anthropic-skills:computer-use', '/w')).rejects.toMatchObject({ status: 400 });
     await expect(m.removeSkill('sid', 'computer-use', '/w')).rejects.toMatchObject({ status: 400 });
 
     // 内置关掉后，对应外部 skill 恢复可操作；磁盘上真实存在的自建 computer-use 也可操作
     const { m: m2, setMany: setMany2 } = makeManager(
-      { 'cosyee:ship': 'off', 'cosyee:browser': 'off', 'cosyee:offices': 'off' },
-      ['ship', 'agent-browser', 'computer-use'],
+      { 'cosyee:browser': 'off', 'cosyee:offices': 'off' },
+      ['agent-browser', 'computer-use'],
     );
-    await m2.setSkillModes({ ship: 'off', 'agent-browser': 'on', 'anthropic-skills:xlsx': 'on', 'computer-use': 'off' });
-    expect(setMany2).toHaveBeenCalledWith({ ship: 'off', 'agent-browser': 'on', 'anthropic-skills:xlsx': 'on', 'computer-use': 'off' });
+    await m2.setSkillModes({ 'agent-browser': 'on', 'anthropic-skills:xlsx': 'on', 'computer-use': 'off' });
+    expect(setMany2).toHaveBeenCalledWith({ 'agent-browser': 'on', 'anthropic-skills:xlsx': 'on', 'computer-use': 'off' });
     // 但云端 built-in-browser / computer-use 依然拒绝
     await expect(m2.setSkillMode('anthropic-skills:built-in-browser', 'on')).rejects.toMatchObject({ status: 400 });
     await expect(m2.setSkillMode('anthropic-skills:computer-use', 'on')).rejects.toMatchObject({ status: 400 });

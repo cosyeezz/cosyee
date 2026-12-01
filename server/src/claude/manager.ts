@@ -212,8 +212,7 @@ const BUILTIN_MANUAL_SKILLS = [BUILTIN_TWOFA_SKILL, 'cosyee:delegate-probe'] as 
 const BUILTIN_OVERLAP_SKILLS: Record<string, readonly string[]> = {
   'cosyee:offices': ['docx', 'pdf', 'pptx', 'xlsx', 'markitdown', 'mineru'],
   'cosyee:toolkit': ['find-docs', 'context7'],
-  'cosyee:ship': ['ship'],
-  'cosyee:browser': ['agent-browser', 'built-in-browser', 'chrome-browser'],
+  'cosyee:browser': ['agent-browser'],
 };
 const CLOUD_SYNC_PREFIX = 'anthropic-skills:';
 /** 云端同步、在本应用 CLI 会话里一定用不了的 skill 短名（依赖 Claude 桌面版 / claude.ai 专属工具，且本应用不以 --chrome 启动）：不论内置开关一律强制 off + 隐藏 */

@@ -775,7 +775,7 @@ describe('POST /api/skills 与 /api/skills/remove 拒绝托管隐藏 skill', () 
     expect(r2.status).toBe(400);
     expect((await r2.json()).error).toContain('不可用');
 
-    const r3 = await post('/api/skills/remove', { name: 'ship' });
+    const r3 = await post('/api/skills/remove', { name: 'anthropic-skills:pdf' });
     expect(r3.status).toBe(400);
     expect((await r3.json()).error).toContain('整合接管');
   });
