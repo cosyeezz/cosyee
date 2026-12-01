@@ -12,6 +12,10 @@ describe('内置 skill 整合、云端不可用集合与 API 保护', () => {
     'anthropic-skills:chrome-browser': 'off',
     'anthropic-skills:computer-use': 'off',
     'anthropic-skills:import-memory': 'off',
+    'anthropic-skills:docs': 'off',
+    'anthropic-skills:google-workspace': 'off',
+    'anthropic-skills:morning': 'off',
+    'anthropic-skills:setup-writing-style': 'off',
   };
 
   const makeManager = (stored: Record<string, SkillMode> | null, disk: string[] = [], synced: string[] = []) => {
@@ -106,7 +110,7 @@ describe('内置 skill 整合、云端不可用集合与 API 保护', () => {
       'anthropic-skills:computer-use': 'on',
       'import-memory': 'on',
       'computer-use': 'on',
-      'anthropic-skills:docs': 'on',
+      'anthropic-skills:deep-research': 'on',
     };
     expect(makeManager(stored, ['computer-use'], synced).modes()).toEqual({
       ...ON,
@@ -114,7 +118,7 @@ describe('内置 skill 整合、云端不可用集合与 API 保护', () => {
       ...UNUSABLE_OFF,
       'import-memory': 'off',
       'computer-use': 'on',
-      'anthropic-skills:docs': 'on',
+      'anthropic-skills:deep-research': 'on',
     });
   });
 

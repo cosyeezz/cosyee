@@ -215,8 +215,8 @@ const BUILTIN_OVERLAP_SKILLS: Record<string, readonly string[]> = {
   'cosyee:browser': ['agent-browser'],
 };
 const CLOUD_SYNC_PREFIX = 'anthropic-skills:';
-/** 云端同步、在本应用 CLI 会话里一定用不了的 skill 短名（依赖 Claude 桌面版 / claude.ai 专属工具，且本应用不以 --chrome 启动）：不论内置开关一律强制 off + 隐藏 */
-const UNUSABLE_CLOUD_SKILLS = new Set(['built-in-browser', 'chrome-browser', 'computer-use', 'import-memory']);
+/** 云端同步、在本应用 CLI 会话里用不了的 skill 短名（依赖 Claude 桌面版 / claude.ai 专属工具与连接器，且本应用不以 --chrome 启动）：不论内置开关一律强制 off + 隐藏 */
+const UNUSABLE_CLOUD_SKILLS = new Set(['built-in-browser', 'chrome-browser', 'computer-use', 'import-memory', 'docs', 'google-workspace', 'morning', 'setup-writing-style']);
 const UNUSABLE_CLOUD_SKILL_NAMES = [...UNUSABLE_CLOUD_SKILLS].map((n) => `${CLOUD_SYNC_PREFIX}${n}`);
 const MCP_PENDING_RETRY_MS = 3000;
 const MCP_PENDING_RETRIES = 5;
