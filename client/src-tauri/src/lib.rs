@@ -307,7 +307,7 @@ pub fn run() {
             // 客户端开着时负责更新本机 npm 安装的 cosyee 服务端（服务端不能自己替换自己）
             #[cfg(desktop)]
             local::spawn_auto_update();
-            // 开着远程管理时，确保守护进程在运行（更新客户端时它会被先退掉）
+            // 开着远程管理时确保守护进程在运行；关着远程管理时在 GUI 内起回环管理端口（127.0.0.1:7879）
             #[cfg(desktop)]
             std::thread::spawn(daemon::ensure_on_startup);
 

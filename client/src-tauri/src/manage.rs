@@ -452,7 +452,10 @@ fn set_config(body: &Value, daemon: bool) -> Result<(), ApiErr> {
     config::update(|o| apply_patch(o, &patch)).map_err(ApiErr::internal)?;
     invalidate_source_info();
     match patch.remote {
-        Some(true) if !daemon => daemon::ensure_running().map_err(ApiErr::internal)?,
+        Some(true) if !daemon => {
+            daemon::stop_loopback();
+            daemon::ensure_running().map_err(ApiErr::internal)?;
+        }
         Some(false) => {
             daemon::set_autostart(false).map_err(ApiErr::internal)?;
             if daemon {
@@ -460,6 +463,7 @@ fn set_config(body: &Value, daemon: bool) -> Result<(), ApiErr> {
                 daemon::request_exit(Exit::Graceful);
             } else {
                 daemon::notify_remote_disabled();
+                daemon::start_loopback_async();
             }
         }
         _ => {}
@@ -580,6 +584,16 @@ fn handle(route: Route, body: &Value, ctx: Ctx) -> Result<Value, ApiErr> {
 
 fn exit_daemon(ctx: Ctx) -> Result<(), ApiErr> {
     if !ctx.daemon {
+        if daemon::loopback_running() {
+            if !ctx.loopback {
+                return Err(ApiErr::new(403, None, "只允许在本机让远程管理退出"));
+            }
+            if local::busy_here() || local::offline_jobs_running() {
+                return Err(ApiErr::busy("本机服务正在安装或编译，完成后再试"));
+            }
+            daemon::stop_loopback();
+            return Ok(());
+        }
         return daemon::ask_exit();
     }
     if !ctx.loopback {

@@ -7,6 +7,7 @@
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -33,6 +34,11 @@ pub fn allowed_source(ip: IpAddr) -> bool {
         }
         IpAddr::V6(v6) => v6.is_loopback() || v6.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
     }
+}
+
+/// 仅允许本机回环来源（127.0.0.0/8、::1 及对应的 IPv4-mapped IPv6）
+pub fn allowed_loopback_source(ip: IpAddr) -> bool {
+    ip.to_canonical().is_loopback()
 }
 
 /// 本机发来的连接要严格检查 Host。除了回环地址，来源和被连接的地址相同也是本机
@@ -191,12 +197,47 @@ fn response_bytes(status: u16, body: &Value) -> Vec<u8> {
 }
 
 /// 连接的来源
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Peer {
+    /// 是否由独立守护进程（--daemon）收到
+    pub daemon: bool,
     /// 回环连接（只有它能让守护进程退出）
     pub loopback: bool,
     /// 要不要检查 Host
     pub strict_host: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ServeMode {
+    /// 远程管理守护进程（--daemon）：允许本机和 Tailscale 网段
+    Daemon,
+    /// GUI 进程内置回环管理端口：只允许回环来源，严格校验 Host
+    LoopbackOnly,
+}
+
+fn peer_for(mode: ServeMode, peer_ip: IpAddr, local_ip: Option<IpAddr>) -> Option<Peer> {
+    match mode {
+        ServeMode::Daemon => {
+            if !allowed_source(peer_ip) {
+                return None;
+            }
+            Some(Peer {
+                daemon: true,
+                loopback: peer_ip.to_canonical().is_loopback(),
+                strict_host: needs_strict_host(peer_ip, local_ip),
+            })
+        }
+        ServeMode::LoopbackOnly => {
+            if !allowed_loopback_source(peer_ip) {
+                return None;
+            }
+            Some(Peer {
+                daemon: false,
+                loopback: true,
+                strict_host: true,
+            })
+        }
+    }
 }
 
 /// 一个连接只处理一个请求
@@ -208,7 +249,7 @@ pub(crate) async fn serve_connection(mut stream: impl AsyncRead + AsyncWrite + U
             let body = if status == 403 { json!({ "error": message }) } else { json!({ "error": message, "kind": kind }) };
             (status, body)
         }
-        Ok(Ok(r)) => match manage::dispatch(&r.method, &r.path, r.body, Ctx { daemon: true, loopback: peer.loopback }).await {
+        Ok(Ok(r)) => match manage::dispatch(&r.method, &r.path, r.body, Ctx { daemon: peer.daemon, loopback: peer.loopback }).await {
             Ok(v) => (200, v),
             Err(e) => (e.status, e.body()),
         },
@@ -272,28 +313,59 @@ fn bind_all(port: u16) -> Result<Vec<std::net::TcpListener>, String> {
     Ok(listeners)
 }
 
-async fn accept_loop(listener: TcpListener, slots: Arc<Semaphore>, exit: mpsc::UnboundedSender<()>) {
+fn bind_loopback(port: u16) -> std::io::Result<std::net::TcpListener> {
+    bind((Ipv4Addr::LOCALHOST, port).into())
+}
+
+/// 端口交接时重试绑定回环监听套接字：遇到 AddrInUse 按给定间隔重试，其它错误或 should_continue 返回 false 时立刻停止。
+fn bind_with_retry<T>(
+    max_attempts: usize,
+    delay: Duration,
+    mut should_continue: impl FnMut() -> bool,
+    mut try_bind: impl FnMut() -> std::io::Result<T>,
+) -> Result<Option<T>, std::io::Error> {
+    for attempt in 0..max_attempts {
+        if !should_continue() {
+            return Ok(None);
+        }
+        match try_bind() {
+            Ok(v) => return Ok(Some(v)),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && attempt + 1 < max_attempts => {
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(None)
+}
+
+async fn accept_loop(
+    listener: TcpListener,
+    mode: ServeMode,
+    slots: Arc<Semaphore>,
+    exit: Option<mpsc::UnboundedSender<()>>,
+) {
     loop {
         let Ok((stream, peer)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(200)).await;
             continue;
         };
         // 来源不在允许范围的直接断开
-        if !allowed_source(peer.ip()) {
+        let Some(from) = peer_for(mode, peer.ip(), stream.local_addr().ok().map(|a| a.ip())) else {
             continue;
-        }
+        };
         // 并发太多时丢掉新连接
         let Ok(slot) = slots.clone().try_acquire_owned() else { continue };
         let exit = exit.clone();
-        let from = Peer {
-            loopback: peer.ip().to_canonical().is_loopback(),
-            strict_host: needs_strict_host(peer.ip(), stream.local_addr().ok().map(|a| a.ip())),
-        };
         tauri::async_runtime::spawn(async move {
             serve_connection(stream, from).await;
             drop(slot);
-            if pending_exit().is_some() {
-                let _ = exit.send(());
+            if let Some(exit) = exit {
+                if pending_exit().is_some() {
+                    let _ = exit.send(());
+                }
             }
         });
     }
@@ -306,7 +378,12 @@ async fn serve() -> Result<(), String> {
     let mut accepting = Vec::new();
     for listener in listeners {
         let listener = TcpListener::from_std(listener).map_err(|e| e.to_string())?;
-        accepting.push(tauri::async_runtime::spawn(accept_loop(listener, slots.clone(), exit_tx.clone())));
+        accepting.push(tauri::async_runtime::spawn(accept_loop(
+            listener,
+            ServeMode::Daemon,
+            slots.clone(),
+            Some(exit_tx.clone()),
+        )));
     }
     let _ = exit_rx.recv().await;
     // 停止监听（端口立即空出来），在途的请求给一点时间把回应发完
@@ -324,6 +401,21 @@ async fn serve() -> Result<(), String> {
     Ok(())
 }
 
+/// 在当前进程内提供只接受回环来源的管理 HTTP 服务（绑定 127.0.0.1:7879，Ctx { daemon: false, loopback: true }）。
+/// 收到 stop_rx 信号后立即停止监听并释放端口。
+pub async fn serve_loopback_only(
+    listener: std::net::TcpListener,
+    mut stop_rx: tokio::sync::oneshot::Receiver<()>,
+) -> Result<(), String> {
+    let listener = TcpListener::from_std(listener).map_err(|e| e.to_string())?;
+    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS as usize));
+    let task = tauri::async_runtime::spawn(accept_loop(listener, ServeMode::LoopbackOnly, slots, None));
+    let _ = (&mut stop_rx).await;
+    task.abort();
+    let _ = task.await;
+    Ok(())
+}
+
 pub fn run() {
     if let Err(e) = tauri::async_runtime::block_on(serve()) {
         // 端口被占（通常是已经有一个守护进程）时直接退出
@@ -335,13 +427,99 @@ pub fn run() {
 
 // ───────────── 图形客户端这边 ─────────────
 
+struct LoopbackHandle {
+    stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    done_rx: std::sync::mpsc::Receiver<()>,
+}
+
+static LOOPBACK: Mutex<Option<LoopbackHandle>> = Mutex::new(None);
+/// 每次停掉回环端口或发起新一轮交接重试都递增，避免并发开关 remote 时旧重试抢占端口
+static LOOPBACK_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+const HANDOVER_RETRY_ATTEMPTS: usize = 50;
+const HANDOVER_RETRY_DELAY: Duration = Duration::from_millis(100);
+
 fn loopback() -> SocketAddr {
     (Ipv4Addr::LOCALHOST, PORT).into()
 }
 
-/// 7879 上有没有东西在监听
-pub fn daemon_running() -> bool {
+/// 7879 端口上有没有东西在监听（不论是外部守护进程还是当前 GUI 的回环服务）
+fn port_listening() -> bool {
     std::net::TcpStream::connect_timeout(&loopback(), Duration::from_millis(300)).is_ok()
+}
+
+/// 当前 GUI 进程自己是否正在监听回环管理端口
+pub fn loopback_running() -> bool {
+    LOOPBACK.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+/// 7879 上有没有外部守护进程在监听（当前 GUI 自己的回环服务不算）
+pub fn daemon_running() -> bool {
+    !loopback_running() && port_listening()
+}
+
+fn install_loopback(listener: std::net::TcpListener, expected_epoch: u64) -> bool {
+    let mut slot = LOOPBACK.lock().unwrap_or_else(|e| e.into_inner());
+    if LOOPBACK_EPOCH.load(Ordering::SeqCst) != expected_epoch || slot.is_some() {
+        return false;
+    }
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = serve_loopback_only(listener, stop_rx).await {
+            local::log(format!("本机管理端口异常退出：{e}"));
+        }
+        let _ = done_tx.send(());
+    });
+    *slot = Some(LoopbackHandle { stop_tx: Some(stop_tx), done_rx });
+    true
+}
+
+/// 在当前 GUI 进程内同步绑定并启动回环管理端口（127.0.0.1:7879）
+pub fn start_loopback() -> std::io::Result<bool> {
+    if loopback_running() {
+        return Ok(false);
+    }
+    let epoch = LOOPBACK_EPOCH.load(Ordering::SeqCst);
+    let listener = bind_loopback(PORT)?;
+    Ok(install_loopback(listener, epoch))
+}
+
+/// 停掉当前 GUI 进程的回环管理端口并等待端口释放（开启远程管理或客户端自更新前调用）
+pub fn stop_loopback() {
+    LOOPBACK_EPOCH.fetch_add(1, Ordering::SeqCst);
+    let handle = LOOPBACK.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(mut h) = handle {
+        if let Some(tx) = h.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        let _ = h.done_rx.recv_timeout(Duration::from_secs(2));
+    }
+}
+
+/// 关闭远程管理后，在后台等待守护进程让出 7879 端口并重新拉起 GUI 回环管理端口
+pub fn start_loopback_async() {
+    let epoch = LOOPBACK_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
+    if loopback_running() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let result = bind_with_retry(
+            HANDOVER_RETRY_ATTEMPTS,
+            HANDOVER_RETRY_DELAY,
+            || LOOPBACK_EPOCH.load(Ordering::SeqCst) == epoch && !config::load().remote && !loopback_running(),
+            || bind_loopback(PORT),
+        );
+        match result {
+            Ok(Some(listener)) => {
+                install_loopback(listener, epoch);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                local::log(format!("关闭远程管理后无法重新监听本机管理端口 {PORT}：{e}"));
+            }
+        }
+    });
 }
 
 /// 向本机守护进程发请求
@@ -375,6 +553,7 @@ pub fn ask_exit() -> Result<(), ApiErr> {
 
 /// 让本机守护进程退出，并等它让出端口和程序文件（更新客户端、安装器和卸载器调用 --daemon-stop 时用）
 pub fn stop_and_wait() -> Result<(), String> {
+    stop_loopback();
     if !daemon_running() {
         return Ok(());
     }
@@ -444,14 +623,24 @@ pub fn ensure_running() -> Result<(), String> {
     Err(format!("远程管理守护进程没有启动（{PORT} 端口可能被占用）"))
 }
 
-/// 图形客户端启动时：开着远程管理就确保自启项指向当前程序、守护进程在运行
+/// 图形客户端启动时：
+/// - 开着远程管理：确保自启项指向当前程序、守护进程在运行
+/// - 关着远程管理：7879 未被占用时在 GUI 进程内起只接受回环来源的管理端口
 pub fn ensure_on_startup() {
-    if !config::load().remote {
+    if config::load().remote {
+        for result in [set_autostart(true), ensure_running()] {
+            if let Err(e) = result {
+                local::log(e);
+            }
+        }
         return;
     }
-    for result in [set_autostart(true), ensure_running()] {
-        if let Err(e) = result {
-            local::log(e);
+    if loopback_running() || port_listening() {
+        return;
+    }
+    if let Err(e) = start_loopback() {
+        if e.kind() != std::io::ErrorKind::AddrInUse {
+            local::log(format!("无法监听本机管理端口 {PORT}：{e}"));
         }
     }
 }
@@ -646,7 +835,7 @@ mod tests {
                 // 前三个按本机连接处理，后两个按别的 tailnet 设备处理
                 for i in 0..5 {
                     let (stream, _) = listener.accept().await.unwrap();
-                    serve_connection(stream, Peer { loopback: i < 3, strict_host: i < 3 }).await;
+                    serve_connection(stream, Peer { daemon: true, loopback: i < 3, strict_host: i < 3 }).await;
                 }
             });
             let call = |method: &'static str, path: &'static str, body: Option<Value>| async move {
@@ -676,5 +865,152 @@ mod tests {
         let first = bind((Ipv4Addr::UNSPECIFIED, 0).into()).unwrap();
         let port = first.local_addr().unwrap().port();
         assert!(bind_all(port).is_err());
+    }
+
+    #[test]
+    fn loopback_mode_allows_only_loopback_sources() {
+        let yes = ["127.0.0.1", "127.8.9.10", "::1", "::ffff:127.0.0.1"];
+        let no = [
+            "100.64.0.0", "100.100.1.1", "100.127.255.255", "fd7a:115c:a1e0::1", "::ffff:100.100.1.1",
+            "0.0.0.0", "10.0.0.1", "192.168.1.10", "8.8.8.8", "::", "fe80::1",
+        ];
+        for ip in yes {
+            let addr: IpAddr = ip.parse().unwrap();
+            assert!(allowed_loopback_source(addr), "{ip}");
+            assert_eq!(
+                peer_for(ServeMode::LoopbackOnly, addr, Some(addr)),
+                Some(Peer { daemon: false, loopback: true, strict_host: true }),
+                "{ip}"
+            );
+        }
+        for ip in no {
+            let addr: IpAddr = ip.parse().unwrap();
+            assert!(!allowed_loopback_source(addr), "{ip}");
+            assert_eq!(peer_for(ServeMode::LoopbackOnly, addr, None), None, "{ip}");
+        }
+    }
+
+    #[test]
+    fn bind_with_retry_handles_handover_races() {
+        use std::io::{Error, ErrorKind};
+
+        // 前两次端口被占，第三次绑定成功
+        let mut attempts = 0;
+        let ok = bind_with_retry(
+            5,
+            Duration::ZERO,
+            || true,
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(Error::new(ErrorKind::AddrInUse, "busy"))
+                } else {
+                    Ok(42)
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(ok, Some(42));
+        assert_eq!(attempts, 3);
+
+        // 一直被占：达到上限返回 AddrInUse
+        let mut attempts = 0;
+        let err = bind_with_retry::<()>(
+            3,
+            Duration::ZERO,
+            || true,
+            || {
+                attempts += 1;
+                Err(Error::new(ErrorKind::AddrInUse, "busy"))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AddrInUse);
+        assert_eq!(attempts, 3);
+
+        // 非 AddrInUse 错误不重试
+        let mut attempts = 0;
+        let err = bind_with_retry::<()>(
+            5,
+            Duration::ZERO,
+            || true,
+            || {
+                attempts += 1;
+                Err(Error::new(ErrorKind::PermissionDenied, "denied"))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(attempts, 1);
+
+        // 中途 should_continue 返回 false（例如重新打开了远程管理）：立即取消重试
+        let attempts = std::cell::Cell::new(0usize);
+        let cancelled = bind_with_retry::<()>(
+            5,
+            Duration::ZERO,
+            || attempts.get() < 2,
+            || {
+                attempts.set(attempts.get() + 1);
+                Err(Error::new(ErrorKind::AddrInUse, "busy"))
+            },
+        )
+        .unwrap();
+        assert_eq!(cancelled, None);
+        assert_eq!(attempts.get(), 2);
+    }
+
+    #[test]
+    fn serve_loopback_only_handles_requests_and_releases_port_on_stop() {
+        tauri::async_runtime::block_on(async {
+            let std_listener = bind_loopback(0).unwrap();
+            let port = std_listener.local_addr().unwrap().port();
+            let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+            let server = tauri::async_runtime::spawn(serve_loopback_only(std_listener, stop_rx));
+
+            // 1. 合法回环 Host（127.0.0.1 / localhost）放行，且 Ctx.daemon = false
+            let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.unwrap();
+            let st = remote::exchange(stream, "GET", &format!("127.0.0.1:{port}"), "/status", None, Duration::from_secs(10))
+                .await
+                .unwrap();
+            assert_eq!(st["daemon"], false);
+
+            let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.unwrap();
+            let log = remote::exchange(stream, "GET", &format!("localhost:{port}"), "/log?from=0", None, Duration::from_secs(10))
+                .await
+                .unwrap();
+            assert!(log["lines"].is_array());
+
+            // 2. 外部域名 Host 被拒（403）
+            let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.unwrap();
+            let err = remote::exchange(stream, "GET", "evil.example.com:7879", "/status", None, Duration::from_secs(10))
+                .await
+                .unwrap_err();
+            assert_eq!(err.status, 403);
+
+            // 3. 带 Origin 头被拒（403），POST 缺少 JSON Content-Type 被拒（415）
+            let raw_call = |req: String| async move {
+                let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.unwrap();
+                s.write_all(req.as_bytes()).await.unwrap();
+                let mut buf = Vec::new();
+                s.read_to_end(&mut buf).await.unwrap();
+                remote::parse_response(&buf, true).unwrap().0
+            };
+            let status_origin = raw_call(format!(
+                "GET /manage/v1/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            ))
+            .await;
+            assert_eq!(status_origin, 403);
+            let status_ct = raw_call(format!(
+                "POST /manage/v1/build-staged HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ))
+            .await;
+            assert_eq!(status_ct, 415);
+
+            // 4. 停止后立即释放端口，可立刻重新绑定（模拟切到守护进程）
+            let _ = stop_tx.send(());
+            server.await.unwrap().unwrap();
+            let rebound = bind_loopback(port);
+            assert!(rebound.is_ok(), "停止后应立即释放端口");
+        });
     }
 }
