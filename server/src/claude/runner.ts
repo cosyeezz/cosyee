@@ -55,6 +55,7 @@ import { apiFlagEnv, claudeEnv, killTree, killTreeSync, removePrivateSettings, r
 import type { CompactAdvisor } from './compactAdvisor.js';
 import { ControlTracker } from './control.js';
 import { type Announced, changeNotice, gateReason, PLAN_APPROVED_NOTE, stateNote } from './notices.js';
+import type { QueueStore } from './queueStore.js';
 import { rtkRewrite } from '../toolkit/rtk.js';
 
 type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
@@ -170,6 +171,8 @@ export interface RunnerInit {
   now?: () => number;
   /** 运行监控与问题清单服务（由 manager 持有） */
   evolve?: EvolveService;
+  /** 消息队列持久化存储（可选；不传则仅内存队列） */
+  queueStore?: QueueStore;
 }
 
 export interface RunnerStartSnapshot {
@@ -499,6 +502,7 @@ export class Runner {
     this.now = init.now ?? Date.now;
     this.evolve = init.evolve;
     this.evolveEnabled = init.evolve ? init.evolve.enabled : true;
+    this.queueStore = init.queueStore;
   }
 
   private readonly getProfileId?: () => string;
@@ -506,6 +510,9 @@ export class Runner {
   private readonly announcedStore?: { get(): Announced | null; set(next: Announced): void };
   private readonly now: () => number;
   private readonly evolve?: EvolveService;
+  private readonly queueStore?: QueueStore;
+  /** 排空重启开关：打开后新收到的用户消息存为 held(restart) 落盘，不写 CLI stdin */
+  private _holdForRestart = false;
   /** 本进程启动时冻结的自我优化开关（已运行会话不受切换影响，新会话生效） */
   private evolveEnabled = true;
   private localAnnounced: Announced | null = null;
@@ -577,6 +584,16 @@ export class Runner {
 
   get pid(): number | undefined {
     return this.proc?.pid;
+  }
+
+  /** 是否已开启排空重启开关（打开后新用户消息只落盘为 held/restart，不写 stdin） */
+  get holdingForRestart(): boolean {
+    return this._holdForRestart;
+  }
+
+  /** 开关排空重启模式（供服务排空阶段调用） */
+  setHoldForRestart(enabled: boolean): void {
+    this._holdForRestart = enabled;
   }
 
   /** 本进程当前已生效的工具 / 子代理快照 id（启动时读取，实时生效推送后由 manager 更新） */
@@ -1075,6 +1092,21 @@ export class Runner {
    */
   send(text: string, config: SessionConfig, id?: string, mode?: QueueMode, origin?: CosyeeUserEvent['origin']): void {
     validateConfig(config);
+    if (this._holdForRestart && !origin) {
+      const uuid = id || randomUUID();
+      const m: QueueMode = mode === 'later' ? 'later' : 'next';
+      const at = this.now();
+      this.queueStore?.upsert(this.sessionId, {
+        id: uuid,
+        text,
+        mode: m,
+        createdAt: at,
+        state: 'held',
+        heldReason: 'restart',
+      });
+      this.upsertQueueItem({ id: uuid, text, mode: m, at, held: 'restart' });
+      return;
+    }
     this.clearIdle();
     if (this.proc && !this.alive) throw new Error('claude 进程正在关闭，请稍后重试');
     const fresh = !this.proc;
@@ -1098,9 +1130,19 @@ export class Runner {
     } else if (fresh) {
       this.beginTurn();
     } else {
-      // 运行中：排队，等 lifecycle started / 回显
+      // 运行中：先同步落盘为 pending，再更新内存队列并立即写 CLI stdin
       const m: QueueMode = mode === 'later' ? 'later' : 'next';
-      this.setQueue([...this.queue, { id: uuid, text, mode: m, at: Date.now() }]);
+      const at = this.now();
+      if (!origin) {
+        this.queueStore?.upsert(this.sessionId, {
+          id: uuid,
+          text,
+          mode: m,
+          createdAt: at,
+          state: 'pending',
+        });
+      }
+      this.upsertQueueItem({ id: uuid, text, mode: m, at });
       this.queueWrite(wire, config, uuid, m);
       return;
     }
@@ -1235,6 +1277,18 @@ export class Runner {
     this.hooks.onQueue?.(this.queueItems());
   }
 
+  /** 按 id 去重插入或更新一条内存队列项 */
+  private upsertQueueItem(item: QueueItem): void {
+    const idx = this.queue.findIndex((q) => q.id === item.id);
+    if (idx >= 0) {
+      const next = this.queue.slice();
+      next[idx] = item;
+      this.setQueue(next);
+    } else {
+      this.setQueue([...this.queue, item]);
+    }
+  }
+
   /** 把一条消息移出排队列表（已开始 / 已完成 / 被取消 / 被拒绝）；返回被移出的记录 */
   private takeQueued(id: string): QueueItem | undefined {
     const i = this.queue.findIndex((q) => q.id === id);
@@ -1251,6 +1305,8 @@ export class Runner {
    * 另一个到时记录已不在，直接忽略（steering 是回显先于 started，later / send_now 是 started 先于回显）。
    */
   private startQueued(id: string): void {
+    // 先把持久化状态标为 started，再触发 takeQueued -> onQueue，保证前端快照立即移出
+    this.queueStore?.updateState(this.sessionId, id, 'started');
     const item = this.takeQueued(id);
     if (!item) return;
     if (this._status === 'idle' || this.limbo) {
@@ -1265,7 +1321,7 @@ export class Runner {
   /** 排队的消息没有开始就结束了（撤回 / 作废 / 拒绝）。若正等它续轮、已无别的可等，收尾本轮 */
   private dropQueued(id: string): void {
     if (!this.takeQueued(id)) return;
-    if (this.limbo && this.queue.length === 0 && this.injected.size === 0 && this.awaitedTaskCount() === 0 && !this.awaitingDelegates()) this.finishTurn();
+    if (this.limbo && !this.queue.some((q) => !q.held) && this.injected.size === 0 && this.awaitedTaskCount() === 0 && !this.awaitingDelegates()) this.finishTurn();
   }
 
   /** command_lifecycle 帧：按 command_uuid 维护排队列表。帧本身不转发给前端 */
@@ -1281,6 +1337,8 @@ export class Runner {
       case 'cancelled':
       case 'discarded':
       case 'refused':
+        // 即使消息已因 started 移出内存队列，收到 completed/cancelled 时也要从磁盘队列删除
+        this.queueStore?.remove(this.sessionId, id);
         this.dropQueued(id);
         this.dropInjected(id);
         break;
@@ -1692,9 +1750,15 @@ export class Runner {
    */
   async cancelQueued(id: string): Promise<{ ok: boolean; text?: string }> {
     const item = this.queue.find((q) => q.id === id);
+    if (item?.held) {
+      this.queueStore?.remove(this.sessionId, id);
+      this.dropQueued(id);
+      return { ok: true, text: item.text };
+    }
     await this.chain; // 保证消息已写进 stdin，撤回请求排在它后面
     const r = await this.request('cancel_async_message', { message_uuid: id });
     if (r.cancelled !== true) return { ok: false };
+    this.queueStore?.remove(this.sessionId, id);
     // CLI 在 control_response 之前已发 cancelled 帧，通常这里已移出；没有 lifecycle 能力的旧 CLI 靠这一步
     this.dropQueued(id);
     return { ok: true, text: item?.text };
@@ -1708,6 +1772,7 @@ export class Runner {
    * ok=false（state:'nothing_waiting'）表示它已经不在排队了（已开始或已被撤回）。
    */
   async sendNow(id: string): Promise<{ ok: boolean; state?: string }> {
+    if (this.queue.find((q) => q.id === id)?.held) return { ok: false, state: 'held' };
     await this.chain;
     const r = await this.request('interrupt', { send_now: true, message_uuid: id });
     const state = typeof r.send_now === 'string' ? r.send_now : undefined;
@@ -1733,7 +1798,8 @@ export class Runner {
         this.turnInterrupted = true;
         this.turnCompactRequested = false;
         this.advisor?.cancelRequest();
-        this.setQueue([]);
+        this.queueStore?.removeWhere(this.sessionId, (m) => m.state !== 'held' || m.heldReason !== 'restart');
+        this.setQueue(this.queue.filter((q) => q.held === 'restart'));
         this.injected.clear();
         // 中断的 result 已经到过、却因为还有排队消息 / 任务在等续轮：回退后不会有续轮了
         if (this.limbo) this.finishTurn();
@@ -2066,9 +2132,9 @@ export class Runner {
         this.pendingTurnOk = true;
       }
     }
-    // 排队列表里还有没开始的消息：CLI 会自动为它开下一轮（send_now 中断后、later 都是这样）。
-    // steering 并入当前轮的消息在 result 之前就 started 了，不在列表里，不会误判。
-    const more = this.queue.length > 0 || this.injected.size > 0;
+    // 排队列表里还有已发给 CLI 但没开始的消息：CLI 会自动为它开下一轮（send_now 中断后、later 都是这样）。
+    // held（未写给 CLI）与 steering 并入当前轮（已 started）的不计入。
+    const more = this.queue.some((q) => !q.held) || this.injected.size > 0;
     this.expectNext = more;
     // 还有排队的消息 / 等结果类（awaited）后台任务 / 后台委派：保持 running，等 CLI 自动续轮（委派完成通知注入后续轮）；
     // 只剩常驻任务（如开发服务器）时直接收尾回到 idle
@@ -2147,6 +2213,8 @@ export class Runner {
     this._phase = null;
     this._phaseToolUseId = undefined;
     this.clearPrompts();
+    // 本轮已收尾：清理磁盘上残留的 started 条目（兜底不发 completed 帧的旧 CLI）
+    this.queueStore?.removeWhere(this.sessionId, (m) => m.state === 'started');
     this.evolve?.monitor.cancelOpen({ sessionId: this.sessionId, scope: 'main' });
     this.setStatus('idle');
     if (this.alive) this.armIdle(this.timings.idleMs);

@@ -91,6 +91,11 @@ export class DotState {
     return this.inflightFile;
   }
 
+  /** state 目录绝对路径 */
+  get stateDir(): string {
+    return this.store.dir;
+  }
+
   private loadAndMigrateInflight(): void {
     const deleted = this.store.state.deleted;
     try {

@@ -54,6 +54,7 @@ import { AGENT_NAME_RE, HttpError, TOOL_NAME_RE, parseSubagents } from '../works
 import { AutoTitle } from './autotitle.js';
 import { CompactAdvisor, type CompactLimits } from './compactAdvisor.js';
 import type { Announced } from './notices.js';
+import { QueueStore, toQueueItems, type QueuedMessage } from './queueStore.js';
 import { type AgentDefaults, Runner, type RunnerStopInfo, type RunnerTimings, type TurnEndInfo, validateConfig } from './runner.js';
 
 /** 宿主暂存、等压缩完成后再投递的用户消息 */
@@ -137,6 +138,8 @@ export interface ManagerOptions {
   evolve?: EvolveService;
   /** 重启自动续接时为指定会话追加的额外文案片段（如待投递的用户消息、编译重启结果），默认为空 */
   resumeExtras?: ResumeExtrasProvider;
+  /** 主会话消息队列持久化存储；不传时若 dots.stateDir 可用则自动创建 */
+  queues?: QueueStore;
 }
 
 /** 重启自动续接的额外文案提供方：返回要追加到续接消息末尾的段落列表 */
@@ -379,6 +382,16 @@ export class Manager {
   private unsubStops: (() => void) | null = null;
   private resumeTimers = new Set<NodeJS.Timeout>();
   private resumeExtrasProviders: ResumeExtrasProvider[] = [];
+  /** 主会话消息队列持久化存储 */
+  private readonly queueStore?: QueueStore;
+  /** 排空重启开关：打开后新收到的用户消息存为 held(restart) 落盘，不写 stdin */
+  private _holdForRestart = false;
+  /** 正在等待 recoverInterrupted 错峰续接的会话 id */
+  private pendingResume = new Set<string>();
+  /** 正在执行合并续接发送的会话 id（避免 sendToRunner 重复投递恢复队列） */
+  private resumingSession = new Set<string>();
+  /** 正在投递重启恢复队列的会话 id（防并发重入） */
+  private deliveringQueue = new Set<string>();
   private shuttingDown = false;
   /** permissions.deny 下发串行链：防止并发调用导致 apply_flag_settings 与 contextCache 乱序覆盖 */
   private denyChain: Promise<void> = Promise.resolve();
@@ -439,6 +452,7 @@ export class Manager {
     this.sourceMode = !!opts.sourceMode;
     this.extraEnv = opts.extraEnv;
     this.rtkBin = opts.rtkBin;
+    this.queueStore = opts.queues ?? (opts.dots?.stateDir ? new QueueStore(opts.dots.stateDir) : undefined);
     this.autoTitle = new AutoTitle({
       hasTitle: async (id, cwd) => {
         const s = await this.sessions.scan(id, cwd);
@@ -455,7 +469,19 @@ export class Manager {
       this.unsubStops = this.stops.onChange((id, info) => this.emit(id, { t: 'stop', sessionId: id, info }));
       this.startRetryPoller();
     }
+    this.cleanPersistedQueuesOnStartup();
     this.recoverInterrupted();
+  }
+
+  /** 是否已开启排空重启开关（打开后新用户消息只落盘为 held/restart，不写 stdin） */
+  get holdingForRestart(): boolean {
+    return this._holdForRestart;
+  }
+
+  /** 开关排空重启模式（供服务排空阶段调用），同步下发到所有存活 Runner */
+  setHoldForRestart(enabled: boolean): void {
+    this._holdForRestart = enabled;
+    for (const r of this.runners.values()) r.setHoldForRestart(enabled);
   }
 
   // ───────────── 连接与订阅 ─────────────
@@ -654,6 +680,18 @@ export class Manager {
     if (st) this.safeSend(client, { t: 'settings', sessionId: id, applied: st });
     const ctx = this.contextCache.get(id);
     if (ctx) this.safeSend(client, { t: 'context', sessionId: id, usage: ctx });
+
+    // 无需重启续接的会话若有持久化残留排队消息，在有人订阅且空闲时自动投递
+    if (
+      !this.shuttingDown &&
+      !this._holdForRestart &&
+      !this.pendingResume.has(id) &&
+      !this.compactFlows.has(id) &&
+      (!r || r.status === 'idle') &&
+      this.hasUndeliveredPersistedQueue(id)
+    ) {
+      void this.deliverRecoveredQueue(id);
+    }
   }
 
   // ───────────── 发送 ─────────────
@@ -693,11 +731,41 @@ export class Manager {
     config: SessionConfig,
     opts: { isNew?: boolean; msgId?: string; mode?: QueueMode; origin?: CosyeeUserEvent['origin']; skipCompactCheck?: boolean } = {},
   ): void {
+    if (!opts.origin && this._holdForRestart) {
+      const heldId = opts.msgId || randomUUID();
+      const mode: QueueMode = opts.mode === 'later' ? 'later' : 'next';
+      const at = this.now();
+      this.queueStore?.upsert(id, {
+        id: heldId,
+        text,
+        mode,
+        createdAt: at,
+        state: 'held',
+        heldReason: 'restart',
+      });
+      this.configs?.set(id, config);
+      this.cwdOf.set(id, cwd);
+      this.emitQueue(id);
+      return;
+    }
     if (!opts.origin && !opts.skipCompactCheck) {
       const active = this.compactFlows.get(id);
       if (active) {
         const heldId = opts.msgId || randomUUID();
-        active.held.push({ id: heldId, text, cwd, config, mode: opts.mode ?? 'later', at: this.now() });
+        const mode: QueueMode = opts.mode ?? 'later';
+        const at = this.now();
+        const entry: HeldMessage = { id: heldId, text, cwd, config, mode, at };
+        const existingIdx = active.held.findIndex((h) => h.id === heldId);
+        if (existingIdx >= 0) active.held[existingIdx] = entry;
+        else active.held.push(entry);
+        this.queueStore?.upsert(id, {
+          id: heldId,
+          text,
+          mode,
+          createdAt: at,
+          state: 'held',
+          heldReason: 'compact',
+        });
         this.emitQueue(id);
         this.configs?.set(id, config);
         this.cwdOf.set(id, cwd);
@@ -709,20 +777,31 @@ export class Manager {
           const resetPending = existing?.resetPending === true;
           if (this.advisors.get(id)?.shouldPreCompact(resetPending)) {
             const heldId = opts.msgId || randomUUID();
+            const mode: QueueMode = opts.mode ?? 'later';
+            const at = this.now();
             const flow: CompactFlow = {
               origin: 'presend',
-              startedAt: this.now(),
+              startedAt: at,
               cwd,
               config,
-              held: [{ id: heldId, text, cwd, config, mode: opts.mode ?? 'later', at: this.now() }],
+              held: [{ id: heldId, text, cwd, config, mode, at }],
             };
             this.compactFlows.set(id, flow);
+            this.queueStore?.upsert(id, {
+              id: heldId,
+              text,
+              mode,
+              createdAt: at,
+              state: 'held',
+              heldReason: 'compact',
+            });
             this.emitQueue(id);
             try {
               this.sendToRunner(id, cwd, '/compact', config, { isNew: opts.isNew, origin: 'compact-presend' });
             } catch (e) {
               if (this.compactFlows.get(id) === flow) {
                 this.compactFlows.delete(id);
+                this.queueStore?.remove(id, heldId);
                 this.emitQueue(id);
               }
               throw e;
@@ -743,6 +822,18 @@ export class Manager {
     config: SessionConfig,
     opts: { isNew?: boolean; msgId?: string; mode?: QueueMode; origin?: CosyeeUserEvent['origin'] } = {},
   ): void {
+    // 若冷会话还有重启残留的未投递队列（且非合并续接/压缩内部消息），先按原顺序发旧消息，再发当前新消息
+    if (
+      !opts.origin &&
+      !this._holdForRestart &&
+      !this.resumingSession.has(id) &&
+      !this.deliveringQueue.has(id) &&
+      !this.compactFlows.has(id) &&
+      !this.runners.get(id) &&
+      this.hasUndeliveredPersistedQueue(id)
+    ) {
+      this.flushPersistedQueueBeforeSend(id, cwd, config);
+    }
     if (opts.isNew && !this.profiles.isBound(id)) this.drafts.add(id);
     let r = this.runners.get(id);
     // 空闲的进程与当前应使用的账号或工具快照不符（例如新会话草稿的探测进程启动后换了账号或新会话设置）→ 换一个进程
@@ -787,28 +878,58 @@ export class Manager {
   }
 
   private mergedQueueItems(id: string, runnerItems?: QueueItem[]): QueueItem[] {
+    const out: QueueItem[] = [];
+    const seen = new Set<string>();
+    const push = (item: QueueItem) => {
+      if (seen.has(item.id)) return;
+      seen.add(item.id);
+      out.push(item);
+    };
+    if (this.queueStore) {
+      for (const item of toQueueItems(this.queueStore.read(id))) push(item);
+    }
     const base = runnerItems ?? (this.runners.get(id)?.queueItems?.() ?? []);
-    const held = this.heldQueueItems(id);
-    return held.length ? [...base, ...held] : base;
+    for (const item of base) push(item);
+    for (const item of this.heldQueueItems(id)) push(item);
+    return out;
   }
 
   private emitQueue(id: string, runnerItems?: QueueItem[]): void {
     this.emit(id, { t: 'queue', sessionId: id, items: this.mergedQueueItems(id, runnerItems) });
   }
 
-  /** 撤回一条排队消息：先查宿主暂存的压缩等待项，再查 CLI 队列；text 是原文，前端填回输入框 */
+  /** 撤回一条排队消息：先查宿主暂存的压缩等待项，再查 CLI 队列，最后查磁盘持久化队列（如 restart held / 重启未投递项）；text 是原文，前端填回输入框 */
   private async queueCancel(client: Client, sessionId: string, id: string): Promise<void> {
     const flow = this.compactFlows.get(sessionId);
     if (flow) {
       const idx = flow.held.findIndex((h) => h.id === id);
       if (idx >= 0) {
         const [removed] = flow.held.splice(idx, 1);
+        this.queueStore?.remove(sessionId, id);
         this.emitQueue(sessionId);
         this.safeSend(client, { t: 'queue.cancelled', sessionId, id, ok: true, text: removed!.text });
         return;
       }
     }
     const r = this.runners.get(sessionId);
+    if (r?.alive && r.queueItems().some((q) => q.id === id)) {
+      let res: { ok: boolean; text?: string } = { ok: false };
+      try {
+        res = await r.cancelQueued(id);
+      } catch { /* 进程退出 / 超时：按失败回复 */ }
+      const m: ServerMsg = { t: 'queue.cancelled', sessionId, id, ok: res.ok };
+      if (res.ok && res.text !== undefined) m.text = res.text;
+      this.safeSend(client, m);
+      return;
+    }
+    // 未在活跃 CLI 队列中：检查磁盘持久化队列（restart held 或重启后尚未投递的消息）
+    const persisted = this.queueStore?.read(sessionId).find((m) => m.id === id && m.state !== 'started');
+    if (persisted) {
+      this.queueStore?.remove(sessionId, id);
+      this.emitQueue(sessionId);
+      this.safeSend(client, { t: 'queue.cancelled', sessionId, id, ok: true, text: persisted.text });
+      return;
+    }
     let res: { ok: boolean; text?: string } = { ok: false };
     if (r?.alive) {
       try {
@@ -820,9 +941,13 @@ export class Manager {
     this.safeSend(client, m);
   }
 
-  /** 立即发送一条排队消息：中断当前轮并马上执行它。失败（已不在排队）时重发一次队列快照让前端对齐 */
+  /** 立即发送一条排队消息：中断当前轮并马上执行它。失败（已不在排队 / 处于 held）时重发一次队列快照让前端对齐 */
   private async queueSendNow(client: Client, sessionId: string, id: string): Promise<void> {
     if (this.compactFlows.get(sessionId)?.held.some((h) => h.id === id)) {
+      this.safeSend(client, { t: 'queue', sessionId, items: this.mergedQueueItems(sessionId) });
+      return;
+    }
+    if (this.queueStore?.read(sessionId).some((m) => m.id === id && m.state === 'held')) {
       this.safeSend(client, { t: 'queue', sessionId, items: this.mergedQueueItems(sessionId) });
       return;
     }
@@ -927,8 +1052,26 @@ export class Manager {
     if (flow) {
       this.compactFlows.delete(id);
       const held = flow.held;
-      if (held.length > 0) this.emitQueue(id);
       if (this.shuttingDown) return;
+      if (this._holdForRestart) {
+        // 压缩刚结束时已进入排空重启模式：把暂存消息转为 held(restart) 留在磁盘，不写 stdin
+        for (const h of held) {
+          this.queueStore?.upsert(id, {
+            id: h.id,
+            text: h.text,
+            mode: h.mode,
+            createdAt: h.at,
+            state: 'held',
+            heldReason: 'restart',
+          });
+        }
+        if (held.length > 0) this.emitQueue(id);
+        return;
+      }
+      if (held.length > 0) {
+        this.queueStore?.removeMany(id, new Set(held.map((h) => h.id)));
+        this.emitQueue(id);
+      }
 
       const shouldContinue = flow.origin === 'request' && held.length === 0 && info?.ok !== false && !info?.interrupted;
       const willSend = held.length > 0 || shouldContinue;
@@ -1387,6 +1530,7 @@ export class Manager {
       extraEnv: () => ({ ...(this.extraEnv?.() ?? {}), COSYEE_SESSION_ID: id }),
       ...(this.rtkBin ? { rtkBin: this.rtkBin } : {}),
       ...(this.evolve ? { evolve: this.evolve } : {}),
+      ...(this.queueStore ? { queueStore: this.queueStore } : {}),
       hooks: {
         onEvent: (e) => {
           this.emit(id, { t: 'event', sessionId: id, e });
@@ -1483,6 +1627,7 @@ export class Manager {
         },
       },
     });
+    if (this._holdForRestart) runner.setHoldForRestart(true);
     return runner;
   }
 
@@ -2425,6 +2570,7 @@ export class Manager {
     this.stops?.clear(id);
     this.dots?.clearInflight(id);
     this.dots?.setBackground(id, 0, 'delegate');
+    this.queueStore?.delete(id);
     void this.delegateRecord?.deleteSession(id);
   }
 
@@ -2467,10 +2613,81 @@ export class Manager {
     this.dots.markUnread(id);
   }
 
+  /** 启动时扫描 queues/*.json：丢弃已进入 transcript 的 started 条目，按原顺序保留 pending / held */
+  private cleanPersistedQueuesOnStartup(): void {
+    if (!this.queueStore) return;
+    for (const sid of this.queueStore.listSessions()) {
+      const items = this.queueStore.read(sid);
+      const kept = items.filter((m) => m.state !== 'started');
+      if (kept.length !== items.length) {
+        this.queueStore.write(sid, kept);
+      }
+    }
+  }
+
+  /** 检查会话是否存在尚未投递的持久化队列消息（pending / held） */
+  private hasUndeliveredPersistedQueue(id: string): boolean {
+    if (!this.queueStore) return false;
+    return this.queueStore.read(id).some((m) => m.state !== 'started');
+  }
+
+  /**
+   * 无需续接的会话存在重启残留排队消息时：在有人订阅或冷启动时按原顺序重新入队并投递。
+   * 第 1 条开轮消费，第 2 条及以后进入 running 状态下的 runner.send 重新落盘为 pending 并写 CLI stdin。
+   */
+  private async deliverRecoveredQueue(id: string): Promise<void> {
+    if (!this.queueStore || this.deliveringQueue.has(id)) return;
+    this.deliveringQueue.add(id);
+    try {
+      let cwd = this.cwdOf.get(id);
+      if (!cwd && this.sessions?.findCwd) {
+        try {
+          cwd = (await this.sessions.findCwd(id)) ?? undefined;
+          if (cwd) this.cwdOf.set(id, cwd);
+        } catch { /* ignore */ }
+      }
+      if (!cwd || !dirExists(cwd)) return;
+      if (this.shuttingDown || this._holdForRestart || this.pendingResume.has(id) || this.compactFlows.has(id)) return;
+      const curRunner = this.runners.get(id);
+      if (curRunner && curRunner.status !== 'idle') return;
+      const config = this.configs?.get(id) ?? { model: 'sonnet', effort: 'medium' };
+      this.flushPersistedQueueBeforeSend(id, cwd, config);
+    } finally {
+      this.deliveringQueue.delete(id);
+    }
+  }
+
+  /** 同步取出磁盘上该会话的 pending/held 消息并按原顺序送入 runner；若中途抛错，未发出的条目写回磁盘 */
+  private flushPersistedQueueBeforeSend(id: string, cwd: string, config: SessionConfig): void {
+    if (!this.queueStore) return;
+    const queued = this.queueStore.read(id).filter((m) => m.state !== 'started');
+    if (queued.length === 0) return;
+    const prevDelivering = this.deliveringQueue.has(id);
+    this.deliveringQueue.add(id);
+    this.queueStore.removeMany(id, new Set(queued.map((m) => m.id)));
+    this.emitQueue(id);
+    let idx = 0;
+    try {
+      for (; idx < queued.length; idx++) {
+        const m = queued[idx]!;
+        this.sendToRunner(id, cwd, m.text, config, { msgId: m.id, mode: m.mode });
+      }
+    } catch (e) {
+      // 将尚未发出的条目写回磁盘，避免丢失
+      const rest: QueuedMessage[] = queued.slice(idx);
+      for (const m of rest) this.queueStore.upsert(id, m);
+      this.emitQueue(id);
+      this.emit(id, { t: 'error', message: e instanceof Error ? e.message : String(e) });
+    } finally {
+      if (!prevDelivering) this.deliveringQueue.delete(id);
+    }
+  }
+
   /**
    * 服务重启后恢复上次执行中的主会话：
    * - waiting-user：不续跑，保留原 inflight 记录（由后续计划/问答恢复逻辑处理）。
    * - 其余阶段：确认 cwd 存在且能拿到会话配置后，按 1 秒间隔错峰自动发续接消息；
+   *   若该会话同时有重启前残留的 pending/held 排队消息，将续接说明与这些消息原文合成一轮发出，发出后从文件删除；
    *   条件不满足（cwd 不存在 / 拿不到配置 / 发送异常）时回退为补记「服务重启中断」stop 并标未读。
    */
   private recoverInterrupted(): void {
@@ -2491,8 +2708,10 @@ export class Manager {
       }
       const delay = delayIndex * RESUME_STAGGER_MS;
       delayIndex++;
+      this.pendingResume.add(id);
       const timer = setTimeout(() => {
         this.resumeTimers.delete(timer);
+        this.pendingResume.delete(id);
         if (this.shuttingDown) return;
         const existing = this.runners.get(id);
         if (existing && existing.status !== 'idle') return;
@@ -2501,11 +2720,20 @@ export class Manager {
           return;
         }
         const latestConfig = this.configs?.get(id) ?? config;
-        const text = resumePromptText(phase, this.collectResumeExtras(id));
+        const queued = this.queueStore?.read(id).filter((m) => m.state !== 'started') ?? [];
+        const extras = [...this.collectResumeExtras(id), ...queued.map((m) => m.text)];
+        const text = resumePromptText(phase, extras);
+        this.resumingSession.add(id);
         try {
           this.sendInternal(id, cwd, text, latestConfig);
+          if (queued.length > 0) {
+            this.queueStore?.removeMany(id, new Set(queued.map((m) => m.id)));
+            this.emitQueue(id);
+          }
         } catch {
           this.fallbackRestartInterrupted(id);
+        } finally {
+          this.resumingSession.delete(id);
         }
       }, delay);
       timer.unref?.();
@@ -2690,6 +2918,7 @@ export class Manager {
     }
     for (const t of this.resumeTimers) clearTimeout(t);
     this.resumeTimers.clear();
+    this.pendingResume.clear();
     this.unsubStops?.();
     this.unsubStops = null;
     try {
@@ -2720,6 +2949,9 @@ export class Manager {
    * 后台委派任务继续跑（后端与 Claude 账号无关），完成通知在会话下次启动时送达。
    */
   async resetAll(timeoutMs = 5000): Promise<void> {
+    for (const [sid, flow] of this.compactFlows) {
+      if (flow.held.length > 0) this.queueStore?.removeMany(sid, new Set(flow.held.map((h) => h.id)));
+    }
     this.compactFlows.clear();
     await this.stopRunners(timeoutMs);
     for (const id of [...this.ctxLive.keys()]) this.cancelLiveContext(id);
@@ -2745,6 +2977,8 @@ export class Manager {
     const rs = [...this.runners.values()].filter((r) => match(r.accountId));
     if (!rs.length) return;
     for (const r of rs) {
+      const flow = this.compactFlows.get(r.sessionId);
+      if (flow?.held.length) this.queueStore?.removeMany(r.sessionId, new Set(flow.held.map((h) => h.id)));
       this.compactFlows.delete(r.sessionId);
       r.shutdown(Math.min(2000, timeoutMs));
     }

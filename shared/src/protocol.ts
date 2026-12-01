@@ -1960,8 +1960,8 @@ export interface QueueItem {
   mode: QueueMode;
   /** 入队时间，毫秒时间戳 */
   at: number;
-  /** compact = 宿主暂存、等压缩完成后再发（还没写给 CLI，可撤回） */
-  held?: 'compact';
+  /** compact = 宿主暂存、等压缩完成后再发；restart = 服务重启排空期间暂存（均未写给 CLI，可撤回） */
+  held?: 'compact' | 'restart';
 }
 
 // ───────────── 委派任务（cosyee MCP 的 delegate 系列工具） ─────────────
