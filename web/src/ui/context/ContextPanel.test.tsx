@@ -617,13 +617,17 @@ describe('ContextPanel 用量与花费', () => {
     expect(section(el).textContent).toContain('价格来自内置价格表');
   });
 
-  it('节标题一律为「用量与花费」，计费口径并入底部价格来源行', () => {
+  it('节标题一律为「用量与花费」，价格来源紧跟标题、下面是每轮花费图，不显示计费口径', () => {
     const el = render(panel({ billing: 'subscription' }));
     expect(section(el).querySelector('.cz-ctx__sub')?.textContent).toBe('用量与花费');
-    expect(section(el).querySelector('.cz-ctx__cost-src')?.textContent).toContain('等价 API 价格 · 价格来自内置价格表');
+    const head = section(el).querySelector('.cz-ctx__cost-top');
+    const src = head?.nextElementSibling;
+    expect(src?.classList.contains('cz-ctx__cost-src')).toBe(true);
+    expect(src?.nextElementSibling?.querySelector('.cz-ctx__cost-svg')).not.toBeNull();
+    expect(section(el).querySelector('.cz-ctx__cost-src')?.textContent).toBe('价格来自内置价格表（暂时取不到官方最新价）');
     act(() => root!.render(panel({ billing: 'thirdParty' })));
     expect(section(el).querySelector('.cz-ctx__sub')?.textContent).toBe('用量与花费');
-    expect(section(el).querySelector('.cz-ctx__cost-src')?.textContent).toContain('按官方价估算 · 价格来自内置价格表');
+    expect(section(el).querySelector('.cz-ctx__cost-src')?.textContent).toBe('价格来自内置价格表（暂时取不到官方最新价）');
     act(() => root!.render(panel({ billing: 'api' })));
     expect(section(el).querySelector('.cz-ctx__cost-src')?.textContent).toBe('价格来自内置价格表（暂时取不到官方最新价）');
   });

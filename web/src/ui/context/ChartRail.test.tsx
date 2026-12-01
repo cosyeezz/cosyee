@@ -46,11 +46,11 @@ describe('ChartRail', () => {
     expect(el.querySelector('[data-testid="crail-cost"]')).not.toBeNull();
   });
 
-  it('订阅账号的花费标题保持「花费」，口径显示在卡片底部', () => {
+  it('订阅账号的花费标题保持「花费」，不显示计费口径', () => {
     const el = render({ billing: 'subscription' });
     const card = el.querySelectorAll('.cz-crail__card')[1]!;
     expect(card.querySelector('h3')!.textContent).toBe('花费');
-    expect(card.querySelector('.cz-ctx__note')?.textContent).toBe('等价 API 价格');
+    expect(card.querySelector('.cz-ctx__note')).toBeNull();
   });
 
   it('有占用数据时最上面是占用：百分比、已用 / 总量、分段条', () => {

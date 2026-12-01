@@ -465,18 +465,10 @@ export function UsageSection({
     warns.push({ key: 'unpriced', text: `${c.unpriced} 次请求的模型不在价格表里（${c.unpricedModels.join('、')}），没有计入` });
   }
 
-  const billingPrefix = c.mixedBilling
-    ? '订阅部分按等价 API 价格'
-    : billing === 'subscription'
-      ? '等价 API 价格'
-      : billing === 'thirdParty'
-        ? '按官方价估算'
-        : null;
   const srcText =
     table.source === 'official' && table.fetchedAt !== null
       ? `价格来自 Anthropic 官方价格页，${formatWhen(table.fetchedAt)} 更新`
       : '价格来自内置价格表（暂时取不到官方最新价）';
-  const footText = billingPrefix ? `${billingPrefix} · ${srcText}` : srcText;
 
   const treeCtx: TreeCtx = {
     open: openNodes,
@@ -516,6 +508,21 @@ export function UsageSection({
           </div>
         )}
       </div>
+      <p className="cz-ctx__note cz-ctx__cost-src">
+        <span>{srcText}</span>
+        {infoTips.length > 0 && (
+          <span
+            className="cz-ctx__info-tip"
+            title={infoTips.join('\n')}
+            aria-label={infoTips.join('；')}
+            tabIndex={0}
+          >
+            <Icon name="info" size={12} />
+          </span>
+        )}
+      </p>
+
+      {!tree.empty && <CostChart turns={c.turns} flow={turns} compactions={compactions} intro={intro} onJump={onJumpTurn} />}
 
       {tree.empty ? (
         <div className="cz-ctx__cache-empty">发送消息后，这里显示这个会话花了多少钱</div>
@@ -588,8 +595,6 @@ export function UsageSection({
               ))}
             </ul>
           )}
-
-          <CostChart turns={c.turns} flow={turns} compactions={compactions} intro={intro} onJump={onJumpTurn} />
         </>
       )}
       {warns.map((n) => (
@@ -597,19 +602,6 @@ export function UsageSection({
           {n.text}
         </p>
       ))}
-      <p className="cz-ctx__note cz-ctx__cost-src">
-        <span>{footText}</span>
-        {infoTips.length > 0 && (
-          <span
-            className="cz-ctx__info-tip"
-            title={infoTips.join('\n')}
-            aria-label={infoTips.join('；')}
-            tabIndex={0}
-          >
-            <Icon name="info" size={12} />
-          </span>
-        )}
-      </p>
     </section>
   );
 }
