@@ -52,7 +52,9 @@ export type IconName =
   // Markdown 编辑器：左右互换、分栏、预览
   | 'swap-h' | 'md-split' | 'md-preview'
   // 图片查看器：缩小、左箭头
-  | 'minus' | 'chevron-left';
+  | 'minus' | 'chevron-left'
+  // 委派任务暂停
+  | 'pause';
 
 export interface IconProps {
   name: IconName;
@@ -452,6 +454,13 @@ const SIMPLE: Record<string, JSX.Element> = {
     <>
       <path d="M1.8 8c1.5-2.9 3.7-4.3 6.2-4.3s4.7 1.4 6.2 4.3c-1.5 2.9-3.7 4.3-6.2 4.3S3.3 10.9 1.8 8z" />
       <circle cx="8" cy="8" r="2" />
+    </>
+  ),
+  // 暂停：圆圈内双竖线
+  pause: (
+    <>
+      <circle cx="8" cy="8" r="6" />
+      <path d="M6.3 5.5v5M9.7 5.5v5" />
     </>
   ),
 };

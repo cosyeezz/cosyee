@@ -211,4 +211,63 @@ describe('SessionDock 子代理行：委派的停止按钮', () => {
     mount(<SessionDock turns={[t([run()])]} sessionKey="s2" />);
     expect(q('.cz-flow__agent-stop')).toBeNull();
   });
+
+  it('resuming 与 paused 独立展示状态文案与动效差异，且仍计为未结束、保留停止按钮', () => {
+    const stop = vi.fn();
+    mount(
+      <DelegateContext.Provider value={{ stop }}>
+        <SessionDock
+          turns={[
+            t([
+              run({ toolUseId: 'R', delegateState: 'resuming', title: '续跑任务' }),
+              run({ toolUseId: 'P', delegateState: 'paused', title: '暂停任务' }),
+              run({ toolUseId: 'D1', status: 'done', title: '已完成任务' }),
+            ]),
+          ]}
+          sessionKey="s-rp"
+        />
+      </DelegateContext.Provider>,
+    );
+    // 1/3 已完成，resuming 和 paused 都计为未结束
+    expect(q('.cz-flow__agents-head')!.textContent).toContain('3 个子代理执行中 1/3');
+    const resumingRow = document.querySelector('[data-delegate-state="resuming"]')!;
+    const pausedRow = document.querySelector('[data-delegate-state="paused"]')!;
+    expect(resumingRow.textContent).toContain('重启后续跑中');
+    expect(resumingRow.querySelector('.cz-agent-icon--resuming')).not.toBeNull();
+    expect(resumingRow.querySelector('.cz-flow__agent-stop')).not.toBeNull();
+
+    expect(pausedRow.textContent).toContain('已暂停，重启后续跑');
+    expect(pausedRow.querySelector('.cz-agent-icon--paused')).not.toBeNull();
+    expect(pausedRow.querySelector('.cz-st-paused')).not.toBeNull();
+    expect(pausedRow.querySelector('.cz-flow__agent-stop')).not.toBeNull();
+
+    // 全部未结束均为 paused 时，面板标题显示已暂停且图标静止
+    mount(
+      <DelegateContext.Provider value={{ stop }}>
+        <SessionDock
+          turns={[t([run({ toolUseId: 'P', delegateState: 'paused', title: '暂停任务' })])]}
+          sessionKey="s-p-only"
+        />
+      </DelegateContext.Provider>,
+    );
+    expect(q('.cz-flow__agents-head')!.textContent).toContain('1 个子代理已暂停 0/1');
+    expect(q('.cz-ss-agent.is-still')).not.toBeNull();
+  });
+
+  it('SubagentOverlay 对 resuming / paused 展示对应状态文案并保留停止按钮', () => {
+    const onStop = vi.fn();
+    mount(
+      <SubagentOverlay
+        run={run({ toolUseId: 'P', delegateState: 'paused' })}
+        onClose={() => {}}
+        delegates={[job({ toolUseId: 'P', state: 'paused' })]}
+        onDelegateStop={onStop}
+      />,
+    );
+    expect(q('.cz-flow__panel-head')!.textContent).toContain('已暂停，重启后续跑');
+    expect(q('.cz-subdock__meta')!.textContent).toContain('已暂停，重启后续跑');
+    const stopBtn = [...document.querySelectorAll<HTMLElement>('.cz-flow__head-btn')].find((b) => b.textContent?.includes('停止'))!;
+    act(() => stopBtn.click());
+    expect(onStop).toHaveBeenCalledWith('P');
+  });
 });

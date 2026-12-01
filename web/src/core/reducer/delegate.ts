@@ -3,7 +3,8 @@
 // （resolveRun 把旧轮的子代理复制进当前轮），所以按 toolUseId 更新所有轮里的同名运行。
 // 对外函数都是不可变更新：没变化的轮 / 运行保持原引用。
 
-import type { CachePoint, DelegateJobInfo, DelegateNotification, SubagentRun, Turn } from '@cosyee/shared';
+import type { CachePoint, DelegateJobInfo, DelegateJobState, DelegateNotification, SubagentRun, Turn } from '@cosyee/shared';
+import '../delegateState';
 import { cloneTurn, finishTurn, isActive, runningBgDelegates, syncTurnBgTasks, type ConvState } from './core';
 import { mergeCachePoints } from './cacheHit';
 
@@ -17,23 +18,27 @@ interface Settle {
   /** 回答为空时用它补；空串表示不补 */
   answer: string;
   reason?: string;
+  /** stopped 落定到 status='done' 时保留细化状态，供卡片区分已停止与已完成 */
+  delegateState?: DelegateJobState;
 }
 
 const isDelegate = (r: SubagentRun): boolean => r.delegate === true;
 
 /**
- * 停止 → done（回答带前缀）；其它按字面。text 为空时 answer 为空（不覆盖已有内容）。
+ * 停止 → done（回答带前缀，delegateState='stopped'）；其它按字面。text 为空时 answer 为空（不覆盖已有内容）。
  * fill：回答为空时是否仍要给「已停止」留个标记（快照用；完成通知的结果为空就不动回答）
  */
 function settleOf(state: 'done' | 'error' | 'stopped', text: string, error?: string, fill = false): Settle {
   if (state === 'error') return { status: 'error', answer: text, reason: error || '出错了' };
-  if (state === 'stopped') return { status: 'done', answer: text ? STOPPED_PREFIX + text : fill ? STOPPED_PREFIX : '' };
+  if (state === 'stopped') return { status: 'done', answer: text ? STOPPED_PREFIX + text : fill ? STOPPED_PREFIX : '', delegateState: 'stopped' };
   return { status: 'done', answer: text };
 }
 
 /** 在克隆出来的运行上落定结果（原地修改，调用方保证传入的是副本）。overwrite：用 answer 覆盖已有回答（完成通知的最终结果优先） */
 function settle(run: SubagentRun, st: Settle, now: number, overwrite: boolean): void {
   run.status = st.status;
+  if (st.delegateState) run.delegateState = st.delegateState;
+  else delete run.delegateState;
   if (st.answer && (overwrite || !run.turn.answer.trim())) run.turn.answer = st.answer;
   finishTurn(run.turn, st.status, now, st.status === 'error' ? st.reason : undefined);
 }
@@ -41,6 +46,7 @@ function settle(run: SubagentRun, st: Settle, now: number, overwrite: boolean): 
 /** 运行是否已经处在目标状态（避免无谓的克隆 / 重复刷新） */
 function settled(run: SubagentRun, st: Settle, overwrite: boolean): boolean {
   if (run.status !== st.status || run.turn.status !== st.status) return false;
+  if (run.delegateState !== st.delegateState) return false;
   return !(st.answer && (overwrite || !run.turn.answer.trim()) && run.turn.answer !== st.answer);
 }
 
@@ -94,10 +100,14 @@ export function applyDelegates(s: ConvState, jobs: DelegateJobInfo[], now: numbe
     }
     const bg = job.background && !run.background;
     if (job.state === 'running' || job.state === 'resuming' || job.state === 'paused') {
-      // 前台调用不「复活」（主轮中断时它已被收尾为出错）；后台任务（含 delegate_send 续跑）才回到运行中
-      if ((run.status === 'running' && !bg) || !job.background) return run;
+      // 前台调用不「复活」（主轮中断时它已被收尾为出错）；后台任务（含 delegate_send 续跑）才回到未结束态
+      if (!job.background && run.status !== 'running') return run;
+      const nextDelegateState: DelegateJobState | undefined = job.state === 'running' ? undefined : job.state;
+      if (run.status === 'running' && run.delegateState === nextDelegateState && !bg) return run;
       const c: SubagentRun = { ...run, background: job.background || run.background, turn: cloneTurn(run.turn) };
       c.status = 'running';
+      if (nextDelegateState) c.delegateState = nextDelegateState;
+      else delete c.delegateState;
       c.turn.status = 'running';
       delete c.turn.endedAt;
       delete c.turn.reason;

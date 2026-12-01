@@ -5,16 +5,15 @@ import type {
   AccountEntry, ApiModelMap, CliModelCost, DelegateJobInfo, PriceTable,
   SubagentAccountOption, SubagentConfig, SubagentRun, UsageBilling,
 } from '@cosyee/shared';
-import { Icon, type IconName } from '../icons/Icon';
+import { Icon } from '../icons/Icon';
 import { useMorph } from '../motion/morph';
+import { isDelegateUnfinished, resolveDelegateState } from '../../core/delegateState';
 import { ConversationView } from './ConversationView';
 import { SessionDock } from './SessionDock';
+import { DELEGATE_BADGE_STATE, DELEGATE_ICON, DELEGATE_ICON_CLASS, DELEGATE_TITLE_CLASS } from './SubagentList';
 import { SubagentStatsDock } from './SubagentStatsDock';
-import { SUBAGENT_TITLE_CLASS } from './TurnView';
 import './status.css';
 import './flow.css';
-
-const STATUS_ICON: Record<SubagentRun['status'], IconName> = { running: 'agent-running', done: 'done', error: 'error' };
 
 export interface SubagentOverlayProps {
   run: SubagentRun | null;
@@ -52,9 +51,12 @@ function OverlayPanel({
   delegates,
   onDelegateStop,
 }: SubagentOverlayProps & { run: SubagentRun }) {
-  // 运行中的委派任务（有对应的任务快照）才能停止
+  // 未结束的委派任务（running / resuming / paused 且有任务快照）才能停止
   const job = run.delegate === true ? delegates?.find((j) => j.toolUseId === run.toolUseId) : undefined;
-  const canStop = run.status === 'running' && !!job && !!onDelegateStop;
+  const state = resolveDelegateState(run, job);
+  const unfinished = isDelegateUnfinished(state);
+  const stateBadge = DELEGATE_BADGE_STATE[state];
+  const canStop = unfinished && !!job && !!onDelegateStop;
   const scrimRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLElement>(null);
   const turns = useMemo(() => [run.turn], [run.turn]);
@@ -87,12 +89,17 @@ function OverlayPanel({
     >
       <aside ref={panelRef} className="cz-flow__panel" role="dialog" aria-modal="true" aria-label={run.title}>
         <header className="cz-flow__panel-head">
-          <Icon name={STATUS_ICON[run.status]} size={18} />
+          <Icon name={DELEGATE_ICON[state]} size={18} className={DELEGATE_ICON_CLASS[state]} />
           <div className="cz-flow__panel-title">
             <span className="cz-flow__panel-name" title={run.title}>
-              <span className={SUBAGENT_TITLE_CLASS[run.status]}>{run.title}</span>
+              <span className={DELEGATE_TITLE_CLASS[state]}>{run.title}</span>
             </span>
           </div>
+          {stateBadge && (
+            <span className={`cz-flow__ptag cz-flow__agent-state cz-flow__agent-state--${state}`}>
+              {stateBadge}
+            </span>
+          )}
           {canStop && (
             <button type="button" className="cz-flow__head-btn" onClick={() => onDelegateStop!(run.toolUseId)} title="停止这个委派任务">
               <Icon name="stop" size={12} />

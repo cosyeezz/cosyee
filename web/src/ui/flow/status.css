@@ -23,6 +23,7 @@
 @keyframes cz-st-sweep { from { background-position: 100% 0; } to { background-position: 0 0; } }
 .cz-st-done { color: var(--tk-ok); animation: cz-st-in .5s ease-out both; }
 .cz-st-error { color: var(--tk-err); animation: cz-st-in .5s ease-out both; }
+.cz-st-paused { color: var(--text-2); }
 .cz-st-stopped { opacity: .62; }
 @keyframes cz-st-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
 

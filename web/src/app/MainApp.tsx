@@ -2,10 +2,12 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   BUILTIN_PRICES, hasModelMapping, normalizeDisabledAgents,
-  type Account, type AccountList, type Attachment, type Bootstrap, type BrowserPickResult, type CachePoint, type CliModelList, type DelegateBackendId, type DelegateJobInfo, type DelegateRunRoute, type DeletedSession, type PendingPrompt, type PriceTable, type PromptReply, type QueueMode, type ReplySource,
+  type Account, type AccountList, type Attachment, type Bootstrap, type BrowserPickResult, type CachePoint, type CliModelList, type DelegateBackendId, type DelegateJobInfo, type DelegateRunRoute, type DeletedSession, type DrainStateView, type PendingPrompt, type PriceTable, type PromptReply, type QueueMode, type ReplySource,
   type EvolveTarget, type SessionConfig, type SessionSummary, type SessionUsage, type SkillMode, type SubagentCost, type SubagentRun, type ToolStats, type Workspace, type Turn,
 } from '@cosyee/shared';
 import { api, socket } from '../core/api';
+import { DrainContext, IDLE_DRAIN_STATE, normalizeDrainState } from '../core/drain';
+import { DrainBanner } from '../ui/app/DrainBanner';
 import { upgradeToHttps } from '../core/speech/https';
 import * as call from '../core/speech/call';
 import { CallBar } from '../ui/call/CallBar';
@@ -172,6 +174,7 @@ export function MainApp() {
     return () => window.removeEventListener('cosyee:back', onBack);
   }, [termPrefs.open, closeTerminal]);
   const [config, setConfig] = useState<SessionConfig>(FALLBACK_CONFIG);
+  const [drainState, setDrainState] = useState<DrainStateView>(IDLE_DRAIN_STATE);
   const [openSub, setOpenSub] = useState<{ turnId: string; toolUseId: string } | null>(null);
   const [loadedSub, setLoadedSub] = useState<SubagentRun | null>(null);
   const [ctxLoading, setCtxLoading] = useState(false);
@@ -493,17 +496,24 @@ export function MainApp() {
       // 多窗口同步：任一窗口改了子代理设置 / 代理类型开关 / 后端可用性变化时刷新子代理和账号菜单
       refreshSubagents();
       setAccountVersion((v) => v + 1);
+    } else if (m.t === 'drain.state') {
+      setDrainState(normalizeDrainState(m.state));
     } else if (m.t === 'error') flash(m.message);
   }), [cwd, loadSessions, loadPins, refreshSidebar, refreshSubagents, flash]);
 
-  // 断线重连（后端重启、电脑休眠唤醒等）：断线期间错过的列表变化与子代理可用性全部重读
+  // 断线重连（后端重启、电脑休眠唤醒等）：断线期间错过的列表变化与子代理可用性全部重读；
+  // 服务端只在 active 时给新连接补发 drain.state，重连后先重置为 idle
   useEffect(() => socket.onReconnect(() => {
+    setDrainState(IDLE_DRAIN_STATE);
     refreshSidebar();
     refreshSubagents();
   }), [refreshSidebar, refreshSubagents]);
 
-  // WebSocket 连接状态（断线时在界面上提示，避免消息默默排队、用户以为发不了）
-  useEffect(() => socket.onConnChange(setWsConnected), []);
+  // WebSocket 连接状态（断线时在界面上提示，避免消息默默排队、用户以为发不了；断线后排空横幅由断线提示接管）
+  useEffect(() => socket.onConnChange((connected) => {
+    setWsConnected(connected);
+    if (!connected) setDrainState(IDLE_DRAIN_STATE);
+  }), []);
 
   // ───────────── 当前会话派生数据 ─────────────
 
@@ -1675,6 +1685,7 @@ export function MainApp() {
         billing={billing}
         onJumpTurn={jumpToTurn}
       />
+      <DrainBanner state={drainState} hidden={!wsConnected} />
       {!wsConnected && <div className="cz-app__notice cz-app__notice--warn" role="status">连接已断开，正在重连…</div>}
       {notice && <div className="cz-app__notice" role="status">{notice}</div>}
       <div className="cz-app__composer" ref={composerWrapRef}>
@@ -1747,6 +1758,7 @@ export function MainApp() {
   );
 
   return (
+    <DrainContext.Provider value={drainState}>
     <FilesContext.Provider value={filesApi}>
     <FlowMetaContext.Provider value={flowMeta}>
     <DelegateContext.Provider value={delegateActions}>
@@ -1949,5 +1961,6 @@ export function MainApp() {
     </DelegateContext.Provider>
     </FlowMetaContext.Provider>
     </FilesContext.Provider>
+    </DrainContext.Provider>
   );
 }

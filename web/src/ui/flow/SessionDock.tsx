@@ -2,6 +2,7 @@
 // 每个面板各自：进行中展开，交付后收起成标题行（点标题行可再开合）；切换会话（sessionKey 变化）时通过 key 复位。
 import { memo, useId, useMemo, useState, type ReactNode } from 'react';
 import type { Turn } from '@cosyee/shared';
+import { resolveDelegateState } from '../../core/delegateState';
 import { useFlowMeta } from './flowContext';
 import { subagentProgress } from './format';
 import { McpList } from './McpPanel';
@@ -67,17 +68,21 @@ export const SessionDock = memo(function SessionDock({ turns, sessionKey, onOpen
 
   const skillLoading = hasSkills && skillGroups.some((g) => g.status === 'loading');
   const mcpRunning = hasMcp && activity.mcp.some((g) => g.running);
+  const unfinishedRuns = activity.runs.filter((a) => a.run.status === 'running');
+  const allUnfinishedPaused = unfinishedRuns.length > 0 && unfinishedRuns.every((a) => resolveDelegateState(a.run) === 'paused');
 
   return (
     <div className="cz-dock" key={sessionKey ?? ''}>
       {hasRuns && (
         <DockPanel
-          icon={<AgentIcon size={18} className={subProg.allDone ? 'is-still' : undefined} />}
-          busy={!subProg.allDone}
+          icon={<AgentIcon size={18} className={subProg.allDone || allUnfinishedPaused ? 'is-still' : undefined} />}
+          busy={!subProg.allDone && !allUnfinishedPaused}
           label={
             subProg.allDone
               ? `${subProg.total} 个子代理已完成`
-              : `${subProg.total} 个子代理执行中 ${subProg.finished}/${subProg.total}`
+              : allUnfinishedPaused
+                ? `${subProg.total} 个子代理已暂停 ${subProg.finished}/${subProg.total}`
+                : `${subProg.total} 个子代理执行中 ${subProg.finished}/${subProg.total}`
           }
           live={activity.live.runs}
         >

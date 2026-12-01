@@ -7,17 +7,12 @@ import {
   type PriceTable, type SubagentAccountOption, type SubagentConfig, type SubagentRun,
   type Turn, type UsageBilling, type UsageTrack,
 } from '@cosyee/shared';
+import { DELEGATE_STATE_LABEL, isDelegateUnfinished, resolveDelegateState } from '../../core/delegateState';
 import { Chevron } from '../context/Fold';
 import { UsageBoard } from '../context/UsageBoard';
 import { resolveSubagentContextWindow } from '../context/usageStats';
 import { effortText, formatDuration, prettyModel, runParams } from './format';
 import './SubagentStatsDock.css';
-
-const STATUS_LABEL: Record<SubagentRun['status'], string> = {
-  running: '执行中',
-  done: '已完成',
-  error: '出错',
-};
 
 export const BACKEND_LABEL: Record<DelegateBackendId, string> = {
   claude: 'Claude',
@@ -169,16 +164,18 @@ export function SubagentStatsDock({
 }: SubagentStatsDockProps) {
   const [open, setOpen] = useState(defaultOpen);
   const bodyId = useId();
-  const running = run.status === 'running';
+  const state = resolveDelegateState(run, job);
+  const unfinished = isDelegateUnfinished(state);
+  const ticking = state === 'running' || state === 'resuming';
 
-  // 运行中每秒刷新耗时
+  // 运行中 / 续跑中每秒刷新耗时；暂停时静止
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    if (!running) return;
+    if (!ticking) return;
     setNow(Date.now());
     const id = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(id);
-  }, [running]);
+  }, [ticking]);
 
   const params = runParams(run, subagents);
   const points = run.cache ?? [];
@@ -207,7 +204,7 @@ export function SubagentStatsDock({
   const fallback = resolveSubagentFallback({ run, subagentAccounts });
   const startedAt = job?.startedAt ?? (run.turn.startedAt > 0 ? run.turn.startedAt : undefined);
   const endedAt = job?.endedAt ?? run.turn.endedAt;
-  const durationMs = startedAt != null ? (running ? Math.max(0, now - startedAt) : endedAt != null ? Math.max(0, endedAt - startedAt) : null) : null;
+  const durationMs = startedAt != null ? (unfinished ? Math.max(0, now - startedAt) : endedAt != null ? Math.max(0, endedAt - startedAt) : null) : null;
 
   const metaItems = [
     prettyModel(params.model),
@@ -215,9 +212,9 @@ export function SubagentStatsDock({
     accountText,
     `${points.length} 次请求`,
     durationMs !== null ? formatDuration(durationMs) : '',
-    STATUS_LABEL[run.status],
+    DELEGATE_STATE_LABEL[state],
     run.subagentType,
-    run.background && running ? '后台' : '',
+    run.background && unfinished ? '后台' : '',
     job && job.pending > 0 ? `排队 ${job.pending} 条` : '',
   ].filter(Boolean);
 
@@ -268,7 +265,11 @@ export function SubagentStatsDock({
               />
             ) : (
               <div className="cz-subdock__empty">
-                {running ? '等待首次模型请求后显示用量统计…' : '暂无用量统计数据'}
+                {state === 'paused'
+                  ? '任务已暂停，服务重启后将继续执行'
+                  : ticking
+                    ? '等待首次模型请求后显示用量统计…'
+                    : '暂无用量统计数据'}
               </div>
             )}
           </div>

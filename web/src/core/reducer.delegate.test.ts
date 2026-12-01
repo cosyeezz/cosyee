@@ -249,6 +249,37 @@ describe('applyDelegates：任务快照', () => {
     const x = applyDelegates(s, [job({ state: 'done', tail: 'x' })], NOW);
     expect(applyDelegates(x, [job({ state: 'done', tail: 'x' })], NOW)).toBe(x);
   });
+
+  it('resuming / paused 独立写入 delegateState，同时保持 status=running（未结束）语义，并支持状态流转与幂等', () => {
+    const s0 = launchedAndDone();
+    const paused = applyDelegates(s0, [job({ state: 'paused' })], NOW);
+    expect(runOf(paused)).toMatchObject({ status: 'running', delegateState: 'paused' });
+    expect(applyDelegates(paused, [job({ state: 'paused' })], NOW)).toBe(paused);
+
+    const resuming = applyDelegates(paused, [job({ state: 'resuming' })], NOW);
+    expect(runOf(resuming)).toMatchObject({ status: 'running', delegateState: 'resuming' });
+    expect(applyDelegates(resuming, [job({ state: 'resuming' })], NOW)).toBe(resuming);
+
+    const backRunning = applyDelegates(resuming, [job({ state: 'running' })], NOW);
+    expect(runOf(backRunning).status).toBe('running');
+    expect(runOf(backRunning).delegateState).toBeUndefined();
+
+    const stopped = applyDelegates(resuming, [job({ state: 'stopped', tail: '中止' })], NOW);
+    expect(runOf(stopped)).toMatchObject({ status: 'done', delegateState: 'stopped' });
+    expect(applyDelegates(stopped, [job({ state: 'stopped', tail: '中止' })], NOW)).toBe(stopped);
+
+    const finished = applyDelegates(resuming, [job({ state: 'done', tail: '完成' })], NOW);
+    expect(runOf(finished).status).toBe('done');
+    expect(runOf(finished).delegateState).toBeUndefined();
+  });
+
+  it('前台运行中的委派也可更新 paused / resuming，但已结束的前台任务不会复活', () => {
+    const fgRunning = play([user('x'), call()]);
+    const fgPaused = applyDelegates(fgRunning, [job({ state: 'paused', background: false })], NOW);
+    expect(runOf(fgPaused)).toMatchObject({ status: 'running', delegateState: 'paused' });
+    const fgDone = play([user('x'), call(), result('结果'), done]);
+    expect(applyDelegates(fgDone, [job({ state: 'resuming', background: false })], NOW)).toBe(fgDone);
+  });
 });
 
 describe('后台委派：完成通知', () => {
