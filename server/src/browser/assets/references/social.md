@@ -211,6 +211,7 @@ EOF
 - **打开详情页**：
   - 点击卡片会在**当前标签页打开页内弹层**，URL 变为追加 `&modal_id=<aweme_id>`，视频正常渲染。
   - 直接 `{{W}} tab new "https://www.douyin.com/video/<aweme_id>"` 也能正常打开独立视频页并播放（已实测验证）。
+- **用户自己的观看历史**（用户说「我最近看的某个视频」时）：`{{W}} tab new "https://www.douyin.com/user/self?showTab=record"`，等约 4 秒后用 `eval` 收集 `a[href*="/video/"], a[href*="/note/"]` 的链接与 `innerText`（文字含点赞数和标题），按关键词匹配即可，最近看的排在最前；不需要走搜索流程（已实测验证）。
 - **未登录影响**：本次在已登录态下实测，未登录访问搜索结果页通常更容易弹出登录框或滑块验证（未实测）。
 
 ---
