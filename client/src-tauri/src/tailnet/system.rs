@@ -666,20 +666,63 @@ pub fn start_login(l: &Layout) -> Result<Option<String>, String> {
     std::thread::spawn(move || {
         let _ = child.wait();
     });
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut out: Vec<String> = Vec::new();
+    let mut exited = false;
+    let began = std::time::Instant::now();
+    let deadline = began + LOGIN_WAIT;
+    let mut next_poll = began + Duration::from_secs(3);
     while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
-        match rx.recv_timeout(left) {
+        match rx.recv_timeout(left.min(Duration::from_millis(500))) {
             Ok(line) => {
                 if let Some(u) = extract_auth_url(&line) {
                     return Ok(Some(u));
                 }
+                let t = line.trim();
+                if !t.is_empty() {
+                    out.push(t.to_string());
+                }
             }
-            // 两个管道都关了：login 已结束（已登录时直接返回）
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(_) => break,
+            // 两个管道都关了：login 已结束（已登录时直接返回；出错时错误在 out 里）
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                exited = true;
+                break;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        // 输出里没给链接时，守护进程状态里也可能已经有了
+        if std::time::Instant::now() >= next_poll {
+            next_poll = std::time::Instant::now() + Duration::from_secs(3);
+            if let Some(u) = daemon_status(l).and_then(|s| s.auth_url) {
+                return Ok(Some(u));
+            }
         }
     }
-    Ok(daemon_status(l).and_then(|s| s.auth_url))
+    let st = daemon_status(l);
+    login_outcome(st.as_ref(), exited, &out)
+}
+
+/// `tailscale login` 等多久还没拿到链接就算失败（控制服务器慢时第一次要十几秒）
+const LOGIN_WAIT: Duration = Duration::from_secs(45);
+
+/// 没从输出里拿到链接时的结论：有链接 → 返回；已连上 → 无需登录；否则报错（带上命令的输出）。
+pub fn login_outcome(st: Option<&DaemonStatus>, exited: bool, out: &[String]) -> Result<Option<String>, String> {
+    if let Some(u) = st.and_then(|s| s.auth_url.clone()) {
+        return Ok(Some(u));
+    }
+    if st.is_some_and(|s| s.backend_state == "Running") {
+        return Ok(None);
+    }
+    let state = st.map(|s| s.backend_state.as_str()).filter(|s| !s.is_empty()).unwrap_or("未知");
+    let tail: Vec<&str> = out.iter().rev().take(3).rev().map(String::as_str).collect();
+    let detail = if tail.is_empty() { String::new() } else { format!("：{}", tail.join(" / ")) };
+    if exited {
+        Err(format!("登录失败（状态 {state}）{detail}"))
+    } else {
+        Err(format!(
+            "{} 秒内没拿到登录链接（状态 {state}）{detail}。多半是系统服务连不上 Tailscale 控制服务器（controlplane.tailscale.com）",
+            LOGIN_WAIT.as_secs()
+        ))
+    }
 }
 
 // ───────────────────── 节点管理（7879 /manage/v1/tailnet/*） ─────────────────────
@@ -1074,7 +1117,7 @@ pub async fn tailnet_system_login(app: tauri::AppHandle) -> Result<SystemLoginRe
         if daemon_status(&l).is_none() {
             return Err("系统级 Tailscale 服务没有运行".into());
         }
-        let url = start_login(&l)?;
+        let url = start_login(&l).inspect_err(|e| mgr.log(format!("系统级 Tailscale 登录：{e}")))?;
         if url.is_some() {
             mgr.log("已生成系统级 Tailscale 登录链接");
         }
@@ -1238,6 +1281,22 @@ mod tests {
             Some("https://login.tailscale.com/a/1f2e3d4c")
         );
         assert_eq!(extract_auth_url("Success."), None);
+    }
+
+    #[test]
+    fn login_outcome_never_claims_logged_in_wrongly() {
+        let st = |state: &str, url: Option<&str>| DaemonStatus {
+            backend_state: state.into(),
+            auth_url: url.map(str::to_string),
+            ..Default::default()
+        };
+        assert_eq!(login_outcome(Some(&st("NeedsLogin", Some("https://login.tailscale.com/a/x"))), true, &[]), Ok(Some("https://login.tailscale.com/a/x".into())));
+        assert_eq!(login_outcome(Some(&st("Running", None)), true, &[]), Ok(None));
+        let e = login_outcome(Some(&st("NeedsLogin", None)), true, &["Access denied: profile access denied".into()]).unwrap_err();
+        assert!(e.contains("NeedsLogin") && e.contains("Access denied"), "{e}");
+        let e = login_outcome(Some(&st("NoState", None)), false, &[]).unwrap_err();
+        assert!(e.contains("controlplane.tailscale.com"), "{e}");
+        assert!(login_outcome(None, true, &[]).is_err());
     }
 
     #[test]
