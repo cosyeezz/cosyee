@@ -323,6 +323,11 @@ interface TokenSplit {
   output: number;
 }
 
+/** 单次请求用量记录（含是否仍为轮内估算，同 id 后到的点会覆盖） */
+interface UsagePoint extends TokenSplit {
+  estimated: boolean;
+}
+
 const splitSum = (t: TokenSplit): number => t.input + t.cacheRead + t.cacheWrite + t.output;
 
 /**
@@ -347,6 +352,8 @@ interface RunStats extends Partial<TokenSplit> {
   durationMs: number;
   /** 有逐次用量时 = 四项之和，否则取后端返回的整轮合计 */
   totalTokens?: number;
+  /** 本次运行里还有未定稿的估算点且 output 合计为 0（部分后端只在轮结束时才回报 output） */
+  outputPending?: boolean;
   /** 这次运行配置的路线没能开始、换了默认重跑：给主代理看的说明 */
   fallback?: string;
   /** 运行出错 / 被停止时还没发出去的追加消息（delegate_send 排队或 steer 的） */
@@ -484,7 +491,13 @@ function handbackFooter(conv: string | null, stats?: RunStats, files?: readonly 
     if (stats.input !== undefined) u.push(`input_tokens: ${stats.input}`);
     if (stats.cacheRead !== undefined) u.push(`cache_read_tokens: ${stats.cacheRead}`);
     if (stats.cacheWrite !== undefined) u.push(`cache_write_tokens: ${stats.cacheWrite}`);
-    if (stats.output !== undefined) u.push(`output_tokens: ${stats.output}`);
+    if (stats.output !== undefined) {
+      u.push(
+        stats.outputPending
+          ? 'output_tokens: not reported yet (this backend reports output only when a turn finishes)'
+          : `output_tokens: ${stats.output}`,
+      );
+    }
     if (stats.totalTokens !== undefined) u.push(`total_tokens: ${stats.totalTokens}`);
     u.push(`tool_uses: ${stats.toolUses}`);
     u.push(`duration_ms: ${stats.durationMs}`);
@@ -642,7 +655,7 @@ interface Job {
   toolCalls: number;
   totalTokens: number | undefined;
   /** 本次运行的逐次请求用量，按点 id 记：同 id 重发（流式补全、估算值换精确值）是覆盖，不重复累计 */
-  usagePoints: Map<string, TokenSplit>;
+  usagePoints: Map<string, UsagePoint>;
   /** usagePoints 的合计；还没有任何 token 数据时为 null */
   usageSum: TokenSplit | null;
   /** 本次运行已经提醒过的阈值档 */
@@ -2035,11 +2048,20 @@ export class DelegateJobs {
   }
 
   private statsOf(job: Job, endedAt: number): RunStats {
+    let outputPending = false;
+    if (job.usageSum && job.usageSum.output === 0) {
+      for (const p of job.usagePoints.values()) {
+        if (p.estimated) {
+          outputPending = true;
+          break;
+        }
+      }
+    }
     return {
       toolUses: job.toolCalls,
       durationMs: Math.max(0, endedAt - job.startedAt),
       ...(job.usageSum
-        ? { ...job.usageSum, totalTokens: splitSum(job.usageSum) }
+        ? { ...job.usageSum, totalTokens: splitSum(job.usageSum), ...(outputPending ? { outputPending: true } : {}) }
         : job.totalTokens !== undefined
           ? { totalTokens: job.totalTokens }
           : {}),
@@ -2052,11 +2074,12 @@ export class DelegateJobs {
   private addUsage(job: Job, p: CachePoint): void {
     const n = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
     const old = job.usagePoints.get(p.id);
-    const next: TokenSplit = {
+    const next: UsagePoint = {
       input: n(p.input),
       cacheRead: n(p.read),
       cacheWrite: n(p.create),
       output: Math.max(old?.output ?? 0, n(p.output)),
+      estimated: p.estimated === true,
     };
     if (!old && splitSum(next) === 0) return;
     job.usagePoints.set(p.id, next);

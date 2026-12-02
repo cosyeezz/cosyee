@@ -1386,6 +1386,41 @@ describe('DelegateJobs', () => {
     await jobs.callTool('delegate', { description: 'old', prompt: 'p3', conversation_id: oldCid, run_in_background: false }, ctx, 't3', new AbortController().signal);
     expect(calls[2]!.accountId).toBe('default');
   });
+
+  it('用量页脚：只有轮内估算点（output=0）就中途停止时说明未结算；同 id 非估算点替换后正常显示数字', async () => {
+    // 1) 只有估算点，中途 delegate_stop → 不写 output_tokens: 0，而写未结算说明
+    const s1 = setup();
+    await s1.bg();
+    const id1 = s1.jobs.list()[0]!.conversationId;
+    await until(() => s1.calls.length === 1);
+    s1.calls[0]!.o.onUsage?.({ id: 'u1', turn: 1, input: 1200, create: 0, read: 0, rate: 0, output: 0, estimated: true }, null);
+    const stoppedText = text(await s1.tool('delegate_stop', { conversation_id: id1 }));
+    expect(stoppedText).toContain('input_tokens: 1200');
+    expect(stoppedText).not.toContain('output_tokens: 0');
+    expect(stoppedText).toContain('output_tokens: not reported yet (this backend reports output only when a turn finishes)');
+
+    // 2) 估算点被同 id 非估算点替换（output > 0）→ 正常显示数字
+    const s2 = setup();
+    await s2.bg();
+    await until(() => s2.calls.length === 1);
+    s2.calls[0]!.o.onUsage?.({ id: 'u1', turn: 1, input: 1200, create: 0, read: 0, rate: 0, output: 0, estimated: true }, null);
+    s2.calls[0]!.o.onUsage?.({ id: 'u1', turn: 1, input: 800, create: 0, read: 400, rate: 33.3, output: 320 }, null);
+    s2.calls[0]!.finish('完成');
+    await until(() => s2.finished.length === 1);
+    expect(s2.finished[0]!.result).toContain('output_tokens: 320');
+    expect(s2.finished[0]!.result).not.toContain('not reported yet');
+
+    // 3) 估算点被同 id 非估算点替换（即使 output 仍为 0）→ 已定稿，正常显示 output_tokens: 0
+    const s3 = setup();
+    await s3.bg();
+    await until(() => s3.calls.length === 1);
+    s3.calls[0]!.o.onUsage?.({ id: 'u1', turn: 1, input: 500, create: 0, read: 0, rate: 0, output: 0, estimated: true }, null);
+    s3.calls[0]!.o.onUsage?.({ id: 'u1', turn: 1, input: 500, create: 0, read: 0, rate: 0, output: 0 }, null);
+    s3.calls[0]!.finish('完成');
+    await until(() => s3.finished.length === 1);
+    expect(s3.finished[0]!.result).toContain('output_tokens: 0');
+    expect(s3.finished[0]!.result).not.toContain('not reported yet');
+  });
 });
 
 describe('AcpProgress', () => {
