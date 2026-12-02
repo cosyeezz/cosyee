@@ -199,7 +199,7 @@ const DROP_SYSTEM_SUBTYPES = new Set(['session_context', 'prompt_snapshot']);
 const ENTRY_KEEP = [
   'type', 'uuid', 'parentUuid', 'logicalParentUuid', 'timestamp',
   'sourceToolUseID', 'subtype', 'compactMetadata', 'compact_metadata', 'durationMs',
-  'point', 'window',
+  'point', 'window', 'parent_tool_use_id',
 ] as const;
 /** 仅在值为 true 时保留的布尔标记（省略 false 可省掉每条重复的 "isSidechain":false 等） */
 const ENTRY_TRUE_FLAGS = ['isSidechain', 'isMeta', 'isCompactSummary', 'isApiErrorMessage'] as const;
