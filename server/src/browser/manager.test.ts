@@ -4,8 +4,19 @@ import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocketServer } from 'ws';
-import { BrowserManager, DEFAULT_PROFILE, agentProfilePath, normalizeProfileName } from './manager.js';
+import {
+  BrowserManager,
+  DEFAULT_PROFILE,
+  agentBrowserEnv,
+  agentProfilePath,
+  findForeignProfileKillTargets,
+  isProfileInUseError,
+  normalizeProfileName,
+  readDaemonPid,
+  type BrowserExecDeps,
+} from './manager.js';
 import type { BrowserInstall } from './install.js';
+import type { ProcessInfo } from '../claude/bin.js';
 
 describe('内置浏览器身份', () => {
   let dir: string;
@@ -174,5 +185,233 @@ describe('agentProfilePath', () => {
   it('Windows 上转成正斜杠，和包装脚本传的 --profile 逐字一致', () => {
     expect(agentProfilePath('C:\\Users\\a\\.cosyee\\browser\\profile', 'win32')).toBe('C:/Users/a/.cosyee/browser/profile');
     expect(agentProfilePath('/home/a/.cosyee/browser/profile', 'linux')).toBe('/home/a/.cosyee/browser/profile');
+  });
+});
+
+describe('agentBrowserEnv / 21 错误判定 / readDaemonPid / 外来进程筛选', () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cz-browser-21-'));
+  });
+  afterEach(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('agentBrowserEnv 固定 HOME 与 USERPROFILE 并清除外部 namespace / session', () => {
+    const env = agentBrowserEnv('C:\\Users\\real', {
+      PATH: '/usr/bin',
+      HOME: '/fake',
+      USERPROFILE: 'C:\\fake',
+      AGENT_BROWSER_NAMESPACE: 'other',
+      AGENT_BROWSER_SESSION: 'other',
+    });
+    expect(env.HOME).toBe('C:\\Users\\real');
+    expect(env.USERPROFILE).toBe('C:\\Users\\real');
+    expect(env.AGENT_BROWSER_NAMESPACE).toBeUndefined();
+    expect(env.AGENT_BROWSER_SESSION).toBeUndefined();
+    expect(env.PATH).toBe('/usr/bin');
+  });
+
+  it('isProfileInUseError 匹配 exit code 21 与 PROFILE_IN_USE', () => {
+    expect(isProfileInUseError('浏览器命令失败：Auto-launch failed: Chrome exited early (exit code: 21) without writing DevToolsActivePort')).toBe(true);
+    expect(isProfileInUseError('Chrome exited with PROFILE_IN_USE')).toBe(true);
+    expect(isProfileInUseError('exit code: 210')).toBe(false);
+    expect(isProfileInUseError('浏览器命令失败：timeout')).toBe(false);
+  });
+
+  it('readDaemonPid 正常读 pid，缺失或非法返回 null', () => {
+    const f = path.join(dir, 'cosyee.pid');
+    expect(readDaemonPid(f)).toBeNull();
+    fs.writeFileSync(f, '12345\n');
+    expect(readDaemonPid(f)).toBe(12345);
+    fs.writeFileSync(f, 'not-a-pid');
+    expect(readDaemonPid(f)).toBeNull();
+    fs.writeFileSync(f, '-5');
+    expect(readDaemonPid(f)).toBeNull();
+  });
+
+  it('findForeignProfileKillTargets 正确区分规范守护进程、登录窗口、分裂守护进程、孤儿 Chrome 与子进程', () => {
+    const profileDir = 'C:\\Users\\Dane\\.cosyee\\browser\\profile';
+    const procs: ProcessInfo[] = [
+      // 规范守护进程及其 Chrome：跳过
+      { pid: 100, ppid: 1, cmd: '"C:\\Users\\Dane\\.cosyee\\agent-browser\\agent-browser.exe" --daemon' },
+      { pid: 101, ppid: 100, cmd: '"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --user-data-dir="C:/Users/dane/.cosyee/browser/profile" --headless' },
+      // 登录窗口 Chrome（父进程是当前服务进程 500）：跳过
+      { pid: 102, ppid: 500, cmd: '"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --user-data-dir=C:\\Users\\Dane\\.cosyee\\browser\\profile --remote-debugging-port=9222' },
+      // 分裂守护进程（pid 200）及其 Chrome 主进程（pid 201）与 renderer 子进程（pid 202）：应杀父进程 200
+      { pid: 200, ppid: 1, cmd: '"C:\\Users\\Dane\\.cosyee\\agent-browser\\agent-browser.exe" --daemon' },
+      { pid: 201, ppid: 200, cmd: '"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --user-data-dir=c:/users/dane/.cosyee/browser/profile/ --headless' },
+      { pid: 202, ppid: 201, cmd: '"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --type=renderer --user-data-dir=c:/users/dane/.cosyee/browser/profile' },
+      // 孤儿 Chrome（父进程不是 agent-browser）：应直接杀 Chrome 301
+      { pid: 300, ppid: 1, cmd: 'explorer.exe' },
+      { pid: 301, ppid: 300, cmd: '"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --user-data-dir="C:\\Users\\Dane\\.cosyee\\browser\\profile"' },
+      // 其它身份的 Chrome（profiles/deadbeef）：不能误匹配 profile
+      { pid: 400, ppid: 1, cmd: '"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --user-data-dir="C:\\Users\\Dane\\.cosyee\\browser\\profiles\\deadbeef"' },
+    ];
+    const res = findForeignProfileKillTargets(procs, {
+      profileDir,
+      canonicalDaemonPid: 100,
+      currentPid: 500,
+    });
+    expect(res.killPids).toEqual([200, 301]);
+    expect(res.chromePids).toEqual([201, 301]);
+  });
+});
+
+describe('BrowserSession exec exit code 21 兜底清理与重试', () => {
+  let dir: string;
+  let agentHome: string;
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cz-browser-retry-'));
+    agentHome = path.join(dir, 'home');
+    fs.mkdirSync(agentHome, { recursive: true });
+    // 预先写入 ua.txt，避免额外触发 eval navigator.userAgent
+    fs.writeFileSync(path.join(dir, 'ua.txt'), 'Mozilla/5.0 Chrome/158.0.0.0\n');
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  function makeSession(execDeps: BrowserExecDeps) {
+    const m = new BrowserManager({
+      install: { binPath: () => '/fake/agent-browser' } as unknown as BrowserInstall,
+      dataDir: () => dir,
+      agentHome,
+      execDeps: {
+        sleep: async () => {},
+        pollIntervalMs: 1,
+        pollTimeoutMs: 50,
+        currentPid: 999,
+        ...execDeps,
+      },
+    });
+    return m.session();
+  }
+
+  function mockExecFile(outcomes: Array<{ stdout: string; err?: Error | null }>) {
+    let idx = 0;
+    const seenEnvs: NodeJS.ProcessEnv[] = [];
+    const fn = vi.fn<NonNullable<BrowserExecDeps['execFile']>>((_file, _args, opts, cb) => {
+      seenEnvs.push(opts.env ?? {});
+      const out = outcomes[Math.min(idx++, outcomes.length - 1)]!;
+      cb(out.err ?? null, out.stdout);
+    });
+    return { fn, seenEnvs };
+  }
+
+  it('遇 exit code 21 时清理分裂 agent-browser 守护进程并重试成功，且 env 固定 HOME/USERPROFILE', async () => {
+    const profileDir = path.join(dir, 'profile');
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { fn: execFileMock, seenEnvs } = mockExecFile([
+      { stdout: JSON.stringify({ success: false, error: 'Auto-launch failed: Chrome exited early (exit code: 21) without writing DevToolsActivePort' }) },
+      { stdout: JSON.stringify({ success: true, data: { tabs: [{ targetId: 'ABCDEF0123456789ABCDEF0123456789', url: 'https://example.com', title: 'Example', active: true }] } }) },
+    ]);
+    let listed = 0;
+    const listProcessesMock = vi.fn(async (): Promise<ProcessInfo[]> => {
+      listed++;
+      if (listed === 1) {
+        return [
+          { pid: 700, ppid: 1, cmd: '/opt/agent-browser --daemon' },
+          { pid: 701, ppid: 700, cmd: `chrome --user-data-dir="${profileDir}" --headless` },
+        ];
+      }
+      return [];
+    });
+    const killTreeMock = vi.fn();
+    const readDaemonPidMock = vi.fn(() => 100);
+
+    const session = makeSession({
+      execFile: execFileMock,
+      listProcesses: listProcessesMock,
+      killTree: killTreeMock,
+      readDaemonPid: readDaemonPidMock,
+    });
+
+    await expect(session.listTabs()).resolves.toMatchObject([{ url: 'https://example.com' }]);
+    expect(execFileMock).toHaveBeenCalledTimes(2);
+    expect(killTreeMock).toHaveBeenCalledTimes(1);
+    expect(killTreeMock).toHaveBeenCalledWith(700);
+    expect(readDaemonPidMock).toHaveBeenCalledWith(
+      path.join(agentHome, '.agent-browser', 'namespaces', 'cosyee', 'run', 'cosyee.pid'),
+    );
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    expect(seenEnvs[0]?.HOME).toBe(agentHome);
+    expect(seenEnvs[0]?.USERPROFILE).toBe(agentHome);
+  });
+
+  it('重试后仍失败则抛出原有格式的 HttpError(502)', async () => {
+    const profileDir = path.join(dir, 'profile');
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { fn: execFileMock } = mockExecFile([
+      { stdout: JSON.stringify({ success: false, error: 'Auto-launch failed: Chrome exited early (exit code: 21) without writing DevToolsActivePort' }) },
+      { stdout: JSON.stringify({ success: false, error: 'still failed' }) },
+    ]);
+    const listProcessesMock = vi.fn()
+      .mockResolvedValueOnce([{ pid: 801, ppid: 1, cmd: `chrome --user-data-dir="${profileDir}"` }])
+      .mockResolvedValue([]);
+    const killTreeMock = vi.fn();
+
+    const session = makeSession({
+      execFile: execFileMock,
+      listProcesses: listProcessesMock,
+      killTree: killTreeMock,
+      readDaemonPid: () => null,
+    });
+
+    await expect(session.listTabs()).rejects.toMatchObject({ status: 502, message: '浏览器命令失败：still failed' });
+    expect(execFileMock).toHaveBeenCalledTimes(2);
+    expect(killTreeMock).toHaveBeenCalledWith(801);
+  });
+
+  it('登录窗口打开时不做清理直接抛原错误', async () => {
+    const { fn: execFileMock } = mockExecFile([
+      { stdout: JSON.stringify({ success: false, error: 'Chrome exited early (exit code: 21)' }) },
+    ]);
+    const listProcessesMock = vi.fn(async () => []);
+    const killTreeMock = vi.fn();
+
+    const session = makeSession({
+      execFile: execFileMock,
+      listProcesses: listProcessesMock,
+      killTree: killTreeMock,
+    });
+    vi.spyOn(session, 'inWindow').mockReturnValue(true);
+
+    await expect(session.listTabs()).rejects.toMatchObject({ status: 502, message: expect.stringContaining('exit code: 21') });
+    expect(execFileMock).toHaveBeenCalledTimes(1);
+    expect(listProcessesMock).not.toHaveBeenCalled();
+    expect(killTreeMock).not.toHaveBeenCalled();
+  });
+
+  it('无外来进程可清理或非 21 错误时不重试', async () => {
+    const profileDir = path.join(dir, 'profile');
+    const { fn: execFileMock } = mockExecFile([
+      { stdout: JSON.stringify({ success: false, error: 'Chrome exited early (exit code: 21)' }) },
+    ]);
+    const listProcessesMock = vi.fn(async (): Promise<ProcessInfo[]> => [
+      // 仅规范守护进程的 Chrome，不应被杀
+      { pid: 101, ppid: 100, cmd: `chrome --user-data-dir="${profileDir}"` },
+    ]);
+    const killTreeMock = vi.fn();
+
+    const session = makeSession({
+      execFile: execFileMock,
+      listProcesses: listProcessesMock,
+      killTree: killTreeMock,
+      readDaemonPid: () => 100,
+    });
+
+    await expect(session.listTabs()).rejects.toMatchObject({ status: 502 });
+    expect(execFileMock).toHaveBeenCalledTimes(1);
+    expect(killTreeMock).not.toHaveBeenCalled();
+
+    // 非 21 错误：根本不查进程列表
+    const { fn: execOther } = mockExecFile([{ stdout: JSON.stringify({ success: false, error: 'network error' }) }]);
+    const listOther = vi.fn(async () => []);
+    const session2 = makeSession({ execFile: execOther, listProcesses: listOther });
+    await expect(session2.listTabs()).rejects.toMatchObject({ status: 502, message: '浏览器命令失败：network error' });
+    expect(listOther).not.toHaveBeenCalled();
   });
 });

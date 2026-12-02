@@ -421,6 +421,92 @@ describe('cosyee:browser 插件', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it('agentHome：只在调用 $BIN 时临时设置 HOME/USERPROFILE，不全局导出也不破坏 sites 分支', async () => {
+    const script = wrapperScript({
+      bin: 'C:/Users/real/agent-browser.exe',
+      dataDir: 'C:/Users/real/browser',
+      skillsDir: 'C:/Users/real/skills',
+      agentHome: "C:/Users/real's home",
+    });
+    expect(script).toContain(`AB_HOME='C:/Users/real'\\''s home'`);
+    expect(script).not.toMatch(/^\s*export\s+(?:HOME|USERPROFILE)=/m);
+    // 所有调用 "$BIN" 的命令行都必须带 HOME="$AB_HOME" USERPROFILE="$AB_HOME"
+    const binInvokeLines = script
+      .split('\n')
+      .filter((line) => line.includes('"$BIN"') && !line.includes('if [ -z "$BIN"'));
+    expect(binInvokeLines.length).toBe(4);
+    for (const line of binInvokeLines) {
+      expect(line).toContain('HOME="$AB_HOME" USERPROFILE="$AB_HOME"');
+    }
+
+    // ensureBrowserPlugin 在 Windows 下将 agentHome 反斜杠转为正斜杠
+    const winPlugin = path.join(dir, 'win-home-plugin');
+    ensureBrowserPlugin({
+      pluginDir: winPlugin,
+      dataDir: 'C:\\Users\\real\\browser',
+      install: install('C:\\Users\\real\\agent-browser.exe', 'C:\\Users\\real\\skills'),
+      agentHome: 'C:\\Users\\real',
+      platform: 'win32',
+    });
+    const winWrapper = fs.readFileSync(path.join(winPlugin, 'bin', 'cosyee-browser'), 'utf8');
+    expect(winWrapper).toContain("AB_HOME='C:/Users/real'");
+
+    // 真实 sh 执行验证：外部 HOME/USERPROFILE 被账号隔离改写后，$BIN 收到 canonical home，sites 仍读外部 HOME
+    const sh = findSh();
+    if (!sh) return;
+    const pluginDir = path.join(dir, 'plugin-home');
+    const dataDir = path.join(dir, 'data-home');
+    const canonicalHome = path.join(dir, 'canonical-home');
+    const isolatedHome = path.join(dir, 'isolated-home');
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.mkdirSync(canonicalHome, { recursive: true });
+    fs.mkdirSync(path.join(isolatedHome, '.cosyee'), { recursive: true });
+    const envLog = path.join(dir, 'env.log');
+    const fakeEnvBin = path.join(dir, 'fake-ab-env');
+    const toPosix = (p: string) => (process.platform === 'win32' ? p.replace(/\\/g, '/') : p);
+    fs.writeFileSync(
+      fakeEnvBin,
+      `#!/bin/sh
+printf 'HOME=%s USERPROFILE=%s ARGS=%s\\n' "$HOME" "$USERPROFILE" "$*" >> '${toPosix(envLog)}'
+case " $* " in *" eval "*) echo '{"success":true,"data":{"result":"Mozilla/5.0 HeadlessChrome/158.0.0.0 Safari/537.36"}}' ;; esac
+`,
+      { mode: 0o755 },
+    );
+    ensureBrowserPlugin({
+      pluginDir,
+      dataDir,
+      install: install(fakeEnvBin),
+      agentHome: canonicalHome,
+      agentApiFile: null,
+      platform: process.platform,
+    });
+    const wrapper = path.join(pluginDir, 'bin', 'cosyee-browser');
+    execFileSync(sh, ['-n', wrapper]);
+
+    const isolatedEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOME: toPosix(isolatedHome),
+      USERPROFILE: toPosix(isolatedHome),
+    };
+    delete isolatedEnv.COSYEE_API_URL;
+    delete isolatedEnv.COSYEE_AGENT_TOKEN;
+    delete isolatedEnv.COSYEE_AGENT_API_FILE;
+    delete isolatedEnv.COSYEE_HOME;
+
+    const r1 = spawnSync(sh, [wrapper, 'skills', 'get', 'core'], { encoding: 'utf8', env: isolatedEnv });
+    expect(r1.status).toBe(0);
+    const r2 = spawnSync(sh, [wrapper, 'get', 'url'], { encoding: 'utf8', env: isolatedEnv });
+    expect(r2.status).toBe(0);
+
+    const expectedHome = toPosix(canonicalHome);
+    const lines = fs.readFileSync(envLog, 'utf8').trim().split('\n');
+    expect(lines.length).toBe(3); // skills + 首次 eval UA + get url
+    for (const line of lines) {
+      expect(line).toContain(`HOME=${expectedHome} `);
+      expect(line).toContain(`USERPROFILE=${expectedHome} `);
+    }
+  });
 });
 
 describe('官方 skill 文档下载', () => {

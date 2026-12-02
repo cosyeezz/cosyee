@@ -6,6 +6,7 @@
 // `cosyee-browser skills get core` 读官方文档（skill-data 由 BrowserInstall 下载）；官方 skill 本身默认关掉。
 // 每次启动 claude 进程时调用，内容没变不重写。包装脚本是 POSIX sh（Windows 上 Claude 的 Bash 工具是 Git Bash）。
 import { execFileSync } from 'node:child_process';
+import os from 'node:os';
 import path from 'node:path';
 import { agentApiFileExportLine, defaultAgentApiFile } from '../agentApiCli.js';
 import type { BrowserInstall } from './install.js';
@@ -23,6 +24,8 @@ export interface BrowserPluginOptions {
   platform?: NodeJS.Platform;
   /** 仅源码模式：追加到 SKILL.md 末尾的自我优化复盘段落 */
   evolveFooter?: string;
+  /** 固定给 agent-browser 的 HOME / USERPROFILE（默认取服务进程 os.homedir()） */
+  agentHome?: string;
   /** agent-api.json 绝对路径覆盖（默认取 cosyeeHome()/agent-api.json，传 null 不写入） */
   agentApiFile?: string | null;
 }
@@ -138,6 +141,8 @@ export interface WrapperPaths {
   bin: string | null;
   dataDir: string;
   skillsDir: string;
+  /** 固定给 agent-browser 的 HOME / USERPROFILE，使守护进程状态目录统一在服务真实 home 下 */
+  agentHome?: string;
   /** agent-api.json 绝对路径（未传或 null 时不导出） */
   agentApiFile?: string | null;
 }
@@ -145,6 +150,7 @@ export interface WrapperPaths {
 /** 包装脚本。启动参数必须和 BrowserSession.launchArgs 一致，否则 agent-browser 会重启浏览器、面板断开 */
 export function wrapperScript(p: WrapperPaths): string {
   const apiFileLine = agentApiFileExportLine(p.agentApiFile);
+  const abHome = p.agentHome ?? posixPath(os.homedir(), process.platform);
   return `#!/bin/sh
 # 自动生成，每次启动会话时覆盖，不要手改。
 # 用内置浏览器（和浏览器面板里显示的是同一个 Chrome）执行 agent-browser 命令。
@@ -156,6 +162,7 @@ export function wrapperScript(p: WrapperPaths): string {
 BIN=${p.bin ? shq(p.bin) : "''"}
 DATA=${shq(p.dataDir)}
 SKILLS=${shq(p.skillsDir)}
+AB_HOME=${shq(abHome)}
 ARGS=${shq(CHROME_ARGS)}
 ${apiFileLine}
 if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
@@ -264,7 +271,7 @@ case "$1" in
       2??) cat "$_TMP_BODY"; rm -f "$_TMP_BODY"; exit 0 ;;
       *) cat "$_TMP_BODY" >&2; rm -f "$_TMP_BODY"; exit 22 ;;
     esac ;;
-  skills) exec "$BIN" "$@" ;;
+  skills) HOME="$AB_HOME" USERPROFILE="$AB_HOME" exec "$BIN" "$@" ;;
   close|quit|exit)
     echo "不要关闭内置浏览器：用户正在浏览器面板里看着它。用完留着即可（空闲 1 小时自动退出）。" >&2; exit 2 ;;
   install|upgrade)
@@ -296,7 +303,7 @@ fi
 # 和面板一样把 HeadlessChrome 换成 Chrome，通过 Chrome 的 --user-agent 启动参数固定传入（保留 userAgentData.brands / sec-ch-ua 且对所有标签生效）
 UA=$(head -n 1 "$DATA/ua.txt" 2>/dev/null)
 if [ -z "$UA" ]; then
-  REAL=$("$BIN" --json --namespace cosyee --session "$SESSION" --profile "$DIR" --idle-timeout 1h --args "$ARGS" eval 'navigator.userAgent' 2>/dev/null \\
+  REAL=$(HOME="$AB_HOME" USERPROFILE="$AB_HOME" "$BIN" --json --namespace cosyee --session "$SESSION" --profile "$DIR" --idle-timeout 1h --args "$ARGS" eval 'navigator.userAgent' 2>/dev/null \\
     | sed -n 's/.*"result":"\\([^"\\\\]*\\)".*/\\1/p' | tail -n 1)
   if [ -n "$REAL" ]; then
     UA=$(printf '%s' "$REAL" | sed 's#HeadlessChrome/#Chrome/#g')
@@ -305,9 +312,9 @@ if [ -z "$UA" ]; then
 fi
 
 if [ -n "$UA" ]; then
-  exec "$BIN" --namespace cosyee --session "$SESSION" --profile "$DIR" --idle-timeout 1h --args "$ARGS,--user-agent=$UA" "$@"
+  HOME="$AB_HOME" USERPROFILE="$AB_HOME" exec "$BIN" --namespace cosyee --session "$SESSION" --profile "$DIR" --idle-timeout 1h --args "$ARGS,--user-agent=$UA" "$@"
 fi
-exec "$BIN" --namespace cosyee --session "$SESSION" --profile "$DIR" --idle-timeout 1h --args "$ARGS" "$@"
+HOME="$AB_HOME" USERPROFILE="$AB_HOME" exec "$BIN" --namespace cosyee --session "$SESSION" --profile "$DIR" --idle-timeout 1h --args "$ARGS" "$@"
 `;
 }
 
@@ -331,12 +338,14 @@ export function ensureBrowserPlugin(o: BrowserPluginOptions): string {
   const bin = o.install.binPath();
   const rawApiFile = o.agentApiFile !== undefined ? o.agentApiFile : defaultAgentApiFile();
   const agentApiFile = rawApiFile ? posixPath(rawApiFile, platform) : null;
+  const agentHome = posixPath(o.agentHome ?? os.homedir(), platform);
   writeIfChanged(
     wrapper,
     wrapperScript({
       bin: bin ? posixPath(bin, platform) : null,
       dataDir: posixPath(o.dataDir, platform),
       skillsDir: posixPath(o.install.skillsDir(), platform),
+      agentHome,
       agentApiFile,
     }),
     0o755,

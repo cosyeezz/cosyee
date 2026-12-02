@@ -5,10 +5,12 @@
 // 视口 / 悬停 / 抓取元素走 CLI（每条约 100ms，主要是起进程；首次启动浏览器约 4s），打开地址直接走 CDP（见 open）。
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { WebSocket } from 'ws';
 import type { BrowserHistoryItem, BrowserHover, BrowserMarks, BrowserProfile, BrowserProfileStatus, BrowserStatus } from '@cosyee/shared';
+import { killTree, listProcesses, type ProcessInfo } from '../claude/bin.js';
 import { cosyeeHome } from '../paths.js';
 import { HttpError } from '../workspaces.js';
 import type { BrowserInstall } from './install.js';
@@ -36,12 +38,124 @@ const INPUT_TYPES = new Set(['input_mouse', 'input_keyboard', 'input_touch', 'ac
 const CLIENT_MSG_MAX = 64 * 1024;
 /** 窗口模式期间面板和 Claude 的浏览器命令都要等窗口关掉 */
 const WINDOW_BUSY = '这个身份正在独立的 Chrome 窗口里登录，在面板上点「登录完成」后会回到内置浏览器';
+const PROFILE_CLEANUP_POLL_MS = 200;
+const PROFILE_CLEANUP_TIMEOUT_MS = 5_000;
+
+export type ExecFileFn = (
+  file: string,
+  args: readonly string[],
+  options: { timeout?: number; maxBuffer?: number; windowsHide?: boolean; env?: NodeJS.ProcessEnv },
+  callback: (error: Error | null, stdout: string | Buffer) => void,
+) => unknown;
+
+export interface BrowserExecDeps {
+  execFile?: ExecFileFn;
+  listProcesses?: () => Promise<ProcessInfo[]>;
+  killTree?: (pid: number) => void;
+  readDaemonPid?: (pidFile: string) => number | null;
+  sleep?: (ms: number) => Promise<void>;
+  currentPid?: number;
+  pollIntervalMs?: number;
+  pollTimeoutMs?: number;
+}
 
 export interface BrowserManagerOptions {
   install: BrowserInstall;
   /** 数据目录（profile、UA、抓取的元素），默认 <cosyee 目录>/browser */
   dataDir?: () => string;
   namespace?: string;
+  /** 固定给 agent-browser 的 HOME / USERPROFILE（默认取当前服务进程的 os.homedir()） */
+  agentHome?: string;
+  /** 仅测试注入：替换 execFile / 进程列举 / killTree / 读 pid */
+  execDeps?: BrowserExecDeps;
+}
+
+/** 传给 agent-browser 的环境变量：固定 HOME / USERPROFILE 到规范 home，清除外部 namespace / session */
+export function agentBrowserEnv(agentHome: string, baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return {
+    ...baseEnv,
+    HOME: agentHome,
+    USERPROFILE: agentHome,
+    AGENT_BROWSER_NAMESPACE: undefined,
+    AGENT_BROWSER_SESSION: undefined,
+  };
+}
+
+/** 判断错误信息是否为 Chrome profile 被占用（exit code 21 / PROFILE_IN_USE） */
+export function isProfileInUseError(msg: string): boolean {
+  return /exit code:\s*21\b|PROFILE_IN_USE/i.test(msg);
+}
+
+/** 读取规范 home 下的 agent-browser 守护进程 pid 文件；读不到或无效返回 null */
+export function readDaemonPid(pidFile: string): number | null {
+  try {
+    const pid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+    return Number.isInteger(pid) && pid > 0 ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
+function normalizePathKey(p: string): string {
+  const s = p.replace(/\\/g, '/').replace(/\/+$/, '');
+  return (s || '/').toLowerCase();
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** 命令行是否为占用指定 profileDir 的 Chrome 主进程（含 --user-data-dir=<profileDir>，不含 --type=） */
+function isChromeMainForProfile(cmd: string, profileDir: string): boolean {
+  if (!cmd || /(?:^|\s)--type=/i.test(cmd)) return false;
+  const normCmd = cmd.replace(/\\/g, '/').toLowerCase();
+  const normDir = normalizePathKey(profileDir);
+  const esc = escapeRegExp(normDir);
+  const re = new RegExp(`(?:^|\\s)--user-data-dir=(?:"${esc}\\/?"|'${esc}\\/?'|${esc}\\/?(?=\\s|$))`);
+  return re.test(normCmd);
+}
+
+/** 命令行可执行文件是否为 agent-browser（含 .exe） */
+function isAgentBrowserProcess(cmd: string): boolean {
+  const trimmed = cmd.trim();
+  if (!trimmed) return false;
+  let exe: string;
+  if (trimmed.startsWith('"')) {
+    const end = trimmed.indexOf('"', 1);
+    exe = end > 0 ? trimmed.slice(1, end) : trimmed.slice(1);
+  } else if (trimmed.startsWith("'")) {
+    const end = trimmed.indexOf("'", 1);
+    exe = end > 0 ? trimmed.slice(1, end) : trimmed.slice(1);
+  } else {
+    exe = trimmed.split(/\s+/, 1)[0] ?? '';
+  }
+  return /(?:^|[/\\])agent-browser(?:\.exe)?$/i.test(exe);
+}
+
+/**
+ * 找出占用 profileDir 的外来进程 kill 目标：
+ * - 匹配 Chrome 主进程（含 --user-data-dir=<profileDir>、不含 --type=）
+ * - 跳过父进程为规范守护进程或当前服务进程（登录窗口）的
+ * - 其余若父进程是 agent-browser 可执行文件则杀父进程，否则杀该 Chrome
+ */
+export function findForeignProfileKillTargets(
+  procs: readonly ProcessInfo[],
+  opts: { profileDir: string; canonicalDaemonPid: number | null; currentPid: number },
+): { killPids: number[]; chromePids: number[] } {
+  const byPid = new Map<number, ProcessInfo>();
+  for (const p of procs) byPid.set(p.pid, p);
+  const killSet = new Set<number>();
+  const chromePids: number[] = [];
+  for (const p of procs) {
+    if (!isChromeMainForProfile(p.cmd, opts.profileDir)) continue;
+    if (opts.canonicalDaemonPid !== null && p.ppid === opts.canonicalDaemonPid) continue;
+    if (p.ppid === opts.currentPid) continue;
+    chromePids.push(p.pid);
+    const parent = byPid.get(p.ppid);
+    if (parent && isAgentBrowserProcess(parent.cmd)) killSet.add(parent.pid);
+    else killSet.add(p.pid);
+  }
+  return { killPids: [...killSet], chromePids };
 }
 
 /**
@@ -146,10 +260,13 @@ interface SessionOptions {
   /** agent-browser 会话名 */
   session: string;
   profileDir: string;
+  /** 固定给 agent-browser 的 HOME / USERPROFILE */
+  agentHome: string;
   /** 改好的 UA（各身份共用一份） */
   uaFile: string;
   /** 这个身份的收藏夹和固定的标签页 */
   marks: MarksStore;
+  execDeps?: BrowserExecDeps;
 }
 
 /** 推流 / tab list 里的标签页 → 只留页面（不含 worker 之类） */
@@ -267,16 +384,33 @@ export class BrowserSession {
     return ['--json', ...this.launchArgs(withUa)];
   }
 
-  /** 跑一条命令，返回 data；失败抛 HttpError(502) */
-  private exec(args: string[], timeoutMs = CMD_TIMEOUT_MS, withUa = true): Promise<Record<string, unknown>> {
+  /** 跑一条命令，返回 data；失败抛 HttpError(502)；遇 profile 占用（exit code 21）时清理外来进程后重试一次 */
+  private async exec(args: string[], timeoutMs = CMD_TIMEOUT_MS, withUa = true): Promise<Record<string, unknown>> {
     const bin = this.binPath();
-    if (!bin) return Promise.reject(new HttpError(409, '内置浏览器未安装，请在浏览器面板或客户端「本机服务」里安装'));
+    if (!bin) throw new HttpError(409, '内置浏览器未安装，请在浏览器面板或客户端「本机服务」里安装');
     fs.mkdirSync(this.opts.profileDir, { recursive: true, mode: 0o700 });
+    try {
+      return await this.execOnce(bin, args, timeoutMs, withUa);
+    } catch (e) {
+      if (!(e instanceof HttpError) || !isProfileInUseError(e.message) || this.inWindow()) throw e;
+      const cleaned = await this.cleanupForeignProfileHolders();
+      if (!cleaned) throw e;
+      return this.execOnce(bin, args, timeoutMs, withUa);
+    }
+  }
+
+  private execOnce(bin: string, args: string[], timeoutMs: number, withUa: boolean): Promise<Record<string, unknown>> {
+    const runFile = this.opts.execDeps?.execFile ?? execFile;
     return new Promise((resolve, reject) => {
-      execFile(
+      runFile(
         bin,
         [...this.baseArgs(withUa), ...args],
-        { timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, windowsHide: true, env: { ...process.env, AGENT_BROWSER_NAMESPACE: undefined, AGENT_BROWSER_SESSION: undefined } },
+        {
+          timeout: timeoutMs,
+          maxBuffer: 16 * 1024 * 1024,
+          windowsHide: true,
+          env: agentBrowserEnv(this.opts.agentHome),
+        },
         (err, stdout) => {
           type Out = { success?: unknown; data?: unknown; error?: unknown };
           let j: Out | null = null;
@@ -292,6 +426,46 @@ export class BrowserSession {
         },
       );
     });
+  }
+
+  private daemonPidFile(): string {
+    return path.join(this.opts.agentHome, '.agent-browser', 'namespaces', this.opts.namespace, 'run', `${this.opts.session}.pid`);
+  }
+
+  /** 清理占用当前身份 profile 的外来进程（分裂守护进程或孤儿 Chrome）；实际执行了清理则返回 true */
+  private async cleanupForeignProfileHolders(): Promise<boolean> {
+    if (this.inWindow()) return false;
+    const deps = this.opts.execDeps;
+    const listProcs = deps?.listProcesses ?? listProcesses;
+    const kill = deps?.killTree ?? killTree;
+    const readPid = deps?.readDaemonPid ?? readDaemonPid;
+    const wait = deps?.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+    const currentPid = deps?.currentPid ?? process.pid;
+    const pollIntervalMs = deps?.pollIntervalMs ?? PROFILE_CLEANUP_POLL_MS;
+    const pollTimeoutMs = deps?.pollTimeoutMs ?? PROFILE_CLEANUP_TIMEOUT_MS;
+
+    const canonicalDaemonPid = readPid(this.daemonPidFile());
+    const procs = await listProcs();
+    const { killPids, chromePids } = findForeignProfileKillTargets(procs, {
+      profileDir: this.opts.profileDir,
+      canonicalDaemonPid,
+      currentPid,
+    });
+    if (killPids.length === 0) return false;
+
+    console.warn(
+      `[browser] 身份 ${this.opts.session} profile 被外来进程占用 (exit 21)，清理 PID=${killPids.join(',')}（Chrome=${chromePids.join(',')}）后重试`,
+    );
+    for (const pid of killPids) kill(pid);
+
+    const watchPids = new Set<number>([...killPids, ...chromePids]);
+    const deadline = Date.now() + pollTimeoutMs;
+    while (Date.now() < deadline) {
+      await wait(pollIntervalMs);
+      const latest = await listProcs();
+      if (latest.length === 0 || !latest.some((p) => watchPids.has(p.pid))) break;
+    }
+    return true;
   }
 
   /** 串行执行（同一个会话上的命令互不打断） */
@@ -966,8 +1140,10 @@ export class BrowserManager {
         namespace: this.opts.namespace ?? NAMESPACE,
         session: id === DEFAULT_PROFILE ? SESSION : `${SESSION}-${id}`,
         profileDir: this.profileDir(id),
+        agentHome: this.opts.agentHome ?? os.homedir(),
         uaFile: path.join(this.dataDir(), 'ua.txt'),
         marks: this.marksOf(id),
+        execDeps: this.opts.execDeps,
       });
       this.sessions.set(id, s);
     }
