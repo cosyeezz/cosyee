@@ -1,27 +1,67 @@
 /* 关闭 / 手动 / 停用的行整体变淡 */
 .cz-ctx__item.is-off { color: var(--text-3); }
 
-/* Skills / MCP：名字单行省略（悬浮 tooltip 显示完整名 + 说明），右侧各列对齐 */
-.cz-ctx__skill,
+/* MCP：名字单行省略（悬浮 tooltip 显示完整名 + 说明），右侧各列对齐 */
 .cz-ctx__mcp > .cz-ctx__item { min-height: var(--cz-ctx-row); }
-/* 移除确认条要换到下一行，占满整行 */
-.cz-ctx__skill { flex-wrap: wrap; }
-/* Skills 行重排 FLIP 过渡：只动 transform，不随 prefers-reduced-motion 关闭 */
+
+/* ───── Skills 区块：与工具区同款（大数字头部 + 三态占比条 + 按 开 / 手动 / 关 分组的芯片流） ───── */
+/* 展开时头部已有大号总数：折叠头右侧的总数徽标隐藏 */
+.cz-ctx__section--skills.is-open > .cz-ctx__fold .cz-ctx__fold-count { display: none; }
+/* 头部右侧：批量操作 / 撤销，不抢大数字的视线 */
+.cz-ctx__shero-acts {
+  margin-left: auto;
+  align-self: center;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.cz-ctx__shero-acts :is(.cz-ctx__batch-btn, .cz-ctx__undo) {
+  min-height: 24px;
+  padding: 0 var(--sp-2);
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-2);
+}
+.cz-ctx__shero-acts :is(.cz-ctx__batch-btn, .cz-ctx__undo):hover:not(:disabled) { color: var(--text); background: var(--bg-hover); border-color: var(--border-strong); }
+/* 三态占比条：开实色，手动半透明，关只剩一层淡影 */
+.cz-ctx__smeter .cz-ctx__tmeter-seg { background: var(--cz-ctx-skills); }
+.cz-ctx__smeter .cz-ctx__tmeter-seg.is-off { opacity: .14; }
+.cz-ctx__shero + .cz-ctx__skill-bar { margin-top: var(--sp-3); }
+
+/* 芯片：手动 = 薄玻璃 + 琥珀空心圈（模型看不到，只能 /名字 调用），字色降一级 */
+.cz-ctx__schip.is-manual { color: var(--text-2); }
+.cz-ctx__schip.is-manual .cz-ctx__tchip-dot {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px var(--warn);
+}
+/* 内置 / 撞名的前缀淡一级，短名仍是主角 */
+.cz-ctx__schip-prefix { color: var(--text-3); }
+.cz-ctx__schip.is-off .cz-ctx__schip-prefix { opacity: .8; }
+.cz-ctx__schip.is-open { border-color: var(--border-strong); }
+.cz-ctx__schip:disabled { cursor: default; }
+/* 批量勾选：芯片前换成小号圆形勾选，选中后芯片染一层强调色 */
+.cz-ctx__schip.is-selecting { padding-left: 4px; gap: 5px; }
+.cz-ctx__schip.is-selecting .cz-ctx__check { width: 16px; height: 16px; }
+.cz-ctx__schip.is-selecting .cz-ctx__check::after { width: 9px; height: 9px; }
+.cz-ctx__schip.is-checked {
+  color: var(--text);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  border-style: solid;
+}
+.cz-ctx__schip.is-selecting:has(.cz-ctx__check:focus-visible) { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.cz-ctx__schip.is-selecting .cz-ctx__check:focus-visible { outline: none; }
+/* 移除确认条：在芯片流里独占一行 */
+.cz-ctx__sgroups .cz-ctx__confirm { margin: 2px 0; }
+
+/* 芯片换组 FLIP 过渡：只动 transform，不随 prefers-reduced-motion 关闭 */
 .cz-ctx__skill.is-flipping {
-  transition: transform 280ms var(--ease-out), background var(--dur-fast) var(--ease);
+  transition: transform 280ms var(--ease-out), background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
   will-change: transform;
 }
 .cz-ctx__skill.is-flipping-lead {
   position: relative;
   z-index: 2;
-}
-.cz-ctx__skill-name { line-height: 20px; }
-.cz-ctx__skill-acts {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 4px;
 }
 .cz-ctx__mode {
   flex: none;

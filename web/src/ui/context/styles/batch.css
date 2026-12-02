@@ -90,8 +90,6 @@
 .cz-ctx__check:disabled { cursor: default; opacity: .45; }
 [data-motion="reduce"] .cz-ctx__check,
 [data-motion="reduce"] .cz-ctx__check::after { transition-duration: 0ms; }
-.cz-ctx__row-name.cz-ctx__skill-check { gap: 6px; }
-.cz-ctx__skill.is-checked { background: color-mix(in srgb, var(--accent) 10%, transparent); }
 .cz-ctx__undo {
   flex: none;
   display: inline-flex;
