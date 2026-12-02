@@ -409,6 +409,8 @@ function clampRectWithPad(raw, pad = 0) {
 }
 
 function isJsClipExpr(trimmed) {
+  // 以 [属性] 开头的是 CSS 属性选择器，不当数组表达式
+  if (/^\[\s*[\w-]+\s*(?:[~|^$*]?=\s*[^\]]*)?\]/.test(trimmed)) return false;
   return /^(\(|{|\[|document\b|window\b|__ui\b|"|'|`)/.test(trimmed);
 }
 
@@ -585,6 +587,7 @@ const CHECK_SCRIPT = `(() => {
     issues.push(item);
   };
 
+  const clippedCandidates = [];
   const all = document.querySelectorAll('body *');
   for (const el of all) {
     if (issues.length >= MAX) break;
@@ -594,12 +597,27 @@ const CHECK_SCRIPT = `(() => {
     const r = el.getBoundingClientRect();
     if (r.width <= 0 || r.height <= 0) continue;
 
-    // 1. 文本/内容被裁切（scrollWidth > clientWidth 或 scrollHeight > clientHeight 且非 auto/scroll）
-    if (cs.display !== 'inline' && el.clientWidth > 0 && el.clientHeight > 0) {
-      const clipX = el.scrollWidth > el.clientWidth + 1 && cs.overflowX !== 'auto' && cs.overflowX !== 'scroll';
-      const clipY = el.scrollHeight > el.clientHeight + 1 && cs.overflowY !== 'auto' && cs.overflowY !== 'scroll';
-      if (clipX || clipY) {
-        pushIssue('clipped', el, r, (clipX ? 'x' : '') + (clipY ? 'y' : ''));
+    // 1. 文本被裁切（仅检测含直接文本节点或叶子 ellipsis 文本元素，且 overflow 非 visible/auto/scroll）
+    if (
+      !(el instanceof SVGElement)
+      && cs.display !== 'inline'
+      && el.clientWidth > 0
+      && el.clientHeight > 0
+    ) {
+      const isTextTarget = hasDirectText(el)
+        || (el.children.length === 0 && (el.textContent || '').trim().length > 0 && cs.textOverflow === 'ellipsis');
+      if (isTextTarget) {
+        const clipX = el.scrollWidth > el.clientWidth + 1
+          && cs.overflowX !== 'visible'
+          && cs.overflowX !== 'auto'
+          && cs.overflowX !== 'scroll';
+        const clipY = el.scrollHeight > el.clientHeight + 1
+          && cs.overflowY !== 'visible'
+          && cs.overflowY !== 'auto'
+          && cs.overflowY !== 'scroll';
+        if (clipX || clipY) {
+          clippedCandidates.push({ el, r, extraKey: (clipX ? 'x' : '') + (clipY ? 'y' : '') });
+        }
       }
     }
 
@@ -625,6 +643,14 @@ const CHECK_SCRIPT = `(() => {
           pushIssue('contrast', el, r, String(round2(ratio)), { ratio: round2(ratio) });
         }
       }
+    }
+  }
+
+  for (const cand of clippedCandidates) {
+    if (issues.length >= MAX) break;
+    const hasInnerHit = clippedCandidates.some((other) => other.el !== cand.el && cand.el.contains(other.el));
+    if (!hasInnerHit) {
+      pushIssue('clipped', cand.el, cand.r, cand.extraKey);
     }
   }
 
@@ -738,7 +764,7 @@ async function cmdShot(argv) {
   const { hasStates, states } = parseStates(flags.states);
   const pre = flags.pre || null;
   const sel = flags.sel || null;
-  const clipExpr = sel || flags.clip || null;
+  const clipExpr = sel ? JSON.stringify(sel) : flags.clip || null;
   const pad = flags.pad ?? (sel ? 16 : 0);
   const doSheet = flags.sheet ?? true;
   const doCheck = Boolean(flags.check || flags.overflow);

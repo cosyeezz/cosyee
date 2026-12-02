@@ -92,6 +92,33 @@ const PAGES: Record<string, string> = {
   </div>
 </body></html>`,
 
+  '/clipped-cases': `<!doctype html>
+<html><head><meta charset="utf-8"><style>
+  body { margin: 0; padding: 20px; background: #ffffff; color: #111111; font: 14px/1.4 system-ui, sans-serif; }
+  #fold-wrap { width: 200px; overflow: hidden; }
+  #fold-wrap .inner { width: 220px; }
+  #fold-wrap .ok-text { width: 180px; margin: 0; }
+  #empty-switch { margin-top: 12px; width: 28px; height: 16px; overflow: hidden; padding: 0; border: 0; background: #222; }
+  #empty-switch .knob { display: block; width: 40px; height: 16px; }
+  #ellipsis-clipped { margin-top: 12px; width: 72px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+</style></head>
+<body>
+  <section id="fold-wrap">
+    <div class="inner"><p class="ok-text">容器内完整显示的文字</p></div>
+  </section>
+  <button id="empty-switch"><span class="knob"></span></button>
+  <div id="ellipsis-clipped">这是一段会被省略号真正截断的长文本内容</div>
+</body></html>`,
+
+  '/attr-sel': `<!doctype html>
+<html><head><meta charset="utf-8"><style>
+  body { margin: 0; padding: 32px; background: #141414; color: #f5f5f5; font: 14px/1.4 system-ui, sans-serif; }
+  [data-block="x"] { width: 180px; height: 90px; background: #2563eb; }
+</style></head>
+<body>
+  <div data-block="x">Attr Block</div>
+</body></html>`,
+
   '/hover': `<!doctype html>
 <html><head><meta charset="utf-8"><style>
   body { margin: 0; padding: 40px; background: #111; }
@@ -268,6 +295,39 @@ describe.skipIf(!hasBrowser)('ui.mjs 实机集成测试', () => {
     const misalignIssue = res.checks.issues.find((i: any) => i.kind === 'misalign');
     expect(misalignIssue).toBeTruthy();
     expect(misalignIssue.delta).toBe(1);
+  }, 60_000);
+
+  it('clipped 对 overflow:hidden 容器内完整文字不误报，真截断的 ellipsis 文本仍上报', async () => {
+    const res = await runUi([
+      'check', `${baseUrl}/clipped-cases`,
+      '--widths', '600',
+      '--height', '400',
+      '--wait', '100',
+    ]);
+
+    expect(res.cmd).toBe('check');
+    const clippedIssues = res.checks.issues.filter((i: any) => i.kind === 'clipped');
+    expect(res.checks.counts.clipped).toBe(1);
+    expect(clippedIssues).toHaveLength(1);
+    expect(clippedIssues[0].selector).toBe('div#ellipsis-clipped');
+  }, 60_000);
+
+  it('shot 的 --sel 支持属性选择器 [data-block=x] 裁剪', async () => {
+    const prefix = path.join(tmpDir, 'attr-sel', 'block');
+    const res = await runUi([
+      'shot', `${baseUrl}/attr-sel`, prefix,
+      '--sel', '[data-block=x]',
+      '--pad', '0',
+      '--widths', '600',
+      '--height', '400',
+      '--wait', '100',
+      '--sheet=false',
+    ]);
+
+    expect(res.cmd).toBe('shot');
+    expect(res.items).toHaveLength(1);
+    expect(res.items[0].clip).toEqual({ x: 32, y: 32, width: 180, height: 90 });
+    expect(readPngSize(res.items[0].file)).toEqual({ width: 180, height: 90 });
   }, 60_000);
 
   it('hover: 动作能让 CSS :hover 真正生效', async () => {
