@@ -437,9 +437,6 @@ const GUIDANCE_OPTIONAL_DEFAULTS: Readonly<Record<string, string>> = {
   'ui-review': GUIDANCE_UI_REVIEW_DEFAULT,
 };
 
-/** 已废弃的分节：旧版用户覆盖文件里仍保留时静默忽略，避免整份覆盖失效 */
-const GUIDANCE_IGNORED_SECTIONS: ReadonlySet<string> = new Set(['ui-build']);
-
 const PROGRESS_SPEC: SectionSpec = {
   'reason-tokens': ['LIMIT'],
   'reason-time': ['DURATION'],
@@ -447,12 +444,15 @@ const PROGRESS_SPEC: SectionSpec = {
   reminder: ['REASON'],
 };
 
-/** 按 <!-- section: x --> 分节；节内的多行去掉首尾空白后用空格拼成一行 */
+/**
+ * 按 <!-- section: x --> 分节；节内的多行去掉首尾空白后用空格拼成一行。
+ * spec 之外的分节整节忽略：已废弃的旧分节（如 ui-build），或新版出厂文件里新增、而仍在运行的旧版本还不认识的分节
+ * （同一份用户资源目录会被新旧版本先后读取），都不能让整份覆盖失效。
+ */
 function parseSections(
   template: string,
   spec: SectionSpec,
   optionalDefaults?: Readonly<Record<string, string>>,
-  ignored?: ReadonlySet<string>,
 ): Record<string, string> {
   const lines = new Map<string, string[]>();
   let current: string[] | null = null;
@@ -462,12 +462,11 @@ function parseSections(
     const m = SECTION_RE.exec(t);
     if (m) {
       const name = m[1]!;
-      if (ignored?.has(name)) {
+      if (!Object.hasOwn(spec, name)) {
         current = null;
         skipping = true;
         continue;
       }
-      if (!Object.hasOwn(spec, name)) throw new Error(`未知分节: ${name}`);
       if (lines.has(name)) throw new Error(`分节重复: ${name}`);
       skipping = false;
       current = [];
@@ -495,7 +494,7 @@ const fill = (text: string, vars: Record<string, string>): string =>
   text.replace(PLACEHOLDER_RE, (match, key: string) => vars[key] ?? match);
 
 function validateGuidance(raw: string): string {
-  const { main } = parseSections(checkText(raw, GUIDANCE_MAX_CHARS), GUIDANCE_SPEC, GUIDANCE_OPTIONAL_DEFAULTS, GUIDANCE_IGNORED_SECTIONS);
+  const { main } = parseSections(checkText(raw, GUIDANCE_MAX_CHARS), GUIDANCE_SPEC, GUIDANCE_OPTIONAL_DEFAULTS);
   if (!main!.includes('mcp__cosyee__delegate')) throw new Error('main 里必须提到 mcp__cosyee__delegate');
   return raw;
 }
@@ -541,7 +540,7 @@ export function renderGuidance(
   enabled: ReadonlySet<string>,
   opts?: { reportIssue?: boolean },
 ): string {
-  const s = parseSections(template, GUIDANCE_SPEC, GUIDANCE_OPTIONAL_DEFAULTS, GUIDANCE_IGNORED_SECTIONS);
+  const s = parseSections(template, GUIDANCE_SPEC, GUIDANCE_OPTIONAL_DEFAULTS);
   const parts: string[] = [];
   for (const name of ['research', 'verify', 'implement'] as const) {
     if (enabled.has(name)) parts.push(s[`${name}-${parts.length === 0 ? 'first' : 'next'}`]!);

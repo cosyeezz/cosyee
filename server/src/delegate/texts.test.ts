@@ -196,6 +196,19 @@ describe('委派指引', () => {
     expect(partialRendered).toContain('Agent ui-review is optional');
   });
 
+  it('新版出厂文件里新增、本版本还不认识的分节整节忽略，覆盖仍生效且不上报', () => {
+    const newer = readFactory('prompts/guidance.md')
+      .replace('You keep all final judgments.', 'You make the final call.')
+      .replace('<!-- section: ui-work -->', '<!-- section: future-rule -->\nRule from a newer version.\n<!-- section: ui-work -->');
+    write('prompts/guidance.md', newer);
+    expect(guidanceTemplate()).toBe(newer.replace(/\n+$/, ''));
+    expect(issues).toEqual([]);
+    const rendered = delegatePrompt(new Set(names));
+    expect(rendered).toContain('You make the final call.');
+    expect(rendered).not.toContain('Rule from a newer version.');
+    expect(rendered).toContain('Do visual UI work yourself following the ui-design skill');
+  });
+
   it('覆盖生效且仍是单行；缺占位符或分节时退回默认并上报', () => {
     write('prompts/guidance.md', readFactory('prompts/guidance.md').replace('You keep all final judgments.', 'You decide.\nAlways.'));
     const text = delegatePrompt(new Set(names));
@@ -213,7 +226,6 @@ describe('委派指引', () => {
         /<!-- section: ui-work -->\n[^\n]+/,
         '<!-- section: ui-work -->',
       ),
-      `${readFactory('prompts/guidance.md')}<!-- section: extra -->\nx\n`,
     ]) {
       issues.length = 0;
       write('prompts/guidance.md', bad);
