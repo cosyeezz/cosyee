@@ -1,0 +1,2 @@
+- 设计原则：子代理是黑盒、上下文与 skill 注入、不拦权限 → principles.md
+- 后端接入与用量：完整接入范围、各后端 usage 事件口径 → backends.md
