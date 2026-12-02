@@ -14,7 +14,7 @@ import {
   REJECTED_TOOL_OUTPUT,
   rejectedContinuePrompt,
 } from './delegate/acpPool.js';
-import { agyAcpFlavor, agyQuotaError } from './delegate/agyAcp.js';
+import { agyAcpFlavor, agyQuotaError, agyUpstreamError } from './delegate/agyAcp.js';
 import { BackendError } from './delegate/backend.js';
 
 type Json = Record<string, any>;
@@ -1338,6 +1338,16 @@ describe('agy 额度用完：回答只有额度提示时按出错结束', () => 
     expect(agyQuotaError(DISABLED, { id: 'a1', dir: '/x' })).toBe('Antigravity 账号「a1」已被 Google 停用（违反服务条款）：请换一个账号，或按提示提交申诉');
     expect(agyQuotaError(DISABLED, { id: 'default', dir: null })).toContain('Antigravity 账号已被 Google 停用');
     expect(agyQuotaError('日志里提到 This service has been disabled in this account 这句话', { id: 'a1', dir: '/x' })).toBeNull();
+  });
+
+  it('agyUpstreamError 识别回答结尾的上游接口报错（含已有输出之后）；正文里提到不算', () => {
+    const ERR = '\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n';
+    expect(agyUpstreamError(ERR)).toBe('Antigravity 上游接口报错：NOT_FOUND (code 404): Requested entity was not found.');
+    expect(agyUpstreamError(`已读完相关文件，开始改代码。${ERR}`)).toBe('Antigravity 上游接口报错：NOT_FOUND (code 404): Requested entity was not found.');
+    expect(agyUpstreamError('排查结论：接口返回 NOT_FOUND (code 404): Requested entity was not found. 是因为路径写错，已修复。')).toBeNull();
+    expect(agyUpstreamError('⚠ NOT_FOUND (code 404): x\n\n后面还有正常内容')).toBeNull();
+    expect(agyUpstreamError('')).toBeNull();
+    expect(agyAcpFlavor.resultError!({ response: ERR, stopReason: 'end_turn', toolCalls: 15 } as never, { id: 'a1', dir: '/x' })).toContain('NOT_FOUND (code 404)');
   });
 
   it('pool 把额度提示变成 BackendError，带会话与账号', async () => {

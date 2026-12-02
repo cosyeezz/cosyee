@@ -50,6 +50,18 @@ export function agyQuotaError(response: string, account: AcpAccountRef): string 
   return `${who}额度已用完${when}：请换一个账号或稍后再试`;
 }
 
+/**
+ * 上游接口传输错误：agy 同样不报错，而是以 end_turn 回一句「⚠ NOT_FOUND (code 404): Requested entity was not found.」，
+ * 可能接在这一轮已输出的文字和工具调用之后；只认结尾这一行，原文交给失败分类决定重试还是换号。
+ */
+const UPSTREAM_ERROR_RE = /(?:^|\n)[ \t]*⚠️?[ \t]*([A-Z][A-Z_]+ \(code \d{3}\):[^\n]*)$/;
+
+/** 回答以上游接口报错结尾时的报错文案；不是返回 null */
+export function agyUpstreamError(response: string): string | null {
+  const m = UPSTREAM_ERROR_RE.exec(response.trimEnd());
+  return m ? `Antigravity 上游接口报错：${m[1]!.trim()}` : null;
+}
+
 export const agyAcpFlavor: AcpFlavor = {
   id: 'agy',
   label: 'Antigravity',
@@ -73,7 +85,7 @@ export const agyAcpFlavor: AcpFlavor = {
 
   notLoggedInMessage,
 
-  resultError: (result, account) => agyQuotaError(result.response, account),
+  resultError: (result, account) => agyQuotaError(result.response, account) ?? agyUpstreamError(result.response),
 
   shouldReloadAndRetry: (result, { totalToolCalls, reloaded }) =>
     !reloaded && totalToolCalls === 0 && result.toolCalls === 0 && NO_MODEL_RE.test(result.response),

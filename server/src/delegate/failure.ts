@@ -95,6 +95,8 @@ const TRANSIENT_RE = new RegExp(
     String.raw`server[_ ]error`,
     String.raw`\bapi_error\b`,
     String.raw`temporarily unavailable`,
+    // Antigravity 上游接口偶发的 404（同一会话稍后重试即可成功）
+    String.raw`requested entity was not found|NOT_FOUND \(code 404\)`,
     String.raw`ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EPIPE|EHOSTUNREACH|ENETUNREACH|ERR_SOCKET_CLOSED|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET|ERR_TLS`,
     String.raw`fetch failed|socket hang up|connection reset|connection closed|connection refused|broken pipe|network(?: error| disconnected| unreachable)?|getaddrinfo|\btls\b|\bssl\b|\bdns\b`,
     String.raw`网络(?:错误|异常|断开|断了|超时|不可达|连接失败)`,

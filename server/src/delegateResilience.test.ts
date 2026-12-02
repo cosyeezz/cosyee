@@ -106,9 +106,13 @@ describe('failure.ts 失败分类', () => {
       'child process exited unexpectedly with code 1',
       '请求超时：ETIMEDOUT',
       '响应卡死无响应',
+      'Antigravity 上游接口报错：NOT_FOUND (code 404): Requested entity was not found.',
     ]) {
       expect(classifyFailure({ backend: 'claude', message: msg, now: T0 }).kind, msg).toBe('transient');
     }
+    expect(
+      classifyFailure({ backend: 'agy', message: 'Antigravity 上游接口报错：NOT_FOUND (code 404): Requested entity was not found.', model: 'gemini-3-pro', now: T0 }).kind,
+    ).toBe('transient');
 
     // fatal（prompt 太长、违反政策、模型不存在等）
     for (const msg of [
