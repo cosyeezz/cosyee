@@ -1,7 +1,7 @@
 /* ───── 工具区块：大数字头部 + 占比条 + 分组芯片流（不套框、不加分隔线） ───── */
 .cz-ctx {
   /* 启用状态点 */
-  --cz-ctx-ok: var(--dot-running);
+  --cz-ctx-ok: #74c39b;
   /* 停用芯片的虚线描边 */
   --cz-ctx-chip-off-edge: rgb(255 255 255 / .16);
   /* 芯片按下回弹 */
@@ -53,8 +53,8 @@
   border-radius: 999px;
   overflow: hidden;
 }
-.cz-ctx__tmeter-seg { flex-basis: 0; border-radius: 999px; background: var(--cz-ctx-sys-tools); }
-.cz-ctx__tmeter-seg.is-lazy { opacity: .38; }
+.cz-ctx__tmeter-seg { flex-basis: 0; border-radius: 999px; background: var(--cz-ctx-neutral); }
+.cz-ctx__tmeter-seg.is-lazy { opacity: .42; }
 
 /* 条下摘要：淡色小字，分「定义占用」「调用次数」两组；组内带分隔点整组不换行，
  * 组间只留空隙，放不下时第二组整组折到下一行，行首行尾不挂孤立的「·」 */
@@ -206,8 +206,8 @@
   flex: none;
   padding: 1px 5px 2px;
   border-radius: 6px;
-  background: color-mix(in srgb, var(--accent) 13%, transparent);
-  color: var(--accent);
+  background: var(--cz-ctx-tag-bg);
+  color: var(--text-2);
   font-size: 10px;
   font-weight: 500;
   line-height: 1.25;

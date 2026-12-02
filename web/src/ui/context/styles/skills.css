@@ -23,9 +23,9 @@
   color: var(--text-2);
 }
 .cz-ctx__shero-acts :is(.cz-ctx__batch-btn, .cz-ctx__undo):hover:not(:disabled) { color: var(--text); background: var(--bg-hover); border-color: var(--border-strong); }
-/* 三态占比条：开实色，手动半透明，关只剩一层淡影 */
-.cz-ctx__smeter .cz-ctx__tmeter-seg { background: var(--cz-ctx-skills); }
-.cz-ctx__smeter .cz-ctx__tmeter-seg.is-off { opacity: .14; }
+/* 三态占比条：开实色，手动半透明，关是轨道色 */
+.cz-ctx__smeter .cz-ctx__tmeter-seg { background: var(--cz-ctx-neutral); }
+.cz-ctx__smeter .cz-ctx__tmeter-seg.is-off { background: var(--cz-ctx-track); opacity: 1; }
 .cz-ctx__shero + .cz-ctx__skill-bar { margin-top: var(--sp-3); }
 
 /* 芯片：手动 = 薄玻璃 + 琥珀空心圈（模型看不到，只能 /名字 调用），字色降一级 */

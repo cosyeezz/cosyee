@@ -1,0 +1,20 @@
+/* 面板强调色是暖白（浅色主题是暖墨），只用于开关轨道、滑块、待处理圆点、勾选等小面积元素 */
+.cz-ctx {
+  --accent: #e8e2d8;
+  --on-accent: #1b1916;
+  --dot-unread: var(--accent);
+  --cz-ctx-knob-on: #1b1916;
+  --focus-ring: color-mix(in srgb, var(--accent) 50%, transparent);
+  --focus-fill: color-mix(in srgb, var(--accent) 12%, transparent);
+  --field-focus-border: color-mix(in srgb, var(--accent) 45%, var(--border-strong));
+  --selected-fill: color-mix(in srgb, var(--accent) 12%, transparent);
+  --spot-fill: color-mix(in srgb, var(--text) 4%, transparent);
+  --spot-edge: color-mix(in srgb, var(--text) 18%, transparent);
+  --cz-ctx-neutral: color-mix(in srgb, var(--text) 62%, transparent);
+  --cz-ctx-tag-bg: color-mix(in srgb, var(--text) 7%, transparent);
+}
+:root[data-theme="light"] .cz-ctx {
+  --accent: #2b2723;
+  --on-accent: #f6f2ec;
+  --cz-ctx-knob-on: #f6f2ec;
+}

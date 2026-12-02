@@ -74,7 +74,7 @@ export function SpeechSection() {
   const saveQuiet = useCallback((patch: SpeechSettingsPatch) => { save(patch).catch(() => { /* 已回滚 */ }); }, [save]);
 
   return (
-    <Fold title="语音" icon="volume" hue={330} tone={foldTone(settings, status)} extra={foldExtra(settings, status)} open={open} onToggle={() => setOpen((v) => !v)}>
+    <Fold title="语音" icon="volume" tone={foldTone(settings, status)} extra={foldExtra(settings, status)} open={open} onToggle={() => setOpen((v) => !v)}>
       {!settings ? (
         <p className="cz-vset__empty">{error ? '读取语音设置失败' : '读取中…'}</p>
       ) : (

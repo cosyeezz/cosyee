@@ -57,8 +57,8 @@
 }
 .cz-ctx__link:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
 .cz-ctx__link:disabled { color: var(--text-3); cursor: default; }
-.cz-ctx__link.is-primary { background: var(--accent); color: var(--on-accent); }
-.cz-ctx__link.is-primary:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 88%, var(--text)); color: var(--on-accent); }
+.cz-ctx__link.is-primary { border: 1px solid var(--border-strong); background: var(--bg-elev); color: var(--text); }
+.cz-ctx__link.is-primary:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
 
 /* 按下与键盘焦点：所有按钮一致 */
 :is(.cz-ctx__icon-btn, .cz-ctx__link, .cz-ctx__mode, .cz-ctx__batch-btn, .cz-ctx__batch-mode, .cz-ctx__batch-done, .cz-ctx__undo, .cz-ctx__btn, .cz-ctx__confirm-btn):active:not(:disabled) { transform: scale(.97); }

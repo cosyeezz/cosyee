@@ -33,19 +33,10 @@
   align-items: center;
   justify-content: space-between;
   gap: 2px var(--sp-2);
-  padding: 7px 10px;
-  border-radius: var(--r-sm);
-  border: 1px solid var(--border);
-  background: color-mix(in srgb, var(--text) 3%, transparent);
+  padding: 2px 0;
   font-size: var(--fs-xs);
   font-variant-numeric: tabular-nums;
   animation: cz-eset-in 220ms cubic-bezier(.16, 1, .3, 1) both;
-  transition: border-color 180ms var(--ease-out), background-color 180ms var(--ease-out);
-}
-
-.cz-eset__stat.is-due {
-  border-color: color-mix(in srgb, var(--accent) 32%, transparent);
-  background: color-mix(in srgb, var(--accent) 8%, transparent);
 }
 
 .cz-eset__stat-main {
@@ -65,10 +56,6 @@
   color: var(--text);
 }
 
-.cz-eset__stat.is-due .cz-eset__stat-main strong {
-  color: var(--accent);
-}
-
 .cz-eset__stat-sub,
 .cz-eset__stat-muted {
   color: var(--text-3);
@@ -81,21 +68,12 @@
   height: 6px;
   border-radius: 50%;
   background: var(--accent);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
 }
 
 .cz-eset__acts {
   display: flex;
   padding-top: 2px;
-}
-
-.cz-eset__open.is-due {
-  border-color: color-mix(in srgb, var(--accent) 38%, transparent);
-  color: var(--accent);
-}
-
-.cz-eset__open.is-due:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--accent) 10%, transparent);
 }
 
 @keyframes cz-eset-in {

@@ -255,7 +255,7 @@
   line-height: 18px;
   white-space: nowrap;
 }
-.cz-vset__tag.is-ok { background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--cz-vset-accent-ink); }
+.cz-vset__tag.is-ok { background: var(--cz-ctx-tag-bg); color: var(--text-2); }
 .cz-vset__tag.is-no { background: color-mix(in srgb, var(--text) 8%, transparent); color: var(--text-2); }
 
 /* 今日用量：细条 + 数字；用满转警示色 */
@@ -282,7 +282,7 @@
   position: absolute;
   inset: 0;
   border-radius: inherit;
-  background: var(--accent);
+  background: var(--text-2);
   transform-origin: left center;
   transition: transform 420ms cubic-bezier(.16, 1, .3, 1), background-color 200ms var(--ease);
 }

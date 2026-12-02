@@ -365,10 +365,10 @@ button.cz-ctx__usage-row { cursor: pointer; transition: color var(--dur-fast) va
 .cz-ctx__cost-mix { background: transparent; }
 .cz-ctx__cost-svg { cursor: pointer; }
 .cz-ctx__cost-svg.is-static { cursor: default; }
-.cz-ctx__cost-bar { fill: color-mix(in srgb, var(--accent) 45%, transparent); transition: fill var(--dur-fast) var(--ease); }
-.cz-ctx__cost-bar.is-sub { fill: color-mix(in srgb, var(--accent) 22%, transparent); }
-.cz-ctx__cost-col.is-hover .cz-ctx__cost-bar { fill: var(--accent); }
-.cz-ctx__cost-col.is-hover .cz-ctx__cost-bar.is-sub { fill: color-mix(in srgb, var(--accent) 55%, transparent); }
+.cz-ctx__cost-bar { fill: color-mix(in srgb, var(--text) 30%, transparent); transition: fill var(--dur-fast) var(--ease); }
+.cz-ctx__cost-bar.is-sub { fill: color-mix(in srgb, var(--text) 16%, transparent); }
+.cz-ctx__cost-col.is-hover .cz-ctx__cost-bar { fill: var(--text-2); }
+.cz-ctx__cost-col.is-hover .cz-ctx__cost-bar.is-sub { fill: color-mix(in srgb, var(--text) 40%, transparent); }
 .cz-ctx__cost-compact { stroke: var(--warn); stroke-width: 1; stroke-dasharray: 2 2; }
 .cz-ctx__cache-tip-row.is-quote { color: var(--text); max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cz-ctx__cache-tip-row.is-part { color: var(--text-3); }

@@ -1,8 +1,7 @@
 /* 子代理面板独立样式（补充 ContextPanel.css） */
 
-/* 「开」的统一颜色：工具状态行的「开」/ 圆点与代理开关的开态同色（强调色混入正文灰，降饱和） */
-.cz-ctx__agents { --sub-on: color-mix(in srgb, var(--accent) 62%, var(--text-2)); }
-:root[data-theme="light"] .cz-ctx__agents { --sub-on: color-mix(in srgb, var(--accent) 78%, var(--text-2)); }
+/* 「开」的统一颜色：工具状态行的「开」/ 圆点用中性次要色 */
+.cz-ctx__agents { --sub-on: var(--text-2); }
 
 /* 标题行：展开后摘要淡出（内容就在下面），不再和标题挤在一行被截断 */
 .cz-ctx__agents > .cz-ctx__fold .cz-ctx__fold-extra {

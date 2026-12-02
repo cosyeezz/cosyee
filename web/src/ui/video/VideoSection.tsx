@@ -59,7 +59,7 @@ export function VideoSection() {
   const extra = !status ? undefined : cooling ? `${cooling} 个平台冷却中` : status.cacheBytes ? `缓存 ${formatBytes(status.cacheBytes)}` : undefined;
 
   return (
-    <Fold title="视频" icon="video" hue={30} tone={cooling ? 'warn' : 'on'} extra={extra} open={open} onToggle={() => setOpen((v) => !v)}>
+    <Fold title="视频" icon="video" tone={cooling ? 'warn' : 'on'} extra={extra} open={open} onToggle={() => setOpen((v) => !v)}>
       {!status ? (
         <p className="cz-vset__empty">{error ? '读取视频设置失败' : '读取中…'}</p>
       ) : (

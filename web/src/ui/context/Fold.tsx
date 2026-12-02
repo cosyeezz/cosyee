@@ -1,11 +1,11 @@
 // 上下文栏的折叠小节：整行标题可点（图标色块 + 名字 / 数量 + 占比细条 + 状态胶囊 + 悬停才出现的箭头），内容展开 / 收起；退场播完才卸载。
-import { useEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { Icon, type IconName } from '../icons/Icon';
 import { motionOK } from '../motion/reduced';
 import { leavingProps, usePresence } from '../motion/usePresence';
 import { CountBadge } from '../panel';
 
-/** 折叠头右侧状态胶囊的语气：on 薄玻璃 + 绿点；warn 琥珀点；due 强调色呼吸点；off 虚线淡字、无点 */
+/** 折叠头右侧状态胶囊的语气：on 薄玻璃、无点；warn 琥珀点；due 强调色呼吸点；off 虚线淡字、无点 */
 export type FoldTone = 'on' | 'warn' | 'due' | 'off';
 
 /** 收起时标题下方占比细条的一段：w 0 实色、1 半透明、2 轨道色 */
@@ -58,13 +58,11 @@ export function Chevron({ open, size = 14 }: { open: boolean; size?: number }) {
 }
 
 export function Fold({
-  title, icon, hue, tone, dot, count, empty = '无', extra, meter, open, onToggle, className, children,
+  title, icon, tone, dot, count, empty = '无', extra, meter, open, onToggle, className, children,
 }: {
   title: string;
-  /** 行首图标（放在「设置」式圆角色块里） */
+  /** 行首图标（放在圆角中性色块里） */
   icon?: IconName;
-  /** 图标色块的色相（oklch 的 h，低彩度，只换色相） */
-  hue?: number;
   /** 右侧状态胶囊的语气，默认 on；dot 为真时默认 due */
   tone?: FoldTone;
   /** 有需要处理的事（如自我优化有对象达到阈值）：胶囊里的点换成强调色并缓慢呼吸 */
@@ -137,7 +135,7 @@ export function Fold({
         disabled={isEmpty}
       >
         {icon && (
-          <span className="cz-ctx__fold-ico" style={hue !== undefined ? ({ '--h': hue } as CSSProperties) : undefined} aria-hidden="true">
+          <span className="cz-ctx__fold-ico" aria-hidden="true">
             <Icon name={icon} size={14} />
           </span>
         )}
@@ -156,7 +154,8 @@ export function Fold({
         </span>
         {chipText && (
           <span className={`cz-ctx__fold-extra is-${chipTone}`} title={chipText}>
-            {chipTone !== 'off' && <span className={chipTone === 'due' ? 'cz-ctx__fold-dot' : 'cz-ctx__fold-pip'} aria-hidden="true" />}
+            {chipTone === 'warn' && <span className="cz-ctx__fold-pip" aria-hidden="true" />}
+            {chipTone === 'due' && <span className="cz-ctx__fold-dot" aria-hidden="true" />}
             <span className="cz-ctx__fold-text">{chipText}</span>
           </span>
         )}

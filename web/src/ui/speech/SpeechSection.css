@@ -23,17 +23,17 @@
 /* 「更换 / 取消」是文字按钮：不占满按钮列宽，贴右 */
 .cz-sset .cz-vset__row > .cz-vset__btn.is-ghost { width: auto; min-width: 0; padding: 0 6px; margin-right: -6px; }
 
-/* ───── 服务分段：选中段用强调色描边 + 淡强调底 + 强调色字（参照客户端组件页分段的选中强调），亮暗都一眼可辨 ───── */
-.cz-sset .cz-vset__seg button.is-on { color: var(--cz-vset-accent-ink); font-weight: 600; }
-.cz-sset .cz-vset__seg-thumb {
-  background: color-mix(in srgb, var(--accent) 12%, var(--bg-elev));
-  box-shadow: 0 1px 2px rgb(0 0 0 / .14), 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
-}
+/* ───── 服务分段：选中段是抬起的中性块，亮暗都一眼可辨 ───── */
+.cz-sset .cz-vset__seg button.is-on { color: var(--text); font-weight: 600; }
+.cz-sset .cz-vset__seg-thumb,
 :root[data-theme="dark"] .cz-sset .cz-vset__seg-thumb {
-  background: color-mix(in srgb, var(--accent) 26%, var(--bg-elev));
-  box-shadow: 0 1px 2px rgb(0 0 0 / .4), 0 0 0 1px color-mix(in srgb, var(--accent) 62%, transparent), inset 0 1px 0 rgb(255 255 255 / .06);
+  background: color-mix(in srgb, var(--text) 13%, var(--bg-elev));
+  box-shadow: 0 1px 2px rgb(0 0 0 / .3), inset 0 1px 0 rgb(255 255 255 / .06);
 }
-:root[data-theme="dark"] .cz-sset .cz-vset__seg button.is-on { color: color-mix(in srgb, var(--accent) 35%, var(--text)); }
+:root[data-theme="light"] .cz-sset .cz-vset__seg-thumb {
+  background: #fff;
+  box-shadow: 0 1px 2px rgb(0 0 0 / .12), 0 0 0 .5px rgb(0 0 0 / .06);
+}
 
 /* 单行输入框：值或占位符放不下时显示省略号 */
 .cz-sset__ellipsis,

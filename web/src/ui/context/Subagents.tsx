@@ -958,7 +958,6 @@ export function Subagents({
     <Fold
       title="子代理"
       icon="tool-agent"
-      hue={230}
       className="cz-ctx__agents"
       extra={extra}
       tone={fallback || defaultDown !== null ? 'warn' : 'on'}

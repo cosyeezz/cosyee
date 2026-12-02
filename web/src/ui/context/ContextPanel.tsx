@@ -407,7 +407,6 @@ export function ContextPanel({
           <Fold
             title="Skills"
             icon="tool-skill"
-            hue={250}
             count={skills.length}
             empty="无"
             extra={skillsOpen ? undefined : skillSummary(skills)}
@@ -533,7 +532,6 @@ export function ContextPanel({
           <Fold
             title="工具"
             icon="tool-bash"
-            hue={285}
             count={toolList.length}
             extra={!toolsOpen && offCount > 0 ? `${offCount} 已停用` : undefined}
             meter={[{ n: toolList.length - offCount, w: 0 }, { n: offCount, w: 2 }]}
@@ -593,10 +591,15 @@ export function ContextPanel({
           <Collapsible
             title="MCP"
             icon="tool-mcp"
-            hue={160}
             count={servers.length}
             empty="未配置"
-            tone={servers.some((s) => s.status === 'failed' || s.status === 'needs-auth') ? 'warn' : 'on'}
+            tone={
+              servers.some((s) => s.status === 'failed' || s.status === 'needs-auth')
+                ? 'warn'
+                : servers.some((s) => s.status === 'connected')
+                  ? 'on'
+                  : 'off'
+            }
             extra={`${servers.filter((s) => s.status === 'connected').length} 已连接`}
             open={mcpOpen}
             onToggle={() => setMcpOpen((v) => !v)}
@@ -954,7 +957,12 @@ function skillMeter(skills: readonly ContextSkill[]): FoldPart[] {
 
 function skillSummary(skills: readonly ContextSkill[]): string {
   const n = (m: SkillMode) => skills.filter((s) => s.mode === m).length;
-  return `${n('on')} 开 · ${n('user-invocable-only')} 手动 · ${n('off')} 关`;
+  const parts: string[] = [];
+  const on = n('on');
+  const manual = n('user-invocable-only');
+  if (on > 0) parts.push(`${on} 开`);
+  if (manual > 0) parts.push(`${manual} 手动`);
+  return parts.length > 0 ? parts.join(' · ') : '全部关闭';
 }
 
 /** Skills 列表上方：批量操作 + 撤销；进入勾选模式后显示全选、计数、状态按钮与完成 */
@@ -1609,10 +1617,9 @@ function useSkillFlip(listRef: RefObject<HTMLElement>, orderKey: string, open: b
 }
 
 function Collapsible({
-  title, icon, hue, tone, empty, meter, count, extra, open, onToggle, toolbar, listClass, listRef, children,
+  title, icon, tone, empty, meter, count, extra, open, onToggle, toolbar, listClass, listRef, children,
 }: {
   icon?: IconName;
-  hue?: number;
   tone?: FoldTone;
   empty?: string;
   meter?: readonly FoldPart[];
@@ -1630,7 +1637,7 @@ function Collapsible({
   children: ReactNode;
 }) {
   return (
-    <Fold title={title} icon={icon} hue={hue} tone={tone} empty={empty} meter={meter} count={count} extra={extra} open={open} onToggle={onToggle}>
+    <Fold title={title} icon={icon} tone={tone} empty={empty} meter={meter} count={count} extra={extra} open={open} onToggle={onToggle}>
       {toolbar}
       <ul ref={listRef} className={`cz-ctx__list cz-ctx__list--plain${listClass ? ` ${listClass}` : ''}`}>
         {children}

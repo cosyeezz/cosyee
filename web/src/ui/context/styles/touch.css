@@ -6,11 +6,11 @@
   .cz-ctx__tchip { height: auto; min-height: var(--cz-ctx-ctl); padding-block: 4px; }
   .cz-ctx__icon-btn { width: 40px; height: 40px; }
   .cz-ctx__head-actions { margin-right: -10px; }
-  .cz-ctx__switch { width: 36px; height: 20px; border-radius: 10px; }
+  .cz-ctx__switch { width: 38px; height: 22px; border-radius: 11px; }
   .cz-ctx__switch::after { inset: -12px -8px; }
-  .cz-ctx__knob { width: 16px; height: 16px; }
+  .cz-ctx__knob { width: 18px; height: 18px; }
   .cz-ctx__switch.is-on .cz-ctx__knob { transform: translateX(16px); }
-  .cz-ctx__switch.is-on:active:not(:disabled) .cz-ctx__knob { transform: translateX(14px) scale(1.2, 1); }
+  .cz-ctx__switch.is-on:active:not(:disabled) .cz-ctx__knob { transform: translateX(14px) scale(1.18, 1); }
   .cz-ctx__link { min-height: 36px; padding-inline: var(--sp-3); }
   .cz-ctx__cw-chip,
   .cz-ctx__cw-acts .cz-ctx__link { min-height: 36px; }

@@ -48,7 +48,6 @@ export function EvolveSection({ summary, onOpen, onToggle }: EvolveSectionProps)
     <Fold
       title="自我优化"
       icon="wand"
-      hue={75}
       dot={enabled && dueCount > 0}
       tone={!enabled ? 'off' : undefined}
       extra={extra}
@@ -98,7 +97,7 @@ export function EvolveSection({ summary, onOpen, onToggle }: EvolveSectionProps)
         <div className="cz-eset__acts">
           <button
             type="button"
-            className={`cz-ctx__btn cz-ctx__btn--block cz-eset__open${enabled && dueCount > 0 ? ' is-due' : ''}`}
+            className="cz-ctx__btn cz-ctx__btn--block cz-eset__open"
             disabled={!onOpen}
             aria-haspopup="dialog"
             onClick={onOpen}

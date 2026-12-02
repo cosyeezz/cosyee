@@ -61,7 +61,8 @@ describe('ContextPanel Skills', () => {
     const el = mount2({ onSkillMode });
     const titles = [...el.querySelectorAll('.cz-ctx__fold-title')].map((t) => t.textContent);
     expect(titles.indexOf('Skills')).toBeLessThan(titles.indexOf('MCP'));
-    expect(el.textContent).toContain('4 开 · 2 手动 · 1 关');
+    expect(el.textContent).toContain('4 开 · 2 手动');
+    expect(el.textContent).not.toContain('1 关');
 
     openFold(el, 'Skills');
     expect(el.querySelectorAll('.cz-ctx__skill').length).toBe(7);
@@ -74,7 +75,7 @@ describe('ContextPanel Skills', () => {
     // 头部大数字 + 三态占比条；展开后折叠头不再重复摘要
     expect(el.querySelector('.cz-ctx__shero .cz-ctx__thero-num')?.textContent).toBe('7');
     expect(el.querySelectorAll('.cz-ctx__smeter .cz-ctx__tmeter-seg').length).toBe(3);
-    expect(el.textContent).not.toContain('4 开 · 2 手动 · 1 关');
+    expect(el.textContent).not.toContain('4 开 · 2 手动');
     const btn = xlsx as HTMLButtonElement;
     expect(btn.getAttribute('aria-label')).toContain('关');
 
