@@ -23,7 +23,7 @@
 }
 
 /* 展开时头部已有大号总数：折叠头右侧的总数徽标隐藏，收起时照常显示 */
-.cz-ctx__section--tools.is-open > .cz-ctx__fold > .cz-ctx__fold-count { display: none; }
+.cz-ctx__section--tools.is-open > .cz-ctx__fold .cz-ctx__fold-count { display: none; }
 
 /* 头部：大数字 + 摘要 */
 .cz-ctx__thero { min-width: 0; }

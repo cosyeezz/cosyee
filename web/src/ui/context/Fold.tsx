@@ -1,9 +1,18 @@
-// 上下文栏的折叠小节：整行标题可点，箭头旋转，内容展开 / 收起；退场播完才卸载。
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
-import { Icon } from '../icons/Icon';
+// 上下文栏的折叠小节：整行标题可点（图标色块 + 名字 / 数量 + 占比细条 + 状态胶囊 + 悬停才出现的箭头），内容展开 / 收起；退场播完才卸载。
+import { useEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { Icon, type IconName } from '../icons/Icon';
 import { motionOK } from '../motion/reduced';
 import { leavingProps, usePresence } from '../motion/usePresence';
-import { CountBadge, StatusDot } from '../panel';
+import { CountBadge } from '../panel';
+
+/** 折叠头右侧状态胶囊的语气：on 薄玻璃 + 绿点；warn 琥珀点；due 强调色呼吸点；off 虚线淡字、无点 */
+export type FoldTone = 'on' | 'warn' | 'due' | 'off';
+
+/** 收起时标题下方占比细条的一段：w 0 实色、1 半透明、2 轨道色 */
+export interface FoldPart {
+  n: number;
+  w: 0 | 1 | 2;
+}
 
 const REVEAL_MS = 220;
 
@@ -49,17 +58,25 @@ export function Chevron({ open, size = 14 }: { open: boolean; size?: number }) {
 }
 
 export function Fold({
-  title, tag, dot, count, extra, open, onToggle, className, children,
+  title, icon, hue, tone, dot, count, empty = '无', extra, meter, open, onToggle, className, children,
 }: {
   title: string;
-  /** 标题旁的小标签（如「全局」） */
-  tag?: ReactNode;
-  /** 标题旁的强调色小圆点（如自我优化有对象达到阈值） */
+  /** 行首图标（放在「设置」式圆角色块里） */
+  icon?: IconName;
+  /** 图标色块的色相（oklch 的 h，低彩度，只换色相） */
+  hue?: number;
+  /** 右侧状态胶囊的语气，默认 on；dot 为真时默认 due */
+  tone?: FoldTone;
+  /** 有需要处理的事（如自我优化有对象达到阈值）：胶囊里的点换成强调色并缓慢呼吸 */
   dot?: boolean;
   /** 条目数；0 时不可展开。不传则不显示数字、总能展开 */
   count?: number;
-  /** 标题右侧的摘要（如「3 开」），放不下时省略 */
+  /** count 为 0 时胶囊里的文字 */
+  empty?: string;
+  /** 标题右侧的摘要（如「3 开」），做成状态胶囊，放不下时省略 */
   extra?: string;
+  /** 收起时标题下方的占比细条 */
+  meter?: readonly FoldPart[];
   open: boolean;
   onToggle: () => void;
   className?: string;
@@ -103,23 +120,47 @@ export function Fold({
     };
   }, [shown]);
 
+  const isEmpty = count === 0;
+  const chipTone: FoldTone = isEmpty ? 'off' : (tone ?? (dot ? 'due' : 'on'));
+  const chipText = isEmpty ? empty : extra;
+  const showMeter = !!meter && !shown && !isEmpty && meter.some((p) => p.n > 0);
+
   return (
     <section ref={ref} className={`cz-ctx__section cz-ctx__section--fold${shown ? ' is-open' : ''}${className ? ` ${className}` : ''}`}>
       <button
         ref={btn}
         type="button"
-        className={`cz-ctx__fold${stuck ? ' is-stuck' : ''}`}
+        className={`cz-ctx__fold cz-spot${stuck ? ' is-stuck' : ''}`}
         onClick={onToggle}
         aria-expanded={shown}
         aria-controls={shown ? id : undefined}
-        disabled={count === 0}
+        disabled={isEmpty}
       >
-        <Chevron open={shown} />
-        <span className="cz-ctx__fold-title">{title}</span>
-        {tag}
-        {dot && <StatusDot className="cz-ctx__fold-dot" />}
-        {extra && count !== 0 && <span className="cz-ctx__fold-extra" title={extra}>{extra}</span>}
-        {count !== undefined && <CountBadge>{count}</CountBadge>}
+        {icon && (
+          <span className="cz-ctx__fold-ico" style={hue !== undefined ? ({ '--h': hue } as CSSProperties) : undefined} aria-hidden="true">
+            <Icon name={icon} size={14} />
+          </span>
+        )}
+        <span className="cz-ctx__fold-label">
+          <span className="cz-ctx__fold-line">
+            <span className="cz-ctx__fold-title">{title}</span>
+            {count !== undefined && !isEmpty && <CountBadge>{count}</CountBadge>}
+          </span>
+          {showMeter && (
+            <span className="cz-ctx__fold-meter" aria-hidden="true">
+              {meter.map((p, i) => (
+                <i key={i} className={`is-w${p.w}`} style={{ flexGrow: p.n }} />
+              ))}
+            </span>
+          )}
+        </span>
+        {chipText && (
+          <span className={`cz-ctx__fold-extra is-${chipTone}`} title={chipText}>
+            {chipTone !== 'off' && <span className={chipTone === 'due' ? 'cz-ctx__fold-dot' : 'cz-ctx__fold-pip'} aria-hidden="true" />}
+            <span className="cz-ctx__fold-text">{chipText}</span>
+          </span>
+        )}
+        <Chevron open={shown} size={12} />
       </button>
       <Reveal open={shown} id={id}>{children}</Reveal>
     </section>

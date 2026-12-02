@@ -4,11 +4,7 @@
 .cz-ctx__agents { --sub-on: color-mix(in srgb, var(--accent) 62%, var(--text-2)); }
 :root[data-theme="light"] .cz-ctx__agents { --sub-on: color-mix(in srgb, var(--accent) 78%, var(--text-2)); }
 
-/* 标题行：「全局」做成发丝边小标签；展开后摘要淡出（内容就在下面），不再和标题挤在一行被截断 */
-.cz-ctx__agents > .cz-ctx__fold > .cz-sub__tag {
-  background: transparent;
-  box-shadow: inset 0 0 0 1px var(--border-strong);
-}
+/* 标题行：展开后摘要淡出（内容就在下面），不再和标题挤在一行被截断 */
 .cz-ctx__agents > .cz-ctx__fold .cz-ctx__fold-extra {
   transition: opacity var(--dur) var(--ease);
 }

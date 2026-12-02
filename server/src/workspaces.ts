@@ -1,7 +1,7 @@
 // 工作空间列表与持久化：~/.cosyee/state.json = { workspaces, current, unread }，原子写。
 import fs from 'node:fs';
 import path from 'node:path';
-import { DEFAULT_SUBAGENTS, DEFAULT_VIDEO_SETTINGS, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SUBAGENT_MODES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountMode, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type ModelAlias, type ReplyMap, type SessionConfig, type SkillMode, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentTypeOverrides, type ToolProfile, type VideoSettings, type Workspace } from '@cosyee/shared';
+import { DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SUBAGENTS, DEFAULT_VIDEO_SETTINGS, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SUBAGENT_MODES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountMode, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type ModelAlias, type ReplyMap, type SessionConfig, type SkillMode, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentTypeOverrides, type ToolProfile, type VideoSettings, type Workspace } from '@cosyee/shared';
 import { readApiConfig } from './accounts/api-config.js';
 import { cosyeeHome, isSafeId, normalizeDir, pathKey } from './paths.js';
 import { sanitizeReplies } from './replies.js';
@@ -89,6 +89,8 @@ export interface PersistedState {
   inflight: Record<string, { cwd: string; at: number }>;
   /** 视频理解设置（代理、时长上限、每日上限） */
   video?: VideoSettings;
+  /** 语音设置（提供方、音色、语速、自定义热词） */
+  speech?: SpeechSettings;
   /** 委派各后端禁用名单的覆盖（默认在代码里；最终 = 默认 ∪ extraDenied − allowed） */
   delegateTuning?: DelegateTuning;
   /** 各委派后端上次探测启动成本时的 CLI 版本；第一次见到某个后端时直接记下当前版本当基线 */
@@ -193,6 +195,58 @@ export function sanitizeVideoSettings(patch: unknown, current: VideoSettings = D
     proxy: patch.proxy === undefined ? base.proxy : (validVideoProxy(patch.proxy) ?? DEFAULT_VIDEO_SETTINGS.proxy),
     maxMinutes: patch.maxMinutes === undefined ? base.maxMinutes : (validVideoInt(patch.maxMinutes, 1, 180) ?? DEFAULT_VIDEO_SETTINGS.maxMinutes),
     dailyLimit: patch.dailyLimit === undefined ? base.dailyLimit : (validVideoInt(patch.dailyLimit, 1, 100) ?? DEFAULT_VIDEO_SETTINGS.dailyLimit),
+  };
+}
+
+const SPEECH_VOICE_RE = /^[A-Za-z0-9._-]{1,120}$/;
+
+function validSpeechProvider(v: unknown): SpeechProvider | null {
+  return v === 'doubao' || v === 'local' ? v : null;
+}
+
+function validSpeechVoice(v: unknown): string | null {
+  if (typeof v !== 'string') return null;
+  const s = v.trim();
+  return SPEECH_VOICE_RE.test(s) ? s : null;
+}
+
+function validSpeechSpeed(v: unknown): number | null {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return null;
+  if (v < 0.5 || v > 2.0) return null;
+  return Math.round(v * 100) / 100;
+}
+
+function validSpeechHotwords(v: unknown): string[] | null {
+  if (!Array.isArray(v)) return null;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of v) {
+    if (typeof item !== 'string') continue;
+    const w = item.trim();
+    if (!w || w.length > 64) continue;
+    const key = w.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(w);
+    if (out.length >= 100) break;
+  }
+  return out;
+}
+
+/** 校验并合并语音设置；未提供的字段沿用 current，非法值回落默认 */
+export function sanitizeSpeechSettings(patch: unknown, current: SpeechSettings = DEFAULT_SPEECH_SETTINGS): SpeechSettings {
+  const base: SpeechSettings = {
+    provider: validSpeechProvider(current?.provider) ?? DEFAULT_SPEECH_SETTINGS.provider,
+    voice: validSpeechVoice(current?.voice) ?? DEFAULT_SPEECH_VOICE,
+    speed: validSpeechSpeed(current?.speed) ?? DEFAULT_SPEECH_SETTINGS.speed,
+    hotwords: validSpeechHotwords(current?.hotwords) ?? [],
+  };
+  if (!isPlainObj(patch)) return base;
+  return {
+    provider: patch.provider === undefined ? base.provider : (validSpeechProvider(patch.provider) ?? DEFAULT_SPEECH_SETTINGS.provider),
+    voice: patch.voice === undefined ? base.voice : (validSpeechVoice(patch.voice) ?? DEFAULT_SPEECH_VOICE),
+    speed: patch.speed === undefined ? base.speed : (validSpeechSpeed(patch.speed) ?? DEFAULT_SPEECH_SETTINGS.speed),
+    hotwords: patch.hotwords === undefined ? [...base.hotwords] : (validSpeechHotwords(patch.hotwords) ?? []),
   };
 }
 
@@ -422,7 +476,7 @@ function applySubagentPresetsV2(cfg: SubagentConfig): void {
 function emptyState(): PersistedState {
   const subagents = structuredClone(DEFAULT_SUBAGENTS);
   const profiles = ToolProfiles.migrate({ subagents, disabledTools: [], disabledAgents: [] });
-  return { workspaces: [], current: null, unread: {}, defaults: null, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveEnabled: true, sessionConfigs: {}, forks: {}, replies: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, mode: 'switch', sessions: {} }, delegateDefaultAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {} };
+  return { workspaces: [], current: null, unread: {}, defaults: null, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveEnabled: true, sessionConfigs: {}, forks: {}, replies: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, mode: 'switch', sessions: {} }, delegateDefaultAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, speech: { ...DEFAULT_SPEECH_SETTINGS, hotwords: [] }, delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {} };
 }
 
 function entries(v: unknown): [string, Record<string, unknown>][] {
@@ -638,6 +692,7 @@ function sanitize(raw: unknown): PersistedState {
   s.disabledTools = [...curProf.disabledTools];
   s.disabledAgents = [...curProf.disabledAgents[curProf.subagents.mode]];
   s.video = sanitizeVideoSettings(o.video, DEFAULT_VIDEO_SETTINGS);
+  s.speech = sanitizeSpeechSettings(o.speech, DEFAULT_SPEECH_SETTINGS);
   s.delegateTuning = sanitizeDelegateTuning(o.delegateTuning);
   s.delegateProbe = sanitizeDelegateProbe(o.delegateProbe);
   const agy = o.agyAccounts as Record<string, unknown> | undefined;
@@ -830,6 +885,20 @@ export class StateStore {
     this.data.video = next;
     this.save();
     return { ...next };
+  }
+
+  /** 读取语音设置（副本） */
+  getSpeechSettings(): SpeechSettings {
+    const cur = this.data.speech ?? DEFAULT_SPEECH_SETTINGS;
+    return { ...cur, hotwords: [...cur.hotwords] };
+  }
+
+  /** 更新语音设置（局部补丁，校验后原子落盘） */
+  setSpeechSettings(patch: Partial<SpeechSettings>): SpeechSettings {
+    const next = sanitizeSpeechSettings(patch, this.getSpeechSettings());
+    this.data.speech = next;
+    this.save();
+    return { ...next, hotwords: [...next.hotwords] };
   }
 
   /** 读取委派禁用名单覆盖（副本） */

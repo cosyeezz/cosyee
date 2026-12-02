@@ -9,6 +9,20 @@ const h = vi.hoisted(() => {
     pState = next;
     playerListeners.forEach((fn) => fn());
   };
+
+  const streamListeners = new Set<() => void>();
+  let streamSupported = false;
+  let streamBusy = false;
+  let lastStreamOpts: {
+    sectionId?: string;
+    onFallback?: (reason: string, message: string) => void;
+    onError?: (reason: string, message: string) => void;
+  } | null = null;
+  const setStreamBusy = (busy: boolean) => {
+    streamBusy = busy;
+    streamListeners.forEach((fn) => fn());
+  };
+
   return {
     onFrame: null as ((f: Float32Array) => void) | null,
     onEnded: null as (() => void) | null,
@@ -30,6 +44,32 @@ const h = vi.hoisted(() => {
       return () => { playerListeners.delete(fn); };
     },
     isBusy: () => pState.phase !== 'idle',
+
+    // streamPlayer mock
+    setStreamSupported: (v: boolean) => { streamSupported = v; },
+    setStreamBusy,
+    getLastStreamOpts: () => lastStreamOpts,
+    streamIsSupported: () => streamSupported,
+    streamIsBusy: () => streamBusy,
+    streamSubscribe: (fn: () => void) => {
+      streamListeners.add(fn);
+      return () => { streamListeners.delete(fn); };
+    },
+    streamUnlock: vi.fn(),
+    streamStartTurn: vi.fn((_turnId: string, opts?: typeof lastStreamOpts) => {
+      if (!streamSupported) return false;
+      lastStreamOpts = opts ?? null;
+      setStreamBusy(true);
+      return true;
+    }),
+    streamAppendText: vi.fn(),
+    streamEndTurn: vi.fn(),
+    streamCancel: vi.fn(() => {
+      setStreamBusy(false);
+    }),
+    streamDispose: vi.fn(() => {
+      setStreamBusy(false);
+    }),
   };
 });
 
@@ -51,6 +91,17 @@ vi.mock('./player', () => ({
   getState: h.getPlayer,
   isBusy: h.isBusy,
   subscribe: h.subscribePlayer,
+}));
+vi.mock('./streamPlayer', () => ({
+  isSupported: h.streamIsSupported,
+  isBusy: h.streamIsBusy,
+  subscribe: h.streamSubscribe,
+  unlock: h.streamUnlock,
+  startTurn: h.streamStartTurn,
+  appendText: h.streamAppendText,
+  endTurn: h.streamEndTurn,
+  cancel: h.streamCancel,
+  dispose: h.streamDispose,
 }));
 
 import * as call from './call';
@@ -83,6 +134,14 @@ describe('全双工通话模式', () => {
     h.stop.mockClear();
     h.close.mockClear();
     h.setPlayer({ key: null, phase: 'idle' });
+    h.setStreamSupported(false);
+    h.setStreamBusy(false);
+    h.streamUnlock.mockClear();
+    h.streamStartTurn.mockClear();
+    h.streamAppendText.mockClear();
+    h.streamEndTurn.mockClear();
+    h.streamCancel.mockClear();
+    h.streamDispose.mockClear();
   });
   afterEach(() => call.hangup());
 
@@ -268,5 +327,95 @@ describe('全双工通话模式', () => {
     call.syncSession({ sessionId: 's1', loading: false, running: false, turns: [t0], answerStreaming: false, prompts: [] });
     expect(call.getState().agent).toBe('idle');
     expect(h.enqueue).not.toHaveBeenCalled();
+  });
+
+  it('边生成边朗读：流式增量直推 streamPlayer，完成后 endTurn 且移入 steps 不重复念', async () => {
+    h.setStreamSupported(true);
+    await call.start({ send: () => true, interrupt: vi.fn(), running: () => false });
+    call.syncSession({ sessionId: 's1', loading: false, running: false, turns: [], answerStreaming: false, prompts: [] });
+
+    // 流式第 1 块增量
+    const t0a = mkTurn({ id: 't0', status: 'running', answer: '我先看看' });
+    call.syncSession({ sessionId: 's1', loading: false, running: true, turns: [t0a], answerStreaming: true, prompts: [] });
+    expect(h.streamStartTurn).toHaveBeenCalledTimes(1);
+    expect(h.streamStartTurn).toHaveBeenCalledWith('s1:t0:text:0', expect.objectContaining({ sectionId: expect.any(String) }));
+    expect(h.streamAppendText).toHaveBeenLastCalledWith('s1:t0:text:0', '我先看看');
+    expect(call.getState().agent).toBe('speaking');
+    expect(h.enqueue).not.toHaveBeenCalled();
+
+    // 流式第 2 块增量：仅发送新增部分
+    const t0b = mkTurn({ id: 't0', status: 'running', answer: '我先看看代码结构。' });
+    call.syncSession({ sessionId: 's1', loading: false, running: true, turns: [t0b], answerStreaming: true, prompts: [] });
+    expect(h.streamStartTurn).toHaveBeenCalledTimes(1);
+    expect(h.streamAppendText).toHaveBeenLastCalledWith('s1:t0:text:0', '代码结构。');
+
+    // 流式结束：补发尾巴并调用 endTurn，不走 player.enqueue
+    const t0c = mkTurn({ id: 't0', status: 'running', answer: '我先看看代码结构。马上好。' });
+    call.syncSession({ sessionId: 's1', loading: false, running: true, turns: [t0c], answerStreaming: false, prompts: [] });
+    expect(h.streamAppendText).toHaveBeenLastCalledWith('s1:t0:text:0', '马上好。');
+    expect(h.streamEndTurn).toHaveBeenCalledWith('s1:t0:text:0');
+    expect(h.enqueue).not.toHaveBeenCalled();
+
+    // 之后该块被移入 steps：绝不重复念
+    const t0Flushed = mkTurn({ id: 't0', status: 'done', steps: [{ kind: 'text', text: '我先看看代码结构。马上好。' }], answer: '' });
+    call.syncSession({ sessionId: 's1', loading: false, running: false, turns: [t0Flushed], answerStreaming: false, prompts: [] });
+    expect(h.enqueue).not.toHaveBeenCalled();
+  });
+
+  it('流式朗读中用户开口 barge-in 立即 cancel，且后续同块快照不再重启流式朗读', async () => {
+    h.setStreamSupported(true);
+    await call.start({ send: () => true, interrupt: vi.fn(), running: () => false });
+    call.syncSession({ sessionId: 's1', loading: false, running: false, turns: [], answerStreaming: false, prompts: [] });
+
+    const t0 = mkTurn({ id: 't0', status: 'running', answer: '正在讲解原理' });
+    call.syncSession({ sessionId: 's1', loading: false, running: true, turns: [t0], answerStreaming: true, prompts: [] });
+    expect(call.getState().agent).toBe('speaking');
+
+    // 用户开口高音量打断
+    for (let i = 0; i < 4; i++) h.onFrame!(frame(0.3));
+    expect(h.streamCancel).toHaveBeenCalled();
+
+    // 同一个被中断的块继续收到快照不会重开 startTurn
+    h.streamStartTurn.mockClear();
+    call.syncSession({
+      sessionId: 's1',
+      loading: false,
+      running: true,
+      turns: [{ ...t0, answer: '正在讲解原理，还有更多' }],
+      answerStreaming: true,
+      prompts: [],
+    });
+    expect(h.streamStartTurn).not.toHaveBeenCalled();
+  });
+
+  it('流式朗读失败回退到 player.enqueue，同一原因只提示一次', async () => {
+    h.setStreamSupported(true);
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await call.start({ send: () => true, interrupt: vi.fn(), running: () => false });
+      call.syncSession({ sessionId: 's1', loading: false, running: false, turns: [], answerStreaming: false, prompts: [] });
+
+      // 开始流式输出
+      const t0 = mkTurn({ id: 't0', status: 'running', answer: '你好世界' });
+      call.syncSession({ sessionId: 's1', loading: false, running: true, turns: [t0], answerStreaming: true, prompts: [] });
+      expect(h.streamStartTurn).toHaveBeenCalledTimes(1);
+
+      // 服务端通知连接失败回退（例如网络异常）
+      h.getLastStreamOpts()?.onFallback?.('network', '豆包流式朗读连接失败');
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(call.getState().error).toContain('回退本机合成');
+
+      // 该块流式结束时自动走 player.enqueue 补念
+      call.syncSession({ sessionId: 's1', loading: false, running: false, turns: [{ ...t0, status: 'done' }], answerStreaming: false, prompts: [] });
+      expect(h.enqueue).toHaveBeenCalledWith('s1:t0:text:0', '你好世界', 'call');
+
+      // 下一轮遇到相同原因再次回退：不再重复提示
+      const t1 = mkTurn({ id: 't1', status: 'running', answer: '第二轮回答' });
+      call.syncSession({ sessionId: 's1', loading: false, running: true, turns: [{ ...t0, status: 'done' }, t1], answerStreaming: true, prompts: [] });
+      h.getLastStreamOpts()?.onFallback?.('network', '豆包流式朗读连接失败');
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 });

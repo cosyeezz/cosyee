@@ -16,10 +16,11 @@ import { reducedMotion } from '../motion/reduced';
 import { Subagents, type SubagentsProps } from './Subagents';
 import { ContextTrend } from './ContextTrend';
 import { UsageSection, type Billing } from './UsageSection';
-import { Chevron, Fold, Reveal } from './Fold';
+import { Chevron, Fold, Reveal, type FoldPart, type FoldTone } from './Fold';
 import { CountBadge, GhostButton, MeterBar, SettingRow, Switch } from '../panel';
 import { EvolveSection } from '../evolve/EvolveSection';
 import { VideoSection } from '../video/VideoSection';
+import { SpeechSection } from '../speech/SpeechSection';
 import { toolInfo } from './toolCatalog';
 import { COSYEE_TOOL_PREFIX, isCosyeeTool } from '../../core/reducer/util';
 import {
@@ -386,168 +387,191 @@ export function ContextPanel({
           onFocusMainTrend={focusMainTrend}
         />
 
-        {/* 可展开：Skills（开 / 手动 / 关 三态） */}
-        <Collapsible
-          title="Skills"
-          count={skills.length}
-          extra={skillSummary(skills)}
-          listClass="cz-ctx__list--skills"
-          listRef={skillListRef}
-          open={skillsOpen}
-          onToggle={() => {
-            if (skillsOpen) exitSelecting();
-            setSkillsOpen((v) => !v);
-          }}
-          toolbar={
-            <SkillToolbar
-              skills={skills}
-              selecting={selecting}
-              selected={validSelected}
-              undo={undo}
-              enabled={!!onSkillModes}
-              onEnter={() => setSelecting(true)}
-              onExit={exitSelecting}
-              onToggleAll={() => {
-                if (skills.length > 0 && validSelected.size === skills.length) setSelected(new Set());
-                else setSelected(new Set(skills.map((s) => s.name)));
-              }}
-              onApplyMode={(mode) => {
-                const changes: Record<string, SkillMode> = {};
-                const prev: Record<string, SkillMode> = {};
-                for (const s of skills) {
-                  if (!validSelected.has(s.name) || s.mode === mode) continue;
-                  changes[s.name] = mode;
-                  prev[s.name] = s.mode;
-                }
-                if (Object.keys(changes).length === 0) return;
-                captureSkillPositions();
-                setUndo(prev);
-                onSkillModes?.(changes);
-                setSelected(new Set());
-              }}
-              onUndo={() => {
-                if (undo) {
+        {/* 本会话：Skills / 工具 / MCP */}
+        <div className="cz-ctx__fgroup" role="group" aria-label="本会话">
+          <p className="cz-ctx__fgroup-label" aria-hidden="true">本会话</p>
+          {/* 可展开：Skills（开 / 手动 / 关 三态） */}
+          <Collapsible
+            title="Skills"
+            icon="tool-skill"
+            hue={250}
+            count={skills.length}
+            empty="无"
+            extra={skillSummary(skills)}
+            meter={skillMeter(skills)}
+            listClass="cz-ctx__list--skills"
+            listRef={skillListRef}
+            open={skillsOpen}
+            onToggle={() => {
+              if (skillsOpen) exitSelecting();
+              setSkillsOpen((v) => !v);
+            }}
+            toolbar={
+              <SkillToolbar
+                skills={skills}
+                selecting={selecting}
+                selected={validSelected}
+                undo={undo}
+                enabled={!!onSkillModes}
+                onEnter={() => setSelecting(true)}
+                onExit={exitSelecting}
+                onToggleAll={() => {
+                  if (skills.length > 0 && validSelected.size === skills.length) setSelected(new Set());
+                  else setSelected(new Set(skills.map((s) => s.name)));
+                }}
+                onApplyMode={(mode) => {
+                  const changes: Record<string, SkillMode> = {};
+                  const prev: Record<string, SkillMode> = {};
+                  for (const s of skills) {
+                    if (!validSelected.has(s.name) || s.mode === mode) continue;
+                    changes[s.name] = mode;
+                    prev[s.name] = s.mode;
+                  }
+                  if (Object.keys(changes).length === 0) return;
                   captureSkillPositions();
-                  onSkillModes?.(undo);
-                }
-                setUndo(null);
-              }}
-            />
-          }
-        >
-          {skills.map((s) => (
-            <SkillRow
-              key={s.name}
-              skill={s}
-              ambiguous={dupSkillBases.has(skillLabel(s.name))}
-              calls={skillCallsOf(skillCounts, s.name)}
-              total={totalSkillCallsOf(toolStats?.skills, s.name)}
-              selecting={selecting}
-              checked={validSelected.has(s.name)}
-              onToggleSelect={toggleSelect}
-              onRemove={
-                onSkillRemove &&
-                ((name) => {
-                  captureSkillPositions();
+                  setUndo(prev);
+                  onSkillModes?.(changes);
+                  setSelected(new Set());
+                }}
+                onUndo={() => {
+                  if (undo) {
+                    captureSkillPositions();
+                    onSkillModes?.(undo);
+                  }
                   setUndo(null);
-                  onSkillRemove(name);
-                })
-              }
-              onReveal={onSkillReveal}
-              onOpen={onOpenSkill}
-              onMode={
-                onSkillMode &&
-                ((name, mode) => {
-                  captureSkillPositions();
-                  setUndo(null);
-                  onSkillMode(name, mode);
-                })
-              }
-            />
-          ))}
-        </Collapsible>
+                }}
+              />
+            }
+          >
+            {skills.map((s) => (
+              <SkillRow
+                key={s.name}
+                skill={s}
+                ambiguous={dupSkillBases.has(skillLabel(s.name))}
+                calls={skillCallsOf(skillCounts, s.name)}
+                total={totalSkillCallsOf(toolStats?.skills, s.name)}
+                selecting={selecting}
+                checked={validSelected.has(s.name)}
+                onToggleSelect={toggleSelect}
+                onRemove={
+                  onSkillRemove &&
+                  ((name) => {
+                    captureSkillPositions();
+                    setUndo(null);
+                    onSkillRemove(name);
+                  })
+                }
+                onReveal={onSkillReveal}
+                onOpen={onOpenSkill}
+                onMode={
+                  onSkillMode &&
+                  ((name, mode) => {
+                    captureSkillPositions();
+                    setUndo(null);
+                    onSkillMode(name, mode);
+                  })
+                }
+              />
+            ))}
+          </Collapsible>
 
-        {/* 可展开：内置工具（头部大数字 + 占比条；按常驻 / 懒加载 / 未确定分组的芯片流；停用名单全局保存） */}
-        <Fold
-          title="工具"
-          count={toolList.length}
-          extra={!toolsOpen && offCount > 0 ? `${offCount} 已停用` : undefined}
-          open={toolsOpen}
-          onToggle={() => setToolsOpen((v) => !v)}
-          className="cz-ctx__section--tools"
-        >
-          <ToolStats
-            total={toolList.length}
-            off={offCount}
-            tokens={toolTok}
-            session={sessionCalls}
-            all={allCalls}
-            sessions={toolStats?.sessions ?? 0}
+          {/* 可展开：内置工具（头部大数字 + 占比条；按常驻 / 懒加载 / 未确定分组的芯片流；停用名单全局保存） */}
+          <Fold
+            title="工具"
+            icon="tool-bash"
+            hue={285}
+            count={toolList.length}
+            extra={!toolsOpen && offCount > 0 ? `${offCount} 已停用` : undefined}
+            meter={[{ n: toolList.length - offCount, w: 0 }, { n: offCount, w: 2 }]}
+            open={toolsOpen}
+            onToggle={() => setToolsOpen((v) => !v)}
+            className="cz-ctx__section--tools"
+          >
+            <ToolStats
+              total={toolList.length}
+              off={offCount}
+              tokens={toolTok}
+              session={sessionCalls}
+              all={allCalls}
+              sessions={toolStats?.sessions ?? 0}
+            />
+            {usage.resetPending && (
+              <p className="cz-ctx__note cz-ctx__note--pending" role="status">部分修改将在下次压缩后重建会话时生效</p>
+            )}
+            {toolGroups ? (
+              <div className="cz-ctx__tgroups">
+                {toolGroups.map((g) => (
+                  <ToolGroupSection
+                    key={g.load}
+                    group={g}
+                    toolLoad={usage.toolLoad}
+                    toolTokOf={toolTokOf}
+                    cosyeeDefs={cosyeeDefs}
+                    delegateAux={delegateAux}
+                    callCounts={callCounts}
+                    allCounts={allCounts}
+                    onToggle={onToolToggle}
+                    onOpen={onOpenTool}
+                  />
+                ))}
+              </div>
+            ) : (
+              <div className="cz-ctx__tchips cz-ctx__tchips--flat">
+                {toolList.map((t) => (
+                  <ToolItem
+                    key={t.name}
+                    tool={t}
+                    calls={callsOf(callCounts, t.name)}
+                    total={allCounts ? totalCallsOf(allCounts, t.name) : null}
+                    tokens={toolTokOf.get(t.name)}
+                    loadEntry={usage.toolLoad?.[t.name]}
+                    def={cosyeeDefs.get(t.name)}
+                    auxTools={t.name === DELEGATE_TOOL ? delegateAux : undefined}
+                    onToggle={onToolToggle}
+                    onOpen={onOpenTool}
+                  />
+                ))}
+              </div>
+            )}
+          </Fold>
+
+          {/* 可展开：MCP（按服务器开关，点名字展开工具） */}
+          <Collapsible
+            title="MCP"
+            icon="tool-mcp"
+            hue={160}
+            count={servers.length}
+            empty="未配置"
+            tone={servers.some((s) => s.status === 'failed' || s.status === 'needs-auth') ? 'warn' : 'on'}
+            extra={`${servers.filter((s) => s.status === 'connected').length} 已连接`}
+            open={mcpOpen}
+            onToggle={() => setMcpOpen((v) => !v)}
+          >
+            {servers.map((s) => (
+              <McpRow key={s.name} server={s} busy={mcpBusy} onToggle={onMcpToggle} />
+            ))}
+          </Collapsible>
+
+        </div>
+
+        {/* 全局设置：对所有会话生效 */}
+        <div className="cz-ctx__fgroup" role="group" aria-label="全局设置">
+          <p className="cz-ctx__fgroup-label" aria-hidden="true" title="对所有会话生效；派发子代理时点名的模型优先">全局设置</p>
+          {subagents && <Subagents {...subagents} fallbackDisabledAgents={subagents.fallbackDisabledAgents ?? usage.disabledAgents} />}
+
+          {/* 可展开：视频理解设置（全局，不随会话变） */}
+          <VideoSection />
+
+          {/* 可展开：语音服务、朗读与识别设置（全局，不随会话变） */}
+          <SpeechSection />
+
+          {/* 可展开：内置能力自我优化（全局，不随会话变） */}
+          <EvolveSection
+            summary={evolve?.summary ?? null}
+            onOpen={evolve?.onOpen}
+            onToggle={evolve?.onToggle}
           />
-          {usage.resetPending && (
-            <p className="cz-ctx__note cz-ctx__note--pending" role="status">部分修改将在下次压缩后重建会话时生效</p>
-          )}
-          {toolGroups ? (
-            <div className="cz-ctx__tgroups">
-              {toolGroups.map((g) => (
-                <ToolGroupSection
-                  key={g.load}
-                  group={g}
-                  toolLoad={usage.toolLoad}
-                  toolTokOf={toolTokOf}
-                  cosyeeDefs={cosyeeDefs}
-                  delegateAux={delegateAux}
-                  callCounts={callCounts}
-                  allCounts={allCounts}
-                  onToggle={onToolToggle}
-                  onOpen={onOpenTool}
-                />
-              ))}
-            </div>
-          ) : (
-            <div className="cz-ctx__tchips cz-ctx__tchips--flat">
-              {toolList.map((t) => (
-                <ToolItem
-                  key={t.name}
-                  tool={t}
-                  calls={callsOf(callCounts, t.name)}
-                  total={allCounts ? totalCallsOf(allCounts, t.name) : null}
-                  tokens={toolTokOf.get(t.name)}
-                  loadEntry={usage.toolLoad?.[t.name]}
-                  def={cosyeeDefs.get(t.name)}
-                  auxTools={t.name === DELEGATE_TOOL ? delegateAux : undefined}
-                  onToggle={onToolToggle}
-                  onOpen={onOpenTool}
-                />
-              ))}
-            </div>
-          )}
-        </Fold>
-
-        {/* 可展开：MCP（按服务器开关，点名字展开工具） */}
-        <Collapsible
-          title="MCP"
-          count={servers.length}
-          extra={`${servers.filter((s) => s.status === 'connected').length} 已连接`}
-          open={mcpOpen}
-          onToggle={() => setMcpOpen((v) => !v)}
-        >
-          {servers.map((s) => (
-            <McpRow key={s.name} server={s} busy={mcpBusy} onToggle={onMcpToggle} />
-          ))}
-        </Collapsible>
-
-        {subagents && <Subagents {...subagents} fallbackDisabledAgents={subagents.fallbackDisabledAgents ?? usage.disabledAgents} />}
-
-        {/* 可展开：视频理解设置（全局，不随会话变） */}
-        <VideoSection />
-
-        {/* 可展开：内置能力自我优化（全局，不随会话变） */}
-        <EvolveSection
-          summary={evolve?.summary ?? null}
-          onOpen={evolve?.onOpen}
-          onToggle={evolve?.onToggle}
-        />
+        </div>
       </div>
 
       {/* 待生效的工具 / 子代理修改操作条（粘在底部，滚动时不滚走） */}
@@ -866,6 +890,12 @@ function CompactWindowRow({
       </GhostButton>
     </SettingRow>
   );
+}
+
+/** Skills 占比细条：开（实色）/ 手动（半透明）/ 关（轨道色） */
+function skillMeter(skills: readonly ContextSkill[]): FoldPart[] {
+  const n = (m: SkillMode) => skills.filter((s) => s.mode === m).length;
+  return [{ n: n('on'), w: 0 }, { n: n('user-invocable-only'), w: 1 }, { n: n('off'), w: 2 }];
 }
 
 function skillSummary(skills: readonly ContextSkill[]): string {
@@ -1353,8 +1383,13 @@ function useSkillFlip(listRef: RefObject<HTMLUListElement>, orderKey: string, op
 }
 
 function Collapsible({
-  title, count, extra, open, onToggle, toolbar, listClass, listRef, children,
+  title, icon, hue, tone, empty, meter, count, extra, open, onToggle, toolbar, listClass, listRef, children,
 }: {
+  icon?: IconName;
+  hue?: number;
+  tone?: FoldTone;
+  empty?: string;
+  meter?: readonly FoldPart[];
   /** 列表额外的类名（按列表单独调整布局） */
   listClass?: string;
   title: string;
@@ -1369,7 +1404,7 @@ function Collapsible({
   children: ReactNode;
 }) {
   return (
-    <Fold title={title} count={count} extra={extra} open={open} onToggle={onToggle}>
+    <Fold title={title} icon={icon} hue={hue} tone={tone} empty={empty} meter={meter} count={count} extra={extra} open={open} onToggle={onToggle}>
       {toolbar}
       <ul ref={listRef} className={`cz-ctx__list cz-ctx__list--plain${listClass ? ` ${listClass}` : ''}`}>
         {children}

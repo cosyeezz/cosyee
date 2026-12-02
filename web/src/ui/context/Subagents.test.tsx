@@ -97,16 +97,16 @@ const agentRow = (name: string) =>
 describe('子代理 · 原生与委派切换', () => {
   it('在 MCP 下方、视频上方，默认折叠，展开为「原生 / 委派」两项切换', () => {
     mount({}, false);
-    const last = host.querySelector('.cz-ctx__body')!.lastElementChild!;
-    expect(last.textContent).toContain('自我优化');
-    const video = last.previousElementSibling!;
-    expect(video.textContent).toContain('视频');
-    const sub = video.previousElementSibling!;
-    expect(sub.textContent).toContain('子代理');
-    expect(sub.previousElementSibling!.textContent).toContain('MCP');
+    // 「全局设置」组：组标签 → 子代理 → 视频 → 语音 → 自我优化；上一组「本会话」以 MCP 结尾
+    const group = host.querySelector('.cz-ctx__body')!.lastElementChild!;
+    expect(group.getAttribute('aria-label')).toBe('全局设置');
+    const kids = [...group.children];
+    expect(kids[0].textContent).toBe('全局设置');
+    expect(kids[0].getAttribute('title')).toBe('对所有会话生效；派发子代理时点名的模型优先');
+    expect(kids.slice(1).map((k) => k.querySelector('.cz-ctx__fold-title')?.textContent)).toEqual(['子代理', '视频', '语音', '自我优化']);
+    expect(group.previousElementSibling!.lastElementChild!.textContent).toContain('MCP');
     expect(fold().getAttribute('aria-expanded')).toBe('false');
-    expect(fold().textContent).toBe('子代理全局原生 · Sonnet 5.5');
-    expect(fold().querySelector('.cz-sub__tag')?.getAttribute('title')).toBe('对所有会话生效；派发时点名的模型优先');
+    expect(fold().textContent).toBe('子代理原生 · Sonnet 5.5');
     expect(host.querySelector('[role="radiogroup"]')).toBeNull();
 
     act(() => fold().click());
@@ -197,7 +197,7 @@ describe('子代理 · 原生与委派切换', () => {
         fallbackReason: '委派工具已在工具面板停用',
       }),
     }, false);
-    expect(fold().textContent).toBe('子代理全局已退回原生 · Sonnet 5.5');
+    expect(fold().textContent).toBe('子代理已退回原生 · Sonnet 5.5');
     act(() => fold().click());
     expect(host.querySelector('.cz-sub__banner')?.textContent).toContain('委派工具已在工具面板停用');
     expect(host.textContent).toContain('Agent 工具 开');

@@ -4,7 +4,7 @@ import { Speech, SpeechNotReady } from './index.js';
 describe('Speech.transcribeSamples & ensureStt', () => {
   it('模型未就绪时 transcribeSamples 抛 SpeechNotReady', async () => {
     const speech = new Speech();
-    vi.spyOn(speech as unknown as { ready(k: string): boolean }, 'ready').mockReturnValue(false);
+    vi.spyOn(speech.local, 'ready').mockReturnValue(false);
     await expect(speech.transcribeSamples(new Float32Array(16000), 16000)).rejects.toBeInstanceOf(
       SpeechNotReady,
     );
@@ -25,9 +25,7 @@ describe('Speech.transcribeSamples & ensureStt', () => {
       createStream: () => ({ acceptWaveform: vi.fn() }),
       decodeAsync: vi.fn(async () => ({ text: responses[callIdx++] ?? '' })),
     };
-    vi.spyOn(speech as unknown as { loadStt(): Promise<unknown> }, 'loadStt').mockResolvedValue(
-      fakeRec,
-    );
+    vi.spyOn(speech.local, 'loadStt').mockResolvedValue(fakeRec);
 
     const pcts: number[] = [];
     const segs = await speech.transcribeSamples(samples, 16000, (p) => pcts.push(p));
@@ -48,20 +46,20 @@ describe('Speech.transcribeSamples & ensureStt', () => {
 
   it('ensureStt 已就绪时直接返回', async () => {
     const speech = new Speech();
-    vi.spyOn(speech as unknown as { ready(k: string): boolean }, 'ready').mockReturnValue(true);
-    const prepSpy = vi.spyOn(speech, 'prepare');
+    vi.spyOn(speech.local, 'ready').mockReturnValue(true);
+    const prepSpy = vi.spyOn(speech.local, 'prepare');
     await speech.ensureStt();
     expect(prepSpy).not.toHaveBeenCalled();
   });
 
   it('ensureStt 下载失败时抛出错误', async () => {
     const speech = new Speech();
-    vi.spyOn(speech as unknown as { ready(k: string): boolean }, 'ready').mockReturnValue(false);
-    vi.spyOn(speech, 'prepare').mockReturnValue({
+    vi.spyOn(speech.local, 'ready').mockReturnValue(false);
+    vi.spyOn(speech.local, 'prepare').mockReturnValue({
       tts: { phase: 'missing' },
       stt: { phase: 'error', error: '网络异常' },
     });
-    vi.spyOn(speech, 'status').mockReturnValue({
+    vi.spyOn(speech.local, 'status').mockReturnValue({
       tts: { phase: 'missing' },
       stt: { phase: 'error', error: '网络异常' },
     });

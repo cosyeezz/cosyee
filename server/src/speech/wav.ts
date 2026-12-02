@@ -32,6 +32,35 @@ export function pcm16ToFloat32(buf: Buffer): Float32Array {
   return out;
 }
 
+/** [-1, 1] 浮点 → 小端 16 位 PCM */
+export function float32ToPcm16(samples: Float32Array): Buffer {
+  const out = Buffer.alloc(samples.length * 2);
+  for (let i = 0; i < samples.length; i++) {
+    const v = Math.max(-1, Math.min(1, samples[i]!));
+    out.writeInt16LE(Math.round(v < 0 ? v * 0x8000 : v * 0x7fff), i * 2);
+  }
+  return out;
+}
+
+/** 单声道 16 位小端 PCM 线性插值重采样（fromRate === toRate 时原样返回） */
+export function resamplePcm16(pcm: Buffer, fromRate: number, toRate: number): Buffer {
+  if (fromRate === toRate || pcm.length < 2) return pcm;
+  const srcLen = pcm.length >> 1;
+  const dstLen = Math.max(1, Math.round((srcLen * toRate) / fromRate));
+  const out = Buffer.alloc(dstLen * 2);
+  const ratio = fromRate / toRate;
+  for (let i = 0; i < dstLen; i++) {
+    const pos = i * ratio;
+    const idx = Math.floor(pos);
+    const frac = pos - idx;
+    const s0 = pcm.readInt16LE(Math.min(idx, srcLen - 1) * 2);
+    const s1 = pcm.readInt16LE(Math.min(idx + 1, srcLen - 1) * 2);
+    const v = Math.round(s0 + (s1 - s0) * frac);
+    out.writeInt16LE(Math.max(-32768, Math.min(32767, v)), i * 2);
+  }
+  return out;
+}
+
 /** 首尾静音裁剪默认参数 */
 export const TRIM_THRESHOLD = 0.01; // 约 -40 dBFS
 export const TRIM_FRAME_MS = 10;

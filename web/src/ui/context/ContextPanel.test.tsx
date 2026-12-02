@@ -383,8 +383,9 @@ describe('ContextPanel MCP', () => {
     const el = render(<ContextPanel usage={usage} loading={false} onRefresh={() => undefined} onCompact={() => undefined} />);
     const fold = [...el.querySelectorAll<HTMLButtonElement>('.cz-ctx__fold')].find((b) => b.querySelector('.cz-ctx__fold-title')?.textContent === 'MCP')!;
     expect(fold.disabled).toBe(true);
-    expect(fold.querySelector('.cz-ctx__fold-count')?.textContent).toBe('0');
-    expect(fold.querySelector('.cz-ctx__fold-extra')).toBeNull();
+    // 空时不显示数量，状态胶囊换成虚线的「未配置」
+    expect(fold.querySelector('.cz-ctx__fold-count')).toBeNull();
+    expect(fold.querySelector('.cz-ctx__fold-extra.is-off')?.textContent).toBe('未配置');
   });
 });
 
@@ -1115,7 +1116,7 @@ describe('ContextPanel 工具', () => {
     const el = render(<ContextPanel usage={mockContextUsage} loading={false} onRefresh={() => undefined} onCompact={() => undefined} />);
     const titles = [...el.querySelectorAll('.cz-ctx__fold-title')].map((t) => t.textContent);
     expect(titles).not.toContain('智能体');
-    expect(titles).toEqual(['Skills', '工具', 'MCP', '视频', '自我优化']);
+    expect(titles).toEqual(['Skills', '工具', 'MCP', '视频', '语音', '自我优化']);
   });
 });
 

@@ -1811,15 +1811,20 @@ export interface Bootstrap {
   httpsUrl?: string | null;
 }
 
-// ───────────── 语音：朗读交付文字（TTS）/ 语音输入（STT），都在服务端用本地模型 ─────────────
-// 模型和运行库首次使用时下载到 ~/.cosyee/speech，之后离线可用。
+// ───────────── 语音：朗读交付文字（TTS）/ 语音输入（STT），支持豆包云端与本机兜底 ─────────────
+// 本机模型和运行库首次使用时下载到 ~/.cosyee/speech，之后离线可用；豆包密钥存于 ~/.cosyee/speech/doubao.json。
 //   GET  /api/speech/status            → SpeechStatus
-//   POST /api/speech/prepare { kind }  → SpeechStatus（未就绪则开始下载；已在下载 / 已就绪时不重复）
+//   POST /api/speech/prepare { kind }  → SpeechStatus（未就绪则开始下载本机模型；已在下载 / 已就绪时不重复）
+//   GET  /api/speech/settings          → SpeechSettingsView（含 hasKey / keyHint，不下发完整密钥）
+//   POST /api/speech/settings          → SpeechSettingsView（可局部更新；apiKey 留空不改）
+//   POST /api/speech/test              → SpeechTestResult（用当前配置合成一句短文本校验）
 //   POST /api/tts { text }             → TtsPrepared（未就绪 409；text 是交付文字原文 Markdown，服务端清洗、分句）
 //   GET  /api/tts/:id/:i               → 第 i 段音频（audio/wav）
 //   POST /api/stt?rate=16000           → { text }（请求体：单声道 16 位小端 PCM，application/octet-stream；未就绪 409）
 
 export type SpeechKind = 'tts' | 'stt';
+export type SpeechProvider = 'doubao' | 'local';
+export type SpeechCloudState = 'ok' | 'no-key' | 'error';
 
 export interface SpeechAssetStatus {
   /** missing = 未下载；downloading = 下载 / 解压中；ready = 可用；error = 上次准备失败（可再次 prepare 重试） */
@@ -1830,7 +1835,56 @@ export interface SpeechAssetStatus {
   error?: string;
 }
 
-export type SpeechStatus = Record<SpeechKind, SpeechAssetStatus>;
+export interface SpeechStatus {
+  tts: SpeechAssetStatus;
+  stt: SpeechAssetStatus;
+  /** 当前配置的语音提供方 */
+  provider: SpeechProvider;
+  /** 云端可用状态：ok = 有 key 且近期正常；no-key = 未配置密钥；error = 最近一次云端请求失败 */
+  cloud: SpeechCloudState;
+  /** cloud = error 时的简要错误说明（不含密钥） */
+  cloudError?: string;
+}
+
+export interface SpeechSettings {
+  provider: SpeechProvider;
+  /** 豆包音色 speaker ID */
+  voice: string;
+  /** 朗读语速（0.5–2.0，默认 1.0） */
+  speed: number;
+  /** 用户自定义识别热词列表 */
+  hotwords: string[];
+}
+
+export const DEFAULT_SPEECH_VOICE = 'zh_female_shuangkuaisisi_uranus_bigtts';
+
+export const DEFAULT_SPEECH_SETTINGS: SpeechSettings = {
+  provider: 'doubao',
+  voice: DEFAULT_SPEECH_VOICE,
+  speed: 1.0,
+  hotwords: [],
+};
+
+/** GET /api/speech/settings 返回视图（密钥只回末 4 位，绝不下发原文） */
+export interface SpeechSettingsView extends SpeechSettings {
+  hasKey: boolean;
+  keyHint: string;
+  defaultHotwords: string[];
+}
+
+/** POST /api/speech/settings 请求体 */
+export interface SpeechSettingsPatch extends Partial<SpeechSettings> {
+  /** 传非空字符串则更新密钥；不传或留空则保持不变 */
+  apiKey?: string;
+}
+
+/** POST /api/speech/test 返回结果 */
+export interface SpeechTestResult {
+  ok: boolean;
+  provider: SpeechProvider;
+  logid?: string;
+  error?: string;
+}
 
 /** 朗读准备结果：count 段音频，按 /api/tts/:id/0..count-1 依次播放；没有可朗读的内容时 count = 0 */
 export interface TtsPrepared {

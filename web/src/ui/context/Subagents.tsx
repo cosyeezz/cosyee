@@ -957,9 +957,11 @@ export function Subagents({
   return (
     <Fold
       title="子代理"
-      tag={<span className="cz-sub__tag" title="对所有会话生效；派发时点名的模型优先">全局</span>}
+      icon="tool-agent"
+      hue={230}
       className="cz-ctx__agents"
       extra={extra}
+      tone={fallback || defaultDown !== null ? 'warn' : 'on'}
       open={open}
       onToggle={() => setOpen((v) => !v)}
     >

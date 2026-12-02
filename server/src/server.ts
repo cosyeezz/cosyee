@@ -1107,7 +1107,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   });
   components.start();
 
-  const speech = new Speech();
+  const speech = new Speech({
+    settings: { get: () => store.getSpeechSettings(), set: (patch) => store.setSpeechSettings(patch) },
+  });
   const video = new VideoService({
     cacheDir: path.join(dataHome(), 'video-cache'),
     ffmpeg: ffmpegEngine,
@@ -1254,6 +1256,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   // 内置浏览器画面：转发 agent-browser 的推流（帧是服务端发出的，前端只发输入，消息很小）
   const browserWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   const terminalWss = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 });
+  // 通话边生成边朗读：前端发增量文本，服务端推 24kHz s16le PCM 块
+  const speechWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
 
   server.on('upgrade', (req, socket, head) => {
     const reject = (code: number, text: string) => {
@@ -1263,7 +1267,14 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     try {
       const url = new URL(req.url ?? '/', `http://127.0.0.1:${actualPort}`);
       if (opts.authToken && !requestAuthorized(req.headers, actualPort, opts.authToken)) return reject(403, 'Forbidden');
-      if (url.pathname !== '/ws' && url.pathname !== '/api/browser/stream' && url.pathname !== '/api/terminal/ws') return reject(404, 'Not Found');
+      if (
+        url.pathname !== '/ws' &&
+        url.pathname !== '/api/browser/stream' &&
+        url.pathname !== '/api/terminal/ws' &&
+        url.pathname !== '/api/tts/stream'
+      ) {
+        return reject(404, 'Not Found');
+      }
       if (!hostAllowed(req.headers.host, actualPort, bindHost)) return reject(403, 'Forbidden');
       const origin = req.headers.origin;
       if (!originAllowed(typeof origin === 'string' ? origin : undefined, actualPort, bindHost)) return reject(403, 'Forbidden');
@@ -1277,6 +1288,14 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
           ws.on('pong', () => alive.set(ws, true));
           const create = url.searchParams.get('create') === '1';
           void terminals.attach(ws, url.searchParams.get('root'), url.searchParams.get('id'), create);
+        });
+        return;
+      }
+      if (url.pathname === '/api/tts/stream') {
+        speechWss.handleUpgrade(req, socket, head, (ws) => {
+          alive.set(ws, true);
+          ws.on('pong', () => alive.set(ws, true));
+          speech.attachStream(ws);
         });
         return;
       }
@@ -1312,7 +1331,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
 
   // 心跳：每 30s 发 ping；上一轮没回 pong 的连接直接终止
   const heartbeat = setInterval(() => {
-    for (const set of [wss.clients, terminalWss.clients]) {
+    for (const set of [wss.clients, terminalWss.clients, speechWss.clients]) {
       for (const ws of set) {
         if (alive.get(ws) === false) {
           ws.terminate();
@@ -1386,6 +1405,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       browserWss.close();
       for (const ws of terminalWss.clients) ws.terminate();
       terminalWss.close();
+      for (const ws of speechWss.clients) ws.terminate();
+      speechWss.close();
       await terminals.dispose();
       setBeforeClaudeEnv(null);
       process.off('exit', onExitKiro);

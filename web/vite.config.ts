@@ -18,6 +18,7 @@ export default defineConfig({
     proxy: {
       '/api/browser/stream': { target: `ws://127.0.0.1:${api}`, ws: true },
       '/api/terminal/ws': { target: `ws://127.0.0.1:${api}`, ws: true },
+      '/api/tts/stream': { target: `ws://127.0.0.1:${api}`, ws: true },
       '/api': `http://127.0.0.1:${api}`,
       '/ws': { target: `ws://127.0.0.1:${api}`, ws: true },
     },
