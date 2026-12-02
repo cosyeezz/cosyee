@@ -1,7 +1,9 @@
 /* ───── 触屏：行、按钮按手指尺寸放大 ───── */
 @media (hover: none), (pointer: coarse) {
-  .cz-ctx { --cz-ctx-ctl: 36px; --cz-ctx-row: 44px; --cz-ctx-row-tight: 44px; --cz-ctx-foldh: 44px; }
-  .cz-ctx__tgrp-head { min-height: 36px; }
+  .cz-ctx { --cz-ctx-ctl: 36px; --cz-ctx-row: 44px; --cz-ctx-foldh: 44px; }
+  .cz-ctx__tgrp-head { min-height: 32px; }
+  .cz-ctx__tchips { gap: 8px; }
+  .cz-ctx__tchip { height: auto; min-height: var(--cz-ctx-ctl); padding-block: 4px; }
   .cz-ctx__icon-btn { width: 40px; height: 40px; }
   .cz-ctx__head-actions { margin-right: -10px; }
   .cz-ctx__switch { width: 36px; height: 20px; border-radius: 10px; }

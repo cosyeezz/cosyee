@@ -1,6 +1,6 @@
 // 右侧上下文面板：已用占比 / 分段条 / 分类明细 / deferred / Skills（三态）/ MCP（按服务器开关）/ 子代理 / 压缩。
 // 约定：ContextUsage.percent 与 categories[].percent 均按 0–100 解释（22.6 表示 22.6%）。
-import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import {
   BUILTIN_PRICES, compareSkills, isCosyeeSkill,
@@ -467,16 +467,19 @@ export function ContextPanel({
           ))}
         </Collapsible>
 
-        {/* 可展开：内置工具（按常驻 / 懒加载 / 未确定分组；停用名单全局保存） */}
+        {/* 可展开：内置工具（头部大数字 + 占比条；按常驻 / 懒加载 / 未确定分组的芯片流；停用名单全局保存） */}
         <Fold
           title="工具"
           count={toolList.length}
-          extra={offCount > 0 ? `${offCount} 已停用` : undefined}
+          extra={!toolsOpen && offCount > 0 ? `${offCount} 已停用` : undefined}
           open={toolsOpen}
           onToggle={() => setToolsOpen((v) => !v)}
+          className="cz-ctx__section--tools"
         >
           <ToolStats
-            tokens={toolGroups ? null : toolTok}
+            total={toolList.length}
+            off={offCount}
+            tokens={toolTok}
             session={sessionCalls}
             all={allCalls}
             sessions={toolStats?.sessions ?? 0}
@@ -502,7 +505,7 @@ export function ContextPanel({
               ))}
             </div>
           ) : (
-            <ul className="cz-ctx__list cz-ctx__list--plain">
+            <div className="cz-ctx__tchips cz-ctx__tchips--flat">
               {toolList.map((t) => (
                 <ToolItem
                   key={t.name}
@@ -517,7 +520,7 @@ export function ContextPanel({
                   onOpen={onOpenTool}
                 />
               ))}
-            </ul>
+            </div>
           )}
         </Fold>
 
@@ -1490,52 +1493,86 @@ function toolTokenSummary(usage: ContextUsage): { resident: number | null; defer
   return { resident: resident ? resident.tokens : null, deferred: deferred ? deferred.tokens : null };
 }
 
-/** 工具列表上方的一行摘要：调用次数（本会话 / 所有会话累计）；定义占用写在各分组头上，只有不分组时才附在这里 */
+/**
+ * 工具区头部：大号总数 +「个工具 · N 已停用」，下面一条常驻 / 懒加载定义占用的占比条，
+ * 条下一行淡色摘要（常驻 · 懒加载 · 本会话 · 累计）。
+ */
 function ToolStats({
-  tokens, session, all, sessions,
+  total, off, tokens, session, all, sessions,
 }: {
-  /** 不分组时附上常驻 / 懒加载的定义占用；分组时为 null（组头已显示） */
-  tokens: { resident: number | null; deferred: number | null } | null;
+  total: number;
+  off: number;
+  /** 常驻 / 懒加载的定义占用（CLI 精确合计）；取不到的为 null */
+  tokens: { resident: number | null; deferred: number | null };
   session: number;
   /** 所有会话累计；取不到为 null */
   all: number | null;
   sessions: number;
 }) {
-  const parts: ReactNode[] = [
-    <span key="s" title="本会话（含历史与子智能体）调用内置工具的总次数">
-      本会话 <b>{session}</b> 次
-    </span>,
-  ];
-  if (all !== null) {
-    parts.push(
-      <span key="a" title={`所有会话（${sessions} 个，含子智能体）调用内置工具的总次数；已删除的会话不计`}>
-        累计 <b>{formatCount(all)}</b> 次
-      </span>,
-    );
-  }
-  if (tokens?.resident != null) {
-    parts.push(
+  // 两组：定义占用（常驻 · 懒加载）与调用次数（本会话 · 累计）。组内整组不换行，
+  // 组间只留空隙不放分隔点，换行时行首行尾都不会挂着孤立的「·」
+  const tokParts: ReactNode[] = [];
+  const callParts: ReactNode[] = [];
+  if (tokens.resident != null) {
+    tokParts.push(
       <span key="r" title="每次请求都随提示词发送的内置工具定义（CLI 精确合计）">
         常驻 <b>{formatTokens(tokens.resident)}</b>
       </span>,
     );
   }
-  if (tokens?.deferred != null) {
-    parts.push(
+  if (tokens.deferred != null) {
+    tokParts.push(
       <span key="d" title="平时只列名字（几乎不占上下文），模型用 ToolSearch 加载后才放入完整定义（CLI 精确合计）">
         懒加载 <b>{formatTokens(tokens.deferred)}</b>
       </span>,
     );
   }
+  callParts.push(
+    <span key="s" title="本会话（含历史与子智能体）调用内置工具的总次数">
+      本会话 <b>{session}</b> 次
+    </span>,
+  );
+  if (all !== null) {
+    callParts.push(
+      <span key="a" title={`所有会话（${sessions} 个，含子智能体）调用内置工具的总次数；已删除的会话不计`}>
+        累计 <b>{formatCount(all)}</b> 次
+      </span>,
+    );
+  }
+  const res = tokens.resident ?? 0;
+  const def = tokens.deferred ?? 0;
+  const sum = res + def;
   return (
-    <p className="cz-ctx__tool-stats">
-      {parts.map((p, i) => (
-        <Fragment key={i}>
-          {i > 0 && <span className="cz-ctx__tool-stats-sep" aria-hidden="true">·</span>}
-          {p}
-        </Fragment>
-      ))}
-    </p>
+    <div className="cz-ctx__thero">
+      <div className="cz-ctx__thero-top">
+        <span className="cz-ctx__thero-num">{total}</span>
+        <span className="cz-ctx__thero-sub">
+          个工具{off > 0 && <> · <em>{off} 已停用</em></>}
+        </span>
+      </div>
+      {sum > 0 && (
+        <div
+          className="cz-ctx__tmeter"
+          role="img"
+          aria-label={`工具定义占用：常驻 ${formatTokens(res)}，懒加载 ${formatTokens(def)}`}
+        >
+          {res > 0 && <span className="cz-ctx__tmeter-seg" style={{ flexGrow: res / sum }} />}
+          {def > 0 && <span className="cz-ctx__tmeter-seg is-lazy" style={{ flexGrow: def / sum }} />}
+        </div>
+      )}
+      <p className="cz-ctx__tool-stats">
+        {[tokParts, callParts].map((grp, g) => grp.length > 0 && (
+          <span key={g} className="cz-ctx__tool-stats-grp">
+            {grp.map((p, i) => (
+              <Fragment key={i}>
+                {i > 0 && <span className="cz-ctx__tool-stats-sep" aria-hidden="true">·</span>}
+                {p}
+              </Fragment>
+            ))}
+          </span>
+        ))}
+      </p>
+    </div>
   );
 }
 
@@ -1640,21 +1677,26 @@ function ToolGroupSection({
         }}
         {...tip.handlers}
       >
-        <Chevron open={open} size={12} />
         <span className="cz-ctx__tgrp-title">{meta.title}</span>
-        <CountBadge className="cz-ctx__tgrp-count">
-          {group.rows.length}
-          {group.load === 'deferred' && loadedCount > 0 && <span className="cz-ctx__tgrp-loaded"> · 已加载 {loadedCount}</span>}
-        </CountBadge>
         {tokenLabel && (
-          <span className="cz-ctx__tgrp-tok" title={anyEstimated ? '按定义长度权重从 CLI 合计中分摊估算' : undefined}>
-            {tokenLabel}
-          </span>
+          <>
+            <span className="cz-ctx__tgrp-sep" aria-hidden="true">·</span>
+            <span className="cz-ctx__tgrp-tok" title={anyEstimated ? '按定义长度权重从 CLI 合计中分摊估算' : undefined}>
+              {tokenLabel}
+            </span>
+          </>
         )}
+        {group.load === 'deferred' && loadedCount > 0 && (
+          <>
+            <span className="cz-ctx__tgrp-sep" aria-hidden="true">·</span>
+            <span className="cz-ctx__tgrp-loaded">已加载 {loadedCount}</span>
+          </>
+        )}
+        <Chevron open={open} size={11} />
       </button>
       {tip.node}
       <Reveal open={open} id={bodyId}>
-        <ul className="cz-ctx__list cz-ctx__list--plain">
+        <div className="cz-ctx__tchips">
           {group.rows.map((t) => (
             <ToolItem
               key={t.name}
@@ -1669,7 +1711,7 @@ function ToolGroupSection({
               onOpen={onOpen}
             />
           ))}
-        </ul>
+        </div>
       </Reveal>
     </div>
   );
@@ -1716,7 +1758,15 @@ function ToolItem({
         : isEstimated
           ? `约 ${tok.toLocaleString()} token（按定义长度从 CLI 合计中分摊的估算）`
           : `占 ${formatTokens(tok)} token`;
-  const tip = useRowTip(() => (
+  const state = tool.enabled
+    ? isLoaded ? '启用，本会话已加载' : '启用'
+    : isInactive ? '已停用，压缩后释放' : '已停用';
+  const hint = [onToggle && `点击${tool.enabled ? '停用' : '启用'}`, onOpen && '右键或长按查看详情与调用记录'].filter(Boolean).join('，');
+  const press = useLongPress((el) => {
+    tip.hide();
+    onOpen?.(tool.name, el);
+  }, !!onOpen);
+  const tip = useRowTip<HTMLButtonElement>(() => (
     <>
       <div className='cz-ctx__tip-name'>{label}</div>
       <div className='cz-ctx__tip-purpose'>{info?.purpose ?? genericToolPurpose(tool.name)}</div>
@@ -1748,30 +1798,106 @@ function ToolItem({
           {info?.core ? '核心工具，停用后模型多数任务都做不了，不建议停用。' : (info?.note ?? '停用后当前会话立即拦截调用，新会话里模型看不到它。')}
         </span>
       </div>
-      <div className='cz-ctx__tip-hint'>点击名字查看详情与调用记录</div>
+      {hint && <div className='cz-ctx__tip-hint'>{hint}</div>}
     </>
   ));
   return (
-    <li ref={tip.ref} className={`cz-ctx__item cz-ctx__tool${tool.enabled ? '' : ' is-off'}`} {...tip.handlers}>
-      <OpenName
-        label={label}
-        onOpen={(el) => {
+    <>
+      <button
+        ref={tip.ref}
+        type="button"
+        className={`cz-ctx__tchip cz-spot${tool.enabled ? ' is-on' : ' is-off'}${isLoaded ? ' is-loaded' : ''}${isInactive ? ' is-inactive' : ''}`}
+        data-tool={tool.name}
+        aria-pressed={tool.enabled}
+        aria-label={`${label}，${state}`}
+        aria-disabled={onToggle ? undefined : true}
+        onClick={() => {
+          if (press.consumeClick()) return;
+          if (!onToggle) return;
           tip.hide();
-          onOpen?.(tool.name, el);
+          onToggle(tool.name, !tool.enabled);
         }}
-      />
-      <Switch
-        on={tool.enabled}
-        label={`${tool.enabled ? '停用' : '启用'}工具 ${label}`}
-        disabled={!onToggle}
-        onChange={() => {
+        onContextMenu={(e) => {
+          if (!onOpen) return;
+          e.preventDefault();
+          if (press.onContextMenu(e.currentTarget)) return;
           tip.hide();
-          onToggle?.(tool.name, !tool.enabled);
+          onOpen(tool.name, e.currentTarget);
         }}
-      />
+        {...press.handlers}
+        {...tip.handlers}
+      >
+        {(tool.enabled || isInactive) && <span className="cz-ctx__tchip-dot" aria-hidden="true" />}
+        <span className="cz-ctx__tchip-name">{label}</span>
+      </button>
       {tip.node}
-    </li>
+    </>
   );
+}
+
+const LONG_PRESS_MS = 500;
+const LONG_PRESS_SLOP = 8;
+
+/**
+ * 触屏 / 触控笔长按：按住 500ms 触发 onLong，手指移动超过 8px 取消。
+ * 触发后吞掉随后的那次 click（不再切换），也吞掉系统长按带出的 contextmenu（不重复打开）。
+ * 鼠标不参与，右键仍走 onContextMenu。
+ */
+function useLongPress(onLong: (el: HTMLElement) => void, enabled: boolean) {
+  const timer = useRef<number | null>(null);
+  const start = useRef<{ x: number; y: number; el: HTMLElement } | null>(null);
+  const fired = useRef(false);
+  const onLongRef = useRef(onLong);
+  onLongRef.current = onLong;
+  const clear = () => {
+    if (timer.current !== null) window.clearTimeout(timer.current);
+    timer.current = null;
+  };
+  const fire = (el: HTMLElement) => {
+    clear();
+    start.current = null;
+    fired.current = true;
+    onLongRef.current(el);
+  };
+  useEffect(() => clear, []);
+  return {
+    handlers: {
+      onPointerDown: (e: ReactPointerEvent<HTMLElement>) => {
+        fired.current = false;
+        if (!enabled || e.pointerType === 'mouse' || !e.isPrimary) return;
+        clear();
+        const el = e.currentTarget;
+        start.current = { x: e.clientX, y: e.clientY, el };
+        timer.current = window.setTimeout(() => fire(el), LONG_PRESS_MS);
+      },
+      onPointerMove: (e: ReactPointerEvent<HTMLElement>) => {
+        const s = start.current;
+        if (!s || timer.current === null) return;
+        if (Math.hypot(e.clientX - s.x, e.clientY - s.y) > LONG_PRESS_SLOP) {
+          clear();
+          start.current = null;
+        }
+      },
+      onPointerUp: () => { clear(); start.current = null; },
+      onPointerCancel: () => { clear(); start.current = null; },
+      onKeyDown: () => { fired.current = false; },
+    },
+    /** 长按已触发时返回 true 并复位：调用方跳过这次 click */
+    consumeClick: () => {
+      if (!fired.current) return false;
+      fired.current = false;
+      return true;
+    },
+    /** 触屏按住期间系统带出的 contextmenu：提前触发（若还没触发）并返回 true，调用方不再重复打开 */
+    onContextMenu: (el: HTMLElement) => {
+      if (fired.current) return true;
+      if (start.current && timer.current !== null) {
+        fire(el);
+        return true;
+      }
+      return false;
+    },
+  };
 }
 
 /** 没收录的工具：按名字给一句能用的说明 */

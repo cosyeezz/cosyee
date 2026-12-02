@@ -102,7 +102,6 @@
 /* 行的悬停底色：往两侧各伸 8px，文字仍与面板其它内容对齐 */
 .cz-ctx__list--cats .cz-ctx__item,
 .cz-ctx__skill,
-.cz-ctx__tool,
 .cz-ctx__mcp > .cz-ctx__item {
   margin-inline: calc(-1 * var(--sp-2));
   padding-inline: var(--sp-2);
@@ -113,7 +112,6 @@
 @media (hover: hover) {
   .cz-ctx__list--cats .cz-ctx__item.is-deferred:hover,
   .cz-ctx__skill:hover,
-  .cz-ctx__tool:hover,
   .cz-ctx__mcp > .cz-ctx__item:hover { background: color-mix(in srgb, var(--bg-hover) 60%, transparent); }
 }
 .cz-ctx__swatch { flex: none; width: 10px; height: 10px; border-radius: 3px; }

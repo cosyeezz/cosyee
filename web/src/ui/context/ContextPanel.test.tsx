@@ -754,8 +754,9 @@ describe('ContextPanel 工具', () => {
     render(
       <ContextPanel usage={{ ...mockContextUsage, disabledTools: ['WebFetch', 'Notebook'] }} loading={false} onRefresh={() => undefined} onCompact={() => undefined} tools={INIT} {...extra} />,
     );
-  const toggles = (el: HTMLElement) => [...el.querySelectorAll<HTMLButtonElement>('.cz-ctx__tool [role="switch"]')];
-  const rowLabels = (el: HTMLElement) => [...el.querySelectorAll('.cz-ctx__tool .cz-ctx__row-label')].map((n) => n.textContent);
+  const toggles = (el: HTMLElement) => [...el.querySelectorAll<HTMLButtonElement>('.cz-ctx__tchip')];
+  const statGroups = (el: HTMLElement) => [...el.querySelectorAll('.cz-ctx__tool-stats > .cz-ctx__tool-stats-grp')].map((g) => g.textContent);
+  const rowLabels = (el: HTMLElement) => [...el.querySelectorAll('.cz-ctx__tchip .cz-ctx__tchip-name')].map((n) => n.textContent);
 
   it('在 Skills 下方、MCP 上方；按常驻 / 懒加载 / 未确定分组，已停用工具留在各自组里', () => {
     const el = mountTools();
@@ -767,12 +768,15 @@ describe('ContextPanel 工具', () => {
     const groupTitles = [...el.querySelectorAll('.cz-ctx__tgrp-title')].map((n) => n.textContent);
     expect(groupTitles).toEqual(['常驻', '懒加载', '未确定']);
     expect(rowLabels(el)).toEqual(['Bash', 'Glob', 'Read', 'WebFetch', 'Notebook']);
-    expect(toggles(el).map((b) => b.getAttribute('aria-checked'))).toEqual(['true', 'true', 'true', 'false', 'false']);
-    expect(el.querySelector('.cz-ctx__tool.is-off .cz-ctx__row-label')?.textContent).toBe('WebFetch');
+    expect(toggles(el).map((b) => b.getAttribute('aria-pressed'))).toEqual(['true', 'true', 'true', 'false', 'false']);
+    expect(toggles(el).map((b) => b.getAttribute('aria-label'))).toEqual(['Bash，启用', 'Glob，启用', 'Read，启用', 'WebFetch，已停用', 'Notebook，已停用']);
+    expect(el.querySelector('.cz-ctx__tchip.is-off .cz-ctx__tchip-name')?.textContent).toBe('WebFetch');
+    // 启用芯片带状态点，停用的没有
+    expect(toggles(el).map((b) => !!b.querySelector('.cz-ctx__tchip-dot'))).toEqual([true, true, true, false, false]);
     expect([...el.querySelectorAll('.cz-ctx__note')].some((n) => n.textContent?.includes('立即拦截'))).toBe(false);
   });
 
-  it('头部只留总数与停用数，统计一行只写调用次数（定义占用在分组头）；行内精简不显示次数与 token 列', () => {
+  it('头部大数字写总数与停用数，占比条下一行写定义占用与调用次数；芯片不显示次数与 token', () => {
     const step = (name: string) => ({ kind: 'tool' as const, id: `${name}-${Math.random()}`, name, input: {}, summary: name });
     const base = { id: 't', userText: '', attachments: [], status: 'done' as const, statusText: '', answer: '', startedAt: 0 };
     const turns: Turn[] = [
@@ -783,15 +787,22 @@ describe('ContextPanel 工具', () => {
     const fold = [...el.querySelectorAll('.cz-ctx__fold')].find((b) => b.querySelector('.cz-ctx__fold-title')?.textContent === '工具')!;
     expect(fold.querySelector('.cz-ctx__fold-extra')?.textContent).toBe('2 已停用');
     openFold(el, '工具');
+    // 展开后停用数只写在大数字那一行，折叠头不再重复
+    expect(fold.querySelector('.cz-ctx__fold-extra')).toBeNull();
+    // 区块带 --tools 修饰类：展开时由样式隐藏折叠头的总数徽标
+    expect(fold.closest('.cz-ctx__section')?.classList.contains('cz-ctx__section--tools')).toBe(true);
+    expect(el.querySelector('.cz-ctx__thero-num')?.textContent).toBe('5');
+    expect(el.querySelector('.cz-ctx__thero-sub')?.textContent).toBe('个工具 · 2 已停用');
+    expect(el.querySelectorAll('.cz-ctx__tmeter-seg')).toHaveLength(2);
+    expect(el.querySelector('.cz-ctx__tmeter-seg.is-lazy')).not.toBeNull();
     const stats = el.querySelector('.cz-ctx__tool-stats')!.textContent!;
-    expect(stats).toBe('本会话 4 次');
-    expect(stats).not.toContain('9.8k');
+    // 两组：定义占用 / 调用次数；组间不放分隔点，换行时不会挂着孤立的「·」
+    expect(statGroups(el)).toEqual(['常驻 9.8k·懒加载 5.7k', '本会话 4 次']);
     expect(stats).not.toContain('分摊估算');
-    // 列表头与行内不再显示次数 / 累计 / token 列
+    // 芯片里不显示次数 / 累计 / token
     expect(el.querySelector('.cz-ctx__cols')).toBeNull();
-    expect(el.querySelector('.cz-ctx__tool .cz-ctx__tool-calls')).toBeNull();
-    expect(el.querySelector('.cz-ctx__tool .cz-ctx__tool-total')).toBeNull();
-    expect(el.querySelector('.cz-ctx__tool .cz-ctx__item-tokens')).toBeNull();
+    expect(el.querySelector('.cz-ctx__tchip .cz-ctx__tool-calls')).toBeNull();
+    expect(el.querySelector('.cz-ctx__tchip .cz-ctx__item-tokens')).toBeNull();
   });
 
   it('拿到所有会话的统计时，顶部汇总显示本会话与累计调用；Agent / Task 的累计合在一起', () => {
@@ -813,12 +824,13 @@ describe('ContextPanel 工具', () => {
     openFold(el, '工具');
     const stats = el.querySelector('.cz-ctx__tool-stats')!.textContent!;
     // 只合计列表里的内置工具：12345 + 7 + 0 + (3 + 2)
-    expect(stats).toBe('本会话 1 次·累计 12.4k 次');
-    expect(el.querySelector('.cz-ctx__tool .cz-ctx__tool-calls')).toBeNull();
-    expect(el.querySelector('.cz-ctx__tool .cz-ctx__tool-total')).toBeNull();
+    expect(stats).toContain('累计 12.4k 次');
+    expect(statGroups(el)).toEqual(['常驻 9.8k·懒加载 5.7k', '本会话 1 次·累计 12.4k 次']);
+    // 没有停用的工具时，摘要不写停用数
+    expect(el.querySelector('.cz-ctx__thero-sub')?.textContent).toBe('个工具');
   });
 
-  it('分组头保留合计与折叠，行内精简且点击名称回调 onOpenTool；每行均有悬浮提示', () => {
+  it('分组标签写合计与已加载数并可折叠，芯片右键回调 onOpenTool；每个芯片均有悬浮提示', () => {
     const onOpenTool = vi.fn();
     const el = render(
       <ContextPanel
@@ -840,19 +852,22 @@ describe('ContextPanel 工具', () => {
     const heads = [...el.querySelectorAll<HTMLButtonElement>('.cz-ctx__tgrp-head')];
     expect(heads.map((h) => h.querySelector('.cz-ctx__tgrp-title')?.textContent)).toEqual(['常驻', '懒加载', '未确定']);
     expect(heads.map((h) => h.getAttribute('aria-expanded'))).toEqual(['true', 'true', 'true']);
-    expect(heads[0]!.querySelector('.cz-ctx__tgrp-count')?.textContent).toBe('7');
+    expect(heads.map((h) => h.textContent)).toEqual(['常驻·~9.8k', '懒加载·~5.7k·已加载 2', '未确定']);
     expect(heads[0]!.querySelector('.cz-ctx__tgrp-tok')?.textContent).toBe('~9.8k');
-    expect(heads[1]!.querySelector('.cz-ctx__tgrp-count')?.textContent).toBe('4 · 已加载 2');
-    expect(heads[1]!.querySelector('.cz-ctx__tgrp-loaded')?.textContent).toBe(' · 已加载 2');
+    expect(heads[1]!.querySelector('.cz-ctx__tgrp-loaded')?.textContent).toBe('已加载 2');
     expect(heads[1]!.querySelector('.cz-ctx__tgrp-tok')?.textContent).toBe('~5.7k');
     expect(heads[2]!.querySelector('.cz-ctx__tgrp-tok')).toBeNull();
+    // 每组 7 / 4 / 1 个芯片（delegate 整套算一个）
+    expect([...el.querySelectorAll('.cz-ctx__tgrp')].map((g) => g.querySelectorAll('.cz-ctx__tchip').length)).toEqual([7, 4, 1]);
 
-    // 行内精简：不再显示 token 列、已加载标签与行内展开详情
+    // 芯片精简：不显示 token 与已加载标签；懒加载里已加载的芯片带呼吸点
     const rowOf = (label: string) =>
-      [...el.querySelectorAll('.cz-ctx__tool')].find((r) => r.querySelector('.cz-ctx__row-label')?.textContent === label)!;
+      [...el.querySelectorAll<HTMLButtonElement>('.cz-ctx__tchip')].find((r) => r.querySelector('.cz-ctx__tchip-name')?.textContent === label)!;
     expect(rowOf('Bash').querySelector('.cz-ctx__item-tokens')).toBeNull();
     expect(rowOf('WebFetch').querySelector('.cz-ctx__tool-tag')).toBeNull();
-    expect(rowOf('delegate').querySelector('.cz-ctx__item-tokens')).toBeNull();
+    expect(rowOf('WebFetch').classList.contains('is-loaded')).toBe(true);
+    expect(rowOf('WebFetch').getAttribute('aria-label')).toBe('WebFetch，启用，本会话已加载');
+    expect(rowOf('Bash').classList.contains('is-loaded')).toBe(false);
 
     // 每行（含分组头）派发 mouseover(relatedTarget: document.body) 都能显示 .cz-ctx__tip
     vi.useFakeTimers();
@@ -875,20 +890,20 @@ describe('ContextPanel 工具', () => {
       expect(hoverEl(rowOf('WebFetch'))).toContain('懒加载，定义约 590 token（未加载时只占名字）');
       const delTip = hoverEl(rowOf('delegate'));
       expect(delTip).toContain('代表整套 5 个委派工具');
-      for (const row of el.querySelectorAll('.cz-ctx__tool')) {
+      for (const row of el.querySelectorAll('.cz-ctx__tchip')) {
         expect(hoverEl(row).length).toBeGreaterThan(0);
       }
     } finally {
       vi.useRealTimers();
     }
 
-    // 点工具名称回调 onOpenTool(完整名, 触发元素)，不再行内展开 PromptDetail / DelegateAuxList
-    const delBtn = rowOf('delegate').querySelector<HTMLButtonElement>('.cz-ctx__open-name')!;
-    click(delBtn);
+    // 右键芯片回调 onOpenTool(完整名, 芯片)，不在行内展开 PromptDetail / DelegateAuxList
+    const delBtn = rowOf('delegate');
+    act(() => { delBtn.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })); });
     expect(onOpenTool).toHaveBeenCalledTimes(1);
     expect(onOpenTool).toHaveBeenLastCalledWith('mcp__cosyee__delegate', delBtn);
-    expect(rowOf('delegate').querySelector('.cz-ctx__aux')).toBeNull();
-    expect(rowOf('delegate').querySelector('.cz-ctx__prompt')).toBeNull();
+    expect(el.querySelector('.cz-ctx__aux')).toBeNull();
+    expect(el.querySelector('.cz-ctx__prompt')).toBeNull();
 
     // delegate 停用时：分组 token 合计不再计入委派整套 token
     act(() =>
@@ -915,7 +930,7 @@ describe('ContextPanel 工具', () => {
     expect(headsOff[0]!.getAttribute('aria-expanded')).toBe('false');
   });
 
-  it('无分组模式下工具行也不显示 token 列，点名称回调 onOpenTool', () => {
+  it('无分组模式下所有芯片放在一个不带标签的芯片流里，右键回调 onOpenTool；常驻占用仍在头部摘要', () => {
     const onOpenTool = vi.fn();
     const el = render(
       <ContextPanel
@@ -928,18 +943,85 @@ describe('ContextPanel 工具', () => {
       />,
     );
     openFold(el, '工具');
-    const rows = [...el.querySelectorAll('.cz-ctx__tool')];
+    const rows = [...el.querySelectorAll<HTMLButtonElement>('.cz-ctx__tchip')];
+    expect(el.querySelector('.cz-ctx__tgrp')).toBeNull();
+    expect(el.querySelectorAll('.cz-ctx__tchips')).toHaveLength(1);
+    expect(rows).toHaveLength(2);
     expect(rows[0]!.querySelector('.cz-ctx__item-tokens')).toBeNull();
     expect(el.querySelector('.cz-ctx__cols')).toBeNull();
-    const bashBtn = rows[0]!.querySelector<HTMLButtonElement>('.cz-ctx__open-name')!;
-    click(bashBtn);
+    const bashBtn = rows[0]!;
+    act(() => { bashBtn.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })); });
     expect(onOpenTool).toHaveBeenCalledWith('Bash', bashBtn);
     expect(el.querySelector('.cz-ctx__tool-stats')!.textContent).not.toContain('分摊估算');
     // 没有分组头时，定义占用附在统计行里
     expect(el.querySelector('.cz-ctx__tool-stats')!.textContent).toContain('常驻 9.8k');
   });
 
-  it('点开关回调 onToolToggle(名字, 目标状态)；不传回调时开关禁用', () => {
+  it('触屏长按芯片 500ms 打开详情且不切换启用；移动超过 8px 取消；鼠标按住不触发长按', () => {
+    vi.useFakeTimers();
+    try {
+      const onOpenTool = vi.fn();
+      const onToolToggle = vi.fn();
+      const el = mountTools({ onOpenTool, onToolToggle });
+      openFold(el, '工具');
+      const chip = toggles(el)[0]!;
+      // jsdom 没有原生 PointerEvent：用 MouseEvent 补 pointerType / isPrimary
+      const ptr = (type: string, x: number, y: number, pointerType = 'touch') => {
+        const ev = new MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y });
+        Object.defineProperty(ev, 'pointerType', { value: pointerType });
+        Object.defineProperty(ev, 'isPrimary', { value: true });
+        act(() => { chip.dispatchEvent(ev); });
+      };
+      const tap = () => act(() => { chip.dispatchEvent(new MouseEvent('click', { bubbles: true })); });
+
+      // 按住不到 500ms 松手：不打开，随后的 click 照常切换
+      ptr('pointerdown', 10, 10);
+      act(() => { vi.advanceTimersByTime(400); });
+      ptr('pointerup', 10, 10);
+      tap();
+      expect(onOpenTool).not.toHaveBeenCalled();
+      expect(onToolToggle).toHaveBeenCalledTimes(1);
+
+      // 按住 500ms：打开详情；松手后的 click 不切换
+      ptr('pointerdown', 10, 10);
+      act(() => { vi.advanceTimersByTime(500); });
+      expect(onOpenTool).toHaveBeenCalledTimes(1);
+      expect(onOpenTool).toHaveBeenLastCalledWith('Bash', chip);
+      // 系统长按带出的 contextmenu 不重复打开
+      act(() => { chip.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })); });
+      ptr('pointerup', 10, 10);
+      tap();
+      expect(onOpenTool).toHaveBeenCalledTimes(1);
+      expect(onToolToggle).toHaveBeenCalledTimes(1);
+
+      // 手指移动超过 8px：取消长按
+      ptr('pointerdown', 10, 10);
+      ptr('pointermove', 20, 10);
+      act(() => { vi.advanceTimersByTime(800); });
+      ptr('pointerup', 20, 10);
+      expect(onOpenTool).toHaveBeenCalledTimes(1);
+      // 移动不超过 8px：仍触发
+      ptr('pointerdown', 10, 10);
+      ptr('pointermove', 15, 14);
+      act(() => { vi.advanceTimersByTime(500); });
+      expect(onOpenTool).toHaveBeenCalledTimes(2);
+      ptr('pointerup', 15, 14);
+      tap();
+      expect(onToolToggle).toHaveBeenCalledTimes(1);
+
+      // 鼠标按住不走长按；右键仍直接打开
+      ptr('pointerdown', 10, 10, 'mouse');
+      act(() => { vi.advanceTimersByTime(800); });
+      expect(onOpenTool).toHaveBeenCalledTimes(2);
+      ptr('pointerup', 10, 10, 'mouse');
+      act(() => { chip.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })); });
+      expect(onOpenTool).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('点芯片回调 onToolToggle(名字, 目标状态)；不传回调时芯片 aria-disabled 且点击无效', () => {
     const onToolToggle = vi.fn();
     const el = mountTools({ onToolToggle });
     openFold(el, '工具');
@@ -947,8 +1029,11 @@ describe('ContextPanel 工具', () => {
     expect(onToolToggle).toHaveBeenLastCalledWith('Glob', false);
     click(toggles(el)[3]);
     expect(onToolToggle).toHaveBeenLastCalledWith('WebFetch', true);
+    expect(onToolToggle).toHaveBeenCalledTimes(2);
     act(() => root!.render(<ContextPanel usage={mockContextUsage} loading={false} onRefresh={() => undefined} onCompact={() => undefined} tools={INIT} />));
-    for (const b of toggles(el)) expect(b.disabled).toBe(true);
+    for (const b of toggles(el)) expect(b.getAttribute('aria-disabled')).toBe('true');
+    click(toggles(el)[0]);
+    expect(onToolToggle).toHaveBeenCalledTimes(2);
   });
 
   it('没有工具信息且没有停用项时，折叠标题禁用', () => {
@@ -966,7 +1051,7 @@ describe('ContextPanel 工具', () => {
     vi.useFakeTimers();
     try {
       const hover = (name: string) => {
-        const row = [...el.querySelectorAll('.cz-ctx__tool')].find((r) => r.querySelector('.cz-ctx__row-label')?.textContent === name)!;
+        const row = [...el.querySelectorAll('.cz-ctx__tchip')].find((r) => r.querySelector('.cz-ctx__tchip-name')?.textContent === name)!;
         act(() => { row.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, relatedTarget: document.body })); });
         act(() => { vi.advanceTimersByTime(400); });
         const text = document.querySelector('.cz-ctx__tip')?.textContent ?? '';
@@ -1004,7 +1089,7 @@ describe('ContextPanel 工具', () => {
     vi.useFakeTimers();
     try {
       const hover = (name: string) => {
-        const row = [...el.querySelectorAll('.cz-ctx__tool')].find((r) => r.querySelector('.cz-ctx__row-label')?.textContent === name)!;
+        const row = [...el.querySelectorAll('.cz-ctx__tchip')].find((r) => r.querySelector('.cz-ctx__tchip-name')?.textContent === name)!;
         act(() => { row.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, relatedTarget: document.body })); });
         act(() => { vi.advanceTimersByTime(400); });
         const tip = document.querySelector('.cz-ctx__tip')!;
@@ -1198,8 +1283,13 @@ describe('ContextPanel 工具/子代理生效方式（Part A）', () => {
     );
     openFold(el, '工具');
     expect(el.querySelector('.cz-ctx__note--pending')?.textContent).toContain('部分修改将在下次压缩后重建会话时生效');
-    const wsRow = [...el.querySelectorAll('.cz-ctx__tool')].find((r) => r.querySelector('.cz-ctx__row-label')?.textContent === 'WebSearch')!;
+    const wsRow = [...el.querySelectorAll('.cz-ctx__tchip')].find((r) => r.querySelector('.cz-ctx__tchip-name')?.textContent === 'WebSearch')!;
     expect(wsRow.querySelector('.cz-ctx__tool-tag')).toBeNull();
+    // 停用但压缩后才释放：虚线停用样式 + 琥珀色状态点，aria-label 写明状态
+    expect(wsRow.classList.contains('is-off')).toBe(true);
+    expect(wsRow.classList.contains('is-inactive')).toBe(true);
+    expect(wsRow.querySelector('.cz-ctx__tchip-dot')).not.toBeNull();
+    expect(wsRow.getAttribute('aria-label')).toBe('WebSearch，已停用，压缩后释放');
     expect(wsRow.querySelector('.cz-ctx__item-tokens')).toBeNull();
     vi.useFakeTimers();
     try {

@@ -1,9 +1,8 @@
 /* 关闭 / 手动 / 停用的行整体变淡 */
 .cz-ctx__item.is-off { color: var(--text-3); }
 
-/* Skills / 工具：名字单行省略（悬浮 tooltip 显示完整名 + 说明），右侧各列对齐 */
+/* Skills / MCP：名字单行省略（悬浮 tooltip 显示完整名 + 说明），右侧各列对齐 */
 .cz-ctx__skill,
-.cz-ctx__tool,
 .cz-ctx__mcp > .cz-ctx__item { min-height: var(--cz-ctx-row); }
 /* 移除确认条要换到下一行，占满整行 */
 .cz-ctx__skill { flex-wrap: wrap; }

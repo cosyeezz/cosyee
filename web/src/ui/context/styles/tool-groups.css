@@ -1,69 +1,195 @@
-/* 工具：列表上方的一行调用摘要（数字用正文色，其余淡色小字；放不下时整项换行） */
+/* ───── 工具区块：大数字头部 + 占比条 + 分组芯片流（不套框、不加分隔线） ───── */
+.cz-ctx {
+  /* 启用状态点 */
+  --cz-ctx-ok: var(--dot-running);
+  /* 停用芯片的虚线描边 */
+  --cz-ctx-chip-off-edge: rgb(255 255 255 / .16);
+  /* 芯片按下回弹 */
+  --cz-ctx-ease-spring: cubic-bezier(.34, 1.56, .64, 1);
+  /* 启用芯片：深色下是一片薄玻璃（半透明亮底 + 发丝边 + 顶沿内高光），不加投影 */
+  --cz-ctx-chip-on-bg: rgb(255 255 255 / .07);
+  --cz-ctx-chip-on-edge: rgb(255 255 255 / .1);
+  --cz-ctx-chip-on-hi: rgb(255 255 255 / .08);
+  --cz-ctx-chip-on-shadow: 0 0 #0000;
+}
+:root[data-theme="light"] .cz-ctx {
+  --cz-ctx-ok: #1fa971;
+  --cz-ctx-chip-off-edge: rgb(60 40 20 / .2);
+  /* 浅色沿用全局液态玻璃 */
+  --cz-ctx-chip-on-bg: var(--glass-sheen), var(--glass-fill);
+  --cz-ctx-chip-on-edge: var(--glass-edge);
+  --cz-ctx-chip-on-hi: var(--glass-hi);
+  --cz-ctx-chip-on-shadow: var(--glass-shadow);
+}
+
+/* 展开时头部已有大号总数：折叠头右侧的总数徽标隐藏，收起时照常显示 */
+.cz-ctx__section--tools.is-open > .cz-ctx__fold > .cz-ctx__fold-count { display: none; }
+
+/* 头部：大数字 + 摘要 */
+.cz-ctx__thero { min-width: 0; }
+.cz-ctx__thero-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 8px;
+}
+.cz-ctx__thero-num {
+  font-size: 28px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: -.02em;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+.cz-ctx__thero-sub { font-size: var(--fs-xs); color: var(--text-3); }
+.cz-ctx__thero-sub em { font-style: normal; color: var(--text-2); }
+
+/* 占比条：常驻实色，懒加载同色半透明 */
+.cz-ctx__tmeter {
+  display: flex;
+  gap: 2px;
+  height: 4px;
+  margin-top: 12px;
+  border-radius: 999px;
+  overflow: hidden;
+}
+.cz-ctx__tmeter-seg { flex-basis: 0; border-radius: 999px; background: var(--cz-ctx-sys-tools); }
+.cz-ctx__tmeter-seg.is-lazy { opacity: .38; }
+
+/* 条下摘要：淡色小字，分「定义占用」「调用次数」两组；组内带分隔点整组不换行，
+ * 组间只留空隙，放不下时第二组整组折到下一行，行首行尾不挂孤立的「·」 */
 .cz-ctx__tool-stats {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
-  column-gap: 6px;
+  column-gap: 12px;
   row-gap: 2px;
-  margin: 2px 0 0;
+  margin: 6px 0 0;
   color: var(--text-3);
-  font-size: var(--fs-xs);
-  line-height: 18px;
+  font-size: 11px;
+  line-height: 16px;
 }
-.cz-ctx__tool-stats > span { white-space: nowrap; }
-.cz-ctx__tool-stats b { color: var(--text); font-weight: 500; font-variant-numeric: tabular-nums; }
-.cz-ctx__item-tokens.is-empty { color: var(--text-3); opacity: .6; }
+.cz-ctx__tool-stats-grp { white-space: nowrap; }
+.cz-ctx__tool-stats-sep { margin-inline: 4px; }
+.cz-ctx__tool-stats b { color: inherit; font-weight: inherit; font-variant-numeric: tabular-nums; }
+.cz-ctx__thero + .cz-ctx__note--pending { margin-top: var(--sp-3); }
 
-/* 工具分组（常驻 / 懒加载 / 未确定）：可折叠子节，默认展开 */
-.cz-ctx__tgroups { display: flex; flex-direction: column; gap: var(--sp-3); margin-top: var(--sp-4); }
+/* 分组（常驻 / 懒加载 / 未确定）：一行小号标签，点击折叠该组 */
+.cz-ctx__tgroups { display: flex; flex-direction: column; gap: 14px; margin-top: 14px; }
 .cz-ctx__tgrp { display: flex; flex-direction: column; min-width: 0; }
 .cz-ctx__tgrp-head {
-  display: flex;
+  align-self: flex-start;
+  display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
-  min-width: 0;
-  min-height: var(--cz-ctx-row-tight);
-  margin-inline: calc(-1 * var(--sp-2));
-  padding: 0 var(--sp-2);
+  column-gap: 4px;
+  max-width: 100%;
+  margin: 0 0 4px -4px;
+  padding: 2px 4px;
   border: 0;
   border-radius: var(--r-sm);
   background: transparent;
-  color: var(--text-2);
+  color: var(--text-3);
   font: inherit;
-  font-size: var(--fs-xs);
+  font-size: 11px;
+  line-height: 16px;
+  letter-spacing: .06em;
+  font-variant-numeric: tabular-nums;
   text-align: left;
   cursor: pointer;
-  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+  transition: color var(--dur-fast) var(--ease);
 }
-.cz-ctx__tgrp-head:hover { background: var(--bg-hover); color: var(--text); }
-.cz-ctx__tgrp-title { flex: none; font-weight: 500; }
-.cz-ctx__tgrp-count {
-  flex: 1 1 0;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--text-3);
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-}
-.cz-ctx__tgrp-loaded { font-size: 11px; }
-.cz-ctx__tgrp-tok {
-  flex: none;
-  color: var(--text-2);
-  font-size: var(--fs-xs);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-/* 工具行比 Skills / MCP 行更紧凑；行间不留缝，悬停底色仍是独立的圆角块 */
-.cz-ctx__tgrp .cz-ctx__list--plain,
-.cz-ctx__tool-stats ~ .cz-ctx__list--plain { gap: 0; }
-.cz-ctx__tool.cz-ctx__tool,
-.cz-ctx__tool > .cz-ctx__row-name { min-height: var(--cz-ctx-row-tight); }
-.cz-ctx__tgrp > .cz-ctx__reveal { margin-inline: calc(-1 * var(--sp-2)); }
-.cz-ctx__tgrp > .cz-ctx__reveal > .cz-ctx__reveal-in { padding-inline: var(--sp-2); }
+.cz-ctx__tgrp-head:hover { color: var(--text-2); }
+.cz-ctx__tgrp-title,
+.cz-ctx__tgrp-tok,
+.cz-ctx__tgrp-loaded { white-space: nowrap; }
+/* 箭头只在悬停、聚焦或收起时出现，展开时标签保持干净 */
+.cz-ctx__tgrp-head > .cz-ctx__chev { opacity: 0; transition: opacity var(--dur-fast) var(--ease), transform 220ms var(--ease-out); }
+.cz-ctx__tgrp-head:is(:hover, :focus-visible) > .cz-ctx__chev,
+.cz-ctx__tgrp:not(.is-open) > .cz-ctx__tgrp-head > .cz-ctx__chev { opacity: 1; }
+/* 芯片的焦点环与按下缩放不被折叠裁切框切掉：上下各留 4px */
+.cz-ctx__tgrp > .cz-ctx__reveal > .cz-ctx__reveal-in { padding-block: 4px; margin-block: -4px; }
 
-/* 懒加载工具的「已加载」短标签：保留下伸部空间，避免被裁切 */
+/* 芯片流 */
+.cz-ctx__tchips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.cz-ctx__tchips--flat { margin-top: 14px; }
+.cz-ctx__tchip {
+  --spot-r: 90px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+  height: 26px;
+  padding: 0 11px;
+  border-radius: 999px;
+  font: inherit;
+  font-size: var(--fs-xs);
+  cursor: pointer;
+  /* 触屏长按打开详情：不弹系统选字 / 链接菜单 */
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+  transition:
+    transform 320ms var(--cz-ctx-ease-spring),
+    background-color var(--dur) var(--ease),
+    color var(--dur) var(--ease),
+    border-color var(--dur) var(--ease);
+}
+.cz-ctx__tchip:active:not([aria-disabled="true"]) { transform: scale(.96); transition-duration: 90ms; transition-timing-function: var(--ease); }
+.cz-ctx__tchip[aria-disabled="true"] { cursor: default; }
+.cz-ctx__tchip.is-on {
+  color: var(--text);
+  background: var(--cz-ctx-chip-on-bg);
+  border: 1px solid var(--cz-ctx-chip-on-edge);
+  box-shadow: inset 0 1px 0 var(--cz-ctx-chip-on-hi), var(--cz-ctx-chip-on-shadow);
+}
+.cz-ctx__tchip.is-off {
+  padding: 0 12px;
+  color: var(--text-3);
+  background: transparent;
+  border: 1px dashed var(--cz-ctx-chip-off-edge);
+}
+.cz-ctx__tchip.is-off:hover { color: var(--text-2); }
+/* 本会话已停用、压缩后才释放：仍是虚线停用样式，但留一颗琥珀色的点 */
+.cz-ctx__tchip.is-off.is-inactive { padding: 0 11px; }
+.cz-ctx__tchip:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.cz-ctx__tchip-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  line-height: 16px;
+}
+
+.cz-ctx__tchip-dot {
+  position: relative;
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--cz-ctx-ok);
+}
+.cz-ctx__tchip.is-inactive .cz-ctx__tchip-dot { background: var(--warn); }
+/* 懒加载里已加载：状态点外一圈缓慢呼吸的光晕 */
+.cz-ctx__tchip.is-loaded .cz-ctx__tchip-dot::after {
+  content: '';
+  position: absolute;
+  inset: -3px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--cz-ctx-ok) 45%, transparent);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--cz-ctx-ok) 60%, transparent);
+  animation: cz-ctx-breathe 2.4s ease-in-out infinite alternate;
+}
+@keyframes cz-ctx-breathe {
+  from { opacity: .2; transform: scale(.7); }
+  to { opacity: .9; transform: scale(1.15); }
+}
+
+/* 悬停详情里的「已加载」「已停用，压缩后释放」短标签：保留下伸部空间，避免被裁切 */
 .cz-ctx__tool-tag {
   flex: none;
   padding: 1px 5px 2px;
@@ -74,4 +200,17 @@
   font-weight: 500;
   line-height: 1.25;
   white-space: nowrap;
+}
+
+/* 减少动效：应用开关与系统设置都认 */
+:root[data-motion="reduce"] :is(.cz-ctx__tchip, .cz-ctx__tgrp-head > .cz-ctx__chev),
+:root[data-motion="reduce"] .cz-ctx__tchip.is-loaded .cz-ctx__tchip-dot::after {
+  animation: none;
+  transition-duration: 0ms;
+}
+:root[data-motion="reduce"] .cz-ctx__tchip:active { transform: none; }
+@media (prefers-reduced-motion: reduce) {
+  .cz-ctx__tchip,
+  .cz-ctx__tchip.is-loaded .cz-ctx__tchip-dot::after { animation: none; transition-duration: 0ms; }
+  .cz-ctx__tchip:active { transform: none; }
 }
