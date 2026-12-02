@@ -42,12 +42,22 @@ export interface PackSkillDef extends PackNeeds {
   rev?: number;
 }
 
+export interface PackToolLevelDef {
+  id: string;
+  name: string;
+}
+
 export interface PackToolDef extends PackNeeds {
   id: string;
   name: string;
   defaultEnabled: boolean;
   /** 该工具对应的命令名（小写）；工具关闭时 run 这些命令会被拒绝 */
   commands?: string[];
+  /** 可选档位定义；未设置表示该工具没有档位 */
+  levels?: {
+    options: PackToolLevelDef[];
+    default: string;
+  };
 }
 
 export interface PackDef {
@@ -94,7 +104,7 @@ export interface PackDoctor {
   /** 子 skill 所在目录（正斜杠） */
   packsDir: string;
   skills: Array<{ id: string; name: string; path: string; installed: boolean; version: string | null; updateAvailable: boolean; depsReady: boolean }>;
-  tools: Array<{ id: string; name: string; enabled: boolean; installed: boolean }>;
+  tools: Array<{ id: string; name: string; enabled: boolean; installed: boolean; level?: string }>;
   deps: Array<{ id: string; name: string; installed: boolean; version: string | null; system: boolean; managed: boolean }>;
   hints: string[];
 }
@@ -112,6 +122,8 @@ export interface PackManagerOptions {
   arch?: string;
   env?: NodeJS.ProcessEnv;
   now?: () => number;
+  /** 工具开关或档位变更时触发 */
+  onToolChange?: (id: string) => void;
 }
 
 /** 部件 id / 安装目标允许的写法 */
@@ -141,6 +153,7 @@ interface PackState {
   skills: Record<string, SkillRecord>;
   deps: Record<string, { latest: string | null }>;
   tools: Record<string, boolean>;
+  toolLevels: Record<string, string>;
   checkedAt: number | null;
 }
 
@@ -231,6 +244,7 @@ export class PackManager {
   private readonly arch: string;
   private readonly env: NodeJS.ProcessEnv;
   private readonly now: () => number;
+  private readonly onToolChange?: (id: string) => void;
   private readonly abort = new AbortController();
   private readonly logs = new LogBuffer();
   private readonly detected = new Map<string, { at: number; state: DepState }>();
@@ -254,6 +268,7 @@ export class PackManager {
     this.arch = opts.arch ?? process.arch;
     this.env = opts.env ?? process.env;
     this.now = opts.now ?? Date.now;
+    this.onToolChange = opts.onToolChange;
   }
 
   skillDir(id: string): string {
@@ -267,7 +282,7 @@ export class PackManager {
   }
 
   private readState(): PackState {
-    const out: PackState = { skills: {}, deps: {}, tools: {}, checkedAt: null };
+    const out: PackState = { skills: {}, deps: {}, tools: {}, toolLevels: {}, checkedAt: null };
     let j: unknown;
     try {
       j = JSON.parse(fs.readFileSync(this.stateFile(), 'utf8'));
@@ -291,6 +306,11 @@ export class PackManager {
     }
     for (const [id, v] of Object.entries(isRecord(j.tools) ? j.tools : {})) {
       if (typeof v === 'boolean') out.tools[id] = v;
+    }
+    for (const [id, v] of Object.entries(isRecord(j.toolLevels) ? j.toolLevels : {})) {
+      if (typeof v !== 'string') continue;
+      const tool = this.def.tools?.find((t) => t.id === id);
+      if (tool?.levels?.options.some((o) => o.id === v)) out.toolLevels[id] = v;
     }
     if (typeof j.checkedAt === 'number' && Number.isFinite(j.checkedAt)) out.checkedAt = j.checkedAt;
     return out;
@@ -381,6 +401,24 @@ export class PackManager {
     this.mutateState((s) => {
       s.tools[id] = on;
     });
+    this.onToolChange?.(id);
+  }
+
+  toolLevel(id: string): string | null {
+    const tool = this.def.tools?.find((t) => t.id === id);
+    if (!tool?.levels) return null;
+    return this.readState().toolLevels[id] ?? tool.levels.default;
+  }
+
+  setToolLevel(id: string, level: string): void {
+    const tool = this.def.tools?.find((t) => t.id === id);
+    if (!tool) throw new HttpError(404, '没有这个工具');
+    if (!tool.levels) throw new HttpError(400, '该工具没有档位设置');
+    if (!tool.levels.options.some((o) => o.id === level)) throw new HttpError(400, '档位不合法');
+    this.mutateState((s) => {
+      s.toolLevels[id] = level;
+    });
+    this.onToolChange?.(id);
   }
 
   toolInstalled(id: string): boolean {
@@ -431,6 +469,12 @@ export class PackManager {
         latest: null,
         updateAvailable: false,
         enabled: state.tools[t.id] ?? t.defaultEnabled,
+        ...(t.levels
+          ? {
+              levels: t.levels.options.map((o) => ({ id: o.id, name: o.name })),
+              level: state.toolLevels[t.id] ?? t.levels.default,
+            }
+          : {}),
         job: this.partJob(t.id),
       });
     }
@@ -908,6 +952,7 @@ export class PackManager {
         name: t.name,
         enabled: state.tools[t.id] ?? t.defaultEnabled,
         installed: !this.missing(t),
+        ...(t.levels ? { level: state.toolLevels[t.id] ?? t.levels.default } : {}),
       })),
       deps: this.def.deps.map((d) => {
         const st = this.detect(d);

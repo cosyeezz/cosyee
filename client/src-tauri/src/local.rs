@@ -1238,6 +1238,23 @@ fn component_part_id(part: &str) -> Result<String, LocalApiError> {
     }
 }
 
+/// 管理包工具档位 id 校验：小写字母或数字开头，只含 `[a-z0-9-]`，最长 32。
+fn component_part_level_id(level: &str) -> Result<String, LocalApiError> {
+    let b = level.as_bytes();
+    let ok = !b.is_empty()
+        && b.len() <= 32
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-');
+    if ok {
+        Ok(level.to_owned())
+    } else {
+        Err(LocalApiError::Other {
+            status: Some(400),
+            error: format!("无效档位：{level}"),
+        })
+    }
+}
+
 /// kiro.rs 内网访问信息（专用 Key 明文 + Anthropic / OpenAI 两个 Base URL），只给本地页面显示、复制。
 #[tauri::command]
 pub async fn kiro_tailnet() -> Result<serde_json::Value, LocalApiError> {
@@ -1317,6 +1334,15 @@ pub async fn component_part_enable(id: String, part: String, enabled: bool) -> R
     let part = component_part_id(&part)?;
     let flag = u8::from(enabled);
     local_api_request("POST", format!("/api/components/{id}/parts/{part}/enable?enabled={flag}"), Duration::from_secs(5)).await
+}
+
+/// 切换管理包里工具部件的档位，返回更新后的 ComponentStatus。
+#[tauri::command]
+pub async fn component_part_level(id: String, part: String, level: String) -> Result<serde_json::Value, LocalApiError> {
+    let id = component_id(&id)?;
+    let part = component_part_id(&part)?;
+    let level = component_part_level_id(&level)?;
+    local_api_request("POST", format!("/api/components/{id}/parts/{part}/level?level={level}"), Duration::from_secs(5)).await
 }
 
 /// 管理包部件的登录流程：查询状态 / 开始登录 / 取消。

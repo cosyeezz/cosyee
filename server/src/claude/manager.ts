@@ -129,6 +129,8 @@ export interface ManagerOptions {
   extraEnv?: () => Record<string, string>;
   /** 工具包 RTK 可执行文件（已安装且开启时），主会话 Bash 用它改写命令 */
   rtkBin?: () => string | null;
+  /** 工具包「回复精简」规则文本（开启时返回对应档位的提示词，关闭时返回空串） */
+  cavemanPrompt?: () => string;
   /** Kiro 账号每轮结束回调（账本用，内部节流查余额，不阻塞） */
   onKiroTurnEnd?: (accountId: string) => void;
   /** 查询 Codex 账号计费类型（账本用；不传默认 'subscription'） */
@@ -483,6 +485,7 @@ export class Manager {
   private readonly sourceMode: boolean;
   private readonly extraEnv: (() => Record<string, string>) | undefined;
   private readonly rtkBin: (() => string | null) | undefined;
+  private readonly cavemanPrompt: (() => string) | undefined;
   private readonly onKiroTurnEnd: ((accountId: string) => void) | undefined;
   private readonly codexAccountKind: ((accountId: string) => LedgerAccountKind) | undefined;
   private readonly piAccountKind: ((accountId: string) => LedgerAccountKind) | undefined;
@@ -529,6 +532,7 @@ export class Manager {
     this.sourceMode = !!opts.sourceMode;
     this.extraEnv = opts.extraEnv;
     this.rtkBin = opts.rtkBin;
+    this.cavemanPrompt = opts.cavemanPrompt;
     this.queueStore = opts.queues ?? (opts.dots?.stateDir ? new QueueStore(opts.dots.stateDir) : undefined);
     this.promptStore = opts.prompts ?? (opts.dots?.stateDir ? new PromptStore(opts.dots.stateDir) : undefined);
     this.autoTitle = new AutoTitle({
@@ -1968,6 +1972,7 @@ export class Manager {
       ...(this.pluginDir ? { pluginDir: this.pluginDir } : {}),
       extraEnv: () => ({ ...(this.extraEnv?.() ?? {}), COSYEE_SESSION_ID: id }),
       ...(this.rtkBin ? { rtkBin: this.rtkBin } : {}),
+      ...(this.cavemanPrompt ? { cavemanPrompt: this.cavemanPrompt } : {}),
       ...(this.evolve ? { evolve: this.evolve } : {}),
       ...(this.queueStore ? { queueStore: this.queueStore } : {}),
       ...(this.promptStore ? { promptStore: this.promptStore } : {}),

@@ -52,11 +52,12 @@ export interface ComponentAdapter {
     stop(force: boolean): Promise<void>;
     restart(force: boolean): Promise<void>;
   };
-  /** 管理包组件：单个部件的安装、开关与登录。部件不存在（或不支持）时抛 404 的 HttpError */
+  /** 管理包组件：单个部件的安装、开关、档位与登录。部件不存在（或不支持）时抛 404 的 HttpError */
   parts?: {
     /** 只负责发起，后台跑，进度和失败原因体现在 part.job */
     install(partId: string): Promise<void>;
     setEnabled(partId: string, enabled: boolean): Promise<void>;
+    setLevel?(partId: string, level: string): Promise<void>;
     /** 支持登录的部件（如 context7）：查状态、开始登录、取消 */
     login?: {
       status(partId: string): Promise<PartLoginStatus>;

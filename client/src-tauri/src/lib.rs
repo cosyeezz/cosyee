@@ -225,6 +225,7 @@ pub fn run() {
         local::component_auto,
         local::component_part_install,
         local::component_part_enable,
+        local::component_part_level,
         local::component_part_login,
         local::component_service,
         local::component_log,

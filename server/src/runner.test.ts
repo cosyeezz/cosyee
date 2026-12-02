@@ -1186,6 +1186,19 @@ describe('delegate（cosyee MCP）', () => {
     expect(withEmpty[withEmpty.indexOf('--append-system-prompt') + 1]).toBe(PATH_PROMPT);
   });
 
+  it('buildArgs 拼接 cavemanPrompt：关闭/空串不追加，lite/full 追加在 globalPrompt 之后', async () => {
+    const { cavemanPrompt } = await import('./toolkit/caveman.js');
+    const cfg = { model: 'sonnet', effort: 'medium' } as const;
+    const off = buildArgs('sid', true, cfg, {}, { cavemanPrompt: '' });
+    expect(off[off.indexOf('--append-system-prompt') + 1]).toBe(PATH_PROMPT);
+
+    const lite = buildArgs('sid', true, cfg, {}, { globalPrompt: 'GLOB', cavemanPrompt: cavemanPrompt('lite') });
+    expect(lite[lite.indexOf('--append-system-prompt') + 1]).toBe(`${PATH_PROMPT} GLOB ${cavemanPrompt('lite')}`);
+
+    const full = buildArgs('sid', true, cfg, {}, { cavemanPrompt: cavemanPrompt('full') });
+    expect(full[full.indexOf('--append-system-prompt') + 1]).toBe(`${PATH_PROMPT} ${cavemanPrompt('full')}`);
+  });
+
   it('global.md 改动后 resetPending 为真，markInputsChanged 更新 liveChangedAt', async () => {
     const { captureInputs } = await import('./claude/startInputs.js');
     const { setUserAssetsRoot } = await import('./evolve/userAssets.js');

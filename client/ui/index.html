@@ -593,6 +593,29 @@
   .comp-sw input:checked::after { translate: 13px 0; }
   .comp-sw input:disabled { opacity: .45; cursor: default; }
   .comp-sw input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  /* 工具档位：与开关同高同圆角的分段选择，选中段即开关的激活色 */
+  .comp-lv {
+    display: inline-flex; align-items: center; height: 17px; padding: 2px; border-radius: 999px;
+    background: color-mix(in srgb, var(--border-strong) 70%, transparent); transition: opacity .15s var(--ease);
+  }
+  .comp-lv button {
+    appearance: none; height: 13px; margin: 0; padding: 0 7px; border: 0; border-radius: 999px; background: transparent;
+    font: 500 10.5px/13px var(--font-sans); color: var(--text-2); white-space: nowrap; cursor: pointer;
+    transition: background-color .2s var(--ease), color .2s var(--ease), box-shadow .2s var(--ease);
+  }
+  .comp-lv button:hover:not(:disabled):not([aria-checked="true"]) { color: var(--text); }
+  .comp-lv button[aria-checked="true"] { background: var(--accent); color: var(--on-accent); box-shadow: 0 1px 2px rgb(0 0 0 / .3); }
+  .comp-lv button:disabled { cursor: default; }
+  .comp-lv button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .comp-lv[aria-disabled="true"] { opacity: .45; }
+  /* 浅色：轨道与开关轨道同色，边缘才看得出与开关同高；禁用不整体淡化，选中段改白底描边深字，仍一眼可认 */
+  :root[data-theme="light"] .comp-lv { background: var(--border-strong); }
+  :root[data-theme="light"] .comp-lv[aria-disabled="true"] { opacity: 1; background: color-mix(in srgb, var(--border-strong) 60%, transparent); }
+  :root[data-theme="light"] .comp-lv[aria-disabled="true"] button { color: color-mix(in srgb, var(--text-3) 65%, transparent); }
+  :root[data-theme="light"] .comp-lv[aria-disabled="true"] button[aria-checked="true"] {
+    background: var(--bg-elev); color: var(--text-2);
+    box-shadow: 0 0 0 1px var(--border-strong), 0 1px 2px rgb(60 40 20 / .12);
+  }
   .comp-part-note { margin: 4px 0 0; font-size: 11.5px; line-height: 1.5; color: var(--text-3); overflow-wrap: anywhere; }
   .comp-part-err { margin: 4px 0 0; font-size: 11.5px; line-height: 1.5; color: var(--danger); white-space: pre-wrap; overflow-wrap: anywhere; }
   .comp-part-auth {
@@ -624,7 +647,7 @@
   .comp-part-code.copied svg { color: var(--ok); }
   .comp-part-code-hint { font-size: 11.5px; color: var(--text-3); }
   .comp-part-auth-url { font: 11px/1.4 var(--font-mono); color: var(--text-3); overflow-wrap: anywhere; user-select: all; }
-  :root[data-motion="reduce"] :is(.hflow, .hflow-in, .comp-exp svg, .comp-part, .comp-part-ver, .comp-part-st, .comp-part-login-st, .comp-sw input, .comp-sw input::after, .comp-part-auth, .comp-part-code) {
+  :root[data-motion="reduce"] :is(.hflow, .hflow-in, .comp-exp svg, .comp-part, .comp-part-ver, .comp-part-st, .comp-part-login-st, .comp-sw input, .comp-sw input::after, .comp-lv, .comp-lv button, .comp-part-auth, .comp-part-code) {
     transition: none !important;
     animation: none !important;
   }
@@ -4354,6 +4377,13 @@
   function motionReduced() {
     return document.documentElement.getAttribute('data-motion') === 'reduce';
   }
+  /** 工具部件的档位：只留 id 有效的项，name 缺省用 id */
+  function partLevels(pt) {
+    if (!pt || !Array.isArray(pt.levels)) return [];
+    return pt.levels.filter(function (lv) { return lv && typeof lv.id === 'string' && lv.id; }).map(function (lv) {
+      return { id: lv.id, name: typeof lv.name === 'string' && lv.name ? lv.name : lv.id };
+    });
+  }
   function hasPartJobRunning(st) {
     return !!(st && Array.isArray(st.parts) && st.parts.some(function (pt) {
       return !!(pt && pt.job && pt.job.state === 'running');
@@ -4663,7 +4693,12 @@
       swInput.type = 'checkbox';
       swInput.setAttribute('role', 'switch');
       swWrap.appendChild(swInput);
-      pacts.append(bInstall, bLogin, swWrap);
+      // 档位（工具带 levels 时显示在开关左侧）：选项随 levels 变化才重建
+      var lvWrap = h('div', 'comp-lv');
+      lvWrap.hidden = true;
+      lvWrap.setAttribute('role', 'radiogroup');
+      var lvBtns = [], lvKey = '';
+      pacts.append(bInstall, bLogin, lvWrap, swWrap);
       prow.append(pmain, pacts);
 
       var noteEl = h('p', 'comp-part-note');
@@ -4700,7 +4735,7 @@
       el.append(prow, noteEl, errEl, authBox);
 
       var cur = null, compBusy = false;
-      var partBusy = false, enableBusy = false, partErr = '';
+      var partBusy = false, enableBusy = false, levelBusy = false, levelPending = '', partErr = '';
       var loginState = 'idle', loginCode = '', loginUrl = '', loginErr = '';
       var loginTimer = null, loginGen = 0, copyTimer = null;
 
@@ -4784,9 +4819,39 @@
         swWrap.hidden = !isTool;
         if (isTool) {
           if (!enableBusy) swInput.checked = !!pt.enabled;
-          swInput.disabled = enableBusy || running || !pt.installed || compOffline;
+          swInput.disabled = enableBusy || levelBusy || running || !pt.installed || compOffline;
           swInput.setAttribute('aria-label', '启用' + (pt.name || pt.id));
           swWrap.title = !pt.installed ? '未安装' : (pt.enabled ? '已启用' : '已停用');
+        }
+
+        var levels = isTool ? partLevels(pt) : [];
+        lvWrap.hidden = levels.length < 2;
+        if (levels.length >= 2) {
+          var key = levels.map(function (lv) { return lv.id + '\u0001' + lv.name; }).join('\u0002');
+          if (key !== lvKey) {
+            lvKey = key;
+            lvBtns = levels.map(function (lv) {
+              var b = h('button', '', lv.name);
+              b.type = 'button';
+              b.setAttribute('role', 'radio');
+              b.dataset.level = lv.id;
+              b.onclick = function () { chooseLevel(lv.id); };
+              return b;
+            });
+            lvWrap.replaceChildren.apply(lvWrap, lvBtns);
+          }
+          var curLevel = levelBusy && levelPending ? levelPending : String(pt.level || '');
+          var lvOff = levelBusy || enableBusy || running || !pt.installed || !pt.enabled || compOffline;
+          var hasChecked = lvBtns.some(function (b) { return b.dataset.level === curLevel; });
+          lvBtns.forEach(function (b, i) {
+            var on = b.dataset.level === curLevel;
+            b.setAttribute('aria-checked', String(on));
+            b.tabIndex = on || (!hasChecked && i === 0) ? 0 : -1;
+            b.disabled = lvOff;
+          });
+          lvWrap.setAttribute('aria-disabled', String(lvOff));
+          lvWrap.setAttribute('aria-label', (pt.name || pt.id) + '档位');
+          lvWrap.title = !pt.installed ? '未安装' : !pt.enabled ? '启用后可切换档位' : '档位';
         }
 
         noteEl.hidden = !pt.note;
@@ -4899,6 +4964,39 @@
           enableBusy = false;
           renderItem();
         }
+      };
+
+      async function chooseLevel(next) {
+        if (!cur || levelBusy || enableBusy || next === String(cur.level || '')) return;
+        levelBusy = true;
+        levelPending = next;
+        partErr = '';
+        renderItem();
+        try {
+          var res = await invoke('component_part_level', { id: id, part: partId, level: next });
+          if (res && typeof res === 'object' && res.id) p.setStatus(res);
+          else compsFetch().catch(function () {});
+        } catch (e) {
+          var info = apiErrInfo(e);
+          partErr = '切换档位失败：' + (info.error || errText(e));
+          if (info.kind === 'offline') compsFetch().catch(function () {});
+        } finally {
+          levelBusy = false;
+          levelPending = '';
+          renderItem();
+        }
+      }
+      // 方向键在档位间移动并直接切换（radiogroup 惯例）
+      lvWrap.onkeydown = function (ev) {
+        var step = ev.key === 'ArrowRight' || ev.key === 'ArrowDown' ? 1 : ev.key === 'ArrowLeft' || ev.key === 'ArrowUp' ? -1 : 0;
+        if (!step || !lvBtns.length) return;
+        var at = lvBtns.indexOf(document.activeElement);
+        if (at < 0) return;
+        ev.preventDefault();
+        var nb = lvBtns[(at + step + lvBtns.length) % lvBtns.length];
+        if (nb.disabled) return;
+        nb.focus();
+        chooseLevel(nb.dataset.level);
       };
 
       bLogin.onclick = function () {

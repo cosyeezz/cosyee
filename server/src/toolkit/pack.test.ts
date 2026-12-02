@@ -7,6 +7,7 @@ import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PackManager } from '../pack/manager.js';
 import { createCtx7PartLogin, readCtx7Credentials, resolveCtx7Entry } from './ctx7Part.js';
+import { cavemanPrompt } from './caveman.js';
 import { toolkitPack, transformFindDocs } from './pack.js';
 import { ensureToolkitPlugin } from './skill.js';
 
@@ -70,13 +71,32 @@ afterEach(() => {
 });
 
 describe('toolkitPack 与 find-docs transform', () => {
-  it('包定义含 find-docs、rtk/context7 工具与 baseDeps', () => {
+  it('包定义含 find-docs、rtk/context7/caveman 工具与 baseDeps', () => {
     expect(toolkitPack.id).toBe('toolkit');
     expect(toolkitPack.name).toBe('工具包');
     expect(toolkitPack.skills.map((s) => s.id)).toEqual(['find-docs']);
     expect(toolkitPack.baseDeps).toEqual(['rtk']);
-    expect(toolkitPack.tools?.map((t) => t.id)).toEqual(['rtk', 'context7']);
+    expect(toolkitPack.tools?.map((t) => t.id)).toEqual(['rtk', 'context7', 'caveman']);
+    expect(toolkitPack.tools?.find((t) => t.id === 'caveman')).toEqual({
+      id: 'caveman',
+      name: '回复精简',
+      defaultEnabled: false,
+      levels: {
+        options: [
+          { id: 'lite', name: '精简' },
+          { id: 'full', name: '极简' },
+        ],
+        default: 'lite',
+      },
+    });
     expect(toolkitPack.commands).toEqual({ ctx7: { npm: ['ctx7'] } });
+  });
+
+  it('cavemanPrompt 返回 lite / full 对应规则', () => {
+    expect(cavemanPrompt('lite')).toContain('回复精简模式（lite）：');
+    expect(cavemanPrompt('lite')).toContain('句子保持完整，主语和指代清楚。');
+    expect(cavemanPrompt('full')).toContain('回复精简模式（full）：');
+    expect(cavemanPrompt('full')).toContain('用短句；上下文清楚时可省略主语，可用碎句。');
   });
 
   it('改写 npx ctx7@latest / npx ctx7，删掉全局安装段落，替换 login 指引', () => {

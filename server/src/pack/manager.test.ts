@@ -174,7 +174,7 @@ function makeDef(over: Partial<PackDef> = {}): PackDef {
 
 function make(
   over: Partial<PackDef> = {},
-  opts: { env?: NodeJS.ProcessEnv; platform?: NodeJS.Platform; now?: () => number; cliPath?: () => string } = {},
+  opts: { env?: NodeJS.ProcessEnv; platform?: NodeJS.Platform; now?: () => number; cliPath?: () => string; onToolChange?: (id: string) => void } = {},
 ) {
   const m = new PackManager({
     def: makeDef(over),
@@ -185,6 +185,7 @@ function make(
     env: opts.env ?? { PATH: '/usr/bin' },
     now: opts.now ?? (() => 1_000),
     ...(opts.cliPath ? { cliPath: opts.cliPath } : {}),
+    ...(opts.onToolChange ? { onToolChange: opts.onToolChange } : {}),
   });
   managers.push(m);
   return m;
@@ -697,6 +698,79 @@ describe('运行环境、工具开关与诊断', () => {
     expect(again.toolEnabled('nope')).toBe(false);
     expect(again.toolInstalled('nope')).toBe(false);
     expect(() => again.setToolEnabled('docx', true)).toThrow('没有这个工具');
+  });
+
+  it('工具档位：默认值、持久化、非法值丢弃、404/400、status/doctor/adapter 透传与 onToolChange', async () => {
+    const changed: string[] = [];
+    const levelTool = {
+      id: 'caveman',
+      name: '回复精简',
+      defaultEnabled: false,
+      levels: {
+        options: [
+          { id: 'lite', name: '精简' },
+          { id: 'full', name: '极简' },
+        ],
+        default: 'lite',
+      },
+    };
+    const tools = [
+      { id: 'rtk', name: 'rtk', deps: ['rtk'], defaultEnabled: true, commands: ['rtk'] },
+      levelTool,
+    ];
+    const m = make({ tools }, { onToolChange: (id) => changed.push(id) });
+
+    // 默认值与无档位工具
+    expect(m.toolLevel('caveman')).toBe('lite');
+    expect(m.toolLevel('rtk')).toBeNull();
+    expect(m.toolLevel('nope')).toBeNull();
+    expect(m.toolInstalled('caveman')).toBe(true);
+    expect(part(m, 'tool', 'caveman')).toMatchObject({
+      enabled: false,
+      installed: true,
+      levels: [
+        { id: 'lite', name: '精简' },
+        { id: 'full', name: '极简' },
+      ],
+      level: 'lite',
+    });
+    expect(part(m, 'tool', 'rtk')).not.toHaveProperty('levels');
+    expect(part(m, 'tool', 'rtk')).not.toHaveProperty('level');
+
+    // 设置档位并持久化，同时触发 onToolChange
+    m.setToolLevel('caveman', 'full');
+    m.setToolEnabled('caveman', true);
+    expect(changed).toEqual(['caveman', 'caveman']);
+    const again = make({ tools });
+    expect(again.toolLevel('caveman')).toBe('full');
+    expect(part(again, 'tool', 'caveman').level).toBe('full');
+    expect(again.doctor().tools).toContainEqual({
+      id: 'caveman',
+      name: '回复精简',
+      enabled: true,
+      installed: true,
+      level: 'full',
+    });
+
+    // 工具不存在 404，工具无档位或档位不合法 400
+    expect(() => again.setToolLevel('nope', 'lite')).toThrow(expect.objectContaining({ status: 404 }));
+    expect(() => again.setToolLevel('rtk', 'lite')).toThrow(expect.objectContaining({ status: 400 }));
+    expect(() => again.setToolLevel('caveman', 'ultra')).toThrow(expect.objectContaining({ status: 400 }));
+
+    // state.json 中非字符串或定义里不存在的档位值读取时丢弃，回退默认
+    const statePath = path.join(tmp, 'data', 'offices', 'state.json');
+    const raw = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    raw.toolLevels = { caveman: 'invalid', rtk: 'lite', ghost: 'full', bad: 123 };
+    fs.writeFileSync(statePath, JSON.stringify(raw, null, 2));
+    const reloaded = make({ tools });
+    expect(reloaded.toolLevel('caveman')).toBe('lite');
+
+    // adapter 透传 setLevel
+    const adapter = createPackAdapter(reloaded);
+    await adapter.parts!.setLevel!('caveman', 'full');
+    expect((await adapter.info()).parts!.find((p) => p.id === 'caveman')?.level).toBe('full');
+    await expect(adapter.parts!.setLevel!('nope', 'lite')).rejects.toMatchObject({ status: 404 });
+    await expect(adapter.parts!.setLevel!('caveman', 'bad')).rejects.toMatchObject({ status: 400 });
   });
 
   it('doctor 给出路径、版本、依赖与平台提示', async () => {

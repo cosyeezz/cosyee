@@ -12,6 +12,7 @@ import { Sessions } from './sessions.js';
 import { DotState } from './state.js';
 import { ToolProfiles } from './toolProfiles.js';
 import { setUserAssetsRoot } from './evolve/userAssets.js';
+import { cavemanPrompt } from './toolkit/caveman.js';
 import { StateStore } from './workspaces.js';
 
 const CFG: SessionConfig = { model: 'sonnet', effort: 'medium' };
@@ -167,7 +168,7 @@ function makeContextUsage(autoCompactThreshold: number | undefined = 100_000, to
   };
 }
 
-function setup(extraEnv: Record<string, string> = {}): TestEnv {
+function setup(extraEnv: Record<string, string> = {}, extraOpts: { cavemanPrompt?: () => string } = {}): TestEnv {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-cflow-'));
   const cwd = path.join(tmp, 'ws');
   fs.mkdirSync(cwd, { recursive: true });
@@ -225,6 +226,7 @@ function setup(extraEnv: Record<string, string> = {}): TestEnv {
     claudePath,
     now: () => env.now,
     extraEnv: () => ({ FAKE_LOG: logFile, ...extraEnv }),
+    ...(extraOpts.cavemanPrompt ? { cavemanPrompt: extraOpts.cavemanPrompt } : {}),
     timings: { idleMs: 60_000, probeIdleMs: 60_000, interruptKillMs: 2000 },
   });
   env.manager.addClient(env.client);
@@ -693,6 +695,71 @@ describe('动态压缩流水线（Step 6）', () => {
       setUserAssetsRoot(null);
       fs.rmSync(assetsDir, { recursive: true, force: true });
     }
+  }, 15_000);
+
+  it('回复精简（caveman）切换 → onGlobalInjectionChanged 标记 resetPending → 压缩后重建带上新档位规则', async () => {
+    let enabled = false;
+    let level: 'lite' | 'full' = 'lite';
+    const env = (active = setup({}, { cavemanPrompt: () => (enabled ? cavemanPrompt(level) : '') }));
+    const sid = randomUUID();
+    const mgr = env.manager as unknown as {
+      contextCache: Map<string, ContextUsage>;
+      advisorFor(id: string): { observeAssistant(u: Record<string, unknown>): void };
+      runners: Map<string, Runner>;
+    };
+
+    // 默认关闭：首次启动不追加回复精简规则
+    env.manager.handle(env.client, {
+      t: 'send',
+      sessionId: sid,
+      cwd: env.cwd,
+      isNew: true,
+      text: 'hello',
+      config: CFG,
+      id: randomUUID(),
+    });
+    await vi.waitFor(() => {
+      expect(mgr.runners.get(sid)?.status).toBe('idle');
+    }, { timeout: 10_000 });
+    expect(env.spawnLogs()).toHaveLength(1);
+    const first = env.spawnLogs()[0]!;
+    const firstAppend = first.argv[first.argv.indexOf('--append-system-prompt') + 1]!;
+    expect(firstAppend).not.toContain('回复精简模式');
+
+    // 开启 caveman（full 档）并通知 manager → resetPending = true，不立即重启
+    env.now += 1000;
+    enabled = true;
+    level = 'full';
+    env.manager.onGlobalInjectionChanged();
+    expect(mgr.runners.get(sid)?.resetPending).toBe(true);
+    expect(env.spawnLogs()).toHaveLength(1);
+
+    // 高用量触发压缩并重建进程，新进程携带 full 档规则
+    mgr.contextCache.set(sid, makeContextUsage(100_000, 200_000));
+    mgr.advisorFor(sid).observeAssistant({ input_tokens: 70_000 });
+    env.now += 1000;
+
+    env.manager.handle(env.client, {
+      t: 'send',
+      sessionId: sid,
+      cwd: env.cwd,
+      isNew: false,
+      text: '切换后执行',
+      config: CFG,
+      id: randomUUID(),
+    });
+
+    await vi.waitFor(() => {
+      expect(env.userLogs().map((u) => u.text)).toEqual(['hello', '/compact', '切换后执行']);
+    }, { timeout: 10_000 });
+
+    expect(env.spawnLogs()).toHaveLength(2);
+    const second = env.spawnLogs()[1]!;
+    expect(second.pid).not.toBe(first.pid);
+    expect(second.argv).toContain('--resume');
+    const secondAppend = second.argv[second.argv.indexOf('--append-system-prompt') + 1]!;
+    expect(secondAppend).toContain('回复精简模式（full）：');
+    expect(secondAppend).toContain('用短句；上下文清楚时可省略主语，可用碎句。');
   }, 15_000);
 
   it('resetAll / stopAccounts / forgetSession 清理 advisors、announced 与 compactFlows', async () => {

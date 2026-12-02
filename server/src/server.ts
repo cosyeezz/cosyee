@@ -70,6 +70,7 @@ import { cleanupPreviousChildren, initChildRegistry, removeOwnJournal } from './
 import { officesPack } from './offices/pack.js';
 import { ensureOfficesPlugin } from './offices/skill.js';
 import { createCtx7PartLogin } from './toolkit/ctx7Part.js';
+import { cavemanPrompt } from './toolkit/caveman.js';
 import { toolkitPack } from './toolkit/pack.js';
 import { ensureToolkitPlugin } from './toolkit/skill.js';
 import { createHandler, hostAllowed } from './http.js';
@@ -477,10 +478,14 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     root: officesRoot,
     packsDir: () => path.join(dataHome(), 'claude-plugin', 'packs', 'offices'),
   });
+  let onGlobalChanged: () => void = () => {};
   const toolkitPackManager = new PackManager({
     def: toolkitPack,
     root: toolkitRoot,
     packsDir: () => path.join(dataHome(), 'claude-plugin', 'packs', 'toolkit'),
+    onToolChange: (id) => {
+      if (id === 'caveman') onGlobalChanged();
+    },
   });
   // 每个 skill 单独兜底：源码模式下模型改坏某个 assets（如留下未替换的占位符）时，只记日志、保留上次渲染的文件，
   // 不能让整个插件目录生成失败，否则每次启动会话都会报错
@@ -528,7 +533,6 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     return pluginDir;
   };
   let lastGlobalMain = readGlobalInjection('main');
-  let onGlobalChanged: () => void = () => {};
   const checkGlobalInjection = () => {
     const next = readGlobalInjection('main');
     if (next === lastGlobalMain) return;
@@ -612,6 +616,11 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     rtkBin: () => {
       if (!toolkitPackManager.toolEnabled('rtk') || !toolkitPackManager.toolInstalled('rtk')) return null;
       return path.join(toolkitRoot(), 'bin', process.platform === 'win32' ? 'rtk.exe' : 'rtk');
+    },
+    cavemanPrompt: () => {
+      if (!toolkitPackManager.toolEnabled('caveman')) return '';
+      const level = toolkitPackManager.toolLevel('caveman');
+      return cavemanPrompt(level === 'full' ? 'full' : 'lite');
     },
     dots,
     sessions,

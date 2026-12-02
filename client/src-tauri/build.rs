@@ -43,6 +43,7 @@ fn main() {
         "component_auto",
         "component_part_install",
         "component_part_enable",
+        "component_part_level",
         "component_part_login",
         "component_service",
         "component_log",

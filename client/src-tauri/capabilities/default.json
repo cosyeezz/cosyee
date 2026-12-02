@@ -48,6 +48,7 @@
     "allow-component-auto",
     "allow-component-part-install",
     "allow-component-part-enable",
+    "allow-component-part-level",
     "allow-component-part-login",
     "allow-component-service",
     "allow-component-log",

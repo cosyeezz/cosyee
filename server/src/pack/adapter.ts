@@ -62,6 +62,9 @@ export function createPackAdapter(m: PackManager, opts?: PackAdapterOptions): Co
       async setEnabled(partId, enabled) {
         m.setToolEnabled(partId, enabled);
       },
+      async setLevel(partId, level) {
+        m.setToolLevel(partId, level);
+      },
       ...(logins && Object.keys(logins).length > 0
         ? {
             login: {

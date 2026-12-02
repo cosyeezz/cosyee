@@ -19,7 +19,22 @@ function setup() {
   const installs: string[] = [];
   const parts: ComponentPart[] = [
     { id: 'docx', name: 'Word', kind: 'skill', installed: false, version: null, latest: null, updateAvailable: false, job: null },
-    { id: 'rtk', name: 'rtk', kind: 'tool', installed: true, version: '1.0.0', latest: null, updateAvailable: false, enabled: false, job: null },
+    {
+      id: 'rtk',
+      name: 'rtk',
+      kind: 'tool',
+      installed: true,
+      version: '1.0.0',
+      latest: null,
+      updateAvailable: false,
+      enabled: false,
+      levels: [
+        { id: 'lite', name: '精简' },
+        { id: 'full', name: '极简' },
+      ],
+      level: 'lite',
+      job: null,
+    },
   ];
   const find = (id: string) => {
     const p = parts.find((x) => x.id === id);
@@ -60,6 +75,11 @@ function setup() {
     async setEnabled(id, enabled) {
       find(id).enabled = enabled;
     },
+    async setLevel(id, level) {
+      const p = find(id);
+      if (!p.levels?.some((l) => l.id === level)) throw new HttpError(400, '档位不合法');
+      p.level = level;
+    },
   };
   const u = new ComponentUpdater({ adapters: [plain, offices], home: () => tmp });
   const call = (pathname: string, query = '', fromLocal = true, method = 'POST') =>
@@ -87,19 +107,23 @@ describe('组件部件路由', () => {
     expect(partOf(on!.body, 'rtk').enabled).toBe(true);
     const off = await call('/api/components/offices/parts/rtk/enable', 'enabled=0');
     expect(partOf(off!.body, 'rtk').enabled).toBe(false);
+    const lvl = await call('/api/components/offices/parts/rtk/level', 'level=full');
+    expect(lvl?.status).toBe(200);
+    expect(partOf(lvl!.body, 'rtk').level).toBe('full');
   });
 
   it('仅限本机', async () => {
     const { call, installs, parts } = setup();
-    for (const op of ['install', 'enable']) {
-      const r = await call(`/api/components/offices/parts/rtk/${op}`, 'enabled=1', false);
+    for (const op of ['install', 'enable', 'level']) {
+      const r = await call(`/api/components/offices/parts/rtk/${op}`, op === 'level' ? 'level=full' : 'enabled=1', false);
       expect(r).toEqual({ status: 403, body: { error: '该操作仅允许本机连接' } });
     }
     expect(installs).toEqual([]);
     expect(parts[1]!.enabled).toBe(false);
+    expect(parts[1]!.level).toBe('lite');
   });
 
-  it('校验部件 id 与 enabled 参数', async () => {
+  it('校验部件 id、enabled 与 level 参数', async () => {
     const { call, installs } = setup();
     for (const bad of ['-x', 'A', 'a.b', '..', '%2e%2e', 'a_b', 'x'.repeat(42)]) {
       expect((await call(`/api/components/offices/parts/${bad}/install`))?.status).toBe(400);
@@ -108,6 +132,12 @@ describe('组件部件路由', () => {
     for (const query of ['', 'enabled=2', 'enabled=true']) {
       expect((await call('/api/components/offices/parts/rtk/enable', query))?.status).toBe(400);
     }
+    for (const query of ['', 'level=', 'level=BAD', 'level=-x', 'level=unknown']) {
+      expect((await call('/api/components/offices/parts/rtk/level', query))?.status).toBe(400);
+    }
+    expect(await call('/api/components/offices/parts/rtk/level', 'level=full', true, 'GET')).toBeNull();
+    expect((await call('/api/components/claude/parts/rtk/level', 'level=full'))?.status).toBe(404);
+    expect((await call('/api/components/offices/parts/nope/level', 'level=full'))?.status).toBe(404);
   });
 
   it('未知组件、没有 parts 的组件、未知部件都是 404', async () => {

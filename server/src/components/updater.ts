@@ -328,6 +328,13 @@ export class ComponentUpdater {
     return this.status(id);
   }
 
+  async setPartLevel(id: string, partId: string, level: string): Promise<ComponentStatus> {
+    const parts = this.partsOf(id);
+    if (!parts.setLevel) throw new HttpError(404, '未找到');
+    await parts.setLevel(partId, level);
+    return this.status(id);
+  }
+
   async partLogin(id: string, partId: string, action: 'status' | 'start' | 'cancel'): Promise<PartLoginStatus> {
     const login = this.partsOf(id).login;
     if (!login) throw new HttpError(404, '未找到');
@@ -399,7 +406,7 @@ export interface ComponentRouteResponse {
 }
 
 const ROUTE_RE = /^\/api\/components\/([^/]+)\/(check|update|auto|log|start|stop|restart)$/;
-const PART_ROUTE_RE = /^\/api\/components\/([^/]+)\/parts\/([^/]+)\/(install|enable|login)$/;
+const PART_ROUTE_RE = /^\/api\/components\/([^/]+)\/parts\/([^/]+)\/(install|enable|level|login)$/;
 const PART_ID_RE = /^[a-z0-9][a-z0-9-]{0,40}$/;
 
 async function partRoute(
@@ -414,6 +421,11 @@ async function partRoute(
   if (op === 'login') {
     const action = req.method === 'GET' ? 'status' : req.query.get('cancel') === '1' ? 'cancel' : 'start';
     return { status: 200, body: await updater.partLogin(id, partId, action) };
+  }
+  if (op === 'level') {
+    const level = req.query.get('level');
+    if (!level || !PART_ID_RE.test(level)) return { status: 400, body: { error: 'level 不合法' } };
+    return { status: 200, body: await updater.setPartLevel(id, partId, level) };
   }
   const enabled = req.query.get('enabled');
   if (enabled !== '0' && enabled !== '1') return { status: 400, body: { error: 'enabled 必须为 0 或 1' } };

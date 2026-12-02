@@ -71,5 +71,17 @@ export const toolkitPack: PackDef = {
       defaultEnabled: true,
       commands: ['ctx7'],
     },
+    {
+      id: 'caveman',
+      name: '回复精简',
+      defaultEnabled: false,
+      levels: {
+        options: [
+          { id: 'lite', name: '精简' },
+          { id: 'full', name: '极简' },
+        ],
+        default: 'lite',
+      },
+    },
   ],
 };

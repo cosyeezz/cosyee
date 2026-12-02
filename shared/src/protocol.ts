@@ -648,6 +648,9 @@ export type ComponentPart = {
   updateAvailable: boolean;
   /** 只有 kind 'tool' 有：开关状态 */
   enabled?: boolean;
+  /** 只有 kind 'tool' 且支持档位时有：可选档位列表与当前档位 */
+  levels?: { id: string; name: string }[];
+  level?: string;
   /** 只有 kind 'dep' 会有：用的是系统里已有的，不由我们托管更新 */
   system?: boolean;
   /** 给界面显示的补充说明（如需要用系统包管理器安装） */
@@ -1720,6 +1723,7 @@ export interface UsageInfo {
 // POST /api/components/<id>/restart[?force=1] → ComponentStatus 用当前版本重启服务；409 同上；仅本机连接
 // POST /api/components/<id>/parts/<part>/install          → ComponentStatus  后台安装 / 更新一个部件（进度见 parts[].job）；仅本机连接；组件没有部件或部件不存在 404
 // POST /api/components/<id>/parts/<part>/enable?enabled=0|1 → ComponentStatus 工具开关（持久化）；仅本机连接；只有 kind 'tool' 的部件有开关，其它 404
+// POST /api/components/<id>/parts/<part>/level?level=<id>   → ComponentStatus 工具档位（持久化）；仅本机连接；只有支持档位的工具部件可用
 //                                             components/* 的 POST 都没有请求体；<id> 不是 ComponentId 时 404
 // ── 管理包 agent 接口（<pack> = offices | toolkit，由 cosyee-<pack> CLI 调用）：{ ok: true, data } / { ok: false, error: { code, message, hint? } }
 // GET  /api/<pack>/agent/doctor              → data: 子 skill 路径与版本、依赖状态、工具开关、平台提示

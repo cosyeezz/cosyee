@@ -148,6 +148,8 @@ export interface RunnerInit {
   extraEnv?: () => Record<string, string>;
   /** 工具包 RTK：已安装且开启时返回 rtk 可执行文件路径，否则 null；启动时决定是否注册 Bash 回调，回调时再查一次 */
   rtkBin?: () => string | null;
+  /** 工具包「回复精简」规则文本（开启时返回对应档位的提示词，关闭时返回空串）；启动时读取一次 */
+  cavemanPrompt?: () => string;
   /** 用户消息写给 CLI 前的改写（附上句中引用的 skill 正文）；界面与排队列表仍用原文 */
   expandText?: (text: string) => string;
   /** 用哪个账号启动（多账号）：dir 为 null = 默认账号；不传 = 当前账号 */
@@ -382,6 +384,7 @@ export function buildArgs(
    * delegate：是否注册 cosyee MCP；
    * delegatePrompt：追加到系统提示词的委派使用约定（空串 = 不追加；缺省时若 delegate 为 true 则用全部核心类型的指引）；
    * globalPrompt：追加到系统提示词的用户全局注入片段（空串或未传 = 不追加）；
+   * cavemanPrompt：追加到系统提示词的「回复精简」规则片段（空串或未传 = 不追加）；
    * settingsFile：settings 含密钥时把它写进私有文件，返回路径代替命令行里的 JSON；
    * pluginDir：Cosyee 生成的 Claude 插件目录（内置浏览器的 skill）
    */
@@ -389,6 +392,7 @@ export function buildArgs(
     delegate?: boolean;
     delegatePrompt?: string;
     globalPrompt?: string;
+    cavemanPrompt?: string;
     settingsFile?: (settings: Record<string, unknown>) => string;
     pluginDir?: string | null;
   } = {},
@@ -413,7 +417,7 @@ export function buildArgs(
     '--model', config.model,
     '--effort', config.effort,
     // 每次启动都要带：--resume 不会沿用上次进程的追加提示词
-    '--append-system-prompt', [PATH_PROMPT, prompt, opts.globalPrompt].filter(Boolean).join(' '),
+    '--append-system-prompt', [PATH_PROMPT, prompt, opts.globalPrompt, opts.cavemanPrompt].filter(Boolean).join(' '),
   ];
   if (opts.pluginDir) args.push('--plugin-dir', opts.pluginDir);
   if (opts.delegate) args.push('--mcp-config', JSON.stringify({ mcpServers: { [MCP_SERVER]: { type: 'sdk', name: MCP_SERVER } } }));
@@ -521,6 +525,7 @@ export class Runner {
     this.initArgs = { isNew: init.isNew, flagSettings: init.flagSettings, pluginDir: init.pluginDir };
     this.extraEnv = init.extraEnv;
     this.rtkBin = init.rtkBin;
+    this.cavemanPrompt = init.cavemanPrompt;
     this.expandText = init.expandText;
     this.agentDefaults = init.agentDefaults;
     this.delegateJobs = init.delegateJobs;
@@ -595,6 +600,7 @@ export class Runner {
   private readonly expandText?: (text: string) => string;
   private readonly extraEnv?: () => Record<string, string>;
   private readonly rtkBin?: () => string | null;
+  private readonly cavemanPrompt?: () => string;
   private initArgs: { isNew: boolean; flagSettings?: () => Record<string, unknown>; pluginDir?: () => string | null };
   /** API / Kiro 账号这次启动用的私有 settings 文件（含密钥），进程退出后删掉 */
   private settingsFile: string | null = null;
@@ -710,6 +716,7 @@ export class Runner {
       { key: 'delegatePrompt', read: () => this.desiredDelegatePrompt },
       { key: 'deny', read: () => JSON.stringify([...new Set(this.desiredBaseDeny)].sort()) },
       { key: 'globalMain', read: () => readGlobalInjection('main') },
+      { key: 'caveman', read: () => this.cavemanPrompt?.() ?? '' },
     ];
   }
 
@@ -1038,6 +1045,7 @@ export class Runner {
     const startMode = this.effectiveSubagent(baseDeny);
     const startDelegatePrompt = this.currentDelegatePrompt(startMode);
     const startGlobalPrompt = readGlobalInjection('main');
+    const startCavemanPrompt = this.cavemanPrompt?.() ?? '';
     const { agents: startAgents } = splitBaseDeny(baseDeny);
     this.startBaseDeny = [...baseDeny];
     this.startMode = startMode;
@@ -1077,14 +1085,13 @@ export class Runner {
       pluginDir = this.initArgs.pluginDir?.() ?? null;
     } catch { /* 插件生成失败：不带，不影响启动 */ }
     // Windows 下 .cmd/.bat 经 cmd.exe 转发，换行会截断命令行（同 claudeBackend.ts）
-    const globalPromptForArgs =
-      process.platform === 'win32' && /\.(cmd|bat)$/i.test(this.claudePath)
-        ? startGlobalPrompt.replace(/[\r\n]+/g, ' ')
-        : startGlobalPrompt;
+    const flattenForCmd = (s: string) =>
+      process.platform === 'win32' && /\.(cmd|bat)$/i.test(this.claudePath) ? s.replace(/[\r\n]+/g, ' ') : s;
     const args = buildArgs(this.sessionId, this.initArgs.isNew, this.applied, settings, {
       delegate,
       delegatePrompt: startDelegatePrompt,
-      globalPrompt: globalPromptForArgs,
+      globalPrompt: flattenForCmd(startGlobalPrompt),
+      cavemanPrompt: flattenForCmd(startCavemanPrompt),
       settingsFile,
       pluginDir,
     });
