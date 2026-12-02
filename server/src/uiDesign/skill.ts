@@ -3,6 +3,7 @@
 //   skills/ui-design/scripts/*.mjs       零依赖 Node 脚本（入口 ui.mjs）
 //   bin/cosyee-ui                POSIX sh 包装，用当前 Node（Electron 下加 ELECTRON_RUN_AS_NODE=1）执行入口
 // 每次启动会话时调用，内容没变不重写。
+import fs from 'node:fs';
 import path from 'node:path';
 import { PLUGIN_NAME, shq } from '../browser/skill.js';
 import { fillTemplate, readSkillAsset, renderSkillDir, writeIfChanged } from '../skillAssets.js';
@@ -54,6 +55,14 @@ export function ensureUiDesignPlugin(o: UiDesignPluginOptions): string {
   const target = path.join(o.pluginDir, 'skills', UI_DESIGN_SKILL_NAME);
   const entry = path.join(target, 'scripts', 'ui.mjs');
   const wrapper = path.join(o.pluginDir, 'bin', UI_DESIGN_CMD);
+
+  // 清理旧版独立内置 sketch skill（仅当存在本应用渲染标记 .rendered.json 时删除）
+  const legacySketchDir = path.join(o.pluginDir, 'skills', 'sketch');
+  if (fs.existsSync(path.join(legacySketchDir, '.rendered.json'))) {
+    fs.rmSync(legacySketchDir, { recursive: true, force: true });
+    fs.rmSync(path.join(o.pluginDir, 'bin', `${PLUGIN_NAME}-sketch`), { force: true });
+  }
+
   renderSkillDir({
     dir: 'uiDesign',
     target,

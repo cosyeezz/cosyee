@@ -1,8 +1,7 @@
-#!/usr/bin/env node
-// 灰阶线框图渲染 CLI（零依赖，Node >= 22）
+// 灰阶线框图与示意图渲染（由 ui.mjs 的 sketch 子命令调用，零依赖，Node >= 22）
 // 用法:
-//   cosyee-sketch render <src.html> [--out <png>] [--width <px>] [--scale <n>]
-//   cosyee-sketch new <file> [--force]
+//   ui.mjs sketch <src.html> [--out <png>] [--width <px>] [--scale <n>]
+//   ui.mjs sketch new <file> [--force]
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -11,15 +10,24 @@ import { launchBrowser, navigateAndWait, sleep, toPosixPath } from './lib.mjs';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CSS_PATH = path.resolve(HERE, '..', 'sketch.css');
 
-function usage(exitCode = 0) {
-  const msg = [
-    '用法:',
-    '  cosyee-sketch render <src.html> [--out <png>] [--width <px>] [--scale <n>]',
-    '  cosyee-sketch new <file> [--force]',
-  ].join('\n');
-  (exitCode === 0 ? process.stdout : process.stderr).write(msg + '\n');
-  process.exit(exitCode);
-}
+const STARTER_TEMPLATE = `<div class="sk">
+  <section class="sk-v"><h2>现状</h2><p>当前布局简述</p>
+    <div class="sk-panel">
+      <div class="sk-row"><span class="sk-h sk-grow">标题</span><span class="sk-muted">状态</span></div>
+      <div class="sk-row"><span class="sk-grow">条目一</span><i class="sk-sw"></i></div>
+      <div class="sk-row"><span class="sk-grow sk-muted">条目二</span><i class="sk-sw off"></i></div>
+    </div>
+  </section>
+
+  <section class="sk-v"><h2>方案 A · 紧凑</h2><p>一句话说明核心改动</p>
+    <div class="sk-panel">
+      <div class="sk-row"><span class="sk-num">2</span><span class="sk-muted sk-grow">项启用</span><span class="sk-n">1</span></div>
+      <div class="sk-chips"><span class="sk-chip"><i class="sk-dot"></i>条目一</span><span class="sk-chip off"><i class="sk-dot off"></i>条目二</span></div>
+    </div>
+    <div class="sk-notes"><div><span class="sk-n">1</span>关键变化说明</div></div>
+  </section>
+</div>
+`;
 
 function parseRenderArgs(args) {
   let src = '';
@@ -29,8 +37,8 @@ function parseRenderArgs(args) {
 
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if (a === '-h' || a === '--help') usage(0);
-    else if (a === '--out') {
+    if (a === '-h' || a === '--help') return { help: true };
+    if (a === '--out') {
       if (!args[i + 1]) throw new Error('--out 缺少路径参数');
       out = args[++i];
     } else if (a.startsWith('--out=')) {
@@ -68,7 +76,7 @@ function parseRenderArgs(args) {
   const outParsed = path.parse(outPng);
   const outHtml = path.join(outParsed.dir, `${outParsed.name}.preview.html`);
 
-  return { srcAbs, outPng, outHtml, width: Math.round(width), scale };
+  return { help: false, srcAbs, outPng, outHtml, width: Math.round(width), scale };
 }
 
 function buildHtml(fragment, css, title) {
@@ -91,8 +99,9 @@ ${fragment}
 `;
 }
 
-async function cmdRender(args) {
+async function renderSketch(args) {
   const opts = parseRenderArgs(args);
+  if (opts.help) return null;
   if (!fs.existsSync(opts.srcAbs)) {
     throw new Error(`源文件不存在: ${opts.srcAbs}`);
   }
@@ -139,43 +148,23 @@ async function cmdRender(args) {
 
     fs.writeFileSync(opts.outPng, Buffer.from(shot.data, 'base64'));
 
-    const result = {
+    return {
       png: toPosixPath(opts.outPng),
       html: toPosixPath(opts.outHtml),
       width: Math.round(size.width * opts.scale),
       height: Math.round(size.height * opts.scale),
     };
-    process.stdout.write(JSON.stringify(result) + '\n');
   } finally {
     await session.close();
   }
 }
 
-const STARTER_TEMPLATE = `<div class="sk">
-  <section class="sk-v"><h2>现状</h2><p>当前布局简述</p>
-    <div class="sk-panel">
-      <div class="sk-row"><span class="sk-h sk-grow">标题</span><span class="sk-muted">状态</span></div>
-      <div class="sk-row"><span class="sk-grow">条目一</span><i class="sk-sw"></i></div>
-      <div class="sk-row"><span class="sk-grow sk-muted">条目二</span><i class="sk-sw off"></i></div>
-    </div>
-  </section>
-
-  <section class="sk-v"><h2>方案 A · 紧凑</h2><p>一句话说明核心改动</p>
-    <div class="sk-panel">
-      <div class="sk-row"><span class="sk-num">2</span><span class="sk-muted sk-grow">项启用</span><span class="sk-n">1</span></div>
-      <div class="sk-chips"><span class="sk-chip"><i class="sk-dot"></i>条目一</span><span class="sk-chip off"><i class="sk-dot off"></i>条目二</span></div>
-    </div>
-    <div class="sk-notes"><div><span class="sk-n">1</span>关键变化说明</div></div>
-  </section>
-</div>
-`;
-
-function cmdNew(args) {
+function newSketch(args) {
   let file = '';
   let force = false;
   for (const a of args) {
-    if (a === '-h' || a === '--help') usage(0);
-    else if (a === '--force') force = true;
+    if (a === '-h' || a === '--help') return null;
+    if (a === '--force') force = true;
     else if (a.startsWith('-')) throw new Error(`未知参数: ${a}`);
     else if (!file) file = a;
     else throw new Error(`多余的位置参数: ${a}`);
@@ -187,23 +176,18 @@ function cmdNew(args) {
   }
   fs.mkdirSync(path.dirname(abs), { recursive: true });
   fs.writeFileSync(abs, STARTER_TEMPLATE, 'utf8');
-  process.stdout.write(JSON.stringify({ file: toPosixPath(abs) }) + '\n');
+  return { file: toPosixPath(abs) };
 }
 
-async function main() {
-  const [sub, ...rest] = process.argv.slice(2);
-  if (!sub || sub === '-h' || sub === '--help') usage(0);
-  if (sub === 'render') {
-    await cmdRender(rest);
-  } else if (sub === 'new') {
-    cmdNew(rest);
-  } else {
-    process.stderr.write(`未知子命令: ${sub}\n`);
-    usage(2);
+export async function cmdSketch(argv) {
+  if (argv.length === 0 || argv[0] === '-h' || argv[0] === '--help') {
+    return null;
   }
+  if (argv[0] === 'new') {
+    return newSketch(argv.slice(1));
+  }
+  if (argv[0] === 'render') {
+    return renderSketch(argv.slice(1));
+  }
+  return renderSketch(argv);
 }
-
-main().catch((err) => {
-  process.stderr.write(`错误: ${err instanceof Error ? err.message : String(err)}\n`);
-  process.exit(1);
-});

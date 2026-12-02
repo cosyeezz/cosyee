@@ -56,7 +56,6 @@ import { ensureVideoPlugin } from './video/skill.js';
 import { ensureDelegateProbePlugin } from './delegateProbe/skill.js';
 import { ensureBuiltinSkillCreatorPlugin } from './builtinSkillCreator/skill.js';
 import { ensureUiDesignPlugin } from './uiDesign/skill.js';
-import { ensureSketchPlugin } from './sketch/skill.js';
 import { createCodexAdapter } from './components/codex.js';
 import { createPiAdapter } from './components/pi.js';
 import { createKiroAdapter } from './components/kiro.js';
@@ -539,7 +538,6 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       );
       renderSafely('delegate-probe', () => ensureDelegateProbePlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:delegate-probe') }));
       renderSafely('ui-design', () => ensureUiDesignPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:ui-design') }));
-      renderSafely('sketch', () => ensureSketchPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:sketch') }));
       renderSafely('builtin-skill-creator', () =>
         ensureBuiltinSkillCreatorPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:builtin-skill-creator') }),
       );

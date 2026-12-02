@@ -29,7 +29,6 @@ export const EVOLVE_SKILL_DIRS: Readonly<Record<string, string>> = {
   'cosyee:delegate-probe': 'delegateProbe',
   'cosyee:builtin-skill-creator': 'builtinSkillCreator',
   'cosyee:ui-design': 'uiDesign',
-  'cosyee:sketch': 'sketch',
   'cosyee:hello': 'hello',
 };
 

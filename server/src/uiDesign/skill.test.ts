@@ -67,6 +67,31 @@ describe('内置 cosyee:ui-design', () => {
     expect(w).toContain("exec 'C:/App/app.exe' 'C:/p/ui.mjs' \"$@\"");
   });
 
+  it('清理旧版内置 skills/sketch（仅当存在 .rendered.json 标记时）', () => {
+    // 1. 带 .rendered.json 标记：删除目录及旧包装脚本
+    const pluginDir = mkTmp();
+    const legacyDir = path.join(pluginDir, 'skills', 'sketch');
+    const legacyBin = path.join(pluginDir, 'bin', 'cosyee-sketch');
+    fs.mkdirSync(legacyDir, { recursive: true });
+    fs.mkdirSync(path.dirname(legacyBin), { recursive: true });
+    fs.writeFileSync(path.join(legacyDir, '.rendered.json'), '{"files":["SKILL.md"]}\n');
+    fs.writeFileSync(path.join(legacyDir, 'SKILL.md'), 'old\n');
+    fs.writeFileSync(legacyBin, '#!/bin/sh\n');
+
+    ensureUiDesignPlugin({ pluginDir, platform: 'win32', nodePath: 'C:/node.exe', isElectron: false });
+    expect(fs.existsSync(legacyDir)).toBe(false);
+    expect(fs.existsSync(legacyBin)).toBe(false);
+
+    // 2. 不带 .rendered.json（非本应用渲染）：保留不动
+    const pluginDir2 = mkTmp();
+    const customDir = path.join(pluginDir2, 'skills', 'sketch');
+    fs.mkdirSync(customDir, { recursive: true });
+    fs.writeFileSync(path.join(customDir, 'SKILL.md'), 'custom\n');
+
+    ensureUiDesignPlugin({ pluginDir: pluginDir2, platform: 'win32', nodePath: 'C:/node.exe', isElectron: false });
+    expect(fs.existsSync(path.join(customDir, 'SKILL.md'))).toBe(true);
+  });
+
   it('品牌词：SKILL.md、references 与脚本不出现品牌名（允许机器标识）', () => {
     expect(stripAllowed(uiDesignSkillMarkdown())).not.toMatch(FORBIDDEN);
     const root = assetDir('uiDesign')!;

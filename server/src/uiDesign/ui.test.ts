@@ -448,4 +448,21 @@ describe.skipIf(!hasBrowser)('ui.mjs 实机集成测试', () => {
     expect(typeof diffRes.sheet).toBe('string');
     expect(fs.existsSync(diffRes.sheet)).toBe(true);
   }, 60_000);
+
+  it('sketch 子命令支持生成模板并渲染灰阶线框 PNG 与预览 HTML', async () => {
+    const srcHtml = path.join(tmpDir, 'sketch-case', 'sample.html');
+    const newRes = await runUi(['sketch', 'new', srcHtml]);
+    expect(fs.existsSync(srcHtml)).toBe(true);
+    expect(newRes.file).toContain('sample.html');
+
+    const outPng = path.join(tmpDir, 'sketch-case', 'out.png');
+    const renderRes = await runUi(['sketch', srcHtml, '--out', outPng]);
+    expect(fs.existsSync(renderRes.png)).toBe(true);
+    expect(fs.existsSync(renderRes.html)).toBe(true);
+    expect(renderRes.width).toBeGreaterThan(0);
+    expect(renderRes.height).toBeGreaterThan(0);
+    const pngSize = readPngSize(renderRes.png);
+    expect(pngSize.width).toBe(renderRes.width);
+    expect(pngSize.height).toBe(renderRes.height);
+  }, 60_000);
 });
