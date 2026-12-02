@@ -2,7 +2,7 @@
 // 明确排除 cosyee:evolve（及 evolve 目录）与校验器本身，避免自我放权。
 import fs from 'node:fs';
 import path from 'node:path';
-import { evolveTargetLabel, type EvolveTarget } from '@cosyee/shared';
+import { evolveTargetLabel, ISSUE_LAYERS, type EvolveTarget } from '@cosyee/shared';
 import type { ToolDef } from '../delegate/schemaOverride.js';
 import { helloFiles, listMdFiles, memoryDirs, workspaceByKey } from './roots.js';
 import { userAssetFiles, userAssetsRoot } from './userAssets.js';
@@ -87,6 +87,11 @@ export const REPORT_ISSUE_TOOL: ToolDef = {
       title: {
         type: 'string',
         description: 'Short summary of the problem (max 200 chars)',
+      },
+      layer: {
+        type: 'string',
+        enum: [...ISSUE_LAYERS],
+        description: '问题只能通过改源码或协议契约解决时填 code；提示词/文档能解决的留空',
       },
       suggestion: {
         type: 'string',

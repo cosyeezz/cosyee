@@ -83,8 +83,11 @@ describe('isWaitTool 与 skillTargetFromSummary', () => {
     expect(isWaitTool('PermissionRequest')).toBe(true);
     expect(isWaitTool('Bash', 'cmd [waiting_permission]')).toBe(true);
     expect(isWaitTool('Bash', 'npm run dev (run_in_background: true)')).toBe(true);
+    expect(isWaitTool('run_command', 'npm run dev run_in_background')).toBe(true);
+    expect(isWaitTool('PowerShell', 'npm run dev run_in_background')).toBe(true);
 
     expect(isWaitTool('Bash', 'grep -rn foo src/')).toBe(false);
+    expect(isWaitTool('run_command', 'npm test')).toBe(false);
     expect(isWaitTool('Read', 'F:/Cosyee/README.md')).toBe(false);
     expect(isWaitTool('mcp__cosyee__report_issue')).toBe(false);
   });
@@ -528,6 +531,7 @@ describe('HTTP 路由与鉴权', () => {
     });
     expect(okReport.status).toBe(200);
     expect(okReport.json.ok).toBe(true);
+    expect(okReport.json.issue.layer).toBe('text');
     expect(okReport.json.issue.evidence[0]).toMatchObject({ sessionId: 's1', note: 'observed in s1' });
     const issueId = okReport.json.issue.id as string;
 
@@ -656,5 +660,23 @@ describe('HTTP 路由与鉴权', () => {
     });
     expect(promoteRes.status).toBe(200);
     expect(fs.readFileSync(factoryFile('browser', 'SKILL.md'), 'utf8')).toBe('# Browser\nMerged.\n');
+  });
+
+  it('POST /api/evolve/report 与 service.reportIssue 支持可选 layer 并校验枚举', async () => {
+    const badLayer = await api('POST', '/api/evolve/report', {
+      auth: 'agent',
+      body: { target: 'agent:research', kind: 'other', title: '协议 bug', layer: 'invalid' },
+    });
+    expect(badLayer.status).toBe(400);
+
+    const codeReport = await api('POST', '/api/evolve/report', {
+      auth: 'agent',
+      body: { target: 'tool:delegate', kind: 'other', title: '流式解析缺陷', layer: 'code' },
+    });
+    expect(codeReport.status).toBe(200);
+    expect(codeReport.json.issue.layer).toBe('code');
+
+    const direct = service.reportIssue({ target: 'agent:research', kind: 'other', title: '协议契约错误', layer: 'code' });
+    expect(direct?.layer).toBe('code');
   });
 });

@@ -1,0 +1,75 @@
+import type { SessionConfig } from '@cosyee/shared';
+import { samePath } from '../ui/sidebar/sidebarUtil';
+
+export interface SessionSelection {
+  id: string;
+  cwd: string;
+  fresh: boolean;
+}
+
+export interface StartInNewSessionTarget {
+  id: string;
+  cwd: string;
+  fresh: true;
+}
+
+/**
+ * 计算「在新会话中直接发送」的目标会话：
+ * - 带 dir：当前已是同目录的空白草稿时复用它，否则在该目录新建草稿；
+ * - 不带 dir：当前已是空白草稿时复用它，否则沿用当前会话目录或当前工作空间新建草稿；
+ * - 没有任何可用目录时返回 null（调用方不切换也不发送）。
+ */
+export function resolveStartInNewSessionTarget(
+  current: SessionSelection | null,
+  fallbackCwd: string | null,
+  isDraft: (s: SessionSelection | null) => boolean,
+  newId: () => string,
+  dir?: string,
+): StartInNewSessionTarget | null {
+  if (dir) {
+    if (current && isDraft(current) && samePath(current.cwd, dir)) {
+      return { id: current.id, cwd: current.cwd, fresh: true };
+    }
+    return { id: newId(), cwd: dir, fresh: true };
+  }
+  if (current && isDraft(current)) {
+    return { id: current.id, cwd: current.cwd, fresh: true };
+  }
+  const targetCwd = current?.cwd ?? fallbackCwd;
+  if (!targetCwd) return null;
+  return { id: newId(), cwd: targetCwd, fresh: true };
+}
+
+export interface StartInNewSessionDeps {
+  current: SessionSelection | null;
+  fallbackCwd: string | null;
+  isDraft: (s: SessionSelection | null) => boolean;
+  newId: () => string;
+  defaultConfig: SessionConfig;
+  setAutoPick: (v: boolean) => void;
+  setSel: (next: StartInNewSessionTarget) => void;
+  setOpenSub: (v: null) => void;
+  setConfig: (c: SessionConfig) => void;
+  closeDrawer?: () => void;
+  send: (target: { id: string; cwd: string; isNew: true; config: SessionConfig }, text: string) => void;
+}
+
+/**
+ * 切到（或复用）目标空白新会话并直接发出首条消息。
+ * 不碰旧会话的输入框 DOM，避免切会话时把要发的命令写进旧会话草稿。
+ */
+export function runStartInNewSession(
+  deps: StartInNewSessionDeps,
+  text: string,
+  dir?: string,
+): StartInNewSessionTarget | null {
+  const target = resolveStartInNewSessionTarget(deps.current, deps.fallbackCwd, deps.isDraft, deps.newId, dir);
+  if (!target) return null;
+  deps.setAutoPick(false);
+  deps.setSel(target);
+  deps.setOpenSub(null);
+  deps.setConfig(deps.defaultConfig);
+  deps.closeDrawer?.();
+  deps.send({ id: target.id, cwd: target.cwd, isNew: true, config: deps.defaultConfig }, text);
+  return target;
+}

@@ -93,9 +93,17 @@ function readCalls(sessionId = SESSION_ID): ToolCallRecord[] {
 }
 
 describe('toolCallSummary', () => {
-  it('按工具类型提取摘要并截断到 300 字符；Bash 后台加 run_in_background 供 isWaitTool 排除', () => {
+  it('按工具类型提取摘要并截断到 300 字符；Read 附读取范围，Bash 后台加 run_in_background 供 isWaitTool 排除', () => {
     expect(toolCallSummary('Bash', { command: 'npm run test', description: 'run' })).toBe('npm run test');
     expect(toolCallSummary('Read', { file_path: 'F:/Cosyee/a.ts' })).toBe('F:/Cosyee/a.ts');
+    expect(toolCallSummary('Read', { file_path: 'F:/Cosyee/a.ts', offset: 1, limit: 100 })).toBe('F:/Cosyee/a.ts [1+100]');
+    expect(toolCallSummary('Read', { file_path: 'F:/Cosyee/a.ts', offset: 101, limit: 100 })).toBe('F:/Cosyee/a.ts [101+100]');
+    expect(toolCallSummary('Read', { file_path: 'F:/Cosyee/a.ts', offset: 50 })).toBe('F:/Cosyee/a.ts [50+]');
+    expect(toolCallSummary('Read', { file_path: 'F:/Cosyee/a.ts', limit: 80 })).toBe('F:/Cosyee/a.ts [+80]');
+    expect(toolCallSummary('Read', { file_path: 'F:/Cosyee/a.pdf', pages: '1-5' })).toBe('F:/Cosyee/a.pdf [p1-5]');
+    const longRead = toolCallSummary('Read', { file_path: `${'a/'.repeat(160)}file.ts`, offset: 201, limit: 100 });
+    expect(longRead.length).toBeLessThanOrEqual(300);
+    expect(longRead.endsWith(' [201+100]')).toBe(true);
     expect(toolCallSummary('Edit', { file_path: 'F:/Cosyee/b.ts', old_string: 'a' })).toBe('F:/Cosyee/b.ts');
     expect(toolCallSummary('Write', { file_path: 'F:/Cosyee/c.ts', content: 'hi' })).toBe('F:/Cosyee/c.ts');
     expect(toolCallSummary('Grep', { pattern: 'foo.*bar', path: 'src' })).toBe('foo.*bar');

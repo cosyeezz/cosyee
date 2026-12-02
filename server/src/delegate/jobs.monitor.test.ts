@@ -202,7 +202,7 @@ describe('DelegateJobs 监控埋点与孤儿检测', () => {
     expect(calls[2]).toMatchObject({
       id: 'tu-1:c3',
       tool: 'Bash',
-      summary: 'npm run dev',
+      summary: 'npm run dev run_in_background',
       status: 'backgrounded',
       durationMs: 50,
     });
@@ -217,6 +217,91 @@ describe('DelegateJobs 监控埋点与孤儿检测', () => {
       retries: 0,
     });
     expect(monitor.running()).toEqual([]);
+  });
+
+  it('分段 Read/read_file 摘要保留范围不触发 repeat_cmd；agy run_command IsDaemon:true 标后台且不触发 slow', async () => {
+    const signals: unknown[] = [];
+    const mon = new Monitor({
+      dir: monDir,
+      config: () => ({ slowCallMs: 1000, severeCallMs: 5000, repeatCount: 3 }),
+      now: () => now,
+      onSignal: (s) => signals.push(s),
+    });
+
+    const backend = makeBackend(async (o) => {
+      // 1) agy read_file 分段读取同一文件 3 次，摘要带 StartLine-EndLine 不触发 repeat_cmd
+      for (const [idx, range] of [
+        { StartLine: 1, EndLine: 100 },
+        { StartLine: 101, EndLine: 200 },
+        { StartLine: 201, EndLine: 300 },
+      ].entries()) {
+        const cid = `rf-${idx}`;
+        o.onUpdate?.({
+          sessionUpdate: 'tool_call',
+          toolCallId: cid,
+          name: 'read_file',
+          status: 'in_progress',
+          rawInput: { Path: 'F:/Cosyee/big.ts', ...range },
+        });
+        now += 20;
+        o.onUpdate?.({ sessionUpdate: 'tool_call_update', toolCallId: cid, status: 'completed' });
+      }
+
+      // 2) Read 带 offset/limit 分段读取 3 次，不触发 repeat_cmd
+      for (const [idx, offset] of [1, 101, 201].entries()) {
+        const cid = `rd-${idx}`;
+        o.onUpdate?.({
+          sessionUpdate: 'tool_call',
+          toolCallId: cid,
+          name: 'Read',
+          status: 'in_progress',
+          rawInput: { file_path: 'F:/Cosyee/other.ts', offset, limit: 100 },
+        });
+        now += 20;
+        o.onUpdate?.({ sessionUpdate: 'tool_call_update', toolCallId: cid, status: 'completed' });
+      }
+
+      // 3) agy run_command IsDaemon: true 即使耗时超过 slowCallMs 也不在 backgrounded 结束时触发 slow
+      o.onUpdate?.({
+        sessionUpdate: 'tool_call',
+        toolCallId: 'daemon-1',
+        name: 'run_command',
+        status: 'in_progress',
+        rawInput: { CommandLine: 'npm run dev', IsDaemon: true },
+      });
+      now += 6000;
+      o.onUpdate?.({ sessionUpdate: 'tool_call_update', toolCallId: 'daemon-1', status: 'completed' });
+
+      return { stopReason: 'end_turn', response: 'done', sessionId: 'bs-range', toolCalls: 7 };
+    });
+
+    const jobs = mkJobs({ monitor: mon });
+    const res = await jobs.callTool(
+      'delegate',
+      { agent: 'research', description: 'range and daemon', prompt: 'read and daemon', run_in_background: false },
+      makeCtx(backend),
+      'tu-range',
+      new AbortController().signal,
+    );
+    expect(res.isError).toBeUndefined();
+
+    const calls = readJsonl(monDir, 'sess-1').filter((e): e is ToolCallRecord => e.kind === 'call');
+    expect(calls.slice(0, 3).map((c) => c.summary)).toEqual([
+      'F:/Cosyee/big.ts [1-100]',
+      'F:/Cosyee/big.ts [101-200]',
+      'F:/Cosyee/big.ts [201-300]',
+    ]);
+    expect(calls.slice(3, 6).map((c) => c.summary)).toEqual([
+      'F:/Cosyee/other.ts [1+100]',
+      'F:/Cosyee/other.ts [101+100]',
+      'F:/Cosyee/other.ts [201+100]',
+    ]);
+    expect(calls[6]).toMatchObject({
+      tool: 'run_command',
+      summary: 'npm run dev run_in_background',
+      status: 'backgrounded',
+    });
+    expect(signals).toEqual([]);
   });
 
   it('stopJob 先把未结束的调用标为 cancelled，再写一次 JobRecord（即使后端稍后才返回也不重复写）', async () => {

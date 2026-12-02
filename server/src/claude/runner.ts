@@ -239,14 +239,47 @@ const MONITOR_SUMMARY_MAX = 300;
 const MONITOR_ERROR_MAX = 500;
 const BG_SUFFIX = ' run_in_background';
 
-/** 从主会话 tool_use.input 提取监控摘要（≤300 字符）；Bash 带 run_in_background 时末尾附标记供 isWaitTool 排除 */
+function clipWithSuffix(base: string, suffix: string, max = MONITOR_SUMMARY_MAX): string {
+  if (!suffix) return base.length > max ? base.slice(0, max) : base;
+  if (!base) return suffix.trim().slice(0, max);
+  const maxBase = Math.max(0, max - suffix.length);
+  const clipped = base.length > maxBase ? base.slice(0, maxBase) : base;
+  return `${clipped}${suffix}`;
+}
+
+function readRangeSuffix(obj: Json): string {
+  const num = (k: string): number | undefined => {
+    const v = obj[k];
+    return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+  };
+  const offset = num('offset');
+  const limit = num('limit');
+  if (offset !== undefined || limit !== undefined) {
+    const part =
+      offset !== undefined && limit !== undefined
+        ? `${offset}+${limit}`
+        : offset !== undefined
+          ? `${offset}+`
+          : `+${limit}`;
+    return ` [${part}]`;
+  }
+  const pages = typeof obj.pages === 'string' ? obj.pages.replace(/[\r\n\t]+/g, ' ').trim() : '';
+  if (pages) return ` [p${pages}]`;
+  return '';
+}
+
+/** 从主会话 tool_use.input 提取监控摘要（≤300 字符）；Read 附读取范围，Bash 带 run_in_background 时末尾附标记供 isWaitTool 排除 */
 export function toolCallSummary(tool: string, input: unknown): string {
   const clean = (v: unknown): string => (typeof v === 'string' ? v.replace(/[\r\n\t]+/g, ' ').trim() : '');
   const obj = input && typeof input === 'object' && !Array.isArray(input) ? (input as Json) : null;
   let base = '';
+  let suffix = '';
   if (obj) {
     if (tool === 'Bash') base = clean(obj.command);
-    else if (tool === 'Read' || tool === 'Edit' || tool === 'Write') base = clean(obj.file_path);
+    else if (tool === 'Read') {
+      base = clean(obj.file_path);
+      if (base) suffix = readRangeSuffix(obj);
+    } else if (tool === 'Edit' || tool === 'Write') base = clean(obj.file_path);
     else if (tool === 'Grep') base = clean(obj.pattern);
     if (!base) base = clean(obj.description) || clean(obj.title);
     if (!base) {
@@ -262,12 +295,9 @@ export function toolCallSummary(tool: string, input: unknown): string {
     base = clean(input);
   }
   if (tool === 'Bash' && !!obj?.run_in_background) {
-    if (!base) return 'run_in_background';
-    const maxBase = MONITOR_SUMMARY_MAX - BG_SUFFIX.length;
-    const clipped = base.length > maxBase ? base.slice(0, maxBase) : base;
-    return `${clipped}${BG_SUFFIX}`;
+    return clipWithSuffix(base, BG_SUFFIX);
   }
-  return base.length > MONITOR_SUMMARY_MAX ? base.slice(0, MONITOR_SUMMARY_MAX) : base;
+  return clipWithSuffix(base, suffix);
 }
 
 function toolResultErrorSummary(b: Json): string | undefined {

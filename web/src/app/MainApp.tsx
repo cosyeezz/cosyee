@@ -64,12 +64,14 @@ const CheckinPanel = lazy(() => import('../ui/checkin/CheckinPanel'));
 import type { EntityTarget } from '../ui/preview/EntityPreview';
 const EntityPreview = lazy(() => import('../ui/preview/EntityPreview').then((m) => ({ default: m.EntityPreview })));
 import { Composer, type ComposerHandle } from '../ui/composer/Composer';
+import { writeSessionDraft } from '../ui/composer/draft';
 import { rewriteEvolve, withLocalCommands } from '../ui/composer/slash';
 import { EvolvePanel } from '../ui/evolve/EvolvePanel';
 import { EvolveToast } from '../ui/evolve/EvolveToast';
 import { EVOLVE_COMMAND, targetLabel } from '../ui/evolve/model';
 import { useEvolveFeed } from '../ui/evolve/useEvolveFeed';
 import { PromptPanel } from '../ui/prompt/PromptPanel';
+import { runStartInNewSession } from './startInNewSession';
 import { useSessionStream } from './useSessionStream';
 import { useSubagents } from './useSubagents';
 import { useToolDraft } from './useToolDraft';
@@ -707,27 +709,11 @@ export function MainApp() {
     setConfig(boot?.defaults ?? FALLBACK_CONFIG);
   }, [boot]);
 
-  /**
-   * 打开（或沿用）空白新会话，把一段文字填进输入框等用户确认发送；窄屏顺手收起抽屉。
-   * 带 dir 时在该目录开一个新的空白会话（「解决 bug」开在源码仓库），与分支到首条消息之前同一个范式。
-   */
-  const startInNewSession = useCallback((text: string, dir?: string) => {
-    if (dir) {
-      autoPick.current = false;
-      setSel((s) => (s && isDraft(s) && samePath(s.cwd, dir) ? s : draftSel(dir)));
-      setOpenSub(null);
-      setConfig(boot?.defaults ?? FALLBACK_CONFIG);
-    } else newSession();
-    if (narrow) closeDrawer();
-    composerRef.current?.restoreText(text, 'replace');
-  }, [newSession, narrow, closeDrawer, boot]);
-
   // 自我优化：达阈值圆点 / 轻提示来自服务端推送；面板里发起优化、跳转会话都走已有的新建 / 切换会话
   const evolveFeed = useEvolveFeed();
   const [evolveOpen, setEvolveOpen] = useState<{ target: EvolveTarget | null } | null>(null);
   const openEvolve = useCallback((target: EvolveTarget | null = null) => setEvolveOpen({ target }), []);
   const closeEvolve = useCallback(() => setEvolveOpen(null), []);
-  const launchEvolve = useCallback(() => startInNewSession(EVOLVE_COMMAND), [startInNewSession]);
   const toggleEvolve = useCallback(async (enabled: boolean) => {
     try {
       await evolveFeed.setEnabled(enabled);
@@ -820,11 +806,43 @@ export function MainApp() {
 
   // ───────────── 发送、中断、配置 ─────────────
 
+  /** 向指定会话发一条消息（sendText 与 startInNewSession 共用，避免 setSel 后闭包仍持有旧会话） */
+  const dispatchSend = useCallback((
+    target: { id: string; cwd: string; isNew: boolean; config: SessionConfig },
+    text: string,
+    mode?: QueueMode,
+    replyTo?: ReplySource[],
+  ): string => {
+    // 任何方式发出消息，立刻停止正在进行的朗读（含手动朗读）并清空队列
+    call.onUserTextSent();
+    sentIds.current.add(target.id);
+    saveLastSession({ id: target.id, cwd: target.cwd, draft: false }); // 草稿发出首条消息后就是真会话了
+    configs.current.set(target.id, target.config); // 这个会话此刻显示的配置就是实际执行的配置
+    // 消息 id 由前端生成：CLI 以它作为 user 消息的 uuid，也是之后 rewind / 撤回 / 立即发送的目标
+    const msgId = uuid();
+    const hasReplyTo = !!replyTo && replyTo.length > 0;
+    socket.send({
+      t: 'send',
+      sessionId: target.id,
+      cwd: target.cwd,
+      isNew: target.isNew,
+      text,
+      config: target.config,
+      id: msgId,
+      ...(mode ? { mode } : {}),
+      ...(hasReplyTo ? { replyTo } : {}),
+    });
+    if (hasReplyTo) {
+      patch((v) => {
+        if (v.id === target.id) v.replies = { ...v.replies, [msgId]: replyTo };
+      });
+    }
+    return msgId;
+  }, [patch]);
+
   /** mode 只在执行中有意义：next=插话（并入当前这一轮），later=排队（这一轮结束后再发）；空闲时后端一律立即开始新一轮 */
   const sendText = useCallback((text: string, mode?: QueueMode, replyTo?: ReplySource[]): string | undefined => {
     if (!selCwd) return undefined;
-    // 任何方式发出消息，立刻停止正在进行的朗读（含手动朗读）并清空队列
-    call.onUserTextSent();
     let id = sel?.id;
     let isNew = false;
     if (!id) {
@@ -834,30 +852,30 @@ export function MainApp() {
     } else if (sel?.fresh && !sentIds.current.has(id)) {
       isNew = true;
     }
-    sentIds.current.add(id);
-    saveLastSession({ id, cwd: selCwd, draft: false }); // 草稿发出首条消息后就是真会话了
-    configs.current.set(id, config); // 这个会话此刻显示的配置就是实际执行的配置
-    // 消息 id 由前端生成：CLI 以它作为 user 消息的 uuid，也是之后 rewind / 撤回 / 立即发送的目标
-    const msgId = uuid();
-    const hasReplyTo = !!replyTo && replyTo.length > 0;
-    socket.send({
-      t: 'send',
-      sessionId: id,
-      cwd: selCwd,
-      isNew,
-      text,
-      config,
-      id: msgId,
-      ...(mode ? { mode } : {}),
-      ...(hasReplyTo ? { replyTo } : {}),
-    });
-    if (hasReplyTo) {
-      patch((v) => {
-        if (v.id === id) v.replies = { ...v.replies, [msgId]: replyTo };
-      });
-    }
-    return msgId;
-  }, [selCwd, sel, config, patch]);
+    return dispatchSend({ id, cwd: selCwd, isNew, config }, text, mode, replyTo);
+  }, [selCwd, sel, config, dispatchSend]);
+
+  /**
+   * 打开（或沿用同目录）空白新会话并直接发送首条消息；窄屏顺手收起抽屉。
+   * 带 dir 时在该目录开新会话（「解决 bug」开在源码仓库）。不碰旧会话编辑器，保留旧会话草稿。
+   */
+  const startInNewSession = useCallback((text: string, dir?: string) => {
+    runStartInNewSession({
+      current: selRef.current,
+      fallbackCwd: cwdRef.current,
+      isDraft,
+      newId: uuid,
+      defaultConfig: boot?.defaults ?? FALLBACK_CONFIG,
+      setAutoPick: (v) => { autoPick.current = v; },
+      setSel,
+      setOpenSub,
+      setConfig,
+      closeDrawer: narrow ? closeDrawer : undefined,
+      send: (target, body) => { dispatchSend(target, rewriteEvolve(body)); },
+    }, text, dir);
+  }, [boot, narrow, closeDrawer, dispatchSend]);
+
+  const launchEvolve = useCallback(() => startInNewSession(EVOLVE_COMMAND), [startInNewSession]);
 
   const promptRepliesRef = useRef<ReturnType<typeof createPromptReplyTracker> | null>(null);
   if (!promptRepliesRef.current) promptRepliesRef.current = createPromptReplyTracker((m) => socket.send(m), uuid);
@@ -1051,13 +1069,14 @@ export function MainApp() {
     const dir = selCwd;
     const turn = shownTurns.find((t) => t.userId === targetId);
     const prefill = turn ? expandLabels(turn.userText, turn.attachments) : '';
-    // 第一条消息之前没有内容：分支就是同一工作目录下的空白新会话（沿用当前模型 / 思考强度），原文填回输入框
+    // 第一条消息之前没有内容：分支就是同一工作目录下的空白新会话（沿用当前模型 / 思考强度），原文先写入新会话草稿再切换
     if (turns[0]?.userId === targetId) {
       if (stay) return;
+      const next = draftSel(dir);
+      if (prefill) writeSessionDraft(next.id, { text: prefill });
       autoPick.current = false;
-      setSel(draftSel(dir));
+      setSel(next);
       setOpenSub(null);
-      composerRef.current?.restoreText(prefill, 'replace');
       return;
     }
     api.forkSession(sel.id, dir, targetId)
@@ -1067,8 +1086,8 @@ export function MainApp() {
           flash('已分支出新会话，见侧栏');
           return;
         }
+        if (prefill) writeSessionDraft(sessionId, { text: prefill });
         selectSession(sessionId, dir);
-        composerRef.current?.restoreText(prefill, 'replace');
       })
       .catch((e) => flash(`分支失败：${errText(e)}`));
   }, [sel, selCwd, turns, shownTurns, config, selectSession, flash]);

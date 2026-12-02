@@ -3,15 +3,16 @@
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type {
-  Evidence,
-  EvolveIssue,
-  EvolveSummary,
-  EvolveTarget,
-  EvolveTargetSummary,
-  IssueKind,
-  IssueLayer,
-  IssueStatus,
+import {
+  ISSUE_LAYERS,
+  type Evidence,
+  type EvolveIssue,
+  type EvolveSummary,
+  type EvolveTarget,
+  type EvolveTargetSummary,
+  type IssueKind,
+  type IssueLayer,
+  type IssueStatus,
 } from '@cosyee/shared';
 
 export interface IssueStoreOptions {
@@ -55,6 +56,7 @@ const KINDS: ReadonlySet<string> = new Set<IssueKind>([
   'over_restrictive',
   'other',
 ]);
+const LAYERS: ReadonlySet<string> = new Set(ISSUE_LAYERS);
 const EVIDENCE_MAX = 5;
 const TITLE_MAX = 200;
 const SUGGESTION_MAX = 1000;
@@ -117,6 +119,9 @@ export class IssueStore {
       throw new Error(`不是可优化的内置对象: ${String(input.target)}`);
     }
     if (!KINDS.has(input.kind)) throw new Error(`未知的问题类型: ${String(input.kind)}`);
+    if (input.layer !== undefined && !LAYERS.has(input.layer)) {
+      throw new Error(`未知的问题层级: ${String(input.layer)}`);
+    }
     const title = typeof input.title === 'string' ? input.title.replace(/\s+/g, ' ').trim().slice(0, TITLE_MAX) : '';
     if (!title) throw new Error('问题标题不能为空');
 
@@ -132,6 +137,7 @@ export class IssueStore {
       issue.count++;
       issue.lastAt = now;
       issue.severe = issue.severe || !!input.severe;
+      if (input.layer) issue.layer = input.layer;
       if (suggestion) issue.suggestion = suggestion;
       // 已解决 / 已归档的又出现了就重开；已忽略的只累加
       if (issue.status === 'resolved' || issue.status === 'archived') {

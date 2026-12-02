@@ -63,7 +63,8 @@ export type IssueKind =
   | 'over_restrictive'
   | 'other';
 
-export type IssueLayer = 'text' | 'schema' | 'config' | 'script' | 'code';
+export const ISSUE_LAYERS = ['text', 'schema', 'config', 'script', 'code'] as const;
+export type IssueLayer = (typeof ISSUE_LAYERS)[number];
 export type IssueStatus = 'open' | 'resolved' | 'ignored' | 'archived';
 
 export type ToolCallStatus = 'running' | 'ok' | 'error' | 'cancelled' | 'backgrounded';
@@ -143,6 +144,7 @@ export interface EvolveReportInput {
   target: string;
   kind: IssueKind;
   title: string;
+  layer?: IssueLayer;
   suggestion?: string;
   severe?: boolean;
   evidence_note?: string;

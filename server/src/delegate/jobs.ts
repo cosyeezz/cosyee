@@ -428,22 +428,74 @@ function parseRawInput(v: unknown): Json | string | null {
   return null;
 }
 
+const BG_SUFFIX = ' run_in_background';
+
+function clipSummaryWithSuffix(base: string, suffix: string, max = CURRENT_SUMMARY_MAX): string {
+  const flat = base.replace(/\s+/g, ' ').trim();
+  if (!suffix) return flat.slice(0, max);
+  if (!flat) return suffix.trim().slice(0, max);
+  const maxBase = Math.max(0, max - suffix.length);
+  const clipped = flat.length > maxBase ? flat.slice(0, maxBase) : flat;
+  return `${clipped}${suffix}`;
+}
+
+function formatReadRange(raw: Json): string {
+  const num = (k: string): number | undefined => {
+    const v = raw[k];
+    return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+  };
+  const startLine = num('StartLine') ?? num('start_line') ?? num('startLine');
+  const endLine = num('EndLine') ?? num('end_line') ?? num('endLine');
+  const byteOffset = num('ByteOffset') ?? num('byte_offset');
+  if (startLine !== undefined || endLine !== undefined || byteOffset !== undefined) {
+    let part = '';
+    if (startLine !== undefined && endLine !== undefined) part = `${startLine}-${endLine}`;
+    else if (startLine !== undefined) part = `${startLine}-`;
+    else if (endLine !== undefined) part = `-${endLine}`;
+    if (byteOffset !== undefined) part = part ? `${part}@${byteOffset}` : `@${byteOffset}`;
+    return ` [${part}]`;
+  }
+  const offset = num('offset');
+  const limit = num('limit');
+  if (offset !== undefined || limit !== undefined) {
+    const part =
+      offset !== undefined && limit !== undefined
+        ? `${offset}+${limit}`
+        : offset !== undefined
+          ? `${offset}+`
+          : `+${limit}`;
+    return ` [${part}]`;
+  }
+  const pages = typeof raw.pages === 'string' ? raw.pages.replace(/\s+/g, ' ').trim() : '';
+  if (pages) return ` [p${pages}]`;
+  return '';
+}
+
+function isRunInBackgroundRaw(raw: Json | string | null): boolean {
+  return !!raw && typeof raw === 'object' && (raw.run_in_background === true || raw.IsDaemon === true);
+}
+
 function summarizeInput(raw: Json | string | null): string {
   if (!raw) return '';
   if (typeof raw === 'string') return raw;
+  const bg = isRunInBackgroundRaw(raw);
   const str = (k: string) => (typeof raw[k] === 'string' ? raw[k].trim() : '');
-  const cmd = str('command') || str('cmd');
-  if (cmd) return cmd;
+  const cmd = str('command') || str('cmd') || str('CommandLine');
+  if (cmd) return bg ? clipSummaryWithSuffix(cmd, BG_SUFFIX) : cmd;
   const pattern = str('pattern');
-  const filePath = str('file_path') || str('notebook_path') || str('path');
+  const filePath = str('file_path') || str('notebook_path') || str('path') || str('Path') || str('filePath');
   if (pattern) return filePath ? `${pattern} (${filePath})` : pattern;
-  if (filePath) return filePath;
+  if (filePath) {
+    const range = formatReadRange(raw);
+    return range ? clipSummaryWithSuffix(filePath, range) : filePath;
+  }
   const url = str('url');
-  if (url) return url;
+  if (url) return bg ? clipSummaryWithSuffix(url, BG_SUFFIX) : url;
   const query = str('query');
-  if (query) return query;
+  if (query) return bg ? clipSummaryWithSuffix(query, BG_SUFFIX) : query;
   const desc = str('description');
-  if (desc) return desc;
+  if (desc) return bg ? clipSummaryWithSuffix(desc, BG_SUFFIX) : desc;
+  if (bg) return 'run_in_background';
   if (Object.keys(raw).length === 0) return '';
   try {
     return JSON.stringify(raw);
@@ -476,8 +528,7 @@ function toolSummaryFromUpdate(u: Json): string {
 }
 
 function isRunInBackgroundInput(u: Json): boolean {
-  const raw = parseRawInput(u?.rawInput ?? u?.args);
-  return !!raw && typeof raw === 'object' && raw.run_in_background === true;
+  return isRunInBackgroundRaw(parseRawInput(u?.rawInput ?? u?.args));
 }
 
 function toolErrorFromUpdate(u: Json): string | undefined {

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
-import { EXEC_CODE_LIMIT, SKILL_MODES, SUBAGENT_MODES, isDelegateAccountGroup, snippetShell, type Account, type DelegateAccountGroup, type KiroTailnetAccess, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, isDelegateBackendId, type DelegateBackendId, type SubagentMode, type SubagentState, type LedgerBackend, type LedgerWindowKind, type SessionSummary, type SkillMode, type ToolProfilePatch, type ToolStats, type RecentCalls, type CompactStats, type PreviewInfo, type PriceTable, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings, type EvolveApplyInput, type EvolveReportInput, type IssueKind, type IssueLayer, type IssueStatus } from '@cosyee/shared';
+import { EXEC_CODE_LIMIT, ISSUE_LAYERS, SKILL_MODES, SUBAGENT_MODES, isDelegateAccountGroup, snippetShell, type Account, type DelegateAccountGroup, type KiroTailnetAccess, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, isDelegateBackendId, type DelegateBackendId, type SubagentMode, type SubagentState, type LedgerBackend, type LedgerWindowKind, type SessionSummary, type SkillMode, type ToolProfilePatch, type ToolStats, type RecentCalls, type CompactStats, type PreviewInfo, type PriceTable, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings, type EvolveApplyInput, type EvolveReportInput, type IssueKind, type IssueLayer, type IssueStatus } from '@cosyee/shared';
 import type { AgyAccounts } from './accounts/agy.js';
 import type { CodeBuddyAccounts } from './accounts/codebuddy.js';
 import type { CheckinService } from './checkin/index.js';
@@ -1082,7 +1082,7 @@ export function createHandler(deps: HttpDeps) {
   const packRoutes = packAgentRoutes(deps.packs ?? new Map());
 
   const EVOLVE_STATUSES: ReadonlySet<string> = new Set<IssueStatus>(['open', 'resolved', 'ignored', 'archived']);
-  const EVOLVE_LAYERS: ReadonlySet<string> = new Set<IssueLayer>(['text', 'schema', 'config', 'script', 'code']);
+  const EVOLVE_LAYERS: ReadonlySet<string> = new Set<string>(ISSUE_LAYERS);
 
   async function evolveRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string, q: URLSearchParams): Promise<void> {
     const evolve = deps.evolve;
@@ -1136,6 +1136,9 @@ export function createHandler(deps: HttpDeps) {
       if (typeof body.target !== 'string' || typeof body.kind !== 'string' || typeof body.title !== 'string') {
         return sendJson(res, 400, { error: '缺少 target / kind / title' });
       }
+      if (body.layer !== undefined && (typeof body.layer !== 'string' || !EVOLVE_LAYERS.has(body.layer))) {
+        return sendJson(res, 400, { error: 'layer 不合法' });
+      }
       if (body.suggestion !== undefined && typeof body.suggestion !== 'string') {
         return sendJson(res, 400, { error: 'suggestion 必须是字符串' });
       }
@@ -1155,6 +1158,7 @@ export function createHandler(deps: HttpDeps) {
         target: body.target,
         kind: body.kind as IssueKind,
         title: body.title,
+        ...(body.layer !== undefined ? { layer: body.layer as IssueLayer } : {}),
         ...(body.suggestion !== undefined ? { suggestion: body.suggestion } : {}),
         ...(body.severe !== undefined ? { severe: body.severe } : {}),
         ...(body.evidence_note !== undefined ? { evidence_note: body.evidence_note } : {}),

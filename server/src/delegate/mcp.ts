@@ -1,7 +1,7 @@
 // Cosyee 自己充当进程内（SDK 类型）MCP 服务器 "cosyee"，提供 delegate 系列工具。
 // claude CLI 经 control_request(mcp_message) 把 JSON-RPC 转给我们，runner 负责收发，这里只管协议层；
 // 工具逻辑与任务状态在 DelegateJobs（jobs.ts，由 Manager 持有，比 runner / CLI 进程活得久）。
-import { DELEGATE_ROUTE_SUBTYPE, type IssueKind } from '@cosyee/shared';
+import { DELEGATE_ROUTE_SUBTYPE, ISSUE_LAYERS, type IssueKind, type IssueLayer } from '@cosyee/shared';
 import type { EvolveService } from '../evolve/service.js';
 import { BUILTIN_AGENT_NAMES, isBuiltinTarget, OWN_TOOL_NAMES, REPORT_ISSUE_TOOL, SKILL_DIR_BY_NAME } from '../evolve/targets.js';
 import type { Json } from '../transcript.js';
@@ -259,6 +259,8 @@ function validReportTargetsHint(): string {
   ].join('\n');
 }
 
+const ISSUE_LAYER_SET: ReadonlySet<string> = new Set(ISSUE_LAYERS);
+
 /** 构造 report_issue 额外工具（延迟加载，不含 ALWAYS_LOAD；供 Runner 注册到 CosyeeMcp.extra） */
 export function createReportIssueTool(
   evolve: Pick<EvolveService, 'reportIssue'> | undefined,
@@ -276,6 +278,19 @@ export function createReportIssueTool(
       }
       const kind = typeof args?.kind === 'string' ? args.kind.trim() : '';
       const title = typeof args?.title === 'string' ? args.title.trim() : '';
+      let layer: IssueLayer | undefined;
+      if (args?.layer !== undefined) {
+        if (typeof args.layer !== 'string') {
+          return toolError(`Invalid layer "${String(args.layer)}". Must be one of: ${ISSUE_LAYERS.join(', ')}.`);
+        }
+        const rawLayer = args.layer.trim();
+        if (rawLayer) {
+          if (!ISSUE_LAYER_SET.has(rawLayer)) {
+            return toolError(`Invalid layer "${rawLayer}". Must be one of: ${ISSUE_LAYERS.join(', ')}.`);
+          }
+          layer = rawLayer as IssueLayer;
+        }
+      }
       const suggestion = typeof args?.suggestion === 'string' && args.suggestion.trim() ? args.suggestion.trim() : undefined;
       const severe = typeof args?.severe === 'boolean' ? args.severe : undefined;
       const evidence_note =
@@ -284,6 +299,7 @@ export function createReportIssueTool(
         target,
         kind: kind as IssueKind,
         title,
+        ...(layer !== undefined ? { layer } : {}),
         ...(suggestion !== undefined ? { suggestion } : {}),
         ...(severe !== undefined ? { severe } : {}),
         ...(evidence_note !== undefined ? { evidence_note } : {}),

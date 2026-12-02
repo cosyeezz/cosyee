@@ -72,7 +72,7 @@ describe('EvolvePanel', () => {
     expect(document.body.textContent).toContain('暂时读不到问题清单');
   });
 
-  it('列出对象与问题，「优化」预填不带对象的命令并关闭面板', async () => {
+  it('列出对象与问题，「优化」直接发送不带对象的命令并关闭面板', async () => {
     stubFetch((url) => url.includes('/api/evolve/issues')
       ? { ok: true, status: 200, body: { issues: [issue], summary } }
       : { ok: true, status: 200, body: { changes: [] } });
@@ -81,8 +81,12 @@ describe('EvolvePanel', () => {
     await flush();
     expect(document.body.textContent).toContain('重复执行同一条命令');
     expect(document.body.textContent).toContain('研究代理');
+    const foot = document.querySelector('.cz-evolve__foot')!;
+    expect(foot.textContent).toContain('直接发送');
+    expect(foot.textContent).not.toContain('预填');
     const go = document.querySelector<HTMLButtonElement>('.cz-evolve__foot .is-primary')!;
     expect(go.textContent).toContain('优化');
+    expect(go.title).toContain('直接发送');
     act(() => { go.click(); });
     expect(p.onStartInNewSession).toHaveBeenCalledWith('/cosyee:evolve');
     // 测试环境没有 element.animate：关闭立即生效
@@ -123,7 +127,7 @@ describe('EvolvePanel', () => {
     expect(p.onStartInNewSession).not.toHaveBeenCalled();
   });
 
-  it('「解决 bug」把所有未处理的源码层问题预填为 /cosyee:evolve bug，会话开在源码仓库', async () => {
+  it('「解决 bug」把所有未处理的源码层问题直接发为 /cosyee:evolve bug，会话开在源码仓库', async () => {
     const src = { ...summary, sourceMode: true, sourceRepo: 'F:\\repo' };
     const codeA = { ...issue, id: 'iss_a', layer: 'code' as const, title: '浏览器卡住不退出', lastAt: Date.now() - 100 };
     const codeB = { ...issue, id: 'iss_b', target: 'agent:research' as const, layer: 'code' as const, severe: true, title: '研究代理崩溃', lastAt: Date.now() - 9000 };
@@ -135,6 +139,8 @@ describe('EvolvePanel', () => {
     expect(bug.disabled).toBe(false);
     expect(bug.querySelector('.cz-evolve-btn__n')!.textContent).toBe('2');
     expect(bug.title).toContain('F:\\repo');
+    expect(bug.title).toContain('直接发送');
+    expect(document.querySelector('.cz-evolve__foot')!.textContent).toContain('直接发送');
     act(() => { bug.click(); });
     expect(p.onStartInNewSession).toHaveBeenCalledTimes(1);
     const [text, cwd] = p.onStartInNewSession.mock.calls[0]! as unknown as [string, string];

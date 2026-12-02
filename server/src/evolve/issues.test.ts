@@ -87,17 +87,28 @@ describe('IssueStore 记录与去重', () => {
       expect(() => store.report(input({ target }))).toThrow('内置对象');
     }
     expect(() => store.report(input({ kind: 'nope' as never }))).toThrow('类型');
+    expect(() => store.report(input({ layer: 'bogus' as never }))).toThrow('层级');
     expect(() => store.report(input({ title: '   ' }))).toThrow('标题');
     expect(store.list()).toEqual([]);
   });
 
-  it('按对象和类型推断层级', () => {
+  it('按对象和类型推断层级，支持显式指定及后续上报更新层级', () => {
     const store = make();
     expect(store.report(input({ target: 'tool:delegate', kind: 'invalid_override' })).layer).toBe('schema');
     expect(store.report(input({ kind: 'invalid_override' })).layer).toBe('text');
     expect(store.report(input({ target: 'config:delegate' })).layer).toBe('config');
     expect(store.report(input({ kind: 'orphan' })).layer).toBe('text');
     expect(store.report(input({ target: 'skill:cosyee:browser', layer: 'script' })).layer).toBe('script');
+    expect(store.report(input({ target: 'tool:delegate', title: '源码缺陷', layer: 'code' })).layer).toBe('code');
+
+    // 默认落为 text 的问题在显式指定 layer: 'code' 再次上报时更新为 code；再省略 layer 时保持不变
+    const first = store.report(input({ target: 'agent:research', title: '解析协议错误' }));
+    expect(first.layer).toBe('text');
+    const upgraded = store.report(input({ target: 'agent:research', title: '解析协议错误', layer: 'code' }));
+    expect(upgraded.id).toBe(first.id);
+    expect(upgraded.layer).toBe('code');
+    const kept = store.report(input({ target: 'agent:research', title: '解析协议错误' }));
+    expect(kept.layer).toBe('code');
   });
 
   it('已解决和已归档的再次出现时重开，已忽略的只累加', () => {

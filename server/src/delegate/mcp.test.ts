@@ -60,6 +60,9 @@ describe('report_issue MCP 工具', () => {
     expect(def!.inputSchema.properties.target.description).toContain('delegate:progress');
     expect(def!.inputSchema.properties.target.description).toContain('tool:<name>');
     expect(def!.inputSchema.properties.target.description).toContain('config:delegate');
+    expect(def!.inputSchema.properties.layer.enum).toEqual(['text', 'schema', 'config', 'script', 'code']);
+    expect(def!.inputSchema.properties.layer.description).toContain('code');
+    expect(def!.inputSchema.required).not.toContain('layer');
   });
 
   it('经 tools.json 覆盖并在构造时冻结', async () => {
@@ -168,6 +171,24 @@ describe('report_issue MCP 工具', () => {
         const disk = JSON.parse(fs.readFileSync(path.join(dir, 'evolve', 'issues.json'), 'utf8'));
         expect(disk.issues).toHaveLength(1);
         expect(disk.issues[0].count).toBe(2);
+
+        // 指定 layer: 'code' 可透传落库；非法 layer 返回错误
+        const rCode = await call({
+          target: 'tool:delegate',
+          kind: 'other',
+          title: 'Protocol bug in backend parser',
+          layer: 'code',
+        });
+        expect(rCode.result.isError).toBeUndefined();
+        expect(svc.issues.list('open').find((i) => i.title === 'Protocol bug in backend parser')?.layer).toBe('code');
+
+        const rBadLayer = await call({
+          target: 'tool:delegate',
+          kind: 'other',
+          title: 'Bad layer value',
+          layer: 'unknown',
+        });
+        expect(rBadLayer.result.isError).toBe(true);
       } finally {
         await svc.close();
         fs.rmSync(dir, { recursive: true, force: true });

@@ -66,7 +66,7 @@ const WAIT_TOOLS: ReadonlySet<string> = new Set([
 
 const PERMISSION_TOOL_RE = /permission|can_use_tool/i;
 const PERMISSION_SUMMARY_RE = /\b(?:waiting[_ ]for[_ ]permission|permission_prompt|can_use_tool)\b|\[waiting_permission\]/i;
-const BASH_TOOL_RE = /^(?:Bash|Shell)$/i;
+const BASH_TOOL_RE = /^(?:Bash|Shell|PowerShell|run_command|execute_command)$/i;
 const RUN_IN_BG_RE = /\brun_in_background\b/i;
 
 /**
@@ -240,6 +240,7 @@ export class EvolveService {
       target: input.target,
       kind: input.kind,
       title: input.title,
+      ...(input.layer !== undefined ? { layer: input.layer } : {}),
       suggestion: input.suggestion,
       severe: input.severe,
       evidence,

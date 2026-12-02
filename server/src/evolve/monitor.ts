@@ -46,6 +46,35 @@ const DAY_MS = 24 * 60 * 60_000;
 const EXPIRE_DAYS = 30;
 const CJK_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu;
 
+/** 会修改文件内容的写工具（跨主会话与委派后端；成功写入后重置该作用域内其他命令的重复计数） */
+const WRITE_TOOLS: ReadonlySet<string> = new Set([
+  'edit',
+  'write',
+  'multiedit',
+  'notebookedit',
+  'delete',
+  'edit_file',
+  'write_file',
+  'write_to_file',
+  'replace',
+  'replace_file_content',
+  'multi_replace_file_content',
+  'replace_in_file',
+  'str_replace',
+  'str_replace_editor',
+  'apply_patch',
+  'patch',
+  'create_file',
+  'delete_file',
+  'fs_write',
+  'file_edit',
+  'file_write',
+]);
+
+export function isWriteTool(tool: string): boolean {
+  return WRITE_TOOLS.has(tool.trim().toLowerCase());
+}
+
 interface Open {
   rec: ToolCallRecord;
   slowSent: boolean;
@@ -219,8 +248,8 @@ export class Monitor {
     rec.endedAt = endedAt;
     rec.durationMs = Math.max(0, endedAt - rec.startedAt);
     if (error) rec.error = clip(error, ERROR_MAX);
-    // 两次扫描之间结束的慢调用在这里补判
-    this.checkDuration(o, rec.durationMs);
+    // 两次扫描之间结束的慢调用在这里补判；转后台的调用不算慢调用
+    if (status !== 'backgrounded') this.checkDuration(o, rec.durationMs);
     this.append(rec.sessionId, rec);
     this.checkPatterns(rec);
   }
@@ -382,13 +411,17 @@ export class Monitor {
     const copy = { ...rec };
 
     const command = rec.summary.replace(/\s+/g, ' ').trim();
-    if (command) {
-      const key = JSON.stringify(['repeat', rec.tool, command]);
+    // 写操作不参与判重：反复修改同一文件是正常迭代，写失败的循环由 retry_loop 兜住
+    const write = isWriteTool(rec.tool);
+    const repeatKey = command && !write ? JSON.stringify(['repeat', rec.tool, command]) : null;
+    // 成功写入文件后重置该作用域内的重复计数（改代码后重跑 typecheck/test 不算重复）
+    if (write && rec.status === 'ok') scope.repeats.clear();
+    if (repeatKey) {
       const need = Math.max(2, this.opts.config().repeatCount);
-      const calls = [...(scope.repeats.get(key) ?? []).filter((c) => c.endedAt! >= cutoff), copy].slice(-need);
-      scope.repeats.set(key, calls);
-      if (calls.length >= need && !scope.fired.has(key)) {
-        scope.fired.add(key);
+      const calls = [...(scope.repeats.get(repeatKey) ?? []).filter((c) => c.endedAt! >= cutoff), copy].slice(-need);
+      scope.repeats.set(repeatKey, calls);
+      if (calls.length >= need && !scope.fired.has(repeatKey)) {
+        scope.fired.add(repeatKey);
         this.emit({ type: 'repeat_cmd', calls: [...calls] });
       }
     }

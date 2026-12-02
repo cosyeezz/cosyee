@@ -1,6 +1,6 @@
 // 自我优化面板：左列内置对象（名称 / 次数 / 严重 / 阈值进度 / 字数预算 / 出厂更新），右列该对象的问题行；
 // 顶部分段「待处理 / 已解决 / 已忽略 / 运行监控」。已解决页看每次变更的 diff 与修复提交，可回退；运行监控页看调用统计与孤儿进程。
-// 待处理页底部两个出口（新开会话并预填，用户按 Enter 才发送）：「优化」= /cosyee:evolve（全部对象）；
+// 待处理页底部两个出口（新开会话并直接发送）：「优化」= /cosyee:evolve（全部对象）；
 // 「解决 bug」仅源码模式显示，把所有未处理的源码层问题汇总成 /cosyee:evolve bug，会话开在源码仓库。
 //
 // 动效（不跟随系统「减少动态效果」，只认应用内 data-motion="reduce"）：
@@ -47,7 +47,7 @@ export interface EvolvePanelProps {
   /** 跳转到会话；找不到该会话时返回 false（面板给出提示，不关闭） */
   onJumpSession: (sessionId: string) => boolean;
   /**
-   * 新建（或沿用空白）会话并把文字预填进输入框，用户按 Enter 才发送（MainApp 的 startInNewSession，与「在新会话中探测」同一条路）。
+   * 新建（或沿用空白）会话并直接发送这段文字（MainApp 的 startInNewSession，与「在新会话中探测」同一条路）。
    * 带 cwd 时在该目录开新会话（「解决 bug」开在源码仓库）。
    */
   onStartInNewSession: (text: string, cwd?: string) => void;
@@ -301,7 +301,7 @@ export function EvolvePanel({ summary: summaryProp, rev, focusTarget, onClose, o
       markBusy(file, false);
     }
   };
-  // 底部出口：预填后关闭面板
+  // 底部出口：新开会话直接发送并关闭面板
   const sourceRepo = summary?.sourceRepo || null;
   const bugs = useMemo(() => bugIssues(lists.open ?? []), [lists.open]);
   const launchEvolve = () => {
@@ -310,7 +310,7 @@ export function EvolvePanel({ summary: summaryProp, rev, focusTarget, onClose, o
   };
   const bugTitle = sourceRepo
     ? bugs.length > 0
-      ? `在源码仓库 ${sourceRepo} 新建会话，预填 ${EVOLVE_COMMAND} bug 与 ${bugs.length} 个源码层问题`
+      ? `在源码仓库 ${sourceRepo} 新建会话并直接发送 ${EVOLVE_COMMAND} bug 与 ${bugs.length} 个源码层问题`
       : `没有待处理的源码层问题（层级为「源码」）；有问题时会在源码仓库 ${sourceRepo} 新建会话`
     : undefined;
   const launchBugs = () => {
@@ -534,10 +534,10 @@ export function EvolvePanel({ summary: summaryProp, rev, focusTarget, onClose, o
           <footer className="cz-evolve__foot">
             <span className="cz-evolve__foot-hint">
               {!sourceRepo
-                ? <>新建会话并预填 <code>{EVOLVE_COMMAND}</code>，按 Enter 才会发送</>
+                ? <>新建会话并直接发送 <code>{EVOLVE_COMMAND}</code></>
                 : bugs.length === 0 && lists.open !== undefined
                 ? '没有待处理的源码层问题，「解决 bug」暂不可用'
-                : <>预填后按 Enter 才会发送；「解决 bug」在 <code title={sourceRepo}>{sourceRepo}</code> 开会话</>}
+                : <>点击后新建会话直接发送；「解决 bug」在 <code title={sourceRepo}>{sourceRepo}</code> 开会话</>}
             </span>
             <span className="cz-evolve__foot-acts">
               {sourceRepo && (
@@ -559,7 +559,7 @@ export function EvolvePanel({ summary: summaryProp, rev, focusTarget, onClose, o
               <button
                 type="button"
                 className="cz-evolve-btn is-primary"
-                title={`新建会话并预填 ${EVOLVE_COMMAND}：整理全部内置对象、全局注入、项目知识与记忆收件箱`}
+                title={`新建会话并直接发送 ${EVOLVE_COMMAND}：整理全部内置对象、全局注入、项目知识与记忆收件箱`}
                 onClick={launchEvolve}
               >
                 <Icon name="wand" size={13} />

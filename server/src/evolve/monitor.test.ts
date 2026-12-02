@@ -35,7 +35,7 @@ const start = (id: string, extra: Partial<StartInput> = {}) =>
   monitor.start({ id, sessionId: 's1', scope: 'delegate', jobId: 'j1', backend: 'codex', tool: 'Bash', summary: `cmd ${id}`, ...extra });
 
 /** 开始并经过 ms 后结束 */
-function run(id: string, extra: Partial<StartInput> = {}, status: 'ok' | 'error' = 'ok', error?: string, ms = 10) {
+function run(id: string, extra: Partial<StartInput> = {}, status: Parameters<Monitor['end']>[1] = 'ok', error?: string, ms = 10) {
   start(id, extra);
   now += ms;
   monitor.end(id, status, error);
@@ -172,6 +172,12 @@ describe('Monitor 慢调用', () => {
     expect(ofType('slow')[0]!.call).toMatchObject({ id: 'a', status: 'ok', durationMs: 2000 });
   });
 
+  it('backgrounded 结束时不补判 slow / stuck', () => {
+    run('bg1', { summary: 'npm run dev run_in_background' }, 'backgrounded', undefined, 10_000);
+    expect(ofType('slow')).toHaveLength(0);
+    expect(ofType('stuck')).toHaveLength(0);
+  });
+
   it('定时器按间隔扫描，可停止', () => {
     vi.useFakeTimers();
     monitor.startTimer(100);
@@ -215,6 +221,37 @@ describe('Monitor 规则', () => {
     run('4', main);
     run('5', main);
     expect(ofType('repeat_cmd')[0]!.calls.map((c) => c.id)).toEqual(['3', '4', '5']);
+  });
+
+  it('两次命令之间出现成功的写操作时重置该作用域的重复计数；失败的写操作不重置；写操作本身不判重', () => {
+    // 改代码后重跑 typecheck / test 不算重复（覆盖主会话 Edit 与委派 edit_file/write_file/replace_file_content）
+    run('t1', { tool: 'Bash', summary: 'npm run typecheck' });
+    run('t2', { tool: 'Bash', summary: 'npm run typecheck' });
+    run('w1', { tool: 'Edit', summary: 'F:/Cosyee/a.ts' });
+    run('t3', { tool: 'Bash', summary: 'npm run typecheck' });
+    run('t4', { tool: 'Bash', summary: 'npm run typecheck' });
+    run('w2', { tool: 'edit_file', summary: 'F:/Cosyee/b.ts' });
+    run('t5', { tool: 'Bash', summary: 'npm run typecheck' });
+    run('t6', { tool: 'Bash', summary: 'npm run typecheck' });
+    run('w3', { tool: 'replace_file_content', summary: 'F:/Cosyee/c.ts' });
+    run('t7', { tool: 'Bash', summary: 'npm run typecheck' });
+    expect(ofType('repeat_cmd')).toHaveLength(0);
+
+    // 写操作失败时不重置其他命令的重复计数
+    run('r1', { tool: 'Bash', summary: 'npm test', jobId: 'j-err' });
+    run('r2', { tool: 'Bash', summary: 'npm test', jobId: 'j-err' });
+    run('wf', { tool: 'Write', summary: 'F:/Cosyee/a.ts', jobId: 'j-err' }, 'error', 'EACCES');
+    run('r3', { tool: 'Bash', summary: 'npm test', jobId: 'j-err' });
+    expect(ofType('repeat_cmd')).toHaveLength(1);
+    expect(ofType('repeat_cmd')[0]!.calls.map((c) => c.id)).toEqual(['r1', 'r2', 'r3']);
+
+    // 反复修改同一文件是正常迭代，不算 repeat_cmd
+    run('e1', { tool: 'Edit', summary: 'F:/Cosyee/same.ts', jobId: 'j-edit' });
+    run('e2', { tool: 'Edit', summary: 'F:/Cosyee/same.ts', jobId: 'j-edit' });
+    run('e3', { tool: 'Write', summary: 'F:/Cosyee/same.ts', jobId: 'j-edit' });
+    run('e4', { tool: 'Write', summary: 'F:/Cosyee/same.ts', jobId: 'j-edit' });
+    run('e5', { tool: 'Write', summary: 'F:/Cosyee/same.ts', jobId: 'j-edit' });
+    expect(ofType('repeat_cmd')).toHaveLength(1);
   });
 
   it('同一工具同一错误连续失败 3 次发一次 retry_loop', () => {
