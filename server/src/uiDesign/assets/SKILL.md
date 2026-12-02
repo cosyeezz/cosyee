@@ -17,7 +17,7 @@ description: 设计、实现、打磨网页或桌面应用界面与交互动效�
 ```
 
 - `shot` 输出含 `sheet` 总览图路径（默认开启，长边 `<= 1568`）和 `checks{counts,total,issues}`；`check` 不出图，仅输出截断/溢出、对比度、1–3px 错位文字 JSON；`rec` 输出关键帧拼图、可选残影图及 `summary{durationMs,maxScale,overshootPct,settleMs,droppedFrames,pass,fails}`；`diff` 在浏览器 canvas 逐像素比对，用作防误伤基线。
-- `--pre` / `--act` / `--states` / `--scenario` 支持 Node 端真实输入动作 `hover:<sel>`、`click:<sel>`、`press:<key>`、`wait:<ms>`（`;` 串联，经 CDP 发送真实鼠标/键盘，可触发 CSS `:hover`）；JS 动作里的 `__ui.hover`/`__ui.click` 仅派发合成事件，不能触发 `:hover`；`!` 开头为原始 CDP JSON 数组。`--sel` 与 `--clip` 均支持裸选择器。`UI_BROWSER` 指定浏览器路径，不带参数运行看完整帮助。
+- `--pre` / `--act` / `--states` / `--scenario` 支持 Node 端真实输入动作 `hover:<sel>`、`click:<sel>`、`press:<key>`、`wait:<ms>`（`;` 串联，经 CDP 发送真实鼠标/键盘，可触发 CSS `:hover`）；JS 动作里的 `__ui.hover`/`__ui.click` 仅派发合成事件，不能触发 `:hover`；`!` 开头为原始 CDP JSON 数组。`--sel` 与 `--clip` 均支持裸选择器。`--theme-js` 里的 `THEME` 会替换为带引号的主题字符串字面量，写成 `dataset.theme=THEME`。`UI_BROWSER` 指定浏览器路径，不带参数运行看完整帮助。
 - 项目若有统一预览页（按区块、状态、主题、宽度渲染），优先用预览页配合 `--sel` 裁剪取图。手法与坑见 `references/verify.md`。
 
 ## 分工
