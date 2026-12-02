@@ -1,10 +1,10 @@
 // Markdown 渲染：remark-gfm + rehype-highlight；代码块带语言标签和复制按钮。
 // 本地路径：链接里的本地文件路径渲染成 FilePathLink（点击打开预览浮窗）；行内代码里的路径保持代码样式，悬停显示完整路径，点击同样打开预览浮窗；
 // 远程链接只放行 http / https / mailto，其它（javascript: 等）退化成纯文本；http(s) 链接默认在内置浏览器面板里打开（ui/browser/links.ts）。
-import { Children, createContext, isValidElement, memo, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { Children, createContext, isValidElement, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import ReactMarkdown, { defaultUrlTransform, type Components, type UrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import rehypeHighlight from 'rehype-highlight';
+import { getHighlightPlugins, useHighlightVersion } from './highlight';
 import { type ExecResult, SHELL_LABEL, guessSnippetLang, isLocalPath, localFileLink, localPathHref, pathRelativeToFile, resolveAgainst, snippetShell } from '@cosyee/shared';
 import { copyText } from '../../core/browser';
 import { ExternalLink } from '../browser/LinkMenu';
@@ -13,7 +13,6 @@ import { FilePathLink } from '../files/FilePathLink';
 import { ImageThumbs, imageGroup, isImagePath } from '../files/ImageThumbs';
 
 const remarkPlugins = [remarkGfm];
-const rehypePlugins: any[] = [[rehypeHighlight, { ignoreMissing: true }]];
 
 /**
  * 默认的 urlTransform 会把 `F:\a.md`、`file:///…` 这类「未知协议」的 href 清空：
@@ -397,6 +396,9 @@ const components: Components = {
 };
 
 export const Markdown = memo(function Markdown({ text, className, baseFile }: { text: string; className?: string; baseFile?: string }) {
+  const hasFence = text.includes('```') || text.includes('~~~');
+  const hlVer = useHighlightVersion(hasFence);
+  const rehypePlugins = useMemo(() => getHighlightPlugins(hlVer), [hlVer]);
   return (
     <div className={`cz-flow__md${className ? ' ' + className : ''}`}>
       <BaseFileContext.Provider value={baseFile}>

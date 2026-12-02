@@ -1,6 +1,7 @@
 // 输入框右下角的订阅额度：一个小圆环（颜色随最紧张的那条限制变化），点开看当前会话 / 本周 / 模型专属额度。
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { UsageInfo, UsageLimit } from '@cosyee/shared';
+import { scheduleIdle } from '../../core/idle';
 import { leavingProps, usePresence } from '../motion/usePresence';
 import { useDismiss } from '../sidebar/useDismiss';
 import { limitTitle, resetText, worstLimit } from './format';
@@ -57,9 +58,22 @@ export function UsageMeter({ load, running }: UsageMeterProps) {
       .catch(() => { /* 保留上一次的数据 */ });
   }, [load]);
 
+  const firstLoad = useRef(true);
+  const openRef = useRef(open);
+  openRef.current = open;
   useEffect(() => {
     gen.current++;
-    fetchIt(false, true);
+    const initial = firstLoad.current;
+    firstLoad.current = false;
+    // 弹层已打开时立即刷新；首屏不在关键路径发 /api/usage（后端首次会 spawn claude），改为空闲后拉取
+    if (openRef.current) {
+      fetchIt(false, true);
+      return;
+    }
+    return scheduleIdle(() => fetchIt(false, true), {
+      delayMs: initial ? 1200 : 200,
+      timeoutMs: initial ? 2500 : 1000,
+    });
   }, [fetchIt]);
   const wasRunning = useRef(running);
   useEffect(() => {

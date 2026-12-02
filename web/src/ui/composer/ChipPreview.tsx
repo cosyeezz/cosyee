@@ -3,6 +3,7 @@
 import { useEffect, useLayoutEffect, useState } from 'react';
 import { parseElementRef, type ElementRef, type PreviewInfo } from '@cosyee/shared';
 import { api } from '../../core/api';
+import { startVisibleInterval } from '../../core/visibility';
 import { elementName } from '../../core/composer';
 import { uploadExpired, uploadRef } from '../../core/uploads';
 import { Icon } from '../icons/Icon';
@@ -89,11 +90,11 @@ export function ChipPreview({ anchor, chip: chipProp, onClose, onRemove, preview
     };
     window.addEventListener('resize', update);
     window.addEventListener('scroll', update, true);
-    const id = window.setInterval(update, 300);
+    const stopPoll = startVisibleInterval(update, 300);
     return () => {
       window.removeEventListener('resize', update);
       window.removeEventListener('scroll', update, true);
-      window.clearInterval(id);
+      stopPoll();
     };
   }, [anchor, onClose]);
 

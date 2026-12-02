@@ -25,6 +25,9 @@ import type {
   TwoFaUsage,
 } from './twofa/types';
 import type { CheckinAccount, CheckinOverview } from './checkin/types';
+import { HISTORY_PAGE_LIMIT } from './historyCache';
+
+export { HISTORY_PAGE_LIMIT };
 
 /** 文件预览请求的目标：session + cwd 用于服务端确定授权范围，path 是会话里出现的路径（相对 / 绝对均可） */
 export interface FileTarget {
@@ -90,6 +93,42 @@ const reqDetailed = req;
 
 const q = (o: Record<string, string>) => new URLSearchParams(o).toString();
 
+export interface HistoryRange {
+  startLine: number;
+  endLine: number;
+  startTurn: number;
+  endTurn: number;
+  totalEntries: number;
+  totalTurns: number;
+}
+
+export interface HistoryPageMeta {
+  cache?: import('@cosyee/shared').CachePoint[];
+  compactions?: import('@cosyee/shared').CompactMark[];
+}
+
+export interface HistoryResp {
+  version?: string;
+  entries?: unknown[];
+  unchanged?: true;
+  replies?: ReplyMap;
+  hasMore?: boolean;
+  range?: HistoryRange;
+  meta?: HistoryPageMeta;
+}
+
+export interface HistoryOptions {
+  since?: string;
+  limit?: number;
+  before?: number;
+}
+
+/** 启动时为上次会话预拉的 history（一次性消费 + 短 TTL，让 useSessionStream 直接复用在途请求） */
+let prefetchedHistory: { key: string; promise: Promise<HistoryResp>; at: number } | null = null;
+const PREFETCH_HISTORY_TTL_MS = 15_000;
+const historyPrefetchKey = (id: string, cwd: string, limit?: number) =>
+  `${cwd.replace(/[\\/]+$/, '').toLowerCase()}\n${id}\n${limit ?? ''}`;
+
 export const api = {
   bootstrap: () => req<Bootstrap>('GET', '/api/bootstrap'),
   /** 语音：模型状态 / 触发下载 / 朗读准备 / 音频地址 / 识别 */
@@ -141,8 +180,34 @@ export const api = {
     req<{ purged: number; failed: number; error: string | null }>('POST', '/api/deleted/purge', { ids }),
   sessions: (cwd: string) => req<SessionSummary[]>('GET', `/api/sessions?${q({ cwd })}`),
   sessionDetail: (id: string, cwd: string) => req<SessionDetail>('GET', `/api/sessions/${id}/detail?${q({ cwd })}`),
-  history: (id: string, cwd: string, since?: string) =>
-    req<{ version?: string; entries?: unknown[]; unchanged?: true; replies?: ReplyMap }>('GET', `/api/sessions/${id}/history?${q(since ? { cwd, since } : { cwd })}`),
+  /** 启动期提前发起上次会话的 history 第一页请求（与 bootstrap / workspaces / sessions 并行），useSessionStream 首次读取时自动复用 */
+  prefetchHistory: (id: string, cwd: string, limit = HISTORY_PAGE_LIMIT) => {
+    const key = historyPrefetchKey(id, cwd, limit);
+    if (prefetchedHistory && prefetchedHistory.key === key && Date.now() - prefetchedHistory.at < PREFETCH_HISTORY_TTL_MS) {
+      return;
+    }
+    const params: Record<string, string> = { cwd };
+    if (limit > 0) params.limit = String(limit);
+    const promise = req<HistoryResp>('GET', `/api/sessions/${id}/history?${q(params)}`);
+    promise.catch(() => { /* 若启动校验发现该会话已不存在，忽略预拉错误避免未捕获拒绝 */ });
+    prefetchedHistory = { key, promise, at: Date.now() };
+  },
+  history: (id: string, cwd: string, opts?: string | HistoryOptions) => {
+    const o: HistoryOptions = typeof opts === 'string' ? { since: opts } : (opts ?? {});
+    if (!o.since && o.before === undefined && prefetchedHistory) {
+      const hit = prefetchedHistory;
+      if (hit.key === historyPrefetchKey(id, cwd, o.limit) && Date.now() - hit.at < PREFETCH_HISTORY_TTL_MS) {
+        prefetchedHistory = null;
+        return hit.promise;
+      }
+      if (Date.now() - hit.at >= PREFETCH_HISTORY_TTL_MS) prefetchedHistory = null;
+    }
+    const params: Record<string, string> = { cwd };
+    if (o.since) params.since = o.since;
+    if (o.limit !== undefined && o.limit > 0) params.limit = String(o.limit);
+    if (o.before !== undefined && o.before > 0) params.before = String(o.before);
+    return req<HistoryResp>('GET', `/api/sessions/${id}/history?${q(params)}`);
+  },
   subagent: (id: string, toolUseId: string, cwd: string) =>
     req<{ entries: unknown[] }>('GET', `/api/sessions/${id}/subagent/${toolUseId}?${q({ cwd })}`),
   /** 会话里各子代理的花费（服务端读子代理记录、按价格表算） */

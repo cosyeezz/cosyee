@@ -10,7 +10,7 @@ import { useDelegateActions } from './delegateContext';
 import { useFlowMeta } from './flowContext';
 import { formatDuration, prettyModel, runParams } from './format';
 import type { ActivityRun } from './sessionActivity';
-import { BACKEND_LABEL } from './SubagentStatsDock';
+import { BACKEND_LABEL } from './subagentLabels';
 
 // 子代理标题文字特效：执行中流光（同状态行）；出错标红；完成保持正文色（图标已表示完成）
 export const SUBAGENT_TITLE_CLASS: Record<SubagentRun['status'], string> = {

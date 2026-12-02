@@ -14,15 +14,8 @@ import { resolveSubagentContextWindow } from '../context/usageStats';
 import { effortText, formatDuration, prettyModel, runParams } from './format';
 import './SubagentStatsDock.css';
 
-export const BACKEND_LABEL: Record<DelegateBackendId, string> = {
-  claude: 'Claude',
-  agy: 'Antigravity',
-  codex: 'Codex',
-  codebuddy: 'CodeBuddy',
-  dsh: 'DeepSeek',
-  pi: 'Pi',
-  kirocli: 'Kiro CLI',
-};
+import { BACKEND_LABEL } from './subagentLabels';
+export { BACKEND_LABEL };
 
 export interface ResolvedDelegateRoute {
   backend: DelegateBackendId;

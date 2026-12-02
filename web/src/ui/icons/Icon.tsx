@@ -1,7 +1,7 @@
 // 统一图标组件。所有 UI 只用 <Icon name="..." />，不要直接写 SVG 或引入别的图标库。
 // 会话流图标由设计会话提供（F:\Cosyee\icons\icons.js，别名 @icons），其余名字先用占位方框。
 // 设计会话补齐图标后，只需要改这一个文件。
-import { memo, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
+import { Fragment, isValidElement, memo, useEffect, useLayoutEffect, useMemo, useRef, type ReactNode } from 'react';
 // @ts-ignore 设计会话产出的是 JS 模块
 import { ICONS as DESIGN_ICONS, icon as designIcon } from '@icons/icons.js';
 import '@icons/icons.css';
@@ -585,3 +585,37 @@ export const Icon = memo(function Icon({ name, size = 16, running, open, classNa
     </svg>
   );
 });
+
+const escAttr = (v: unknown) => String(v).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+const svgAttrName = (k: string) =>
+  k === 'className' ? 'class' : k === 'viewBox' ? 'viewBox' : k.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`);
+
+function serializeSvgNode(node: ReactNode): string {
+  if (node == null || typeof node === 'boolean') return '';
+  if (typeof node === 'string' || typeof node === 'number') return String(node).replace(/&/g, '&amp;').replace(/</g, '&lt;');
+  if (Array.isArray(node)) return node.map(serializeSvgNode).join('');
+  if (!isValidElement(node)) return '';
+  const props = node.props as Record<string, unknown>;
+  if (node.type === Fragment) return serializeSvgNode(props.children as ReactNode);
+  if (typeof node.type !== 'string') return '';
+  let attrs = '';
+  for (const [k, v] of Object.entries(props)) {
+    if (k === 'children' || v == null || v === false) continue;
+    attrs += ` ${svgAttrName(k)}="${escAttr(v)}"`;
+  }
+  const inner = serializeSvgNode(props.children as ReactNode);
+  return inner ? `<${node.type}${attrs}>${inner}</${node.type}>` : `<${node.type}${attrs}/>`;
+}
+
+/** 将静态图标序列化为 SVG 标记（供 contenteditable 标签等非 React DOM 使用，避免引入 react-dom/server） */
+export function renderIconMarkup(name: IconName, size = 16): string {
+  if (hasDesign(name)) {
+    const html = designIcon(name, { size });
+    return `<span class="icon icon-${escAttr(name)}" style="display:inline-flex;width:${size}px;height:${size}px;flex:none" aria-hidden="true">${html}</span>`;
+  }
+  const simple = SIMPLE[name];
+  if (simple) {
+    return `<svg class="icon icon-${escAttr(name)}" width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="flex:none">${serializeSvgNode(simple)}</svg>`;
+  }
+  return `<svg class="icon icon-${escAttr(name)} icon-placeholder" width="${size}" height="${size}" viewBox="0 0 16 16" aria-hidden="true" style="flex:none"><rect x="1.5" y="1.5" width="13" height="13" rx="3" fill="none" stroke="currentColor" stroke-opacity=".55"/><text x="8" y="10.5" text-anchor="middle" font-size="6" fill="currentColor" fill-opacity=".8" font-family="sans-serif">${escAttr(name.slice(0, 2))}</text></svg>`;
+}

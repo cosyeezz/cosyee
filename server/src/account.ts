@@ -42,6 +42,16 @@ export function readClaudeJson(dir: string | null = activeConfigDir()): Record<s
   }
 }
 
+/** 异步读某个配置目录的 .claude.json（不阻塞事件循环） */
+export async function readClaudeJsonAsync(dir: string | null = activeConfigDir()): Promise<Record<string, unknown> | null> {
+  try {
+    const j = JSON.parse(await fs.promises.readFile(claudeJsonPath(dir), 'utf8'));
+    return j && typeof j === 'object' && !Array.isArray(j) ? (j as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
 function runAuthStatus(dir: string | null | undefined): Promise<Record<string, unknown> | null> {
   return new Promise((resolve) => {
     const spec = spawnSpec(resolveClaude(), ['auth', 'status']);
@@ -67,14 +77,27 @@ function runAuthStatus(dir: string | null | undefined): Promise<Record<string, u
   });
 }
 
+export interface AccountProviderOptions {
+  authStatus?: (dir: string | null | undefined) => Promise<Record<string, unknown> | null>;
+  readJson?: (dir: string | null | undefined) => Promise<Record<string, unknown> | null>;
+  now?: () => number;
+}
+
 export class AccountProvider {
   private cached: { at: number; ttl: number; value: Account | null } | null = null;
   private pending: Promise<Account | null> | null = null;
   /** 切换账号时递增：旧账号还在路上的结果直接丢弃 */
   private gen = 0;
+  private readonly authStatusFn: (dir: string | null | undefined) => Promise<Record<string, unknown> | null>;
+  private readonly readJsonFn: (dir: string | null | undefined) => Promise<Record<string, unknown> | null>;
+  private readonly now: () => number;
 
   /** dir：账号的配置目录（null = 默认账号，不传 = 当前账号） */
-  constructor(private readonly dir?: string | null) {}
+  constructor(private readonly dir?: string | null, opts: AccountProviderOptions = {}) {
+    this.authStatusFn = opts.authStatus ?? runAuthStatus;
+    this.readJsonFn = opts.readJson ?? ((d) => readClaudeJsonAsync(d));
+    this.now = opts.now ?? Date.now;
+  }
 
   /** 切换账号后调用：清掉缓存与在途请求 */
   reset(): void {
@@ -83,9 +106,12 @@ export class AccountProvider {
     this.pending = null;
   }
 
-  async get(): Promise<Account | null> {
-    const c = this.cached;
-    if (c && Date.now() - c.at < c.ttl) return c.value;
+  /** 等待后台刷新完成（测试用） */
+  async waitForRefresh(): Promise<void> {
+    if (this.pending) await this.pending.catch(() => {});
+  }
+
+  private startLoad(): Promise<Account | null> {
     if (this.pending) return this.pending;
     const gen = this.gen;
     const p: Promise<Account | null> = this.load(gen).finally(() => {
@@ -95,9 +121,19 @@ export class AccountProvider {
     return p;
   }
 
+  async get(): Promise<Account | null> {
+    const c = this.cached;
+    if (c) {
+      if (this.now() - c.at < c.ttl) return c.value;
+      // 过期走 stale-while-revalidate：立即返回旧缓存，后台刷新
+      void this.startLoad();
+      return c.value;
+    }
+    return this.startLoad();
+  }
+
   private async load(gen: number): Promise<Account | null> {
-    const status = await runAuthStatus(this.dir);
-    const json = readClaudeJson(this.dir);
+    const [status, json] = await Promise.all([this.authStatusFn(this.dir), this.readJsonFn(this.dir)]);
     const oauth = json?.oauthAccount;
     let value: Account | null = null;
     if (status) {
@@ -114,7 +150,7 @@ export class AccountProvider {
       value = { name: nameFromOauth(oauth) ?? 'Claude', plan: planLabel(o.subscriptionType ?? o.organizationType) };
     }
     if (gen !== this.gen) return null;
-    this.cached = { at: Date.now(), ttl: value ? TTL_OK : TTL_FAIL, value };
+    this.cached = { at: this.now(), ttl: value ? TTL_OK : TTL_FAIL, value };
     return value;
   }
 }

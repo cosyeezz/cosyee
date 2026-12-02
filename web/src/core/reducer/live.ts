@@ -65,7 +65,8 @@ export function startTurn(
     delete c.persistentTasks;
     turns = [...turns.slice(0, -1), c];
   }
-  const turn = makeTurn(turns.length, text, at, { userId: opts.id, steer: opts.steer, origin: opts.origin });
+  const offset = s.turnOffset ?? 0;
+  const turn = makeTurn(offset + turns.length, text, at, { userId: opts.id, steer: opts.steer, origin: opts.origin });
   // 用户输入「/技能名 参数」：CLI 实时不回传正文，只记一条没有 body 的手动加载
   const cmd = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(text.trim());
   if (cmd && s.meta.skills?.includes(cmd[1]!)) addUserSkill(turn, cmd[1]!, (cmd[2] ?? '').trim());
@@ -74,7 +75,7 @@ export function startTurn(
   if (s.book) {
     for (const p of persistentTasksOf(s.book)) book.bgTasks[p.id] = { ...p };
   }
-  return { turns: [...turns, turn], meta: s.meta, book };
+  return offset > 0 ? { turns: [...turns, turn], meta: s.meta, book, turnOffset: offset } : { turns: [...turns, turn], meta: s.meta, book };
 }
 
 const CMD_NAME_RE = /<command-name>\s*\/?([^<\s]+)\s*<\/command-name>/;
@@ -199,7 +200,7 @@ function applySystem(s: ConvState, e: Record<string, unknown>, now: number): Con
     case 'compact_boundary': {
       // 会话压缩：只记主线程（子代理自己的压缩不算）
       if (e.parent_tool_use_id) return s;
-      const meta = recordCompact(s.meta, e, Math.max(0, s.turns.length - 1), now);
+      const meta = recordCompact(s.meta, e, (s.turnOffset ?? 0) + Math.max(0, s.turns.length - 1), now);
       return meta === s.meta ? s : { ...s, meta };
     }
     case 'background_tasks_changed': {
@@ -298,7 +299,7 @@ function applyStream(s: ConvState, e: Record<string, unknown>, now: number): Con
     const scope = scopeOf(e);
     const id = str(e.api_message_id) || s.book?.curMsg[scope] || '';
     if (scope === '') {
-      const meta = recordCacheDelta(s.meta, id, ev.usage, s.turns.length - 1, now);
+      const meta = recordCacheDelta(s.meta, id, ev.usage, (s.turnOffset ?? 0) + s.turns.length - 1, now);
       return meta === s.meta ? s : { ...s, meta };
     }
     return mapSubagentRuns(s, scope, (run) => {
@@ -453,7 +454,7 @@ export function applyLive(s: ConvState, e: unknown, now: number): ConvState {
       if (run) recordRunCache(run, isObj(e.message) ? e.message : null, now);
       const next = commit(s, d);
       // 缓存命中率：主线程记入 meta.cache，子代理记入 run.cache（不混入主线程）
-      return scope === '' ? { ...next, meta: recordCache(next.meta, isObj(e.message) ? e.message : null, next.turns.length - 1, now) } : next;
+      return scope === '' ? { ...next, meta: recordCache(next.meta, isObj(e.message) ? e.message : null, (next.turnOffset ?? 0) + next.turns.length - 1, now) } : next;
     }
     case 'user': {
       // 后台委派的完成通知（服务端注入给 CLI 的 user 消息，若被回放出来）：不开轮、不显示，只给委派子代理落定结果

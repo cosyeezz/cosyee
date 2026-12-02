@@ -21,7 +21,7 @@ vi.mock('../core/api', () => ({
   },
 }));
 
-import { clearHistoryCache } from '../core/historyCache';
+import { clearHistoryCache, HISTORY_PAGE_LIMIT } from '../core/historyCache';
 import { useSessionStream, type SessionView } from './useSessionStream';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -36,9 +36,16 @@ const entries = [
 let root: Root | null = null;
 let host: HTMLElement | null = null;
 let last: SessionView | null = null;
+let lastLoadOlder: (() => Promise<boolean>) | null = null;
+let lastEnsureLoaded: ((pred: (c: SessionView['conv']) => boolean) => Promise<boolean>) | null = null;
+let renderCount = 0;
 
 function Probe({ id }: { id: string | null }) {
-  last = useSessionStream(id, CWD, false).view;
+  renderCount++;
+  const res = useSessionStream(id, CWD, false);
+  last = res.view;
+  lastLoadOlder = res.loadOlder;
+  lastEnsureLoaded = res.ensureLoaded;
   return null;
 }
 
@@ -60,6 +67,9 @@ beforeEach(() => {
   clearHistoryCache();
   h.history.mockReset();
   last = null;
+  lastLoadOlder = null;
+  lastEnsureLoaded = null;
+  renderCount = 0;
 });
 afterEach(() => {
   act(() => root?.unmount());
@@ -71,14 +81,14 @@ describe('useSessionStream 历史缓存', () => {
   it('第二次打开带上版本号；unchanged 时复用同一份状态', async () => {
     h.history.mockResolvedValueOnce({ version: 'v1', entries });
     await show(SID);
-    expect(h.history).toHaveBeenLastCalledWith(SID, CWD, undefined);
+    expect(h.history).toHaveBeenLastCalledWith(SID, CWD, { since: undefined, limit: HISTORY_PAGE_LIMIT });
     const first = last!.conv;
     expect(first.turns).toHaveLength(1);
 
     await show(null);
     h.history.mockResolvedValueOnce({ version: 'v1', unchanged: true });
     await show(SID);
-    expect(h.history).toHaveBeenLastCalledWith(SID, CWD, 'v1');
+    expect(h.history).toHaveBeenLastCalledWith(SID, CWD, { since: 'v1', limit: HISTORY_PAGE_LIMIT });
     expect(last!.loading).toBe(false);
     expect(last!.conv).toBe(first);
   });
@@ -94,7 +104,7 @@ describe('useSessionStream 历史缓存', () => {
     await show(null);
     h.history.mockResolvedValueOnce({ version: 'v2', unchanged: true });
     await show(SID);
-    expect(h.history).toHaveBeenLastCalledWith(SID, CWD, 'v2');
+    expect(h.history).toHaveBeenLastCalledWith(SID, CWD, { since: 'v2', limit: HISTORY_PAGE_LIMIT });
     expect(last!.conv.turns).toHaveLength(2);
   });
 
@@ -109,7 +119,7 @@ describe('useSessionStream 历史缓存', () => {
     emit({ t: 'status', sessionId: SID, status: 'running' } as ServerMsg);
     await act(async () => { resolveFirst({ version: 'v1', unchanged: true }); await new Promise((r) => setTimeout(r, 0)); });
     expect(h.history).toHaveBeenCalledTimes(3);
-    expect(h.history).toHaveBeenLastCalledWith(SID, CWD);
+    expect(h.history).toHaveBeenLastCalledWith(SID, CWD, { limit: HISTORY_PAGE_LIMIT });
     expect(last!.conv.turns[0]!.status).toBe('running');
   });
 
@@ -120,7 +130,7 @@ describe('useSessionStream 历史缓存', () => {
     await show(null);
     h.history.mockResolvedValueOnce({ entries });
     await show(SID);
-    expect(h.history).toHaveBeenLastCalledWith(SID, CWD, undefined);
+    expect(h.history).toHaveBeenLastCalledWith(SID, CWD, { since: undefined, limit: HISTORY_PAGE_LIMIT });
   });
 
   it('历史响应携带 replies 时写入 view.replies，unchanged:true 时也更新', async () => {
@@ -134,5 +144,110 @@ describe('useSessionStream 历史缓存', () => {
     h.history.mockResolvedValueOnce({ version: 'v1', unchanged: true, replies: r2 });
     await show(SID);
     expect(last!.replies).toEqual(r2);
+  });
+});
+
+describe('useSessionStream 分页加载与 rAF 流式合并', () => {
+  it('首页带 range/hasMore/meta，loadOlder 向上翻页 prepend 且保持已有轮引用不变', async () => {
+    const page1 = {
+      version: 'v1',
+      entries: [
+        { type: 'user', uuid: 'u2', parentUuid: 'a1', message: { role: 'user', content: '第二问' } },
+        { type: 'assistant', uuid: 'a2', parentUuid: 'u2', message: { id: 'm2', role: 'assistant', content: [{ type: 'text', text: '第二答' }] } },
+      ],
+      hasMore: true,
+      range: { startLine: 5, endLine: 6, startTurn: 1, endTurn: 2, totalEntries: 4, totalTurns: 2 },
+      meta: {
+        cache: [
+          { id: 'm1', turn: 0, input: 10, create: 0, read: 90, rate: 90 },
+          { id: 'm2', turn: 1, input: 10, create: 0, read: 90, rate: 90 },
+        ],
+      },
+    };
+    const page2 = {
+      version: 'v1',
+      entries: [
+        { type: 'user', uuid: 'u1', parentUuid: null, message: { role: 'user', content: '第一问' } },
+        { type: 'assistant', uuid: 'a1', parentUuid: 'u1', message: { id: 'm1', role: 'assistant', content: [{ type: 'text', text: '第一答' }] } },
+      ],
+      hasMore: false,
+      range: { startLine: 1, endLine: 2, startTurn: 0, endTurn: 1, totalEntries: 4, totalTurns: 2 },
+    };
+    h.history.mockResolvedValueOnce(page1);
+    await show(SID);
+    expect(last!.hasMore).toBe(true);
+    expect(last!.conv.turnOffset).toBe(1);
+    expect(last!.conv.turns).toHaveLength(1);
+    expect(last!.conv.turns[0]!.id).toBe('t1');
+    expect(last!.conv.meta.cache).toHaveLength(2);
+    const keepTurn1 = last!.conv.turns[0]!;
+
+    h.history.mockResolvedValueOnce(page2);
+    const ok = await act(async () => lastLoadOlder!());
+    expect(ok).toBe(true);
+    expect(h.history).toHaveBeenLastCalledWith(SID, CWD, { limit: HISTORY_PAGE_LIMIT, before: 5 });
+    expect(last!.hasMore).toBe(false);
+    expect(last!.conv.turnOffset).toBeUndefined();
+    expect(last!.conv.turns.map((t) => t.id)).toEqual(['t0', 't1']);
+    expect(last!.conv.turns[1]).toBe(keepTurn1);
+  });
+
+  it('ensureLoaded 循环翻页直到目标轮出现', async () => {
+    h.history.mockResolvedValueOnce({
+      version: 'v1',
+      entries: [{ type: 'user', uuid: 'u2', message: { role: 'user', content: '二' } }],
+      hasMore: true,
+      range: { startLine: 3, endLine: 4, startTurn: 1, endTurn: 2, totalEntries: 4, totalTurns: 2 },
+    });
+    await show(SID);
+    h.history.mockResolvedValueOnce({
+      version: 'v1',
+      entries: [{ type: 'user', uuid: 'u1', message: { role: 'user', content: '一' } }],
+      hasMore: false,
+      range: { startLine: 1, endLine: 2, startTurn: 0, endTurn: 1, totalEntries: 4, totalTurns: 2 },
+    });
+    const ok = await act(async () => lastEnsureLoaded!((c) => (c.turnOffset ?? 0) <= 0));
+    expect(ok).toBe(true);
+    expect(last!.conv.turns.map((t) => t.id)).toEqual(['t0', 't1']);
+  });
+
+  it('同一帧内连续多条流式 event 经 rAF 合并为一次 commit，非 event 消息前先同步排空', async () => {
+    const rafQueue: FrameRequestCallback[] = [];
+    const origRaf = globalThis.requestAnimationFrame;
+    const origCancel = globalThis.cancelAnimationFrame;
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    }) as typeof requestAnimationFrame;
+    globalThis.cancelAnimationFrame = (() => {}) as typeof cancelAnimationFrame;
+    try {
+      h.history.mockResolvedValueOnce({ version: 'v1', entries });
+      await show(SID);
+      const baseRenders = renderCount;
+
+      emit({ t: 'event', sessionId: SID, e: { type: 'cosyee_user', id: 'u-live', text: '流式测试' } } as ServerMsg);
+      emit({ t: 'event', sessionId: SID, e: { type: 'stream_event', event: { type: 'message_start', message: { id: 'm-live' } } } } as ServerMsg);
+      emit({ t: 'event', sessionId: SID, e: { type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } } } } as ServerMsg);
+      emit({ t: 'event', sessionId: SID, e: { type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '你' } } } } as ServerMsg);
+      emit({ t: 'event', sessionId: SID, e: { type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '好' } } } } as ServerMsg);
+      emit({ t: 'event', sessionId: SID, e: { type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '世界' } } } } as ServerMsg);
+
+      // rAF 尚未触发，不应每次 delta 都提交渲染
+      expect(renderCount).toBe(baseRenders);
+      expect(rafQueue).toHaveLength(1);
+
+      act(() => { rafQueue.shift()!(16); });
+      expect(renderCount).toBe(baseRenders + 1);
+      expect(last!.conv.turns[1]!.answer).toBe('你好世界');
+
+      // 下一批 delta 紧跟一条 status：status 到达前同步排空 delta，保持顺序且不丢字
+      emit({ t: 'event', sessionId: SID, e: { type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '！' } } } } as ServerMsg);
+      emit({ t: 'status', sessionId: SID, status: 'idle' } as ServerMsg);
+      expect(last!.conv.turns[1]!.answer).toBe('你好世界！');
+      expect(last!.conv.turns[1]!.status).toBe('done');
+    } finally {
+      globalThis.requestAnimationFrame = origRaf;
+      globalThis.cancelAnimationFrame = origCancel;
+    }
   });
 });

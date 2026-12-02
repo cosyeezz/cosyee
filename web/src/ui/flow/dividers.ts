@@ -178,6 +178,7 @@ export function placeDividers(
   allTurns: readonly Turn[],
   groups: readonly TurnGroup[],
   dividers: readonly FlowDividerItem[],
+  turnOffset = 0,
 ): PlacedDividers {
   const beforeGroup: FlowDividerItem[][] = groups.map(() => []);
   const afterGroup: FlowDividerItem[][] = groups.map(() => []);
@@ -186,12 +187,13 @@ export function placeDividers(
 
   if (dividers.length === 0) return { beforeGroup, afterGroup, inGroup, trailing };
 
+  const offset = turnOffset > 0 ? turnOffset : 0;
   const idxByRef = new Map<Turn, number>();
   const idxById = new Map<string, number>();
   for (let i = 0; i < allTurns.length; i++) {
     const t = allTurns[i]!;
-    idxByRef.set(t, i);
-    idxById.set(t.id, i);
+    idxByRef.set(t, offset + i);
+    idxById.set(t.id, offset + i);
   }
 
   // 每组所覆盖的原始下标范围（parts 按时间递增），以及每个可见轮所在的组、在组内的序号与步骤起止
@@ -253,7 +255,7 @@ export function placeDividers(
 
   for (const d of dividers) {
     const n = d.anchor.turn;
-    if (!Number.isFinite(n) || n < 0) continue;
+    if (!Number.isFinite(n) || n < offset) continue;
     const h = home.get(n);
 
     if (d.anchor.pos === 'after' && h) {

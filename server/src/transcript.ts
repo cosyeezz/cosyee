@@ -1,7 +1,7 @@
 // 会话记录 jsonl 的纯函数：行解析、标题 / 活动时间提取、历史过滤。
 // 规则来自 spike/FINDINGS2.md（B2）。这里不做 IO，方便单测。
 import { StringDecoder } from 'node:string_decoder';
-import { stripHandoff, type SessionDetail } from '@cosyee/shared';
+import { cachePointOf, pushCachePoint, stripHandoff, type CachePoint, type CompactMark, type SessionDetail } from '@cosyee/shared';
 import { stripSkillBlock } from './skillMention.js';
 
 /** 去掉宿主附在用户消息里、只给模型看的部分（skill 正文、计划交接要求），还原用户原文 */
@@ -189,10 +189,22 @@ export function pickLastActive(lastTs: number | undefined, mtimeMs: number): num
 /** 保留的消息链类型；其余（attachment 里执行中送达的消息除外、api-request*、session-owner、queue-operation、prompt_snapshot 等）一律丢弃。 */
 const KEEP_CHAIN = new Set(['user', 'assistant', 'system']);
 const TITLE_TYPES = ['custom-title', 'agent-name', 'ai-title'];
-/** 在保留条目里剔除的字段（注入给模型的渲染文本、附件、发给 API 的工具入参副本）。 */
-const STRIP_FIELDS = ['rendered', 'renderedRole', 'attachment', 'wireToolInputs'];
 /** 含这些子类型的 system 条目带环境信息，丢弃。 */
 const DROP_SYSTEM_SUBTYPES = new Set(['session_context', 'prompt_snapshot']);
+/**
+ * 顶层白名单：仅保留前端 reducer / 分支回溯 / 子代理实际读取的字段。
+ * 外壳字段（slug、requestRef、requestId、permissionDecision、promptId、requestedModel、advisorModel、
+ * userType、version、gitBranch、entrypoint、sessionId、cwd、rendered、wireToolInputs 等）一律不下发。
+ */
+const ENTRY_KEEP = [
+  'type', 'uuid', 'parentUuid', 'logicalParentUuid', 'timestamp',
+  'sourceToolUseID', 'subtype', 'compactMetadata', 'compact_metadata', 'durationMs',
+  'point', 'window',
+] as const;
+/** 仅在值为 true 时保留的布尔标记（省略 false 可省掉每条重复的 "isSidechain":false 等） */
+const ENTRY_TRUE_FLAGS = ['isSidechain', 'isMeta', 'isCompactSummary', 'isApiErrorMessage'] as const;
+/** message 对象里前端实际使用的字段；其余（stop_reason、stop_sequence、diagnostics、container 等）不下发 */
+const MESSAGE_KEEP = ['id', 'role', 'model'] as const;
 /**
  * toolUseResult 是工具结果的结构化副本，内容已在 message.content 的 tool_result 里；
  * 前端只用它识别子代理（agentId / 后台启动），所以只留这些摘要字段。
@@ -280,6 +292,40 @@ function queuedPrompt(e: Json): Json | null {
   };
 }
 
+/** assistant 的 thinking 块剥掉加密签名 signature（前端不读，大会话可达数百 KB）；没有改动时返回原数组 */
+function stripThinkingSignatures(content: unknown[]): unknown[] {
+  let changed = false;
+  const out = content.map((c) => {
+    const b = c as Json;
+    if (!b || b.type !== 'thinking' || !('signature' in b)) return c;
+    changed = true;
+    const { signature: _sig, ...rest } = b;
+    return rest;
+  });
+  return changed ? out : content;
+}
+
+function slimMessage(raw: unknown, type: string, toolName: (id: string) => string | undefined): Json | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const src = raw as Json;
+  const msg: Json = {};
+  for (const k of MESSAGE_KEEP) if (k in src && src[k] !== undefined) msg[k] = src[k];
+  if (type === 'assistant' && src.usage && typeof src.usage === 'object') {
+    msg.usage = slimUsage(src.usage);
+  }
+  if ('content' in src) {
+    const c = src.content;
+    if (type === 'user') {
+      msg.content = typeof c === 'string' ? stripAdded(c) : Array.isArray(c) ? stripTextBlocks(dropImages(c, toolName)) : c;
+    } else if (type === 'assistant' && Array.isArray(c)) {
+      msg.content = stripThinkingSignatures(c);
+    } else {
+      msg.content = c;
+    }
+  }
+  return msg;
+}
+
 /**
  * 过滤一条原始条目；返回 null 表示丢弃。
  * toolName：tool_use id → 工具名（HistoryFilter 从前面的 assistant 条目里记下来），用于判断结果里的图片要不要保留。
@@ -288,33 +334,346 @@ export function filterEntry(e: Json, toolName: (id: string) => string | undefine
   if (e.type === 'attachment') return queuedPrompt(e);
   if (!KEEP_CHAIN.has(e.type)) return null;
   if (e.type === 'system' && DROP_SYSTEM_SUBTYPES.has(e.subtype)) return null;
-  const out: Json = { ...e };
-  for (const f of STRIP_FIELDS) delete out[f];
-  if ('toolUseResult' in out) {
-    const slim = slimToolResult(out.toolUseResult);
+  const out: Json = {};
+  for (const k of ENTRY_KEEP) if (k in e && e[k] !== undefined) out[k] = e[k];
+  for (const k of ENTRY_TRUE_FLAGS) if (e[k] === true) out[k] = true;
+  if ('toolUseResult' in e) {
+    const slim = slimToolResult(e.toolUseResult);
     if (slim) out.toolUseResult = slim;
-    else delete out.toolUseResult;
   }
-  if (out.type === 'assistant' && out.message?.usage && typeof out.message.usage === 'object') {
-    out.message = { ...out.message, usage: slimUsage(out.message.usage) };
-  }
-  if (out.type === 'user' && out.message?.content) {
-    const raw = out.message.content;
-    const content = typeof raw === 'string' ? stripAdded(raw) : Array.isArray(raw) ? stripTextBlocks(dropImages(raw, toolName)) : raw;
-    if (content !== out.message.content) out.message = { ...out.message, content };
+  if ('message' in e) {
+    const msg = slimMessage(e.message, e.type, toolName);
+    if (msg) out.message = msg;
   }
   return out;
 }
 
+export interface HistoryRange {
+  /** 本页第一条条目在原 jsonl 里的 1-based 行号（空页为 0） */
+  startLine: number;
+  /** 本页最后一条条目在原 jsonl 里的 1-based 行号（空页为 0） */
+  endLine: number;
+  /** 本页第一轮在全量活跃分支里的 0-based 轮次下标 */
+  startTurn: number;
+  /** 本页最后一轮之后（开区间）的 0-based 轮次下标 */
+  endTurn: number;
+  /** 全量活跃分支条目总数 */
+  totalEntries: number;
+  /** 全量活跃分支轮次总数 */
+  totalTurns: number;
+}
+
+export interface HistoryPageMeta {
+  cache?: CachePoint[];
+  compactions?: CompactMark[];
+}
+
+export interface HistoryPage {
+  entries: Json[];
+  hasMore: boolean;
+  range: HistoryRange;
+  meta?: HistoryPageMeta;
+}
+
+interface IndexedEntry {
+  line: number;
+  entry: Json;
+}
+
+export interface ParsedHistory {
+  active: IndexedEntry[];
+  /** 每个开轮条目在 active 里的下标（严格递增） */
+  turnOpeners: number[];
+  totalTurns: number;
+  meta: HistoryPageMeta;
+}
+
+const INTERRUPT_PREFIX = '[Request interrupted by user';
+const MAX_COMPACT_MARKS = 100;
+const NOISE_USER_RE = /^\s*<(?:bash-[\w-]+|local-command-[\w-]+|task-notification|system-reminder|tick|teammate-message|cross-session-message|(?:cosyee-)?delegate-notification|command-[\w-]+)[\s>]/;
+const CMD_NAME_RE = /<command-name>\s*([^<]*?)\s*<\/command-name>/;
+
+function entryUserText(content: unknown): string | null {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return null;
+  const parts: string[] = [];
+  for (const b of content) {
+    if (!b || typeof b !== 'object') continue;
+    const o = b as Json;
+    if (o.type === 'tool_result') return null;
+    if (o.type === 'text' && typeof o.text === 'string') parts.push(o.text);
+  }
+  return parts.join('\n');
+}
+
+function isRealPromptText(text: string): boolean {
+  const cmd = CMD_NAME_RE.exec(text);
+  if (cmd && cmd[1]) return true;
+  if (!text.trim() || NOISE_USER_RE.test(text)) return false;
+  return true;
+}
+
+/** 与前端 history.ts isUserPrompt 一致：用于 activeBranch 判断 rewind 分支起点 */
+function isBranchUserPrompt(e: Json): boolean {
+  if (e.type !== 'user' || e.isMeta === true || e.isCompactSummary === true) return false;
+  const text = entryUserText(e.message?.content);
+  if (text === null || text.startsWith(INTERRUPT_PREFIX)) return false;
+  return isRealPromptText(text);
+}
+
+/** 与前端 history.ts openTurn 条件一致：真实用户消息或执行中用户插话（不含委派完成通知） */
+function isTurnOpenerEntry(e: Json): boolean {
+  if (e.isSidechain === true) return false;
+  if (isBranchUserPrompt(e)) return true;
+  if (e.type === 'attachment') {
+    const a = e.attachment;
+    if (!a || typeof a !== 'object' || a.type !== 'queued_command' || a.commandMode !== 'prompt') return false;
+    const prompt = typeof a.prompt === 'string' ? a.prompt : entryUserText(a.prompt);
+    if (!prompt || prompt.includes('delegate-notification')) return false;
+    return isRealPromptText(prompt);
+  }
+  return false;
+}
+
+/**
+ * 服务端 rewind 活跃分支裁剪（与前端 web/src/core/reducer/history.ts activeBranch 规则完全一致）。
+ * 在分页切页前基于全量条目计算，避免半截历史误判或丢链。
+ */
+export function filterActiveBranch<T extends { entry: Json }>(items: T[]): T[] {
+  interface Node {
+    parent: string | null;
+    logical: string | null;
+    prompt: boolean;
+  }
+  const nodes = new Map<string, Node>();
+  let leaf: string | null = null;
+  for (const item of items) {
+    const raw = item.entry;
+    if (raw.isSidechain === true) continue;
+    const id = typeof raw.uuid === 'string' ? raw.uuid : '';
+    if (!id) continue;
+    nodes.set(id, {
+      parent: typeof raw.parentUuid === 'string' && raw.parentUuid ? raw.parentUuid : null,
+      logical: typeof raw.logicalParentUuid === 'string' && raw.logicalParentUuid ? raw.logicalParentUuid : null,
+      prompt: isBranchUserPrompt(raw),
+    });
+    leaf = id;
+  }
+  if (!leaf) return items;
+
+  const up = (n: Node): string | null | undefined => {
+    if (n.parent && nodes.has(n.parent)) return n.parent;
+    if (n.logical && nodes.has(n.logical)) return n.logical;
+    return n.parent ? undefined : null;
+  };
+
+  const chain = new Set<string>();
+  for (let cur: string | null = leaf; cur; ) {
+    if (chain.has(cur)) return items;
+    chain.add(cur);
+    const next = up(nodes.get(cur)!);
+    if (next === undefined) return items;
+    cur = next;
+  }
+  if (chain.size === nodes.size) return items;
+
+  const dead = new Map<string, boolean>();
+  const isDead = (id: string): boolean => {
+    const known = dead.get(id);
+    if (known !== undefined) return known;
+    const path: string[] = [];
+    let cur: string | null = id;
+    let verdict = false;
+    while (cur) {
+      const hit = dead.get(cur);
+      if (hit !== undefined) {
+        verdict = hit;
+        break;
+      }
+      if (chain.has(cur)) {
+        verdict = false;
+        break;
+      }
+      path.push(cur);
+      const node = nodes.get(cur)!;
+      const next = up(node);
+      if (next === undefined || next === null || path.length > nodes.size) {
+        verdict = node.prompt;
+        break;
+      }
+      if (chain.has(next)) {
+        verdict = node.prompt;
+        break;
+      }
+      cur = next;
+    }
+    for (const p of path) dead.set(p, verdict);
+    return verdict;
+  };
+
+  return items.filter((item) => {
+    const raw = item.entry;
+    if (raw.isSidechain === true) return true;
+    const id = typeof raw.uuid === 'string' ? raw.uuid : '';
+    return !id || !isDead(id);
+  });
+}
+
+const optNonNegNum = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null);
+
+function compactMarkOfEntry(raw: Json, turn: number, after: string | null, at: number): CompactMark | null {
+  const id = typeof raw.uuid === 'string' ? raw.uuid : '';
+  const md = raw.compactMetadata && typeof raw.compactMetadata === 'object'
+    ? (raw.compactMetadata as Json)
+    : raw.compact_metadata && typeof raw.compact_metadata === 'object'
+      ? (raw.compact_metadata as Json)
+      : null;
+  if (!id || !md) return null;
+  const pre = optNonNegNum(md.preTokens ?? md.pre_tokens);
+  if (pre === null) return null;
+  return {
+    id,
+    turn,
+    trigger: md.trigger === 'manual' ? 'manual' : 'auto',
+    pre,
+    post: optNonNegNum(md.postTokens ?? md.post_tokens),
+    durationMs: optNonNegNum(md.durationMs ?? md.duration_ms),
+    after,
+    at,
+  };
+}
+
+/** 从活跃分支计算每个轮次起点与全量 meta（cache / compactions），供分页接口直接切页与首屏返回 */
+function analyzeActive(active: IndexedEntry[]): ParsedHistory {
+  const turnOpeners: number[] = [];
+  const cache: CachePoint[] = [];
+  const compactions: CompactMark[] = [];
+  let hasCur = false;
+  let lastTs = 0;
+
+  for (let i = 0; i < active.length; i++) {
+    const raw = active[i]!.entry;
+    if (raw.isSidechain === true) continue;
+    const parsedTs = typeof raw.timestamp === 'string' ? Date.parse(raw.timestamp) : NaN;
+    const at = Number.isFinite(parsedTs) ? parsedTs : lastTs;
+    lastTs = at;
+
+    if (isTurnOpenerEntry(raw)) {
+      turnOpeners.push(i);
+      hasCur = true;
+      continue;
+    }
+    if (raw.type === 'assistant') {
+      if (raw.isApiErrorMessage === true || !hasCur) continue;
+      const p = cachePointOf(raw.message, turnOpeners.length - 1, at);
+      if (p) pushCachePoint(cache, p);
+    } else if (raw.type === 'system') {
+      if (raw.subtype === 'compact_boundary') {
+        const turnIdx = hasCur ? turnOpeners.length - 1 : Math.max(0, turnOpeners.length - 1);
+        const after = cache.length ? cache[cache.length - 1]!.id : null;
+        const m = compactMarkOfEntry(raw, turnIdx, after, at);
+        if (m && !compactions.some((x) => x.id === m.id)) {
+          compactions.push(m);
+          if (compactions.length > MAX_COMPACT_MARKS) compactions.splice(0, compactions.length - MAX_COMPACT_MARKS);
+        }
+      }
+    }
+  }
+
+  const meta: HistoryPageMeta = {};
+  if (cache.length) meta.cache = cache;
+  if (compactions.length) meta.compactions = compactions;
+  return { active, turnOpeners, totalTurns: turnOpeners.length, meta };
+}
+
+/** 按 limit + before（1-based 行号游标）切出一页，并向前回退对齐到轮次起点，保证不把一轮切碎 */
+export function sliceHistoryPage(parsed: ParsedHistory, opts: { limit: number; before?: number }): HistoryPage {
+  const { active, turnOpeners, totalTurns, meta } = parsed;
+  const limit = Math.max(1, Math.floor(opts.limit));
+  const before = opts.before;
+
+  // 找所有 line < before 的条目区间 [0, endIdx)
+  let endIdx = active.length;
+  if (before !== undefined) {
+    // active.line 严格递增，二分找第一个 line >= before
+    let lo = 0;
+    let hi = active.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (active[mid]!.line < before) lo = mid + 1;
+      else hi = mid;
+    }
+    endIdx = lo;
+  }
+
+  let startIdx = Math.max(0, endIdx - limit);
+  // 对齐到开轮条目，避免某轮被拦腰截断导致前端 fromHistory 丢弃半截 assistant/tool_result：
+  // 若向前回退会让本页超过 limit 且区间 (startIdx, endIdx) 内还有更近的完整开轮点，则向前收拢到该开轮点，
+  // 既保证绝不切碎一轮，又把单页体积控在 limit 以内；若落进最后一轮内则向前回退以保证至少返回完整一轮。
+  if (startIdx > 0 && startIdx < endIdx && turnOpeners.length > 0) {
+    let lo = 0;
+    let hi = turnOpeners.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (turnOpeners[mid]! <= startIdx) lo = mid + 1;
+      else hi = mid;
+    }
+    const prevOpener = lo > 0 ? turnOpeners[lo - 1]! : 0;
+    const nextOpener = lo < turnOpeners.length ? turnOpeners[lo]! : endIdx;
+    if (prevOpener === startIdx) {
+      startIdx = prevOpener;
+    } else if (endIdx - prevOpener > limit && nextOpener < endIdx) {
+      startIdx = nextOpener;
+    } else {
+      startIdx = prevOpener;
+    }
+  }
+
+  const countOpenersBefore = (idx: number): number => {
+    let lo = 0;
+    let hi = turnOpeners.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (turnOpeners[mid]! < idx) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  };
+
+  const slice = active.slice(startIdx, endIdx);
+  const startTurn = countOpenersBefore(startIdx);
+  const endTurn = countOpenersBefore(endIdx);
+  const range: HistoryRange = {
+    startLine: slice.length ? slice[0]!.line : 0,
+    endLine: slice.length ? slice[slice.length - 1]!.line : 0,
+    startTurn,
+    endTurn,
+    totalEntries: active.length,
+    totalTurns,
+  };
+
+  const page: HistoryPage = {
+    entries: slice.map((x) => x.entry),
+    hasMore: startIdx > 0,
+    range,
+  };
+  if (before === undefined && (meta.cache?.length || meta.compactions?.length)) {
+    page.meta = meta;
+  }
+  return page;
+}
+
 /** 累积器：逐行喂入，得到过滤后的条目（标题类只保留每种最后一条，放在末尾）。 */
 export class HistoryFilter {
-  private entries: Json[] = [];
+  private entries: IndexedEntry[] = [];
   private titles = new Map<string, Json>();
   /** tool_use id → 工具名 */
   private tools = new Map<string, string>();
   private toolName = (id: string): string | undefined => this.tools.get(id);
+  private lineSeq = 0;
 
-  push(line: string): void {
+  push(line: string, lineNo?: number): void {
+    const ln = lineNo ?? ++this.lineSeq;
     // 元数据行以 {"type":" 开头，可以不解析就判断类型，省掉大行的 JSON.parse
     const m = /^\{"type":"([A-Za-z0-9_-]+)"/.exec(line);
     if (m && !KEEP_CHAIN.has(m[1]!) && !TITLE_TYPES.includes(m[1]!) && !(m[1] === 'attachment' && line.includes('"queued_command"'))) return;
@@ -332,11 +691,17 @@ export class HistoryFilter {
       for (const c of e.message.content) if (c?.type === 'tool_use' && typeof c.id === 'string') this.tools.set(c.id, String(c.name));
     }
     const f = filterEntry(e, this.toolName);
-    if (f) this.entries.push(f);
+    if (f) this.entries.push({ line: ln, entry: f });
   }
 
   result(): Json[] {
-    return [...this.entries, ...TITLE_TYPES.map((t) => this.titles.get(t)).filter((x): x is Json => !!x)];
+    return [...this.entries.map((x) => x.entry), ...TITLE_TYPES.map((t) => this.titles.get(t)).filter((x): x is Json => !!x)];
+  }
+
+  /** 分页用：基于全量执行活跃分支裁剪并计算全量 meta（cache / compactions） */
+  parsed(): ParsedHistory {
+    const active = filterActiveBranch(this.entries.filter((x) => x.entry.isSidechain !== true));
+    return analyzeActive(active);
   }
 }
 
@@ -345,6 +710,13 @@ export function filterHistory(lines: string[]): Json[] {
   const f = new HistoryFilter();
   for (const l of lines) f.push(l);
   return f.result();
+}
+
+/** 过滤并按活跃分支切页（测试用）。 */
+export function filterHistoryPage(lines: string[], opts: { limit: number; before?: number }): HistoryPage {
+  const f = new HistoryFilter();
+  for (let i = 0; i < lines.length; i++) f.push(lines[i]!, i + 1);
+  return sliceHistoryPage(f.parsed(), opts);
 }
 
 // ───────────── 会话悬浮详情统计 ─────────────

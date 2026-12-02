@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { EvolveSummary, EvolveTarget } from '@cosyee/shared';
 import { api, socket } from '../../core/api';
+import { scheduleIdle } from '../../core/idle';
 import { isIssueList, isSummary } from './model';
 
 export interface EvolveFeed {
@@ -36,7 +37,7 @@ export function useEvolveFeed(): EvolveFeed {
         () => {}, // 接口还没有（404）或暂时失败：入口照常显示，面板里给空态
       );
     };
-    load();
+    const cancelIdle = scheduleIdle(load, { delayMs: 500, timeoutMs: 2500 });
     const off = socket.on((m) => {
       if (m.t !== 'evolve' || !isSummary(m.summary)) return;
       setSummary(m.summary);
@@ -47,6 +48,7 @@ export function useEvolveFeed(): EvolveFeed {
     const offReconnect = socket.onReconnect(load);
     return () => {
       alive = false;
+      cancelIdle();
       off();
       offReconnect();
     };

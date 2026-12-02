@@ -1,7 +1,6 @@
-// 创建编辑区里的标签 DOM（contenteditable=false 的内联元素）。图标用 <Icon> 渲染成静态标记。
-import { renderToStaticMarkup } from 'react-dom/server';
+// 创建编辑区里的标签 DOM（contenteditable=false 的内联元素）。图标通过轻量 SVG 序列化生成静态标记。
 import type { ChipKind } from '../../core/composer';
-import { Icon, type IconName } from '../icons/Icon';
+import { renderIconMarkup, type IconName } from '../icons/Icon';
 import { CHIP_CLASS, PENDING_ATTR, type ChipData } from './editorDom';
 
 export const CHIP_ICON: Record<ChipKind, IconName> = { file: 'file', img: 'image', folder: 'folder', el: 'pick', video: 'video' };
@@ -11,7 +10,7 @@ export function iconMarkup(kind: ChipKind, size = 14): string {
   const k = `${kind}:${size}`;
   let s = iconCache.get(k);
   if (s === undefined) {
-    s = renderToStaticMarkup(<Icon name={CHIP_ICON[kind]} size={size} />);
+    s = renderIconMarkup(CHIP_ICON[kind], size);
     iconCache.set(k, s);
   }
   return s;

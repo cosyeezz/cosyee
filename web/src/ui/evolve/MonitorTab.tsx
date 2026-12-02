@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { MonitorStats, MonitorToolStat, ToolCallRecord } from '@cosyee/shared';
 import { api } from '../../core/api';
+import { startVisibleInterval } from '../../core/visibility';
 import { Icon } from '../icons/Icon';
 import { ConfirmActionButton } from '../sidebar/ActionButtons';
 import { formatAbsoluteTime } from '../sidebar/formatTime';
@@ -47,9 +48,7 @@ export function MonitorTab({ active, rev, onJump, onNotice }: MonitorTabProps) {
 
   useEffect(() => {
     if (!active) return;
-    load();
-    const t = window.setInterval(load, POLL_MS);
-    return () => window.clearInterval(t);
+    return startVisibleInterval(load, POLL_MS, { immediate: true });
   }, [active, load, rev]);
 
   const kill = async (pids: number[]) => {

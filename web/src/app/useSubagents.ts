@@ -5,6 +5,7 @@ import {
   type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentState,
 } from '@cosyee/shared';
 import { api } from '../core/api';
+import { scheduleIdle } from '../core/idle';
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const isObj = (x: unknown): x is Record<string, unknown> => !!x && typeof x === 'object';
@@ -93,7 +94,14 @@ export function overlaySubagentState(
   };
 }
 
-export function useSubagents(flash: (msg: string) => void, cwd?: string | null, sessionId?: string | null) {
+export function useSubagents(
+  flash: (msg: string) => void,
+  cwd?: string | null,
+  sessionId?: string | null,
+  opts?: { enabled?: boolean; defer?: boolean },
+) {
+  const enabled = opts?.enabled ?? true;
+  const defer = opts?.defer ?? false;
   const [subagents, setSubagents] = useState<SubagentState | null>(null);
   const seqRef = useRef(0);
   /** 本窗口正在进行的保存 / 开关请求数：进行中时忽略外部广播触发的刷新，避免旧值盖掉乐观更新或废掉在途保存 */
@@ -143,8 +151,13 @@ export function useSubagents(flash: (msg: string) => void, cwd?: string | null, 
   }, []);
 
   useEffect(() => {
-    fetchSubagents();
-  }, [fetchSubagents]);
+    if (!enabled) return;
+    if (!defer) {
+      fetchSubagents();
+      return;
+    }
+    return scheduleIdle(fetchSubagents, { delayMs: 250, timeoutMs: 1800 });
+  }, [fetchSubagents, enabled, defer]);
 
   const rollback = useCallback((seq: number) => {
     querySubagents()

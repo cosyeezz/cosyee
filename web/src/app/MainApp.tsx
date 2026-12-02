@@ -7,6 +7,8 @@ import {
 } from '@cosyee/shared';
 import type { SpeechUsageView } from '@cosyee/shared';
 import { api, isTransientDisconnectError, socket } from '../core/api';
+import { scheduleIdle } from '../core/idle';
+import { isPageVisible, startVisibleInterval, useVisibleInterval } from '../core/visibility';
 import { DrainContext, IDLE_DRAIN_STATE, normalizeDrainState } from '../core/drain';
 import { DrainBanner } from '../ui/app/DrainBanner';
 import { upgradeToHttps } from '../core/speech/https';
@@ -27,25 +29,16 @@ import { Sidebar } from '../ui/sidebar/Sidebar';
 import { excludePinned, samePath } from '../ui/sidebar/sidebarUtil';
 import { WorkspaceMenu } from '../ui/sidebar/WorkspaceMenu';
 import { SessionHeader } from '../ui/header/SessionHeader';
-import { ContextPanel } from '../ui/context/ContextPanel';
 import type { ClaudeAccountModels, DelegateModelsEntry } from '../ui/context/Subagents';
-import { ChartRail } from '../ui/context/ChartRail';
 import type { Billing } from '../ui/context/UsageSection';
 import { isHiddenTurn } from '../ui/flow/format';
 import { scrollBehavior } from '../ui/flow/motion';
 import { ConversationView } from '../ui/flow/ConversationView';
 import type { SelectionSource } from '../ui/flow/SelectionToolbar';
 import { FlowSkeleton, useFlowSkeleton } from '../ui/flow/FlowSkeleton';
-import { SessionDock } from '../ui/flow/SessionDock';
-import { VideoJobs } from '../ui/video/VideoJobs';
-import { SubagentOverlay } from '../ui/flow/SubagentOverlay';
 import { FlowMetaContext, defaultSkillLoader, type FlowMeta } from '../ui/flow/flowContext';
 import { DelegateContext, type DelegateActions } from '../ui/flow/delegateContext';
 import { FilesContext, type FileOpenRequest, type FilesApi, type ImageOpenRequest } from '../ui/files/FileContext';
-import { FilePreview } from '../ui/files/FilePreview';
-import { ImageViewer } from '../ui/files/ImageViewer';
-import { BrowserPanel } from '../ui/browser/BrowserPanel';
-import { TerminalPanel } from '../ui/terminal/TerminalPanel';
 import { isBrowserToggle } from '../ui/browser/input';
 import { BROWSER_OPEN_EVENT, openExternal, openInPanel, type BrowserLink, type BrowserOpenDetail } from '../ui/browser/links';
 
@@ -53,7 +46,7 @@ import { BROWSER_OPEN_EVENT, openExternal, openInPanel, type BrowserLink, type B
 const GITHUB_URL = 'https://github.com/cosyeezz/cosyee';
 import { ALIVE_MS, browserWindowBridge, openChannel, parseMessage, popoutUrl } from '../ui/browser/popout';
 import { Icon } from '../ui/icons/Icon';
-import { PickerDialog, type PickerMode } from '../ui/files/PickerDialog';
+import type { PickerMode } from '../ui/files/PickerDialog';
 import {
   hasCosyeeTitlebar,
   installTitlebarTwoFaCompat,
@@ -63,6 +56,18 @@ import { hasPendingAutoCheckin, type CheckinOverview } from '../core/checkin/typ
 import { useToolboxPlacement, type ToolboxToolId } from '../core/toolbox/prefs';
 import { ToolboxMenu } from '../ui/toolbox/ToolboxMenu';
 
+const ContextPanel = lazy(() => import('../ui/context/ContextPanel').then((m) => ({ default: m.ContextPanel })));
+const ChartRail = lazy(() => import('../ui/context/ChartRail').then((m) => ({ default: m.ChartRail })));
+const SessionDock = lazy(() => import('../ui/flow/SessionDock').then((m) => ({ default: m.SessionDock })));
+const VideoJobs = lazy(() => import('../ui/video/VideoJobs').then((m) => ({ default: m.VideoJobs })));
+const SubagentOverlay = lazy(() => import('../ui/flow/SubagentOverlay').then((m) => ({ default: m.SubagentOverlay })));
+const FilePreview = lazy(() => import('../ui/files/FilePreview').then((m) => ({ default: m.FilePreview })));
+const ImageViewer = lazy(() => import('../ui/files/ImageViewer').then((m) => ({ default: m.ImageViewer })));
+const BrowserPanel = lazy(() => import('../ui/browser/BrowserPanel').then((m) => ({ default: m.BrowserPanel })));
+const TerminalPanel = lazy(() => import('../ui/terminal/TerminalPanel').then((m) => ({ default: m.TerminalPanel })));
+const PickerDialog = lazy(() => import('../ui/files/PickerDialog').then((m) => ({ default: m.PickerDialog })));
+const EvolvePanel = lazy(() => import('../ui/evolve/EvolvePanel').then((m) => ({ default: m.EvolvePanel })));
+const PromptPanel = lazy(() => import('../ui/prompt/PromptPanel').then((m) => ({ default: m.PromptPanel })));
 const TwoFactorPanel = lazy(() => import('../ui/twofa/TwoFactorPanel'));
 const CheckinPanel = lazy(() => import('../ui/checkin/CheckinPanel'));
 const TailnetPanel = lazy(() => import('../ui/tailnet/TailnetPanel'));
@@ -73,10 +78,9 @@ const EntityPreview = lazy(() => import('../ui/preview/EntityPreview').then((m) 
 import { Composer, type ComposerHandle } from '../ui/composer/Composer';
 import { writeSessionDraft } from '../ui/composer/draft';
 import { rewriteEvolve, withLocalCommands } from '../ui/composer/slash';
-import { EvolvePanel } from '../ui/evolve/EvolvePanel';
 import { TransferNotice } from '../ui/transfer/TransferNotice';
 import { useEvolveFeed } from '../ui/evolve/useEvolveFeed';
-import { PromptPanel } from '../ui/prompt/PromptPanel';
+import { BootSkeleton, ContextSkeleton } from './BootSkeleton';
 import { runStartInNewSession } from './startInNewSession';
 import { useSessionStream } from './useSessionStream';
 import { useSubagents } from './useSubagents';
@@ -152,8 +156,12 @@ export function MainApp() {
   /** 启动时置顶 / 工作空间是否已读完（决定「启动先打开哪个会话」要等什么） */
   const [pinsLoaded, setPinsLoaded] = useState(false);
   const [wsLoaded, setWsLoaded] = useState(false);
+  /** 启动时的选择（含异步核对上次会话是否还在）已做完：之后才允许「自动打开第一个」 */
+  const [startupDone, setStartupDone] = useState(false);
   /** 打开的会话。cwd 是它所属的工作空间：从「置顶」点开别的工作空间的会话时，不改变当前工作空间与列表 */
   const [sel, setSel] = useState<{ id: string; cwd: string; fresh: boolean } | null>(null);
+  const selRef = useRef(sel);
+  selRef.current = sel;
   const [account, setAccount] = useState<Account | null>(null);
   /** 账号信息有变化但不整页刷新（并行模式下切换新会话用的账号、改模式、移除账号等）时递增：额度、账号菜单、模式开关重新读取 */
   const [accountVersion, setAccountVersion] = useState(0);
@@ -217,11 +225,7 @@ export function MainApp() {
   const poppedRef = useRef(false);
   poppedRef.current = popped;
   const browserChRef = useRef<BroadcastChannel | null>(null);
-  useEffect(() => {
-    if (!popped) return;
-    const t = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(t);
-  }, [popped]);
+  useVisibleInterval(() => setNow(Date.now()), 1000, popped);
   const openPopout = useCallback(
     (link: string | null) => {
       if (!browserBridge) return;
@@ -405,17 +409,21 @@ export function MainApp() {
     return () => window.removeEventListener('cosyee:speech-usage', openUsage);
   }, []);
   useEffect(() => {
+    if (!boot) return;
     let alive = true;
     const poll = () => {
       api.speechUsage().then((v) => alive && setSpeechUsageDot(v.anyStopped), () => {});
     };
-    poll();
-    const t = window.setInterval(poll, 5 * 60_000);
+    const cancelIdle = scheduleIdle(() => {
+      if (isPageVisible()) poll();
+    }, { delayMs: 600, timeoutMs: 2500 });
+    const stopPoll = startVisibleInterval(poll, 5 * 60_000);
     return () => {
       alive = false;
-      window.clearInterval(t);
+      cancelIdle();
+      stopPoll();
     };
-  }, []);
+  }, [boot]);
 
   const toggleFiles = useCallback(() => {
     setFilesLoaded(true);
@@ -464,14 +472,17 @@ export function MainApp() {
     [toggleTwoFa, toggleCheckin, toggleTailnet, toggleSpeechUsage, toggleFiles],
   );
 
-  // 启动时静默拉一次签到缓存状态，用于顶栏 / 工具箱上的未签警告点
+  // 启动空闲后静默拉一次签到缓存状态，用于顶栏 / 工具箱上的未签警告点（不占首屏关键路径）
   useEffect(() => {
+    if (!boot) return;
     let cancelled = false;
-    api.checkinStatus(false)
-      .then((data) => { if (!cancelled) setCheckinOverview(data); })
-      .catch(() => {});
-    return () => { cancelled = true; };
-  }, []);
+    const cancelIdle = scheduleIdle(() => {
+      api.checkinStatus(false)
+        .then((data) => { if (!cancelled) setCheckinOverview(data); })
+        .catch(() => {});
+    }, { delayMs: 600, timeoutMs: 2500 });
+    return () => { cancelled = true; cancelIdle(); };
+  }, [boot]);
 
   const [hasTitlebar, setHasTitlebar] = useState(() => hasCosyeeTitlebar());
   useEffect(() => {
@@ -532,7 +543,7 @@ export function MainApp() {
   }, []);
   /** 当前打开的会话所属的目录（没有打开会话时就是当前工作空间） */
   const selCwd = sel?.cwd ?? cwd;
-  const { view, patch } = useSessionStream(sel?.id ?? null, selCwd, sel?.fresh ?? false);
+  const { view, patch, loadOlder, ensureLoaded } = useSessionStream(sel?.id ?? null, selCwd, sel?.fresh ?? false);
 
   const viewTurnsRef = useRef<readonly Turn[]>([]);
   viewTurnsRef.current = view?.conv.turns ?? [];
@@ -570,67 +581,55 @@ export function MainApp() {
     window.setTimeout(() => setNotice((n) => (n === msg ? null : n)), 4000);
   }, []);
 
-  // 子代理（全局 + 按当前工作区读取项目级代理类型 + 带当前会话 id 判断是否仍用旧设置）：老服务端没有这个接口时不显示这一节
+  // 子代理（全局 + 按当前工作区读取项目级代理类型 + 带当前会话 id 判断是否仍用旧设置）：
+  // 等首屏启动选会话完成并在空闲后再拉，避免启动前用 cwd=null 多打一次请求且不占首屏关键路径
   const activeSessionId = sel && !isDraft(sel) ? sel.id : null;
-  const { subagents, refreshSubagents, applySubagentState } = useSubagents(flash, selCwd, activeSessionId);
+  const { subagents, refreshSubagents, applySubagentState } = useSubagents(flash, selCwd, activeSessionId, {
+    enabled: !!boot && startupDone,
+    defer: true,
+  });
 
   // ───────────── 启动 ─────────────
-
-  useEffect(() => {
-    api.bootstrap()
-      .then((b) => {
-        if (b.httpsUrl) void upgradeToHttps(b.httpsUrl);
-        setBoot(b);
-        setConfig(b.defaults);
-        startSocket();
-        return Promise.all([
-          api.workspaces().then(setWsState).finally(() => setWsLoaded(true)),
-          api.account().then(setAccount).catch(() => setAccount(null)),
-        ]);
-      })
-      .catch((e) => setFatal(errText(e)));
-  }, []);
 
   const cwdRef = useRef(cwd);
   cwdRef.current = cwd;
   const wsListRef = useRef(wsState.list);
   wsListRef.current = wsState.list;
+  const sessionMapRef = useRef(sessionMap);
+  sessionMapRef.current = sessionMap;
   /** 当前 sessions 列表属于哪个工作空间（用来判断列表是否已为当前工作空间加载完） */
   const sessionsFor = useRef<string | null>(null);
   /** 启动 / 切换工作空间后还没有做过“自动打开第一个会话”；点“新会话”后置 false，避免覆盖用户的选择 */
   const autoPick = useRef(true);
   /** 请求序号（每个工作空间各一个）：并发的重读只接受最后一次发出的结果，避免较早的旧结果后到把新数据覆盖掉 */
   const sessionsSeq = useRef(new Map<string, number>());
+  /** 在途的 /api/sessions 请求（按 pathKey），供启动恢复上次会话直接复用，避免重复请求 */
+  const sessionsInflight = useRef(new Map<string, Promise<SessionSummary[] | null>>());
+  /** 启动时为上次会话提前发起 loadSessions 的目录，用来避免 workspaces 回来后再重复请求一次 */
+  const preloadedCwdRef = useRef<string | null>(null);
   const pinsSeq = useRef(0);
-  const loadSessions = useCallback((dir: string | null) => {
-    if (!dir) return;
+  const loadSessions = useCallback((dir: string | null): Promise<SessionSummary[] | null> => {
+    if (!dir) return Promise.resolve(null);
     const key = pathKey(dir);
     const seq = (sessionsSeq.current.get(key) ?? 0) + 1;
     sessionsSeq.current.set(key, seq);
-    api.sessions(dir).then((list) => {
-      if (sessionsSeq.current.get(key) !== seq) return;
+    const p = api.sessions(dir).then((list) => {
+      if (sessionsSeq.current.get(key) !== seq) return list;
       if (samePath(cwdRef.current, dir)) sessionsFor.current = dir;
       setSessionMap((m) => ({ ...m, [key]: list }));
+      return list;
     }).catch((e) => {
-      if (isTransientDisconnectError(e, wsConnectedRef.current)) return;
-      // 别的工作空间读不出来（比如文件夹已被删）不打扰用户，只在当前工作空间出错时提示
-      if (samePath(cwdRef.current, dir)) flash(`读取会话列表失败：${errText(e)}`);
+      if (!isTransientDisconnectError(e, wsConnectedRef.current)) {
+        // 别的工作空间读不出来（比如文件夹已被删）不打扰用户，只在当前工作空间出错时提示
+        if (samePath(cwdRef.current, dir)) flash(`读取会话列表失败：${errText(e)}`);
+      }
+      return null;
+    }).finally(() => {
+      if (sessionsSeq.current.get(key) === seq) sessionsInflight.current.delete(key);
     });
+    sessionsInflight.current.set(key, p);
+    return p;
   }, [flash]);
-
-  useEffect(() => { loadSessions(cwd); }, [cwd, loadSessions]);
-
-  // 工作空间列表变化（启动读完、新增）后，把其余工作空间的会话也读进来
-  const wsPaths = wsState.list.map((w) => w.path).join('\n');
-  useEffect(() => {
-    for (const w of wsListRef.current) if (!samePath(w.path, cwdRef.current)) loadSessions(w.path);
-  }, [wsPaths, loadSessions]);
-
-  // 分支跟着「打开的会话」走（置顶里别的工作空间的会话也要显示它自己的分支）
-  useEffect(() => {
-    setBranch(null);
-    if (selCwd) api.git(selCwd).then((r) => setBranch(r.branch)).catch(() => setBranch(null));
-  }, [selCwd]);
 
   const loadPins = useCallback(() => {
     const seq = ++pinsSeq.current;
@@ -648,6 +647,68 @@ export function MainApp() {
         if (!isTransientDisconnectError(e, wsConnectedRef.current)) flash(`读取已删除列表失败：${errText(e)}`);
       });
   }, [flash]);
+
+  // 首屏并发启动：bootstrap / workspaces / account / pins / deleted / WebSocket 同时发起；
+  // 若本地记着上次会话，同时预拉该会话的列表与 history，消除串行等待链
+  useEffect(() => {
+    const last = readLastSession();
+    startSocket();
+    if (last && !last.draft) {
+      api.prefetchHistory(last.id, last.cwd);
+    }
+    if (last?.cwd) {
+      preloadedCwdRef.current = last.cwd;
+      void loadSessions(last.cwd);
+    }
+    api.bootstrap()
+      .then((b) => {
+        if (b.httpsUrl) void upgradeToHttps(b.httpsUrl);
+        setBoot(b);
+        if (!selRef.current) setConfig(b.defaults);
+      })
+      .catch((e) => setFatal(errText(e)));
+    api.workspaces()
+      .then(setWsState, (e) => setFatal(errText(e)))
+      .finally(() => setWsLoaded(true));
+    api.account().then(setAccount).catch(() => setAccount(null));
+    loadPins();
+    loadDeleted();
+  }, [loadSessions, loadPins, loadDeleted]);
+
+  useEffect(() => {
+    if (!cwd) return;
+    if (preloadedCwdRef.current && samePath(preloadedCwdRef.current, cwd)) {
+      preloadedCwdRef.current = null;
+      const key = pathKey(cwd);
+      if (sessionMapRef.current[key]) {
+        sessionsFor.current = cwd;
+        return;
+      }
+      if (sessionsInflight.current.has(key)) return;
+    }
+    void loadSessions(cwd);
+  }, [cwd, loadSessions]);
+
+  // 工作空间列表变化（启动读完、新增）后，把其余工作空间的会话也读进来
+  const wsPaths = wsState.list.map((w) => w.path).join('\n');
+  useEffect(() => {
+    for (const w of wsListRef.current) {
+      if (samePath(w.path, cwdRef.current)) continue;
+      const key = pathKey(w.path);
+      if (preloadedCwdRef.current && samePath(preloadedCwdRef.current, w.path)) {
+        preloadedCwdRef.current = null;
+        if (sessionMapRef.current[key] || sessionsInflight.current.has(key)) continue;
+      }
+      void loadSessions(w.path);
+    }
+  }, [wsPaths, loadSessions]);
+
+  // 分支跟着「打开的会话」走（置顶里别的工作空间的会话也要显示它自己的分支）
+  useEffect(() => {
+    setBranch(null);
+    if (selCwd) api.git(selCwd).then((r) => setBranch(r.branch)).catch(() => setBranch(null));
+  }, [selCwd]);
+
   /** 置顶 / 删除 / 恢复之类的操作之后：三块数据一起重读 */
   const refreshSidebar = useCallback(() => {
     loadSessions(cwdRef.current);
@@ -655,13 +716,6 @@ export function MainApp() {
     loadPins();
     loadDeleted();
   }, [loadSessions, loadPins, loadDeleted]);
-
-  // 启动后读一次置顶与已删除
-  useEffect(() => {
-    if (!boot) return;
-    loadPins();
-    loadDeleted();
-  }, [boot, loadPins, loadDeleted]);
 
   // 全局消息：会话列表刷新（任何工作空间的变化都可能影响置顶里的行）、侧栏整体刷新、账号切换、错误提示
   useEffect(() => socket.on((m) => {
@@ -850,10 +904,6 @@ export function MainApp() {
   // （置顶可来自任何工作空间，先切到它所属的工作空间）；都没有走下面的老逻辑。
   // 只在启动时做一次；之后用户主动切换工作空间仍打开该工作空间列表里的第一个
   const startupPick = useRef(true);
-  /** 启动时的选择（含异步核对上次会话是否还在）已做完：之后才允许「自动打开第一个」 */
-  const [startupDone, setStartupDone] = useState(false);
-  const selRef = useRef(sel);
-  selRef.current = sel;
   const selectSessionRef = useRef(selectSession);
   selectSessionRef.current = selectSession;
   useEffect(() => {
@@ -891,16 +941,28 @@ export function MainApp() {
       setSel(draftSel(last.cwd));
       return finish();
     }
-    // 核对会话还在（没被删除）再打开，否则会打开一个读不出记录的空会话
-    api.sessions(last.cwd)
-      .then((list) => list.find((s) => s.id === last.id) ?? null, () => null)
-      .then((hit) => {
-        if (selRef.current) return finish(); // 核对期间用户已经自己选了
-        if (!hit) return openFirstPin();
-        autoPick.current = false;
-        selectSessionRef.current(hit.id, hit.cwd ?? last.cwd, hit);
-        finish();
-      });
+    const selectHit = (hit: SessionSummary | null) => {
+      if (selRef.current) return finish(); // 核对期间用户已经自己选了
+      if (!hit) return openFirstPin();
+      autoPick.current = false;
+      selectSessionRef.current(hit.id, hit.cwd ?? last.cwd, hit);
+      finish();
+    };
+    // 优先复用已加载或在途的会话列表核对上次会话是否存在，避免重复发一次 /api/sessions；找不到时再回退原请求
+    const key = pathKey(last.cwd);
+    const cachedHit = sessionMapRef.current[key]?.find((s) => s.id === last.id) ?? null;
+    if (cachedHit) {
+      selectHit(cachedHit);
+      return;
+    }
+    const inflight = sessionsInflight.current.get(key);
+    const verify = inflight
+      ? inflight.then((list) => {
+          const hit = list?.find((s) => s.id === last.id) ?? null;
+          return hit ?? api.sessions(last.cwd).then((l) => l.find((s) => s.id === last.id) ?? null, () => null);
+        })
+      : api.sessions(last.cwd).then((list) => list.find((s) => s.id === last.id) ?? null, () => null);
+    void verify.then(selectHit);
   }, [boot, pins, pinsLoaded, wsLoaded, cwd, wsState.list]);
 
   // 启动 / 切换工作空间后，列表加载完且没有选中会话时，自动打开列表（显示顺序）里的第一个
@@ -1251,39 +1313,55 @@ export function MainApp() {
       .catch(() => {});
   }, []);
   const selKey = sel?.id ?? null;
+  const viewLoading = !!view?.loading;
   useEffect(() => {
-    if (!running) loadToolStats();
-  }, [selKey, running, loadToolStats]);
+    if (!boot || !startupDone || running || viewLoading) return;
+    return scheduleIdle(loadToolStats, { delayMs: 200, timeoutMs: 1500 });
+  }, [boot, startupDone, selKey, running, viewLoading, loadToolStats]);
 
-  // 花费：价格表（服务端定期从官方页面更新，取不到用内置表）只取一次
+  // 花费：价格表（服务端定期从官方页面更新，取不到用内置表）只取一次；已有内置表兜底，推迟到空闲拉取
   const [pricing, setPricing] = useState<PriceTable>(BUILTIN_PRICES);
   useEffect(() => {
-    api.getPricing().then(setPricing).catch(() => {});
-  }, []);
-  // 子代理的花费与完整 token 用量快照由服务端读记录算好：换会话、一轮结束时重取（记下是哪个会话的，切走后不串到别的会话上）
+    if (!boot) return;
+    return scheduleIdle(() => {
+      api.getPricing().then(setPricing).catch(() => {});
+    }, { delayMs: 400, timeoutMs: 2000 });
+  }, [boot]);
+  // 子代理的花费与完整 token 用量快照由服务端读记录算好：换会话、一轮结束时重取（记下是哪个会话的，切走后不串到别的会话上）；
+  // 等会话历史加载完并在空闲后拉取，不与 /api/history 抢首屏带宽
   const [subCosts, setSubCosts] = useState<{ id: string; items: SubagentCost[] } | null>(null);
   const [sessionUsage, setSessionUsage] = useState<{ id: string; data: SessionUsage | null } | null>(null);
   const subCostSeq = useRef(0);
   const subCostCwd = sel && !isDraft(sel) ? sel.cwd : null;
   useEffect(() => {
-    if (!selKey || !subCostCwd || running) return;
+    if (!boot || !selKey || !subCostCwd || running || viewLoading) return;
     const seq = ++subCostSeq.current;
-    api.subagentCosts(selKey, subCostCwd)
-      .then((r) => { if (seq === subCostSeq.current) setSubCosts({ id: selKey, items: r.items }); })
-      .catch(() => { if (seq === subCostSeq.current) setSubCosts({ id: selKey, items: [] }); });
-    api.sessionUsage(selKey, subCostCwd)
-      .then((data) => { if (seq === subCostSeq.current) setSessionUsage({ id: selKey, data }); })
-      .catch(() => { if (seq === subCostSeq.current) setSessionUsage({ id: selKey, data: null }); });
-  }, [selKey, subCostCwd, running]);
-  // 计费方式：会话用的账号是 API 账号（官方 / 第三方地址）还是订阅账号
+    return scheduleIdle(() => {
+      api.subagentCosts(selKey, subCostCwd)
+        .then((r) => { if (seq === subCostSeq.current) setSubCosts({ id: selKey, items: r.items }); })
+        .catch(() => { if (seq === subCostSeq.current) setSubCosts({ id: selKey, items: [] }); });
+      api.sessionUsage(selKey, subCostCwd)
+        .then((data) => { if (seq === subCostSeq.current) setSessionUsage({ id: selKey, data }); })
+        .catch(() => { if (seq === subCostSeq.current) setSessionUsage({ id: selKey, data: null }); });
+    }, { delayMs: 200, timeoutMs: 1500 });
+  }, [boot, selKey, subCostCwd, running, viewLoading]);
+  // 计费方式：会话用的账号是 API 账号（官方 / 第三方地址）还是订阅账号；首屏推迟到空闲后拉取，后续账号变更立即重读
   const [accounts, setAccounts] = useState<AccountList | null>(null);
   useEffect(() => {
+    if (!boot) return;
     let alive = true;
-    api.accounts()
-      .then((r) => { if (alive) setAccounts(r && Array.isArray(r.list) ? r : null); })
-      .catch(() => { if (alive) setAccounts(null); });
-    return () => { alive = false; };
-  }, [accountVersion]);
+    const load = () => {
+      api.accounts()
+        .then((r) => { if (alive) setAccounts(r && Array.isArray(r.list) ? r : null); })
+        .catch(() => { if (alive) setAccounts(null); });
+    };
+    if (accountVersion > 0) {
+      load();
+      return () => { alive = false; };
+    }
+    const cancelIdle = scheduleIdle(load, { delayMs: 150, timeoutMs: 1500 });
+    return () => { alive = false; cancelIdle(); };
+  }, [boot, accountVersion]);
   /** 会话用的账号：并行模式下是绑定的那个，否则是当前账号 */
   const sessionAccount = useMemo(() => {
     const list = accounts?.list ?? [];
@@ -1313,10 +1391,12 @@ export function MainApp() {
   useEffect(() => {
     if (!modelAccount) return;
     let alive = true;
-    api.cliModels({ account: modelAccount })
-      .then((r) => { if (alive) storeModels(modelAccount, r); })
-      .catch(() => {});
-    return () => { alive = false; };
+    const cancelIdle = scheduleIdle(() => {
+      api.cliModels({ account: modelAccount })
+        .then((r) => { if (alive) storeModels(modelAccount, r); })
+        .catch(() => {});
+    }, { delayMs: 300, timeoutMs: 2000 });
+    return () => { alive = false; cancelIdle(); };
   }, [modelAccount, accountVersion, storeModels]);
   const modelList = useMemo(
     () => (modelAccount ? modelLists.current.get(modelAccount)?.models ?? null : null),
@@ -1386,11 +1466,9 @@ export function MainApp() {
         }
       });
   }, []);
-  // 点花费图的柱子：滚到会话流里的这一轮，并短暂高亮
-  const jumpToTurn = useCallback((index: number) => {
-    const t = view?.conv.turns[index];
-    if (!t) return;
-    const id = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(t.id) : t.id;
+  // 点花费图的柱子：滚到会话流里的这一轮，并短暂高亮；若该轮尚未加载（分页模式），先按需向上加载到位
+  const scrollAndFlashTurn = useCallback((turnId: string) => {
+    const id = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(turnId) : turnId;
     const el = document.querySelector<HTMLElement>(`.cz-app__flow .cz-flow__item[data-turn-id~="${id}"]`);
     if (!el) return;
     if (narrow) setDrawer(null);
@@ -1399,12 +1477,46 @@ export function MainApp() {
     void el.offsetWidth;
     el.classList.add('is-flash');
     window.setTimeout(() => el.classList.remove('is-flash'), 1400);
-  }, [view, narrow]);
-  // 点已发出回复图标：跳到回复消息所在轮
+  }, [narrow]);
+  const jumpToTurn = useCallback((index: number) => {
+    const offset = view?.conv.turnOffset ?? 0;
+    const localIdx = index - offset;
+    const t = localIdx >= 0 ? view?.conv.turns[localIdx] : undefined;
+    if (t) {
+      scrollAndFlashTurn(t.id);
+      return;
+    }
+    if (!view?.hasMore) return;
+    void ensureLoaded((c) => (c.turnOffset ?? 0) <= index).then((ok) => {
+      if (!ok) return;
+      requestAnimationFrame(() => scrollAndFlashTurn(`t${index}`));
+    });
+  }, [view, ensureLoaded, scrollAndFlashTurn]);
+  // 点已发出回复图标：跳到回复消息所在轮（若未加载则先按需加载）
   const onJumpReply = useCallback((replyMsgId: string) => {
-    const idx = view?.conv.turns.findIndex((t) => t.userId === replyMsgId || t.id === replyMsgId) ?? -1;
-    if (idx >= 0) jumpToTurn(idx);
-  }, [view, jumpToTurn]);
+    const found = view?.conv.turns.find((t) => t.userId === replyMsgId || t.id === replyMsgId);
+    if (found) {
+      scrollAndFlashTurn(found.id);
+      return;
+    }
+    if (!view?.hasMore) return;
+    void ensureLoaded((c) => c.turns.some((t) => t.userId === replyMsgId || t.id === replyMsgId)).then((ok) => {
+      if (!ok) return;
+      requestAnimationFrame(() => {
+        const hit = viewTurnsRef.current.find((t) => t.userId === replyMsgId || t.id === replyMsgId);
+        if (hit) scrollAndFlashTurn(hit.id);
+      });
+    });
+  }, [view, ensureLoaded, scrollAndFlashTurn]);
+  // 反向跳到被引用原文：若原文轮次尚未加载，按需向上加载
+  const onEnsureSource = useCallback(
+    (source: ReplySource) => ensureLoaded((c) => c.turns.some((t) => t.userId === source.msgId || t.id === source.msgId)),
+    [ensureLoaded],
+  );
+  // 双击 Esc 打开回退列表时，若还有更早页则后台补全全部轮次
+  const onOpenRewind = useCallback(() => {
+    if (view?.hasMore) void ensureLoaded(() => false);
+  }, [view?.hasMore, ensureLoaded]);
 
   // 打开已有会话时后端若没有缓存（例如刚重启），自动采集一次，不用再点「刷新」；
   // 新会话草稿也自动采集（后端用 --session-id 拉起探测进程），这样发第一条消息前就能调整 skill / MCP。
@@ -1613,6 +1725,56 @@ export function MainApp() {
       .finally(refreshSidebar);
   }, [refreshSidebar, flash]);
 
+  // 侧栏回调稳定化：通过 ref 读取最新闭包，避免 MainApp 随 WS 流重渲染时破坏 Sidebar / SessionRow 的 memo
+  const sidebarActionsRef = useRef({
+    narrow,
+    closeDrawer,
+    newSession,
+    selectSession,
+    togglePin,
+    deleteSession,
+    restoreSession,
+    purgeSession,
+    deleteSessions,
+    restoreSessions,
+    purgeSessions,
+  });
+  sidebarActionsRef.current = {
+    narrow,
+    closeDrawer,
+    newSession,
+    selectSession,
+    togglePin,
+    deleteSession,
+    restoreSession,
+    purgeSession,
+    deleteSessions,
+    restoreSessions,
+    purgeSessions,
+  };
+  const onSidebarNewSession = useCallback(() => {
+    const a = sidebarActionsRef.current;
+    if (a.narrow) a.closeDrawer();
+    a.newSession();
+  }, []);
+  const onSidebarCollapse = useCallback(() => {
+    const a = sidebarActionsRef.current;
+    if (a.narrow) a.closeDrawer();
+    else setCollapsed(true);
+  }, []);
+  const onSidebarSelectSession = useCallback((id: string) => {
+    const a = sidebarActionsRef.current;
+    if (a.narrow) a.closeDrawer();
+    a.selectSession(id);
+  }, []);
+  const onSidebarTogglePin = useCallback((s: SessionSummary) => sidebarActionsRef.current.togglePin(s), []);
+  const onSidebarDeleteSession = useCallback((s: SessionSummary) => sidebarActionsRef.current.deleteSession(s), []);
+  const onSidebarRestoreSession = useCallback((id: string) => sidebarActionsRef.current.restoreSession(id), []);
+  const onSidebarPurgeSession = useCallback((id: string) => sidebarActionsRef.current.purgeSession(id), []);
+  const onSidebarDeleteSessions = useCallback((dir: string, ids: string[]) => sidebarActionsRef.current.deleteSessions(dir, ids), []);
+  const onSidebarRestoreSessions = useCallback((ids: string[]) => sidebarActionsRef.current.restoreSessions(ids), []);
+  const onSidebarPurgeSessions = useCallback((ids: string[]) => sidebarActionsRef.current.purgeSessions(ids), []);
+
   const moveWorkspaceTop = useCallback((path: string) => {
     api.moveWorkspaceTop(path)
       .then((r) => setWsState((w) => ({ ...w, list: r.list })))
@@ -1692,7 +1854,13 @@ export function MainApp() {
     if (!recId || !sel) return;
     let alive = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let paused = false;
     const load = () => {
+      if (!alive) return;
+      if (!isPageVisible()) {
+        paused = true;
+        return;
+      }
       api.subagent(sel.id, recId, sel.cwd)
         .then(({ entries }) => {
           const run = liveRunRef.current;
@@ -1707,12 +1875,33 @@ export function MainApp() {
             effort: subagentEffortFromHistory(entries),
             route: delegateRouteFromHistory(entries),
           });
-          if (run.status === 'running' && recordFuller(run, hist.turn)) timer = setTimeout(load, 1500);
+          if (run.status === 'running' && recordFuller(run, hist.turn)) {
+            if (isPageVisible()) timer = setTimeout(load, 1500);
+            else paused = true;
+          }
         })
         .catch(() => { /* 没有过程记录（旧的委派）就只显示结果 */ });
     };
+    const onVis = () => {
+      if (!alive) return;
+      if (document.hidden) {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+          paused = true;
+        }
+      } else if (paused) {
+        paused = false;
+        load();
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
     load();
-    return () => { alive = false; clearTimeout(timer); };
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVis);
+    };
   }, [recId, sel?.id, sel?.cwd, liveRun?.status]);
 
   const overlayRun = useMemo(() => {
@@ -1846,6 +2035,31 @@ export function MainApp() {
     };
   }, []);
 
+  // 懒加载面板锁存：首次需要展示时再下载 chunk 并保持挂载（保留退场动画与状态）
+  const ctxVisible = narrow ? drawer === 'right' : !ctxCollapsed;
+  const [ctxLoaded, setCtxLoaded] = useState(ctxVisible);
+  if (ctxVisible && !ctxLoaded) setCtxLoaded(true);
+
+  const chartRailWant = ctxCollapsed && !narrow && (!!overlayUsage || (!!sel && view?.id === sel.id && (view.conv.meta.cache?.length ?? 0) > 0));
+  const [chartRailLoaded, setChartRailLoaded] = useState(false);
+  if (chartRailWant && !chartRailLoaded) setChartRailLoaded(true);
+
+  const termWant = termPrefs.open && !!selCwd;
+  const [termLoaded, setTermLoaded] = useState(false);
+  if (termWant && !termLoaded) setTermLoaded(true);
+
+  const hasPrompts = (view?.prompts?.length ?? 0) > 0;
+  const [promptLoaded, setPromptLoaded] = useState(false);
+  if (hasPrompts && !promptLoaded) setPromptLoaded(true);
+
+  const [subOverlayLoaded, setSubOverlayLoaded] = useState(false);
+  if (overlayRun && !subOverlayLoaded) setSubOverlayLoaded(true);
+
+  const hasDockActivity = useMemo(
+    () => turns.some((t) => t.subagents.length > 0 || t.steps.length > 0),
+    [turns],
+  );
+
   // ───────────── 渲染 ─────────────
 
   if (fatal) {
@@ -1855,7 +2069,15 @@ export function MainApp() {
       </div>
     );
   }
-  if (!boot) return <div className="cz-app__fatal">正在连接…</div>;
+  if (!boot) {
+    return (
+      <BootSkeleton
+        narrow={narrow}
+        sidebarCollapsed={collapsed}
+        contextCollapsed={ctxCollapsed}
+      />
+    );
+  }
 
   const showWorkspacePicker = !sel || isDraft(sel);
 
@@ -1895,11 +2117,22 @@ export function MainApp() {
             stop={view?.stop ?? null}
             onRetryNow={onRetryNow}
             onRetryCancel={onRetryCancel}
+            hasMore={view?.hasMore ?? false}
+            loadingMore={view?.loadingMore ?? false}
+            onLoadMore={loadOlder}
+            turnOffset={view?.conv.turnOffset ?? 0}
+            onEnsureSource={onEnsureSource}
             footer={
-              // 会话活动区（子代理 / 技能 / MCP）放在会话流末尾，跟着内容一起滚动
+              // 会话活动区（子代理 / 技能 / MCP）与视频任务放在会话流末尾，按需加载
               <>
-                <SessionDock turns={turns} sessionKey={sel?.id ?? null} onOpenSubagent={onOpenSubagent} />
-                <VideoJobs sessionKey={sel?.id ?? null} />
+                {hasDockActivity && (
+                  <Suspense fallback={null}>
+                    <SessionDock turns={turns} sessionKey={sel?.id ?? null} onOpenSubagent={onOpenSubagent} />
+                  </Suspense>
+                )}
+                <Suspense fallback={null}>
+                  <VideoJobs sessionKey={sel?.id ?? null} />
+                </Suspense>
               </>
             }
           />
@@ -1916,31 +2149,39 @@ export function MainApp() {
         onSelectSession={selectSession}
       />
       {/* 上下文栏收起时右侧留白里浮出上下文占用和几张图（留白够宽才出现）；窄屏用抽屉，不显示 */}
-      <ChartRail
-        open={ctxCollapsed && !narrow}
-        usage={overlayUsage}
-        cache={sel && view?.id === sel.id ? view.conv.meta.cache : undefined}
-        turns={sel && view?.id === sel.id ? view.conv.turns : undefined}
-        compactions={sel && view?.id === sel.id ? view.conv.meta.compactions : undefined}
-        subCosts={sel && subCosts?.id === sel.id ? subCosts.items : null}
-        subagents={subagents?.config ?? null}
-        subagentAccounts={subagents?.accounts}
-        accounts={accounts?.list}
-        pricing={pricing}
-        model={sel && view?.id === sel.id ? view.conv.meta.model : undefined}
-        billing={billing}
-        onJumpTurn={jumpToTurn}
-      />
+      {chartRailLoaded && (
+        <Suspense fallback={null}>
+          <ChartRail
+            open={ctxCollapsed && !narrow}
+            usage={overlayUsage}
+            cache={sel && view?.id === sel.id ? view.conv.meta.cache : undefined}
+            turns={sel && view?.id === sel.id ? view.conv.turns : undefined}
+            compactions={sel && view?.id === sel.id ? view.conv.meta.compactions : undefined}
+            subCosts={sel && subCosts?.id === sel.id ? subCosts.items : null}
+            subagents={subagents?.config ?? null}
+            subagentAccounts={subagents?.accounts}
+            accounts={accounts?.list}
+            pricing={pricing}
+            model={sel && view?.id === sel.id ? view.conv.meta.model : undefined}
+            billing={billing}
+            onJumpTurn={jumpToTurn}
+          />
+        </Suspense>
+      )}
       <DrainBanner state={drainState} hidden={!wsConnected} />
       {!wsConnected && <div className="cz-app__notice cz-app__notice--warn" role="status">连接已断开，正在重连…</div>}
       {notice && <div className="cz-app__notice" role="status">{notice}</div>}
       <div className="cz-app__composer" ref={composerWrapRef}>
-        {/* 一直挂着：空了以后自己先播完退场再消失 */}
-        <PromptPanel
-          items={view?.prompts ?? NO_PROMPTS}
-          onReply={onPromptReply}
-          onHandoff={onPlanHandoff}
-        />
+        {/* 首次出现待处理请求后再加载并保持挂载，空了以后自己先播完退场再消失 */}
+        {promptLoaded && (
+          <Suspense fallback={null}>
+            <PromptPanel
+              items={view?.prompts ?? NO_PROMPTS}
+              onReply={onPromptReply}
+              onHandoff={onPlanHandoff}
+            />
+          </Suspense>
+        )}
         <CallBar
           state={callState}
           needsAttention={!!view?.prompts?.length}
@@ -1964,6 +2205,7 @@ export function MainApp() {
           onQueueCancel={onQueueCancel}
           rewindTargets={rewindTargets}
           onRewind={onRewind}
+          onOpenRewind={onOpenRewind}
           onInterrupt={onInterrupt}
           running={running}
           onCall={onCall}
@@ -2165,16 +2407,16 @@ export function MainApp() {
             account={account}
             accountVersion={accountVersion}
             remote={boot?.remote ?? false}
-            onNewSession={narrow ? () => { closeDrawer(); newSession(); } : newSession}
-            onCollapse={narrow ? closeDrawer : () => setCollapsed(true)}
-            onSelectSession={narrow ? (id: string) => { closeDrawer(); selectSession(id); } : selectSession}
-            onTogglePin={togglePin}
-            onDeleteSession={deleteSession}
-            onRestoreSession={restoreSession}
-            onPurgeSession={purgeSession}
-            onDeleteSessions={deleteSessions}
-            onRestoreSessions={restoreSessions}
-            onPurgeSessions={purgeSessions}
+            onNewSession={onSidebarNewSession}
+            onCollapse={onSidebarCollapse}
+            onSelectSession={onSidebarSelectSession}
+            onTogglePin={onSidebarTogglePin}
+            onDeleteSession={onSidebarDeleteSession}
+            onRestoreSession={onSidebarRestoreSession}
+            onPurgeSession={onSidebarPurgeSession}
+            onDeleteSessions={onSidebarDeleteSessions}
+            onRestoreSessions={onSidebarRestoreSessions}
+            onPurgeSessions={onSidebarPurgeSessions}
           />
         }
         header={selCwd ? (
@@ -2189,102 +2431,118 @@ export function MainApp() {
           />
         ) : null}
         main={main}
-        bottom={
-          <TerminalPanel
-            open={termPrefs.open && !!selCwd}
-            root={selCwd}
-            height={termPrefs.height}
-            onHeightChange={setTermHeight}
-            onClose={closeTerminal}
-            onOpenSystemTerminal={filesApi?.terminal}
-          />
-        }
-        context={
-          <ContextPanel
-            usage={overlayUsage}
-            cache={sel && view?.id === sel.id ? view.conv.meta.cache : undefined}
-            turns={sel && view?.id === sel.id ? view.conv.turns : undefined}
-            toolStats={toolStats}
-            loading={ctxLoading}
-            onRefresh={onRefreshContext}
-            onCompact={compact}
-            onCompactWindow={setCompactWindow}
-            compactDisabled={!sel || isDraft(sel) || running}
-            onCollapse={narrow ? closeDrawer : () => setCtxCollapsed(true)}
-            onSkillMode={setSkillMode}
-            onSkillModes={setSkillModes}
-            onSkillRemove={removeSkill}
-            onSkillReveal={remote ? undefined : revealSkill}
-            onOpenSkill={onOpenSkill}
-            tools={sel && view?.id === sel.id ? view.conv.meta.tools : undefined}
-            onToolToggle={toggleTool}
-            onOpenTool={onOpenTool}
-            onMcpToggle={toggleMcp}
-            mcpBusy={mcpBusy}
-            compactions={sel && view?.id === sel.id ? view.conv.meta.compactions : undefined}
-            cliCost={sel && view?.id === sel.id ? view.conv.meta.cliCost : undefined}
-            model={sel && view?.id === sel.id ? view.conv.meta.model : undefined}
-            subCosts={sel && subCosts?.id === sel.id ? subCosts.items : null}
-            sessionUsage={sel && sessionUsage?.id === sel.id ? sessionUsage.data : null}
-            pricing={pricing}
-            billing={billing}
+        bottom={termLoaded ? (
+          <Suspense fallback={termWant ? <div style={{ height: termPrefs.height }} /> : null}>
+            <TerminalPanel
+              open={termWant}
+              root={selCwd}
+              height={termPrefs.height}
+              onHeightChange={setTermHeight}
+              onClose={closeTerminal}
+              onOpenSystemTerminal={filesApi?.terminal}
+            />
+          </Suspense>
+        ) : null}
+        context={ctxLoaded ? (
+          <Suspense fallback={<ContextSkeleton />}>
+            <ContextPanel
+              usage={overlayUsage}
+              cache={sel && view?.id === sel.id ? view.conv.meta.cache : undefined}
+              turns={sel && view?.id === sel.id ? view.conv.turns : undefined}
+              toolStats={toolStats}
+              loading={ctxLoading}
+              onRefresh={onRefreshContext}
+              onCompact={compact}
+              onCompactWindow={setCompactWindow}
+              compactDisabled={!sel || isDraft(sel) || running}
+              onCollapse={narrow ? closeDrawer : () => setCtxCollapsed(true)}
+              onSkillMode={setSkillMode}
+              onSkillModes={setSkillModes}
+              onSkillRemove={removeSkill}
+              onSkillReveal={remote ? undefined : revealSkill}
+              onOpenSkill={onOpenSkill}
+              tools={sel && view?.id === sel.id ? view.conv.meta.tools : undefined}
+              onToolToggle={toggleTool}
+              onOpenTool={onOpenTool}
+              onMcpToggle={toggleMcp}
+              mcpBusy={mcpBusy}
+              compactions={sel && view?.id === sel.id ? view.conv.meta.compactions : undefined}
+              cliCost={sel && view?.id === sel.id ? view.conv.meta.cliCost : undefined}
+              model={sel && view?.id === sel.id ? view.conv.meta.model : undefined}
+              subCosts={sel && subCosts?.id === sel.id ? subCosts.items : null}
+              sessionUsage={sel && sessionUsage?.id === sel.id ? sessionUsage.data : null}
+              pricing={pricing}
+              billing={billing}
+              accounts={accounts?.list}
+              onJumpTurn={jumpToTurn}
+              onOpenSubagent={onOpenSubagent}
+              subagents={toolDraft.overlayState && {
+                state: toolDraft.overlayState,
+                onChange: toolDraft.setSubagents,
+                modelList,
+                modelMap,
+                claudeModels: claudeSubagentModels,
+                onLoadClaudeModels: loadClaudeModels,
+                delegateModels,
+                onLoadDelegateModels: loadDelegateModels,
+                sessionAgents: sel && view?.id === sel.id ? view.conv.meta.agents : undefined,
+                onToggleAgent: toggleAgent,
+                onStartInNewSession: startInNewSession,
+              }}
+              toolDraft={{
+                dirty: toolDraft.dirty,
+                busy: toolDraft.busy,
+                hasEnable: toolDraft.hasEnable,
+                onCommit: onCommitToolDraft,
+                onCancel: toolDraft.cancel,
+                onApplySession: activeSessionId ? onApplySessionProfile : undefined,
+              }}
+              evolve={{
+                summary: evolveFeed.summary,
+                onOpen: () => openEvolve(),
+                onToggle: toggleEvolve,
+              }}
+            />
+          </Suspense>
+        ) : null}
+      />
+      {webPick && (
+        <Suspense fallback={null}>
+          <PickerDialog mode={webPick.mode} title={webPick.title} onDone={finishWebPick} />
+        </Suspense>
+      )}
+      {subOverlayLoaded && (
+        <Suspense fallback={null}>
+          <SubagentOverlay
+            run={overlayRun}
+            onClose={closeSub}
+            subagents={subagents?.config ?? null}
+            subagentAccounts={subagents?.accounts}
             accounts={accounts?.list}
-            onJumpTurn={jumpToTurn}
-            onOpenSubagent={onOpenSubagent}
-            subagents={toolDraft.overlayState && {
-              state: toolDraft.overlayState,
-              onChange: toolDraft.setSubagents,
-              modelList,
-              modelMap,
-              claudeModels: claudeSubagentModels,
-              onLoadClaudeModels: loadClaudeModels,
-              delegateModels,
-              onLoadDelegateModels: loadDelegateModels,
-              sessionAgents: sel && view?.id === sel.id ? view.conv.meta.agents : undefined,
-              onToggleAgent: toggleAgent,
-              onStartInNewSession: startInNewSession,
-            }}
-            toolDraft={{
-              dirty: toolDraft.dirty,
-              busy: toolDraft.busy,
-              hasEnable: toolDraft.hasEnable,
-              onCommit: onCommitToolDraft,
-              onCancel: toolDraft.cancel,
-              onApplySession: activeSessionId ? onApplySessionProfile : undefined,
-            }}
-            evolve={{
-              summary: evolveFeed.summary,
-              onOpen: () => openEvolve(),
-              onToggle: toggleEvolve,
-            }}
+            sessionBilling={billing}
+            pricing={pricing}
+            cliCost={sel && view?.id === sel.id ? view.conv.meta.cliCost : undefined}
+            modelMap={modelMap}
+            delegates={view?.delegates ?? NO_JOBS}
+            onDelegateStop={onDelegateStop}
           />
-        }
-      />
-      {webPick && <PickerDialog mode={webPick.mode} title={webPick.title} onDone={finishWebPick} />}
-      <SubagentOverlay
-        run={overlayRun}
-        onClose={closeSub}
-        subagents={subagents?.config ?? null}
-        subagentAccounts={subagents?.accounts}
-        accounts={accounts?.list}
-        sessionBilling={billing}
-        pricing={pricing}
-        cliCost={sel && view?.id === sel.id ? view.conv.meta.cliCost : undefined}
-        modelMap={modelMap}
-        delegates={view?.delegates ?? NO_JOBS}
-        onDelegateStop={onDelegateStop}
-      />
+        </Suspense>
+      )}
       {preview && selId && selDir && (
-        <FilePreview session={selId} cwd={selDir} path={preview.path} line={preview.line} nonce={preview.nonce} onClose={closePreview} />
+        <Suspense fallback={null}>
+          <FilePreview session={selId} cwd={selDir} path={preview.path} line={preview.line} nonce={preview.nonce} onClose={closePreview} />
+        </Suspense>
       )}
       {imageViewer && (
-        <ImageViewer
-          key={imageViewer.nonce}
-          paths={imageViewer.paths}
-          initialIndex={imageViewer.index}
-          opener={imageViewer.opener}
-          onClose={closeImage}
-        />
+        <Suspense fallback={null}>
+          <ImageViewer
+            key={imageViewer.nonce}
+            paths={imageViewer.paths}
+            initialIndex={imageViewer.index}
+            opener={imageViewer.opener}
+            onClose={closeImage}
+          />
+        </Suspense>
       )}
       {entity && (
         <Suspense fallback={null}>
@@ -2306,16 +2564,22 @@ export function MainApp() {
           />
         </Suspense>
       )}
-      {browserOpen && <BrowserPanel onClose={closeBrowser} onPick={onBrowserPick} link={browserLink} onPopout={browserBridge ? popOut : undefined} />}
+      {browserOpen && (
+        <Suspense fallback={null}>
+          <BrowserPanel onClose={closeBrowser} onPick={onBrowserPick} link={browserLink} onPopout={browserBridge ? popOut : undefined} />
+        </Suspense>
+      )}
       {evolveOpen && (
-        <EvolvePanel
-          summary={evolveFeed.summary}
-          rev={evolveFeed.rev}
-          focusTarget={evolveOpen.target}
-          onClose={closeEvolve}
-          onJumpSession={jumpToSession}
-          onStartInNewSession={startInNewSession}
-        />
+        <Suspense fallback={null}>
+          <EvolvePanel
+            summary={evolveFeed.summary}
+            rev={evolveFeed.rev}
+            focusTarget={evolveOpen.target}
+            onClose={closeEvolve}
+            onJumpSession={jumpToSession}
+            onStartInNewSession={startInNewSession}
+          />
+        </Suspense>
       )}
       <ToolboxMenu
         open={toolboxOpen}

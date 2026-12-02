@@ -3,9 +3,14 @@
 // 只缓存进程不在跑的会话（在跑的会话文件一直在变，缓存不会命中）。
 import type { ConvState } from './reducer';
 
+/** 首页默认拉取的最近条目数（服务端会向前回退对齐到轮次起点，通常 < 250KB） */
+export const HISTORY_PAGE_LIMIT = 120;
+
 interface Entry {
   version: string;
   conv: ConvState;
+  hasMore: boolean;
+  startLine: number;
 }
 
 /** 最多缓存几个会话（大会话的状态可能有几十 MB，不宜多） */
@@ -25,10 +30,16 @@ export function getHistory(cwd: string, id: string): Entry | undefined {
   return e;
 }
 
-export function putHistory(cwd: string, id: string, version: string, conv: ConvState): void {
+export function putHistory(
+  cwd: string,
+  id: string,
+  version: string,
+  conv: ConvState,
+  page?: { hasMore?: boolean; startLine?: number },
+): void {
   const k = keyOf(cwd, id);
   cache.delete(k);
-  cache.set(k, { version, conv });
+  cache.set(k, { version, conv, hasMore: page?.hasMore === true, startLine: page?.startLine ?? 0 });
   while (cache.size > MAX) cache.delete(cache.keys().next().value!);
 }
 

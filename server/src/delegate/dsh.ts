@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isFile } from '../claude/bin.js';
+import { cachedBinLookup, isFile } from '../claude/bin.js';
 
 /** 未登录时给用户 / 模型看的提示 */
 export const DSH_NOT_LOGGED_IN = 'DeepSeek Harness 尚未登录：请先在左下角账号菜单「管理账号」里添加 DeepSeek 账号或 API Key，再重试。';
@@ -136,16 +136,19 @@ export function resolveDshInfo(env: NodeJS.ProcessEnv = process.env, o: DshResol
     }
     return bin ? { binJs: bin, rawPath: override, installKind: 'custom' } : null;
   }
-  const shim = searchShim(splitPath(env, platform), platform);
-  if (shim) {
-    const bin = binFromShim(shim);
-    if (bin) return { binJs: bin, rawPath: shim, installKind: 'npm' };
-  }
-  for (const root of globalRoots(env, platform, home)) {
-    const bin = binFromPackageRoot(path.join(root, '@deepseek-ai', 'dsh'));
-    if (bin) return { binJs: bin, rawPath: bin, installKind: 'npm' };
-  }
-  return null;
+  const key = `${platform}\0${home}\0${env.APPDATA ?? ''}\0${env.PATH ?? env.Path ?? ''}`;
+  return cachedBinLookup('dsh', key, (i) => [i.binJs, path.join(path.dirname(path.dirname(i.binJs)), 'package.json')], () => {
+    const shim = searchShim(splitPath(env, platform), platform);
+    if (shim) {
+      const bin = binFromShim(shim);
+      if (bin) return { binJs: bin, rawPath: shim, installKind: 'npm' };
+    }
+    for (const root of globalRoots(env, platform, home)) {
+      const bin = binFromPackageRoot(path.join(root, '@deepseek-ai', 'dsh'));
+      if (bin) return { binJs: bin, rawPath: bin, installKind: 'npm' };
+    }
+    return null;
+  });
 }
 
 let cache: { key: string; at: number; info: DshInfo | null } | null = null;
@@ -227,11 +230,20 @@ export function dshNodeError(binJs: string, env: NodeJS.ProcessEnv = process.env
   return raw ? `DeepSeek Harness 需要 Node.js ${need} 以上，本机是 ${raw}` : `DeepSeek Harness 需要 Node.js ${need} 以上，没有找到可用的 node`;
 }
 
-/** 从包目录的 package.json 读版本（不起进程）；读不到返回 null */
+const dshPkgVersionCache = new Map<string, { mtimeMs: number; size: number; version: string | null }>();
+
+/** 从包目录的 package.json 读版本（按 path+mtime+size 缓存，不起进程）；读不到返回 null */
 export function readDshVersion(binJs: string): string | null {
+  const pkgPath = path.join(path.dirname(path.dirname(binJs)), 'package.json');
   try {
-    const pkg = JSON.parse(fs.readFileSync(path.join(path.dirname(path.dirname(binJs)), 'package.json'), 'utf8')) as { version?: unknown };
-    return typeof pkg.version === 'string' && /^\d+\.\d+\.\d+/.test(pkg.version) ? pkg.version : null;
+    const st = fs.statSync(pkgPath);
+    if (!st.isFile()) return null;
+    const hit = dshPkgVersionCache.get(pkgPath);
+    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.version;
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: unknown };
+    const version = typeof pkg.version === 'string' && /^\d+\.\d+\.\d+/.test(pkg.version) ? pkg.version : null;
+    dshPkgVersionCache.set(pkgPath, { mtimeMs: st.mtimeMs, size: st.size, version });
+    return version;
   } catch {
     return null;
   }

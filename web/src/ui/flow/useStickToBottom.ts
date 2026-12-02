@@ -8,8 +8,10 @@ const PIN_MS = 900;
 export interface StickControls {
   /** 滚到底部并恢复贴底（即使平滑滚动过程中内容还在增长也会跟上） */
   pinToBottom: (behavior?: ScrollBehavior) => void;
-  /** 正在贴底时立刻同步滚到底（在 layout effect 里调用：内容刚提交、还没绘制，不等下一帧的 ResizeObserver） */
+  /** 正在贴底且内容高度实际变化时立刻同步滚到底 */
   followIfStuck: () => void;
+  /** 暂停贴底（例如向上翻页 prepend 更早消息前，避免 ResizeObserver / followIfStuck 把视口拉回底部） */
+  pauseStick: () => void;
 }
 
 /**
@@ -19,6 +21,7 @@ export interface StickControls {
 export function useStickToBottom(scrollRef: RefObject<HTMLElement>, contentRef: RefObject<HTMLElement>): StickControls {
   const stick = useRef(true);
   const pinUntil = useRef(0);
+  const lastScrollHeight = useRef(0);
 
   useEffect(() => {
     const sc = scrollRef.current;
@@ -26,8 +29,11 @@ export function useStickToBottom(scrollRef: RefObject<HTMLElement>, contentRef: 
     if (!sc || !ct) return;
 
     let lastTop = sc.scrollTop;
+    let lastObservedHeight = -1;
     const toBottom = () => {
-      sc.scrollTop = sc.scrollHeight;
+      const sh = sc.scrollHeight;
+      lastScrollHeight.current = sh;
+      sc.scrollTop = sh;
       lastTop = sc.scrollTop;
     };
     const onScroll = () => {
@@ -60,7 +66,10 @@ export function useStickToBottom(scrollRef: RefObject<HTMLElement>, contentRef: 
     sc.addEventListener('scroll', onScroll, { passive: true });
     sc.addEventListener('wheel', onWheel, { passive: true });
     sc.addEventListener('keydown', onKey);
-    const ro = new ResizeObserver(() => {
+    const ro = new ResizeObserver((entries) => {
+      const h = entries[0]?.borderBoxSize?.[0]?.blockSize ?? entries[0]?.contentRect?.height ?? ct.offsetHeight;
+      if (h === lastObservedHeight) return;
+      lastObservedHeight = h;
       if (stick.current) toBottom();
     });
     // 量边框盒：内容列用 padding-bottom 给浮在上面的输入框 / 面板让位，展开面板只改 padding，内容盒不变
@@ -80,6 +89,7 @@ export function useStickToBottom(scrollRef: RefObject<HTMLElement>, contentRef: 
       if (!sc) return;
       stick.current = true;
       pinUntil.current = behavior === 'smooth' ? Date.now() + PIN_MS : 0;
+      lastScrollHeight.current = sc.scrollHeight;
       if (typeof sc.scrollTo === 'function') sc.scrollTo({ top: sc.scrollHeight, behavior });
       else sc.scrollTop = sc.scrollHeight;
     },
@@ -88,8 +98,17 @@ export function useStickToBottom(scrollRef: RefObject<HTMLElement>, contentRef: 
 
   const followIfStuck = useCallback(() => {
     const sc = scrollRef.current;
-    if (sc && stick.current) sc.scrollTop = sc.scrollHeight;
+    if (!sc || !stick.current) return;
+    const sh = sc.scrollHeight;
+    if (sh === lastScrollHeight.current) return;
+    lastScrollHeight.current = sh;
+    sc.scrollTop = sh;
   }, [scrollRef]);
 
-  return { pinToBottom, followIfStuck };
+  const pauseStick = useCallback(() => {
+    stick.current = false;
+    pinUntil.current = 0;
+  }, []);
+
+  return { pinToBottom, followIfStuck, pauseStick };
 }

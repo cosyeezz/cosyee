@@ -6,6 +6,7 @@ import {
   DETAIL_TEXT_MAX,
   LineSplitter,
   filterHistory,
+  filterHistoryPage,
   mergeScans,
   newScan,
   parseLine,
@@ -246,6 +247,137 @@ describe('历史过滤', () => {
     expect(e).not.toHaveProperty('rendered');
     expect(e).not.toHaveProperty('renderedRole');
     expect(e).not.toHaveProperty('attachment');
+  });
+
+  it('剥离未使用的外壳字段、message 冗余字段与 thinking.signature', () => {
+    const line = JSON.stringify({
+      type: 'assistant',
+      uuid: 'a1',
+      parentUuid: 'u1',
+      timestamp: '2026-01-01T00:00:01Z',
+      isSidechain: false,
+      sessionId: 'S1',
+      cwd: 'F:\\Cosyee',
+      slug: 'some-slug',
+      permissionDecision: 'allow',
+      requestRef: 'req-1',
+      requestId: 'rid-1',
+      promptId: 'pid-1',
+      requestedModel: 'claude-sonnet-5-5',
+      advisorModel: 'claude-opus-5-5',
+      userType: 'external',
+      version: '2.1.0',
+      gitBranch: 'main',
+      message: {
+        id: 'm1',
+        role: 'assistant',
+        model: 'claude-sonnet-5-5',
+        type: 'message',
+        stop_reason: 'end_turn',
+        stop_sequence: null,
+        diagnostics: { a: 1 },
+        content: [
+          { type: 'thinking', thinking: 'hmm', signature: 'BASE64_SIG_DATA' },
+          { type: 'text', text: 'hello' },
+        ],
+      },
+    });
+    const [e] = filterHistory([line]);
+    expect(e).toEqual({
+      type: 'assistant',
+      uuid: 'a1',
+      parentUuid: 'u1',
+      timestamp: '2026-01-01T00:00:01Z',
+      message: {
+        id: 'm1',
+        role: 'assistant',
+        model: 'claude-sonnet-5-5',
+        content: [
+          { type: 'thinking', thinking: 'hmm' },
+          { type: 'text', text: 'hello' },
+        ],
+      },
+    });
+  });
+});
+
+describe('历史分页与活跃分支裁剪', () => {
+  const j = (o: object) => JSON.stringify(o);
+  const user = (uuid: string, parentUuid: string | null, content: string, ts: string) =>
+    j({ type: 'user', uuid, parentUuid, timestamp: ts, message: { role: 'user', content } });
+  const asst = (uuid: string, parentUuid: string, id: string, text: string, ts: string, input = 100, read = 900) =>
+    j({
+      type: 'assistant',
+      uuid,
+      parentUuid,
+      timestamp: ts,
+      message: {
+        id,
+        role: 'assistant',
+        model: 'claude-sonnet-5-5',
+        content: [{ type: 'text', text }],
+        usage: { input_tokens: input, cache_read_input_tokens: read, output_tokens: 10 },
+      },
+    });
+
+  it('分页前基于全量裁剪 rewind 废弃分支，且按轮次起点对齐切页，逐页拼回与全量一致', () => {
+    const lines = [
+      user('u1', null, '第一问', '2026-01-01T00:00:00Z'),
+      asst('a1', 'u1', 'm1', '第一答', '2026-01-01T00:00:01Z'),
+      // 被 rewind 废弃的旧支
+      user('u2-dead', 'a1', '废弃问', '2026-01-01T00:00:10Z'),
+      asst('a2-dead', 'u2-dead', 'm-dead', '废弃答', '2026-01-01T00:00:11Z'),
+      // 从 a1 继续的新支
+      user('u2', 'a1', '第二问', '2026-01-01T00:01:00Z'),
+      asst('a2a', 'u2', 'm2a', '第二答段1', '2026-01-01T00:01:01Z'),
+      asst('a2b', 'a2a', 'm2b', '第二答段2', '2026-01-01T00:01:02Z'),
+      j({
+        type: 'system',
+        subtype: 'compact_boundary',
+        uuid: 'cb1',
+        parentUuid: null,
+        logicalParentUuid: 'a2b',
+        timestamp: '2026-01-01T00:01:30Z',
+        compactMetadata: { trigger: 'auto', preTokens: 150000, postTokens: 20000, durationMs: 1200 },
+      }),
+      user('u3', 'cb1', '第三问', '2026-01-01T00:02:00Z'),
+      asst('a3', 'u3', 'm3', '第三答', '2026-01-01T00:02:01Z'),
+    ];
+
+    // limit=1 落到 a3，应向前回退对齐到 u3，包含完整第 3 轮；首页附带全量 meta（含第 1/2/3 轮 cache 与 compact）
+    const p1 = filterHistoryPage(lines, { limit: 1 });
+    expect(p1.entries.map((e) => e.uuid)).toEqual(['u3', 'a3']);
+    expect(p1.hasMore).toBe(true);
+    expect(p1.range).toEqual({
+      startLine: 9,
+      endLine: 10,
+      startTurn: 2,
+      endTurn: 3,
+      totalEntries: 8,
+      totalTurns: 3,
+    });
+    expect(p1.meta?.cache?.map((c) => [c.id, c.turn])).toEqual([['m1', 0], ['m2a', 1], ['m2b', 1], ['m3', 2]]);
+    expect(p1.meta?.compactions).toHaveLength(1);
+    expect(p1.meta?.compactions?.[0]?.turn).toBe(1);
+
+    // 翻上一页：before=9，limit=2 落在 a2b，向前回退对齐到 u2（跳过已裁剪的 u2-dead/a2-dead）
+    const p2 = filterHistoryPage(lines, { limit: 2, before: p1.range.startLine });
+    expect(p2.entries.map((e) => e.uuid)).toEqual(['u2', 'a2a', 'a2b', 'cb1']);
+    expect(p2.hasMore).toBe(true);
+    expect(p2.range.startTurn).toBe(1);
+    expect(p2.range.endTurn).toBe(2);
+    expect(p2.meta).toBeUndefined();
+
+    // 再翻上一页：before=5，拿到第一轮
+    const p3 = filterHistoryPage(lines, { limit: 2, before: p2.range.startLine });
+    expect(p3.entries.map((e) => e.uuid)).toEqual(['u1', 'a1']);
+    expect(p3.hasMore).toBe(false);
+    expect(p3.range.startTurn).toBe(0);
+    expect(p3.range.endTurn).toBe(1);
+
+    // 三页拼接与全量活跃分支完全一致
+    const combined = [...p3.entries, ...p2.entries, ...p1.entries].map((e) => e.uuid);
+    expect(combined).toEqual(['u1', 'a1', 'u2', 'a2a', 'a2b', 'cb1', 'u3', 'a3']);
   });
 });
 

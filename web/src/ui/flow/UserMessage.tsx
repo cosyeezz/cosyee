@@ -4,7 +4,7 @@ import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'r
 import { createPortal } from 'react-dom';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import rehypeHighlight from 'rehype-highlight';
+import { getHighlightPlugins, useHighlightVersion } from './highlight';
 import { isElementRef, type Attachment, type PreviewInfo, type ReplySource } from '@cosyee/shared';
 import { Icon, type IconName } from '../icons/Icon';
 import { parseQuotes } from '../../core/quote';
@@ -120,7 +120,6 @@ export const AttachmentTag = memo(function AttachmentTag({ attachment }: { attac
 });
 
 const remarkPlugins = [remarkGfm];
-const rehypePlugins: any[] = [[rehypeHighlight, { ignoreMissing: true }]];
 
 const INLINE_URL = /^https?:\/\/\S+$/i;
 
@@ -224,6 +223,9 @@ export const UserMessage = memo(function UserMessage({
   // 选中回复的消息（`> ` 引用开头，可有多段）：按段渲染「引用 + 紧跟其后的回复」；回复 / 正文照常还原路径标签
   const parts = useMemo(() => parseQuotes(text), [text]);
   const components = useMemo(() => buildComponents(attachments), [attachments]);
+  const hasFence = text.includes('```') || text.includes('~~~');
+  const hlVer = useHighlightVersion(hasFence);
+  const rehypePlugins = useMemo(() => getHighlightPlugins(hlVer), [hlVer]);
   const md = (s: string) => {
     const src = prepareUserMarkdown(s, attachments);
     if (src.trim() === '') return null;

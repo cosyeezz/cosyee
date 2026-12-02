@@ -52,6 +52,29 @@
   min-width: 0;
   scroll-margin-top: var(--sp-4);
 }
+.cz-flow__more {
+  display: flex;
+  justify-content: center;
+  padding: var(--sp-1) 0;
+}
+.cz-flow__more-btn {
+  padding: 4px var(--sp-3);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-elev);
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+.cz-flow__more-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+.cz-flow__more-btn:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
 
 /* ---------- 字号缩放（Ctrl + 滚轮，flowZoom.ts） ---------- */
 /* --cz-flow-zoom 由 .cz-flow__wrap 的内联样式给出。只放大阅读内容：在正文与用户气泡内按比例重定义字号档位

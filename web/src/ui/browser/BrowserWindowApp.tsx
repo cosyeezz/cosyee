@@ -2,6 +2,7 @@
 // 抓到的元素、「停靠回主窗口」都经 BroadcastChannel 交给主窗口；主窗口转来的链接在这里打开。
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { BrowserPickResult } from '@cosyee/shared';
+import { startVisibleInterval } from '../../core/visibility';
 import { BrowserPanel } from './BrowserPanel';
 import type { BrowserLink } from './links';
 import { HELLO_MS, openChannel, parseMessage, popoutInitialLink, popoutUrl, request } from './popout';
@@ -33,9 +34,9 @@ export function BrowserWindowApp() {
     ch.addEventListener('message', onMessage);
     window.addEventListener('pagehide', bye);
     hello();
-    const t = window.setInterval(hello, HELLO_MS);
+    const stopHello = startVisibleInterval(hello, HELLO_MS);
     return () => {
-      window.clearInterval(t);
+      stopHello();
       window.removeEventListener('pagehide', bye);
       ch.removeEventListener('message', onMessage);
       bye();

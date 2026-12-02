@@ -1,5 +1,5 @@
 // 会话行：主按钮（状态点 + 标题 + 时间）+ 悬停时出现的操作（置顶 / 取消置顶、删除）。
-import { useMemo } from 'react';
+import { memo, useMemo } from 'react';
 import type { SessionSummary } from '@cosyee/shared';
 import { ActionButton, ConfirmActionButton } from './ActionButtons';
 import { formatLastActive } from './formatTime';
@@ -17,7 +17,7 @@ export interface SessionRowProps {
   onDelete: (s: SessionSummary) => void;
 }
 
-export function SessionRow({ session: s, active, now, workspaceLabel, onSelect, onTogglePin, onDelete }: SessionRowProps) {
+export const SessionRow = memo(function SessionRow({ session: s, active, now, workspaceLabel, onSelect, onTogglePin, onDelete }: SessionRowProps) {
   const pinned = s.pinned !== null;
   const running = s.dot === 'running';
   // 标题下方的小字：工作空间（置顶区）· 账号名（只有并行模式下后端才给 account）
@@ -83,4 +83,4 @@ export function SessionRow({ session: s, active, now, workspaceLabel, onSelect, 
       </div>
     </div>
   );
-}
+});

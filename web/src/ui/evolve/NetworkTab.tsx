@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { NetDiagnosis, NetPathKind, NetPeerPath, NetworkStatus } from '@cosyee/shared';
 import { api } from '../../core/api';
+import { startVisibleInterval } from '../../core/visibility';
 import { Icon } from '../icons/Icon';
 import { formatAbsoluteTime } from '../sidebar/formatTime';
 
@@ -83,9 +84,7 @@ export function NetworkTab({ active, kick, onNotice, onFix }: NetworkTabProps) {
 
   useEffect(() => {
     if (!active) return;
-    load();
-    const t = window.setInterval(load, POLL_MS);
-    return () => window.clearInterval(t);
+    return startVisibleInterval(load, POLL_MS, { immediate: true });
   }, [active, load, kick]);
 
   const optimize = async (peer?: Peer) => {

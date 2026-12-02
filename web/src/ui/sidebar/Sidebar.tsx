@@ -2,11 +2,14 @@
 // 工作空间的选择在新会话的输入框左下角（WorkspaceMenu），不在侧栏里。
 // 批量操作放在各自区块的标题行上（悬停出现）：工作空间组头 = 删除这一组的全部会话；已删除标题 = 全部恢复 / 全部永久删除。
 // 受控组件，数据与回调全部来自 props；搜索词是纯界面状态，留在组件内。
-import { useState } from 'react';
+import { lazy, memo, Suspense, useCallback, useMemo, useState, type CSSProperties } from 'react';
 import type { Account, DeletedSession, SessionSummary, Workspace } from '@cosyee/shared';
+import { useVisibleInterval } from '../../core/visibility';
 import { Icon } from '../icons/Icon';
-import { AccountMenu } from './AccountMenu';
+import { avatarColor, avatarInitial } from './avatar';
 import { ConfirmActionButton } from './ActionButtons';
+
+const AccountMenu = lazy(() => import('./AccountMenu').then((m) => ({ default: m.AccountMenu })));
 import { DeletedSection } from './DeletedSection';
 import { SearchRow } from './SearchRow';
 import { SessionCardProvider, useSessionCard } from './SessionCard';
@@ -48,7 +51,10 @@ export interface SidebarProps {
   onPurgeSessions: (ids: string[]) => void;
 }
 
-export function Sidebar({
+/** 相对时间低频刷新间隔（60s，页面隐藏时自动暂停） */
+const TIME_TICK_MS = 60_000;
+
+export const Sidebar = memo(function Sidebar({
   workspaces,
   sessions,
   pinned,
@@ -71,20 +77,27 @@ export function Sidebar({
   const [query, setQuery] = useState('');
   /** 被折叠的工作空间分组（路径）；默认全部展开。搜索时一律展开，免得匹配的会话被藏起来 */
   const [folded, setFolded] = useState<string[]>([]);
-  const now = Date.now();
+  const [now, setNow] = useState(() => Date.now());
+  useVisibleInterval(() => setNow(Date.now()), TIME_TICK_MS);
 
   // 点击会话时高亮先在侧栏里挪过去，主区随后再换对话
   const { activeId, select: selectSession } = usePendingSelect(currentSessionId, onSelectSession);
 
-  const pinnedShown = filterByTitle(pinned, query);
+  const pinnedShown = useMemo(() => filterByTitle(pinned, query), [pinned, query]);
   const searching = query.trim() !== '';
   // 先去掉置顶、按标题过滤，再按工作空间分组；搜索时没有匹配的分组整组隐藏
-  const groups = groupByWorkspace(filterByTitle(excludePinned(sessions, pinned), query), workspaces).filter(
-    (g) => !searching || g.sessions.length > 0,
+  const groups = useMemo(
+    () => groupByWorkspace(filterByTitle(excludePinned(sessions, pinned), query), workspaces).filter(
+      (g) => !searching || g.sessions.length > 0,
+    ),
+    [sessions, pinned, query, workspaces, searching],
   );
   const listEmpty = groups.every((g) => g.sessions.length === 0);
-  const toggleGroup = (path: string) =>
-    setFolded((f) => (f.some((p) => samePath(p, path)) ? f.filter((p) => !samePath(p, path)) : [...f, path]));
+  const toggleGroup = useCallback(
+    (path: string) =>
+      setFolded((f) => (f.some((p) => samePath(p, path)) ? f.filter((p) => !samePath(p, path)) : [...f, path])),
+    [],
+  );
 
   const rowProps = { now, onSelect: selectSession, onTogglePin, onDelete: onDeleteSession };
 
@@ -180,12 +193,66 @@ export function Sidebar({
         onPurgeMany={onPurgeSessions}
       />
 
-      {/* 底部账户栏 */}
+      {/* 底部账户栏：首屏只渲染轻量按钮，点击（或带 ?add=kiro 深链）后再按需加载完整账号弹层与管理面板 */}
       <div className="cz-sidebar__account">
-        <AccountMenu account={account} version={accountVersion} remote={remote} />
+        <LazyAccountMenu account={account} version={accountVersion} remote={remote} />
       </div>
       </div>
     </SessionCardProvider>
+  );
+});
+
+function LazyAccountMenu({ account, version, remote }: { account: Account | null; version: number; remote: boolean }) {
+  const [loaded, setLoaded] = useState(() =>
+    typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('add') === 'kiro',
+  );
+  const [openOnLoad, setOpenOnLoad] = useState(false);
+
+  const trigger = (
+    <div className="cz-sidebar__account-wrap">
+      <button
+        type="button"
+        className="cz-sidebar__account-main"
+        onClick={() => {
+          setOpenOnLoad(true);
+          setLoaded(true);
+        }}
+        aria-label="账户菜单"
+        aria-haspopup="true"
+        aria-expanded={false}
+      >
+        {account ? (
+          <>
+            <span
+              className="cz-sidebar__avatar cz-sidebar__avatar--md"
+              style={{ '--av': avatarColor(account.name) } as CSSProperties}
+              aria-hidden="true"
+            >
+              {avatarInitial(account.name)}
+            </span>
+            <span className="cz-sidebar__account-text">
+              <span className="cz-sidebar__account-name">{account.name}</span>
+              {account.plan && <span className="cz-sidebar__account-plan">{account.plan}</span>}
+            </span>
+          </>
+        ) : (
+          <>
+            <span className="cz-sidebar__avatar cz-sidebar__avatar--md cz-sidebar__avatar--empty" aria-hidden="true">?</span>
+            <span className="cz-sidebar__account-text cz-sidebar__account-text--muted">未登录</span>
+          </>
+        )}
+        <span className="cz-sidebar__account-chev" aria-hidden="true">
+          <Icon name="chevron-up" size={14} />
+        </span>
+      </button>
+    </div>
+  );
+
+  if (!loaded) return trigger;
+  return (
+    <Suspense fallback={trigger}>
+      <AccountMenu account={account} version={version} remote={remote} initialOpen={openOnLoad} />
+    </Suspense>
   );
 }
 

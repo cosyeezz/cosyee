@@ -324,3 +324,39 @@ describe('ConversationView：助手回复下方分支（onForkAfter）', () => {
     expect(forkBtnOf('t2')).not.toBeNull();
   });
 });
+
+describe('ConversationView：分页 prepend 滚动位置保持', () => {
+  it('点击加载更早消息并在顶部 prepend 新轮后，按 scrollHeight 增量补偿 scrollTop 不跳动', async () => {
+    const onLoadMore = vi.fn();
+    const t1 = makeTurn('turn-1', { userId: 'u1', answer: '第二轮' });
+    await mount({ turns: [t1], hasMore: true, loadingMore: false, onLoadMore, turnOffset: 1 });
+
+    const sc = host!.querySelector<HTMLDivElement>('.cz-flow__scroll')!;
+    let sh = 1000;
+    Object.defineProperty(sc, 'scrollHeight', { configurable: true, get: () => sh });
+    Object.defineProperty(sc, 'clientHeight', { configurable: true, get: () => 500 });
+    sc.scrollTop = 120;
+
+    const btn = host!.querySelector<HTMLButtonElement>('.cz-flow__more-btn')!;
+    expect(btn).not.toBeNull();
+    await act(async () => { btn.click(); });
+    expect(onLoadMore).toHaveBeenCalledTimes(1);
+
+    // 模拟更早一页回来：总高度增加 600px，同时 prepend turn-0
+    sh = 1600;
+    const t0 = makeTurn('turn-0', { userId: 'u0', answer: '第一轮' });
+    await act(async () => {
+      root!.render(
+        <ConversationView
+          turns={[t0, t1]}
+          hasMore={false}
+          loadingMore={false}
+          onLoadMore={onLoadMore}
+          turnOffset={0}
+        />,
+      );
+    });
+
+    expect(sc.scrollTop).toBe(720);
+  });
+});

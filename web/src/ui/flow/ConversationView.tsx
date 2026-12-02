@@ -1,7 +1,7 @@
 // 会话流：滚动容器 + 每轮（用户气泡 + TurnView），新内容到底时自动贴底。
 // 未交付就被插话接上的几轮合成一组，只显示一个状态行，见 mergeSteer.ts。
 // 本地命令（/compact、/model 等 CLI 自己处理、不产生模型回复的输入）整轮不渲染，见 isHiddenTurn。
-import { Fragment, memo, useCallback, useLayoutEffect, useMemo, useRef, type CSSProperties, type ReactNode } from 'react';
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, type CSSProperties, type ReactNode } from 'react';
 import type { ReplyMap, ReplySource, SessionMeta, StopInfo, Turn } from '@cosyee/shared';
 import type { QuoteReply } from '../../core/quote';
 import { canAnimate } from '../motion/reduced';
@@ -49,6 +49,16 @@ export interface ConversationViewProps {
   onRetryNow?: () => void;
   /** 取消自动重试 */
   onRetryCancel?: () => void;
+  /** 分页：是否还有更早的历史页未加载 */
+  hasMore?: boolean;
+  /** 分页：正在向上加载更早一页 */
+  loadingMore?: boolean;
+  /** 分页：触发向上加载更早一页 */
+  onLoadMore?: () => void;
+  /** 分页：已加载第一轮在全量里的 0-based 轮次下标 */
+  turnOffset?: number;
+  /** 反向跳到引用原文时，若原文尚未加载则按需向上加载到包含该原文为止 */
+  onEnsureSource?: (source: ReplySource) => Promise<boolean>;
 }
 
 /** 逐块浮现：每块间隔 60ms，淡入并上移 8px */
@@ -167,30 +177,112 @@ export function ConversationView({
   stop = null,
   onRetryNow,
   onRetryCancel,
+  hasMore = false,
+  loadingMore = false,
+  onLoadMore,
+  turnOffset = 0,
+  onEnsureSource,
 }: ConversationViewProps) {
   // 本地命令轮不渲染；轮的下标仍按原数组计（压缩标记 / 花费图的跳转用的是 turn.id）
   const turns = useMemo(() => allTurns.filter((t) => !isHiddenTurn(t)), [allTurns]);
   const groups = useMemo(() => groupSteered(turns), [turns]);
-  const placedDividers = useMemo(
-    () => placeDividers(allTurns, groups, buildDividers(allTurns, meta)),
-    [allTurns, groups, meta],
+  // buildDividers 只依赖 meta.cache / meta.compactions，流式文本增量时不重算
+  const builtDividers = useMemo(
+    () => buildDividers(allTurns, meta),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [meta?.cache, meta?.compactions],
   );
-  // 轮内提示按内容复用同一数组：流式时 allTurns 每次都变，不能让每一组的 TurnItem 都跟着重渲染
-  const inlineCache = useRef(new Map<string, { sig: string; list: readonly InlineDivider[] }>());
+  const placedDividers = useMemo(
+    () => placeDividers(allTurns, groups, builtDividers, turnOffset),
+    [allTurns, groups, builtDividers, turnOffset],
+  );
+  // 轮内提示按内容结构比较复用同一数组（避免 JSON.stringify 分配），流式时未变组不重渲染
+  const inlineCache = useRef(new Map<string, readonly InlineDivider[]>());
   const inlineFor = (id: string, list: readonly InlineDivider[] | undefined): readonly InlineDivider[] | undefined => {
     if (!list || list.length === 0) {
       inlineCache.current.delete(id);
       return undefined;
     }
-    const sig = list.map((d) => JSON.stringify([d.at, d.item.key, d.item.text, d.item.title ?? ''])).join(',');
     const hit = inlineCache.current.get(id);
-    if (hit && hit.sig === sig) return hit.list;
-    inlineCache.current.set(id, { sig, list });
+    if (
+      hit &&
+      hit.length === list.length &&
+      hit.every((a, idx) => {
+        const b = list[idx]!;
+        return a.at === b.at && a.item.key === b.item.key && a.item.text === b.item.text && a.item.title === b.item.title;
+      })
+    ) {
+      return hit;
+    }
+    inlineCache.current.set(id, list);
     return list;
   };
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
-  const { pinToBottom, followIfStuck } = useStickToBottom(scrollRef, contentRef);
+  const sentinelRef = useRef<HTMLDivElement>(null);
+  const { pinToBottom, followIfStuck, pauseStick } = useStickToBottom(scrollRef, contentRef);
+
+  // 向上 prepend 更早历史时保持视口位置不跳：记录加载前首轮 id 与 scrollHeight/scrollTop，新轮挂载后绘制前同步补偿高度差
+  const prependSnapRef = useRef<{ firstId: string; scrollHeight: number; scrollTop: number } | null>(null);
+  const onLoadMoreRef = useRef(onLoadMore);
+  onLoadMoreRef.current = onLoadMore;
+  const firstLoadedId = allTurns[0]?.id ?? '';
+  const firstLoadedIdRef = useRef(firstLoadedId);
+  firstLoadedIdRef.current = firstLoadedId;
+
+  const triggerLoadMore = useCallback(() => {
+    const fn = onLoadMoreRef.current;
+    if (!fn) return;
+    const sc = scrollRef.current;
+    pauseStick();
+    if (sc && !prependSnapRef.current) {
+      prependSnapRef.current = {
+        firstId: firstLoadedIdRef.current,
+        scrollHeight: sc.scrollHeight,
+        scrollTop: sc.scrollTop,
+      };
+    }
+    fn();
+  }, [pauseStick]);
+
+  // 顶部哨兵：滚到顶部附近自动加载上一页；挂载后延后一帧启用，避免初始滚底前误触发
+  useEffect(() => {
+    if (!hasMore || !onLoadMore || typeof IntersectionObserver === 'undefined') return;
+    const sc = scrollRef.current;
+    const el = sentinelRef.current;
+    if (!sc || !el) return;
+    let armed = false;
+    const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(() => { armed = true; }) : 0;
+    if (!raf) armed = true;
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (!armed) return;
+        if (entries.some((e) => e.isIntersecting)) triggerLoadMore();
+      },
+      { root: sc, rootMargin: '200px 0px 0px 0px' },
+    );
+    io.observe(el);
+    return () => {
+      if (raf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf);
+      io.disconnect();
+    };
+  }, [hasMore, onLoadMore, triggerLoadMore]);
+
+  useLayoutEffect(() => {
+    const snap = prependSnapRef.current;
+    if (snap && firstLoadedId && firstLoadedId !== snap.firstId) {
+      prependSnapRef.current = null;
+      const sc = scrollRef.current;
+      if (sc) {
+        const delta = sc.scrollHeight - snap.scrollHeight;
+        if (delta > 0) sc.scrollTop = snap.scrollTop + delta;
+      }
+      return;
+    }
+    if (!loadingMore && snap && firstLoadedId === snap.firstId) {
+      prependSnapRef.current = null;
+    }
+  }, [firstLoadedId, loadingMore]);
 
   useLayoutEffect(() => {
     const sc = scrollRef.current;
@@ -198,8 +290,10 @@ export function ConversationView({
     if (reveal && sc && col && canAnimate(col)) revealVisible(sc, col);
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // 每次提交（流式文本增长等）后、绘制前同步贴底；ResizeObserver 负责图片 / 展开等异步高度变化
-  useLayoutEffect(() => { followIfStuck(); });
+  // 内容变化时（流式文本增长等）若处于贴底态且高度实际变化，绘制前同步贴底
+  useLayoutEffect(() => {
+    if (!prependSnapRef.current) followIfStuck();
+  }, [turns, stop, footer, followIfStuck]);
 
   // 出现新的一轮（用户刚发出消息）：滚到底并恢复跟随
   const lastId = turns[turns.length - 1]?.id;
@@ -216,13 +310,27 @@ export function ConversationView({
   replyRef.current = onReply;
   const stableReply = useCallback((quote: string, reply: string, source?: SelectionSource) => replyRef.current?.(quote, reply, source), []);
   const replyMarksRef = useRef<ReplyMarksHandle>(null);
-  const onJumpSource = useCallback((source: ReplySource) => replyMarksRef.current?.jumpAndFlash(source), []);
+  const ensureSourceRef = useRef(onEnsureSource);
+  ensureSourceRef.current = onEnsureSource;
+  const turnsRef = useRef(allTurns);
+  turnsRef.current = allTurns;
+  const onJumpSource = useCallback((source: ReplySource) => {
+    const has = turnsRef.current.some((t) => t.userId === source.msgId || t.id === source.msgId);
+    if (has || !ensureSourceRef.current) {
+      replyMarksRef.current?.jumpAndFlash(source);
+      return;
+    }
+    void ensureSourceRef.current(source).then((ok) => {
+      if (!ok) return;
+      requestAnimationFrame(() => replyMarksRef.current?.jumpAndFlash(source));
+    });
+  }, []);
 
   // 每条用户消息一个固定引用的分支回调（UserMessage / TurnItem 按引用比较，每次新建会让所有轮重渲染）。
   // 有 userId（消息 uuid）的都能分支：插话按它的 queued_command 附件截断，第一轮由上层开空白新会话
   const forkRef = useRef(onFork);
   forkRef.current = onFork;
-  const firstId = allTurns[0]?.id;
+  const firstId = turnOffset === 0 ? allTurns[0]?.id : undefined;
   const canFork = !!onFork;
   const forkCache = useRef(new Map<string, (stay: boolean) => void>());
   const forkOf = useCallback((t: Turn) => {
@@ -237,32 +345,33 @@ export function ConversationView({
   }, []);
 
   // 每组助手回复下方的固定引用分支回调：
-  // 截断点取「下一组里第一个有 userId 的 part 之前」；最后一组省略 targetId（复制整份）；
-  // 后面有组但都没有 userId 时不提供回调，避免把后续内容带进新会话。
+  // 倒序单遍 O(n) 计算每组之后的第一个 userId，并按目标 id 缓存闭包，流式时已有组的回调引用保持稳定（memo(TurnItem) 生效）。
   const forkAfterRef = useRef(onForkAfter);
   forkAfterRef.current = onForkAfter;
   const canForkAfter = !!onForkAfter;
+  const forkAfterCache = useRef(new Map<string, (stay: boolean) => void>());
   const forkAfterCbs = useMemo(() => {
     const m = new Map<string, (stay: boolean) => void>();
-    if (!canForkAfter) return m;
-    for (let i = 0; i < groups.length; i++) {
+    if (!canForkAfter || groups.length === 0) return m;
+    const getCb = (target: string | undefined): ((stay: boolean) => void) => {
+      const key = target ?? '__END__';
+      let cb = forkAfterCache.current.get(key);
+      if (!cb) {
+        cb = (stay: boolean) => forkAfterRef.current?.(target, stay);
+        forkAfterCache.current.set(key, cb);
+      }
+      return cb;
+    };
+    let nextTarget: string | undefined;
+    for (let i = groups.length - 1; i >= 0; i--) {
       const g = groups[i]!;
       if (i === groups.length - 1) {
-        m.set(g.turn.id, (stay: boolean) => forkAfterRef.current?.(undefined, stay));
-        continue;
+        m.set(g.turn.id, getCb(undefined));
+      } else if (nextTarget) {
+        m.set(g.turn.id, getCb(nextTarget));
       }
-      let nextTarget: string | undefined;
-      for (let j = i + 1; j < groups.length; j++) {
-        const part = groups[j]!.parts.find((p) => p.userId);
-        if (part?.userId) {
-          nextTarget = part.userId;
-          break;
-        }
-      }
-      if (nextTarget) {
-        const target = nextTarget;
-        m.set(g.turn.id, (stay: boolean) => forkAfterRef.current?.(target, stay));
-      }
+      const part = g.parts.find((p) => p.userId);
+      if (part?.userId) nextTarget = part.userId;
     }
     return m;
   }, [groups, canForkAfter]);
@@ -285,6 +394,18 @@ export function ConversationView({
       <div className="cz-flow cz-flow__scroll" ref={scrollRef} tabIndex={-1}>
         {onReply && <SelectionToolbar scrollRef={scrollRef} resetKey={sessionKey} onReply={stableReply} />}
         <div className="cz-flow__column" ref={contentRef}>
+          {hasMore && (
+            <div className="cz-flow__more" ref={sentinelRef}>
+              <button
+                type="button"
+                className="cz-flow__more-btn"
+                disabled={loadingMore}
+                onClick={triggerLoadMore}
+              >
+                {loadingMore ? '正在加载更早消息…' : '加载更早消息'}
+              </button>
+            </div>
+          )}
           {groups.map((g, i) => {
             const isLast = i === groups.length - 1;
             const before = placedDividers.beforeGroup[i];

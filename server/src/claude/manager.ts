@@ -33,7 +33,7 @@ import { ClaudeSessionCollector } from '../ledger/collect/claudeSession.js';
 import { skillBase, toContextUsage } from '../context.js';
 import type { EvolveService } from '../evolve/service.js';
 import { TranscriptToolLoadCache } from '../toolLoad.js';
-import { listAllAgents, toSubagentTypeInfo } from '../delegate/agents.js';
+import { listAllAgents, listAllAgentsAsync, toSubagentTypeInfo } from '../delegate/agents.js';
 import type { DelegateBackend } from '../delegate/backend.js';
 import { type DelegateCtx, DelegateJobs } from '../delegate/jobs.js';
 import { DELEGATE_AUX_TOOL_NAMES, DELEGATE_TOOL_NAME } from '../delegate/mcp.js';
@@ -2612,14 +2612,69 @@ export class Manager {
     };
   }
 
+  /** 构造一次快照期内带记忆的 RouteDeps：避免 subagentState 里多条路线重复调用 delegateAccounts() 与重复扫 PATH */
+  private snapshotRouteDeps(allAccounts: readonly SubagentAccountOption[] | null): RouteDeps {
+    const byGroup = new Map<DelegateAccountGroup, string[]>();
+    if (allAccounts) {
+      for (const a of allAccounts) {
+        let list = byGroup.get(a.group);
+        if (!list) byGroup.set(a.group, (list = []));
+        list.push(a.id);
+      }
+    }
+    const wrapped = new Map<string, DelegateBackend | null>();
+    const wrapBackend = (id: string): DelegateBackend | null => {
+      if (wrapped.has(id)) return wrapped.get(id)!;
+      const raw = (DELEGATE_BACKEND_IDS as readonly string[]).includes(id)
+        ? (this.delegateBackends?.[id as DelegateBackendId] ?? null)
+        : null;
+      if (!raw) {
+        wrapped.set(id, null);
+        return null;
+      }
+      let cachedAvail: ReturnType<NonNullable<DelegateBackend['availability']>> | undefined;
+      const cachedAccAvail = new Map<string, ReturnType<NonNullable<DelegateBackend['accountAvailability']>>>();
+      let cachedAvailable: boolean | undefined;
+      const proxy = new Proxy(raw, {
+        get(target, prop, receiver) {
+          if (prop === 'availability' && target.availability) {
+            return () => (cachedAvail ??= target.availability!());
+          }
+          if (prop === 'accountAvailability' && target.accountAvailability) {
+            return (accountId: string) => {
+              let hit = cachedAccAvail.get(accountId);
+              if (hit === undefined) {
+                hit = target.accountAvailability!(accountId);
+                cachedAccAvail.set(accountId, hit);
+              }
+              return hit;
+            };
+          }
+          if (prop === 'available') {
+            return () => (cachedAvailable ??= target.available());
+          }
+          const val = Reflect.get(target, prop, receiver);
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+      wrapped.set(id, proxy);
+      return proxy;
+    };
+    const configuredDefaults = this.delegateDefaultAccounts?.();
+    return {
+      backendFor: wrapBackend,
+      ...(allAccounts ? { accountsForGroup: (group: DelegateAccountGroup) => byGroup.get(group) ?? [] } : {}),
+      ...(configuredDefaults ? { defaultAccountForGroup: (group: DelegateAccountGroup) => configuredDefaults[group] ?? null } : {}),
+    };
+  }
+
   /** 按给定快照计算实际生效的子代理模式与退回原因 */
-  private effectiveSubagentOf(profile: ToolProfile): { effective: SubagentMode; fallbackReason?: string } {
+  private effectiveSubagentOf(profile: ToolProfile, deps: RouteDeps = this.routeDeps()): { effective: SubagentMode; fallbackReason?: string } {
     const config = profile.subagents;
     if (config.mode !== 'delegate') return { effective: 'native' };
     if (profile.disabledTools.includes(DELEGATE_TOOL_NAME)) {
       return { effective: 'native', fallbackReason: '委派工具已在工具面板停用' };
     }
-    const deps = this.routeDeps();
     const avail = delegateAvailability(config, deps);
     if (!avail.ok) {
       return { effective: 'native', fallbackReason: avail.reason ?? '默认委派账号不可用' };
@@ -2713,7 +2768,7 @@ export class Manager {
         (clean.tools !== undefined && DELEGATE_TOOL_NAME in clean.tools);
       if (shouldNotifySubagents) this.notifySubagents();
       return {
-        state: this.subagentState(cwd, sessionId),
+        state: await this.subagentStateAsync(cwd, sessionId),
         disabledTools: [...current.disabledTools],
         disabledAgents: cloneDisabledAgents(current.disabledAgents),
       };
@@ -2755,13 +2810,13 @@ export class Manager {
     return res.disabledAgents;
   }
 
-  /** 当前子代理状态（按全局当前快照计算）；传 sessionId 时若该会话仍用旧快照则标 sessionStale: true */
-  subagentState(cwd?: string | null, sessionId?: string | null): SubagentState {
+  private buildSubagentState(agents: ReturnType<typeof toSubagentTypeInfo>[], sessionId?: string | null): SubagentState {
     const cur = this.profiles.current();
     const config = cur.profile.subagents;
-    const deps = this.routeDeps();
-    const { effective, fallbackReason } = this.effectiveSubagentOf(cur.profile);
-    const rawAccounts = (this.delegateAccounts?.() ?? []).filter((a) => {
+    const allAccounts = this.delegateAccounts ? this.delegateAccounts() : null;
+    const deps = this.snapshotRouteDeps(allAccounts);
+    const { effective, fallbackReason } = this.effectiveSubagentOf(cur.profile, deps);
+    const rawAccounts = (allAccounts ?? []).filter((a) => {
       const b = deps.backendFor(a.backend);
       if (!b) return false;
       if (b.accountAvailability) return b.accountAvailability(a.id).ok;
@@ -2779,15 +2834,6 @@ export class Manager {
     const accounts: SubagentAccountOption[] = rawAccounts.map((a) =>
       defaultAccounts[a.group] === a.id ? { ...a, delegateDefault: true } : a,
     );
-    let validCwd = '';
-    if (typeof cwd === 'string' && cwd.trim()) {
-      try {
-        const norm = normalizeDir(cwd);
-        if (fs.statSync(norm).isDirectory()) validCwd = norm;
-      } catch { /* 非法或不存在的 cwd：退回只列内置与用户级 */ }
-    }
-    const configDir = this.accounts?.activeDir?.() ?? baseClaudeHome();
-    const agents = listAllAgents({ configDir, cwd: validCwd }).map(toSubagentTypeInfo);
     const disabledAgents: Record<SubagentMode, string[]> = {
       native: [...cur.profile.disabledAgents.native],
       delegate: [...cur.profile.disabledAgents.delegate],
@@ -2805,6 +2851,34 @@ export class Manager {
       agents,
       disabledAgents,
     };
+  }
+
+  /** 当前子代理状态（按全局当前快照计算）；传 sessionId 时若该会话仍用旧快照则标 sessionStale: true */
+  subagentState(cwd?: string | null, sessionId?: string | null): SubagentState {
+    let validCwd = '';
+    if (typeof cwd === 'string' && cwd.trim()) {
+      try {
+        const norm = normalizeDir(cwd);
+        if (fs.statSync(norm).isDirectory()) validCwd = norm;
+      } catch { /* 非法或不存在的 cwd：退回只列内置与用户级 */ }
+    }
+    const configDir = this.accounts?.activeDir?.() ?? baseClaudeHome();
+    const agents = listAllAgents({ configDir, cwd: validCwd }).map(toSubagentTypeInfo);
+    return this.buildSubagentState(agents, sessionId);
+  }
+
+  /** 异步版 subagentState（HTTP 请求路径使用）：cwd 校验与磁盘 agent 扫描全部异步并走 SWR 缓存 */
+  async subagentStateAsync(cwd?: string | null, sessionId?: string | null): Promise<SubagentState> {
+    let validCwd = '';
+    if (typeof cwd === 'string' && cwd.trim()) {
+      try {
+        const norm = normalizeDir(cwd);
+        if ((await fs.promises.stat(norm)).isDirectory()) validCwd = norm;
+      } catch { /* 非法或不存在的 cwd：退回只列内置与用户级 */ }
+    }
+    const configDir = this.accounts?.activeDir?.() ?? baseClaudeHome();
+    const agents = (await listAllAgentsAsync({ configDir, cwd: validCwd })).map(toSubagentTypeInfo);
+    return this.buildSubagentState(agents, sessionId);
   }
 
   /**

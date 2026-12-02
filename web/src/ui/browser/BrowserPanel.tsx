@@ -9,6 +9,7 @@
 import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import type { BrowserHistoryItem, BrowserPickResult, BrowserProfileStatus, BrowserStatus } from '@cosyee/shared';
 import { api } from '../../core/api';
+import { useVisibleInterval } from '../../core/visibility';
 import { Icon } from '../icons/Icon';
 import { NARROW_QUERY, useMediaQuery } from '../layout/useMediaQuery';
 import { BookmarksBar, BrowserTabs, useBrowserMarks } from './BrowserTabs';
@@ -126,11 +127,7 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, link, onPopout, 
   useEffect(() => {
     if (windowed) loadStatus();
   }, [windowed, loadStatus]);
-  useEffect(() => {
-    if (!inWindow) return;
-    const t = window.setInterval(loadStatus, WINDOW_POLL_MS);
-    return () => window.clearInterval(t);
-  }, [inWindow, loadStatus]);
+  useVisibleInterval(loadStatus, WINDOW_POLL_MS, inWindow);
   // 窗口关掉（状态从 true 变 false）：重连画面
   const wasWindow = useRef(false);
   useEffect(() => {

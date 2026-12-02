@@ -6,7 +6,7 @@
 import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
-import { isFile } from '../claude/bin.js';
+import { cachedBinLookup, isFile } from '../claude/bin.js';
 
 export type KiroCliInstallKind = 'standalone' | 'custom';
 
@@ -52,12 +52,15 @@ export function resolveKiroCliInfo(env: NodeJS.ProcessEnv = process.env, o: Kiro
   const home = o.homedir ?? os.homedir();
   const override = env.COSYEE_KIROCLI?.trim();
   if (override) return isFile(override) ? { execPath: override, installKind: 'custom' } : null;
-  const pathDirs = (env.PATH ?? env.Path ?? '')
-    .split(path.delimiter)
-    .map((d) => (platform === 'win32' ? d.trim().replace(/^"|"$/g, '') : d.trim()))
-    .filter(Boolean);
-  const hit = searchDirs(pathDirs, platform) ?? searchDirs(kiroCliDefaultDirs(env, platform, home), platform);
-  return hit ? { execPath: hit, installKind: 'standalone' } : null;
+  const key = `${platform}\0${home}\0${env.LOCALAPPDATA ?? ''}\0${env.PATH ?? env.Path ?? ''}`;
+  return cachedBinLookup('kirocli', key, (i) => i.execPath, () => {
+    const pathDirs = (env.PATH ?? env.Path ?? '')
+      .split(path.delimiter)
+      .map((d) => (platform === 'win32' ? d.trim().replace(/^"|"$/g, '') : d.trim()))
+      .filter(Boolean);
+    const hit = searchDirs(pathDirs, platform) ?? searchDirs(kiroCliDefaultDirs(env, platform, home), platform);
+    return hit ? { execPath: hit, installKind: 'standalone' } : null;
+  });
 }
 
 /** 只要启动路径（AcpFlavor.resolveBin 用） */

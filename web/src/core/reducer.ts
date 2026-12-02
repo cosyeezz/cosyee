@@ -2,9 +2,9 @@
 // 纯函数、不可变更新、无 React/DOM 依赖；不认识的事件一律忽略，不抛错。规则见 SPEC.md §4。
 // 实现拆在 reducer/ 下：core（草稿与簿记）、live（实时事件）、history（历史条目）、util（摘要等小工具）。
 
-import { delegateRouteOf, type DelegateRunRoute, type RunStatus, type Turn } from '@cosyee/shared';
+import { delegateRouteOf, type DelegateRunRoute, type RunStatus, type SessionMeta, type Turn } from '@cosyee/shared';
 import { batch, cloneTurn, commit, finishTurn, isActive, openDraft, touch, type ConvState } from './reducer/core';
-import { buildFromHistory, buildSubagentHistory, buildSubagentTurn, type SubagentHistory } from './reducer/history';
+import { buildFromHistory, buildSubagentHistory, buildSubagentTurn, prependFromHistory, type SubagentHistory } from './reducer/history';
 import { applyLive } from './reducer/live';
 import { trimCache } from './reducer/cacheHit';
 import { isObj, str, toolSummary } from './reducer/util';
@@ -43,12 +43,20 @@ export function applyStatus(s: ConvState, status: RunStatus, error?: string, now
   }
   if (status === 'exited') delete t.persistentTasks;
   const book = status === 'exited' && s.book ? { ...s.book, bgTasks: {} } : s.book;
-  return { turns: [...s.turns.slice(0, -1), t], meta: s.meta, book };
+  return { ...s, turns: [...s.turns.slice(0, -1), t], book };
 }
 
 /** 主会话 jsonl 条目 → 状态。opts.running：进程仍在跑，最后一轮保持未结束 */
-export function fromHistory(entries: unknown[], opts?: { running?: boolean }): ConvState {
+export function fromHistory(
+  entries: unknown[],
+  opts?: { running?: boolean; turnOffset?: number; meta?: Pick<SessionMeta, 'cache' | 'compactions'> },
+): ConvState {
   return buildFromHistory(entries, opts);
+}
+
+/** 分页向上翻页时把更早的条目拼到当前会话状态前面 */
+export function prependHistory(conv: ConvState, olderEntries: unknown[], startTurn: number): ConvState {
+  return prependFromHistory(conv, olderEntries, startTurn);
 }
 
 /**
@@ -67,14 +75,15 @@ export function applyReplay(s: ConvState, events: unknown[], now: number = Date.
   let base = s;
   const last = s.turns[s.turns.length - 1];
   if (last) {
+    const offset = s.turnOffset ?? 0;
     const first = events.find((e) => isObj(e) && e.type === 'cosyee_user');
     const id = isObj(first) ? str(first.id) : '';
     if (id) {
       const at = s.turns.findIndex((t) => t.userId === id);
-      if (at >= 0) base = { turns: s.turns.slice(0, at), meta: trimCache(s.meta, at), book: null };
+      if (at >= 0) base = { ...s, turns: s.turns.slice(0, at), meta: trimCache(s.meta, offset + at), book: null };
     } else if (isObj(first)) {
       if (parseUserText(str(first.text)).userText === last.userText) {
-        base = { turns: s.turns.slice(0, -1), meta: trimCache(s.meta, s.turns.length - 1), book: null };
+        base = { ...s, turns: s.turns.slice(0, -1), meta: trimCache(s.meta, offset + s.turns.length - 1), book: null };
       }
     } else if (events.some(isTurnStart)) {
       return resumeLast(s, now);
@@ -113,7 +122,7 @@ export { batch };
 export function rewindTo(s: ConvState, userId: string): ConvState {
   const at = s.turns.findIndex((t) => t.userId === userId);
   if (at < 0) return s;
-  return { turns: s.turns.slice(0, at), meta: trimCache(s.meta, at), book: null };
+  return { ...s, turns: s.turns.slice(0, at), meta: trimCache(s.meta, (s.turnOffset ?? 0) + at), book: null };
 }
 
 /** 子代理 jsonl 条目 → 它自己的一轮（浮层打开历史会话里的子代理时用；实时子代理直接取 turn.subagents[i].turn） */

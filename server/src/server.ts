@@ -215,7 +215,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   setDelegateTuning(store.getDelegateTuning());
   const workspaces = new Workspaces(store);
   const dots = new DotState(store);
-  const sessions = new Sessions(dots);
+  const sessions = new Sessions(dots, null, path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'session-scans.json'));
   const delegateRecord = new DelegateRecorder(path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'delegates'));
   // Pins 的到期回调需要 manager，manager 又需要 pins：用闭包延后取
   let notifySidebar: () => void = () => {};
@@ -567,35 +567,55 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const agentApiHost = bindHost === '0.0.0.0' || bindHost === TAILSCALE_MODE ? '127.0.0.1' : bindHost;
   const toolProfiles = new ToolProfiles(store.state, () => store.save());
   const delegateBackends = { claude: claudeBackend, agy: agyBackend, codex: codexBackend, codebuddy: codebuddyBackend, dsh: dshBackend, pi: piBackend, kirocli: kirocliBackend };
-  const delegateAccounts = (): SubagentAccountOption[] => {
+  const delegateAccountsForGroup = (group: DelegateAccountGroup): SubagentAccountOption[] => {
     const out: SubagentAccountOption[] = [];
-    for (const a of accounts?.list().list ?? [{ id: DEFAULT_ID, label: '默认账号', name: null, loggedIn: true, isDefault: true }]) {
-      if (!a.loggedIn) continue;
-      const e = a as { api?: unknown; kiro?: unknown };
-      out.push({ backend: 'claude', id: a.id, label: a.label || a.name || (a.isDefault ? '默认账号' : a.id), group: e.kiro ? 'kiro' : e.api ? 'api' : 'claude' });
+    if (group === 'claude' || group === 'api' || group === 'kiro') {
+      for (const a of accounts?.list().list ?? [{ id: DEFAULT_ID, label: '默认账号', name: null, loggedIn: true, isDefault: true }]) {
+        if (!a.loggedIn) continue;
+        const e = a as { api?: unknown; kiro?: unknown };
+        const g: DelegateAccountGroup = e.kiro ? 'kiro' : e.api ? 'api' : 'claude';
+        if (g === group) {
+          out.push({ backend: 'claude', id: a.id, label: a.label || a.name || (a.isDefault ? '默认账号' : a.id), group: g });
+        }
+      }
+      return out;
     }
-    for (const a of agyAccounts?.list().list ?? []) {
-      if (a.loggedIn === false) continue;
-      out.push({ backend: 'agy', id: a.id, label: a.label || a.email || a.id, group: 'agy' });
+    if (group === 'agy') {
+      for (const a of agyAccounts?.list().list ?? []) {
+        if (a.loggedIn === false) continue;
+        out.push({ backend: 'agy', id: a.id, label: a.label || a.email || a.id, group: 'agy' });
+      }
+      return out;
     }
-    for (const a of codexAccounts?.list().list ?? []) {
-      if (a.loggedIn === false) continue;
-      out.push({ backend: 'codex', id: a.id, label: a.label || a.email || (a.isDefault ? '默认账号' : a.id), group: 'codex' });
+    if (group === 'codex') {
+      for (const a of codexAccounts?.list().list ?? []) {
+        if (a.loggedIn === false) continue;
+        out.push({ backend: 'codex', id: a.id, label: a.label || a.email || (a.isDefault ? '默认账号' : a.id), group: 'codex' });
+      }
+      return out;
     }
-    for (const a of codebuddyAccounts?.list().list ?? []) {
-      if (a.loggedIn === false) continue;
-      out.push({ backend: 'codebuddy', id: a.id, label: a.label || a.nickname || a.id, group: 'codebuddy' });
+    if (group === 'codebuddy') {
+      for (const a of codebuddyAccounts?.list().list ?? []) {
+        if (a.loggedIn === false) continue;
+        out.push({ backend: 'codebuddy', id: a.id, label: a.label || a.nickname || a.id, group: 'codebuddy' });
+      }
+      return out;
     }
-    for (const a of dshAccounts?.list().list ?? []) {
-      if (a.loggedIn === false) continue;
-      out.push({ backend: 'dsh', id: a.id, label: a.label || a.email || (a.authMode === 'apiKey' ? (a.baseUrl ? `API Key · ${a.baseUrl}` : 'API Key') : a.id), group: 'dsh' });
+    if (group === 'dsh') {
+      for (const a of dshAccounts?.list().list ?? []) {
+        if (a.loggedIn === false) continue;
+        out.push({ backend: 'dsh', id: a.id, label: a.label || a.email || (a.authMode === 'apiKey' ? (a.baseUrl ? `API Key · ${a.baseUrl}` : 'API Key') : a.id), group: 'dsh' });
+      }
+      return out;
     }
-    for (const a of piAccounts?.list().list ?? []) {
-      if (!a.loggedIn) continue;
-      out.push({ backend: 'pi', id: a.id, label: a.label || a.email || a.providerName || a.id, group: 'pi', subscription: a.authType === 'oauth' });
+    if (group === 'pi') {
+      for (const a of piAccounts?.list().list ?? []) {
+        if (!a.loggedIn) continue;
+        out.push({ backend: 'pi', id: a.id, label: a.label || a.email || a.providerName || a.id, group: 'pi', subscription: a.authType === 'oauth' });
+      }
+      return out;
     }
-    // Kiro CLI：装了 kiro-cli 才列；账号就是 Kiro 账号（凭据不可用的不列）
-    if (kirocliCli.installed()) {
+    if (group === 'kirocli' && kirocliCli.installed()) {
       for (const a of accounts?.listKiroAccounts() ?? []) {
         if (kirocliAccounts.check(a.id).usable === false || !kirocliAccounts.accountFor(a.id)) continue;
         out.push({ backend: 'kirocli', id: a.id, label: a.label || a.id, group: 'kirocli' });
@@ -603,9 +623,21 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     }
     return out;
   };
+  const delegateAccounts = (): SubagentAccountOption[] => {
+    const out: SubagentAccountOption[] = [];
+    for (const a of accounts?.list().list ?? [{ id: DEFAULT_ID, label: '默认账号', name: null, loggedIn: true, isDefault: true }]) {
+      if (!a.loggedIn) continue;
+      const e = a as { api?: unknown; kiro?: unknown };
+      out.push({ backend: 'claude', id: a.id, label: a.label || a.name || (a.isDefault ? '默认账号' : a.id), group: e.kiro ? 'kiro' : e.api ? 'api' : 'claude' });
+    }
+    for (const g of ['agy', 'codex', 'codebuddy', 'dsh', 'pi', 'kirocli'] as const) {
+      out.push(...delegateAccountsForGroup(g));
+    }
+    return out;
+  };
   setDefaultRouteDeps({
     backendFor: (id) => (isDelegateBackendId(id) ? delegateBackends[id] : null),
-    accountsForGroup: (group) => delegateAccounts().filter((a) => a.group === group).map((a) => a.id),
+    accountsForGroup: (group) => delegateAccountsForGroup(group).map((a) => a.id),
     defaultAccountForGroup: (group) => store.state.delegateDefaultAccounts[group] ?? null,
   });
   const rebuild = new RebuildOrchestrator({
@@ -1135,7 +1167,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const handler = createHandler({
     delegateVersions: async () => {
       const out: Partial<Record<DelegateBackendId, string | null>> = {};
-      for (const c of (await components.list()).list) {
+      for (const c of (await components.list('agent-cli')).list) {
         if (isDelegateBackendId(c.id)) out[c.id] = c.installed ? c.version : null;
       }
       return out;
@@ -1446,6 +1478,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       wss.close();
       server.closeAllConnections?.();
       await new Promise<void>((r) => server.close(() => r()));
+      await sessions.flushScanCache();
       await store.idle();
     })();
     return stopping;

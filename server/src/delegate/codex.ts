@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isFile, spawnSpec } from '../claude/bin.js';
+import { cachedBinLookup, isFile, spawnSpec } from '../claude/bin.js';
 import { parseCodexVersion } from './codexProtocol.js';
 
 /** 未登录 Codex 时给用户 / 模型看的提示 */
@@ -163,12 +163,15 @@ export function resolveCodexInfo(env: NodeJS.ProcessEnv = process.env, o: Resolv
     if (!isFile(override)) return null;
     return finish(override, 'custom', platform, arch);
   }
-  const pathDirs = (env.PATH ?? env.Path ?? '')
-    .split(path.delimiter)
-    .map((d) => (platform === 'win32' ? d.trim().replace(/^"|"$/g, '') : d.trim()))
-    .filter(Boolean);
-  const hit = searchDirs(pathDirs, platform) ?? searchDirs(defaultDirs(env, platform, home), platform);
-  return hit ? finish(hit, null, platform, arch) : null;
+  const key = `${platform}\0${arch}\0${home}\0${env.APPDATA ?? ''}\0${env.LOCALAPPDATA ?? ''}\0${env.PATH ?? env.Path ?? ''}`;
+  return cachedBinLookup('codex', key, (i) => i.execPath, () => {
+    const pathDirs = (env.PATH ?? env.Path ?? '')
+      .split(path.delimiter)
+      .map((d) => (platform === 'win32' ? d.trim().replace(/^"|"$/g, '') : d.trim()))
+      .filter(Boolean);
+    const hit = searchDirs(pathDirs, platform) ?? searchDirs(defaultDirs(env, platform, home), platform);
+    return hit ? finish(hit, null, platform, arch) : null;
+  });
 }
 
 /** 运行 `codex --version` 取版本号；失败 / 超时返回 null（同步，调用方自行缓存） */

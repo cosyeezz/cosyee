@@ -2,7 +2,7 @@
 // 内容由服务端 /api/files/preview 返回（本地文件不限目录）；这里只负责展示，不做编辑 / 保存。
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
-import rehypeHighlight from 'rehype-highlight';
+import { getHighlightPlugins, useHighlightVersion } from '../flow/highlight';
 import type { FilePreview as FilePreviewData } from '@cosyee/shared';
 import { pathBasename } from '@cosyee/shared';
 import { api, type FileTarget } from '../../core/api';
@@ -20,8 +20,6 @@ import './FilePreview.css';
 const HIGHLIGHT_LIMIT = 200_000;
 /** 一次最多渲染的行数；其余点「显示全部」再展开（几万个 DOM 行会让滚动变卡） */
 const ROW_CAP = 3000;
-
-const rehypePlugins: any[] = [[rehypeHighlight, { ignoreMissing: true }]];
 
 type Mode = 'read' | 'source' | 'split';
 const MODE_LABEL: Record<Mode, string> = { read: '阅读', source: '源码', split: '对比' };
@@ -73,6 +71,8 @@ function Rows({ lines, line, wrap }: { lines: ReactNode[]; line?: number; wrap: 
 
 /** 用 react-markdown + rehype-highlight 跑一遍围栏代码块，拿到与会话里代码块一致的高亮节点树，再按行拆开 */
 const HighlightedLines = memo(function HighlightedLines({ text, language, line, wrap }: LinesProps) {
+  const hlVer = useHighlightVersion(!!language);
+  const rehypePlugins = useMemo(() => getHighlightPlugins(hlVer), [hlVer]);
   const components = useMemo<Components>(
     () => ({
       pre: ({ children }) => <>{children}</>,

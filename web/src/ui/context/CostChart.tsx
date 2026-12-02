@@ -98,7 +98,10 @@ export function CostChart({
       (onJump ? '。左右键选择，回车跳到这一轮' : '');
   const tipAt = hover === null ? 0 : geo.cx[hover]! / W;
   const row = hover !== null ? rows[hover]! : null;
-  const userText = !isReq && hover !== null ? flow?.[hover]?.userText : undefined;
+  const matchedTurn = !isReq && hover !== null
+    ? (flow?.find((t) => t.id === `t${hover}`) ?? flow?.[hover])
+    : undefined;
+  const userText = matchedTurn?.userText;
   const hoverMarks = !isReq && hover !== null ? marks.get(hover) : undefined;
   const isEst = hover !== null && estimated?.[hover] === true;
 

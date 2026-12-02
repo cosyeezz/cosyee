@@ -163,8 +163,54 @@ function writeJson(res: ServerResponse, status: number, s: string): void {
 }
 
 const gzip = promisify(zlib.gzip);
+const brotliCompress = promisify(zlib.brotliCompress);
 /** 超过这个大小、且客户端不在本机时才压缩（本机回环压缩只会更慢） */
 const GZIP_MIN = 64 * 1024;
+/** 静态文本资源支持按 Accept-Encoding 压缩的扩展名 */
+const STATIC_COMPRESS_EXTS = new Set(['.js', '.mjs', '.css', '.html', '.svg', '.json', '.txt', '.xml', '.map', '.webmanifest']);
+const STATIC_COMPRESS_MAX_BYTES = 16 * 1024 * 1024;
+const STATIC_CACHE_MAX_ENTRIES = 128;
+
+/** 解析 Accept-Encoding，优先 br，其次 gzip；显式 q=0 的编码跳过 */
+export function pickStaticEncoding(header: string | string[] | undefined): 'br' | 'gzip' | null {
+  const raw = Array.isArray(header) ? header.join(',') : header;
+  if (!raw) return null;
+  let brQ = 0;
+  let gzipQ = 0;
+  for (const part of raw.split(',')) {
+    const segs = part.trim().toLowerCase().split(';');
+    const name = segs[0]?.trim();
+    if (name !== 'br' && name !== 'gzip') continue;
+    let q = 1;
+    for (let i = 1; i < segs.length; i++) {
+      const m = /^q\s*=\s*([0-9.]+)$/.exec(segs[i]!.trim());
+      if (m) {
+        const n = Number(m[1]);
+        if (Number.isFinite(n)) q = n;
+      }
+    }
+    if (name === 'br') brQ = Math.max(brQ, q);
+    else gzipQ = Math.max(gzipQ, q);
+  }
+  if (brQ > 0) return 'br';
+  if (gzipQ > 0) return 'gzip';
+  return null;
+}
+
+/** 按 RFC 9110 §13.1.2 弱比较判断 If-None-Match 是否命中 */
+export function etagMatches(header: string | string[] | undefined, etag: string): boolean {
+  const raw = Array.isArray(header) ? header.join(',') : header;
+  if (!raw) return false;
+  const trimmed = raw.trim();
+  if (trimmed === '*') return true;
+  const norm = (t: string) => (t.startsWith('W/') || t.startsWith('w/') ? t.slice(2) : t);
+  const want = norm(etag);
+  for (const part of trimmed.split(',')) {
+    const t = part.trim();
+    if (t && norm(t) === want) return true;
+  }
+  return false;
+}
 
 /** 大响应（会话历史等）对远程客户端 gzip：几十 MB 的 JSON 走 Tailscale / 局域网时差别很大 */
 export async function sendJsonMaybeGzip(req: IncomingMessage, res: ServerResponse, status: number, body: unknown): Promise<void> {
@@ -318,7 +364,9 @@ export function createHandler(deps: HttpDeps) {
     const accounts = deps.accounts;
     if (!accounts) throw new HttpError(404, '未找到');
     let m: RegExpExecArray | null;
-    if (method === 'GET' && p === '/api/accounts') return sendJson(res, 200, accounts.list());
+    if (method === 'GET' && p === '/api/accounts') {
+      return sendJson(res, 200, accounts.listAsync ? await accounts.listAsync() : accounts.list());
+    }
     if (method === 'POST' && p === '/api/accounts/switch') {
       const body = await readJson(req);
       if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
@@ -1293,7 +1341,7 @@ export function createHandler(deps: HttpDeps) {
         const rec = tr.record(body.id);
         if (!rec?.path || !revealPath(rec.path, spawner)) throw new HttpError(404, '文件已不在原处');
       } else {
-        fs.mkdirSync(tr.receiveDir, { recursive: true });
+        await fs.promises.mkdir(tr.receiveDir, { recursive: true });
         if (!revealFolder(tr.receiveDir, spawner)) throw new HttpError(404, '接收目录不存在');
       }
       return sendJson(res, 200, { ok: true });
@@ -1701,7 +1749,15 @@ export function createHandler(deps: HttpDeps) {
     if (method === 'GET' && p === '/api/sessions') return sendJson(res, 200, await deps.sessions.list(needCwd(q.get('cwd'))));
 
     if (method === 'GET' && (m = /^\/api\/sessions\/([^/]+)\/history$/.exec(p))) {
-      return sendJsonMaybeGzip(req, res, 200, await deps.sessions.historyVersioned(decodeURIComponent(m[1]!), needCwd(q.get('cwd')), q.get('since')));
+      const parsePosInt = (v: string | null): number | undefined => {
+        if (!v) return undefined;
+        const n = Number(v);
+        return Number.isInteger(n) && n > 0 ? n : undefined;
+      };
+      const limit = parsePosInt(q.get('limit'));
+      const before = parsePosInt(q.get('before'));
+      const pageOpts = limit !== undefined || before !== undefined ? { limit, before } : undefined;
+      return sendJsonMaybeGzip(req, res, 200, await deps.sessions.historyVersioned(decodeURIComponent(m[1]!), needCwd(q.get('cwd')), q.get('since'), pageOpts));
     }
 
     if (method === 'GET' && (m = /^\/api\/sessions\/([^/]+)\/detail$/.exec(p))) {
@@ -1963,7 +2019,10 @@ export function createHandler(deps: HttpDeps) {
       if (method === 'GET') {
         const rawSid = q.get('sessionId');
         if (rawSid !== null && rawSid !== '' && !isSafe(rawSid)) throw new HttpError(400, 'sessionId 不合法');
-        return sendJson(res, 200, await withProbeStale(deps.manager.subagentState(cwd, rawSid || undefined)));
+        const state = deps.manager.subagentStateAsync
+          ? await deps.manager.subagentStateAsync(cwd, rawSid || undefined)
+          : deps.manager.subagentState(cwd, rawSid || undefined);
+        return sendJson(res, 200, await withProbeStale(state));
       }
       if (method === 'POST') {
         const config = parseSubagents(await readJson(req));
@@ -2405,7 +2464,55 @@ export function createHandler(deps: HttpDeps) {
     }
   }
 
-  function serveStatic(req: IncomingMessage, res: ServerResponse, url: URL): void {
+  interface StaticCompressedEntry {
+    mtimeMs: number;
+    size: number;
+    br?: Buffer;
+    gzip?: Buffer;
+  }
+  const staticCache = new Map<string, StaticCompressedEntry>();
+  const staticCompressing = new Map<string, Promise<Buffer>>();
+
+  async function getCompressedStatic(file: string, st: fs.Stats, enc: 'br' | 'gzip'): Promise<Buffer> {
+    const existing = staticCache.get(file);
+    if (existing && existing.mtimeMs === st.mtimeMs && existing.size === st.size) {
+      const hit = existing[enc];
+      if (hit) {
+        // LRU：移到末尾
+        staticCache.delete(file);
+        staticCache.set(file, existing);
+        return hit;
+      }
+    }
+    const inflightKey = `${file}\0${enc}\0${st.mtimeMs}:${st.size}`;
+    const inflight = staticCompressing.get(inflightKey);
+    if (inflight) return inflight;
+    const job = (async (): Promise<Buffer> => {
+      const raw = await fs.promises.readFile(file);
+      const buf =
+        enc === 'br'
+          ? await brotliCompress(raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } })
+          : await gzip(raw, { level: 6 });
+      let entry = staticCache.get(file);
+      if (!entry || entry.mtimeMs !== st.mtimeMs || entry.size !== st.size) {
+        entry = { mtimeMs: st.mtimeMs, size: st.size };
+      }
+      entry[enc] = buf;
+      staticCache.delete(file);
+      staticCache.set(file, entry);
+      if (staticCache.size > STATIC_CACHE_MAX_ENTRIES) {
+        const oldest = staticCache.keys().next().value;
+        if (oldest !== undefined) staticCache.delete(oldest);
+      }
+      return buf;
+    })().finally(() => {
+      if (staticCompressing.get(inflightKey) === job) staticCompressing.delete(inflightKey);
+    });
+    staticCompressing.set(inflightKey, job);
+    return job;
+  }
+
+  async function serveStatic(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
     const root = deps.webDist!;
     if (req.method !== 'GET' && req.method !== 'HEAD') return sendJson(res, 405, { error: '不支持的方法' });
     let rel: string;
@@ -2421,12 +2528,12 @@ export function createHandler(deps: HttpDeps) {
     if (file !== rootResolved && !file.startsWith(rootResolved + path.sep)) return sendJson(res, 403, { error: '禁止访问' });
     let st: fs.Stats | null = null;
     try {
-      st = fs.statSync(file);
+      st = await fs.promises.stat(file);
     } catch { /* 不存在 */ }
     if (st?.isDirectory()) {
       file = path.join(file, 'index.html');
       try {
-        st = fs.statSync(file);
+        st = await fs.promises.stat(file);
       } catch {
         st = null;
       }
@@ -2436,18 +2543,50 @@ export function createHandler(deps: HttpDeps) {
       if (path.extname(rel)) return sendJson(res, 404, { error: '文件不存在' });
       file = path.join(rootResolved, 'index.html');
       try {
-        st = fs.statSync(file);
+        st = await fs.promises.stat(file);
       } catch {
         return sendJson(res, 404, { error: '文件不存在' });
       }
     }
-    const type = MIME[path.extname(file).toLowerCase()] ?? 'application/octet-stream';
+    const ext = path.extname(file).toLowerCase();
+    const type = MIME[ext] ?? 'application/octet-stream';
     const isIndex = path.basename(file) === 'index.html';
+    const compressible = STATIC_COMPRESS_EXTS.has(ext) && st.size > 0 && st.size <= STATIC_COMPRESS_MAX_BYTES;
+    const cacheControl = isIndex ? 'no-cache' : 'public, max-age=31536000, immutable';
+    const etag = `W/"${st.size.toString(16)}-${Math.trunc(st.mtimeMs).toString(16)}"`;
+    const lastModified = st.mtime.toUTCString();
+    const baseHeaders: Record<string, string | number> = {
+      etag,
+      'last-modified': lastModified,
+      'cache-control': cacheControl,
+      'x-content-type-options': 'nosniff',
+      ...(compressible ? { vary: 'Accept-Encoding' } : {}),
+    };
+
+    if (etagMatches(req.headers['if-none-match'], etag)) {
+      res.writeHead(304, baseHeaders);
+      res.end();
+      return;
+    }
+
+    const enc = compressible ? pickStaticEncoding(req.headers['accept-encoding']) : null;
+    if (enc) {
+      const buf = await getCompressedStatic(file, st, enc);
+      res.writeHead(200, {
+        ...baseHeaders,
+        'content-type': type,
+        'content-encoding': enc,
+        'content-length': buf.length,
+      });
+      if (req.method === 'HEAD') return void res.end();
+      res.end(buf);
+      return;
+    }
+
     res.writeHead(200, {
+      ...baseHeaders,
       'content-type': type,
       'content-length': st.size,
-      'cache-control': isIndex ? 'no-cache' : 'public, max-age=31536000, immutable',
-      'x-content-type-options': 'nosniff',
     });
     if (req.method === 'HEAD') return void res.end();
     const stream = fs.createReadStream(file);
@@ -2509,7 +2648,7 @@ export function createHandler(deps: HttpDeps) {
         return;
       }
       if (url.pathname === '/ws') throw new HttpError(426, '需要 WebSocket 升级');
-      if (deps.webDist) return serveStatic(req, res, url);
+      if (deps.webDist) return await serveStatic(req, res, url);
       throw new HttpError(404, '未找到');
     } catch (e) {
       const status = e instanceof HttpError ? e.status : 500;

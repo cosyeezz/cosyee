@@ -45,6 +45,8 @@ export interface AccountMenuProps {
   version?: number;
   /** 是否远程访问（bootstrap.remote）：Codex 登录对话框默认选设备码 */
   remote?: boolean;
+  /** 由侧栏占位触发器点击后懒加载挂载时直接展开弹层 */
+  initialOpen?: boolean;
 }
 
 interface DialogState {
@@ -136,8 +138,8 @@ function DisplayRow({
   );
 }
 
-export function AccountMenu({ account, version = 0, remote = false }: AccountMenuProps) {
-  const [open, setOpen] = useState(false);
+export function AccountMenu({ account, version = 0, remote = false, initialOpen = false }: AccountMenuProps) {
+  const [open, setOpen] = useState(initialOpen);
   /** 管理账号面板 */
   const [manage, setManage] = useState(false);
   const [data, setData] = useState<AccountList | null>(null);

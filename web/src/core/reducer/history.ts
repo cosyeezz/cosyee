@@ -40,6 +40,10 @@ interface Ctx {
   cmd: { name: string; args: string } | null;
   /** 子代理模式下 cosyee_usage 报告的上下文窗口 */
   contextWindow?: number;
+  /** 本页第一轮在全量活跃分支里的 0-based 轮次下标（非分页时为 0） */
+  turnOffset: number;
+  /** 服务端已随首页给出全量 meta（cache / compactions），无需再从局部条目覆盖 */
+  serverMeta: boolean;
 }
 
 /** user 条目的文字：字符串，或 text 块拼接；含 tool_result 的返回 null */
@@ -82,7 +86,7 @@ function closeCur(ctx: Ctx, running: boolean): void {
 
 function openTurn(ctx: Ctx, text: string, at: number, extra?: { userId?: string; steer?: boolean }): void {
   closeCur(ctx, false);
-  ctx.cur = { turn: makeTurn(ctx.turns.length, text, at, extra), book: newBook(at), now: at };
+  ctx.cur = { turn: makeTurn(ctx.turnOffset + ctx.turns.length, text, at, extra), book: newBook(at), now: at };
 }
 
 /** 这条条目是不是真实的用户输入（会开新轮的 user 文本） */
@@ -187,10 +191,25 @@ function settleStopped(ctx: Ctx, content: unknown, at: number): void {
   }
 }
 
-function processEntries(entries: unknown[], sub: boolean, running: boolean): Ctx {
-  const ctx: Ctx = { turns: [], cur: null, last: null, meta: {}, sub, cmd: null };
+function processEntries(
+  entries: unknown[],
+  sub: boolean,
+  running: boolean,
+  turnOffset = 0,
+  serverMeta?: Pick<SessionMeta, 'cache' | 'compactions'>,
+): Ctx {
+  const hasServerMeta = !sub && Boolean(serverMeta && (serverMeta.cache?.length || serverMeta.compactions?.length));
+  const initialMeta: SessionMeta = hasServerMeta
+    ? {
+        ...(serverMeta?.cache?.length ? { cache: serverMeta.cache.slice() } : {}),
+        ...(serverMeta?.compactions?.length ? { compactions: serverMeta.compactions.slice() } : {}),
+      }
+    : {};
+  const ctx: Ctx = { turns: [], cur: null, last: null, meta: initialMeta, sub, cmd: null, turnOffset, serverMeta: hasServerMeta };
   let last = 0;
-  for (const raw of sub ? entries : activeBranch(entries)) {
+  // 分页条目已由服务端基于全量裁剪过活跃分支（turnOffset > 0 或带 serverMeta）；全量/旧版客户端仍走 activeBranch
+  const source = sub || turnOffset > 0 || hasServerMeta ? entries : activeBranch(entries);
+  for (const raw of source) {
     if (!isObj(raw)) continue;
     const at = entryTime(raw, last);
     last = at;
@@ -287,8 +306,10 @@ function processEntries(entries: unknown[], sub: boolean, running: boolean): Ctx
         if (!ctx.cur) break;
         touch(ctx.cur, '');
         applyAssistantMessage(ctx.cur, '', raw.message);
-        const p = cachePointOf(raw.message, sub ? 0 : ctx.turns.length, at);
-        if (p) pushCachePoint((ctx.meta.cache ??= []), p);
+        if (!ctx.serverMeta) {
+          const p = cachePointOf(raw.message, sub ? 0 : ctx.turnOffset + ctx.turns.length, at);
+          if (p) pushCachePoint((ctx.meta.cache ??= []), p);
+        }
         break;
       }
       case 'system': {
@@ -300,9 +321,10 @@ function processEntries(entries: unknown[], sub: boolean, running: boolean): Ctx
           break;
         }
         if (raw.subtype === 'compact_boundary') {
-          if (sub) break;
+          if (sub || ctx.serverMeta) break;
           const cache = ctx.meta.cache;
-          const m = compactMarkOf(raw, ctx.cur ? ctx.turns.length : Math.max(0, ctx.turns.length - 1), cache?.length ? cache[cache.length - 1]!.id : null, at);
+          const turnIdx = ctx.turnOffset + (ctx.cur ? ctx.turns.length : Math.max(0, ctx.turns.length - 1));
+          const m = compactMarkOf(raw, turnIdx, cache?.length ? cache[cache.length - 1]!.id : null, at);
           if (m) pushCompactMark((ctx.meta.compactions ??= []), m);
           break;
         }
@@ -322,11 +344,38 @@ function processEntries(entries: unknown[], sub: boolean, running: boolean): Ctx
 
 /**
  * 主会话 jsonl 条目 → 状态。opts.running=true 表示进程仍在跑，最后一轮保持未结束（等待 replay / 实时事件接上）。
+ * opts.turnOffset：分页时本页第一轮在全量里的 0-based 轮次下标；opts.meta：服务端算好的全量 cache / compactions。
  * 返回的 book 属于最后一轮，实时事件可以直接接着应用。
  */
-export function buildFromHistory(entries: unknown[], opts: { running?: boolean } = {}): ConvState {
-  const ctx = processEntries(entries, false, opts.running === true);
-  return { turns: ctx.turns, meta: ctx.meta, book: ctx.last?.book ?? null };
+export function buildFromHistory(
+  entries: unknown[],
+  opts: { running?: boolean; turnOffset?: number; meta?: Pick<SessionMeta, 'cache' | 'compactions'> } = {},
+): ConvState {
+  const offset = opts.turnOffset && opts.turnOffset > 0 ? opts.turnOffset : 0;
+  const ctx = processEntries(entries, false, opts.running === true, offset, opts.meta);
+  return offset > 0
+    ? { turns: ctx.turns, meta: ctx.meta, book: ctx.last?.book ?? null, turnOffset: offset }
+    : { turns: ctx.turns, meta: ctx.meta, book: ctx.last?.book ?? null };
+}
+
+/**
+ * 把翻页拿到的更早一批历史条目拼到当前状态前面，保持当前 book / meta 与已有轮的对象引用不变。
+ * 按 turn.id 去重，避免边界重合时重复插入。
+ */
+export function prependFromHistory(conv: ConvState, olderEntries: unknown[], startTurn: number): ConvState {
+  const offset = startTurn > 0 ? startTurn : 0;
+  const older = buildFromHistory(olderEntries, { running: false, turnOffset: offset });
+  if (older.turns.length === 0) {
+    return offset === (conv.turnOffset ?? 0)
+      ? conv
+      : offset > 0 ? { ...conv, turnOffset: offset } : { turns: conv.turns, meta: conv.meta, book: conv.book };
+  }
+  const seen = new Set(conv.turns.map((t) => t.id));
+  const freshOlder = older.turns.filter((t) => !seen.has(t.id));
+  const turns = freshOlder.length > 0 ? [...freshOlder, ...conv.turns] : conv.turns;
+  return offset > 0
+    ? { turns, meta: conv.meta, book: conv.book, turnOffset: offset }
+    : { turns, meta: conv.meta, book: conv.book };
 }
 
 export interface SubagentHistory {

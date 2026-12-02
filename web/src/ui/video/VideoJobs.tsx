@@ -4,6 +4,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import type { VideoJobView } from '@cosyee/shared';
 import { api, socket } from '../../core/api';
+import { scheduleIdle } from '../../core/idle';
 import { isFinished, pruneVideoJobs, upsertVideoJob, VIDEO_DONE_LINGER_MS, visibleVideoJobs, waitRemaining } from '../../core/reducer/video';
 import { Icon } from '../icons/Icon';
 import './VideoJobs.css';
@@ -59,12 +60,12 @@ export function VideoJobs({ sessionKey }: { sessionKey: string | null }) {
         .then((s) => { if (alive) setJobs((l) => s.jobs.reduce(upsertVideoJob, l)); })
         .catch(() => { /* 老服务端没有这个接口 */ });
     };
-    pull();
+    const cancelIdle = scheduleIdle(pull, { delayMs: 400, timeoutMs: 2000 });
     const off = socket.on((m) => {
       if (m.t === 'video.job') setJobs((l) => upsertVideoJob(l, m.job));
     });
     const offRe = socket.onReconnect(pull);
-    return () => { alive = false; off(); offRe(); };
+    return () => { alive = false; cancelIdle(); off(); offRe(); };
   }, []);
 
   const visible = useMemo(() => visibleVideoJobs(jobs, sessionKey), [jobs, sessionKey]);

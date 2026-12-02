@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isFile, spawnSpec } from '../claude/bin.js';
+import { cachedBinLookup, isFile, spawnSpec } from '../claude/bin.js';
 
 export const PI_PACKAGE = '@earendil-works/pi-coding-agent';
 
@@ -54,12 +54,25 @@ export function cliFromPackageRoot(pkgRoot: string): string | null {
   return isFile(cand) ? cand : null;
 }
 
-/** 包根里 package.json 的版本号；读不到为 null */
+const piPkgVersionCache = new Map<string, { mtimeMs: number; size: number; version: string | null }>();
+
+/** 包根里 package.json 的版本号（按 path+mtime+size 缓存）；读不到为 null */
 export function piPackageVersion(pkgRoot: string | null): string | null {
   if (!pkgRoot) return null;
-  const pj = readJson(path.join(pkgRoot, 'package.json'));
-  const v = pj?.version;
-  return typeof v === 'string' && /^\d+\.\d+\.\d+/.test(v) ? v : null;
+  const pkgPath = path.join(pkgRoot, 'package.json');
+  try {
+    const st = fs.statSync(pkgPath);
+    if (!st.isFile() || st.size > 1024 * 1024) return null;
+    const hit = piPkgVersionCache.get(pkgPath);
+    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.version;
+    const pj = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as Record<string, unknown>;
+    const v = pj && typeof pj === 'object' && !Array.isArray(pj) ? pj.version : undefined;
+    const version = typeof v === 'string' && /^\d+\.\d+\.\d+/.test(v) ? v : null;
+    piPkgVersionCache.set(pkgPath, { mtimeMs: st.mtimeMs, size: st.size, version });
+    return version;
+  } catch {
+    return null;
+  }
 }
 
 /** 垫片文本里写死的包根（%dp0% / $basedir 替换成垫片目录） */
@@ -141,24 +154,31 @@ export function resolvePiInfo(env: NodeJS.ProcessEnv = process.env, o: PiResolve
     if (!isFile(override)) return null;
     return finish(override, true);
   }
-  const pathDirs = (env.PATH ?? env.Path ?? '')
-    .split(path.delimiter)
-    .map((d) => (platform === 'win32' ? d.trim().replace(/^"|"$/g, '') : d.trim()))
-    .filter(Boolean);
-  // PATH 里找到的不是 npm 版 Pi（如同名别的工具）时，再看默认 npm 目录
-  const first = searchDirs(pathDirs, platform);
-  if (first) {
-    const info = finish(first, false);
-    if (info.cliJs) return info;
-    const fallback = searchDirs(defaultDirs(env, platform, home), platform);
-    if (fallback && path.resolve(fallback) !== path.resolve(first)) {
-      const alt = finish(fallback, false);
-      if (alt.cliJs) return alt;
+  const key = `${platform}\0${home}\0${env.APPDATA ?? ''}\0${env.PATH ?? env.Path ?? ''}`;
+  return cachedBinLookup(
+    'pi',
+    key,
+    (i) => (i.pkgRoot ? [i.cliJs ?? i.rawPath, path.join(i.pkgRoot, 'package.json')] : i.cliJs ?? i.rawPath),
+    () => {
+    const pathDirs = (env.PATH ?? env.Path ?? '')
+      .split(path.delimiter)
+      .map((d) => (platform === 'win32' ? d.trim().replace(/^"|"$/g, '') : d.trim()))
+      .filter(Boolean);
+    // PATH 里找到的不是 npm 版 Pi（如同名别的工具）时，再看默认 npm 目录
+    const first = searchDirs(pathDirs, platform);
+    if (first) {
+      const info = finish(first, false);
+      if (info.cliJs) return info;
+      const fallback = searchDirs(defaultDirs(env, platform, home), platform);
+      if (fallback && path.resolve(fallback) !== path.resolve(first)) {
+        const alt = finish(fallback, false);
+        if (alt.cliJs) return alt;
+      }
+      return info;
     }
-    return info;
-  }
-  const hit = searchDirs(defaultDirs(env, platform, home), platform);
-  return hit ? finish(hit, false) : null;
+    const hit = searchDirs(defaultDirs(env, platform, home), platform);
+    return hit ? finish(hit, false) : null;
+  });
 }
 
 export interface PiSpawn {

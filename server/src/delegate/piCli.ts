@@ -4,26 +4,43 @@
 import type { PiCliStatus } from '@cosyee/shared';
 import { fetchJsonLimited, pickString } from '../components/common.js';
 import { HttpError } from '../workspaces.js';
-import { type CliCommandRunner, CliManager, customProgramError, defaultFindNpm, hasNewerRelease } from './cliCommon.js';
-import { PI_PACKAGE, probePiVersion, resolvePiInfo, type PiInfo } from './pi.js';
+import {
+  type CliCommandRunner,
+  type CliFileStat,
+  CliManager,
+  CliVersionProbe,
+  customProgramError,
+  defaultFindNpm,
+  defaultStatFile,
+  hasNewerRelease,
+} from './cliCommon.js';
+import { PI_PACKAGE, piPackageVersion, piSpawnSpec, resolvePiInfo, type PiInfo } from './pi.js';
 
 export const PI_NPM_LATEST_URL = `https://registry.npmjs.org/${PI_PACKAGE}/latest`;
 
+const VERSION_TIMEOUT_MS = 8_000;
 const CHECK_TIMEOUT_MS = 15_000;
 const MANIFEST_MAX_BYTES = 256 * 1024;
+
+function parsePiVersion(out: string): string | null {
+  const m = /(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/.exec(out);
+  return m ? m[1]! : null;
+}
 
 export interface PiCliOptions {
   resolvePi?: (env?: NodeJS.ProcessEnv) => PiInfo | null;
   env?: () => NodeJS.ProcessEnv;
+  statFile?: (filePath: string) => CliFileStat | null;
   runCommand?: CliCommandRunner;
   fetch?: typeof globalThis.fetch;
   findNpm?: (env: NodeJS.ProcessEnv, platform: NodeJS.Platform) => string | null;
-  /** 读版本号；默认读 package.json，读不到跑 --version */
+  /** 读版本号；默认读 package.json，读不到异步跑 --version 并按 path+mtime+size 缓存 */
   version?: (info: PiInfo, env: NodeJS.ProcessEnv) => string | null;
   /** 正在执行的委派进程数 */
   processes?: () => number;
   platform?: NodeJS.Platform;
   now?: () => number;
+  versionTimeoutMs?: number;
   checkTimeoutMs?: number;
   jobTimeoutMs?: number;
   logMaxLines?: number;
@@ -36,18 +53,40 @@ export class PiCli extends CliManager<PiCliStatus> {
   private readonly resolveFn: (env?: NodeJS.ProcessEnv) => PiInfo | null;
   private readonly fetchFn: typeof globalThis.fetch;
   private readonly findNpmFn: (env: NodeJS.ProcessEnv, platform: NodeJS.Platform) => string | null;
-  private readonly versionFn: (info: PiInfo, env: NodeJS.ProcessEnv) => string | null;
+  private readonly customVersionFn?: (info: PiInfo, env: NodeJS.ProcessEnv) => string | null;
+  private readonly versions: CliVersionProbe;
   private readonly processesFn: () => number;
   private readonly checkTimeoutMs: number;
+  private lastInfo: PiInfo | null = null;
 
   constructor(o: PiCliOptions = {}) {
     super(o);
     this.resolveFn = o.resolvePi ?? ((env) => resolvePiInfo(env));
     this.fetchFn = o.fetch ?? globalThis.fetch;
     this.findNpmFn = o.findNpm ?? defaultFindNpm;
-    this.versionFn = o.version ?? ((info, env) => probePiVersion(info, env));
+    this.customVersionFn = o.version;
     this.processesFn = o.processes ?? (() => 0);
     this.checkTimeoutMs = o.checkTimeoutMs ?? CHECK_TIMEOUT_MS;
+    this.versions = new CliVersionProbe({
+      statFile: o.statFile ?? defaultStatFile,
+      run: (execPath, signal) => {
+        const info = this.lastInfo && (this.lastInfo.cliJs ?? this.lastInfo.rawPath) === execPath
+          ? this.lastInfo
+          : { rawPath: execPath, cliJs: null, pkgRoot: null, installKind: 'other' as const };
+        const spec = piSpawnSpec(info, ['--version']);
+        return this.runCmd(spec.command, spec.args, { env: this.envFn(), signal });
+      },
+      parse: parsePiVersion,
+      timeoutMs: o.versionTimeoutMs ?? VERSION_TIMEOUT_MS,
+    });
+  }
+
+  private async readVersion(info: PiInfo, env: NodeJS.ProcessEnv, force = false): Promise<string | null> {
+    if (this.customVersionFn) return this.customVersionFn(info, env);
+    const fromPkg = piPackageVersion(info.pkgRoot);
+    if (fromPkg) return fromPkg;
+    this.lastInfo = info;
+    return this.versions.read(info.cliJs ?? info.rawPath, force);
   }
 
   private isCustom(env: NodeJS.ProcessEnv, info: PiInfo | null): boolean {
@@ -57,7 +96,7 @@ export class PiCli extends CliManager<PiCliStatus> {
   async status(): Promise<PiCliStatus> {
     const env = this.envFn();
     const info = this.resolveFn(env);
-    const version = info ? this.versionFn(info, env) : null;
+    const version = info ? await this.readVersion(info, env) : null;
     const updateAvailable = info !== null && hasNewerRelease(version, this.latest);
     const n = this.processesFn();
     return {
@@ -95,11 +134,17 @@ export class PiCli extends CliManager<PiCliStatus> {
       if (!npm) return `${job.verb}失败：找不到 npm（请确认 Node.js 已安装且在 PATH 中）`;
       const failure = await job.exec(npm, ['install', '-g', `${PI_PACKAGE}@latest`]);
       if (failure) return failure;
+      this.versions.clear();
       const next = this.resolveFn(this.envFn());
       if (!next) return job.kind === 'install' ? '安装命令已完成，但没找到 pi' : '升级后没找到 pi';
-      const v = this.versionFn(next, this.envFn());
+      const v = await this.readVersion(next, this.envFn(), true);
       this.appendLog(v ? `完成，当前版本：${v}` : '完成');
       return () => this.runUpdatedHook();
     });
+  }
+
+  override dispose(): void {
+    this.versions.abort();
+    super.dispose();
   }
 }

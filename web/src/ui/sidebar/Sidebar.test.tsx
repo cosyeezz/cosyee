@@ -1,11 +1,14 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, useState } from 'react';
+import { act, useCallback, useRef, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { DeletedSession, SessionSummary } from '@cosyee/shared';
 import { ConfirmActionButton, CONFIRM_DELAY_MS } from './ActionButtons';
+import * as formatTime from './formatTime';
 import { SearchRow } from './SearchRow';
+import { SessionRow } from './SessionRow';
 import { Sidebar, type SidebarProps } from './Sidebar';
+import * as sidebarUtil from './sidebarUtil';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -269,5 +272,115 @@ describe('Sidebar', () => {
     const list = document.querySelector('.cz-sidebar__deleted-list')!;
     expect(list.textContent).toContain('旧会话');
     expect(list.textContent).toContain('axiom');
+  });
+
+  it('会话列表数据不变时，无关状态变化不会触发 Sidebar 或 SessionRow 重渲染', () => {
+    const rowFormatSpy = vi.spyOn(formatTime, 'formatLastActive');
+    const displayTitleSpy = vi.spyOn(sidebarUtil, 'displayTitle');
+    const workspaces = [{ path: 'F:\\Cosyee', name: 'Cosyee' }];
+    const sessions = [s('a', 'Alpha'), s('b', 'Beta'), s('c', 'Gamma')];
+    const pinned: SessionSummary[] = [];
+    const deleted: DeletedSession[] = [];
+    const selected: string[] = [];
+
+    function Host() {
+      const [unrelated, setUnrelated] = useState(0);
+      const [currentId, setCurrentId] = useState<string | null>('a');
+      const actionsRef = useRef({ select: (id: string) => { selected.push(id); setCurrentId(id); } });
+      actionsRef.current = { select: (id: string) => { selected.push(id); setCurrentId(id); } };
+      const noop = useCallback(() => {}, []);
+      const onSelect = useCallback((id: string) => actionsRef.current.select(id), []);
+      const onSession = useCallback((_s: SessionSummary) => {}, []);
+      const onId = useCallback((_id: string) => {}, []);
+      const onDeleteMany = useCallback((_cwd: string, _ids: string[]) => {}, []);
+      const onIds = useCallback((_ids: string[]) => {}, []);
+
+      return (
+        <div>
+          <button type="button" data-testid="bump" onClick={() => setUnrelated((n) => n + 1)}>
+            {unrelated}
+          </button>
+          <Sidebar
+            workspaces={workspaces}
+            sessions={sessions}
+            pinned={pinned}
+            deleted={deleted}
+            currentSessionId={currentId}
+            account={null}
+            onNewSession={noop}
+            onCollapse={noop}
+            onSelectSession={onSelect}
+            onTogglePin={onSession}
+            onDeleteSession={onSession}
+            onRestoreSession={onId}
+            onPurgeSession={onId}
+            onDeleteSessions={onDeleteMany}
+            onRestoreSessions={onIds}
+            onPurgeSessions={onIds}
+          />
+        </div>
+      );
+    }
+
+    try {
+      mount(<Host />);
+      // 首次挂载：3 条 SessionRow 各渲染一次
+      expect(rowFormatSpy).toHaveBeenCalledTimes(3);
+      expect(displayTitleSpy).toHaveBeenCalledTimes(3);
+
+      // 多次触发与侧栏无关的状态变化（模拟 WS 消息流式更新）：Sidebar 与所有 SessionRow 均不重渲染
+      const bump = document.querySelector('[data-testid="bump"]')!;
+      click(bump);
+      click(bump);
+      click(bump);
+      expect(bump.textContent).toBe('3');
+      expect(rowFormatSpy).toHaveBeenCalledTimes(3);
+      expect(displayTitleSpy).toHaveBeenCalledTimes(3);
+
+      // 切到会话 b：只重渲染状态变化的 a 与 b 两行，未变化的 Gamma 行不重渲染
+      displayTitleSpy.mockClear();
+      rowFormatSpy.mockClear();
+      const betaBtn = [...document.querySelectorAll('.cz-sidebar__row-main')].find((b) => b.textContent?.includes('Beta'))!;
+      click(betaBtn);
+      expect(selected).toEqual(['b']);
+      expect(displayTitleSpy.mock.calls.map(([title]) => title)).not.toContain('Gamma');
+      expect(displayTitleSpy.mock.calls.map(([title]) => title)).toContain('Alpha');
+      expect(displayTitleSpy.mock.calls.map(([title]) => title)).toContain('Beta');
+
+      // 单独验证 SessionRow 本身被 React.memo 包裹
+      expect((SessionRow as unknown as { $$typeof?: symbol }).$$typeof).toBe(Symbol.for('react.memo'));
+      expect((Sidebar as unknown as { $$typeof?: symbol }).$$typeof).toBe(Symbol.for('react.memo'));
+    } finally {
+      rowFormatSpy.mockRestore();
+      displayTitleSpy.mockRestore();
+    }
+  });
+
+  it('相对时间按低频 tick 定时更新，且页面隐藏时暂停、恢复可见后立即更新', () => {
+    let hidden = false;
+    const prevDesc = Object.getOwnPropertyDescriptor(document, 'hidden');
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
+    try {
+      vi.setSystemTime(new Date(2026, 11, 2, 23, 59, 30));
+      const ts = new Date(2026, 11, 2, 23, 50, 0).getTime();
+
+      mount(<Sidebar {...props({ sessions: [s('a', 'Alpha', { lastActiveAt: ts })] })} />);
+      const timeText = () => document.querySelector('.cz-sidebar__row-time')!.textContent;
+      expect(timeText()).toBe('23:50');
+
+      // 页面隐藏期间跨午夜：不更新
+      hidden = true;
+      act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+      act(() => { vi.advanceTimersByTime(60_000); });
+      expect(timeText()).toBe('23:50');
+
+      // 恢复可见：立即补跑一次，时间变为「昨天」
+      hidden = false;
+      act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+      expect(timeText()).toBe('昨天');
+    } finally {
+      if (prevDesc) Object.defineProperty(document, 'hidden', prevDesc);
+      else Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+    }
   });
 });

@@ -4,8 +4,8 @@
 import { startTransition, useCallback, useEffect, useRef, useState } from 'react';
 import type { AppliedSettings, ContextUsage, DelegateJobInfo, PendingPrompt, QueueItem, ReplyMap, RunStatus, ServerMsg, StopInfo } from '@cosyee/shared';
 import { api, socket } from '../core/api';
-import { dropHistory, getHistory, putHistory } from '../core/historyCache';
-import { applyDelegates, applyEvent, applyReplay, applyStatus, batch, fromHistory, initState, type ConvState } from '../core/reducer';
+import { dropHistory, getHistory, HISTORY_PAGE_LIMIT, putHistory } from '../core/historyCache';
+import { applyDelegates, applyEvent, applyReplay, applyStatus, batch, fromHistory, initState, prependHistory, type ConvState } from '../core/reducer';
 
 export interface SessionView {
   id: string;
@@ -31,6 +31,12 @@ export interface SessionView {
   /** 历史加载中 */
   loading: boolean;
   loadError?: string;
+  /** 还有更早的历史页未加载 */
+  hasMore: boolean;
+  /** 正在向上加载更早一页 */
+  loadingMore: boolean;
+  /** 已加载最早条目的 1-based 行号游标（用于 before 参数） */
+  startLine: number;
 }
 
 type SessionMsg = Extract<ServerMsg, { sessionId: string }>;
@@ -41,21 +47,37 @@ type SessionMsg = Extract<ServerMsg, { sessionId: string }>;
 export function useSessionStream(sessionId: string | null, cwd: string | null, fresh: boolean) {
   const [view, setView] = useState<SessionView | null>(null);
   const curRef = useRef<SessionView | null>(null);
+  const loadOlderRef = useRef<() => Promise<boolean>>(async () => false);
 
   useEffect(() => {
     if (!sessionId || !cwd) {
       curRef.current = null;
+      loadOlderRef.current = async () => false;
       setView(null);
       return;
     }
     let alive = true;
     let loaded = fresh;
     let pending: SessionMsg[] = [];
+    let historyVersion: string | undefined;
+    let olderInflight: Promise<boolean> | null = null;
     const cur: SessionView = {
-      id: sessionId, conv: initState(), status: null, applied: null, context: null, contextChecked: fresh, queue: [], prompts: [], delegates: [], delegatesKnown: false, stop: null, replies: {}, loading: !fresh,
+      id: sessionId, conv: initState(), status: null, applied: null, context: null, contextChecked: fresh, queue: [], prompts: [], delegates: [], delegatesKnown: false, stop: null, replies: {}, loading: !fresh, hasMore: false, loadingMore: false, startLine: 0,
     };
     curRef.current = cur;
     const commit = () => { if (alive) setView({ ...cur }); };
+
+    // 流式事件按帧（rAF / 后台标签 16ms 定时器）合并一次 batch + commit，避免每条 delta 都触发 React 渲染
+    let streamQueue: SessionMsg[] = [];
+    let flushKind: 'raf' | 'timer' | null = null;
+    let flushId = 0;
+
+    const cancelScheduledFlush = () => {
+      if (flushKind === 'raf' && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(flushId);
+      else if (flushKind === 'timer') clearTimeout(flushId);
+      flushKind = null;
+      flushId = 0;
+    };
 
     /** 把委派快照落到会话流上（历史 / replay 重建会话流后要重放一遍） */
     const applyJobs = () => {
@@ -88,6 +110,27 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
       }
     };
 
+    const flushStream = (shouldCommit: boolean) => {
+      cancelScheduledFlush();
+      if (streamQueue.length === 0) return;
+      const q = streamQueue;
+      streamQueue = [];
+      batch(() => { for (const ev of q) apply(ev); });
+      if (shouldCommit) commit();
+    };
+
+    const scheduleStreamFlush = () => {
+      if (flushKind !== null) return;
+      const hidden = typeof document !== 'undefined' && document.hidden;
+      if (!hidden && typeof requestAnimationFrame === 'function') {
+        flushKind = 'raf';
+        flushId = requestAnimationFrame(() => flushStream(true));
+      } else {
+        flushKind = 'timer';
+        flushId = window.setTimeout(() => flushStream(true), 16);
+      }
+    };
+
     const off = socket.on((m) => {
       if (!('sessionId' in m) || m.sessionId !== sessionId) return;
       if (!loaded && (m.t === 'event' || m.t === 'replay' || m.t === 'status')) {
@@ -97,6 +140,13 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
         if (m.t === 'replay') cur.status = m.status;
         return;
       }
+      if (m.t === 'event') {
+        streamQueue.push(m);
+        scheduleStreamFlush();
+        return;
+      }
+      // 非流式事件先同步排空已排队的 delta，保证严格的消息先后顺序
+      flushStream(false);
       apply(m);
       commit();
     });
@@ -104,6 +154,38 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
     commit();
 
     const isRunning = () => cur.status === 'running' || cur.status === 'starting';
+
+    const loadOlder = (): Promise<boolean> => {
+      if (!alive || !cur.hasMore || cur.startLine <= 1) return Promise.resolve(false);
+      if (olderInflight) return olderInflight;
+      const before = cur.startLine;
+      cur.loadingMore = true;
+      commit();
+      const job = api.history(sessionId, cwd, { limit: HISTORY_PAGE_LIMIT, before })
+        .then((r) => {
+          if (!alive) return false;
+          if (!r.entries) return false;
+          const startTurn = r.range?.startTurn ?? 0;
+          cur.conv = prependHistory(cur.conv, r.entries, startTurn);
+          cur.hasMore = r.hasMore === true && (r.range?.startLine ?? 0) > 1 && (r.range?.startLine ?? 0) < before;
+          cur.startLine = r.range?.startLine ?? 0;
+          if (historyVersion && !isRunning()) {
+            putHistory(cwd, sessionId, historyVersion, cur.conv, { hasMore: cur.hasMore, startLine: cur.startLine });
+          }
+          return true;
+        })
+        .catch(() => false)
+        .finally(() => {
+          olderInflight = null;
+          if (!alive) return;
+          cur.loadingMore = false;
+          commit();
+        });
+      olderInflight = job;
+      return job;
+    };
+    loadOlderRef.current = loadOlder;
+
     /** 拉历史并重建会话流，期间到达的 event / replay / status 排队，载入后按顺序应用 */
     let loadSeq = 0;
     const loadHistory = (quiet: boolean) => {
@@ -111,26 +193,39 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
       const stale = () => !alive || seq !== loadSeq;
       const hit = getHistory(cwd, sessionId);
       let ok = false;
-      api.history(sessionId, cwd, hit?.version)
+      api.history(sessionId, cwd, { since: hit?.version, limit: HISTORY_PAGE_LIMIT })
         .then(async (r) => {
           if (stale()) return;
           if (r.replies) cur.replies = r.replies;
-          // 没变且进程不在跑：直接复用上次构建好的状态
+          // 没变且进程不在跑：直接复用上次构建好的状态（含已加载页范围）
           if (r.unchanged && hit && !isRunning()) {
             cur.conv = hit.conv;
+            cur.hasMore = hit.hasMore;
+            cur.startLine = hit.startLine;
+            historyVersion = r.version ?? hit.version;
             ok = true;
             return;
           }
-          // 没变但进程在跑（缓存是按「已结束」构建的，最后一轮要保持未结束）：重新拉完整历史
-          if (!r.entries) r = await api.history(sessionId, cwd);
+          // 没变但进程在跑（缓存是按「已结束」构建的，最后一轮要保持未结束）：重新拉首页
+          if (!r.entries) r = await api.history(sessionId, cwd, { limit: HISTORY_PAGE_LIMIT });
           if (stale()) return;
           if (r.replies) cur.replies = r.replies;
           if (!r.entries) throw new Error('历史记录为空');
           const running = isRunning();
-          cur.conv = fromHistory(r.entries, { running });
+          cur.conv = fromHistory(r.entries, {
+            running,
+            turnOffset: r.range?.startTurn ?? 0,
+            meta: r.meta,
+          });
+          cur.hasMore = r.hasMore === true;
+          cur.startLine = r.range?.startLine ?? 0;
+          historyVersion = r.version;
           ok = true;
-          if (r.version && !running) putHistory(cwd, sessionId, r.version, cur.conv);
-          else dropHistory(cwd, sessionId);
+          if (r.version && !running) {
+            putHistory(cwd, sessionId, r.version, cur.conv, { hasMore: cur.hasMore, startLine: cur.startLine });
+          } else {
+            dropHistory(cwd, sessionId);
+          }
         })
         .catch((err: unknown) => {
           // 重连后的补拉失败：保留当前会话流，只把排队的事件照旧应用上去
@@ -155,6 +250,7 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
     // 续轮或断线期间已结束的轮补不回来——在后台重拉一次历史再接上重放，画面保持不动（不清空、不出骨架）
     const offReconnect = socket.onReconnect(() => {
       if (!alive) return;
+      flushStream(false);
       // 首次加载还没完成时重连：照常按首次加载处理（失败要报错，否则会停在空白）
       const quiet = !cur.loading;
       loaded = false;
@@ -172,11 +268,28 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
 
     return () => {
       alive = false;
+      cancelScheduledFlush();
       off();
       offReconnect();
       socket.send({ t: 'unsubscribe', sessionId });
     };
   }, [sessionId, cwd, fresh]);
+
+  /** 向上加载更早一页历史 */
+  const loadOlder = useCallback(() => loadOlderRef.current(), []);
+
+  /** 按需循环向上加载，直到满足条件或没有更早历史（用于按轮跳转、回复定位、rewind 列表） */
+  const ensureLoaded = useCallback(async (predicate: (conv: ConvState) => boolean): Promise<boolean> => {
+    const startId = curRef.current?.id;
+    if (!startId) return false;
+    while (curRef.current?.id === startId) {
+      if (predicate(curRef.current.conv)) return true;
+      if (!curRef.current.hasMore) return false;
+      const ok = await loadOlderRef.current();
+      if (!ok) return false;
+    }
+    return false;
+  }, []);
 
   /** 外部补丁（例如手动刷新上下文后写回） */
   const patch = useCallback((fn: (v: SessionView) => void) => {
@@ -186,5 +299,5 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
     setView({ ...cur });
   }, []);
 
-  return { view, patch };
+  return { view, patch, loadOlder, ensureLoaded };
 }

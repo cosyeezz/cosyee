@@ -54,6 +54,8 @@ export function createClaudeAdapter(opts: ClaudeAdapterOptions): ComponentAdapte
   let latest: string | null = null;
   let checkedAt: number | null = null;
   let cache: { path: string; mtimeMs: number; size: number; version: string } | null = null;
+  let inflight: Promise<string | null> | null = null;
+  let inflightPath: string | null = null;
   let updating: Promise<void> | null = null;
 
   const isCustom = (env: NodeJS.ProcessEnv) => Boolean(opts.claudePath) || Boolean(env.COSYEE_CLAUDE?.trim());
@@ -67,20 +69,36 @@ export function createClaudeAdapter(opts: ClaudeAdapterOptions): ComponentAdapte
     if (!force && st && cache && cache.path === p && cache.mtimeMs === st.mtimeMs && cache.size === st.size) {
       return cache.version;
     }
-    const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), versionTimeoutMs);
-    timer.unref?.();
-    try {
-      const res = await runCmd(p, ['--version'], { env: runEnv(), signal: ac.signal });
-      if (res.code !== 0) return null;
-      const v = parseAgyVersion(res.stdout) ?? parseAgyVersion(res.stderr);
-      if (v && st) cache = { path: p, mtimeMs: st.mtimeMs, size: st.size, version: v };
-      return v;
-    } catch {
-      return null;
-    } finally {
-      clearTimeout(timer);
+    if (!force && inflight && inflightPath === p) {
+      return inflight;
     }
+    const run = (async (): Promise<string | null> => {
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), versionTimeoutMs);
+      timer.unref?.();
+      try {
+        const res = await runCmd(p, ['--version'], { env: runEnv(), signal: ac.signal });
+        if (res.code !== 0) return null;
+        const v = parseAgyVersion(res.stdout) ?? parseAgyVersion(res.stderr);
+        if (v && st) cache = { path: p, mtimeMs: st.mtimeMs, size: st.size, version: v };
+        return v;
+      } catch {
+        return null;
+      } finally {
+        clearTimeout(timer);
+      }
+    })();
+    if (!force) {
+      inflight = run;
+      inflightPath = p;
+      void run.finally(() => {
+        if (inflight === run) {
+          inflight = null;
+          inflightPath = null;
+        }
+      });
+    }
+    return run;
   }
 
   return {

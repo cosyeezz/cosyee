@@ -135,6 +135,8 @@ export interface ComposerProps {
   rewindTargets?: RewindTarget[];
   /** 在浮层里选定了回退目标 */
   onRewind?: (targetId: string) => void;
+  /** 打开回退浮层前触发（分页历史场景下用于按需补全更早的轮次） */
+  onOpenRewind?: () => void;
   /** 输入框下方一行的左侧内容（新会话时放工作空间选择器）；不传则不占位 */
   footLeft?: ReactNode;
   /** 覆盖默认的占位提示 */
@@ -647,8 +649,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       const now = Date.now();
       if (now - lastEsc.current <= DOUBLE_ESC_MS) {
         lastEsc.current = 0;
-        if (props.rewindTargets?.length) setRewindOpen(true);
-        else showHint('没有可回退的消息');
+        if (props.rewindTargets?.length) {
+          props.onOpenRewind?.();
+          setRewindOpen(true);
+        } else showHint('没有可回退的消息');
       } else {
         lastEsc.current = now;
       }

@@ -119,7 +119,10 @@ export class UsageProvider {
   /** 切换账号时递增：旧账号还在路上的结果直接丢弃，不进缓存 */
   private gen = 0;
 
-  constructor(private readonly fetcher: () => Promise<UsageInfo | null> = fetchUsage) {}
+  constructor(
+    private readonly fetcher: () => Promise<UsageInfo | null> = fetchUsage,
+    private readonly now: () => number = Date.now,
+  ) {}
 
   /** 切换账号后调用：清掉缓存与在途请求 */
   reset(): void {
@@ -128,12 +131,12 @@ export class UsageProvider {
     this.pending = null;
   }
 
-  async get(refresh = false): Promise<UsageInfo | null> {
-    const c = this.cached;
-    if (c) {
-      const age = Date.now() - c.at;
-      if (age < (refresh ? MIN_REFRESH : c.ttl)) return c.value;
-    }
+  /** 等待后台刷新完成（测试用） */
+  async waitForRefresh(): Promise<void> {
+    if (this.pending) await this.pending.catch(() => {});
+  }
+
+  private startFetch(): Promise<UsageInfo | null> {
     if (this.pending) return this.pending;
     const gen = this.gen;
     const p: Promise<UsageInfo | null> = this.fetcher()
@@ -142,7 +145,7 @@ export class UsageProvider {
         if (gen !== this.gen) return null;
         // 失败时保留上一次的成功结果
         const keep = value ?? this.cached?.value ?? null;
-        this.cached = { at: Date.now(), ttl: value ? TTL_OK : TTL_FAIL, value: keep };
+        this.cached = { at: this.now(), ttl: value ? TTL_OK : TTL_FAIL, value: keep };
         return keep;
       })
       .finally(() => {
@@ -150,5 +153,19 @@ export class UsageProvider {
       });
     this.pending = p;
     return p;
+  }
+
+  async get(refresh = false): Promise<UsageInfo | null> {
+    const c = this.cached;
+    if (c) {
+      const age = this.now() - c.at;
+      if (age < (refresh ? MIN_REFRESH : c.ttl)) return c.value;
+      // 非手动强制刷新且有缓存：stale-while-revalidate，先返回缓存，后台异步刷新
+      if (!refresh) {
+        void this.startFetch();
+        return c.value;
+      }
+    }
+    return this.startFetch();
   }
 }

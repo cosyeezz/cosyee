@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isFile, spawnSpec } from '../claude/bin.js';
+import { cachedBinLookup, isFile, spawnSpec } from '../claude/bin.js';
 
 export const CODEBUDDY_PKG = '@tencent-ai/codebuddy-code';
 
@@ -145,12 +145,15 @@ export function resolveCodeBuddyInfo(env: NodeJS.ProcessEnv = process.env, o: Re
     if (!isFile(override)) return null;
     return { execPath: override, rawPath: override, installKind: 'custom' };
   }
-  const pathDirs = (env.PATH ?? env.Path ?? '')
-    .split(path.delimiter)
-    .map((d) => (platform === 'win32' ? d.trim().replace(/^"|"$/g, '') : d.trim()))
-    .filter(Boolean);
-  const hit = searchDirs(pathDirs, platform) ?? searchDirs(defaultDirs(env, platform, home), platform);
-  return hit ? finish(hit, null) : null;
+  const key = `${platform}\0${home}\0${env.APPDATA ?? ''}\0${env.PATH ?? env.Path ?? ''}`;
+  return cachedBinLookup('codebuddy', key, (i) => i.execPath, () => {
+    const pathDirs = (env.PATH ?? env.Path ?? '')
+      .split(path.delimiter)
+      .map((d) => (platform === 'win32' ? d.trim().replace(/^"|"$/g, '') : d.trim()))
+      .filter(Boolean);
+    const hit = searchDirs(pathDirs, platform) ?? searchDirs(defaultDirs(env, platform, home), platform);
+    return hit ? finish(hit, null) : null;
+  });
 }
 
 /** 只要实际启动路径（AcpFlavor.resolveBin 用） */

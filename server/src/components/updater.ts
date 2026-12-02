@@ -24,8 +24,12 @@ export const TICK_INTERVAL_MS = 60 * 60_000;
 export const CHECK_INTERVAL_MS = 24 * 60 * 60_000;
 /** 一次自动更新尝试之后，至少隔这么久才再自动尝试（失败不连续重试；成功但版本仍落后也不循环） */
 export const RETRY_INTERVAL_MS = 24 * 60 * 60_000;
-/** list() 内存短时缓存有效期（安装 / 更新 / 检查 / 部件操作后立即失效） */
+/** list() 内存短时缓存有效期（安装 / 更新 / 检查 / 部件操作后立即失效；过期时 stale-while-revalidate 后台刷新） */
 export const LIST_CACHE_TTL_MS = 10_000;
+/** 后台刷新 / 预热与冷探测并发上限（避免一次拉起全部 7+ 子进程） */
+export const LIST_REFRESH_CONCURRENCY = 2;
+/** 服务启动后延迟预热 agent-cli 版本的等待时间 */
+export const WARMUP_DELAY_MS = 3_000;
 
 export function isComponentId(v: string): v is ComponentId {
   return (COMPONENT_IDS as readonly string[]).includes(v);
@@ -84,6 +88,10 @@ export interface ComponentUpdaterOptions {
   timers?: Timers;
   firstTickMs?: number;
   tickIntervalMs?: number;
+  /** 启动后延迟预热 agent-cli 的时间（ms）；0 表示不自动预热 */
+  warmupDelayMs?: number;
+  /** list / 后台刷新最大并发数，默认 LIST_REFRESH_CONCURRENCY */
+  refreshConcurrency?: number;
   /** 组件安装 / 更新成功后的回调 */
   onUpdated?: (id: ComponentId) => void;
 }
@@ -124,13 +132,21 @@ export class ComponentUpdater {
   private readonly timers: Timers;
   private readonly firstTickMs: number;
   private readonly tickIntervalMs: number;
+  private readonly warmupDelayMs: number;
+  private readonly refreshConcurrency: number;
   private readonly checks = new Map<ComponentId, CheckRecord>();
   private readonly checking = new Map<ComponentId, Promise<void>>();
   private readonly jobs = new Map<ComponentId, JobRecord>();
   private readonly running = new Map<ComponentId, Promise<void>>();
   private readonly lastAttempt = new Map<ComponentId, number>();
   private readonly infoCache = new Map<ComponentId, { at: number; info: AdapterInfo }>();
+  private readonly infoGen = new Map<ComponentId, number>();
+  private readonly inflightInfo = new Map<ComponentId, Promise<AdapterInfo>>();
+  private readonly bgQueued = new Set<ComponentId>();
+  private readonly bgRefreshes = new Set<Promise<void>>();
+  private snapshotCache: SnapshotFile | null | undefined = undefined;
   private timer: unknown = null;
+  private warmupTimer: unknown = null;
   private ticking: Promise<void> | null = null;
   private stopped = true;
   private readonly home: () => string;
@@ -152,6 +168,8 @@ export class ComponentUpdater {
     };
     this.firstTickMs = opts.firstTickMs ?? FIRST_TICK_MS;
     this.tickIntervalMs = opts.tickIntervalMs ?? TICK_INTERVAL_MS;
+    this.warmupDelayMs = opts.warmupDelayMs ?? WARMUP_DELAY_MS;
+    this.refreshConcurrency = Math.max(1, opts.refreshConcurrency ?? LIST_REFRESH_CONCURRENCY);
     this.loadChecks();
   }
 
@@ -195,15 +213,23 @@ export class ComponentUpdater {
   }
 
   private loadSnapshot(): SnapshotFile | null {
+    if (this.snapshotCache !== undefined) return this.snapshotCache;
     let raw: unknown;
     try {
       raw = JSON.parse(fs.readFileSync(this.snapshotFile(), 'utf8'));
     } catch {
+      this.snapshotCache = null;
       return null;
     }
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      this.snapshotCache = null;
+      return null;
+    }
     const obj = raw as { at?: unknown; items?: unknown };
-    if (typeof obj.at !== 'number' || !Number.isFinite(obj.at)) return null;
+    if (typeof obj.at !== 'number' || !Number.isFinite(obj.at)) {
+      this.snapshotCache = null;
+      return null;
+    }
     const items: Partial<Record<ComponentId, SnapshotEntry>> = {};
     if (obj.items && typeof obj.items === 'object' && !Array.isArray(obj.items)) {
       const rec = obj.items as Record<string, unknown>;
@@ -216,7 +242,8 @@ export class ComponentUpdater {
         items[id] = { installed: o.installed, updateAvailable: o.updateAvailable, at };
       }
     }
-    return { at: obj.at, items };
+    this.snapshotCache = { at: obj.at, items };
+    return this.snapshotCache;
   }
 
   private saveSnapshot(list: ComponentStatus[]): void {
@@ -230,21 +257,36 @@ export class ComponentUpdater {
         at,
       };
     }
+    const next: SnapshotFile = { at, items };
+    this.snapshotCache = next;
     try {
-      writeFileAtomic(this.snapshotFile(), JSON.stringify({ at, items }, null, 2) + '\n', 0o600);
+      writeFileAtomic(this.snapshotFile(), JSON.stringify(next, null, 2) + '\n', 0o600);
     } catch { /* 写不了只影响下次启动的概览显示 */ }
   }
 
   private invalidateCache(id?: ComponentId): void {
-    if (id) this.infoCache.delete(id);
-    else this.infoCache.clear();
+    if (id) {
+      this.infoGen.set(id, (this.infoGen.get(id) ?? 0) + 1);
+      this.infoCache.delete(id);
+      this.inflightInfo.delete(id);
+    } else {
+      for (const k of this.adapters.keys()) this.infoGen.set(k, (this.infoGen.get(k) ?? 0) + 1);
+      this.infoCache.clear();
+      this.inflightInfo.clear();
+    }
   }
 
-  /** 启动定时器：5 分钟后第一次，之后每小时一次 */
+  /** 启动定时器：几秒后后台预热 agent-cli 版本；5 分钟后第一次自动检查，之后每小时一次 */
   start(): void {
     if (!this.stopped) return;
     this.stopped = false;
     this.schedule(this.firstTickMs);
+    if (this.warmupDelayMs > 0) {
+      this.warmupTimer = this.timers.setTimeout(() => {
+        this.warmupTimer = null;
+        if (!this.stopped) void this.warmup('agent-cli');
+      }, this.warmupDelayMs);
+    }
   }
 
   /** 停止定时器。不终止正在执行的更新（中途强杀可能留下半装的程序） */
@@ -252,6 +294,8 @@ export class ComponentUpdater {
     this.stopped = true;
     if (this.timer !== null) this.timers.clearTimeout(this.timer);
     this.timer = null;
+    if (this.warmupTimer !== null) this.timers.clearTimeout(this.warmupTimer);
+    this.warmupTimer = null;
     for (const a of this.adapters.values()) a.dispose?.();
   }
 
@@ -312,37 +356,152 @@ export class ComponentUpdater {
     return this.build(a, await a.info());
   }
 
-  async list(group?: ComponentGroup): Promise<ComponentList> {
+  private targetsOf(group?: ComponentGroup): ComponentAdapter[] {
     const targets: ComponentAdapter[] = [];
     for (const id of COMPONENT_IDS) {
       if (group && (id === 'server' || COMPONENT_GROUP[id] !== group)) continue;
       const a = this.adapters.get(id);
       if (a) targets.push(a);
     }
+    return targets;
+  }
+
+  /** 单飞探测单个组件并写回 infoCache（正在执行任务时不缓存） */
+  private probeOne(a: ComponentAdapter): Promise<AdapterInfo> {
+    const existing = this.inflightInfo.get(a.id);
+    if (existing) return existing;
+    const gen = this.infoGen.get(a.id) ?? 0;
+    const p = (async (): Promise<AdapterInfo> => {
+      const info = await a.info();
+      if ((this.infoGen.get(a.id) ?? 0) !== gen) return info;
+      const jobRunning = this.jobs.get(a.id)?.state === 'running';
+      const infoRunning =
+        jobRunning ||
+        info.job?.state === 'running' ||
+        Boolean(info.parts?.some((part) => part.job?.state === 'running'));
+      if (!infoRunning) {
+        this.infoCache.set(a.id, { at: this.now(), info });
+      } else {
+        this.infoCache.delete(a.id);
+      }
+      return info;
+    })();
+    this.inflightInfo.set(a.id, p);
+    const clear = () => {
+      if (this.inflightInfo.get(a.id) === p) this.inflightInfo.delete(a.id);
+    };
+    p.then(clear, clear);
+    return p;
+  }
+
+  /** 限并发执行一组组件探测，保证前 limit 项同步启动、不一次拉起全部子进程 */
+  private async probeMany(adapters: ComponentAdapter[]): Promise<Map<ComponentId, AdapterInfo>> {
+    const results = new Map<ComponentId, AdapterInfo>();
+    if (!adapters.length) return results;
+    const limit = Math.min(this.refreshConcurrency, adapters.length);
+    let nextIdx = 0;
+    const worker = async (): Promise<void> => {
+      while (nextIdx < adapters.length) {
+        const a = adapters[nextIdx++]!;
+        try {
+          const info = await this.probeOne(a);
+          results.set(a.id, info);
+        } catch { /* 单个组件探测出错不影响其它组件 */ }
+      }
+    };
+    const workers: Promise<void>[] = [];
+    for (let i = 0; i < limit; i++) workers.push(worker());
+    await Promise.all(workers);
+    return results;
+  }
+
+  /** 后台刷新一批过期组件（限并发，不阻塞请求路径） */
+  private refreshInBackground(adapters: ComponentAdapter[]): void {
+    const pending = adapters.filter((a) => !this.inflightInfo.has(a.id) && !this.bgQueued.has(a.id));
+    if (!pending.length) return;
+    for (const a of pending) this.bgQueued.add(a.id);
+    const job = (async () => {
+      try {
+        const probed = await this.probeMany(pending);
+        if (probed.size > 0) {
+          const updated: ComponentStatus[] = [];
+          for (const a of pending) {
+            const info = probed.get(a.id);
+            if (info) updated.push(this.build(a, info));
+          }
+          if (updated.length > 0) this.saveSnapshot(updated);
+        }
+      } finally {
+        for (const a of pending) this.bgQueued.delete(a.id);
+      }
+    })();
+    this.bgRefreshes.add(job);
+    const done = () => this.bgRefreshes.delete(job);
+    job.then(done, done);
+  }
+
+  /** 预热组件缓存（默认只预热指定分组或全部），跳过仍在有效期内的项 */
+  async warmup(group?: ComponentGroup): Promise<void> {
     const now = this.now();
-    let probed = false;
-    const list = await Promise.all(
-      targets.map(async (a) => {
-        const cached = this.infoCache.get(a.id);
-        const jobRunning = this.jobs.get(a.id)?.state === 'running';
-        if (!jobRunning && cached && now - cached.at < LIST_CACHE_TTL_MS) {
-          return this.build(a, cached.info);
+    const targets = this.targetsOf(group).filter((a) => {
+      if (this.jobs.get(a.id)?.state === 'running') return false;
+      const cached = this.infoCache.get(a.id);
+      return !cached || now - cached.at >= LIST_CACHE_TTL_MS;
+    });
+    if (!targets.length) return;
+    const probed = await this.probeMany(targets);
+    const built: ComponentStatus[] = [];
+    for (const a of targets) {
+      const info = probed.get(a.id);
+      if (info) built.push(this.build(a, info));
+    }
+    if (built.length > 0) this.saveSnapshot(built);
+  }
+
+  /** 等待当前所有 stale-while-revalidate 后台刷新完成（测试用） */
+  async waitForRefresh(): Promise<void> {
+    while (this.bgRefreshes.size > 0) await Promise.all([...this.bgRefreshes]);
+  }
+
+  async list(group?: ComponentGroup): Promise<ComponentList> {
+    const targets = this.targetsOf(group);
+    const now = this.now();
+    const cachedInfos = new Map<ComponentId, AdapterInfo>();
+    const staleTargets: ComponentAdapter[] = [];
+    const coldTargets: ComponentAdapter[] = [];
+
+    for (const a of targets) {
+      const cached = this.infoCache.get(a.id);
+      const jobRunning = this.jobs.get(a.id)?.state === 'running';
+      if (!jobRunning && cached) {
+        cachedInfos.set(a.id, cached.info);
+        if (now - cached.at >= LIST_CACHE_TTL_MS) {
+          staleTargets.push(a);
         }
-        probed = true;
-        const info = await a.info();
-        const infoRunning =
-          jobRunning ||
-          info.job?.state === 'running' ||
-          Boolean(info.parts?.some((p) => p.job?.state === 'running'));
-        if (!infoRunning) {
-          this.infoCache.set(a.id, { at: this.now(), info });
-        } else {
-          this.infoCache.delete(a.id);
-        }
-        return this.build(a, info);
-      }),
-    );
-    if (probed) this.saveSnapshot(list);
+      } else {
+        coldTargets.push(a);
+      }
+    }
+
+    // 过期项走 stale-while-revalidate：立即返回旧缓存，同时后台限并发刷新
+    if (staleTargets.length > 0) {
+      this.refreshInBackground(staleTargets);
+    }
+
+    let coldProbed: Map<ComponentId, AdapterInfo> | null = null;
+    if (coldTargets.length > 0) {
+      coldProbed = await this.probeMany(coldTargets);
+    }
+
+    const list: ComponentStatus[] = [];
+    for (const a of targets) {
+      const info = coldProbed?.get(a.id) ?? cachedInfos.get(a.id);
+      if (info) list.push(this.build(a, info));
+    }
+
+    if (coldTargets.length > 0 && list.length > 0) {
+      this.saveSnapshot(list);
+    }
     return { list };
   }
 

@@ -175,6 +175,50 @@ function parseFrontmatterList(head: string, key: string): string[] | undefined {
   return items.length ? items : undefined;
 }
 
+export const AGENTS_CACHE_TTL_MS = 5_000;
+const AGENTS_CACHE_MAX = 64;
+
+function parseAgentEntry(
+  fileName: string,
+  text: string,
+  prefix: string,
+  source: Exclude<DelegateAgent['source'], 'builtin'>,
+  out: Map<string, DelegateAgent>,
+): void {
+  const { head, body } = splitFrontmatter(text);
+  const description = frontmatterDescription(head);
+  if (!description) return;
+  const nameMatch = /^name\s*:\s*(.+)$/m.exec(head);
+  const raw = unquote(nameMatch?.[1] ?? fileName.slice(0, -3));
+  if (!raw) return;
+  const name = prefix + raw;
+  if (out.has(name)) return;
+  const modelMatch = /^model\s*:\s*(.+)$/m.exec(head);
+  const rawModel = modelMatch?.[1] ? unquote(modelMatch[1]) : '';
+  const model = rawModel || undefined;
+  const effortMatch = /^effort\s*:\s*(.+)$/m.exec(head);
+  const rawEffort = effortMatch?.[1] ? unquote(effortMatch[1]) : '';
+  const effort = EFFORT_SET.has(rawEffort) ? (rawEffort as Effort) : undefined;
+  const tools = parseFrontmatterList(head, 'tools');
+  const disallowedTools = parseFrontmatterList(head, 'disallowedTools');
+  const skills = parseFrontmatterList(head, 'skills');
+  const omitMatch = /^omitClaudeMd\s*:\s*(.+)$/m.exec(head);
+  const omitClaudeMd = omitMatch?.[1] ? unquote(omitMatch[1]) === 'true' : false;
+  out.set(name, {
+    name,
+    description,
+    prompt: body.trim() ? body : EMPTY_BODY_FALLBACK,
+    source,
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
+    ...(tools !== undefined ? { tools } : {}),
+    ...(disallowedTools?.length ? { disallowedTools } : {}),
+    ...(skills?.length ? { skills } : {}),
+    omitClaudeMd,
+    omitGitStatus: false,
+  });
+}
+
 function scanAgentsDir(
   root: string,
   prefix: string,
@@ -198,38 +242,40 @@ function scanAgentsDir(
     } catch {
       continue;
     }
-    const { head, body } = splitFrontmatter(text);
-    const description = frontmatterDescription(head);
-    if (!description) continue;
-    const nameMatch = /^name\s*:\s*(.+)$/m.exec(head);
-    const raw = unquote(nameMatch?.[1] ?? e.name.slice(0, -3));
-    if (!raw) continue;
-    const name = prefix + raw;
-    if (out.has(name)) continue;
-    const modelMatch = /^model\s*:\s*(.+)$/m.exec(head);
-    const rawModel = modelMatch?.[1] ? unquote(modelMatch[1]) : '';
-    const model = rawModel || undefined;
-    const effortMatch = /^effort\s*:\s*(.+)$/m.exec(head);
-    const rawEffort = effortMatch?.[1] ? unquote(effortMatch[1]) : '';
-    const effort = EFFORT_SET.has(rawEffort) ? (rawEffort as Effort) : undefined;
-    const tools = parseFrontmatterList(head, 'tools');
-    const disallowedTools = parseFrontmatterList(head, 'disallowedTools');
-    const skills = parseFrontmatterList(head, 'skills');
-    const omitMatch = /^omitClaudeMd\s*:\s*(.+)$/m.exec(head);
-    const omitClaudeMd = omitMatch?.[1] ? unquote(omitMatch[1]) === 'true' : false;
-    out.set(name, {
-      name,
-      description,
-      prompt: body.trim() ? body : EMPTY_BODY_FALLBACK,
-      source,
-      ...(model ? { model } : {}),
-      ...(effort ? { effort } : {}),
-      ...(tools !== undefined ? { tools } : {}),
-      ...(disallowedTools?.length ? { disallowedTools } : {}),
-      ...(skills?.length ? { skills } : {}),
-      omitClaudeMd,
-      omitGitStatus: false,
-    });
+    parseAgentEntry(e.name, text, prefix, source, out);
+  }
+}
+
+async function scanAgentsDirAsync(
+  root: string,
+  prefix: string,
+  source: Exclude<DelegateAgent['source'], 'builtin'>,
+  out: Map<string, DelegateAgent>,
+): Promise<void> {
+  let entries: fs.Dirent[];
+  try {
+    entries = await fs.promises.readdir(root, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  const mdEntries = entries.filter((e) => e.name.endsWith('.md') && !e.name.startsWith('.'));
+  if (!mdEntries.length) return;
+  const loaded = await Promise.all(
+    mdEntries.map(async (e) => {
+      const file = path.join(root, e.name);
+      try {
+        const st = await fs.promises.stat(file);
+        if (!st.isFile() || st.size > MAX_AGENT_FILE_BYTES) return null;
+        const text = await fs.promises.readFile(file, 'utf8');
+        return { name: e.name, text };
+      } catch {
+        return null;
+      }
+    }),
+  );
+  // 保持目录顺序插入，同名先到先得
+  for (const item of loaded) {
+    if (item) parseAgentEntry(item.name, item.text, prefix, source, out);
   }
 }
 
@@ -255,9 +301,124 @@ function scanDiskAgents(configDir: string, cwd: string): Map<string, DelegateAge
   return out;
 }
 
-/** 列出全部代理类型（含已关闭的）：内置（被磁盘同名覆盖则用磁盘的）+ 磁盘自定义 */
-export function listAllAgents(scope: Omit<AgentScope, 'disabled'>): DelegateAgent[] {
-  const disk = scanDiskAgents(scope.configDir, scope.cwd);
+async function scanDiskAgentsAsync(configDir: string, cwd: string): Promise<Map<string, DelegateAgent>> {
+  const out = new Map<string, DelegateAgent>();
+  // 项目 > 用户 > 插件；分别并发读取目录内容后再按优先级合并，不阻塞事件循环
+  const projectMap = new Map<string, DelegateAgent>();
+  const userMap = new Map<string, DelegateAgent>();
+  const pluginDirs: Array<{ dir: string; prefix: string }> = [];
+
+  await Promise.all([
+    cwd ? scanAgentsDirAsync(path.join(cwd, '.claude', 'agents'), '', 'projectSettings', projectMap) : Promise.resolve(),
+    configDir ? scanAgentsDirAsync(path.join(configDir, 'agents'), '', 'userSettings', userMap) : Promise.resolve(),
+    (async () => {
+      if (!configDir) return;
+      try {
+        const raw = await fs.promises.readFile(path.join(configDir, 'plugins', 'installed_plugins.json'), 'utf8');
+        const json = JSON.parse(raw) as { plugins?: Record<string, { installPath?: unknown }[]> };
+        for (const [key, installs] of Object.entries(json.plugins ?? {})) {
+          const plugin = key.split('@')[0] ?? '';
+          if (!plugin || !Array.isArray(installs)) continue;
+          for (const inst of installs) {
+            if (typeof inst?.installPath === 'string') {
+              pluginDirs.push({ dir: path.join(inst.installPath, 'agents'), prefix: `${plugin}:` });
+            }
+          }
+        }
+      } catch {
+        /* 没装插件 */
+      }
+    })(),
+  ]);
+
+  const pluginMaps = await Promise.all(
+    pluginDirs.map(async ({ dir, prefix }) => {
+      const m = new Map<string, DelegateAgent>();
+      await scanAgentsDirAsync(dir, prefix, 'plugin', m);
+      return m;
+    }),
+  );
+
+  for (const m of [projectMap, userMap, ...pluginMaps]) {
+    for (const [k, v] of m) {
+      if (!out.has(k)) out.set(k, v);
+    }
+  }
+  return out;
+}
+
+interface DiskAgentsCacheEntry {
+  at: number;
+  map: Map<string, DelegateAgent>;
+  refreshing: Promise<Map<string, DelegateAgent>> | null;
+}
+
+const diskAgentsCache = new Map<string, DiskAgentsCacheEntry>();
+const diskAgentsInflight = new Map<string, Promise<Map<string, DelegateAgent>>>();
+
+function setAgentsCache(key: string, entry: DiskAgentsCacheEntry): void {
+  diskAgentsCache.delete(key);
+  diskAgentsCache.set(key, entry);
+  if (diskAgentsCache.size > AGENTS_CACHE_MAX) {
+    const oldest = diskAgentsCache.keys().next().value;
+    if (oldest !== undefined) diskAgentsCache.delete(oldest);
+  }
+}
+
+export function clearAgentsCache(): void {
+  diskAgentsCache.clear();
+  diskAgentsInflight.clear();
+}
+
+export async function waitForAgentsRefresh(): Promise<void> {
+  const pending: Promise<unknown>[] = [...diskAgentsInflight.values()];
+  for (const e of diskAgentsCache.values()) {
+    if (e.refreshing) pending.push(e.refreshing);
+  }
+  if (pending.length) await Promise.allSettled(pending);
+}
+
+async function getDiskAgentsAsync(
+  configDir: string,
+  cwd: string,
+  opts: { ttlMs?: number; now?: () => number } = {},
+): Promise<Map<string, DelegateAgent>> {
+  const ttlMs = opts.ttlMs ?? AGENTS_CACHE_TTL_MS;
+  const now = opts.now ?? Date.now;
+  const key = `${configDir}\0${cwd}`;
+  const hit = diskAgentsCache.get(key);
+  if (hit) {
+    if (now() - hit.at < ttlMs) return hit.map;
+    // 过期：stale-while-revalidate，先返回缓存，后台异步刷新（并发去重）
+    if (!hit.refreshing) {
+      const p = scanDiskAgentsAsync(configDir, cwd)
+        .then((map) => {
+          setAgentsCache(key, { at: now(), map, refreshing: null });
+          return map;
+        })
+        .catch(() => {
+          hit.refreshing = null;
+          return hit.map;
+        });
+      hit.refreshing = p;
+    }
+    return hit.map;
+  }
+  const existing = diskAgentsInflight.get(key);
+  if (existing) return existing;
+  const p = scanDiskAgentsAsync(configDir, cwd)
+    .then((map) => {
+      setAgentsCache(key, { at: now(), map, refreshing: null });
+      return map;
+    })
+    .finally(() => {
+      if (diskAgentsInflight.get(key) === p) diskAgentsInflight.delete(key);
+    });
+  diskAgentsInflight.set(key, p);
+  return p;
+}
+
+function mergeBuiltinAndDisk(disk: Map<string, DelegateAgent>): DelegateAgent[] {
   const out: DelegateAgent[] = [];
   for (const b of BUILTIN_AGENTS) {
     out.push(disk.get(b.name) ?? b);
@@ -269,14 +430,37 @@ export function listAllAgents(scope: Omit<AgentScope, 'disabled'>): DelegateAgen
   return out;
 }
 
+/** 列出全部代理类型（含已关闭的）：内置（被磁盘同名覆盖则用磁盘的）+ 磁盘自定义 */
+export function listAllAgents(scope: Omit<AgentScope, 'disabled'>): DelegateAgent[] {
+  return mergeBuiltinAndDisk(scanDiskAgents(scope.configDir, scope.cwd));
+}
+
+/** 异步列出全部代理类型（带短 TTL + stale-while-revalidate 缓存，HTTP 请求路径使用） */
+export async function listAllAgentsAsync(
+  scope: Omit<AgentScope, 'disabled'>,
+  opts?: { ttlMs?: number; now?: () => number },
+): Promise<DelegateAgent[]> {
+  const disk = await getDiskAgentsAsync(scope.configDir, scope.cwd, opts);
+  return mergeBuiltinAndDisk(disk);
+}
+
 /** 按名字查找磁盘自定义智能体（项目 > 用户 > 插件）；内置或不存在返回 undefined */
 export function findDiskAgent(configDir: string, cwd: string, name: string): DelegateAgent | undefined {
   return scanDiskAgents(configDir, cwd).get(name);
 }
 
+export async function findDiskAgentAsync(configDir: string, cwd: string, name: string): Promise<DelegateAgent | undefined> {
+  return (await getDiskAgentsAsync(configDir, cwd)).get(name);
+}
+
 export function listAgents(scope: AgentScope): DelegateAgent[] {
   const disabled = new Set(scope.disabled);
   return listAllAgents(scope).filter((a) => !disabled.has(a.name));
+}
+
+export async function listAgentsAsync(scope: AgentScope): Promise<DelegateAgent[]> {
+  const disabled = new Set(scope.disabled);
+  return (await listAllAgentsAsync(scope)).filter((a) => !disabled.has(a.name));
 }
 
 function collapseDesc(desc: string): string {

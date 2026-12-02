@@ -13,7 +13,7 @@ import type { DelegateUsageRecord } from './delegate/record.js';
 import { encodeCwdCandidates, isSafeId, isSessionUuid, projectsDir } from './paths.js';
 import type { DotState } from './state.js';
 import {
-  DetailScan, HistoryFilter, type Json, type Scan, mergeScans, newScan, parseLine, pickLastActive, pickTitle, scanLines, splitLines,
+  DetailScan, HistoryFilter, type HistoryPageMeta, type HistoryRange, type Json, type ParsedHistory, type Scan, mergeScans, newScan, parseLine, pickLastActive, pickTitle, scanLines, sliceHistoryPage, splitLines,
 } from './transcript.js';
 import { HttpError } from './workspaces.js';
 
@@ -23,6 +23,21 @@ const CONCURRENCY = 16;
 const FORK_CHAIN_MAX = 20;
 /** 会话详情缓存上限，超出淘汰最早写入的条目 */
 const DETAIL_CACHE_MAX = 200;
+/** 摘要扫描缓存落盘版本与上限 */
+const SCAN_CACHE_VERSION = 1;
+const SCAN_CACHE_MAX = 2000;
+const SCAN_CACHE_SAVE_DELAY_MS = 1000;
+
+function isValidScan(v: unknown): v is Scan {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+  const o = v as Record<string, unknown>;
+  if (typeof o.hasMessages !== 'boolean') return false;
+  for (const k of ['cwd', 'firstPrompt', 'commandPrompt', 'customTitle', 'agentName', 'userTitle', 'aiTitle', 'model'] as const) {
+    if (o[k] !== undefined && typeof o[k] !== 'string') return false;
+  }
+  if (o.lastTs !== undefined && (typeof o.lastTs !== 'number' || !Number.isFinite(o.lastTs))) return false;
+  return true;
+}
 
 interface CacheEntry {
   mtimeMs: number;
@@ -235,7 +250,26 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (x: T) => Promise<R
 }
 
 /** 历史过滤规则变化时递增，让前端缓存的旧结果失效 */
-const HISTORY_FORMAT = 3;
+const HISTORY_FORMAT = 4;
+/** 分页历史的解析结果 LRU 上限（翻页时免重复读盘与解析） */
+const PAGED_HISTORY_CACHE_MAX = 4;
+const DEFAULT_HISTORY_PAGE_LIMIT = 120;
+const MAX_HISTORY_PAGE_LIMIT = 2000;
+
+export interface HistoryPageOptions {
+  limit?: number;
+  before?: number;
+}
+
+export interface HistoryVersionedResult {
+  version: string;
+  entries?: Json[];
+  unchanged?: true;
+  replies: ReplyMap;
+  hasMore?: boolean;
+  range?: HistoryRange;
+  meta?: HistoryPageMeta;
+}
 
 /** 分支会话的标题：「分支 · 原标题」（原标题已经带前缀时不重复加） */
 const FORK_PREFIX = '分支 · ';
@@ -269,16 +303,86 @@ export interface SessionFlags {
 
 export class Sessions {
   private cache = new Map<string, CacheEntry>();
+  private scanCacheLoaded: Promise<void> | null = null;
+  private scanCacheDirty = false;
+  private scanCacheTimer: ReturnType<typeof setTimeout> | null = null;
+  private scanCacheWriting: Promise<void> = Promise.resolve();
   private detailCache = new Map<string, DetailCacheEntry>();
   /** 同一文件（路径 + mtime + size）的并发详情读取合并成一次 */
   private detailInflight = new Map<string, Promise<SessionDetail>>();
   private mainUsageCache = new Map<string, MainUsageCacheEntry>();
   private mainUsageInflight = new Map<string, Promise<TokenUsageSide>>();
+  private pagedHistoryCache = new Map<string, { mtimeMs: number; size: number; parsed: ParsedHistory }>();
+  private pagedHistoryInflight = new Map<string, Promise<ParsedHistory>>();
 
   constructor(
     private readonly dots: DotState,
     private flags: SessionFlags | null = null,
+    private readonly scanCacheFile: string | null = null,
   ) {}
+
+  private ensureScanCacheLoaded(): Promise<void> {
+    if (!this.scanCacheFile) return Promise.resolve();
+    if (this.scanCacheLoaded) return this.scanCacheLoaded;
+    const file = this.scanCacheFile;
+    this.scanCacheLoaded = (async () => {
+      try {
+        const raw = JSON.parse(await fs.promises.readFile(file, 'utf8')) as { v?: unknown; entries?: unknown };
+        if (!raw || typeof raw !== 'object' || raw.v !== SCAN_CACHE_VERSION) return;
+        if (!raw.entries || typeof raw.entries !== 'object' || Array.isArray(raw.entries)) return;
+        for (const [k, v] of Object.entries(raw.entries as Record<string, unknown>)) {
+          if (this.cache.has(k)) continue;
+          if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
+          const e = v as { mtimeMs?: unknown; size?: unknown; scan?: unknown };
+          if (typeof e.mtimeMs !== 'number' || !Number.isFinite(e.mtimeMs)) continue;
+          if (typeof e.size !== 'number' || !Number.isFinite(e.size)) continue;
+          if (!isValidScan(e.scan)) continue;
+          this.cache.set(k, { mtimeMs: e.mtimeMs, size: e.size, scan: e.scan });
+          if (this.cache.size >= SCAN_CACHE_MAX) break;
+        }
+      } catch { /* 没有缓存文件或损坏：按冷缓存处理 */ }
+    })();
+    return this.scanCacheLoaded;
+  }
+
+  private scheduleSaveScanCache(): void {
+    if (!this.scanCacheFile) return;
+    this.scanCacheDirty = true;
+    if (this.scanCacheTimer) return;
+    this.scanCacheTimer = setTimeout(() => {
+      this.scanCacheTimer = null;
+      void this.flushScanCache();
+    }, SCAN_CACHE_SAVE_DELAY_MS);
+    this.scanCacheTimer.unref?.();
+  }
+
+  /** 将内存中的会话摘要缓存落盘（供退出前或测试调用） */
+  flushScanCache(): Promise<void> {
+    if (this.scanCacheTimer) {
+      clearTimeout(this.scanCacheTimer);
+      this.scanCacheTimer = null;
+    }
+    const file = this.scanCacheFile;
+    if (!file || !this.scanCacheDirty) return this.scanCacheWriting;
+    this.scanCacheDirty = false;
+    const entries: Record<string, CacheEntry> = {};
+    for (const [k, v] of this.cache) entries[k] = v;
+    const payload = JSON.stringify({ v: SCAN_CACHE_VERSION, entries });
+    const run = this.scanCacheWriting.then(async () => {
+      try {
+        await fs.promises.mkdir(path.dirname(file), { recursive: true });
+        const tmp = `${file}.${process.pid}.tmp`;
+        await fs.promises.writeFile(tmp, payload, 'utf8');
+        try {
+          await fs.promises.rename(tmp, file);
+        } catch {
+          await fs.promises.unlink(tmp).catch(() => {});
+        }
+      } catch { /* 只是缓存，写失败不影响主流程 */ }
+    });
+    this.scanCacheWriting = run;
+    return run;
+  }
 
   /** server.ts 在 Pins / Trash 构造好之后接上 */
   setFlags(flags: SessionFlags): void {
@@ -426,8 +530,14 @@ export class Sessions {
   }
 
   private async scanFile(file: string, st: fs.Stats): Promise<Scan> {
+    await this.ensureScanCacheLoaded();
     const hit = this.cache.get(file);
-    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.scan;
+    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+      // 命中则移到末尾，保持最近使用
+      this.cache.delete(file);
+      this.cache.set(file, hit);
+      return hit.scan;
+    }
     let scan: Scan;
     if (st.size <= WINDOW * 2) {
       const text = await readRange(file, 0, st.size);
@@ -441,7 +551,13 @@ export class Sessions {
       const tail = scanLines(splitLines(tailText, { dropFirst: true }), newScan());
       scan = mergeScans(head, tail);
     }
+    this.cache.delete(file);
     this.cache.set(file, { mtimeMs: st.mtimeMs, size: st.size, scan });
+    if (this.cache.size > SCAN_CACHE_MAX) {
+      const oldest = this.cache.keys().next().value;
+      if (oldest !== undefined) this.cache.delete(oldest);
+    }
+    this.scheduleSaveScanCache();
     return scan;
   }
 
@@ -450,8 +566,55 @@ export class Sessions {
   private async filterFile(file: string): Promise<Json[]> {
     const f = new HistoryFilter();
     const rl = readline.createInterface({ input: fs.createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity });
-    for await (const line of rl) if (line) f.push(line);
+    try {
+      for await (const line of rl) if (line) f.push(line);
+    } finally {
+      rl.close();
+    }
     return f.result();
+  }
+
+  private async readParsedHistory(file: string): Promise<ParsedHistory> {
+    const f = new HistoryFilter();
+    const rl = readline.createInterface({ input: fs.createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity });
+    let lineNo = 0;
+    try {
+      for await (const line of rl) {
+        lineNo++;
+        if (line) f.push(line, lineNo);
+      }
+    } finally {
+      rl.close();
+    }
+    return f.parsed();
+  }
+
+  private async getParsedHistory(file: string, st: fs.Stats): Promise<ParsedHistory> {
+    const hit = this.pagedHistoryCache.get(file);
+    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+      this.pagedHistoryCache.delete(file);
+      this.pagedHistoryCache.set(file, hit);
+      return hit.parsed;
+    }
+    const key = `${file}\0${st.mtimeMs}\0${st.size}`;
+    const pending = this.pagedHistoryInflight.get(key);
+    if (pending) return pending;
+
+    const job = this.readParsedHistory(file)
+      .then((parsed) => {
+        this.pagedHistoryCache.delete(file);
+        this.pagedHistoryCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, parsed });
+        if (this.pagedHistoryCache.size > PAGED_HISTORY_CACHE_MAX) {
+          const oldest = this.pagedHistoryCache.keys().next().value;
+          if (oldest !== undefined) this.pagedHistoryCache.delete(oldest);
+        }
+        return parsed;
+      })
+      .finally(() => {
+        this.pagedHistoryInflight.delete(key);
+      });
+    this.pagedHistoryInflight.set(key, job);
+    return job;
   }
 
   private async readDetail(file: string): Promise<SessionDetail> {
@@ -508,9 +671,10 @@ export class Sessions {
   /**
    * 带版本号的历史：版本号由文件大小 + 修改时间（+ 过滤格式版本）组成。
    * since 与当前版本相同时不读文件，只回 unchanged，前端直接复用上次构建好的状态（切回刚看过的会话时省掉下载和重建）。
+   * 传 limit / before 时按活跃分支分页返回（before 为 1-based JSONL 行号游标）；不传则行为与旧版完全一致。
    * 先取版本再读文件：读的过程中文件又追加了，下次版本对不上会重新拉，不会漏。
    */
-  async historyVersioned(id: string, cwd: string, since?: string | null): Promise<{ version: string; entries?: Json[]; unchanged?: true; replies: ReplyMap }> {
+  async historyVersioned(id: string, cwd: string, since?: string | null, opts?: HistoryPageOptions): Promise<HistoryVersionedResult> {
     const loc = await this.locate(id, cwd);
     if (!loc) throw new HttpError(404, '会话不存在');
     let st: fs.Stats;
@@ -521,8 +685,24 @@ export class Sessions {
     }
     const version = `${HISTORY_FORMAT}.${st.size}.${st.mtimeMs}`;
     const replies = this.flags?.repliesOf?.(id) ?? {};
-    if (since && since === version) return { version, unchanged: true, replies };
-    return { version, entries: await this.filterFile(loc.file), replies };
+    const paged = opts !== undefined && (opts.limit !== undefined || opts.before !== undefined);
+    // 仅在未指定 before（请求最新范围 / 全量）时 since 命中 unchanged 才成立
+    if (since && since === version && opts?.before === undefined) return { version, unchanged: true, replies };
+    if (!paged) {
+      return { version, entries: await this.filterFile(loc.file), replies };
+    }
+    const limit = Math.min(MAX_HISTORY_PAGE_LIMIT, Math.max(1, Math.floor(opts.limit ?? DEFAULT_HISTORY_PAGE_LIMIT)));
+    const before = opts.before !== undefined && Number.isFinite(opts.before) && opts.before > 0 ? Math.floor(opts.before) : undefined;
+    const parsed = await this.getParsedHistory(loc.file, st);
+    const page = sliceHistoryPage(parsed, { limit, before });
+    return {
+      version,
+      entries: page.entries,
+      replies,
+      hasMore: page.hasMore,
+      range: page.range,
+      ...(page.meta ? { meta: page.meta } : {}),
+    };
   }
 
   /**

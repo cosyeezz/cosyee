@@ -1,7 +1,7 @@
 // Antigravity CLI（agy）的定位；驱动见 acp.ts（agy acp 常驻进程池）。
 import os from 'node:os';
 import path from 'node:path';
-import { isFile } from '../claude/bin.js';
+import { cachedBinLookup, isFile } from '../claude/bin.js';
 
 const isWin = process.platform === 'win32';
 export const AGY_NOT_LOGGED_IN = 'Antigravity CLI 未登录：请先在终端运行 agy 完成登录';
@@ -10,18 +10,22 @@ export const AGY_NOT_LOGGED_IN = 'Antigravity CLI 未登录：请先在终端运
 export function resolveAgy(env: NodeJS.ProcessEnv = process.env): string | null {
   const override = env.COSYEE_AGY;
   if (override) return override;
-  const names = isWin ? ['agy.exe', 'agy.cmd', 'agy.bat'] : ['agy'];
-  const dirs = (env.PATH ?? env.Path ?? '').split(path.delimiter).filter(Boolean);
-  if (isWin) {
-    if (env.LOCALAPPDATA) dirs.push(path.join(env.LOCALAPPDATA, 'agy', 'bin'));
-  } else {
-    dirs.push(path.join(os.homedir(), '.local', 'bin'));
-  }
-  for (const d of dirs) {
-    for (const n of names) {
-      const p = path.join(d, n);
-      if (isFile(p)) return p;
+  const home = os.homedir();
+  const key = `${env.PATH ?? env.Path ?? ''}\0${env.LOCALAPPDATA ?? ''}\0${home}`;
+  return cachedBinLookup('agy', key, (p) => p, () => {
+    const names = isWin ? ['agy.exe', 'agy.cmd', 'agy.bat'] : ['agy'];
+    const dirs = (env.PATH ?? env.Path ?? '').split(path.delimiter).filter(Boolean);
+    if (isWin) {
+      if (env.LOCALAPPDATA) dirs.push(path.join(env.LOCALAPPDATA, 'agy', 'bin'));
+    } else {
+      dirs.push(path.join(home, '.local', 'bin'));
     }
-  }
-  return null;
+    for (const d of dirs) {
+      for (const n of names) {
+        const p = path.join(d, n);
+        if (isFile(p)) return p;
+      }
+    }
+    return null;
+  });
 }

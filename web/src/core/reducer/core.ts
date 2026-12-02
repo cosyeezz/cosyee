@@ -59,6 +59,8 @@ export interface ConvState {
   meta: SessionMeta;
   /** 当前轮的簿记；没有任何轮时为 null */
   book: Book | null;
+  /** 分页加载时已加载第一轮在全量活跃分支里的 0-based 轮次下标（全量或从头开始时为 0 / 省略） */
+  turnOffset?: number;
 }
 
 export interface Draft {
@@ -158,7 +160,7 @@ export function commit(s: ConvState, d: Draft): ConvState {
   const turns = owned?.has(s.turns) ? s.turns : s.turns.slice();
   owned?.add(turns);
   turns[turns.length - 1] = d.turn;
-  return { turns, meta: s.meta, book: d.book };
+  return s.turnOffset ? { turns, meta: s.meta, book: d.book, turnOffset: s.turnOffset } : { turns, meta: s.meta, book: d.book };
 }
 
 // ───────────── 轮的创建与收尾 ─────────────

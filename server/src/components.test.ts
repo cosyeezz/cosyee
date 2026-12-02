@@ -805,4 +805,118 @@ describe('分组、并行探测、短时缓存与快照概览', () => {
 
     expect(await componentRoutes(u, { method: 'POST', pathname: '/api/components/summary', query: new URLSearchParams(), fromLocal: true })).toBeNull();
   });
+
+  it('stale-while-revalidate：缓存过期后立即返回旧值并后台刷新，限并发不超过 refreshConcurrency', async () => {
+    let now = 10_000;
+    let active = 0;
+    let peak = 0;
+    const ids = ['claude', 'codex', 'agy', 'codebuddy', 'dsh'] as const;
+    const fakes = ids.map((id) => fake(id, { version: '1.0.0' }));
+    const releases: Array<() => void> = [];
+    for (const f of fakes) {
+      const baseInfo = f.adapter.info;
+      f.adapter.info = async () => {
+        active++;
+        peak = Math.max(peak, active);
+        await new Promise<void>((r) => releases.push(r));
+        active--;
+        return baseInfo();
+      };
+    }
+
+    const u = new ComponentUpdater({
+      adapters: fakes.map((f) => f.adapter),
+      home: () => tmp,
+      now: () => now,
+      refreshConcurrency: 2,
+      warmupDelayMs: 0,
+    });
+
+    // 冷探测受并发上限 2 约束
+    const coldP = u.list('agent-cli');
+    await Promise.resolve();
+    expect(peak).toBe(2);
+    expect(releases).toHaveLength(2);
+    while (releases.length > 0) {
+      releases.shift()!();
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    const coldRes = await coldP;
+    expect(coldRes.list.every((c) => c.version === '1.0.0')).toBe(true);
+    expect(peak).toBe(2);
+
+    // 过期后版本升级为 2.0.0：list() 立即返回旧缓存 1.0.0，不等待后台刷新
+    for (const f of fakes) f.st.version = '2.0.0';
+    now += LIST_CACHE_TTL_MS + 1;
+    peak = 0;
+    const staleRes = await u.list('agent-cli');
+    expect(staleRes.list.every((c) => c.version === '1.0.0')).toBe(true);
+    // 后台刷新已启动且受并发上限 2 约束
+    expect(peak).toBe(2);
+    expect(releases).toHaveLength(2);
+
+    // 并发再次 list() 复用在途后台刷新，不会多起任务
+    await u.list('agent-cli');
+    expect(peak).toBe(2);
+
+    while (releases.length > 0) {
+      releases.shift()!();
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    await u.waitForRefresh();
+
+    // 刷新完成后读到新版本 2.0.0
+    const freshRes = await u.list('agent-cli');
+    expect(freshRes.list.every((c) => c.version === '2.0.0')).toBe(true);
+  });
+
+  it('start：延迟后台预热 agent-cli（不触发 check），stop 取消尚未触发的预热', async () => {
+    vi.useFakeTimers();
+    try {
+      let claudeProbes = 0;
+      let kiroProbes = 0;
+      const c = fake('claude');
+      const k = fake('kiro');
+      const cInfo = c.adapter.info;
+      c.adapter.info = async () => {
+        claudeProbes++;
+        return cInfo();
+      };
+      const kInfo = k.adapter.info;
+      k.adapter.info = async () => {
+        kiroProbes++;
+        return kInfo();
+      };
+
+      const u = new ComponentUpdater({
+        adapters: [c.adapter, k.adapter],
+        home: () => tmp,
+        warmupDelayMs: 3_000,
+      });
+      u.start();
+      await vi.advanceTimersByTimeAsync(2_999);
+      expect(claudeProbes).toBe(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(claudeProbes).toBe(1);
+      expect(kiroProbes).toBe(0); // 只预热 agent-cli
+      expect(c.st.checks).toBe(0);
+      u.stop();
+
+      // stop 后不再触发新的预热
+      let probes2 = 0;
+      const c2 = fake('claude');
+      const c2Info = c2.adapter.info;
+      c2.adapter.info = async () => {
+        probes2++;
+        return c2Info();
+      };
+      const u2 = new ComponentUpdater({ adapters: [c2.adapter], home: () => tmp, warmupDelayMs: 3_000 });
+      u2.start();
+      u2.stop();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(probes2).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

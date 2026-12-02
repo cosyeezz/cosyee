@@ -224,7 +224,14 @@ export class CliModelsProvider {
         return c.value;
       }
     }
-    if (c && this.now() - c.at < (refresh ? MIN_REFRESH : c.ttl)) return c.value;
+    if (c) {
+      if (this.now() - c.at < (refresh ? MIN_REFRESH : c.ttl)) return c.value;
+      // 非强制刷新且已有缓存结果：stale-while-revalidate，先返回缓存，后台异步刷新
+      if (!refresh && c.value !== null) {
+        void this.load();
+        return c.value;
+      }
+    }
     return this.load();
   }
 

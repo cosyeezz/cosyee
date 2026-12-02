@@ -11,11 +11,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AccountDedupeResult, AccountEntry, AccountKiroInfo, AccountList, AccountLogin, AccountMode, ApiAuthType, ApiModelListing } from '@cosyee/shared';
-import { nameFromOauth, planLabel, readClaudeJson } from '../account.js';
+import { nameFromOauth, planLabel, readClaudeJson, readClaudeJsonAsync } from '../account.js';
 import { claudeEnv, resolveClaude, spawnSpec } from '../claude/bin.js';
 import { accountsRoot, baseClaudeHome, claudeJsonPath, pathKey, setActiveConfigDir } from '../paths.js';
 import { ACCOUNT_ID_RE, HttpError, effectiveDefaultAccount, type StateStore, type StoredAccount } from '../workspaces.js';
-import { type ApiConfig, apiHost, apiInfo, isLegacyKiro, normalizeApiKey, normalizeBaseUrl, normalizeModelMap, readApiConfig, writeApiConfig } from './api-config.js';
+import { type ApiConfig, apiHost, apiInfo, isLegacyKiro, normalizeApiKey, normalizeBaseUrl, normalizeModelMap, readApiConfig, readApiConfigAsync, writeApiConfig } from './api-config.js';
 import { ensureLinks, removeLink, unlinkShared } from './links.js';
 import { fetchModelList } from './model-list.js';
 import { SNAPSHOT_FILE, syncMcp } from './mcp-sync.js';
@@ -250,15 +250,19 @@ function hasEnvAuth(realDir: string): boolean {
   return false;
 }
 
-/** 某个配置目录（null = 默认账号）的本地登录信息：只读文件，不起进程。API / Kiro 账号有配置就算已登录 */
-export function localInfo(dir: string | null): LocalInfo {
-  const api = readApiConfig(dir);
+async function readJsonAsync(file: string): Promise<Record<string, unknown> | null> {
+  try {
+    const j = JSON.parse(await fs.promises.readFile(file, 'utf8'));
+    return j && typeof j === 'object' && !Array.isArray(j) ? (j as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+function buildLocalInfo(api: ApiConfig | null, j: Record<string, unknown> | null, creds: Record<string, unknown> | null): LocalInfo {
   if (api?.kiro) return { name: 'Kiro', plan: 'Kiro', loggedIn: true, subscribedAt: null, loginExpiresAt: null, uuid: null, emailHash: null };
   if (api) return { name: apiHost(api.baseUrl), plan: 'API', loggedIn: true, subscribedAt: null, loginExpiresAt: null, uuid: null, emailHash: null };
-  const j = readClaudeJson(dir);
   const oauth = j?.oauthAccount as Record<string, unknown> | undefined;
-  const credsFile = path.join(dir ?? baseClaudeHome(), '.credentials.json');
-  const creds = readJson(credsFile);
   const ai = creds?.claudeAiOauth as Record<string, unknown> | undefined;
   let loggedIn: boolean;
   if (creds) loggedIn = !!(ai && (typeof ai.refreshToken === 'string' || typeof ai.accessToken === 'string'));
@@ -276,6 +280,25 @@ export function localInfo(dir: string | null): LocalInfo {
     uuid,
     emailHash,
   };
+}
+
+/** 某个配置目录（null = 默认账号）的本地登录信息：只读文件，不起进程。API / Kiro 账号有配置就算已登录 */
+export function localInfo(dir: string | null): LocalInfo {
+  const api = readApiConfig(dir);
+  if (api) return buildLocalInfo(api, null, null);
+  const j = readClaudeJson(dir);
+  const credsFile = path.join(dir ?? baseClaudeHome(), '.credentials.json');
+  const creds = readJson(credsFile);
+  return buildLocalInfo(null, j, creds);
+}
+
+/** 异步读本地登录信息（不阻塞事件循环）；已读出 api 时可传入避免重复读文件 */
+export async function localInfoAsync(dir: string | null, preloadedApi?: ApiConfig | null): Promise<LocalInfo> {
+  const api = preloadedApi !== undefined ? preloadedApi : await readApiConfigAsync(dir);
+  if (api) return buildLocalInfo(api, null, null);
+  const credsFile = path.join(dir ?? baseClaudeHome(), '.credentials.json');
+  const [j, creds] = await Promise.all([readClaudeJsonAsync(dir), readJsonAsync(credsFile)]);
+  return buildLocalInfo(null, j, creds);
 }
 
 /** 去掉 ANSI / OSC 转义序列（CLI 的链接用 OSC 8 包着） */
@@ -576,8 +599,34 @@ export class Accounts {
 
   /** 把所有账号按真实身份分为「列表保留项」与「去重隐藏项」；优先级 当前账号 > 默认账号 > 最早添加 */
   private partition(): { kept: AccountEntry[]; hiddenIds: string[]; byKind: Partial<Record<DupKind, number>> } {
-    const active = this.activeId();
     const def = localInfo(null);
+    const items = this.s.list.map((a) => {
+      const api = readApiConfig(a.dir);
+      const info = api ? buildLocalInfo(api, null, null) : localInfo(a.dir);
+      return { a, info, api };
+    });
+    return this.partitionRows(def, items);
+  }
+
+  private async partitionAsync(): Promise<{ kept: AccountEntry[]; hiddenIds: string[]; byKind: Partial<Record<DupKind, number>> }> {
+    const [def, items] = await Promise.all([
+      localInfoAsync(null),
+      Promise.all(
+        this.s.list.map(async (a) => {
+          const api = await readApiConfigAsync(a.dir);
+          const info = await localInfoAsync(a.dir, api);
+          return { a, info, api };
+        }),
+      ),
+    ]);
+    return this.partitionRows(def, items);
+  }
+
+  private partitionRows(
+    def: LocalInfo,
+    items: Array<{ a: StoredAccount; info: LocalInfo; api: ApiConfig | null }>,
+  ): { kept: AccountEntry[]; hiddenIds: string[]; byKind: Partial<Record<DupKind, number>> } {
+    const active = this.activeId();
     type Row = {
       idx: number;
       createdAt: number;
@@ -601,10 +650,8 @@ export class Accounts {
         key: null,
       },
     ];
-    for (let k = 0; k < this.s.list.length; k++) {
-      const a = this.s.list[k]!;
-      const i = localInfo(a.dir);
-      const api = readApiConfig(a.dir);
+    for (let k = 0; k < items.length; k++) {
+      const { a, info: i, api } = items[k]!;
       const e: AccountEntry = {
         id: a.id,
         label: a.label,
@@ -678,8 +725,7 @@ export class Accounts {
     });
   }
 
-  list(): AccountList {
-    const { kept, hiddenIds, byKind } = this.partition();
+  private formatList({ kept, hiddenIds, byKind }: { kept: AccountEntry[]; hiddenIds: string[]; byKind: Partial<Record<DupKind, number>> }): AccountList {
     const defs = this.deps.store.state.delegateDefaultAccounts;
     const claudeDef = effectiveDefaultAccount(
       defs.claude,
@@ -715,6 +761,15 @@ export class Accounts {
         ...(this.subagentClaudeError ? { claudeError: this.subagentClaudeError } : {}),
       },
     };
+  }
+
+  list(): AccountList {
+    return this.formatList(this.partition());
+  }
+
+  /** 异步版 list（GET /api/accounts 使用，避免同步逐账号读文件阻塞事件循环） */
+  async listAsync(): Promise<AccountList> {
+    return this.formatList(await this.partitionAsync());
   }
 
   /** 串行执行切换类操作 */

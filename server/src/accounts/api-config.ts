@@ -64,11 +64,9 @@ function parseKiroMeta(v: unknown): KiroAccountMeta | KiroLegacyMeta | null {
   return null;
 }
 
-/** 账号目录里的 API 配置；不是 API 账号（或读不到）返回 null */
-export function readApiConfig(dir: string | null | undefined): ApiConfig | null {
-  if (!dir) return null;
+function parseApiConfigRaw(raw: string): ApiConfig | null {
   try {
-    const j = JSON.parse(fs.readFileSync(path.join(dir, API_FILE), 'utf8')) as Record<string, unknown>;
+    const j = JSON.parse(raw) as Record<string, unknown>;
     if (!j || typeof j !== 'object' || typeof j.apiKey !== 'string' || !j.apiKey) return null;
     const models = normalizeModelMap(j.models);
     const kiro = parseKiroMeta(j.kiro);
@@ -79,6 +77,26 @@ export function readApiConfig(dir: string | null | undefined): ApiConfig | null 
       ...(models ? { models } : {}),
       ...(kiro ? { kiro } : {}),
     };
+  } catch {
+    return null;
+  }
+}
+
+/** 账号目录里的 API 配置；不是 API 账号（或读不到）返回 null */
+export function readApiConfig(dir: string | null | undefined): ApiConfig | null {
+  if (!dir) return null;
+  try {
+    return parseApiConfigRaw(fs.readFileSync(path.join(dir, API_FILE), 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+/** 异步读账号目录里的 API 配置（不阻塞事件循环） */
+export async function readApiConfigAsync(dir: string | null | undefined): Promise<ApiConfig | null> {
+  if (!dir) return null;
+  try {
+    return parseApiConfigRaw(await fs.promises.readFile(path.join(dir, API_FILE), 'utf8'));
   } catch {
     return null;
   }

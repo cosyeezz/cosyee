@@ -143,6 +143,41 @@ describe('Sessions', () => {
     await expect(sessions.historyVersioned('00000000-0000-4000-8000-0000000000ff', CWD)).rejects.toMatchObject({ status: 404 });
   });
 
+  it('historyVersioned 分页：返回 range/hasMore/meta；before 指定时不触发 since unchanged', async () => {
+    const PAGED = '88888888-0000-4000-8000-000000000001';
+    const file = path.join(tmp, 'projects', encodeCwd(CWD), `${PAGED}.jsonl`);
+    const lines = [
+      JSON.stringify({ type: 'user', uuid: 'u1', parentUuid: null, timestamp: '2026-01-01T00:00:00Z', message: { role: 'user', content: '一' } }),
+      JSON.stringify({ type: 'assistant', uuid: 'a1', parentUuid: 'u1', timestamp: '2026-01-01T00:00:01Z', message: { id: 'm1', role: 'assistant', content: [{ type: 'text', text: '答一' }], usage: { input_tokens: 10, cache_read_input_tokens: 90 } } }),
+      JSON.stringify({ type: 'user', uuid: 'u2', parentUuid: 'a1', timestamp: '2026-01-01T00:01:00Z', message: { role: 'user', content: '二' } }),
+      JSON.stringify({ type: 'assistant', uuid: 'a2', parentUuid: 'u2', timestamp: '2026-01-01T00:01:01Z', message: { id: 'm2', role: 'assistant', content: [{ type: 'text', text: '答二' }], usage: { input_tokens: 20, cache_read_input_tokens: 180 } } }),
+    ];
+    fs.writeFileSync(file, lines.join('\n') + '\n');
+
+    const p1 = await sessions.historyVersioned(PAGED, CWD, null, { limit: 1 });
+    expect(p1.hasMore).toBe(true);
+    expect(p1.entries?.map((e) => e.uuid)).toEqual(['u2', 'a2']);
+    expect(p1.range?.startLine).toBe(3);
+    expect(p1.range?.startTurn).toBe(1);
+    expect(p1.range?.totalTurns).toBe(2);
+    expect(p1.meta?.cache).toHaveLength(2);
+
+    // 首页带相同 since → unchanged
+    expect(await sessions.historyVersioned(PAGED, CWD, p1.version, { limit: 1 })).toEqual({
+      version: p1.version,
+      unchanged: true,
+      replies: {},
+    });
+
+    // 翻页带相同 since + before → 必须返回更早的条目而不是 unchanged
+    const p2 = await sessions.historyVersioned(PAGED, CWD, p1.version, { limit: 2, before: p1.range!.startLine });
+    expect(p2.unchanged).toBeUndefined();
+    expect(p2.hasMore).toBe(false);
+    expect(p2.entries?.map((e) => e.uuid)).toEqual(['u1', 'a1']);
+    expect(p2.range?.startTurn).toBe(0);
+    expect(p2.meta).toBeUndefined();
+  });
+
   it('subagent：按 meta.json 的 toolUseId 找到记录', async () => {
     const entries = await sessions.subagent(SID, 'toolu_01Lv5LVynpaCKUoaWAvGFGoP', CWD);
     expect(entries.length).toBeGreaterThan(0);

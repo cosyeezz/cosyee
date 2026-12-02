@@ -161,23 +161,107 @@ export function isFile(p: string): boolean {
   }
 }
 
+const BIN_LOOKUP_TTL_MS = 5_000;
+const BIN_LOOKUP_MAX = 32;
+interface BinLookupEntry {
+  at: number;
+  value: unknown;
+  files: Array<{ path: string; mtimeMs: number; size: number }>;
+}
+const binLookupCaches = new Map<string, Map<string, BinLookupEntry>>();
+
+function statSignature(paths: readonly string[]): Array<{ path: string; mtimeMs: number; size: number }> | null {
+  const out: Array<{ path: string; mtimeMs: number; size: number }> = [];
+  for (const p of paths) {
+    try {
+      const st = fs.statSync(p);
+      if (!st.isFile()) return null;
+      out.push({ path: p, mtimeMs: st.mtimeMs, size: st.size });
+    } catch {
+      return null;
+    }
+  }
+  return out;
+}
+
+function signatureMatches(files: readonly { path: string; mtimeMs: number; size: number }[]): boolean {
+  for (const f of files) {
+    try {
+      const st = fs.statSync(f.path);
+      if (!st.isFile() || st.mtimeMs !== f.mtimeMs || st.size !== f.size) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * 正向命中缓存（5 秒 TTL + 目标文件 mtime/size 校验）：避免每次请求重复扫描 Windows PATH 的几十个目录。
+ * - 只缓存「找到的文件」，不缓存 null（新安装立即生效）；
+ * - 命中时校验受检文件（可执行文件及可选 package.json）的 mtime+size，文件被删改立即回退完整扫描。
+ */
+export function cachedBinLookup<T>(
+  scope: string,
+  key: string,
+  checkPath: (v: T) => string | readonly string[],
+  compute: () => T | null,
+): T | null {
+  let bucket = binLookupCaches.get(scope);
+  if (!bucket) {
+    bucket = new Map();
+    binLookupCaches.set(scope, bucket);
+  }
+  const now = Date.now();
+  const hit = bucket.get(key);
+  if (hit && now - hit.at < BIN_LOOKUP_TTL_MS && signatureMatches(hit.files)) {
+    return hit.value as T;
+  }
+  const val = compute();
+  if (val !== null) {
+    const rawPaths = checkPath(val);
+    const list = typeof rawPaths === 'string' ? [rawPaths] : rawPaths;
+    const files = statSignature(list);
+    if (files) {
+      bucket.delete(key);
+      bucket.set(key, { at: now, value: val, files });
+      if (bucket.size > BIN_LOOKUP_MAX) {
+        const oldest = bucket.keys().next().value;
+        if (oldest !== undefined) bucket.delete(oldest);
+      }
+    }
+  } else if (hit) {
+    bucket.delete(key);
+  }
+  return val;
+}
+
+/** 清理可执行文件定位缓存（测试用） */
+export function clearBinLookupCache(): void {
+  binLookupCaches.clear();
+}
+
 /** 找 claude：COSYEE_CLAUDE > PATH > ~/.local/bin。找不到返回 null。 */
 export function findClaude(env: NodeJS.ProcessEnv = process.env): string | null {
   const override = env.COSYEE_CLAUDE;
   if (override) return override;
-  const names = isWin ? ['claude.exe', 'claude.cmd', 'claude.bat'] : ['claude'];
-  const dirs = (env.PATH ?? env.Path ?? '')
-    .split(path.delimiter)
-    .map((d) => (isWin ? d.trim().replace(/^"|"$/g, '') : d.trim()))
-    .filter(Boolean);
-  dirs.push(path.join(os.homedir(), '.local', 'bin'));
-  for (const d of dirs) {
-    for (const n of names) {
-      const p = path.join(d, n);
-      if (isFile(p)) return p;
+  const home = os.homedir();
+  const key = `${env.PATH ?? env.Path ?? ''}\0${home}`;
+  return cachedBinLookup('claude', key, (p) => p, () => {
+    const names = isWin ? ['claude.exe', 'claude.cmd', 'claude.bat'] : ['claude'];
+    const dirs = (env.PATH ?? env.Path ?? '')
+      .split(path.delimiter)
+      .map((d) => (isWin ? d.trim().replace(/^"|"$/g, '') : d.trim()))
+      .filter(Boolean);
+    dirs.push(path.join(home, '.local', 'bin'));
+    for (const d of dirs) {
+      for (const n of names) {
+        const p = path.join(d, n);
+        if (isFile(p)) return p;
+      }
     }
-  }
-  return null;
+    return null;
+  });
 }
 
 /** 找 claude：COSYEE_CLAUDE > PATH > ~/.local/bin。找不到返回 'claude'（让 spawn 报 ENOENT）。 */
