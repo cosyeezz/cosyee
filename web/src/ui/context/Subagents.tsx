@@ -2,7 +2,7 @@
 // 原生 = Claude 自带 Agent 工具（跟随主会话账号，按别名设默认模型 / 强度及按类型覆盖）；
 // 委派 = 自定义委派工具（默认路线 + 每个代理类型可单独指定账号、模型与思考强度）。
 // 全局设置（GET / POST /api/subagents），改动对运行中的会话立即生效。
-import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { Fragment, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import {
   DELEGATE_EFFORTS, EFFORTS, SUBAGENT_MODES, backendForGroup, claudeModelDisplayName, clampEffort, effortsFor, menuModelLabel, menuModels, normalizeDisabledAgents,
   type ApiModelMap, type CliModel, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateModelList,
@@ -288,6 +288,59 @@ function Appear({ show, gap, children }: { show: boolean; gap: string; children:
     >
       {kept.current}
     </span>
+  );
+}
+
+/** 代理名只在连字符 / 下划线后折行（插 <wbr>，文本内容不变），长名字不再省略 */
+function AgentName({ name }: { name: string }) {
+  const parts = name.split(/(?<=[-_])/);
+  return (
+    <>
+      {parts.map((p, i) => (
+        <Fragment key={i}>
+          {i > 0 && <wbr />}
+          {p}
+        </Fragment>
+      ))}
+    </>
+  );
+}
+
+const BOTH_DOWN_NOTE = '（默认路线也不可用）';
+
+/**
+ * 单独路线不可用的行内提示：「前缀：」后面的原因整体换行不拆开（如「Antigravity 账号未登录」），
+ * 「（默认路线也不可用）」另起一行；只加包裹层，文本内容不变
+ */
+function FallbackText({ text }: { text: string }) {
+  const hasNote = text.endsWith(BOTH_DOWN_NOTE);
+  const body = hasNote ? text.slice(0, -BOTH_DOWN_NOTE.length) : text;
+  const i = body.indexOf('：');
+  return (
+    <>
+      {i >= 0 ? (
+        <>
+          {body.slice(0, i + 1)}
+          <span className="cz-sub__keep"><KeepTime text={body.slice(i + 1)} /></span>
+        </>
+      ) : (
+        <KeepTime text={body} />
+      )}
+      {hasNote && <span className="cz-sub__fb-note">{BOTH_DOWN_NOTE}</span>}
+    </>
+  );
+}
+
+/** 「约 3h24m 后重置」这类时间短语整体不拆行（只包一层 nowrap，文本内容不变） */
+function KeepTime({ text }: { text: string }) {
+  const m = /约\s*\S+?\s*后重置/.exec(text);
+  if (!m) return <>{text}</>;
+  return (
+    <>
+      {text.slice(0, m.index)}
+      <span className="cz-sub__nobr">{m[0]}</span>
+      {text.slice(m.index + m[0].length)}
+    </>
   );
 }
 
@@ -945,19 +998,19 @@ export function Subagents({
           })}
         </div>
 
-        <Appear show={fallback || defaultDown !== null} gap="var(--sp-2)">
+        {/* 提示卡：标题、原因、说明各占一行（「 · 」只留在文本里给读屏，视觉上换行） */}
+        <Appear show={fallback || defaultDown !== null} gap="var(--sp-3)">
           <div
+            // 默认路线不可用比一般的退回提示更要紧：同一张提示卡换成危险色
             className={`cz-sub__banner${defaultDown !== null ? ' is-route-down' : ''}`}
             role={defaultDown !== null ? 'alert' : 'status'}
-            // 默认路线不可用比一般的退回提示更要紧：同一张提示卡换成危险色
-            style={defaultDown !== null ? ({ '--warn': 'var(--danger)' } as React.CSSProperties) : undefined}
           >
             <Icon name="info" size={14} />
             <span className="cz-sub__banner-text">
-              <strong>{defaultDown !== null ? '默认路线不可用' : '已退回原生'}</strong>
-              <span>{' · '}{defaultDown ?? fallbackText}</span>
+              <strong className="cz-sub__banner-title">{defaultDown !== null ? '默认路线不可用' : '已退回原生'}</strong>
+              <span className="cz-sub__banner-meta"><span className="cz-sub__banner-sep">{' · '}</span><KeepTime text={defaultDown ?? fallbackText} /></span>
               {defaultDown !== null && (
-                <span style={{ display: 'block' }}>
+                <span className="cz-sub__banner-body">
                   {fallback
                     ? `已退回原生${extraFallback ? `：${extraFallback}` : ''}`
                     : '跟随默认路线的子代理可能派发失败，可换一个账号类型或默认账号。'}
@@ -967,16 +1020,16 @@ export function Subagents({
           </div>
         </Appear>
 
-        <Appear show={probeStale.length > 0} gap="var(--sp-2)">
-          <div className="cz-sub__banner" role="status" style={{ '--warn': 'var(--accent)' } as React.CSSProperties}>
+        <Appear show={probeStale.length > 0} gap="var(--sp-3)">
+          <div className="cz-sub__banner is-info" role="status">
             <Icon name="info" size={14} />
             <span className="cz-sub__banner-text">
-              <strong>CLI 已更新</strong>
-              <span>
-                {' · '}
+              <strong className="cz-sub__banner-title">CLI 已更新</strong>
+              <span className="cz-sub__banner-meta">
+                <span className="cz-sub__banner-sep">{' · '}</span>
                 {probeStale.map((p) => `${PROBE_BACKEND_LABEL[p.backend] ?? p.backend} ${p.from} → ${p.to}`).join('、')}
               </span>
-              <span style={{ display: 'block' }}>
+              <span className="cz-sub__banner-body">
                 工具清单可能变了，可在对话里运行 <code>/cosyee:delegate-probe</code> 重新测量启动成本并调整禁用名单。
               </span>
               <span className="cz-sub__banner-actions">
@@ -1019,11 +1072,13 @@ export function Subagents({
                 {/* 工具开关按实际生效的模式显示：退回原生时这里要和提示条一致 */}
                 <span className={`cz-sub__pill${effMeta.agentToolOn ? ' is-on' : ' is-off'}`}>
                   <span className="cz-sub__dot" aria-hidden="true" />
-                  Agent 工具 {effMeta.agentToolOn ? '开' : '关'}
+                  Agent 工具{' '}
+                  <span className="cz-sub__pill-state">{effMeta.agentToolOn ? '开' : '关'}</span>
                 </span>
                 <span className={`cz-sub__pill${effMeta.delegateToolOn ? ' is-on' : ' is-off'}`}>
                   <span className="cz-sub__dot" aria-hidden="true" />
-                  委派工具 {effMeta.delegateToolOn ? '开' : '关'}
+                  委派工具{' '}
+                  <span className="cz-sub__pill-state">{effMeta.delegateToolOn ? '开' : '关'}</span>
                 </span>
               </div>
 
@@ -1050,26 +1105,19 @@ export function Subagents({
 
               {config.mode === 'delegate' && (
                 <div className="cz-sub__route">
+                  {/* 不可用的原因只在顶部提示卡里说一次，这里只标一个状态点 */}
                   <div className="cz-sub__route-head">
                     <span className="cz-sub__route-title">默认路线</span>
-                    <span style={{ display: 'inline-flex', gap: 4 }}>
+                    <span className="cz-sub__route-tags">
                       {defaultStatus?.mcp === false && <NoMcpTag />}
                       {defaultDown !== null && (
-                        <span
-                          className="cz-sub__tag is-down"
-                          style={{ color: 'var(--danger)', background: 'color-mix(in srgb, var(--danger) 12%, transparent)' }}
-                        >
+                        <span className="cz-sub__tag is-down" title={defaultDown}>
+                          <span className="cz-sub__tag-dot" aria-hidden="true" />
                           不可用
                         </span>
                       )}
                     </span>
                   </div>
-                  <Appear show={defaultDown !== null} gap="6px">
-                    <span className="cz-sub__agent-fb cz-sub__route-down" style={{ color: 'var(--danger)' }}>
-                      <Icon name="info" size={12} />
-                      <span>{defaultDown}</span>
-                    </span>
-                  </Appear>
                   {accounts.length === 0 && !defaultRoute ? (
                     <p className="cz-sub__route-empty">当前没有可用的委派账号，请先在账号管理中添加或登录，目前保持原生模式生效。</p>
                   ) : (
@@ -1268,9 +1316,11 @@ function NativeAgentRow({
           <Chevron open={expanded} size={11} />
           <span className="cz-sub__agent-main">
             <span className="cz-sub__agent-top">
-              <span className="cz-sub__agent-name" title={agent.name}>{agent.name}</span>
-              {agent.readOnly && <span className="cz-sub__tag is-ro" title="只读类型：不能修改文件">只读</span>}
-              {sourceTag && <span className={`cz-sub__tag is-${agent.source}`} title={sourceTag.title}>{sourceTag.label}</span>}
+              <span className="cz-sub__agent-name" title={agent.name}><AgentName name={agent.name} /></span>
+              <span className="cz-sub__agent-tags">
+                {agent.readOnly && <span className="cz-sub__tag is-ro" title="只读类型：不能修改文件">只读</span>}
+                {sourceTag && <span className={`cz-sub__tag is-${agent.source}`} title={sourceTag.title}>{sourceTag.label}</span>}
+              </span>
             </span>
             {desc && <span className="cz-sub__agent-desc" title={desc}>{desc}</span>}
             {!expanded && overrideSummary && (
@@ -1359,7 +1409,7 @@ function DelegateAgentRow({
   const downText = !downReason
     ? ''
     : defaultDown
-      ? `单独路线不可用：${downReason}（默认路线也不可用）`
+      ? `单独路线不可用：${downReason}${BOTH_DOWN_NOTE}`
       : routeFallbackText(downReason);
 
   const followNote = defaultRoute ? `跟随默认：${defaultSummaryText}` : '跟随默认路线';
@@ -1407,16 +1457,18 @@ function DelegateAgentRow({
           <Chevron open={expanded} size={11} />
           <span className="cz-sub__agent-main">
             <span className="cz-sub__agent-top">
-              <span className="cz-sub__agent-name" title={agent.name}>{agent.name}</span>
-              {agent.readOnly && <span className="cz-sub__tag is-ro" title="只读类型：不能修改文件">只读</span>}
-              {sourceTag && <span className={`cz-sub__tag is-${agent.source}`} title={sourceTag.title}>{sourceTag.label}</span>}
-              {route && status?.mcp === false && <NoMcpTag />}
+              <span className="cz-sub__agent-name" title={agent.name}><AgentName name={agent.name} /></span>
+              <span className="cz-sub__agent-tags">
+                {agent.readOnly && <span className="cz-sub__tag is-ro" title="只读类型：不能修改文件">只读</span>}
+                {sourceTag && <span className={`cz-sub__tag is-${agent.source}`} title={sourceTag.title}>{sourceTag.label}</span>}
+                {route && status?.mcp === false && <NoMcpTag />}
+              </span>
             </span>
             {desc && <span className="cz-sub__agent-desc" title={desc}>{desc}</span>}
             <Appear show={!!downReason} gap="2px">
               <span className="cz-sub__agent-fb" role="status" title={downReason}>
                 <Icon name="info" size={12} />
-                <span>{downText}</span>
+                <span className="cz-sub__agent-fb-text"><FallbackText text={downText} /></span>
               </span>
             </Appear>
             {!expanded && summary && !downReason && (

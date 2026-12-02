@@ -371,13 +371,17 @@ describe('子代理 · 路线可用性标注', () => {
     const alert = host.querySelector('.cz-sub__banner[role="alert"]')!;
     expect(alert.textContent).toContain('默认路线不可用 · Opus 每周额度已用完');
     expect(alert.textContent).toContain('跟随默认路线的子代理可能派发失败');
-    expect(host.querySelector('.cz-sub__route-head')!.textContent).toContain('不可用');
-    expect(host.querySelector('.cz-sub__route-down')!.textContent).toBe('Opus 每周额度已用完，约 4h 后重置');
+    // 原因只在顶部提示卡里说一次；默认路线卡上只标「不可用」状态（悬停可看原因）
+    expect(alert.textContent).toContain('Opus 每周额度已用完，约 4h 后重置');
+    const downTag = host.querySelector('.cz-sub__route-head .cz-sub__tag.is-down')!;
+    expect(downTag.textContent).toBe('不可用');
+    expect(downTag.getAttribute('title')).toBe('Opus 每周额度已用完，约 4h 后重置');
+    expect(host.querySelector('.cz-sub__route-down')).toBeNull();
     expect(fold().textContent).toContain('默认路线不可用 · Claude 订阅');
 
     rerender(p, mkState({ config: cfg, agents: sampleTypes, routeStatus: { default: { ok: true } } }));
     expect(host.querySelector('.cz-sub__banner')).toBeNull();
-    expect(host.querySelector('.cz-sub__route-down')).toBeNull();
+    expect(host.querySelector('.cz-sub__route-head .cz-sub__tag.is-down')).toBeNull();
     expect(host.querySelector('.cz-sub__route-head')!.textContent).toBe('默认路线');
   });
 

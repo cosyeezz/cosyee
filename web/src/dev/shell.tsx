@@ -125,7 +125,7 @@ const devKirocliDelegate: DelegateModelList = {
   at: 0,
 };
 
-/** ?dev=shell&stress=1：长名字、大数字，检查上下文栏在最窄时会不会溢出；&sub=claude|agy|unavail|fallback 切换子代理演示状态；&overlay=native|codex|agy|kirocli|empty 打开子代理统计浮层 */
+/** ?dev=shell&stress=1：长名字、大数字，检查上下文栏在最窄时会不会溢出；&sub=claude|agy|codex|down|fallback 切换子代理演示状态（down = 默认路线额度用完 + CLI 已更新 + 单独路线不可用 + 长名字）；&overlay=native|codex|agy|kirocli|empty 打开子代理统计浮层 */
 const devQuery = new URLSearchParams(location.search);
 const stress = devQuery.has('stress');
 const subMode = devQuery.get('sub');
@@ -376,6 +376,40 @@ function initialSubagents(): SubagentState {
       },
       effective: 'delegate',
       ...common,
+    };
+  }
+  if (subMode === 'down') {
+    // 默认路线额度用完 + CLI 已更新 + 单独路线也不可用 + 长名字的用户级代理
+    const quota = '额度已用完，约 3h24m 后重置';
+    return {
+      config: {
+        ...baseConfig,
+        mode: 'delegate',
+        delegate: {
+          ...baseConfig.delegate,
+          agents: {
+            ...baseConfig.delegate.agents,
+            research: { backend: 'codex', group: 'codex', model: 'gpt-5.3-codex', effort: 'medium' },
+            implement: { backend: 'agy', group: 'agy', model: 'gemini-4-neon', effort: 'high' },
+            Plan: { backend: 'claude', group: 'kiro', model: 'opus', effort: 'high' },
+          },
+        },
+      },
+      effective: 'delegate',
+      ...common,
+      agents: [
+        ...devSubagentTypes,
+        { name: 'impeccable-asset-producer', description: 'Produces clean reusable raster assets from a design brief.', source: 'userSettings' },
+        { name: 'impeccable-documenter', description: 'Records DESIGN.md and its sidecar notes after a build.', source: 'userSettings' },
+        { name: 'impeccable-manual-edit-applier', description: 'Applies manual edits the user made back into the source design.', source: 'userSettings' },
+      ],
+      disabledAgents: { native: [], delegate: ['Explore', 'Plan', 'general-purpose', 'security-audit', 'impeccable-asset-producer', 'impeccable-documenter', 'impeccable-manual-edit-applier'] },
+      routeStatus: {
+        default: { ok: false, reason: quota },
+        'agent:implement': { ok: true, mcp: false },
+        'agent:Plan': { ok: false, reason: quota },
+      },
+      probeStale: [{ backend: 'agy', from: '1.5.20', to: '1.5.21' }],
     };
   }
   if (subMode === 'fallback') {
@@ -698,6 +732,7 @@ export default function ShellDev() {
               'kirocli:kiro-1': { list: devKirocliDelegate, error: null, loading: false },
             },
             onLoadDelegateModels: () => undefined,
+            onStartInNewSession: (text: string) => console.info('[dev] start in new session', text),
             sessionAgents: ['Explore', 'Plan', 'general-purpose', 'statusline-setup', 'fork'],
             onToggleAgent: (mode, name, enabled) =>
               setSubagents((prev) => {
