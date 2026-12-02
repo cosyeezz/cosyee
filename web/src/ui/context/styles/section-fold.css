@@ -1,0 +1,99 @@
+/* 小节：统一分隔线与上下留白；节标题与 Fold 标题同级（--text + 600 + --fs-sm），说明文字紧贴下方组成标题组 */
+.cz-ctx__section { display: flex; flex-direction: column; gap: var(--sp-2); padding-top: var(--sp-3); border-top: 1px solid var(--border); }
+.cz-ctx__section--first { padding-top: 0; border-top: 0; }
+.cz-ctx__sec-head { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.cz-ctx__sub { margin: 0; color: var(--text); font-size: var(--fs-sm); font-weight: 600; line-height: 1.35; }
+/* 连着的折叠小节排紧一点，收起时像一组设置项 */
+.cz-ctx__section--fold { gap: 0; padding-top: var(--sp-1); }
+.cz-ctx__section--fold + .cz-ctx__section--fold { margin-top: calc(-1 * var(--sp-2)); }
+.cz-ctx__fold {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-height: var(--cz-ctx-foldh);
+  margin-inline: calc(-1 * var(--sp-2));
+  padding: 0 var(--sp-2);
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+/* 展开的长列表往下滚时标题吸顶，随时能收起（sticky 从滚动容器的内边距算起，要减掉；再多 1px 供判断吸住） */
+.cz-ctx__section.is-open > .cz-ctx__fold { position: sticky; top: calc(-1 * var(--sp-4) - 1px); color: var(--text); }
+/* 真正吸住时才铺实底（Fold.tsx 判断），平时与面板同色 */
+.cz-ctx__section.is-open > .cz-ctx__fold.is-stuck {
+  margin-inline: calc(-1 * var(--sp-4));
+  padding-inline: var(--sp-4);
+  border-radius: 0;
+  background: var(--bg);
+  box-shadow: 0 1px 0 var(--border);
+}
+.cz-ctx__fold:hover:not(:disabled) { color: var(--text); background: var(--bg-hover); }
+.cz-ctx__fold:disabled { cursor: default; color: var(--text-3); }
+.cz-ctx__fold-title { flex: none; font-weight: 600; color: var(--text); }
+.cz-ctx__fold:disabled .cz-ctx__fold-title { color: inherit; }
+.cz-ctx__fold-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--accent) 20%, transparent);
+  animation: cz-ctx-dot-in 260ms var(--ease-out);
+}
+@keyframes cz-ctx-dot-in { from { transform: scale(0); } }
+[data-motion="reduce"] .cz-ctx__fold-dot { animation: none; }
+.cz-ctx__fold-extra {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+}
+.cz-ctx__fold-count {
+  flex: none;
+  min-width: 22px;
+  margin-left: auto;
+  padding: 0 6px;
+  border-radius: 9px;
+  background: var(--bg-hover);
+  color: var(--text-3);
+  font-size: 11px;
+  line-height: 18px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.cz-ctx__fold:hover:not(:disabled) .cz-ctx__fold-count { background: var(--border-strong); color: var(--text-2); }
+
+.cz-ctx__chev { flex: none; display: inline-flex; color: var(--text-3); transition: transform 220ms var(--ease-out); }
+.cz-ctx__chev.is-open { transform: rotate(90deg); }
+
+/* 展开 / 收起：用 transition + @starting-style，中途反向从当前高度接着走（Fold.tsx 延迟卸载） */
+.cz-ctx__reveal {
+  display: grid;
+  grid-template-rows: 1fr;
+  grid-template-columns: minmax(0, 1fr);
+  /* 裁切框两侧各放宽 8px，行的悬停底色与焦点环不被切掉 */
+  margin-inline: calc(-1 * var(--sp-2));
+  transition: grid-template-rows 220ms var(--ease-out), opacity 220ms var(--ease-out);
+}
+.cz-ctx__reveal-in {
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  padding-inline: var(--sp-2);
+}
+.cz-ctx__section > .cz-ctx__reveal > .cz-ctx__reveal-in > :first-child { margin-top: var(--sp-1); }
+.cz-ctx__reveal-in > :last-child { margin-bottom: var(--sp-1); }
+@starting-style { .cz-ctx__reveal { grid-template-rows: 0fr; opacity: 0; } }
+.cz-ctx__reveal.is-leaving { grid-template-rows: 0fr; opacity: 0; pointer-events: none; }

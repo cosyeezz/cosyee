@@ -1862,6 +1862,47 @@ export function MainApp() {
     </div>
   );
 
+  const panelSnapRef = useRef<() => unknown>(() => null);
+  if (import.meta.env.DEV) {
+    panelSnapRef.current = () => {
+      const meta = sel && view?.id === sel.id ? view.conv.meta : undefined;
+      return sanitizePanelSnapshot({
+        usage: overlayUsage,
+        cache: meta?.cache,
+        turns: sel && view?.id === sel.id ? view.conv.turns : undefined,
+        toolStats,
+        tools: meta?.tools,
+        compactions: meta?.compactions,
+        cliCost: meta?.cliCost,
+        model: meta?.model,
+        subCosts: sel && subCosts?.id === sel.id ? subCosts.items : null,
+        sessionUsage: sel && sessionUsage?.id === sel.id ? sessionUsage.data : null,
+        pricing,
+        billing,
+        accounts: accounts?.list,
+        subagents: toolDraft.overlayState
+          ? {
+              state: toolDraft.overlayState,
+              modelList,
+              modelMap,
+              claudeModels: claudeSubagentModels,
+              delegateModels,
+              sessionAgents: meta?.agents,
+            }
+          : null,
+        evolve: { summary: evolveFeed.summary },
+      });
+    };
+  }
+  useEffect(() => {
+    if (!import.meta.env.DEV) return;
+    const w = window as Window & { __czPanelSnapshot?: () => unknown };
+    w.__czPanelSnapshot = () => panelSnapRef.current();
+    return () => {
+      delete w.__czPanelSnapshot;
+    };
+  }, []);
+
   return (
     <DrainContext.Provider value={drainState}>
     <FilesContext.Provider value={filesApi}>
@@ -2132,4 +2173,22 @@ export function MainApp() {
     </FilesContext.Provider>
     </DrainContext.Provider>
   );
+}
+
+/** 仅开发模式下供 window.__czPanelSnapshot() 脱敏导出：用户主目录替换为 ~，去掉任何认证 token 字段 */
+function sanitizePanelSnapshot(value: unknown): unknown {
+  if (typeof value === 'string') {
+    return value
+      .replace(/[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s"'`]+/g, '~')
+      .replace(/(?:\/Users\/|\/home\/)[^/\s"'`]+/g, '~');
+  }
+  if (value === null || typeof value !== 'object') return typeof value === 'function' ? undefined : value;
+  if (Array.isArray(value)) return value.map((item) => sanitizePanelSnapshot(item));
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (v === undefined || typeof v === 'function') continue;
+    if (/token/i.test(k) && k !== 'toolTokens' && !(/tokens$/i.test(k) && (v === null || typeof v === 'number'))) continue;
+    out[k] = sanitizePanelSnapshot(v);
+  }
+  return out;
 }

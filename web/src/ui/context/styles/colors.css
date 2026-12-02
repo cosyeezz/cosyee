@@ -1,0 +1,21 @@
+/* 分类颜色：复用 tokens 里的 --ctx-*，不足的用混色派生（仅限本面板、收起后的图表浮层 ChartRail 与子代理统计区） */
+:is(.cz-ctx, .cz-crail, .cz-ub-dock) {
+  --cz-ctx-sys-prompt: var(--ctx-1);
+  --cz-ctx-sys-tools: var(--ctx-2);
+  --cz-ctx-messages: var(--ctx-3);
+  --cz-ctx-mcp-tools: color-mix(in srgb, var(--ctx-2) 55%, var(--text));
+  --cz-ctx-skills: color-mix(in srgb, var(--ctx-3) 55%, var(--text));
+  --cz-ctx-mcp-instr: color-mix(in srgb, var(--ctx-1) 55%, var(--text));
+  --cz-ctx-agents: color-mix(in srgb, var(--ctx-2) 50%, var(--ctx-1));
+  --cz-ctx-dsh: color-mix(in srgb, var(--ctx-3) 50%, var(--ctx-1));
+  --cz-ctx-kirocli: color-mix(in srgb, var(--ctx-1) 45%, #8b5cf6);
+  --cz-ctx-buffer: var(--ctx-buffer);
+  --cz-ctx-free: var(--ctx-free);
+  --cz-ctx-other: var(--ctx-other);
+  /* 合并图与用量四色：读缓存（淡青绿）/ 写缓存（强调色）/ 未命中（暖橙）/ 输出（蓝紫） */
+  --cz-ctx-cc-read: color-mix(in srgb, var(--ctx-3) 62%, var(--bg-elev));
+  --cz-ctx-cc-create: var(--accent);
+  --cz-ctx-cc-input: var(--ctx-2);
+  --cz-ctx-cc-output: color-mix(in srgb, var(--ctx-1) 46%, #a855f7);
+  --cz-ctx-cc-line: color-mix(in srgb, var(--text) 86%, var(--accent));
+}

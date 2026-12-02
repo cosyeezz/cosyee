@@ -1,0 +1,69 @@
+/* 列表上方的操作条：批量操作 + 撤销；勾选模式含全选 / 计数 / 状态按钮 / 完成 */
+.cz-ctx__skill-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); margin: 2px 0 var(--sp-1); }
+.cz-ctx__skill-bar.is-selecting { flex-direction: column; align-items: stretch; gap: 6px; padding: 6px var(--sp-2); border: 1px solid var(--border); border-radius: var(--r-sm); background: color-mix(in srgb, var(--text) 3%, transparent); }
+.cz-ctx__batch-btn,
+.cz-ctx__batch-done {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-1);
+  min-height: 28px;
+  padding: 0 var(--sp-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  background: var(--bg-elev);
+  color: var(--text);
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+}
+.cz-ctx__batch-btn:hover:not(:disabled),
+.cz-ctx__batch-done:hover:not(:disabled) { background: var(--bg-hover); border-color: var(--accent); }
+.cz-ctx__batch-btn:disabled { cursor: default; color: var(--text-3); border-color: var(--border); }
+.cz-ctx__batch-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px var(--sp-2); }
+.cz-ctx__select-all { display: inline-flex; align-items: center; gap: 6px; color: var(--text); font-size: var(--fs-xs); cursor: pointer; user-select: none; }
+.cz-ctx__select-count { color: var(--text-3); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.cz-ctx__batch-done { margin-left: auto; min-height: 24px; background: transparent; border-color: var(--border); color: var(--text-2); }
+.cz-ctx__batch-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.cz-ctx__batch-modes { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.cz-ctx__batch-mode {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 26px;
+  padding: 0 var(--sp-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--bg);
+  color: var(--text);
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+}
+.cz-ctx__batch-mode.is-on svg { color: var(--accent); }
+.cz-ctx__batch-mode.is-user-invocable-only svg { color: var(--warn); }
+.cz-ctx__batch-mode.is-off svg { color: var(--text-3); }
+.cz-ctx__batch-mode:hover:not(:disabled) { background: var(--bg-hover); border-color: var(--border-strong); }
+.cz-ctx__batch-mode:disabled { cursor: default; opacity: .45; }
+.cz-ctx__check { flex: none; width: 16px; height: 16px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.cz-ctx__row-name.cz-ctx__skill-check { gap: 6px; }
+.cz-ctx__skill.is-checked { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.cz-ctx__undo {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+  padding: 0 var(--sp-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+}
+.cz-ctx__undo:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }

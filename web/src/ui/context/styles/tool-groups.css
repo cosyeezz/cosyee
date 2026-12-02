@@ -1,0 +1,64 @@
+/* 工具：列表上方的占用 / 调用统计 */
+.cz-ctx__tool-stats { display: flex; flex-direction: column; gap: 2px; margin-top: 2px; }
+.cz-ctx__tool-stats dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-2); margin: 0; }
+.cz-ctx__tool-stats dl > div { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.cz-ctx__tool-stats dt { color: var(--text-3); font-size: var(--fs-xs); }
+.cz-ctx__tool-stats dd { margin: 0; color: var(--text); font-size: var(--fs-sm); font-weight: 500; font-variant-numeric: tabular-nums; }
+.cz-ctx__item-tokens.is-empty { color: var(--text-3); opacity: .6; }
+
+/* 工具分组（常驻 / 懒加载 / 未确定）：可折叠子节，默认展开 */
+.cz-ctx__tgroups { display: flex; flex-direction: column; gap: var(--sp-1); margin-top: var(--sp-1); }
+.cz-ctx__tgrp { display: flex; flex-direction: column; min-width: 0; }
+.cz-ctx__tgrp + .cz-ctx__tgrp { padding-top: var(--sp-1); border-top: 1px dashed var(--border); }
+.cz-ctx__tgrp-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  min-height: 28px;
+  margin-inline: calc(-1 * var(--sp-2));
+  padding: 0 var(--sp-2);
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--fs-xs);
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.cz-ctx__tgrp-head:hover { background: var(--bg-hover); color: var(--text); }
+.cz-ctx__tgrp-title { flex: none; font-weight: 600; color: var(--text); }
+.cz-ctx__tgrp-count {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-3);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.cz-ctx__tgrp-tok {
+  flex: none;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.cz-ctx__tgrp > .cz-ctx__reveal { margin-inline: calc(-1 * var(--sp-2)); }
+.cz-ctx__tgrp > .cz-ctx__reveal > .cz-ctx__reveal-in { padding-inline: var(--sp-2); }
+
+/* 懒加载工具的「已加载」短标签：保留下伸部空间，避免被裁切 */
+.cz-ctx__tool-tag {
+  flex: none;
+  padding: 1px 5px 2px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--accent) 13%, transparent);
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.25;
+  white-space: nowrap;
+}

@@ -1,0 +1,16 @@
+/* ───── 窄面板（中小桌面窗口、最小的手机）：名字优先 ───── */
+@container cz-ctx (max-width: 289.9px) {
+  .cz-ctx__list--cats .cz-ctx__item { gap: 6px; }
+  .cz-ctx__list--cats :is(.cz-ctx__item-tokens, .cz-ctx__item-pct) { min-width: 40px; font-size: var(--fs-xs); }
+  .cz-ctx__cw-chip svg { display: none; }
+}
+/* 极窄面板（240px） */
+@container cz-ctx (max-width: 259.9px) {
+  .cz-ctx__tool-tag { padding: 1px 4px 2px; font-size: 9.5px; }
+  .cz-ctx__prompt { margin-left: 8px; padding: 6px; }
+}
+
+/* 宽面板：统计四项排成一行 */
+@container cz-ctx (min-width: 320px) {
+  .cz-ctx__tool-stats dl { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}

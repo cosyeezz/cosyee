@@ -1,0 +1,94 @@
+/* ───── 可展开 / 可打开预览的行名字 ───── */
+.cz-ctx__row-name {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  /* 展开后行变高，名字这一格仍保持一行高，不跟着收缩 */
+  min-height: var(--cz-ctx-row);
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.cz-ctx__open-name { gap: var(--sp-1); }
+.cz-ctx__open-arrow {
+  flex: none;
+  color: var(--text-3);
+  opacity: 0;
+  transform: translateX(-2px);
+  transition: opacity var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+}
+.cz-ctx__row-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cz-ctx__row-name > .cz-ctx__chev { opacity: .45; transition: transform 220ms var(--ease-out), opacity var(--dur-fast) var(--ease); }
+.cz-ctx__row-name[aria-expanded="true"] { color: var(--text); }
+.cz-ctx__row-name[aria-expanded="true"] > .cz-ctx__chev { opacity: .9; }
+@media (hover: hover) {
+  .cz-ctx__item:hover > .cz-ctx__row-name > .cz-ctx__chev { opacity: .9; }
+  .cz-ctx__item:hover > .cz-ctx__open-name > .cz-ctx__open-arrow { opacity: .85; transform: translateX(0); }
+  .cz-ctx__row-name:hover { color: var(--text); }
+}
+.cz-ctx__open-name:focus-visible > .cz-ctx__open-arrow { opacity: .85; transform: translateX(0); }
+:root[data-input="keyboard"] .cz-ctx__row-name:focus-visible { outline: none; background: var(--focus-fill); border-radius: var(--r-sm); }
+:root[data-input="keyboard"] .cz-ctx__list--cats .cz-ctx__item:focus-visible { outline: none; background: var(--focus-fill); }
+
+/* 行内的详情占满整行：flex 行换到下一行 */
+.cz-ctx__mcp-tool { flex-wrap: wrap; }
+.cz-ctx__item > .cz-ctx__reveal { flex: 1 1 100%; margin-inline: 0; }
+.cz-ctx__item > .cz-ctx__reveal > .cz-ctx__reveal-in { padding-inline: 0; }
+
+.cz-ctx__prompt {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  /* 与名字文字对齐（箭头 11px + 间距 3px） */
+  margin: 0 0 var(--sp-2) 14px;
+  padding: var(--sp-2);
+  border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--text) 3.5%, transparent);
+  box-shadow: inset 0 0 0 1px var(--border);
+  color: var(--text-2);
+  font-size: 11px;
+  line-height: 1.5;
+  cursor: auto;
+}
+.cz-ctx__prompt-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px var(--sp-2); }
+.cz-ctx__prompt-where { min-width: 0; color: var(--text-3); }
+.cz-ctx__prompt-tok {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 13%, transparent);
+  color: var(--accent);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 18px;
+  white-space: nowrap;
+}
+.cz-ctx__prompt-tok.is-muted { flex: 0 1 auto; background: var(--bg-hover); color: var(--text-3); font-weight: 400; white-space: normal; }
+.cz-ctx__prompt-text {
+  margin: 0;
+  max-height: 220px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 6px var(--sp-2);
+  border-radius: 4px;
+  background: var(--bg);
+  box-shadow: inset 0 0 0 1px var(--border);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+:root[data-input="keyboard"] .cz-ctx__prompt-text:focus-visible { outline: none; background: var(--focus-fill); }
+.cz-ctx__prompt-empty,
+.cz-ctx__prompt-note { margin: 0; color: var(--text-3); white-space: pre-line; }
+.cz-ctx__prompt-empty { color: var(--text-2); }
+
+/* 悬浮提示：长描述截断（完整内容在详情页里），底部一行操作提示 */
+.cz-ctx__tip-clamp { display: -webkit-box; -webkit-line-clamp: 6; line-clamp: 6; -webkit-box-orient: vertical; overflow: hidden; }
+.cz-ctx__tip-hint { margin-top: 2px; padding-top: 6px; border-top: 1px solid var(--border); color: var(--text-3); font-size: 11px; }

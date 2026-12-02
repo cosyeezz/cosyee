@@ -1,0 +1,100 @@
+/* MCP：每台服务器一行，名字可展开工具 */
+.cz-ctx__mcp { display: flex; flex-direction: column; min-width: 0; }
+.cz-ctx__mcp-name {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-height: var(--cz-ctx-row);
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: var(--fs-sm);
+  text-align: left;
+  cursor: pointer;
+}
+.cz-ctx__mcp-name:hover:not(:disabled) { color: var(--text); }
+.cz-ctx__mcp-name:disabled { cursor: default; }
+.cz-ctx__mcp-name:disabled > .cz-ctx__chev { visibility: hidden; }
+.cz-ctx__mcp-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cz-ctx__mcp-tools { position: relative; padding-left: calc(12px + var(--sp-1)); }
+.cz-ctx__mcp-tools::before { content: ""; position: absolute; left: 5px; top: 2px; bottom: 4px; width: 1px; background: var(--border); }
+
+.cz-ctx__badge {
+  flex: none;
+  white-space: nowrap;
+  padding: 0 5px;
+  border-radius: 8px;
+  background: var(--bg-hover);
+  color: var(--text-3);
+  font-size: 11px;
+  line-height: 16px;
+}
+.cz-ctx__badge.is-failed { color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); }
+.cz-ctx__badge.is-pending,
+.cz-ctx__badge.is-needs-auth { color: var(--warn); background: color-mix(in srgb, var(--warn) 12%, transparent); }
+
+/* 开关：关 = 描边空槽 + 缩小的灰圆点；开 = 强调色浅底槽 + 强调色圆点（一列都开着时也不刺眼）。
+   颜色变化靠两层叠加做透明度交叉淡化，只动 transform / opacity */
+.cz-ctx__switch {
+  flex: none;
+  position: relative;
+  isolation: isolate;
+  width: 28px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text-3) 55%, transparent);
+  cursor: pointer;
+}
+/* 开的底色层 */
+.cz-ctx__switch::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  background: color-mix(in srgb, var(--accent) 15%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 34%, transparent);
+  opacity: 0;
+  transition: opacity 180ms var(--ease);
+}
+.cz-ctx__switch.is-on::before { opacity: 1; }
+@media (hover: hover) {
+  .cz-ctx__switch:hover:not(:disabled) { box-shadow: inset 0 0 0 1px var(--text-3); }
+  .cz-ctx__switch.is-on:hover:not(:disabled) .cz-ctx__knob { filter: brightness(1.12); }
+}
+/* 热区比看得见的开关大一圈 */
+.cz-ctx__switch::after { content: ""; position: absolute; inset: -6px -8px; }
+.cz-ctx__switch:disabled { opacity: .45; cursor: default; }
+.cz-ctx__switch:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.cz-ctx__knob {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 1px 2px rgb(0 0 0 / .22), inset 0 1px 0 rgb(255 255 255 / .22);
+  /* 关时缩小；到位略微过冲；按住时横向拉长 */
+  transform: scale(.66);
+  transition: transform 260ms cubic-bezier(.34, 1.4, .64, 1), filter var(--dur-fast) var(--ease);
+}
+/* 关时的灰色圆点：叠在强调色圆点上，开时淡出 */
+.cz-ctx__knob::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: var(--text-3);
+  transition: opacity 180ms var(--ease);
+}
+.cz-ctx__switch.is-on .cz-ctx__knob { transform: translateX(12px); }
+.cz-ctx__switch.is-on .cz-ctx__knob::before { opacity: 0; }
+.cz-ctx__switch:active:not(:disabled) .cz-ctx__knob { transform: translateX(1px) scale(.9, .74); }
+.cz-ctx__switch.is-on:active:not(:disabled) .cz-ctx__knob { transform: translateX(10.5px) scale(1.24, 1); }

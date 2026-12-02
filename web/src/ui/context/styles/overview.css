@@ -1,0 +1,139 @@
+/* 概览（UsageBoard rail 仍复用 .cz-ctx__overview；主面板首节与子代理 dock 使用 .cz-ctx__trend） */
+.cz-ctx__overview { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--sp-2); }
+.cz-ctx__overview-sec { gap: var(--sp-2); border-radius: var(--r-sm); }
+.cz-ctx__overview-sec.is-flash { animation: cz-ctx-focus-flash 1200ms var(--ease-out); }
+@keyframes cz-ctx-focus-flash {
+  0% {
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 12%, transparent), inset 0 0 0 1px color-mix(in srgb, var(--accent) 36%, transparent);
+  }
+  100% {
+    background: transparent;
+    box-shadow: 0 0 0 4px transparent, inset 0 0 0 1px transparent;
+  }
+}
+:root[data-motion="reduce"] .cz-ctx__overview-sec.is-flash { animation: none; }
+.cz-ctx__sec-top { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); min-height: 28px; }
+.cz-ctx__overview-main { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 6px; min-width: 0; font-variant-numeric: tabular-nums; }
+.cz-ctx__used-big { font-size: 28px; font-weight: 600; line-height: 1.1; color: var(--text); white-space: nowrap; }
+.cz-ctx__used-total { color: var(--text-2); font-size: var(--fs-md); white-space: nowrap; }
+.cz-ctx__percent-sub { color: var(--text-3); font-size: var(--fs-xs); white-space: nowrap; margin-left: 2px; }
+
+/* 上下文与缓存统一走势块（ContextTrend） */
+.cz-ctx__trend { display: flex; flex-direction: column; gap: var(--sp-3); min-width: 0; }
+.cz-ctx__trend-hero { display: flex; flex-direction: column; gap: var(--sp-2); min-width: 0; }
+.cz-ctx__trend .cz-ctx__bar { height: 6px; border-radius: 3px; gap: 1px; }
+.cz-ctx__trend.is-compact .cz-ctx__used-big { font-size: 22px; }
+.cz-ctx__trend.is-compact .cz-ctx__used-total { font-size: var(--fs-sm); }
+.cz-ctx__trend > .cz-ctx__cache-empty {
+  padding-top: var(--sp-3);
+  border-top: 1px solid color-mix(in srgb, var(--border) 64%, transparent);
+}
+.cz-ctx__trend-cap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 2px var(--sp-2);
+  margin-bottom: 4px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-3);
+}
+.cz-ctx__trend-cap-label { color: var(--text-3); }
+.cz-ctx__trend-cap-val { color: var(--text-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.cz-ctx__trend-cap-val.is-warn { color: var(--warn); }
+.cz-ctx__trend-cap .cz-ctx__grow-top {
+  margin-left: auto;
+  margin-right: -4px;
+  padding: 0 4px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+.cz-ctx__trend-cap .cz-ctx__grow-top:hover:not(:disabled) { color: var(--text); }
+
+/* 占比条：点击展开 / 收起构成列表 */
+.cz-ctx__bar-toggle {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  width: 100%;
+  margin: 0;
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  color: var(--text-3);
+  font: inherit;
+  cursor: pointer;
+  border-radius: 3px;
+}
+.cz-ctx__bar-toggle > .cz-ctx__bar { flex: 1 1 auto; min-width: 0; }
+.cz-ctx__bar-toggle:hover { color: var(--text); }
+.cz-ctx__bar-toggle:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.cz-ctx__percent { font-size: 32px; font-weight: 600; line-height: 1.1; font-variant-numeric: tabular-nums; }
+.cz-ctx__used { color: var(--text-2); font-size: var(--fs-md); font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+/* 分段条 */
+.cz-ctx__bar {
+  display: flex;
+  height: 10px;
+  border-radius: 5px;
+  overflow: hidden;
+  background: var(--cz-ctx-free);
+  gap: 1px;
+}
+.cz-ctx__seg { flex: 0 1 auto; height: 100%; min-width: 2px; transition: width 560ms var(--ease-out), opacity var(--dur) var(--ease); }
+/* 指着某一类：条上只亮这一段 */
+.cz-ctx__bar.has-hot .cz-ctx__seg:not(.is-hot) { opacity: .28; }
+
+/* 列表 */
+.cz-ctx__list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.cz-ctx__item {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-height: 24px;
+  color: var(--text-2);
+}
+.cz-ctx__item.is-free,
+.cz-ctx__item.is-deferred { color: var(--text-3); }
+/* 行的悬停底色：往两侧各伸 8px，文字仍与面板其它内容对齐 */
+.cz-ctx__list--cats .cz-ctx__item,
+.cz-ctx__skill,
+.cz-ctx__tool,
+.cz-ctx__mcp > .cz-ctx__item {
+  margin-inline: calc(-1 * var(--sp-2));
+  padding-inline: var(--sp-2);
+  border-radius: var(--r-sm);
+  transition: background var(--dur-fast) var(--ease);
+}
+.cz-ctx__list--cats .cz-ctx__item.is-hot { background: var(--bg-hover); color: var(--text); }
+@media (hover: hover) {
+  .cz-ctx__list--cats .cz-ctx__item.is-deferred:hover,
+  .cz-ctx__skill:hover,
+  .cz-ctx__tool:hover,
+  .cz-ctx__mcp > .cz-ctx__item:hover { background: color-mix(in srgb, var(--bg-hover) 60%, transparent); }
+}
+.cz-ctx__swatch { flex: none; width: 10px; height: 10px; border-radius: 3px; }
+.cz-ctx__item-name {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: inherit;
+}
+.cz-ctx__item-tokens,
+.cz-ctx__item-pct { flex: none; font-variant-numeric: tabular-nums; text-align: right; }
+.cz-ctx__item-tokens { min-width: 44px; }
+.cz-ctx__item-pct { min-width: 46px; color: var(--text-3); }
+/* 「空闲」的色块和面板底色几乎一样，补一圈发丝边让它看得见 */
+.cz-ctx__item.is-free .cz-ctx__swatch { box-shadow: inset 0 0 0 1px var(--border-strong); }
+/* 延迟加载项不计入已用量：色点用对应分类色画成空心框 */
+.cz-ctx__item.is-deferred .cz-ctx__swatch {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px currentColor;
+  opacity: .85;
+}

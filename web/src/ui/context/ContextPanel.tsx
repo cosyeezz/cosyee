@@ -17,7 +17,7 @@ import { Subagents, type SubagentsProps } from './Subagents';
 import { ContextTrend } from './ContextTrend';
 import { UsageSection, type Billing } from './UsageSection';
 import { Chevron, Fold, Reveal } from './Fold';
-import { Switch } from './Switch';
+import { CountBadge, GhostButton, MeterBar, SettingRow, Switch } from '../panel';
 import { EvolveSection } from '../evolve/EvolveSection';
 import { VideoSection } from '../video/VideoSection';
 import { toolInfo } from './toolCatalog';
@@ -557,31 +557,28 @@ export function ContextPanel({
             {toolDraft.hasEnable && '切换子代理模式 / 重新启用的工具，在会话下次压缩重建后才生效。'}
           </p>
           <div className="cz-ctx__draft-acts">
-            <button
-              type="button"
+            <GhostButton
               className="cz-ctx__confirm-btn"
               disabled={toolDraft.busy}
               onClick={() => toolDraft.onCommit('new')}
             >
               新会话生效
-            </button>
-            <button
-              type="button"
+            </GhostButton>
+            <GhostButton
               className="cz-ctx__confirm-btn is-accent"
               disabled={toolDraft.busy}
               title="实时生效立即拦截调用，下次压缩后释放占用"
               onClick={() => toolDraft.onCommit('live')}
             >
               实时生效
-            </button>
-            <button
-              type="button"
+            </GhostButton>
+            <GhostButton
               className="cz-ctx__confirm-btn"
               disabled={toolDraft.busy}
               onClick={toolDraft.onCancel}
             >
               取消
-            </button>
+            </GhostButton>
           </div>
         </div>
       )}
@@ -594,10 +591,10 @@ export function ContextPanel({
           threshold={usage.autoCompactThreshold}
           onChange={onCompactWindow}
         />
-        <button type="button" className="cz-ctx__btn cz-ctx__btn--block" onClick={onCompact} disabled={compactDisabled}>
+        <GhostButton className="cz-ctx__btn cz-ctx__btn--block" onClick={onCompact} disabled={compactDisabled}>
           <Icon name="compact" size={14} />
           <span>压缩会话</span>
-        </button>
+        </GhostButton>
       </div>
     </div>
   );
@@ -618,21 +615,19 @@ export function UsageBar(props:
   const items = props.usage
     ? props.usage.categories.filter((c) => c.tokens > 0).map((c) => ({ key: c.name, label: c.name, tokens: c.tokens, color: categoryColor(c.name) }))
     : props.segments.filter((s) => s.tokens > 0);
-  const on = hot !== null && items.some((c) => c.key === hot);
   const label = props.usage ? `已用 ${formatPercent(props.usage.percent)}` : props.ariaLabel;
   return (
-    <div className={`cz-ctx__bar${on ? ' has-hot' : ''}`} role="img" aria-label={label}>
-      {items.map((c) => (
-        <span
-          key={c.key}
-          className={`cz-ctx__seg${c.key === hot ? ' is-hot' : ''}`}
-          style={{ width: `${(c.tokens / denom) * 100}%`, background: c.color }}
-          title={`${c.label}：${formatTokens(c.tokens)}`}
-          onMouseEnter={() => onHot(c.key)}
-          onMouseLeave={() => onHot(null)}
-        />
-      ))}
-    </div>
+    <MeterBar
+      segments={items.map((c) => ({
+        key: c.key,
+        pct: (c.tokens / denom) * 100,
+        color: c.color,
+        title: `${c.label}：${formatTokens(c.tokens)}`,
+      }))}
+      hot={hot}
+      onHot={onHot}
+      ariaLabel={label}
+    />
   );
 }
 
@@ -826,11 +821,11 @@ function CompactWindowRow({
             <span className="cz-ctx__cw-unit">k</span>
           </span>
           <span className="cz-ctx__cw-acts">
-            <button type="button" className="cz-ctx__link" onClick={() => finish(null)} disabled={value === null} title="不覆盖，窗口与自动压缩开关都沿用 ~/.claude/settings.json 或 CLI 默认">
+            <GhostButton className="cz-ctx__link" onClick={() => finish(null)} disabled={value === null} title="不覆盖，窗口与自动压缩开关都沿用 ~/.claude/settings.json 或 CLI 默认">
               默认
-            </button>
-            <button type="button" className="cz-ctx__link" onClick={() => setEditing(false)}>取消</button>
-            <button type="button" className="cz-ctx__link is-primary" onClick={commit}>保存</button>
+            </GhostButton>
+            <GhostButton className="cz-ctx__link" onClick={() => setEditing(false)}>取消</GhostButton>
+            <GhostButton className="cz-ctx__link is-primary" onClick={commit}>保存</GhostButton>
           </span>
         </div>
         <p className={`cz-ctx__note${invalid ? ' is-error' : ''}`}>
@@ -850,12 +845,12 @@ function CompactWindowRow({
     onChange && '点击修改（对所有会话生效）',
   ].filter(Boolean).join('\n');
   return (
-    <div className="cz-ctx__cw-row">
-      <span className="cz-ctx__autocompact">
-        {until !== null ? `距自动压缩还剩 ${formatTokens(until)}` : '自动压缩未开启'}
-      </span>
-      <button
-        type="button"
+    <SettingRow
+      className="cz-ctx__cw-row"
+      labelClassName="cz-ctx__autocompact"
+      label={until !== null ? `距自动压缩还剩 ${formatTokens(until)}` : '自动压缩未开启'}
+    >
+      <GhostButton
         className="cz-ctx__link cz-ctx__cw-chip"
         title={tip}
         disabled={!onChange}
@@ -867,8 +862,8 @@ function CompactWindowRow({
       >
         <span>窗口 {value ? formatTokens(value) : '默认'}</span>
         {onChange && <Icon name="pencil" size={12} />}
-      </button>
-    </div>
+      </GhostButton>
+    </SettingRow>
   );
 }
 
@@ -902,23 +897,22 @@ function SkillToolbar({
   }, [someSelected, selecting]);
 
   const undoBtn = undo && (
-    <button type="button" className="cz-ctx__undo" onClick={onUndo} disabled={!enabled} title="恢复到批量设置之前的状态">
+    <GhostButton className="cz-ctx__undo" onClick={onUndo} disabled={!enabled} title="恢复到批量设置之前的状态">
       <Icon name="undo" size={13} />
       <span>撤销</span>
-    </button>
+    </GhostButton>
   );
 
   if (!selecting) {
     return (
       <div className="cz-ctx__skill-bar">
-        <button
-          type="button"
+        <GhostButton
           className="cz-ctx__batch-btn"
           disabled={!enabled || skills.length === 0}
           onClick={onEnter}
         >
           批量操作
-        </button>
+        </GhostButton>
         {undoBtn}
       </div>
     );
@@ -939,7 +933,7 @@ function SkillToolbar({
           <span>全选</span>
         </label>
         <span className="cz-ctx__select-count" aria-live="polite">已选 {count} 项</span>
-        <button type="button" className="cz-ctx__batch-done" onClick={onExit}>完成</button>
+        <GhostButton className="cz-ctx__batch-done" onClick={onExit}>完成</GhostButton>
       </div>
       <div className="cz-ctx__batch-acts">
         <div className="cz-ctx__batch-modes" role="group" aria-label="把所选 skill 设为">
@@ -1090,9 +1084,8 @@ function SkillRow({
       {confirming && (
         <div className="cz-ctx__confirm" role="alertdialog" aria-label={`移除 ${label}`}>
           <span className="cz-ctx__confirm-text">移除「{label}」？目录会移到备份，新会话起不再加载</span>
-          <button type="button" className="cz-ctx__confirm-btn" onClick={() => setConfirming(false)}>取消</button>
-          <button
-            type="button"
+          <GhostButton className="cz-ctx__confirm-btn" onClick={() => setConfirming(false)}>取消</GhostButton>
+          <GhostButton
             className="cz-ctx__confirm-btn is-danger"
             onClick={() => {
               setConfirming(false);
@@ -1100,7 +1093,7 @@ function SkillRow({
             }}
           >
             移除
-          </button>
+          </GhostButton>
         </div>
       )}
     </li>
@@ -1167,7 +1160,7 @@ function McpRow({
         >
           <Chevron open={open && hasTools} size={11} />
           <span className="cz-ctx__mcp-label">{server.name}</span>
-          {badge && <span className={`cz-ctx__badge is-${switching ? 'pending' : server.status}`}>{badge}</span>}
+          {badge && <CountBadge className={`cz-ctx__badge is-${switching ? 'pending' : server.status}`}>{badge}</CountBadge>}
         </button>
         <span className="cz-ctx__item-tokens">{hasTools ? formatTokens(server.tokens) : '—'}</span>
         <Switch
@@ -1641,7 +1634,7 @@ function ToolGroupSection({
       >
         <Chevron open={open} size={12} />
         <span className="cz-ctx__tgrp-title">{meta.title}</span>
-        <span className="cz-ctx__tgrp-count">{countLabel}</span>
+        <CountBadge className="cz-ctx__tgrp-count">{countLabel}</CountBadge>
         {tokenLabel && (
           <span className="cz-ctx__tgrp-tok" title={anyEstimated ? '按定义长度权重从 CLI 合计中分摊估算' : undefined}>
             {tokenLabel}

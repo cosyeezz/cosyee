@@ -1,0 +1,82 @@
+.cz-ctx {
+  /* 控件高度：鼠标紧凑，触屏在文件末尾放大 */
+  --cz-ctx-ctl: 26px;
+  --cz-ctx-row: 30px;
+  --cz-ctx-foldh: 36px;
+
+  /* 布局跟着面板自己的宽度走（桌面 240–360，手机抽屉 280–340），与屏幕宽度无关 */
+  container: cz-ctx / inline-size;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  color: var(--text);
+  font-size: var(--fs-sm);
+}
+
+/* 空态右上角收起按钮 */
+.cz-ctx__head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: var(--sp-2) var(--sp-4) 0;
+}
+.cz-ctx__head-actions { flex: none; display: flex; align-items: center; gap: var(--sp-1); }
+.cz-ctx__icon-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+}
+.cz-ctx__icon-btn:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
+.cz-ctx__icon-btn:disabled { cursor: default; color: var(--text-3); }
+.cz-ctx__icon-btn.is-busy svg { animation: cz-ctx-spin 900ms linear infinite; }
+@keyframes cz-ctx-spin { to { transform: rotate(360deg); } }
+/* 收起按钮的图标与下方内容的右边缘对齐 */
+.cz-ctx__head-actions { margin-right: -6px; }
+
+.cz-ctx__link {
+  padding: 2px var(--sp-2);
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+}
+.cz-ctx__link:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
+.cz-ctx__link:disabled { color: var(--text-3); cursor: default; }
+.cz-ctx__link.is-primary { background: var(--accent); color: var(--on-accent); }
+.cz-ctx__link.is-primary:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 88%, var(--text)); color: var(--on-accent); }
+
+/* 按下与键盘焦点：所有按钮一致 */
+:is(.cz-ctx__icon-btn, .cz-ctx__link, .cz-ctx__mode, .cz-ctx__batch-btn, .cz-ctx__batch-mode, .cz-ctx__batch-done, .cz-ctx__undo, .cz-ctx__btn, .cz-ctx__confirm-btn):active:not(:disabled) { transform: scale(.97); }
+:is(.cz-ctx__icon-btn, .cz-ctx__link, .cz-ctx__fold, .cz-ctx__tgrp-head, .cz-ctx__mcp-name, .cz-ctx__btn, .cz-ctx__batch-btn, .cz-ctx__batch-mode, .cz-ctx__batch-done, .cz-ctx__undo, .cz-ctx__check):focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; border-radius: var(--r-sm); }
+
+.cz-ctx__body {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  padding: var(--sp-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+}
+/* 内容超高时不许压扁子项（overflow:hidden 的分段条会被压成 0 高） */
+.cz-ctx__body > * { flex: none; }
+.cz-ctx__body { transition: opacity 260ms var(--ease-out), filter 260ms var(--ease-out); }
+.cz-ctx.is-loading .cz-ctx__body { opacity: .6; }
+/* 切换会话：新数据还没到，先留着上一份并压暗，到了再亮回来 */
+.cz-ctx.is-stale .cz-ctx__body { opacity: .42; filter: saturate(.6); pointer-events: none; }

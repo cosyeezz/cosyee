@@ -1,0 +1,29 @@
+/* ───── 触屏：行、按钮按手指尺寸放大 ───── */
+@media (hover: none), (pointer: coarse) {
+  .cz-ctx { --cz-ctx-ctl: 36px; --cz-ctx-row: 44px; --cz-ctx-foldh: 44px; }
+  .cz-ctx__tgrp-head { min-height: 36px; }
+  .cz-ctx__icon-btn { width: 40px; height: 40px; }
+  .cz-ctx__head-actions { margin-right: -10px; }
+  .cz-ctx__switch { width: 36px; height: 20px; border-radius: 10px; }
+  .cz-ctx__switch::after { inset: -12px -8px; }
+  .cz-ctx__knob { width: 16px; height: 16px; }
+  .cz-ctx__switch.is-on .cz-ctx__knob { transform: translateX(16px); }
+  .cz-ctx__switch.is-on:active:not(:disabled) .cz-ctx__knob { transform: translateX(14px) scale(1.2, 1); }
+  .cz-ctx__link { min-height: 36px; padding-inline: var(--sp-3); }
+  .cz-ctx__cw-chip,
+  .cz-ctx__cw-acts .cz-ctx__link { min-height: 36px; }
+  /* 16px：iOS 聚焦输入框时不自动放大页面 */
+  .cz-ctx__cw-input { height: 36px; font-size: 16px; flex-basis: 76px; }
+  .cz-ctx__batch-btn,
+  .cz-ctx__batch-mode,
+  .cz-ctx__batch-done,
+  .cz-ctx__select-all,
+  .cz-ctx__undo { min-height: 40px; }
+  .cz-ctx__check { width: 20px; height: 20px; }
+  .cz-ctx__open-arrow { opacity: .45; transform: none; }
+  .cz-ctx__btn { min-height: 44px; }
+  .cz-ctx__mode:not(.cz-ctx__pick) { min-width: 48px; justify-content: center; }
+  .cz-sub__opt { min-height: 50px; }
+  .cz-sub__agent-toggle { min-height: 44px; padding-block: 12px; }
+  .cz-sub__agent-sw { padding-top: 11px; }
+}

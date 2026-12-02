@@ -1,0 +1,221 @@
+{
+  "usage": {
+    "usedTokens": 45200,
+    "totalTokens": 200000,
+    "percent": 22.6,
+    "categories": [
+      { "name": "System prompt", "tokens": 3200, "percent": 1.6 },
+      { "name": "System tools", "tokens": 9800, "percent": 4.9 },
+      { "name": "MCP tools", "tokens": 6400, "percent": 3.2 },
+      { "name": "Custom agents", "tokens": 1100, "percent": 0.6 },
+      { "name": "Skills", "tokens": 2300, "percent": 1.2 },
+      { "name": "MCP server instructions", "tokens": 800, "percent": 0.4 },
+      { "name": "Messages", "tokens": 21600, "percent": 10.8 },
+      { "name": "Autocompact buffer", "tokens": 33000, "percent": 16.5 },
+      { "name": "Free space", "tokens": 121800, "percent": 60.9 }
+    ],
+    "deferred": [
+      { "name": "MCP tools (deferred)", "tokens": 14300 },
+      { "name": "System tools (deferred)", "tokens": 5700 }
+    ],
+    "mcpTools": [
+      { "name": "mcp__docs__batch", "server": "docs", "tokens": 1480 },
+      { "name": "mcp__docs__guide", "server": "docs", "tokens": 620 },
+      { "name": "mcp__playwright__browser_click", "server": "playwright", "tokens": 540 },
+      { "name": "mcp__playwright__browser_navigate", "server": "playwright", "tokens": 380 }
+    ],
+    "agents": [
+      { "name": "Explore", "tokens": 420 },
+      { "name": "Plan", "tokens": 380 },
+      { "name": "general-purpose", "tokens": 300 }
+    ],
+    "agentDescriptions": {
+      "Explore": "Fast agent specialized for exploring codebases.",
+      "Plan": "Software architect agent for designing implementation plans."
+    },
+    "skills": [
+      { "name": "cosyee:browser", "mode": "on", "tokens": 120, "source": "plugin", "description": "内置浏览器自动化" },
+      { "name": "cosyee:2fa", "mode": "user-invocable-only", "tokens": null, "source": "plugin", "description": "两步验证（2FA）管理工具" },
+      { "name": "anthropic-skills:docx", "mode": "on", "tokens": 210, "source": "syncedSkills", "description": "Create, read, edit, or manipulate Word documents." },
+      { "name": "impeccable", "mode": "on", "tokens": 67, "source": "userSettings", "removable": true, "onDisk": true, "description": "Polish UI details until they feel inevitable." },
+      { "name": "anthropic-skills:pdf", "mode": "on", "tokens": 180, "source": "syncedSkills" },
+      { "name": "schedule", "mode": "user-invocable-only", "tokens": null, "source": null, "description": "Create or run scheduled routines." },
+      { "name": "anthropic-skills:xlsx", "mode": "off", "tokens": null, "source": "plugin", "onDisk": true }
+    ],
+    "mcpServers": [
+      {
+        "name": "docs",
+        "status": "connected",
+        "tokens": 2100,
+        "tools": [
+          { "name": "batch", "tokens": 1480, "description": "Run several documentation lookups in one call." },
+          { "name": "guide", "tokens": 620 }
+        ]
+      },
+      {
+        "name": "playwright",
+        "status": "connected",
+        "tokens": 920,
+        "tools": [
+          { "name": "browser_click", "tokens": 540, "description": "Perform click on a web page" },
+          { "name": "browser_navigate", "tokens": 380 }
+        ]
+      },
+      { "name": "github", "status": "disabled", "tokens": 0, "tools": [] },
+      { "name": "linear", "status": "needs-auth", "tokens": 0, "tools": [] },
+      {
+        "name": "cosyee",
+        "status": "connected",
+        "tokens": 2620,
+        "tools": [
+          { "name": "delegate", "tokens": 920, "description": "Launch a delegate agent on a self-contained task." },
+          { "name": "delegate_send", "tokens": 680 },
+          { "name": "delegate_stop", "tokens": 260 },
+          { "name": "delegate_result", "tokens": 540 },
+          { "name": "delegate_agents", "tokens": 220 }
+        ]
+      }
+    ],
+    "disabledTools": ["WebSearch"],
+    "toolLoadSource": "session",
+    "toolLoad": {
+      "Bash": { "load": "resident", "source": "session" },
+      "Read": { "load": "resident", "source": "session" },
+      "Edit": { "load": "resident", "source": "session" },
+      "Write": { "load": "resident", "source": "session" },
+      "Glob": { "load": "resident", "source": "session" },
+      "Grep": { "load": "resident", "source": "session" },
+      "mcp__cosyee__delegate": { "load": "resident", "source": "session" },
+      "mcp__cosyee__delegate_send": { "load": "resident", "source": "session" },
+      "mcp__cosyee__delegate_stop": { "load": "resident", "source": "session" },
+      "mcp__cosyee__delegate_result": { "load": "resident", "source": "session" },
+      "mcp__cosyee__delegate_agents": { "load": "deferred", "loaded": true, "source": "session" },
+      "WebFetch": { "load": "deferred", "loaded": true, "source": "session" },
+      "SendMessage": { "load": "deferred", "loaded": true, "source": "session" },
+      "Monitor": { "load": "deferred", "source": "session" },
+      "WebSearch": { "load": "deferred", "source": "cache" },
+      "CustomProbe": { "load": "unknown" }
+    },
+    "toolTokens": [
+      { "name": "Bash", "tokens": 2600, "estimated": true },
+      { "name": "Read", "tokens": 1230, "estimated": true },
+      { "name": "Edit", "tokens": 620, "estimated": true },
+      { "name": "Write", "tokens": 410, "estimated": true },
+      { "name": "Glob", "tokens": 470, "estimated": true },
+      { "name": "Grep", "tokens": 2070, "estimated": true },
+      { "name": "mcp__cosyee__delegate", "tokens": 920 },
+      { "name": "mcp__cosyee__delegate_send", "tokens": 680 },
+      { "name": "mcp__cosyee__delegate_stop", "tokens": 260 },
+      { "name": "mcp__cosyee__delegate_result", "tokens": 540 },
+      { "name": "mcp__cosyee__delegate_agents", "tokens": 220, "deferred": true, "loaded": true },
+      { "name": "WebFetch", "tokens": 590, "deferred": true, "estimated": true, "loaded": true },
+      { "name": "Monitor", "tokens": 2790, "deferred": true, "estimated": true },
+      { "name": "SendMessage", "tokens": 2100, "deferred": true, "estimated": true, "loaded": true }
+    ],
+    "untilAutocompact": 98400,
+    "autoCompactThreshold": 167000,
+    "compactWindow": 200000,
+    "at": 1764600000000
+  },
+  "tools": [
+    "Bash", "Read", "Edit", "Write", "Glob", "Grep", "WebFetch", "WebSearch", "Monitor", "SendMessage",
+    "mcp__cosyee__delegate", "mcp__cosyee__delegate_send", "mcp__cosyee__delegate_stop", "mcp__cosyee__delegate_result", "mcp__cosyee__delegate_agents",
+    "CustomProbe"
+  ],
+  "toolStats": {
+    "sessions": 18,
+    "counts": { "Bash": 142, "Read": 318, "Edit": 96, "Glob": 54, "Grep": 77, "WebFetch": 12 },
+    "skills": { "cosyee:browser": 9, "impeccable": 4 },
+    "at": 1764600000000
+  },
+  "model": "claude-sonnet-4-5-20250929",
+  "billing": "subscription",
+  "cache": [
+    { "id": "m0", "turn": 0, "read": 0, "create": 18000, "input": 120, "output": 420, "rate": 0, "model": "claude-sonnet-4-5-20250929" },
+    { "id": "m1", "turn": 0, "read": 18000, "create": 900, "input": 40, "output": 380, "rate": 95.0, "model": "claude-sonnet-4-5-20250929", "tools": ["t1"] },
+    { "id": "m2", "turn": 0, "read": 18900, "create": 1400, "input": 30, "output": 450, "rate": 93.0, "model": "claude-sonnet-4-5-20250929", "tools": ["t2"] },
+    { "id": "m3", "turn": 0, "read": 20300, "create": 15600, "input": 20, "output": 510, "rate": 56.5, "model": "claude-sonnet-4-5-20250929" },
+    { "id": "m4", "turn": 1, "read": 35900, "create": 1200, "input": 600, "output": 420, "rate": 95.2, "model": "claude-sonnet-4-5-20250929" },
+    { "id": "m5", "turn": 1, "read": 37100, "create": 800, "input": 30, "output": 390, "rate": 97.8, "model": "claude-sonnet-4-5-20250929" }
+  ],
+  "compactions": [
+    { "id": "cmp-1", "turn": 1, "trigger": "auto", "pre": 35920, "post": 18400, "durationMs": 3200, "after": "m3", "at": 1764599940000 }
+  ],
+  "turns": [
+    {
+      "id": "turn-0", "userText": "查看项目结构", "attachments": [], "status": "done", "statusText": "", "answer": "", "startedAt": 0,
+      "subagents": [
+        { "toolUseId": "sub-1", "title": "梳理用量统计链路", "subagentType": "Explore", "model": "claude-sonnet-4-5-20250929", "status": "done", "turn": { "id": "st-1", "userText": "梳理统计", "attachments": [], "status": "done", "statusText": "", "steps": [], "answer": "", "subagents": [], "startedAt": 0 } }
+      ],
+      "steps": [
+        { "kind": "tool", "id": "t1", "name": "Glob", "input": { "pattern": "src/**/*.ts" }, "summary": "Glob: src/**/*.ts", "result": { "content": "a.ts b.ts", "isError": false } },
+        { "kind": "tool", "id": "t2", "name": "Read", "input": { "file_path": "src/index.ts" }, "summary": "Read: src/index.ts", "result": { "content": "export {}", "isError": false } }
+      ]
+    },
+    { "id": "turn-1", "userText": "拆分样式文件", "attachments": [], "status": "done", "statusText": "", "answer": "", "startedAt": 0, "steps": [], "subagents": [] }
+  ],
+  "subCosts": [
+    {
+      "agentId": "ag-1", "toolUseId": "sub-1", "agentType": "Explore", "source": "native", "requests": 2,
+      "cost": { "input": 0.02, "write": 0.14, "read": 0.03, "output": 0.04 }, "uncached": 0.35, "unpriced": 0, "models": ["claude-sonnet-4-5-20250929"],
+      "points": [
+        { "id": "sp1", "turn": 0, "input": 420, "create": 22000, "read": 0, "output": 380, "rate": 0, "model": "claude-sonnet-4-5-20250929" },
+        { "id": "sp2", "turn": 0, "input": 160, "create": 6400, "read": 22420, "output": 520, "rate": 77.4, "model": "claude-sonnet-4-5-20250929" }
+      ]
+    }
+  ],
+  "subagents": {
+    "config": {
+      "mode": "delegate",
+      "native": { "default": { "model": null, "effort": null }, "agents": { "Explore": { "model": "haiku", "effort": "low" } } },
+      "delegate": {
+        "default": { "backend": "claude", "group": "claude", "model": null, "effort": null },
+        "agents": {
+          "Explore": { "backend": "agy", "group": "agy", "model": "gemini-4-neon", "effort": "low" },
+          "code-reviewer": { "backend": "claude", "group": "api", "model": "opus", "effort": "high" }
+        }
+      }
+    },
+    "effective": "delegate",
+    "accounts": [
+      { "backend": "claude", "id": "default", "label": "主账号", "group": "claude" },
+      { "backend": "claude", "id": "api-1", "label": "官方 API", "group": "api" },
+      { "backend": "agy", "id": "agy-1", "label": "user@example.com", "group": "agy" },
+      { "backend": "codex", "id": "default", "label": "dev@example.com", "group": "codex" }
+    ],
+    "defaultAccounts": { "claude": "default", "api": "api-1", "agy": "agy-1", "codex": "default" },
+    "routeFallbacks": {},
+    "agents": [
+      { "name": "Explore", "description": "Fast agent specialized for exploring codebases.", "source": "builtin", "readOnly": true, "model": "haiku" },
+      { "name": "Plan", "description": "Software architect agent for designing implementation plans.", "source": "builtin", "readOnly": true },
+      { "name": "implement", "description": "Makes changes and verifies them itself.", "source": "builtin" },
+      { "name": "code-reviewer", "description": "按团队规范审查变更与边界条件。", "source": "projectSettings", "model": "opus", "effort": "high" },
+      { "name": "security-audit", "description": "扫描敏感信息与权限问题。", "source": "plugin", "readOnly": true }
+    ],
+    "disabledAgents": { "native": ["security-audit"], "delegate": ["security-audit"] }
+  },
+  "evolve": {
+    "enabled": true,
+    "threshold": 3,
+    "due": ["skill:cosyee:browser"],
+    "sourceMode": false,
+    "targets": [
+      { "target": "skill:cosyee:browser", "label": "技能: browser", "count": 6, "severe": false, "due": true, "chars": { "current": 900, "factory": 800, "limit": 920 } },
+      { "target": "tool:bash", "label": "工具: bash", "count": 3, "severe": true, "due": true },
+      { "target": "agent:research", "label": "子代理: research", "count": 1, "severe": false, "due": false }
+    ]
+  },
+  "video": {
+    "settings": { "proxy": "system", "maxMinutes": 30, "dailyLimit": 30 },
+    "platforms": [
+      { "platform": "youtube", "cooldownUntil": null, "today": 4, "limit": 30, "loggedIn": true, "homeUrl": "https://www.youtube.com" },
+      { "platform": "bilibili", "cooldownUntil": null, "today": 2, "limit": 30, "loggedIn": true, "homeUrl": "https://www.bilibili.com" },
+      { "platform": "douyin", "cooldownUntil": null, "today": 0, "limit": 30, "loggedIn": false, "homeUrl": "https://www.douyin.com" },
+      { "platform": "tiktok", "cooldownUntil": null, "today": 0, "limit": 30, "loggedIn": null, "homeUrl": "https://www.tiktok.com" },
+      { "platform": "xiaohongshu", "cooldownUntil": null, "today": 1, "limit": 30, "loggedIn": true, "homeUrl": "https://www.xiaohongshu.com" }
+    ],
+    "components": { "ffmpeg": true, "ytdlp": true },
+    "cacheBytes": 184549376,
+    "jobs": []
+  }
+}

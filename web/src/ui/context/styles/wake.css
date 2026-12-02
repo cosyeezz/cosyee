@@ -1,0 +1,42 @@
+/* ───── 数据唤醒（is-waking 只在数据第一次到达后挂约 1.6s；之后界面完全静止）───── */
+/* 各块自上而下依次浮现 */
+.cz-ctx.is-waking .cz-ctx__body > * { animation: cz-wake-rise 460ms var(--ease-out) backwards; }
+.cz-ctx.is-waking .cz-ctx__body > :nth-child(2) { animation-delay: 60ms; }
+.cz-ctx.is-waking .cz-ctx__body > :nth-child(3) { animation-delay: 120ms; }
+.cz-ctx.is-waking .cz-ctx__body > :nth-child(4) { animation-delay: 180ms; }
+.cz-ctx.is-waking .cz-ctx__body > :nth-child(5) { animation-delay: 240ms; }
+.cz-ctx.is-waking .cz-ctx__body > :nth-child(6) { animation-delay: 300ms; }
+.cz-ctx.is-waking .cz-ctx__body > :nth-child(n + 7) { animation-delay: 360ms; }
+/* 分段条换成从左往右擦出 */
+.cz-ctx.is-waking .cz-ctx__bar { animation: cz-wake-wipe 820ms var(--ease-out) 80ms backwards; }
+/* 命中率折线从左往右描出（延迟 380ms），描完最新点与警示点再 pop 出现（240ms） */
+.cz-ctx.is-waking .cz-ctx__cache-line { stroke-dasharray: 1; animation: cz-wake-draw 900ms var(--ease-out) 380ms backwards; }
+.cz-ctx.is-waking .cz-ctx__cc-area { animation: cz-wake-fade 420ms var(--ease-out) 820ms backwards; }
+.cz-ctx.is-waking :is(.cz-ctx__cache-dot, .cz-ctx__cc-dot-halo, .cz-ctx__cc-drop-dot) { transform-box: fill-box; transform-origin: center; animation: cz-wake-pop 240ms var(--ease-out) 1280ms backwards; }
+/* 压缩虚线在柱子之后自上而下出现 */
+.cz-ctx.is-waking .cz-ctx__cc-compact-g {
+  transform-box: fill-box;
+  transform-origin: 50% 0%;
+  animation: cz-wake-compact 300ms var(--ease-out) 500ms backwards;
+}
+/* 上下文柱子自下而上、从左到右依次长出（总错开不超过 360ms） */
+.cz-ctx.is-waking .cz-ctx__cc-col {
+  transform-box: fill-box;
+  transform-origin: 50% 100%;
+  animation: cz-wake-grow 460ms var(--ease-out) backwards;
+  animation-delay: calc(200ms + var(--k, 0) * 360ms);
+}
+.cz-ctx.is-waking .cz-ctx__cost-col {
+  transform-box: fill-box;
+  transform-origin: 50% 100%;
+  animation: cz-wake-grow 560ms var(--ease-out) backwards;
+  animation-delay: calc(240ms + var(--k, 0) * 420ms);
+}
+
+@keyframes cz-wake-rise { from { opacity: 0; transform: translateY(6px); } }
+@keyframes cz-wake-wipe { from { clip-path: inset(0 100% 0 0 round 5px); } to { clip-path: inset(0 0 0 0 round 5px); } }
+@keyframes cz-wake-draw { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
+@keyframes cz-wake-pop { from { opacity: 0; transform: scale(.4); } }
+@keyframes cz-wake-fade { from { opacity: 0; } }
+@keyframes cz-wake-grow { from { transform: scaleY(0); } }
+@keyframes cz-wake-compact { from { opacity: 0; transform: scaleY(0); } }

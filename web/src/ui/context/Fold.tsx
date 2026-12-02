@@ -3,6 +3,7 @@ import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { Icon } from '../icons/Icon';
 import { motionOK } from '../motion/reduced';
 import { leavingProps, usePresence } from '../motion/usePresence';
+import { CountBadge, StatusDot } from '../panel';
 
 const REVEAL_MS = 220;
 
@@ -116,9 +117,9 @@ export function Fold({
         <Chevron open={shown} />
         <span className="cz-ctx__fold-title">{title}</span>
         {tag}
-        {dot && <span className="cz-ctx__fold-dot" aria-hidden="true" />}
+        {dot && <StatusDot className="cz-ctx__fold-dot" />}
         {extra && count !== 0 && <span className="cz-ctx__fold-extra" title={extra}>{extra}</span>}
-        {count !== undefined && <span className="cz-ctx__fold-count">{count}</span>}
+        {count !== undefined && <CountBadge>{count}</CountBadge>}
       </button>
       <Reveal open={shown} id={id}>{children}</Reveal>
     </section>

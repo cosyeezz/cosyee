@@ -1,0 +1,49 @@
+/* 关闭 / 手动 / 停用的行整体变淡 */
+.cz-ctx__item.is-off { color: var(--text-3); }
+
+/* Skills / 工具：名字单行省略（悬浮 tooltip 显示完整名 + 说明），右侧各列对齐 */
+.cz-ctx__skill,
+.cz-ctx__tool,
+.cz-ctx__mcp > .cz-ctx__item { min-height: var(--cz-ctx-row); }
+/* 移除确认条要换到下一行，占满整行 */
+.cz-ctx__skill { flex-wrap: wrap; }
+/* Skills 行重排 FLIP 过渡：只动 transform，不随 prefers-reduced-motion 关闭 */
+.cz-ctx__skill.is-flipping {
+  transition: transform 280ms var(--ease-out), background var(--dur-fast) var(--ease);
+  will-change: transform;
+}
+.cz-ctx__skill.is-flipping-lead {
+  position: relative;
+  z-index: 2;
+}
+.cz-ctx__skill-name { line-height: 20px; }
+.cz-ctx__skill-acts {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+.cz-ctx__mode {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: var(--cz-ctx-ctl);
+  padding: 0 var(--sp-1) 0 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--bg);
+  color: var(--text-3);
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+}
+.cz-ctx__mode.is-on { color: var(--accent); }
+.cz-ctx__mode.is-user-invocable-only { color: var(--warn); }
+.cz-ctx__mode.is-off { color: var(--text-3); }
+.cz-ctx__mode:hover:not(:disabled),
+.cz-ctx__mode.is-open { background: var(--bg-hover); border-color: var(--border-strong); }
+.cz-ctx__mode:disabled { cursor: default; opacity: .7; }
+.cz-ctx__mode:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+.cz-ctx__mode svg:last-child { opacity: .7; transition: transform var(--dur) var(--ease-out); }
+.cz-ctx__mode.is-open svg:last-child { transform: rotate(180deg); }

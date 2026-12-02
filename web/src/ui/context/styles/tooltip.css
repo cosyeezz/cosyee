@@ -1,0 +1,37 @@
+/* 悬浮提示（portal + fixed，显示在面板左侧） */
+.cz-ctx__tip {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 1000;
+  width: 280px;
+  max-width: calc(100vw - 16px);
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-md);
+  background: var(--mat-pop);
+  -webkit-backdrop-filter: var(--mat-blur);
+  backdrop-filter: var(--mat-blur);
+  color: var(--text-2);
+  box-shadow: var(--mat-hi), var(--shadow);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+/* 先定位再淡入（位置由 useRowTip 量出来） */
+.cz-ctx__tip { transition: opacity 140ms var(--ease-out), transform 140ms var(--ease-out); }
+@starting-style { .cz-ctx__tip { opacity: 0; transform: translateX(4px); } }
+.cz-ctx__tip-name { color: var(--text); font-size: var(--fs-sm); font-weight: 600; display: flex; flex-direction: column; }
+.cz-ctx__tip-full { color: var(--text-3); font-size: 11px; font-weight: 400; overflow-wrap: anywhere; }
+.cz-ctx__tip-purpose { color: var(--text); }
+.cz-ctx__tip-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px var(--sp-2); }
+.cz-ctx__tip-k { color: var(--text-3); }
+.cz-ctx__tip-mode { display: inline-flex; align-items: center; gap: 3px; font-weight: 600; align-self: center; }
+.cz-ctx__tip-mode.is-on { color: var(--accent); }
+.cz-ctx__tip-mode.is-user-invocable-only { color: var(--warn); }
+.cz-ctx__tip-mode.is-off { color: var(--text-3); }
+.cz-ctx__tip-tok,
+.cz-ctx__tip-why { color: var(--text-2); }

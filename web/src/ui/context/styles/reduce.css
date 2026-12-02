@@ -1,0 +1,4 @@
+/* ───── 减少动效 ───── */
+:root[data-motion="reduce"] :is(.cz-ctx__reveal, .cz-ctx__chev, .cz-ctx__open-arrow, .cz-ctx__knob, .cz-ctx__knob::before, .cz-ctx__switch::before, .cz-ctx__row-name > .cz-ctx__chev, .cz-ctx__tgrp-head, .cz-ctx__tip, .cz-ctx__seg, .cz-ctx__usage-seg, .cz-ctx__mode svg, .cz-sub__panel, .cz-sub__stage, .cz-sub__agent, .cz-ctx__cc-cross, .cz-ctx__cc-dot-pos, .cz-ctx__cc-dot, .cz-ctx__cc-col, .cz-ctx__cc-seg) { transition: none; }
+:root[data-motion="reduce"] :is(.cz-ctx__usage-list.is-in, .cz-ctx__usage-list.is-out) { animation: none; }
+:root[data-motion="reduce"] .cz-ctx__icon-btn.is-busy svg { animation: none; opacity: .5; }

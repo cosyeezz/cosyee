@@ -1,0 +1,61 @@
+/* 本会话仍用旧设置的提示横幅（不跟随系统减少动态效果，只动 transform / opacity） */
+.cz-ctx__stale-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-1) var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--warn) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warn) 34%, transparent);
+  transition: opacity var(--dur) var(--ease), transform var(--dur) var(--ease);
+}
+@starting-style { .cz-ctx__stale-banner { opacity: 0; transform: translateY(-4px); } }
+.cz-ctx__stale-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--text);
+  font-size: var(--fs-xs);
+  line-height: 1.4;
+}
+
+/* 底部粘性待生效操作条：工具 / 子代理有未提交改动时出现（只动 transform / opacity） */
+.cz-ctx__draft {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-4) var(--sp-3);
+  border-top: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border));
+  background: color-mix(in srgb, var(--accent) 7%, var(--bg-elev));
+  transition: opacity var(--dur) var(--ease), transform var(--dur) var(--ease);
+}
+@starting-style { .cz-ctx__draft { opacity: 0; transform: translateY(8px); } }
+.cz-ctx__draft-hint {
+  margin: 0;
+  color: var(--text-2);
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.cz-ctx__draft-acts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--sp-1);
+}
+
+/* 待重建会话提示与 inactive 工具标签 */
+.cz-ctx__note--pending {
+  padding: 5px var(--sp-2);
+  border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--warn) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warn) 28%, transparent);
+  color: var(--text-2);
+}
+.cz-ctx__tool-tag.is-inactive {
+  background: color-mix(in srgb, var(--warn) 14%, transparent);
+  color: var(--warn);
+}
