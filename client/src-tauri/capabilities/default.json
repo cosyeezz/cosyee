@@ -40,6 +40,8 @@
     "allow-local-stop",
     "allow-server-latest",
     "allow-kiro-admin",
+    "allow-kiro-tailnet",
+    "allow-kiro-tailnet-rotate",
     "allow-components-status",
     "allow-component-check",
     "allow-component-update",

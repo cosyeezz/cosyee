@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
-import { EXEC_CODE_LIMIT, SKILL_MODES, SUBAGENT_MODES, isDelegateAccountGroup, snippetShell, type Account, type DelegateAccountGroup, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, isDelegateBackendId, type DelegateBackendId, type SubagentMode, type SubagentState, type LedgerBackend, type LedgerWindowKind, type SessionSummary, type SkillMode, type ToolProfilePatch, type ToolStats, type RecentCalls, type CompactStats, type PreviewInfo, type PriceTable, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings, type EvolveApplyInput, type EvolveReportInput, type IssueKind, type IssueLayer, type IssueStatus } from '@cosyee/shared';
+import { EXEC_CODE_LIMIT, SKILL_MODES, SUBAGENT_MODES, isDelegateAccountGroup, snippetShell, type Account, type DelegateAccountGroup, type KiroTailnetAccess, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, isDelegateBackendId, type DelegateBackendId, type SubagentMode, type SubagentState, type LedgerBackend, type LedgerWindowKind, type SessionSummary, type SkillMode, type ToolProfilePatch, type ToolStats, type RecentCalls, type CompactStats, type PreviewInfo, type PriceTable, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings, type EvolveApplyInput, type EvolveReportInput, type IssueKind, type IssueLayer, type IssueStatus } from '@cosyee/shared';
 import type { AgyAccounts } from './accounts/agy.js';
 import type { CodeBuddyAccounts } from './accounts/codebuddy.js';
 import type { CheckinService } from './checkin/index.js';
@@ -14,6 +14,7 @@ import type { CodexAccounts } from './accounts/codex.js';
 import type { PiAccounts } from './accounts/pi.js';
 import { type Accounts, RunningError } from './accounts/index.js';
 import type { KiroService } from './kiro/index.js';
+import { forwardToKiro, kiroUpstreamPath, KIRO_TAILNET_PREFIX } from './kiro/forward.js';
 import type { LedgerService } from './ledger/service.js';
 import { browseDir, statFolder, statPicked } from './browse.js';
 import { validateConfig } from './claude/runner.js';
@@ -32,7 +33,7 @@ import { type PickMode, pick, supportsMixed } from './picker/index.js';
 import type { Pins } from './pins.js';
 import type { Previews } from './preview.js';
 import { type Spawner, defaultSpawner, openPath, openTerminal, revealFolder, revealPath } from './reveal.js';
-import { cookieName, hostAllowedFor, isLoopbackAddr, originAllowed, requestAuthorized, tokenOk } from './security.js';
+import { TAILSCALE_MODE, cookieName, hostAllowedFor, isLoopbackAddr, originAllowed, requestAuthorized, tailscaleAddrs, tokenOk } from './security.js';
 import type { Sessions } from './sessions.js';
 import type { Speech } from './speech/index.js';
 import { MAX_STT_SECONDS, SpeechNotReady } from './speech/index.js';
@@ -129,6 +130,8 @@ export interface HttpDeps {
   evolve?: EvolveService;
   /** Tailscale HTTPS 入口（https://<机器名>.<tailnet>.ts.net），没有时 null */
   httpsUrl?: () => string | null;
+  /** 本机在 tailnet 里的 MagicDNS 全名（my-mac.tail1234.ts.net），没有时 null */
+  tailnetDns?: () => string | null;
 }
 
 type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
@@ -630,6 +633,28 @@ export function createHandler(deps: HttpDeps) {
     throw new HttpError(404, '未找到');
   }
 
+  /** 其它 tailnet 设备访问本机用的地址：优先 tailscale serve 的 HTTPS，其次 MagicDNS 全名，最后 Tailscale IPv4 */
+  function tailnetOrigin(): string | null {
+    const https = deps.httpsUrl?.();
+    if (https) return https.replace(/\/+$/, '');
+    const port = deps.port();
+    const dns = deps.tailnetDns?.();
+    if (dns) return `http://${dns}:${port}`;
+    const ip = tailscaleAddrs().find((a) => !a.includes(':'));
+    return ip ? `http://${ip}:${port}` : null;
+  }
+
+  async function kiroTailnet(kiro: KiroService, rotate: boolean): Promise<KiroTailnetAccess> {
+    if ((deps.host ?? '127.0.0.1') !== TAILSCALE_MODE) {
+      return { available: false, reason: '本机服务没有以 Tailscale 模式运行，其它设备连不进来' };
+    }
+    const origin = tailnetOrigin();
+    if (!origin) return { available: false, reason: '还没检测到 Tailscale（没启动或没登录）' };
+    const apiKey = rotate ? await kiro.tailnetKey.rotate() : await kiro.tailnetKey.get();
+    const base = origin + KIRO_TAILNET_PREFIX;
+    return { available: true, apiKey, anthropicBaseUrl: base, openaiBaseUrl: base + '/v1' };
+  }
+
   async function kiroRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string, q: URLSearchParams): Promise<void> {
     const kiro = deps.kiro;
     if (!kiro) throw new HttpError(404, '未找到');
@@ -644,6 +669,15 @@ export function createHandler(deps: HttpDeps) {
         throw new HttpError(403, '浏览器网页不能读取 kiro.rs 管理密钥');
       }
       return sendJson(res, 200, await kiro.adminAccess());
+    }
+    // tailnet 访问用的 Key 与地址：同样只给本机原生客户端（Key 明文）
+    if (method === 'POST' && (p === '/api/kiro/tailnet' || p === '/api/kiro/tailnet/rotate')) {
+      if (!fromLocal(req)) throw new HttpError(403, '只能从本机获取 kiro.rs 内网访问信息');
+      const h = req.headers;
+      if (h.origin || h['sec-fetch-site'] || h['sec-fetch-mode']) {
+        throw new HttpError(403, '浏览器网页不能读取 kiro.rs 内网访问 Key');
+      }
+      return sendJson(res, 200, await kiroTailnet(kiro, p.endsWith('/rotate')));
     }
     if (method === 'POST' && p === '/api/kiro/login') {
       const body = await readJson(req);
@@ -2174,6 +2208,15 @@ export function createHandler(deps: HttpDeps) {
         });
         res.end();
         return;
+      }
+      // kiro.rs 内网转发（/kiro/v1/*、/kiro/cc/v1/*）：只在 Tailscale 模式下开，鉴权用 kiro.rs 的客户端 Key，不走桌面令牌。
+      // 不查 Origin：要带 Key 才能用，网页里的 tailnet 应用（CORS 由 kiro.rs 处理）也要能调。
+      if (url.pathname === KIRO_TAILNET_PREFIX || url.pathname.startsWith(KIRO_TAILNET_PREFIX + '/')) {
+        const upstream = kiroUpstreamPath(url.pathname);
+        if (bindHost !== TAILSCALE_MODE || !deps.kiro || !upstream) throw new HttpError(404, '未找到');
+        if (!hostAllowed(req.headers.host, port, bindHost)) throw new HttpError(403, 'Host 不允许');
+        const running = deps.kiro.proxy.serviceState().proxy === 'ready';
+        return forwardToKiro(req, res, running ? deps.kiro.proxy.port() : null, upstream + url.search);
       }
       // 令牌放最前面：没带令牌的请求不暴露任何其它信息（请求头或 cookie 任一匹配即可）。
       // Agent 令牌（x-cosyee-agent-token）只允许访问 /api/2fa/agent/*、/api/video/agent/*、/api/browser/agent/*、/api/delegate/agent/*、/api/offices/agent/*、/api/toolkit/agent/* 与 evolve 包装脚本路由，不能用于其它路由。

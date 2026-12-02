@@ -217,6 +217,8 @@ pub fn run() {
         local::local_stop,
         local::server_latest,
         local::kiro_admin,
+        local::kiro_tailnet,
+        local::kiro_tailnet_rotate,
         local::components_status,
         local::component_check,
         local::component_update,

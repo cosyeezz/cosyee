@@ -11,6 +11,7 @@ import { KiroLogin, type KiroAccountHooks, type KiroLoginOptions, type StartKiro
 import { KiroProxyManager, type KiroProxyOptions } from './proxy.js';
 import { KIRO_ENGINE_MISSING } from './sanitize.js';
 import { KiroAccountAdmin, type KiroAccountAdminOptions } from './service-admin.js';
+import { KiroTailnetKey } from './tailnet.js';
 import { delegateQuota } from '../delegate/quota.js';
 
 export interface KiroServiceAccounts extends KiroAccountHooks {
@@ -37,6 +38,8 @@ export class KiroService {
   readonly proxy: KiroProxyManager;
   readonly admin: KiroAccountAdmin;
   readonly login: KiroLogin;
+  /** tailnet 内其它设备访问用的客户端 Key */
+  readonly tailnetKey: KiroTailnetKey;
   private readonly accounts: KiroServiceAccounts;
   /** 各账号凭据状态（来自 GET /api/admin/credentials），key = 账号 id */
   private creds = new Map<string, { credential: KiroCredentialState; reason: string | null }>();
@@ -63,6 +66,7 @@ export class KiroService {
       dataDir: () => path.join(rootDir(), 'service'),
       listKiroAccounts: () => this.accounts.listKiroAccounts(),
     });
+    this.tailnetKey = new KiroTailnetKey(this.proxy, () => path.join(rootDir(), 'service'));
     this.admin = new KiroAccountAdmin(this.proxy, {
       ...opts.admin,
       onModelsChanged: (id) => this.accounts.modelsChanged?.(id),

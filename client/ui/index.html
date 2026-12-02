@@ -524,6 +524,36 @@
     display: flex; flex-direction: column; gap: 10px; padding: 10px 12px; border-radius: var(--r-md);
     background: color-mix(in srgb, var(--bg-sidebar) 65%, transparent); border: 1px solid var(--border);
   }
+  .comp-net[aria-expanded="true"] { color: var(--accent); }
+  .kt { gap: 10px; }
+  .kt-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .kt-seg { width: 210px; }
+  .kt-seg button { height: 26px; font-size: 12.5px; }
+  .kt-note { font-size: 12px; color: var(--text-3); }
+  .kt-status { margin: 0; font-size: 12.5px; line-height: 1.55; color: var(--text-3); }
+  .kt-status.error { color: var(--danger); }
+  .kt-body { display: flex; flex-direction: column; gap: 10px; }
+  .kt-fields { display: flex; flex-direction: column; gap: 2px; }
+  .kt-row { display: flex; align-items: center; gap: 10px; min-height: 30px; }
+  .kt-lbl { flex: none; width: 64px; font-size: 12px; color: var(--text-3); }
+  .kt-val {
+    flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    padding: 0; background: none; border: 0; font: 12px/1.6 var(--font-mono); color: var(--text); user-select: all;
+  }
+  .kt-reveal { font-size: 12px; }
+  .kt .kt-copy { flex: none; width: 26px; height: 26px; }
+  .kt .kt-copy svg { width: 14px; height: 14px; }
+  .kt .kt-copy.copied, .kt .kt-copy.copied:hover { color: var(--ok); }
+  .kt-env { position: relative; }
+  .kt-env-pre {
+    margin: 0; padding: 8px 38px 8px 10px; overflow-x: auto; border-radius: var(--r-sm);
+    background: var(--bg-input); border: 1px solid var(--border);
+    font: 11.5px/1.7 var(--font-mono); color: var(--text-2); white-space: pre;
+  }
+  .kt-env .kt-copy { position: absolute; top: 5px; right: 5px; }
+  .kt-foot { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .kt-hint { flex: 1 1 200px; min-width: 0; font-size: 12px; color: var(--text-3); }
+  .kt-btn { height: 26px; padding: 0 10px; font-size: 12px; }
   .comp-pg-hd { margin: 0 0 4px; font-size: 11px; font-weight: 600; color: var(--text-3); letter-spacing: .02em; }
   .comp-pg-list { display: flex; flex-direction: column; }
   .comp-part { padding: 7px 0; transition: opacity .18s var(--ease-out); }
@@ -1533,7 +1563,8 @@
       b.title = o.title || '';
       b.setAttribute('role', 'radio');
       b.setAttribute('aria-checked', 'false');
-      b.append(icon(o.icon), h('span', '', o.label));
+      if (o.icon) b.appendChild(icon(o.icon));
+      b.appendChild(h('span', '', o.label));
       b.onclick = function () { pick(o.value); };
       el.appendChild(b);
       return b;
@@ -4329,6 +4360,185 @@
     }));
   }
   /** 一行组件：名称、版本、状态文字、右侧按钮；带 parts 时可展开管理部件；下面的展开区平时收起，只在有日志 / 确认 / 错误时出现 */
+  /** kiro.rs 行下的「Tailscale 内网访问」：tailnet 里其它设备连本机 kiro.rs 用的 Base URL 与专用 Key，分 Anthropic / OpenAI 两种写法 */
+  function createKiroTailnet() {
+    var MODE_KEY = 'cosyee.kiroTailnetMode';
+    var mode = 'anthropic';
+    try { if (localStorage.getItem(MODE_KEY) === 'openai') mode = 'openai'; } catch (e) { /* 忽略 */ }
+    var data = null, err = '', loading = false, reveal = false, confirm = false, rotating = false, open = false, seq = 0;
+
+    var wrap = h('div', 'comp-tn');
+    var inner = h('div', 'comp-parts-in');
+    inner.id = 'comp-tn-kiro';
+    inner.hidden = true;
+    var box = h('div', 'comp-parts-box kt');
+    inner.appendChild(box);
+    wrap.appendChild(inner);
+    var flow = heightFlow(wrap, inner);
+
+    var head = h('div', 'kt-head');
+    var seg = createSeg({
+      label: '接口格式',
+      options: [{ value: 'anthropic', label: 'Anthropic' }, { value: 'openai', label: 'OpenAI' }],
+      onSelect: function (v) {
+        mode = v;
+        try { localStorage.setItem(MODE_KEY, v); } catch (e) { /* 忽略 */ }
+        render();
+      },
+    });
+    seg.el.classList.add('kt-seg');
+    seg.set(mode, false);
+    var note = h('span', 'kt-note', '只有同一 tailnet 里的设备能连');
+    head.append(seg.el, note);
+
+    var status = h('p', 'kt-status');
+    status.setAttribute('role', 'status');
+    var retry = h('button', 'comp-link', '重试');
+    retry.type = 'button';
+    retry.onclick = function () { load(); };
+
+    function copyBtn(title, getText) {
+      var b = iconBtn('i-copy', title);
+      b.classList.add('kt-copy');
+      var timer = 0;
+      b.onclick = function () {
+        var text = getText();
+        if (!text) return;
+        copyText(text).then(function (ok) {
+          if (!ok) return;
+          b.classList.add('copied');
+          b.innerHTML = '<svg class="i"><use href="#i-check"/></svg>';
+          b.title = '已复制';
+          clearTimeout(timer);
+          timer = setTimeout(function () {
+            b.classList.remove('copied');
+            b.innerHTML = '<svg class="i"><use href="#i-copy"/></svg>';
+            b.title = title;
+          }, 1400);
+        });
+      };
+      return b;
+    }
+    function field(label) {
+      var r = h('div', 'kt-row');
+      var val = h('code', 'kt-val');
+      r.append(h('span', 'kt-lbl', label), val);
+      return { el: r, val: val };
+    }
+
+    var fields = h('div', 'kt-fields');
+    var fUrl = field('Base URL');
+    fUrl.el.appendChild(copyBtn('复制 Base URL', function () { return baseUrl(); }));
+    var fKey = field('API Key');
+    var revealBtn = h('button', 'comp-link kt-reveal');
+    revealBtn.type = 'button';
+    revealBtn.onclick = function () { reveal = !reveal; render(); };
+    fKey.el.append(revealBtn, copyBtn('复制 API Key', function () { return data && data.apiKey; }));
+    fields.append(fUrl.el, fKey.el);
+
+    var envBox = h('div', 'kt-env');
+    var envPre = h('pre', 'kt-env-pre');
+    var envCopy = copyBtn('复制环境变量', function () { return envText(true); });
+    envBox.append(envPre, envCopy);
+
+    var foot = h('div', 'kt-foot');
+    var rotBtn = h('button', 'btn ghost kt-btn', '换一个 Key');
+    rotBtn.type = 'button';
+    rotBtn.onclick = function () { confirm = true; render(); };
+    foot.append(h('span', 'kt-hint', '这把 Key 只给内网设备用，和各账号的 Key 分开。'), rotBtn);
+
+    var conf = h('div', 'comp-confirm');
+    conf.setAttribute('role', 'alert');
+    var confOk = h('button', 'btn danger', '换 Key');
+    var confNo = h('button', 'btn ghost', '取消');
+    confOk.type = confNo.type = 'button';
+    conf.append(h('span', '', '旧 Key 会立即失效，正在用它的设备要换成新的'), confOk, confNo);
+    confNo.onclick = function () { confirm = false; render(); };
+    confOk.onclick = function () { load(true); };
+
+    var body = h('div', 'kt-body');
+    body.append(fields, envBox, foot, conf);
+    box.append(head, status, body);
+
+    function baseUrl() {
+      if (!data) return '';
+      return (mode === 'openai' ? data.openaiBaseUrl : data.anthropicBaseUrl) || '';
+    }
+    function masked(k) {
+      k = String(k || '');
+      return k.length > 12 ? k.slice(0, 3) + '••••••••' + k.slice(-4) : '••••••••';
+    }
+    function envText(full) {
+      if (!data) return '';
+      var k = full || reveal ? data.apiKey : masked(data.apiKey);
+      return mode === 'openai'
+        ? 'export OPENAI_BASE_URL=' + data.openaiBaseUrl + '\nexport OPENAI_API_KEY=' + k
+        : 'export ANTHROPIC_BASE_URL=' + data.anthropicBaseUrl + '\nexport ANTHROPIC_API_KEY=' + k;
+    }
+
+    async function load(rotate) {
+      var mine = ++seq;
+      loading = !rotate; rotating = !!rotate; err = '';
+      render();
+      try {
+        var res = await invoke(rotate ? 'kiro_tailnet_rotate' : 'kiro_tailnet');
+        if (mine !== seq) return;
+        data = res && typeof res === 'object' ? res : null;
+        if (rotate) { confirm = false; reveal = true; }
+        if (!data) err = '服务端返回的数据无效';
+      } catch (e) {
+        if (mine !== seq) return;
+        var info = apiErrInfo(e);
+        err = (rotate ? '换 Key 失败：' : '读取失败：') + (info.error || errText(e));
+      } finally {
+        if (mine === seq) { loading = false; rotating = false; render(); }
+      }
+    }
+
+    function render() {
+      var ok = !!(data && data.available && data.apiKey);
+      var text = '', tone = '';
+      if (loading && !ok) text = '正在读取…';
+      else if (err) { text = err; tone = 'error'; }
+      else if (data && !data.available) text = data.reason || '暂时不能从内网访问';
+      status.className = 'kt-status' + (tone ? ' ' + tone : '');
+      status.textContent = text;
+      if (err) status.append(' ', retry);
+      status.hidden = !text;
+      head.hidden = !ok;
+      body.hidden = !ok;
+      if (!ok) return;
+      setText(fUrl.val, baseUrl());
+      fUrl.val.title = baseUrl();
+      setText(fKey.val, reveal ? data.apiKey : masked(data.apiKey));
+      setText(revealBtn, reveal ? '隐藏' : '显示');
+      setText(envPre, envText(false));
+      conf.hidden = !confirm;
+      rotBtn.hidden = confirm;
+      rotBtn.disabled = confOk.disabled = confNo.disabled = rotating;
+      confOk.textContent = rotating ? '正在换…' : '换 Key';
+    }
+    render();
+
+    return {
+      wrap: wrap,
+      inner: inner,
+      isOpen: function () { return open; },
+      set: function (v, animate) {
+        if (v === open) return;
+        open = v;
+        if (v) {
+          // 每次展开都重读一次：Tailscale 地址、服务模式可能已经变了
+          reveal = false; confirm = false;
+          load();
+        } else {
+          seq++; loading = rotating = false; confirm = false;
+        }
+        flow.set(v, animate);
+      },
+    };
+  }
+
   function createCompRow(def) {
     var id = def.id;
     var root = h('div', 'comp-item');
@@ -4355,7 +4565,11 @@
     bParts.classList.add('comp-exp');
     bParts.hidden = true;
     bParts.setAttribute('aria-expanded', 'false');
-    btns.append(bStart, bStop, bRestart, bAdmin, bCheck, bUpdate, bParts);
+    var bNet = iconBtn('i-globe', 'Tailscale 内网访问');
+    bNet.classList.add('comp-net');
+    bNet.hidden = true;
+    bNet.setAttribute('aria-expanded', 'false');
+    btns.append(bStart, bStop, bRestart, bAdmin, bNet, bCheck, bUpdate, bParts);
     row.append(ico, h('b', 'comp-name', def.name), ver, state, addLink, btns);
     var partsWrap = h('div', 'comp-parts');
     var partsInner = h('div', 'comp-parts-in');
@@ -4390,6 +4604,11 @@
     var logBox = h('pre', 'comp-log');
     more.append(msgEl, conf, logBox);
     root.append(row, partsWrap, more);
+    var tn = id === 'kiro' ? createKiroTailnet() : null;
+    if (tn) {
+      bNet.setAttribute('aria-controls', tn.inner.id);
+      root.insertBefore(tn.wrap, more);
+    }
     var log = createCompLog(id, logBox);
     var flashTimer = null;
     // GitHub CLI 这一行下面带账号：状态、设备码登录、退出
@@ -4849,6 +5068,12 @@
         bAdmin.hidden = !(v.svcOff || (svc && s === 'ready'));
         bStart.title = v.svcOff ? '服务端未运行' : '启动';
         bAdmin.title = v.svcOff ? '服务端未运行' : '打开 kiro.rs 管理页面';
+        if (tn) {
+          var netOk = !!(svc && s === 'ready');
+          bNet.hidden = !netOk;
+          if (!netOk && tn.isOpen()) tn.set(false, false);
+          bNet.setAttribute('aria-expanded', String(tn.isOpen()));
+        }
         bCheck.hidden = !st.installed || !!st.custom;
         bUpdate.hidden = !(v.running || v.canInstall || v.avail);
         bUpdate.textContent = v.running ? (v.installing ? '安装中…' : '更新中…') : v.canInstall ? '安装' : '更新';
@@ -4928,6 +5153,11 @@
     addLink.onclick = function () { connect(ensureLocalEntry(), '?add=kiro'); };
     confOk.onclick = function () { if (p.confirm) service(p.confirm.action, true); };
     confNo.onclick = function () { p.confirm = null; p.render(); };
+    bNet.onclick = function () {
+      if (!tn) return;
+      tn.set(!tn.isOpen(), !motionReduced());
+      p.render();
+    };
     bParts.onclick = function () {
       if (!p.st || !Array.isArray(p.st.parts) || !p.st.parts.length) return;
       partsOpen = !partsOpen;

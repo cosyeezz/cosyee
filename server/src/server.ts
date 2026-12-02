@@ -155,6 +155,8 @@ export interface StartOptions {
   prefetchSpeech?: boolean;
   /** Tailscale HTTPS 入口（见 tailscaleHttps.ts），经 /api/bootstrap 告诉网页 */
   httpsUrl?: () => string | null;
+  /** 本机 MagicDNS 全名（kiro.rs 内网访问地址用） */
+  tailnetDns?: () => string | null;
   /** 2FA GitHub 同步用的 fetch（测试可替换） */
   twoFaFetch?: typeof globalThis.fetch;
   /** 2FA 获取 GitHub Token 的函数（测试可替换） */
@@ -1184,6 +1186,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     evolve,
     twoFa,
     httpsUrl: opts.httpsUrl,
+    tailnetDns: opts.tailnetDns,
   });
 
   if (opts.prefetchSpeech) {

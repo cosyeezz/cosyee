@@ -1238,6 +1238,18 @@ fn component_part_id(part: &str) -> Result<String, LocalApiError> {
     }
 }
 
+/// kiro.rs 内网访问信息（专用 Key 明文 + Anthropic / OpenAI 两个 Base URL），只给本地页面显示、复制。
+#[tauri::command]
+pub async fn kiro_tailnet() -> Result<serde_json::Value, LocalApiError> {
+    local_api_request("POST", "/api/kiro/tailnet".into(), Duration::from_secs(30)).await
+}
+
+/// 轮换内网访问 Key：旧 Key 立即失效，返回新的访问信息。
+#[tauri::command]
+pub async fn kiro_tailnet_rotate() -> Result<serde_json::Value, LocalApiError> {
+    local_api_request("POST", "/api/kiro/tailnet/rotate".into(), Duration::from_secs(30)).await
+}
+
 /// 组件列表。服务端没运行时改用命令行入口读（带 offline: true），kiro.rs 没有 service 字段。
 #[tauri::command]
 pub async fn components_status() -> Result<serde_json::Value, LocalApiError> {

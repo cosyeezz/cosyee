@@ -16,10 +16,12 @@ async function main(): Promise<void> {
   const bundled = typeof __COSYEE_VERSION__ === 'string';
   let requestShutdown: (sig: string) => void = () => {};
   let httpsUrl: string | null = null;
+  let tailnetDns: string | null = null;
   const srv = await startServer({
     // 语音模型默认在后台预先下载；不需要语音时设 COSYEE_SPEECH=0
     prefetchSpeech: process.env.COSYEE_SPEECH !== '0',
     httpsUrl: () => httpsUrl,
+    tailnetDns: () => tailnetDns,
     version: bundled ? __COSYEE_VERSION__ : undefined,
     // 客户端「停止本地服务」（Windows 上后台进程收不到信号，只能走接口）
     onShutdown: () => requestShutdown('POST /api/shutdown'),
@@ -36,6 +38,7 @@ async function main(): Promise<void> {
     const self = await tailscaleSelf();
     const tsName = self ? magicDnsShortName(self.dns) : '';
     if (tsName) setTailscaleNames([tsName]);
+    tailnetDns = self?.dns || null;
     console.log(`Cosyee（MagicDNS）: http://${tsName || os.hostname().toLowerCase().replace(/\.local$/, '')}:${srv.port}/`);
     console.log('只接受本机和 tailnet 内设备的连接，不需要令牌。');
     void ensureTailscaleHttps(srv.port, self).then((u) => {

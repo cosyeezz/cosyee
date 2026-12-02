@@ -701,6 +701,21 @@ export interface ComponentService {
   accounts: { total: number; usable: number };
 }
 
+/**
+ * tailnet 内其它设备访问本机 kiro.rs（经 cosyee 服务端 /kiro/ 反代）：POST /api/kiro/tailnet（只给本机原生客户端）。
+ * 同一把 Key 两种协议通用；available=false 时只有 reason。
+ */
+export interface KiroTailnetAccess {
+  available: boolean;
+  reason?: string;
+  /** 专用客户端 Key（x-api-key 或 Authorization: Bearer） */
+  apiKey?: string;
+  /** Anthropic 协议：客户端自己拼 /v1/messages（ANTHROPIC_BASE_URL） */
+  anthropicBaseUrl?: string;
+  /** OpenAI 协议：客户端自己拼 /chat/completions、/responses（OPENAI_BASE_URL） */
+  openaiBaseUrl?: string;
+}
+
 // ───────────── 内置浏览器（agent-browser） ─────────────
 
 /** 页面坐标系（CSS px，相对视口左上角）里的矩形 */

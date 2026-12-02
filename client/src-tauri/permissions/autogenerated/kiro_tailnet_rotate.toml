@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-kiro-tailnet-rotate"
+description = "Enables the kiro_tailnet_rotate command without any pre-configured scope."
+commands.allow = ["kiro_tailnet_rotate"]
+
+[[permission]]
+identifier = "deny-kiro-tailnet-rotate"
+description = "Denies the kiro_tailnet_rotate command without any pre-configured scope."
+commands.deny = ["kiro_tailnet_rotate"]

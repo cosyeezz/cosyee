@@ -35,6 +35,8 @@ fn main() {
         "local_stop",
         "server_latest",
         "kiro_admin",
+        "kiro_tailnet",
+        "kiro_tailnet_rotate",
         "components_status",
         "component_check",
         "component_update",
