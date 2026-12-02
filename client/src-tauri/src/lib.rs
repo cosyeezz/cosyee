@@ -234,6 +234,11 @@ pub fn run() {
         tailnet::tailnet_restart,
         tailnet::tailnet_log,
         tailnet::app_relaunch,
+        tailnet::tailnet_unified_status,
+        tailnet::tailnet_unified_login,
+        tailnet::tailnet_unified_logout,
+        tailnet::tailnet_unified_install,
+        tailnet::tailnet_unified_peers,
         tailnet::system::tailnet_system_status,
         tailnet::system::tailnet_system_install,
         tailnet::system::tailnet_system_uninstall,
@@ -247,7 +252,8 @@ pub fn run() {
         local::kiro_admin,
         local::kiro_tailnet,
         local::kiro_tailnet_rotate,
-        local::components_status,
+        local::components_status_cmd,
+        local::components_summary,
         local::component_check,
         local::component_update,
         local::component_auto,
@@ -287,6 +293,11 @@ pub fn run() {
         tailnet::tailnet_restart,
         tailnet::tailnet_log,
         tailnet::app_relaunch,
+        tailnet::tailnet_unified_status,
+        tailnet::tailnet_unified_login,
+        tailnet::tailnet_unified_logout,
+        tailnet::tailnet_unified_install,
+        tailnet::tailnet_unified_peers,
         remote::remote_manage
     ]);
     builder

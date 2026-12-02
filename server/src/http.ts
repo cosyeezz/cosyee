@@ -51,7 +51,7 @@ import { SOCIAL_SITES, isSocialPlatform, loggedInFrom } from './browser/sites.js
 import { EvolveValidationError } from './evolve/apply.js';
 import type { EvolveService } from './evolve/service.js';
 import type { NetworkService } from './tailnet/watch.js';
-import { AdminNotLoggedIn, type TailnetAdmin } from './tailnet/admin.js';
+import { TailnetApiError, type TailnetApi } from './tailnet/api.js';
 import { ManageCallError, type TailnetNodes } from './tailnet/nodes.js';
 import type { TransferService } from './tailnet/transfer.js';
 import { COMPACT_WINDOW_MAX, COMPACT_WINDOW_MIN, HttpError, SKILL_NAME_RE, TOOL_NAME_RE, AGENT_NAME_RE, parseSubagents, sanitizeCompactWindow } from './workspaces.js';
@@ -136,8 +136,8 @@ export interface HttpDeps {
   network?: NetworkService;
   /** 工具箱「Tailscale」节点管理（见 tailnet/nodes.ts）；不传则 /api/tailnet/* 返回 404 */
   tailnetNodes?: TailnetNodes;
-  /** Tailscale 后台网页会话（见 tailnet/admin.ts）；不传则 /api/tailnet/admin* 返回 404 */
-  tailnetAdmin?: TailnetAdmin;
+  /** Tailscale 官方 API v2（OAuth 凭据与设备管理，见 tailnet/api.ts）；不传则 /api/tailnet/cred、devices*、auth-keys 返回 404 */
+  tailnetApi?: TailnetApi;
   /** 工具箱「文件传输」（Taildrop，见 tailnet/transfer.ts）；不传则 /api/transfer/* 返回 404 */
   transfer?: TransferService;
   /** Tailscale HTTPS 入口（https://<机器名>.<tailnet>.ts.net），没有时 null */
@@ -1121,10 +1121,11 @@ export function createHandler(deps: HttpDeps) {
 
   async function tailnetRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string, q: URLSearchParams): Promise<void> {
     const nodes = deps.tailnetNodes;
-    if (!nodes) throw new HttpError(404, '未找到');
+    const api = deps.tailnetApi;
+    if (!nodes && !api) throw new HttpError(404, '未找到');
     const asHttp = (e: unknown): HttpError => {
       if (e instanceof HttpError) return e;
-      if (e instanceof AdminNotLoggedIn) return new HttpError(401, e.message);
+      if (e instanceof TailnetApiError) return new HttpError(e.status, e.message);
       const msg = e instanceof Error ? e.message : String(e);
       return new HttpError(e instanceof ManageCallError && e.unreachable ? 502 : 400, msg);
     };
@@ -1132,60 +1133,113 @@ export function createHandler(deps: HttpDeps) {
       if (typeof body.target !== 'string' || !body.target || body.target.length > 64) throw new HttpError(400, 'target 不合法');
       return body.target;
     };
-    const adminId = (v: unknown): string => {
-      if (typeof v !== 'string' || !/^[\w.:-]{1,128}$/.test(v)) throw new HttpError(400, 'id 不合法');
-      return v;
+    const deviceId = (raw: string): string => {
+      let decoded: string;
+      try {
+        decoded = decodeURIComponent(raw);
+      } catch {
+        throw new HttpError(400, 'id 不合法');
+      }
+      if (!/^[\w.:-]{1,128}$/.test(decoded)) throw new HttpError(400, 'id 不合法');
+      return decoded;
     };
     try {
-      if (method === 'GET' && p === '/api/tailnet/status') return sendJson(res, 200, await nodes.overview(q.get('force') === '1'));
-      if (method === 'POST' && p === '/api/tailnet/rename') {
-        const body = await readJson(req);
-        if (typeof body.name !== 'string') throw new HttpError(400, 'name 必须是字符串');
-        await nodes.rename(target(body), body.name.trim());
-        return sendJson(res, 200, { ok: true });
-      }
-      if (method === 'POST' && p === '/api/tailnet/restart') {
-        await nodes.restart(target(await readJson(req)));
-        return sendJson(res, 200, { ok: true });
-      }
-      if (method === 'POST' && p === '/api/tailnet/relay') {
-        const body = await readJson(req);
-        if (typeof body.enabled !== 'boolean') throw new HttpError(400, 'enabled 必须是布尔值');
-        const r = await nodes.relay(target(body), body.enabled);
-        // 节点设置已生效；访问策略 grant 失败只作提示，不回滚
-        let grant: { ok: boolean; error?: string } | undefined;
-        if (deps.tailnetAdmin && r.node.ip) {
-          try {
-            await deps.tailnetAdmin.setRelayGrant(r.node.ip, body.enabled);
-            grant = { ok: true };
-          } catch (e) {
-            grant = { ok: false, error: e instanceof Error ? e.message : String(e) };
-          }
-        }
-        return sendJson(res, 200, { ok: true, relayPort: r.relayPort, grant });
-      }
-      if (p === '/api/tailnet/admin' || p.startsWith('/api/tailnet/admin/')) {
-        const admin = deps.tailnetAdmin;
-        if (!admin) throw new HttpError(404, '未找到');
-        if (method === 'GET' && p === '/api/tailnet/admin') return sendJson(res, 200, await admin.state());
-        if (method === 'POST' && p === '/api/tailnet/admin/delete') {
+      if (nodes) {
+        if (method === 'GET' && p === '/api/tailnet/status') return sendJson(res, 200, await nodes.overview(q.get('force') === '1'));
+        if (method === 'POST' && p === '/api/tailnet/rename') {
           const body = await readJson(req);
-          if (!Array.isArray(body.ids) || body.ids.length === 0 || body.ids.length > 200) throw new HttpError(400, 'ids 必须是非空数组');
-          return sendJson(res, 200, await admin.deleteMachines(body.ids.map(adminId)));
-        }
-        if (method === 'POST' && p === '/api/tailnet/admin/rename') {
-          const body = await readJson(req);
-          if (typeof body.name !== 'string' || !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/.test(body.name.trim())) {
-            throw new HttpError(400, '名称只能用字母、数字和 -，1 到 63 位，首尾不能是 -');
-          }
-          await admin.rename(adminId(body.id), body.name.trim());
+          if (typeof body.name !== 'string') throw new HttpError(400, 'name 必须是字符串');
+          await nodes.rename(target(body), body.name.trim());
           return sendJson(res, 200, { ok: true });
         }
-        if (method === 'POST' && p === '/api/tailnet/admin/key-expiry') {
-          const body = await readJson(req);
-          if (typeof body.disabled !== 'boolean') throw new HttpError(400, 'disabled 必须是布尔值');
-          await admin.setKeyExpiryDisabled(adminId(body.id), body.disabled);
+        if (method === 'POST' && p === '/api/tailnet/restart') {
+          await nodes.restart(target(await readJson(req)));
           return sendJson(res, 200, { ok: true });
+        }
+        if (method === 'POST' && p === '/api/tailnet/relay') {
+          const body = await readJson(req);
+          if (typeof body.enabled !== 'boolean') throw new HttpError(400, 'enabled 必须是布尔值');
+          const r = await nodes.relay(target(body), body.enabled);
+          return sendJson(res, 200, { ok: true, relayPort: r.relayPort });
+        }
+      }
+      if (api) {
+        if (p === '/api/tailnet/cred') {
+          if (method === 'GET') return sendJson(res, 200, api.getCredInfo());
+          if (method === 'PUT') {
+            const body = await readJson(req);
+            if (typeof body.clientId !== 'string' || typeof body.clientSecret !== 'string') {
+              throw new HttpError(400, 'clientId 和 clientSecret 必须是字符串');
+            }
+            const info = await api.saveCred({
+              clientId: body.clientId,
+              clientSecret: body.clientSecret,
+              tags: body.tags as string[] | undefined,
+            });
+            return sendJson(res, 200, info);
+          }
+          if (method === 'DELETE') {
+            api.clearCred();
+            return sendJson(res, 200, { ok: true });
+          }
+        }
+        if (method === 'GET' && p === '/api/tailnet/devices') {
+          return sendJson(res, 200, await api.mergedDevices(nodes, q.get('force') === '1'));
+        }
+        if (method === 'POST' && p === '/api/tailnet/devices/prune') {
+          const daysRaw = q.get('days');
+          const days = daysRaw !== null && daysRaw !== '' ? Number(daysRaw) : NaN;
+          if (!Number.isFinite(days)) throw new HttpError(400, 'days 必须是数字');
+          const selfNodeId = nodes ? (await nodes.overview(false)).self?.id ?? null : null;
+          return sendJson(res, 200, await api.pruneOfflineDevices(days, selfNodeId));
+        }
+        if (p.startsWith('/api/tailnet/devices/')) {
+          const rest = p.slice('/api/tailnet/devices/'.length);
+          const parts = rest.split('/');
+          if (method === 'DELETE' && parts.length === 1 && parts[0]) {
+            await api.deleteDevice(deviceId(parts[0]));
+            return sendJson(res, 200, { ok: true });
+          }
+          if (method === 'POST' && parts.length === 2 && parts[0] && parts[1] === 'name') {
+            const id = deviceId(parts[0]);
+            const body = await readJson(req);
+            if (typeof body.name !== 'string') throw new HttpError(400, 'name 必须是字符串');
+            const trimmed = body.name.trim();
+            // 本机改名继续走本地方式，不需要 OAuth 凭据
+            if (nodes) {
+              const isSelf = id === 'self' || (await nodes.overview(false)).self?.id === id;
+              if (isSelf) {
+                await nodes.rename('self', trimmed);
+                return sendJson(res, 200, { ok: true });
+              }
+            }
+            await api.renameDevice(id, trimmed);
+            return sendJson(res, 200, { ok: true });
+          }
+          if (method === 'POST' && parts.length === 2 && parts[0] && parts[1] === 'key-expiry') {
+            const id = deviceId(parts[0]);
+            const body = await readJson(req);
+            if (typeof body.disabled !== 'boolean') throw new HttpError(400, 'disabled 必须是布尔值');
+            await api.setKeyExpiry(id, body.disabled);
+            return sendJson(res, 200, { ok: true });
+          }
+        }
+        if (method === 'POST' && p === '/api/tailnet/auth-keys') {
+          const body = await readJson(req);
+          if (body.reusable !== undefined && typeof body.reusable !== 'boolean') throw new HttpError(400, 'reusable 必须是布尔值');
+          if (body.ephemeral !== undefined && typeof body.ephemeral !== 'boolean') throw new HttpError(400, 'ephemeral 必须是布尔值');
+          if (body.preauthorized !== undefined && typeof body.preauthorized !== 'boolean') throw new HttpError(400, 'preauthorized 必须是布尔值');
+          if (body.expirySeconds !== undefined && typeof body.expirySeconds !== 'number') throw new HttpError(400, 'expirySeconds 必须是数字');
+          if (body.description !== undefined && typeof body.description !== 'string') throw new HttpError(400, 'description 必须是字符串');
+          const key = await api.createAuthKey({
+            reusable: body.reusable as boolean | undefined,
+            ephemeral: body.ephemeral as boolean | undefined,
+            preauthorized: body.preauthorized as boolean | undefined,
+            expirySeconds: body.expirySeconds as number | undefined,
+            tags: body.tags as string[] | undefined,
+            description: body.description as string | undefined,
+          });
+          return sendJson(res, 200, key);
         }
       }
     } catch (e) {

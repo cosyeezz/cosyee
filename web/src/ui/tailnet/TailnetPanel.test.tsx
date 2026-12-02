@@ -2,8 +2,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import type { TailnetAdminMachine, TailnetAdminState, TailnetNode, TailnetOverview } from '@cosyee/shared';
-import TailnetPanel, { matchMachine, staleMachines } from './TailnetPanel';
+import type { TailnetAuthKey, TailnetCredInfo, TailnetDevice, TailnetDeviceList } from '@cosyee/shared';
+import TailnetPanel, {
+  expiringLabel,
+  filterDevices,
+  offlineText,
+  parseTags,
+  staleDevices,
+} from './TailnetPanel';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -15,13 +21,31 @@ function mount(el: React.ReactElement) {
   root = createRoot(host);
   act(() => root!.render(el));
 }
-const flush = async () => { await act(async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); }); };
+const flush = async () => {
+  await act(async () => {
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+  });
+};
 const buttons = () => [...document.body.querySelectorAll('button')];
-const click = async (text: string) => {
-  const b = buttons().find((x) => x.textContent?.includes(text));
-  if (!b) throw new Error(`没有按钮：${text}`);
-  await act(async () => { b.click(); });
+const clickButton = async (match: string | RegExp) => {
+  const b = buttons().find((x) => {
+    const t = (x.textContent ?? '').trim();
+    const label = x.getAttribute('aria-label') ?? '';
+    return typeof match === 'string' ? t.includes(match) || label.includes(match) : match.test(t) || match.test(label);
+  });
+  if (!b) throw new Error(`没有按钮：${String(match)}`);
+  await act(async () => {
+    b.click();
+  });
   await flush();
+};
+const setInputValue = async (input: HTMLInputElement, value: string) => {
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+  await act(async () => {
+    setter.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  });
 };
 
 afterEach(() => {
@@ -29,94 +53,282 @@ afterEach(() => {
   host?.remove();
   root = host = null;
   vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 
 const NOW = Date.parse('2026-12-02T00:00:00Z');
-const node = (o: Partial<TailnetNode>): TailnetNode => ({
-  id: 'n', name: 'x', dns: 'x.t.ts.net', hostName: 'x', ip: '100.64.0.9', ips: [], os: 'linux', self: false, online: true,
-  lastSeen: null, keyExpiry: null, expired: false, cosyee: null, ...o,
-});
-const machine = (o: Partial<TailnetAdminMachine>): TailnetAdminMachine => ({
-  id: 'm', nodeId: '', name: 'x', addresses: [], os: 'linux', clientVersion: '', lastSeen: null, online: false, keyExpiryDisabled: false, expires: null, ...o,
+
+const dev = (o: Partial<TailnetDevice>): TailnetDevice => ({
+  id: 'd1',
+  nodeId: 'n1',
+  name: 'device',
+  dnsName: 'device.tail1a2b3.ts.net',
+  hostName: 'device',
+  addresses: ['100.64.0.1'],
+  os: 'Linux',
+  self: false,
+  online: true,
+  lastSeen: null,
+  clientVersion: '1.80.2',
+  updateAvailable: false,
+  keyExpiry: null,
+  keyExpiryDisabled: false,
+  expired: false,
+  tags: [],
+  cosyee: null,
+  ...o,
 });
 
-const overview: TailnetOverview = {
-  backendState: 'Running', version: '1.106.1-t', tailnet: 'tail1234.ts.net',
-  self: node({ id: 'nSelf', name: 'mac', ip: '100.64.0.1', os: 'macOS', self: true }),
-  peers: [
-    node({ id: 'nWin', name: 'win', ip: '100.64.0.2', os: 'windows', cosyee: { builtin: '1.106.1', cli: true, daemon: null, relayPort: 41642, os: 'windows' } }),
-    node({ id: 'nOld', name: 'old', ip: '100.64.0.4', online: false, lastSeen: '2026-09-01T00:00:00Z' }),
-  ],
-};
-const admin: TailnetAdminState = {
-  loggedIn: true, consoleUrl: 'https://login.tailscale.com/admin/machines',
-  machines: [
-    machine({ id: 'm-old', nodeId: 'nOld', name: 'old', addresses: ['100.64.0.4'], lastSeen: '2026-09-01T00:00:00Z' }),
-    machine({ id: 'm-win', name: 'win', addresses: ['100.64.0.2'], online: true }),
-  ],
+const devicesFixture: TailnetDevice[] = [
+  dev({ id: 'd-self', nodeId: 'n-self', name: 'dane-pc', hostName: 'dane-pc', dnsName: 'dane-pc.tail1a2b3.ts.net', addresses: ['100.127.11.101'], os: 'Windows', self: true, online: true }),
+  dev({ id: 'd-home', nodeId: 'n-home', name: 'home-server', hostName: 'home-server', dnsName: 'home-server.tail1a2b3.ts.net', addresses: ['100.106.9.14'], os: 'Linux', online: true, clientVersion: '1.76.1', updateAvailable: true }),
+  dev({ id: 'd-mac', nodeId: 'n-mac', name: 'danedemacbook-pro', hostName: 'danedemacbook-pro', dnsName: 'danedemacbook-pro.tail1a2b3.ts.net', addresses: ['100.108.140.0'], os: 'macOS', online: true, keyExpiry: '2026-12-08T00:00:00Z' }),
+  dev({ id: 'd-old', nodeId: 'n-old', name: 'old-laptop', hostName: 'old-laptop', dnsName: 'old-laptop.tail1a2b3.ts.net', addresses: ['100.64.8.2'], os: 'Windows', online: false, lastSeen: '2026-10-20T00:00:00Z' }),
+  dev({ id: 'd-rpi', nodeId: 'n-rpi', name: 'rpi', hostName: 'rpi', dnsName: 'rpi.tail1a2b3.ts.net', addresses: ['100.99.1.1'], os: 'Linux', online: false, lastSeen: '2026-11-29T00:00:00Z' }),
+];
+
+const credConfigured: TailnetCredInfo = { configured: true, clientIdHint: 'k123…', tags: ['tag:cosyee'] };
+const credEmpty: TailnetCredInfo = { configured: false, clientIdHint: '', tags: ['tag:cosyee'] };
+
+const managedList: TailnetDeviceList = { managed: true, tailnet: 'tail1a2b3.ts.net', devices: devicesFixture };
+const localList: TailnetDeviceList = {
+  managed: false,
+  tailnet: 'tail1a2b3.ts.net',
+  devices: devicesFixture.map((d) => ({ ...d, updateAvailable: null, keyExpiryDisabled: null })),
 };
 
-function stub(handler: (url: string, init?: RequestInit) => unknown) {
-  const f = vi.fn(async (url: string, init?: RequestInit) => ({ ok: true, status: 200, json: async () => handler(String(url), init) }));
+function stubFetch(handler: (url: string, init?: RequestInit) => { status?: number; body: unknown } | unknown) {
+  const f = vi.fn(async (url: string, init?: RequestInit) => {
+    const res = handler(String(url), init);
+    if (res && typeof res === 'object' && 'body' in res) {
+      const r = res as { status?: number; body: unknown };
+      const status = r.status ?? 200;
+      return { ok: status >= 200 && status < 300, status, json: async () => r.body };
+    }
+    return { ok: true, status: 200, json: async () => res };
+  });
   vi.stubGlobal('fetch', f);
   return f;
 }
 
 describe('TailnetPanel 工具函数', () => {
-  it('后台机器按节点 ID 或 IP 对应', () => {
-    expect(matchMachine(overview.peers[1]!, admin.machines)?.id).toBe('m-old');
-    expect(matchMachine(overview.peers[0]!, admin.machines)?.id).toBe('m-win');
-    expect(matchMachine(overview.self!, admin.machines)).toBeUndefined();
+  it('计算即将过期与已过期标签', () => {
+    expect(expiringLabel(dev({ expired: true }), NOW)).toBe('已过期');
+    expect(expiringLabel(dev({ keyExpiry: '2026-12-08T00:00:00Z' }), NOW)).toBe('6 天后过期');
+    expect(expiringLabel(dev({ keyExpiry: '2026-12-08T00:00:00Z', keyExpiryDisabled: true }), NOW)).toBeNull();
+    expect(expiringLabel(dev({ keyExpiry: '2027-02-01T00:00:00Z' }), NOW)).toBeNull();
   });
 
-  it('只把离线超过天数的机器列入清理', () => {
-    const list = [...admin.machines, machine({ id: 'recent', lastSeen: '2026-11-30T00:00:00Z' }), machine({ id: 'never' })];
-    expect(staleMachines(list, 30, NOW).map((m) => m.id)).toEqual(['m-old']);
-    expect(staleMachines(list, 120, NOW)).toEqual([]);
+  it('筛出离线超过指定天数的非本机设备', () => {
+    expect(staleDevices(devicesFixture, 30, NOW).map((d) => d.id)).toEqual(['d-old']);
+    expect(staleDevices(devicesFixture, 90, NOW)).toEqual([]);
+  });
+
+  it('按芯片条件过滤设备', () => {
+    expect(filterDevices(devicesFixture, 'all', NOW)).toHaveLength(5);
+    expect(filterDevices(devicesFixture, 'off', NOW).map((d) => d.id)).toEqual(['d-old', 'd-rpi']);
+    expect(filterDevices(devicesFixture, 'up', NOW).map((d) => d.id)).toEqual(['d-home']);
+    expect(filterDevices(devicesFixture, 'exp', NOW).map((d) => d.id)).toEqual(['d-mac']);
+  });
+
+  it('解析标签并自动补 tag: 前缀', () => {
+    expect(parseTags('cosyee, tag:server  lab')).toEqual(['tag:cosyee', 'tag:server', 'tag:lab']);
+    expect(parseTags('  ')).toEqual([]);
+  });
+
+  it('格式化离线时长', () => {
+    expect(offlineText('2026-11-29T00:00:00Z', NOW)).toBe('离线 3 天');
+    expect(offlineText(null, NOW)).toBe('离线');
   });
 });
 
 describe('TailnetPanel', () => {
-  it('列出节点，装了 Cosyee 的节点标出中继', async () => {
-    stub(() => overview);
+  it('展示头部统计并通过筛选芯片切换列表', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    stubFetch((url) => (url.includes('/api/tailnet/cred') ? credConfigured : managedList));
+
     mount(<TailnetPanel open onClose={vi.fn()} />);
     await flush();
+
     const text = document.body.textContent!;
-    expect(text).toContain('tail1234.ts.net · 3 台机器 · v1.106.1');
-    expect(text).toContain('win');
-    expect(text).toContain('Cosyee');
-    expect(text).toContain('中继');
-    expect(text).toMatch(/离线 · \d+ 天前/);
+    expect(text).toContain('3 / 5 在线');
+    expect(text).toContain('tail1a2b3.ts.net');
+    expect(text).toContain('有新版');
+    expect(text).toContain('6 天后过期');
+
+    await clickButton(/^离线/);
+    const offItems = [...document.body.querySelectorAll('.cz-tn-dev__title')].map((x) => x.textContent);
+    expect(offItems).toEqual(['old-laptop', 'rpi']);
+
+    await clickButton(/^可升级/);
+    const upItems = [...document.body.querySelectorAll('.cz-tn-dev__title')].map((x) => x.textContent);
+    expect(upItems).toEqual(['home-server']);
+
+    await clickButton(/^即将过期/);
+    const expItems = [...document.body.querySelectorAll('.cz-tn-dev__title')].map((x) => x.textContent);
+    expect(expItems).toEqual(['danedemacbook-pro']);
+
+    await clickButton(/^全部/);
+    expect(document.body.querySelectorAll('.cz-tn-dev')).toHaveLength(5);
   });
 
-  it('批量清理先列清单，确认后才发删除请求', async () => {
-    const f = stub((url) => {
-      if (url.includes('/api/tailnet/admin/delete')) return { done: ['m-old'] };
-      if (url.includes('/api/tailnet/admin')) return admin;
-      return overview;
+  it('未配置凭据时显示本地列表，仅本机可改名，且顶部可展开填写 OAuth 凭据', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    let configured = false;
+    const f = stubFetch((url, init) => {
+      if (url.includes('/api/tailnet/cred') && init?.method === 'PUT') {
+        configured = true;
+        return credConfigured;
+      }
+      if (url.includes('/api/tailnet/cred')) return configured ? credConfigured : credEmpty;
+      return configured ? managedList : localList;
     });
+
     mount(<TailnetPanel open onClose={vi.fn()} />);
     await flush();
-    await click('连接后台');
-    expect(document.body.textContent).toContain('已连接 · 2 台');
-    await click('查看 1 台');
-    expect(document.body.querySelector('.cz-tn-confirm')?.textContent).toContain('old');
-    expect(f.mock.calls.some(([u]) => String(u).includes('/admin/delete'))).toBe(false);
-    await click('删除 1 台');
-    const call = f.mock.calls.find(([u]) => String(u).includes('/admin/delete'))!;
-    expect(JSON.parse(String(call[1]!.body))).toEqual({ ids: ['m-old'] });
-    expect(document.body.textContent).toContain('已删除 1 台机器');
+
+    // 列表仍展示，但不显示添加设备和底部清理
+    expect(document.body.querySelectorAll('.cz-tn-dev')).toHaveLength(5);
+    expect(document.body.textContent).not.toContain('添加设备');
+    expect(document.body.textContent).not.toContain('离线超过 30 天');
+
+    // 本机菜单有改名，他机菜单没有改名和删除
+    await clickButton('更多操作：dane-pc');
+    expect(document.body.querySelector('.cz-tn-menu')?.textContent).toContain('改名');
+    await clickButton('更多操作：home-server');
+    const peerMenu = document.body.querySelector('.cz-tn-menu')?.textContent ?? '';
+    expect(peerMenu).not.toContain('改名');
+    expect(peerMenu).not.toContain('删除设备');
+
+    // 展开 OAuth 客户端表单并保存
+    await clickButton('填入 OAuth 客户端');
+    expect(document.body.textContent).toContain('devices:core');
+    expect(document.body.textContent).toContain('auth_keys');
+
+    const inputs = [...document.body.querySelectorAll<HTMLInputElement>('.cz-tn-cred input')];
+    await setInputValue(inputs[0]!, 'kClient123');
+    await setInputValue(inputs[1]!, 'tskey-client-secret');
+    await setInputValue(inputs[2]!, 'tag:cosyee, lab');
+    await clickButton('保存并验证');
+
+    const saveCall = f.mock.calls.find(([u, init]) => String(u).includes('/api/tailnet/cred') && init?.method === 'PUT')!;
+    expect(JSON.parse(String(saveCall[1]!.body))).toEqual({
+      clientId: 'kClient123',
+      clientSecret: 'tskey-client-secret',
+      tags: ['tag:cosyee', 'tag:lab'],
+    });
+    expect(document.body.textContent).toContain('添加设备');
   });
 
-  it('后台未登录时提示在内置浏览器里登录', async () => {
-    stub((url) => (url.includes('/api/tailnet/admin') ? { ...admin, loggedIn: false, machines: [] } : overview));
+  it('⋯ 菜单支持行内改名、切换密钥过期与二次确认删除', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    const f = stubFetch((url, init) => {
+      if (url.includes('/api/tailnet/cred')) return credConfigured;
+      if (url.includes('/name') && init?.method === 'POST') return { ok: true };
+      if (url.includes('/key-expiry') && init?.method === 'POST') return { ok: true };
+      if (url.includes('/api/tailnet/devices/d-home') && init?.method === 'DELETE') return { ok: true };
+      return managedList;
+    });
+
     mount(<TailnetPanel open onClose={vi.fn()} />);
     await flush();
-    await click('连接后台');
-    expect(document.body.textContent).toContain('还没有登录 Tailscale 后台');
-    const seen: string[] = [];
-    window.addEventListener('cosyee:browser-open', (e) => { seen.push((e as CustomEvent<{ url: string }>).detail.url); e.preventDefault(); }, { once: true });
-    await click('在内置浏览器里登录');
-    expect(seen).toEqual(['https://login.tailscale.com/admin/machines']);
+
+    // 改名
+    await clickButton('更多操作：home-server');
+    await clickButton('改名');
+    const renameInput = document.body.querySelector<HTMLInputElement>('.cz-tn-dev__rename input')!;
+    await setInputValue(renameInput, 'home-lab');
+    await clickButton('保存');
+    const renameCall = f.mock.calls.find(([u]) => String(u).includes('/api/tailnet/devices/d-home/name'))!;
+    expect(JSON.parse(String(renameCall[1]!.body))).toEqual({ name: 'home-lab' });
+
+    // 关闭密钥过期
+    await clickButton('更多操作：danedemacbook-pro');
+    await clickButton('关闭密钥过期');
+    const expCall = f.mock.calls.find(([u]) => String(u).includes('/api/tailnet/devices/d-mac/key-expiry'))!;
+    expect(JSON.parse(String(expCall[1]!.body))).toEqual({ disabled: true });
+
+    // 删除设备（二次确认）
+    await clickButton('更多操作：home-server');
+    await clickButton('删除设备');
+    expect(document.body.querySelector('.cz-tn-confirm')?.textContent).toContain('home-server');
+    expect(f.mock.calls.some(([u, init]) => String(u).includes('/api/tailnet/devices/d-home') && init?.method === 'DELETE')).toBe(false);
+    await clickButton('确认删除');
+    expect(f.mock.calls.some(([u, init]) => String(u).includes('/api/tailnet/devices/d-home') && init?.method === 'DELETE')).toBe(true);
+  });
+
+  it('底部清理离线超过 30 天设备并提示结果', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    const f = stubFetch((url, init) => {
+      if (url.includes('/api/tailnet/cred')) return credConfigured;
+      if (url.includes('/api/tailnet/devices/prune') && init?.method === 'POST') {
+        return { days: 30, deleted: [{ id: 'd-old', name: 'old-laptop' }], failed: [] };
+      }
+      return managedList;
+    });
+
+    mount(<TailnetPanel open onClose={vi.fn()} />);
+    await flush();
+
+    expect(document.body.textContent).toContain('离线超过 30 天：1 台');
+    await clickButton('清理');
+
+    expect(f.mock.calls.some(([u, init]) => String(u).includes('/api/tailnet/devices/prune?days=30') && init?.method === 'POST')).toBe(true);
+    expect(document.body.textContent).toContain('已清理 1 台离线设备');
+  });
+
+  it('添加设备生成授权密钥并展示命令与二维码', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    const authRes: TailnetAuthKey = {
+      id: 'k1',
+      key: 'tskey-auth-abc123',
+      created: '2026-12-02T00:00:00Z',
+      expires: '2026-12-03T00:00:00Z',
+      tags: ['tag:cosyee'],
+      reusable: false,
+      ephemeral: false,
+      preauthorized: true,
+      command: 'tailscale up --auth-key=tskey-auth-abc123',
+    };
+    const f = stubFetch((url, init) => {
+      if (url.includes('/api/tailnet/cred')) return credConfigured;
+      if (url.includes('/api/tailnet/auth-keys') && init?.method === 'POST') return authRes;
+      return managedList;
+    });
+
+    mount(<TailnetPanel open onClose={vi.fn()} />);
+    await flush();
+
+    await clickButton('添加设备');
+    expect(document.body.textContent).toContain('通过 OAuth 生成的密钥必须带标签');
+    await clickButton('生成授权密钥');
+
+    const call = f.mock.calls.find(([u, init]) => String(u).includes('/api/tailnet/auth-keys') && init?.method === 'POST')!;
+    expect(JSON.parse(String(call[1]!.body))).toEqual({
+      tags: ['tag:cosyee'],
+      reusable: false,
+      preauthorized: true,
+    });
+    expect(document.body.textContent).toContain('tailscale up --auth-key=tskey-auth-abc123');
+    expect(document.body.querySelector('.cz-tn-qr img')?.getAttribute('src')).toMatch(/^data:image\/svg\+xml/);
+  });
+
+  it('接口报错统一在顶部一行显示', async () => {
+    stubFetch((url) => {
+      if (url.includes('/api/tailnet/cred')) return credConfigured;
+      return { status: 500, body: { error: 'OAuth token 校验失败' } };
+    });
+
+    mount(<TailnetPanel open onClose={vi.fn()} />);
+    await flush();
+
+    const alerts = document.body.querySelectorAll('[role="alert"]');
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]!.textContent).toContain('OAuth token 校验失败');
   });
 });

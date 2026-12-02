@@ -56,6 +56,8 @@ export interface ComponentAdapter {
   parts?: {
     /** 只负责发起，后台跑，进度和失败原因体现在 part.job */
     install(partId: string): Promise<void>;
+    /** 等待指定部件的当前安装任务结束（离线 CLI 流式等待用） */
+    wait?(partId: string): Promise<void>;
     setEnabled(partId: string, enabled: boolean): Promise<void>;
     setLevel?(partId: string, level: string): Promise<void>;
     /** 支持登录的部件（如 context7）：查状态、开始登录、取消 */

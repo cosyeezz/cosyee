@@ -47,6 +47,7 @@
     --beam-head: color-mix(in oklab, var(--accent) 45%, #fff);
     --beam-tail: color-mix(in oklab, var(--accent) 70%, transparent);
     --beam-rest: color-mix(in oklab, var(--accent) 22%, var(--border));
+    --inset: rgb(0 0 0 / .16);
     --glow: radial-gradient(60% 50% at 50% 0%, rgb(255 236 214 / .05), transparent 70%);
   }
   :root[data-theme="light"] {
@@ -69,6 +70,7 @@
     --beam-head: color-mix(in oklab, var(--accent) 80%, #fff);
     --beam-tail: color-mix(in oklab, var(--accent) 50%, transparent);
     --beam-rest: color-mix(in oklab, var(--accent) 30%, var(--border));
+    --inset: rgb(60 40 20 / .035);
     --glow: radial-gradient(60% 50% at 50% 0%, rgb(255 255 255 / .9), transparent 70%);
   }
 
@@ -96,7 +98,7 @@
   main { width: 100%; max-width: 580px; min-width: 0; }
 
   /* ───── 头部 ───── */
-  .head { display: flex; align-items: center; gap: 16px; margin-bottom: 32px; }
+  .head { display: flex; align-items: center; gap: 16px; margin-bottom: 30px; }
   .mark {
     flex: none; display: grid; place-items: center; width: 52px; height: 52px; border-radius: 15px;
     background: linear-gradient(180deg, #2a2f38, #15171b);
@@ -111,6 +113,9 @@
     font-size: 13px; font-weight: 600; color: var(--text-2); letter-spacing: .01em;
   }
   h2 .count { color: var(--text-3); font-weight: 500; font-variant-numeric: tabular-nums; }
+  h2 .sp { flex: 1; }
+  .mono { font-family: var(--font-mono); font-size: 12px; }
+  .num { font-variant-numeric: tabular-nums; }
 
   /* ───── 卡片材质：磨砂玻璃 + 聚光 ───── */
   .card {
@@ -152,13 +157,16 @@
   /* ───── 服务器列表 ───── */
   #list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; perspective: 900px; }
   .srv {
-    display: flex; align-items: center; gap: 14px; min-height: 68px; padding: 12px 12px 12px 14px;
-    cursor: pointer; outline: none;
+    display: flex; flex-direction: column; outline: none;
     transform: rotateX(var(--rx, 0deg)) rotateY(var(--ry, 0deg));
     transition: transform 420ms var(--ease-out), border-color .2s, box-shadow .2s, opacity .22s, translate .22s;
   }
+  .srv-row {
+    display: flex; align-items: center; gap: 14px; min-height: 66px; padding: 12px 12px 12px 14px;
+    cursor: pointer; outline: none;
+  }
   .srv.tilting { transition: transform 120ms linear, border-color .2s, box-shadow .2s; }
-  .srv:focus-visible { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 28%, transparent), var(--card-shadow); }
+  .srv:focus-visible, .srv-row:focus-visible { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 28%, transparent), var(--card-shadow); }
   .srv .ico {
     flex: none; display: grid; place-items: center; width: 38px; height: 38px; border-radius: 11px;
     color: var(--text-2); background: var(--bg-hover);
@@ -167,19 +175,20 @@
   .srv .ico svg { width: 18px; height: 18px; }
   .srv .info { flex: 1; min-width: 0; }
   .srv .name { display: flex; align-items: center; gap: 8px; font-weight: 600; line-height: 1.35; }
-  .srv .name span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .srv .name > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .srv .url { color: var(--text-3); font: 12px/1.5 var(--font-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px; }
+  .srv-st { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-3); font-weight: 400; white-space: nowrap; }
   .tag {
     flex: none; font-size: 11px; line-height: 18px; font-weight: 500; padding: 0 7px; border-radius: 999px;
     color: var(--accent); background: color-mix(in srgb, var(--accent) 13%, transparent);
   }
   .srv .srv-acts { flex: none; display: flex; align-items: center; gap: 2px; }
   .srv .edit, .srv .del {
-    display: grid; place-items: center; width: 32px; height: 32px; border: 0; border-radius: 9px; padding: 0;
+    display: grid; place-items: center; width: 30px; height: 30px; border: 0; border-radius: 9px; padding: 0;
     background: none; color: var(--text-3); cursor: pointer; opacity: 0; transition: opacity .15s, background-color .15s, color .15s;
   }
-  .srv:hover .edit, .srv:focus-within .edit,
-  .srv:hover .del, .srv:focus-within .del { opacity: 1; }
+  .srv-row:hover .edit, .srv-row:focus-within .edit,
+  .srv-row:hover .del, .srv-row:focus-within .del { opacity: 1; }
   .srv .edit:hover { color: var(--text); background: var(--bg-hover); }
   .srv .del:hover { color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); }
   .srv .rename-input {
@@ -188,9 +197,9 @@
     background: var(--bg-input); border: 1px solid var(--accent); border-radius: var(--r-sm);
     box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
   }
-  .srv.editing { cursor: default; }
-  .srv .go { display: grid; place-items: center; width: 24px; color: var(--text-3); transition: color .2s, translate .3s var(--ease-out); }
-  .srv:hover .go { color: var(--text); translate: 2px 0; }
+  .srv.editing .srv-row { cursor: default; }
+  .srv .go { display: grid; place-items: center; width: 20px; color: var(--text-3); transition: color .2s, translate .3s var(--ease-out); }
+  .srv-row:hover .go { color: var(--text); translate: 2px 0; }
   .srv.busy .go .chev, .srv:not(.busy) .go .spin { display: none; }
   .srv.failed { border-color: color-mix(in srgb, var(--danger) 45%, var(--card-edge)); }
   .srv.leaving { opacity: 0; translate: 0 -4px; }
@@ -237,9 +246,17 @@
   .btn.ghost { background: none; border-color: transparent; box-shadow: none; color: var(--text-2); }
   .btn.ghost:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
   .btn.danger:hover:not(:disabled) { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, var(--border-strong)); }
+  .btn.sm { height: 26px; padding: 0 10px; font-size: 12px; border-radius: 8px; }
   .btn:disabled { opacity: .4; cursor: default; box-shadow: none; }
   .btn svg { width: 15px; height: 15px; }
+  .btn.sm svg { width: 14px; height: 14px; }
   .actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--text-3); flex: none; display: inline-block; }
+  .dot.ok { background: var(--ok); }
+  .dot.warn { background: var(--warn); }
+  .dot.off { background: none; box-shadow: inset 0 0 0 1.5px var(--text-3); }
+  .dot.breathe { box-shadow: 0 0 0 0 color-mix(in srgb, var(--ok) 50%, transparent); animation: breathe 2.4s ease-in-out infinite; }
+  @keyframes breathe { 50% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--ok) 0%, transparent), 0 0 0 2px color-mix(in srgb, var(--ok) 25%, transparent); } }
 
   input[type=text] {
     width: 100%; height: 40px; padding: 0 13px; font: inherit; color: var(--text);
@@ -266,18 +283,20 @@
 
   /* ───── 添加服务器：按钮原位展开成表单，关闭时原路收回 ───── */
   #adder { margin-top: 8px; overflow: hidden; }
+  #adder:not(.open) {
+    background: none; border: 1px dashed var(--border-strong); box-shadow: none;
+    -webkit-backdrop-filter: none; backdrop-filter: none;
+  }
+  #adder:not(.open):hover { border-color: var(--text-3); }
   #adder.card { transition: border-color .2s; }
   .adder-open {
-    display: flex; align-items: center; gap: 10px; width: 100%; height: 50px; padding: 0 16px;
-    border: 0; background: none; font: inherit; color: var(--text-2); cursor: pointer; text-align: left;
+    display: flex; align-items: center; gap: 10px; width: 100%; height: 46px; padding: 0 16px;
+    border: 0; background: none; font: 13px/1.4 var(--font-sans); color: var(--text-3); cursor: pointer; text-align: left;
     transition: color .15s;
   }
   .adder-open:hover { color: var(--text); }
-  .adder-open .plus {
-    display: grid; place-items: center; width: 24px; height: 24px; border-radius: 8px;
-    background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent);
-  }
-  .adder-open .plus svg { width: 14px; height: 14px; stroke-width: 2; }
+  .adder-open .plus { display: grid; place-items: center; width: 18px; height: 18px; color: currentColor; }
+  .adder-open .plus svg { width: 16px; height: 16px; }
   .adder-open kbd { margin-left: auto; opacity: .8; }
   #add { display: none; padding: 16px; gap: 10px; flex-direction: column; }
   #adder.open .adder-open { display: none; }
@@ -471,11 +490,7 @@
   #t-actions:not(:has(> .btn:not([hidden]))) { display: none; }
   .t-log-btn { height: 28px; padding: 0 8px; font-size: 12px; color: var(--text-3); }
   .t-log-btn svg { width: 13px; height: 13px; }
-  /* 组件列表：一张卡片，一行一个组件（约 40px），行间 1px 分隔线；展开区只在有日志 / 确认 / 错误时出现 */
-  #comp-card { padding: 2px 0; }
-  .comp-off { margin: 0; padding: 11px 16px; font-size: 12.5px; color: var(--text-3); }
-  .comp-off.warn { color: var(--warn); }
-  .comp-item:not([hidden]) ~ .comp-item, .comp-off:not([hidden]) + #comp-list .comp-item:first-child { border-top: 1px solid var(--border); }
+  /* 旧组件列表规则已由 .groups / .comp 取代 */
   .comp-row { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 4px 8px 4px 14px; }
   .comp-ico { flex: none; display: grid; place-items: center; width: 20px; height: 20px; color: var(--text-3); transition: color .15s; }
   .comp-item.busy .comp-ico { color: var(--accent); }
@@ -846,50 +861,187 @@
   .bdg.priv { color: var(--warn); background: color-mix(in srgb, var(--warn) 13%, transparent); box-shadow: none; }
   .bdg.ok { color: var(--ok); background: color-mix(in srgb, var(--ok) 13%, transparent); box-shadow: none; }
 
-  /* ───── 本机卡片的附加部分 ───── */
-  #l-mode:not(:empty) + #l-src + .divider { margin: 14px 0; }
-  #l-mode:empty + #l-src + .divider { display: none; }
-  .toggle .tx { min-width: 0; }
-  .toggle .tx small { display: block; margin-top: 2px; font-size: 12px; line-height: 1.55; color: var(--text-3); }
-  .toggle.stacked { border-top: 1px solid var(--border); }
-  .sub-hint.info { color: var(--accent); }
-  .sub-hint.is-clamp { overflow: hidden; }
-
   /* ───── 服务器条目的「管理」按钮与展开面板 ───── */
   .srv .mgr-btn {
-    display: inline-flex; align-items: center; gap: 5px; height: 30px; margin-right: 2px; padding: 0 10px; cursor: pointer;
-    font: 500 12.5px/1 var(--font-sans); color: var(--text-2); white-space: nowrap;
-    background: none; border: 1px solid var(--border); border-radius: 9px;
+    display: inline-flex; align-items: center; gap: 6px; height: 30px; margin-right: 2px; padding: 0 11px; cursor: pointer;
+    font: 500 13px/1 var(--font-sans); color: var(--text-2); white-space: nowrap;
+    background: none; border: 1px solid transparent; border-radius: 9px;
     transition: background-color .15s, border-color .15s, color .15s, transform .15s var(--ease-out);
   }
-  .srv .mgr-btn svg { width: 14px; height: 14px; }
-  .srv .mgr-btn:hover { color: var(--text); background: var(--bg-hover); border-color: var(--border-strong); }
+  .srv .mgr-btn svg { width: 15px; height: 15px; }
+  .srv .mgr-btn:hover { color: var(--text); background: var(--bg-hover); }
   .srv .mgr-btn:active { transform: scale(.96); }
-  .srv .mgr-btn[aria-expanded="true"] { color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); border-color: color-mix(in srgb, var(--accent) 34%, transparent); }
-  .mgr {
-    display: grid; grid-template-rows: 1fr; margin-top: -8px; opacity: 1;
-    transition: grid-template-rows 220ms var(--ease-out), opacity 220ms var(--ease-out);
+  .srv.open .mgr-btn, .srv .mgr-btn[aria-expanded="true"] {
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 10%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 28%, transparent);
   }
-  @starting-style { .mgr { grid-template-rows: 0fr; opacity: 0; } }
-  .mgr.is-leaving { grid-template-rows: 0fr; opacity: 0; pointer-events: none; }
-  .mgr-in { min-height: 0; overflow: hidden; }
-  .mgr-card { margin: 6px 0 2px; padding: 14px 16px; cursor: default; }
-  .mgr-line { display: flex; align-items: flex-start; gap: 10px; margin: 0; padding: 2px 0; font-size: 12.5px; line-height: 1.65; color: var(--text-3); }
-  .mgr-line > svg { margin-top: 3px; color: var(--warn); }
-  .mgr-line > span { flex: 1; min-width: 0; }
-  .mgr-line .spin { flex: none; width: 14px; height: 14px; margin-top: 3px; }
-  .mgr-line .btn { flex: none; height: 28px; padding: 0 10px; font-size: 12px; }
-  .mgr .local-head .t b .hn { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding-block: 1px 2px; line-height: 1.35; }
-  .mgr .local-head .t b { flex-wrap: nowrap; }
-  .mgr-acts { margin-top: 12px; }
-  .mgr-acts:not(:has(> .btn:not([hidden]))) { display: none; }
-  .mgr-acts .btn { transition: opacity .16s var(--ease-out), transform .16s var(--ease-out), background .15s var(--ease), color .15s var(--ease); }
-  @starting-style { .mgr-acts .btn { opacity: 0; transform: scale(.96); } }
-  .mgr .toggle { padding: 12px 0 0; }
-  .mgr .divider { margin: 14px 0; }
-  .mgr .local-msg { margin: 12px 0 0; }
-  .mgr .local-log { margin: 12px 0 0; }
-  .mgr-sec { margin: 0 0 8px; font-size: 11.5px; line-height: 1.4; color: var(--text-3); }
+  .mgr-fold {
+    display: grid; grid-template-rows: 1fr; opacity: 1;
+    transition: grid-template-rows .34s var(--ease-out), opacity .22s var(--ease-out);
+  }
+  @starting-style { .mgr-fold { grid-template-rows: 0fr; opacity: 0; } }
+  .mgr-fold.is-leaving { grid-template-rows: 0fr; opacity: 0; pointer-events: none; }
+  .mgr-fold > div { min-height: 0; overflow: hidden; }
+  .mg { padding: 2px 14px 14px; cursor: default; }
+  .mg-in { border-radius: 12px; background: var(--inset); padding: 4px 14px; }
+  .mg-row { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 6px 0; font-size: 13px; color: var(--text-2); }
+  .mg-row + .mg-row { border-top: 1px solid color-mix(in srgb, var(--border) 70%, transparent); }
+  .mg-row .lbl { flex: 1; min-width: 0; }
+  .mg-row .lbl b { display: block; color: var(--text); font-weight: 600; line-height: 1.35; }
+  .mg-row .lbl small { display: block; color: var(--text-3); font-size: 12px; line-height: 1.45; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .mg-row .lbl small.ok { color: var(--ok); }
+  .mg-row .lbl small.up { color: var(--accent); }
+  .mg-row .lbl small.warn { color: var(--warn); }
+  .mg-row-acts { flex: none; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .mg-note { display: flex; gap: 8px; align-items: center; font-size: 12px; color: var(--text-3); padding: 12px 2px; }
+  .mg-note .spin, .mg-note .dot { flex: none; }
+  .mg-note .spin { width: 13px; height: 13px; }
+  .mg-note > span:not(.dot):not(.spin) { flex: 1; min-width: 0; }
+  .mg-seg { padding: 2px; border-radius: 9px; background: var(--inset); box-shadow: inset 0 0 0 1px var(--border); border: 0; }
+  .mg-seg button { height: 24px; padding: 0 12px; font-size: 12px; border-radius: 7px; gap: 5px; }
+  .mg-seg button svg { display: none; }
+  .mg-seg .seg-pill { border-radius: 7px; }
+  .mg-link {
+    display: inline-flex; align-items: center; gap: 4px; padding: 4px 6px; border: 0; border-radius: 7px;
+    background: none; color: var(--text-3); font: 12px/1 var(--font-sans); cursor: pointer;
+    transition: color .15s, background-color .15s;
+  }
+  .mg-link:hover { color: var(--text); background: var(--bg-hover); }
+  .mg-link svg { width: 14px; height: 14px; }
+  .mg-src-wrap { padding: 0 0 10px; }
+  .mg-src-wrap .src-box { margin-top: 2px; }
+  .mg-in .sub-hint { margin: 0 0 8px; }
+  .mg-in .local-msg { margin: 4px 0 8px; }
+  .mg-in .local-log { margin: 4px 0 10px; }
+  .mg-row input[type=checkbox][role=switch] {
+    appearance: none; flex: none; position: relative; width: 34px; height: 20px; margin: 0; border-radius: 999px; cursor: pointer;
+    background: var(--border-strong); transition: background-color .2s var(--ease);
+  }
+  .mg-row input[type=checkbox][role=switch]::after {
+    content: ''; position: absolute; top: 3px; left: 3px; width: 14px; height: 14px; border-radius: 50%;
+    background: #fff; transition: translate .25s var(--spring);
+  }
+  .mg-row input[type=checkbox][role=switch]:checked { background: var(--accent); }
+  .mg-row input[type=checkbox][role=switch]:checked::after { translate: 14px 0; }
+  .mg-row input[type=checkbox][role=switch]:disabled { opacity: .45; cursor: default; }
+
+  /* ───── 组件 · 分组清单（方向 1） ───── */
+  .groups { padding: 6px; }
+  .grp { border-radius: 10px; }
+  .grp + .grp { margin-top: 2px; }
+  .fold-hd {
+    display: flex; align-items: center; gap: 12px; padding: 10px 10px; border-radius: 10px;
+    cursor: pointer; user-select: none; transition: background .15s;
+  }
+  .fold-hd:hover { background: var(--bg-hover); }
+  .grp.open > .fold-hd {
+    background: color-mix(in srgb, var(--accent) 6%, transparent);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 14%, transparent);
+  }
+  .fold-hd .chev { transition: rotate .3s var(--ease-out); color: var(--text-3); flex: none; }
+  .open > .fold-hd .chev { rotate: 90deg; }
+  .grp > .fold, .ts-peers > .fold {
+    display: grid; grid-template-rows: 0fr; opacity: 1;
+    transition: grid-template-rows .34s var(--ease-out);
+  }
+  .grp > .fold > div, .ts-peers > .fold > div { overflow: hidden; min-height: 0; }
+  .grp.open > .fold, .ts-peers.open > .fold { grid-template-rows: 1fr; }
+  .gico { width: 26px; height: 26px; border-radius: 8px; display: grid; place-items: center; flex: none; color: #fff; }
+  .gico svg { width: 15px; height: 15px; }
+  .g-a { background: linear-gradient(180deg, #7a6ff0, #5b50d6); }
+  .g-r { background: linear-gradient(180deg, #3fb6a8, #23917f); }
+  .g-c { background: linear-gradient(180deg, #e0914a, #c06f2a); }
+  .g-p { background: linear-gradient(180deg, #5a9be8, #3a78c8); }
+  .gname { font-weight: 600; font-size: 13.5px; white-space: nowrap; }
+  .gname small { color: var(--text-3); font-weight: 400; margin-left: 6px; font-size: 12px; }
+  .gsum { flex: 1; min-width: 0; display: flex; gap: 6px; justify-content: flex-end; align-items: center; }
+  .groups .chip, .parts .chip {
+    display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 9px; border-radius: 999px;
+    font-size: 12px; font-weight: 400; color: var(--text-2); white-space: nowrap; border: 0;
+    background: var(--glass-fill); box-shadow: inset 0 1px 0 var(--glass-hi), inset 0 0 0 1px var(--glass-edge);
+  }
+  .groups .chip.dash, .parts .chip.dash { background: none; box-shadow: none; border: 1px dashed var(--border-strong); color: var(--text-3); }
+  .groups .chip.warn, .parts .chip.warn { color: var(--warn); }
+  .parts .part-chip { cursor: pointer; font-family: var(--font-sans); transition: background .15s, border-color .15s, color .15s; }
+  .parts .part-chip:hover { color: var(--text); }
+  .parts .part-chip.sel { color: var(--text); box-shadow: inset 0 1px 0 var(--glass-hi), inset 0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent); }
+  .minibar { display: flex; width: 64px; height: 4px; border-radius: 2px; overflow: hidden; background: var(--border); gap: 1px; flex: none; }
+  .minibar i { display: block; height: 100%; }
+  .minibar .a { background: var(--ok); }
+  .minibar .b { background: var(--warn); }
+  .comps { padding: 4px 0 6px 48px; }
+  .comp { display: grid; grid-template-columns: minmax(0, 1fr) 96px 92px 64px; align-items: center; gap: 8px; min-height: 38px; font-size: 13px; padding-right: 8px; }
+  .comp .cn { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .comp .cv { color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .comp .cs {
+    font: 12px/1.4 var(--font-sans); color: var(--text-3); display: inline-flex; align-items: center; gap: 6px;
+    border: 0; background: none; padding: 2px 0; cursor: pointer; text-align: left; white-space: nowrap;
+  }
+  .comp .cs:hover { color: var(--text-2); }
+  .comp .cs.up { color: var(--warn); }
+  .comp .ca { justify-self: end; display: inline-flex; align-items: center; gap: 2px; }
+  .comp .ca .icon-btn { width: 28px; height: 28px; }
+  .comp .ca .icon-btn svg { width: 15px; height: 15px; }
+  .sk-wrap { padding: 8px 8px 8px 0; }
+  .sk-line {
+    height: 10px; border-radius: 5px; margin: 10px 0;
+    background: linear-gradient(90deg, var(--bg-hover), color-mix(in srgb, var(--bg-hover) 40%, transparent), var(--bg-hover));
+    background-size: 200% 100%; animation: shimmer 1.2s linear infinite;
+  }
+  @keyframes shimmer { to { background-position: -200% 0; } }
+  .comp-empty { padding: 10px 0; font-size: 12px; color: var(--text-3); }
+  .comp-empty.error { color: var(--danger); }
+  .parts { margin: 2px 8px 8px 0; padding: 8px 10px; border-radius: 10px; background: var(--inset); display: flex; flex-direction: column; gap: 8px; }
+  .parts-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .part-detail { border-top: 1px solid color-mix(in srgb, var(--border) 70%, transparent); padding-top: 8px; }
+  .comp-item .comp-more { padding: 0 8px 8px 0; }
+  .comp-item .comp-gh { padding: 2px 8px 8px 0; }
+  .comp-item .comp-parts-in { padding: 2px 8px 8px 0; }
+
+  /* ───── Tailscale 统一卡 ───── */
+  .ts-top { display: flex; align-items: center; gap: 14px; padding: 14px; }
+  .ts-logo {
+    width: 38px; height: 38px; border-radius: 11px; display: grid; place-items: center; flex: none;
+    background: var(--bg-hover); box-shadow: inset 0 1px 0 var(--card-hi), inset 0 0 0 1px var(--card-edge);
+  }
+  .ts-dots { display: grid; grid-template-columns: repeat(3, 5px); gap: 3px; }
+  .ts-dots i { width: 5px; height: 5px; border-radius: 50%; background: var(--text-3); opacity: .35; }
+  .ts-dots i.o { opacity: 1; background: var(--text); }
+  .ts-top .info { flex: 1; min-width: 0; }
+  .ts-top .nm { display: flex; align-items: center; gap: 8px; font-weight: 600; line-height: 1.35; flex-wrap: wrap; }
+  .ts-top .st { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-3); font-weight: 400; }
+  .ts-top .url { color: var(--text-3); font: 12px/1.5 var(--font-mono); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ts-acts { flex: none; display: flex; align-items: center; gap: 6px; }
+  .ts-err { padding: 0 14px 12px; font-size: 12px; color: var(--danger); overflow-wrap: anywhere; }
+  .ts-auth {
+    margin: 0 14px 12px; padding: 10px 12px; border-radius: var(--r-md);
+    background: color-mix(in srgb, var(--accent) 9%, var(--bg-elev));
+    border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border));
+  }
+  .ts-auth a { display: block; font: 12px/1.5 var(--font-mono); color: var(--accent); text-decoration: none; word-break: break-all; }
+  .ts-auth a:hover { text-decoration: underline; text-underline-offset: 3px; }
+  .ts-peers { border-top: 1px solid color-mix(in srgb, var(--border) 70%, transparent); }
+  .ts-peers > .fold-hd { border-radius: 0 0 var(--r-lg) var(--r-lg); padding: 12px 14px; font-size: 13px; color: var(--text-2); }
+  .ts-peers.open > .fold-hd { background: none; box-shadow: none; }
+  .stack { display: flex; flex: none; }
+  .stack span {
+    width: 20px; height: 20px; border-radius: 50%; display: grid; place-items: center;
+    font-size: 10px; font-weight: 600; margin-left: -5px;
+    background: var(--bg-hover); color: var(--text-2); box-shadow: 0 0 0 2px var(--bg-elev);
+  }
+  .stack span:first-child { margin-left: 0; }
+  .peer-list { padding-bottom: 8px; }
+  .peer { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 0 14px; font-size: 13px; }
+  .peer .pn { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 8px; overflow: hidden; }
+  .peer .pn b { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .peer .pn .mono { color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex-shrink: 0; }
+  .peer .os { color: var(--text-3); font-size: 12px; width: 52px; flex: none; }
+  .peer.offline { color: var(--text-3); }
+  .added { font-size: 12px; color: var(--text-3); display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 4px; flex: none; white-space: nowrap; }
+  .added svg { width: 13px; height: 13px; }
+  .peer .btn.sm svg { width: 13px; height: 13px; }
+  .peer-empty { padding: 8px 14px; font-size: 12px; color: var(--text-3); }
 
   /* ───── GitHub CLI 账号与设备码登录 ───── */
   .gh { display: flex; flex-direction: column; min-width: 0; }
@@ -1007,22 +1159,33 @@
   .dp-foot-hint .mid { font-size: 11.5px; color: var(--text-2); }
 
   @media (max-width: 520px) {
-    .checks, .checks.two { grid-template-columns: 1fr; }
-    .local-head { flex-wrap: wrap; }
-    .comp-acts { flex: 1 1 100%; }
-    /* 换到单独一行后，无边框按钮的内边距会让文字看起来缩进了一截：往左抵掉 */
-    #local .comp-acts > .btn.ghost:first-child { margin-left: -9px; padding-left: 9px; padding-right: 9px; }
     .head { margin-bottom: 24px; }
     .adder-open kbd { display: none; }
     .src-grid { grid-template-columns: minmax(0, 1fr); }
-    .mgr .local-head { flex-wrap: nowrap; }
-    .mgr-card { padding: 12px; }
-    .srv { gap: 10px; }
-    .srv .mgr-btn { width: 32px; height: 32px; padding: 0; justify-content: center; }
+    .srv-row { gap: 10px; padding: 10px 10px 10px 12px; }
+    .srv-row:not(:hover):not(:focus-within) .edit,
+    .srv-row:not(:hover):not(:focus-within) .del { width: 0; overflow: hidden; }
+    .srv .mgr-btn { width: 30px; height: 30px; padding: 0; justify-content: center; }
     .srv .mgr-btn span { display: none; }
-    .comp-gh { padding-left: 14px; padding-right: 14px; }
-    .comp-parts-in { padding-left: 14px; padding-right: 14px; }
+    .mg { padding: 2px 10px 10px; }
+    .mg-in { padding: 4px 10px; }
+    .mg-row { flex-wrap: wrap; gap: 8px; }
+    .comps { padding: 4px 0 6px 10px; }
+    .comp { grid-template-columns: minmax(0, 1fr) auto auto; gap: 6px; padding-right: 6px; }
+    .comp .cv { display: none; }
+    .minibar { display: none; }
+    .fold-hd { gap: 8px; padding: 10px 8px; }
+    .gname { font-size: 13px; }
+    .ts-top { gap: 10px; padding: 12px; }
+    .peer { gap: 8px; padding: 0 12px; }
+    .peer .os { display: none; }
+    .peer .pn { flex-direction: column; gap: 1px; }
+    .comp-gh { padding-left: 0; padding-right: 6px; }
+    .comp-parts-in { padding-left: 0; padding-right: 6px; }
     .gh-code { font-size: 22px; letter-spacing: .08em; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation: none !important; transition: none !important; }
   }
 </style>
 </head>
@@ -1065,6 +1228,11 @@
   <symbol id="i-windows" viewBox="0 0 24 24"><path d="m4 6.3 6.500-.9v6.100H4V6.300ZM13 5l7-1v7.500h-7V5ZM4 13.500h6.500v6.100L4 18.700v-5.200ZM13 13.500h7V21l-7-1v-6.500Z"/></symbol>
   <symbol id="i-apple" viewBox="0 0 24 24"><path d="M12 8.4c-.9 0-2.100-1-3.900-1C5.600 7.400 4 9.600 4 12.600 4 16.300 6.600 21 8.800 21c1.100 0 1.800-.8 3.200-.8s2.100.8 3.200.8c1.800 0 3.600-3 4.300-5-1.900-.8-3-2.200-3-4.100 0-1.600.8-2.800 2.100-3.700-.9-1.1-2.100-1.700-3.400-1.700-1.600 0-2.200 1.9-3.200 1.9ZM12 8c-.1-2.4 1.700-4.600 4-5"/></symbol>
   <symbol id="i-linux" viewBox="0 0 24 24"><path d="M8.8 19.6c-1.700 1-3.900 1-4.300-.2-.3-.9.700-1.600 1-2.900.4-1.700 1.700-3.100 2.400-4.700.5-1.200.4-2.900.4-4.3C8.300 5 9.700 3.500 12 3.500S15.700 5 15.700 7.500c0 1.4-.1 3.100.4 4.300.7 1.600 2 3 2.4 4.7.3 1.3 1.3 2 1 2.900-.4 1.2-2.600 1.2-4.3.2-1.8-.6-4.600-.6-6.4 0ZM10.3 7.8h.01M13.7 7.8h.01M10.3 10.2l1.7 1.100 1.7-1.100"/></symbol>
+  <symbol id="i-term" viewBox="0 0 24 24"><path d="m5 8 4 4-4 4M12 17h7"/></symbol>
+  <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 3 5 14h6l-1 7 8-11h-6z"/></symbol>
+  <symbol id="i-wrench" viewBox="0 0 24 24"><path d="M14.5 6.5a4 4 0 0 0-5.3 5.3L4 17l3 3 5.2-5.2a4 4 0 0 0 5.3-5.3l-2.4 2.4-2.6-.6-.6-2.6z"/></symbol>
+  <symbol id="i-box" viewBox="0 0 24 24"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9z"/><path d="M4 7.5 12 12l8-4.5M12 12v9"/></symbol>
+  <symbol id="i-log" viewBox="0 0 24 24"><path d="M7 4h7l4 4v12H7zM14 4v4h4M10 13h5M10 16h5"/></symbol>
 </svg>
 <main>
   <header class="head enter" style="--i:0">
@@ -1125,118 +1293,37 @@
   </section>
 
   <section id="components" class="enter" style="--i:2" hidden aria-labelledby="h-components">
-    <h2 id="h-components">组件</h2>
-    <div class="card" id="comp-card" hidden>
-      <p class="comp-off" id="comp-off" hidden></p>
-      <div id="comp-list"></div>
-    </div>
-    <div class="card spot sub-card" id="tailnet-card" hidden>
-      <span class="beam" aria-hidden="true"></span>
-      <div class="local-head">
-        <span class="ico"><svg class="i"><use href="#i-shield"/></svg></span>
-        <div class="t"><b>内置 Tailscale<span class="pill sm" id="t-pill"><i></i><span>检查中</span></span></b><small class="ver" id="t-ver" hidden></small></div>
-        <div class="comp-acts">
-          <button type="button" class="btn ghost" id="t-check-btn"><svg class="i"><use href="#i-refresh"/></svg>检查更新</button>
-          <button type="button" class="btn primary" id="t-install-btn" hidden><svg class="i"><use href="#i-down"/></svg><span>安装</span></button>
-        </div>
-      </div>
-      <p class="t-self-line" id="t-self-line" hidden></p>
-      <div class="t-peers" id="t-peers" hidden>
-        <div class="t-peers-head">
-          <button type="button" class="t-peers-toggle" id="t-peers-toggle" aria-expanded="true" aria-controls="t-peers-body">
-            <svg class="i t-peers-chev"><use href="#i-chev"/></svg>
-            <span>设备</span>
-            <span class="t-peers-count" id="t-peers-count"></span>
-          </button>
-          <button type="button" class="btn ghost t-peers-refresh" id="t-peers-refresh" title="刷新设备列表" aria-label="刷新设备列表"><svg class="i"><use href="#i-refresh"/></svg></button>
-        </div>
-        <div id="t-peers-body">
-          <div class="t-peers-msg" id="t-peers-msg" hidden></div>
-          <div class="t-peers-list" id="t-peers-list" hidden></div>
-        </div>
-      </div>
-      <div class="sub-banner" id="t-restart-banner" role="status" hidden>
-        <p>重启客户端后生效。</p>
-        <button type="button" class="btn primary" id="t-relaunch-btn"><svg class="i"><use href="#i-refresh"/></svg>立即重启</button>
-      </div>
-      <div class="auth-box" id="t-auth" hidden>
-        <div class="auth-head">
-          <span>在浏览器打开链接完成登录：</span>
-          <button type="button" class="btn ghost auth-copy" id="t-auth-copy"><svg class="i"><use href="#i-copy"/></svg><span>复制链接</span></button>
-        </div>
-        <a id="t-auth-link" href="#" target="_blank" rel="noopener noreferrer"></a>
-      </div>
-      <div class="actions" id="t-actions">
-        <button type="button" class="btn primary" id="t-enable-btn" hidden><svg class="i"><use href="#i-play"/></svg>启用</button>
-        <button type="button" class="btn primary" id="t-login-btn" hidden><svg class="i"><use href="#i-login"/></svg>登录</button>
-        <button type="button" class="btn" id="t-logout-btn" hidden><svg class="i"><use href="#i-logout"/></svg>退出登录</button>
-        <button type="button" class="btn" id="t-restart-btn" hidden><svg class="i"><use href="#i-refresh"/></svg>重启组件</button>
-        <button type="button" class="btn danger" id="t-uninstall-btn" hidden><svg class="i"><use href="#i-trash"/></svg>卸载</button>
-        <button type="button" class="btn ghost t-log-btn" id="t-log-btn" hidden><svg class="i"><use href="#i-file"/></svg>日志</button>
-      </div>
-      <div id="t-toggle-wrap" hidden>
-        <div class="divider"></div>
-        <label class="toggle"><span>启用内置 Tailscale</span><input type="checkbox" role="switch" id="t-enabled"></label>
-      </div>
-      <div class="t-sys" id="t-sys" hidden>
-        <div class="divider"></div>
-        <div class="t-sys-head">
-          <b>系统级 Tailscale</b>
-          <span class="pill sm" id="ts-pill"><i></i><span>未安装</span></span>
-          <small class="ver" id="ts-ver" hidden></small>
-        </div>
-        <p class="t-sys-desc" id="ts-desc">替代官方客户端：本机 ssh、浏览器、远程桌面等所有程序都走 tailnet，本机只保留一个节点。安装或更新需要一次管理员授权。</p>
-        <p class="t-self-line" id="ts-self" hidden></p>
-        <div class="sub-hint warn" id="ts-warn"></div>
-        <div class="actions">
-          <button type="button" class="btn primary" id="ts-install-btn" hidden><svg class="i"><use href="#i-down"/></svg><span>安装</span></button>
-          <button type="button" class="btn primary" id="ts-login-btn" hidden><svg class="i"><use href="#i-login"/></svg>登录</button>
-          <button type="button" class="btn danger" id="ts-uninstall-btn" hidden><svg class="i"><use href="#i-trash"/></svg>卸载</button>
-        </div>
-      </div>
-      <div class="sub-confirm" id="t-confirm" role="alert" hidden>
-        <div class="confirm-body">
-          <p id="t-confirm-text"></p>
-          <label class="confirm-opt" id="t-confirm-opt" hidden><input type="checkbox" id="t-keep-state" checked><span>保留登录状态</span></label>
-        </div>
-        <div class="actions">
-          <button type="button" class="btn danger" id="t-confirm-ok">确认</button>
-          <button type="button" class="btn ghost" id="t-confirm-cancel">取消</button>
-        </div>
-      </div>
-      <div class="sub-hint" id="t-hint"></div>
-      <div class="local-msg" id="t-msg" role="status" aria-live="polite"></div>
-      <pre class="local-log" id="t-log"></pre>
-    </div>
+    <h2 id="h-components">组件 <span class="count">本机</span><span class="sp"></span><button type="button" class="btn sm ghost" id="comp-check-all"><svg class="i"><use href="#i-refresh"/></svg>全部检查</button></h2>
+    <div class="card groups" id="comp-groups"></div>
   </section>
 
-  <section id="local" class="enter" style="--i:3" hidden aria-labelledby="h-local">
-    <h2 id="h-local">本机服务</h2>
-    <div class="card spot" id="local-card">
-      <span class="beam" aria-hidden="true"></span>
-      <div id="l-mode"></div>
-      <div id="l-src"></div>
-      <div class="divider"></div>
-      <div class="local-head">
-        <span class="ico"><svg class="i"><use href="#i-cpu"/></svg></span>
-        <div class="t"><b>Cosyee 服务端<span class="pill sm" id="l-run"><i></i><span>检查中</span></span></b><small class="ver" id="cp-server-ver">…</small></div>
-        <div class="comp-acts">
-          <button type="button" class="btn ghost" id="cp-server-check"><svg class="i"><use href="#i-refresh"/></svg>检查更新</button>
-          <button type="button" class="btn primary" id="cp-server-update" hidden><svg class="i"><use href="#i-down"/></svg><span>更新</span></button>
+  <section id="tailscale" class="enter" style="--i:3" hidden aria-labelledby="h-tailscale">
+    <h2 id="h-tailscale">Tailscale</h2>
+    <div class="card" id="ts-card">
+      <div class="ts-top">
+        <div class="ts-logo" aria-hidden="true"><div class="ts-dots"><i class="o"></i><i class="o"></i><i class="o"></i><i></i><i class="o"></i><i></i><i></i><i class="o"></i><i></i></div></div>
+        <div class="info">
+          <div class="nm" id="ts-title">Tailscale</div>
+          <div class="url" id="ts-sub"></div>
         </div>
+        <div class="ts-acts" id="ts-acts"></div>
       </div>
-      <div class="sub-hint" id="cp-server-note"></div>
-      <p class="local-addr" id="l-addr" hidden>正在运行 · <a href="#" id="l-link">http://127.0.0.1:7878</a></p>
-      <div class="actions svc-actions" id="l-actions">
-        <button type="button" class="btn primary" id="l-start"><svg class="i"><use href="#i-play"/></svg>启动</button>
-        <button type="button" class="btn" id="l-open"><svg class="i"><use href="#i-open"/></svg>打开</button>
-        <button type="button" class="btn danger" id="l-stop"><svg class="i"><use href="#i-stop"/></svg>停止</button>
+      <div class="ts-err" id="ts-err" hidden></div>
+      <div class="ts-auth" id="ts-auth" hidden>
+        <div class="auth-head">
+          <span>在浏览器打开链接完成登录：</span>
+          <button type="button" class="btn sm ghost" id="ts-auth-copy"><svg class="i"><use href="#i-copy"/></svg><span>复制链接</span></button>
+        </div>
+        <a id="ts-auth-link" href="#" target="_blank" rel="noopener noreferrer"></a>
       </div>
-      <div class="divider"></div>
-      <label class="toggle"><span>允许手机和其它电脑通过 Tailscale 连接（启动时生效）</span><input type="checkbox" role="switch" id="l-tailnet"></label>
-      <label class="toggle stacked" id="l-remote-row" hidden><span class="tx">允许远程管理<small id="l-remote-desc">开启后这台电脑开机自动运行一个小的管理程序，tailnet 里的其他设备可以远程启停服务</small></span><input type="checkbox" role="switch" id="l-remote" aria-describedby="l-remote-desc"></label>
-      <div id="local-msg" role="status" aria-live="polite"></div>
-      <pre id="local-log"></pre>
+      <div class="ts-peers" id="ts-peers" hidden>
+        <div class="fold-hd" id="ts-peers-hd" role="button" tabindex="0" aria-expanded="false">
+          <span style="flex:1">内网机器 <span class="num" id="ts-peers-stat" style="color:var(--text-3)"></span></span>
+          <span class="stack" id="ts-peers-stack"></span>
+          <svg class="i chev"><use href="#i-chev"/></svg>
+        </div>
+        <div class="fold"><div class="peer-list" id="ts-peer-list"></div></div>
+      </div>
     </div>
   </section>
 
@@ -3135,11 +3222,29 @@
     return promise;
   }
 
-  // ── 远程管理面板：展开在服务器条目下面 ──
+  // ── 统一服务端管理面板（本机 + 远程，数据源可替换） ──
+  var LTAIL = 'cosyee.local.tailnet', LOCAL_URL = 'http://127.0.0.1:7878';
+  var localRunning = false;
+  var localSupported = false;
+
+  function syncLocalBadge() {
+    var ul = $('list');
+    if (!ul) return;
+    Array.prototype.forEach.call(ul.querySelectorAll('.srv'), function (li) {
+      var stEl = li.querySelector('.srv-st');
+      if (!stEl) return;
+      stEl.hidden = !localRunning;
+    });
+  }
   function syncMgrButtons() {
-    Array.prototype.forEach.call($('list').querySelectorAll('.mgr-btn'), function (b) {
-      var p = mgrPanels[b.closest('.srv').dataset.id];
-      b.setAttribute('aria-expanded', String(!!(p && !p.leaving)));
+    var ul = $('list');
+    if (!ul) return;
+    Array.prototype.forEach.call(ul.querySelectorAll('.srv'), function (li) {
+      var p = mgrPanels[li.dataset.id];
+      var open = !!(p && !p.leaving);
+      li.classList.toggle('open', open);
+      var b = li.querySelector('.mgr-btn');
+      if (b) b.setAttribute('aria-expanded', String(open));
     });
   }
   function toggleMgr(server) {
@@ -3149,129 +3254,345 @@
     } else {
       var li = findServerLi(server.id);
       if (!li) return;
-      panel = mgrPanels[server.id] = createMgrPanel(server);
-      $('list').insertBefore(panel.li, li.nextSibling);
+      var ds = isLocal(server.url)
+        ? createLocalDataSource()
+        : createRemoteDataSource(new URL(server.url).hostname.replace(/^\[|\]$/g, ''));
+      panel = mgrPanels[server.id] = createMgrPanel(server, ds);
+      li.appendChild(panel.el);
       panel.start();
     }
     syncMgrButtons();
   }
-  function createMgrPanel(server) {
-    var host = new URL(server.url).hostname.replace(/^\[|\]$/g, '');
+  function createLocalDataSource() {
+    return {
+      isLocal: true,
+      label: '本机',
+      api: localApi,
+      gh: localGh,
+      getStatus: function () { return invoke('local_status'); },
+      start: function (st, tailnetVal) {
+        if (modeOf(st) === 'source') return localApi('POST', '/start', { tailnet: tailnetVal });
+        return invoke('local_start', { tailnet: tailnetVal }).then(function () { return {}; });
+      },
+      stop: function () { return invoke('local_stop').then(function () { return {}; }); },
+      install: function (st, logBox) {
+        if (modeOf(st) === 'source') return localApi('POST', '/install');
+        var wasRunning = !!(st && st.running);
+        var seen = 0;
+        logBox.textContent = '';
+        logBox.classList.add('show');
+        var poll = setInterval(function () {
+          invoke('local_log', { from: seen }).then(function (lines) {
+            if (Array.isArray(lines) && lines.length) {
+              seen += lines.length;
+              logBox.textContent += lines.join('\n') + '\n';
+              logBox.scrollTop = logBox.scrollHeight;
+            }
+          }).catch(function () {});
+        }, 400);
+        return (wasRunning ? invoke('local_stop') : Promise.resolve())
+          .then(function () { return invoke('local_install'); })
+          .then(function () { return wasRunning ? invoke('local_start', { tailnet: localStorage.getItem(LTAIL) !== '0' }) : null; })
+          .finally(function () {
+            clearInterval(poll);
+            invoke('local_log', { from: seen }).then(function (rest) {
+              if (Array.isArray(rest) && rest.length) {
+                logBox.textContent += rest.join('\n') + '\n';
+                logBox.scrollTop = logBox.scrollHeight;
+              }
+            }).catch(function () {});
+          });
+      },
+      check: function (st, mode) {
+        if (mode === 'package') {
+          return invoke('server_latest').then(function (latest) {
+            return { latest: latest, updateAvailable: !!(st && st.installed) && srvNewer(latest, st.installed) };
+          });
+        }
+        return localApi('POST', '/check');
+      },
+      setMode: function (mode) { return localApi('PUT', '/config', { mode: mode }); },
+      getTailnet: function () { return localStorage.getItem(LTAIL) !== '0'; },
+      setTailnet: function (value) {
+        localStorage.setItem(LTAIL, value ? '1' : '0');
+        return Promise.resolve(null);
+      },
+      setRemote: function (value) { return localApi('PUT', '/config', { remote: value }); },
+      pickDir: function (button, path, hostName) {
+        return invoke('pick_folder', { title: '选择源码位置' }).catch(function () {
+          return openDirPicker({ api: localApi, from: button, start: path, host: hostName || '本机' });
+        });
+      },
+      fetchLog: function (from) {
+        return invoke('local_log', { from: from || 0 }).then(function (lines) {
+          return Array.isArray(lines) ? lines : [];
+        });
+      },
+      gotoGh: function () {
+        if (window.__COSYEE_COMP_API__) window.__COSYEE_COMP_API__.focusComp('gh', 'cli-tool');
+        else flashHighlight($('components'));
+      },
+      onStatus: function (st) {
+        localSupported = true;
+        localRunning = !!(st && st.running);
+        syncLocalBadge();
+      },
+    };
+  }
+  function createRemoteDataSource(host) {
     var api = remoteApi(host);
-    var li = h('li', 'mgr');
-    li.dataset.mgr = server.id;
-    li.id = 'mgr-' + server.id;
-    li.setAttribute('aria-label', server.name + ' 的远程管理');
-    var clip = h('div', 'mgr-in');
-    var card = h('div', 'card mgr-card');
-    var beam = h('span', 'beam');
-    beam.setAttribute('aria-hidden', 'true');
-    var outer = h('div'), inner = h('div');
-    outer.appendChild(inner);
-    card.append(beam, outer);
-    clip.appendChild(card);
-    li.appendChild(clip);
+    return {
+      isLocal: false,
+      label: host,
+      api: api,
+      gh: createGhStore(api),
+      getStatus: function () { return api('GET', '/status'); },
+      start: function (st, tailnetVal) { return api('POST', '/start', { tailnet: tailnetVal }); },
+      stop: function () { return api('POST', '/stop'); },
+      install: function () { return api('POST', '/install'); },
+      check: function () { return api('POST', '/check'); },
+      setMode: function (mode) { return api('PUT', '/config', { mode: mode }); },
+      getTailnet: function (st) { return !!(st && st.tailnet); },
+      setTailnet: function (value) { return api('PUT', '/config', { tailnet: value }); },
+      setRemote: null,
+      pickDir: function (button, path, hostName) {
+        return openDirPicker({ api: api, from: button, start: path, host: hostName || host });
+      },
+      fetchLog: function (from) {
+        return api('GET', '/log?from=' + (from || 0)).then(function (res) {
+          return (res && Array.isArray(res.lines)) ? res.lines : [];
+        });
+      },
+      gotoGh: null,
+      onStatus: null,
+    };
+  }
+  function createMgrPanel(server, ds) {
+    var el = h('div', 'mgr-fold');
+    el.dataset.mgr = server.id;
+    el.id = 'mgr-' + server.id;
+    el.setAttribute('aria-label', server.name + ' 的服务端管理');
+    var clip = h('div');
+    var mg = h('div', 'mg');
+    var box = h('div', 'mg-in');
+    mg.appendChild(box);
+    clip.appendChild(mg);
+    el.appendChild(clip);
 
-    var line = h('p', 'mgr-line');
-    line.setAttribute('role', 'status');
+    // 阻止面板内点击冒泡到卡片行触发 connect
+    el.onclick = function (e) { e.stopPropagation(); };
+    el.onkeydown = function (e) { e.stopPropagation(); };
+
+    var noteLine = h('div', 'mg-note');
+    noteLine.setAttribute('role', 'status');
     var full = h('div');
     full.hidden = true;
-    inner.append(line, full);
-    heightFlow(outer, inner);
+    box.append(noteLine, full);
 
-    // 只在连上以后搭一次完整界面
     var ui = null;
     var st = null, offline = null, loading = false, gen = 0, pollTimer = 0, started = false, dead = false, removeTimer = 0;
-    var opBusy = false, opLabel = '', pendingMode = null, modeSeq = 0, pendingTailnet = null, failed = null, flashTimer = 0;
-    var check = { key: null, checking: false, res: null, err: '' };
-    var ghStore = createGhStore(api);
-    var lineSig = null;
-    var panel = { li: li, leaving: false, start: start, close: close, revive: revive, destroy: destroy };
+    var opBusy = false, opLabel = '', pendingMode = null, modeSeq = 0, pendingTailnet = null, pendingRemote = null;
+    var failed = null, flashTimer = 0, lineSig = null, srcOpen = false, logOpen = false;
+    var panel = { el: el, leaving: false, start: start, close: close, revive: revive, destroy: destroy };
+
+    function fmtMeta(s, mode, view) {
+      var parts = [];
+      if (!ds.isLocal && s.os) parts.push(s.os === 'macos' ? 'macOS' : s.os === 'linux' ? 'Linux' : 'Windows');
+      var info = srcInfoOf(s);
+      if (mode === 'source') {
+        if (info && info.commit) parts.push(info.commit);
+        parts.push('源码');
+        if (view.text && view.text.indexOf('·') !== -1) parts.push(view.text.split('·').slice(1).join('·').trim());
+        else if (view.text && (!info || view.text !== info.commit)) parts.push(view.text);
+      } else {
+        parts.push('服务包' + (s.installed ? ' ' + fmtVer(s.installed) : ''));
+        if (view.text && view.text !== s.installed) {
+          var tail = view.text.indexOf('·') !== -1 ? view.text.split('·').slice(1).join('·').trim() : view.text;
+          if (tail && tail !== s.installed) parts.push(tail);
+        }
+      }
+      if (!s.running && !opBusy && !jobRunningIn(s)) parts.push('已停止');
+      return parts.filter(Boolean).join(' · ');
+    }
 
     function build() {
-      var headEl = h('div', 'local-head');
-      var ico = h('span', 'ico');
-      var osIcon = icon('monitor');
-      ico.appendChild(osIcon);
-      var t = h('div', 't');
-      var b = h('b');
-      var hostName = h('span', 'hn');
-      var pill = h('span', 'pill sm');
-      var pillText = h('span');
-      pill.append(h('i'), pillText);
-      b.append(hostName, pill);
-      var ver = h('small', 'ver');
-      t.append(b, ver);
-      headEl.append(ico, t);
+      // 1. Cosyee 服务端行
+      var srvRow = h('div', 'mg-row');
+      var srvLbl = h('span', 'lbl');
+      var srvTitle = h('b', '', 'Cosyee 服务端');
+      var srvVer = h('small');
+      srvLbl.append(srvTitle, srvVer);
+      var srvActs = h('span', 'mg-row-acts');
+      var bCheck = textBtn('sm ghost', '检查更新', 'refresh');
+      var bUpdate = textBtn('sm primary', '更新');
+      var bStart = textBtn('sm primary', '启动');
+      var bStop = textBtn('sm', '停止');
+      srvActs.append(bCheck, bUpdate, bStart, bStop);
+      srvRow.append(srvLbl, srvActs);
+
       var note = h('div', 'sub-hint');
-      var acts = h('div', 'actions mgr-acts');
-      var bStart = textBtn('primary', '启动', 'play');
-      var bStop = textBtn('danger', '停止', 'stop');
-      var bUpdate = textBtn('', '安装更新', 'down');
-      var bCheck = textBtn('ghost', '检查更新', 'refresh');
-      acts.append(bStart, bUpdate, bStop, bCheck);
       var msg = h('div', 'local-msg');
       msg.setAttribute('role', 'status');
-      var log = h('pre', 'local-log');
-      var toggle = h('label', 'toggle');
-      var tx = h('span', 'tx');
-      var tailHint = h('small', '', '关闭时其它设备连不上这个服务');
-      tx.append('允许通过 Tailscale 连接（启动时生效）', tailHint);
+
+      // 2. 运行来源分段
+      var modeRow = h('div', 'mg-row');
+      modeRow.hidden = true;
+      var modeLbl = h('span', 'lbl', '运行来源');
+      var seg = createSeg({ label: '运行来源', options: SOURCE_OPTIONS, onSelect: setMode });
+      seg.el.classList.add('mg-seg');
+      modeRow.append(modeLbl, seg.el);
+
+      // 3. 源码位置行 + 可展开的源码设置
+      var srcRow = h('div', 'mg-row');
+      srcRow.hidden = true;
+      var srcLbl = h('span', 'lbl');
+      var srcPath = h('small', 'mono');
+      srcLbl.append('源码位置', srcPath);
+      var bSrcCfg = h('button', 'btn sm ghost', '设置');
+      bSrcCfg.type = 'button';
+      srcRow.append(srcLbl, bSrcCfg);
+
+      var srcOuter = h('div'), srcInner = h('div', 'mg-src-wrap');
+      srcInner.hidden = true;
+      srcOuter.appendChild(srcInner);
+      var gh = !ds.isLocal ? createGhBlock({ api: ds.api, store: ds.gh, canInstall: true, where: '这台主机' }) : null;
+      var src = createSourcePanel({
+        api: ds.api,
+        gh: ds.gh,
+        pickDir: function (button, path) { return ds.pickDir(button, path, (st && st.host) || server.name); },
+        apply: apply,
+        setInfo: function (info) { if (st) apply({ sourceInfo: info }); },
+        gotoGh: function () {
+          if (ds.gotoGh) ds.gotoGh();
+          else if (gh) flashHighlight(gh.el);
+        },
+      });
+      srcInner.appendChild(src.el);
+      if (gh) {
+        var ghSep = h('div', 'divider');
+        var ghTitle = h('p', 'mgr-sec', 'GitHub CLI');
+        srcInner.append(ghSep, ghTitle, gh.el);
+      }
+      var srcFold = heightFlow(srcOuter, srcInner);
+      bSrcCfg.onclick = function () {
+        srcOpen = !srcOpen;
+        bSrcCfg.textContent = srcOpen ? '收起' : '设置';
+        srcFold.set(srcOpen, true);
+      };
+
+      // 4. 允许 Tailscale 连接开关
+      var tailRow = h('label', 'mg-row');
+      tailRow.style.cursor = 'pointer';
+      var tailLbl = h('span', 'lbl');
+      var tailSub = h('small', '', ds.isLocal ? '启动时生效' : '关闭时其它设备连不上这个服务');
+      tailLbl.append(ds.isLocal ? '允许手机和其它电脑通过 Tailscale 连接' : '允许通过 Tailscale 连接', tailSub);
       var tail = h('input');
       tail.type = 'checkbox';
       tail.setAttribute('role', 'switch');
-      toggle.append(tx, tail);
-      var seg = createSeg({ label: '服务来源', options: SOURCE_OPTIONS, onSelect: setMode });
-      var srcOuter = h('div'), srcInner = h('div');
-      srcInner.hidden = true;
-      srcOuter.appendChild(srcInner);
-      var src = createSourcePanel({
-        api: api,
-        gh: ghStore,
-        pickDir: function (button, path) {
-          return openDirPicker({ api: api, from: button, start: path, host: (st && st.host) || server.name });
-        },
-        apply: apply,
-        setInfo: function (info) { if (st) apply({ sourceInfo: info }); },
-        gotoGh: function () { flashHighlight(gh.el); },
-      });
-      srcInner.appendChild(src.el);
-      var fold = heightFlow(srcOuter, srcInner);
-      var gh = createGhBlock({ api: api, store: ghStore, canInstall: true, where: '这台主机' });
-      full.append(headEl, note, acts, msg, log, toggle, h('div', 'divider'), h('p', 'mgr-sec', '服务来源'), seg.el, srcOuter,
-        h('div', 'divider'), h('p', 'mgr-sec', 'GitHub CLI'), gh.el);
+      tailRow.append(tailLbl, tail);
+
+      // 5. 允许远程管理开关（仅本机）
+      var remoteRow = null, remoteInput = null;
+      if (ds.isLocal) {
+        remoteRow = h('label', 'mg-row');
+        remoteRow.style.cursor = 'pointer';
+        remoteRow.hidden = true;
+        var remLbl = h('span', 'lbl');
+        remLbl.append('允许远程管理', h('small', '', 'tailnet 里的其它设备可以远程启停这台电脑的服务'));
+        remoteInput = h('input');
+        remoteInput.type = 'checkbox';
+        remoteInput.setAttribute('role', 'switch');
+        remoteRow.append(remLbl, remoteInput);
+      }
+
+      // 6. 日志行
+      var logRow = h('div', 'mg-row');
+      var logLbl = h('span', 'lbl', '日志');
+      var bLog = h('button', 'mg-link');
+      bLog.type = 'button';
+      var logChev = icon('chev');
+      logChev.style.width = '12px';
+      bLog.append(icon('log'), h('span', '', '查看'), logChev);
+      logRow.append(logLbl, bLog);
+      var log = h('pre', 'local-log');
+
+      full.append(srvRow, note, msg, modeRow, srcRow, srcOuter, tailRow);
+      if (remoteRow) full.appendChild(remoteRow);
+      full.append(logRow, log);
 
       bStart.onclick = function () {
         run('启动', function () {
-          return api('POST', '/start', { tailnet: tail.checked }).then(function (res) {
-            apply(res);
+          return ds.start(st, tail.checked).then(function (res) {
+            if (res && Object.keys(res).length) apply(res);
+            if (ds.isLocal) ensureLocalEntry();
             if (jobRunningIn(res)) return follow();
           });
         });
       };
-      bStop.onclick = function () { run('停止', function () { return api('POST', '/stop').then(apply); }); };
+      bStop.onclick = function () { run('停止', function () { return ds.stop().then(function (res) { if (res && Object.keys(res).length) apply(res); }); }); };
       bUpdate.onclick = function () {
-        run(bUpdate.lastChild.textContent, function () { return api('POST', '/install').then(follow); });
+        var lbl = bUpdate.querySelector('span').textContent || '更新';
+        run(lbl, function () {
+          return ds.install(st, log).then(function (res) {
+            if (ds.isLocal && modeOf(st) !== 'source') return;
+            if (jobRunningIn(res) || modeOf(st) === 'source' || !ds.isLocal) return follow();
+          });
+        });
       };
       bCheck.onclick = function () { doCheck(false); };
       tail.onchange = function () {
         var value = tail.checked;
         pendingTailnet = value;
         render();
-        api('PUT', '/config', { tailnet: value }).then(function (res) {
+        ds.setTailnet(value).then(function (res) {
           pendingTailnet = null;
-          apply(res);
-          if (st.running) say('改动在重新启动服务后生效（先停止再启动）。');
+          if (res) apply(res);
+          else render();
+          if (st && st.running) say('改动在重新启动服务后生效（先停止再启动）。');
         }, function (e) { pendingTailnet = null; say('保存失败：' + apiMsg(e), true); render(); });
       };
+      if (remoteInput && ds.setRemote) {
+        remoteInput.onchange = function () {
+          var value = remoteInput.checked;
+          pendingRemote = value;
+          say('');
+          render();
+          ds.setRemote(value).then(function (res) {
+            pendingRemote = null;
+            if (res) apply(res); else render();
+          }, function (e) {
+            pendingRemote = null;
+            say((value ? '开启' : '关闭') + '远程管理失败：' + apiMsg(e), true);
+            render();
+          });
+        };
+      }
+      bLog.onclick = function () {
+        logOpen = !logOpen;
+        log.classList.toggle('show', logOpen);
+        bLog.querySelector('span').textContent = logOpen ? '收起' : '查看';
+        if (logOpen) {
+          ds.fetchLog(0).then(function (lines) {
+            log.textContent = lines.length ? lines.join('\n') + '\n' : '暂无日志。\n';
+            log.scrollTop = log.scrollHeight;
+          }).catch(function () {
+            if (!log.textContent.trim()) log.textContent = '暂无日志。\n';
+          });
+        }
+      };
+
       ui = {
-        osIcon: osIcon, hostName: hostName, pill: pill, pillText: pillText, ver: ver, note: note, bStart: bStart, bStop: bStop,
-        bUpdate: bUpdate, bCheck: bCheck, msg: msg, log: log, tail: tail, tailHint: tailHint, seg: seg, fold: fold, src: src, gh: gh,
+        srvVer: srvVer, note: note, msg: msg, bCheck: bCheck, bUpdate: bUpdate, bStart: bStart, bStop: bStop,
+        modeRow: modeRow, seg: seg, srcRow: srcRow, srcPath: srcPath, bSrcCfg: bSrcCfg, srcFold: srcFold, src: src,
+        tail: tail, tailSub: tailSub, remoteRow: remoteRow, remoteInput: remoteInput, log: log, gh: gh,
         rendered: false,
-        job: createJobWatch(api, log, function (job) { if (st) { st = Object.assign({}, st, { job: job }); render(); } }),
+        job: createJobWatch(ds.api, log, function (job) { if (st) { st = Object.assign({}, st, { job: job }); render(); } }),
       };
     }
+
+    var check = { key: null, checking: false, res: null, err: '' };
     function say(text, isError) {
+      if (!ui) return;
       clearTimeout(flashTimer);
       ui.msg.textContent = text || '';
       ui.msg.className = 'local-msg' + (isError ? ' error' : '');
@@ -3281,16 +3602,16 @@
       pendingMode = mode;
       failed = null;
       say('');
-      closePopIn(li);
+      closePopIn(el);
       render();
-      api('PUT', '/config', { mode: mode }).then(function (res) {
+      ds.setMode(mode).then(function (res) {
         if (my !== modeSeq) return;
         pendingMode = null;
         apply(res);
       }, function (e) {
         if (my !== modeSeq) return;
         pendingMode = null;
-        say('切换服务来源失败：' + apiMsg(e), true);
+        say('切换运行来源失败：' + apiMsg(e), true);
         render();
       });
     }
@@ -3298,6 +3619,7 @@
       gen++;
       st = mergeStatus(st, res);
       offline = null;
+      if (ds.onStatus) ds.onStatus(st);
       render();
     }
     function follow() {
@@ -3311,8 +3633,7 @@
       opLabel = label;
       failed = null;
       say('');
-      ui.log.textContent = '';
-      ui.log.classList.remove('show');
+      if (!logOpen) { ui.log.textContent = ''; ui.log.classList.remove('show'); }
       render();
       fn().catch(function (e) { if (!e || !e.job) say(label + '失败：' + apiMsg(e), true); }).then(function () {
         opBusy = false;
@@ -3320,17 +3641,18 @@
         check.key = null;
         if (dead) return;
         render();
-        load().then(refreshSource);
+        loadStatus().then(refreshSource);
       });
     }
     function doCheck(quiet) {
       if (check.checking || !st) return;
-      var key = checkKey(st, pendingMode || modeOf(st));
+      var mode = pendingMode || modeOf(st);
+      var key = checkKey(st, mode);
       check = { key: key, checking: true, res: null, err: '' };
       if (!quiet) say('');
       var mine = check;
       render();
-      api('POST', '/check').then(function (res) { mine.res = res; }, function (e) { mine.err = apiMsg(e); }).then(function () {
+      ds.check(st, mode).then(function (res) { mine.res = res; }, function (e) { mine.err = apiMsg(e); }).then(function () {
         mine.checking = false;
         if (dead || check !== mine) return;
         render();
@@ -3340,103 +3662,125 @@
         }
       });
     }
-    function showLine(kind, text) {
+    function showNote(kind, text) {
       var sig = kind + '|' + text;
-      line.hidden = false;
+      noteLine.hidden = false;
       full.hidden = true;
       if (sig === lineSig) return;
       lineSig = sig;
-      line.textContent = '';
-      if (kind === 'loading') line.appendChild(spinner()); else line.appendChild(icon('alert'));
-      line.appendChild(h('span', '', text));
+      noteLine.textContent = '';
+      if (kind === 'loading') noteLine.appendChild(spinner());
+      else noteLine.appendChild(h('span', 'dot warn'));
+      noteLine.appendChild(h('span', '', text));
       if (kind === 'error') {
-        var retry = textBtn('', '重试', 'refresh');
-        retry.onclick = function () { offline = null; render(); load(); };
-        line.appendChild(retry);
+        var retry = textBtn('sm ghost', '重试', 'refresh');
+        retry.onclick = function () { offline = null; render(); loadStatus(); };
+        noteLine.appendChild(retry);
       }
     }
     function render() {
       if (dead) return;
+      var parentCard = el.closest('.srv');
       if (offline && offline.kind === 'offline') {
-        closePopIn(li);
-        card.classList.remove('busy');
-        showLine('offline', '这台主机没有开启远程管理（或不在线）。在那台电脑的 Cosyee 客户端里打开「允许远程管理」。');
+        closePopIn(el);
+        if (parentCard) parentCard.classList.remove('busy');
+        showNote('offline', '这台主机没有开启远程管理，或者不在线。');
         return;
       }
       if (!st) {
-        if (offline) showLine('error', '读取远程状态失败：' + offline.error);
-        else showLine('loading', '正在连接 ' + host + ' 的远程管理…');
+        if (offline) showNote('error', '读取状态失败：' + offline.error);
+        else showNote('loading', '正在读取 ' + ds.label + ' 状态…');
         return;
       }
       if (!ui) build();
-      line.hidden = true;
+      noteLine.hidden = true;
       lineSig = null;
       full.hidden = false;
+
       var mode = pendingMode || modeOf(st);
       var busy = opBusy || !!st.busy || jobRunningIn(st);
-      ui.seg.set(mode, ui.rendered);
-      ui.seg.setDisabled(busy);
-      ui.fold.set(mode === 'source', ui.rendered);
-      ui.src.update(Object.assign({}, st, { mode: mode }), busy);
+      var hasMode = !!st.mode;
+      ui.modeRow.hidden = !hasMode;
+      if (hasMode) {
+        ui.seg.set(mode, ui.rendered);
+        ui.seg.setDisabled(busy);
+      }
+      var showSrc = hasMode && mode === 'source';
+      ui.srcRow.hidden = !showSrc;
+      if (showSrc) {
+        var srcCfg = st.source || {};
+        var info = srcInfoOf(st);
+        var br = (info && info.branch) || srcCfg.branch || 'main';
+        setText(ui.srcPath, (srcCfg.path || '未设置目录') + ' · ' + br);
+        ui.src.update(Object.assign({}, st, { mode: mode }), busy);
+      }
+      if (!showSrc && srcOpen) { srcOpen = false; ui.bSrcCfg.textContent = '设置'; }
+      ui.srcFold.set(showSrc && srcOpen, ui.rendered);
       ui.rendered = true;
-      card.classList.toggle('busy', busy);
-      // 切换中的状态还是旧来源的：版本与按钮等返回后再换
+      if (parentCard) parentCard.classList.toggle('busy', busy);
+
       if (pendingMode && pendingMode !== modeOf(st)) {
         ui.bStart.disabled = ui.bStop.disabled = ui.bUpdate.disabled = ui.bCheck.disabled = true;
         return;
       }
+
       var view = serviceView(st, mode,
         check.key === checkKey(st, mode) ? check : { checking: false, res: null, err: '' },
         failed || (st.job && st.job.state === 'failed' ? st.job : null));
-      setIcon(ui.osIcon, st.os === 'macos' ? 'apple' : st.os === 'linux' ? 'linux' : 'windows');
-      ui.osIcon.setAttribute('aria-label', st.os === 'macos' ? 'macOS' : st.os === 'linux' ? 'Linux' : 'Windows');
-      setText(ui.hostName, st.host || host);
-      ui.hostName.title = (st.host || host) + ' · ' + (st.os === 'macos' ? 'macOS' : st.os === 'linux' ? 'Linux' : 'Windows');
-      ui.pill.className = 'pill sm' + (st.running ? ' ok' : '');
-      setText(ui.pillText, busy ? '处理中' : st.running ? '运行中' : '未运行');
-      var verText = view.text, verTone = view.tone;
-      if (jobRunningIn(st)) { verText = (st.job.step || '正在' + (JOB_NAMES[st.job.kind] || '处理')) + '…'; verTone = 'up'; }
-      else if (opBusy) { verText = '正在' + opLabel + '…'; verTone = 'up'; }
-      setText(ui.ver, verText);
-      ui.ver.className = 'ver' + (verTone ? ' ' + verTone : '');
-      ui.ver.title = verText;
+      var metaText = fmtMeta(st, mode, view);
+      var verTone = view.tone === 'ok' ? '' : view.tone;
+      if (jobRunningIn(st)) { metaText = (st.job.step || '正在' + (JOB_NAMES[st.job.kind] || '处理')) + '…'; verTone = 'up'; }
+      else if (opBusy) { metaText = '正在' + opLabel + '…'; verTone = 'up'; }
+      setText(ui.srvVer, metaText);
+      ui.srvVer.className = verTone || '';
+      ui.srvVer.title = metaText;
+
       ui.note.className = 'sub-hint' + (view.level ? ' ' + view.level : '') + (view.level === 'info' ? ' is-clamp' : '');
       setText(ui.note, view.note);
       ui.note.title = view.level === 'info' ? view.note : '';
+
       ui.bStart.hidden = st.running || !view.canStart;
       ui.bStop.hidden = !st.running;
       ui.bUpdate.hidden = !view.update;
-      setText(ui.bUpdate.lastChild, mode === 'package' && view.update === '更新' ? '安装更新' : view.update || '安装更新');
-      ui.bUpdate.className = 'btn' + (ui.bStart.hidden ? ' primary' : '');
+      setText(ui.bUpdate.querySelector('span'), view.update || '更新');
+      ui.bUpdate.className = 'btn sm' + (ui.bStart.hidden ? ' primary' : '');
       ui.bCheck.hidden = !view.check;
       ui.bStart.disabled = ui.bStop.disabled = ui.bUpdate.disabled = busy;
       ui.bCheck.disabled = busy || check.checking;
-      ui.tail.checked = pendingTailnet === null ? !!st.tailnet : pendingTailnet;
+
+      ui.tail.checked = pendingTailnet === null ? ds.getTailnet(st) : pendingTailnet;
       ui.tail.disabled = pendingTailnet !== null;
-      ui.tailHint.hidden = ui.tail.checked;
+      if (!ds.isLocal) ui.tailSub.hidden = ui.tail.checked;
+
+      if (ui.remoteRow && ui.remoteInput) {
+        ui.remoteRow.hidden = !hasMode;
+        ui.remoteInput.checked = pendingRemote === null ? !!st.remoteEnabled : pendingRemote;
+        ui.remoteInput.disabled = pendingRemote !== null;
+      }
+
       if (jobRunningIn(st) && !opBusy && !ui.job.active()) {
-        ui.job.watch().then(function () { check.key = null; load().then(refreshSource); }, function () {});
+        ui.job.watch().then(function () { check.key = null; loadStatus().then(refreshSource); }, function () {});
       }
       var checkable = mode === 'package' ? !!st.installed : !!(srcInfoOf(st) && srcInfoOf(st).isRepo);
       if (!busy && !pendingMode && checkable && check.key !== checkKey(st, mode) && !check.checking) doCheck(true);
     }
-    function load() {
+    function loadStatus() {
       if (loading || dead) return Promise.resolve();
       loading = true;
       var at = gen;
-      return api('GET', '/status').then(function (res) {
+      return ds.getStatus().then(function (res) {
         loading = false;
         if (dead || at !== gen) return;
         var wasOffline = !!offline;
         offline = null;
         st = mergeStatus(st, res);
+        if (ds.onStatus) ds.onStatus(st);
         render();
-        if (wasOffline) ghStore.load(true).catch(function () {});
+        if (wasOffline && ds.gh) ds.gh.load(true).catch(function () {});
       }, function (e) {
         loading = false;
         if (dead || at !== gen) return;
         var info = apiErrInfo(e);
-        // 操作中偶发的读取错误不打断界面
         if (st && info.kind !== 'offline') return;
         offline = info;
         render();
@@ -3449,34 +3793,35 @@
       clearTimeout(pollTimer);
       if (dead || panel.leaving) return;
       pollTimer = setTimeout(function () {
-        if (!li.isConnected) return;
-        (document.hidden || opBusy || loading ? Promise.resolve() : load()).then(schedule);
+        if (!el.isConnected || dead || panel.leaving) return;
+        (document.hidden || opBusy || loading ? Promise.resolve() : loadStatus()).then(schedule);
       }, offline ? 6000 : 3000);
     }
     function reveal() {
-      if (!dead && !panel.leaving) li.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      if (!dead && !panel.leaving) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
     }
     function start() {
       started = true;
       render();
       setTimeout(reveal, 260);
-      load().then(function () { setTimeout(reveal, 420); schedule(); });
+      loadStatus().then(function () { setTimeout(reveal, 420); schedule(); });
     }
     function close(refocus) {
       if (panel.leaving) return;
       panel.leaving = true;
-      closePopIn(li);
+      closePopIn(el);
       clearTimeout(pollTimer);
-      var hadFocus = li.contains(document.activeElement);
-      li.classList.add('is-leaving');
-      li.inert = true;
+      var hadFocus = el.contains(document.activeElement);
+      el.classList.add('is-leaving');
+      el.inert = true;
       var gone = function () {
         if (!panel.leaving || dead) return;
         destroy();
         if (mgrPanels[server.id] === panel) delete mgrPanels[server.id];
+        syncMgrButtons();
       };
-      li.ontransitionend = function (e) { if (e.target === li && e.propertyName === 'grid-template-rows') gone(); };
-      removeTimer = setTimeout(gone, 320);
+      el.ontransitionend = function (e) { if (e.target === el && e.propertyName === 'grid-template-rows') gone(); };
+      removeTimer = setTimeout(gone, 360);
       syncMgrButtons();
       if (refocus || hadFocus) {
         var row = findServerLi(server.id), button = row && row.querySelector('.mgr-btn');
@@ -3486,19 +3831,20 @@
     function revive() {
       panel.leaving = false;
       clearTimeout(removeTimer);
-      li.ontransitionend = null;
-      li.classList.remove('is-leaving');
-      li.inert = false;
-      if (started) load().then(schedule);
+      el.ontransitionend = null;
+      el.classList.remove('is-leaving');
+      el.inert = false;
+      syncMgrButtons();
+      if (started) loadStatus().then(schedule);
     }
     function destroy() {
       dead = true;
       clearTimeout(pollTimer);
       clearTimeout(removeTimer);
       clearTimeout(flashTimer);
-      closePopIn(li);
-      if (ui) { ui.job.stop(); ui.gh.destroy(); ui.src.destroy(); }
-      li.remove();
+      closePopIn(el);
+      if (ui) { ui.job.stop(); if (ui.gh) ui.gh.destroy(); ui.src.destroy(); }
+      el.remove();
     }
     return panel;
   }
@@ -3575,7 +3921,8 @@
       render();
       if (refocus) {
         var nextLi = findServerLi(id);
-        if (nextLi) nextLi.focus({ preventScroll: true });
+        var nextRow = nextLi && nextLi.querySelector('.srv-row');
+        if (nextRow) nextRow.focus({ preventScroll: true });
       }
     }
 
@@ -3595,41 +3942,44 @@
     input.select();
   }
 
-  function buildServerItem(s, last) {
-    var li = document.createElement('li');
-    li.className = 'srv card' + (s.id === busyId ? ' busy' : '') + (s.id === failId ? ' failed' : '');
-    li.dataset.id = s.id;
-    li.tabIndex = 0;
-    li.setAttribute('aria-label', '连接 ' + s.name + '，' + s.url);
-    li.innerHTML = '<span class="beam" aria-hidden="true"></span>'
-      + '<span class="ico">' + svg(isLocal(s.url) ? 'monitor' : 'globe') + '</span>'
+  function buildServerRow(s, last) {
+    var local = isLocal(s.url);
+    var row = document.createElement('div');
+    row.className = 'srv-row';
+    row.tabIndex = 0;
+    row.setAttribute('aria-label', '连接 ' + s.name + '，' + s.url);
+    row.innerHTML = '<span class="ico">' + svg(local ? 'monitor' : 'globe') + '</span>'
       + '<div class="info"><div class="name"><span></span></div><div class="url"></div></div>'
       + '<span class="srv-acts">'
-      // 本机在上面的「本机服务」卡片里管；远程管理走 Tauri 命令，浏览器里打开这页时没有
-      + (invoke && !isLocal(s.url) ? '<button type="button" class="mgr-btn" title="远程管理这台主机" aria-expanded="false">' + svg('sliders') + '<span>管理</span></button>' : '')
       + '<button type="button" class="edit" title="重命名这个服务器">' + svg('edit') + '</button>'
       + '<button type="button" class="del" title="删除这个服务器">' + svg('trash') + '</button>'
+      + (invoke ? '<button type="button" class="mgr-btn" title="' + (local ? '管理本机服务' : '远程管理这台主机') + '" aria-expanded="false">' + svg('sliders') + '<span>管理</span></button>' : '')
       + '</span>'
       + '<span class="go" aria-hidden="true"><svg class="i chev"><use href="#i-chev"/></svg><span class="spin"></span></span>';
-    li.querySelector('.name span').textContent = s.name;
-    li.querySelector('.url').textContent = s.url;
-    var editBtn = li.querySelector('.edit');
-    editBtn.setAttribute('aria-label', '重命名 ' + s.name);
-    var delBtn = li.querySelector('.del');
-    delBtn.setAttribute('aria-label', '删除 ' + s.name);
+    var nameBox = row.querySelector('.name');
+    nameBox.querySelector('span').textContent = s.name;
+    row.querySelector('.url').textContent = s.url;
+    if (local) {
+      var stSpan = document.createElement('span');
+      stSpan.className = 'srv-st';
+      stSpan.hidden = !localRunning;
+      stSpan.innerHTML = '<span class="dot ok breathe"></span>运行中';
+      nameBox.appendChild(stSpan);
+    }
     if (s.id === last) {
       var t = document.createElement('span'); t.className = 'tag'; t.textContent = '上次';
-      li.querySelector('.name').appendChild(t);
+      nameBox.appendChild(t);
     }
+    var editBtn = row.querySelector('.edit');
+    editBtn.setAttribute('aria-label', '重命名 ' + s.name);
+    var delBtn = row.querySelector('.del');
+    delBtn.setAttribute('aria-label', '删除 ' + s.name);
     editBtn.onmousedown = function (e) { e.stopPropagation(); e.preventDefault(); };
-    editBtn.onclick = function (e) {
-      e.stopPropagation();
-      startRename(s.id);
-    };
+    editBtn.onclick = function (e) { e.stopPropagation(); startRename(s.id); };
     editBtn.onkeydown = function (e) { e.stopPropagation(); };
-    var mgrBtn = li.querySelector('.mgr-btn');
+    var mgrBtn = row.querySelector('.mgr-btn');
     if (mgrBtn) {
-      mgrBtn.setAttribute('aria-label', '远程管理 ' + s.name);
+      mgrBtn.setAttribute('aria-label', (local ? '管理本机服务 ' : '远程管理 ') + s.name);
       mgrBtn.setAttribute('aria-controls', 'mgr-' + s.id);
       mgrBtn.setAttribute('aria-expanded', String(!!(mgrPanels[s.id] && !mgrPanels[s.id].leaving)));
       mgrBtn.onmousedown = function (e) { e.stopPropagation(); e.preventDefault(); };
@@ -3641,7 +3991,8 @@
       e.stopPropagation();
       if (editingId === s.id) { editingId = null; cancelEditing = null; commitEditing = null; }
       if (mgrPanels[s.id]) mgrPanels[s.id].close(false);
-      li.classList.add('leaving');
+      var li = row.closest('.srv');
+      if (li) li.classList.add('leaving');
       setTimeout(function () {
         save(load().filter(function (x) { return x.id !== s.id; }));
         if (busyId === s.id || failId === s.id) { connecting++; busyId = failId = null; hideStatus(); }
@@ -3649,9 +4000,21 @@
       }, 200);
     };
     delBtn.onkeydown = function (e) { e.stopPropagation(); };
-    li.onclick = function () { if (editingId === s.id) return; connect(s); };
-    li.onkeydown = function (e) { if (editingId === s.id) return; if (e.key === 'Enter' && e.target === li) connect(s); };
-    spotlight(li, 2);
+    row.onclick = function () { if (editingId === s.id) return; connect(s); };
+    row.onkeydown = function (e) { if (editingId === s.id) return; if (e.key === 'Enter' && e.target === row) connect(s); };
+    return row;
+  }
+
+  function buildServerItem(s, last) {
+    var li = document.createElement('li');
+    var open = !!(mgrPanels[s.id] && !mgrPanels[s.id].leaving);
+    li.className = 'srv card' + (s.id === busyId ? ' busy' : '') + (s.id === failId ? ' failed' : '') + (open ? ' open' : '');
+    li.dataset.id = s.id;
+    var beam = document.createElement('span');
+    beam.className = 'beam';
+    beam.setAttribute('aria-hidden', 'true');
+    li.append(beam, buildServerRow(s, last));
+    spotlight(li, 0);
     return li;
   }
 
@@ -3661,24 +4024,28 @@
     var focused = document.activeElement && document.activeElement.closest && document.activeElement.closest('.srv');
     var focusId = focused && focused.dataset.id;
 
-    // 改名期间保留正在编辑的那一行 DOM，避免重绘打断输入与焦点
-    var keepLi = null;
-    if (editingId) {
-      var exists = list.some(function (x) { return x.id === editingId; });
-      if (exists) keepLi = findServerLi(editingId);
-      if (!keepLi) { editingId = null; cancelEditing = null; commitEditing = null; }
-    }
-
-    // 打开着的远程管理面板原样保留（不能从 DOM 里摘下来：会丢焦点、滚动和输入）
+    // 清理已删除服务器的管理面板
     Object.keys(mgrPanels).forEach(function (id) {
-      if (list.some(function (x) { return x.id === id && !isLocal(x.url); })) return;
+      if (list.some(function (x) { return x.id === id; })) return;
       mgrPanels[id].destroy();
       delete mgrPanels[id];
     });
-    var kept = keepLi ? [keepLi] : [];
-    Object.keys(mgrPanels).forEach(function (id) { kept.push(mgrPanels[id].li); });
+
+    // 保留正在编辑或展开了管理面板的 <li>，避免丢焦点、滚动和输入
+    var keepMap = {};
+    if (editingId) {
+      var editLi = list.some(function (x) { return x.id === editingId; }) ? findServerLi(editingId) : null;
+      if (editLi) keepMap[editingId] = editLi;
+      else { editingId = null; cancelEditing = null; commitEditing = null; }
+    }
+    Object.keys(mgrPanels).forEach(function (id) {
+      var mli = findServerLi(id);
+      if (mli) keepMap[id] = mli;
+    });
+
+    var keptNodes = Object.keys(keepMap).map(function (k) { return keepMap[k]; });
     Array.prototype.slice.call(ul.children).forEach(function (child) {
-      if (kept.indexOf(child) < 0) ul.removeChild(child);
+      if (keptNodes.indexOf(child) < 0) ul.removeChild(child);
     });
 
     $('empty').hidden = list.length > 0;
@@ -3691,19 +4058,29 @@
     }
     list.forEach(function (s) {
       var li;
-      if (keepLi && s.id === editingId) {
-        li = keepLi;
+      if (keepMap[s.id]) {
+        li = keepMap[s.id];
         li.classList.toggle('busy', s.id === busyId);
         li.classList.toggle('failed', s.id === failId);
+        li.classList.toggle('open', !!(mgrPanels[s.id] && !mgrPanels[s.id].leaving));
+        if (s.id !== editingId) {
+          var oldRow = li.querySelector('.srv-row');
+          var newRow = buildServerRow(s, last);
+          if (oldRow) li.replaceChild(newRow, oldRow);
+          else li.insertBefore(newRow, li.firstChild ? li.firstChild.nextSibling : null);
+        }
       } else {
         li = buildServerItem(s, last);
-        if (s.id === focusId && !keepLi) focusLi = li;
+        if (mgrPanels[s.id]) li.appendChild(mgrPanels[s.id].el);
+        if (s.id === focusId && !editingId) focusLi = li;
       }
       place(li);
-      if (mgrPanels[s.id]) place(mgrPanels[s.id].li);
     });
-    if (focusLi) focusLi.focus({ preventScroll: true });
-    if (typeof tRenderPeers === 'function') tRenderPeers();
+    if (focusLi) {
+      var rowEl = focusLi.querySelector('.srv-row');
+      if (rowEl) rowEl.focus({ preventScroll: true });
+    }
+    if (typeof tsRenderPeers === 'function') tsRenderPeers();
   }
 
   // ───── 添加：按钮原位展开成表单 ─────
@@ -3726,7 +4103,7 @@
   $('add').addEventListener('keydown', function (e) { if (e.key === 'Escape') { e.preventDefault(); morph(false); } });
   // 安卓返回手势：改名编辑时先取消编辑；展开着的添加表单再收起（列表为空时表单就是主界面，不收）
   window.addEventListener('cosyee:back', function (e) {
-    if (e.defaultPrevented) return; // 目录窗口或下拉已经处理过这次返回
+    if (e.defaultPrevented) return;
     if (editingId && cancelEditing) { e.preventDefault(); cancelEditing(); return; }
     if (adder.classList.contains('open') && load().length) { e.preventDefault(); morph(false); return; }
     var open = Object.keys(mgrPanels).filter(function (id) { return !mgrPanels[id].leaving; }).pop();
@@ -3740,26 +4117,33 @@
   }
   $('addr').addEventListener('input', function () { $('add-err').textContent = ''; $('addr').removeAttribute('aria-invalid'); });
 
-  $('add').onsubmit = function (e) {
-    e.preventDefault();
-    var url = normalize($('addr').value);
-    if (!url) { addError('地址格式不对。例如 100.106.9.14、my-pc:7878 或 https://my-pc.tailxxxx.ts.net'); return; }
+  /** 复用的添加服务器入口（表单提交与内网机器「+ 添加」共用） */
+  function addServerEntry(rawAddr, rawName, forceAutoName) {
+    var url = normalize(rawAddr);
+    if (!url) return { error: '地址格式不对。例如 100.106.9.14、my-pc:7878 或 https://my-pc.tailxxxx.ts.net' };
     var list = load();
-    if (list.some(function (x) { return x.url === url; })) { addError('这个服务器已经在列表里了：' + url); return; }
-    var rawName = $('name').value.trim();
-    var isPrefillUnchanged = !!(prefillInfo && prefillInfo.url === url && rawName === prefillInfo.name);
-    var autoName = !rawName || isPrefillUnchanged;
+    if (list.some(function (x) { return x.url === url; })) return { error: '这个服务器已经在列表里了：' + url, duplicate: true };
+    var trimmedName = String(rawName || '').trim();
+    var isPrefillUnchanged = !!(prefillInfo && prefillInfo.url === url && trimmedName === prefillInfo.name);
+    var autoName = forceAutoName != null ? !!forceAutoName : (!trimmedName || isPrefillUnchanged);
     var host = urlHost(url);
-    var name = rawName || (host && loadPeerNames()[host]) || fallbackHostName(url);
-    var s = { id: String(Date.now()), name: name, url: url, autoName: autoName };
+    var name = trimmedName || (host && loadPeerNames()[host]) || fallbackHostName(url);
+    var s = { id: String(Date.now()) + '-' + Math.random().toString(36).slice(2, 6), name: name, url: url, autoName: autoName };
     prefillInfo = null;
     list.push(s);
     save(list);
-    $('addr').value = ''; $('name').value = '';
     render();
-    morph(list.length > 0 ? false : true);
     var li = $('list').querySelector('[data-id="' + s.id + '"]');
     if (li) li.classList.add('enter');
+    return { server: s };
+  }
+
+  $('add').onsubmit = function (e) {
+    e.preventDefault();
+    var res = addServerEntry($('addr').value, $('name').value);
+    if (res.error) { addError(res.error); return; }
+    $('addr').value = ''; $('name').value = '';
+    morph(load().length > 0 ? false : true);
   };
 
   var auto = $('auto');
@@ -3783,257 +4167,50 @@
     ], true);
   }
 
-  // ───── 本机服务（只有桌面客户端有这组命令；手机上 local_status 调用失败，整栏保持隐藏） ─────
-  var LTAIL = 'cosyee.local.tailnet', LOCAL_URL = 'http://127.0.0.1:7878';
-  var lst = null, lbusy = false, lbusyLabel = '';
-  var tailnet = $('l-tailnet');
-  tailnet.checked = localStorage.getItem(LTAIL) !== '0';
-  tailnet.onchange = function () {
-    localStorage.setItem(LTAIL, tailnet.checked ? '1' : '0');
-    if (lst && lst.running) lmsg('改动在重新启动服务后生效（先停止再启动）。');
-  };
-  function setCheck(id, text, state) {
-    var el = typeof id === 'string' ? $(id) : id;
-    el.className = state || '';
-    el.querySelector('span').textContent = text;
-    el.querySelector('use').setAttribute('href', state === 'bad' ? '#i-alert' : '#i-check');
-    el.title = text;
+  // ───── 通用工具函数 ─────
+  function h(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text != null) e.textContent = text;
+    return e;
   }
-  function lmsg(text, isError) { var m = $('local-msg'); m.textContent = text || ''; m.className = isError ? 'error' : ''; }
-  // 服务端版本：客户端自己读 server-dist 分支的 package.json 比较，不经过服务端
-  var srvLatest = '', srvCheckErr = '', srvChecking = false, srvAutoChecked = false;
+  function iconBtn(iconName, title) {
+    var b = h('button', 'icon-btn');
+    b.type = 'button';
+    b.title = title;
+    b.setAttribute('aria-label', title);
+    b.innerHTML = '<svg class="i"><use href="#' + iconName + '"/></svg>';
+    return b;
+  }
+  function errText(e) { return typeof e === 'string' ? e : (e && e.message) || String(e); }
+  function apiErrInfo(e) {
+    if (e && typeof e === 'object' && typeof e.kind === 'string') return e;
+    return { kind: 'other', error: errText(e) };
+  }
+  function fmtVer(v) {
+    if (!v) return '';
+    return /^\d/.test(v) ? 'v' + v : String(v);
+  }
+  function motionReduced() {
+    return document.documentElement.getAttribute('data-motion') === 'reduce'
+      || !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  }
   function srvVerParts(v) {
     var m = /^v?(\d+)\.(\d+)\.(\d+)(?:-main\.(\d+))?$/.exec(String(v || '').trim());
     return m ? [+m[1], +m[2], +m[3], m[4] == null ? -1 : +m[4]] : null;
   }
-  /** a 比 b 新返回 true；同一个 X.Y.Z 下 -main.N 按 N 比，正式版最旧 */
   function srvNewer(a, b) {
     var x = srvVerParts(a), y = srvVerParts(b);
     if (!x || !y) return false;
     for (var i = 0; i < 4; i++) if (x[i] !== y[i]) return x[i] > y[i];
     return false;
   }
-  async function srvCheck(quiet) {
-    if (srvChecking) return;
-    srvChecking = true; lrender();
-    try { srvLatest = await invoke('server_latest'); srvCheckErr = ''; }
-    catch (e) { srvCheckErr = errText(e); }
-    finally { srvChecking = false; }
-    lrender();
-    if (!quiet && !srvCheckErr && lst && lst.installed && lmode() === 'package') lmsg(srvNewer(srvLatest, lst.installed) ? '' : '已是最新版本。');
-  }
-  // ── 服务来源（服务包 / 源码）：客户端支持时（local_status 带 mode）才出现 ──
-  var lui = null, lPendingMode = null, lModeSeq = 0, lPendingRemote = null, lCfgGen = 0, lFailed = null;
-  var lcheck = { key: null, checking: false, res: null, err: '' };
-  function lmode() { return lPendingMode || modeOf(lst); }
-  /** 状态里没带 SourceInfo 时沿用同一目录上次查到的结果，避免定时刷新把它冲掉 */
   function mergeStatus(prev, next) {
     var merged = Object.assign({}, prev, next);
     var old = prev && prev.sourceInfo;
     if (!srcInfoOf(merged) && old && merged.source && samePath(old.path, merged.source.path)) merged.sourceInfo = old;
     return merged;
   }
-  function lapply(res) {
-    if (!res) return;
-    lCfgGen++;
-    lst = mergeStatus(lst, res);
-    lrender();
-  }
-  function buildLocalSource() {
-    var seg = createSeg({ label: '服务来源', options: SOURCE_OPTIONS, onSelect: setLocalMode });
-    $('l-mode').appendChild(seg.el);
-    var inner = h('div');
-    inner.hidden = true;
-    $('l-src').appendChild(inner);
-    var fold = heightFlow($('l-src'), inner);
-    var src = createSourcePanel({
-      api: localApi,
-      gh: localGh,
-      // 系统对话框用不了时退回网页目录窗口
-      pickDir: function (button, path) {
-        return invoke('pick_folder', { title: '选择源码位置' }).catch(function () {
-          return openDirPicker({ api: localApi, from: button, start: path, host: (lst && lst.host) || '本机' });
-        });
-      },
-      apply: lapply,
-      setInfo: function (info) { lapply({ sourceInfo: info }); },
-      gotoGh: function () {
-        var row = compRows.filter(function (r) { return r.id === 'gh'; })[0];
-        flashHighlight(row && !row.el.hidden ? row.el : $('components'));
-      },
-    });
-    inner.appendChild(src.el);
-    $('l-remote-row').hidden = false;
-    $('l-remote').onchange = function () {
-      var value = $('l-remote').checked;
-      lPendingRemote = value;
-      lmsg('');
-      lrender();
-      localApi('PUT', '/config', { remote: value }).then(function (res) {
-        lPendingRemote = null;
-        lapply(res);
-      }, function (e) {
-        lPendingRemote = null;
-        lCfgGen++;
-        lmsg((value ? '开启' : '关闭') + '远程管理失败：' + apiMsg(e), true);
-        lrender();
-      });
-    };
-    lui = {
-      seg: seg, fold: fold, src: src, rendered: false,
-      job: createJobWatch(localApi, $('local-log'), function (job) {
-        if (!lst) return;
-        lst = Object.assign({}, lst, { job: job });
-        lrender();
-      }),
-    };
-  }
-  function setLocalMode(mode) {
-    var my = ++lModeSeq;
-    lPendingMode = mode;
-    lFailed = null;
-    lmsg('');
-    closePopIn($('local-card'));
-    lCfgGen++;
-    lrender();
-    localApi('PUT', '/config', { mode: mode }).then(function (res) {
-      if (my !== lModeSeq) return;
-      lPendingMode = null;
-      srvAutoChecked = false;
-      lapply(res);
-    }, function (e) {
-      if (my !== lModeSeq) return;
-      lPendingMode = null;
-      lCfgGen++;
-      lmsg('切换服务来源失败：' + apiMsg(e), true);
-      lrender();
-    });
-  }
-  function lcheckSource(quiet) {
-    if (lcheck.checking || !lst) return;
-    var mine = lcheck = { key: checkKey(lst, 'source'), checking: true, res: null, err: '' };
-    lrender();
-    localApi('POST', '/check').then(function (res) { mine.res = res; }, function (e) { mine.err = apiMsg(e); }).then(function () {
-      mine.checking = false;
-      if (lcheck !== mine) return;
-      lrender();
-      if (!quiet && !mine.err && mine.res && !mine.res.error && !mine.res.updateAvailable) lmsg('已是最新版本。');
-    });
-  }
-  function lrender() {
-    var st = lst;
-    if (!st) return;
-    if (st.mode && !lui) buildLocalSource();
-    var mode = lmode();
-    var jobRunning = jobRunningIn(st);
-    var b = lbusy || st.busy || jobRunning;
-    if (lui) {
-      lui.seg.set(mode, lui.rendered);
-      lui.seg.setDisabled(b);
-      lui.fold.set(mode === 'source', lui.rendered);
-      lui.src.update(Object.assign({}, st, { mode: mode }), b);
-      lui.rendered = true;
-      $('l-remote').checked = lPendingRemote === null ? !!st.remoteEnabled : lPendingRemote;
-      $('l-remote').disabled = lPendingRemote !== null;
-    }
-    $('local-card').classList.toggle('busy', !!b);
-    // 切换中的状态还是旧来源的：版本与按钮等返回后再换，避免闪过对不上的内容
-    if (lPendingMode && lPendingMode !== modeOf(st)) {
-      $('cp-server-check').disabled = $('cp-server-update').disabled = $('l-start').disabled = $('l-stop').disabled = true;
-      return;
-    }
-    var ck = lcheck.key === checkKey(st, mode) ? lcheck : { checking: false, res: null, err: '' };
-    if (mode === 'package') {
-      var latest = srvLatest ? { latest: srvLatest, updateAvailable: !!st.installed && srvNewer(srvLatest, st.installed) } : null;
-      ck = { checking: srvChecking, res: latest, err: srvCheckErr };
-    }
-    var view = serviceView(st, mode, ck, lFailed || (st.job && st.job.state === 'failed' ? st.job : null));
-    var verText = view.text, verTone = view.tone;
-    if (jobRunning) { verText = (st.job.step || '正在' + (JOB_NAMES[st.job.kind] || '处理')) + '…'; verTone = 'up'; }
-    else if (lbusy && lbusyLabel) { verText = lbusyLabel + '…'; verTone = 'up'; }
-    var ver = $('cp-server-ver');
-    setText(ver, verText);
-    ver.className = 'ver' + (verTone ? ' ' + verTone : '');
-    ver.title = verText;
-    $('cp-server-check').hidden = !view.check;
-    $('cp-server-check').disabled = b || ck.checking;
-    var ub = $('cp-server-update');
-    ub.hidden = !view.update;
-    setText(ub.querySelector('span'), view.update || '更新');
-    ub.disabled = b;
-    var note = $('cp-server-note');
-    note.className = 'sub-hint' + (view.level ? ' ' + view.level : '') + (view.level === 'info' ? ' is-clamp' : '');
-    setText(note, view.note);
-    note.title = view.level === 'info' ? view.note : '';
-    var pill = $('l-run');
-    pill.hidden = !(st.installed || st.running || b);
-    pill.className = 'pill sm' + (st.running ? ' ok' : '');
-    setText(pill.querySelector('span'), b ? '处理中' : st.running ? '运行中' : '未运行');
-    $('l-addr').hidden = !st.running;
-    $('l-actions').hidden = !(st.installed || st.running || view.isRepo);
-    $('l-start').hidden = st.running || !view.canStart;
-    $('l-start').disabled = b;
-    $('l-open').hidden = !st.running;
-    $('l-open').className = 'btn' + (st.running ? ' primary' : '');
-    $('l-stop').hidden = !st.running;
-    $('l-stop').disabled = b;
-    if (mode === 'package') {
-      if (st.installed && !srvAutoChecked) { srvAutoChecked = true; srvCheck(true); }
-    } else if (!b && !lPendingMode && view.isRepo && !lcheck.checking && lcheck.key !== checkKey(st, mode)) lcheckSource(true);
-    // 页面打开时就有任务在跑（或别处发起的）：接上日志
-    if (lui && jobRunning && !lbusy && !lui.job.active()) {
-      lui.job.watch().then(afterLocalJob, function () {});
-    }
-  }
-  function afterLocalJob() {
-    lcheck.key = null;
-    srvAutoChecked = false;
-    lCfgGen++;
-    return lrefresh().then(function () { if (lui && lmode() === 'source') lui.src.refresh(); });
-  }
-  async function lrefresh() {
-    var gen = lCfgGen, next;
-    try { next = await invoke('local_status'); } catch (e) { return; }
-    if (gen !== lCfgGen) return; // 请求期间改过配置：这份结果可能是旧的
-    lst = mergeStatus(lst, next);
-    $('local').hidden = false;
-    $('components').hidden = false;
-    $('comp-card').hidden = false;
-    lrender();
-    // 服务端没运行时组件改由客户端直接读（每次要起一个 node 进程）：只在切换到离线、出错或有任务在跑时刷新
-    if (!lst.running) {
-      if (!compOffline || !compLoaded || compErr || compRows.some(function (r) { return r.jobRunning(); })) compsFetch().catch(function () {});
-    } else if (!compLoaded || compErr || compOffline) compsFetch().catch(function () {});
-  }
-  function errText(e) { return typeof e === 'string' ? e : (e && e.message) || String(e); }
-  /** verLabel：执行期间版本那一行显示的字（安装 / 更新时用） */
-  async function lrun(label, fn, verLabel) {
-    lbusy = true; lbusyLabel = verLabel || ''; lFailed = null; if (lst) lrender();
-    lmsg(label + '…');
-    try { await fn(); lmsg(''); }
-    catch (e) {
-      // 任务失败的原因显示在版本行下面，这里不重复
-      if (e && e.job) { lFailed = e.job; lmsg(''); }
-      else lmsg(label + '失败：' + apiMsg(e), true);
-    }
-    finally {
-      lbusy = false; lbusyLabel = ''; lcheck.key = null; lCfgGen++;
-      await lrefresh();
-      if (lui && lmode() === 'source') lui.src.refresh();
-    }
-  }
-  /** 跟到任务结束，失败时抛出 */
-  async function lfollow() {
-    var job = await lui.job.watch();
-    if (job && job.state === 'failed') throw jobFailure(job);
-  }
-  /** 源码模式的启动：没编译过会先编译，返回的状态里带着任务 */
-  async function lstartSource() {
-    var res = await localApi('POST', '/start', { tailnet: tailnet.checked });
-    lapply(res);
-    if (jobRunningIn(res)) await lfollow();
-  }
-  /** 把「本机」加进服务器列表（已有就不动） */
   function ensureLocalEntry() {
     var list = load(), hit = list.filter(function (x) { return x.url === LOCAL_URL; })[0];
     if (hit) return hit;
@@ -4042,1687 +4219,6 @@
     save(list);
     render();
     return hit;
-  }
-  async function linstall() {
-    var wasRunning = lst && lst.running;
-    var box = $('local-log'), seen = 0;
-    box.textContent = ''; box.className = 'show';
-    var poll = setInterval(async function () {
-      try {
-        var lines = await invoke('local_log', { from: seen });
-        if (lines.length) { seen += lines.length; box.textContent += lines.join('\n') + '\n'; box.scrollTop = box.scrollHeight; }
-      } catch (e) { /* 忽略 */ }
-    }, 400);
-    try {
-      if (wasRunning) await invoke('local_stop'); // 先停掉旧版本，装完再用新版本启动
-      await invoke('local_install');
-      if (wasRunning) await invoke('local_start', { tailnet: tailnet.checked });
-    } finally {
-      clearInterval(poll);
-      var rest = await invoke('local_log', { from: seen }).catch(function () { return []; });
-      if (rest.length) box.textContent += rest.join('\n') + '\n';
-      box.scrollTop = box.scrollHeight;
-    }
-  }
-  // ───── 服务卡片控制器（内置 Tailscale 在用：请求、日志轮询、离线 / 404 / 409 渲染） ─────
-  function fmtDate(ms) {
-    if (!ms || typeof ms !== 'number') return '';
-    var d = new Date(ms);
-    if (isNaN(d.getTime())) return '';
-    var pad = function (n) { return n < 10 ? '0' + n : String(n); };
-    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
-  }
-  function apiErrInfo(e) {
-    if (e && typeof e === 'object' && typeof e.kind === 'string') return e;
-    return { kind: 'other', error: errText(e) };
-  }
-  function createServiceCard(cfg) {
-    var logTimer = null, logFrom = 0, logInFlight = null, logResetGen = 0, logSession = 0;
-    var LOG_FLUSH_MAX = 20;
-    var card = {
-      st: null,
-      err: null,
-      busy: false,
-      inFlight: false,
-      confirm: null,
-      msg: function (text, isError) {
-        var m = $(cfg.msgId);
-        m.textContent = text || '';
-        m.className = 'local-msg' + (isError ? ' error' : '');
-      },
-      pollLogOnce: function () {
-        if (logInFlight) return logInFlight;
-        var gen = logResetGen;
-        var p = (async function () {
-          var added = 0;
-          var reset = false;
-          try {
-            var res = await invoke(cfg.logCmd, Object.assign({ from: logFrom }, cfg.logExtra));
-            if (gen !== logResetGen) return { added: 0, reset: false, stale: true };
-            // 服务端开始了新的任务、日志重新编号：从头取
-            if (res && typeof res.next === 'number' && res.next < logFrom) {
-              logFrom = 0;
-              $(cfg.logId).textContent = '';
-              reset = true;
-              return { added: 0, reset: true, stale: false };
-            }
-            if (res && Array.isArray(res.lines) && res.lines.length) {
-              var box = $(cfg.logId);
-              box.classList.add('show');
-              box.textContent += res.lines.join('\n') + '\n';
-              box.scrollTop = box.scrollHeight;
-              added = res.lines.length;
-              logFrom = typeof res.next === 'number' ? res.next : logFrom + res.lines.length;
-            } else if (res && typeof res.next === 'number') {
-              logFrom = res.next;
-            }
-          } catch (e) { /* 忽略增量轮询瞬时错误 */ }
-          finally {
-            if (logInFlight === p) logInFlight = null;
-          }
-          return { added: added, reset: reset, stale: false };
-        })();
-        logInFlight = p;
-        return p;
-      },
-      startLog: function (reset) {
-        var box = $(cfg.logId);
-        if (reset) {
-          logResetGen++;
-          logSession++;
-          box.textContent = '';
-          logFrom = 0;
-        } else if (!logTimer) {
-          logSession++;
-        }
-        box.classList.add('show');
-        var mySession = logSession;
-        if (!logTimer) {
-          logTimer = setInterval(function () { card.pollLogOnce(); }, 500);
-        }
-        if (logInFlight) {
-          logInFlight.then(function () {
-            if (logTimer && logSession === mySession) card.pollLogOnce();
-          });
-        } else {
-          card.pollLogOnce();
-        }
-      },
-      stopLog: function (flush) {
-        if (logTimer) { clearInterval(logTimer); logTimer = null; }
-        if (!flush) {
-          logResetGen++;
-          logSession++;
-          return;
-        }
-        var mySession = logSession;
-        var myGen = logResetGen;
-        (async function () {
-          // 等在途请求结束后再取，确保同一时刻只有一个请求在途且 logFrom 为最新值
-          if (logInFlight) await logInFlight;
-          if (mySession !== logSession || myGen !== logResetGen) return;
-          for (var i = 0; i < LOG_FLUSH_MAX; i++) {
-            var r = await card.pollLogOnce();
-            if (mySession !== logSession || myGen !== logResetGen) return;
-            if (!r || (!r.added && !r.reset)) break;
-          }
-          if (mySession !== logSession || myGen !== logResetGen) return;
-          if (cfg.onLogFlushed) cfg.onLogFlushed(card, card.st);
-        })();
-      },
-      setOffline: function () {
-        card.st = null;
-        card.err = { kind: 'offline', error: '服务端未运行' };
-        card.confirm = null;
-        card.stopLog(false);
-        if (cfg.onReset) cfg.onReset();
-        card.render();
-      },
-      applyStatus: function (st) {
-        card.st = st;
-        card.err = null;
-        if (cfg.isJobRunning(st)) {
-          if (!logTimer) card.startLog(false);
-        } else if (logTimer) {
-          card.stopLog(true);
-        }
-        if (cfg.onStatus) cfg.onStatus(card, st);
-        card.render();
-      },
-      refresh: async function () {
-        if (card.inFlight) return;
-        card.inFlight = true;
-        try {
-          card.applyStatus(await (cfg.fetchStatus ? cfg.fetchStatus() : invoke(cfg.statusCmd)));
-        } catch (e) {
-          var info = apiErrInfo(e);
-          if (info.kind === 'offline') card.setOffline();
-          else {
-            card.err = info;
-            if (info.kind === 'unsupported') {
-              card.st = null;
-              card.confirm = null;
-              card.stopLog(false);
-              if (cfg.onReset) cfg.onReset();
-            }
-            card.render();
-          }
-        } finally {
-          card.inFlight = false;
-        }
-      },
-      renderUnavailable: function () {
-        var offline = card.err && card.err.kind === 'offline';
-        var unsupported = card.err && card.err.kind === 'unsupported';
-        if (card.st && !offline && !unsupported) return false;
-        cfg.checkIds.forEach(function (id) { setCheck(id, '…', 'wait'); });
-        var pill = $(cfg.pillId);
-        pill.hidden = false;
-        pill.className = (cfg.pillClass || 'pill') + (unsupported || (card.err && !offline) ? ' bad' : '');
-        pill.querySelector('span').textContent = offline ? (cfg.offlinePill || '服务端未运行') : unsupported ? '需更新服务端' : card.err ? '读取失败' : '检查中';
-        $(cfg.cardId).classList.remove('busy');
-        if (cfg.confirmIds) $(cfg.confirmIds.box).hidden = true;
-        var hint = $(cfg.hintId);
-        if (offline) {
-          hint.className = 'sub-hint';
-          hint.textContent = cfg.offlineHint != null ? cfg.offlineHint : '服务端未运行，请先启动上方的 Cosyee 服务端。';
-        } else if (unsupported) {
-          hint.className = 'sub-hint warn';
-          hint.textContent = cfg.unsupportedText;
-        } else if (card.err) {
-          hint.className = 'sub-hint error';
-          hint.textContent = card.err.error || '无法读取状态';
-        } else {
-          hint.className = 'sub-hint';
-          hint.textContent = '';
-        }
-        cfg.renderOfflineControls();
-        return true;
-      },
-      renderConfirm: function (busy) {
-        var ids = cfg.confirmIds;
-        if (!card.confirm) { $(ids.box).hidden = true; return; }
-        $(ids.text).textContent = card.confirm.text;
-        $(ids.ok).textContent = card.confirm.okLabel;
-        $(ids.ok).disabled = busy;
-        $(ids.cancel).disabled = busy;
-        $(ids.box).hidden = false;
-      },
-      render: function () {
-        if (!card.renderUnavailable()) cfg.renderOnline(card);
-      },
-      runAction: async function (label, fn, opts) {
-        opts = opts || {};
-        card.busy = true;
-        if (opts.clearConfirm) card.confirm = null;
-        card.render();
-        card.msg(opts.startMsg || (label + '中…'));
-        if (opts.withLog) card.startLog(true);
-        try {
-          var res = await fn();
-          if (opts.clearConfirm !== false) card.confirm = null;
-          if (opts.onResult) opts.onResult(card, res);
-          else {
-            card.msg(opts.doneMsg || '');
-            if (res && typeof res === 'object') card.applyStatus(res);
-          }
-        } catch (e) {
-          var info = apiErrInfo(e);
-          if (opts.withLog) card.stopLog(false);
-          if (opts.onConflict && info.kind === 'conflict' && typeof info.running === 'number' && info.running > 0) {
-            card.confirm = opts.onConflict(info.running);
-            card.msg('');
-            card.render();
-          } else {
-            if (info.kind === 'offline') card.setOffline();
-            card.msg(label + '失败：' + (info.error || errText(e)), true);
-          }
-        } finally {
-          card.busy = false;
-          card.render();
-        }
-      },
-    };
-    return card;
-  }
-
-  // ───── 组件列表（kiro.rs / Claude CLI / agy / 内置浏览器）：一张卡片、一行一个组件 ─────
-  // 检查、更新、启停都由 Cosyee 服务端执行（/api/components），服务端没运行时整张卡片只显示一行
-  function fmtTime(ms) {
-    var d = fmtDate(ms);
-    if (!d) return '';
-    var x = new Date(ms), pad = function (n) { return n < 10 ? '0' + n : String(n); };
-    return d + ' ' + pad(x.getHours()) + ':' + pad(x.getMinutes());
-  }
-  // release tag（v0.9.9）原样显示；旧版本的 40 位 sha 才截成 7 位
-  function shortVer(v) { return /^[0-9a-f]{40}$/i.test(v || '') ? v.slice(0, 7) : (v || ''); }
-  function h(tag, cls, text) {
-    var e = document.createElement(tag);
-    if (cls) e.className = cls;
-    if (text != null) e.textContent = text;
-    return e;
-  }
-  function iconBtn(icon, title) {
-    var b = h('button', 'icon-btn');
-    b.type = 'button';
-    b.title = title;
-    b.setAttribute('aria-label', title);
-    b.innerHTML = '<svg class="i"><use href="#' + icon + '"/></svg>';
-    return b;
-  }
-
-  /** 一个组件的日志增量轮询（component_log），写进 box */
-  function createCompLog(id, box) {
-    var from = 0, timer = null, inflight = false;
-    function poll() {
-      if (inflight) return Promise.resolve();
-      inflight = true;
-      return invoke('component_log', { id: id, from: from }).then(function (r) {
-        if (r && typeof r.next === 'number' && r.next < from) { from = 0; box.textContent = ''; }
-        else if (r && Array.isArray(r.lines) && r.lines.length) {
-          box.textContent += r.lines.join('\n') + '\n';
-          box.scrollTop = box.scrollHeight;
-          from = typeof r.next === 'number' ? r.next : from + r.lines.length;
-        } else if (r && typeof r.next === 'number') from = r.next;
-      }).catch(function () { /* 忽略瞬时错误 */ }).then(function () { inflight = false; });
-    }
-    return {
-      active: function () { return !!timer; },
-      once: poll,
-      start: function (reset) {
-        if (reset) { from = 0; box.textContent = ''; }
-        if (!timer) timer = setInterval(poll, 500);
-        poll();
-      },
-      stop: function (flush) {
-        if (timer) { clearInterval(timer); timer = null; }
-        if (flush) poll();
-      },
-    };
-  }
-
-  /** ComponentStatus → 一行要显示的东西。hasService：这个组件带常驻服务（kiro.rs） */
-  function compView(st, hasService) {
-    var job = st.job || null;
-    var running = !!(job && job.state === 'running');
-    var installing = running && job.kind === 'install';
-    var canInstall = !st.installed && !!st.installable;
-    var avail = !!st.installed && !st.custom && !!st.updateAvailable;
-    var svc = st.installed && st.service ? st.service : null;
-    // 服务端没运行：程序照常检查、更新，服务的状态和启停按钮置灰
-    var svcOff = !svc && !!hasService && compOffline && !!st.installed;
-    var tips = [];
-    var v = {
-      ver: st.installed ? (shortVer(st.version) || '已安装') : '—', verTone: '',
-      text: '', tone: '', dot: '', err: '', add: false,
-      running: running, installing: installing, canInstall: canInstall, avail: avail, svc: svc, svcOff: svcOff,
-      blocked: avail && !running && st.busy > 0,
-    };
-    if (avail) v.verTone = 'up';
-    if (running) { v.text = installing ? '正在安装…' : '正在更新…'; v.tone = 'up'; }
-    else if (!st.installed) {
-      v.text = '未安装'; v.tone = 'warn';
-      if (!canInstall && !st.custom) tips.push(st.id === 'claude' ? '没找到 claude 命令，请先安装并登录 Claude Code。' : '还没有安装。');
-    } else if (svcOff) {
-      v.dot = 'idle'; v.text = '服务端未运行'; v.tone = 'off';
-      tips.push('kiro.rs 服务随 Cosyee 服务端启动，服务端运行后才能启停和打开管理页面。');
-      if (avail) tips.push('有新版' + (st.latest ? ' ' + st.latest : '') + '，可以直接更新。');
-    } else if (svc) {
-      var s = svc.state;
-      var acc = svc.accounts || { total: 0, usable: 0 };
-      if (s === 'failed') { v.dot = 'bad'; v.text = '启动失败'; v.tone = 'bad'; v.err = '启动失败：' + (svc.error || '未知错误'); }
-      else if (s === 'stopped') { v.dot = 'idle'; v.text = '已停止'; if (svc.enabled === false) tips.push('已手动停止，点 ▶ 启动。'); }
-      else if (s === 'starting') { v.dot = 'ok'; v.text = '启动中…'; }
-      else if (svc.outdated) { v.dot = 'warn'; v.text = '需重启生效'; v.tone = 'warn'; tips.push('kiro.rs 已更新，服务还在用旧版，点「重启」后生效。'); }
-      else if (!acc.total) { v.dot = 'ok'; v.text = '运行中 · 还没有账号'; v.add = true; }
-      else {
-        v.dot = 'ok';
-        v.text = '运行中 · ' + acc.usable + '/' + acc.total + ' 账号可用';
-        if (acc.usable < acc.total) {
-          v.tone = 'warn';
-          tips.push('有 ' + (acc.total - acc.usable) + ' 个账号额度用完或被 kiro.rs 停用，详情看账号列表或管理页面。');
-        }
-      }
-      if (svc.port && (s === 'ready' || s === 'starting')) tips.push('地址：127.0.0.1:' + svc.port);
-    } else if (st.custom) v.text = '自定义程序';
-    else if (st.checkError) { v.text = '检查失败'; v.tone = 'warn'; }
-    else if (avail) { v.text = '有新版' + (st.latest ? ' ' + shortVer(st.latest) : ''); v.tone = 'up'; }
-    else if (st.latest) { v.text = '已是最新'; v.tone = 'ok'; }
-    if (st.id === 'gh' && st.custom) {
-      // gh 的「自定义」多半是系统里装好的那份
-      if (v.text === '自定义程序') v.text = '已安装（系统）';
-      tips.push('这是系统安装的 gh（或你指定的程序），不检查更新。');
-    } else if (st.custom) tips.push('这是你指定的程序（环境变量或源码运行），不检查更新。');
-    if (st.checkError && !running) tips.push('检查更新失败：' + st.checkError);
-    if (job && job.state === 'failed') {
-      v.err = (v.err ? v.err + '\n' : '') + (job.kind === 'install' ? '安装失败：' : '更新失败：') + (job.error || '未知错误');
-    }
-    if (v.blocked) tips.push('有 ' + st.busy + ' 个任务在用，' + (st.pending ? '结束后会自动更新。' : '等它们结束再更新。'));
-    var when = fmtTime(st.checkedAt);
-    if (when) tips.push('上次检查：' + when);
-    tips.push('点击查看日志');
-    v.title = tips.join('\n');
-    return v;
-  }
-  var PART_GROUPS = [
-    { kind: 'skill', label: '子技能' },
-    { kind: 'tool', label: '工具' },
-    { kind: 'dep', label: '依赖' },
-  ];
-  function motionReduced() {
-    return document.documentElement.getAttribute('data-motion') === 'reduce';
-  }
-  /** 工具部件的档位：只留 id 有效的项，name 缺省用 id */
-  function partLevels(pt) {
-    if (!pt || !Array.isArray(pt.levels)) return [];
-    return pt.levels.filter(function (lv) { return lv && typeof lv.id === 'string' && lv.id; }).map(function (lv) {
-      return { id: lv.id, name: typeof lv.name === 'string' && lv.name ? lv.name : lv.id };
-    });
-  }
-  function hasPartJobRunning(st) {
-    return !!(st && Array.isArray(st.parts) && st.parts.some(function (pt) {
-      return !!(pt && pt.job && pt.job.state === 'running');
-    }));
-  }
-  /** 一行组件：名称、版本、状态文字、右侧按钮；带 parts 时可展开管理部件；下面的展开区平时收起，只在有日志 / 确认 / 错误时出现 */
-  /** kiro.rs 行下的「Tailscale 内网访问」：tailnet 里其它设备连本机 kiro.rs 用的 Base URL 与专用 Key，分 Anthropic / OpenAI 两种写法 */
-  function createKiroTailnet() {
-    var MODE_KEY = 'cosyee.kiroTailnetMode';
-    var mode = 'anthropic';
-    try { if (localStorage.getItem(MODE_KEY) === 'openai') mode = 'openai'; } catch (e) { /* 忽略 */ }
-    var data = null, err = '', loading = false, reveal = false, confirm = false, rotating = false, open = false, seq = 0;
-
-    var wrap = h('div', 'comp-tn');
-    var inner = h('div', 'comp-parts-in');
-    inner.id = 'comp-tn-kiro';
-    inner.hidden = true;
-    var box = h('div', 'comp-parts-box kt');
-    inner.appendChild(box);
-    wrap.appendChild(inner);
-    var flow = heightFlow(wrap, inner);
-
-    var head = h('div', 'kt-head');
-    var seg = createSeg({
-      label: '接口格式',
-      options: [{ value: 'anthropic', label: 'Anthropic' }, { value: 'openai', label: 'OpenAI' }],
-      onSelect: function (v) {
-        mode = v;
-        try { localStorage.setItem(MODE_KEY, v); } catch (e) { /* 忽略 */ }
-        render();
-      },
-    });
-    seg.el.classList.add('kt-seg');
-    seg.set(mode, false);
-    var note = h('span', 'kt-note', '只有同一 tailnet 里的设备能连');
-    head.append(seg.el, note);
-
-    var status = h('p', 'kt-status');
-    status.setAttribute('role', 'status');
-    var retry = h('button', 'comp-link', '重试');
-    retry.type = 'button';
-    retry.onclick = function () { load(); };
-
-    function copyBtn(title, getText) {
-      var b = iconBtn('i-copy', title);
-      b.classList.add('kt-copy');
-      var timer = 0;
-      b.onclick = function () {
-        var text = getText();
-        if (!text) return;
-        copyText(text).then(function (ok) {
-          if (!ok) return;
-          b.classList.add('copied');
-          b.innerHTML = '<svg class="i"><use href="#i-check"/></svg>';
-          b.title = '已复制';
-          clearTimeout(timer);
-          timer = setTimeout(function () {
-            b.classList.remove('copied');
-            b.innerHTML = '<svg class="i"><use href="#i-copy"/></svg>';
-            b.title = title;
-          }, 1400);
-        });
-      };
-      return b;
-    }
-    function field(label) {
-      var r = h('div', 'kt-row');
-      var val = h('code', 'kt-val');
-      r.append(h('span', 'kt-lbl', label), val);
-      return { el: r, val: val };
-    }
-
-    var fields = h('div', 'kt-fields');
-    var fUrl = field('Base URL');
-    fUrl.el.appendChild(copyBtn('复制 Base URL', function () { return baseUrl(); }));
-    var fKey = field('API Key');
-    var revealBtn = h('button', 'comp-link kt-reveal');
-    revealBtn.type = 'button';
-    revealBtn.onclick = function () { reveal = !reveal; render(); };
-    fKey.el.append(revealBtn, copyBtn('复制 API Key', function () { return data && data.apiKey; }));
-    fields.append(fUrl.el, fKey.el);
-
-    var envBox = h('div', 'kt-env');
-    var envPre = h('pre', 'kt-env-pre');
-    var envCopy = copyBtn('复制环境变量', function () { return envText(true); });
-    envBox.append(envPre, envCopy);
-
-    var foot = h('div', 'kt-foot');
-    var rotBtn = h('button', 'btn ghost kt-btn', '换一个 Key');
-    rotBtn.type = 'button';
-    rotBtn.onclick = function () { confirm = true; render(); };
-    foot.append(h('span', 'kt-hint', '这把 Key 只给内网设备用，和各账号的 Key 分开。'), rotBtn);
-
-    var conf = h('div', 'comp-confirm');
-    conf.setAttribute('role', 'alert');
-    var confOk = h('button', 'btn danger', '换 Key');
-    var confNo = h('button', 'btn ghost', '取消');
-    confOk.type = confNo.type = 'button';
-    conf.append(h('span', '', '旧 Key 会立即失效，正在用它的设备要换成新的'), confOk, confNo);
-    confNo.onclick = function () { confirm = false; render(); };
-    confOk.onclick = function () { load(true); };
-
-    var body = h('div', 'kt-body');
-    body.append(fields, envBox, foot, conf);
-    box.append(head, status, body);
-
-    function baseUrl() {
-      if (!data) return '';
-      return (mode === 'openai' ? data.openaiBaseUrl : data.anthropicBaseUrl) || '';
-    }
-    function masked(k) {
-      k = String(k || '');
-      return k.length > 12 ? k.slice(0, 3) + '••••••••' + k.slice(-4) : '••••••••';
-    }
-    function envText(full) {
-      if (!data) return '';
-      var k = full || reveal ? data.apiKey : masked(data.apiKey);
-      return mode === 'openai'
-        ? 'export OPENAI_BASE_URL=' + data.openaiBaseUrl + '\nexport OPENAI_API_KEY=' + k
-        : 'export ANTHROPIC_BASE_URL=' + data.anthropicBaseUrl + '\nexport ANTHROPIC_API_KEY=' + k;
-    }
-
-    async function load(rotate) {
-      var mine = ++seq;
-      loading = !rotate; rotating = !!rotate; err = '';
-      render();
-      try {
-        var res = await invoke(rotate ? 'kiro_tailnet_rotate' : 'kiro_tailnet');
-        if (mine !== seq) return;
-        data = res && typeof res === 'object' ? res : null;
-        if (rotate) { confirm = false; reveal = true; }
-        if (!data) err = '服务端返回的数据无效';
-      } catch (e) {
-        if (mine !== seq) return;
-        var info = apiErrInfo(e);
-        err = (rotate ? '换 Key 失败：' : '读取失败：') + (info.error || errText(e));
-      } finally {
-        if (mine === seq) { loading = false; rotating = false; render(); }
-      }
-    }
-
-    function render() {
-      var ok = !!(data && data.available && data.apiKey);
-      var text = '', tone = '';
-      if (loading && !ok) text = '正在读取…';
-      else if (err) { text = err; tone = 'error'; }
-      else if (data && !data.available) text = data.reason || '暂时不能从内网访问';
-      status.className = 'kt-status' + (tone ? ' ' + tone : '');
-      status.textContent = text;
-      if (err) status.append(' ', retry);
-      status.hidden = !text;
-      head.hidden = !ok;
-      body.hidden = !ok;
-      if (!ok) return;
-      setText(fUrl.val, baseUrl());
-      fUrl.val.title = baseUrl();
-      setText(fKey.val, reveal ? data.apiKey : masked(data.apiKey));
-      setText(revealBtn, reveal ? '隐藏' : '显示');
-      setText(envPre, envText(false));
-      conf.hidden = !confirm;
-      rotBtn.hidden = confirm;
-      rotBtn.disabled = confOk.disabled = confNo.disabled = rotating;
-      confOk.textContent = rotating ? '正在换…' : '换 Key';
-    }
-    render();
-
-    return {
-      wrap: wrap,
-      inner: inner,
-      isOpen: function () { return open; },
-      set: function (v, animate) {
-        if (v === open) return;
-        open = v;
-        if (v) {
-          // 每次展开都重读一次：Tailscale 地址、服务模式可能已经变了
-          reveal = false; confirm = false;
-          load();
-        } else {
-          seq++; loading = rotating = false; confirm = false;
-        }
-        flow.set(v, animate);
-      },
-    };
-  }
-
-  function createCompRow(def) {
-    var id = def.id;
-    var root = h('div', 'comp-item');
-    var row = h('div', 'comp-row');
-    var ico = h('span', 'comp-ico');
-    ico.innerHTML = '<svg class="i"><use href="#' + def.icon + '"/></svg>';
-    var ver = h('span', 'comp-ver');
-    var state = h('button', 'comp-state');
-    state.type = 'button';
-    var dot = h('i');
-    var stText = h('span');
-    state.append(dot, stText);
-    var addLink = h('button', 'comp-link', '添加账号');
-    addLink.type = 'button';
-    var btns = h('div', 'comp-btns');
-    var bStart = iconBtn('i-play', '启动');
-    var bStop = iconBtn('i-stop', '停止');
-    var bRestart = iconBtn('i-power', '重启');
-    var bAdmin = iconBtn('i-open', '打开 kiro.rs 管理页面');
-    var bCheck = iconBtn('i-refresh', '检查更新');
-    var bUpdate = h('button', 'btn primary comp-up');
-    bUpdate.type = 'button';
-    var bParts = iconBtn('i-chev', '展开部件');
-    bParts.classList.add('comp-exp');
-    bParts.hidden = true;
-    bParts.setAttribute('aria-expanded', 'false');
-    var bNet = iconBtn('i-globe', 'Tailscale 内网访问');
-    bNet.classList.add('comp-net');
-    bNet.hidden = true;
-    bNet.setAttribute('aria-expanded', 'false');
-    btns.append(bStart, bStop, bRestart, bAdmin, bNet, bCheck, bUpdate, bParts);
-    row.append(ico, h('b', 'comp-name', def.name), ver, state, addLink, btns);
-    var partsWrap = h('div', 'comp-parts');
-    var partsInner = h('div', 'comp-parts-in');
-    partsInner.id = 'comp-parts-' + id;
-    partsInner.hidden = true;
-    bParts.setAttribute('aria-controls', partsInner.id);
-    var partsBox = h('div', 'comp-parts-box');
-    partsInner.appendChild(partsBox);
-    partsWrap.appendChild(partsInner);
-    var partsFlow = heightFlow(partsWrap, partsInner);
-    var partsOpen = false;
-    var partGroups = Object.create(null);
-    PART_GROUPS.forEach(function (g) {
-      var gEl = h('div', 'comp-pg');
-      gEl.hidden = true;
-      var gHd = h('div', 'comp-pg-hd', g.label);
-      var gList = h('div', 'comp-pg-list');
-      gEl.append(gHd, gList);
-      partsBox.appendChild(gEl);
-      partGroups[g.kind] = { el: gEl, list: gList };
-    });
-    var partItems = Object.create(null);
-    var more = h('div', 'comp-more');
-    var msgEl = h('p', 'comp-msg');
-    var conf = h('div', 'comp-confirm');
-    conf.setAttribute('role', 'alert');
-    var confText = h('span');
-    var confOk = h('button', 'btn danger');
-    var confNo = h('button', 'btn ghost', '取消');
-    confOk.type = confNo.type = 'button';
-    conf.append(confText, confOk, confNo);
-    var logBox = h('pre', 'comp-log');
-    more.append(msgEl, conf, logBox);
-    root.append(row, partsWrap, more);
-    var tn = id === 'kiro' ? createKiroTailnet() : null;
-    if (tn) {
-      bNet.setAttribute('aria-controls', tn.inner.id);
-      root.insertBefore(tn.wrap, more);
-    }
-    var log = createCompLog(id, logBox);
-    var flashTimer = null;
-    // GitHub CLI 这一行下面带账号：状态、设备码登录、退出
-    var ghBox = null, ghBlock = null, ghVersion = null;
-    if (id === 'gh') {
-      ghBox = h('div', 'comp-gh');
-      ghBox.hidden = true;
-      root.appendChild(ghBox);
-    }
-    function renderGh(st) {
-      if (!ghBox) return;
-      var show = !!(st && st.installed);
-      ghBox.hidden = !show;
-      if (!show) return;
-      var version = String(st.version || '');
-      if (!ghBlock) {
-        ghBlock = createGhBlock({ api: localApi, store: localGh, canInstall: false, where: '这台电脑' });
-        ghBox.appendChild(ghBlock.el);
-        // 刚装好：之前读到的「没装」已经过时
-        if (localGh.st && !localGh.st.installed) localGh.load(true).catch(function () {});
-      } else if (version !== ghVersion) localGh.load(true).catch(function () {});
-      ghVersion = version;
-    }
-
-    /** 单个部件行：所有节点只建一次，状态刷新时增量更新属性，不重建 DOM */
-    function createPartItem(partId) {
-      var el = h('div', 'comp-part');
-      el.dataset.part = partId;
-      var prow = h('div', 'comp-part-row');
-      var pmain = h('div', 'comp-part-main');
-      var nameEl = h('span', 'comp-part-name');
-      var verEl = h('span', 'comp-part-ver');
-      var stEl = h('span', 'comp-part-st');
-      var stSpin = spinner();
-      stSpin.hidden = true;
-      var stSpan = h('span');
-      stEl.append(stSpin, stSpan);
-      var loginStEl = h('span', 'comp-part-login-st');
-      loginStEl.hidden = true;
-      pmain.append(nameEl, verEl, stEl, loginStEl);
-
-      var pacts = h('div', 'comp-part-acts');
-      var bInstall = h('button', 'btn primary comp-part-btn');
-      bInstall.type = 'button';
-      bInstall.hidden = true;
-      var bLogin = h('button', 'btn ghost comp-part-btn');
-      bLogin.type = 'button';
-      bLogin.hidden = true;
-      var swWrap = h('label', 'comp-sw');
-      swWrap.hidden = true;
-      var swInput = h('input');
-      swInput.type = 'checkbox';
-      swInput.setAttribute('role', 'switch');
-      swWrap.appendChild(swInput);
-      // 档位（工具带 levels 时显示在开关左侧）：选项随 levels 变化才重建
-      var lvWrap = h('div', 'comp-lv');
-      lvWrap.hidden = true;
-      lvWrap.setAttribute('role', 'radiogroup');
-      var lvBtns = [], lvKey = '';
-      pacts.append(bInstall, bLogin, lvWrap, swWrap);
-      prow.append(pmain, pacts);
-
-      var noteEl = h('p', 'comp-part-note');
-      noteEl.hidden = true;
-      var errEl = h('p', 'comp-part-err');
-      errEl.hidden = true;
-
-      var authBox = h('div', 'comp-part-auth');
-      authBox.hidden = true;
-      var authTop = h('div', 'comp-part-auth-top');
-      var authSpin = spinner();
-      var authMsg = h('span');
-      var bCancelLogin = h('button', 'btn ghost comp-part-btn', '取消');
-      bCancelLogin.type = 'button';
-      authTop.append(authSpin, authMsg, bCancelLogin);
-      var authCodeRow = h('div', 'comp-part-auth-code-row');
-      authCodeRow.hidden = true;
-      var codeBtn = h('button', 'comp-part-code');
-      codeBtn.type = 'button';
-      codeBtn.title = '点击复制验证码';
-      var codeText = h('span');
-      var codeIcon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-      codeIcon.setAttribute('class', 'i');
-      var codeUse = document.createElementNS('http://www.w3.org/2000/svg', 'use');
-      codeUse.setAttribute('href', '#i-copy');
-      codeIcon.appendChild(codeUse);
-      codeBtn.append(codeText, codeIcon);
-      var codeHint = h('span', 'comp-part-code-hint', '点击复制验证码');
-      authCodeRow.append(codeBtn, codeHint);
-      var authUrl = h('div', 'comp-part-auth-url');
-      authUrl.hidden = true;
-      authBox.append(authTop, authCodeRow, authUrl);
-
-      el.append(prow, noteEl, errEl, authBox);
-
-      var cur = null, compBusy = false;
-      var partBusy = false, enableBusy = false, levelBusy = false, levelPending = '', partErr = '';
-      var loginState = 'idle', loginCode = '', loginUrl = '', loginErr = '';
-      var loginTimer = null, loginGen = 0, copyTimer = null;
-
-      function stopLoginPoll() {
-        if (loginTimer) { clearTimeout(loginTimer); loginTimer = null; }
-      }
-      function renderItem() {
-        if (!cur) return;
-        var pt = cur;
-        var job = pt.job || null;
-        var jobRunning = !!(job && job.state === 'running');
-        var jobFailed = !!(job && job.state === 'failed');
-        var running = partBusy || jobRunning;
-
-        nameEl.textContent = pt.name || pt.id;
-
-        var verText = '', verUp = false;
-        if (pt.installed && pt.updateAvailable && pt.latest) {
-          verText = (shortVer(pt.version) || '已安装') + ' → ' + shortVer(pt.latest);
-          verUp = true;
-        } else if (pt.installed && pt.version) {
-          verText = shortVer(pt.version);
-        }
-        verEl.hidden = !verText;
-        verEl.textContent = verText;
-        verEl.className = 'comp-part-ver' + (verUp ? ' up' : '');
-
-        var stLabel = '', stTone = '';
-        if (running) {
-          stLabel = (job && job.kind === 'update') || (!job && pt.installed) ? '更新中…' : '安装中…';
-          stTone = 'up';
-        } else if (jobFailed) {
-          stLabel = job.kind === 'update' ? '更新失败' : '安装失败';
-          stTone = 'bad';
-        } else if (!pt.installed) {
-          stLabel = '未安装';
-          stTone = 'warn';
-        } else if (pt.system) {
-          stLabel = '系统自带';
-        } else if (pt.updateAvailable) {
-          stLabel = '有新版';
-          stTone = 'up';
-        } else {
-          stLabel = '已安装';
-          stTone = 'ok';
-        }
-        stSpin.hidden = !running;
-        stSpan.textContent = stLabel;
-        stEl.className = 'comp-part-st' + (stTone ? ' ' + stTone : '');
-
-        var hasLogin = !!(pt.login && pt.installed);
-        loginStEl.hidden = !hasLogin;
-        if (hasLogin) {
-          if (pt.login.loggedIn === true) {
-            loginStEl.textContent = pt.login.account ? '已登录 · ' + pt.login.account : '已登录';
-            loginStEl.className = 'comp-part-login-st ok';
-          } else if (pt.login.loggedIn === false) {
-            loginStEl.textContent = '未登录';
-            loginStEl.className = 'comp-part-login-st';
-          } else {
-            loginStEl.textContent = '登录状态未知';
-            loginStEl.className = 'comp-part-login-st';
-          }
-        }
-
-        var showInstall = running || !pt.installed || (pt.installed && pt.updateAvailable);
-        bInstall.hidden = !showInstall;
-        if (showInstall) {
-          bInstall.textContent = running ? ((job && job.kind === 'update') || (!job && pt.installed) ? '更新中…' : '安装中…') : (pt.installed ? '更新' : '安装');
-          bInstall.disabled = running || compBusy || compOffline;
-        }
-
-        var loginActive = loginState === 'starting' || loginState === 'waiting';
-        bLogin.hidden = !hasLogin;
-        if (hasLogin) {
-          bLogin.textContent = loginActive ? '登录中…' : (pt.login.loggedIn === true ? '重新登录' : '登录');
-          bLogin.disabled = loginActive || running || compOffline;
-        }
-
-        var isTool = pt.kind === 'tool';
-        swWrap.hidden = !isTool;
-        if (isTool) {
-          if (!enableBusy) swInput.checked = !!pt.enabled;
-          swInput.disabled = enableBusy || levelBusy || running || !pt.installed || compOffline;
-          swInput.setAttribute('aria-label', '启用' + (pt.name || pt.id));
-          swWrap.title = !pt.installed ? '未安装' : (pt.enabled ? '已启用' : '已停用');
-        }
-
-        var levels = isTool ? partLevels(pt) : [];
-        lvWrap.hidden = levels.length < 2;
-        if (levels.length >= 2) {
-          var key = levels.map(function (lv) { return lv.id + '\u0001' + lv.name; }).join('\u0002');
-          if (key !== lvKey) {
-            lvKey = key;
-            lvBtns = levels.map(function (lv) {
-              var b = h('button', '', lv.name);
-              b.type = 'button';
-              b.setAttribute('role', 'radio');
-              b.dataset.level = lv.id;
-              b.onclick = function () { chooseLevel(lv.id); };
-              return b;
-            });
-            lvWrap.replaceChildren.apply(lvWrap, lvBtns);
-          }
-          var curLevel = levelBusy && levelPending ? levelPending : String(pt.level || '');
-          var lvOff = levelBusy || enableBusy || running || !pt.installed || !pt.enabled || compOffline;
-          var hasChecked = lvBtns.some(function (b) { return b.dataset.level === curLevel; });
-          lvBtns.forEach(function (b, i) {
-            var on = b.dataset.level === curLevel;
-            b.setAttribute('aria-checked', String(on));
-            b.tabIndex = on || (!hasChecked && i === 0) ? 0 : -1;
-            b.disabled = lvOff;
-          });
-          lvWrap.setAttribute('aria-disabled', String(lvOff));
-          lvWrap.setAttribute('aria-label', (pt.name || pt.id) + '档位');
-          lvWrap.title = !pt.installed ? '未安装' : !pt.enabled ? '启用后可切换档位' : '档位';
-        }
-
-        noteEl.hidden = !pt.note;
-        noteEl.textContent = pt.note || '';
-
-        var errTextFull = partErr || (jobFailed ? (job.kind === 'update' ? '更新失败：' : '安装失败：') + (job.error || '未知错误') : '');
-        errEl.hidden = !errTextFull;
-        errEl.textContent = errTextFull;
-
-        var showAuth = loginActive || loginState === 'failed';
-        authBox.hidden = !showAuth;
-        if (showAuth) {
-          authBox.className = 'comp-part-auth' + (loginState === 'failed' ? ' error' : '');
-          authSpin.hidden = !loginActive;
-          if (loginState === 'starting') {
-            authMsg.textContent = '正在打开授权页…';
-            bCancelLogin.textContent = '取消';
-          } else if (loginState === 'waiting') {
-            authMsg.textContent = '已在内置浏览器打开授权页，请完成授权。';
-            bCancelLogin.textContent = '取消';
-          } else {
-            authMsg.textContent = '登录失败：' + (loginErr || '未知错误');
-            bCancelLogin.textContent = '关闭';
-          }
-          authCodeRow.hidden = !(loginState === 'waiting' && loginCode);
-          if (loginCode) codeText.textContent = loginCode;
-          authUrl.hidden = !(loginState === 'waiting' && loginUrl);
-          if (loginUrl) authUrl.textContent = loginUrl;
-        }
-      }
-
-      function applyLoginRes(res, gen) {
-        if (gen !== loginGen) return;
-        var s = res && typeof res.state === 'string' ? res.state : 'idle';
-        loginState = s;
-        loginCode = (res && res.code) || '';
-        loginUrl = (res && res.url) || '';
-        loginErr = (res && res.error) || '';
-        if (s === 'starting' || s === 'waiting') {
-          stopLoginPoll();
-          loginTimer = setTimeout(function () {
-            loginTimer = null;
-            if (gen !== loginGen) return;
-            invoke('component_part_login', { id: id, part: partId, action: 'status' }).then(
-              function (r) { applyLoginRes(r, gen); },
-              function (e) {
-                if (gen !== loginGen) return;
-                stopLoginPoll();
-                var info = apiErrInfo(e);
-                loginState = 'failed';
-                loginErr = info.error || errText(e);
-                renderItem();
-              }
-            );
-          }, 2000);
-        } else if (s === 'done') {
-          stopLoginPoll();
-          loginState = 'idle'; loginCode = ''; loginUrl = ''; loginErr = '';
-          compsFetch().catch(function () {});
-        } else if (s === 'failed') {
-          stopLoginPoll();
-          if (!loginErr) loginErr = '未知错误';
-        } else {
-          stopLoginPoll();
-          loginCode = ''; loginUrl = ''; loginErr = '';
-        }
-        renderItem();
-      }
-
-      bInstall.onclick = async function () {
-        if (!cur || partBusy) return;
-        var label = cur.installed ? '更新' : '安装';
-        partBusy = true;
-        partErr = '';
-        renderItem();
-        log.start(true);
-        p.render();
-        try {
-          var res = await invoke('component_part_install', { id: id, part: partId });
-          if (res && typeof res === 'object' && res.id) p.setStatus(res);
-          compsFetch().catch(function () {});
-        } catch (e) {
-          log.stop(false);
-          var info = apiErrInfo(e);
-          partErr = label + '失败：' + (info.error || errText(e));
-          if (info.kind === 'offline') compsFetch().catch(function () {});
-        } finally {
-          partBusy = false;
-          renderItem();
-          p.render();
-        }
-      };
-
-      swInput.onchange = async function () {
-        if (!cur || enableBusy) return;
-        var next = swInput.checked;
-        enableBusy = true;
-        partErr = '';
-        renderItem();
-        try {
-          var res = await invoke('component_part_enable', { id: id, part: partId, enabled: next });
-          if (res && typeof res === 'object' && res.id) p.setStatus(res);
-          else compsFetch().catch(function () {});
-        } catch (e) {
-          swInput.checked = !!cur.enabled;
-          var info = apiErrInfo(e);
-          partErr = (next ? '启用' : '停用') + '失败：' + (info.error || errText(e));
-          if (info.kind === 'offline') compsFetch().catch(function () {});
-        } finally {
-          enableBusy = false;
-          renderItem();
-        }
-      };
-
-      async function chooseLevel(next) {
-        if (!cur || levelBusy || enableBusy || next === String(cur.level || '')) return;
-        levelBusy = true;
-        levelPending = next;
-        partErr = '';
-        renderItem();
-        try {
-          var res = await invoke('component_part_level', { id: id, part: partId, level: next });
-          if (res && typeof res === 'object' && res.id) p.setStatus(res);
-          else compsFetch().catch(function () {});
-        } catch (e) {
-          var info = apiErrInfo(e);
-          partErr = '切换档位失败：' + (info.error || errText(e));
-          if (info.kind === 'offline') compsFetch().catch(function () {});
-        } finally {
-          levelBusy = false;
-          levelPending = '';
-          renderItem();
-        }
-      }
-      // 方向键在档位间移动并直接切换（radiogroup 惯例）
-      lvWrap.onkeydown = function (ev) {
-        var step = ev.key === 'ArrowRight' || ev.key === 'ArrowDown' ? 1 : ev.key === 'ArrowLeft' || ev.key === 'ArrowUp' ? -1 : 0;
-        if (!step || !lvBtns.length) return;
-        var at = lvBtns.indexOf(document.activeElement);
-        if (at < 0) return;
-        ev.preventDefault();
-        var nb = lvBtns[(at + step + lvBtns.length) % lvBtns.length];
-        if (nb.disabled) return;
-        nb.focus();
-        chooseLevel(nb.dataset.level);
-      };
-
-      bLogin.onclick = function () {
-        if (!cur || loginState === 'starting' || loginState === 'waiting') return;
-        var gen = ++loginGen;
-        stopLoginPoll();
-        loginState = 'starting'; loginCode = ''; loginUrl = ''; loginErr = '';
-        renderItem();
-        invoke('component_part_login', { id: id, part: partId, action: 'start' }).then(
-          function (r) { applyLoginRes(r, gen); },
-          function (e) {
-            if (gen !== loginGen) return;
-            stopLoginPoll();
-            var info = apiErrInfo(e);
-            loginState = 'failed';
-            loginErr = info.error || errText(e);
-            if (info.kind === 'offline') compsFetch().catch(function () {});
-            renderItem();
-          }
-        );
-      };
-
-      bCancelLogin.onclick = function () {
-        var wasActive = loginState === 'starting' || loginState === 'waiting';
-        loginGen++;
-        stopLoginPoll();
-        loginState = 'idle'; loginCode = ''; loginUrl = ''; loginErr = '';
-        renderItem();
-        if (wasActive) {
-          invoke('component_part_login', { id: id, part: partId, action: 'cancel' }).catch(function () {});
-        }
-      };
-
-      codeBtn.onclick = function () {
-        if (!loginCode) return;
-        copyText(loginCode).then(function (ok) {
-          if (!ok) return;
-          codeBtn.classList.add('copied');
-          codeUse.setAttribute('href', '#i-check');
-          codeHint.textContent = '已复制';
-          if (copyTimer) clearTimeout(copyTimer);
-          copyTimer = setTimeout(function () {
-            codeBtn.classList.remove('copied');
-            codeUse.setAttribute('href', '#i-copy');
-            codeHint.textContent = '点击复制验证码';
-          }, 1800);
-        });
-      };
-
-      return {
-        el: el,
-        update: function (pt, busy) {
-          cur = pt;
-          compBusy = busy;
-          if (pt.job && pt.job.state === 'running') partErr = '';
-          renderItem();
-        },
-        destroy: function () {
-          loginGen++;
-          stopLoginPoll();
-          if (copyTimer) { clearTimeout(copyTimer); copyTimer = null; }
-          el.remove();
-        },
-      };
-    }
-
-    function renderParts(st, busy) {
-      var list = st && Array.isArray(st.parts) ? st.parts : null;
-      var hasParts = !!(list && list.length);
-      bParts.hidden = !hasParts;
-      bParts.setAttribute('aria-expanded', String(hasParts && partsOpen));
-      var expTitle = partsOpen ? '收起部件' : '展开部件';
-      bParts.title = expTitle;
-      bParts.setAttribute('aria-label', expTitle);
-      if (!hasParts) {
-        partsFlow.set(false, false);
-        return;
-      }
-      var buckets = { skill: [], tool: [], dep: [] };
-      var seen = Object.create(null);
-      list.forEach(function (pt) {
-        if (!pt || typeof pt.id !== 'string' || !pt.id) return;
-        seen[pt.id] = true;
-        var k = buckets[pt.kind] ? pt.kind : 'dep';
-        buckets[k].push(pt);
-      });
-      PART_GROUPS.forEach(function (g) {
-        var grp = partGroups[g.kind];
-        var arr = buckets[g.kind];
-        grp.el.hidden = !arr.length;
-        arr.forEach(function (pt, idx) {
-          var item = partItems[pt.id];
-          if (!item) item = partItems[pt.id] = createPartItem(pt.id);
-          item.update(pt, busy);
-          if (grp.list.children[idx] !== item.el) {
-            grp.list.insertBefore(item.el, grp.list.children[idx] || null);
-          }
-        });
-      });
-      Object.keys(partItems).forEach(function (pid) {
-        if (!seen[pid]) {
-          partItems[pid].destroy();
-          delete partItems[pid];
-        }
-      });
-      partsFlow.set(partsOpen, false);
-    }
-
-    var p = {
-      id: id, el: root, st: null, busy: false, busyText: '', msg: null, confirm: null, logOpen: false,
-      jobRunning: function () { return !!(p.st && ((p.st.job && p.st.job.state === 'running') || hasPartJobRunning(p.st))); },
-      setStatus: function (st) {
-        p.st = st;
-        var running = !!(st && ((st.job && st.job.state === 'running') || hasPartJobRunning(st)));
-        if (running) { if (!log.active()) log.start(false); }
-        else if (log.active()) log.stop(true);
-        var s = st && st.service && st.service.state;
-        if (p.confirm && s !== 'ready' && s !== 'starting') p.confirm = null;
-        p.render();
-      },
-      reset: function () {
-        p.st = null; p.confirm = null; p.logOpen = false;
-        log.stop(false);
-        Object.keys(partItems).forEach(function (pid) { partItems[pid].destroy(); delete partItems[pid]; });
-        p.render();
-      },
-      flash: function (text) {
-        p.msg = { text: text, error: false };
-        if (flashTimer) clearTimeout(flashTimer);
-        var mine = p.msg;
-        flashTimer = setTimeout(function () { if (p.msg === mine) { p.msg = null; p.render(); } }, 3000);
-        p.render();
-      },
-      render: function () {
-        var st = p.st;
-        root.hidden = !st && compLoaded && !compErr; // 服务端版本旧、没有这个组件：不显示
-        renderGh(st);
-        if (!st) {
-          // 还没拿到状态（服务端没运行、读取中、读取失败）：只显示名称，状态写原因，不给操作
-          root.classList.remove('busy');
-          ver.textContent = '—'; ver.className = 'comp-ver'; ver.title = '';
-          stText.textContent = compIdleText(); state.className = 'comp-state'; state.title = '';
-          dot.hidden = true; addLink.hidden = true; btns.hidden = true; more.hidden = true;
-          renderParts(null, false);
-          return;
-        }
-        btns.hidden = false;
-        var v = compView(st, !!def.service);
-        var partRunning = hasPartJobRunning(st);
-        var busy = p.busy || v.running || partRunning;
-        root.classList.toggle('busy', busy);
-        ver.textContent = v.ver;
-        ver.className = 'comp-ver' + (v.verTone ? ' ' + v.verTone : '');
-        ver.title = v.avail && st.latest ? '有新版：' + st.latest : st.installed && st.version ? st.version : '';
-        var text = p.busy && p.busyText ? p.busyText : v.text;
-        stText.textContent = text;
-        state.className = 'comp-state' + (v.tone && !(p.busy && p.busyText) ? ' ' + v.tone : '');
-        state.title = v.title;
-        dot.className = v.dot;
-        dot.hidden = !v.dot || v.running;
-        addLink.hidden = !v.add;
-        var svc = v.svc, s = svc && svc.state;
-        var up = s === 'ready' || s === 'starting';
-        bStart.hidden = !(svc || v.svcOff) || up;
-        bStop.hidden = !svc || !up;
-        bRestart.hidden = !svc || !up;
-        bAdmin.hidden = !(v.svcOff || (svc && s === 'ready'));
-        bStart.title = v.svcOff ? '服务端未运行' : '启动';
-        bAdmin.title = v.svcOff ? '服务端未运行' : '打开 kiro.rs 管理页面';
-        if (tn) {
-          var netOk = !!(svc && s === 'ready');
-          bNet.hidden = !netOk;
-          if (!netOk && tn.isOpen()) tn.set(false, false);
-          bNet.setAttribute('aria-expanded', String(tn.isOpen()));
-        }
-        bCheck.hidden = !st.installed || !!st.custom;
-        bUpdate.hidden = !(v.running || v.canInstall || v.avail);
-        bUpdate.textContent = v.running ? (v.installing ? '安装中…' : '更新中…') : v.canInstall ? '安装' : '更新';
-        bUpdate.title = v.blocked ? '有 ' + st.busy + ' 个任务在用' + (st.pending ? '，结束后会自动更新' : '')
-          : v.avail && st.latest ? '更新到 ' + st.latest : '';
-        [bStart, bStop, bRestart, bAdmin, bCheck, addLink].forEach(function (b) { b.disabled = busy; });
-        if (v.svcOff) bStart.disabled = bAdmin.disabled = true;
-        bUpdate.disabled = busy || v.blocked;
-        renderParts(st, p.busy || v.running);
-        // 展开区
-        var m = p.msg || (v.err ? { text: v.err, error: true } : null);
-        msgEl.hidden = !m;
-        msgEl.textContent = m ? m.text : '';
-        msgEl.className = 'comp-msg' + (m && m.error ? ' error' : '');
-        conf.hidden = !p.confirm;
-        if (p.confirm) {
-          confText.textContent = p.confirm.text;
-          confOk.textContent = p.confirm.okLabel;
-          confOk.disabled = confNo.disabled = p.busy;
-        }
-        logBox.hidden = !(v.running || partRunning || log.active() || p.logOpen);
-        more.hidden = msgEl.hidden && conf.hidden && logBox.hidden;
-      },
-    };
-
-    async function run(label, fn, opts) {
-      opts = opts || {};
-      p.busy = true; p.busyText = opts.busyText || ''; p.msg = null;
-      if (opts.clearConfirm) p.confirm = null;
-      p.render();
-      if (opts.withLog) log.start(true);
-      try {
-        var res = await fn();
-        p.confirm = null;
-        if (res && typeof res === 'object' && res.id) p.setStatus(res);
-        return res;
-      } catch (e) {
-        var info = apiErrInfo(e);
-        if (opts.withLog) log.stop(false);
-        if (opts.onConflict && info.kind === 'conflict' && typeof info.running === 'number' && info.running > 0) {
-          p.confirm = opts.onConflict(info.running);
-        } else {
-          p.msg = { text: label + '失败：' + (info.error || errText(e)), error: true };
-          if (info.kind === 'offline') compsFetch().catch(function () {}); // 服务端刚停：改成离线显示
-        }
-      } finally {
-        p.busy = false; p.busyText = '';
-        p.render();
-      }
-    }
-    function service(action, force) {
-      var verb = action === 'start' ? '启动' : action === 'stop' ? '停止' : '重启';
-      run(verb, function () { return invoke('component_service', { id: id, action: action, force: !!force }); }, {
-        busyText: '正在' + verb + '…',
-        clearConfirm: true,
-        onConflict: action === 'start' ? null : function (n) {
-          return { action: action, text: '有 ' + n + ' 个会话在执行，' + verb + '会中断它们', okLabel: '仍然' + verb };
-        },
-      });
-    }
-
-    bCheck.onclick = function () {
-      run('检查更新', function () { return invoke('component_check', { id: id }); }, { busyText: '正在检查…' }).then(function (st) {
-        if (st && st.id && !st.checkError && !st.updateAvailable) p.flash('已是最新版本。');
-      });
-    };
-    bUpdate.onclick = function () {
-      var label = p.st && !p.st.installed ? '安装' : '更新';
-      run(label, function () { return invoke('component_update', { id: id }); }, { withLog: true });
-    };
-    bStart.onclick = function () { service('start', false); };
-    bStop.onclick = function () { service('stop', false); };
-    bRestart.onclick = function () { service('restart', false); };
-    bAdmin.onclick = function () {
-      run('打开管理页面', function () { return invoke('kiro_admin'); }, { busyText: '正在打开管理页面…' });
-    };
-    addLink.onclick = function () { connect(ensureLocalEntry(), '?add=kiro'); };
-    confOk.onclick = function () { if (p.confirm) service(p.confirm.action, true); };
-    confNo.onclick = function () { p.confirm = null; p.render(); };
-    bNet.onclick = function () {
-      if (!tn) return;
-      tn.set(!tn.isOpen(), !motionReduced());
-      p.render();
-    };
-    bParts.onclick = function () {
-      if (!p.st || !Array.isArray(p.st.parts) || !p.st.parts.length) return;
-      partsOpen = !partsOpen;
-      partsFlow.set(partsOpen, !motionReduced());
-      p.render();
-    };
-    state.onclick = async function () {
-      if (!p.st || (p.st.job && p.st.job.state === 'running') || hasPartJobRunning(p.st)) return;
-      p.logOpen = !p.logOpen;
-      p.render();
-      if (p.logOpen && !logBox.textContent.trim()) {
-        await log.once();
-        if (!logBox.textContent.trim()) logBox.textContent = '暂无日志。\n';
-      }
-    };
-    return p;
-  }
-
-  var compRows = [
-    { id: 'kiro', name: 'kiro.rs', icon: 'i-layers', service: true },
-    { id: 'claude', name: 'Claude CLI', icon: 'i-terminal' },
-    { id: 'kirocli', name: 'Kiro CLI', icon: 'i-terminal' },
-    { id: 'agy', name: 'Antigravity CLI', icon: 'i-terminal' },
-    { id: 'codex', name: 'Codex CLI', icon: 'i-terminal' },
-    { id: 'codebuddy', name: 'CodeBuddy Code', icon: 'i-terminal' },
-    { id: 'dsh', name: 'DeepSeek Harness', icon: 'i-terminal' },
-    { id: 'pi', name: 'Pi Agent', icon: 'i-terminal' },
-    { id: 'gh', name: 'GitHub CLI', icon: 'i-github' },
-    { id: 'ffmpeg', name: 'FFmpeg', icon: 'i-play' },
-    { id: 'ytdlp', name: 'yt-dlp', icon: 'i-terminal' },
-    { id: 'offices', name: '办公', icon: 'i-file' },
-    { id: 'toolkit', name: '工具包', icon: 'i-package' },
-    { id: 'browser', name: '内置浏览器', icon: 'i-globe' },
-  ].map(createCompRow);
-  compRows.forEach(function (r) { $('comp-list').appendChild(r.el); });
-  /**
-   * 服务端列表里有、上面没写的组件（客户端比服务端旧、服务端新接入了子代理后端）也显示出来：
-   * 名称用服务端给的 name，排在「内置浏览器」前面。Cosyee 服务端自己（updatedBy: client）在「本机服务」里管，不进这里。
-   */
-  function compAddUnknown(list) {
-    var anchor = null;
-    compRows.forEach(function (r) { if (r.id === 'browser') anchor = r.el; });
-    list.forEach(function (c) {
-      if (!c || typeof c.id !== 'string' || !/^[a-z0-9][a-z0-9-]{0,31}$/.test(c.id)) return;
-      if (c.id === 'server' || c.updatedBy === 'client') return;
-      if (compRows.some(function (r) { return r.id === c.id; })) return;
-      var row = createCompRow({ id: c.id, name: typeof c.name === 'string' && c.name ? c.name : c.id, icon: 'i-terminal' });
-      compRows.push(row);
-      $('comp-list').insertBefore(row.el, anchor);
-    });
-  }
-  var compLoaded = false, compErr = null;
-  /** 当前列表来自客户端直接读（服务端没运行） */
-  var compOffline = false;
-  /** 没拿到状态的组件行显示的文字 */
-  function compIdleText() {
-    if (!compErr) return '正在读取…';
-    return compErr.kind === 'offline' ? '未连接' : '—';
-  }
-  function compRenderCard() {
-    var text = '', warn = false;
-    if (compErr) {
-      if (compErr.kind === 'offline') text = '服务端未运行。';
-      else if (compErr.kind === 'unsupported') { text = '服务端版本过旧，不支持组件管理。先更新「本机服务」里的 Cosyee 服务端。'; warn = true; }
-      else { text = '读取组件状态失败：' + (compErr.error || '未知错误'); warn = true; }
-    } else if (compOffline) text = '服务端未运行：组件照常检查、安装和更新；kiro.rs 服务要等服务端启动后才能启停。';
-    var off = $('comp-off');
-    off.textContent = text;
-    off.className = 'comp-off' + (warn ? ' warn' : '');
-    off.hidden = !text;
-  }
-  function compsSetError(info) {
-    compErr = info; compOffline = false;
-    compRows.forEach(function (r) { r.reset(); });
-    compRenderCard();
-  }
-  // 一次请求拿到全部组件，分给各行；多处同时刷新时共用同一个在途请求
-  var compsInFlight = null;
-  function compsFetch() {
-    if (compsInFlight) return compsInFlight;
-    var p = invoke('components_status').then(function (res) {
-      compLoaded = true; compErr = null; compOffline = !!(res && res.offline);
-      compRenderCard();
-      var list = res && Array.isArray(res.list) ? res.list : [];
-      compAddUnknown(list);
-      compRows.forEach(function (r) {
-        r.setStatus(list.filter(function (c) { return c && c.id === r.id; })[0] || null);
-      });
-      return res;
-    }, function (e) {
-      if (!compRows.some(function (r) { return r.busy; })) compsSetError(apiErrInfo(e));
-      throw e;
-    });
-    compsInFlight = p;
-    var clear = function () { if (compsInFlight === p) compsInFlight = null; };
-    p.then(clear, clear);
-    return p;
-  }
-  compRenderCard();
-
-  // ───── 内置 Tailscale（桌面为可选组件，Android 随客户端内置；不依赖本机服务端） ─────
-  var isAndroid = document.documentElement.hasAttribute('data-cosyee-insets') || /Android/i.test(navigator.userAgent);
-  var tEverLoaded = false;
-  var tAuthUrl = '';
-  var tPollTimer = null;
-  var tCopyTimer = null;
-  var tPeersOpen = true;
-  var tPeersOfflineOpen = false;
-  var tPeersVisible = true;
-  var tPeersTimer = null;
-  var tPeersInFlight = false;
-  var tPeersLoaded = false;
-  var tPeersData = [];
-  var tPeersOutdated = false;
-  var tPeersErr = '';
-  var tPeersProbe = {};
-  var tPeersProbeGen = 0;
-  var tWasRunning = false;
-
-  function tIsRunningState(st) {
-    return !!(st && st.supported !== false && (st.bundled || st.installed) && st.enabled && st.state === 'Running');
-  }
-  function tNormHost(h) {
-    return String(h || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
-  }
-  function tPeerAddHost(p) {
-    if (!p) return '';
-    return p.shortName || firstIpv4(p.ips) || p.dnsName || (Array.isArray(p.ips) && p.ips[0]) || '';
-  }
-  function tPeerProbeHost(p) {
-    if (!p) return '';
-    return firstIpv4(p.ips) || p.shortName || p.dnsName || (Array.isArray(p.ips) && p.ips[0]) || '';
-  }
-  function tFormatAddrWithPort(host, port) {
-    if (!host) return '';
-    return host.indexOf(':') !== -1 ? '[' + host + ']:' + port : host + ':' + port;
-  }
-  function tAddedHostSet() {
-    var set = {};
-    load().forEach(function (s) {
-      try {
-        var h = tNormHost(new URL(s.url).hostname);
-        if (h) set[h] = true;
-      } catch (e) { /* 忽略 */ }
-    });
-    return set;
-  }
-  function tIsPeerAdded(p, addedSet) {
-    if (!p) return false;
-    var cands = [];
-    if (p.shortName) cands.push(p.shortName);
-    if (p.dnsName) cands.push(p.dnsName);
-    if (Array.isArray(p.ips)) cands = cands.concat(p.ips);
-    for (var i = 0; i < cands.length; i++) {
-      var h = tNormHost(cands[i]);
-      if (h && addedSet[h]) return true;
-    }
-    return false;
-  }
-  function tFmtOs(os) {
-    var s = String(os || '').trim().toLowerCase();
-    if (!s) return '';
-    var map = { linux: 'Linux', windows: 'Windows', macos: 'macOS', darwin: 'macOS', android: 'Android', ios: 'iOS' };
-    return map[s] || os;
-  }
-  function tPrefillAddPeer(p) {
-    var host = tPeerAddHost(p);
-    if (!host) return;
-    var addrVal = tFormatAddrWithPort(host, DEFAULT_SERVER_PORT);
-    var prefillName = peerDisplayName(p) || host;
-    $('addr').value = addrVal;
-    $('name').value = prefillName;
-    prefillInfo = { url: normalize(addrVal), name: prefillName };
-    $('add-err').textContent = '';
-    $('addr').removeAttribute('aria-invalid');
-    morph(true);
-    try {
-      adder.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    } catch (e) { /* 忽略 */ }
-    $('addr').focus({ preventScroll: true });
-  }
-  function tPeerTitle(p) {
-    var parts = [];
-    var display = p.shortName || p.name || p.dnsName;
-    if (p.name && p.name !== display) parts.push(p.name);
-    var ip = firstIpv4(p.ips);
-    if (ip) parts.push(ip);
-    var osText = tFmtOs(p.os);
-    if (osText) parts.push(osText);
-    if (p.online) parts.push('在线');
-    else if (p.lastSeen) {
-      var seen = fmtTime(Date.parse(p.lastSeen));
-      parts.push(seen ? '离线 · ' + seen : '离线');
-    } else parts.push('离线');
-    return parts.join(' · ');
-  }
-  function tBuildPeerRow(p, addedSet) {
-    var row = document.createElement('div');
-    row.className = 't-peer' + (p.online ? '' : ' offline');
-    row.title = tPeerTitle(p);
-
-    var main = document.createElement('div');
-    main.className = 't-peer-main';
-
-    var dot = document.createElement('span');
-    dot.className = 't-dot' + (p.online ? ' online' : '');
-    dot.setAttribute('aria-hidden', 'true');
-    main.appendChild(dot);
-
-    var nameEl = document.createElement('span');
-    nameEl.className = 't-peer-name';
-    nameEl.textContent = p.shortName || p.name || p.dnsName || '未命名设备';
-    main.appendChild(nameEl);
-
-    var probeHost = tPeerProbeHost(p);
-    var hasCosyee = !!(p.online && probeHost && tPeersProbe[probeHost] === true);
-    if (hasCosyee) {
-      var srvBadge = document.createElement('span');
-      srvBadge.className = 't-badge cosyee';
-      srvBadge.textContent = 'Cosyee';
-      main.appendChild(srvBadge);
-    }
-
-    row.appendChild(main);
-
-    var added = tIsPeerAdded(p, addedSet);
-    var act = document.createElement('div');
-    act.className = 't-peer-act';
-    var btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'btn' + (!added && hasCosyee ? ' primary' : '');
-    btn.textContent = added ? '已添加' : '添加';
-    btn.disabled = added || !tPeerAddHost(p);
-    btn.onclick = function () { tPrefillAddPeer(p); };
-    act.appendChild(btn);
-    row.appendChild(act);
-
-    return row;
-  }
-  function tRenderPeers() {
-    var wrap = $('t-peers');
-    if (!wrap) return;
-    var running = tIsRunningState(tailnetCard && tailnetCard.st);
-    wrap.hidden = !running;
-    if (!running) return;
-
-    $('t-peers-toggle').setAttribute('aria-expanded', String(tPeersOpen));
-    $('t-peers-body').hidden = !tPeersOpen;
-    $('t-peers-refresh').disabled = tPeersInFlight;
-    $('t-peers-count').textContent = tPeersLoaded && !tPeersErr && !tPeersOutdated ? String(tPeersData.length) : '';
-
-    var msgEl = $('t-peers-msg');
-    var listEl = $('t-peers-list');
-    if (tPeersOutdated) {
-      msgEl.className = 't-peers-msg warn';
-      msgEl.textContent = tPeersErr || '组件版本过旧，更新组件后可列出设备';
-      msgEl.hidden = false;
-      listEl.hidden = true;
-      return;
-    }
-    if (tPeersErr) {
-      msgEl.className = 't-peers-msg error';
-      msgEl.textContent = '获取设备失败：' + tPeersErr;
-      msgEl.hidden = false;
-      listEl.hidden = true;
-      return;
-    }
-    if (!tPeersLoaded) {
-      msgEl.className = 't-peers-msg';
-      msgEl.textContent = '正在加载设备…';
-      msgEl.hidden = false;
-      listEl.hidden = true;
-      return;
-    }
-    if (!tPeersData.length) {
-      msgEl.className = 't-peers-msg';
-      msgEl.textContent = '当前 tailnet 中没有其它设备。';
-      msgEl.hidden = false;
-      listEl.hidden = true;
-      return;
-    }
-
-    msgEl.hidden = true;
-    listEl.hidden = false;
-    listEl.textContent = '';
-    var addedSet = tAddedHostSet();
-    var onlinePeers = [];
-    var offlinePeers = [];
-    tPeersData.forEach(function (p) {
-      if (p && p.online) onlinePeers.push(p);
-      else if (p) offlinePeers.push(p);
-    });
-
-    onlinePeers.forEach(function (p) {
-      listEl.appendChild(tBuildPeerRow(p, addedSet));
-    });
-
-    if (offlinePeers.length) {
-      var offBtn = document.createElement('button');
-      offBtn.type = 'button';
-      offBtn.className = 't-peers-offline-toggle';
-      offBtn.setAttribute('aria-expanded', String(tPeersOfflineOpen));
-      offBtn.innerHTML = '<svg class="i"><use href="#i-chev"/></svg><span></span>';
-      offBtn.querySelector('span').textContent = '离线 ' + offlinePeers.length + ' 台';
-      offBtn.onclick = function () {
-        tPeersOfflineOpen = !tPeersOfflineOpen;
-        tRenderPeers();
-      };
-      listEl.appendChild(offBtn);
-
-      if (tPeersOfflineOpen) {
-        offlinePeers.forEach(function (p) {
-          listEl.appendChild(tBuildPeerRow(p, addedSet));
-        });
-      }
-    }
-  }
-  function tShouldPollPeers() {
-    return tIsRunningState(tailnetCard && tailnetCard.st) && tPeersOpen && tPeersVisible && !document.hidden;
-  }
-  function tStopPeersPoll() {
-    if (tPeersTimer) {
-      clearInterval(tPeersTimer);
-      tPeersTimer = null;
-    }
-  }
-  function tSyncPeersPoll(immediate, forceOnce) {
-    if (!tIsRunningState(tailnetCard && tailnetCard.st)) {
-      tStopPeersPoll();
-      tWasRunning = false;
-      tPeersLoaded = false;
-      tPeersData = [];
-      tPeersOutdated = false;
-      tPeersErr = '';
-      tPeersProbe = {};
-      tPeersProbeGen++;
-      tRenderPeers();
-      return;
-    }
-    if (tShouldPollPeers()) {
-      if (!tPeersTimer) {
-        tPeersTimer = setInterval(function () {
-          if (tShouldPollPeers() && !tPeersInFlight) tFetchPeers();
-        }, 15000);
-      }
-      if ((immediate || forceOnce || !tPeersLoaded) && !tPeersInFlight) tFetchPeers();
-    } else {
-      tStopPeersPoll();
-      // 首次进入 Running 或状态刚变为 Running 时，即使卡片不可见也拉取一次以更新服务器名称
-      if (forceOnce && !tPeersInFlight) tFetchPeers();
-    }
-  }
-  async function tFetchPeers() {
-    if (!invoke || tPeersInFlight || !tIsRunningState(tailnetCard && tailnetCard.st)) return;
-    tPeersInFlight = true;
-    tRenderPeers();
-    try {
-      var res = await invoke('tailnet_peers');
-      tPeersLoaded = true;
-      if (res && res.outdated) {
-        tPeersOutdated = true;
-        tPeersErr = res.error || '组件版本过旧，更新组件后可列出设备';
-        tPeersData = [];
-      } else if (res && res.error) {
-        tPeersOutdated = false;
-        tPeersErr = String(res.error);
-        tPeersData = [];
-      } else {
-        tPeersOutdated = false;
-        tPeersErr = '';
-        tPeersData = res && Array.isArray(res.peers) ? res.peers : [];
-        applyPeerNames(tPeersData);
-        // 并发探测在线设备的 Cosyee 默认端口
-        var gen = ++tPeersProbeGen;
-        var nextProbe = {};
-        tPeersData.forEach(function (p) {
-          var host = tPeerProbeHost(p);
-          if (p.online && host) {
-            if (typeof tPeersProbe[host] === 'boolean') nextProbe[host] = tPeersProbe[host];
-          }
-        });
-        tPeersProbe = nextProbe;
-        tPeersData.forEach(function (p) {
-          var host = tPeerProbeHost(p);
-          if (!p.online || !host) return;
-          invoke('probe', { host: host, port: DEFAULT_SERVER_PORT }).then(function (ok) {
-            if (gen !== tPeersProbeGen) return;
-            tPeersProbe[host] = !!ok;
-            tRenderPeers();
-          }).catch(function () {
-            if (gen !== tPeersProbeGen) return;
-            tPeersProbe[host] = false;
-          });
-        });
-      }
-    } catch (e) {
-      tPeersLoaded = true;
-      var msg = errText(e);
-      tPeersOutdated = msg.indexOf('组件版本过旧') !== -1;
-      tPeersErr = msg;
-      tPeersData = [];
-    } finally {
-      tPeersInFlight = false;
-      tRenderPeers();
-    }
-  }
-
-  function tIsBundled(st) { return st ? !!st.bundled : isAndroid; }
-  function fmtVer(v) {
-    if (!v) return '';
-    return /^\d/.test(v) ? 'v' + v : String(v);
-  }
-  function isNewerVer(latest, current) {
-    if (!latest || !current) return false;
-    var a = String(latest).replace(/^[vV]/, '').split('.');
-    var b = String(current).replace(/^[vV]/, '').split('.');
-    if (a.every(function (x) { return /^\d+$/.test(x); }) && b.every(function (x) { return /^\d+$/.test(x); })) {
-      var n = Math.max(a.length, b.length);
-      for (var i = 0; i < n; i++) {
-        var av = parseInt(a[i] || '0', 10), bv = parseInt(b[i] || '0', 10);
-        if (av !== bv) return av > bv;
-      }
-      return false;
-    }
-    return String(latest) !== String(current);
-  }
-  function firstIpv4(ips) {
-    if (!Array.isArray(ips) || !ips.length) return '';
-    for (var i = 0; i < ips.length; i++) {
-      if (typeof ips[i] === 'string' && ips[i].indexOf(':') === -1) return ips[i];
-    }
-    return typeof ips[0] === 'string' ? ips[0] : '';
   }
   async function copyText(text) {
     if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -5739,615 +4235,388 @@
     document.body.removeChild(ta);
     return ok;
   }
-  // ───── 系统级 tailscaled（宿主机替代官方客户端；只在桌面端出现） ─────
-  var tSys = null, tSysAt = 0, tSysInFlight = false, tSysAuthUrl = '', tSysPollTimer = null;
-  function tSysInstalled() { return !!(tSys && tSys.supported && tSys.installed); }
-  function tSysRefresh(force) {
-    if (!invoke || isAndroid || tSysInFlight) return;
-    if (!force && Date.now() - tSysAt < 3000) return;
-    tSysInFlight = true;
-    tSysAt = Date.now();
-    invoke('tailnet_system_status').then(function (st) {
-      tSys = st && typeof st === 'object' ? st : null;
-    }, function () {
-      tSys = null; // 旧客户端没有该命令
-    }).then(function () {
-      tSysInFlight = false;
-      var ds = tSys && tSys.daemon;
-      if (ds && ds.backendState === 'Running') tSysAuthUrl = '';
-      tSysSyncPoll();
-      tailnetCard.render();
+  function tNormHost(val) {
+    return String(val || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  }
+  function tFmtOs(os) {
+    var s = String(os || '').trim().toLowerCase();
+    if (!s) return '';
+    if (s === 'macos' || s === 'darwin') return 'macOS';
+    if (s === 'windows') return 'Windows';
+    if (s === 'linux') return 'Linux';
+    if (s === 'android') return 'Android';
+    if (s === 'ios') return 'iOS';
+    return String(os);
+  }
+
+  // ───── Tailscale 统一卡（位于组件区下方；一套显示，内网机器默认折叠） ─────
+  var tsStatus = null;
+  var tsPeers = [];
+  var tsPeersOpen = false;
+  var tsPeersLoaded = false;
+  var tsAuthUrl = '';
+  var tsActionErr = '';
+  var tsActionBusy = false;
+  var tsPollTimer = null;
+  var tsCopyTimer = null;
+
+  function tsAddedHostSet() {
+    var set = {};
+    load().forEach(function (s) {
+      try {
+        var hst = tNormHost(new URL(s.url).hostname);
+        if (hst) set[hst] = true;
+      } catch (e) { /* 忽略 */ }
+    });
+    return set;
+  }
+  function tsIsPeerAdded(p, addedSet) {
+    if (!p) return false;
+    var cands = [p.ip, p.name, p.hostName];
+    for (var i = 0; i < cands.length; i++) {
+      var hst = tNormHost(cands[i]);
+      if (hst && addedSet[hst]) return true;
+    }
+    return false;
+  }
+  function tsRenderPeers() {
+    var box = $('ts-peers');
+    if (!box) return;
+    var connected = !!(tsStatus && tsStatus.state === 'connected');
+    box.hidden = !connected;
+    if (!connected) return;
+
+    box.classList.toggle('open', tsPeersOpen);
+    $('ts-peers-hd').setAttribute('aria-expanded', String(tsPeersOpen));
+
+    var peers = tsPeers.filter(function (p) { return p && !p.isSelf; });
+    var online = peers.filter(function (p) { return !!p.online; });
+    $('ts-peers-stat').textContent = tsPeersLoaded
+      ? '· ' + online.length + ' 在线 / ' + peers.length
+      : '· 读取中…';
+
+    var stack = $('ts-peers-stack');
+    stack.textContent = '';
+    online.slice(0, 3).forEach(function (p) {
+      var ch = String(p.name || p.hostName || '?').trim().charAt(0).toUpperCase() || '?';
+      stack.appendChild(h('span', '', ch));
+    });
+
+    var listEl = $('ts-peer-list');
+    listEl.textContent = '';
+    if (!tsPeersLoaded) {
+      listEl.appendChild(h('div', 'peer-empty', '正在读取内网机器…'));
+      return;
+    }
+    if (!peers.length) {
+      listEl.appendChild(h('div', 'peer-empty', 'tailnet 里暂时没有其它机器。'));
+      return;
+    }
+    var addedSet = tsAddedHostSet();
+    var sorted = peers.slice().sort(function (a, b) {
+      if (!!a.online !== !!b.online) return a.online ? -1 : 1;
+      return String(a.name || '').localeCompare(String(b.name || ''));
+    });
+    sorted.forEach(function (p) {
+      var row = h('div', 'peer' + (p.online ? '' : ' offline'));
+      var dot = h('span', 'dot ' + (p.online ? 'ok' : 'off'));
+      var pn = h('span', 'pn');
+      var nm = h('b', '', p.name || p.hostName || p.ip || '未知设备');
+      var ipEl = h('span', 'mono', p.ip || '');
+      pn.append(nm, ipEl);
+      var osEl = h('span', 'os', tFmtOs(p.os));
+      row.append(dot, pn, osEl);
+      if (tsIsPeerAdded(p, addedSet)) {
+        var ad = h('span', 'added');
+        ad.innerHTML = svg('check') + '已添加';
+        row.appendChild(ad);
+      } else {
+        var btn = h('button', 'btn sm ghost');
+        btn.type = 'button';
+        btn.innerHTML = svg('plus') + '添加';
+        btn.disabled = !p.ip;
+        btn.onclick = function () {
+          if (!p.ip) return;
+          var addr = 'http://' + (p.ip.indexOf(':') !== -1 ? '[' + p.ip + ']' : p.ip) + ':' + DEFAULT_SERVER_PORT;
+          addServerEntry(addr, p.name || p.hostName || p.ip, true);
+        };
+        row.appendChild(btn);
+      }
+      listEl.appendChild(row);
     });
   }
-  // 登录等待中：每 2 秒刷新，直到连上
-  function tSysSyncPoll() {
-    var need = !!tSysAuthUrl && !document.hidden;
-    if (need && !tSysPollTimer) {
-      tSysPollTimer = setInterval(function () { tSysRefresh(true); }, 2000);
-    } else if (!need && tSysPollTimer) {
-      clearInterval(tSysPollTimer);
-      tSysPollTimer = null;
-    }
-  }
-  function tSysRender(busy) {
-    var box = $('t-sys');
-    var st = tSys;
-    if (!st || !st.supported) { box.hidden = true; return; }
-    box.hidden = false;
-    var installed = !!st.installed;
-    var ds = st.daemon && typeof st.daemon === 'object' ? st.daemon : null;
-    var bstate = ds ? ds.backendState || '' : '';
-    var connected = bstate === 'Running';
-    var needsLogin = !!ds && (bstate === 'NeedsLogin' || bstate === 'NoState' || bstate === 'Stopped');
-    var anyBusy = busy || !!st.busy;
 
-    var pill = $('ts-pill'), ptxt = pill.querySelector('span');
-    if (anyBusy) { pill.className = 'pill sm info'; ptxt.textContent = '处理中'; }
-    else if (!installed) { pill.className = 'pill sm'; ptxt.textContent = '未安装'; }
-    else if (!ds) { pill.className = 'pill sm bad'; ptxt.textContent = '服务未运行'; }
-    else if (connected) { pill.className = 'pill sm ok'; ptxt.textContent = '已连接'; }
-    else if (bstate === 'NeedsMachineAuth') { pill.className = 'pill sm bad'; ptxt.textContent = '等待审批'; }
-    else if (needsLogin) { pill.className = 'pill sm bad'; ptxt.textContent = '需要登录'; }
-    else { pill.className = 'pill sm info'; ptxt.textContent = bstate || '启动中'; }
-
-    var ver = $('ts-ver');
-    var vtext = '', vtone = '';
-    if (installed && st.updateAvailable) { vtext = fmtVer(st.installed) + ' → ' + fmtVer(st.latest); vtone = 'up'; }
-    else if (installed) vtext = fmtVer(st.installed);
-    else if (st.latest) vtext = '最新 ' + fmtVer(st.latest);
-    ver.hidden = !vtext;
-    ver.textContent = vtext;
-    ver.className = 'ver' + (vtone ? ' ' + vtone : '');
-
-    $('ts-desc').hidden = installed;
-    var self = $('ts-self');
-    var parts = [];
-    if (connected) {
-      if (ds.name) parts.push(ds.name);
-      var ip = firstIpv4(ds.ips);
-      if (ip) parts.push(ip);
-      if (ds.tailnet) parts.push(ds.tailnet);
-    }
-    self.hidden = !parts.length;
-    self.textContent = parts.join(' · ');
-
-    var warns = [];
-    (st.official || []).forEach(function (o) {
-      warns.push((o.running ? '正在运行 ' : '已安装 ') + o.label + '。' + o.advice + '。');
-    });
-    if (st.blocked && !installed) warns.push('停掉上面的程序后才能安装。');
-    if (installed && st.retiredNodes && st.retiredNodes.length) {
-      warns.push('旧节点 ' + st.retiredNodes.join('、') + ' 已登出，可在工具箱「Tailscale」里从后台删除。');
-    }
-    $('ts-warn').textContent = warns.join('\n');
-
-    var ib = $('ts-install-btn');
-    ib.hidden = installed && !st.updateAvailable;
-    ib.querySelector('span').textContent = installed ? '更新' : '安装';
-    ib.disabled = anyBusy || (!!st.blocked && !installed);
-    var lb = $('ts-login-btn');
-    lb.hidden = !(installed && needsLogin);
-    lb.disabled = anyBusy;
-    var ub = $('ts-uninstall-btn');
-    ub.hidden = !installed;
-    ub.disabled = anyBusy;
-
-    // 登录链接复用卡片里的登录框
-    if (installed && tSysAuthUrl && !connected) {
-      var link = $('t-auth-link');
-      link.href = tSysAuthUrl;
-      link.textContent = tSysAuthUrl;
-      $('t-auth').hidden = false;
-    }
-  }
-  function tVer(text, tone, title) {
-    var el = $('t-ver');
-    el.hidden = !text;
-    el.textContent = text || '';
-    el.className = 'ver' + (tone ? ' ' + tone : '');
-    el.title = title || '';
-  }
-  function tNeedsPoll(st) {
-    if (!st || !st.supported) return false;
+  function tsNeedsPoll(st) {
+    if (!st) return false;
     if (st.busy) return true;
-    if (!(st.bundled || st.installed) || !st.enabled) return false;
-    return st.state === 'Starting' || st.state === 'NeedsLogin' || st.state === 'NeedsMachineAuth';
+    if (st.state === 'connecting') return true;
+    if (st.state === 'needs-login' && (st.authUrl || tsAuthUrl)) return true;
+    return false;
   }
-  function tSyncPoll(st) {
-    if (tNeedsPoll(st)) {
-      if (!tPollTimer) {
-        tPollTimer = setInterval(function () {
-          if (!document.hidden && !tailnetCard.busy && !tailnetCard.inFlight) tailnetCard.refresh();
+  function tsSyncPoll() {
+    if (tsNeedsPoll(tsStatus) && !document.hidden) {
+      if (!tsPollTimer) {
+        tsPollTimer = setInterval(function () {
+          if (!document.hidden && !tsActionBusy) tsRefresh();
         }, 2000);
       }
-    } else if (tPollTimer) {
-      clearInterval(tPollTimer);
-      tPollTimer = null;
+    } else if (tsPollTimer) {
+      clearInterval(tsPollTimer);
+      tsPollTimer = null;
+    }
+  }
+  function tsRender() {
+    var sec = $('tailscale');
+    if (!sec || !tsStatus) return;
+    sec.hidden = false;
+    var st = tsStatus;
+    var busy = tsActionBusy || !!st.busy;
+    var state = st.state || 'stopped';
+
+    var titleEl = $('ts-title');
+    titleEl.textContent = '';
+    if (st.busy === 'installing') {
+      titleEl.append('安装中…', h('span', 'st', ''));
+    } else if (st.busy === 'logging-in') {
+      titleEl.append('登录中…', h('span', 'st', ''));
+    } else if (state === 'connected') {
+      titleEl.append('已连接');
+      var stSpan = h('span', 'st');
+      stSpan.append(h('span', 'dot ok breathe'), (st.self && st.self.name) || '');
+      titleEl.appendChild(stSpan);
+    } else if (state === 'connecting') {
+      titleEl.append('连接中');
+      var cSpan = h('span', 'st');
+      cSpan.append(h('span', 'dot warn'), '正在连接…');
+      titleEl.appendChild(cSpan);
+    } else if (state === 'needs-login') {
+      titleEl.append('需要登录');
+      var nSpan = h('span', 'st');
+      nSpan.append(h('span', 'dot warn'));
+      titleEl.appendChild(nSpan);
+    } else if (state === 'not-installed') {
+      titleEl.append('未安装');
+      var uSpan = h('span', 'st');
+      uSpan.append(h('span', 'dot off'));
+      titleEl.appendChild(uSpan);
+    } else if (state === 'error') {
+      titleEl.append('出错');
+      var eSpan = h('span', 'st');
+      eSpan.append(h('span', 'dot warn'));
+      titleEl.appendChild(eSpan);
+    } else {
+      titleEl.append('已停止');
+      var sSpan = h('span', 'st');
+      sSpan.append(h('span', 'dot off'));
+      titleEl.appendChild(sSpan);
+    }
+
+    var subParts = [];
+    if (state === 'connected' && st.self && st.self.ip) subParts.push(st.self.ip);
+    if (st.version) {
+      subParts.push(st.updateAvailable && st.latest ? fmtVer(st.version) + ' → ' + fmtVer(st.latest) : fmtVer(st.version));
+    }
+    var subEl = $('ts-sub');
+    subEl.textContent = subParts.join(' · ');
+    subEl.hidden = !subParts.length;
+
+    var acts = $('ts-acts');
+    acts.textContent = '';
+    function mkBtn(cls, label, fn) {
+      var b = h('button', 'btn sm' + (cls ? ' ' + cls : ''), label);
+      b.type = 'button';
+      b.disabled = busy;
+      b.onclick = fn;
+      acts.appendChild(b);
+    }
+    if (state === 'not-installed') {
+      mkBtn('primary', '安装', tsDoInstall);
+    } else {
+      if (st.updateAvailable) mkBtn('primary', '更新', tsDoInstall);
+      if (state === 'needs-login' || state === 'stopped' || (state === 'error' && st.installed)) {
+        mkBtn(st.updateAvailable ? '' : 'primary', '登录', tsDoLogin);
+      } else if (state === 'connected') {
+        mkBtn('ghost', '登出', tsDoLogout);
+      }
+    }
+
+    var errLine = tsActionErr || st.error || '';
+    var errEl = $('ts-err');
+    errEl.textContent = errLine;
+    errEl.hidden = !errLine;
+
+    var authUrl = state !== 'connected' ? (st.authUrl || tsAuthUrl) : '';
+    var authBox = $('ts-auth');
+    authBox.hidden = !authUrl;
+    if (authUrl) {
+      var link = $('ts-auth-link');
+      link.href = authUrl;
+      link.textContent = authUrl;
+    }
+
+    tsRenderPeers();
+  }
+  async function tsFetchPeers() {
+    if (!invoke) return;
+    try {
+      var list = await invoke('tailnet_unified_peers');
+      tsPeers = Array.isArray(list) ? list : [];
+      tsPeersLoaded = true;
+    } catch (e) {
+      tsPeersLoaded = true;
+    }
+    tsRenderPeers();
+  }
+  async function tsRefresh() {
+    if (!invoke) return;
+    try {
+      var prevState = tsStatus && tsStatus.state;
+      tsStatus = await invoke('tailnet_unified_status');
+      if (tsStatus && tsStatus.state === 'connected') {
+        tsAuthUrl = '';
+        if (!tsPeersLoaded || prevState !== 'connected') tsFetchPeers();
+      }
+      tsRender();
+      tsSyncPoll();
+    } catch (e) {
+      // 未注册统一命令时保持隐藏
+    }
+  }
+  async function tsDoInstall() {
+    if (tsActionBusy) return;
+    tsActionBusy = true; tsActionErr = '';
+    tsRender();
+    try {
+      await invoke('tailnet_unified_install');
+    } catch (e) {
+      tsActionErr = errText(e);
+    } finally {
+      tsActionBusy = false;
+      await tsRefresh();
+    }
+  }
+  async function tsDoLogin() {
+    if (tsActionBusy) return;
+    tsActionBusy = true; tsActionErr = '';
+    tsRender();
+    try {
+      var res = await invoke('tailnet_unified_login');
+      if (res && res.authUrl && !res.opened) tsAuthUrl = res.authUrl;
+      else if (res && res.authUrl) tsAuthUrl = res.authUrl;
+    } catch (e) {
+      tsActionErr = errText(e);
+    } finally {
+      tsActionBusy = false;
+      await tsRefresh();
+    }
+  }
+  async function tsDoLogout() {
+    if (tsActionBusy) return;
+    tsActionBusy = true; tsActionErr = '';
+    tsRender();
+    try {
+      await invoke('tailnet_unified_logout');
+      tsAuthUrl = '';
+      tsPeers = [];
+      tsPeersLoaded = false;
+      tsPeersOpen = false;
+    } catch (e) {
+      tsActionErr = errText(e);
+    } finally {
+      tsActionBusy = false;
+      await tsRefresh();
     }
   }
 
-  var tailnetCard = createServiceCard({
-    cardId: 'tailnet-card',
-    pillId: 't-pill',
-    checkIds: [],
-    pillClass: 'pill sm',
-    hintId: 't-hint',
-    msgId: 't-msg',
-    logId: 't-log',
-    confirmIds: { box: 't-confirm', text: 't-confirm-text', ok: 't-confirm-ok', cancel: 't-confirm-cancel' },
-    statusCmd: 'tailnet_status',
-    logCmd: 'tailnet_log',
-    unsupportedText: '当前客户端版本不支持内置 Tailscale。',
-    isJobRunning: function (st) { return !!(st && st.busy); },
-    onStatus: function (c, st) {
-      tEverLoaded = true;
-      $('components').hidden = false;
-      $('tailnet-card').hidden = false;
-      var hadAuth = !!tAuthUrl;
-      if (st.authURL) tAuthUrl = st.authURL;
-      if (!(st.bundled || st.installed) || !st.enabled || st.state === 'Running') {
-        tAuthUrl = '';
-        if (hadAuth && st.state === 'Running') c.msg('');
-      }
-      if (c.confirm && String(c.confirm.action).indexOf('sys-') !== 0) {
-        if (!(st.bundled || st.installed)) c.confirm = null;
-        else if (st.bundled && c.confirm.action === 'uninstall') c.confirm = null;
-        else if (c.confirm.action === 'logout' && (!st.enabled || (st.state !== 'Running' && st.state !== 'NeedsMachineAuth'))) c.confirm = null;
-      }
-      var nowRunning = tIsRunningState(st);
-      var becameRunning = nowRunning && !tWasRunning;
-      tWasRunning = nowRunning;
-      tSyncPoll(st);
-      tSyncPeersPoll(false, becameRunning);
-      tSysRefresh(false);
-    },
-    onReset: function () {
-      tWasRunning = false;
-    },
-    renderOfflineControls: function () {
-      var bundled = tIsBundled(tailnetCard.st);
-      $('h-components').textContent = bundled ? '内置 Tailscale' : '组件';
-      tVer('');
-      $('t-self-line').hidden = true;
-      $('t-peers').hidden = true;
-      tStopPeersPoll();
-      $('t-restart-banner').hidden = true;
-      $('t-auth').hidden = true;
-      $('t-toggle-wrap').hidden = true;
-      $('t-confirm-opt').hidden = true;
-      $('t-install-btn').hidden = true;
-      $('t-check-btn').hidden = bundled;
-      $('t-enable-btn').hidden = true;
-      $('t-login-btn').hidden = true;
-      $('t-logout-btn').hidden = true;
-      $('t-restart-btn').hidden = true;
-      $('t-check-btn').disabled = true;
-      $('t-log-btn').hidden = true;
-      $('t-uninstall-btn').hidden = true;
-      $('t-sys').hidden = true;
-    },
-    renderOnline: function (c) {
-      var st = c.st;
-      var supported = st.supported !== false;
-      var bundled = !!st.bundled;
-      var installed = bundled || !!st.installed;
-      var enabled = !!st.enabled;
-      var state = st.state || '';
-      var busy = c.busy || !!st.busy;
-      var updateAvail = !bundled && installed && isNewerVer(st.latest, st.installed);
-      var selfInfo = st.self && typeof st.self === 'object' ? st.self : null;
-      var selfName = selfInfo && selfInfo.name ? selfInfo.name : '';
-      var ipv4 = selfInfo ? firstIpv4(selfInfo.ips) : '';
-      var hasError = !!(st.error && String(st.error).trim());
-      var isRunning = installed && enabled && state === 'Running';
-      var isStarting = installed && enabled && state === 'Starting';
-      var isNeedsLogin = installed && enabled && state === 'NeedsLogin';
-      var isNeedsAuth = installed && enabled && state === 'NeedsMachineAuth';
-      var isErrorState = installed && enabled && (state === 'Error' || hasError);
-      var hasAccount = typeof st.loggedIn === 'boolean'
-        ? st.loggedIn
-        : !!(selfName || ipv4 || st.tailnet);
-
-      $('h-components').textContent = bundled ? '内置 Tailscale' : '组件';
-      // 头部版本：Android 内置不显示；桌面仅「未安装」或「有更新」时显示
-      if (!supported || bundled) {
-        tVer('');
-      } else if (!installed) {
-        tVer('未安装' + (st.latest ? ' · 最新 ' + fmtVer(st.latest) : ''), 'warn');
-      } else if (updateAvail) {
-        tVer(fmtVer(st.installed) + ' → ' + fmtVer(st.latest), 'up');
-      } else {
-        tVer('');
-      }
-
-      // 仅已连接时显示一行「本机名 · IPv4」
-      var selfLine = $('t-self-line');
-      var selfParts = [];
-      if (selfName) selfParts.push(selfName);
-      if (ipv4) selfParts.push(ipv4);
-      if (isRunning && selfParts.length) {
-        selfLine.textContent = selfParts.join(' · ');
-        selfLine.hidden = false;
-      } else {
-        selfLine.textContent = '';
-        selfLine.hidden = true;
-      }
-      tRenderPeers();
-
-      var pill = $('t-pill');
-      if (busy) {
-        pill.className = 'pill info';
-        pill.querySelector('span').textContent = '处理中';
-      } else if (!supported) {
-        pill.className = 'pill bad';
-        pill.querySelector('span').textContent = '不支持';
-      } else if (!installed) {
-        pill.className = 'pill';
-        pill.querySelector('span').textContent = '未安装';
-      } else if (!enabled) {
-        pill.className = 'pill' + (bundled && hasError ? ' bad' : '');
-        pill.querySelector('span').textContent = '已停用';
-      } else if (isRunning) {
-        pill.className = 'pill ok';
-        pill.querySelector('span').textContent = '已连接';
-      } else if (isStarting) {
-        pill.className = 'pill info';
-        pill.querySelector('span').textContent = '启动中';
-      } else if (isNeedsLogin) {
-        pill.className = 'pill bad';
-        pill.querySelector('span').textContent = '需要登录';
-      } else if (isNeedsAuth) {
-        pill.className = 'pill bad';
-        pill.querySelector('span').textContent = '等待审批';
-      } else if (isErrorState) {
-        pill.className = 'pill bad';
-        pill.querySelector('span').textContent = '出错';
-      } else {
-        pill.className = 'pill';
-        pill.querySelector('span').textContent = '未运行';
-      }
-
-      $('tailnet-card').classList.toggle('busy', !!busy);
-
-      $('t-restart-banner').hidden = bundled || !st.needsRestart;
-      $('t-relaunch-btn').disabled = busy;
-
-      var authUrl = (installed && (enabled || (bundled && !!tAuthUrl)) && !isRunning) ? (st.authURL || tAuthUrl) : '';
-      var authBox = $('t-auth');
-      if (authUrl) {
-        var link = $('t-auth-link');
-        link.href = authUrl;
-        link.textContent = authUrl;
-        authBox.hidden = false;
-      } else {
-        authBox.hidden = true;
-      }
-
-      var sysOn = tSysInstalled();
-      var ibtn = $('t-install-btn');
-      ibtn.hidden = bundled || sysOn || !(supported && (!installed || updateAvail));
-      ibtn.querySelector('span').textContent = installed ? '更新' : '安装';
-      ibtn.disabled = busy;
-
-      var enableBtn = $('t-enable-btn');
-      enableBtn.hidden = !(bundled && supported && !enabled && hasAccount);
-      enableBtn.disabled = busy;
-
-      var loginBtn = $('t-login-btn');
-      loginBtn.hidden = !(supported && (isNeedsLogin || (bundled && !enabled && !hasAccount)));
-      loginBtn.disabled = busy;
-
-      var logoutBtn = $('t-logout-btn');
-      logoutBtn.hidden = !(supported && (isRunning || isNeedsAuth));
-      logoutBtn.disabled = busy;
-
-      var restartBtn = $('t-restart-btn');
-      restartBtn.hidden = !(supported && installed && enabled && isErrorState);
-      restartBtn.className = 'btn' + (isErrorState && !updateAvail ? ' primary' : '');
-      restartBtn.disabled = busy;
-
-      var checkBtn = $('t-check-btn');
-      checkBtn.hidden = bundled || !(supported && (installed || sysOn));
-      checkBtn.disabled = busy;
-
-      var logBtn = $('t-log-btn');
-      logBtn.hidden = !(supported && installed);
-      logBtn.disabled = false;
-
-      var uninstBtn = $('t-uninstall-btn');
-      uninstBtn.hidden = bundled || !(supported && installed);
-      uninstBtn.disabled = busy;
-
-      $('t-toggle-wrap').hidden = !(supported && installed) || (sysOn && !enabled);
-      $('t-enabled').checked = enabled;
-      $('t-enabled').disabled = busy;
-
-      tSysRender(busy);
-      c.renderConfirm(busy);
-      var showKeep = !!(c.confirm && c.confirm.showKeepState);
-      $('t-confirm-opt').hidden = !showKeep;
-      $('t-keep-state').disabled = busy;
-
-      var hints = [];
-      var hintLevel = '';
-      if (!supported) {
-        hints.push(st.unsupportedReason || '当前平台不支持内置 Tailscale。');
-        hintLevel = 'warn';
-      }
-      if (hasError) {
-        hints.push(String(st.error));
-        hintLevel = 'error';
-      }
-      if (isNeedsAuth) {
-        hints.push('此设备正在等待 Tailscale 管理员审批。');
-        if (!hintLevel) hintLevel = 'warn';
-      }
-      if (sysOn && installed && !enabled) hints.push('本机已改用系统级 Tailscale，内置组件不再启动。');
-      var hint = $('t-hint');
-      hint.className = 'sub-hint' + (hintLevel ? ' ' + hintLevel : '');
-      hint.textContent = hints.join('\n');
-    },
-  });
+  // ───── 组件区懒加载（components.js 在进入视口时动态加载） ─────
+  var compScriptLoading = false;
+  var compObserver = null;
+  function loadComponentsModule() {
+    if (compScriptLoading) return;
+    compScriptLoading = true;
+    if (compObserver) { compObserver.disconnect(); compObserver = null; }
+    window.__COSYEE_COMP_HOST__ = {
+      invoke: invoke,
+      h: h,
+      icon: icon,
+      svg: svg,
+      spinner: spinner,
+      heightFlow: heightFlow,
+      copyText: copyText,
+      apiErrInfo: apiErrInfo,
+      errText: errText,
+      localApi: localApi,
+      localGh: localGh,
+      createGhBlock: createGhBlock,
+      createSeg: createSeg,
+      motionReduced: motionReduced,
+      flashHighlight: flashHighlight,
+      mountEl: $('comp-groups'),
+      checkAllBtn: $('comp-check-all'),
+    };
+    var sc = document.createElement('script');
+    sc.src = window.__COSYEE_COMPONENTS_SRC__ || 'components.js';
+    sc.async = true;
+    document.body.appendChild(sc);
+  }
+  function initComponentsSection() {
+    var sec = $('components');
+    if (!sec || !sec.hidden) return;
+    sec.hidden = false;
+    if (typeof IntersectionObserver === 'function') {
+      compObserver = new IntersectionObserver(function (entries) {
+        if (entries.some(function (en) { return en.isIntersecting; })) loadComponentsModule();
+      }, { rootMargin: '120px' });
+      compObserver.observe(sec);
+    } else {
+      loadComponentsModule();
+    }
+  }
 
   if (invoke) {
-    spotlight($('tailnet-card'), 0);
-    spotlight($('local-card'), 0);
-    spotlight($('comp-card'), 0);
-
-    if (isAndroid) {
-      $('h-components').textContent = '内置 Tailscale';
-      $('t-check-btn').hidden = true;
-      $('t-install-btn').hidden = true;
-      $('t-uninstall-btn').hidden = true;
+    // 初次检查本机状态（只查一次；本机管理面板展开后才轮询）
+    function probeLocalOnce() {
+      return invoke('local_status').then(function (st) {
+        localSupported = true;
+        localRunning = !!(st && st.running);
+        syncLocalBadge();
+        initComponentsSection();
+        return st;
+      }).catch(function () { return null; });
+    }
+    if (params.get('stop') === '1') {
+      probeLocalOnce().then(function (st) {
+        if (st && st.running) return invoke('local_stop').then(probeLocalOnce, function () {});
+      });
+    } else {
+      probeLocalOnce();
     }
 
-    function tSetEnabled(next) {
-      tailnetCard.runAction(next ? '启用' : '停用', function () {
-        return invoke('tailnet_set_enabled', { enabled: next });
-      }, {
-        clearConfirm: true,
-        onResult: function (c, res) {
-          if (res && !res.enabled) tAuthUrl = '';
-          var bundled = !!(c.st && c.st.bundled);
-          c.msg((res && res.enabled ? '已启用' : '已停用') + (!bundled && res && res.needsRestart ? '，重启客户端后生效。' : '。'));
-          c.refresh();
-        },
-      });
+    // Tailscale 统一卡事件绑定与首次加载
+    var tsPeersHd = $('ts-peers-hd');
+    function toggleTsPeers() {
+      tsPeersOpen = !tsPeersOpen;
+      tsRenderPeers();
+      if (tsPeersOpen) tsFetchPeers();
     }
-
-    $('t-install-btn').onclick = function () {
-      if (tailnetCard.st && tailnetCard.st.bundled) return;
-      var label = tailnetCard.st && tailnetCard.st.installed ? '更新' : '安装';
-      tailnetCard.runAction(label, function () { return invoke('tailnet_install'); }, {
-        startMsg: label + '中…',
-        clearConfirm: true,
-        withLog: true,
-        onResult: function (c, res) {
-          c.stopLog(true);
-          var ver = res && res.version ? '（' + fmtVer(res.version) + '）' : '';
-          c.msg(label + '完成' + ver + (res && res.needsRestart ? '，重启客户端后生效。' : '。'));
-          c.refresh();
-        },
-      });
+    tsPeersHd.onclick = toggleTsPeers;
+    tsPeersHd.onkeydown = function (e) {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleTsPeers(); }
     };
-    $('t-check-btn').onclick = function () {
-      if (tailnetCard.st && tailnetCard.st.bundled) return;
-      tailnetCard.runAction('检查更新', function () { return invoke('tailnet_check'); }, {
-        startMsg: '正在检查更新…',
-        onResult: function (c, res) {
-          if (res && res.latest && c.st) c.st.latest = res.latest;
-          var cur = tSysInstalled() ? tSys.installed : (res && res.current);
-          if (res && res.latest && (cur ? isNewerVer(res.latest, cur) : res.updateAvailable)) c.msg('发现新版本：' + fmtVer(res.latest));
-          else c.msg('已是最新版本。');
-          c.refresh();
-          tSysRefresh(true);
-        },
-      });
-    };
-    $('t-enable-btn').onclick = function () { tSetEnabled(true); };
-    $('t-login-btn').onclick = function () {
-      tailnetCard.runAction('登录', function () { return invoke('tailnet_login'); }, {
-        startMsg: '正在获取登录链接…',
-        clearConfirm: true,
-        onResult: function (c, res) {
-          tAuthUrl = (res && res.authURL) || '';
-          c.msg(tAuthUrl ? '已打开登录页面；如未自动打开，请复制下方链接。' : '已启用，无需重新登录。');
-          c.render();
-          c.refresh();
-        },
-      });
-    };
-    $('t-auth-copy').onclick = async function () {
-      var url = $('t-auth-link').textContent;
+    $('ts-auth-copy').onclick = async function () {
+      var url = $('ts-auth-link').textContent;
       if (!url) return;
       var ok = await copyText(url);
-      var sp = $('t-auth-copy').querySelector('span');
+      var sp = $('ts-auth-copy').querySelector('span');
       sp.textContent = ok ? '已复制' : '复制失败';
-      if (tCopyTimer) clearTimeout(tCopyTimer);
-      tCopyTimer = setTimeout(function () { sp.textContent = '复制链接'; }, 2000);
+      if (tsCopyTimer) clearTimeout(tsCopyTimer);
+      tsCopyTimer = setTimeout(function () { sp.textContent = '复制链接'; }, 2000);
     };
-    $('t-logout-btn').onclick = function () {
-      tailnetCard.confirm = {
-        action: 'logout',
-        text: '确定退出当前 Tailscale 账号？退出后需要重新登录。',
-        okLabel: '确认退出',
-        showKeepState: false,
-      };
-      tailnetCard.render();
-    };
-    $('t-restart-btn').onclick = function () {
-      tailnetCard.runAction('重启组件', function () { return invoke('tailnet_restart'); }, {
-        clearConfirm: true,
-        onResult: function (c) { c.msg('已重启组件。'); c.refresh(); },
-      });
-    };
-    $('t-uninstall-btn').onclick = function () {
-      if (tailnetCard.st && tailnetCard.st.bundled) return;
-      $('t-keep-state').checked = true;
-      tailnetCard.confirm = {
-        action: 'uninstall',
-        text: '确定卸载内置 Tailscale 组件？',
-        okLabel: '确认卸载',
-        showKeepState: true,
-      };
-      tailnetCard.render();
-    };
-    $('ts-install-btn').onclick = function () {
-      var label = tSysInstalled() ? '更新' : '安装';
-      tailnetCard.runAction(label + '系统级 Tailscale', function () { return invoke('tailnet_system_install'); }, {
-        startMsg: label + '中…请在系统授权框里确认。',
-        clearConfirm: true,
-        withLog: true,
-        onResult: function (c, res) {
-          c.stopLog(true);
-          var ver = res && res.version ? '（' + fmtVer(res.version) + '）' : '';
-          var tail = res && res.backendState === 'NeedsLogin' ? '，点「登录」接入 tailnet。' : '。';
-          if (res && res.retiredNode) tail += '旧节点 ' + res.retiredNode + ' 已登出。';
-          c.msg('系统级 Tailscale ' + label + '完成' + ver + tail);
-          c.refresh();
-          tSysRefresh(true);
-        },
-      });
-    };
-    $('ts-login-btn').onclick = function () {
-      tailnetCard.runAction('登录', function () { return invoke('tailnet_system_login'); }, {
-        startMsg: '正在获取登录链接…',
-        clearConfirm: true,
-        onResult: function (c, res) {
-          tSysAuthUrl = (res && res.authURL) || '';
-          c.msg(tSysAuthUrl ? '已打开登录页面；如未自动打开，请复制下方链接。' : '已登录。');
-          tSysRefresh(true);
-        },
-      });
-    };
-    $('ts-uninstall-btn').onclick = function () {
-      $('t-keep-state').checked = true;
-      tailnetCard.confirm = {
-        action: 'sys-uninstall',
-        text: '确定卸载系统级 Tailscale？卸载后本机其他程序将无法访问 tailnet。需要管理员授权。',
-        okLabel: '确认卸载',
-        showKeepState: true,
-      };
-      tailnetCard.render();
-    };
-    $('t-confirm-ok').onclick = function () {
-      if (!tailnetCard.confirm) return;
-      var act = tailnetCard.confirm.action;
-      if (act === 'sys-uninstall') {
-        var keepSys = $('t-keep-state').checked;
-        tailnetCard.runAction('卸载系统级 Tailscale', function () { return invoke('tailnet_system_uninstall', { keepState: keepSys }); }, {
-          clearConfirm: true,
-          onResult: function (c) {
-            tSysAuthUrl = '';
-            c.msg('已卸载系统级 Tailscale。');
-            c.refresh();
-            tSysRefresh(true);
-          },
-        });
-        return;
-      }
-      if (act === 'logout') {
-        tailnetCard.runAction('退出登录', function () { return invoke('tailnet_logout'); }, {
-          clearConfirm: true,
-          onResult: function (c) { tAuthUrl = ''; c.msg('已退出登录。'); c.refresh(); },
-        });
-      } else if (act === 'uninstall') {
-        if (tailnetCard.st && tailnetCard.st.bundled) return;
-        var keepState = $('t-keep-state').checked;
-        tailnetCard.runAction('卸载', function () { return invoke('tailnet_uninstall', { keepState: keepState }); }, {
-          clearConfirm: true,
-          onResult: function (c) {
-            tAuthUrl = '';
-            $('t-log').classList.remove('show');
-            $('t-log').textContent = '';
-            c.msg('已卸载内置 Tailscale。');
-            c.refresh();
-          },
-        });
-      }
-    };
-    $('t-confirm-cancel').onclick = function () { tailnetCard.confirm = null; tailnetCard.render(); };
-    $('t-enabled').onchange = function () { tSetEnabled($('t-enabled').checked); };
-    $('t-relaunch-btn').onclick = function () {
-      tailnetCard.runAction('重启客户端', function () { return invoke('app_relaunch'); }, {
-        startMsg: '正在重启客户端…',
-        onResult: function (c) { c.msg('正在重启客户端…'); },
-      });
-    };
-    $('t-log-btn').onclick = async function () {
-      var box = $('t-log');
-      if (box.classList.contains('show') && !tailnetCard.busy && !(tailnetCard.st && tailnetCard.st.busy)) {
-        box.classList.remove('show');
-        return;
-      }
-      box.classList.add('show');
-      await tailnetCard.pollLogOnce();
-      if (!box.textContent.trim()) box.textContent = '暂无日志。\n';
-    };
-
-    $('t-peers-toggle').onclick = function () {
-      tPeersOpen = !tPeersOpen;
-      tRenderPeers();
-      tSyncPeersPoll(tPeersOpen);
-    };
-    $('t-peers-refresh').onclick = function () {
-      if (!tPeersOpen) tPeersOpen = true;
-      tFetchPeers();
-      tSyncPeersPoll(false);
-    };
-    if (typeof IntersectionObserver === 'function') {
-      var peersIo = new IntersectionObserver(function (entries) {
-        var vis = entries.some(function (en) { return en.isIntersecting; });
-        if (vis !== tPeersVisible) {
-          tPeersVisible = vis;
-          tSyncPeersPoll(vis);
-        }
-      }, { threshold: 0.05 });
-      peersIo.observe($('tailnet-card'));
-    }
-
     document.addEventListener('visibilitychange', function () {
-      if (!document.hidden && tEverLoaded && tNeedsPoll(tailnetCard.st) && !tailnetCard.busy && !tailnetCard.inFlight) {
-        tailnetCard.refresh();
-      }
-      tSysSyncPoll();
-      if (!document.hidden && tEverLoaded) tSysRefresh(false);
-      tSyncPeersPoll(!document.hidden);
+      tsSyncPoll();
+      if (!document.hidden && tsNeedsPoll(tsStatus) && !tsActionBusy) tsRefresh();
     });
-    // 内置 Tailscale 桌面和手机均加载；若旧客户端未注册命令，refresh 失败且 #components 保持隐藏
-    tailnetCard.refresh();
-    $('cp-server-check').onclick = function () { lmsg(''); if (lmode() === 'source') lcheckSource(false); else srvCheck(false); };
-    $('cp-server-update').onclick = function () {
-      if (lmode() === 'source') {
-        var label = $('cp-server-update').querySelector('span').textContent; // 下载 / 编译 / 更新
-        $('local-log').textContent = '';
-        lrun(label, async function () { await localApi('POST', '/install'); await lfollow(); }, '正在' + label);
-        return;
-      }
-      var up = !!(lst && lst.installed);
-      lrun(up ? '更新' : '安装', linstall, up ? '正在更新' : '正在安装');
-    };
-    $('l-start').onclick = function () {
-      lrun('启动', async function () {
-        if (lmode() === 'source') await lstartSource();
-        else await invoke('local_start', { tailnet: tailnet.checked });
-        ensureLocalEntry();
-      });
-    };
-    $('l-stop').onclick = function () { lrun('停止', function () { return invoke('local_stop'); }); };
-    $('l-open').onclick = function () { connect(ensureLocalEntry()); };
-    $('l-link').onclick = function (e) { e.preventDefault(); connect(ensureLocalEntry()); };
-
-    // 标题栏菜单「停止本机服务」会带 ?stop=1 回到这里
-    if (params.get('stop') === '1') lrefresh().then(function () { lrun('停止', function () { return invoke('local_stop'); }); });
-    else lrefresh();
-    // 停止等操作可能是在页面外做的，定时刷新（各子卡片独立刷新，不卡住本机服务且不重叠）
-    setInterval(function () {
-      if (!lbusy && !document.hidden) lrefresh();
-      if (lst && lst.running && !document.hidden) {
-        compsFetch().catch(function () {});
-      }
-    }, 3000);
+    tsRefresh();
 
     // ───── 客户端自身更新（仅客户端本地页面） ─────
     var appVerInfo = null;

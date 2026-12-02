@@ -1,8 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { TsStatus } from './cli.js';
 import { ManageCallError, TailnetNodes, validHostname } from './nodes.js';
-import { AdminNotLoggedIn, RELAY_MARK, TailnetAdmin, addRelayGrant, parseMachines, removeRelayGrant, type TabRunner } from './admin.js';
-import type { BackgroundTab } from '../browser/cdpTab.js';
 
 const status: TsStatus = {
   Version: '1.106.1',
@@ -76,84 +74,5 @@ describe('TailnetNodes', () => {
   it('读不到本机状态时返回 error 而不是抛错', async () => {
     const nodes = new TailnetNodes({ readStatus: async () => { throw new Error('找不到 tailscale 命令行'); } });
     expect((await nodes.overview()).error).toBe('找不到 tailscale 命令行');
-  });
-});
-
-describe('relay grant', () => {
-  const policy = `{
-  // 注释
-  "grants": [
-    {"src": ["*"], "dst": ["*"], "ip": ["*"]},
-  ],
-}`;
-
-  it('在 grants 里加一行带标记的 grant，重复添加不变', () => {
-    const next = addRelayGrant(policy, '100.64.0.2');
-    expect(next).toContain(`"dst": ["100.64.0.2"], "app": {"tailscale.com/cap/relay": []}}, ${RELAY_MARK}`);
-    expect(next).toContain('// 注释');
-    expect(addRelayGrant(next, '100.64.0.2')).toBe(next);
-    expect(removeRelayGrant(next, '100.64.0.2')).toBe(policy);
-  });
-
-  it('没有 grants 时新建，移除只删自己那一行', () => {
-    const acls = `{\n  "acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}],\n}`;
-    const next = addRelayGrant(acls, '100.64.0.9');
-    expect(next).toMatch(/"grants": \[\n {4}\{"src"/);
-    const both = addRelayGrant(next, '100.64.0.8');
-    const removed = removeRelayGrant(both, '100.64.0.9');
-    expect(removed).toContain('100.64.0.8');
-    expect(removed).not.toContain('100.64.0.9');
-    expect(removed).toContain('"acls"');
-  });
-});
-
-describe('TailnetAdmin', () => {
-  const tab = (url: string, responder: (js: string) => { status: number; text: string }): TabRunner =>
-    (async (_u: string, fn: (t: BackgroundTab) => Promise<unknown>) =>
-      fn({
-        url: async () => url,
-        evaluate: async (js: string) => responder(js),
-        responses: async () => [],
-        waitForResponse: async () => null,
-        status: () => 200,
-      } as BackgroundTab)) as TabRunner;
-
-  it('跳到登录页或 403 时视为未登录', async () => {
-    expect((await new TailnetAdmin(tab('https://login.tailscale.com/login?next_url=x', () => ({ status: 200, text: '' }))).state()).loggedIn).toBe(false);
-    const forbidden = tab('https://login.tailscale.com/admin/machines', () => ({ status: 403, text: '{"status":"error","error":"forbidden - not logged in"}' }));
-    expect((await new TailnetAdmin(forbidden).state()).loggedIn).toBe(false);
-    await expect(new TailnetAdmin(forbidden).rename('1', 'x')).rejects.toBeInstanceOf(AdminNotLoggedIn);
-  });
-
-  it('机器列表兼容不同外壳和字段名', () => {
-    const list = parseMachines(
-      JSON.stringify({ status: 'ok', data: { machines: [{ id: 'm1', nodeId: 'nWin', name: 'win.tail1234.ts.net', addresses: ['100.64.0.2'], os: 'windows', connectedToControl: true, keyExpiryDisabled: true, lastSeen: '0001-01-01T00:00:00Z' }, { bad: 1 }] } }),
-    );
-    expect(list).toEqual([
-      { id: 'm1', nodeId: 'nWin', name: 'win', addresses: ['100.64.0.2'], os: 'windows', clientVersion: '', lastSeen: null, online: true, keyExpiryDisabled: true, expires: null },
-    ]);
-    expect(parseMachines('[{"ID":"m2","hostname":"x"}]')[0]?.name).toBe('x');
-  });
-
-  it('批量删除遇到第一个失败就停', async () => {
-    const seen: string[] = [];
-    const admin = new TailnetAdmin(
-      tab('https://login.tailscale.com/admin/machines', (js) => {
-        const id = /machines\/([^"/]+)/.exec(js)?.[1] ?? '';
-        seen.push(id);
-        return id === 'b' ? { status: 500, text: '{"status":"error","error":"boom"}' } : { status: 200, text: '{}' };
-      }),
-    );
-    expect(await admin.deleteMachines(['a', 'b', 'c'])).toEqual({ done: ['a'], failed: { id: 'b', error: 'boom' } });
-    expect(seen).toEqual(['a', 'b']);
-  });
-
-  it('GitOps 拒绝写策略时给出明确提示', async () => {
-    const admin = new TailnetAdmin(
-      tab('https://login.tailscale.com/admin/machines', (js) =>
-        js.includes('"GET"') ? { status: 200, text: JSON.stringify({ status: 'ok', data: { acl: '{\n}' } }) } : { status: 409, text: '{"status":"error","error":"policy file is managed externally (GitOps)"}' },
-      ),
-    );
-    await expect(admin.setRelayGrant('100.64.0.2', true)).rejects.toThrow('GitOps');
   });
 });

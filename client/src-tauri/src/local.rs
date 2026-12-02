@@ -1267,18 +1267,74 @@ pub async fn kiro_tailnet_rotate() -> Result<serde_json::Value, LocalApiError> {
     local_api_request("POST", "/api/kiro/tailnet/rotate".into(), Duration::from_secs(30)).await
 }
 
-/// 组件列表。服务端没运行时改用命令行入口读（带 offline: true），kiro.rs 没有 service 字段。
-#[tauri::command]
+/// 组件分组白名单校验。
+fn component_group(group: &str) -> Result<&'static str, LocalApiError> {
+    match group {
+        "agent-cli" => Ok("agent-cli"),
+        "runtime" => Ok("runtime"),
+        "cli-tool" => Ok("cli-tool"),
+        "pack" => Ok("pack"),
+        _ => Err(LocalApiError::Other {
+            status: Some(400),
+            error: format!("未知分组：{group}"),
+        }),
+    }
+}
+
+fn component_group_of(id: &str) -> Option<&'static str> {
+    match id {
+        "claude" | "codex" | "kirocli" | "agy" | "codebuddy" | "dsh" | "pi" => Some("agent-cli"),
+        "kiro" | "browser" => Some("runtime"),
+        "gh" | "ffmpeg" | "ytdlp" => Some("cli-tool"),
+        "offices" | "toolkit" => Some("pack"),
+        _ => None,
+    }
+}
+
+/// 组件列表（无参数版，供 manage.rs 内部调用）。
 pub async fn components_status() -> Result<serde_json::Value, LocalApiError> {
-    let mut v = match local_api_request("GET", "/api/components".into(), Duration::from_secs(5)).await {
+    components_status_cmd(None).await
+}
+
+/// 组件列表（可按 group 过滤）。服务端没运行时改用命令行入口读（带 offline: true），kiro.rs 没有 service 字段。
+#[tauri::command(rename = "components_status")]
+pub async fn components_status_cmd(group: Option<String>) -> Result<serde_json::Value, LocalApiError> {
+    let group = match group.as_deref().filter(|g| !g.is_empty()) {
+        Some(g) => Some(component_group(g)?),
+        None => None,
+    };
+    let (path, timeout) = match group {
+        Some(g) => (format!("/api/components?group={g}"), Duration::from_secs(15)),
+        None => ("/api/components".into(), Duration::from_secs(5)),
+    };
+    let mut v = match local_api_request("GET", path, timeout).await {
         Err(LocalApiError::Offline { .. }) => {
-            let mut v = offline_blocking(|| run_cli(&["list"], |_| {})).await?;
+            let mut v = offline_blocking(move || match group {
+                Some(g) => run_cli(&["list", "--group", g], |_| {}),
+                None => run_cli(&["list"], |_| {}),
+            })
+            .await?;
             v["offline"] = serde_json::Value::Bool(true);
             v
         }
         r => r?,
     };
     merge_offline_jobs(&mut v);
+    Ok(v)
+}
+
+/// 组件分组概览（只读快照与运行中任务，不执行探测命令）；服务端离线时走命令行入口（带 offline: true）。
+#[tauri::command]
+pub async fn components_summary() -> Result<serde_json::Value, LocalApiError> {
+    let mut v = match local_api_request("GET", "/api/components/summary".into(), Duration::from_secs(5)).await {
+        Err(LocalApiError::Offline { .. }) => {
+            let mut v = offline_blocking(|| run_cli(&["summary"], |_| {})).await?;
+            v["offline"] = serde_json::Value::Bool(true);
+            v
+        }
+        r => r?,
+    };
+    merge_offline_summary_jobs(&mut v);
     Ok(v)
 }
 
@@ -1319,30 +1375,55 @@ pub async fn component_auto(id: String, enabled: bool) -> Result<serde_json::Val
     local_api_request("POST", format!("/api/components/{id}/auto?enabled={flag}"), Duration::from_secs(5)).await
 }
 
-/// 安装或更新管理包的单个部件；服务端离线时直接返回错误。
+/// 安装或更新管理包的单个部件；服务端离线时回退到离线命令行后台执行并流式记录日志。
 #[tauri::command]
 pub async fn component_part_install(id: String, part: String) -> Result<serde_json::Value, LocalApiError> {
     let id = component_id(&id)?;
     let part = component_part_id(&part)?;
-    local_api_request("POST", format!("/api/components/{id}/parts/{part}/install"), Duration::from_secs(15)).await
+    if offline_part_job_running(&id, &part) || offline_component_job_running(&id) {
+        return Err(LocalApiError::Other {
+            status: Some(409),
+            error: "正在更新中，请稍候".into(),
+        });
+    }
+    match local_api_request("POST", format!("/api/components/{id}/parts/{part}/install"), Duration::from_secs(15)).await {
+        Err(LocalApiError::Offline { .. }) => offline_blocking(move || start_offline_part_install(id, part)).await,
+        r => {
+            if r.is_ok() {
+                clear_offline_part_job(&id, &part);
+            }
+            r
+        }
+    }
 }
 
-/// 开关管理包里的工具部件（kind = 'tool'），返回更新后的 ComponentStatus。
+/// 开关管理包里的工具部件（kind = 'tool'），返回更新后的 ComponentStatus；服务端离线时走命令行入口。
 #[tauri::command]
 pub async fn component_part_enable(id: String, part: String, enabled: bool) -> Result<serde_json::Value, LocalApiError> {
     let id = component_id(&id)?;
     let part = component_part_id(&part)?;
     let flag = u8::from(enabled);
-    local_api_request("POST", format!("/api/components/{id}/parts/{part}/enable?enabled={flag}"), Duration::from_secs(5)).await
+    match local_api_request("POST", format!("/api/components/{id}/parts/{part}/enable?enabled={flag}"), Duration::from_secs(5)).await {
+        Err(LocalApiError::Offline { .. }) => {
+            let flag_s = flag.to_string();
+            offline_blocking(move || run_cli(&["part", &id, &part, "enable", &flag_s], |_| {})).await
+        }
+        r => r,
+    }
 }
 
-/// 切换管理包里工具部件的档位，返回更新后的 ComponentStatus。
+/// 切换管理包里工具部件的档位，返回更新后的 ComponentStatus；服务端离线时走命令行入口。
 #[tauri::command]
 pub async fn component_part_level(id: String, part: String, level: String) -> Result<serde_json::Value, LocalApiError> {
     let id = component_id(&id)?;
     let part = component_part_id(&part)?;
     let level = component_part_level_id(&level)?;
-    local_api_request("POST", format!("/api/components/{id}/parts/{part}/level?level={level}"), Duration::from_secs(5)).await
+    match local_api_request("POST", format!("/api/components/{id}/parts/{part}/level?level={level}"), Duration::from_secs(5)).await {
+        Err(LocalApiError::Offline { .. }) => {
+            offline_blocking(move || run_cli(&["part", &id, &part, "level", &level], |_| {})).await
+        }
+        r => r,
+    }
 }
 
 /// 管理包部件的登录流程：查询状态 / 开始登录 / 取消。
@@ -1402,6 +1483,7 @@ enum OfflineState {
 
 struct OfflineJob {
     id: String,
+    part: Option<String>,
     kind: &'static str,
     state: OfflineState,
     log: Vec<String>,
@@ -1424,42 +1506,93 @@ async fn offline_blocking<T: Send + 'static>(
     blocking(f).await.map_err(other_err)?
 }
 
-fn with_offline_job<T>(id: &str, f: impl FnOnce(Option<&mut OfflineJob>) -> T) -> T {
+fn with_offline_job<T>(id: &str, part: Option<&str>, f: impl FnOnce(Option<&mut OfflineJob>) -> T) -> T {
     let mut jobs = OFFLINE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
-    f(jobs.iter_mut().find(|j| j.id == id))
+    f(jobs.iter_mut().find(|j| j.id == id && j.part.as_deref() == part))
 }
 
 fn offline_job_running(id: &str) -> bool {
-    with_offline_job(id, |j| j.is_some_and(|j| j.state == OfflineState::Running))
+    let jobs = OFFLINE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+    jobs.iter().any(|j| j.id == id && j.state == OfflineState::Running)
+}
+
+fn offline_component_job_running(id: &str) -> bool {
+    with_offline_job(id, None, |j| j.is_some_and(|j| j.state == OfflineState::Running))
+}
+
+fn offline_part_job_running(id: &str, part: &str) -> bool {
+    with_offline_job(id, Some(part), |j| j.is_some_and(|j| j.state == OfflineState::Running))
 }
 
 fn clear_offline_job(id: &str) {
-    OFFLINE_JOBS.lock().unwrap_or_else(|e| e.into_inner()).retain(|j| j.id != id);
+    OFFLINE_JOBS.lock().unwrap_or_else(|e| e.into_inner()).retain(|j| !(j.id == id && j.part.is_none()));
+}
+
+fn clear_offline_part_job(id: &str, part: &str) {
+    OFFLINE_JOBS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|j| !(j.id == id && j.part.as_deref() == Some(part)));
 }
 
 fn offline_log(id: &str, from: usize) -> serde_json::Value {
-    with_offline_job(id, |j| {
-        let lines: &[String] = j.map(|j| j.log.as_slice()).unwrap_or(&[]);
-        let start = from.min(lines.len());
-        serde_json::json!({ "lines": &lines[start..], "next": lines.len() })
-    })
+    let jobs = OFFLINE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+    let job = jobs
+        .iter()
+        .rev()
+        .find(|j| j.id == id && j.state == OfflineState::Running)
+        .or_else(|| jobs.iter().rev().find(|j| j.id == id));
+    let lines: &[String] = job.map(|j| j.log.as_slice()).unwrap_or(&[]);
+    let start = from.min(lines.len());
+    serde_json::json!({ "lines": &lines[start..], "next": lines.len() })
 }
 
-/// 把客户端发起的离线任务写进组件列表的 job：进行中的总是覆盖，失败的只在服务端没有 job 时显示
+/// 把客户端发起的离线任务写进组件列表（及部件）的 job：进行中的总是覆盖，失败的只在服务端没有 job 时显示
 fn merge_offline_jobs(v: &mut serde_json::Value) {
     let Some(list) = v.get_mut("list").and_then(|l| l.as_array_mut()) else { return };
     let jobs = OFFLINE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
     for item in list {
-        let Some(job) = item.get("id").and_then(|i| i.as_str()).and_then(|id| jobs.iter().find(|j| j.id == id)) else {
+        let Some(id) = item.get("id").and_then(|i| i.as_str()).map(str::to_owned) else {
             continue;
         };
-        let has_job = item.get("job").is_some_and(|j| !j.is_null());
-        match &job.state {
-            OfflineState::Running => item["job"] = serde_json::json!({ "kind": job.kind, "state": "running", "error": null }),
-            OfflineState::Failed(e) if !has_job => {
-                item["job"] = serde_json::json!({ "kind": job.kind, "state": "failed", "error": e })
+        if let Some(job) = jobs.iter().find(|j| j.id == id && j.part.is_none()) {
+            let has_job = item.get("job").is_some_and(|j| !j.is_null());
+            match &job.state {
+                OfflineState::Running => item["job"] = serde_json::json!({ "kind": job.kind, "state": "running", "error": null }),
+                OfflineState::Failed(e) if !has_job => {
+                    item["job"] = serde_json::json!({ "kind": job.kind, "state": "failed", "error": e })
+                }
+                _ => {}
             }
-            _ => {}
+        }
+        if let Some(parts) = item.get_mut("parts").and_then(|p| p.as_array_mut()) {
+            for p in parts {
+                let Some(part_id) = p.get("id").and_then(|i| i.as_str()) else { continue };
+                let Some(job) = jobs.iter().find(|j| j.id == id && j.part.as_deref() == Some(part_id)) else {
+                    continue;
+                };
+                let has_job = p.get("job").is_some_and(|j| !j.is_null());
+                match &job.state {
+                    OfflineState::Running => p["job"] = serde_json::json!({ "kind": job.kind, "state": "running", "error": null }),
+                    OfflineState::Failed(e) if !has_job => {
+                        p["job"] = serde_json::json!({ "kind": job.kind, "state": "failed", "error": e })
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// 把客户端正在运行的离线任务计数合并进 summary 的各分组 running 字段
+fn merge_offline_summary_jobs(v: &mut serde_json::Value) {
+    let Some(groups) = v.get_mut("groups").and_then(|g| g.as_object_mut()) else { return };
+    let jobs = OFFLINE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+    for job in jobs.iter().filter(|j| j.state == OfflineState::Running) {
+        let Some(g) = component_group_of(&job.id) else { continue };
+        if let Some(entry) = groups.get_mut(g).and_then(|e| e.as_object_mut()) {
+            let cur = entry.get("running").and_then(|r| r.as_u64()).unwrap_or(0);
+            entry.insert("running".into(), serde_json::Value::from(cur + 1));
         }
     }
 }
@@ -1570,7 +1703,10 @@ fn run_cli(args: &[&str], mut on_log: impl FnMut(String)) -> Result<serde_json::
 
 /// 离线更新：先读一次当前状态决定是安装还是更新，然后后台执行，立即返回带 running job 的状态
 fn start_offline_update(id: String) -> Result<serde_json::Value, LocalApiError> {
-    let list = run_cli(&["list"], |_| {})?;
+    let list = match component_group_of(&id) {
+        Some(g) => run_cli(&["list", "--group", g], |_| {})?,
+        None => run_cli(&["list"], |_| {})?,
+    };
     let mut item = list
         .get("list")
         .and_then(|l| l.as_array())
@@ -1586,9 +1722,10 @@ fn start_offline_update(id: String) -> Result<serde_json::Value, LocalApiError> 
                 error: "正在更新中，请稍候".into(),
             });
         }
-        jobs.retain(|j| j.id != id);
+        jobs.retain(|j| !(j.id == id && j.part.is_none()));
         jobs.push(OfflineJob {
             id: id.clone(),
+            part: None,
             kind,
             state: OfflineState::Running,
             log: Vec::new(),
@@ -1596,7 +1733,7 @@ fn start_offline_update(id: String) -> Result<serde_json::Value, LocalApiError> 
     }
     std::thread::spawn(move || {
         let r = run_cli(&["update", &id], |l| {
-            with_offline_job(&id, |j| {
+            with_offline_job(&id, None, |j| {
                 if let Some(j) = j {
                     j.log.push(l);
                 }
@@ -1609,7 +1746,7 @@ fn start_offline_update(id: String) -> Result<serde_json::Value, LocalApiError> 
                 other => format!("{other:?}"),
             }),
         };
-        with_offline_job(&id, |j| {
+        with_offline_job(&id, None, |j| {
             if let Some(j) = j {
                 if let OfflineState::Failed(e) = &state {
                     j.log.push(e.clone());
@@ -1619,6 +1756,83 @@ fn start_offline_update(id: String) -> Result<serde_json::Value, LocalApiError> 
         });
     });
     item["job"] = serde_json::json!({ "kind": kind, "state": "running", "error": null });
+    Ok(item)
+}
+
+/// 离线部件安装/更新：先读当前分组状态确认部件并判断 install/update，后台流式执行，立即返回带 part.job 的 ComponentStatus
+fn start_offline_part_install(id: String, part: String) -> Result<serde_json::Value, LocalApiError> {
+    let list = match component_group_of(&id) {
+        Some(g) => run_cli(&["list", "--group", g], |_| {})?,
+        None => run_cli(&["list"], |_| {})?,
+    };
+    let mut item = list
+        .get("list")
+        .and_then(|l| l.as_array())
+        .and_then(|l| l.iter().find(|c| c.get("id").and_then(|i| i.as_str()) == Some(id.as_str())))
+        .cloned()
+        .ok_or_else(|| other_err("未找到"))?;
+    let kind = {
+        let p = item
+            .get("parts")
+            .and_then(|ps| ps.as_array())
+            .and_then(|ps| ps.iter().find(|p| p.get("id").and_then(|i| i.as_str()) == Some(part.as_str())))
+            .ok_or_else(|| other_err("未找到"))?;
+        if p.get("installed").and_then(|v| v.as_bool()) == Some(true) {
+            "update"
+        } else {
+            "install"
+        }
+    };
+    {
+        let mut jobs = OFFLINE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        if jobs
+            .iter()
+            .any(|j| j.id == id && (j.part.is_none() || j.part.as_deref() == Some(part.as_str())) && j.state == OfflineState::Running)
+        {
+            return Err(LocalApiError::Other {
+                status: Some(409),
+                error: "正在更新中，请稍候".into(),
+            });
+        }
+        jobs.retain(|j| !(j.id == id && j.part.as_deref() == Some(part.as_str())));
+        jobs.push(OfflineJob {
+            id: id.clone(),
+            part: Some(part.clone()),
+            kind,
+            state: OfflineState::Running,
+            log: Vec::new(),
+        });
+    }
+    let part_for_thread = part.clone();
+    std::thread::spawn(move || {
+        let r = run_cli(&["part", &id, &part_for_thread, "install"], |l| {
+            with_offline_job(&id, Some(&part_for_thread), |j| {
+                if let Some(j) = j {
+                    j.log.push(l);
+                }
+            })
+        });
+        let state = match r {
+            Ok(_) => OfflineState::Done,
+            Err(e) => OfflineState::Failed(match e {
+                LocalApiError::Other { error, .. } | LocalApiError::Unsupported { error } => error,
+                other => format!("{other:?}"),
+            }),
+        };
+        with_offline_job(&id, Some(&part_for_thread), |j| {
+            if let Some(j) = j {
+                if let OfflineState::Failed(e) = &state {
+                    j.log.push(e.clone());
+                }
+                j.state = state;
+            }
+        });
+    });
+    if let Some(parts) = item.get_mut("parts").and_then(|ps| ps.as_array_mut()) {
+        if let Some(p) = parts.iter_mut().find(|p| p.get("id").and_then(|i| i.as_str()) == Some(part.as_str())) {
+            p["job"] = serde_json::json!({ "kind": kind, "state": "running", "error": null });
+        }
+    }
     Ok(item)
 }
 
@@ -1971,33 +2185,70 @@ mod tests {
     }
 
     #[test]
+    fn component_group_whitelist() {
+        for g in ["agent-cli", "runtime", "cli-tool", "pack"] {
+            assert_eq!(component_group(g).unwrap(), g);
+        }
+        for bad in ["", "server", "all", "../pack", "agent_cli", "AGENT-CLI"] {
+            assert!(component_group(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn offline_jobs_merge_and_log() {
         // 只有这个测试碰 OFFLINE_JOBS
         {
             let mut jobs = OFFLINE_JOBS.lock().unwrap();
             jobs.clear();
-            jobs.push(OfflineJob { id: "kiro".into(), kind: "install", state: OfflineState::Running, log: vec!["a".into(), "b".into()] });
-            jobs.push(OfflineJob { id: "agy".into(), kind: "update", state: OfflineState::Failed("网络不通".into()), log: vec![] });
-            jobs.push(OfflineJob { id: "claude".into(), kind: "update", state: OfflineState::Done, log: vec!["完成".into()] });
+            jobs.push(OfflineJob { id: "kiro".into(), part: None, kind: "install", state: OfflineState::Running, log: vec!["a".into(), "b".into()] });
+            jobs.push(OfflineJob { id: "agy".into(), part: None, kind: "update", state: OfflineState::Failed("网络不通".into()), log: vec![] });
+            jobs.push(OfflineJob { id: "claude".into(), part: None, kind: "update", state: OfflineState::Done, log: vec!["完成".into()] });
+            jobs.push(OfflineJob { id: "offices".into(), part: Some("docx".into()), kind: "install", state: OfflineState::Running, log: vec!["装 docx".into()] });
+            jobs.push(OfflineJob { id: "offices".into(), part: Some("pptx".into()), kind: "update", state: OfflineState::Failed("超时".into()), log: vec![] });
         }
         let mut v = serde_json::json!({ "list": [
             { "id": "kiro", "job": null },
             { "id": "agy", "job": null },
             { "id": "claude", "job": null },
             { "id": "browser", "job": { "kind": "update", "state": "running", "error": null } },
+            { "id": "offices", "job": null, "parts": [
+                { "id": "docx", "job": null },
+                { "id": "pptx", "job": null },
+            ] },
         ] });
         merge_offline_jobs(&mut v);
         assert_eq!(v["list"][0]["job"], serde_json::json!({ "kind": "install", "state": "running", "error": null }));
         assert_eq!(v["list"][1]["job"], serde_json::json!({ "kind": "update", "state": "failed", "error": "网络不通" }));
         assert!(v["list"][2]["job"].is_null());
         assert_eq!(v["list"][3]["job"]["state"], "running");
+        assert_eq!(v["list"][4]["parts"][0]["job"], serde_json::json!({ "kind": "install", "state": "running", "error": null }));
+        assert_eq!(v["list"][4]["parts"][1]["job"], serde_json::json!({ "kind": "update", "state": "failed", "error": "超时" }));
         assert!(offline_job_running("kiro") && !offline_job_running("agy"));
+        assert!(offline_job_running("offices") && offline_part_job_running("offices", "docx") && !offline_part_job_running("offices", "pptx"));
         assert_eq!(offline_log("kiro", 0), serde_json::json!({ "lines": ["a", "b"], "next": 2 }));
         assert_eq!(offline_log("kiro", 1), serde_json::json!({ "lines": ["b"], "next": 2 }));
         assert_eq!(offline_log("kiro", 9), serde_json::json!({ "lines": [], "next": 2 }));
+        assert_eq!(offline_log("offices", 0), serde_json::json!({ "lines": ["装 docx"], "next": 1 }));
         assert_eq!(offline_log("browser", 0), serde_json::json!({ "lines": [], "next": 0 }));
+
+        let mut summary = serde_json::json!({
+            "groups": {
+                "agent-cli": { "total": 7, "installed": 1, "updates": 0, "running": 0 },
+                "runtime": { "total": 2, "installed": 1, "updates": 0, "running": 0 },
+                "cli-tool": { "total": 3, "installed": null, "updates": null, "running": 0 },
+                "pack": { "total": 2, "installed": 1, "updates": 0, "running": 0 }
+            },
+            "at": 1000
+        });
+        merge_offline_summary_jobs(&mut summary);
+        assert_eq!(summary["groups"]["runtime"]["running"], 1);
+        assert_eq!(summary["groups"]["pack"]["running"], 1);
+        assert_eq!(summary["groups"]["agent-cli"]["running"], 0);
+
         clear_offline_job("kiro");
         assert!(!offline_job_running("kiro"));
+        clear_offline_part_job("offices", "docx");
+        assert!(!offline_part_job_running("offices", "docx"));
         OFFLINE_JOBS.lock().unwrap().clear();
     }
 

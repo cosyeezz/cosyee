@@ -10,7 +10,9 @@
 // 因此另一平台那一半在本平台编译时用不到，统一放行 dead_code。
 #![allow(dead_code)]
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -91,14 +93,23 @@ pub fn asset_plan(platform_key: &str) -> Option<Vec<(&'static str, &'static str)
     }
 }
 
-/// 已安装的系统组件版本（读版本文件，且守护程序存在）。
+/// 已安装的系统组件版本（读版本文件，且守护程序和命令行都存在）。
 pub fn installed_version(l: &Layout) -> Option<String> {
-    if !l.daemon.exists() {
+    if !l.daemon.exists() || !l.cli.exists() {
         return None;
     }
     let v = std::fs::read_to_string(&l.version_file).ok()?;
     let v = v.trim().to_string();
     (!v.is_empty()).then_some(v)
+}
+
+/// 优先使用本机布局里的 CLI，不存在时回退到 find_cli()。
+pub fn resolve_cli(l: &Layout) -> Option<PathBuf> {
+    if l.cli.exists() {
+        Some(l.cli.clone())
+    } else {
+        find_cli()
+    }
 }
 
 // ───────────────────── 官方客户端检测 ─────────────────────
@@ -273,6 +284,8 @@ pub struct DaemonStatus {
     #[serde(rename = "backendState")]
     pub backend_state: String,
     pub name: String,
+    #[serde(rename = "dnsName")]
+    pub dns_name: Option<String>,
     pub ips: Vec<String>,
     pub tailnet: Option<String>,
     #[serde(rename = "authURL")]
@@ -285,6 +298,9 @@ pub fn parse_status_json(text: &str) -> Option<DaemonStatus> {
     let s = |x: &serde_json::Value| x.as_str().map(str::to_string);
     let me = &v["Self"];
     let name = s(&me["HostName"]).unwrap_or_default();
+    let dns_name = s(&me["DNSName"])
+        .map(|d| d.trim_end_matches('.').to_string())
+        .filter(|d| !d.is_empty());
     let ips = me["TailscaleIPs"]
         .as_array()
         .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
@@ -292,6 +308,7 @@ pub fn parse_status_json(text: &str) -> Option<DaemonStatus> {
     Some(DaemonStatus {
         backend_state: s(&v["BackendState"]).unwrap_or_default(),
         name,
+        dns_name,
         ips,
         tailnet: s(&v["CurrentTailnet"]["Name"]).filter(|x| !x.is_empty()),
         auth_url: s(&v["AuthURL"]).filter(|x| !x.is_empty()),
@@ -300,18 +317,97 @@ pub fn parse_status_json(text: &str) -> Option<DaemonStatus> {
 
 /// 守护进程连得上时返回状态；连不上（没运行）返回 None。
 pub fn daemon_status(l: &Layout) -> Option<DaemonStatus> {
+    let cli = resolve_cli(l)?;
     let out = run_capture(
-        Command::new(&l.cli).args(["status", "--json"]),
+        Command::new(&cli).args(["status", "--json"]),
         Duration::from_secs(4),
     )?;
     parse_status_json(&String::from_utf8_lossy(&out.stdout))
 }
 
-/// 从 `tailscale login` 的输出里取出登录链接。
+/// 轮询等待守护进程就绪，判定服务未运行前重试若干次。
+pub fn wait_daemon_status(l: &Layout, attempts: usize, interval: Duration) -> Option<DaemonStatus> {
+    let attempts = attempts.max(1);
+    for i in 0..attempts {
+        if let Some(st) = daemon_status(l) {
+            return Some(st);
+        }
+        if i + 1 < attempts {
+            std::thread::sleep(interval);
+        }
+    }
+    None
+}
+
+/// 去除文本里的 ANSI 转义序列（CSI / OSC / 双字节 ESC）。
+pub fn strip_ansi(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            match bytes[i] {
+                b'[' => {
+                    // CSI: ESC [ ... <0x40..=0x7E>
+                    i += 1;
+                    while i < bytes.len() {
+                        let b = bytes[i];
+                        i += 1;
+                        if (0x40..=0x7E).contains(&b) {
+                            break;
+                        }
+                    }
+                }
+                b']' => {
+                    // OSC: ESC ] ... (BEL | ESC \)
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                _ => {
+                    // 其它双字节转义序列
+                    i += 1;
+                }
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 从 `tailscale login` 的输出里取出登录链接（先去 ANSI 转义，再剥离引号/括号/尾随标点）。
 pub fn extract_auth_url(text: &str) -> Option<String> {
-    text.split_whitespace()
-        .find(|t| t.starts_with("https://") && t.contains("tailscale"))
-        .map(|t| t.trim_end_matches(['.', ',']).to_string())
+    let clean = strip_ansi(text);
+    const LEAD_TRIM: &[char] = &['"', '\'', '`', '(', '[', '<', '{', '（', '【', '「'];
+    const TRAIL_TRIM: &[char] = &[
+        '"', '\'', '`', ')', ']', '>', '}', '）', '】', '」',
+        '.', ',', ';', ':', '!', '?', '。', '，', '；', '：',
+    ];
+    clean.split_whitespace().find_map(|raw| {
+        let trimmed = raw.trim_start_matches(LEAD_TRIM).trim_end_matches(TRAIL_TRIM);
+        let candidate = trimmed
+            .find("https://")
+            .map(|idx| &trimmed[idx..])
+            .unwrap_or(trimmed)
+            .trim_end_matches(TRAIL_TRIM);
+        (candidate.starts_with("https://") && candidate.contains("tailscale"))
+            .then(|| candidate.to_string())
+    })
 }
 
 // ───────────────────── 安装 / 卸载脚本 ─────────────────────
@@ -627,10 +723,81 @@ pub fn run_elevated(script: &str, work: &Path) -> Result<(), String> {
     }
 }
 
+struct ActiveLogin {
+    gen: u64,
+    child: Child,
+}
+
+static ACTIVE_LOGIN: Mutex<Option<ActiveLogin>> = Mutex::new(None);
+static LOGIN_GEN: AtomicU64 = AtomicU64::new(0);
+static SYSTEM_INSTALL_BUSY: AtomicBool = AtomicBool::new(false);
+
+/// 同一时间只允许一个 `tailscale login` 子进程；启动新登录/登出/超时前杀掉旧进程。
+pub fn kill_active_login() {
+    let old = ACTIVE_LOGIN.lock().ok().and_then(|mut g| g.take());
+    if let Some(mut active) = old {
+        let _ = active.child.kill();
+        let _ = active.child.wait();
+    }
+}
+
+fn finish_active_login(gen: u64, kill_if_running: bool) {
+    let old = ACTIVE_LOGIN.lock().ok().and_then(|mut g| {
+        if g.as_ref().is_some_and(|a| a.gen == gen) {
+            g.take()
+        } else {
+            None
+        }
+    });
+    if let Some(mut active) = old {
+        if kill_if_running {
+            let _ = active.child.kill();
+        }
+        let _ = active.child.wait();
+    }
+}
+
+/// 拿到登录链接后，后台看护 login 子进程直到认证结束或超时（最多 10 分钟），避免僵尸/孤儿进程堆积。
+fn spawn_login_reaper(gen: u64) {
+    std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(600);
+        loop {
+            std::thread::sleep(Duration::from_millis(500));
+            let done = {
+                let Ok(mut g) = ACTIVE_LOGIN.lock() else {
+                    return;
+                };
+                match g.as_mut() {
+                    Some(a) if a.gen == gen => match a.child.try_wait() {
+                        Ok(Some(_)) | Err(_) => {
+                            *g = None;
+                            true
+                        }
+                        Ok(None) => false,
+                    },
+                    _ => true,
+                }
+            };
+            if done {
+                return;
+            }
+            if std::time::Instant::now() >= deadline {
+                finish_active_login(gen, true);
+                return;
+            }
+        }
+    });
+}
+
 /// 启动交互登录：后台跑 `tailscale login`，从输出里取登录链接（Windows 加 --unattended，注销后仍保持连接）。
+/// 同一时间只允许一个 login 子进程，重新登录或超时时自动 kill 旧进程。
 pub fn start_login(l: &Layout) -> Result<Option<String>, String> {
     use std::io::{BufRead, BufReader};
-    let mut cmd = Command::new(&l.cli);
+    let cli = resolve_cli(l)
+        .ok_or_else(|| "找不到 tailscale 命令行程序，请重新安装系统级 Tailscale".to_string())?;
+    kill_active_login();
+
+    let mut cmd = Command::new(&cli);
     cmd.arg("login");
     if cfg!(windows) {
         cmd.arg("--unattended");
@@ -662,10 +829,15 @@ pub fn start_login(l: &Layout) -> Result<Option<String>, String> {
         });
     }
     drop(tx);
-    // 登录完成后 login 自己退出；后台线程回收进程
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
+
+    let gen = LOGIN_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    if let Ok(mut g) = ACTIVE_LOGIN.lock() {
+        if let Some(mut prev) = g.replace(ActiveLogin { gen, child }) {
+            let _ = prev.child.kill();
+            let _ = prev.child.wait();
+        }
+    }
+
     let mut out: Vec<String> = Vec::new();
     let mut exited = false;
     let began = std::time::Instant::now();
@@ -675,9 +847,11 @@ pub fn start_login(l: &Layout) -> Result<Option<String>, String> {
         match rx.recv_timeout(left.min(Duration::from_millis(500))) {
             Ok(line) => {
                 if let Some(u) = extract_auth_url(&line) {
+                    spawn_login_reaper(gen);
                     return Ok(Some(u));
                 }
-                let t = line.trim();
+                let t = strip_ansi(&line);
+                let t = t.trim();
                 if !t.is_empty() {
                     out.push(t.to_string());
                 }
@@ -693,12 +867,26 @@ pub fn start_login(l: &Layout) -> Result<Option<String>, String> {
         if std::time::Instant::now() >= next_poll {
             next_poll = std::time::Instant::now() + Duration::from_secs(3);
             if let Some(u) = daemon_status(l).and_then(|s| s.auth_url) {
+                spawn_login_reaper(gen);
                 return Ok(Some(u));
             }
         }
     }
     let st = daemon_status(l);
-    login_outcome(st.as_ref(), exited, &out)
+    let outcome = login_outcome(st.as_ref(), exited, &out);
+    match &outcome {
+        Ok(Some(_)) => spawn_login_reaper(gen),
+        _ => finish_active_login(gen, !exited),
+    }
+    outcome
+}
+
+/// 登出系统级 Tailscale 账号。
+pub fn logout(l: &Layout) -> Result<(), String> {
+    kill_active_login();
+    let cli = resolve_cli(l)
+        .ok_or_else(|| "找不到 tailscale 命令行程序，请重新安装系统级 Tailscale".to_string())?;
+    run_cli(&cli, &["logout"], Duration::from_secs(15)).map(|_| ())
 }
 
 /// `tailscale login` 等多久还没拿到链接就算失败（控制服务器慢时第一次要十几秒）
@@ -713,6 +901,12 @@ pub fn login_outcome(st: Option<&DaemonStatus>, exited: bool, out: &[String]) ->
         return Ok(None);
     }
     let state = st.map(|s| s.backend_state.as_str()).filter(|s| !s.is_empty()).unwrap_or("未知");
+    let joined_lower = out.join("\n").to_ascii_lowercase();
+    if joined_lower.contains("profile access denied") || joined_lower.contains("profiles access denied") {
+        return Err(format!(
+            "登录权限被拒绝（状态 {state}，Access denied: profile access denied）：Windows 系统级 Tailscale 按用户隔离配置且需要管理员权限。请以管理员身份运行 Cosyee 后重试，或在管理员终端执行 `tailscale login --unattended`；若旧配置归属其他 Windows 用户，请先卸载系统级 Tailscale 并清除登录状态后重装"
+        ));
+    }
     let tail: Vec<&str> = out.iter().rev().take(3).rev().map(String::as_str).collect();
     let detail = if tail.is_empty() { String::new() } else { format!("：{}", tail.join(" / ")) };
     if exited {
@@ -843,7 +1037,10 @@ pub fn node_relay(enabled: bool) -> Result<Option<u16>, String> {
 
 // ───────────────────── Tauri 命令（仅桌面） ─────────────────────
 
-use super::{component, manager, manifest, platform_support, take_busy, OkResp, TailnetManager};
+use super::{
+    component, manager, manifest, platform_support, take_busy, take_busy_kind, OkResp,
+    TailnetManager, BUSY_INSTALLING, BUSY_LOGGING_IN, MANAGER,
+};
 use std::sync::Arc;
 
 /// 系统级 tailscaled 是否已装（启动时据此跳过 tsnet 组件，保证一机一节点）。
@@ -993,78 +1190,177 @@ pub struct SystemInstallResp {
     pub retired_node: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct VersionInfo {
+    pub supported: bool,
+    pub installed: Option<String>,
+    pub latest: Option<String>,
+    #[serde(rename = "updateAvailable")]
+    pub update_available: bool,
+    pub error: Option<String>,
+}
+
+/// 查询本机已装系统级 Tailscale 版本与 manifest 最新版（供远程管理 GET /tailnet/version 使用）。
+pub fn version_info() -> VersionInfo {
+    let (_, l) = match support() {
+        Ok(x) => x,
+        Err(e) => {
+            return VersionInfo {
+                supported: false,
+                installed: None,
+                latest: None,
+                update_available: false,
+                error: Some(e),
+            };
+        }
+    };
+    let installed = installed_version(&l);
+    match manifest::fetch_verified_manifest_with_log(|_| {}) {
+        Ok(m) => {
+            if let Some(mgr) = MANAGER.get() {
+                if let Ok(mut c) = mgr.check_cache.lock() {
+                    c.latest = Some(m.version.clone());
+                    c.checked_at = Some(super::now_millis());
+                }
+            }
+            let update_available = match &installed {
+                Some(cur) => manifest::is_newer_version(&m.version, cur),
+                None => true,
+            };
+            VersionInfo {
+                supported: true,
+                installed,
+                latest: Some(m.version),
+                update_available,
+                error: None,
+            }
+        }
+        Err(e) => {
+            let cached = MANAGER
+                .get()
+                .and_then(|mgr| mgr.check_cache.lock().ok().and_then(|c| c.latest.clone()));
+            let update_available = match (&installed, &cached) {
+                (Some(cur), Some(lat)) => manifest::is_newer_version(lat, cur),
+                _ => false,
+            };
+            VersionInfo {
+                supported: true,
+                installed,
+                latest: cached,
+                update_available,
+                error: Some(e),
+            }
+        }
+    }
+}
+
+struct SystemBusyGuard;
+impl Drop for SystemBusyGuard {
+    fn drop(&mut self) {
+        SYSTEM_INSTALL_BUSY.store(false, Ordering::SeqCst);
+    }
+}
+
+fn take_system_install_busy() -> Result<SystemBusyGuard, String> {
+    if SYSTEM_INSTALL_BUSY.swap(true, Ordering::SeqCst) {
+        return Err("另一个系统级 Tailscale 安装或升级操作正在进行".into());
+    }
+    Ok(SystemBusyGuard)
+}
+
+/// 安装或升级的核心阻塞流程（Tauri 命令与远程管理 POST /tailnet/upgrade 共用）。
+pub fn install_or_upgrade_blocking(mgr: Option<&Arc<TailnetManager>>) -> Result<SystemInstallResp, String> {
+    let _sys_guard = take_system_install_busy()?;
+    let _mgr_guard = match mgr {
+        Some(m) => Some(take_busy_kind(m, BUSY_INSTALLING)?),
+        None => None,
+    };
+    let log = |msg: &str| {
+        if let Some(m) = mgr {
+            m.log(msg);
+        }
+    };
+
+    let (key, l) = support()?;
+    let plan = asset_plan(key).ok_or("当前平台不支持系统级 Tailscale")?;
+
+    let official = detect_official(&l);
+    let blocking = blocking_conflicts(&official);
+    if !blocking.is_empty() {
+        let msg = conflict_message(&blocking);
+        log(&msg);
+        return Err(msg);
+    }
+
+    log("正在获取并校验组件清单（Ed25519）...");
+    let mgr_opt = mgr.cloned();
+    let m = manifest::fetch_verified_manifest_with_log(move |line| {
+        if let Some(m) = &mgr_opt {
+            m.log(line);
+        }
+    })?;
+    if let Some((missing, _)) = plan.iter().find(|(k, _)| !m.assets.contains_key(*k)) {
+        return Err(format!("版本 {} 还没有系统级 Tailscale 产物（缺 {missing}）", m.version));
+    }
+    if let Some(m_mgr) = mgr {
+        if let Ok(mut c) = m_mgr.check_cache.lock() {
+            c.latest = Some(m.version.clone());
+            c.checked_at = Some(super::now_millis());
+        }
+    }
+
+    let work_base = mgr
+        .map(|m| m.install_dir.join("system"))
+        .unwrap_or_else(|| std::env::temp_dir().join("cosyee-tailnet-system"));
+    let work = work_dir(&work_base)?;
+    let result = (|| -> Result<(), String> {
+        let mut staged = Vec::new();
+        for (k, name) in &plan {
+            let mgr_opt = mgr.cloned();
+            let file = manifest::download_and_install_asset(&work, k, &m.version, &m.assets[*k], move |line| {
+                if let Some(m) = &mgr_opt {
+                    m.log(line);
+                }
+            })?;
+            staged.push((work.join(file), *name));
+        }
+        log("请在弹出的系统授权框里确认（只需一次）...");
+        let script = if cfg!(windows) {
+            windows_install_script(&staged, &l, &m.version, &work.join("done.txt"))
+        } else {
+            macos_install_script(&staged[0].0, &m.version, &std::env::var("USER").unwrap_or_default())
+        };
+        run_elevated(&script, &work)
+    })();
+    let _ = std::fs::remove_dir_all(&work);
+    if let Err(e) = result {
+        log(&format!("系统级 Tailscale 安装失败：{e}"));
+        return Err(e);
+    }
+
+    // 安装/升级后轮询等守护进程就绪（最多约 30 秒）
+    let state = wait_daemon_status(&l, 60, Duration::from_millis(500)).map(|s| s.backend_state);
+    let retired_node = mgr.and_then(retire_tsnet);
+    log(&format!("系统级 Tailscale {} 已安装（UDP {UDP_PORT}）", m.version));
+    Ok(SystemInstallResp {
+        version: m.version,
+        backend_state: state,
+        retired_node,
+    })
+}
+
+/// 远程管理接口（POST /tailnet/upgrade）调用的升级入口：无需 Tauri App 即可执行（daemon 模式同样可用）。
+pub fn upgrade_remote() -> Result<SystemInstallResp, String> {
+    install_or_upgrade_blocking(MANAGER.get())
+}
+
 /// 安装或升级（同一流程）：校验清单 → 下载到暂存目录 → 一次提权替换并启动服务 → 停用 tsnet 组件。
 #[tauri::command]
 pub async fn tailnet_system_install() -> Result<SystemInstallResp, String> {
     let mgr = manager()?;
-    let guard = take_busy(&mgr)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let _g = guard;
-        let (key, l) = support()?;
-        let plan = asset_plan(key).ok_or("当前平台不支持系统级 Tailscale")?;
-
-        let official = detect_official(&l);
-        let blocking = blocking_conflicts(&official);
-        if !blocking.is_empty() {
-            let msg = conflict_message(&blocking);
-            mgr.log(&msg);
-            return Err(msg);
-        }
-
-        mgr.log("正在获取并校验组件清单（Ed25519）...");
-        let mgr_log = mgr.clone();
-        let m = manifest::fetch_verified_manifest_with_log(move |line| mgr_log.log(line))?;
-        if let Some((missing, _)) = plan.iter().find(|(k, _)| !m.assets.contains_key(*k)) {
-            return Err(format!("版本 {} 还没有系统级 Tailscale 产物（缺 {missing}）", m.version));
-        }
-        if let Ok(mut c) = mgr.check_cache.lock() {
-            c.latest = Some(m.version.clone());
-            c.checked_at = Some(super::now_millis());
-        }
-
-        let work = work_dir(&mgr.install_dir.join("system"))?;
-        let result = (|| -> Result<(), String> {
-            let mut staged = Vec::new();
-            for (k, name) in &plan {
-                let mgr_log = mgr.clone();
-                let file = manifest::download_and_install_asset(&work, k, &m.version, &m.assets[*k], move |line| {
-                    mgr_log.log(line)
-                })?;
-                staged.push((work.join(file), *name));
-            }
-            mgr.log("请在弹出的系统授权框里确认（只需一次）...");
-            let script = if cfg!(windows) {
-                windows_install_script(&staged, &l, &m.version, &work.join("done.txt"))
-            } else {
-                macos_install_script(&staged[0].0, &m.version, &std::env::var("USER").unwrap_or_default())
-            };
-            run_elevated(&script, &work)
-        })();
-        let _ = std::fs::remove_dir_all(&work);
-        if let Err(e) = result {
-            mgr.log(format!("系统级 Tailscale 安装失败：{e}"));
-            return Err(e);
-        }
-
-        // 等守护进程起来（最多约 15 秒）
-        let mut state = None;
-        for _ in 0..30 {
-            if let Some(s) = daemon_status(&l) {
-                state = Some(s.backend_state);
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(500));
-        }
-        let retired_node = retire_tsnet(&mgr);
-        mgr.log(format!("系统级 Tailscale {} 已安装（UDP {UDP_PORT}）", m.version));
-        Ok(SystemInstallResp {
-            version: m.version,
-            backend_state: state,
-            retired_node,
-        })
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || install_or_upgrade_blocking(Some(&mgr)))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1102,37 +1398,48 @@ pub async fn tailnet_system_uninstall(keep_state: bool) -> Result<OkResp, String
 pub struct SystemLoginResp {
     #[serde(rename = "authURL")]
     pub auth_url: Option<String>,
+    pub opened: bool,
 }
 
-/// 登录：返回登录链接（前端用系统浏览器打开）；已登录时 authURL 为空。
-#[tauri::command]
-pub async fn tailnet_system_login(app: tauri::AppHandle) -> Result<SystemLoginResp, String> {
+/// 阻塞触发系统级登录并打开浏览器（供 tailnet_system_login 和 tailnet_unified_login 共用）。
+pub async fn login_and_open(app: &tauri::AppHandle, mgr: Arc<TailnetManager>) -> Result<SystemLoginResp, String> {
     use tauri_plugin_opener::OpenerExt;
-    let mgr = manager()?;
-    let resp = tauri::async_runtime::spawn_blocking(move || {
+    let url = tauri::async_runtime::spawn_blocking(move || {
+        let _guard = take_busy_kind(&mgr, BUSY_LOGGING_IN)?;
         let (_, l) = support()?;
         if installed_version(&l).is_none() {
             return Err("系统级 Tailscale 未安装".into());
         }
-        if daemon_status(&l).is_none() {
+        if wait_daemon_status(&l, 5, Duration::from_millis(600)).is_none() {
             return Err("系统级 Tailscale 服务没有运行".into());
         }
         let url = start_login(&l).inspect_err(|e| mgr.log(format!("系统级 Tailscale 登录：{e}")))?;
         if url.is_some() {
             mgr.log("已生成系统级 Tailscale 登录链接");
         }
-        Ok::<_, String>(SystemLoginResp { auth_url: url })
+        Ok::<_, String>(url)
     })
     .await
     .map_err(|e| e.to_string())??;
-    if let Some(u) = &resp.auth_url {
-        if let Err(e) = app.opener().open_url(u, None::<&str>) {
-            if let Ok(mgr) = manager() {
-                mgr.log(format!("打开系统浏览器失败（请手动访问链接）：{e}"));
+    let mut opened = false;
+    if let Some(u) = &url {
+        match app.opener().open_url(u, None::<&str>) {
+            Ok(()) => opened = true,
+            Err(e) => {
+                if let Ok(mgr) = manager() {
+                    mgr.log(format!("打开系统浏览器失败（请手动访问链接）：{e}"));
+                }
             }
         }
     }
-    Ok(resp)
+    Ok(SystemLoginResp { auth_url: url, opened })
+}
+
+/// 登录：返回登录链接（前端用系统浏览器打开）；已登录时 authURL 为空；opened 指示系统浏览器是否成功拉起。
+#[tauri::command]
+pub async fn tailnet_system_login(app: tauri::AppHandle) -> Result<SystemLoginResp, String> {
+    let mgr = manager()?;
+    login_and_open(&app, mgr).await
 }
 
 #[cfg(test)]
@@ -1280,7 +1587,40 @@ mod tests {
             extract_auth_url("To authenticate, visit:\n\n\thttps://login.tailscale.com/a/1f2e3d4c.").as_deref(),
             Some("https://login.tailscale.com/a/1f2e3d4c")
         );
+        // ANSI 颜色/下划线、引号、括号、尾随标点
+        assert_eq!(
+            extract_auth_url("\x1b[32mVisit (\x1b[4mhttps://login.tailscale.com/a/abc123\x1b[0m);\x1b[0m").as_deref(),
+            Some("https://login.tailscale.com/a/abc123")
+        );
+        assert_eq!(
+            extract_auth_url("Open \"https://login.tailscale.com/a/q9w8e7\",").as_deref(),
+            Some("https://login.tailscale.com/a/q9w8e7")
+        );
+        assert_eq!(
+            extract_auth_url("\x1b]8;;https://login.tailscale.com/a/osc\x07<https://login.tailscale.com/a/osc>\x1b]8;;\x07。").as_deref(),
+            Some("https://login.tailscale.com/a/osc")
+        );
         assert_eq!(extract_auth_url("Success."), None);
+    }
+
+    #[test]
+    fn installed_version_requires_both_daemon_and_cli() {
+        let dir = std::env::temp_dir().join(format!("cosyee-sys-ver-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let l = Layout {
+            daemon: dir.join("tailscaled.exe"),
+            cli: dir.join("tailscale.exe"),
+            version_file: dir.join("version.txt"),
+            dir: dir.clone(),
+        };
+        std::fs::write(&l.version_file, "1.82.0\n").unwrap();
+        std::fs::write(&l.daemon, b"d").unwrap();
+        // 缺少 tailscale.exe 时应视为未完整安装
+        assert_eq!(installed_version(&l), None);
+        std::fs::write(&l.cli, b"c").unwrap();
+        assert_eq!(installed_version(&l).as_deref(), Some("1.82.0"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1293,7 +1633,7 @@ mod tests {
         assert_eq!(login_outcome(Some(&st("NeedsLogin", Some("https://login.tailscale.com/a/x"))), true, &[]), Ok(Some("https://login.tailscale.com/a/x".into())));
         assert_eq!(login_outcome(Some(&st("Running", None)), true, &[]), Ok(None));
         let e = login_outcome(Some(&st("NeedsLogin", None)), true, &["Access denied: profile access denied".into()]).unwrap_err();
-        assert!(e.contains("NeedsLogin") && e.contains("Access denied"), "{e}");
+        assert!(e.contains("NeedsLogin") && e.contains("Access denied") && e.contains("管理员"), "{e}");
         let e = login_outcome(Some(&st("NoState", None)), false, &[]).unwrap_err();
         assert!(e.contains("controlplane.tailscale.com"), "{e}");
         assert!(login_outcome(None, true, &[]).is_err());

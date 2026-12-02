@@ -268,6 +268,8 @@ pub enum Route {
     TailnetRename,
     TailnetRestart,
     TailnetRelay,
+    TailnetUpgrade,
+    TailnetVersion,
 }
 
 fn percent_decode(s: &str) -> String {
@@ -337,6 +339,8 @@ pub fn parse_route(method: &str, path: &str) -> Result<Route, ApiErr> {
         ["tailnet", "rename"] => vec![("POST", Route::TailnetRename)],
         ["tailnet", "restart"] => vec![("POST", Route::TailnetRestart)],
         ["tailnet", "relay"] => vec![("POST", Route::TailnetRelay)],
+        ["tailnet", "upgrade"] => vec![("POST", Route::TailnetUpgrade)],
+        ["tailnet", "version"] => vec![("GET", Route::TailnetVersion)],
         _ => return Err(ApiErr::notfound("没有这个接口")),
     };
     options
@@ -597,6 +601,17 @@ fn handle(route: Route, body: &Value, ctx: Ctx) -> Result<Value, ApiErr> {
             let port = system::node_relay(enabled).map_err(ApiErr::conflict)?;
             Ok(json!({ "relayPort": port }))
         }
+        Route::TailnetUpgrade => {
+            let resp = system::upgrade_remote().map_err(|e| {
+                if e.contains("正在进行") {
+                    ApiErr::busy(e)
+                } else {
+                    ApiErr::conflict(e)
+                }
+            })?;
+            to_value(resp)
+        }
+        Route::TailnetVersion => to_value(system::version_info()),
         Route::Components
         | Route::ComponentCheck(_)
         | Route::ComponentUpdate(_)
@@ -695,6 +710,8 @@ mod tests {
             ("POST", "/tailnet/rename", Route::TailnetRename),
             ("POST", "/tailnet/restart", Route::TailnetRestart),
             ("POST", "/tailnet/relay", Route::TailnetRelay),
+            ("POST", "/tailnet/upgrade", Route::TailnetUpgrade),
+            ("GET", "/tailnet/version", Route::TailnetVersion),
         ];
         for (method, path, want) in cases {
             assert_eq!(parse_route(method, path), Ok(want.clone()), "{method} {path}");
@@ -710,6 +727,8 @@ mod tests {
         assert_eq!(parse_route("POST", "/status").unwrap_err().status, 405);
         assert_eq!(parse_route("GET", "/daemon/exit").unwrap_err().status, 405);
         assert_eq!(parse_route("DELETE", "/config").unwrap_err().status, 405);
+        assert_eq!(parse_route("GET", "/tailnet/upgrade").unwrap_err().status, 405);
+        assert_eq!(parse_route("POST", "/tailnet/version").unwrap_err().status, 405);
     }
 
     #[test]

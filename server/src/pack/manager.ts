@@ -863,6 +863,12 @@ export class PackManager {
     return { ...t.job };
   }
 
+  /** 等指定目标最近一次安装任务结束（离线命令行安装部件用） */
+  async waitTarget(target: string): Promise<void> {
+    const t = this.lastTask.get(target);
+    if (t) await t.done;
+  }
+
   /** 运行命令前按需补装：命令对应的工具已关闭时抛 403；命令名命中 def.commands 或某个依赖且有缺失时发起安装任务，否则 null */
   prepare(cmd: string): PackJob | null {
     const name = commandName(cmd);

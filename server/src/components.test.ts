@@ -10,6 +10,7 @@ import {
   CHECK_INTERVAL_MS,
   ComponentSettings,
   ComponentUpdater,
+  LIST_CACHE_TTL_MS,
   RETRY_INTERVAL_MS,
   componentRoutes,
 } from './components/updater.js';
@@ -540,5 +541,268 @@ describe('组件命令行入口', () => {
     const u = new ComponentUpdater({ adapters: [fake('claude').adapter], home: () => tmp });
     expect(await cli(['update', 'server'], u)).toEqual({ code: 1, lines: [{ error: '未找到' }] });
     expect((await cli(['zzz'], u)).lines[0]).toMatchObject({ error: expect.stringContaining('用法') });
+  });
+
+  it('list --group 与 summary 命令行入口', async () => {
+    let claudeProbes = 0;
+    let kiroProbes = 0;
+    const c = fake('claude', { installed: true, updateAvailable: true });
+    const k = fake('kiro', { installed: false, updateAvailable: false });
+    const cInfo = c.adapter.info;
+    c.adapter.info = async () => {
+      claudeProbes++;
+      return cInfo();
+    };
+    const kInfo = k.adapter.info;
+    k.adapter.info = async () => {
+      kiroProbes++;
+      return kInfo();
+    };
+    let now = 5000;
+    const u = new ComponentUpdater({ adapters: [c.adapter, k.adapter], home: () => tmp, now: () => now });
+
+    // summary 不跑任何探测
+    const s0 = await cli(['summary'], u);
+    expect(s0.code).toBe(0);
+    expect(s0.lines).toEqual([
+      {
+        result: {
+          groups: {
+            'agent-cli': { total: 1, installed: null, updates: null, running: 0 },
+            runtime: { total: 1, installed: null, updates: null, running: 0 },
+            'cli-tool': { total: 0, installed: null, updates: null, running: 0 },
+            pack: { total: 0, installed: null, updates: null, running: 0 },
+          },
+          at: null,
+        },
+      },
+    ]);
+    expect(claudeProbes + kiroProbes).toBe(0);
+
+    // list --group 只探测对应分组
+    const lg = await cli(['list', '--group', 'agent-cli'], u);
+    expect(lg.code).toBe(0);
+    expect(lg.lines).toMatchObject([{ result: { list: [{ id: 'claude', group: 'agent-cli' }] } }]);
+    expect(claudeProbes).toBe(1);
+    expect(kiroProbes).toBe(0);
+
+    // 之后 summary 读到快照
+    const s1 = await cli(['summary'], u);
+    expect(s1.code).toBe(0);
+    expect(s1.lines).toMatchObject([
+      {
+        result: {
+          groups: {
+            'agent-cli': { total: 1, installed: 1, updates: 1, running: 0 },
+            runtime: { total: 1, installed: null, updates: null, running: 0 },
+          },
+          at: 5000,
+        },
+      },
+    ]);
+
+    // 非法分组报错
+    const bad = await cli(['list', '--group', 'bad'], u);
+    expect(bad).toEqual({ code: 1, lines: [{ error: '未知分组' }] });
+  });
+
+  it('part install 流式输出日志并等待完成；enable / level 返回更新后状态', async () => {
+    const log = new LogBuffer();
+    let failInstall = false;
+    let enabled = false;
+    let level = 'lite';
+    let partJob: { kind: 'install' | 'update'; state: 'running' | 'failed'; error: string | null } | null = null;
+    let partInstalled = false;
+    let inflight: Promise<void> | null = null;
+
+    const offices = fake('offices');
+    offices.adapter.log = (from) => log.read(from);
+    const baseInfo = offices.adapter.info;
+    offices.adapter.info = async () => ({
+      ...(await baseInfo()),
+      parts: [
+        { id: 'docx', name: 'Word', kind: 'skill', installed: partInstalled, version: null, latest: null, updateAvailable: false, job: partJob },
+        {
+          id: 'rtk',
+          name: 'rtk',
+          kind: 'tool',
+          installed: true,
+          version: '1.0.0',
+          latest: null,
+          updateAvailable: false,
+          enabled,
+          levels: [{ id: 'lite', name: '精简' }, { id: 'full', name: '极简' }],
+          level,
+          job: null,
+        },
+      ],
+    });
+    offices.adapter.parts = {
+      async install(partId) {
+        if (partId !== 'docx') throw new Error('未知部件');
+        partJob = { kind: 'install', state: 'running', error: null };
+        inflight = (async () => {
+          log.append('准备安装 docx');
+          await new Promise((r) => setTimeout(r, 15));
+          if (failInstall) {
+            log.append('安装出错');
+            partJob = { kind: 'install', state: 'failed', error: '网络超时' };
+          } else {
+            log.append('docx 完成');
+            partInstalled = true;
+            partJob = null;
+          }
+        })();
+      },
+      async wait() {
+        await inflight;
+      },
+      async setEnabled(_partId, on) {
+        enabled = on;
+      },
+      async setLevel(_partId, lv) {
+        level = lv;
+      },
+    };
+
+    const u = new ComponentUpdater({ adapters: [offices.adapter], home: () => tmp });
+
+    const en = await cli(['part', 'offices', 'rtk', 'enable', '1'], u);
+    expect(en.code).toBe(0);
+    expect((en.lines[0] as { result: { parts: Array<{ id: string; enabled?: boolean }> } }).result.parts.find((p) => p.id === 'rtk')?.enabled).toBe(true);
+
+    const lv = await cli(['part', 'offices', 'rtk', 'level', 'full'], u);
+    expect(lv.code).toBe(0);
+    expect((lv.lines[0] as { result: { parts: Array<{ id: string; level?: string }> } }).result.parts.find((p) => p.id === 'rtk')?.level).toBe('full');
+
+    const ok = await cli(['part', 'offices', 'docx', 'install'], u);
+    expect(ok.code).toBe(0);
+    expect(ok.lines).toEqual([
+      { log: '准备安装 docx' },
+      { log: 'docx 完成' },
+      { result: expect.objectContaining({ id: 'offices' }) },
+    ]);
+    expect(partInstalled).toBe(true);
+
+    failInstall = true;
+    const bad = await cli(['part', 'offices', 'docx', 'install'], u);
+    expect(bad.code).toBe(1);
+    expect(bad.lines.at(-1)).toEqual({ error: '网络超时' });
+  });
+});
+
+describe('分组、并行探测、短时缓存与快照概览', () => {
+  it('list 并行探测组件，支持按 group 过滤并附带 group 字段（server 无 group）', async () => {
+    const events: string[] = [];
+    let releaseA!: () => void;
+    let releaseB!: () => void;
+    const a = fake('claude');
+    const b = fake('kiro');
+    const s = fake('server', {}, 'client');
+    const aInfo = a.adapter.info;
+    const bInfo = b.adapter.info;
+    a.adapter.info = async () => {
+      events.push('start:claude');
+      await new Promise<void>((r) => (releaseA = r));
+      events.push('end:claude');
+      return aInfo();
+    };
+    b.adapter.info = async () => {
+      events.push('start:kiro');
+      await new Promise<void>((r) => (releaseB = r));
+      events.push('end:kiro');
+      return bInfo();
+    };
+    const u = new ComponentUpdater({ adapters: [a.adapter, b.adapter, s.adapter], home: () => tmp });
+    const p = u.list();
+    // 两个探测都已启动（证明是并行而非串行）
+    await Promise.resolve();
+    expect(events).toEqual(['start:claude', 'start:kiro']);
+    releaseB();
+    releaseA();
+    const res = await p;
+    expect(res.list.map((c) => [c.id, c.group])).toEqual([
+      ['claude', 'agent-cli'],
+      ['kiro', 'runtime'],
+      ['server', undefined],
+    ]);
+
+    const onlyRuntime = await u.list('runtime');
+    expect(onlyRuntime.list.map((c) => c.id)).toEqual(['kiro']);
+  });
+
+  it('list 10 秒内存缓存命中，超时或写操作后失效；快照持久化供新进程 summary() 零命令读取', async () => {
+    let now = 10_000;
+    let probes = 0;
+    const c = fake('claude', { installed: true, updateAvailable: false });
+    const cInfo = c.adapter.info;
+    c.adapter.info = async () => {
+      probes++;
+      return cInfo();
+    };
+    const u = new ComponentUpdater({ adapters: [c.adapter], home: () => tmp, now: () => now });
+
+    await u.list('agent-cli');
+    expect(probes).toBe(1);
+
+    // 10s 内命中缓存
+    now += LIST_CACHE_TTL_MS - 1;
+    await u.list('agent-cli');
+    expect(probes).toBe(1);
+
+    // 超过 10s 重新探测
+    now += 1;
+    await u.list('agent-cli');
+    expect(probes).toBe(2);
+
+    // setAuto / check 后缓存立即失效，下一次 list 会重新探测
+    await u.setAuto('claude', false);
+    probes = 0;
+    await u.list('agent-cli');
+    expect(probes).toBe(1);
+
+    await u.check('claude');
+    probes = 0;
+    await u.list('agent-cli');
+    expect(probes).toBe(1);
+
+    // 新实例直接读 component-snapshot.json，不跑任何探测
+    let probes2 = 0;
+    const c2 = fake('claude');
+    const c2Info = c2.adapter.info;
+    c2.adapter.info = async () => {
+      probes2++;
+      return c2Info();
+    };
+    const u2 = new ComponentUpdater({ adapters: [c2.adapter], home: () => tmp });
+    const sum = u2.summary();
+    expect(probes2).toBe(0);
+    expect(sum.at).toBe(now);
+    expect(sum.groups['agent-cli']).toEqual({ total: 1, installed: 1, updates: 1, running: 0 });
+  });
+
+  it('HTTP 路由支持 GET /api/components?group=xxx 与 GET /api/components/summary', async () => {
+    const c = fake('claude');
+    const g = fake('gh', { installed: true, updateAvailable: true });
+    const u = new ComponentUpdater({ adapters: [c.adapter, g.adapter], home: () => tmp, now: () => 2000 });
+
+    const r1 = await componentRoutes(u, { method: 'GET', pathname: '/api/components', query: new URLSearchParams('group=cli-tool'), fromLocal: false });
+    expect(r1?.status).toBe(200);
+    expect((r1!.body as { list: Array<{ id: string }> }).list.map((x) => x.id)).toEqual(['gh']);
+
+    const bad = await componentRoutes(u, { method: 'GET', pathname: '/api/components', query: new URLSearchParams('group=unknown'), fromLocal: true });
+    expect(bad?.status).toBe(400);
+
+    const sum = await componentRoutes(u, { method: 'GET', pathname: '/api/components/summary', query: new URLSearchParams(), fromLocal: false });
+    expect(sum?.status).toBe(200);
+    expect(sum?.body).toMatchObject({
+      at: 2000,
+      groups: {
+        'cli-tool': { total: 1, installed: 1, updates: 1, running: 0 },
+        'agent-cli': { total: 1, installed: null, updates: null, running: 0 },
+      },
+    });
+
+    expect(await componentRoutes(u, { method: 'POST', pathname: '/api/components/summary', query: new URLSearchParams(), fromLocal: true })).toBeNull();
   });
 });

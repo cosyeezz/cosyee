@@ -10,7 +10,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 #[cfg(not(target_os = "android"))]
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -262,7 +262,12 @@ pub struct TailnetManager {
     check_cache: Mutex<CheckCache>,
     logs: Arc<Mutex<LogStore>>,
     busy: AtomicBool,
+    busy_kind: AtomicU8,
 }
+
+pub(crate) const BUSY_NONE: u8 = 0;
+pub(crate) const BUSY_INSTALLING: u8 = 1;
+pub(crate) const BUSY_LOGGING_IN: u8 = 2;
 
 static MANAGER: OnceLock<Arc<TailnetManager>> = OnceLock::new();
 
@@ -385,6 +390,15 @@ impl TailnetManager {
             check_cache: Mutex::new(CheckCache::default()),
             logs,
             busy: AtomicBool::new(false),
+            busy_kind: AtomicU8::new(BUSY_NONE),
+        }
+    }
+
+    pub(crate) fn busy_kind_str(&self) -> Option<&'static str> {
+        match self.busy_kind.load(Ordering::SeqCst) {
+            BUSY_INSTALLING => Some("installing"),
+            BUSY_LOGGING_IN => Some("logging-in"),
+            _ => None,
         }
     }
 
@@ -512,18 +526,24 @@ fn atomic_write(path: &Path, content: &[u8]) -> Result<(), String> {
     })
 }
 
-struct BusyGuard(Arc<TailnetManager>);
+pub(crate) struct BusyGuard(Arc<TailnetManager>);
 impl Drop for BusyGuard {
     fn drop(&mut self) {
+        self.0.busy_kind.store(BUSY_NONE, Ordering::SeqCst);
         self.0.busy.store(false, Ordering::SeqCst);
     }
 }
 
-fn take_busy(mgr: &Arc<TailnetManager>) -> Result<BusyGuard, String> {
+pub(crate) fn take_busy_kind(mgr: &Arc<TailnetManager>, kind: u8) -> Result<BusyGuard, String> {
     if mgr.busy.swap(true, Ordering::SeqCst) {
-        return Err("另一个内置 Tailscale 操作正在进行".into());
+        return Err("另一个 Tailscale 操作正在进行".into());
     }
+    mgr.busy_kind.store(kind, Ordering::SeqCst);
     Ok(BusyGuard(mgr.clone()))
+}
+
+fn take_busy(mgr: &Arc<TailnetManager>) -> Result<BusyGuard, String> {
+    take_busy_kind(mgr, BUSY_NONE)
 }
 
 #[cfg(not(target_os = "android"))]
@@ -695,6 +715,12 @@ pub fn builtin_peers() -> Option<(Option<SelfNode>, Vec<SelfNode>)> {
         .map(|p| SelfNode { name: p.name, dns_name: p.dns_name, ips: p.ips })
         .collect();
     Some((me, peers))
+}
+
+/// 内置 Tailscale 在运行时返回其它节点详细信息（含 OS / 在线 / 最后在线时间）。
+pub fn builtin_peer_infos() -> Option<Vec<component::PeerInfo>> {
+    let info = MANAGER.get()?.runner.running_info()?;
+    Some(component::fetch_control_peers(&info).ok()?.peers)
 }
 
 /// 建一条到 host:port 的 TCP 连接，分流规则与 probe_tcp 相同。
@@ -997,10 +1023,405 @@ pub async fn tailnet_peers() -> Result<TailnetPeersResp, String> {
     let mgr = manager()?;
     tauri::async_runtime::spawn_blocking(move || {
         let info = mgr.runner.running_info();
-        query_peers_for_info(info)
+        if info.is_some() {
+            return query_peers_for_info(info);
+        }
+        #[cfg(not(target_os = "android"))]
+        if let Some((state, peers)) = crate::peers::cli_peers_info() {
+            return TailnetPeersResp {
+                state,
+                peers,
+                outdated: false,
+                error: None,
+            };
+        }
+        query_peers_for_info(None)
     })
     .await
     .map_err(|e| e.to_string())
+}
+
+// ───────────────────── 统一接口（桌面走系统级，Android 走内置 tsnet） ─────────────────────
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct UnifiedSelf {
+    pub name: String,
+    pub ip: Option<String>,
+    #[serde(rename = "dnsName")]
+    pub dns_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct UnifiedStatus {
+    pub platform: &'static str,
+    pub installed: bool,
+    pub version: Option<String>,
+    pub latest: Option<String>,
+    #[serde(rename = "updateAvailable")]
+    pub update_available: bool,
+    pub state: &'static str,
+    #[serde(rename = "self")]
+    pub self_node: Option<UnifiedSelf>,
+    #[serde(rename = "authUrl")]
+    pub auth_url: Option<String>,
+    pub error: Option<String>,
+    pub busy: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct UnifiedLoginResp {
+    #[serde(rename = "authUrl")]
+    pub auth_url: Option<String>,
+    pub opened: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct UnifiedInstallResp {
+    pub ok: bool,
+    pub version: Option<String>,
+    #[serde(rename = "alreadyBundled")]
+    pub already_bundled: bool,
+    pub message: Option<String>,
+}
+
+pub(crate) fn map_backend_state(backend_state: &str) -> &'static str {
+    match backend_state {
+        "Running" => "connected",
+        "NeedsLogin" => "needs-login",
+        "Starting" | "NoState" | "NeedsMachineAuth" => "connecting",
+        "Stopped" => "stopped",
+        _ => "error",
+    }
+}
+
+fn build_unified_self(name: &str, dns_name: Option<&str>, ips: &[String]) -> Option<UnifiedSelf> {
+    let dns = dns_name
+        .map(|d| d.trim_end_matches('.').to_string())
+        .filter(|d| !d.is_empty());
+    let ip = crate::peers::pick_primary_ip(ips);
+    let resolved_name = if !name.is_empty() {
+        name.to_string()
+    } else if let Some(d) = &dns {
+        d.split('.').next().unwrap_or("").to_string()
+    } else {
+        String::new()
+    };
+    if resolved_name.is_empty() && ip.is_none() && dns.is_none() {
+        return None;
+    }
+    Some(UnifiedSelf {
+        name: resolved_name,
+        ip,
+        dns_name: dns,
+    })
+}
+
+#[tauri::command]
+pub async fn tailnet_unified_status() -> Result<UnifiedStatus, String> {
+    let mgr = manager()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let busy = mgr.busy_kind_str();
+
+        #[cfg(target_os = "android")]
+        {
+            let (platform_key, unsupported_reason) = platform_support();
+            if platform_key.is_none() {
+                return UnifiedStatus {
+                    platform: "android",
+                    installed: false,
+                    version: None,
+                    latest: None,
+                    update_available: false,
+                    state: "error",
+                    self_node: None,
+                    auth_url: None,
+                    error: unsupported_reason.or_else(|| Some("当前平台不支持内置 Tailscale".into())),
+                    busy,
+                };
+            }
+            let version = Some(bundled_version(&mgr.runner));
+            let mut error = mgr.runner.last_error().or_else(|| mgr.extra_error());
+            let Some(info) = mgr.runner.running_info() else {
+                let state = if error.is_some() { "error" } else { "stopped" };
+                return UnifiedStatus {
+                    platform: "android",
+                    installed: true,
+                    version,
+                    latest: None,
+                    update_available: false,
+                    state,
+                    self_node: None,
+                    auth_url: None,
+                    error,
+                    busy,
+                };
+            };
+            match component::fetch_control_status(&info) {
+                Ok(cs) => {
+                    component::sync_socks_state(&mgr.socks_state, Some(&info), cs.state == "Running");
+                    sync_logged_in_for_state(&mgr.install_dir, &mgr.settings_lock, &cs.state);
+                    if cs.error.is_some() {
+                        error = cs.error;
+                    }
+                    let state = if cs.state.is_empty() && error.is_some() {
+                        "error"
+                    } else {
+                        map_backend_state(&cs.state)
+                    };
+                    let self_node = cs.self_node.as_ref().and_then(|n| {
+                        build_unified_self(&n.name, Some(&n.dns_name), &n.ips)
+                    });
+                    UnifiedStatus {
+                        platform: "android",
+                        installed: true,
+                        version,
+                        latest: None,
+                        update_available: false,
+                        state,
+                        self_node,
+                        auth_url: cs.auth_url.filter(|u| !u.is_empty()),
+                        error,
+                        busy,
+                    }
+                }
+                Err(e) => UnifiedStatus {
+                    platform: "android",
+                    installed: true,
+                    version,
+                    latest: None,
+                    update_available: false,
+                    state: "error",
+                    self_node: None,
+                    auth_url: None,
+                    error: Some(e),
+                    busy,
+                },
+            }
+        }
+
+        #[cfg(not(target_os = "android"))]
+        {
+            let (platform_key, unsupported_reason) = platform_support();
+            let supported = platform_key
+                .and_then(system::asset_plan)
+                .is_some()
+                && system::layout().is_some();
+            if !supported {
+                return UnifiedStatus {
+                    platform: "desktop",
+                    installed: false,
+                    version: None,
+                    latest: None,
+                    update_available: false,
+                    state: "error",
+                    self_node: None,
+                    auth_url: None,
+                    error: unsupported_reason.or_else(|| Some("当前平台不支持系统级 Tailscale".into())),
+                    busy,
+                };
+            }
+            let l = system::layout().unwrap();
+            let latest = mgr.check_cache.lock().ok().and_then(|c| c.latest.clone());
+            // 桌面端一律走系统级：若未装系统级（即使旧 tsnet 仍在运行），状态视为 not-installed
+            let Some(version) = system::installed_version(&l) else {
+                return UnifiedStatus {
+                    platform: "desktop",
+                    installed: false,
+                    version: None,
+                    latest,
+                    update_available: false,
+                    state: "not-installed",
+                    self_node: None,
+                    auth_url: None,
+                    error: None,
+                    busy,
+                };
+            };
+            let update_available = latest
+                .as_deref()
+                .is_some_and(|lat| manifest::is_newer_version(lat, &version));
+            let Some(ds) = system::daemon_status(&l) else {
+                return UnifiedStatus {
+                    platform: "desktop",
+                    installed: true,
+                    version: Some(version),
+                    latest,
+                    update_available,
+                    state: "stopped",
+                    self_node: None,
+                    auth_url: None,
+                    error: None,
+                    busy,
+                };
+            };
+            let state = map_backend_state(&ds.backend_state);
+            let self_node = build_unified_self(&ds.name, ds.dns_name.as_deref(), &ds.ips);
+            UnifiedStatus {
+                platform: "desktop",
+                installed: true,
+                version: Some(version),
+                latest,
+                update_available,
+                state,
+                self_node,
+                auth_url: ds.auth_url.filter(|u| !u.is_empty()),
+                error: None,
+                busy,
+            }
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn tailnet_unified_install() -> Result<UnifiedInstallResp, String> {
+    #[cfg(target_os = "android")]
+    {
+        let mgr = manager()?;
+        let version = Some(bundled_version(&mgr.runner));
+        Ok(UnifiedInstallResp {
+            ok: true,
+            version,
+            already_bundled: true,
+            message: Some("Android 已内置 Tailscale，无需安装".into()),
+        })
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let mgr = manager()?;
+        let resp = tauri::async_runtime::spawn_blocking(move || {
+            system::install_or_upgrade_blocking(Some(&mgr))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        Ok(UnifiedInstallResp {
+            ok: true,
+            version: Some(resp.version),
+            already_bundled: false,
+            message: None,
+        })
+    }
+}
+
+#[tauri::command]
+pub async fn tailnet_unified_login(app: tauri::AppHandle) -> Result<UnifiedLoginResp, String> {
+    let mgr = manager()?;
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let resp = system::login_and_open(&app, mgr).await?;
+        Ok(UnifiedLoginResp {
+            auth_url: resp.auth_url,
+            opened: resp.opened,
+        })
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        let auth_url = {
+            let guard = take_busy_kind(&mgr, BUSY_LOGGING_IN)?;
+            let app_bg = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let info = {
+                    let _g = guard;
+                    let (platform_key, reason) = platform_support();
+                    if platform_key.is_none() {
+                        return Err(reason.unwrap_or_else(|| "当前平台不支持内置 Tailscale".into()));
+                    }
+                    if !mgr.read_settings().enabled {
+                        mgr.set_enabled_setting(true)?;
+                    }
+                    let proxy_url = mgr.ensure_proxy_started()?;
+                    if !mgr.proxy_applied.load(Ordering::SeqCst) {
+                        if let Some(w) = app_bg.get_webview_window("main") {
+                            apply_android_proxy(&w, &proxy_url);
+                        }
+                    }
+                    match mgr.runner.running_info() {
+                        Some(i) => i,
+                        None => start_android_with_guard(&mgr, true)?,
+                    }
+                };
+
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                loop {
+                    if mgr.runner.running_info().is_none() {
+                        return Err("组件已停止".into());
+                    }
+                    if let Ok(cs) = component::fetch_control_status(&info) {
+                        component::sync_socks_state(&mgr.socks_state, Some(&info), cs.state == "Running");
+                        sync_logged_in_for_state(&mgr.install_dir, &mgr.settings_lock, &cs.state);
+                        match classify_login_wait_state(&cs.state) {
+                            LoginWaitOutcome::NoLoginNeeded => {
+                                return Ok::<Option<String>, String>(None);
+                            }
+                            LoginWaitOutcome::NeedLogin => break,
+                            LoginWaitOutcome::KeepWaiting => {}
+                        }
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+
+                if mgr.runner.running_info().is_none() {
+                    return Err("组件已停止".into());
+                }
+                let url = component::trigger_login(&info)?;
+                if !url.starts_with("https://") {
+                    return Err("组件返回的登录链接不是 https 地址，已拒绝打开".into());
+                }
+                Ok::<Option<String>, String>(Some(url))
+            })
+            .await
+            .map_err(|e| e.to_string())??
+        };
+
+        let mut opened = false;
+        if let Some(u) = &auth_url {
+            match app.opener().open_url(u, None::<&str>) {
+                Ok(()) => opened = true,
+                Err(e) => {
+                    if let Ok(mgr) = manager() {
+                        mgr.log(format!("打开系统浏览器失败（请手动访问链接）：{e}"));
+                    }
+                }
+            }
+        }
+        Ok(UnifiedLoginResp { auth_url, opened })
+    }
+}
+
+#[tauri::command]
+pub async fn tailnet_unified_logout() -> Result<OkResp, String> {
+    #[cfg(target_os = "android")]
+    {
+        tailnet_logout().await
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let mgr = manager()?;
+        tauri::async_runtime::spawn_blocking(move || {
+            let l = system::layout().ok_or("当前平台不支持系统级 Tailscale")?;
+            if system::installed_version(&l).is_none() {
+                return Err("系统级 Tailscale 未安装".into());
+            }
+            system::logout(&l)?;
+            mgr.log("已登出系统级 Tailscale 账号");
+            Ok(OkResp { ok: true })
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+}
+
+#[tauri::command]
+pub async fn tailnet_unified_peers() -> Result<Vec<crate::peers::DetailedPeer>, String> {
+    tauri::async_runtime::spawn_blocking(crate::peers::list_detailed)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1741,5 +2162,40 @@ mod tests {
         assert!(outdated.outdated);
         assert_eq!(outdated.error.as_deref(), Some(component::PEERS_OUTDATED_MSG));
         h.join().unwrap();
+    }
+
+    #[test]
+    fn unified_status_mapping_and_json_shape() {
+        assert_eq!(map_backend_state("Running"), "connected");
+        assert_eq!(map_backend_state("NeedsLogin"), "needs-login");
+        assert_eq!(map_backend_state("Starting"), "connecting");
+        assert_eq!(map_backend_state("NoState"), "connecting");
+        assert_eq!(map_backend_state("NeedsMachineAuth"), "connecting");
+        assert_eq!(map_backend_state("Stopped"), "stopped");
+        assert_eq!(map_backend_state("Weird"), "error");
+
+        let st = UnifiedStatus {
+            platform: "desktop",
+            installed: true,
+            version: Some("1.82.0".into()),
+            latest: Some("1.84.0".into()),
+            update_available: true,
+            state: "connected",
+            self_node: build_unified_self("win-pc", Some("win-pc.tail1.ts.net."), &["fd7a::1".into(), "100.64.0.9".into()]),
+            auth_url: None,
+            error: None,
+            busy: Some("installing"),
+        };
+        let v = serde_json::to_value(&st).unwrap();
+        assert_eq!(v["platform"], "desktop");
+        assert_eq!(v["installed"], true);
+        assert_eq!(v["updateAvailable"], true);
+        assert_eq!(v["state"], "connected");
+        assert_eq!(v["self"]["name"], "win-pc");
+        assert_eq!(v["self"]["ip"], "100.64.0.9");
+        assert_eq!(v["self"]["dnsName"], "win-pc.tail1.ts.net");
+        assert_eq!(v["authUrl"], serde_json::Value::Null);
+        assert_eq!(v["busy"], "installing");
+        assert!(v.get("retiredNodes").is_none());
     }
 }

@@ -1,8 +1,12 @@
 // 组件命令行入口：服务端没运行时，桌面客户端用 `node server.mjs components <命令>` 检查、安装、更新组件。
 // 只管程序本身，不启动 kiro.rs 服务，也不碰服务端（服务端组件由客户端自己更新）。
-//   components list           → {"result": {list: [...]}}
-//   components check <id>     → {"result": ComponentStatus}
-//   components update <id>    → 若干行 {"log": "..."}，最后 {"result": ComponentStatus}
+//   components list [--group g]                           → {"result": {list: [...]}}
+//   components summary                                    → {"result": ComponentSummary}
+//   components check <id>                                 → {"result": ComponentStatus}
+//   components update <id>                                → 若干行 {"log": "..."}，最后 {"result": ComponentStatus}
+//   components part <id> <part> install                   → 若干行 {"log": "..."}，最后 {"result": ComponentStatus}
+//   components part <id> <part> enable <0|1>              → {"result": ComponentStatus}
+//   components part <id> <part> level <level>             → {"result": ComponentStatus}
 // 每行一个 JSON，写到 stdout；出错时最后一行是 {"error": "..."}，退出码 1。其它输出一律写 stderr。
 import path from 'node:path';
 import { BrowserInstall } from '../browser/install.js';
@@ -35,7 +39,7 @@ import { createKiroEngineAdapter } from './kiro.js';
 import { createKiroCliAdapter } from './kirocli.js';
 import { createPiAdapter } from './pi.js';
 import { createYtdlpAdapter } from './ytdlp.js';
-import { ComponentUpdater } from './updater.js';
+import { ComponentUpdater, isComponentGroup } from './updater.js';
 
 const LOG_POLL_MS = 300;
 
@@ -80,6 +84,28 @@ export interface ComponentsCliOptions {
   pollMs?: number;
 }
 
+async function streamLogs(
+  updater: ComponentUpdater,
+  id: string,
+  pollMs: number,
+  out: (obj: unknown) => void,
+  wait: () => Promise<void>,
+): Promise<void> {
+  let from = 0;
+  const flush = () => {
+    const r = updater.log(id, from);
+    for (const line of r.lines) out({ log: line });
+    from = r.next;
+  };
+  const timer = setInterval(flush, pollMs);
+  try {
+    await wait();
+  } finally {
+    clearInterval(timer);
+    flush();
+  }
+}
+
 /** 返回退出码 */
 export async function runComponentsCli(args: string[], opts: ComponentsCliOptions = {}): Promise<number> {
   const write = opts.write ?? ((line: string) => process.stdout.write(line + '\n'));
@@ -88,7 +114,23 @@ export async function runComponentsCli(args: string[], opts: ComponentsCliOption
   const [cmd, id] = args;
   try {
     if (cmd === 'list') {
-      out({ result: await updater.list() });
+      if (args.length === 1) {
+        out({ result: await updater.list() });
+        return 0;
+      }
+      if (args.length === 3 && args[1] === '--group' && args[2]) {
+        if (!isComponentGroup(args[2])) {
+          out({ error: '未知分组' });
+          return 1;
+        }
+        out({ result: await updater.list(args[2]) });
+        return 0;
+      }
+      out({ error: '用法：components list [--group <group>]' });
+      return 1;
+    }
+    if (cmd === 'summary' && args.length === 1) {
+      out({ result: updater.summary() });
       return 0;
     }
     if ((cmd === 'check' || cmd === 'update') && id) {
@@ -97,19 +139,7 @@ export async function runComponentsCli(args: string[], opts: ComponentsCliOption
         return 0;
       }
       await updater.update(id);
-      let from = 0;
-      const flush = () => {
-        const r = updater.log(id, from);
-        for (const line of r.lines) out({ log: line });
-        from = r.next;
-      };
-      const timer = setInterval(flush, opts.pollMs ?? LOG_POLL_MS);
-      try {
-        await updater.waitForJobs();
-      } finally {
-        clearInterval(timer);
-        flush();
-      }
+      await streamLogs(updater, id, opts.pollMs ?? LOG_POLL_MS, out, () => updater.waitForJobs());
       const st = await updater.status(id);
       if (st.job?.state === 'failed') {
         out({ error: st.job.error ?? '更新失败' });
@@ -118,7 +148,35 @@ export async function runComponentsCli(args: string[], opts: ComponentsCliOption
       out({ result: st });
       return 0;
     }
-    out({ error: '用法：components list | check <id> | update <id>' });
+    if (cmd === 'part' && args.length >= 4) {
+      const partId = args[2]!;
+      const op = args[3]!;
+      const val = args[4];
+      if (op === 'install' && args.length === 4) {
+        await updater.installPart(id!, partId);
+        await streamLogs(updater, id!, opts.pollMs ?? LOG_POLL_MS, out, () => updater.waitForPart(id!, partId));
+        const st = await updater.status(id!);
+        const p = st.parts?.find((x) => x.id === partId);
+        if (p?.job?.state === 'failed') {
+          out({ error: p.job.error ?? '安装失败' });
+          return 1;
+        }
+        out({ result: st });
+        return 0;
+      }
+      if (op === 'enable' && args.length === 5 && (val === '0' || val === '1')) {
+        out({ result: await updater.setPartEnabled(id!, partId, val === '1') });
+        return 0;
+      }
+      if (op === 'level' && args.length === 5 && val) {
+        out({ result: await updater.setPartLevel(id!, partId, val) });
+        return 0;
+      }
+    }
+    out({
+      error:
+        '用法：components list [--group <group>] | summary | check <id> | update <id> | part <id> <part> install|enable <0|1>|level <level>',
+    });
     return 1;
   } catch (e) {
     out({ error: e instanceof HttpError ? e.message : errText(e) });

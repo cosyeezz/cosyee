@@ -59,6 +59,7 @@ export function createPackAdapter(m: PackManager, opts?: PackAdapterOptions): Co
       async install(partId) {
         m.install(partId);
       },
+      wait: (partId) => m.waitTarget(partId),
       async setEnabled(partId, enabled) {
         m.setToolEnabled(partId, enabled);
       },

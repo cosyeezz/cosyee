@@ -2,7 +2,7 @@
 import type {
   AgyAccountList, BrowserHistoryItem, BrowserMarks, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateAccountGroup, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, AccountMode, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, LedgerBackend, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechSettingsPatch, SpeechSettingsView, SpeechStatus, SpeechTestResult, SpeechUsageKind, SpeechUsageView, SubagentConfig, SubagentMode, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, UsageInfo, VideoSettings, VideoStatus, Workspace,
   EvolveApplyInput, EvolveChange, EvolveIssue, EvolveIssueList, EvolveListResult, EvolveReportInput, IssueLayer, IssueStatus, MonitorStats, NetworkFixPrompt, NetworkStatus,
-  TailnetAdminBatchResult, TailnetAdminState, TailnetOpResult, TailnetOverview, TransferRecord, TransferState, TransferTarget,
+  TailnetAuthKey, TailnetAuthKeyInput, TailnetCredInfo, TailnetCredInput, TailnetDeviceList, TailnetOpResult, TailnetOverview, TailnetPruneResult, TransferRecord, TransferState, TransferTarget,
 } from '@cosyee/shared';
 import { localPathHref } from '@cosyee/shared';
 import type {
@@ -557,10 +557,16 @@ export const api = {
   tailnetRename: (target: string, name: string) => req<TailnetOpResult>('POST', '/api/tailnet/rename', { target, name }),
   tailnetRestart: (target: string) => req<TailnetOpResult>('POST', '/api/tailnet/restart', { target }),
   tailnetRelay: (target: string, enabled: boolean) => req<TailnetOpResult>('POST', '/api/tailnet/relay', { target, enabled }),
-  tailnetAdmin: () => req<TailnetAdminState>('GET', '/api/tailnet/admin'),
-  tailnetAdminDelete: (ids: string[]) => req<TailnetAdminBatchResult>('POST', '/api/tailnet/admin/delete', { ids }),
-  tailnetAdminRename: (id: string, name: string) => req<TailnetOpResult>('POST', '/api/tailnet/admin/rename', { id, name }),
-  tailnetAdminKeyExpiry: (id: string, disabled: boolean) => req<TailnetOpResult>('POST', '/api/tailnet/admin/key-expiry', { id, disabled }),
+  // Tailscale 官方 API v2（OAuth 客户端凭据）
+  tailnetCred: () => req<TailnetCredInfo>('GET', '/api/tailnet/cred'),
+  tailnetSaveCred: (input: TailnetCredInput) => req<TailnetCredInfo>('PUT', '/api/tailnet/cred', input),
+  tailnetClearCred: () => req<{ ok: true }>('DELETE', '/api/tailnet/cred'),
+  tailnetDevices: (force = false) => req<TailnetDeviceList>('GET', `/api/tailnet/devices${force ? '?force=1' : ''}`),
+  tailnetDeleteDevice: (id: string) => req<{ ok: true }>('DELETE', `/api/tailnet/devices/${encodeURIComponent(id)}`),
+  tailnetRenameDevice: (id: string, name: string) => req<{ ok: true }>('POST', `/api/tailnet/devices/${encodeURIComponent(id)}/name`, { name }),
+  tailnetSetKeyExpiry: (id: string, disabled: boolean) => req<{ ok: true }>('POST', `/api/tailnet/devices/${encodeURIComponent(id)}/key-expiry`, { disabled }),
+  tailnetPruneDevices: (days: number) => req<TailnetPruneResult>('POST', `/api/tailnet/devices/prune?${q({ days: String(days) })}`),
+  tailnetCreateAuthKey: (input: TailnetAuthKeyInput = {}) => req<TailnetAuthKey>('POST', '/api/tailnet/auth-keys', input),
   /** 工具箱「文件传输」（Taildrop）：状态与记录 / 可发送的设备 / 发送（XHR 拿上传进度）/ 设置 / 打开接收目录或某个收到的文件 / 清空记录 */
   transferState: () => req<TransferState>('GET', '/api/transfer/state'),
   transferTargets: () => req<TransferTarget[]>('GET', '/api/transfer/targets'),

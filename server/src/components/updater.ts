@@ -1,7 +1,17 @@
 // 本机组件的注册表、自动更新开关与调度，以及 /api/components* 的路由处理。
 import fs from 'node:fs';
 import path from 'node:path';
-import { COMPONENT_IDS, type ComponentId, type ComponentList, type ComponentStatus } from '@cosyee/shared';
+import {
+  COMPONENT_GROUP,
+  COMPONENT_GROUPS,
+  COMPONENT_IDS,
+  type ComponentGroup,
+  type ComponentGroupSummary,
+  type ComponentId,
+  type ComponentList,
+  type ComponentStatus,
+  type ComponentSummary,
+} from '@cosyee/shared';
 import { writeFileAtomic } from '../kiro/sanitize.js';
 import { cosyeeHome } from '../paths.js';
 import { RunningError } from '../accounts/index.js';
@@ -14,9 +24,15 @@ export const TICK_INTERVAL_MS = 60 * 60_000;
 export const CHECK_INTERVAL_MS = 24 * 60 * 60_000;
 /** 一次自动更新尝试之后，至少隔这么久才再自动尝试（失败不连续重试；成功但版本仍落后也不循环） */
 export const RETRY_INTERVAL_MS = 24 * 60 * 60_000;
+/** list() 内存短时缓存有效期（安装 / 更新 / 检查 / 部件操作后立即失效） */
+export const LIST_CACHE_TTL_MS = 10_000;
 
 export function isComponentId(v: string): v is ComponentId {
   return (COMPONENT_IDS as readonly string[]).includes(v);
+}
+
+export function isComponentGroup(v: string): v is ComponentGroup {
+  return (COMPONENT_GROUPS as readonly string[]).includes(v);
 }
 
 /** ~/.cosyee/components.json：{ "auto": { "claude": true, ... } }，缺省 true */
@@ -78,9 +94,21 @@ interface CheckRecord {
 }
 
 const CHECKS_FILE = 'component-checks.json';
+const SNAPSHOT_FILE = 'component-snapshot.json';
 
 interface SavedCheck extends CheckRecord {
   latest: string | null;
+}
+
+interface SnapshotEntry {
+  installed: boolean;
+  updateAvailable: boolean;
+  at: number;
+}
+
+interface SnapshotFile {
+  at: number;
+  items: Partial<Record<ComponentId, SnapshotEntry>>;
 }
 
 interface JobRecord {
@@ -101,6 +129,7 @@ export class ComponentUpdater {
   private readonly jobs = new Map<ComponentId, JobRecord>();
   private readonly running = new Map<ComponentId, Promise<void>>();
   private readonly lastAttempt = new Map<ComponentId, number>();
+  private readonly infoCache = new Map<ComponentId, { at: number; info: AdapterInfo }>();
   private timer: unknown = null;
   private ticking: Promise<void> | null = null;
   private stopped = true;
@@ -160,6 +189,57 @@ export class ComponentUpdater {
     } catch { /* 写不了只影响重启后的显示 */ }
   }
 
+  /** ~/.cosyee/component-snapshot.json：最近一次 list() 的结果快照，供 summary() 零命令读取 */
+  private snapshotFile(): string {
+    return path.join(this.home(), SNAPSHOT_FILE);
+  }
+
+  private loadSnapshot(): SnapshotFile | null {
+    let raw: unknown;
+    try {
+      raw = JSON.parse(fs.readFileSync(this.snapshotFile(), 'utf8'));
+    } catch {
+      return null;
+    }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const obj = raw as { at?: unknown; items?: unknown };
+    if (typeof obj.at !== 'number' || !Number.isFinite(obj.at)) return null;
+    const items: Partial<Record<ComponentId, SnapshotEntry>> = {};
+    if (obj.items && typeof obj.items === 'object' && !Array.isArray(obj.items)) {
+      const rec = obj.items as Record<string, unknown>;
+      for (const id of COMPONENT_IDS) {
+        const e = rec[id];
+        if (!e || typeof e !== 'object' || Array.isArray(e)) continue;
+        const o = e as { installed?: unknown; updateAvailable?: unknown; at?: unknown };
+        if (typeof o.installed !== 'boolean' || typeof o.updateAvailable !== 'boolean') continue;
+        const at = typeof o.at === 'number' && Number.isFinite(o.at) ? o.at : obj.at;
+        items[id] = { installed: o.installed, updateAvailable: o.updateAvailable, at };
+      }
+    }
+    return { at: obj.at, items };
+  }
+
+  private saveSnapshot(list: ComponentStatus[]): void {
+    const prev = this.loadSnapshot();
+    const at = this.now();
+    const items: Partial<Record<ComponentId, SnapshotEntry>> = { ...(prev?.items ?? {}) };
+    for (const item of list) {
+      items[item.id] = {
+        installed: item.installed,
+        updateAvailable: item.updateAvailable,
+        at,
+      };
+    }
+    try {
+      writeFileAtomic(this.snapshotFile(), JSON.stringify({ at, items }, null, 2) + '\n', 0o600);
+    } catch { /* 写不了只影响下次启动的概览显示 */ }
+  }
+
+  private invalidateCache(id?: ComponentId): void {
+    if (id) this.infoCache.delete(id);
+    else this.infoCache.clear();
+  }
+
   /** 启动定时器：5 分钟后第一次，之后每小时一次 */
   start(): void {
     if (!this.stopped) return;
@@ -201,6 +281,7 @@ export class ComponentUpdater {
     const eligible = !info.custom && info.installed && info.updateAvailable && autoUpdate;
     return {
       id: a.id,
+      ...(a.id !== 'server' ? { group: COMPONENT_GROUP[a.id] } : {}),
       name: a.name,
       installed: info.installed,
       custom: info.custom,
@@ -231,13 +312,70 @@ export class ComponentUpdater {
     return this.build(a, await a.info());
   }
 
-  async list(): Promise<ComponentList> {
-    const list: ComponentStatus[] = [];
+  async list(group?: ComponentGroup): Promise<ComponentList> {
+    const targets: ComponentAdapter[] = [];
     for (const id of COMPONENT_IDS) {
+      if (group && (id === 'server' || COMPONENT_GROUP[id] !== group)) continue;
       const a = this.adapters.get(id);
-      if (a) list.push(this.build(a, await a.info()));
+      if (a) targets.push(a);
     }
+    const now = this.now();
+    let probed = false;
+    const list = await Promise.all(
+      targets.map(async (a) => {
+        const cached = this.infoCache.get(a.id);
+        const jobRunning = this.jobs.get(a.id)?.state === 'running';
+        if (!jobRunning && cached && now - cached.at < LIST_CACHE_TTL_MS) {
+          return this.build(a, cached.info);
+        }
+        probed = true;
+        const info = await a.info();
+        const infoRunning =
+          jobRunning ||
+          info.job?.state === 'running' ||
+          Boolean(info.parts?.some((p) => p.job?.state === 'running'));
+        if (!infoRunning) {
+          this.infoCache.set(a.id, { at: this.now(), info });
+        } else {
+          this.infoCache.delete(a.id);
+        }
+        return this.build(a, info);
+      }),
+    );
+    if (probed) this.saveSnapshot(list);
     return { list };
+  }
+
+  /** 只读磁盘快照与当前运行中的任务，不跑任何探测命令 */
+  summary(): ComponentSummary {
+    const snap = this.loadSnapshot();
+    const groups = {} as Record<ComponentGroup, ComponentGroupSummary>;
+    for (const g of COMPONENT_GROUPS) {
+      let total = 0;
+      let installed = 0;
+      let updates = 0;
+      let cached = 0;
+      let running = 0;
+      for (const id of COMPONENT_IDS) {
+        if (id === 'server' || COMPONENT_GROUP[id] !== g) continue;
+        if (!this.adapters.has(id)) continue;
+        total++;
+        if (this.jobs.get(id)?.state === 'running') running++;
+        const entry = snap?.items[id];
+        if (entry) {
+          cached++;
+          if (entry.installed) installed++;
+          if (entry.updateAvailable) updates++;
+        }
+      }
+      groups[g] = {
+        total,
+        installed: cached > 0 ? installed : null,
+        updates: cached > 0 ? updates : null,
+        running,
+      };
+    }
+    return { groups, at: snap ? snap.at : null };
   }
 
   /** 立即查最新版；失败记入 checkError，不抛错 */
@@ -259,6 +397,7 @@ export class ComponentUpdater {
       }
       const at = this.now();
       this.checks.set(a.id, { at, error });
+      this.invalidateCache(a.id);
       const latest = error === null ? await a.info().then((i) => i.latest, () => null) : null;
       this.saveCheck(a.id, { at, error, latest });
     })();
@@ -284,6 +423,7 @@ export class ComponentUpdater {
   }
 
   private launch(a: ComponentAdapter, kind: 'install' | 'update' = 'update'): void {
+    this.invalidateCache(a.id);
     this.jobs.set(a.id, { kind, state: 'running', error: null });
     this.lastAttempt.set(a.id, this.now());
     const p = (async () => {
@@ -293,6 +433,8 @@ export class ComponentUpdater {
         this.onUpdated?.(a.id);
       } catch (e) {
         this.jobs.set(a.id, { kind, state: 'failed', error: errText(e) });
+      } finally {
+        this.invalidateCache(a.id);
       }
     })();
     this.running.set(a.id, p);
@@ -304,34 +446,50 @@ export class ComponentUpdater {
   async setAuto(id: string, enabled: boolean): Promise<ComponentStatus> {
     const a = this.adapter(id);
     this.settings.setAutoUpdate(a.id, enabled);
+    this.invalidateCache(a.id);
     return this.status(id);
   }
 
   /** 服务启停：start / stop / restart；组件没有服务时 404 */
   async serviceOp(id: string, op: 'start' | 'stop' | 'restart', force: boolean): Promise<ComponentStatus> {
-    const svc = this.adapter(id).service;
+    const a = this.adapter(id);
+    const svc = a.service;
     if (!svc) throw new HttpError(404, '未找到');
     if (op === 'start') await svc.start();
     else if (op === 'stop') await svc.stop(force);
     else await svc.restart(force);
+    this.invalidateCache(a.id);
     return this.status(id);
   }
 
   /** 发起单个部件的安装 / 更新（后台执行）；组件没有部件时 404 */
   async installPart(id: string, partId: string): Promise<ComponentStatus> {
+    const a = this.adapter(id);
     await this.partsOf(id).install(partId);
+    this.invalidateCache(a.id);
     return this.status(id);
   }
 
+  /** 等单个部件的安装 / 更新任务完成（离线命令行用） */
+  async waitForPart(id: string, partId: string): Promise<void> {
+    const a = this.adapter(id);
+    await this.partsOf(id).wait?.(partId);
+    this.invalidateCache(a.id);
+  }
+
   async setPartEnabled(id: string, partId: string, enabled: boolean): Promise<ComponentStatus> {
+    const a = this.adapter(id);
     await this.partsOf(id).setEnabled(partId, enabled);
+    this.invalidateCache(a.id);
     return this.status(id);
   }
 
   async setPartLevel(id: string, partId: string, level: string): Promise<ComponentStatus> {
+    const a = this.adapter(id);
     const parts = this.partsOf(id);
     if (!parts.setLevel) throw new HttpError(404, '未找到');
     await parts.setLevel(partId, level);
+    this.invalidateCache(a.id);
     return this.status(id);
   }
 
@@ -439,7 +597,16 @@ export async function componentRoutes(
 ): Promise<ComponentRouteResponse | null> {
   const { method, pathname, query, fromLocal } = req;
   if (pathname === '/api/components') {
-    return method === 'GET' ? { status: 200, body: await updater.list() } : null;
+    if (method !== 'GET') return null;
+    const rawGroup = query.get('group');
+    if (rawGroup !== null && rawGroup !== '') {
+      if (!isComponentGroup(rawGroup)) return { status: 400, body: { error: '未知分组' } };
+      return { status: 200, body: await updater.list(rawGroup) };
+    }
+    return { status: 200, body: await updater.list() };
+  }
+  if (pathname === '/api/components/summary') {
+    return method === 'GET' ? { status: 200, body: updater.summary() } : null;
   }
   const part = PART_ROUTE_RE.exec(pathname);
   if (part) {

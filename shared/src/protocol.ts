@@ -5,6 +5,7 @@ import type { CostParts } from './pricing.ts';
 import type { CachePoint } from './view.ts';
 import type { EvolveSummary } from './evolve.ts';
 import type { TransferRecord } from './transfer.ts';
+import type { TailnetRemoteStatus } from './tailnet.ts';
 
 // ───────────── 基础数据 ─────────────
 
@@ -643,6 +644,26 @@ export interface PiCliStatus {
 export type ComponentId = 'claude' | 'kiro' | 'kirocli' | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi' | 'gh' | 'ffmpeg' | 'ytdlp' | 'offices' | 'toolkit' | 'browser' | 'server';
 export const COMPONENT_IDS: readonly ComponentId[] = ['claude', 'kiro', 'kirocli', 'agy', 'codex', 'codebuddy', 'dsh', 'pi', 'gh', 'ffmpeg', 'ytdlp', 'offices', 'toolkit', 'browser', 'server'];
 
+/** 本机组件分组（server 独立展示，不归入分组） */
+export type ComponentGroup = 'agent-cli' | 'runtime' | 'cli-tool' | 'pack';
+export const COMPONENT_GROUPS: readonly ComponentGroup[] = ['agent-cli', 'runtime', 'cli-tool', 'pack'];
+export const COMPONENT_GROUP: Record<Exclude<ComponentId, 'server'>, ComponentGroup> = {
+  claude: 'agent-cli',
+  codex: 'agent-cli',
+  kirocli: 'agent-cli',
+  agy: 'agent-cli',
+  codebuddy: 'agent-cli',
+  dsh: 'agent-cli',
+  pi: 'agent-cli',
+  kiro: 'runtime',
+  browser: 'runtime',
+  gh: 'cli-tool',
+  ffmpeg: 'cli-tool',
+  ytdlp: 'cli-tool',
+  offices: 'pack',
+  toolkit: 'pack',
+};
+
 /** 管理包组件的一个部件：子 skill、工具开关项或托管依赖 */
 export type ComponentPart = {
   id: string;
@@ -671,6 +692,8 @@ export type ComponentPart = {
 /** 本机组件的版本与自动更新状态（GET /api/components） */
 export interface ComponentStatus {
   id: ComponentId;
+  /** 组件所属分组（server 无分组） */
+  group?: ComponentGroup;
   /** 显示名：Claude CLI / kiro.rs / Antigravity CLI / Cosyee 服务端 */
   name: string;
   installed: boolean;
@@ -826,6 +849,19 @@ export interface BrowserMarks {
 
 export interface ComponentList {
   list: ComponentStatus[];
+}
+
+export interface ComponentGroupSummary {
+  total: number;
+  installed: number | null;
+  updates: number | null;
+  running: number;
+}
+
+/** GET /api/components/summary：基于快照的分组概览（null = 无缓存） */
+export interface ComponentSummary {
+  groups: Record<ComponentGroup, ComponentGroupSummary>;
+  at: number | null;
 }
 
 export interface KiroStatus {
@@ -2442,3 +2478,91 @@ export type ServerMsg =
   /** 文件传输记录有变化；received 是刚收到的文件（用于弹出提示） */
   | { t: 'transfer.changed'; received?: TransferRecord }
   | { t: 'error'; message: string };
+
+// ───────────── Tailscale 官方 API v2（OAuth 凭据管理） ─────────────
+
+/** GET/PUT /api/tailnet/cred 返回的脱敏凭据状态（永不包含 clientSecret） */
+export interface TailnetCredInfo {
+  configured: boolean;
+  /** clientId 前缀提示（未配置时为空字符串） */
+  clientIdHint: string;
+  /** 创建 auth key 时默认附带的 ACL tags（默认 ['tag:cosyee']） */
+  tags: string[];
+}
+
+/** PUT /api/tailnet/cred 请求体 */
+export interface TailnetCredInput {
+  clientId: string;
+  clientSecret: string;
+  /** 可选，默认 ['tag:cosyee'] */
+  tags?: string[];
+}
+
+/** GET /api/tailnet/devices 合并后的设备项（官方 API + 本地 tailscale status） */
+export interface TailnetDevice {
+  /** 官方 API 设备 ID（删设备 / 改名 / key 过期用）；未配置凭据退回本地时为 nodeId */
+  id: string;
+  /** tailscaled 的稳定节点 ID */
+  nodeId: string;
+  /** 短名（MagicDNS 第一段或 hostname） */
+  name: string;
+  /** 完整 MagicDNS 名（不含尾点） */
+  dnsName: string;
+  hostName: string;
+  addresses: string[];
+  os: string;
+  self: boolean;
+  online: boolean;
+  lastSeen: string | null;
+  clientVersion: string;
+  /** 是否有可用客户端更新；未配置凭据退回本地时为 null */
+  updateAvailable: boolean | null;
+  keyExpiry: string | null;
+  /** 是否关闭 key 过期；未配置凭据退回本地时为 null */
+  keyExpiryDisabled: boolean | null;
+  expired: boolean;
+  tags: string[];
+  /** 装了 Cosyee 客户端（7879 可达）时的远程状态 */
+  cosyee: TailnetRemoteStatus | null;
+}
+
+/** GET /api/tailnet/devices 返回 */
+export interface TailnetDeviceList {
+  /** true = 已配置 OAuth 凭据并合并官方设备列表；false = 未配置凭据，退回本地 tailscale status */
+  managed: boolean;
+  tailnet: string;
+  devices: TailnetDevice[];
+  /** 读取本地 status 失败时的提示 */
+  error?: string;
+}
+
+/** POST /api/tailnet/devices/prune?days=N 返回 */
+export interface TailnetPruneResult {
+  days: number;
+  deleted: Array<{ id: string; name: string }>;
+  failed: Array<{ id: string; name: string; error: string }>;
+}
+
+/** POST /api/tailnet/auth-keys 请求体 */
+export interface TailnetAuthKeyInput {
+  reusable?: boolean;
+  ephemeral?: boolean;
+  preauthorized?: boolean;
+  expirySeconds?: number;
+  tags?: string[];
+  description?: string;
+}
+
+/** POST /api/tailnet/auth-keys 返回 */
+export interface TailnetAuthKey {
+  id: string;
+  key: string;
+  created: string | null;
+  expires: string | null;
+  tags: string[];
+  reusable: boolean;
+  ephemeral: boolean;
+  preauthorized: boolean;
+  /** 加入 tailnet 的命令（tailscale up --auth-key=...） */
+  command: string;
+}

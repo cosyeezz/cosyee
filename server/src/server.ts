@@ -110,10 +110,9 @@ import { ASSET_DIRS, setUserAssetsRoot, syncUserAssets } from './evolve/userAsse
 import { setWorkspaceSource } from './evolve/roots.js';
 import { EvolveService } from './evolve/service.js';
 import { NetworkService } from './tailnet/watch.js';
-import { TailnetAdmin } from './tailnet/admin.js';
+import { TailnetApi } from './tailnet/api.js';
 import { TailnetNodes } from './tailnet/nodes.js';
 import { TransferService } from './tailnet/transfer.js';
-import { withBackgroundTab } from './browser/cdpTab.js';
 import { EVOLVE_SKILL_DIRS, ensureEvolvePlugin, evolveFooter, watchSkillAssets } from './evolve/skill.js';
 import { SKILL_NAME_BY_DIR } from './evolve/targets.js';
 import { readGlobalInjection } from './hello/global.js';
@@ -1215,8 +1214,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     network,
     tailnetNodes: new TailnetNodes(),
     transfer,
-    // 网页会话走内置浏览器后台标签，不切换用户正在看的页面
-    tailnetAdmin: new TailnetAdmin(async (url, fn, o) => withBackgroundTab(await browser.session().cdpUrl(), url, fn, o)),
+    tailnetApi: new TailnetApi(),
     twoFa,
     httpsUrl: opts.httpsUrl,
     tailnetDns: opts.tailnetDns,
