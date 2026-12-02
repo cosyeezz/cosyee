@@ -13,8 +13,28 @@ use tauri_plugin_opener::OpenerExt;
 
 use crate::http_client::{self, MANIFEST_GLOBAL_TIMEOUT};
 
-pub const LATEST_JSON_URL: &str =
-    "https://github.com/cosyeezz/cosyee/releases/latest/download/latest.json";
+// 各端独立发版：每端有自己的标签（windows-v* / macos-v* / android-v*）和版本号，
+// 更新清单放在固定的 client-latest 预发布里，一端一份（与 tauri.conf.json 的 latest-{{target}}.json 对应）。
+const MANIFEST_BASE: &str = "https://github.com/cosyeezz/cosyee/releases/download/client-latest";
+#[cfg(windows)]
+const PLATFORM: (&str, &str) = ("windows", "windows");
+#[cfg(target_os = "macos")]
+const PLATFORM: (&str, &str) = ("darwin", "macos");
+#[cfg(target_os = "android")]
+const PLATFORM: (&str, &str) = ("android", "android");
+#[cfg(not(any(windows, target_os = "macos", target_os = "android")))]
+const PLATFORM: (&str, &str) = ("linux", "linux");
+
+/// 本端更新清单地址（PLATFORM.0 与 tauri-plugin-updater 的 {{target}} 一致）。
+fn latest_json_url() -> String {
+    format!("{MANIFEST_BASE}/latest-{}.json", PLATFORM.0)
+}
+
+/// 本端发版标签前缀，如 `windows-v`。
+fn tag_prefix() -> String {
+    format!("{}-v", PLATFORM.1)
+}
+
 pub const RELEASES_URL: &str = "https://github.com/cosyeezz/cosyee/releases";
 const ALLOWED_URL_PREFIX: &str = "https://github.com/cosyeezz/cosyee/";
 
@@ -57,6 +77,10 @@ struct LatestManifest {
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     #[serde(default)]
     platforms: HashMap<String, ManifestPlatform>,
+    /// 该版本的 Release 页面（全端合并发版时不在 `<端>-v*` 标签下，由清单直接给出）
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    #[serde(default)]
+    release_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -173,7 +197,7 @@ fn release_tag_url(ver: &str) -> String {
     if v.is_empty() {
         RELEASES_URL.to_string()
     } else {
-        format!("https://github.com/cosyeezz/cosyee/releases/tag/v{v}")
+        format!("https://github.com/cosyeezz/cosyee/releases/tag/{}{v}", tag_prefix())
     }
 }
 
@@ -190,7 +214,7 @@ fn android_apk_url(manifest: &LatestManifest) -> String {
         RELEASES_URL.to_string()
     } else {
         format!(
-            "https://github.com/cosyeezz/cosyee/releases/download/v{v}/Cosyee_{v}_android_arm64.apk"
+            "https://github.com/cosyeezz/cosyee/releases/download/android-v{v}/Cosyee_{v}_android_arm64.apk"
         )
     }
 }
@@ -202,14 +226,17 @@ fn download_url_for_manifest(manifest: &LatestManifest) -> String {
     }
     #[cfg(not(target_os = "android"))]
     {
-        release_tag_url(&manifest.version)
+        match manifest.release_url.as_deref().map(str::trim) {
+            Some(u) if u.starts_with(ALLOWED_URL_PREFIX) => u.to_string(),
+            _ => release_tag_url(&manifest.version),
+        }
     }
 }
 
 fn fetch_latest_manifest() -> Result<LatestManifest, String> {
     let (agent, _resolved) = http_client::build_external_agent(Some(MANIFEST_GLOBAL_TIMEOUT));
     let mut resp = agent
-        .get(LATEST_JSON_URL)
+        .get(&latest_json_url())
         .call()
         .map_err(|e| http_client::format_github_error("检查客户端更新失败", "github.com", &e))?;
     let body = resp
@@ -476,6 +503,7 @@ mod tests {
             version: "0.2.0".into(),
             notes: None,
             platforms,
+            release_url: None,
         };
         assert_eq!(
             android_apk_url(&m_with),
@@ -486,10 +514,11 @@ mod tests {
             version: "v0.2.1".into(),
             notes: None,
             platforms: HashMap::new(),
+            release_url: None,
         };
         assert_eq!(
             android_apk_url(&m_fallback),
-            "https://github.com/cosyeezz/cosyee/releases/download/v0.2.1/Cosyee_0.2.1_android_arm64.apk"
+            "https://github.com/cosyeezz/cosyee/releases/download/android-v0.2.1/Cosyee_0.2.1_android_arm64.apk"
         );
     }
 

@@ -66,7 +66,7 @@ cosyee-server                        # 默认 Tailscale 模式；--local 只监�
 
 更新：重新执行同一条 `npm i -g` 命令（`--prefer-online` 可跳过 npm 缓存）。`server-dist` 分支由 `.github/workflows/server-dist.yml` 在 main 每次改动服务端 / 前端后自动构建并覆盖推送，内容是打好的单文件 `server.mjs` + 前端静态文件，没有任何依赖和安装脚本。不直接装 main 是因为 npm 装 git 仓库时会先在本机装全部开发依赖（Electron、Vite、Tauri CLI…，几百 MB）再构建。
 
-也可以用发布页的 `cosyee-server_*.zip`：解压后 Windows 双击 `start.cmd`，macOS / Linux 运行 `./start.sh`，默认就是 Tailscale 模式。自己打包：`npm run pack:server`，输出到 `server/dist/cosyee-server/`。
+也可以自己打包成免安装目录：`npm run pack:server`，输出到 `server/dist/cosyee-server/`，Windows 双击 `start.cmd`，macOS / Linux 运行 `./start.sh`，默认就是 Tailscale 模式。（发布页不再附带 `cosyee-server_*.zip`。）
 
 Tailscale 模式下后端监听所有网卡，但在 TCP 层只接受两种连接，其它直接断开：
 
@@ -115,11 +115,18 @@ Host / Origin 白名单额外放行 Tailscale IP、本机名（MagicDNS 短名�
 
 ### 4. 发布
 
-推送 `v*` 标签触发 `.github/workflows/release.yml`，构建 Windows / macOS / Android 客户端和独立服务端包，上传到同名 Release：
+客户端各端（Windows / macOS / Android）独立发版、版本号各自递增，没改动的端不发。手动触发 `.github/workflows/release.yml` 即可：
 
 ```bash
-git tag v0.2.0 && git push origin v0.2.0
+node client/scripts/release.mjs plan                              # 本地预览：这次会发哪几个端、各自版本号
+gh workflow run release.yml                                       # 只发有改动的端（ship 的 `push client` 等同于此）
+gh workflow run release.yml -f platforms=windows,android          # 强制发指定的端
+gh workflow run release.yml -f publish=false                      # 只构建、不发 Release
 ```
+
+- 每端以 `<端>-v*` 和 `v*` 标签里版本最大的为基线，基线之后改了该端相关文件才发，新版本 = 基线补丁号 + 1，标签形如 `windows-v0.1.49`、`android-v0.1.52`。`client/**` 算三端，`client/android/**` 和 `tailnet/**` 只算 Android（规则见 `client/scripts/release.mjs` 的 `touches()`）。
+- 自动更新清单在固定的 `client-latest` 预发布里一端一份（`latest-windows.json` / `latest-darwin.json` / `latest-android.json`），某端发版只覆盖自己那份。
+- 推 `v*` 标签（`git tag v0.2.0 && git push origin v0.2.0`）是全端合并发版，同时刷新 `releases/latest/download/latest.json`。0.1.47 及以前的客户端只认这个地址，需要让它们升级时才用。
 
 Android 签名用仓库 secrets：`ANDROID_KEYSTORE_B64`（PKCS12 密钥库 base64）、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`。**密钥丢了以后发的 APK 无法覆盖安装旧版本**，请自行备份。
 

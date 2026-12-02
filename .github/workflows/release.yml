@@ -1,9 +1,19 @@
-# 发布流水线：推送 v* 标签（例如 git tag v0.2.0 && git push origin v0.2.0）时
-#   - Windows：NSIS 安装包 + 免安装 exe
-#   - macOS：通用（Intel + Apple 芯片）dmg，ad-hoc 签名（未公证，首次打开需 xattr -cr）
-#   - Android：arm64 APK（用仓库 secrets 里的密钥签名）
-#   - 独立服务端包：给需要本地后端的电脑用
-# 全部上传到同名 GitHub Release。手动触发（workflow_dispatch）只构建、产物留在 Actions 里，不发 Release。
+# 客户端发版流水线：各端（Windows / macOS / Android）独立发版、独立版本号，没改动的端不发。
+#
+# 触发方式：
+#   - 手动触发（workflow_dispatch，ship 的 `push client` 就是这个）：
+#       platforms=auto（默认）只发有改动的端；all 全发；或写 windows,android 强制发这几个端
+#       publish=false 只构建、产物留在 Actions 里，不发 Release；非 main 分支一律只构建
+#     每端以「<端>-v*」和「v*」标签里版本最大的为基线，基线之后改了该端相关文件才发，版本号 = 基线补丁号 + 1。
+#     哪些文件算哪个端见 client/scripts/release.mjs 的 touches()：client/** 算三端，client/android/** 和 tailnet/** 只算 Android。
+#     发出的 Release 标签为 windows-v0.1.49 / macos-v0.1.49 / android-v0.1.52，不标记为 GitHub「最新版」。
+#     本地预览这次会发哪些端：node client/scripts/release.mjs plan
+#   - 推 v* 标签：全端合并发版（版本号 = 标签），并刷新旧版客户端读取的 releases/latest/download/latest.json。
+#     只在需要让 0.1.47 及以前的旧客户端升级时用。
+#
+# 自动更新清单：固定的 client-latest 预发布里一端一份 latest-windows.json / latest-darwin.json / latest-android.json，
+# 由 client/src-tauri/tauri.conf.json（latest-{{target}}.json）和 updater.rs 读取，某端发版只覆盖自己那份。
+# 独立服务端包不再随客户端发布，改用 server-dist 分支（见 server-dist.yml）。
 #
 # 需要的仓库 secrets：
 #   Android 签名（换密钥会导致已安装的旧版本无法覆盖升级）：
@@ -19,12 +29,21 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      platforms:
+        description: 'auto=只发有改动的端；all=全部；或逗号分隔 windows,macos,android'
+        type: string
+        default: auto
+      publish:
+        description: '发布 Release（取消则只构建）'
+        type: boolean
+        default: true
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release
   cancel-in-progress: false
 
 env:
@@ -32,28 +51,52 @@ env:
   NODE_VERSION: '24'
 
 jobs:
-  version:
+  plan:
     runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.v.outputs.version }}
+      mode: ${{ steps.p.outputs.mode }}
+      publish: ${{ steps.p.outputs.publish }}
+      any: ${{ steps.p.outputs.any }}
+      windows_build: ${{ steps.p.outputs.windows_build }}
+      windows_version: ${{ steps.p.outputs.windows_version }}
+      windows_tag: ${{ steps.p.outputs.windows_tag }}
+      macos_build: ${{ steps.p.outputs.macos_build }}
+      macos_version: ${{ steps.p.outputs.macos_version }}
+      macos_tag: ${{ steps.p.outputs.macos_tag }}
+      android_build: ${{ steps.p.outputs.android_build }}
+      android_version: ${{ steps.p.outputs.android_version }}
+      android_tag: ${{ steps.p.outputs.android_tag }}
     steps:
       - uses: actions/checkout@v4
-      - id: v
+        with: { fetch-depth: 0 }   # 要所有标签和历史来比对改动
+      - uses: actions/setup-node@v4
+        with: { node-version: '${{ env.NODE_VERSION }}' }
+      - id: p
         shell: bash
+        env:
+          PLATFORMS: ${{ inputs.platforms }}
+          PUBLISH: ${{ inputs.publish }}
         run: |
-          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" == v* ]]; then
-            v="${GITHUB_REF_NAME#v}"
+          set -o pipefail
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            node client/scripts/release.mjs plan --event tag --tag "$GITHUB_REF_NAME" --github-output "$GITHUB_OUTPUT" | tee plan.txt
           else
-            v="$(node -p "require('./client/src-tauri/tauri.conf.json').version")-dev.${GITHUB_RUN_NUMBER}"
+            publish="${PUBLISH:-true}"
+            if [[ "$GITHUB_REF" != refs/heads/main && "$publish" == true ]]; then
+              echo "::warning::非 main 分支只构建，不发布"
+              publish=false
+            fi
+            node client/scripts/release.mjs plan --event dispatch --platforms "${PLATFORMS:-auto}" \
+              --publish "$publish" --run "$GITHUB_RUN_NUMBER" --github-output "$GITHUB_OUTPUT" | tee plan.txt
           fi
-          echo "version=$v" >> "$GITHUB_OUTPUT"
-          echo "版本：$v"
+          { echo '## 发版计划'; echo '```'; cat plan.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
   windows:
-    needs: version
+    needs: plan
+    if: needs.plan.outputs.windows_build == 'true'
     runs-on: windows-latest
     env:
-      VERSION: ${{ needs.version.outputs.version }}
+      VERSION: ${{ needs.plan.outputs.windows_version }}
     steps:
       - uses: actions/checkout@v4
       - name: 检查更新签名 secrets
@@ -92,10 +135,11 @@ jobs:
         with: { name: windows, path: out/*, if-no-files-found: error }
 
   macos:
-    needs: version
+    needs: plan
+    if: needs.plan.outputs.macos_build == 'true'
     runs-on: macos-latest
     env:
-      VERSION: ${{ needs.version.outputs.version }}
+      VERSION: ${{ needs.plan.outputs.macos_version }}
     steps:
       - uses: actions/checkout@v4
       - name: 检查更新签名 secrets
@@ -145,10 +189,11 @@ jobs:
         with: { name: macos, path: out/*, if-no-files-found: error }
 
   android:
-    needs: version
+    needs: plan
+    if: needs.plan.outputs.android_build == 'true'
     runs-on: ubuntu-latest
     env:
-      VERSION: ${{ needs.version.outputs.version }}
+      VERSION: ${{ needs.plan.outputs.android_version }}
     steps:
       - uses: actions/checkout@v4
       - name: 检查签名 secrets
@@ -267,88 +312,28 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: android, path: out/*, if-no-files-found: error }
 
-  server:
-    needs: version
+  publish:
+    needs: [plan, windows, macos, android]
+    if: always() && needs.plan.result == 'success' && needs.plan.outputs.publish == 'true' && needs.plan.outputs.any == 'true'
     runs-on: ubuntu-latest
     env:
-      VERSION: ${{ needs.version.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      MODE: ${{ needs.plan.outputs.mode }}
+      WINDOWS_RESULT: ${{ needs.windows.result }}
+      MACOS_RESULT: ${{ needs.macos.result }}
+      ANDROID_RESULT: ${{ needs.android.result }}
+      WINDOWS_VERSION: ${{ needs.plan.outputs.windows_version }}
+      MACOS_VERSION: ${{ needs.plan.outputs.macos_version }}
+      ANDROID_VERSION: ${{ needs.plan.outputs.android_version }}
+      WINDOWS_TAG: ${{ needs.plan.outputs.windows_tag }}
+      MACOS_TAG: ${{ needs.plan.outputs.macos_tag }}
+      ANDROID_TAG: ${{ needs.plan.outputs.android_tag }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        with: { node-version: '${{ env.NODE_VERSION }}', cache: npm }
-      - run: npm ci
-      - name: 打包
-        run: COSYEE_VERSION="$VERSION" npm run pack:server
-      - name: 压缩
-        run: |
-          mkdir -p out
-          (cd server/dist && zip -qr "../../out/cosyee-server_${VERSION}.zip" cosyee-server)
-          ls -la out
-      - uses: actions/upload-artifact@v4
-        with: { name: server, path: out/*, if-no-files-found: error }
-
-  release:
-    if: github.ref_type == 'tag'
-    needs: [version, windows, macos, android, server]
-    runs-on: ubuntu-latest
-    steps:
+        with: { node-version: '${{ env.NODE_VERSION }}' }
       - uses: actions/download-artifact@v4
-        with: { path: out, merge-multiple: true }
-      - name: 生成自动更新清单 latest.json
-        env:
-          VERSION: ${{ needs.version.outputs.version }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          node -e '
-            const fs = require("node:fs");
-            const ver = process.env.VERSION;
-            const tag = process.env.TAG;
-            const repo = process.env.GITHUB_REPOSITORY;
-            const base = `https://github.com/${repo}/releases/download/${tag}`;
-            const winSig = fs.readFileSync(`out/Cosyee_${ver}_windows_x64_setup.exe.sig`, "utf8").trim();
-            const macSig = fs.readFileSync(`out/Cosyee_${ver}_macos_universal.app.tar.gz.sig`, "utf8").trim();
-            const macEntry = {
-              signature: macSig,
-              url: `${base}/Cosyee_${ver}_macos_universal.app.tar.gz`,
-            };
-            const manifest = {
-              version: ver,
-              notes: `Cosyee ${tag}`,
-              pub_date: new Date().toISOString(),
-              platforms: {
-                "windows-x86_64": {
-                  signature: winSig,
-                  url: `${base}/Cosyee_${ver}_windows_x64_setup.exe`,
-                },
-                "darwin-x86_64": macEntry,
-                "darwin-aarch64": macEntry,
-                // Android 不走 updater 插件，只用 url；signature 留空串是因为插件反序列化时每个平台都必须有该字段，缺了整个清单解析失败
-                "android-aarch64": {
-                  signature: "",
-                  url: `${base}/Cosyee_${ver}_android_arm64.apk`,
-                },
-              },
-            };
-            fs.writeFileSync("out/latest.json", JSON.stringify(manifest, null, 2) + "\n");
-          '
-          rm -f out/*.sig
-          cat out/latest.json
+        with: { path: art }   # 每端一个子目录：art/windows、art/macos、art/android
       - name: 发布
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          ls -la out
-          cat > notes.md <<'EOF'
-          ## 下载
-
-          | 平台 | 文件 |
-          | --- | --- |
-          | Windows | `*_windows_x64_setup.exe`（安装版）或 `*_windows_x64_portable.exe`（免安装，需系统自带 WebView2） |
-          | macOS | `*_macos_universal.dmg`。未经 Apple 公证，拖进「应用程序」后在终端执行一次 `xattr -cr /Applications/Cosyee.app` |
-          | Android | `*_android_arm64.apk` |
-          | 本地后端 | `cosyee-server_*.zip`，需要 Node.js 24+ 和已登录的 Claude Code CLI，解压后运行 `start.cmd` / `start.sh` |
-
-          客户端只是外壳：打开后添加服务端地址（Tailscale IP 或机器名，端口默认 7878）。
-          EOF
-          gh release create "$TAG" out/* --repo "$GITHUB_REPOSITORY" --title "Cosyee $TAG" --notes-file notes.md
+        shell: bash
+        run: bash client/scripts/release-publish.sh

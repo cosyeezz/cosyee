@@ -1,0 +1,8 @@
+{
+  "remote": "origin",
+  "pull": "rebase",
+  "pipelines": {
+    "backend": {"type": "github", "workflow": "server-dist.yml", "ref": "{branch}"},
+    "client": {"type": "github", "workflow": "release.yml", "ref": "{branch}", "inputs": {"platforms": "auto"}}
+  }
+}
