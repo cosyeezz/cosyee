@@ -24,6 +24,8 @@ export type RootKind = 'assets' | 'hello' | 'memory';
 export interface ResolvedFile {
   kind: RootKind;
   abs: string;
+  /** 清理空父目录时的停止根（不可删除该目录本身及其上级） */
+  rootDir: string;
   target: EvolveTarget;
   wsKey?: string;
   budget: { maxChars?: number; factory: boolean };
@@ -265,6 +267,7 @@ export function resolveEvolveFile(file: string): ResolvedFile | null {
     return {
       kind: 'hello',
       abs,
+      rootDir: path.resolve(ws.path),
       target: `hello:${wsKey}`,
       wsKey,
       budget: { maxChars: isHelloIndex(rel) ? HELLO_INDEX_LIMIT : HELLO_LEAF_LIMIT, factory: false },
@@ -304,6 +307,7 @@ export function resolveEvolveFile(file: string): ResolvedFile | null {
     return {
       kind: 'memory',
       abs,
+      rootDir: path.resolve(base),
       target: `memory:${wsKey}`,
       wsKey,
       budget: { factory: false },
@@ -320,11 +324,13 @@ export function resolveEvolveFile(file: string): ResolvedFile | null {
   if (!target) return null;
   const abs = path.join(root, ...file.split('/'));
   if (!isWithinDir(root, abs)) return null;
+  const assetRoot = path.resolve(root, file.split('/')[0]!);
   const isGlobal = file === 'hello/global.md';
   if (isGlobal) {
     return {
       kind: 'assets',
       abs,
+      rootDir: assetRoot,
       target,
       budget: { maxChars: GLOBAL_LIMIT, factory: false },
       allowCreate: false,
@@ -344,6 +350,7 @@ export function resolveEvolveFile(file: string): ResolvedFile | null {
       return {
         kind: 'assets',
         abs,
+        rootDir: assetRoot,
         target,
         wsKey,
         budget: { maxChars: HELLO_LEAF_LIMIT, factory: false },
@@ -356,6 +363,7 @@ export function resolveEvolveFile(file: string): ResolvedFile | null {
   return {
     kind: 'assets',
     abs,
+    rootDir: assetRoot,
     target,
     budget: { factory: true },
     allowCreate: false,

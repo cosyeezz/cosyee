@@ -808,5 +808,107 @@ describe('多根路径模型与新对象（global / hello / memory）', () => {
     // 回退创建 → 删除
     revertChange(createChg.id, issues, { changesDir, now: () => now + 3000 });
     expect(fs.existsSync(userFile(secFile))).toBe(false);
+    expect(fs.existsSync(userFile('browser/projects'))).toBe(false);
+    expect(fs.existsSync(userFile('browser'))).toBe(true);
+  });
+
+  it('revert 与 delete 逐级清理空父目录并止于所属根，非空目录不删', () => {
+    // 1. @hello 新建多层嵌套文件 → revert 后 docs/hello/delegate、docs/hello/conventions、docs/hello、docs 均清理，仓库根保留
+    const helloChg = applyChanges(
+      {
+        files: [
+          { file: `@hello/${wsKey}/delegate/index.md`, before: '', after: '- job: 委派\n' },
+          { file: `@hello/${wsKey}/conventions/style.md`, before: '', after: '## 风格\n简洁。\n' },
+        ],
+        reasons: ['初始化嵌套 hello'],
+        issueIds: [],
+      },
+      issues,
+      { changesDir, now: () => now },
+    );
+    expect(fs.existsSync(path.join(wsDir, 'docs', 'hello', 'delegate', 'index.md'))).toBe(true);
+    expect(fs.existsSync(path.join(wsDir, 'docs', 'hello', 'conventions', 'style.md'))).toBe(true);
+
+    revertChange(helloChg.id, issues, { changesDir, now: () => now + 1000 });
+    expect(fs.existsSync(path.join(wsDir, 'docs', 'hello', 'delegate'))).toBe(false);
+    expect(fs.existsSync(path.join(wsDir, 'docs', 'hello', 'conventions'))).toBe(false);
+    expect(fs.existsSync(path.join(wsDir, 'docs', 'hello'))).toBe(false);
+    expect(fs.existsSync(path.join(wsDir, 'docs'))).toBe(false);
+    expect(fs.existsSync(wsDir)).toBe(true);
+
+    // 2. @hello 父目录里还有别的文件时，只删变空的子目录，不删非空父目录
+    write(path.join(wsDir, 'docs', 'README.md'), '# Docs\n');
+    write(path.join(wsDir, 'docs', 'hello', 'keep.md'), '# Keep\n');
+    const nestedChg = applyChanges(
+      {
+        files: [{ file: `@hello/${wsKey}/a/b/leaf.md`, before: '', after: 'leaf\n' }],
+        reasons: ['nested'],
+        issueIds: [],
+      },
+      issues,
+      { changesDir, now: () => now + 2000 },
+    );
+    revertChange(nestedChg.id, issues, { changesDir, now: () => now + 3000 });
+    expect(fs.existsSync(path.join(wsDir, 'docs', 'hello', 'a', 'b'))).toBe(false);
+    expect(fs.existsSync(path.join(wsDir, 'docs', 'hello', 'a'))).toBe(false);
+    expect(fs.existsSync(path.join(wsDir, 'docs', 'hello'))).toBe(true);
+    expect(fs.existsSync(path.join(wsDir, 'docs', 'hello', 'keep.md'))).toBe(true);
+    expect(fs.existsSync(path.join(wsDir, 'docs', 'README.md'))).toBe(true);
+
+    // apply delete 删除 hello 下最后一个文件时，docs/hello 被删，但含 README.md 的 docs 保留
+    applyChanges(
+      {
+        files: [{ file: `@hello/${wsKey}/keep.md`, before: '# Keep\n', after: '', delete: true }],
+        reasons: ['del keep'],
+        issueIds: [],
+      },
+      issues,
+      { changesDir, now: () => now + 4000 },
+    );
+    expect(fs.existsSync(path.join(wsDir, 'docs', 'hello'))).toBe(false);
+    expect(fs.existsSync(path.join(wsDir, 'docs'))).toBe(true);
+    expect(fs.existsSync(path.join(wsDir, 'docs', 'README.md'))).toBe(true);
+
+    // 3. assets skill 项目分节：projects/ 里还有其他文件时不删 projects/，删空后删 projects/ 但保留 skill 根
+    const secFile = `browser/projects/${wsKey}.md`;
+    write(userFile('browser/projects/other.md'), 'other\n');
+    const secChg = applyChanges(
+      { files: [{ file: secFile, before: '', after: 'alpha\n' }], reasons: ['add sec'], issueIds: [] },
+      issues,
+      { changesDir, now: () => now + 5000 },
+    );
+    revertChange(secChg.id, issues, { changesDir, now: () => now + 6000 });
+    expect(fs.existsSync(userFile(secFile))).toBe(false);
+    expect(fs.existsSync(userFile('browser/projects'))).toBe(true);
+    expect(fs.existsSync(userFile('browser/projects/other.md'))).toBe(true);
+
+    fs.rmSync(userFile('browser/projects/other.md'), { force: true });
+    applyChanges(
+      { files: [{ file: secFile, before: '', after: 'alpha\n' }], reasons: ['re-add sec'], issueIds: [] },
+      issues,
+      { changesDir, now: () => now + 7000 },
+    );
+    applyChanges(
+      { files: [{ file: secFile, before: 'alpha\n', after: '', delete: true }], reasons: ['del sec'], issueIds: [] },
+      issues,
+      { changesDir, now: () => now + 8000 },
+    );
+    expect(fs.existsSync(userFile('browser/projects'))).toBe(false);
+    expect(fs.existsSync(userFile('browser'))).toBe(true);
+
+    // 4. @memory 删除嵌套文件时清理空子目录但保留 memory 根
+    const mainMemDir = path.join(claudeHomeDir, 'projects', wsKey, 'memory');
+    write(path.join(mainMemDir, 'sub', 'old.md'), 'old note\n');
+    applyChanges(
+      {
+        files: [{ file: `@memory/${wsKey}/main/sub/old.md`, before: 'old note\n', after: '', delete: true }],
+        reasons: ['del nested mem'],
+        issueIds: [],
+      },
+      issues,
+      { changesDir, now: () => now + 9000 },
+    );
+    expect(fs.existsSync(path.join(mainMemDir, 'sub'))).toBe(false);
+    expect(fs.existsSync(mainMemDir)).toBe(true);
   });
 });

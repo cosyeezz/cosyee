@@ -115,6 +115,24 @@ function writeAtomic(file: string, content: string, mode: number): void {
   }
 }
 
+/** 删掉文件后逐级向上清理变空的父目录，止于 stopDir（不删 stopDir 本身及其上级，不删非空目录） */
+function pruneEmptyParentDirs(fileAbs: string, stopDir: string): void {
+  const stop = path.resolve(stopDir);
+  let cur = path.dirname(path.resolve(fileAbs));
+  while (true) {
+    const rel = path.relative(stop, cur);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) break;
+    try {
+      fs.rmdirSync(cur);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') break;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+}
+
 /** 还原 delegate 工具带 {{AGENT_LIST}} 占位符的出厂定义，与 mcp.ts 保持同步 */
 function delegateBaseTool(): ToolDef {
   const expanded = delegateTool([{ name: 'research', description: AGENT_LIST_SENTINEL } as DelegateAgent]);
@@ -538,6 +556,7 @@ export function applyChanges(input: EvolveApplyInput, issues: IssueStore, opts: 
   for (const item of prepared) {
     if (item.delete) {
       fs.rmSync(item.resolved.abs, { force: true });
+      pruneEmptyParentDirs(item.resolved.abs, item.resolved.rootDir);
     } else {
       writeAtomic(item.resolved.abs, item.after, modeOf(item.resolved, item.file));
     }
@@ -616,6 +635,7 @@ export function revertChange(changeId: string, issues: IssueStore, opts: ApplyOp
   for (const { entry, resolved } of resolvedList) {
     if (entry.created) {
       fs.rmSync(resolved.abs, { force: true });
+      pruneEmptyParentDirs(resolved.abs, resolved.rootDir);
     } else {
       writeAtomic(resolved.abs, normalizeLf(entry.before), modeOf(resolved, entry.file));
     }
