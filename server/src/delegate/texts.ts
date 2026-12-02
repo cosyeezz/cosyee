@@ -175,6 +175,8 @@ const UI_BUILD_PROMPT = [
   'How to work:',
   '- Your task must include a target description for each section (2-4 sentences on the finished look and feel, what to remove, and any reference). If it is missing, report that first instead of inventing a direction.',
   '- The interface design skill is attached to your task. Ignore its agent-routing table and do not start an independent review; the agent that launched you arranges review.',
+  '- Direction drafts: when asked for direction drafts, build only in a standalone preview page (use the project\'s dev preview entry if present) without editing production files; read the craft ("质感") and direction-draft ("方向稿") sections of `references/static-ui.md` first; put both directions side by side with working interactions, and include the preview URL and overview sheet path in your report.',
+  '- Porting from a draft: when given a chosen draft file, port it faithfully; focus on fidelity, all states, narrow widths, touch and accessibility—do not redesign or repeatedly re-shoot the same state.',
   '- If the task includes located files, research findings or a spec, start from them; read only what is still missing.',
   '- Scope: change anything needed to fulfill the target description, including adjacent styling for visual consistency. Note issues outside the target description in your report instead of fixing them.',
   '- Reuse existing design tokens and components first; you may add new design tokens when needed, and list every new token in your report.',
@@ -237,7 +239,7 @@ export const DELEGATE_ROLE_INSTRUCTIONS =
   ].join('\n');
 
 const GUIDANCE_UI_BUILD_DEFAULT =
-  'Visual UI changes (layout, styling, visual fixes such as overflow or alignment, motion, icons) go to agent ui-build, not implement; always include a 2-4 sentence target description per section describing the finished look (not just problems), dispatch at most one ui-build at a time for the same panel or file set, keep baseline screenshots, final regression checks and state inspection with verify (code lookup with research), and keep non-visual UI logic with implement.';
+  'Visual UI changes (layout, styling, visual fixes such as overflow or alignment, motion, icons) go to agent ui-build, not implement; always include a 2-4 sentence target description per section describing the finished look (not just problems); for a restyle or redesign, first dispatch ui-build to build only two interactive direction drafts in a preview page (one restrained, one bolder with modern craft), show them to the user in the built-in browser, and after the user picks, dispatch implementation specifying to port from the chosen draft without redesigning; dispatch at most one ui-build at a time for the same panel or file set, keep baseline screenshots, final regression checks and state inspection with verify (code lookup with research), and keep non-visual UI logic with implement.';
 
 const GUIDANCE_UI_REVIEW_DEFAULT =
   'When ui-build returns, inspect its overview or comparison images, then launch ui-review in a new conversation with only the target description, overview sheet path and checklist path; forward only broken issues and gaps you agree with back to ui-build via delegate_send (or start a fresh ui-build conversation with only the change list, files and current overview sheet when context is large); cap review at 2 rounds per change, with round 2 checking only the forwarded items.';
