@@ -1685,6 +1685,7 @@ export class Manager {
     if (!jobs) {
       jobs = new DelegateJobs({
         sessionId: id,
+        isSkillEnabled: (name) => this.skills?.get()[name] !== 'off',
         accountKind: (backend, accId) => this.resolveLedgerAccountKind(backend, accId),
         ...(this.onKiroTurnEnd ? { onKiroTurnEnd: this.onKiroTurnEnd } : {}),
         onEvents: (evs) => {
@@ -2500,6 +2501,13 @@ export class Manager {
       const next = { ...usage, skills };
       this.contextCache.set(id, next);
       this.emit(id, { t: 'context', sessionId: id, usage: next });
+    }
+  }
+
+  /** 全局注入文件变更：标记所有存活会话的启动输入已变化，待下次压缩后重建进程生效 */
+  onGlobalInjectionChanged(): void {
+    for (const r of this.runners.values()) {
+      if (r.alive) r.markInputsChanged();
     }
   }
 

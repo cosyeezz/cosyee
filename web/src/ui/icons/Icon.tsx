@@ -56,7 +56,9 @@ export type IconName =
   // 委派任务暂停
   | 'pause'
   // 顶栏工具箱与每日签到
-  | 'toolbox' | 'checkin';
+  | 'toolbox' | 'checkin'
+  // 自我优化：解决 bug、修复提交
+  | 'bug' | 'commit';
 
 export interface IconProps {
   name: IconName;
@@ -224,6 +226,21 @@ const SIMPLE: Record<string, JSX.Element> = {
       <circle cx="4.5" cy="12" r="1.8" />
       <circle cx="11.5" cy="4" r="1.8" />
       <path d="M4.5 2.2v8M11.5 5.8a5.4 5.4 0 01-5.4 5.4" />
+    </>
+  ),
+  // 提交：横线穿过的圆点（git commit）
+  commit: (
+    <>
+      <circle cx="8" cy="8" r="2.4" />
+      <path d="M1.8 8h3.8M10.4 8h3.8" />
+    </>
+  ),
+  // 虫子：圆头、椭圆身、中缝与左右各三条腿
+  bug: (
+    <>
+      <path d="M6 4.6a2 2 0 014 0" />
+      <rect x="4.6" y="4.6" width="6.8" height="9" rx="3.4" />
+      <path d="M8 7.2v6.2M4.6 8.4H2.4M11.4 8.4h2.2M4.8 11.2l-2 1.2M11.2 11.2l2 1.2M5 6.2L3.2 4.8M11 6.2l1.8-1.4" />
     </>
   ),
   // 说明：圆圈里的 i

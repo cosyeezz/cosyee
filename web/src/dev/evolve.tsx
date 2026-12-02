@@ -1,9 +1,11 @@
 // 自我优化面板调试页：http://127.0.0.1:5273/?dev=evolve（走 vite 代理到本机服务，用真实接口数据，不做 mock）
-// 参数：theme=dark|light
+// 参数：theme=dark|light；mock=src|src0|plain 时改用本页内置的假数据（src = 源码模式，带 sourceRepo 与源码层问题；
+// src0 = 源码模式但没有源码层问题；plain = 非源码模式）；open=1 时一进页面就打开面板（便于用真实鼠标坐标测悬停），
+// 用来截图对比底部「优化 / 解决 bug」与已解决项的修复提交，不依赖本机服务里恰好有什么问题。
 // 页面上的「入口图标」用来验证原位放大（FLIP）与关闭路径；「预览轻提示」用真实摘要里的第一个对象弹一次提示。
 // 接口还没就绪（404）时面板显示空态，不会崩。
 import { useEffect, useState } from 'react';
-import type { EvolveTarget } from '@cosyee/shared';
+import type { EvolveChange, EvolveIssue, EvolveSummary, EvolveTarget } from '@cosyee/shared';
 import '../styles/tokens.css';
 import '../styles/motion.css';
 import '../ui/sidebar/Sidebar.css';
@@ -11,14 +13,64 @@ import { socket } from '../core/api';
 import { EvolveEntry } from '../ui/evolve/EvolveEntry';
 import { EvolvePanel } from '../ui/evolve/EvolvePanel';
 import { EvolveToast } from '../ui/evolve/EvolveToast';
-import { targetLabel } from '../ui/evolve/model';
+import { EVOLVE_COMMAND, targetLabel } from '../ui/evolve/model';
 import { useEvolveFeed } from '../ui/evolve/useEvolveFeed';
+
+const MOCK = new URLSearchParams(location.search).get('mock');
+if (MOCK === 'src' || MOCK === 'src0' || MOCK === 'plain') installMock(MOCK !== 'plain', MOCK !== 'src0');
+
+function installMock(src: boolean, withBugs: boolean) {
+  const now = Date.now();
+  const ev = (sessionId: string, tool: string, summary: string, durationMs: number) =>
+    ({ at: now - 3_600_000, sessionId, calls: [{ tool, summary, durationMs, status: 'ok' as const }] });
+  const mk = (o: Partial<EvolveIssue> & Pick<EvolveIssue, 'id' | 'target' | 'title'>): EvolveIssue => ({
+    key: o.id, kind: 'other', layer: 'text', severe: false, count: 1, firstAt: now - 86_400_000, lastAt: now - 600_000,
+    status: 'open', evidence: [], ...o,
+  });
+  const open: EvolveIssue[] = [
+    mk({ id: 'o1', target: 'skill:cosyee:browser', kind: 'repeat_cmd', title: '重复执行同一条截图命令', count: 4, suggestion: '截图前先等待页面稳定，避免连拍。', evidence: [ev('s-1', 'Bash', 'cosyee-browser shot', 2100)] }),
+    mk({ id: 'o2', target: 'tool:bash', kind: 'slow_call', layer: 'code', severe: true, title: '构建命令超过 90 秒仍在前台阻塞', count: 3, suggestion: '给 bash 工具加后台模式，超时后转后台。', evidence: [ev('s-2', 'Bash', 'npm run build', 92_000)] }),
+    mk({ id: 'o3', target: 'skill:cosyee:browser', kind: 'stuck', layer: 'code', title: '页面加载卡住后没有超时退出', count: 2 }),
+    mk({ id: 'o4', target: 'agent:research', kind: 'retry_loop', title: '同一个文件反复读取', count: 1 }),
+  ];
+  const resolved: EvolveIssue[] = [
+    mk({ id: 'r1', target: 'tool:bash', kind: 'slow_call', layer: 'code', status: 'resolved', title: '长时间命令阻塞前台', count: 5, lastAt: now - 7_200_000, fixCommit: 'a3f9c21e8b04d7f6c51e2a9b3d0f4e7c18a6b2d5' }),
+    mk({ id: 'r2', target: 'skill:cosyee:browser', kind: 'doc_mismatch', layer: 'text', status: 'resolved', title: '说明里的参数名与脚本不一致', count: 2, lastAt: now - 9_000_000, changeId: 'c1' }),
+  ];
+  const summary: EvolveSummary = {
+    enabled: true,
+    threshold: 3,
+    due: ['skill:cosyee:browser'],
+    sourceMode: src,
+    ...(src ? { sourceRepo: 'F:\\Cosyee' } : {}),
+    targets: [
+      { target: 'skill:cosyee:browser', label: '技能: browser', count: 6, severe: false, due: true, chars: { current: 900, factory: 800, limit: 920 } },
+      { target: 'tool:bash', label: '工具: bash', count: 3, severe: true, due: true },
+      { target: 'agent:research', label: '子代理: research', count: 1, severe: false, due: false },
+      { target: 'global:injection', label: '全局注入', count: 0, severe: false, due: false, chars: { current: 210, factory: 210, limit: 300 } },
+    ],
+  };
+  const changes: EvolveChange[] = [
+    { id: 'c1', at: now - 9_000_000, files: [{ file: 'browser/SKILL.md', before: '参数 --wait-ms\n其余不变', after: '参数 --wait\n其余不变' }], reasons: ['说明里的参数名与脚本对齐'], issueIds: ['r2'] },
+  ];
+  const lists: Record<string, EvolveIssue[]> = { open: withBugs ? open : open.filter((i) => i.layer !== 'code'), resolved, ignored: [] };
+  const real = window.fetch.bind(window);
+  window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input instanceof Request ? input.url : input);
+    const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+    if (url.includes('/api/evolve/issues?')) return json({ issues: lists[new URL(url, location.href).searchParams.get('status') ?? 'open'] ?? [], summary });
+    if (url.includes('/api/evolve/changes')) return json({ changes });
+    if (url.includes('/api/evolve/list')) return json({ files: [] });
+    if (url.includes('/api/evolve/')) return json({ ok: true });
+    return real(input, init);
+  };
+}
 
 export default function EvolveDev() {
   const feed = useEvolveFeed();
   const params = new URLSearchParams(location.search);
   const [theme, setTheme] = useState<'dark' | 'light'>(() => (params.get('theme') === 'light' ? 'light' : 'dark'));
-  const [open, setOpen] = useState<{ target: EvolveTarget | null } | null>(null);
+  const [open, setOpen] = useState<{ target: EvolveTarget | null } | null>(() => (params.get('open') === '1' ? { target: null } : null));
   const [preview, setPreview] = useState<{ target: EvolveTarget; seq: number } | null>(null);
   const [log, setLog] = useState<string[]>([]);
 
@@ -58,7 +110,7 @@ export default function EvolveDev() {
           focusTarget={open.target}
           onClose={() => setOpen(null)}
           onJumpSession={(id) => { note(`跳转会话 ${id}`); return false; }}
-          onStartInNewSession={(text) => note(`预填并新建会话：${text}`)}
+          onStartInNewSession={(text, cwd) => note(`预填并新建会话${cwd ? `（${cwd}）` : ''}：${text}`)}
         />
       )}
       <EvolveToast
@@ -66,7 +118,7 @@ export default function EvolveDev() {
         label={(preview ?? feed.toast) ? targetLabel(feed.summary, (preview ?? feed.toast)!.target) : ''}
         suppressed={!!open}
         onOpen={(t) => { setPreview(null); feed.dismissToast(); setOpen({ target: t }); }}
-        onLaunch={(t) => note(`预填并新建会话：/cosyee:evolve ${t}`)}
+        onLaunch={() => note(`预填并新建会话：${EVOLVE_COMMAND}`)}
         onDismiss={() => { setPreview(null); feed.dismissToast(); }}
       />
     </div>

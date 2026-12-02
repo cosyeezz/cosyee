@@ -1,6 +1,6 @@
 // 内置能力的运行监控 + 问题清单 + 人工发起的自我优化：服务端 ↔ 前端 / 包装脚本的接口类型。
 //
-// 接口（全部 JSON；/api/evolve/report、/api/evolve/list、/api/evolve/apply、/api/evolve/merge、/api/evolve/revert 同时接受 agent token）：
+// 接口（全部 JSON；/api/evolve/report、/api/evolve/list、/api/evolve/apply、/api/evolve/merge、/api/evolve/revert、/api/evolve/resolve 同时接受 agent token）：
 //   GET  /api/evolve/settings                                       → { enabled: boolean }
 //   POST /api/evolve/settings    { enabled: boolean }               → { ok: true; enabled: boolean }
 //   GET  /api/evolve/issues?status=open|resolved|ignored|archived  → EvolveIssueList
@@ -9,6 +9,7 @@
 //   GET  /api/evolve/list?target=                                   → EvolveListResult（cosyee-evolve list 用）
 //   POST /api/evolve/apply       EvolveApplyInput                   → { ok: true; change: EvolveChange } | 400 { error; details? }
 //   POST /api/evolve/revert      { changeId }                       → { ok: true } | 400 { error }
+//   POST /api/evolve/resolve     { ids: string[]; commit: string }  → { ok: true; issues: EvolveIssue[] }（bug 模式：标记已修复并记录提交）
 //   POST /api/evolve/merge       { file; content }                  → { ok: true }（合并出厂更新：写入合并结果并把底稿推进到新出厂版本）
 //   POST /api/evolve/promote     { file }                           → { ok: true }（仅源码模式：用户副本回写为出厂版本）
 //   GET  /api/evolve/changes                                        → { changes: EvolveChange[] }
@@ -23,16 +24,25 @@ export type EvolveTarget =
   | 'delegate:guidance'
   | 'delegate:progress'
   | `tool:${string}`
-  | 'config:delegate';
+  | 'config:delegate'
+  /** 全局注入（偏好 / 经验 / 环境），文件 hello/global.md */
+  | 'global:injection'
+  /** 某 workspace 的项目知识（docs/hello/**），后缀为 wsKey */
+  | `hello:${string}`
+  /** 某 workspace 的 memory 收件箱，后缀为 wsKey */
+  | `memory:${string}`;
 
 /** 对象的展示名（服务端汇总与前端兜底共用） */
-export function evolveTargetLabel(t: string): string {
+export function evolveTargetLabel(t: string, wsName?: string): string {
   if (t.startsWith('skill:cosyee:')) return `技能: ${t.slice('skill:cosyee:'.length)}`;
   if (t.startsWith('agent:')) return `子代理: ${t.slice('agent:'.length)}`;
   if (t === 'delegate:guidance') return '委派指引';
   if (t === 'delegate:progress') return '进度提醒';
   if (t.startsWith('tool:')) return `工具: ${t.slice('tool:'.length)}`;
   if (t === 'config:delegate') return '委派配置';
+  if (t === 'global:injection') return '全局注入';
+  if (t.startsWith('hello:')) return `项目知识: ${wsName || t.slice('hello:'.length)}`;
+  if (t.startsWith('memory:')) return `记忆收件箱: ${wsName || t.slice('memory:'.length)}`;
   return t;
 }
 
@@ -125,6 +135,8 @@ export interface EvolveIssue {
   /** 最近 5 条 */
   evidence: Evidence[];
   changeId?: string;
+  /** bug 模式修复后记录的提交哈希 */
+  fixCommit?: string;
 }
 
 export interface EvolveReportInput {
@@ -165,6 +177,8 @@ export interface EvolveSummary {
   trigger?: EvolveTarget;
   /** 是否源码模式（可回写出厂版本） */
   sourceMode: boolean;
+  /** 源码模式时为源码仓库绝对路径（「解决 bug」在此开会话） */
+  sourceRepo?: string;
 }
 
 export interface EvolveIssueList {
@@ -172,10 +186,20 @@ export interface EvolveIssueList {
   summary: EvolveSummary;
 }
 
+export interface EvolveWorkspaceInfo {
+  wsKey: string;
+  name: string;
+  path: string;
+  hasHello: boolean;
+  memoryFiles: number;
+}
+
 /** cosyee-evolve list 的结果：问题 + 目标文件当前内容 + 预算 */
 export interface EvolveListResult {
   issues: EvolveIssue[];
   files: EvolveFileInfo[];
+  /** 未指定 --target 时列出已登记 workspace（worktree 归并到主仓库），供发现 hello:/memory: 对象 */
+  workspaces?: EvolveWorkspaceInfo[];
 }
 
 export interface EvolveFileInfo {
@@ -195,8 +219,13 @@ export interface EvolveFileInfo {
   upstream?: { base: string; next: string };
 }
 
+/**
+ * file 路径：无前缀 = 相对 assets 根目录；`@hello/<wsKey>/<rel>` = 该 workspace 的 docs/hello/<rel>；
+ * `@memory/<wsKey>/<acct>/<rel>` = 该 workspace 的 memory 目录（acct 为 main 或委派账号 id）。
+ * 新根允许创建（before='' 且文件不存在）与删除（delete: true，after=''）。
+ */
 export interface EvolveApplyInput {
-  files: { file: string; before: string; after: string }[];
+  files: { file: string; before: string; after: string; delete?: boolean }[];
   reasons: string[];
   issueIds: string[];
 }
@@ -204,7 +233,8 @@ export interface EvolveApplyInput {
 export interface EvolveChange {
   id: string;
   at: number;
-  files: { file: string; before: string; after: string }[];
+  /** created：本次新建的文件（回退时删除）；delete：本次删除的文件（回退时按 before 重建） */
+  files: { file: string; before: string; after: string; delete?: boolean; created?: boolean }[];
   reasons: string[];
   issueIds: string[];
   revertedAt?: number;

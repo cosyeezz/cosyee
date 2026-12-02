@@ -385,13 +385,23 @@ export const kirocliAcpFlavor: AcpFlavor = {
   }),
 
   // 续聊沿用会话原来的模型；没记到时退到这次的默认模型，再没有就不猜
-  loadSessionParams: ({ sessionId, account, runOptions }) => ({
-    _meta: kirocliSessionMeta(
-      recall(sessionId, account?.dir) ?? delegateInstructions(),
-      'auto',
-      compactPercentFor(account, (account && compactStateOf(account).sessions.get(sessionId)) || runOptions?.defaults?.model),
-    ),
-  }),
+  // 续聊带了最新系统提示词时重写 remember 内容并使用新提示
+  loadSessionParams: ({ sessionId, account, runOptions }) => {
+    let prompt: string;
+    if (runOptions?.systemPrompt !== undefined) {
+      prompt = delegateInstructions(runOptions.systemPrompt);
+      remember(sessionId, prompt, account?.dir);
+    } else {
+      prompt = recall(sessionId, account?.dir) ?? delegateInstructions();
+    }
+    return {
+      _meta: kirocliSessionMeta(
+        prompt,
+        'auto',
+        compactPercentFor(account, (account && compactStateOf(account).sessions.get(sessionId)) || runOptions?.defaults?.model),
+      ),
+    };
+  },
 
   handleAgentRequest: (method, _params, { account }) => {
     if (method !== KIRO_ACCESS_TOKEN_METHOD) return undefined;

@@ -137,7 +137,7 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 8px 34px 8px 10px;
+  padding: 8px 10px;
   border: 0;
   border-radius: var(--r-md);
   background: transparent;
@@ -167,27 +167,6 @@
 .cz-evolve-obj__chars { display: flex; align-items: center; gap: 6px; }
 .cz-evolve-obj__chars .cz-evolve-bar { flex: 1 1 auto; }
 .cz-evolve-obj__chars-t { flex: none; font-size: 10px; color: var(--text-3); font-variant-numeric: tabular-nums; }
-.cz-evolve-obj__go {
-  position: absolute;
-  z-index: 2;
-  top: 6px;
-  right: 6px;
-  display: grid;
-  place-items: center;
-  width: 24px;
-  height: 24px;
-  border: 0;
-  border-radius: var(--r-sm);
-  background: none;
-  color: var(--text-3);
-  cursor: pointer;
-  opacity: 0;
-  transition: opacity 140ms var(--ease), background-color 140ms var(--ease), color 140ms var(--ease);
-}
-.cz-evolve-obj-wrap:hover .cz-evolve-obj__go,
-.cz-evolve-obj-wrap:focus-within .cz-evolve-obj__go { opacity: 1; }
-.cz-evolve-obj__go:hover { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); }
-@media (pointer: coarse) { .cz-evolve-obj__go { opacity: 1; } }
 
 .cz-evolve__main {
   min-width: 0;
@@ -308,6 +287,8 @@
 .cz-evolve-issue__title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 550; color: var(--text); }
 .cz-evolve-issue__meta { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text-3); white-space: nowrap; overflow: hidden; }
 .cz-evolve-issue__count { flex: none; display: inline-flex; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--text-2); }
+/* 已解决行的提交位：固定宽度、内容靠右（短哈希胶囊约 80px），没有提交时留空，保证计数列对齐 */
+.cz-evolve-issue__commit { flex: none; display: inline-flex; justify-content: flex-end; width: 82px; }
 .cz-evolve-issue .cz-ctx__reveal { margin-inline: 0; }
 .cz-evolve-issue .cz-ctx__reveal-in { padding-inline: 0; }
 .cz-evolve-issue__body {
@@ -320,6 +301,7 @@
 .cz-evolve-block__k { margin-bottom: 4px; font-size: 11px; color: var(--text-3); }
 .cz-evolve-block__v { color: var(--text-2); white-space: pre-wrap; overflow-wrap: anywhere; }
 .cz-evolve-block__v.is-dim { color: var(--text-3); }
+.cz-evolve-block__v.is-mono { font-family: var(--font-mono); font-size: 11.5px; user-select: all; }
 .cz-evolve-ev {
   display: flex;
   flex-direction: column;
@@ -360,6 +342,29 @@
 .cz-evolve-call.is-error .cz-evolve-call__dur { color: var(--danger); }
 .cz-evolve-call.is-running .cz-evolve-call__dur { color: var(--warn); }
 
+/* 修复提交：短哈希小胶囊（成功色淡底），点击复制全哈希，图标换成对勾时轻弹一下 */
+.cz-evolve-commit {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px 0 7px;
+  border: 1px solid color-mix(in srgb, var(--dot-running) 30%, var(--border));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--dot-running) 8%, transparent);
+  color: var(--text-2);
+  cursor: pointer;
+  transition: background-color 140ms var(--ease), border-color 140ms var(--ease), color 140ms var(--ease);
+}
+.cz-evolve-commit > .icon { flex: none; color: var(--dot-running); }
+.cz-evolve-commit__hash { font-family: var(--font-mono); font-size: 11px; letter-spacing: .02em; font-variant-numeric: tabular-nums; }
+.cz-evolve-commit:hover { background: color-mix(in srgb, var(--dot-running) 15%, transparent); border-color: color-mix(in srgb, var(--dot-running) 48%, var(--border)); color: var(--text); }
+.cz-evolve-commit.is-copied { color: var(--dot-running); }
+.cz-evolve-commit.is-copied > .icon { animation: cz-evolve-pop 220ms var(--ease-out); }
+@keyframes cz-evolve-pop { from { transform: scale(.6); opacity: .4; } }
+:root[data-motion="reduce"] .cz-evolve-commit.is-copied > .icon { animation: none; }
+
 /* 操作行 */
 .cz-evolve-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .cz-evolve-actions__sp { flex: 1 1 0; }
@@ -395,13 +400,40 @@
   font-size: 12px;
   white-space: nowrap;
   cursor: pointer;
-  transition: background-color 140ms var(--ease), border-color 140ms var(--ease), opacity 140ms var(--ease);
+  transition: background-color 140ms var(--ease), border-color 140ms var(--ease), box-shadow 140ms var(--ease), opacity 140ms var(--ease);
 }
 .cz-evolve-btn:hover:not(:disabled) { background: var(--bg-hover); }
 .cz-evolve-btn:disabled { opacity: .5; cursor: default; }
 .cz-evolve-btn.is-small { height: 24px; padding: 0 9px; font-size: 11px; flex: none; }
 .cz-evolve-btn.is-primary { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
 .cz-evolve-btn.is-primary:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 88%, var(--text)); }
+.cz-evolve-btn.is-bug > .icon { color: var(--danger); transition: color 140ms var(--ease); }
+/* 「解决 bug」悬停：淡红底 + 红描边，呼应图标；禁用时图标一起去饱和 */
+.cz-evolve-btn.is-bug:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 10%, var(--bg-elev));
+  border-color: color-mix(in srgb, var(--danger) 50%, var(--border-strong));
+}
+.cz-evolve-btn.is-bug:disabled > .icon { color: var(--text-3); }
+/* 底栏「优化」悬停：底色加深一档 + 3px 强调色光环 */
+.cz-evolve__foot .cz-evolve-btn.is-primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 84%, var(--text));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 24%, transparent);
+}
+/* 按钮里的数量：小胶囊，等宽数字 */
+.cz-evolve-btn__n {
+  min-width: 18px;
+  height: 16px;
+  padding: 0 5px;
+  margin-left: 1px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text) 9%, transparent);
+  color: var(--text-2);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 16px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
 .cz-evolve-btn.is-danger { color: var(--danger); }
 .cz-evolve-btn.is-danger:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 12%, transparent); }
 
@@ -421,7 +453,9 @@
   padding: 10px 14px;
   border-top: 1px solid var(--border);
 }
-.cz-evolve__foot > .cz-evolve-dim { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.cz-evolve__foot-hint { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--text-3); }
+.cz-evolve__foot-acts { flex: none; display: inline-flex; align-items: center; gap: 8px; }
+.cz-evolve__foot-tip { display: inline-flex; }
 .cz-evolve__notice {
   position: absolute;
   left: 50%;
@@ -509,9 +543,8 @@
   .cz-evolve-obj { padding: 6px 10px; gap: 4px; white-space: nowrap; }
   .cz-evolve-obj__name { flex: 0 1 auto; }
   .cz-evolve-obj__chars, .cz-evolve-obj .cz-evolve-bar { display: none; }
-  .cz-evolve-obj__go { display: none; }
   .cz-evolve-mon__tables { grid-template-columns: minmax(0, 1fr); }
-  .cz-evolve__foot > .cz-evolve-dim { display: none; }
+  .cz-evolve__foot-hint { display: none; }
   .cz-evolve__foot { justify-content: flex-end; }
 }
 @media (max-width: 600px) {

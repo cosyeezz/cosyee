@@ -1,7 +1,11 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+vi.mock('./hello/global.js', () => ({
+  readGlobalInjection: vi.fn(() => ''),
+}));
+import { readGlobalInjection } from './hello/global.js';
 import {
   agentSystemPrompt,
   allowedInPlanMode,
@@ -76,6 +80,15 @@ describe('BUILTIN_AGENTS & agentSystemPrompt', () => {
       expect(sys).toContain('Messages from the agent that launched you');
       expect(sys).toContain('Notes:\n- Use absolute file paths in commands');
     }
+  });
+
+  it('agentSystemPrompt：有全局子代理偏好时以空行追加', () => {
+    const mock = vi.mocked(readGlobalInjection);
+    mock.mockReturnValueOnce('用户全局偏好：\n- 中文回复，简洁');
+    const research = BUILTIN_AGENTS.find((a) => a.name === 'research')!;
+    const sys = agentSystemPrompt(research);
+    expect(mock).toHaveBeenCalledWith('sub');
+    expect(sys.endsWith('\n\n用户全局偏好：\n- 中文回复，简洁')).toBe(true);
   });
 });
 

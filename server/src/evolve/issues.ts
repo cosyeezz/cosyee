@@ -24,6 +24,7 @@ export interface IssueStoreOptions {
   isBuiltinTarget: (t: string) => boolean;
   targetLabel?: (t: EvolveTarget) => string;
   sourceMode?: () => boolean;
+  sourceRepo?: () => string | null;
   /** 是否开启自我优化（写入 summary.enabled，关闭时推送不带 trigger） */
   enabled?: () => boolean;
   targetInfo?: (t: EvolveTarget) => Partial<EvolveTargetSummary>;
@@ -62,6 +63,7 @@ const DAY_MS = 24 * 60 * 60_000;
 const ARCHIVE_EVERY_MS = 60 * 60_000;
 const PERSIST_DEBOUNCE_MS = 200;
 const SUMMARY_THROTTLE_MS = 1000;
+const COMMIT_RE = /^[0-9a-f]{7,40}$/i;
 
 /** 去掉标题里的大小写、路径、数字和空白差异；去完什么都不剩时保留原文，避免不相干的问题并到一起 */
 function normalizeTitle(title: string): string {
@@ -135,6 +137,7 @@ export class IssueStore {
       if (issue.status === 'resolved' || issue.status === 'archived') {
         issue.status = 'open';
         delete issue.changeId;
+        delete issue.fixCommit;
       }
     } else {
       issue = {
@@ -205,6 +208,27 @@ export class IssueStore {
     return done;
   }
 
+  /** bug 模式：把问题标为已解决并记录修复提交哈希；不存在的 id 忽略 */
+  resolveWithCommit(ids: readonly string[], commit: string): EvolveIssue[] {
+    const hash = typeof commit === 'string' ? commit.trim() : '';
+    if (!COMMIT_RE.test(hash)) {
+      throw new Error('提交哈希不合法（需要 7-40 位十六进制字符）');
+    }
+    const done: EvolveIssue[] = [];
+    const seen = new Set<string>();
+    for (const id of ids) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const issue = this.issues.get(id);
+      if (!issue) continue;
+      this.applyStatus(issue, 'resolved');
+      issue.fixCommit = hash;
+      done.push(structuredClone(issue));
+    }
+    if (done.length) this.changed();
+    return done;
+  }
+
   /** 超过 archiveDays 天仍只出现过 1 次的问题归档；返回归档条数 */
   archiveStale(): number {
     this.archivedAt = this.now();
@@ -237,12 +261,14 @@ export class IssueStore {
     targets.sort(
       (a, b) => Number(b.due) - Number(a.due) || Number(b.severe) - Number(a.severe) || b.count - a.count || a.target.localeCompare(b.target),
     );
+    const sourceRepo = this.opts.sourceRepo?.() || undefined;
     return {
       enabled: this.opts.enabled?.() ?? true,
       threshold,
       targets,
       due: targets.filter((t) => t.due).map((t) => t.target),
       sourceMode: this.opts.sourceMode?.() ?? false,
+      ...(sourceRepo ? { sourceRepo } : {}),
     };
   }
 
@@ -324,7 +350,10 @@ export class IssueStore {
     if (status === 'open' && issue.status !== 'open') issue.reopenedAt = this.now();
     issue.status = status;
     if (changeId) issue.changeId = changeId;
-    else if (status === 'open') delete issue.changeId;
+    else if (status === 'open') {
+      delete issue.changeId;
+      delete issue.fixCommit;
+    }
   }
 
   private changed(): void {

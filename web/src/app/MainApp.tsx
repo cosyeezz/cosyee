@@ -67,7 +67,7 @@ import { Composer, type ComposerHandle } from '../ui/composer/Composer';
 import { rewriteEvolve, withLocalCommands } from '../ui/composer/slash';
 import { EvolvePanel } from '../ui/evolve/EvolvePanel';
 import { EvolveToast } from '../ui/evolve/EvolveToast';
-import { evolveCommand, targetLabel } from '../ui/evolve/model';
+import { EVOLVE_COMMAND, targetLabel } from '../ui/evolve/model';
 import { useEvolveFeed } from '../ui/evolve/useEvolveFeed';
 import { PromptPanel } from '../ui/prompt/PromptPanel';
 import { useSessionStream } from './useSessionStream';
@@ -707,19 +707,27 @@ export function MainApp() {
     setConfig(boot?.defaults ?? FALLBACK_CONFIG);
   }, [boot]);
 
-  /** 打开（或沿用）空白新会话，把一段文字填进输入框等用户确认发送；窄屏顺手收起抽屉 */
-  const startInNewSession = useCallback((text: string) => {
-    newSession();
+  /**
+   * 打开（或沿用）空白新会话，把一段文字填进输入框等用户确认发送；窄屏顺手收起抽屉。
+   * 带 dir 时在该目录开一个新的空白会话（「解决 bug」开在源码仓库），与分支到首条消息之前同一个范式。
+   */
+  const startInNewSession = useCallback((text: string, dir?: string) => {
+    if (dir) {
+      autoPick.current = false;
+      setSel((s) => (s && isDraft(s) && samePath(s.cwd, dir) ? s : draftSel(dir)));
+      setOpenSub(null);
+      setConfig(boot?.defaults ?? FALLBACK_CONFIG);
+    } else newSession();
     if (narrow) closeDrawer();
     composerRef.current?.restoreText(text, 'replace');
-  }, [newSession, narrow, closeDrawer]);
+  }, [newSession, narrow, closeDrawer, boot]);
 
   // 自我优化：达阈值圆点 / 轻提示来自服务端推送；面板里发起优化、跳转会话都走已有的新建 / 切换会话
   const evolveFeed = useEvolveFeed();
   const [evolveOpen, setEvolveOpen] = useState<{ target: EvolveTarget | null } | null>(null);
   const openEvolve = useCallback((target: EvolveTarget | null = null) => setEvolveOpen({ target }), []);
   const closeEvolve = useCallback(() => setEvolveOpen(null), []);
-  const launchEvolve = useCallback((target: EvolveTarget) => startInNewSession(evolveCommand(target)), [startInNewSession]);
+  const launchEvolve = useCallback(() => startInNewSession(EVOLVE_COMMAND), [startInNewSession]);
   const toggleEvolve = useCallback(async (enabled: boolean) => {
     try {
       await evolveFeed.setEnabled(enabled);

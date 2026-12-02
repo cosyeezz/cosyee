@@ -57,6 +57,8 @@ import { ControlTracker } from './control.js';
 import { type Announced, changeNotice, gateReason, PLAN_APPROVED_NOTE, stateNote } from './notices.js';
 import { type PromptStore, sanitizeQuestions } from './promptStore.js';
 import type { QueueStore } from './queueStore.js';
+import { captureInputs, changedInputs, type StartInputSource } from './startInputs.js';
+import { readGlobalInjection } from '../hello/global.js';
 import { rtkRewrite } from '../toolkit/rtk.js';
 
 type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
@@ -181,10 +183,8 @@ export interface RunnerInit {
 }
 
 export interface RunnerStartSnapshot {
-  deny: string[];
-  mode: SubagentMode;
-  delegatePrompt: string;
   profileId: string;
+  inputs: Record<string, string>;
 }
 
 export interface AgentDefaults {
@@ -351,10 +351,17 @@ export function buildArgs(
   /**
    * delegate：是否注册 cosyee MCP；
    * delegatePrompt：追加到系统提示词的委派使用约定（空串 = 不追加；缺省时若 delegate 为 true 则用全部核心类型的指引）；
+   * globalPrompt：追加到系统提示词的用户全局注入片段（空串或未传 = 不追加）；
    * settingsFile：settings 含密钥时把它写进私有文件，返回路径代替命令行里的 JSON；
    * pluginDir：Cosyee 生成的 Claude 插件目录（内置浏览器的 skill）
    */
-  opts: { delegate?: boolean; delegatePrompt?: string; settingsFile?: (settings: Record<string, unknown>) => string; pluginDir?: string | null } = {},
+  opts: {
+    delegate?: boolean;
+    delegatePrompt?: string;
+    globalPrompt?: string;
+    settingsFile?: (settings: Record<string, unknown>) => string;
+    pluginDir?: string | null;
+  } = {},
 ): string[] {
   const prompt = opts.delegatePrompt !== undefined ? opts.delegatePrompt : opts.delegate ? delegatePrompt(new Set(DELEGATE_CORE_AGENTS)) : '';
   const args = [
@@ -376,7 +383,7 @@ export function buildArgs(
     '--model', config.model,
     '--effort', config.effort,
     // 每次启动都要带：--resume 不会沿用上次进程的追加提示词
-    '--append-system-prompt', prompt ? `${PATH_PROMPT} ${prompt}` : PATH_PROMPT,
+    '--append-system-prompt', [PATH_PROMPT, prompt, opts.globalPrompt].filter(Boolean).join(' '),
   ];
   if (opts.pluginDir) args.push('--plugin-dir', opts.pluginDir);
   if (opts.delegate) args.push('--mcp-config', JSON.stringify({ mcpServers: { [MCP_SERVER]: { type: 'sdk', name: MCP_SERVER } } }));
@@ -519,6 +526,10 @@ export class Runner {
   private _profileId: string | null = null;
   private _startProfileId: string | null = null;
   private _startSnapshot: RunnerStartSnapshot | null = null;
+  /** 本进程启动时的基线 deny、子代理模式与委派提示（供 liveDisabled / E6 / 变更通知使用） */
+  private startBaseDeny: string[] = [];
+  private startMode: SubagentMode = 'native';
+  private startDelegatePrompt = '';
   private _wireTools: Set<string> | null = null;
   /** 本进程当前实际生效的基线 deny（不含 subagent 互斥补齐）、模式与禁用智能体 */
   private liveBaseDeny: string[] = [];
@@ -631,9 +642,9 @@ export class Runner {
     return this._startProfileId;
   }
 
-  /** 本进程启动时的工具 / 子代理快照（未启动为 null） */
+  /** 本进程启动时的工具 / 子代理与全局注入快照（未启动为 null） */
   get startSnapshot(): RunnerStartSnapshot | null {
-    return this._startSnapshot ? { ...this._startSnapshot, deny: [...this._startSnapshot.deny] } : null;
+    return this._startSnapshot ? { ...this._startSnapshot, inputs: { ...this._startSnapshot.inputs } } : null;
   }
 
   /** 本进程最近一次 system/init.tools 报告的工具集合（收到 init 前为 null） */
@@ -646,7 +657,7 @@ export class Runner {
     return this._compactedAt;
   }
 
-  /** 本进程最近一次运行中变更（liveApply）的时间戳（ms，未发生过为 0） */
+  /** 本进程最近一次运行中变更（liveApply / 外部启动输入变更）的时间戳（ms，未发生过为 0） */
   get liveChangedAt(): number {
     return this._liveChangedAt;
   }
@@ -654,7 +665,7 @@ export class Runner {
   /** 本进程运行中被停用、但定义仍在 wire 上占上下文的工具名（实时生效后、重建进程前） */
   get liveDisabled(): string[] {
     if (!this._startSnapshot) return [];
-    const startToolDeny = new Set(splitBaseDeny(this._startSnapshot.deny).tools);
+    const startToolDeny = new Set(splitBaseDeny(this.startBaseDeny).tools);
     const liveTools = splitBaseDeny(this.liveBaseDeny).tools;
     return liveTools.filter(
       (t) =>
@@ -663,14 +674,24 @@ export class Runner {
     );
   }
 
-  /** 当前目标配置与启动快照不同，等下一次压缩完成且会话空闲时需重建进程 */
+  private startInputSources(): StartInputSource[] {
+    return [
+      { key: 'mode', read: () => this.desiredMode },
+      { key: 'delegatePrompt', read: () => this.desiredDelegatePrompt },
+      { key: 'deny', read: () => JSON.stringify([...new Set(this.desiredBaseDeny)].sort()) },
+      { key: 'globalMain', read: () => readGlobalInjection('main') },
+    ];
+  }
+
+  /** 当前目标配置或全局注入与启动快照不同，等下一次压缩完成且会话空闲时需重建进程 */
   get resetPending(): boolean {
     if (!this._startSnapshot) return false;
-    return (
-      this.desiredMode !== this._startSnapshot.mode ||
-      this.desiredDelegatePrompt !== this._startSnapshot.delegatePrompt ||
-      !sameStringSet(this.desiredBaseDeny, this._startSnapshot.deny)
-    );
+    return changedInputs(this.startInputSources(), this._startSnapshot.inputs).length > 0;
+  }
+
+  /** 外部启动输入（如全局注入文件）变更时调用：若与启动快照不同则刷新变更时间戳，等待下次压缩后重建进程 */
+  markInputsChanged(): void {
+    if (this.resetPending) this._liveChangedAt = this.now();
   }
 
   /** 是否满足重建进程的安全条件：进程存活、空闲、无排队/注入消息、无待回应请求、无任何后台任务（含常驻任务） */
@@ -786,7 +807,7 @@ export class Runner {
       mode: this.liveMode,
       deny: tools,
       disabledAgents: [...this.liveDisabledAgents],
-      delegatePromptSent: !!this._startSnapshot?.delegatePrompt,
+      delegatePromptSent: !!(this._startSnapshot && this.startDelegatePrompt),
     };
   }
 
@@ -814,7 +835,7 @@ export class Runner {
     this.desiredDelegatePrompt = this.currentDelegatePrompt(desiredMode);
 
     // E6：已启动的进程不切换子代理模式（另一侧工具启动时被 deny，运行中回不到 wire）
-    const nextMode = this._startSnapshot ? this._startSnapshot.mode : desiredMode;
+    const nextMode = this._startSnapshot ? this.startMode : desiredMode;
     const { agents: denyAgents } = splitBaseDeny(cleanBase);
     const nextDisabledAgents = this.disabledAgents
       ? [...this.disabledAgents(nextMode)]
@@ -986,12 +1007,17 @@ export class Runner {
     const baseDeny = (perms.deny ?? []).filter((n) => n !== REQUEST_COMPACTION_TOOL_NAME);
     const startMode = this.effectiveSubagent(baseDeny);
     const startDelegatePrompt = this.currentDelegatePrompt(startMode);
+    const startGlobalPrompt = readGlobalInjection('main');
     const { agents: startAgents } = splitBaseDeny(baseDeny);
+    this.startBaseDeny = [...baseDeny];
+    this.startMode = startMode;
+    this.startDelegatePrompt = startDelegatePrompt;
+    this.desiredBaseDeny = [...baseDeny];
+    this.desiredMode = startMode;
+    this.desiredDelegatePrompt = startDelegatePrompt;
     this._startSnapshot = {
-      deny: [...baseDeny],
-      mode: startMode,
-      delegatePrompt: startDelegatePrompt,
       profileId: startProfileId ?? '',
+      inputs: captureInputs(this.startInputSources()),
     };
     this._wireTools = null;
     this.liveBaseDeny = [...baseDeny];
@@ -1001,9 +1027,6 @@ export class Runner {
       : startMode === 'native'
         ? startAgents
         : [];
-    this.desiredBaseDeny = [...baseDeny];
-    this.desiredMode = startMode;
-    this.desiredDelegatePrompt = startDelegatePrompt;
     this._liveChangedAt = 0;
     this._compactedAt = 0;
     if (!this.getAnnounced()) this.setAnnounced(this.currentAnnounced());
@@ -1023,9 +1046,15 @@ export class Runner {
     try {
       pluginDir = this.initArgs.pluginDir?.() ?? null;
     } catch { /* 插件生成失败：不带，不影响启动 */ }
+    // Windows 下 .cmd/.bat 经 cmd.exe 转发，换行会截断命令行（同 claudeBackend.ts）
+    const globalPromptForArgs =
+      process.platform === 'win32' && /\.(cmd|bat)$/i.test(this.claudePath)
+        ? startGlobalPrompt.replace(/[\r\n]+/g, ' ')
+        : startGlobalPrompt;
     const args = buildArgs(this.sessionId, this.initArgs.isNew, this.applied, settings, {
       delegate,
       delegatePrompt: startDelegatePrompt,
+      globalPrompt: globalPromptForArgs,
       settingsFile,
       pluginDir,
     });
@@ -1551,7 +1580,7 @@ export class Runner {
       if (prev) {
         const notice = changeNotice(prev, cur, {
           wireTools: this._wireTools,
-          delegatePrompt: this._startSnapshot.delegatePrompt
+          delegatePrompt: this.startDelegatePrompt
             ? ''
             : delegatePrompt(this.enabledDelegateCoreAgents(), this.mcp?.guidance, { reportIssue: this.evolveEnabled }),
         });

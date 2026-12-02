@@ -1,11 +1,12 @@
-// 问题行：折叠态一行（严重圆点、标题、类型、×N、时间、层级），展开显示证据 / 建议 / 操作。
-import { useEffect, useId, useRef } from 'react';
+// 问题行：折叠态一行（严重圆点、标题、类型、×N、时间、层级；已修复的带修复提交短哈希），展开显示证据 / 建议 / 操作。
+import { useEffect, useId, useRef, useState } from 'react';
 import type { EvolveIssue, IssueLayer, IssueStatus } from '@cosyee/shared';
+import { copyText } from '../../core/browser';
 import { Icon } from '../icons/Icon';
 import { canAnimate, reducedMotion } from '../motion/reduced';
 import { Chevron, Reveal } from '../context/Fold';
 import { formatAbsoluteTime, formatRelativeTime } from '../sidebar/formatTime';
-import { fmtMs, KIND_LABEL, LAYER_LABEL, LAYER_ORDER } from './model';
+import { fmtMs, KIND_LABEL, LAYER_LABEL, LAYER_ORDER, shortHash } from './model';
 
 /** 次数：变化时（首次挂载除外）轻轻跳一下 1 → 1.15 → 1 */
 export function Count({ value, className }: { value: number; className?: string }) {
@@ -37,10 +38,40 @@ export interface IssueRowProps {
   onStatus: (status: IssueStatus) => void;
   onLayer: (layer: IssueLayer) => void;
   onJump: (sessionId: string) => void;
-  onCopyTask: () => void;
+  /** 复制失败等需要告诉用户的短提示 */
+  onNotice?: (msg: string) => void;
 }
 
-export function IssueRow({ issue, expanded, onToggle, fresh, leaving, busy, onStatus, onLayer, onJump, onCopyTask }: IssueRowProps) {
+/** 修复提交：短哈希小胶囊，悬停看全哈希，点击复制全哈希（图标短暂变成对勾） */
+function FixCommit({ hash, onNotice }: { hash: string; onNotice?: (msg: string) => void }) {
+  const [copied, setCopied] = useState(false);
+  const timer = useRef<number>(0);
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+  const copy = async () => {
+    const ok = await copyText(hash);
+    if (!ok) {
+      onNotice?.('复制失败，请手动选择文字');
+      return;
+    }
+    setCopied(true);
+    window.clearTimeout(timer.current);
+    timer.current = window.setTimeout(() => setCopied(false), 1400);
+  };
+  return (
+    <button
+      type="button"
+      className={`cz-evolve-commit${copied ? ' is-copied' : ''}`}
+      title={`修复提交 ${hash}（点击复制）`}
+      aria-label={copied ? '已复制修复提交' : `复制修复提交 ${hash}`}
+      onClick={() => void copy()}
+    >
+      <Icon name={copied ? 'check' : 'commit'} size={12} />
+      <span className="cz-evolve-commit__hash">{shortHash(hash)}</span>
+    </button>
+  );
+}
+
+export function IssueRow({ issue, expanded, onToggle, fresh, leaving, busy, onStatus, onLayer, onJump, onNotice }: IssueRowProps) {
   const bodyId = useId();
   const now = Date.now();
   const closed = issue.status === 'ignored' || issue.status === 'resolved';
@@ -72,15 +103,21 @@ export function IssueRow({ issue, expanded, onToggle, fresh, leaving, busy, onSt
               ×<Count value={issue.count} />
             </span>
           </button>
-          {issue.layer === 'code' && (
-            <button type="button" className="cz-evolve-btn is-small" onClick={onCopyTask} title="复制一段任务描述，交给开发者或另开会话处理源码">
-              <Icon name="copy" size={12} />
-              复制为任务
-            </button>
+          {/* 已解决的行都留同宽的提交位（没有提交时留空），右侧「×N」计数才能上下对齐 */}
+          {issue.status === 'resolved' && (
+            <span className="cz-evolve-issue__commit">
+              {issue.fixCommit && <FixCommit hash={issue.fixCommit} onNotice={onNotice} />}
+            </span>
           )}
         </div>
         <Reveal open={expanded} id={bodyId}>
           <div className="cz-evolve-issue__body">
+            {issue.status === 'resolved' && issue.fixCommit && (
+              <div className="cz-evolve-block">
+                <div className="cz-evolve-block__k">修复提交</div>
+                <div className="cz-evolve-block__v is-mono">{issue.fixCommit}</div>
+              </div>
+            )}
             {issue.suggestion && (
               <div className="cz-evolve-block">
                 <div className="cz-evolve-block__k">建议</div>

@@ -342,8 +342,8 @@ export function buildClaudeDelegateArgs(
   const { model, effort } = resolveClaudeDelegateParams(o);
   if (model) args.push('--model', model);
   if (effort) args.push('--effort', effort);
-  if (!o.sessionId && o.systemPrompt) {
-    // Windows 下 .cmd/.bat 经 cmd.exe 转发，换行会截断命令行
+  if (o.systemPrompt) {
+    // 续聊也要带：--resume 不会沿用上次进程的追加提示词；Windows 下 .cmd/.bat 经 cmd.exe 转发，换行会截断命令行
     const sp = isWin && /\.(cmd|bat)$/i.test(claudePath) ? o.systemPrompt.replace(/[\r\n]+/g, ' ') : o.systemPrompt;
     args.push('--append-system-prompt', sp);
   }

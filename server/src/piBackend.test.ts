@@ -275,15 +275,22 @@ describe('PiBackend 委派', () => {
     expect(piRunArgs({ dir: '/d', sessionId: 's', provider: 'prov', model: null, level: null, promptFile: null, offline: true })).not.toContain('--provider');
   });
 
-  it('续聊：同一会话 id、沿用模型；只读也给全部工具；提示词文件复用', async () => {
+  it('续聊：同一会话 id、沿用模型；只读也给全部工具；带新提示时重写提示词文件', async () => {
     const f = fakePi(scriptedTurn());
     const be = new PiBackend({ resolve: () => INFO, accounts: accounts(), spawn: f.spawn, kill: f.kill });
-    const first = await be.run(runOpts({ defaults: { model: 'm-think', effort: 'low' } as any }));
-    const second = await be.run(runOpts({ sessionId: first.sessionId, accountId: 'p1', readOnly: true, prompt: '继续' }));
+    const first = await be.run(runOpts({ systemPrompt: '旧系统提示', defaults: { model: 'm-think', effort: 'low' } as any }));
+    const firstPf = f.spawned.at(-1)!.args[f.spawned.at(-1)!.args.indexOf('--append-system-prompt') + 1]!;
+    expect(fs.readFileSync(firstPf, 'utf8')).toContain('旧系统提示');
+    const second = await be.run(runOpts({ sessionId: first.sessionId, accountId: 'p1', readOnly: true, prompt: '继续', systemPrompt: '新系统提示' }));
     expect(second.sessionId).toBe(first.sessionId);
     const args = f.spawned.at(-1)!.args;
     expect(args).toEqual(expect.arrayContaining(['--session-id', first.sessionId, '--model', 'm-think', '--thinking', 'low']));
     expect(args[args.indexOf('--tools') + 1]).toMatch(/^read,grep,find,ls,bash,edit,write/);
+    const secondPf = args[args.indexOf('--append-system-prompt') + 1]!;
+    expect(secondPf).toBe(firstPf);
+    const secondContent = fs.readFileSync(secondPf, 'utf8');
+    expect(secondContent).toContain('新系统提示');
+    expect(secondContent).not.toContain('旧系统提示');
     // 续聊不再读模型列表
     expect(f.spawned).toHaveLength(3);
   });

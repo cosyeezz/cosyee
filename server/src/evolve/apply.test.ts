@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { setSourceRepo } from '../skillAssets.js';
+import { encodeCwd } from '../paths.js';
 import {
   EvolveValidationError,
   applyChanges,
@@ -11,10 +12,21 @@ import {
   listForCli,
   mergeUpstream,
   promote,
+  readFileInfo,
   revertChange,
 } from './apply.js';
 import { IssueStore } from './issues.js';
-import { builtinTargets, isBuiltinTarget, targetFiles, targetOfFile } from './targets.js';
+import { readCurated } from './memoryScan.js';
+import {
+  GLOBAL_LIMIT,
+  HELLO_INDEX_LIMIT,
+  HELLO_LEAF_LIMIT,
+  memoryDirs,
+  resolveEvolveFile,
+  setWorkspaceSource,
+  workspaceByKey,
+} from './roots.js';
+import { REPORT_ISSUE_TOOL, builtinTargets, isBuiltinTarget, targetFiles, targetLabel, targetOfFile } from './targets.js';
 import { pendingUpstream, setUserAssetsRoot, syncUserAssets } from './userAssets.js';
 
 let tmp: string;
@@ -95,6 +107,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   await issues.flush();
+  setWorkspaceSource(null);
   setUserAssetsRoot(null);
   setSourceRepo(null);
   fs.rmSync(tmp, { recursive: true, force: true });
@@ -414,5 +427,386 @@ describe('revertChange / mergeUpstream / promote', () => {
 
     setSourceRepo(null);
     expect(() => promote('browser/SKILL.md')).toThrow(/源码模式/);
+  });
+});
+
+describe('多根路径模型与新对象（global / hello / memory）', () => {
+  let wsDir: string;
+  let wsKey: string;
+  let claudeHomeDir: string;
+  let subagentRootDir: string;
+  let origClaudeDir: string | undefined;
+  let origSubagentDir: string | undefined;
+
+  beforeEach(() => {
+    wsDir = path.join(tmp, 'ws-alpha');
+    fs.mkdirSync(wsDir, { recursive: true });
+    wsKey = encodeCwd(wsDir);
+    setWorkspaceSource(() => [{ path: wsDir, name: 'alpha' }]);
+
+    claudeHomeDir = path.join(tmp, 'claude-home');
+    subagentRootDir = path.join(tmp, 'claude-subagents');
+    origClaudeDir = process.env.CLAUDE_CONFIG_DIR;
+    origSubagentDir = process.env.COSYEE_SUBAGENT_ACCOUNTS_DIR;
+    process.env.CLAUDE_CONFIG_DIR = claudeHomeDir;
+    process.env.COSYEE_SUBAGENT_ACCOUNTS_DIR = subagentRootDir;
+  });
+
+  afterEach(() => {
+    if (origClaudeDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = origClaudeDir;
+    if (origSubagentDir === undefined) delete process.env.COSYEE_SUBAGENT_ACCOUNTS_DIR;
+    else process.env.COSYEE_SUBAGENT_ACCOUNTS_DIR = origSubagentDir;
+  });
+
+  it('targets 白名单、标签、文件映射与 REPORT_ISSUE_TOOL 描述', () => {
+    const ids = builtinTargets().map((t) => t.target);
+    expect(ids).toContain('global:injection');
+    expect(ids.some((id) => id.startsWith('hello:') || id.startsWith('memory:'))).toBe(false);
+
+    expect(isBuiltinTarget('global:injection')).toBe(true);
+    expect(isBuiltinTarget(`hello:${wsKey}`)).toBe(true);
+    expect(isBuiltinTarget(`memory:${wsKey}`)).toBe(true);
+    expect(isBuiltinTarget('hello:unregistered-ws')).toBe(false);
+    expect(isBuiltinTarget('memory:unregistered-ws')).toBe(false);
+
+    expect(targetOfFile('hello/global.md')).toBe('global:injection');
+    expect(targetFiles('global:injection')).toEqual(['hello/global.md']);
+    expect(targetLabel('global:injection')).toBe('全局注入');
+    expect(targetLabel(`hello:${wsKey}`)).toBe('项目知识: alpha');
+    expect(targetLabel(`memory:${wsKey}`)).toBe('记忆收件箱: alpha');
+
+    // REPORT_ISSUE_TOOL 描述含 hello:<workspace> 且不写品牌名
+    const targetDesc = REPORT_ISSUE_TOOL.inputSchema.properties?.target?.description ?? '';
+    expect(targetDesc).toContain('hello:<workspace>');
+    expect(targetDesc).not.toMatch(/Cosyee/);
+
+    // workspaceByKey 命中多个相同 key 时拒绝
+    setWorkspaceSource(() => [
+      { path: 'F:\\a-b', name: 'one' },
+      { path: 'F:\\a\\b', name: 'two' },
+    ]);
+    expect(workspaceByKey(encodeCwd('F:\\a-b'))).toBeNull();
+  });
+
+  it('拒绝越权路径（..、绝对路径、反斜杠、隐藏段、非 .md）与未登记 wsKey', () => {
+    const badPaths = [
+      `@hello/${wsKey}/../secret.md`,
+      `@hello/${wsKey}/a/../b.md`,
+      `@hello/${wsKey}//etc/passwd.md`,
+      `@hello/${wsKey}/C:/evil.md`,
+      `@hello/${wsKey}/a\\b.md`,
+      `@hello/${wsKey}/.hidden.md`,
+      `@hello/${wsKey}/index.txt`,
+      `@hello/${wsKey}/run.js`,
+      `@hello/unknown-ws/index.md`,
+      `@memory/${wsKey}/main/../secret.md`,
+      `@memory/${wsKey}/main//abs.md`,
+      `@memory/${wsKey}/main/data.json`,
+      `@memory/${wsKey}/../MEMORY.md`,
+      `@memory/${wsKey}/bad acct/MEMORY.md`,
+      `@memory/unknown-ws/main/MEMORY.md`,
+      `@other/${wsKey}/a.md`,
+    ];
+    for (const p of badPaths) {
+      expect(resolveEvolveFile(p), `should reject ${p}`).toBeNull();
+      expect(() =>
+        applyChanges({ files: [{ file: p, before: '', after: 'x' }], reasons: ['bad'], issueIds: [] }, issues, { changesDir }),
+      ).toThrow(/白名单/);
+    }
+  });
+
+  it('global:injection 硬 300 字校验与禁止删除', () => {
+    write(userFile('hello/global.md'), '## 偏好\n- [主子] 中文\n');
+    const info = readFileInfo('hello/global.md');
+    expect(info).toMatchObject({ target: 'global:injection', charLimit: GLOBAL_LIMIT, factoryChars: 0 });
+
+    const before = fs.readFileSync(userFile('hello/global.md'), 'utf8');
+    const okText = '## 偏好\n' + '好'.repeat(GLOBAL_LIMIT - 6);
+    expect([...okText].length).toBe(GLOBAL_LIMIT);
+    const chg = applyChanges(
+      { files: [{ file: 'hello/global.md', before, after: okText }], reasons: ['更新偏好'], issueIds: [] },
+      issues,
+      { changesDir, now: () => now },
+    );
+    expect(fs.readFileSync(userFile('hello/global.md'), 'utf8')).toBe(okText);
+
+    const tooLong = '好'.repeat(GLOBAL_LIMIT + 1);
+    expect(() =>
+      applyChanges(
+        { files: [{ file: 'hello/global.md', before: okText, after: tooLong }], reasons: ['超长'], issueIds: [] },
+        issues,
+        { changesDir },
+      ),
+    ).toThrow(/字数超出上限/);
+    expect(fs.readFileSync(userFile('hello/global.md'), 'utf8')).toBe(okText);
+
+    // 不允许删除 assets 根文件
+    expect(() =>
+      applyChanges(
+        { files: [{ file: 'hello/global.md', before: okText, after: '', delete: true }], reasons: ['删'], issueIds: [] },
+        issues,
+        { changesDir },
+      ),
+    ).toThrow(/不允许删除/);
+
+    // 回退还原
+    revertChange(chg.id, issues, { changesDir, now: () => now + 1000 });
+    expect(fs.readFileSync(userFile('hello/global.md'), 'utf8')).toBe(before);
+  });
+
+  it('@hello 支持创建 / 修改 / 删除 / 回退与 index(300) / leaf(1500) 预算', () => {
+    const idxFile = `@hello/${wsKey}/index.md`;
+    const subIdxFile = `@hello/${wsKey}/auth/index.md`;
+    const leafFile = `@hello/${wsKey}/auth/oauth.md`;
+
+    // index 超 300 字拒绝
+    expect(() =>
+      applyChanges(
+        { files: [{ file: idxFile, before: '', after: '字'.repeat(HELLO_INDEX_LIMIT + 1) }], reasons: ['init'], issueIds: [] },
+        issues,
+        { changesDir },
+      ),
+    ).toThrow(/字数超出上限/);
+
+    // leaf 超 1500 字拒绝
+    expect(() =>
+      applyChanges(
+        { files: [{ file: leafFile, before: '', after: '字'.repeat(HELLO_LEAF_LIMIT + 1) }], reasons: ['init'], issueIds: [] },
+        issues,
+        { changesDir },
+      ),
+    ).toThrow(/字数超出上限/);
+
+    // 创建 index + sub-index + leaf
+    const createChg = applyChanges(
+      {
+        files: [
+          { file: idxFile, before: '', after: '- auth: 认证流程\n' },
+          { file: subIdxFile, before: '', after: '- oauth: 授权回调 → oauth.md\n' },
+          { file: leafFile, before: '', after: '## 概要\nOAuth 入口\n' },
+        ],
+        reasons: ['初始化 hello'],
+        issueIds: [],
+      },
+      issues,
+      { changesDir, now: () => now },
+    );
+    expect(createChg.files.every((f) => f.created === true)).toBe(true);
+    expect(targetFiles(`hello:${wsKey}`)).toEqual([subIdxFile, leafFile, idxFile]);
+    expect(listForCli(issues, `hello:${wsKey}`).files.map((f) => f.file)).toEqual([subIdxFile, leafFile, idxFile]);
+
+    // 删除 leaf（after 非空被拒）
+    expect(() =>
+      applyChanges(
+        { files: [{ file: leafFile, before: '## 概要\nOAuth 入口\n', after: 'non-empty', delete: true }], reasons: ['del'], issueIds: [] },
+        issues,
+        { changesDir },
+      ),
+    ).toThrow(/after 必须为空/);
+
+    // 合法删除 leaf
+    const delChg = applyChanges(
+      { files: [{ file: leafFile, before: '## 概要\nOAuth 入口\n', after: '', delete: true }], reasons: ['del'], issueIds: [] },
+      issues,
+      { changesDir, now: () => now + 1000 },
+    );
+    expect(delChg.files[0]).toMatchObject({ file: leafFile, delete: true, after: '' });
+    const leafAbs = path.join(wsDir, 'docs', 'hello', 'auth', 'oauth.md');
+    expect(fs.existsSync(leafAbs)).toBe(false);
+
+    // 回退删除 → 按 before 重建
+    revertChange(delChg.id, issues, { changesDir, now: () => now + 2000 });
+    expect(fs.readFileSync(leafAbs, 'utf8')).toBe('## 概要\nOAuth 入口\n');
+
+    // 回退创建 → 删除新建文件
+    revertChange(createChg.id, issues, { changesDir, now: () => now + 3000 });
+    expect(fs.existsSync(leafAbs)).toBe(false);
+    expect(fs.existsSync(path.join(wsDir, 'docs', 'hello', 'index.md'))).toBe(false);
+  });
+
+  it('@memory 只减不增、禁止新建非 MEMORY.md、删除回退与 markCurated 写入', () => {
+    const mainMemDir = path.join(claudeHomeDir, 'projects', wsKey, 'memory');
+    const subMemDir = path.join(subagentRootDir, 'acc1', 'projects', wsKey, 'memory');
+    write(path.join(mainMemDir, 'note.md'), '这是一条较长的历史记忆内容，待整理分流。\n');
+    write(path.join(subMemDir, 'sub.md'), '委派账号里的临时记录。\n');
+
+    expect(targetFiles(`memory:${wsKey}`)).toEqual([
+      `@memory/${wsKey}/main/note.md`,
+      `@memory/${wsKey}/acc1/sub.md`,
+    ]);
+
+    const noteFile = `@memory/${wsKey}/main/note.md`;
+    const noteBefore = '这是一条较长的历史记忆内容，待整理分流。\n';
+    const stateFile = path.join(path.dirname(changesDir), 'memory-state.json');
+
+    // 增字拒绝，且不写 memory-state.json
+    expect(() =>
+      applyChanges(
+        { files: [{ file: noteFile, before: noteBefore, after: `${noteBefore}再加一点内容\n` }], reasons: ['grow'], issueIds: [] },
+        issues,
+        { changesDir, now: () => now },
+      ),
+    ).toThrow(/只减不增/);
+    expect(readCurated(stateFile)).toEqual({});
+
+    // 新建 MEMORY.md 之外的新文件被拒
+    expect(() =>
+      applyChanges(
+        { files: [{ file: `@memory/${wsKey}/main/new_topic.md`, before: '', after: 'new\n' }], reasons: ['create'], issueIds: [] },
+        issues,
+        { changesDir },
+      ),
+    ).toThrow(/不允许新建/);
+
+    // 减字通过并写入 markCurated
+    const shrinkChg = applyChanges(
+      { files: [{ file: noteFile, before: noteBefore, after: '精简后。\n' }], reasons: ['精简'], issueIds: [] },
+      issues,
+      { changesDir, now: () => now + 500 },
+    );
+    expect(fs.readFileSync(path.join(mainMemDir, 'note.md'), 'utf8')).toBe('精简后。\n');
+    expect(readCurated(stateFile)[wsKey]).toBe(now + 500);
+
+    // 删除 subagent 账号里的记忆条目并回退
+    const subFile = `@memory/${wsKey}/acc1/sub.md`;
+    const delChg = applyChanges(
+      { files: [{ file: subFile, before: '委派账号里的临时记录。\n', after: '', delete: true }], reasons: ['清理'], issueIds: [] },
+      issues,
+      { changesDir, now: () => now + 1000 },
+    );
+    expect(fs.existsSync(path.join(subMemDir, 'sub.md'))).toBe(false);
+    expect(readCurated(stateFile)[wsKey]).toBe(now + 1000);
+
+    revertChange(delChg.id, issues, { changesDir, now: () => now + 1500 });
+    expect(fs.readFileSync(path.join(subMemDir, 'sub.md'), 'utf8')).toBe('委派账号里的临时记录。\n');
+
+    // 新建 MEMORY.md 允许，回退删除
+    const memIdx = `@memory/${wsKey}/main/MEMORY.md`;
+    const mkIdx = applyChanges(
+      { files: [{ file: memIdx, before: '', after: '- note.md\n' }], reasons: ['index'], issueIds: [] },
+      issues,
+      { changesDir, now: () => now + 2000 },
+    );
+    expect(mkIdx.files[0]?.created).toBe(true);
+    expect(fs.readFileSync(path.join(mainMemDir, 'MEMORY.md'), 'utf8')).toBe('- note.md\n');
+    revertChange(mkIdx.id, issues, { changesDir, now: () => now + 2500 });
+    expect(fs.existsSync(path.join(mainMemDir, 'MEMORY.md'))).toBe(false);
+
+    // 回退减字变更
+    revertChange(shrinkChg.id, issues, { changesDir, now: () => now + 3000 });
+    expect(fs.readFileSync(path.join(mainMemDir, 'note.md'), 'utf8')).toBe(noteBefore);
+  });
+
+  it('memoryDirs 归并同 git-common-dir 的 worktree workspace', () => {
+    const mainRepo = path.join(tmp, 'git-main');
+    const wtRepo = path.join(tmp, 'git-wt');
+    fs.mkdirSync(mainRepo, { recursive: true });
+    const git = (args: string[], cwd: string) =>
+      spawnSync('git', args, { cwd, encoding: 'utf8', windowsHide: true });
+    if (git(['init'], mainRepo).status !== 0) return;
+    git(['config', 'user.email', 'test@example.com'], mainRepo);
+    git(['config', 'user.name', 'Test'], mainRepo);
+    write(path.join(mainRepo, 'README.md'), 'hi\n');
+    git(['add', 'README.md'], mainRepo);
+    if (git(['commit', '-m', 'init'], mainRepo).status !== 0) return;
+    if (git(['worktree', 'add', '-b', 'wt-branch', wtRepo], mainRepo).status !== 0) return;
+
+    const mainKey = encodeCwd(mainRepo);
+    const wtKey = encodeCwd(wtRepo);
+    setWorkspaceSource(() => [
+      { path: mainRepo, name: 'main' },
+      { path: wtRepo, name: 'wt' },
+    ]);
+
+    const mainMem = path.join(claudeHomeDir, 'projects', mainKey, 'memory');
+    const wtMem = path.join(claudeHomeDir, 'projects', wtKey, 'memory');
+    write(path.join(mainMem, 'a.md'), 'main note\n');
+    write(path.join(wtMem, 'b.md'), 'wt note\n');
+
+    const dirs = memoryDirs(mainRepo);
+    expect(dirs.map((d) => d.wsKey)).toEqual([mainKey, wtKey]);
+    expect(targetFiles(`memory:${mainKey}`)).toEqual([
+      `@memory/${mainKey}/main/a.md`,
+      `@memory/${wtKey}/main/b.md`,
+    ]);
+
+    // listForCli 无 target 时返回 workspaces，且 worktree 归并到主仓库那条
+    write(path.join(mainRepo, 'docs', 'hello', 'index.md'), '- core: 入口\n');
+    const allList = listForCli(issues);
+    expect(allList.workspaces).toEqual([
+      {
+        wsKey: mainKey,
+        name: 'main',
+        path: mainRepo,
+        hasHello: true,
+        memoryFiles: 2,
+      },
+    ]);
+    // 指定 target 时不附带 workspaces
+    expect(listForCli(issues, `memory:${mainKey}`).workspaces).toBeUndefined();
+  });
+
+  it('内置 skill 项目分节 <skillDir>/projects/<wsKey>.md 支持建删/回退/1500字预算，且不被 syncUserAssets 清除', () => {
+    const secFile = `browser/projects/${wsKey}.md`;
+
+    // 未登记 wsKey 或非 .md 或多层子路径被拒
+    expect(resolveEvolveFile('browser/projects/unregistered-ws.md')).toBeNull();
+    expect(resolveEvolveFile(`browser/projects/${wsKey}.txt`)).toBeNull();
+    expect(resolveEvolveFile(`browser/projects/sub/${wsKey}.md`)).toBeNull();
+
+    const resolved = resolveEvolveFile(secFile);
+    expect(resolved).toMatchObject({
+      kind: 'assets',
+      target: 'skill:cosyee:browser',
+      wsKey,
+      budget: { maxChars: HELLO_LEAF_LIMIT, factory: false },
+      allowCreate: true,
+      allowDelete: true,
+    });
+
+    // 超 1500 字拒绝
+    expect(() =>
+      applyChanges(
+        { files: [{ file: secFile, before: '', after: '字'.repeat(HELLO_LEAF_LIMIT + 1) }], reasons: ['too long'], issueIds: [] },
+        issues,
+        { changesDir },
+      ),
+    ).toThrow(/字数超出上限/);
+
+    // 创建成功
+    const createChg = applyChanges(
+      { files: [{ file: secFile, before: '', after: '本项目本地端口 5173。\n' }], reasons: ['新增项目分节'], issueIds: [] },
+      issues,
+      { changesDir, now: () => now },
+    );
+    expect(createChg.files[0]?.created).toBe(true);
+    expect(fs.readFileSync(userFile(secFile), 'utf8')).toBe('本项目本地端口 5173。\n');
+    expect(readFileInfo(secFile)).toMatchObject({
+      target: 'skill:cosyee:browser',
+      charLimit: HELLO_LEAF_LIMIT,
+      factoryChars: 0,
+    });
+
+    // syncUserAssets 不会把用户独有的项目分节当作「出厂已移除」删掉或标记
+    const syncRep = syncUserAssets('browser');
+    expect(syncRep.removed).toEqual([]);
+    expect(syncRep.pending).toEqual([]);
+    expect(fs.readFileSync(userFile(secFile), 'utf8')).toBe('本项目本地端口 5173。\n');
+
+    // 删除与回退删除
+    const delChg = applyChanges(
+      { files: [{ file: secFile, before: '本项目本地端口 5173。\n', after: '', delete: true }], reasons: ['删分节'], issueIds: [] },
+      issues,
+      { changesDir, now: () => now + 1000 },
+    );
+    expect(fs.existsSync(userFile(secFile))).toBe(false);
+
+    revertChange(delChg.id, issues, { changesDir, now: () => now + 2000 });
+    expect(fs.readFileSync(userFile(secFile), 'utf8')).toBe('本项目本地端口 5173。\n');
+
+    // 回退创建 → 删除
+    revertChange(createChg.id, issues, { changesDir, now: () => now + 3000 });
+    expect(fs.existsSync(userFile(secFile))).toBe(false);
   });
 });

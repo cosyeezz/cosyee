@@ -1176,6 +1176,23 @@ export function createHandler(deps: HttpDeps) {
       }
     }
 
+    if (method === 'POST' && p === '/api/evolve/resolve') {
+      const body = await readJson(req);
+      if (!Array.isArray(body.ids) || !body.ids.length || !body.ids.every((id: unknown) => typeof id === 'string' && id.trim().length > 0)) {
+        return sendJson(res, 400, { error: '缺少有效的问题 id 列表（ids）' });
+      }
+      if (typeof body.commit !== 'string' || !body.commit.trim()) {
+        return sendJson(res, 400, { error: '缺少 commit' });
+      }
+      try {
+        const ids = (body.ids as string[]).map((id) => id.trim());
+        const issues = evolve.resolveWithCommit(ids, body.commit.trim());
+        return sendJson(res, 200, { ok: true, issues });
+      } catch (e) {
+        return sendJson(res, 400, { error: e instanceof Error ? e.message : String(e) });
+      }
+    }
+
     if (method === 'POST' && p === '/api/evolve/merge') {
       const body = await readJson(req);
       if (typeof body.file !== 'string' || !body.file.trim()) return sendJson(res, 400, { error: '缺少 file' });
@@ -2206,6 +2223,7 @@ const AGENT_EXACT_ROUTES: ReadonlySet<string> = new Set([
   '/api/evolve/apply',
   '/api/evolve/merge',
   '/api/evolve/revert',
+  '/api/evolve/resolve',
 ]);
 
 export type ParsedRange = { start: number; end: number } | 'invalid' | null;

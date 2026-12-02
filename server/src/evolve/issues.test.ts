@@ -130,6 +130,39 @@ describe('IssueStore 记录与去重', () => {
     expect(store.list('resolved')).toEqual([]);
     expect(store.list('open')).toHaveLength(1);
   });
+
+  it('resolveWithCommit 标为已解决并记录 fixCommit、校验哈希、持久化并推送 summary，重开时清除 fixCommit', async () => {
+    const store = make();
+    const a = store.report(input({ title: 'bug A' }));
+    const b = store.report(input({ title: 'bug B' }));
+    vi.advanceTimersByTime(2000);
+    pushed.length = 0;
+
+    // 校验 7-40 位十六进制
+    for (const bad of ['', 'abc123', 'g123456', 'a'.repeat(41), 'not-a-hash']) {
+      expect(() => store.resolveWithCommit([a.id], bad)).toThrow('提交哈希');
+    }
+
+    const hash = 'a1b2c3d4e5f60';
+    const resolved = store.resolveWithCommit([a.id, a.id, 'missing', b.id], `  ${hash}  `);
+    expect(resolved).toHaveLength(2);
+    expect(resolved).toMatchObject([
+      { id: a.id, status: 'resolved', fixCommit: hash },
+      { id: b.id, status: 'resolved', fixCommit: hash },
+    ]);
+    expect(pushed).toHaveLength(1);
+    expect(pushed[0]!.targets).toEqual([]);
+
+    // 落盘后可重新读回
+    await store.flush();
+    expect(make().get(a.id)).toMatchObject({ status: 'resolved', fixCommit: hash });
+
+    // 重开后清除 fixCommit
+    expect(store.setStatus(a.id, 'open')?.fixCommit).toBeUndefined();
+    const reopened = store.report(input({ title: 'bug B' }));
+    expect(reopened).toMatchObject({ id: b.id, status: 'open' });
+    expect(reopened.fixCommit).toBeUndefined();
+  });
 });
 
 describe('IssueStore 归档', () => {
@@ -230,6 +263,18 @@ describe('IssueStore 汇总与推送', () => {
     expect(pushed[1]!.trigger).toBeUndefined();
     vi.advanceTimersByTime(5000);
     expect(pushed).toHaveLength(2);
+  });
+
+  it('summary 在 sourceRepo 有值时写入 sourceRepo，为 null 或缺省时省略', () => {
+    const withRepo = make({ sourceMode: () => true, sourceRepo: () => '/repo/src' });
+    expect(withRepo.summary().sourceRepo).toBe('/repo/src');
+
+    const withNull = make({ sourceMode: () => false, sourceRepo: () => null });
+    expect(withNull.summary().sourceRepo).toBeUndefined();
+    expect('sourceRepo' in withNull.summary()).toBe(false);
+
+    const withoutOpt = make();
+    expect(withoutOpt.summary().sourceRepo).toBeUndefined();
   });
 });
 

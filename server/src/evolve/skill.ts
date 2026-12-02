@@ -28,6 +28,7 @@ export const EVOLVE_SKILL_DIRS: Readonly<Record<string, string>> = {
   'cosyee:delegate-probe': 'delegateProbe',
   'cosyee:builtin-skill-creator': 'builtinSkillCreator',
   'cosyee:ui-design': 'uiDesign',
+  'cosyee:hello': 'hello',
 };
 
 export interface EvolvePluginOptions {
@@ -120,6 +121,7 @@ function usage(exitCode = 0) {
     '  list [--target <对象>] [--json]               列出未处理问题、目标文件预算与当前内容',
     '  apply <changes.json> [--json]                 校验并写入批准的优化改动',
     '  revert <changeId> [--json]                    回退一次已应用的变更',
+    '  resolve <iss…> --commit <hash> [--json]       将问题标为已解决并记录修复提交',
     '  merge <file> <merged-content-file> [--json]   合并出厂更新并推进底稿',
   ].join('\\n');
   const out = exitCode === 0 ? process.stdout : process.stderr;
@@ -138,7 +140,7 @@ for (const a of rawArgs) {
 const cmd = rest[0];
 if (!cmd) usage(2);
 if (cmd === '-h' || cmd === '--help' || rest.includes('-h') || rest.includes('--help')) usage(0);
-if (cmd !== 'list' && cmd !== 'apply' && cmd !== 'revert' && cmd !== 'merge') {
+if (cmd !== 'list' && cmd !== 'apply' && cmd !== 'revert' && cmd !== 'merge' && cmd !== 'resolve') {
   process.stderr.write(\`未知命令：\${cmd}\\n\`);
   usage(2);
 }
@@ -259,6 +261,18 @@ function printHumanList(data) {
       }
     }
   }
+
+  if (Array.isArray(data?.workspaces)) {
+    console.log('');
+    console.log(\`=== 工作空间 (\${data.workspaces.length}) ===\`);
+    if (data.workspaces.length === 0) {
+      console.log('暂无已登记工作空间。');
+    } else {
+      for (const ws of data.workspaces) {
+        console.log(\`[\${ws.wsKey}] \${ws.name} (\${ws.path}) | hello: \${ws.hasHello ? '有' : '无'} | memory: \${ws.memoryFiles} 个文件\`);
+      }
+    }
+  }
 }
 
 async function main() {
@@ -328,6 +342,44 @@ async function main() {
       return;
     }
     console.log(\`已回退变更: \${changeId}\`);
+    return;
+  }
+
+  if (cmd === 'resolve') {
+    let commit = '';
+    const ids = [];
+    for (let i = 1; i < rest.length; i++) {
+      const a = rest[i];
+      if (a === '--commit') {
+        if (!rest[i + 1]) {
+          process.stderr.write('--commit 后面要写提交哈希\\n');
+          process.exit(2);
+        }
+        commit = rest[++i];
+      } else if (a.startsWith('--commit=')) {
+        commit = a.slice(9);
+      } else if (a.startsWith('-')) {
+        process.stderr.write(\`未知参数：\${a}\\n\`);
+        usage(2);
+      } else {
+        ids.push(a);
+      }
+    }
+    if (!ids.length || !commit) {
+      process.stderr.write('用法: cosyee-evolve resolve <iss…> --commit <hash> [--json]\\n');
+      process.exit(2);
+    }
+    const data = await callApi('POST', '/api/evolve/resolve', { ids, commit });
+    if (jsonOut) {
+      console.log(JSON.stringify(data, null, 2));
+      return;
+    }
+    const resolved = Array.isArray(data?.issues) ? data.issues : [];
+    if (resolved.length === 0) {
+      console.log(\`未找到匹配的问题（提交 \${commit}）。\`);
+    } else {
+      console.log(\`已解决问题 (\${resolved.length})，提交 \${commit}: \${resolved.map((x) => x.id).join(', ')}\`);
+    }
     return;
   }
 

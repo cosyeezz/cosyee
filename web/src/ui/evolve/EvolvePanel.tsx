@@ -1,5 +1,7 @@
 // 自我优化面板：左列内置对象（名称 / 次数 / 严重 / 阈值进度 / 字数预算 / 出厂更新），右列该对象的问题行；
-// 顶部分段「待处理 / 已解决 / 已忽略 / 运行监控」。已解决页看每次变更的 diff 并可回退；运行监控页看调用统计与孤儿进程。
+// 顶部分段「待处理 / 已解决 / 已忽略 / 运行监控」。已解决页看每次变更的 diff 与修复提交，可回退；运行监控页看调用统计与孤儿进程。
+// 待处理页底部两个出口（新开会话并预填，用户按 Enter 才发送）：「优化」= /cosyee:evolve（全部对象）；
+// 「解决 bug」仅源码模式显示，把所有未处理的源码层问题汇总成 /cosyee:evolve bug，会话开在源码仓库。
 //
 // 动效（不跟随系统「减少动态效果」，只认应用内 data-motion="reduce"）：
 // 1. 打开：useMorph 从入口图标原位放大（FLIP）；找不到来源元素退回 scale .96 + 上移 6px + 淡入 220ms；遮罩在每条关闭路径同步淡出。
@@ -19,7 +21,6 @@ import {
 import { createPortal } from 'react-dom';
 import type { EvolveChange, EvolveFileInfo, EvolveIssue, EvolveSummary, EvolveTarget, EvolveTargetSummary, IssueLayer, IssueStatus } from '@cosyee/shared';
 import { api } from '../../core/api';
-import { copyText } from '../../core/browser';
 import { Icon } from '../icons/Icon';
 import { LiquidCapsule } from '../motion/LiquidCapsule';
 import { useMorph } from '../motion/morph';
@@ -31,7 +32,7 @@ import '../sidebar/Sidebar.css';
 import { ChangeCard } from './ChangeCard';
 import { Count, IssueRow } from './IssueRow';
 import { MonitorTab } from './MonitorTab';
-import { byLastAt, evolveCommand, changeTargets, isIssueList, STATUS_TAB, TAB_LABEL, targetLabel, taskText, type EvolveTab } from './model';
+import { bugCommand, bugIssues, byLastAt, changeTargets, EVOLVE_COMMAND, isIssueList, STATUS_TAB, TAB_LABEL, targetLabel, type EvolveTab } from './model';
 import { useLeavingList } from './useLeavingList';
 import './EvolvePanel.css';
 
@@ -45,8 +46,11 @@ export interface EvolvePanelProps {
   onClose: () => void;
   /** 跳转到会话；找不到该会话时返回 false（面板给出提示，不关闭） */
   onJumpSession: (sessionId: string) => boolean;
-  /** 新建（或沿用空白）会话并把文字预填进输入框，用户按 Enter 才发送（MainApp 的 startInNewSession，与「在新会话中探测」同一条路） */
-  onStartInNewSession: (text: string) => void;
+  /**
+   * 新建（或沿用空白）会话并把文字预填进输入框，用户按 Enter 才发送（MainApp 的 startInNewSession，与「在新会话中探测」同一条路）。
+   * 带 cwd 时在该目录开新会话（「解决 bug」开在源码仓库）。
+   */
+  onStartInNewSession: (text: string, cwd?: string) => void;
 }
 
 type ListStatus = 'open' | 'resolved' | 'ignored';
@@ -273,10 +277,6 @@ export function EvolvePanel({ summary: summaryProp, rev, focusTarget, onClose, o
     if (onJumpSession(sessionId)) close();
     else flash('找不到这个会话（可能已被删除）');
   };
-  const copyTask = async (issue: EvolveIssue) => {
-    const ok = await copyText(taskText(issue, targetLabel(summary, issue.target)));
-    flash(ok ? '已复制任务描述' : '复制失败，请手动选择文字');
-  };
   const revert = async (id: string) => {
     markBusy(id, true);
     try {
@@ -301,9 +301,21 @@ export function EvolvePanel({ summary: summaryProp, rev, focusTarget, onClose, o
       markBusy(file, false);
     }
   };
-  /** 发起优化：直接预填完整命令，然后关闭面板 */
-  const launch = (target: EvolveTarget) => {
-    onStartInNewSession(evolveCommand(target));
+  // 底部出口：预填后关闭面板
+  const sourceRepo = summary?.sourceRepo || null;
+  const bugs = useMemo(() => bugIssues(lists.open ?? []), [lists.open]);
+  const launchEvolve = () => {
+    onStartInNewSession(EVOLVE_COMMAND);
+    close();
+  };
+  const bugTitle = sourceRepo
+    ? bugs.length > 0
+      ? `在源码仓库 ${sourceRepo} 新建会话，预填 ${EVOLVE_COMMAND} bug 与 ${bugs.length} 个源码层问题`
+      : `没有待处理的源码层问题（层级为「源码」）；有问题时会在源码仓库 ${sourceRepo} 新建会话`
+    : undefined;
+  const launchBugs = () => {
+    if (!sourceRepo || bugs.length === 0) return;
+    onStartInNewSession(bugCommand(bugs, (t) => targetLabel(summary, t)), sourceRepo);
     close();
   };
 
@@ -407,17 +419,6 @@ export function EvolvePanel({ summary: summaryProp, rev, focusTarget, onClose, o
                       </span>
                     )}
                   </button>
-                  {tab === 'open' && e.target && (
-                    <button
-                      type="button"
-                      className="cz-evolve-obj__go"
-                      title={`发起优化：新建会话并预填 ${evolveCommand(e.target)}`}
-                      aria-label={`发起优化 ${e.label}`}
-                      onClick={() => launch(e.target!)}
-                    >
-                      <Icon name="wand" size={13} />
-                    </button>
-                  )}
                   </div>
                 ))}
                 {entries.length === 0 && <div className="cz-evolve__aside-empty">{noData ? '读取中…' : '没有对象'}</div>}
@@ -512,7 +513,7 @@ export function EvolvePanel({ summary: summaryProp, rev, focusTarget, onClose, o
                       onStatus={(s) => void setStatus(item, s)}
                       onLayer={(l) => void setLayer(item, l)}
                       onJump={jump}
-                      onCopyTask={() => void copyTask(item)}
+                      onNotice={flash}
                     />
                   ))}
                   {visibleRows.length === 0 && tab !== 'resolved' && (
@@ -531,13 +532,40 @@ export function EvolvePanel({ summary: summaryProp, rev, focusTarget, onClose, o
 
         {tab === 'open' && (
           <footer className="cz-evolve__foot">
-            <span className="cz-evolve-dim">
-              {selTarget ? <>新建会话并预填 <code>{evolveCommand(selTarget)}</code>，按 Enter 才会发送</> : '选择左侧的对象后可以发起优化'}
+            <span className="cz-evolve__foot-hint">
+              {!sourceRepo
+                ? <>新建会话并预填 <code>{EVOLVE_COMMAND}</code>，按 Enter 才会发送</>
+                : bugs.length === 0 && lists.open !== undefined
+                ? '没有待处理的源码层问题，「解决 bug」暂不可用'
+                : <>预填后按 Enter 才会发送；「解决 bug」在 <code title={sourceRepo}>{sourceRepo}</code> 开会话</>}
             </span>
-            <button type="button" className="cz-evolve-btn is-primary" disabled={!selTarget} onClick={() => selTarget && launch(selTarget)}>
-              <Icon name="wand" size={13} />
-              发起优化
-            </button>
+            <span className="cz-evolve__foot-acts">
+              {sourceRepo && (
+                // 窄宽度下底栏说明隐藏，目录写进 title；禁用的按钮在部分浏览器不出提示，外层再挂一份
+                <span className="cz-evolve__foot-tip" title={bugs.length === 0 ? bugTitle : undefined}>
+                  <button
+                    type="button"
+                    className="cz-evolve-btn is-bug"
+                    disabled={bugs.length === 0}
+                    title={bugTitle}
+                    onClick={launchBugs}
+                  >
+                    <Icon name="bug" size={13} />
+                    解决 bug
+                    {bugs.length > 0 && <span className="cz-evolve-btn__n">{bugs.length}</span>}
+                  </button>
+                </span>
+              )}
+              <button
+                type="button"
+                className="cz-evolve-btn is-primary"
+                title={`新建会话并预填 ${EVOLVE_COMMAND}：整理全部内置对象、全局注入、项目知识与记忆收件箱`}
+                onClick={launchEvolve}
+              >
+                <Icon name="wand" size={13} />
+                优化
+              </button>
+            </span>
           </footer>
         )}
 

@@ -1,7 +1,9 @@
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ensureHelloPlugin } from './hello/skill.js';
 import {
   DELEGATE_BG_MARKER,
   type DelegateJobInfo,
@@ -490,7 +492,7 @@ describe('DelegateJobs', () => {
     expect(s.jobs.list()[0]).toMatchObject({ state: 'error', error: '未登录' });
   });
 
-  it('id 映射落盘并可被新 DelegateJobs 实例加载续聊；续聊不带 systemPrompt 和 taskContext', async () => {
+  it('id 映射落盘并可被新 DelegateJobs 实例加载续聊；续聊带最新 systemPrompt、不带 taskContext', async () => {
     const idStore = new Map<string, DelegateIdRecord>();
     const ids = {
       saveId: async (id: string, rec: DelegateIdRecord) => void idStore.set(id, { ...rec }),
@@ -513,7 +515,7 @@ describe('DelegateJobs', () => {
     expect(r.isError).toBeUndefined();
     await until(() => s2.calls.length === 1);
     expect(s2.calls[0]!.o.sessionId).toBe('backend-sess-1');
-    expect(s2.calls[0]!.o.systemPrompt).toBeUndefined();
+    expect(s2.calls[0]!.o.systemPrompt).toBeDefined();
     expect(s2.calls[0]!.o.prompt).toBe('follow up');
     s2.calls[0]!.finish('done 2');
     await until(() => s2.finished.length === 1);
@@ -626,6 +628,76 @@ describe('DelegateJobs', () => {
     }
   });
 
+  it('research 在存在 docs/hello/index.md 时自动追加 cosyee:hello（支持 git 仓库子目录、去重、开关关闭时不追加）', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'delegate-hello-'));
+    try {
+      const pluginDir = path.join(root, 'plugin');
+      ensureHelloPlugin({ pluginDir, assetsRoot: null });
+      const repoEmpty = path.join(root, 'empty-ws');
+      const repoWithHello = path.join(root, 'hello-ws');
+      const subDir = path.join(repoWithHello, 'packages', 'sub');
+      fs.mkdirSync(repoEmpty, { recursive: true });
+      fs.mkdirSync(subDir, { recursive: true });
+      spawnSync('git', ['init'], { cwd: repoWithHello, windowsHide: true });
+
+      const mkCtx = (cwd: string) => makeCtx({ cwd, agents: { configDir: path.join(root, 'cfg'), cwd, disabled: [] } });
+
+      // 1) 无 docs/hello/index.md：research 不追加 cosyee:hello
+      const s = setup({ pluginDir: () => pluginDir });
+      const rEmpty = await s.tool('delegate', { agent: 'research', description: 'd', prompt: 'FIND_EMPTY' }, 'toolu_e1', sig(), mkCtx(repoEmpty));
+      expect(rEmpty.isError).toBeUndefined();
+      await until(() => s.calls.length === 1);
+      expect(s.calls[0]!.o.prompt).not.toContain('Skill: cosyee:hello');
+      s.calls[0]!.finish('done');
+      await until(() => s.finished.length === 1);
+
+      // 2) 有 docs/hello/index.md（哪怕 cwd 在 git 仓库子目录）：research 自动追加并展开 !`... root`
+      fs.mkdirSync(path.join(repoWithHello, 'docs', 'hello'), { recursive: true });
+      fs.writeFileSync(path.join(repoWithHello, 'docs', 'hello', 'index.md'), '- billing：账单与用量汇总\n', 'utf8');
+      const rSub = await s.tool('delegate', { agent: 'research', description: 'd', prompt: 'FIND_SUB' }, 'toolu_h1', sig(), mkCtx(subDir));
+      expect(rSub.isError).toBeUndefined();
+      await until(() => s.calls.length === 2);
+      expect(s.calls[1]!.o.prompt).toContain('Skill: cosyee:hello');
+      expect(s.calls[1]!.o.prompt).toContain('- billing：账单与用量汇总');
+      expect(s.calls[1]!.o.prompt).not.toContain('!`');
+      s.calls[1]!.finish('done');
+      await until(() => s.finished.length === 2);
+
+      // 3) 显式传入 cosyee:hello 时去重，只注入一次
+      const rDup = await s.tool(
+        'delegate',
+        { agent: 'research', description: 'd', prompt: 'FIND_DUP', skills: ['cosyee:hello'] },
+        'toolu_h2',
+        sig(),
+        mkCtx(repoWithHello),
+      );
+      expect(rDup.isError).toBeUndefined();
+      await until(() => s.calls.length === 3);
+      expect(s.calls[2]!.o.prompt.match(/Skill: cosyee:hello/g)).toHaveLength(1);
+      s.calls[2]!.finish('done');
+      await until(() => s.finished.length === 3);
+
+      // 4) 非 research（如 implement）不自动追加
+      const rImpl = await s.tool('delegate', { agent: 'implement', description: 'd', prompt: 'DO_IMPL' }, 'toolu_h3', sig(), mkCtx(repoWithHello));
+      expect(rImpl.isError).toBeUndefined();
+      await until(() => s.calls.length === 4);
+      expect(s.calls[3]!.o.prompt).not.toContain('Skill: cosyee:hello');
+      s.calls[3]!.finish('done');
+      await until(() => s.finished.length === 4);
+
+      // 5) 设置里关闭 hello skill 时不追加
+      const sOff = setup({ pluginDir: () => pluginDir, isSkillEnabled: (name) => name !== 'cosyee:hello' });
+      const rOff = await sOff.tool('delegate', { agent: 'research', description: 'd', prompt: 'FIND_OFF' }, 'toolu_off1', sig(), mkCtx(repoWithHello));
+      expect(rOff.isError).toBeUndefined();
+      await until(() => sOff.calls.length === 1);
+      expect(sOff.calls[0]!.o.prompt).not.toContain('Skill: cosyee:hello');
+      sOff.calls[0]!.finish('done');
+      await until(() => sOff.finished.length === 1);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('旧格式 UUID/字母数字 conversation_id 视作 legacy sessionId 续聊', async () => {
     const s = setup();
     const legacyId = '11111111-2222-4333-8444-555555555555';
@@ -633,7 +705,7 @@ describe('DelegateJobs', () => {
     expect(r.isError).toBeUndefined();
     await until(() => s.calls.length === 1);
     expect(s.calls[0]!.o.sessionId).toBe(legacyId);
-    expect(s.calls[0]!.o.systemPrompt).toBeUndefined();
+    expect(s.calls[0]!.o.systemPrompt).toBeDefined();
     expect(s.calls[0]!.o.prompt).toBe('继续旧的');
     s.calls[0]!.finish('好了');
     await until(() => s.finished.length === 1);
@@ -651,7 +723,7 @@ describe('DelegateJobs', () => {
     await until(() => s.calls.length === 2);
     expect(s.calls[1]!.o.prompt).toBe(STEER_PREFIX + '换方向');
     expect(s.calls[1]!.o.sessionId).toBe('backend-sess-1');
-    expect(s.calls[1]!.o.systemPrompt).toBeUndefined();
+    expect(s.calls[1]!.o.systemPrompt).toBeDefined();
 
     const r2 = await s.tool('delegate_send', { conversation_id: dlgId, message: '再做一步', mode: 'queue' }, 'toolu_3');
     expect(text(r2)).toContain('Queued');

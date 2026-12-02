@@ -11,6 +11,7 @@ import type { Runner } from './claude/runner.js';
 import { Sessions } from './sessions.js';
 import { DotState } from './state.js';
 import { ToolProfiles } from './toolProfiles.js';
+import { setUserAssetsRoot } from './evolve/userAssets.js';
 import { StateStore } from './workspaces.js';
 
 const CFG: SessionConfig = { model: 'sonnet', effort: 'medium' };
@@ -614,6 +615,84 @@ describe('动态压缩流水线（Step 6）', () => {
     // /compact 在第一个进程执行，暂存消息在重建后的第二个进程执行
     expect(env.userLogs()[1]!.pid).toBe(firstPid);
     expect(env.userLogs()[2]!.pid).toBe(second.pid);
+  }, 15_000);
+
+  it('全局注入 global.md 改动 → onGlobalInjectionChanged 标记 resetPending → 压缩后以 --resume 重建且 --append-system-prompt 含新文本', async () => {
+    const assetsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'compact-global-'));
+    try {
+      setUserAssetsRoot(assetsDir);
+      const env = (active = setup({}));
+      const sid = randomUUID();
+      const mgr = env.manager as unknown as {
+        contextCache: Map<string, ContextUsage>;
+        advisorFor(id: string): { observeAssistant(u: Record<string, unknown>): void };
+        runners: Map<string, Runner>;
+      };
+
+      // 先跑一轮启动第一个进程（此时尚无 global.md）
+      env.manager.handle(env.client, {
+        t: 'send',
+        sessionId: sid,
+        cwd: env.cwd,
+        isNew: true,
+        text: 'hello',
+        config: CFG,
+        id: randomUUID(),
+      });
+      await vi.waitFor(() => {
+        expect(mgr.runners.get(sid)?.status).toBe('idle');
+      }, { timeout: 10_000 });
+      expect(env.spawnLogs()).toHaveLength(1);
+      const first = env.spawnLogs()[0]!;
+      const firstAppendIdx = first.argv.indexOf('--append-system-prompt');
+      expect(firstAppendIdx).toBeGreaterThan(-1);
+      expect(first.argv[firstAppendIdx + 1]).not.toContain('全局偏好新规则');
+
+      // 写入 global.md 并通知 manager → runner.resetPending = true，liveChangedAt = env.now
+      env.now += 1000;
+      fs.mkdirSync(path.join(assetsDir, 'hello'), { recursive: true });
+      fs.writeFileSync(
+        path.join(assetsDir, 'hello', 'global.md'),
+        '## 偏好\n- [主子] 全局偏好新规则\n- [子] 仅子代理可见\n',
+        'utf8',
+      );
+      env.manager.onGlobalInjectionChanged();
+      expect(mgr.runners.get(sid)?.resetPending).toBe(true);
+      expect(mgr.runners.get(sid)?.liveChangedAt).toBe(env.now);
+
+      // 喂入高用量（即使 TTL 未过期，resetPending=true 也会触发发送前压缩）
+      mgr.contextCache.set(sid, makeContextUsage(100_000, 200_000));
+      mgr.advisorFor(sid).observeAssistant({ input_tokens: 70_000 });
+      env.now += 1000;
+
+      env.manager.handle(env.client, {
+        t: 'send',
+        sessionId: sid,
+        cwd: env.cwd,
+        isNew: false,
+        text: '全局注入生效后执行',
+        config: CFG,
+        id: randomUUID(),
+      });
+
+      await vi.waitFor(() => {
+        expect(env.userLogs().map((u) => u.text)).toEqual(['hello', '/compact', '全局注入生效后执行']);
+      }, { timeout: 10_000 });
+
+      expect(env.spawnLogs()).toHaveLength(2);
+      const second = env.spawnLogs()[1]!;
+      expect(second.pid).not.toBe(first.pid);
+      expect(second.argv).toContain('--resume');
+      const secondAppendIdx = second.argv.indexOf('--append-system-prompt');
+      expect(secondAppendIdx).toBeGreaterThan(-1);
+      const secondAppend = second.argv[secondAppendIdx + 1]!;
+      expect(secondAppend).toContain('用户全局偏好：');
+      expect(secondAppend).toContain('- 全局偏好新规则');
+      expect(secondAppend).not.toContain('仅子代理可见');
+    } finally {
+      setUserAssetsRoot(null);
+      fs.rmSync(assetsDir, { recursive: true, force: true });
+    }
   }, 15_000);
 
   it('resetAll / stopAccounts / forgetSession 清理 advisors、announced 与 compactFlows', async () => {

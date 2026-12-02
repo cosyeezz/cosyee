@@ -962,13 +962,17 @@ ${HANDOFF_BLOCK}`);
     const { r, anyR, writes } = make();
     anyR.advisor = advisor;
     anyR.now = () => now;
+    const { captureInputs } = await import('./claude/startInputs.js');
     // 模拟 native 启动快照 + init.tools
-    anyR._startSnapshot = { deny: ['Read'], mode: 'native', delegatePrompt: '', profileId: 'p0' };
+    anyR.startBaseDeny = ['Read'];
+    anyR.startMode = 'native';
+    anyR.startDelegatePrompt = '';
     anyR.liveMode = 'native';
     anyR.liveBaseDeny = ['Read'];
     anyR.desiredBaseDeny = ['Read'];
     anyR.desiredMode = 'native';
     anyR.desiredDelegatePrompt = '';
+    anyR._startSnapshot = { profileId: 'p0', inputs: captureInputs(anyR.startInputSources()) };
     anyR.setAnnounced({ mode: 'native', deny: ['Read'], disabledAgents: [], delegatePromptSent: false });
     r.handleMessage({ type: 'system', subtype: 'init', tools: ['Bash', 'WebFetch', 'Agent'] });
     expect(r.wireTools?.has('WebFetch')).toBe(true);
@@ -1148,17 +1152,70 @@ describe('delegate（cosyee MCP）', () => {
     });
     anyR.disabledAgents = (m: string) => (m === 'delegate' ? delegateDisabled : []);
     anyR.request = async () => ({});
+    const { captureInputs } = await import('./claude/startInputs.js');
     const startPrompt = delegatePrompt(new Set(['research', 'verify', 'implement', 'ui-build', 'ui-review']));
-    anyR._startSnapshot = { deny: [], mode: 'delegate', delegatePrompt: startPrompt, profileId: 'p0' };
+    anyR.startBaseDeny = [];
+    anyR.startMode = 'delegate';
+    anyR.startDelegatePrompt = startPrompt;
     anyR.liveMode = 'delegate';
+    anyR.desiredBaseDeny = [];
     anyR.desiredMode = 'delegate';
     anyR.desiredDelegatePrompt = startPrompt;
+    anyR._startSnapshot = { profileId: 'p0', inputs: captureInputs(anyR.startInputSources()) };
     expect(r.resetPending).toBe(false);
 
     delegateDisabled = ['research'];
     await r.liveApply([], 'p1');
     expect(r.resetPending).toBe(true);
     expect(anyR.desiredDelegatePrompt).toBe(delegatePrompt(new Set(['verify', 'implement', 'ui-build', 'ui-review'])));
+  });
+
+  it('buildArgs 拼接 globalPrompt；未传或空串时保持原样', () => {
+    const cfg = { model: 'sonnet', effort: 'medium' } as const;
+    const base = buildArgs('sid', true, cfg);
+    const basePrompt = base[base.indexOf('--append-system-prompt') + 1];
+    expect(basePrompt).toBe(PATH_PROMPT);
+
+    const withGlobal = buildArgs('sid', true, cfg, {}, { globalPrompt: '用户全局偏好：\n- 简洁回复' });
+    expect(withGlobal[withGlobal.indexOf('--append-system-prompt') + 1]).toBe(`${PATH_PROMPT} 用户全局偏好：\n- 简洁回复`);
+
+    const withBoth = buildArgs('sid', true, cfg, {}, { delegate: true, delegatePrompt: 'DEL', globalPrompt: 'GLOB' });
+    expect(withBoth[withBoth.indexOf('--append-system-prompt') + 1]).toBe(`${PATH_PROMPT} DEL GLOB`);
+
+    const withEmpty = buildArgs('sid', true, cfg, {}, { globalPrompt: '' });
+    expect(withEmpty[withEmpty.indexOf('--append-system-prompt') + 1]).toBe(PATH_PROMPT);
+  });
+
+  it('global.md 改动后 resetPending 为真，markInputsChanged 更新 liveChangedAt', async () => {
+    const { captureInputs } = await import('./claude/startInputs.js');
+    const { setUserAssetsRoot } = await import('./evolve/userAssets.js');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'runner-global-'));
+    try {
+      setUserAssetsRoot(dir);
+      let now = 1000;
+      const { r, anyR } = make();
+      anyR.now = () => now;
+      anyR.startBaseDeny = [];
+      anyR.startMode = 'native';
+      anyR.startDelegatePrompt = '';
+      anyR.desiredBaseDeny = [];
+      anyR.desiredMode = 'native';
+      anyR.desiredDelegatePrompt = '';
+      anyR._startSnapshot = { profileId: 'p0', inputs: captureInputs(anyR.startInputSources()) };
+      expect(r.resetPending).toBe(false);
+      r.markInputsChanged();
+      expect(r.liveChangedAt).toBe(0);
+
+      fs.mkdirSync(path.join(dir, 'hello'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'hello', 'global.md'), '## 偏好\n- [主子] 简洁中文\n', 'utf8');
+      expect(r.resetPending).toBe(true);
+      now = 2500;
+      r.markInputsChanged();
+      expect(r.liveChangedAt).toBe(2500);
+    } finally {
+      setUserAssetsRoot(null);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
   it('withSubagentDeny：三种类型互斥；后端不可用或 delegate 被停用时退回 native；不重复', () => {
     const { anyR } = make();

@@ -1,7 +1,9 @@
 // 委派任务（delegate 系列工具）的状态机：每个 Claude 会话一个 DelegateJobs，由 Manager 持有，
 // 比 runner / CLI 进程活得久（CLI 重启后后台任务照常运行，结束时仍能通知）。
 // 任务按自有 conversationId（dlg_...，兼容旧会话 id）计；toolUseId 是界面上对应的那次 delegate 调用，所有进度事件都挂在它下面。
+import { spawnSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import {
   type CachePoint,
@@ -57,6 +59,7 @@ import { accountCandidates, modelForAccount, type RouteDeps } from './routes.js'
 import type { MentionedSkill } from '../skillMention.js';
 import { mcpServersFor, readMainMcpServers, type SyncedMcp } from './mcpSync.js';
 import { injectSkills, missingMcp, resolveDelegateSkills, syncedMcpNames } from './skillInject.js';
+import { HELLO_FULL_SKILL } from '../hello/skill.js';
 import { evolveConfig, progressTemplate, renderProgress } from './texts.js';
 
 /** 一次委派选用的后端 / 账号 / 默认值 */
@@ -107,6 +110,8 @@ export interface DelegateJobsOptions {
   git?: GitRunner;
   /** 内置插件目录（解析内置 skill 用）；不传用 setDelegatePluginDir 设的进程默认值 */
   pluginDir?: () => string;
+  /** 查询指定 skill 在用户设置里是否处于启用状态（非 off）；不传默认启用 */
+  isSkillEnabled?: (name: string) => boolean;
   /** 后端进度翻译成的子代理事件，交给 runner 推给前端 */
   onEvents?: (evs: Json[]) => void;
   /** 任务列表变化（状态 / 排队数立即发，尾部输出按 tailThrottleMs 节流），给完整快照 */
@@ -174,6 +179,42 @@ export interface DelegateJobsOptions {
   listProcesses?: () => Promise<ProcessInfo[]>;
   /** 测试用：替换按 pid 查子孙进程 */
   listDescendants?: (pid: number) => Promise<ProcessInfo[]>;
+}
+
+function isExistingFile(p: string): boolean {
+  try {
+    return fs.statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function gitOutSync(args: string[], cwd: string): string | null {
+  try {
+    const r = spawnSync('git', args, { cwd, encoding: 'utf8', timeout: 3000, windowsHide: true });
+    if (r.error || r.status !== 0) return null;
+    const out = (r.stdout || '').trim();
+    return out || null;
+  } catch {
+    return null;
+  }
+}
+
+/** 任务 cwd（或所属 git 主仓库根 / worktree 根）下是否存在 docs/hello/index.md */
+function hasHelloIndex(cwd: string): boolean {
+  if (!cwd) return false;
+  if (isExistingFile(path.join(cwd, 'docs', 'hello', 'index.md'))) return true;
+  if (!fs.existsSync(cwd)) return false;
+  const commonRaw =
+    gitOutSync(['rev-parse', '--path-format=absolute', '--git-common-dir'], cwd) ??
+    gitOutSync(['rev-parse', '--git-common-dir'], cwd);
+  if (commonRaw) {
+    const mainRoot = path.dirname(path.resolve(cwd, commonRaw));
+    if (isExistingFile(path.join(mainRoot, 'docs', 'hello', 'index.md'))) return true;
+  }
+  const topLevel = gitOutSync(['rev-parse', '--show-toplevel'], cwd);
+  if (topLevel && isExistingFile(path.join(topLevel, 'docs', 'hello', 'index.md'))) return true;
+  return false;
 }
 
 let defaultPluginDir: (() => string) | undefined;
@@ -1444,6 +1485,12 @@ export class DelegateJobs {
   /** 解析要带给子代理的 skill（调用参数 + 智能体定义，合并去重）；有找不到的名字或缺依赖的 MCP 时返回错误 */
   private resolveSkills(ctx: DelegateCtx, agent: DelegateAgent, requested: string[]): MentionedSkill[] | { error: string } {
     const names = [...requested, ...(agent.skills ?? [])];
+    const autoHello =
+      agent.name === 'research' &&
+      (this.o.isSkillEnabled ? this.o.isSkillEnabled(HELLO_FULL_SKILL) : true) &&
+      !names.some((n) => n.trim().replace(/^\//, '') === HELLO_FULL_SKILL) &&
+      hasHelloIndex(ctx.cwd);
+    if (autoHello) names.push(HELLO_FULL_SKILL);
     if (names.length === 0) return [];
     const pluginDir = this.o.pluginDir ?? defaultPluginDir;
     const { skills, unknown } = resolveDelegateSkills(names, {
@@ -1452,8 +1499,9 @@ export class DelegateJobs {
       // 取目录会重新生成内置插件：用到内置 skill 时才取
       pluginDir: names.some((n) => n.includes('cosyee:')) ? (pluginDir?.() ?? '') : '',
     });
-    if (unknown.length) {
-      return { error: `Unknown skill(s): ${unknown.join(', ')}. Pass the exact names of skills available to you; the delegate was not started.` };
+    const realUnknown = autoHello ? unknown.filter((n) => n !== HELLO_FULL_SKILL) : unknown;
+    if (realUnknown.length) {
+      return { error: `Unknown skill(s): ${realUnknown.join(', ')}. Pass the exact names of skills available to you; the delegate was not started.` };
     }
     if (missingMcp(skills, new Set()).length === 0) return skills;
     const backendId = ctx.route?.(agent.name)?.backend.id ?? ctx.backend.id;
@@ -2568,7 +2616,7 @@ export class DelegateJobs {
             ...(isReadOnly(job.agent) ? { agentReadOnly: true } : {}),
             ...(job.agent.tools !== undefined ? { tools: job.agent.tools } : {}),
             ...(agentDisallowed.length ? { disallowedTools: agentDisallowed } : {}),
-            ...(isNewSession ? { systemPrompt: agentSystemPrompt(job.agent) } : {}),
+            systemPrompt: agentSystemPrompt(job.restored ? this.resolveRecordedAgent(ctx, rec?.agent) : job.agent),
             ...(resolvedDefaults ? { defaults: resolvedDefaults } : {}),
             ...(fallbackEffort ? { effort: fallbackEffort } : {}),
             ...(syncedMcp.length ? { mcpServers: syncedMcp } : {}),

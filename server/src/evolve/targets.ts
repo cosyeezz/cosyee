@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { evolveTargetLabel, type EvolveTarget } from '@cosyee/shared';
 import type { ToolDef } from '../delegate/schemaOverride.js';
+import { helloFiles, listMdFiles, memoryDirs, workspaceByKey } from './roots.js';
 import { userAssetFiles, userAssetsRoot } from './userAssets.js';
 
 /** 内置 skill 名（cosyee:<name> 中的 <name>）→ assets 目录名；不含 evolve */
@@ -17,6 +18,7 @@ export const SKILL_DIR_BY_NAME: Readonly<Record<string, string>> = {
   'delegate-probe': 'delegateProbe',
   'builtin-skill-creator': 'builtinSkillCreator',
   'ui-design': 'uiDesign',
+  hello: 'hello',
 };
 
 /** assets 目录名 → 内置 skill 名 */
@@ -61,7 +63,7 @@ export const REPORT_ISSUE_TOOL: ToolDef = {
       target: {
         type: 'string',
         description:
-          'Built-in target: skill:cosyee:<name>, agent:<name>, delegate:guidance, delegate:progress, tool:<name>, or config:delegate',
+          '内置对象：skill:cosyee:<name>、agent:<name>、delegate:guidance、delegate:progress、tool:<name>、config:delegate、global:injection 或 hello:<workspace>',
       },
       kind: {
         type: 'string',
@@ -138,7 +140,7 @@ function skillTextFiles(dir: string): string[] {
   const root = userAssetsRoot();
   if (!root) return [];
   return userAssetFiles(dir).filter((f) => {
-    if (!isSafeAssetPath(f)) return false;
+    if (f === 'hello/global.md' || !isSafeAssetPath(f)) return false;
     return !isBinaryFile(path.join(root, ...f.split('/')));
   });
 }
@@ -155,14 +157,30 @@ export function isBuiltinTarget(t: string): t is EvolveTarget {
   if (t.startsWith('agent:')) {
     return BUILTIN_AGENT_SET.has(t.slice('agent:'.length));
   }
-  if (t === 'delegate:guidance' || t === 'delegate:progress' || t === 'config:delegate') return true;
+  if (t === 'delegate:guidance' || t === 'delegate:progress' || t === 'config:delegate' || t === 'global:injection') {
+    return true;
+  }
   if (t.startsWith('tool:')) {
     return OWN_TOOL_SET.has(t.slice('tool:'.length));
+  }
+  if (t.startsWith('hello:')) {
+    return workspaceByKey(t.slice('hello:'.length)) !== null;
+  }
+  if (t.startsWith('memory:')) {
+    return workspaceByKey(t.slice('memory:'.length)) !== null;
   }
   return false;
 }
 
 export function targetLabel(t: EvolveTarget): string {
+  if (t.startsWith('hello:')) {
+    const ws = workspaceByKey(t.slice('hello:'.length));
+    return evolveTargetLabel(t, ws?.name);
+  }
+  if (t.startsWith('memory:')) {
+    const ws = workspaceByKey(t.slice('memory:'.length));
+    return evolveTargetLabel(t, ws?.name);
+  }
   return evolveTargetLabel(t);
 }
 
@@ -179,12 +197,32 @@ export function targetFiles(t: string): string[] {
   if (t === 'delegate:progress') return [...DELEGATE_PROGRESS_FILES];
   if (t.startsWith('tool:')) return [...DELEGATE_TOOLS_FILES];
   if (t === 'config:delegate') return [...DELEGATE_CONFIG_FILES];
+  if (t === 'global:injection') return ['hello/global.md'];
+  if (t.startsWith('hello:')) {
+    const wsKey = t.slice('hello:'.length);
+    const ws = workspaceByKey(wsKey);
+    if (!ws) return [];
+    return helloFiles(ws.path).map((rel) => `@hello/${wsKey}/${rel}`);
+  }
+  if (t.startsWith('memory:')) {
+    const wsKey = t.slice('memory:'.length);
+    const ws = workspaceByKey(wsKey);
+    if (!ws) return [];
+    const out: string[] = [];
+    for (const { acct, dir, wsKey: dirWsKey } of memoryDirs(ws.path)) {
+      for (const rel of listMdFiles(dir)) {
+        out.push(`@memory/${dirWsKey}/${acct}/${rel}`);
+      }
+    }
+    return out;
+  }
   return [];
 }
 
 /** 根据相对 assets 根目录的路径反查所属内置对象；不在白名单或为 evolve / 二进制文件时返回 null */
 export function targetOfFile(file: string): EvolveTarget | null {
   if (!isSafeAssetPath(file)) return null;
+  if (file === 'hello/global.md') return 'global:injection';
   const slash = file.indexOf('/');
   const dir = file.slice(0, slash);
   if (dir === 'evolve') return null;
@@ -226,5 +264,6 @@ export function builtinTargets(): BuiltinTargetInfo[] {
     out.push({ target, label: targetLabel(target), files: targetFiles(target) });
   }
   out.push({ target: 'config:delegate', label: targetLabel('config:delegate'), files: targetFiles('config:delegate') });
+  out.push({ target: 'global:injection', label: targetLabel('global:injection'), files: targetFiles('global:injection') });
   return out;
 }

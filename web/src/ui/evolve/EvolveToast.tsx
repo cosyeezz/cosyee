@@ -1,4 +1,5 @@
-// 「某个内置对象该优化了」的轻提示：右下角一条小胶囊，点击打开面板并定位到该对象，约 8 秒后自己收起。
+// 「某个内置对象该优化了」的轻提示：右下角一条小胶囊，「查看」打开面板并定位到该对象，「发起优化」预填不带对象的
+// /cosyee:evolve（整理全部）；约 8 秒后自己收起。
 // 项目没有全局 toast，这里自带一个（计时方式参考二步验证面板的 flashToast）。
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -17,8 +18,8 @@ export interface EvolveToastProps {
   suppressed?: boolean;
   /** 查看：打开面板并定位到该对象 */
   onOpen: (target: EvolveTarget) => void;
-  /** 发起优化：新建会话并预填完整命令（调用方负责） */
-  onLaunch: (target: EvolveTarget) => void;
+  /** 发起优化：新建会话并预填不带对象的 /cosyee:evolve（调用方负责） */
+  onLaunch: () => void;
   onDismiss: () => void;
 }
 
@@ -65,7 +66,7 @@ export function EvolveToast({ toast, label, suppressed, onOpen, onLaunch, onDism
         <strong title={label}>{label}</strong> 积累了较多问题，可以优化了
       </span>
       <button type="button" className="cz-evolve-toast__btn" onClick={() => onOpen(toast.target)}>查看</button>
-      <button type="button" className="cz-evolve-toast__btn is-primary" onClick={() => { onLaunch(toast.target); leave(); }}>发起优化</button>
+      <button type="button" className="cz-evolve-toast__btn is-primary" onClick={() => { onLaunch(); leave(); }}>发起优化</button>
       <button type="button" className="cz-evolve-toast__x" aria-label="关闭提示" title="关闭" onClick={leave}>
         <Icon name="close" size={12} />
       </button>

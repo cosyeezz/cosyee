@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionConfig } from '@cosyee/shared';
 import { DRAIN_GENERATING_GRACE_MS, Manager } from './claude/manager.js';
 import { DRAIN_STOP_REASON, Runner } from './claude/runner.js';
+import { captureInputs } from './claude/startInputs.js';
 import { QueueStore } from './claude/queueStore.js';
 import { DrainController, type DrainDelegates, type DrainState } from './drain.js';
 import { DotState } from './state.js';
@@ -68,7 +69,10 @@ function makeFakeHarness(dir: string) {
     };
     this.closed = false;
     this.intentional = false;
-    this._startSnapshot = { deny: [], mode: 'native', delegatePrompt: '', profileId: '' };
+    this.startBaseDeny = [];
+    this.startMode = 'native';
+    this.startDelegatePrompt = '';
+    this._startSnapshot = { profileId: '', inputs: captureInputs(this.startInputSources()) };
     if (this.probeMode) {
       this._status = 'idle';
     } else {

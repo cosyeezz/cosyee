@@ -44,6 +44,7 @@ describe('cosyee:evolve 插件', () => {
       'cosyee:browser',
       'cosyee:builtin-skill-creator',
       'cosyee:delegate-probe',
+      'cosyee:hello',
       'cosyee:offices',
       'cosyee:ship',
       'cosyee:toolkit',
@@ -156,7 +157,7 @@ describe('cosyee:evolve 插件', () => {
     }
   });
 
-  it('渲染出的 cosyee-evolve.mjs 语法正确、--help 可执行，且 list / apply / revert / merge 正确调接口', async () => {
+  it('渲染出的 cosyee-evolve.mjs 语法正确、--help 可执行，且 list / apply / revert / resolve / merge 正确调接口', async () => {
     const pluginDir = path.join(dir, 'plugin');
     ensureEvolvePlugin({ pluginDir });
     const cliPath = path.join(pluginDir, 'bin', 'cosyee-evolve.mjs');
@@ -168,6 +169,7 @@ describe('cosyee:evolve 插件', () => {
     expect(help.stdout).toContain('list');
     expect(help.stdout).toContain('apply');
     expect(help.stdout).toContain('revert');
+    expect(help.stdout).toContain('resolve');
     expect(help.stdout).toContain('merge');
 
     // 起一个本地假服务验证 HTTP 交互
@@ -227,6 +229,13 @@ describe('cosyee:evolve 插件', () => {
                   upstream: { base: 'base text', next: 'next text' },
                 },
               ],
+              ...(req.url === '/api/evolve/list'
+                ? {
+                    workspaces: [
+                      { wsKey: 'F--Cosyee', name: 'Cosyee', path: 'F:\\Cosyee', hasHello: true, memoryFiles: 3 },
+                    ],
+                  }
+                : {}),
             }),
           );
           return;
@@ -247,6 +256,16 @@ describe('cosyee:evolve 插件', () => {
         }
         if (req.url === '/api/evolve/revert' || req.url === '/api/evolve/merge') {
           res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        if (req.url === '/api/evolve/resolve') {
+          const b = body as { ids?: string[]; commit?: string };
+          res.end(
+            JSON.stringify({
+              ok: true,
+              issues: (b.ids ?? []).map((id) => ({ id, status: 'resolved', fixCommit: b.commit })),
+            }),
+          );
           return;
         }
         res.statusCode = 404;
@@ -286,12 +305,20 @@ describe('cosyee:evolve 插件', () => {
       expect(listHuman.stdout).toContain('# Research');
       expect(received[0]).toMatchObject({ method: 'GET', url: '/api/evolve/list?target=agent%3Aresearch', token: 'tok-test' });
 
-      // 2. list --json
+      // 2. list --json 与无 target 人类可读输出（含 workspaces）
+      const listAllHuman = await runCli(['list']);
+      expect(listAllHuman.status).toBe(0);
+      expect(listAllHuman.stdout).toContain('工作空间 (1)');
+      expect(listAllHuman.stdout).toContain('F--Cosyee');
+      expect(listAllHuman.stdout).toContain('hello: 有');
+      expect(listAllHuman.stdout).toContain('memory: 3 个文件');
+
       const listJson = await runCli(['list', '--json']);
       expect(listJson.status).toBe(0);
       const parsed = JSON.parse(listJson.stdout);
       expect(parsed.issues).toHaveLength(1);
       expect(parsed.files).toHaveLength(1);
+      expect(parsed.workspaces).toHaveLength(1);
 
       // 3. apply 成功
       const okFile = path.join(dir, 'ok.json');
@@ -325,6 +352,28 @@ describe('cosyee:evolve 插件', () => {
         url: '/api/evolve/merge',
         body: { file: 'delegate/prompts/agents/research.md', content: '# merged content\n' },
       });
+
+      // 7. resolve
+      const rsl = await runCli(['resolve', 'iss_1', 'iss_2', '--commit', 'a1b2c3d']);
+      expect(rsl.status).toBe(0);
+      expect(rsl.stdout).toContain('已解决问题 (2)');
+      expect(rsl.stdout).toContain('a1b2c3d');
+      expect(rsl.stdout).toContain('iss_1, iss_2');
+      expect(received[received.length - 1]).toMatchObject({
+        method: 'POST',
+        url: '/api/evolve/resolve',
+        body: { ids: ['iss_1', 'iss_2'], commit: 'a1b2c3d' },
+      });
+
+      const rslJson = await runCli(['resolve', 'iss_1', '--commit=a1b2c3d', '--json']);
+      expect(rslJson.status).toBe(0);
+      expect(JSON.parse(rslJson.stdout)).toMatchObject({
+        ok: true,
+        issues: [{ id: 'iss_1', status: 'resolved', fixCommit: 'a1b2c3d' }],
+      });
+
+      const rslMissingCommit = await runCli(['resolve', 'iss_1']);
+      expect(rslMissingCommit.status).toBe(2);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

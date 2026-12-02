@@ -104,10 +104,14 @@ import { Speech } from './speech/index.js';
 import { TwoFaService } from './twofa/index.js';
 import { ensureTwoFaPlugin } from './twofa/skill.js';
 import { ensureShipPlugin } from './ship/skill.js';
-import { findSourceRepo, setSourceRepo } from './skillAssets.js';
+import { findSourceRepo, setProjectSectionWrapper, setSourceRepo } from './skillAssets.js';
 import { ASSET_DIRS, setUserAssetsRoot, syncUserAssets } from './evolve/userAssets.js';
+import { setWorkspaceSource } from './evolve/roots.js';
 import { EvolveService } from './evolve/service.js';
 import { EVOLVE_SKILL_DIRS, ensureEvolvePlugin, evolveFooter, watchSkillAssets } from './evolve/skill.js';
+import { SKILL_NAME_BY_DIR } from './evolve/targets.js';
+import { readGlobalInjection } from './hello/global.js';
+import { ensureHelloPlugin, helloWrapperPath } from './hello/skill.js';
 import { TerminalManager } from './terminal/index.js';
 
 /** state.json 里最多保留多少个会话的配置记录（超出丢最久没用的） */
@@ -435,6 +439,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   // 运行时一律读用户目录里的资源副本（读取前同步出厂版本）
   const userAssetsDir = path.join(dataHome(), 'assets');
   setUserAssetsRoot(userAssetsDir);
+  setWorkspaceSource(() => workspaces.list().list);
   // 启动时整体同步一次，出厂更新待合并的状态马上能在面板里看到
   for (const d of ASSET_DIRS) {
     try {
@@ -448,6 +453,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const evolve = new EvolveService({
     dataHome: dataHome(),
     sourceMode: () => !!sourceRepo,
+    sourceRepo: () => sourceRepo ?? null,
     broadcast: (msg) => broadcastGlobal(msg),
     initialEnabled: store.state.evolveEnabled,
     onEnabledChange: (enabled) => {
@@ -486,33 +492,52 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const browserPlugin = () => {
     void browserInstall.ensureSkills();
     const pluginDir = path.join(dataHome(), 'claude-plugin');
-    renderSafely('browser', () =>
-      ensureBrowserPlugin({
-        pluginDir,
-        dataDir: path.join(dataHome(), 'browser'),
-        install: browserInstall,
-        evolveFooter: evolveFooterFor('cosyee:browser'),
-      }),
-    );
-    renderSafely('2fa', () => ensureTwoFaPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:2fa') }));
-    renderSafely('ship', () => ensureShipPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:ship') }));
-    renderSafely('video', () => ensureVideoPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:video') }));
-    renderSafely('offices', () =>
-      ensureOfficesPlugin({ pluginDir, root: officesRoot(), evolveFooter: evolveFooterFor('cosyee:offices') }),
-    );
-    renderSafely('toolkit', () =>
-      ensureToolkitPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:toolkit') }),
-    );
-    renderSafely('delegate-probe', () => ensureDelegateProbePlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:delegate-probe') }));
-    renderSafely('ui-design', () => ensureUiDesignPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:ui-design') }));
-    renderSafely('builtin-skill-creator', () =>
-      ensureBuiltinSkillCreatorPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:builtin-skill-creator') }),
-    );
-    renderSafely('evolve', () => ensureEvolvePlugin({ pluginDir }));
+    const helloWrapper = helloWrapperPath(pluginDir);
+    const helloWrapperPosix = process.platform === 'win32' ? helloWrapper.replace(/\\/g, '/') : helloWrapper;
+    setProjectSectionWrapper(helloWrapperPosix, (dir) => SKILL_NAME_BY_DIR[dir] ?? null);
+    try {
+      renderSafely('browser', () =>
+        ensureBrowserPlugin({
+          pluginDir,
+          dataDir: path.join(dataHome(), 'browser'),
+          install: browserInstall,
+          evolveFooter: evolveFooterFor('cosyee:browser'),
+        }),
+      );
+      renderSafely('2fa', () => ensureTwoFaPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:2fa') }));
+      renderSafely('ship', () => ensureShipPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:ship') }));
+      renderSafely('video', () => ensureVideoPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:video') }));
+      renderSafely('offices', () =>
+        ensureOfficesPlugin({ pluginDir, root: officesRoot(), evolveFooter: evolveFooterFor('cosyee:offices') }),
+      );
+      renderSafely('toolkit', () =>
+        ensureToolkitPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:toolkit') }),
+      );
+      renderSafely('delegate-probe', () => ensureDelegateProbePlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:delegate-probe') }));
+      renderSafely('ui-design', () => ensureUiDesignPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:ui-design') }));
+      renderSafely('builtin-skill-creator', () =>
+        ensureBuiltinSkillCreatorPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:builtin-skill-creator') }),
+      );
+      renderSafely('hello', () => ensureHelloPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:hello') }));
+      renderSafely('evolve', () => ensureEvolvePlugin({ pluginDir }));
+    } finally {
+      setProjectSectionWrapper(null);
+    }
     return pluginDir;
   };
+  let lastGlobalMain = readGlobalInjection('main');
+  let onGlobalChanged: () => void = () => {};
+  const checkGlobalInjection = () => {
+    const next = readGlobalInjection('main');
+    if (next === lastGlobalMain) return;
+    lastGlobalMain = next;
+    onGlobalChanged();
+  };
   rerenderSkills = () => { browserPlugin(); };
-  const stopSkillWatcher = watchSkillAssets({ repoRoot: sourceRepo, userRoot: userAssetsDir }, rerenderSkills);
+  const stopSkillWatcher = watchSkillAssets({ repoRoot: sourceRepo, userRoot: userAssetsDir }, () => {
+    rerenderSkills();
+    checkGlobalInjection();
+  });
   setDelegatePluginDir(browserPlugin);
   let actualPort = wantPort;
   const agentToken = opts.agentToken ?? crypto.randomBytes(32).toString('hex');
@@ -692,6 +717,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     },
     replies,
   });
+  onGlobalChanged = () => manager.onGlobalInjectionChanged();
   const drain = new DrainController({
     manager,
     delegates: {

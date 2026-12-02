@@ -31,13 +31,16 @@ import {
   revertChange as doRevertChange,
 } from './apply.js';
 import { IssueStore } from './issues.js';
+import { scanMemoryInbox } from './memoryScan.js';
 import { Monitor, type MonitorSignal } from './monitor.js';
+import { listWorkspaces } from './roots.js';
 import { isBuiltinTarget, targetFiles, targetLabel } from './targets.js';
 import { pendingUpstream } from './userAssets.js';
 
 export interface EvolveServiceOptions {
   dataHome: string;
   sourceMode: () => boolean;
+  sourceRepo?: () => string | null;
   broadcast: (msg: ServerMsg) => void;
   now?: () => number;
   /** 初始开关状态（缺省为 true） */
@@ -98,6 +101,7 @@ export function skillTargetFromSummary(summary: string): EvolveTarget | null {
 }
 
 const EMPTY_UPSTREAM = new Map<string, { base: string; next: string }>();
+const MEMORY_SCAN_INTERVAL_MS = 60 * 60_000;
 
 function pickCall(c: ToolCallRecord): Pick<ToolCallRecord, 'tool' | 'summary' | 'durationMs' | 'status'> {
   return {
@@ -147,7 +151,9 @@ export class EvolveService {
   readonly monitor: Monitor;
   readonly issues: IssueStore;
   readonly changesDir: string;
+  private readonly memoryStateFile: string;
   private readonly now: () => number;
+  private memoryScanTimer: ReturnType<typeof setInterval> | null = null;
   private _enabled: boolean;
   private closed = false;
 
@@ -155,6 +161,7 @@ export class EvolveService {
     this.now = opts.now ?? Date.now;
     this._enabled = opts.initialEnabled ?? true;
     this.changesDir = path.join(opts.dataHome, 'evolve', 'changes');
+    this.memoryStateFile = path.join(opts.dataHome, 'evolve', 'memory-state.json');
 
     this.issues = new IssueStore({
       file: path.join(opts.dataHome, 'evolve', 'issues.json'),
@@ -163,6 +170,7 @@ export class EvolveService {
       isBuiltinTarget,
       targetLabel,
       sourceMode: opts.sourceMode,
+      sourceRepo: opts.sourceRepo,
       enabled: () => this._enabled,
       targetInfo: (t) => this.buildTargetInfo(t),
       onSummary: (summary) => opts.broadcast({ t: 'evolve', summary }),
@@ -187,7 +195,10 @@ export class EvolveService {
       });
     });
 
-    if (this._enabled) this.monitor.startTimer();
+    if (this._enabled) {
+      this.monitor.startTimer();
+      this.startMemoryScan();
+    }
   }
 
   /** 当前是否开启自我优化 */
@@ -203,8 +214,10 @@ export class EvolveService {
     if (!next) {
       this.monitor.stopTimer();
       this.monitor.discardOpen();
+      this.stopMemoryScan();
     } else if (!this.closed) {
       this.monitor.startTimer();
+      this.startMemoryScan();
     }
     this.opts.onEnabledChange?.(next);
     this.opts.broadcast({ t: 'evolve', summary: this.issues.summary() });
@@ -302,6 +315,10 @@ export class EvolveService {
     return doRevertChange(changeId, this.issues, { changesDir: this.changesDir, now: this.now });
   }
 
+  resolveWithCommit(ids: readonly string[], commit: string): EvolveIssue[] {
+    return this.issues.resolveWithCommit(ids, commit);
+  }
+
   listChanges(): EvolveChange[] {
     return doListChanges(this.changesDir);
   }
@@ -336,7 +353,32 @@ export class EvolveService {
     this.closed = true;
     setOverrideIssueReporter(null);
     this.monitor.stopTimer();
+    this.stopMemoryScan();
     return this.issues.flush();
+  }
+
+  private runMemoryScan(): void {
+    if (this.closed || !this._enabled) return;
+    scanMemoryInbox({
+      workspaces: listWorkspaces,
+      stateFile: this.memoryStateFile,
+      now: this.now,
+      report: (r) => {
+        this.issues.report(r);
+      },
+    });
+  }
+
+  private startMemoryScan(): void {
+    this.stopMemoryScan();
+    this.runMemoryScan();
+    this.memoryScanTimer = setInterval(() => this.runMemoryScan(), MEMORY_SCAN_INTERVAL_MS);
+    this.memoryScanTimer.unref?.();
+  }
+
+  private stopMemoryScan(): void {
+    if (this.memoryScanTimer) clearInterval(this.memoryScanTimer);
+    this.memoryScanTimer = null;
   }
 
   private onSignal(s: MonitorSignal): void {

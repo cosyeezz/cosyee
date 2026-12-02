@@ -279,6 +279,19 @@ describe('flavor', () => {
     const lp = kirocliAcpFlavor.loadSessionParams!({ sessionId: 's9' } as never) as { _meta: { kiro: { customAgents: Array<{ prompt: string }> } } };
     expect(lp._meta.kiro.customAgents[0]!.prompt).toContain('REMEMBER-ME');
 
+    // 续聊带了最新 systemPrompt 时重写 remember 并直接用新提示
+    const acctDir = path.join(tmp, 'kiro-acct');
+    const lpUpdated = kirocliAcpFlavor.loadSessionParams!({
+      sessionId: 's9',
+      account: { id: 'a1', dir: acctDir, label: '' },
+      runOptions: { systemPrompt: 'UPDATED-GLOBAL-PROMPT' },
+    } as never) as { _meta: { kiro: { customAgents: Array<{ prompt: string }> } } };
+    expect(lpUpdated._meta.kiro.customAgents[0]!.prompt).toContain('UPDATED-GLOBAL-PROMPT');
+    expect(lpUpdated._meta.kiro.customAgents[0]!.prompt).not.toContain('REMEMBER-ME');
+    const lpRecalled = kirocliAcpFlavor.loadSessionParams!({ sessionId: 's9', account: { id: 'a1', dir: acctDir, label: '' } } as never) as { _meta: { kiro: { customAgents: Array<{ prompt: string }> } } };
+    expect(lpRecalled._meta.kiro.customAgents[0]!.prompt).toContain('UPDATED-GLOBAL-PROMPT');
+    expect(fs.readFileSync(path.join(acctDir, 'cosyee-session-prompts', 's9.txt'), 'utf8')).toContain('UPDATED-GLOBAL-PROMPT');
+
     const { calls, session } = fakeSession('s9');
     await kirocliAcpFlavor.configureSession!({
       session,

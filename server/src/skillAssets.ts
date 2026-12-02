@@ -121,6 +121,24 @@ export function writeIfChanged(file: string, content: string | Buffer, mode: num
   fs.renameSync(tmp, file);
 }
 
+export interface ProjectSectionConfig {
+  /** hello 包装脚本的 posix 路径 */
+  wrapper: string;
+  /** 内置 skill 短名（如 browser / 2fa / ui-design） */
+  skill: string;
+}
+
+const PROJECT_SECTION_EXCLUDED_DIRS = new Set(['evolve', 'hello']);
+let defaultProjectSection: { wrapper: string; skillOfDir?: (dir: string) => string | null } | null = null;
+
+/** 设置 renderSkillDir 默认使用的项目分节包装脚本（server.ts 渲染前设置，自动排除 evolve / hello） */
+export function setProjectSectionWrapper(
+  wrapper: string | null,
+  skillOfDir?: (dir: string) => string | null,
+): void {
+  defaultProjectSection = wrapper ? { wrapper, skillOfDir } : null;
+}
+
 export interface RenderSkillDirOptions {
   /** skill 源码目录名（如 browser / video / ship / twofa / evolve） */
   dir: string;
@@ -132,6 +150,8 @@ export interface RenderSkillDirOptions {
   footer?: string;
   /** 可选覆盖 assets 源目录（测试用） */
   sourceDir?: string;
+  /** 为 SKILL.md 注入当前项目分节（allowed-tools 与 !`... section <skill>`）；传 null 可显式禁用默认注入 */
+  projectSection?: ProjectSectionConfig | null;
 }
 
 /** 目录下全部文件的相对路径（正斜杠），跳过渲染清单 */
@@ -185,9 +205,77 @@ export function removeEmptyParents(dir: string, stopAt: string): void {
   }
 }
 
+function resolveProjectSection(opts: RenderSkillDirOptions): ProjectSectionConfig | null {
+  if (opts.projectSection) return opts.projectSection;
+  if (opts.projectSection === null || !defaultProjectSection) return null;
+  if (PROJECT_SECTION_EXCLUDED_DIRS.has(opts.dir)) return null;
+  const skill = defaultProjectSection.skillOfDir
+    ? defaultProjectSection.skillOfDir(opts.dir)
+    : path.basename(opts.target);
+  if (!skill || PROJECT_SECTION_EXCLUDED_DIRS.has(skill)) return null;
+  return { wrapper: defaultProjectSection.wrapper, skill };
+}
+
+function quoteShellArgIfNeeded(s: string): string {
+  return /[\s'"\\$`]/.test(s) ? `'${s.replace(/'/g, `'\\''`)}'` : s;
+}
+
+function mergeAllowedTools(text: string, rule: string): string {
+  const fmMatch = /^---\n([\s\S]*?)\n---(?=\n|$)/.exec(text);
+  if (!fmMatch) return text;
+  const lines = fmMatch[1]!.split('\n');
+  const idx = lines.findIndex((line) => /^allowed-tools\s*:/.test(line));
+  if (idx === -1) {
+    lines.push(`allowed-tools: ${rule}`);
+  } else {
+    const line = lines[idx]!;
+    const colonIdx = line.indexOf(':');
+    const rest = line.slice(colonIdx + 1).trim();
+    if (rest) {
+      const isBracket = rest.startsWith('[') && rest.endsWith(']');
+      const inner = isBracket ? rest.slice(1, -1) : rest;
+      const items = inner
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (!items.includes(rule)) items.push(rule);
+      lines[idx] = isBracket
+        ? `allowed-tools: [${items.join(', ')}]`
+        : `allowed-tools: ${items.join(', ')}`;
+    } else {
+      let lastItemIdx = -1;
+      let indent = '  ';
+      const existing: string[] = [];
+      for (let j = idx + 1; j < lines.length; j++) {
+        const cur = lines[j]!;
+        if (!cur.trim() || cur.trim().startsWith('#')) continue;
+        const m = /^(\s*)-\s+(.+)$/.exec(cur);
+        if (!m) break;
+        indent = m[1] || '  ';
+        existing.push(m[2]!.trim());
+        lastItemIdx = j;
+      }
+      if (lastItemIdx === -1) {
+        lines[idx] = `allowed-tools: ${rule}`;
+      } else if (!existing.includes(rule)) {
+        lines.splice(lastItemIdx + 1, 0, `${indent}- ${rule}`);
+      }
+    }
+  }
+  const updatedFm = `---\n${lines.join('\n')}\n---`;
+  return updatedFm + text.slice(fmMatch[0].length);
+}
+
+function applyProjectSection(text: string, ps: ProjectSectionConfig): string {
+  const rule = `Bash(${ps.wrapper} section *)`;
+  const withTools = mergeAllowedTools(text, rule);
+  const bangLine = `!\`${quoteShellArgIfNeeded(ps.wrapper)} section ${ps.skill}\``;
+  return withTools.replace(/\n*$/, '\n\n') + bangLine + '\n';
+}
+
 /**
  * 递归将 assets 目录渲染到 target：
- * - 文本文件替换 {{NAME}} 占位符（统一 LF），SKILL.md 末尾追加 footer
+ * - 文本文件替换 {{NAME}} 占位符（统一 LF），跳过 projects/ 子目录，SKILL.md 按需注入 projectSection 并追加 footer
  * - scripts/ 下的文件权限 0755，其余 0644
  * - 用 .rendered.json 清单跟踪已渲染文件，删除 assets 中已移除的旧文件（不碰清单外的其他文件）
  */
@@ -196,7 +284,10 @@ export function renderSkillDir(opts: RenderSkillDirOptions): void {
   if (!srcRoot) throw new Error(`找不到 skill 资源目录: ${opts.dir}`);
 
   const vars = opts.vars ?? {};
-  const relFiles = collectFiles(srcRoot).sort();
+  const projectSection = resolveProjectSection(opts);
+  const relFiles = collectFiles(srcRoot)
+    .filter((rel) => !rel.startsWith('projects/'))
+    .sort();
   const nextSet = new Set(relFiles);
   const manifestPath = path.join(opts.target, MANIFEST_NAME);
   const prevFiles = readManifest(manifestPath);
@@ -211,6 +302,9 @@ export function renderSkillDir(opts: RenderSkillDirOptions): void {
       continue;
     }
     let text = fillTemplate(buf.toString('utf8').replace(/\r\n/g, '\n'), vars, rel === 'SKILL.md');
+    if (rel === 'SKILL.md' && projectSection) {
+      text = applyProjectSection(text, projectSection);
+    }
     if (rel === 'SKILL.md' && opts.footer && opts.footer.trim()) {
       text = text.replace(/\n*$/, '\n\n') + opts.footer.replace(/^\n+/, '').replace(/\n*$/, '\n');
     }

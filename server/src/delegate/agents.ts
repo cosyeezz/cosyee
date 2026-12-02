@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Effort, SubagentTypeInfo } from '@cosyee/shared';
 import { frontmatterDescription, splitFrontmatter } from '../skillsDisk.js';
+import { readGlobalInjection } from '../hello/global.js';
 import { agentPromptText, systemNotesText } from './texts.js';
 
 export interface DelegateAgent {
@@ -361,5 +362,7 @@ export function formatAgentList(agents: DelegateAgent[], query?: string): string
 }
 
 export function agentSystemPrompt(agent: DelegateAgent): string {
-  return `${agent.prompt}\n\n${systemNotesText()}`;
+  const base = `${agent.prompt}\n\n${systemNotesText()}`;
+  const global = readGlobalInjection('sub').trim();
+  return global ? `${base}\n\n${global}` : base;
 }

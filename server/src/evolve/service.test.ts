@@ -59,6 +59,7 @@ beforeEach(() => {
   service = new EvolveService({
     dataHome,
     sourceMode: () => true,
+    sourceRepo: () => repo,
     broadcast: (m) => broadcasts.push(m),
     now: () => now,
   });
@@ -365,6 +366,7 @@ describe('EvolveService 信号升级、孤儿进程与推送', () => {
 
     service.reportIssue({ target: 'skill:cosyee:browser', kind: 'doc_mismatch', title: '文档过期' });
     const summary = service.issues.summary();
+    expect(summary.sourceRepo).toBe(repo);
     const browserTarget = summary.targets.find((t) => t.target === 'skill:cosyee:browser')!;
     expect(browserTarget.chars).toBeDefined();
     expect(browserTarget.chars!.current).toBeGreaterThan(0);
@@ -555,6 +557,22 @@ describe('HTTP 路由与鉴权', () => {
 
     const revertRes = await api('POST', '/api/evolve/revert', { auth: 'agent', body: { changeId } });
     expect(revertRes.status).toBe(200);
+
+    // 3.5 resolve（agent token 允许；参数或 commit 不合法返回 400；无 token 返回 403）
+    expect((await api('POST', '/api/evolve/resolve', { auth: 'none', body: { ids: [issueId], commit: 'abcdef1' } })).status).toBe(403);
+    expect((await api('POST', '/api/evolve/resolve', { auth: 'agent', body: { ids: [], commit: 'abcdef1' } })).status).toBe(400);
+    expect((await api('POST', '/api/evolve/resolve', { auth: 'agent', body: { ids: [issueId], commit: 'bad' } })).status).toBe(400);
+    const resolveRes = await api('POST', '/api/evolve/resolve', {
+      auth: 'agent',
+      body: { ids: [issueId], commit: '1234567abcdef' },
+    });
+    expect(resolveRes.status).toBe(200);
+    expect(resolveRes.json).toMatchObject({
+      ok: true,
+      issues: [{ id: issueId, status: 'resolved', fixCommit: '1234567abcdef' }],
+    });
+    // 恢复为 open，不影响后续用例对 open 列表的断言
+    service.issues.setStatus(issueId, 'open');
 
     // 4. 用户专属接口拒绝 agent token 与无 token
     for (const [m, url, body] of [

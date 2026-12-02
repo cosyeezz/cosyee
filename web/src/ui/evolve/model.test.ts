@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { EvolveIssue } from '@cosyee/shared';
-import { collapseDiff, diffLines, diffStat, fmtMs, fmtRate, isIssueList, isStats, taskText } from './model';
+import { bugCommand, bugIssues, collapseDiff, diffLines, diffStat, EVOLVE_COMMAND, fmtMs, fmtRate, isIssueList, isStats, shortHash, taskText } from './model';
 
 describe('diffLines', () => {
   it('行级增删，公共头尾保留', () => {
@@ -53,5 +53,38 @@ describe('taskText', () => {
     expect(t).toContain('严重问题');
     expect(t).toContain('给 bash 加后台模式');
     expect(t).toContain('npm run build');
+    expect(t).toContain('编号：i1');
+  });
+});
+
+describe('优化 / 解决 bug 的预填', () => {
+  const base: EvolveIssue = {
+    id: 'x', key: 'k', target: 'tool:bash', kind: 'stuck', layer: 'code', severe: false, title: 't',
+    count: 1, firstAt: 1, lastAt: 1, status: 'open', evidence: [],
+  };
+  it('优化不带对象', () => {
+    expect(EVOLVE_COMMAND).toBe('/cosyee:evolve');
+  });
+  it('只取未处理的源码层问题，严重的在前，其余按更新时间倒序', () => {
+    const list = [
+      { ...base, id: 'a', lastAt: 5 },
+      { ...base, id: 'b', layer: 'text' as const, lastAt: 9 },
+      { ...base, id: 'c', lastAt: 1, severe: true },
+      { ...base, id: 'd', lastAt: 8 },
+      { ...base, id: 'e', status: 'ignored' as const, lastAt: 9 },
+    ];
+    expect(bugIssues(list).map((i) => i.id)).toEqual(['c', 'd', 'a']);
+  });
+  it('第一行是 /cosyee:evolve bug，问题之间空一行', () => {
+    const text = bugCommand([{ ...base, id: 'a', title: '甲' }, { ...base, id: 'b', title: '乙' }], () => '工具: bash');
+    const parts = text.split('\n\n');
+    expect(parts[0]).toBe('/cosyee:evolve bug');
+    expect(parts).toHaveLength(3);
+    expect(parts[1]).toContain('甲');
+    expect(parts[1]).toContain('编号：a');
+    expect(parts[2]).toContain('乙');
+  });
+  it('短哈希取 7 位', () => {
+    expect(shortHash(' a3f9c21e8b04d7f6 ')).toBe('a3f9c21');
   });
 });

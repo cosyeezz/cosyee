@@ -256,11 +256,14 @@ describe('Claude 委派参数解析', () => {
     expect(ro[ro.indexOf('--permission-mode') + 1]).toBe('bypassPermissions');
     expect(ro).toContain('--allow-dangerously-skip-permissions');
 
-    const resume = buildClaudeDelegateArgs({ sessionId: 'sid-9', systemPrompt: 'ignored' }, 'claude');
+    const resume = buildClaudeDelegateArgs({ sessionId: 'sid-9', systemPrompt: 'updated sys' }, 'claude');
     expect(resume).toContain('--disable-slash-commands');
     expect(resume[resume.indexOf('--resume') + 1]).toBe('sid-9');
-    expect(resume).not.toContain('--append-system-prompt');
+    expect(resume[resume.indexOf('--append-system-prompt') + 1]).toBe('updated sys');
     expect(resume).not.toContain('--model');
+
+    const resumeNoPrompt = buildClaudeDelegateArgs({ sessionId: 'sid-9' }, 'claude');
+    expect(resumeNoPrompt).not.toContain('--append-system-prompt');
   });
 });
 

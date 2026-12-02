@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { injectSkills, missingMcp, resolveDelegateSkills, syncedMcpNames } from './delegate/skillInject.js';
+import { expandBangLines, injectSkills, missingMcp, resolveDelegateSkills, syncedMcpNames } from './delegate/skillInject.js';
+import { ensureHelloPlugin, helloWrapperPath } from './hello/skill.js';
 import { stripSkillBlock, TASK_SKILL_NOTE } from './skillMention.js';
 import { evolveFooter } from './evolve/skill.js';
 
@@ -76,6 +77,84 @@ describe('resolveDelegateSkills', () => {
     const r = resolveDelegateSkills(['nope', 'video', 'cosyee:..', 'cosyee:missing'], { configDir, cwd, pluginDir });
     expect(r.skills).toEqual([]);
     expect(r.unknown).toEqual(['nope', 'video', 'cosyee:..', 'cosyee:missing']);
+  });
+
+  it('内置 skill 读取时在 cwd 下展开匹配 hello 包装路径的 !`…` 行，其它 !`…` 保留原样', () => {
+    ensureHelloPlugin({ pluginDir, assetsRoot: null });
+    writeFile(path.join(cwd, 'docs', 'hello', 'index.md'), '- auth：认证与会话入口\n');
+    const r = resolveDelegateSkills(['cosyee:hello'], { configDir, cwd, pluginDir });
+    expect(r.unknown).toEqual([]);
+    expect(r.skills).toHaveLength(1);
+    const body = r.skills[0]!.body;
+    expect(body).toContain('- auth：认证与会话入口');
+    expect(body).not.toContain('!`');
+
+    // 其它内置 skill 里不匹配 hello 包装的 !`…` 原样保留，匹配的会被展开
+    const wrapper = helloWrapperPath(pluginDir).replace(/\\/g, '/');
+    writeFile(
+      path.join(pluginDir, 'skills', 'custom', 'SKILL.md'),
+      md(`head\n!\`${wrapper} root\`\n!\`echo keep-me\`\ntail`),
+    );
+    const r2 = resolveDelegateSkills(['cosyee:custom'], { configDir, cwd, pluginDir });
+    expect(r2.skills[0]!.body).toContain('- auth：认证与会话入口');
+    expect(r2.skills[0]!.body).toContain('!`echo keep-me`');
+  });
+});
+
+describe('expandBangLines', () => {
+  const toPosix = (p: string) => p.replace(/\\/g, '/');
+
+  function makeShWrapper(name: string, jsBody: string): string {
+    const mjs = path.join(tmp, 'bin', `${name}.mjs`);
+    const sh = path.join(tmp, 'bin', name);
+    writeFile(mjs, jsBody);
+    const nodePosix = toPosix(process.execPath);
+    const mjsPosix = toPosix(mjs);
+    writeFile(sh, `#!/bin/sh\nexec '${nodePosix}' '${mjsPosix}' "$@"\n`);
+    fs.chmodSync(sh, 0o755);
+    return toPosix(sh);
+  }
+
+  it('匹配 allow 的行首与空白后 !`…` 在 o.cwd 下执行并替换输出；不匹配或无前导空白的原样保留', () => {
+    const sh = makeShWrapper(
+      'echo-cwd',
+      `import path from 'node:path';
+const arg = process.argv[2] || '';
+process.stdout.write(arg + '@' + path.basename(process.cwd()) + '\\n');
+`,
+    );
+    const escaped = sh.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const allow = new RegExp(`^${escaped}(?:\\s|$)`);
+    const subCwd = path.join(cwd, 'my-proj');
+    fs.mkdirSync(subCwd, { recursive: true });
+
+    const input = [
+      `!\`${sh} first\``,
+      `prefix !\`${sh} second\``,
+      `nospace!\`${sh} nope\``,
+      `!\`echo other\``,
+    ].join('\n');
+
+    const out = expandBangLines(input, { cwd: subCwd, allow });
+    expect(out).toBe([
+      'first@my-proj',
+      'prefix second@my-proj',
+      `nospace!\`${sh} nope\``,
+      '!`echo other`',
+    ].join('\n'));
+  });
+
+  it('命令失败（非零退出）或超时时替换为空字符串', () => {
+    const failSh = makeShWrapper('fail-cmd', 'process.stderr.write("boom\\n"); process.exit(1);\n');
+    const slowSh = makeShWrapper('slow-cmd', 'setTimeout(() => process.stdout.write("late"), 600);\n');
+    const binPrefix = toPosix(path.join(tmp, 'bin')).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const allow = new RegExp(`^${binPrefix}/`);
+
+    const outFail = expandBangLines(`before\n!\`${failSh}\`\nafter`, { cwd, allow });
+    expect(outFail).toBe('before\n\nafter');
+
+    const outTimeout = expandBangLines(`before\n!\`${slowSh}\`\nafter`, { cwd: os.tmpdir(), allow, timeoutMs: 150 });
+    expect(outTimeout).toBe('before\n\nafter');
   });
 });
 

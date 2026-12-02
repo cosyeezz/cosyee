@@ -1,4 +1,4 @@
-// 自我优化面板的纯逻辑：文案、响应校验、行级 diff、「复制为任务」文本。不依赖 React，方便单测。
+// 自我优化面板的纯逻辑：文案、响应校验、行级 diff、「优化 / 解决 bug」预填命令。不依赖 React，方便单测。
 import { evolveTargetLabel } from '@cosyee/shared';
 import type {
   EvolveChange,
@@ -153,10 +153,11 @@ export function diffStat(ops: DiffOp[]): { add: number; del: number } {
   return { add, del };
 }
 
-/** 「复制为任务」：给开发者（或另一个会话）的一段任务描述，涉及源码层的问题不由自我优化流程自动改 */
+/** 一个源码层问题的任务描述（「解决 bug」预填时逐条拼进去）；带上编号，修复后 evolve 用它标记已解决 */
 export function taskText(issue: EvolveIssue, label: string): string {
   const lines = [
     `需要修改源码的问题：${issue.title}`,
+    `编号：${issue.id}`,
     `对象：${label}（${issue.target}）`,
     `类型：${KIND_LABEL[issue.kind]}，已出现 ${issue.count} 次${issue.severe ? '，属于严重问题' : ''}`,
   ];
@@ -172,10 +173,23 @@ export function taskText(issue: EvolveIssue, label: string): string {
   return lines.join('\n');
 }
 
-/** 发起优化时预填进输入框的完整命令（内置 skill 的机器名） */
-export function evolveCommand(target: EvolveTarget): string {
-  return `/cosyee:evolve ${target}`;
+/** 「优化」预填的命令：不带对象 = 整理全部（内置能力、全局注入、项目知识、记忆收件箱、去重、出厂合并） */
+export const EVOLVE_COMMAND = '/cosyee:evolve';
+
+/** 「解决 bug」要处理的问题：所有未处理且层级为源码的，严重的在前，其余按更新时间倒序 */
+export function bugIssues(open: EvolveIssue[]): EvolveIssue[] {
+  return open
+    .filter((i) => i.status === 'open' && i.layer === 'code')
+    .sort((a, b) => Number(b.severe) - Number(a.severe) || byLastAt(a, b));
 }
+
+/** 「解决 bug」预填的文字：第一行命令，之后每个问题一段，段间空一行 */
+export function bugCommand(issues: EvolveIssue[], label: (target: string) => string): string {
+  return [`${EVOLVE_COMMAND} bug`, ...issues.map((i) => taskText(i, label(i.target)))].join('\n\n');
+}
+
+/** 修复提交的短哈希（7 位） */
+export const shortHash = (h: string) => h.trim().slice(0, 7);
 
 export function fmtMs(ms: number | undefined): string {
   if (ms === undefined || !Number.isFinite(ms)) return '-';

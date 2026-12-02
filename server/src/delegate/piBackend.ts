@@ -422,7 +422,11 @@ export class PiBackend implements DelegateBackend {
     let promptFile: string | null = null;
     try {
       ensurePiAgentDir(account.dir);
-      promptFile = resume && fs.existsSync(promptFileOf(account.dir, sessionId)) ? promptFileOf(account.dir, sessionId) : writePromptFile(account.dir, sessionId, resume ? undefined : o.systemPrompt);
+      // 续聊带了最新系统提示词时重写提示文件，使全局注入变更等立即生效；未传系统提示词时沿用已有文件
+      promptFile =
+        resume && o.systemPrompt === undefined && fs.existsSync(promptFileOf(account.dir, sessionId))
+          ? promptFileOf(account.dir, sessionId)
+          : writePromptFile(account.dir, sessionId, o.systemPrompt);
     } catch {
       promptFile = null;
     }

@@ -28,6 +28,8 @@ import { CONFIG_BOUNDS, FACTORY_CONFIG } from '../delegate/texts.js';
 import { isSafeId } from '../paths.js';
 import { budgetLimits, checkBudget, countChars, countRules } from './budget.js';
 import type { IssueStore } from './issues.js';
+import { markCurated } from './memoryScan.js';
+import { listWorkspaceSummaries, resolveEvolveFile, type ResolvedFile } from './roots.js';
 import {
   OWN_TOOL_NAMES,
   REPORT_ISSUE_TOOL,
@@ -68,7 +70,8 @@ const AGENT_LIST_SENTINEL = '__COSYEE_EVOLVE_AGENT_LIST_SENTINEL__';
 
 const normalizeLf = (text: string): string => text.replace(/\r\n/g, '\n');
 const isPlainObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
-const modeOf = (file: string): number => {
+const modeOf = (resolved: ResolvedFile, file: string): number => {
+  if (resolved.kind !== 'assets') return 0o644;
   const slash = file.indexOf('/');
   const rel = slash >= 0 ? file.slice(slash + 1) : file;
   return rel.startsWith('scripts/') ? 0o755 : 0o644;
@@ -80,25 +83,21 @@ function requireAssetsRoot(): string {
   return root;
 }
 
-function userFilePath(root: string, file: string): string {
-  return path.join(root, ...file.split('/'));
-}
-
 function dirOf(file: string): string {
   const slash = file.indexOf('/');
   return slash > 0 ? file.slice(0, slash) : '';
 }
 
-function readUserText(root: string, file: string): string | null {
+function readAbsFile(absPath: string): { exists: false } | { exists: true; text: string | null } {
   try {
-    const buf = fs.readFileSync(userFilePath(root, file));
+    const buf = fs.readFileSync(absPath);
     const len = Math.min(buf.length, 8000);
     for (let i = 0; i < len; i++) {
-      if (buf[i] === 0) return null;
+      if (buf[i] === 0) return { exists: true, text: null };
     }
-    return normalizeLf(buf.toString('utf8'));
+    return { exists: true, text: normalizeLf(buf.toString('utf8')) };
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return { exists: false };
     throw e;
   }
 }
@@ -254,27 +253,61 @@ function validateScriptSyntax(file: string, content: string): string[] {
   }
 }
 
-function validateContent(file: string, content: string, opts: { checkTextBudget: boolean; before?: string }): string[] {
+function validateContent(
+  file: string,
+  content: string,
+  resolved: ResolvedFile,
+  opts: { checkTextBudget: boolean; before?: string; isCreate?: boolean },
+): string[] {
   if (content.includes('\0')) return [`${file}: 内容含有空字符`];
-  if (file === 'delegate/tools.json') return validateToolsJson(content);
-  if (file === 'delegate/config.json') return validateConfigJson(content);
-  if (file.endsWith('.json')) {
-    try {
-      JSON.parse(content);
-      return [];
-    } catch (e) {
-      return [`${file}: JSON 解析失败: ${e instanceof Error ? e.message : String(e)}`];
+
+  if (resolved.kind === 'assets') {
+    if (file === 'delegate/tools.json') return validateToolsJson(content);
+    if (file === 'delegate/config.json') return validateConfigJson(content);
+    if (file.endsWith('.json')) {
+      try {
+        JSON.parse(content);
+        return [];
+      } catch (e) {
+        return [`${file}: JSON 解析失败: ${e instanceof Error ? e.message : String(e)}`];
+      }
     }
+    const errors: string[] = [];
+    if (opts.checkTextBudget) {
+      if (resolved.budget.factory) {
+        const factory = factoryText(file) ?? opts.before ?? content;
+        const budget = checkBudget({ factory, before: opts.before, after: content });
+        if (!budget.ok) {
+          for (const err of budget.errors) errors.push(`${file}: ${err}`);
+        }
+      } else if (resolved.budget.maxChars !== undefined) {
+        const chars = countChars(content);
+        if (chars > resolved.budget.maxChars) {
+          errors.push(`${file}: 字数超出上限：${chars} > ${resolved.budget.maxChars}`);
+        }
+      }
+    }
+    errors.push(...validateScriptSyntax(file, content));
+    return errors;
   }
+
   const errors: string[] = [];
   if (opts.checkTextBudget) {
-    const factory = factoryText(file) ?? opts.before ?? content;
-    const budget = checkBudget({ factory, before: opts.before, after: content });
-    if (!budget.ok) {
-      for (const err of budget.errors) errors.push(`${file}: ${err}`);
+    if (resolved.kind === 'memory') {
+      if (!opts.isCreate && opts.before !== undefined) {
+        const afterChars = countChars(content);
+        const beforeChars = countChars(opts.before);
+        if (afterChars > beforeChars) {
+          errors.push(`${file}: memory 只减不增，字数不能增加（${afterChars} > ${beforeChars}）`);
+        }
+      }
+    } else if (resolved.budget.maxChars !== undefined) {
+      const chars = countChars(content);
+      if (chars > resolved.budget.maxChars) {
+        errors.push(`${file}: 字数超出上限：${chars} > ${resolved.budget.maxChars}`);
+      }
     }
   }
-  errors.push(...validateScriptSyntax(file, content));
   return errors;
 }
 
@@ -284,29 +317,47 @@ export function readFileInfo(
   targetOverride?: EvolveTarget,
   upstreamMap?: ReadonlyMap<string, { base: string; next: string }>,
 ): EvolveFileInfo | null {
-  const root = userAssetsRoot();
-  if (!root) return null;
-  const target = targetOverride ?? targetOfFile(file);
-  if (!target) return null;
-  const content = readUserText(root, file);
-  if (content === null) return null;
-  const factory = factoryText(file) ?? content;
-  const limits = budgetLimits(factory);
-  const upstream = upstreamMap
-    ? upstreamMap.get(file)
-    : pendingUpstream().find((u) => u.file === file);
+  const resolved = resolveEvolveFile(file);
+  if (!resolved) return null;
+  const target = targetOverride ?? resolved.target;
+  const rd = readAbsFile(resolved.abs);
+  if (!rd.exists || rd.text === null) return null;
+  const content = rd.text;
+
+  if (resolved.kind === 'assets' && resolved.budget.factory) {
+    const factory = factoryText(file) ?? content;
+    const limits = budgetLimits(factory);
+    const upstream = upstreamMap
+      ? upstreamMap.get(file)
+      : pendingUpstream().find((u) => u.file === file);
+    return {
+      target,
+      file,
+      path: resolved.abs,
+      content,
+      chars: countChars(content),
+      factoryChars: countChars(factory),
+      charLimit: limits.chars,
+      rules: countRules(content),
+      factoryRules: countRules(factory),
+      ruleLimit: limits.rules,
+      ...(upstream ? { upstream: { base: upstream.base, next: upstream.next } } : {}),
+    };
+  }
+
+  const chars = countChars(content);
+  const charLimit = resolved.budget.maxChars ?? (resolved.kind === 'memory' ? chars : 0);
   return {
     target,
     file,
-    path: userFilePath(root, file),
+    path: resolved.abs,
     content,
-    chars: countChars(content),
-    factoryChars: countChars(factory),
-    charLimit: limits.chars,
+    chars,
+    factoryChars: 0,
+    charLimit,
     rules: countRules(content),
-    factoryRules: countRules(factory),
-    ruleLimit: limits.rules,
-    ...(upstream ? { upstream: { base: upstream.base, next: upstream.next } } : {}),
+    factoryRules: 0,
+    ruleLimit: 0,
   };
 }
 
@@ -319,11 +370,14 @@ export function listForCli(issues: IssueStore, target?: string): EvolveListResul
 
   // 同步相关目录，保证用户副本与 upstreamPending 最新
   if (target) {
-    const dirs = new Set(targetFiles(target).map(dirOf).filter(Boolean));
+    const dirs = new Set(targetFiles(target).filter((f) => !f.startsWith('@')).map(dirOf).filter(Boolean));
     for (const d of dirs) syncUserAssets(d);
     // skill 首次同步后 targetFiles 才会返回文件
     if (target.startsWith('skill:cosyee:')) {
-      for (const f of targetFiles(target)) syncUserAssets(dirOf(f));
+      for (const f of targetFiles(target)) {
+        const d = dirOf(f);
+        if (d) syncUserAssets(d);
+      }
     }
   } else {
     for (const d of ASSET_DIRS) {
@@ -353,12 +407,11 @@ export function listForCli(issues: IssueStore, target?: string): EvolveListResul
     const info = readFileInfo(file, t, upstreamMap);
     if (info) files.push(info);
   }
-  return { issues: openIssues, files };
+  return target ? { issues: openIssues, files } : { issues: openIssues, files, workspaces: listWorkspaceSummaries() };
 }
 
 /** 校验全部通过后原子写入用户副本、落盘变更记录并把关联问题标为已解决 */
 export function applyChanges(input: EvolveApplyInput, issues: IssueStore, opts: ApplyOptions): EvolveChange {
-  const root = requireAssetsRoot();
   if (!input || !Array.isArray(input.files) || input.files.length === 0) {
     throw new EvolveValidationError('files 不能为空');
   }
@@ -371,10 +424,23 @@ export function applyChanges(input: EvolveApplyInput, issues: IssueStore, opts: 
 
   const seen = new Set<string>();
   const errors: string[] = [];
-  const prepared: { file: string; before: string; after: string }[] = [];
+  const prepared: {
+    file: string;
+    resolved: ResolvedFile;
+    before: string;
+    after: string;
+    delete?: boolean;
+    created?: boolean;
+  }[] = [];
 
   for (const entry of input.files) {
-    if (!entry || typeof entry.file !== 'string' || typeof entry.before !== 'string' || typeof entry.after !== 'string') {
+    if (
+      !entry ||
+      typeof entry.file !== 'string' ||
+      typeof entry.before !== 'string' ||
+      typeof entry.after !== 'string' ||
+      (entry.delete !== undefined && typeof entry.delete !== 'boolean')
+    ) {
       errors.push('files 条目格式不合法，需包含 file / before / after 字符串');
       continue;
     }
@@ -385,60 +451,130 @@ export function applyChanges(input: EvolveApplyInput, issues: IssueStore, opts: 
     }
     seen.add(file);
 
-    if (!targetOfFile(file)) {
+    const resolved = resolveEvolveFile(file);
+    if (!resolved) {
       errors.push(`文件不在可优化白名单内: ${file}`);
       continue;
     }
 
-    const dir = dirOf(file);
-    if (dir) syncUserAssets(dir);
-    const current = readUserText(root, file);
-    if (current === null) {
-      errors.push(`用户目录中不存在该文本文件: ${file}`);
+    if (resolved.kind === 'assets') {
+      const dir = dirOf(file);
+      if (dir) syncUserAssets(dir);
+    }
+    const rd = readAbsFile(resolved.abs);
+    const normBefore = normalizeLf(entry.before);
+    const normAfter = normalizeLf(entry.after);
+
+    if (entry.delete) {
+      if (!resolved.allowDelete) {
+        errors.push(`${file}: 该路径不允许删除文件`);
+        continue;
+      }
+      if (normAfter !== '') {
+        errors.push(`${file}: 删除文件时 after 必须为空`);
+        continue;
+      }
+      if (!rd.exists || rd.text === null) {
+        errors.push(`目标目录中不存在该文本文件: ${file}`);
+        continue;
+      }
+      if (rd.text !== normBefore) {
+        errors.push(`${file}: before 与当前用户副本内容不一致`);
+        continue;
+      }
+      prepared.push({ file, resolved, before: normBefore, after: '', delete: true });
       continue;
     }
 
-    const normBefore = normalizeLf(entry.before);
-    const normAfter = normalizeLf(entry.after);
-    if (current !== normBefore) {
+    if (!rd.exists) {
+      if (normBefore !== '') {
+        errors.push(`用户目录中不存在该文本文件: ${file}`);
+        continue;
+      }
+      if (!resolved.allowCreate) {
+        errors.push(`${file}: 该路径不允许新建文件`);
+        continue;
+      }
+      const contentErrors = validateContent(file, normAfter, resolved, {
+        checkTextBudget: true,
+        before: '',
+        isCreate: true,
+      });
+      if (contentErrors.length) {
+        errors.push(...contentErrors);
+        continue;
+      }
+      prepared.push({ file, resolved, before: '', after: normAfter, created: true });
+      continue;
+    }
+
+    if (rd.text === null) {
+      errors.push(`用户目录中不存在该文本文件: ${file}`);
+      continue;
+    }
+    if (rd.text !== normBefore) {
       errors.push(`${file}: before 与当前用户副本内容不一致`);
       continue;
     }
 
-    const contentErrors = validateContent(file, normAfter, { checkTextBudget: true, before: current });
+    const contentErrors = validateContent(file, normAfter, resolved, {
+      checkTextBudget: true,
+      before: rd.text,
+      isCreate: false,
+    });
     if (contentErrors.length) {
       errors.push(...contentErrors);
       continue;
     }
 
-    prepared.push({ file, before: normBefore, after: normAfter });
+    prepared.push({ file, resolved, before: normBefore, after: normAfter });
   }
 
   if (errors.length) {
     throw new EvolveValidationError(errors[0]!, errors);
   }
 
+  const touchedMemoryWs = new Set<string>();
   for (const item of prepared) {
-    writeAtomic(userFilePath(root, item.file), item.after, modeOf(item.file));
+    if (item.delete) {
+      fs.rmSync(item.resolved.abs, { force: true });
+    } else {
+      writeAtomic(item.resolved.abs, item.after, modeOf(item.resolved, item.file));
+    }
+    if (item.resolved.kind === 'memory' && item.resolved.wsKey) {
+      touchedMemoryWs.add(item.resolved.wsKey);
+    }
   }
 
   const now = opts.now ?? Date.now;
+  const at = now();
   const change: EvolveChange = {
     id: `chg_${randomBytes(8).toString('hex')}`,
-    at: now(),
-    files: prepared,
+    at,
+    files: prepared.map((item) => ({
+      file: item.file,
+      before: item.before,
+      after: item.after,
+      ...(item.delete ? { delete: true } : {}),
+      ...(item.created ? { created: true } : {}),
+    })),
     reasons: [...input.reasons],
     issueIds: [...input.issueIds],
   };
 
   writeAtomic(path.join(opts.changesDir, `${change.id}.json`), JSON.stringify(change, null, 2) + '\n', 0o644);
+  if (touchedMemoryWs.size) {
+    const stateFile = path.join(path.dirname(opts.changesDir), 'memory-state.json');
+    for (const wsKey of touchedMemoryWs) {
+      markCurated(stateFile, wsKey, at);
+    }
+  }
   if (change.issueIds.length) issues.resolveMany(change.issueIds, change.id);
   return change;
 }
 
-/** 回退一次变更：要求所有文件当前内容仍等于 after 才写回 before，标 revertedAt，关联问题改回 open */
+/** 回退一次变更：要求所有文件当前状态与变更后一致才执行反向操作（新建→删除、删除→重建、其它写回 before），标 revertedAt，关联问题改回 open */
 export function revertChange(changeId: string, issues: IssueStore, opts: ApplyOptions): EvolveChange {
-  const root = requireAssetsRoot();
   if (!changeId || !isSafeId(changeId)) {
     throw new EvolveValidationError(`不合法的变更 id: ${String(changeId)}`);
   }
@@ -454,22 +590,35 @@ export function revertChange(changeId: string, issues: IssueStore, opts: ApplyOp
   }
 
   const mismatches: string[] = [];
+  const resolvedList: { entry: EvolveChange['files'][number]; resolved: ResolvedFile }[] = [];
   for (const f of change.files) {
-    if (!targetOfFile(f.file)) {
+    const resolved = resolveEvolveFile(f.file);
+    if (!resolved) {
       mismatches.push(`文件不在白名单内: ${f.file}`);
       continue;
     }
-    const current = readUserText(root, f.file);
-    if (current === null || current !== normalizeLf(f.after)) {
+    const rd = readAbsFile(resolved.abs);
+    if (f.delete) {
+      if (rd.exists) {
+        mismatches.push(`${f.file}: 文件已重新存在，无法回退删除`);
+        continue;
+      }
+    } else if (!rd.exists || rd.text === null || rd.text !== normalizeLf(f.after)) {
       mismatches.push(`${f.file}: 当前内容与变更后的内容不一致，无法回退`);
+      continue;
     }
+    resolvedList.push({ entry: f, resolved });
   }
   if (mismatches.length) {
     throw new EvolveValidationError(mismatches[0]!, mismatches);
   }
 
-  for (const f of change.files) {
-    writeAtomic(userFilePath(root, f.file), normalizeLf(f.before), modeOf(f.file));
+  for (const { entry, resolved } of resolvedList) {
+    if (entry.created) {
+      fs.rmSync(resolved.abs, { force: true });
+    } else {
+      writeAtomic(resolved.abs, normalizeLf(entry.before), modeOf(resolved, entry.file));
+    }
   }
 
   const now = opts.now ?? Date.now;
@@ -506,8 +655,9 @@ export function listChanges(changesDir: string): EvolveChange[] {
 
 /** 合并出厂更新：写入合并结果到用户副本后推进底稿 */
 export function mergeUpstream(file: string, content: string): void {
-  const root = requireAssetsRoot();
-  if (!targetOfFile(file)) {
+  requireAssetsRoot();
+  const resolved = resolveEvolveFile(file);
+  if (!resolved || resolved.kind !== 'assets' || !resolved.budget.factory) {
     throw new EvolveValidationError(`文件不在可优化白名单内: ${file}`);
   }
   if (typeof content !== 'string') {
@@ -519,11 +669,11 @@ export function mergeUpstream(file: string, content: string): void {
     throw new EvolveValidationError(`没有待合并的出厂更新: ${file}`);
   }
   const norm = normalizeLf(content);
-  const errors = validateContent(file, norm, { checkTextBudget: false });
+  const errors = validateContent(file, norm, resolved, { checkTextBudget: false });
   if (errors.length) {
     throw new EvolveValidationError(errors[0]!, errors);
   }
-  writeAtomic(userFilePath(root, file), norm, modeOf(file));
+  writeAtomic(resolved.abs, norm, modeOf(resolved, file));
   markMerged(file);
 }
 
