@@ -22,7 +22,7 @@ mod http_client;
 mod local;
 #[cfg(desktop)]
 mod manage;
-#[cfg(desktop)]
+// Android 也要：tailnet_unified_peers 和内置 Tailscale 的本机节点信息用到它
 mod peers;
 #[cfg(desktop)]
 mod qrscan;
