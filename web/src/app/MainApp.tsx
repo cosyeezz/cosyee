@@ -1705,6 +1705,17 @@ export function MainApp() {
   const composerWrapRef = useRef<HTMLDivElement>(null);
   useCssHeight(mainRef, composerWrapRef, '--composer-h', [!!boot, !!cwd]);
 
+  // 开发态面板快照导出：hook 必须在下面的早退之前调用，内容在渲染段按需赋值
+  const panelSnapRef = useRef<() => unknown>(() => null);
+  useEffect(() => {
+    if (!import.meta.env.DEV) return;
+    const w = window as Window & { __czPanelSnapshot?: () => unknown };
+    w.__czPanelSnapshot = () => panelSnapRef.current();
+    return () => {
+      delete w.__czPanelSnapshot;
+    };
+  }, []);
+
   // ───────────── 渲染 ─────────────
 
   if (fatal) {
@@ -1862,7 +1873,6 @@ export function MainApp() {
     </div>
   );
 
-  const panelSnapRef = useRef<() => unknown>(() => null);
   if (import.meta.env.DEV) {
     panelSnapRef.current = () => {
       const meta = sel && view?.id === sel.id ? view.conv.meta : undefined;
@@ -1894,14 +1904,6 @@ export function MainApp() {
       });
     };
   }
-  useEffect(() => {
-    if (!import.meta.env.DEV) return;
-    const w = window as Window & { __czPanelSnapshot?: () => unknown };
-    w.__czPanelSnapshot = () => panelSnapRef.current();
-    return () => {
-      delete w.__czPanelSnapshot;
-    };
-  }, []);
 
   return (
     <DrainContext.Provider value={drainState}>
