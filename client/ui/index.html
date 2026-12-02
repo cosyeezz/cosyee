@@ -412,6 +412,10 @@
     margin: 10px 0 0; font: 12px/1.5 var(--font-mono); color: var(--text-3);
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
+  .t-sys-head { display: flex; align-items: center; gap: 8px; margin-top: 12px; font-size: 13px; }
+  .t-sys-head .ver { margin-left: auto; }
+  .t-sys-desc { margin: 6px 0 0; font-size: 12px; line-height: 1.55; color: var(--text-3); }
+  .t-sys .actions:not(:has(> :not([hidden]))) { display: none; }
   .t-peers { margin: 12px 0 14px; }
   .t-peers-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
   .t-peers-toggle {
@@ -1174,6 +1178,22 @@
         <div class="divider"></div>
         <label class="toggle"><span>启用内置 Tailscale</span><input type="checkbox" role="switch" id="t-enabled"></label>
       </div>
+      <div class="t-sys" id="t-sys" hidden>
+        <div class="divider"></div>
+        <div class="t-sys-head">
+          <b>系统级 Tailscale</b>
+          <span class="pill sm" id="ts-pill"><i></i><span>未安装</span></span>
+          <small class="ver" id="ts-ver" hidden></small>
+        </div>
+        <p class="t-sys-desc" id="ts-desc">替代官方客户端：本机 ssh、浏览器、远程桌面等所有程序都走 tailnet，本机只保留一个节点。安装或更新需要一次管理员授权。</p>
+        <p class="t-self-line" id="ts-self" hidden></p>
+        <div class="sub-hint warn" id="ts-warn"></div>
+        <div class="actions">
+          <button type="button" class="btn primary" id="ts-install-btn" hidden><svg class="i"><use href="#i-down"/></svg><span>安装</span></button>
+          <button type="button" class="btn primary" id="ts-login-btn" hidden><svg class="i"><use href="#i-login"/></svg>登录</button>
+          <button type="button" class="btn danger" id="ts-uninstall-btn" hidden><svg class="i"><use href="#i-trash"/></svg>卸载</button>
+        </div>
+      </div>
       <div class="sub-confirm" id="t-confirm" role="alert" hidden>
         <div class="confirm-body">
           <p id="t-confirm-text"></p>
@@ -1259,6 +1279,9 @@
       invoke = async function (cmd, args) {
         if (cmd === 'set_servers') return null;
         if (cmd === 'tailnet_status') {
+          if (mode === 'sys-installed') {
+            return { supported: true, unsupportedReason: null, bundled: false, installed: '1.1.0', enabled: false, loggedIn: false, running: false, state: 'Stopped', authURL: null, self: null, tailnet: null, latest: '1.1.0', checkedAt: Date.now(), busy: false, proxyActive: false, needsRestart: false, error: null };
+          }
           return {
             supported: true,
             unsupportedReason: null,
@@ -1304,6 +1327,18 @@
           return p === DEFAULT_SERVER_PORT && (h === '100.64.0.21' || h === 'workstation' || h === '100.64.0.22' || h === 'dev-box');
         }
         if (cmd === 'tailnet_log') return { lines: [], next: 0 };
+        if (cmd === 'tailnet_system_status') {
+          var sysOn = mode === 'sys-installed';
+          return {
+            supported: true, unsupportedReason: null,
+            installed: sysOn ? '1.1.0' : null, latest: '1.1.0', updateAvailable: false,
+            running: sysOn,
+            daemon: sysOn ? { backendState: 'Running', name: 'cosyee-win', ips: ['100.64.0.10'], tailnet: 'demo.ts.net', authURL: null } : null,
+            official: mode === 'sys-official' ? [{ kind: 'homebrew', label: 'Homebrew 安装的 tailscaled（homebrew.mxcl.tailscale）', running: true, advice: '执行 `sudo brew services stop tailscale`；节点状态在 /Library/Tailscale，内置版会沿用' }] : [],
+            blocked: mode === 'sys-official',
+            tsnetActive: !sysOn, retiredNodes: sysOn ? ['cosyee-desktop-old'] : [], busy: false,
+          };
+        }
         throw { kind: 'offline', error: 'mock 模式下未启用该命令：' + cmd };
       };
     })();
@@ -5704,6 +5739,107 @@
     document.body.removeChild(ta);
     return ok;
   }
+  // ───── 系统级 tailscaled（宿主机替代官方客户端；只在桌面端出现） ─────
+  var tSys = null, tSysAt = 0, tSysInFlight = false, tSysAuthUrl = '', tSysPollTimer = null;
+  function tSysInstalled() { return !!(tSys && tSys.supported && tSys.installed); }
+  function tSysRefresh(force) {
+    if (!invoke || isAndroid || tSysInFlight) return;
+    if (!force && Date.now() - tSysAt < 3000) return;
+    tSysInFlight = true;
+    tSysAt = Date.now();
+    invoke('tailnet_system_status').then(function (st) {
+      tSys = st && typeof st === 'object' ? st : null;
+    }, function () {
+      tSys = null; // 旧客户端没有该命令
+    }).then(function () {
+      tSysInFlight = false;
+      var ds = tSys && tSys.daemon;
+      if (ds && ds.backendState === 'Running') tSysAuthUrl = '';
+      tSysSyncPoll();
+      tailnetCard.render();
+    });
+  }
+  // 登录等待中：每 2 秒刷新，直到连上
+  function tSysSyncPoll() {
+    var need = !!tSysAuthUrl && !document.hidden;
+    if (need && !tSysPollTimer) {
+      tSysPollTimer = setInterval(function () { tSysRefresh(true); }, 2000);
+    } else if (!need && tSysPollTimer) {
+      clearInterval(tSysPollTimer);
+      tSysPollTimer = null;
+    }
+  }
+  function tSysRender(busy) {
+    var box = $('t-sys');
+    var st = tSys;
+    if (!st || !st.supported) { box.hidden = true; return; }
+    box.hidden = false;
+    var installed = !!st.installed;
+    var ds = st.daemon && typeof st.daemon === 'object' ? st.daemon : null;
+    var bstate = ds ? ds.backendState || '' : '';
+    var connected = bstate === 'Running';
+    var needsLogin = !!ds && (bstate === 'NeedsLogin' || bstate === 'NoState' || bstate === 'Stopped');
+    var anyBusy = busy || !!st.busy;
+
+    var pill = $('ts-pill'), ptxt = pill.querySelector('span');
+    if (anyBusy) { pill.className = 'pill sm info'; ptxt.textContent = '处理中'; }
+    else if (!installed) { pill.className = 'pill sm'; ptxt.textContent = '未安装'; }
+    else if (!ds) { pill.className = 'pill sm bad'; ptxt.textContent = '服务未运行'; }
+    else if (connected) { pill.className = 'pill sm ok'; ptxt.textContent = '已连接'; }
+    else if (bstate === 'NeedsMachineAuth') { pill.className = 'pill sm bad'; ptxt.textContent = '等待审批'; }
+    else if (needsLogin) { pill.className = 'pill sm bad'; ptxt.textContent = '需要登录'; }
+    else { pill.className = 'pill sm info'; ptxt.textContent = bstate || '启动中'; }
+
+    var ver = $('ts-ver');
+    var vtext = '', vtone = '';
+    if (installed && st.updateAvailable) { vtext = fmtVer(st.installed) + ' → ' + fmtVer(st.latest); vtone = 'up'; }
+    else if (installed) vtext = fmtVer(st.installed);
+    else if (st.latest) vtext = '最新 ' + fmtVer(st.latest);
+    ver.hidden = !vtext;
+    ver.textContent = vtext;
+    ver.className = 'ver' + (vtone ? ' ' + vtone : '');
+
+    $('ts-desc').hidden = installed;
+    var self = $('ts-self');
+    var parts = [];
+    if (connected) {
+      if (ds.name) parts.push(ds.name);
+      var ip = firstIpv4(ds.ips);
+      if (ip) parts.push(ip);
+      if (ds.tailnet) parts.push(ds.tailnet);
+    }
+    self.hidden = !parts.length;
+    self.textContent = parts.join(' · ');
+
+    var warns = [];
+    (st.official || []).forEach(function (o) {
+      warns.push((o.running ? '正在运行 ' : '已安装 ') + o.label + '。' + o.advice + '。');
+    });
+    if (st.blocked && !installed) warns.push('停掉上面的程序后才能安装。');
+    if (installed && st.retiredNodes && st.retiredNodes.length) {
+      warns.push('旧节点 ' + st.retiredNodes.join('、') + ' 已登出，可在工具箱「Tailscale」里从后台删除。');
+    }
+    $('ts-warn').textContent = warns.join('\n');
+
+    var ib = $('ts-install-btn');
+    ib.hidden = installed && !st.updateAvailable;
+    ib.querySelector('span').textContent = installed ? '更新' : '安装';
+    ib.disabled = anyBusy || (!!st.blocked && !installed);
+    var lb = $('ts-login-btn');
+    lb.hidden = !(installed && needsLogin);
+    lb.disabled = anyBusy;
+    var ub = $('ts-uninstall-btn');
+    ub.hidden = !installed;
+    ub.disabled = anyBusy;
+
+    // 登录链接复用卡片里的登录框
+    if (installed && tSysAuthUrl && !connected) {
+      var link = $('t-auth-link');
+      link.href = tSysAuthUrl;
+      link.textContent = tSysAuthUrl;
+      $('t-auth').hidden = false;
+    }
+  }
   function tVer(text, tone, title) {
     var el = $('t-ver');
     el.hidden = !text;
@@ -5753,7 +5889,7 @@
         tAuthUrl = '';
         if (hadAuth && st.state === 'Running') c.msg('');
       }
-      if (c.confirm) {
+      if (c.confirm && String(c.confirm.action).indexOf('sys-') !== 0) {
         if (!(st.bundled || st.installed)) c.confirm = null;
         else if (st.bundled && c.confirm.action === 'uninstall') c.confirm = null;
         else if (c.confirm.action === 'logout' && (!st.enabled || (st.state !== 'Running' && st.state !== 'NeedsMachineAuth'))) c.confirm = null;
@@ -5763,6 +5899,7 @@
       tWasRunning = nowRunning;
       tSyncPoll(st);
       tSyncPeersPoll(false, becameRunning);
+      tSysRefresh(false);
     },
     onReset: function () {
       tWasRunning = false;
@@ -5787,6 +5924,7 @@
       $('t-check-btn').disabled = true;
       $('t-log-btn').hidden = true;
       $('t-uninstall-btn').hidden = true;
+      $('t-sys').hidden = true;
     },
     renderOnline: function (c) {
       var st = c.st;
@@ -5885,8 +6023,9 @@
         authBox.hidden = true;
       }
 
+      var sysOn = tSysInstalled();
       var ibtn = $('t-install-btn');
-      ibtn.hidden = bundled || !(supported && (!installed || updateAvail));
+      ibtn.hidden = bundled || sysOn || !(supported && (!installed || updateAvail));
       ibtn.querySelector('span').textContent = installed ? '更新' : '安装';
       ibtn.disabled = busy;
 
@@ -5908,7 +6047,7 @@
       restartBtn.disabled = busy;
 
       var checkBtn = $('t-check-btn');
-      checkBtn.hidden = bundled || !(supported && installed);
+      checkBtn.hidden = bundled || !(supported && (installed || sysOn));
       checkBtn.disabled = busy;
 
       var logBtn = $('t-log-btn');
@@ -5919,10 +6058,11 @@
       uninstBtn.hidden = bundled || !(supported && installed);
       uninstBtn.disabled = busy;
 
-      $('t-toggle-wrap').hidden = !(supported && installed);
+      $('t-toggle-wrap').hidden = !(supported && installed) || (sysOn && !enabled);
       $('t-enabled').checked = enabled;
       $('t-enabled').disabled = busy;
 
+      tSysRender(busy);
       c.renderConfirm(busy);
       var showKeep = !!(c.confirm && c.confirm.showKeepState);
       $('t-confirm-opt').hidden = !showKeep;
@@ -5942,6 +6082,7 @@
         hints.push('此设备正在等待 Tailscale 管理员审批。');
         if (!hintLevel) hintLevel = 'warn';
       }
+      if (sysOn && installed && !enabled) hints.push('本机已改用系统级 Tailscale，内置组件不再启动。');
       var hint = $('t-hint');
       hint.className = 'sub-hint' + (hintLevel ? ' ' + hintLevel : '');
       hint.textContent = hints.join('\n');
@@ -5995,9 +6136,11 @@
         startMsg: '正在检查更新…',
         onResult: function (c, res) {
           if (res && res.latest && c.st) c.st.latest = res.latest;
-          if (res && res.updateAvailable) c.msg('发现新版本：' + fmtVer(res.latest));
+          var cur = tSysInstalled() ? tSys.installed : (res && res.current);
+          if (res && res.latest && (cur ? isNewerVer(res.latest, cur) : res.updateAvailable)) c.msg('发现新版本：' + fmtVer(res.latest));
           else c.msg('已是最新版本。');
           c.refresh();
+          tSysRefresh(true);
         },
       });
     };
@@ -6049,9 +6192,60 @@
       };
       tailnetCard.render();
     };
+    $('ts-install-btn').onclick = function () {
+      var label = tSysInstalled() ? '更新' : '安装';
+      tailnetCard.runAction(label + '系统级 Tailscale', function () { return invoke('tailnet_system_install'); }, {
+        startMsg: label + '中…请在系统授权框里确认。',
+        clearConfirm: true,
+        withLog: true,
+        onResult: function (c, res) {
+          c.stopLog(true);
+          var ver = res && res.version ? '（' + fmtVer(res.version) + '）' : '';
+          var tail = res && res.backendState === 'NeedsLogin' ? '，点「登录」接入 tailnet。' : '。';
+          if (res && res.retiredNode) tail += '旧节点 ' + res.retiredNode + ' 已登出。';
+          c.msg('系统级 Tailscale ' + label + '完成' + ver + tail);
+          c.refresh();
+          tSysRefresh(true);
+        },
+      });
+    };
+    $('ts-login-btn').onclick = function () {
+      tailnetCard.runAction('登录', function () { return invoke('tailnet_system_login'); }, {
+        startMsg: '正在获取登录链接…',
+        clearConfirm: true,
+        onResult: function (c, res) {
+          tSysAuthUrl = (res && res.authURL) || '';
+          c.msg(tSysAuthUrl ? '已打开登录页面；如未自动打开，请复制下方链接。' : '已登录。');
+          tSysRefresh(true);
+        },
+      });
+    };
+    $('ts-uninstall-btn').onclick = function () {
+      $('t-keep-state').checked = true;
+      tailnetCard.confirm = {
+        action: 'sys-uninstall',
+        text: '确定卸载系统级 Tailscale？卸载后本机其他程序将无法访问 tailnet。需要管理员授权。',
+        okLabel: '确认卸载',
+        showKeepState: true,
+      };
+      tailnetCard.render();
+    };
     $('t-confirm-ok').onclick = function () {
       if (!tailnetCard.confirm) return;
       var act = tailnetCard.confirm.action;
+      if (act === 'sys-uninstall') {
+        var keepSys = $('t-keep-state').checked;
+        tailnetCard.runAction('卸载系统级 Tailscale', function () { return invoke('tailnet_system_uninstall', { keepState: keepSys }); }, {
+          clearConfirm: true,
+          onResult: function (c) {
+            tSysAuthUrl = '';
+            c.msg('已卸载系统级 Tailscale。');
+            c.refresh();
+            tSysRefresh(true);
+          },
+        });
+        return;
+      }
       if (act === 'logout') {
         tailnetCard.runAction('退出登录', function () { return invoke('tailnet_logout'); }, {
           clearConfirm: true,
@@ -6116,6 +6310,8 @@
       if (!document.hidden && tEverLoaded && tNeedsPoll(tailnetCard.st) && !tailnetCard.busy && !tailnetCard.inFlight) {
         tailnetCard.refresh();
       }
+      tSysSyncPoll();
+      if (!document.hidden && tEverLoaded) tSysRefresh(false);
       tSyncPeersPoll(!document.hidden);
     });
     // 内置 Tailscale 桌面和手机均加载；若旧客户端未注册命令，refresh 失败且 #components 保持隐藏

@@ -35,13 +35,14 @@ export const LAYER_LABEL: Record<IssueLayer, string> = {
   code: '源码',
 };
 
-export const STATUS_TAB = ['open', 'resolved', 'ignored', 'monitor'] as const;
+export const STATUS_TAB = ['open', 'resolved', 'ignored', 'monitor', 'network'] as const;
 export type EvolveTab = (typeof STATUS_TAB)[number];
 export const TAB_LABEL: Record<EvolveTab, string> = {
   open: '待处理',
   resolved: '已解决',
   ignored: '已忽略',
   monitor: '运行监控',
+  network: '网络',
 };
 
 /** 展示名：优先用服务端给的 label */

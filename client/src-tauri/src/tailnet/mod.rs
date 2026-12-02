@@ -3,6 +3,8 @@
 pub mod component;
 pub mod manifest;
 pub mod proxy;
+#[cfg(not(target_os = "android"))]
+pub mod system;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
@@ -636,6 +638,12 @@ pub fn init_on_startup<R: tauri::Runtime>(app: &tauri::App<R>) -> Option<tauri::
     {
         let (platform_key, _) = platform_support();
         platform_key?;
+
+        // 一机一节点：装了系统级 tailscaled 就不再起 tsnet 组件，100.x 直接走系统 TUN 网卡
+        if system::is_installed() {
+            mgr.log("本机已安装系统级 Tailscale，不启动内置组件");
+            return None;
+        }
 
         let installed = mgr.read_current();
         let settings = mgr.read_settings();
@@ -1306,6 +1314,9 @@ pub async fn tailnet_set_enabled(
         #[cfg(not(target_os = "android"))]
         {
             let _ = app;
+            if enabled && system::is_installed() {
+                return Err("本机已安装系统级 Tailscale，不需要再启用内置组件（一台机器只保留一个节点）".into());
+            }
             mgr.set_enabled_setting(enabled)?;
             let installed = mgr.read_current();
             let proxy_active = mgr.proxy_addr().is_some();

@@ -15,6 +15,10 @@
 //   GET  /api/evolve/changes                                        → { changes: EvolveChange[] }
 //   GET  /api/monitor/stats?sinceMs=                                → MonitorStats
 //   POST /api/monitor/kill       { pids: number[] }                 → { ok: true; killed: number[] }
+//   GET  /api/evolve/network                                        → NetworkStatus（本服务所在机器看到的 tailnet 路径与诊断）
+//   POST /api/evolve/network/optimize { peer?: string }             → NetworkStatus（对一个或全部走中继的 peer 做 disco ping 触发打洞后重采）
+//   POST /api/evolve/network/fix     { peer?: string }              → NetworkFixPrompt（「交给模型修复」新建会话的预填内容）
+//   POST /api/evolve/network/settings { proxyExits: string[] }      → NetworkStatus（登记已知的代理出口 IP）
 // 推送：ServerMsg { t: 'evolve'; summary: EvolveSummary }
 
 /** 可被优化的内置对象 */
@@ -273,4 +277,114 @@ export interface EvolveConfig {
   delegate: { warnAfterMs: number; warnTokens: number; maxJobMs: number };
   monitor: { slowCallMs: number; severeCallMs: number; repeatCount: number; longContextTokens: number; longJobMs: number };
   issues: { threshold: number; archiveDays: number };
+}
+
+// ───────── 自我优化「网络」页：本机 tailnet 直连诊断 ─────────
+
+/** 当前路径：直连 / 对端中继 / DERP 中继 / 闲置（没有流量，路径未建立）/ 离线 */
+export type NetPathKind = 'direct' | 'peer-relay' | 'derp' | 'idle' | 'offline';
+
+export interface NetPeerPath {
+  /** StableID */
+  id: string;
+  /** MagicDNS 短名 */
+  name: string;
+  dns: string;
+  hostName: string;
+  os: string;
+  ip: string;
+  online: boolean;
+  active: boolean;
+  path: NetPathKind;
+  /** 直连地址（ip:port），没有时为空 */
+  curAddr: string;
+  /** 首选 DERP 区域代码 */
+  relay: string;
+  /** 对端中继地址（ip:port:vni:n），没有时为空 */
+  peerRelay: string;
+  lastHandshake: string | null;
+  lastSeen: string | null;
+  rxBytes: number;
+  txBytes: number;
+  keyExpiry: string | null;
+  expired: boolean;
+  /** 对端上报的候选端点（debug netmap） */
+  endpoints: string[];
+  /** 最近一次 disco ping 的结果 */
+  probe?: { at: number; kind: 'direct' | 'derp' | 'peer-relay' | 'timeout'; via: string; latencyMs: number | null };
+  /** 后台巡检连续几轮仍在中继（有流量且在线时才计） */
+  relayRounds: number;
+}
+
+export type NetVerdict =
+  | 'offline'
+  | 'key_expired'
+  | 'direct_lan'
+  | 'direct_wan'
+  | 'peer_relay'
+  | 'idle'
+  /** 与本机是同一台机器的重复节点 */
+  | 'duplicate'
+  | 'no_public'
+  | 'proxy_exit'
+  | 'same_exit'
+  /** 同一台机器的另一实例能直连，这个实例却从别的公网出口出去（UDP 被代理接走） */
+  | 'twin_exit'
+  | 'local_udp_proxied'
+  | 'unknown';
+
+export interface NetDiagnosis {
+  verdict: NetVerdict;
+  /** 一句话结论 */
+  title: string;
+  /** 依据 */
+  detail: string;
+  /** 处置建议，按顺序做 */
+  advice: string[];
+  /** 问题在哪台机器：local = 当前服务所在机器（可以交给模型修），peer = 对端，none = 无需处理 */
+  scope: 'local' | 'peer' | 'none';
+  /** 与它是同一台物理机的另一个节点（内网候选相同） */
+  sameMachine?: string;
+  /** 后台巡检连续 3 轮以上仍是中继 */
+  persistent?: boolean;
+}
+
+export interface NetSelfInfo {
+  name: string;
+  dns: string;
+  ip: string;
+  os: string;
+  version: string;
+  backendState: string;
+  /** 本机候选端点（ip:port） */
+  addrs: string[];
+  /** 首选 DERP 区域代码 */
+  derp: string;
+}
+
+export interface NetworkStatus {
+  /** 本机有可用的系统级 tailscaled */
+  available: boolean;
+  /** available 为 false 时的原因 */
+  reason?: string;
+  /** 用的哪个 tailscale 命令行 */
+  cli: string;
+  self: NetSelfInfo | null;
+  peers: (NetPeerPath & { diagnosis: NetDiagnosis })[];
+  /** 已知的代理出口 IP（用户登记 + 本机候选里与代理有关的） */
+  proxyExits: string[];
+  /** 本机正在运行的代理软件进程名 */
+  proxyProcs: string[];
+  /** 最近一次采集时间 */
+  at: number;
+  /** 后台巡检最近一轮时间；巡检没开或还没跑完第一轮时为 null */
+  watchedAt: number | null;
+  /** 后台巡检是否开着（随自我优化开关） */
+  watching: boolean;
+  /** 正在做 disco ping 的 peer id */
+  optimizing: string[];
+}
+
+export interface NetworkFixPrompt {
+  text: string;
 }

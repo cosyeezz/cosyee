@@ -395,6 +395,7 @@ func (i *Instance) controlHandler() http.Handler {
 	mux.HandleFunc("/peers", i.handlePeers)
 	mux.HandleFunc("/login", i.handleLogin)
 	mux.HandleFunc("/logout", i.handleLogout)
+	i.registerFileRoutes(mux)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Reject unexpected Host headers (DNS rebinding protection).

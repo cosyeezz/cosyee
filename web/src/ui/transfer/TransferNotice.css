@@ -1,0 +1,2 @@
+/* 收到文件的提示：样式沿用 EvolveToast，往上让一点，两条同时出现时不叠在一起 */
+.cz-evolve-toast.cz-ft-notice { bottom: 60px; }

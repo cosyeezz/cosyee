@@ -276,7 +276,7 @@ function applyProjectSection(text: string, ps: ProjectSectionConfig): string {
 /**
  * 递归将 assets 目录渲染到 target：
  * - 文本文件替换 {{NAME}} 占位符（统一 LF），跳过 projects/ 子目录，SKILL.md 按需注入 projectSection 并追加 footer
- * - scripts/ 下的文件权限 0755，其余 0644
+ * - scripts/ 下（含子目录里的 scripts/）的文件权限 0755，其余 0644
  * - 用 .rendered.json 清单跟踪已渲染文件，删除 assets 中已移除的旧文件（不碰清单外的其他文件）
  */
 export function renderSkillDir(opts: RenderSkillDirOptions): void {
@@ -295,7 +295,8 @@ export function renderSkillDir(opts: RenderSkillDirOptions): void {
   for (const rel of relFiles) {
     const srcFile = path.join(srcRoot, ...rel.split('/'));
     const dstFile = path.join(opts.target, ...rel.split('/'));
-    const mode = rel.startsWith('scripts/') ? 0o755 : 0o644;
+    // 顶层和子目录（子技能）里的 scripts/ 都给执行位
+    const mode = /(^|\/)scripts\//.test(rel) ? 0o755 : 0o644;
     const buf = fs.readFileSync(srcFile);
     if (isBinary(buf)) {
       writeIfChanged(dstFile, buf, mode);

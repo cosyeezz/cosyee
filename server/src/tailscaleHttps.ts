@@ -7,18 +7,10 @@
 // 只打一行提示。tailscale serve 只在 tailnet 内可见，不是 Funnel，不会暴露到公网。
 // 关闭：COSYEE_TS_HTTPS=0；撤销已写入的配置：tailscale serve --https=443 off
 import { execFile } from 'node:child_process';
-import fs from 'node:fs';
-import path from 'node:path';
+import { tailscaleCli } from './tailnet/cli.js';
 
-function cli(): string {
-  const cands =
-    process.platform === 'win32'
-      ? [path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Tailscale', 'tailscale.exe')]
-      : process.platform === 'darwin'
-        ? ['/Applications/Tailscale.app/Contents/MacOS/Tailscale', '/usr/local/bin/tailscale', '/opt/homebrew/bin/tailscale']
-        : [];
-  return cands.find((p) => fs.existsSync(p)) ?? 'tailscale';
-}
+// 内置 tailscaled 优先，其次官方客户端 / homebrew / PATH（见 tailnet/cli.ts）
+const cli = tailscaleCli;
 
 function run(args: string[], timeout = 20_000): Promise<string> {
   return new Promise((resolve, reject) => {

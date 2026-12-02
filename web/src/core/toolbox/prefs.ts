@@ -1,10 +1,13 @@
 // 顶栏工具箱放置设置（按设备存 localStorage）。
-// 两步验证、内置浏览器、每日签到三项每项可选「放顶栏 / 收进工具箱」；
-// 默认：桌面端两步验证和浏览器在顶栏、签到在工具箱；手机端（≤600px）三项默认都收进工具箱。
+// 每个工具可选「放顶栏 / 收进工具箱」；
+// 默认：桌面端两步验证和浏览器在顶栏、其余在工具箱；手机端（≤600px）默认都收进工具箱。
+// 旧存档缺新工具的字段时取默认值。
 import { useCallback, useEffect, useState } from 'react';
 import { useMediaQuery } from '../../ui/layout/useMediaQuery';
 
-export type ToolboxToolId = 'twofa' | 'browser' | 'checkin';
+export type ToolboxToolId = 'twofa' | 'browser' | 'checkin' | 'tailnet' | 'files';
+
+const TOOL_IDS: readonly ToolboxToolId[] = ['twofa', 'browser', 'checkin', 'tailnet', 'files'];
 
 export type ToolboxPlacement = Record<ToolboxToolId, boolean>;
 
@@ -13,9 +16,9 @@ export const TOOLBOX_MOBILE_QUERY = '(max-width: 600px)';
 
 export function defaultToolboxPlacement(mobile: boolean): ToolboxPlacement {
   if (mobile) {
-    return { twofa: false, browser: false, checkin: false };
+    return { twofa: false, browser: false, checkin: false, tailnet: false, files: false };
   }
-  return { twofa: true, browser: true, checkin: false };
+  return { twofa: true, browser: true, checkin: false, tailnet: false, files: false };
 }
 
 export function readSavedToolboxPlacement(): ToolboxPlacement | null {
@@ -25,18 +28,15 @@ export function readSavedToolboxPlacement(): ToolboxPlacement | null {
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<Record<ToolboxToolId, unknown>>;
     if (!parsed || typeof parsed !== 'object') return null;
-    if (
-      typeof parsed.twofa === 'boolean' &&
-      typeof parsed.browser === 'boolean' &&
-      typeof parsed.checkin === 'boolean'
-    ) {
-      return {
-        twofa: parsed.twofa,
-        browser: parsed.browser,
-        checkin: parsed.checkin,
-      };
+    // 最早的三项必须齐全才认这份存档；后加的工具缺字段时取桌面端默认值
+    if (typeof parsed.twofa !== 'boolean' || typeof parsed.browser !== 'boolean' || typeof parsed.checkin !== 'boolean') return null;
+    const base = defaultToolboxPlacement(false);
+    const out = { ...base };
+    for (const id of TOOL_IDS) {
+      const v = parsed[id];
+      if (typeof v === 'boolean') out[id] = v;
     }
-    return null;
+    return out;
   } catch {
     return null;
   }

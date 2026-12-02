@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-tailnet-system-uninstall"
+description = "Enables the tailnet_system_uninstall command without any pre-configured scope."
+commands.allow = ["tailnet_system_uninstall"]
+
+[[permission]]
+identifier = "deny-tailnet-system-uninstall"
+description = "Denies the tailnet_system_uninstall command without any pre-configured scope."
+commands.deny = ["tailnet_system_uninstall"]

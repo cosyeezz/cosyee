@@ -34,6 +34,8 @@ const TOOLS: ToolDef[] = [
   { id: 'twofa', name: '两步验证', icon: 'twofa' },
   { id: 'browser', name: '内置浏览器', icon: 'globe' },
   { id: 'checkin', name: '每日签到', icon: 'checkin' },
+  { id: 'tailnet', name: 'Tailscale', icon: 'tailnet' },
+  { id: 'files', name: '文件传输', icon: 'transfer' },
 ];
 
 export function ToolboxMenu({

@@ -57,6 +57,8 @@ export type IconName =
   | 'pause'
   // 顶栏工具箱与每日签到
   | 'toolbox' | 'checkin'
+  // 工具箱：Tailscale 节点管理、文件传输
+  | 'tailnet' | 'transfer'
   // 自我优化：解决 bug、修复提交
   | 'bug' | 'commit';
 
@@ -201,6 +203,22 @@ const SIMPLE: Record<string, JSX.Element> = {
       <rect x="2.5" y="3.5" width="11" height="10" rx="1.8" />
       <path d="M5.5 2.1v2.5M10.5 2.1v2.5M2.5 7h11" />
       <path d="M5.8 10.2l1.5 1.5 2.9-3" />
+    </>
+  ),
+  // 三点组网：上一个节点连到下面两个
+  tailnet: (
+    <>
+      <circle cx="8" cy="3.6" r="1.6" />
+      <circle cx="3.6" cy="12" r="1.6" />
+      <circle cx="12.4" cy="12" r="1.6" />
+      <path d="M7.2 5l-2.8 5.5M8.8 5l2.8 5.5M5.2 12h5.6" />
+    </>
+  ),
+  // 上下两个相反的箭头：发出与接收
+  transfer: (
+    <>
+      <path d="M5 13V3M2.6 5.4L5 3l2.4 2.4" />
+      <path d="M11 3v10M8.6 10.6L11 13l2.4-2.4" />
     </>
   ),
   trash: (

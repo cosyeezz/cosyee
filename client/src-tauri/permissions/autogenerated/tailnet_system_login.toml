@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-tailnet-system-login"
+description = "Enables the tailnet_system_login command without any pre-configured scope."
+commands.allow = ["tailnet_system_login"]
+
+[[permission]]
+identifier = "deny-tailnet-system-login"
+description = "Denies the tailnet_system_login command without any pre-configured scope."
+commands.deny = ["tailnet_system_login"]

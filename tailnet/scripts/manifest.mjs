@@ -71,6 +71,11 @@ function main() {
     'windows-x64': `cosyee-tailnet_${version}_windows_x64.exe`,
     'macos-universal': `cosyee-tailnet_${version}_macos_universal`,
     'android-arm64': `libcosyee_tailnet_${version}_android_arm64.so`,
+    // 宿主机系统级 tailscaled（替代官方客户端），与上面的 tsnet 组件同版本发布
+    'system-windows-x64': `cosyee-tailscaled_${version}_windows_x64.exe`,
+    'system-cli-windows-x64': `cosyee-tailscale_${version}_windows_x64.exe`,
+    'system-wintun-windows-x64': `wintun_${version}_windows_x64.dll`,
+    'system-macos-universal': `cosyee-tailscaled_${version}_macos_universal`,
   };
 
   const assets = {};

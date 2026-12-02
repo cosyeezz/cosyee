@@ -15,3 +15,5 @@ export * from './skillOrder.ts';
 export * from './delegateTuning.ts';
 export * from './contextUsage.ts';
 export * from './evolve.ts';
+export * from './tailnet.ts';
+export * from './transfer.ts';

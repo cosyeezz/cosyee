@@ -69,7 +69,9 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: tailnet/go.mod
-          cache-dependency-path: tailnet/go.sum
+          cache-dependency-path: |
+            tailnet/go.sum
+            tailnet/system/go.sum
       - name: Go vet & test
         working-directory: tailnet
         run: |
@@ -77,6 +79,12 @@ jobs:
           go test -v ./...
       - name: 构建 windows-x64
         run: node tailnet/scripts/build.mjs --target windows-x64 --version "$env:VERSION" --out-dir out
+      - name: 构建系统级 tailscaled（windows-x64）
+        run: node tailnet/scripts/build.mjs --target system-windows-x64 --version "$env:VERSION" --out-dir out
+      - name: 校验系统级 tailscaled
+        run: |
+          & ".\out\cosyee-tailscaled_$($env:VERSION)_windows_x64.exe" --version
+          & ".\out\cosyee-tailscale_$($env:VERSION)_windows_x64.exe" version
       - name: 校验 --version 输出
         run: |
           $actual = (& ".\out\cosyee-tailnet_$($env:VERSION)_windows_x64.exe" --version).Trim()
@@ -99,9 +107,13 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: tailnet/go.mod
-          cache-dependency-path: tailnet/go.sum
+          cache-dependency-path: |
+            tailnet/go.sum
+            tailnet/system/go.sum
       - name: 构建 macos-universal
         run: node tailnet/scripts/build.mjs --target macos-universal --version "$VERSION" --out-dir out
+      - name: 构建系统级 tailscaled（macos-universal）
+        run: node tailnet/scripts/build.mjs --target system-macos-universal --version "$VERSION" --out-dir out
       - name: 校验通用二进制与 --version
         run: |
           bin="out/cosyee-tailnet_${VERSION}_macos_universal"
@@ -111,6 +123,10 @@ jobs:
           actual="$("$bin" --version)"
           test "$actual" = "$VERSION"
           echo "Verified --version: $actual"
+          sys="out/cosyee-tailscaled_${VERSION}_macos_universal"
+          lipo -info "$sys"
+          codesign -v "$sys"
+          "$sys" --version
       - uses: actions/upload-artifact@v4
         with: { name: tailnet-macos-universal, path: out/*, if-no-files-found: error }
 

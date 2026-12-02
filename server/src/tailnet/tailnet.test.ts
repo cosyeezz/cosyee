@@ -1,0 +1,230 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import type { NetPeerPath, NetSelfInfo } from '@cosyee/shared';
+import { parsePing, type PingResult } from './cli.js';
+import { addrClass, diagnosePeer, machineLanIps, publicIps, stripPort, type DiagnoseInput } from './diagnose.js';
+import { buildPaths, matchProxyProcs, pathKind, type Collected } from './paths.js';
+import { NetworkService, normalizeExits } from './watch.js';
+
+const self: NetSelfInfo = {
+  name: 'mbp', dns: 'mbp.tail.ts.net', ip: '100.64.0.1', os: 'macOS', version: '1.102.3', backendState: 'Running',
+  addrs: ['113.88.1.2:41641', '192.168.31.20:41641'], derp: 'volc-gz',
+};
+
+function peer(o: Partial<NetPeerPath> & { id: string }): NetPeerPath {
+  return {
+    name: o.id, dns: `${o.id}.tail.ts.net`, hostName: o.id, os: 'linux', ip: `100.64.1.${o.id.length}`,
+    online: true, active: true, path: 'derp', curAddr: '', relay: 'volc-gz', peerRelay: '',
+    lastHandshake: null, lastSeen: null, rxBytes: 0, txBytes: 0, keyExpiry: null, expired: false,
+    endpoints: [], relayRounds: 0, ...o,
+  };
+}
+
+const inp = (peers: NetPeerPath[], extra: Partial<DiagnoseInput> = {}): DiagnoseInput => ({
+  self, peers, proxyExits: [], proxyProcs: [], now: Date.parse('2026-12-02T00:00:00Z'), ...extra,
+});
+
+describe('parsePing', () => {
+  it('直连 / DERP / 对端中继 / 超时', () => {
+    expect(parsePing('pong from a (100.64.0.2) via DERP(volc-gz) in 40ms\npong from a (100.64.0.2) via 183.15.4.230:41641 in 12ms\n'))
+      .toMatchObject({ kind: 'direct', via: '183.15.4.230:41641', latencyMs: 12 });
+    expect(parsePing('pong from a (100.64.0.2) via DERP(volc-gz) in 1.5s\ndirect connection not established'))
+      .toMatchObject({ kind: 'derp', via: 'volc-gz', latencyMs: 1500 });
+    expect(parsePing('pong from a (100.64.0.2) via peer-relay(192.168.3.3:41642:vni:7) in 800µs'))
+      .toMatchObject({ kind: 'peer-relay', via: '192.168.3.3:41642:vni:7', latencyMs: 0.8 });
+    expect(parsePing('timeout waiting for pong\n')).toMatchObject({ kind: 'timeout', via: '', latencyMs: null });
+  });
+});
+
+describe('地址分类', () => {
+  it('addrClass / stripPort / publicIps / machineLanIps', () => {
+    expect(addrClass('192.168.3.3:41641')).toBe('private');
+    expect(addrClass('100.100.1.1:1')).toBe('cgnat');
+    expect(addrClass('183.15.4.230:54499')).toBe('public');
+    expect(addrClass('[2408:8456::1]:41641')).toBe('v6-public');
+    expect(addrClass('[fe80::1]:41641')).toBe('v6');
+    expect(addrClass('-')).toBe('skip');
+    expect(stripPort('[::1]:5')).toBe('::1');
+    expect(stripPort('1.2.3.4:5')).toBe('1.2.3.4');
+    expect(publicIps(['1.2.3.4:1', '1.2.3.4:2', '10.0.0.2:1'])).toEqual(['1.2.3.4']);
+    expect(machineLanIps(['172.17.0.1:1', '192.168.3.3:1', '1.2.3.4:1'])).toEqual(['192.168.3.3']);
+  });
+});
+
+describe('diagnosePeer', () => {
+  // 真实场景：home-server 公网直连；cosyee-desktop 与它同一台物理机，候选是同一公网出口 / 代理出口
+  const home = peer({ id: 'home-server', path: 'direct', curAddr: '183.15.4.230:41641', endpoints: ['183.15.4.230:41641', '192.168.3.3:41641'] });
+
+  it('同公网出口另一节点直连 → same_exit，并认出是同一台机器', () => {
+    const desk = peer({ id: 'cosyee-desktop-3q5541l', endpoints: ['183.15.4.230:54499', '192.168.3.3:54499'] });
+    const d = diagnosePeer(desk, inp([home, desk]));
+    expect(d.verdict).toBe('same_exit');
+    expect(d.scope).toBe('peer');
+    expect(d.sameMachine).toBe('home-server');
+  });
+
+  it('候选是登记的代理出口 → proxy_exit', () => {
+    const desk = peer({ id: 'cosyee-desktop-3q5541l', endpoints: ['192.255.136.61:30001'] });
+    const d = diagnosePeer(desk, inp([home, desk], { proxyExits: ['192.255.136.61'] }));
+    expect(d.verdict).toBe('proxy_exit');
+    expect(d.title).toBe('对端候选只有代理出口');
+  });
+
+  it('同机另一实例从别的公网出口直连 → twin_exit（真实数据：候选只有美国代理出口）', () => {
+    const desk = peer({ id: 'cosyee-desktop-3q5541l', endpoints: ['192.255.136.61:25635', '172.18.0.1:52479', '192.168.3.3:52479'] });
+    const d = diagnosePeer(desk, inp([home, desk]));
+    expect(d).toMatchObject({ verdict: 'twin_exit', scope: 'peer', sameMachine: 'home-server' });
+    expect(d.detail).toContain('192.255.136.61');
+    // 登记成代理出口后优先判 proxy_exit
+    expect(diagnosePeer(desk, inp([home, desk], { proxyExits: ['192.255.136.61'] })).verdict).toBe('proxy_exit');
+  });
+
+  it('离线、key 过期、直连、对端中继、闲置', () => {
+    expect(diagnosePeer(peer({ id: 'a', online: false }), inp([])).verdict).toBe('offline');
+    expect(diagnosePeer(peer({ id: 'hs-hn', expired: true }), inp([])).verdict).toBe('key_expired');
+    expect(diagnosePeer(peer({ id: 'b', keyExpiry: '2026-01-01T00:00:00Z' }), inp([])).verdict).toBe('key_expired');
+    expect(diagnosePeer(peer({ id: 'c', path: 'direct', curAddr: '192.168.3.3:41641' }), inp([])).verdict).toBe('direct_lan');
+    expect(diagnosePeer(home, inp([])).verdict).toBe('direct_wan');
+    expect(diagnosePeer(peer({ id: 'd', path: 'peer-relay', peerRelay: 'x' }), inp([])).verdict).toBe('peer_relay');
+    expect(diagnosePeer(peer({ id: 'e', path: 'idle' }), inp([])).verdict).toBe('idle');
+  });
+
+  it('内网候选和本机相同 → duplicate；.1 网桥不算', () => {
+    expect(diagnosePeer(peer({ id: 'f', endpoints: ['192.168.31.20:5'] }), inp([])).verdict).toBe('duplicate');
+    const g = peer({ id: 'g', endpoints: ['192.168.31.1:5'] });
+    expect(diagnosePeer(g, inp([])).verdict).toBe('no_public');
+  });
+
+  it('本机侧：本机候选是代理出口或在跑代理 → local；否则 unknown 也是 local；持续中继标记', () => {
+    const h = peer({ id: 'h', endpoints: ['8.8.4.4:1'], relayRounds: 3 });
+    const a = diagnosePeer(h, inp([], { proxyExits: ['113.88.1.2'] }));
+    expect(a).toMatchObject({ verdict: 'local_udp_proxied', scope: 'local', persistent: true });
+    expect(diagnosePeer(h, inp([], { proxyProcs: ['verge-mihomo'] })).verdict).toBe('local_udp_proxied');
+    expect(diagnosePeer({ ...h, relayRounds: 0 }, inp([]))).toMatchObject({ verdict: 'unknown', scope: 'local' });
+    expect(diagnosePeer({ ...h, relayRounds: 0 }, inp([])).persistent).toBeUndefined();
+  });
+});
+
+describe('paths', () => {
+  it('pathKind 与 buildPaths：合并 netmap 候选、零时间置空、在线优先排序', () => {
+    expect(pathKind({ ID: 'x', Online: false } as never)).toBe('offline');
+    expect(pathKind({ ID: 'x', Online: true, CurAddr: '1.2.3.4:1' } as never)).toBe('direct');
+    expect(pathKind({ ID: 'x', Online: true, PeerRelay: 'r' } as never)).toBe('peer-relay');
+    expect(pathKind({ ID: 'x', Online: true, Active: true } as never)).toBe('derp');
+    expect(pathKind({ ID: 'x', Online: true } as never)).toBe('idle');
+    const c = buildPaths(
+      {
+        BackendState: 'Running', Version: '1.102.3',
+        Self: { ID: 's', DNSName: 'mbp.tail.ts.net.', HostName: 'MBP', TailscaleIPs: ['100.64.0.1'], Addrs: ['1.1.1.1:1'], Relay: 'volc-gz' },
+        Peer: {
+          k1: { ID: 'p1', DNSName: 'zeta.tail.ts.net.', Online: true, CurAddr: '1.2.3.4:1', LastSeen: '0001-01-01T00:00:00Z' },
+          k2: { ID: 'p2', DNSName: 'alpha.tail.ts.net.', Online: false, KeyExpiry: '2027-01-01T00:00:00Z' },
+        },
+      } as never,
+      { SelfNode: { Endpoints: ['1.1.1.1:1', '2.2.2.2:1'] }, Peers: [{ StableID: 'p1', Endpoints: ['1.2.3.4:1'] }, { StableID: 'p2' }] } as never,
+    );
+    expect(c.self).toMatchObject({ name: 'mbp', dns: 'mbp.tail.ts.net', addrs: ['1.1.1.1:1', '2.2.2.2:1'], derp: 'volc-gz' });
+    expect(c.peers.map((p) => p.id)).toEqual(['p1', 'p2']);
+    expect(c.peers[0]).toMatchObject({ name: 'zeta', path: 'direct', endpoints: ['1.2.3.4:1'], lastSeen: null });
+    expect(c.peers[1]).toMatchObject({ path: 'offline', endpoints: [], keyExpiry: '2027-01-01T00:00:00Z' });
+  });
+
+  it('matchProxyProcs 认路径和 .exe', () => {
+    expect(matchProxyProcs(['/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo', 'C:\\x\\sing-box.exe', 'zsh'])).toEqual(['sing-box', 'verge-mihomo']);
+  });
+});
+
+describe('NetworkService', () => {
+  let tmp: string;
+  let now: number;
+  beforeEach(() => {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cz-tailnet-'));
+    now = Date.parse('2026-12-02T00:00:00Z');
+  });
+  afterEach(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const make = (c: () => Collected, ping: (ip: string) => PingResult, procs: string[] = []) => {
+    const pinged: string[] = [];
+    const svc = new NetworkService({
+      dataHome: tmp, skillPath: '/x/tailnet/SKILL.md', now: () => now,
+      collect: async () => c(),
+      ping: async (ip) => { pinged.push(ip); return ping(ip); },
+      proxyProcs: async () => procs,
+    });
+    return { svc, pinged };
+  };
+  const derp: PingResult = { kind: 'derp', via: 'volc-gz', latencyMs: 40, tail: '' };
+
+  it('normalizeExits 校验、去重、排序', () => {
+    expect(normalizeExits([' 9.9.9.9', '1.1.1.1', '9.9.9.9'])).toEqual(['1.1.1.1', '9.9.9.9']);
+    expect(() => normalizeExits(['300.1.1.1'])).toThrow('不是 IPv4');
+    expect(() => normalizeExits('1.1.1.1')).toThrow();
+  });
+
+  it('设置持久化，文件被外部改动时重新读', () => {
+    const { svc } = make(() => ({ self, peers: [] }), () => derp);
+    svc.setProxyExits(['192.255.136.61']);
+    const file = path.join(tmp, 'tailnet', 'network.json');
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({ proxyExits: ['192.255.136.61'] });
+    fs.writeFileSync(file, JSON.stringify({ proxyExits: ['1.1.1.1'] }));
+    expect(svc.proxyExits).toEqual(['1.1.1.1']);
+  });
+
+  it('巡检：只 ping DERP 节点，连续 3 轮中继标持续中继，直连后清零', async () => {
+    let path_: NetPeerPath['path'] = 'derp';
+    const peers = () => [
+      peer({ id: 'r', ip: '100.64.1.9', path: path_, endpoints: ['8.8.4.4:1'] }),
+      peer({ id: 'ok', ip: '100.64.1.8', path: 'direct', curAddr: '1.2.3.4:1' }),
+      peer({ id: 'old', ip: '100.64.1.7', online: false }),
+    ];
+    let res = derp;
+    const { svc, pinged } = make(() => ({ self, peers: peers() }), () => res);
+    for (let i = 0; i < 3; i++) await svc.tick();
+    expect(pinged).toEqual(['100.64.1.9', '100.64.1.9', '100.64.1.9']);
+    let st = await svc.status();
+    const r = st.peers.find((p) => p.id === 'r')!;
+    expect(r.relayRounds).toBe(3);
+    expect(r.diagnosis.persistent).toBe(true);
+    expect(st.watchedAt).toBe(now);
+    res = { kind: 'direct', via: '8.8.4.4:1', latencyMs: 9, tail: '' };
+    await svc.tick();
+    st = await svc.status();
+    expect(st.peers.find((p) => p.id === 'r')!.relayRounds).toBe(0);
+    path_ = 'direct';
+    await svc.tick();
+    expect(pinged).toHaveLength(4);
+  });
+
+  it('optimize：不传 peer 时探测所有在线未直连未过期的节点；闲置节点用探测结果覆盖路径', async () => {
+    const peers = [
+      peer({ id: 'idle1', ip: '100.64.1.1', path: 'idle' }),
+      peer({ id: 'exp', ip: '100.64.1.2', expired: true }),
+      peer({ id: 'dir', ip: '100.64.1.3', path: 'direct', curAddr: '1.2.3.4:1' }),
+      peer({ id: 'off', ip: '100.64.1.4', online: false }),
+    ];
+    const { svc, pinged } = make(() => ({ self, peers }), () => ({ kind: 'direct', via: '5.6.7.8:41641', latencyMs: 20, tail: '' }));
+    const st = await svc.optimize();
+    expect(pinged).toEqual(['100.64.1.1']);
+    expect(st.peers.find((p) => p.id === 'idle1')).toMatchObject({ path: 'direct', curAddr: '5.6.7.8:41641', probe: { kind: 'direct' } });
+    await expect(svc.optimize('nope')).rejects.toThrow('找不到节点');
+    await svc.optimize('exp');
+    expect(pinged).toEqual(['100.64.1.1', '100.64.1.2']);
+    now += 11 * 60_000;
+    expect((await svc.status()).peers.find((p) => p.id === 'idle1')!.path).toBe('idle');
+  });
+
+  it('采集失败时 available=false 带原因；fixPrompt 带本机结论和技能路径', async () => {
+    const bad = new NetworkService({ dataHome: tmp, skillPath: '/x', collect: async () => { throw new Error('本机 Tailscale 没有登录'); } });
+    expect(await bad.status()).toMatchObject({ available: false, reason: '本机 Tailscale 没有登录', peers: [] });
+    await expect(bad.fixPrompt()).rejects.toThrow('没有登录');
+
+    const { svc } = make(() => ({ self, peers: [peer({ id: 'far', endpoints: ['8.8.4.4:1'] })] }), () => derp, ['verge-mihomo']);
+    const { text } = await svc.fixPrompt();
+    expect(text).toContain('/x/tailnet/SKILL.md');
+    expect(text).toContain('far（100.64.1.3）：本机 UDP 可能被代理接管');
+    expect(text).toContain('检测到的代理进程：verge-mihomo');
+    expect(text).toContain('先备份');
+  });
+});

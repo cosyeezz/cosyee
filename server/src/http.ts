@@ -50,6 +50,10 @@ import { elementTarget, elementText, toElement } from './browser/elements.js';
 import { SOCIAL_SITES, isSocialPlatform, loggedInFrom } from './browser/sites.js';
 import { EvolveValidationError } from './evolve/apply.js';
 import type { EvolveService } from './evolve/service.js';
+import type { NetworkService } from './tailnet/watch.js';
+import { AdminNotLoggedIn, type TailnetAdmin } from './tailnet/admin.js';
+import { ManageCallError, type TailnetNodes } from './tailnet/nodes.js';
+import type { TransferService } from './tailnet/transfer.js';
 import { COMPACT_WINDOW_MAX, COMPACT_WINDOW_MIN, HttpError, SKILL_NAME_RE, TOOL_NAME_RE, AGENT_NAME_RE, parseSubagents, sanitizeCompactWindow } from './workspaces.js';
 
 export const BODY_LIMIT = 1024 * 1024;
@@ -128,6 +132,14 @@ export interface HttpDeps {
   siteGate?: Pick<PlatformGate, 'status' | 'markBlocked'>;
   /** 运行监控与自我优化服务（见 evolve/）；不传则 /api/evolve/* 与 /api/monitor/* 返回 404 */
   evolve?: EvolveService;
+  /** 自我优化「网络」页（见 tailnet/watch.ts）；不传则 /api/evolve/network* 返回 404 */
+  network?: NetworkService;
+  /** 工具箱「Tailscale」节点管理（见 tailnet/nodes.ts）；不传则 /api/tailnet/* 返回 404 */
+  tailnetNodes?: TailnetNodes;
+  /** Tailscale 后台网页会话（见 tailnet/admin.ts）；不传则 /api/tailnet/admin* 返回 404 */
+  tailnetAdmin?: TailnetAdmin;
+  /** 工具箱「文件传输」（Taildrop，见 tailnet/transfer.ts）；不传则 /api/transfer/* 返回 404 */
+  transfer?: TransferService;
   /** Tailscale HTTPS 入口（https://<机器名>.<tailnet>.ts.net），没有时 null */
   httpsUrl?: () => string | null;
   /** 本机在 tailnet 里的 MagicDNS 全名（my-mac.tail1234.ts.net），没有时 null */
@@ -1084,9 +1096,179 @@ export function createHandler(deps: HttpDeps) {
   const EVOLVE_STATUSES: ReadonlySet<string> = new Set<IssueStatus>(['open', 'resolved', 'ignored', 'archived']);
   const EVOLVE_LAYERS: ReadonlySet<string> = new Set<string>(ISSUE_LAYERS);
 
+  async function tailnetRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string, q: URLSearchParams): Promise<void> {
+    const nodes = deps.tailnetNodes;
+    if (!nodes) throw new HttpError(404, '未找到');
+    const asHttp = (e: unknown): HttpError => {
+      if (e instanceof HttpError) return e;
+      if (e instanceof AdminNotLoggedIn) return new HttpError(401, e.message);
+      const msg = e instanceof Error ? e.message : String(e);
+      return new HttpError(e instanceof ManageCallError && e.unreachable ? 502 : 400, msg);
+    };
+    const target = (body: Json): string => {
+      if (typeof body.target !== 'string' || !body.target || body.target.length > 64) throw new HttpError(400, 'target 不合法');
+      return body.target;
+    };
+    const adminId = (v: unknown): string => {
+      if (typeof v !== 'string' || !/^[\w.:-]{1,128}$/.test(v)) throw new HttpError(400, 'id 不合法');
+      return v;
+    };
+    try {
+      if (method === 'GET' && p === '/api/tailnet/status') return sendJson(res, 200, await nodes.overview(q.get('force') === '1'));
+      if (method === 'POST' && p === '/api/tailnet/rename') {
+        const body = await readJson(req);
+        if (typeof body.name !== 'string') throw new HttpError(400, 'name 必须是字符串');
+        await nodes.rename(target(body), body.name.trim());
+        return sendJson(res, 200, { ok: true });
+      }
+      if (method === 'POST' && p === '/api/tailnet/restart') {
+        await nodes.restart(target(await readJson(req)));
+        return sendJson(res, 200, { ok: true });
+      }
+      if (method === 'POST' && p === '/api/tailnet/relay') {
+        const body = await readJson(req);
+        if (typeof body.enabled !== 'boolean') throw new HttpError(400, 'enabled 必须是布尔值');
+        const r = await nodes.relay(target(body), body.enabled);
+        // 节点设置已生效；访问策略 grant 失败只作提示，不回滚
+        let grant: { ok: boolean; error?: string } | undefined;
+        if (deps.tailnetAdmin && r.node.ip) {
+          try {
+            await deps.tailnetAdmin.setRelayGrant(r.node.ip, body.enabled);
+            grant = { ok: true };
+          } catch (e) {
+            grant = { ok: false, error: e instanceof Error ? e.message : String(e) };
+          }
+        }
+        return sendJson(res, 200, { ok: true, relayPort: r.relayPort, grant });
+      }
+      if (p === '/api/tailnet/admin' || p.startsWith('/api/tailnet/admin/')) {
+        const admin = deps.tailnetAdmin;
+        if (!admin) throw new HttpError(404, '未找到');
+        if (method === 'GET' && p === '/api/tailnet/admin') return sendJson(res, 200, await admin.state());
+        if (method === 'POST' && p === '/api/tailnet/admin/delete') {
+          const body = await readJson(req);
+          if (!Array.isArray(body.ids) || body.ids.length === 0 || body.ids.length > 200) throw new HttpError(400, 'ids 必须是非空数组');
+          return sendJson(res, 200, await admin.deleteMachines(body.ids.map(adminId)));
+        }
+        if (method === 'POST' && p === '/api/tailnet/admin/rename') {
+          const body = await readJson(req);
+          if (typeof body.name !== 'string' || !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/.test(body.name.trim())) {
+            throw new HttpError(400, '名称只能用字母、数字和 -，1 到 63 位，首尾不能是 -');
+          }
+          await admin.rename(adminId(body.id), body.name.trim());
+          return sendJson(res, 200, { ok: true });
+        }
+        if (method === 'POST' && p === '/api/tailnet/admin/key-expiry') {
+          const body = await readJson(req);
+          if (typeof body.disabled !== 'boolean') throw new HttpError(400, 'disabled 必须是布尔值');
+          await admin.setKeyExpiryDisabled(adminId(body.id), body.disabled);
+          return sendJson(res, 200, { ok: true });
+        }
+      }
+    } catch (e) {
+      throw asHttp(e);
+    }
+    throw new HttpError(404, '未找到');
+  }
+
+  async function transferRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string, q: URLSearchParams): Promise<void> {
+    const tr = deps.transfer;
+    if (!tr) throw new HttpError(404, '未找到');
+    const fail = (e: unknown): HttpError => (e instanceof HttpError ? e : new HttpError(400, e instanceof Error ? e.message : String(e)));
+    if (method === 'GET' && p === '/api/transfer/state') return sendJson(res, 200, tr.state(fromLocal(req)));
+    if (method === 'GET' && p === '/api/transfer/targets') {
+      try {
+        return sendJson(res, 200, await tr.targets());
+      } catch (e) {
+        throw new HttpError(502, e instanceof Error ? e.message : String(e));
+      }
+    }
+    // 请求体就是文件内容，流式转给 tailscale file cp（只用浏览器时文件先传到这台机器再发出）
+    if (method === 'POST' && p === '/api/transfer/send') {
+      const ip = q.get('target') ?? '';
+      if (!/^(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9a-fA-F:]{2,39})$/.test(ip)) throw new HttpError(400, 'target 必须是 Tailscale IP');
+      const name = q.get('name') ?? '';
+      const peer = (q.get('peer') ?? '').slice(0, 128) || null;
+      try {
+        return sendJson(res, 200, await tr.send(req, name, ip, peer));
+      } catch (e) {
+        if (res.headersSent || res.destroyed) return;
+        throw new HttpError(502, e instanceof Error ? e.message : String(e));
+      }
+    }
+    if (method === 'POST' && p === '/api/transfer/settings') {
+      if (!fromLocal(req)) throw new HttpError(403, '只能在这台机器上修改接收设置');
+      const body = await readJson(req);
+      if (body.receiveDir !== undefined && typeof body.receiveDir !== 'string') throw new HttpError(400, 'receiveDir 必须是字符串');
+      if (body.autoReceive !== undefined && typeof body.autoReceive !== 'boolean') throw new HttpError(400, 'autoReceive 必须是布尔值');
+      try {
+        await tr.update({ receiveDir: body.receiveDir as string | undefined, autoReceive: body.autoReceive as boolean | undefined });
+      } catch (e) {
+        throw fail(e);
+      }
+      return sendJson(res, 200, tr.state(true));
+    }
+    if (method === 'POST' && p === '/api/transfer/open') {
+      onlyLocal(req);
+      const body = await readJson(req);
+      const spawner = deps.spawner ?? defaultSpawner;
+      if (typeof body.id === 'string') {
+        const rec = tr.record(body.id);
+        if (!rec?.path || !revealPath(rec.path, spawner)) throw new HttpError(404, '文件已不在原处');
+      } else {
+        fs.mkdirSync(tr.receiveDir, { recursive: true });
+        if (!revealFolder(tr.receiveDir, spawner)) throw new HttpError(404, '接收目录不存在');
+      }
+      return sendJson(res, 200, { ok: true });
+    }
+    if (method === 'POST' && p === '/api/transfer/clear') {
+      tr.clearHistory();
+      return sendJson(res, 200, { ok: true });
+    }
+    throw new HttpError(404, '未找到');
+  }
+
   async function evolveRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string, q: URLSearchParams): Promise<void> {
     const evolve = deps.evolve;
     if (!evolve) throw new HttpError(404, '未找到');
+
+    if (p === '/api/evolve/network' || p.startsWith('/api/evolve/network/')) {
+      const net = deps.network;
+      if (!net) throw new HttpError(404, '未找到');
+      const peerOf = (body: Json): string | undefined => {
+        if (body.peer === undefined || body.peer === null || body.peer === '') return undefined;
+        if (typeof body.peer !== 'string' || body.peer.length > 200) throw new HttpError(400, 'peer 不合法');
+        return body.peer;
+      };
+      const asHttp = (e: unknown) => new HttpError(400, e instanceof Error ? e.message : String(e));
+      if (method === 'GET' && p === '/api/evolve/network') return sendJson(res, 200, await net.status());
+      if (method === 'POST' && p === '/api/evolve/network/optimize') {
+        const peer = peerOf(await readJson(req));
+        try {
+          return sendJson(res, 200, await net.optimize(peer));
+        } catch (e) {
+          throw asHttp(e);
+        }
+      }
+      if (method === 'POST' && p === '/api/evolve/network/fix') {
+        const peer = peerOf(await readJson(req));
+        try {
+          return sendJson(res, 200, await net.fixPrompt(peer));
+        } catch (e) {
+          throw asHttp(e);
+        }
+      }
+      if (method === 'POST' && p === '/api/evolve/network/settings') {
+        const body = await readJson(req);
+        try {
+          net.setProxyExits(body.proxyExits);
+        } catch (e) {
+          throw asHttp(e);
+        }
+        return sendJson(res, 200, { ok: true, proxyExits: net.proxyExits });
+      }
+      throw new HttpError(404, '未找到');
+    }
 
     if (p === '/api/evolve/settings') {
       if (method === 'GET') {
@@ -1318,6 +1500,9 @@ export function createHandler(deps: HttpDeps) {
     if (p.startsWith('/api/evolve/') || p.startsWith('/api/monitor/')) {
       return evolveRoutes(req, res, method, p, q);
     }
+
+    if (p.startsWith('/api/tailnet/')) return tailnetRoutes(req, res, method, p, q);
+    if (p.startsWith('/api/transfer/')) return transferRoutes(req, res, method, p, q);
 
     if (PACK_AGENT_PREFIXES.some((prefix) => p.startsWith(prefix))) {
       const r = await packRoutes({ method, pathname: p, query: q, body: () => readJson(req) });

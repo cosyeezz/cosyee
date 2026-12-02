@@ -1,0 +1,204 @@
+// 工具箱「Tailscale」的节点数据与操作：列表来自本机 tailscaled（status --json），
+// 改名 / 重连 / 对端中继经目标机器的 7879 /manage/v1/tailnet/*（client/src-tauri/src/manage.rs）执行。
+// 本机优先走 127.0.0.1:7879；本机没有客户端时退回直接调命令行。
+// 远程目标只接受当前 tailnet 里存在的节点 IP，不会向任意地址发请求。
+import type { TailnetNode, TailnetOverview, TailnetRemoteStatus } from '@cosyee/shared';
+import { readStatus as defaultReadStatus, runTailscale, tailscaleOut, type TsPeerStatus, type TsStatus } from './cli.js';
+
+export const MANAGE_PORT = 7879;
+export const RELAY_PORT = 41642;
+const PROBE_TIMEOUT_MS = 1500;
+const PROBE_TTL_MS = 30_000;
+const OP_TIMEOUT_MS = 25_000;
+/** 7879 只在桌面客户端上有 */
+const NO_CLIENT_OS = new Set(['android', 'ios']);
+
+const ZERO_TIME = /^0001-01-01/;
+const time = (s?: string) => (s && !ZERO_TIME.test(s) ? s : null);
+const shortName = (dns: string, host: string) => dns.replace(/\.$/, '').split('.')[0] || host;
+
+/** 与 system.rs valid_hostname 一致：DNS 标签，1–63 位字母数字或 -，首尾不能是 - */
+export function validHostname(name: string): boolean {
+  return /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/.test(name);
+}
+
+export function toNode(p: TsPeerStatus, self: boolean): TailnetNode {
+  const ips = p.TailscaleIPs ?? [];
+  return {
+    id: p.ID,
+    name: shortName(p.DNSName ?? '', p.HostName ?? ''),
+    dns: (p.DNSName ?? '').replace(/\.$/, ''),
+    hostName: p.HostName ?? '',
+    ip: ips.find((x) => !x.includes(':')) ?? ips[0] ?? '',
+    ips,
+    os: p.OS ?? '',
+    self,
+    online: self || !!p.Online,
+    lastSeen: time(p.LastSeen),
+    keyExpiry: time(p.KeyExpiry),
+    expired: !!p.Expired,
+    cosyee: null,
+  };
+}
+
+export class ManageCallError extends Error {
+  constructor(
+    message: string,
+    /** 连不上（没装客户端、离线、防火墙） */
+    readonly unreachable: boolean,
+  ) {
+    super(message);
+    this.name = 'ManageCallError';
+  }
+}
+
+export interface TailnetNodesOptions {
+  readStatus?: () => Promise<TsStatus>;
+  fetch?: typeof fetch;
+  /** 测试用：本机 7879 地址 */
+  localBase?: string;
+  now?: () => number;
+}
+
+export class TailnetNodes {
+  private readonly probes = new Map<string, { at: number; value: TailnetRemoteStatus | null }>();
+  private readonly readStatus: () => Promise<TsStatus>;
+  private readonly fetch: typeof fetch;
+  private readonly localBase: string;
+  private readonly now: () => number;
+
+  constructor(o: TailnetNodesOptions = {}) {
+    this.readStatus = o.readStatus ?? defaultReadStatus;
+    this.fetch = o.fetch ?? fetch;
+    this.localBase = o.localBase ?? `http://127.0.0.1:${MANAGE_PORT}`;
+    this.now = o.now ?? Date.now;
+  }
+
+  private baseFor(ip: string | null): string {
+    if (!ip) return this.localBase;
+    return ip.includes(':') ? `http://[${ip}]:${MANAGE_PORT}` : `http://${ip}:${MANAGE_PORT}`;
+  }
+
+  /** 调目标机器的 /manage/v1/tailnet/*；ip 为 null 表示本机 */
+  async call<T>(ip: string | null, method: 'GET' | 'POST', path: string, body?: unknown, timeoutMs = OP_TIMEOUT_MS): Promise<T> {
+    let res: Response;
+    try {
+      res = await this.fetch(`${this.baseFor(ip)}/manage/v1${path}`, {
+        method,
+        headers: method === 'POST' ? { 'Content-Type': 'application/json' } : undefined,
+        body: method === 'POST' ? JSON.stringify(body ?? {}) : undefined,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (e) {
+      const timeout = e instanceof Error && (e.name === 'TimeoutError' || e.name === 'AbortError');
+      throw new ManageCallError(timeout ? '对方客户端没有响应' : '连不上对方的 Cosyee 客户端（没有安装、离线或被防火墙拦截）', true);
+    }
+    const text = await res.text();
+    let json: unknown = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {
+      /* 非 JSON */
+    }
+    if (!res.ok) {
+      const msg = json && typeof json === 'object' && typeof (json as { error?: unknown }).error === 'string' ? (json as { error: string }).error : `HTTP ${res.status}`;
+      // 老版本客户端没有 /tailnet/* 路由
+      throw new ManageCallError(res.status === 404 ? '对方的 Cosyee 客户端版本太旧，不支持节点管理' : msg, false);
+    }
+    return json as T;
+  }
+
+  private async probe(ip: string | null, force: boolean): Promise<TailnetRemoteStatus | null> {
+    const key = ip ?? 'self';
+    const hit = this.probes.get(key);
+    if (!force && hit && this.now() - hit.at < PROBE_TTL_MS) return hit.value;
+    let value: TailnetRemoteStatus | null = null;
+    try {
+      value = await this.call<TailnetRemoteStatus>(ip, 'GET', '/tailnet/status', undefined, PROBE_TIMEOUT_MS);
+    } catch {
+      value = null;
+    }
+    this.probes.set(key, { at: this.now(), value });
+    return value;
+  }
+
+  async overview(force = false): Promise<TailnetOverview> {
+    let st: TsStatus;
+    try {
+      st = await this.readStatus();
+    } catch (e) {
+      return { backendState: '', version: '', tailnet: '', self: null, peers: [], error: e instanceof Error ? e.message : String(e) };
+    }
+    const self = st.Self ? toNode(st.Self, true) : null;
+    const peers = Object.values(st.Peer ?? {}).map((p) => toNode(p, false));
+    peers.sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name));
+    const running = st.BackendState === 'Running';
+    await Promise.all([
+      self ? this.probe(null, force).then((v) => void (self.cosyee = v)) : Promise.resolve(),
+      ...peers
+        .filter((n) => running && n.online && n.ip && !NO_CLIENT_OS.has(n.os.toLowerCase()))
+        .map((n) => this.probe(n.ip, force).then((v) => void (n.cosyee = v))),
+    ]);
+    return { backendState: st.BackendState ?? '', version: st.Version ?? '', tailnet: (st.MagicDNSSuffix ?? '').replace(/\.$/, ''), self, peers };
+  }
+
+  /** 'self' → null；对端 IP 必须是当前 tailnet 里的节点 */
+  async resolve(target: string): Promise<{ ip: string | null; node: TailnetNode }> {
+    const st = await this.readStatus();
+    if (target === 'self') {
+      if (!st.Self) throw new Error('本机 Tailscale 没有运行');
+      return { ip: null, node: toNode(st.Self, true) };
+    }
+    for (const p of Object.values(st.Peer ?? {})) {
+      if ((p.TailscaleIPs ?? []).includes(target)) return { ip: target, node: toNode(p, false) };
+    }
+    throw new Error('tailnet 里没有这个节点');
+  }
+
+  private forget(ip: string | null): void {
+    this.probes.delete(ip ?? 'self');
+  }
+
+  /** 本机没有客户端时直接调命令行；对端只能经 7879 */
+  private async viaClient<T>(ip: string | null, path: string, body: unknown, local: () => Promise<T>): Promise<T> {
+    try {
+      return await this.call<T>(ip, 'POST', path, body);
+    } catch (e) {
+      if (ip === null && e instanceof ManageCallError && e.unreachable) return local();
+      throw e;
+    } finally {
+      this.forget(ip);
+    }
+  }
+
+  async rename(target: string, name: string): Promise<void> {
+    if (!validHostname(name)) throw new Error('名称只能用字母、数字和 -，1 到 63 位，首尾不能是 -');
+    const { ip } = await this.resolve(target);
+    await this.viaClient(ip, '/tailnet/rename', { name }, async () => {
+      await tailscaleOut(['set', `--hostname=${name}`]);
+    });
+  }
+
+  /** 先返回，再在后台 down + up，避免切断承载这个请求的连接 */
+  async restart(target: string): Promise<void> {
+    const { ip } = await this.resolve(target);
+    await this.viaClient(ip, '/tailnet/restart', {}, async () => {
+      setTimeout(() => {
+        void runTailscale(['down'])
+          .then(() => new Promise((r) => setTimeout(r, 1000)))
+          .then(() => runTailscale(['up']))
+          .catch(() => {});
+      }, 800).unref();
+    });
+  }
+
+  /** 返回生效后的中继端口（关闭时为 null） */
+  async relay(target: string, enabled: boolean): Promise<{ relayPort: number | null; node: TailnetNode }> {
+    const { ip, node } = await this.resolve(target);
+    const r = await this.viaClient<{ relayPort: number | null }>(ip, '/tailnet/relay', { enabled }, async () => {
+      await tailscaleOut(['set', `--relay-server-port=${enabled ? RELAY_PORT : ''}`]);
+      return { relayPort: enabled ? RELAY_PORT : null };
+    });
+    return { relayPort: r?.relayPort ?? null, node };
+  }
+}

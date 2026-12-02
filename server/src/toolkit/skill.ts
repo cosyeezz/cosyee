@@ -1,4 +1,5 @@
 // 工具包管理包入口 skill（cosyee:toolkit）：生成命令行包装脚本与 skills/toolkit/SKILL.md。
+import path from 'node:path';
 import { PLUGIN_NAME } from '../browser/skill.js';
 import { ensurePackPlugin } from '../pack/cli.js';
 
@@ -16,12 +17,17 @@ export interface ToolkitPluginOptions {
 }
 
 export function ensureToolkitPlugin(o: ToolkitPluginOptions): string {
+  const posix = (p: string) => ((o.platform ?? process.platform) === 'win32' ? p.replace(/\\/g, '/') : p);
   return ensurePackPlugin({
     pluginDir: o.pluginDir,
     pack: TOOLKIT_SKILL_NAME,
     assetDir: 'toolkit',
     vars: {
       SKILL_NAME: TOOLKIT_SKILL_NAME,
+      // 子技能（如 tailnet/）随入口一起渲染在 skills/toolkit/ 下
+      TOOLKIT_DIR: posix(path.join(o.pluginDir, 'skills', TOOLKIT_SKILL_NAME)),
+      // 「网络」页的设置文件（tailnet/watch.ts）；pluginDir 固定为 <数据目录>/claude-plugin
+      NET_CONFIG: posix(path.join(path.dirname(o.pluginDir), 'tailnet', 'network.json')),
     },
     evolveFooter: o.evolveFooter,
     platform: o.platform,

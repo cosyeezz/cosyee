@@ -4,6 +4,7 @@
 import type { CostParts } from './pricing.ts';
 import type { CachePoint } from './view.ts';
 import type { EvolveSummary } from './evolve.ts';
+import type { TransferRecord } from './transfer.ts';
 
 // ───────────── 基础数据 ─────────────
 
@@ -2272,4 +2273,6 @@ export type ServerMsg =
   | { t: 'stop'; sessionId: string; info: StopInfo | null }
   /** 自我优化：有对象达到阈值 / 出现严重问题（新出现时推送一次），或问题清单变化（trigger 为空，前端静默刷新） */
   | { t: 'evolve'; summary: EvolveSummary }
+  /** 文件传输记录有变化；received 是刚收到的文件（用于弹出提示） */
+  | { t: 'transfer.changed'; received?: TransferRecord }
   | { t: 'error'; message: string };

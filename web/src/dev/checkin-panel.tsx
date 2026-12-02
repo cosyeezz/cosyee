@@ -228,6 +228,8 @@ export default function CheckinPanelDevPage() {
     twofa: true,
     browser: true,
     checkin: false,
+    tailnet: false,
+    files: false,
   });
   const [activeTool, setActiveTool] = useState<ToolboxToolId | null>('checkin');
   const [mixedOverview, setMixedOverview] = useState<CheckinOverview>(() => createMixedOverview());

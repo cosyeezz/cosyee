@@ -232,3 +232,21 @@ describe('ctx7 凭证读取与登录部件', () => {
     mgr.dispose();
   });
 });
+
+describe('ensureToolkitPlugin：tailnet 子技能', () => {
+  it('子技能与脚本渲染出绝对路径，脚本可执行', () => {
+    const pluginDir = path.join(tmp, 'plugin');
+    ensureToolkitPlugin({ pluginDir, platform: 'darwin' });
+    const dir = path.join(pluginDir, 'skills', 'toolkit');
+    const md = fs.readFileSync(path.join(dir, 'tailnet', 'SKILL.md'), 'utf8');
+    expect(md).not.toMatch(/\{\{[A-Z_]+\}\}/);
+    expect(md).toContain(`${dir}/tailnet/scripts/tsnet.py`);
+    expect(md).toContain(path.join(tmp, 'tailnet', 'network.json'));
+    const top = fs.readFileSync(path.join(dir, 'SKILL.md'), 'utf8');
+    expect(top).toContain(`${dir}/tailnet/SKILL.md`);
+    const py = path.join(dir, 'tailnet', 'scripts', 'tsnet.py');
+    expect(fs.readFileSync(py, 'utf8')).toContain(`"${path.join(tmp, 'tailnet', 'network.json')}"`);
+    expect(fs.statSync(py).mode & 0o111).not.toBe(0);
+    expect(fs.statSync(path.join(dir, 'tailnet', 'SKILL.md')).mode & 0o111).toBe(0);
+  });
+});

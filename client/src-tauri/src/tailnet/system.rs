@@ -1,0 +1,1322 @@
+// 宿主机系统级 tailscaled（替代官方桌面客户端）：一次提权完成安装 / 升级 / 卸载，检测官方客户端，
+// 安装后接管本机唯一节点（不再启动 tsnet 组件）。
+//
+// 平台布局（与 server/src/tailnet/cli.ts builtinTailscalePath 一致）：
+//   Windows  %ProgramFiles%\Cosyee\tailscale\{tailscaled.exe, tailscale.exe, wintun.dll, version.txt}
+//            服务名写死为 Tailscale（开源 tailscaled 的约定），默认 UDP 41641，状态在 %ProgramData%\Tailscale
+//   macOS    /usr/local/bin/tailscaled（带 CLI），软链 /usr/local/bin/tailscale；
+//            launchd com.tailscale.tailscaled（自写 plist，带 --port 41641），状态在 /Library/Tailscale
+// 纯逻辑（脚本拼接、输出解析、冲突判定）不按平台条件编译，便于在任一平台单测；
+// 因此另一平台那一半在本平台编译时用不到，统一放行 dead_code。
+#![allow(dead_code)]
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
+
+use serde::Serialize;
+
+pub const UDP_PORT: u16 = 41641;
+pub const FIREWALL_RULE: &str = "Cosyee Tailscale UDP 41641";
+/// 对端中继（peer relay）固定端口；开不开中继由用户在工具箱里决定，防火墙在安装时一并放行
+pub const RELAY_PORT: u16 = 41642;
+pub const FIREWALL_RULE_RELAY: &str = "Cosyee Tailscale Relay UDP 41642";
+pub const LAUNCHD_LABEL: &str = "com.tailscale.tailscaled";
+pub const LAUNCHD_PLIST: &str = "/Library/LaunchDaemons/com.tailscale.tailscaled.plist";
+pub const MAC_BIN_DIR: &str = "/usr/local/bin";
+pub const MAC_VERSION_FILE: &str = "/usr/local/share/cosyee-tailscale/version";
+pub const MAC_STATE_DIR: &str = "/Library/Tailscale";
+pub const WIN_SERVICE: &str = "Tailscale";
+
+/// 系统组件的落盘布局。
+#[derive(Debug, Clone)]
+pub struct Layout {
+    pub dir: PathBuf,
+    pub daemon: PathBuf,
+    pub cli: PathBuf,
+    pub version_file: PathBuf,
+}
+
+pub fn windows_layout(program_files: &Path) -> Layout {
+    // 显式用反斜杠拼接，脚本内容与宿主平台无关（单测在 macOS 上也能比对）
+    let base = program_files.to_string_lossy();
+    let dir = format!("{}\\Cosyee\\tailscale", base.trim_end_matches(['\\', '/']));
+    let f = |name: &str| PathBuf::from(format!("{dir}\\{name}"));
+    Layout {
+        daemon: f("tailscaled.exe"),
+        cli: f("tailscale.exe"),
+        version_file: f("version.txt"),
+        dir: PathBuf::from(dir),
+    }
+}
+
+pub fn macos_layout() -> Layout {
+    let dir = PathBuf::from(MAC_BIN_DIR);
+    Layout {
+        daemon: dir.join("tailscaled"),
+        cli: dir.join("tailscale"),
+        version_file: PathBuf::from(MAC_VERSION_FILE),
+        dir,
+    }
+}
+
+/// 当前平台的布局；不支持的平台返回 None。
+pub fn layout() -> Option<Layout> {
+    #[cfg(windows)]
+    {
+        let pf = std::env::var_os("ProgramFiles")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+        Some(windows_layout(&pf))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Some(macos_layout())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        None
+    }
+}
+
+/// 某平台需要从 manifest 下载的资产：(manifest 键, 安装后的文件名)。
+pub fn asset_plan(platform_key: &str) -> Option<Vec<(&'static str, &'static str)>> {
+    match platform_key {
+        "windows-x64" => Some(vec![
+            ("system-windows-x64", "tailscaled.exe"),
+            ("system-cli-windows-x64", "tailscale.exe"),
+            ("system-wintun-windows-x64", "wintun.dll"),
+        ]),
+        "macos-universal" => Some(vec![("system-macos-universal", "tailscaled")]),
+        _ => None,
+    }
+}
+
+/// 已安装的系统组件版本（读版本文件，且守护程序存在）。
+pub fn installed_version(l: &Layout) -> Option<String> {
+    if !l.daemon.exists() {
+        return None;
+    }
+    let v = std::fs::read_to_string(&l.version_file).ok()?;
+    let v = v.trim().to_string();
+    (!v.is_empty()).then_some(v)
+}
+
+// ───────────────────── 官方客户端检测 ─────────────────────
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct OfficialClient {
+    /// app / service / homebrew / manual
+    pub kind: String,
+    pub label: String,
+    pub running: bool,
+    /// 停掉它的做法（中文）
+    pub advice: String,
+}
+
+/// 解析 `sc qc Tailscale` 输出里的 BINARY_PATH_NAME（字段名不随系统语言变化）。
+pub fn parse_sc_binary_path(text: &str) -> Option<String> {
+    text.lines().find_map(|l| {
+        let t = l.trim();
+        let rest = t.strip_prefix("BINARY_PATH_NAME")?;
+        let v = rest.trim_start().strip_prefix(':')?.trim();
+        (!v.is_empty()).then(|| v.to_string())
+    })
+}
+
+/// `sc query` 输出里 STATE 是否为 RUNNING。
+pub fn parse_sc_running(text: &str) -> bool {
+    text.lines().any(|l| {
+        let t = l.trim();
+        t.starts_with("STATE") && t.contains("RUNNING")
+    })
+}
+
+/// 服务程序路径是否在我们的安装目录下（大小写不敏感，容忍引号）。
+pub fn service_path_is_ours(bin_path: &str, our_dir: &Path) -> bool {
+    let p = bin_path.trim().trim_matches('"').to_ascii_lowercase().replace('/', "\\");
+    let d = our_dir.to_string_lossy().to_ascii_lowercase().replace('/', "\\");
+    let d = d.trim_end_matches('\\');
+    p.starts_with(&format!("{d}\\")) || p.starts_with(&format!("\"{d}\\"))
+}
+
+/// Windows 判定：tasklist 是否含官方 GUI；Tailscale 服务是否不是我们的。
+pub fn windows_official(
+    tasklist_out: &str,
+    sc_qc_out: Option<&str>,
+    sc_query_out: Option<&str>,
+    our_dir: &Path,
+) -> Vec<OfficialClient> {
+    let mut out = Vec::new();
+    let gui_running = tasklist_out.to_ascii_lowercase().contains("tailscale-ipn.exe");
+    let foreign_service = sc_qc_out
+        .and_then(parse_sc_binary_path)
+        .filter(|p| !service_path_is_ours(p, our_dir));
+    if let Some(path) = foreign_service {
+        out.push(OfficialClient {
+            kind: "service".into(),
+            label: format!("官方 Tailscale 服务（{path}）"),
+            running: sc_query_out.map(parse_sc_running).unwrap_or(false),
+            advice: "在官方托盘图标里退出，然后在「设置 → 应用」里卸载 Tailscale；节点状态会被内置版沿用".into(),
+        });
+    }
+    if gui_running {
+        out.push(OfficialClient {
+            kind: "app".into(),
+            label: "官方 Tailscale 托盘程序（tailscale-ipn.exe）".into(),
+            running: true,
+            advice: "在托盘图标菜单里选 Exit 退出".into(),
+        });
+    }
+    out
+}
+
+/// macOS 判定：`ps -axo comm=` 的进程路径 + 是否装了 App / homebrew plist / 非我们的 launchd plist。
+pub fn macos_official(
+    ps_out: &str,
+    app_installed: bool,
+    homebrew_plist: bool,
+    our_plist_foreign: bool,
+) -> Vec<OfficialClient> {
+    let procs: Vec<&str> = ps_out.lines().map(str::trim).collect();
+    let app_running = procs.iter().any(|p| {
+        p.starts_with("/Applications/Tailscale.app/")
+            || p.contains("io.tailscale.ipn.macsys")
+            || p.contains("io.tailscale.ipn.macos")
+    });
+    let brew_running = procs.iter().any(|p| {
+        p.ends_with("/tailscaled") && (p.starts_with("/opt/homebrew/") || p.starts_with("/usr/local/Cellar/"))
+    });
+    let mut out = Vec::new();
+    if app_installed || app_running {
+        out.push(OfficialClient {
+            kind: "app".into(),
+            label: "官方 Tailscale App（/Applications/Tailscale.app）".into(),
+            running: app_running,
+            advice: "在菜单栏图标里退出，并在「系统设置 → 通用 → 登录项与扩展」里关掉 Tailscale；App Store 版的节点状态迁移不了，内置版会是新节点".into(),
+        });
+    }
+    if homebrew_plist || brew_running {
+        out.push(OfficialClient {
+            kind: "homebrew".into(),
+            label: "Homebrew 安装的 tailscaled（homebrew.mxcl.tailscale）".into(),
+            running: brew_running,
+            advice: "执行 `sudo brew services stop tailscale`；节点状态在 /Library/Tailscale，内置版会沿用".into(),
+        });
+    }
+    if our_plist_foreign {
+        out.push(OfficialClient {
+            kind: "manual".into(),
+            label: format!("其他程序注册的 {LAUNCHD_LABEL}"),
+            running: false,
+            advice: format!("执行 `sudo launchctl bootout system/{LAUNCHD_LABEL}`，确认不再需要后再安装"),
+        });
+    }
+    out
+}
+
+/// 是否有正在运行的冲突客户端（安装前必须停掉；只提醒，不替用户卸载）。
+pub fn blocking_conflicts(list: &[OfficialClient]) -> Vec<&OfficialClient> {
+    list.iter()
+        .filter(|c| c.running || c.kind == "service" || c.kind == "manual")
+        .collect()
+}
+
+pub fn conflict_message(list: &[&OfficialClient]) -> String {
+    let mut s = String::from("检测到正在使用的官方 Tailscale，两者不能同时运行。请先停掉：");
+    for c in list {
+        s.push_str(&format!("\n· {}：{}", c.label, c.advice));
+    }
+    s
+}
+
+pub fn detect_official(l: &Layout) -> Vec<OfficialClient> {
+    #[cfg(windows)]
+    {
+        let tasklist = run_capture(
+            Command::new("tasklist").args(["/FI", "IMAGENAME eq tailscale-ipn.exe", "/NH", "/FO", "CSV"]),
+            Duration::from_secs(5),
+        )
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+        let qc = run_capture(Command::new("sc").args(["qc", WIN_SERVICE]), Duration::from_secs(5))
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        let query = run_capture(Command::new("sc").args(["query", WIN_SERVICE]), Duration::from_secs(5))
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        windows_official(&tasklist, qc.as_deref(), query.as_deref(), &l.dir)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let ps = run_capture(Command::new("ps").args(["-axo", "comm="]), Duration::from_secs(5))
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        let app = Path::new("/Applications/Tailscale.app").exists();
+        let brew = Path::new("/Library/LaunchDaemons/homebrew.mxcl.tailscale.plist").exists();
+        let foreign = installed_version(l).is_none()
+            && std::fs::read_to_string(LAUNCHD_PLIST)
+                .map(|t| !t.contains(&format!("{MAC_BIN_DIR}/tailscaled")))
+                .unwrap_or(false);
+        macos_official(&ps, app, brew, foreign)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = l;
+        Vec::new()
+    }
+}
+
+// ───────────────────── 运行状态 ─────────────────────
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct DaemonStatus {
+    #[serde(rename = "backendState")]
+    pub backend_state: String,
+    pub name: String,
+    pub ips: Vec<String>,
+    pub tailnet: Option<String>,
+    #[serde(rename = "authURL")]
+    pub auth_url: Option<String>,
+}
+
+/// 解析 `tailscale status --json`。
+pub fn parse_status_json(text: &str) -> Option<DaemonStatus> {
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    let s = |x: &serde_json::Value| x.as_str().map(str::to_string);
+    let me = &v["Self"];
+    let name = s(&me["HostName"]).unwrap_or_default();
+    let ips = me["TailscaleIPs"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    Some(DaemonStatus {
+        backend_state: s(&v["BackendState"]).unwrap_or_default(),
+        name,
+        ips,
+        tailnet: s(&v["CurrentTailnet"]["Name"]).filter(|x| !x.is_empty()),
+        auth_url: s(&v["AuthURL"]).filter(|x| !x.is_empty()),
+    })
+}
+
+/// 守护进程连得上时返回状态；连不上（没运行）返回 None。
+pub fn daemon_status(l: &Layout) -> Option<DaemonStatus> {
+    let out = run_capture(
+        Command::new(&l.cli).args(["status", "--json"]),
+        Duration::from_secs(4),
+    )?;
+    parse_status_json(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// 从 `tailscale login` 的输出里取出登录链接。
+pub fn extract_auth_url(text: &str) -> Option<String> {
+    text.split_whitespace()
+        .find(|t| t.starts_with("https://") && t.contains("tailscale"))
+        .map(|t| t.trim_end_matches(['.', ',']).to_string())
+}
+
+// ───────────────────── 安装 / 卸载脚本 ─────────────────────
+
+/// PowerShell 单引号字符串字面量。
+pub fn ps_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// POSIX sh 单引号字符串字面量。
+pub fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// AppleScript 双引号字符串字面量。
+pub fn applescript_quote(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Windows 安装 / 升级脚本：停服务 → 复制程序 → 首次注册服务 → 防火墙规则 → 启动。结果写进 done_file。
+pub fn windows_install_script(
+    staged: &[(PathBuf, &str)],
+    l: &Layout,
+    version: &str,
+    done_file: &Path,
+) -> String {
+    let dir = ps_quote(&l.dir.to_string_lossy());
+    let done = ps_quote(&done_file.to_string_lossy());
+    let svc = ps_quote(WIN_SERVICE);
+    let rule = ps_quote(FIREWALL_RULE);
+    let relay_rule = ps_quote(FIREWALL_RULE_RELAY);
+    let mut copies = String::new();
+    for (src, name) in staged {
+        copies.push_str(&format!(
+            "  Copy-Item -Force -LiteralPath {} -Destination (Join-Path $dir {})\n",
+            ps_quote(&src.to_string_lossy()),
+            ps_quote(name)
+        ));
+    }
+    format!(
+        r#"$ErrorActionPreference = 'Stop'
+$done = {done}
+try {{
+  $dir = {dir}
+  New-Item -ItemType Directory -Force -Path $dir | Out-Null
+  $svc = Get-Service -Name {svc} -ErrorAction SilentlyContinue
+  if ($svc) {{
+    $path = (Get-CimInstance Win32_Service -Filter "Name='{WIN_SERVICE}'").PathName
+    if (-not $path.Trim('"').ToLower().StartsWith(($dir + '\').ToLower())) {{
+      throw "Tailscale 服务属于官方客户端（$path），请先卸载官方客户端"
+    }}
+    if ($svc.Status -ne 'Stopped') {{
+      Stop-Service -Name {svc} -Force
+      $svc.WaitForStatus('Stopped', '00:00:30')
+    }}
+  }}
+{copies}  Set-Content -LiteralPath (Join-Path $dir 'version.txt') -Value {ver} -Encoding ascii
+  if (-not $svc) {{
+    & (Join-Path $dir 'tailscaled.exe') install-system-daemon
+    if ($LASTEXITCODE -ne 0) {{ throw "install-system-daemon 失败（退出码 $LASTEXITCODE）" }}
+  }}
+  if (-not (Get-NetFirewallRule -DisplayName {rule} -ErrorAction SilentlyContinue)) {{
+    New-NetFirewallRule -DisplayName {rule} -Direction Inbound -Action Allow -Protocol UDP -LocalPort {UDP_PORT} | Out-Null
+  }}
+  if (-not (Get-NetFirewallRule -DisplayName {relay_rule} -ErrorAction SilentlyContinue)) {{
+    New-NetFirewallRule -DisplayName {relay_rule} -Direction Inbound -Action Allow -Protocol UDP -LocalPort {RELAY_PORT} | Out-Null
+  }}
+  Start-Service -Name {svc}
+  Set-Content -LiteralPath $done -Value 'ok' -Encoding utf8
+}} catch {{
+  Set-Content -LiteralPath $done -Value ('error: ' + $_.Exception.Message) -Encoding utf8
+}}
+"#,
+        ver = ps_quote(version),
+    )
+}
+
+/// Windows 卸载脚本：只卸载程序路径在我们目录下的服务。
+pub fn windows_uninstall_script(l: &Layout, keep_state: bool, done_file: &Path) -> String {
+    let dir = ps_quote(&l.dir.to_string_lossy());
+    let done = ps_quote(&done_file.to_string_lossy());
+    let rule = ps_quote(FIREWALL_RULE);
+    let relay_rule = ps_quote(FIREWALL_RULE_RELAY);
+    let state = if keep_state {
+        String::new()
+    } else {
+        "  Remove-Item -Recurse -Force -LiteralPath (Join-Path $env:ProgramData 'Tailscale') -ErrorAction SilentlyContinue\n".into()
+    };
+    format!(
+        r#"$ErrorActionPreference = 'Stop'
+$done = {done}
+try {{
+  $dir = {dir}
+  $path = (Get-CimInstance Win32_Service -Filter "Name='{WIN_SERVICE}'").PathName
+  if ($path) {{
+    if (-not $path.Trim('"').ToLower().StartsWith(($dir + '\').ToLower())) {{
+      throw "Tailscale 服务不是 Cosyee 安装的（$path），不会卸载它"
+    }}
+    & (Join-Path $dir 'tailscaled.exe') uninstall-system-daemon
+  }}
+  Get-NetFirewallRule -DisplayName {rule} -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+  Get-NetFirewallRule -DisplayName {relay_rule} -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+  Remove-Item -Recurse -Force -LiteralPath $dir -ErrorAction SilentlyContinue
+{state}  Set-Content -LiteralPath $done -Value 'ok' -Encoding utf8
+}} catch {{
+  Set-Content -LiteralPath $done -Value ('error: ' + $_.Exception.Message) -Encoding utf8
+}}
+"#
+    )
+}
+
+pub fn macos_plist() -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{LAUNCHD_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{MAC_BIN_DIR}/tailscaled</string>
+    <string>--port</string>
+    <string>{UDP_PORT}</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+</dict>
+</plist>
+"#
+    )
+}
+
+/// macOS 安装 / 升级脚本（root 执行）：停旧服务 → 原子替换程序 → 软链 CLI → 写 plist → 启动 →
+/// 把当前用户设为 operator（tailscaled 只给 root 和 admin 组写权限，非管理员账号否则无法登录）。
+pub fn macos_install_script(staged: &Path, version: &str, operator: &str) -> String {
+    let op = if operator.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "i=0; while [ ! -S /var/run/tailscaled.socket ] && [ $i -lt 40 ]; do sleep 0.25; i=$((i+1)); done\n\
+             {MAC_BIN_DIR}/tailscale set --operator={} >/dev/null 2>&1 || true\n",
+            sh_quote(operator)
+        )
+    };
+    let bin = format!("{MAC_BIN_DIR}/tailscaled");
+    format!(
+        r#"set -e
+launchctl bootout system/{LAUNCHD_LABEL} 2>/dev/null || true
+mkdir -p {MAC_BIN_DIR} "$(dirname {vf})"
+install -m 0755 {src} {bin}.new
+mv -f {bin}.new {bin}
+if [ ! -e {cli} ] || [ -L {cli} ]; then ln -sfn tailscaled {cli}; fi
+printf '%s\n' {ver} > {vf}
+cat > {plist} <<'COSYEE_PLIST'
+{body}COSYEE_PLIST
+chown root:wheel {plist}
+chmod 644 {plist}
+launchctl bootstrap system {plist}
+{op}"#,
+        src = sh_quote(&staged.to_string_lossy()),
+        cli = format!("{MAC_BIN_DIR}/tailscale"),
+        ver = sh_quote(version),
+        vf = MAC_VERSION_FILE,
+        plist = LAUNCHD_PLIST,
+        body = macos_plist(),
+    )
+}
+
+pub fn macos_uninstall_script(keep_state: bool) -> String {
+    let state = if keep_state {
+        String::new()
+    } else {
+        format!("rm -rf {MAC_STATE_DIR}\n")
+    };
+    format!(
+        r#"launchctl bootout system/{LAUNCHD_LABEL} 2>/dev/null || true
+rm -f {LAUNCHD_PLIST}
+if [ -L {MAC_BIN_DIR}/tailscale ] && [ "$(readlink {MAC_BIN_DIR}/tailscale)" = "tailscaled" ]; then rm -f {MAC_BIN_DIR}/tailscale; fi
+rm -f {MAC_BIN_DIR}/tailscaled
+rm -rf "$(dirname {MAC_VERSION_FILE})"
+{state}"#
+    )
+}
+
+// ───────────────────── 提权执行 ─────────────────────
+
+/// 带超时运行命令并收集输出（Windows 下不弹窗）；超时或起不来返回 None。
+pub fn run_capture(cmd: &mut Command, timeout: Duration) -> Option<Output> {
+    use std::io::Read;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let mut so = child.stdout.take()?;
+    let mut se = child.stderr.take()?;
+    let t1 = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = so.read_to_end(&mut b);
+        b
+    });
+    let t2 = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = se.read_to_end(&mut b);
+        b
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(30))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    Some(Output {
+        status,
+        stdout: t1.join().unwrap_or_default(),
+        stderr: t2.join().unwrap_or_default(),
+    })
+}
+
+/// 本次提权用的临时目录（脚本、结果文件、下载暂存），用完由调用方删除。
+pub fn work_dir(base: &Path) -> Result<PathBuf, String> {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let d = base.join(format!("system-{}-{ms}", std::process::id()));
+    std::fs::create_dir_all(&d).map_err(|e| format!("创建临时目录失败：{e}"))?;
+    Ok(d)
+}
+
+/// 以管理员身份执行脚本。Windows 走 UAC（PowerShell Start-Process -Verb RunAs），macOS 走 osascript 密码框。
+#[allow(unused_variables)]
+pub fn run_elevated(script: &str, work: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let ps1 = work.join("run.ps1");
+        let done = work.join("done.txt");
+        // Windows PowerShell 5.1 只在有 BOM 时按 UTF-8 读脚本
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(script.as_bytes());
+        std::fs::write(&ps1, bytes).map_err(|e| format!("写入安装脚本失败：{e}"))?;
+        let inner = format!(
+            "-NoProfile -ExecutionPolicy Bypass -File \"{}\"",
+            ps1.to_string_lossy()
+        );
+        let outer = format!(
+            "Start-Process -FilePath powershell.exe -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList {}",
+            ps_quote(&inner)
+        );
+        let out = run_capture(
+            Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &outer]),
+            Duration::from_secs(600),
+        )
+        .ok_or("等待管理员授权超时")?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            if err.contains("canceled") || err.contains("取消") || err.contains("1223") {
+                return Err("已取消管理员授权".into());
+            }
+            return Err(format!("提权执行失败：{}", err.trim()));
+        }
+        let res = std::fs::read_to_string(&done).unwrap_or_default();
+        let res = res.trim_start_matches('\u{feff}').trim();
+        if res == "ok" {
+            Ok(())
+        } else if let Some(e) = res.strip_prefix("error:") {
+            Err(e.trim().to_string())
+        } else {
+            Err("安装脚本没有返回结果（可能被安全软件拦截）".into())
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let sh = work.join("run.sh");
+        std::fs::write(&sh, script).map_err(|e| format!("写入安装脚本失败：{e}"))?;
+        let cmd = format!("/bin/sh {}", sh_quote(&sh.to_string_lossy()));
+        let apple = format!(
+            "do shell script {} with prompt {} with administrator privileges",
+            applescript_quote(&cmd),
+            applescript_quote("Cosyee 需要管理员权限来安装或更新系统级 Tailscale。")
+        );
+        let out = run_capture(Command::new("osascript").args(["-e", &apple]), Duration::from_secs(600))
+            .ok_or("等待管理员授权超时")?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let err = String::from_utf8_lossy(&out.stderr);
+        if err.contains("-128") {
+            return Err("已取消管理员授权".into());
+        }
+        Err(format!("提权执行失败：{}", err.trim()))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        Err("当前平台不支持系统级 Tailscale".into())
+    }
+}
+
+/// 启动交互登录：后台跑 `tailscale login`，从输出里取登录链接（Windows 加 --unattended，注销后仍保持连接）。
+pub fn start_login(l: &Layout) -> Result<Option<String>, String> {
+    use std::io::{BufRead, BufReader};
+    let mut cmd = Command::new(&l.cli);
+    cmd.arg("login");
+    if cfg!(windows) {
+        cmd.arg("--unattended");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("无法运行 tailscale login：{e}"))?;
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    for pipe in [
+        child.stdout.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+        child.stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+                let _ = tx.send(line);
+            }
+        });
+    }
+    drop(tx);
+    // 登录完成后 login 自己退出；后台线程回收进程
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
+        match rx.recv_timeout(left) {
+            Ok(line) => {
+                if let Some(u) = extract_auth_url(&line) {
+                    return Ok(Some(u));
+                }
+            }
+            // 两个管道都关了：login 已结束（已登录时直接返回）
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(_) => break,
+        }
+    }
+    Ok(daemon_status(l).and_then(|s| s.auth_url))
+}
+
+// ───────────────────── 节点管理（7879 /manage/v1/tailnet/*） ─────────────────────
+// 工具箱「Tailscale」经 tailnet 调对方机器的这些接口：改名、重新连接、开关对端中继。
+// 只操作本机 tailscaled 的偏好，不需要管理员权限（macOS 安装时已设 operator，Windows 允许已登录用户写）。
+
+/// 本机可用的 tailscale 命令行：内置版优先，其次官方客户端 / homebrew。
+pub fn cli_candidates() -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = layout().map(|l| vec![l.cli]).unwrap_or_default();
+    #[cfg(windows)]
+    {
+        let pf = std::env::var_os("ProgramFiles")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+        v.push(pf.join("Tailscale").join("tailscale.exe"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        v.push(PathBuf::from("/Applications/Tailscale.app/Contents/MacOS/Tailscale"));
+        v.push(PathBuf::from("/opt/homebrew/bin/tailscale"));
+    }
+    v
+}
+
+pub fn find_cli() -> Option<PathBuf> {
+    cli_candidates().into_iter().find(|p| p.exists())
+}
+
+/// 机器名只允许 DNS 标签：字母数字和连字符，1-63 位，首尾不是连字符。
+pub fn valid_hostname(name: &str) -> bool {
+    let b = name.as_bytes();
+    !b.is_empty()
+        && b.len() <= 63
+        && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-')
+        && b[0] != b'-'
+        && b[b.len() - 1] != b'-'
+}
+
+/// 从 `tailscale debug prefs` 读中继端口；没开返回 None。
+pub fn parse_relay_port(prefs_json: &str) -> Option<u16> {
+    let v: serde_json::Value = serde_json::from_str(prefs_json).ok()?;
+    v.get("RelayServerPort")?.as_u64().and_then(|p| u16::try_from(p).ok())
+}
+
+/// 跑一条 tailscale 子命令，成功返回 stdout，失败返回 stderr 第一行。
+fn run_cli(cli: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
+    let out = run_capture(Command::new(cli).args(args), timeout)
+        .ok_or_else(|| format!("tailscale {} 超时或无法运行", args.first().unwrap_or(&"")))?;
+    if out.status.success() {
+        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    let first = err.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    Err(if first.is_empty() { format!("tailscale {} 失败", args[0]) } else { first.to_string() })
+}
+
+fn need_cli() -> Result<PathBuf, String> {
+    find_cli().ok_or_else(|| "这台机器没有安装 Tailscale".to_string())
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct NodeStatus {
+    /// Cosyee 内置的系统级版本；官方客户端时为 None
+    pub builtin: Option<String>,
+    /// 找到了可用的命令行
+    pub cli: bool,
+    pub daemon: Option<DaemonStatus>,
+    #[serde(rename = "relayPort")]
+    pub relay_port: Option<u16>,
+    pub os: &'static str,
+}
+
+pub fn node_status() -> NodeStatus {
+    let builtin = layout().and_then(|l| installed_version(&l));
+    let cli = find_cli();
+    let (daemon, relay_port) = match &cli {
+        Some(c) => {
+            let st = run_capture(Command::new(c).args(["status", "--json"]), Duration::from_secs(4))
+                .and_then(|o| parse_status_json(&String::from_utf8_lossy(&o.stdout)));
+            let relay = st.as_ref().and_then(|_| {
+                run_cli(c, &["debug", "prefs"], Duration::from_secs(4)).ok().and_then(|t| parse_relay_port(&t))
+            });
+            (st, relay)
+        }
+        None => (None, None),
+    };
+    NodeStatus { builtin, cli: cli.is_some(), daemon, relay_port, os: std::env::consts::OS }
+}
+
+pub fn node_rename(name: &str) -> Result<(), String> {
+    let name = name.trim();
+    if !valid_hostname(name) {
+        return Err("机器名只能用字母、数字和连字符（最多 63 位，首尾不能是连字符）".into());
+    }
+    let cli = need_cli()?;
+    run_cli(&cli, &["set", &format!("--hostname={name}")], Duration::from_secs(15)).map(|_| ())
+}
+
+/// 重新连接（down 再 up）。调用方多半正经 tailnet 连着本机，所以先回应、过一会儿在后台执行。
+pub fn node_restart() -> Result<(), String> {
+    let cli = need_cli()?;
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(800));
+        let _ = run_cli(&cli, &["down"], Duration::from_secs(20));
+        std::thread::sleep(Duration::from_secs(1));
+        let _ = run_cli(&cli, &["up"], Duration::from_secs(30));
+    });
+    Ok(())
+}
+
+/// 开关对端中继：开时固定用 RELAY_PORT（内置版安装时已放行防火墙），关时清空。
+pub fn node_relay(enabled: bool) -> Result<Option<u16>, String> {
+    let cli = need_cli()?;
+    let arg = if enabled { format!("--relay-server-port={RELAY_PORT}") } else { "--relay-server-port=".to_string() };
+    run_cli(&cli, &["set", &arg], Duration::from_secs(15))?;
+    Ok(enabled.then_some(RELAY_PORT))
+}
+
+// ───────────────────── Tauri 命令（仅桌面） ─────────────────────
+
+use super::{component, manager, manifest, platform_support, take_busy, OkResp, TailnetManager};
+use std::sync::Arc;
+
+/// 系统级 tailscaled 是否已装（启动时据此跳过 tsnet 组件，保证一机一节点）。
+pub fn is_installed() -> bool {
+    layout().as_ref().and_then(installed_version).is_some()
+}
+
+fn retired_path(mgr: &TailnetManager) -> PathBuf {
+    mgr.install_dir.join("retired-nodes.json")
+}
+
+/// 切换到系统级后被登出的旧 tsnet 节点名（供「Tailscale」工具从后台删除）。
+pub fn retired_nodes(mgr: &TailnetManager) -> Vec<String> {
+    std::fs::read_to_string(retired_path(mgr))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+fn add_retired_node(mgr: &TailnetManager, name: &str) {
+    let mut list = retired_nodes(mgr);
+    if !name.is_empty() && !list.iter().any(|n| n == name) {
+        list.push(name.to_string());
+    }
+    if let Ok(t) = serde_json::to_string(&list) {
+        let _ = std::fs::write(retired_path(mgr), t);
+    }
+}
+
+/// 安装系统级之后停用 tsnet 组件：登出旧节点、停进程、关掉开关。返回旧节点名。
+fn retire_tsnet(mgr: &Arc<TailnetManager>) -> Option<String> {
+    let mut old = None;
+    if let Some(info) = mgr.runner.running_info() {
+        old = component::fetch_control_status(&info)
+            .ok()
+            .and_then(|s| s.self_node)
+            .map(|n| n.name);
+        match component::trigger_logout(&info) {
+            Ok(()) => mgr.log("已登出内置组件的旧节点"),
+            Err(e) => mgr.log(format!("登出旧节点失败（不影响系统级）：{e}")),
+        }
+        mgr.runner.stop();
+    }
+    if mgr.read_current().is_some() && mgr.read_settings().enabled {
+        let _ = mgr.set_enabled_setting(false);
+    }
+    if let Some(n) = &old {
+        add_retired_node(mgr, n);
+        mgr.log(format!(
+            "本机改由系统级 Tailscale 接入；旧节点 {n} 已登出，可在工具箱「Tailscale」里从后台删除"
+        ));
+    }
+    old
+}
+
+#[derive(Serialize)]
+pub struct SystemStatusResp {
+    pub supported: bool,
+    #[serde(rename = "unsupportedReason")]
+    pub unsupported_reason: Option<String>,
+    pub installed: Option<String>,
+    pub latest: Option<String>,
+    #[serde(rename = "updateAvailable")]
+    pub update_available: bool,
+    pub running: bool,
+    pub daemon: Option<DaemonStatus>,
+    pub official: Vec<OfficialClient>,
+    /// 有正在运行的官方客户端（安装会被拒绝）
+    pub blocked: bool,
+    #[serde(rename = "tsnetActive")]
+    pub tsnet_active: bool,
+    #[serde(rename = "retiredNodes")]
+    pub retired_nodes: Vec<String>,
+    pub busy: bool,
+}
+
+fn support() -> Result<(&'static str, Layout), String> {
+    let (key, reason) = platform_support();
+    let key = key.ok_or_else(|| reason.unwrap_or_else(|| "当前平台不支持系统级 Tailscale".into()))?;
+    if asset_plan(key).is_none() {
+        return Err("当前平台不支持系统级 Tailscale".into());
+    }
+    let l = layout().ok_or("当前平台不支持系统级 Tailscale")?;
+    Ok((key, l))
+}
+
+#[tauri::command]
+pub async fn tailnet_system_status() -> Result<SystemStatusResp, String> {
+    let mgr = manager()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let busy = mgr.busy.load(std::sync::atomic::Ordering::SeqCst);
+        let tsnet_active = mgr.runner.running_info().is_some();
+        let retired = retired_nodes(&mgr);
+        let (_, l) = match support() {
+            Ok(x) => x,
+            Err(e) => {
+                return SystemStatusResp {
+                    supported: false,
+                    unsupported_reason: Some(e),
+                    installed: None,
+                    latest: None,
+                    update_available: false,
+                    running: false,
+                    daemon: None,
+                    official: Vec::new(),
+                    blocked: false,
+                    tsnet_active,
+                    retired_nodes: retired,
+                    busy,
+                }
+            }
+        };
+        let installed = installed_version(&l);
+        let daemon = installed.as_ref().and_then(|_| daemon_status(&l));
+        let official = detect_official(&l);
+        let blocked = !blocking_conflicts(&official).is_empty();
+        let latest = mgr.check_cache.lock().ok().and_then(|c| c.latest.clone());
+        let update_available = match (&installed, &latest) {
+            (Some(cur), Some(lat)) => manifest::is_newer_version(lat, cur),
+            _ => false,
+        };
+        SystemStatusResp {
+            supported: true,
+            unsupported_reason: None,
+            installed,
+            latest,
+            update_available,
+            running: daemon.is_some(),
+            daemon,
+            official,
+            blocked,
+            tsnet_active,
+            retired_nodes: retired,
+            busy,
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[derive(Serialize)]
+pub struct SystemInstallResp {
+    pub version: String,
+    #[serde(rename = "backendState")]
+    pub backend_state: Option<String>,
+    #[serde(rename = "retiredNode")]
+    pub retired_node: Option<String>,
+}
+
+/// 安装或升级（同一流程）：校验清单 → 下载到暂存目录 → 一次提权替换并启动服务 → 停用 tsnet 组件。
+#[tauri::command]
+pub async fn tailnet_system_install() -> Result<SystemInstallResp, String> {
+    let mgr = manager()?;
+    let guard = take_busy(&mgr)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _g = guard;
+        let (key, l) = support()?;
+        let plan = asset_plan(key).ok_or("当前平台不支持系统级 Tailscale")?;
+
+        let official = detect_official(&l);
+        let blocking = blocking_conflicts(&official);
+        if !blocking.is_empty() {
+            let msg = conflict_message(&blocking);
+            mgr.log(&msg);
+            return Err(msg);
+        }
+
+        mgr.log("正在获取并校验组件清单（Ed25519）...");
+        let mgr_log = mgr.clone();
+        let m = manifest::fetch_verified_manifest_with_log(move |line| mgr_log.log(line))?;
+        if let Some((missing, _)) = plan.iter().find(|(k, _)| !m.assets.contains_key(*k)) {
+            return Err(format!("版本 {} 还没有系统级 Tailscale 产物（缺 {missing}）", m.version));
+        }
+        if let Ok(mut c) = mgr.check_cache.lock() {
+            c.latest = Some(m.version.clone());
+            c.checked_at = Some(super::now_millis());
+        }
+
+        let work = work_dir(&mgr.install_dir.join("system"))?;
+        let result = (|| -> Result<(), String> {
+            let mut staged = Vec::new();
+            for (k, name) in &plan {
+                let mgr_log = mgr.clone();
+                let file = manifest::download_and_install_asset(&work, k, &m.version, &m.assets[*k], move |line| {
+                    mgr_log.log(line)
+                })?;
+                staged.push((work.join(file), *name));
+            }
+            mgr.log("请在弹出的系统授权框里确认（只需一次）...");
+            let script = if cfg!(windows) {
+                windows_install_script(&staged, &l, &m.version, &work.join("done.txt"))
+            } else {
+                macos_install_script(&staged[0].0, &m.version, &std::env::var("USER").unwrap_or_default())
+            };
+            run_elevated(&script, &work)
+        })();
+        let _ = std::fs::remove_dir_all(&work);
+        if let Err(e) = result {
+            mgr.log(format!("系统级 Tailscale 安装失败：{e}"));
+            return Err(e);
+        }
+
+        // 等守护进程起来（最多约 15 秒）
+        let mut state = None;
+        for _ in 0..30 {
+            if let Some(s) = daemon_status(&l) {
+                state = Some(s.backend_state);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let retired_node = retire_tsnet(&mgr);
+        mgr.log(format!("系统级 Tailscale {} 已安装（UDP {UDP_PORT}）", m.version));
+        Ok(SystemInstallResp {
+            version: m.version,
+            backend_state: state,
+            retired_node,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn tailnet_system_uninstall(keep_state: bool) -> Result<OkResp, String> {
+    let mgr = manager()?;
+    let guard = take_busy(&mgr)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _g = guard;
+        let (_, l) = support()?;
+        if installed_version(&l).is_none() {
+            return Err("系统级 Tailscale 未安装".into());
+        }
+        let work = work_dir(&mgr.install_dir.join("system"))?;
+        let script = if cfg!(windows) {
+            windows_uninstall_script(&l, keep_state, &work.join("done.txt"))
+        } else {
+            macos_uninstall_script(keep_state)
+        };
+        mgr.log("请在弹出的系统授权框里确认卸载...");
+        let r = run_elevated(&script, &work);
+        let _ = std::fs::remove_dir_all(&work);
+        r?;
+        mgr.log(if keep_state {
+            "系统级 Tailscale 已卸载（保留了登录状态）"
+        } else {
+            "系统级 Tailscale 已卸载，登录状态已清除"
+        });
+        Ok(OkResp { ok: true })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[derive(Serialize)]
+pub struct SystemLoginResp {
+    #[serde(rename = "authURL")]
+    pub auth_url: Option<String>,
+}
+
+/// 登录：返回登录链接（前端用系统浏览器打开）；已登录时 authURL 为空。
+#[tauri::command]
+pub async fn tailnet_system_login(app: tauri::AppHandle) -> Result<SystemLoginResp, String> {
+    use tauri_plugin_opener::OpenerExt;
+    let mgr = manager()?;
+    let resp = tauri::async_runtime::spawn_blocking(move || {
+        let (_, l) = support()?;
+        if installed_version(&l).is_none() {
+            return Err("系统级 Tailscale 未安装".into());
+        }
+        if daemon_status(&l).is_none() {
+            return Err("系统级 Tailscale 服务没有运行".into());
+        }
+        let url = start_login(&l)?;
+        if url.is_some() {
+            mgr.log("已生成系统级 Tailscale 登录链接");
+        }
+        Ok::<_, String>(SystemLoginResp { auth_url: url })
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    if let Some(u) = &resp.auth_url {
+        if let Err(e) = app.opener().open_url(u, None::<&str>) {
+            if let Ok(mgr) = manager() {
+                mgr.log(format!("打开系统浏览器失败（请手动访问链接）：{e}"));
+            }
+        }
+    }
+    Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hostname_rules() {
+        for ok in ["a", "cosyee-win", "Mac-mini-2", &"x".repeat(63)] {
+            assert!(valid_hostname(ok), "{ok}");
+        }
+        for bad in ["", "-a", "a-", "a.b", "a b", "名字", &"x".repeat(64), "a;rm"] {
+            assert!(!valid_hostname(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn relay_port_from_prefs() {
+        assert_eq!(parse_relay_port(r#"{"RelayServerPort":41642,"Hostname":"x"}"#), Some(41642));
+        assert_eq!(parse_relay_port(r#"{"Hostname":"x"}"#), None);
+        assert_eq!(parse_relay_port(r#"{"RelayServerPort":70000}"#), None);
+        assert_eq!(parse_relay_port("not json"), None);
+    }
+
+    #[test]
+    fn windows_scripts_manage_relay_firewall_rule() {
+        let l = win();
+        let inst = windows_install_script(&[], &l, "1.2.0", Path::new(r"C:\t\done.txt"));
+        assert!(inst.contains("'Cosyee Tailscale Relay UDP 41642'"));
+        assert!(inst.contains("-LocalPort 41642"));
+        let un = windows_uninstall_script(&l, true, Path::new(r"C:\t\done.txt"));
+        assert!(un.contains("-DisplayName 'Cosyee Tailscale Relay UDP 41642' -ErrorAction SilentlyContinue | Remove-NetFirewallRule"));
+    }
+
+    fn win() -> Layout {
+        windows_layout(Path::new(r"C:\Program Files"))
+    }
+
+    #[test]
+    fn layouts_match_server_cli_paths() {
+        // server/src/tailnet/cli.ts builtinTailscalePath
+        assert_eq!(win().cli, PathBuf::from(r"C:\Program Files\Cosyee\tailscale\tailscale.exe"));
+        assert_eq!(macos_layout().cli, PathBuf::from("/usr/local/bin/tailscale"));
+        assert_eq!(macos_layout().daemon, PathBuf::from("/usr/local/bin/tailscaled"));
+    }
+
+    #[test]
+    fn asset_plan_per_platform() {
+        let w = asset_plan("windows-x64").unwrap();
+        assert_eq!(w.iter().map(|x| x.1).collect::<Vec<_>>(), ["tailscaled.exe", "tailscale.exe", "wintun.dll"]);
+        assert_eq!(asset_plan("macos-universal").unwrap(), vec![("system-macos-universal", "tailscaled")]);
+        assert!(asset_plan("android-arm64").is_none());
+    }
+
+    #[test]
+    fn sc_output_parsing() {
+        let qc = "[SC] QueryServiceConfig SUCCESS\r\n\r\nSERVICE_NAME: Tailscale\r\n        TYPE               : 10  WIN32_OWN_PROCESS\r\n        BINARY_PATH_NAME   : \"C:\\Program Files\\Tailscale\\tailscaled.exe\"\r\n";
+        assert_eq!(parse_sc_binary_path(qc).as_deref(), Some("\"C:\\Program Files\\Tailscale\\tailscaled.exe\""));
+        assert!(parse_sc_running("        STATE              : 4  RUNNING \r\n"));
+        assert!(!parse_sc_running("        STATE              : 1  STOPPED \r\n"));
+    }
+
+    #[test]
+    fn service_ownership() {
+        let d = win().dir;
+        assert!(service_path_is_ours(r#""C:\Program Files\Cosyee\tailscale\tailscaled.exe""#, &d));
+        assert!(service_path_is_ours(r"c:\program files\cosyee\tailscale\tailscaled.exe", &d));
+        assert!(!service_path_is_ours(r#""C:\Program Files\Tailscale\tailscaled.exe""#, &d));
+        assert!(!service_path_is_ours(r"C:\Program Files\Cosyee\tailscale-evil\x.exe", &d));
+    }
+
+    #[test]
+    fn windows_official_detection() {
+        let d = win().dir;
+        let official_qc = "BINARY_PATH_NAME   : \"C:\\Program Files\\Tailscale\\tailscaled.exe\"";
+        let ours_qc = "BINARY_PATH_NAME   : \"C:\\Program Files\\Cosyee\\tailscale\\tailscaled.exe\"";
+        let running = "STATE              : 4  RUNNING";
+        let gui = "\"tailscale-ipn.exe\",\"1234\",\"Console\",\"1\",\"40,000 K\"";
+        let none = "INFO: No tasks are running which match the specified criteria.";
+
+        let r = windows_official(gui, Some(official_qc), Some(running), &d);
+        assert_eq!(r.iter().map(|c| c.kind.as_str()).collect::<Vec<_>>(), ["service", "app"]);
+        assert!(r[0].running);
+        assert_eq!(blocking_conflicts(&r).len(), 2);
+
+        // 官方服务已停但仍注册：同名服务冲突，仍要阻止
+        let r = windows_official(none, Some(official_qc), Some("STATE : 1  STOPPED"), &d);
+        assert_eq!(r.len(), 1);
+        assert!(!r[0].running);
+        assert_eq!(blocking_conflicts(&r).len(), 1);
+
+        // 我们自己的服务不算冲突
+        assert!(windows_official(none, Some(ours_qc), Some(running), &d).is_empty());
+        assert!(windows_official(none, None, None, &d).is_empty());
+    }
+
+    #[test]
+    fn macos_official_detection() {
+        let ps = "/sbin/launchd\n/opt/homebrew/opt/tailscale/bin/tailscaled\n/usr/sbin/sshd\n";
+        let r = macos_official(ps, false, true, false);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].kind, "homebrew");
+        assert!(r[0].running);
+        assert_eq!(blocking_conflicts(&r).len(), 1);
+
+        // brew 服务已停：只提醒，不阻止
+        let r = macos_official("/sbin/launchd\n", false, true, false);
+        assert!(!r[0].running);
+        assert!(blocking_conflicts(&r).is_empty());
+
+        // App 在跑（网络扩展进程）
+        let ps = "/Applications/Tailscale.app/Contents/MacOS/Tailscale\n/Library/SystemExtensions/X/io.tailscale.ipn.macsys.network-extension.systemextension/Contents/MacOS/io.tailscale.ipn.macsys.network-extension\n";
+        let r = macos_official(ps, true, false, false);
+        assert_eq!(r[0].kind, "app");
+        assert!(r[0].running);
+
+        // 我们自己的 tailscaled 不算
+        assert!(macos_official("/usr/local/bin/tailscaled\n", false, false, false).is_empty());
+        let msg = conflict_message(&blocking_conflicts(&macos_official(
+            "/opt/homebrew/bin/tailscaled\n",
+            false,
+            false,
+            false,
+        )));
+        assert!(msg.contains("brew services stop tailscale"));
+    }
+
+    #[test]
+    fn status_json_parsing() {
+        let j = r#"{"BackendState":"Running","AuthURL":"","Self":{"HostName":"home-server","TailscaleIPs":["100.64.0.2","fd7a::2"]},"CurrentTailnet":{"Name":"a@b.c"}}"#;
+        let s = parse_status_json(j).unwrap();
+        assert_eq!(s.backend_state, "Running");
+        assert_eq!(s.name, "home-server");
+        assert_eq!(s.ips, ["100.64.0.2", "fd7a::2"]);
+        assert_eq!(s.tailnet.as_deref(), Some("a@b.c"));
+        assert_eq!(s.auth_url, None);
+        let s = parse_status_json(r#"{"BackendState":"NeedsLogin","AuthURL":"https://login.tailscale.com/a/xyz","Self":null}"#).unwrap();
+        assert_eq!(s.auth_url.as_deref(), Some("https://login.tailscale.com/a/xyz"));
+        assert!(parse_status_json("not json").is_none());
+    }
+
+    #[test]
+    fn auth_url_extraction() {
+        assert_eq!(
+            extract_auth_url("To authenticate, visit:\n\n\thttps://login.tailscale.com/a/1f2e3d4c.").as_deref(),
+            Some("https://login.tailscale.com/a/1f2e3d4c")
+        );
+        assert_eq!(extract_auth_url("Success."), None);
+    }
+
+    #[test]
+    fn quoting() {
+        assert_eq!(ps_quote("C:\\it's"), "'C:\\it''s'");
+        assert_eq!(sh_quote("/tmp/a'b"), r"'/tmp/a'\''b'");
+        assert_eq!(applescript_quote(r#"/bin/sh '/a "b"'"#), r#""/bin/sh '/a \"b\"'""#);
+    }
+
+    #[test]
+    fn windows_install_script_contents() {
+        let l = win();
+        let staged = vec![
+            (PathBuf::from(r"C:\Users\o'neil\AppData\tmp\tailscaled.exe"), "tailscaled.exe"),
+            (PathBuf::from(r"C:\tmp\wintun.dll"), "wintun.dll"),
+        ];
+        let s = windows_install_script(&staged, &l, "1.2.0", Path::new(r"C:\tmp\done.txt"));
+        assert!(s.contains(r"Copy-Item -Force -LiteralPath 'C:\Users\o''neil\AppData\tmp\tailscaled.exe' -Destination (Join-Path $dir 'tailscaled.exe')"));
+        assert!(s.contains("install-system-daemon"));
+        assert!(s.contains("-DisplayName 'Cosyee Tailscale UDP 41641' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 41641"));
+        assert!(s.contains("-Value '1.2.0'"));
+        assert!(s.contains(r"$dir = 'C:\Program Files\Cosyee\tailscale'"));
+        // 先停服务再复制，最后启动
+        let stop = s.find("Stop-Service").unwrap();
+        let copy = s.find("Copy-Item").unwrap();
+        let start = s.find("Start-Service").unwrap();
+        assert!(stop < copy && copy < start);
+        // 官方服务时拒绝
+        assert!(s.contains("请先卸载官方客户端"));
+    }
+
+    #[test]
+    fn windows_uninstall_script_contents() {
+        let s = windows_uninstall_script(&win(), true, Path::new(r"C:\t\done.txt"));
+        assert!(s.contains("uninstall-system-daemon"));
+        assert!(s.contains("Remove-NetFirewallRule"));
+        assert!(!s.contains("ProgramData"));
+        let s = windows_uninstall_script(&win(), false, Path::new(r"C:\t\done.txt"));
+        assert!(s.contains("Join-Path $env:ProgramData 'Tailscale'"));
+    }
+
+    #[test]
+    fn macos_scripts() {
+        let s = macos_install_script(Path::new("/Users/x/Library/a b/tailscaled"), "1.2.0", "dane");
+        assert!(s.contains("/usr/local/bin/tailscale set --operator='dane'"));
+        assert!(!macos_install_script(Path::new("/t"), "1", "").contains("--operator"));
+        assert!(s.contains("install -m 0755 '/Users/x/Library/a b/tailscaled' /usr/local/bin/tailscaled.new"));
+        assert!(s.contains("<string>--port</string>\n    <string>41641</string>"));
+        assert!(s.contains("launchctl bootstrap system /Library/LaunchDaemons/com.tailscale.tailscaled.plist"));
+        assert!(s.contains("printf '%s\\n' '1.2.0' > /usr/local/share/cosyee-tailscale/version"));
+        // 不覆盖别人放的非软链 tailscale
+        assert!(s.contains("if [ ! -e /usr/local/bin/tailscale ] || [ -L /usr/local/bin/tailscale ]"));
+        let u = macos_uninstall_script(true);
+        assert!(u.contains("rm -f /usr/local/bin/tailscaled"));
+        assert!(!u.contains("/Library/Tailscale"));
+        assert!(macos_uninstall_script(false).contains("rm -rf /Library/Tailscale"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_scripts_are_valid_sh() {
+        let dir = std::env::temp_dir().join(format!("cosyee-sys-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cases = [
+            ("i.sh", macos_install_script(Path::new("/tmp/a b/tailscaled"), "1.2.0", "o'neil")),
+            ("u.sh", macos_uninstall_script(false)),
+        ];
+        for (name, body) in cases {
+            let f = dir.join(name);
+            std::fs::write(&f, body).unwrap();
+            let ok = Command::new("sh").arg("-n").arg(&f).status().unwrap().success();
+            assert!(ok, "{name} 语法错误");
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let f = dir.join("p.plist");
+            std::fs::write(&f, macos_plist()).unwrap();
+            assert!(Command::new("plutil").arg("-lint").arg(&f).output().unwrap().status.success());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -61,6 +61,8 @@ import { ToolboxMenu } from '../ui/toolbox/ToolboxMenu';
 
 const TwoFactorPanel = lazy(() => import('../ui/twofa/TwoFactorPanel'));
 const CheckinPanel = lazy(() => import('../ui/checkin/CheckinPanel'));
+const TailnetPanel = lazy(() => import('../ui/tailnet/TailnetPanel'));
+const FilesPanel = lazy(() => import('../ui/transfer/FilesPanel'));
 import type { EntityTarget } from '../ui/preview/EntityPreview';
 const EntityPreview = lazy(() => import('../ui/preview/EntityPreview').then((m) => ({ default: m.EntityPreview })));
 import { Composer, type ComposerHandle } from '../ui/composer/Composer';
@@ -68,6 +70,7 @@ import { writeSessionDraft } from '../ui/composer/draft';
 import { rewriteEvolve, withLocalCommands } from '../ui/composer/slash';
 import { EvolvePanel } from '../ui/evolve/EvolvePanel';
 import { EvolveToast } from '../ui/evolve/EvolveToast';
+import { TransferNotice } from '../ui/transfer/TransferNotice';
 import { EVOLVE_COMMAND, targetLabel } from '../ui/evolve/model';
 import { useEvolveFeed } from '../ui/evolve/useEvolveFeed';
 import { PromptPanel } from '../ui/prompt/PromptPanel';
@@ -314,6 +317,12 @@ export function MainApp() {
   const [checkinLoaded, setCheckinLoaded] = useState(false);
   const [checkinOverview, setCheckinOverview] = useState<CheckinOverview | null>(null);
 
+  const [tailnetOpen, setTailnetOpen] = useState(false);
+  const [tailnetLoaded, setTailnetLoaded] = useState(false);
+
+  const [filesOpen, setFilesOpen] = useState(false);
+  const [filesLoaded, setFilesLoaded] = useState(false);
+
   const [toolboxOpen, setToolboxOpen] = useState(false);
   const [toolPlacement, setToolInTopbar] = useToolboxPlacement();
   const checkinDot = hasPendingAutoCheckin(checkinOverview);
@@ -325,6 +334,8 @@ export function MainApp() {
       if (next) {
         setToolboxOpen(false);
         setCheckinOpen(false);
+        setTailnetOpen(false);
+        setFilesOpen(false);
       }
       return next;
     });
@@ -338,11 +349,51 @@ export function MainApp() {
       if (next) {
         setToolboxOpen(false);
         setTwoFaOpen(false);
+        setTailnetOpen(false);
+        setFilesOpen(false);
       }
       return next;
     });
   }, []);
   const closeCheckin = useCallback(() => setCheckinOpen(false), []);
+
+  const toggleTailnet = useCallback(() => {
+    setTailnetLoaded(true);
+    setTailnetOpen((o) => {
+      const next = !o;
+      if (next) {
+        setToolboxOpen(false);
+        setTwoFaOpen(false);
+        setCheckinOpen(false);
+        setFilesOpen(false);
+      }
+      return next;
+    });
+  }, []);
+  const closeTailnet = useCallback(() => setTailnetOpen(false), []);
+
+  const toggleFiles = useCallback(() => {
+    setFilesLoaded(true);
+    setFilesOpen((o) => {
+      const next = !o;
+      if (next) {
+        setToolboxOpen(false);
+        setTwoFaOpen(false);
+        setCheckinOpen(false);
+        setTailnetOpen(false);
+      }
+      return next;
+    });
+  }, []);
+  const closeFiles = useCallback(() => setFilesOpen(false), []);
+  const openFiles = useCallback(() => {
+    setFilesLoaded(true);
+    setFilesOpen(true);
+    setToolboxOpen(false);
+    setTwoFaOpen(false);
+    setCheckinOpen(false);
+    setTailnetOpen(false);
+  }, []);
 
   const toggleToolbox = useCallback(() => {
     setToolboxOpen((o) => !o);
@@ -357,9 +408,13 @@ export function MainApp() {
         window.dispatchEvent(new CustomEvent('cosyee:browser'));
       } else if (id === 'checkin') {
         toggleCheckin();
+      } else if (id === 'tailnet') {
+        toggleTailnet();
+      } else if (id === 'files') {
+        toggleFiles();
       }
     },
-    [toggleTwoFa, toggleCheckin],
+    [toggleTwoFa, toggleCheckin, toggleTailnet, toggleFiles],
   );
 
   // 启动时静默拉一次签到缓存状态，用于顶栏 / 工具箱上的未签警告点
@@ -375,15 +430,19 @@ export function MainApp() {
   useEffect(() => {
     window.addEventListener('cosyee:2fa', toggleTwoFa);
     window.addEventListener('cosyee:checkin', toggleCheckin);
+    window.addEventListener('cosyee:tailnet', toggleTailnet);
+    window.addEventListener('cosyee:files', toggleFiles);
     window.addEventListener('cosyee:toolbox', toggleToolbox);
     const stopCompat = installTitlebarTwoFaCompat(setHasTitlebar, () => twoFaOpenRef.current);
     return () => {
       window.removeEventListener('cosyee:2fa', toggleTwoFa);
       window.removeEventListener('cosyee:checkin', toggleCheckin);
+      window.removeEventListener('cosyee:tailnet', toggleTailnet);
+      window.removeEventListener('cosyee:files', toggleFiles);
       window.removeEventListener('cosyee:toolbox', toggleToolbox);
       stopCompat();
     };
-  }, [toggleTwoFa, toggleCheckin, toggleToolbox]);
+  }, [toggleTwoFa, toggleCheckin, toggleTailnet, toggleFiles, toggleToolbox]);
   useEffect(() => {
     syncInjectedTitlebarState(twoFaOpen);
     window.dispatchEvent(new CustomEvent('cosyee:2fa-state', { detail: { open: twoFaOpen } }));
@@ -391,6 +450,12 @@ export function MainApp() {
   useEffect(() => {
     window.dispatchEvent(new CustomEvent('cosyee:checkin-state', { detail: { open: checkinOpen } }));
   }, [checkinOpen]);
+  useEffect(() => {
+    window.dispatchEvent(new CustomEvent('cosyee:tailnet-state', { detail: { open: tailnetOpen } }));
+  }, [tailnetOpen]);
+  useEffect(() => {
+    window.dispatchEvent(new CustomEvent('cosyee:files-state', { detail: { open: filesOpen } }));
+  }, [filesOpen]);
   useEffect(() => {
     const detail = { open: toolboxOpen, placement: toolPlacement, checkinDot };
     (window as { __cosyeeToolboxState?: typeof detail }).__cosyeeToolboxState = detail;
@@ -1979,6 +2044,30 @@ export function MainApp() {
                 {checkinDot && <span className="cz-shell__dot" aria-hidden="true" />}
               </button>
             )}
+            {toolPlacement.tailnet && (
+              <button
+                type="button"
+                className="cz-shell__expand"
+                onClick={toggleTailnet}
+                title="Tailscale"
+                aria-label="Tailscale"
+                aria-pressed={tailnetOpen}
+              >
+                <Icon name="tailnet" size={18} />
+              </button>
+            )}
+            {toolPlacement.files && (
+              <button
+                type="button"
+                className="cz-shell__expand"
+                onClick={toggleFiles}
+                title="文件传输"
+                aria-label="文件传输"
+                aria-pressed={filesOpen}
+              >
+                <Icon name="transfer" size={18} />
+              </button>
+            )}
             <button
               type="button"
               className="cz-shell__expand"
@@ -2172,7 +2261,7 @@ export function MainApp() {
         onToggleTopbar={setToolInTopbar}
         onSelectTool={handleSelectToolboxTool}
         checkinDot={checkinDot}
-        activeTool={checkinOpen ? 'checkin' : twoFaOpen ? 'twofa' : browserShown ? 'browser' : null}
+        activeTool={filesOpen ? 'files' : tailnetOpen ? 'tailnet' : checkinOpen ? 'checkin' : twoFaOpen ? 'twofa' : browserShown ? 'browser' : null}
       />
       {twoFaLoaded && (
         <Suspense fallback={null}>
@@ -2189,6 +2278,17 @@ export function MainApp() {
           />
         </Suspense>
       )}
+      {tailnetLoaded && (
+        <Suspense fallback={null}>
+          <TailnetPanel open={tailnetOpen} onClose={closeTailnet} />
+        </Suspense>
+      )}
+      {filesLoaded && (
+        <Suspense fallback={null}>
+          <FilesPanel open={filesOpen} onClose={closeFiles} />
+        </Suspense>
+      )}
+      <TransferNotice suppressed={filesOpen} onOpen={openFiles} />
     </DelegateContext.Provider>
     </FlowMetaContext.Provider>
     </FilesContext.Provider>

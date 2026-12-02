@@ -11,6 +11,7 @@ use serde_json::{json, Map, Value};
 use crate::config::{self, Mode, SourceConfig};
 use crate::daemon::{self, Exit};
 use crate::local::{self, LocalApiError, OpError, ServiceAction};
+use crate::tailnet::system;
 use crate::{fsbrowse, gh, source};
 
 pub const PREFIX: &str = "/manage/v1";
@@ -262,6 +263,11 @@ pub enum Route {
     ComponentService(String),
     ComponentLog { id: String, from: usize },
     DaemonExit,
+    /// 本机 tailscaled 的节点管理（工具箱「Tailscale」经 tailnet 调用）
+    TailnetStatus,
+    TailnetRename,
+    TailnetRestart,
+    TailnetRelay,
 }
 
 fn percent_decode(s: &str) -> String {
@@ -327,6 +333,10 @@ pub fn parse_route(method: &str, path: &str) -> Result<Route, ApiErr> {
         ["components", id, "service"] => vec![("POST", Route::ComponentService(id.to_string()))],
         ["components", id, "log"] => vec![("GET", Route::ComponentLog { id: id.to_string(), from: from() })],
         ["daemon", "exit"] => vec![("POST", Route::DaemonExit)],
+        ["tailnet", "status"] => vec![("GET", Route::TailnetStatus)],
+        ["tailnet", "rename"] => vec![("POST", Route::TailnetRename)],
+        ["tailnet", "restart"] => vec![("POST", Route::TailnetRestart)],
+        ["tailnet", "relay"] => vec![("POST", Route::TailnetRelay)],
         _ => return Err(ApiErr::notfound("没有这个接口")),
     };
     options
@@ -573,6 +583,20 @@ fn handle(route: Route, body: &Value, ctx: Ctx) -> Result<Value, ApiErr> {
             exit_daemon(ctx)?;
             Ok(json!({ "ok": true }))
         }
+        Route::TailnetStatus => to_value(system::node_status()),
+        Route::TailnetRename => {
+            system::node_rename(&required_str(body, "name")?).map_err(ApiErr::invalid)?;
+            to_value(system::node_status())
+        }
+        Route::TailnetRestart => {
+            system::node_restart().map_err(ApiErr::conflict)?;
+            Ok(json!({ "started": true }))
+        }
+        Route::TailnetRelay => {
+            let enabled = body.get("enabled").and_then(Value::as_bool).ok_or_else(|| ApiErr::invalid("缺少 enabled（true 或 false）"))?;
+            let port = system::node_relay(enabled).map_err(ApiErr::conflict)?;
+            Ok(json!({ "relayPort": port }))
+        }
         Route::Components
         | Route::ComponentCheck(_)
         | Route::ComponentUpdate(_)
@@ -667,6 +691,10 @@ mod tests {
             ("POST", "/components/kiro/service", Route::ComponentService("kiro".into())),
             ("GET", "/components/gh/log?from=3", Route::ComponentLog { id: "gh".into(), from: 3 }),
             ("POST", "/daemon/exit", Route::DaemonExit),
+            ("GET", "/tailnet/status", Route::TailnetStatus),
+            ("POST", "/tailnet/rename", Route::TailnetRename),
+            ("POST", "/tailnet/restart", Route::TailnetRestart),
+            ("POST", "/tailnet/relay", Route::TailnetRelay),
         ];
         for (method, path, want) in cases {
             assert_eq!(parse_route(method, path), Ok(want.clone()), "{method} {path}");

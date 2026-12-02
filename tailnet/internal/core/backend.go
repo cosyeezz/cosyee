@@ -3,12 +3,16 @@ package core
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"os"
 
 	"tailscale.com/client/local"
+	"tailscale.com/client/tailscale/apitype"
+	_ "tailscale.com/feature/taildrop" // Taildrop：收件暂存在 tsnet 的 Dir/files 下
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/tailcfg"
 	"tailscale.com/tsnet"
 )
 
@@ -28,6 +32,13 @@ type Backend interface {
 	StartLoginInteractive(ctx context.Context) error
 	Logout(ctx context.Context) error
 	WatchIPNBus(ctx context.Context, mask ipn.NotifyWatchOpt) (IPNWatcher, error)
+
+	// Taildrop
+	FileTargets(ctx context.Context) ([]apitype.FileTarget, error)
+	PushFile(ctx context.Context, target tailcfg.StableNodeID, size int64, name string, r io.Reader) error
+	WaitingFiles(ctx context.Context) ([]apitype.WaitingFile, error)
+	GetWaitingFile(ctx context.Context, name string) (io.ReadCloser, int64, error)
+	DeleteWaitingFile(ctx context.Context, name string) error
 }
 
 type tsnetBackend struct {
@@ -102,6 +113,41 @@ func (b *tsnetBackend) WatchIPNBus(ctx context.Context, mask ipn.NotifyWatchOpt)
 		return nil, fmt.Errorf("backend not started")
 	}
 	return b.lc.WatchIPNBus(ctx, mask)
+}
+
+func (b *tsnetBackend) FileTargets(ctx context.Context) ([]apitype.FileTarget, error) {
+	if b.lc == nil {
+		return nil, fmt.Errorf("backend not started")
+	}
+	return b.lc.FileTargets(ctx)
+}
+
+func (b *tsnetBackend) PushFile(ctx context.Context, target tailcfg.StableNodeID, size int64, name string, r io.Reader) error {
+	if b.lc == nil {
+		return fmt.Errorf("backend not started")
+	}
+	return b.lc.PushFile(ctx, target, size, name, r)
+}
+
+func (b *tsnetBackend) WaitingFiles(ctx context.Context) ([]apitype.WaitingFile, error) {
+	if b.lc == nil {
+		return nil, fmt.Errorf("backend not started")
+	}
+	return b.lc.WaitingFiles(ctx)
+}
+
+func (b *tsnetBackend) GetWaitingFile(ctx context.Context, name string) (io.ReadCloser, int64, error) {
+	if b.lc == nil {
+		return nil, 0, fmt.Errorf("backend not started")
+	}
+	return b.lc.GetWaitingFile(ctx, name)
+}
+
+func (b *tsnetBackend) DeleteWaitingFile(ctx context.Context, name string) error {
+	if b.lc == nil {
+		return fmt.Errorf("backend not started")
+	}
+	return b.lc.DeleteWaitingFile(ctx, name)
 }
 
 // InjectNetworkEvent triggers tsnet's underlying netmon.Monitor to re-evaluate network state.

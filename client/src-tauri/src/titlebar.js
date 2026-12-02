@@ -214,6 +214,8 @@
     globe: '<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.6 2.4 3.9 5.2 3.9 8.5s-1.3 6.1-3.9 8.5c-2.6-2.4-3.9-5.2-3.9-8.5S9.4 5.9 12 3.5z"/>',
     twofa: '<path d="M12 3.2 5.2 6v5.2c0 4.5 2.9 7.8 6.8 9.3 3.9-1.5 6.8-4.8 6.8-9.3V6z"/><circle cx="12" cy="10" r="2"/><path d="M12 12v4.2M12 14.5h1.8"/>',
     checkin: '<rect x="3.75" y="5.25" width="16.5" height="15" rx="2.7"/><path d="M8.25 3.15v3.75M15.75 3.15v3.75M3.75 10.5h16.5"/><path d="M8.7 15.3l2.25 2.25 4.35-4.5"/>',
+    tailnet: '<circle cx="12" cy="5.4" r="2.4"/><circle cx="5.4" cy="18" r="2.4"/><circle cx="18.6" cy="18" r="2.4"/><path d="M10.8 7.5l-4.2 8.25M13.2 7.5l4.2 8.25M7.8 18h8.4"/>',
+    transfer: '<path d="M7.5 19.5v-15M3.9 8.1 7.5 4.5l3.6 3.6"/><path d="M16.5 4.5v15M12.9 15.9l3.6 3.6 3.6-3.6"/>',
     toolbox: '<rect x="3.3" y="7.8" width="17.4" height="12" rx="2.4"/><path d="M9 7.8V5.7a1.5 1.5 0 0 1 1.5-1.5h3a1.5 1.5 0 0 1 1.5 1.5v2.1"/><path d="M3.3 12.9h6.6M14.1 12.9h6.6"/><rect x="9.9" y="11.4" width="4.2" height="3" rx=".9"/>'
   };
   function icon(name) {
@@ -346,12 +348,14 @@
         + icon('server') + '<span></span>' + icon('swap').replace('<svg ', '<svg class="sw" ') + '</button>';
     }
     html += '<div class="grow"></div>';
-    // 右侧工具：两步验证、内置浏览器、每日签到、工具箱。页面（cosyee 网页）支持时才显示：页面加载后发 cosyee:browser-ready
+    // 右侧工具：两步验证、内置浏览器、每日签到、Tailscale、文件传输、工具箱。页面（cosyee 网页）支持时才显示：页面加载后发 cosyee:browser-ready
     if (!isHome) {
       html += '<div class="tools" hidden>'
         + '<button class="ib" id="t" aria-label="两步验证" aria-pressed="false" title="两步验证">' + icon('twofa') + '</button>'
         + '<button class="ib" id="b" aria-label="内置浏览器" aria-pressed="false" title="内置浏览器 ' + BROWSER_KEY + '">' + icon('globe') + '</button>'
         + '<button class="ib" id="k" aria-label="每日签到" aria-pressed="false" title="每日签到" hidden>' + icon('checkin') + '<span class="dot" hidden></span></button>'
+        + '<button class="ib" id="n" aria-label="Tailscale" aria-pressed="false" title="Tailscale" hidden>' + icon('tailnet') + '</button>'
+        + '<button class="ib" id="f" aria-label="文件传输" aria-pressed="false" title="文件传输" hidden>' + icon('transfer') + '</button>'
         + '<button class="ib" id="x" aria-label="工具箱" aria-pressed="false" aria-haspopup="menu" aria-expanded="false" title="工具箱">' + icon('toolbox') + '<span class="dot" hidden></span></button>'
         + '</div>';
     }
@@ -402,6 +406,16 @@
     }
     var checkinBtn = root.getElementById('k');
     var toolboxBtn = root.getElementById('x');
+    // Tailscale（n）与文件传输（f）：点按派发事件，页面回报打开状态
+    var extraBtns = { tailnet: root.getElementById('n'), files: root.getElementById('f') };
+    Object.keys(extraBtns).forEach(function (id) {
+      var btn = extraBtns[id];
+      if (!btn) return;
+      btn.onclick = function () { window.dispatchEvent(new CustomEvent('cosyee:' + id)); };
+      window.addEventListener('cosyee:' + id + '-state', function (e) {
+        btn.setAttribute('aria-pressed', String(!!(e.detail && e.detail.open)));
+      });
+    });
     if (checkinBtn) {
       checkinBtn.onclick = function () { window.dispatchEvent(new CustomEvent('cosyee:checkin')); };
       window.addEventListener('cosyee:checkin-state', function (e) {
@@ -422,6 +436,8 @@
           if (twoFaBtn) twoFaBtn.hidden = !p.twofa;
           if (browserBtn) browserBtn.hidden = !p.browser;
           if (checkinBtn) checkinBtn.hidden = !p.checkin;
+          if (extraBtns.tailnet) extraBtns.tailnet.hidden = !p.tailnet;
+          if (extraBtns.files) extraBtns.files.hidden = !p.files;
         }
         var hasDot = !!d.checkinDot;
         var checkinInTop = !!(p && p.checkin);

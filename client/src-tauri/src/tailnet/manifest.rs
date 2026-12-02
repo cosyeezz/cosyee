@@ -159,6 +159,11 @@ pub fn asset_filename(platform_key: &str, version: &str) -> Result<String, Strin
         "windows-x64" => format!("cosyee-tailnet_{version}_windows_x64.exe"),
         "macos-universal" => format!("cosyee-tailnet_{version}_macos_universal"),
         "android-arm64" => format!("libcosyee_tailnet_{version}_android_arm64.so"),
+        // 系统级 tailscaled（与 tailnet/scripts/manifest.mjs expected 一致）
+        "system-windows-x64" => format!("cosyee-tailscaled_{version}_windows_x64.exe"),
+        "system-cli-windows-x64" => format!("cosyee-tailscale_{version}_windows_x64.exe"),
+        "system-wintun-windows-x64" => format!("wintun_{version}_windows_x64.dll"),
+        "system-macos-universal" => format!("cosyee-tailscaled_{version}_macos_universal"),
         _ => return Err(format!("不支持的平台：{platform_key}")),
     };
     Ok(name)
@@ -242,7 +247,7 @@ fn download_and_install_asset_with_agent(
     let _ = fs::remove_file(&tmp_path);
 
     log_fn(format!(
-        "开始下载 cosyee-tailnet {version}（{:.1} MB）...",
+        "开始下载 {target_name}（{:.1} MB）...",
         asset.size as f64 / (1024.0 * 1024.0)
     ));
 
@@ -553,6 +558,14 @@ mod tests {
         assert_eq!(
             asset_filename("android-arm64", "1.2.3").unwrap(),
             "libcosyee_tailnet_1.2.3_android_arm64.so"
+        );
+        assert_eq!(
+            asset_filename("system-cli-windows-x64", "1.2.3").unwrap(),
+            "cosyee-tailscale_1.2.3_windows_x64.exe"
+        );
+        assert_eq!(
+            asset_filename("system-macos-universal", "1.2.3").unwrap(),
+            "cosyee-tailscaled_1.2.3_macos_universal"
         );
         assert!(asset_filename("windows-x64", "../evil").is_err());
         assert!(asset_filename("linux-x64", "1.0.0").is_err());

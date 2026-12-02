@@ -80,6 +80,7 @@ fn timeout_for(method: &str, path: &str) -> Duration {
         "/gh/login" if method == "GET" => 10,
         "/start" | "/stop" | "/config" | "/gh/login" | "/gh/branches" | "/gh/status" | "/gh/logout"
         | "/source/inspect" | "/source/origin" => 30,
+        "/tailnet/rename" | "/tailnet/relay" => 20,
         _ if component("/check") || component("/update") || component("/service") => 40,
         _ => 10,
     };

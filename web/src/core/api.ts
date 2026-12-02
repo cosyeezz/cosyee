@@ -1,7 +1,8 @@
 // 前端访问后端的唯一入口。UI 组件只调用这里的函数；开发阶段可以用 web/src/mock 下的数据代替。
 import type {
   AgyAccountList, BrowserHistoryItem, BrowserMarks, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateAccountGroup, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, AccountMode, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, LedgerBackend, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechStatus, SubagentConfig, SubagentMode, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, UsageInfo, VideoSettings, VideoStatus, Workspace,
-  EvolveApplyInput, EvolveChange, EvolveIssue, EvolveIssueList, EvolveListResult, EvolveReportInput, IssueLayer, IssueStatus, MonitorStats,
+  EvolveApplyInput, EvolveChange, EvolveIssue, EvolveIssueList, EvolveListResult, EvolveReportInput, IssueLayer, IssueStatus, MonitorStats, NetworkFixPrompt, NetworkStatus,
+  TailnetAdminBatchResult, TailnetAdminState, TailnetOpResult, TailnetOverview, TransferRecord, TransferState, TransferTarget,
 } from '@cosyee/shared';
 import { localPathHref } from '@cosyee/shared';
 import type {
@@ -536,6 +537,45 @@ export const api = {
   monitorStats: (sinceMs?: number) =>
     req<MonitorStats>('GET', `/api/monitor/stats${sinceMs === undefined ? '' : `?${q({ sinceMs: String(sinceMs) })}`}`),
   monitorKill: (pids: number[]) => req<{ ok: true; killed: number[] }>('POST', '/api/monitor/kill', { pids }),
+  /** 「网络」页：本机 tailscaled 每个节点的路径与诊断、手动打洞、交给模型修复的预填提示、登记代理出口 */
+  evolveNetwork: () => req<NetworkStatus>('GET', '/api/evolve/network'),
+  evolveNetworkOptimize: (peer?: string) => req<NetworkStatus>('POST', '/api/evolve/network/optimize', peer ? { peer } : {}),
+  evolveNetworkFix: (peer?: string) => req<NetworkFixPrompt>('POST', '/api/evolve/network/fix', peer ? { peer } : {}),
+  evolveNetworkSettings: (proxyExits: string[]) =>
+    req<{ ok: true; proxyExits: string[] }>('POST', '/api/evolve/network/settings', { proxyExits }),
+
+  // 工具箱「Tailscale」：target 为 'self' 或对端 Tailscale IP
+  tailnetStatus: (force = false) => req<TailnetOverview>('GET', `/api/tailnet/status${force ? '?force=1' : ''}`),
+  tailnetRename: (target: string, name: string) => req<TailnetOpResult>('POST', '/api/tailnet/rename', { target, name }),
+  tailnetRestart: (target: string) => req<TailnetOpResult>('POST', '/api/tailnet/restart', { target }),
+  tailnetRelay: (target: string, enabled: boolean) => req<TailnetOpResult>('POST', '/api/tailnet/relay', { target, enabled }),
+  tailnetAdmin: () => req<TailnetAdminState>('GET', '/api/tailnet/admin'),
+  tailnetAdminDelete: (ids: string[]) => req<TailnetAdminBatchResult>('POST', '/api/tailnet/admin/delete', { ids }),
+  tailnetAdminRename: (id: string, name: string) => req<TailnetOpResult>('POST', '/api/tailnet/admin/rename', { id, name }),
+  tailnetAdminKeyExpiry: (id: string, disabled: boolean) => req<TailnetOpResult>('POST', '/api/tailnet/admin/key-expiry', { id, disabled }),
+  /** 工具箱「文件传输」（Taildrop）：状态与记录 / 可发送的设备 / 发送（XHR 拿上传进度）/ 设置 / 打开接收目录或某个收到的文件 / 清空记录 */
+  transferState: () => req<TransferState>('GET', '/api/transfer/state'),
+  transferTargets: () => req<TransferTarget[]>('GET', '/api/transfer/targets'),
+  transferSend: (file: Blob, name: string, target: TransferTarget, onProgress?: (ratio: number) => void, signal?: AbortSignal): Promise<TransferRecord> =>
+    new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', `/api/transfer/send?${q({ target: target.ip, name, peer: target.name })}`);
+      xhr.setRequestHeader('content-type', 'application/octet-stream');
+      xhr.responseType = 'json';
+      if (onProgress) xhr.upload.onprogress = (e) => { if (e.lengthComputable && e.total > 0) onProgress(e.loaded / e.total); };
+      xhr.onload = () => {
+        const data = (xhr.response ?? {}) as TransferRecord & { error?: string };
+        if (xhr.status >= 200 && xhr.status < 300) resolve(data);
+        else reject(new ApiError(data.error ?? `HTTP ${xhr.status}`, xhr.status, data as unknown as Record<string, unknown>));
+      };
+      xhr.onerror = () => reject(new Error('网络错误'));
+      xhr.onabort = () => reject(new Error('已取消'));
+      signal?.addEventListener('abort', () => xhr.abort(), { once: true });
+      xhr.send(file);
+    }),
+  transferSettings: (patch: { receiveDir?: string; autoReceive?: boolean }) => req<TransferState>('POST', '/api/transfer/settings', patch),
+  transferOpen: (id?: string) => req<{ ok: true }>('POST', '/api/transfer/open', id ? { id } : {}),
+  transferClear: () => req<{ ok: true }>('POST', '/api/transfer/clear'),
 };
 
 // ───────────── WebSocket ─────────────

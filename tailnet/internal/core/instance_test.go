@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tailcfg"
@@ -67,6 +68,10 @@ type mockBackend struct {
 	authURLToHit      string
 	watcher           *mockWatcher
 	closeWatcher      bool
+	fileTargets       []apitype.FileTarget
+	waiting           map[string][]byte
+	pushed            map[string][]byte // "<target>/<name>" -> 内容
+	pushedSize        int64
 }
 
 func (m *mockBackend) Start() error { return nil }

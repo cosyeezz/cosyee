@@ -109,6 +109,11 @@ import { findSourceRepo, setProjectSectionWrapper, setSourceRepo } from './skill
 import { ASSET_DIRS, setUserAssetsRoot, syncUserAssets } from './evolve/userAssets.js';
 import { setWorkspaceSource } from './evolve/roots.js';
 import { EvolveService } from './evolve/service.js';
+import { NetworkService } from './tailnet/watch.js';
+import { TailnetAdmin } from './tailnet/admin.js';
+import { TailnetNodes } from './tailnet/nodes.js';
+import { TransferService } from './tailnet/transfer.js';
+import { withBackgroundTab } from './browser/cdpTab.js';
 import { EVOLVE_SKILL_DIRS, ensureEvolvePlugin, evolveFooter, watchSkillAssets } from './evolve/skill.js';
 import { SKILL_NAME_BY_DIR } from './evolve/targets.js';
 import { readGlobalInjection } from './hello/global.js';
@@ -463,8 +468,19 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       store.state.evolveEnabled = enabled;
       store.save();
       rerenderSkills();
+      if (enabled) network.start();
+      else network.stop();
     },
   });
+  // 「网络」页：本机 tailscaled 的直连诊断与后台巡检，随自我优化开关启停
+  const network = new NetworkService({
+    dataHome: dataHome(),
+    skillPath: path.join(dataHome(), 'claude-plugin', 'skills', 'toolkit', 'tailnet', 'SKILL.md'),
+  });
+  if (evolve.enabled) network.start();
+  // 工具箱「文件传输」：后台用本机 tailscaled 接收 Taildrop 文件（没有 tailscale 时只记状态，不报错）
+  const transfer = new TransferService({ dir: path.join(dataHome(), 'files'), broadcast: (msg) => broadcastGlobal(msg) });
+  transfer.start();
   const evolveFooterFor = (fullSkill: string): string | undefined => {
     if (!evolve.enabled) return undefined;
     if (!EVOLVE_SKILL_DIRS[fullSkill]) return undefined;
@@ -1193,6 +1209,11 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     ]),
     siteGate: video.gate,
     evolve,
+    network,
+    tailnetNodes: new TailnetNodes(),
+    transfer,
+    // 网页会话走内置浏览器后台标签，不切换用户正在看的页面
+    tailnetAdmin: new TailnetAdmin(async (url, fn, o) => withBackgroundTab(await browser.session().cdpUrl(), url, fn, o)),
     twoFa,
     httpsUrl: opts.httpsUrl,
     tailnetDns: opts.tailnetDns,
@@ -1205,12 +1226,16 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
 
   const server = http.createServer((req, res) => {
     // 编译重启请求可能持续 10+ 分钟，单独关闭该路由的请求/响应超时
-    if (req.method === 'POST' && req.url?.split('?')[0] === '/api/toolkit/agent/rebuild') {
+    const route = req.url?.split('?')[0];
+    if (req.method === 'POST' && (route === '/api/toolkit/agent/rebuild' || route === '/api/transfer/send')) {
       req.setTimeout(0);
       res.setTimeout(0);
     }
     void handler(req, res);
   });
+  // Node 默认 requestTimeout 300 秒（从收到请求到请求体收完），大文件经 /api/transfer/send 上传会被掐断。
+  // 只能整服务关掉；请求头仍受 headersTimeout（默认 60 秒）保护，空闲连接仍由 keepAliveTimeout 回收。
+  server.requestTimeout = 0;
   // Tailscale 模式：不是本机、也不是从 tailnet 打到本机 Tailscale 地址的连接，在 TCP 层直接断开
   server.on('connection', (socket) => {
     if (!connectionAllowed(socket.localAddress, socket.remoteAddress, bindHost)) socket.destroy();
@@ -1333,6 +1358,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       // 先优雅停主会话与委派（abortAll 置 closing 并 silent abort，保留磁盘上的 running 状态），再销毁各进程池
       await manager.shutdown(5000);
       twoFa.dispose();
+      network.stop();
+      transfer.stop();
       checkin?.stop();
       video.dispose();
       pins.dispose();

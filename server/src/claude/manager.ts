@@ -240,7 +240,7 @@ export const BUILTIN_MANUAL_SKILLS = [BUILTIN_TWOFA_SKILL, 'cosyee:delegate-prob
 /** 内置 skill 已整合的外部 skill 短名：内置开着时（非 off）同名外部 skill 强制关掉且隐藏；内置关掉后恢复显示和可操作 */
 const BUILTIN_OVERLAP_SKILLS: Record<string, readonly string[]> = {
   'cosyee:offices': ['docx', 'pdf', 'pptx', 'xlsx', 'markitdown', 'mineru'],
-  'cosyee:toolkit': ['find-docs', 'context7'],
+  'cosyee:toolkit': ['find-docs', 'context7', 'tailscale-direct'],
   'cosyee:browser': ['agent-browser'],
   'cosyee:ui-design': ['interaction-motion', 'impeccable', 'frontend-design'],
 };
