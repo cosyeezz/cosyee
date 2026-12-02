@@ -21,10 +21,17 @@ export interface Workspace {
   name: string;
 }
 
-/** 会话列表的状态点：running=绿色（执行中），unread=蓝色（已完成未查看），null=不显示 */
-export type SessionDot = 'running' | 'unread' | null;
+/**
+ * 会话列表的状态点（优先级从高到低）：
+ * attention=橙色（需要你处理：AskUserQuestion 提问 / ExitPlanMode 计划审阅等待回应），
+ * running=绿色（执行中），unread=蓝色（已完成未查看），null=不显示（看过了）
+ */
+export type SessionDot = 'attention' | 'running' | 'unread' | null;
 
-/** 置顶来源：manual=用户手动置顶（一直保留到取消）；auto=执行中自动置顶（停止后空闲满 30 分钟自动回到工作空间列表） */
+/**
+ * 置顶来源：manual=用户手动置顶（一直保留到取消）；
+ * auto=自动置顶（新会话 / 执行中 / 有状态点时一直保留；状态点消失后空闲满 15 分钟回到工作空间列表，查看会顺延）
+ */
 export type PinKind = 'manual' | 'auto';
 
 export interface SessionSummary {

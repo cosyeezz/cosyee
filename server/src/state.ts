@@ -1,4 +1,5 @@
-// 会话状态点：running（进程或后台任务在跑）→ 绿；unread（一轮结束时没人订阅且未查看）→ 蓝；其余不显示。
+// 会话状态点：attention（有待回应的提问 / 计划审阅）→ 橙；running（进程或后台任务在跑）→ 绿；
+// unread（一轮结束时没人订阅且未查看）→ 蓝；其余不显示。状态点变化通过 onChange 通知（置顶据此保持 / 开始计时）。
 import fs from 'node:fs';
 import path from 'node:path';
 import type { SessionDot } from '@cosyee/shared';
@@ -73,8 +74,15 @@ function sanitizeInflightMap(raw: unknown, deleted?: Record<string, unknown>): R
   return out;
 }
 
+/** 状态点变化回调：before / after 为变化前后的状态点 */
+export type DotChangeListener = (id: string, before: SessionDot, after: SessionDot) => void;
+
 export class DotState {
   private running = new Set<string>();
+  /** 有待用户回应请求（提问 / 计划审阅）的会话 */
+  private attention = new Set<string>();
+  /** 状态点变化时调用（manager 接到置顶：有状态一直置顶，状态消失后开始计时） */
+  onChange: DotChangeListener | null = null;
   /** 按会话、按来源记录活跃后台任务数，不同来源互不覆盖 */
   private background = new Map<string, Partial<Record<BackgroundSource, number>>>();
   private readonly inflightFile: string;
@@ -131,12 +139,36 @@ export class DotState {
     }
   }
 
+  /** 比较前后状态点，有变化时回调 onChange。返回是否有变化。 */
+  private settle(id: string, before: SessionDot): boolean {
+    const after = this.dot(id);
+    if (before === after) return false;
+    try {
+      this.onChange?.(id, before, after);
+    } catch (e) {
+      console.warn('[state] 状态点回调失败:', e instanceof Error ? e.message : e);
+    }
+    return true;
+  }
+
   /** manager 在会话状态变化时调用：running / starting 为 true。返回 dot 是否有变化。 */
   setRunning(id: string, running: boolean): boolean {
     const before = this.dot(id);
     if (running) this.running.add(id);
     else this.running.delete(id);
-    return before !== this.dot(id);
+    return this.settle(id, before);
+  }
+
+  /** 会话是否有待用户回应的请求（提问 / 计划审阅）。返回 dot 是否有变化。 */
+  setAttention(id: string, on: boolean): boolean {
+    const before = this.dot(id);
+    if (on) this.attention.add(id);
+    else this.attention.delete(id);
+    return this.settle(id, before);
+  }
+
+  hasAttention(id: string): boolean {
+    return this.attention.has(id);
   }
 
   /** 更新会话某来源的活跃后台任务数（<=0 视为无活跃任务）。返回 dot 是否有变化。 */
@@ -151,7 +183,7 @@ export class DotState {
       delete entry[source];
       if (!entry.claude && !entry.delegate) this.background.delete(id);
     }
-    return before !== this.dot(id);
+    return this.settle(id, before);
   }
 
   /** 一轮结束：没有任何订阅者时标记未读。返回 dot 是否有变化。 */
@@ -161,22 +193,26 @@ export class DotState {
       this.store.state.unread[id] = true;
       this.store.save();
     }
-    return before !== this.dot(id);
+    return this.settle(id, before);
   }
 
   /** 查看（POST viewed / WS subscribe）：清除蓝点。返回是否真的清除了。 */
   viewed(id: string): boolean {
     if (!this.store.state.unread[id]) return false;
+    const before = this.dot(id);
     delete this.store.state.unread[id];
     this.store.save();
+    this.settle(id, before);
     return true;
   }
 
   /** 标记会话为未读（蓝点）。 */
   markUnread(id: string): void {
     if (this.store.state.unread[id]) return;
+    const before = this.dot(id);
     this.store.state.unread[id] = true;
     this.store.save();
+    this.settle(id, before);
   }
 
   /**
@@ -238,6 +274,7 @@ export class DotState {
   }
 
   dot(id: string): SessionDot {
+    if (this.attention.has(id)) return 'attention';
     if (this.isRunning(id)) return 'running';
     if (this.store.state.unread[id]) return 'unread';
     return null;

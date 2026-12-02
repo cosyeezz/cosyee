@@ -191,7 +191,7 @@ export const mockContextUsage: ContextUsage = {
   at: Date.now(),
 };
 
-/** 置顶的 mock：一个手动置顶（来自别的工作空间）、一个自动置顶（正在执行） */
+/** 置顶的 mock：一个手动置顶（来自别的工作空间）、一个自动置顶（正在执行）、一个等待处理（橙点） */
 export function mockPinned(): SessionSummary[] {
   const now = Date.now();
   return [
@@ -211,6 +211,16 @@ export function mockPinned(): SessionSummary[] {
       title: '实现左侧栏与工作空间切换',
       lastActiveAt: now - 2 * MIN,
       dot: 'running',
+      pinned: 'auto',
+      config: { model: 'opus', effort: 'high' },
+      account: '工作',
+    },
+    {
+      id: 'p2@attention',
+      cwd: mockWorkspaces[0].path,
+      title: '确认数据迁移计划',
+      lastActiveAt: now - 4 * MIN,
+      dot: 'attention',
       pinned: 'auto',
       config: { model: 'opus', effort: 'high' },
       account: '工作',

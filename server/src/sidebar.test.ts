@@ -107,7 +107,7 @@ describe('Pins：手动 / 自动置顶', () => {
     expect(expired).toBe(0);
   });
 
-  it('停止后从停止时刻起空闲满 30 分钟自动失效，并回调 onExpire（不需要刷新）', () => {
+  it('停止后从停止时刻起空闲满 15 分钟自动失效，并回调 onExpire（不需要刷新）', () => {
     pins.onRunning('a', CWD, true);
     now += 2 * AUTO_PIN_IDLE_MS; // 跑了很久
     pins.onRunning('a', CWD, false); // 此刻停止
@@ -160,13 +160,96 @@ describe('Pins：手动 / 自动置顶', () => {
     expect(pins.kind('d')).toBeNull();
   });
 
-  it('启动时清掉已过期的自动置顶（服务重启后）', () => {
+  it('启动后清掉已过期的自动置顶（服务重启后）；仍有状态点的不清', () => {
     store.state.autoPinned.old = { cwd: CWD, at: now - 2 * AUTO_PIN_IDLE_MS };
+    store.state.autoPinned.unread = { cwd: CWD, at: now - 2 * AUTO_PIN_IDLE_MS };
     store.state.autoPinned.fresh = { cwd: CWD, at: now - 1000 };
-    const p2 = new Pins(store, { now: clock });
+    const p2 = new Pins(store, { now: clock, hasStatus: (id) => id === 'unread' });
+    expect(p2.kind('old')).toBeNull();
+    vi.advanceTimersByTime(100);
     expect(store.state.autoPinned.old).toBeUndefined();
+    expect(p2.kind('unread')).toBe('auto');
     expect(p2.kind('fresh')).toBe('auto');
     p2.dispose();
+  });
+
+  it('有状态点（未读 / 需要处理）期间一直置顶；状态消失后才开始计 15 分钟', () => {
+    pins.onStatus('a', CWD, true); // 执行中
+    pins.onStatus('a', CWD, true); // 完成未看（蓝）：仍有状态
+    now += 10 * AUTO_PIN_IDLE_MS;
+    vi.advanceTimersByTime(10 * AUTO_PIN_IDLE_MS);
+    expect(pins.kind('a')).toBe('auto');
+    pins.onStatus('a', CWD, false); // 看过了
+    now += AUTO_PIN_IDLE_MS - 1000;
+    vi.advanceTimersByTime(AUTO_PIN_IDLE_MS - 1000);
+    expect(pins.kind('a')).toBe('auto');
+    now += 2000;
+    vi.advanceTimersByTime(2000);
+    expect(pins.kind('a')).toBeNull();
+    expect(expired).toBe(1);
+  });
+
+  it('无状态的置顶会话被查看（touch）后顺延 15 分钟', () => {
+    pins.onStatus('a', CWD, true);
+    pins.onStatus('a', CWD, false);
+    now += AUTO_PIN_IDLE_MS - 1000;
+    vi.advanceTimersByTime(AUTO_PIN_IDLE_MS - 1000);
+    pins.touch('a');
+    now += AUTO_PIN_IDLE_MS - 1000;
+    vi.advanceTimersByTime(AUTO_PIN_IDLE_MS - 1000);
+    expect(pins.kind('a')).toBe('auto');
+    expect(expired).toBe(0);
+    now += 2000;
+    vi.advanceTimersByTime(2000);
+    expect(pins.kind('a')).toBeNull();
+  });
+
+  it('新会话（分支等）自动置顶，空闲 15 分钟后回到工作空间', () => {
+    expect(pins.autoPin('n', CWD)).toBe(true);
+    expect(pins.kind('n')).toBe('auto');
+    now += AUTO_PIN_IDLE_MS + 1000;
+    vi.advanceTimersByTime(AUTO_PIN_IDLE_MS + 1000);
+    expect(pins.kind('n')).toBeNull();
+  });
+
+  it('有状态期间手动取消置顶保持隐藏，状态消失后再次出现状态才回来', () => {
+    pins.onStatus('a', CWD, true);
+    pins.unpin('a');
+    pins.onStatus('a', CWD, true); // 运行中 → 未读，状态没断
+    expect(pins.kind('a')).toBeNull();
+    pins.onStatus('a', CWD, false);
+    expect(pins.onStatus('a', CWD, true)).toBe(true);
+    expect(pins.kind('a')).toBe('auto');
+  });
+});
+
+describe('DotState：状态点优先级与变化回调', () => {
+  it('需要处理（橙）> 执行中（绿）> 未读（蓝）；变化时回调 onChange', () => {
+    const dots = new DotState(newStore());
+    const seen: Array<[string | null, string | null]> = [];
+    dots.onChange = (_id, before, after) => seen.push([before, after]);
+    dots.setRunning('a', true);
+    expect(dots.dot('a')).toBe('running');
+    dots.setAttention('a', true);
+    expect(dots.dot('a')).toBe('attention');
+    dots.setAttention('a', false);
+    dots.turnFinished('a', false);
+    dots.setRunning('a', false);
+    expect(dots.dot('a')).toBe('unread');
+    // 查看不会清橙点
+    dots.setAttention('a', true);
+    dots.viewed('a');
+    expect(dots.dot('a')).toBe('attention');
+    dots.setAttention('a', false);
+    expect(dots.dot('a')).toBeNull();
+    expect(seen).toEqual([
+      [null, 'running'],
+      ['running', 'attention'],
+      ['attention', 'running'],
+      ['running', 'unread'],
+      ['unread', 'attention'],
+      ['attention', null],
+    ]);
   });
 });
 

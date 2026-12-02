@@ -283,6 +283,7 @@
 .cz-sidebar__dot { width: 7px; height: 7px; border-radius: 50%; }
 .cz-sidebar__dot--running { background: var(--dot-running); }
 .cz-sidebar__dot--unread { background: var(--dot-unread); }
+.cz-sidebar__dot--attention { background: var(--dot-attention); }
 .cz-sidebar__row-body {
   flex: 1 1 0;
   min-width: 0;

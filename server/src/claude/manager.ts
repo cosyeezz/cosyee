@@ -554,6 +554,26 @@ export class Manager {
     }
     this.cleanPersistedQueuesOnStartup();
     this.recoverInterrupted();
+    this.wireStatusPins();
+  }
+
+  /**
+   * 状态点 → 置顶：出现状态点（橙 / 绿 / 蓝）自动置顶并一直保留，消失后开始计 15 分钟。
+   * 并把重启前残留的待回应请求登记为橙点（需要处理）。
+   */
+  private wireStatusPins(): void {
+    const pins = this.pins;
+    if (pins) {
+      this.dots.onChange = (id, _before, after) => {
+        const cwd = this.cwdOf.get(id) ?? this.runners.get(id)?.cwd ?? this.dots.getInflight?.(id)?.cwd;
+        if (pins.onStatus(id, cwd, after !== null)) this.notifySidebar();
+      };
+    }
+    if (this.promptStore) {
+      for (const id of this.promptStore.listSessions()) {
+        if (this.promptStore.read(id).prompts.length > 0) this.dots.setAttention?.(id, true);
+      }
+    }
   }
 
   /** 是否已开启排空重启开关（打开后新用户消息只落盘为 held/restart，不写 stdin） */
@@ -956,7 +976,13 @@ export class Manager {
   }
 
   private emitPrompts(id: string, runnerItems?: PendingPrompt[]): void {
-    this.emit(id, { t: 'prompts', sessionId: id, items: this.mergedPromptItems(id, runnerItems) });
+    const items = this.mergedPromptItems(id, runnerItems);
+    this.emit(id, { t: 'prompts', sessionId: id, items });
+    // 有待回应的提问 / 计划审阅 → 橙点（需要处理）
+    if (this.dots.setAttention?.(id, items.length > 0)) {
+      const cwd = this.cwdOf.get(id) ?? this.runners.get(id)?.cwd;
+      if (cwd) this.changed(cwd);
+    }
   }
 
   /** 回应 AskUserQuestion / ExitPlanMode。向发起客户端回传结果（ok / stale） */
@@ -1086,7 +1112,8 @@ export class Manager {
     if (!set) this.subs.set(id, (set = new Set()));
     set.add(client);
 
-    // 已查看：清除蓝点
+    // 已查看：清除蓝点；置顶顺延 15 分钟
+    this.pins?.touch(id);
     if (this.dots.viewed(id)) {
       const cwd = this.cwdOf.get(id) ?? (await this.sessions.findCwd(id));
       if (cwd) this.changed(cwd);
@@ -2015,12 +2042,11 @@ export class Manager {
               this.dots.clearInflight(id);
             }
           }
+          if (running) this.cwdOf.set(id, cwd);
+          // 状态点变化经 DotState.onChange 同步置顶（开始执行 → 自动置顶；状态消失 → 从此刻起计 15 分钟）
           const wasDot = this.dots.setRunning(id, running);
-          // 开始执行 → 自动置顶；停止 → 从此刻起计 30 分钟
-          const pinChanged = this.pins?.onRunning(id, cwd, running) ?? false;
           this.emit(id, error ? { t: 'status', sessionId: id, status, error } : { t: 'status', sessionId: id, status });
           if (wasDot) this.changed(cwd);
-          if (pinChanged) this.notifySidebar();
         },
         onPhase: (phase, toolUseId) => {
           const other = this.runners.get(id);
@@ -2084,7 +2110,6 @@ export class Manager {
           // 进程退出后 Claude 后台子代理不再存活，清掉；delegate 由 Cosyee 托管，保留其状态
           const d1 = this.dots.setRunning(id, false);
           const d2 = this.dots.setBackground(id, 0, 'claude');
-          this.pins?.onRunning(id, cwd, false);
           if (d1 || d2) this.changed(cwd);
           // 关闭期间到达的委派完成通知（含服务重启续跑完成的通知）：允许重新拉起进程投递
           void this.flushPending(id, { allowSpawn: true });
@@ -2972,6 +2997,8 @@ export class Manager {
   }
 
   viewed(id: string, cwd: string): void {
+    // 点击查看：置顶顺延 15 分钟
+    this.pins?.touch(id);
     if (this.dots.viewed(id)) this.changed(normalizeDir(cwd));
   }
 
@@ -2990,6 +3017,9 @@ export class Manager {
     this.forks?.set(res.sessionId, dir, id);
     this.profiles.bind(res.sessionId, srcProfileId);
     if (this.accounts && srcAccountId) this.accounts.bind(res.sessionId, srcAccountId);
+    // 新开的分支会话自动置顶
+    this.cwdOf.set(res.sessionId, dir);
+    if (this.pins?.autoPin(res.sessionId, dir)) this.notifySidebar();
     this.changed(dir);
     return res;
   }
@@ -3076,6 +3106,7 @@ export class Manager {
     this.stops?.clear(id);
     this.dots?.clearInflight(id);
     this.dots?.setBackground(id, 0, 'delegate');
+    this.dots?.setAttention?.(id, false);
     this.queueStore?.delete(id);
     this.promptStore?.delete(id);
     void this.delegateRecord?.deleteSession(id);

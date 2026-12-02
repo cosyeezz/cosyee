@@ -143,6 +143,7 @@
 .cz-prail__dot { width: 7px; height: 7px; border-radius: 50%; }
 .cz-prail__dot--running { background: var(--dot-running); }
 .cz-prail__dot--unread { background: var(--dot-unread); }
+.cz-prail__dot--attention { background: var(--dot-attention); }
 .cz-prail__title {
   flex: 1 1 0;
   min-width: 0;

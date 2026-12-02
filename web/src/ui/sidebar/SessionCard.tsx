@@ -470,7 +470,7 @@ function SessionCardLayer({
 
   useEffect(() => {
     if (!snap.open || !activeTarget) return;
-    const running = activeTarget.kind === 'session' && activeTarget.dot === 'running';
+    const running = activeTarget.kind === 'session' && (activeTarget.dot === 'running' || activeTarget.dot === 'attention');
     const key = activeKey;
     const who = targetWho(activeTarget);
     const cached = peekSessionDetail(loader, key, running);
@@ -639,6 +639,7 @@ function formatModelFact(target: SessionCardTarget, d: SessionDetail | null): st
 
 function statusInfo(target: SessionCardTarget): { cls: string; text: string } {
   if (target.kind === 'deleted') return { cls: 'deleted', text: '已删除' };
+  if (target.dot === 'attention') return { cls: 'attention', text: '需要你处理' };
   if (target.dot === 'running') return { cls: 'running', text: '执行中' };
   if (target.dot === 'unread') return { cls: 'unread', text: '已完成，未查看' };
   return { cls: 'idle', text: '空闲' };
@@ -646,7 +647,7 @@ function statusInfo(target: SessionCardTarget): { cls: string; text: string } {
 
 function pinText(pinned: PinKind | null): string | null {
   if (pinned === 'manual') return '已置顶';
-  if (pinned === 'auto') return '执行中自动置顶';
+  if (pinned === 'auto') return '自动置顶';
   return null;
 }
 

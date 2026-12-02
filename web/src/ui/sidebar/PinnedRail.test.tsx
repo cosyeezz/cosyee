@@ -49,6 +49,11 @@ describe('PinnedRail', () => {
     expect(el.querySelectorAll('button')).toHaveLength(3);
   });
 
+  it('需要处理（提问 / 计划审阅）显示橙点', () => {
+    const el = render({ pinned: [pin('x', '确认计划', 'attention')] });
+    expect(el.querySelector('.cz-prail__dot--attention')).not.toBeNull();
+  });
+
   it('点击切换会话', () => {
     const onSelectSession = vi.fn();
     const el = render({ onSelectSession });

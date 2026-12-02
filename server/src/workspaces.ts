@@ -15,7 +15,7 @@ export interface PersistedState {
   defaults: SessionConfig | null;
   /** 手动置顶：会话 id -> 所属工作空间与置顶时间；一直保留到取消置顶 */
   pinned: Record<string, { cwd: string; pinnedAt: number }>;
-  /** 自动置顶：执行中的会话自动置顶；at = 最近一次处于执行中 / 停止的时间，停止后空闲满 30 分钟失效 */
+  /** 自动置顶：新会话 / 有状态点（橙 / 绿 / 蓝）的会话自动置顶；at = 最近一次状态消失 / 查看 / 活动的时间，无状态后空闲满 15 分钟失效 */
   autoPinned: Record<string, { cwd: string; at: number }>;
   /** 已删除（软删除）：会话记录文件原样保留，只是从列表隐藏；title 为删除时的快照 */
   deleted: Record<string, { cwd: string; title: string; deletedAt: number }>;

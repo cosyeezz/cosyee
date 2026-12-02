@@ -61,6 +61,7 @@
   --accent: #4a90e2;
   --dot-running: #3ddc97;
   --dot-unread: #4a9eff;
+  --dot-attention: #ff8a3d;
   --danger: #ff5d5d;
   --warn: #f5a524;
   --new-chat: #ff8c42;
@@ -110,6 +111,7 @@
   --accent: #2f6fd1;
   --dot-running: #0f9d63;
   --dot-unread: #2f6fd1;
+  --dot-attention: #e2620f;
   --danger: #dc2f3f;
   --warn: #c77d0a;
   --new-chat: #d9601a;

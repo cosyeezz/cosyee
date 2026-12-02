@@ -220,7 +220,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const delegateRecord = new DelegateRecorder(path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'delegates'));
   // Pins 的到期回调需要 manager，manager 又需要 pins：用闭包延后取
   let notifySidebar: () => void = () => {};
-  const pins = new Pins(store, { onExpire: () => notifySidebar() });
+  // 有状态点（橙 / 绿 / 蓝）的会话自动置顶一直保留，状态消失后空闲 15 分钟才回到工作空间
+  const pins = new Pins(store, { onExpire: () => notifySidebar(), hasStatus: (id) => dots.dot(id) !== null });
   const stops = new StopStore(store);
   const replies = new Replies(store);
   const trash = new Trash(store, dots, pins, undefined, stops);

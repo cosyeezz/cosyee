@@ -1,10 +1,12 @@
-// 置顶：手动置顶（一直保留到取消）+ 自动置顶（会话执行中自动置顶，停止后空闲满 30 分钟自动失效）。
+// 置顶：手动置顶（一直保留到取消）+ 自动置顶。
+// 自动置顶规则：新会话 / 开始执行 / 出现状态点（橙=需要处理、绿=执行中、蓝=已完成未看）时自动置顶，
+// 有状态点期间一直保留；状态点消失（看过了 / 处理完）后空闲满 15 分钟回到工作空间列表，期间查看或新操作会顺延 15 分钟。
 // 数据在 state.json 的 pinned / autoPinned 里；到期靠内部定时器 + onExpire 回调推送给前端，不需要刷新页面。
 import type { PinKind } from '@cosyee/shared';
 import { HttpError, type StateStore } from './workspaces.js';
 
-/** 自动置顶在会话停止后保留的时间 */
-export const AUTO_PIN_IDLE_MS = 30 * 60 * 1000;
+/** 自动置顶在会话没有状态点后保留的时间 */
+export const AUTO_PIN_IDLE_MS = 15 * 60 * 1000;
 /** setTimeout 的最大延迟（超过会立即触发） */
 const MAX_TIMER_MS = 2 ** 31 - 1;
 
@@ -13,6 +15,8 @@ export interface PinsOptions {
   idleMs?: number;
   /** 有自动置顶到期被清掉时调用（server.ts 里接到 manager.notifySidebar） */
   onExpire?: () => void;
+  /** 会话当前是否有状态点（server.ts 里接 DotState；服务重启后持久化的蓝点也据此保持置顶） */
+  hasStatus?: (id: string) => boolean;
 }
 
 export interface PinEntry {
@@ -25,7 +29,8 @@ export class Pins {
   private readonly now: () => number;
   private readonly idleMs: number;
   private readonly onExpire: () => void;
-  /** 当前执行中的会话（执行中的自动置顶永不过期） */
+  private readonly hasStatus: (id: string) => boolean;
+  /** 当前有状态点的会话（有状态期间自动置顶永不过期） */
   private readonly active = new Set<string>();
   private timer: NodeJS.Timeout | null = null;
 
@@ -33,35 +38,63 @@ export class Pins {
     this.now = opts.now ?? Date.now;
     this.idleMs = opts.idleMs ?? AUTO_PIN_IDLE_MS;
     this.onExpire = opts.onExpire ?? (() => {});
-    this.sweep(false);
+    this.hasStatus = opts.hasStatus ?? (() => false);
+    // 不在构造时立刻清理：等 manager 把重启前残留的待回应请求（橙点）登记完再按到期定时清
+    this.schedule();
   }
 
-  /** 会话「是否执行中」变化时调用（manager 的 onStatus）。返回置顶集合是否变化。 */
+  /** 会话「是否执行中」变化时调用（兼容旧调用，等价于 onStatus） */
   onRunning(id: string, cwd: string, running: boolean): boolean {
+    return this.onStatus(id, cwd, running);
+  }
+
+  /**
+   * 会话状态点出现 / 消失时调用（DotState.onChange）。返回置顶集合是否变化。
+   * 出现：自动置顶（手动置顶 / 已删除的除外；用户在有状态期间手动取消的，要等状态消失后下一次出现才回来）。
+   * 消失：从此刻起计 15 分钟。
+   */
+  onStatus(id: string, cwd: string | undefined, has: boolean): boolean {
     const st = this.store.state;
-    if (running) {
+    if (has) {
       const was = this.active.has(id);
       this.active.add(id);
       if (was) return false;
-      if (st.deleted[id]) return false;
-      // 手动置顶的不需要再加自动置顶；否则（含用户之前手动取消过的）开始执行就重新自动置顶
-      if (st.pinned[id]) return false;
+      if (st.deleted[id] || st.pinned[id]) return false;
+      const a = st.autoPinned[id];
+      if (a) {
+        a.at = this.now();
+        this.store.save();
+        this.schedule();
+        return false;
+      }
+      if (!cwd) return false;
       st.autoPinned[id] = { cwd, at: this.now() };
       this.store.save();
       this.schedule();
       return true;
     }
-    if (!this.active.delete(id)) return false;
+    this.active.delete(id);
     const a = st.autoPinned[id];
     if (a) {
-      a.at = this.now(); // 从停止的时刻开始计 30 分钟
+      a.at = this.now(); // 从状态消失的时刻开始计 15 分钟
       this.store.save();
     }
     this.schedule();
-    return false; // 停止瞬间置顶集合没有变（仍在置顶区）
+    return false; // 状态消失瞬间置顶集合没有变（仍在置顶区）
   }
 
-  /** 会话有新活动（比如一轮结束）时顺延自动置顶的到期时间 */
+  /** 新建会话（分支 / 新会话执行等）：自动置顶，空闲 15 分钟后回到工作空间 */
+  autoPin(id: string, cwd: string): boolean {
+    const st = this.store.state;
+    if (st.deleted[id] || st.pinned[id]) return false;
+    const existed = !!st.autoPinned[id];
+    st.autoPinned[id] = { cwd, at: this.now() };
+    this.store.save();
+    this.schedule();
+    return !existed;
+  }
+
+  /** 会话有新活动（查看 / 一轮结束 / 新操作）时顺延自动置顶的到期时间 */
   touch(id: string): void {
     const a = this.store.state.autoPinned[id];
     if (!a) return;
@@ -70,16 +103,21 @@ export class Pins {
     this.schedule();
   }
 
-  /** 会话当前是否在执行（自动置顶期间） */
+  /** 有状态点（执行中 / 需要处理 / 未读）的会话不会过期 */
+  private held(id: string): boolean {
+    return this.active.has(id) || this.hasStatus(id);
+  }
+
+  /** 会话当前是否有状态点（执行中等；置顶列表据此给还没落盘的新会话出占位行） */
   isRunning(id: string): boolean {
-    return this.active.has(id);
+    return this.held(id);
   }
 
   kind(id: string): PinKind | null {
     const st = this.store.state;
     if (st.pinned[id]) return 'manual';
     const a = st.autoPinned[id];
-    if (a && (this.active.has(id) || this.now() - a.at < this.idleMs)) return 'auto';
+    if (a && (this.held(id) || this.now() - a.at < this.idleMs)) return 'auto';
     return null;
   }
 
@@ -92,7 +130,7 @@ export class Pins {
     this.schedule();
   }
 
-  /** 取消置顶：手动与自动都清掉。执行中的会话取消后保持隐藏，直到它下一次开始执行。 */
+  /** 取消置顶：手动与自动都清掉。有状态点的会话取消后保持隐藏，直到状态消失后下一次出现。 */
   unpin(id: string): void {
     this.clear(id);
   }
@@ -125,7 +163,7 @@ export class Pins {
     const st = this.store.state;
     let changed = false;
     for (const [id, a] of Object.entries(st.autoPinned)) {
-      if (this.active.has(id)) continue;
+      if (this.held(id)) continue;
       if (this.now() - a.at >= this.idleMs) {
         delete st.autoPinned[id];
         changed = true;
@@ -145,7 +183,7 @@ export class Pins {
     this.timer = null;
     let earliest = Infinity;
     for (const [id, a] of Object.entries(this.store.state.autoPinned)) {
-      if (this.active.has(id)) continue;
+      if (this.held(id)) continue;
       earliest = Math.min(earliest, a.at + this.idleMs);
     }
     if (earliest === Infinity) return;

@@ -23,7 +23,7 @@ export interface PinnedRailProps {
   onSelectSession: (id: string) => void;
 }
 
-const STATUS: Record<'running' | 'unread', string> = { running: '执行中', unread: '有新回复' };
+const STATUS: Record<NonNullable<SessionSummary['dot']>, string> = { attention: '需要处理', running: '执行中', unread: '有新回复' };
 
 export function PinnedRail({ open, pinned, workspaces, currentSessionId, onSelectSession }: PinnedRailProps) {
   const ref = useRef<HTMLElement>(null);

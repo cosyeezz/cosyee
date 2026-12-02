@@ -114,6 +114,7 @@
 }
 .cz-scard__dot--running { background: var(--dot-running); }
 .cz-scard__dot--unread { background: var(--dot-unread); }
+.cz-scard__dot--attention { background: var(--dot-attention); }
 .cz-scard__dot--idle { background: var(--text-3); opacity: .55; }
 .cz-scard__dot--deleted { background: var(--danger); opacity: .7; }
 
