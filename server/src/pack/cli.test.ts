@@ -4,6 +4,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { defaultAgentApiFile } from '../agentApiCli.js';
 import { packAgentRoutes } from './api.js';
 import { ensurePackPlugin, packCliSource, packWrapperScript } from './cli.js';
 import type { PackJob, PackManager } from './manager.js';
@@ -77,7 +78,12 @@ describe('包装脚本与插件目录', () => {
     const wrapper = posix(path.join(pluginDir, 'bin', 'cosyee-offices'));
     expect(fs.readFileSync(path.join(pluginDir, 'bin', 'cosyee-offices.mjs'), 'utf8')).toBe(packCliSource('offices'));
     expect(fs.readFileSync(path.join(pluginDir, 'bin', 'cosyee-offices'), 'utf8')).toBe(
-      packWrapperScript({ nodeBin: posix(process.execPath), cliScript: `${wrapper}.mjs`, isElectron: false }),
+      packWrapperScript({
+        nodeBin: posix(process.execPath),
+        cliScript: `${wrapper}.mjs`,
+        isElectron: false,
+        agentApiFile: posix(defaultAgentApiFile()),
+      }),
     );
     expect(JSON.parse(fs.readFileSync(path.join(pluginDir, '.claude-plugin', 'plugin.json'), 'utf8')).name).toBe('cosyee');
     const skill = fs.readFileSync(path.join(pluginDir, 'skills', 'offices', 'SKILL.md'), 'utf8');

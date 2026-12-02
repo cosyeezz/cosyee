@@ -115,50 +115,75 @@ export const FALLBACK_TUNING_DEFAULTS = {
 export const DELEGATE_ROLE_PROMPT =
   '你是被上级会话委派的子代理（subagent / 执行者），不是主会话，也不是编排者。请直接使用现有工具完成分配的任务。';
 
-/** 读取本机 API 地址与令牌：环境变量优先，缺失时读 ~/.cosyee/agent-api.json */
-export function loadAgentApi(env = process.env, homedir = os.homedir()) {
-  let url = (env.COSYEE_API_URL || '').trim();
-  let tok = (env.COSYEE_AGENT_TOKEN || '').trim();
-  if (!url || !tok) {
-    const candidates = [
-      path.join(homedir, '.cosyee', 'agent-api.json'),
-      ...(env.USERPROFILE && env.USERPROFILE !== homedir
-        ? [path.join(env.USERPROFILE, '.cosyee', 'agent-api.json')]
-        : []),
-    ];
-    for (const file of candidates) {
-      try {
-        const raw = fs.readFileSync(file, 'utf8');
-        const data = JSON.parse(raw);
-        if (!url && typeof data?.url === 'string') url = data.url.trim();
-        if (!tok && typeof data?.token === 'string') tok = data.token.trim();
-        if (url && tok) break;
-      } catch {
-        // 文件不存在或损坏，继续尝试下一个位置
-      }
+/** 从本机 agent-api.json 读取地址与令牌（优先 COSYEE_AGENT_API_FILE，其次 COSYEE_HOME / homedir / USERPROFILE） */
+export function readAgentApiFile(env = process.env, homedir = os.homedir()) {
+  const candidates = [];
+  const explicit = (env.COSYEE_AGENT_API_FILE || '').trim();
+  if (explicit) candidates.push(explicit);
+  const dataHome = (env.COSYEE_HOME || '').trim();
+  if (dataHome) candidates.push(path.join(dataHome, 'agent-api.json'));
+  if (homedir) candidates.push(path.join(homedir, '.cosyee', 'agent-api.json'));
+  const up = (env.USERPROFILE || '').trim();
+  if (up && up !== homedir) candidates.push(path.join(up, '.cosyee', 'agent-api.json'));
+  let url = '';
+  let token = '';
+  for (const file of candidates) {
+    try {
+      const raw = fs.readFileSync(file, 'utf8');
+      const data = JSON.parse(raw);
+      if (!url && typeof data?.url === 'string') url = data.url.trim().replace(/\/+$/, '');
+      if (!token && typeof data?.token === 'string') token = data.token.trim();
+      if (url && token) break;
+    } catch {
+      // 文件不存在或损坏，继续尝试下一个位置
     }
   }
-  return { apiUrl: url.replace(/\/+$/, ''), token: tok };
+  return { apiUrl: url, token };
+}
+
+/** 读取本机 API 地址与令牌：环境变量优先，缺失时读 agent-api.json */
+export function loadAgentApi(env = process.env, homedir = os.homedir()) {
+  const envUrl = (env.COSYEE_API_URL || '').trim().replace(/\/+$/, '');
+  const envTok = (env.COSYEE_AGENT_TOKEN || '').trim();
+  let apiUrl = envUrl;
+  let token = envTok;
+  if (!apiUrl || !token) {
+    const file = readAgentApiFile(env, homedir);
+    if (!apiUrl) apiUrl = file.apiUrl;
+    if (!token) token = file.token;
+  }
+  return { apiUrl, token, tokenFromEnv: Boolean(envTok) };
 }
 
 /** 调用本机代理 API；返回解析后的 JSON */
 export async function callAgentApi(method, pathname, body) {
-  const { apiUrl, token } = loadAgentApi();
-  if (!apiUrl || !token) {
-    throw new Error('未找到本机服务配置（~/.cosyee/agent-api.json），且未设置 COSYEE_API_URL / COSYEE_AGENT_TOKEN');
+  const api = loadAgentApi();
+  if (!api.apiUrl || !api.token) {
+    throw new Error('未找到本机服务配置（agent-api.json），且未设置 COSYEE_API_URL / COSYEE_AGENT_TOKEN');
   }
-  const headers = {
-    'x-cosyee-agent-token': token,
-    accept: 'application/json',
+  const bodyText = body !== undefined ? JSON.stringify(body) : undefined;
+  const makeInit = (tok) => {
+    const headers = {
+      'x-cosyee-agent-token': tok,
+      accept: 'application/json',
+    };
+    const init = { method, headers };
+    if (bodyText !== undefined) {
+      headers['content-type'] = 'application/json';
+      init.body = bodyText;
+    }
+    return init;
   };
-  const init = { method, headers };
-  if (body !== undefined) {
-    headers['content-type'] = 'application/json';
-    init.body = JSON.stringify(body);
-  }
   let res;
   try {
-    res = await fetch(apiUrl + pathname, init);
+    res = await fetch(api.apiUrl + pathname, makeInit(api.token));
+    if ((res.status === 401 || res.status === 403) && api.tokenFromEnv) {
+      const fresh = readAgentApiFile();
+      if (fresh.apiUrl && fresh.token && (fresh.apiUrl !== api.apiUrl || fresh.token !== api.token)) {
+        await res.body?.cancel?.().catch(() => {});
+        res = await fetch(fresh.apiUrl + pathname, makeInit(fresh.token));
+      }
+    }
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     throw new Error(`无法连接本地服务：${msg}`);

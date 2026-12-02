@@ -4,6 +4,7 @@
 //   skills/video/SKILL.md  中文使用指南（本地视频、主流平台链接/分享文案、安全与限流规则）
 import fs from 'node:fs';
 import path from 'node:path';
+import { agentApiCliHelperSource, agentApiFileExportLine, defaultAgentApiFile } from '../agentApiCli.js';
 import { PLUGIN_NAME, shq } from '../browser/skill.js';
 import { fillTemplate, readSkillAsset, renderSkillDir, writeIfChanged } from '../skillAssets.js';
 
@@ -20,6 +21,8 @@ export interface VideoPluginOptions {
   isElectron?: boolean;
   /** 仅源码模式：追加到 SKILL.md 末尾的自我优化复盘段落 */
   evolveFooter?: string;
+  /** agent-api.json 绝对路径覆盖（默认取 cosyeeHome()/agent-api.json，传 null 不写入） */
+  agentApiFile?: string | null;
 }
 
 /** 写进脚本 / 文档里的路径：Windows 上换成正斜杠（Git Bash 认） */
@@ -27,15 +30,21 @@ const posixPath = (p: string, platform: NodeJS.Platform): string =>
   platform === 'win32' ? p.replace(/\\/g, '/') : p;
 
 /** POSIX sh 包装脚本 */
-export function videoWrapperScript(opts: { nodeBin: string; cliScript: string; isElectron: boolean }): string {
+export function videoWrapperScript(opts: {
+  nodeBin: string;
+  cliScript: string;
+  isElectron: boolean;
+  agentApiFile?: string | null;
+}): string {
   const electronLine = opts.isElectron ? 'export ELECTRON_RUN_AS_NODE=1\n' : '';
+  const apiFileLine = agentApiFileExportLine(opts.agentApiFile);
   return `#!/bin/sh
 # 自动生成，每次启动会话时刷新，不要手改。
-${electronLine}exec ${shq(opts.nodeBin)} ${shq(opts.cliScript)} "$@"
+${electronLine}${apiFileLine}exec ${shq(opts.nodeBin)} ${shq(opts.cliScript)} "$@"
 `;
 }
 
-/** 零依赖 CLI（cosyee-video.mjs）：优先读 COSYEE_API_URL / COSYEE_AGENT_TOKEN，缺失时回退读 ~/.cosyee/agent-api.json */
+/** 零依赖 CLI（cosyee-video.mjs）：优先读 COSYEE_API_URL / COSYEE_AGENT_TOKEN，缺失或 401/403 时回退读 agent-api.json */
 export function videoCliSource(): string {
   return `#!/usr/bin/env node
 // 视频理解 CLI（自动生成，零依赖）
@@ -43,23 +52,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-function loadAgentApi() {
-  let url = (process.env.COSYEE_API_URL || '').trim();
-  let tok = (process.env.COSYEE_AGENT_TOKEN || '').trim();
-  if (!url || !tok) {
-    try {
-      const raw = fs.readFileSync(path.join(os.homedir(), '.cosyee', 'agent-api.json'), 'utf8');
-      const data = JSON.parse(raw);
-      if (!url && typeof data?.url === 'string') url = data.url.trim();
-      if (!tok && typeof data?.token === 'string') tok = data.token.trim();
-    } catch {
-      // 文件不存在或损坏，交给下方统一报错
-    }
-  }
-  return { apiUrl: url.replace(/\\/+$/, ''), token: tok };
-}
+${agentApiCliHelperSource()}
 
-const { apiUrl, token } = loadAgentApi();
+const api = loadAgentApi();
 const sessionId = (process.env.COSYEE_SESSION_ID || '').trim() || undefined;
 
 const MAX_WAIT_MS = 8 * 60 * 1000;
@@ -93,23 +88,26 @@ function usage(exitCode = 0) {
 
 if (!cmd || cmd === '-h' || cmd === '--help') usage(cmd ? 0 : 2);
 
-if (!apiUrl || !token) {
+if (!api.apiUrl || !api.token) {
   fail('INTERNAL', '未找到本机服务（agent-api.json），也未设置 COSYEE_API_URL / COSYEE_AGENT_TOKEN。');
 }
 
 async function callApi(method, pathname, body) {
+  const bodyText = body !== undefined ? JSON.stringify(body) : undefined;
   let res;
   try {
-    const headers = {
-      'x-cosyee-agent-token': token,
-      accept: 'application/json',
-    };
-    const init = { method, headers };
-    if (body !== undefined) {
-      headers['content-type'] = 'application/json';
-      init.body = JSON.stringify(body);
-    }
-    res = await fetch(apiUrl + pathname, init);
+    res = await fetchAgentApi(api, pathname, (tok) => {
+      const headers = {
+        'x-cosyee-agent-token': tok,
+        accept: 'application/json',
+      };
+      const init = { method, headers };
+      if (bodyText !== undefined) {
+        headers['content-type'] = 'application/json';
+        init.body = bodyText;
+      }
+      return init;
+    });
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     fail('NETWORK', \`无法连接本地服务：\${msg}\`);
@@ -345,11 +343,13 @@ export function ensureVideoPlugin(o: VideoPluginOptions): string {
 
   const cliScript = path.join(o.pluginDir, 'bin', 'cosyee-video.mjs');
   const wrapper = path.join(o.pluginDir, 'bin', 'cosyee-video');
+  const rawApiFile = o.agentApiFile !== undefined ? o.agentApiFile : defaultAgentApiFile();
+  const agentApiFile = rawApiFile ? posixPath(rawApiFile, platform) : null;
 
   writeIfChanged(cliScript, videoCliSource(), 0o644);
   writeIfChanged(
     wrapper,
-    videoWrapperScript({ nodeBin, cliScript: posixPath(cliScript, platform), isElectron }),
+    videoWrapperScript({ nodeBin, cliScript: posixPath(cliScript, platform), isElectron, agentApiFile }),
     0o755,
   );
 

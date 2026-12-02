@@ -4,6 +4,7 @@
 //   skills/2fa/SKILL.md    中文使用指南（首次配置、取码、配合内置浏览器自动填码、同步/恢复、安全规则）
 import fs from 'node:fs';
 import path from 'node:path';
+import { agentApiCliHelperSource, agentApiFileExportLine, defaultAgentApiFile } from '../agentApiCli.js';
 import { PLUGIN_NAME, shq } from '../browser/skill.js';
 import { ghLoginHint, usableGhPath } from '../gh/hints.js';
 import type { ResolveGhOptions } from '../gh/locate.js';
@@ -24,6 +25,8 @@ export interface TwoFaPluginOptions {
   gh?: ResolveGhOptions;
   /** 仅源码模式：追加到 SKILL.md 末尾的自我优化复盘段落 */
   evolveFooter?: string;
+  /** agent-api.json 绝对路径覆盖（默认取 cosyeeHome()/agent-api.json，传 null 不写入） */
+  agentApiFile?: string | null;
 }
 
 /** 写进脚本 / 文档里的路径：Windows 上换成正斜杠（Git Bash 认） */
@@ -31,15 +34,21 @@ const posixPath = (p: string, platform: NodeJS.Platform): string =>
   platform === 'win32' ? p.replace(/\\/g, '/') : p;
 
 /** POSIX sh 包装脚本：Windows 上 Claude 的 Bash 工具是 Git Bash */
-export function twoFaWrapperScript(opts: { nodeBin: string; cliScript: string; isElectron: boolean }): string {
+export function twoFaWrapperScript(opts: {
+  nodeBin: string;
+  cliScript: string;
+  isElectron: boolean;
+  agentApiFile?: string | null;
+}): string {
   const electronLine = opts.isElectron ? 'export ELECTRON_RUN_AS_NODE=1\n' : '';
+  const apiFileLine = agentApiFileExportLine(opts.agentApiFile);
   return `#!/bin/sh
 # 自动生成，每次启动会话时刷新，不要手改。
-${electronLine}exec ${shq(opts.nodeBin)} ${shq(opts.cliScript)} "$@"
+${electronLine}${apiFileLine}exec ${shq(opts.nodeBin)} ${shq(opts.cliScript)} "$@"
 `;
 }
 
-/** 零依赖 CLI（cosyee-2fa.mjs）：优先读 COSYEE_API_URL / COSYEE_AGENT_TOKEN，缺失时回退读 ~/.cosyee/agent-api.json */
+/** 零依赖 CLI（cosyee-2fa.mjs）：优先读 COSYEE_API_URL / COSYEE_AGENT_TOKEN，缺失或 401/403 时回退读 agent-api.json */
 export function twoFaCliSource(): string {
   return `#!/usr/bin/env node
 // 2FA CLI（自动生成，零依赖）
@@ -47,23 +56,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-function loadAgentApi() {
-  let url = (process.env.COSYEE_API_URL || '').trim();
-  let tok = (process.env.COSYEE_AGENT_TOKEN || '').trim();
-  if (!url || !tok) {
-    try {
-      const raw = fs.readFileSync(path.join(os.homedir(), '.cosyee', 'agent-api.json'), 'utf8');
-      const data = JSON.parse(raw);
-      if (!url && typeof data?.url === 'string') url = data.url.trim();
-      if (!tok && typeof data?.token === 'string') tok = data.token.trim();
-    } catch {
-      // 文件不存在或损坏，交给下方统一报错
-    }
-  }
-  return { apiUrl: url.replace(/\\/+$/, ''), token: tok };
-}
+${agentApiCliHelperSource()}
 
-const { apiUrl, token } = loadAgentApi();
+const api = loadAgentApi();
 
 const args = process.argv.slice(2);
 let jsonOut = false;
@@ -90,7 +85,7 @@ function usage(exitCode = 0) {
 const cmd = rest[0];
 if (!cmd || cmd === '-h' || cmd === '--help') usage(cmd ? 0 : 2);
 
-if (!apiUrl || !token) {
+if (!api.apiUrl || !api.token) {
   process.stderr.write('未找到本机服务（agent-api.json），也未设置 COSYEE_API_URL / COSYEE_AGENT_TOKEN。\\n');
   process.exit(2);
 }
@@ -98,16 +93,16 @@ if (!apiUrl || !token) {
 async function callApi(method, pathname) {
   let res;
   try {
-    res = await fetch(apiUrl + pathname, {
+    res = await fetchAgentApi(api, pathname, (tok) => ({
       method,
       headers: {
-        'x-cosyee-agent-token': token,
+        'x-cosyee-agent-token': tok,
         'accept': 'application/json',
       },
-    });
+    }));
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
-    process.stderr.write(\`无法连接本地服务（\${apiUrl}）：\${msg}\\n\`);
+    process.stderr.write(\`无法连接本地服务（\${api.apiUrl}）：\${msg}\\n\`);
     process.exit(1);
   }
   const text = await res.text();
@@ -289,11 +284,13 @@ export function ensureTwoFaPlugin(o: TwoFaPluginOptions): string {
 
   const cliScript = path.join(o.pluginDir, 'bin', 'cosyee-2fa.mjs');
   const wrapper = path.join(o.pluginDir, 'bin', 'cosyee-2fa');
+  const rawApiFile = o.agentApiFile !== undefined ? o.agentApiFile : defaultAgentApiFile();
+  const agentApiFile = rawApiFile ? posixPath(rawApiFile, platform) : null;
 
   writeIfChanged(cliScript, twoFaCliSource(), 0o644);
   writeIfChanged(
     wrapper,
-    twoFaWrapperScript({ nodeBin, cliScript: posixPath(cliScript, platform), isElectron }),
+    twoFaWrapperScript({ nodeBin, cliScript: posixPath(cliScript, platform), isElectron, agentApiFile }),
     0o755,
   );
 

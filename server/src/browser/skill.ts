@@ -7,6 +7,7 @@
 // 每次启动 claude 进程时调用，内容没变不重写。包装脚本是 POSIX sh（Windows 上 Claude 的 Bash 工具是 Git Bash）。
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
+import { agentApiFileExportLine, defaultAgentApiFile } from '../agentApiCli.js';
 import type { BrowserInstall } from './install.js';
 import { fillTemplate, readSkillAsset, renderSkillDir, writeIfChanged } from '../skillAssets.js';
 
@@ -22,6 +23,8 @@ export interface BrowserPluginOptions {
   platform?: NodeJS.Platform;
   /** 仅源码模式：追加到 SKILL.md 末尾的自我优化复盘段落 */
   evolveFooter?: string;
+  /** agent-api.json 绝对路径覆盖（默认取 cosyeeHome()/agent-api.json，传 null 不写入） */
+  agentApiFile?: string | null;
 }
 
 /**
@@ -135,10 +138,13 @@ export interface WrapperPaths {
   bin: string | null;
   dataDir: string;
   skillsDir: string;
+  /** agent-api.json 绝对路径（未传或 null 时不导出） */
+  agentApiFile?: string | null;
 }
 
 /** 包装脚本。启动参数必须和 BrowserSession.launchArgs 一致，否则 agent-browser 会重启浏览器、面板断开 */
 export function wrapperScript(p: WrapperPaths): string {
+  const apiFileLine = agentApiFileExportLine(p.agentApiFile);
   return `#!/bin/sh
 # 自动生成，每次启动会话时覆盖，不要手改。
 # 用内置浏览器（和浏览器面板里显示的是同一个 Chrome）执行 agent-browser 命令。
@@ -151,7 +157,7 @@ BIN=${p.bin ? shq(p.bin) : "''"}
 DATA=${shq(p.dataDir)}
 SKILLS=${shq(p.skillsDir)}
 ARGS=${shq(CHROME_ARGS)}
-
+${apiFileLine}
 if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
   echo "内置浏览器还没有安装：请用户在浏览器面板（Mac ⇧⌘P / Windows Ctrl+Shift+P）里点「安装」。" >&2
   exit 3
@@ -172,9 +178,17 @@ case "$1" in
     else echo '{ "profiles": [ { "id": "default", "name": "默认" } ] }'; fi
     exit 0 ;;
   sites)
-    if [ -z "\${COSYEE_API_URL:-}" ] || [ -z "\${COSYEE_AGENT_TOKEN:-}" ]; then
+    _TOK_FROM_ENV=0
+    [ -n "\${COSYEE_AGENT_TOKEN:-}" ] && _TOK_FROM_ENV=1
+    _read_api_file() {
       _API_FILE=
-      if [ -n "\${HOME:-}" ] && [ -f "$HOME/.cosyee/agent-api.json" ]; then
+      _FILE_URL=
+      _FILE_TOK=
+      if [ -n "\${COSYEE_AGENT_API_FILE:-}" ] && [ -f "$COSYEE_AGENT_API_FILE" ]; then
+        _API_FILE="$COSYEE_AGENT_API_FILE"
+      elif [ -n "\${COSYEE_HOME:-}" ] && [ -f "$COSYEE_HOME/agent-api.json" ]; then
+        _API_FILE="$COSYEE_HOME/agent-api.json"
+      elif [ -n "\${HOME:-}" ] && [ -f "$HOME/.cosyee/agent-api.json" ]; then
         _API_FILE="$HOME/.cosyee/agent-api.json"
       elif [ -n "\${USERPROFILE:-}" ] && [ -f "$USERPROFILE/.cosyee/agent-api.json" ]; then
         _API_FILE="$USERPROFILE/.cosyee/agent-api.json"
@@ -182,12 +196,15 @@ case "$1" in
       if [ -n "$_API_FILE" ] && command -v node >/dev/null 2>&1; then
         _API_INFO=$(node -e 'try{const d=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.stdout.write((typeof d.url==="string"?d.url.trim():"")+"\\n"+(typeof d.token==="string"?d.token.trim():"")+"\\n")}catch{}' "$_API_FILE" 2>/dev/null)
         if [ -n "$_API_INFO" ]; then
-          _API_URL=$(printf '%s\\n' "$_API_INFO" | sed -n '1p')
-          _API_TOK=$(printf '%s\\n' "$_API_INFO" | sed -n '2p')
-          [ -z "\${COSYEE_API_URL:-}" ] && [ -n "$_API_URL" ] && COSYEE_API_URL=$_API_URL
-          [ -z "\${COSYEE_AGENT_TOKEN:-}" ] && [ -n "$_API_TOK" ] && COSYEE_AGENT_TOKEN=$_API_TOK
+          _FILE_URL=$(printf '%s\\n' "$_API_INFO" | sed -n '1p')
+          _FILE_TOK=$(printf '%s\\n' "$_API_INFO" | sed -n '2p')
         fi
       fi
+    }
+    if [ -z "\${COSYEE_API_URL:-}" ] || [ -z "\${COSYEE_AGENT_TOKEN:-}" ]; then
+      _read_api_file
+      [ -z "\${COSYEE_API_URL:-}" ] && [ -n "$_FILE_URL" ] && COSYEE_API_URL=$_FILE_URL
+      [ -z "\${COSYEE_AGENT_TOKEN:-}" ] && [ -n "$_FILE_TOK" ] && COSYEE_AGENT_TOKEN=$_FILE_TOK
     fi
     if [ -z "\${COSYEE_API_URL:-}" ] || [ -z "\${COSYEE_AGENT_TOKEN:-}" ]; then
       echo "未找到本机服务（agent-api.json），也未设置 COSYEE_API_URL / COSYEE_AGENT_TOKEN。" >&2; exit 2
@@ -197,7 +214,9 @@ case "$1" in
     fi
     API_BASE=\${COSYEE_API_URL%/}
     shift
+    _MODE=
     if [ "$1" = block ]; then
+      _MODE=block
       shift
       PLAT=$1
       [ -n "$PLAT" ] || { echo "用法：cosyee-browser sites block <平台> <原因…>" >&2; exit 2; }
@@ -206,20 +225,45 @@ case "$1" in
       [ -n "$REASON" ] || { echo "请提供触发风控的原因：cosyee-browser sites block <平台> <原因…>" >&2; exit 2; }
       ESC_PLAT=$( { printf '%s' "$PLAT" | tr '\\r\\n\\t' '   '; printf '\\n'; } | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g' )
       ESC_REASON=$( { printf '%s' "$REASON" | tr '\\r\\n\\t' '   '; printf '\\n'; } | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g' )
-      printf '{"platform":"%s","reason":"%s"}' "$ESC_PLAT" "$ESC_REASON" | curl -fsS -X POST \\
-        -H "x-cosyee-agent-token: $COSYEE_AGENT_TOKEN" \\
-        -H 'content-type: application/json' \\
-        --data-binary @- \\
-        "$API_BASE/api/browser/agent/sites/block"
-      exit $?
     elif [ $# -eq 0 ]; then
-      exec curl -fsS -G \\
-        --data-urlencode "profile=$PROFILE" \\
-        -H "x-cosyee-agent-token: $COSYEE_AGENT_TOKEN" \\
-        "$API_BASE/api/browser/agent/sites"
+      _MODE=list
     else
       echo "用法：cosyee-browser [--profile <身份 id>] sites | cosyee-browser sites block <平台> <原因…>" >&2; exit 2
-    fi ;;
+    fi
+    _TMP_BODY=$(mktemp 2>/dev/null || printf '%s' "\${TMPDIR:-/tmp}/cosyee-browser-$$.out")
+    _run_sites_req() {
+      if [ "$_MODE" = block ]; then
+        _HTTP_CODE=$(printf '{"platform":"%s","reason":"%s"}' "$ESC_PLAT" "$ESC_REASON" | curl -sS -o "$_TMP_BODY" -w '%{http_code}' -X POST \\
+          -H "x-cosyee-agent-token: $COSYEE_AGENT_TOKEN" \\
+          -H 'content-type: application/json' \\
+          --data-binary @- \\
+          "$API_BASE/api/browser/agent/sites/block")
+      else
+        _HTTP_CODE=$(curl -sS -o "$_TMP_BODY" -w '%{http_code}' -G \\
+          --data-urlencode "profile=$PROFILE" \\
+          -H "x-cosyee-agent-token: $COSYEE_AGENT_TOKEN" \\
+          "$API_BASE/api/browser/agent/sites")
+      fi
+      _CURL_RC=$?
+    }
+    _run_sites_req
+    if [ "$_CURL_RC" -eq 0 ] && [ "$_TOK_FROM_ENV" -eq 1 ] && { [ "$_HTTP_CODE" = 401 ] || [ "$_HTTP_CODE" = 403 ]; }; then
+      _read_api_file
+      _FILE_BASE=\${_FILE_URL%/}
+      if [ -n "$_FILE_BASE" ] && [ -n "$_FILE_TOK" ] && { [ "$_FILE_BASE" != "$API_BASE" ] || [ "$_FILE_TOK" != "$COSYEE_AGENT_TOKEN" ]; }; then
+        API_BASE=$_FILE_BASE
+        COSYEE_AGENT_TOKEN=$_FILE_TOK
+        _run_sites_req
+      fi
+    fi
+    if [ "$_CURL_RC" -ne 0 ]; then
+      rm -f "$_TMP_BODY"
+      exit "$_CURL_RC"
+    fi
+    case "$_HTTP_CODE" in
+      2??) cat "$_TMP_BODY"; rm -f "$_TMP_BODY"; exit 0 ;;
+      *) cat "$_TMP_BODY" >&2; rm -f "$_TMP_BODY"; exit 22 ;;
+    esac ;;
   skills) exec "$BIN" "$@" ;;
   close|quit|exit)
     echo "不要关闭内置浏览器：用户正在浏览器面板里看着它。用完留着即可（空闲 1 小时自动退出）。" >&2; exit 2 ;;
@@ -285,12 +329,15 @@ export function ensureBrowserPlugin(o: BrowserPluginOptions): string {
   const platform = o.platform ?? process.platform;
   const wrapper = path.join(o.pluginDir, 'bin', 'cosyee-browser');
   const bin = o.install.binPath();
+  const rawApiFile = o.agentApiFile !== undefined ? o.agentApiFile : defaultAgentApiFile();
+  const agentApiFile = rawApiFile ? posixPath(rawApiFile, platform) : null;
   writeIfChanged(
     wrapper,
     wrapperScript({
       bin: bin ? posixPath(bin, platform) : null,
       dataDir: posixPath(o.dataDir, platform),
       skillsDir: posixPath(o.install.skillsDir(), platform),
+      agentApiFile,
     }),
     0o755,
   );

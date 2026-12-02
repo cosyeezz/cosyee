@@ -4,6 +4,7 @@
 //   skills/<包>/SKILL.md   入口 skill（子 skill 另在 packs/<包>/ 下，由 PackManager 下载）
 import fs from 'node:fs';
 import path from 'node:path';
+import { agentApiCliHelperSource, agentApiFileExportLine, defaultAgentApiFile } from '../agentApiCli.js';
 import { PLUGIN_NAME, shq } from '../browser/skill.js';
 import { renderSkillDir, writeIfChanged } from '../skillAssets.js';
 
@@ -33,23 +34,9 @@ const POLL_WAIT_MS = 10000;
 const HEARTBEAT_MS = 30000;
 const DRAINING_NOTICE = '已开始排空与重启，本轮将结束，重启后会自动续接。';
 
-function loadAgentApi() {
-  let url = (process.env.COSYEE_API_URL || '').trim();
-  let tok = (process.env.COSYEE_AGENT_TOKEN || '').trim();
-  if (!url || !tok) {
-    try {
-      const raw = fs.readFileSync(path.join(os.homedir(), '.cosyee', 'agent-api.json'), 'utf8');
-      const data = JSON.parse(raw);
-      if (!url && typeof data?.url === 'string') url = data.url.trim();
-      if (!tok && typeof data?.token === 'string') tok = data.token.trim();
-    } catch {
-      // 文件不存在或损坏，交给下方统一报错
-    }
-  }
-  return { apiUrl: url.replace(/\/+$/, ''), token: tok };
-}
+__AGENT_API_HELPER__
 
-const { apiUrl, token } = loadAgentApi();
+const api = loadAgentApi();
 
 const args = process.argv.slice(2);
 const cmd = args[0];
@@ -89,22 +76,25 @@ function usage(exitCode) {
 }
 
 async function callApi(method, pathname, body) {
-  if (!apiUrl || !token) {
+  if (!api.apiUrl || !api.token) {
     fail('INTERNAL', '未找到本机服务（agent-api.json），也未设置 COSYEE_API_URL / COSYEE_AGENT_TOKEN。');
   }
+  const bodyText = body !== undefined ? JSON.stringify(body) : undefined;
   let res;
   let text;
   try {
-    const headers = {
-      'x-cosyee-agent-token': token,
-      accept: 'application/json',
-    };
-    const init = { method, headers };
-    if (body !== undefined) {
-      headers['content-type'] = 'application/json';
-      init.body = JSON.stringify(body);
-    }
-    res = await fetch(apiUrl + '/api/' + PACK + '/agent/' + pathname, init);
+    res = await fetchAgentApi(api, '/api/' + PACK + '/agent/' + pathname, (tok) => {
+      const headers = {
+        'x-cosyee-agent-token': tok,
+        accept: 'application/json',
+      };
+      const init = { method, headers };
+      if (bodyText !== undefined) {
+        headers['content-type'] = 'application/json';
+        init.body = bodyText;
+      }
+      return init;
+    });
     text = await res.text();
   } catch (e) {
     fail('NETWORK', '无法连接本地服务：' + (e instanceof Error ? e.message : String(e)));
@@ -356,7 +346,7 @@ async function runCommand() {
 // 编译可能耗时几分钟：用 http/https 直连，避开 fetch 默认 5 分钟 headersTimeout，单独放宽到 20 分钟
 function postRebuild(body) {
   return new Promise((resolve, reject) => {
-    const target = new URL(apiUrl + '/api/' + PACK + '/agent/rebuild');
+    const target = new URL(api.apiUrl + '/api/' + PACK + '/agent/rebuild');
     const mod = target.protocol === 'https:' ? https : http;
     const payload = Buffer.from(JSON.stringify(body), 'utf8');
     let settled = false;
@@ -371,7 +361,7 @@ function postRebuild(body) {
       {
         method: 'POST',
         headers: {
-          'x-cosyee-agent-token': token,
+          'x-cosyee-agent-token': api.token,
           accept: 'application/json',
           'content-type': 'application/json',
           'content-length': String(payload.length),
@@ -417,15 +407,25 @@ function postRebuild(body) {
 }
 
 async function rebuildCommand() {
-  if (!apiUrl || !token) {
+  if (!api.apiUrl || !api.token) {
     fail('INTERNAL', '未找到本机服务（agent-api.json），也未设置 COSYEE_API_URL / COSYEE_AGENT_TOKEN。');
   }
+  const body = {
+    sessionId: process.env.COSYEE_SESSION_ID || undefined,
+    cwd: process.cwd(),
+  };
   let res;
   try {
-    res = await postRebuild({
-      sessionId: process.env.COSYEE_SESSION_ID || undefined,
-      cwd: process.cwd(),
-    });
+    res = await postRebuild(body);
+    if (!res.disconnected && (res.status === 401 || res.status === 403)) {
+      const retry = resolveRetryAgentApi(api);
+      if (retry) {
+        api.apiUrl = retry.apiUrl;
+        api.token = retry.token;
+        api.tokenFromEnv = false;
+        res = await postRebuild(body);
+      }
+    }
   } catch (e) {
     if (e && e.code === 'REBUILD_TIMEOUT') fail('TIMEOUT', e.message);
     fail('NETWORK', '无法连接本地服务：' + (e instanceof Error ? e.message : String(e)));
@@ -522,15 +522,21 @@ main().catch((e) => {
 /** 零依赖 CLI（cosyee-<包>.mjs）源码 */
 export function packCliSource(pack: string): string {
   assertPackName(pack);
-  return CLI_TEMPLATE.replace('__PACK__', pack);
+  return CLI_TEMPLATE.replace('__PACK__', pack).replace('__AGENT_API_HELPER__', () => agentApiCliHelperSource());
 }
 
 /** POSIX sh 包装脚本 */
-export function packWrapperScript(opts: { nodeBin: string; cliScript: string; isElectron: boolean }): string {
+export function packWrapperScript(opts: {
+  nodeBin: string;
+  cliScript: string;
+  isElectron: boolean;
+  agentApiFile?: string | null;
+}): string {
   const electronLine = opts.isElectron ? 'export ELECTRON_RUN_AS_NODE=1\n' : '';
+  const apiFileLine = agentApiFileExportLine(opts.agentApiFile);
   return `#!/bin/sh
 # 自动生成，每次启动会话时刷新，不要手改。
-${electronLine}exec ${shq(opts.nodeBin)} ${shq(opts.cliScript)} "$@"
+${electronLine}${apiFileLine}exec ${shq(opts.nodeBin)} ${shq(opts.cliScript)} "$@"
 `;
 }
 
@@ -549,6 +555,8 @@ export interface PackPluginOptions {
   nodePath?: string;
   /** 当前是否运行在 Electron 下（需要 ELECTRON_RUN_AS_NODE=1） */
   isElectron?: boolean;
+  /** agent-api.json 绝对路径覆盖（默认取 cosyeeHome()/agent-api.json，传 null 不写入） */
+  agentApiFile?: string | null;
 }
 
 /** 生成（或刷新）一个管理包的命令行与入口 skill 到共享插件目录 */
@@ -560,6 +568,8 @@ export function ensurePackPlugin(o: PackPluginOptions): string {
   const pluginDir = path.resolve(o.pluginDir);
   const cliScript = path.join(pluginDir, 'bin', `cosyee-${o.pack}.mjs`);
   const wrapper = path.join(pluginDir, 'bin', `cosyee-${o.pack}`);
+  const rawApiFile = o.agentApiFile !== undefined ? o.agentApiFile : defaultAgentApiFile();
+  const agentApiFile = rawApiFile ? posixPath(rawApiFile) : null;
 
   writeIfChanged(cliScript, packCliSource(o.pack), 0o644);
   writeIfChanged(
@@ -568,6 +578,7 @@ export function ensurePackPlugin(o: PackPluginOptions): string {
       nodeBin: posixPath(o.nodePath ?? process.execPath),
       cliScript: posixPath(cliScript),
       isElectron: o.isElectron ?? Boolean(process.versions.electron),
+      agentApiFile,
     }),
     0o755,
   );

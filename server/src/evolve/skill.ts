@@ -8,6 +8,7 @@
 //   - 监听源码 assets 目录与用户 assets 目录，改动后去抖重渲染
 import fs from 'node:fs';
 import path from 'node:path';
+import { agentApiCliHelperSource, agentApiFileExportLine, defaultAgentApiFile } from '../agentApiCli.js';
 import { PLUGIN_NAME, shq } from '../browser/skill.js';
 import { fillTemplate, readSkillAsset, renderSkillDir, writeIfChanged } from '../skillAssets.js';
 import { ASSET_DIRS } from './userAssets.js';
@@ -39,6 +40,8 @@ export interface EvolvePluginOptions {
   nodePath?: string;
   /** 当前是否运行在 Electron 下（需要 ELECTRON_RUN_AS_NODE=1） */
   isElectron?: boolean;
+  /** agent-api.json 绝对路径覆盖（默认取 cosyeeHome()/agent-api.json，传 null 不写入） */
+  agentApiFile?: string | null;
 }
 
 /** 写进脚本 / 文档里的路径：Windows 上换成正斜杠（Git Bash 认） */
@@ -83,15 +86,21 @@ export function stripEvolveFooter(body: string): string {
 }
 
 /** POSIX sh 包装脚本：Windows 上 Bash 工具是 Git Bash */
-export function evolveWrapperScript(opts: { nodeBin: string; cliScript: string; isElectron: boolean }): string {
+export function evolveWrapperScript(opts: {
+  nodeBin: string;
+  cliScript: string;
+  isElectron: boolean;
+  agentApiFile?: string | null;
+}): string {
   const electronLine = opts.isElectron ? 'export ELECTRON_RUN_AS_NODE=1\n' : '';
+  const apiFileLine = agentApiFileExportLine(opts.agentApiFile);
   return `#!/bin/sh
 # 自动生成，每次启动会话时刷新，不要手改。
-${electronLine}exec ${shq(opts.nodeBin)} ${shq(opts.cliScript)} "$@"
+${electronLine}${apiFileLine}exec ${shq(opts.nodeBin)} ${shq(opts.cliScript)} "$@"
 `;
 }
 
-/** 零依赖 CLI（cosyee-evolve.mjs）：优先读 COSYEE_API_URL / COSYEE_AGENT_TOKEN，缺失时回退读 ~/.cosyee/agent-api.json */
+/** 零依赖 CLI（cosyee-evolve.mjs）：优先读 COSYEE_API_URL / COSYEE_AGENT_TOKEN，缺失或 401/403 时回退读 agent-api.json */
 export function evolveCliSource(): string {
   return `#!/usr/bin/env node
 // 内置能力自我优化 CLI（自动生成，零依赖）
@@ -99,21 +108,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-function loadAgentApi() {
-  let url = (process.env.COSYEE_API_URL || '').trim();
-  let tok = (process.env.COSYEE_AGENT_TOKEN || '').trim();
-  if (!url || !tok) {
-    try {
-      const raw = fs.readFileSync(path.join(os.homedir(), '.cosyee', 'agent-api.json'), 'utf8');
-      const data = JSON.parse(raw);
-      if (!url && typeof data?.url === 'string') url = data.url.trim();
-      if (!tok && typeof data?.token === 'string') tok = data.token.trim();
-    } catch {
-      // 文件不存在或损坏，交给下方统一报错
-    }
-  }
-  return { apiUrl: url.replace(/\\/+$/, ''), token: tok };
-}
+${agentApiCliHelperSource()}
 
 function usage(exitCode = 0) {
   const msg = [
@@ -145,28 +140,31 @@ if (cmd !== 'list' && cmd !== 'apply' && cmd !== 'revert' && cmd !== 'merge' && 
   usage(2);
 }
 
-const { apiUrl, token } = loadAgentApi();
-if (!apiUrl || !token) {
+const api = loadAgentApi();
+if (!api.apiUrl || !api.token) {
   process.stderr.write('未找到本机服务（agent-api.json），也未设置 COSYEE_API_URL / COSYEE_AGENT_TOKEN。\\n');
   process.exit(2);
 }
 
 async function callApi(method, pathname, body) {
-  const headers = {
-    'x-cosyee-agent-token': token,
-    accept: 'application/json',
-  };
-  const init = { method, headers };
-  if (body !== undefined) {
-    headers['content-type'] = 'application/json';
-    init.body = JSON.stringify(body);
-  }
+  const bodyText = body !== undefined ? JSON.stringify(body) : undefined;
   let res;
   try {
-    res = await fetch(apiUrl + pathname, init);
+    res = await fetchAgentApi(api, pathname, (tok) => {
+      const headers = {
+        'x-cosyee-agent-token': tok,
+        accept: 'application/json',
+      };
+      const init = { method, headers };
+      if (bodyText !== undefined) {
+        headers['content-type'] = 'application/json';
+        init.body = bodyText;
+      }
+      return init;
+    });
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
-    process.stderr.write(\`无法连接本地服务（\${apiUrl}）：\${msg}\\n\`);
+    process.stderr.write(\`无法连接本地服务（\${api.apiUrl}）：\${msg}\\n\`);
     process.exit(1);
   }
   const text = await res.text();
@@ -432,10 +430,12 @@ export function ensureEvolvePlugin(o: EvolvePluginOptions): string {
 
   const cliScript = path.join(o.pluginDir, 'bin', 'cosyee-evolve.mjs');
   const wrapper = path.join(o.pluginDir, 'bin', 'cosyee-evolve');
+  const rawApiFile = o.agentApiFile !== undefined ? o.agentApiFile : defaultAgentApiFile();
+  const agentApiFile = rawApiFile ? posixPath(rawApiFile, platform) : null;
   writeIfChanged(cliScript, evolveCliSource(), 0o644);
   writeIfChanged(
     wrapper,
-    evolveWrapperScript({ nodeBin, cliScript: posixPath(cliScript, platform), isElectron }),
+    evolveWrapperScript({ nodeBin, cliScript: posixPath(cliScript, platform), isElectron, agentApiFile }),
     0o755,
   );
 

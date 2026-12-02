@@ -226,6 +226,7 @@ describe('cosyee:hello 插件渲染与包装脚本', () => {
     const sh = fs.readFileSync(wrapper, 'utf8');
     expect(sh).toContain('export ELECTRON_RUN_AS_NODE=1');
     expect(sh).toContain(`export COSYEE_USER_ASSETS_ROOT='${assetsRoot.replace(/\\/g, '/')}'`);
+    expect(sh).toContain('export COSYEE_AGENT_API_FILE=');
 
     const shNoElectron = helloWrapperScript({
       nodeBin: '/usr/bin/node',
@@ -234,6 +235,7 @@ describe('cosyee:hello 插件渲染与包装脚本', () => {
     });
     expect(shNoElectron).not.toContain('ELECTRON_RUN_AS_NODE');
     expect(shNoElectron).not.toContain('COSYEE_USER_ASSETS_ROOT');
+    expect(shNoElectron).not.toContain('COSYEE_AGENT_API_FILE');
   });
 });
 
@@ -414,4 +416,89 @@ describe('cosyee-hello CLI 子命令', () => {
       await mock.close();
     }
   }, 15_000);
+
+  it('环境变量令牌过期返回 403 时回退读 agent-api.json 重试；HOME 指向别处时通过 COSYEE_AGENT_API_FILE 找到文件', async () => {
+    const pluginDir = path.join(tmpRoot, 'plugin-retry');
+    const repoDir = path.join(tmpRoot, 'repo-retry');
+    const fakeHome = path.join(tmpRoot, 'fake-home');
+    const realDataDir = path.join(tmpRoot, 'real-data');
+    fs.mkdirSync(fakeHome, { recursive: true });
+    fs.mkdirSync(realDataDir, { recursive: true });
+    initSampleRepo(repoDir);
+
+    const apiFile = path.join(realDataDir, 'agent-api.json');
+    ensureHelloPlugin({ pluginDir, assetsRoot: null, agentApiFile: apiFile });
+    const cliPath = path.join(pluginDir, 'bin', 'cosyee-hello.mjs');
+    const wrapperText = fs.readFileSync(helloWrapperPath(pluginDir), 'utf8');
+    expect(wrapperText).toContain(`export COSYEE_AGENT_API_FILE='${apiFile.replace(/\\/g, '/')}'`);
+
+    const VALID_TOKEN = 'fresh-hello-token';
+    const seenTokens: string[] = [];
+    const server = http.createServer((req, res) => {
+      if (req.method === 'POST' && req.url === '/api/evolve/report') {
+        const tok = String(req.headers['x-cosyee-agent-token'] || '');
+        seenTokens.push(tok);
+        req.resume();
+        req.on('end', () => {
+          if (tok !== VALID_TOKEN) {
+            res.writeHead(403, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ error: '缺少或错误的代理访问令牌' }));
+            return;
+          }
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true }));
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const port = (server.address() as { port: number }).port;
+    const serverUrl = `http://127.0.0.1:${port}`;
+    fs.writeFileSync(apiFile, JSON.stringify({ url: serverUrl, token: VALID_TOKEN, pid: process.pid }), 'utf8');
+
+    try {
+      // 1. 环境变量带旧令牌 → 首次 403 → 用 COSYEE_AGENT_API_FILE 里的新令牌重试成功
+      const rRetry = await runCli(
+        cliPath,
+        ['miss', '--query', '旧令牌重试测试'],
+        {
+          cwd: repoDir,
+          env: {
+            HOME: fakeHome,
+            USERPROFILE: fakeHome,
+            COSYEE_HOME: '',
+            COSYEE_AGENT_API_FILE: apiFile,
+            COSYEE_API_URL: serverUrl,
+            COSYEE_AGENT_TOKEN: 'stale-env-token',
+          },
+        },
+      );
+      expect(rRetry.code, rRetry.stderr).toBe(0);
+      expect(seenTokens).toEqual(['stale-env-token', VALID_TOKEN]);
+
+      // 2. 不设 COSYEE_API_URL / COSYEE_AGENT_TOKEN 且 HOME 指向空目录，通过 COSYEE_AGENT_API_FILE 定位成功
+      seenTokens.length = 0;
+      const rFromFile = await runCli(
+        cliPath,
+        ['miss', '--query', '独立路径定位测试'],
+        {
+          cwd: repoDir,
+          env: {
+            HOME: fakeHome,
+            USERPROFILE: fakeHome,
+            COSYEE_HOME: '',
+            COSYEE_AGENT_API_FILE: apiFile,
+            COSYEE_API_URL: '',
+            COSYEE_AGENT_TOKEN: '',
+          },
+        },
+      );
+      expect(rFromFile.code, rFromFile.stderr).toBe(0);
+      expect(seenTokens).toEqual([VALID_TOKEN]);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });

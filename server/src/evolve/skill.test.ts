@@ -93,6 +93,7 @@ describe('cosyee:evolve 插件', () => {
 
     const wrapperText = fs.readFileSync(wrapperPath, 'utf8');
     expect(wrapperText).toContain('#!/bin/sh');
+    expect(wrapperText).toContain('export COSYEE_AGENT_API_FILE=');
     expect(wrapperText).toContain("exec 'C:/Program Files/nodejs/node.exe'");
     expect(wrapperText).not.toContain('ELECTRON_RUN_AS_NODE');
 
@@ -102,6 +103,7 @@ describe('cosyee:evolve 插件', () => {
       isElectron: true,
     });
     expect(electronWrapper).toContain('export ELECTRON_RUN_AS_NODE=1');
+    expect(electronWrapper).not.toContain('COSYEE_AGENT_API_FILE');
   });
 
   it('品牌词断言：SKILL.md 与 evolveFooter 不出现品牌名（允许机器标识）', () => {
@@ -374,6 +376,82 @@ describe('cosyee:evolve 插件', () => {
 
       const rslMissingCommit = await runCli(['resolve', 'iss_1']);
       expect(rslMissingCommit.status).toBe(2);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('cosyee-evolve.mjs：环境变量令牌过期返回 403 时用 agent-api.json 重试；HOME 指向别处时通过 COSYEE_AGENT_API_FILE 找到文件', async () => {
+    const pluginDir = path.join(dir, 'plugin-retry');
+    const fakeHome = path.join(dir, 'fake-home');
+    const realDataDir = path.join(dir, 'real-data');
+    fs.mkdirSync(fakeHome, { recursive: true });
+    fs.mkdirSync(realDataDir, { recursive: true });
+    const apiFile = path.join(realDataDir, 'agent-api.json');
+
+    ensureEvolvePlugin({ pluginDir, agentApiFile: apiFile });
+    const cliPath = path.join(pluginDir, 'bin', 'cosyee-evolve.mjs');
+    const wrapperText = fs.readFileSync(path.join(pluginDir, 'bin', 'cosyee-evolve'), 'utf8');
+    expect(wrapperText).toContain(`export COSYEE_AGENT_API_FILE='${apiFile.replace(/\\/g, '/')}'`);
+
+    const VALID_TOKEN = 'fresh-evolve-token';
+    const seenTokens: string[] = [];
+    const server = http.createServer((req, res) => {
+      const tok = String(req.headers['x-cosyee-agent-token'] || '');
+      seenTokens.push(tok);
+      res.setHeader('content-type', 'application/json');
+      if (tok !== VALID_TOKEN) {
+        res.statusCode = 403;
+        res.end(JSON.stringify({ error: '缺少或错误的代理访问令牌' }));
+        return;
+      }
+      res.end(JSON.stringify({ issues: [], files: [] }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const port = (server.address() as { port: number }).port;
+    const serverUrl = `http://127.0.0.1:${port}`;
+    fs.writeFileSync(apiFile, JSON.stringify({ url: serverUrl, token: VALID_TOKEN, pid: process.pid }), 'utf8');
+
+    const runCli = (args: string[], extraEnv: NodeJS.ProcessEnv) =>
+      new Promise<{ status: number; stdout: string; stderr: string }>((resolve) => {
+        execFile(
+          process.execPath,
+          [cliPath, ...args],
+          { encoding: 'utf8', env: { ...process.env, ...extraEnv } },
+          (err, stdout, stderr) => {
+            const status = err && typeof (err as { code?: unknown }).code === 'number' ? ((err as { code: number }).code) : err ? 1 : 0;
+            resolve({ status, stdout, stderr });
+          },
+        );
+      });
+
+    try {
+      // 1. 环境变量带旧令牌 → 403 → 用 COSYEE_AGENT_API_FILE 里的新令牌重试成功
+      const rRetry = await runCli(['list', '--json'], {
+        HOME: fakeHome,
+        USERPROFILE: fakeHome,
+        COSYEE_HOME: '',
+        COSYEE_AGENT_API_FILE: apiFile,
+        COSYEE_API_URL: serverUrl,
+        COSYEE_AGENT_TOKEN: 'stale-env-token',
+      });
+      expect(rRetry.status, rRetry.stderr).toBe(0);
+      expect(JSON.parse(rRetry.stdout)).toEqual({ issues: [], files: [] });
+      expect(seenTokens).toEqual(['stale-env-token', VALID_TOKEN]);
+
+      // 2. 不设环境变量且 HOME 指向空目录 → 通过 COSYEE_AGENT_API_FILE 找到文件并成功
+      seenTokens.length = 0;
+      const rFile = await runCli(['list', '--json'], {
+        HOME: fakeHome,
+        USERPROFILE: fakeHome,
+        COSYEE_HOME: '',
+        COSYEE_AGENT_API_FILE: apiFile,
+        COSYEE_API_URL: '',
+        COSYEE_AGENT_TOKEN: '',
+      });
+      expect(rFile.status, rFile.stderr).toBe(0);
+      expect(JSON.parse(rFile.stdout)).toEqual({ issues: [], files: [] });
+      expect(seenTokens).toEqual([VALID_TOKEN]);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

@@ -4,6 +4,7 @@
 //   skills/hello/SKILL.md    中文读写 SOP，正文通过 !`{{W}} root` 嵌入当前项目第一层索引
 import fs from 'node:fs';
 import path from 'node:path';
+import { agentApiCliHelperSource, agentApiFileExportLine, defaultAgentApiFile } from '../agentApiCli.js';
 import { PLUGIN_NAME, shq } from '../browser/skill.js';
 import { HELLO_INDEX_LIMIT } from '../evolve/roots.js';
 import { SKILL_DIR_BY_NAME } from '../evolve/targets.js';
@@ -23,6 +24,8 @@ export interface HelloPluginOptions {
   isElectron?: boolean;
   /** 用户资源根目录覆盖（默认取 userAssetsRoot()，测试可传入） */
   assetsRoot?: string | null;
+  /** agent-api.json 绝对路径覆盖（默认取 cosyeeHome()/agent-api.json，传 null 不写入） */
+  agentApiFile?: string | null;
   /** 追加到 SKILL.md 末尾的自我优化复盘段落 */
   evolveFooter?: string;
 }
@@ -42,12 +45,14 @@ export function helloWrapperScript(opts: {
   cliScript: string;
   isElectron: boolean;
   assetsRoot?: string | null;
+  agentApiFile?: string | null;
 }): string {
   const electronLine = opts.isElectron ? 'export ELECTRON_RUN_AS_NODE=1\n' : '';
   const assetsLine = opts.assetsRoot ? `export COSYEE_USER_ASSETS_ROOT=${shq(opts.assetsRoot)}\n` : '';
+  const apiFileLine = agentApiFileExportLine(opts.agentApiFile);
   return `#!/bin/sh
 # 自动生成，每次启动会话时刷新，不要手改。
-${electronLine}${assetsLine}exec ${shq(opts.nodeBin)} ${shq(opts.cliScript)} "$@"
+${electronLine}${assetsLine}${apiFileLine}exec ${shq(opts.nodeBin)} ${shq(opts.cliScript)} "$@"
 `;
 }
 
@@ -115,43 +120,29 @@ function resolveWorkspace() {
   return { baseDir, repoRoot, mainRoot, docsRoot, wsKey, isGit };
 }
 
-function loadAgentApi() {
-  let url = (process.env.COSYEE_API_URL || '').trim();
-  let tok = (process.env.COSYEE_AGENT_TOKEN || '').trim();
-  if (!url || !tok) {
-    try {
-      const home = process.env.COSYEE_HOME || path.join(os.homedir(), '.cosyee');
-      const raw = fs.readFileSync(path.join(home, 'agent-api.json'), 'utf8');
-      const data = JSON.parse(raw);
-      if (!url && typeof data?.url === 'string') url = data.url.trim();
-      if (!tok && typeof data?.token === 'string') tok = data.token.trim();
-    } catch {
-      // 文件不存在或损坏
-    }
-  }
-  return { apiUrl: url.replace(/\\/+$/, ''), token: tok };
-}
+${agentApiCliHelperSource()}
 
 async function postReport(payload, { silent = false } = {}) {
-  const { apiUrl, token } = loadAgentApi();
-  if (!apiUrl || !token) {
+  const api = loadAgentApi();
+  if (!api.apiUrl || !api.token) {
     if (silent) return false;
     throw new Error('未找到本机服务（agent-api.json），也未设置 COSYEE_API_URL / COSYEE_AGENT_TOKEN。');
   }
+  const bodyText = JSON.stringify(payload);
   let res;
   try {
-    res = await fetch(apiUrl + '/api/evolve/report', {
+    res = await fetchAgentApi(api, '/api/evolve/report', (tok) => ({
       method: 'POST',
       headers: {
-        'x-cosyee-agent-token': token,
+        'x-cosyee-agent-token': tok,
         'content-type': 'application/json',
         accept: 'application/json',
       },
-      body: JSON.stringify(payload),
-    });
+      body: bodyText,
+    }));
   } catch (e) {
     if (silent) return false;
-    throw new Error(\`无法连接本地服务（\${apiUrl}）：\${e instanceof Error ? e.message : String(e)}\`);
+    throw new Error(\`无法连接本地服务（\${api.apiUrl}）：\${e instanceof Error ? e.message : String(e)}\`);
   }
   if (!res.ok) {
     if (silent) return false;
@@ -598,6 +589,8 @@ export function ensureHelloPlugin(o: HelloPluginOptions): string {
   const isElectron = o.isElectron ?? Boolean(process.versions.electron);
   const rawAssetsRoot = o.assetsRoot !== undefined ? o.assetsRoot : userAssetsRoot();
   const assetsRoot = rawAssetsRoot ? posixPath(rawAssetsRoot, platform) : null;
+  const rawApiFile = o.agentApiFile !== undefined ? o.agentApiFile : defaultAgentApiFile();
+  const agentApiFile = rawApiFile ? posixPath(rawApiFile, platform) : null;
 
   const cliScript = path.join(o.pluginDir, 'bin', 'cosyee-hello.mjs');
   const wrapper = helloWrapperPath(o.pluginDir);
@@ -605,7 +598,7 @@ export function ensureHelloPlugin(o: HelloPluginOptions): string {
   writeIfChanged(cliScript, helloCliSource(), 0o644);
   writeIfChanged(
     wrapper,
-    helloWrapperScript({ nodeBin, cliScript: posixPath(cliScript, platform), isElectron, assetsRoot }),
+    helloWrapperScript({ nodeBin, cliScript: posixPath(cliScript, platform), isElectron, assetsRoot, agentApiFile }),
     0o755,
   );
 

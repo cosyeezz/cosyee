@@ -347,6 +347,76 @@ describe('cosyee:browser 插件', () => {
         url: '/api/browser/agent/sites?profile=default',
         token: 'env-wins-tok',
       });
+
+      // HOME/USERPROFILE 指向别处时，通过 COSYEE_AGENT_API_FILE 找到 agent-api.json
+      const isolatedApiFile = path.join(dir, 'isolated-data', 'agent-api.json');
+      fs.mkdirSync(path.dirname(isolatedApiFile), { recursive: true });
+      fs.writeFileSync(
+        isolatedApiFile,
+        JSON.stringify({ url: `http://127.0.0.1:${port}`, token: 'explicit-file-tok', pid: process.pid }),
+      );
+      const explicitPluginDir = path.join(dir, 'plugin-explicit');
+      ensureBrowserPlugin({
+        pluginDir: explicitPluginDir,
+        dataDir,
+        install: install(fakeBin()),
+        platform: process.platform,
+        agentApiFile: isolatedApiFile,
+      });
+      const explicitWrapper = path.join(explicitPluginDir, 'bin', 'cosyee-browser');
+      const runExplicitSh = (args: string[], env: NodeJS.ProcessEnv) =>
+        new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+          const child = spawn(sh, [explicitWrapper, ...args], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+          let stdout = '';
+          let stderr = '';
+          child.stdout.setEncoding('utf8');
+          child.stderr.setEncoding('utf8');
+          child.stdout.on('data', (d: string) => { stdout += d; });
+          child.stderr.on('data', (d: string) => { stderr += d; });
+          child.on('error', reject);
+          child.on('close', (status) => resolve({ status, stdout, stderr }));
+        });
+      const r8 = await runExplicitSh(['sites'], { ...cleanEnv, COSYEE_HOME: '' });
+      expect(r8.status, r8.stderr).toBe(0);
+      expect(received[6]).toMatchObject({
+        method: 'GET',
+        url: '/api/browser/agent/sites?profile=default',
+        token: 'explicit-file-tok',
+      });
+
+      // 环境变量令牌过期返回 403 时，自动用 COSYEE_AGENT_API_FILE 里的新令牌重试一次成功
+      const authTokens: string[] = [];
+      const authServer = http.createServer((req, res) => {
+        const tok = String(req.headers['x-cosyee-agent-token'] || '');
+        authTokens.push(tok);
+        res.setHeader('content-type', 'application/json');
+        if (tok !== 'fresh-browser-tok') {
+          res.statusCode = 403;
+          res.end(JSON.stringify({ error: '缺少或错误的代理访问令牌' }));
+          return;
+        }
+        res.statusCode = 200;
+        res.end(JSON.stringify({ ok: true }));
+      });
+      await new Promise<void>((resolve) => authServer.listen(0, '127.0.0.1', resolve));
+      const authPort = (authServer.address() as { port: number }).port;
+      try {
+        fs.writeFileSync(
+          isolatedApiFile,
+          JSON.stringify({ url: `http://127.0.0.1:${authPort}`, token: 'fresh-browser-tok', pid: process.pid }),
+        );
+        const r9 = await runExplicitSh(['sites'], {
+          ...cleanEnv,
+          COSYEE_HOME: '',
+          COSYEE_API_URL: `http://127.0.0.1:${authPort}`,
+          COSYEE_AGENT_TOKEN: 'stale-browser-tok',
+        });
+        expect(r9.status, r9.stderr).toBe(0);
+        expect(JSON.parse(r9.stdout)).toEqual({ ok: true });
+        expect(authTokens).toEqual(['stale-browser-tok', 'fresh-browser-tok']);
+      } finally {
+        await new Promise<void>((resolve) => authServer.close(() => resolve()));
+      }
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
