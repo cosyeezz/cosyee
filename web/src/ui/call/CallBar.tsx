@@ -47,7 +47,11 @@ export function CallBar({ state, needsAttention, running, onHangup, onSkip, onIn
       <span className={`cz-call__dot${live ? ' is-live' : ''}`} aria-hidden="true" />
       <div className="cz-call__text">
         <span className="cz-call__label">{label}</span>
-        {phase === 'active' && state.heard && <span className="cz-call__heard">「{state.heard}」</span>}
+        {phase === 'active' && user === 'talking' && state.partial ? (
+          <span className="cz-call__heard">「{state.partial}」</span>
+        ) : (
+          phase === 'active' && state.heard && <span className="cz-call__heard">「{state.heard}」</span>
+        )}
         {state.error && phase !== 'connecting' && <span className="cz-call__error">{state.error}</span>}
       </div>
       {canSkip && (

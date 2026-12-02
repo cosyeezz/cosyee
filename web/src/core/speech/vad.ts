@@ -74,6 +74,21 @@ export class Vad {
     return this.speaking;
   }
 
+  /** 说话态下当前连续静音时长（毫秒） */
+  get quietDurationMs(): number {
+    return this.quietMs;
+  }
+
+  /** 说话态下累计有效说话时长（毫秒） */
+  get speechDurationMs(): number {
+    return this.speechMs;
+  }
+
+  /** 返回当前说话缓冲的浅拷贝（刚进入说话态时即包含 pre-roll 与起音帧） */
+  getBuffer(): Float32Array[] {
+    return [...this.buf];
+  }
+
   private threshold(): number {
     return Math.max(0.012, this.floor * 3);
   }

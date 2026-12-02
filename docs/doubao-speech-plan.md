@@ -47,6 +47,25 @@
 - 前端播放改为流式 PCM 播放（WebAudio 按块排队），保持现有 barge-in、停止、状态订阅语义；手动点「朗读」按钮仍走原分段接口。
 - 云端不可用时回退到原按句本地合成。
 
+## 第二批（2026-12-02 确认）
+
+### A. 朗读接入 3.0，小何 3.0 优先
+- 3.0 是独立接口：HTTP `POST https://voice.cn-beijing.volces.com/api/v3/text-to-speech/{voice_id}/streaming`，WS `wss://voice.cn-beijing.volces.com/api/v3/text-to-speech/{voice_id}/streaming-input`；头只有 `X-Api-Key`、`Content-Type`、`X-Request-Id`；请求体扁平：`text`、`model_id:'doubao-seed-tts-3.0'`、`output_format:{format:'pcm'|'mp3'|'ogg_opus', sample_rate}`、`voice_settings:{speed 0.5–2.0, volume, pitch}`、`language_code`、`pronunciation_dictionary`、`session_id`；响应 JSONL 事件 `ready/audio(base64)/alignment/final/error`；WS 客户端事件 `init/text/flush/close/interrupt`。文档：docs.volcengine.com/docs/doubao-voice/seed-tts-3-0-http-streaming、seed-tts-3-0-websocket、seed-tts-3-0-errors。
+- 引擎链：小何 3.0（`multi_female_xiaohe_taiwan_v3_uranus_bigtts`）→ 2.0 爽快思思 → 本机。单向朗读与通话流式两条都支持 3.0。
+- 设置：主音色（3.0）、备用音色（2.0）、发音词典（3.0 `pronunciation_dictionary`）。
+
+### B. 免费用完即停 + 流量统计
+- 本机计数：每次云端调用记录模型（tts3 / tts2 / asr）、计费量（3.0 汉字算 2 字符、其他 1；2.0 每字 1；识别按送出音频秒数）、按天落盘 `~/.cosyee/speech/usage.json`。
+- 免费额度：tts3 20000 字符、tts2 20000 字、asr 20 小时，有效期半年（自 2026-12-02）；支持「按控制台校准」（填剩余量）。
+- 策略默认「免费用完即停」：某项用到 98% 即视为用完，引擎链跳过它；全部用完回退本机并提示一次。管理页可改为「允许付费」+ 月度上限。
+- 界面：右上角网络图标旁新增用量图标（悬停：今日朗读字数、识别分钟、剩余免费额度；剩余 <10% 变色）；点开管理页：三项额度进度条、近 30 天柱状图与估算费用、本月合计、校准、策略与上限。
+
+### C. 流式识别（像输入法）
+- 服务端桥接 `bigmodel_async` 流式：前端持续推 16k PCM，服务端转发并回传中间结果与「一句说完」（definite）事件；本机 VAD 检测到说话才开始送，静音不送。
+- 通话：豆包判定一句说完后再等宽限，合计「说完后等待」默认 3 秒（设置 0.5–5 秒），期间接着说并入同一句，超时才发给模型；实时显示正在说的文字；barge-in 保持。
+- 输入框麦克风：文字实时写入输入框，不自动发送；再点麦克风或连续 10 秒无声结束。
+- 豆包不可用时回退原本机整段识别（5 秒停顿）。
+
 ## 本轮不做（后续可选）
 - 视频转写走云端（`bigmodel_nostream` 或录音文件识别 2.0）。
 - 发音词典 `pronunciation_dict`、控制台热词表 `boosting_table_id`。

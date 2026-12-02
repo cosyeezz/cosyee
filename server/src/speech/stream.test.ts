@@ -498,6 +498,7 @@ describe('attachTtsStream 前端桥接与回退', () => {
       warnOnce: vi.fn(),
       recordCloudFailure: vi.fn(),
       recordCloudSuccess: recordSuccess,
+      isEngineAllowed: (e) => e === 'tts2',
       createBidiClient: (apiKey) =>
         new DoubaoBidiTtsClient({
           apiKey,
@@ -586,6 +587,7 @@ describe('attachTtsStream 前端桥接与回退', () => {
       warnOnce: vi.fn(),
       recordCloudFailure: vi.fn(),
       recordCloudSuccess: vi.fn(),
+      isEngineAllowed: (e) => e === 'tts2',
       createBidiClient: (apiKey) =>
         new DoubaoBidiTtsClient({
           apiKey,

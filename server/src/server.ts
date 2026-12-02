@@ -1258,6 +1258,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const terminalWss = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 });
   // 通话边生成边朗读：前端发增量文本，服务端推 24kHz s16le PCM 块
   const speechWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+  // 流式语音识别：前端推 16kHz s16le PCM，服务端回传 partial / definite / final
+  const sttWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
 
   server.on('upgrade', (req, socket, head) => {
     const reject = (code: number, text: string) => {
@@ -1271,7 +1273,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
         url.pathname !== '/ws' &&
         url.pathname !== '/api/browser/stream' &&
         url.pathname !== '/api/terminal/ws' &&
-        url.pathname !== '/api/tts/stream'
+        url.pathname !== '/api/tts/stream' &&
+        url.pathname !== '/api/stt/stream'
       ) {
         return reject(404, 'Not Found');
       }
@@ -1296,6 +1299,14 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
           alive.set(ws, true);
           ws.on('pong', () => alive.set(ws, true));
           speech.attachStream(ws);
+        });
+        return;
+      }
+      if (url.pathname === '/api/stt/stream') {
+        sttWss.handleUpgrade(req, socket, head, (ws) => {
+          alive.set(ws, true);
+          ws.on('pong', () => alive.set(ws, true));
+          speech.attachSttStream(ws);
         });
         return;
       }
@@ -1331,7 +1342,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
 
   // 心跳：每 30s 发 ping；上一轮没回 pong 的连接直接终止
   const heartbeat = setInterval(() => {
-    for (const set of [wss.clients, terminalWss.clients, speechWss.clients]) {
+    for (const set of [wss.clients, terminalWss.clients, speechWss.clients, sttWss.clients]) {
       for (const ws of set) {
         if (alive.get(ws) === false) {
           ws.terminate();

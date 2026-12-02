@@ -61,6 +61,8 @@ export type IconName =
   | 'toolbox' | 'checkin'
   // 工具箱：Tailscale 节点管理、文件传输
   | 'tailnet' | 'transfer'
+  // 顶栏：语音用量（声波）
+  | 'waveform'
   // 自我优化：解决 bug、修复提交
   | 'bug' | 'commit';
 
@@ -216,6 +218,8 @@ const SIMPLE: Record<string, JSX.Element> = {
       <path d="M7.2 5l-2.8 5.5M8.8 5l2.8 5.5M5.2 12h5.6" />
     </>
   ),
+  // 五根高低不一的竖线：声波，代表语音用量
+  waveform: <path d="M2.5 7v2M5.25 4.5v7M8 2.5v11M10.75 5v6M13.5 6.8v2.4" />,
   // 上下两个相反的箭头：发出与接收
   transfer: (
     <>

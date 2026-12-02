@@ -1,6 +1,118 @@
 // 麦克风录音：ScriptProcessorNode 虽已弃用，但所有 WebView 都支持（AudioWorklet 在部分 WebView 不可用）。
 
 export const TARGET_RATE = 16000;
+/** 流式识别每包 200ms @ 16kHz = 3200 样本（6400 字节） */
+export const STREAM_CHUNK_SAMPLES = 3200;
+
+export function frameRms(f: Float32Array): number {
+  let s = 0;
+  for (let i = 0; i < f.length; i++) s += f[i]! * f[i]!;
+  return Math.sqrt(s / Math.max(1, f.length));
+}
+
+function floatToInt16(v: number): number {
+  return v >= 1 ? 32767 : v <= -1 ? -32768 : Math.round(v * 32768);
+}
+
+/**
+ * 有状态流式重采样与分包器：
+ * - 跨 Float32Array 块保持分数采样游标与尾样本，避免块边界相位漂移；
+ * - 下采样（fromRate > targetRate）用区间平均抗混叠，上采样用线性插值，16k 直通；
+ * - 攒满 chunkSamples（默认 3200 = 200ms @ 16kHz）再吐出一个 Int16Array 块。
+ */
+export class Pcm16kChunker {
+  readonly fromRate: number;
+  readonly targetRate: number;
+  readonly chunkSamples: number;
+  private readonly ratio: number;
+  private carry: Float32Array = new Float32Array(0);
+  private srcPos = 0;
+  private pending: number[] = [];
+
+  constructor(fromRate: number, chunkSamples = STREAM_CHUNK_SAMPLES, targetRate = TARGET_RATE) {
+    this.fromRate = fromRate;
+    this.targetRate = targetRate;
+    this.chunkSamples = chunkSamples;
+    this.ratio = fromRate / targetRate;
+  }
+
+  /** 喂入一帧原始 Float32 样本，返回 0 个或多个满 chunkSamples 的 16k Int16 块 */
+  push(frame: Float32Array): Int16Array[] {
+    if (frame.length === 0) return [];
+
+    if (this.fromRate === this.targetRate) {
+      for (let i = 0; i < frame.length; i++) {
+        this.pending.push(floatToInt16(frame[i]!));
+      }
+    } else {
+      const carryLen = this.carry.length;
+      const total = carryLen + frame.length;
+      const sampleAt = (idx: number): number => (idx < carryLen ? this.carry[idx]! : frame[idx - carryLen]!);
+
+      if (this.ratio > 1) {
+        let pos = this.srcPos;
+        while (pos + this.ratio <= total) {
+          const start = Math.floor(pos);
+          const end = Math.min(total, Math.max(start + 1, Math.floor(pos + this.ratio)));
+          let sum = 0;
+          for (let j = start; j < end; j++) sum += sampleAt(j);
+          this.pending.push(floatToInt16(sum / (end - start)));
+          pos += this.ratio;
+        }
+        const drop = Math.floor(pos);
+        const rem = total - drop;
+        const nextCarry = new Float32Array(rem);
+        for (let i = 0; i < rem; i++) nextCarry[i] = sampleAt(drop + i);
+        this.carry = nextCarry;
+        this.srcPos = pos - drop;
+      } else {
+        // 上采样（fromRate < targetRate）：线性插值
+        let pos = this.srcPos;
+        while (pos + 1 < total) {
+          const i0 = Math.floor(pos);
+          const frac = pos - i0;
+          const v = sampleAt(i0) * (1 - frac) + sampleAt(i0 + 1) * frac;
+          this.pending.push(floatToInt16(v));
+          pos += this.ratio;
+        }
+        const drop = Math.floor(pos);
+        const rem = total - drop;
+        const nextCarry = new Float32Array(rem);
+        for (let i = 0; i < rem; i++) nextCarry[i] = sampleAt(drop + i);
+        this.carry = nextCarry;
+        this.srcPos = pos - drop;
+      }
+    }
+
+    const out: Int16Array[] = [];
+    while (this.pending.length >= this.chunkSamples) {
+      out.push(Int16Array.from(this.pending.splice(0, this.chunkSamples)));
+    }
+    return out;
+  }
+
+  /** 吐出尾部不足一整包的剩余样本（无剩余返回 null），并清空状态 */
+  flush(): Int16Array | null {
+    // 若 carry 中有残留且 ratio > 1，补算最后一小段（至少有半个输出样本时）
+    if (this.carry.length > 0 && this.ratio > 1) {
+      const start = Math.floor(this.srcPos);
+      if (start < this.carry.length && this.carry.length - start >= Math.max(1, Math.floor(this.ratio / 2))) {
+        let sum = 0;
+        for (let j = start; j < this.carry.length; j++) sum += this.carry[j]!;
+        this.pending.push(floatToInt16(sum / (this.carry.length - start)));
+      }
+    }
+    const rest = this.pending.length > 0 ? Int16Array.from(this.pending) : null;
+    this.reset();
+    return rest;
+  }
+
+  reset(): void {
+    this.carry = new Float32Array(0);
+    this.srcPos = 0;
+    this.pending = [];
+  }
+}
 
 export type MicSupport = { ok: true } | { ok: false; reason: string };
 

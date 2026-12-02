@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { downsampleToInt16, effectiveRate } from './recorder';
+import { downsampleToInt16, effectiveRate, frameRms, Pcm16kChunker, STREAM_CHUNK_SAMPLES } from './recorder';
 
 describe('downsampleToInt16', () => {
   it('48k → 16k 长度约为 1/3，并且是区间平均', () => {
@@ -24,5 +24,48 @@ describe('downsampleToInt16', () => {
     expect(effectiveRate(16000)).toBe(16000);
     expect(effectiveRate(44100)).toBe(16000);
     expect(effectiveRate(48000)).toBe(16000);
+  });
+});
+
+describe('Pcm16kChunker', () => {
+  it('48k → 16k 跨块有状态重采样按 3200 样本（200ms）分包，无块边界漂移', () => {
+    const chunker = new Pcm16kChunker(48000, STREAM_CHUNK_SAMPLES);
+    // 送入 1 秒（48000 样本）的斜坡，切成非整除的 4096 块（模拟 ScriptProcessorNode）
+    const totalIn = 48000;
+    const allChunks: Int16Array[] = [];
+    for (let off = 0; off < totalIn; off += 4096) {
+      const len = Math.min(4096, totalIn - off);
+      const buf = new Float32Array(len).fill(0.5);
+      allChunks.push(...chunker.push(buf));
+    }
+    const tail = chunker.flush();
+    // 1 秒 @ 16kHz = 16000 样本 = 5 个完整 3200 包，无多余漂移
+    expect(allChunks.length).toBe(5);
+    for (const c of allChunks) {
+      expect(c.length).toBe(STREAM_CHUNK_SAMPLES);
+      expect(c[0]).toBe(16384);
+      expect(c[c.length - 1]).toBe(16384);
+    }
+    expect(tail).toBeNull();
+  });
+
+  it('44.1k → 16k 非整数倍采样率跨块累计不漂移，flush 吐出尾部余量', () => {
+    const chunker = new Pcm16kChunker(44100, STREAM_CHUNK_SAMPLES);
+    // 0.5 秒 = 22050 样本 → 约 8000 样本 = 2 满包（6400）+ 约 1600 余量
+    const emitted: Int16Array[] = [];
+    for (let off = 0; off < 22050; off += 4096) {
+      const len = Math.min(4096, 22050 - off);
+      emitted.push(...chunker.push(new Float32Array(len).fill(0.25)));
+    }
+    const tail = chunker.flush();
+    const totalOut = emitted.reduce((s, c) => s + c.length, 0) + (tail?.length ?? 0);
+    expect(emitted.length).toBe(2);
+    expect(totalOut).toBeGreaterThanOrEqual(7999);
+    expect(totalOut).toBeLessThanOrEqual(8001);
+  });
+
+  it('frameRms 计算静音与有声帧能量', () => {
+    expect(frameRms(new Float32Array(100))).toBe(0);
+    expect(frameRms(new Float32Array(100).fill(0.5))).toBeCloseTo(0.5, 5);
   });
 });

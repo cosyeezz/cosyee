@@ -1811,13 +1811,15 @@ export interface Bootstrap {
   httpsUrl?: string | null;
 }
 
-// ───────────── 语音：朗读交付文字（TTS）/ 语音输入（STT），支持豆包云端与本机兜底 ─────────────
-// 本机模型和运行库首次使用时下载到 ~/.cosyee/speech，之后离线可用；豆包密钥存于 ~/.cosyee/speech/doubao.json。
+// ───────────── 语音：朗读交付文字（TTS）/ 语音输入（STT），支持豆包云端（3.0 → 2.0）与本机兜底 ─────────────
+// 本机模型和运行库首次使用时下载到 ~/.cosyee/speech，之后离线可用；豆包密钥存于 ~/.cosyee/speech/doubao.json，用量存于 usage.json。
 //   GET  /api/speech/status            → SpeechStatus
 //   POST /api/speech/prepare { kind }  → SpeechStatus（未就绪则开始下载本机模型；已在下载 / 已就绪时不重复）
 //   GET  /api/speech/settings          → SpeechSettingsView（含 hasKey / keyHint，不下发完整密钥）
 //   POST /api/speech/settings          → SpeechSettingsView（可局部更新；apiKey 留空不改）
 //   POST /api/speech/test              → SpeechTestResult（用当前配置合成一句短文本校验）
+//   GET  /api/speech/usage             → SpeechUsageView（各项已用/免费额度/剩余/今日用量/近 30 天按天数组/本月估算费用/当前是否停用）
+//   POST /api/speech/usage/calibrate   → SpeechUsageView（{ kind, remaining } 按控制台剩余量校准偏移）
 //   POST /api/tts { text }             → TtsPrepared（未就绪 409；text 是交付文字原文 Markdown，服务端清洗、分句）
 //   GET  /api/tts/:id/:i               → 第 i 段音频（audio/wav）
 //   POST /api/stt?rate=16000           → { text }（请求体：单声道 16 位小端 PCM，application/octet-stream；未就绪 409）
@@ -1825,6 +1827,15 @@ export interface Bootstrap {
 export type SpeechKind = 'tts' | 'stt';
 export type SpeechProvider = 'doubao' | 'local';
 export type SpeechCloudState = 'ok' | 'no-key' | 'error';
+export type SpeechTtsEngine = 'tts3' | 'tts2' | 'local';
+export type SpeechUsageKind = 'tts3' | 'tts2' | 'asr';
+export type SpeechBillingPolicy = 'free-only' | 'allow-paid';
+
+/** 3.0 发音词典条目（原词 → 发音修正或替换文本，仅 3.0 生效） */
+export interface SpeechPronunciationRule {
+  word: string;
+  say: string;
+}
 
 export interface SpeechAssetStatus {
   /** missing = 未下载；downloading = 下载 / 解压中；ready = 可用；error = 上次准备失败（可再次 prepare 重试） */
@@ -1844,25 +1855,51 @@ export interface SpeechStatus {
   cloud: SpeechCloudState;
   /** cloud = error 时的简要错误说明（不含密钥） */
   cloudError?: string;
+  /** 当前实际使用的朗读引擎（按 3.0 → 2.0 → 本机 链路解析） */
+  engine: SpeechTtsEngine;
+  /** 云端免费额度或月度上限是否已触发停用 */
+  quotaExhausted: boolean;
+  /** 各项云端能力是否已因额度/上限停用 */
+  stopped?: Record<SpeechUsageKind, boolean>;
+  /** 全部云端朗读停用并回退本机时的提示文案 */
+  quotaNotice?: string;
 }
 
 export interface SpeechSettings {
   provider: SpeechProvider;
-  /** 豆包音色 speaker ID */
+  /** 豆包 3.0 主音色 voice_id（默认小何 3.0） */
+  voice3: string;
+  /** 豆包 2.0 备用音色 speaker ID（默认爽快思思） */
   voice: string;
   /** 朗读语速（0.5–2.0，默认 1.0） */
   speed: number;
   /** 用户自定义识别热词列表 */
   hotwords: string[];
+  /** 3.0 发音词典（仅 3.0 生效） */
+  pronunciation: SpeechPronunciationRule[];
+  /** 说完后等待静默时长（毫秒，500–5000，默认 3000；供后续流式识别使用） */
+  endSilenceMs: number;
+  /** 计费策略：free-only = 免费用完即停；allow-paid = 允许超出后按月度上限估算停用 */
+  billing: SpeechBillingPolicy;
+  /** 允许付费时的月度费用上限（元，默认 30，仅 allow-paid 生效） */
+  monthlyCapYuan: number;
 }
 
+export const DEFAULT_SPEECH_VOICE3 = 'multi_female_xiaohe_taiwan_v3_uranus_bigtts';
 export const DEFAULT_SPEECH_VOICE = 'zh_female_shuangkuaisisi_uranus_bigtts';
+export const DEFAULT_SPEECH_END_SILENCE_MS = 3000;
+export const DEFAULT_SPEECH_MONTHLY_CAP_YUAN = 30;
 
 export const DEFAULT_SPEECH_SETTINGS: SpeechSettings = {
   provider: 'doubao',
+  voice3: DEFAULT_SPEECH_VOICE3,
   voice: DEFAULT_SPEECH_VOICE,
   speed: 1.0,
   hotwords: [],
+  pronunciation: [],
+  endSilenceMs: DEFAULT_SPEECH_END_SILENCE_MS,
+  billing: 'free-only',
+  monthlyCapYuan: DEFAULT_SPEECH_MONTHLY_CAP_YUAN,
 };
 
 /** GET /api/speech/settings 返回视图（密钥只回末 4 位，绝不下发原文） */
@@ -1882,8 +1919,77 @@ export interface SpeechSettingsPatch extends Partial<SpeechSettings> {
 export interface SpeechTestResult {
   ok: boolean;
   provider: SpeechProvider;
+  engine?: SpeechTtsEngine;
   logid?: string;
   error?: string;
+}
+
+/** 单项（tts3 / tts2 / asr）的额度与用量汇总 */
+export interface SpeechUsageItem {
+  kind: SpeechUsageKind;
+  /** 计费单位：tts3/tts2 为字符（3.0 汉字/全角计 2、其余计 1；2.0 每字计 1），asr 为秒 */
+  unit: 'chars' | 'seconds';
+  /** 免费额度总量（tts3: 20000，tts2: 20000，asr: 72000 秒 = 20 小时） */
+  freeQuota: number;
+  /** 累计已用量（含校准偏移，>= 0） */
+  used: number;
+  /** 剩余免费额度（max(0, freeQuota - used)） */
+  remaining: number;
+  /** 今日用量 */
+  today: number;
+  /** 本月用量 */
+  month: number;
+  /** 本月超出免费额度后的估算费用（元） */
+  monthEstimatedYuan: number;
+  /** 单价（元 / 万字符 或 元 / 小时） */
+  unitPriceYuan: number;
+  /** 当前是否因免费用完/过期/月度上限停用 */
+  stopped: boolean;
+  /** 停用原因（未停用时省略） */
+  stopReason?: 'free-quota' | 'expired' | 'monthly-cap';
+}
+
+/** 按天统计的一条记录（近 30 天） */
+export interface SpeechUsageDay {
+  /** YYYY-MM-DD（本机日期） */
+  date: string;
+  tts3: number;
+  tts2: number;
+  /** 识别音频秒数 */
+  asr: number;
+  /** 当日估算费用（元） */
+  estimatedYuan: number;
+}
+
+/** GET /api/speech/usage 与 POST /api/speech/usage/calibrate 返回结果 */
+export interface SpeechUsageView {
+  /** 免费额度起算日（YYYY-MM-DD） */
+  quotaStartDate: string;
+  /** 免费额度到期日（YYYY-MM-DD） */
+  quotaExpireDate: string;
+  /** 免费额度是否已过期 */
+  quotaExpired: boolean;
+  /** free-only 停用阈值比例（0.98） */
+  stopThreshold: number;
+  billing: SpeechBillingPolicy;
+  monthlyCapYuan: number;
+  items: Record<SpeechUsageKind, SpeechUsageItem>;
+  /** 近 30 天按天数组（从旧到新，共 30 天） */
+  days: SpeechUsageDay[];
+  /** 本月估算总费用（元） */
+  monthEstimatedYuan: number;
+  /** 全部云端朗读（3.0 与 2.0）是否都已停用 */
+  ttsStopped: boolean;
+  /** 云端识别是否已停用 */
+  asrStopped: boolean;
+  /** 任意一项云端是否已停用 */
+  anyStopped: boolean;
+}
+
+/** POST /api/speech/usage/calibrate 请求体（remaining 单位与对应项的 unit 一致：tts3/tts2 为字符，asr 为秒） */
+export interface SpeechUsageCalibrateInput {
+  kind: SpeechUsageKind;
+  remaining: number;
 }
 
 /** 朗读准备结果：count 段音频，按 /api/tts/:id/0..count-1 依次播放；没有可朗读的内容时 count = 0 */

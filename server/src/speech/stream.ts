@@ -6,7 +6,7 @@
 import crypto from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import zlib from 'node:zlib';
-import type { SpeechSettings } from '@cosyee/shared';
+import type { SpeechPronunciationRule, SpeechSettings } from '@cosyee/shared';
 import WebSocket, { type RawData } from 'ws';
 import {
   COMP_GZIP,
@@ -22,6 +22,7 @@ import {
   SER_JSON,
   speedToSpeechRate,
 } from './doubao.js';
+import { Doubao3BidiTtsClient } from './doubao3.js';
 import { IncrementalSpeechCleaner } from './text.js';
 
 export const DOUBAO_BIDI_TTS_URL = 'wss://openspeech.bytedance.com/api/v3/tts/bidirection';
@@ -264,9 +265,20 @@ export interface BidiSessionParams {
   voice: string;
   speed: number;
   sectionId?: string;
+  pronunciation?: readonly SpeechPronunciationRule[];
   onAudio: (pcm: Buffer) => void;
   onDone: () => void;
   onError: (err: DoubaoError) => void;
+}
+
+/** 3.0 / 2.0 双向流式 TTS 客户端统一接口 */
+export interface BidiTtsClientLike {
+  readonly logid: string | undefined;
+  startSession(params: BidiSessionParams): Promise<string>;
+  sendText(text: string): void;
+  finishSession(): void;
+  cancelSession(): Promise<void>;
+  close(): void;
 }
 
 interface ActiveBidiSession {
@@ -773,7 +785,7 @@ export type TtsStreamServerMsg =
 
 export interface FrontendWebSocketLike {
   readonly readyState: number;
-  on(event: 'message', listener: (data: RawData) => void): unknown;
+  on(event: 'message', listener: (data: RawData, isBinary?: boolean) => void): unknown;
   on(event: 'close', listener: () => void): unknown;
   on(event: 'error', listener: (err: Error) => void): unknown;
   send(data: string | Buffer): void;
@@ -786,23 +798,34 @@ export interface SpeechStreamDeps {
   warnOnce(reasonKey: string, detail: string): void;
   recordCloudFailure(err: unknown): void;
   recordCloudSuccess(): void;
+  /** 判断指定云端朗读引擎当前是否允许使用（未被额度/上限策略停用）；未提供时默认允许 */
+  isEngineAllowed?: (engine: 'tts3' | 'tts2') => boolean;
+  /** 本轮流式朗读成功出声后记录实际送出的文本用量 */
+  recordUsage?: (engine: 'tts3' | 'tts2', text: string) => void;
+  createBidi3Client?: (apiKey: string) => BidiTtsClientLike;
   createBidiClient?: (apiKey: string) => DoubaoBidiTtsClient;
 }
 
 /**
- * 把一条前端 WebSocket（/api/tts/stream）桥接到豆包双向流式 TTS：
+ * 把一条前端 WebSocket（/api/tts/stream）桥接到豆包双向流式 TTS（按 3.0 → 2.0 → 本机回退链路）：
  * - 按 start / append / end / cancel 串行管理会话；
- * - 增量 Markdown 经 IncrementalSpeechCleaner 清洗后直推豆包 TaskRequest；
- * - provider=local、无 Key、建连/会话失败时发送 fallback 通知前端回退按句本地合成。
+ * - 增量 Markdown 经 IncrementalSpeechCleaner 清洗后直推豆包双向流式接口；
+ * - provider=local、无 Key、额度停用、建连/会话失败时发送 fallback 通知前端回退按句本地合成。
  */
 export function attachTtsStream(ws: FrontendWebSocketLike, deps: SpeechStreamDeps): () => void {
-  let client: DoubaoBidiTtsClient | null = null;
-  let clientApiKey: string | null = null;
+  let client3: BidiTtsClientLike | null = null;
+  let client2: BidiTtsClientLike | null = null;
+  let client3ApiKey: string | null = null;
+  let client2ApiKey: string | null = null;
+  let activeClient: BidiTtsClientLike | null = null;
+  let activeEngine: 'tts3' | 'tts2' | null = null;
   let activeTurnId: string | null = null;
   let activeGen = 0;
   let cleaner = new IncrementalSpeechCleaner();
   let hadSpeakableText = false;
+  let sentTexts: string[] = [];
   let receivedAudio = false;
+  let usageRecorded = false;
   let opChain: Promise<void> = Promise.resolve();
   let disposed = false;
 
@@ -824,20 +847,43 @@ export function attachTtsStream(ws: FrontendWebSocketLike, deps: SpeechStreamDep
     }
   };
 
-  const ensureClient = (apiKey: string): DoubaoBidiTtsClient => {
-    if (client && clientApiKey === apiKey) return client;
-    client?.close();
-    clientApiKey = apiKey;
-    client = deps.createBidiClient ? deps.createBidiClient(apiKey) : new DoubaoBidiTtsClient({ apiKey });
-    return client;
+  const flushUsageOnce = () => {
+    if (usageRecorded || !activeEngine || !deps.recordUsage) return;
+    const text = sentTexts.join('');
+    if (!text) return;
+    usageRecorded = true;
+    deps.recordUsage(activeEngine, text);
+  };
+
+  const ensureClient = (engine: 'tts3' | 'tts2', apiKey: string): BidiTtsClientLike => {
+    if (engine === 'tts3') {
+      if (client3 && client3ApiKey === apiKey) return client3;
+      client3?.close();
+      client3ApiKey = apiKey;
+      client3 = deps.createBidi3Client ? deps.createBidi3Client(apiKey) : new Doubao3BidiTtsClient({ apiKey });
+      return client3;
+    }
+    if (client2 && client2ApiKey === apiKey) return client2;
+    client2?.close();
+    client2ApiKey = apiKey;
+    client2 = deps.createBidiClient ? deps.createBidiClient(apiKey) : new DoubaoBidiTtsClient({ apiKey });
+    return client2;
   };
 
   const handleStart = async (turnId: string, sectionId?: string): Promise<void> => {
+    if (activeClient && activeTurnId) {
+      if (receivedAudio) flushUsageOnce();
+      await activeClient.cancelSession().catch(() => {});
+    }
     const myGen = ++activeGen;
     activeTurnId = turnId;
+    activeClient = null;
+    activeEngine = null;
     cleaner = new IncrementalSpeechCleaner();
     hadSpeakableText = false;
+    sentTexts = [];
     receivedAudio = false;
+    usageRecorded = false;
 
     const settings = deps.getSettings();
     if (settings.provider !== 'doubao') {
@@ -854,89 +900,118 @@ export function attachTtsStream(ws: FrontendWebSocketLike, deps: SpeechStreamDep
       return;
     }
 
-    const bidi = ensureClient(apiKey);
-    try {
-      await bidi.startSession({
-        voice: settings.voice,
-        speed: settings.speed,
-        ...(sectionId ? { sectionId } : {}),
-        onAudio: (pcm) => {
-          if (disposed || myGen !== activeGen || activeTurnId !== turnId) return;
-          receivedAudio = true;
-          deps.recordCloudSuccess();
-          sendPcm(pcm);
-        },
-        onDone: () => {
-          if (disposed || myGen !== activeGen || activeTurnId !== turnId) return;
-          activeTurnId = null;
-          sendJson({ t: 'done', turnId });
-        },
-        onError: (err) => {
-          if (disposed || myGen !== activeGen || activeTurnId !== turnId) return;
-          deps.recordCloudFailure(err);
-          activeTurnId = null;
-          if (!receivedAudio) {
-            sendJson({ t: 'fallback', turnId, reason: err.reasonKey, message: err.message });
-          } else {
-            sendJson({ t: 'error', turnId, reason: err.reasonKey, message: err.message });
-          }
-        },
-      });
-      if (disposed || myGen !== activeGen) return;
-      sendJson({
-        t: 'ready',
-        turnId,
-        sampleRate: DOUBAO_TTS_SAMPLE_RATE,
-        format: 'pcm_s16le',
-        ...(bidi.logid ? { logid: bidi.logid } : {}),
-      });
-    } catch (e) {
-      if (disposed || myGen !== activeGen) return;
-      deps.recordCloudFailure(e);
+    const isAllowed = deps.isEngineAllowed ?? (() => true);
+    const candidates: Array<'tts3' | 'tts2'> = [];
+    if (isAllowed('tts3')) candidates.push('tts3');
+    if (isAllowed('tts2')) candidates.push('tts2');
+
+    if (candidates.length === 0) {
+      deps.warnOnce('quota-tts-all', '豆包云端朗读额度已用完');
       activeTurnId = null;
-      const reason = e instanceof DoubaoError ? e.reasonKey : 'connect-error';
-      const message = e instanceof Error ? e.message : String(e);
-      sendJson({ t: 'fallback', turnId, reason, message });
+      sendJson({ t: 'fallback', turnId, reason: 'quota-exhausted', message: '豆包云端朗读额度已用完' });
+      return;
     }
+
+    let lastErr: unknown = null;
+    for (const engine of candidates) {
+      const bidi = ensureClient(engine, apiKey);
+      const voice = engine === 'tts3' ? settings.voice3 : settings.voice;
+      try {
+        await bidi.startSession({
+          voice,
+          speed: settings.speed,
+          ...(sectionId ? { sectionId } : {}),
+          ...(engine === 'tts3' && settings.pronunciation.length > 0
+            ? { pronunciation: settings.pronunciation }
+            : {}),
+          onAudio: (pcm) => {
+            if (disposed || myGen !== activeGen || activeTurnId !== turnId) return;
+            receivedAudio = true;
+            deps.recordCloudSuccess();
+            sendPcm(pcm);
+          },
+          onDone: () => {
+            if (disposed || myGen !== activeGen || activeTurnId !== turnId) return;
+            if (receivedAudio) flushUsageOnce();
+            activeTurnId = null;
+            sendJson({ t: 'done', turnId });
+          },
+          onError: (err) => {
+            if (disposed || myGen !== activeGen || activeTurnId !== turnId) return;
+            deps.recordCloudFailure(err);
+            if (receivedAudio) flushUsageOnce();
+            activeTurnId = null;
+            if (!receivedAudio) {
+              sendJson({ t: 'fallback', turnId, reason: err.reasonKey, message: err.message });
+            } else {
+              sendJson({ t: 'error', turnId, reason: err.reasonKey, message: err.message });
+            }
+          },
+        });
+        if (disposed || myGen !== activeGen) return;
+        activeClient = bidi;
+        activeEngine = engine;
+        sendJson({
+          t: 'ready',
+          turnId,
+          sampleRate: DOUBAO_TTS_SAMPLE_RATE,
+          format: 'pcm_s16le',
+          ...(bidi.logid ? { logid: bidi.logid } : {}),
+        });
+        return;
+      } catch (e) {
+        if (disposed || myGen !== activeGen) return;
+        lastErr = e;
+        deps.recordCloudFailure(e);
+      }
+    }
+
+    activeTurnId = null;
+    const reason = lastErr instanceof DoubaoError ? lastErr.reasonKey : 'connect-error';
+    const message = lastErr instanceof Error ? lastErr.message : String(lastErr ?? '连接失败');
+    sendJson({ t: 'fallback', turnId, reason, message });
   };
 
   const handleAppend = (turnId: string, text: string): void => {
-    if (disposed || activeTurnId !== turnId || !client) return;
+    if (disposed || activeTurnId !== turnId || !activeClient) return;
     const cleaned = cleaner.push(text);
     if (cleaned) {
       hadSpeakableText = true;
-      client.sendText(cleaned);
+      sentTexts.push(cleaned);
+      activeClient.sendText(cleaned);
     }
   };
 
   const handleEnd = async (turnId: string): Promise<void> => {
-    if (disposed || activeTurnId !== turnId || !client) return;
+    if (disposed || activeTurnId !== turnId || !activeClient) return;
     const tail = cleaner.flush();
     if (tail) {
       hadSpeakableText = true;
-      client.sendText(tail);
+      sentTexts.push(tail);
+      activeClient.sendText(tail);
     }
     if (!hadSpeakableText) {
       // 整轮没有任何可朗读文字（例如纯分隔线或空白）：取消空会话并直接返回 done
       const myGen = activeGen;
-      await client.cancelSession();
+      await activeClient.cancelSession();
       if (!disposed && myGen === activeGen && activeTurnId === turnId) {
         activeTurnId = null;
         sendJson({ t: 'done', turnId });
       }
       return;
     }
-    client.finishSession();
+    activeClient.finishSession();
   };
 
   const handleCancel = async (turnId?: string): Promise<void> => {
     if (turnId && activeTurnId && turnId !== activeTurnId) return;
     const canceledTurn = turnId ?? activeTurnId ?? undefined;
+    if (receivedAudio) flushUsageOnce();
     activeGen++;
     activeTurnId = null;
     cleaner.reset();
-    if (client) {
-      await client.cancelSession();
+    if (activeClient) {
+      await activeClient.cancelSession();
     }
     sendJson({ t: 'canceled', ...(canceledTurn ? { turnId: canceledTurn } : {}) });
   };
@@ -986,8 +1061,12 @@ export function attachTtsStream(ws: FrontendWebSocketLike, deps: SpeechStreamDep
     disposed = true;
     activeGen++;
     activeTurnId = null;
-    client?.close();
-    client = null;
+    activeClient = null;
+    activeEngine = null;
+    client3?.close();
+    client3 = null;
+    client2?.close();
+    client2 = null;
   };
 
   ws.on('close', cleanup);

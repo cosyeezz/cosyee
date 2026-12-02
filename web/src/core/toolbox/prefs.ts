@@ -1,13 +1,13 @@
 // 顶栏工具箱放置设置（按设备存 localStorage）。
 // 每个工具可选「放顶栏 / 收进工具箱」；
-// 默认：桌面端两步验证和浏览器在顶栏、其余在工具箱；手机端（≤600px）默认都收进工具箱。
+// 默认：桌面端两步验证、浏览器和语音用量在顶栏、其余在工具箱；手机端（≤600px）默认都收进工具箱。
 // 旧存档缺新工具的字段时取默认值。
 import { useCallback, useEffect, useState } from 'react';
 import { useMediaQuery } from '../../ui/layout/useMediaQuery';
 
-export type ToolboxToolId = 'twofa' | 'browser' | 'checkin' | 'tailnet' | 'files';
+export type ToolboxToolId = 'twofa' | 'browser' | 'checkin' | 'tailnet' | 'speech' | 'files';
 
-const TOOL_IDS: readonly ToolboxToolId[] = ['twofa', 'browser', 'checkin', 'tailnet', 'files'];
+const TOOL_IDS: readonly ToolboxToolId[] = ['twofa', 'browser', 'checkin', 'tailnet', 'speech', 'files'];
 
 export type ToolboxPlacement = Record<ToolboxToolId, boolean>;
 
@@ -16,9 +16,9 @@ export const TOOLBOX_MOBILE_QUERY = '(max-width: 600px)';
 
 export function defaultToolboxPlacement(mobile: boolean): ToolboxPlacement {
   if (mobile) {
-    return { twofa: false, browser: false, checkin: false, tailnet: false, files: false };
+    return { twofa: false, browser: false, checkin: false, tailnet: false, speech: false, files: false };
   }
-  return { twofa: true, browser: true, checkin: false, tailnet: false, files: false };
+  return { twofa: true, browser: true, checkin: false, tailnet: false, speech: true, files: false };
 }
 
 export function readSavedToolboxPlacement(): ToolboxPlacement | null {

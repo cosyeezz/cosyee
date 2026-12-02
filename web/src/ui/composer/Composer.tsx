@@ -7,7 +7,18 @@ import { isVideoPath, itemKind, labelChips, type ChipKind, parseUserText, serial
 import { buildQuotedMessage, type QuoteReply } from '../../core/quote';
 import { api } from '../../core/api';
 import { ensureSpeech } from '../../core/speech/ensure';
-import { micSupport, startRecording, type Recorder } from '../../core/speech/recorder';
+import {
+  downsampleToInt16,
+  effectiveRate,
+  frameRms,
+  micSupport,
+  openMic,
+  Pcm16kChunker,
+  TARGET_RATE,
+  type Mic,
+} from '../../core/speech/recorder';
+import * as sttStream from '../../core/speech/sttStream';
+import type { SttStreamSession } from '../../core/speech/sttStream';
 import { acquireWakeLock } from '../../core/speech/wakeLock';
 import { splitUserText } from '../flow/format';
 import { AttachmentTag } from '../flow/UserMessage';
@@ -25,6 +36,7 @@ import { prepareUpload } from './compressImage';
 import { CHIP_CLASS, insertNodesAt, isEditorEmpty, isPendingChip, readSegments, relabelChips } from './editorDom';
 import { clearSessionDraft, DRAFT_DELAY_MS, readSessionDraft, writeSessionDraft } from './draft';
 import { applyTextEdit, charBeforeNode, getSelectionOffsets, highlightEditor, scanEditor, setEditorContent, setSelectionOffsets } from './mdEditorDom';
+import { computeDictationReplace, type DictationSpan } from './dictationRange';
 import { CHIP_CHAR, tokenize } from './mdHighlight';
 import { listIndentEdit, listNewlineEdit } from './mdList';
 import { filterSlash, matchSlash, type SlashItem } from './slash';
@@ -664,66 +676,115 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   };
 
   // ───────────── 语音输入 ─────────────
-  // 点一下开始录音，再点一下停止 → 必要时下载识别模型 → 上传识别 → 文字插到光标处（不自动发送）
-  const [mic, setMic] = useState<{ phase: 'idle' | 'recording' | 'downloading' | 'recognizing'; pct?: number | null }>({ phase: 'idle' });
+  // 点一下开始流式听写（实时把识别文字写到光标处，不自动发送），再点一下或连续 10 秒无声结束；
+  // 豆包流式不可用或中途异常时，自动回退为整段录音 + /api/stt 识别。
+  const [mic, setMic] = useState<{ phase: 'idle' | 'recording' | 'streaming' | 'downloading' | 'recognizing'; pct?: number | null }>({ phase: 'idle' });
   const [micSecs, setMicSecs] = useState(0);
-  const recorder = useRef<Recorder | null>(null);
+  interface ActiveDictation {
+    mic: Mic;
+    rawChunks: Float32Array[];
+    rate: number;
+    chunker: Pcm16kChunker | null;
+    session: SttStreamSession | null;
+    span: DictationSpan;
+    lastText: string;
+    silenceMs: number;
+    ending: boolean;
+    done: boolean;
+    finalTimer: ReturnType<typeof setTimeout> | null;
+  }
+  const dictation = useRef<ActiveDictation | null>(null);
   const micTick = useRef<ReturnType<typeof setInterval> | null>(null);
   const micWake = useRef<(() => void) | null>(null);
   const micAlive = useRef(true);
   const MAX_REC_SECS = 120;
+  const SILENCE_RMS_THRESHOLD = 0.012;
+  const AUTO_STOP_SILENCE_MS = 10_000;
+  const FINAL_WAIT_MS = 5000;
   const clearTick = () => { if (micTick.current) { clearInterval(micTick.current); micTick.current = null; } };
   const releaseMicWake = () => { micWake.current?.(); micWake.current = null; };
-  useEffect(() => {
-    micAlive.current = true;
-    return () => { micAlive.current = false; clearTick(); releaseMicWake(); recorder.current?.cancel(); recorder.current = null; };
-  }, []);
-  // 进入通话模式时立即中止单次录音，避免两路麦克风冲突
-  useEffect(() => {
-    if (!props.callActive) return;
-    if (recorder.current) {
-      clearTick();
-      releaseMicWake();
-      recorder.current.cancel();
-      recorder.current = null;
-      setMic({ phase: 'idle' });
-    }
-  }, [props.callActive]);
-
-  const insertRecognized = (text: string) => {
-    const ed = editorRef.current;
-    if (!ed) return;
-    ed.focus();
-    const sel = window.getSelection();
-    if (savedRange.current && sel && !ed.contains(sel.anchorNode)) {
-      sel.removeAllRanges();
-      sel.addRange(savedRange.current);
-    }
-    if (!document.execCommand('insertText', false, text)) {
-      insertNodesAt(ed, savedRange.current, [document.createTextNode(text)]);
-    }
-    afterChange();
-  };
-
-  const finishRecording = async () => {
-    const rec = recorder.current;
-    if (!rec) return;
-    recorder.current = null;
+  const abortDictation = useCallback(() => {
     clearTick();
     releaseMicWake();
+    const d = dictation.current;
+    dictation.current = null;
+    if (!d) return;
+    d.done = true;
+    if (d.finalTimer) {
+      clearTimeout(d.finalTimer);
+      d.finalTimer = null;
+    }
+    d.session?.cancel();
+    d.session = null;
+    d.mic.close();
+  }, []);
+  useEffect(() => {
+    micAlive.current = true;
+    return () => { micAlive.current = false; abortDictation(); };
+  }, [abortDictation]);
+  // 进入通话模式时立即中止单次录音/听写，避免两路麦克风冲突
+  useEffect(() => {
+    if (!props.callActive) return;
+    if (dictation.current) {
+      abortDictation();
+      setMic({ phase: 'idle' });
+    }
+  }, [props.callActive, abortDictation]);
+
+  const applyDictationText = (d: ActiveDictation, text: string) => {
+    const ed = editorRef.current;
+    if (!ed) return;
+    const { text: curText } = scanEditor(ed);
+    const { edit, nextSpan } = computeDictationReplace(curText.length, d.span, text);
+    applyTextEdit(ed, edit);
+    d.span = nextSpan;
+    d.lastText = text;
+    afterChange();
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount && ed.contains(sel.anchorNode)) {
+      savedRange.current = sel.getRangeAt(0).cloneRange();
+    }
+  };
+
+  const resolveInitialDictationSpan = (): DictationSpan => {
+    const ed = editorRef.current;
+    if (!ed) return { from: 0, to: 0 };
+    const r = savedRange.current;
+    if (r && ed.contains(r.startContainer) && ed.contains(r.endContainer)) {
+      const { offsets } = scanEditor(ed, [
+        { node: r.startContainer, offset: r.startOffset },
+        { node: r.endContainer, offset: r.endOffset },
+      ]);
+      if (offsets[0] >= 0 && offsets[1] >= 0) {
+        return { from: Math.min(offsets[0], offsets[1]), to: Math.max(offsets[0], offsets[1]) };
+      }
+    }
+    const selOff = getSelectionOffsets(ed);
+    if (selOff) {
+      return { from: Math.min(selOff.anchor, selOff.focus), to: Math.max(selOff.anchor, selOff.focus) };
+    }
+    const { text } = scanEditor(ed);
+    return { from: text.length, to: text.length };
+  };
+
+  const runBatchFallback = async (d: ActiveDictation) => {
     try {
-      const { pcm, rate } = await rec.stop();
+      const pcm = downsampleToInt16(d.rawChunks, d.rate, TARGET_RATE);
+      const outRate = effectiveRate(d.rate, TARGET_RATE);
       if (!micAlive.current) return;
-      if (pcm.length < rate / 4) { setMic({ phase: 'idle' }); showHint('没有识别到语音'); return; } // 不足 0.25 秒
+      if (pcm.length < outRate / 4) {
+        if (!d.lastText) showHint('没有识别到语音');
+        return;
+      }
       setMic({ phase: 'downloading', pct: null });
       await ensureSpeech('stt', (pct) => { if (micAlive.current) setMic({ phase: 'downloading', pct }); });
       if (!micAlive.current) return;
       setMic({ phase: 'recognizing' });
-      const { text } = await api.stt(pcm, rate);
+      const { text } = await api.stt(pcm, outRate);
       if (!micAlive.current) return;
       const t = text.trim();
-      if (t) insertRecognized(t);
-      else showHint('没有识别到语音');
+      if (t) applyDictationText(d, t);
+      else if (!d.lastText) showHint('没有识别到语音');
     } catch (err) {
       if (micAlive.current) showHint(`语音识别失败：${err instanceof Error ? err.message : err}`);
     } finally {
@@ -731,17 +792,149 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     }
   };
 
+  const finishRecording = async () => {
+    const d = dictation.current;
+    if (!d || d.done || d.ending) return;
+    d.ending = true;
+    clearTick();
+    releaseMicWake();
+    d.mic.close();
+
+    if (d.session) {
+      setMic({ phase: 'recognizing' });
+      const rest = d.chunker?.flush();
+      if (rest && rest.length > 0) d.session.sendPcm(rest);
+      d.session.end();
+      d.finalTimer = setTimeout(() => {
+        d.finalTimer = null;
+        if (d.done || dictation.current !== d) return;
+        d.done = true;
+        dictation.current = null;
+        d.session?.cancel();
+        d.session = null;
+        if (d.lastText.trim()) {
+          if (micAlive.current) setMic({ phase: 'idle' });
+        } else {
+          void runBatchFallback(d);
+        }
+      }, FINAL_WAIT_MS);
+      return;
+    }
+
+    d.done = true;
+    dictation.current = null;
+    await runBatchFallback(d);
+  };
+
   const onMicClick = async () => {
     if (disabled || props.callActive) return;
-    if (mic.phase === 'recording') { void finishRecording(); return; }
+    if (mic.phase === 'recording' || mic.phase === 'streaming') { void finishRecording(); return; }
     if (mic.phase !== 'idle') return; // 下载 / 识别中
     const sup = micSupport();
     if (!sup.ok) { showHint(sup.reason); return; }
+    const initialSpan = resolveInitialDictationSpan();
+    const canStream = sttStream.isSupported();
     try {
-      setMic({ phase: 'recording' }); // 先占位，防止授权弹窗期间重复点击
-      const rec = await startRecording();
-      if (!micAlive.current || latest.current.callActive) { rec.cancel(); return; }
-      recorder.current = rec;
+      setMic({ phase: canStream ? 'streaming' : 'recording' }); // 先占位，防止授权弹窗期间重复点击
+      let dRef: ActiveDictation | null = null;
+      const m = await openMic((f) => {
+        const d = dRef;
+        if (!d || d.done || d.ending) return;
+        d.rawChunks.push(f);
+        if (d.session && d.chunker) {
+          for (const chunk of d.chunker.push(f)) {
+            d.session.sendPcm(chunk);
+          }
+          const ms = (f.length / d.rate) * 1000;
+          if (frameRms(f) > SILENCE_RMS_THRESHOLD) {
+            d.silenceMs = 0;
+          } else {
+            d.silenceMs += ms;
+            if (d.silenceMs >= AUTO_STOP_SILENCE_MS) {
+              void finishRecording();
+            }
+          }
+        }
+      });
+      if (!micAlive.current || latest.current.callActive) { m.close(); return; }
+
+      const d: ActiveDictation = {
+        mic: m,
+        rawChunks: [],
+        rate: m.rate,
+        chunker: canStream ? new Pcm16kChunker(m.rate) : null,
+        session: null,
+        span: initialSpan,
+        lastText: '',
+        silenceMs: 0,
+        ending: false,
+        done: false,
+        finalTimer: null,
+      };
+      dRef = d;
+      dictation.current = d;
+
+      if (canStream) {
+        const handleStreamFallback = () => {
+          if (d.done || dictation.current !== d) return;
+          if (d.finalTimer) {
+            clearTimeout(d.finalTimer);
+            d.finalTimer = null;
+          }
+          d.session = null;
+          d.chunker = null;
+          if (d.ending) {
+            d.done = true;
+            dictation.current = null;
+            if (d.lastText.trim()) {
+              if (micAlive.current) setMic({ phase: 'idle' });
+            } else {
+              void runBatchFallback(d);
+            }
+          } else if (micAlive.current) {
+            // 无缝降级为整段录音，继续采集原始 PCM，等用户再点停止后走 /api/stt
+            setMic({ phase: 'recording' });
+          }
+        };
+
+        const sess = sttStream.startSession(
+          {
+            onPartial: (text) => {
+              if (d.done || dictation.current !== d || !micAlive.current) return;
+              if (text !== d.lastText) applyDictationText(d, text);
+            },
+            onDefinite: (text) => {
+              if (d.done || dictation.current !== d || !micAlive.current) return;
+              if (text !== d.lastText) applyDictationText(d, text);
+            },
+            onFinal: (text) => {
+              if (d.done || dictation.current !== d) return;
+              d.done = true;
+              dictation.current = null;
+              if (d.finalTimer) {
+                clearTimeout(d.finalTimer);
+                d.finalTimer = null;
+              }
+              d.session = null;
+              if (!micAlive.current) return;
+              const finalText = (text || d.lastText).trim();
+              if (finalText) applyDictationText(d, finalText);
+              else if (!d.lastText) showHint('没有识别到语音');
+              setMic({ phase: 'idle' });
+            },
+            onFallback: handleStreamFallback,
+            onError: handleStreamFallback,
+          },
+          { rate: TARGET_RATE },
+        );
+        if (sess) {
+          d.session = sess;
+        } else {
+          d.chunker = null;
+          setMic({ phase: 'recording' });
+        }
+      }
+
       micWake.current = acquireWakeLock();
       setMicSecs(0);
       const t0 = Date.now();
@@ -760,8 +953,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const touch = useMediaQuery(TOUCH_QUERY);
   const micSup = micSupport();
   const micBusy = mic.phase === 'downloading' || mic.phase === 'recognizing';
+  const micActive = mic.phase === 'recording' || mic.phase === 'streaming';
+  const micTime = `${Math.floor(micSecs / 60)}:${String(micSecs % 60).padStart(2, '0')}`;
   const micLabel =
-    mic.phase === 'recording' ? `${Math.floor(micSecs / 60)}:${String(micSecs % 60).padStart(2, '0')}`
+    mic.phase === 'streaming' ? `听写中 ${micTime}`
+    : mic.phase === 'recording' ? micTime
     : mic.phase === 'downloading' ? (mic.pct != null ? `下载识别模型 ${mic.pct}%` : '下载识别模型…')
     : mic.phase === 'recognizing' ? '识别中…'
     : null;
@@ -1086,9 +1282,21 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           )}
           <button
             type="button"
-            className={`cz-composer__btn${mic.phase === 'recording' ? ' is-recording' : ''}`}
-            title={props.callActive ? '通话中' : mic.phase === 'recording' ? '停止录音并识别' : micBusy ? '识别中…' : '语音输入'}
-            aria-label={props.callActive ? '通话中' : mic.phase === 'recording' ? '停止录音并识别' : '语音输入'}
+            className={`cz-composer__btn${micActive ? ' is-recording' : ''}`}
+            title={
+              props.callActive ? '通话中'
+              : mic.phase === 'streaming' ? '正在听写，点击结束'
+              : mic.phase === 'recording' ? '停止录音并识别'
+              : micBusy ? '识别中…'
+              : '语音输入'
+            }
+            aria-label={
+              props.callActive ? '通话中'
+              : mic.phase === 'streaming' ? '正在听写，点击结束'
+              : mic.phase === 'recording' ? '停止录音并识别'
+              : micBusy ? '识别中…'
+              : '语音输入'
+            }
             aria-disabled={!micSup.ok || micBusy || !!props.callActive || undefined}
             disabled={disabled || !!props.callActive}
             onMouseDown={keepFocus}

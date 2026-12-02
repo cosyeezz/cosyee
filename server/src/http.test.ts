@@ -911,6 +911,31 @@ describe('语音接口（未下载模型）', () => {
     expect((await post('/api/tts', JSON.stringify({}))).status).toBe(400);
     expect((await post('/api/stt?rate=1', new Uint8Array(4), 'application/octet-stream')).status).toBe(400);
     expect((await fetch(`${base}/api/tts/0123456789abcdef/0`, { headers: auth })).status).toBe(404);
+    expect((await post('/api/speech/usage/calibrate', JSON.stringify({ kind: 'bad', remaining: 100 }))).status).toBe(400);
+    expect((await post('/api/speech/usage/calibrate', JSON.stringify({ kind: 'tts3', remaining: -1 }))).status).toBe(400);
+  });
+
+  it('用量查询与控制台剩余量校准（GET /api/speech/usage & POST /api/speech/usage/calibrate）', async () => {
+    const r1 = await fetch(`${base}/api/speech/usage`, { headers: auth });
+    expect(r1.status).toBe(200);
+    const u1 = (await r1.json()) as {
+      quotaStartDate: string;
+      quotaExpireDate: string;
+      items: Record<string, { used: number; freeQuota: number; remaining: number; stopped: boolean }>;
+      days: unknown[];
+    };
+    expect(u1.quotaStartDate).toBe('2026-12-02');
+    expect(u1.quotaExpireDate).toBe('2027-06-02');
+    expect(u1.items.tts2!.used).toBe(1506);
+    expect(u1.items.tts2!.remaining).toBe(18494);
+    expect(u1.items.tts3!.used).toBe(0);
+    expect(u1.days).toHaveLength(30);
+
+    const r2 = await post('/api/speech/usage/calibrate', JSON.stringify({ kind: 'tts3', remaining: 15000 }));
+    expect(r2.status).toBe(200);
+    const u2 = (await r2.json()) as typeof u1;
+    expect(u2.items.tts3!.remaining).toBe(15000);
+    expect(u2.items.tts3!.used).toBe(5000);
   });
 });
 

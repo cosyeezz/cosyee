@@ -70,6 +70,16 @@ const h = vi.hoisted(() => {
     streamDispose: vi.fn(() => {
       setStreamBusy(false);
     }),
+
+    // sttStream mock
+    sttStreamSupported: false,
+    sttSessions: [] as Array<{
+      callbacks: import('./sttStream').SttStreamCallbacks;
+      sentPcm: Int16Array[];
+      ended: boolean;
+      canceled: boolean;
+    }>,
+    speechSettings: vi.fn(async () => ({ endSilenceMs: 3000 })),
   };
 });
 
@@ -83,7 +93,7 @@ vi.mock('./recorder', async (orig) => ({
   },
 }));
 vi.mock('./ensure', () => ({ ensureSpeech: async () => {} }));
-vi.mock('../api', () => ({ api: { stt: h.stt } }));
+vi.mock('../api', () => ({ api: { stt: h.stt, speechSettings: h.speechSettings } }));
 vi.mock('./player', () => ({
   unlock: h.unlock,
   stop: h.stop,
@@ -102,6 +112,20 @@ vi.mock('./streamPlayer', () => ({
   endTurn: h.streamEndTurn,
   cancel: h.streamCancel,
   dispose: h.streamDispose,
+}));
+vi.mock('./sttStream', () => ({
+  isSupported: () => h.sttStreamSupported,
+  startSession: (callbacks: import('./sttStream').SttStreamCallbacks) => {
+    if (!h.sttStreamSupported) return null;
+    const rec = { callbacks, sentPcm: [] as Int16Array[], ended: false, canceled: false };
+    h.sttSessions.push(rec);
+    return {
+      get active() { return !rec.canceled; },
+      sendPcm: (pcm: Int16Array) => { rec.sentPcm.push(pcm); },
+      end: () => { rec.ended = true; },
+      cancel: () => { rec.canceled = true; },
+    };
+  },
 }));
 
 import * as call from './call';
@@ -142,6 +166,9 @@ describe('全双工通话模式', () => {
     h.streamEndTurn.mockClear();
     h.streamCancel.mockClear();
     h.streamDispose.mockClear();
+    h.sttStreamSupported = false;
+    h.sttSessions.length = 0;
+    h.speechSettings.mockReset().mockResolvedValue({ endSilenceMs: 3000 });
   });
   afterEach(() => call.hangup());
 
@@ -417,5 +444,108 @@ describe('全双工通话模式', () => {
     } finally {
       warnSpy.mockRestore();
     }
+  });
+
+  it('流式识别：definite 且本地静音达 endSilenceMs 才结束发送，说话中实时更新 partial', async () => {
+    h.sttStreamSupported = true;
+    h.speechSettings.mockResolvedValue({ endSilenceMs: 2000 });
+    const send = vi.fn(() => true);
+    await call.start({ send, interrupt: vi.fn(), running: () => false });
+
+    // 预留 5 帧底噪，随后说 6 帧（600ms）触发 VAD 起音并建流式会话
+    for (let i = 0; i < 5; i++) h.onFrame!(frame(0.002));
+    for (let i = 0; i < 6; i++) h.onFrame!(frame(0.3));
+    expect(h.sttSessions.length).toBe(1);
+    const sess = h.sttSessions[0]!;
+    expect(sess.sentPcm.length).toBeGreaterThan(0);
+
+    // 收到 partial：更新 CallState.partial，不发送
+    sess.callbacks.onPartial?.('帮我跑', '');
+    expect(call.getState().partial).toBe('帮我跑');
+    expect(send).not.toHaveBeenCalled();
+
+    // 收到 definite，但静音不足 2000ms（先静 1500ms = 15 帧）：不结束
+    sess.callbacks.onDefinite?.('帮我跑一下测试', '帮我跑一下测试');
+    for (let i = 0; i < 15; i++) h.onFrame!(frame(0.002));
+    expect(sess.ended).toBe(false);
+    expect(send).not.toHaveBeenCalled();
+
+    // 再静 500ms（累计 2000ms >= endSilenceMs）：自动 end 并等待 final
+    for (let i = 0; i < 5; i++) h.onFrame!(frame(0.002));
+    expect(sess.ended).toBe(true);
+    expect(call.getState().user).toBe('recognizing');
+
+    // 服务端回 final → 发送全文并清空 partial
+    sess.callbacks.onFinal?.('帮我跑一下测试。');
+    expect(send).toHaveBeenCalledWith('帮我跑一下测试。');
+    expect(call.getState().partial).toBeUndefined();
+    expect(call.getState().heard).toBe('帮我跑一下测试。');
+  });
+
+  it('流式识别：宽限期内用户重新开口则继续同一会话并累计文本', async () => {
+    h.sttStreamSupported = true;
+    h.speechSettings.mockResolvedValue({ endSilenceMs: 2000 });
+    const send = vi.fn(() => true);
+    await call.start({ send, interrupt: vi.fn(), running: () => false });
+
+    for (let i = 0; i < 5; i++) h.onFrame!(frame(0.002));
+    for (let i = 0; i < 6; i++) h.onFrame!(frame(0.3));
+    expect(h.sttSessions.length).toBe(1);
+    const sess = h.sttSessions[0]!;
+
+    // 第一句定稿，静音 1 秒（未满 2 秒）
+    sess.callbacks.onDefinite?.('帮我查一下', '帮我查一下');
+    for (let i = 0; i < 10; i++) h.onFrame!(frame(0.002));
+    expect(sess.ended).toBe(false);
+
+    // 宽限期内用户继续开口：不应新建会话，也不应因之前 definite 提前结束
+    for (let i = 0; i < 5; i++) h.onFrame!(frame(0.3));
+    expect(h.sttSessions.length).toBe(1);
+    expect(sess.ended).toBe(false);
+
+    // 此时即使静满 2 秒，因为第二句尚未 definite，仍不提前结束
+    for (let i = 0; i < 20; i++) h.onFrame!(frame(0.002));
+    expect(sess.ended).toBe(false);
+
+    // 第二句定稿后（已静满 2 秒）立刻结束，final 发送累计全文
+    sess.callbacks.onDefinite?.('帮我查一下今天的日志', '帮我查一下今天的日志');
+    expect(sess.ended).toBe(true);
+    sess.callbacks.onFinal?.('帮我查一下今天的日志。');
+    expect(send).toHaveBeenCalledWith('帮我查一下今天的日志。');
+  });
+
+  it('流式识别 fallback 时回退到本地 VAD 5 秒 + api.stt 整段识别路径', async () => {
+    h.sttStreamSupported = true;
+    const send = vi.fn(() => true);
+    await call.start({ send, interrupt: vi.fn(), running: () => false });
+
+    for (let i = 0; i < 5; i++) h.onFrame!(frame(0.002));
+    for (let i = 0; i < 8; i++) h.onFrame!(frame(0.3));
+    expect(h.sttSessions.length).toBe(1);
+
+    // 流式服务返回 fallback
+    h.sttSessions[0]!.callbacks.onFallback?.('no-key', '未配置豆包 API Key');
+
+    // 本地 VAD 继续静满 5.1 秒后走 api.stt
+    for (let i = 0; i < 51; i++) h.onFrame!(frame(0.002));
+    await flush();
+    expect(h.stt).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledWith('帮我跑一下测试');
+
+    // 后续下一句话不再建流式会话（因为 reason=no-key）
+    for (let i = 0; i < 8; i++) h.onFrame!(frame(0.3));
+    expect(h.sttSessions.length).toBe(1);
+  });
+
+  it('挂断时取消进行中的流式识别会话', async () => {
+    h.sttStreamSupported = true;
+    await call.start({ send: () => true, interrupt: vi.fn(), running: () => false });
+
+    for (let i = 0; i < 5; i++) h.onFrame!(frame(0.002));
+    for (let i = 0; i < 6; i++) h.onFrame!(frame(0.3));
+    expect(h.sttSessions.length).toBe(1);
+
+    call.hangup();
+    expect(h.sttSessions[0]!.canceled).toBe(true);
   });
 });

@@ -258,7 +258,7 @@ export interface DoubaoSttParams {
   hotwords?: readonly string[];
 }
 
-function rawDataToBuffer(data: RawData): Buffer {
+export function rawDataToBuffer(data: RawData): Buffer {
   if (Buffer.isBuffer(data)) return data;
   if (Array.isArray(data)) return Buffer.concat(data);
   if (data instanceof ArrayBuffer) return Buffer.from(data);
@@ -373,11 +373,12 @@ export class DoubaoSpeech {
     pcm: Buffer,
     rate: number,
     params: DoubaoSttParams,
-  ): Promise<{ text: string; logid?: string }> {
+  ): Promise<{ text: string; logid?: string; audioSeconds: number }> {
     const pcm16k = resamplePcm16(pcm, rate, DOUBAO_STT_SAMPLE_RATE);
     if (pcm16k.length < DOUBAO_STT_CHUNK_BYTES) {
-      return { text: '' };
+      return { text: '', audioSeconds: 0 };
     }
+    const audioSeconds = pcm16k.length / (DOUBAO_STT_SAMPLE_RATE * 2);
 
     const requestId = crypto.randomUUID();
     const headers: Record<string, string> = {
@@ -406,7 +407,7 @@ export class DoubaoSpeech {
       },
     };
 
-    return new Promise<{ text: string; logid?: string }>((resolve, reject) => {
+    return new Promise<{ text: string; logid?: string; audioSeconds: number }>((resolve, reject) => {
       let settled = false;
       let logid: string | undefined;
       let latestText = '';
@@ -423,7 +424,7 @@ export class DoubaoSpeech {
           // 忽略关闭异常
         }
         if (err) reject(err);
-        else resolve({ text: (text ?? '').trim(), logid });
+        else resolve({ text: (text ?? '').trim(), logid, audioSeconds });
       };
 
       const timer = setTimeout(() => {

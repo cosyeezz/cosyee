@@ -1,7 +1,7 @@
 // 工作空间列表与持久化：~/.cosyee/state.json = { workspaces, current, unread }，原子写。
 import fs from 'node:fs';
 import path from 'node:path';
-import { isLockedTool, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SUBAGENTS, DEFAULT_VIDEO_SETTINGS, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SUBAGENT_MODES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountMode, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type ModelAlias, type ReplyMap, type SessionConfig, type SkillMode, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentTypeOverrides, type ToolProfile, type VideoSettings, type Workspace } from '@cosyee/shared';
+import { isLockedTool, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, DEFAULT_VIDEO_SETTINGS, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SUBAGENT_MODES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountMode, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type ModelAlias, type ReplyMap, type SessionConfig, type SkillMode, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentTypeOverrides, type ToolProfile, type VideoSettings, type Workspace } from '@cosyee/shared';
 import { readApiConfig } from './accounts/api-config.js';
 import { cosyeeHome, isSafeId, normalizeDir, pathKey } from './paths.js';
 import { sanitizeReplies } from './replies.js';
@@ -233,20 +233,76 @@ function validSpeechHotwords(v: unknown): string[] | null {
   return out;
 }
 
-/** 校验并合并语音设置；未提供的字段沿用 current，非法值回落默认 */
+function validSpeechPronunciation(v: unknown): SpeechPronunciationRule[] | null {
+  if (!Array.isArray(v)) return null;
+  const out: SpeechPronunciationRule[] = [];
+  const seen = new Set<string>();
+  for (const item of v) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const o = item as Record<string, unknown>;
+    if (typeof o.word !== 'string' || typeof o.say !== 'string') continue;
+    const word = o.word.trim();
+    const say = o.say.trim();
+    if (!word || !say || word.length > 64 || say.length > 128 || word.includes('/')) continue;
+    if (seen.has(word)) continue;
+    seen.add(word);
+    out.push({ word, say });
+    if (out.length >= 200) break;
+  }
+  return out;
+}
+
+function validSpeechEndSilenceMs(v: unknown): number | null {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return null;
+  const n = Math.round(v);
+  if (n < 500 || n > 5000) return null;
+  return n;
+}
+
+function validSpeechBilling(v: unknown): SpeechBillingPolicy | null {
+  return v === 'free-only' || v === 'allow-paid' ? v : null;
+}
+
+function validSpeechMonthlyCap(v: unknown): number | null {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return null;
+  if (v < 0 || v > 100_000) return null;
+  return Math.round(v * 100) / 100;
+}
+
+/** 校验并合并语音设置；未提供的字段沿用 current，非法值回落默认（兼容旧版 state.json 迁移） */
 export function sanitizeSpeechSettings(patch: unknown, current: SpeechSettings = DEFAULT_SPEECH_SETTINGS): SpeechSettings {
+  const cur = current as Partial<SpeechSettings> | undefined;
   const base: SpeechSettings = {
-    provider: validSpeechProvider(current?.provider) ?? DEFAULT_SPEECH_SETTINGS.provider,
-    voice: validSpeechVoice(current?.voice) ?? DEFAULT_SPEECH_VOICE,
-    speed: validSpeechSpeed(current?.speed) ?? DEFAULT_SPEECH_SETTINGS.speed,
-    hotwords: validSpeechHotwords(current?.hotwords) ?? [],
+    provider: validSpeechProvider(cur?.provider) ?? DEFAULT_SPEECH_SETTINGS.provider,
+    voice3: validSpeechVoice(cur?.voice3) ?? DEFAULT_SPEECH_VOICE3,
+    voice: validSpeechVoice(cur?.voice) ?? DEFAULT_SPEECH_VOICE,
+    speed: validSpeechSpeed(cur?.speed) ?? DEFAULT_SPEECH_SETTINGS.speed,
+    hotwords: validSpeechHotwords(cur?.hotwords) ?? [],
+    pronunciation: validSpeechPronunciation(cur?.pronunciation) ?? [],
+    endSilenceMs: validSpeechEndSilenceMs(cur?.endSilenceMs) ?? DEFAULT_SPEECH_END_SILENCE_MS,
+    billing: validSpeechBilling(cur?.billing) ?? DEFAULT_SPEECH_SETTINGS.billing,
+    monthlyCapYuan: validSpeechMonthlyCap(cur?.monthlyCapYuan) ?? DEFAULT_SPEECH_MONTHLY_CAP_YUAN,
   };
   if (!isPlainObj(patch)) return base;
   return {
     provider: patch.provider === undefined ? base.provider : (validSpeechProvider(patch.provider) ?? DEFAULT_SPEECH_SETTINGS.provider),
+    voice3: patch.voice3 === undefined ? base.voice3 : (validSpeechVoice(patch.voice3) ?? DEFAULT_SPEECH_VOICE3),
     voice: patch.voice === undefined ? base.voice : (validSpeechVoice(patch.voice) ?? DEFAULT_SPEECH_VOICE),
     speed: patch.speed === undefined ? base.speed : (validSpeechSpeed(patch.speed) ?? DEFAULT_SPEECH_SETTINGS.speed),
     hotwords: patch.hotwords === undefined ? [...base.hotwords] : (validSpeechHotwords(patch.hotwords) ?? []),
+    pronunciation:
+      patch.pronunciation === undefined
+        ? base.pronunciation.map((p) => ({ ...p }))
+        : (validSpeechPronunciation(patch.pronunciation) ?? []),
+    endSilenceMs:
+      patch.endSilenceMs === undefined
+        ? base.endSilenceMs
+        : (validSpeechEndSilenceMs(patch.endSilenceMs) ?? DEFAULT_SPEECH_END_SILENCE_MS),
+    billing: patch.billing === undefined ? base.billing : (validSpeechBilling(patch.billing) ?? DEFAULT_SPEECH_SETTINGS.billing),
+    monthlyCapYuan:
+      patch.monthlyCapYuan === undefined
+        ? base.monthlyCapYuan
+        : (validSpeechMonthlyCap(patch.monthlyCapYuan) ?? DEFAULT_SPEECH_MONTHLY_CAP_YUAN),
   };
 }
 
@@ -890,7 +946,11 @@ export class StateStore {
   /** 读取语音设置（副本） */
   getSpeechSettings(): SpeechSettings {
     const cur = this.data.speech ?? DEFAULT_SPEECH_SETTINGS;
-    return { ...cur, hotwords: [...cur.hotwords] };
+    return {
+      ...cur,
+      hotwords: [...cur.hotwords],
+      pronunciation: cur.pronunciation.map((p) => ({ ...p })),
+    };
   }
 
   /** 更新语音设置（局部补丁，校验后原子落盘） */
@@ -898,7 +958,11 @@ export class StateStore {
     const next = sanitizeSpeechSettings(patch, this.getSpeechSettings());
     this.data.speech = next;
     this.save();
-    return { ...next, hotwords: [...next.hotwords] };
+    return {
+      ...next,
+      hotwords: [...next.hotwords],
+      pronunciation: next.pronunciation.map((p) => ({ ...p })),
+    };
   }
 
   /** 读取委派禁用名单覆盖（副本） */

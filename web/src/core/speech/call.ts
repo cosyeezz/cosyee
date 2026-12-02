@@ -5,12 +5,14 @@
 //   - 执行中用户说话 = 打断：页面按「立即发送」处理（中断当前这一轮，马上执行这句话）；简短停止指令则只中断执行并停播。
 //   - 边做边说：每完成一个文本块即加入朗读队列，去重不重复念，整轮无文本时念兜底，权限确认时提醒。
 //   - 全应用单例，与 React 无关；页面（MainApp）通过 syncSession 把当前会话状态同步进来。
-import type { Turn } from '@cosyee/shared';
+import { DEFAULT_SPEECH_END_SILENCE_MS, type Turn } from '@cosyee/shared';
 import { api } from '../api';
 import { ensureSpeech } from './ensure';
 import * as player from './player';
-import { downsampleToInt16, effectiveRate, micSupport, openMic, TARGET_RATE, type Mic } from './recorder';
+import { downsampleToInt16, effectiveRate, micSupport, openMic, Pcm16kChunker, TARGET_RATE, type Mic } from './recorder';
 import * as streamPlayer from './streamPlayer';
+import * as sttStream from './sttStream';
+import type { SttStreamSession } from './sttStream';
 import { Vad } from './vad';
 import { acquireWakeLock } from './wakeLock';
 
@@ -27,6 +29,8 @@ export interface CallState {
   pct?: number | null;
   /** 最近一次识别出、已发送（或触发中断）的话 */
   heard?: string;
+  /** 说话中流式识别的实时文字 */
+  partial?: string;
   /** 最近一次的错误（不中断通话） */
   error?: string;
 }
@@ -91,6 +95,24 @@ let recQueue: { chunks: Float32Array[]; rate: number; bargeIn: boolean }[] = [];
 let recDraining = false;
 let recPending = 0;
 
+// 流式识别状态（每句话一个会话，避免 8 秒无音频断连）
+interface ActiveStt {
+  session: SttStreamSession;
+  chunker: Pcm16kChunker;
+  bargeIn: boolean;
+  rate: number;
+  text: string;
+  lastDefinite: boolean;
+  ending: boolean;
+  done: boolean;
+  finalTimer: ReturnType<typeof setTimeout> | null;
+  fallbackChunks: Float32Array[];
+}
+const STT_FINAL_WAIT_MS = 5000;
+let activeStt: ActiveStt | null = null;
+let sttDisabledForCall = false;
+let endSilenceMs = DEFAULT_SPEECH_END_SILENCE_MS;
+
 // 边做边说与会话基线追踪
 interface StreamingBlock {
   key: string;
@@ -135,7 +157,7 @@ function deriveAgent(): AgentState {
 
 function deriveUser(): UserState {
   if (vad?.active) return 'talking';
-  if (recPending > 0) return 'recognizing';
+  if (recPending > 0 || (activeStt && activeStt.ending && !activeStt.done)) return 'recognizing';
   return 'silent';
 }
 
@@ -225,9 +247,177 @@ function handleStreamError(reason: string, message: string): void {
   syncDerived();
 }
 
+function deliverRecognizedText(rawText: string, bargeIn: boolean): void {
+  const t = rawText.trim();
+  if (!t || /^[\p{P}\s]*$/u.test(t)) return;
+  const working = sessionRunning || !!deps?.running();
+  if (isStopCommand(t) && (working || bargeIn)) {
+    stopAllPlayback(true);
+    if (working) deps?.interrupt();
+    playAckTone();
+    patch({ heard: t, partial: undefined, error: undefined, agent: deriveAgent() });
+  } else {
+    stopAllPlayback(true);
+    if (!deps?.send(t)) {
+      patch({ partial: undefined, error: '现在发不了消息（请先打开一个工作空间）' });
+    } else {
+      playAckTone();
+      sessionRunning = true;
+      patch({ heard: t, partial: undefined, error: undefined, agent: deriveAgent() });
+    }
+  }
+}
+
+function clearActiveStt(cancelSession: boolean): void {
+  const st = activeStt;
+  activeStt = null;
+  if (!st) return;
+  st.done = true;
+  if (st.finalTimer) {
+    clearTimeout(st.finalTimer);
+    st.finalTimer = null;
+  }
+  if (cancelSession) {
+    st.session.cancel();
+  }
+}
+
+function fallbackActiveStt(st: ActiveStt, my: number, reason: string): void {
+  if (st.done || my !== gen) return;
+  if (activeStt === st) activeStt = null;
+  st.done = true;
+  if (st.finalTimer) {
+    clearTimeout(st.finalTimer);
+    st.finalTimer = null;
+  }
+  if (reason === 'provider-local' || reason === 'no-key' || reason === 'quota-asr') {
+    sttDisabledForCall = true;
+  }
+  if (state.partial !== undefined) {
+    patch({ partial: undefined });
+  }
+  if (st.ending) {
+    // VAD 已提前复位，立即把整段备份送入旧的 api.stt 路径
+    recQueue.push({ chunks: st.fallbackChunks, rate: st.rate, bargeIn: st.bargeIn });
+    recPending++;
+    syncDerived();
+    void drainRecognition(my);
+  } else {
+    // 仍在说话中：交给本地 VAD 5 秒静音判停后走 api.stt
+    syncDerived();
+  }
+}
+
+function finalizeActiveStt(st: ActiveStt, my: number, resetVad: boolean): void {
+  if (st.done || st.ending || my !== gen) return;
+  st.ending = true;
+  const rest = st.chunker.flush();
+  if (rest && rest.length > 0) {
+    st.session.sendPcm(rest);
+  }
+  st.session.end();
+  if (resetVad) {
+    vad?.reset();
+    currentUtteranceBargeIn = false;
+  }
+  st.finalTimer = setTimeout(() => {
+    st.finalTimer = null;
+    if (st.done || my !== gen) return;
+    // 等待 final 超时：若已有流式文本则直接发送，否则回退 api.stt
+    const text = st.text.trim();
+    if (text) {
+      if (activeStt === st) activeStt = null;
+      st.done = true;
+      st.session.cancel();
+      if (state.partial !== undefined) patch({ partial: undefined });
+      deliverRecognizedText(text, st.bargeIn);
+      syncDerived();
+    } else {
+      st.session.cancel();
+      fallbackActiveStt(st, my, 'final-timeout');
+    }
+  }, STT_FINAL_WAIT_MS);
+  syncDerived();
+}
+
+function startActiveStt(initialFrames: Float32Array[], rate: number, bargeIn: boolean, my: number): void {
+  clearActiveStt(true);
+  const chunker = new Pcm16kChunker(rate);
+  let stRef: ActiveStt | null = null;
+  const session = sttStream.startSession(
+    {
+      onPartial: (text, definiteText) => {
+        if (!stRef || stRef.done || my !== gen) return;
+        if (text !== stRef.text) {
+          stRef.text = text;
+          // 宽限期内收到新的未定稿文本，取消定稿等待，继续累计
+          if (text.length > definiteText.length) {
+            stRef.lastDefinite = false;
+          }
+          patch({ partial: text || undefined });
+        }
+      },
+      onDefinite: (text) => {
+        if (!stRef || stRef.done || my !== gen) return;
+        stRef.text = text;
+        stRef.lastDefinite = true;
+        patch({ partial: text || undefined });
+        if (!stRef.ending && vad && vad.active && vad.quietDurationMs >= endSilenceMs) {
+          finalizeActiveStt(stRef, my, true);
+        }
+      },
+      onFinal: (text) => {
+        if (!stRef || stRef.done || my !== gen) return;
+        if (activeStt === stRef) activeStt = null;
+        stRef.done = true;
+        if (stRef.finalTimer) {
+          clearTimeout(stRef.finalTimer);
+          stRef.finalTimer = null;
+        }
+        const finalText = (text || stRef.text).trim();
+        if (state.partial !== undefined) patch({ partial: undefined });
+        deliverRecognizedText(finalText, stRef.bargeIn);
+        syncDerived();
+      },
+      onFallback: (reason) => {
+        if (!stRef) return;
+        fallbackActiveStt(stRef, my, reason);
+      },
+      onError: (reason) => {
+        if (!stRef) return;
+        fallbackActiveStt(stRef, my, reason);
+      },
+    },
+    { rate: TARGET_RATE },
+  );
+  if (!session) return;
+
+  const st: ActiveStt = {
+    session,
+    chunker,
+    bargeIn,
+    rate,
+    text: '',
+    lastDefinite: false,
+    ending: false,
+    done: false,
+    finalTimer: null,
+    fallbackChunks: [...initialFrames],
+  };
+  stRef = st;
+  activeStt = st;
+
+  for (const frame of initialFrames) {
+    for (const chunk of chunker.push(frame)) {
+      session.sendPcm(chunk);
+    }
+  }
+}
+
 function onFrame(f: Float32Array): void {
   if (state.phase !== 'active' || !vad) return;
   const wasActive = vad.active;
+  const prevQuietMs = vad.quietDurationMs;
   // 只要播放器在发声（通话朗读、流式朗读或手动朗读），都启用严格判定抗扬声器回声
   const strict = player.isBusy() || streamPlayer.isBusy();
   const utt = vad.push(f, { strict });
@@ -236,20 +426,58 @@ function onFrame(f: Float32Array): void {
     // 刚越过开始阈值：如果正在朗读，立刻停播并清空队列（barge-in）
     currentUtteranceBargeIn = strict;
     if (strict) stopAllPlayback(true);
+    if (!sttDisabledForCall && sttStream.isSupported()) {
+      startActiveStt(vad.getBuffer(), mic?.rate ?? TARGET_RATE, currentUtteranceBargeIn, gen);
+    }
     syncDerived();
-  } else if (wasActive && !vad.active && !utt) {
+    return;
+  }
+
+  if (wasActive && vad.active) {
+    if (activeStt && !activeStt.ending && !activeStt.done) {
+      activeStt.fallbackChunks.push(f);
+      for (const chunk of activeStt.chunker.push(f)) {
+        activeStt.session.sendPcm(chunk);
+      }
+      // 宽限期内用户重新开口：继续同一会话并累计文本
+      if (prevQuietMs > 0 && vad.quietDurationMs === 0) {
+        activeStt.lastDefinite = false;
+      }
+      // 断句规则：最近分句已 definite 且本地连续静音 ≥ endSilenceMs
+      if (activeStt.lastDefinite && vad.quietDurationMs >= endSilenceMs) {
+        finalizeActiveStt(activeStt, gen, true);
+      }
+    }
+    return;
+  }
+
+  if (wasActive && !vad.active && !utt) {
     // 太短，当作噪声丢弃
+    if (activeStt && !activeStt.ending) {
+      clearActiveStt(true);
+      if (state.partial !== undefined) patch({ partial: undefined });
+    }
     currentUtteranceBargeIn = false;
     syncDerived();
+    return;
   }
 
   if (utt) {
     const bargeIn = currentUtteranceBargeIn;
     currentUtteranceBargeIn = false;
-    recQueue.push({ chunks: utt, rate: mic?.rate ?? TARGET_RATE, bargeIn });
-    recPending++;
-    syncDerived();
-    void drainRecognition(gen);
+    if (activeStt && !activeStt.ending && !activeStt.done) {
+      // 达到 VAD 5 秒静音或 maxMs 上限：结束当前流式会话
+      activeStt.fallbackChunks.push(f);
+      for (const chunk of activeStt.chunker.push(f)) {
+        activeStt.session.sendPcm(chunk);
+      }
+      finalizeActiveStt(activeStt, gen, false);
+    } else {
+      recQueue.push({ chunks: utt, rate: mic?.rate ?? TARGET_RATE, bargeIn });
+      recPending++;
+      syncDerived();
+      void drainRecognition(gen);
+    }
   }
 }
 
@@ -263,25 +491,7 @@ async function drainRecognition(my: number): Promise<void> {
         const outRate = effectiveRate(item.rate, TARGET_RATE);
         const { text } = await api.stt(downsampleToInt16(item.chunks, item.rate, TARGET_RATE), outRate);
         if (my !== gen) return;
-        const t = text.trim();
-        if (t && !/^[\p{P}\s]*$/u.test(t)) {
-          const working = sessionRunning || !!deps?.running();
-          if (isStopCommand(t) && (working || item.bargeIn)) {
-            stopAllPlayback(true);
-            if (working) deps?.interrupt();
-            playAckTone();
-            patch({ heard: t, error: undefined, agent: deriveAgent() });
-          } else {
-            stopAllPlayback(true);
-            if (!deps?.send(t)) {
-              patch({ error: '现在发不了消息（请先打开一个工作空间）' });
-            } else {
-              playAckTone();
-              sessionRunning = true;
-              patch({ heard: t, error: undefined, agent: deriveAgent() });
-            }
-          }
-        }
+        deliverRecognizedText(text, item.bargeIn);
       } catch (e) {
         if (my !== gen) return;
         patch({ error: `识别失败：${errMsg(e)}` });
@@ -540,6 +750,9 @@ export async function start(d: CallDeps): Promise<void> {
   resetTracking();
   warnedStreamReasons.clear();
   streamDisabledForCall = false;
+  sttDisabledForCall = false;
+  endSilenceMs = DEFAULT_SPEECH_END_SILENCE_MS;
+  clearActiveStt(true);
   callSectionId = `call-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   recQueue = [];
   recDraining = false;
@@ -564,6 +777,15 @@ export async function start(d: CallDeps): Promise<void> {
     await ensureSpeech('stt', pct('stt'));
     await ensureSpeech('tts', pct('tts'));
     if (my !== gen) return;
+    try {
+      const settings = await api.speechSettings?.();
+      if (my !== gen) return;
+      if (settings && typeof settings.endSilenceMs === 'number' && Number.isFinite(settings.endSilenceMs)) {
+        endSilenceMs = Math.max(500, Math.min(5000, settings.endSilenceMs));
+      }
+    } catch {
+      /* 读取失败保留默认值 */
+    }
 
     offPlayer = player.subscribe(() => {
       if (my !== gen) return;
@@ -620,6 +842,9 @@ export function hangup(): void {
   sessionRunning = false;
   callSectionId = null;
   streamDisabledForCall = false;
+  sttDisabledForCall = false;
+  endSilenceMs = DEFAULT_SPEECH_END_SILENCE_MS;
+  clearActiveStt(true);
   warnedStreamReasons.clear();
   resetTracking();
   if (ackCtx) {

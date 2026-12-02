@@ -30,7 +30,7 @@ import {
   parseTtsNdjson,
   speedToSpeechRate,
 } from './doubao.js';
-import { LocalSpeech, Speech, computeTtsCacheId } from './index.js';
+import { Doubao3Speech, LocalSpeech, Speech, computeTtsCacheId } from './index.js';
 import { encodeWav } from './wav.js';
 
 const tempDirs: string[] = [];
@@ -236,9 +236,17 @@ describe('Speech 门面回退、状态、设置与缓存 id', () => {
 
     const failFetch = vi.fn(async () => new Response('quota exceeded', { status: 429, headers: { 'x-tt-logid': 'log-429' } }));
     const doubao = new DoubaoSpeech({ fetch: failFetch as unknown as typeof fetch });
+    const doubao3 = new Doubao3Speech({ fetch: failFetch as unknown as typeof fetch });
 
     const warnings: string[] = [];
-    const speech = new Speech({ keyFile, local, doubao, warn: (m) => warnings.push(m) });
+    const speech = new Speech({
+      keyFile,
+      usageFile: path.join(dir, 'usage.json'),
+      local,
+      doubao,
+      doubao3,
+      warn: (m) => warnings.push(m),
+    });
 
     // 云端初始有 key 且未出错时，status 直接报 ready（即使本机未下载）
     vi.spyOn(local, 'status').mockReturnValue({ tts: { phase: 'missing' }, stt: { phase: 'missing' } });
@@ -290,7 +298,13 @@ describe('Speech 门面回退、状态、设置与缓存 id', () => {
     });
 
     const warnings: string[] = [];
-    const speech = new Speech({ keyFile, local, doubao, warn: (m) => warnings.push(m) });
+    const speech = new Speech({
+      keyFile,
+      usageFile: path.join(dir, 'usage.json'),
+      local,
+      doubao,
+      warn: (m) => warnings.push(m),
+    });
     const pcm = Buffer.alloc(16000 * 2); // 1 秒静音 PCM
 
     const okText = await speech.transcribe(pcm, 16000);
@@ -342,9 +356,14 @@ describe('Speech 门面回退、状态、设置与缓存 id', () => {
     const store2 = new StateStore(stateFile);
     expect(store2.getSpeechSettings()).toEqual({
       provider: 'doubao',
+      voice3: 'multi_female_xiaohe_taiwan_v3_uranus_bigtts',
       voice: 'zh_female_shuangkuaisisi_uranus_bigtts',
       speed: 1.25,
       hotwords: ['Cosyee', 'Vitest'],
+      pronunciation: [],
+      endSilenceMs: 3000,
+      billing: 'free-only',
+      monthlyCapYuan: 30,
     });
   });
 

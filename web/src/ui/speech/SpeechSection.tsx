@@ -4,6 +4,8 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
 import {
   DEFAULT_SPEECH_VOICE,
+  DEFAULT_SPEECH_VOICE3,
+  type SpeechPronunciationRule,
   type SpeechProvider,
   type SpeechSettingsPatch,
   type SpeechSettingsView,
@@ -18,6 +20,7 @@ import './SpeechSection.css';
 const PREVIEW_KEY = 'speech-settings-preview';
 const PREVIEW_TEXT = '你好，这是 Cosyee 的朗读试听，GitHub 和 TypeScript 都能读对。';
 const DEFAULT_VOICE_NAME = '爽快思思';
+const DEFAULT_VOICE3_NAME = '小何';
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -27,13 +30,15 @@ function foldExtra(settings: SpeechSettingsView | null, status: SpeechStatus | n
   const cloud = status?.cloud ?? (settings.hasKey ? 'ok' : 'no-key');
   if (cloud === 'no-key') return '本机（未配置密钥）';
   if (cloud === 'error') return '豆包出错，已用本机';
-  return `豆包 · ${settings.voice === DEFAULT_SPEECH_VOICE ? DEFAULT_VOICE_NAME : '自定义音色'}`;
+  if (status?.engine === 'local') return '额度已停，用本机';
+  if (status?.engine === 'tts2') return `豆包 2.0 · ${settings.voice === DEFAULT_SPEECH_VOICE ? DEFAULT_VOICE_NAME : '自定义音色'}`;
+  return `豆包 3.0 · ${settings.voice3 === DEFAULT_SPEECH_VOICE3 ? DEFAULT_VOICE3_NAME : '自定义音色'}`;
 }
 
 function foldTone(settings: SpeechSettingsView | null, status: SpeechStatus | null): 'on' | 'warn' {
   if (!settings || settings.provider === 'local') return 'on';
   const cloud = status?.cloud ?? (settings.hasKey ? 'ok' : 'no-key');
-  return cloud === 'ok' ? 'on' : 'warn';
+  return cloud === 'ok' && status?.engine !== 'local' ? 'on' : 'warn';
 }
 
 export function SpeechSection() {
@@ -80,15 +85,32 @@ export function SpeechSection() {
               <ProviderRow value={settings.provider} onSave={(provider) => saveQuiet({ provider })} />
               <KeyRow hasKey={settings.hasKey} keyHint={settings.keyHint} onSave={(apiKey) => save({ apiKey })} />
               <CloudRow status={status} hasKey={settings.hasKey} />
+              <UsageRow notice={status?.quotaNotice} />
             </div>
           </div>
 
           <div className="cz-vset__group">
             <div className="cz-vset__sub"><span>朗读</span></div>
             <div className="cz-vset__card">
-              <VoiceRow value={settings.voice} onSave={(voice) => saveQuiet({ voice })} />
+              <VoiceRow
+                label="主音色"
+                value={settings.voice3}
+                defaultId={DEFAULT_SPEECH_VOICE3}
+                defaultName={`${DEFAULT_VOICE3_NAME} 3.0`}
+                placeholder="3.0 voice_id，如 multi_female_…_bigtts"
+                onSave={(voice3) => saveQuiet({ voice3 })}
+              />
+              <VoiceRow
+                label="备用音色"
+                value={settings.voice}
+                defaultId={DEFAULT_SPEECH_VOICE}
+                defaultName={`${DEFAULT_VOICE_NAME} 2.0`}
+                placeholder="2.0 speaker ID，如 zh_male_…_bigtts"
+                onSave={(voice) => saveQuiet({ voice })}
+              />
               <SpeedRow value={settings.speed} onSave={(speed) => saveQuiet({ speed })} />
               <PreviewRow onDone={pullStatus} />
+              <PronunciationRow value={settings.pronunciation} onSave={(pronunciation) => saveQuiet({ pronunciation })} />
             </div>
           </div>
 
@@ -97,6 +119,7 @@ export function SpeechSection() {
               <span>识别</span>
             </div>
             <div className="cz-vset__card">
+              <EndSilenceRow value={settings.endSilenceMs} onSave={(endSilenceMs) => saveQuiet({ endSilenceMs })} />
               <HotwordsRow value={settings.hotwords} defaults={settings.defaultHotwords} onSave={(hotwords) => saveQuiet({ hotwords })} />
             </div>
           </div>
@@ -214,12 +237,19 @@ function CloudRow({ status, hasKey }: { status: SpeechStatus | null; hasKey: boo
   );
 }
 
-function VoiceRow({ value, onSave }: { value: string; onSave: (v: string) => void }) {
-  const [custom, setCustom] = useState(value !== DEFAULT_SPEECH_VOICE);
-  const [text, setText] = useState(value === DEFAULT_SPEECH_VOICE ? '' : value);
+function VoiceRow({ label, value, defaultId, defaultName, placeholder, onSave }: {
+  label: string;
+  value: string;
+  defaultId: string;
+  defaultName: string;
+  placeholder: string;
+  onSave: (v: string) => void;
+}) {
+  const [custom, setCustom] = useState(value !== defaultId);
+  const [text, setText] = useState(value === defaultId ? '' : value);
   useEffect(() => {
-    if (value !== DEFAULT_SPEECH_VOICE) { setCustom(true); setText(value); }
-  }, [value]);
+    if (value !== defaultId) { setCustom(true); setText(value); }
+  }, [value, defaultId]);
   const commit = () => {
     const v = text.trim();
     if (v && v !== value) onSave(v);
@@ -227,18 +257,18 @@ function VoiceRow({ value, onSave }: { value: string; onSave: (v: string) => voi
   return (
     <div className="cz-vset__block">
       <div className="cz-vset__row">
-        <span className="cz-vset__label">音色</span>
+        <span className="cz-vset__label">{label}</span>
         <span className="cz-sset__select">
           <select
-            aria-label="音色"
+            aria-label={label}
             value={custom ? 'custom' : 'default'}
             onChange={(e) => {
               if (e.target.value === 'custom') { setCustom(true); return; }
               setCustom(false);
-              if (value !== DEFAULT_SPEECH_VOICE) onSave(DEFAULT_SPEECH_VOICE);
+              if (value !== defaultId) onSave(defaultId);
             }}
           >
-            <option value="default">{DEFAULT_VOICE_NAME}（默认）</option>
+            <option value="default">{defaultName}（默认）</option>
             <option value="custom">自定义…</option>
           </select>
         </span>
@@ -247,16 +277,105 @@ function VoiceRow({ value, onSave }: { value: string; onSave: (v: string) => voi
         <div className="cz-vset__proxy">
           <input
             className="cz-vset__input cz-sset__ellipsis"
-            placeholder="speaker ID，如 zh_male_…_bigtts"
+            placeholder={placeholder}
             value={text}
             spellCheck={false}
-            aria-label="自定义音色 speaker ID"
+            aria-label={`${label} ID`}
             onChange={(e) => setText(e.target.value)}
             onBlur={commit}
             onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commit(); } }}
           />
         </div>
       )}
+    </div>
+  );
+}
+
+function UsageRow({ notice }: { notice?: string }) {
+  return (
+    <div className="cz-vset__block">
+      <div className="cz-vset__row">
+        <span className="cz-vset__label">用量与计费</span>
+        <button type="button" className="cz-vset__btn is-ghost" onClick={() => window.dispatchEvent(new CustomEvent('cosyee:speech-usage'))}>
+          查看
+        </button>
+      </div>
+      {notice && <p className="cz-vset__note is-error cz-sset__err" title={notice}>{notice}</p>}
+    </div>
+  );
+}
+
+function EndSilenceRow({ value, onSave }: { value: number; onSave: (v: number) => void }) {
+  const [v, setV] = useState(value);
+  useEffect(() => setV(value), [value]);
+  const commit = () => { if (v !== value) onSave(v); };
+  const pct = ((v - 500) / 4500) * 100;
+  return (
+    <div className="cz-vset__row" title="通话时说完一句后再等多久才发给模型；这段时间里接着说会接到同一句后面">
+      <span className="cz-vset__label">说完后等待</span>
+      <span className="cz-sset__speed">
+        <input
+          type="range"
+          className="cz-sset__range"
+          min={500}
+          max={5000}
+          step={500}
+          value={v}
+          aria-label="说完后等待"
+          aria-valuetext={`${(v / 1000).toFixed(1)} 秒`}
+          style={{ '--cz-sset-pct': `${pct}%` } as CSSProperties}
+          onChange={(e) => setV(Number(e.target.value))}
+          onPointerUp={commit}
+          onKeyUp={commit}
+          onBlur={commit}
+        />
+        <span className="cz-sset__speed-val">{(v / 1000).toFixed(1)} 秒</span>
+      </span>
+    </div>
+  );
+}
+
+export function parsePronunciation(text: string): SpeechPronunciationRule[] {
+  const out: SpeechPronunciationRule[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const m = /^\s*([^=＝]+?)\s*[=＝]\s*(.+?)\s*$/.exec(line);
+    if (!m) continue;
+    const word = m[1]!;
+    const say = m[2]!;
+    if (word.includes('/') || out.some((r) => r.word === word)) continue;
+    out.push({ word, say });
+  }
+  return out;
+}
+
+const formatPronunciation = (rules: SpeechPronunciationRule[]) => rules.map((r) => `${r.word}=${r.say}`).join('\n');
+
+function PronunciationRow({ value, onSave }: { value: SpeechPronunciationRule[]; onSave: (v: SpeechPronunciationRule[]) => void }) {
+  const joined = formatPronunciation(value);
+  const [text, setText] = useState(joined);
+  useEffect(() => setText(joined), [joined]);
+  const commit = () => {
+    const next = parsePronunciation(text);
+    const nextText = formatPronunciation(next);
+    setText(nextText);
+    if (nextText !== joined) onSave(next);
+  };
+  return (
+    <div className="cz-sset__hot">
+      <div className="cz-sset__hot-head">
+        <span className="cz-vset__label">发音词典</span>
+        <span className="cz-sset__hot-meta">每行：词=读法，仅 3.0</span>
+      </div>
+      <textarea
+        className="cz-vset__input cz-sset__textarea"
+        rows={2}
+        value={text}
+        spellCheck={false}
+        placeholder={'Cosyee=扣西\nnpm=N P M'}
+        aria-label="发音词典，每行：词=读法"
+        onChange={(e) => setText(e.target.value)}
+        onBlur={commit}
+      />
     </div>
   );
 }

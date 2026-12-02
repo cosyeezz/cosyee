@@ -5,6 +5,7 @@ import {
   type Account, type AccountList, type Attachment, type Bootstrap, type BrowserPickResult, type CachePoint, type CliModelList, type DelegateBackendId, type DelegateJobInfo, type DelegateRunRoute, type DeletedSession, type DrainStateView, type PendingPrompt, type PriceTable, type PromptReply, type QueueMode, type ReplySource,
   type EvolveTarget, type SessionConfig, type SessionSummary, type SessionUsage, type SkillMode, type SubagentCost, type SubagentRun, type ToolStats, type Workspace, type Turn,
 } from '@cosyee/shared';
+import type { SpeechUsageView } from '@cosyee/shared';
 import { api, isTransientDisconnectError, socket } from '../core/api';
 import { DrainContext, IDLE_DRAIN_STATE, normalizeDrainState } from '../core/drain';
 import { DrainBanner } from '../ui/app/DrainBanner';
@@ -65,6 +66,7 @@ import { ToolboxMenu } from '../ui/toolbox/ToolboxMenu';
 const TwoFactorPanel = lazy(() => import('../ui/twofa/TwoFactorPanel'));
 const CheckinPanel = lazy(() => import('../ui/checkin/CheckinPanel'));
 const TailnetPanel = lazy(() => import('../ui/tailnet/TailnetPanel'));
+const SpeechUsagePanel = lazy(() => import('../ui/speech/SpeechUsagePanel'));
 const FilesPanel = lazy(() => import('../ui/transfer/FilesPanel'));
 import type { EntityTarget } from '../ui/preview/EntityPreview';
 const EntityPreview = lazy(() => import('../ui/preview/EntityPreview').then((m) => ({ default: m.EntityPreview })));
@@ -373,6 +375,48 @@ export function MainApp() {
   }, []);
   const closeTailnet = useCallback(() => setTailnetOpen(false), []);
 
+  // 语音用量管理页（居中模态）；图标上的小红点 = 有云端额度已停用
+  const [speechUsageOpen, setSpeechUsageOpen] = useState(false);
+  const [speechUsageLoaded, setSpeechUsageLoaded] = useState(false);
+  const [speechUsageDot, setSpeechUsageDot] = useState(false);
+  const toggleSpeechUsage = useCallback(() => {
+    setSpeechUsageLoaded(true);
+    setSpeechUsageOpen((o) => {
+      const next = !o;
+      if (next) {
+        setToolboxOpen(false);
+        setTwoFaOpen(false);
+        setCheckinOpen(false);
+        setTailnetOpen(false);
+        setFilesOpen(false);
+      }
+      return next;
+    });
+  }, []);
+  const closeSpeechUsage = useCallback(() => setSpeechUsageOpen(false), []);
+  const onSpeechUsageView = useCallback((v: SpeechUsageView) => setSpeechUsageDot(v.anyStopped), []);
+  // 右栏「语音」小节的「用量与计费」入口：只打开，不切换
+  useEffect(() => {
+    const openUsage = () => {
+      setSpeechUsageLoaded(true);
+      setSpeechUsageOpen(true);
+    };
+    window.addEventListener('cosyee:speech-usage', openUsage);
+    return () => window.removeEventListener('cosyee:speech-usage', openUsage);
+  }, []);
+  useEffect(() => {
+    let alive = true;
+    const poll = () => {
+      api.speechUsage().then((v) => alive && setSpeechUsageDot(v.anyStopped), () => {});
+    };
+    poll();
+    const t = window.setInterval(poll, 5 * 60_000);
+    return () => {
+      alive = false;
+      window.clearInterval(t);
+    };
+  }, []);
+
   const toggleFiles = useCallback(() => {
     setFilesLoaded(true);
     setFilesOpen((o) => {
@@ -411,11 +455,13 @@ export function MainApp() {
         toggleCheckin();
       } else if (id === 'tailnet') {
         toggleTailnet();
+      } else if (id === 'speech') {
+        toggleSpeechUsage();
       } else if (id === 'files') {
         toggleFiles();
       }
     },
-    [toggleTwoFa, toggleCheckin, toggleTailnet, toggleFiles],
+    [toggleTwoFa, toggleCheckin, toggleTailnet, toggleSpeechUsage, toggleFiles],
   );
 
   // 启动时静默拉一次签到缓存状态，用于顶栏 / 工具箱上的未签警告点
@@ -2067,6 +2113,20 @@ export function MainApp() {
                 <Icon name="tailnet" size={18} />
               </button>
             )}
+            {toolPlacement.speech && (
+              <button
+                type="button"
+                className="cz-shell__expand"
+                onClick={toggleSpeechUsage}
+                title={speechUsageDot ? '语音用量（有云端额度已停用）' : '语音用量'}
+                aria-label="语音用量"
+                aria-haspopup="dialog"
+                aria-pressed={speechUsageOpen}
+              >
+                <Icon name="waveform" size={18} />
+                {speechUsageDot && <span className="cz-shell__dot" aria-hidden="true" />}
+              </button>
+            )}
             {toolPlacement.files && (
               <button
                 type="button"
@@ -2264,7 +2324,7 @@ export function MainApp() {
         onToggleTopbar={setToolInTopbar}
         onSelectTool={handleSelectToolboxTool}
         checkinDot={checkinDot}
-        activeTool={filesOpen ? 'files' : tailnetOpen ? 'tailnet' : checkinOpen ? 'checkin' : twoFaOpen ? 'twofa' : browserShown ? 'browser' : null}
+        activeTool={filesOpen ? 'files' : speechUsageOpen ? 'speech' : tailnetOpen ? 'tailnet' : checkinOpen ? 'checkin' : twoFaOpen ? 'twofa' : browserShown ? 'browser' : null}
       />
       {twoFaLoaded && (
         <Suspense fallback={null}>
@@ -2284,6 +2344,11 @@ export function MainApp() {
       {tailnetLoaded && (
         <Suspense fallback={null}>
           <TailnetPanel open={tailnetOpen} onClose={closeTailnet} />
+        </Suspense>
+      )}
+      {speechUsageLoaded && (
+        <Suspense fallback={null}>
+          <SpeechUsagePanel open={speechUsageOpen} onClose={closeSpeechUsage} onView={onSpeechUsageView} />
         </Suspense>
       )}
       {filesLoaded && (

@@ -730,6 +730,21 @@ export function createHandler(deps: HttpDeps) {
       if (method === 'POST' && p === '/api/speech/test') {
         return sendJson(res, 200, await speech.test());
       }
+      if (method === 'GET' && p === '/api/speech/usage') {
+        return sendJson(res, 200, speech.getUsage());
+      }
+      if (method === 'POST' && p === '/api/speech/usage/calibrate') {
+        const body = await readJson(req);
+        const kind = body.kind;
+        const remaining = body.remaining;
+        if (kind !== 'tts3' && kind !== 'tts2' && kind !== 'asr') {
+          throw new HttpError(400, 'kind 只能是 tts3、tts2 或 asr');
+        }
+        if (typeof remaining !== 'number' || !Number.isFinite(remaining) || remaining < 0) {
+          throw new HttpError(400, 'remaining 必须是非负数字');
+        }
+        return sendJson(res, 200, speech.calibrateUsage(kind, remaining));
+      }
       if (method === 'POST' && p === '/api/speech/prepare') {
         const kind = (await readJson(req)).kind;
         if (kind !== 'tts' && kind !== 'stt') throw new HttpError(400, 'kind 只能是 tts 或 stt');

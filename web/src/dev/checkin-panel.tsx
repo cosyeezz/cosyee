@@ -229,6 +229,7 @@ export default function CheckinPanelDevPage() {
     browser: true,
     checkin: false,
     tailnet: false,
+    speech: true,
     files: false,
   });
   const [activeTool, setActiveTool] = useState<ToolboxToolId | null>('checkin');
