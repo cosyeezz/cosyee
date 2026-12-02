@@ -1,0 +1,6 @@
+/* 外链：触屏长按弹的是自家菜单，关掉 iOS 系统的链接预览气泡 */
+.cz-extlink { -webkit-touch-callout: none; }
+.cz-linkmenu__icon { flex: none; color: var(--text-3); }
+.cz-menu__row.is-active .cz-linkmenu__icon { color: var(--text-2); }
+.cz-linkmenu__done { display: inline-flex; align-items: center; gap: var(--sp-2); color: var(--tk-ok, var(--accent)); }
+.cz-linkmenu__done .cz-linkmenu__icon { color: inherit; }

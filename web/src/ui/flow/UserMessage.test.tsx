@@ -121,8 +121,10 @@ describe('UserMessage Markdown', () => {
     expect(a.getAttribute('target')).toBe('_blank');
   });
 
-  it('普通左键点链接和图片链接：交给内置浏览器面板打开（cosyee:browser-open 被收下）', () => {
+  it('普通左键点链接和图片链接：交给内置浏览器面板打开（cosyee:browser-open 被收下），修饰键走 openExternal', () => {
     const urls: string[] = [];
+    const ext = vi.fn().mockResolvedValue(undefined);
+    window.__cosyeeOpenExternal = ext;
     const claim = (e: Event) => {
       urls.push((e as CustomEvent<BrowserOpenDetail>).detail.url);
       e.preventDefault();
@@ -144,11 +146,34 @@ describe('UserMessage Markdown', () => {
       expect(prevented).toEqual([true, true]);
       prevented = [];
       act(() => { h.querySelector('a')!.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0, shiftKey: true })); });
-      expect(prevented).toEqual([false]);
+      expect(prevented).toEqual([true]);
       expect(urls).toHaveLength(2);
+      expect(ext).toHaveBeenCalledWith('https://example.com');
     } finally {
       window.removeEventListener(BROWSER_OPEN_EVENT, claim);
       window.removeEventListener('click', spy);
+      delete window.__cosyeeOpenExternal;
+    }
+  });
+
+  it('行内代码为 http(s) URL 时渲染成可点链接包裹 <code>，围栏代码块不受影响', () => {
+    const urls: string[] = [];
+    const claim = (e: Event) => {
+      urls.push((e as CustomEvent<BrowserOpenDetail>).detail.url);
+      e.preventDefault();
+    };
+    window.addEventListener(BROWSER_OPEN_EVENT, claim);
+    try {
+      const h = render('看 `https://example.com/u` 和 `not-a-url`\n\n```\nhttps://example.com/block\n```');
+      const links = Array.from(h.querySelectorAll('a'));
+      expect(links).toHaveLength(1);
+      const a = links[0]!;
+      expect(a.getAttribute('href')).toBe('https://example.com/u');
+      expect(a.querySelector('code')?.textContent).toBe('https://example.com/u');
+      act(() => { a.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 })); });
+      expect(urls).toEqual(['https://example.com/u']);
+    } finally {
+      window.removeEventListener(BROWSER_OPEN_EVENT, claim);
     }
   });
 });

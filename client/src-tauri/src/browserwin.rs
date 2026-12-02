@@ -66,13 +66,22 @@ fn open<R: Runtime>(app: &AppHandle<R>, target: Url) -> Result<(), String> {
         let _ = existing.destroy();
     }
     let allowed = target.origin();
+    let allowed_new_win = allowed.clone();
+    let handle = app.clone();
     let builder = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::External(target))
         .title("内置浏览器 · Cosyee")
         .inner_size(1200.0, 820.0)
         .min_inner_size(480.0, 360.0)
         .decorations(true)
         .background_color(tauri::window::Color(20, 18, 16, 255))
-        .on_navigation(move |u| u.origin() == allowed);
+        .on_navigation(move |u| u.origin() == allowed)
+        .on_new_window(move |url, _features| {
+            use tauri_plugin_opener::OpenerExt;
+            if matches!(url.scheme(), "http" | "https") && url.origin() != allowed_new_win {
+                let _ = handle.opener().open_url(url.as_str(), None::<&str>);
+            }
+            tauri::webview::NewWindowResponse::Deny
+        });
     // Windows 上 WebView2 要求同进程内所有窗口的 additional_browser_arguments（含 --proxy-server）保持一致，
     // 否则创建第二个窗口会失败；远程服务器也要经这个代理才能连上。
     let builder = if let Some(proxy_url) = crate::tailnet::proxy_url() {

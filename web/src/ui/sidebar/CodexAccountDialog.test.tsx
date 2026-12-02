@@ -119,7 +119,7 @@ describe('CodexAccountDialog', () => {
     });
     expect(dlg().querySelector('.cz-kiro-code__val')?.textContent).toBe('ABCD-5678');
     expect(dlg().textContent).toContain('若提示未开启设备码登录，请在 ChatGPT 设置 → 安全 中开启');
-    expect(dlg().querySelector<HTMLAnchorElement>('a[href="https://auth.openai.com/codex/device"]')?.textContent).toBe('打开验证页');
+    expect(dlg().querySelector<HTMLAnchorElement>('a[href="https://auth.openai.com/codex/device"]')?.textContent).toBe('用系统浏览器打开');
 
     // 第 1 次轮询 500 → 显示瞬时提示并继续轮询
     await act(async () => { vi.advanceTimersByTime(1000); });

@@ -49,12 +49,14 @@ export interface MenuProps {
   minWidth?: number;
   /** 菜单打开时的单键热键（如 '1'..'4'），无修饰键时触发 */
   hotkeys?: Record<string, () => void>;
+  /** 右键 / 长按菜单：跟随指针坐标定位（忽略 anchor 的位置），右侧放不下翻到指针左侧，下方放不下翻到上方；页面滚动时关闭 */
+  at?: { x: number; y: number };
 }
 
 const isItem = (e: MenuEntry): e is MenuItem => e.kind === undefined || e.kind === 'item';
 const selectable = (es: MenuEntry[]): MenuItem[] => es.filter(isItem).filter((i) => !i.disabled);
 
-export function Menu({ anchor, items, onClose, placement = 'top', align = 'start', minWidth = 220, hotkeys }: MenuProps) {
+export function Menu({ anchor, items, onClose, placement = 'top', align = 'start', minWidth = 220, hotkeys, at }: MenuProps) {
   const panelRef = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{ left: number; top: number; maxHeight?: number } | null>(null);
   const [active, setActive] = useState<string | null>(null);
@@ -75,13 +77,13 @@ export function Menu({ anchor, items, onClose, placement = 'top', align = 'start
   // 定位：渲染后测量面板尺寸；上下都放不下时选空间大的一侧并限高
   const place = useCallback(() => {
     const panel = panelRef.current;
-    if (!anchor || !panel) return;
+    if (!panel || (!anchor && !at)) return;
     const vb = viewportBounds();
     const m = 8;
-    const a = anchor.getBoundingClientRect();
+    const a = at ? { top: at.y, bottom: at.y, left: at.x, right: at.x } : anchor!.getBoundingClientRect();
     const w = panel.offsetWidth;
     const h = panel.scrollHeight + (panel.offsetHeight - panel.clientHeight);
-    const gap = 6;
+    const gap = at ? 2 : 6;
     const roomTop = a.top - gap - (vb.top + m);
     const roomBottom = vb.bottom - m - (a.bottom + gap);
     const fitsTop = h <= roomTop;
@@ -93,10 +95,12 @@ export function Menu({ anchor, items, onClose, placement = 'top', align = 'start
     const maxHeight = scrollable && h > room ? room : undefined;
     const hh = maxHeight ?? h;
     const top = useTop ? Math.max(vb.top + m, a.top - gap - hh) : a.bottom + gap;
-    let left = align === 'end' ? a.right - w : a.left;
+    let left = at
+      ? (at.x + gap + w <= vb.right - m ? at.x + gap : at.x - gap - w)
+      : align === 'end' ? a.right - w : a.left;
     left = Math.max(vb.left + m, Math.min(left, vb.right - w - m));
     setPos({ left, top, maxHeight });
-  }, [anchor, placement, align, scrollable]);
+  }, [anchor, at, placement, align, scrollable]);
 
   // scrollHeight 是内容的完整高度，不受当前限高影响，内容变少时也能缩回
   useLayoutEffect(place, [place, items, drilled]);
@@ -118,16 +122,28 @@ export function Menu({ anchor, items, onClose, placement = 'top', align = 'start
     };
   }, [place, minWidth]);
 
-  // 点外面关闭
+  // 点外面关闭（指针菜单没有触发按钮，点锚点也算外面）
   useEffect(() => {
     const onDown = (e: MouseEvent) => {
       const t = e.target as Node;
-      if (panelRef.current?.contains(t) || anchor?.contains(t)) return;
+      if (panelRef.current?.contains(t) || (!at && anchor?.contains(t))) return;
       st.current.onClose();
     };
     document.addEventListener('mousedown', onDown, true);
     return () => document.removeEventListener('mousedown', onDown, true);
-  }, [anchor]);
+  }, [anchor, at]);
+
+  // 指针菜单：所在内容滚走后坐标就不对了，滚动即关闭（菜单自身滚动除外）
+  const pointMenu = !!at;
+  useEffect(() => {
+    if (!pointMenu) return;
+    const onScroll = (e: Event) => {
+      if (panelRef.current?.contains(e.target as Node)) return;
+      st.current.onClose();
+    };
+    window.addEventListener('scroll', onScroll, true);
+    return () => window.removeEventListener('scroll', onScroll, true);
+  }, [pointMenu]);
 
   const activate = useCallback((item: MenuItem) => {
     if (item.disabled) return;

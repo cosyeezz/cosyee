@@ -7,7 +7,7 @@ import remarkGfm from 'remark-gfm';
 import rehypeHighlight from 'rehype-highlight';
 import { type ExecResult, SHELL_LABEL, guessSnippetLang, isLocalPath, localFileLink, localPathHref, pathRelativeToFile, resolveAgainst, snippetShell } from '@cosyee/shared';
 import { copyText } from '../../core/browser';
-import { openInBrowserPanel } from '../browser/links';
+import { ExternalLink } from '../browser/LinkMenu';
 import { useFiles } from '../files/FileContext';
 import { FilePathLink } from '../files/FilePathLink';
 import { ImageThumbs, imageGroup, isImagePath } from '../files/ImageThumbs';
@@ -31,6 +31,7 @@ function fullPath(path: string, cwd: string | undefined, baseFile: string | unde
 }
 
 const REMOTE_HREF = /^(?:https?:|mailto:)/i;
+const INLINE_URL = /^https?:\/\/\S+$/i;
 
 function MdLink({ children, href }: { children?: ReactNode; href?: string }) {
   const files = useFiles();
@@ -49,9 +50,9 @@ function MdLink({ children, href }: { children?: ReactNode; href?: string }) {
   }
   if (href && REMOTE_HREF.test(href)) {
     return (
-      <a href={href} target="_blank" rel="noreferrer noopener" onClick={(e) => openInBrowserPanel(e, href)}>
+      <ExternalLink href={href}>
         {children}
-      </a>
+      </ExternalLink>
     );
   }
   return <span>{children}</span>;
@@ -101,6 +102,9 @@ function InlineCode({ text, children }: { text: string; children?: ReactNode }) 
   const files = useFiles();
   const baseFile = useContext(BaseFileContext);
   const t = text.trim();
+  if (INLINE_URL.test(t)) {
+    return <MdLink href={t}><code>{children}</code></MdLink>;
+  }
   // 行内代码是原样的文件系统路径：先转义 % # ?，免得文件名里的这些字符被当成 URL 语法
   const link = isLocalPath(t) && !NOT_A_PATH.test(t) ? localFileLink(localPathHref(t)) : null;
   if (!link) return <code>{children}</code>;

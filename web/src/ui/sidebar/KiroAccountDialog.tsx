@@ -9,6 +9,7 @@ import { Icon } from '../icons/Icon';
 import { useMorph } from '../motion/morph';
 import { AddKindSeg, type AddKind } from './ApiAccountDialog';
 import { useFocusTrap } from './useFocusTrap';
+import { LoginLinkActions } from './LoginLinkActions';
 
 export interface KiroAccountDialogProps {
   /** 重新登录的账号；不传 = 添加新账号 */
@@ -296,16 +297,7 @@ export function KiroAccountDialog({
             请在浏览器中打开登录页{login.userCode ? '，核对上方验证码' : ''}并完成授权，授权完成后此窗口会自动更新。
           </p>
           {login.url && (
-            <div className="cz-agy-step__actions">
-              <a
-                href={login.url}
-                target="_blank"
-                rel="noreferrer noopener"
-                className="cz-acct-dlg__btn cz-acct-dlg__btn--primary cz-agy-step__link"
-              >
-                打开登录页
-              </a>
-            </div>
+            <LoginLinkActions url={login.url} />
           )}
         </div>
       </div>

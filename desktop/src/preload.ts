@@ -20,4 +20,8 @@ contextBridge.exposeInMainWorld('cosyeeDesktop', {
       await ipcRenderer.invoke('desktop:browser-window', 'close');
     },
   },
+  /** 用系统默认浏览器打开外部 http/https 链接（主进程会校验调用方是本站页面且协议安全） */
+  openExternal: async (url: string): Promise<void> => {
+    await ipcRenderer.invoke('desktop:open-external', url);
+  },
 });

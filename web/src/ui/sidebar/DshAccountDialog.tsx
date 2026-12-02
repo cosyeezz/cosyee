@@ -11,6 +11,7 @@ import { api, ApiError } from '../../core/api';
 import { Icon } from '../icons/Icon';
 import { useMorph } from '../motion/morph';
 import { useFocusTrap } from './useFocusTrap';
+import { LoginLinkActions } from './LoginLinkActions';
 
 export interface DshAccountDialogProps {
   /** 重新登录的账号；不传 = 添加新账号 */
@@ -53,28 +54,6 @@ export function dshBaseUrlError(raw: string): string | null {
   return null;
 }
 
-async function copyText(text: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch { /* 降级 */ }
-  try {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.style.position = 'fixed';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand('copy');
-    ta.remove();
-    return ok;
-  } catch {
-    return false;
-  }
-}
-
 export function DshAccountDialog({
   relogin, resume, method: initialMethod, remote = false, onClose, onDone, onSwitch, targetSeg, enter,
 }: DshAccountDialogProps) {
@@ -100,15 +79,11 @@ export function DshAccountDialog({
   const [error, setError] = useState<string | null>(null);
   const [pollError, setPollError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [copied, setCopied] = useState(false);
   const [pollTick, setPollTick] = useState(0);
   /** 提交时用的方式（成功页的文案按它来，不跟着表单变） */
   const [submitted, setSubmitted] = useState<DshLoginMethod | null>(null);
 
   const doneFired = useRef(false);
-  const copyTimer = useRef<number | undefined>(undefined);
-  useEffect(() => () => window.clearTimeout(copyTimer.current), []);
-
   // 轮询进度：瞬时网络错误后继续按间隔重试，恢复后清掉 pollError；404 停止并进入失败态
   useEffect(() => {
     if (!login || !pending(login)) return;
@@ -177,15 +152,6 @@ export function DshAccountDialog({
   const cancel = () => {
     if (login && pending(login)) void api.cancelDshLogin(login.loginId).catch(() => {});
     close();
-  };
-
-  const onCopyUrl = async () => {
-    if (!login?.url) return;
-    if (await copyText(login.url)) {
-      setCopied(true);
-      window.clearTimeout(copyTimer.current);
-      copyTimer.current = window.setTimeout(() => setCopied(false), 1800);
-    }
   };
 
   const methods: { value: DshLoginMethod; label: string; desc: string }[] = [
@@ -356,20 +322,7 @@ export function DshAccountDialog({
           <p className="cz-acct-dlg__text">
             打开下方链接登录 DeepSeek 开放平台并点「授权」，完成后此窗口会自动更新。想登录另一个账号可把链接复制到无痕窗口。
           </p>
-          <div className="cz-agy-step__actions">
-            <a
-              href={login.url}
-              target="_blank"
-              rel="noreferrer noopener"
-              className="cz-acct-dlg__btn cz-acct-dlg__btn--primary cz-agy-step__link"
-            >
-              打开授权页
-            </a>
-            <button type="button" className="cz-acct-dlg__btn cz-agy-step__copy" onClick={() => void onCopyUrl()}>
-              <Icon name={copied ? 'check' : 'copy'} size={14} />
-              <span>{copied ? '已复制' : '复制链接'}</span>
-            </button>
-          </div>
+          <LoginLinkActions url={login.url} />
         </div>
       </div>
     );

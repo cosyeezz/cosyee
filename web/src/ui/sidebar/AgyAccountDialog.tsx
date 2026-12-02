@@ -7,9 +7,9 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import type { AccountLogin } from '@cosyee/shared';
 import { api, ApiError } from '../../core/api';
-import { Icon } from '../icons/Icon';
 import { useMorph } from '../motion/morph';
 import { useFocusTrap } from './useFocusTrap';
+import { LoginLinkActions } from './LoginLinkActions';
 
 export interface AgyAccountDialogProps {
   /** 重新登录的账号；不传 = 添加新账号 */
@@ -32,28 +32,6 @@ const VERIFY_POLL_MS = 350;
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const pending = (l: AccountLogin | null) => !!l && (l.status === 'starting' || l.status === 'waiting');
 
-async function copyText(text: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch { /* 降级 */ }
-  try {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.style.position = 'fixed';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand('copy');
-    ta.remove();
-    return ok;
-  } catch {
-    return false;
-  }
-}
-
 export function AgyAccountDialog({ relogin, resume, onClose, onDone, onSwitch, targetSeg, enter }: AgyAccountDialogProps) {
   const scrimRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -74,14 +52,10 @@ export function AgyAccountDialog({ relogin, resume, onClose, onDone, onSwitch, t
   const [busy, setBusy] = useState(false);
   const [code, setCode] = useState('');
   const [verifying, setVerifying] = useState(false);
-  const [copied, setCopied] = useState(false);
   const [pollTick, setPollTick] = useState(0);
   const started = useRef(false);
   const doneFired = useRef(false);
   const labelRef = useRef<HTMLInputElement>(null);
-  const copyTimer = useRef<number | undefined>(undefined);
-
-  useEffect(() => () => window.clearTimeout(copyTimer.current), []);
 
   const start = async () => {
     setBusy(true);
@@ -165,15 +139,6 @@ export function AgyAccountDialog({ relogin, resume, onClose, onDone, onSwitch, t
     }
   };
 
-  const onCopyUrl = async () => {
-    if (!login?.url) return;
-    if (await copyText(login.url)) {
-      setCopied(true);
-      window.clearTimeout(copyTimer.current);
-      copyTimer.current = window.setTimeout(() => setCopied(false), 1800);
-    }
-  };
-
   const title = reloginTitle ? `重新登录：${reloginTitle}` : '添加账号';
   let body: ReactNode;
   let buttons: ReactNode;
@@ -221,20 +186,7 @@ export function AgyAccountDialog({ relogin, resume, onClose, onDone, onSwitch, t
         <div className="cz-agy-step">
           <div className="cz-agy-step__head">第 1 步：打开登录页完成 Google 授权</div>
           {login.url && (
-            <div className="cz-agy-step__actions">
-              <a
-                href={login.url}
-                target="_blank"
-                rel="noreferrer noopener"
-                className="cz-acct-dlg__btn cz-acct-dlg__btn--primary cz-agy-step__link"
-              >
-                打开登录页
-              </a>
-              <button type="button" className="cz-acct-dlg__btn cz-agy-step__copy" onClick={() => void onCopyUrl()}>
-                <Icon name={copied ? 'check' : 'copy'} size={14} />
-                <span>{copied ? '已复制' : '复制链接'}</span>
-              </button>
-            </div>
+            <LoginLinkActions url={login.url} />
           )}
           <p className="cz-acct-dlg__text cz-acct-dlg__text--muted">
             可复制链接粘贴到无痕窗口，以登录另一个 Google 账号。

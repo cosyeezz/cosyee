@@ -63,6 +63,16 @@
     };
   }
 
+  // ── 系统默认浏览器打开外链桥接（桌面与手机，服务端页面）──
+  // 远程页面开放了 open_external 命令（桌面 capabilities/remote.json，移动端 capabilities/remote-mobile.json）。
+  if (!isHome && window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke) {
+    window.__cosyeeOpenExternal = function (url) {
+      var T = window.__TAURI__;
+      if (!T || !T.core || !T.core.invoke) return Promise.reject(new Error('当前环境不支持打开外部链接'));
+      return T.core.invoke('open_external', { url: url }).then(function () { return undefined; });
+    };
+  }
+
   /** 页面当前是深色还是浅色：优先 data-theme，其次背景亮度 */
   function pageTheme() {
     var root = document.documentElement;

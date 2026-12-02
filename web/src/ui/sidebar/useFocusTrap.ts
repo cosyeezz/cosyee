@@ -15,6 +15,8 @@ export function useFocusTrap(ref: RefObject<HTMLElement>, enabled = true): void 
       if (!first || !last) return;
       const at = document.activeElement;
       const inside = box.contains(at);
+      // 焦点在内置浏览器面板里（对话框开着时从登录链接打开的，层级在遮罩之上）：Tab 留给面板，不拽回对话框
+      if (!inside && at instanceof Element && at.closest('.cz-br')) return;
       if (e.shiftKey ? at === first || !inside : at === last || !inside) {
         e.preventDefault();
         (e.shiftKey ? last : first).focus();

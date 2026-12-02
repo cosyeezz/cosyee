@@ -653,6 +653,12 @@ function registerIpc(): void {
     const u = browserWindowUrl(url, isOwnUrl);
     if (u) openBrowserWindow(u);
   });
+  // 用系统默认浏览器打开外部 http/https 链接：只认加载本站页面的主窗口
+  ipcMain.handle('desktop:open-external', (e, url: unknown) => {
+    if (!win || e.sender !== win.webContents || !isOwnUrl(e.senderFrame?.url ?? '')) return;
+    if (typeof url !== 'string') return;
+    openExternalSafe(url);
+  });
   ipcMain.handle('settings:get', async (e) => {
     if (!fromSettings(e)) return null;
     return { host: cfg.host, port: cfg.port, running: await runningCount() };

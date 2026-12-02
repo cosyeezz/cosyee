@@ -11,7 +11,7 @@ import { parseQuotes } from '../../core/quote';
 import { api } from '../../core/api';
 import { elementName, expandLabels } from '../../core/composer';
 import { uploadExpired, uploadRef } from '../../core/uploads';
-import { openInBrowserPanel } from '../browser/links';
+import { ExternalLink } from '../browser/LinkMenu';
 import { ChipPreview } from '../composer/ChipPreview';
 import { useFiles } from '../files/FileContext';
 import { ForkButton } from './ForkButton';
@@ -122,6 +122,8 @@ export const AttachmentTag = memo(function AttachmentTag({ attachment }: { attac
 const remarkPlugins = [remarkGfm];
 const rehypePlugins: any[] = [[rehypeHighlight, { ignoreMissing: true }]];
 
+const INLINE_URL = /^https?:\/\/\S+$/i;
+
 /** 带附件表的 components：附件链接 → AttachmentTag；图片不加载远程资源，按链接文字显示 */
 function buildComponents(attachments: Attachment[]): Components {
   return {
@@ -129,17 +131,31 @@ function buildComponents(attachments: Attachment[]): Components {
       const idx = attachmentIndex(href);
       if (idx !== null && attachments[idx]) return <AttachmentTag attachment={attachments[idx]} />;
       return (
-        <a href={href} target="_blank" rel="noreferrer noopener" onClick={(e) => openInBrowserPanel(e, href)}>
+        <ExternalLink href={href}>
           {children}
-        </a>
+        </ExternalLink>
       );
     },
     img({ alt, src }) {
       return (
-        <a href={src} target="_blank" rel="noreferrer noopener" onClick={(e) => openInBrowserPanel(e, src)}>
+        <ExternalLink href={src}>
           {alt || src}
-        </a>
+        </ExternalLink>
       );
+    },
+    code({ children, className }) {
+      const text = nodeText(children);
+      if (!className && !text.includes('\n')) {
+        const t = text.trim();
+        if (INLINE_URL.test(t)) {
+          return (
+            <ExternalLink href={t}>
+              <code>{children}</code>
+            </ExternalLink>
+          );
+        }
+      }
+      return <code className={className}>{children}</code>;
     },
     pre({ children }) {
       const el = Array.isArray(children) ? children[0] : children;

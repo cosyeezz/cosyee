@@ -646,6 +646,10 @@
   -webkit-backdrop-filter: blur(6px) saturate(1.2);
   backdrop-filter: blur(6px) saturate(1.2);
 }
+/* 内置浏览器停靠在右侧（层级 110，高于遮罩 100）时，遮罩和对话框让到剩下的主界面区域（至少 420px），
+   面板不挡验证码，遮罩也不盖面板；面板最大化 / 窄屏铺满时不让，关掉面板对话框照常可见 */
+html.cz-browser-docked .cz-acct-dlg__scrim { right: var(--cz-browser-w, 0px); }
+html.cz-browser-docked .cz-acct-dlg { width: min(400px, calc(100vw - var(--cz-browser-w, 0px) - 2 * var(--sp-4))); }
 .cz-acct-dlg {
   width: min(400px, calc(100vw - 2 * var(--sp-4)));
   /* 手机上（尤其键盘弹起）内容超高时内部滚动，底部按钮不被裁掉 */
@@ -789,6 +793,40 @@
 .cz-agy-step__actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
 .cz-agy-step__link { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; }
 .cz-agy-step__copy { display: inline-flex; align-items: center; gap: 5px; }
+/* 登录链接操作（LoginLinkActions）：实心主按钮 + 描边次按钮 + 描边复制小方钮（与「复制验证码」同款同高），下面一行淡色等宽小字显示链接 */
+.cz-loginlink { container: loginlink / inline-size; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.cz-loginlink__btns { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
+.cz-loginlink__btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; text-decoration: none; white-space: nowrap; }
+.cz-loginlink__btn:focus-visible,
+.cz-loginlink__copy:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+/* 边框、高度、悬停底色来自 .cz-acct-dlg__btn，这里只做成正方形 */
+.cz-loginlink__copy { display: inline-grid; place-items: center; width: 32px; padding: 0; color: var(--text-2); }
+.cz-loginlink__copy.is-copied { color: var(--tk-ok, var(--accent)); }
+.cz-loginlink__url {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-3);
+  user-select: all;
+}
+@media (pointer: coarse) {
+  .cz-loginlink__btn, .cz-loginlink__copy { height: 40px; }
+  .cz-loginlink__copy { width: 40px; }
+}
+/* 所在区域窄（≤420，常规 400 宽对话框都落在这里）：两个按钮等分一行，复制方钮在行尾 */
+@container loginlink (max-width: 420px) {
+  .cz-loginlink__btns { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 6px; }
+  .cz-loginlink__btn { min-width: 0; padding: 0 var(--sp-2); }
+  .cz-loginlink__btn > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+}
+/* 一行放不下带图标的两个按钮（约 320 宽的手机）：两个按钮各占一整行、左右对齐，复制方钮放在第二行末尾 */
+@container loginlink (max-width: 323px) {
+  .cz-loginlink__btns { grid-template-columns: minmax(0, 1fr) auto; }
+  .cz-loginlink__btns > .cz-loginlink__btn:first-child { grid-column: 1 / -1; }
+}
 :root[data-motion="reduce"] :is(.cz-sidebar__acct-check, .cz-acct-dlg__swap),
 :root[data-motion="reduce"] :is(.cz-sidebar__account-chev, .cz-acctq__fill) { animation: none; transition: none; }
 

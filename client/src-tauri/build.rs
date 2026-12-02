@@ -8,10 +8,12 @@ fn main() {
     }
     // 声明了 app manifest 之后，所有自定义命令都要有权限才能被前端调用（默认「全放行」不再生效）。
     // 每个命令生成一个 `allow-<命令名>` 权限：default.json 给本地页面全量授权，
-    // remote.json 只给远程（服务端）页面授权 allow-qr-scan-screen 和 allow-browser-window。
+    // remote.json 给桌面端远程（服务端）页面授权 allow-qr-scan-screen / allow-browser-window / allow-open-external，
+    // remote-mobile.json 给移动端远程页面授权 allow-open-external。
     const COMMANDS: &[&str] = &[
         "probe",
         "set_servers",
+        "open_external",
         "app_version",
         "app_update_check",
         "app_update_install",

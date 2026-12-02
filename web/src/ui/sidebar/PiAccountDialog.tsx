@@ -10,6 +10,7 @@ import { api, ApiError } from '../../core/api';
 import { Icon } from '../icons/Icon';
 import { useMorph } from '../motion/morph';
 import { useFocusTrap } from './useFocusTrap';
+import { LoginLinkActions } from './LoginLinkActions';
 
 export interface PiReloginTarget {
   id: string;
@@ -163,15 +164,12 @@ export function PiAccountDialog({ relogin, resume, onClose, onDone, onSwitch, ta
   const [busy, setBusy] = useState(false);
   const [answering, setAnswering] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
-  const [copiedUrl, setCopiedUrl] = useState(false);
   const [pollTick, setPollTick] = useState(0);
 
   const doneFired = useRef(false);
   const codeCopyTimer = useRef<number | undefined>(undefined);
-  const urlCopyTimer = useRef<number | undefined>(undefined);
   useEffect(() => () => {
     window.clearTimeout(codeCopyTimer.current);
-    window.clearTimeout(urlCopyTimer.current);
   }, []);
 
   const choices = useMemo(() => providersFor(method), [method]);
@@ -265,13 +263,11 @@ export function PiAccountDialog({ relogin, resume, onClose, onDone, onSwitch, ta
     close();
   };
 
-  const onCopy = async (text: string | null | undefined, which: 'code' | 'url') => {
+  const onCopyCode = async (text: string | null | undefined) => {
     if (!text || !(await copyText(text))) return;
-    const timer = which === 'code' ? codeCopyTimer : urlCopyTimer;
-    const set = which === 'code' ? setCopiedCode : setCopiedUrl;
-    set(true);
-    window.clearTimeout(timer.current);
-    timer.current = window.setTimeout(() => set(false), 1800);
+    setCopiedCode(true);
+    window.clearTimeout(codeCopyTimer.current);
+    codeCopyTimer.current = window.setTimeout(() => setCopiedCode(false), 1800);
   };
 
   const onMethodKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
@@ -458,7 +454,7 @@ export function PiAccountDialog({ relogin, resume, onClose, onDone, onSwitch, ta
             <div className="cz-agy-step__head">验证码</div>
             <div className="cz-kiro-code">
               <code className="cz-kiro-code__val">{login.userCode}</code>
-              <button type="button" className="cz-acct-dlg__btn cz-agy-step__copy" onClick={() => void onCopy(login.userCode, 'code')}>
+              <button type="button" className="cz-acct-dlg__btn cz-agy-step__copy" onClick={() => void onCopyCode(login.userCode)}>
                 <Icon name={copiedCode ? 'check' : 'copy'} size={14} />
                 <span>{copiedCode ? '已复制' : '复制验证码'}</span>
               </button>
@@ -473,15 +469,7 @@ export function PiAccountDialog({ relogin, resume, onClose, onDone, onSwitch, ta
                 ? '可以在任意设备的浏览器打开，授权完成后此窗口会自动更新。'
                 : '在浏览器打开下方链接完成登录。授权页跳回本机失败时，把浏览器地址栏里的完整网址粘贴到下面。'}
             </p>
-            <div className="cz-agy-step__actions">
-              <a href={login.url} target="_blank" rel="noreferrer noopener" className="cz-acct-dlg__btn cz-acct-dlg__btn--primary cz-agy-step__link">
-                {login.userCode ? '打开验证页' : '打开登录页'}
-              </a>
-              <button type="button" className="cz-acct-dlg__btn cz-agy-step__copy" onClick={() => void onCopy(login.url, 'url')}>
-                <Icon name={copiedUrl ? 'check' : 'copy'} size={14} />
-                <span>{copiedUrl ? '已复制' : '复制链接'}</span>
-              </button>
-            </div>
+            <LoginLinkActions url={login.url} />
           </div>
         )}
         {login.prompt && <PromptView prompt={login.prompt} busy={answering === login.prompt.id} onAnswer={answer} />}

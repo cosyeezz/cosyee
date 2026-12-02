@@ -1,0 +1,21 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "remote-mobile",
+  "description": "移动端服务端网页：只开放用系统默认浏览器打开外部链接（allow-open-external）",
+  "windows": [
+    "main"
+  ],
+  "platforms": [
+    "android",
+    "iOS"
+  ],
+  "remote": {
+    "urls": [
+      "http://*:*",
+      "https://*:*"
+    ]
+  },
+  "permissions": [
+    "allow-open-external"
+  ]
+}

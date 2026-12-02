@@ -1,7 +1,7 @@
 // ANSI 输出渲染视图：内部持有增量 AnsiParser，只解析新增分片，避免 256KB 长输出重复解析。
 import { memo, useMemo, useRef, type CSSProperties } from 'react';
 import { createAnsiParser, type AnsiLine, type AnsiParser, type AnsiStyle } from '../../core/terminalAnsi';
-import { openInBrowserPanel } from '../browser/links';
+import { ExternalLink } from '../browser/LinkMenu';
 
 export interface TerminalAnsiViewProps {
   output: string;
@@ -37,17 +37,9 @@ const AnsiLineRow = memo(function AnsiLineRow({ line }: { line: AnsiLine }) {
         const css = spanStyle(span.style);
         if (span.href) {
           return (
-            <a
-              key={i}
-              className="cz-term__link"
-              href={span.href}
-              target="_blank"
-              rel="noopener noreferrer"
-              style={css}
-              onClick={(e) => openInBrowserPanel(e, span.href)}
-            >
+            <ExternalLink key={i} className="cz-term__link" href={span.href} style={css}>
               {span.text}
-            </a>
+            </ExternalLink>
           );
         }
         return css ? (

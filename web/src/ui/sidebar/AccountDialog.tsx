@@ -8,6 +8,7 @@ import { api } from '../../core/api';
 import { useMorph } from '../motion/morph';
 import { useFocusTrap } from './useFocusTrap';
 import { AddKindSeg, type AddKind } from './ApiAccountDialog';
+import { LoginLinkActions } from './LoginLinkActions';
 
 export interface AccountDialogProps {
   /** 重新登录的账号；不传 = 添加新账号 */
@@ -158,10 +159,10 @@ export function AccountDialog({ relogin, resume, onClose, onDone, onSwitch, onCh
           {login.status === 'starting' ? '正在启动登录…' : '已在浏览器中打开登录页，请在浏览器里完成登录。'}
         </p>
         {login.url && (
-          <p className="cz-acct-dlg__text cz-acct-dlg__text--muted">
-            浏览器没有打开？
-            <a href={login.url} target="_blank" rel="noreferrer noopener">点此打开登录页</a>
-          </p>
+          <>
+            <p className="cz-acct-dlg__text cz-acct-dlg__text--muted">浏览器没有打开？</p>
+            <LoginLinkActions url={login.url} />
+          </>
         )}
         {login.status === 'waiting' && (
           <label className="cz-acct-dlg__field">

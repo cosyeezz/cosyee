@@ -175,7 +175,7 @@ describe('PiAccountDialog', () => {
     await act(async () => { vi.advanceTimersByTime(1000); });
     await flush();
     expect(dlg().textContent).not.toContain('网络抖动');
-    expect(dlg().querySelector<HTMLAnchorElement>('a[href="https://auth.openai.com/oauth"]')?.textContent).toBe('打开登录页');
+    expect(dlg().querySelector<HTMLAnchorElement>('a[href="https://auth.openai.com/oauth"]')?.textContent).toBe('用系统浏览器打开');
     const code = dlg().querySelector<HTMLInputElement>('.cz-agy-step input')!;
     expect(btnBy('提交').disabled).toBe(true);
     type(code, 'auth-code-123');

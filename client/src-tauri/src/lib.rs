@@ -84,6 +84,29 @@ async fn probe(host: String, port: u16) -> bool {
     tailnet::probe_tcp(&host, port).await
 }
 
+/// 校验外部链接：只允许 http/https。
+fn parse_external_url(raw: &str) -> Result<tauri::Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("链接地址不能为空".into());
+    }
+    let parsed = tauri::Url::parse(trimmed).map_err(|_| "链接地址无效".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("只支持 http/https 链接".into());
+    }
+    Ok(parsed)
+}
+
+/// 用系统默认浏览器打开外部 http/https 链接（供服务端网页经 titlebar.js 的 __cosyeeOpenExternal 调用）。
+#[tauri::command]
+fn open_external(app: tauri::AppHandle, url: String) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let parsed = parse_external_url(&url)?;
+    app.opener()
+        .open_url(parsed.as_str(), None::<&str>)
+        .map_err(|e| format!("无法打开浏览器：{e}"))
+}
+
 /// 服务器列表（JSON 数组字符串）。真正的列表存在本地页面的 localStorage 里，服务端网页读不到，
 /// 所以列表页每次变动都同步一份到这里，再由 `watch_server` 在服务端页面加载完后注入给标题栏的切换下拉用。
 #[derive(Default)]
@@ -194,6 +217,7 @@ pub fn run() {
     let builder = builder.invoke_handler(tauri::generate_handler![
         probe,
         set_servers,
+        open_external,
         updater::app_version,
         updater::app_update_check,
         updater::app_update_install,
@@ -248,6 +272,7 @@ pub fn run() {
     let builder = builder.invoke_handler(tauri::generate_handler![
         probe,
         set_servers,
+        open_external,
         updater::app_version,
         updater::app_update_check,
         updater::app_open_url,
@@ -282,12 +307,30 @@ pub fn run() {
                 builder
             };
             #[cfg(desktop)]
-            let builder = builder
-                .title("Cosyee")
-                .inner_size(1280.0, 820.0)
-                .min_inner_size(420.0, 360.0)
-                // 窗口底色跟深色主题一致，启动和拖动缩放时不闪白（浅色由页面再改）
-                .background_color(tauri::window::Color(20, 18, 16, 255));
+            let builder = {
+                let handle = app.handle().clone();
+                builder
+                    .title("Cosyee")
+                    .inner_size(1280.0, 820.0)
+                    .min_inner_size(420.0, 360.0)
+                    // 窗口底色跟深色主题一致，启动和拖动缩放时不闪白（浅色由页面再改）
+                    .background_color(tauri::window::Color(20, 18, 16, 255))
+                    // 拦截 target=_blank / window.open：非同源 http/https 外链交系统浏览器，一律拒绝新建窗口
+                    .on_new_window(move |url, _features| {
+                        use tauri::Manager;
+                        use tauri_plugin_opener::OpenerExt;
+                        if matches!(url.scheme(), "http" | "https") {
+                            let same_origin = handle
+                                .get_webview_window("main")
+                                .and_then(|w| w.url().ok())
+                                .is_some_and(|cur| cur.origin() == url.origin());
+                            if !same_origin {
+                                let _ = handle.opener().open_url(url.as_str(), None::<&str>);
+                            }
+                        }
+                        tauri::webview::NewWindowResponse::Deny
+                    })
+            };
             // 标题栏由页面自己画（titlebar.js）：Windows / Linux 去掉系统边框；macOS 保留红绿灯，内容延伸到标题栏下
             #[cfg(all(desktop, not(target_os = "macos")))]
             let builder = builder.decorations(false);
@@ -351,4 +394,27 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("Cosyee 启动失败");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_external_url;
+
+    #[test]
+    fn parse_external_url_allows_only_http_and_https() {
+        assert_eq!(
+            parse_external_url(" https://example.com/a?b=1 ").unwrap().as_str(),
+            "https://example.com/a?b=1"
+        );
+        assert_eq!(
+            parse_external_url("http://100.64.0.2:7878/").unwrap().as_str(),
+            "http://100.64.0.2:7878/"
+        );
+        assert!(parse_external_url("").is_err());
+        assert!(parse_external_url("   ").is_err());
+        assert!(parse_external_url("javascript:alert(1)").is_err());
+        assert!(parse_external_url("file:///etc/passwd").is_err());
+        assert!(parse_external_url("mailto:test@example.com").is_err());
+        assert!(parse_external_url("not a url").is_err());
+    }
 }

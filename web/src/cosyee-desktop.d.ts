@@ -6,6 +6,8 @@ interface CosyeeDesktop {
   pick(mode: string, title: string, startDir: string): Promise<string[]>;
   /** 内置浏览器的独立窗口（ui/browser/popout.ts）；旧版桌面端没有 */
   browserWindow?: CosyeeBrowserWindow;
+  /** 用系统默认浏览器打开外部链接（ui/browser/links.ts）；旧版桌面端没有 */
+  openExternal?(url: string): Promise<void>;
 }
 
 /** 内置浏览器独立窗口的原生操作：Electron preload 的 cosyeeDesktop.browserWindow / Tauri titlebar.js 的 __cosyeeBrowserWindow */
@@ -22,4 +24,5 @@ interface Window {
   cosyeeDesktop?: CosyeeDesktop;
   CosyeeNative?: CosyeeNative;
   __cosyeeBrowserWindow?: CosyeeBrowserWindow;
+  __cosyeeOpenExternal?: (url: string) => Promise<unknown>;
 }

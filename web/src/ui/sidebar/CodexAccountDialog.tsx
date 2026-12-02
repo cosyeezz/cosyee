@@ -9,6 +9,7 @@ import { api, ApiError } from '../../core/api';
 import { Icon } from '../icons/Icon';
 import { useMorph } from '../motion/morph';
 import { useFocusTrap } from './useFocusTrap';
+import { LoginLinkActions } from './LoginLinkActions';
 
 export interface CodexAccountDialogProps {
   /** 重新登录的账号；不传 = 添加新账号 */
@@ -81,16 +82,13 @@ export function CodexAccountDialog({
   const [pollError, setPollError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
-  const [copiedUrl, setCopiedUrl] = useState(false);
   const [pollTick, setPollTick] = useState(0);
 
   const doneFired = useRef(false);
   const codeCopyTimer = useRef<number | undefined>(undefined);
-  const urlCopyTimer = useRef<number | undefined>(undefined);
 
   useEffect(() => () => {
     window.clearTimeout(codeCopyTimer.current);
-    window.clearTimeout(urlCopyTimer.current);
   }, []);
 
   // 轮询进度：瞬时网络错误后继续按间隔重试，恢复后清掉 pollError；404 停止并进入失败态
@@ -166,15 +164,6 @@ export function CodexAccountDialog({
       setCopiedCode(true);
       window.clearTimeout(codeCopyTimer.current);
       codeCopyTimer.current = window.setTimeout(() => setCopiedCode(false), 1800);
-    }
-  };
-
-  const onCopyUrl = async () => {
-    if (!login?.url) return;
-    if (await copyText(login.url)) {
-      setCopiedUrl(true);
-      window.clearTimeout(urlCopyTimer.current);
-      urlCopyTimer.current = window.setTimeout(() => setCopiedUrl(false), 1800);
     }
   };
 
@@ -316,20 +305,7 @@ export function CodexAccountDialog({
             请在任意设备的浏览器打开验证页并输入上方验证码，授权完成后此窗口会自动更新。
           </p>
           {login.url && (
-            <div className="cz-agy-step__actions">
-              <a
-                href={login.url}
-                target="_blank"
-                rel="noreferrer noopener"
-                className="cz-acct-dlg__btn cz-acct-dlg__btn--primary cz-agy-step__link"
-              >
-                打开验证页
-              </a>
-              <button type="button" className="cz-acct-dlg__btn cz-agy-step__copy" onClick={() => void onCopyUrl()}>
-                <Icon name={copiedUrl ? 'check' : 'copy'} size={14} />
-                <span>{copiedUrl ? '已复制' : '复制链接'}</span>
-              </button>
-            </div>
+            <LoginLinkActions url={login.url} />
           )}
           <p className="cz-acct-dlg__text cz-acct-dlg__text--muted">
             若提示未开启设备码登录，请在 ChatGPT 设置 → 安全 中开启。
@@ -351,20 +327,7 @@ export function CodexAccountDialog({
               : '请在浏览器中打开下方链接完成登录，授权完成后此窗口会自动更新。'}
           </p>
           {login.url && (
-            <div className="cz-agy-step__actions">
-              <a
-                href={login.url}
-                target="_blank"
-                rel="noreferrer noopener"
-                className="cz-acct-dlg__btn cz-acct-dlg__btn--primary cz-agy-step__link"
-              >
-                打开登录页
-              </a>
-              <button type="button" className="cz-acct-dlg__btn cz-agy-step__copy" onClick={() => void onCopyUrl()}>
-                <Icon name={copiedUrl ? 'check' : 'copy'} size={14} />
-                <span>{copiedUrl ? '已复制' : '复制链接'}</span>
-              </button>
-            </div>
+            <LoginLinkActions url={login.url} />
           )}
         </div>
       </div>

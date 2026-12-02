@@ -127,6 +127,8 @@ describe('Markdown 远程链接默认在内置浏览器打开', () => {
   afterEach(() => {
     claim?.stop();
     claim = null;
+    delete window.__cosyeeOpenExternal;
+    vi.restoreAllMocks();
   });
 
   it('普通左键点 http(s) 链接：交给面板打开，链接默认的打开方式被取消', () => {
@@ -138,20 +140,64 @@ describe('Markdown 远程链接默认在内置浏览器打开', () => {
     expect(claim.urls).toEqual(['https://example.com/a?b=1', 'http://grafana.example.com/d/1']);
   });
 
-  it('按住修饰键、mailto 链接：保持默认打开方式', () => {
+  it('按住修饰键或中键点 http(s) 链接：取消默认行为并走 openExternal；mailto 保持默认打开方式', () => {
     claim = claimBrowserOpen();
+    const ext = vi.fn().mockResolvedValue(undefined);
+    window.__cosyeeOpenExternal = ext;
     const el = mount('[文档](https://example.com/) 和 [邮件](mailto:a@b.c)');
     const [web, mail] = Array.from(el.querySelectorAll('a'));
     for (const mod of ['shiftKey', 'metaKey', 'ctrlKey', 'altKey'] as const) {
-      expect(clickLink(web!, { [mod]: true })).toBe(false);
+      expect(clickLink(web!, { [mod]: true })).toBe(true);
     }
+    // 中键 auxclick
+    let auxPrevented = false;
+    const auxSpy = (e: Event) => { auxPrevented = e.defaultPrevented; };
+    window.addEventListener('auxclick', auxSpy);
+    try {
+      act(() => {
+        web!.dispatchEvent(new MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 1 }));
+      });
+    } finally {
+      window.removeEventListener('auxclick', auxSpy);
+    }
+    expect(auxPrevented).toBe(true);
+    expect(ext).toHaveBeenCalledTimes(5);
+    expect(ext).toHaveBeenCalledWith('https://example.com/');
+
     expect(clickLink(mail!)).toBe(false);
     expect(claim.urls).toEqual([]);
   });
 
-  it('没有面板收下事件时（不在主界面里）保持默认打开方式', () => {
+  it('没有面板收下事件时（不在主界面里）走 openExternal 兜底', () => {
+    const ext = vi.fn().mockResolvedValue(undefined);
+    window.__cosyeeOpenExternal = ext;
     const el = mount('[文档](https://example.com/)');
-    expect(clickLink(el.querySelector('a')!)).toBe(false);
+    expect(clickLink(el.querySelector('a')!)).toBe(true);
+    expect(ext).toHaveBeenCalledWith('https://example.com/');
+  });
+});
+
+describe('Markdown 行内代码 URL', () => {
+  let claim: ReturnType<typeof claimBrowserOpen> | null = null;
+  afterEach(() => {
+    claim?.stop();
+    claim = null;
+    delete window.__cosyeeOpenExternal;
+    vi.restoreAllMocks();
+  });
+
+  it('整段为 http(s) URL 的行内代码渲染成可点链接包裹 <code>，含空格或围栏代码块不变链接', () => {
+    claim = claimBrowserOpen();
+    const el = mount('访问 `https://example.com/docs?a=1` 或 `https://example.com foo`\n\n```\nhttps://example.com/block\n```');
+    const links = Array.from(el.querySelectorAll('a'));
+    expect(links).toHaveLength(1);
+    const a = links[0]!;
+    expect(a.getAttribute('href')).toBe('https://example.com/docs?a=1');
+    expect(a.getAttribute('target')).toBe('_blank');
+    expect(a.querySelector('code')?.textContent).toBe('https://example.com/docs?a=1');
+
+    expect(clickLink(a)).toBe(true);
+    expect(claim.urls).toEqual(['https://example.com/docs?a=1']);
   });
 });
 
