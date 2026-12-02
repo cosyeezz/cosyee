@@ -233,7 +233,7 @@
 
   var CSS = [
     ':host{all:initial;position:fixed;inset:0 0 auto 0;height:' + H + 'px;z-index:2147483646;display:block;',
-    '  --_bg:var(--bg-sidebar,#141210);--_fg:var(--text,#ece9e5);--_fg2:var(--text-2,#bcb8b4);--_fg3:var(--text-3,#94908b);',
+    '  --_bg:var(--bg-sidebar,#141210);--_fg:var(--text,#ece9e5);--_fg2:var(--text-2,#bcb8b4);--_fg3:var(--text-3,#99958f);',
     '  --_line:var(--border,#2e2b28);--_hover:var(--bg-hover,#302d2a);--_menu:var(--bg-menu,#2a2723);--_accent:var(--accent,#4a90e2);--_warn:var(--warn,#e5a044);',
     '  --_g-fill:var(--glass-fill,linear-gradient(180deg,rgb(255 246 236/.095),rgb(255 246 236/.04) 60%,rgb(255 246 236/.055)));',
     '  --_g-edge:var(--glass-edge,rgb(255 244 232/.1));--_g-hi:var(--glass-hi,rgb(255 255 255/.1));--_g-lo:var(--glass-lo,rgb(0 0 0/.28));',
