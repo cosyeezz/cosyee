@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  diffImages,
   launchBrowser,
   navigateAndWait,
   sleep,
@@ -14,51 +15,71 @@ const HELP_TEXT = `用法: node ui.mjs <子命令> [参数...]
 
 子命令:
   shot <url> <outPrefix> [选项]
-    多宽度、多主题截图，并可选执行溢出与重叠检测。
-    输出: <outPrefix>-<theme>-<width>.png（未传 --themes 时为 <outPrefix>-<width>.png）
+    多状态、多宽度、多主题截图，默认生成带标签总览图（长边 <= 1568），可选执行页面质量检查。
+    输出: <outPrefix>-[<state>-][<theme>-]<width>.png 及 <outPrefix>-sheet.png
     选项:
       --widths <列表>     逗号分隔宽度列表，默认 1280,760
       --height <px>       视口高度，默认 900
       --themes <列表>     逗号分隔主题列表，例如 dark,light（不传则不切主题）
       --theme-js <js>     切主题脚本，脚本中的 THEME 会被替换为当前主题字符串
-      --pre <js>          截图前执行的脚本（支持 Promise 或 ! 开头的原始 CDP JSON）
-      --clip <js>         裁剪区域表达式，可返回 {x,y,width,height}、DOM 元素、选择器或 null
-      --overflow          检测文本裁切、超出视口右边界、同父兄弟矩形重叠（最多 50 项）
+      --states <规格>     多状态列表，格式 "name=act;;name2=act2"
+      --pre <act>         截图前执行的动作（支持 JS、hover:/click:/press:/wait: 或 ! 原始 CDP JSON）
+      --sel <css>         按选择器自动裁到组件，默认四周留白 16px
+      --clip <expr>       裁剪区域，可传裸选择器、返回 {x,y,width,height}/元素/选择器的 JS 或 null
+      --pad <px>          裁剪留白像素数（--sel 默认 16，--clip 默认 0）
+      --sheet[=bool]      是否拼总览图，默认开启（--sheet=false 关闭）
+      --check             检查截断/溢出/重叠/低对比度/1-3px 错位（--overflow 为别名）
       --full              截取完整页面高度
       --wait <ms>         页面加载后额外等待毫秒数，默认 1500
       --reduce            启用 prefers-reduced-motion: reduce（默认 no-preference）
 
-  rec <url> <outPrefix> --act <js> [选项]
-    录制交互过程并拼接成带时间戳标签的网格图。
-    输出: <outPrefix>-sheet.png
+  check <url> [选项]
+    执行与 shot 相同的导航与状态切换，不出图，仅输出页面质量检查文字 JSON。
+    选项: 同 shot 的 --widths/--height/--themes/--theme-js/--states/--pre/--wait/--reduce
+
+  rec <url> <outPrefix> [选项]
+    录制交互过程，默认选取 9 帧关键帧排成 3x3 网格图（标注毫秒），并输出动效曲线小结。
+    输出: <outPrefix>-sheet.png（可选 <outPrefix>-ghost.png）
     选项:
-      --act <js>          触发交互的脚本（或 ! 开头的原始 CDP 命令数组 JSON）
+      --act <act>         触发交互的动作（与 --scenario 二选一）
+      --scenario <n=act>  可重复，每个场景占一行，格式 "name=act"
+      --sel <css>         采样目标元素，用于关键帧选取、曲线小结及自动裁剪运动区域
+      --pad <px>          --sel 自动裁剪留白，默认 16
+      --frames <n>        每个场景选取的关键帧数，默认 9
       --ms <ms>           录制时长（毫秒），默认 1000
-      --clip <js>         裁剪区域表达式（同 shot）
-      --cols <n>          拼图列数，默认 4
+      --clip <expr>       手动裁剪区域（同 shot）
+      --cols <n>          拼图列数（默认 3，多场景时默认等于帧数）
       --scale <n>         每格缩放比例，默认 0.5
+      --ghost             额外生成残影叠加图 <outPrefix>-ghost.png
+      --spec <规格>       校验动效指标，如 "duration=160-260,overshoot<=6,scale<=1.2,settle<=300"
       --width <px>        视口宽度，默认 1280
       --height <px>       视口高度，默认 900
-      --pre <js>          录制前准备脚本
+      --pre <act>         录制前准备动作
       --theme <name>      指定主题名
       --theme-js <js>     切主题脚本（同 shot）
       --wait <ms>         页面加载后额外等待毫秒数，默认 1500
       --reduce            启用 prefers-reduced-motion: reduce
 
   compare <before.png> <after.png> <out.png> [选项]
-    将两张 PNG 按原尺寸左右并排拼图（按较大高度对齐，顶部带标签）。
+    将两张 PNG 按原尺寸拼图（带标签）。
     选项:
       --labels <a,b>      两张图的标签，默认 before,after
+      --stack <h|v>       排列方向：h 左右并排（默认），v 上下堆叠
 
-  probe <url> --act <js> --sel <css> [选项]
+  diff <baseDir> <curDir> <outPrefix> [选项]
+    按文件名配对，在浏览器 canvas 中逐像素比对两个目录下的 PNG，列出差异超阈值的图片并拼图。
+    选项:
+      --threshold <n>     差异像素比例阈值，默认 0.005（0.5%）
+
+  probe <url> --act <act> --sel <css> [选项]
     执行交互后按帧采样目标元素的样式与矩形变化。
     选项:
-      --act <js>          触发交互的脚本（或 ! 开头的原始 CDP 命令数组 JSON）
+      --act <act>         触发交互的动作
       --sel <css>         目标元素 CSS 选择器
       --props <列表>      逗号分隔属性列表，默认 transform,opacity,rect
       --ms <ms>           采样总时长（毫秒），默认 800
       --every <ms>        采样间隔（毫秒），默认 16
-      --pre <js>          采样前准备脚本
+      --pre <act>         采样前准备动作
       --width <px>        视口宽度，默认 1280
       --height <px>       视口高度，默认 900
       --theme <name>      指定主题名
@@ -66,14 +87,20 @@ const HELP_TEXT = `用法: node ui.mjs <子命令> [参数...]
       --wait <ms>         页面加载后额外等待毫秒数，默认 1500
       --reduce            启用 prefers-reduced-motion: reduce
 
-页面辅助函数（--pre / --act 中可直接使用 window.__ui）:
+Node 端真实输入动作（--pre / --act / --states / --scenario 均支持，可用 ; 串联）:
+  hover:<sel>             滚动居中并通过 CDP 发送真实鼠标移动（可触发 CSS :hover）
+  click:<sel>             滚动居中并通过 CDP 发送真实鼠标点击
+  press:<key>             通过 CDP 发送真实按键（如 Enter、Escape、Tab、ArrowDown、a）
+  wait:<ms>               等待指定毫秒
+
+页面辅助函数（JS 动作中可直接使用 window.__ui）:
   __ui.$(sel)             返回匹配元素（若传入元素则原样返回）
   __ui.sleep(ms)          等待指定毫秒
-  __ui.hover(selOrEl)     滚动居中并派发 pointerover/pointerenter/mouseover/mouseenter/mousemove
-  __ui.click(selOrEl)     滚动居中并派发 pointerdown/mousedown/pointerup/mouseup/click
+  __ui.hover(selOrEl)     滚动居中并派发合成指针/鼠标事件（不触发 CSS :hover）
+  __ui.click(selOrEl)     滚动居中并派发合成指针/鼠标点击事件
 
 原始 CDP 输入:
-  --pre / --act 若以 ! 开头，其后为 JSON 数组 [{method, params, wait?}]，将逐条通过 CDP 发送。
+  动作若以 ! 开头，其后为 JSON 数组 [{method, params, wait?}]，将逐条通过 CDP 发送。
 
 环境变量:
   UI_BROWSER              指定浏览器可执行文件路径（默认自动探测 Edge/Chrome/Chromium）
@@ -103,10 +130,12 @@ function parseArgs(argv, schema) {
     }
 
     if (def.type === 'boolean') {
-      if (inlineVal !== undefined) {
-        flags[name] = inlineVal !== 'false' && inlineVal !== '0';
+      const boolVal = inlineVal !== undefined ? (inlineVal !== 'false' && inlineVal !== '0') : true;
+      if (def.repeat) {
+        if (!Array.isArray(flags[name])) flags[name] = [];
+        flags[name].push(boolVal);
       } else {
-        flags[name] = true;
+        flags[name] = boolVal;
       }
       continue;
     }
@@ -119,14 +148,22 @@ function parseArgs(argv, schema) {
       val = argv[++i];
     }
 
+    let parsed;
     if (def.type === 'number') {
       const num = Number(val);
       if (!Number.isFinite(num)) {
         throw new Error(`参数 --${name} 需要数字，收到: ${val}`);
       }
-      flags[name] = num;
+      parsed = num;
     } else {
-      flags[name] = val;
+      parsed = val;
+    }
+
+    if (def.repeat) {
+      if (!Array.isArray(flags[name])) flags[name] = [];
+      flags[name].push(parsed);
+    } else {
+      flags[name] = parsed;
     }
   }
 
@@ -200,12 +237,64 @@ async function applyThemeJs(cdp, theme, themeJs) {
   await sleep(300);
 }
 
+const KEY_DEFS = {
+  Enter: { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' },
+  Escape: { key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 },
+  Esc: { key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 },
+  Tab: { key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 },
+  Space: { key: ' ', code: 'Space', windowsVirtualKeyCode: 32, text: ' ' },
+  ' ': { key: ' ', code: 'Space', windowsVirtualKeyCode: 32, text: ' ' },
+  Backspace: { key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 },
+  Delete: { key: 'Delete', code: 'Delete', windowsVirtualKeyCode: 46 },
+  ArrowUp: { key: 'ArrowUp', code: 'ArrowUp', windowsVirtualKeyCode: 38 },
+  ArrowDown: { key: 'ArrowDown', code: 'ArrowDown', windowsVirtualKeyCode: 40 },
+  ArrowLeft: { key: 'ArrowLeft', code: 'ArrowLeft', windowsVirtualKeyCode: 37 },
+  ArrowRight: { key: 'ArrowRight', code: 'ArrowRight', windowsVirtualKeyCode: 39 },
+  Home: { key: 'Home', code: 'Home', windowsVirtualKeyCode: 36 },
+  End: { key: 'End', code: 'End', windowsVirtualKeyCode: 35 },
+};
+
+function resolveKeyDef(rawKey) {
+  if (KEY_DEFS[rawKey]) return KEY_DEFS[rawKey];
+  if (rawKey.length === 1) {
+    const ch = rawKey;
+    const upper = ch.toUpperCase();
+    let code = '';
+    if (/^[A-Z]$/.test(upper)) code = `Key${upper}`;
+    else if (/^[0-9]$/.test(ch)) code = `Digit${ch}`;
+    return {
+      key: ch,
+      code,
+      windowsVirtualKeyCode: upper.charCodeAt(0),
+      text: ch,
+    };
+  }
+  return { key: rawKey, code: rawKey };
+}
+
+async function getElementCenter(cdp, sel) {
+  return cdp.evaluate(`(() => {
+    const el = document.querySelector(${JSON.stringify(sel)});
+    if (!el) throw new Error('未找到目标元素: ' + ${JSON.stringify(sel)});
+    el.scrollIntoView({ block: 'center', inline: 'center' });
+    const r = el.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  })()`);
+}
+
+function isNodeAction(spec) {
+  return typeof spec === 'string' && /^(hover|click|press|wait):/.test(spec.trim());
+}
+
 async function runAction(cdp, spec) {
   if (!spec) return undefined;
-  if (spec.startsWith('!')) {
+  const trimmed = spec.trim();
+  if (!trimmed) return undefined;
+
+  if (trimmed.startsWith('!')) {
     let cmds;
     try {
-      cmds = JSON.parse(spec.slice(1));
+      cmds = JSON.parse(trimmed.slice(1));
     } catch (err) {
       throw new Error(`原始 CDP 命令 JSON 解析失败: ${err.message}`);
     }
@@ -223,44 +312,190 @@ async function runAction(cdp, spec) {
     }
     return results;
   }
-  return cdp.evaluate(spec);
+
+  if (isNodeAction(trimmed)) {
+    const steps = trimmed.split(';').map((s) => s.trim()).filter(Boolean);
+    let lastResult;
+    for (const step of steps) {
+      const m = /^(hover|click|press|wait):(.*)$/.exec(step);
+      if (!m) {
+        lastResult = await cdp.evaluate(step);
+        continue;
+      }
+      const [, kind, argRaw] = m;
+      const arg = argRaw.trim();
+      if (kind === 'hover') {
+        const pt = await getElementCenter(cdp, arg);
+        await cdp.send('Input.dispatchMouseEvent', {
+          type: 'mouseMoved',
+          x: pt.x,
+          y: pt.y,
+          button: 'none',
+          clickCount: 0,
+        });
+        lastResult = pt;
+      } else if (kind === 'click') {
+        const pt = await getElementCenter(cdp, arg);
+        await cdp.send('Input.dispatchMouseEvent', {
+          type: 'mouseMoved',
+          x: pt.x,
+          y: pt.y,
+          button: 'none',
+          clickCount: 0,
+        });
+        await cdp.send('Input.dispatchMouseEvent', {
+          type: 'mousePressed',
+          x: pt.x,
+          y: pt.y,
+          button: 'left',
+          clickCount: 1,
+        });
+        await cdp.send('Input.dispatchMouseEvent', {
+          type: 'mouseReleased',
+          x: pt.x,
+          y: pt.y,
+          button: 'left',
+          clickCount: 1,
+        });
+        lastResult = pt;
+      } else if (kind === 'press') {
+        const def = resolveKeyDef(arg);
+        await cdp.send('Input.dispatchKeyEvent', {
+          type: def.text ? 'keyDown' : 'rawKeyDown',
+          key: def.key,
+          code: def.code || undefined,
+          windowsVirtualKeyCode: def.windowsVirtualKeyCode,
+          nativeVirtualKeyCode: def.windowsVirtualKeyCode,
+          text: def.text,
+          unmodifiedText: def.text,
+        });
+        await cdp.send('Input.dispatchKeyEvent', {
+          type: 'keyUp',
+          key: def.key,
+          code: def.code || undefined,
+          windowsVirtualKeyCode: def.windowsVirtualKeyCode,
+          nativeVirtualKeyCode: def.windowsVirtualKeyCode,
+        });
+        lastResult = def.key;
+      } else if (kind === 'wait') {
+        const ms = Number(arg);
+        if (!Number.isFinite(ms) || ms < 0) {
+          throw new Error(`wait 动作需要非负毫秒数，收到: ${arg}`);
+        }
+        await sleep(ms);
+        lastResult = ms;
+      }
+    }
+    return lastResult;
+  }
+
+  return cdp.evaluate(trimmed);
 }
 
-async function resolveClip(cdp, clipExpr) {
+function clampRectWithPad(raw, pad = 0) {
+  let x = raw.x - pad;
+  let y = raw.y - pad;
+  let width = raw.width + pad * 2;
+  let height = raw.height + pad * 2;
+  if (x < 0) {
+    width += x;
+    x = 0;
+  }
+  if (y < 0) {
+    height += y;
+    y = 0;
+  }
+  return { x, y, width, height };
+}
+
+function isJsClipExpr(trimmed) {
+  return /^(\(|{|\[|document\b|window\b|__ui\b|"|'|`)/.test(trimmed);
+}
+
+async function resolveClip(cdp, clipExpr, options = {}) {
   if (!clipExpr) return null;
+  const {
+    pad = 0,
+    coord = 'document', // 'document' | 'viewport'
+    scrollIntoView = false,
+  } = options;
+
+  const trimmed = String(clipExpr).trim();
+  if (!trimmed) return null;
+  const evalExpr = isJsClipExpr(trimmed) ? trimmed : JSON.stringify(trimmed);
+
   const wrapped = `(async () => {
-    const val = await (${clipExpr});
+    const val = await (${evalExpr});
     if (val == null) return null;
+    const toRect = (el) => {
+      if (${scrollIntoView ? 'true' : 'false'}) {
+        const r0 = el.getBoundingClientRect();
+        const padPx = ${Number(pad) || 0};
+        const outOfView = r0.top - padPx < 0 || r0.bottom + padPx > window.innerHeight || r0.left - padPx < 0 || r0.right + padPx > window.innerWidth;
+        if (outOfView) {
+          el.scrollIntoView({ block: 'center', inline: 'nearest' });
+        }
+      }
+      const r = el.getBoundingClientRect();
+      const sx = ${coord === 'document' ? 'window.scrollX' : '0'};
+      const sy = ${coord === 'document' ? 'window.scrollY' : '0'};
+      return {
+        x: r.x + sx,
+        y: r.y + sy,
+        width: r.width,
+        height: r.height,
+        scrollX: window.scrollX,
+        scrollY: window.scrollY,
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight,
+      };
+    };
     if (typeof val === 'string') {
       const el = document.querySelector(val);
       if (!el) throw new Error('clip 选择器未找到元素: ' + val);
-      const r = el.getBoundingClientRect();
-      return { x: r.x, y: r.y, width: r.width, height: r.height };
+      return toRect(el);
     }
     if (val instanceof Element) {
-      const r = val.getBoundingClientRect();
-      return { x: r.x, y: r.y, width: r.width, height: r.height };
+      return toRect(val);
     }
     if (typeof val === 'object' && 'width' in val && 'height' in val) {
-      return { x: Number(val.x || 0), y: Number(val.y || 0), width: Number(val.width), height: Number(val.height) };
+      return {
+        x: Number(val.x || 0),
+        y: Number(val.y || 0),
+        width: Number(val.width),
+        height: Number(val.height),
+        scrollX: window.scrollX,
+        scrollY: window.scrollY,
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight,
+      };
     }
     throw new Error('clip 表达式必须返回 {x,y,width,height}、DOM 元素、选择器或 null');
   })()`;
-  const rect = await cdp.evaluate(wrapped);
-  if (!rect) return null;
-  if (rect.width <= 0 || rect.height <= 0) {
-    throw new Error(`clip 区域尺寸无效: ${JSON.stringify(rect)}`);
+
+  const raw = await cdp.evaluate(wrapped);
+  if (!raw) return null;
+  const clamped = clampRectWithPad(raw, pad);
+  if (clamped.width <= 0 || clamped.height <= 0) {
+    throw new Error(`clip 区域尺寸无效: ${JSON.stringify(clamped)}`);
   }
-  return rect;
+  return {
+    ...clamped,
+    scrollX: raw.scrollX,
+    scrollY: raw.scrollY,
+    viewportWidth: raw.viewportWidth,
+    viewportHeight: raw.viewportHeight,
+  };
 }
 
-const OVERFLOW_CHECK_SCRIPT = `(() => {
-  const MAX = 50;
+const CHECK_SCRIPT = `(() => {
+  const MAX = 200;
   const vw = window.innerWidth;
   const issues = [];
   const seen = new Set();
 
   const round1 = (n) => Math.round(n * 10) / 10;
+  const round2 = (n) => Math.round(n * 100) / 100;
   const rectObj = (r) => ({ x: round1(r.x), y: round1(r.y), width: round1(r.width), height: round1(r.height) });
   const shortText = (el) => (el.textContent || '').trim().replace(/\\s+/g, ' ').slice(0, 40);
   const shortSel = (el) => {
@@ -286,18 +521,68 @@ const OVERFLOW_CHECK_SCRIPT = `(() => {
     }
     return false;
   };
-  const pushIssue = (kind, el, r, extraKey = '') => {
+  const parseRgba = (str) => {
+    if (!str || str === 'transparent') return [0, 0, 0, 0];
+    const m = /rgba?\\(\\s*([\\d.]+)\\s*,\\s*([\\d.]+)\\s*,\\s*([\\d.]+)(?:\\s*,\\s*([\\d.]+))?\\s*\\)/.exec(str);
+    if (!m) return null;
+    return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] !== undefined ? Number(m[4]) : 1];
+  };
+  const blendOver = (fg, bg) => {
+    const a = fg[3];
+    return [
+      fg[0] * a + bg[0] * (1 - a),
+      fg[1] * a + bg[1] * (1 - a),
+      fg[2] * a + bg[2] * (1 - a),
+      1,
+    ];
+  };
+  const resolveBg = (el) => {
+    const layers = [];
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      const bg = parseRgba(getComputedStyle(cur).backgroundColor);
+      if (bg && bg[3] > 0) {
+        layers.push(bg);
+        if (bg[3] >= 0.999) break;
+      }
+      cur = cur.parentElement;
+    }
+    let acc = [255, 255, 255, 1];
+    for (let i = layers.length - 1; i >= 0; i--) {
+      acc = blendOver(layers[i], acc);
+    }
+    return acc;
+  };
+  const relLum = (rgb) => {
+    const lin = (c) => {
+      const s = c / 255;
+      return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2]);
+  };
+  const hasDirectText = (el) => {
+    for (const node of el.childNodes) {
+      if (node.nodeType === 3 && node.textContent && node.textContent.trim().length > 0) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const pushIssue = (kind, el, r, extraKey = '', extraFields = null) => {
     if (issues.length >= MAX) return;
     const sel = shortSel(el);
     const key = kind + '|' + sel + '|' + Math.round(r.x) + ',' + Math.round(r.y) + '|' + extraKey;
     if (seen.has(key)) return;
     seen.add(key);
-    issues.push({
+    const item = {
       kind,
       selector: sel,
       rect: rectObj(r),
       text: shortText(el),
-    });
+    };
+    if (extraFields) Object.assign(item, extraFields);
+    issues.push(item);
   };
 
   const all = document.querySelectorAll('body *');
@@ -322,9 +607,28 @@ const OVERFLOW_CHECK_SCRIPT = `(() => {
     if (r.right > vw + 1 && !isClippedByAncestor(el, r)) {
       pushIssue('viewport-right', el, r);
     }
+
+    // 3. 文字对比度检查（WCAG AA: 常规 <4.5，大字 <3.0）
+    if (hasDirectText(el)) {
+      const fgRaw = parseRgba(cs.color);
+      if (fgRaw && fgRaw[3] > 0) {
+        const bg = resolveBg(el);
+        const fg = fgRaw[3] < 0.999 ? blendOver(fgRaw, bg) : fgRaw;
+        const l1 = relLum(fg);
+        const l2 = relLum(bg);
+        const ratio = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+        const fontSize = parseFloat(cs.fontSize) || 14;
+        const fontWeight = parseInt(cs.fontWeight, 10) || 400;
+        const isLarge = fontSize >= 24 || (fontSize >= 18.66 && fontWeight >= 700);
+        const minRatio = isLarge ? 3.0 : 4.5;
+        if (ratio < minRatio) {
+          pushIssue('contrast', el, r, String(round2(ratio)), { ratio: round2(ratio) });
+        }
+      }
+    }
   }
 
-  // 3. 同一父元素下兄弟元素矩形重叠（忽略 position absolute/fixed 及 0 尺寸）
+  // 4. 同一父元素下兄弟元素矩形重叠 & 5. 左边缘 1-3px 错位
   const parents = [document.body, ...all];
   for (const parent of parents) {
     if (issues.length >= MAX) break;
@@ -349,11 +653,57 @@ const OVERFLOW_CHECK_SCRIPT = `(() => {
           pushIssue('overlap', children[j].el, b, shortSel(children[i].el));
         }
       }
+      if (i > 0) {
+        const prev = children[i - 1].r;
+        const cur = children[i].r;
+        const verticallyStacked = Math.min(prev.bottom, cur.bottom) <= Math.max(prev.top, cur.top) + 1;
+        if (verticallyStacked) {
+          const delta = Math.abs(cur.left - prev.left);
+          if (delta >= 0.8 && delta <= 3.2) {
+            pushIssue('misalign', children[i].el, cur, shortSel(children[i - 1].el), { delta: round1(delta) });
+          }
+        }
+      }
     }
   }
 
   return issues;
 })()`;
+
+function summarizeChecks(allIssues) {
+  const counts = {};
+  for (const item of allIssues) {
+    counts[item.kind] = (counts[item.kind] || 0) + 1;
+  }
+  return {
+    counts,
+    total: allIssues.length,
+    issues: allIssues.slice(0, 20),
+  };
+}
+
+function parseStates(statesStr) {
+  if (!statesStr) return { hasStates: false, states: [{ name: 'default', act: null }] };
+  const parts = statesStr.split(';;').map((s) => s.trim()).filter(Boolean);
+  if (parts.length === 0) return { hasStates: false, states: [{ name: 'default', act: null }] };
+  const states = parts.map((part, idx) => {
+    const eq = part.indexOf('=');
+    if (eq < 0) return { name: part || `state${idx + 1}`, act: null };
+    const name = part.slice(0, eq).trim() || `state${idx + 1}`;
+    const act = part.slice(eq + 1).trim() || null;
+    return { name, act };
+  });
+  return { hasStates: true, states };
+}
+
+function parseWidths(raw) {
+  const widths = (raw || '1280,760')
+    .split(',')
+    .map((s) => Number(s.trim()))
+    .filter((n) => Number.isFinite(n) && n > 0);
+  if (widths.length === 0) throw new Error('--widths 至少需要一个正整数宽度');
+  return widths;
+}
 
 async function cmdShot(argv) {
   const { positionals, flags } = parseArgs(argv, {
@@ -361,8 +711,13 @@ async function cmdShot(argv) {
     height: { type: 'number' },
     themes: { type: 'string' },
     'theme-js': { type: 'string' },
+    states: { type: 'string' },
     pre: { type: 'string' },
+    sel: { type: 'string' },
     clip: { type: 'string' },
+    pad: { type: 'number' },
+    sheet: { type: 'boolean' },
+    check: { type: 'boolean' },
     overflow: { type: 'boolean' },
     full: { type: 'boolean' },
     wait: { type: 'number' },
@@ -374,20 +729,19 @@ async function cmdShot(argv) {
   }
 
   const [url, outPrefix] = positionals;
-  const widths = (flags.widths || '1280,760')
-    .split(',')
-    .map((s) => Number(s.trim()))
-    .filter((n) => Number.isFinite(n) && n > 0);
-  if (widths.length === 0) throw new Error('--widths 至少需要一个正整数宽度');
-
+  const widths = parseWidths(flags.widths);
   const height = flags.height ?? 900;
   const themes = flags.themes
     ? flags.themes.split(',').map((s) => s.trim()).filter(Boolean)
     : [null];
   const themeJs = flags['theme-js'] || null;
+  const { hasStates, states } = parseStates(flags.states);
   const pre = flags.pre || null;
-  const clipExpr = flags.clip || null;
-  const doOverflow = Boolean(flags.overflow);
+  const sel = flags.sel || null;
+  const clipExpr = sel || flags.clip || null;
+  const pad = flags.pad ?? (sel ? 16 : 0);
+  const doSheet = flags.sheet ?? true;
+  const doCheck = Boolean(flags.check || flags.overflow);
   const full = Boolean(flags.full);
   const waitMs = flags.wait ?? 1500;
   const reduce = Boolean(flags.reduce);
@@ -396,92 +750,589 @@ async function cmdShot(argv) {
   try {
     const { cdp } = session;
     const items = [];
+    const sheetItems = [];
+    const allCheckIssues = [];
 
-    for (const theme of themes) {
-      for (const width of widths) {
-        await cdp.send('Emulation.setDeviceMetricsOverride', {
-          width,
-          height,
-          deviceScaleFactor: 1,
-          mobile: false,
-        });
-        await applyMedia(cdp, {
-          reduce,
-          colorScheme: theme && !themeJs ? theme : null,
-        });
+    for (const state of states) {
+      for (const theme of themes) {
+        for (const width of widths) {
+          await cdp.send('Emulation.setDeviceMetricsOverride', {
+            width,
+            height,
+            deviceScaleFactor: 1,
+            mobile: false,
+          });
+          await applyMedia(cdp, {
+            reduce,
+            colorScheme: theme && !themeJs ? theme : null,
+          });
 
-        await navigateAndWait(cdp, url, waitMs);
-        await injectUiHelpers(cdp);
+          await navigateAndWait(cdp, url, waitMs);
+          await injectUiHelpers(cdp);
 
-        if (theme && themeJs) {
-          await applyThemeJs(cdp, theme, themeJs);
-        }
-        if (pre) {
-          await runAction(cdp, pre);
-          await sleep(300);
-        }
+          if (theme && themeJs) {
+            await applyThemeJs(cdp, theme, themeJs);
+          }
+          if (pre) {
+            await runAction(cdp, pre);
+            await sleep(300);
+          }
+          if (state.act) {
+            await runAction(cdp, state.act);
+            await sleep(200);
+          }
 
-        const clip = await resolveClip(cdp, clipExpr);
-        let shotParams = { format: 'png' };
-        let shotHeight = height;
+          let clip = await resolveClip(cdp, clipExpr, { pad, coord: 'document', scrollIntoView: true });
+          let shotParams = { format: 'png', captureBeyondViewport: false };
+          let shotHeight = height;
 
-        if (clip) {
-          shotParams = {
-            format: 'png',
-            captureBeyondViewport: true,
-            clip: {
-              x: Math.max(0, clip.x),
-              y: Math.max(0, clip.y),
-              width: clip.width,
-              height: clip.height,
-              scale: 1,
-            },
+          if (clip) {
+            // 若裁剪区域高于当前视口，临时拉高视口避免 captureBeyondViewport:false 截不全
+            if (clip.height > height) {
+              const tempH = Math.ceil(clip.height + 32);
+              await cdp.send('Emulation.setDeviceMetricsOverride', {
+                width,
+                height: tempH,
+                deviceScaleFactor: 1,
+                mobile: false,
+              });
+              await sleep(60);
+              clip = await resolveClip(cdp, clipExpr, { pad, coord: 'document', scrollIntoView: true });
+            }
+            shotParams = {
+              format: 'png',
+              captureBeyondViewport: false,
+              clip: {
+                x: clip.x,
+                y: clip.y,
+                width: clip.width,
+                height: clip.height,
+                scale: 1,
+              },
+            };
+            shotHeight = Math.round(clip.height);
+          } else if (full) {
+            const fullH = await cdp.evaluate(
+              'Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0, window.innerHeight)',
+            );
+            shotHeight = Math.ceil(Number(fullH) || height);
+            shotParams = {
+              format: 'png',
+              captureBeyondViewport: true,
+              clip: { x: 0, y: 0, width, height: shotHeight, scale: 1 },
+            };
+          }
+
+          const shot = await cdp.send('Page.captureScreenshot', shotParams);
+          const pngBuf = Buffer.from(shot.data, 'base64');
+
+          const nameParts = [outPrefix];
+          if (hasStates) nameParts.push(state.name);
+          if (theme) nameParts.push(theme);
+          nameParts.push(String(width));
+          const fileName = `${nameParts.join('-')}.png`;
+          const resolved = path.resolve(fileName);
+          fs.mkdirSync(path.dirname(resolved), { recursive: true });
+          fs.writeFileSync(resolved, pngBuf);
+
+          const entry = {
+            ...(hasStates ? { state: state.name } : {}),
+            theme: theme ?? null,
+            width,
+            height: shotHeight,
+            file: toPosixPath(resolved),
           };
-          shotHeight = Math.round(clip.height);
-        } else if (full) {
-          const fullH = await cdp.evaluate(
-            'Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0, window.innerHeight)',
-          );
-          shotHeight = Math.ceil(Number(fullH) || height);
-          shotParams = {
-            format: 'png',
-            captureBeyondViewport: true,
-            clip: { x: 0, y: 0, width, height: shotHeight, scale: 1 },
-          };
-        }
+          if (clip) {
+            entry.clip = {
+              x: Math.round(clip.x),
+              y: Math.round(clip.y),
+              width: Math.round(clip.width),
+              height: Math.round(clip.height),
+            };
+          }
 
-        const shot = await cdp.send('Page.captureScreenshot', shotParams);
-        const fileName = theme ? `${outPrefix}-${theme}-${width}.png` : `${outPrefix}-${width}.png`;
-        const resolved = path.resolve(fileName);
-        fs.mkdirSync(path.dirname(resolved), { recursive: true });
-        fs.writeFileSync(resolved, Buffer.from(shot.data, 'base64'));
+          if (doCheck) {
+            const pageIssues = await cdp.evaluate(CHECK_SCRIPT);
+            if (flags.overflow) {
+              entry.overflow = pageIssues;
+            }
+            for (const iss of pageIssues) {
+              allCheckIssues.push({
+                ...iss,
+                state: state.name,
+                theme: theme ?? null,
+                width,
+              });
+            }
+          }
 
-        const entry = {
-          theme: theme ?? null,
-          width,
-          height: shotHeight,
-          file: toPosixPath(resolved),
-        };
-        if (doOverflow) {
-          entry.overflow = await cdp.evaluate(OVERFLOW_CHECK_SCRIPT);
+          items.push(entry);
+          sheetItems.push({
+            png: pngBuf,
+            label: `${state.name}/${theme || 'default'}/${width}`,
+          });
         }
-        items.push(entry);
       }
     }
 
-    return { cmd: 'shot', url, items };
+    let sheetResult = null;
+    if (doSheet && sheetItems.length > 0) {
+      const cols = widths.length > 1
+        ? widths.length
+        : Math.min(3, sheetItems.length);
+      sheetResult = await stitchGrid(session, sheetItems, {
+        mode: 'sheet',
+        cols,
+        maxEdge: 1568,
+        outPath: `${outPrefix}-sheet.png`,
+      });
+    }
+
+    const output = { cmd: 'shot', url, items };
+    if (sheetResult) output.sheet = sheetResult.file;
+    if (doCheck) output.checks = summarizeChecks(allCheckIssues);
+    return output;
   } finally {
     await session.close();
   }
 }
 
+async function cmdCheck(argv) {
+  const { positionals, flags } = parseArgs(argv, {
+    widths: { type: 'string' },
+    height: { type: 'number' },
+    themes: { type: 'string' },
+    'theme-js': { type: 'string' },
+    states: { type: 'string' },
+    pre: { type: 'string' },
+    wait: { type: 'number' },
+    reduce: { type: 'boolean' },
+  });
+
+  if (flags.help || positionals.length < 1) {
+    throw new UsageError(flags.help ? 0 : 1, 'check 需要参数: <url>');
+  }
+
+  const [url] = positionals;
+  const widths = parseWidths(flags.widths);
+  const height = flags.height ?? 900;
+  const themes = flags.themes
+    ? flags.themes.split(',').map((s) => s.trim()).filter(Boolean)
+    : [null];
+  const themeJs = flags['theme-js'] || null;
+  const { states } = parseStates(flags.states);
+  const pre = flags.pre || null;
+  const waitMs = flags.wait ?? 1500;
+  const reduce = Boolean(flags.reduce);
+
+  const session = await launchBrowser({ width: widths[0], height, reduceMotion: reduce });
+  try {
+    const { cdp } = session;
+    const runs = [];
+    const allIssues = [];
+
+    for (const state of states) {
+      for (const theme of themes) {
+        for (const width of widths) {
+          await cdp.send('Emulation.setDeviceMetricsOverride', {
+            width,
+            height,
+            deviceScaleFactor: 1,
+            mobile: false,
+          });
+          await applyMedia(cdp, {
+            reduce,
+            colorScheme: theme && !themeJs ? theme : null,
+          });
+
+          await navigateAndWait(cdp, url, waitMs);
+          await injectUiHelpers(cdp);
+
+          if (theme && themeJs) {
+            await applyThemeJs(cdp, theme, themeJs);
+          }
+          if (pre) {
+            await runAction(cdp, pre);
+            await sleep(300);
+          }
+          if (state.act) {
+            await runAction(cdp, state.act);
+            await sleep(200);
+          }
+
+          const pageIssues = await cdp.evaluate(CHECK_SCRIPT);
+          runs.push({
+            state: state.name,
+            theme: theme ?? null,
+            width,
+            count: pageIssues.length,
+          });
+          for (const iss of pageIssues) {
+            allIssues.push({
+              ...iss,
+              state: state.name,
+              theme: theme ?? null,
+              width,
+            });
+          }
+        }
+      }
+    }
+
+    return {
+      cmd: 'check',
+      url,
+      runs,
+      checks: summarizeChecks(allIssues),
+    };
+  } finally {
+    await session.close();
+  }
+}
+
+async function startSampler(cdp, sel, props = ['transform', 'opacity', 'rect'], every = 16) {
+  await cdp.evaluate(`(() => {
+    const sel = ${JSON.stringify(sel || null)};
+    const props = ${JSON.stringify(props)};
+    const everyMs = ${Number(every) || 16};
+    const round1 = (n) => Math.round(n * 10) / 10;
+    const toKebab = (p) => p.replace(/[A-Z]/g, (m) => '-' + m.toLowerCase());
+
+    const state = {
+      stopped: false,
+      started: false,
+      t0: performance.now(),
+      lastSampleT: -Infinity,
+      lastRafT: null,
+      droppedFrames: 0,
+      samples: [],
+      rafId: 0,
+      markStart() {
+        this.t0 = performance.now();
+        this.started = true;
+        this.droppedFrames = 0;
+        this.lastRafT = null;
+        this.samples = [];
+        this.lastSampleT = -Infinity;
+        sampleOnce(this.t0);
+      },
+      stop() {
+        this.stopped = true;
+        if (this.rafId) cancelAnimationFrame(this.rafId);
+        return {
+          samples: this.samples,
+          droppedFrames: this.droppedFrames,
+        };
+      },
+    };
+
+    const sampleOnce = (now) => {
+      if (!sel) return;
+      const el = document.querySelector(sel);
+      if (!el) return;
+      const cs = getComputedStyle(el);
+      const rec = { t: Math.round(now - state.t0) };
+      for (const p of props) {
+        if (p === 'rect') {
+          const r = el.getBoundingClientRect();
+          rec.rect = { x: round1(r.x), y: round1(r.y), width: round1(r.width), height: round1(r.height) };
+        } else {
+          const v = cs.getPropertyValue(toKebab(p));
+          rec[p] = v !== '' ? v : cs[p];
+        }
+      }
+      state.samples.push(rec);
+      state.lastSampleT = now;
+    };
+
+    sampleOnce(state.t0);
+
+    const step = (now) => {
+      if (state.stopped) return;
+      if (state.lastRafT !== null && (now - state.lastRafT) > 33) {
+        state.droppedFrames++;
+      }
+      state.lastRafT = now;
+      if (now - state.lastSampleT >= everyMs - 0.5 || (sel && state.samples.length === 0)) {
+        sampleOnce(now);
+      }
+      state.rafId = requestAnimationFrame(step);
+    };
+    state.rafId = requestAnimationFrame(step);
+    window.__uiSampler = state;
+  })()`);
+}
+
+async function stopSampler(cdp) {
+  const res = await cdp.evaluate('window.__uiSampler ? window.__uiSampler.stop() : { samples: [], droppedFrames: 0 }');
+  return res || { samples: [], droppedFrames: 0 };
+}
+
+function parseTransformNums(tf) {
+  if (!tf || tf === 'none') return [1, 0, 0, 1, 0, 0];
+  const m = /matrix(?:3d)?\(([^)]+)\)/.exec(tf);
+  if (!m) return [1, 0, 0, 1, 0, 0];
+  return m[1].split(',').map((s) => Number(s.trim()) || 0);
+}
+
+function extractScale(tf) {
+  const nums = parseTransformNums(tf);
+  if (nums.length === 16) {
+    const sx = Math.hypot(nums[0], nums[1], nums[2]);
+    const sy = Math.hypot(nums[4], nums[5], nums[6]);
+    return Math.max(sx, sy);
+  }
+  const sx = Math.hypot(nums[0], nums[1]);
+  const sy = Math.hypot(nums[2], nums[3]);
+  return Math.max(sx, sy);
+}
+
+function sampleDistance(a, b) {
+  let d = 0;
+  if (a.rect && b.rect) {
+    d += Math.abs(b.rect.x - a.rect.x)
+      + Math.abs(b.rect.y - a.rect.y)
+      + Math.abs(b.rect.width - a.rect.width)
+      + Math.abs(b.rect.height - a.rect.height);
+  }
+  const oa = Number(a.opacity ?? 1);
+  const ob = Number(b.opacity ?? 1);
+  d += Math.abs(ob - oa) * 100;
+  const ta = parseTransformNums(a.transform);
+  const tb = parseTransformNums(b.transform);
+  for (let i = 0; i < Math.min(ta.length, tb.length); i++) {
+    const weight = (i === 4 || i === 5 || i === 12 || i === 13) ? 1 : 50;
+    d += Math.abs(tb[i] - ta[i]) * weight;
+  }
+  return d;
+}
+
+function selectKeyframes(kept, samples, t0, count) {
+  if (kept.length <= count) return kept;
+  if (count <= 1) return [kept[0]];
+
+  const chosen = new Set([0, kept.length - 1]);
+
+  // 根据同步采样寻找变化速率最大的一帧
+  if (samples && samples.length >= 2 && count >= 3) {
+    let bestVel = -1;
+    let peakT = null;
+    for (let i = 1; i < samples.length; i++) {
+      const dt = Math.max(1, samples[i].t - samples[i - 1].t);
+      const vel = sampleDistance(samples[i - 1], samples[i]) / dt;
+      if (vel > bestVel) {
+        bestVel = vel;
+        peakT = samples[i].t;
+      }
+    }
+    if (peakT !== null && bestVel > 0) {
+      let bestIdx = 1;
+      let bestDiff = Infinity;
+      for (let i = 1; i < kept.length - 1; i++) {
+        const frameMs = (kept[i].t - t0) * 1000;
+        const diff = Math.abs(frameMs - peakT);
+        if (diff < bestDiff) {
+          bestDiff = diff;
+          bestIdx = i;
+        }
+      }
+      chosen.add(bestIdx);
+    }
+  }
+
+  // 其余按等间隔补齐
+  for (let k = 1; chosen.size < count && k < count - 1; k++) {
+    const idx = Math.round((k * (kept.length - 1)) / (count - 1));
+    if (idx >= 0 && idx < kept.length) chosen.add(idx);
+  }
+  // 若与 peakIdx 重合导致不足 count，按剩余最大间隙补齐
+  while (chosen.size < count) {
+    const sorted = Array.from(chosen).sort((a, b) => a - b);
+    let maxGap = -1;
+    let pick = -1;
+    for (let i = 0; i < sorted.length - 1; i++) {
+      const gap = sorted[i + 1] - sorted[i];
+      if (gap > maxGap) {
+        maxGap = gap;
+        pick = Math.floor((sorted[i] + sorted[i + 1]) / 2);
+      }
+    }
+    if (pick < 0 || chosen.has(pick)) break;
+    chosen.add(pick);
+  }
+
+  return Array.from(chosen)
+    .sort((a, b) => a - b)
+    .slice(0, count)
+    .map((idx) => kept[idx]);
+}
+
+function evaluateSpec(summary, specStr) {
+  const fails = [];
+  const clauses = specStr.split(',').map((s) => s.trim()).filter(Boolean);
+  for (const clause of clauses) {
+    let m;
+    if ((m = /^duration\s*=\s*([\d.]+)\s*-\s*([\d.]+)$/.exec(clause))) {
+      const lo = Number(m[1]);
+      const hi = Number(m[2]);
+      if (summary.durationMs < lo || summary.durationMs > hi) {
+        fails.push(`duration ${summary.durationMs}ms 超出 [${lo}, ${hi}]`);
+      }
+    } else if ((m = /^duration\s*<=\s*([\d.]+)$/.exec(clause))) {
+      const hi = Number(m[1]);
+      if (summary.durationMs > hi) {
+        fails.push(`duration ${summary.durationMs}ms > ${hi}`);
+      }
+    } else if ((m = /^duration\s*>=\s*([\d.]+)$/.exec(clause))) {
+      const lo = Number(m[1]);
+      if (summary.durationMs < lo) {
+        fails.push(`duration ${summary.durationMs}ms < ${lo}`);
+      }
+    } else if ((m = /^overshoot\s*<=\s*([\d.]+)$/.exec(clause))) {
+      const hi = Number(m[1]);
+      if (summary.overshootPct > hi) {
+        fails.push(`overshoot ${summary.overshootPct}% > ${hi}%`);
+      }
+    } else if ((m = /^scale\s*<=\s*([\d.]+)$/.exec(clause))) {
+      const hi = Number(m[1]);
+      if (summary.maxScale > hi) {
+        fails.push(`scale ${summary.maxScale} > ${hi}`);
+      }
+    } else if ((m = /^settle\s*<=\s*([\d.]+)$/.exec(clause))) {
+      const hi = Number(m[1]);
+      if (summary.settleMs > hi) {
+        fails.push(`settle ${summary.settleMs}ms > ${hi}ms`);
+      }
+    } else if ((m = /^dropped\s*<=\s*([\d.]+)$/.exec(clause))) {
+      const hi = Number(m[1]);
+      if (summary.droppedFrames > hi) {
+        fails.push(`droppedFrames ${summary.droppedFrames} > ${hi}`);
+      }
+    } else {
+      fails.push(`无法解析的 spec 条件: ${clause}`);
+    }
+  }
+  return { pass: fails.length === 0, fails };
+}
+
+function computeMotionSummary(samples, droppedFrames, specStr) {
+  let durationMs = 0;
+  let maxScale = 1;
+  let overshootPct = 0;
+  let settleMs = 0;
+
+  if (samples && samples.length > 0) {
+    const scales = samples.map((s) => extractScale(s.transform));
+    maxScale = Math.round(Math.max(...scales) * 1000) / 1000;
+
+    const first = samples[0];
+    const last = samples[samples.length - 1];
+    let firstMoveT = null;
+    let lastChangeIdx = 0;
+
+    for (let i = 1; i < samples.length; i++) {
+      if (firstMoveT === null && sampleDistance(first, samples[i]) > 0.5) {
+        firstMoveT = samples[i - 1].t;
+      }
+      if (sampleDistance(samples[i], last) > 0.5) {
+        lastChangeIdx = i;
+      }
+    }
+
+    if (firstMoveT !== null) {
+      const settleIdx = Math.min(samples.length - 1, lastChangeIdx + 1);
+      settleMs = Math.max(0, Math.round(samples[settleIdx].t));
+      durationMs = Math.max(0, Math.round(settleMs - firstMoveT));
+    }
+
+    const seriesList = [];
+    if (first.rect && last.rect) {
+      seriesList.push({ vals: samples.map((s) => s.rect?.x ?? 0), minDelta: 0.5 });
+      seriesList.push({ vals: samples.map((s) => s.rect?.y ?? 0), minDelta: 0.5 });
+      seriesList.push({ vals: samples.map((s) => s.rect?.width ?? 0), minDelta: 0.5 });
+      seriesList.push({ vals: samples.map((s) => s.rect?.height ?? 0), minDelta: 0.5 });
+    }
+    seriesList.push({ vals: scales, minDelta: 0.01 });
+    seriesList.push({ vals: samples.map((s) => Number(s.opacity ?? 1)), minDelta: 0.01 });
+
+    let maxOver = 0;
+    for (const { vals, minDelta } of seriesList) {
+      const start = vals[0];
+      const end = vals[vals.length - 1];
+      const delta = end - start;
+      if (Math.abs(delta) < minDelta) continue;
+      const sign = Math.sign(delta);
+      for (const v of vals) {
+        const beyond = (v - end) * sign;
+        if (beyond > 0) {
+          const pct = (beyond / Math.abs(delta)) * 100;
+          if (pct > maxOver) maxOver = pct;
+        }
+      }
+    }
+    overshootPct = Math.round(maxOver * 10) / 10;
+  }
+
+  const summary = {
+    durationMs,
+    maxScale,
+    overshootPct,
+    settleMs,
+    droppedFrames: droppedFrames || 0,
+  };
+
+  if (specStr) {
+    const check = evaluateSpec(summary, specStr);
+    summary.pass = check.pass;
+    summary.fails = check.fails;
+  }
+
+  return summary;
+}
+
+function unionSampleRects(samples, pad = 16, viewportWidth = 1280, viewportHeight = 900) {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const s of samples) {
+    if (!s.rect || s.rect.width <= 0 || s.rect.height <= 0) continue;
+    minX = Math.min(minX, s.rect.x);
+    minY = Math.min(minY, s.rect.y);
+    maxX = Math.max(maxX, s.rect.x + s.rect.width);
+    maxY = Math.max(maxY, s.rect.y + s.rect.height);
+  }
+  if (!Number.isFinite(minX)) return null;
+  const clamped = clampRectWithPad({ x: minX, y: minY, width: maxX - minX, height: maxY - minY }, pad);
+  clamped.width = Math.min(clamped.width, Math.max(1, viewportWidth - clamped.x));
+  clamped.height = Math.min(clamped.height, Math.max(1, viewportHeight - clamped.y));
+  return clamped.width > 0 && clamped.height > 0 ? clamped : null;
+}
+
+function parseScenarios(rawList) {
+  return rawList.map((entry, idx) => {
+    const eq = entry.indexOf('=');
+    if (eq < 0) return { name: `scenario${idx + 1}`, act: entry.trim() };
+    return {
+      name: entry.slice(0, eq).trim() || `scenario${idx + 1}`,
+      act: entry.slice(eq + 1).trim(),
+    };
+  });
+}
+
 async function cmdRec(argv) {
   const { positionals, flags } = parseArgs(argv, {
     act: { type: 'string' },
+    scenario: { type: 'string', repeat: true },
+    sel: { type: 'string' },
+    pad: { type: 'number' },
+    frames: { type: 'number' },
     ms: { type: 'number' },
     clip: { type: 'string' },
     cols: { type: 'number' },
     scale: { type: 'number' },
+    ghost: { type: 'boolean' },
+    spec: { type: 'string' },
     width: { type: 'number' },
     height: { type: 'number' },
     pre: { type: 'string' },
@@ -491,16 +1342,25 @@ async function cmdRec(argv) {
     reduce: { type: 'boolean' },
   });
 
-  if (flags.help || positionals.length < 2 || !flags.act) {
-    throw new UsageError(flags.help ? 0 : 1, 'rec 需要参数: <url> <outPrefix> --act <js>');
+  const scenarioList = flags.scenario && flags.scenario.length > 0
+    ? parseScenarios(flags.scenario)
+    : null;
+
+  if (flags.help || positionals.length < 2 || (!flags.act && !scenarioList)) {
+    throw new UsageError(flags.help ? 0 : 1, 'rec 需要参数: <url> <outPrefix> --act <act>（或 --scenario <name=act>）');
   }
 
   const [url, outPrefix] = positionals;
-  const act = flags.act;
+  const scenarios = scenarioList || [{ name: null, act: flags.act }];
+  const sel = flags.sel || null;
+  const pad = flags.pad ?? 16;
+  const targetFrames = Math.max(1, Math.round(flags.frames ?? 9));
   const ms = flags.ms ?? 1000;
   const clipExpr = flags.clip || null;
-  const cols = flags.cols ?? 4;
+  const cols = flags.cols ?? (scenarioList ? targetFrames : 3);
   const scale = flags.scale ?? 0.5;
+  const doGhost = Boolean(flags.ghost);
+  const specStr = flags.spec || null;
   const width = flags.width ?? 1280;
   const height = flags.height ?? 900;
   const pre = flags.pre || null;
@@ -512,82 +1372,163 @@ async function cmdRec(argv) {
   const session = await launchBrowser({ width, height, reduceMotion: reduce });
   try {
     const { cdp } = session;
-    await applyMedia(cdp, {
-      reduce,
-      colorScheme: theme && !themeJs ? theme : null,
-    });
-    await navigateAndWait(cdp, url, waitMs);
-    await injectUiHelpers(cdp);
+    const scenarioResults = [];
+    const allSamples = [];
+    let resolvedClip = null;
 
-    if (theme && themeJs) {
-      await applyThemeJs(cdp, theme, themeJs);
-    }
-    if (pre) {
-      await runAction(cdp, pre);
-      await sleep(300);
-    }
+    for (const sc of scenarios) {
+      await cdp.send('Emulation.setDeviceMetricsOverride', {
+        width,
+        height,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+      await applyMedia(cdp, {
+        reduce,
+        colorScheme: theme && !themeJs ? theme : null,
+      });
+      await navigateAndWait(cdp, url, waitMs);
+      await injectUiHelpers(cdp);
 
-    const clip = await resolveClip(cdp, clipExpr);
-    const frames = [];
-    const offFrame = cdp.on('Page.screencastFrame', (params) => {
-      const ts = params?.metadata?.timestamp ?? (Date.now() / 1000);
-      frames.push({ t: ts, data: params.data });
-      cdp.send('Page.screencastFrameAck', { sessionId: params.sessionId }).catch(() => {});
-    });
-
-    await cdp.send('Page.startScreencast', { format: 'png', everyNthFrame: 1 });
-    await sleep(300);
-
-    const t0 = Date.now() / 1000;
-    await runAction(cdp, act);
-    await sleep(ms);
-
-    await cdp.send('Page.stopScreencast');
-    offFrame();
-
-    let kept = frames.filter((f) => f.t >= t0 - 0.05);
-    const rawFrameCount = kept.length;
-
-    if (kept.length === 0) {
-      // 页面完全静止未产生新帧时兜底截一帧，确保仍能输出拼图
-      const fallback = await cdp.send('Page.captureScreenshot', { format: 'png' });
-      kept = [{ t: t0, data: fallback.data }];
-    } else if (kept.length > 48) {
-      const sampled = [];
-      for (let i = 0; i < 48; i++) {
-        const idx = Math.round((i * (kept.length - 1)) / 47);
-        sampled.push(kept[idx]);
+      if (theme && themeJs) {
+        await applyThemeJs(cdp, theme, themeJs);
       }
-      kept = sampled;
+      if (pre) {
+        await runAction(cdp, pre);
+        await sleep(300);
+      }
+
+      if (clipExpr && !resolvedClip) {
+        resolvedClip = await resolveClip(cdp, clipExpr, { pad: flags.pad ?? 0, coord: 'viewport' });
+      }
+
+      await startSampler(cdp, sel, ['transform', 'opacity', 'rect'], 16);
+
+      const frames = [];
+      const offFrame = cdp.on('Page.screencastFrame', (params) => {
+        const ts = params?.metadata?.timestamp ?? (Date.now() / 1000);
+        frames.push({ t: ts, data: params.data });
+        cdp.send('Page.screencastFrameAck', { sessionId: params.sessionId }).catch(() => {});
+      });
+
+      await cdp.send('Page.startScreencast', { format: 'png', everyNthFrame: 1 });
+      await sleep(250);
+
+      const t0 = Date.now() / 1000;
+      await cdp.evaluate('window.__uiSampler && window.__uiSampler.markStart()');
+      await runAction(cdp, sc.act);
+      await sleep(ms);
+
+      await cdp.send('Page.stopScreencast');
+      offFrame();
+
+      const sampleRes = await stopSampler(cdp);
+      const samples = sampleRes.samples || [];
+      allSamples.push(...samples);
+
+      let kept = frames.filter((f) => f.t >= t0 - 0.05);
+      const rawFrameCount = kept.length;
+
+      if (kept.length === 0) {
+        const fallback = await cdp.send('Page.captureScreenshot', { format: 'png' });
+        kept = [{ t: t0, data: fallback.data }];
+      } else {
+        kept = selectKeyframes(kept, samples, t0, targetFrames);
+      }
+
+      const timesMs = kept.map((f) => Math.max(0, Math.round((f.t - t0) * 1000)));
+      const gridItems = kept.map((f, i) => ({
+        png: f.data,
+        label: `${timesMs[i]}ms`,
+      }));
+      const summary = computeMotionSummary(samples, sampleRes.droppedFrames, specStr);
+
+      scenarioResults.push({
+        name: sc.name,
+        gridItems,
+        frameCount: kept.length,
+        rawFrameCount,
+        timesMs,
+        summary,
+      });
     }
 
-    const timesMs = kept.map((f) => Math.round((f.t - t0) * 1000));
-    const gridItems = kept.map((f, i) => ({
-      png: f.data,
-      label: `${timesMs[i]}ms`,
-    }));
+    if (!resolvedClip && sel && allSamples.length > 0) {
+      resolvedClip = unionSampleRects(allSamples, pad, width, height);
+    }
+
+    const flatGridItems = [];
+    const rowLabels = scenarioList ? [] : null;
+    for (const sr of scenarioResults) {
+      if (rowLabels) rowLabels.push(sr.name || '');
+      for (const gi of sr.gridItems) {
+        flatGridItems.push(gi);
+      }
+      // 多场景时若某场景帧数不足 cols，补齐尾帧以保持每场景占一整行
+      if (rowLabels && sr.gridItems.length < cols) {
+        const last = sr.gridItems[sr.gridItems.length - 1];
+        for (let k = sr.gridItems.length; k < cols; k++) {
+          flatGridItems.push({ png: last.png, label: '' });
+        }
+      }
+    }
 
     const outFile = `${outPrefix}-sheet.png`;
-    const stitched = await stitchGrid(session, gridItems, {
+    const stitched = await stitchGrid(session, flatGridItems, {
       cols,
       scale,
-      clip,
+      clip: resolvedClip,
       viewportWidth: width,
       viewportHeight: height,
       mode: 'grid',
+      rowLabels,
+      maxEdge: 1568,
       outPath: outFile,
     });
 
-    return {
+    let ghostFile = null;
+    if (doGhost) {
+      const ghostRes = await stitchGrid(session, scenarioResults[0].gridItems, {
+        scale,
+        clip: resolvedClip,
+        viewportWidth: width,
+        viewportHeight: height,
+        ghost: true,
+        maxEdge: 1568,
+        outPath: `${outPrefix}-ghost.png`,
+      });
+      ghostFile = ghostRes.file;
+    }
+
+    const first = scenarioResults[0];
+    const result = {
       cmd: 'rec',
       url,
       file: stitched.file,
       width: stitched.width,
       height: stitched.height,
-      frameCount: kept.length,
-      rawFrameCount,
-      timesMs,
+      frameCount: scenarioList
+        ? scenarioResults.reduce((sum, r) => sum + r.frameCount, 0)
+        : first.frameCount,
+      rawFrameCount: scenarioList
+        ? scenarioResults.reduce((sum, r) => sum + r.rawFrameCount, 0)
+        : first.rawFrameCount,
+      timesMs: first.timesMs,
+      summary: first.summary,
     };
+
+    if (ghostFile) result.ghost = ghostFile;
+    if (scenarioList) {
+      result.scenarios = scenarioResults.map((r) => ({
+        name: r.name,
+        frameCount: r.frameCount,
+        rawFrameCount: r.rawFrameCount,
+        timesMs: r.timesMs,
+        summary: r.summary,
+      }));
+    }
+
+    return result;
   } finally {
     await session.close();
   }
@@ -596,6 +1537,7 @@ async function cmdRec(argv) {
 async function cmdCompare(argv) {
   const { positionals, flags } = parseArgs(argv, {
     labels: { type: 'string' },
+    stack: { type: 'string' },
   });
 
   if (flags.help || positionals.length < 3) {
@@ -610,6 +1552,10 @@ async function cmdCompare(argv) {
 
   const labelParts = (flags.labels || 'before,after').split(',').map((s) => s.trim());
   const labels = [labelParts[0] || 'before', labelParts[1] || 'after'];
+  const stack = (flags.stack || 'h').trim().toLowerCase();
+  if (stack !== 'h' && stack !== 'v') {
+    throw new Error(`--stack 仅支持 h 或 v，收到: ${flags.stack}`);
+  }
 
   const items = [
     { png: fs.readFileSync(beforeAbs), label: labels[0] },
@@ -620,6 +1566,7 @@ async function cmdCompare(argv) {
   try {
     const stitched = await stitchGrid(session, items, {
       mode: 'compare',
+      stack,
       outPath,
     });
     return {
@@ -628,8 +1575,89 @@ async function cmdCompare(argv) {
       after: toPosixPath(afterAbs),
       file: stitched.file,
       labels,
+      stack,
       width: stitched.width,
       height: stitched.height,
+    };
+  } finally {
+    await session.close();
+  }
+}
+
+async function cmdDiff(argv) {
+  const { positionals, flags } = parseArgs(argv, {
+    threshold: { type: 'number' },
+  });
+
+  if (flags.help || positionals.length < 3) {
+    throw new UsageError(flags.help ? 0 : 1, 'diff 需要参数: <baseDir> <curDir> <outPrefix>');
+  }
+
+  const [baseDirRaw, curDirRaw, outPrefix] = positionals;
+  const baseDir = path.resolve(baseDirRaw);
+  const curDir = path.resolve(curDirRaw);
+  if (!fs.existsSync(baseDir)) throw new Error(`找不到基线目录: ${toPosixPath(baseDir)}`);
+  if (!fs.existsSync(curDir)) throw new Error(`找不到当前目录: ${toPosixPath(curDir)}`);
+
+  const threshold = flags.threshold ?? 0.005;
+
+  const baseFiles = new Set(
+    fs.readdirSync(baseDir).filter((f) => f.toLowerCase().endsWith('.png')),
+  );
+  const curFiles = fs.readdirSync(curDir)
+    .filter((f) => f.toLowerCase().endsWith('.png') && baseFiles.has(f))
+    .sort();
+
+  if (curFiles.length === 0) {
+    return {
+      cmd: 'diff',
+      baseDir: toPosixPath(baseDir),
+      curDir: toPosixPath(curDir),
+      threshold,
+      total: 0,
+      changed: [],
+      sheet: null,
+    };
+  }
+
+  const pairs = curFiles.map((file) => ({
+    file,
+    basePng: fs.readFileSync(path.join(baseDir, file)),
+    curPng: fs.readFileSync(path.join(curDir, file)),
+  }));
+
+  const session = await launchBrowser({ width: 1280, height: 900 });
+  try {
+    const results = await diffImages(session, pairs, { threshold });
+    const changed = results.filter((r) => r.ratio > threshold);
+
+    let sheetFile = null;
+    if (changed.length > 0) {
+      const sheetItems = [];
+      for (const c of changed) {
+        const pair = pairs.find((p) => p.file === c.file);
+        const pct = (c.ratio * 100).toFixed(2) + '%';
+        sheetItems.push({ png: pair.basePng, label: `${c.file} (base)` });
+        sheetItems.push({ png: pair.curPng, label: `${c.file} (cur)` });
+        sheetItems.push({ png: c.diffPng, label: `diff ${pct}` });
+      }
+      const stitched = await stitchGrid(session, sheetItems, {
+        mode: 'sheet',
+        cols: 3,
+        maxEdge: 1568,
+        outPath: `${outPrefix}-sheet.png`,
+      });
+      sheetFile = stitched.file;
+    }
+
+    return {
+      cmd: 'diff',
+      baseDir: toPosixPath(baseDir),
+      curDir: toPosixPath(curDir),
+      threshold,
+      total: pairs.length,
+      changed: changed.map((c) => ({ file: c.file, ratio: c.ratio })),
+      sheet: sheetFile,
     };
   } finally {
     await session.close();
@@ -653,7 +1681,7 @@ async function cmdProbe(argv) {
   });
 
   if (flags.help || positionals.length < 1 || !flags.act || !flags.sel) {
-    throw new UsageError(flags.help ? 0 : 1, 'probe 需要参数: <url> --act <js> --sel <css>');
+    throw new UsageError(flags.help ? 0 : 1, 'probe 需要参数: <url> --act <act> --sel <css>');
   }
 
   const [url] = positionals;
@@ -693,66 +1721,14 @@ async function cmdProbe(argv) {
       await sleep(300);
     }
 
-    const startSamplerExpr = `(sel, props, durationMs, everyMs) => new Promise((resolve, reject) => {
-      const round1 = (n) => Math.round(n * 10) / 10;
-      const toKebab = (p) => p.replace(/[A-Z]/g, (m) => '-' + m.toLowerCase());
-      const samples = [];
-      const t0 = performance.now();
-      let lastT = -Infinity;
+    await startSampler(cdp, sel, props, every);
+    await cdp.evaluate('window.__uiSampler && window.__uiSampler.markStart()');
+    await runAction(cdp, act);
+    await sleep(ms);
+    const { samples } = await stopSampler(cdp);
 
-      const sampleOnce = (now) => {
-        const el = document.querySelector(sel);
-        if (!el) return;
-        const cs = getComputedStyle(el);
-        const rec = { t: Math.round(now - t0) };
-        for (const p of props) {
-          if (p === 'rect') {
-            const r = el.getBoundingClientRect();
-            rec.rect = { x: round1(r.x), y: round1(r.y), width: round1(r.width), height: round1(r.height) };
-          } else {
-            const v = cs.getPropertyValue(toKebab(p));
-            rec[p] = v !== '' ? v : cs[p];
-          }
-        }
-        samples.push(rec);
-        lastT = now;
-      };
-
-      sampleOnce(t0);
-
-      const step = (now) => {
-        const elapsed = now - t0;
-        if (now - lastT >= everyMs - 0.5 || samples.length === 0) {
-          sampleOnce(now);
-        }
-        if (elapsed >= durationMs) {
-          if (samples.length === 0) {
-            reject(new Error('未找到匹配元素: ' + sel));
-            return;
-          }
-          resolve(samples);
-          return;
-        }
-        requestAnimationFrame(step);
-      };
-      requestAnimationFrame(step);
-    })`;
-
-    let samples;
-    if (act.startsWith('!')) {
-      // 原始 CDP 输入：先在页面挂起采样，再发 CDP 事件，最后取回结果
-      await cdp.evaluate(`(() => {
-        const run = ${startSamplerExpr};
-        window.__uiProbePromise = run(${JSON.stringify(sel)}, ${JSON.stringify(props)}, ${ms}, ${every});
-      })()`);
-      await runAction(cdp, act);
-      samples = await cdp.evaluate('window.__uiProbePromise');
-    } else {
-      samples = await cdp.evaluate(`(async () => {
-        const run = ${startSamplerExpr};
-        await (${act});
-        return await run(${JSON.stringify(sel)}, ${JSON.stringify(props)}, ${ms}, ${every});
-      })()`);
+    if (!samples || samples.length === 0) {
+      throw new Error(`未找到匹配元素: ${sel}`);
     }
 
     return { sel, props, samples };
@@ -780,11 +1756,17 @@ async function main() {
     case 'shot':
       result = await cmdShot(rest);
       break;
+    case 'check':
+      result = await cmdCheck(rest);
+      break;
     case 'rec':
       result = await cmdRec(rest);
       break;
     case 'compare':
       result = await cmdCompare(rest);
+      break;
+    case 'diff':
+      result = await cmdDiff(rest);
       break;
     case 'probe':
       result = await cmdProbe(rest);

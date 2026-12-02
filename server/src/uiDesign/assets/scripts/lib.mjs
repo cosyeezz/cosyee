@@ -412,7 +412,7 @@ function escapeHtml(text) {
 }
 
 /**
- * 网格拼图：支持录帧裁剪缩放模式（传 viewportWidth/viewportHeight）和原尺寸并排对比模式。
+ * 网格拼图：支持录帧裁剪缩放模式（grid）、自适应总览图模式（sheet）、残影叠加模式（ghost）与并排/上下对比模式（compare）。
  */
 export async function stitchGrid(session, items, options = {}) {
   if (!items || items.length === 0) {
@@ -428,15 +428,51 @@ export async function stitchGrid(session, items, options = {}) {
     gap = 6,
     padding = 6,
     background = '#2b2b2b',
-    mode = 'grid', // 'grid' | 'compare'
+    mode = 'grid', // 'grid' | 'compare' | 'sheet'
     outPath = null,
+    rowLabels = null,
+    maxEdge = mode === 'compare' ? null : 1568,
+    ghost = false,
+    stack = 'h', // 'h' | 'v'
   } = options;
 
   let html = '';
   let targetW = 1280;
   let targetH = 900;
 
-  if (mode === 'compare') {
+  if (ghost) {
+    const opacity = (1 / items.length).toFixed(4);
+    if (clip || viewportWidth) {
+      const cw = clip ? clip.width : (viewportWidth || 1280);
+      const ch = clip ? clip.height : (viewportHeight || 900);
+      const cellW = Math.max(1, Math.round(cw * scale));
+      const cellH = Math.max(1, Math.round(ch * scale));
+      const imgLeft = -Math.round((clip?.x || 0) * scale);
+      const imgTop = -Math.round((clip?.y || 0) * scale);
+      const imgW = viewportWidth ? Math.round(viewportWidth * scale) : cellW;
+      targetW = padding * 2 + cellW;
+      targetH = padding * 2 + cellH;
+      const imgs = items.map((item) => `<img src="data:image/png;base64,${toBase64(item.png)}" />`).join('');
+      html = `<!doctype html><html><head><meta charset="utf-8"><style>
+        * { box-sizing: border-box; }
+        html, body { margin: 0; padding: 0; background: ${background}; }
+        .wrap { padding: ${padding}px; background: ${background}; display: inline-block; }
+        .cell { position: relative; width: ${cellW}px; height: ${cellH}px; overflow: hidden; background: #1e1e1e; }
+        .cell img { position: absolute; left: ${imgLeft}px; top: ${imgTop}px; width: ${imgW}px; display: block; opacity: ${opacity}; }
+      </style></head><body><div class="wrap" id="root"><div class="cell">${imgs}</div></div></body></html>`;
+    } else {
+      const imgs = items.map((item, idx) => `<img class="${idx === 0 ? 'base' : 'layer'}" src="data:image/png;base64,${toBase64(item.png)}" />`).join('');
+      html = `<!doctype html><html><head><meta charset="utf-8"><style>
+        * { box-sizing: border-box; }
+        html, body { margin: 0; padding: 0; background: ${background}; }
+        .wrap { padding: ${padding}px; background: ${background}; display: inline-block; }
+        .cell { position: relative; display: inline-block; background: #1e1e1e; }
+        .cell img.base { display: block; opacity: ${opacity}; }
+        .cell img.layer { position: absolute; left: 0; top: 0; display: block; opacity: ${opacity}; }
+      </style></head><body><div class="wrap" id="root"><div class="cell">${imgs}</div></div></body></html>`;
+    }
+  } else if (mode === 'compare') {
+    const dir = stack === 'v' ? 'column' : 'row';
     const cards = items.map((item) => {
       const b64 = toBase64(item.png);
       const label = item.label ?? '';
@@ -446,12 +482,39 @@ export async function stitchGrid(session, items, options = {}) {
     html = `<!doctype html><html><head><meta charset="utf-8"><style>
       * { box-sizing: border-box; }
       html, body { margin: 0; padding: 0; background: ${background}; }
-      .wrap { display: inline-flex; align-items: stretch; gap: ${gap}px; padding: ${padding}px; background: ${background}; }
+      .wrap { display: inline-flex; flex-direction: ${dir}; align-items: stretch; gap: ${gap}px; padding: ${padding}px; background: ${background}; }
       .cell { display: flex; flex-direction: column; background: #1e1e1e; }
       .label { padding: 6px 10px; background: #ffd400; color: #111; font: 700 14px/1.2 system-ui, sans-serif; white-space: nowrap; }
       .frame { flex: 1; display: flex; align-items: flex-start; justify-content: center; background: #1e1e1e; }
       .frame img { display: block; }
     </style></head><body><div class="wrap" id="root">${cards}</div></body></html>`;
+  } else if (mode === 'sheet') {
+    const actualCols = Math.min(Math.max(1, cols), items.length);
+    const parts = [];
+    for (let i = 0; i < items.length; i++) {
+      if (rowLabels && i % actualCols === 0) {
+        const rLabel = rowLabels[Math.floor(i / actualCols)];
+        if (rLabel !== undefined && rLabel !== null && rLabel !== '') {
+          parts.push(`<div class="row-label">${escapeHtml(rLabel)}</div>`);
+        }
+      }
+      const item = items[i];
+      const b64 = toBase64(item.png);
+      const label = item.label ?? '';
+      const header = label !== '' ? `<div class="label">${escapeHtml(label)}</div>` : '';
+      parts.push(`<div class="cell">${header}<div class="frame"><img src="data:image/png;base64,${b64}" /></div></div>`);
+    }
+
+    html = `<!doctype html><html><head><meta charset="utf-8"><style>
+      * { box-sizing: border-box; }
+      html, body { margin: 0; padding: 0; background: ${background}; }
+      .grid { display: inline-grid; grid-template-columns: repeat(${actualCols}, auto); align-items: start; justify-items: start; gap: ${gap}px; padding: ${padding}px; background: ${background}; }
+      .row-label { grid-column: 1 / -1; width: 100%; padding: 4px 10px; background: #3c3c3c; color: #f4f4f4; font: 700 13px/1.3 system-ui, sans-serif; }
+      .cell { display: flex; flex-direction: column; background: #1e1e1e; }
+      .label { padding: 5px 8px; background: #ffd400; color: #111; font: 700 13px/1.2 system-ui, sans-serif; white-space: nowrap; }
+      .frame { display: flex; align-items: flex-start; justify-content: flex-start; background: #1e1e1e; }
+      .frame img { display: block; }
+    </style></head><body><div class="grid" id="root">${parts.join('')}</div></body></html>`;
   } else {
     const cw = clip ? clip.width : (viewportWidth || 1280);
     const ch = clip ? clip.height : (viewportHeight || 900);
@@ -464,23 +527,32 @@ export async function stitchGrid(session, items, options = {}) {
     const rows = Math.ceil(items.length / actualCols);
 
     targetW = padding * 2 + actualCols * cellW + (actualCols - 1) * gap;
-    targetH = padding * 2 + rows * cellH + (rows - 1) * gap;
+    targetH = padding * 2 + rows * cellH + (rows - 1) * gap + (rowLabels ? rows * 28 : 0);
 
-    const cards = items.map((item) => {
+    const parts = [];
+    for (let i = 0; i < items.length; i++) {
+      if (rowLabels && i % actualCols === 0) {
+        const rLabel = rowLabels[Math.floor(i / actualCols)];
+        if (rLabel !== undefined && rLabel !== null && rLabel !== '') {
+          parts.push(`<div class="row-label">${escapeHtml(rLabel)}</div>`);
+        }
+      }
+      const item = items[i];
       const b64 = toBase64(item.png);
       const label = item.label ?? '';
       const tag = label !== '' ? `<span class="tag">${escapeHtml(label)}</span>` : '';
-      return `<div class="cell"><img src="data:image/png;base64,${b64}" />${tag}</div>`;
-    }).join('');
+      parts.push(`<div class="cell"><img src="data:image/png;base64,${b64}" />${tag}</div>`);
+    }
 
     html = `<!doctype html><html><head><meta charset="utf-8"><style>
       * { box-sizing: border-box; }
       html, body { margin: 0; padding: 0; background: ${background}; }
       .grid { display: grid; grid-template-columns: repeat(${actualCols}, ${cellW}px); gap: ${gap}px; padding: ${padding}px; width: ${targetW}px; background: ${background}; }
+      .row-label { grid-column: 1 / -1; padding: 4px 8px; background: #3c3c3c; color: #f4f4f4; font: 700 13px/1.3 system-ui, sans-serif; }
       .cell { position: relative; width: ${cellW}px; height: ${cellH}px; overflow: hidden; background: #1e1e1e; }
       .cell img { position: absolute; left: ${imgLeft}px; top: ${imgTop}px; width: ${imgW}px; display: block; }
       .tag { position: absolute; left: 4px; top: 4px; background: #ffd400; color: #111; padding: 1px 5px; font: 700 12px/1.3 system-ui, sans-serif; border-radius: 2px; }
-    </style></head><body><div class="grid" id="root">${cards}</div></body></html>`;
+    </style></head><body><div class="grid" id="root">${parts.join('')}</div></body></html>`;
   }
 
   const htmlFile = path.join(session.userDataDir, `stitch-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.html`);
@@ -516,8 +588,21 @@ export async function stitchGrid(session, items, options = {}) {
     return { width: Math.ceil(r.width), height: Math.ceil(r.height) };
   })()`);
 
-  const finalW = Math.max(1, size.width);
-  const finalH = Math.max(1, size.height);
+  let finalW = Math.max(1, size.width);
+  let finalH = Math.max(1, size.height);
+
+  if (maxEdge && maxEdge > 0 && Math.max(finalW, finalH) > maxEdge) {
+    const ratio = maxEdge / Math.max(finalW, finalH);
+    finalW = Math.max(1, Math.round(finalW * ratio));
+    finalH = Math.max(1, Math.round(finalH * ratio));
+    await cdp.evaluate(`(() => {
+      const root = document.getElementById('root');
+      if (root) {
+        root.style.transformOrigin = '0 0';
+        root.style.transform = 'scale(' + ${ratio} + ')';
+      }
+    })()`);
+  }
 
   await cdp.send('Emulation.setDeviceMetricsOverride', {
     width: finalW,
@@ -541,4 +626,83 @@ export async function stitchGrid(session, items, options = {}) {
     return { file: toPosixPath(resolved), width: finalW, height: finalH };
   }
   return { buffer: buf, width: finalW, height: finalH };
+}
+
+/**
+ * 在浏览器 canvas 中逐像素比对成对 PNG 图片，无需在 Node 端解码 PNG。
+ */
+export async function diffImages(session, pairs, options = {}) {
+  const { threshold = 0.005, channelTolerance = 2 } = options;
+  const { cdp } = session;
+  await navigateAndWait(cdp, 'about:blank', 0);
+
+  const results = [];
+  for (const pair of pairs) {
+    const baseB64 = toBase64(pair.basePng);
+    const curB64 = toBase64(pair.curPng);
+    const res = await cdp.evaluate(`(async () => {
+      const loadImg = (b64) => new Promise((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => {
+          if (img.decode) img.decode().then(() => resolve(img), () => resolve(img));
+          else resolve(img);
+        };
+        img.onerror = () => reject(new Error('比对图片解码失败'));
+        img.src = 'data:image/png;base64,' + b64;
+      });
+      const [img1, img2] = await Promise.all([
+        loadImg(${JSON.stringify(baseB64)}),
+        loadImg(${JSON.stringify(curB64)}),
+      ]);
+      const w = Math.max(img1.naturalWidth, img2.naturalWidth, 1);
+      const h = Math.max(img1.naturalHeight, img2.naturalHeight, 1);
+      const c1 = document.createElement('canvas');
+      c1.width = w; c1.height = h;
+      const ctx1 = c1.getContext('2d');
+      ctx1.drawImage(img1, 0, 0);
+      const d1 = ctx1.getImageData(0, 0, w, h).data;
+
+      const c2 = document.createElement('canvas');
+      c2.width = w; c2.height = h;
+      const ctx2 = c2.getContext('2d');
+      ctx2.drawImage(img2, 0, 0);
+      const d2 = ctx2.getImageData(0, 0, w, h).data;
+
+      const tol = ${channelTolerance};
+      const total = w * h;
+      let diffPixels = 0;
+      const out = new Uint8ClampedArray(d1.length);
+      for (let i = 0; i < d1.length; i += 4) {
+        const dr = Math.abs(d1[i] - d2[i]);
+        const dg = Math.abs(d1[i + 1] - d2[i + 1]);
+        const db = Math.abs(d1[i + 2] - d2[i + 2]);
+        const da = Math.abs(d1[i + 3] - d2[i + 3]);
+        if (dr > tol || dg > tol || db > tol || da > tol) {
+          diffPixels++;
+          out[i] = 255;
+          out[i + 1] = 40;
+          out[i + 2] = 80;
+          out[i + 3] = 255;
+        } else {
+          const lum = Math.round((d2[i] * 0.299 + d2[i + 1] * 0.587 + d2[i + 2] * 0.114) * 0.35);
+          out[i] = lum;
+          out[i + 1] = lum;
+          out[i + 2] = lum;
+          out[i + 3] = 255;
+        }
+      }
+      const ratio = total > 0 ? Math.round((diffPixels / total) * 1000000) / 1000000 : 0;
+      let diffPng = null;
+      if (ratio > ${threshold}) {
+        const cd = document.createElement('canvas');
+        cd.width = w; cd.height = h;
+        const ctxd = cd.getContext('2d');
+        ctxd.putImageData(new ImageData(out, w, h), 0, 0);
+        diffPng = cd.toDataURL('image/png').split(',')[1];
+      }
+      return { ratio, diffPixels, totalPixels: total, width: w, height: h, diffPng };
+    })()`);
+    results.push({ file: pair.file, ...res });
+  }
+  return results;
 }
