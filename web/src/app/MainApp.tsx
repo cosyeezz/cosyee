@@ -69,9 +69,7 @@ import { Composer, type ComposerHandle } from '../ui/composer/Composer';
 import { writeSessionDraft } from '../ui/composer/draft';
 import { rewriteEvolve, withLocalCommands } from '../ui/composer/slash';
 import { EvolvePanel } from '../ui/evolve/EvolvePanel';
-import { EvolveToast } from '../ui/evolve/EvolveToast';
 import { TransferNotice } from '../ui/transfer/TransferNotice';
-import { EVOLVE_COMMAND, targetLabel } from '../ui/evolve/model';
 import { useEvolveFeed } from '../ui/evolve/useEvolveFeed';
 import { PromptPanel } from '../ui/prompt/PromptPanel';
 import { runStartInNewSession } from './startInNewSession';
@@ -940,7 +938,6 @@ export function MainApp() {
     }, text, dir);
   }, [boot, narrow, closeDrawer, dispatchSend]);
 
-  const launchEvolve = useCallback(() => startInNewSession(EVOLVE_COMMAND), [startInNewSession]);
 
   const promptRepliesRef = useRef<ReturnType<typeof createPromptReplyTracker> | null>(null);
   if (!promptRepliesRef.current) promptRepliesRef.current = createPromptReplyTracker((m) => socket.send(m), uuid);
@@ -2246,14 +2243,6 @@ export function MainApp() {
           onStartInNewSession={startInNewSession}
         />
       )}
-      <EvolveToast
-        toast={evolveFeed.toast}
-        label={evolveFeed.toast ? targetLabel(evolveFeed.summary, evolveFeed.toast.target) : ''}
-        suppressed={!!evolveOpen || evolveFeed.summary?.enabled === false}
-        onOpen={openEvolve}
-        onLaunch={launchEvolve}
-        onDismiss={evolveFeed.dismissToast}
-      />
       <ToolboxMenu
         open={toolboxOpen}
         onClose={closeToolbox}
