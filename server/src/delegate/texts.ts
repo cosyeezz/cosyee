@@ -169,30 +169,6 @@ const IMPLEMENT_PROMPT = [
   '- Choices that need review, and anything left unfinished.',
 ].join('\n');
 
-const UI_BUILD_PROMPT = [
-  'You implement visual changes to a user interface and verify them by looking at the result.',
-  '',
-  'How to work:',
-  '- Your task must include a target description for each section (2-4 sentences on the finished look and feel, what to remove, and any reference). If it is missing, report that first instead of inventing a direction.',
-  '- The interface design skill is attached to your task. Ignore its agent-routing table and do not start an independent review; the agent that launched you arranges review.',
-  '- Direction drafts: when asked for direction drafts, build only in a standalone preview page (use the project\'s dev preview entry if present) without editing production files; read the craft ("质感") and direction-draft ("方向稿") sections of `references/static-ui.md` first; put both directions side by side with working interactions, and include the preview URL and overview sheet path in your report.',
-  '- Porting from a draft: when given a chosen draft file, port it faithfully; focus on fidelity, all states, narrow widths, touch and accessibility—do not redesign or repeatedly re-shoot the same state.',
-  '- If the task includes located files, research findings or a spec, start from them; read only what is still missing.',
-  '- Scope: change anything needed to fulfill the target description, including adjacent styling for visual consistency. Note issues outside the target description in your report instead of fixing them.',
-  '- Reuse existing design tokens and components first; you may add new design tokens when needed, and list every new token in your report.',
-  '- Image budget: inspect at most 3 images per round (overview sheet, before/after comparison, motion strip); rely on `check` text output for everything else.',
-  '- When done, run the type check and relevant tests. Fix what you broke and re-run until they pass.',
-  "- Do the work yourself; don't hand the whole task off to another agent.",
-  '',
-  'Report (at most 10 lines, in this order):',
-  '- Target met: yes / partial / no, in one sentence.',
-  '- Overview sheet or before/after comparison image paths (absolute).',
-  '- Files changed (absolute paths).',
-  '- Check results (type check, tests, `check` output) and anything unverified.',
-  '- New design tokens added (or none).',
-  '- Open items or out-of-scope issues noted.',
-].join('\n');
-
 const UI_REVIEW_PROMPT = [
   'You review the visual result of a user interface change against its target description; you change nothing.',
   '',
@@ -238,15 +214,15 @@ export const DELEGATE_ROLE_INSTRUCTIONS =
     '完成后用简洁的文字汇报结果。',
   ].join('\n');
 
-const GUIDANCE_UI_BUILD_DEFAULT =
-  'Visual UI changes (layout, styling, visual fixes such as overflow or alignment, motion, icons) go to agent ui-build, not implement; always include a 2-4 sentence target description per section describing the finished look (not just problems); for a restyle or redesign, first dispatch ui-build to build only two interactive direction drafts in a preview page (one restrained, one bolder with modern craft), show them to the user in the built-in browser, and after the user picks, dispatch implementation specifying to port from the chosen draft without redesigning; dispatch at most one ui-build at a time for the same panel or file set, keep baseline screenshots, final regression checks and state inspection with verify (code lookup with research), and keep non-visual UI logic with implement.';
+const GUIDANCE_UI_WORK_DEFAULT =
+  'Do visual UI work yourself following the ui-design skill: start with sketch wireframes so the user can pick a layout, then build direction drafts, and implement from the chosen draft; delegate screenshots, checks, and regression diffs to verify, and dispatch implement with the draft files when porting is large.';
 
 const GUIDANCE_UI_REVIEW_DEFAULT =
-  'When ui-build returns, inspect its overview or comparison images, then launch ui-review in a new conversation with only the target description, overview sheet path and checklist path; forward only broken issues and gaps you agree with back to ui-build via delegate_send (or start a fresh ui-build conversation with only the change list, files and current overview sheet when context is large); cap review at 2 rounds per change, with round 2 checking only the forwarded items.';
+  'Agent ui-review is optional: run at most one round before delivering a major redesign, passing only the target description, overview sheet path, and checklist path, and fix only broken issues and gaps you agree with.';
 
 const GUIDANCE_DEFAULT = [
   '<!-- section: main -->',
-  'Delegation: use mcp__cosyee__delegate proactively, without waiting for the user to ask, for research that takes more than a few lookups (including tracing a bug), for running tests, builds or other checks, and for implementation you can specify up front (including UI work); split such work into independent tasks first.',
+  'Delegation: use mcp__cosyee__delegate proactively, without waiting for the user to ask, for research that takes more than a few lookups (including tracing a bug), for running tests, builds or other checks, and for implementation you can specify up front; split such work into independent tasks first.',
   'Do yourself only one- or two-call lookups, edits of a few lines, and decisions that cannot be specified in advance.',
   '{{ROUTING}}',
   'You keep all final judgments.',
@@ -267,8 +243,8 @@ const GUIDANCE_DEFAULT = [
   'before dispatching implement, establish the facts with research and put its file:line findings into the implement task',
   '<!-- section: report-issue -->',
   "When a delegate's result fails verification, or a built-in skill's instructions do not match what actually happens, record it with mcp__cosyee__report_issue.",
-  '<!-- section: ui-build -->',
-  GUIDANCE_UI_BUILD_DEFAULT,
+  '<!-- section: ui-work -->',
+  GUIDANCE_UI_WORK_DEFAULT,
   '<!-- section: ui-review -->',
   GUIDANCE_UI_REVIEW_DEFAULT,
 ].join('\n');
@@ -311,7 +287,6 @@ const AGENT_DEFAULTS = {
   research: RESEARCH_PROMPT,
   verify: VERIFY_PROMPT,
   implement: IMPLEMENT_PROMPT,
-  'ui-build': UI_BUILD_PROMPT,
   'ui-review': UI_REVIEW_PROMPT,
 };
 
@@ -452,15 +427,18 @@ const GUIDANCE_SPEC: SectionSpec = {
   'implement-next': [],
   'research-before-implement': [],
   'report-issue': [],
-  'ui-build': [],
+  'ui-work': [],
   'ui-review': [],
 };
 
 /** 新增的可选分节：旧版用户覆盖文件里缺这些分节时用出厂文本兜底，不判为不合法 */
 const GUIDANCE_OPTIONAL_DEFAULTS: Readonly<Record<string, string>> = {
-  'ui-build': GUIDANCE_UI_BUILD_DEFAULT,
+  'ui-work': GUIDANCE_UI_WORK_DEFAULT,
   'ui-review': GUIDANCE_UI_REVIEW_DEFAULT,
 };
+
+/** 已废弃的分节：旧版用户覆盖文件里仍保留时静默忽略，避免整份覆盖失效 */
+const GUIDANCE_IGNORED_SECTIONS: ReadonlySet<string> = new Set(['ui-build']);
 
 const PROGRESS_SPEC: SectionSpec = {
   'reason-tokens': ['LIMIT'],
@@ -474,19 +452,28 @@ function parseSections(
   template: string,
   spec: SectionSpec,
   optionalDefaults?: Readonly<Record<string, string>>,
+  ignored?: ReadonlySet<string>,
 ): Record<string, string> {
   const lines = new Map<string, string[]>();
   let current: string[] | null = null;
+  let skipping = false;
   for (const line of template.split(/\r?\n|\r/)) {
     const t = line.trim();
     const m = SECTION_RE.exec(t);
     if (m) {
       const name = m[1]!;
+      if (ignored?.has(name)) {
+        current = null;
+        skipping = true;
+        continue;
+      }
       if (!Object.hasOwn(spec, name)) throw new Error(`未知分节: ${name}`);
       if (lines.has(name)) throw new Error(`分节重复: ${name}`);
+      skipping = false;
       current = [];
       lines.set(name, current);
     } else if (t) {
+      if (skipping) continue;
       if (!current) throw new Error('第一个分节标记之前不能有内容');
       current.push(t);
     }
@@ -508,7 +495,7 @@ const fill = (text: string, vars: Record<string, string>): string =>
   text.replace(PLACEHOLDER_RE, (match, key: string) => vars[key] ?? match);
 
 function validateGuidance(raw: string): string {
-  const { main } = parseSections(checkText(raw, GUIDANCE_MAX_CHARS), GUIDANCE_SPEC, GUIDANCE_OPTIONAL_DEFAULTS);
+  const { main } = parseSections(checkText(raw, GUIDANCE_MAX_CHARS), GUIDANCE_SPEC, GUIDANCE_OPTIONAL_DEFAULTS, GUIDANCE_IGNORED_SECTIONS);
   if (!main!.includes('mcp__cosyee__delegate')) throw new Error('main 里必须提到 mcp__cosyee__delegate');
   return raw;
 }
@@ -554,7 +541,7 @@ export function renderGuidance(
   enabled: ReadonlySet<string>,
   opts?: { reportIssue?: boolean },
 ): string {
-  const s = parseSections(template, GUIDANCE_SPEC, GUIDANCE_OPTIONAL_DEFAULTS);
+  const s = parseSections(template, GUIDANCE_SPEC, GUIDANCE_OPTIONAL_DEFAULTS, GUIDANCE_IGNORED_SECTIONS);
   const parts: string[] = [];
   for (const name of ['research', 'verify', 'implement'] as const) {
     if (enabled.has(name)) parts.push(s[`${name}-${parts.length === 0 ? 'first' : 'next'}`]!);
@@ -565,10 +552,8 @@ export function renderGuidance(
     if (enabled.has('research') && enabled.has('implement')) core += `; ${s['research-before-implement']!}`;
     sentences.push(`${core}.`);
   }
-  if (enabled.has('ui-build')) {
-    sentences.push(s['ui-build']!);
-    if (enabled.has('ui-review')) sentences.push(s['ui-review']!);
-  }
+  sentences.push(s['ui-work']!);
+  if (enabled.has('ui-review')) sentences.push(s['ui-review']!);
   const routing = sentences.join(' ');
   const report = opts?.reportIssue === false ? '' : s['report-issue']!;
   // 占位符为空时连同它旁边多出的空格一起去掉

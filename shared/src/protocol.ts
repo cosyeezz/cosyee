@@ -314,7 +314,6 @@ export const DEFAULT_SUBAGENTS: SubagentConfig = {
       research: { backend: 'claude', group: 'claude', model: 'haiku', effort: 'xhigh' },
       verify: { backend: 'claude', group: 'claude', model: 'haiku', effort: 'high' },
       implement: { backend: 'claude', group: 'claude', model: 'sonnet', effort: 'high' },
-      'ui-build': { backend: 'claude', group: 'claude', model: 'opus', effort: 'high' },
       'ui-review': { backend: 'claude', group: 'claude', model: 'opus', effort: 'high' },
     },
   },
@@ -1514,7 +1513,7 @@ export const AUTO_CONTINUE_TEXT = 'The conversation was compacted at your reques
 export type SkillMode = 'on' | 'user-invocable-only' | 'off';
 export const SKILL_MODES: readonly SkillMode[] = ['on', 'user-invocable-only', 'off'];
 /** Cosyee 内置的 skill：默认开启（盖过用户 settings.json），面板里可以改成手动 / 关；列表上显示完整名 */
-export const BUILTIN_SKILLS: readonly string[] = ['cosyee:browser', 'cosyee:video', 'cosyee:offices', 'cosyee:toolkit', 'cosyee:ship', 'cosyee:ui-design', 'cosyee:hello'];
+export const BUILTIN_SKILLS: readonly string[] = ['cosyee:browser', 'cosyee:video', 'cosyee:offices', 'cosyee:toolkit', 'cosyee:ship', 'cosyee:ui-design', 'cosyee:sketch', 'cosyee:hello'];
 export const isBuiltinSkill = (name: string): boolean => BUILTIN_SKILLS.includes(name);
 
 export interface ContextSkill {

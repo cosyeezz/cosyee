@@ -314,7 +314,6 @@ const devSubagentTypes: SubagentTypeInfo[] = [
   { name: 'research', description: 'Read-only investigation.', source: 'builtin', readOnly: true },
   { name: 'verify', description: 'Runs things and reports results without changing code.', source: 'builtin' },
   { name: 'implement', description: 'Makes changes and verifies them itself.', source: 'builtin' },
-  { name: 'ui-build', description: 'Builds and refines UI visuals, layout, motion, and icons with screenshot verification.', source: 'builtin' },
   { name: 'ui-review', description: 'Read-only visual review against screenshots and acceptance criteria.', source: 'builtin', readOnly: true },
   { name: 'code-reviewer', description: '按团队规范审查 PR 变更与边界条件，指出潜在回归、类型问题和性能风险。', source: 'projectSettings', model: 'opus', effort: 'high' },
   { name: 'security-audit', description: '扫描敏感信息、权限绕过与不安全的依赖用法。', source: 'plugin', readOnly: true },

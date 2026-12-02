@@ -126,7 +126,6 @@ describe('StateStore 老配置迁移与健壮性', () => {
       custom: routeOf('agy', 'gemini-4-pro', 'high'),
       verify: { backend: 'claude', group: 'claude', model: 'haiku', effort: 'high' },
       implement: { backend: 'claude', group: 'claude', model: 'sonnet', effort: 'high' },
-      'ui-build': { backend: 'claude', group: 'claude', model: 'opus', effort: 'high' },
       'ui-review': { backend: 'claude', group: 'claude', model: 'opus', effort: 'high' },
     });
     // 删除一条预设并落盘后，再次加载不会补回
@@ -148,17 +147,11 @@ describe('StateStore 老配置迁移与健壮性', () => {
     });
   });
 
-  it('预设迁移 v1 -> v2：仅补齐缺失的 ui-build / ui-review，保留自定义路线与已删旧预设，版本号升为 2', async () => {
+  it('预设迁移 v1 -> v2：仅补齐缺失的 ui-review，保留自定义路线与已删旧预设，版本号升为 2', async () => {
     const dir = mkTmp();
-    // 新建空状态默认版本 2 且包含 ui-build / ui-review
+    // 新建空状态默认版本 2 且包含 ui-review
     const fresh = new StateStore(path.join(dir, 'fresh.json'));
     expect(fresh.state.subagentPresets).toBe(2);
-    expect(fresh.state.subagents.delegate.agents?.['ui-build']).toEqual({
-      backend: 'claude',
-      group: 'claude',
-      model: 'opus',
-      effort: 'high',
-    });
     expect(fresh.state.subagents.delegate.agents?.['ui-review']).toEqual({
       backend: 'claude',
       group: 'claude',
@@ -166,10 +159,10 @@ describe('StateStore 老配置迁移与健壮性', () => {
       effort: 'high',
     });
 
-    // 老状态 presets=1：p0 有自定义 research 且删掉了 verify/Plan；p1 已手配 ui-build
+    // 老状态 presets=1：p0 有自定义 research 且删掉了 verify/Plan；p1 已手配 ui-review 与旧的自定义键
     const file = path.join(dir, 'v1.json');
     const customResearch = { backend: 'agy', group: 'agy', model: 'gemini-4-neon', effort: 'low' } as const;
-    const customUiBuild = { backend: 'agy', group: 'agy', model: 'gemini-4-pro', effort: 'medium' } as const;
+    const customUiReview = { backend: 'agy', group: 'agy', model: 'gemini-4-pro', effort: 'medium' } as const;
     fs.writeFileSync(
       file,
       JSON.stringify({
@@ -193,7 +186,7 @@ describe('StateStore 老配置迁移与健壮性', () => {
               native: { model: 'sonnet', effort: 'medium' },
               delegate: {
                 default: routeOf('claude'),
-                agents: { 'ui-build': customUiBuild },
+                agents: { 'ui-review': customUiReview },
               },
             },
             disabledTools: [],
@@ -207,19 +200,17 @@ describe('StateStore 老配置迁移与健壮性', () => {
     const store = new StateStore(file);
     expect(store.state.subagentPresets).toBe(2);
     const p0 = store.state.toolProfiles.p0!.subagents;
-    // p0：补上 ui-build / ui-review，research 不变，已删的 verify / implement / Plan 不补回
+    // p0：补上 ui-review，research 不变，已删的 verify / implement / Plan 不补回
     expect(p0.native.agents).toEqual({ Explore: { model: 'haiku', effort: 'xhigh' } });
     expect(p0.delegate.agents).toEqual({
       research: customResearch,
-      'ui-build': { backend: 'claude', group: 'claude', model: 'opus', effort: 'high' },
       'ui-review': { backend: 'claude', group: 'claude', model: 'opus', effort: 'high' },
     });
     expect(store.state.subagents.delegate.agents).toEqual(p0.delegate.agents);
 
-    // p1：已手配的 ui-build 不被覆盖，缺失的 ui-review 被补上
+    // p1：已手配的 ui-review 不被覆盖
     expect(store.state.toolProfiles.p1!.subagents.delegate.agents).toEqual({
-      'ui-build': customUiBuild,
-      'ui-review': { backend: 'claude', group: 'claude', model: 'opus', effort: 'high' },
+      'ui-review': customUiReview,
     });
 
     // 落盘后删掉 ui-review 再重载：版本已是 2，不再补回
@@ -231,7 +222,7 @@ describe('StateStore 老配置迁移与健壮性', () => {
     const reloaded = new StateStore(file);
     expect(reloaded.state.subagentPresets).toBe(2);
     expect(reloaded.state.toolProfiles.p0!.subagents.delegate.agents?.['ui-review']).toBeUndefined();
-    expect(reloaded.state.toolProfiles.p1!.subagents.delegate.agents?.['ui-build']).toEqual(customUiBuild);
+    expect(reloaded.state.toolProfiles.p1!.subagents.delegate.agents?.['ui-review']).toEqual(customUiReview);
   });
 
   it('旧 state.json 自动迁移出 toolProfiles，已有 toolProfiles 时保留并镜像到旧字段', async () => {

@@ -358,10 +358,10 @@ export function isDenied(settings: Record<string, unknown>, tool: string): boole
   return Array.isArray(deny) && deny.includes(tool);
 }
 
-const DELEGATE_CORE_AGENTS = ['research', 'verify', 'implement', 'ui-build', 'ui-review'] as const;
+const DELEGATE_CORE_AGENTS = ['research', 'verify', 'implement', 'ui-review'] as const;
 
 /**
- * 有委派时追加：按已启用的核心类型（research / verify / implement / ui-build / ui-review）拼出分工句；全部关闭时只保留通用部分。
+ * 有委派时追加：按已启用的核心类型（research / verify / implement / ui-review）拼出分工句；全部关闭时只保留通用部分。
  * 没有可用委派时不追加任何分工提示。模型 / 强度由配置决定，这里不提。
  * 文字在委派资源的 prompts/guidance.md；渲染结果是单行（见 renderGuidance）。
  * template：进程内冻结的那份（CosyeeMcp.guidance）；不传则读当前内容。
@@ -821,7 +821,7 @@ export class Runner {
     return out;
   }
 
-  /** 当前委派模式下已启用的核心类型（research / verify / implement / ui-build / ui-review） */
+  /** 当前委派模式下已启用的核心类型（research / verify / implement / ui-review） */
   private enabledDelegateCoreAgents(): Set<string> {
     const disabled = new Set(this.disabledAgents?.('delegate') ?? []);
     const out = new Set<string>();

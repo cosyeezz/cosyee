@@ -866,12 +866,11 @@ process.stdin.on('end', () => {
       return tool.inputSchema.properties.agent.description;
     };
 
-    // 1. 初始列出五个核心类型
+    // 1. 初始列出四个核心类型
     const d0 = await delegateAgentDesc();
     expect(d0).toContain('- research:');
     expect(d0).toContain('- verify:');
     expect(d0).toContain('- implement:');
-    expect(d0).toContain('- ui-build:');
     expect(d0).toContain('- ui-review:');
     expect(d0).toContain('Other agents: see delegate_agents.');
 
@@ -887,11 +886,10 @@ process.stdin.on('end', () => {
     expect(dOff).not.toContain('- research:');
     expect(dOff).toContain('- verify:');
     expect(dOff).toContain('- implement:');
-    expect(dOff).toContain('- ui-build:');
     expect(dOff).toContain('- ui-review:');
 
-    // 4. 全部禁用五个核心类型 -> 降级为简短说明
-    disabled = ['research', 'verify', 'implement', 'ui-build', 'ui-review'];
+    // 4. 全部禁用四个核心类型 -> 降级为简短说明
+    disabled = ['research', 'verify', 'implement', 'ui-review'];
     expect(await delegateAgentDesc()).toBe(
       'Which agent runs it, by name. Required for a new task (no default); omit when continuing with conversation_id to keep its agent. See delegate_agents for the available agents.',
     );

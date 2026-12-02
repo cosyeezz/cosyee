@@ -1,4 +1,4 @@
-// 委派智能体定义：内置（Explore / Plan / general-purpose / research / verify / implement / ui-build / ui-review）+ 磁盘自定义（项目 / 用户 / 插件）。
+// 委派智能体定义：内置（Explore / Plan / general-purpose / research / verify / implement / ui-review）+ 磁盘自定义（项目 / 用户 / 插件）。
 // 智能体正文只注入后端会话的系统提示词，不进主会话。读取 name / description / body / model / effort / tools / disallowedTools / omitClaudeMd。
 import fs from 'node:fs';
 import path from 'node:path';
@@ -103,18 +103,6 @@ export const BUILTIN_AGENTS: DelegateAgent[] = [
       return agentPromptText('implement');
     },
     source: 'builtin',
-    omitClaudeMd: false,
-    omitGitStatus: false,
-  },
-  {
-    name: 'ui-build',
-    description:
-      'Implements visual UI changes — layout, styling, visual fixes (overflow, alignment, theming), motion, icons — from a per-section target description, verified with overview or comparison screenshots and checks. Not for baseline/regression runs or state inspection (verify), code lookup (research), or non-visual UI logic (implement).',
-    get prompt() {
-      return agentPromptText('ui-build');
-    },
-    source: 'builtin',
-    skills: ['cosyee:ui-design'],
     omitClaudeMd: false,
     omitGitStatus: false,
   },

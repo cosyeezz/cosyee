@@ -86,26 +86,34 @@ describe('出厂文件与内置常量', () => {
   });
 });
 
-/** 外置之前 runner.ts 里 delegatePrompt() 的实现（原样保留作对照） */
+/** 外置之前 runner.ts 里 delegatePrompt() 的实现（更新为包含 ui-work 指引句作对照） */
+const UI_WORK_SENTENCE =
+  'Do visual UI work yourself following the ui-design skill: start with sketch wireframes so the user can pick a layout, then build direction drafts, and implement from the chosen draft; delegate screenshots, checks, and regression diffs to verify, and dispatch implement with the draft files when porting is large.';
+
+const UI_REVIEW_SENTENCE =
+  'Agent ui-review is optional: run at most one round before delivering a major redesign, passing only the target description, overview sheet path, and checklist path, and fix only broken issues and gaps you agree with.';
+
 function legacyDelegatePrompt(enabled: ReadonlySet<string>): string {
   const head =
     'Delegation: use mcp__cosyee__delegate proactively, without waiting for the user to ask, for research that takes more than a ' +
-    'few lookups (including tracing a bug), for running tests, builds or other checks, and for implementation you can specify up front ' +
-    '(including UI work); split such work into independent tasks first. Do yourself only one- or two-call lookups, edits of a few lines, ' +
+    'few lookups (including tracing a bug), for running tests, builds or other checks, and for implementation you can specify up front; ' +
+    'split such work into independent tasks first. Do yourself only one- or two-call lookups, edits of a few lines, ' +
     'and decisions that cannot be specified in advance.';
   const parts: string[] = [];
   if (enabled.has('research')) parts.push(parts.length === 0 ? 'Investigation goes to agent research' : 'investigation to research');
   if (enabled.has('verify')) parts.push(parts.length === 0 ? 'Running and checking go to agent verify' : 'running and checking to verify');
   if (enabled.has('implement')) parts.push(parts.length === 0 ? 'Changes go to agent implement' : 'changes to implement');
-  let routing = '';
+  const sentences: string[] = [];
   if (parts.length > 0) {
-    routing = parts.join(', ');
+    let routing = parts.join(', ');
     if (enabled.has('research') && enabled.has('implement')) {
       routing += '; before dispatching implement, establish the facts with research and put its file:line findings into the implement task';
     }
-    routing += '.';
+    sentences.push(`${routing}.`);
   }
-  return routing ? `${head} ${routing} You keep all final judgments.` : `${head} You keep all final judgments.`;
+  sentences.push(UI_WORK_SENTENCE);
+  if (enabled.has('ui-review')) sentences.push(UI_REVIEW_SENTENCE);
+  return `${head} ${sentences.join(' ')} You keep all final judgments.`;
 }
 
 const ADDED_SENTENCE =
@@ -133,59 +141,28 @@ describe('委派指引', () => {
     expect(issues).toEqual([]);
   });
 
-  it('ui-build 与 ui-review 启用组合：拼在 routing 句后，单行；核心全关且 ui-build 开时仍输出；仅开 ui-review 不输出', () => {
-    const uiBuildText =
-      'Visual UI changes (layout, styling, visual fixes such as overflow or alignment, motion, icons) go to agent ui-build, not implement; always include a 2-4 sentence target description per section describing the finished look (not just problems); for a restyle or redesign, first dispatch ui-build to build only two interactive direction drafts in a preview page (one restrained, one bolder with modern craft), show them to the user in the built-in browser, and after the user picks, dispatch implementation specifying to port from the chosen draft without redesigning; dispatch at most one ui-build at a time for the same panel or file set, keep baseline screenshots, final regression checks and state inspection with verify (code lookup with research), and keep non-visual UI logic with implement.';
-    const uiReviewText =
-      'When ui-build returns, inspect its overview or comparison images, then launch ui-review in a new conversation with only the target description, overview sheet path and checklist path; forward only broken issues and gaps you agree with back to ui-build via delegate_send (or start a fresh ui-build conversation with only the change list, files and current overview sheet when context is large); cap review at 2 rounds per change, with round 2 checking only the forwarded items.';
+  it('ui-work 始终输出且单行；ui-review 开启时拼在其后', () => {
     const tpl = FACTORY_TEXTS['prompts/guidance.md']!;
 
-    const corePlusBuild = renderGuidance(tpl, new Set(['research', 'verify', 'implement', 'ui-build']), { reportIssue: false });
-    expect(corePlusBuild).toBe(
-      `${legacyDelegatePrompt(new Set(['research', 'verify', 'implement'])).replace(
-        ' You keep all final judgments.',
-        ` ${uiBuildText} You keep all final judgments.`,
-      )}`,
-    );
-    expect(corePlusBuild).not.toMatch(/[\r\n]/);
+    const coreWithReview = renderGuidance(tpl, new Set(['research', 'verify', 'implement', 'ui-review']), { reportIssue: false });
+    expect(coreWithReview).toBe(legacyDelegatePrompt(new Set(['research', 'verify', 'implement', 'ui-review'])));
+    expect(coreWithReview).not.toMatch(/[\r\n]/);
 
-    const allFive = renderGuidance(tpl, new Set(['research', 'verify', 'implement', 'ui-build', 'ui-review']), { reportIssue: false });
-    expect(allFive).toBe(
-      `${legacyDelegatePrompt(new Set(['research', 'verify', 'implement'])).replace(
-        ' You keep all final judgments.',
-        ` ${uiBuildText} ${uiReviewText} You keep all final judgments.`,
-      )}`,
-    );
-    expect(allFive).not.toMatch(/[\r\n]/);
-
-    const onlyUiBuild = renderGuidance(tpl, new Set(['ui-build']), { reportIssue: false });
-    expect(onlyUiBuild).toBe(
-      legacyDelegatePrompt(new Set()).replace(' You keep all final judgments.', ` ${uiBuildText} You keep all final judgments.`),
-    );
-    expect(onlyUiBuild).not.toMatch(/[\r\n]/);
-
-    const onlyUiPair = renderGuidance(tpl, new Set(['ui-build', 'ui-review']), { reportIssue: false });
-    expect(onlyUiPair).toBe(
-      legacyDelegatePrompt(new Set()).replace(
-        ' You keep all final judgments.',
-        ` ${uiBuildText} ${uiReviewText} You keep all final judgments.`,
-      ),
-    );
-    expect(onlyUiPair).not.toMatch(/[\r\n]/);
-
-    // 仅开 ui-review（未开 ui-build）时不输出 ui-review 句
     const onlyUiReview = renderGuidance(tpl, new Set(['ui-review']), { reportIssue: false });
-    expect(onlyUiReview).toBe(legacyDelegatePrompt(new Set()));
-    const corePlusUiReview = renderGuidance(tpl, new Set(['research', 'ui-review']), { reportIssue: false });
-    expect(corePlusUiReview).toBe(legacyDelegatePrompt(new Set(['research'])));
+    expect(onlyUiReview).toBe(legacyDelegatePrompt(new Set(['ui-review'])));
+    expect(onlyUiReview).not.toMatch(/[\r\n]/);
+
+    const coreOnly = renderGuidance(tpl, new Set(['research', 'verify', 'implement']), { reportIssue: false });
+    expect(coreOnly).toContain(UI_WORK_SENTENCE);
+    expect(coreOnly).not.toContain(UI_REVIEW_SENTENCE);
     expect(issues).toEqual([]);
   });
 
-  it('旧版 guidance.md 覆盖缺少 ui-build / ui-review 分节时校验通过并用出厂文本兜底', () => {
+  it('旧版 guidance.md 覆盖缺少 ui-work / ui-review 或仍含已废弃 ui-build 分节时校验通过并用出厂文本兜底', () => {
     const legacyOverride = readFactory('prompts/guidance.md')
-      .replace(/\n<!-- section: ui-build -->[\s\S]*$/, '\n')
+      .replace(/\n<!-- section: ui-work -->[\s\S]*$/, '\n')
       .replace('You keep all final judgments.', 'You make the final call.');
-    expect(legacyOverride).not.toContain('<!-- section: ui-build -->');
+    expect(legacyOverride).not.toContain('<!-- section: ui-work -->');
     expect(legacyOverride).not.toContain('<!-- section: ui-review -->');
 
     write('prompts/guidance.md', legacyOverride);
@@ -193,20 +170,30 @@ describe('委派指引', () => {
     expect(loaded).toBe(legacyOverride.replace(/\n+$/, ''));
     expect(issues).toEqual([]);
 
-    const rendered = delegatePrompt(new Set(['research', 'verify', 'implement', 'ui-build', 'ui-review']));
+    const rendered = delegatePrompt(new Set(['research', 'verify', 'implement', 'ui-review']));
     expect(rendered).toContain('You make the final call.');
-    expect(rendered).toContain('go to agent ui-build, not implement');
-    expect(rendered).toContain('launch ui-review in a new conversation');
+    expect(rendered).toContain('Do visual UI work yourself following the ui-design skill');
+    expect(rendered).toContain('Agent ui-review is optional');
     expect(rendered).not.toMatch(/[\r\n]/);
 
-    // 只写 ui-build、缺 ui-review 时保留自定义的 ui-build，ui-review 用出厂兜底
-    const partialOverride = `${legacyOverride}<!-- section: ui-build -->\nCustom ui-build rule.\n`;
+    // 旧覆盖里残留已废弃的 ui-build 分节时静默忽略，不报错，仍用出厂 ui-work / ui-review 兜底
+    const withDeprecated = `${legacyOverride}<!-- section: ui-build -->\nOld ui-build rule.\n`;
+    write('prompts/guidance.md', withDeprecated);
+    expect(guidanceTemplate()).toBe(withDeprecated.replace(/\n+$/, ''));
+    expect(issues).toEqual([]);
+    const deprecatedRendered = delegatePrompt(new Set(['ui-review']));
+    expect(deprecatedRendered).not.toContain('Old ui-build rule.');
+    expect(deprecatedRendered).toContain('Do visual UI work yourself following the ui-design skill');
+    expect(deprecatedRendered).toContain('Agent ui-review is optional');
+
+    // 只写 ui-work、缺 ui-review 时保留自定义的 ui-work，ui-review 用出厂兜底
+    const partialOverride = `${legacyOverride}<!-- section: ui-work -->\nCustom ui-work rule.\n`;
     write('prompts/guidance.md', partialOverride);
     expect(guidanceTemplate()).toBe(partialOverride.replace(/\n+$/, ''));
     expect(issues).toEqual([]);
-    const partialRendered = delegatePrompt(new Set(['ui-build', 'ui-review']));
-    expect(partialRendered).toContain('Custom ui-build rule.');
-    expect(partialRendered).toContain('launch ui-review in a new conversation');
+    const partialRendered = delegatePrompt(new Set(['ui-review']));
+    expect(partialRendered).toContain('Custom ui-work rule.');
+    expect(partialRendered).toContain('Agent ui-review is optional');
   });
 
   it('覆盖生效且仍是单行；缺占位符或分节时退回默认并上报', () => {
@@ -223,8 +210,8 @@ describe('委派指引', () => {
       readFactory('prompts/guidance.md').replace('<!-- section: verify-next -->', ''),
       readFactory('prompts/guidance.md').replace('<!-- section: report-issue -->', ''),
       readFactory('prompts/guidance.md').replace(
-        /<!-- section: ui-build -->\n[^\n]+/,
-        '<!-- section: ui-build -->',
+        /<!-- section: ui-work -->\n[^\n]+/,
+        '<!-- section: ui-work -->',
       ),
       `${readFactory('prompts/guidance.md')}<!-- section: extra -->\nx\n`,
     ]) {

@@ -42,31 +42,23 @@ function writeFile(p: string, content: string): void {
 describe('BUILTIN_AGENTS & agentSystemPrompt', () => {
   it('内置智能体有正确的 omit 标记，且不含宿主 / 平台 / 模型名', () => {
     const byName = new Map(BUILTIN_AGENTS.map((a) => [a.name, a]));
-    expect([...byName.keys()]).toEqual(['Explore', 'Plan', 'general-purpose', 'research', 'verify', 'implement', 'ui-build', 'ui-review']);
+    expect([...byName.keys()]).toEqual(['Explore', 'Plan', 'general-purpose', 'research', 'verify', 'implement', 'ui-review']);
     expect(byName.get('Explore')).toMatchObject({ omitClaudeMd: true, omitGitStatus: true, source: 'builtin' });
     expect(byName.get('Plan')).toMatchObject({ omitClaudeMd: true, omitGitStatus: true, source: 'builtin' });
     expect(byName.get('general-purpose')).toMatchObject({ omitClaudeMd: false, omitGitStatus: false, source: 'builtin' });
     expect(byName.get('research')).toMatchObject({ omitClaudeMd: true, omitGitStatus: true, source: 'builtin' });
     expect(byName.get('verify')).toMatchObject({ omitClaudeMd: false, omitGitStatus: true, source: 'builtin' });
     expect(byName.get('implement')).toMatchObject({ omitClaudeMd: false, omitGitStatus: false, source: 'builtin' });
-    expect(byName.get('ui-build')).toMatchObject({
-      omitClaudeMd: false,
-      omitGitStatus: false,
-      source: 'builtin',
-      skills: ['cosyee:ui-design'],
-    });
     expect(byName.get('ui-review')).toMatchObject({ omitClaudeMd: true, omitGitStatus: true, source: 'builtin' });
     expect(byName.get('ui-review')).not.toHaveProperty('skills');
 
     expect(isReadOnlyAgent(byName.get('research')!)).toBe(true);
     expect(isReadOnlyAgent(byName.get('verify')!)).toBe(false);
     expect(isReadOnlyAgent(byName.get('implement')!)).toBe(false);
-    expect(isReadOnlyAgent(byName.get('ui-build')!)).toBe(false);
     expect(isReadOnlyAgent(byName.get('ui-review')!)).toBe(true);
     expect(allowedInPlanMode(byName.get('research')!)).toBe(true);
     expect(allowedInPlanMode(byName.get('verify')!)).toBe(true);
     expect(allowedInPlanMode(byName.get('implement')!)).toBe(false);
-    expect(allowedInPlanMode(byName.get('ui-build')!)).toBe(false);
     expect(allowedInPlanMode(byName.get('ui-review')!)).toBe(true);
     expect(allowedInPlanMode(byName.get('general-purpose')!)).toBe(false);
 
@@ -132,7 +124,6 @@ describe('listAgents & resolveAgent', () => {
       'research',
       'verify',
       'implement',
-      'ui-build',
       'ui-review',
       'reviewer',
       'empty-body',
@@ -175,7 +166,7 @@ describe('listAgents & resolveAgent', () => {
 
   it('disabled 过滤掉指定智能体（含内置），且 resolveAgent 报“已停用”而不是未知', () => {
     const scope = { configDir, cwd, disabled: ['Explore', 'general-purpose'] };
-    expect(listAgents(scope).map((a) => a.name)).toEqual(['Plan', 'research', 'verify', 'implement', 'ui-build', 'ui-review']);
+    expect(listAgents(scope).map((a) => a.name)).toEqual(['Plan', 'research', 'verify', 'implement', 'ui-review']);
     const off = { error: 'Agent "Explore" is turned off in settings. Use another agent or do the work yourself.' };
     expect(resolveAgent(scope, 'Explore')).toEqual(off);
     expect(resolveAgent(scope, 'explore')).toEqual(off);

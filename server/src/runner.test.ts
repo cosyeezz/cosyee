@@ -1087,7 +1087,7 @@ ${HANDOFF_BLOCK}`);
 
 describe('delegate（cosyee MCP）', () => {
   it('buildArgs delegate：带 --mcp-config 与追加提示词；delegatePrompt 为空串时只挂 MCP 不加委派提示词；默认不带', () => {
-    const full = delegatePrompt(new Set(['research', 'verify', 'implement', 'ui-build', 'ui-review']));
+    const full = delegatePrompt(new Set(['research', 'verify', 'implement', 'ui-review']));
     const a = buildArgs('sid', true, cfg, {}, { delegate: true });
     expect(JSON.parse(a[a.indexOf('--mcp-config') + 1]!)).toEqual({ mcpServers: { cosyee: { type: 'sdk', name: 'cosyee' } } });
     const p = a[a.indexOf('--append-system-prompt') + 1]!;
@@ -1099,20 +1099,20 @@ describe('delegate（cosyee MCP）', () => {
     expect(buildArgs('sid', true, cfg)).not.toContain('--mcp-config');
   });
   it('delegatePrompt：按启用类型生成分工句，单行、无禁止词', () => {
-    const full = delegatePrompt(new Set(['research', 'verify', 'implement', 'ui-build', 'ui-review']));
+    const full = delegatePrompt(new Set(['research', 'verify', 'implement', 'ui-review']));
     expect(full).not.toMatch(/[\r\n]/);
     expect(full).toContain('mcp__cosyee__delegate');
     expect(full).toContain('without waiting for the user to ask');
     expect(full).toContain('Investigation goes to agent research, running and checking to verify, changes to implement; before dispatching implement, establish the facts with research and put its file:line findings into the implement task.');
-    expect(full).toContain('go to agent ui-build, not implement');
-    expect(full).toContain('launch ui-review in a new conversation');
+    expect(full).toContain('Do visual UI work yourself following the ui-design skill');
+    expect(full).toContain('Agent ui-review is optional');
     expect(full).not.toMatch(/Antigravity|Gemini|\bagy\b|Claude|subagent|sonnet|opus|haiku|effort/i);
     expect(full).not.toMatch(/delegate_(result|stop|status|agents)|result_id|conversation_id|background/);
     expect(buildArgs('sid', true, cfg, {}, { delegate: true }).join(' ').length).toBeLessThan(8191);
 
     const coreThree = delegatePrompt(new Set(['research', 'verify', 'implement']));
     expect(coreThree).not.toMatch(/delegate_(send|result|stop|status|agents)|result_id|conversation_id|background/);
-    expect(coreThree).not.toContain('ui-build');
+    expect(coreThree).toContain('Do visual UI work yourself following the ui-design skill');
     expect(coreThree).not.toContain('ui-review');
 
     const noResearch = delegatePrompt(new Set(['verify', 'implement']));
@@ -1128,15 +1128,15 @@ describe('delegate（cosyee MCP）', () => {
     expect(onlyImpl).toContain('Changes go to agent implement.');
     expect(onlyImpl).not.toContain('before dispatching implement');
 
-    const onlyUiBuild = delegatePrompt(new Set(['ui-build']));
-    expect(onlyUiBuild).toContain('go to agent ui-build, not implement');
-    expect(onlyUiBuild).not.toContain('launch ui-review');
-    expect(onlyUiBuild).not.toMatch(/[\r\n]/);
+    const onlyUiReview = delegatePrompt(new Set(['ui-review']));
+    expect(onlyUiReview).toContain('Do visual UI work yourself following the ui-design skill');
+    expect(onlyUiReview).toContain('Agent ui-review is optional');
+    expect(onlyUiReview).not.toMatch(/[\r\n]/);
 
     const none = delegatePrompt(new Set());
     expect(none).not.toContain('Investigation goes to');
     expect(none).not.toContain('before dispatching implement');
-    expect(none).not.toContain('ui-build');
+    expect(none).not.toContain('ui-review');
     expect(none).toContain('You keep all final judgments.');
     expect(none).not.toMatch(/[\r\n]/);
   });
@@ -1153,7 +1153,7 @@ describe('delegate（cosyee MCP）', () => {
     anyR.disabledAgents = (m: string) => (m === 'delegate' ? delegateDisabled : []);
     anyR.request = async () => ({});
     const { captureInputs } = await import('./claude/startInputs.js');
-    const startPrompt = delegatePrompt(new Set(['research', 'verify', 'implement', 'ui-build', 'ui-review']));
+    const startPrompt = delegatePrompt(new Set(['research', 'verify', 'implement', 'ui-review']));
     anyR.startBaseDeny = [];
     anyR.startMode = 'delegate';
     anyR.startDelegatePrompt = startPrompt;
@@ -1167,7 +1167,7 @@ describe('delegate（cosyee MCP）', () => {
     delegateDisabled = ['research'];
     await r.liveApply([], 'p1');
     expect(r.resetPending).toBe(true);
-    expect(anyR.desiredDelegatePrompt).toBe(delegatePrompt(new Set(['verify', 'implement', 'ui-build', 'ui-review'])));
+    expect(anyR.desiredDelegatePrompt).toBe(delegatePrompt(new Set(['verify', 'implement', 'ui-review'])));
   });
 
   it('buildArgs 拼接 globalPrompt；未传或空串时保持原样', () => {

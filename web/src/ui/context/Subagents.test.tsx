@@ -789,12 +789,11 @@ describe('resolveAgentTypes', () => {
     { name: 'research', description: 'r', source: 'builtin', readOnly: true },
     { name: 'verify', description: 'v', source: 'builtin' },
     { name: 'implement', description: 'i', source: 'builtin' },
-    { name: 'ui-build', description: 'ub', source: 'builtin' },
     { name: 'ui-review', description: 'ur', source: 'builtin', readOnly: true },
     { name: 'custom-agent', description: 'c', source: 'projectSettings' },
   ];
 
-  it('原生模式隐藏内置 research / verify / implement / ui-build / ui-review，委派模式全部显示', () => {
+  it('原生模式隐藏内置 research / verify / implement / ui-review，委派模式全部显示', () => {
     const nativeNames = resolveAgentTypes(allBuiltins, ['Explore', 'Plan', 'general-purpose'], 'native').map((a) => a.name);
     expect(nativeNames).toEqual(['Explore', 'Plan', 'general-purpose', 'custom-agent']);
 
@@ -806,7 +805,6 @@ describe('resolveAgentTypes', () => {
       'research',
       'verify',
       'implement',
-      'ui-build',
       'ui-review',
       'custom-agent',
     ]);

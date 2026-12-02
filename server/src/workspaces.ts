@@ -406,9 +406,9 @@ function applySubagentPresets(cfg: SubagentConfig): void {
   }
 }
 
-const SUBAGENT_PRESETS_V2_KEYS = ['ui-build', 'ui-review'] as const;
+const SUBAGENT_PRESETS_V2_KEYS = ['ui-review'] as const;
 
-/** v2 预设迁移：为已有配置补齐新增的 ui-build / ui-review 委派路线（已有键原样保留，不碰其它类型） */
+/** v2 预设迁移：为已有配置补齐新增的 ui-review 委派路线（已有键原样保留，不碰其它类型） */
 function applySubagentPresetsV2(cfg: SubagentConfig): void {
   const defDelegate = DEFAULT_SUBAGENTS.delegate.agents;
   if (!defDelegate) return;

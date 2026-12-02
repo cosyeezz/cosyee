@@ -1,0 +1,73 @@
+/* 灰阶线框图基础样式（线稿源只写 body 片段，不写 <style>） */
+:root{--ink:#3a3a3a;--mid:#8a8a8a;--soft:#c9c9c9;--fill:#ececec;--paper:#fafaf7;--note:#fff3b0}
+*{box-sizing:border-box}
+body{margin:0;padding:0;background:var(--paper);font:13px/1.4 system-ui,"Microsoft YaHei",sans-serif;color:var(--ink)}
+#sk-root{display:inline-block;padding:24px;background:var(--paper)}
+
+/* 多变体并排与通用布局 */
+.sk{display:flex;gap:28px;align-items:flex-start}
+.sk-v{width:340px;flex:none}
+.sk-v.wide{width:460px}
+.sk-v>h2{font-size:14px;margin:0 0 4px}
+.sk-v>p{margin:0 0 10px;color:var(--mid);font-size:12px;min-height:34px}
+.sk-panel{border:1.5px solid var(--ink);border-radius:10px;padding:12px;background:#fff;display:flex;flex-direction:column;gap:8px;position:relative}
+.sk-row{display:flex;align-items:center;gap:8px}
+.sk-col{display:flex;flex-direction:column;gap:8px}
+.sk-grow{flex:1;min-width:0}
+.sk-h{font-weight:700}
+.sk-num{font-size:28px;font-weight:700;line-height:1;font-variant-numeric:tabular-nums}
+.sk-muted{color:var(--mid);font-size:12px}
+.sk-line{height:8px;border-radius:4px;background:var(--fill)}
+.sk-row>.sk-line{flex:1}
+.sk-bar{display:flex;height:4px;border-radius:2px;overflow:hidden;background:var(--fill);gap:2px}
+.sk-bar>i{background:var(--ink)}.sk-bar>i.b{background:var(--mid)}.sk-bar>i.c{background:var(--soft)}
+
+/* 控件词汇 */
+.sk-chips{display:flex;flex-wrap:wrap;gap:6px}
+.sk-chip{display:inline-flex;align-items:center;gap:5px;height:26px;padding:0 10px;border:1.5px solid var(--ink);border-radius:13px;font-size:12px;background:#fff}
+.sk-chip.off{border-style:dashed;border-color:var(--mid);color:var(--mid)}
+.sk-chip.warn{border-width:2.5px}
+.sk-dot{width:7px;height:7px;border-radius:50%;background:var(--ink);flex:none}
+.sk-dot.off{background:none;border:1.5px solid var(--mid)}
+.sk-dot.warn{background:none;border:2px solid var(--ink);box-shadow:0 0 0 3px var(--fill)}
+.sk-sw{width:28px;height:16px;border-radius:8px;border:1.5px solid var(--ink);position:relative;flex:none;background:var(--fill)}
+.sk-sw::after{content:"";position:absolute;top:2px;right:2px;width:9px;height:9px;border-radius:50%;background:var(--ink)}
+.sk-sw.off{border-color:var(--mid);background:#fff}.sk-sw.off::after{left:2px;right:auto;background:var(--mid)}
+.sk-btn{border:1.5px solid var(--ink);border-radius:6px;padding:1px 8px;font-size:12px;background:#fff}
+.sk-seg{display:flex;border:1.5px solid var(--ink);border-radius:8px;padding:2px;gap:2px}
+.sk-seg>span{flex:1;text-align:center;padding:3px 0;border-radius:6px;font-size:12px}
+.sk-seg>span.on{background:var(--fill);font-weight:700}
+.sk-box{border:1.5px dashed var(--mid);border-radius:8px;padding:8px;display:flex;flex-direction:column;gap:6px}
+.sk-ico{width:14px;height:14px;border:1.5px solid var(--mid);border-radius:3px;flex:none}
+.sk-gap{height:4px}
+
+/* 批注：数字圈 + 便签 */
+.sk-n{display:inline-grid;place-items:center;width:16px;height:16px;border-radius:50%;background:#e0a800;color:#fff;font-size:10px;font-weight:700;flex:none}
+.sk-notes{margin-top:10px;display:flex;flex-direction:column;gap:4px}
+.sk-notes>div{background:var(--note);border-radius:6px;padding:4px 8px;font-size:12px;display:flex;gap:6px;align-items:flex-start}
+
+/* 流程节点与带标签箭头（默认横向，加 .v 纵向） */
+.sk-flow{display:flex;align-items:center}
+.sk-flow.v{flex-direction:column}
+.sk-node{border:1.5px solid var(--ink);border-radius:8px;padding:8px 14px;background:#fff;text-align:center;min-width:96px;display:flex;flex-direction:column;gap:2px;flex:none}
+.sk-node.hi{background:var(--fill);border-width:2px}
+.sk-node.dash{border-style:dashed;border-color:var(--mid);color:var(--mid)}
+.sk-arrow{display:inline-flex;flex-direction:column;align-items:center;justify-content:center;min-width:48px;padding:0 6px;color:var(--mid);font-size:11px;line-height:1.2;gap:2px;flex:none}
+.sk-arrow::after{content:"";display:block;width:100%;height:10px;background:var(--ink);clip-path:polygon(0 4.25px,calc(100% - 7px) 4.25px,calc(100% - 7px) 0,100% 5px,calc(100% - 7px) 10px,calc(100% - 7px) 5.75px,0 5.75px)}
+.sk-flow.v>.sk-arrow{flex-direction:row;min-width:0;min-height:36px;padding:4px 0;gap:6px}
+.sk-flow.v>.sk-arrow::after{order:-1;width:10px;height:28px;clip-path:polygon(4.25px 0,5.75px 0,5.75px calc(100% - 7px),10px calc(100% - 7px),5px 100%,0 calc(100% - 7px),4.25px calc(100% - 7px))}
+
+/* 分层框 */
+.sk-layers{display:flex;flex-direction:column;gap:8px}
+.sk-layer{border:1.5px solid var(--ink);border-radius:8px;padding:10px 12px;background:#fff;display:flex;flex-direction:column;gap:6px}
+.sk-layer.soft{background:var(--fill)}
+.sk-layer.dash{border-style:dashed;border-color:var(--mid)}
+.sk-layer-hd{font-size:11px;font-weight:700;color:var(--mid)}
+
+/* 窗口外框与侧栏 + 主区整页骨架 */
+.sk-win{border:1.5px solid var(--ink);border-radius:10px;background:#fff;overflow:hidden;display:flex;flex-direction:column}
+.sk-win-bar{display:flex;align-items:center;gap:6px;padding:6px 10px;border-bottom:1.5px solid var(--ink);background:var(--fill);font-size:12px;font-weight:700}
+.sk-win-bar::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--mid);box-shadow:11px 0 0 var(--soft),22px 0 0 var(--soft);margin-right:26px;flex:none}
+.sk-shell{display:flex;min-height:160px}
+.sk-side{width:110px;flex:none;border-right:1.5px solid var(--soft);padding:8px;background:var(--paper);display:flex;flex-direction:column;gap:6px}
+.sk-main{flex:1;padding:10px;display:flex;flex-direction:column;gap:8px;min-width:0}

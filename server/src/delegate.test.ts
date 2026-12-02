@@ -155,11 +155,10 @@ describe('CosyeeMcp', () => {
     expect(serialized).not.toContain('UNIQUE_CUSTOM_BODY_TEXT');
     expect(serialized).not.toMatch(/Antigravity|Gemini|\bagy\b/i);
 
-    // agent 参数说明只列已启用的 research / verify / implement / ui-build / ui-review
+    // agent 参数说明只列已启用的 research / verify / implement / ui-review
     expect(props.agent.description).toContain('- research:');
     expect(props.agent.description).toContain('- verify:');
     expect(props.agent.description).toContain('- implement:');
-    expect(props.agent.description).toContain('- ui-build:');
     expect(props.agent.description).toContain('- ui-review:');
     expect(props.agent.description).toContain('Other agents: see delegate_agents.');
     expect(props.agent.description).not.toContain('secret-auditor');
@@ -167,15 +166,14 @@ describe('CosyeeMcp', () => {
 
     // 部分启用 / 全部关闭核心类型
     const onlyVerify = delegateTool(
-      BUILTIN_AGENTS.filter((a) => !['research', 'implement', 'ui-build', 'ui-review'].includes(a.name)),
+      BUILTIN_AGENTS.filter((a) => !['research', 'implement', 'ui-review'].includes(a.name)),
     ).inputSchema.properties.agent.description;
     expect(onlyVerify).not.toContain('- research:');
     expect(onlyVerify).toContain('- verify:');
     expect(onlyVerify).not.toContain('- implement:');
-    expect(onlyVerify).not.toContain('- ui-build:');
     expect(onlyVerify).not.toContain('- ui-review:');
     const noneCore = delegateTool(
-      BUILTIN_AGENTS.filter((a) => !['research', 'verify', 'implement', 'ui-build', 'ui-review'].includes(a.name)),
+      BUILTIN_AGENTS.filter((a) => !['research', 'verify', 'implement', 'ui-review'].includes(a.name)),
     ).inputSchema.properties.agent.description;
     expect(noneCore).toBe(
       'Which agent runs it, by name. Required for a new task (no default); omit when continuing with conversation_id to keep its agent. See delegate_agents for the available agents.',
@@ -564,21 +562,6 @@ describe('DelegateJobs', () => {
       expect(s.calls[2]!.o.prompt).toBe('again');
       s.calls[2]!.finish('done 3');
       await until(() => s.finished.length === 2);
-
-      // 内置 ui-build 自带 cosyee:ui-design；调用方重复传 cosyee:ui-design 时去重，只注入一次
-      write(path.join(root, 'plugin', 'skills', 'ui-design', 'SKILL.md'), '---\ndescription: d\n---\nUI_DESIGN_BODY');
-      const rUi = await s.tool(
-        'delegate',
-        { description: 'ui', prompt: 'UI_TASK', agent: 'ui-build', skills: ['cosyee:ui-design'] },
-        'toolu_4',
-        sig(),
-        skillCtx,
-      );
-      expect(rUi.isError).toBeUndefined();
-      await until(() => s.calls.length === 4);
-      expect(s.calls[3]!.o.prompt.match(/UI_DESIGN_BODY/g)).toHaveLength(1);
-      s.calls[3]!.finish('done ui');
-      await until(() => s.finished.length === 3);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
@@ -1091,14 +1074,10 @@ describe('DelegateJobs', () => {
     const s = setup({ ids });
     const roCtx = makeCtx({ readOnly: true });
 
-    // 计划模式下 implement / ui-build 被拒，动态列出计划模式可用的类型
+    // 计划模式下 implement 被拒，动态列出计划模式可用的类型
     const err1 = await s.tool('delegate', { description: 'd', prompt: 'p', agent: 'implement' }, 'toolu_1', sig(), roCtx);
     expect(err1.isError).toBe(true);
     expect(text(err1)).toBe('Plan mode is read-only: only Explore, Plan, research, verify, ui-review can run now. Exit plan mode to delegate implementation work.');
-
-    const errUiBuild = await s.tool('delegate', { description: 'd', prompt: 'p', agent: 'ui-build' }, 'toolu_ub', sig(), roCtx);
-    expect(errUiBuild.isError).toBe(true);
-    expect(text(errUiBuild)).toContain('Plan mode is read-only');
 
     // 内置 Explore 放行
     const okExplore = await s.tool('delegate', { description: 'd', prompt: 'p', agent: 'Explore' }, 'toolu_2', sig(), roCtx);
