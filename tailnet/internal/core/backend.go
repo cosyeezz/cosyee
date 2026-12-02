@@ -9,7 +9,6 @@ import (
 
 	"tailscale.com/client/local"
 	"tailscale.com/client/tailscale/apitype"
-	_ "tailscale.com/feature/taildrop" // Taildrop：收件暂存在 tsnet 的 Dir/files 下
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tailcfg"
