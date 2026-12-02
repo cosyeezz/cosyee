@@ -1,143 +1,440 @@
-/* 上下文面板「视频」小节 */
+/* 上下文面板「视频」小节：设置卡片 → 平台卡片 → 组件与缓存卡片。
+ * 三张卡片同一套列：标签贴卡片左内边距，值 / 控件贴右内边距；平台行不做整行悬停（行不可点）。
+ * 卡片底色 / 边框与「自我优化」节的概况卡一致；按钮是安静的描边小按钮，只有需要行动的用强调色。
+ * 悬停、按下、滑块等微反馈不随「减少动态效果」关闭。 */
 .cz-vset {
+  --cz-vset-ctl-w: 136px;
+  --cz-vset-ctl-h: 28px;
+  --cz-vset-row-h: 40px;
+  --cz-vset-pad-x: 10px;
+  /* 按钮盒：所有按钮同宽，放得下「重新登录」「确认清空」 */
+  --cz-vset-btn-col: 64px;
+  --cz-vset-use-col: 108px;
+  --cz-vset-card-bg: color-mix(in srgb, var(--text) 3%, transparent);
+  /* 小号次要文字、强调字、警示字：浅色下压深到 4.5:1 以上 */
+  --cz-vset-dim: color-mix(in srgb, var(--text-3) 85%, var(--text));
+  --cz-vset-accent-ink: color-mix(in srgb, var(--accent) 72%, var(--text));
+  --cz-vset-warn-ink: var(--warn);
+  --cz-vset-danger-ink: color-mix(in srgb, var(--danger) 78%, var(--text));
+  --cz-vset-need-bg: color-mix(in srgb, var(--accent) 18%, transparent);
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 16px;
   padding: var(--sp-1) 0 var(--sp-2);
   font-size: var(--fs-sm);
 }
+:root[data-theme="light"] .cz-vset {
+  --cz-vset-dim: color-mix(in srgb, var(--text-3) 78%, var(--text));
+  --cz-vset-warn-ink: color-mix(in srgb, var(--warn) 62%, var(--text));
+  --cz-vset-need-bg: color-mix(in srgb, var(--accent) 14%, transparent);
+}
 .cz-vset__empty { margin: 0; padding: var(--sp-2) 0; color: var(--text-3); font-size: var(--fs-sm); }
+.cz-vset__group { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+
+/* 只给读屏用的补充文字 */
+.cz-vset__sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* ───── 卡片 ───── */
+.cz-vset__card {
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--cz-vset-card-bg);
+}
+.cz-vset__card > * + * { border-top: 1px solid var(--border); }
+
+/* 卡片内的键值行：标签在左，值 / 控件右对齐 */
 .cz-vset__row {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: var(--sp-2);
-  min-height: 28px;
+  min-height: var(--cz-vset-row-h);
   min-width: 0;
+  padding: 0 var(--cz-vset-pad-x);
 }
-.cz-vset__label { flex: none; width: 4.5em; color: var(--text-2); }
-.cz-vset__val { flex: 1; min-width: 0; color: var(--text); font-variant-numeric: tabular-nums; }
+.cz-vset__label { flex: none; color: var(--text-2); white-space: nowrap; }
+.cz-vset__val {
+  flex: 1;
+  min-width: 0;
+  color: var(--text);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+/* 小节标题 */
 .cz-vset__sub {
-  margin-top: var(--sp-2);
-  color: var(--text-3);
-  font-size: var(--fs-xs);
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  padding-inline: 2px;
+  color: var(--cz-vset-dim);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: .06em;
+}
+.cz-vset__sub-meta {
+  /* 罩住卡片内的用量列：与列同宽、左缘对齐进度条起点
+   * （右侧留出 边框 + 内边距 + 按钮列 + 列间距 − 标题自身内边距） */
+  flex: none;
+  width: var(--cz-vset-use-col);
+  margin-right: calc(1px + var(--cz-vset-pad-x) + var(--cz-vset-btn-col) + 10px - 2px);
+  font-weight: 400;
   letter-spacing: .02em;
 }
-.cz-vset__note { margin: 0; color: var(--text-3); font-size: var(--fs-xs); line-height: 1.55; }
+.cz-vset__note { margin: 0; color: var(--cz-vset-dim); font-size: var(--fs-xs); line-height: 1.55; }
 .cz-vset__note.is-error { color: var(--danger); }
 
-/* 分段切换：滑块跟随选中项 */
+/* ───── 分段切换：与输入框同宽同高同圆角，滑块跟随选中项 ───── */
 .cz-vset__seg {
   position: relative;
-  display: inline-grid;
+  flex: none;
+  display: grid;
   grid-template-columns: 1fr 1fr;
+  width: var(--cz-vset-ctl-w);
+  height: var(--cz-vset-ctl-h);
   padding: 2px;
+  box-sizing: border-box;
   border-radius: var(--r-sm);
   background: color-mix(in srgb, var(--text) 6%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text) 4%, transparent);
 }
 .cz-vset__seg button {
   position: relative;
   z-index: 1;
-  padding: 2px 10px;
+  min-width: 0;
+  padding: 0 4px;
   border: 0;
+  border-radius: calc(var(--r-sm) - 2px);
   background: none;
-  color: var(--text-2);
+  color: var(--cz-vset-dim);
   font: inherit;
   font-size: var(--fs-xs);
-  line-height: 20px;
+  line-height: 1;
+  white-space: nowrap;
   cursor: pointer;
-  transition: color 180ms ease;
+  transition: color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
 }
-.cz-vset__seg button.is-on { color: var(--text); }
-.cz-vset__seg button:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; border-radius: var(--r-sm); }
+.cz-vset__seg button:hover:not(.is-on) { color: var(--text); }
+.cz-vset__seg button:active:not(.is-on) { transform: scale(.96); }
+.cz-vset__seg button.is-on { color: var(--text); font-weight: 500; cursor: default; }
+.cz-vset__seg button:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 .cz-vset__seg-thumb {
   position: absolute;
   top: 2px;
   bottom: 2px;
   left: 2px;
   width: calc(50% - 2px);
-  border-radius: calc(var(--r-sm) - 1px);
+  border-radius: calc(var(--r-sm) - 2px);
   background: var(--bg-elev);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, .12), 0 0 0 1px var(--border);
+  box-shadow: 0 1px 2px rgb(0 0 0 / .14), 0 0 0 1px var(--border);
   transition: transform 260ms cubic-bezier(.16, 1, .3, 1);
 }
 .cz-vset__seg-thumb.is-right { transform: translateX(100%); }
+/* 深色下 --bg-elev 与分段底色太接近，滑块再提亮一档 */
+:root[data-theme="dark"] .cz-vset__seg-thumb {
+  background: color-mix(in srgb, var(--text) 11%, var(--bg-elev));
+  box-shadow: 0 1px 2px rgb(0 0 0 / .35), 0 0 0 1px var(--border-strong);
+}
 
+/* 自定义代理地址：与分段控件间隔 8px（行内下留白 6 + 2），下方留 6px 与其它行一致；整行宽，展开时轻微下落 */
 .cz-vset__proxy {
-  padding-left: calc(4.5em + var(--sp-2));
+  padding: 2px var(--cz-vset-pad-x) 6px;
   animation: cz-vset-in 240ms cubic-bezier(.16, 1, .3, 1) both;
 }
+.cz-vset__proxy .cz-vset__note { padding-top: 4px; }
 @keyframes cz-vset-in {
   from { opacity: 0; transform: translateY(-4px); }
   to { opacity: 1; transform: none; }
 }
 
-.cz-vset__input {
-  width: 100%;
-  min-width: 0;
-  height: 26px;
-  padding: 0 8px;
-  border: 1px solid var(--border);
+/* ───── 输入框：数字右对齐，紧贴框内单位 ───── */
+.cz-vset__input,
+.cz-vset__field {
+  box-sizing: border-box;
+  height: var(--cz-vset-ctl-h);
+  border: 1px solid var(--border-strong);
   border-radius: var(--r-sm);
   background: var(--bg-input, transparent);
   color: var(--text);
+  transition: border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
+}
+.cz-vset__input {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  padding: 0 var(--cz-vset-pad-x);
   font: inherit;
   font-size: var(--fs-sm);
-  transition: border-color 160ms ease;
+  font-weight: 500;
 }
-.cz-vset__input:focus { outline: none; border-color: var(--field-focus-border); }
-.cz-vset__input.is-invalid { border-color: var(--danger); animation: cz-vset-shake 300ms cubic-bezier(.36, .07, .19, .97); }
+/* 已填值用正文色中等字重（同数字框），占位符浅灰常规字，一眼分得清 */
+.cz-vset__input::placeholder { color: var(--text-3); font-weight: 400; }
+.cz-vset__field {
+  flex: none;
+  display: flex;
+  align-items: center;
+  width: var(--cz-vset-ctl-w);
+  padding: 0 var(--cz-vset-pad-x);
+  cursor: text;
+}
+.cz-vset__field-input {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.cz-vset__field-input:focus { outline: none; }
+.cz-vset__unit { flex: none; padding-left: 4px; color: var(--cz-vset-dim); font-size: var(--fs-xs); white-space: nowrap; }
+.cz-vset__input:hover:not(:focus),
+.cz-vset__field:hover:not(:focus-within) { border-color: color-mix(in srgb, var(--text) 22%, var(--border-strong)); }
+.cz-vset__input:focus,
+.cz-vset__field:focus-within {
+  outline: none;
+  border-color: var(--field-focus-border);
+  box-shadow: 0 0 0 3px var(--focus-fill);
+}
+.cz-vset__input.is-invalid,
+.cz-vset__field.is-invalid {
+  border-color: var(--danger);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 14%, transparent);
+  animation: cz-vset-shake 300ms cubic-bezier(.36, .07, .19, .97);
+}
 @keyframes cz-vset-shake {
   20%, 60% { transform: translateX(-3px); }
   40%, 80% { transform: translateX(3px); }
 }
-.cz-vset__num { display: inline-flex; align-items: center; gap: 6px; }
-.cz-vset__input--num { width: 56px; text-align: right; font-variant-numeric: tabular-nums; }
-.cz-vset__unit { color: var(--text-3); font-size: var(--fs-xs); }
 
-.cz-vset__platforms { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+/* ───── 平台列表：名称 | 用量（定宽列）| 按钮（定宽列） ───── */
+.cz-vset__platforms { list-style: none; margin: 0; padding: 0; }
 .cz-vset__platform {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
+  grid-template-columns: minmax(0, 1fr) var(--cz-vset-use-col) var(--cz-vset-btn-col);
+  grid-template-areas: "name use btn";
   align-items: center;
-  gap: var(--sp-2);
-  min-height: 28px;
-  padding: 0 4px;
-  margin: 0 -4px;
-  border-radius: var(--r-sm);
-  transition: background-color 160ms ease;
+  column-gap: 10px;
+  row-gap: 5px;
+  min-height: var(--cz-vset-row-h);
+  padding: 0 var(--cz-vset-pad-x);
 }
-.cz-vset__platform:hover { background: var(--bg-hover); }
-.cz-vset__pname { display: inline-flex; align-items: center; gap: 6px; min-width: 0; white-space: nowrap; }
+.cz-vset__platform + .cz-vset__platform { border-top: 1px solid color-mix(in srgb, var(--border) 80%, transparent); }
+.cz-vset__pname { grid-area: name; display: flex; align-items: center; gap: 6px; min-width: 0; }
+.cz-vset__pname-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  font-weight: 500;
+}
+/* 线路属性：纯文字，比登录状态弱一级 */
+.cz-vset__route { flex: none; color: var(--cz-vset-dim); font-size: 11px; white-space: nowrap; }
+/* 登录状态标签：同一形状，只靠色调区分 */
 .cz-vset__tag {
-  padding: 0 5px;
+  flex: none;
+  padding: 0 6px;
   border-radius: 4px;
-  background: color-mix(in srgb, var(--text) 7%, transparent);
-  color: var(--text-3);
-  font-size: 10px;
-  line-height: 16px;
+  font-size: 11px;
+  line-height: 18px;
+  white-space: nowrap;
 }
-.cz-vset__pstate {
-  display: inline-flex;
+.cz-vset__tag.is-ok { background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--cz-vset-accent-ink); }
+.cz-vset__tag.is-no { background: color-mix(in srgb, var(--text) 8%, transparent); color: var(--text-2); }
+
+/* 今日用量：细条 + 数字；用满转警示色 */
+.cz-vset__usage {
+  grid-area: use;
+  position: relative;
+  display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
+  min-width: 0;
+  white-space: nowrap;
+}
+.cz-vset__today { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.cz-vset__bar {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 24px;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--text) 24%, transparent);
+}
+.cz-vset__bar-fill {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: var(--accent);
+  transform-origin: left center;
+  transition: transform 420ms cubic-bezier(.16, 1, .3, 1), background-color 200ms var(--ease);
+}
+.cz-vset__count {
+  flex: none;
+  /* 定宽（按 em，不随加粗变宽），让各行进度条起止对齐 */
+  width: 3.4em;
   color: var(--text-2);
   font-size: var(--fs-xs);
   font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.cz-vset__count-of { color: var(--cz-vset-dim); }
+.cz-vset__platform.is-full .cz-vset__bar-fill { background: var(--warn); }
+.cz-vset__platform.is-full :is(.cz-vset__count, .cz-vset__count-of, .cz-vset__today) { color: var(--cz-vset-warn-ink); font-weight: 600; }
+
+/* 冷却：警示色胶囊，收在用量列内 */
+.cz-vset__cool {
+  grid-area: use;
+  justify-self: start;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: 0 6px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--warn) 10%, transparent);
+  color: var(--cz-vset-warn-ink);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 20px;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
-.cz-vset__platform.is-cooling .cz-vset__pstate { color: var(--warn); }
-.cz-vset__login { color: var(--text-3); }
-.cz-vset__login.is-ok { color: var(--accent); }
+.cz-vset__cool svg { flex: none; }
 
-.cz-vset__comps { display: inline-flex; gap: var(--sp-3); }
-.cz-vset__comp { display: inline-flex; align-items: center; gap: 6px; color: var(--text-2); }
-.cz-vset__dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--text-3);
-  transition: background-color 240ms ease, box-shadow 240ms ease;
+/* 卡片脚注 */
+.cz-vset__foot {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0;
+  padding: 7px var(--cz-vset-pad-x) 8px;
+  background: color-mix(in srgb, var(--text) 2%, transparent);
+  color: var(--cz-vset-dim);
+  font-size: 11px;
+  line-height: 1.55;
 }
-.cz-vset__comp.is-ok .cz-vset__dot { background: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent); }
+.cz-vset__foot svg { flex: none; margin-top: 2.5px; }
 
-.cz-ctx__link.is-danger { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); }
+/* ───── 组件：状态胶囊（不可点，就绪带勾，未安装写明文字） ───── */
+.cz-vset__comps { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; min-width: 0; }
+.cz-vset__comp {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+  cursor: default;
+}
+.cz-vset__comp svg { flex: none; margin-left: -2px; }
+/* 缺组件：淡警示底 + 警示字 + 警示图标（无边框，不像按钮） */
+.cz-vset__comp:not(.is-ok) { background: color-mix(in srgb, var(--warn) 10%, transparent); color: var(--cz-vset-warn-ink); }
+.cz-vset__comp-state { font-size: 11px; font-weight: 500; }
+.cz-vset__comp-state::before { content: "·"; margin-right: 4px; font-weight: 400; }
+.cz-vset__comp.is-ok {
+  background: color-mix(in srgb, var(--dot-running) 12%, transparent);
+  color: var(--text);
+}
+.cz-vset__comp.is-ok svg { color: var(--dot-running); }
+
+/* ───── 小按钮（登录 / 清空）：常规字重、透明底；需要行动的用强调色，已登录的用幽灵按钮 ───── */
+.cz-vset__btn {
+  grid-area: btn;
+  justify-self: stretch;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  /* 同一个按钮盒：宽度固定，文字切换（清空 → 确认清空）不推动左边的值 */
+  width: var(--cz-vset-btn-col);
+  height: 24px;
+  box-sizing: border-box;
+  padding: 0 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--fs-xs);
+  font-weight: 400;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+}
+.cz-vset__btn:hover:not(:disabled) { background: color-mix(in srgb, var(--text) 6%, transparent); border-color: color-mix(in srgb, var(--text) 22%, var(--border-strong)); color: var(--text); }
+.cz-vset__btn:active:not(:disabled) { transform: scale(.96); }
+.cz-vset__btn:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+.cz-vset__btn:disabled { color: var(--cz-vset-dim); cursor: default; opacity: .7; }
+.cz-vset__btn.is-ghost { border-color: transparent; color: var(--cz-vset-dim); }
+.cz-vset__btn.is-ghost:hover:not(:disabled) { border-color: transparent; }
+.cz-vset__btn.is-need {
+  border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+  background: var(--cz-vset-need-bg);
+  color: var(--cz-vset-accent-ink);
+  font-weight: 500;
+}
+.cz-vset__btn.is-need:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--accent) 65%, transparent);
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  color: var(--cz-vset-accent-ink);
+}
+.cz-vset__btn.is-danger {
+  border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+  background: color-mix(in srgb, var(--danger) 8%, transparent);
+  color: var(--cz-vset-danger-ink);
+}
+.cz-vset__btn.is-danger:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 13%, transparent); color: var(--cz-vset-danger-ink); }
+
+/* 面板不够宽（< 352px）时平台行排成两行：名称 / 用量在左，按钮在右居中；用量条保留，「今日」写出来 */
+@container cz-ctx (max-width: 351px) {
+  .cz-vset__platform {
+    grid-template-columns: minmax(0, 1fr) var(--cz-vset-btn-col);
+    grid-template-areas: "name btn" "use btn";
+    padding-block: 8px;
+  }
+  .cz-vset__usage { justify-self: stretch; }
+  .cz-vset__usage .cz-vset__today { position: static; height: auto; overflow: visible; clip-path: none; order: -2; flex: none; width: 2.2em; white-space: nowrap; color: var(--cz-vset-dim); font-size: var(--fs-xs); }
+  /* 数字占固定宽度（等宽数字），各行进度条起止点对齐 */
+  .cz-vset__usage .cz-vset__count { order: -1; flex: none; margin-left: -4px; text-align: left; }
+  .cz-vset__bar { flex: 0 1 72px; }
+  .cz-vset__cool { justify-self: start; }
+  .cz-vset__sub-meta { display: none; }
+}
+
+/* 很窄（< 270px）：设置控件收窄，标签不被挤 */
+@container cz-ctx (max-width: 269px) {
+  .cz-vset { --cz-vset-ctl-w: 118px; }
+}
+
+/* 触屏：控件按手指尺寸放大 */
+@media (hover: none), (pointer: coarse) {
+  .cz-vset { --cz-vset-ctl-h: 36px; --cz-vset-row-h: 48px; }
+  .cz-vset__btn { height: 32px; }
+  /* 16px：iOS 聚焦输入框时不自动放大页面 */
+  .cz-vset__input, .cz-vset__field-input { font-size: 16px; }
+}
