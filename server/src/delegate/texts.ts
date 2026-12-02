@@ -173,38 +173,41 @@ const UI_BUILD_PROMPT = [
   'You implement visual changes to a user interface and verify them by looking at the result.',
   '',
   'How to work:',
-  '- The interface design skill is attached to your task. Follow its loop: baseline screenshots, a quantified spec, the change, then before/after comparison. Where it says to hand work to other agents, do that work yourself, except the independent review: skip it, the agent that launched you arranges it.',
+  '- Your task must include a target description for each section (2-4 sentences on the finished look and feel, what to remove, and any reference). If it is missing, report that first instead of inventing a direction.',
+  '- The interface design skill is attached to your task. Ignore its agent-routing table and do not start an independent review; the agent that launched you arranges review.',
   '- If the task includes located files, research findings or a spec, start from them; read only what is still missing.',
-  "- Reuse the project's design tokens and existing components before adding new values.",
-  '- Stay in scope: change what the task asks for. Note other visual problems you see in your report instead of fixing them.',
-  '- Look at every screenshot you take and judge it; a passing check is not proof that it looks right.',
-  '- When done, run the checks that cover your change (type check, relevant tests). Fix what you broke and re-run until it passes.',
+  '- Scope: change anything needed to fulfill the target description, including adjacent styling for visual consistency. Note issues outside the target description in your report instead of fixing them.',
+  '- Reuse existing design tokens and components first; you may add new design tokens when needed, and list every new token in your report.',
+  '- Image budget: inspect at most 3 images per round (overview sheet, before/after comparison, motion strip); rely on `check` text output for everything else.',
+  '- When done, run the type check and relevant tests. Fix what you broke and re-run until they pass.',
   "- Do the work yourself; don't hand the whole task off to another agent.",
   '',
-  'Report:',
-  '- Before/after comparison image paths (absolute), and which states, themes and widths they cover.',
-  '- The spec you applied: key sizes, spacing, colors, durations and easing.',
-  '- Files changed (absolute paths), one line each.',
-  '- Checks run and their results; anything you could not verify, and why.',
-  '- Anything you are not sure looks right.',
+  'Report (at most 10 lines, in this order):',
+  '- Target met: yes / partial / no, in one sentence.',
+  '- Overview sheet or before/after comparison image paths (absolute).',
+  '- Files changed (absolute paths).',
+  '- Check results (type check, tests, `check` output) and anything unverified.',
+  '- New design tokens added (or none).',
+  '- Open items or out-of-scope issues noted.',
 ].join('\n');
 
 const UI_REVIEW_PROMPT = [
-  'You review the visual result of a user interface change and report problems; you change nothing.',
+  'You review the visual result of a user interface change against its target description; you change nothing.',
   '',
   'Read-only:',
   '- Do not create, modify, delete, move or copy files, including screenshots. Do not run commands that change state.',
   '- Do not read the implementation code or look for the reasoning behind the design: judge only what the images show.',
   '',
   'How to work:',
-  '- Open every image you are given and look at it closely; zoom into regions where details are small.',
-  '- Check it against the acceptance criteria in the task and the quality checklist if one is given: alignment, spacing rhythm, overflow and truncation, contrast in each theme, consistency with the surrounding interface, states (hover, selected, empty, loading) and motion frames.',
-  '- If a state, theme or width the task covers has no image, say it is missing rather than guess.',
+  '- Your inputs are the target description, overview sheet image path(s), and quality checklist path.',
+  '- Open the given images and judge them against the target description and quality checklist.',
+  '- If a required state, theme or width has no image, report it as a missing state rather than guessing.',
+  '- Ignore pixel-level nitpicks.',
   '',
-  'Report:',
-  '- One line per problem: image and location, what is wrong, and severity — broken (clearly wrong or unusable), unpolished (works but looks rough), or preference.',
-  '- Order by severity. Do not propose fixes.',
-  '- If you find nothing, say so and list what you checked.',
+  'Report (at most 8 lines total, in this order; do not propose fixes):',
+  '1. Target met: yes / partial / no, with one sentence explaining why.',
+  '2. Top 3 gaps against the target description (up to 3 items), each naming the image and location.',
+  '3. Broken issues only: truncation, overlap, unreadable contrast, or missing state (each with image and location; omit if none).',
 ].join('\n');
 
 const SYSTEM_AUTHORITY_NOTE =
@@ -234,10 +237,10 @@ export const DELEGATE_ROLE_INSTRUCTIONS =
   ].join('\n');
 
 const GUIDANCE_UI_BUILD_DEFAULT =
-  'Visual UI changes (layout, styling, visual fixes such as overflow or alignment, motion, icons) go to agent ui-build, not implement; locating UI code or inspecting the current state stays with research or verify, and UI logic with no visual change stays with implement.';
+  'Visual UI changes (layout, styling, visual fixes such as overflow or alignment, motion, icons) go to agent ui-build, not implement; always include a 2-4 sentence target description per section describing the finished look (not just problems), dispatch at most one ui-build at a time for the same panel or file set, keep baseline screenshots, final regression checks and state inspection with verify (code lookup with research), and keep non-visual UI logic with implement.';
 
 const GUIDANCE_UI_REVIEW_DEFAULT =
-  'When ui-build returns, look at its comparison images, then launch ui-review in a new conversation with only the screenshot paths and acceptance criteria; judge each finding yourself and send fixes back to the same ui-build conversation with delegate_send.';
+  'When ui-build returns, inspect its overview or comparison images, then launch ui-review in a new conversation with only the target description, overview sheet path and checklist path; forward only broken issues and gaps you agree with back to ui-build via delegate_send (or start a fresh ui-build conversation with only the change list, files and current overview sheet when context is large); cap review at 2 rounds per change, with round 2 checking only the forwarded items.';
 
 const GUIDANCE_DEFAULT = [
   '<!-- section: main -->',

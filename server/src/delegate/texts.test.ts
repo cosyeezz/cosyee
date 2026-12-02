@@ -135,9 +135,9 @@ describe('委派指引', () => {
 
   it('ui-build 与 ui-review 启用组合：拼在 routing 句后，单行；核心全关且 ui-build 开时仍输出；仅开 ui-review 不输出', () => {
     const uiBuildText =
-      'Visual UI changes (layout, styling, visual fixes such as overflow or alignment, motion, icons) go to agent ui-build, not implement; locating UI code or inspecting the current state stays with research or verify, and UI logic with no visual change stays with implement.';
+      'Visual UI changes (layout, styling, visual fixes such as overflow or alignment, motion, icons) go to agent ui-build, not implement; always include a 2-4 sentence target description per section describing the finished look (not just problems), dispatch at most one ui-build at a time for the same panel or file set, keep baseline screenshots, final regression checks and state inspection with verify (code lookup with research), and keep non-visual UI logic with implement.';
     const uiReviewText =
-      'When ui-build returns, look at its comparison images, then launch ui-review in a new conversation with only the screenshot paths and acceptance criteria; judge each finding yourself and send fixes back to the same ui-build conversation with delegate_send.';
+      'When ui-build returns, inspect its overview or comparison images, then launch ui-review in a new conversation with only the target description, overview sheet path and checklist path; forward only broken issues and gaps you agree with back to ui-build via delegate_send (or start a fresh ui-build conversation with only the change list, files and current overview sheet when context is large); cap review at 2 rounds per change, with round 2 checking only the forwarded items.';
     const tpl = FACTORY_TEXTS['prompts/guidance.md']!;
 
     const corePlusBuild = renderGuidance(tpl, new Set(['research', 'verify', 'implement', 'ui-build']), { reportIssue: false });

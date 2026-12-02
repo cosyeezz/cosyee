@@ -109,7 +109,7 @@ export const BUILTIN_AGENTS: DelegateAgent[] = [
   {
     name: 'ui-build',
     description:
-      'Implements visual UI changes — layout, styling, visual fixes (overflow, alignment, theming), motion, icons — and checks them with before/after screenshots. Not for locating UI code or inspecting the current state (research / verify), or UI logic with no visual change (implement).',
+      'Implements visual UI changes — layout, styling, visual fixes (overflow, alignment, theming), motion, icons — from a per-section target description, verified with overview or comparison screenshots and checks. Not for baseline/regression runs or state inspection (verify), code lookup (research), or non-visual UI logic (implement).',
     get prompt() {
       return agentPromptText('ui-build');
     },
@@ -121,7 +121,7 @@ export const BUILTIN_AGENTS: DelegateAgent[] = [
   {
     name: 'ui-review',
     description:
-      'Read-only visual review in a fresh conversation: given screenshot paths and acceptance criteria, lists visual defects with location and severity. Use after a UI change, before delivering. Does not take screenshots, read the implementation or fix anything.',
+      'Read-only visual review in a fresh conversation: given a target description, overview sheet path and quality checklist, reports target verdict, top 3 gaps and broken issues. Use after a UI change, before delivering. Does not take screenshots, read the implementation or fix anything.',
     get prompt() {
       return agentPromptText('ui-review');
     },
