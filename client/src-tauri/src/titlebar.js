@@ -222,6 +222,7 @@
     check: '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
     copy: '<rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 8.5V6.5a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"/>',
     globe: '<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.6 2.4 3.9 5.2 3.9 8.5s-1.3 6.1-3.9 8.5c-2.6-2.4-3.9-5.2-3.9-8.5S9.4 5.9 12 3.5z"/>',
+    github: '<path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 3.5c-.3 1.15-.3 2.35 0 3.5A5.4 5.4 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4"/><path d="M9 18c-4.51 2-5-2-7-2"/>',
     twofa: '<path d="M12 3.2 5.2 6v5.2c0 4.5 2.9 7.8 6.8 9.3 3.9-1.5 6.8-4.8 6.8-9.3V6z"/><circle cx="12" cy="10" r="2"/><path d="M12 12v4.2M12 14.5h1.8"/>',
     checkin: '<rect x="3.75" y="5.25" width="16.5" height="15" rx="2.7"/><path d="M8.25 3.15v3.75M15.75 3.15v3.75M3.75 10.5h16.5"/><path d="M8.7 15.3l2.25 2.25 4.35-4.5"/>',
     tailnet: '<circle cx="12" cy="5.4" r="2.4"/><circle cx="5.4" cy="18" r="2.4"/><circle cx="18.6" cy="18" r="2.4"/><path d="M10.8 7.5l-4.2 8.25M13.2 7.5l4.2 8.25M7.8 18h8.4"/>',
@@ -363,6 +364,7 @@
       html += '<div class="tools" hidden>'
         + '<button class="ib" id="t" aria-label="两步验证" aria-pressed="false" title="两步验证">' + icon('twofa') + '</button>'
         + '<button class="ib" id="b" aria-label="内置浏览器" aria-pressed="false" title="内置浏览器 ' + BROWSER_KEY + '">' + icon('globe') + '</button>'
+        + '<button class="ib" id="g" aria-label="GitHub" title="GitHub 项目主页">' + icon('github') + '</button>'
         + '<button class="ib" id="k" aria-label="每日签到" aria-pressed="false" title="每日签到" hidden>' + icon('checkin') + '<span class="dot" hidden></span></button>'
         + '<button class="ib" id="n" aria-label="Tailscale" aria-pressed="false" title="Tailscale" hidden>' + icon('tailnet') + '</button>'
         + '<button class="ib" id="f" aria-label="文件传输" aria-pressed="false" title="文件传输" hidden>' + icon('transfer') + '</button>'
@@ -413,6 +415,15 @@
       window.addEventListener('cosyee:browser-state', function (e) {
         browserBtn.setAttribute('aria-pressed', String(!!(e.detail && e.detail.open)));
       });
+    }
+    // GitHub（g）：在内置浏览器面板打开项目主页（页面收下 cosyee:browser-open），没人收下时用系统浏览器
+    var githubBtn = root.getElementById('g');
+    if (githubBtn) {
+      githubBtn.onclick = function () {
+        var url = 'https://github.com/cosyeezz/cosyee';
+        var ev = new CustomEvent('cosyee:browser-open', { detail: { url: url }, cancelable: true });
+        if (window.dispatchEvent(ev) && typeof window.__cosyeeOpenExternal === 'function') window.__cosyeeOpenExternal(url);
+      };
     }
     var checkinBtn = root.getElementById('k');
     var toolboxBtn = root.getElementById('x');

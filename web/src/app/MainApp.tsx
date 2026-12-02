@@ -46,7 +46,10 @@ import { ImageViewer } from '../ui/files/ImageViewer';
 import { BrowserPanel } from '../ui/browser/BrowserPanel';
 import { TerminalPanel } from '../ui/terminal/TerminalPanel';
 import { isBrowserToggle } from '../ui/browser/input';
-import { BROWSER_OPEN_EVENT, type BrowserLink, type BrowserOpenDetail } from '../ui/browser/links';
+import { BROWSER_OPEN_EVENT, openExternal, openInPanel, type BrowserLink, type BrowserOpenDetail } from '../ui/browser/links';
+
+/** 顶栏 GitHub 图标打开的项目主页（桌面端标题栏 client/src-tauri/src/titlebar.js 里有同一地址） */
+const GITHUB_URL = 'https://github.com/cosyeezz/cosyee';
 import { ALIVE_MS, browserWindowBridge, openChannel, parseMessage, popoutUrl } from '../ui/browser/popout';
 import { Icon } from '../ui/icons/Icon';
 import { PickerDialog, type PickerMode } from '../ui/files/PickerDialog';
@@ -2027,6 +2030,17 @@ export function MainApp() {
                 <Icon name="globe" size={18} />
               </button>
             )}
+            <button
+              type="button"
+              className="cz-shell__expand"
+              onClick={() => {
+                if (!openInPanel(GITHUB_URL)) void openExternal(GITHUB_URL);
+              }}
+              title="GitHub 项目主页"
+              aria-label="GitHub"
+            >
+              <Icon name="github" size={18} />
+            </button>
             {toolPlacement.checkin && (
               <button
                 type="button"
