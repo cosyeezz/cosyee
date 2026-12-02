@@ -22,6 +22,7 @@ import { EvolveSection } from '../evolve/EvolveSection';
 import { VideoSection } from '../video/VideoSection';
 import { SpeechSection } from '../speech/SpeechSection';
 import { toolInfo } from './toolCatalog';
+import { isLockedTool } from '@cosyee/shared';
 import { COSYEE_TOOL_PREFIX, isCosyeeTool } from '../../core/reducer/util';
 import {
   callsOf, COSYEE_MCP_SERVER, DELEGATE_TOOL, delegateAuxItems, groupToolRows, skillCallCounts, skillCallsOf, toolCallCounts, toolLabel, toolRows, totalCallsOf, totalSkillCallsOf,
@@ -1783,6 +1784,9 @@ function ToolItem({
   const isDeferred = loadEntry ? loadEntry.load === 'deferred' : !!tokens?.deferred;
   const isLoaded = tool.enabled && isDeferred && (loadEntry?.loaded === true || tokens?.loaded === true);
   const isEstimated = tokens?.estimated === true;
+  // 锁定的必需工具：不能停用（万一旧配置里是停用状态，仍允许点击重新启用）
+  const locked = isLockedTool(tool.name) && tool.enabled;
+  const canToggle = !!onToggle && !locked;
   const tipTokText =
     tok === null
       ? null
@@ -1794,9 +1798,9 @@ function ToolItem({
           ? `约 ${tok.toLocaleString()} token（按定义长度从 CLI 合计中分摊的估算）`
           : `占 ${formatTokens(tok)} token`;
   const state = tool.enabled
-    ? isLoaded ? '启用，本会话已加载' : '启用'
+    ? `${isLoaded ? '启用，本会话已加载' : '启用'}${locked ? '，已锁定' : ''}`
     : isInactive ? '已停用，压缩后释放' : '已停用';
-  const hint = [onToggle && `点击${tool.enabled ? '停用' : '启用'}`, onOpen && '右键或长按查看详情与调用记录'].filter(Boolean).join('，');
+  const hint = [canToggle && `点击${tool.enabled ? '停用' : '启用'}`, onOpen && '右键或长按查看详情与调用记录'].filter(Boolean).join('，');
   const press = useLongPress((el) => {
     tip.hide();
     onOpen?.(tool.name, el);
@@ -1808,6 +1812,7 @@ function ToolItem({
       <div className='cz-ctx__tip-row'>
         <span className='cz-ctx__tip-k'>当前</span>
         <span className={`cz-ctx__tip-mode is-${tool.enabled ? 'on' : 'off'}`}>{tool.enabled ? '启用' : '已停用'}</span>
+        {locked && <span className='cz-ctx__tool-tag is-locked'>已锁定</span>}
         {isInactive && <span className='cz-ctx__tool-tag is-inactive'>已停用，压缩后释放</span>}
         {!isInactive && isLoaded && <span className='cz-ctx__tool-tag'>已加载</span>}
         {tipTokText && <span className='cz-ctx__tip-tok'>{tipTokText}</span>}
@@ -1830,7 +1835,9 @@ function ToolItem({
       <div className='cz-ctx__tip-row'>
         <span className='cz-ctx__tip-k'>停用</span>
         <span className='cz-ctx__tip-why'>
-          {info?.core ? '核心工具，停用后模型多数任务都做不了，不建议停用。' : (info?.note ?? '停用后当前会话立即拦截调用，新会话里模型看不到它。')}
+          {locked
+            ? '必需工具，已锁定：少了它模型就干不了活，不能停用。'
+            : info?.core ? '核心工具，停用后模型多数任务都做不了，不建议停用。' : (info?.note ?? '停用后当前会话立即拦截调用，新会话里模型看不到它。')}
         </span>
       </div>
       {hint && <div className='cz-ctx__tip-hint'>{hint}</div>}
@@ -1841,16 +1848,16 @@ function ToolItem({
       <button
         ref={tip.ref}
         type="button"
-        className={`cz-ctx__tchip cz-spot${tool.enabled ? ' is-on' : ' is-off'}${isLoaded ? ' is-loaded' : ''}${isInactive ? ' is-inactive' : ''}`}
+        className={`cz-ctx__tchip cz-spot${tool.enabled ? ' is-on' : ' is-off'}${isLoaded ? ' is-loaded' : ''}${isInactive ? ' is-inactive' : ''}${locked ? ' is-locked' : ''}`}
         data-tool={tool.name}
         aria-pressed={tool.enabled}
         aria-label={`${label}，${state}`}
-        aria-disabled={onToggle ? undefined : true}
+        aria-disabled={canToggle ? undefined : true}
         onClick={() => {
           if (press.consumeClick()) return;
-          if (!onToggle) return;
+          if (!canToggle) return;
           tip.hide();
-          onToggle(tool.name, !tool.enabled);
+          onToggle!(tool.name, !tool.enabled);
         }}
         onContextMenu={(e) => {
           if (!onOpen) return;
@@ -1864,6 +1871,7 @@ function ToolItem({
       >
         {(tool.enabled || isInactive) && <span className="cz-ctx__tchip-dot" aria-hidden="true" />}
         <span className="cz-ctx__tchip-name">{label}</span>
+        {locked && <Icon name="lock" size={11} className="cz-ctx__tchip-lock" />}
       </button>
       {tip.node}
     </>

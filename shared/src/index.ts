@@ -17,3 +17,4 @@ export * from './contextUsage.ts';
 export * from './evolve.ts';
 export * from './tailnet.ts';
 export * from './transfer.ts';
+export * from './lockedTools.ts';

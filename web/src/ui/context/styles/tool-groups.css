@@ -174,6 +174,18 @@
   background: var(--cz-ctx-ok);
 }
 .cz-ctx__tchip.is-inactive .cz-ctx__tchip-dot { background: var(--warn); }
+/* 锁定的必需工具：名字后跟一枚淡色小锁，按下不缩放（不能停用） */
+.cz-ctx__tchip.is-locked { padding-right: 9px; }
+.cz-ctx__tchip-lock {
+  flex: none;
+  margin-left: -1px;
+  color: var(--text-3);
+  opacity: .75;
+}
+.cz-ctx__tool-tag.is-locked {
+  background: color-mix(in srgb, var(--text-3) 16%, transparent);
+  color: var(--text-2);
+}
 /* 懒加载里已加载：状态点外一圈缓慢呼吸的光晕 */
 .cz-ctx__tchip.is-loaded .cz-ctx__tchip-dot::after {
   content: '';

@@ -770,7 +770,7 @@ describe('ContextPanel 工具', () => {
     expect(groupTitles).toEqual(['常驻', '懒加载', '未确定']);
     expect(rowLabels(el)).toEqual(['Bash', 'Glob', 'Read', 'WebFetch', 'Notebook']);
     expect(toggles(el).map((b) => b.getAttribute('aria-pressed'))).toEqual(['true', 'true', 'true', 'false', 'false']);
-    expect(toggles(el).map((b) => b.getAttribute('aria-label'))).toEqual(['Bash，启用', 'Glob，启用', 'Read，启用', 'WebFetch，已停用', 'Notebook，已停用']);
+    expect(toggles(el).map((b) => b.getAttribute('aria-label'))).toEqual(['Bash，启用，已锁定', 'Glob，启用，已锁定', 'Read，启用，已锁定', 'WebFetch，已停用', 'Notebook，已停用']);
     expect(el.querySelector('.cz-ctx__tchip.is-off .cz-ctx__tchip-name')?.textContent).toBe('WebFetch');
     // 启用芯片带状态点，停用的没有
     expect(toggles(el).map((b) => !!b.querySelector('.cz-ctx__tchip-dot'))).toEqual([true, true, true, false, false]);
@@ -867,7 +867,7 @@ describe('ContextPanel 工具', () => {
     expect(rowOf('Bash').querySelector('.cz-ctx__item-tokens')).toBeNull();
     expect(rowOf('WebFetch').querySelector('.cz-ctx__tool-tag')).toBeNull();
     expect(rowOf('WebFetch').classList.contains('is-loaded')).toBe(true);
-    expect(rowOf('WebFetch').getAttribute('aria-label')).toBe('WebFetch，启用，本会话已加载');
+    expect(rowOf('WebFetch').getAttribute('aria-label')).toBe('WebFetch，启用，本会话已加载，已锁定');
     expect(rowOf('Bash').classList.contains('is-loaded')).toBe(false);
 
     // 每行（含分组头）派发 mouseover(relatedTarget: document.body) 都能显示 .cz-ctx__tip
@@ -963,9 +963,9 @@ describe('ContextPanel 工具', () => {
     try {
       const onOpenTool = vi.fn();
       const onToolToggle = vi.fn();
-      const el = mountTools({ onOpenTool, onToolToggle });
+      const el = mountTools({ onOpenTool, onToolToggle, tools: [...INIT, 'NotebookEdit'] });
       openFold(el, '工具');
-      const chip = toggles(el)[0]!;
+      const chip = toggles(el).find((b) => b.dataset.tool === 'NotebookEdit')!;
       // jsdom 没有原生 PointerEvent：用 MouseEvent 补 pointerType / isPrimary
       const ptr = (type: string, x: number, y: number, pointerType = 'touch') => {
         const ev = new MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y });
@@ -987,7 +987,7 @@ describe('ContextPanel 工具', () => {
       ptr('pointerdown', 10, 10);
       act(() => { vi.advanceTimersByTime(500); });
       expect(onOpenTool).toHaveBeenCalledTimes(1);
-      expect(onOpenTool).toHaveBeenLastCalledWith('Bash', chip);
+      expect(onOpenTool).toHaveBeenLastCalledWith('NotebookEdit', chip);
       // 系统长按带出的 contextmenu 不重复打开
       act(() => { chip.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })); });
       ptr('pointerup', 10, 10);
@@ -1024,16 +1024,45 @@ describe('ContextPanel 工具', () => {
 
   it('点芯片回调 onToolToggle(名字, 目标状态)；不传回调时芯片 aria-disabled 且点击无效', () => {
     const onToolToggle = vi.fn();
-    const el = mountTools({ onToolToggle });
+    const el = mountTools({ onToolToggle, tools: [...INIT, 'NotebookEdit'] });
     openFold(el, '工具');
-    click(toggles(el)[1]);
-    expect(onToolToggle).toHaveBeenLastCalledWith('Glob', false);
-    click(toggles(el)[3]);
+    const chipOf = (name: string) => toggles(el).find((b) => b.dataset.tool === name)!;
+    click(chipOf('NotebookEdit'));
+    expect(onToolToggle).toHaveBeenLastCalledWith('NotebookEdit', false);
+    click(chipOf('WebFetch'));
     expect(onToolToggle).toHaveBeenLastCalledWith('WebFetch', true);
     expect(onToolToggle).toHaveBeenCalledTimes(2);
-    act(() => root!.render(<ContextPanel usage={mockContextUsage} loading={false} onRefresh={() => undefined} onCompact={() => undefined} tools={INIT} />));
+    act(() => root!.render(<ContextPanel usage={mockContextUsage} loading={false} onRefresh={() => undefined} onCompact={() => undefined} tools={[...INIT, 'NotebookEdit']} />));
     for (const b of toggles(el)) expect(b.getAttribute('aria-disabled')).toBe('true');
-    click(toggles(el)[0]);
+    click(chipOf('NotebookEdit'));
+    expect(onToolToggle).toHaveBeenCalledTimes(2);
+  });
+
+  it('锁定工具芯片带 is-locked 与 aria-disabled 且点击不切换；停用状态的锁定工具点击仍可重新启用', () => {
+    const onToolToggle = vi.fn();
+    const el = mountTools({ onToolToggle, tools: ['Bash', 'NotebookEdit'] });
+    openFold(el, '工具');
+    const chipOf = (name: string) => toggles(el).find((b) => b.dataset.tool === name)!;
+
+    const bash = chipOf('Bash');
+    expect(bash.classList.contains('is-locked')).toBe(true);
+    expect(bash.getAttribute('aria-disabled')).toBe('true');
+    expect(bash.querySelector('.cz-ctx__tchip-lock')).not.toBeNull();
+    click(bash);
+    expect(onToolToggle).not.toHaveBeenCalled();
+
+    const nb = chipOf('NotebookEdit');
+    expect(nb.classList.contains('is-locked')).toBe(false);
+    expect(nb.getAttribute('aria-disabled')).toBeNull();
+    click(nb);
+    expect(onToolToggle).toHaveBeenLastCalledWith('NotebookEdit', false);
+
+    const wf = chipOf('WebFetch');
+    expect(wf.classList.contains('is-off')).toBe(true);
+    expect(wf.classList.contains('is-locked')).toBe(false);
+    expect(wf.getAttribute('aria-disabled')).toBeNull();
+    click(wf);
+    expect(onToolToggle).toHaveBeenLastCalledWith('WebFetch', true);
     expect(onToolToggle).toHaveBeenCalledTimes(2);
   });
 
@@ -1060,7 +1089,8 @@ describe('ContextPanel 工具', () => {
         return text;
       };
       expect(hover('Bash')).toContain('shell 命令');
-      expect(hover('Bash')).toContain('不建议停用');
+      expect(hover('Bash')).toContain('已锁定');
+      expect(hover('Bash')).toContain('不能停用');
       expect(hover('WebFetch')).toContain('已停用');
     } finally {
       vi.useRealTimers();

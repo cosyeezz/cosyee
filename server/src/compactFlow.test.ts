@@ -83,7 +83,7 @@ process.stdin.on('data', (d) => {
     const uuid = m.uuid || '';
     fs.appendFileSync(process.env.FAKE_LOG, 'USER ' + pid + ' ' + JSON.stringify({ uuid, text }) + '\n');
 
-    out({ type: 'system', subtype: 'init', tools: ['Bash', 'Read', 'WebFetch', 'mcp__cosyee__request_compaction'] });
+    out({ type: 'system', subtype: 'init', tools: ['Bash', 'Read', 'NotebookEdit', 'mcp__cosyee__request_compaction'] });
 
     if (text.startsWith('/compact')) {
       const mode = process.env.FAKE_COMPACT_MODE || 'ok';
@@ -564,7 +564,7 @@ describe('动态压缩流水线（Step 6）', () => {
       runners: Map<string, Runner>;
     };
 
-    // 先跑一轮让进程启动并拿到 init.tools（含 WebFetch）
+    // 先跑一轮让进程启动并拿到 init.tools（含 NotebookEdit）
     env.manager.handle(env.client, {
       t: 'send',
       sessionId: sid,
@@ -580,9 +580,9 @@ describe('动态压缩流水线（Step 6）', () => {
     expect(env.spawnLogs()).toHaveLength(1);
     const firstPid = env.spawnLogs()[0]!.pid;
 
-    // 实时停用 WebFetch → runner.resetPending = true，liveChangedAt = env.now
+    // 实时停用 NotebookEdit → runner.resetPending = true，liveChangedAt = env.now
     env.now += 1000;
-    await env.manager.applyToolProfile({ tools: { WebFetch: false } }, 'live', sid, env.cwd);
+    await env.manager.applyToolProfile({ tools: { NotebookEdit: false } }, 'live', sid, env.cwd);
     expect(mgr.runners.get(sid)?.resetPending).toBe(true);
 
     // 喂入高用量（即使 TTL 未过期，resetPending=true 也会触发发送前压缩）
@@ -600,7 +600,7 @@ describe('动态压缩流水线（Step 6）', () => {
       id: randomUUID(),
     });
 
-    // 预期：老进程跑 /compact → 重建出第二个进程（--resume + deny 含 WebFetch）→ 新进程跑「压缩并重建后执行」
+    // 预期：老进程跑 /compact → 重建出第二个进程（--resume + deny 含 NotebookEdit）→ 新进程跑「压缩并重建后执行」
     await vi.waitFor(() => {
       expect(env.userLogs().map((u) => u.text)).toEqual(['hello', '/compact', '压缩并重建后执行']);
     }, { timeout: 10_000 });
@@ -612,7 +612,7 @@ describe('动态压缩流水线（Step 6）', () => {
     const settingsIdx = second.argv.indexOf('--settings');
     expect(settingsIdx).toBeGreaterThan(-1);
     const settings = JSON.parse(second.argv[settingsIdx + 1]!) as { permissions?: { deny?: string[] } };
-    expect(settings.permissions?.deny).toContain('WebFetch');
+    expect(settings.permissions?.deny).toContain('NotebookEdit');
 
     // /compact 在第一个进程执行，暂存消息在重建后的第二个进程执行
     expect(env.userLogs()[1]!.pid).toBe(firstPid);

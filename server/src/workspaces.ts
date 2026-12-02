@@ -1,7 +1,7 @@
 // 工作空间列表与持久化：~/.cosyee/state.json = { workspaces, current, unread }，原子写。
 import fs from 'node:fs';
 import path from 'node:path';
-import { DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SUBAGENTS, DEFAULT_VIDEO_SETTINGS, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SUBAGENT_MODES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountMode, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type ModelAlias, type ReplyMap, type SessionConfig, type SkillMode, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentTypeOverrides, type ToolProfile, type VideoSettings, type Workspace } from '@cosyee/shared';
+import { isLockedTool, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SUBAGENTS, DEFAULT_VIDEO_SETTINGS, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SUBAGENT_MODES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountMode, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type ModelAlias, type ReplyMap, type SessionConfig, type SkillMode, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentTypeOverrides, type ToolProfile, type VideoSettings, type Workspace } from '@cosyee/shared';
 import { readApiConfig } from './accounts/api-config.js';
 import { cosyeeHome, isSafeId, normalizeDir, pathKey } from './paths.js';
 import { sanitizeReplies } from './replies.js';
@@ -542,7 +542,7 @@ function sanitize(raw: unknown): PersistedState {
   s.replies = sanitizeReplies(o.replies);
   if (Array.isArray(o.disabledTools)) {
     for (const t of o.disabledTools) {
-      if (typeof t === 'string' && TOOL_NAME_RE.test(t) && !s.disabledTools.includes(t)) s.disabledTools.push(t);
+      if (typeof t === 'string' && TOOL_NAME_RE.test(t) && !isLockedTool(t) && !s.disabledTools.includes(t)) s.disabledTools.push(t);
     }
   }
   if (Array.isArray(o.disabledAgents)) {
@@ -614,7 +614,7 @@ function sanitize(raw: unknown): PersistedState {
       const disabledTools: string[] = [];
       if (Array.isArray(v.disabledTools)) {
         for (const t of v.disabledTools) {
-          if (typeof t === 'string' && TOOL_NAME_RE.test(t) && !disabledTools.includes(t)) disabledTools.push(t);
+          if (typeof t === 'string' && TOOL_NAME_RE.test(t) && !isLockedTool(t) && !disabledTools.includes(t)) disabledTools.push(t);
         }
       }
       const sanitizeAgentList = (rawList: unknown): string[] => {

@@ -53,7 +53,7 @@ describe('StateStore 老配置迁移与健壮性', () => {
       JSON.stringify({
         workspaces: [{ path: dir, name: 'ws' }],
         current: dir,
-        disabledTools: ['WebFetch'],
+        disabledTools: ['NotebookEdit'],
         disabledAgents: ['Explore'],
         agentModels: {
           claude: { model: 'opus', effort: 'high' },
@@ -71,7 +71,7 @@ describe('StateStore 老配置迁移与健壮性', () => {
     // 其它用户数据完整保留
     expect(store.state.workspaces).toEqual([{ path: dir, name: 'ws' }]);
     expect(store.state.current).toBe(dir);
-    expect(store.state.disabledTools).toEqual(['WebFetch']);
+    expect(store.state.disabledTools).toEqual(['NotebookEdit']);
     expect(store.state.disabledAgents).toEqual(['Explore']);
 
     // 落盘后再次启动：幂等且不再含旧字段
@@ -231,7 +231,7 @@ describe('StateStore 老配置迁移与健壮性', () => {
     fs.writeFileSync(
       legacyFile,
       JSON.stringify({
-        disabledTools: ['WebFetch'],
+        disabledTools: ['NotebookEdit'],
         disabledAgents: ['Explore'],
         subagents: delegateCfg('claude'),
       }),
@@ -242,7 +242,7 @@ describe('StateStore 老配置迁移与健壮性', () => {
     expect(s1.state.sessionProfiles).toEqual({});
     expect(s1.state.toolProfiles.p0).toEqual({
       subagents: delegateCfg('claude'),
-      disabledTools: ['WebFetch'],
+      disabledTools: ['NotebookEdit'],
       disabledAgents: { native: ['Explore'], delegate: ['Explore'] },
     });
 
@@ -254,8 +254,8 @@ describe('StateStore 老配置迁移与健壮性', () => {
       JSON.stringify({
         disabledTools: ['StaleMirror'],
         toolProfiles: {
-          p0: { subagents: cfgOf('native'), disabledTools: ['WebFetch', 'bad tool'], disabledAgents: ['Explore', 'bad(agent)'] },
-          p1: { subagents: delegateCfg('claude'), disabledTools: ['Glob'], disabledAgents: { native: ['Explore'], delegate: ['Plan'] } },
+          p0: { subagents: cfgOf('native'), disabledTools: ['NotebookEdit', 'bad tool'], disabledAgents: ['Explore', 'bad(agent)'] },
+          p1: { subagents: delegateCfg('claude'), disabledTools: ['LSP'], disabledAgents: { native: ['Explore'], delegate: ['Plan'] } },
         },
         currentProfile: 'p1',
         legacyProfile: 'p0',
@@ -266,12 +266,43 @@ describe('StateStore 老配置迁移与健壮性', () => {
     expect(s2.state.currentProfile).toBe('p1');
     expect(s2.state.legacyProfile).toBe('p0');
     expect(s2.state.sessionProfiles).toEqual({ [sid]: 'p0' });
-    expect(s2.state.toolProfiles.p0?.disabledTools).toEqual(['WebFetch']);
+    expect(s2.state.toolProfiles.p0?.disabledTools).toEqual(['NotebookEdit']);
     expect(s2.state.toolProfiles.p0?.disabledAgents).toEqual({ native: ['Explore'], delegate: ['Explore'] });
     expect(s2.state.toolProfiles.p1?.disabledAgents).toEqual({ native: ['Explore'], delegate: ['Plan'] });
-    expect(s2.state.disabledTools).toEqual(['Glob']);
+    expect(s2.state.disabledTools).toEqual(['LSP']);
     expect(s2.state.disabledAgents).toEqual(['Plan']);
     expect(s2.state.subagents).toEqual(delegateCfg('claude'));
+  });
+
+  it('加载 state.json 时从 disabledTools 与 toolProfiles 中剔除锁定工具', () => {
+    const dir = mkTmp();
+    const legacyFile = path.join(dir, 'locked-legacy.json');
+    fs.writeFileSync(
+      legacyFile,
+      JSON.stringify({
+        disabledTools: ['Bash', 'WebFetch', 'NotebookEdit', 'mcp__cosyee__delegate'],
+      }),
+    );
+    const s1 = new StateStore(legacyFile);
+    expect(s1.state.disabledTools).toEqual(['NotebookEdit']);
+    expect(s1.state.toolProfiles.p0?.disabledTools).toEqual(['NotebookEdit']);
+
+    const v2File = path.join(dir, 'locked-profiles.json');
+    fs.writeFileSync(
+      v2File,
+      JSON.stringify({
+        disabledTools: ['Read', 'LSP'],
+        toolProfiles: {
+          p0: { subagents: cfgOf('native'), disabledTools: ['Bash', 'Read', 'NotebookEdit', 'mcp__cosyee__delegate'], disabledAgents: { native: [], delegate: [] } },
+          p1: { subagents: delegateCfg('claude'), disabledTools: ['WebSearch', 'Glob', 'LSP', 'TodoWrite'], disabledAgents: { native: [], delegate: [] } },
+        },
+        currentProfile: 'p1',
+      }),
+    );
+    const s2 = new StateStore(v2File);
+    expect(s2.state.toolProfiles.p0?.disabledTools).toEqual(['NotebookEdit']);
+    expect(s2.state.toolProfiles.p1?.disabledTools).toEqual(['LSP', 'TodoWrite']);
+    expect(s2.state.disabledTools).toEqual(['LSP', 'TodoWrite']);
   });
 
   it('只有 nativeAgents=false：有 agy 账号时迁移为 delegate(agy)，无账号退回 native；nativeAgents=true 迁移为 native', () => {
@@ -508,11 +539,10 @@ describe('委派后端不可用退回原生与恢复', () => {
     expect(s4.effective).toBe('delegate');
     expect(s4.fallbackReason).toBeUndefined();
 
-    // 5. 手动停用 mcp__cosyee__delegate -> effective 退回 native；重新启用后恢复 delegate
-    await manager.setToolEnabled('mcp__cosyee__delegate', false);
-    expect(manager.subagentState().effective).toBe('native');
-    await manager.setToolEnabled('mcp__cosyee__delegate', true);
+    // 5. mcp__cosyee__delegate 已锁定，不能经接口停用，返回 400 且 effective 保持 delegate
+    await expect(manager.setToolEnabled('mcp__cosyee__delegate', false)).rejects.toMatchObject({ status: 400 });
     expect(manager.subagentState().effective).toBe('delegate');
+    expect(store.state.disabledTools).toEqual([]);
 
     await store.idle();
   });

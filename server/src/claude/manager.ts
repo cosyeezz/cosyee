@@ -24,6 +24,7 @@ import {
   compareSkills,
   isCosyeeSkill,
   planHandoffMessage,
+  isLockedTool,
 } from '@cosyee/shared';
 import type { AppliedSettings, ClientMsg, ContextUsage, CosyeeUserEvent, DrainStateView, LedgerAccountKind, LedgerBackend, PendingPrompt, PromptReply, QueueItem, QueueMode, ReplySource, ServerMsg, SessionConfig, SkillDetail, SkillMode, SkillSaveResult, StopInfo, StopKind, VideoJobView } from '@cosyee/shared';
 import { readApiConfig } from '../accounts/api-config.js';
@@ -2532,6 +2533,9 @@ export class Manager {
         if (typeof enabled !== 'boolean') throw new HttpError(400, 'enabled 不合法');
         if (DELEGATE_AUX_TOOL_NAMES.includes(name) && !enabled) {
           throw new HttpError(400, '委派辅助工具跟随 delegate 一起启停，不能单独停用');
+        }
+        if (isLockedTool(name) && !enabled) {
+          throw new HttpError(400, `${name} 是锁定的必需工具，不能停用`);
         }
         tools[name] = enabled;
       }

@@ -661,15 +661,13 @@ describe('多窗口同步（subagents.changed 广播）', () => {
     await manager.setAgentEnabled('native', 'Explore', true);
     expect(countSub()).toBe(3);
 
-    // 3. 开关普通工具不广播，开关 mcp__cosyee__delegate 广播一次
-    await manager.setToolEnabled('WebFetch', false);
+    // 3. 开关普通工具不广播；锁定的 mcp__cosyee__delegate 不能停用（400 且不广播），重复启用无变化也不广播
+    await manager.setToolEnabled('NotebookEdit', false);
     expect(countSub()).toBe(3);
-    await manager.setToolEnabled(DELEGATE_TOOL_NAME, false);
-    expect(countSub()).toBe(4);
-    await manager.setToolEnabled(DELEGATE_TOOL_NAME, false);
-    expect(countSub()).toBe(4);
+    await expect(manager.setToolEnabled(DELEGATE_TOOL_NAME, false)).rejects.toMatchObject({ status: 400 });
+    expect(countSub()).toBe(3);
     await manager.setToolEnabled(DELEGATE_TOOL_NAME, true);
-    expect(countSub()).toBe(5);
+    expect(countSub()).toBe(3);
   });
 
   it('ComponentUpdater 更新成功后触发 onUpdated 回调', async () => {
@@ -843,12 +841,11 @@ describe('登录检测（防抖动）与 fallbackReason', () => {
     expect(s2.effective).toBe('delegate');
     expect(s2.fallbackReason).toBeUndefined();
 
-    // 3. 工具面板停用 delegate -> 退回 native，fallbackReason 为停用原因
-    await manager.setToolEnabled(DELEGATE_TOOL_NAME, false);
+    // 3. mcp__cosyee__delegate 已锁定，不能经接口停用（返回 400 且保持 delegate）
+    await expect(manager.setToolEnabled(DELEGATE_TOOL_NAME, false)).rejects.toMatchObject({ status: 400 });
     const s3 = manager.subagentState();
-    expect(s3.effective).toBe('native');
-    expect(s3.fallbackReason).toBe('委派工具已在工具面板停用');
-    await manager.setToolEnabled(DELEGATE_TOOL_NAME, true);
+    expect(s3.effective).toBe('delegate');
+    expect(s3.fallbackReason).toBeUndefined();
 
     // 4. 选 agy 但未安装 -> 退回 native
     const s4 = await manager.setSubagents(delegateCfg('agy'));
