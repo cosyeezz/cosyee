@@ -1,6 +1,6 @@
 // 右侧上下文面板：已用占比 / 分段条 / 分类明细 / deferred / Skills（三态）/ MCP（按服务器开关）/ 子代理 / 压缩。
 // 约定：ContextUsage.percent 与 categories[].percent 均按 0–100 解释（22.6 表示 22.6%）。
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import {
   BUILTIN_PRICES, compareSkills, isCosyeeSkill,
@@ -471,14 +471,12 @@ export function ContextPanel({
         <Fold
           title="工具"
           count={toolList.length}
-          extra={[toolTok.resident !== null && formatTokens(toolTok.resident), offCount > 0 && `${offCount} 已停用`].filter(Boolean).join(' · ') || undefined}
+          extra={offCount > 0 ? `${offCount} 已停用` : undefined}
           open={toolsOpen}
           onToggle={() => setToolsOpen((v) => !v)}
         >
           <ToolStats
-            resident={toolTok.resident}
-            deferred={toolTok.deferred}
-            perTool={toolTokOf.size > 0}
+            tokens={toolGroups ? null : toolTok}
             session={sessionCalls}
             all={allCalls}
             sessions={toolStats?.sessions ?? 0}
@@ -1492,40 +1490,52 @@ function toolTokenSummary(usage: ContextUsage): { resident: number | null; defer
   return { resident: resident ? resident.tokens : null, deferred: deferred ? deferred.tokens : null };
 }
 
-/** 工具列表上方的统计：定义占用（常驻 / 懒加载）与调用次数（本会话 / 所有会话累计） */
+/** 工具列表上方的一行摘要：调用次数（本会话 / 所有会话累计）；定义占用写在各分组头上，只有不分组时才附在这里 */
 function ToolStats({
-  resident, deferred, perTool, session, all, sessions,
+  tokens, session, all, sessions,
 }: {
-  resident: number | null;
-  deferred: number | null;
-  perTool: boolean;
+  /** 不分组时附上常驻 / 懒加载的定义占用；分组时为 null（组头已显示） */
+  tokens: { resident: number | null; deferred: number | null } | null;
   session: number;
   /** 所有会话累计；取不到为 null */
   all: number | null;
   sessions: number;
 }) {
-  const noPerToolSuffix = !perTool ? '；暂无单工具 token 数据' : '';
+  const parts: ReactNode[] = [
+    <span key="s" title="本会话（含历史与子智能体）调用内置工具的总次数">
+      本会话 <b>{session}</b> 次
+    </span>,
+  ];
+  if (all !== null) {
+    parts.push(
+      <span key="a" title={`所有会话（${sessions} 个，含子智能体）调用内置工具的总次数；已删除的会话不计`}>
+        累计 <b>{formatCount(all)}</b> 次
+      </span>,
+    );
+  }
+  if (tokens?.resident != null) {
+    parts.push(
+      <span key="r" title="每次请求都随提示词发送的内置工具定义（CLI 精确合计）">
+        常驻 <b>{formatTokens(tokens.resident)}</b>
+      </span>,
+    );
+  }
+  if (tokens?.deferred != null) {
+    parts.push(
+      <span key="d" title="平时只列名字（几乎不占上下文），模型用 ToolSearch 加载后才放入完整定义（CLI 精确合计）">
+        懒加载 <b>{formatTokens(tokens.deferred)}</b>
+      </span>,
+    );
+  }
   return (
-    <div className="cz-ctx__tool-stats">
-      <dl>
-        <div title={`每次请求都随提示词发送的内置工具定义（CLI 精确合计）${noPerToolSuffix}`}>
-          <dt>常驻占用</dt>
-          <dd>{resident === null ? '—' : formatTokens(resident)}</dd>
-        </div>
-        <div title={`平时只列名字（几乎不占上下文），模型用 ToolSearch 加载后才放入完整定义（CLI 精确合计）${noPerToolSuffix}`}>
-          <dt>懒加载</dt>
-          <dd>{deferred === null ? '—' : formatTokens(deferred)}</dd>
-        </div>
-        <div title="本会话（含历史与子智能体）调用内置工具的总次数">
-          <dt>本会话调用</dt>
-          <dd>{session} 次</dd>
-        </div>
-        <div title={all === null ? '暂时取不到所有会话的统计' : `所有会话（${sessions} 个，含子智能体）调用内置工具的总次数；已删除的会话不计`}>
-          <dt>累计调用</dt>
-          <dd>{all === null ? '—' : `${formatCount(all)} 次`}</dd>
-        </div>
-      </dl>
-    </div>
+    <p className="cz-ctx__tool-stats">
+      {parts.map((p, i) => (
+        <Fragment key={i}>
+          {i > 0 && <span className="cz-ctx__tool-stats-sep" aria-hidden="true">·</span>}
+          {p}
+        </Fragment>
+      ))}
+    </p>
   );
 }
 
@@ -1536,7 +1546,7 @@ const TOOL_GROUP_META: Record<ToolLoadClass, { title: string; tip: string }> = {
   },
   deferred: {
     title: '懒加载',
-    tip: '平时只列名字，模型用 ToolSearch 加载后才放入完整定义；括号里显示本会话已加载的个数。',
+    tip: '平时只列名字，模型用 ToolSearch 加载后才放入完整定义；个数后面标出本会话已加载几个。',
   },
   unknown: {
     title: '未确定',
@@ -1586,8 +1596,6 @@ function ToolGroupSection({
     }
   }
 
-  const countLabel =
-    group.load === 'deferred' && loadedCount > 0 ? `${group.rows.length}（已加载 ${loadedCount}）` : String(group.rows.length);
   const tokenLabel = hasAnyTok ? `${anyEstimated ? '~' : ''}${formatTokens(tokenSum)}` : null;
 
   const tip = useRowTip<HTMLButtonElement>(() => (
@@ -1634,7 +1642,10 @@ function ToolGroupSection({
       >
         <Chevron open={open} size={12} />
         <span className="cz-ctx__tgrp-title">{meta.title}</span>
-        <CountBadge className="cz-ctx__tgrp-count">{countLabel}</CountBadge>
+        <CountBadge className="cz-ctx__tgrp-count">
+          {group.rows.length}
+          {group.load === 'deferred' && loadedCount > 0 && <span className="cz-ctx__tgrp-loaded"> · 已加载 {loadedCount}</span>}
+        </CountBadge>
         {tokenLabel && (
           <span className="cz-ctx__tgrp-tok" title={anyEstimated ? '按定义长度权重从 CLI 合计中分摊估算' : undefined}>
             {tokenLabel}

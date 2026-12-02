@@ -772,7 +772,7 @@ describe('ContextPanel 工具', () => {
     expect([...el.querySelectorAll('.cz-ctx__note')].some((n) => n.textContent?.includes('立即拦截'))).toBe(false);
   });
 
-  it('显示工具定义占用（常驻 / 懒加载）与本会话调用汇总；行内精简不显示次数与 token 列', () => {
+  it('头部只留总数与停用数，统计一行只写调用次数（定义占用在分组头）；行内精简不显示次数与 token 列', () => {
     const step = (name: string) => ({ kind: 'tool' as const, id: `${name}-${Math.random()}`, name, input: {}, summary: name });
     const base = { id: 't', userText: '', attachments: [], status: 'done' as const, statusText: '', answer: '', startedAt: 0 };
     const turns: Turn[] = [
@@ -781,13 +781,11 @@ describe('ContextPanel 工具', () => {
     ];
     const el = mountTools({ turns });
     const fold = [...el.querySelectorAll('.cz-ctx__fold')].find((b) => b.querySelector('.cz-ctx__fold-title')?.textContent === '工具')!;
-    expect(fold.querySelector('.cz-ctx__fold-extra')?.textContent).toBe('9.8k · 2 已停用');
+    expect(fold.querySelector('.cz-ctx__fold-extra')?.textContent).toBe('2 已停用');
     openFold(el, '工具');
     const stats = el.querySelector('.cz-ctx__tool-stats')!.textContent!;
-    expect(stats).toContain('常驻占用9.8k');
-    expect(stats).toContain('懒加载5.7k');
-    expect(stats).toContain('本会话调用4 次');
-    expect(stats).toContain('累计调用—');
+    expect(stats).toBe('本会话 4 次');
+    expect(stats).not.toContain('9.8k');
     expect(stats).not.toContain('分摊估算');
     // 列表头与行内不再显示次数 / 累计 / token 列
     expect(el.querySelector('.cz-ctx__cols')).toBeNull();
@@ -814,9 +812,8 @@ describe('ContextPanel 工具', () => {
     );
     openFold(el, '工具');
     const stats = el.querySelector('.cz-ctx__tool-stats')!.textContent!;
-    expect(stats).toContain('本会话调用1 次');
     // 只合计列表里的内置工具：12345 + 7 + 0 + (3 + 2)
-    expect(stats).toContain('累计调用12.4k 次');
+    expect(stats).toBe('本会话 1 次·累计 12.4k 次');
     expect(el.querySelector('.cz-ctx__tool .cz-ctx__tool-calls')).toBeNull();
     expect(el.querySelector('.cz-ctx__tool .cz-ctx__tool-total')).toBeNull();
   });
@@ -845,7 +842,8 @@ describe('ContextPanel 工具', () => {
     expect(heads.map((h) => h.getAttribute('aria-expanded'))).toEqual(['true', 'true', 'true']);
     expect(heads[0]!.querySelector('.cz-ctx__tgrp-count')?.textContent).toBe('7');
     expect(heads[0]!.querySelector('.cz-ctx__tgrp-tok')?.textContent).toBe('~9.8k');
-    expect(heads[1]!.querySelector('.cz-ctx__tgrp-count')?.textContent).toBe('4（已加载 2）');
+    expect(heads[1]!.querySelector('.cz-ctx__tgrp-count')?.textContent).toBe('4 · 已加载 2');
+    expect(heads[1]!.querySelector('.cz-ctx__tgrp-loaded')?.textContent).toBe(' · 已加载 2');
     expect(heads[1]!.querySelector('.cz-ctx__tgrp-tok')?.textContent).toBe('~5.7k');
     expect(heads[2]!.querySelector('.cz-ctx__tgrp-tok')).toBeNull();
 
@@ -937,6 +935,8 @@ describe('ContextPanel 工具', () => {
     click(bashBtn);
     expect(onOpenTool).toHaveBeenCalledWith('Bash', bashBtn);
     expect(el.querySelector('.cz-ctx__tool-stats')!.textContent).not.toContain('分摊估算');
+    // 没有分组头时，定义占用附在统计行里
+    expect(el.querySelector('.cz-ctx__tool-stats')!.textContent).toContain('常驻 9.8k');
   });
 
   it('点开关回调 onToolToggle(名字, 目标状态)；不传回调时开关禁用', () => {
