@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { fromLocal } from './http.js';
-import { magicDnsShortName, servesPort } from './tailscaleHttps.js';
+import { createTailnetIdentity, magicDnsShortName, servesPort, type TailscaleSelf } from './tailscaleHttps.js';
 
 describe('magicDnsShortName', () => {
   it('取 MagicDNS 全名的第一段', () => {
@@ -37,5 +37,110 @@ describe('fromLocal：tailscale serve 反代来的请求按远程处理', () => 
     expect(fromLocal(req('127.0.0.1', { 'tailscale-user-login': 'a@b.c', 'x-forwarded-for': '100.1.2.3' }))).toBe(false);
     expect(fromLocal(req('127.0.0.1', { 'x-forwarded-for': '100.1.2.3' }))).toBe(false);
     expect(fromLocal(req('127.0.0.1', { 'x-forwarded-for': '127.0.0.1' }))).toBe(true);
+  });
+});
+
+describe('createTailnetIdentity：运行时刷新 Tailscale 身份', () => {
+  it('启动时未登录，之后登录补齐短名白名单、tailnetDns 和 httpsUrl，且不重复调 ensureHttps / 重复打日志', async () => {
+    let current: TailscaleSelf | null = null;
+    const setNames = vi.fn();
+    const ensureHttps = vi.fn(async (_port: number, self: TailscaleSelf) => `https://${self.dns}`);
+    const logs: string[] = [];
+
+    const id = createTailnetIdentity({
+      port: 7878,
+      setNames,
+      getSelf: async () => current,
+      ensureHttps,
+      log: (m) => logs.push(m),
+    });
+
+    // 首次：Tailscale 未登录
+    await id.refresh();
+    expect(id.tailnetDns).toBeNull();
+    expect(id.httpsUrl).toBeNull();
+    expect(setNames).not.toHaveBeenCalled();
+    expect(ensureHttps).not.toHaveBeenCalled();
+    expect(logs).toEqual([]);
+
+    // 之后登录成功
+    current = { dns: 'home-server.tail1.ts.net.', certDomains: ['home-server.tail1.ts.net'] };
+    await id.refresh();
+    expect(id.tailnetDns).toBe('home-server.tail1.ts.net');
+    expect(id.httpsUrl).toBe('https://home-server.tail1.ts.net');
+    expect(setNames).toHaveBeenCalledTimes(1);
+    expect(setNames).toHaveBeenCalledWith(['home-server']);
+    expect(ensureHttps).toHaveBeenCalledTimes(1);
+    expect(logs).toEqual([
+      'Cosyee（MagicDNS）: http://home-server:7878/',
+      'Cosyee（HTTPS，可用语音输入）: https://home-server.tail1.ts.net/',
+    ]);
+
+    // 再次刷新：名字和 httpsUrl 都已拿到，不重复调 ensureHttps，不重复打日志
+    await id.refresh();
+    expect(setNames).toHaveBeenCalledTimes(1);
+    expect(ensureHttps).toHaveBeenCalledTimes(1);
+    expect(logs).toHaveLength(2);
+  });
+
+  it('机器改名时白名单与 tailnetDns 跟着换', async () => {
+    let current: TailscaleSelf = { dns: 'home-server.tail1.ts.net', certDomains: ['home-server.tail1.ts.net'] };
+    const setNames = vi.fn();
+    const ensureHttps = vi.fn(async () => 'https://home-server.tail1.ts.net');
+    const logs: string[] = [];
+
+    const id = createTailnetIdentity({
+      port: 7878,
+      setNames,
+      getSelf: async () => current,
+      ensureHttps,
+      log: (m) => logs.push(m),
+    });
+
+    await id.refresh();
+    expect(setNames).toHaveBeenLastCalledWith(['home-server']);
+
+    current = { dns: 'studio-box.tail1.ts.net', certDomains: ['studio-box.tail1.ts.net'] };
+    await id.refresh();
+    expect(setNames).toHaveBeenCalledTimes(2);
+    expect(setNames).toHaveBeenLastCalledWith(['studio-box']);
+    expect(id.tailnetDns).toBe('studio-box.tail1.ts.net');
+    expect(logs).toContain('Cosyee（MagicDNS）: http://studio-box:7878/');
+  });
+
+  it('同一时间只跑一个 refresh，且出错吞掉不影响后续刷新', async () => {
+    let release!: () => void;
+    let calls = 0;
+    const getSelf = vi.fn(async (): Promise<TailscaleSelf | null> => {
+      calls++;
+      if (calls === 1) {
+        await new Promise<void>((r) => { release = r; });
+        throw new Error('cli failed');
+      }
+      return { dns: 'recovered.tail1.ts.net', certDomains: [] };
+    });
+    const setNames = vi.fn();
+    const ensureHttps = vi.fn(async () => null);
+
+    const id = createTailnetIdentity({
+      port: 7878,
+      setNames,
+      getSelf,
+      ensureHttps,
+      log: () => {},
+    });
+
+    const p1 = id.refresh();
+    const p2 = id.refresh(); // 重入直接跳过
+    release();
+    await Promise.all([p1, p2]);
+    expect(getSelf).toHaveBeenCalledTimes(1);
+    expect(id.tailnetDns).toBeNull();
+
+    // 异常后 inFlight 已复位，下一次可正常刷新
+    await id.refresh();
+    expect(getSelf).toHaveBeenCalledTimes(2);
+    expect(setNames).toHaveBeenCalledWith(['recovered']);
+    expect(id.tailnetDns).toBe('recovered.tail1.ts.net');
   });
 });

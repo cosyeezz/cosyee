@@ -78,3 +78,71 @@ export async function ensureTailscaleHttps(port: number, self?: TailscaleSelf | 
     return null;
   }
 }
+
+export interface TailnetIdentity {
+  readonly tailnetDns: string | null;
+  readonly httpsUrl: string | null;
+  refresh: () => Promise<void>;
+}
+
+export interface TailnetIdentityOptions {
+  port: number;
+  setNames: (names: string[]) => void;
+  getSelf?: () => Promise<TailscaleSelf | null>;
+  ensureHttps?: (port: number, self: TailscaleSelf) => Promise<string | null>;
+  log?: (msg: string) => void;
+}
+
+/**
+ * 维护 Tailscale 运行时身份（MagicDNS 短名白名单、tailnetDns、HTTPS 入口 URL）。
+ * 启动时 Tailscale 可能尚未登录，之后定时调用 refresh() 补齐或跟随改名更新。
+ */
+export function createTailnetIdentity(opts: TailnetIdentityOptions): TailnetIdentity {
+  const getSelf = opts.getSelf ?? tailscaleSelf;
+  const ensureHttps = opts.ensureHttps ?? ensureTailscaleHttps;
+  const log = opts.log ?? ((msg: string) => console.log(msg));
+
+  let tailnetDns: string | null = null;
+  let httpsUrl: string | null = null;
+  let lastShortName = '';
+  let inFlight = false;
+
+  const refresh = async (): Promise<void> => {
+    if (inFlight) return;
+    inFlight = true;
+    try {
+      const self = await getSelf();
+      const dns = self?.dns.trim().replace(/\.$/, '') ?? '';
+      if (self && dns) {
+        const shortName = magicDnsShortName(dns);
+        if (shortName && shortName !== lastShortName) {
+          opts.setNames([shortName]);
+          lastShortName = shortName;
+          log(`Cosyee（MagicDNS）: http://${shortName}:${opts.port}/`);
+        }
+        tailnetDns = dns;
+        if (httpsUrl === null) {
+          const u = await ensureHttps(opts.port, { ...self, dns });
+          if (u) {
+            httpsUrl = u;
+            log(`Cosyee（HTTPS，可用语音输入）: ${u}/`);
+          }
+        }
+      }
+    } catch {
+      // 定时刷新出错吞掉，下次继续重试
+    } finally {
+      inFlight = false;
+    }
+  };
+
+  return {
+    get tailnetDns() {
+      return tailnetDns;
+    },
+    get httpsUrl() {
+      return httpsUrl;
+    },
+    refresh,
+  };
+}

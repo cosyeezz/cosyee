@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-tailnet-unified-peers"
+description = "Enables the tailnet_unified_peers command without any pre-configured scope."
+commands.allow = ["tailnet_unified_peers"]
+
+[[permission]]
+identifier = "deny-tailnet-unified-peers"
+description = "Denies the tailnet_unified_peers command without any pre-configured scope."
+commands.deny = ["tailnet_unified_peers"]

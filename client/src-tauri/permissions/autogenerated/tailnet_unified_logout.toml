@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-tailnet-unified-logout"
+description = "Enables the tailnet_unified_logout command without any pre-configured scope."
+commands.allow = ["tailnet_unified_logout"]
+
+[[permission]]
+identifier = "deny-tailnet-unified-logout"
+description = "Denies the tailnet_unified_logout command without any pre-configured scope."
+commands.deny = ["tailnet_unified_logout"]

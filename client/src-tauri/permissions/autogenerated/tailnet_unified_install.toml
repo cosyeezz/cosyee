@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-tailnet-unified-install"
+description = "Enables the tailnet_unified_install command without any pre-configured scope."
+commands.allow = ["tailnet_unified_install"]
+
+[[permission]]
+identifier = "deny-tailnet-unified-install"
+description = "Denies the tailnet_unified_install command without any pre-configured scope."
+commands.deny = ["tailnet_unified_install"]

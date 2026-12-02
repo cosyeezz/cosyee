@@ -20,6 +20,8 @@ pub struct DetailedPeer {
     pub name: String,
     #[serde(rename = "hostName")]
     pub host_name: String,
+    #[serde(rename = "dnsName")]
+    pub dns_name: String,
     pub ip: String,
     pub os: String,
     pub online: bool,
@@ -111,8 +113,9 @@ fn parse_cli_detailed(json: &str) -> Vec<DetailedPeer> {
             let ips = n.ips.unwrap_or_default();
             let ip = pick_primary_ip(&ips)?;
             let dns = n.dns.as_deref().unwrap_or("");
+            let dns_name = dns.trim().trim_end_matches('.').to_string();
             let host = n.host.as_deref().unwrap_or("");
-            let name = short_name(dns, host);
+            let name = short_name(&dns_name, host);
             if name.is_empty() {
                 return None;
             }
@@ -120,6 +123,7 @@ fn parse_cli_detailed(json: &str) -> Vec<DetailedPeer> {
             Some(DetailedPeer {
                 name,
                 host_name,
+                dns_name,
                 ip,
                 os: n.os.unwrap_or_default(),
                 online: n.online.unwrap_or(false),
@@ -168,10 +172,11 @@ fn detailed_from_peer_info(peers: Vec<PeerInfo>) -> Vec<DetailedPeer> {
         .into_iter()
         .filter_map(|p| {
             let ip = pick_primary_ip(&p.ips)?;
+            let dns_name = p.dns_name.trim().trim_end_matches('.').to_string();
             let name = if !p.short_name.is_empty() {
                 p.short_name.clone()
             } else {
-                short_name(&p.dns_name, &p.name)
+                short_name(&dns_name, &p.name)
             };
             if name.is_empty() {
                 return None;
@@ -180,6 +185,7 @@ fn detailed_from_peer_info(peers: Vec<PeerInfo>) -> Vec<DetailedPeer> {
             Some(DetailedPeer {
                 name,
                 host_name,
+                dns_name,
                 ip,
                 os: p.os,
                 online: p.online,
@@ -303,6 +309,7 @@ mod tests {
             DetailedPeer {
                 name: "mac-studio".into(),
                 host_name: "Mac Studio".into(),
+                dns_name: "mac-studio.tail1.ts.net".into(),
                 ip: "100.64.0.2".into(),
                 os: "macOS".into(),
                 online: true,
@@ -312,9 +319,45 @@ mod tests {
         );
         assert_eq!(got[1].name, "linux-box");
         assert_eq!(got[1].host_name, "linux-box");
+        assert_eq!(got[1].dns_name, "");
         assert_eq!(got[1].ip, "100.64.0.3");
         assert!(!got[1].online);
         assert_eq!(got[1].last_seen, None);
         assert!(!got[1].is_self);
+
+        let serialized = serde_json::to_value(&got[0]).unwrap();
+        assert_eq!(serialized["dnsName"], "mac-studio.tail1.ts.net");
+    }
+
+    #[test]
+    fn detailed_from_peer_info_preserves_clean_dns_name() {
+        let got = detailed_from_peer_info(vec![
+            PeerInfo {
+                name: "Home Server".into(),
+                dns_name: "home-server.tail1.ts.net.".into(),
+                short_name: "home-server".into(),
+                ips: vec!["fd7a::1".into(), "100.64.0.9".into()],
+                os: "linux".into(),
+                online: true,
+                last_seen: None,
+            },
+            PeerInfo {
+                name: "plain-box".into(),
+                dns_name: "".into(),
+                short_name: "".into(),
+                ips: vec!["100.64.0.10".into()],
+                os: "windows".into(),
+                online: false,
+                last_seen: Some("0001-01-01T00:00:00Z".into()),
+            },
+        ]);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].dns_name, "home-server.tail1.ts.net");
+        assert_eq!(got[0].ip, "100.64.0.9");
+        assert_eq!(got[1].name, "plain-box");
+        assert_eq!(got[1].dns_name, "");
+        assert_eq!(got[1].last_seen, None);
+        let serialized = serde_json::to_value(&got[1]).unwrap();
+        assert_eq!(serialized["dnsName"], "");
     }
 }

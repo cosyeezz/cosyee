@@ -4272,7 +4272,7 @@
   }
   function tsIsPeerAdded(p, addedSet) {
     if (!p) return false;
-    var cands = [p.ip, p.name, p.hostName];
+    var cands = [p.ip, p.dnsName, p.name, p.hostName];
     for (var i = 0; i < cands.length; i++) {
       var hst = tNormHost(cands[i]);
       if (hst && addedSet[hst]) return true;
@@ -4334,11 +4334,31 @@
         var btn = h('button', 'btn sm ghost');
         btn.type = 'button';
         btn.innerHTML = svg('plus') + '添加';
-        btn.disabled = !p.ip;
-        btn.onclick = function () {
-          if (!p.ip) return;
-          var addr = 'http://' + (p.ip.indexOf(':') !== -1 ? '[' + p.ip + ']' : p.ip) + ':' + DEFAULT_SERVER_PORT;
-          addServerEntry(addr, p.name || p.hostName || p.ip, true);
+        var dnsName = String(p.dnsName || '').trim().replace(/\.$/, '');
+        btn.disabled = !dnsName && !p.ip;
+        btn.onclick = async function () {
+          if ((!dnsName && !p.ip) || btn.disabled) return;
+          var addr;
+          if (dnsName) {
+            btn.disabled = true;
+            btn.textContent = '添加中…';
+            var httpsOk = false;
+            if (invoke) {
+              try {
+                httpsOk = !!(await invoke('probe', { host: dnsName, port: 443 }));
+              } catch (e) {
+                httpsOk = false;
+              }
+            }
+            addr = httpsOk ? ('https://' + dnsName) : ('http://' + dnsName + ':' + DEFAULT_SERVER_PORT);
+          } else {
+            addr = 'http://' + (p.ip.indexOf(':') !== -1 ? '[' + p.ip + ']' : p.ip) + ':' + DEFAULT_SERVER_PORT;
+          }
+          var res = addServerEntry(addr, p.name || p.hostName || p.ip || dnsName, true);
+          if (res && res.error) {
+            btn.disabled = false;
+            btn.innerHTML = svg('plus') + '添加';
+          }
         };
         row.appendChild(btn);
       }
@@ -4479,7 +4499,9 @@
       tsRender();
       tsSyncPoll();
     } catch (e) {
-      // 未注册统一命令时保持隐藏
+      // 命令失败（含权限被拒）也要显示卡片和原因，不能整卡消失
+      tsStatus = { state: 'error', installed: false, error: String((e && e.message) || e) };
+      tsRender();
     }
   }
   async function tsDoInstall() {
