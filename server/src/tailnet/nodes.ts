@@ -9,9 +9,41 @@ export const MANAGE_PORT = 7879;
 export const RELAY_PORT = 41642;
 const PROBE_TIMEOUT_MS = 1500;
 const PROBE_TTL_MS = 30_000;
+const CONTROLLER_TTL_MS = 2_000;
 const OP_TIMEOUT_MS = 25_000;
 /** 7879 只在桌面客户端上有 */
 const NO_CLIENT_OS = new Set(['android', 'ios']);
+
+export type TailnetControllerState = 'stopped' | 'starting' | 'running' | 'needs_login' | 'error';
+
+export interface TailnetControllerStatus {
+  state: TailnetControllerState;
+  connectingSecs: number | null;
+  authUrl: string | null;
+  error: string | null;
+}
+
+export interface TailnetOverviewWithController extends TailnetOverview {
+  controller: TailnetControllerStatus | null;
+}
+
+const VALID_CONTROLLER_STATES = new Set<string>(['stopped', 'starting', 'running', 'needs_login', 'error']);
+
+function normalizeControllerStatus(raw: unknown): TailnetControllerStatus | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.state !== 'string' || !VALID_CONTROLLER_STATES.has(r.state)) return null;
+  const connectingSecs =
+    typeof r.connectingSecs === 'number' && Number.isFinite(r.connectingSecs) ? r.connectingSecs : null;
+  const authUrl = typeof r.authUrl === 'string' && r.authUrl.trim() ? r.authUrl.trim() : null;
+  const error = typeof r.error === 'string' && r.error.trim() ? r.error.trim() : null;
+  return {
+    state: r.state as TailnetControllerState,
+    connectingSecs,
+    authUrl,
+    error,
+  };
+}
 
 const ZERO_TIME = /^0001-01-01/;
 const time = (s?: string) => (s && !ZERO_TIME.test(s) ? s : null);
@@ -62,6 +94,7 @@ export interface TailnetNodesOptions {
 
 export class TailnetNodes {
   private readonly probes = new Map<string, { at: number; value: TailnetRemoteStatus | null }>();
+  private controllerCache: { at: number; value: TailnetControllerStatus | null } | null = null;
   private readonly readStatus: () => Promise<TsStatus>;
   private readonly fetch: typeof fetch;
   private readonly localBase: string;
@@ -122,24 +155,57 @@ export class TailnetNodes {
     return value;
   }
 
-  async overview(force = false): Promise<TailnetOverview> {
+  async controllerStatus(force = false): Promise<TailnetControllerStatus | null> {
+    if (!force && this.controllerCache && this.now() - this.controllerCache.at < CONTROLLER_TTL_MS) {
+      return this.controllerCache.value;
+    }
+    let value: TailnetControllerStatus | null = null;
+    try {
+      const raw = await this.call<unknown>(null, 'GET', '/tailnet/controller/status', undefined, PROBE_TIMEOUT_MS);
+      value = normalizeControllerStatus(raw);
+    } catch {
+      value = null;
+    }
+    this.controllerCache = { at: this.now(), value };
+    return value;
+  }
+
+  async overview(force = false): Promise<TailnetOverviewWithController> {
+    const controllerPromise = this.controllerStatus(force);
     let st: TsStatus;
     try {
       st = await this.readStatus();
     } catch (e) {
-      return { backendState: '', version: '', tailnet: '', self: null, peers: [], error: e instanceof Error ? e.message : String(e) };
+      const controller = await controllerPromise;
+      return {
+        backendState: '',
+        version: '',
+        tailnet: '',
+        self: null,
+        peers: [],
+        controller,
+        error: e instanceof Error ? e.message : String(e),
+      };
     }
     const self = st.Self ? toNode(st.Self, true) : null;
     const peers = Object.values(st.Peer ?? {}).map((p) => toNode(p, false));
     peers.sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name));
     const running = st.BackendState === 'Running';
-    await Promise.all([
+    const [controller] = await Promise.all([
+      controllerPromise,
       self ? this.probe(null, force).then((v) => void (self.cosyee = v)) : Promise.resolve(),
       ...peers
         .filter((n) => running && n.online && n.ip && !NO_CLIENT_OS.has(n.os.toLowerCase()))
         .map((n) => this.probe(n.ip, force).then((v) => void (n.cosyee = v))),
     ]);
-    return { backendState: st.BackendState ?? '', version: st.Version ?? '', tailnet: (st.MagicDNSSuffix ?? '').replace(/\.$/, ''), self, peers };
+    return {
+      backendState: st.BackendState ?? '',
+      version: st.Version ?? '',
+      tailnet: (st.MagicDNSSuffix ?? '').replace(/\.$/, ''),
+      self,
+      peers,
+      controller,
+    };
   }
 
   /** 'self' → null；对端 IP 必须是当前 tailnet 里的节点 */

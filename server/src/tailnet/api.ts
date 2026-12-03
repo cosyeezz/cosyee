@@ -12,11 +12,14 @@ import type {
   TailnetDevice,
   TailnetDeviceList,
   TailnetNode,
-  TailnetOverview,
   TailnetPruneResult,
 } from '@cosyee/shared';
 import { cosyeeHome } from '../paths.js';
-import { validHostname, type TailnetNodes } from './nodes.js';
+import { validHostname, type TailnetControllerStatus, type TailnetNodes, type TailnetOverviewWithController } from './nodes.js';
+
+export interface TailnetDeviceListWithController extends TailnetDeviceList {
+  controller: TailnetControllerStatus | null;
+}
 
 export const TAILSCALE_API_BASE = 'https://api.tailscale.com/api/v2';
 export const DEFAULT_TAILNET_TAGS: readonly string[] = ['tag:cosyee'];
@@ -579,21 +582,22 @@ export class TailnetApi {
   }
 
   /** 合并官方设备列表与本地 tailscale status；未配置凭据时退回本地 status 并返回 managed: false */
-  async mergedDevices(nodes?: TailnetNodes, force = false): Promise<TailnetDeviceList> {
+  async mergedDevices(nodes?: TailnetNodes, force = false): Promise<TailnetDeviceListWithController> {
     if (!this.isConfigured()) {
-      const overview: TailnetOverview | null = nodes ? await nodes.overview(force) : null;
+      const overview: TailnetOverviewWithController | null = nodes ? await nodes.overview(force) : null;
       const localNodes = overview ? [...(overview.self ? [overview.self] : []), ...overview.peers] : [];
       return {
         managed: false,
         tailnet: overview?.tailnet ?? '',
         devices: localNodes.map((n) => localNodeToDevice(n, overview?.version ?? '')),
+        controller: overview?.controller ?? null,
         ...(overview?.error ? { error: overview.error } : {}),
       };
     }
 
     const [apiDevices, overview] = await Promise.all([
       this.listDevices(),
-      nodes ? nodes.overview(force) : Promise.resolve<TailnetOverview | null>(null),
+      nodes ? nodes.overview(force) : Promise.resolve<TailnetOverviewWithController | null>(null),
     ]);
 
     const localNodes = overview ? [...(overview.self ? [overview.self] : []), ...overview.peers] : [];
@@ -637,6 +641,7 @@ export class TailnetApi {
       managed: true,
       tailnet: overview?.tailnet || extractTailnetFromDevices(apiDevices),
       devices,
+      controller: overview?.controller ?? null,
     };
   }
 }

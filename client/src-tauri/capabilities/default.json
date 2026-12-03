@@ -68,6 +68,9 @@
     "allow-qr-scan-screen",
     "allow-manage",
     "allow-pick-folder",
-    "allow-remote-manage"
+    "allow-remote-manage",
+    "allow-get-close-pref",
+    "allow-set-close-pref",
+    "allow-window-close-decide"
   ]
 }

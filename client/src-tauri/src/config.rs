@@ -33,6 +33,44 @@ pub enum Mode {
     Source,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CloseTailscale {
+    #[default]
+    Ask,
+    Keep,
+    Stop,
+}
+
+impl CloseTailscale {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CloseTailscale::Ask => "ask",
+            CloseTailscale::Keep => "keep",
+            CloseTailscale::Stop => "stop",
+        }
+    }
+
+    /// 解析配置中的关闭偏好：缺失或非法值一律回落为 `Ask`。
+    pub fn parse_or_default(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some("keep") => CloseTailscale::Keep,
+            Some("stop") => CloseTailscale::Stop,
+            _ => CloseTailscale::Ask,
+        }
+    }
+
+    /// 严格解析前端传入的关闭偏好（仅接受 ask / keep / stop）。
+    pub fn parse_strict(raw: &str) -> Result<Self, String> {
+        match raw.trim() {
+            "ask" => Ok(CloseTailscale::Ask),
+            "keep" => Ok(CloseTailscale::Keep),
+            "stop" => Ok(CloseTailscale::Stop),
+            other => Err(format!("无效的关闭偏好：{other}（仅支持 ask / keep / stop）")),
+        }
+    }
+}
+
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct SourceConfig {
     pub path: String,
@@ -47,6 +85,7 @@ pub struct HostConfig {
     pub mode: Mode,
     pub source: SourceConfig,
     pub remote: bool,
+    pub close_tailscale: CloseTailscale,
 }
 
 pub fn default_source_path(home: &Path) -> String {
@@ -84,6 +123,9 @@ pub fn parse_config(text: &str, home: &Path) -> HostConfig {
             branch: field("branch").unwrap_or_else(|| DEFAULT_BRANCH.to_string()),
         },
         remote: o.get("remote").and_then(Value::as_bool).unwrap_or(false),
+        close_tailscale: CloseTailscale::parse_or_default(
+            o.get("close_tailscale").and_then(Value::as_str),
+        ),
     }
 }
 
@@ -125,6 +167,16 @@ pub fn update_at(home: &Path, f: impl FnOnce(&mut Map<String, Value>)) -> Result
 
 pub fn update(f: impl FnOnce(&mut Map<String, Value>)) -> Result<(), String> {
     update_at(&cosyee_home(), f)
+}
+
+pub fn set_close_tailscale_at(home: &Path, pref: CloseTailscale) -> Result<(), String> {
+    update_at(home, |o| {
+        o.insert("close_tailscale".into(), Value::String(pref.as_str().to_string()));
+    })
+}
+
+pub fn set_close_tailscale(pref: CloseTailscale) -> Result<(), String> {
+    set_close_tailscale_at(&cosyee_home(), pref)
 }
 
 // ───────────── 跨进程互斥锁 ─────────────
@@ -257,5 +309,54 @@ mod tests {
         drop(first);
         assert!(!manage_locked_at(&t.0));
         assert!(try_manage_lock_at(&t.0).unwrap().is_some());
+    }
+
+    #[test]
+    fn close_tailscale_defaults_to_ask_when_missing_or_invalid() {
+        let home = Path::new("/h");
+        assert_eq!(parse_config("{}", home).close_tailscale, CloseTailscale::Ask);
+        assert_eq!(
+            parse_config(r#"{"close_tailscale":"invalid"}"#, home).close_tailscale,
+            CloseTailscale::Ask
+        );
+        assert_eq!(
+            parse_config(r#"{"close_tailscale":""}"#, home).close_tailscale,
+            CloseTailscale::Ask
+        );
+        assert_eq!(
+            parse_config(r#"{"close_tailscale":123}"#, home).close_tailscale,
+            CloseTailscale::Ask
+        );
+        assert_eq!(
+            parse_config(r#"{"close_tailscale":true}"#, home).close_tailscale,
+            CloseTailscale::Ask
+        );
+    }
+
+    #[test]
+    fn close_tailscale_parses_valid_values_and_persists() {
+        let home = Path::new("/h");
+        assert_eq!(
+            parse_config(r#"{"close_tailscale":"ask"}"#, home).close_tailscale,
+            CloseTailscale::Ask
+        );
+        assert_eq!(
+            parse_config(r#"{"close_tailscale":"keep"}"#, home).close_tailscale,
+            CloseTailscale::Keep
+        );
+        assert_eq!(
+            parse_config(r#"{"close_tailscale":"stop"}"#, home).close_tailscale,
+            CloseTailscale::Stop
+        );
+        assert!(CloseTailscale::parse_strict("bogus").is_err());
+
+        let t = TempDir::new("close-pref");
+        assert_eq!(load_from(&t.0).close_tailscale, CloseTailscale::Ask);
+        set_close_tailscale_at(&t.0, CloseTailscale::Keep).unwrap();
+        assert_eq!(load_from(&t.0).close_tailscale, CloseTailscale::Keep);
+        set_close_tailscale_at(&t.0, CloseTailscale::Stop).unwrap();
+        assert_eq!(load_from(&t.0).close_tailscale, CloseTailscale::Stop);
+        set_close_tailscale_at(&t.0, CloseTailscale::Ask).unwrap();
+        assert_eq!(load_from(&t.0).close_tailscale, CloseTailscale::Ask);
     }
 }

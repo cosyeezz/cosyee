@@ -22,7 +22,7 @@ use crate::serverjob;
 use crate::source;
 
 pub const PACKAGE_URL: &str = "https://codeload.github.com/cosyeezz/cosyee/tar.gz/refs/heads/server-dist";
-const PORT: u16 = 7878;
+pub(crate) const PORT: u16 = 7878;
 
 /// 安装日志（页面轮询 local_log 读增量）
 static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());

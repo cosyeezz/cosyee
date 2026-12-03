@@ -1,6 +1,8 @@
 // 内置 Tailscale 组件（cosyee-tailnet）客户端管理模块。
 // 负责：平台支持判断、配置持久化、启动期代理与组件拉起、操作日志、以及全部 tailnet_* 和 app_relaunch 命令。
 pub mod component;
+#[cfg(not(target_os = "android"))]
+pub mod controller;
 pub mod manifest;
 pub mod proxy;
 #[cfg(not(target_os = "android"))]
@@ -1063,6 +1065,8 @@ pub struct UnifiedStatus {
     pub self_node: Option<UnifiedSelf>,
     #[serde(rename = "authUrl")]
     pub auth_url: Option<String>,
+    #[serde(rename = "connectingSecs")]
+    pub connecting_secs: Option<u64>,
     pub error: Option<String>,
     pub busy: Option<&'static str>,
 }
@@ -1145,6 +1149,7 @@ pub async fn tailnet_unified_status() -> Result<UnifiedStatus, String> {
                     state: "error",
                     self_node: None,
                     auth_url: None,
+                    connecting_secs: None,
                     error: unsupported_reason.or_else(|| Some("当前平台不支持内置 Tailscale".into())),
                     busy,
                 };
@@ -1167,6 +1172,7 @@ pub async fn tailnet_unified_status() -> Result<UnifiedStatus, String> {
                     state,
                     self_node: None,
                     auth_url: None,
+                    connecting_secs: None,
                     error,
                     busy,
                 };
@@ -1195,6 +1201,7 @@ pub async fn tailnet_unified_status() -> Result<UnifiedStatus, String> {
                         state,
                         self_node,
                         auth_url: cs.auth_url.filter(|u| !u.is_empty()),
+                        connecting_secs: None,
                         error,
                         busy,
                     }
@@ -1208,6 +1215,7 @@ pub async fn tailnet_unified_status() -> Result<UnifiedStatus, String> {
                     state: "error",
                     self_node: None,
                     auth_url: None,
+                    connecting_secs: None,
                     error: Some(e),
                     busy,
                 },
@@ -1231,6 +1239,7 @@ pub async fn tailnet_unified_status() -> Result<UnifiedStatus, String> {
                     state: "error",
                     self_node: None,
                     auth_url: None,
+                    connecting_secs: None,
                     error: unsupported_reason.or_else(|| Some("当前平台不支持系统级 Tailscale".into())),
                     busy,
                 };
@@ -1248,6 +1257,7 @@ pub async fn tailnet_unified_status() -> Result<UnifiedStatus, String> {
                     state: "not-installed",
                     self_node: None,
                     auth_url: None,
+                    connecting_secs: None,
                     error: None,
                     busy,
                 };
@@ -1255,6 +1265,19 @@ pub async fn tailnet_unified_status() -> Result<UnifiedStatus, String> {
             let update_available = latest
                 .as_deref()
                 .is_some_and(|lat| manifest::is_newer_version(lat, &version));
+
+            // 单一所有者规则：7879 守护进程在线时只读守护进程的控制器状态，不本地跑 tick；否则本地跑 tick。
+            let ctl = match controller::resolve_owner(crate::daemon::daemon_running()) {
+                controller::Owner::Daemon => crate::daemon::tailnet_ctl_status().ok(),
+                controller::Owner::Local => Some(controller::tick_stored(&l).snapshot(std::time::Instant::now())),
+            };
+            let connecting_secs = ctl.as_ref().and_then(|c| c.connecting_secs);
+            let ctl_auth_url = ctl
+                .as_ref()
+                .and_then(|c| c.auth_url.clone())
+                .filter(|u| !u.is_empty());
+            let ctl_error = ctl.as_ref().and_then(|c| c.error.clone());
+
             let Some(ds) = system::daemon_status(&l) else {
                 system::maybe_spawn_unprivileged_start(&mgr);
                 let busy = busy.or_else(|| system::is_auto_starting().then_some("starting"));
@@ -1266,8 +1289,9 @@ pub async fn tailnet_unified_status() -> Result<UnifiedStatus, String> {
                     update_available,
                     state: "stopped",
                     self_node: None,
-                    auth_url: None,
-                    error: None,
+                    auth_url: ctl_auth_url,
+                    connecting_secs,
+                    error: ctl_error,
                     busy,
                 };
             };
@@ -1281,8 +1305,9 @@ pub async fn tailnet_unified_status() -> Result<UnifiedStatus, String> {
                 update_available,
                 state,
                 self_node,
-                auth_url: ds.auth_url.filter(|u| !u.is_empty()),
-                error: None,
+                auth_url: ds.auth_url.filter(|u| !u.is_empty()).or(ctl_auth_url),
+                connecting_secs,
+                error: if state == "connected" { None } else { ctl_error },
                 busy,
             }
         }
@@ -1507,7 +1532,14 @@ pub async fn tailnet_unified_start() -> Result<OkResp, String> {
         let guard = take_busy_kind(&mgr, BUSY_STARTING)?;
         tauri::async_runtime::spawn_blocking(move || {
             let _g = guard;
-            system::ensure_running_blocking(Some(&mgr), true)?;
+            match controller::resolve_owner(crate::daemon::daemon_running()) {
+                controller::Owner::Daemon => {
+                    crate::daemon::tailnet_ctl_start()?;
+                }
+                controller::Owner::Local => {
+                    controller::start(Some(&mgr), true)?;
+                }
+            }
             Ok(OkResp { ok: true })
         })
         .await
@@ -2274,6 +2306,7 @@ mod tests {
             state: "connected",
             self_node: build_unified_self("win-pc", Some("win-pc.tail1.ts.net."), &["fd7a::1".into(), "100.64.0.9".into()]),
             auth_url: None,
+            connecting_secs: Some(3),
             error: None,
             busy: Some("installing"),
         };
@@ -2286,6 +2319,7 @@ mod tests {
         assert_eq!(v["self"]["ip"], "100.64.0.9");
         assert_eq!(v["self"]["dnsName"], "win-pc.tail1.ts.net");
         assert_eq!(v["authUrl"], serde_json::Value::Null);
+        assert_eq!(v["connectingSecs"], 3);
         assert_eq!(v["busy"], "installing");
         assert!(v.get("retiredNodes").is_none());
     }

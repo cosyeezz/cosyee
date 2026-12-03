@@ -319,7 +319,45 @@
   #add > :nth-child(4) { animation-delay: 120ms; }
   #add > :nth-child(5) { animation-delay: 160ms; }
 
-  .prefs { margin-top: 6px; }
+  .prefs { margin-top: 6px; display: flex; flex-direction: column; gap: 6px; }
+  .pref-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    padding: 4px 2px; font-size: 13px; color: var(--text-2);
+  }
+  .pref-row[hidden] { display: none; }
+  .pref-lbl { flex: 0 0 auto; }
+  .pref-ctl { flex: 0 1 auto; min-width: 0; }
+  .pref-ctl .seg { height: 32px; }
+  .pref-ctl .seg button { height: 26px; padding: 0 10px; font-size: 12px; }
+
+  /* ───── 关闭主窗口确认弹窗 ───── */
+  .cc-scrim {
+    position: fixed; inset: 0; z-index: 120; display: flex; align-items: center; justify-content: center;
+    padding: 16px;
+    background-color: rgb(8 6 4 / .56); -webkit-backdrop-filter: blur(6px) saturate(1.2); backdrop-filter: blur(6px) saturate(1.2);
+  }
+  :root[data-theme="light"] .cc-scrim { background-color: rgb(60 48 32 / .28); }
+  .cc-scrim[hidden] { display: none; }
+  .cc-dialog {
+    width: min(420px, calc(100vw - 32px)); padding: 20px;
+    background: var(--bg-menu); border: 1px solid var(--border-strong); border-radius: var(--r-lg);
+    box-shadow: inset 0 1px 0 var(--card-hi), 0 40px 90px -36px rgb(0 0 0 / .75), 0 8px 24px -12px rgb(0 0 0 / .4);
+    display: flex; flex-direction: column; gap: 12px;
+  }
+  .cc-title { margin: 0; font-size: 15px; font-weight: 600; line-height: 1.4; color: var(--text); }
+  .cc-desc { margin: 0; font-size: 12.5px; line-height: 1.55; color: var(--text-3); }
+  .cc-err {
+    margin: 0; padding: 9px 11px; border-radius: 8px; font-size: 12px; line-height: 1.5;
+    color: var(--danger); background: color-mix(in srgb, var(--danger) 10%, transparent);
+    border: 1px solid color-mix(in srgb, var(--danger) 30%, transparent);
+    overflow-wrap: anywhere;
+  }
+  .cc-err[hidden] { display: none; }
+  .cc-acts { display: flex; flex-direction: column; gap: 10px; margin-top: 2px; }
+  .cc-btn { width: 100%; justify-content: center; }
+  .cc-stop-wrap { display: flex; flex-direction: column; gap: 4px; }
+  .cc-stop-note { font-size: 11.5px; line-height: 1.45; color: var(--text-3); text-align: center; }
+  .cc-remember { margin-top: 2px; }
 
   /* ───── 本机服务 / 组件 ───── */
   #local .card { padding: 18px 18px 6px; }
@@ -1031,6 +1069,7 @@
     background: color-mix(in srgb, var(--accent) 9%, var(--bg-elev));
     border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border));
   }
+  .ts-auth .auth-acts { display: flex; align-items: center; gap: 6px; }
   .ts-auth a { display: block; font: 12px/1.5 var(--font-mono); color: var(--accent); text-decoration: none; word-break: break-all; }
   .ts-auth a:hover { text-decoration: underline; text-underline-offset: 3px; }
   .ts-peers { border-top: 1px solid color-mix(in srgb, var(--border) 70%, transparent); }
@@ -1302,6 +1341,11 @@
 
     <div class="prefs">
       <label class="toggle"><span>启动时自动连接上次使用的服务器</span><input type="checkbox" role="switch" id="auto"></label>
+      <div class="pref-row" id="close-pref-row" hidden>
+        <span class="pref-lbl">关闭窗口时</span>
+        <div class="pref-ctl" id="close-pref-ctl"></div>
+      </div>
+      <p class="sub-hint error" id="close-pref-err" role="alert"></p>
     </div>
   </section>
 
@@ -1320,7 +1364,10 @@
       <div class="ts-auth" id="ts-auth" hidden>
         <div class="auth-head">
           <span>在浏览器打开链接完成登录：</span>
-          <button type="button" class="btn sm ghost" id="ts-auth-copy"><svg class="i"><use href="#i-copy"/></svg><span>复制链接</span></button>
+          <div class="auth-acts">
+            <button type="button" class="btn sm primary" id="ts-auth-open">打开登录</button>
+            <button type="button" class="btn sm ghost" id="ts-auth-copy"><svg class="i"><use href="#i-copy"/></svg><span>复制链接</span></button>
+          </div>
         </div>
         <a id="ts-auth-link" href="#" target="_blank" rel="noopener noreferrer"></a>
       </div>
@@ -1351,6 +1398,21 @@
     </div>
   </footer>
 </main>
+<div class="cc-scrim" id="close-confirm-scrim" hidden>
+  <div class="cc-dialog" id="close-confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="cc-title">
+    <h3 class="cc-title" id="cc-title">关闭窗口后，Tailscale 是否继续运行？</h3>
+    <p class="cc-desc">保持运行可让其他设备继续访问本机；关闭窗口不会停止后台守护进程。</p>
+    <p class="cc-err" id="cc-err" role="alert" hidden></p>
+    <div class="cc-acts">
+      <button type="button" class="btn primary cc-btn" id="cc-keep">保持运行</button>
+      <div class="cc-stop-wrap">
+        <button type="button" class="btn danger cc-btn" id="cc-stop">关闭 Tailscale</button>
+        <span class="cc-stop-note">关闭后，其他设备将无法访问本机</span>
+      </div>
+    </div>
+    <label class="confirm-opt cc-remember"><input type="checkbox" id="cc-remember"><span>记住选择</span></label>
+  </div>
+</div>
 <script>
 (function () {
   'use strict';
@@ -1507,9 +1569,9 @@
     }
   } catch (e) { /* 忽略 */ }
   // 一次性参数用完就从地址里去掉，刷新时不重复执行
-  if (params.has('stop') || params.has('lost')) {
+  if (params.has('stop') || params.has('lost') || params.has('close') || params.has('close_err')) {
     var clean = new URLSearchParams(location.search);
-    clean.delete('stop'); clean.delete('lost');
+    clean.delete('stop'); clean.delete('lost'); clean.delete('close'); clean.delete('close_err');
     history.replaceState(null, '', location.pathname + (clean.toString() ? '?' + clean : ''));
   }
 
@@ -4532,6 +4594,11 @@
     var st = tsStatus;
     var busy = tsActionBusy || !!st.busy;
     var state = st.state || 'stopped';
+    var hasConnectingSecs = typeof st.connectingSecs === 'number';
+    // 后端只在满 10 秒后才写入 authUrl；控制器进入 NeedsLogin 后 connectingSecs 会变为 null，
+    // 因此有 authUrl 也视为已超过 10 秒，避免文字退回「正在连接…」。
+    var connectingOver10 = state === 'connecting' && ((hasConnectingSecs && st.connectingSecs >= 10) || !!st.authUrl);
+    var connectingUnder10 = state === 'connecting' && hasConnectingSecs && st.connectingSecs < 10;
 
     var titleEl = $('ts-title');
     titleEl.textContent = '';
@@ -4549,7 +4616,7 @@
     } else if (state === 'connecting') {
       titleEl.append('连接中');
       var cSpan = h('span', 'st');
-      cSpan.append(h('span', 'dot warn'), '正在连接…');
+      cSpan.append(h('span', 'dot warn'), connectingOver10 ? '正在连接，已超过 10 秒' : '正在连接…');
       titleEl.appendChild(cSpan);
     } else if (state === 'needs-login') {
       titleEl.append('需要登录');
@@ -4639,7 +4706,7 @@
     errEl.textContent = errLine;
     errEl.hidden = !errLine;
 
-    var authUrl = state !== 'connected' ? (st.authUrl || tsAuthUrl) : '';
+    var authUrl = (state !== 'connected' && !connectingUnder10) ? (st.authUrl || tsAuthUrl) : '';
     var authBox = $('ts-auth');
     authBox.hidden = !authUrl;
     if (authUrl) {
@@ -4865,6 +4932,17 @@
     tsPeersHd.onkeydown = function (e) {
       if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleTsPeers(); }
     };
+    $('ts-auth-open').onclick = function () {
+      var url = $('ts-auth-link').textContent;
+      if (!url) return;
+      if (invoke) {
+        invoke('plugin:opener|open_url', { url: url }).catch(function () {
+          window.open(url, '_blank', 'noopener,noreferrer');
+        });
+      } else {
+        window.open(url, '_blank', 'noopener,noreferrer');
+      }
+    };
     $('ts-auth-copy').onclick = async function () {
       var url = $('ts-auth-link').textContent;
       if (!url) return;
@@ -5031,8 +5109,132 @@
     }).catch(function () {});
   }
 
+  // ───── 关闭窗口偏好与确认弹窗（仅桌面端） ─────
+  if (invoke) {
+    var closePrefRow = $('close-pref-row');
+    var closePrefCtl = $('close-pref-ctl');
+    var closePrefErr = $('close-pref-err');
+    var closePrefVal = 'ask';
+    var closePrefSeg = createSeg({
+      label: '关闭窗口时',
+      options: [
+        { value: 'ask', label: '每次询问' },
+        { value: 'keep', label: '总是保持运行' },
+        { value: 'stop', label: '总是关闭 Tailscale' },
+      ],
+      onSelect: function (v) {
+        var prev = closePrefVal;
+        closePrefErr.textContent = '';
+        closePrefSeg.setDisabled(true);
+        invoke('set_close_pref', { pref: v }).then(function (saved) {
+          closePrefVal = saved || v;
+          closePrefSeg.set(closePrefVal, false);
+        }, function (e) {
+          closePrefSeg.set(prev, false);
+          closePrefErr.textContent = '保存关闭设置失败：' + errText(e);
+        }).finally(function () {
+          closePrefSeg.setDisabled(false);
+        });
+      },
+    });
+    closePrefCtl.appendChild(closePrefSeg.el);
+
+    function refreshClosePref() {
+      invoke('get_close_pref').then(function (pref) {
+        if (pref === 'ask' || pref === 'keep' || pref === 'stop') {
+          closePrefVal = pref;
+          closePrefSeg.set(pref, false);
+          closePrefRow.hidden = false;
+        }
+      }).catch(function () { /* 手机端无此命令，保持隐藏 */ });
+    }
+    refreshClosePref();
+
+    var ccScrim = $('close-confirm-scrim');
+    var ccErr = $('cc-err');
+    var ccKeep = $('cc-keep');
+    var ccStop = $('cc-stop');
+    var ccRemember = $('cc-remember');
+    var ccBusy = false;
+
+    function setCcBusy(busy) {
+      ccBusy = busy;
+      ccKeep.disabled = busy;
+      ccStop.disabled = busy;
+      ccRemember.disabled = busy;
+      ccStop.textContent = busy ? '正在关闭 Tailscale…' : '关闭 Tailscale';
+    }
+
+    function openCloseConfirm(errMsg) {
+      setCcBusy(false);
+      ccRemember.checked = false;
+      if (errMsg) {
+        ccErr.textContent = errMsg;
+        ccErr.hidden = false;
+      } else {
+        ccErr.textContent = '';
+        ccErr.hidden = true;
+      }
+      ccScrim.hidden = false;
+      ccKeep.focus({ preventScroll: true });
+    }
+
+    function dismissCloseConfirm() {
+      if (ccBusy) return;
+      ccScrim.hidden = true;
+      ccErr.textContent = '';
+      ccErr.hidden = true;
+    }
+
+    function decideClose(action) {
+      if (ccBusy) return;
+      var remember = !!ccRemember.checked;
+      ccErr.textContent = '';
+      ccErr.hidden = true;
+      setCcBusy(action === 'stop');
+      if (action === 'keep') {
+        ccKeep.disabled = true;
+        ccStop.disabled = true;
+        ccRemember.disabled = true;
+      }
+      invoke('window_close_decide', { action: action, remember: remember }).then(function () {
+        refreshClosePref();
+      }, function (e) {
+        setCcBusy(false);
+        ccErr.textContent = errText(e);
+        ccErr.hidden = false;
+        refreshClosePref();
+        ccKeep.focus({ preventScroll: true });
+      });
+    }
+
+    ccKeep.onclick = function () { decideClose('keep'); };
+    ccStop.onclick = function () { decideClose('stop'); };
+    ccScrim.onclick = function (e) {
+      if (e.target === ccScrim) dismissCloseConfirm();
+    };
+    document.addEventListener('keydown', function (e) {
+      if (!ccScrim.hidden && e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        dismissCloseConfirm();
+      }
+    });
+
+    if (T && T.event && T.event.listen) {
+      T.event.listen('close-confirm', function (ev) {
+        var payload = ev && ev.payload;
+        var err = payload && typeof payload === 'object' ? (payload.error || '') : '';
+        openCloseConfirm(err);
+      }).catch(function () {});
+    }
+    if (params.has('close')) {
+      openCloseConfirm(params.get('close_err') || '');
+    }
+  }
+
   // 启动时自动连接（从服务端页面回来时带 ?list=1，不自动连接）
-  if (!params.has('list') && auto.checked) {
+  if (!params.has('list') && !params.has('close') && auto.checked) {
     var last = localStorage.getItem(LAST);
     var s = load().filter(function (x) { return x.id === last; })[0];
     if (s) connect(s);

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { TsStatus } from './cli.js';
-import { ManageCallError, TailnetNodes, validHostname } from './nodes.js';
+import { ManageCallError, TailnetNodes, validHostname, type TailnetControllerStatus } from './nodes.js';
 
 const status: TsStatus = {
   Version: '1.106.1',
@@ -72,7 +72,79 @@ describe('TailnetNodes', () => {
   });
 
   it('读不到本机状态时返回 error 而不是抛错', async () => {
-    const nodes = new TailnetNodes({ readStatus: async () => { throw new Error('找不到 tailscale 命令行'); } });
-    expect((await nodes.overview()).error).toBe('找不到 tailscale 命令行');
+    const nodes = new TailnetNodes({
+      readStatus: async () => { throw new Error('找不到 tailscale 命令行'); },
+      fetch: fakeFetch(() => { throw new TypeError('fetch failed'); }),
+    });
+    const o = await nodes.overview();
+    expect(o.error).toBe('找不到 tailscale 命令行');
+    expect(o.controller).toBeNull();
+  });
+
+  it('从本机 7879 读取 controller/status 并附加到 overview', async () => {
+    let t = 1_000;
+    let ctl: TailnetControllerStatus = { state: 'starting', connectingSecs: 10, authUrl: 'https://login.tailscale.com/a/test1', error: null };
+    const fetch = fakeFetch((url) => {
+      if (url === 'http://127.0.0.1:7879/manage/v1/tailnet/controller/status') return Response.json(ctl);
+      if (url.startsWith('http://100.64.0.2:7879/manage/v1/tailnet/status')) return Response.json(remote);
+      throw new TypeError('fetch failed');
+    });
+    const nodes = new TailnetNodes({ readStatus: async () => status, fetch, now: () => t });
+
+    const o1 = await nodes.overview();
+    expect(o1.tailnet).toBe('tail1234.ts.net');
+    expect(o1.self?.ip).toBe('100.64.0.1');
+    expect(o1.controller).toEqual(ctl);
+
+    // force=true 绕过短缓存，读取最新状态
+    ctl = { state: 'running', connectingSecs: null, authUrl: null, error: null };
+    const o2 = await nodes.overview(true);
+    expect(o2.controller).toEqual(ctl);
+
+    // 超过短 TTL 后自动刷新
+    ctl = { state: 'needs_login', connectingSecs: null, authUrl: 'https://login.tailscale.com/a/test2', error: null };
+    t += 3_000;
+    const o3 = await nodes.overview(false);
+    expect(o3.controller).toEqual(ctl);
+  });
+
+  it('7879 不可达或响应非法时 controller 为 null 且不影响原有字段', async () => {
+    const down = new TailnetNodes({
+      readStatus: async () => status,
+      fetch: fakeFetch((url) => {
+        if (url.includes('/tailnet/controller/status')) throw new TypeError('connect ECONNREFUSED');
+        if (url.startsWith('http://100.64.0.2:7879/manage/v1/tailnet/status')) return Response.json(remote);
+        throw new TypeError('fetch failed');
+      }),
+    });
+    const o1 = await down.overview();
+    expect(o1.controller).toBeNull();
+    expect(o1.tailnet).toBe('tail1234.ts.net');
+    expect(o1.peers.find((p) => p.name === 'win')?.cosyee).toEqual(remote);
+
+    const bad = new TailnetNodes({
+      readStatus: async () => status,
+      fetch: fakeFetch((url) => {
+        if (url.includes('/tailnet/controller/status')) return Response.json({ state: 'unknown_state' });
+        throw new TypeError('fetch failed');
+      }),
+    });
+    const o2 = await bad.overview();
+    expect(o2.controller).toBeNull();
+    expect(o2.self?.ip).toBe('100.64.0.1');
+  });
+
+  it('本机 tailscale status 失败时仍返回 7879 controller 状态', async () => {
+    const ctl = { state: 'needs_login', connectingSecs: null, authUrl: 'https://login.tailscale.com/a/xyz', error: null };
+    const nodes = new TailnetNodes({
+      readStatus: async () => { throw new Error('tailscaled 未就绪'); },
+      fetch: fakeFetch((url) => {
+        if (url.endsWith('/manage/v1/tailnet/controller/status')) return Response.json(ctl);
+        throw new TypeError('fetch failed');
+      }),
+    });
+    const o = await nodes.overview();
+    expect(o.error).toBe('tailscaled 未就绪');
+    expect(o.controller).toEqual(ctl);
   });
 });

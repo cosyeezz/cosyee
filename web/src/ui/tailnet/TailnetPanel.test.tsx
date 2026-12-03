@@ -15,6 +15,12 @@ import TailnetPanel, {
 
 let root: Root | null = null;
 let host: HTMLElement | null = null;
+function unmount() {
+  act(() => root?.unmount());
+  host?.remove();
+  root = host = null;
+}
+
 function mount(el: React.ReactElement) {
   host = document.createElement('div');
   document.body.appendChild(host);
@@ -587,5 +593,107 @@ describe('TailnetPanel', () => {
     });
     await flush();
     expect(credCalls2()).toBe(1);
+  });
+
+  it('控制器 starting 时 connectingSecs=9 不显示登录链接，connectingSecs=10 显示链接与打开登录按钮', async () => {
+    const authUrl = 'https://login.tailscale.com/a/abc123';
+    stubFetch((url) => {
+      if (url.includes('/api/tailnet/cred')) return credEmpty;
+      return {
+        ...localList,
+        controller: { state: 'starting', connectingSecs: 9, authUrl, error: null },
+      };
+    });
+
+    mount(<TailnetPanel open onClose={vi.fn()} />);
+    await flush();
+    expect(document.body.querySelector('a[href]')).toBeNull();
+    expect(document.body.textContent).not.toContain(authUrl);
+    expect(document.body.textContent).not.toContain('打开登录');
+
+    unmount();
+
+    stubFetch((url) => {
+      if (url.includes('/api/tailnet/cred')) return credEmpty;
+      return {
+        ...localList,
+        controller: { state: 'starting', connectingSecs: 10, authUrl, error: null },
+      };
+    });
+
+    mount(<TailnetPanel open onClose={vi.fn()} />);
+    await flush();
+    expect(document.body.textContent).toContain(authUrl);
+    const link = document.body.querySelector<HTMLAnchorElement>('a[href]');
+    expect(link).not.toBeNull();
+    expect(link!.textContent?.trim()).toBe('打开登录');
+    expect(link!.getAttribute('href')).toBe(authUrl);
+    expect(link!.getAttribute('target')).toBe('_blank');
+    expect(link!.getAttribute('rel')).toBe('noopener noreferrer');
+  });
+
+  it('控制器 needs_login 且 authUrl 非空时显示登录链接，authUrl 为 null 时不显示空链接', async () => {
+    const authUrl = 'https://login.tailscale.com/a/needs999';
+    stubFetch((url) => {
+      if (url.includes('/api/tailnet/cred')) return credConfigured;
+      return {
+        ...managedList,
+        controller: { state: 'needs_login', connectingSecs: null, authUrl, error: null },
+      };
+    });
+
+    mount(<TailnetPanel open onClose={vi.fn()} />);
+    await flush();
+    expect(document.body.textContent).toContain(authUrl);
+    const link = document.body.querySelector<HTMLAnchorElement>('a[href]');
+    expect(link?.getAttribute('href')).toBe(authUrl);
+    expect(link?.textContent?.trim()).toBe('打开登录');
+
+    unmount();
+
+    stubFetch((url) => {
+      if (url.includes('/api/tailnet/cred')) return credConfigured;
+      return {
+        ...managedList,
+        controller: { state: 'needs_login', connectingSecs: null, authUrl: null, error: null },
+      };
+    });
+
+    mount(<TailnetPanel open onClose={vi.fn()} />);
+    await flush();
+    expect(document.body.querySelector('a[href]')).toBeNull();
+    expect(document.body.textContent).not.toContain('打开登录');
+
+    unmount();
+
+    stubFetch((url) => {
+      if (url.includes('/api/tailnet/cred')) return credConfigured;
+      return {
+        ...managedList,
+        controller: { state: 'starting', connectingSecs: 15, authUrl: null, error: null },
+      };
+    });
+
+    mount(<TailnetPanel open onClose={vi.fn()} />);
+    await flush();
+    expect(document.body.querySelector('a[href]')).toBeNull();
+    expect(document.body.textContent).not.toContain('打开登录');
+  });
+
+  it('控制器 running 时不显示登录链接', async () => {
+    const authUrl = 'https://login.tailscale.com/a/stale';
+    stubFetch((url) => {
+      if (url.includes('/api/tailnet/cred')) return credConfigured;
+      return {
+        ...managedList,
+        controller: { state: 'running', connectingSecs: 12, authUrl, error: null },
+      };
+    });
+
+    mount(<TailnetPanel open onClose={vi.fn()} />);
+    await flush();
+    expect(document.body.querySelector('a[href]')).toBeNull();
+    expect(document.body.textContent).not.toContain(authUrl);
+    expect(document.body.textContent).not.toContain('打开登录');
   });
 });

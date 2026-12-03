@@ -123,6 +123,189 @@ fn set_servers(state: tauri::State<'_, Servers>, json: String) {
     }
 }
 
+// ───────────── 主窗口关闭拦截与 Tailscale 停止（桌面端） ─────────────
+
+/// 用户已确认关闭（或后台停止已完成），放行下一次 CloseRequested，避免 w.close() 死循环。
+#[cfg(desktop)]
+static CONFIRMED_CLOSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 正在执行关闭前停止 Tailscale，防止连点关闭按钮并发触发多次停止。
+#[cfg(desktop)]
+static CLOSE_STOP_IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(desktop)]
+struct CloseStopGuard;
+#[cfg(desktop)]
+impl Drop for CloseStopGuard {
+    fn drop(&mut self) {
+        CLOSE_STOP_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(desktop)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseAction {
+    /// 直接放行关闭窗口（已确认关闭，或偏好为 keep）
+    AllowClose,
+    /// 拦截关闭，后台停止 Tailscale 后再关窗
+    StopAndClose,
+    /// 拦截关闭，向主页面弹出确认对话框
+    Prompt,
+}
+
+/// 纯函数：根据「是否已确认关闭」与「关闭偏好」决定 CloseRequested 的处理动作。
+#[cfg(desktop)]
+fn decide_close_action(confirmed: bool, pref: config::CloseTailscale) -> CloseAction {
+    if confirmed {
+        return CloseAction::AllowClose;
+    }
+    match pref {
+        config::CloseTailscale::Keep => CloseAction::AllowClose,
+        config::CloseTailscale::Stop => CloseAction::StopAndClose,
+        config::CloseTailscale::Ask => CloseAction::Prompt,
+    }
+}
+
+/// 纯函数：是否需要调用 `api.prevent_close()` 拦截本次关闭。
+#[cfg(desktop)]
+fn should_prevent_close(action: CloseAction) -> bool {
+    !matches!(action, CloseAction::AllowClose)
+}
+
+/// 向本机守护进程 7879 发送 `POST /manage/v1/tailnet/stop`（不带 Origin、Host 为 127.0.0.1:7879）。
+#[cfg(desktop)]
+fn post_daemon_tailnet_stop() -> Result<(), String> {
+    use std::io::{Read, Write};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+    use std::time::Duration;
+
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), daemon::PORT);
+    let fail = |e: std::io::Error| format!("无法联系本机守护进程：{e}");
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).map_err(fail)?;
+    let timeout = Duration::from_secs(20);
+    s.set_read_timeout(Some(timeout)).map_err(fail)?;
+    s.set_write_timeout(Some(timeout)).map_err(fail)?;
+    let req = remote::request_bytes(
+        "POST",
+        &format!("127.0.0.1:{}", daemon::PORT),
+        "/tailnet/stop",
+        Some(&serde_json::json!({})),
+    );
+    s.write_all(&req).map_err(fail)?;
+    let mut raw = Vec::new();
+    let read = s.take(1024 * 1024).read_to_end(&mut raw);
+    let (status, body) = remote::parse_response(&raw, true)
+        .ok_or_else(|| read.map_or_else(fail, |_| "本机守护进程没有回应".into()))?;
+    if (200..300).contains(&status) {
+        return Ok(());
+    }
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+    let msg = v
+        .get("error")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("停止 Tailscale 失败");
+    Err(msg.to_string())
+}
+
+/// 关闭窗口前停止 Tailscale：守护进程在线时走 7879 路由避免两边各停一次，否则本地调用 controller。
+/// 绝不向守护进程发送退出指令（守护进程保持独立运行）。
+#[cfg(desktop)]
+fn stop_tailscale_for_close() -> Result<(), String> {
+    if daemon::daemon_running() {
+        post_daemon_tailnet_stop()
+    } else {
+        tailnet::controller::stop_managed().map(|_| ())
+    }
+}
+
+#[cfg(desktop)]
+fn encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// 向主页面触发关闭确认弹窗：已在本地 index.html 时发 close-confirm 事件；若当前停在服务端页面则先切回列表页带 ?close=1。
+#[cfg(desktop)]
+fn emit_close_confirm<R: tauri::Runtime>(w: &tauri::WebviewWindow<R>, error: Option<String>) {
+    use tauri::Emitter;
+    let on_home = w.url().is_ok_and(|u| u.as_str().starts_with(HOME));
+    if on_home {
+        let _ = w.emit("close-confirm", serde_json::json!({ "error": error }));
+    } else {
+        let extra = match error {
+            Some(err) if !err.trim().is_empty() => {
+                format!("&close=1&close_err={}", encode_query_component(err.trim()))
+            }
+            _ => "&close=1".to_string(),
+        };
+        go_list(w, &extra);
+    }
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+fn get_close_pref() -> String {
+    config::load().close_tailscale.as_str().to_string()
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+fn set_close_pref(pref: String) -> Result<String, String> {
+    let parsed = config::CloseTailscale::parse_strict(&pref)?;
+    config::set_close_tailscale(parsed)?;
+    Ok(parsed.as_str().to_string())
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+async fn window_close_decide(app: tauri::AppHandle, action: String, remember: bool) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    use tauri::Manager;
+
+    let pref = match action.trim() {
+        "keep" => config::CloseTailscale::Keep,
+        "stop" => config::CloseTailscale::Stop,
+        other => return Err(format!("无效的关闭动作：{other}（仅支持 keep / stop）")),
+    };
+    if remember {
+        config::set_close_tailscale(pref)?;
+    }
+    match pref {
+        config::CloseTailscale::Keep => {
+            CONFIRMED_CLOSE.store(true, Ordering::SeqCst);
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.close();
+            }
+            Ok(())
+        }
+        config::CloseTailscale::Stop => {
+            if CLOSE_STOP_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+                return Err("正在停止 Tailscale，请稍候".into());
+            }
+            let res = tauri::async_runtime::spawn_blocking(|| {
+                let _guard = CloseStopGuard;
+                stop_tailscale_for_close()
+            })
+            .await
+            .map_err(|e| format!("停止 Tailscale 任务异常：{e}"))?;
+            res?;
+            CONFIRMED_CLOSE.store(true, Ordering::SeqCst);
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.close();
+            }
+            Ok(())
+        }
+        config::CloseTailscale::Ask => unreachable!(),
+    }
+}
+
 /// 上次查到的 tailnet 节点名单（JSON 数组字符串），页面加载完先注入这份，再后台刷新。
 #[derive(Default)]
 struct PeerCache(std::sync::Mutex<String>);
@@ -277,7 +460,10 @@ pub fn run() {
         qrscan::qr_overlay_cancel,
         manage::manage,
         manage::pick_folder,
-        remote::remote_manage
+        remote::remote_manage,
+        get_close_pref,
+        set_close_pref,
+        window_close_decide
     ]);
     #[cfg(mobile)]
     let builder = builder.invoke_handler(tauri::generate_handler![
@@ -358,14 +544,55 @@ pub fn run() {
                 // 网页里的下载存进「下载」目录（WKWebView 没有下载处理时会直接取消）
                 .on_download(download::handle);
             let _window = builder.build()?;
-            // 主窗口关掉时一起关掉内置浏览器独立窗口（否则它单独留着，应用也不会退出）
+            // 主窗口关闭：按关闭偏好决定放行、停止 Tailscale 或弹窗确认；销毁时一起关掉内置浏览器独立窗口。
             #[cfg(desktop)]
             {
+                use std::sync::atomic::Ordering;
+                use tauri::Manager;
                 let handle = app.handle().clone();
-                _window.on_window_event(move |e| {
-                    if let tauri::WindowEvent::Destroyed = e {
+                _window.on_window_event(move |e| match e {
+                    tauri::WindowEvent::CloseRequested { api, .. } => {
+                        let confirmed = CONFIRMED_CLOSE.load(Ordering::SeqCst);
+                        let pref = config::load().close_tailscale;
+                        let action = decide_close_action(confirmed, pref);
+                        if should_prevent_close(action) {
+                            api.prevent_close();
+                        }
+                        match action {
+                            CloseAction::AllowClose => {}
+                            CloseAction::Prompt => {
+                                if let Some(w) = handle.get_webview_window("main") {
+                                    emit_close_confirm(&w, None);
+                                }
+                            }
+                            CloseAction::StopAndClose => {
+                                if CLOSE_STOP_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+                                    return;
+                                }
+                                let h = handle.clone();
+                                std::thread::spawn(move || {
+                                    let _guard = CloseStopGuard;
+                                    match stop_tailscale_for_close() {
+                                        Ok(()) => {
+                                            CONFIRMED_CLOSE.store(true, Ordering::SeqCst);
+                                            if let Some(w) = h.get_webview_window("main") {
+                                                let _ = w.close();
+                                            }
+                                        }
+                                        Err(err) => {
+                                            if let Some(w) = h.get_webview_window("main") {
+                                                emit_close_confirm(&w, Some(err));
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    tauri::WindowEvent::Destroyed => {
                         browserwin::close(&handle);
                     }
+                    _ => {}
                 });
             }
             #[cfg(target_os = "android")]
@@ -432,5 +659,32 @@ mod tests {
         assert!(parse_external_url("file:///etc/passwd").is_err());
         assert!(parse_external_url("mailto:test@example.com").is_err());
         assert!(parse_external_url("not a url").is_err());
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn decide_close_action_covers_all_prefs_and_confirmed_flag() {
+        use super::{decide_close_action, should_prevent_close, CloseAction};
+        use crate::config::CloseTailscale;
+
+        // 未确认关闭：ask -> Prompt（拦截），keep -> AllowClose（放行），stop -> StopAndClose（拦截）
+        let ask = decide_close_action(false, CloseTailscale::Ask);
+        assert_eq!(ask, CloseAction::Prompt);
+        assert!(should_prevent_close(ask));
+
+        let keep = decide_close_action(false, CloseTailscale::Keep);
+        assert_eq!(keep, CloseAction::AllowClose);
+        assert!(!should_prevent_close(keep));
+
+        let stop = decide_close_action(false, CloseTailscale::Stop);
+        assert_eq!(stop, CloseAction::StopAndClose);
+        assert!(should_prevent_close(stop));
+
+        // 已确认关闭：无论偏好为何都直接放行，避免二次触发 CloseRequested 死循环
+        for pref in [CloseTailscale::Ask, CloseTailscale::Keep, CloseTailscale::Stop] {
+            let act = decide_close_action(true, pref);
+            assert_eq!(act, CloseAction::AllowClose, "confirmed=true pref={pref:?}");
+            assert!(!should_prevent_close(act), "confirmed=true pref={pref:?}");
+        }
     }
 }

@@ -1,2 +1,3 @@
 - 委派：子代理后端接入、设计原则、用量口径 → delegate/
 - 约定：模型可见文本的措辞规范 → conventions/
+- Tailnet：客户端 Tailscale 控制器状态机与启停管理 → tailnet/

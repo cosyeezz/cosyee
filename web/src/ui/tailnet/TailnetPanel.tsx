@@ -19,11 +19,24 @@ import { Icon } from '../icons/Icon';
 import { inertLeaving, useAlwaysPresence } from '../twofa/motion';
 import './TailnetPanel.css';
 
+export type TailnetControllerState = 'stopped' | 'starting' | 'running' | 'needs_login' | 'error';
+
+export interface TailnetControllerStatus {
+  state: TailnetControllerState;
+  connectingSecs: number | null;
+  authUrl: string | null;
+  error: string | null;
+}
+
+export type TailnetDeviceListWithController = TailnetDeviceList & {
+  controller?: TailnetControllerStatus | null;
+};
+
 export interface TailnetPanelClient {
   tailnetCred: () => Promise<TailnetCredInfo>;
   tailnetSaveCred: (input: TailnetCredInput) => Promise<TailnetCredInfo>;
   tailnetClearCred: () => Promise<{ ok: true }>;
-  tailnetDevices: (force?: boolean) => Promise<TailnetDeviceList>;
+  tailnetDevices: (force?: boolean) => Promise<TailnetDeviceListWithController>;
   tailnetDeleteDevice: (id: string) => Promise<{ ok: true }>;
   tailnetRenameDevice: (id: string, name: string) => Promise<{ ok: true }>;
   tailnetSetKeyExpiry: (id: string, disabled: boolean) => Promise<{ ok: true }>;
@@ -79,8 +92,24 @@ const DAY = 86_400_000;
 const EXPIRY_WARN_DAYS = 14;
 const PRUNE_DAYS = 30;
 const CRED_POLL_MS = 4_000;
+const CONTROLLER_LOGIN_AFTER_SECS = 10;
 const AI_SETUP_PROMPT =
   '/cosyee:toolkit 配置 Tailscale OAuth 凭据：用内置浏览器在 Tailscale 后台创建并保存（devices:core + auth_keys，tag:cosyee）';
+
+export function controllerAuthUrl(controller: TailnetControllerStatus | null | undefined): string | null {
+  if (!controller) return null;
+  const url = typeof controller.authUrl === 'string' ? controller.authUrl.trim() : '';
+  if (!url || !/^https?:\/\//i.test(url)) return null;
+  if (controller.state === 'needs_login') return url;
+  if (
+    controller.state === 'starting' &&
+    typeof controller.connectingSecs === 'number' &&
+    controller.connectingSecs >= CONTROLLER_LOGIN_AFTER_SECS
+  ) {
+    return url;
+  }
+  return null;
+}
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -157,7 +186,7 @@ export default function TailnetPanel({
   const [anchorPos, setAnchorPos] = useState<{ top: number; right: number } | null>(null);
 
   const [cred, setCred] = useState<TailnetCredInfo | null>(null);
-  const [data, setData] = useState<TailnetDeviceList | null>(null);
+  const [data, setData] = useState<TailnetDeviceListWithController | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -605,6 +634,7 @@ export default function TailnetPanel({
   const onlinePct = totalCount > 0 ? (onlineCount / totalCount) * 100 : 0;
   const offlinePct = totalCount > 0 ? ((totalCount - onlineCount) / totalCount) * 100 : 0;
   const tailnetName = data?.tailnet || (loading ? '读取中…' : 'Tailscale');
+  const loginUrl = controllerAuthUrl(data?.controller);
 
   const batchDoneOk = batch ? batch.devices.filter((d) => batch.status[d.id] === 'ok').length : 0;
   const batchDoneFail = batch ? batch.devices.filter((d) => batch.status[d.id] === 'fail').length : 0;
@@ -711,6 +741,27 @@ export default function TailnetPanel({
       )}
 
       <div className={`cz-tn-body cz-tn-v2__body${picking ? ' has-bar' : ''}`}>
+        {loginUrl && (
+          <section className="cz-tn-cred" aria-label="Tailscale 登录">
+            <div className="cz-tn-cred__title">
+              {data?.controller?.state === 'starting'
+                ? `Tailscale 正在连接（已超过 ${data.controller.connectingSecs ?? CONTROLLER_LOGIN_AFTER_SECS} 秒）`
+                : 'Tailscale 需要登录'}
+            </div>
+            <div className="cz-tn-cred__hint">请在浏览器打开下方链接完成登录，连接成功后链接会自动消失。</div>
+            <div className="cz-tn-auth-res">
+              <div className="cz-tn-cmd">
+                <code>{loginUrl}</code>
+              </div>
+              <div className="cz-tn-cred__acts">
+                <a className="cz-tn-btn is-accent" href={loginUrl} target="_blank" rel="noopener noreferrer">
+                  打开登录
+                </a>
+              </div>
+            </div>
+          </section>
+        )}
+
         {/* 未配置凭据：顶部一行「填入 OAuth 客户端」，可展开表单；有会话回调时右侧提供「让 AI 配置」 */}
         {!managed && (
           <section className="cz-tn-cred-wrap">

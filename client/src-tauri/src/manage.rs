@@ -11,7 +11,7 @@ use serde_json::{json, Map, Value};
 use crate::config::{self, Mode, SourceConfig};
 use crate::daemon::{self, Exit};
 use crate::local::{self, LocalApiError, OpError, ServiceAction};
-use crate::tailnet::system;
+use crate::tailnet::{controller, system};
 use crate::{fsbrowse, gh, source};
 
 pub const PREFIX: &str = "/manage/v1";
@@ -270,6 +270,11 @@ pub enum Route {
     TailnetRelay,
     TailnetUpgrade,
     TailnetVersion,
+    /// Tailscale 控制器状态、启停与登录（由守护进程或本机持有）
+    TailnetCtlStatus,
+    TailnetStart,
+    TailnetStop,
+    TailnetLogin,
 }
 
 fn percent_decode(s: &str) -> String {
@@ -341,6 +346,10 @@ pub fn parse_route(method: &str, path: &str) -> Result<Route, ApiErr> {
         ["tailnet", "relay"] => vec![("POST", Route::TailnetRelay)],
         ["tailnet", "upgrade"] => vec![("POST", Route::TailnetUpgrade)],
         ["tailnet", "version"] => vec![("GET", Route::TailnetVersion)],
+        ["tailnet", "controller", "status"] => vec![("GET", Route::TailnetCtlStatus)],
+        ["tailnet", "start"] => vec![("POST", Route::TailnetStart)],
+        ["tailnet", "stop"] => vec![("POST", Route::TailnetStop)],
+        ["tailnet", "login"] => vec![("POST", Route::TailnetLogin)],
         _ => return Err(ApiErr::notfound("没有这个接口")),
     };
     options
@@ -612,6 +621,10 @@ fn handle(route: Route, body: &Value, ctx: Ctx) -> Result<Value, ApiErr> {
             to_value(resp)
         }
         Route::TailnetVersion => to_value(system::version_info()),
+        Route::TailnetCtlStatus => to_value(controller::current_snapshot()),
+        Route::TailnetStart => to_value(controller::start_managed(ctx.loopback).map_err(ApiErr::conflict)?),
+        Route::TailnetStop => to_value(controller::stop_managed().map_err(ApiErr::conflict)?),
+        Route::TailnetLogin => to_value(controller::login().map_err(ApiErr::conflict)?),
         Route::Components
         | Route::ComponentCheck(_)
         | Route::ComponentUpdate(_)
@@ -712,6 +725,10 @@ mod tests {
             ("POST", "/tailnet/relay", Route::TailnetRelay),
             ("POST", "/tailnet/upgrade", Route::TailnetUpgrade),
             ("GET", "/tailnet/version", Route::TailnetVersion),
+            ("GET", "/tailnet/controller/status", Route::TailnetCtlStatus),
+            ("POST", "/tailnet/start", Route::TailnetStart),
+            ("POST", "/tailnet/stop", Route::TailnetStop),
+            ("POST", "/tailnet/login", Route::TailnetLogin),
         ];
         for (method, path, want) in cases {
             assert_eq!(parse_route(method, path), Ok(want.clone()), "{method} {path}");
@@ -729,6 +746,10 @@ mod tests {
         assert_eq!(parse_route("DELETE", "/config").unwrap_err().status, 405);
         assert_eq!(parse_route("GET", "/tailnet/upgrade").unwrap_err().status, 405);
         assert_eq!(parse_route("POST", "/tailnet/version").unwrap_err().status, 405);
+        assert_eq!(parse_route("POST", "/tailnet/controller/status").unwrap_err().status, 405);
+        assert_eq!(parse_route("GET", "/tailnet/start").unwrap_err().status, 405);
+        assert_eq!(parse_route("GET", "/tailnet/stop").unwrap_err().status, 405);
+        assert_eq!(parse_route("GET", "/tailnet/login").unwrap_err().status, 405);
     }
 
     #[test]

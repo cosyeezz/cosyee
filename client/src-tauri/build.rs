@@ -75,6 +75,10 @@ fn main() {
         "manage",
         "pick_folder",
         "remote_manage",
+        // 关闭主窗口时 Tailscale 偏好与决策（仅桌面本地页面）
+        "get_close_pref",
+        "set_close_pref",
+        "window_close_decide",
     ];
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(COMMANDS)))
         .expect("tauri-build 失败");

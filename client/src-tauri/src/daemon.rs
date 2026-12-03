@@ -371,6 +371,30 @@ async fn accept_loop(
     }
 }
 
+/// 纯函数：守护进程启动后是否应自动拉起服务端（7878）。
+/// - 远程管理未开 → false（跳过）
+/// - 7878 已占用 → false（跳过）
+/// - 远程管理已开且 7878 未占用 → true（拉起）
+pub fn should_autostart_server(remote_enabled: bool, server_port_busy: bool) -> bool {
+    remote_enabled && !server_port_busy
+}
+
+fn server_port_listening() -> bool {
+    let addr: SocketAddr = (Ipv4Addr::LOCALHOST, local::PORT).into();
+    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
+}
+
+fn maybe_autostart_server() {
+    let cfg = config::load();
+    if !should_autostart_server(cfg.remote, server_port_listening()) {
+        return;
+    }
+    let tailnet = cfg.tailnet.unwrap_or(true);
+    if let Err(e) = local::request_start(Some(tailnet)) {
+        local::log(format!("守护进程自动拉起服务端失败：{e:?}"));
+    }
+}
+
 async fn serve() -> Result<(), String> {
     let listeners = bind_all(PORT)?;
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS as usize));
@@ -385,8 +409,21 @@ async fn serve() -> Result<(), String> {
             Some(exit_tx.clone()),
         )));
     }
+    // 守护进程托管 Tailscale 控制器：每约 1 秒 tick 一次（不主动启动 Tailscale）
+    let ctl_task = tauri::async_runtime::spawn(async {
+        let mut ticker = tokio::time::interval(Duration::from_secs(1));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let _ = tauri::async_runtime::spawn_blocking(crate::tailnet::controller::tick_daemon_once).await;
+        }
+    });
+    // 守护进程启动后，若远程管理已开且 7878 未监听，则后台拉起服务端
+    std::thread::spawn(maybe_autostart_server);
     let _ = exit_rx.recv().await;
     // 停止监听（端口立即空出来），在途的请求给一点时间把回应发完
+    ctl_task.abort();
+    let _ = ctl_task.await;
     for task in accepting {
         task.abort();
         let _ = task.await;
@@ -522,19 +559,50 @@ pub fn start_loopback_async() {
     });
 }
 
-/// 向本机守护进程发请求
-fn local_request(method: &str, path: &str, body: &Value) -> Result<(u16, Value), String> {
+/// 向本机守护进程发请求（可自定义超时）
+fn local_request_timeout(
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    timeout: Duration,
+) -> Result<(u16, Value), String> {
     let fail = |e: std::io::Error| format!("无法联系本机的远程管理：{e}");
     let mut s = std::net::TcpStream::connect_timeout(&loopback(), Duration::from_millis(500)).map_err(fail)?;
-    s.set_read_timeout(Some(IO_TIMEOUT)).map_err(fail)?;
-    s.set_write_timeout(Some(IO_TIMEOUT)).map_err(fail)?;
-    s.write_all(&remote::request_bytes(method, &format!("127.0.0.1:{PORT}"), path, Some(body))).map_err(fail)?;
+    s.set_read_timeout(Some(timeout)).map_err(fail)?;
+    s.set_write_timeout(Some(timeout)).map_err(fail)?;
+    s.write_all(&remote::request_bytes(method, &format!("127.0.0.1:{PORT}"), path, body)).map_err(fail)?;
     let mut raw = Vec::new();
     let read = s.take(MAX_BODY as u64).read_to_end(&mut raw);
     match remote::parse_response(&raw, true) {
         Some((status, body)) => Ok((status, serde_json::from_slice(&body).unwrap_or(Value::Null))),
         None => Err(read.map_or_else(fail, |_| "本机的远程管理没有回应".into())),
     }
+}
+
+/// 向本机守护进程发请求
+fn local_request(method: &str, path: &str, body: &Value) -> Result<(u16, Value), String> {
+    local_request_timeout(method, path, Some(body), IO_TIMEOUT)
+}
+
+/// 读取守护进程托管的 Tailscale 控制器状态
+pub fn tailnet_ctl_status() -> Result<crate::tailnet::controller::CtlSnapshot, String> {
+    let (status, body) = local_request_timeout("GET", "/tailnet/controller/status", None, Duration::from_secs(2))?;
+    if !(200..300).contains(&status) {
+        let msg = body.get("error").and_then(Value::as_str).unwrap_or("读取 Tailscale 控制器状态失败");
+        return Err(msg.to_string());
+    }
+    serde_json::from_value(body).map_err(|e| format!("解析 Tailscale 控制器状态失败：{e}"))
+}
+
+/// 通过守护进程启动 Tailscale（并由守护进程开始 10 秒计时）
+pub fn tailnet_ctl_start() -> Result<crate::tailnet::controller::CtlSnapshot, String> {
+    let (status, body) =
+        local_request_timeout("POST", "/tailnet/start", Some(&json!({})), Duration::from_secs(30))?;
+    if !(200..300).contains(&status) {
+        let msg = body.get("error").and_then(Value::as_str).unwrap_or("通过守护进程启动 Tailscale 失败");
+        return Err(msg.to_string());
+    }
+    serde_json::from_value(body).map_err(|e| format!("解析 Tailscale 启动结果失败：{e}"))
 }
 
 /// 让本机守护进程退出；本来就没在运行算成功
@@ -1012,5 +1080,16 @@ mod tests {
             let rebound = bind_loopback(port);
             assert!(rebound.is_ok(), "停止后应立即释放端口");
         });
+    }
+
+    #[test]
+    fn autostart_server_decision() {
+        // 7878 已占用 → 跳过
+        assert!(!should_autostart_server(true, true));
+        // 远程管理未开 → 跳过（无论 7878 是否占用）
+        assert!(!should_autostart_server(false, false));
+        assert!(!should_autostart_server(false, true));
+        // 远程管理已开且 7878 未占用 → 拉起
+        assert!(should_autostart_server(true, false));
     }
 }
