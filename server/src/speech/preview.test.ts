@@ -211,7 +211,7 @@ describe('Speech.test 临时试听分支', () => {
     });
     expect(synthSpy).toHaveBeenCalledTimes(1);
     const [seg, params] = synthSpy.mock.calls[0]!;
-    expect(seg).toEqual({ text: '测'.repeat(60), pause: 'sentence' });
+    expect(seg).toEqual({ text: `${'测'.repeat(60)}。`, pause: 'sentence' });
     expect(params).toEqual({
       apiKey: 'test-key',
       voice: 'zh_custom_voice',

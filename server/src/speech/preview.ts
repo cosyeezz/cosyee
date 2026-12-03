@@ -127,7 +127,9 @@ export async function runSpeechPreview(
     typeof opts.speed === 'number' && Number.isFinite(opts.speed) ? opts.speed : settings.speed;
   const speed = Math.max(0.5, Math.min(2.0, rawSpeed));
   const rawText = typeof opts.text === 'string' ? opts.text.trim() : '';
-  const text = (rawText.length > 0 ? rawText : deps.defaultText).slice(0, MAX_PREVIEW_TEXT_LEN);
+  const clipped = (rawText.length > 0 ? rawText : deps.defaultText).slice(0, MAX_PREVIEW_TEXT_LEN);
+  // 不带句末标点的极短句（如「你好」）豆包会报「No readable text」，补一个句号
+  const text = /[。！？.!?]$/.test(clipped) ? clipped : `${clipped}。`;
   const seg: SpeechSegment = { text, pause: 'sentence' };
 
   try {
