@@ -1,11 +1,13 @@
 // 网络页：本机 tailscaled 到每个节点走的路径（直连 / 对端中继 / DERP）、诊断结论与处置建议。
 // 「优化」= 对节点做一轮 disco ping 触发打洞；问题在本机时可以「交给模型修复」（新会话，按工具包 tailnet 子技能改本机代理配置）。
+// 「直连保活」开关：后台每 25 秒 ping 一次，让打通的直连不因闲置掉回中继，并统计近 1 小时的路径切换。
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { NetDiagnosis, NetPathKind, NetPeerPath, NetworkStatus } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { startVisibleInterval } from '../../core/visibility';
 import { Icon } from '../icons/Icon';
 import { formatAbsoluteTime } from '../sidebar/formatTime';
+import { Switch } from '../kit';
 
 const POLL_MS = 15_000;
 
@@ -41,6 +43,15 @@ function fmtBytes(n: number): string {
   return `${(n / 1024 ** 3).toFixed(2)} GB`;
 }
 
+/** 当前路径保持了多久 */
+export function fmtSince(ms: number): string {
+  const m = Math.floor(ms / 60_000);
+  if (m < 1) return '不到 1 分钟';
+  if (m < 60) return `${m} 分钟`;
+  const h = Math.floor(m / 60);
+  return h < 24 ? `${h} 小时 ${m % 60} 分钟` : `${Math.floor(h / 24)} 天 ${h % 24} 小时`;
+}
+
 /** 行内显示的路径细节：直连地址 / 中继区域 / 闲置上次端点 / 最近一次 ping */
 function pathDetail(p: Peer): string {
   const lat = p.probe?.latencyMs != null ? ` · ${Math.round(p.probe.latencyMs)} ms` : '';
@@ -65,6 +76,7 @@ export function NetworkTab({ active, kick, onNotice, onFix }: NetworkTabProps) {
   const [open, setOpen] = useState<string | null>(null);
   const [fixing, setFixing] = useState(false);
   const [exitsDraft, setExitsDraft] = useState<string | null>(null);
+  const [savingKeep, setSavingKeep] = useState(false);
   const alive = useRef(true);
   useEffect(() => {
     alive.current = true;
@@ -135,6 +147,19 @@ export function NetworkTab({ active, kick, onNotice, onFix }: NetworkTabProps) {
       load();
     } catch (e) {
       onNotice(`保存失败：${errText(e)}`);
+    }
+  };
+
+  const toggleKeepAlive = async (on: boolean) => {
+    setSavingKeep(true);
+    try {
+      await api.evolveNetworkKeepAlive(on);
+      onNotice(on ? '已开启直连保活' : '已关闭直连保活');
+      load();
+    } catch (e) {
+      onNotice(`保存失败：${errText(e)}`);
+    } finally {
+      if (alive.current) setSavingKeep(false);
     }
   };
 
@@ -240,6 +265,11 @@ export function NetworkTab({ active, kick, onNotice, onFix }: NetworkTabProps) {
                       <span className={`cz-evolve-peer__verdict is-${p.diagnosis.scope}`}>
                         {verdictTitle}
                         {p.diagnosis.persistent && <span className="cz-evolve-tag is-warn">持续中继</span>}
+                        {(p.flips ?? 0) > 0 && (
+                          <span className={`cz-evolve-tag${p.diagnosis.verdict === 'unstable' ? ' is-warn' : ''}`} title="保活观察到的近 1 小时路径切换">
+                            切换 {p.flips} 次
+                          </span>
+                        )}
                       </span>
                     </button>
                     {canOpt && (
@@ -272,6 +302,9 @@ export function NetworkTab({ active, kick, onNotice, onFix }: NetworkTabProps) {
                             </dd>
                           </>
                         )}
+                        {p.pathSince != null && (
+                          <><dt>当前路径</dt><dd>已保持 {fmtSince(st.at - p.pathSince)}，近 1 小时切换 {p.flips ?? 0} 次</dd></>
+                        )}
                         {p.keyExpiry && (<><dt>key 到期</dt><dd>{formatAbsoluteTime(Date.parse(p.keyExpiry))}</dd></>)}
                         {p.diagnosis.sameMachine && (<><dt>同一台机器</dt><dd>{p.diagnosis.sameMachine}</dd></>)}
                       </dl>
@@ -282,6 +315,23 @@ export function NetworkTab({ active, kick, onNotice, onFix }: NetworkTabProps) {
             })}
           </div>
         )}
+      </section>
+
+      <section className="cz-evolve-sec">
+        <h3 className="cz-evolve-sec__title">直连保活</h3>
+        <div className="cz-evolve-net__exits">
+          <Switch
+            size="sm"
+            aria-label="直连保活"
+            checked={st.keepAliveSetting}
+            disabled={savingKeep}
+            onCheckedChange={(v) => void toggleKeepAlive(v)}
+          />
+          <span>{st.keepAlive ? '保活中' : st.keepAliveSetting ? '随后台巡检开启' : '已关闭'}</span>
+        </div>
+        <div className="cz-evolve-net__hint">
+          每 25 秒对在线的电脑和服务器节点 ping 一次（手机不 ping，免得耗电）。Tailscale 闲置 45 秒就停止心跳，NAT 映射随后过期，下次用时会先走中继；保活让打通的直连一直保持，并统计近 1 小时的路径切换。
+        </div>
       </section>
 
       <section className="cz-evolve-sec">

@@ -6,7 +6,7 @@ import type { NetPeerPath, NetSelfInfo } from '@cosyee/shared';
 import { parsePing, type PingResult } from './cli.js';
 import { addrClass, diagnosePeer, machineLanIps, publicIps, stripPort, type DiagnoseInput } from './diagnose.js';
 import { buildPaths, matchProxyProcs, pathKind, type Collected } from './paths.js';
-import { NetworkService, normalizeExits } from './watch.js';
+import { KEEPALIVE_MS, NetworkService, keepAliveEligible, normalizeExits } from './watch.js';
 
 const self: NetSelfInfo = {
   name: 'mbp', dns: 'mbp.tail.ts.net', ip: '100.64.0.1', os: 'macOS', version: '1.102.3', backendState: 'Running',
@@ -116,6 +116,22 @@ describe('diagnosePeer', () => {
     expect(diagnosePeer({ ...h, relayRounds: 0 }, inp([]))).toMatchObject({ verdict: 'unknown', scope: 'local' });
     expect(diagnosePeer({ ...h, relayRounds: 0 }, inp([])).persistent).toBeUndefined();
   });
+
+  it('兜底：本机已和别的节点公网直连时问题算对端', () => {
+    const h = peer({ id: 'h', endpoints: ['118.1.1.1:41641'] });
+    const ok = peer({ id: 'okk', path: 'direct', curAddr: '183.15.12.58:49267' });
+    expect(diagnosePeer(h, inp([h, ok]))).toMatchObject({ verdict: 'unknown', scope: 'peer' });
+    expect(diagnosePeer(h, inp([h, ok])).advice[0]).toContain('安全组');
+    // 只有局域网直连不算对照
+    const lan = peer({ id: 'lan', path: 'direct', curAddr: '192.168.31.5:41641' });
+    expect(diagnosePeer(h, inp([h, lan])).scope).toBe('local');
+  });
+
+  it('近 1 小时切换 3 次以上判直连不稳定，当前直连也一样', () => {
+    const h = peer({ id: 'h', path: 'direct', curAddr: '118.1.1.1:41641', flips: 3 });
+    expect(diagnosePeer(h, inp([h]))).toMatchObject({ verdict: 'unstable', scope: 'peer' });
+    expect(diagnosePeer({ ...h, flips: 2 }, inp([h])).verdict).toBe('direct_wan');
+  });
 });
 
 describe('paths', () => {
@@ -178,9 +194,55 @@ describe('NetworkService', () => {
     const { svc } = make(() => ({ self, peers: [] }), () => derp);
     svc.setProxyExits(['192.255.136.61']);
     const file = path.join(tmp, 'tailnet', 'network.json');
-    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({ proxyExits: ['192.255.136.61'] });
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({ proxyExits: ['192.255.136.61'], keepAlive: true });
     fs.writeFileSync(file, JSON.stringify({ proxyExits: ['1.1.1.1'] }));
     expect(svc.proxyExits).toEqual(['1.1.1.1']);
+    svc.setKeepAlive(false);
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({ proxyExits: ['1.1.1.1'], keepAlive: false });
+    expect(() => svc.setKeepAlive('no')).toThrow('布尔');
+  });
+
+  it('保活：只 ping 在线、未过期的非手机节点，--c 1', () => {
+    expect(keepAliveEligible(peer({ id: 'a' }), now)).toBe(true);
+    expect(keepAliveEligible(peer({ id: 'a', os: 'android' }), now)).toBe(false);
+    expect(keepAliveEligible(peer({ id: 'a', os: 'iOS' }), now)).toBe(false);
+    expect(keepAliveEligible(peer({ id: 'a', online: false }), now)).toBe(false);
+    expect(keepAliveEligible(peer({ id: 'a', keyExpiry: '2026-11-01T00:00:00Z' }), now)).toBe(false);
+  });
+
+  it('保活：记录路径切换，超时不算，1 小时后清出窗口；开关随 start/stop 与设置', async () => {
+    const counts: number[] = [];
+    let res: PingResult = { kind: 'direct', via: '118.1.1.1:41641', latencyMs: 9, tail: '' };
+    const svc = new NetworkService({
+      dataHome: tmp, skillPath: '/x', now: () => now,
+      collect: async () => ({ self, peers: [peer({ id: 'h', ip: '100.64.1.9', path: 'direct', curAddr: '118.1.1.1:41641' }), peer({ id: 'ph', os: 'android' })] }),
+      ping: async (_ip, c) => { counts.push(c); return res; },
+      proxyProcs: async () => [],
+    });
+    const seq: PingResult['kind'][] = ['direct', 'derp', 'timeout', 'direct', 'derp'];
+    for (const k of seq) {
+      res = { ...res, kind: k, via: k === 'direct' ? '118.1.1.1:41641' : k === 'derp' ? 'volc-gz' : '' };
+      await svc.keepAliveTick();
+      now += KEEPALIVE_MS;
+    }
+    expect(counts).toEqual([1, 1, 1, 1, 1]);
+    let h = (await svc.status()).peers.find((p) => p.id === 'h')!;
+    expect(h.flips).toBe(3);
+    expect(h.pathSince).toBe(now - KEEPALIVE_MS);
+    expect(h.diagnosis.verdict).toBe('unstable');
+    now += 61 * 60_000;
+    h = (await svc.status()).peers.find((p) => p.id === 'h')!;
+    expect(h.flips).toBe(0);
+
+    expect((await svc.status()).keepAlive).toBe(false);
+    svc.start();
+    expect((await svc.status())).toMatchObject({ keepAlive: true, keepAliveSetting: true });
+    svc.setKeepAlive(false);
+    expect((await svc.status())).toMatchObject({ keepAlive: false, keepAliveSetting: false });
+    svc.setKeepAlive(true);
+    expect((await svc.status()).keepAlive).toBe(true);
+    svc.stop();
+    expect((await svc.status()).keepAlive).toBe(false);
   });
 
   it('巡检：探测 DERP 与 idle 节点（跳过离线/过期/直连/无 IP），连续 3 轮中继标持续中继，直连后清零', async () => {

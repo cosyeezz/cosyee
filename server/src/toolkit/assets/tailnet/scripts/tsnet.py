@@ -279,9 +279,18 @@ def diagnose(p, me, peers, exits, procs):
         why = ("本机候选里有代理出口 %s" % "、".join(self_hits)) if self_hits else \
             ("本机正在运行代理软件（%s），TUN 模式或 UDP 规则可能接走了 tailscaled 的流量" % "、".join(procs))
         return "本机 UDP 可能被代理接管", why, ["按 SKILL.md「代理软件」一节改本机代理配置"] + twin_adv, "local"
-    return "对端有公网候选但没打通", "对端候选 %s，本机侧没发现代理接管" % ("、".join(pubs) or "IPv6"), [
+    wan_ok = next((q for q in peers if q["id"] != p["id"] and q["online"] and q["path"] == "direct"
+                   and addr_class(q["cur"]) == "public"), None)
+    if wan_ok:
+        return "对端有公网候选但没打通", "对端候选 %s。本机已和 %s（%s）公网直连，本机侧能打洞，问题多半在对端" % (
+            "、".join(pubs) or "IPv6", wan_ok["name"], wan_ok["cur"]), [
+            "对端是云主机：安全组加入站规则 UDP 41641，来源 0.0.0.0/0",
+            "对端主机防火墙放行 tailscaled 的 UDP 入站；对端 tailscaled 最好固定端口 41641",
+            "在对端跑 tailscale ping --c 10 <本机名>，从对端反向打洞",
+        ] + twin_adv, "peer"
+    return "对端有公网候选但没打通", "对端候选 %s，本机侧没发现代理接管，也没有别的节点公网直连作对照" % ("、".join(pubs) or "IPv6"), [
         "刚换过网络或重启过代理时候选可能是旧的，等 30 秒再 diag",
-        "跑 stun_split.py 区分真对称 NAT 和多出口假象",
+        "跑 stun_split.py 区分真对称 NAT 和多出口假象；本机正常就去查对端安全组和防火墙的 UDP 41641 入站",
         "路由器开 UPnP，或给 UDP 41641 做静态端口映射",
     ] + twin_adv, "local"
 

@@ -1,7 +1,10 @@
 // 「网络」页的服务端：采集 + 诊断 + 后台巡检 + 手动优化（disco ping 触发打洞）。
 // 巡检每 10 分钟一轮：对在线、未过期且走 DERP 或闲置的 peer 做一轮 tailscale ping --c 10；
 // 连续 3 轮仍是中继的标「持续中继」。结果只给「网络」页看，不写进 evolve 问题列表。
-// 设置（已知代理出口）存 <dataHome>/tailnet/network.json，最近一次探测结果存 <dataHome>/tailnet/probes.json。
+// 直连保活每 25 秒对在线的非手机节点做一次 tailscale ping --c 1：CLI ping 会刷新 magicsock 的会话活跃时间
+// （闲置超过 45 秒就停心跳，NAT / 有状态防火墙的映射随后过期，下次有流量时先掉回 DERP），
+// 保活让两端一直每 3 秒心跳，映射不过期；同时用结果记录路径切换，近 1 小时切换多的判「直连不稳定」。
+// 设置（已知代理出口、保活开关）存 <dataHome>/tailnet/network.json，最近一次探测结果存 <dataHome>/tailnet/probes.json。
 import fs from 'node:fs';
 import path from 'node:path';
 import type { NetLastProbe, NetPeerPath, NetProbeKind, NetworkFixPrompt, NetworkStatus } from '@cosyee/shared';
@@ -17,9 +20,28 @@ const VALID_PROBE_KINDS = new Set<NetProbeKind>(['direct', 'derp', 'peer-relay',
 function isExpired(p: NetPeerPath, now: number): boolean {
   return p.expired || (p.keyExpiry !== null && Date.parse(p.keyExpiry) < now);
 }
+/** 要小于 tailscaled 的 sessionActiveTimeout（45 秒），留出 ping 本身的耗时 */
+export const KEEPALIVE_MS = 25_000;
+export const FLIP_WINDOW_MS = 60 * 60_000;
+/** 保活用的节点列表缓存多久（status + netmap 比 ping 重，不必每轮都采） */
+const PEER_LIST_TTL_MS = 2 * 60_000;
+/** 手机等移动端不保活：一直心跳会耗电 */
+const MOBILE_OS = new Set(['android', 'ios', 'ipados', 'tvos']);
 
 export interface NetworkSettings {
   proxyExits: string[];
+  /** 直连保活，默认开 */
+  keepAlive: boolean;
+}
+
+interface PathTrack {
+  key: string;
+  since: number;
+  flips: number[];
+}
+
+export function keepAliveEligible(p: NetPeerPath, now: number): boolean {
+  return p.online && !isExpired(p, now) && !!p.ip && !MOBILE_OS.has(p.os.trim().toLowerCase());
 }
 
 export interface NetworkServiceOptions {
@@ -28,6 +50,7 @@ export interface NetworkServiceOptions {
   skillPath: string;
   now?: () => number;
   intervalMs?: number;
+  keepAliveMs?: number;
   /** 测试注入 */
   collect?: () => Promise<Collected>;
   ping?: (ip: string, count: number) => Promise<PingResult>;
@@ -56,7 +79,11 @@ export class NetworkService {
   private readonly lastProbeAttempt = new Map<string, number>();
   private readonly relayRounds = new Map<string, number>();
   private readonly optimizing = new Set<string>();
+  private readonly tracks = new Map<string, PathTrack>();
   private timer: ReturnType<typeof setInterval> | null = null;
+  private keepTimer: ReturnType<typeof setInterval> | null = null;
+  private keepTicking = false;
+  private peerList: { at: number; peers: NetPeerPath[] } | null = null;
   private firstTimer: ReturnType<typeof setTimeout> | null = null;
   private watchedAt: number | null = null;
   private ticking = false;
@@ -103,17 +130,37 @@ export class NetworkService {
 
   private load(): NetworkSettings {
     try {
-      const raw = JSON.parse(fs.readFileSync(this.file, 'utf8')) as { proxyExits?: unknown };
-      return { proxyExits: normalizeExits(raw.proxyExits ?? []) };
+      const raw = JSON.parse(fs.readFileSync(this.file, 'utf8')) as { proxyExits?: unknown; keepAlive?: unknown };
+      return { proxyExits: normalizeExits(raw.proxyExits ?? []), keepAlive: raw.keepAlive !== false };
     } catch {
-      return { proxyExits: [] };
+      return { proxyExits: [], keepAlive: true };
     }
   }
 
-  setProxyExits(v: unknown): void {
-    this.settings = { ...this.settings, proxyExits: normalizeExits(v) };
+  private save(next: NetworkSettings): void {
+    this.settings = next;
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
     fs.writeFileSync(this.file, JSON.stringify(this.settings, null, 2) + '\n');
+  }
+
+  setProxyExits(v: unknown): void {
+    this.save({ ...this.load(), proxyExits: normalizeExits(v) });
+  }
+
+  setKeepAlive(v: unknown): void {
+    if (typeof v !== 'boolean') throw new Error('keepAlive 必须是布尔值');
+    this.save({ ...this.load(), keepAlive: v });
+    if (this.timer && v) this.startKeepAlive();
+    else this.stopKeepAlive();
+  }
+
+  get keepAliveSetting(): boolean {
+    this.settings = this.load();
+    return this.settings.keepAlive;
+  }
+
+  get keepingAlive(): boolean {
+    return this.keepTimer !== null;
   }
 
   get proxyExits(): string[] {
@@ -130,6 +177,7 @@ export class NetworkService {
     this.firstTimer.unref?.();
     this.timer = setInterval(() => void this.tick(), every);
     this.timer.unref?.();
+    if (this.keepAliveSetting) this.startKeepAlive();
   }
 
   stop(): void {
@@ -138,6 +186,76 @@ export class NetworkService {
     this.firstTimer = null;
     this.timer = null;
     this.watchedAt = null;
+    this.stopKeepAlive();
+  }
+
+  private startKeepAlive(): void {
+    if (this.keepTimer) return;
+    this.keepTimer = setInterval(() => void this.keepAliveTick(), this.opts.keepAliveMs ?? KEEPALIVE_MS);
+    this.keepTimer.unref?.();
+  }
+
+  private stopKeepAlive(): void {
+    if (this.keepTimer) clearInterval(this.keepTimer);
+    this.keepTimer = null;
+    // 停了就看不到切换，旧的统计不再可信
+    this.tracks.clear();
+    this.peerList = null;
+  }
+
+  /** 记一次路径观察：直连按地址区分，中继按类型区分；超时不算。返回路径是否和上次不同（含首次） */
+  private observe(id: string, r: PingResult): boolean {
+    if (r.kind === 'timeout') return false;
+    const now = this.now();
+    this.probes.set(id, { at: now, kind: r.kind, via: r.via, latencyMs: r.latencyMs });
+    const key = r.kind === 'direct' ? `direct ${r.via}` : r.kind;
+    const t = this.tracks.get(id);
+    if (!t) {
+      this.tracks.set(id, { key, since: now, flips: [] });
+      return true;
+    }
+    const changed = t.key !== key;
+    if (changed) {
+      t.key = key;
+      t.since = now;
+      t.flips.push(now);
+    }
+    t.flips = t.flips.filter((at) => now - at < FLIP_WINDOW_MS);
+    return changed;
+  }
+
+  /** 一轮保活：每个符合条件的节点 ping 一次 */
+  async keepAliveTick(): Promise<void> {
+    if (this.keepTicking) return;
+    this.keepTicking = true;
+    try {
+      const now = this.now();
+      if (!this.peerList || now - this.peerList.at >= PEER_LIST_TTL_MS) {
+        this.peerList = { at: now, peers: (await this.collect()).peers };
+      }
+      const list = this.peerList.peers.filter((p) => keepAliveEligible(p, now) && !this.optimizing.has(p.id));
+      const ping = this.opts.ping ?? pingPeer;
+      let i = 0;
+      let changed = false;
+      const worker = async () => {
+        while (i < list.length) {
+          const p = list[i++]!;
+          try {
+            if (this.observe(p.id, await ping(p.ip, 1))) changed = true;
+          } catch {
+            /* 单个节点失败不影响其他节点 */
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(PING_CONCURRENCY, list.length) }, worker));
+      // 路径没变时只更新内存里的探测时间，不每 25 秒写盘
+      if (changed) this.saveProbes();
+    } catch {
+      /* tailscaled 不可用：等下一轮 */
+      this.peerList = null;
+    } finally {
+      this.keepTicking = false;
+    }
   }
 
   get watching(): boolean {
@@ -152,9 +270,12 @@ export class NetworkService {
     const peers = c.peers.map((p) => {
       const probe = this.probes.get(p.id);
       const lastProbe: NetLastProbe | undefined = probe ? { path: probe.kind, endpoint: probe.via, at: probe.at } : undefined;
+      const t = this.tracks.get(p.id);
       const q: NetPeerPath = {
         ...p,
         relayRounds: this.relayRounds.get(p.id) ?? 0,
+        flips: t ? t.flips.filter((at) => now - at < FLIP_WINDOW_MS).length : 0,
+        pathSince: t ? t.since : null,
         ...(probe ? { probe, lastProbe } : {}),
       };
       // 闲置节点的 status 没有路径信息：10 分钟内的新鲜探测覆盖当前路径；超过 10 分钟只保留 lastProbe
@@ -202,6 +323,8 @@ export class NetworkService {
         watching: this.watching,
         optimizing: [...this.optimizing],
         proxyExits: this.proxyExits,
+        keepAlive: this.keepingAlive,
+        keepAliveSetting: this.settings.keepAlive,
         available: false,
         reason: e instanceof Error ? e.message : String(e),
         self: null,
@@ -227,6 +350,8 @@ export class NetworkService {
       self: c.self,
       peers,
       proxyProcs,
+      keepAlive: this.keepingAlive,
+      keepAliveSetting: this.settings.keepAlive,
     };
   }
 
@@ -238,6 +363,7 @@ export class NetworkService {
       const r = await (this.opts.ping ?? pingPeer)(p.ip, 10);
       this.probes.set(p.id, { at: this.now(), kind: r.kind, via: r.via, latencyMs: r.latencyMs });
       this.saveProbes();
+      if (this.tracks.has(p.id)) this.observe(p.id, r);
       return r;
     } catch {
       return null;

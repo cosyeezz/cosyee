@@ -1,7 +1,7 @@
 // tailnet 直连诊断（从 tailscale-direct 技能的 diag.sh 移植）：给每个 peer 一条结论和处置建议。
 // 纯函数，只看本机 tailscaled 给的数据和用户登记的代理出口，不查 IP 归属，不把任何地址发给第三方。
 //
-// 判定顺序：离线 → key 过期 → 已直连（局域网 / 公网）→ 对端中继 → 闲置未测 → 本机的重复节点 →
+// 判定顺序：离线 → key 过期 → 直连不稳定（保活观察到频繁切换）→ 已直连（局域网 / 公网）→ 对端中继 → 闲置未测 → 本机的重复节点 →
 // 对端没有公网候选 → 对端候选是代理出口 → 同公网出口对照 → 同机实例出口对照 → 本机 UDP 被代理接管 → 其他。
 import type { NetDiagnosis, NetPeerPath, NetProbeKind, NetSelfInfo } from '@cosyee/shared';
 
@@ -58,6 +58,11 @@ export interface DiagnoseInput {
 }
 
 const LOCAL_FIX = '点「交给模型修复」，由模型按工具包 tailnet 子技能检查并修改本机代理配置';
+/** 近 1 小时切换这么多次算不稳定 */
+export const UNSTABLE_FLIPS = 3;
+
+const label = (p: NetPeerPath) =>
+  p.path === 'direct' ? `直连 ${p.curAddr}` : p.path === 'peer-relay' ? '对端中继' : p.path === 'derp' ? 'DERP 中继' : '闲置';
 
 const PROBE_LABEL: Record<NetProbeKind, string> = {
   direct: '直连',
@@ -95,6 +100,21 @@ export function diagnosePeer(p: NetPeerPath, inp: DiagnoseInput): NetDiagnosis {
       detail: `过期时间 ${p.keyExpiry ?? '未知'}`,
       advice: ['在那台机器上重新认证：tailscale up', '认证后在工具箱「Tailscale」里关闭它的 key 过期，避免再次过期'],
       scope: 'peer',
+    };
+  }
+  if ((p.flips ?? 0) >= UNSTABLE_FLIPS) {
+    return {
+      verdict: 'unstable',
+      title: '直连不稳定',
+      detail: `保活期间近 1 小时路径切换了 ${p.flips} 次，当前${label(p)}。两端一直在心跳仍会掉，多半是对端入站 UDP 只在它自己先发包时才放行，或对端端口在变`,
+      advice: [
+        '对端是云主机：在云控制台给它的安全组加入站规则 UDP 41641，来源 0.0.0.0/0',
+        '对端主机防火墙放行 tailscaled 的 UDP 入站（Linux 看 ufw / firewalld / iptables，Windows 看高级防火墙入站规则）',
+        '对端 tailscaled 固定端口：启动参数加 --port 41641，端口随机时每次重启映射都会变',
+        '改完在对端跑 tailscale ping --c 10 <本机名> 复测，再看这里的切换次数是否不再增加',
+      ],
+      scope: 'peer',
+      ...persistent,
     };
   }
   if (p.path === 'direct') {
@@ -258,13 +278,33 @@ export function diagnosePeer(p: NetPeerPath, inp: DiagnoseInput): NetDiagnosis {
     };
   }
 
+  // 本机已经和别的节点在公网上直连成功：本机的 UDP 出口和 NAT 网关能打洞，问题多半在对端的入站
+  const wanOk = inp.peers.find((q) => q.id !== p.id && q.online && q.path === 'direct' && addrClass(q.curAddr) === 'public');
+  if (wanOk) {
+    return {
+      verdict: 'unknown',
+      title: '对端有公网候选但没打通',
+      detail: `对端候选 ${pubs.join('、') || 'IPv6'}。本机已和 ${wanOk.name}（${wanOk.curAddr}）公网直连，本机侧能打洞，问题多半在对端的 NAT 网关或防火墙`,
+      advice: [
+        '对端是云主机：在云控制台给它的安全组加入站规则 UDP 41641，来源 0.0.0.0/0',
+        '对端主机防火墙放行 tailscaled 的 UDP 入站；对端 tailscaled 最好固定端口 41641',
+        '在对端跑 tailscale ping --c 10 <本机名>，从对端反向打洞',
+        '对端在海外而本机去海外的 UDP 走代理时只能靠 DERP，本机侧可以用 stun_split.py 确认',
+        ...twinAdvice,
+      ],
+      scope: 'peer',
+      ...twinPart,
+      ...persistent,
+    };
+  }
+
   return {
     verdict: 'unknown',
     title: '对端有公网候选但没打通',
-    detail: `对端候选 ${pubs.join('、') || 'IPv6'}，本机侧没发现代理接管`,
+    detail: `对端候选 ${pubs.join('、') || 'IPv6'}，本机侧没发现代理接管，也还没有别的节点公网直连成功作对照`,
     advice: [
       '刚换过网络或重启过代理时候选可能是旧的，等 30 秒再点「优化」',
-      '在本机跑工具包 tailnet 子技能的 stun_split.py，区分真对称 NAT 和多出口假象',
+      '在本机跑工具包 tailnet 子技能的 stun_split.py，区分真对称 NAT 和多出口假象；本机正常就去查对端安全组和防火墙的 UDP 41641 入站',
       '路由器开 UPnP，或给 UDP 41641 做静态端口映射；两端任一端拿到映射，打洞几乎必成',
       '打不通时可以在工具箱「Tailscale」里把同一局域网的一台机器设为对端中继',
       ...twinAdvice,

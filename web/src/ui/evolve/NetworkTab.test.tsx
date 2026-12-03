@@ -29,12 +29,12 @@ const base = {
   lastHandshake: null, lastSeen: null, rxBytes: 0, txBytes: 0, keyExpiry: null, expired: false, endpoints: [], relayRounds: 0,
 };
 const status: NetworkStatus = {
-  available: true, cli: 'tailscale', at: 1, watchedAt: null, watching: false, optimizing: [], proxyExits: ['192.255.136.61'], proxyProcs: ['verge-mihomo'],
+  available: true, cli: 'tailscale', at: 1, watchedAt: null, watching: false, optimizing: [], keepAlive: true, keepAliveSetting: true, proxyExits: ['192.255.136.61'], proxyProcs: ['verge-mihomo'],
   self: { name: 'mbp', dns: 'mbp.ts.net', ip: '100.64.0.1', os: 'macOS', version: '1.102.3-t', backendState: 'Running', addrs: ['1.1.1.1:41641'], derp: 'volc-gz' },
   peers: [
     { ...base, id: 'a', name: 'home-server', dns: 'home-server.ts.net', ip: '100.64.0.2', path: 'direct', curAddr: '183.15.4.230:41641',
       diagnosis: { verdict: 'direct_wan', title: '已直连（公网）', detail: '', advice: [], scope: 'none' } },
-    { ...base, id: 'b', name: 'far', dns: 'far.ts.net', ip: '100.64.0.3', path: 'derp',
+    { ...base, id: 'b', name: 'far', dns: 'far.ts.net', ip: '100.64.0.3', path: 'derp', flips: 4, pathSince: 1,
       diagnosis: { verdict: 'local_udp_proxied', title: '本机 UDP 可能被代理接管', detail: 'd', advice: ['改本机'], scope: 'local', persistent: true } },
   ],
 };
@@ -57,6 +57,8 @@ describe('NetworkTab', () => {
     expect(text).toContain('DERP 中继');
     expect(text).toContain('持续中继');
     expect(text).toContain('verge-mihomo');
+    expect(text).toContain('切换 4 次');
+    expect(text).toContain('保活中');
     const btn = [...host!.querySelectorAll('button')].find((b) => b.textContent === '交给模型修复')!;
     await act(async () => { btn.click(); });
     await flush();
@@ -75,6 +77,20 @@ describe('NetworkTab', () => {
     const call = f.mock.calls.find(([u]) => String(u).endsWith('/optimize'))!;
     expect(JSON.parse(String(call[1]!.body))).toEqual({ peer: 'b' });
     expect(onNotice).toHaveBeenCalledWith(expect.stringContaining('far 仍未直连'));
+  });
+
+  it('保活开关发送设置', async () => {
+    const f = stub(() => status);
+    const onNotice = vi.fn();
+    mount(<NetworkTab active kick={0} onNotice={onNotice} onFix={vi.fn()} />);
+    await flush();
+    const sw = host!.querySelector('[aria-label="直连保活"]') as HTMLButtonElement;
+    expect(sw.getAttribute('aria-checked')).toBe('true');
+    await act(async () => { sw.click(); });
+    await flush();
+    const call = f.mock.calls.find(([u, i]) => String(u).endsWith('/settings') && String(i?.body).includes('keepAlive'))!;
+    expect(JSON.parse(String(call[1]!.body))).toEqual({ keepAlive: false });
+    expect(onNotice).toHaveBeenCalledWith('已关闭直连保活');
   });
 
   it('本机没有 tailscale 时显示原因', async () => {

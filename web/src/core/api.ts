@@ -639,6 +639,8 @@ export const api = {
   evolveNetworkFix: (peer?: string) => req<NetworkFixPrompt>('POST', '/api/evolve/network/fix', peer ? { peer } : {}),
   evolveNetworkSettings: (proxyExits: string[]) =>
     req<{ ok: true; proxyExits: string[] }>('POST', '/api/evolve/network/settings', { proxyExits }),
+  evolveNetworkKeepAlive: (keepAlive: boolean) =>
+    req<{ ok: true; keepAlive: boolean }>('POST', '/api/evolve/network/settings', { keepAlive }),
 
   // 工具箱「Tailscale」：target 为 'self' 或对端 Tailscale IP
   tailnetStatus: (force = false) => req<TailnetOverview>('GET', `/api/tailnet/status${force ? '?force=1' : ''}`),

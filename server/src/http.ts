@@ -1502,11 +1502,12 @@ export function createHandler(deps: HttpDeps) {
       if (method === 'POST' && p === '/api/evolve/network/settings') {
         const body = await readJson(req);
         try {
-          net.setProxyExits(body.proxyExits);
+          if (body.proxyExits !== undefined) net.setProxyExits(body.proxyExits);
+          if (body.keepAlive !== undefined) net.setKeepAlive(body.keepAlive);
         } catch (e) {
           throw asHttp(e);
         }
-        return sendJson(res, 200, { ok: true, proxyExits: net.proxyExits });
+        return sendJson(res, 200, { ok: true, proxyExits: net.proxyExits, keepAlive: net.keepAliveSetting });
       }
       throw new HttpError(404, '未找到');
     }

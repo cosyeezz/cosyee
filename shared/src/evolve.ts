@@ -325,6 +325,10 @@ export interface NetPeerPath {
   lastProbe?: NetLastProbe;
   /** 后台巡检连续几轮仍在中继（有流量且在线时才计） */
   relayRounds: number;
+  /** 保活观察到的近 1 小时路径切换次数（直连 ↔ 中继，或直连地址变化）；没在保活时为 0 */
+  flips?: number;
+  /** 保活观察到当前路径的起始时间；没在保活或还没观察到时为 null */
+  pathSince?: number | null;
 }
 
 export type NetVerdict =
@@ -342,6 +346,8 @@ export type NetVerdict =
   /** 同一台机器的另一实例能直连，这个实例却从别的公网出口出去（UDP 被代理接走） */
   | 'twin_exit'
   | 'local_udp_proxied'
+  /** 近 1 小时直连和中继来回切换（多半是对端入站 UDP 没放行，映射一过期就掉） */
+  | 'unstable'
   | 'unknown';
 
 export interface NetDiagnosis {
@@ -394,6 +400,10 @@ export interface NetworkStatus {
   watching: boolean;
   /** 正在做 disco ping 的 peer id */
   optimizing: string[];
+  /** 直连保活是否开着（设置开着且后台巡检在跑） */
+  keepAlive: boolean;
+  /** 设置里的保活开关 */
+  keepAliveSetting: boolean;
 }
 
 export interface NetworkFixPrompt {
