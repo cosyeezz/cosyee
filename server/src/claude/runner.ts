@@ -2021,9 +2021,14 @@ export class Runner {
       response = { behavior: 'allow', updatedInput: orig };
       switchToPlan = true;
     } else if (p.kind === 'enterPlan' && reply.kind === 'declinePlan') {
+      // 确认卡待处理时用户直接在主输入框发话 = 还要继续讨论，原话随拒绝一起交给模型
+      const fb = typeof reply.feedback === 'string' ? reply.feedback.trim() : '';
+      const files = fb.includes('@"') ? '\n\nFiles referenced as @"path" (including pasted images) were attached by the user; read them with the Read tool.' : '';
       response = {
         behavior: 'deny',
-        message: 'The user chose not to enter plan mode yet. Continue the discussion in plain text.',
+        message: fb
+          ? `The user chose not to enter plan mode yet and wants to keep discussing. Their message:\n${fb}${files}`
+          : 'The user chose not to enter plan mode yet. Continue the discussion in plain text.',
       };
     } else {
       return false;

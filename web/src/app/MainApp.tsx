@@ -1151,14 +1151,21 @@ export function MainApp() {
 
   // 计划待审批（队首是计划卡）时，主输入框发出的内容就是「继续完善」的修改意见：`@"路径"`（文件 / 粘贴的图片）原样带上，模型自己去读
   const reviewPlanId = view?.prompts?.[0]?.kind === 'plan' ? view.prompts[0].id : undefined;
+  // 进入计划模式确认卡待处理（队首）时，主输入框发出的内容 = 还要继续讨论：拒绝进入，原话交给模型
+  const enterPlanId = view?.prompts?.[0]?.kind === 'enterPlan' ? view.prompts[0].id : undefined;
   const onSend = useCallback((text: string, _attachments: Attachment[], mode?: QueueMode, replyTo?: ReplySource[]) => {
     if (reviewPlanId && sel) {
       const feedback = text.trim();
       if (feedback) promptRepliesRef.current!.send(sel.id, reviewPlanId, { kind: 'revise', feedback });
       return undefined;
     }
+    if (enterPlanId && sel) {
+      const feedback = text.trim();
+      if (feedback) promptRepliesRef.current!.send(sel.id, enterPlanId, { kind: 'declinePlan', feedback });
+      return undefined;
+    }
     return sendText(rewriteEvolve(text), mode, replyTo);
-  }, [sendText, reviewPlanId, sel]);
+  }, [sendText, reviewPlanId, enterPlanId, sel]);
 
   const onQueueSendNow = useCallback((id: string) => {
     if (sel) socket.send({ t: 'queue.sendNow', sessionId: sel.id, id });
@@ -2375,8 +2382,8 @@ export function MainApp() {
           onClearQuotes={onClearQuotes}
           onRestoreQuotes={onRestoreQuotes}
           onSend={onSend}
-          planReview={!!reviewPlanId}
-          placeholder={reviewPlanId ? '继续完善：说说计划哪里要改（Enter 发送）' : undefined}
+          planReview={!!reviewPlanId || !!enterPlanId}
+          placeholder={reviewPlanId ? '继续完善：说说计划哪里要改（Enter 发送）' : enterPlanId ? '继续讨论：直接说还要聊什么（Enter 发送）' : undefined}
           queue={view?.queue}
           onQueueSendNow={onQueueSendNow}
           onQueueCancel={onQueueCancel}

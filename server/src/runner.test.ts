@@ -645,6 +645,21 @@ describe('Runner 待回应请求（can_use_tool）', () => {
     expect(r.promptItems()).toEqual([]);
   });
 
+  it('EnterPlanMode 拒绝时带上主输入框的话：原话随 deny 交给模型，含 @"路径" 时提示自己读', () => {
+    const { r, writes, log } = make();
+    r.handleMessage({
+      type: 'control_request',
+      request_id: 'ep_fb',
+      request: { subtype: 'can_use_tool', tool_name: 'EnterPlanMode', tool_use_id: 'tu_ep4', input: {} },
+    });
+    expect(r.reply('ep_fb', { kind: 'declinePlan', feedback: '  还要聊下缓存 @"C:/a.png"  ' })).toBe(true);
+    const out = resp(writes[0]!);
+    expect(out.behavior).toBe('deny');
+    expect(out.message).toContain('wants to keep discussing. Their message:\n还要聊下缓存 @"C:/a.png"');
+    expect(out.message).toContain('read them with the Read tool');
+    expect(log.modes).toEqual([]);
+  });
+
   it('control_cancel_request 丢掉对应的待回应请求', () => {
     const { r, log } = make();
     r.handleMessage(ask('a1'));

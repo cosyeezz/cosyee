@@ -418,7 +418,8 @@ export function formatStalePromptReply(
     return { text: '确认进入计划模式，请开始制定计划。', switchToAuto: false, switchToPlan: true };
   }
   if (persisted.kind === 'enterPlan' && reply.kind === 'declinePlan') {
-    return { text: '暂不进入计划模式，请继续用普通文字讨论。', switchToAuto: false };
+    const fb = typeof reply.feedback === 'string' ? reply.feedback.trim() : '';
+    return { text: fb || '暂不进入计划模式，请继续用普通文字讨论。', switchToAuto: false };
   }
   if (persisted.kind === 'question' && reply.kind === 'answer') {
     const rawQuestions = Array.isArray(persisted.input.questions) ? persisted.input.questions : [];
@@ -1414,10 +1415,12 @@ export class Manager {
       case 'revise':
         if (typeof rp.feedback !== 'string') throw new Error('feedback 不合法');
         break;
+      case 'declinePlan':
+        if (rp.feedback !== undefined && typeof rp.feedback !== 'string') throw new Error('feedback 不合法');
+        break;
       case 'skip':
       case 'approve':
       case 'enterPlan':
-      case 'declinePlan':
         break;
       default:
         throw new Error('回应类型不合法');

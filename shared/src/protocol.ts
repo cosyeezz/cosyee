@@ -1784,7 +1784,8 @@ export type PendingPrompt =
  * - approve：批准计划，后端随即把会话切到 auto 模式
  * - revise：不批准，带上修改意见，模型留在计划模式继续完善
  * - enterPlan：确认进入计划模式，放行 EnterPlanMode 并把会话切到 plan 模式
- * - declinePlan：暂不进入计划模式，拒绝 EnterPlanMode，模型继续用普通文字讨论
+ * - declinePlan：暂不进入计划模式，拒绝 EnterPlanMode，模型继续用普通文字讨论；
+ *   feedback = 确认卡待处理时用户在主输入框里发的话（还要继续讨论的内容），可带 `@"路径"`
  */
 export type PromptReply =
   | { kind: 'answer'; answers: Record<string, string> }
@@ -1792,7 +1793,7 @@ export type PromptReply =
   | { kind: 'approve' }
   | { kind: 'revise'; feedback: string }
   | { kind: 'enterPlan' }
-  | { kind: 'declinePlan' };
+  | { kind: 'declinePlan'; feedback?: string };
 
 export type UsageSeverity = 'normal' | 'warning' | 'critical';
 

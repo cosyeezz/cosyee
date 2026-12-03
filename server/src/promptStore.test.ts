@@ -773,6 +773,10 @@ describe('Manager 重启恢复：快照带 stale、三条回应路径、P3 planH
       text: '暂不进入计划模式，请继续用普通文字讨论。',
       switchToAuto: false,
     });
+    expect(formatStalePromptReply(persisted, { kind: 'declinePlan', feedback: ' 先聊下缓存 ' })).toEqual({
+      text: '先聊下缓存',
+      switchToAuto: false,
+    });
     expect(formatStalePromptReply(persisted, { kind: 'approve' })).toBeNull();
 
     const { m, configs, promptStore } = createManager();
