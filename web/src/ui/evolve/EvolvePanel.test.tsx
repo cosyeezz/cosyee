@@ -262,7 +262,7 @@ describe('EvolvePanel', () => {
     expect(posts[1]).toEqual({ url: '/api/evolve/issues/w2', body: { status: 'ignored' } });
   });
 
-  it('「记忆」页签按类型分组展示、显示标签与失效链接警告、刷新重载、整理记忆带路径发起并在无条目时禁用', async () => {
+  it('「记忆」页签按类型分组展示、显示标签与失效链接警告、刷新重载、整理记忆带路径发起、不列出无记忆的工作区', async () => {
     const now = Date.now();
     const memoryView: EvolveMemoryView = {
       thresholds: { count: 5, days: 7 },
@@ -353,13 +353,10 @@ describe('EvolvePanel', () => {
 
     // 左侧卡片：工作空间名、未整理红点、上次整理 / 从未整理
     const wsCards = document.querySelectorAll<HTMLButtonElement>('.cz-evolve-obj');
-    expect(wsCards).toHaveLength(2);
+    expect(wsCards).toHaveLength(1);
     expect(wsCards[0]!.textContent).toContain('Cosyee');
     expect(wsCards[0]!.querySelector('.cz-evolve-dot.is-severe')).not.toBeNull();
     expect(wsCards[0]!.textContent).toContain('上次整理');
-    expect(wsCards[1]!.textContent).toContain('EmptyProj');
-    expect(wsCards[1]!.querySelector('.cz-evolve-dot.is-severe')).toBeNull();
-    expect(wsCards[1]!.textContent).toContain('从未整理');
 
     // 右侧头与失效链接警告
     const main = document.querySelector('.cz-evolve__main')!;
@@ -400,14 +397,10 @@ describe('EvolvePanel', () => {
     await flush();
     expect(memCalls).toBe(2);
 
-    // 切换到空工作空间：「整理记忆」禁用
-    act(() => { wsCards[1]!.click(); });
-    await flush();
-    expect(document.querySelector<HTMLButtonElement>('.cz-evolve__foot .is-primary')!.disabled).toBe(true);
+    // 没有任何记忆的工作空间不列出
+    expect(document.body.textContent).not.toContain('EmptyProj');
 
-    // 切回 Cosyee 点击「整理记忆」：带路径发送 /cosyee:evolve memory:F--Cosyee 并关闭面板
-    act(() => { wsCards[0]!.click(); });
-    await flush();
+    // 点击「整理记忆」：带路径发送 /cosyee:evolve memory:F--Cosyee 并关闭面板
     act(() => { document.querySelector<HTMLButtonElement>('.cz-evolve__foot .is-primary')!.click(); });
     expect(p.onStartInNewSession).toHaveBeenCalledWith('/cosyee:evolve memory:F--Cosyee', 'F:\\Cosyee');
     expect(p.onClose).toHaveBeenCalled();

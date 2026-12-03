@@ -132,7 +132,8 @@ export function MemoryTab({ kick, rev, onCurate }: MemoryTabProps) {
     return () => ro.disconnect();
   }, []);
 
-  const workspaces = data?.workspaces ?? [];
+  // 没有任何记忆的工作区不列出：既没东西可看，「整理记忆」也无事可做
+  const workspaces = (data?.workspaces ?? []).filter((w) => w.entries.length > 0);
   const effKey = workspaces.some((w) => w.wsKey === selKey) ? selKey : workspaces[0]?.wsKey ?? null;
   const ws = workspaces.find((w) => w.wsKey === effKey) ?? null;
 
