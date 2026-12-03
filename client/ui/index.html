@@ -969,7 +969,7 @@
   /* ───── 组件 · 分组清单（方向 1） ───── */
   .groups { padding: 6px; }
   .grp { border-radius: 10px; }
-  .grp > .fold-hd { padding-right: 12px; }
+  .grp > .fold-hd { padding: 7px 12px 7px 10px; }
   .grp + .grp { margin-top: 2px; }
   .fold-hd {
     display: flex; align-items: center; gap: 12px; padding: 10px 10px; border-radius: 10px;
@@ -988,22 +988,16 @@
   }
   .grp > .fold > div, .ts-peers > .fold > div { overflow: hidden; min-height: 0; }
   .grp.open > .fold, .ts-peers.open > .fold { grid-template-rows: 1fr; }
-  /* 分组图标：低饱和着色底 + 同色描边与图形，大面积保持中性 */
+  /* 分组图标：与服务器、Tailscale 同一套中性方块（灰底 + 发丝边 + 顶沿高光 + 线条图标），尺寸按行高收一档 */
   .gico {
-    width: 26px; height: 26px; border-radius: 8px; display: grid; place-items: center; flex: none; color: var(--gc);
-    background: linear-gradient(180deg, color-mix(in srgb, var(--gc) 20%, transparent), color-mix(in srgb, var(--gc) 11%, transparent));
-    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--gc) 26%, transparent), inset 0 1px 0 rgb(255 255 255 / .06);
+    width: 32px; height: 32px; border-radius: 10px; display: grid; place-items: center; flex: none;
+    color: var(--text-2); background: var(--bg-hover);
+    box-shadow: inset 0 1px 0 var(--card-hi), inset 0 0 0 1px var(--card-edge);
+    transition: color .15s;
   }
-  .gico svg { width: 15px; height: 15px; stroke-width: 1.8; }
-  .g-a { --gc: #9d94ff; }
-  .g-r { --gc: #4fd1bf; }
-  .g-c { --gc: #f0a463; }
-  .g-p { --gc: #74adf2; }
-  :root[data-theme="light"] .g-a { --gc: #5b50d6; }
-  :root[data-theme="light"] .g-r { --gc: #12806f; }
-  :root[data-theme="light"] .g-c { --gc: #b55f18; }
-  :root[data-theme="light"] .g-p { --gc: #2f6dbd; }
-  .gname { font-weight: 600; font-size: 13.5px; white-space: nowrap; }
+  .gico svg { width: 16px; height: 16px; }
+  .fold-hd:hover .gico, .grp.open > .fold-hd .gico { color: var(--text); }
+  .gname { font-weight: 600; font-size: 14px; white-space: nowrap; }
   .gname small { color: var(--text-3); font-weight: 400; margin-left: 6px; font-size: 12px; }
   .gsum { flex: 1; min-width: 0; display: flex; gap: 6px; justify-content: flex-end; align-items: center; }
   .groups .chip, .parts .chip {
