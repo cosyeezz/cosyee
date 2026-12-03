@@ -786,6 +786,9 @@
       var partRun = hasPartJobRunning(st);
       var anyBusy = busy || jobRun || partRun;
       var svc = st.service || null;
+      // 服务端只给 state（stopped / starting / ready / failed），没有 running / adminUrl 字段
+      var svcState = svc ? svc.state : null;
+      var svcUp = svcState === 'ready' || svcState === 'starting';
       var hasService = !!(svc || id === 'kiro');
       var offline = isOffline();
 
@@ -794,6 +797,7 @@
 
       // Status column (.cs)
       cs.className = 'cs';
+      cs.title = '查看日志';
       if (anyBusy) {
         var lbl = busyLabel || (job && job.kind === 'update' ? '更新中…' : job && job.kind === 'install' ? '安装中…' : '处理中…');
         csDot.className = 'dot warn';
@@ -809,7 +813,20 @@
         csDot.className = 'dot warn';
         csText.textContent = shortVer(st.latest) + ' 可用';
         cs.classList.add('up');
-      } else if (svc && svc.running) {
+      } else if (svcState === 'failed') {
+        csDot.className = 'dot warn';
+        csText.textContent = '启动失败';
+        cs.title = '启动失败：' + (svc.error || '未知错误') + '（点击查看日志）';
+      } else if (svcState === 'stopped') {
+        csDot.className = 'dot off';
+        csText.textContent = '已停止';
+      } else if (svcState === 'starting') {
+        csDot.className = 'dot ok';
+        csText.textContent = '启动中…';
+      } else if (svcState === 'ready' && svc.outdated) {
+        csDot.className = 'dot warn';
+        csText.textContent = '需重启生效';
+      } else if (svcState === 'ready') {
         csDot.className = 'dot ok';
         csText.textContent = '运行中';
       } else if (hasService && st.installed && offline) {
@@ -822,11 +839,11 @@
 
       // Service buttons (kiro.rs)
       var showSvc = !!(hasService && st.installed && svc);
-      bStart.hidden = !(showSvc && !svc.running);
-      bStop.hidden = !(showSvc && svc.running);
-      bRestart.hidden = !(showSvc && svc.running);
-      bAdmin.hidden = !(showSvc && svc.running && svc.adminUrl);
-      bStart.disabled = bStop.disabled = bRestart.disabled = anyBusy || offline;
+      bStart.hidden = !(showSvc && !svcUp);
+      bStop.hidden = !(showSvc && svcUp);
+      bRestart.hidden = !(showSvc && svcUp);
+      bAdmin.hidden = !(showSvc && svcState === 'ready');
+      bStart.disabled = bStop.disabled = bRestart.disabled = bAdmin.disabled = anyBusy || offline;
 
       if (tn) {
         bNet.hidden = !st.installed;
@@ -919,9 +936,8 @@
       runAction('重启', function () { return invoke('component_service', { id: id, action: 'restart' }); });
     };
     bAdmin.onclick = function () {
-      if (st && st.service && st.service.adminUrl) {
-        invoke('app_open_url', { url: st.service.adminUrl }).catch(function () { window.open(st.service.adminUrl, '_blank'); });
-      }
+      // kiro_admin 向服务端取管理地址与密钥，开独立窗口并注入密钥
+      runAction('打开管理页面', function () { return invoke('kiro_admin'); });
     };
     bNet.onclick = function () {
       if (!tn) return;
