@@ -233,6 +233,33 @@ describe('ctx7 凭证读取与登录部件', () => {
   });
 });
 
+describe('ensureToolkitPlugin：mobile 子技能', () => {
+  it('入口、参考文档与脚本渲染出绝对路径，无残留模板变量与品牌名，脚本可执行', () => {
+    const pluginDir = path.join(tmp, 'plugin-mobile');
+    ensureToolkitPlugin({ pluginDir, platform: 'darwin' });
+    const dir = path.join(pluginDir, 'skills', 'toolkit');
+    const top = fs.readFileSync(path.join(dir, 'SKILL.md'), 'utf8');
+    expect(top).toContain(`${dir}/mobile/SKILL.md`);
+
+    const brand = (t: string) => t.split(pluginDir).join('').replace(/cosyee:[a-z-]+|cosyee-[a-z-]+|claude-plugin/g, '');
+    const docs = ['SKILL.md', 'references/android.md', 'references/android-proxy.md', 'references/android-sideload.md', 'references/ios.md'];
+    for (const rel of docs) {
+      const md = fs.readFileSync(path.join(dir, 'mobile', rel), 'utf8');
+      expect(md, rel).not.toMatch(/\{\{[A-Z0-9_]+\}\}/);
+      expect(brand(md), rel).not.toMatch(/Cosyee|Claude|Anthropic|Kiro/i);
+    }
+    const md = fs.readFileSync(path.join(dir, 'mobile', 'SKILL.md'), 'utf8');
+    for (const s of ['devices.sh', 'android-connect.sh', 'ios.sh']) expect(md).toContain(`${dir}/mobile/scripts/${s}`);
+    for (const r of ['android.md', 'android-proxy.md', 'android-sideload.md', 'ios.md']) expect(md).toContain(`${dir}/mobile/references/${r}`);
+
+    for (const s of ['devices.sh', 'ios.sh', 'android-connect.sh', 'android-info.sh', 'android-uidump.sh', 'usb-relay.py', 'apksig.py']) {
+      const f = path.join(dir, 'mobile', 'scripts', s);
+      expect(fs.statSync(f).mode & 0o111, s).not.toBe(0);
+      expect(brand(fs.readFileSync(f, 'utf8')), s).not.toMatch(/Cosyee|Claude|Anthropic|Kiro/i);
+    }
+  });
+});
+
 describe('ensureToolkitPlugin：tailnet 子技能', () => {
   it('子技能与脚本渲染出绝对路径，脚本可执行', () => {
     const pluginDir = path.join(tmp, 'plugin');
