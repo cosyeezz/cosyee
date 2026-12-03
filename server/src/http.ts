@@ -3036,9 +3036,9 @@ const AGENT_EXACT_ROUTES: ReadonlySet<string> = new Set([
   '/api/evolve/merge',
   '/api/evolve/revert',
   '/api/evolve/resolve',
+  '/api/evolve/triage',
 ]);
 
-  '/api/evolve/triage',
 export type ParsedRange = { start: number; end: number } | 'invalid' | null;
 
 /** 解析 HTTP Range 请求头（支持 bytes=a-b、bytes=a-、bytes=-n）；无 Range 返回 null，非法/越界返回 'invalid' */

@@ -493,7 +493,7 @@ describe('SessionActivity 计算与缓存', () => {
     const hf = new HistoryFilter();
     lines.forEach((l, i) => hf.push(l, i + 1));
     const parsed = hf.parsed();
-    const lastPage = sliceHistoryPage(parsed, { turns: 1 });
+    const lastPage = sliceHistoryPage(parsed, { limit: 1 });
     expect(lastPage.range.startTurn).toBe(2); // Turn 0=第一轮, Turn 1=/compact, Turn 2=/deploy
 
     const sessions = new Sessions(dots);
