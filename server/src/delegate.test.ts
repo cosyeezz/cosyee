@@ -15,7 +15,7 @@ import { BUILTIN_AGENTS, type DelegateAgent } from './delegate/agents.js';
 import { resolveAgy } from './delegate/agy.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './delegate/backend.js';
 import type { GitRunner } from './delegate/context.js';
-import { type DelegateCtx, DelegateJobs, type DelegateJobsOptions, normFilePath } from './delegate/jobs.js';
+import { type DelegateCtx, DelegateJobs, type DelegateJobsOptions, HELLO_MISMATCH_NOTE, normFilePath } from './delegate/jobs.js';
 import { WorkspaceLimiter } from './delegate/limiter.js';
 import { CosyeeMcp, DELEGATE_TOOL_NAME, DELEGATE_TOOL_NAMES, DELEGATE_TOOLS, delegateTool } from './delegate/mcp.js';
 import { AcpProgress } from './delegate/progress.js';
@@ -611,7 +611,7 @@ describe('DelegateJobs', () => {
     }
   });
 
-  it('research 在存在 docs/hello/index.md 时自动追加 cosyee:hello（支持 git 仓库子目录、去重、开关关闭时不追加）', async () => {
+  it('research / verify / implement 在存在 docs/hello/index.md 时自动追加 cosyee:hello（支持 git 仓库子目录、去重、开关关闭时不追加，其他智能体不追加）', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'delegate-hello-'));
     try {
       const pluginDir = path.join(root, 'plugin');
@@ -660,13 +660,22 @@ describe('DelegateJobs', () => {
       s.calls[2]!.finish('done');
       await until(() => s.finished.length === 3);
 
-      // 4) 非 research（如 implement）不自动追加
-      const rImpl = await s.tool('delegate', { agent: 'implement', description: 'd', prompt: 'DO_IMPL' }, 'toolu_h3', sig(), mkCtx(repoWithHello));
-      expect(rImpl.isError).toBeUndefined();
-      await until(() => s.calls.length === 4);
-      expect(s.calls[3]!.o.prompt).not.toContain('Skill: cosyee:hello');
-      s.calls[3]!.finish('done');
-      await until(() => s.finished.length === 4);
+      // 4) verify / implement 同样自动追加；ui-review 等其他智能体不追加
+      const cases: [string, boolean][] = [
+        ['verify', true],
+        ['implement', true],
+        ['ui-review', false],
+      ];
+      for (const [agent, expected] of cases) {
+        const n = s.calls.length;
+        const r = await s.tool('delegate', { agent, description: 'd', prompt: `DO_${agent}` }, `toolu_${agent}`, sig(), mkCtx(repoWithHello));
+        expect(r.isError).toBeUndefined();
+        await until(() => s.calls.length === n + 1);
+        if (expected) expect(s.calls[n]!.o.prompt).toContain('Skill: cosyee:hello');
+        else expect(s.calls[n]!.o.prompt).not.toContain('Skill: cosyee:hello');
+        s.calls[n]!.finish('done');
+        await until(() => s.finished.length === n + 1);
+      }
 
       // 5) 设置里关闭 hello skill 时不追加
       const sOff = setup({ pluginDir: () => pluginDir, isSkillEnabled: (name) => name !== 'cosyee:hello' });
@@ -875,6 +884,43 @@ describe('DelegateJobs', () => {
     }
     expect(all).toContain(big);
     expect(s.jobs.compactNote()).toBeNull();
+  });
+
+  it('结果里有「## 知识库不符」时，delegate_result 最后一段与前台返回末尾追加提醒；非最后一段和没有该标题时不带', async () => {
+    const report = `${'x'.repeat(25_000)}\n\n## 知识库不符\n- delegate/jobs：记录写 A，实际是 B（jobs.ts:1）`;
+    const s = setup();
+    await s.bg();
+    await until(() => s.calls.length === 1);
+    s.calls[0]!.finish(report);
+    await until(() => s.finished.length === 1);
+    const resId = s.finished[0]!.resultId!;
+    const p1 = text(await s.tool('delegate_result', { result_id: resId }));
+    expect(p1).toContain('continue with offset: 20000');
+    expect(p1).not.toContain(HELLO_MISMATCH_NOTE);
+    const p2 = text(await s.tool('delegate_result', { result_id: resId, offset: 20_000 }));
+    expect(p2).toContain('## 知识库不符');
+    expect(p2.endsWith(HELLO_MISMATCH_NOTE)).toBe(true);
+    // 存档原文不改
+    expect(s.finished[0]!.result).not.toContain(HELLO_MISMATCH_NOTE);
+
+    // 没有该标题：不带
+    const s2 = setup();
+    await s2.bg();
+    await until(() => s2.calls.length === 1);
+    s2.calls[0]!.finish('普通报告，提到知识库不符但不是标题');
+    await until(() => s2.finished.length === 1);
+    expect(text(await s2.tool('delegate_result', { result_id: s2.finished[0]!.resultId! }))).not.toContain(HELLO_MISMATCH_NOTE);
+
+    // 前台：有标题带提醒，没有不带
+    const s3 = setup();
+    const fg1 = s3.tool('delegate', { agent: 'research', description: 'd', prompt: 'p', run_in_background: false });
+    await until(() => s3.calls.length === 1);
+    s3.calls[0]!.finish('结论\n\n## 知识库不符\n- a/b：旧 → 新（x.ts:2）');
+    expect(text(await fg1).endsWith(HELLO_MISMATCH_NOTE)).toBe(true);
+    const fg2 = s3.tool('delegate', { agent: 'research', description: 'd', prompt: 'p', run_in_background: false }, 'toolu_2');
+    await until(() => s3.calls.length === 2);
+    s3.calls[1]!.finish('结论');
+    expect(text(await fg2)).not.toContain(HELLO_MISMATCH_NOTE);
   });
 
   it('compactNote：列出在跑的任务与已送达未读的结果，读过即移除', async () => {

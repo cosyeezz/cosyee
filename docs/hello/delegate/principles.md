@@ -12,6 +12,7 @@ paths:
 - 各后端自带 skills 全不加载；可传入的 skill 只来自主代理自己的 skill（内置 + ~/.claude skills/插件），主代理按名传入，读正文注入。Claude 委派不搞特殊，与其他后端统一。Codex 委派用独立新目录，不继承 ~/.codex。
 - 工具用各后端自带，只禁编排 / 交互 / 定时类；MCP 只同步主代理有的（不给编排 MCP）；拿不到用户 MCP 的后端（独立账号目录）要补上。内置 skill 自包含，脚本自己发现本机服务；子代理可操作内置浏览器。
 - 工具、MCP、skill 关联考虑：传入的 skill 依赖的工具或 MCP 子代理必须有。
+- hello 自动注入：research / verify / implement 在工作区有 `docs/hello/index.md` 且 hello 开关开着时自动带上 `cosyee:hello`（`jobs.ts` `AUTO_HELLO_AGENTS`、`resolveSkills`），找不到时静默跳过。只读子代理不改知识库，在报告末尾写 `## 知识库不符`；宿主在 `delegate_result` 最后一段和前台返回末尾追加提醒（`helloMismatchNote`），存档原文不改，由主会话核实后更新。
 
 ## 不拦权限
 
@@ -24,3 +25,4 @@ paths:
 ## 关键变更
 
 - 2026-11-29 ~ 11-30 用户定：子代理黑盒、skills 全关按名注入、工具用自带只禁编排类。原因：各 CLI 默认加载大量 skills / 插件 / MCP / hooks 稀释上下文，主会话编排规则对子代理是噪声甚至误导。
+- 2026-12-03 hello 自动注入从仅 research 扩到 verify / implement，写入规范改为「改了功能就同步维护」。原因：上线后 128 个会话无一次主动调用、知识库无新增——description 只写排查故障，implement 拿不到 hello，「仅主会话可写」的规范主会话又读不到。

@@ -600,6 +600,18 @@ function handbackFooter(conv: string | null, stats?: RunStats, files?: readonly 
   return lines.join('\n');
 }
 
+/** 自动带上 cosyee:hello 的子代理类型 */
+const AUTO_HELLO_AGENTS = new Set(['research', 'verify', 'implement']);
+
+/** 子代理按 hello 写入规范在报告末尾写的固定标题（formatHandback 会把正文缩进两格） */
+const HELLO_MISMATCH_RE = /^[ \t]*## 知识库不符/m;
+export const HELLO_MISMATCH_NOTE = '[知识库不符] 子代理报告项目知识记录与代码不符：先读代码核实，再更新 docs/hello';
+
+/** 结果里有「## 知识库不符」标题时返回给主会话的提醒，否则空串；只在返回时追加，存档原文不改 */
+export function helloMismatchNote(text: string): string {
+  return HELLO_MISMATCH_RE.test(text) ? `\n\n${HELLO_MISMATCH_NOTE}` : '';
+}
+
 function formatHandback(report: string, conv: string | null, stats: RunStats, files?: readonly string[]): string {
   const body = report.trim()
     ? report
@@ -1551,7 +1563,7 @@ export class DelegateJobs {
   private resolveSkills(ctx: DelegateCtx, agent: DelegateAgent, requested: string[]): MentionedSkill[] | { error: string } {
     const names = [...requested, ...(agent.skills ?? [])];
     const autoHello =
-      agent.name === 'research' &&
+      AUTO_HELLO_AGENTS.has(agent.name) &&
       (this.o.isSkillEnabled ? this.o.isSkillEnabled(HELLO_FULL_SKILL) : true) &&
       !names.some((n) => n.trim().replace(/^\//, '') === HELLO_FULL_SKILL) &&
       hasHelloIndex(ctx.cwd);
@@ -1823,7 +1835,8 @@ export class DelegateJobs {
     }
     // 读到结尾才算读过（压缩后的提醒里还要列出没读完的）
     if (end >= full.length && this.unread.delete(a.result_id)) this.schedulePersist(true);
-    const more = end < full.length ? `\n\n[characters ${from}-${end} of ${full.length}; continue with offset: ${end}]` : '';
+    const more =
+      end < full.length ? `\n\n[characters ${from}-${end} of ${full.length}; continue with offset: ${end}]` : helloMismatchNote(full);
     return toolText(full.slice(from, end) + more || '(empty)');
   }
 
@@ -3435,7 +3448,7 @@ export class DelegateJobs {
           o.stopReason && TRUNCATED.has(o.stopReason)
             ? `${o.response}\n\n（委派任务提前结束：${o.stopReason}）`
             : o.response;
-        return toolText(formatHandback(body, o.conv, o.stats, o.files));
+        return toolText(formatHandback(body, o.conv, o.stats, o.files) + helloMismatchNote(body));
       }
       case 'paused':
         return toolText(FG_RESTART_PAUSE_TEXT);
