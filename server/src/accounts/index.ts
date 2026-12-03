@@ -1039,7 +1039,8 @@ export class Accounts {
       this.deps.store.save();
       // 其它账号这段时间改过的 MCP 配置写回主文件
       for (const a of this.s.list) if (a.id !== active) this.sync(a.dir);
-      this.deps.onChanged({ notify: 'reload' });
+      // 当前账号不变，轻量刷新即可，不整页刷新
+      this.deps.onChanged({ notify: 'refresh' });
       this.scheduleGlobalResumes(drained);
       if (drained.length > 0) {
         this.deps.onAccountSwitch?.({ sessionId: '*', state: 'done', from: null, to: active });

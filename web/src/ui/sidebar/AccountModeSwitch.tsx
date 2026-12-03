@@ -1,16 +1,15 @@
 // 账号菜单顶部（第一个账号上方）的模式切换：分段选择，不是开关。
 // 切换模式（默认）：同一时间只用一个账号；并行模式：每个会话用自己的账号，多个账号可以同时运行。
-// 回到切换模式时，其它账号有执行中的会话会被拦下，确认后强制切换（停止它们并整页刷新）。
+// 回到切换模式时，其它账号有执行中的会话会被拦下，确认后强制切换（停止它们，不刷新页面，菜单重读账号列表）。
 import { useRef, useState, type KeyboardEvent } from 'react';
 import type { AccountMode } from '@cosyee/shared';
 import { api, ApiError } from '../../core/api';
 import { GooeyIndicator } from '../motion/GooeyIndicator';
-import { accountPage } from './AccountMenu';
 
 export interface AccountModeSwitchProps {
   /** 当前模式；null = 还没读到 */
   mode: AccountMode | null;
-  /** 切到并行模式成功（不刷新页面）：让菜单重读账号列表 */
+  /** 切换模式成功（不刷新页面）：让菜单重读账号列表 */
   onChanged: () => void;
 }
 
@@ -40,9 +39,8 @@ export function AccountModeSwitch({ mode, onChanged }: AccountModeSwitchProps) {
     setPending(next);
     try {
       await api.setAccountMode(next, force);
-      // 回到切换模式：其它账号的进程已停，整页刷新让所有信息都回到当前账号
-      if (next === 'switch') accountPage.reload();
-      else onChanged();
+      // 两个方向当前账号都不变：服务端推送轻量刷新，菜单重读账号列表即可，不整页刷新
+      onChanged();
     } catch (e) {
       setPending(null);
       if (e instanceof ApiError && e.status === 409 && typeof e.data.running === 'number') setConfirm(e.data.running);

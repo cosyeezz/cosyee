@@ -569,7 +569,7 @@ describe('并行模式', () => {
     expect(reload).not.toHaveBeenCalled();
   });
 
-  it('关闭并行模式时其它账号有执行中的会话：提示，强制切换带 force 并刷新页面', async () => {
+  it('关闭并行模式时其它账号有执行中的会话：提示，强制切换带 force，不刷新页面、重读账号列表', async () => {
     routes = {
       'GET /api/accounts': () => ({ body: list([entry({})], 'parallel') }),
       'POST /api/accounts/mode': (b) => ((b as { force?: boolean }).force
@@ -581,11 +581,14 @@ describe('并行模式', () => {
     await flush();
     expect(document.body.textContent).toContain('其它账号有 1 个会话正在执行');
     expect(reload).not.toHaveBeenCalled();
+    const lists = () => calls.filter((c) => c.method === 'GET' && c.url === '/api/accounts').length;
+    const before = lists();
     click(button('强制切换')!);
     await flush();
     const ms = calls.filter((c) => c.url === '/api/accounts/mode');
     expect(ms.map((c) => c.body)).toEqual([{ mode: 'switch', force: false }, { mode: 'switch', force: true }]);
-    expect(reload).toHaveBeenCalledTimes(1);
+    expect(reload).not.toHaveBeenCalled();
+    expect(lists()).toBeGreaterThan(before);
   });
 
   it('会话行：有账号名时显示在标题下方（置顶区与工作空间名用 · 连接）', () => {

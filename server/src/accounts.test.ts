@@ -320,7 +320,7 @@ describe('Accounts', () => {
     // 换回切换模式：其它账号（默认账号）有执行中的会话，走安全点排空而不调用 stop
     events.length = 0;
     await accounts.setMode('switch', false);
-    expect(events).toEqual(['reload']);
+    expect(events).toEqual(['refresh']); // 当前账号不变，轻量刷新不整页刷新
     expect(store.state.accounts.mode).toBe('switch');
     // 切换模式下所有会话都用当前账号
     expect(accounts.resolve('s-old')).toEqual({ id: work.id, dir: work.dir });
