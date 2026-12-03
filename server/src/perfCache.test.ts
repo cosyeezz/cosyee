@@ -201,6 +201,7 @@ describe('Accounts.listAsync 与 list 一致', () => {
       active: null,
       list: [{ id: 'api1', label: 'My API', dir: accDir, createdAt: 1 }],
       sessions: {},
+      pins: {},
     };
     const accounts = new Accounts({
       store,

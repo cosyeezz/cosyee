@@ -52,6 +52,7 @@ export interface SnapshotQuery {
 export interface RequestQuery {
   backend?: LedgerBackend;
   account?: string;
+  session?: string;
   sinceAt?: number;
   untilAt?: number;
 }
@@ -83,6 +84,7 @@ CREATE TABLE IF NOT EXISTS requests (
   PRIMARY KEY (backend, id)
 );
 CREATE INDEX IF NOT EXISTS idx_requests_lookup ON requests (backend, account, at);
+CREATE INDEX IF NOT EXISTS idx_requests_session ON requests (session, at);
 CREATE INDEX IF NOT EXISTS idx_requests_at ON requests (at);
 
 CREATE TABLE IF NOT EXISTS snapshots (
@@ -418,6 +420,10 @@ export class LedgerStore implements LedgerSink {
     if (q.account !== undefined) {
       where.push('account = ?');
       params.push(q.account);
+    }
+    if (q.session !== undefined) {
+      where.push('session = ?');
+      params.push(q.session);
     }
     if (q.sinceAt !== undefined) {
       where.push('at >= ?');

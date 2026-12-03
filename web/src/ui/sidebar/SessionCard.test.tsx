@@ -427,7 +427,7 @@ describe('SessionCard 侧栏悬浮卡片', () => {
     expect(card()!.textContent).not.toContain('详情读取失败');
   });
 
-  it('删除确认气泡开着时悬停不再弹卡片', () => {
+  it('操作菜单开着时悬停不再弹卡片', () => {
     const loader = vi.fn<SessionDetailLoader>(() => Promise.resolve(makeDetail()));
     mount(
       <SessionDetailContext.Provider value={loader}>
@@ -435,9 +435,9 @@ describe('SessionCard 侧栏悬浮卡片', () => {
       </SessionDetailContext.Provider>,
     );
     const a = rowBtn('会话 A');
-    click(a.parentElement!.querySelector('[aria-label="删除会话"]')!);
+    click(a.parentElement!.querySelector('[aria-label="更多操作"]')!);
     act(() => { vi.advanceTimersByTime(300); });
-    expect(document.querySelector('.cz-sidebar__confirm')).not.toBeNull();
+    expect(document.querySelector('.cz-menu')).not.toBeNull();
     enter(a);
     act(() => { vi.advanceTimersByTime(COLD_DELAY_MS + 100); });
     expect(card()).toBeNull();

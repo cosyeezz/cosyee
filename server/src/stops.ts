@@ -98,6 +98,10 @@ function cloneStop(info: StopInfo): StopInfo {
   if (typeof info.retryAt === 'number' && Number.isFinite(info.retryAt)) out.retryAt = info.retryAt;
   if (typeof info.resetsAt === 'number' && Number.isFinite(info.resetsAt) && info.resetsAt > 0) out.resetsAt = info.resetsAt;
   if (typeof info.cwd === 'string' && info.cwd.length > 0) out.cwd = info.cwd;
+  if (typeof info.account === 'string' && info.account.length > 0) out.account = info.account;
+  if (info.suggest && typeof info.suggest.account === 'string' && info.suggest.account.length > 0 && typeof info.suggest.remainPct === 'number' && Number.isFinite(info.suggest.remainPct)) {
+    out.suggest = { account: info.suggest.account, remainPct: info.suggest.remainPct };
+  }
   return out;
 }
 

@@ -54,6 +54,20 @@ describe('SessionHeader 工作目录的路径操作', () => {
     expect(files.terminal).toHaveBeenCalledTimes(1);
   });
 
+  it('账号标记：单独指定显示「名字 · 固定」，切换中显示「切换中 → 目标」，跟随全局不显示', () => {
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+    const render = (account: { label: string; pin?: 'pin' | 'once' | null; switching?: string | null }) =>
+      act(() => root!.render(<SessionHeader title="标题" cwd={CWD} branch={null} onRename={() => {}} account={account} />));
+    render({ label: '乙', pin: 'pin' });
+    expect(host.querySelector('.cz-header__acct')!.textContent).toBe('乙固定');
+    render({ label: '乙', pin: 'pin', switching: '甲' });
+    expect(host.querySelector('.cz-header__acct-text')!.textContent).toBe('切换中 → 甲');
+    render({ label: '乙' });
+    expect(host.querySelector('.cz-header__acct')).toBeNull();
+  });
+
   it('复制仍复制完整工作目录', async () => {
     const el = mount({ cwd: CWD, open: vi.fn(), reveal: vi.fn(), terminal: vi.fn() });
     await act(async () => {

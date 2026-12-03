@@ -68,6 +68,8 @@ export interface PersistedState {
     active: string | null;
     mode: AccountMode;
     sessions: Record<string, string>;
+    /** 会话级账号覆盖：pin = 固定（不随全局切换），once = 单次（下次全局切换时清除） */
+    pins: Record<string, { account: string; kind: 'pin' | 'once' }>;
     /** @deprecated 旧版兜底字段，仅迁移读取，不再使用 */
     subagent?: { claude: string };
   };
@@ -532,7 +534,7 @@ function applySubagentPresetsV2(cfg: SubagentConfig): void {
 function emptyState(): PersistedState {
   const subagents = structuredClone(DEFAULT_SUBAGENTS);
   const profiles = ToolProfiles.migrate({ subagents, disabledTools: [], disabledAgents: [] });
-  return { workspaces: [], current: null, unread: {}, defaults: null, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveEnabled: true, sessionConfigs: {}, forks: {}, replies: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, mode: 'switch', sessions: {} }, delegateDefaultAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, speech: { ...DEFAULT_SPEECH_SETTINGS, hotwords: [] }, delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {} };
+  return { workspaces: [], current: null, unread: {}, defaults: null, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveEnabled: true, sessionConfigs: {}, forks: {}, replies: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, mode: 'switch', sessions: {}, pins: {} }, delegateDefaultAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, speech: { ...DEFAULT_SPEECH_SETTINGS, hotwords: [] }, delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {} };
 }
 
 function entries(v: unknown): [string, Record<string, unknown>][] {
@@ -639,6 +641,16 @@ function sanitize(raw: unknown): PersistedState {
       for (const [sid, v] of Object.entries(acc.sessions as Record<string, unknown>)) {
         if (!isSafeId(sid) || typeof v !== 'string') continue;
         if (v === 'default' || s.accounts.list.some((x) => x.id === v)) s.accounts.sessions[sid] = v;
+      }
+    }
+    if (acc.pins && typeof acc.pins === 'object' && !Array.isArray(acc.pins)) {
+      for (const [sid, v] of Object.entries(acc.pins as Record<string, unknown>)) {
+        if (!isSafeId(sid) || !v || typeof v !== 'object' || Array.isArray(v)) continue;
+        const p = v as Record<string, unknown>;
+        if (typeof p.account !== 'string') continue;
+        if (p.account !== 'default' && !s.accounts.list.some((x) => x.id === p.account)) continue;
+        if (p.kind !== 'pin' && p.kind !== 'once') continue;
+        s.accounts.pins[sid] = { account: p.account, kind: p.kind };
       }
     }
   }
@@ -876,6 +888,11 @@ function sanitize(raw: unknown): PersistedState {
       if (typeof e.retryAt === 'number' && Number.isFinite(e.retryAt)) info.retryAt = e.retryAt;
       if (typeof e.resetsAt === 'number' && Number.isFinite(e.resetsAt) && e.resetsAt > 0) info.resetsAt = e.resetsAt;
       if (typeof e.cwd === 'string' && e.cwd.length > 0) info.cwd = e.cwd;
+      if (typeof e.account === 'string' && e.account.length > 0) info.account = e.account;
+      const sg = e.suggest as Record<string, unknown> | undefined;
+      if (sg && typeof sg === 'object' && typeof sg.account === 'string' && sg.account.length > 0 && typeof sg.remainPct === 'number' && Number.isFinite(sg.remainPct)) {
+        info.suggest = { account: sg.account, remainPct: sg.remainPct };
+      }
       s.stops[sid] = info;
     }
   }

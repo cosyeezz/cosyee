@@ -1053,3 +1053,12 @@
 .cz-flow__divider--note {
   color: var(--text-3);
 }
+
+/* 额度用尽提示里的「切到某账号继续」：文字较长，窄时省略 */
+.cz-flow__stop-btn--switch { flex: 0 1 auto; min-width: 0; max-width: 220px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; display: inline-block; line-height: 22px; }
+
+/* ---------- 切换执行账号的等待提示条（AccountSwitchNotice，复用停止提示条外观） ---------- */
+.cz-flow__stop.is-switching { border-color: color-mix(in srgb, var(--accent) 42%, var(--border)); }
+.cz-flow__stop.is-switching .cz-flow__stop-dot { background: var(--accent); animation: cz-flow-compact-pulse 1.4s var(--ease) infinite; }
+.cz-flow__stop.is-switch-failed { border-color: color-mix(in srgb, var(--danger) 32%, var(--border)); }
+:root[data-motion="reduce"] .cz-flow__stop.is-switching .cz-flow__stop-dot { animation: none; }

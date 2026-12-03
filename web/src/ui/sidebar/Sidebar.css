@@ -305,13 +305,13 @@
   font-size: var(--fs-xs);
   font-variant-numeric: tabular-nums;
 }
-/* 悬停 / 键盘聚焦 / 确认气泡打开时：隐藏时间，给 2 个操作按钮留位置 */
+/* 悬停 / 键盘聚焦 / 操作菜单打开时：隐藏时间，给「⋯」按钮留位置 */
 .cz-sidebar__row:hover .cz-sidebar__row-time,
 .cz-sidebar__row:focus-within .cz-sidebar__row-time,
-.cz-sidebar__row:has(.cz-sidebar__confirm-wrap:where(.is-open)) .cz-sidebar__row-time { display: none; }
+.cz-sidebar__row.is-menu-open .cz-sidebar__row-time { display: none; }
 .cz-sidebar__row:hover .cz-sidebar__row-main,
 .cz-sidebar__row:focus-within .cz-sidebar__row-main,
-.cz-sidebar__row:has(.cz-sidebar__confirm-wrap:where(.is-open)) .cz-sidebar__row-main { padding-right: 58px; }
+.cz-sidebar__row.is-menu-open .cz-sidebar__row-main { padding-right: 32px; }
 
 /* ───── 行内操作按钮（会话行 / 工作空间行 / 已删除行共用） ───── */
 .cz-sidebar__actions {
@@ -329,6 +329,7 @@
 .cz-sidebar__row:hover .cz-sidebar__actions,
 .cz-sidebar__row:focus-within .cz-sidebar__actions,
 .cz-sidebar__row:has(.cz-sidebar__confirm-wrap:where(.is-open)) .cz-sidebar__actions,
+.cz-sidebar__row.is-menu-open .cz-sidebar__actions,
 .cz-sidebar__menu-item:hover .cz-sidebar__actions,
 .cz-sidebar__menu-item:focus-within .cz-sidebar__actions,
 .cz-sidebar__menu-item:has(.cz-sidebar__confirm-wrap:where(.is-open)) .cz-sidebar__actions,

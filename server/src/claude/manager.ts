@@ -29,6 +29,7 @@ import {
 import type { AppliedSettings, ClientMsg, ContextUsage, CosyeeUserEvent, DrainStateView, LedgerAccountKind, LedgerBackend, PendingPrompt, PromptReply, QueueItem, QueueMode, ReplySource, ServerMsg, SessionConfig, SkillDetail, SkillMode, SkillSaveResult, StopInfo, StopKind, VideoJobView } from '@cosyee/shared';
 import { readApiConfig } from '../accounts/api-config.js';
 import { DEFAULT_ID } from '../accounts/index.js';
+import { AccountSwitchLog, type AccountSwitchLogEntry } from '../accounts/switchLog.js';
 import { ClaudeSessionCollector } from '../ledger/collect/claudeSession.js';
 import { skillBase, toContextUsage } from '../context.js';
 import type { EvolveService } from '../evolve/service.js';
@@ -57,7 +58,7 @@ import { CompactAdvisor, type CompactLimits } from './compactAdvisor.js';
 import { type Announced, PLAN_APPROVED_NOTE } from './notices.js';
 import { type PersistedPrompt, PromptStore, sanitizeQuestions, toPendingPrompt } from './promptStore.js';
 import { QueueStore, toQueueItems, type QueuedMessage } from './queueStore.js';
-import { type AgentDefaults, Runner, type RunnerStopInfo, type RunnerTimings, type TurnEndInfo, validateConfig } from './runner.js';
+import { type AgentDefaults, type DrainReason, Runner, type RunnerStopInfo, type RunnerTimings, type TurnEndInfo, validateConfig } from './runner.js';
 
 /** 宿主暂存、等压缩完成后再投递的用户消息 */
 interface HeldMessage {
@@ -146,6 +147,35 @@ export interface ManagerOptions {
   queues?: QueueStore;
   /** 主会话待回应请求与待送达提示持久化存储；不传时若 dots.stateDir 可用则自动创建 */
   prompts?: PromptStore;
+  /** 会话级/全局账号切换状态通知回调 */
+  onAccountSwitch?: (ev: AccountSwitchEvent) => void;
+  /** 账号切换事件日志存储；不传时若 dots.stateDir 可用则自动创建 */
+  switchLog?: AccountSwitchLog;
+  /** rate_limit 时根据额度缓存推荐其它剩余最多的可用账号（无可用返回 null） */
+  suggestAccount?: (exclude: string) => { account: string; remainPct: number } | null;
+}
+
+/** 账号切换状态事件（单会话 sessionId 为会话 id，全局切换为 '*'） */
+export interface AccountSwitchEvent {
+  sessionId: string;
+  state: 'waiting' | 'done' | 'failed' | 'cancelled';
+  from?: string | null;
+  to?: string;
+  mode?: 'once' | 'pin';
+  phase?: string;
+  error?: string;
+  forced?: boolean;
+  waiting?: number;
+}
+
+/** 单会话切换账号返回结果 */
+export type SwitchAccountResult = { ok: true } | { ok: false; error: string; code: 400 | 404 | 409 | 410 };
+
+/** 进行中的单会话账号切换摘要 */
+export interface PendingAccountSwitch {
+  to: string;
+  mode: 'once' | 'pin';
+  since: number;
 }
 
 /** 重启自动续接的额外文案提供方：返回要追加到续接消息末尾的段落列表 */
@@ -153,6 +183,12 @@ export type ResumeExtrasProvider = (sessionId: string) => string[];
 
 /** 单个主会话排空的结果类型 */
 export type SessionDrainOutcome = 'idle' | 'waiting-user' | 'tool-boundary' | 'text-done' | 'forced';
+
+/** 主会话续接触发原因 */
+export type ResumeReason = 'account' | 'restart';
+
+/** 主会话续接阶段：InflightPhase 之外支持 deliver-only（仅投递暂存消息、不发续接说明） */
+export type ResumePhase = InflightPhase | 'deliver-only';
 
 /** 排空时非工具执行阶段（generating 等）的宽限时长（毫秒），超过后立即强停 */
 export const DRAIN_GENERATING_GRACE_MS = 20_000;
@@ -164,6 +200,13 @@ const DRAIN_GRACE_POLL_MS = 1_000;
 export interface DrainSessionsResult {
   sessions: Record<string, SessionDrainOutcome>;
   timedOut: boolean;
+}
+
+/** Manager.drainSession 的参数 */
+export interface DrainSessionOptions {
+  timeoutMs?: number;
+  force?: boolean;
+  reason?: DrainReason;
 }
 
 export interface ForkStore {
@@ -194,6 +237,16 @@ export interface SessionAccounts {
   isApi?(accountId: string): boolean;
   /** 是否 Kiro 账号（账本用，可选） */
   isKiro?(accountId: string): boolean;
+  /** 校验目标账号是否存在、目录在、已登录 */
+  validateTarget?(accountId: string): { ok: true; dir: string | null } | { ok: false; code: 400 | 404 | 410; error: string };
+  /** 当前账号模式（switch / parallel） */
+  mode?(): 'switch' | 'parallel';
+  /** 设置会话级账号覆盖 */
+  setPin?(sessionId: string, accountId: string, kind: 'pin' | 'once'): void;
+  /** 清除会话级账号覆盖 */
+  clearPin?(sessionId: string): void;
+  /** 查询会话级账号覆盖 */
+  pinOf?(sessionId: string): { account: string; kind: 'pin' | 'once' } | null;
 }
 
 export interface CompactWindowStore {
@@ -276,12 +329,32 @@ export function retryPromptText(kind: StopKind): string {
   }
 }
 
-/** 根据重启前所处阶段构造主会话自动续接消息文案（不含产品品牌名） */
-export function resumePromptText(phase: InflightPhase, extras?: readonly string[]): string {
+/** 将单会话排空结果映射为 resumeSession 所需的续接阶段 */
+export function resumePhaseOf(outcome: SessionDrainOutcome, runnerPhase?: InflightPhase | null): ResumePhase {
+  switch (outcome) {
+    case 'idle':
+    case 'text-done':
+      return 'deliver-only';
+    case 'waiting-user':
+      return 'waiting-user';
+    case 'tool-boundary':
+      return 'tool-boundary';
+    case 'forced':
+      return runnerPhase === 'tool-running' ? 'tool-running' : 'generating';
+  }
+}
+
+/** 根据中断前所处阶段与原因构造主会话自动续接消息文案（不含产品品牌名） */
+export function resumePromptText(
+  phase: InflightPhase,
+  extras?: readonly string[],
+  reason: ResumeReason = 'restart',
+): string {
+  const lead = reason === 'account' ? '执行账号已切换，从中断处继续。' : '服务已重启，从中断处继续。';
   const base =
     phase === 'tool-running'
-      ? '服务已重启，从中断处继续。上次的工具调用在执行中被中断，结果可能不完整，先核实再继续。'
-      : '服务已重启，从中断处继续。';
+      ? `${lead}上次的工具调用在执行中被中断，结果可能不完整，先核实再继续。`
+      : lead;
   const parts = (extras ?? []).map((s) => s.trim()).filter(Boolean);
   return parts.length > 0 ? `${base}\n\n${parts.join('\n\n')}` : base;
 }
@@ -458,13 +531,33 @@ export class Manager {
   private _holdForRestart = false;
   /** 排空模式：打开后主会话在安全点停下、不开续轮、保留 drained inflight 记录 */
   private _draining = false;
+  /** 单会话级暂存开关（与全局 _holdForRestart 取并集） */
+  private holdingSessions = new Set<string>();
+  /** 单会话级排空集合及其停止原因（与全局 _draining 取并集） */
+  private drainingSessions = new Map<string, DrainReason>();
   /** 排空期间正常停下并写入 drained inflight 的会话 id（关闭前不被 onStatus/onClose 清除） */
   private drainedSessions = new Set<string>();
   /** 排空超时强停并写入当前 phase inflight 的会话 id（关闭前不被 onStatus/onClose 清除） */
   private forcedDrainSessions = new Set<string>();
   /** 排空中正在等待停下的主会话回调 */
   private drainWaiters = new Map<string, { runner: Runner; resolve: (outcome: SessionDrainOutcome) => void }>();
-  /** 当前进行中的主会话排空任务 */
+  /** 当前进行中的单会话排空任务 */
+  private activeSessionDrains = new Map<string, { promise: Promise<SessionDrainOutcome>; cancel: () => void; forceNow: () => void }>();
+  /** 当前进行中的单会话账号切换任务（同一会话串行） */
+  private activeAccountSwitches = new Map<
+    string,
+    {
+      from: string | null;
+      to: string;
+      mode: 'once' | 'pin';
+      since: number;
+      stage: 'validating' | 'waiting' | 'switching';
+      cancelled: boolean;
+      forced: boolean;
+      promise: Promise<SwitchAccountResult>;
+    }
+  >();
+  /** 当前进行中的全局主会话排空任务 */
   private activeDrain: { promise: Promise<DrainSessionsResult>; cancel: () => void } | null = null;
   /** 正在等待 recoverInterrupted 错峰续接的会话 id */
   private pendingResume = new Set<string>();
@@ -490,6 +583,11 @@ export class Manager {
   private readonly onKiroTurnEnd: ((accountId: string) => void) | undefined;
   private readonly codexAccountKind: ((accountId: string) => LedgerAccountKind) | undefined;
   private readonly piAccountKind: ((accountId: string) => LedgerAccountKind) | undefined;
+  private readonly onAccountSwitch: ((ev: AccountSwitchEvent) => void) | undefined;
+  private readonly switchLog: AccountSwitchLog | undefined;
+  private readonly suggestAccount: ((exclude: string) => { account: string; remainPct: number } | null) | undefined;
+  /** 空闲进程因账号/配置不符需要重建时，串行等待旧进程真正退出再启动新进程 */
+  private readonly replacingRunner = new Map<string, Promise<void>>();
   readonly evolve: EvolveService | undefined;
 
   constructor(opts: ManagerOptions) {
@@ -503,6 +601,8 @@ export class Manager {
     this.onKiroTurnEnd = opts.onKiroTurnEnd;
     this.codexAccountKind = opts.codexAccountKind;
     this.piAccountKind = opts.piAccountKind;
+    this.onAccountSwitch = opts.onAccountSwitch;
+    this.suggestAccount = opts.suggestAccount;
     this.evolve = opts.evolve;
     if (opts.resumeExtras) this.resumeExtrasProviders.push(opts.resumeExtras);
     this.claudePath = opts.claudePath;
@@ -536,6 +636,7 @@ export class Manager {
     this.cavemanPrompt = opts.cavemanPrompt;
     this.queueStore = opts.queues ?? (opts.dots?.stateDir ? new QueueStore(opts.dots.stateDir) : undefined);
     this.promptStore = opts.prompts ?? (opts.dots?.stateDir ? new PromptStore(opts.dots.stateDir) : undefined);
+    this.switchLog = opts.switchLog ?? (opts.dots?.stateDir ? new AccountSwitchLog(opts.dots.stateDir) : undefined);
     this.autoTitle = new AutoTitle({
       hasTitle: async (id, cwd) => {
         const s = await this.sessions.scan(id, cwd);
@@ -576,6 +677,21 @@ export class Manager {
     }
   }
 
+  /** 某会话是否处于排空模式（全局排空或该会话单独排空） */
+  private isDraining(id: string): boolean {
+    return this._draining || this.drainingSessions.has(id);
+  }
+
+  /** 某会话是否处于暂存模式（全局暂存或该会话单独暂存） */
+  private isHolding(id: string): boolean {
+    return this._holdForRestart || this.holdingSessions.has(id);
+  }
+
+  /** 某会话当前的排空原因（全局排空优先按 restart） */
+  private drainReasonOf(id: string): DrainReason {
+    return this._draining ? 'restart' : (this.drainingSessions.get(id) ?? 'restart');
+  }
+
   /** 是否已开启排空重启开关（打开后新用户消息只落盘为 held/restart，不写 stdin） */
   get holdingForRestart(): boolean {
     return this._holdForRestart;
@@ -584,7 +700,7 @@ export class Manager {
   /** 开关排空重启模式（供服务排空阶段调用），同步下发到所有存活 Runner */
   setHoldForRestart(enabled: boolean): void {
     this._holdForRestart = enabled;
-    for (const r of this.runners.values()) r.setHoldForRestart(enabled);
+    for (const [id, r] of this.runners) r.setHoldForRestart(this.isHolding(id));
   }
 
   /** 是否处于主会话排空模式 */
@@ -593,22 +709,38 @@ export class Manager {
   }
 
   /**
-   * 排空所有主会话：先打开 hold，再让运行中的会话在安全点停下，超时则 interrupt 并按当前 phase 记 inflight。
-   * 重复调用返回同一个进行中的 Promise。
+   * 单个主会话排空的内部等待原语：根据当前状态立即返回或挂 waiter，支持超时、generating 宽限期与强制中断。
+   * 供 drainSession 与 drainSessions 共用。
    */
-  drainSessions(opts: { timeoutMs?: number } = {}): Promise<DrainSessionsResult> {
-    if (this.activeDrain) return this.activeDrain.promise;
-    const timeoutMs = Math.max(0, opts.timeoutMs ?? 180_000);
-    this._draining = true;
-    this.setHoldForRestart(true);
+  private waitForSessionDrain(
+    id: string,
+    r: Runner,
+    opts: { timeoutMs: number; force: boolean; reason: DrainReason; onTimeout?: () => void },
+  ): { promise: Promise<SessionDrainOutcome>; cancel: () => void; forceNow: () => void } {
+    if (!r.alive || r.status === 'idle') {
+      r.setDraining(true, opts.reason);
+      return { promise: Promise.resolve('idle'), cancel: () => {}, forceNow: () => {} };
+    }
+    if (r.phase === 'waiting-user' || r.promptItems().length > 0) {
+      this.dots.markInflight(id, r.cwd, 'waiting-user');
+      r.setDraining(true, opts.reason);
+      return { promise: Promise.resolve('waiting-user'), cancel: () => {}, forceNow: () => {} };
+    }
+    if (opts.force) {
+      const curPhase: InflightPhase = r.phase === 'tool-running' ? 'tool-running' : 'generating';
+      const curToolUseId = curPhase === 'tool-running' ? r.phaseToolUseId : undefined;
+      this.dots.markInflight(id, r.cwd, curPhase, curToolUseId);
+      this.forcedDrainSessions.add(id);
+      r.interrupt();
+      r.setDraining(true, opts.reason);
+      return { promise: Promise.resolve('forced'), cancel: () => {}, forceNow: () => {} };
+    }
 
-    const sessions: Record<string, SessionDrainOutcome> = {};
-    let timedOut = false;
     let settled = false;
     let timer: NodeJS.Timeout | null = null;
     let graceTimer: NodeJS.Timeout | null = null;
     let graceInterval: NodeJS.Timeout | null = null;
-    let resolveAll!: (res: DrainSessionsResult) => void;
+    let resolveOutcome!: (outcome: SessionDrainOutcome) => void;
 
     const clearTimers = () => {
       if (timer) {
@@ -625,30 +757,188 @@ export class Manager {
       }
     };
 
-    const forceDrain = (id: string, w: { runner: Runner; resolve: (outcome: SessionDrainOutcome) => void }) => {
-      if (this.drainWaiters.get(id) !== w) return;
+    const finish = (outcome: SessionDrainOutcome) => {
+      if (settled) return;
+      settled = true;
+      clearTimers();
+      resolveOutcome(outcome);
+    };
+
+    const promise = new Promise<SessionDrainOutcome>((resolve) => {
+      resolveOutcome = resolve;
+    });
+
+    const waiter = {
+      runner: r,
+      resolve: (outcome: SessionDrainOutcome) => finish(outcome),
+    };
+
+    const forceDrain = () => {
+      if (settled || this.drainWaiters.get(id) !== waiter) return;
       this.drainWaiters.delete(id);
-      const r = w.runner;
       const curPhase: InflightPhase = r.phase === 'tool-running' ? 'tool-running' : 'generating';
       const curToolUseId = curPhase === 'tool-running' ? r.phaseToolUseId : undefined;
       this.dots.markInflight(id, r.cwd, curPhase, curToolUseId);
       this.forcedDrainSessions.add(id);
       r.interrupt();
-      w.resolve('forced');
+      finish('forced');
     };
 
-    const forceGeneratingWaiters = () => {
-      if (settled) return;
-      for (const [id, w] of [...this.drainWaiters.entries()]) {
-        const ph = w.runner.phase;
-        if (ph === 'generating' || ph === null) forceDrain(id, w);
-      }
+    const cancel = () => {
+      if (this.drainWaiters.get(id) === waiter) this.drainWaiters.delete(id);
+      finish('idle');
     };
+
+    this.drainWaiters.set(id, waiter);
+    r.setDraining(true, opts.reason);
+
+    if (!settled) {
+      timer = setTimeout(() => {
+        clearTimers();
+        if (settled || this.drainWaiters.get(id) !== waiter) return;
+        opts.onTimeout?.();
+        forceDrain();
+      }, opts.timeoutMs);
+      timer.unref?.();
+
+      if (DRAIN_GENERATING_GRACE_MS < opts.timeoutMs) {
+        const checkGenerating = () => {
+          if (settled || this.drainWaiters.get(id) !== waiter) return;
+          // 切换账号时回合已答完、只在等后台任务：不算卡在生成，继续等任务跑完（仍受总超时约束）
+          if (opts.reason === 'account' && r.awaitingBackground) return;
+          const ph = r.phase;
+          if (ph === 'generating' || ph === null) forceDrain();
+        };
+        graceTimer = setTimeout(() => {
+          graceTimer = null;
+          if (settled) return;
+          checkGenerating();
+          if (!settled && this.drainWaiters.get(id) === waiter) {
+            graceInterval = setInterval(() => {
+              if (settled || this.drainWaiters.get(id) !== waiter) {
+                if (graceInterval) {
+                  clearInterval(graceInterval);
+                  graceInterval = null;
+                }
+                return;
+              }
+              checkGenerating();
+            }, DRAIN_GRACE_POLL_MS);
+            graceInterval.unref?.();
+          }
+        }, DRAIN_GENERATING_GRACE_MS);
+        graceTimer.unref?.();
+      }
+    }
+
+    return { promise, cancel, forceNow: forceDrain };
+  }
+
+  /** 会话级排空开始时（以及停下兜底），把执行中已写入 stdin 但尚未被 CLI 处理的排队消息撤回到 queueStore（held/restart） */
+  private reclaimRunnerStdinQueued(id: string, r: Runner | undefined): void {
+    const reclaimed = r?.reclaimStdinQueued() ?? [];
+    let storeUpdated = reclaimed.length > 0;
+    if (this.queueStore) {
+      const pending = this.queueStore.read(id).filter((m) => m.state === 'pending');
+      if (pending.length > 0) {
+        for (const m of pending) {
+          this.queueStore.upsert(id, { ...m, state: 'held', heldReason: 'restart' });
+        }
+        storeUpdated = true;
+      }
+    }
+    if (storeUpdated) this.emitQueue(id);
+  }
+
+  /**
+   * 排空单个主会话：打开该会话的 hold，立即撤回已写入 stdin 尚未开始的排队消息（next / later）回 queueStore 暂存，
+   * 再打开 draining 等待其在安全点停下（或超时 / force 强停）。
+   * 同一会话重复调用返回进行中的 Promise；若传入 force: true 则立即中断当前等待。
+   */
+  drainSession(
+    id: string,
+    opts: { timeoutMs?: number; force?: boolean; reason?: DrainReason } = {},
+  ): Promise<SessionDrainOutcome> {
+    const existing = this.activeSessionDrains.get(id);
+    if (existing) {
+      if (opts.force) existing.forceNow();
+      return existing.promise;
+    }
+    const reason: DrainReason = opts.reason ?? 'restart';
+    const timeoutMs = Math.max(0, opts.timeoutMs ?? 180_000);
+    const force = opts.force === true;
+
+    this.holdingSessions.add(id);
+    this.drainingSessions.set(id, reason);
+
+    const r = this.runners.get(id);
+    if (!r) {
+      this.reclaimRunnerStdinQueued(id, undefined);
+      return Promise.resolve('idle');
+    }
+    r.setHoldForRestart(true);
+    // 必须在排空开始（钩子停止与 result 之前）立即撤回并向 CLI 发 cancel_async_message，
+    // 否则 priority:next/later 的已排队消息会在钩子停止后数毫秒内被 CLI 当成新一轮立刻执行
+    this.reclaimRunnerStdinQueued(id, r);
+
+    let cancelled = false;
+    const handle = this.waitForSessionDrain(id, r, { timeoutMs, force, reason });
+    const promise = handle.promise.then((outcome) => {
+      if (this.activeSessionDrains.get(id)?.promise === promise) {
+        this.activeSessionDrains.delete(id);
+      }
+      if (!cancelled) {
+        this.reclaimRunnerStdinQueued(id, r);
+      }
+      return outcome;
+    });
+
+    this.activeSessionDrains.set(id, {
+      promise,
+      cancel: () => {
+        cancelled = true;
+        handle.cancel();
+      },
+      forceNow: handle.forceNow,
+    });
+
+    return promise;
+  }
+
+  /** 关闭指定会话当前存活的 Runner 并等待旧进程真正退出（超时则同步强杀） */
+  async awaitRunnerExit(id: string, timeoutMs = 5000): Promise<void> {
+    const r = this.runners.get(id);
+    if (!r) return;
+    r.shutdown(Math.min(2000, timeoutMs));
+    const deadline = Date.now() + timeoutMs;
+    while (this.runners.get(id) === r && !r.exited && Date.now() < deadline) {
+      await new Promise((res) => setTimeout(res, 50));
+    }
+    if (this.runners.get(id) === r) {
+      if (!r.exited) r.killSync();
+      this.runners.delete(id);
+    }
+  }
+
+  /**
+   * 排空所有主会话：先打开 hold，再让运行中的会话在安全点停下，超时则 interrupt 并按当前 phase 记 inflight。
+   * 重复调用返回同一个进行中的 Promise。
+   */
+  drainSessions(opts: { timeoutMs?: number } = {}): Promise<DrainSessionsResult> {
+    if (this.activeDrain) return this.activeDrain.promise;
+    const timeoutMs = Math.max(0, opts.timeoutMs ?? 180_000);
+    this._draining = true;
+    this.setHoldForRestart(true);
+
+    const sessions: Record<string, SessionDrainOutcome> = {};
+    let timedOut = false;
+    let settled = false;
+    let resolveAll!: (res: DrainSessionsResult) => void;
+    const handles: { id: string; cancel: () => void }[] = [];
 
     const finish = () => {
       if (settled) return;
       settled = true;
-      clearTimers();
       if (this.activeDrain?.promise === promise) this.activeDrain = null;
       resolveAll({ sessions: { ...sessions }, timedOut });
     };
@@ -658,9 +948,9 @@ export class Manager {
     });
 
     const cancel = () => {
-      for (const [sid] of [...this.drainWaiters]) {
-        this.drainWaiters.delete(sid);
-        if (!(sid in sessions)) sessions[sid] = 'idle';
+      for (const h of handles) {
+        h.cancel();
+        if (!(h.id in sessions)) sessions[h.id] = 'idle';
       }
       finish();
     };
@@ -669,74 +959,86 @@ export class Manager {
 
     const pendingPromises: Promise<void>[] = [];
     for (const [id, r] of [...this.runners]) {
-      if (!r.alive || r.status === 'idle') {
-        sessions[id] = 'idle';
-        r.setDraining(true);
-        continue;
-      }
-      if (r.phase === 'waiting-user' || r.promptItems().length > 0) {
-        this.dots.markInflight(id, r.cwd, 'waiting-user');
-        sessions[id] = 'waiting-user';
-        r.setDraining(true);
-        continue;
-      }
-      const p = new Promise<void>((res) => {
-        this.drainWaiters.set(id, {
-          runner: r,
-          resolve: (outcome) => {
+      const activeSession = this.activeSessionDrains.get(id);
+      if (activeSession) {
+        pendingPromises.push(
+          activeSession.promise.then((outcome) => {
             sessions[id] = outcome;
-            res();
-          },
-        });
+          }),
+        );
+        continue;
+      }
+      const handle = this.waitForSessionDrain(id, r, {
+        timeoutMs,
+        force: false,
+        reason: 'restart',
+        onTimeout: () => {
+          timedOut = true;
+        },
       });
-      pendingPromises.push(p);
-      r.setDraining(true);
+      handles.push({ id, cancel: handle.cancel });
+      pendingPromises.push(
+        handle.promise.then((outcome) => {
+          sessions[id] = outcome;
+        }),
+      );
     }
 
     if (pendingPromises.length === 0) {
       finish();
     } else {
-      timer = setTimeout(() => {
-        clearTimers();
-        if (settled) return;
-        const remaining = [...this.drainWaiters.entries()];
-        if (remaining.length === 0) return;
-        timedOut = true;
-        for (const [id, w] of remaining) {
-          forceDrain(id, w);
-        }
-      }, timeoutMs);
-      timer.unref?.();
-
-      if (DRAIN_GENERATING_GRACE_MS < timeoutMs) {
-        graceTimer = setTimeout(() => {
-          graceTimer = null;
-          if (settled) return;
-          forceGeneratingWaiters();
-          if (!settled && this.drainWaiters.size > 0) {
-            graceInterval = setInterval(() => {
-              if (settled || this.drainWaiters.size === 0) {
-                if (graceInterval) {
-                  clearInterval(graceInterval);
-                  graceInterval = null;
-                }
-                return;
-              }
-              forceGeneratingWaiters();
-            }, DRAIN_GRACE_POLL_MS);
-            graceInterval.unref?.();
-          }
-        }, DRAIN_GENERATING_GRACE_MS);
-        graceTimer.unref?.();
-      }
-
       void Promise.all(pendingPromises).then(() => finish());
     }
 
     return promise;
   }
 
-  /** 放弃排空，恢复正常：关 hold 与 draining、清理排空写入的 inflight、放行 held 消息与被压住的续轮 */
+  /** 取消单个会话的排空与暂存标记，清理其排空写入的 inflight；默认放行暂存消息与委派通知（传 release:false 时交由调用方如 resumeSession 统一处理） */
+  cancelSessionDrain(id: string, opts?: { release?: boolean }): void {
+    const wasActive =
+      this.drainingSessions.has(id) ||
+      this.holdingSessions.has(id) ||
+      this.activeSessionDrains.has(id) ||
+      this.drainedSessions.has(id) ||
+      this.forcedDrainSessions.has(id);
+
+    this.drainingSessions.delete(id);
+    this.holdingSessions.delete(id);
+
+    const r = this.runners.get(id);
+    if (r) {
+      if (!this.isHolding(id)) r.setHoldForRestart(false);
+      if (!this.isDraining(id)) r.setDraining(false);
+    }
+
+    const active = this.activeSessionDrains.get(id);
+    if (active) {
+      this.activeSessionDrains.delete(id);
+      active.cancel();
+    }
+    if (!this.isDraining(id)) {
+      this.drainWaiters.delete(id);
+    }
+
+    if (!this.isDraining(id)) {
+      if (this.drainedSessions.delete(id)) {
+        if (this.dots.getInflight(id)?.phase === 'drained') {
+          this.dots.clearInflight(id);
+        }
+      }
+      if (this.forcedDrainSessions.delete(id)) {
+        if (!r || !r.alive || r.status === 'idle') {
+          this.dots.clearInflight(id);
+        }
+      }
+    }
+
+    if (opts?.release !== false && wasActive && !this.isHolding(id) && !this.isDraining(id)) {
+      this.releaseHeldRestartQueues(id);
+    }
+  }
+
+  /** 放弃全局排空，恢复正常：关 hold 与 draining、清理排空写入的 inflight、放行 held 消息与被压住的续轮 */
   cancelDrainSessions(): void {
     const wasActive =
       this._draining ||
@@ -746,35 +1048,43 @@ export class Manager {
       this.forcedDrainSessions.size > 0;
     this._draining = false;
     this.setHoldForRestart(false);
-    for (const r of this.runners.values()) r.setDraining(false);
+    for (const [id, r] of this.runners) {
+      if (!this.isDraining(id)) r.setDraining(false);
+    }
     if (this.activeDrain) {
       const cur = this.activeDrain;
       this.activeDrain = null;
       cur.cancel();
     }
-    this.drainWaiters.clear();
-    for (const id of this.drainedSessions) {
+    for (const sid of [...this.drainWaiters.keys()]) {
+      if (!this.isDraining(sid)) this.drainWaiters.delete(sid);
+    }
+    for (const id of [...this.drainedSessions]) {
+      if (this.isDraining(id)) continue;
       if (this.dots.getInflight(id)?.phase === 'drained') {
         this.dots.clearInflight(id);
       }
+      this.drainedSessions.delete(id);
     }
-    this.drainedSessions.clear();
-    for (const id of this.forcedDrainSessions) {
+    for (const id of [...this.forcedDrainSessions]) {
+      if (this.isDraining(id)) continue;
       const r = this.runners.get(id);
       if (!r || !r.alive || r.status === 'idle') {
         this.dots.clearInflight(id);
       }
+      this.forcedDrainSessions.delete(id);
     }
-    this.forcedDrainSessions.clear();
     if (wasActive) {
       this.releaseHeldRestartQueues();
     }
   }
 
-  /** 放行排空期间暂存的 held(restart) 消息与被压住的待送达委派通知 */
-  private releaseHeldRestartQueues(): void {
+  /** 放行排空期间暂存的 held(restart) 消息与被压住的待送达委派通知（传 id 时仅放行该会话） */
+  releaseHeldRestartQueues(id?: string): void {
     if (this.queueStore) {
-      for (const sid of this.queueStore.listSessions()) {
+      const sids = id !== undefined ? [id] : this.queueStore.listSessions();
+      for (const sid of sids) {
+        if (this.isHolding(sid) || this.isDraining(sid)) continue;
         const items = this.queueStore.read(sid);
         const restartHeld = items.filter((m) => m.state === 'held' && m.heldReason === 'restart');
         if (restartHeld.length === 0) continue;
@@ -800,7 +1110,9 @@ export class Manager {
         }
       }
     }
-    for (const sid of this.delegateJobs.keys()) {
+    const delegateSids = id !== undefined ? (this.delegateJobs.has(id) ? [id] : []) : [...this.delegateJobs.keys()];
+    for (const sid of delegateSids) {
+      if (this.isHolding(sid) || this.isDraining(sid)) continue;
       void this.flushPending(sid, { allowSpawn: true });
     }
   }
@@ -1142,7 +1454,7 @@ export class Manager {
     // 无需重启续接的会话若有持久化残留排队消息，在有人订阅且空闲时自动投递
     if (
       !this.shuttingDown &&
-      !this._holdForRestart &&
+      !this.isHolding(id) &&
       !this.pendingResume.has(id) &&
       !this.compactFlows.has(id) &&
       (!r || r.status === 'idle') &&
@@ -1189,7 +1501,7 @@ export class Manager {
     config: SessionConfig,
     opts: { isNew?: boolean; msgId?: string; mode?: QueueMode; origin?: CosyeeUserEvent['origin']; skipCompactCheck?: boolean } = {},
   ): void {
-    if (!opts.origin && this._holdForRestart) {
+    if (!opts.origin && this.isHolding(id)) {
       const heldId = opts.msgId || randomUUID();
       const mode: QueueMode = opts.mode === 'later' ? 'later' : 'next';
       const at = this.now();
@@ -1284,7 +1596,7 @@ export class Manager {
     // 若冷会话还有重启残留的未投递队列（且非合并续接/压缩内部消息），先按原顺序发旧消息，再发当前新消息
     if (
       !opts.origin &&
-      !this._holdForRestart &&
+      !this.isHolding(id) &&
       !this.resumingSession.has(id) &&
       !this.deliveringQueue.has(id) &&
       !this.compactFlows.has(id) &&
@@ -1294,38 +1606,81 @@ export class Manager {
       this.flushPersistedQueueBeforeSend(id, cwd, config);
     }
     if (opts.isNew && !this.profiles.isBound(id)) this.drafts.add(id);
-    let r = this.runners.get(id);
-    // 空闲的进程与当前应使用的账号或工具快照不符（例如新会话草稿的探测进程启动后换了账号或新会话设置）→ 换一个进程
-    const accountMismatch = !!(this.accounts && r && r.accountId !== this.accounts.resolve(id).id);
-    const profileMismatch = !!(r && r.profileId != null && r.profileId !== this.profileIdOf(id));
-    if (r && r.status === 'idle' && (accountMismatch || profileMismatch)) {
-      const old = r;
+
+    // 若上一次发送正在等待旧进程退出，串行排在后面避免并发起两个进程或消息乱序
+    const pendingReplace = this.replacingRunner.get(id);
+    if (pendingReplace) {
+      const next = pendingReplace.then(() => {
+        try {
+          this.sendToRunner(id, cwd, text, config, opts);
+        } catch (e) {
+          this.emit(id, { t: 'error', message: e instanceof Error ? e.message : String(e) });
+        }
+      });
+      this.replacingRunner.set(id, next);
+      void next.finally(() => {
+        if (this.replacingRunner.get(id) === next) this.replacingRunner.delete(id);
+      });
+      return;
+    }
+
+    const deliver = () => {
+      let r = this.runners.get(id);
+      const created = !r;
+      if (!r) {
+        r = this.createRunner(id, cwd, !!opts.isNew || this.drafts.has(id), config, false);
+        this.runners.set(id, r);
+      }
+      try {
+        if (opts.origin) r.send(text, config, opts.msgId, opts.mode, opts.origin);
+        else r.send(text, config, opts.msgId, opts.mode);
+      } catch (e) {
+        if (created && !r.alive) this.runners.delete(id);
+        throw e;
+      }
+      if (opts.isNew || this.drafts.has(id)) {
+        this.drafts.delete(id);
+        this.profiles.bind(id, r.profileId ?? this.profiles.current().id);
+      }
+      this.configs?.set(id, config);
+      this.cwdOf.set(id, r.cwd);
+      if (this.accounts && r.accountId) this.accounts.bind(id, r.accountId);
+      this.changed(r.cwd);
+      // 进程刚因发送而就绪（新建或探测转正）：补发待送达的委派通知（含重启恢复的中断通知）
+      void this.flushPending(id, { allowSpawn: false });
+    };
+
+    const existing = this.runners.get(id);
+    // 空闲的进程与当前应使用的账号或工具快照不符（例如新会话草稿的探测进程启动后换了账号、unpin 或改了新会话设置）→ 等旧进程真正退出再重建
+    const accountMismatch = !!(this.accounts && existing && existing.accountId !== this.accounts.resolve(id).id);
+    const profileMismatch = !!(existing && existing.profileId != null && existing.profileId !== this.profileIdOf(id));
+    if (existing && existing.status === 'idle' && (accountMismatch || profileMismatch)) {
+      const old = existing;
       this.runners.delete(id);
+      if (accountMismatch) this.clearSessionAccountCache(id);
       old.shutdown(2000);
-      r = undefined;
+      if (!old.exited) {
+        const waitAndDeliver = (async () => {
+          const deadline = Date.now() + 5000;
+          while (!old.exited && Date.now() < deadline) {
+            await new Promise((res) => setTimeout(res, 50));
+          }
+          if (!old.exited) old.killSync();
+          try {
+            deliver();
+          } catch (e) {
+            this.emit(id, { t: 'error', message: e instanceof Error ? e.message : String(e) });
+          }
+        })();
+        this.replacingRunner.set(id, waitAndDeliver);
+        void waitAndDeliver.finally(() => {
+          if (this.replacingRunner.get(id) === waitAndDeliver) this.replacingRunner.delete(id);
+        });
+        return;
+      }
     }
-    const created = !r;
-    if (!r) {
-      r = this.createRunner(id, cwd, !!opts.isNew || this.drafts.has(id), config, false);
-      this.runners.set(id, r);
-    }
-    try {
-      if (opts.origin) r.send(text, config, opts.msgId, opts.mode, opts.origin);
-      else r.send(text, config, opts.msgId, opts.mode);
-    } catch (e) {
-      if (created && !r.alive) this.runners.delete(id);
-      throw e;
-    }
-    if (opts.isNew || this.drafts.has(id)) {
-      this.drafts.delete(id);
-      this.profiles.bind(id, r.profileId ?? this.profiles.current().id);
-    }
-    this.configs?.set(id, config);
-    this.cwdOf.set(id, r.cwd);
-    if (this.accounts && r.accountId) this.accounts.bind(id, r.accountId);
-    this.changed(r.cwd);
-    // 进程刚因发送而就绪（新建或探测转正）：补发待送达的委派通知（含重启恢复的中断通知）
-    void this.flushPending(id, { allowSpawn: false });
+
+    deliver();
   }
 
   // ───────────── 排队消息 / 回退 ─────────────
@@ -1522,7 +1877,7 @@ export class Manager {
       this.compactFlows.delete(id);
       const held = flow.held;
       if (this.shuttingDown) return;
-      if (this._holdForRestart || this._draining) {
+      if (this.isHolding(id) || this.isDraining(id)) {
         // 压缩刚结束时已进入排空重启模式：把暂存消息转为 held(restart) 留在磁盘，不写 stdin
         for (const h of held) {
           this.queueStore?.upsert(id, {
@@ -1575,7 +1930,7 @@ export class Manager {
     }
 
     // 2. 普通回合结束：检查模型是否通过 request_compaction 请求了压缩（排空期间不开续轮）
-    if (!this.shuttingDown && !this._draining && !this._holdForRestart) {
+    if (!this.shuttingDown && !this.isDraining(id) && !this.isHolding(id)) {
       const advisor = this.advisors.get(id);
       const req = advisor?.takeRequest() ?? null;
       const requested = req !== null || info?.compactRequestedInTurn === true;
@@ -1865,13 +2220,13 @@ export class Manager {
    * 服务重启后续跑完成的任务也允许自动拉起主会话进程并投递通知（allowSpawn: true）。
    */
   private async notifyDelegate(id: string, n: DelegateNotification, _opts?: { fromRestart?: boolean }): Promise<void> {
-    if (this.shuttingDown || this._draining || this._holdForRestart) return;
+    if (this.shuttingDown || this.isDraining(id) || this.isHolding(id)) return;
     await this.deliverNotification(id, n, { allowSpawn: true });
   }
 
   /** 后台委派用量 / 时长越过阈值：只发给还活着的主会话进程，送不到就丢弃（结束时仍有完成通知） */
   private notifyDelegateProgress(id: string, text: string): void {
-    if (this.shuttingDown || this._draining || this._holdForRestart) return;
+    if (this.shuttingDown || this.isDraining(id) || this.isHolding(id)) return;
     const r = this.runners.get(id);
     if (!r?.alive) return;
     try {
@@ -1882,7 +2237,7 @@ export class Manager {
   }
 
   private async deliverNotification(id: string, n: DelegateNotification, opts: { allowSpawn: boolean }): Promise<boolean> {
-    if (this.shuttingDown || this._draining || this._holdForRestart) return false;
+    if (this.shuttingDown || this.isDraining(id) || this.isHolding(id)) return false;
     try {
       let cwd = this.cwdOf.get(id);
       if (!cwd && this.sessions?.findCwd) {
@@ -1926,7 +2281,7 @@ export class Manager {
 
   /** 依次补发该会话待送达的委派通知（含服务重启恢复 / 续跑完成的通知） */
   private async flushPending(id: string, opts: { allowSpawn: boolean }): Promise<void> {
-    if (this.shuttingDown || this._draining || this._holdForRestart || this.flushing.has(id)) return;
+    if (this.shuttingDown || this.isDraining(id) || this.isHolding(id) || this.flushing.has(id)) return;
     const jobs = this.peekJobs(id);
     if (!jobs) return;
     const list = jobs.pendingNotifications();
@@ -2038,7 +2393,7 @@ export class Manager {
               this.drainedSessions.delete(id);
               this.forcedDrainSessions.delete(id);
               this.dots.markInflight(id, cwd, runner.phase ?? 'generating', runner.phaseToolUseId);
-            } else if (!this.shuttingDown && !this._draining && !this.drainedSessions.has(id) && !this.forcedDrainSessions.has(id)) {
+            } else if (!this.shuttingDown && !this.isDraining(id) && !this.drainedSessions.has(id) && !this.forcedDrainSessions.has(id)) {
               this.dots.clearInflight(id);
             }
           }
@@ -3170,6 +3525,14 @@ export class Manager {
     this.learnedToolTokens.delete(id);
     this.announced.delete(id);
     this.compactFlows.delete(id);
+    this.holdingSessions.delete(id);
+    this.drainingSessions.delete(id);
+    const activeSessionDrain = this.activeSessionDrains.get(id);
+    if (activeSessionDrain) {
+      this.activeSessionDrains.delete(id);
+      activeSessionDrain.cancel();
+    }
+    this.drainWaiters.delete(id);
     this.drainedSessions.delete(id);
     this.forcedDrainSessions.delete(id);
     const jobs = this.delegateJobs.get(id);
@@ -3225,6 +3588,89 @@ export class Manager {
     this.dots.markUnread(id);
   }
 
+  private fallbackResumeInterrupted(id: string, reason: ResumeReason): void {
+    if (reason === 'restart') {
+      this.fallbackRestartInterrupted(id);
+      return;
+    }
+    if (this.stops && !this.stops.get(id)) {
+      this.stops.set(id, {
+        kind: 'interrupted',
+        reason: '切换执行账号后没能自动继续',
+        attempts: 0,
+        state: 'stopped',
+        at: this.now(),
+      });
+    }
+    this.dots.markUnread(id);
+  }
+
+  /**
+   * 续接一个停下的主会话（供服务重启恢复与切换执行账号共用）：
+   * - waiting-user：不续跑、不发消息，直接返回。
+   * - deliver-only（排空 outcome 为 text-done / idle）：不发续接说明，仅投递暂存队列与待送达委派通知。
+   * - generating / tool-running / tool-boundary / drained：合并续接说明、extras 与未开始的暂存消息发出一轮，
+   *   发出后从 queueStore 移除并 emitQueue；条件不满足或发送异常时按 reason 回退记 stop 并标未读。
+   */
+  async resumeSession(
+    id: string,
+    phase: ResumePhase,
+    reason: ResumeReason,
+    opts?: { cwd?: string },
+  ): Promise<void> {
+    if (phase === 'waiting-user') return;
+    if (this.shuttingDown || this.isDraining(id) || this.isHolding(id)) return;
+    const existing = this.runners.get(id);
+    if (existing && existing.status !== 'idle') return;
+
+    let cwd = opts?.cwd ?? this.cwdOf.get(id) ?? existing?.cwd;
+    if (!cwd && this.sessions?.findCwd) {
+      try {
+        cwd = (await this.sessions.findCwd(id)) ?? undefined;
+      } catch { /* ignore */ }
+      if (this.shuttingDown || this.isDraining(id) || this.isHolding(id)) return;
+      const cur = this.runners.get(id);
+      if (cur && cur.status !== 'idle') return;
+    }
+    if (cwd) this.cwdOf.set(id, cwd);
+
+    if (phase === 'deliver-only') {
+      this.runners.get(id)?.clearHeldForRestart();
+      await this.deliverRecoveredQueue(id);
+      if (!this.shuttingDown && !this.isHolding(id) && !this.isDraining(id) && this.delegateJobs.has(id)) {
+        void this.flushPending(id, { allowSpawn: true });
+      }
+      return;
+    }
+
+    if (!cwd || !dirExists(cwd)) {
+      this.fallbackResumeInterrupted(id, reason);
+      return;
+    }
+    const config = this.configs?.get(id) ?? null;
+    if (!config) {
+      this.fallbackResumeInterrupted(id, reason);
+      return;
+    }
+
+    const queued = this.queueStore?.read(id).filter((m) => m.state !== 'started') ?? [];
+    const extras = [...this.collectResumeExtras(id), ...queued.map((m) => m.text)];
+    const text = resumePromptText(phase, extras, reason);
+    this.resumingSession.add(id);
+    try {
+      this.sendInternal(id, cwd, text, config);
+      if (queued.length > 0) {
+        this.runners.get(id)?.clearHeldForRestart();
+        this.queueStore?.removeMany(id, new Set(queued.map((m) => m.id)));
+        this.emitQueue(id);
+      }
+    } catch {
+      this.fallbackResumeInterrupted(id, reason);
+    } finally {
+      this.resumingSession.delete(id);
+    }
+  }
+
   /** 启动时扫描 queues/*.json：丢弃已进入 transcript 的 started 条目，按原顺序保留 pending / held */
   private cleanPersistedQueuesOnStartup(): void {
     if (!this.queueStore) return;
@@ -3259,7 +3705,7 @@ export class Manager {
         } catch { /* ignore */ }
       }
       if (!cwd || !dirExists(cwd)) return;
-      if (this.shuttingDown || this._holdForRestart || this.pendingResume.has(id) || this.compactFlows.has(id)) return;
+      if (this.shuttingDown || this.isHolding(id) || this.pendingResume.has(id) || this.compactFlows.has(id)) return;
       const curRunner = this.runners.get(id);
       if (curRunner && curRunner.status !== 'idle') return;
       const config = this.configs?.get(id) ?? { model: 'sonnet', effort: 'medium' };
@@ -3394,12 +3840,25 @@ export class Manager {
       }
     }
     const cwd = this.runners.get(id)?.cwd ?? this.cwdOf.get(id) ?? prev?.cwd;
+    let account: string | undefined;
+    let suggest: { account: string; remainPct: number } | undefined;
+    if (ev.kind === 'rate_limit') {
+      account = this.runners.get(id)?.accountId ?? this.accounts?.resolve(id).id ?? undefined;
+      if (account && this.suggestAccount) {
+        try {
+          const picked = this.suggestAccount(account);
+          if (picked) suggest = picked;
+        } catch { /* ignore */ }
+      }
+    }
     this.stops.set(id, {
       kind: ev.kind,
       reason: ev.reason,
       ...(retryAt !== undefined ? { retryAt } : {}),
       ...(resetsAt !== undefined ? { resetsAt } : {}),
       ...(cwd ? { cwd } : {}),
+      ...(account ? { account } : {}),
+      ...(suggest ? { suggest } : {}),
       attempts,
       state,
       at: now,
@@ -3435,6 +3894,7 @@ export class Manager {
     const now = this.now();
     for (const { sessionId, info } of this.stops.list()) {
       if (this.shuttingDown || this._draining || this._holdForRestart) return;
+      if (this.isDraining(sessionId) || this.isHolding(sessionId)) continue;
       if (info.state !== 'waiting' || typeof info.retryAt !== 'number' || info.retryAt > now) continue;
       if (this.retrying.has(sessionId) || !this.isSessionIdleForRetry(sessionId)) continue;
       await this.executeRetry(sessionId, info);
@@ -3473,7 +3933,7 @@ export class Manager {
   }
 
   private async executeRetry(id: string, expected: StopInfo): Promise<{ ok: boolean; error?: string }> {
-    if (this.shuttingDown || this._draining || this._holdForRestart || !this.stops) return { ok: false, error: '服务正在关闭' };
+    if (this.shuttingDown || this.isDraining(id) || this.isHolding(id) || !this.stops) return { ok: false, error: '服务正在关闭' };
     if (this.retrying.has(id)) return { ok: false, error: '正在重试中' };
     if (!this.isSessionIdleForRetry(id)) return { ok: false, error: '会话正在执行中，无法重试' };
     this.retrying.add(id);
@@ -3561,15 +4021,307 @@ export class Manager {
     for (const r of pending()) r.killSync();
   }
 
+  /** 发送账号切换状态事件（单会话推给订阅者，'*' 全局事件推给所有连接） */
+  emitAccountSwitch(ev: AccountSwitchEvent): void {
+    const msg: ServerMsg = {
+      t: 'account-switch',
+      sessionId: ev.sessionId,
+      state: ev.state,
+      ...(ev.from !== undefined ? { from: ev.from } : {}),
+      ...(ev.to !== undefined ? { to: ev.to } : {}),
+      ...(ev.mode !== undefined ? { mode: ev.mode } : {}),
+      ...(ev.phase !== undefined ? { phase: ev.phase } : {}),
+      ...(ev.waiting !== undefined ? { waiting: ev.waiting } : {}),
+      ...(ev.error !== undefined ? { error: ev.error } : {}),
+      ...(ev.forced !== undefined ? { forced: ev.forced } : {}),
+    };
+    if (ev.sessionId === '*') this.broadcast(msg);
+    else this.emit(ev.sessionId, msg);
+    try {
+      this.onAccountSwitch?.(ev);
+    } catch {
+      // 忽略通知回调异常
+    }
+  }
+
+  /** 读取单个会话的账号切换事件日志 */
+  accountSwitchLog(id: string): AccountSwitchLogEntry[] {
+    return this.switchLog?.read(id) ?? [];
+  }
+
+  /** 查询单个会话当前进行中的账号切换信息（无则返回 null） */
+  pendingAccountSwitch(id: string): PendingAccountSwitch | null {
+    const active = this.activeAccountSwitches.get(id);
+    if (!active) return null;
+    return { to: active.to, mode: active.mode, since: active.since };
+  }
+
+  /** 列出当前有存活 Runner 的主会话（供全局账号切换筛选受影响会话） */
+  listActiveSessions(): Array<{ id: string; accountId: string | null; running: boolean; cwd?: string }> {
+    const out: Array<{ id: string; accountId: string | null; running: boolean; cwd?: string }> = [];
+    for (const [id, r] of this.runners) {
+      if (r.exited) continue;
+      out.push({
+        id,
+        accountId: r.accountId,
+        running: r.status !== 'idle',
+        cwd: r.cwd,
+      });
+    }
+    return out;
+  }
+
+  /** 查询单个主会话当前阶段（forced 排空时优先读 inflight 落盘阶段） */
+  sessionPhase(id: string): InflightPhase | null {
+    return this.dots.getInflight(id)?.phase ?? this.runners.get(id)?.phase ?? null;
+  }
+
+  /** 检查单个主会话是否存在待用户回应的 prompt */
+  hasPendingPrompt(id: string): boolean {
+    return (this.runners.get(id)?.promptItems().length ?? 0) > 0 || (this.promptStore?.read(id).prompts.length ?? 0) > 0;
+  }
+
+  /** 清理单个会话与账号相关的内存缓存（换号后下次启动重新采集） */
+  clearSessionAccountCache(id: string): void {
+    this.cancelLiveContext(id);
+    this.cancelMcpRetry(id);
+    this.settingsCache.delete(id);
+    this.contextCache.delete(id);
+    this.probing.delete(id);
+    this.initSkills.delete(id);
+    this.initSlash.delete(id);
+    this.initTools.delete(id);
+    this.advisors.delete(id);
+    this.learnedToolTokens.delete(id);
+    this.announced.delete(id);
+    this.compactFlows.delete(id);
+  }
+
+  /**
+   * 单会话切换执行账号：
+   * 校验目标账号与会话 → 通知 waiting → drainSession 安全点排空 → 再次校验 → awaitRunnerExit →
+   * 写 pin → 记录切换事件 → cancelSessionDrain(release:false) → resumeSession → 通知 done。
+   * 同一会话串行：同 target 返回进行中的 Promise；不同 target 返回 409。
+   */
+  switchSessionAccount(
+    id: string,
+    target: string,
+    opts: { mode: 'once' | 'pin'; force?: boolean },
+  ): Promise<SwitchAccountResult> {
+    const existing = this.activeAccountSwitches.get(id);
+    if (existing) {
+      if (existing.to === target) {
+        if (opts.force) {
+          existing.forced = true;
+          void this.drainSession(id, { force: true, reason: 'account' });
+        }
+        return existing.promise;
+      }
+      return Promise.resolve({ ok: false, error: '该会话正在切换账号', code: 409 });
+    }
+
+    if (!this.accounts) {
+      return Promise.resolve({ ok: false, error: '多账号未启用', code: 400 });
+    }
+    const check = this.accounts.validateTarget?.(target);
+    if (check && !check.ok) {
+      return Promise.resolve({ ok: false, error: check.error, code: check.code });
+    }
+
+    const effectiveMode: 'once' | 'pin' = this.accounts.mode?.() === 'parallel' ? 'pin' : opts.mode;
+    const from = this.runners.get(id)?.accountId ?? this.accounts.resolve(id).id;
+
+    let resolvePromise!: (res: SwitchAccountResult) => void;
+    const promise = new Promise<SwitchAccountResult>((resolve) => {
+      resolvePromise = resolve;
+    });
+    const entry = {
+      from,
+      to: target,
+      mode: effectiveMode,
+      since: this.now(),
+      stage: 'validating' as 'validating' | 'waiting' | 'switching',
+      cancelled: false,
+      forced: opts.force === true,
+      promise,
+    };
+    this.activeAccountSwitches.set(id, entry);
+
+    const run = async (): Promise<SwitchAccountResult> => {
+      let drainStarted = false;
+      let pinWritten = false;
+      const prevPin = this.accounts!.pinOf?.(id) ?? null;
+
+      try {
+        let cwd = this.cwdOf.get(id) ?? this.runners.get(id)?.cwd;
+        if (!cwd && this.sessions?.findCwd) {
+          try {
+            cwd = (await this.sessions.findCwd(id)) ?? undefined;
+          } catch { /* ignore */ }
+        }
+        if (!cwd && !this.runners.has(id)) {
+          return { ok: false, error: '会话不存在', code: 404 };
+        }
+        if (cwd) this.cwdOf.set(id, cwd);
+
+        if (entry.cancelled) {
+          return { ok: false, error: '已取消切换', code: 409 };
+        }
+
+        // 与当前实际账号相同：直接写/改 pin，不排空
+        if (from === target) {
+          this.accounts!.setPin?.(id, target, effectiveMode);
+          return { ok: true };
+        }
+
+        entry.stage = 'waiting';
+        const initialPhase = this.runners.get(id)?.phase ?? undefined;
+        this.emitAccountSwitch({
+          sessionId: id,
+          state: 'waiting',
+          from,
+          to: target,
+          mode: effectiveMode,
+          ...(initialPhase ? { phase: initialPhase } : {}),
+        });
+
+        drainStarted = true;
+        const outcome = await this.drainSession(id, { reason: 'account', force: opts.force || entry.forced });
+
+        if (entry.cancelled) {
+          return { ok: false, error: '已取消切换', code: 409 };
+        }
+
+        const recheck = this.accounts!.validateTarget?.(target);
+        if (recheck && !recheck.ok) {
+          const code: 400 | 404 | 409 | 410 = recheck.code === 404 ? 410 : recheck.code;
+          this.cancelSessionDrain(id, { release: true });
+          drainStarted = false;
+          this.emitAccountSwitch({
+            sessionId: id,
+            state: 'failed',
+            from,
+            to: target,
+            mode: effectiveMode,
+            error: recheck.error,
+          });
+          return { ok: false, error: recheck.error, code };
+        }
+
+        entry.stage = 'switching';
+        const prevPhase =
+          (outcome === 'forced' ? this.dots.getInflight(id)?.phase : null) ??
+          this.runners.get(id)?.phase ??
+          this.dots.getInflight(id)?.phase ??
+          null;
+        const hasPrompt = outcome === 'waiting-user' || this.hasPendingPrompt(id);
+
+        await this.awaitRunnerExit(id);
+        this.clearSessionAccountCache(id);
+
+        this.accounts!.setPin?.(id, target, effectiveMode);
+        pinWritten = true;
+
+        const forced = Boolean(opts.force || entry.forced || outcome === 'forced');
+        try {
+          this.switchLog?.append({
+            sessionId: id,
+            at: this.now(),
+            from,
+            to: target,
+            mode: effectiveMode,
+            forced,
+          });
+        } catch { /* ignore */ }
+
+        this.cancelSessionDrain(id, { release: false });
+        drainStarted = false;
+
+        const phase: ResumePhase = hasPrompt ? 'waiting-user' : resumePhaseOf(outcome, prevPhase);
+        await this.resumeSession(id, phase, 'account', cwd ? { cwd } : undefined);
+
+        this.emitAccountSwitch({
+          sessionId: id,
+          state: 'done',
+          from,
+          to: target,
+          mode: effectiveMode,
+          forced,
+        });
+        // 会话是因错误（如额度用尽）停下的：换到新账号后立即重试原消息，不用等自动重试或手动重发
+        const stop = this.stops?.get(id);
+        if (stop && stop.state !== 'retrying' && outcome === 'idle' && !hasPrompt) {
+          void this.executeRetry(id, stop).catch(() => {});
+        }
+        return { ok: true };
+      } catch (e) {
+        if (pinWritten) {
+          try {
+            if (prevPin) this.accounts?.setPin?.(id, prevPin.account, prevPin.kind);
+            else this.accounts?.clearPin?.(id);
+          } catch { /* ignore */ }
+        }
+        if (drainStarted) {
+          this.cancelSessionDrain(id, { release: true });
+        }
+        const errMsg = e instanceof Error ? e.message : String(e);
+        this.emitAccountSwitch({
+          sessionId: id,
+          state: 'failed',
+          from,
+          to: target,
+          mode: effectiveMode,
+          error: errMsg,
+        });
+        return { ok: false, error: errMsg, code: 409 };
+      } finally {
+        if (this.activeAccountSwitches.get(id) === entry) {
+          this.activeAccountSwitches.delete(id);
+        }
+      }
+    };
+
+    void run().then(resolvePromise);
+    return promise;
+  }
+
+  /** 取消等待阶段的单会话账号切换，放行暂存消息到原账号 */
+  cancelSessionSwitch(id: string): boolean {
+    const entry = this.activeAccountSwitches.get(id);
+    if (!entry || entry.cancelled || entry.stage === 'switching') return false;
+    entry.cancelled = true;
+    this.cancelSessionDrain(id, { release: true });
+    this.emitAccountSwitch({
+      sessionId: id,
+      state: 'cancelled',
+      from: entry.from,
+      to: entry.to,
+      mode: entry.mode,
+    });
+    return true;
+  }
+
+  /** 强制立即中断正在等待安全点的单会话切换（对全局切换等待中的会话也生效） */
+  forceSessionSwitch(id: string): boolean {
+    const entry = this.activeAccountSwitches.get(id);
+    if (entry && !entry.cancelled) {
+      entry.forced = true;
+      void this.drainSession(id, { force: true, reason: 'account' });
+      return true;
+    }
+    if (this.activeSessionDrains.has(id) && this.drainingSessions.get(id) === 'account') {
+      void this.drainSession(id, { force: true, reason: 'account' });
+      return true;
+    }
+    return false;
+  }
+
   /**
    * 切换账号：结束所有进程，清掉与账号有关的缓存（设置、上下文、skill 列表…）。
    * 订阅关系保留（前端随后整页刷新会重新订阅）。
    * 后台委派任务继续跑（后端与 Claude 账号无关），完成通知在会话下次启动时送达。
    */
   async resetAll(timeoutMs = 5000): Promise<void> {
-    for (const [sid, flow] of this.compactFlows) {
-      if (flow.held.length > 0) this.queueStore?.removeMany(sid, new Set(flow.held.map((h) => h.id)));
-    }
     this.compactFlows.clear();
     await this.stopRunners(timeoutMs);
     for (const id of [...this.ctxLive.keys()]) this.cancelLiveContext(id);
@@ -3595,8 +4347,6 @@ export class Manager {
     const rs = [...this.runners.values()].filter((r) => match(r.accountId));
     if (!rs.length) return;
     for (const r of rs) {
-      const flow = this.compactFlows.get(r.sessionId);
-      if (flow?.held.length) this.queueStore?.removeMany(r.sessionId, new Set(flow.held.map((h) => h.id)));
       this.compactFlows.delete(r.sessionId);
       r.shutdown(Math.min(2000, timeoutMs));
     }

@@ -14,6 +14,7 @@ import { DeletedSection } from './DeletedSection';
 import { SearchRow } from './SearchRow';
 import { SessionCardProvider, useSessionCard } from './SessionCard';
 import { SessionRow } from './SessionRow';
+import type { RowAccountMenu } from './SessionRowMenu';
 import { excludePinned, filterByTitle, groupByWorkspace, samePath, workspaceName } from './sidebarUtil';
 import { usePendingSelect } from './usePendingSelect';
 import { LiquidCapsule } from '../motion/LiquidCapsule';
@@ -42,6 +43,8 @@ export interface SidebarProps {
   /** 置顶 / 取消置顶（按 s.pinned 判断当前状态） */
   onTogglePin: (s: SessionSummary) => void;
   onDeleteSession: (s: SessionSummary) => void;
+  /** 会话行「切换账号」子菜单与行上账号名；不传则没有 */
+  rowAccount?: RowAccountMenu;
   onRestoreSession: (id: string) => void;
   onPurgeSession: (id: string) => void;
   /** 工作空间组头的「删除全部会话」：cwd + 组里当前显示、且不在执行中的会话 id */
@@ -68,6 +71,7 @@ export const Sidebar = memo(function Sidebar({
   onSelectSession,
   onTogglePin,
   onDeleteSession,
+  rowAccount,
   onRestoreSession,
   onPurgeSession,
   onDeleteSessions,
@@ -99,7 +103,7 @@ export const Sidebar = memo(function Sidebar({
     [],
   );
 
-  const rowProps = { now, onSelect: selectSession, onTogglePin, onDelete: onDeleteSession };
+  const rowProps = { now, onSelect: selectSession, onTogglePin, onDelete: onDeleteSession, account: rowAccount };
 
   return (
     <SessionCardProvider workspaces={workspaces} placement="side">

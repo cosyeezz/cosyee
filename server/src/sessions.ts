@@ -293,8 +293,12 @@ export interface SessionFlags {
   delegateEntries?(id: string, toolUseId: string): Promise<Json[] | null>;
   /** 委派子代理的逐次用量记录（按会话 id 列出）；没有返回空数组 */
   delegateUsages?(id: string): Promise<DelegateUsageRecord[]>;
-  /** 并行模式下会话所属账号的显示名（其它情况返回 null / 不提供） */
+  /** 会话实际使用的账号 id（两种模式均返回；未启用多账号时返回 null / 不提供） */
   accountOf?(id: string): string | null;
+  /** 会话单独指定的账号覆盖类型（pin / once / null） */
+  accountPinOf?(id: string): 'pin' | 'once' | null;
+  /** 会话正在进行中的单会话账号切换摘要（无则返回 null） */
+  accountSwitchingOf?(id: string): { to: string; mode: 'once' | 'pin'; since: number } | null;
   /** 会话最近一次使用的配置（发送 / 切换时记下）；没有记录返回 null */
   configOf?(id: string): SessionConfig | null;
   /** 会话记下的回复关系（消息 id → 被回复的原文列表）；没有记录返回 {} */
@@ -389,10 +393,16 @@ export class Sessions {
     this.flags = flags;
   }
 
-  /** 有账号名时才带 account 字段 */
-  private accountField(id: string): { account?: string } {
+  /** 账号、固定标记与进行中的单会话账号切换字段 */
+  private accountField(id: string): Pick<SessionSummary, 'account' | 'accountPin' | 'accountSwitching'> {
     const a = this.flags?.accountOf?.(id);
-    return a ? { account: a } : {};
+    const pin = this.flags?.accountPinOf?.(id);
+    const switching = this.flags?.accountSwitchingOf?.(id);
+    return {
+      ...(a ? { account: a } : {}),
+      ...(pin !== undefined ? { accountPin: pin } : {}),
+      ...(switching !== undefined ? { accountSwitching: switching } : {}),
+    };
   }
 
   /** 会话配置字段：有记录带 config；没有记录时带从会话记录推断的 lastModel */
@@ -638,12 +648,16 @@ export class Sessions {
     } catch {
       throw new HttpError(404, '会话不存在');
     }
+    const withLive = (detail: SessionDetail): SessionDetail => {
+      const sw = this.flags?.accountSwitchingOf?.(id);
+      return sw !== undefined ? { ...detail, accountSwitching: sw } : detail;
+    };
     const hit = this.detailCache.get(loc.file);
-    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.detail;
+    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return withLive(hit.detail);
 
     const key = `${loc.file}\0${st.mtimeMs}\0${st.size}`;
     const pending = this.detailInflight.get(key);
-    if (pending) return pending;
+    if (pending) return withLive(await pending);
 
     const job = this.readDetail(loc.file)
       .then((detail) => {
@@ -659,7 +673,7 @@ export class Sessions {
         this.detailInflight.delete(key);
       });
     this.detailInflight.set(key, job);
-    return job;
+    return withLive(await job);
   }
 
   async history(id: string, cwd: string): Promise<Json[]> {

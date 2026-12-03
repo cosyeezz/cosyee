@@ -44,8 +44,12 @@ export interface SessionSummary {
   dot: SessionDot;
   /** 置顶状态；null=未置顶 */
   pinned: PinKind | null;
-  /** 并行模式下这个会话使用的账号 id（绑定的账号，没绑定时为当前账号）；切换模式下为 null / 不存在 */
+  /** 这个会话实际使用的账号 id：单独指定的账号 ?? 并行模式下绑定的账号 ?? 当前账号 */
   account?: string | null;
+  /** 会话单独指定了账号：pin = 固定（不随全局切换），once = 单次（全局账号一变就改回跟随全局） */
+  accountPin?: 'pin' | 'once' | null;
+  /** 正在进行中的单会话账号切换（等待安全点或切换中）；无则为 null */
+  accountSwitching?: { to: string; mode: 'once' | 'pin'; since: number } | null;
   /** 这个会话最近一次使用的配置（发送 / 切换模型时由服务端记下）；没有记录的旧会话不带 */
   config?: SessionConfig;
   /** 没有 config 记录时，从会话记录里最后一条 assistant 消息推断出的模型（原始 id，如 claude-sonnet-5-5-20260101；前端用 canonicalModel 归一） */
@@ -76,6 +80,23 @@ export interface SessionDetail {
   branch: string | null;
   /** 最近一次请求的上下文占用（输入 + 缓存读写），token */
   contextTokens: number | null;
+  /** 正在进行中的单会话账号切换（等待安全点或切换中）；无则为 null */
+  accountSwitching?: { to: string; mode: 'once' | 'pin'; since: number } | null;
+}
+
+/** GET /api/sessions/:id/usage/by-account 的单段账号用量 */
+export interface SessionAccountUsageSegment {
+  account: string;
+  from: number;
+  to: number | null;
+  tokens: number;
+  cost: number;
+  switch?: { mode: 'once' | 'pin'; forced: boolean };
+}
+
+/** GET /api/sessions/:id/usage/by-account 返回体 */
+export interface SessionUsageByAccount {
+  segments: SessionAccountUsageSegment[];
 }
 
 /** 「已删除」列表里的一项（软删除：只是从列表隐藏，会话记录文件原样保留） */
@@ -2153,6 +2174,10 @@ export interface StopInfo {
   state: StopState;
   /** 记录时间（毫秒时间戳） */
   at: number;
+  /** 触发停止的这一轮实际使用的账号 id（rate_limit 时记录） */
+  account?: string;
+  /** rate_limit 时建议切换的其它可用账号（剩余额度最多的） */
+  suggest?: { account: string; remainPct: number };
 }
 
 /**
@@ -2491,6 +2516,19 @@ export type ServerMsg =
   | { t: 'settings'; sessionId: string; applied: AppliedSettings }
   /** 会话的停止记录（见 StopInfo）。变化时广播；订阅时紧跟 status 发一次（没有记录发 null） */
   | { t: 'stop'; sessionId: string; info: StopInfo | null }
+  /** 会话级 / 全局账号切换状态（单会话推给订阅者，全局 sessionId='*' 推给所有连接） */
+  | {
+      t: 'account-switch';
+      sessionId: string;
+      state: 'waiting' | 'done' | 'failed' | 'cancelled';
+      from?: string | null;
+      to?: string;
+      mode?: 'once' | 'pin';
+      phase?: string;
+      waiting?: number;
+      error?: string;
+      forced?: boolean;
+    }
   /** 自我优化：有对象达到阈值 / 出现严重问题（新出现时推送一次），或问题清单变化（trigger 为空，前端静默刷新） */
   | { t: 'evolve'; summary: EvolveSummary }
   /** 文件传输记录有变化；received 是刚收到的文件（用于弹出提示） */

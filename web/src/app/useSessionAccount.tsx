@@ -1,0 +1,191 @@
+// 会话级切换执行账号的前端接线：会话行「切换账号」子菜单的数据、确认框、对话末尾的等待提示条、
+// 额度用尽提示里的「切到 X 继续」、标题栏账号标记、会话详情的账号轨迹。组件本身不访问后端，都在这里调 api。
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { recacheCost, type AccountList, type PriceTable, type SessionAccountUsageSegment, type SessionSummary, type StopInfo, type UsageInfo } from '@cosyee/shared';
+import { api } from '../core/api';
+import { entryTitle, claudeUsable } from '../ui/sidebar/accountParts';
+import type { RowAccountMenu } from '../ui/sidebar/SessionRowMenu';
+import type { HeaderAccountMark } from '../ui/header/SessionHeader';
+import { SwitchAccountDialog, remainPct, type SwitchMode } from '../ui/header/SwitchAccountDialog';
+import { AccountSwitchNotice } from '../ui/flow/AccountSwitchNotice';
+import { AccountTrail } from '../ui/context/AccountTrail';
+import type { SessionView } from './useSessionStream';
+
+/** 额度读一次后这么久内不重读 */
+const QUOTA_TTL_MS = 30_000;
+
+export interface UseSessionAccountArgs {
+  accounts: AccountList | null;
+  /** 当前选中的（非草稿）会话 */
+  current: SessionSummary | null;
+  /** 当前会话的流状态（id 不同时忽略） */
+  view: Pick<SessionView, 'id' | 'accountSwitch' | 'stop'> | null;
+  running: boolean;
+  pricing: PriceTable;
+  model?: string | null;
+  contextTokens?: number | null;
+  findSession: (id: string) => SessionSummary | undefined;
+}
+
+interface DialogState {
+  session: SessionSummary;
+  initial: string | null;
+  initialMode: SwitchMode;
+}
+
+export function useSessionAccount({ accounts, current, view, running, pricing, model, contextTokens, findSession }: UseSessionAccountArgs) {
+  const list = accounts?.list;
+  const parallel = accounts?.mode === 'parallel';
+  const activeId = list?.find((a) => a.active)?.id ?? null;
+  const labels = useMemo(() => new Map((list ?? []).map((a) => [a.id, entryTitle(a)])), [list]);
+  const labelOf = useCallback((id: string) => labels.get(id) ?? (id === 'default' ? '默认账号' : '已移除的账号'), [labels]);
+
+  // 各账号额度：菜单 / 确认框打开时读，30 秒内复用
+  const [quota, setQuota] = useState<Record<string, UsageInfo | null> | null>(null);
+  const quotaAt = useRef(0);
+  const loadQuota = useCallback(() => {
+    if (Date.now() - quotaAt.current < QUOTA_TTL_MS) return;
+    quotaAt.current = Date.now();
+    api.accountsQuota().then(setQuota).catch(() => { quotaAt.current = 0; });
+  }, []);
+
+  const options = useMemo(() => {
+    const now = Date.now();
+    return (list ?? []).map((a) => {
+      const usable = claudeUsable(a, now);
+      return {
+        id: a.id,
+        label: entryTitle(a),
+        remainPct: quota ? remainPct(quota[a.id]) : null,
+        disabled: !usable,
+        note: usable ? undefined : a.loggedIn ? '登录已过期' : '未登录',
+      };
+    });
+  }, [list, quota]);
+
+  const [dialog, setDialog] = useState<DialogState | null>(null);
+  const openDialog = useCallback((s: SessionSummary, initial: string | null, initialMode: SwitchMode = 'once') => {
+    loadQuota();
+    setDialog({ session: s, initial, initialMode });
+  }, [loadQuota]);
+
+  const rowAccount = useMemo<RowAccountMenu | undefined>(() => {
+    if (!list || list.length < 2) return undefined;
+    return {
+      parallel,
+      active: activeId,
+      options,
+      labelOf,
+      onOpen: loadQuota,
+      onPick: (s, id) => openDialog(s, id),
+      onUnpin: (s) => { void api.unpinSessionAccount(s.id).catch(() => {}); },
+    };
+  }, [list, parallel, activeId, options, labelOf, loadQuota, openDialog]);
+
+  // 当前会话的切换状态：流里的事件优先，刷新页面后由会话摘要里的 accountSwitching 补上
+  const live = view && current && view.id === current.id ? view : null;
+  const sw = live?.accountSwitch ?? null;
+  // 本次订阅里收到过该会话的切换事件后，以流为准：done / cancelled 清空后不再回落到可能过期的摘要
+  const [liveSeen, setLiveSeen] = useState<string | null>(null);
+  if (sw && current && liveSeen !== current.id) setLiveSeen(current.id);
+  const summarySwitching = current && liveSeen !== current.id ? current.accountSwitching ?? null : null;
+  const pendingTo = sw?.state === 'waiting' ? sw.to ?? null : sw ? null : summarySwitching?.to ?? null;
+
+  const headerMark = useMemo<HeaderAccountMark | null>(() => {
+    if (!current || !rowAccount) return null;
+    const acct = current.account ?? activeId;
+    return {
+      label: acct ? labelOf(acct) : '',
+      pin: parallel ? null : current.accountPin ?? null,
+      switching: pendingTo ? labelOf(pendingTo) : null,
+      parallel,
+    };
+  }, [current, rowAccount, activeId, labelOf, parallel, pendingTo]);
+
+  // 失败提示可关闭：按错误内容记住已关闭的那一条
+  const [dismissed, setDismissed] = useState<string | null>(null);
+  const failKey = sw?.state === 'failed' ? `${current?.id}:${sw.to}:${sw.error ?? ''}` : null;
+  let notice: ReactNode = null;
+  if (current && pendingTo) {
+    const id = current.id;
+    notice = (
+      <AccountSwitchNotice
+        key={`${id}:${pendingTo}`}
+        state="waiting"
+        to={labelOf(pendingTo)}
+        phase={sw?.phase ?? null}
+        onCancel={() => { void api.cancelSessionAccountSwitch(id).catch(() => {}); }}
+        onForce={() => { void api.forceSessionAccountSwitch(id).catch(() => {}); }}
+      />
+    );
+  } else if (current && sw?.state === 'failed' && failKey !== dismissed) {
+    notice = (
+      <AccountSwitchNotice
+        state="failed"
+        to={sw.to ? labelOf(sw.to) : '目标账号'}
+        error={sw.error ?? null}
+        onDismiss={() => setDismissed(failKey)}
+      />
+    );
+  }
+
+  // 额度用尽：服务端建议了一个还有余量的账号 → 提示条上「切到 X 继续（余 N%）」
+  const stop: StopInfo | null = live?.stop ?? null;
+  const suggest = stop?.kind === 'rate_limit' && rowAccount && !pendingTo ? stop.suggest : undefined;
+  const stopSwitch = useMemo(() => {
+    if (!suggest || !current) return null;
+    const s = current;
+    return {
+      label: `切到 ${labelOf(suggest.account)} 继续（余 ${Math.round(suggest.remainPct)}%）`,
+      onClick: () => openDialog(s, suggest.account, 'once'),
+    };
+  }, [suggest, current, labelOf, openDialog]);
+
+  // 账号轨迹：切会话、切换完成、一轮结束后重读
+  const [trail, setTrail] = useState<{ id: string; segments: SessionAccountUsageSegment[] } | null>(null);
+  const curId = current?.id ?? null;
+  const switchDone = sw === null && !summarySwitching;
+  useEffect(() => {
+    if (!curId || running || !switchDone) return;
+    let alive = true;
+    api.sessionUsageByAccount(curId)
+      .then((r) => { if (alive) setTrail({ id: curId, segments: r.segments }); })
+      .catch(() => { if (alive) setTrail({ id: curId, segments: [] }); });
+    return () => { alive = false; };
+  }, [curId, running, switchDone]);
+  const trailNode = trail && trail.id === curId && trail.segments.length > 0
+    ? <AccountTrail segments={trail.segments} labelOf={labelOf} />
+    : null;
+
+  let dialogNode: ReactNode = null;
+  if (dialog) {
+    const s = findSession(dialog.session.id) ?? dialog.session;
+    const isCurrent = s.id === curId;
+    const from = s.account ?? activeId;
+    const ctx = isCurrent ? contextTokens ?? null : null;
+    const sRunning = isCurrent ? running : s.dot === 'running';
+    dialogNode = (
+      <SwitchAccountDialog
+        from={from ? { id: from, label: labelOf(from) } : null}
+        targets={(list ?? [])
+          .filter((a) => a.id !== from)
+          .map((a) => {
+            const o = options.find((x) => x.id === a.id)!;
+            return { id: a.id, label: o.label, quota: quota ? quota[a.id] ?? null : undefined, disabled: o.disabled, note: o.note };
+          })}
+        initial={dialog.initial}
+        modeChoice={!parallel}
+        initialMode={dialog.initialMode}
+        running={sRunning}
+        contextTokens={ctx}
+        recacheUsd={ctx ? recacheCost(pricing, isCurrent ? model : s.lastModel, ctx) : null}
+        onConfirm={async (target, mode) => {
+          await api.switchSessionAccount(s.id, target, mode);
+        }}
+        onClose={() => setDialog(null)}
+      />
+    );
+  }
+
+  return { rowAccount, headerMark, notice, stopSwitch, trail: trailNode, dialog: dialogNode };
+}

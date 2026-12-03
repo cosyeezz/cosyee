@@ -34,6 +34,8 @@ import './ContextPanel.css';
 
 export interface ContextPanelProps {
   usage: ContextUsage | null;
+  /** 「账号轨迹」小节（这个会话先后由哪些账号执行）；放在用量与花费后面，没有切换过不传 */
+  accountTrail?: ReactNode;
   loading: boolean;
   onRefresh: () => void;
   onCompact: () => void;
@@ -153,7 +155,7 @@ const isFree = (name: string) => name.toLowerCase().includes('free');
 
 export function ContextPanel({
   usage: liveUsage, loading, onRefresh, onCompact, onSkillMode, onSkillModes, onSkillRemove, onSkillReveal, onOpenSkill, onMcpToggle, mcpBusy = null, tools: liveTools, onToolToggle, onOpenTool, cache: liveCache, turns: liveTurns, toolStats = null, compactDisabled = false, onCompactWindow, onCollapse,
-  compactions: liveCompactions, pricing = BUILTIN_PRICES, subCosts: liveSubCosts = null, sessionUsage: liveSessionUsage = null, cliCost: liveCliCost, model: liveModel, billing = 'api', onJumpTurn, onOpenSubagent, accounts, subagents, toolDraft, evolve,
+  compactions: liveCompactions, pricing = BUILTIN_PRICES, subCosts: liveSubCosts = null, sessionUsage: liveSessionUsage = null, cliCost: liveCliCost, model: liveModel, billing = 'api', onJumpTurn, onOpenSubagent, accounts, subagents, toolDraft, evolve, accountTrail,
 }: ContextPanelProps) {
   // 切换会话时新会话的上下文要晚到一点：这期间留着上一份（变淡），不闪成空态，也不从 0 重新滚一遍
   const live = useMemo(
@@ -406,6 +408,8 @@ export function ContextPanel({
           onOpenSubagent={onOpenSubagent}
           onFocusMainTrend={focusMainTrend}
         />
+
+        {accountTrail}
 
         {/* 本会话：Skills / 工具 / MCP */}
         <div className="cz-ctx__fgroup" role="group" aria-label="本会话">

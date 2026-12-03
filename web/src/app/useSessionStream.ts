@@ -26,6 +26,16 @@ export interface SessionView {
   delegatesKnown: boolean;
   /** 会话因错误停止与自动重试的状态（后端推送；没有记录为 null） */
   stop: StopInfo | null;
+  /** 单会话账号切换状态（后端 account-switch 事件推送；done / cancelled 后清空） */
+  accountSwitch?: {
+    state: 'waiting' | 'done' | 'failed' | 'cancelled';
+    from?: string | null;
+    to?: string;
+    mode?: 'once' | 'pin';
+    phase?: string;
+    error?: string;
+    forced?: boolean;
+  } | null;
   /** 本会话已发出的回复关系（回复消息 id → 原文列表） */
   replies: ReplyMap;
   /** 历史加载中 */
@@ -62,7 +72,7 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
     let historyVersion: string | undefined;
     let olderInflight: Promise<boolean> | null = null;
     const cur: SessionView = {
-      id: sessionId, conv: initState(), status: null, applied: null, context: null, contextChecked: fresh, queue: [], prompts: [], delegates: [], delegatesKnown: false, stop: null, replies: {}, loading: !fresh, hasMore: false, loadingMore: false, startLine: 0,
+      id: sessionId, conv: initState(), status: null, applied: null, context: null, contextChecked: fresh, queue: [], prompts: [], delegates: [], delegatesKnown: false, stop: null, accountSwitch: null, replies: {}, loading: !fresh, hasMore: false, loadingMore: false, startLine: 0,
     };
     curRef.current = cur;
     const commit = () => { if (alive) setView({ ...cur }); };
@@ -106,6 +116,21 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
           break;
         case 'stop':
           cur.stop = m.info;
+          break;
+        case 'account-switch':
+          if (m.state === 'done' || m.state === 'cancelled') {
+            cur.accountSwitch = null;
+          } else {
+            cur.accountSwitch = {
+              state: m.state,
+              ...(m.from !== undefined ? { from: m.from } : {}),
+              ...(m.to !== undefined ? { to: m.to } : {}),
+              ...(m.mode !== undefined ? { mode: m.mode } : {}),
+              ...(m.phase !== undefined ? { phase: m.phase } : {}),
+              ...(m.error !== undefined ? { error: m.error } : {}),
+              ...(m.forced !== undefined ? { forced: m.forced } : {}),
+            };
+          }
           break;
       }
     };

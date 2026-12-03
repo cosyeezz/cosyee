@@ -8,6 +8,8 @@ export interface StopNoticeProps {
   stop: StopInfo;
   onRetryNow?: () => void;
   onRetryCancel?: () => void;
+  /** 额度用尽时一键换到别的账号继续：按钮文字如「切到 工作账号 继续（余 66%）」 */
+  switchAccount?: { label: string; onClick: () => void } | null;
   /** 当前时间（毫秒时间戳，主要用于测试固定时刻；不传时 waiting+retryAt 每秒自动刷新） */
   now?: number;
 }
@@ -17,7 +19,7 @@ function singleLine(text: string): string {
   return text.replace(/\s+/g, ' ').trim();
 }
 
-export const StopNotice = memo(function StopNotice({ stop, onRetryNow, onRetryCancel, now }: StopNoticeProps) {
+export const StopNotice = memo(function StopNotice({ stop, onRetryNow, onRetryCancel, switchAccount, now }: StopNoticeProps) {
   const needsTick = now === undefined && stop.state === 'waiting' && stop.retryAt != null;
   const [tick, setTick] = useState(() => Date.now());
   useEffect(() => {
@@ -63,6 +65,10 @@ export const StopNotice = memo(function StopNotice({ stop, onRetryNow, onRetryCa
     title = rawReason || text;
   }
 
+  const showSwitch = !!switchAccount && stop.kind === 'rate_limit';
+  // 有「切到别的账号继续」时它是主操作，重试降为普通按钮
+  const retryCls = `cz-flow__stop-btn${showSwitch ? '' : ' cz-flow__stop-btn--primary'}`;
+
   return (
     <div
       className={`cz-flow__stop is-${stop.state}${stop.kind === 'interrupted' ? ' is-interrupted' : ''}`}
@@ -75,10 +81,15 @@ export const StopNotice = memo(function StopNotice({ stop, onRetryNow, onRetryCa
       </span>
       {stop.state !== 'retrying' && (
         <span className="cz-flow__stop-actions">
+          {showSwitch && (
+            <button type="button" className="cz-flow__stop-btn cz-flow__stop-btn--primary cz-flow__stop-btn--switch" onClick={switchAccount!.onClick} title={switchAccount!.label}>
+              {switchAccount!.label}
+            </button>
+          )}
           {stop.state === 'waiting' ? (
             <>
               {onRetryNow && (
-                <button type="button" className="cz-flow__stop-btn cz-flow__stop-btn--primary" onClick={onRetryNow}>
+                <button type="button" className={retryCls} onClick={onRetryNow}>
                   立即重试
                 </button>
               )}
@@ -90,7 +101,7 @@ export const StopNotice = memo(function StopNotice({ stop, onRetryNow, onRetryCa
             </>
           ) : (
             onRetryNow && (
-              <button type="button" className="cz-flow__stop-btn cz-flow__stop-btn--primary" onClick={onRetryNow}>
+              <button type="button" className={retryCls} onClick={onRetryNow}>
                 重试
               </button>
             )

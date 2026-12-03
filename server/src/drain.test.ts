@@ -3,12 +3,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionConfig } from '@cosyee/shared';
-import { DRAIN_GENERATING_GRACE_MS, Manager } from './claude/manager.js';
-import { DRAIN_STOP_REASON, Runner } from './claude/runner.js';
+import { AccountSwitchLog } from './accounts/switchLog.js';
+import { type AccountSwitchEvent, DRAIN_GENERATING_GRACE_MS, Manager, type SessionAccounts, resumePhaseOf, resumePromptText } from './claude/manager.js';
+import { DRAIN_STOP_REASON, DRAIN_STOP_REASONS, Runner } from './claude/runner.js';
 import { captureInputs } from './claude/startInputs.js';
 import { QueueStore } from './claude/queueStore.js';
 import { DrainController, type DrainDelegates, type DrainState } from './drain.js';
 import { DotState } from './state.js';
+import { StopStore } from './stops.js';
 import { StateStore } from './workspaces.js';
 
 type Json = Record<string, any>;
@@ -30,17 +32,27 @@ function makeClient() {
   return { send: (m: any) => msgs.push(m), msgs };
 }
 
-function makeFakeHarness(dir: string) {
+function makeFakeHarness(
+  dir: string,
+  opts?: {
+    withStops?: boolean;
+    now?: () => number;
+    accounts?: SessionAccounts;
+    onAccountSwitch?: (ev: AccountSwitchEvent) => void;
+    findCwd?: (id: string) => Promise<string | null>;
+  },
+) {
   const store = new StateStore(path.join(dir, 'state.json'));
   const dots = new DotState(store);
   const queues = new QueueStore(dir);
+  const stops = opts?.withStops ? new StopStore(store, opts.now ? { now: opts.now } : undefined) : undefined;
   const cfgMap = new Map<string, SessionConfig>();
   const configs = {
     get: (id: string) => cfgMap.get(id) ?? null,
     set: (id: string, c: SessionConfig) => { cfgMap.set(id, { ...c }); },
   };
   const sessions = {
-    findCwd: async () => dir,
+    findCwd: opts?.findCwd ?? (async () => dir),
     locate: async () => null,
     scan: async () => null,
   } as any;
@@ -85,6 +97,10 @@ function makeFakeHarness(dir: string) {
     sessions,
     configs,
     queues,
+    ...(opts?.accounts ? { accounts: opts.accounts } : {}),
+    ...(opts?.onAccountSwitch ? { onAccountSwitch: opts.onAccountSwitch } : {}),
+    ...(stops ? { stops } : {}),
+    ...(opts?.now ? { now: opts.now } : {}),
     timings: { idleMs: 60_000, limboQuietMs: 5000, limboBusyMs: 30_000, interruptKillMs: 500, requestTimeoutMs: 1000 },
   });
 
@@ -99,7 +115,7 @@ function makeFakeHarness(dir: string) {
     return { r, writes };
   };
 
-  return { store, dots, queues, configs, manager, client, writesBySession, runnersBySession, startSession };
+  return { store, dots, queues, stops, configs, manager, client, writesBySession, runnersBySession, startSession };
 }
 
 describe('DrainController 与主会话排空', () => {
@@ -602,5 +618,869 @@ describe('DrainController 与主会话排空', () => {
     const userWritesAfter = writes.filter((w) => w.type === 'user').length;
     expect(userWritesAfter).toBe(userWritesBefore + 1);
     expect(jobs.pendingNotifications().length).toBe(0);
+  });
+});
+
+describe('单会话排空（drainSession / cancelSessionDrain / awaitRunnerExit）', () => {
+  let dir = '';
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-session-drain-'));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('排空停止文案参数化：account 与 restart 文案均不含产品品牌名，PreToolUse/PostToolUse 返回对应理由', async () => {
+    expect(DRAIN_STOP_REASONS.restart).toBe(DRAIN_STOP_REASON);
+    expect(DRAIN_STOP_REASONS.account).not.toBe(DRAIN_STOP_REASON);
+    expect(DRAIN_STOP_REASONS.account.toLowerCase()).not.toContain('cosyee');
+    expect(DRAIN_STOP_REASONS.restart.toLowerCase()).not.toContain('cosyee');
+
+    const h = makeFakeHarness(dir);
+    // SID1：reason='account' 触发 PreToolUse
+    const s1 = h.startSession(SID1, 'account-pre');
+    const p1 = h.manager.drainSession(SID1, { reason: 'account', timeoutMs: 5000 });
+    s1.r.handleMessage({
+      type: 'control_request',
+      request_id: 'hook-pre-acc',
+      request: {
+        subtype: 'hook_callback',
+        callback_id: 'tool-gate',
+        input: { tool_name: 'Write', tool_input: { file_path: 'a.txt', content: 'x' } },
+      },
+    });
+    const preResp = s1.writes.find((w) => w.type === 'control_response' && w.response?.request_id === 'hook-pre-acc');
+    expect(preResp!.response.response).toMatchObject({
+      continue: false,
+      stopReason: DRAIN_STOP_REASONS.account,
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: DRAIN_STOP_REASONS.account,
+      },
+    });
+    s1.r.handleMessage(resultOk);
+    expect(await p1).toBe('tool-boundary');
+
+    // SID2：reason='account' 触发 PostToolUse
+    const s2 = h.startSession(SID2, 'account-post');
+    s2.r.handleMessage({
+      type: 'assistant',
+      message: { content: [{ type: 'tool_use', id: 'tu-acc-1', name: 'Bash', input: { command: 'echo 1' } }] },
+    });
+    const p2 = h.manager.drainSession(SID2, { reason: 'account', timeoutMs: 5000 });
+    s2.r.handleMessage({
+      type: 'user',
+      message: { content: [{ type: 'tool_result', tool_use_id: 'tu-acc-1', content: '1' }] },
+    });
+    s2.r.handleMessage({
+      type: 'control_request',
+      request_id: 'hook-post-acc',
+      request: {
+        subtype: 'hook_callback',
+        callback_id: 'post-tool-notice',
+        input: { tool_name: 'Bash', tool_use_id: 'tu-acc-1' },
+      },
+    });
+    const postResp = s2.writes.find((w) => w.type === 'control_response' && w.response?.request_id === 'hook-post-acc');
+    expect(postResp!.response.response).toMatchObject({
+      continue: false,
+      stopReason: DRAIN_STOP_REASONS.account,
+    });
+    s2.r.handleMessage(resultOk);
+    expect(await p2).toBe('tool-boundary');
+  });
+
+  it('drainSession 只影响目标会话：另一会话照常发送且不暂存，cancelSessionDrain 后仅放行目标会话', async () => {
+    const h = makeFakeHarness(dir);
+    const s1 = h.startSession(SID1, 'turn-s1');
+    const s2 = h.startSession(SID2, 'turn-s2');
+
+    const drainP = h.manager.drainSession(SID1, { reason: 'account', timeoutMs: 5000 });
+
+    // 全局标记不受影响
+    expect(h.manager.draining).toBe(false);
+    expect(h.manager.holdingForRestart).toBe(false);
+    expect(s1.r.draining).toBe(true);
+    expect(s1.r.holdingForRestart).toBe(true);
+    expect(s2.r.draining).toBe(false);
+    expect(s2.r.holdingForRestart).toBe(false);
+
+    // 排空期间发给 SID1 的消息被暂存为 held(restart)，不写 stdin
+    h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, text: 'held-for-s1', config: CFG, id: MSG1, isNew: false });
+    expect(h.queues.read(SID1)).toMatchObject([{ id: MSG1, text: 'held-for-s1', state: 'held', heldReason: 'restart' }]);
+    expect(s1.writes.some((w) => w.type === 'user' && w.uuid === MSG1)).toBe(false);
+
+    // 发给 SID2 的消息照常写入 stdin，不暂存
+    h.manager.handle(h.client, { t: 'send', sessionId: SID2, cwd: dir, text: 'live-for-s2', config: CFG, id: MSG2, isNew: false });
+    await new Promise((res) => setTimeout(res, 10));
+    expect(s2.writes.some((w) => w.type === 'user' && w.uuid === MSG2)).toBe(true);
+    expect(h.queues.read(SID2).some((m) => m.id === MSG2 && m.state === 'held')).toBe(false);
+
+    // 全新会话 SID3 照常启动并写入 stdin
+    h.manager.handle(h.client, { t: 'send', sessionId: SID3, cwd: dir, text: 'live-for-s3', config: CFG, id: MSG3, isNew: true });
+    expect(h.runnersBySession.has(SID3)).toBe(true);
+    expect(h.queues.read(SID3)).toEqual([]);
+
+    // SID2 触发 PreToolUse 不受 SID1 排空影响
+    s2.r.handleMessage({
+      type: 'control_request',
+      request_id: 'hook-pre-s2',
+      request: {
+        subtype: 'hook_callback',
+        callback_id: 'tool-gate',
+        input: { tool_name: 'Bash', tool_input: { command: 'ls' } },
+      },
+    });
+    const s2Pre = s2.writes.find((w) => w.type === 'control_response' && w.response?.request_id === 'hook-pre-s2');
+    expect(s2Pre!.response.response.continue).toBeUndefined();
+
+    // SID1 自然结束本轮
+    s1.r.handleMessage(resultOk);
+    expect(await drainP).toBe('text-done');
+    expect(h.dots.getInflight(SID1)?.phase).toBe('drained');
+
+    // cancelSessionDrain(SID1) 清掉 SID1 的排空状态并放行暂存消息
+    h.manager.cancelSessionDrain(SID1);
+    expect(s1.r.draining).toBe(false);
+    expect(s1.r.holdingForRestart).toBe(false);
+    await new Promise((res) => setTimeout(res, 20));
+    expect(s1.writes.some((w) => w.type === 'user' && w.uuid === MSG1)).toBe(true);
+    expect(h.queues.read(SID1)).toEqual([]);
+  });
+
+  it('各 outcome：idle / waiting-user / text-done / forced（force:true 与超时）', async () => {
+    vi.useFakeTimers();
+    const h = makeFakeHarness(dir);
+
+    // 1. idle（无 runner 与空闲 runner）
+    expect(await h.manager.drainSession(SID4, { reason: 'account' })).toBe('idle');
+    expect(h.dots.getInflight(SID4)).toBeNull();
+    h.manager.cancelSessionDrain(SID4);
+
+    const s1 = h.startSession(SID1, 'done');
+    s1.r.handleMessage(resultOk);
+    expect(await h.manager.drainSession(SID1, { reason: 'account' })).toBe('idle');
+    expect(h.dots.getInflight(SID1)).toBeNull();
+    h.manager.cancelSessionDrain(SID1);
+
+    // 2. waiting-user
+    const s2 = h.startSession(SID2, 'ask');
+    s2.r.handleMessage({
+      type: 'control_request',
+      request_id: 'req-ask-s2',
+      request: {
+        subtype: 'can_use_tool',
+        tool_name: 'AskUserQuestion',
+        tool_use_id: 'tu-ask-s2',
+        input: { questions: [{ question: '继续？', header: '确认', options: [{ label: '是', description: '继续' }], multiSelect: false }] },
+      },
+    });
+    expect(await h.manager.drainSession(SID2, { reason: 'account' })).toBe('waiting-user');
+    expect(h.dots.getInflight(SID2)?.phase).toBe('waiting-user');
+    h.manager.cancelSessionDrain(SID2);
+
+    // 3. force: true 立即 interrupt 并返回 forced
+    const s3 = h.startSession(SID3, 'force-me');
+    s3.r.handleMessage({
+      type: 'assistant',
+      message: { content: [{ type: 'tool_use', id: 'tu-force-1', name: 'Bash', input: { command: 'sleep 10' } }] },
+    });
+    expect(await h.manager.drainSession(SID3, { reason: 'account', force: true })).toBe('forced');
+    expect(s3.writes.some((w) => w.type === 'control_request' && w.request?.subtype === 'interrupt')).toBe(true);
+    expect(h.dots.getInflight(SID3)).toMatchObject({ phase: 'tool-running', toolUseId: 'tu-force-1' });
+    h.manager.cancelSessionDrain(SID3);
+
+    // 4. 超时 forced
+    const s4 = h.startSession(SID4, 'timeout-me');
+    const timeoutP = h.manager.drainSession(SID4, { reason: 'account', timeoutMs: 200 });
+    await vi.advanceTimersByTimeAsync(200);
+    expect(await timeoutP).toBe('forced');
+    expect(s4.writes.some((w) => w.type === 'control_request' && w.request?.subtype === 'interrupt')).toBe(true);
+    expect(h.dots.getInflight(SID4)?.phase).toBe('generating');
+  });
+
+  it('排空开始时（钩子停止/result 前）立即对已写 stdin 的 next/later 消息发 cancel_async_message 并回到暂存，排空期间新消息不写 stdin', async () => {
+    const h = makeFakeHarness(dir);
+    const { r, writes } = h.startSession(SID1, 'turn-tool');
+    r.handleMessage({
+      type: 'assistant',
+      message: { content: [{ type: 'tool_use', id: 'tu-drain-1', name: 'Bash', input: { command: 'sleep 1' } }] },
+    });
+    expect(r.phase).toBe('tool-running');
+
+    // 执行中发两条排队消息：MSG1(next) 与 MSG2(later)，等待 queueWrite 真正写入 stdin
+    h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, text: 'steering-next', config: CFG, id: MSG1, isNew: false, mode: 'next' });
+    h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, text: 'followup-later', config: CFG, id: MSG2, isNew: false, mode: 'later' });
+    await new Promise((res) => setTimeout(res, 10));
+
+    expect(writes.some((w) => w.type === 'user' && w.uuid === MSG1 && w.priority === 'next')).toBe(true);
+    expect(writes.some((w) => w.type === 'user' && w.uuid === MSG2 && w.priority === 'later')).toBe(true);
+
+    // 发起会话级排空：此时工具尚未结束、尚未收到任何 hook 或 result
+    const drainP = h.manager.drainSession(SID1, { reason: 'account', timeoutMs: 5000 });
+
+    // 排空开始瞬间就必须立刻发 cancel_async_message 并把两条消息转入 queueStore 暂存
+    const cancelledUuids = writes
+      .filter((w) => w.type === 'control_request' && w.request?.subtype === 'cancel_async_message')
+      .map((w) => w.request.message_uuid);
+    expect(cancelledUuids).toEqual([MSG1, MSG2]);
+    expect(h.queues.read(SID1)).toMatchObject([
+      { id: MSG1, text: 'steering-next', mode: 'next', state: 'held', heldReason: 'restart' },
+      { id: MSG2, text: 'followup-later', mode: 'later', state: 'held', heldReason: 'restart' },
+    ]);
+
+    // 排空期间新来的消息 MSG3 只进 queueStore 暂存，绝不写 stdin
+    h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, text: 'during-drain', config: CFG, id: MSG3, isNew: false, mode: 'next' });
+    await new Promise((res) => setTimeout(res, 10));
+    expect(writes.some((w) => w.type === 'user' && w.uuid === MSG3)).toBe(false);
+    expect(h.queues.read(SID1)).toMatchObject([
+      { id: MSG1, state: 'held', heldReason: 'restart' },
+      { id: MSG2, state: 'held', heldReason: 'restart' },
+      { id: MSG3, text: 'during-drain', state: 'held', heldReason: 'restart' },
+    ]);
+
+    // CLI 对取消的排队消息回发 cancelled 帧，不应删掉 queueStore 里的暂存条目
+    r.handleMessage({ type: 'command_lifecycle', command_uuid: MSG1, state: 'cancelled' });
+    r.handleMessage({ type: 'command_lifecycle', command_uuid: MSG2, state: 'cancelled' });
+    expect(h.queues.read(SID1).map((m) => m.id)).toEqual([MSG1, MSG2, MSG3]);
+
+    // 随后工具结束 → PostToolUse 返回 continue:false → result 收尾
+    r.handleMessage({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tu-drain-1', content: 'ok' }] } });
+    r.handleMessage({
+      type: 'control_request',
+      request_id: 'hook-post-cancel-test',
+      request: { subtype: 'hook_callback', callback_id: 'post-tool-notice', input: { tool_name: 'Bash', tool_use_id: 'tu-drain-1' } },
+    });
+    r.handleMessage(resultOk);
+    expect(await drainP).toBe('tool-boundary');
+
+    // 旧进程退出后取消排空，三条消息按序在新进程上补投
+    await h.manager.awaitRunnerExit(SID1, 1000);
+    h.manager.cancelSessionDrain(SID1);
+    await new Promise((res) => setTimeout(res, 20));
+    const newWrites = h.writesBySession.get(SID1)!;
+    const deliveredUuids = newWrites.filter((w) => w.type === 'user').map((w) => w.uuid);
+    expect(deliveredUuids).toEqual([MSG1, MSG2, MSG3]);
+    // MSG1 开新轮移出队列；MSG2、MSG3 已从 held(restart) 转为新进程的 pending 排队状态
+    expect(h.queues.read(SID1)).toMatchObject([
+      { id: MSG2, state: 'pending' },
+      { id: MSG3, state: 'pending' },
+    ]);
+  });
+
+  it('会话级排空撤回不误伤已开始执行的消息；退出旧进程后取消排空可重新投递未处理消息', async () => {
+    const h = makeFakeHarness(dir);
+    const { r, writes } = h.startSession(SID1, 'turn1');
+    const s2 = h.startSession(SID2, 'other');
+
+    // 执行中发两条排队消息：MSG1 未处理，MSG2 模拟已回显开始
+    h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, text: 'unprocessed-msg', config: CFG, id: MSG1, isNew: false, mode: 'later' });
+    h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, text: 'started-msg', config: CFG, id: MSG2, isNew: false, mode: 'next' });
+    await new Promise((res) => setTimeout(res, 10));
+    // MSG2 收到 user 回显，标记为已开始
+    r.handleMessage({ type: 'user', isReplay: true, uuid: MSG2, message: { content: 'started-msg' } });
+
+    expect(h.queues.read(SID1).find((m) => m.id === MSG1)?.state).toBe('pending');
+    expect(h.queues.read(SID1).find((m) => m.id === MSG2)?.state).toBe('started');
+
+    // 开始会话级排空：MSG1 立即撤回并发 cancel_async_message；已开始的 MSG2 不发 cancel
+    const drainP = h.manager.drainSession(SID1, { reason: 'account', timeoutMs: 5000 });
+    expect(
+      writes.some((w) => w.type === 'control_request' && w.request?.subtype === 'cancel_async_message' && w.request?.message_uuid === MSG1),
+    ).toBe(true);
+    expect(
+      writes.some((w) => w.type === 'control_request' && w.request?.subtype === 'cancel_async_message' && w.request?.message_uuid === MSG2),
+    ).toBe(false);
+
+    r.handleMessage(resultOk);
+    expect(await drainP).toBe('text-done');
+
+    // MSG1 已撤回为 held(restart)；MSG2 已被 finishTurn 清除
+    expect(h.queues.read(SID1)).toMatchObject([{ id: MSG1, text: 'unprocessed-msg', state: 'held', heldReason: 'restart' }]);
+
+    // 迟到的 cancelled 帧不会误删已撤回的 held(restart) 消息
+    r.handleMessage({ type: 'command_lifecycle', command_uuid: MSG1, state: 'cancelled' });
+    expect(h.queues.read(SID1)).toMatchObject([{ id: MSG1, text: 'unprocessed-msg', state: 'held', heldReason: 'restart' }]);
+
+    // awaitRunnerExit 关闭并等待 SID1 旧进程退出，不影响 SID2
+    await h.manager.awaitRunnerExit(SID1, 1000);
+    expect(r.exited).toBe(true);
+    expect((h.manager as any).runners.has(SID1)).toBe(false);
+    expect(s2.r.alive).toBe(true);
+
+    // 取消单会话排空后，撤回的 MSG1 自动拉起新进程并投递
+    h.manager.cancelSessionDrain(SID1);
+    await new Promise((res) => setTimeout(res, 20));
+    const newRunner = h.runnersBySession.get(SID1)!;
+    expect(newRunner).not.toBe(r);
+    const newWrites = h.writesBySession.get(SID1)!;
+    expect(newWrites.some((w) => w.type === 'user' && w.uuid === MSG1)).toBe(true);
+    expect(h.queues.read(SID1)).toEqual([]);
+  });
+
+  it('全局 drainSessions 与单会话排空共存回归：全局取消不误伤独立进行中的单会话排空', async () => {
+    const h = makeFakeHarness(dir);
+    const s1 = h.startSession(SID1, 'single-drain');
+    const s2 = h.startSession(SID2, 'global-drain');
+
+    // SID1 先进入单会话排空
+    const singleP = h.manager.drainSession(SID1, { reason: 'account', timeoutMs: 5000 });
+    // 随后全局排空启动并取消
+    const globalP = h.manager.drainSessions({ timeoutMs: 5000 });
+    h.manager.cancelDrainSessions();
+    await globalP;
+
+    // SID2 恢复正常，SID1 仍处于单会话排空与暂存状态
+    expect(s2.r.draining).toBe(false);
+    expect(s2.r.holdingForRestart).toBe(false);
+    expect(s1.r.draining).toBe(true);
+    expect(s1.r.holdingForRestart).toBe(true);
+
+    // SID1 完成本轮后正常解析
+    s1.r.handleMessage(resultOk);
+    expect(await singleP).toBe('text-done');
+    h.manager.cancelSessionDrain(SID1);
+  });
+});
+
+describe('Manager.resumeSession 主会话续接（account / restart / deliver-only）', () => {
+  let dir = '';
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-resume-session-'));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('resumePhaseOf 与 resumePromptText 对 account / restart 各阶段返回预期结果且不含产品品牌名', () => {
+    expect(resumePhaseOf('idle')).toBe('deliver-only');
+    expect(resumePhaseOf('text-done')).toBe('deliver-only');
+    expect(resumePhaseOf('waiting-user')).toBe('waiting-user');
+    expect(resumePhaseOf('tool-boundary')).toBe('tool-boundary');
+    expect(resumePhaseOf('forced', 'tool-running')).toBe('tool-running');
+    expect(resumePhaseOf('forced', 'generating')).toBe('generating');
+    expect(resumePhaseOf('forced', null)).toBe('generating');
+
+    for (const p of ['generating', 'tool-boundary', 'drained'] as const) {
+      const acc = resumePromptText(p, undefined, 'account');
+      expect(acc).toBe('执行账号已切换，从中断处继续。');
+      expect(acc.toLowerCase()).not.toContain('cosyee');
+
+      const rst = resumePromptText(p, undefined, 'restart');
+      expect(rst).toBe('服务已重启，从中断处继续。');
+    }
+
+    const accTool = resumePromptText('tool-running', ['补充说明'], 'account');
+    expect(accTool).toBe(
+      '执行账号已切换，从中断处继续。上次的工具调用在执行中被中断，结果可能不完整，先核实再继续。\n\n补充说明',
+    );
+    expect(accTool.toLowerCase()).not.toContain('cosyee');
+  });
+
+  const userFrameText = (w: Json): string => {
+    const c = w.message?.content;
+    if (typeof c === 'string') return c;
+    if (Array.isArray(c)) return c.map((b: any) => (b?.type === 'text' ? b.text : '')).join('');
+    return '';
+  };
+
+  it('waiting-user 不续跑不发消息；account 模式 tool-running 附核实说明', async () => {
+    const h = makeFakeHarness(dir);
+    h.configs.set(SID1, CFG);
+    h.configs.set(SID2, CFG);
+
+    // waiting-user：直接返回，不拉起 runner、不发消息
+    await h.manager.resumeSession(SID1, 'waiting-user', 'account', { cwd: dir });
+    expect(h.runnersBySession.has(SID1)).toBe(false);
+    expect(h.writesBySession.has(SID1)).toBe(false);
+
+    // tool-running（account）：发送带核实文案的续接消息
+    await h.manager.resumeSession(SID2, 'tool-running', 'account', { cwd: dir });
+    const r2 = h.runnersBySession.get(SID2)!;
+    r2.handleMessage(initFrame);
+    await new Promise((res) => setTimeout(res, 15));
+    const userFrames = h.writesBySession.get(SID2)!.filter((w) => w.type === 'user');
+    expect(userFrames).toHaveLength(1);
+    expect(userFrameText(userFrames[0]!)).toBe(
+      '执行账号已切换，从中断处继续。上次的工具调用在执行中被中断，结果可能不完整，先核实再继续。',
+    );
+  });
+
+  it('deliver-only 不发续接说明：有暂存消息时仅按原顺序投递，无暂存消息时不拉起进程', async () => {
+    const h = makeFakeHarness(dir);
+    h.configs.set(SID1, CFG);
+    h.configs.set(SID2, CFG);
+
+    // SID1 无暂存消息 → 不拉起进程
+    await h.manager.resumeSession(SID1, 'deliver-only', 'account', { cwd: dir });
+    expect(h.runnersBySession.has(SID1)).toBe(false);
+
+    // SID2 有两条暂存消息 → 仅投递暂存原文，不附带续接说明
+    h.queues.upsert(SID2, { id: MSG1, text: '用户暂存一', mode: 'next', createdAt: 1, state: 'held', heldReason: 'restart' });
+    h.queues.upsert(SID2, { id: MSG2, text: '用户暂存二', mode: 'later', createdAt: 2, state: 'held', heldReason: 'restart' });
+
+    await h.manager.resumeSession(SID2, 'deliver-only', 'account', { cwd: dir });
+    const r2 = h.runnersBySession.get(SID2)!;
+    r2.handleMessage(initFrame);
+    await new Promise((res) => setTimeout(res, 15));
+
+    const userFrames = h.writesBySession.get(SID2)!.filter((w) => w.type === 'user');
+    expect(userFrames.map((w) => ({ uuid: w.uuid, text: userFrameText(w) }))).toEqual([
+      { uuid: MSG1, text: '用户暂存一' },
+      { uuid: MSG2, text: '用户暂存二' },
+    ]);
+    for (const f of userFrames) {
+      expect(userFrameText(f)).not.toContain('执行账号已切换');
+      expect(userFrameText(f)).not.toContain('服务已重启');
+    }
+  });
+
+  it('账号切换完整链路：drainSession → awaitRunnerExit → cancelSessionDrain({ release: false }) → resumeSession 合并暂存消息且不重复投递', async () => {
+    const h = makeFakeHarness(dir);
+    const { r } = h.startSession(SID1, 'initial-turn');
+    r.handleMessage({
+      type: 'assistant',
+      message: { content: [{ type: 'tool_use', id: 'tu-acc-1', name: 'Bash', input: { command: 'echo 1' } }] },
+    });
+
+    // 执行中发一条排队消息 MSG1
+    h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, text: '排队消息一', config: CFG, id: MSG1, isNew: false, mode: 'next' });
+    await new Promise((res) => setTimeout(res, 10));
+
+    // 发起账号切换排空，期间又来一条 MSG2
+    const drainP = h.manager.drainSession(SID1, { reason: 'account', timeoutMs: 5000 });
+    h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, text: '排空期间消息二', config: CFG, id: MSG2, isNew: false, mode: 'later' });
+
+    // 工具结束触发 PostToolUse continue:false → tool-boundary
+    r.handleMessage({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tu-acc-1', content: 'ok' }] } });
+    r.handleMessage({
+      type: 'control_request',
+      request_id: 'hook-post-acc',
+      request: { subtype: 'hook_callback', callback_id: 'post-tool-notice', input: { tool_name: 'Bash', tool_use_id: 'tu-acc-1' } },
+    });
+    r.handleMessage(resultOk);
+    const outcome = await drainP;
+    expect(outcome).toBe('tool-boundary');
+
+    // 旧进程退出
+    await h.manager.awaitRunnerExit(SID1, 1000);
+    expect(h.queues.read(SID1).map((m) => m.id)).toEqual([MSG1, MSG2]);
+
+    // 仍处于排空/暂存状态时调用 resumeSession 应直接忽略
+    await h.manager.resumeSession(SID1, resumePhaseOf(outcome), 'account', { cwd: dir });
+    expect((h.manager as any).runners.has(SID1)).toBe(false);
+
+    // 解除排空（release: false 不提前释放队列），由 resumeSession 统一合并投递
+    h.manager.cancelSessionDrain(SID1, { release: false });
+    expect((h.manager as any).runners.has(SID1)).toBe(false);
+    expect(h.queues.read(SID1).map((m) => m.id)).toEqual([MSG1, MSG2]);
+
+    await h.manager.resumeSession(SID1, resumePhaseOf(outcome), 'account', { cwd: dir });
+    const newRunner = h.runnersBySession.get(SID1)!;
+    expect(newRunner).not.toBe(r);
+    newRunner.handleMessage(initFrame);
+    await new Promise((res) => setTimeout(res, 15));
+
+    // 只发了 1 条合并消息，没有先单独投递 MSG1/MSG2 再发续接消息的重复
+    const userFrames = h.writesBySession.get(SID1)!.filter((w) => w.type === 'user');
+    expect(userFrames).toHaveLength(1);
+    expect(userFrameText(userFrames[0]!)).toBe(
+      '执行账号已切换，从中断处继续。\n\n排队消息一\n\n排空期间消息二',
+    );
+    expect(h.queues.read(SID1)).toEqual([]);
+  });
+
+  it('account 模式 cwd 不存在或缺少 config 时回退记 interrupted stop 并标未读', async () => {
+    const T_NOW = 1_700_000_200_000;
+    const h = makeFakeHarness(dir, { withStops: true, now: () => T_NOW });
+    const missingCwd = path.join(dir, 'no-such-dir');
+    h.configs.set(SID1, CFG);
+
+    // SID1: cwd 不存在；SID2: 缺少 config
+    await h.manager.resumeSession(SID1, 'generating', 'account', { cwd: missingCwd });
+    await h.manager.resumeSession(SID2, 'tool-running', 'account', { cwd: dir });
+
+    for (const sid of [SID1, SID2]) {
+      expect(h.stops!.get(sid)).toEqual({
+        kind: 'interrupted',
+        reason: '切换执行账号后没能自动继续',
+        attempts: 0,
+        state: 'stopped',
+        at: T_NOW,
+      });
+      expect(h.dots.dot(sid)).toBe('unread');
+    }
+  });
+});
+
+describe('单会话切换账号与 resetAll 暂存保留', () => {
+  let dir = '';
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-acct-switch-'));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  function makeMockAccounts(initial?: { mode?: 'switch' | 'parallel'; valid?: string[] }) {
+    let curMode: 'switch' | 'parallel' = initial?.mode ?? 'switch';
+    const valid = new Set(initial?.valid ?? ['default', 'acc-b', 'acc-c']);
+    const pins = new Map<string, { account: string; kind: 'pin' | 'once' }>();
+    const active = 'default';
+    const api: SessionAccounts & {
+      valid: Set<string>;
+      pins: Map<string, { account: string; kind: 'pin' | 'once' }>;
+      setMode: (m: 'switch' | 'parallel') => void;
+      pinOf: (sid: string) => { account: string; kind: 'pin' | 'once' } | null;
+    } = {
+      valid,
+      pins,
+      setMode: (m) => { curMode = m; },
+      resolve: (sid) => {
+        const p = pins.get(sid);
+        if (p && valid.has(p.account)) return { id: p.account, dir: p.account === 'default' ? null : path.join(dir, p.account) };
+        return { id: active, dir: null };
+      },
+      prepare: () => {},
+      bind: () => {},
+      validateTarget: (id) => {
+        if (!valid.has(id)) return { ok: false, code: 404, error: '账号不存在' };
+        return { ok: true, dir: id === 'default' ? null : path.join(dir, id) };
+      },
+      mode: () => curMode,
+      setPin: (sid, account, kind) => {
+        pins.set(sid, { account, kind: curMode === 'parallel' ? 'pin' : kind });
+      },
+      clearPin: (sid) => {
+        pins.delete(sid);
+      },
+      pinOf: (sid) => pins.get(sid) ?? null,
+    };
+    return api;
+  }
+
+  function userFrameText(frame: Json): string {
+    const c = frame?.message?.content;
+    if (typeof c === 'string') return c;
+    if (Array.isArray(c)) return c.map((b: any) => b?.text ?? '').join('');
+    return '';
+  }
+
+  it('正常切换：tool-boundary 停下、切号写 pin、落盘 switchLog、以账号续接文案续跑', async () => {
+    const T_NOW = 1_700_000_500_000;
+    const acc = makeMockAccounts();
+    const events: AccountSwitchEvent[] = [];
+    const h = makeFakeHarness(dir, {
+      accounts: acc,
+      onAccountSwitch: (ev) => events.push(ev),
+      now: () => T_NOW,
+    });
+
+    const { r } = h.startSession(SID1, '干活');
+    // 进入 tool-running
+    r.handleMessage({
+      type: 'assistant',
+      message: { content: [{ type: 'tool_use', id: 'tu-1', name: 'Bash', input: {} }] },
+    });
+
+    const switchP = h.manager.switchSessionAccount(SID1, 'acc-b', { mode: 'once' });
+    await new Promise((res) => setImmediate(res));
+
+    expect(h.manager.pendingAccountSwitch(SID1)).toEqual({ to: 'acc-b', mode: 'once', since: T_NOW });
+    expect(events).toEqual([
+      { sessionId: SID1, state: 'waiting', from: 'default', to: 'acc-b', mode: 'once', phase: 'tool-running' },
+    ]);
+
+    // 排空期间来一条新消息应进 queueStore 暂存
+    h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, isNew: false, text: '补充要求', config: CFG, id: MSG1 });
+    expect(h.queues.read(SID1).map((m) => m.id)).toEqual([MSG1]);
+
+    // 工具完成触发 PostToolUse → tool-boundary
+    r.handleMessage({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tu-1', content: 'ok' }] } });
+    r.handleMessage({
+      type: 'control_request',
+      request_id: 'hook-post-sw',
+      request: { subtype: 'hook_callback', callback_id: 'post-tool-notice', input: { tool_name: 'Bash', tool_use_id: 'tu-1' } },
+    });
+    r.handleMessage(resultOk);
+
+    const res = await switchP;
+    expect(res).toEqual({ ok: true });
+    expect(h.manager.pendingAccountSwitch(SID1)).toBeNull();
+    expect(acc.pinOf(SID1)).toEqual({ account: 'acc-b', kind: 'once' });
+
+    // 新 runner 用 acc-b 启动并发送账号续接文案（含暂存消息）
+    const newRunner = h.runnersBySession.get(SID1)!;
+    expect(newRunner).not.toBe(r);
+    expect(newRunner.accountId).toBe('acc-b');
+    newRunner.handleMessage(initFrame);
+    await new Promise((res2) => setTimeout(res2, 15));
+
+    const userFrames = h.writesBySession.get(SID1)!.filter((w) => w.type === 'user');
+    expect(userFrames).toHaveLength(1);
+    expect(userFrameText(userFrames[0]!)).toBe('执行账号已切换，从中断处继续。\n\n补充要求');
+    expect(h.queues.read(SID1)).toEqual([]);
+
+    // 事件与落盘日志
+    expect(events).toEqual([
+      { sessionId: SID1, state: 'waiting', from: 'default', to: 'acc-b', mode: 'once', phase: 'tool-running' },
+      { sessionId: SID1, state: 'done', from: 'default', to: 'acc-b', mode: 'once', forced: false },
+    ]);
+    const log = new AccountSwitchLog(dir);
+    expect(log.read(SID1)).toEqual([
+      { sessionId: SID1, at: T_NOW, from: 'default', to: 'acc-b', mode: 'once', forced: false },
+    ]);
+  });
+
+  it('取消切换：等待阶段 cancelSessionSwitch 返回 409 并放行暂存消息到原账号', async () => {
+    const acc = makeMockAccounts();
+    const events: AccountSwitchEvent[] = [];
+    const h = makeFakeHarness(dir, { accounts: acc, onAccountSwitch: (ev) => events.push(ev) });
+
+    const { r } = h.startSession(SID1, '干活');
+    r.handleMessage({
+      type: 'assistant',
+      message: { content: [{ type: 'tool_use', id: 'tu-c1', name: 'Bash', input: {} }] },
+    });
+
+    const switchP = h.manager.switchSessionAccount(SID1, 'acc-b', { mode: 'pin' });
+    await new Promise((res) => setImmediate(res));
+
+    // 排空期间发消息进暂存
+    h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, isNew: false, text: '取消后应放行', config: CFG, id: MSG1 });
+    expect(h.queues.read(SID1).map((m) => m.id)).toEqual([MSG1]);
+
+    // 取消切换
+    expect(h.manager.cancelSessionSwitch(SID1)).toBe(true);
+    const res = await switchP;
+    expect(res).toMatchObject({ ok: false, code: 409 });
+    expect(acc.pinOf(SID1)).toBeNull();
+    expect(events.map((e) => e.state)).toEqual(['waiting', 'cancelled']);
+
+    // 原进程仍存活，本轮结束后暂存消息放行到原账号
+    r.handleMessage(resultOk);
+    await new Promise((res2) => setTimeout(res2, 20));
+    expect(h.runnersBySession.get(SID1)).toBe(r);
+    const texts = h.writesBySession.get(SID1)!.filter((w) => w.type === 'user').map(userFrameText);
+    expect(texts).toContain('取消后应放行');
+  });
+
+  it('强制切换：等待阶段 forceSessionSwitch 立即强停，按 tool-running 续接并记 forced:true', async () => {
+    const T_NOW = 1_700_000_600_000;
+    const acc = makeMockAccounts();
+    const events: AccountSwitchEvent[] = [];
+    const h = makeFakeHarness(dir, {
+      accounts: acc,
+      onAccountSwitch: (ev) => events.push(ev),
+      now: () => T_NOW,
+    });
+
+    const { r } = h.startSession(SID1, '干活');
+    r.handleMessage({
+      type: 'assistant',
+      message: { content: [{ type: 'tool_use', id: 'tu-f1', name: 'Bash', input: {} }] },
+    });
+
+    const switchP = h.manager.switchSessionAccount(SID1, 'acc-b', { mode: 'pin' });
+    await new Promise((res) => setImmediate(res));
+
+    expect(h.manager.forceSessionSwitch(SID1)).toBe(true);
+    const res = await switchP;
+    expect(res).toEqual({ ok: true });
+    expect(events.at(-1)).toMatchObject({ state: 'done', forced: true });
+
+    const newRunner = h.runnersBySession.get(SID1)!;
+    newRunner.handleMessage(initFrame);
+    await new Promise((res2) => setTimeout(res2, 15));
+    const userFrames = h.writesBySession.get(SID1)!.filter((w) => w.type === 'user');
+    expect(userFrames).toHaveLength(1);
+    expect(userFrameText(userFrames[0]!)).toContain('执行账号已切换，从中断处继续。');
+    expect(userFrameText(userFrames[0]!)).toContain('工具调用');
+
+    const log = new AccountSwitchLog(dir);
+    expect(log.read(SID1)[0]?.forced).toBe(true);
+  });
+
+  it('同账号直接写/改 pin 不排空；并发同会话同 target 复用 Promise、不同 target 返回 409', async () => {
+    const acc = makeMockAccounts();
+    const events: AccountSwitchEvent[] = [];
+    const h = makeFakeHarness(dir, { accounts: acc, onAccountSwitch: (ev) => events.push(ev) });
+
+    const { r } = h.startSession(SID1, '干活');
+    // 同账号 default 直接写 pin，不排空也不发事件
+    const sameRes = await h.manager.switchSessionAccount(SID1, 'default', { mode: 'pin' });
+    expect(sameRes).toEqual({ ok: true });
+    expect(acc.pinOf(SID1)).toEqual({ account: 'default', kind: 'pin' });
+    expect(events).toEqual([]);
+    expect(h.runnersBySession.get(SID1)).toBe(r);
+
+    // 发起到 acc-b 的切换（挂在 tool-running 等待）
+    r.handleMessage({
+      type: 'assistant',
+      message: { content: [{ type: 'tool_use', id: 'tu-cc', name: 'Bash', input: {} }] },
+    });
+    const p1 = h.manager.switchSessionAccount(SID1, 'acc-b', { mode: 'once' });
+    const p2 = h.manager.switchSessionAccount(SID1, 'acc-b', { mode: 'once' });
+    expect(p2).toBe(p1);
+
+    // 不同 target 返回 409
+    const diff = await h.manager.switchSessionAccount(SID1, 'acc-c', { mode: 'once' });
+    expect(diff).toMatchObject({ ok: false, code: 409 });
+
+    // 收尾
+    h.manager.cancelSessionSwitch(SID1);
+    expect(await p1).toMatchObject({ ok: false, code: 409 });
+  });
+
+  it('失败回滚：排空期间目标账号被删返回 410，发射 failed 并保留放行暂存消息', async () => {
+    const acc = makeMockAccounts();
+    const events: AccountSwitchEvent[] = [];
+    const h = makeFakeHarness(dir, { accounts: acc, onAccountSwitch: (ev) => events.push(ev) });
+
+    const { r } = h.startSession(SID1, '干活');
+    r.handleMessage({
+      type: 'assistant',
+      message: { content: [{ type: 'tool_use', id: 'tu-rm', name: 'Bash', input: {} }] },
+    });
+
+    const switchP = h.manager.switchSessionAccount(SID1, 'acc-b', { mode: 'once' });
+    await new Promise((res) => setImmediate(res));
+
+    // 排空期间发消息进暂存，同时删除目标账号
+    h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, isNew: false, text: '别丢这条消息', config: CFG, id: MSG1 });
+    acc.valid.delete('acc-b');
+
+    // 工具结束触发 tool-boundary
+    r.handleMessage({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tu-rm', content: 'ok' }] } });
+    r.handleMessage({
+      type: 'control_request',
+      request_id: 'hook-post-rm',
+      request: { subtype: 'hook_callback', callback_id: 'post-tool-notice', input: { tool_name: 'Bash', tool_use_id: 'tu-rm' } },
+    });
+    r.handleMessage(resultOk);
+
+    const res = await switchP;
+    expect(res).toMatchObject({ ok: false, code: 410 });
+    expect(events.map((e) => e.state)).toEqual(['waiting', 'failed']);
+    expect(acc.pinOf(SID1)).toBeNull();
+
+    // 暂存消息已放行到原账号（没丢失）
+    await new Promise((res2) => setTimeout(res2, 20));
+    const texts = h.writesBySession.get(SID1)!.filter((w) => w.type === 'user').map(userFrameText);
+    expect(texts).toContain('别丢这条消息');
+  });
+
+  it('waiting-user 切换：停旧进程写 pin 但不续跑，避免重复一轮', async () => {
+    const acc = makeMockAccounts();
+    const h = makeFakeHarness(dir, { accounts: acc });
+
+    const { r } = h.startSession(SID1, '问我');
+    r.handleMessage({
+      type: 'control_request',
+      request_id: 'req-ask-sw',
+      request: {
+        subtype: 'can_use_tool',
+        tool_name: 'AskUserQuestion',
+        tool_use_id: 'tu-ask-sw',
+        input: { questions: [{ question: '继续？', header: '确认', options: [{ label: '是', description: '继续' }], multiSelect: false }] },
+      },
+    });
+    expect(r.phase).toBe('waiting-user');
+
+    const res = await h.manager.switchSessionAccount(SID1, 'acc-b', { mode: 'pin' });
+    expect(res).toEqual({ ok: true });
+    expect(acc.pinOf(SID1)).toEqual({ account: 'acc-b', kind: 'pin' });
+    // 旧进程已退出，且没有拉起新进程发续接消息
+    expect((h.manager as any).runners.has(SID1)).toBe(false);
+  });
+
+  it('会话不存在返回 404，目标账号不存在返回 404', async () => {
+    const acc = makeMockAccounts();
+    const h = makeFakeHarness(dir, { accounts: acc, findCwd: async () => null });
+
+    expect(await h.manager.switchSessionAccount(SID1, 'no-acc', { mode: 'once' })).toMatchObject({ ok: false, code: 404 });
+    expect(await h.manager.switchSessionAccount(SID1, 'acc-b', { mode: 'once' })).toMatchObject({ ok: false, code: 404 });
+  });
+
+  it('回合已答完、还在等后台任务时：安全点切换等任务跑完再切，不提前杀掉进程', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    const acc = makeMockAccounts();
+    const h = makeFakeHarness(dir, { accounts: acc });
+    const { r } = h.startSession(SID1, '后台跑个任务');
+    r.handleMessage({ type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_id: 't1', task_type: 'local_agent' }] });
+    r.handleMessage(resultOk);
+    expect(r.status).toBe('running');
+
+    let settled = false;
+    const switchP = h.manager.switchSessionAccount(SID1, 'acc-b', { mode: 'once' });
+    void switchP.then(() => { settled = true; });
+    await new Promise((res) => setImmediate(res));
+
+    // 超过 generating 宽限期也不强停：仍在等后台任务
+    vi.advanceTimersByTime(25_000);
+    await new Promise((res) => setImmediate(res));
+    expect(settled).toBe(false);
+    expect((h.manager as any).runners.get(SID1)).toBe(r);
+    expect(acc.pinOf(SID1)).toBeNull();
+
+    // 任务结束 → CLI 续轮处理通知 → 这一轮结束才是安全点
+    r.handleMessage({ type: 'system', subtype: 'task_notification', task_id: 't1' });
+    r.handleMessage(resultOk);
+    vi.useRealTimers();
+    expect(await switchP).toEqual({ ok: true });
+    expect(acc.pinOf(SID1)).toEqual({ account: 'acc-b', kind: 'once' });
+  });
+
+  it('因额度用尽停下的会话：切换账号后立即重试原消息', async () => {
+    const acc = makeMockAccounts();
+    const h = makeFakeHarness(dir, { accounts: acc, withStops: true });
+    const { r } = h.startSession(SID1, '只回复 ok');
+    r.handleMessage(resultOk);
+    expect(r.status).not.toBe('running');
+    h.stops!.set(SID1, { kind: 'rate_limit', reason: '已达额度上限', attempts: 0, state: 'waiting', retryAt: Date.now() + 3_600_000, cwd: dir, at: Date.now() });
+
+    expect(await h.manager.switchSessionAccount(SID1, 'acc-b', { mode: 'once' })).toEqual({ ok: true });
+    await new Promise((res) => setTimeout(res, 15));
+    const next = h.runnersBySession.get(SID1)!;
+    expect(next).not.toBe(r);
+    next.handleMessage(initFrame);
+    await new Promise((res) => setTimeout(res, 15));
+    expect(h.writesBySession.get(SID1)!.filter((w) => w.type === 'user')).toHaveLength(1);
+    expect(h.stops!.get(SID1)?.state).toBe('retrying');
+  });
+
+  it('resetAll 与 stopAccounts 不再删除压缩暂存消息', async () => {
+    const acc = makeMockAccounts();
+    const h = makeFakeHarness(dir, { accounts: acc });
+
+    const { r: r1 } = h.startSession(SID1, 's1');
+    acc.setPin!(SID2, 'acc-b', 'pin');
+    const { r: r2 } = h.startSession(SID2, 's2');
+    // 在 queueStore 写入压缩暂存消息并在 compactFlows 登记
+    h.queues.write(SID1, [{ id: MSG1, text: '压缩暂存1', mode: 'next', state: 'held', heldReason: 'compact', createdAt: 1 }]);
+    h.queues.write(SID2, [{ id: MSG2, text: '压缩暂存2', mode: 'next', state: 'held', heldReason: 'compact', createdAt: 2 }]);
+    (h.manager as any).compactFlows.set(SID1, { held: [{ id: MSG1, text: '压缩暂存1', mode: 'next' }] });
+    (h.manager as any).compactFlows.set(SID2, { held: [{ id: MSG2, text: '压缩暂存2', mode: 'next' }] });
+
+    await h.manager.stopAccounts((a) => a === r1.accountId, 1000);
+    expect(h.queues.read(SID1).map((m) => m.id)).toEqual([MSG1]);
+
+    // 重新登记并测 resetAll
+    expect(r2.alive).toBe(true);
+    await h.manager.resetAll(1000);
+    expect(h.queues.read(SID2).map((m) => m.id)).toEqual([MSG2]);
   });
 });

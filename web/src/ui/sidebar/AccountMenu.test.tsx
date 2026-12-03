@@ -593,7 +593,8 @@ describe('并行模式', () => {
       id: 's1', cwd: 'F:/p', title: '修 bug', lastActiveAt: Date.now(), pinned: null, dot: null, account: '工作',
     } as unknown as SessionSummary;
     const noop = () => {};
-    mount(<SessionRow session={s} active={false} now={Date.now()} workspaceLabel="p" onSelect={noop} onTogglePin={noop} onDelete={noop} />);
+    const account = { parallel: true, active: '工作', options: [], labelOf: (id: string) => id, onPick: noop, onUnpin: noop };
+    mount(<SessionRow session={s} active={false} now={Date.now()} workspaceLabel="p" onSelect={noop} onTogglePin={noop} onDelete={noop} account={account} />);
     const row = document.querySelector('.cz-sidebar__row')!;
     expect(row.classList.contains('has-sub')).toBe(true);
     expect(row.querySelector('.cz-sidebar__row-sub')?.textContent).toBe('p · 工作');

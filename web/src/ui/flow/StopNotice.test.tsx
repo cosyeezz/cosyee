@@ -189,3 +189,21 @@ describe('StopNotice', () => {
     expect(host!.textContent).toContain('请求异常中断 · 5 分 0 秒后自动重试（第 1 次）');
   });
 });
+
+describe('StopNotice 额度用尽时一键切换账号', () => {
+  const stop: StopInfo = { kind: 'rate_limit', reason: 'limit', attempts: 0, state: 'stopped', at: Date.now() };
+
+  it('有建议账号：多一个「切到 X 继续」按钮，点击回调', async () => {
+    const onClick = vi.fn();
+    await mount({ stop, onRetryNow: vi.fn(), switchAccount: { label: '切到 团队 Pro 继续（余 64%）', onClick } });
+    const btn = buttons().find((b) => b.textContent === '切到 团队 Pro 继续（余 64%）')!;
+    expect(btn).toBeTruthy();
+    await click(btn);
+    expect(onClick).toHaveBeenCalledTimes(1);
+  });
+
+  it('不是额度用尽：不显示切换按钮', async () => {
+    await mount({ stop: { ...stop, kind: 'fatal' }, onRetryNow: vi.fn(), switchAccount: { label: '切到 团队 Pro 继续', onClick: vi.fn() } });
+    expect(buttons().some((b) => b.textContent?.startsWith('切到'))).toBe(false);
+  });
+});

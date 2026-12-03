@@ -250,6 +250,17 @@ export function uncachedCost(table: PriceTable, u: RequestUsage): number | null 
   return ((u.input + u.create + u.read) * t.input + u.output * t.output) / M;
 }
 
+/**
+ * 换到另一个账号后，现有上下文要按缓存写入价重新写一遍缓存的估算花费（美元）。
+ * 跨组织换号时原缓存一定失效，下一次请求整段上下文都按写入价计费；模型不在价格表里返回 null。
+ */
+export function recacheCost(table: PriceTable, model: string | null | undefined, tokens: number, ttl: '5m' | '1h' = '5m'): number | null {
+  const mp = findPrice(table, model);
+  if (!mp || !Number.isFinite(tokens) || tokens <= 0) return mp ? 0 : null;
+  const t = effectivePrices(mp, { input: 0, create: tokens, read: 0 });
+  return (tokens * (ttl === '1h' ? t.write1h : t.write5m)) / M;
+}
+
 /** CLI 每轮结束时（result.modelUsage）报告的某个模型的累计用量与花费（本进程启动以来） */
 export interface CliModelCost {
   model: string;

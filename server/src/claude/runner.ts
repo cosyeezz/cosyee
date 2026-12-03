@@ -337,8 +337,17 @@ export function cliPermissionMode(m?: PermissionMode): 'plan' | 'bypassPermissio
 /** 服务优雅关闭时给挂起的待回应请求写回的 deny 文案（不含产品品牌名） */
 export const SHUTDOWN_PROMPT_DENY_MESSAGE = '服务重启，请求已暂停，等待用户在重启后确认。';
 
+/** 排空停止原因：服务计划重启 / 单会话切换执行账号 */
+export type DrainReason = 'account' | 'restart';
+
 /** 服务排空时给模型看的停止/拒绝理由（不含产品品牌名） */
 export const DRAIN_STOP_REASON = '服务即将重启，本轮在此暂停，重启后会自动续接。';
+
+/** 按排空原因映射给模型看的停止/拒绝理由（均不含产品品牌名） */
+export const DRAIN_STOP_REASONS: Record<DrainReason, string> = {
+  restart: DRAIN_STOP_REASON,
+  account: '执行账号即将切换，请在此处停下，切换完成后会自动继续。',
+};
 
 /**
  * 追加到 CLI 系统提示词的路径引用约定（同 axiom2）：模型用 Markdown 链接引用文件，
@@ -553,8 +562,18 @@ export class Runner {
   private _holdForRestart = false;
   /** 排空模式：打开后 PreToolUse 拒绝并停止、PostToolUse 返回停止、onResult 不进入 limbo 续轮 */
   private _draining = false;
+  /** 当前排空原因（决定 PreToolUse / PostToolUse 返回给模型的停止文案） */
+  private _drainReason: DrainReason = 'restart';
   /** 本轮是否已通过排空钩子（PreToolUse / PostToolUse）返回 continue: false */
   private _drainStoppedInTurn = false;
+  /** 执行中通过 send() 进入排队发送路径、尚未收到 started/回显/取消的排队消息 id */
+  private stdinQueued = new Set<string>();
+  /** 仍在 this.chain 中等待写入 stdin 的用户消息取消令牌（按 uuid） */
+  private pendingWrites = new Map<string, { cancelled: boolean }>();
+  /** 已实际写入 CLI stdin、尚未开始/取消的排队消息 id */
+  private stdinWritten = new Set<string>();
+  /** 会话级排空后已从 stdin 撤回并暂存为 held(restart) 的消息 id（防止迟到的 cancelled 帧误删 queueStore） */
+  private reclaimedFromStdin = new Set<string>();
   /** 本进程启动时冻结的自我优化开关（已运行会话不受切换影响，新会话生效） */
   private evolveEnabled = true;
   private localAnnounced: Announced | null = null;
@@ -629,6 +648,11 @@ export class Runner {
     return this.proc !== null && !this.closed && !this.intentional;
   }
 
+  /** 进程是否已退出或尚未启动 */
+  get exited(): boolean {
+    return !this.proc || this.closed;
+  }
+
   get pid(): number | undefined {
     return this.proc?.pid;
   }
@@ -643,25 +667,80 @@ export class Runner {
     this._holdForRestart = enabled;
   }
 
+  /** 本轮已答完、正在等后台任务结果（limbo 且有等结果类任务） */
+  get awaitingBackground(): boolean {
+    return this.limbo && this.awaitedTaskCount() > 0;
+  }
+
   /** 是否处于排空模式 */
   get draining(): boolean {
     return this._draining;
   }
 
-  /** 开关排空模式（供服务排空阶段调用）：若已处于 limbo 等续轮，立即结束本轮不再续轮 */
-  setDraining(enabled: boolean): void {
+  /** 开关排空模式（供服务排空或单会话切换账号排空调用）：若已处于 limbo 等续轮，立即结束本轮不再续轮 */
+  setDraining(enabled: boolean, reason: DrainReason = 'restart'): void {
     this._draining = enabled;
     if (!enabled) {
       this._drainStoppedInTurn = false;
-    } else if (this.limbo) {
-      this.finishTurn();
+      this._drainReason = 'restart';
+    } else {
+      this._drainReason = reason;
+      // 切换账号且还在等后台任务结果：继续等任务跑完，不提前收尾
+      if (this.limbo && !(reason === 'account' && this.awaitedTaskCount() > 0)) {
+        this.finishTurn();
+      }
     }
   }
 
   /** 清除内存队列中因排空暂存的 held(restart) 条目（排空取消、准备放行投递前调用） */
   clearHeldForRestart(): void {
+    this.reclaimedFromStdin.clear();
     if (!this.queue.some((q) => q.held === 'restart')) return;
     this.setQueue(this.queue.filter((q) => q.held !== 'restart'));
+  }
+
+  /**
+   * 会话级排空开始时调用：把执行中已写入（或正排队写入）stdin 但尚未被 CLI 开始执行的排队消息（next / later）
+   * 立即撤回到 queueStore（held/restart）并对已写入 stdin 的消息发 cancel_async_message，
+   * 避免钩子停下后 CLI 立刻把它们当成新一轮执行，也避免切进程后丢失或重放。
+   */
+  reclaimStdinQueued(): QueueItem[] {
+    if (this.stdinQueued.size === 0) return [];
+    const reclaimed: QueueItem[] = [];
+    const nextQueue: QueueItem[] = [];
+    for (const item of this.queue) {
+      if (!item.held && this.stdinQueued.has(item.id)) {
+        this.stdinQueued.delete(item.id);
+        this.reclaimedFromStdin.add(item.id);
+        this.queueStore?.upsert(this.sessionId, {
+          id: item.id,
+          text: item.text,
+          mode: item.mode,
+          createdAt: item.at,
+          state: 'held',
+          heldReason: 'restart',
+        });
+        const heldItem: QueueItem = { ...item, held: 'restart' };
+        reclaimed.push(heldItem);
+        nextQueue.push(heldItem);
+        const pending = this.pendingWrites.get(item.id);
+        if (pending) {
+          // 尚未真正写到 stdin：直接取消待写任务，不再发给 CLI
+          pending.cancelled = true;
+          this.pendingWrites.delete(item.id);
+        } else if (this.stdinWritten.delete(item.id) && this.alive) {
+          // 已写入 stdin：立即发 cancel_async_message 阻止 CLI 在钩子停下后继续执行
+          this.control.request('cancel_async_message', { message_uuid: item.id }).catch(() => {});
+        }
+      } else {
+        nextQueue.push(item);
+      }
+    }
+    this.stdinQueued.clear();
+    if (reclaimed.length > 0) {
+      this.setQueue(nextQueue);
+    }
+    return reclaimed;
   }
 
   /** 本进程当前已生效的工具 / 子代理快照 id（启动时读取，实时生效推送后由 manager 更新） */
@@ -1229,6 +1308,7 @@ export class Runner {
           createdAt: at,
           state: 'pending',
         });
+        this.stdinQueued.add(uuid);
       }
       this.upsertQueueItem({ id: uuid, text, mode: m, at });
       this.queueWrite(wire, config, uuid, m);
@@ -1270,15 +1350,23 @@ export class Runner {
 
   /** priority 缺省表示开轮消息（CLI 视同 next）；排队的消息显式带上 */
   private queueWrite(text: string, config: SessionConfig, uuid: string, priority?: QueueMode): void {
+    const token = { cancelled: false };
+    this.pendingWrites.set(uuid, token);
     this.chain = this.chain
       .then(async () => {
-        if (!this.alive) return;
+        if (token.cancelled || !this.alive) return;
         await this.applyConfig(config);
+        if (token.cancelled || !this.alive) return;
         const frame: Json = { type: 'user', uuid, message: { role: 'user', content: [{ type: 'text', text }] } };
         if (priority) frame.priority = priority;
         this.writeLine(frame);
+        if (this.pendingWrites.get(uuid) === token) this.pendingWrites.delete(uuid);
+        if (priority) this.stdinWritten.add(uuid);
       })
-      .catch((e) => console.warn(`[runner ${this.sessionId.slice(0, 8)}] 发送失败:`, e instanceof Error ? e.message : e));
+      .catch((e) => console.warn(`[runner ${this.sessionId.slice(0, 8)}] 发送失败:`, e instanceof Error ? e.message : e))
+      .finally(() => {
+        if (this.pendingWrites.get(uuid) === token) this.pendingWrites.delete(uuid);
+      });
   }
 
   /**
@@ -1394,6 +1482,9 @@ export class Runner {
    * 另一个到时记录已不在，直接忽略（steering 是回显先于 started，later / send_now 是 started 先于回显）。
    */
   private startQueued(id: string): void {
+    this.stdinQueued.delete(id);
+    this.stdinWritten.delete(id);
+    this.reclaimedFromStdin.delete(id);
     // 先把持久化状态标为 started，再触发 takeQueued -> onQueue，保证前端快照立即移出
     this.queueStore?.updateState(this.sessionId, id, 'started');
     const item = this.takeQueued(id);
@@ -1409,6 +1500,8 @@ export class Runner {
 
   /** 排队的消息没有开始就结束了（撤回 / 作废 / 拒绝）。若正等它续轮、已无别的可等，收尾本轮 */
   private dropQueued(id: string): void {
+    this.stdinQueued.delete(id);
+    this.stdinWritten.delete(id);
     if (!this.takeQueued(id)) return;
     if (this.limbo && !this.queue.some((q) => !q.held) && this.injected.size === 0 && this.awaitedTaskCount() === 0 && !this.awaitingDelegates()) this.finishTurn();
   }
@@ -1423,10 +1516,20 @@ export class Runner {
         this.startInjected(id);
         break;
       case 'completed':
+        // 即使消息已因 started 移出内存队列，收到 completed 时也要从磁盘队列删除
+        this.queueStore?.remove(this.sessionId, id);
+        this.dropQueued(id);
+        this.dropInjected(id);
+        break;
       case 'cancelled':
       case 'discarded':
       case 'refused':
-        // 即使消息已因 started 移出内存队列，收到 completed/cancelled 时也要从磁盘队列删除
+        // 会话级排空已撤回并转存为 held(restart) 的消息，忽略迟到的取消帧以免删掉 queueStore
+        if (this.reclaimedFromStdin.delete(id)) {
+          this.stdinQueued.delete(id);
+          break;
+        }
+        // 即使消息已因 started 移出内存队列，收到 cancelled 时也要从磁盘队列删除
         this.queueStore?.remove(this.sessionId, id);
         this.dropQueued(id);
         this.dropInjected(id);
@@ -1650,13 +1753,14 @@ export class Runner {
     try {
       if (this._draining) {
         this._drainStoppedInTurn = true;
+        const stopReason = DRAIN_STOP_REASONS[this._drainReason];
         response = {
           continue: false,
-          stopReason: DRAIN_STOP_REASON,
+          stopReason,
           hookSpecificOutput: {
             hookEventName: 'PreToolUse',
             permissionDecision: 'deny',
-            permissionDecisionReason: DRAIN_STOP_REASON,
+            permissionDecisionReason: stopReason,
           },
         };
       } else {
@@ -1722,7 +1826,7 @@ export class Runner {
           response = {
             ...response,
             continue: false,
-            stopReason: DRAIN_STOP_REASON,
+            stopReason: DRAIN_STOP_REASONS[this._drainReason],
           };
         }
       }
@@ -1933,6 +2037,10 @@ export class Runner {
         this.turnCompactRequested = false;
         this.advisor?.cancelRequest();
         this.queueStore?.removeWhere(this.sessionId, (m) => m.state !== 'held' || m.heldReason !== 'restart');
+        this.stdinQueued.clear();
+        this.stdinWritten.clear();
+        for (const t of this.pendingWrites.values()) t.cancelled = true;
+        this.pendingWrites.clear();
         this.setQueue(this.queue.filter((q) => q.held === 'restart'));
         this.injected.clear();
         // 中断的 result 已经到过、却因为还有排队消息 / 任务在等续轮：回退后不会有续轮了
@@ -2273,7 +2381,8 @@ export class Runner {
       }
     }
     // 排空期间不进入 limbo（不开续轮：排队消息、委派通知、后台任务留待重启后投递）
-    if (this._draining) {
+    // 例外：切换账号时还有等结果的后台任务（如后台命令）——照常进 limbo 等它跑完，安全点不能把它杀掉
+    if (this._draining && !(this._drainReason === 'account' && this.awaitedTaskCount() > 0)) {
       this.finishTurn();
       return;
     }
@@ -2483,6 +2592,11 @@ export class Runner {
     this.turnCompactRequested = false;
     this.turnInterrupted = false;
     this._drainStoppedInTurn = false;
+    this.stdinQueued.clear();
+    this.stdinWritten.clear();
+    for (const t of this.pendingWrites.values()) t.cancelled = true;
+    this.pendingWrites.clear();
+    this.reclaimedFromStdin.clear();
 
     if (this.intentional) {
       // 空闲回收 / 中断超时被杀 / 关闭：对前端表现为"空闲、可用 --resume 续聊"，不报 exited

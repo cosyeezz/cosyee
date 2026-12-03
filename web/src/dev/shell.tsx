@@ -1,14 +1,15 @@
 // 外壳调试页：http://127.0.0.1:5173/?dev=shell
 import { useMemo, useState } from 'react';
 import { BUILTIN_PRICES, DEFAULT_SUBAGENTS } from '@cosyee/shared';
-import type { CachePoint, CompactMark, ContextUsage, DelegateJobInfo, DelegateModelList, DeletedSession, SessionSummary, SkillMode, SubagentConfig, SubagentCost, SubagentRun, SubagentState, SubagentTypeInfo, Turn, Workspace } from '@cosyee/shared';
+import type { CachePoint, CompactMark, ContextUsage, DelegateJobInfo, DelegateModelList, DeletedSession, SessionSummary, SkillMode, SubagentConfig, SubagentCost, SubagentRun, SubagentState, SubagentTypeInfo, Turn, UsageInfo, Workspace } from '@cosyee/shared';
 import { AppShell } from '../ui/layout/AppShell';
 import { NARROW_QUERY, useMediaQuery } from '../ui/layout/useMediaQuery';
 import { PinnedRail } from '../ui/sidebar/PinnedRail';
 import { Sidebar } from '../ui/sidebar/Sidebar';
 import { SessionDetailContext } from '../ui/sidebar/sessionDetail';
 import { WorkspaceMenu } from '../ui/sidebar/WorkspaceMenu';
-import { SessionHeader } from '../ui/header/SessionHeader';
+import { SessionHeader, type HeaderAccountMark } from '../ui/header/SessionHeader';
+import { SwitchAccountDialog } from '../ui/header/SwitchAccountDialog';
 import { ContextPanel } from '../ui/context/ContextPanel';
 import { ChartRail } from '../ui/context/ChartRail';
 import { SubagentOverlay } from '../ui/flow/SubagentOverlay';
@@ -455,6 +456,20 @@ const devTools = [
   'CustomProbe',
 ];
 
+
+// 会话行账号演示（?acct=pin | once | switching | parallel）：把模拟数据里的账号名换成账号 id，行上才显示「团队 Pro · 固定」等
+const DEV_ACCT_Q = new URLSearchParams(location.search).get('acct');
+const DEV_ACCT_IDS: Record<string, string> = { 个人: 'a', 工作: 'b' };
+function withDevAcct(s: SessionSummary): SessionSummary {
+  if (!DEV_ACCT_Q || !s.account || !DEV_ACCT_IDS[s.account]) return s;
+  return {
+    ...s,
+    account: DEV_ACCT_IDS[s.account],
+    accountPin: s.id === 's1' && (DEV_ACCT_Q === 'pin' || DEV_ACCT_Q === 'once') ? DEV_ACCT_Q : s.accountPin,
+    accountSwitching: s.id === 's1' && DEV_ACCT_Q === 'switching' ? { to: 'c', mode: 'once', since: Date.now() } : s.accountSwitching,
+  };
+}
+
 export default function ShellDev() {
   const narrow = useMediaQuery(NARROW_QUERY);
   const [drawer, setDrawer] = useState<'left' | 'right' | null>(null);
@@ -466,7 +481,7 @@ export default function ShellDev() {
   const [sessionsByWs, setSessionsByWs] = useState<Record<string, SessionSummary[]>>(() => ({
     [mockWorkspaces[0].path]: mockSessionsFor(mockWorkspaces[0].path),
   }));
-  const [pins, setPins] = useState<SessionSummary[]>(mockPinned);
+  const [pins, setPins] = useState<SessionSummary[]>(() => mockPinned().map(withDevAcct));
   const [deleted, setDeleted] = useState<DeletedSession[]>(mockDeleted);
   const [currentId, setCurrentId] = useState<string | null>('s1');
   const [collapsed, setCollapsed] = useState(false);
@@ -481,7 +496,7 @@ export default function ShellDev() {
   const sessions = sessionsByWs[currentWs] ?? mockSessionsFor(currentWs);
   // 侧栏按工作空间分组，所以给它所有工作空间的会话
   const allSessions = useMemo(
-    () => workspaces.flatMap((w) => sessionsByWs[w.path] ?? mockSessionsFor(w.path)),
+    () => workspaces.flatMap((w) => sessionsByWs[w.path] ?? mockSessionsFor(w.path)).map(withDevAcct),
     [workspaces, sessionsByWs],
   );
   const current = useMemo(
@@ -551,6 +566,38 @@ export default function ShellDev() {
     selectWorkspace(ws.path);
   };
 
+  // 标题栏账号标记演示：?acct=pin | once | switching
+  const devAcctMode = new URLSearchParams(location.search).get('acct');
+  const [devAcct, setDevAcct] = useState('b');
+  const DEV_ACCTS: Record<string, string> = { a: '个人 Max', b: '团队 Pro', c: '工作账号', d: '备用' };
+  const devAccount: HeaderAccountMark = {
+    label: DEV_ACCTS[devAcct] ?? devAcct,
+    pin: devAcctMode === 'pin' ? 'pin' : devAcctMode === 'once' ? 'once' : null,
+    switching: devAcctMode === 'switching' ? '工作账号' : null,
+  };
+  const devRowAccount = {
+    parallel: devAcctMode === 'parallel',
+    active: devAcct,
+    labelOf: (id: string) => DEV_ACCTS[id] ?? id,
+    options: [
+      { id: 'a', label: '个人 Max', remainPct: 3 },
+      { id: 'b', label: '团队 Pro', remainPct: 64 },
+      { id: 'c', label: '工作账号', remainPct: 90 },
+      { id: 'd', label: '备用', remainPct: null, disabled: true, note: '未登录' },
+    ],
+    onPick: (_s: SessionSummary, id: string) => setDevSwitch(id),
+    onUnpin: () => {},
+  };
+  // 切换确认框演示：?swdlg=1 | low | running（打开时预选「个人 Max」）；在菜单里选账号也会打开
+  const devSwdlg = new URLSearchParams(location.search).get('swdlg');
+  const [devSwitch, setDevSwitch] = useState<string | null>(devSwdlg ? (devSwdlg === 'low' ? 'a' : 'c') : null);
+  const devQuota = (used5h: number, usedWeek: number): UsageInfo => ({
+    at: Date.now(),
+    limits: [
+      { kind: 'session', percent: used5h, severity: used5h >= 90 ? 'critical' : used5h >= 70 ? 'warning' : 'normal', resetsAt: Date.now() + 2.2 * 3600_000 },
+      { kind: 'weekly', percent: usedWeek, severity: usedWeek >= 90 ? 'critical' : usedWeek >= 70 ? 'warning' : 'normal', resetsAt: Date.now() + 3.5 * 86400_000 },
+    ],
+  });
   const rename = (title: string) => {
     if (!currentId) return;
     updateSessions((l) => l.map((s) => (s.id === currentId ? { ...s, title } : s)));
@@ -609,6 +656,7 @@ export default function ShellDev() {
           onSelectSession={selectSession}
           onTogglePin={togglePin}
           onDeleteSession={deleteSession}
+          rowAccount={devRowAccount}
           onRestoreSession={restoreSession}
           onPurgeSession={purgeSession}
           onDeleteSessions={(_cwd, ids) => {
@@ -628,9 +676,28 @@ export default function ShellDev() {
           branch={mockNonGitPaths.includes(currentWs) ? null : 'main'}
           session={current}
           onRename={rename}
+          account={devAccount}
         />
       }
-      main={
+      main={<>{devSwitch && (
+        <SwitchAccountDialog
+          from={{ id: devAcct, label: devAccount.label }}
+          targets={[
+            { id: 'a', label: '个人 Max', quota: devQuota(97, 61) },
+            { id: 'c', label: '工作账号', quota: devQuota(10, 34) },
+            { id: 'e', label: 'API Key（按量）', quota: null },
+            { id: 'd', label: '备用', disabled: true, note: '未登录' },
+          ].filter((t) => t.id !== devAcct)}
+          initial={devSwitch}
+          modeChoice
+          running={devSwdlg === 'running' || devSwdlg === 'low'}
+          contextTokens={128_400}
+          recacheUsd={0.4815}
+          onConfirm={async (id) => { await new Promise((r) => setTimeout(r, 600)); setDevAcct(id); }}
+          onClose={() => setDevSwitch(null)}
+        />
+      )}
+      {
         <div style={{ flex: 1, position: 'relative', display: 'grid', placeItems: 'center', color: 'var(--text-3)', fontSize: 'var(--fs-sm)', container: 'cz-main / inline-size' }}>
           <PinnedRail
             open={collapsed && !narrow}
@@ -687,7 +754,7 @@ export default function ShellDev() {
             </div>
           </div>
         </div>
-      }
+      }</>}
       context={
         <ContextPanel
           usage={usage}

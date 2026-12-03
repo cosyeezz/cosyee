@@ -1,9 +1,10 @@
-// 会话标题区：标题（点击原地改名），下面一行是 git 分支与工作目录（点击复制；工作目录后面是
+// 会话标题区：标题（点击原地改名）+ 账号标记，下面一行是 git 分支与工作目录（点击复制；工作目录后面是
 // 内置终端开关，悬停时行尾出现「在文件管理器显示」）。
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { SessionSummary } from '@cosyee/shared';
 import { Icon } from '../icons/Icon';
 import { CopyButton, PathActions } from '../files/PathActions';
+import { Badge, StatusDot } from '../kit';
 import { SessionCardProvider, useSessionCardTarget, type SessionCardTarget } from '../sidebar/SessionCard';
 import './SessionHeader.css';
 
@@ -20,9 +21,23 @@ export interface SessionHeaderProps {
   /** 内置终端面板是否打开（传入 onToggleTerminal 时在工作目录旁显示应用内终端按钮） */
   terminalOpen?: boolean;
   onToggleTerminal?: () => void;
+  /** 会话执行账号标记（单独指定 / 切换中）；不传或跟随全局时不显示 */
+  account?: HeaderAccountMark | null;
 }
 
-export function SessionHeader({ title, cwd, branch, session, onRename, terminalOpen = false, onToggleTerminal }: SessionHeaderProps) {
+/** 标题后的账号标记数据 */
+export interface HeaderAccountMark {
+  /** 会话当前执行账号的显示名 */
+  label: string;
+  /** 会话账号是否被单独指定：pin = 固定，once = 单次（全局一变就跟随全局） */
+  pin?: 'pin' | 'once' | null;
+  /** 正在等待安全点切换到的账号显示名 */
+  switching?: string | null;
+  /** 并行模式：悬浮卡片常显账号名 */
+  parallel?: boolean;
+}
+
+export function SessionHeader({ title, cwd, branch, session, onRename, terminalOpen = false, onToggleTerminal, account }: SessionHeaderProps) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
@@ -73,12 +88,14 @@ export function SessionHeader({ title, cwd, branch, session, onRename, terminalO
       lastActiveAt: session.lastActiveAt,
       dot: session.dot,
       pinned: session.pinned,
-      account: session.account,
+      // 账号只在并行模式或单独指定时显示，用显示名
+      account: account && (account.parallel || account.pin) ? account.label : null,
+      accountPin: account?.pin ?? null,
       config: session.config,
       lastModel: session.lastModel,
       hint: '点击标题改名',
     };
-  }, [session, editing, title]);
+  }, [session, editing, title, account]);
 
   return (
     <SessionCardProvider placement="below">
@@ -114,6 +131,7 @@ export function SessionHeader({ title, cwd, branch, session, onRename, terminalO
               onClick={startEdit}
             />
           )}
+          {!editing && <AccountMark account={account} />}
         </div>
 
         {/* 分支与工作目录并排在标题下方一行（三行叠放太占高度）。每项是一整块可点的「图标 + 文字」：
@@ -148,6 +166,32 @@ export function SessionHeader({ title, cwd, branch, session, onRename, terminalO
         </div>
       </div>
     </SessionCardProvider>
+  );
+}
+
+/** 标题后的账号标记：等待安全点切换时显示「切换中 → B」，单独指定了账号时显示「B · 固定 / 单次」，跟随全局不显示 */
+function AccountMark({ account }: { account?: HeaderAccountMark | null }) {
+  if (!account) return null;
+  if (account.switching) {
+    return (
+      <Badge variant="accent" className="cz-header__acct is-switching" title={`等待安全点后切换到 ${account.switching}`}>
+        <StatusDot tone="accent" className="cz-header__acct-dot" />
+        <span className="cz-header__acct-text">切换中 → {account.switching}</span>
+        <span className="cz-header__acct-short">切换中</span>
+      </Badge>
+    );
+  }
+  if (!account.pin) return null;
+  const kind = account.pin === 'pin' ? '固定' : '单次';
+  return (
+    <Badge
+      className="cz-header__acct"
+      title={account.pin === 'pin' ? `本会话固定使用 ${account.label}，不随全局账号切换` : `本会话临时使用 ${account.label}，全局账号切换后改为跟随全局`}
+    >
+      <Icon name={account.pin === 'pin' ? 'lock' : 'users'} size={12} />
+      <span className="cz-header__acct-text">{account.label}</span>
+      <span className="cz-header__acct-kind">{kind}</span>
+    </Badge>
   );
 }
 

@@ -6,7 +6,7 @@ import net from 'node:net';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isDelegateBackendId, KIROCLI_NOT_INSTALLED, type ClientMsg, type DelegateAccountGroup, type DelegateBackendId, type PriceTable, type ServerMsg, type SubagentAccountOption } from '@cosyee/shared';
+import { isDelegateBackendId, KIROCLI_NOT_INSTALLED, type ClientMsg, type DelegateAccountGroup, type DelegateBackendId, type PriceTable, type ServerMsg, type SubagentAccountOption, type UsageInfo } from '@cosyee/shared';
 import { WebSocket, WebSocketServer } from 'ws';
 import { AccountProvider } from './account.js';
 import { AgyAccounts } from './accounts/agy.js';
@@ -18,7 +18,7 @@ import { PiAccounts } from './accounts/pi.js';
 import { Accounts, DEFAULT_ID } from './accounts/index.js';
 import { readApiConfig } from './accounts/api-config.js';
 import { setBeforeClaudeEnv } from './claude/bin.js';
-import { Manager } from './claude/manager.js';
+import { Manager, RESUME_STAGGER_MS } from './claude/manager.js';
 import type { RunnerTimings } from './claude/runner.js';
 import { AcpPool, AgyBackend } from './delegate/acp.js';
 import { ClaudeBackend } from './delegate/claudeBackend.js';
@@ -429,12 +429,10 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     repliesOf: (id) => replies.get(id),
     delegateEntries: (id, toolUseId) => delegateRecord.read(id, toolUseId),
     delegateUsages: (id) => delegateRecord.listUsage(id),
-    // 并行模式下会话列表标出账号：正在运行的进程用的账号优先，否则看绑定
-    accountOf: (id) => {
-      if (!accounts || accounts.mode() !== 'parallel') return null;
-      const acc = manager.runnerAccount(id) ?? accounts.boundAccount(id);
-      return acc ? accounts.displayName(acc) : null;
-    },
+    // 两种模式都返回会话实际账号 id（pin ?? 并行绑定 ?? 当前全局账号）
+    accountOf: (id) => (accounts ? accounts.resolve(id).id : null),
+    accountPinOf: (id) => accounts?.pinOf(id)?.kind ?? null,
+    accountSwitchingOf: (id) => manager.pendingAccountSwitch(id),
   });
   // 内置浏览器（agent-browser）与 2FA 共用 <数据目录>/claude-plugin 本地插件目录
   const dataHome = () => (opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome());
@@ -765,6 +763,11 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       bind: (sid, id) => accounts?.bind(sid, id),
       isApi: (id) => accounts?.isApi(id) ?? false,
       isKiro: (id) => accounts?.isKiro(id) ?? false,
+      validateTarget: (id) => accounts?.validateTarget(id) ?? { ok: false, code: 404, error: '账号不存在' },
+      mode: () => accounts?.mode() ?? 'switch',
+      setPin: (sid, id, kind) => accounts?.setPin(sid, id, kind),
+      clearPin: (sid) => accounts?.clearPin(sid),
+      pinOf: (sid) => accounts?.pinOf(sid) ?? null,
     },
     forks: {
       set: (sessionId, cwd, src) => {
@@ -773,6 +776,19 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       },
     },
     replies,
+    suggestAccount: (exclude) => {
+      if (!accounts) return null;
+      const list = accounts.list().list;
+      return suggestAccountFromQuota(
+        exclude,
+        list.map((a) => ({
+          id: a.id,
+          loggedIn: a.loggedIn && accounts!.validateTarget(a.id).ok,
+          isApi: Boolean(a.api || a.kiro || accounts!.isApi(a.id)),
+          usage: usages.get(a.id)?.peek() ?? null,
+        })),
+      );
+    },
   });
   onGlobalChanged = () => manager.onGlobalInjectionChanged();
   const drain = new DrainController({
@@ -875,6 +891,18 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     running: claudeRunning,
     processes: (id) => manager.processCount(id),
     stop: (match) => (match ? manager.stopAccounts(match, 5000) : manager.resetAll(5000)),
+    listSessions: () => manager.listActiveSessions(),
+    drainSession: (id, o) => manager.drainSession(id, o),
+    sessionPhase: (id) => manager.sessionPhase(id),
+    hasPendingPrompt: (id) => manager.hasPendingPrompt(id),
+    awaitRunnerExit: async (id, ms) => {
+      await manager.awaitRunnerExit(id, ms);
+      manager.clearSessionAccountCache(id);
+    },
+    cancelSessionDrain: (id, o) => manager.cancelSessionDrain(id, o),
+    resumeSession: (id, phase, reason, o) => manager.resumeSession(id, phase, reason, o),
+    onAccountSwitch: (ev) => manager.emitAccountSwitch(ev),
+    resumeStaggerMs: RESUME_STAGGER_MS,
     kiroState: (id, dir) => {
       const st = kiro?.accountState(id, dir) ?? { proxy: 'stopped' as const, error: null, credential: 'unknown' as const };
       if (!kirocliCli.installed()) return { ...st, kirocli: false, kirocliReason: KIROCLI_NOT_INSTALLED };
@@ -1483,4 +1511,31 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   };
 
   return { port: actualPort, agentToken, manager, sessions, workspaces, store, pins, trash, stops, evolve, stop };
+}
+
+export interface QuotaSuggestCandidate {
+  id: string;
+  loggedIn: boolean;
+  missing?: boolean;
+  isApi?: boolean;
+  usage: UsageInfo | null;
+}
+
+/** 从候选账号的额度缓存中选出除 exclude 外剩余窗口百分比最多的可用账号（剩余 = 100 - max(已用)） */
+export function suggestAccountFromQuota(
+  exclude: string,
+  candidates: readonly QuotaSuggestCandidate[],
+): { account: string; remainPct: number } | null {
+  let best: { account: string; remainPct: number } | null = null;
+  for (const c of candidates) {
+    if (c.id === exclude || !c.loggedIn || c.missing || c.isApi) continue;
+    if (!c.usage || !c.usage.limits.length) continue;
+    const maxUsed = Math.max(...c.usage.limits.map((l) => l.percent));
+    const remainPct = Math.max(0, Math.min(100, Math.round(100 - maxUsed)));
+    if (remainPct <= 0) continue;
+    if (!best || remainPct > best.remainPct) {
+      best = { account: c.id, remainPct };
+    }
+  }
+  return best;
 }

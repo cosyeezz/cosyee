@@ -1,0 +1,31 @@
+/* 会话行操作菜单 */
+/* 「切换账号」子菜单的一行：名字 · 剩余额度细条 · 百分比 */
+.cz-acctopt { display: inline-flex; align-items: center; gap: var(--sp-2); min-width: 0; }
+.cz-acctopt__name { flex: 1; min-width: 72px; overflow: hidden; text-overflow: ellipsis; }
+.cz-acctopt__bar {
+  flex: none;
+  position: relative;
+  width: 44px;
+  height: 4px;
+  overflow: hidden;
+  border-radius: var(--r-xs);
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+}
+.cz-acctopt__bar > i {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: inherit;
+  background: var(--ok);
+}
+.cz-acctopt.is-warn .cz-acctopt__bar > i { background: var(--warn); }
+.cz-acctopt.is-danger .cz-acctopt__bar > i { background: var(--danger); }
+.cz-acctopt__pct {
+  flex: none;
+  min-width: 48px;
+  text-align: right;
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-3);
+}
+.cz-acctopt.is-danger .cz-acctopt__pct { color: var(--text-2); font-weight: 600; }
+

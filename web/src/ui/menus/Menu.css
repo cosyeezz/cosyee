@@ -109,3 +109,10 @@
 .cz-menu__row.is-checked { background: color-mix(in srgb, var(--text) 11%, transparent); border-radius: 8px; }
 .cz-menu__row.is-checked .cz-menu__label { color: var(--text); }
 .cz-menu__row.is-checked.is-active { background: color-mix(in srgb, var(--text) 15%, transparent); }
+
+/* 行首图标：比文字淡一档，激活 / 选中时跟文字一起提亮；有说明小字时与标题行对齐 */
+.cz-menu__icon { flex: none; align-self: flex-start; margin-top: 2px; color: var(--text-3); transition: color var(--dur-fast) var(--ease); }
+.cz-menu__row.is-active .cz-menu__icon,
+.cz-menu__row.is-checked .cz-menu__icon { color: var(--text-2); }
+.cz-menu__row.is-danger:not(.is-disabled) .cz-menu__label,
+.cz-menu__row.is-danger:not(.is-disabled) .cz-menu__icon { color: var(--danger); }

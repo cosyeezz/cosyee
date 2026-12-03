@@ -124,6 +124,11 @@ export class UsageProvider {
     private readonly now: () => number = Date.now,
   ) {}
 
+  /** 读取当前内存缓存（不触发远端拉取）；无缓存返回 null */
+  peek(): UsageInfo | null {
+    return this.cached?.value ?? null;
+  }
+
   /** 切换账号后调用：清掉缓存与在途请求 */
   reset(): void {
     this.gen++;

@@ -4,7 +4,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { CopyButton } from '../files/PathActions';
-import { Icon } from '../icons/Icon';
+import { Icon, type IconName } from '../icons/Icon';
 import { viewportBounds } from '../layout/viewport';
 import './Menu.css';
 
@@ -12,6 +12,8 @@ export interface MenuItem {
   kind?: 'item';
   key: string;
   label: ReactNode;
+  /** 标签前的图标 */
+  icon?: IconName;
   /** 右侧快捷键文字，如「1」 */
   shortcut?: string;
   /** 标签后的小徽标，如「默认」「推荐」 */
@@ -25,6 +27,8 @@ export interface MenuItem {
   /** 右侧「i」图标的悬停提示 */
   info?: string;
   disabled?: boolean;
+  /** 危险操作（如删除）：文字与图标用红色 */
+  danger?: boolean;
   /** 选中后不关闭菜单（如开关） */
   keepOpen?: boolean;
   /** 有值时行尾显示复制按钮，复制这段文字；点按钮不会选中该项，也不关菜单 */
@@ -282,11 +286,12 @@ function Row({ item, active, onClick }: { item: MenuItem; active: boolean; onCli
   return (
     <div
       ref={ref}
-      className={`cz-menu__row${active ? ' is-active' : ''}${item.disabled ? ' is-disabled' : ''}${item.checked ? ' is-checked' : ''}`}
+      className={`cz-menu__row${active ? ' is-active' : ''}${item.disabled ? ' is-disabled' : ''}${item.checked ? ' is-checked' : ''}${item.danger ? ' is-danger' : ''}`}
       role="menuitem"
       aria-disabled={item.disabled || undefined}
       onClick={(ev) => { ev.stopPropagation(); onClick(); }}
     >
+      {item.icon && <Icon name={item.icon} size={15} className="cz-menu__icon" />}
       <span className="cz-menu__main">
         <span className="cz-menu__label">
           {item.label}

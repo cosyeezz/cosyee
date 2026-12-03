@@ -140,6 +140,33 @@
 }
 .cz-header__term.is-active:hover { background: color-mix(in srgb, var(--accent) 22%, transparent); }
 
+/* ───── 标题行末尾：账号标记 ───── */
+.cz-header__title-row { gap: var(--sp-1); }
+.cz-header__title { flex: 0 1 auto; min-width: 0; }
+
+/* 账号标记：只在会话单独指定了账号或正在切换时出现；名字过长先省略名字，「固定 / 单次」常显 */
+.cz-header__acct {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 40%;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-2);
+}
+.cz-header__acct > .icon { flex: none; color: var(--text-3); }
+.cz-header__acct-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cz-header__acct-kind { flex: none; color: var(--text-3); }
+.cz-header__acct-kind::before { content: "·"; margin-right: 5px; }
+.cz-header__acct.is-switching { color: var(--accent); }
+.cz-header__acct-short { display: none; }
+.cz-header__acct-dot { flex: none; animation: cz-header-breathe 1.6s var(--ease) infinite; }
+@keyframes cz-header-breathe {
+  0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 45%, transparent); }
+  50% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 0%, transparent); }
+}
+@media (prefers-reduced-motion: reduce) { .cz-header__acct-dot { animation: none; } }
+
 /* 窄屏顶栏（AppShell 的两行网格）：标题块拆开，标题留在两侧按钮中间，
    分支 / 工作目录这一行铺满第二行整宽 */
 .cz-shell--narrow .cz-shell__header:has(> .cz-header) { display: contents; }
@@ -161,3 +188,9 @@
   .cz-header .cz-pathact { opacity: 1; width: 30px; }
   .cz-header__term { width: 30px; }
 }
+
+/* 窄屏：标题优先，账号标记只留图标和「固定 / 单次」 */
+.cz-shell--narrow .cz-header__acct > .cz-header__acct-text { display: none; }
+.cz-shell--narrow .cz-header__acct-kind::before { content: none; }
+.cz-shell--narrow .cz-header__acct { max-width: none; flex-shrink: 0; }
+.cz-shell--narrow .cz-header__acct-short { display: inline; }

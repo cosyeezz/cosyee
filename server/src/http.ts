@@ -15,7 +15,7 @@ import type { PiAccounts } from './accounts/pi.js';
 import { type Accounts, RunningError } from './accounts/index.js';
 import type { KiroService } from './kiro/index.js';
 import { forwardToKiro, kiroUpstreamPath, KIRO_TAILNET_PREFIX } from './kiro/forward.js';
-import type { LedgerService } from './ledger/service.js';
+import { buildAccountUsageSegments, type LedgerService } from './ledger/service.js';
 import { browseDir, statFolder, statPicked } from './browse.js';
 import { validateConfig } from './claude/runner.js';
 import type { Manager } from './claude/manager.js';
@@ -107,7 +107,7 @@ export interface HttpDeps {
   /** 价格表（GET /api/pricing、子代理花费用） */
   pricing: { table(): PriceTable };
   /** 订阅用量账本；不传则 /api/ledger/windows 返回空列表且 enabled: false */
-  ledger?: Pick<LedgerService, 'list' | 'detail'>;
+  ledger?: Pick<LedgerService, 'list' | 'detail'> & Partial<Pick<LedgerService, 'sessionRequests'>>;
   /** 在文件管理器里打开文件夹用的 spawn（测试可替换，默认 explorer.exe / open / xdg-open） */
   spawner?: Spawner;
   /** 桌面版访问令牌（见 security.ts）；不设置则不校验 */
@@ -379,6 +379,23 @@ export function createHandler(deps: HttpDeps) {
         throw e;
       }
       return sendJson(res, 200, { ok: true });
+    }
+    if (method === 'POST' && p === '/api/accounts/force-switch') {
+      return sendJson(res, 200, { forced: accounts.forceGlobalSwitch() });
+    }
+    if (method === 'GET' && p === '/api/accounts/quota') {
+      const list = accounts.listAsync ? await accounts.listAsync() : accounts.list();
+      const entries = await Promise.all(
+        list.list.map(async (a): Promise<[string, UsageInfo | null]> => {
+          if (a.api || a.kiro || !a.loggedIn || accounts.isApi(a.id)) return [a.id, null];
+          try {
+            return [a.id, await deps.usage.get(false, null, a.id)];
+          } catch {
+            return [a.id, null];
+          }
+        }),
+      );
+      return sendJson(res, 200, Object.fromEntries(entries));
     }
     if (method === 'POST' && p === '/api/accounts/login') {
       const body = await readJson(req);
@@ -854,26 +871,6 @@ export function createHandler(deps: HttpDeps) {
       const root = await sessionCwd(body.session, body.cwd);
       return sendJson(res, 200, await designInit(root));
     }
-    const m = /^\/api\/design\/([^/]+)$/.exec(p);
-    if (m) {
-      let id: string;
-      try {
-        id = decodeURIComponent(m[1]!);
-      } catch {
-        throw new HttpError(400, '设计 id 不合法');
-      }
-      if (method === 'PUT') {
-        const body = await readJson(req);
-        const root = await sessionCwd(body.session, body.cwd);
-        return sendJson(res, 200, await designPut(root, id, body.design));
-      }
-      if (method === 'DELETE') {
-        const root = await sessionCwd(q.get('session'), q.get('cwd'));
-        return sendJson(res, 200, designDelete(root, id));
-      }
-    }
-    throw new HttpError(404, '未找到');
-  }
     if (method === 'GET' && p === '/api/design/boards') {
       const root = await sessionCwd(q.get('session'), q.get('cwd'));
       return sendJson(res, 200, boardList(root));
@@ -905,6 +902,26 @@ export function createHandler(deps: HttpDeps) {
       const root = await sessionCwd(body.session, body.cwd);
       return sendJson(res, 200, await boardCodegen(root, { id: body.id, data: body.data, name: body.name }));
     }
+    const m = /^\/api\/design\/([^/]+)$/.exec(p);
+    if (m) {
+      let id: string;
+      try {
+        id = decodeURIComponent(m[1]!);
+      } catch {
+        throw new HttpError(400, '设计 id 不合法');
+      }
+      if (method === 'PUT') {
+        const body = await readJson(req);
+        const root = await sessionCwd(body.session, body.cwd);
+        return sendJson(res, 200, await designPut(root, id, body.design));
+      }
+      if (method === 'DELETE') {
+        const root = await sessionCwd(q.get('session'), q.get('cwd'));
+        return sendJson(res, 200, designDelete(root, id));
+      }
+    }
+    throw new HttpError(404, '未找到');
+  }
 
   // 内置浏览器：画面走 WebSocket /api/browser/stream（server.ts），这里是导航 / 视口 / 抓取
   async function browserRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string, browser: BrowserManager): Promise<void> {
@@ -1874,9 +1891,76 @@ export function createHandler(deps: HttpDeps) {
       return sendJsonMaybeGzip(req, res, 200, { items });
     }
 
+    if (method === 'GET' && (m = /^\/api\/sessions\/([^/]+)\/usage\/by-account$/.exec(p))) {
+      const id = decodeURIComponent(m[1]!);
+      if (!isSafe(id)) throw new HttpError(400, '会话 id 不合法');
+      const requests = deps.ledger?.sessionRequests?.(id) ?? [];
+      const switches = deps.manager.accountSwitchLog(id);
+      const segments = buildAccountUsageSegments(requests, switches, deps.pricing.table());
+      return sendJson(res, 200, { segments });
+    }
+
     if (method === 'GET' && (m = /^\/api\/sessions\/([^/]+)\/usage$/.exec(p))) {
       const usage = await deps.sessions.usage(decodeURIComponent(m[1]!), needCwd(q.get('cwd')));
       return sendJsonMaybeGzip(req, res, 200, usage);
+    }
+
+    if (method === 'POST' && (m = /^\/api\/sessions\/([^/]+)\/account$/.exec(p))) {
+      const id = decodeURIComponent(m[1]!);
+      if (!isSafe(id)) throw new HttpError(400, '会话 id 不合法');
+      if (!deps.accounts) throw new HttpError(404, '未找到');
+      const body = await readJson(req);
+      if (typeof body.account !== 'string' || !body.account) throw new HttpError(400, '缺少 account');
+      if (body.mode !== 'once' && body.mode !== 'pin') throw new HttpError(400, 'mode 不合法');
+      const force = body.force === true;
+
+      const pending = deps.manager.pendingAccountSwitch(id);
+      if (pending) {
+        if (pending.to !== body.account) return sendJson(res, 409, { error: '该会话正在切换账号' });
+        if (force) deps.manager.forceSessionSwitch(id);
+        return sendJson(res, 202, { ok: true, pending: true });
+      }
+
+      const check = deps.accounts.validateTarget(body.account);
+      if (!check.ok) return sendJson(res, check.code, { error: check.error });
+
+      const hasSession =
+        deps.manager.listActiveSessions().some((s) => s.id === id) || (await deps.sessions.findCwd(id)) !== null;
+      if (!hasSession) return sendJson(res, 404, { error: '会话不存在' });
+
+      const curAccount = deps.manager.runnerAccount(id) ?? deps.accounts.resolve(id).id;
+      if (curAccount === body.account) {
+        const r = await deps.manager.switchSessionAccount(id, body.account, { mode: body.mode, force });
+        if (!r.ok) return sendJson(res, r.code, { error: r.error });
+        deps.manager.notifySidebar();
+        return sendJson(res, 200, { ok: true });
+      }
+
+      void deps.manager.switchSessionAccount(id, body.account, { mode: body.mode, force }).catch(() => {});
+      return sendJson(res, 202, { ok: true, pending: true });
+    }
+
+    if (method === 'DELETE' && (m = /^\/api\/sessions\/([^/]+)\/account$/.exec(p))) {
+      const id = decodeURIComponent(m[1]!);
+      if (!isSafe(id)) throw new HttpError(400, '会话 id 不合法');
+      const cancelled = deps.manager.cancelSessionSwitch(id);
+      return sendJson(res, 200, { ok: true, cancelled });
+    }
+
+    if (method === 'POST' && (m = /^\/api\/sessions\/([^/]+)\/account\/force$/.exec(p))) {
+      const id = decodeURIComponent(m[1]!);
+      if (!isSafe(id)) throw new HttpError(400, '会话 id 不合法');
+      const forced = deps.manager.forceSessionSwitch(id);
+      return sendJson(res, 200, { ok: true, forced });
+    }
+
+    if (method === 'POST' && (m = /^\/api\/sessions\/([^/]+)\/account\/unpin$/.exec(p))) {
+      const id = decodeURIComponent(m[1]!);
+      if (!isSafe(id)) throw new HttpError(400, '会话 id 不合法');
+      if (!deps.accounts) throw new HttpError(404, '未找到');
+      deps.accounts.clearPin(id);
+      deps.manager.notifySidebar();
+      return sendJson(res, 200, { ok: true });
     }
 
     if (method === 'GET' && p === '/api/pricing') return sendJson(res, 200, deps.pricing.table());

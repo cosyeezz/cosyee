@@ -1,0 +1,37 @@
+/* 账号轨迹：竖向时间线，每段一个账号，段间标出切换方式 */
+.cz-atrail__list { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; }
+.cz-atrail__seg { position: relative; display: flex; flex-direction: column; gap: 2px; padding: 0 0 var(--sp-3) 0; }
+.cz-atrail__seg:last-child { padding-bottom: 0; }
+.cz-atrail__switch {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  align-self: flex-start;
+  margin: 0 0 var(--sp-2) 14px;
+  padding: 1px var(--sp-2);
+  border-radius: var(--r-pill);
+  background: var(--bg-active);
+  font-size: var(--fs-2xs);
+  color: var(--text-2);
+}
+.cz-atrail__switch > svg { color: var(--text-3); }
+.cz-atrail__row { display: grid; grid-template-columns: 8px minmax(0, 1fr) auto; align-items: center; gap: var(--sp-2); font-size: var(--fs-sm); }
+.cz-atrail__dot { width: 8px; height: 8px; border-radius: var(--r-pill); border: 1.5px solid var(--text-3); background: var(--bg); }
+.cz-atrail__seg.is-current .cz-atrail__dot { border-color: var(--ok); background: var(--ok); }
+.cz-atrail__name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+.cz-atrail__cost { font-weight: 600; font-variant-numeric: tabular-nums; color: var(--text); }
+.cz-atrail__meta {
+  display: grid;
+  grid-template-columns: auto auto minmax(24px, 1fr);
+  align-items: center;
+  gap: var(--sp-2);
+  padding-left: calc(8px + var(--sp-2));
+  font-size: var(--fs-2xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-3);
+}
+.cz-atrail__bar { position: relative; height: 3px; overflow: hidden; border-radius: var(--r-xs); background: var(--bg-active); }
+.cz-atrail__bar > i { position: absolute; inset: 0 auto 0 0; border-radius: inherit; background: var(--text-3); }
+.cz-atrail__seg.is-current .cz-atrail__bar > i { background: var(--ok); }
+/* 连接上下两段圆点的竖线 */
+.cz-atrail__rail { position: absolute; left: 3.5px; top: 14px; bottom: 2px; width: 1px; background: var(--border-strong); }

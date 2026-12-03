@@ -12,7 +12,7 @@ import {
   type PiAccountEntry, type PiAccountList, type PiLoginMethod,
 } from '@cosyee/shared';
 import { leavingProps, usePresence } from '../motion/usePresence';
-import { api, ApiError } from '../../core/api';
+import { api, ApiError, socket } from '../../core/api';
 import { BrandIcon } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
 import { AccountCardLayer, AgyCardBody, ClaudeCardBody, CodeBuddyCardBody, CodexCardBody, DshCardBody, PiCardBody, useAccountCard } from './AccountCard';
@@ -152,6 +152,14 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
   /** 切换被执行中的会话拦下：等用户决定是否强制切换 */
   const [confirm, setConfirm] = useState<{ id: string; running: number } | null>(null);
   const [switching, setSwitching] = useState<string | null>(null);
+  /** 全局切换在等执行中的会话到安全点：还剩几个、切到哪个账号 */
+  const [globalWait, setGlobalWait] = useState<{ n: number; to: string | null; forcing: boolean } | null>(null);
+  useEffect(() => socket.on((m) => {
+    if (m.t !== 'account-switch' || m.sessionId !== '*') return;
+    if (m.state === 'waiting' && (m.waiting ?? 0) > 0) {
+      setGlobalWait((g) => ({ n: m.waiting ?? 0, to: m.to ?? null, forcing: g?.forcing ?? false }));
+    } else setGlobalWait(null);
+  }), []);
   const [agySwitching, setAgySwitching] = useState<string | null>(null);
   const [codexSwitching, setCodexSwitching] = useState<string | null>(null);
   const [codebuddySwitching, setCodeBuddySwitching] = useState<string | null>(null);
@@ -770,9 +778,35 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
       </div>
     </div>
   );
+  const waitEntry = globalWait?.to ? list.find((a) => a.id === globalWait.to) : undefined;
+  const waitBar = globalWait && (
+    <div className="cz-sidebar__acct-confirm" role="status">
+      <div className="cz-sidebar__confirm-text">
+        {globalWait.forcing
+          ? `正在停止 ${globalWait.n} 个会话…`
+          : `${globalWait.n} 个会话正在执行，等它们到安全点（工具调用或回复结束）后切到「${waitEntry ? entryTitle(waitEntry) : '新账号'}」。`}
+      </div>
+      {!globalWait.forcing && (
+        <div className="cz-sidebar__confirm-btns">
+          <button
+            type="button"
+            className="cz-sidebar__confirm-btn cz-sidebar__confirm-btn--danger"
+            title="立即中断这些会话当前这一步并切换，可能要重做被中断的工具调用"
+            onClick={() => {
+              setGlobalWait((g) => (g ? { ...g, forcing: true } : g));
+              void api.forceGlobalAccountSwitch().catch((e) => setError(msg(e)));
+            }}
+          >
+            强制停止并切换
+          </button>
+        </div>
+      )}
+    </div>
+  );
   const errorBar = error && <div className="cz-sidebar__acct-note cz-sidebar__acct-note--error">{error}</div>;
   const notice = (
     <>
+      {waitBar}
       {confirmBar}
       {errorBar}
     </>

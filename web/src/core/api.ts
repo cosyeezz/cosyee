@@ -1,7 +1,7 @@
 // 前端访问后端的唯一入口。UI 组件只调用这里的函数；开发阶段可以用 web/src/mock 下的数据代替。
 import type {
   AgyAccountList, BrowserHistoryItem, BrowserMarks, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateAccountGroup, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, AccountMode, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, LedgerBackend, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechSettingsPatch, SpeechSettingsView, SpeechStatus, SpeechTestOptions, SpeechTestResult, SpeechUsageKind, SpeechUsageView, SubagentConfig, SubagentMode, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, UsageInfo, VideoSettings, VideoStatus, Workspace,
-  EvolveApplyInput, EvolveChange, EvolveIssue, EvolveIssueList, EvolveListResult, EvolveReportInput, IssueLayer, IssueStatus, MonitorStats, NetworkFixPrompt, NetworkStatus,
+  EvolveApplyInput, EvolveChange, EvolveIssue, EvolveIssueList, EvolveListResult, EvolveReportInput, IssueLayer, IssueStatus, MonitorStats, NetworkFixPrompt, NetworkStatus, SessionUsageByAccount,
   TailnetAuthKey, TailnetAuthKeyInput, TailnetCredInfo, TailnetCredInput, TailnetDeviceList, TailnetOpResult, TailnetOverview, TailnetPruneResult, TransferRecord, TransferState, TransferTarget,
   DesignApplyResult, DesignBoardData, DesignBoardFile, DesignBoardList, DesignBoardPutResult, DesignCheckResult, DesignCodegenResult, DesignData, DesignOverview, DesignPutResult,
 } from '@cosyee/shared';
@@ -215,6 +215,24 @@ export const api = {
   subagentCosts: (id: string, cwd: string) => req<{ items: SubagentCost[] }>('GET', `/api/sessions/${id}/subagent-costs?${q({ cwd })}`),
   /** 会话 token 用量快照（服务端扫完整记录文件，不受前端 2000 点上限影响） */
   sessionUsage: (id: string, cwd: string) => req<SessionUsage>('GET', `/api/sessions/${id}/usage?${q({ cwd })}`),
+  /** 会话按账号分段的用量与成本（含账号切换事件） */
+  sessionUsageByAccount: (id: string) => req<SessionUsageByAccount>('GET', `/api/sessions/${encodeURIComponent(id)}/usage/by-account`),
+  /** 单会话切换执行账号（立即返回 202 pending 或同账号 200；冲突 409 / 不存在 404） */
+  switchSessionAccount: (id: string, account: string, mode: 'once' | 'pin', force = false) =>
+    reqDetailed<{ ok: true; pending?: boolean }>('POST', `/api/sessions/${encodeURIComponent(id)}/account`, {
+      account,
+      mode,
+      ...(force ? { force: true } : {}),
+    }),
+  /** 取消等待安全点中的单会话账号切换 */
+  cancelSessionAccountSwitch: (id: string) =>
+    req<{ ok: true; cancelled: boolean }>('DELETE', `/api/sessions/${encodeURIComponent(id)}/account`),
+  /** 立即中断当前等待安全点的单会话账号切换 */
+  forceSessionAccountSwitch: (id: string) =>
+    req<{ ok: true; forced: boolean }>('POST', `/api/sessions/${encodeURIComponent(id)}/account/force`, {}),
+  /** 取消单会话账号固定（下一轮生效，恢复跟随全局账号） */
+  unpinSessionAccount: (id: string) =>
+    req<{ ok: true }>('POST', `/api/sessions/${encodeURIComponent(id)}/account/unpin`, {}),
   rename: (id: string, cwd: string, title: string) => req<{ ok: true }>('POST', `/api/sessions/${id}/rename`, { cwd, title }),
   /** 分支：把 targetId 这条用户消息之前（省略 targetId 则整份）的记录复制成一个新会话（源会话不变），返回新会话 id */
   forkSession: (id: string, cwd: string, targetId?: string) =>
@@ -289,7 +307,11 @@ export const api = {
   account: () => req<Account | null>('GET', '/api/account'),
   /** 多账号：列表、切换（有执行中的会话时抛 ApiError，status 409，data.running = 数量）、添加 / 重新登录、移除 */
   accounts: () => req<AccountList>('GET', '/api/accounts'),
+  /** 各账号剩余额度汇总（复用服务端按账号缓存；API 账号为 null） */
+  accountsQuota: () => req<Record<string, UsageInfo | null>>('GET', '/api/accounts/quota'),
   switchAccount: (id: string, force = false) => reqDetailed<{ ok: true }>('POST', '/api/accounts/switch', { id, force }),
+  /** 强制立即中断正在等待安全点的全局账号切换 */
+  forceGlobalAccountSwitch: () => req<{ forced: number }>('POST', '/api/accounts/force-switch', {}),
   startAccountLogin: (o: { label?: string; accountId?: string }) => req<AccountLogin>('POST', '/api/accounts/login', o),
   accountLogin: (loginId: string) => req<AccountLogin>('GET', `/api/accounts/login/${encodeURIComponent(loginId)}`),
   submitAccountCode: (loginId: string, code: string) =>
@@ -669,6 +691,16 @@ export const api = {
     req<DesignCheckResult>('POST', '/api/design/check', { session, ...(cwd ? { cwd } : {}) }),
   designInit: (session: string, cwd?: string) =>
     req<DesignOverview>('POST', '/api/design/init', { session, ...(cwd ? { cwd } : {}) }),
+  designBoards: (session: string, cwd?: string) =>
+    req<DesignBoardList>('GET', `/api/design/boards?${q({ session, ...(cwd ? { cwd } : {}) })}`),
+  designBoardGet: (session: string, id: string, cwd?: string) =>
+    req<DesignBoardFile>('GET', `/api/design/boards/${encodeURIComponent(id)}?${q({ session, ...(cwd ? { cwd } : {}) })}`),
+  designBoardPut: (session: string, id: string, body: { name?: string; data: DesignBoardData }, cwd?: string) =>
+    req<DesignBoardPutResult>('PUT', `/api/design/boards/${encodeURIComponent(id)}`, { session, ...(cwd ? { cwd } : {}), ...body }),
+  designBoardDelete: (session: string, id: string, cwd?: string) =>
+    req<{ ok: true }>('DELETE', `/api/design/boards/${encodeURIComponent(id)}?${q({ session, ...(cwd ? { cwd } : {}) })}`),
+  designCodegen: (session: string, body: { id?: string; data?: DesignBoardData; name?: string }, cwd?: string) =>
+    req<DesignCodegenResult>('POST', '/api/design/codegen', { session, ...(cwd ? { cwd } : {}), ...body }),
 };
 
 // ───────────── WebSocket ─────────────
@@ -699,16 +731,6 @@ export class Socket {
       for (const l of this.connListeners) l(true);
     };
     ws.onmessage = (ev) => {
-  designBoards: (session: string, cwd?: string) =>
-    req<DesignBoardList>('GET', `/api/design/boards?${q({ session, ...(cwd ? { cwd } : {}) })}`),
-  designBoardGet: (session: string, id: string, cwd?: string) =>
-    req<DesignBoardFile>('GET', `/api/design/boards/${encodeURIComponent(id)}?${q({ session, ...(cwd ? { cwd } : {}) })}`),
-  designBoardPut: (session: string, id: string, body: { name?: string; data: DesignBoardData }, cwd?: string) =>
-    req<DesignBoardPutResult>('PUT', `/api/design/boards/${encodeURIComponent(id)}`, { session, ...(cwd ? { cwd } : {}), ...body }),
-  designBoardDelete: (session: string, id: string, cwd?: string) =>
-    req<{ ok: true }>('DELETE', `/api/design/boards/${encodeURIComponent(id)}?${q({ session, ...(cwd ? { cwd } : {}) })}`),
-  designCodegen: (session: string, body: { id?: string; data?: DesignBoardData; name?: string }, cwd?: string) =>
-    req<DesignCodegenResult>('POST', '/api/design/codegen', { session, ...(cwd ? { cwd } : {}), ...body }),
       let m: ServerMsg;
       try { m = JSON.parse(String(ev.data)); } catch { return; }
       for (const l of this.listeners) l(m);

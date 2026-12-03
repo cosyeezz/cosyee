@@ -183,15 +183,17 @@ describe('Sidebar', () => {
     expect(document.querySelectorAll('.cz-sidebar__group').length).toBe(1);
   });
 
+
   it('侧栏里不再有工作空间选择器', () => {
     mount(<Sidebar {...props()} />);
     expect(document.querySelector('.cz-sidebar__ws')).toBeNull();
   });
 
-  it('运行中的会话：删除按钮禁用', () => {
+  it('运行中的会话：操作菜单里的删除禁用', () => {
     mount(<Sidebar {...props({ sessions: [s('a', 'Alpha', { dot: 'running' })] })} />);
-    const del = document.querySelector('.cz-sidebar__list [role="listitem"] .cz-sidebar__act--danger') as HTMLButtonElement;
-    expect(del.disabled).toBe(true);
+    click(document.querySelector('.cz-sidebar__list [role="listitem"] [aria-label="更多操作"]')!);
+    const del = [...document.querySelectorAll<HTMLElement>('.cz-menu__row')].find((r) => r.textContent?.includes('删除会话'))!;
+    expect(del.getAttribute('aria-disabled')).toBe('true');
     // 组里只有执行中的会话：组头的「删除全部」也禁用
     expect((byLabel('删除此工作空间的全部会话') as HTMLButtonElement).disabled).toBe(true);
   });

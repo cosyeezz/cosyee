@@ -30,6 +30,7 @@ import { Sidebar } from '../ui/sidebar/Sidebar';
 import { excludePinned, samePath } from '../ui/sidebar/sidebarUtil';
 import { WorkspaceMenu } from '../ui/sidebar/WorkspaceMenu';
 import { SessionHeader } from '../ui/header/SessionHeader';
+import { useSessionAccount } from './useSessionAccount';
 import type { ClaudeAccountModels, DelegateModelsEntry } from '../ui/context/Subagents';
 import type { Billing } from '../ui/context/UsageSection';
 import { isHiddenTurn } from '../ui/flow/format';
@@ -1515,6 +1516,10 @@ export function MainApp() {
     el.classList.add('is-flash');
     window.setTimeout(() => el.classList.remove('is-flash'), 1400);
   }, [narrow]);
+  const findSession = useCallback(
+    (id: string) => allSessions.find((s) => s.id === id) ?? pins.find((s) => s.id === id),
+    [allSessions, pins],
+  );
   const jumpToTurn = useCallback((index: number) => {
     const offset = view?.conv.turnOffset ?? 0;
     const localIdx = index - offset;
@@ -1633,6 +1638,17 @@ export function MainApp() {
 
   // 工具 / 子代理草稿：开关与子代理修改先写入补丁式草稿，点底部「新会话生效 / 实时生效」统一提交
   const liveContext = sel && view?.id === sel.id ? view.context : null;
+  // 会话级切换执行账号：会话行菜单、确认框、等待提示条、额度用尽时一键切换、账号轨迹
+  const acctUi = useSessionAccount({
+    accounts,
+    current: activeSessionId ? current : null,
+    view,
+    running,
+    pricing,
+    model: sel && view?.id === sel.id ? view.conv.meta.model : null,
+    contextTokens: liveContext?.usedTokens ?? null,
+    findSession,
+  });
   const toolDraft = useToolDraft(
     {
       subagents,
@@ -2154,6 +2170,7 @@ export function MainApp() {
             stop={view?.stop ?? null}
             onRetryNow={onRetryNow}
             onRetryCancel={onRetryCancel}
+            stopSwitch={acctUi.stopSwitch}
             hasMore={view?.hasMore ?? false}
             loadingMore={view?.loadingMore ?? false}
             onLoadMore={loadOlder}
@@ -2162,6 +2179,7 @@ export function MainApp() {
             footer={
               // 会话活动区（子代理 / 技能 / MCP）与视频任务放在会话流末尾，按需加载
               <>
+                {acctUi.notice}
                 {hasDockActivity && (
                   <Suspense fallback={null}>
                     <SessionDock turns={turns} sessionKey={sel?.id ?? null} onOpenSubagent={onOpenSubagent} />
@@ -2463,6 +2481,7 @@ export function MainApp() {
             onSelectSession={onSidebarSelectSession}
             onTogglePin={onSidebarTogglePin}
             onDeleteSession={onSidebarDeleteSession}
+            rowAccount={acctUi.rowAccount}
             onRestoreSession={onSidebarRestoreSession}
             onPurgeSession={onSidebarPurgeSession}
             onDeleteSessions={onSidebarDeleteSessions}
@@ -2479,6 +2498,7 @@ export function MainApp() {
             onRename={onRename}
             terminalOpen={termPrefs.open}
             onToggleTerminal={toggleTerminal}
+            account={acctUi.headerMark}
           />
         ) : null}
         main={main}
@@ -2525,6 +2545,7 @@ export function MainApp() {
               pricing={pricing}
               billing={billing}
               accounts={accounts?.list}
+              accountTrail={acctUi.trail}
               onJumpTurn={jumpToTurn}
               onOpenSubagent={onOpenSubagent}
               subagents={toolDraft.overlayState && {
@@ -2557,6 +2578,7 @@ export function MainApp() {
           </Suspense>
         ) : null}
       />
+      {acctUi.dialog}
       {webPick && (
         <Suspense fallback={null}>
           <PickerDialog mode={webPick.mode} title={webPick.title} onDone={finishWebPick} />

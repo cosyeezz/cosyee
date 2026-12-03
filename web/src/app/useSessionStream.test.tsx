@@ -250,4 +250,28 @@ describe('useSessionStream 分页加载与 rAF 流式合并', () => {
       globalThis.cancelAnimationFrame = origCancel;
     }
   });
+
+
+  it('收到 t:account-switch 时写入 view.accountSwitch，done/cancelled 后清空，忽略全局 * 事件', async () => {
+    h.history.mockResolvedValueOnce({ version: 'v1', entries });
+    await show(SID);
+    expect(last!.accountSwitch).toBeNull();
+
+    emit({ t: 'account-switch', sessionId: '*', state: 'waiting', waiting: 2 } as ServerMsg);
+    expect(last!.accountSwitch).toBeNull();
+
+    emit({ t: 'account-switch', sessionId: SID, state: 'waiting', from: 'default', to: 'acca', mode: 'pin', phase: 'tool-running' } as ServerMsg);
+    expect(last!.accountSwitch).toEqual({ state: 'waiting', from: 'default', to: 'acca', mode: 'pin', phase: 'tool-running' });
+
+    emit({ t: 'account-switch', sessionId: SID, state: 'failed', from: 'default', to: 'acca', mode: 'pin', error: '目标账号已失效' } as ServerMsg);
+    expect(last!.accountSwitch).toEqual({ state: 'failed', from: 'default', to: 'acca', mode: 'pin', error: '目标账号已失效' });
+
+    emit({ t: 'account-switch', sessionId: SID, state: 'done', from: 'default', to: 'acca', mode: 'pin', forced: false } as ServerMsg);
+    expect(last!.accountSwitch).toBeNull();
+
+    emit({ t: 'account-switch', sessionId: SID, state: 'waiting', from: 'acca', to: 'default', mode: 'once' } as ServerMsg);
+    expect(last!.accountSwitch?.state).toBe('waiting');
+    emit({ t: 'account-switch', sessionId: SID, state: 'cancelled', from: 'acca', to: 'default', mode: 'once' } as ServerMsg);
+    expect(last!.accountSwitch).toBeNull();
+  });
 });
