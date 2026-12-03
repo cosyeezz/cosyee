@@ -36,7 +36,14 @@ describe('toolIconName', () => {
     ['TaskList', 'tool-todo'],
     ['TaskGet', 'tool-todo'],
     ['Skill', 'tool-skill'],
-    ['AskUserQuestion', 'info'],
+    ['AskUserQuestion', 'question'],
+    ['EnterPlanMode', 'mode-plan'],
+    ['Monitor', 'pulse'],
+    ['KillShell', 'shell-kill'],
+    ['LSP', 'code'],
+    ['CronCreate', 'schedule'],
+    ['ListPlugins', 'plug'],
+    ['SendUserFile', 'file-send'],
     ['ExitPlanMode', 'mode-plan'],
   ])('%s -> %s', (name, icon) => {
     expect(toolIconName(name)).toBe(icon);
@@ -48,7 +55,7 @@ describe('toolIconName', () => {
   });
 
   it('其他工具走兜底图标，包括原型链上的名字', () => {
-    for (const n of ['KillShell', 'SendToProject', 'toString', 'constructor', '', 'mcp_single']) {
+    for (const n of ['CustomProbe', 'toString', 'constructor', '', 'mcp_single']) {
       expect(toolIconName(n)).toBe('tool-generic');
     }
   });

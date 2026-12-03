@@ -32,9 +32,69 @@ const BY_NAME: Record<string, IconName> = {
   TaskGet: 'tool-todo',
   // 加载 skill：书 + 星光
   Skill: 'tool-skill',
-  // 交互工具：提问用说明图标，计划用清单
-  AskUserQuestion: 'info',
+  // 交互：提问气泡、进出计划模式用清单、设定目标用旗帜
+  AskUserQuestion: 'question',
+  EnterPlanMode: 'mode-plan',
   ExitPlanMode: 'mode-plan',
+  SetGoal: 'flag',
+  // 文件与代码：列目录、代码智能
+  LS: 'folder-open',
+  LSP: 'code',
+  // 后台命令：读输出仍是终端，结束用带叉的终端，监视用脉冲线，等待用沙漏
+  BashOutput: 'tool-bash',
+  KillShell: 'shell-kill',
+  KillBash: 'shell-kill',
+  Monitor: 'pulse',
+  Sleep: 'hourglass',
+  // 子代理与协作
+  ListPeers: 'tool-agent',
+  SubagentHandback: 'reply',
+  Workflow: 'workflow',
+  TeamCreate: 'users',
+  TeamDelete: 'users',
+  // skill / 命令 / 插件
+  SlashCommand: 'skill-manual',
+  ListSkills: 'tool-skill',
+  SearchSkills: 'tool-skill',
+  ListPlugins: 'plug',
+  // MCP 资源与状态
+  WaitForMcpServers: 'tool-mcp',
+  McpTaskCheck: 'tool-mcp',
+  ListMcpResourcesTool: 'tool-mcp',
+  ReadMcpResourceTool: 'tool-mcp',
+  ReadMcpResourceDirTool: 'tool-mcp',
+  // 和你沟通
+  SendUserMessage: 'message',
+  Brief: 'message',
+  SendUserFile: 'file-send',
+  EndConversation: 'exit',
+  SendFeedback: 'feedback',
+  // 定时 / 唤醒 / 通知
+  CronCreate: 'schedule',
+  CronDelete: 'schedule',
+  CronList: 'schedule',
+  RemoteTrigger: 'schedule',
+  ScheduleWakeup: 'alarm',
+  PushNotification: 'bell',
+  ReadNotifications: 'bell',
+  FetchInboxMessage: 'inbox',
+  // 工作区与云端项目
+  EnterWorktree: 'branch',
+  ExitWorktree: 'branch',
+  Projects: 'cloud',
+  SendToProjectContext: 'cloud',
+  SendToProject: 'cloud-up',
+  Artifact: 'artifact',
+  ArtifactComments: 'message',
+  ArtifactData: 'database',
+  ClaudeDesign: 'palette',
+  DesignSync: 'palette',
+  // 审查 / 引导 / 设置
+  ReportFindings: 'bug',
+  OfferChromeSetup: 'globe',
+  ShareOnboardingGuide: 'link',
+  ShowOnboardingRolePicker: 'users',
+  Config: 'settings',
 };
 
 /**

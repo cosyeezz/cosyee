@@ -1,7 +1,8 @@
 // 工具专属只读预览页：页头分组与加载状态标签、开关工具条、概览卡、定义卡（描述 + SchemaTable / 委派辅助工具 / CLI 内置说明）、调用统计。
 import { useEffect, useMemo, useState } from 'react';
 import type { ContextMcpServer, ContextUsage, ToolLoadClass, ToolStats, Turn } from '@cosyee/shared';
-import { Icon, type IconName } from '../icons/Icon';
+import { Icon } from '../icons/Icon';
+import { toolIconName } from '../flow/toolIcon';
 import { Switch } from '../context/Switch';
 import { formatTokens } from '../context/formatTokens';
 import { toolInfo } from '../context/toolCatalog';
@@ -33,18 +34,6 @@ function sanitizeBrand(text: string): string {
     .replace(/Cosyee/g, '当前应用');
 }
 
-function toolIconName(name: string): IconName {
-  if (name === DELEGATE_TOOL || name === 'Agent' || name === 'Task') return 'tool-agent';
-  if (name.startsWith('mcp__')) return 'tool-mcp';
-  if (name === 'Bash' || name === 'PowerShell') return 'tool-bash';
-  if (name === 'Read' || name === 'LS' || name === 'NotebookRead') return 'tool-read';
-  if (name === 'Edit' || name === 'Write' || name === 'MultiEdit' || name === 'NotebookEdit') return 'tool-edit';
-  if (name === 'Glob' || name === 'Grep' || name === 'ToolSearch' || name === 'LSP') return 'tool-search';
-  if (name === 'WebFetch' || name === 'WebSearch') return 'tool-web';
-  if (name === 'Skill') return 'tool-skill';
-  if (name === 'TodoWrite' || name.startsWith('Task')) return 'tool-todo';
-  return 'tool-generic';
-}
 
 export interface ToolPageProps {
   name: string;
