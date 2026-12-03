@@ -24,8 +24,9 @@ import { SpeechSection } from '../speech/SpeechSection';
 import { toolInfo } from './toolCatalog';
 import { isLockedTool } from '@cosyee/shared';
 import { COSYEE_TOOL_PREFIX, isCosyeeTool } from '../../core/reducer/util';
+import { useActivitySummary } from '../../core/activitySummary';
 import {
-  callsOf, COSYEE_MCP_SERVER, DELEGATE_TOOL, delegateAuxItems, groupToolRows, skillCallCounts, skillCallsOf, toolCallCounts, toolLabel, toolRows, totalCallsOf, totalSkillCallsOf,
+  callsOf, COSYEE_MCP_SERVER, DELEGATE_TOOL, delegateAuxItems, groupToolRows, sessionSkillCallCounts, sessionToolCallCounts, skillCallsOf, toolLabel, toolRows, totalCallsOf, totalSkillCallsOf,
   type DelegateAuxItem, type SkillCalls, type ToolCalls, type ToolGroup, type ToolRow,
 } from './tools';
 import { formatPercent, formatTokens } from './formatTokens';
@@ -241,9 +242,10 @@ export function ContextPanel({
   }, []);
   // 数据第一次到达时：数字滚动、条形擦出、走势描出、各块依次出现
   const waking = useWake(!!usage);
-  // 每个工具在本会话里的调用次数（会话流每次更新都会变，按 turns 记忆）
-  const callCounts = useMemo(() => toolCallCounts(turns), [turns]);
-  const skillCounts = useMemo(() => skillCallCounts(turns), [turns]);
+  // 每个工具在本会话里的调用次数：以服务端汇总为准（历史懒加载，已加载轮次不全），叠加进行中轮次的本地增量
+  const activitySummary = useActivitySummary();
+  const callCounts = useMemo(() => sessionToolCallCounts(turns, activitySummary), [turns, activitySummary]);
+  const skillCounts = useMemo(() => sessionSkillCallCounts(turns, activitySummary), [turns, activitySummary]);
   // 按组与状态排序：乐观更新改了 mode 后立刻重排，不等服务端推送
   const skills = useMemo(() => [...(usage?.skills ?? [])].sort(compareSkills), [usage?.skills]);
   const skillListRef = useRef<HTMLDivElement>(null);

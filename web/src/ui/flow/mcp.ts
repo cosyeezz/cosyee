@@ -32,6 +32,8 @@ export interface McpToolGroup {
   calls: ToolStep[];
   running: boolean;
   failed: boolean;
+  /** 服务端汇总里、所在轮还没加载的调用次数（只有次数，没有明细） */
+  hidden?: number;
 }
 
 export interface McpServerGroup {

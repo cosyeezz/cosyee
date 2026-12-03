@@ -4,7 +4,8 @@ import type { RecentCalls, ToolStats, Turn } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { Icon } from '../icons/Icon';
 import { formatTokens } from '../context/formatTokens';
-import { callsOf, skillCallCounts, skillCallsOf, toolCallCounts, totalCallsOf, totalSkillCallsOf } from '../context/tools';
+import { callsOf, sessionSkillCallCounts, sessionToolCallCounts, skillCallsOf, totalCallsOf, totalSkillCallsOf } from '../context/tools';
+import { useActivitySummary } from '../../core/activitySummary';
 import {
   extractSessionSkillCalls,
   extractSessionToolCalls,
@@ -62,13 +63,15 @@ export function CallsCard({ kind, name, turns, toolStats, sessionTitle, onJumpSe
     };
   }, [kind, name, reloadN]);
 
+  // 本会话次数以服务端汇总为准（历史懒加载，已加载轮次不全）；明细列表只能来自已加载的轮次
+  const activitySummary = useActivitySummary();
   const skillCounts = useMemo(
-    () => (kind === 'skill' ? skillCallsOf(skillCallCounts(turns), name) : null),
-    [kind, turns, name],
+    () => (kind === 'skill' ? skillCallsOf(sessionSkillCallCounts(turns, activitySummary), name) : null),
+    [kind, turns, name, activitySummary],
   );
   const toolCounts = useMemo(
-    () => (kind === 'tool' ? callsOf(toolCallCounts(turns), name) : null),
-    [kind, turns, name],
+    () => (kind === 'tool' ? callsOf(sessionToolCallCounts(turns, activitySummary), name) : null),
+    [kind, turns, name, activitySummary],
   );
 
   const sessionTotal = skillCounts

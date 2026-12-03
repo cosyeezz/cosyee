@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Step, Turn } from '@cosyee/shared';
-import { callsOf, delegateAuxItems, groupToolRows, skillCallCounts, skillCallsOf, toolCallCounts, toolLabel, toolRows, totalCallsOf, totalSkillCallsOf } from './tools';
+import { callsOf, delegateAuxItems, groupToolRows, sessionSkillCallCounts, sessionToolCallCounts, skillCallCounts, skillCallsOf, toolCallCounts, toolLabel, toolRows, totalCallsOf, totalSkillCallsOf } from './tools';
 
 describe('toolRows', () => {
   it('Cosyee 自带的 mcp__cosyee__* 工具归到工具列表，其它 MCP 工具仍排除', () => {
@@ -198,5 +198,26 @@ describe('skillCallCounts / skillCallsOf / totalSkillCallsOf', () => {
     expect(totalSkillCallsOf({ 'p:pdf': 2, pdf: 3 }, 'pdf')).toBe(3);
     expect(totalSkillCallsOf({}, 'pdf')).toBe(0);
     expect(totalSkillCallsOf(undefined, 'pdf')).toBeNull();
+  });
+});
+
+describe('sessionToolCallCounts / sessionSkillCallCounts（以服务端汇总为准）', () => {
+  const tool = (id: string, name: string): Step => ({ kind: 'tool', id, name, input: {} }) as unknown as Step;
+  const turn = (id: string, status: Turn['status'], steps: Step[]): Turn =>
+    ({ id, userText: '', attachments: [], status, statusText: '', steps, answer: '', subagents: [], skills: [], startedAt: 0 }) as Turn;
+
+  it('汇总 + 进行中轮次的本地增量，与本地全量取较大；没有汇总时退回本地', () => {
+    const turns = [turn('t8', 'done', [tool('a', 'Read')]), turn('t9', 'running', [tool('b', 'Read'), tool('c', 'Grep')])];
+    expect(sessionToolCallCounts(turns, null).get('Read')).toEqual({ main: 2, sub: 0 });
+    const merged = sessionToolCallCounts(turns, { toolCalls: { Read: { main: 10, sub: 3 }, Bash: { main: 4, sub: 0 } } });
+    expect(merged.get('Read')).toEqual({ main: 11, sub: 3 });
+    expect(merged.get('Grep')).toEqual({ main: 1, sub: 0 });
+    expect(merged.get('Bash')).toEqual({ main: 4, sub: 0 });
+  });
+
+  it('技能次数同理', () => {
+    const t = { ...turn('t1', 'done', []), skills: [{ id: 's', name: 'pdf', source: 'model', status: 'loaded' }] } as Turn;
+    const merged = sessionSkillCallCounts([t], { skillCalls: { pdf: { model: 5, user: 1, sub: 0 } } });
+    expect(merged.get('pdf')).toEqual({ model: 5, user: 1, sub: 0 });
   });
 });

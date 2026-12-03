@@ -1,6 +1,6 @@
 // 前端访问后端的唯一入口。UI 组件只调用这里的函数；开发阶段可以用 web/src/mock 下的数据代替。
 import type {
-  AgyAccountList, BrowserHistoryItem, BrowserMarks, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateAccountGroup, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, AccountMode, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, LedgerBackend, LedgerSummary, LedgerSummaryRange, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechSettingsPatch, SpeechSettingsView, SpeechStatus, SpeechTestOptions, SpeechTestResult, SpeechUsageKind, SpeechUsageView, SubagentConfig, SubagentMode, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, UsageInfo, VideoSettings, VideoStatus, Workspace,
+  AgyAccountList, BrowserHistoryItem, BrowserMarks, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateAccountGroup, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, AccountMode, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, LedgerBackend, LedgerSummary, LedgerSummaryRange, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SessionActivity as SessionActivitySummary, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechSettingsPatch, SpeechSettingsView, SpeechStatus, SpeechTestOptions, SpeechTestResult, SpeechUsageKind, SpeechUsageView, SubagentConfig, SubagentMode, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, UsageInfo, VideoSettings, VideoStatus, Workspace,
   EvolveApplyInput, EvolveChange, EvolveIssue, EvolveIssueList, EvolveListResult, EvolveMemoryView, EvolveReportInput, IssueLayer, IssueStatus, MonitorStats, NetworkFixPrompt, NetworkStatus, SessionUsageByAccount,
   TailnetAuthKey, TailnetAuthKeyInput, TailnetCredInfo, TailnetCredInput, TailnetDeviceList, TailnetOpResult, TailnetOverview, TailnetPruneResult, TransferRecord, TransferState, TransferTarget,
   CollabInfo, CollabPeersResponse, CollabSettings,
@@ -214,6 +214,8 @@ export const api = {
     req<{ entries: unknown[] }>('GET', `/api/sessions/${id}/subagent/${toolUseId}?${q({ cwd })}`),
   /** 会话里各子代理的花费（服务端读子代理记录、按价格表算） */
   subagentCosts: (id: string, cwd: string) => req<{ items: SubagentCost[] }>('GET', `/api/sessions/${id}/subagent-costs?${q({ cwd })}`),
+  /** 会话活动汇总：全量活跃分支上的子代理、技能、MCP 与工具 / 技能调用次数（历史懒加载下以它为准） */
+  sessionActivity: (id: string, cwd: string) => req<SessionActivitySummary>('GET', `/api/sessions/${id}/activity?${q({ cwd })}`),
   /** 会话 token 用量快照（服务端扫完整记录文件，不受前端 2000 点上限影响） */
   sessionUsage: (id: string, cwd: string) => req<SessionUsage>('GET', `/api/sessions/${id}/usage?${q({ cwd })}`),
   /** 会话按账号分段的用量与成本（含账号切换事件） */
@@ -650,10 +652,10 @@ export const api = {
   /** 仅源码模式：用户副本回写为仓库里的出厂版本 */
   evolvePromote: (file: string) => req<{ ok: true }>('POST', '/api/evolve/promote', { file }),
   evolveChanges: () => req<{ changes: EvolveChange[] }>('GET', '/api/evolve/changes'),
-  /** 运行监控：工具调用统计、慢调用与报错、孤儿进程（结束进程只由用户在面板上触发） */
-  monitorStats: (sinceMs?: number) =>
   /** 「记忆」页：各已登记工作空间的记忆文件清单与整理状态（只读） */
   evolveMemory: () => req<EvolveMemoryView>('GET', '/api/evolve/memory'),
+  /** 运行监控：工具调用统计、慢调用与报错、孤儿进程（结束进程只由用户在面板上触发） */
+  monitorStats: (sinceMs?: number) =>
     req<MonitorStats>('GET', `/api/monitor/stats${sinceMs === undefined ? '' : `?${q({ sinceMs: String(sinceMs) })}`}`),
   monitorKill: (pids: number[]) => req<{ ok: true; killed: number[] }>('POST', '/api/monitor/kill', { pids }),
   /** 「网络」页：本机 tailscaled 每个节点的路径与诊断、手动打洞、交给模型修复的预填提示、登记代理出口 */

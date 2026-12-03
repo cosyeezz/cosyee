@@ -1,5 +1,6 @@
 // 会话级活动汇总：从全部 turns 派生子代理、技能、MCP 三类数据（纯函数，不改 reducer）。
-import type { SkillLoad, SubagentRun, Turn } from '@cosyee/shared';
+import type { DelegateJobInfo, DelegateJobState, SessionActivity as ActivitySummary, ActivitySubagent, SkillLoad, SubagentRun, Turn } from '@cosyee/shared';
+import { isDelegateUnfinished } from '../../core/delegateState';
 import { isTurnActive } from './format';
 import { groupMcpCalls, type McpServerGroup } from './mcp';
 
@@ -89,6 +90,120 @@ export function collectActivity(turns: readonly Turn[], mcpServers: readonly str
   }
 
   // 后台委派不随主轮结束
+  if (runs.some((r) => r.run.status === 'running')) live.runs = true;
+  return { runs, skills, mcp, live };
+}
+
+/** 汇总里、但所在轮还没加载的子代理：先用汇总信息建一行，点开时再按需加载所在轮 */
+export interface PlaceholderRun extends ActivityRun {
+  placeholder: true;
+}
+
+function placeholderTurn(s: ActivitySubagent): Turn {
+  return {
+    id: `t${s.turn}`,
+    userText: '',
+    attachments: [],
+    status: s.status === 'running' ? 'running' : s.status === 'error' ? 'error' : 'done',
+    statusText: '',
+    steps: [],
+    answer: '',
+    subagents: [],
+    skills: [],
+    startedAt: s.startedAt ?? 0,
+    ...(s.endedAt !== undefined ? { endedAt: s.endedAt } : {}),
+  } as Turn;
+}
+
+function placeholderRun(s: ActivitySubagent, job: DelegateJobInfo | undefined): SubagentRun {
+  let status = s.status;
+  let delegateState: DelegateJobState | undefined = s.delegateState;
+  // 委派以任务快照的实时状态为准（汇总只在空闲时拉取）
+  if (job) {
+    status = isDelegateUnfinished(job.state) ? 'running' : job.state === 'error' ? 'error' : 'done';
+    delegateState = job.state === 'resuming' || job.state === 'paused' || job.state === 'stopped' ? job.state : undefined;
+  }
+  return {
+    toolUseId: s.toolUseId,
+    title: s.title,
+    ...(s.subagentType ? { subagentType: s.subagentType } : {}),
+    ...(s.delegate ? { delegate: true } : {}),
+    ...(s.taskId ? { taskId: s.taskId } : {}),
+    ...(s.model ? { model: s.model } : {}),
+    ...(s.effort ? { effort: s.effort } : {}),
+    ...(s.route ? { route: s.route } : {}),
+    ...(s.background ? { background: true } : {}),
+    ...(delegateState ? { delegateState } : {}),
+    status,
+    turn: placeholderTurn({ ...s, status }),
+  };
+}
+
+/**
+ * 用服务端汇总补全懒加载下没加载到的部分：
+ * - 子代理：按汇总的顺序列出全部；已加载的用实时 run，没加载的建占位行（叠加委派任务快照的状态）；汇总之后新出现的排在最后
+ * - 技能：所在轮早于已加载第一轮（turnOffset）的，按汇总补在前面
+ * - MCP：汇总次数减去已加载且已结束轮次的次数，差额记为 hidden（还没加载的调用）
+ */
+export function mergeActivitySummary(
+  local: SessionActivity,
+  turns: readonly Turn[],
+  summary: ActivitySummary | null | undefined,
+  opts: { turnOffset: number; mcpServers: readonly string[]; delegates?: readonly DelegateJobInfo[] },
+): SessionActivity {
+  if (!summary) return local;
+  const jobs = new Map((opts.delegates ?? []).map((j) => [j.toolUseId, j]));
+
+  const loaded = new Map(local.runs.map((r) => [r.run.toolUseId, r]));
+  const runs: ActivityRun[] = [];
+  const seen = new Set<string>();
+  for (const s of summary.subagents) {
+    if (seen.has(s.toolUseId)) continue;
+    seen.add(s.toolUseId);
+    const hit = loaded.get(s.toolUseId);
+    if (hit) runs.push(hit);
+    else runs.push({ turnId: `t${s.turn}`, run: placeholderRun(s, jobs.get(s.toolUseId)), placeholder: true } as PlaceholderRun);
+  }
+  for (const r of local.runs) if (!seen.has(r.run.toolUseId)) runs.push(r);
+
+  const older: SkillLoad[] = summary.skills
+    .filter((s) => s.turn < opts.turnOffset)
+    .map((s, i) => ({ id: `summary:${s.turn}:${i}`, name: s.name, source: s.source, status: s.status }) as SkillLoad);
+  const skills = older.length > 0 ? [...older, ...local.skills] : local.skills;
+
+  // 已加载且已结束轮次里各工具的调用次数（进行中的轮不在汇总里，不能抵扣）
+  const doneCalls = new Map<string, number>();
+  const mcpKey = opts.mcpServers.join('\0');
+  for (const t of turns) {
+    if (isTurnActive(t)) continue;
+    for (const g of getTurnMcp(t, opts.mcpServers, mcpKey)) {
+      for (const tool of g.tools) {
+        const k = `${g.server}\0${tool.tool}`;
+        doneCalls.set(k, (doneCalls.get(k) ?? 0) + tool.calls.length);
+      }
+    }
+  }
+  const mcp: McpServerGroup[] = local.mcp.map((g) => ({ ...g, tools: g.tools.map((t) => ({ ...t })) }));
+  const byServer = new Map(mcp.map((g) => [g.server, g]));
+  for (const m of summary.mcp) {
+    const hidden = m.calls - (doneCalls.get(`${m.server}\0${m.tool}`) ?? 0);
+    if (hidden <= 0) continue;
+    let g = byServer.get(m.server);
+    if (!g) {
+      g = { server: m.server, tools: [], running: false, failed: false, callCount: 0 };
+      byServer.set(m.server, g);
+      mcp.push(g);
+    }
+    let tool = g.tools.find((t) => t.tool === m.tool);
+    if (!tool) {
+      tool = { tool: m.tool, calls: [], running: false, failed: false };
+      g.tools.push(tool);
+    }
+    tool.hidden = (tool.hidden ?? 0) + hidden;
+    g.callCount += hidden;
+  }
+
+  const live = { ...local.live };
   if (runs.some((r) => r.run.status === 'running')) live.runs = true;
   return { runs, skills, mcp, live };
 }

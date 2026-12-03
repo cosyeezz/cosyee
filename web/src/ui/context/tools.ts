@@ -218,3 +218,50 @@ export function totalSkillCallsOf(counts: Readonly<Record<string, number>> | und
   if (!counts) return null;
   return skillKeys(Object.entries(counts), name).reduce((n, c) => n + c, 0);
 }
+
+/** 本地统计里属于进行中轮次的部分：服务端汇总只在空闲时拉取，不含正在跑的这一轮 */
+const activeTurns = (turns: readonly Turn[] | undefined): Turn[] =>
+  (turns ?? []).filter((t) => t.status === 'understanding' || t.status === 'running');
+
+/** 按字段合并：汇总 + 进行中轮次的本地增量，与本地全量取较大（汇总还没覆盖到的新调用不丢） */
+function mergeCounts<T extends { [K in keyof T]: number }>(
+  local: Map<string, T>,
+  active: Map<string, T>,
+  summary: Readonly<Record<string, T>>,
+): Map<string, T> {
+  const out = new Map<string, T>();
+  const names = new Set<string>([...local.keys(), ...Object.keys(summary)]);
+  for (const name of names) {
+    const l = local.get(name);
+    const a = active.get(name);
+    const s = summary[name];
+    const keys = Object.keys(l ?? a ?? s ?? {}) as (keyof T)[];
+    const c = {} as T;
+    for (const k of keys) {
+      const fromSummary = (s?.[k] ?? 0) + (a?.[k] ?? 0);
+      c[k] = Math.max(fromSummary, l?.[k] ?? 0) as T[keyof T];
+    }
+    out.set(name, c);
+  }
+  return out;
+}
+
+/** 本会话工具调用次数：有服务端汇总时以汇总为准（懒加载下已加载轮次不全），没有时退回本地统计 */
+export function sessionToolCallCounts(
+  turns: readonly Turn[] | undefined,
+  summary: { toolCalls: Readonly<Record<string, ToolCalls>> } | null | undefined,
+): Map<string, ToolCalls> {
+  const local = toolCallCounts(turns);
+  if (!summary) return local;
+  return mergeCounts(local, toolCallCounts(activeTurns(turns)), summary.toolCalls);
+}
+
+/** 本会话技能加载次数：有服务端汇总时以汇总为准，没有时退回本地统计 */
+export function sessionSkillCallCounts(
+  turns: readonly Turn[] | undefined,
+  summary: { skillCalls: Readonly<Record<string, SkillCalls>> } | null | undefined,
+): Map<string, SkillCalls> {
+  const local = skillCallCounts(turns);
+  if (!summary) return local;
+  return mergeCounts(local, skillCallCounts(activeTurns(turns)), summary.skillCalls);
+}

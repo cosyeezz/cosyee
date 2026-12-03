@@ -83,7 +83,7 @@ const ServerRow = memo(function ServerRow({ group: g0, turnActive }: { group: Mc
                 onClick={() => setOpenTool((cur) => (cur === t.tool ? null : t.tool))}
               >
                 {t.tool}
-                {t.calls.length > 1 ? ` ×${t.calls.length}` : ''}
+                {t.calls.length + (t.hidden ?? 0) > 1 ? ` ×${t.calls.length + (t.hidden ?? 0)}` : ''}
               </button>
             </span>
           ))}
@@ -91,6 +91,7 @@ const ServerRow = memo(function ServerRow({ group: g0, turnActive }: { group: Mc
       </div>
       {active && (
         <PanelDetail onClose={close} label={`${group.server} ${active.tool} 调用详情`}>
+          {active.hidden ? <div className="cz-flow__mcp-hidden">另有 {active.hidden} 次调用在更早的历史里，向上加载后可查看明细</div> : null}
           {active.calls.map((c, i) => (
             <CallView key={c.id} call={c} index={i} total={active.calls.length} />
           ))}

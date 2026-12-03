@@ -1,8 +1,8 @@
 // 「用量与花费」合并的数据层：把 computeTokenUsage（token）与 sessionCost（金额）按 key 合成一棵树
 // 合计 → 主线程 / 子代理 → 来源 → 子代理类型 → 单次调用（来源下只有一个类型时省掉类型层）。纯函数。
-import { ZERO_COST, addCost, type CostParts, type SubagentCost, type SubagentRun, type TokenTotals } from '@cosyee/shared';
+import { ZERO_COST, addCost, type CostParts, type SessionActivity as ActivitySummary, type SubagentCost, type SubagentRun, type TokenTotals } from '@cosyee/shared';
 import {
-  COST_SOURCES, sessionCost,
+  COST_SOURCES, inferRunSource, sessionCost,
   type CostInput, type CostSource, type SessionCost, type SubagentCostSource, type SubagentRunCostItem,
 } from './cost';
 import {
@@ -27,6 +27,8 @@ export interface UsageNode {
   count?: number;
   /** 混合计费下的订阅来源 → UI 显示「等价」 */
   equivalent?: boolean;
+  /** 还没有任何用量的子代理（执行中刚派发、或没有落盘记录）：照样列出，金额 / 占比显示「—」 */
+  noUsage?: boolean;
   /** 只有调用节点有 */
   run?: {
     toolUseId: string | null;
@@ -138,7 +140,18 @@ function otherNode(subs: UsageNode, sources: readonly UsageNode[]): UsageNode | 
   };
 }
 
-export function computeUsageTree(inp: TokenUsageInput & CostInput): UsageTree {
+/** 轮 id 是 `t<全量序号>`（历史懒加载下本地下标不是全量序号）；解析不了时退回本地下标 */
+function absTurnIdx(turnId: string | undefined, localIdx: number | undefined): number | undefined {
+  if (turnId && /^t[0-9]+$/.test(turnId)) return Number(turnId.slice(1));
+  return localIdx;
+}
+
+export function computeUsageTree(
+  inp: TokenUsageInput & CostInput & {
+    /** 服务端会话活动汇总：补上还没有用量、或所在轮没加载的子代理 */
+    activity?: ActivitySummary | null;
+  },
+): UsageTree {
   const turnList = inp.turns ?? [];
   // 同一 toolUseId 跨轮复制时以最新一轮为准（同 cost.ts / tokenUsage.ts）
   const byTool = new Map<string, RunLoc>();
@@ -221,7 +234,7 @@ export function computeUsageTree(inp: TokenUsageInput & CostInput): UsageTree {
       cost: m.cost,
       parts: m.parts,
       credits: round4(m.credits),
-      run: { toolUseId: realId(id), turnId, turnIdx, title, model: tokenRun?.model ?? loc?.run.model, agentType },
+      run: { toolUseId: realId(id), turnId, turnIdx: absTurnIdx(turnId, turnIdx), title, model: tokenRun?.model ?? loc?.run.model, agentType },
       children: [],
     };
     let types = tree.get(source);
@@ -230,6 +243,52 @@ export function computeUsageTree(inp: TokenUsageInput & CostInput): UsageTree {
     if (runs) runs.push(node);
     else types.set(agentType, [node]);
   }
+
+  // 2b) 还没有用量的子代理（执行中刚派发、没有落盘记录，或在没加载的轮里）：也列出来，金额 / 占比显示「—」，不计入合计
+  let noUsageCount = 0;
+  const addNoUsage = (run: SubagentRun, turnId: string | undefined, turnIdx: number | undefined) => {
+    if (merged.has(run.toolUseId) || (run.taskId && taskIdsWithUsage.has(run.taskId))) return;
+    merged.set(run.toolUseId, { tokens: emptyTotals(), cost: 0, parts: ZERO_COST, credits: 0 });
+    noUsageCount++;
+    const source = inferRunSource(run, inp.subagents);
+    const agentType = run.subagentType || '其它';
+    const title = run.title || agentType;
+    const node: UsageNode = {
+      key: `run:${run.toolUseId}`,
+      label: title,
+      color: SOURCE_META.get(source)?.color,
+      source,
+      tokens: emptyTotals(),
+      cost: 0,
+      parts: ZERO_COST,
+      credits: 0,
+      noUsage: true,
+      run: { toolUseId: run.toolUseId, turnId, turnIdx, title, model: run.model, agentType },
+      children: [],
+    };
+    let types = tree.get(source);
+    if (!types) tree.set(source, (types = new Map()));
+    const runs = types.get(agentType);
+    if (runs) runs.push(node);
+    else types.set(agentType, [node]);
+  };
+  const taskIdsWithUsage = new Set<string>();
+  for (const s of subsIn ?? []) if (s.agentId) taskIdsWithUsage.add(s.agentId);
+  for (const s of inp.activity?.subagents ?? []) {
+    const loc = byTool.get(s.toolUseId);
+    const run: SubagentRun = loc?.run ?? ({
+      toolUseId: s.toolUseId,
+      title: s.title,
+      status: s.status,
+      ...(s.subagentType ? { subagentType: s.subagentType } : {}),
+      ...(s.delegate ? { delegate: true } : {}),
+      ...(s.taskId ? { taskId: s.taskId } : {}),
+      ...(s.model ? { model: s.model } : {}),
+      ...(s.route ? { route: s.route } : {}),
+    } as SubagentRun);
+    addNoUsage(run, loc?.turnId ?? `t${s.turn}`, s.turn);
+  }
+  for (const [, loc] of byTool) addNoUsage(loc.run, loc.turnId, absTurnIdx(loc.turnId, loc.turnIdx));
 
   const equivalent = (src: CostSource) => c.mixedBilling && c.subscriptionSources.includes(src);
 

@@ -10,6 +10,7 @@ import {
   type SubagentAccountOption, type SubagentConfig, type SubagentCost, type SubagentRun, type TokenTotals, type Turn, type UsageTrack,
 } from '@cosyee/shared';
 import { prettyModel, runParams } from '../flow/format';
+import { useActivitySummary } from '../../core/activitySummary';
 import { BrandIcon } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
 import { CountUp } from '../motion/CountUp';
@@ -63,7 +64,7 @@ const fmtTok = (n: number, est: boolean) => `${est && n > 0 ? '≈' : ''}${forma
 const EST_HINT = '带 ≈ 的数值包含按本轮合计估算的请求';
 
 /** 节点的金额文字：有美元显示美元，只有 credits 显示 credits，都没有（没定价）返回 null，不显示 $0 */
-const amountOf = (n: UsageNode) => (n.cost > 0 ? formatUsd(n.cost) : n.credits > 0 ? formatCredits(n.credits) : null);
+const amountOf = (n: UsageNode) => (n.noUsage ? '—' : n.cost > 0 ? formatUsd(n.cost) : n.credits > 0 ? formatCredits(n.credits) : null);
 
 /** 复用 ContextPanel.css 已定义的语义色板，保证同级分块在深浅主题下都可区分 */
 const SIBLING_PALETTE = [
@@ -465,6 +466,8 @@ export function UsageSection({
   const [openRuns, setOpenRuns] = useState<ReadonlySet<string>>(() => new Set());
   const [hotKey, setHotKey] = useState<string | null>(null);
 
+  // 服务端活动汇总：补上还没有用量、或所在轮没加载的子代理
+  const activity = useActivitySummary();
   const tree = useMemo(
     () =>
       computeUsageTree({
@@ -478,8 +481,9 @@ export function UsageSection({
         subagentAccounts,
         accounts,
         billing,
+        activity,
       }),
-    [snapshot, points, turns, subs, table, fallbackModel, subagents, subagentAccounts, accounts, billing],
+    [snapshot, points, turns, subs, table, fallbackModel, subagents, subagentAccounts, accounts, billing, activity],
   );
   const mismatches = useMemo(() => (cliCost?.length ? cliCostMismatches(table, cliCost) : []), [table, cliCost]);
 
@@ -764,7 +768,7 @@ export function UsageSection({
                 const w = shares.weights[i]!;
                 const showShare =
                   shares.total > 0 && !(shares.metric === 'cost' && node.cost <= 0 && node.credits > 0);
-                const shareText = showShare ? formatPercent((w / shares.total) * 100) : null;
+                const shareText = node.noUsage ? '—' : showShare ? formatPercent((w / shares.total) * 100) : null;
                 const td = node.run?.toolUseId ? trendByTool.get(node.run.toolUseId) : undefined;
                 return (
                   <DrillRow

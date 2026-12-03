@@ -1,12 +1,13 @@
 // 会话级活动区：放在会话流末尾（随内容滚动），依次以独立面板展示整个会话执行过的子代理、技能与 MCP。
 // 每个面板各自：进行中展开，交付后收起成标题行（点标题行可再开合）；切换会话（sessionKey 变化）时通过 key 复位。
 import { memo, useId, useMemo, useState, type ReactNode } from 'react';
-import type { Turn } from '@cosyee/shared';
+import type { DelegateJobInfo, Turn } from '@cosyee/shared';
+import { useActivitySummary } from '../../core/activitySummary';
 import { resolveDelegateState } from '../../core/delegateState';
 import { useFlowMeta } from './flowContext';
 import { subagentProgress } from './format';
 import { McpList } from './McpPanel';
-import { collectActivity } from './sessionActivity';
+import { collectActivity, mergeActivitySummary } from './sessionActivity';
 import { groupSkills, SkillList } from './SkillPanel';
 import { AgentIcon, McpIcon, SkillIcon } from './StatusIcons';
 import { SubagentList } from './SubagentList';
@@ -18,6 +19,10 @@ export interface SessionDockProps {
   turns: readonly Turn[];
   sessionKey: string | null;
   onOpenSubagent?: (turnId: string, toolUseId: string) => void;
+  /** 已加载第一轮在全量里的序号（历史按轮懒加载）；与服务端汇总合并时用来区分已加载 / 未加载 */
+  turnOffset?: number;
+  /** 委派任务快照：汇总占位行的状态以它为准 */
+  delegates?: readonly DelegateJobInfo[];
 }
 
 /** 一个面板：标题行 + 列表。默认跟随 live 开合；用户点过就按用户的，live 翻转时回到默认 */
@@ -55,9 +60,15 @@ function DockPanel({ className, icon, busy, label, live, children }: {
   );
 }
 
-export const SessionDock = memo(function SessionDock({ turns, sessionKey, onOpenSubagent }: SessionDockProps) {
+export const SessionDock = memo(function SessionDock({ turns, sessionKey, onOpenSubagent, turnOffset = 0, delegates }: SessionDockProps) {
   const { mcpServers } = useFlowMeta();
-  const activity = useMemo(() => collectActivity(turns, mcpServers), [turns, mcpServers]);
+  // 以服务端汇总为准（懒加载下已加载轮次不全）：已加载轮的实时数据优先，没加载的用汇总补齐
+  const summary = useActivitySummary(sessionKey);
+  const local = useMemo(() => collectActivity(turns, mcpServers), [turns, mcpServers]);
+  const activity = useMemo(
+    () => mergeActivitySummary(local, turns, summary, { turnOffset, mcpServers, delegates }),
+    [local, turns, summary, turnOffset, mcpServers, delegates],
+  );
   const skillGroups = useMemo(() => groupSkills(activity.skills), [activity.skills]);
   const subProg = useMemo(() => subagentProgress(activity.runs.map((a) => a.run)), [activity.runs]);
 

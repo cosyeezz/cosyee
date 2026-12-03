@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   BUILTIN_PRICES, costTotal, requestCost,
-  type CachePoint, type SessionUsage, type SubagentCost, type SubagentRun, type TokenTotals, type Turn,
+  type CachePoint, type SessionActivity, type SessionUsage, type SubagentCost, type SubagentRun, type TokenTotals, type Turn,
 } from '@cosyee/shared';
 import { OTHER_HINT, computeUsageTree, type UsageNode } from './usageTree';
 
@@ -269,5 +269,42 @@ describe('computeUsageTree', () => {
   it('empty：什么都没有时为 true，只有未定价请求时为 false', () => {
     expect(computeUsageTree({ table: BUILTIN_PRICES, points: [] }).empty).toBe(true);
     expect(computeUsageTree({ table: BUILTIN_PRICES, points: [pt({ id: 'a', input: 1, model: 'glm-4.6' })] }).empty).toBe(false);
+  });
+});
+
+describe('computeUsageTree 合并服务端活动汇总', () => {
+  const summaryOf = (subagents: SessionActivity['subagents']): SessionActivity => ({
+    version: 'v1', subagents, skills: [], mcp: [], toolCalls: {}, skillCalls: {},
+  });
+
+  it('没有用量的子代理（未加载的轮 / 刚派发）也列出来，标 noUsage，不改变合计，turnIdx 用全量序号', () => {
+    const base = fixture();
+    const before = computeUsageTree(base);
+    const r = computeUsageTree({
+      ...base,
+      activity: summaryOf([
+        { toolUseId: 'tu-a1', title: '探索', subagentType: 'Explore', status: 'done', turn: 0 },
+        { toolUseId: 'tu-old', title: '早先的委派', subagentType: 'impl', delegate: true, status: 'running', turn: 7, route: { backend: 'codex', accountId: 'c', model: CODEX } },
+      ]),
+    });
+    expect(r.total.cost).toBeCloseTo(before.total.cost, 10);
+    expect(r.subs.count).toBe((before.subs.count ?? 0) + 1);
+    const all: UsageNode[] = [];
+    const walk = (n: UsageNode) => { all.push(n); n.children.forEach(walk); };
+    walk(r.subs);
+    const old = all.find((n) => n.key === 'run:tu-old')!;
+    expect(old.noUsage).toBe(true);
+    expect(old.source).toBe('codex');
+    expect(old.run).toMatchObject({ toolUseId: 'tu-old', turnId: 't7', turnIdx: 7 });
+  });
+
+  it('已加载但还没有任何用量的子代理也列出来', () => {
+    const base = fixture();
+    const turns = [...base.turns, mkTurn('t2', [mkRun({ toolUseId: 'tu-new', title: '刚派发', subagentType: 'Explore', status: 'running' })])];
+    const r = computeUsageTree({ ...base, turns });
+    const all: UsageNode[] = [];
+    const walk = (n: UsageNode) => { all.push(n); n.children.forEach(walk); };
+    walk(r.subs);
+    expect(all.find((n) => n.key === 'run:tu-new')).toMatchObject({ noUsage: true, run: { turnIdx: 2 } });
   });
 });

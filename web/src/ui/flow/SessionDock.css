@@ -24,3 +24,6 @@
   .cz-dock__head { min-height: 36px; }
   .cz-dock > .cz-flow__agents { padding: 0; }
 }
+
+/* MCP 调用详情：汇总里还没加载的调用只有次数 */
+.cz-flow__mcp-hidden { padding: 4px 8px; color: var(--text-3); font-size: var(--fs-xs); }

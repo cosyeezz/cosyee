@@ -7,6 +7,7 @@ import {
 } from '@cosyee/shared';
 import type { SpeechUsageView } from '@cosyee/shared';
 import { api, isTransientDisconnectError, socket } from '../core/api';
+import { clearActivitySummary, keepActivitySummaryFor, setActivitySummary, useActivitySummary } from '../core/activitySummary';
 import { scheduleIdle } from '../core/idle';
 import { isPageVisible, startVisibleInterval, useVisibleInterval } from '../core/visibility';
 import { DrainContext, IDLE_DRAIN_STATE, normalizeDrainState } from '../core/drain';
@@ -1462,6 +1463,27 @@ export function MainApp() {
         .catch(() => { if (seq === subCostSeq.current) setSessionUsage({ id: selKey, data: null }); });
     }, { delayMs: 200, timeoutMs: 1500 });
   }, [boot, selKey, subCostCwd, running, viewLoading]);
+  // 会话活动汇总（子代理 / 技能 / MCP / 调用次数）：历史按轮懒加载后前端只有部分轮次，以服务端汇总为准。
+  // 首载、重连（重新加载历史）、一轮结束、委派任务快照变化时重取；内容没变不触发重渲染（见 activitySummary）
+  const activitySeq = useRef(0);
+  const delegatesKey = useMemo(
+    () => (view?.delegates ?? []).map((j) => `${j.toolUseId}:${j.state}`).join(','),
+    [view?.delegates],
+  );
+  useEffect(() => {
+    if (!selKey || !subCostCwd) {
+      clearActivitySummary();
+      return;
+    }
+    keepActivitySummaryFor(selKey);
+    if (!boot || viewLoading) return;
+    const seq = ++activitySeq.current;
+    return scheduleIdle(() => {
+      api.sessionActivity(selKey, subCostCwd)
+        .then((data) => { if (seq === activitySeq.current) setActivitySummary(selKey, data); })
+        .catch(() => { /* 取不到时各处退回本地统计 */ });
+    }, { delayMs: 150, timeoutMs: 1200 });
+  }, [boot, selKey, subCostCwd, running, viewLoading, delegatesKey]);
   // 计费方式：会话用的账号是 API 账号（官方 / 第三方地址）还是订阅账号；首屏推迟到空闲后拉取，后续账号变更立即重读
   const [accounts, setAccounts] = useState<AccountList | null>(null);
   useEffect(() => {
@@ -2090,7 +2112,22 @@ export function MainApp() {
       ? run
       : { ...run, ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(route ? { route } : {}) };
   }, [loadedSub, liveRun, delegateRec]);
-  const onOpenSubagent = useCallback((turnId: string, toolUseId: string) => setOpenSub({ turnId, toolUseId }), []);
+  // 汇总里的占位行：所在轮还没加载，先按需向上加载到那一轮再打开（轮 id 即 `t<全量序号>`）
+  const onOpenSubagent = useCallback((turnId: string, toolUseId: string) => {
+    const has = (ts: readonly Turn[]) => ts.some((t) => t.subagents.some((s) => s.toolUseId === toolUseId));
+    if (has(viewTurnsRef.current)) {
+      setOpenSub({ turnId, toolUseId });
+      return;
+    }
+    const index = turnId.startsWith('t') ? Number(turnId.slice(1)) : NaN;
+    void ensureLoaded((c) => has(c.turns) || (Number.isFinite(index) && (c.turnOffset ?? 0) <= index)).then((ok) => {
+      if (!ok) return;
+      requestAnimationFrame(() => {
+        const hit = viewTurnsRef.current.find((t) => t.subagents.some((s) => s.toolUseId === toolUseId));
+        setOpenSub({ turnId: hit?.id ?? turnId, toolUseId });
+      });
+    });
+  }, [ensureLoaded]);
   const closeSub = useCallback(() => setOpenSub(null), []);
 
   // ───────────── 本地文件预览 ─────────────
@@ -2235,9 +2272,12 @@ export function MainApp() {
   const [subOverlayLoaded, setSubOverlayLoaded] = useState(false);
   if (overlayRun && !subOverlayLoaded) setSubOverlayLoaded(true);
 
+  const dockSummary = useActivitySummary(sel?.id ?? null);
   const hasDockActivity = useMemo(
-    () => turns.some((t) => t.subagents.length > 0 || t.steps.length > 0),
-    [turns],
+    () =>
+      turns.some((t) => t.subagents.length > 0 || t.steps.length > 0) ||
+      !!(dockSummary && (dockSummary.subagents.length > 0 || dockSummary.skills.length > 0 || dockSummary.mcp.length > 0)),
+    [turns, dockSummary],
   );
 
   // ───────────── 渲染 ─────────────
@@ -2309,7 +2349,13 @@ export function MainApp() {
                 {acctUi.notice}
                 {hasDockActivity && (
                   <Suspense fallback={null}>
-                    <SessionDock turns={turns} sessionKey={sel?.id ?? null} onOpenSubagent={onOpenSubagent} />
+                    <SessionDock
+                      turns={turns}
+                      sessionKey={sel?.id ?? null}
+                      onOpenSubagent={onOpenSubagent}
+                      turnOffset={view?.conv.turnOffset ?? 0}
+                      delegates={view?.delegates ?? NO_JOBS}
+                    />
                   </Suspense>
                 )}
                 <Suspense fallback={null}>

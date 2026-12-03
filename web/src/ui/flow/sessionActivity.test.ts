@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import type { SkillLoad, SubagentRun, Turn } from '@cosyee/shared';
+import type { DelegateJobInfo, SessionActivity, SkillLoad, SubagentRun, Turn } from '@cosyee/shared';
 import { applyEvents, initState } from '../../core/reducer';
-import { collectActivity } from './sessionActivity';
+import { collectActivity, mergeActivitySummary } from './sessionActivity';
 
 const mkTurn = (over: Partial<Turn> = {}): Turn => ({
   id: 't1',
@@ -160,5 +160,62 @@ describe('collectActivity', () => {
     const act = collectActivity(s.turns, []);
     expect(act.runs).toHaveLength(1);
     expect(act.runs[0].run).toMatchObject({ toolUseId: 'A1', title: '旧调研', status: 'done' });
+  });
+});
+
+describe('mergeActivitySummary（懒加载下以服务端汇总为准）', () => {
+  const summary = (over: Partial<SessionActivity> = {}): SessionActivity => ({
+    version: 'v1', subagents: [], skills: [], mcp: [], toolCalls: {}, skillCalls: {}, ...over,
+  });
+
+  it('未加载轮的子代理建占位行，已加载的用实时 run，汇总之后新出现的排在最后；委派占位行以任务快照状态为准', () => {
+    const live = mkRun('tu-live', { status: 'running' });
+    const fresh = mkRun('tu-fresh');
+    const turns = [mkTurn({ id: 't5', subagents: [live, fresh] })];
+    const local = collectActivity(turns, []);
+    const merged = mergeActivitySummary(local, turns, summary({
+      subagents: [
+        { toolUseId: 'tu-old', title: '早先的委派', delegate: true, background: true, status: 'running', turn: 1 },
+        { toolUseId: 'tu-native', title: '原生', subagentType: 'Explore', status: 'done', turn: 2 },
+        { toolUseId: 'tu-live', title: '实时', status: 'running', turn: 5 },
+      ],
+    }), {
+      turnOffset: 5,
+      mcpServers: [],
+      delegates: [{ toolUseId: 'tu-old', state: 'paused' } as DelegateJobInfo],
+    });
+    expect(merged.runs.map((r) => r.run.toolUseId)).toEqual(['tu-old', 'tu-native', 'tu-live', 'tu-fresh']);
+    expect(merged.runs[0]).toMatchObject({ turnId: 't1', placeholder: true, run: { status: 'running', delegateState: 'paused' } });
+    expect(merged.runs[1]).toMatchObject({ turnId: 't2', placeholder: true, run: { status: 'done' } });
+    expect(merged.runs[2]!.run).toBe(live);
+    expect(merged.live.runs).toBe(true);
+  });
+
+  it('技能：早于已加载第一轮的从汇总补在前面；MCP：汇总次数减去已加载已结束轮次的差额记为 hidden', () => {
+    const step = (id: string, name: string) => ({ kind: 'tool', id, name, input: {}, result: { content: 'ok' } }) as unknown as Turn['steps'][number];
+    const turns = [mkTurn({ id: 't3', steps: [step('s1', 'mcp__github__list_issues')], skills: [mkSkill('k1', 'pdf')] })];
+    const local = collectActivity(turns, ['github']);
+    const merged = mergeActivitySummary(local, turns, summary({
+      skills: [
+        { name: 'hello', source: 'model', status: 'loaded', turn: 0 },
+        { name: 'pdf', source: 'model', status: 'loaded', turn: 3 },
+      ],
+      mcp: [
+        { server: 'github', tool: 'list_issues', calls: 4 },
+        { server: 'linear', tool: 'get_issue', calls: 2 },
+      ],
+    }), { turnOffset: 3, mcpServers: ['github'] });
+    expect(merged.skills.map((s) => s.name)).toEqual(['hello', 'pdf']);
+    const gh = merged.mcp.find((g) => g.server === 'github')!;
+    expect(gh.tools[0]).toMatchObject({ tool: 'list_issues', hidden: 3 });
+    expect(gh.callCount).toBe(4);
+    const linear = merged.mcp.find((g) => g.server === 'linear')!;
+    expect(linear.tools[0]).toMatchObject({ tool: 'get_issue', calls: [], hidden: 2 });
+  });
+
+  it('没有汇总时原样返回本地统计', () => {
+    const turns = [mkTurn({ subagents: [mkRun('a')] })];
+    const local = collectActivity(turns, []);
+    expect(mergeActivitySummary(local, turns, null, { turnOffset: 0, mcpServers: [] })).toBe(local);
   });
 });
