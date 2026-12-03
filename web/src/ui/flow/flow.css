@@ -438,6 +438,12 @@
 }
 .cz-flow__plan-dot--unread { background: var(--dot-unread); }
 .cz-flow__plan-dot--attention { background: var(--dot-attention); }
+.cz-flow__plan-dot--error { background: var(--dot-error); }
+.cz-flow__plan-dot--retry {
+  background: transparent;
+  border: 1.5px solid var(--dot-retry);
+  box-sizing: border-box;
+}
 .cz-flow__plan-open { flex: none; font-size: var(--fs-xs); }
 .cz-flow__tool-name { font-family: var(--font-mono); }
 .cz-flow__tool-path {

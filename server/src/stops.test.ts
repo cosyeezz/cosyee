@@ -527,6 +527,36 @@ describe('Manager 错误停止与自动重试', () => {
     await m.shutdown(100);
   });
 
+  it('停止记录映射为侧栏状态点：等重试 → retry，出错 → error；查看不清除，记录清除后消失，重启后保留', async () => {
+    const now = 1_700_000_000_000;
+    const { m, store, stops, dots } = setupManager({ now: () => now });
+    const changed: ServerMsg[] = [];
+    m.addClient({ send: (msg: ServerMsg) => changed.push(msg) });
+
+    stops.set(SID, { kind: 'rate_limit', reason: 'limit', attempts: 0, state: 'waiting', retryAt: now + 1000, cwd: dir, at: now });
+    expect(dots.dot(SID)).toBe('retry');
+    expect(changed).toContainEqual({ t: 'sessions.changed', cwd: dir });
+
+    // 执行中优先显示绿点；重试那一轮停下后仍是 retry
+    dots.setRunning(SID, true);
+    expect(dots.dot(SID)).toBe('running');
+    dots.setRunning(SID, false);
+    stops.set(SID, { kind: 'transient', reason: '529', attempts: 3, state: 'gave_up', cwd: dir, at: now });
+    expect(dots.dot(SID)).toBe('error');
+
+    // 蓝点被查看清除，红点不受影响
+    dots.markUnread(SID);
+    dots.viewed(SID);
+    expect(dots.dot(SID)).toBe('error');
+
+    // 重启后从 state.json 恢复
+    expect(new DotState(store).dot(SID)).toBe('error');
+
+    stops.clear(SID);
+    expect(dots.dot(SID)).toBeNull();
+    await m.shutdown(100);
+  });
+
   it('transient 累计自动重试 3 次仍失败 → gave_up；rate_limit 带新 resetsAt 不受 3 次限制', async () => {
     let now = 1_700_000_000_000;
     const { m, anyM, stops } = setupManager({ now: () => now, retryPollMs: 60_000 });
@@ -663,7 +693,8 @@ describe('Manager 错误停止与自动重试', () => {
       state: 'stopped',
       at: T_BOOT,
     });
-    expect(dots2.dot(SID)).toBe('unread');
+    expect(dots2.dot(SID)).toBe('error');
+    expect(store2.state.unread[SID]).toBe(true);
     expect(m2.knownCwd(SID)).toBe(dir);
     expect(dots2.allInflight()).toEqual({});
 
@@ -694,7 +725,8 @@ describe('Manager 错误停止与自动重试', () => {
       retryAt: T_BOOT + RECOVER_RETRY_DELAY_MS,
       at: 1000,
     });
-    expect(dots2.dot(SID)).toBe('unread');
+    expect(dots2.dot(SID)).toBe('retry');
+    expect(store2.state.unread[SID]).toBe(true);
     expect(dots2.allInflight()).toEqual({});
 
     await store2.idle();

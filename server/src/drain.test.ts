@@ -1117,7 +1117,8 @@ describe('Manager.resumeSession 主会话续接（account / restart / deliver-on
         state: 'stopped',
         at: T_NOW,
       });
-      expect(h.dots.dot(sid)).toBe('unread');
+      // 中断未处理显示红点（优先于蓝点）
+      expect(h.dots.dot(sid)).toBe('error');
     }
   });
 });

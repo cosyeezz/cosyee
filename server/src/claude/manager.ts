@@ -712,7 +712,15 @@ export class Manager {
       },
     });
     if (this.stops) {
-      this.unsubStops = this.stops.onChange((id, info) => this.emit(id, { t: 'stop', sessionId: id, info }));
+      this.unsubStops = this.stops.onChange((id, info) => {
+        this.emit(id, { t: 'stop', sessionId: id, info });
+        // 出错 / 等重试的状态点：侧栏标题前标记，查看不清除，记录清除后才消失
+        if (this.dots.setStop?.(id, info)) {
+          const cwd = info?.cwd ?? this.cwdOf.get(id) ?? this.runners.get(id)?.cwd;
+          if (cwd) this.changed(cwd);
+          else this.notifySidebar();
+        }
+      });
       this.startRetryPoller();
     }
     this.cleanPersistedQueuesOnStartup();

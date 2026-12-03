@@ -1,8 +1,9 @@
 // 会话状态点：attention（有待回应的提问 / 计划审阅）→ 橙；waiting（本轮已答完，在等后台委派 / 子代理 / 排队）→ 绿空心；
-// running（进程或后台任务在跑）→ 绿；unread（一轮结束时没人订阅且未查看）→ 蓝；其余不显示。状态点变化通过 onChange 通知（置顶据此保持 / 开始计时）。
+// running（进程或后台任务在跑）→ 绿；error（出错停下未处理，查看不清除）→ 红；retry（出错后等自动重试）→ 琥珀空心；
+// unread（一轮结束时没人订阅且未查看）→ 蓝；其余不显示。状态点变化通过 onChange 通知（置顶据此保持 / 开始计时）。
 import fs from 'node:fs';
 import path from 'node:path';
-import type { SessionDot } from '@cosyee/shared';
+import type { SessionDot, StopInfo } from '@cosyee/shared';
 import { isSafeId } from './paths.js';
 import type { StateStore } from './workspaces.js';
 
@@ -74,6 +75,12 @@ function sanitizeInflightMap(raw: unknown, deleted?: Record<string, unknown>): R
   return out;
 }
 
+/** 停止记录对应的状态点：等自动重试（含重试那一轮）→ retry；放弃 / 停止 / 中断 → error */
+function stopMark(info: StopInfo | null | undefined): 'error' | 'retry' | null {
+  if (!info) return null;
+  return info.state === 'waiting' || info.state === 'retrying' ? 'retry' : 'error';
+}
+
 /** 状态点变化回调：before / after 为变化前后的状态点 */
 export type DotChangeListener = (id: string, before: SessionDot, after: SessionDot) => void;
 
@@ -87,6 +94,8 @@ export class DotState {
   onChange: DotChangeListener | null = null;
   /** 按会话、按来源记录活跃后台任务数，不同来源互不覆盖 */
   private background = new Map<string, Partial<Record<BackgroundSource, number>>>();
+  /** 因错误停下、尚未处理的会话（镜像 state.json 的 stops） */
+  private stopMarks = new Map<string, 'error' | 'retry'>();
   private readonly inflightFile: string;
   private inflight: Record<string, InflightRecord> = {};
   private tmpSeq = 0;
@@ -94,6 +103,10 @@ export class DotState {
   constructor(private readonly store: StateStore) {
     this.inflightFile = path.join(this.store.dir, 'inflight.json');
     this.loadAndMigrateInflight();
+    for (const [id, info] of Object.entries(this.store.state.stops ?? {})) {
+      const mark = stopMark(info);
+      if (mark) this.stopMarks.set(id, mark);
+    }
   }
 
   /** inflight.json 绝对路径 */
@@ -286,10 +299,24 @@ export class DotState {
     return this.running.has(id) || this.hasBackground(id);
   }
 
+  /**
+   * 停止记录变化（StopStore.onChange）时调用：waiting / retrying → 等待自动重试；gave_up / stopped → 出错待处理；
+   * null = 记录已清除（用户重发 / 回退 / 删除、重试成功）。查看会话不清除。返回 dot 是否有变化。
+   */
+  setStop(id: string, info: StopInfo | null): boolean {
+    const before = this.dot(id);
+    const mark = stopMark(info);
+    if (mark) this.stopMarks.set(id, mark);
+    else this.stopMarks.delete(id);
+    return this.settle(id, before);
+  }
+
   dot(id: string): SessionDot {
     if (this.attention.has(id)) return 'attention';
     if (this.waiting.has(id) && this.isRunning(id)) return 'waiting';
     if (this.isRunning(id)) return 'running';
+    const stop = this.stopMarks.get(id);
+    if (stop) return stop;
     if (this.store.state.unread[id]) return 'unread';
     return null;
   }

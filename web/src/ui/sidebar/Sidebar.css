@@ -290,6 +290,12 @@
 }
 .cz-sidebar__dot--unread { background: var(--dot-unread); }
 .cz-sidebar__dot--attention { background: var(--dot-attention); }
+.cz-sidebar__dot--error { background: var(--dot-error); }
+.cz-sidebar__dot--retry {
+  background: transparent;
+  border: 1.5px solid var(--dot-retry);
+  box-sizing: border-box;
+}
 @keyframes cz-dot-waiting {
   0%, 100% { opacity: 1; }
   50% { opacity: .4; }

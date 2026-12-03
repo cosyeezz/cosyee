@@ -336,7 +336,9 @@ describe('Manager.recoverInterrupted 主会话自动续接', () => {
         state: 'stopped',
         at: T_BOOT,
       });
-      expect(dots2.dot(sid)).toBe('unread');
+      // 中断未处理显示红点（优先于蓝点），未读标记仍在
+      expect(dots2.dot(sid)).toBe('error');
+      expect(store2.state.unread[sid]).toBe(true);
     }
 
     await m2.shutdown(100);

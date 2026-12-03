@@ -648,6 +648,8 @@ function statusInfo(target: SessionCardTarget): { cls: string; text: string } {
   if (target.dot === 'attention') return { cls: 'attention', text: '需要你处理' };
   if (target.dot === 'waiting') return { cls: 'waiting', text: '等待后台' };
   if (target.dot === 'running') return { cls: 'running', text: '执行中' };
+  if (target.dot === 'error') return { cls: 'error', text: '出错停下，待处理' };
+  if (target.dot === 'retry') return { cls: 'retry', text: '出错，等待自动重试' };
   if (target.dot === 'unread') return { cls: 'unread', text: '已完成，未查看' };
   return { cls: 'idle', text: '空闲' };
 }

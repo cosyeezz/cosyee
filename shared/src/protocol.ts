@@ -26,9 +26,12 @@ export interface Workspace {
  * 会话列表的状态点（优先级从高到低）：
  * attention=橙色（需要你处理：AskUserQuestion 提问 / ExitPlanMode 计划审阅等待回应），
  * waiting=绿色空心（模型这一轮已答完，在等后台委派 / 子代理 / 排队消息），
- * running=绿色（执行中），unread=蓝色（已完成未查看），null=不显示（看过了）
+ * running=绿色（执行中），
+ * error=红色（这一轮出错停下，查看不清除；重发消息 / 重试成功 / 回退后才消失），
+ * retry=琥珀色空心（出错后在等自动重试，如额度用尽等重置），
+ * unread=蓝色（已完成未查看），null=不显示（看过了）
  */
-export type SessionDot = 'attention' | 'waiting' | 'running' | 'unread' | null;
+export type SessionDot = 'attention' | 'waiting' | 'running' | 'error' | 'retry' | 'unread' | null;
 
 /** 计划结局：pending=待审批，approved=已批准执行，handoff=已转新会话执行，dropped=未执行（被改 / 被丢弃） */
 export type PlanStatus = 'pending' | 'approved' | 'handoff' | 'dropped';

@@ -121,6 +121,12 @@
 }
 .cz-scard__dot--unread { background: var(--dot-unread); }
 .cz-scard__dot--attention { background: var(--dot-attention); }
+.cz-scard__dot--error { background: var(--dot-error); }
+.cz-scard__dot--retry {
+  background: transparent;
+  border: 1.5px solid var(--dot-retry);
+  box-sizing: border-box;
+}
 .cz-scard__dot--idle { background: var(--text-3); opacity: .55; }
 .cz-scard__dot--deleted { background: var(--danger); opacity: .7; }
 @keyframes cz-scard-dot-waiting {

@@ -150,6 +150,12 @@
 }
 .cz-prail__dot--unread { background: var(--dot-unread); }
 .cz-prail__dot--attention { background: var(--dot-attention); }
+.cz-prail__dot--error { background: var(--dot-error); }
+.cz-prail__dot--retry {
+  background: transparent;
+  border: 1.5px solid var(--dot-retry);
+  box-sizing: border-box;
+}
 @keyframes cz-prail-dot-waiting {
   0%, 100% { opacity: 1; }
   50% { opacity: .4; }
