@@ -74,6 +74,7 @@ const PromptPanel = lazy(() => import('../ui/prompt/PromptPanel').then((m) => ({
 const TwoFactorPanel = lazy(() => import('../ui/twofa/TwoFactorPanel'));
 const CheckinPanel = lazy(() => import('../ui/checkin/CheckinPanel'));
 const TailnetPanel = lazy(() => import('../ui/tailnet/TailnetPanel'));
+const CollabPanel = lazy(() => import('../ui/collab/CollabPanel'));
 const SpeechUsagePanel = lazy(() => import('../ui/speech/SpeechUsagePanel'));
 const FilesPanel = lazy(() => import('../ui/transfer/FilesPanel'));
 const DesignSystemPanel = lazy(() => import('../ui/designSystem/DesignSystemPanel'));
@@ -331,6 +332,9 @@ export function MainApp() {
   const [tailnetOpen, setTailnetOpen] = useState(false);
   const [tailnetLoaded, setTailnetLoaded] = useState(false);
 
+  const [collabOpen, setCollabOpen] = useState(false);
+  const [collabLoaded, setCollabLoaded] = useState(false);
+
   const [filesOpen, setFilesOpen] = useState(false);
   const [filesLoaded, setFilesLoaded] = useState(false);
 
@@ -349,6 +353,7 @@ export function MainApp() {
         setToolboxOpen(false);
         setCheckinOpen(false);
         setTailnetOpen(false);
+        setCollabOpen(false);
         setFilesOpen(false);
         setDesignOpen(false);
       }
@@ -365,6 +370,7 @@ export function MainApp() {
         setToolboxOpen(false);
         setTwoFaOpen(false);
         setTailnetOpen(false);
+        setCollabOpen(false);
         setFilesOpen(false);
         setDesignOpen(false);
       }
@@ -389,6 +395,24 @@ export function MainApp() {
   }, []);
   const closeTailnet = useCallback(() => setTailnetOpen(false), []);
 
+  const toggleCollab = useCallback(() => {
+    setCollabLoaded(true);
+    setCollabOpen((o) => {
+      const next = !o;
+      if (next) {
+        setToolboxOpen(false);
+        setTwoFaOpen(false);
+        setCheckinOpen(false);
+        setTailnetOpen(false);
+        setSpeechUsageOpen(false);
+        setFilesOpen(false);
+        setDesignOpen(false);
+      }
+      return next;
+    });
+  }, []);
+  const closeCollab = useCallback(() => setCollabOpen(false), []);
+
   // 语音用量管理页（居中模态）；图标上的小红点 = 有云端额度已停用
   const [speechUsageOpen, setSpeechUsageOpen] = useState(false);
   const [speechUsageLoaded, setSpeechUsageLoaded] = useState(false);
@@ -402,6 +426,7 @@ export function MainApp() {
         setTwoFaOpen(false);
         setCheckinOpen(false);
         setTailnetOpen(false);
+        setCollabOpen(false);
         setFilesOpen(false);
         setDesignOpen(false);
       }
@@ -445,6 +470,7 @@ export function MainApp() {
         setTwoFaOpen(false);
         setCheckinOpen(false);
         setTailnetOpen(false);
+        setCollabOpen(false);
         setDesignOpen(false);
       }
       return next;
@@ -458,6 +484,7 @@ export function MainApp() {
     setTwoFaOpen(false);
     setCheckinOpen(false);
     setTailnetOpen(false);
+    setCollabOpen(false);
     setDesignOpen(false);
   }, []);
 
@@ -470,6 +497,7 @@ export function MainApp() {
         setTwoFaOpen(false);
         setCheckinOpen(false);
         setTailnetOpen(false);
+        setCollabOpen(false);
         setSpeechUsageOpen(false);
         setFilesOpen(false);
       }
@@ -499,9 +527,11 @@ export function MainApp() {
         toggleFiles();
       } else if (id === 'design') {
         toggleDesign();
+      } else if (id === 'collab') {
+        toggleCollab();
       }
     },
-    [toggleTwoFa, toggleCheckin, toggleTailnet, toggleSpeechUsage, toggleFiles, toggleDesign],
+    [toggleTwoFa, toggleCheckin, toggleTailnet, toggleSpeechUsage, toggleFiles, toggleDesign, toggleCollab],
   );
 
   // 启动空闲后静默拉一次签到缓存状态，用于顶栏 / 工具箱上的未签警告点（不占首屏关键路径）
@@ -523,6 +553,7 @@ export function MainApp() {
     window.addEventListener('cosyee:tailnet', toggleTailnet);
     window.addEventListener('cosyee:files', toggleFiles);
     window.addEventListener('cosyee:design', toggleDesign);
+    window.addEventListener('cosyee:collab', toggleCollab);
     window.addEventListener('cosyee:toolbox', toggleToolbox);
     const stopCompat = installTitlebarTwoFaCompat(setHasTitlebar, () => twoFaOpenRef.current);
     return () => {
@@ -531,10 +562,11 @@ export function MainApp() {
       window.removeEventListener('cosyee:tailnet', toggleTailnet);
       window.removeEventListener('cosyee:files', toggleFiles);
       window.removeEventListener('cosyee:design', toggleDesign);
+      window.removeEventListener('cosyee:collab', toggleCollab);
       window.removeEventListener('cosyee:toolbox', toggleToolbox);
       stopCompat();
     };
-  }, [toggleTwoFa, toggleCheckin, toggleTailnet, toggleFiles, toggleDesign, toggleToolbox]);
+  }, [toggleTwoFa, toggleCheckin, toggleTailnet, toggleFiles, toggleDesign, toggleCollab, toggleToolbox]);
   useEffect(() => {
     syncInjectedTitlebarState(twoFaOpen);
     window.dispatchEvent(new CustomEvent('cosyee:2fa-state', { detail: { open: twoFaOpen } }));
@@ -551,6 +583,9 @@ export function MainApp() {
   useEffect(() => {
     window.dispatchEvent(new CustomEvent('cosyee:design-state', { detail: { open: designOpen } }));
   }, [designOpen]);
+  useEffect(() => {
+    window.dispatchEvent(new CustomEvent('cosyee:collab-state', { detail: { open: collabOpen } }));
+  }, [collabOpen]);
   useEffect(() => {
     const detail = { open: toolboxOpen, placement: toolPlacement, checkinDot };
     (window as { __cosyeeToolboxState?: typeof detail }).__cosyeeToolboxState = detail;
@@ -569,11 +604,19 @@ export function MainApp() {
   /** 当前工作空间的会话 */
   const sessions = useMemo(() => (cwd ? sessionMap[pathKey(cwd)] ?? [] : []), [sessionMap, cwd]);
   /** 所有工作空间的会话（侧栏分组用；当前工作空间不在列表里时也算上） */
+  // 跨机协同：别的机器委派过来的会话落在本机的协同工作空间里；它不在工作空间列表时也读进来，但只取带 peer 来源的会话
+  const [collabDir, setCollabDir] = useState<string | null>(null);
+  const collabDirRef = useRef<string | null>(null);
+  collabDirRef.current = collabDir;
   const allSessions = useMemo(() => {
     const dirs = wsState.list.map((w) => w.path);
     if (cwd && !dirs.some((d) => samePath(d, cwd))) dirs.push(cwd);
-    return dirs.flatMap((d) => sessionMap[pathKey(d)] ?? []);
-  }, [sessionMap, wsState.list, cwd]);
+    const out = dirs.flatMap((d) => sessionMap[pathKey(d)] ?? []);
+    if (collabDir && !dirs.some((d) => samePath(d, collabDir))) {
+      for (const s of sessionMap[pathKey(collabDir)] ?? []) if (s.peer) out.push(s);
+    }
+    return out;
+  }, [sessionMap, wsState.list, cwd, collabDir]);
   /** 对每个工作空间缓存的会话列表做同一个改动（比如清掉蓝点、改标题） */
   const mapSessions = useCallback((fn: (l: SessionSummary[]) => SessionSummary[]) => {
     setSessionMap((m) => Object.fromEntries(Object.entries(m).map(([k, l]) => [k, fn(l)])));
@@ -740,6 +783,20 @@ export function MainApp() {
     }
   }, [wsPaths, loadSessions]);
 
+  // 协同工作空间：启动空闲后问一次服务端（老版本服务端没有这个接口，静默）；不在列表里时单独读它的会话
+  useEffect(() => {
+    if (!boot) return;
+    let cancelled = false;
+    const cancelIdle = scheduleIdle(() => {
+      api.collabInfo().then((i) => { if (!cancelled) setCollabDir(i.workspace); }, () => {});
+    }, { delayMs: 800, timeoutMs: 3000 });
+    return () => { cancelled = true; cancelIdle(); };
+  }, [boot]);
+  useEffect(() => {
+    if (!collabDir || samePath(collabDir, cwdRef.current) || wsListRef.current.some((w) => samePath(w.path, collabDir))) return;
+    void loadSessions(collabDir);
+  }, [collabDir, wsPaths, loadSessions]);
+
   // 分支跟着「打开的会话」走（置顶里别的工作空间的会话也要显示它自己的分支）
   useEffect(() => {
     setBranch(null);
@@ -750,6 +807,8 @@ export function MainApp() {
   const refreshSidebar = useCallback(() => {
     loadSessions(cwdRef.current);
     for (const w of wsListRef.current) if (!samePath(w.path, cwdRef.current)) loadSessions(w.path);
+    const cd = collabDirRef.current;
+    if (cd && !samePath(cd, cwdRef.current) && !wsListRef.current.some((w) => samePath(w.path, cd))) loadSessions(cd);
     loadPins();
     loadDeleted();
   }, [loadSessions, loadPins, loadDeleted]);
@@ -758,7 +817,7 @@ export function MainApp() {
   useEffect(() => socket.on((m) => {
     if (m.t === 'sessions.changed') {
       // 侧栏显示所有工作空间的会话：列表里任何一个工作空间有变化都要重读
-      if (samePath(m.cwd, cwd) || wsListRef.current.some((w) => samePath(w.path, m.cwd))) loadSessions(m.cwd);
+      if (samePath(m.cwd, cwd) || wsListRef.current.some((w) => samePath(w.path, m.cwd)) || (collabDirRef.current && samePath(m.cwd, collabDirRef.current))) loadSessions(m.cwd);
       loadPins();
     } else if (m.t === 'sidebar.changed') {
       refreshSidebar();
@@ -2486,6 +2545,19 @@ export function MainApp() {
                 <Icon name="transfer" size={18} />
               </button>
             )}
+            {toolPlacement.collab && (
+              <button
+                type="button"
+                className="cz-shell__expand"
+                data-collab-trigger=""
+                onClick={toggleCollab}
+                title="跨机协同"
+                aria-label="跨机协同"
+                aria-pressed={collabOpen}
+              >
+                <Icon name="swap-h" size={18} />
+              </button>
+            )}
             {toolPlacement.design && (
               <button
                 type="button"
@@ -2712,7 +2784,7 @@ export function MainApp() {
         onToggleTopbar={setToolInTopbar}
         onSelectTool={handleSelectToolboxTool}
         checkinDot={checkinDot}
-        activeTool={designOpen ? 'design' : filesOpen ? 'files' : speechUsageOpen ? 'speech' : tailnetOpen ? 'tailnet' : checkinOpen ? 'checkin' : twoFaOpen ? 'twofa' : browserShown ? 'browser' : null}
+        activeTool={collabOpen ? 'collab' : designOpen ? 'design' : filesOpen ? 'files' : speechUsageOpen ? 'speech' : tailnetOpen ? 'tailnet' : checkinOpen ? 'checkin' : twoFaOpen ? 'twofa' : browserShown ? 'browser' : null}
       />
       {twoFaLoaded && (
         <Suspense fallback={null}>
@@ -2732,6 +2804,11 @@ export function MainApp() {
       {tailnetLoaded && (
         <Suspense fallback={null}>
           <TailnetPanel open={tailnetOpen} onClose={closeTailnet} onStartInNewSession={startInNewSession} />
+        </Suspense>
+      )}
+      {collabLoaded && (
+        <Suspense fallback={null}>
+          <CollabPanel open={collabOpen} onClose={closeCollab} sessions={allSessions} onJump={jumpToSession} onWorkspaceChange={setCollabDir} />
         </Suspense>
       )}
       {speechUsageLoaded && (

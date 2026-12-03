@@ -123,6 +123,7 @@ export class Trash {
     delete st.unread[id];
     delete st.forks[id];
     if (st.replies) delete st.replies[id];
+    if (st.sessionPeers) delete st.sessionPeers[id];
     this.pins.clear(id);
     this.stops?.clear(id);
     this.store.save();

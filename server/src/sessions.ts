@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import {
-  type CachePoint, type CostParts, type ModelTokenTotals, type PinKind, type PlanBrief, type PriceTable, type ReplyMap, type RequestUsage,
+  type CachePoint, type CostParts, type ModelTokenTotals, type PeerOrigin, type PinKind, type PlanBrief, type PriceTable, type ReplyMap, type RequestUsage,
   type SessionConfig, type SessionDetail, type SessionSummary, type SessionUsage, type SubagentCost, type TokenTotals, type TokenUsageSide,
   ZERO_COST, addCost, cachePointOf, mergeTools, requestCost, uncachedCost,
 } from '@cosyee/shared';
@@ -307,6 +307,8 @@ export interface SessionFlags {
   planOf?(id: string): { plan?: PlanBrief; planHandoffs?: { toolUseId: string; to: string }[]; planFrom?: { sessionId: string; toolUseId?: string } } | null;
   /** 会话正在运行的常驻后台任务数（不卡住一轮）；0 不带 */
   persistentOf?(id: string): number;
+  /** 跨机协同来源（别的机器委派过来的会话）；本机会话返回 undefined / null */
+  peerOf?(id: string): PeerOrigin | null | undefined;
 }
 
 export class Sessions {
@@ -511,7 +513,13 @@ export class Sessions {
       ...this.configField(id),
       ...this.planField(id),
       ...this.persistentField(id),
+      ...this.peerField(id),
     };
+  }
+
+  private peerField(id: string): Pick<SessionSummary, 'peer'> {
+    const peer = this.flags?.peerOf?.(id);
+    return peer ? { peer } : {};
   }
 
   private planField(id: string): Pick<SessionSummary, 'plan' | 'planHandoffs' | 'planFrom'> {
@@ -545,6 +553,7 @@ export class Sessions {
         ...this.configField(id, scan),
         ...this.planField(id),
         ...this.persistentField(id),
+        ...this.peerField(id),
       };
     } catch {
       return null;
@@ -560,6 +569,21 @@ export class Sessions {
     } catch {
       return null;
     }
+  }
+
+  /** 同步取已缓存扫描里的会话标题（跨机协同填 origin.title 用）；未命中返回空串 */
+  cachedTitle(id: string): string {
+    if (!id) return '';
+    const suffix = `${id}.jsonl`;
+    for (const [file, entry] of this.cache) {
+      if (file.endsWith(suffix)) {
+        const sep = file.length - suffix.length - 1;
+        if (sep < 0 || file[sep] === '/' || file[sep] === '\\') {
+          return pickTitle(entry.scan, id);
+        }
+      }
+    }
+    return '';
   }
 
   private async scanFile(file: string, st: fs.Stats): Promise<Scan> {
@@ -650,8 +674,8 @@ export class Sessions {
     return job;
   }
 
-  private async readDetail(file: string): Promise<SessionDetail> {
-    const scan = new DetailScan();
+  private async readDetail(file: string, full = false): Promise<SessionDetail> {
+    const scan = new DetailScan({ fullReply: full });
     const rl = readline.createInterface({ input: fs.createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity });
     try {
       for await (const line of rl) if (line) scan.push(line);
@@ -662,7 +686,7 @@ export class Sessions {
   }
 
   /** 会话悬浮卡片详情：按 mtimeMs + size 缓存，并发请求合并成一次流式读取。已软删除但文件仍在的会话也可读。 */
-  async detail(id: string, cwd: string): Promise<SessionDetail> {
+  async detail(id: string, cwd: string, opts?: { full?: boolean }): Promise<SessionDetail> {
     const loc = await this.locate(id, cwd);
     if (!loc) throw new HttpError(404, '会话不存在');
     let st: fs.Stats;
@@ -675,6 +699,16 @@ export class Sessions {
       const sw = this.flags?.accountSwitchingOf?.(id);
       return sw !== undefined ? { ...detail, accountSwitching: sw } : detail;
     };
+    if (opts?.full) {
+      const key = `${loc.file}\0${st.mtimeMs}\0${st.size}\0full`;
+      const pending = this.detailInflight.get(key);
+      if (pending) return withLive(await pending);
+      const job = this.readDetail(loc.file, true).finally(() => {
+        this.detailInflight.delete(key);
+      });
+      this.detailInflight.set(key, job);
+      return withLive(await job);
+    }
     const hit = this.detailCache.get(loc.file);
     if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return withLive(hit.detail);
 

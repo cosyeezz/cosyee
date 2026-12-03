@@ -232,6 +232,7 @@ export default function CheckinPanelDevPage() {
     speech: true,
     files: false,
     design: false,
+    collab: false,
   });
   const [activeTool, setActiveTool] = useState<ToolboxToolId | null>('checkin');
   const [mixedOverview, setMixedOverview] = useState<CheckinOverview>(() => createMixedOverview());

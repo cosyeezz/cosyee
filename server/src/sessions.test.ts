@@ -486,4 +486,56 @@ describe('detail', () => {
     expect(d.userMessages).toBe(1);
     expect(d.firstPrompt).toBe('只回复 ok');
   });
+
+  it('summarize 与 placeholder 透传 peer 字段（无 peer 时不带该键）', async () => {
+    const peer = { machine: 'mac-mini', sessionId: 'src-session-1', title: '来源会话' };
+    const withPeer = new Sessions(dots, {
+      isDeleted: () => false,
+      pinKind: () => null,
+      peerOf: (id) => (id === SID ? peer : undefined),
+    });
+
+    const rows = await withPeer.list(CWD);
+    const withRow = rows.find((r) => r.id === SID);
+    const withoutRow = rows.find((r) => r.id !== SID);
+    expect(withRow?.peer).toEqual(peer);
+    if (withoutRow) expect('peer' in withoutRow).toBe(false);
+
+    const got = await withPeer.get(SID, CWD);
+    expect(got?.peer).toEqual(peer);
+
+    const phWith = withPeer.placeholder(SID, CWD);
+    expect(phWith?.peer).toEqual(peer);
+
+    const phWithout = withPeer.placeholder('other-session-id', CWD);
+    expect(phWithout).not.toBeNull();
+    expect('peer' in phWithout!).toBe(false);
+  });
+
+  it('detail(full=true) 额外返回完整未截断的多行 lastReplyFull，默认不带该字段', async () => {
+    const FID = '00000000-0000-4000-8000-0000000000f1';
+    const dir = path.join(tmp, 'projects', encodeCwd(CWD));
+    const file = path.join(dir, `${FID}.jsonl`);
+    const longReply = `第一行结论\n\n第二行明细：${'甲乙丙丁'.repeat(80)}\n第三行收尾`;
+    const lines = [
+      JSON.stringify({
+        type: 'user', uuid: 'u1', parentUuid: null, timestamp: '2026-01-01T00:00:00Z',
+        message: { role: 'user', content: '请给出完整结论' },
+      }),
+      JSON.stringify({
+        type: 'assistant', uuid: 'a1', parentUuid: 'u1', timestamp: '2026-01-01T00:00:05Z',
+        message: { model: 'claude-sonnet-5-5', content: [{ type: 'text', text: longReply }] },
+      }),
+    ];
+    fs.writeFileSync(file, lines.join('\n') + '\n');
+
+    const compact = await sessions.detail(FID, CWD);
+    expect('lastReplyFull' in compact).toBe(false);
+    expect(compact.lastReply).not.toBe(longReply);
+    expect(compact.lastReply).not.toContain('\n');
+
+    const full = await sessions.detail(FID, CWD, { full: true });
+    expect(full.lastReply).toBe(compact.lastReply);
+    expect(full.lastReplyFull).toBe(longReply);
+  });
 });

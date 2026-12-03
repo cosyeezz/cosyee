@@ -23,6 +23,8 @@ export interface DelegateAgent {
   skills?: string[];
   omitClaudeMd: boolean;
   omitGitStatus: boolean;
+  /** 跨机协同远端机器代理（仅服务端使用）：路由时走 RemoteBackend */
+  remote?: { machine: string };
 }
 
 export interface AgentScope {
@@ -430,9 +432,40 @@ function mergeBuiltinAndDisk(disk: Map<string, DelegateAgent>): DelegateAgent[] 
   return out;
 }
 
-/** 列出全部代理类型（含已关闭的）：内置（被磁盘同名覆盖则用磁盘的）+ 磁盘自定义 */
+let remoteAgentsProvider: (() => DelegateAgent[]) | null = null;
+
+/** 注册动态远端代理提供方（如 CollabPeers）；传 null 清除 */
+export function setRemoteAgentsProvider(fn: (() => DelegateAgent[]) | null): void {
+  remoteAgentsProvider = fn;
+}
+
+function appendRemoteAgents(base: DelegateAgent[]): DelegateAgent[] {
+  if (!remoteAgentsProvider) return base;
+  let extra: DelegateAgent[];
+  try {
+    extra = remoteAgentsProvider();
+  } catch {
+    return base;
+  }
+  if (!extra.length) return base;
+  const seen = new Set(base.map((a) => a.name));
+  const out = [...base];
+  for (const a of extra) {
+    if (!a.name || seen.has(a.name)) continue;
+    seen.add(a.name);
+    out.push(a);
+  }
+  return out;
+}
+
+/** 列出全部代理类型（含已关闭的）：内置（被磁盘同名覆盖则用磁盘的）+ 磁盘自定义 + 动态远端机器 */
 export function listAllAgents(scope: Omit<AgentScope, 'disabled'>): DelegateAgent[] {
-  return mergeBuiltinAndDisk(scanDiskAgents(scope.configDir, scope.cwd));
+  return appendRemoteAgents(mergeBuiltinAndDisk(scanDiskAgents(scope.configDir, scope.cwd)));
+}
+
+/** 仅列出本地（内置 + 磁盘自定义）代理类型名，不含动态注入的远端机器代理（供机器发现判断重名，避免循环依赖） */
+export function listLocalAgentNames(scope: Omit<AgentScope, 'disabled'>): string[] {
+  return mergeBuiltinAndDisk(scanDiskAgents(scope.configDir, scope.cwd)).map((a) => a.name);
 }
 
 /** 异步列出全部代理类型（带短 TTL + stale-while-revalidate 缓存，HTTP 请求路径使用） */
@@ -441,7 +474,7 @@ export async function listAllAgentsAsync(
   opts?: { ttlMs?: number; now?: () => number },
 ): Promise<DelegateAgent[]> {
   const disk = await getDiskAgentsAsync(scope.configDir, scope.cwd, opts);
-  return mergeBuiltinAndDisk(disk);
+  return appendRemoteAgents(mergeBuiltinAndDisk(disk));
 }
 
 /** 按名字查找磁盘自定义智能体（项目 > 用户 > 插件）；内置或不存在返回 undefined */

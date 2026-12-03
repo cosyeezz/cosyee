@@ -14,7 +14,11 @@ import {
   formatAgentList,
   isReadOnlyAgent,
   listAgents,
+  listAllAgents,
+  listAllAgentsAsync,
+  listLocalAgentNames,
   resolveAgent,
+  setRemoteAgentsProvider,
 } from './delegate/agents.js';
 import { type GitRunner, taskContext } from './delegate/context.js';
 
@@ -342,5 +346,57 @@ describe('taskContext', () => {
     const outClean = await taskContext({ agent: gp, cwd, configDir, now: fixedDate, git: cleanGit });
     expect(outClean).toContain('Status:\n(clean)');
     expect(outClean).toContain('Main branch (you will usually use this for PRs): main');
+  });
+});
+
+describe('remote agents provider', () => {
+  afterEach(() => {
+    setRemoteAgentsProvider(null);
+  });
+
+  const makeRemote = (name: string, machine = name): DelegateAgent => ({
+    name,
+    description: `在 ${machine}（macOS）上执行：由那台机器上的 agent 用它自己的环境处理`,
+    prompt: '',
+    source: 'userSettings',
+    omitClaudeMd: true,
+    omitGitStatus: true,
+    remote: { machine },
+  });
+
+  it('注入的远端 agent 出现在 listAllAgents / listAllAgentsAsync / resolveAgent / formatAgentList 中，但不进 listLocalAgentNames', async () => {
+    setRemoteAgentsProvider(() => [makeRemote('mac-mini'), makeRemote('remote-Explore', 'explore')]);
+    const scope = { configDir, cwd, disabled: [] as string[] };
+
+    const allSync = listAllAgents(scope);
+    expect(allSync.find((a) => a.name === 'mac-mini')?.remote).toEqual({ machine: 'mac-mini' });
+    expect(allSync.find((a) => a.name === 'remote-Explore')?.remote).toEqual({ machine: 'explore' });
+
+    const allAsync = await listAllAgentsAsync(scope);
+    expect(allAsync.find((a) => a.name === 'mac-mini')?.remote).toEqual({ machine: 'mac-mini' });
+
+    const resolved = resolveAgent(scope, 'mac-mini');
+    expect('error' in resolved).toBe(false);
+    if (!('error' in resolved)) {
+      expect(resolved.remote).toEqual({ machine: 'mac-mini' });
+    }
+
+    const formatted = formatAgentList(listAgents(scope), 'mac-mini');
+    expect(formatted).toContain('- mac-mini: 在 mac-mini（macOS）上执行');
+
+    const localNames = listLocalAgentNames(scope);
+    expect(localNames).not.toContain('mac-mini');
+    expect(localNames).not.toContain('remote-Explore');
+  });
+
+  it('与本地 agent 重名时本地优先，不重复出现', () => {
+    setRemoteAgentsProvider(() => [makeRemote('Explore', 'explore'), makeRemote('linux-box')]);
+    const scope = { configDir, cwd, disabled: [] as string[] };
+    const all = listAllAgents(scope);
+    const explores = all.filter((a) => a.name === 'Explore');
+    expect(explores).toHaveLength(1);
+    expect(explores[0]!.source).toBe('builtin');
+    expect(explores[0]!.remote).toBeUndefined();
+    expect(all.some((a) => a.name === 'linux-box')).toBe(true);
   });
 });

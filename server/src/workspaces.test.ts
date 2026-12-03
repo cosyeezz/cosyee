@@ -2,8 +2,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DEFAULT_VIDEO_SETTINGS } from '@cosyee/shared';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { StateStore, sanitizeVideoSettings } from './workspaces.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { StateStore, sanitizeCollabSettings, sanitizePeerOrigin, sanitizeVideoSettings } from './workspaces.js';
+import { DotState } from './state.js';
+import { Pins } from './pins.js';
+import { Trash } from './trash.js';
 
 describe('video 设置校验与持久化', () => {
   let tmp: string;
@@ -200,5 +203,72 @@ describe('video 设置校验与持久化', () => {
     // 软删除清 pinned 但不删 plans / planOrigins
     expect(store.state.pinned[delId]).toBeUndefined();
     expect(store.state.plans[delId]).toEqual([{ promptId: 'pd1', toolUseId: 'tu_d', status: 'approved', at: 500 }]);
+  });
+
+  it('sessionPeers 与 collab 设置校验清洗、持久化、内容不变不写盘、永久删除时清理', async () => {
+    const file = path.join(tmp, 'state-collab.json');
+    const wsDir = path.join(tmp, 'collab-ws');
+    fs.mkdirSync(wsDir);
+    const sidOk = '11111111-1111-4111-8111-111111111111';
+    const sidBad = '22222222-2222-4222-8222-222222222222';
+    const sidType = '33333333-3333-4333-8333-333333333333';
+
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        sessionPeers: {
+          [sidOk]: { machine: 'mac-mini', sessionId: 'src-1', title: '源会话' },
+          [sidBad]: { machine: 'mac-mini', sessionId: 'src-2' }, // 缺少 title
+          [sidType]: { machine: 123, sessionId: 'src-3', title: '错类型' },
+          '../bad': { machine: 'mac-mini', sessionId: 'src-4', title: '非法 id' },
+        },
+        collab: { workspace: 12345 },
+      }),
+    );
+
+    const store = new StateStore(file);
+    expect(store.getSessionPeer(sidOk)).toEqual({ machine: 'mac-mini', sessionId: 'src-1', title: '源会话' });
+    expect(store.getSessionPeer(sidBad)).toBeUndefined();
+    expect(store.getSessionPeer(sidType)).toBeUndefined();
+    expect(store.state.sessionPeers?.['../bad']).toBeUndefined();
+    expect(store.getCollabSettings()).toEqual({});
+    expect(store.collabWorkspace()).toBe(os.homedir());
+
+    // sanitize helper 单测
+    expect(sanitizePeerOrigin({ machine: ' ', sessionId: 's1', title: 't' })).toBeNull();
+    expect(sanitizePeerOrigin({ machine: 'm', sessionId: 's1', title: '' })).toEqual({ machine: 'm', sessionId: 's1', title: '' });
+    expect(sanitizeCollabSettings({ workspace: '   ' })).toEqual({});
+    expect(sanitizeCollabSettings({ workspace: `  ${wsDir}  ` })).toEqual({ workspace: wsDir });
+
+    // 内容不变不写盘；title 变化才写盘
+    const saveSpy = vi.spyOn(store, 'save');
+    expect(store.setSessionPeer(sidOk, { machine: 'mac-mini', sessionId: 'src-1', title: '源会话' })).toBe(false);
+    expect(saveSpy).not.toHaveBeenCalled();
+
+    expect(store.setSessionPeer(sidOk, { machine: 'mac-mini', sessionId: 'src-1', title: '新标题' })).toBe(true);
+    expect(saveSpy).toHaveBeenCalledTimes(1);
+    expect(store.getSessionPeer(sidOk)).toEqual({ machine: 'mac-mini', sessionId: 'src-1', title: '新标题' });
+
+    // collabWorkspace 存在时返回配置目录，不存在时回落 os.homedir()
+    store.setCollabSettings({ workspace: wsDir });
+    expect(store.collabWorkspace()).toBe(wsDir);
+    store.setCollabSettings({ workspace: path.join(tmp, 'does-not-exist') });
+    expect(store.collabWorkspace()).toBe(os.homedir());
+    store.setCollabSettings({ workspace: wsDir });
+    await store.idle();
+
+    const reloaded = new StateStore(file);
+    expect(reloaded.getSessionPeer(sidOk)).toEqual({ machine: 'mac-mini', sessionId: 'src-1', title: '新标题' });
+    expect(reloaded.getCollabSettings()).toEqual({ workspace: wsDir });
+
+    // 软删除保留 peer（可恢复），永久删除（purge）时清理 sessionPeers
+    const dots = new DotState(reloaded);
+    const pins = new Pins(reloaded);
+    const trash = new Trash(reloaded, dots, pins);
+    trash.softDelete(sidOk, wsDir, '新标题');
+    expect(reloaded.getSessionPeer(sidOk)).toEqual({ machine: 'mac-mini', sessionId: 'src-1', title: '新标题' });
+    await trash.purge(sidOk, async () => null);
+    expect(reloaded.getSessionPeer(sidOk)).toBeUndefined();
+    pins.dispose();
   });
 });

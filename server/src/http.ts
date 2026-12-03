@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
-import { EXEC_CODE_LIMIT, ISSUE_LAYERS, SKILL_MODES, SUBAGENT_MODES, isDelegateAccountGroup, snippetShell, type Account, type DelegateAccountGroup, type KiroTailnetAccess, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, isDelegateBackendId, type DelegateBackendId, type SubagentMode, type SubagentState, type LedgerBackend, type LedgerWindowKind, type SessionSummary, type SkillMode, type SpeechSettingsPatch, type SpeechTestOptions, type ToolProfilePatch, type ToolStats, type RecentCalls, type CompactStats, type PreviewInfo, type PriceTable, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings, type EvolveApplyInput, type EvolveReportInput, type IssueKind, type IssueLayer, type IssueStatus } from '@cosyee/shared';
+import { EXEC_CODE_LIMIT, ISSUE_LAYERS, SKILL_MODES, SUBAGENT_MODES, isDelegateAccountGroup, snippetShell, type Account, type CollabInfo, type CollabPeersResponse, type CollabSettings, type DelegateAccountGroup, type KiroTailnetAccess, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, isDelegateBackendId, type DelegateBackendId, type SubagentMode, type SubagentState, type LedgerBackend, type LedgerWindowKind, type SessionSummary, type SkillMode, type SpeechSettingsPatch, type SpeechTestOptions, type ToolProfilePatch, type ToolStats, type RecentCalls, type CompactStats, type PreviewInfo, type PriceTable, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings, type EvolveApplyInput, type EvolveReportInput, type IssueKind, type IssueLayer, type IssueStatus } from '@cosyee/shared';
 import type { AgyAccounts } from './accounts/agy.js';
 import type { CodeBuddyAccounts } from './accounts/codebuddy.js';
 import type { CheckinService } from './checkin/index.js';
@@ -54,10 +54,11 @@ import type { NetworkService } from './tailnet/watch.js';
 import { TailnetApiError, type TailnetApi } from './tailnet/api.js';
 import { ManageCallError, type TailnetNodes } from './tailnet/nodes.js';
 import type { TransferService } from './tailnet/transfer.js';
+import { shortMachineName, type CollabPeers } from './collab/peers.js';
 import { COMPACT_WINDOW_MAX, COMPACT_WINDOW_MIN, HttpError, SKILL_NAME_RE, TOOL_NAME_RE, AGENT_NAME_RE, parseSubagents, sanitizeCompactWindow } from './workspaces.js';
 import { DesignApplyError, designApply, designCheck, designDelete, designInit, designOverview, designPut } from './uiDesign/designApi.js';
-
 import { boardCodegen, boardDelete, boardGet, boardList, boardPut } from './uiDesign/boardApi.js';
+
 export const BODY_LIMIT = 1024 * 1024;
 
 export interface HttpDeps {
@@ -142,6 +143,8 @@ export interface HttpDeps {
   tailnetApi?: TailnetApi;
   /** 工具箱「文件传输」（Taildrop，见 tailnet/transfer.ts）；不传则 /api/transfer/* 返回 404 */
   transfer?: TransferService;
+  /** 跨机协同机器发现（见 collab/peers.ts）；不传则 /api/collab/peers 返回 404 */
+  collabPeers?: CollabPeers;
   /** Tailscale HTTPS 入口（https://<机器名>.<tailnet>.ts.net），没有时 null */
   httpsUrl?: () => string | null;
   /** 本机在 tailnet 里的 MagicDNS 全名（my-mac.tail1234.ts.net），没有时 null */
@@ -1729,6 +1732,54 @@ export function createHandler(deps: HttpDeps) {
     throw new HttpError(404, '未找到');
   }
 
+  function collabPlatformOs(): string {
+    if (process.platform === 'win32') return 'windows';
+    if (process.platform === 'darwin') return 'macOS';
+    if (process.platform === 'linux') return 'linux';
+    return process.platform;
+  }
+
+  async function collabRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string, q: URLSearchParams): Promise<void> {
+    if (method === 'GET' && p === '/api/collab/info') {
+      const info: CollabInfo = {
+        version: deps.version,
+        machine: deps.collabPeers?.selfName() ?? (shortMachineName(os.hostname()) || 'local'),
+        workspace: deps.store.collabWorkspace(),
+        defaults: deps.store.state.defaults ?? { model: 'sonnet', effort: 'medium' },
+        os: collabPlatformOs(),
+      };
+      return sendJson(res, 200, info);
+    }
+    if (method === 'GET' && p === '/api/collab/peers') {
+      const cp = deps.collabPeers;
+      if (!cp) throw new HttpError(404, '未找到');
+      if (q.get('refresh') === '1') await cp.refresh(true);
+      const body: CollabPeersResponse = { self: cp.selfName(), peers: cp.list() };
+      return sendJson(res, 200, body);
+    }
+    if (p === '/api/collab/settings') {
+      if (method === 'GET') {
+        return sendJson(res, 200, deps.store.getCollabSettings());
+      }
+      if (method === 'POST') {
+        const body = await readJson(req);
+        if (body.workspace === undefined || body.workspace === null || (typeof body.workspace === 'string' && body.workspace.trim() === '')) {
+          return sendJson(res, 200, deps.store.setCollabSettings({}));
+        }
+        if (typeof body.workspace !== 'string') throw new HttpError(400, 'workspace 必须是字符串');
+        const norm = normalizeDir(body.workspace.trim());
+        let isDir = false;
+        try {
+          isDir = fs.statSync(norm).isDirectory();
+        } catch { /* 不存在 */ }
+        if (!isDir) throw new HttpError(400, `工作空间目录不存在: ${body.workspace}`);
+        const saved: CollabSettings = deps.store.setCollabSettings({ workspace: norm });
+        return sendJson(res, 200, saved);
+      }
+    }
+    throw new HttpError(404, '未找到');
+  }
+
   async function route(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
     const method = req.method ?? 'GET';
     const p = url.pathname;
@@ -1766,6 +1817,7 @@ export function createHandler(deps: HttpDeps) {
 
     if (p.startsWith('/api/tailnet/') || p === '/api/toolkit/agent/tailnet-cred') return tailnetRoutes(req, res, method, p, q);
     if (p.startsWith('/api/transfer/')) return transferRoutes(req, res, method, p, q);
+    if (p.startsWith('/api/collab/')) return collabRoutes(req, res, method, p, q);
     if (p === '/api/design' || p.startsWith('/api/design/')) return designRoutes(req, res, method, p, q);
 
     if (PACK_AGENT_PREFIXES.some((prefix) => p.startsWith(prefix))) {
@@ -1900,7 +1952,7 @@ export function createHandler(deps: HttpDeps) {
     }
 
     if (method === 'GET' && (m = /^\/api\/sessions\/([^/]+)\/detail$/.exec(p))) {
-      return sendJson(res, 200, await deps.sessions.detail(decodeURIComponent(m[1]!), needCwd(q.get('cwd'))));
+      return sendJson(res, 200, await deps.sessions.detail(decodeURIComponent(m[1]!), needCwd(q.get('cwd')), { full: q.get('full') === '1' }));
     }
 
     if (method === 'GET' && (m = /^\/api\/sessions\/([^/]+)\/subagent\/([^/]+)$/.exec(p))) {

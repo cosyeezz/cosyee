@@ -86,6 +86,54 @@ export interface SessionSummary {
   planFrom?: { sessionId: string; toolUseId?: string };
   /** 正在跑的常驻后台任务数（不卡住一轮）；0 不带 */
   persistent?: number;
+  /** 跨机协同：这个会话是别的机器上的 agent 委派过来的（来源机器与来源会话）；本机自己发起的会话不带 */
+  peer?: PeerOrigin;
+}
+
+/** 跨机协同的来源：哪台机器上的哪个会话发来的委派（title 每次请求刷新） */
+export interface PeerOrigin {
+  machine: string;
+  sessionId: string;
+  title: string;
+}
+
+/** GET /api/collab/info：对方是支持跨机协同的 Cosyee 时返回 */
+export interface CollabInfo {
+  version: string;
+  /** 本机别名（Tailscale 节点名，取不到时用主机名） */
+  machine: string;
+  /** 跨机协同工作空间：别的机器委派过来的会话在这里新建 */
+  workspace: string;
+  /** 新建协同会话用的默认配置 */
+  defaults: SessionConfig;
+  /** 系统：windows / macOS / linux 等 */
+  os?: string;
+}
+
+/** GET /api/collab/peers：可协同的机器 */
+export interface CollabPeer {
+  /** 机器短名（也是委派时的代理名） */
+  name: string;
+  /** 委派时用的代理名（与本地代理重名时加 remote- 前缀） */
+  agent: string;
+  /** http://<ip>:<port> */
+  url: string;
+  os?: string;
+  version?: string;
+  workspace?: string;
+  online: boolean;
+}
+
+export interface CollabPeersResponse {
+  /** 本机别名 */
+  self: string;
+  peers: CollabPeer[];
+}
+
+/** GET/POST /api/collab/settings */
+export interface CollabSettings {
+  /** 跨机协同工作空间；空 = 用户主目录 */
+  workspace?: string;
 }
 
 /**
@@ -106,6 +154,8 @@ export interface SessionDetail {
   lastPrompt: string | null;
   /** 助手最后一段文字回复 */
   lastReply: string | null;
+  /** 助手最后一段文字回复的完整原文（未压行、未截断）；仅带 full=1 时返回 */
+  lastReplyFull?: string | null;
   /** 最后一条 assistant 消息的模型（原始 id） */
   model: string | null;
   /** 记录里最后一次出现的 git 分支（detached HEAD 时为 null） */
@@ -2160,6 +2210,8 @@ export type ClientMsg =
       mode?: QueueMode;
       /** 这条消息回复了哪些原文（选中回答文字回复时带上）。服务端按会话记下，历史接口随 replies 返回 */
       replyTo?: ReplySource[];
+      /** 跨机协同：别的机器上的 agent 委派过来的消息，带来源机器与会话（服务端记进 sessionPeers，列表据此归组） */
+      peer?: PeerOrigin;
     }
   | { t: 'interrupt'; sessionId: string }
   /** 撤回一条还没开始执行的排队消息（CLI cancel_async_message）。结果用 queue.cancelled 回复 */
@@ -2321,7 +2373,8 @@ export interface DelegateNotification {
  * 界面以它为准，不再按「子代理」设置推算：设置改了以后，已经派出的委派仍显示当时的配置。
  */
 export interface DelegateRunRoute {
-  backend: DelegateBackendId;
+  /** remote = 跨机协同（委派给 tailnet 里另一台 Cosyee），此时 accountId 是机器名 */
+  backend: DelegateBackendId | 'remote';
   accountId: string;
   model?: string;
   effort?: string;
@@ -2359,7 +2412,7 @@ export function delegateRouteOf(e: unknown): DelegateRunRoute | null {
   if (!e || typeof e !== 'object') return null;
   const o = e as Record<string, unknown>;
   if (o.type !== 'system' || o.subtype !== DELEGATE_ROUTE_SUBTYPE) return null;
-  if (!isDelegateBackendId(o.backend) || typeof o.account_id !== 'string' || !o.account_id) return null;
+  if ((!isDelegateBackendId(o.backend) && o.backend !== 'remote') || typeof o.account_id !== 'string' || !o.account_id) return null;
   const fallback = delegateFallbackOf(o.fallback);
   return {
     backend: o.backend,

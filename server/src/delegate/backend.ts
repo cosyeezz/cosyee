@@ -53,6 +53,8 @@ export interface BackendRunOptions {
   onSession?: (sessionId: string, accountId?: string) => void;
   /** 本次运行使用的后端子进程 PID（用于孤儿进程检测；进程重建时会再次回调） */
   onPid?: (pid: number) => void;
+  /** 来源会话（跨机协同委派给远端机器时带上，用于远端归组与提示头） */
+  origin?: { sessionId: string; title: string };
 }
 
 export interface BackendResult {

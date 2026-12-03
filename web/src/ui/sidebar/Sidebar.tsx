@@ -20,7 +20,7 @@ import { SearchRow } from './SearchRow';
 import { SessionCardProvider, useSessionCard } from './SessionCard';
 import { SessionRow } from './SessionRow';
 import type { RowAccountMenu } from './SessionRowMenu';
-import { excludePinned, filterByTitle, groupByWorkspace, samePath, workspaceName } from './sidebarUtil';
+import { excludePinned, filterByTitle, groupByPeer, groupByWorkspace, samePath, workspaceName } from './sidebarUtil';
 import { usePendingSelect } from './usePendingSelect';
 import { LiquidCapsule } from '../motion/LiquidCapsule';
 import './Sidebar.css';
@@ -97,13 +97,18 @@ export const Sidebar = memo(function Sidebar({
 
   const pinnedShown = useMemo(() => filterByTitle(pinned, query), [pinned, query]);
   const searching = query.trim() !== '';
-  // 先去掉置顶、按标题过滤，再按工作空间分组；搜索时没有匹配的分组整组隐藏
-  const groups = useMemo(
-    () => groupByWorkspace(filterByTitle(excludePinned(sessions, pinned), query), workspaces).filter(
+  // 先去掉置顶、按标题过滤，再拆出跨机协同会话建虚拟组（排最前），其余按工作空间分组；搜索时没有匹配的分组整组隐藏
+  const groups = useMemo(() => {
+    const visible = filterByTitle(excludePinned(sessions, pinned), query);
+    const peerSessions: SessionSummary[] = [];
+    const localSessions: SessionSummary[] = [];
+    for (const s of visible) (s.peer ? peerSessions : localSessions).push(s);
+    const peerGroups = groupByPeer(peerSessions);
+    const wsGroups = groupByWorkspace(localSessions, workspaces).filter(
       (g) => !searching || g.sessions.length > 0,
-    ),
-    [sessions, pinned, query, workspaces, searching],
-  );
+    );
+    return [...peerGroups, ...wsGroups];
+  }, [sessions, pinned, query, workspaces, searching]);
   const listEmpty = groups.every((g) => g.sessions.length === 0);
   const toggleGroup = useCallback(
     (path: string) =>
@@ -156,21 +161,22 @@ export const Sidebar = memo(function Sidebar({
         ) : (
           groups.map((g) => {
             const open = searching || !folded.some((p) => samePath(p, g.path));
+            const canDelete = !g.virtual && g.sessions.length > 0;
             return (
               <section key={g.path} className="cz-sidebar__group" aria-label={g.name}>
-                <div className={`cz-sidebar__group-bar${g.sessions.length > 0 ? ' has-actions' : ''}`}>
+                <div className={`cz-sidebar__group-bar${canDelete ? ' has-actions' : ''}`}>
                   <button
                     type="button"
                     className="cz-sidebar__group-head"
                     onClick={() => toggleGroup(g.path)}
                     aria-expanded={open}
-                    title={g.path}
+                    title={g.virtual ? g.name : g.path}
                   >
-                    <Icon name="folder" size={15} />
+                    {!g.virtual && <Icon name="folder" size={15} />}
                     <span className="cz-sidebar__group-name">{g.name}</span>
                     <Icon name={open ? 'chevron-down' : 'chevron-right'} size={14} />
                   </button>
-                  {g.sessions.length > 0 && (
+                  {canDelete && (
                     <div className="cz-sidebar__actions">
                       <GroupDeleteButton
                         name={g.name}

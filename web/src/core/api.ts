@@ -3,6 +3,7 @@ import type {
   AgyAccountList, BrowserHistoryItem, BrowserMarks, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateAccountGroup, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, AccountMode, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, LedgerBackend, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechSettingsPatch, SpeechSettingsView, SpeechStatus, SpeechTestOptions, SpeechTestResult, SpeechUsageKind, SpeechUsageView, SubagentConfig, SubagentMode, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, UsageInfo, VideoSettings, VideoStatus, Workspace,
   EvolveApplyInput, EvolveChange, EvolveIssue, EvolveIssueList, EvolveListResult, EvolveReportInput, IssueLayer, IssueStatus, MonitorStats, NetworkFixPrompt, NetworkStatus, SessionUsageByAccount,
   TailnetAuthKey, TailnetAuthKeyInput, TailnetCredInfo, TailnetCredInput, TailnetDeviceList, TailnetOpResult, TailnetOverview, TailnetPruneResult, TransferRecord, TransferState, TransferTarget,
+  CollabInfo, CollabPeersResponse, CollabSettings,
   DesignApplyResult, DesignBoardData, DesignBoardFile, DesignBoardList, DesignBoardPutResult, DesignCheckResult, DesignCodegenResult, DesignData, DesignOverview, DesignPutResult,
 } from '@cosyee/shared';
 import { localPathHref } from '@cosyee/shared';
@@ -583,6 +584,12 @@ export const api = {
   setVideoSettings: (patch: Partial<VideoSettings>) => req<VideoSettings>('POST', '/api/video/settings', patch),
   cancelVideoJob: (id: string) => req<{ ok: true }>('POST', '/api/video/cancel', { id }),
   clearVideoCache: () => req<{ ok: true }>('POST', '/api/video/cache/clear', {}),
+  /** 跨机协同：可协同机器列表与本机工作空间设置 */
+  collabInfo: () => req<CollabInfo>('GET', '/api/collab/info'),
+  collabPeers: (refresh?: boolean) =>
+    req<CollabPeersResponse>('GET', refresh ? '/api/collab/peers?refresh=1' : '/api/collab/peers'),
+  getCollabSettings: () => req<CollabSettings>('GET', '/api/collab/settings'),
+  setCollabSettings: (settings: CollabSettings) => req<CollabSettings>('POST', '/api/collab/settings', settings),
   setAgent: (mode: SubagentMode, name: string, enabled: boolean) =>
     req<{ ok: true; disabledAgents: Record<SubagentMode, string[]> }>('POST', '/api/agents', { mode, name, enabled }),
   /** 所有会话的工具累计调用次数（服务端增量扫描会话记录）；老服务端没有这个接口时抛错 */

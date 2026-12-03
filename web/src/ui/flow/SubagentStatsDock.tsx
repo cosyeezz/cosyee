@@ -18,7 +18,7 @@ import { BACKEND_LABEL } from './subagentLabels';
 export { BACKEND_LABEL };
 
 export interface ResolvedDelegateRoute {
-  backend: DelegateBackendId;
+  backend: DelegateBackendId | 'remote';
   group?: DelegateAccountGroup;
   accountId?: string;
   model: string | null;
@@ -96,11 +96,13 @@ export function resolveSubagentAccountText(opts: {
   const route = resolveDelegateRoute(run, subagents);
   if (!route) return '委派账号';
   const backend = BACKEND_LABEL[route.backend];
-  const label = route.accountId
-    ? subagentAccounts?.find((a) => a.backend === route.backend && a.id === route.accountId)?.label
-    : route.group
-      ? defaultGroupOption(subagentAccounts, route.group)?.label
-      : undefined;
+  const label = route.backend === 'remote'
+    ? route.accountId
+    : route.accountId
+      ? subagentAccounts?.find((a) => a.backend === route.backend && a.id === route.accountId)?.label
+      : route.group
+        ? defaultGroupOption(subagentAccounts, route.group)?.label
+        : undefined;
   return label ? `${label} (${backend})` : backend;
 }
 

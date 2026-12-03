@@ -51,7 +51,7 @@ import {
 import { agentParamsEvent, delegateRouteEvent, type RunFn } from './mcp.js';
 import { type MigrateOptions, type MigrateResult, migrateSession } from './migrate/index.js';
 import { AcpProgress, delegateToolId } from './progress.js';
-import { delegateLimiter, type ReleaseSlot, type WorkspaceLimiter } from './limiter.js';
+import { delegateLimiter, remoteLimiterKey, type ReleaseSlot, type WorkspaceLimiter } from './limiter.js';
 import { delegateQuota, type QuotaMemory, routePool } from './quota.js';
 import { type DelegateIdRecord, extractTranscriptSummary, type PersistedJob, type PersistedJobs } from './record.js';
 import { isErrorReply } from './replyCheck.js';
@@ -151,8 +151,10 @@ export interface DelegateJobsOptions {
   steerWaitMs?: number;
   /** 非状态变更的落盘防抖间隔，默认 200ms */
   persistDebounceMs?: number;
-  /** 父会话 id（供账本记录委派归属会话） */
+  /** 父会话 id（供账本记录委派归属会话；跨机协同用于填 origin.sessionId） */
   sessionId?: string;
+  /** 查询父会话标题（跨机协同委派给远端机器时填入 origin.title） */
+  titleOf?: (sessionId: string) => string;
   /** 查询指定后端账号的计费类型（账本用；不传默认 'subscription'） */
   accountKind?: (backend: LedgerBackend, accountId: string) => LedgerAccountKind;
   /** Kiro 账号完成一轮委派后触发余额节流查询（账本用） */
@@ -1303,6 +1305,12 @@ export class DelegateJobs {
       this.onDrainJobSettled(job, 'paused');
       return;
     }
+    if (rec?.backend === 'remote') {
+      this.markRestartInterrupted(job, pj);
+      this.schedulePersist(true);
+      this.changed();
+      return;
+    }
     let ctx: DelegateCtx | null = null;
     try {
       ctx = (await this.o.resolveResumeCtx?.(pj)) ?? job.ctx;
@@ -1326,6 +1334,12 @@ export class DelegateJobs {
       return;
     }
     job.agent = this.resolveRecordedAgent(ctx, pj.agent);
+    if (job.agent.remote) {
+      this.markRestartInterrupted(job, pj);
+      this.schedulePersist(true);
+      this.changed();
+      return;
+    }
     job.restored = false;
     job.cwd = pj.cwd || ctx.cwd;
     job.originalPrompt = pj.prompt ?? '';
@@ -1668,7 +1682,8 @@ export class DelegateJobs {
       const group = this.inferGroup(backendId, chosenRoute?.accountId, chosenRoute?.group);
       this.saveIdRecord(id, {
         backend: backendId,
-        group,
+        ...(group ? { group } : {}),
+        ...(backendId === 'remote' && chosenRoute?.accountId ? { accountId: chosenRoute.accountId } : {}),
         agent: chosen.name,
         cwd: ctx.cwd,
         createdAt: this.now(),
@@ -1684,8 +1699,9 @@ export class DelegateJobs {
     // 同原生：只有两边都可能写文件时才提醒（内置 Explore / Plan / research / verify 不改代码）
     const sameCwdOther =
       bg &&
+      !job.agent.remote &&
       !allowedInPlanMode(job.agent) &&
-      this.jobs.some((j) => j !== job && isActiveState(j.state) && !allowedInPlanMode(j.agent) && !!j.ctx && pathKey(j.ctx.cwd) === pathKey(ctx.cwd));
+      this.jobs.some((j) => j !== job && isActiveState(j.state) && !j.agent.remote && !allowedInPlanMode(j.agent) && !!j.ctx && pathKey(j.ctx.cwd) === pathKey(ctx.cwd));
     const gen = this.start(job, a.prompt, ctx, { background: bg });
     if (!cid) {
       this.o.monitor?.noteDelegateStart(this.o.sessionId ?? '', gen.jobId, a.prompt);
@@ -1842,7 +1858,7 @@ export class DelegateJobs {
     const nextGroup = group ?? this.inferGroup(backendId, accountId);
     const next: DelegateIdRecord = {
       backend: backendId,
-      group: nextGroup,
+      ...(nextGroup ? { group: nextGroup } : {}),
       ...(accountId ? { accountId } : {}),
       agent: cur?.agent ?? job.agent.name,
       cwd: cur?.cwd ?? job.ctx?.cwd ?? '',
@@ -2049,7 +2065,15 @@ export class DelegateJobs {
       if (this.closing) this.stopJob(job, 'abort', true);
       return;
     }
-    const key = pathKey(job.ctx?.cwd ?? '');
+    const rec0 = this.idMap.get(job.conversationId) ?? (await this.resolveIdRecord(job.conversationId));
+    if (!this.live(job, gen)) {
+      if (this.closing) this.stopJob(job, 'abort', true);
+      return;
+    }
+    const remoteMachine =
+      job.agent.remote?.machine ??
+      (rec0?.backend === 'remote' && rec0.accountId ? rec0.accountId : undefined);
+    const key = remoteMachine ? remoteLimiterKey(remoteMachine) : pathKey(job.ctx?.cwd ?? '');
     let release: ReleaseSlot | null = null;
     for (;;) {
       if (this.draining) {
@@ -2287,8 +2311,9 @@ export class DelegateJobs {
     return { ...base, quota: (ref) => quota.check(ref) };
   }
 
-  private inferGroup(backendId: string, accountId?: string, explicit?: DelegateAccountGroup): DelegateAccountGroup {
+  private inferGroup(backendId: string, accountId?: string, explicit?: DelegateAccountGroup): DelegateAccountGroup | undefined {
     if (explicit) return explicit;
+    if (backendId === 'remote') return undefined;
     if (backendId !== 'claude' && isDelegateAccountGroup(backendId)) return backendId;
     if (backendId === 'claude') {
       try {
@@ -2517,54 +2542,56 @@ export class DelegateJobs {
           rec.backend === (routed?.backend ?? ctx.backend).id
             ? (routed?.backend ?? ctx.backend)
             : (ctx.backendFor?.(rec.backend) ?? null);
-        if (origRunner) {
+        if (origRunner && origRunner.id !== 'remote') {
           const curAcc = rec.accountId ?? 'default';
           const group = this.inferGroup(origRunner.id, curAcc, rec.group);
-          const deps = this.effectiveRouteDeps(ctx, quota);
-          const routeModel = job.persistedRoute?.model ?? null;
-          const availOk = origRunner.accountAvailability
-            ? origRunner.accountAvailability(curAcc).ok
-            : origRunner.availability
-              ? origRunner.availability().ok
-              : origRunner.available();
-          const listed = deps?.accountsForGroup ? deps.accountsForGroup(group) : null;
-          const removed = listed !== null && !listed.includes(curAcc);
-          const quotaBlock = quota.check({ backend: origRunner.id, accountId: curAcc, model: routeModel });
-          if (!availOk || removed || quotaBlock) {
-            const reasonLabel = removed ? '账号已移除' : !availOk ? '未登录或不可用' : '额度已用完';
-            const pool = routePool(origRunner.id, routeModel);
-            const candidates = accountCandidates(group, { pool, model: routeModel, deps });
-            const nextAcc = candidates.find((id) => {
-              if (id === curAcc) return false;
-              if (!removed && availOk && quotaBlock) {
-                const m = job.persistedRoute ? modelForAccount(job.persistedRoute, id, deps) : routeModel;
-                if (quota.check({ backend: origRunner.id, accountId: id, model: m })) return false;
-              }
-              return true;
-            });
-            if (nextAcc) {
-              const sw = await this.switchAccount({
-                job,
-                gen,
-                ctx,
-                runner: origRunner,
-                backendId: origRunner.id,
-                group,
-                fromAccountId: curAcc,
-                toAccountId: nextAcc,
-                rec,
-                reasonLabel,
-                originalPrompt: job.originalPrompt || prompt,
-                currentPrompt: backendPrompt,
-                preservePrompt: true,
+          if (group) {
+            const deps = this.effectiveRouteDeps(ctx, quota);
+            const routeModel = job.persistedRoute?.model ?? null;
+            const availOk = origRunner.accountAvailability
+              ? origRunner.accountAvailability(curAcc).ok
+              : origRunner.availability
+                ? origRunner.availability().ok
+                : origRunner.available();
+            const listed = deps?.accountsForGroup ? deps.accountsForGroup(group) : null;
+            const removed = listed !== null && !listed.includes(curAcc);
+            const quotaBlock = quota.check({ backend: origRunner.id, accountId: curAcc, model: routeModel });
+            if (!availOk || removed || quotaBlock) {
+              const reasonLabel = removed ? '账号已移除' : !availOk ? '未登录或不可用' : '额度已用完';
+              const pool = routePool(origRunner.id, routeModel);
+              const candidates = accountCandidates(group, { pool, model: routeModel, deps });
+              const nextAcc = candidates.find((id) => {
+                if (id === curAcc) return false;
+                if (!removed && availOk && quotaBlock) {
+                  const m = job.persistedRoute ? modelForAccount(job.persistedRoute, id, deps) : routeModel;
+                  if (quota.check({ backend: origRunner.id, accountId: id, model: m })) return false;
+                }
+                return true;
               });
-              if (!this.live(job, gen)) return;
-              rec = sw.rec;
-              backendPrompt = sw.prompt;
-              isNewSession = sw.isNewSession;
-              this.appendFallbackNote(job, sw.note);
-              job.tail = sw.note;
-              this.changed();
+              if (nextAcc) {
+                const sw = await this.switchAccount({
+                  job,
+                  gen,
+                  ctx,
+                  runner: origRunner,
+                  backendId: origRunner.id,
+                  group,
+                  fromAccountId: curAcc,
+                  toAccountId: nextAcc,
+                  rec,
+                  reasonLabel,
+                  originalPrompt: job.originalPrompt || prompt,
+                  currentPrompt: backendPrompt,
+                  preservePrompt: true,
+                });
+                if (!this.live(job, gen)) return;
+                rec = sw.rec;
+                backendPrompt = sw.prompt;
+                isNewSession = sw.isNewSession;
+                this.appendFallbackNote(job, sw.note);
+                job.tail = sw.note;
+                this.changed();
+              }
             }
           }
         }
@@ -2671,6 +2698,14 @@ export class DelegateJobs {
             ...(resolvedDefaults ? { defaults: resolvedDefaults } : {}),
             ...(fallbackEffort ? { effort: fallbackEffort } : {}),
             ...(syncedMcp.length ? { mcpServers: syncedMcp } : {}),
+            ...(activeBackendId === 'remote'
+              ? {
+                  origin: {
+                    sessionId: this.o.sessionId ?? '',
+                    title: this.o.sessionId ? (this.o.titleOf?.(this.o.sessionId) ?? '') : '',
+                  },
+                }
+              : {}),
             signal: ctl.signal,
             onPid: (pid) => {
               if (job.gen === gen && Number.isInteger(pid) && pid > 0) {
@@ -2894,7 +2929,9 @@ export class DelegateJobs {
             );
           }
           // 正常跑完：这个账号（这个模型所在的额度池）之前记下的「额度用完」作废
-          if (r.stopReason !== 'refusal') quota.noteSuccess(activeBackendId, currentAccountId, quotaModel());
+          if (activeBackendId !== 'remote' && r.stopReason !== 'refusal') {
+            quota.noteSuccess(activeBackendId, currentAccountId, quotaModel());
+          }
         } catch (e) {
           if (!this.live(job, gen)) {
             if (this.closing) this.stopJob(job, 'abort', true);
@@ -2942,7 +2979,7 @@ export class DelegateJobs {
           const reasonLabel = rateLimitTooLong ? '限流等待过长' : cls.label;
 
           // 记额度（quota / auth 沿用 quota.noteFailure；rate_limit 超 2 分钟直接记 quota）
-          if (effectiveKind !== 'cancelled') {
+          if (activeBackendId !== 'remote' && effectiveKind !== 'cancelled') {
             try {
               const noted = quota.noteFailure(activeBackendId, failedAccId, quotaModel(), msg);
               if (rateLimitTooLong && !noted) {
@@ -2957,8 +2994,8 @@ export class DelegateJobs {
             } catch { /* 记忆出错不影响委派 */ }
           }
 
-          // 1) transient / rate_limit（resetsAt 在 2 分钟内或未知）：同账号同会话退避重试最多 3 次
-          if ((effectiveKind === 'transient' || effectiveKind === 'rate_limit') && sameAccountRetries < MAX_SAME_ACCOUNT_RETRIES) {
+          // 1) transient / rate_limit（resetsAt 在 2 分钟内或未知）：同账号同会话退避重试最多 3 次（remote 自带 WS 重连，不走账号重试）
+          if (activeBackendId !== 'remote' && (effectiveKind === 'transient' || effectiveKind === 'rate_limit') && sameAccountRetries < MAX_SAME_ACCOUNT_RETRIES) {
             const waitMs =
               effectiveKind === 'rate_limit' && cls.resetsAt !== null && cls.resetsAt > now
                 ? Math.min(this.rateLimitMaxWaitMs, cls.resetsAt - now)
@@ -2980,8 +3017,12 @@ export class DelegateJobs {
             continue attempt;
           }
 
-          // 2) quota / auth / transient 重试 3 次仍失败 → 同类型换账号
-          if (effectiveKind === 'quota' || effectiveKind === 'auth' || effectiveKind === 'transient' || effectiveKind === 'rate_limit') {
+          // 2) quota / auth / transient 重试 3 次仍失败 → 同类型换账号（remote 无账号体系，跳过）
+          if (
+            activeBackendId !== 'remote' &&
+            activeGroup &&
+            (effectiveKind === 'quota' || effectiveKind === 'auth' || effectiveKind === 'transient' || effectiveKind === 'rate_limit')
+          ) {
             failedAccounts.set(failedAccId, msg);
             const deps = this.effectiveRouteDeps(ctx, quota);
             const currentRoute = routed?.route ?? job.persistedRoute;
@@ -3023,6 +3064,7 @@ export class DelegateJobs {
           const replyIsError = e instanceof BackendError && e.replyIsError;
           const notStarted = !tried.started && (!tried.sawText || replyIsError);
           if (
+            activeBackendId !== 'remote' &&
             !fellBack &&
             initialIsNewSession &&
             job.responses.length === 0 &&

@@ -84,7 +84,10 @@ import { Replies } from './replies.js';
 import { startUploadSweeper } from './uploads.js';
 import { Previews } from './preview.js';
 import type { Spawner } from './reveal.js';
-import { codexDefaultAccountHome, cosyeeHome, isSafeId } from './paths.js';
+import { codexDefaultAccountHome, cosyeeHome, baseClaudeHome, isSafeId } from './paths.js';
+import { listLocalAgentNames, setRemoteAgentsProvider } from './delegate/agents.js';
+import { RemoteBackend } from './delegate/remote.js';
+import { CollabPeers } from './collab/peers.js';
 import { AgyCli } from './delegate/agyCli.js';
 import { DelegateRecorder } from './delegate/record.js';
 import { delegateQuota } from './delegate/quota.js';
@@ -429,6 +432,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     configOf: (id) => store.state.sessionConfigs[id] ?? null,
     forkSrcOf: (id) => store.state.forks[id]?.src ?? null,
     repliesOf: (id) => replies.get(id),
+    peerOf: (id) => store.getSessionPeer(id),
     delegateEntries: (id, toolUseId) => delegateRecord.read(id, toolUseId),
     delegateUsages: (id) => delegateRecord.listUsage(id),
     // 两种模式都返回会话实际账号 id（pin ?? 并行绑定 ?? 当前全局账号）
@@ -590,7 +594,27 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   // 监听 0.0.0.0 或 tailscale 时 127.0.0.1 可达且通过 hostAllowed；监听指定非回环 IPv4 时用该 IP
   const agentApiHost = bindHost === '0.0.0.0' || bindHost === TAILSCALE_MODE ? '127.0.0.1' : bindHost;
   const toolProfiles = new ToolProfiles(store.state, () => store.save());
-  const delegateBackends = { claude: claudeBackend, agy: agyBackend, codex: codexBackend, codebuddy: codebuddyBackend, dsh: dshBackend, pi: piBackend, kirocli: kirocliBackend };
+  const tailnetNodes = new TailnetNodes();
+  const collabPeers = new CollabPeers({
+    overview: () => tailnetNodes.overview(),
+    localAgentNames: () => listLocalAgentNames({ configDir: accounts?.activeDir() ?? baseClaudeHome(), cwd: store.state.current ?? '' }),
+  });
+  const remoteBackend = new RemoteBackend({ peers: collabPeers });
+  setRemoteAgentsProvider(() =>
+    collabPeers
+      .list()
+      .filter((peer) => peer.online)
+      .map((peer) => ({
+        name: peer.agent,
+        description: `在 ${peer.name}（${peer.os ?? '未知系统'}）上执行：由那台机器上的 agent 用它自己的环境处理，适合需要该机器文件、进程、网络、配置的任务`,
+        prompt: '',
+        source: 'userSettings' as const,
+        omitClaudeMd: true,
+        omitGitStatus: true,
+        remote: { machine: peer.name },
+      })),
+  );
+  const delegateBackends = { claude: claudeBackend, agy: agyBackend, codex: codexBackend, codebuddy: codebuddyBackend, dsh: dshBackend, pi: piBackend, kirocli: kirocliBackend, remote: remoteBackend };
   const delegateAccountsForGroup = (group: DelegateAccountGroup): SubagentAccountOption[] => {
     const out: SubagentAccountOption[] = [];
     if (group === 'claude' || group === 'api' || group === 'kiro') {
@@ -660,7 +684,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     return out;
   };
   setDefaultRouteDeps({
-    backendFor: (id) => (isDelegateBackendId(id) ? delegateBackends[id] : null),
+    backendFor: (id) => (id === 'remote' ? remoteBackend : isDelegateBackendId(id) ? delegateBackends[id] : null),
     accountsForGroup: (group) => delegateAccountsForGroup(group).map((a) => a.id),
     defaultAccountForGroup: (group) => store.state.delegateDefaultAccounts[group] ?? null,
   });
@@ -700,6 +724,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     stops,
     delegateRecord,
     delegateBackends,
+    delegateTitleOf: (id) => sessions.cachedTitle(id),
     delegateAccounts,
     delegateDefaultAccounts: () => store.state.delegateDefaultAccounts,
     timings: opts.timings,
@@ -802,6 +827,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
         store.state.forks[sessionId] = { cwd, src, at: Date.now() };
         store.save();
       },
+    },
+    peers: {
+      set: (sessionId, peer) => store.setSessionPeer(sessionId, peer),
     },
     plans: {
       upsert: (sessionId, rec) => {
@@ -1358,7 +1386,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     siteGate: video.gate,
     evolve,
     network,
-    tailnetNodes: new TailnetNodes(),
+    tailnetNodes,
+    collabPeers,
     transfer,
     tailnetApi: new TailnetApi(),
     twoFa,
@@ -1523,6 +1552,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   }
   twoFa.start();
   checkin.start();
+  collabPeers.start();
   void rebuild.deliverStartupNoticeIfNotResuming();
 
   let stopping: Promise<void> | null = null;
@@ -1533,6 +1563,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       // 先优雅停主会话与委派（abortAll 置 closing 并 silent abort，保留磁盘上的 running 状态），再销毁各进程池
       await manager.shutdown(5000);
       twoFa.dispose();
+      collabPeers.stop();
+      setRemoteAgentsProvider(null);
       network.stop();
       transfer.stop();
       checkin?.stop();

@@ -38,6 +38,7 @@ const TOOLS: ToolDef[] = [
   { id: 'speech', name: '语音用量', icon: 'waveform' },
   { id: 'files', name: '文件传输', icon: 'transfer' },
   { id: 'design', name: '设计系统', icon: 'palette' },
+  { id: 'collab', name: '跨机协同', icon: 'swap-h' },
 ];
 
 export function ToolboxMenu({

@@ -34,6 +34,54 @@ export interface WorkspaceGroup {
   path: string;
   name: string;
   sessions: SessionSummary[];
+  /** 虚拟分组（如跨机协同来源会话），不对应本机真实目录 */
+  virtual?: boolean;
+}
+
+/**
+ * 按跨机协同来源（peer.machine + peer.sessionId）聚合为虚拟分组：
+ * - path 合成 `peer:<machine>|<sessionId>`，用于复用折叠状态等按 path 索引的逻辑；
+ * - name 为 `⇄ <machine> · <title>`（title 取组内 lastActiveAt 最大的会话所带的 peer.title；为空时只显示 `⇄ <machine>`）；
+ * - 组顺序与组内会话顺序沿用传入顺序；不带 peer 的会话会被忽略。
+ */
+export function groupByPeer(sessions: SessionSummary[]): WorkspaceGroup[] {
+  const buckets = new Map<string, {
+    path: string;
+    machine: string;
+    sessions: SessionSummary[];
+    latestAt: number;
+    latestTitle: string;
+  }>();
+  for (const s of sessions) {
+    const peer = s.peer;
+    if (!peer) continue;
+    const key = `${peer.machine}|${peer.sessionId}`;
+    const existing = buckets.get(key);
+    if (existing) {
+      existing.sessions.push(s);
+      if (s.lastActiveAt > existing.latestAt) {
+        existing.latestAt = s.lastActiveAt;
+        existing.latestTitle = peer.title;
+      }
+    } else {
+      buckets.set(key, {
+        path: `peer:${key}`,
+        machine: peer.machine,
+        sessions: [s],
+        latestAt: s.lastActiveAt,
+        latestTitle: peer.title,
+      });
+    }
+  }
+  return [...buckets.values()].map((b) => {
+    const title = b.latestTitle.trim();
+    return {
+      path: b.path,
+      name: title ? `⇄ ${b.machine} · ${title}` : `⇄ ${b.machine}`,
+      sessions: b.sessions,
+      virtual: true,
+    };
+  });
 }
 
 /**

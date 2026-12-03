@@ -46,7 +46,7 @@ import {
 import type { EvolveService } from '../evolve/service.js';
 import { DelegateJobs } from '../delegate/jobs.js';
 import { sharedAgyBackend } from '../delegate/acp.js';
-import { findDiskAgent, listAgents } from '../delegate/agents.js';
+import { findDiskAgent, listAgents, resolveAgent } from '../delegate/agents.js';
 import { guidanceTemplate, renderGuidance } from '../delegate/texts.js';
 import type { DelegateBackend } from '../delegate/backend.js';
 import { accountCandidates, delegateAvailability, fallbackRoute, resolveRoute, routeAvailability, routeBackendIds, routeDefaults, type RouteDeps } from '../delegate/routes.js';
@@ -163,7 +163,7 @@ export interface RunnerInit {
   /** 用哪个账号启动（多账号）：dir 为 null = 默认账号；不传 = 当前账号 */
   account?: { id: string; dir: string | null };
   /** 委派后端集合（按类型动态选用）；不传则只挂默认 agy 单例 */
-  delegateBackends?: Partial<Record<DelegateBackendId, DelegateBackend | null>>;
+  delegateBackends?: Partial<Record<DelegateBackendId | 'remote', DelegateBackend | null>>;
   /** 委派路线的候选账号 */
   delegateAccounts?: () => SubagentAccountOption[];
   /** 各账号类型的默认委派账号 id */
@@ -624,7 +624,7 @@ export class Runner {
   /** 当前被 hold 住热进程的委派后端 id（逗号连接；目前仅 agy 实现 hold）与对应的释放函数 */
   private delegateHoldKey = '';
   private releaseDelegateHolds: (() => void)[] = [];
-  private readonly backends: Partial<Record<DelegateBackendId, DelegateBackend | null>>;
+  private readonly backends: Partial<Record<DelegateBackendId | 'remote', DelegateBackend | null>>;
   private readonly disabledAgents?: (mode: SubagentMode) => readonly string[];
   private readonly subagents?: () => SubagentConfig;
   private readonly expandText?: (text: string) => string;
@@ -853,6 +853,7 @@ export class Runner {
   private readonly delegateDefaultAccounts?: () => Partial<Record<DelegateAccountGroup, string>>;
 
   private backendFor(kind: string): DelegateBackend | null {
+    if (kind === 'remote') return this.backends.remote ?? null;
     if (!(DELEGATE_BACKEND_IDS as readonly string[]).includes(kind)) return null;
     return this.backends[kind as DelegateBackendId] ?? null;
   }
@@ -1074,6 +1075,16 @@ export class Runner {
           defaults: def ? routeDefaults(def, '', parent, this.routeDeps) : null,
           routeDeps: this.routeDeps,
           route: (agentName) => {
+            const ag = resolveAgent(scope(), agentName);
+            if (!('error' in ag) && ag.remote?.machine) {
+              const rb = this.backendFor('remote');
+              if (!rb) return null;
+              return {
+                backend: rb,
+                accountId: ag.remote.machine,
+                defaults: { model: null, effort: null },
+              };
+            }
             const r = resolveRoute(cfg, agentName, this.routeDeps);
             if (!r) return null;
             return {

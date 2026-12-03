@@ -159,7 +159,7 @@ const creditsOf = (p: CachePoint): number => (typeof p.credits === 'number' && p
  */
 export function inferRunSource(run: SubagentRun, cfg?: SubagentConfig | null): SubagentCostSource {
   if (run.delegate !== true) return 'native';
-  if (run.route?.backend) return run.route.backend;
+  if (run.route?.backend) return run.route.backend === 'remote' ? 'claude' : run.route.backend;
   if (run.cache?.some((p) => creditsOf(p) > 0)) return 'kirocli';
   const route = (run.subagentType ? cfg?.delegate.agents?.[run.subagentType] : undefined) ?? cfg?.delegate.default;
   if (route) return route.backend;

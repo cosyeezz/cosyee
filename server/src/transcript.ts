@@ -733,6 +733,8 @@ interface DetailNode {
   userPrompt: string | null;
   /** 单行截断后的最后一段非空 assistant 文本（非 synthetic / 非 API 错误） */
   replyText: string | null;
+  /** fullReply=true 时保留的本条 assistant 完整文字回复（不压行、不截断） */
+  replyFull?: string;
   /** 本条 assistant 发起的 tool_use id 列表 */
   toolIds?: string[];
   /** 没有 id 的 tool_use 个数（兜底） */
@@ -769,6 +771,8 @@ function queuedUserText(e: Json): string | null {
 export class DetailScan {
   private entries: DetailNode[] = [];
 
+  constructor(private readonly opts: { fullReply?: boolean } = {}) {}
+
   push(line: string): void {
     // 元数据行以 {"type":" 开头，直接跳过省掉大行的 JSON.parse；保留链回溯可能用到的 attachment
     const m = /^\{"type":"([A-Za-z0-9_-]+)"/.exec(line);
@@ -787,6 +791,7 @@ export class DetailScan {
 
     let userPrompt: string | null = null;
     let replyText: string | null = null;
+    let replyFull: string | undefined;
     let toolIds: string[] | undefined;
     let anonTools = 0;
     let model: string | null = null;
@@ -807,15 +812,20 @@ export class DetailScan {
       const isSynthetic = rawModel.startsWith('<');
       if (rawModel && !isSynthetic) model = rawModel;
       if (Array.isArray(msg?.content)) {
+        const fullParts: string[] = [];
         for (const b of msg.content) {
           if (!b || typeof b !== 'object') continue;
           if (b.type === 'tool_use') {
             if (typeof b.id === 'string' && b.id) (toolIds ??= []).push(b.id);
             else anonTools++;
           } else if (b.type === 'text' && typeof b.text === 'string' && !isSynthetic && e.isApiErrorMessage !== true) {
-            if (b.text.trim()) replyText = truncate(b.text, DETAIL_TEXT_MAX);
+            if (b.text.trim()) {
+              replyText = truncate(b.text, DETAIL_TEXT_MAX);
+              if (this.opts.fullReply) fullParts.push(b.text);
+            }
           }
         }
+        if (fullParts.length > 0) replyFull = fullParts.join('\n\n');
       }
       if (!isSynthetic && msg?.usage && typeof msg.usage === 'object') {
         const u = msg.usage as Json;
@@ -840,6 +850,7 @@ export class DetailScan {
       ts,
       userPrompt,
       replyText,
+      ...(replyFull !== undefined ? { replyFull } : {}),
       model,
     };
     if (toolIds) node.toolIds = toolIds;
@@ -924,6 +935,7 @@ export class DetailScan {
     let firstPrompt: string | null = null;
     let lastPrompt: string | null = null;
     let lastReply: string | null = null;
+    let lastReplyFull: string | null = null;
     let model: string | null = null;
     let branch: string | null = null;
     let contextTokens: number | null = null;
@@ -945,6 +957,7 @@ export class DetailScan {
       }
       if (n.anonTools) anonTools += n.anonTools;
       if (n.replyText !== null) lastReply = n.replyText;
+      if (n.replyFull !== undefined) lastReplyFull = n.replyFull;
       if (n.model !== null) model = n.model;
       if (n.branch !== undefined) branch = n.branch;
       if (n.compactBoundary) contextTokens = null;
@@ -959,6 +972,7 @@ export class DetailScan {
       firstPrompt,
       lastPrompt,
       lastReply,
+      ...(this.opts.fullReply ? { lastReplyFull } : {}),
       model,
       branch,
       contextTokens,
@@ -967,8 +981,8 @@ export class DetailScan {
 }
 
 /** 统计一批行的会话详情（测试 / 小文件用）。 */
-export function scanDetail(lines: string[]): SessionDetail {
-  const s = new DetailScan();
+export function scanDetail(lines: string[], opts?: { fullReply?: boolean }): SessionDetail {
+  const s = new DetailScan(opts);
   for (const l of lines) s.push(l);
   return s.result();
 }

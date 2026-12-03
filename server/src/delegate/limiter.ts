@@ -1,8 +1,13 @@
-// 委派的工作区并发上限：所有会话的 DelegateJobs 共用一份，按工作目录限制同时在跑的委派数。
+// 委派的并发上限：所有会话的 DelegateJobs 共用一份，按并发 key（本地工作目录或 remote:<machine>）限制同时在跑的委派数。
 // 超出的在这里排队；排队中可以随时取消（从等待队列里摘掉，不占名额）
 
-/** 同一工作区最多同时运行的委派数 */
+/** 同一工作区 / 同一远端机器最多同时运行的委派数 */
 export const MAX_RUNS_PER_WORKSPACE = 12;
+
+/** 远端机器的并发 key（跨机协同按目标机器隔离并发，不与本地工作区混用） */
+export function remoteLimiterKey(machine: string): string {
+  return `remote:${machine.trim().toLowerCase()}`;
+}
 
 /** 归还名额；重复调用只算一次 */
 export type ReleaseSlot = () => void;

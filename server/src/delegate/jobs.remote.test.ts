@@ -1,0 +1,413 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { DELEGATE_ROUTE_SUBTYPE, type DelegateNotification } from '@cosyee/shared';
+import { Runner } from '../claude/runner.js';
+import type { Json } from '../transcript.js';
+import { type DelegateAgent, setRemoteAgentsProvider } from './agents.js';
+import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
+import type { GitRunner } from './context.js';
+import { type DelegateCtx, DelegateJobs } from './jobs.js';
+import { remoteLimiterKey, WorkspaceLimiter } from './limiter.js';
+import { QuotaMemory } from './quota.js';
+import type { DelegateIdRecord, PersistedJobs } from './record.js';
+
+const tick = (ms = 5) => new Promise((r) => setTimeout(r, ms));
+const noGit: GitRunner = async () => {
+  throw new Error('no git');
+};
+
+async function waitUntil(pred: () => boolean, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!pred()) {
+    if (Date.now() > deadline) throw new Error('waitUntil timeout');
+    await tick(5);
+  }
+}
+
+function makeRemoteAgent(name: string, machine = name): DelegateAgent {
+  return {
+    name,
+    description: `在 ${machine}（macOS）上执行`,
+    prompt: '',
+    source: 'userSettings',
+    omitClaudeMd: true,
+    omitGitStatus: true,
+    remote: { machine },
+  };
+}
+
+function makeBackend(
+  id: string,
+  run: (o: BackendRunOptions) => Promise<BackendResult>,
+  available = true,
+): DelegateBackend {
+  return {
+    id,
+    label: id === 'remote' ? '远端' : id,
+    available: () => available,
+    models: async () => ({ models: [], current: null, at: 0 }),
+    run,
+  };
+}
+
+function extractConvId(res: Json): string {
+  const text: string = res?.content?.[0]?.text ?? '';
+  const m = /conversation_id:\s*(dlg_[0-9a-f]+)/.exec(text);
+  if (!m) throw new Error(`未找到 conversation_id: ${text}`);
+  return m[1]!;
+}
+
+describe('DelegateJobs remote routing', () => {
+  afterEach(() => {
+    setRemoteAgentsProvider(null);
+  });
+
+  it('passes origin, emits DELEGATE_ROUTE_SUBTYPE with backend remote, and does not infer group as claude', async () => {
+    setRemoteAgentsProvider(() => [makeRemoteAgent('mac-mini')]);
+
+    const seenOpts: BackendRunOptions[] = [];
+    const remoteBackend = makeBackend('remote', async (o) => {
+      seenOpts.push(o);
+      o.onSession?.('remote-sess-1', 'mac-mini');
+      o.onModel?.({ model: 'claude-sonnet-4-5' });
+      return { stopReason: 'end_turn', response: '来自远端的结果', sessionId: 'remote-sess-1', accountId: 'mac-mini', toolCalls: 0 };
+    });
+    const localBackend = makeBackend('claude', async () => {
+      throw new Error('should not call local backend');
+    });
+
+    const savedIds = new Map<string, DelegateIdRecord>();
+    const events: Json[] = [];
+    const finished: DelegateNotification[] = [];
+
+    const jobs = new DelegateJobs({
+      sessionId: 'parent-sess-42',
+      titleOf: (sid) => (sid === 'parent-sess-42' ? '修复登录问题' : ''),
+      git: noGit,
+      limiter: new WorkspaceLimiter(),
+      onEvents: (evs) => events.push(...evs),
+      onFinish: (n) => finished.push(n),
+      ids: {
+        saveId: async (id, rec) => {
+          savedIds.set(id, rec);
+        },
+        readId: async (id) => savedIds.get(id) ?? null,
+      },
+    });
+
+    const ctx: DelegateCtx = {
+      cwd: '/work/a',
+      backend: localBackend,
+      backendFor: (id) => (id === 'remote' ? remoteBackend : id === 'claude' ? localBackend : null),
+      agents: { configDir: '', cwd: '', disabled: [] },
+      route: (agentName) =>
+        agentName === 'mac-mini'
+          ? { backend: remoteBackend, accountId: 'mac-mini', defaults: { model: null, effort: null } }
+          : null,
+    };
+
+    const callRes = await jobs.callTool(
+      'delegate',
+      { description: '查日志', prompt: '看看 mac 上的日志', agent: 'mac-mini' },
+      ctx,
+      'tu_remote_1',
+      new AbortController().signal,
+    );
+    const convId = extractConvId(callRes);
+    await waitUntil(() => finished.length === 1);
+
+    expect(seenOpts).toHaveLength(1);
+    expect(seenOpts[0]!.routeAccountId).toBe('mac-mini');
+    expect(seenOpts[0]!.origin).toEqual({ sessionId: 'parent-sess-42', title: '修复登录问题' });
+
+    const rec = savedIds.get(convId);
+    expect(rec?.backend).toBe('remote');
+    expect(rec?.accountId).toBe('mac-mini');
+    expect(rec?.group).toBeUndefined();
+
+    const routeEvs = events.filter((e) => e?.subtype === DELEGATE_ROUTE_SUBTYPE);
+    expect(routeEvs.length).toBeGreaterThanOrEqual(1);
+    expect(routeEvs[0]).toMatchObject({
+      type: 'system',
+      subtype: DELEGATE_ROUTE_SUBTYPE,
+      tool_use_id: 'tu_remote_1',
+      backend: 'remote',
+      account_id: 'mac-mini',
+    });
+  });
+
+  it('skips quota recording, account switching, pre-resume account check, and fallbackRoute for remote', async () => {
+    setRemoteAgentsProvider(() => [makeRemoteAgent('mac-mini')]);
+
+    let callCount = 0;
+    const remoteBackend = makeBackend('remote', async (o) => {
+      callCount++;
+      if (callCount === 1) {
+        o.onSession?.('remote-sess-2', 'mac-mini');
+        return { stopReason: 'end_turn', response: '第一轮完成', sessionId: 'remote-sess-2', accountId: 'mac-mini', toolCalls: 0 };
+      }
+      throw new BackendError('rate limit / quota exceeded on remote', 'remote-sess-2', 'mac-mini', { replyIsError: true });
+    });
+    const localBackend = makeBackend('claude', async () => {
+      throw new Error('local fallback must not be called');
+    });
+
+    const quota = new QuotaMemory();
+    const noteFailureSpy = vi.spyOn(quota, 'noteFailure');
+    const noteSuccessSpy = vi.spyOn(quota, 'noteSuccess');
+    const recordSpy = vi.spyOn(quota, 'record');
+    const migrateSpy = vi.fn(async () => ({ ok: false as const, reason: 'should not migrate' }));
+    const fallbackSpy = vi.fn(() => ({
+      backend: localBackend,
+      accountId: 'default',
+      defaults: { model: null, effort: null },
+    }));
+
+    const finished: DelegateNotification[] = [];
+    const jobs = new DelegateJobs({
+      sessionId: 'parent-sess-2',
+      git: noGit,
+      limiter: new WorkspaceLimiter(),
+      quota,
+      migrate: migrateSpy,
+      retryDelaysMs: [1, 1, 1],
+      onFinish: (n) => finished.push(n),
+    });
+
+    const ctx: DelegateCtx = {
+      cwd: '/work/a',
+      backend: localBackend,
+      backendFor: (id) => (id === 'remote' ? remoteBackend : id === 'claude' ? localBackend : null),
+      agents: { configDir: '', cwd: '', disabled: [] },
+      routeDeps: {
+        backendFor: (id) => (id === 'remote' ? remoteBackend : id === 'claude' ? localBackend : null),
+        accountsForGroup: () => ['other-acc'],
+      },
+      route: (agentName) =>
+        agentName === 'mac-mini'
+          ? { backend: remoteBackend, accountId: 'mac-mini', defaults: { model: null, effort: null } }
+          : null,
+      fallbackRoute: fallbackSpy,
+    };
+
+    const res1 = await jobs.callTool(
+      'delegate',
+      { description: '第一轮', prompt: 'hello', agent: 'mac-mini' },
+      ctx,
+      'tu_r1',
+      new AbortController().signal,
+    );
+    const convId = extractConvId(res1);
+    await waitUntil(() => finished.length === 1);
+    expect(finished[0]!.status).toBe('done');
+    expect(noteSuccessSpy).not.toHaveBeenCalled();
+
+    // 续接：故意在 quota 中标 block 且 accountsForGroup 不含 mac-mini，验证不触发续接前换号与出错后换号/回退
+    quota.record({ backend: 'remote', accountId: 'mac-mini', pool: 'default', resetsAt: Date.now() + 60_000, source: 'error' });
+    recordSpy.mockClear();
+
+    await jobs.callTool(
+      'delegate_send',
+      { conversation_id: convId, message: '第二轮触发报错' },
+      ctx,
+      'tu_r2',
+      new AbortController().signal,
+    );
+    await waitUntil(() => finished.length === 2);
+
+    expect(finished[1]!.status).toBe('error');
+    expect(finished[1]!.error).toContain('rate limit / quota exceeded on remote');
+    expect(callCount).toBe(2);
+    expect(noteFailureSpy).not.toHaveBeenCalled();
+    expect(recordSpy).not.toHaveBeenCalled();
+    expect(migrateSpy).not.toHaveBeenCalled();
+    expect(fallbackSpy).not.toHaveBeenCalled();
+  });
+
+  it('uses remote:<machine> concurrency key instead of local cwd', async () => {
+    setRemoteAgentsProvider(() => [makeRemoteAgent('mac-mini')]);
+
+    let releaseLocal!: () => void;
+    let releaseRemote1!: () => void;
+    let remote2Started = false;
+
+    const localBackend = makeBackend('claude', async (o) => {
+      o.onSession?.('local-1', 'default');
+      await new Promise<void>((r) => {
+        releaseLocal = r;
+      });
+      return { stopReason: 'end_turn', response: 'local done', sessionId: 'local-1', accountId: 'default', toolCalls: 0 };
+    });
+
+    let remoteRuns = 0;
+    const remoteBackend = makeBackend('remote', async (o) => {
+      const idx = ++remoteRuns;
+      o.onSession?.(`remote-${idx}`, 'mac-mini');
+      if (idx === 1) {
+        await new Promise<void>((r) => {
+          releaseRemote1 = r;
+        });
+      } else {
+        remote2Started = true;
+      }
+      return { stopReason: 'end_turn', response: `remote-${idx} done`, sessionId: `remote-${idx}`, accountId: 'mac-mini', toolCalls: 0 };
+    });
+
+    const limiter = new WorkspaceLimiter(1);
+    const finished: DelegateNotification[] = [];
+    const jobs = new DelegateJobs({
+      git: noGit,
+      limiter,
+      onFinish: (n) => finished.push(n),
+    });
+
+    const ctx: DelegateCtx = {
+      cwd: '/work/shared',
+      backend: localBackend,
+      backendFor: (id) => (id === 'remote' ? remoteBackend : id === 'claude' ? localBackend : null),
+      agents: { configDir: '', cwd: '', disabled: [] },
+      route: (agentName) =>
+        agentName === 'mac-mini'
+          ? { backend: remoteBackend, accountId: 'mac-mini', defaults: { model: null, effort: null } }
+          : { backend: localBackend, accountId: 'default', defaults: { model: null, effort: null } },
+    };
+
+    // 占满本地 cwd 的 1 个并发位
+    await jobs.callTool('delegate', { description: '本地', prompt: 'local', agent: 'Explore' }, ctx, 'tu_loc', new AbortController().signal);
+    await waitUntil(() => typeof releaseLocal === 'function');
+
+    // 同 cwd 发起远端任务：使用 remote:mac-mini，不被本地 cwd 阻塞
+    await jobs.callTool('delegate', { description: '远端1', prompt: 'r1', agent: 'mac-mini' }, ctx, 'tu_rm1', new AbortController().signal);
+    await waitUntil(() => typeof releaseRemote1 === 'function');
+    expect(limiter.activeCount(remoteLimiterKey('mac-mini'))).toBe(1);
+
+    // 同机器第二个远端任务：在 remote:mac-mini 上排队
+    await jobs.callTool('delegate', { description: '远端2', prompt: 'r2', agent: 'mac-mini' }, ctx, 'tu_rm2', new AbortController().signal);
+    await tick(20);
+    expect(remote2Started).toBe(false);
+    expect(limiter.waitingCount(remoteLimiterKey('mac-mini'))).toBe(1);
+
+    releaseRemote1();
+    await waitUntil(() => remote2Started);
+    releaseLocal();
+    await waitUntil(() => finished.length === 3);
+  });
+
+  it('marks interrupted remote job on restart instead of auto-resuming', async () => {
+    const resolveResumeCtx = vi.fn(async () => {
+      throw new Error('should not be called for remote job');
+    });
+    const saved: PersistedJobs = {
+      jobs: [
+        {
+          conversationId: 'dlg_aaaa1111bbbb2222cccc3333',
+          toolUseId: 'tu_restart_remote',
+          description: '远端长任务',
+          agent: 'mac-mini',
+          background: true,
+          state: 'running',
+          startedAt: 1000,
+          prompt: 'run remote check',
+          cwd: '/work/a',
+        },
+      ],
+      pendingNotifications: [],
+    };
+
+    const jobs = new DelegateJobs({
+      git: noGit,
+      limiter: new WorkspaceLimiter(),
+      resolveResumeCtx,
+      persist: {
+        load: () => saved,
+        save: async () => {},
+      },
+      ids: {
+        saveId: async () => {},
+        readId: async () => ({
+          backend: 'remote',
+          accountId: 'mac-mini',
+          sessionId: 'b-sess-99',
+          agent: 'mac-mini',
+          cwd: '/work/a',
+          createdAt: 1000,
+        }),
+      },
+    });
+
+    await waitUntil(() => jobs.list()[0]?.state === 'error');
+    expect(resolveResumeCtx).not.toHaveBeenCalled();
+    expect(jobs.list()[0]?.error).toContain('restarted');
+  });
+});
+
+describe('Runner remote routing', () => {
+  afterEach(() => {
+    setRemoteAgentsProvider(null);
+  });
+
+  it('routes remote agent to RemoteBackend and excludes remote from anyAvailableBackend', () => {
+    setRemoteAgentsProvider(() => [makeRemoteAgent('mac-mini')]);
+
+    const fakeRemote = makeBackend('remote', async () => ({
+      stopReason: 'end_turn',
+      response: 'ok',
+      sessionId: 's1',
+      accountId: 'mac-mini',
+      toolCalls: 0,
+    }));
+    const unavailableLocal = makeBackend(
+      'claude',
+      async () => ({ stopReason: 'end_turn', response: 'ok', sessionId: 's2', toolCalls: 0 }),
+      false,
+    );
+    const availableLocal = makeBackend(
+      'claude',
+      async () => ({ stopReason: 'end_turn', response: 'ok', sessionId: 's3', toolCalls: 0 }),
+      true,
+    );
+
+    const noopHooks = {
+      onEvent: () => {},
+      onStatus: () => {},
+      onPhase: () => {},
+      onSettings: () => {},
+      onTurnEnd: () => {},
+      onExit: () => {},
+    };
+
+    // 仅 remote 可用时，anyAvailableBackend 必须返回 null（不把 remote 当本地默认后端）
+    const rNoLocal = new Runner({
+      sessionId: '11111111-2222-4333-8444-555555555551',
+      cwd: process.cwd(),
+      isNew: true,
+      config: { model: 'sonnet', effort: 'medium' },
+      delegateBackends: { claude: unavailableLocal, remote: fakeRemote },
+      hooks: noopHooks,
+    });
+    expect((rNoLocal as unknown as { anyAvailableBackend: () => DelegateBackend | null }).anyAvailableBackend()).toBeNull();
+    expect((rNoLocal as unknown as { backendFor: (id: string) => DelegateBackend | null }).backendFor('remote')).toBe(fakeRemote);
+
+    // 有可用本地后端时，通过 CosyeeMcp 的 ctx().route('mac-mini') 返回 remote 后端 + 机器名
+    const rWithLocal = new Runner({
+      sessionId: '11111111-2222-4333-8444-555555555552',
+      cwd: process.cwd(),
+      isNew: true,
+      config: { model: 'sonnet', effort: 'medium' },
+      claudePath: process.execPath,
+      delegateBackends: { claude: availableLocal, remote: fakeRemote },
+      hooks: noopHooks,
+    });
+    try {
+      rWithLocal.start();
+      const mcp = (rWithLocal as unknown as { mcp: { ctx: () => DelegateCtx } }).mcp;
+      const routed = mcp.ctx().route?.('mac-mini');
+      expect(routed).toEqual({
+        backend: fakeRemote,
+        accountId: 'mac-mini',
+        defaults: { model: null, effort: null },
+      });
+    } finally {
+      rWithLocal.kill();
+    }
+  });
+});

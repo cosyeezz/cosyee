@@ -1,7 +1,8 @@
 // 工作空间列表与持久化：~/.cosyee/state.json = { workspaces, current, unread }，原子写。
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { isLockedTool, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, DEFAULT_VIDEO_SETTINGS, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SUBAGENT_MODES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountMode, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type ModelAlias, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentTypeOverrides, type ToolProfile, type VideoSettings, type Workspace } from '@cosyee/shared';
+import { isLockedTool, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, DEFAULT_VIDEO_SETTINGS, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SUBAGENT_MODES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountMode, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type ModelAlias, type PeerOrigin, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentTypeOverrides, type ToolProfile, type VideoSettings, type Workspace } from '@cosyee/shared';
 import { readApiConfig } from './accounts/api-config.js';
 import { cosyeeHome, isSafeId, normalizeDir, pathKey } from './paths.js';
 import { sanitizeReplies } from './replies.js';
@@ -114,6 +115,10 @@ export interface PersistedState {
   plans: Record<string, PlanRecord[]>;
   /** 转新会话执行时，新会话 id → 来源会话与计划块 tool_use id */
   planOrigins: Record<string, PlanOrigin>;
+  /** 跨机协同来源：sessionId → 来源机器与来源会话（每次请求刷新 title） */
+  sessionPeers?: Record<string, PeerOrigin>;
+  /** 跨机协同设置（工作空间等） */
+  collab?: CollabSettings;
 }
 
 export interface StoredAccount {
@@ -200,6 +205,26 @@ export function sanitizeDelegateProbe(v: unknown): Partial<Record<DelegateBacken
     out[id] = { version: r.version.trim(), at: r.at };
   }
   return out;
+}
+
+/** 校验跨机协同来源；字段不全或类型不对返回 null */
+export function sanitizePeerOrigin(v: unknown): PeerOrigin | null {
+  if (!isPlainObj(v)) return null;
+  if (typeof v.machine !== 'string' || typeof v.sessionId !== 'string' || typeof v.title !== 'string') return null;
+  const machine = v.machine.trim();
+  const sessionId = v.sessionId.trim();
+  if (!machine || !sessionId) return null;
+  return { machine, sessionId, title: v.title };
+}
+
+/** 校验跨机协同设置；空串或非字符串忽略 */
+export function sanitizeCollabSettings(v: unknown): CollabSettings {
+  if (!isPlainObj(v)) return {};
+  if (typeof v.workspace === 'string') {
+    const ws = v.workspace.trim();
+    if (ws) return { workspace: ws };
+  }
+  return {};
 }
 
 /** 校验并合并视频理解设置；未提供的字段沿用 current，非法值回落默认 */
@@ -551,7 +576,7 @@ function applySubagentPresetsV2(cfg: SubagentConfig): void {
 function emptyState(): PersistedState {
   const subagents = structuredClone(DEFAULT_SUBAGENTS);
   const profiles = ToolProfiles.migrate({ subagents, disabledTools: [], disabledAgents: [] });
-  return { workspaces: [], current: null, unread: {}, defaults: null, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveEnabled: true, sessionConfigs: {}, forks: {}, replies: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, mode: 'switch', sessions: {}, pins: {} }, delegateDefaultAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, speech: { ...DEFAULT_SPEECH_SETTINGS, hotwords: [] }, delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {}, plans: {}, planOrigins: {} };
+  return { workspaces: [], current: null, unread: {}, defaults: null, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveEnabled: true, sessionConfigs: {}, forks: {}, replies: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, mode: 'switch', sessions: {}, pins: {} }, delegateDefaultAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, speech: { ...DEFAULT_SPEECH_SETTINGS, hotwords: [] }, delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {}, plans: {}, planOrigins: {}, sessionPeers: {}, collab: {} };
 }
 
 function entries(v: unknown): [string, Record<string, unknown>][] {
@@ -811,6 +836,16 @@ function sanitize(raw: unknown): PersistedState {
   s.speech = sanitizeSpeechSettings(o.speech, DEFAULT_SPEECH_SETTINGS);
   s.delegateTuning = sanitizeDelegateTuning(o.delegateTuning);
   s.delegateProbe = sanitizeDelegateProbe(o.delegateProbe);
+  s.collab = sanitizeCollabSettings(o.collab);
+  if (isPlainObj(o.sessionPeers)) {
+    const peers: Record<string, PeerOrigin> = {};
+    for (const [sid, val] of Object.entries(o.sessionPeers)) {
+      if (!isSafeId(sid)) continue;
+      const clean = sanitizePeerOrigin(val);
+      if (clean) peers[sid] = clean;
+    }
+    s.sessionPeers = peers;
+  }
   const agy = o.agyAccounts as Record<string, unknown> | undefined;
   if (agy && typeof agy === 'object') {
     if (Array.isArray(agy.list)) {
@@ -1007,6 +1042,59 @@ export class StateStore {
     this.data.video = next;
     this.save();
     return { ...next };
+  }
+
+  /** 读取会话的跨机协同来源（副本） */
+  getSessionPeer(id: string): PeerOrigin | undefined {
+    const p = this.data.sessionPeers?.[id];
+    return p ? { ...p } : undefined;
+  }
+
+  /** 记录或刷新会话的跨机协同来源（每次刷新 title；内容不变不写盘）。返回是否有变更 */
+  setSessionPeer(id: string, peer: PeerOrigin): boolean {
+    if (!isSafeId(id)) return false;
+    const clean = sanitizePeerOrigin(peer);
+    if (!clean) return false;
+    const map = (this.data.sessionPeers ??= {});
+    const cur = map[id];
+    if (cur && cur.machine === clean.machine && cur.sessionId === clean.sessionId && cur.title === clean.title) {
+      return false;
+    }
+    map[id] = clean;
+    this.save();
+    return true;
+  }
+
+  /** 清除会话的跨机协同来源 */
+  deleteSessionPeer(id: string): boolean {
+    if (!this.data.sessionPeers || !(id in this.data.sessionPeers)) return false;
+    delete this.data.sessionPeers[id];
+    this.save();
+    return true;
+  }
+
+  /** 读取跨机协同设置（副本） */
+  getCollabSettings(): CollabSettings {
+    return { ...(this.data.collab ?? {}) };
+  }
+
+  /** 更新跨机协同设置（校验后原子落盘） */
+  setCollabSettings(next: CollabSettings): CollabSettings {
+    const clean = sanitizeCollabSettings(next);
+    this.data.collab = clean;
+    this.save();
+    return { ...clean };
+  }
+
+  /** 跨机协同实际生效的工作空间：未配置或目录不存在时回落用户主目录 */
+  collabWorkspace(): string {
+    const ws = this.data.collab?.workspace;
+    if (ws) {
+      try {
+        if (fs.statSync(ws).isDirectory()) return ws;
+      } catch { /* 不存在 */ }
+    }
+    return os.homedir();
   }
 
   /** 读取语音设置（副本） */

@@ -45,7 +45,7 @@ export const AGENT_LIST_PLACEHOLDER = '{{AGENT_LIST}}';
 const AGENT_DESC_LISTED = [
   'Which agent runs it, by name. Required for a new task (no default); omit when continuing with conversation_id to keep its agent. Choose by what the task needs:',
   AGENT_LIST_PLACEHOLDER,
-  'Other agents: see delegate_agents.',
+  'Other agents: see delegate_agents. Other machines (cross-machine collaboration) use the machine name as the agent name.',
 ].join('\n');
 const AGENT_DESC_PLAIN =
   'Which agent runs it, by name. Required for a new task (no default); omit when continuing with conversation_id to keep its agent. See delegate_agents for the available agents.';
@@ -64,6 +64,7 @@ const DELEGATE_TOOL_BASE = {
     '- Pass run_in_background: false only when your very next action depends on the result and nothing else could usefully happen meanwhile; the call then blocks and returns the final reply.',
     "- Never fabricate or predict a pending delegate's result. If the user asks before it arrives, say it is still running.",
     '- Delegates share your working tree: do not edit the files a background one is working on, and give parallel delegates disjoint files.',
+    '- For other machines (cross-machine collaboration), the agent name is the machine name; see delegate_agents.',
   ].join('\n'),
   inputSchema: {
     type: 'object',

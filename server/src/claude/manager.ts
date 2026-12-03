@@ -26,7 +26,7 @@ import {
   planHandoffMessage,
   isLockedTool,
 } from '@cosyee/shared';
-import type { AppliedSettings, ClientMsg, ContextUsage, CosyeeUserEvent, DrainStateView, LedgerAccountKind, LedgerBackend, PendingPrompt, PlanStatus, PromptReply, QueueItem, QueueMode, ReplySource, ServerMsg, SessionConfig, SkillDetail, SkillMode, SkillSaveResult, StopInfo, StopKind, VideoJobView, WaitingDetail } from '@cosyee/shared';
+import type { AppliedSettings, ClientMsg, ContextUsage, CosyeeUserEvent, DrainStateView, LedgerAccountKind, LedgerBackend, PeerOrigin, PendingPrompt, PlanStatus, PromptReply, QueueItem, QueueMode, ReplySource, ServerMsg, SessionConfig, SkillDetail, SkillMode, SkillSaveResult, StopInfo, StopKind, VideoJobView, WaitingDetail } from '@cosyee/shared';
 import { readApiConfig } from '../accounts/api-config.js';
 import { DEFAULT_ID } from '../accounts/index.js';
 import { AccountSwitchLog, type AccountSwitchLogEntry } from '../accounts/switchLog.js';
@@ -115,12 +115,16 @@ export interface ManagerOptions {
   forks?: ForkStore;
   /** 回复关系（回复消息 id → 被回复原文列表）的记录；不传则不记录（旧测试） */
   replies?: ReplyStore;
+  /** 跨机协同来源（sessionId → 来源机器与会话）的记录；不传则不记录（旧测试） */
+  peers?: PeerStore;
   /** 计划记录（计划结局与转新会话来源）；不传则不记录（旧测试） */
   plans?: PlanStore;
   /** 委派执行过程的落盘；不传则不记（旧测试） */
   delegateRecord?: DelegateRecorder;
-  /** 委派后端集合（claude / agy / codex）；不传则由 runner 用默认单例（旧测试） */
-  delegateBackends?: Partial<Record<DelegateBackendId, DelegateBackend>>;
+  /** 委派后端集合（claude / agy / codex / remote）；不传则由 runner 用默认单例（旧测试） */
+  delegateBackends?: Partial<Record<DelegateBackendId | 'remote', DelegateBackend>>;
+  /** 查询会话标题（跨机协同委派给远端机器时填 origin.title） */
+  delegateTitleOf?: (sessionId: string) => string;
   /** 委派路线的候选账号（Claude 账号列表 + Antigravity 账号列表）；manager 只返回其中现在能用的。不传 = 没有可选账号（旧测试） */
   delegateAccounts?: () => SubagentAccountOption[];
   /** 各账号类型的默认委派账号 id（来自 state.json delegateDefaultAccounts） */
@@ -217,6 +221,10 @@ export interface ForkStore {
 
 export interface ReplyStore {
   record(sessionId: string, msgId: string, sources: ReplySource[]): void;
+}
+
+export interface PeerStore {
+  set(sessionId: string, peer: PeerOrigin): boolean;
 }
 
 export interface PlanStore {
@@ -510,6 +518,7 @@ export class Manager {
   private readonly configs?: SessionConfigStore;
   private readonly forks?: ForkStore;
   private readonly replies?: ReplyStore;
+  private readonly peers?: PeerStore;
   private readonly plans?: PlanStore;
   /** 各会话上次 emitPrompts 见过的 plan prompt id 集合（用于 diff 判 pending / dropped；服务重启后首次 emit 不判消失） */
   private lastPlanIds = new Map<string, Set<string>>();
@@ -590,7 +599,8 @@ export class Manager {
   private readonly autoTitle: AutoTitle;
 
   private readonly delegateRecord: DelegateRecorder | undefined;
-  private readonly delegateBackends: Partial<Record<DelegateBackendId, DelegateBackend>> | undefined;
+  private readonly delegateBackends: Partial<Record<DelegateBackendId | 'remote', DelegateBackend>> | undefined;
+  private readonly delegateTitleOf?: (sessionId: string) => string;
   private readonly delegateAccounts?: () => SubagentAccountOption[];
   private readonly delegateDefaultAccounts?: () => Partial<Record<DelegateAccountGroup, string>>;
   private readonly pluginDir: (() => string | null) | undefined;
@@ -643,9 +653,11 @@ export class Manager {
     this.configs = opts.configs;
     this.forks = opts.forks;
     this.replies = opts.replies;
+    this.peers = opts.peers;
     this.plans = opts.plans;
     this.delegateRecord = opts.delegateRecord;
     this.delegateBackends = opts.delegateBackends;
+    this.delegateTitleOf = opts.delegateTitleOf;
     this.delegateAccounts = opts.delegateAccounts;
     this.delegateDefaultAccounts = opts.delegateDefaultAccounts;
     this.pluginDir = opts.pluginDir;
@@ -1558,7 +1570,9 @@ export class Manager {
       const clean = sanitizeReplySources(msg.replyTo);
       if (clean.length > 0) this.replies?.record(id, msg.id, clean);
     }
+    const peerChanged = msg.peer ? this.peers?.set(id, msg.peer) : false;
     this.sendInternal(id, cwd, msg.text, msg.config, { isNew: !!msg.isNew, msgId: msg.id, mode: msg.mode });
+    if (peerChanged) this.changed(cwd);
     this.dots.viewed(id);
   }
 
@@ -2152,6 +2166,7 @@ export class Manager {
     if (!jobs) {
       jobs = new DelegateJobs({
         sessionId: id,
+        titleOf: (sid) => this.delegateTitleOf?.(sid) ?? this.sessions?.cachedTitle?.(sid) ?? '',
         isSkillEnabled: (name) => this.skills?.get()[name] !== 'off',
         accountKind: (backend, accId) => this.resolveLedgerAccountKind(backend, accId),
         ...(this.onKiroTurnEnd ? { onKiroTurnEnd: this.onKiroTurnEnd } : {}),
@@ -2237,7 +2252,7 @@ export class Manager {
     const parent = { model: savedCfg?.model ?? null, effort: savedCfg?.effort ?? null };
     const def = resolveRoute(cfg, '', deps);
     const persistedBackend = pj.route ? deps.backendFor(pj.route.backend) : null;
-    const backend = persistedBackend ?? def?.backend ?? Object.values(this.delegateBackends).find((b) => b?.available()) ?? null;
+    const backend = persistedBackend ?? def?.backend ?? Object.values(this.delegateBackends).find((b) => b && b.id !== 'remote' && b.available()) ?? null;
     if (!backend) return null;
     const account = this.accounts?.resolve(sessionId) ?? { id: DEFAULT_ID, dir: null };
     const configDir = account.dir ?? baseClaudeHome();
@@ -3056,7 +3071,11 @@ export class Manager {
   private routeDeps(): RouteDeps {
     return {
       backendFor: (id: string) =>
-        (DELEGATE_BACKEND_IDS as readonly string[]).includes(id) ? (this.delegateBackends?.[id as DelegateBackendId] ?? null) : null,
+        id === 'remote'
+          ? (this.delegateBackends?.remote ?? null)
+          : (DELEGATE_BACKEND_IDS as readonly string[]).includes(id)
+            ? (this.delegateBackends?.[id as DelegateBackendId] ?? null)
+            : null,
       ...(this.delegateAccounts
         ? {
             accountsForGroup: (group: DelegateAccountGroup) =>
@@ -3082,9 +3101,12 @@ export class Manager {
     const wrapped = new Map<string, DelegateBackend | null>();
     const wrapBackend = (id: string): DelegateBackend | null => {
       if (wrapped.has(id)) return wrapped.get(id)!;
-      const raw = (DELEGATE_BACKEND_IDS as readonly string[]).includes(id)
-        ? (this.delegateBackends?.[id as DelegateBackendId] ?? null)
-        : null;
+      const raw =
+        id === 'remote'
+          ? (this.delegateBackends?.remote ?? null)
+          : (DELEGATE_BACKEND_IDS as readonly string[]).includes(id)
+            ? (this.delegateBackends?.[id as DelegateBackendId] ?? null)
+            : null;
       if (!raw) {
         wrapped.set(id, null);
         return null;
