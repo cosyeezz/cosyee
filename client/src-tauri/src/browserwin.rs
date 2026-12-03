@@ -84,11 +84,7 @@ fn open<R: Runtime>(app: &AppHandle<R>, target: Url) -> Result<(), String> {
         });
     // Windows 上 WebView2 要求同进程内所有窗口的 additional_browser_arguments（含 --proxy-server）保持一致，
     // 否则创建第二个窗口会失败；远程服务器也要经这个代理才能连上。
-    let builder = if let Some(proxy_url) = crate::tailnet::proxy_url() {
-        builder.proxy_url(proxy_url)
-    } else {
-        builder
-    };
+    let builder = crate::webview_net::apply(builder);
     builder.build().map_err(|e| format!("无法打开内置浏览器窗口：{e}"))?;
     Ok(())
 }

@@ -1186,11 +1186,7 @@ pub async fn kiro_admin(app: tauri::AppHandle) -> Result<(), LocalApiError> {
         .on_navigation(move |u| u.origin().ascii_serialization() == allowed_origin);
     // Windows 上 WebView2 要求同进程内所有窗口的 additional_browser_arguments（含 --proxy-server）保持一致，
     // 否则创建第二个窗口会失败；本地代理对 127.0.0.1 会直接直连。
-    let builder = if let Some(proxy_url) = crate::tailnet::proxy_url() {
-        builder.proxy_url(proxy_url)
-    } else {
-        builder
-    };
+    let builder = crate::webview_net::apply(builder);
     builder
         .build()
         .map_err(|e| LocalApiError::Other {

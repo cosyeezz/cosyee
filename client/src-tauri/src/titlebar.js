@@ -219,6 +219,7 @@
     power: '<path d="M12 3.5v8"/><path d="M7.05 6.6a7.5 7.5 0 1 0 9.9 0"/>',
     server: '<rect x="3.5" y="4.5" width="17" height="11" rx="2"/><path d="M8.5 19.5h7M12 15.5v4"/>',
     swap: '<path d="M8 9.5 12 5.5l4 4M8 14.5l4 4 4-4"/>',
+    next: '<path d="M4.5 8.5h13l-3.5-3.5"/><path d="M19.5 15.5h-13l3.5 3.5"/>',
     check: '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
     copy: '<rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 8.5V6.5a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"/>',
     globe: '<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.6 2.4 3.9 5.2 3.9 8.5s-1.3 6.1-3.9 8.5c-2.6-2.4-3.9-5.2-3.9-8.5S9.4 5.9 12 3.5z"/>',
@@ -278,6 +279,13 @@
     '.crumb span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
     '.crumb svg{flex:none;color:var(--_fg3)}',
     '.crumb .sw{width:14px;height:14px;opacity:.7}',
+    /* 下一台服务器：紧贴服务器名右侧的小图标按钮，只有一台时隐藏 */
+    '.nx{display:grid;place-items:center;width:26px;height:26px;margin-left:2px;border-radius:7px;color:var(--_fg3);',
+    '  transition:background-color .12s,color .12s,transform .12s cubic-bezier(.16,1,.3,1)}',
+    '.nx[hidden]{display:none}',
+    '.nx:hover{background:var(--_hover);color:var(--_fg)}',
+    '.nx:active{transform:scale(.9)}',
+    '.nx svg{width:15px;height:15px}',
     '.grow{flex:1;align-self:stretch}',
     '.tools{display:flex;align-items:center;gap:2px;margin-right:' + (mac ? 8 : 4) + 'px}',
     '.tools[hidden]{display:none}',
@@ -344,6 +352,29 @@
   function syncCrumb() {
     var c = root && root.getElementById('c');
     if (c) c.querySelector('span').textContent = serverLabel();
+    syncNext();
+  }
+  /** 循环的下一台：当前所在服务器的下一条，最后一条之后回到第一条；当前不在列表里就从第一条开始 */
+  function nextServer() {
+    var list = servers();
+    if (list.length < 2) return null;
+    var cur = -1;
+    for (var i = 0; i < list.length; i++) if (sameOrigin(list[i].url)) { cur = i; break; }
+    return list[(cur + 1) % list.length];
+  }
+  function syncNext() {
+    var b = root && root.getElementById('nx');
+    if (!b) return;
+    var s = nextServer();
+    b.hidden = !s;
+    if (s) {
+      var t = '切换到下一台：' + srvTitle(s);
+      b.title = t;
+      b.setAttribute('aria-label', t);
+    }
+  }
+  function goServer(s) {
+    if (s && !sameOrigin(s.url)) location.href = s.url.replace(/\/+$/, '') + '/' + carryHash();
   }
 
   function build() {
@@ -356,7 +387,8 @@
     if (!isHome) {
       html += '<span class="sep">/</span>'
         + '<button class="crumb" id="c" aria-haspopup="menu" aria-expanded="false" title="' + location.origin + ' — 切换服务器">'
-        + icon('server') + '<span></span>' + icon('swap').replace('<svg ', '<svg class="sw" ') + '</button>';
+        + icon('server') + '<span></span>' + icon('swap').replace('<svg ', '<svg class="sw" ') + '</button>'
+        + '<button class="nx" id="nx" hidden>' + icon('next') + '</button>';
     }
     html += '<div class="grow"></div>';
     // 右侧工具：两步验证、内置浏览器、每日签到、Tailscale、文件传输、工具箱。页面（cosyee 网页）支持时才显示：页面加载后发 cosyee:browser-ready
@@ -396,6 +428,7 @@
     if (crumb) {
       syncCrumb();
       crumb.onclick = function () { toggleServers(); };
+      root.getElementById('nx').onclick = function () { toggleServers(false); goServer(nextServer()); };
       smenu.addEventListener('keydown', onServersKey);
     }
     root.getElementById('m').onclick = function () { toggle(); };
@@ -594,13 +627,17 @@
       }, 1400);
     });
   }
+  // 名称没改过（默认就是地址）时用机器名当标题；改过名就保留，机器名放到副标题
+  function srvTitle(s) {
+    var host = urlHost(s.url), p = peerFor(host);
+    var named = s.name && s.name.toLowerCase() !== host;
+    return named ? s.name : (p ? p.name : (s.name || s.url));
+  }
   function renderServers() {
     var list = servers(), h = '';
     list.forEach(function (s, i) {
       var cur = sameOrigin(s.url), host = urlHost(s.url), p = peerFor(host), ip = copyIp(host, p);
-      // 名称没改过（默认就是地址）时用机器名当标题；改过名就保留，机器名放到副标题
-      var named = s.name && s.name.toLowerCase() !== host;
-      var title = named ? s.name : (p ? p.name : (s.name || s.url));
+      var title = srvTitle(s);
       var sub = (p && title !== p.name ? p.name + ' · ' : '') + s.url;
       h += '<div class="row' + (ip ? ' ip' : '') + '">'
         + '<button class="mi' + (cur ? ' cur' : '') + '" role="menuitemradio" aria-checked="' + cur + '" data-i="' + i + '"'
@@ -619,8 +656,7 @@
       b.onclick = function () {
         toggleServers(false);
         if (b.getAttribute('data-a') === 'list') return goList();
-        var s = list[Number(b.getAttribute('data-i'))];
-        if (s && !sameOrigin(s.url)) location.href = s.url.replace(/\/+$/, '') + '/' + carryHash();
+        goServer(list[Number(b.getAttribute('data-i'))]);
       };
     });
     Array.prototype.forEach.call(smenu.querySelectorAll('.cp'), function (b) {

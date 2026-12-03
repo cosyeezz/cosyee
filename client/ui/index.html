@@ -1036,11 +1036,8 @@
   .peer .pn { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 8px; overflow: hidden; }
   .peer .pn b { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .peer .pn .mono { color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex-shrink: 0; }
-  .peer .os { color: var(--text-3); font-size: 12px; width: 52px; flex: none; }
+  .peer .os { color: var(--text-3); font-size: 12px; flex: none; text-align: right; white-space: nowrap; }
   .peer.offline { color: var(--text-3); }
-  .added { font-size: 12px; color: var(--text-3); display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 4px; flex: none; white-space: nowrap; }
-  .added svg { width: 13px; height: 13px; }
-  .peer .btn.sm svg { width: 13px; height: 13px; }
   .peer-empty { padding: 8px 14px; font-size: 12px; color: var(--text-3); }
 
   /* ───── GitHub CLI 账号与设备码登录 ───── */
@@ -1292,12 +1289,7 @@
     </div>
   </section>
 
-  <section id="components" class="enter" style="--i:2" hidden aria-labelledby="h-components">
-    <h2 id="h-components">组件 <span class="count">本机</span><span class="sp"></span><button type="button" class="btn sm ghost" id="comp-check-all"><svg class="i"><use href="#i-refresh"/></svg>全部检查</button></h2>
-    <div class="card groups" id="comp-groups"></div>
-  </section>
-
-  <section id="tailscale" class="enter" style="--i:3" hidden aria-labelledby="h-tailscale">
+  <section id="tailscale" class="enter" style="--i:2" hidden aria-labelledby="h-tailscale">
     <h2 id="h-tailscale">Tailscale</h2>
     <div class="card" id="ts-card">
       <div class="ts-top">
@@ -1325,6 +1317,11 @@
         <div class="fold"><div class="peer-list" id="ts-peer-list"></div></div>
       </div>
     </div>
+  </section>
+
+  <section id="components" class="enter" style="--i:3" hidden aria-labelledby="h-components">
+    <h2 id="h-components">组件 <span class="count">本机</span><span class="sp"></span><button type="button" class="btn sm ghost" id="comp-check-all"><svg class="i"><use href="#i-refresh"/></svg>全部检查</button></h2>
+    <div class="card groups" id="comp-groups"></div>
   </section>
 
   <footer class="enter" style="--i:4">
@@ -1359,12 +1356,43 @@
             localStorage.setItem(KEY, JSON.stringify([
               { id: 'mock-workstation-ip', name: '100.64.0.21', url: 'http://100.64.0.21:7878' },
               { id: 'mock-dev-box', name: '公司开发机', url: 'http://dev-box:7878', autoName: false },
+              { id: 'mock-self-ts', name: '本机 Tailnet', url: 'http://100.64.0.10:7878' },
             ]));
           }
         } catch (e) { /* 忽略 */ }
       }
       invoke = async function (cmd, args) {
         if (cmd === 'set_servers') return null;
+        if (cmd === 'local_status') {
+          if (mode === 'android') throw 'not supported on android';
+          return { installed: '1.0.0', running: true, pid: 1234 };
+        }
+        if (cmd === 'tailnet_unified_status') {
+          if (mode === 'sys-installed') {
+            return { platform: 'windows', installed: true, version: '1.1.0', latest: '1.1.0', updateAvailable: false, state: 'stopped', self: null, authUrl: null, error: null, busy: null };
+          }
+          return {
+            platform: mode === 'android' ? 'android' : 'windows',
+            installed: true,
+            version: mode === 'peers-outdated' ? '1.0.0' : '1.1.0',
+            latest: '1.1.0',
+            updateAvailable: mode === 'peers-outdated',
+            state: 'connected',
+            self: { name: 'danedeMacBook-Pro', ip: '100.64.0.10', dnsName: 'cosyee-win.demo.ts.net.' },
+            authUrl: null,
+            error: null,
+            busy: null,
+          };
+        }
+        if (cmd === 'tailnet_unified_peers') {
+          if (mode === 'peers-empty') return [];
+          return [
+            { name: 'dev-box', hostName: 'dev-box', dnsName: 'dev-box.demo.ts.net', ip: '100.64.0.22', os: 'macos', online: true, isSelf: false },
+            { name: 'home-nas', hostName: 'home-nas', dnsName: 'home-nas.demo.ts.net', ip: '100.64.0.23', os: 'linux', online: true, isSelf: false },
+            { name: 'workstation', hostName: 'workstation', dnsName: 'workstation.demo.ts.net', ip: '100.64.0.21', os: 'windows', online: true, isSelf: false },
+            { name: 'pixel-9', hostName: 'pixel-9', dnsName: 'pixel-9.demo.ts.net', ip: '100.64.0.24', os: 'android', online: false, isSelf: false },
+          ];
+        }
         if (cmd === 'tailnet_status') {
           if (mode === 'sys-installed') {
             return { supported: true, unsupportedReason: null, bundled: false, installed: '1.1.0', enabled: false, loggedIn: false, running: false, state: 'Stopped', authURL: null, self: null, tailnet: null, latest: '1.1.0', checkedAt: Date.now(), busy: false, proxyActive: false, needsRestart: false, error: null };
@@ -3952,7 +3980,7 @@
       + '<div class="info"><div class="name"><span></span></div><div class="url"></div></div>'
       + '<span class="srv-acts">'
       + '<button type="button" class="edit" title="重命名这个服务器">' + svg('edit') + '</button>'
-      + '<button type="button" class="del" title="删除这个服务器">' + svg('trash') + '</button>'
+      + (local ? '' : '<button type="button" class="del" title="删除这个服务器">' + svg('trash') + '</button>')
       + (invoke ? '<button type="button" class="mgr-btn" title="' + (local ? '管理本机服务' : '远程管理这台主机') + '" aria-expanded="false">' + svg('sliders') + '<span>管理</span></button>' : '')
       + '</span>'
       + '<span class="go" aria-hidden="true"><svg class="i chev"><use href="#i-chev"/></svg><span class="spin"></span></span>';
@@ -3973,7 +4001,6 @@
     var editBtn = row.querySelector('.edit');
     editBtn.setAttribute('aria-label', '重命名 ' + s.name);
     var delBtn = row.querySelector('.del');
-    delBtn.setAttribute('aria-label', '删除 ' + s.name);
     editBtn.onmousedown = function (e) { e.stopPropagation(); e.preventDefault(); };
     editBtn.onclick = function (e) { e.stopPropagation(); startRename(s.id); };
     editBtn.onkeydown = function (e) { e.stopPropagation(); };
@@ -3986,20 +4013,24 @@
       mgrBtn.onclick = function (e) { e.stopPropagation(); toggleMgr(s); };
       mgrBtn.onkeydown = function (e) { e.stopPropagation(); };
     }
-    delBtn.onmousedown = function (e) { e.stopPropagation(); e.preventDefault(); };
-    delBtn.onclick = function (e) {
-      e.stopPropagation();
-      if (editingId === s.id) { editingId = null; cancelEditing = null; commitEditing = null; }
-      if (mgrPanels[s.id]) mgrPanels[s.id].close(false);
-      var li = row.closest('.srv');
-      if (li) li.classList.add('leaving');
-      setTimeout(function () {
-        save(load().filter(function (x) { return x.id !== s.id; }));
-        if (busyId === s.id || failId === s.id) { connecting++; busyId = failId = null; hideStatus(); }
-        render();
-      }, 200);
-    };
-    delBtn.onkeydown = function (e) { e.stopPropagation(); };
+    if (delBtn) {
+      delBtn.setAttribute('aria-label', '删除 ' + s.name);
+      delBtn.onmousedown = function (e) { e.stopPropagation(); e.preventDefault(); };
+      delBtn.onclick = function (e) {
+        e.stopPropagation();
+        if (isLocal(s.url)) return;
+        if (editingId === s.id) { editingId = null; cancelEditing = null; commitEditing = null; }
+        if (mgrPanels[s.id]) mgrPanels[s.id].close(false);
+        var li = row.closest('.srv');
+        if (li) li.classList.add('leaving');
+        setTimeout(function () {
+          save(load().filter(function (x) { return x.id !== s.id || isLocal(x.url); }));
+          if (busyId === s.id || failId === s.id) { connecting++; busyId = failId = null; hideStatus(); }
+          render();
+        }, 200);
+      };
+      delBtn.onkeydown = function (e) { e.stopPropagation(); };
+    }
     row.onclick = function () { if (editingId === s.id) return; connect(s); };
     row.onkeydown = function (e) { if (editingId === s.id) return; if (e.key === 'Enter' && e.target === row) connect(s); };
     return row;
@@ -4019,7 +4050,18 @@
   }
 
   function render() {
-    var list = load(), last = localStorage.getItem(LAST);
+    var rawList = load(), last = localStorage.getItem(LAST);
+    var selfHosts = tsSelfHostSet();
+    var localItems = [], otherItems = [];
+    rawList.forEach(function (s) {
+      if (isLocal(s.url)) {
+        localItems.push(s);
+      } else {
+        var host = urlHost(s.url);
+        if (!host || !selfHosts[host]) otherItems.push(s);
+      }
+    });
+    var list = localItems.concat(otherItems);
     var ul = $('list');
     var focused = document.activeElement && document.activeElement.closest && document.activeElement.closest('.srv');
     var focusId = focused && focused.dataset.id;
@@ -4053,8 +4095,8 @@
 
     var cursor = ul.firstChild, focusLi = null;
     function place(node) {
-      if (node.parentNode === ul) cursor = node.nextSibling;
-      else ul.insertBefore(node, cursor);
+      if (node === cursor) { cursor = node.nextSibling; return; }
+      ul.insertBefore(node, cursor);
     }
     list.forEach(function (s) {
       var li;
@@ -4080,12 +4122,10 @@
       var rowEl = focusLi.querySelector('.srv-row');
       if (rowEl) rowEl.focus({ preventScroll: true });
     }
-    if (typeof tsRenderPeers === 'function') tsRenderPeers();
   }
 
   // ───── 添加：按钮原位展开成表单 ─────
   var adder = $('adder');
-  var prefillInfo = null;
   function morph(open) {
     if (adder.classList.contains('open') === open) return;
     var from = adder.offsetHeight;
@@ -4117,19 +4157,17 @@
   }
   $('addr').addEventListener('input', function () { $('add-err').textContent = ''; $('addr').removeAttribute('aria-invalid'); });
 
-  /** 复用的添加服务器入口（表单提交与内网机器「+ 添加」共用） */
-  function addServerEntry(rawAddr, rawName, forceAutoName) {
+  /** 添加服务器入口 */
+  function addServerEntry(rawAddr, rawName) {
     var url = normalize(rawAddr);
     if (!url) return { error: '地址格式不对。例如 100.106.9.14、my-pc:7878 或 https://my-pc.tailxxxx.ts.net' };
     var list = load();
     if (list.some(function (x) { return x.url === url; })) return { error: '这个服务器已经在列表里了：' + url, duplicate: true };
     var trimmedName = String(rawName || '').trim();
-    var isPrefillUnchanged = !!(prefillInfo && prefillInfo.url === url && trimmedName === prefillInfo.name);
-    var autoName = forceAutoName != null ? !!forceAutoName : (!trimmedName || isPrefillUnchanged);
+    var autoName = !trimmedName;
     var host = urlHost(url);
     var name = trimmedName || (host && loadPeerNames()[host]) || fallbackHostName(url);
     var s = { id: String(Date.now()) + '-' + Math.random().toString(36).slice(2, 6), name: name, url: url, autoName: autoName };
-    prefillInfo = null;
     list.push(s);
     save(list);
     render();
@@ -4212,7 +4250,7 @@
     return merged;
   }
   function ensureLocalEntry() {
-    var list = load(), hit = list.filter(function (x) { return x.url === LOCAL_URL; })[0];
+    var list = load(), hit = list.filter(function (x) { return isLocal(x.url); })[0];
     if (hit) return hit;
     hit = { id: 'local', name: '本机', url: LOCAL_URL };
     list.unshift(hit);
@@ -4249,7 +4287,7 @@
     return String(os);
   }
 
-  // ───── Tailscale 统一卡（位于组件区下方；一套显示，内网机器默认折叠） ─────
+  // ───── Tailscale 统一卡（位于服务器区下方；一套显示，内网机器默认折叠） ─────
   var tsStatus = null;
   var tsPeers = [];
   var tsPeersOpen = false;
@@ -4260,24 +4298,34 @@
   var tsPollTimer = null;
   var tsCopyTimer = null;
 
-  function tsAddedHostSet() {
-    var set = {};
-    load().forEach(function (s) {
-      try {
-        var hst = tNormHost(new URL(s.url).hostname);
-        if (hst) set[hst] = true;
-      } catch (e) { /* 忽略 */ }
-    });
-    return set;
-  }
-  function tsIsPeerAdded(p, addedSet) {
-    if (!p) return false;
-    var cands = [p.ip, p.dnsName, p.name, p.hostName];
-    for (var i = 0; i < cands.length; i++) {
-      var hst = tNormHost(cands[i]);
-      if (hst && addedSet[hst]) return true;
+  function tsSelfDisplayName(self) {
+    if (!self) return '';
+    var dns = String(self.dnsName || '').trim().replace(/\.$/, '');
+    if (dns) {
+      var first = dns.split('.')[0];
+      if (first) return first;
     }
-    return false;
+    return String(self.name || '').trim();
+  }
+  function tsSelfHostSet() {
+    var set = {};
+    function add(v) {
+      var hst = tNormHost(v);
+      if (hst) set[hst] = true;
+    }
+    var self = tsStatus && tsStatus.self;
+    if (self) {
+      var dns = tNormHost(self.dnsName);
+      if (dns) {
+        set[dns] = true;
+        var first = dns.split('.')[0];
+        if (first) set[first] = true;
+      }
+      add(self.name);
+      add(self.ip);
+      if (Array.isArray(self.ips)) self.ips.forEach(add);
+    }
+    return set;
   }
   function tsRenderPeers() {
     var box = $('ts-peers');
@@ -4312,7 +4360,6 @@
       listEl.appendChild(h('div', 'peer-empty', 'tailnet 里暂时没有其它机器。'));
       return;
     }
-    var addedSet = tsAddedHostSet();
     var sorted = peers.slice().sort(function (a, b) {
       if (!!a.online !== !!b.online) return a.online ? -1 : 1;
       return String(a.name || '').localeCompare(String(b.name || ''));
@@ -4326,42 +4373,6 @@
       pn.append(nm, ipEl);
       var osEl = h('span', 'os', tFmtOs(p.os));
       row.append(dot, pn, osEl);
-      if (tsIsPeerAdded(p, addedSet)) {
-        var ad = h('span', 'added');
-        ad.innerHTML = svg('check') + '已添加';
-        row.appendChild(ad);
-      } else {
-        var btn = h('button', 'btn sm ghost');
-        btn.type = 'button';
-        btn.innerHTML = svg('plus') + '添加';
-        var dnsName = String(p.dnsName || '').trim().replace(/\.$/, '');
-        btn.disabled = !dnsName && !p.ip;
-        btn.onclick = async function () {
-          if ((!dnsName && !p.ip) || btn.disabled) return;
-          var addr;
-          if (dnsName) {
-            btn.disabled = true;
-            btn.textContent = '添加中…';
-            var httpsOk = false;
-            if (invoke) {
-              try {
-                httpsOk = !!(await invoke('probe', { host: dnsName, port: 443 }));
-              } catch (e) {
-                httpsOk = false;
-              }
-            }
-            addr = httpsOk ? ('https://' + dnsName) : ('http://' + dnsName + ':' + DEFAULT_SERVER_PORT);
-          } else {
-            addr = 'http://' + (p.ip.indexOf(':') !== -1 ? '[' + p.ip + ']' : p.ip) + ':' + DEFAULT_SERVER_PORT;
-          }
-          var res = addServerEntry(addr, p.name || p.hostName || p.ip || dnsName, true);
-          if (res && res.error) {
-            btn.disabled = false;
-            btn.innerHTML = svg('plus') + '添加';
-          }
-        };
-        row.appendChild(btn);
-      }
       listEl.appendChild(row);
     });
   }
@@ -4402,7 +4413,7 @@
     } else if (state === 'connected') {
       titleEl.append('已连接');
       var stSpan = h('span', 'st');
-      stSpan.append(h('span', 'dot ok breathe'), (st.self && st.self.name) || '');
+      stSpan.append(h('span', 'dot ok breathe'), tsSelfDisplayName(st.self));
       titleEl.appendChild(stSpan);
     } else if (state === 'connecting') {
       titleEl.append('连接中');
@@ -4497,11 +4508,13 @@
         if (!tsPeersLoaded || prevState !== 'connected') tsFetchPeers();
       }
       tsRender();
+      render();
       tsSyncPoll();
     } catch (e) {
       // 命令失败（含权限被拒）也要显示卡片和原因，不能整卡消失
       tsStatus = { state: 'error', installed: false, error: String((e && e.message) || e) };
       tsRender();
+      render();
     }
   }
   async function tsDoInstall() {
@@ -4601,6 +4614,12 @@
       return invoke('local_status').then(function (st) {
         localSupported = true;
         localRunning = !!(st && st.running);
+        var hadAny = load().length > 0;
+        ensureLocalEntry();
+        if (!hadAny && adder.classList.contains('open') && !$('addr').value && !$('name').value) {
+          adder.classList.remove('open');
+          $('add-open').setAttribute('aria-expanded', 'false');
+        }
         syncLocalBadge();
         initComponentsSection();
         return st;

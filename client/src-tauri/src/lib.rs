@@ -33,6 +33,8 @@ mod serverjob;
 mod source;
 mod tailnet;
 mod updater;
+#[cfg(desktop)]
+mod webview_net;
 
 /// `--daemon`：只跑远程管理守护进程，不建窗口
 #[cfg(desktop)]
@@ -303,6 +305,7 @@ pub fn run() {
     builder
         .setup(|app| {
             // 若内置 Tailscale 已安装且启用，先拉起本地 HTTP 代理（端口立即可用，组件后台异步启动）
+            #[cfg_attr(desktop, allow(unused_variables))]
             let proxy_url = tailnet::init_on_startup(app);
 
             let script = shell_script();
@@ -311,12 +314,9 @@ pub fn run() {
                 // 关掉 Tauri 自带的文件拖放拦截，让网页收到 HTML5 drop 事件（拖文件进输入框上传）
                 .disable_drag_drop_handler()
                 .on_page_load(watch_server);
+            // 统一网络参数：内置 Tailscale 代理，或 Windows 系统代理下让 tailnet 地址直连
             #[cfg(desktop)]
-            let builder = if let Some(ref url) = proxy_url {
-                builder.proxy_url(url.clone())
-            } else {
-                builder
-            };
+            let builder = webview_net::apply(builder);
             #[cfg(desktop)]
             let builder = {
                 let handle = app.handle().clone();

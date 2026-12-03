@@ -511,12 +511,10 @@ async fn run<R: Runtime>(app: &AppHandle<R>, main: &WebviewWindow<R>) -> ScanRes
 fn open_overlay<R: Runtime>(app: &AppHandle<R>, i: usize, m: &MonitorBox) -> tauri::Result<()> {
     let handle = app.clone();
     let url = WebviewUrl::App(format!("qrscan.html?i={i}").into());
-    let mut b = WebviewWindowBuilder::new(app, format!("qrscan-{i}"), url);
+    let b = WebviewWindowBuilder::new(app, format!("qrscan-{i}"), url);
     // WebView2 要求同一数据目录下所有窗口的浏览器参数一致：main 带了 tailnet 本地代理，覆盖层也必须带上，
     // 否则创建 webview 会报 0x8007139F（实测）。
-    if let Some(p) = crate::tailnet::proxy_url() {
-        b = b.proxy_url(p);
-    }
+    let b = crate::webview_net::apply(b);
     let w = b
         .title("Cosyee 屏幕扫码")
         .decorations(false)
