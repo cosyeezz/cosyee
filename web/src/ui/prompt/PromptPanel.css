@@ -170,6 +170,13 @@
 .cz-prompt__btn--primary { border-color: var(--border-strong); background: var(--bg-elev); color: var(--text); }
 .cz-prompt__btn--primary:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
 .cz-prompt__btn:disabled { opacity: .45; cursor: default; }
+/* 按钮文字不折行 */
+.cz-prompt__btn { white-space: nowrap; }
+/* 手机：按钮组占满一行、三个按钮等分，收窄左右内边距，文字不再挤成两行 */
+@media (max-width: 600px) {
+  .cz-prompt__btns { flex: 1 1 100%; margin-left: 0; }
+  .cz-prompt__btns > .cz-prompt__btn { flex: 1 1 0; min-width: 0; padding-inline: var(--sp-2); justify-content: center; }
+}
 .cz-prompt__more { margin-top: var(--sp-1); text-align: center; font-size: var(--fs-xs); color: var(--text-3); }
 
 /* 换到下一项：卡片轻轻浮起淡入；选项（每次出现时）依次浮现，间隔 30ms，最多错开 8 项 */
