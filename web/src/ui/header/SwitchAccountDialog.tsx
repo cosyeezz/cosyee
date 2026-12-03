@@ -5,7 +5,8 @@ import { createPortal } from 'react-dom';
 import type { UsageInfo } from '@cosyee/shared';
 import { useMorph } from '../motion/morph';
 import { useFocusTrap } from '../sidebar/useFocusTrap';
-import { claudeWindows, QuotaLines } from '../sidebar/AccountQuota';
+import { claudeWindows, QuotaLines, type QuotaWindow } from '../sidebar/AccountQuota';
+import { resetShort } from '../usage/format';
 import { formatTokens } from '../context/formatTokens';
 import { formatUsd } from '../context/cost';
 import { Icon } from '../icons/Icon';
@@ -49,6 +50,14 @@ export function remainPct(info: UsageInfo | null | undefined): number | null {
 }
 
 const LOW_PCT = 5;
+
+/** 低额度提示：用完了说「已用尽」并带重置时间，没用完才说「可能很快用尽」 */
+export function lowText(label: string, win: QuotaWindow | null, remain: number, now = Date.now()): string {
+  const which = win ? `${label} 的「${win.label}」额度` : `${label} 的额度`;
+  if (remain > 0) return `${which}只剩 ${remain}%，切过去可能很快用尽。`;
+  const reset = win ? resetShort(win.resetsAt, now) : '';
+  return `${which}已用尽，切过去请求会被限制${reset ? `，${reset}` : '，要等额度重置'}。`;
+}
 
 const MODE_ITEMS = [
   { value: 'once' as const, label: '单次' },
@@ -173,7 +182,7 @@ export function SwitchAccountDialog({
           <div className="cz-swacct__warn" role="alert">
             <Icon name="alert" size={15} />
             <span>
-              {target!.label}{lowWindow ? ` 的「${lowWindow.label}」额度` : ''}只剩 {targetRemain}%，切过去可能很快再次用尽。
+              {lowText(target!.label, lowWindow, targetRemain!)}
             </span>
           </div>
         )}

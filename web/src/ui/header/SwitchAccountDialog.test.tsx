@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { UsageInfo } from '@cosyee/shared';
-import { SwitchAccountDialog, remainPct, type SwitchAccountDialogProps } from './SwitchAccountDialog';
+import { SwitchAccountDialog, lowText, remainPct, type SwitchAccountDialogProps } from './SwitchAccountDialog';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -72,6 +72,14 @@ describe('SwitchAccountDialog', () => {
     await click(radios()[1]!);
     expect(dlg().querySelector('[role="alert"]')!.textContent).toContain('工作账号');
     expect(dlg().querySelector('[role="alert"]')!.textContent).toContain('只剩 3%');
+  });
+
+  it('低额度文案：没用完说「可能很快用尽」，0% 说「已用尽」并带重置时间', () => {
+    const now = Date.UTC(2026, 0, 1, 0, 0);
+    const win = { key: 'k', label: '5h', percent: 100, severity: 'critical' as const, resetsAt: now + 134 * 60_000 };
+    expect(lowText('cosyeex', { ...win, percent: 97 }, 3, now)).toBe('cosyeex 的「5h」额度只剩 3%，切过去可能很快用尽。');
+    expect(lowText('cosyeex', win, 0, now)).toBe('cosyeex 的「5h」额度已用尽，切过去请求会被限制，2小时14分后重置。');
+    expect(lowText('cosyeex', { ...win, resetsAt: null }, 0, now)).toBe('cosyeex 的「5h」额度已用尽，切过去请求会被限制，要等额度重置。');
   });
 
   it('切换模式：选「固定」后确认，回调目标与方式', async () => {
