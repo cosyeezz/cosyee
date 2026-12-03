@@ -1,0 +1,344 @@
+import { parsePeerHeader, type CollabPeer, type SessionConfig, type SessionDetail } from '@cosyee/shared';
+import { describe, expect, it, vi } from 'vitest';
+import type { PeerTurnEvent, PeerTurnListener, PeerTurnStartParams } from '../claude/manager.js';
+import { CollabDb } from './db.js';
+import { CollabExecutor, type PeerSessionManager } from './executor.js';
+import { Mailbox, type MailEnvelope, type MailboxPeers } from './mailbox.js';
+
+function makeFakeManager() {
+  let listener: PeerTurnListener | null = null;
+  const started: PeerTurnStartParams[] = [];
+  const cancelImpl = vi.fn<PeerSessionManager['cancelPeerTurn']>(async () => 'noop');
+  const deliverPeerQueue = vi.fn<PeerSessionManager['deliverPeerQueue']>(async () => {});
+  const activeSessions = new Set<string>();
+
+  const manager: PeerSessionManager = {
+    startPeerTurn: (params) => {
+      started.push(params);
+    },
+    cancelPeerTurn: cancelImpl,
+    deliverPeerQueue,
+    isSessionActiveOrPendingResume: (id) => activeSessions.has(id),
+    setPeerTurnListener: (fn) => {
+      listener = fn;
+    },
+  };
+
+  return {
+    manager,
+    started,
+    cancelImpl,
+    deliverPeerQueue,
+    activeSessions,
+    emit: (sessionId: string, ev: PeerTurnEvent) => listener?.(sessionId, ev),
+  };
+}
+
+function makeHarness(opts?: { detailReply?: string | null; detailBySession?: Record<string, string | null> }) {
+  const db = new CollabDb(':memory:');
+  const sentToA: MailEnvelope[] = [];
+  const peerMap = new Map<string, CollabPeer>([
+    ['win-a', { name: 'win-a', agent: 'win-a', url: 'http://100.64.0.1:7878', online: true }],
+  ]);
+  const peers: MailboxPeers = {
+    selfName: () => 'mac-b',
+    resolve: (n) => peerMap.get(n.toLowerCase()),
+    refresh: async () => [...peerMap.values()],
+  };
+  const mailbox = new Mailbox({
+    db,
+    peers,
+    fetch: (async (_url: string | URL | Request, init?: RequestInit) => {
+      sentToA.push(JSON.parse(String(init?.body ?? '{}')) as MailEnvelope);
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch,
+  });
+  const fakeMgr = makeFakeManager();
+  const detailFn = vi.fn(async (id: string, _cwd: string, _opts?: { full?: boolean }): Promise<SessionDetail> => {
+    const reply = opts?.detailBySession ? (opts.detailBySession[id] ?? null) : (opts?.detailReply ?? 'B的完整回复');
+    return {
+      createdAt: 1000,
+      lastMessageAt: 2000,
+      userMessages: 1,
+      toolCalls: 0,
+      firstPrompt: 'p',
+      lastPrompt: null,
+      lastReply: reply ? reply.slice(0, 20) : null,
+      lastReplyFull: reply,
+      model: 'claude-sonnet-4-6',
+      branch: null,
+      contextTokens: null,
+    };
+  });
+  const config: SessionConfig = { model: 'sonnet', effort: 'medium' };
+  const executor = new CollabExecutor({
+    db,
+    mailbox,
+    manager: fakeMgr.manager,
+    sessions: { detail: detailFn },
+    collabWorkspace: () => '/collab/ws',
+    defaultConfig: () => config,
+  });
+  mailbox.start();
+
+  return { db, mailbox, executor, fakeMgr, sentToA, detailFn };
+}
+
+async function waitUntil(cond: () => boolean, timeoutMs = 2000): Promise<void> {
+  const start = Date.now();
+  while (!cond()) {
+    if (Date.now() - start > timeoutMs) throw new Error('waitUntil timeout');
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+describe('CollabExecutor', () => {
+  it('handles task.new -> start -> event(usage) -> end -> task.result and ignores duplicate task.new', async () => {
+    const h = makeHarness({ detailReply: '最终详细结论\n第二行' });
+
+    h.mailbox.receive({
+      id: 'm-new-1',
+      from: 'win-a',
+      type: 'task.new',
+      taskId: 'dlg_task_1',
+      turn: 1,
+      payload: { prompt: '检查磁盘空间', origin: { machine: 'win-a', sessionId: 'sess-a1', title: '运维排查' } },
+      createdAt: 1000,
+    });
+    // Duplicate task.new with a different mail id must be ignored by (task_id) idempotency
+    h.mailbox.receive({
+      id: 'm-new-2',
+      from: 'win-a',
+      type: 'task.new',
+      taskId: 'dlg_task_1',
+      turn: 1,
+      payload: { prompt: '检查磁盘空间', origin: { machine: 'win-a', sessionId: 'sess-a1', title: '运维排查' } },
+      createdAt: 1001,
+    });
+
+    await h.mailbox.drainDispatch();
+    expect(h.fakeMgr.started).toHaveLength(1);
+    const startCall = h.fakeMgr.started[0]!;
+    expect(startCall.isNew).toBe(true);
+    expect(startCall.cwd).toBe('/collab/ws');
+    expect(startCall.peer).toEqual({ machine: 'win-a', sessionId: 'sess-a1', title: '运维排查' });
+    // Uses shared formatPeerHeader
+    const parsed = parsePeerHeader(startCall.text);
+    expect(parsed).toEqual({ machine: 'win-a', title: '运维排查', body: '检查磁盘空间' });
+
+    await waitUntil(() => h.sentToA.some((m) => m.type === 'task.status' && m.payload.state === 'queued'));
+
+    // Runner starts the turn (cosyee_user)
+    h.fakeMgr.emit(startCall.sessionId, { kind: 'start', msgId: startCall.msgId });
+    await waitUntil(() => h.sentToA.some((m) => m.type === 'task.status' && m.payload.state === 'running'));
+
+    // Runner emits result event with usage and finishes turn
+    h.fakeMgr.emit(startCall.sessionId, {
+      kind: 'event',
+      event: {
+        type: 'result',
+        subtype: 'success',
+        usage: { input_tokens: 120, output_tokens: 45 },
+      },
+    });
+    h.fakeMgr.emit(startCall.sessionId, {
+      kind: 'end',
+      info: { ok: true, interrupted: false, compactedInTurn: false, compactRequestedInTurn: false },
+    });
+
+    await h.executor.drain();
+    await waitUntil(() => h.sentToA.some((m) => m.type === 'task.result'));
+
+    const resMail = h.sentToA.find((m) => m.type === 'task.result')!;
+    expect(resMail.taskId).toBe('dlg_task_1');
+    expect(resMail.turn).toBe(1);
+    expect(resMail.payload).toMatchObject({
+      status: 'done',
+      text: '最终详细结论\n第二行',
+      sessionId: startCall.sessionId,
+      usage: { input_tokens: 120, output_tokens: 45 },
+    });
+
+    h.executor.stop();
+    h.mailbox.stop();
+    h.db.close();
+  });
+
+  it('handles task.append on same session and deduplicates (task_id, turn)', async () => {
+    const h = makeHarness({ detailReply: '第二轮回复' });
+
+    h.mailbox.receive({
+      id: 'm1',
+      from: 'win-a',
+      type: 'task.new',
+      taskId: 'dlg_task_2',
+      turn: 1,
+      payload: { prompt: '第一轮', origin: { machine: 'win-a', sessionId: 'sa', title: 'T1' } },
+      createdAt: 1000,
+    });
+    await h.mailbox.drainDispatch();
+    const sid = h.fakeMgr.started[0]!.sessionId;
+
+    h.mailbox.receive({
+      id: 'm2',
+      from: 'win-a',
+      type: 'task.append',
+      taskId: 'dlg_task_2',
+      turn: 2,
+      payload: { text: '第二轮追加' },
+      createdAt: 2000,
+    });
+    // Duplicate turn 2 with different mail id
+    h.mailbox.receive({
+      id: 'm2-dup',
+      from: 'win-a',
+      type: 'task.append',
+      taskId: 'dlg_task_2',
+      turn: 2,
+      payload: { text: '第二轮追加' },
+      createdAt: 2001,
+    });
+    await h.mailbox.drainDispatch();
+
+    expect(h.fakeMgr.started).toHaveLength(2);
+    expect(h.fakeMgr.started[1]!.sessionId).toBe(sid);
+    expect(h.fakeMgr.started[1]!.isNew).toBe(false);
+    expect(parsePeerHeader(h.fakeMgr.started[1]!.text)?.body).toBe('第二轮追加');
+
+    h.executor.stop();
+    h.mailbox.stop();
+    h.db.close();
+  });
+
+  it('handles task.cancel for both queued and running turns and ignores cancel on finished turn', async () => {
+    const h = makeHarness({ detailReply: 'partial' });
+
+    // Queued cancel
+    h.fakeMgr.cancelImpl.mockResolvedValueOnce('cancelled_queued');
+    h.mailbox.receive({
+      id: 'c-new-1',
+      from: 'win-a',
+      type: 'task.new',
+      taskId: 'dlg_cancel_q',
+      turn: 1,
+      payload: { prompt: 'queued task', origin: { machine: 'win-a', sessionId: 's', title: '' } },
+      createdAt: 1000,
+    });
+    await h.mailbox.drainDispatch();
+    h.mailbox.receive({
+      id: 'c-cancel-1',
+      from: 'win-a',
+      type: 'task.cancel',
+      taskId: 'dlg_cancel_q',
+      turn: 1,
+      payload: {},
+      createdAt: 1001,
+    });
+    await h.mailbox.drainDispatch();
+    await waitUntil(() => h.sentToA.some((m) => m.taskId === 'dlg_cancel_q' && m.type === 'task.result'));
+    expect(h.sentToA.find((m) => m.taskId === 'dlg_cancel_q' && m.type === 'task.result')?.payload.status).toBe('cancelled');
+
+    // Duplicate cancel after finished must not call cancelPeerTurn again
+    const callsBefore = h.fakeMgr.cancelImpl.mock.calls.length;
+    h.mailbox.receive({
+      id: 'c-cancel-dup',
+      from: 'win-a',
+      type: 'task.cancel',
+      taskId: 'dlg_cancel_q',
+      turn: 1,
+      payload: {},
+      createdAt: 1002,
+    });
+    await h.mailbox.drainDispatch();
+    expect(h.fakeMgr.cancelImpl.mock.calls.length).toBe(callsBefore);
+
+    // Running cancel -> interrupted -> end event yields cancelled
+    h.fakeMgr.cancelImpl.mockResolvedValueOnce('interrupted');
+    h.mailbox.receive({
+      id: 'c-new-2',
+      from: 'win-a',
+      type: 'task.new',
+      taskId: 'dlg_cancel_r',
+      turn: 1,
+      payload: { prompt: 'running task', origin: { machine: 'win-a', sessionId: 's', title: '' } },
+      createdAt: 2000,
+    });
+    await h.mailbox.drainDispatch();
+    const runCall = h.fakeMgr.started[1]!;
+    h.fakeMgr.emit(runCall.sessionId, { kind: 'start', msgId: runCall.msgId });
+    h.mailbox.receive({
+      id: 'c-cancel-2',
+      from: 'win-a',
+      type: 'task.cancel',
+      taskId: 'dlg_cancel_r',
+      turn: 1,
+      payload: {},
+      createdAt: 2001,
+    });
+    await h.mailbox.drainDispatch();
+    h.fakeMgr.emit(runCall.sessionId, {
+      kind: 'end',
+      info: { ok: false, interrupted: true, compactedInTurn: false, compactRequestedInTurn: false },
+    });
+    await h.executor.drain();
+    await waitUntil(() => h.sentToA.some((m) => m.taskId === 'dlg_cancel_r' && m.type === 'task.result'));
+    expect(h.sentToA.find((m) => m.taskId === 'dlg_cancel_r' && m.type === 'task.result')?.payload.status).toBe('cancelled');
+
+    h.executor.stop();
+    h.mailbox.stop();
+    h.db.close();
+  });
+
+  it('attributes resumed turn completion to running turn and performs startup scan accurately', async () => {
+    const h = makeHarness({
+      detailBySession: {
+        'sess-idle-ok': '重启前已落盘的回复',
+        'sess-idle-empty': null,
+        'sess-resuming': '续跑后的最终回复',
+      },
+    });
+    const now = Date.now();
+    // 1. running & idle with reply -> backfill done
+    h.db.insertTask({ task_id: 't-idle-ok', role: 'in', peer: 'win-a', session_id: 'sess-idle-ok', origin: '{}', state: 'running', created_at: now, updated_at: now });
+    h.db.upsertTurn({ task_id: 't-idle-ok', turn: 1, msg_id: 'm-1', state: 'running', updated_at: now });
+
+    // 2. running & idle without reply -> backfill error
+    h.db.insertTask({ task_id: 't-idle-err', role: 'in', peer: 'win-a', session_id: 'sess-idle-empty', origin: '{}', state: 'running', created_at: now, updated_at: now });
+    h.db.upsertTurn({ task_id: 't-idle-err', turn: 1, msg_id: 'm-2', state: 'running', updated_at: now });
+
+    // 3. running & pending resume -> wait until onPeerTurn(end)
+    h.fakeMgr.activeSessions.add('sess-resuming');
+    h.db.insertTask({ task_id: 't-resuming', role: 'in', peer: 'win-a', session_id: 'sess-resuming', origin: '{}', state: 'running', created_at: now, updated_at: now });
+    h.db.upsertTurn({ task_id: 't-resuming', turn: 1, msg_id: 'm-orig', state: 'running', updated_at: now });
+
+    // 4. queued turn -> trigger deliverPeerQueue
+    h.db.insertTask({ task_id: 't-queued', role: 'in', peer: 'win-a', session_id: 'sess-queued', origin: '{}', state: 'queued', created_at: now, updated_at: now });
+    h.db.upsertTurn({ task_id: 't-queued', turn: 1, msg_id: 'm-q', state: 'queued', updated_at: now });
+
+    await h.executor.scanOnStartup();
+
+    await waitUntil(() => h.sentToA.filter((m) => m.type === 'task.result').length === 2);
+    expect(h.sentToA.find((m) => m.taskId === 't-idle-ok')?.payload).toMatchObject({ status: 'done', text: '重启前已落盘的回复' });
+    expect(h.sentToA.find((m) => m.taskId === 't-idle-err')?.payload).toMatchObject({ status: 'error' });
+    expect(h.fakeMgr.deliverPeerQueue).toHaveBeenCalledWith('sess-queued');
+    // t-resuming has not finished yet
+    expect(h.sentToA.find((m) => m.taskId === 't-resuming')).toBeUndefined();
+
+    // recoverInterrupted sends a resume prompt with a brand-new msgId, then finishes
+    h.fakeMgr.emit('sess-resuming', { kind: 'start', msgId: 'resume-msg-new-id' });
+    h.fakeMgr.emit('sess-resuming', {
+      kind: 'end',
+      info: { ok: true, interrupted: false, compactedInTurn: false, compactRequestedInTurn: false },
+    });
+    await h.executor.drain();
+    await waitUntil(() => h.sentToA.some((m) => m.taskId === 't-resuming' && m.type === 'task.result'));
+    expect(h.sentToA.find((m) => m.taskId === 't-resuming')?.payload).toMatchObject({
+      status: 'done',
+      text: '续跑后的最终回复',
+    });
+
+    h.executor.stop();
+    h.mailbox.stop();
+    h.db.close();
+  });
+});

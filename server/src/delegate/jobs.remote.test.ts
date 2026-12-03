@@ -292,9 +292,9 @@ describe('DelegateJobs remote routing', () => {
     await waitUntil(() => finished.length === 3);
   });
 
-  it('marks interrupted remote job on restart instead of auto-resuming', async () => {
+  it('marks legacy remote job without mailbox record as interrupted on restart', async () => {
     const resolveResumeCtx = vi.fn(async () => {
-      throw new Error('should not be called for remote job');
+      throw new Error('should not be called for legacy remote job');
     });
     const saved: PersistedJobs = {
       jobs: [
@@ -317,6 +317,7 @@ describe('DelegateJobs remote routing', () => {
       git: noGit,
       limiter: new WorkspaceLimiter(),
       resolveResumeCtx,
+      getPendingRemoteTask: () => null,
       persist: {
         load: () => saved,
         save: async () => {},
@@ -337,6 +338,88 @@ describe('DelegateJobs remote routing', () => {
     await waitUntil(() => jobs.list()[0]?.state === 'error');
     expect(resolveResumeCtx).not.toHaveBeenCalled();
     expect(jobs.list()[0]?.error).toContain('restarted');
+  });
+
+  it('restores remote mailbox job on restart in attach mode and notifies main session when result arrives', async () => {
+    const seenOpts: BackendRunOptions[] = [];
+    let resolveAttach!: (r: BackendResult) => void;
+    const remoteBackend = makeBackend('remote', (o) => {
+      seenOpts.push(o);
+      return new Promise<BackendResult>((r) => {
+        resolveAttach = r;
+      });
+    });
+    const localBackend = makeBackend('claude', async () => ({
+      stopReason: 'end_turn',
+      response: 'local',
+      sessionId: 'local-1',
+      toolCalls: 0,
+    }));
+
+    const saved: PersistedJobs = {
+      jobs: [
+        {
+          conversationId: 'dlg_mailbox_resume_1',
+          toolUseId: 'tu_mailbox_resume',
+          description: '跨机长任务',
+          agent: 'mac-mini',
+          background: true,
+          state: 'running',
+          startedAt: 1000,
+          prompt: 'run remote build',
+          cwd: '/work/a',
+        },
+      ],
+      pendingNotifications: [],
+    };
+
+    const finished: DelegateNotification[] = [];
+    const jobs = new DelegateJobs({
+      git: noGit,
+      limiter: new WorkspaceLimiter(),
+      onFinish: (n) => finished.push(n),
+      getPendingRemoteTask: (convId) =>
+        convId === 'dlg_mailbox_resume_1' ? { peer: 'mac-mini', sessionId: 'b-sess-42' } : null,
+      resolveResumeCtx: async () => ({
+        cwd: '/work/a',
+        backend: localBackend,
+        backendFor: (id) => (id === 'remote' ? remoteBackend : id === 'claude' ? localBackend : null),
+        agents: { configDir: '', cwd: '', disabled: [] },
+      }),
+      persist: {
+        load: () => saved,
+        save: async () => {},
+      },
+      ids: {
+        saveId: async () => {},
+        readId: async () => ({
+          backend: 'remote',
+          accountId: 'mac-mini',
+          sessionId: 'b-sess-42',
+          agent: 'mac-mini',
+          cwd: '/work/a',
+          createdAt: 1000,
+        }),
+      },
+    });
+
+    await waitUntil(() => seenOpts.length === 1);
+    expect(jobs.list()[0]?.state).toBe('running');
+    expect(seenOpts[0]?.taskId).toBe('dlg_mailbox_resume_1');
+    expect(seenOpts[0]?.attach).toBe(true);
+
+    resolveAttach({
+      stopReason: 'end_turn',
+      response: '远端构建成功',
+      sessionId: 'b-sess-42',
+      accountId: 'mac-mini',
+      toolCalls: 0,
+    });
+
+    await waitUntil(() => finished.length === 1);
+    expect(finished[0]?.status).toBe('done');
+    expect(finished[0]?.conversationId).toBe('dlg_mailbox_resume_1');
+    expect(finished[0]?.result).toContain('远端构建成功');
   });
 });
 

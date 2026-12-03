@@ -1,889 +1,594 @@
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import type { ClientMsg, CollabInfo, ServerMsg, SessionDetail } from '@cosyee/shared';
-import { afterEach, describe, expect, it } from 'vitest';
-import { WebSocket, WebSocketServer } from 'ws';
+import type { CollabPeer, ServerMsg, SessionConfig, SessionDetail } from '@cosyee/shared';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { WebSocketServer, type WebSocket } from 'ws';
+import type { PeerTurnEvent, PeerTurnListener, PeerTurnStartParams } from '../claude/manager.js';
+import { CollabDb } from '../collab/db.js';
+import { CollabExecutor, type PeerSessionManager } from '../collab/executor.js';
+import { MAIL_OLD_VERSION_ERROR, Mailbox, type MailEnvelope, type MailboxPeers } from '../collab/mailbox.js';
 import type { Json } from '../transcript.js';
 import { BackendError } from './backend.js';
-import { formatRemotePrompt, RemoteBackend, type RemotePeerResolver } from './remote.js';
+import { RemoteBackend } from './remote.js';
 
-type SendMsg = Extract<ClientMsg, { t: 'send' }>;
-
-interface FakePeerContext {
-  url: string;
-  info: CollabInfo;
-  received: ClientMsg[];
-  detailRequests: { sessionId: string; cwd: string | null; full: string | null }[];
-  sockets: Set<WebSocket>;
-  connectionCount: number;
-  detailResponse: SessionDetail;
-  rejectWs: boolean;
-  onClientMsg?: (ws: WebSocket, msg: ClientMsg, connIndex: number) => void;
-  close: () => Promise<void>;
+interface TwoNodeHarness {
+  dbA: CollabDb;
+  dbB: CollabDb;
+  mbA: Mailbox;
+  mbB: Mailbox;
+  backendA: RemoteBackend;
+  executorB: CollabExecutor;
+  peersA: MailboxPeers & { setOnline(online: boolean): void; triggerOnline(): void };
+  bStarted: PeerTurnStartParams[];
+  bCancelled: { sessionId: string; msgId: string }[];
+  emitB: (sessionId: string, ev: PeerTurnEvent) => void;
+  setBReply: (reply: string) => void;
+  setBInfo: (info: Record<string, unknown> | null) => void;
+  setBMailStatus: (status: number | null) => void;
+  close(): void;
 }
 
-async function startFakePeer(opts?: {
-  info?: Partial<CollabInfo>;
-  detail?: Partial<SessionDetail>;
-  onClientMsg?: (ws: WebSocket, msg: ClientMsg, connIndex: number) => void;
-}): Promise<FakePeerContext> {
-  const info: CollabInfo = {
-    version: '1.2.3',
+function createTwoNodeHarness(opts?: { bOnline?: boolean; bPort?: number; bInfo?: Record<string, unknown> }): TwoNodeHarness {
+  const dbA = new CollabDb(':memory:');
+  const dbB = new CollabDb(':memory:');
+  let bOnline = opts?.bOnline ?? true;
+  let bReply = 'B执行完成';
+  let bInfo: Record<string, unknown> | null = opts?.bInfo ?? {
+    version: '1.0.0',
     machine: 'mac-mini',
-    workspace: '/Users/demo/collab',
-    defaults: { model: 'sonnet', effort: 'medium', permissionMode: 'auto' },
-    os: 'macOS',
-    ...opts?.info,
+    workspace: '/b/ws',
+    defaults: { model: 'sonnet', effort: 'medium' },
+    mailbox: 1,
   };
-  const detailResponse: SessionDetail = {
-    createdAt: 1000,
-    lastMessageAt: 2000,
-    userMessages: 1,
-    toolCalls: 0,
-    firstPrompt: 'hi',
-    lastPrompt: null,
-    lastReply: 'detail fallback reply',
-    model: 'claude-sonnet-4-5',
-    branch: null,
-    contextTokens: 100,
-    ...opts?.detail,
+  let bMailStatusOverride: number | null = null;
+  const bUrl = `http://127.0.0.1:${opts?.bPort ?? 17878}`;
+  const aUrl = 'http://127.0.0.1:17877';
+
+  const onlineListenersA = new Set<(p: CollabPeer) => void>();
+  const peersA: TwoNodeHarness['peersA'] = {
+    selfName: () => 'win-desk',
+    resolve: (name) =>
+      name.toLowerCase() === 'mac-mini'
+        ? { name: 'mac-mini', agent: 'mac-mini', url: bUrl, online: bOnline }
+        : undefined,
+    refresh: async () => [{ name: 'mac-mini', agent: 'mac-mini', url: bUrl, online: bOnline }],
+    onPeerOnline: (fn) => {
+      onlineListenersA.add(fn);
+      return () => onlineListenersA.delete(fn);
+    },
+    setOnline: (v) => {
+      bOnline = v;
+    },
+    triggerOnline: () => {
+      bOnline = true;
+      for (const fn of onlineListenersA) {
+        fn({ name: 'mac-mini', agent: 'mac-mini', url: bUrl, online: true });
+      }
+    },
   };
 
-  const ctx: FakePeerContext = {
-    url: '',
-    info,
-    received: [],
-    detailRequests: [],
-    sockets: new Set(),
-    connectionCount: 0,
-    detailResponse,
-    rejectWs: false,
-    onClientMsg: opts?.onClientMsg,
-    close: async () => {},
+  const peersB: MailboxPeers = {
+    selfName: () => 'mac-mini',
+    resolve: (name) =>
+      name.toLowerCase() === 'win-desk'
+        ? { name: 'win-desk', agent: 'win-desk', url: aUrl, online: true }
+        : undefined,
+    refresh: async () => [{ name: 'win-desk', agent: 'win-desk', url: aUrl, online: true }],
   };
 
-  const server = http.createServer((req, res) => {
-    const parsed = new URL(req.url ?? '/', 'http://127.0.0.1');
-    if (req.method === 'GET' && parsed.pathname === '/api/collab/info') {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify(ctx.info));
-      return;
+  let mbA!: Mailbox;
+  let mbB!: Mailbox;
+
+  const fetchA: typeof fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    const u = String(url);
+    if (!bOnline) throw new Error('ECONNREFUSED');
+    if (u.endsWith('/api/collab/info')) {
+      if (!bInfo) return new Response('Not Found', { status: 404 });
+      return new Response(JSON.stringify(bInfo), { status: 200 });
     }
-    const detailMatch = /^\/api\/sessions\/([^/]+)\/detail$/.exec(parsed.pathname);
-    if (req.method === 'GET' && detailMatch) {
-      const full = parsed.searchParams.get('full');
-      ctx.detailRequests.push({
-        sessionId: decodeURIComponent(detailMatch[1]!),
-        cwd: parsed.searchParams.get('cwd'),
-        full,
-      });
-      res.writeHead(200, { 'content-type': 'application/json' });
-      const body: SessionDetail =
-        full === '1'
-          ? ctx.detailResponse
-          : (() => {
-              const { lastReplyFull: _ignored, ...rest } = ctx.detailResponse;
-              return rest;
-            })();
-      res.end(JSON.stringify(body));
-      return;
+    if (u.endsWith('/api/collab/mail')) {
+      if (bMailStatusOverride !== null) {
+        return new Response('err', { status: bMailStatusOverride });
+      }
+      const env = JSON.parse(String(init?.body ?? '{}')) as MailEnvelope;
+      const res = mbB.receive(env);
+      return new Response(JSON.stringify(res), { status: 200 });
     }
-    res.writeHead(404);
-    res.end();
+    return new Response('Not Found', { status: 404 });
+  }) as unknown as typeof fetch;
+
+  const fetchB: typeof fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    const u = String(url);
+    if (u.endsWith('/api/collab/mail')) {
+      const env = JSON.parse(String(init?.body ?? '{}')) as MailEnvelope;
+      const res = mbA.receive(env);
+      return new Response(JSON.stringify(res), { status: 200 });
+    }
+    return new Response('Not Found', { status: 404 });
+  }) as unknown as typeof fetch;
+
+  mbA = new Mailbox({ db: dbA, peers: peersA, fetch: fetchA, backoffMs: [20, 40] });
+  mbB = new Mailbox({ db: dbB, peers: peersB, fetch: fetchB, backoffMs: [20, 40] });
+
+  const bStarted: PeerTurnStartParams[] = [];
+  const bCancelled: { sessionId: string; msgId: string }[] = [];
+  let bListener: PeerTurnListener | null = null;
+  const fakeMgrB: PeerSessionManager = {
+    startPeerTurn: (p) => {
+      bStarted.push(p);
+    },
+    cancelPeerTurn: async (sessionId, msgId) => {
+      bCancelled.push({ sessionId, msgId });
+      return 'cancelled_queued';
+    },
+    deliverPeerQueue: async () => {},
+    isSessionActiveOrPendingResume: () => false,
+    setPeerTurnListener: (fn) => {
+      bListener = fn;
+    },
+  };
+
+  const configB: SessionConfig = { model: 'sonnet', effort: 'medium' };
+  const executorB = new CollabExecutor({
+    db: dbB,
+    mailbox: mbB,
+    manager: fakeMgrB,
+    sessions: {
+      detail: async (): Promise<SessionDetail> => ({
+        createdAt: 1000,
+        lastMessageAt: 2000,
+        userMessages: 1,
+        toolCalls: 0,
+        firstPrompt: 'p',
+        lastPrompt: null,
+        lastReply: bReply.slice(0, 20),
+        lastReplyFull: bReply,
+        model: 'claude-sonnet-4-6',
+        branch: null,
+        contextTokens: null,
+      }),
+    },
+    collabWorkspace: () => '/b/ws',
+    defaultConfig: () => configB,
   });
 
-  const wss = new WebSocketServer({ noServer: true });
-  server.on('upgrade', (req, socket, head) => {
-    const parsed = new URL(req.url ?? '/', 'http://127.0.0.1');
-    if (parsed.pathname !== '/ws' || ctx.rejectWs) {
-      socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n');
-      socket.destroy();
-      return;
-    }
-    wss.handleUpgrade(req, socket, head, (ws) => {
-      wss.emit('connection', ws, req);
-    });
+  const backendA = new RemoteBackend({
+    peers: peersA,
+    db: dbA,
+    mailbox: mbA,
+    fetchImpl: fetchA,
+    backoffMs: [20, 40],
   });
 
-  wss.on('connection', (ws) => {
-    const connIndex = ++ctx.connectionCount;
-    ctx.sockets.add(ws);
-    ws.on('close', () => ctx.sockets.delete(ws));
-    ws.on('message', (data) => {
-      const msg = JSON.parse(data.toString()) as ClientMsg;
-      ctx.received.push(msg);
-      ctx.onClientMsg?.(ws, msg, connIndex);
-    });
-  });
+  mbA.start();
+  mbB.start();
 
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const { port } = server.address() as AddressInfo;
-  ctx.url = `http://127.0.0.1:${port}`;
-  ctx.close = async () => {
-    for (const s of ctx.sockets) {
-      try {
-        s.terminate();
-      } catch { /* ignore */ }
-    }
-    await new Promise<void>((resolve) => wss.close(() => resolve()));
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+  return {
+    dbA,
+    dbB,
+    mbA,
+    mbB,
+    backendA,
+    executorB,
+    peersA,
+    bStarted,
+    bCancelled,
+    emitB: (sid, ev) => bListener?.(sid, ev),
+    setBReply: (r) => {
+      bReply = r;
+    },
+    setBInfo: (i) => {
+      bInfo = i;
+    },
+    setBMailStatus: (s) => {
+      bMailStatusOverride = s;
+    },
+    close: () => {
+      executorB.stop();
+      backendA.dispose();
+      mbA.stop();
+      mbB.stop();
+      dbA.close();
+      dbB.close();
+    },
   };
-  return ctx;
 }
 
-function sendServerMsg(ws: WebSocket, msg: ServerMsg): void {
-  if (ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify(msg));
+async function waitUntil(cond: () => boolean, timeoutMs = 2000): Promise<void> {
+  const start = Date.now();
+  while (!cond()) {
+    if (Date.now() - start > timeoutMs) throw new Error('waitUntil timeout');
+    await new Promise((r) => setTimeout(r, 10));
   }
 }
 
-function makePeers(map: Record<string, string>, self = 'win-desk'): RemotePeerResolver {
-  return {
-    resolve: (machine) => (map[machine] ? { name: machine, url: map[machine]! } : undefined),
-    selfName: () => self,
-  };
-}
+const cleanups: (() => Promise<void> | void)[] = [];
 
-describe('RemoteBackend', () => {
-  const cleanups: (() => Promise<void>)[] = [];
+afterEach(async () => {
+  for (const fn of cleanups.splice(0)) {
+    await fn();
+  }
+});
 
-  afterEach(async () => {
-    while (cleanups.length > 0) {
-      await cleanups.pop()!();
-    }
+describe('RemoteBackend (mailbox)', () => {
+  it('runs a new task end-to-end and supports continuation via task.append', async () => {
+    const h = createTwoNodeHarness();
+    cleanups.push(() => h.close());
+
+    const sessions: { sid: string; acc?: string }[] = [];
+    const run1P = h.backendA.run({
+      cwd: '/a/work',
+      prompt: '检查服务状态',
+      taskId: 'dlg_e2e_1',
+      routeAccountId: 'mac-mini',
+      origin: { sessionId: 'main-1', title: '排查' },
+      signal: new AbortController().signal,
+      onSession: (sid, acc) => sessions.push({ sid, acc }),
+    });
+
+    await waitUntil(() => h.bStarted.length === 1);
+    const turn1 = h.bStarted[0]!;
+    expect(turn1.isNew).toBe(true);
+
+    h.setBReply('服务一切正常');
+    h.emitB(turn1.sessionId, { kind: 'start', msgId: turn1.msgId });
+    h.emitB(turn1.sessionId, {
+      kind: 'event',
+      event: { type: 'result', subtype: 'success', usage: { input_tokens: 100, output_tokens: 30 } },
+    });
+    h.emitB(turn1.sessionId, {
+      kind: 'end',
+      info: { ok: true, interrupted: false, compactedInTurn: false, compactRequestedInTurn: false },
+    });
+
+    const res1 = await run1P;
+    expect(res1.response).toBe('服务一切正常');
+    expect(res1.sessionId).toBe(turn1.sessionId);
+    expect(res1.accountId).toBe('mac-mini');
+    expect(res1.usage).toEqual({ input_tokens: 100, output_tokens: 30 });
+    expect(sessions).toEqual([{ sid: turn1.sessionId, acc: 'mac-mini' }]);
+
+    // Continuation (turn 2 -> task.append)
+    const run2P = h.backendA.run({
+      cwd: '/a/work',
+      prompt: '再看下内存',
+      taskId: 'dlg_e2e_1',
+      sessionId: turn1.sessionId,
+      accountId: 'mac-mini',
+      signal: new AbortController().signal,
+    });
+
+    await waitUntil(() => h.bStarted.length === 2);
+    const turn2 = h.bStarted[1]!;
+    expect(turn2.isNew).toBe(false);
+    expect(turn2.sessionId).toBe(turn1.sessionId);
+
+    h.setBReply('内存占用 42%');
+    h.emitB(turn2.sessionId, { kind: 'start', msgId: turn2.msgId });
+    h.emitB(turn2.sessionId, {
+      kind: 'end',
+      info: { ok: true, interrupted: false, compactedInTurn: false, compactRequestedInTurn: false },
+    });
+
+    const res2 = await run2P;
+    expect(res2.response).toBe('内存占用 42%');
+    expect(res2.sessionId).toBe(turn1.sessionId);
   });
 
-  it('exposes metadata, availability, empty models, and prompt formatting', async () => {
-    const backend = new RemoteBackend({ peers: makePeers({}) });
-    expect(backend.id).toBe('remote');
-    expect(backend.label).toBe('远端');
-    expect(backend.available()).toBe(true);
-    const models = await backend.models();
-    expect(models.models).toEqual([]);
-    expect(models.current).toBeNull();
-    expect(typeof models.at).toBe('number');
+  it('rejects immediately with 已取消 on abort and enqueues task.cancel to B', async () => {
+    const h = createTwoNodeHarness();
+    cleanups.push(() => h.close());
 
-    const withOrigin = formatRemotePrompt('win-desk', 'check disk', { sessionId: 's1', title: '部署排查' });
-    expect(withOrigin).toContain('⟦跨机协同｜来自 win-desk｜会话「部署排查」⟧');
-    expect(withOrigin).toContain('---\ncheck disk');
-
-    const withoutOrigin = formatRemotePrompt('win-desk', 'check disk');
-    expect(withoutOrigin).toContain('⟦跨机协同｜来自 win-desk⟧');
-    expect(withoutOrigin).not.toContain('｜会话「');
-  });
-
-  it('throws BackendError when target machine is offline', async () => {
-    const backend = new RemoteBackend({ peers: makePeers({}) });
     const ac = new AbortController();
+    const runP = h.backendA.run({
+      cwd: '/a/work',
+      prompt: '长任务',
+      taskId: 'dlg_cancel_1',
+      routeAccountId: 'mac-mini',
+      signal: ac.signal,
+    });
+
+    await waitUntil(() => h.bStarted.length === 1);
+    ac.abort();
+    await expect(runP).rejects.toThrow('已取消');
+
+    await waitUntil(() => h.bCancelled.length === 1);
+    expect(h.bCancelled[0]!.sessionId).toBe(h.bStarted[0]!.sessionId);
+  });
+
+  it('supports attach mode: resolves immediately if result already in DB, or waits for incoming result without re-sending', async () => {
+    const h = createTwoNodeHarness();
+    cleanups.push(() => h.close());
+    const now = Date.now();
+
+    // Case 1: Result already in DB before attach
+    h.dbA.insertTask({
+      task_id: 'dlg_attach_done',
+      role: 'out',
+      peer: 'mac-mini',
+      session_id: 'b-sess-done',
+      origin: '{}',
+      state: 'done',
+      created_at: now,
+      updated_at: now,
+    });
+    h.dbA.upsertTurn({
+      task_id: 'dlg_attach_done',
+      turn: 1,
+      msg_id: 'm1',
+      state: 'done',
+      result_payload: JSON.stringify({ status: 'done', text: '重启前已送达的结果', sessionId: 'b-sess-done' }),
+      updated_at: now,
+    });
+
+    const r1 = await h.backendA.run({
+      cwd: '/a/work',
+      prompt: '',
+      taskId: 'dlg_attach_done',
+      attach: true,
+      signal: new AbortController().signal,
+    });
+    expect(r1.response).toBe('重启前已送达的结果');
+    expect(r1.sessionId).toBe('b-sess-done');
+    expect(h.bStarted).toHaveLength(0);
+
+    // Case 2: Result arrives after attach
+    h.dbA.insertTask({
+      task_id: 'dlg_attach_wait',
+      role: 'out',
+      peer: 'mac-mini',
+      session_id: 'b-sess-wait',
+      origin: '{}',
+      state: 'running',
+      created_at: now,
+      updated_at: now,
+    });
+    h.dbA.upsertTurn({
+      task_id: 'dlg_attach_wait',
+      turn: 1,
+      msg_id: 'm2',
+      state: 'running',
+      updated_at: now,
+    });
+
+    const r2P = h.backendA.run({
+      cwd: '/a/work',
+      prompt: '',
+      taskId: 'dlg_attach_wait',
+      attach: true,
+      signal: new AbortController().signal,
+    });
+
+    // No mail sent to B
+    await new Promise((r) => setTimeout(r, 30));
+    expect(h.bStarted).toHaveLength(0);
+
+    // Deliver task.result from B
+    h.mbA.receive({
+      id: 'res-wait-1',
+      from: 'mac-mini',
+      type: 'task.result',
+      taskId: 'dlg_attach_wait',
+      turn: 1,
+      payload: { status: 'done', text: '重启后到达的结果', sessionId: 'b-sess-wait' },
+      createdAt: now + 10,
+    });
+
+    const r2 = await r2P;
+    expect(r2.response).toBe('重启后到达的结果');
+    expect(r2.sessionId).toBe('b-sess-wait');
+  });
+
+  it('rejects immediately when target /api/collab/info lacks mailbox capability', async () => {
+    const h = createTwoNodeHarness({
+      bInfo: { version: '0.9.0', machine: 'mac-mini', workspace: '/b/ws', defaults: { model: 'sonnet', effort: 'medium' } },
+    });
+    cleanups.push(() => h.close());
+
     await expect(
-      backend.run({
-        cwd: 'F:/Cosyee',
-        prompt: 'hello',
+      h.backendA.run({
+        cwd: '/a/work',
+        prompt: 'hello old peer',
+        taskId: 'dlg_old_1',
         routeAccountId: 'mac-mini',
-        signal: ac.signal,
+        signal: new AbortController().signal,
       }),
     ).rejects.toMatchObject({
       name: 'BackendError',
-      message: '机器 mac-mini 不在线',
-      accountId: 'mac-mini',
+      message: MAIL_OLD_VERSION_ERROR,
     });
+    expect(h.dbA.getTask('dlg_old_1')).toBeNull();
+    expect(h.bStarted).toHaveLength(0);
   });
 
-  it('runs a complete new session turn with tool steps, model, updates, and result', async () => {
-    const fake = await startFakePeer({
-      onClientMsg: (ws, msg) => {
-        if (msg.t === 'subscribe') {
-          sendServerMsg(ws, { t: 'status', sessionId: msg.sessionId, status: 'idle' });
-          sendServerMsg(ws, { t: 'queue', sessionId: msg.sessionId, items: [] });
-        } else if (msg.t === 'send') {
-          const sid = msg.sessionId;
-          sendServerMsg(ws, {
-            t: 'event',
-            sessionId: sid,
-            e: { type: 'cosyee_user', text: msg.text, at: Date.now(), id: msg.id, mode: 'start' },
-          });
-          sendServerMsg(ws, {
-            t: 'event',
-            sessionId: sid,
-            e: { type: 'system', subtype: 'init', session_id: sid, model: 'claude-sonnet-4-5' },
-          });
-          sendServerMsg(ws, {
-            t: 'event',
-            sessionId: sid,
-            e: {
-              type: 'assistant',
-              message: {
-                id: 'msg_1',
-                model: 'claude-sonnet-4-5',
-                content: [{ type: 'tool_use', id: 'tu_1', name: 'Bash', input: { command: 'uname -a' } }],
-              },
-            },
-          });
-          sendServerMsg(ws, {
-            t: 'event',
-            sessionId: sid,
-            e: {
-              type: 'user',
-              message: {
-                content: [{ type: 'tool_result', tool_use_id: 'tu_1', content: 'Darwin arm64', is_error: false }],
-              },
-            },
-          });
-          sendServerMsg(ws, {
-            t: 'event',
-            sessionId: sid,
-            e: {
-              type: 'stream_event',
-              api_message_id: 'msg_2',
-              event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'Mac is Darwin arm64.' } },
-            },
-          });
-          sendServerMsg(ws, {
-            t: 'event',
-            sessionId: sid,
-            e: {
-              type: 'result',
-              subtype: 'success',
-              is_error: false,
-              stop_reason: 'end_turn',
-              result: 'Mac is Darwin arm64.',
-              usage: { input_tokens: 120, output_tokens: 30 },
-            },
-          });
-        }
-      },
-    });
-    cleanups.push(fake.close);
+  it('emits 等待送达 progress when peer is offline, delivers on online, and errors on 404 mail endpoint', async () => {
+    const h = createTwoNodeHarness({ bOnline: false });
+    cleanups.push(() => h.close());
 
-    const backend = new RemoteBackend({ peers: makePeers({ 'mac-mini': fake.url }) });
-    const sessions: { sid: string; acc?: string }[] = [];
-    const models: { model: string; effort?: string | null }[] = [];
     const updates: Json[] = [];
-    const ac = new AbortController();
-
-    const res = await backend.run({
-      cwd: 'F:/Cosyee',
-      prompt: 'check uname',
+    const runP = h.backendA.run({
+      cwd: '/a/work',
+      prompt: '离线时派发的任务',
+      taskId: 'dlg_offline_1',
       routeAccountId: 'mac-mini',
-      origin: { sessionId: 'orig-1', title: '排查环境' },
-      signal: ac.signal,
-      onSession: (sid, acc) => sessions.push({ sid, acc }),
-      onModel: (m) => models.push(m),
+      signal: new AbortController().signal,
       onUpdate: (u) => updates.push(u),
     });
 
-    expect(sessions).toHaveLength(1);
-    expect(sessions[0]!.acc).toBe('mac-mini');
-    expect(res.sessionId).toBe(sessions[0]!.sid);
-    expect(res.accountId).toBe('mac-mini');
-    expect(res.stopReason).toBe('end_turn');
-    expect(res.response).toBe('Mac is Darwin arm64.');
-    expect(res.toolCalls).toBe(1);
-    expect(res.usage).toEqual({ input_tokens: 120, output_tokens: 30 });
+    await waitUntil(() => updates.length > 0);
+    expect(JSON.stringify(updates[0])).toContain('等待送达 mac-mini');
+    expect(h.bStarted).toHaveLength(0);
 
-    expect(models).toEqual([{ model: 'claude-sonnet-4-5' }]);
-    expect(updates.map((u) => u.sessionUpdate)).toEqual(['tool_call', 'tool_call_update', 'agent_message_chunk']);
+    // Peer comes back online -> mailbox flushes -> B runs -> result arrives
+    h.setBReply('上线后完成');
+    h.peersA.triggerOnline();
+    await waitUntil(() => h.bStarted.length === 1);
+    const t = h.bStarted[0]!;
+    h.emitB(t.sessionId, { kind: 'start', msgId: t.msgId });
+    h.emitB(t.sessionId, {
+      kind: 'end',
+      info: { ok: true, interrupted: false, compactedInTurn: false, compactRequestedInTurn: false },
+    });
 
-    const sendReq = fake.received.find((m): m is SendMsg => m.t === 'send');
-    expect(sendReq).toBeDefined();
-    expect(sendReq!.isNew).toBe(true);
-    expect(sendReq!.cwd).toBe('/Users/demo/collab');
-    expect(sendReq!.config).toEqual(fake.info.defaults);
-    expect(sendReq!.mode).toBe('later');
-    expect(sendReq!.peer).toEqual({ machine: 'win-desk', sessionId: 'orig-1', title: '排查环境' });
-    expect(sendReq!.text).toContain('⟦跨机协同｜来自 win-desk｜会话「排查环境」⟧');
-    expect(sendReq!.text).toContain('check uname');
+    const res = await runP;
+    expect(res.response).toBe('上线后完成');
+
+    // Now simulate an offline peer that comes online with 404 on /api/collab/mail
+    h.peersA.setOnline(false);
+    h.setBMailStatus(404);
+    const run404P = h.backendA.run({
+      cwd: '/a/work',
+      prompt: 'old peer offline',
+      taskId: 'dlg_offline_404',
+      routeAccountId: 'mac-mini',
+      signal: new AbortController().signal,
+    });
+    h.peersA.triggerOnline();
+    await expect(run404P).rejects.toThrow(BackendError);
+    await expect(run404P).rejects.toThrow(MAIL_OLD_VERSION_ERROR);
   });
 
-  it('queues when B is busy, ignores prior turn events, and processes our turn once started', async () => {
-    const fake = await startFakePeer({
-      onClientMsg: (ws, msg) => {
-        if (msg.t === 'subscribe') {
-          sendServerMsg(ws, { t: 'status', sessionId: msg.sessionId, status: 'running' });
-          sendServerMsg(ws, {
-            t: 'replay',
-            sessionId: msg.sessionId,
-            status: 'running',
-            events: [
-              { type: 'cosyee_user', id: 'other-turn-1', text: 'user prompt on B', at: 1, mode: 'start' },
-              {
-                type: 'assistant',
-                message: { id: 'other_m1', model: 'other-model', content: [{ type: 'text', text: 'other turn text' }] },
-              },
-            ],
-          });
-          sendServerMsg(ws, { t: 'queue', sessionId: msg.sessionId, items: [] });
-        } else if (msg.t === 'send') {
-          const sid = msg.sessionId;
-          // 仍在跑别人那一轮：先排队，推送别人的工具和 result（都必须被忽略）
-          sendServerMsg(ws, {
-            t: 'queue',
-            sessionId: sid,
-            items: [{ id: msg.id, text: msg.text, mode: 'later', at: Date.now() }],
-          });
-          sendServerMsg(ws, {
-            t: 'event',
-            sessionId: sid,
-            e: {
-              type: 'assistant',
-              message: {
-                id: 'other_m2',
-                model: 'other-model',
-                content: [{ type: 'tool_use', id: 'other_tu', name: 'Read', input: { file_path: '/etc/hosts' } }],
-              },
-            },
-          });
-          sendServerMsg(ws, {
-            t: 'event',
-            sessionId: sid,
-            e: {
-              type: 'user',
-              message: { content: [{ type: 'tool_result', tool_use_id: 'other_tu', content: '127.0.0.1' }] },
-            },
-          });
-          sendServerMsg(ws, {
-            t: 'event',
-            sessionId: sid,
-            e: { type: 'result', subtype: 'success', is_error: false, result: 'OTHER RESULT' },
-          });
-
-          // 现在轮到我们的排队消息：runner 先移出 queue，再发 cosyee_user(id: msg.id)
-          sendServerMsg(ws, { t: 'queue', sessionId: sid, items: [] });
-          sendServerMsg(ws, {
-            t: 'event',
-            sessionId: sid,
-            e: { type: 'cosyee_user', id: msg.id, text: msg.text, at: Date.now(), mode: 'later' },
-          });
-          sendServerMsg(ws, {
-            t: 'event',
-            sessionId: sid,
-            e: {
-              type: 'assistant',
-              message: { id: 'our_m1', model: 'claude-opus-4', content: [{ type: 'text', text: 'OUR REPLY' }] },
-            },
-          });
-          sendServerMsg(ws, {
-            t: 'event',
-            sessionId: sid,
-            e: { type: 'result', subtype: 'success', is_error: false, result: 'OUR REPLY' },
-          });
+  it('streams best-effort WS progress filtered by msgId and survives WS disconnect without failing the task', async () => {
+    const server = http.createServer();
+    const wss = new WebSocketServer({ server, path: '/ws' });
+    const sockets: WebSocket[] = [];
+    let subscribedSessionId = '';
+    wss.on('connection', (ws) => {
+      sockets.push(ws);
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(String(raw)) as { t?: string; sessionId?: string };
+        if (msg.t === 'subscribe' && msg.sessionId) {
+          subscribedSessionId = msg.sessionId;
         }
-      },
+      });
     });
-    cleanups.push(fake.close);
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+    const port = (server.address() as AddressInfo).port;
+    cleanups.push(async () => {
+      for (const s of sockets) s.terminate();
+      wss.close();
+      await new Promise<void>((r) => server.close(() => r()));
+    });
 
-    const backend = new RemoteBackend({ peers: makePeers({ 'mac-mini': fake.url }) });
+    const h = createTwoNodeHarness({ bPort: port });
+    cleanups.push(() => h.close());
+
     const updates: Json[] = [];
     const models: string[] = [];
-
-    const res = await backend.run({
-      cwd: 'F:/Cosyee',
-      prompt: 'my task',
+    const runP = h.backendA.run({
+      cwd: '/a/work',
+      prompt: '带进度任务',
+      taskId: 'dlg_ws_prog',
       routeAccountId: 'mac-mini',
       signal: new AbortController().signal,
       onUpdate: (u) => updates.push(u),
       onModel: (m) => models.push(m.model),
     });
 
-    expect(res.response).toBe('OUR REPLY');
-    expect(res.toolCalls).toBe(0);
-    expect(models).toEqual(['claude-opus-4']);
-    expect(updates).toEqual([{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OUR REPLY' } }]);
-  });
+    await waitUntil(() => h.bStarted.length === 1);
+    const t = h.bStarted[0]!;
+    await waitUntil(() => subscribedSessionId === t.sessionId && sockets.length > 0);
 
-  it('sends interrupt on abort when turn has already started', async () => {
-    let sawInterrupt!: () => void;
-    const interruptPromise = new Promise<void>((r) => {
-      sawInterrupt = r;
-    });
-    const ac = new AbortController();
+    const ws = sockets[0]!;
+    const send = (m: ServerMsg) => ws.send(JSON.stringify(m));
 
-    const fake = await startFakePeer({
-      onClientMsg: (ws, msg) => {
-        if (msg.t === 'send') {
-          sendServerMsg(ws, {
-            t: 'event',
-            sessionId: msg.sessionId,
-            e: { type: 'cosyee_user', id: msg.id, text: msg.text, at: Date.now(), mode: 'start' },
-          });
-          sendServerMsg(ws, {
-            t: 'event',
-            sessionId: msg.sessionId,
-            e: {
-              type: 'stream_event',
-              api_message_id: 'm1',
-              event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'working...' } },
-            },
-          });
-        } else if (msg.t === 'interrupt') {
-          sawInterrupt();
-        }
-      },
-    });
-    cleanups.push(fake.close);
-
-    const backend = new RemoteBackend({ peers: makePeers({ 'mac-mini': fake.url }) });
-    const runPromise = backend.run({
-      cwd: 'F:/Cosyee',
-      prompt: 'long task',
-      routeAccountId: 'mac-mini',
-      signal: ac.signal,
-      onUpdate: () => {
-        ac.abort();
-      },
+    // Unrelated turn event before our msgId -> ignored
+    send({ t: 'event', sessionId: t.sessionId, e: { type: 'cosyee_user', id: 'other-msg' } });
+    send({
+      t: 'event',
+      sessionId: t.sessionId,
+      e: { type: 'assistant', message: { id: 'm-other', model: 'wrong-model', content: [{ type: 'text', text: 'noise' }] } },
     });
 
-    await expect(runPromise).rejects.toThrow('已取消');
-    await interruptPromise;
-    expect(fake.received.some((m) => m.t === 'interrupt')).toBe(true);
-    expect(fake.received.some((m) => m.t === 'queue.cancel')).toBe(false);
-  });
-
-  it('sends queue.cancel on abort while still queued', async () => {
-    let sawCancel!: (id: string) => void;
-    const cancelPromise = new Promise<string>((r) => {
-      sawCancel = r;
-    });
-    const ac = new AbortController();
-    let sentMsgId = '';
-
-    const fake = await startFakePeer({
-      onClientMsg: (ws, msg) => {
-        if (msg.t === 'send') {
-          sentMsgId = msg.id;
-          sendServerMsg(ws, {
-            t: 'queue',
-            sessionId: msg.sessionId,
-            items: [{ id: msg.id, text: msg.text, mode: 'later', at: Date.now() }],
-          });
-          // 排队中触发中止
-          setTimeout(() => ac.abort(), 20);
-        } else if (msg.t === 'queue.cancel') {
-          sawCancel(msg.id);
-        }
-      },
-    });
-    cleanups.push(fake.close);
-
-    const backend = new RemoteBackend({ peers: makePeers({ 'mac-mini': fake.url }) });
-    await expect(
-      backend.run({
-        cwd: 'F:/Cosyee',
-        prompt: 'queued task',
-        routeAccountId: 'mac-mini',
-        signal: ac.signal,
-      }),
-    ).rejects.toThrow('已取消');
-
-    const cancelledId = await cancelPromise;
-    expect(cancelledId).toBe(sentMsgId);
-    expect(fake.received.some((m) => m.t === 'interrupt')).toBe(false);
-  });
-
-  it('reconnects after disconnect and resolves from replay result without re-emitting updates', async () => {
-    let savedMsgId = '';
-    let savedSid = '';
-
-    const fake = await startFakePeer({
-      onClientMsg: (ws, msg, connIndex) => {
-        if (connIndex === 1 && msg.t === 'send') {
-          savedMsgId = msg.id;
-          savedSid = msg.sessionId;
-          sendServerMsg(ws, {
-            t: 'event',
-            sessionId: savedSid,
-            e: { type: 'cosyee_user', id: savedMsgId, text: msg.text, at: Date.now(), mode: 'start' },
-          });
-          sendServerMsg(ws, {
-            t: 'event',
-            sessionId: savedSid,
-            e: {
-              type: 'stream_event',
-              api_message_id: 'm1',
-              event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'part1' } },
-            },
-          });
-          // 模拟网络断线
-          setTimeout(() => ws.terminate(), 15);
-        } else if (connIndex === 2 && msg.t === 'subscribe') {
-          sendServerMsg(ws, { t: 'status', sessionId: savedSid, status: 'idle' });
-          sendServerMsg(ws, {
-            t: 'replay',
-            sessionId: savedSid,
-            status: 'idle',
-            events: [
-              { type: 'cosyee_user', id: savedMsgId, text: 'prompt', at: 1, mode: 'start' },
-              {
-                type: 'assistant',
-                message: {
-                  id: 'm1',
-                  content: [
-                    { type: 'tool_use', id: 'tu_r', name: 'Read', input: { file_path: '/a' } },
-                    { type: 'text', text: 'replayed text' },
-                  ],
-                },
-              },
-              {
-                type: 'user',
-                message: { content: [{ type: 'tool_result', tool_use_id: 'tu_r', content: 'ok' }] },
-              },
-              {
-                type: 'result',
-                subtype: 'success',
-                is_error: false,
-                stop_reason: 'end_turn',
-                result: 'final from replay',
-              },
-            ],
-          });
-          sendServerMsg(ws, { t: 'queue', sessionId: savedSid, items: [] });
-        }
-      },
-    });
-    cleanups.push(fake.close);
-
-    const updates: Json[] = [];
-    const backend = new RemoteBackend({
-      peers: makePeers({ 'mac-mini': fake.url }),
-      backoffMs: [20, 40],
-      reconnectBudgetMs: 2000,
+    // Our turn starts
+    send({ t: 'event', sessionId: t.sessionId, e: { type: 'cosyee_user', id: t.msgId } });
+    send({
+      t: 'event',
+      sessionId: t.sessionId,
+      e: { type: 'assistant', message: { id: 'm-ours', model: 'claude-sonnet-4-6', content: [{ type: 'text', text: '正在检查...' }] } },
     });
 
-    const res = await backend.run({
-      cwd: 'F:/Cosyee',
-      prompt: 'do work',
-      routeAccountId: 'mac-mini',
-      signal: new AbortController().signal,
-      onUpdate: (u) => updates.push(u),
-    });
+    await waitUntil(() => updates.some((u) => JSON.stringify(u).includes('正在检查')));
+    expect(models).toEqual(['claude-sonnet-4-6']);
+    expect(updates.some((u) => JSON.stringify(u).includes('noise'))).toBe(false);
 
-    expect(fake.connectionCount).toBe(2);
-    expect(res.response).toBe('final from replay');
-    expect(res.toolCalls).toBe(1);
-    // replay 中的 tool_call / text 不应重复推给 onUpdate，只有断线前的 part1
-    expect(updates).toEqual([{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'part1' } }]);
-    expect(fake.detailRequests).toHaveLength(0);
-  });
-
-  it('falls back to GET /api/sessions/:id/detail lastReply when B is idle after reconnect without replay result', async () => {
-    let savedSid = '';
-
-    const fake = await startFakePeer({
-      detail: { lastReply: 'recovered from detail lastReply' },
-      onClientMsg: (ws, msg, connIndex) => {
-        if (connIndex === 1 && msg.t === 'send') {
-          savedSid = msg.sessionId;
-          sendServerMsg(ws, {
-            t: 'event',
-            sessionId: savedSid,
-            e: { type: 'cosyee_user', id: msg.id, text: msg.text, at: Date.now(), mode: 'start' },
-          });
-          setTimeout(() => ws.terminate(), 15);
-        } else if (connIndex === 2 && msg.t === 'subscribe') {
-          sendServerMsg(ws, { t: 'status', sessionId: savedSid, status: 'idle' });
-          sendServerMsg(ws, { t: 'queue', sessionId: savedSid, items: [] });
-        }
-      },
-    });
-    cleanups.push(fake.close);
-
-    const backend = new RemoteBackend({
-      peers: makePeers({ 'mac-mini': fake.url }),
-      backoffMs: [20],
-      reconnectBudgetMs: 2000,
-    });
-
-    const res = await backend.run({
-      cwd: 'F:/Cosyee',
-      prompt: 'work',
-      routeAccountId: 'mac-mini',
-      signal: new AbortController().signal,
-    });
-
-    expect(res.response).toBe('recovered from detail lastReply');
-    expect(res.stopReason).toBe('end_turn');
-    expect(fake.detailRequests).toEqual([{ sessionId: savedSid, cwd: '/Users/demo/collab', full: '1' }]);
-  });
-
-  it('prefers lastReplyFull over lastReply when detail?full=1 returns both', async () => {
-    let savedSid = '';
-
-    const fake = await startFakePeer({
-      detail: {
-        lastReply: 'truncated summary...',
-        lastReplyFull: 'line 1\nline 2\nfull untruncated reply',
-      },
-      onClientMsg: (ws, msg, connIndex) => {
-        if (connIndex === 1 && msg.t === 'send') {
-          savedSid = msg.sessionId;
-          sendServerMsg(ws, {
-            t: 'event',
-            sessionId: msg.sessionId,
-            e: { type: 'cosyee_user', id: msg.id, text: msg.text },
-          });
-          setTimeout(() => ws.terminate(), 10);
-        }
-        if (connIndex === 2 && msg.t === 'subscribe') {
-          sendServerMsg(ws, { t: 'replay', sessionId: msg.sessionId, status: 'idle', events: [] });
-          sendServerMsg(ws, { t: 'status', sessionId: msg.sessionId, status: 'idle' });
-          sendServerMsg(ws, { t: 'queue', sessionId: msg.sessionId, items: [] });
-        }
-      },
-    });
-    cleanups.push(fake.close);
-
-    const backend = new RemoteBackend({
-      peers: makePeers({ 'mac-mini': fake.url }),
-      backoffMs: [20, 40],
-      reconnectBudgetMs: 5_000,
-    });
-
-    const res = await backend.run({
-      cwd: 'F:/Cosyee',
-      prompt: 'full reply please',
-      routeAccountId: 'mac-mini',
-      signal: new AbortController().signal,
-    });
-
-    expect(res.response).toBe('line 1\nline 2\nfull untruncated reply');
-    expect(res.stopReason).toBe('end_turn');
-    expect(fake.detailRequests).toEqual([{ sessionId: savedSid, cwd: '/Users/demo/collab', full: '1' }]);
-  });
-
-  it('rejects with BackendError when queued turn was cancelled on B while disconnected', async () => {
-    let savedSid = '';
-
-    const fake = await startFakePeer({
-      onClientMsg: (ws, msg, connIndex) => {
-        if (connIndex === 1 && msg.t === 'send') {
-          savedSid = msg.sessionId;
-          sendServerMsg(ws, {
-            t: 'queue',
-            sessionId: savedSid,
-            items: [{ id: msg.id, text: msg.text, mode: 'later', at: Date.now() }],
-          });
-          setTimeout(() => ws.terminate(), 15);
-        } else if (connIndex === 2 && msg.t === 'subscribe') {
-          // 重连后 B 仍在跑别人的轮次，但我们的 msgId 已经不在排队里
-          sendServerMsg(ws, { t: 'status', sessionId: savedSid, status: 'running' });
-          sendServerMsg(ws, { t: 'queue', sessionId: savedSid, items: [] });
-        }
-      },
-    });
-    cleanups.push(fake.close);
-
-    const backend = new RemoteBackend({
-      peers: makePeers({ 'mac-mini': fake.url }),
-      backoffMs: [20],
-      reconnectBudgetMs: 2000,
-    });
-
-    await expect(
-      backend.run({
-        cwd: 'F:/Cosyee',
-        prompt: 'queued then cancelled on B',
-        routeAccountId: 'mac-mini',
-        signal: new AbortController().signal,
-      }),
-    ).rejects.toSatisfy((err: unknown) => err instanceof BackendError && err.accountId === 'mac-mini' && err.sessionId === savedSid);
-  });
-
-  it('rejects with BackendError when reconnect budget is exceeded', async () => {
-    const fake = await startFakePeer({
-      onClientMsg: (ws, msg, connIndex) => {
-        if (connIndex === 1 && msg.t === 'send') {
-          sendServerMsg(ws, {
-            t: 'event',
-            sessionId: msg.sessionId,
-            e: { type: 'cosyee_user', id: msg.id, text: msg.text, at: Date.now(), mode: 'start' },
-          });
-          fake.rejectWs = true;
-          setTimeout(() => ws.terminate(), 10);
-        }
-      },
-    });
-    cleanups.push(fake.close);
-
-    const backend = new RemoteBackend({
-      peers: makePeers({ 'mac-mini': fake.url }),
-      backoffMs: [20, 20],
-      reconnectBudgetMs: 70,
-    });
-
-    await expect(
-      backend.run({
-        cwd: 'F:/Cosyee',
-        prompt: 'disconnect forever',
-        routeAccountId: 'mac-mini',
-        signal: new AbortController().signal,
-      }),
-    ).rejects.toMatchObject({
-      name: 'BackendError',
-      message: '与 mac-mini 的连接中断',
-      accountId: 'mac-mini',
-    });
-  });
-
-  it('throws BackendError when B emits an error result', async () => {
-    const fake = await startFakePeer({
-      onClientMsg: (ws, msg) => {
-        if (msg.t === 'send') {
-          sendServerMsg(ws, {
-            t: 'event',
-            sessionId: msg.sessionId,
-            e: { type: 'cosyee_user', id: msg.id, text: msg.text, at: Date.now(), mode: 'start' },
-          });
-          sendServerMsg(ws, {
-            t: 'event',
-            sessionId: msg.sessionId,
-            e: { type: 'result', subtype: 'error_during_execution', is_error: true, result: 'API overloaded' },
-          });
-        }
-      },
-    });
-    cleanups.push(fake.close);
-
-    const backend = new RemoteBackend({ peers: makePeers({ 'mac-mini': fake.url }) });
-    await expect(
-      backend.run({
-        cwd: 'F:/Cosyee',
-        prompt: 'fail please',
-        routeAccountId: 'mac-mini',
-        signal: new AbortController().signal,
-      }),
-    ).rejects.toMatchObject({
-      name: 'BackendError',
-      message: 'API overloaded',
-      accountId: 'mac-mini',
-    });
-  });
-
-  it('resumes an existing session with isNew=false using accountId instead of routeAccountId', async () => {
-    const fake = await startFakePeer({
-      onClientMsg: (ws, msg) => {
-        if (msg.t === 'send') {
-          sendServerMsg(ws, {
-            t: 'event',
-            sessionId: msg.sessionId,
-            e: { type: 'cosyee_user', id: msg.id, text: msg.text, at: Date.now(), mode: 'start' },
-          });
-          sendServerMsg(ws, {
-            t: 'event',
-            sessionId: msg.sessionId,
-            e: { type: 'result', subtype: 'success', is_error: false, result: 'continued reply' },
-          });
-        }
-      },
-    });
-    cleanups.push(fake.close);
-
-    const backend = new RemoteBackend({ peers: makePeers({ 'mac-mini': fake.url }) });
-    const reported: { sid: string; acc?: string }[] = [];
-
-    const res = await backend.run({
-      cwd: 'F:/Cosyee',
-      prompt: 'follow up',
-      sessionId: 'existing-session-123',
-      accountId: 'mac-mini',
-      routeAccountId: 'other-machine-ignored',
-      signal: new AbortController().signal,
-      onSession: (sid, acc) => reported.push({ sid, acc }),
-    });
-
-    expect(reported).toEqual([{ sid: 'existing-session-123', acc: 'mac-mini' }]);
-    expect(res.sessionId).toBe('existing-session-123');
-    expect(res.accountId).toBe('mac-mini');
-    expect(res.response).toBe('continued reply');
-
-    const sendReq = fake.received.find((m): m is SendMsg => m.t === 'send');
-    expect(sendReq).toBeDefined();
-    expect(sendReq!.sessionId).toBe('existing-session-123');
-    expect(sendReq!.isNew).toBe(false);
-    expect(sendReq!.cwd).toBe('/Users/demo/collab');
-    expect(sendReq!.config).toEqual(fake.info.defaults);
-  });
-
-  it('continues seamlessly when a queued turn starts while disconnected and closes WS after completion', async () => {
-    let savedMsgId = '';
-    let savedSid = '';
-
-    const fake = await startFakePeer({
-      onClientMsg: (ws, msg, connIndex) => {
-        if (connIndex === 1 && msg.t === 'send') {
-          savedMsgId = msg.id;
-          savedSid = msg.sessionId;
-          sendServerMsg(ws, {
-            t: 'queue',
-            sessionId: savedSid,
-            items: [{ id: savedMsgId, text: msg.text, mode: 'later', at: Date.now() }],
-          });
-          setTimeout(() => ws.terminate(), 15);
-        } else if (connIndex === 2 && msg.t === 'subscribe') {
-          sendServerMsg(ws, { t: 'status', sessionId: savedSid, status: 'running' });
-          sendServerMsg(ws, {
-            t: 'replay',
-            sessionId: savedSid,
-            status: 'running',
-            events: [
-              { type: 'cosyee_user', id: savedMsgId, text: 'prompt', at: 1, mode: 'later' },
-              {
-                type: 'assistant',
-                message: {
-                  id: 'm1',
-                  content: [{ type: 'tool_use', id: 'tu_mid', name: 'Bash', input: { command: 'ls' } }],
-                },
-              },
-              {
-                type: 'user',
-                message: { content: [{ type: 'tool_result', tool_use_id: 'tu_mid', content: 'ok' }] },
-              },
-            ],
-          });
-          sendServerMsg(ws, { t: 'queue', sessionId: savedSid, items: [] });
-          // 随后 B 实时推送最终 result
-          setTimeout(() => {
-            sendServerMsg(ws, {
-              t: 'event',
-              sessionId: savedSid,
-              e: {
-                type: 'stream_event',
-                api_message_id: 'm2',
-                event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'done live' } },
-              },
-            });
-            sendServerMsg(ws, {
-              t: 'event',
-              sessionId: savedSid,
-              e: { type: 'result', subtype: 'success', is_error: false, stop_reason: 'end_turn', result: 'done live' },
-            });
-          }, 15);
-        }
-      },
-    });
-    cleanups.push(fake.close);
-
-    const updates: Json[] = [];
-    const backend = new RemoteBackend({
-      peers: makePeers({ 'mac-mini': fake.url }),
-      backoffMs: [20],
-      reconnectBudgetMs: 2000,
-    });
-
-    const res = await backend.run({
-      cwd: 'F:/Cosyee',
-      prompt: 'start while offline',
-      routeAccountId: 'mac-mini',
-      signal: new AbortController().signal,
-      onUpdate: (u) => updates.push(u),
-    });
-
-    expect(res.response).toBe('done live');
-    expect(res.toolCalls).toBe(1);
-    // replay 里的工具调用不推 onUpdate，只推重连后的实时更新
-    expect(updates).toEqual([{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done live' } }]);
-
-    // 结束后客户端应主动关闭 WS
+    // Drop WS connection forcefully — task must NOT fail!
+    ws.terminate();
     await new Promise((r) => setTimeout(r, 30));
-    expect(fake.sockets.size).toBe(0);
+
+    // Result arrives via mailbox
+    h.setBReply('断网后依然通过信箱拿到结果');
+    h.emitB(t.sessionId, { kind: 'start', msgId: t.msgId });
+    h.emitB(t.sessionId, {
+      kind: 'end',
+      info: { ok: true, interrupted: false, compactedInTurn: false, compactRequestedInTurn: false },
+    });
+
+    const res = await runP;
+    expect(res.response).toBe('断网后依然通过信箱拿到结果');
+  });
+
+  it('enforces monotonic task.status and ignores duplicate task.result', async () => {
+    const h = createTwoNodeHarness();
+    cleanups.push(() => h.close());
+
+    const runP = h.backendA.run({
+      cwd: '/a/work',
+      prompt: '去重测试',
+      taskId: 'dlg_mono_1',
+      routeAccountId: 'mac-mini',
+      signal: new AbortController().signal,
+    });
+    await waitUntil(() => h.bStarted.length === 1);
+
+    h.mbA.receive({
+      id: 'st-run',
+      from: 'mac-mini',
+      type: 'task.status',
+      taskId: 'dlg_mono_1',
+      turn: 1,
+      payload: { state: 'running', sessionId: 'b-s1', msgId: 'b-m1' },
+      createdAt: 1000,
+    });
+    await h.mbA.drainDispatch();
+    expect(h.dbA.getTurn('dlg_mono_1', 1)?.state).toBe('running');
+
+    // Out-of-order stale queued must NOT regress state
+    h.mbA.receive({
+      id: 'st-stale-q',
+      from: 'mac-mini',
+      type: 'task.status',
+      taskId: 'dlg_mono_1',
+      turn: 1,
+      payload: { state: 'queued', sessionId: 'b-s1', msgId: 'b-m1' },
+      createdAt: 1001,
+    });
+    await h.mbA.drainDispatch();
+    expect(h.dbA.getTurn('dlg_mono_1', 1)?.state).toBe('running');
+
+    // First result wins; second result for same turn is ignored
+    h.mbA.receive({
+      id: 'res-1',
+      from: 'mac-mini',
+      type: 'task.result',
+      taskId: 'dlg_mono_1',
+      turn: 1,
+      payload: { status: 'done', text: '第一次结果', sessionId: 'b-s1' },
+      createdAt: 1002,
+    });
+    h.mbA.receive({
+      id: 'res-2',
+      from: 'mac-mini',
+      type: 'task.result',
+      taskId: 'dlg_mono_1',
+      turn: 1,
+      payload: { status: 'error', text: '重复结果应被忽略', sessionId: 'b-s1' },
+      createdAt: 1003,
+    });
+
+    const res = await runP;
+    expect(res.response).toBe('第一次结果');
+    await h.mbA.drainDispatch();
+    expect(h.dbA.getTurn('dlg_mono_1', 1)?.state).toBe('done');
   });
 });

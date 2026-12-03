@@ -135,6 +135,8 @@ export interface DelegateJobsOptions {
   readRecord?: (toolUseId: string) => Promise<Json[] | null>;
   /** 服务重启恢复 running 任务时，按持久化信息构造执行上下文；返回 null 则退回标 error */
   resolveResumeCtx?: (job: PersistedJob) => Promise<DelegateCtx | null> | DelegateCtx | null;
+  /** 查询跨机信箱里是否有未出结果的发起方任务（有则重启后以 attach 模式恢复为运行中） */
+  getPendingRemoteTask?: (conversationId: string) => { peer: string; sessionId: string | null } | null;
   /** 路线依赖（账号列表、默认账号等）；优先级低于 ctx.routeDeps，高于进程默认 */
   routeDeps?: RouteDeps;
   /** 跨账号会话迁移实现（默认 migrateSession，测试可注入） */
@@ -708,6 +710,8 @@ interface Gen {
   peakContextTokens?: number;
   /** 本代次已上报过的长上下文 / 长耗时问题类型（每代每类最多报一次） */
   longRunReported: Set<'long_context' | 'long_job'>;
+  /** 跨机重启恢复模式：只等待信箱结果，不重新发信 */
+  attach?: boolean;
 }
 
 function newGen(jobId = '', backendId = '', prompt = ''): Gen {
@@ -1319,7 +1323,8 @@ export class DelegateJobs {
       this.onDrainJobSettled(job, 'paused');
       return;
     }
-    if (rec?.backend === 'remote') {
+    const pendingRemote = this.o.getPendingRemoteTask?.(pj.conversationId) ?? null;
+    if (rec?.backend === 'remote' && !pendingRemote) {
       this.markRestartInterrupted(job, pj);
       this.schedulePersist(true);
       this.changed();
@@ -1337,6 +1342,32 @@ export class DelegateJobs {
       this.schedulePersist(true);
       this.changed();
       this.onDrainJobSettled(job, 'paused');
+      return;
+    }
+    if (pendingRemote) {
+      if (!ctx) {
+        this.markRestartInterrupted(job, pj);
+        this.schedulePersist(true);
+        this.changed();
+        return;
+      }
+      const baseAgent = this.resolveRecordedAgent(ctx, pj.agent);
+      job.agent = baseAgent.remote ? baseAgent : { ...baseAgent, remote: { machine: pendingRemote.peer } };
+      job.restored = false;
+      job.cwd = pj.cwd || ctx.cwd;
+      job.originalPrompt = pj.prompt ?? '';
+      job.persistedRoute = pj.route ?? null;
+      job.skillNames = pj.skills ?? [];
+      job.progress = this.mkProgress(job.toolUseId, '');
+      const wasForeground = !pj.background || pj.wasForeground === true;
+      this.start(job, pj.prompt ?? '', ctx, {
+        background: true,
+        fromRestart: true,
+        wasForeground,
+        originalPrompt: pj.prompt ?? '',
+        initialState: 'running',
+        attach: true,
+      });
       return;
     }
     const hasSession = !!rec?.sessionId;
@@ -2017,11 +2048,12 @@ export class DelegateJobs {
     job: Job,
     prompt: string,
     ctx: DelegateCtx,
-    o: { background: boolean; fromRestart?: boolean; wasForeground?: boolean; originalPrompt?: string; initialState?: 'running' | 'resuming' },
+    o: { background: boolean; fromRestart?: boolean; wasForeground?: boolean; originalPrompt?: string; initialState?: 'running' | 'resuming'; attach?: boolean },
   ): Gen {
     const jobId = job.toolUseId || job.conversationId;
-    const initialBackend = this.idMap.get(job.conversationId)?.backend ?? ctx.route?.(job.agent.name)?.backend.id ?? ctx.backend.id;
+    const initialBackend = o.attach ? 'remote' : (this.idMap.get(job.conversationId)?.backend ?? ctx.route?.(job.agent.name)?.backend.id ?? ctx.backend.id);
     const gen = newGen(jobId, initialBackend, prompt);
+    if (o.attach) gen.attach = true;
     job.gen = gen;
     job.state = o.initialState ?? 'running';
     job.background = o.background;
@@ -2150,8 +2182,10 @@ export class DelegateJobs {
         job.tail = '';
         this.changed();
       }
-      job.maxTimer = setTimeout(() => this.stopJob(job, 'timeout'), this.maxJobMs);
-      job.maxTimer.unref?.();
+      if (!remoteMachine) {
+        job.maxTimer = setTimeout(() => this.stopJob(job, 'timeout'), this.maxJobMs);
+        job.maxTimer.unref?.();
+      }
       job.runningSince = this.now();
       job.warnTimer = setTimeout(() => {
         job.warnTimer = null;
@@ -2505,10 +2539,11 @@ export class DelegateJobs {
       const ctx = job.ctx!;
       let rec = await this.resolveIdRecord(job.conversationId);
       if (!this.live(job, gen)) return;
+      const isAttach = firstInRun && gen.attach === true;
       const initialIsNewSession = !rec?.sessionId;
       let isNewSession = initialIsNewSession;
       let backendPrompt = prompt;
-      if (isNewSession && firstInRun) {
+      if (!isAttach && isNewSession && firstInRun) {
         const ctxPrefix = await taskContext({
           agent: job.agent,
           cwd: ctx.cwd,
@@ -2639,7 +2674,12 @@ export class DelegateJobs {
         let runner = baseBackend;
         let activeGroup = this.inferGroup(activeBackendId, tried.accountId, routed?.group ?? rec?.group);
         try {
-          if (!this.o.run && rec?.sessionId && rec.backend && rec.backend !== baseBackend.id) {
+          if (!this.o.run && isAttach) {
+            const remoteRunner = ctx.backendFor?.('remote');
+            if (remoteRunner?.available()) {
+              runner = remoteRunner;
+            }
+          } else if (!this.o.run && rec?.sessionId && rec.backend && rec.backend !== baseBackend.id) {
             const orig = ctx.backendFor?.(rec.backend);
             if (!orig?.available()) {
               throw new BackendError(`创建该委派会话的后端（${rec.backend}）当前不可用，请新建委派`, rec.sessionId, rec.accountId);
@@ -2724,6 +2764,8 @@ export class DelegateJobs {
                   },
                 }
               : {}),
+            ...(job.conversationId ? { taskId: job.conversationId } : {}),
+            ...(isAttach ? { attach: true } : {}),
             signal: ctl.signal,
             onPid: (pid) => {
               if (job.gen === gen && Number.isInteger(pid) && pid > 0) {

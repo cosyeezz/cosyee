@@ -108,6 +108,8 @@ export interface CollabInfo {
   defaults: SessionConfig;
   /** 系统：windows / macOS / linux 等 */
   os?: string;
+  /** 跨机协作信箱协议版本（支持信箱时为 1） */
+  mailbox?: number;
 }
 
 /** GET /api/collab/peers：可协同的机器 */

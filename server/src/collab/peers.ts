@@ -57,6 +57,7 @@ export class CollabPeers {
   private inflight: Promise<CollabPeer[]> | null = null;
   private refreshSeq = 0;
   private timer: ReturnType<typeof setInterval> | null = null;
+  private readonly onlineListeners = new Set<(peer: CollabPeer) => void>();
 
   constructor(opts: CollabPeersOptions) {
     this.overview = opts.overview;
@@ -97,6 +98,20 @@ export class CollabPeers {
     return this.cachedSelf || shortMachineName(this.hostnameFn()) || 'local';
   }
 
+  /** 订阅「机器上线」事件（刷新时对比新旧在线集合，新上线的机器各触发一次） */
+  onPeerOnline(fn: (peer: CollabPeer) => void): () => void {
+    this.onlineListeners.add(fn);
+    return () => {
+      this.onlineListeners.delete(fn);
+    };
+  }
+
+  /** 当前是否处于 COSYEE_COLLAB_PEERS 环境变量覆盖模式 */
+  isOverrideMode(): boolean {
+    const raw = this.env.COSYEE_COLLAB_PEERS;
+    return raw !== undefined && raw.trim() !== '';
+  }
+
   /** 按机器短名或委派代理名查找 */
   resolve(nameOrAgent: string): CollabPeer | undefined {
     const key = nameOrAgent.trim().toLowerCase();
@@ -117,8 +132,21 @@ export class CollabPeers {
     const run = this.discover()
       .then((peers) => {
         if (seq === this.refreshSeq) {
+          const prevOnline = new Set(this.cached.filter((p) => p.online).map((p) => p.name.toLowerCase()));
           this.cached = peers;
           this.lastRefreshAt = this.now();
+          if (this.onlineListeners.size > 0) {
+            for (const p of peers) {
+              if (p.online && !prevOnline.has(p.name.toLowerCase())) {
+                const copy = { ...p };
+                for (const fn of this.onlineListeners) {
+                  try {
+                    fn(copy);
+                  } catch { /* 回调异常不影响刷新 */ }
+                }
+              }
+            }
+          }
         }
         return this.list();
       })
@@ -152,6 +180,7 @@ export class CollabPeers {
         workspace: o.workspace,
         defaults: o.defaults as CollabInfo['defaults'],
         ...(typeof o.os === 'string' && o.os ? { os: o.os } : {}),
+        ...(typeof o.mailbox === 'number' ? { mailbox: o.mailbox } : {}),
       };
     } catch {
       return null;

@@ -125,6 +125,8 @@ export interface ManagerOptions {
   delegateBackends?: Partial<Record<DelegateBackendId | 'remote', DelegateBackend>>;
   /** 查询会话标题（跨机协同委派给远端机器时填 origin.title） */
   delegateTitleOf?: (sessionId: string) => string;
+  /** 查询跨机信箱里是否有未出结果的发起方任务（A 重启恢复用） */
+  getPendingRemoteTask?: (conversationId: string) => { peer: string; sessionId: string | null } | null;
   /** 委派路线的候选账号（Claude 账号列表 + Antigravity 账号列表）；manager 只返回其中现在能用的。不传 = 没有可选账号（旧测试） */
   delegateAccounts?: () => SubagentAccountOption[];
   /** 各账号类型的默认委派账号 id（来自 state.json delegateDefaultAccounts） */
@@ -225,7 +227,25 @@ export interface ReplyStore {
 
 export interface PeerStore {
   set(sessionId: string, peer: PeerOrigin): boolean;
+  get?(sessionId: string): PeerOrigin | undefined;
 }
+
+export interface PeerTurnStartParams {
+  sessionId: string;
+  cwd: string;
+  config: SessionConfig;
+  text: string;
+  msgId: string;
+  peer: PeerOrigin;
+  isNew: boolean;
+}
+
+export type PeerTurnEvent =
+  | { kind: 'start'; msgId: string }
+  | { kind: 'event'; event: unknown }
+  | { kind: 'end'; info?: TurnEndInfo };
+
+export type PeerTurnListener = (sessionId: string, ev: PeerTurnEvent) => void;
 
 export interface PlanStore {
   upsert(sessionId: string, rec: { promptId: string; toolUseId?: string; status: PlanStatus; at: number; handoffTo?: string }): void;
@@ -519,6 +539,9 @@ export class Manager {
   private readonly forks?: ForkStore;
   private readonly replies?: ReplyStore;
   private readonly peers?: PeerStore;
+  private readonly getPendingRemoteTask?: (conversationId: string) => { peer: string; sessionId: string | null } | null;
+  private peerTurnListener: PeerTurnListener | null = null;
+  private peerSessions = new Set<string>();
   private readonly plans?: PlanStore;
   /** 各会话上次 emitPrompts 见过的 plan prompt id 集合（用于 diff 判 pending / dropped；服务重启后首次 emit 不判消失） */
   private lastPlanIds = new Map<string, Set<string>>();
@@ -654,6 +677,7 @@ export class Manager {
     this.forks = opts.forks;
     this.replies = opts.replies;
     this.peers = opts.peers;
+    this.getPendingRemoteTask = opts.getPendingRemoteTask;
     this.plans = opts.plans;
     this.delegateRecord = opts.delegateRecord;
     this.delegateBackends = opts.delegateBackends;
@@ -1548,6 +1572,95 @@ export class Manager {
     }
   }
 
+  /** 注册跨机协作执行方的轮次钩子（只对 peer 会话触发） */
+  setPeerTurnListener(fn: PeerTurnListener | null): void {
+    this.peerTurnListener = fn;
+  }
+
+  private isPeerSession(id: string): boolean {
+    return this.peerSessions.has(id) || Boolean(this.peers?.get?.(id));
+  }
+
+  private notifyPeerTurnEnd(id: string, info?: TurnEndInfo): void {
+    if (!this.peerTurnListener || !this.isPeerSession(id)) return;
+    if (this.shuttingDown || this.isDraining(id) || this.isHolding(id)) return;
+    try {
+      this.peerTurnListener(id, { kind: 'end', info });
+    } catch { /* 回调出错不影响收尾 */ }
+  }
+
+  /** B 侧执行器入口：启动或排队一轮跨机会话任务 */
+  startPeerTurn(params: PeerTurnStartParams): void {
+    this.requireId(params.sessionId);
+    if (typeof params.cwd !== 'string' || !params.cwd) throw new Error('cwd 不能为空');
+    if (typeof params.text !== 'string' || params.text.trim() === '') throw new Error('消息不能为空');
+    validateConfig(params.config);
+    this.requireMsgId(params.msgId);
+    const id = params.sessionId;
+    const cwd = normalizeDir(params.cwd);
+    this.peerSessions.add(id);
+    this.stops?.clear(id);
+    const peerChanged = this.peers?.set(id, params.peer) ?? false;
+    this.sendInternal(id, cwd, params.text, params.config, {
+      isNew: params.isNew,
+      msgId: params.msgId,
+      mode: 'later',
+    });
+    if (peerChanged) this.changed(cwd);
+  }
+
+  /** B 侧执行器入口：取消排队中或正在执行的跨机任务轮 */
+  async cancelPeerTurn(sessionId: string, msgId: string): Promise<'cancelled_queued' | 'interrupted' | 'noop'> {
+    const flow = this.compactFlows.get(sessionId);
+    if (flow) {
+      const idx = flow.held.findIndex((h) => h.id === msgId);
+      if (idx >= 0) {
+        flow.held.splice(idx, 1);
+        this.queueStore?.remove(sessionId, msgId);
+        this.emitQueue(sessionId);
+        return 'cancelled_queued';
+      }
+    }
+    const r = this.runners.get(sessionId);
+    if (r?.alive && r.queueItems().some((q) => q.id === msgId)) {
+      try {
+        const res = await r.cancelQueued(msgId);
+        if (res.ok) return 'cancelled_queued';
+      } catch { /* ignore */ }
+    }
+    const persisted = this.queueStore?.read(sessionId).find((m) => m.id === msgId && m.state !== 'started');
+    if (persisted) {
+      this.queueStore?.remove(sessionId, msgId);
+      this.emitQueue(sessionId);
+      return 'cancelled_queued';
+    }
+    if (r?.alive) {
+      try {
+        const res = await r.cancelQueued(msgId);
+        if (res.ok) return 'cancelled_queued';
+      } catch { /* ignore */ }
+      if (r.status === 'running' || r.status === 'starting') {
+        r.interrupt();
+        return 'interrupted';
+      }
+    }
+    return 'noop';
+  }
+
+  /** B 侧启动扫描入口：主动补投重启残留的持久化排队消息 */
+  async deliverPeerQueue(sessionId: string): Promise<void> {
+    await this.deliverRecoveredQueue(sessionId);
+  }
+
+  /** B 侧启动扫描入口：会话是否正在运行、压缩流水线中或处于重启自动续跑计划中 */
+  isSessionActiveOrPendingResume(sessionId: string): boolean {
+    if (this.pendingResume.has(sessionId) || this.resumingSession.has(sessionId) || this.compactFlows.has(sessionId)) {
+      return true;
+    }
+    const r = this.runners.get(sessionId);
+    return Boolean(r && (r.status === 'running' || r.status === 'starting'));
+  }
+
   // ───────────── 发送 ─────────────
 
   private send(client: Client, msg: Extract<ClientMsg, { t: 'send' }>): void {
@@ -2014,6 +2127,7 @@ export class Manager {
       }
       this.pins?.touch(id);
       this.changed(cwd);
+      this.notifyPeerTurnEnd(id, info);
       if (!reset && runner.alive) void this.fetchContext(runner).catch(() => {});
       if (!reset && runner.alive) void this.autoTitle.ensure(runner, cwd);
       return;
@@ -2067,6 +2181,7 @@ export class Manager {
     }
     this.pins?.touch(id);
     this.changed(cwd);
+    this.notifyPeerTurnEnd(id, info);
     if (this._draining) return;
     const reset = this.maybeResetRunner(id, runner, cwd);
     if (!reset && runner.alive) void this.fetchContext(runner).catch(() => {});
@@ -2204,6 +2319,7 @@ export class Manager {
           ? {
               routeDeps: this.routeDeps(),
               resolveResumeCtx: (pj: PersistedJob) => this.buildResumeCtx(id, pj),
+              ...(this.getPendingRemoteTask ? { getPendingRemoteTask: this.getPendingRemoteTask } : {}),
             }
           : {}),
         ...(this.delegateRecord
@@ -2458,6 +2574,18 @@ export class Manager {
         onEvent: (e) => {
           this.emit(id, { t: 'event', sessionId: id, e });
           ledgerCollector.onEvent(e);
+          if (this.peerTurnListener && this.isPeerSession(id)) {
+            const uev = e as { type?: unknown; id?: unknown } | null;
+            if (uev?.type === 'cosyee_user' && typeof uev.id === 'string' && uev.id) {
+              try {
+                this.peerTurnListener(id, { kind: 'start', msgId: uev.id });
+              } catch { /* ignore */ }
+            } else {
+              try {
+                this.peerTurnListener(id, { kind: 'event', event: e });
+              } catch { /* ignore */ }
+            }
+          }
           const ev = e as { type?: unknown; subtype?: unknown; skills?: unknown; slash_commands?: unknown; tools?: unknown } | null;
           if (ev?.type === 'system' && ev.subtype === 'init' && Array.isArray(ev.skills)) {
             const list = ev.skills.filter((x): x is string => typeof x === 'string');

@@ -1,3 +1,5 @@
+> 注：本文档中的传输层方案（WS 直发任务、重连预算与 detail 兜底）已被 `docs/cross-machine-mailbox-plan.md` 替代。
+
 # 跨机协同：把 tailnet 里的其他 Cosyee 当成委派后端
 
 ## Context

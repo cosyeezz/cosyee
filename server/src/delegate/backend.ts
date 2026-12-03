@@ -55,6 +55,10 @@ export interface BackendRunOptions {
   onPid?: (pid: number) => void;
   /** 来源会话（跨机协同委派给远端机器时带上，用于远端归组与提示头） */
   origin?: { sessionId: string; title: string };
+  /** 跨机协同任务 id（= conversation_id，用于信箱持久化与续接） */
+  taskId?: string;
+  /** 重启恢复模式：只等待远端结果与订阅进度，不重新发信 */
+  attach?: boolean;
 }
 
 export interface BackendResult {

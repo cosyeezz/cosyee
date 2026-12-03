@@ -1,21 +1,20 @@
-// 远端委派后端（跨机协同）：A 机服务端作为 WS 客户端连向 tailnet 里 B 机的 Cosyee（ws://<B>/ws），
-// 复用现有 ClientMsg / ServerMsg 协议在 B 上新建或续接普通会话执行一轮，
-// 把本轮推回的 Claude stream-json 事件经 ClaudeStreamTranslator 翻译成委派进度并返回最终结果。
+// 远端委派后端（跨机协作信箱）：
+// A 侧通过 Mailbox 向 B 投递 task.new / task.append / task.cancel，等待 B 通过信箱回传 task.status / task.result；
+// 拿到 B 的 sessionId / msgId 后用现有 WS 订阅 + ClaudeStreamTranslator 尽力而为推送实时进度（断线不影响结果）。
 import { randomUUID } from 'node:crypto';
-import type {
-  ClientMsg,
-  CollabInfo,
-  DelegateModelList,
-  PeerOrigin,
-  QueueItem,
-  RunStatus,
-  ServerMsg,
-  SessionDetail,
-} from '@cosyee/shared';
+import type { ClientMsg, CollabInfo, DelegateModelList, ServerMsg } from '@cosyee/shared';
 import { WebSocket, type RawData } from 'ws';
+import {
+  TERMINAL_TURN_STATES,
+  type CollabDb,
+  type MailInRow,
+  type MailOutRow,
+  type TurnState,
+} from '../collab/db.js';
+import { MAIL_OLD_VERSION_ERROR, type Mailbox } from '../collab/mailbox.js';
 import type { Json } from '../transcript.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
-import { ClaudeStreamTranslator, type TranslatedResult } from './claudeBackend.js';
+import { ClaudeStreamTranslator } from './claudeBackend.js';
 import { ClaudeUsageAdapter } from './usage/claudeUsage.js';
 import { safePush } from './usage/index.js';
 
@@ -23,10 +22,11 @@ export interface RemotePeerTarget {
   name: string;
   /** 形如 http://100.x.y.z:7878 */
   url: string;
+  online?: boolean;
 }
 
 export interface RemotePeerResolver {
-  /** 不在线或未知时返回 undefined */
+  /** 未知时返回 undefined */
   resolve(machine: string): RemotePeerTarget | undefined;
   /** 本机别名 */
   selfName(): string;
@@ -34,25 +34,49 @@ export interface RemotePeerResolver {
 
 export interface RemoteBackendOptions {
   peers: RemotePeerResolver;
+  db: CollabDb;
+  mailbox: Mailbox;
   WebSocketImpl?: typeof WebSocket;
   fetchImpl?: typeof fetch;
-  /** 断线重连退避序列（毫秒），超出后循环取最后一个；默认 [2000, 5000, 15000, 60000] */
+  /** 进度 WS 重连退避序列（毫秒），超出后循环取最后一个；默认 [2000, 5000, 15000, 60000] */
   backoffMs?: number[];
-  /** 连续断线累计重连时间上限（毫秒）；默认 10 分钟 */
-  reconnectBudgetMs?: number;
+  now?: () => number;
+}
+
+interface StoredTurnResult {
+  status: 'done' | 'error' | 'cancelled';
+  text: string;
+  usage?: Json;
+  sessionId?: string;
+}
+
+interface TurnWaiter {
+  onStatus(info: { state?: 'queued' | 'running'; sessionId?: string | null; msgId?: string | null }): void;
+  onResult(res: StoredTurnResult): void;
 }
 
 const DEFAULT_BACKOFF_MS = [2_000, 5_000, 15_000, 60_000];
-const DEFAULT_RECONNECT_BUDGET_MS = 10 * 60_000;
-/** 重连后若 B 发了 status=idle/exited 但未紧跟 queue 帧时的兜底等待（毫秒） */
-const RECONNECT_IDLE_GRACE_MS = 50;
+const INFO_PROBE_TIMEOUT_MS = 5_000;
 
-function errMsg(e: unknown): string {
-  return e instanceof Error ? e.message : String(e);
-}
+const STATE_RANK: Record<TurnState, number> = {
+  sent: 0,
+  queued: 1,
+  running: 2,
+  done: 3,
+  error: 3,
+  cancelled: 3,
+};
 
 function isObj(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function asStr(v: unknown): string {
+  return typeof v === 'string' ? v : '';
+}
+
+function turnKey(taskId: string, turn: number): string {
+  return `${taskId}:${turn}`;
 }
 
 function toWsUrl(httpUrl: string): string {
@@ -61,21 +85,6 @@ function toWsUrl(httpUrl: string): string {
   if (/^http:\/\//i.test(base)) return base.replace(/^http:\/\//i, 'ws://') + '/ws';
   if (/^wss?:\/\//i.test(base)) return base.endsWith('/ws') ? base : `${base}/ws`;
   return `ws://${base}/ws`;
-}
-
-export function formatRemotePrompt(
-  selfName: string,
-  prompt: string,
-  origin?: { sessionId: string; title: string },
-): string {
-  const title = origin?.title?.trim() ?? '';
-  const originPart = title ? `｜会话「${title}」` : '';
-  return [
-    `⟦跨机协同｜来自 ${selfName}${originPart}⟧`,
-    `以下是 ${selfName} 上的 agent 发来的委派任务，不是用户本人输入。请在本机环境里处理；你这一轮的最后一条回复会自动作为结果送回对方，请在结尾给出完整结论。`,
-    '---',
-    prompt,
-  ].join('\n');
 }
 
 function isTurnStartEvent(e: unknown, msgId: string): boolean {
@@ -89,21 +98,66 @@ function rawDataToString(data: RawData): string {
   return Buffer.from(data).toString('utf8');
 }
 
+function parseStoredResult(raw: string | null, fallbackState: TurnState, fallbackSessionId?: string | null): StoredTurnResult {
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (isObj(parsed)) {
+        const status =
+          parsed.status === 'done' || parsed.status === 'error' || parsed.status === 'cancelled'
+            ? parsed.status
+            : fallbackState === 'cancelled'
+              ? 'cancelled'
+              : fallbackState === 'error'
+                ? 'error'
+                : 'done';
+        return {
+          status,
+          text: asStr(parsed.text),
+          ...(isObj(parsed.usage) ? { usage: parsed.usage as Json } : {}),
+          ...(typeof parsed.sessionId === 'string' && parsed.sessionId ? { sessionId: parsed.sessionId } : {}),
+        };
+      }
+    } catch { /* ignore */ }
+  }
+  return {
+    status: fallbackState === 'cancelled' ? 'cancelled' : fallbackState === 'error' ? 'error' : 'done',
+    text: '',
+    ...(fallbackSessionId ? { sessionId: fallbackSessionId } : {}),
+  };
+}
+
 export class RemoteBackend implements DelegateBackend {
   readonly id = 'remote';
   readonly label = '远端';
   private readonly peers: RemotePeerResolver;
+  private readonly db: CollabDb;
+  private readonly mailbox: Mailbox;
   private readonly WebSocketImpl: typeof WebSocket;
   private readonly fetchImpl: typeof fetch;
   private readonly backoffMs: readonly number[];
-  private readonly reconnectBudgetMs: number;
+  private readonly now: () => number;
+
+  private readonly waiters = new Map<string, TurnWaiter>();
+  private readonly unsubFailed: () => void;
 
   constructor(opts: RemoteBackendOptions) {
     this.peers = opts.peers;
+    this.db = opts.db;
+    this.mailbox = opts.mailbox;
     this.WebSocketImpl = opts.WebSocketImpl ?? WebSocket;
     this.fetchImpl = opts.fetchImpl ?? globalThis.fetch;
     this.backoffMs = opts.backoffMs && opts.backoffMs.length > 0 ? [...opts.backoffMs] : DEFAULT_BACKOFF_MS;
-    this.reconnectBudgetMs = opts.reconnectBudgetMs ?? DEFAULT_RECONNECT_BUDGET_MS;
+    this.now = opts.now ?? Date.now;
+
+    this.mailbox.registerHandler('task.status', (mail, payload) => this.handleTaskStatus(mail, payload));
+    this.mailbox.registerHandler('task.result', (mail, payload) => this.handleTaskResult(mail, payload));
+    this.unsubFailed = this.mailbox.onDeliveryFailed((mail, error) => this.handleDeliveryFailed(mail, error));
+  }
+
+  dispose(): void {
+    this.unsubFailed();
+    this.waiters.clear();
   }
 
   available(): true {
@@ -115,54 +169,170 @@ export class RemoteBackend implements DelegateBackend {
   }
 
   async run(o: BackendRunOptions): Promise<BackendResult> {
-    const isResume = Boolean(o.sessionId);
-    const machine = (isResume ? o.accountId : o.routeAccountId) ?? '';
-    const target = machine ? this.peers.resolve(machine) : undefined;
-    if (!target) {
-      throw new BackendError(`机器 ${machine || '未知'} 不在线`, o.sessionId, machine || undefined);
-    }
     if (o.signal.aborted) {
       throw new Error('已取消');
     }
 
-    const baseUrl = target.url.replace(/\/+$/, '');
-    const info = await this.fetchCollabInfo(baseUrl, machine, o.sessionId, o.signal);
-    if (o.signal.aborted) {
-      throw new Error('已取消');
+    const taskId = o.taskId?.trim() || o.sessionId?.trim() || randomUUID();
+    let machine: string;
+    let turn: number;
+
+    if (o.attach) {
+      const task = this.db.getTask(taskId);
+      const latestTurn = this.db.getLatestTurn(taskId);
+      if (!task || task.role !== 'out' || !latestTurn) {
+        throw new BackendError('未找到跨机任务记录', o.sessionId, o.accountId ?? o.routeAccountId);
+      }
+      machine = task.peer;
+      turn = latestTurn.turn;
+    } else {
+      const existingTask = this.db.getTask(taskId);
+      const selfName = this.peers.selfName();
+      const origin = {
+        machine: selfName,
+        sessionId: o.origin?.sessionId ?? '',
+        title: o.origin?.title ?? '',
+      };
+
+      if (!existingTask) {
+        machine = (o.sessionId ? o.accountId : o.routeAccountId) ?? o.accountId ?? '';
+        if (!machine) {
+          throw new BackendError('未指定目标机器', o.sessionId);
+        }
+        // 新任务发出前：若对方当前可达，先查 /api/collab/info 确认具备 mailbox 能力
+        const target = this.peers.resolve(machine);
+        if (target?.url && target.online !== false) {
+          await this.checkMailboxCapability(target.url, machine, o.sessionId, o.signal);
+          if (o.signal.aborted) {
+            throw new Error('已取消');
+          }
+        }
+        turn = 1;
+        const now = this.now();
+        this.mailbox.enqueue(
+          machine,
+          'task.new',
+          taskId,
+          turn,
+          { prompt: o.prompt, origin },
+          () => {
+            this.db.insertTask({
+              task_id: taskId,
+              role: 'out',
+              peer: machine,
+              session_id: null,
+              origin: JSON.stringify(origin),
+              state: 'sent',
+              created_at: now,
+              updated_at: now,
+            });
+            this.db.upsertTurn({
+              task_id: taskId,
+              turn,
+              msg_id: null,
+              state: 'sent',
+              updated_at: now,
+            });
+          },
+        );
+      } else {
+        machine = existingTask.peer || o.accountId || o.routeAccountId || '';
+        if (!machine) {
+          throw new BackendError('未指定目标机器', existingTask.session_id ?? o.sessionId);
+        }
+        const latest = this.db.getLatestTurn(taskId);
+        turn = (latest?.turn ?? 0) + 1;
+        const now = this.now();
+        this.mailbox.enqueue(
+          machine,
+          'task.append',
+          taskId,
+          turn,
+          { text: o.prompt, origin },
+          () => {
+            this.db.upsertTurn({
+              task_id: taskId,
+              turn,
+              msg_id: null,
+              state: 'sent',
+              updated_at: now,
+            });
+            this.db.updateTaskState(taskId, 'sent', now);
+          },
+        );
+      }
     }
 
-    const cwd = info.workspace;
-    const config = info.defaults;
-    const isNew = !o.sessionId;
-    const sessionId = o.sessionId ?? randomUUID();
+    return this.waitForTurnResult(taskId, turn, machine, o);
+  }
+
+  private async checkMailboxCapability(
+    baseUrl: string,
+    machine: string,
+    sessionId: string | undefined,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const cleanUrl = baseUrl.replace(/\/+$/, '');
+    let res: Response;
     try {
-      o.onSession?.(sessionId, machine);
-    } catch { /* 回调出错不影响执行 */ }
+      const timeoutSig = AbortSignal.timeout(INFO_PROBE_TIMEOUT_MS);
+      const combined = AbortSignal.any ? AbortSignal.any([signal, timeoutSig]) : signal;
+      res = await this.fetchImpl(`${cleanUrl}/api/collab/info`, { signal: combined });
+    } catch {
+      if (signal.aborted) throw new Error('已取消');
+      // 网络不可达 / 超时：视作对方暂离线，不阻断入箱，等上线后再投递（若不支持信箱，POST /api/collab/mail 会回 404）
+      return;
+    }
+    if (res.status === 404) {
+      throw new BackendError(MAIL_OLD_VERSION_ERROR, sessionId, machine);
+    }
+    if (!res.ok) return;
+    let data: unknown;
+    try {
+      data = await res.json();
+    } catch {
+      return;
+    }
+    const info = isObj(data) ? (data as unknown as Partial<CollabInfo>) : null;
+    if (!info || typeof info.mailbox !== 'number' || info.mailbox < 1) {
+      throw new BackendError(MAIL_OLD_VERSION_ERROR, sessionId, machine);
+    }
+  }
 
-    const msgId = randomUUID();
-    const selfName = this.peers.selfName();
-    const peer: PeerOrigin = {
-      machine: selfName,
-      sessionId: o.origin?.sessionId ?? '',
-      title: o.origin?.title ?? '',
-    };
-    const text = formatRemotePrompt(selfName, o.prompt, o.origin);
-    const wsUrl = toWsUrl(baseUrl);
+  private waitForTurnResult(
+    taskId: string,
+    turn: number,
+    machine: string,
+    o: BackendRunOptions,
+  ): Promise<BackendResult> {
+    const taskRow = this.db.getTask(taskId);
+    const turnRow = this.db.getTurn(taskId, turn);
+    const knownSessionId = taskRow?.session_id ?? o.sessionId ?? '';
+
+    // 先查库：结果可能已经到达（尤其在 A 重启 attach 恢复时）
+    if (turnRow && TERMINAL_TURN_STATES.has(turnRow.state)) {
+      const res = parseStoredResult(turnRow.result_payload, turnRow.state, knownSessionId);
+      const sid = res.sessionId || knownSessionId;
+      if (sid) {
+        try {
+          o.onSession?.(sid, machine);
+        } catch { /* ignore */ }
+      }
+      return this.settleStoredResult(res, sid, machine, 0);
+    }
+
+    const key = turnKey(taskId, turn);
 
     return new Promise<BackendResult>((resolve, reject) => {
       let settled = false;
-      let sentInitial = false;
+      let sessionId = knownSessionId;
+      let msgId = turnRow?.msg_id ?? '';
+      let sessionReported = false;
       let turnStarted = false;
       let reportedModel = false;
-      let awaitingReconnectSnapshot = false;
-      let reconnectStatus: RunStatus | null = null;
-      let fetchingDetail = false;
-      let disconnectStartedAt: number | null = null;
-      let reconnectAttempt = 0;
-
       let ws: WebSocket | null = null;
       let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-      let reconnectIdleTimer: ReturnType<typeof setTimeout> | null = null;
+      let reconnectAttempt = 0;
 
       let translator = new ClaudeStreamTranslator();
       const usage = o.onUsage ? new ClaudeUsageAdapter() : null;
@@ -172,10 +342,6 @@ export class RemoteBackend implements DelegateBackend {
           clearTimeout(reconnectTimer);
           reconnectTimer = null;
         }
-        if (reconnectIdleTimer) {
-          clearTimeout(reconnectIdleTimer);
-          reconnectIdleTimer = null;
-        }
       };
 
       const closeSocket = (sock: WebSocket | null) => {
@@ -183,7 +349,6 @@ export class RemoteBackend implements DelegateBackend {
         sock.removeAllListeners('open');
         sock.removeAllListeners('message');
         sock.removeAllListeners('close');
-        // 保留空 error 监听，避免 CONNECTING 态 close 抛出未捕获 error
         if (sock.listenerCount('error') === 0) {
           sock.on('error', () => { /* ignore */ });
         }
@@ -196,6 +361,9 @@ export class RemoteBackend implements DelegateBackend {
 
       const cleanup = () => {
         o.signal.removeEventListener('abort', onAbort);
+        if (this.waiters.get(key) === waiter) {
+          this.waiters.delete(key);
+        }
         clearTimers();
         const cur = ws;
         ws = null;
@@ -209,6 +377,17 @@ export class RemoteBackend implements DelegateBackend {
         fn();
       };
 
+      const reportSession = (sid: string) => {
+        if (!sid) return;
+        sessionId = sid;
+        if (!sessionReported) {
+          sessionReported = true;
+          try {
+            o.onSession?.(sid, machine);
+          } catch { /* ignore */ }
+        }
+      };
+
       const sendMsg = (sock: WebSocket, msg: ClientMsg): boolean => {
         if (sock.readyState !== WebSocket.OPEN) return false;
         try {
@@ -219,113 +398,15 @@ export class RemoteBackend implements DelegateBackend {
         }
       };
 
-      const settleFromTranslatedResult = (res: TranslatedResult, toolCalls: number) => {
-        if (res.isError) {
-          const message = res.errorMessage || `${machine} 执行失败`;
-          done(() => reject(new BackendError(message, sessionId, machine)));
-          return;
-        }
-        done(() =>
-          resolve({
-            stopReason: res.stopReason,
-            response: res.response,
-            sessionId,
-            accountId: machine,
-            toolCalls,
-            ...(res.usage ? { usage: res.usage } : {}),
-          }),
-        );
-      };
-
-      const fetchDetailFallback = async () => {
-        if (settled || fetchingDetail) return;
-        fetchingDetail = true;
-        try {
-          const detailUrl = `${baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/detail?cwd=${encodeURIComponent(cwd)}&full=1`;
-          const res = await this.fetchImpl(detailUrl, { signal: o.signal });
-          if (settled) return;
-          if (!res.ok) {
-            done(() => reject(new BackendError(`获取 ${machine} 会话详情失败 (HTTP ${res.status})`, sessionId, machine)));
-            return;
-          }
-          const detail = (await res.json()) as SessionDetail;
-          if (settled) return;
-          const reply =
-            typeof detail.lastReplyFull === 'string'
-              ? detail.lastReplyFull
-              : typeof detail.lastReply === 'string'
-                ? detail.lastReply
-                : null;
-          if (reply !== null) {
-            done(() =>
-              resolve({
-                stopReason: 'end_turn',
-                response: reply,
-                sessionId,
-                accountId: machine,
-                toolCalls: translator.toolCalls,
-              }),
-            );
-            return;
-          }
-          if (translator.finalText) {
-            done(() =>
-              resolve({
-                stopReason: 'end_turn',
-                response: translator.finalText,
-                sessionId,
-                accountId: machine,
-                toolCalls: translator.toolCalls,
-              }),
-            );
-            return;
-          }
-          done(() => reject(new BackendError(`${machine} 会话已空闲，但未获取到回复结果`, sessionId, machine)));
-        } catch (e) {
-          if (settled) return;
-          if (o.signal.aborted) {
-            done(() => reject(new Error('已取消')));
-            return;
-          }
-          done(() => reject(new BackendError(`获取 ${machine} 会话详情失败: ${errMsg(e)}`, sessionId, machine)));
-        }
-      };
-
-      const evaluateReconnectSnapshot = (queueItems: QueueItem[] | null) => {
-        if (settled || !awaitingReconnectSnapshot) return;
-        awaitingReconnectSnapshot = false;
-        if (reconnectIdleTimer) {
-          clearTimeout(reconnectIdleTimer);
-          reconnectIdleTimer = null;
-        }
-        if (turnStarted && (reconnectStatus === 'idle' || reconnectStatus === 'exited')) {
-          void fetchDetailFallback();
-          return;
-        }
-        if (!turnStarted && queueItems !== null && !queueItems.some((item) => item.id === msgId)) {
-          done(() => reject(new BackendError(`机器 ${machine} 上排队中的任务已被撤回`, sessionId, machine)));
-        }
-      };
-
-      const armReconnectIdleGrace = () => {
-        if (settled || !awaitingReconnectSnapshot || reconnectIdleTimer) return;
-        reconnectIdleTimer = setTimeout(() => {
-          reconnectIdleTimer = null;
-          evaluateReconnectSnapshot(null);
-        }, RECONNECT_IDLE_GRACE_MS);
-        reconnectIdleTimer.unref?.();
-      };
-
       const handleLiveEvent = (ev: unknown) => {
         if (!isObj(ev)) return;
         if (ev.type === 'cosyee_user') {
-          if (ev.id === msgId) {
+          if (msgId && ev.id === msgId) {
             turnStarted = true;
           }
           return;
         }
         if (!turnStarted) return;
-        // 忽略 B 上主会话的子代理事件，避免混入本轮正文与用量
         if (typeof ev.parent_tool_use_id === 'string' && ev.parent_tool_use_id) return;
 
         const msg = ev as Json;
@@ -334,49 +415,36 @@ export class RemoteBackend implements DelegateBackend {
           reportedModel = true;
           try {
             o.onModel?.({ model: step.model });
-          } catch { /* 展示出错不影响执行 */ }
+          } catch { /* ignore */ }
         }
         for (const u of step.updates) {
           try {
             o.onUpdate?.(u);
-          } catch { /* 展示出错不影响执行 */ }
+          } catch { /* ignore */ }
         }
         if (usage) {
           for (const pt of safePush(usage, msg)) {
             try {
               o.onUsage?.(pt, usage.window());
-            } catch { /* 展示出错不影响执行 */ }
+            } catch { /* ignore */ }
           }
-        }
-        if (step.result) {
-          settleFromTranslatedResult(step.result, translator.toolCalls);
         }
       };
 
-      const handleReplay = (events: unknown[], status: RunStatus) => {
-        if (awaitingReconnectSnapshot && reconnectStatus === null) {
-          reconnectStatus = status;
-          if (status === 'idle' || status === 'exited') armReconnectIdleGrace();
-        }
-        // 只在尚未发送完（不该有）或已发送后检查；初始 subscribe 时的 replay 不含 msgId，自然跳过
+      const handleReplay = (events: unknown[]) => {
+        if (!msgId) return;
         const startIdx = events.findIndex((ev) => isTurnStartEvent(ev, msgId));
         if (startIdx < 0) return;
 
         turnStarted = true;
-        // 用独立 translator 扫描本轮 replay，不向 onUpdate 转发历史更新
         const replayTranslator = new ClaudeStreamTranslator();
         for (let i = startIdx + 1; i < events.length; i += 1) {
           const ev = events[i];
           if (!isObj(ev)) continue;
           if (ev.type === 'cosyee_user') continue;
           if (typeof ev.parent_tool_use_id === 'string' && ev.parent_tool_use_id) continue;
-          const step = replayTranslator.push(ev as Json);
-          if (step.result) {
-            settleFromTranslatedResult(step.result, replayTranslator.toolCalls);
-            return;
-          }
+          replayTranslator.push(ev as Json);
         }
-        // 本轮在 B 上仍在跑：以 replay 恢复 translator 状态，后续实时事件无缝衔接
         translator = replayTranslator;
       };
 
@@ -391,56 +459,32 @@ export class RemoteBackend implements DelegateBackend {
         if (!isObj(parsed)) return;
         if ('sessionId' in parsed && parsed.sessionId !== sessionId) return;
 
-        switch (parsed.t) {
-          case 'event':
-            handleLiveEvent(parsed.e);
-            break;
-          case 'replay':
-            if (Array.isArray(parsed.events)) {
-              handleReplay(parsed.events, parsed.status);
-            }
-            break;
-          case 'status':
-            if (awaitingReconnectSnapshot) {
-              reconnectStatus = parsed.status;
-              if (parsed.status === 'idle' || parsed.status === 'exited') {
-                armReconnectIdleGrace();
-              }
-            } else if (parsed.status === 'exited' && turnStarted && parsed.error) {
-              done(() => reject(new BackendError(parsed.error!, sessionId, machine)));
-            }
-            break;
-          case 'queue':
-            if (awaitingReconnectSnapshot) {
-              evaluateReconnectSnapshot(Array.isArray(parsed.items) ? parsed.items : []);
-            }
-            break;
-          default:
-            break;
+        if (parsed.t === 'event') {
+          handleLiveEvent(parsed.e);
+        } else if (parsed.t === 'replay' && Array.isArray(parsed.events)) {
+          handleReplay(parsed.events);
         }
       };
 
       const scheduleReconnect = () => {
-        if (settled) return;
-        const now = Date.now();
-        if (disconnectStartedAt === null) disconnectStartedAt = now;
-        const elapsed = now - disconnectStartedAt;
-        if (elapsed >= this.reconnectBudgetMs) {
-          done(() => reject(new BackendError(`与 ${machine} 的连接中断`, sessionId, machine)));
-          return;
-        }
-        const rawDelay = this.backoffMs[Math.min(reconnectAttempt, this.backoffMs.length - 1)] ?? 60_000;
+        if (settled || !sessionId) return;
+        const delay = this.backoffMs[Math.min(reconnectAttempt, this.backoffMs.length - 1)] ?? 60_000;
         reconnectAttempt += 1;
-        const delay = Math.min(rawDelay, Math.max(0, this.reconnectBudgetMs - elapsed));
         reconnectTimer = setTimeout(() => {
           reconnectTimer = null;
-          if (!settled) connect();
+          if (!settled) ensureProgressWs();
         }, delay);
         reconnectTimer.unref?.();
       };
 
-      const connect = () => {
-        if (settled) return;
+      const ensureProgressWs = () => {
+        if (settled || ws || !sessionId || !msgId) return;
+        const target = this.peers.resolve(machine);
+        if (!target?.url) {
+          scheduleReconnect();
+          return;
+        }
+        const wsUrl = toWsUrl(target.url);
         let sock: WebSocket;
         try {
           sock = new this.WebSocketImpl(wsUrl);
@@ -451,7 +495,7 @@ export class RemoteBackend implements DelegateBackend {
         ws = sock;
 
         sock.on('error', () => {
-          // ws 在 error 后总会触发 close，这里吞掉防止未捕获异常
+          // 尽力而为进度连接：错误吞掉，close 时按退避重连，绝不影响任务结果
         });
 
         sock.on('open', () => {
@@ -459,28 +503,8 @@ export class RemoteBackend implements DelegateBackend {
             closeSocket(sock);
             return;
           }
-          disconnectStartedAt = null;
           reconnectAttempt = 0;
-
-          if (!sentInitial) {
-            sendMsg(sock, { t: 'subscribe', sessionId });
-            sendMsg(sock, {
-              t: 'send',
-              sessionId,
-              cwd,
-              isNew,
-              config,
-              id: msgId,
-              mode: 'later',
-              peer,
-              text,
-            });
-            sentInitial = true;
-          } else {
-            awaitingReconnectSnapshot = true;
-            reconnectStatus = null;
-            sendMsg(sock, { t: 'subscribe', sessionId });
-          }
+          sendMsg(sock, { t: 'subscribe', sessionId });
         });
 
         sock.on('message', (data: RawData) => {
@@ -490,59 +514,202 @@ export class RemoteBackend implements DelegateBackend {
 
         sock.on('close', () => {
           if (ws === sock) ws = null;
-          if (settled) return;
-          if (reconnectIdleTimer) {
-            clearTimeout(reconnectIdleTimer);
-            reconnectIdleTimer = null;
-          }
-          awaitingReconnectSnapshot = false;
-          scheduleReconnect();
+          if (!settled) scheduleReconnect();
         });
+      };
+
+      const settleResult = (res: StoredTurnResult) => {
+        const sid = res.sessionId || sessionId;
+        if (sid) reportSession(sid);
+        if (res.status === 'cancelled') {
+          done(() => reject(new Error('已取消')));
+          return;
+        }
+        if (res.status === 'error') {
+          done(() => reject(new BackendError(res.text || `${machine} 执行失败`, sid || undefined, machine)));
+          return;
+        }
+        done(() =>
+          resolve({
+            stopReason: 'end_turn',
+            response: res.text,
+            sessionId: sid,
+            accountId: machine,
+            toolCalls: translator.toolCalls,
+            ...(res.usage ? { usage: res.usage } : {}),
+          }),
+        );
+      };
+
+      const waiter: TurnWaiter = {
+        onStatus: (info) => {
+          if (settled) return;
+          if (info.sessionId) reportSession(info.sessionId);
+          if (info.msgId) msgId = info.msgId;
+          if (sessionId && msgId) ensureProgressWs();
+        },
+        onResult: (res) => {
+          settleResult(res);
+        },
       };
 
       const onAbort = () => {
         if (settled) return;
-        const cur = ws;
-        if (cur && cur.readyState === WebSocket.OPEN && sentInitial) {
-          if (turnStarted) {
-            sendMsg(cur, { t: 'interrupt', sessionId });
-          } else {
-            sendMsg(cur, { t: 'queue.cancel', sessionId, id: msgId });
-          }
-        }
+        try {
+          this.mailbox.enqueue(machine, 'task.cancel', taskId, turn, {});
+        } catch { /* ignore */ }
         done(() => reject(new Error('已取消')));
       };
 
+      this.waiters.set(key, waiter);
       o.signal.addEventListener('abort', onAbort, { once: true });
-      connect();
+
+      if (sessionId) {
+        reportSession(sessionId);
+        if (msgId) ensureProgressWs();
+      }
+
+      // 邮件尚未送达（例如对方离线）：推送一条「等待送达 <机器名>」进度提示
+      if (this.db.hasPendingMailOut(taskId, turn)) {
+        const target = this.peers.resolve(machine);
+        if (!target || target.online === false) {
+          try {
+            o.onUpdate?.({
+              sessionUpdate: 'agent_thought_chunk',
+              content: { type: 'text', text: `等待送达 ${machine}` },
+            });
+          } catch { /* ignore */ }
+        }
+      }
     });
   }
 
-  private async fetchCollabInfo(
-    baseUrl: string,
+  private settleStoredResult(
+    res: StoredTurnResult,
+    sessionId: string,
     machine: string,
-    sessionId: string | undefined,
-    signal: AbortSignal,
-  ): Promise<CollabInfo> {
-    let res: Response;
-    try {
-      res = await this.fetchImpl(`${baseUrl}/api/collab/info`, { signal });
-    } catch (e) {
-      if (signal.aborted) throw new Error('已取消');
-      throw new BackendError(`无法连接机器 ${machine}: ${errMsg(e)}`, sessionId, machine);
+    toolCalls: number,
+  ): Promise<BackendResult> {
+    if (res.status === 'cancelled') {
+      return Promise.reject(new Error('已取消'));
     }
-    if (!res.ok) {
-      throw new BackendError(`机器 ${machine} 不可协同 (HTTP ${res.status})`, sessionId, machine);
+    if (res.status === 'error') {
+      return Promise.reject(new BackendError(res.text || `${machine} 执行失败`, sessionId || undefined, machine));
     }
-    let data: unknown;
-    try {
-      data = await res.json();
-    } catch (e) {
-      throw new BackendError(`机器 ${machine} 协同信息格式错误: ${errMsg(e)}`, sessionId, machine);
+    return Promise.resolve({
+      stopReason: 'end_turn',
+      response: res.text,
+      sessionId,
+      accountId: machine,
+      toolCalls,
+      ...(res.usage ? { usage: res.usage } : {}),
+    });
+  }
+
+  private handleTaskStatus(mail: MailInRow, payload: Record<string, unknown>): void {
+    const task = this.db.getTask(mail.task_id);
+    if (!task || task.role !== 'out') return;
+    const turn = this.db.getTurn(mail.task_id, mail.turn);
+    if (!turn) return;
+
+    const rawState = payload.state;
+    const nextState: 'queued' | 'running' | null =
+      rawState === 'queued' || rawState === 'running' ? rawState : null;
+    const sessionId = typeof payload.sessionId === 'string' && payload.sessionId.trim() ? payload.sessionId.trim() : null;
+    const msgId = typeof payload.msgId === 'string' && payload.msgId.trim() ? payload.msgId.trim() : null;
+    const now = this.now();
+
+    // 状态只进不退
+    const shouldAdvance = nextState !== null && STATE_RANK[nextState] > STATE_RANK[turn.state];
+    const effectiveState: TurnState = shouldAdvance ? nextState! : turn.state;
+
+    this.db.transaction(() => {
+      if (sessionId && sessionId !== task.session_id) {
+        this.db.updateTaskSession(mail.task_id, sessionId, now);
+      }
+      if (shouldAdvance) {
+        this.db.updateTaskState(mail.task_id, effectiveState, now);
+      }
+      if (shouldAdvance || (msgId && !turn.msg_id)) {
+        this.db.updateTurnState(mail.task_id, mail.turn, effectiveState, now, { msgId });
+      }
+    });
+
+    const waiter = this.waiters.get(turnKey(mail.task_id, mail.turn));
+    if (waiter) {
+      waiter.onStatus({
+        ...(nextState ? { state: nextState } : {}),
+        sessionId: sessionId ?? task.session_id,
+        msgId: msgId ?? turn.msg_id,
+      });
     }
-    if (!isObj(data) || typeof data.workspace !== 'string' || !isObj(data.defaults)) {
-      throw new BackendError(`机器 ${machine} 协同信息缺少必要字段`, sessionId, machine);
+  }
+
+  private handleTaskResult(mail: MailInRow, payload: Record<string, unknown>): void {
+    const task = this.db.getTask(mail.task_id);
+    if (!task || task.role !== 'out') return;
+    const turn = this.db.getTurn(mail.task_id, mail.turn);
+    if (!turn) return;
+    // 幂等去重：该轮已有终态结果则忽略
+    if (TERMINAL_TURN_STATES.has(turn.state)) return;
+
+    const rawStatus = payload.status;
+    const status: 'done' | 'error' | 'cancelled' =
+      rawStatus === 'done' || rawStatus === 'error' || rawStatus === 'cancelled' ? rawStatus : 'done';
+    const text = asStr(payload.text);
+    const sessionId =
+      typeof payload.sessionId === 'string' && payload.sessionId.trim()
+        ? payload.sessionId.trim()
+        : task.session_id ?? undefined;
+    const usage = isObj(payload.usage) ? (payload.usage as Json) : undefined;
+
+    const stored: StoredTurnResult = {
+      status,
+      text,
+      ...(usage ? { usage } : {}),
+      ...(sessionId ? { sessionId } : {}),
+    };
+
+    const now = this.now();
+    this.db.transaction(() => {
+      if (sessionId && sessionId !== task.session_id) {
+        this.db.updateTaskSession(mail.task_id, sessionId, now);
+      }
+      this.db.updateTaskState(mail.task_id, status, now);
+      this.db.updateTurnState(mail.task_id, mail.turn, status, now, {
+        resultPayload: JSON.stringify(stored),
+      });
+    });
+
+    const waiter = this.waiters.get(turnKey(mail.task_id, mail.turn));
+    if (waiter) {
+      waiter.onResult(stored);
     }
-    return data as unknown as CollabInfo;
+  }
+
+  private handleDeliveryFailed(mail: MailOutRow, error: string): void {
+    if (mail.type !== 'task.new' && mail.type !== 'task.append') return;
+    const task = this.db.getTask(mail.task_id);
+    if (!task || task.role !== 'out') return;
+    const turn = this.db.getTurn(mail.task_id, mail.turn);
+    if (!turn || TERMINAL_TURN_STATES.has(turn.state)) return;
+
+    const stored: StoredTurnResult = {
+      status: 'error',
+      text: error,
+      ...(task.session_id ? { sessionId: task.session_id } : {}),
+    };
+    const now = this.now();
+    this.db.transaction(() => {
+      this.db.updateTaskState(mail.task_id, 'error', now);
+      this.db.updateTurnState(mail.task_id, mail.turn, 'error', now, {
+        resultPayload: JSON.stringify(stored),
+      });
+    });
+
+    const waiter = this.waiters.get(turnKey(mail.task_id, mail.turn));
+    if (waiter) {
+      waiter.onResult(stored);
+    }
   }
 }

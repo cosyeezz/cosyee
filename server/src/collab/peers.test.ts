@@ -5,6 +5,8 @@ import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { BUILTIN_PRICES, type CollabInfo, type TailnetNode, type TailnetOverview } from '@cosyee/shared';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { CollabDb } from './db.js';
+import { Mailbox } from './mailbox.js';
 import { COLLAB_PORT, CollabPeers } from './peers.js';
 import { createHandler } from '../http.js';
 import { StateStore, Workspaces } from '../workspaces.js';
@@ -328,6 +330,7 @@ describe('/api/collab HTTP 接口', () => {
     expect(info1.workspace).toBe(os.homedir());
     expect(info1.defaults).toEqual({ model: 'sonnet', effort: 'medium' });
     expect(['windows', 'macOS', 'linux']).toContain(info1.os);
+    expect(info1.mailbox).toBe(1);
 
     // 2. /api/collab/peers 未刷新为空；?refresh=1 强制刷新后返回机器与 self
     const peers0 = await (await fetch(`${base}/api/collab/peers`)).json();
@@ -382,6 +385,120 @@ describe('/api/collab HTTP 接口', () => {
     expect(detailSpy).toHaveBeenCalledWith('sid-1', wsDir, { full: true });
     detailSpy.mockRestore();
 
+    pins.dispose();
+  });
+
+  it('POST /api/collab/mail 校验来源 IP、去重回 200 dup:true，无效格式回 400', async () => {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-collab-mail-http-'));
+    const store = new StateStore(path.join(tmp, 'state.json'));
+    const dots = new DotState(store);
+    const sessions = new Sessions(dots);
+    const pins = new Pins(store);
+    const trash = new Trash(store, dots, pins);
+    const workspaces = new Workspaces(store);
+    const manager = new Manager({ dots, sessions, pins });
+    const collabPeers = new CollabPeers({
+      overview: async () => ({ backendState: 'Stopped', version: '', tailnet: '', self: null, peers: [] }),
+      fetch: vi.fn(async () =>
+        jsonRes({
+          version: '1.0.0',
+          machine: 'local-peer',
+          workspace: '/tmp',
+          defaults: { model: 'sonnet', effort: 'medium' },
+          mailbox: 1,
+        }),
+      ),
+      env: { COSYEE_COLLAB_PEERS: 'local-peer=http://127.0.0.1:17888,remote-peer=http://100.64.9.9:7878' },
+    });
+    await collabPeers.refresh(true);
+
+    const db = new CollabDb(':memory:');
+    const collabMailbox = new Mailbox({ db, peers: collabPeers });
+    const received: string[] = [];
+    collabMailbox.registerHandler('task.new', (mail) => {
+      received.push(mail.id);
+    });
+    collabMailbox.start();
+
+    let port = 0;
+    const handler = createHandler({
+      port: () => port,
+      version: '1.0.0',
+      webDist: null,
+      workspaces,
+      sessions,
+      manager,
+      account: { get: async () => null },
+      usage: { get: async () => null },
+      store,
+      previews: new Previews(),
+      pins,
+      trash,
+      pricing: { table: () => BUILTIN_PRICES },
+      collabPeers,
+      collabMailbox,
+    });
+    server = http.createServer((req, res) => void handler(req, res));
+    await new Promise<void>((r) => server!.listen(0, '127.0.0.1', r));
+    port = (server.address() as AddressInfo).port;
+    const base = `http://127.0.0.1:${port}`;
+
+    // 400: 缺少字段
+    const bad = await fetch(`${base}/api/collab/mail`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id: '', from: 'local-peer' }),
+    });
+    expect(bad.status).toBe(400);
+
+    // 403: 来源 IP（127.0.0.1）与 remote-peer（100.64.9.9）不匹配
+    const denied = await fetch(`${base}/api/collab/mail`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        id: 'mail-denied',
+        from: 'remote-peer',
+        type: 'task.new',
+        taskId: 't1',
+        turn: 1,
+        payload: { prompt: 'hi' },
+        createdAt: 1000,
+      }),
+    });
+    expect(denied.status).toBe(403);
+
+    // 200: 匹配 local-peer (127.0.0.1)
+    const mailBody = JSON.stringify({
+      id: 'mail-http-1',
+      from: 'local-peer',
+      type: 'task.new',
+      taskId: 't1',
+      turn: 1,
+      payload: { prompt: 'hi' },
+      createdAt: 1000,
+    });
+    const ok1 = await fetch(`${base}/api/collab/mail`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: mailBody,
+    });
+    expect(ok1.status).toBe(200);
+    expect(await ok1.json()).toEqual({ ok: true });
+
+    // 重复投递也回 200 且带 dup: true
+    const ok2 = await fetch(`${base}/api/collab/mail`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: mailBody,
+    });
+    expect(ok2.status).toBe(200);
+    expect(await ok2.json()).toEqual({ ok: true, dup: true });
+
+    await collabMailbox.drainDispatch();
+    expect(received).toEqual(['mail-http-1']);
+
+    collabMailbox.stop();
+    db.close();
     pins.dispose();
   });
 });

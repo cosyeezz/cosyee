@@ -1,0 +1,331 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { CollabPeer } from '@cosyee/shared';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { CollabDb } from './db.js';
+import {
+  MAIL_OLD_VERSION_ERROR,
+  Mailbox,
+  parseMailEnvelope,
+  verifyMailSource,
+  type MailEnvelope,
+  type MailboxPeers,
+} from './mailbox.js';
+import { CollabPeers } from './peers.js';
+
+const tmpDirs: string[] = [];
+
+function makeTmpDbPath(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-collab-mailbox-'));
+  tmpDirs.push(dir);
+  return path.join(dir, 'collab.db');
+}
+
+function makePeersStub(
+  selfName: string,
+  map: Map<string, CollabPeer>,
+  opts?: { onRefresh?: () => Promise<CollabPeer[]> | CollabPeer[] },
+): MailboxPeers & { emitOnline(peer: CollabPeer): void } {
+  const listeners = new Set<(peer: CollabPeer) => void>();
+  return {
+    selfName: () => selfName,
+    resolve: (name) => map.get(name.toLowerCase()),
+    refresh: async () => {
+      if (opts?.onRefresh) return await opts.onRefresh();
+      return [...map.values()];
+    },
+    onPeerOnline: (fn) => {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    emitOnline: (peer) => {
+      map.set(peer.name.toLowerCase(), peer);
+      for (const fn of listeners) fn(peer);
+    },
+  };
+}
+
+async function waitUntil(cond: () => boolean, timeoutMs = 2000): Promise<void> {
+  const start = Date.now();
+  while (!cond()) {
+    if (Date.now() - start > timeoutMs) {
+      throw new Error('waitUntil timeout');
+    }
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+afterEach(() => {
+  for (const dir of tmpDirs.splice(0)) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe('Mailbox', () => {
+  it('deduplicates inbound mail by id (INSERT OR IGNORE) and runs handler only once', async () => {
+    const db = new CollabDb(':memory:');
+    const peers = makePeersStub('mac-b', new Map());
+    const mb = new Mailbox({ db, peers });
+    const received: string[] = [];
+    mb.registerHandler('task.new', (mail, payload) => {
+      received.push(`${mail.id}:${String(payload.prompt)}`);
+    });
+    mb.start();
+
+    const env: MailEnvelope = {
+      id: 'mail-dup-1',
+      from: 'win-a',
+      type: 'task.new',
+      taskId: 'task-1',
+      turn: 1,
+      payload: { prompt: 'hello' },
+      createdAt: 1000,
+    };
+
+    const r1 = mb.receive(env);
+    const r2 = mb.receive(env);
+    expect(r1).toEqual({ ok: true, dup: false });
+    expect(r2).toEqual({ ok: true, dup: true });
+
+    await mb.drainDispatch();
+    expect(received).toEqual(['mail-dup-1:hello']);
+    expect(db.getMailIn('mail-dup-1')?.processed_at).not.toBeNull();
+
+    mb.stop();
+    db.close();
+  });
+
+  it('delivers per-peer FIFO strictly in order with retry backoff', async () => {
+    const db = new CollabDb(':memory:');
+    const peerMap = new Map<string, CollabPeer>([
+      ['mac-b', { name: 'mac-b', agent: 'mac-b', url: 'http://100.64.0.2:7878', online: true }],
+    ]);
+    const peers = makePeersStub('win-a', peerMap);
+
+    let firstAttempts = 0;
+    const deliveredTypes: string[] = [];
+    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as MailEnvelope;
+      if (body.type === 'task.new' && firstAttempts < 2) {
+        firstAttempts += 1;
+        return new Response('unavailable', { status: 503 });
+      }
+      deliveredTypes.push(`${body.type}:${body.turn}`);
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+
+    const mb = new Mailbox({
+      db,
+      peers,
+      fetch: fetchMock as unknown as typeof fetch,
+      backoffMs: [15, 25],
+    });
+    mb.start();
+
+    mb.enqueue('mac-b', 'task.new', 't1', 1, { prompt: 'p1' });
+    mb.enqueue('mac-b', 'task.append', 't1', 2, { text: 'p2' });
+    mb.enqueue('mac-b', 'task.cancel', 't1', 2, {});
+
+    await waitUntil(() => deliveredTypes.length === 3);
+    expect(firstAttempts).toBe(2);
+    expect(deliveredTypes).toEqual(['task.new:1', 'task.append:2', 'task.cancel:2']);
+
+    mb.stop();
+    db.close();
+  });
+
+  it('marks mail permanently failed on HTTP 404 and notifies onDeliveryFailed', async () => {
+    const db = new CollabDb(':memory:');
+    const peerMap = new Map<string, CollabPeer>([
+      ['old-mac', { name: 'old-mac', agent: 'old-mac', url: 'http://100.64.0.9:7878', online: true }],
+    ]);
+    const peers = makePeersStub('win-a', peerMap);
+
+    const fetchMock = vi.fn(async () => new Response('Not Found', { status: 404 }));
+    const mb = new Mailbox({ db, peers, fetch: fetchMock as unknown as typeof fetch });
+    const failures: { taskId: string; error: string }[] = [];
+    mb.onDeliveryFailed((mail, error) => {
+      failures.push({ taskId: mail.task_id, error });
+    });
+    mb.start();
+
+    const row = mb.enqueue('old-mac', 'task.new', 'task-404', 1, { prompt: 'hi' });
+    await waitUntil(() => failures.length === 1);
+
+    expect(failures).toEqual([{ taskId: 'task-404', error: MAIL_OLD_VERSION_ERROR }]);
+    const saved = db.getMailOut(row.id);
+    expect(saved?.failed_at).not.toBeNull();
+    expect(saved?.last_error).toBe(MAIL_OLD_VERSION_ERROR);
+    expect(db.nextPendingMailOutForPeer('old-mac')).toBeNull();
+
+    mb.stop();
+    db.close();
+  });
+
+  it('resumes pending outbound mail and unprocessed inbound mail after reopening DB', async () => {
+    const dbFile = makeTmpDbPath();
+
+    // First instance: peer offline -> outbound stays pending; inbound stored without handler -> unprocessed
+    const db1 = new CollabDb(dbFile);
+    const peers1 = makePeersStub('win-a', new Map());
+    const mb1 = new Mailbox({ db: db1, peers: peers1, backoffMs: [60_000] });
+    mb1.start();
+    const outRow = mb1.enqueue('mac-b', 'task.new', 'task-reopen', 1, { prompt: 'persist me' });
+    mb1.receive({
+      id: 'in-unprocessed-1',
+      from: 'mac-b',
+      type: 'task.status',
+      taskId: 'task-reopen',
+      turn: 1,
+      payload: { state: 'running', sessionId: 's-b', msgId: 'm-1' },
+      createdAt: 2000,
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(db1.getMailOut(outRow.id)?.acked_at).toBeNull();
+    expect(db1.getMailIn('in-unprocessed-1')?.processed_at).toBeNull();
+    mb1.stop();
+    db1.close();
+
+    // Second instance: reopen DB with peer online & handler registered
+    const db2 = new CollabDb(dbFile);
+    const peerMap2 = new Map<string, CollabPeer>([
+      ['mac-b', { name: 'mac-b', agent: 'mac-b', url: 'http://100.64.0.2:7878', online: true }],
+    ]);
+    const peers2 = makePeersStub('win-a', peerMap2);
+    const sentOut: string[] = [];
+    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as MailEnvelope;
+      sentOut.push(body.id);
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+
+    const mb2 = new Mailbox({ db: db2, peers: peers2, fetch: fetchMock as unknown as typeof fetch });
+    const handledIn: string[] = [];
+    mb2.registerHandler('task.status', (mail) => {
+      handledIn.push(mail.id);
+    });
+    mb2.start();
+
+    await waitUntil(() => sentOut.length === 1 && handledIn.length === 1);
+    expect(sentOut).toEqual([outRow.id]);
+    expect(handledIn).toEqual(['in-unprocessed-1']);
+    expect(db2.getMailOut(outRow.id)?.acked_at).not.toBeNull();
+    expect(db2.getMailIn('in-unprocessed-1')?.processed_at).not.toBeNull();
+
+    mb2.stop();
+    db2.close();
+  });
+
+  it('flushes peer outbox immediately when peer comes online via CollabPeers.onPeerOnline', async () => {
+    const db = new CollabDb(':memory:');
+    let online = false;
+    const peers = new CollabPeers({
+      env: { COSYEE_COLLAB_PEERS: 'mac-b=http://127.0.0.1:17878' },
+      overview: async () => ({
+        running: false,
+        backendState: 'Stopped',
+        version: '',
+        tailnet: '',
+        self: null,
+        peers: [],
+      }),
+      fetch: (async () => {
+        if (!online) throw new Error('offline');
+        return new Response(
+          JSON.stringify({ version: '1.0.0', machine: 'mac-b', workspace: '/tmp', defaults: { model: 'sonnet', effort: 'medium' }, mailbox: 1 }),
+          { status: 200 },
+        );
+      }) as unknown as typeof fetch,
+      hostname: () => 'win-a',
+    });
+
+    await peers.refresh(true);
+    const delivered: string[] = [];
+    const mb = new Mailbox({
+      db,
+      peers,
+      backoffMs: [60_000],
+      fetch: (async (_url: string | URL | Request, init?: RequestInit) => {
+        if (!online) throw new Error('ECONNREFUSED');
+        const body = JSON.parse(String(init?.body ?? '{}')) as MailEnvelope;
+        delivered.push(body.id);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+    mb.start();
+
+    const row = mb.enqueue('mac-b', 'task.new', 't-online', 1, { prompt: 'wait for peer' });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(delivered).toEqual([]);
+
+    online = true;
+    await peers.refresh(true);
+    await waitUntil(() => delivered.length === 1);
+    expect(delivered).toEqual([row.id]);
+
+    mb.stop();
+    db.close();
+  });
+});
+
+describe('verifyMailSource & parseMailEnvelope', () => {
+  it('allows matching tailscale IP, rejects non-tailscale/non-loopback IP, and refreshes once on cache miss', async () => {
+    const peerMap = new Map<string, CollabPeer>([
+      ['mac-b', { name: 'mac-b', agent: 'mac-b', url: 'http://100.64.10.2:7878', online: true }],
+    ]);
+    let refreshCount = 0;
+    const peers = makePeersStub('win-a', peerMap, {
+      onRefresh: () => {
+        refreshCount += 1;
+        peerMap.set('mac-c', { name: 'mac-c', agent: 'mac-c', url: 'http://100.80.1.5:7878', online: true });
+        return [...peerMap.values()];
+      },
+    });
+
+    // Cached tailscale match (also with ::ffff: IPv4-mapped prefix)
+    expect(await verifyMailSource('100.64.10.2', 'mac-b', peers)).toBe(true);
+    expect(await verifyMailSource('::ffff:100.64.10.2', 'mac-b', peers)).toBe(true);
+    expect(refreshCount).toBe(0);
+
+    // Non-tailscale LAN IP rejected without hitting refresh
+    expect(await verifyMailSource('192.168.1.20', 'mac-b', peers)).toBe(false);
+    expect(refreshCount).toBe(0);
+
+    // Mismatched tailscale IP refreshes once and still rejects
+    expect(await verifyMailSource('100.64.10.99', 'mac-b', peers)).toBe(false);
+    expect(refreshCount).toBe(1);
+
+    // Cache miss -> refresh resolves mac-c -> succeeds
+    expect(await verifyMailSource('100.80.1.5', 'mac-c', peers)).toBe(true);
+  });
+
+  it('allows loopback addresses for local testing / COSYEE_COLLAB_PEERS override', async () => {
+    const peerMap = new Map<string, CollabPeer>([
+      ['local-b', { name: 'local-b', agent: 'local-b', url: 'http://127.0.0.1:17878', online: true }],
+      ['local-c', { name: 'local-c', agent: 'local-c', url: 'http://localhost:17879', online: true }],
+    ]);
+    const peers = makePeersStub('local-a', peerMap);
+
+    expect(await verifyMailSource('127.0.0.1', 'local-b', peers)).toBe(true);
+    expect(await verifyMailSource('::1', 'local-b', peers)).toBe(true);
+    expect(await verifyMailSource('::ffff:127.0.0.1', 'local-c', peers)).toBe(true);
+    expect(await verifyMailSource('127.0.0.1', 'unknown-peer', peers)).toBe(false);
+  });
+
+  it('validates mail envelope structure', () => {
+    expect(
+      parseMailEnvelope({
+        id: 'm1',
+        from: 'win-a',
+        type: 'task.new',
+        taskId: 't1',
+        turn: 1,
+        payload: { prompt: 'hi' },
+      }),
+    ).toMatchObject({ id: 'm1', from: 'win-a', type: 'task.new', taskId: 't1', turn: 1 });
+    expect(parseMailEnvelope({ id: '', from: 'a', type: 'task.new', taskId: 't1', turn: 1, payload: {} })).toBeNull();
+    expect(parseMailEnvelope({ id: 'm1', from: 'a', type: 'bad.type', taskId: 't1', turn: 1, payload: {} })).toBeNull();
+    expect(parseMailEnvelope({ id: 'm1', from: 'a', type: 'task.new', taskId: 't1', turn: 0, payload: {} })).toBeNull();
+  });
+});

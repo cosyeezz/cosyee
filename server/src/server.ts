@@ -87,6 +87,9 @@ import type { Spawner } from './reveal.js';
 import { codexDefaultAccountHome, cosyeeHome, baseClaudeHome, isSafeId } from './paths.js';
 import { listLocalAgentNames, setRemoteAgentsProvider } from './delegate/agents.js';
 import { RemoteBackend } from './delegate/remote.js';
+import { CollabDb } from './collab/db.js';
+import { CollabExecutor } from './collab/executor.js';
+import { Mailbox } from './collab/mailbox.js';
 import { CollabPeers } from './collab/peers.js';
 import { AgyCli } from './delegate/agyCli.js';
 import { DelegateRecorder } from './delegate/record.js';
@@ -225,8 +228,12 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const delegateRecord = new DelegateRecorder(path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'delegates'));
   // Pins 的到期回调需要 manager，manager 又需要 pins：用闭包延后取
   let notifySidebar: () => void = () => {};
-  // 有状态点（橙 / 绿 / 蓝）的会话自动置顶一直保留，状态消失后空闲 15 分钟才回到工作空间
-  const pins = new Pins(store, { onExpire: () => notifySidebar(), hasStatus: (id) => dots.dot(id) !== null });
+  // 有状态点（橙 / 绿 / 蓝）的会话自动置顶一直保留，状态消失后空闲 15 分钟才回到工作空间；跨机会话跳过自动置顶
+  const pins = new Pins(store, {
+    onExpire: () => notifySidebar(),
+    hasStatus: (id) => dots.dot(id) !== null,
+    isPeer: (id) => !!store.getSessionPeer(id),
+  });
   const stops = new StopStore(store);
   const replies = new Replies(store);
   const trash = new Trash(store, dots, pins, undefined, stops);
@@ -599,7 +606,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     overview: () => tailnetNodes.overview(),
     localAgentNames: () => listLocalAgentNames({ configDir: accounts?.activeDir() ?? baseClaudeHome(), cwd: store.state.current ?? '' }),
   });
-  const remoteBackend = new RemoteBackend({ peers: collabPeers });
+  const collabDb = new CollabDb(path.join(store.dir, 'collab.db'));
+  const collabMailbox = new Mailbox({ db: collabDb, peers: collabPeers });
+  const remoteBackend = new RemoteBackend({ peers: collabPeers, db: collabDb, mailbox: collabMailbox });
   setRemoteAgentsProvider(() =>
     collabPeers
       .list()
@@ -830,6 +839,11 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     },
     peers: {
       set: (sessionId, peer) => store.setSessionPeer(sessionId, peer),
+      get: (sessionId) => store.getSessionPeer(sessionId),
+    },
+    getPendingRemoteTask: (conversationId) => {
+      const hit = collabDb.getPendingOutTask(conversationId);
+      return hit ? { peer: hit.task.peer, sessionId: hit.task.session_id } : null;
     },
     plans: {
       upsert: (sessionId, rec) => {
@@ -908,6 +922,14 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     },
   });
   onGlobalChanged = () => manager.onGlobalInjectionChanged();
+  const collabExecutor = new CollabExecutor({
+    db: collabDb,
+    mailbox: collabMailbox,
+    manager,
+    sessions,
+    collabWorkspace: () => store.collabWorkspace(),
+    defaultConfig: () => store.state.defaults ?? { model: 'sonnet', effort: 'medium' },
+  });
   const drain = new DrainController({
     manager,
     delegates: {
@@ -1388,6 +1410,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     network,
     tailnetNodes,
     collabPeers,
+    collabMailbox,
     transfer,
     tailnetApi: new TailnetApi(),
     twoFa,
@@ -1553,6 +1576,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   twoFa.start();
   checkin.start();
   collabPeers.start();
+  collabMailbox.start();
+  void collabExecutor.scanOnStartup().catch(() => {});
   void rebuild.deliverStartupNoticeIfNotResuming();
 
   let stopping: Promise<void> | null = null;
@@ -1563,6 +1588,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       // 先优雅停主会话与委派（abortAll 置 closing 并 silent abort，保留磁盘上的 running 状态），再销毁各进程池
       await manager.shutdown(5000);
       twoFa.dispose();
+      collabExecutor.stop();
+      remoteBackend.dispose();
+      collabMailbox.stop();
       collabPeers.stop();
       setRemoteAgentsProvider(null);
       network.stop();
@@ -1615,6 +1643,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       setLedgerSink(null);
       try {
         ledger?.close();
+      } catch { /* 忽略关闭失败 */ }
+      try {
+        collabDb.close();
       } catch { /* 忽略关闭失败 */ }
       try {
         await evolve.close();

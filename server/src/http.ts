@@ -55,6 +55,7 @@ import { TailnetApiError, type TailnetApi } from './tailnet/api.js';
 import { ManageCallError, type TailnetNodes } from './tailnet/nodes.js';
 import type { TransferService } from './tailnet/transfer.js';
 import { shortMachineName, type CollabPeers } from './collab/peers.js';
+import { parseMailEnvelope, verifyMailSource, type Mailbox } from './collab/mailbox.js';
 import { COMPACT_WINDOW_MAX, COMPACT_WINDOW_MIN, HttpError, SKILL_NAME_RE, TOOL_NAME_RE, AGENT_NAME_RE, parseSubagents, sanitizeCompactWindow } from './workspaces.js';
 import { DesignApplyError, designApply, designCheck, designDelete, designInit, designOverview, designPut } from './uiDesign/designApi.js';
 import { boardCodegen, boardDelete, boardGet, boardList, boardPut } from './uiDesign/boardApi.js';
@@ -145,6 +146,8 @@ export interface HttpDeps {
   transfer?: TransferService;
   /** 跨机协同机器发现（见 collab/peers.ts）；不传则 /api/collab/peers 返回 404 */
   collabPeers?: CollabPeers;
+  /** 跨机协作信箱（见 collab/mailbox.ts）；不传则 /api/collab/mail 返回 404 */
+  collabMailbox?: Mailbox;
   /** Tailscale HTTPS 入口（https://<机器名>.<tailnet>.ts.net），没有时 null */
   httpsUrl?: () => string | null;
   /** 本机在 tailnet 里的 MagicDNS 全名（my-mac.tail1234.ts.net），没有时 null */
@@ -1747,8 +1750,19 @@ export function createHandler(deps: HttpDeps) {
         workspace: deps.store.collabWorkspace(),
         defaults: deps.store.state.defaults ?? { model: 'sonnet', effort: 'medium' },
         os: collabPlatformOs(),
+        mailbox: 1,
       };
       return sendJson(res, 200, info);
+    }
+    if (method === 'POST' && p === '/api/collab/mail') {
+      if (!deps.collabMailbox) throw new HttpError(404, '未找到');
+      const raw = await readJson(req, 8 * 1024 * 1024);
+      const env = parseMailEnvelope(raw);
+      if (!env) throw new HttpError(400, '邮件格式无效');
+      const allowed = await verifyMailSource(req.socket.remoteAddress, env.from, deps.collabPeers);
+      if (!allowed) throw new HttpError(403, '来源机器 IP 校验未通过');
+      const out = deps.collabMailbox.receive(env);
+      return sendJson(res, 200, out.dup ? { ok: true, dup: true } : { ok: true });
     }
     if (method === 'GET' && p === '/api/collab/peers') {
       const cp = deps.collabPeers;

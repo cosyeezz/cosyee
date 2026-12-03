@@ -17,6 +17,8 @@ export interface PinsOptions {
   onExpire?: () => void;
   /** 会话当前是否有状态点（server.ts 里接 DotState；服务重启后持久化的蓝点也据此保持置顶） */
   hasStatus?: (id: string) => boolean;
+  /** 是否为跨机协作（peer）会话：跨机会话跳过自动置顶，手动置顶不受影响 */
+  isPeer?: (id: string) => boolean;
 }
 
 export interface PinEntry {
@@ -30,6 +32,7 @@ export class Pins {
   private readonly idleMs: number;
   private readonly onExpire: () => void;
   private readonly hasStatus: (id: string) => boolean;
+  private readonly isPeer: (id: string) => boolean;
   /** 当前有状态点的会话（有状态期间自动置顶永不过期） */
   private readonly active = new Set<string>();
   private timer: NodeJS.Timeout | null = null;
@@ -39,6 +42,7 @@ export class Pins {
     this.idleMs = opts.idleMs ?? AUTO_PIN_IDLE_MS;
     this.onExpire = opts.onExpire ?? (() => {});
     this.hasStatus = opts.hasStatus ?? (() => false);
+    this.isPeer = opts.isPeer ?? (() => false);
     // 不在构造时立刻清理：等 manager 把重启前残留的待回应请求（橙点）登记完再按到期定时清
     this.schedule();
   }
@@ -54,6 +58,10 @@ export class Pins {
    * 消失：从此刻起计 15 分钟。
    */
   onStatus(id: string, cwd: string | undefined, has: boolean): boolean {
+    if (this.isPeer(id)) {
+      if (!has) this.active.delete(id);
+      return false;
+    }
     const st = this.store.state;
     if (has) {
       const was = this.active.has(id);
@@ -85,6 +93,7 @@ export class Pins {
 
   /** 新建会话（分支 / 新会话执行等）：自动置顶，空闲 15 分钟后回到工作空间 */
   autoPin(id: string, cwd: string): boolean {
+    if (this.isPeer(id)) return false;
     const st = this.store.state;
     if (st.deleted[id] || st.pinned[id]) return false;
     const existed = !!st.autoPinned[id];
@@ -116,6 +125,7 @@ export class Pins {
   kind(id: string): PinKind | null {
     const st = this.store.state;
     if (st.pinned[id]) return 'manual';
+    if (this.isPeer(id)) return null;
     const a = st.autoPinned[id];
     if (a && (this.held(id) || this.now() - a.at < this.idleMs)) return 'auto';
     return null;

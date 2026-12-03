@@ -1,0 +1,593 @@
+// 跨机协作信箱的 SQLite 持久化层（<stateDir>/collab.db，WAL 模式）。
+// 沿用 server/src/browser/history.ts 的 createRequire 惰性加载 node:sqlite。
+import fs from 'node:fs';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+
+export type MailType = 'task.new' | 'task.append' | 'task.cancel' | 'task.status' | 'task.result';
+export type CollabRole = 'out' | 'in';
+export type TurnState = 'sent' | 'queued' | 'running' | 'done' | 'error' | 'cancelled';
+
+export const TERMINAL_TURN_STATES: ReadonlySet<TurnState> = new Set<TurnState>(['done', 'error', 'cancelled']);
+
+export interface MailOutRow {
+  id: string;
+  peer: string;
+  type: MailType;
+  task_id: string;
+  turn: number;
+  payload: string;
+  created_at: number;
+  attempts: number;
+  next_at: number;
+  acked_at: number | null;
+  failed_at: number | null;
+  last_error: string | null;
+}
+
+export interface MailInRow {
+  id: string;
+  peer: string;
+  type: MailType;
+  task_id: string;
+  turn: number;
+  payload: string;
+  received_at: number;
+  processed_at: number | null;
+  error: string | null;
+}
+
+export interface CollabTaskRow {
+  task_id: string;
+  role: CollabRole;
+  peer: string;
+  session_id: string | null;
+  origin: string | null;
+  state: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface CollabTurnRow {
+  task_id: string;
+  turn: number;
+  msg_id: string | null;
+  state: TurnState;
+  result_id: string | null;
+  result_payload: string | null;
+  updated_at: number;
+}
+
+export interface ActiveTurnWithTask extends CollabTurnRow {
+  peer: string;
+  session_id: string | null;
+  origin: string | null;
+  role: CollabRole;
+}
+
+interface SqliteStatement {
+  run(...params: unknown[]): { changes: number | bigint; lastInsertRowid: number | bigint };
+  get(...params: unknown[]): Record<string, unknown> | undefined;
+  all(...params: unknown[]): Record<string, unknown>[];
+}
+
+interface SqliteDb {
+  exec(sql: string): void;
+  prepare(sql: string): SqliteStatement;
+  close(): void;
+}
+
+type SqliteModule = { DatabaseSync: new (file: string, opts?: { readOnly?: boolean }) => SqliteDb };
+
+let sqliteMod: SqliteModule | null | undefined;
+function loadSqlite(): SqliteModule {
+  if (sqliteMod === undefined) {
+    try {
+      sqliteMod = createRequire(import.meta.url)('node:sqlite') as SqliteModule;
+    } catch {
+      sqliteMod = null;
+    }
+  }
+  if (!sqliteMod) {
+    throw new Error('当前 Node 运行时不支持 node:sqlite');
+  }
+  return sqliteMod;
+}
+
+const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS mail_out (
+  id TEXT PRIMARY KEY,
+  peer TEXT NOT NULL,
+  type TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  turn INTEGER NOT NULL,
+  payload TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_at INTEGER NOT NULL DEFAULT 0,
+  acked_at INTEGER,
+  failed_at INTEGER,
+  last_error TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_mail_out_pending ON mail_out(peer, acked_at, failed_at, created_at);
+CREATE INDEX IF NOT EXISTS idx_mail_out_task ON mail_out(task_id, turn);
+
+CREATE TABLE IF NOT EXISTS mail_in (
+  id TEXT PRIMARY KEY,
+  peer TEXT NOT NULL,
+  type TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  turn INTEGER NOT NULL,
+  payload TEXT NOT NULL,
+  received_at INTEGER NOT NULL,
+  processed_at INTEGER,
+  error TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_mail_in_unprocessed ON mail_in(processed_at, received_at);
+
+CREATE TABLE IF NOT EXISTS collab_task (
+  task_id TEXT PRIMARY KEY,
+  role TEXT NOT NULL,
+  peer TEXT NOT NULL,
+  session_id TEXT,
+  origin TEXT,
+  state TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_collab_task_session ON collab_task(role, session_id);
+
+CREATE TABLE IF NOT EXISTS collab_turn (
+  task_id TEXT NOT NULL,
+  turn INTEGER NOT NULL,
+  msg_id TEXT,
+  state TEXT NOT NULL,
+  result_id TEXT,
+  result_payload TEXT,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (task_id, turn)
+);
+`;
+
+function asStr(v: unknown): string {
+  return typeof v === 'string' ? v : '';
+}
+
+function asNullableStr(v: unknown): string | null {
+  return typeof v === 'string' ? v : null;
+}
+
+function asNum(v: unknown): number {
+  return typeof v === 'number' ? v : Number(v ?? 0);
+}
+
+function asNullableNum(v: unknown): number | null {
+  return v === null || v === undefined ? null : asNum(v);
+}
+
+function toMailOut(r: Record<string, unknown>): MailOutRow {
+  return {
+    id: asStr(r.id),
+    peer: asStr(r.peer),
+    type: asStr(r.type) as MailType,
+    task_id: asStr(r.task_id),
+    turn: asNum(r.turn),
+    payload: asStr(r.payload),
+    created_at: asNum(r.created_at),
+    attempts: asNum(r.attempts),
+    next_at: asNum(r.next_at),
+    acked_at: asNullableNum(r.acked_at),
+    failed_at: asNullableNum(r.failed_at),
+    last_error: asNullableStr(r.last_error),
+  };
+}
+
+function toMailIn(r: Record<string, unknown>): MailInRow {
+  return {
+    id: asStr(r.id),
+    peer: asStr(r.peer),
+    type: asStr(r.type) as MailType,
+    task_id: asStr(r.task_id),
+    turn: asNum(r.turn),
+    payload: asStr(r.payload),
+    received_at: asNum(r.received_at),
+    processed_at: asNullableNum(r.processed_at),
+    error: asNullableStr(r.error),
+  };
+}
+
+function toTask(r: Record<string, unknown>): CollabTaskRow {
+  return {
+    task_id: asStr(r.task_id),
+    role: asStr(r.role) as CollabRole,
+    peer: asStr(r.peer),
+    session_id: asNullableStr(r.session_id),
+    origin: asNullableStr(r.origin),
+    state: asStr(r.state),
+    created_at: asNum(r.created_at),
+    updated_at: asNum(r.updated_at),
+  };
+}
+
+function toTurn(r: Record<string, unknown>): CollabTurnRow {
+  return {
+    task_id: asStr(r.task_id),
+    turn: asNum(r.turn),
+    msg_id: asNullableStr(r.msg_id),
+    state: asStr(r.state) as TurnState,
+    result_id: asNullableStr(r.result_id),
+    result_payload: asNullableStr(r.result_payload),
+    updated_at: asNum(r.updated_at),
+  };
+}
+
+export class CollabDb {
+  private readonly db: SqliteDb;
+  private closed = false;
+  private txDepth = 0;
+
+  constructor(readonly file: string) {
+    if (file !== ':memory:') {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+    }
+    const mod = loadSqlite();
+    this.db = new mod.DatabaseSync(file);
+    if (file !== ':memory:') {
+      this.db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
+    }
+    this.db.exec(SCHEMA_SQL);
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.db.close();
+  }
+
+  get isClosed(): boolean {
+    return this.closed;
+  }
+
+  transaction<T>(fn: () => T): T {
+    if (this.txDepth > 0) {
+      this.txDepth += 1;
+      try {
+        return fn();
+      } finally {
+        this.txDepth -= 1;
+      }
+    }
+    this.db.exec('BEGIN IMMEDIATE');
+    this.txDepth = 1;
+    try {
+      const res = fn();
+      this.db.exec('COMMIT');
+      return res;
+    } catch (e) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch { /* ignore */ }
+      throw e;
+    } finally {
+      this.txDepth = 0;
+    }
+  }
+
+  // ───────────── mail_out ─────────────
+
+  insertMailOut(row: {
+    id: string;
+    peer: string;
+    type: MailType;
+    task_id: string;
+    turn: number;
+    payload: string;
+    created_at: number;
+  }): MailOutRow {
+    this.db
+      .prepare(
+        `INSERT INTO mail_out (id, peer, type, task_id, turn, payload, created_at, attempts, next_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0)`,
+      )
+      .run(row.id, row.peer, row.type, row.task_id, row.turn, row.payload, row.created_at);
+    return {
+      ...row,
+      attempts: 0,
+      next_at: 0,
+      acked_at: null,
+      failed_at: null,
+      last_error: null,
+    };
+  }
+
+  getMailOut(id: string): MailOutRow | null {
+    const r = this.db.prepare('SELECT * FROM mail_out WHERE id = ?').get(id);
+    return r ? toMailOut(r) : null;
+  }
+
+  nextPendingMailOutForPeer(peer: string): MailOutRow | null {
+    const r = this.db
+      .prepare(
+        `SELECT * FROM mail_out
+         WHERE peer = ? AND acked_at IS NULL AND failed_at IS NULL
+         ORDER BY created_at ASC, rowid ASC
+         LIMIT 1`,
+      )
+      .get(peer);
+    return r ? toMailOut(r) : null;
+  }
+
+  listPendingMailOutPeers(): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT peer FROM mail_out
+         WHERE acked_at IS NULL AND failed_at IS NULL`,
+      )
+      .all();
+    return rows.map((r) => asStr(r.peer)).filter(Boolean);
+  }
+
+  hasPendingMailOut(taskId: string, turn: number): boolean {
+    const r = this.db
+      .prepare(
+        `SELECT 1 AS ok FROM mail_out
+         WHERE task_id = ? AND turn = ? AND acked_at IS NULL AND failed_at IS NULL
+         LIMIT 1`,
+      )
+      .get(taskId, turn);
+    return !!r;
+  }
+
+  markMailOutAcked(id: string, ackedAt: number): void {
+    this.db
+      .prepare('UPDATE mail_out SET acked_at = ?, last_error = NULL WHERE id = ?')
+      .run(ackedAt, id);
+  }
+
+  markMailOutRetry(id: string, attempts: number, nextAt: number, lastError: string): void {
+    this.db
+      .prepare('UPDATE mail_out SET attempts = ?, next_at = ?, last_error = ? WHERE id = ?')
+      .run(attempts, nextAt, lastError, id);
+  }
+
+  markMailOutFailed(id: string, failedAt: number, lastError: string): void {
+    this.db
+      .prepare('UPDATE mail_out SET failed_at = ?, last_error = ? WHERE id = ?')
+      .run(failedAt, lastError, id);
+  }
+
+  // ───────────── mail_in ─────────────
+
+  insertMailIn(row: {
+    id: string;
+    peer: string;
+    type: MailType;
+    task_id: string;
+    turn: number;
+    payload: string;
+    received_at: number;
+  }): { inserted: boolean; row: MailInRow } {
+    const res = this.db
+      .prepare(
+        `INSERT OR IGNORE INTO mail_in (id, peer, type, task_id, turn, payload, received_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(row.id, row.peer, row.type, row.task_id, row.turn, row.payload, row.received_at);
+    const inserted = Number(res.changes) > 0;
+    const saved = this.getMailIn(row.id);
+    return {
+      inserted,
+      row: saved ?? { ...row, processed_at: null, error: null },
+    };
+  }
+
+  getMailIn(id: string): MailInRow | null {
+    const r = this.db.prepare('SELECT * FROM mail_in WHERE id = ?').get(id);
+    return r ? toMailIn(r) : null;
+  }
+
+  listUnprocessedMailIn(): MailInRow[] {
+    const rows = this.db
+      .prepare('SELECT * FROM mail_in WHERE processed_at IS NULL ORDER BY received_at ASC, rowid ASC')
+      .all();
+    return rows.map(toMailIn);
+  }
+
+  markMailInProcessed(id: string, processedAt: number, error?: string | null): void {
+    this.db
+      .prepare('UPDATE mail_in SET processed_at = ?, error = ? WHERE id = ?')
+      .run(processedAt, error ?? null, id);
+  }
+
+  // ───────────── collab_task ─────────────
+
+  getTask(taskId: string): CollabTaskRow | null {
+    const r = this.db.prepare('SELECT * FROM collab_task WHERE task_id = ?').get(taskId);
+    return r ? toTask(r) : null;
+  }
+
+  getTaskBySession(role: CollabRole, sessionId: string): CollabTaskRow | null {
+    const r = this.db
+      .prepare('SELECT * FROM collab_task WHERE role = ? AND session_id = ? LIMIT 1')
+      .get(role, sessionId);
+    return r ? toTask(r) : null;
+  }
+
+  insertTask(row: CollabTaskRow): boolean {
+    const res = this.db
+      .prepare(
+        `INSERT OR IGNORE INTO collab_task (task_id, role, peer, session_id, origin, state, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        row.task_id,
+        row.role,
+        row.peer,
+        row.session_id,
+        row.origin,
+        row.state,
+        row.created_at,
+        row.updated_at,
+      );
+    return Number(res.changes) > 0;
+  }
+
+  updateTaskSession(taskId: string, sessionId: string, updatedAt: number): void {
+    this.db
+      .prepare('UPDATE collab_task SET session_id = ?, updated_at = ? WHERE task_id = ?')
+      .run(sessionId, updatedAt, taskId);
+  }
+
+  updateTaskState(taskId: string, state: string, updatedAt: number): void {
+    this.db
+      .prepare('UPDATE collab_task SET state = ?, updated_at = ? WHERE task_id = ?')
+      .run(state, updatedAt, taskId);
+  }
+
+  updateTaskOrigin(taskId: string, origin: string, updatedAt: number): void {
+    this.db
+      .prepare('UPDATE collab_task SET origin = ?, updated_at = ? WHERE task_id = ?')
+      .run(origin, updatedAt, taskId);
+  }
+
+  // ───────────── collab_turn ─────────────
+
+  getTurn(taskId: string, turn: number): CollabTurnRow | null {
+    const r = this.db
+      .prepare('SELECT * FROM collab_turn WHERE task_id = ? AND turn = ?')
+      .get(taskId, turn);
+    return r ? toTurn(r) : null;
+  }
+
+  getLatestTurn(taskId: string): CollabTurnRow | null {
+    const r = this.db
+      .prepare('SELECT * FROM collab_turn WHERE task_id = ? ORDER BY turn DESC LIMIT 1')
+      .get(taskId);
+    return r ? toTurn(r) : null;
+  }
+
+  listTurns(taskId: string): CollabTurnRow[] {
+    const rows = this.db
+      .prepare('SELECT * FROM collab_turn WHERE task_id = ? ORDER BY turn ASC')
+      .all(taskId);
+    return rows.map(toTurn);
+  }
+
+  insertTurnIfAbsent(row: {
+    task_id: string;
+    turn: number;
+    msg_id?: string | null;
+    state: TurnState;
+    result_id?: string | null;
+    result_payload?: string | null;
+    updated_at: number;
+  }): boolean {
+    const res = this.db
+      .prepare(
+        `INSERT OR IGNORE INTO collab_turn (task_id, turn, msg_id, state, result_id, result_payload, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        row.task_id,
+        row.turn,
+        row.msg_id ?? null,
+        row.state,
+        row.result_id ?? null,
+        row.result_payload ?? null,
+        row.updated_at,
+      );
+    return Number(res.changes) > 0;
+  }
+
+  upsertTurn(row: {
+    task_id: string;
+    turn: number;
+    msg_id?: string | null;
+    state: TurnState;
+    result_id?: string | null;
+    result_payload?: string | null;
+    updated_at: number;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO collab_turn (task_id, turn, msg_id, state, result_id, result_payload, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(task_id, turn) DO UPDATE SET
+           msg_id = COALESCE(excluded.msg_id, collab_turn.msg_id),
+           state = excluded.state,
+           result_id = COALESCE(excluded.result_id, collab_turn.result_id),
+           result_payload = COALESCE(excluded.result_payload, collab_turn.result_payload),
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        row.task_id,
+        row.turn,
+        row.msg_id ?? null,
+        row.state,
+        row.result_id ?? null,
+        row.result_payload ?? null,
+        row.updated_at,
+      );
+  }
+
+  updateTurnState(
+    taskId: string,
+    turn: number,
+    state: TurnState,
+    updatedAt: number,
+    opts?: { msgId?: string | null; resultId?: string | null; resultPayload?: string | null },
+  ): void {
+    this.db
+      .prepare(
+        `UPDATE collab_turn
+         SET state = ?,
+             msg_id = COALESCE(?, msg_id),
+             result_id = COALESCE(?, result_id),
+             result_payload = COALESCE(?, result_payload),
+             updated_at = ?
+         WHERE task_id = ? AND turn = ?`,
+      )
+      .run(
+        state,
+        opts?.msgId ?? null,
+        opts?.resultId ?? null,
+        opts?.resultPayload ?? null,
+        updatedAt,
+        taskId,
+        turn,
+      );
+  }
+
+  /** 按角色与轮次状态查询所有未终结的轮次（用于 B 启动扫描与 A 重启恢复） */
+  listTurnsByRoleAndStates(role: CollabRole, states: readonly TurnState[]): ActiveTurnWithTask[] {
+    if (states.length === 0) return [];
+    const placeholders = states.map(() => '?').join(', ');
+    const rows = this.db
+      .prepare(
+        `SELECT t.task_id, t.turn, t.msg_id, t.state, t.result_id, t.result_payload, t.updated_at,
+                k.peer, k.session_id, k.origin, k.role
+         FROM collab_turn t
+         JOIN collab_task k ON k.task_id = t.task_id
+         WHERE k.role = ? AND t.state IN (${placeholders})
+         ORDER BY t.updated_at ASC, t.turn ASC`,
+      )
+      .all(role, ...states);
+    return rows.map((r) => ({
+      ...toTurn(r),
+      peer: asStr(r.peer),
+      session_id: asNullableStr(r.session_id),
+      origin: asNullableStr(r.origin),
+      role: asStr(r.role) as CollabRole,
+    }));
+  }
+
+  /** 查询发起方（role='out'）指定 task 是否有未出结果的轮（或已出结果但主进程重启前尚未消费） */
+  getPendingOutTask(taskId: string): { task: CollabTaskRow; turn: CollabTurnRow } | null {
+    const task = this.getTask(taskId);
+    if (!task || task.role !== 'out') return null;
+    const turn = this.getLatestTurn(taskId);
+    if (!turn) return null;
+    if (TERMINAL_TURN_STATES.has(turn.state) && !turn.result_payload) return null;
+    return { task, turn };
+  }
+}

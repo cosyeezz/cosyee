@@ -1,0 +1,457 @@
+// 跨机协作信箱核心：每台服务端一份，负责发件箱按对端 FIFO 投递与退避重试、收件箱去重落盘与异步分发、来源 IP 校验。
+import { randomUUID } from 'node:crypto';
+import type { CollabPeer } from '@cosyee/shared';
+import { isLoopbackAddr, isTailscaleAddr, plainAddr } from '../security.js';
+import type { CollabDb, MailInRow, MailOutRow, MailType } from './db.js';
+
+export const MAIL_BACKOFF_MS: readonly number[] = [1_000, 2_000, 5_000, 15_000, 30_000, 60_000];
+export const MAIL_OLD_VERSION_ERROR = '对方版本过旧，不支持跨机信箱';
+const DEFAULT_SEND_TIMEOUT_MS = 10_000;
+
+const VALID_MAIL_TYPES: ReadonlySet<string> = new Set<MailType>([
+  'task.new',
+  'task.append',
+  'task.cancel',
+  'task.status',
+  'task.result',
+]);
+
+export interface MailEnvelope {
+  id: string;
+  from: string;
+  type: MailType;
+  taskId: string;
+  turn: number;
+  payload: Record<string, unknown>;
+  createdAt: number;
+}
+
+export interface MailboxPeers {
+  resolve(nameOrAgent: string): CollabPeer | undefined;
+  selfName(): string;
+  refresh(force?: boolean): Promise<CollabPeer[]>;
+  onPeerOnline?(fn: (peer: CollabPeer) => void): () => void;
+  isOverrideMode?(): boolean;
+}
+
+export type MailHandler = (mail: MailInRow, payload: Record<string, unknown>) => Promise<void> | void;
+
+export interface MailboxOptions {
+  db: CollabDb;
+  peers: MailboxPeers;
+  fetch?: typeof fetch;
+  now?: () => number;
+  backoffMs?: readonly number[];
+  sendTimeoutMs?: number;
+}
+
+function isObj(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function errMsg(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+/** 校验并解析 POST /api/collab/mail 请求体 */
+export function parseMailEnvelope(raw: unknown): MailEnvelope | null {
+  if (!isObj(raw)) return null;
+  const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+  const from = typeof raw.from === 'string' ? raw.from.trim() : '';
+  const type = typeof raw.type === 'string' ? raw.type : '';
+  const taskId = typeof raw.taskId === 'string' ? raw.taskId.trim() : '';
+  const turn = typeof raw.turn === 'number' ? raw.turn : Number.NaN;
+  const payload = isObj(raw.payload) ? raw.payload : null;
+  const createdAt = typeof raw.createdAt === 'number' && Number.isFinite(raw.createdAt) ? raw.createdAt : Date.now();
+  if (!id || !from || !VALID_MAIL_TYPES.has(type) || !taskId || !Number.isInteger(turn) || turn < 1 || !payload) {
+    return null;
+  }
+  return {
+    id,
+    from,
+    type: type as MailType,
+    taskId,
+    turn,
+    payload,
+    createdAt,
+  };
+}
+
+function extractPeerHost(urlStr: string): string | null {
+  try {
+    const u = new URL(urlStr);
+    const host = u.hostname.replace(/^\[|\]$/g, '').trim();
+    return host || null;
+  } catch {
+    return null;
+  }
+}
+
+function matchRemoteToPeer(remotePlain: string, isLoop: boolean, peer: CollabPeer | undefined): boolean {
+  if (!peer?.url) return false;
+  const host = extractPeerHost(peer.url);
+  if (!host) return false;
+  const expected = plainAddr(host).toLowerCase();
+  if (isLoop && (expected === 'localhost' || isLoopbackAddr(expected))) {
+    return true;
+  }
+  return expected === remotePlain;
+}
+
+/**
+ * 校验 POST /api/collab/mail 来源 IP：
+ * - 来源地址必须是 tailnet 地址或本机回环（便于同机测试与 COSYEE_COLLAB_PEERS 覆盖模式）；
+ * - 来源 IP 必须等于 from 机器名在 CollabPeers 里解析出的地址（缓存未命中或不匹配时强制刷新一次再比对）。
+ */
+export async function verifyMailSource(
+  remoteAddr: string | undefined,
+  fromMachine: string,
+  peers: Pick<MailboxPeers, 'resolve' | 'refresh'> | undefined,
+): Promise<boolean> {
+  if (!remoteAddr || !fromMachine.trim() || !peers) return false;
+  const remotePlain = plainAddr(remoteAddr).toLowerCase();
+  if (!remotePlain) return false;
+  const isLoop = isLoopbackAddr(remotePlain);
+  const isTs = isTailscaleAddr(remotePlain);
+  if (!isLoop && !isTs) return false;
+
+  const cached = peers.resolve(fromMachine);
+  if (matchRemoteToPeer(remotePlain, isLoop, cached)) return true;
+
+  try {
+    await peers.refresh(true);
+  } catch { /* 刷新失败按校验不通过处理 */ }
+
+  const refreshed = peers.resolve(fromMachine);
+  return matchRemoteToPeer(remotePlain, isLoop, refreshed);
+}
+
+export class Mailbox {
+  private readonly db: CollabDb;
+  private readonly peers: MailboxPeers;
+  private readonly fetchFn: typeof fetch;
+  private readonly now: () => number;
+  private readonly backoffMs: readonly number[];
+  private readonly sendTimeoutMs: number;
+
+  private readonly handlers = new Map<MailType, MailHandler>();
+  private readonly deliveredListeners = new Set<(mail: MailOutRow) => void>();
+  private readonly failedListeners = new Set<(mail: MailOutRow, error: string) => void>();
+
+  private readonly sendingPeers = new Set<string>();
+  private readonly pendingForceFlush = new Set<string>();
+  private readonly retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  private unsubOnline: (() => void) | null = null;
+  private dispatching = false;
+  private dispatchQueued = false;
+  private started = false;
+  private stopped = false;
+
+  constructor(opts: MailboxOptions) {
+    this.db = opts.db;
+    this.peers = opts.peers;
+    this.fetchFn = opts.fetch ?? globalThis.fetch;
+    this.now = opts.now ?? Date.now;
+    this.backoffMs = opts.backoffMs && opts.backoffMs.length > 0 ? [...opts.backoffMs] : MAIL_BACKOFF_MS;
+    this.sendTimeoutMs = opts.sendTimeoutMs ?? DEFAULT_SEND_TIMEOUT_MS;
+  }
+
+  /** 注册某类邮件的接收处理器（每个类型一个处理器） */
+  registerHandler(type: MailType, handler: MailHandler): void {
+    this.handlers.set(type, handler);
+    if (this.started && !this.stopped) {
+      this.scheduleDispatch();
+    }
+  }
+
+  /** 订阅邮件成功送达事件 */
+  onDelivered(fn: (mail: MailOutRow) => void): () => void {
+    this.deliveredListeners.add(fn);
+    return () => {
+      this.deliveredListeners.delete(fn);
+    };
+  }
+
+  /** 订阅邮件永久失败事件（如对方 404 不支持信箱） */
+  onDeliveryFailed(fn: (mail: MailOutRow, error: string) => void): () => void {
+    this.failedListeners.add(fn);
+    return () => {
+      this.failedListeners.delete(fn);
+    };
+  }
+
+  /** 启动信箱：订阅机器上线回调、重分发未处理收件、冲刷所有未确认发件 */
+  start(): void {
+    if (this.started || this.stopped) return;
+    this.started = true;
+    this.unsubOnline = this.peers.onPeerOnline?.((peer) => {
+      this.flushPeer(peer.name, true);
+    }) ?? null;
+    this.scheduleDispatch();
+    this.flushAll(true);
+  }
+
+  /** 停止信箱：清理所有重试定时器与订阅 */
+  stop(): void {
+    if (this.stopped) return;
+    this.stopped = true;
+    this.unsubOnline?.();
+    this.unsubOnline = null;
+    for (const timer of this.retryTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.retryTimers.clear();
+    this.pendingForceFlush.clear();
+  }
+
+  /**
+   * 将一封邮件写入发件箱并立即触发投递。
+   * extraTx 可选：在同一事务内同步写入 collab_task / collab_turn，保证任务状态与邮件原子落盘。
+   */
+  enqueue(
+    peer: string,
+    type: MailType,
+    taskId: string,
+    turn: number,
+    payload: Record<string, unknown>,
+    extraTx?: () => void,
+  ): MailOutRow {
+    const id = randomUUID();
+    const createdAt = this.now();
+    const payloadStr = JSON.stringify(payload);
+    const row = this.db.transaction(() => {
+      extraTx?.();
+      return this.db.insertMailOut({
+        id,
+        peer,
+        type,
+        task_id: taskId,
+        turn,
+        payload: payloadStr,
+        created_at: createdAt,
+      });
+    });
+    if (!this.stopped) {
+      this.flushPeer(peer, true);
+    }
+    return row;
+  }
+
+  /**
+   * 接收一封入站邮件：INSERT OR IGNORE 落盘（写盘成功才返回），重复邮件返回 dup: true，新邮件异步分发。
+   */
+  receive(envelope: MailEnvelope): { ok: true; dup: boolean } {
+    const { inserted } = this.db.insertMailIn({
+      id: envelope.id,
+      peer: envelope.from,
+      type: envelope.type,
+      task_id: envelope.taskId,
+      turn: envelope.turn,
+      payload: JSON.stringify(envelope.payload),
+      received_at: this.now(),
+    });
+    if (inserted && !this.stopped) {
+      this.scheduleDispatch();
+    }
+    return { ok: true, dup: !inserted };
+  }
+
+  /** 冲刷所有有待投递邮件的机器 */
+  flushAll(forceNow = true): void {
+    if (this.stopped || this.db.isClosed) return;
+    for (const peer of this.db.listPendingMailOutPeers()) {
+      this.flushPeer(peer, forceNow);
+    }
+  }
+
+  /** 冲刷某台机器的发件箱（FIFO 串行） */
+  flushPeer(peer: string, forceNow = false): void {
+    if (this.stopped || this.db.isClosed) return;
+    const key = peer.trim();
+    if (!key) return;
+    if (forceNow) {
+      const existingTimer = this.retryTimers.get(key);
+      if (existingTimer) {
+        clearTimeout(existingTimer);
+        this.retryTimers.delete(key);
+      }
+    }
+    if (this.sendingPeers.has(key)) {
+      if (forceNow) this.pendingForceFlush.add(key);
+      return;
+    }
+    void this.runPeerWorker(key, forceNow);
+  }
+
+  /** 等待当前已入队的收件分发全部完成（测试用） */
+  async drainDispatch(): Promise<void> {
+    if (this.stopped || this.db.isClosed) return;
+    await this.dispatchLoop();
+  }
+
+  private scheduleDispatch(): void {
+    if (this.stopped || this.db.isClosed) return;
+    if (this.dispatching) {
+      this.dispatchQueued = true;
+      return;
+    }
+    queueMicrotask(() => {
+      void this.dispatchLoop();
+    });
+  }
+
+  private async dispatchLoop(): Promise<void> {
+    if (this.dispatching || this.stopped || this.db.isClosed) return;
+    this.dispatching = true;
+    try {
+      do {
+        this.dispatchQueued = false;
+        const rows = this.db.listUnprocessedMailIn();
+        for (const row of rows) {
+          if (this.stopped || this.db.isClosed) return;
+          const handler = this.handlers.get(row.type);
+          if (!handler) continue;
+          let payload: Record<string, unknown> = {};
+          try {
+            const parsed = JSON.parse(row.payload) as unknown;
+            if (isObj(parsed)) payload = parsed;
+          } catch {
+            this.db.markMailInProcessed(row.id, this.now(), '无效的邮件载荷 JSON');
+            continue;
+          }
+          try {
+            await handler(row, payload);
+            if (!this.db.isClosed) {
+              this.db.markMailInProcessed(row.id, this.now(), null);
+            }
+          } catch (e) {
+            if (!this.db.isClosed) {
+              this.db.markMailInProcessed(row.id, this.now(), errMsg(e));
+            }
+          }
+        }
+      } while (this.dispatchQueued && !this.stopped && !this.db.isClosed);
+    } finally {
+      this.dispatching = false;
+    }
+  }
+
+  private scheduleRetry(peer: string, delayMs: number): void {
+    if (this.stopped || this.db.isClosed) return;
+    const prev = this.retryTimers.get(peer);
+    if (prev) clearTimeout(prev);
+    const delay = Math.max(0, delayMs);
+    const timer = setTimeout(() => {
+      this.retryTimers.delete(peer);
+      this.flushPeer(peer, false);
+    }, delay);
+    timer.unref?.();
+    this.retryTimers.set(peer, timer);
+  }
+
+  private async runPeerWorker(peer: string, initialForce: boolean): Promise<void> {
+    if (this.sendingPeers.has(peer)) return;
+    this.sendingPeers.add(peer);
+    let forceNow = initialForce;
+    try {
+      while (!this.stopped && !this.db.isClosed) {
+        const row = this.db.nextPendingMailOutForPeer(peer);
+        if (!row) break;
+
+        const now = this.now();
+        if (!forceNow && row.next_at > now) {
+          this.scheduleRetry(peer, row.next_at - now);
+          break;
+        }
+        forceNow = false;
+
+        const outcome = await this.deliverOne(row);
+        if (this.stopped || this.db.isClosed) break;
+
+        if (outcome.kind === 'acked') {
+          this.db.markMailOutAcked(row.id, this.now());
+          const updated: MailOutRow = { ...row, acked_at: this.now(), last_error: null };
+          for (const fn of this.deliveredListeners) {
+            try {
+              fn(updated);
+            } catch { /* ignore */ }
+          }
+          continue;
+        }
+
+        if (outcome.kind === 'failed') {
+          const failedAt = this.now();
+          this.db.markMailOutFailed(row.id, failedAt, outcome.error);
+          const updated: MailOutRow = { ...row, failed_at: failedAt, last_error: outcome.error };
+          for (const fn of this.failedListeners) {
+            try {
+              fn(updated, outcome.error);
+            } catch { /* ignore */ }
+          }
+          continue;
+        }
+
+        // retryable: 保持 FIFO 顺序，当前队头未确认前不发后续邮件
+        const attempts = row.attempts + 1;
+        const delay = this.backoffMs[Math.min(attempts - 1, this.backoffMs.length - 1)] ?? 60_000;
+        const nextAt = this.now() + delay;
+        this.db.markMailOutRetry(row.id, attempts, nextAt, outcome.error);
+        if (this.pendingForceFlush.delete(peer)) {
+          forceNow = true;
+          continue;
+        }
+        this.scheduleRetry(peer, delay);
+        break;
+      }
+    } finally {
+      this.sendingPeers.delete(peer);
+      if (this.pendingForceFlush.delete(peer) && !this.stopped && !this.db.isClosed) {
+        this.flushPeer(peer, true);
+      }
+    }
+  }
+
+  private async deliverOne(
+    row: MailOutRow,
+  ): Promise<{ kind: 'acked' } | { kind: 'failed'; error: string } | { kind: 'retry'; error: string }> {
+    const target = this.peers.resolve(row.peer);
+    if (!target?.url) {
+      return { kind: 'retry', error: `机器 ${row.peer} 离线或未发现` };
+    }
+    const baseUrl = target.url.replace(/\/+$/, '');
+    let payloadObj: Record<string, unknown> = {};
+    try {
+      const parsed = JSON.parse(row.payload) as unknown;
+      if (isObj(parsed)) payloadObj = parsed;
+    } catch { /* empty */ }
+
+    const envelope: MailEnvelope = {
+      id: row.id,
+      from: this.peers.selfName(),
+      type: row.type,
+      taskId: row.task_id,
+      turn: row.turn,
+      payload: payloadObj,
+      createdAt: row.created_at,
+    };
+
+    try {
+      const res = await this.fetchFn(`${baseUrl}/api/collab/mail`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(envelope),
+        signal: AbortSignal.timeout(this.sendTimeoutMs),
+      });
+      if (res.status === 404) {
+        return { kind: 'failed', error: MAIL_OLD_VERSION_ERROR };
+      }
+      if (res.ok) {
+        return { kind: 'acked' };
+      }
+      return { kind: 'retry', error: `HTTP ${res.status}` };
+    } catch (e) {
+      return { kind: 'retry', error: errMsg(e) };
+    }
+  }
+}

@@ -30,7 +30,7 @@ export function localIPv4s(ifaces: NodeJS.Dict<os.NetworkInterfaceInfo[]> = os.n
 export const TAILSCALE_MODE = 'tailscale';
 
 /** 去掉 IPv4 映射前缀（::ffff:100.1.2.3 -> 100.1.2.3）。 */
-function plainAddr(a: string): string {
+export function plainAddr(a: string): string {
   return a.startsWith('::ffff:') ? a.slice(7) : a;
 }
 
