@@ -3,6 +3,7 @@ import type {
   AgyAccountList, BrowserHistoryItem, BrowserMarks, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateAccountGroup, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, AccountMode, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, LedgerBackend, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechSettingsPatch, SpeechSettingsView, SpeechStatus, SpeechTestOptions, SpeechTestResult, SpeechUsageKind, SpeechUsageView, SubagentConfig, SubagentMode, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, UsageInfo, VideoSettings, VideoStatus, Workspace,
   EvolveApplyInput, EvolveChange, EvolveIssue, EvolveIssueList, EvolveListResult, EvolveReportInput, IssueLayer, IssueStatus, MonitorStats, NetworkFixPrompt, NetworkStatus,
   TailnetAuthKey, TailnetAuthKeyInput, TailnetCredInfo, TailnetCredInput, TailnetDeviceList, TailnetOpResult, TailnetOverview, TailnetPruneResult, TransferRecord, TransferState, TransferTarget,
+  DesignApplyResult, DesignCheckResult, DesignData, DesignOverview, DesignPutResult,
 } from '@cosyee/shared';
 import { localPathHref } from '@cosyee/shared';
 import type {
@@ -655,6 +656,19 @@ export const api = {
   transferSettings: (patch: { receiveDir?: string; autoReceive?: boolean }) => req<TransferState>('POST', '/api/transfer/settings', patch),
   transferOpen: (id?: string) => req<{ ok: true }>('POST', '/api/transfer/open', id ? { id } : {}),
   transferClear: () => req<{ ok: true }>('POST', '/api/transfer/clear'),
+  /** 设计规范（design/）：读取总览 / 写入设计 / 删除设计 / 应用切换 / 校验巡检 / 初始化 */
+  designOverview: (session: string, cwd?: string) =>
+    req<DesignOverview>('GET', `/api/design?${q({ session, ...(cwd ? { cwd } : {}) })}`),
+  designPut: (session: string, id: string, design: DesignData, cwd?: string) =>
+    req<DesignPutResult>('PUT', `/api/design/${encodeURIComponent(id)}`, { session, ...(cwd ? { cwd } : {}), design }),
+  designDelete: (session: string, id: string, cwd?: string) =>
+    req<{ ok: true }>('DELETE', `/api/design/${encodeURIComponent(id)}?${q({ session, ...(cwd ? { cwd } : {}) })}`),
+  designApply: (session: string, id: string, cwd?: string) =>
+    req<DesignApplyResult>('POST', '/api/design/apply', { session, ...(cwd ? { cwd } : {}), id }),
+  designCheck: (session: string, cwd?: string) =>
+    req<DesignCheckResult>('POST', '/api/design/check', { session, ...(cwd ? { cwd } : {}) }),
+  designInit: (session: string, cwd?: string) =>
+    req<DesignOverview>('POST', '/api/design/init', { session, ...(cwd ? { cwd } : {}) }),
 };
 
 // ───────────── WebSocket ─────────────

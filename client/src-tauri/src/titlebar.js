@@ -228,6 +228,7 @@
     checkin: '<rect x="3.75" y="5.25" width="16.5" height="15" rx="2.7"/><path d="M8.25 3.15v3.75M15.75 3.15v3.75M3.75 10.5h16.5"/><path d="M8.7 15.3l2.25 2.25 4.35-4.5"/>',
     tailnet: '<g fill="currentColor" stroke="none"><circle cx="4.5" cy="4.5" r="2.78" fill-opacity=".32"/><circle cx="12" cy="4.5" r="2.78" fill-opacity=".32"/><circle cx="19.5" cy="4.5" r="2.78" fill-opacity=".32"/><circle cx="4.5" cy="12" r="2.78" fill-opacity="1"/><circle cx="12" cy="12" r="2.78" fill-opacity="1"/><circle cx="19.5" cy="12" r="2.78" fill-opacity="1"/><circle cx="4.5" cy="19.5" r="2.78" fill-opacity=".32"/><circle cx="12" cy="19.5" r="2.78" fill-opacity="1"/><circle cx="19.5" cy="19.5" r="2.78" fill-opacity=".32"/></g>',
     transfer: '<path d="M7.5 19.5v-15M3.9 8.1 7.5 4.5l3.6 3.6"/><path d="M16.5 4.5v15M12.9 15.9l3.6 3.6 3.6-3.6"/>',
+    palette: '<path d="M12 3.3a8.7 8.7 0 1 0 0 17.4h1.2a2.1 2.1 0 0 0 2.1-2.1c0-.6-.2-1.1-.6-1.5a2 2 0 0 1 1.5-3.2h1.6A2.9 2.9 0 0 0 20.7 11c0-4.4-3.9-7.7-8.7-7.7z"/><circle cx="8.1" cy="9.9" r="1.05" fill="currentColor" stroke="none"/><circle cx="12" cy="7.65" r="1.05" fill="currentColor" stroke="none"/><circle cx="15.9" cy="9.9" r="1.05" fill="currentColor" stroke="none"/><circle cx="8.25" cy="14.4" r="1.05" fill="currentColor" stroke="none"/>',
     toolbox: '<rect x="3.3" y="7.8" width="17.4" height="12" rx="2.4"/><path d="M9 7.8V5.7a1.5 1.5 0 0 1 1.5-1.5h3a1.5 1.5 0 0 1 1.5 1.5v2.1"/><path d="M3.3 12.9h6.6M14.1 12.9h6.6"/><rect x="9.9" y="11.4" width="4.2" height="3" rx=".9"/>'
   };
   function icon(name) {
@@ -400,6 +401,7 @@
         + '<button class="ib" id="k" aria-label="每日签到" aria-pressed="false" title="每日签到" hidden>' + icon('checkin') + '<span class="dot" hidden></span></button>'
         + '<button class="ib" id="n" aria-label="Tailscale" aria-pressed="false" title="Tailscale" hidden>' + icon('tailnet') + '</button>'
         + '<button class="ib" id="f" aria-label="文件传输" aria-pressed="false" title="文件传输" hidden>' + icon('transfer') + '</button>'
+        + '<button class="ib" id="d" aria-label="设计系统" aria-pressed="false" title="设计系统" hidden>' + icon('palette') + '</button>'
         + '<button class="ib" id="x" aria-label="工具箱" aria-pressed="false" aria-haspopup="menu" aria-expanded="false" title="工具箱">' + icon('toolbox') + '<span class="dot" hidden></span></button>'
         + '</div>';
     }
@@ -460,8 +462,8 @@
     }
     var checkinBtn = root.getElementById('k');
     var toolboxBtn = root.getElementById('x');
-    // Tailscale（n）与文件传输（f）：点按派发事件，页面回报打开状态
-    var extraBtns = { tailnet: root.getElementById('n'), files: root.getElementById('f') };
+    // Tailscale（n）、文件传输（f）与设计系统（d）：点按派发事件，页面回报打开状态
+    var extraBtns = { tailnet: root.getElementById('n'), files: root.getElementById('f'), design: root.getElementById('d') };
     Object.keys(extraBtns).forEach(function (id) {
       var btn = extraBtns[id];
       if (!btn) return;
@@ -492,6 +494,7 @@
           if (checkinBtn) checkinBtn.hidden = !p.checkin;
           if (extraBtns.tailnet) extraBtns.tailnet.hidden = !p.tailnet;
           if (extraBtns.files) extraBtns.files.hidden = !p.files;
+          if (extraBtns.design) extraBtns.design.hidden = !p.design;
         }
         var hasDot = !!d.checkinDot;
         var checkinInTop = !!(p && p.checkin);

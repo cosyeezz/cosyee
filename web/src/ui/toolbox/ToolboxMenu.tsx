@@ -37,6 +37,7 @@ const TOOLS: ToolDef[] = [
   { id: 'tailnet', name: 'Tailscale', icon: 'tailnet' },
   { id: 'speech', name: '语音用量', icon: 'waveform' },
   { id: 'files', name: '文件传输', icon: 'transfer' },
+  { id: 'design', name: '设计系统', icon: 'palette' },
 ];
 
 export function ToolboxMenu({

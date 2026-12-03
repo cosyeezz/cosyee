@@ -74,6 +74,7 @@ const CheckinPanel = lazy(() => import('../ui/checkin/CheckinPanel'));
 const TailnetPanel = lazy(() => import('../ui/tailnet/TailnetPanel'));
 const SpeechUsagePanel = lazy(() => import('../ui/speech/SpeechUsagePanel'));
 const FilesPanel = lazy(() => import('../ui/transfer/FilesPanel'));
+const DesignSystemPanel = lazy(() => import('../ui/designSystem/DesignSystemPanel'));
 import type { EntityTarget } from '../ui/preview/EntityPreview';
 const EntityPreview = lazy(() => import('../ui/preview/EntityPreview').then((m) => ({ default: m.EntityPreview })));
 import { Composer, type ComposerHandle } from '../ui/composer/Composer';
@@ -331,6 +332,9 @@ export function MainApp() {
   const [filesOpen, setFilesOpen] = useState(false);
   const [filesLoaded, setFilesLoaded] = useState(false);
 
+  const [designOpen, setDesignOpen] = useState(false);
+  const [designLoaded, setDesignLoaded] = useState(false);
+
   const [toolboxOpen, setToolboxOpen] = useState(false);
   const [toolPlacement, setToolInTopbar] = useToolboxPlacement();
   const checkinDot = hasPendingAutoCheckin(checkinOverview);
@@ -344,6 +348,7 @@ export function MainApp() {
         setCheckinOpen(false);
         setTailnetOpen(false);
         setFilesOpen(false);
+        setDesignOpen(false);
       }
       return next;
     });
@@ -359,6 +364,7 @@ export function MainApp() {
         setTwoFaOpen(false);
         setTailnetOpen(false);
         setFilesOpen(false);
+        setDesignOpen(false);
       }
       return next;
     });
@@ -374,6 +380,7 @@ export function MainApp() {
         setTwoFaOpen(false);
         setCheckinOpen(false);
         setFilesOpen(false);
+        setDesignOpen(false);
       }
       return next;
     });
@@ -394,6 +401,7 @@ export function MainApp() {
         setCheckinOpen(false);
         setTailnetOpen(false);
         setFilesOpen(false);
+        setDesignOpen(false);
       }
       return next;
     });
@@ -435,6 +443,7 @@ export function MainApp() {
         setTwoFaOpen(false);
         setCheckinOpen(false);
         setTailnetOpen(false);
+        setDesignOpen(false);
       }
       return next;
     });
@@ -447,7 +456,25 @@ export function MainApp() {
     setTwoFaOpen(false);
     setCheckinOpen(false);
     setTailnetOpen(false);
+    setDesignOpen(false);
   }, []);
+
+  const toggleDesign = useCallback(() => {
+    setDesignLoaded(true);
+    setDesignOpen((o) => {
+      const next = !o;
+      if (next) {
+        setToolboxOpen(false);
+        setTwoFaOpen(false);
+        setCheckinOpen(false);
+        setTailnetOpen(false);
+        setSpeechUsageOpen(false);
+        setFilesOpen(false);
+      }
+      return next;
+    });
+  }, []);
+  const closeDesign = useCallback(() => setDesignOpen(false), []);
 
   const toggleToolbox = useCallback(() => {
     setToolboxOpen((o) => !o);
@@ -468,9 +495,11 @@ export function MainApp() {
         toggleSpeechUsage();
       } else if (id === 'files') {
         toggleFiles();
+      } else if (id === 'design') {
+        toggleDesign();
       }
     },
-    [toggleTwoFa, toggleCheckin, toggleTailnet, toggleSpeechUsage, toggleFiles],
+    [toggleTwoFa, toggleCheckin, toggleTailnet, toggleSpeechUsage, toggleFiles, toggleDesign],
   );
 
   // 启动空闲后静默拉一次签到缓存状态，用于顶栏 / 工具箱上的未签警告点（不占首屏关键路径）
@@ -491,6 +520,7 @@ export function MainApp() {
     window.addEventListener('cosyee:checkin', toggleCheckin);
     window.addEventListener('cosyee:tailnet', toggleTailnet);
     window.addEventListener('cosyee:files', toggleFiles);
+    window.addEventListener('cosyee:design', toggleDesign);
     window.addEventListener('cosyee:toolbox', toggleToolbox);
     const stopCompat = installTitlebarTwoFaCompat(setHasTitlebar, () => twoFaOpenRef.current);
     return () => {
@@ -498,10 +528,11 @@ export function MainApp() {
       window.removeEventListener('cosyee:checkin', toggleCheckin);
       window.removeEventListener('cosyee:tailnet', toggleTailnet);
       window.removeEventListener('cosyee:files', toggleFiles);
+      window.removeEventListener('cosyee:design', toggleDesign);
       window.removeEventListener('cosyee:toolbox', toggleToolbox);
       stopCompat();
     };
-  }, [toggleTwoFa, toggleCheckin, toggleTailnet, toggleFiles, toggleToolbox]);
+  }, [toggleTwoFa, toggleCheckin, toggleTailnet, toggleFiles, toggleDesign, toggleToolbox]);
   useEffect(() => {
     syncInjectedTitlebarState(twoFaOpen);
     window.dispatchEvent(new CustomEvent('cosyee:2fa-state', { detail: { open: twoFaOpen } }));
@@ -515,6 +546,9 @@ export function MainApp() {
   useEffect(() => {
     window.dispatchEvent(new CustomEvent('cosyee:files-state', { detail: { open: filesOpen } }));
   }, [filesOpen]);
+  useEffect(() => {
+    window.dispatchEvent(new CustomEvent('cosyee:design-state', { detail: { open: designOpen } }));
+  }, [designOpen]);
   useEffect(() => {
     const detail = { open: toolboxOpen, placement: toolPlacement, checkinDot };
     (window as { __cosyeeToolboxState?: typeof detail }).__cosyeeToolboxState = detail;
@@ -2385,6 +2419,19 @@ export function MainApp() {
                 <Icon name="transfer" size={18} />
               </button>
             )}
+            {toolPlacement.design && (
+              <button
+                type="button"
+                className="cz-shell__expand"
+                data-design-trigger=""
+                onClick={toggleDesign}
+                title="设计系统"
+                aria-label="设计系统"
+                aria-pressed={designOpen}
+              >
+                <Icon name="palette" size={18} />
+              </button>
+            )}
             <button
               type="button"
               className="cz-shell__expand"
@@ -2592,7 +2639,7 @@ export function MainApp() {
         onToggleTopbar={setToolInTopbar}
         onSelectTool={handleSelectToolboxTool}
         checkinDot={checkinDot}
-        activeTool={filesOpen ? 'files' : speechUsageOpen ? 'speech' : tailnetOpen ? 'tailnet' : checkinOpen ? 'checkin' : twoFaOpen ? 'twofa' : browserShown ? 'browser' : null}
+        activeTool={designOpen ? 'design' : filesOpen ? 'files' : speechUsageOpen ? 'speech' : tailnetOpen ? 'tailnet' : checkinOpen ? 'checkin' : twoFaOpen ? 'twofa' : browserShown ? 'browser' : null}
       />
       {twoFaLoaded && (
         <Suspense fallback={null}>
@@ -2622,6 +2669,17 @@ export function MainApp() {
       {filesLoaded && (
         <Suspense fallback={null}>
           <FilesPanel open={filesOpen} onClose={closeFiles} />
+        </Suspense>
+      )}
+      {designLoaded && (
+        <Suspense fallback={null}>
+          <DesignSystemPanel
+            open={designOpen}
+            onClose={closeDesign}
+            sessionId={sel?.id ?? ''}
+            cwd={selCwd ?? undefined}
+            onGenerate={startInNewSession}
+          />
         </Suspense>
       )}
       <TransferNotice suppressed={filesOpen} onOpen={openFiles} />

@@ -55,6 +55,7 @@ import { TailnetApiError, type TailnetApi } from './tailnet/api.js';
 import { ManageCallError, type TailnetNodes } from './tailnet/nodes.js';
 import type { TransferService } from './tailnet/transfer.js';
 import { COMPACT_WINDOW_MAX, COMPACT_WINDOW_MIN, HttpError, SKILL_NAME_RE, TOOL_NAME_RE, AGENT_NAME_RE, parseSubagents, sanitizeCompactWindow } from './workspaces.js';
+import { DesignApplyError, designApply, designCheck, designDelete, designInit, designOverview, designPut } from './uiDesign/designApi.js';
 
 export const BODY_LIMIT = 1024 * 1024;
 
@@ -822,6 +823,53 @@ export function createHandler(deps: HttpDeps) {
     } catch (e) {
       if (e instanceof SpeechNotReady) throw new HttpError(409, e.message);
       throw e;
+    }
+    throw new HttpError(404, '未找到');
+  }
+
+  async function designRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string, q: URLSearchParams): Promise<void> {
+    if (method === 'GET' && p === '/api/design') {
+      const root = await sessionCwd(q.get('session'), q.get('cwd'));
+      return sendJson(res, 200, designOverview(root));
+    }
+    if (method === 'POST' && p === '/api/design/apply') {
+      const body = await readJson(req);
+      const root = await sessionCwd(body.session, body.cwd);
+      if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
+      try {
+        return sendJson(res, 200, await designApply(root, body.id));
+      } catch (e) {
+        if (e instanceof DesignApplyError) return sendJson(res, e.status, { error: e.message, errors: e.errors });
+        throw e;
+      }
+    }
+    if (method === 'POST' && p === '/api/design/check') {
+      const body = await readJson(req);
+      const root = await sessionCwd(body.session, body.cwd);
+      return sendJson(res, 200, await designCheck(root));
+    }
+    if (method === 'POST' && p === '/api/design/init') {
+      const body = await readJson(req);
+      const root = await sessionCwd(body.session, body.cwd);
+      return sendJson(res, 200, await designInit(root));
+    }
+    const m = /^\/api\/design\/([^/]+)$/.exec(p);
+    if (m) {
+      let id: string;
+      try {
+        id = decodeURIComponent(m[1]!);
+      } catch {
+        throw new HttpError(400, '设计 id 不合法');
+      }
+      if (method === 'PUT') {
+        const body = await readJson(req);
+        const root = await sessionCwd(body.session, body.cwd);
+        return sendJson(res, 200, await designPut(root, id, body.design));
+      }
+      if (method === 'DELETE') {
+        const root = await sessionCwd(q.get('session'), q.get('cwd'));
+        return sendJson(res, 200, designDelete(root, id));
+      }
     }
     throw new HttpError(404, '未找到');
   }
@@ -1647,6 +1695,7 @@ export function createHandler(deps: HttpDeps) {
 
     if (p.startsWith('/api/tailnet/') || p === '/api/toolkit/agent/tailnet-cred') return tailnetRoutes(req, res, method, p, q);
     if (p.startsWith('/api/transfer/')) return transferRoutes(req, res, method, p, q);
+    if (p === '/api/design' || p.startsWith('/api/design/')) return designRoutes(req, res, method, p, q);
 
     if (PACK_AGENT_PREFIXES.some((prefix) => p.startsWith(prefix))) {
       const r = await packRoutes({ method, pathname: p, query: q, body: () => readJson(req) });

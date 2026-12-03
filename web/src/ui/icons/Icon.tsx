@@ -59,8 +59,8 @@ export type IconName =
   | 'pause'
   // 顶栏工具箱与每日签到
   | 'toolbox' | 'checkin'
-  // 工具箱：Tailscale 节点管理、文件传输
-  | 'tailnet' | 'transfer'
+  // 工具箱：Tailscale 节点管理、文件传输、设计系统
+  | 'tailnet' | 'transfer' | 'palette'
   // 顶栏：语音用量（声波）
   | 'waveform'
   // 自我优化：解决 bug、修复提交
@@ -230,6 +230,16 @@ const SIMPLE: Record<string, JSX.Element> = {
     <>
       <path d="M5 13V3M2.6 5.4L5 3l2.4 2.4" />
       <path d="M11 3v10M8.6 10.6L11 13l2.4-2.4" />
+    </>
+  ),
+  // 调色板：设计系统
+  palette: (
+    <>
+      <path d="M8 2.2a5.8 5.8 0 1 0 0 11.6h.8a1.4 1.4 0 0 0 1.4-1.4c0-.4-.15-.7-.4-1a1.3 1.3 0 0 1 1-2.1h1.1A1.9 1.9 0 0 0 13.8 7.4C13.8 4.4 11.2 2.2 8 2.2z" />
+      <circle cx="5.4" cy="6.6" r=".7" fill="currentColor" stroke="none" />
+      <circle cx="8" cy="5.1" r=".7" fill="currentColor" stroke="none" />
+      <circle cx="10.6" cy="6.6" r=".7" fill="currentColor" stroke="none" />
+      <circle cx="5.5" cy="9.6" r=".7" fill="currentColor" stroke="none" />
     </>
   ),
   trash: (

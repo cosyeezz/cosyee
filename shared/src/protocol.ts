@@ -1834,6 +1834,12 @@ export interface UsageInfo {
 //                                             与终端 /mcp 里的启用 / 禁用相同：按项目写进 ~/.claude.json）
 // GET  /api/context/:id                     → ContextUsage | null   最近一次采集的上下文数据
 // POST /api/context/:id/refresh             → ContextUsage | null   立即重新采集
+// GET  /api/design?session=&cwd=            → DesignOverview   读取项目根目录 design/ 规范与设计列表（不存在时 exists=false）
+// PUT  /api/design/:id {session,cwd?,design} → DesignPutResult   写入 design/designs/<id>.json 并校验（design.id 必须等于 :id）
+// DELETE /api/design/:id?session=&cwd=      → { ok: true }   删除设计文件；当前启用的设计返回 409
+// POST /api/design/apply {session,cwd?,id}  → DesignApplyResult   切换 active.json 并跑 spec gen；gen 失败回滚并 400（带 errors）
+// POST /api/design/check {session,cwd?}     → DesignCheckResult   跑 spec validate 与 spec lint --baseline（补上 baselineTotal）
+// POST /api/design/init {session,cwd?}      → DesignOverview   design/ 不存在时跑 spec init；已存在 409
 
 export interface Bootstrap {
   version: string;
@@ -2577,4 +2583,122 @@ export interface TailnetAuthKey {
   preauthorized: boolean;
   /** 加入 tailnet 的命令（tailscale up --auth-key=...） */
   command: string;
+}
+
+// ───────────── 设计规范（design/）：规范与设计方案读写、切换、校验与巡检 ─────────────
+
+/** design/ui-spec.json 原样对象 */
+export type DesignSpec = Record<string, unknown>;
+
+/** design/designs/<id>.json 原样对象（保证含 id） */
+export interface DesignData {
+  id: string;
+  name?: string;
+  desc?: string;
+  palette?: Record<string, Record<string, string>>;
+  scales?: Record<string, Record<string, string>>;
+  recipes?: Record<string, unknown>;
+  passthrough?: Record<string, Record<string, string>>;
+  [key: string]: unknown;
+}
+
+/** GET /api/design?session=&cwd= 返回 */
+export interface DesignOverview {
+  root: string;
+  exists: boolean;
+  activeId: string | null;
+  spec: DesignSpec | null;
+  designs: DesignData[];
+  tokensOut?: string;
+}
+
+/** spec validate 单条对比度不达标项 */
+export interface DesignContrastFail {
+  fg: string;
+  bg: string;
+  mode: string;
+  ratio: number;
+  min: number;
+}
+
+/** spec validate 单个设计的校验结果 */
+export interface DesignValidationItem {
+  id: string;
+  file: string;
+  ok: boolean;
+  errors: string[];
+  warnings: string[];
+  contrastFails: DesignContrastFail[];
+}
+
+/** spec validate 完整输出 */
+export interface DesignValidateResult {
+  ok: boolean;
+  spec: string;
+  active: string | null;
+  errors: string[];
+  designs: DesignValidationItem[];
+}
+
+/** PUT /api/design/:id 返回 */
+export interface DesignPutResult {
+  design: DesignData;
+  validation: DesignValidationItem;
+}
+
+/** spec gen 产出的单个文件记录 */
+export interface DesignGenFile {
+  path: string;
+  changed: boolean;
+}
+
+/** POST /api/design/apply 返回 */
+export interface DesignApplyResult {
+  activeId: string;
+  prevId: string | null;
+  files: DesignGenFile[];
+  warnings?: string[];
+}
+
+/** spec lint 单条违规记录 */
+export interface DesignLintIssue {
+  file: string;
+  line: number;
+  rule: string;
+  msg: string;
+  fix: string;
+}
+
+/** spec lint --baseline 新增违规项 */
+export interface DesignLintBaselineIncrease {
+  rule: string;
+  file: string;
+  base: number;
+  now: number;
+}
+
+/** spec lint --baseline 对比结果 */
+export interface DesignLintBaseline {
+  file: string;
+  ok: boolean;
+  increased: DesignLintBaselineIncrease[];
+  decreased: number;
+}
+
+/** spec lint --baseline 输出（designApi 从 design/baseline.json 求和补上 baselineTotal） */
+export interface DesignLintResult {
+  total: number;
+  files: number;
+  byRule: Record<string, number>;
+  byFile: Record<string, number>;
+  issues: DesignLintIssue[];
+  truncated?: number;
+  baseline?: DesignLintBaseline;
+  baselineTotal: number;
+}
+
+/** POST /api/design/check 返回 */
+export interface DesignCheckResult {
+  validate: DesignValidateResult;
+  lint: DesignLintResult;
 }

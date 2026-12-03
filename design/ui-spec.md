@@ -1,6 +1,6 @@
 # 界面规范（生成文件，改 design/ui-spec.json 后执行 spec gen）
 
-当前设计：暖石墨（stone）；可选设计：stone
+当前设计：暖石墨（stone）；可选设计：mist, paper, stone
 
 写界面只用下列角色变量、阶梯和组件；需要的东西这里没有时，先补规范再用，不在业务代码里自造。
 

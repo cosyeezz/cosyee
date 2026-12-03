@@ -1,3 +1,4 @@
+export { Badge, type BadgeProps, type BadgeVariant } from './Badge';
 export { Button, type ButtonProps, type ButtonVariant, type ButtonSize } from './Button';
 export {
   IconButton,
@@ -46,3 +47,4 @@ export { GhostButton, type GhostButtonProps } from './GhostButton';
 export { MeterBar, type MeterBarProps, type MeterSegment } from './MeterBar';
 export { SettingRow, type SettingRowProps } from './SettingRow';
 export { StatusDot, type StatusDotProps, type StatusDotTone } from './StatusDot';
+export { Toast, type ToastProps, type ToastVariant } from './Toast';
