@@ -3581,9 +3581,10 @@ export class Manager {
 
   /**
    * 计划审批卡片的「新会话执行」：中断原会话（拒掉这个 ExitPlanMode），在同一工作区新建一个 auto 会话，
-   * 首条消息是计划全文 + 计划文件路径 + 原会话记录路径。原会话保持计划模式、配置不动；新会话沿用原账号。
+   * 首条消息是计划全文 + 计划文件路径 + 原会话记录路径。原会话保持计划模式、配置不动；
+   * 新会话默认沿用原账号，传 opts.account 时固定（pin）到该账号。
    */
-  async planHandoff(id: string, promptId: string): Promise<{ sessionId: string; cwd: string }> {
+  async planHandoff(id: string, promptId: string, opts: { account?: string } = {}): Promise<{ sessionId: string; cwd: string }> {
     const r = this.runners.get(id);
     const livePrompt = r?.promptItems().find((p) => p.id === promptId);
     let prompt: PendingPrompt | null = livePrompt ?? null;
@@ -3624,6 +3625,12 @@ export class Manager {
     const baseCfg = this.configs?.get(id) ?? r?.config ?? { model: 'sonnet', effort: 'medium' };
     const { permissionMode: _pm, ...base } = baseCfg;
     const config: SessionConfig = base;
+    // 指定账号：在改动任何状态之前校验，失败时原会话不受影响
+    if (opts.account !== undefined) {
+      if (!this.accounts) throw new HttpError(400, '多账号未启用');
+      const check = this.accounts.validateTarget?.(opts.account);
+      if (check && !check.ok) throw new HttpError(check.code, check.error);
+    }
     const newId = randomUUID();
     this.plans?.upsert(id, {
       promptId,
@@ -3648,8 +3655,13 @@ export class Manager {
       r!.interrupt();
     }
 
-    const srcAccountId = r?.accountId ?? this.accounts?.resolve?.(id)?.id ?? null;
-    if (this.accounts && srcAccountId) this.accounts.bind(newId, srcAccountId);
+    if (this.accounts && opts.account !== undefined) {
+      this.accounts.setPin?.(newId, opts.account, 'pin');
+      this.accounts.bind(newId, opts.account);
+    } else {
+      const srcAccountId = r?.accountId ?? this.accounts?.resolve?.(id)?.id ?? null;
+      if (this.accounts && srcAccountId) this.accounts.bind(newId, srcAccountId);
+    }
     const text = planHandoffMessage({ plan, planFilePath: prompt.planFilePath, transcript });
     this.sendInternal(newId, cwd, text, config, { isNew: true, msgId: randomUUID() });
     this.cwdOf.set(newId, cwd);

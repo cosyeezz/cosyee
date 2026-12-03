@@ -1304,10 +1304,10 @@ export function MainApp() {
     promptRepliesRef.current!.send(sel.id, id, reply);
   }, [sel]);
 
-  /** 计划审批卡「新会话执行」：服务端中断原会话并以计划为首条消息新开会话，这里切过去订阅它的实时流 */
-  const onPlanHandoff = useCallback(async (promptId: string) => {
+  /** 计划审批卡「新会话执行」：服务端中断原会话并以计划为首条消息新开会话，这里切过去订阅它的实时流；account = 新会话固定到该账号 */
+  const onPlanHandoff = useCallback(async (promptId: string, account?: string) => {
     if (!sel) return;
-    const { sessionId, cwd: dir } = await api.planHandoff(sel.id, promptId);
+    const { sessionId, cwd: dir } = await api.planHandoff(sel.id, promptId, account);
     const c: SessionConfig = { ...config, permissionMode: 'auto' };
     configs.current.set(sessionId, c);
     // 首条消息已由服务端发出：按「草稿发出首条消息后」的状态切过去（记录可能还没落盘，不拉历史，靠订阅的 replay）
@@ -1317,6 +1317,13 @@ export function MainApp() {
     setOpenSub(null);
     setConfig(c);
   }, [sel, config]);
+
+  /** 计划审批卡「换账号执行 → 当前窗口」：等本会话切到 account 并固定（旧进程已关），再批准计划，走 stale 批准路径用新账号续接 */
+  const onPlanSwitchApprove = useCallback(async (promptId: string, account: string) => {
+    if (!sel) return;
+    await api.switchSessionAccount(sel.id, account, 'pin', false, true);
+    onPromptReply(promptId, { kind: 'approve' });
+  }, [sel, onPromptReply]);
 
   const onRename = useCallback((title: string) => {
     if (!sel) return;
@@ -2342,6 +2349,8 @@ export function MainApp() {
               items={view?.prompts ?? NO_PROMPTS}
               onReply={onPromptReply}
               onHandoff={onPlanHandoff}
+              accountMenu={acctUi.planAccounts}
+              onSwitchApprove={onPlanSwitchApprove}
             />
           </Suspense>
         )}

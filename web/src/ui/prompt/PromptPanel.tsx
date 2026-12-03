@@ -4,6 +4,8 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import type { AskQuestion, PendingPrompt, PromptReply } from '@cosyee/shared';
 import { Markdown } from '../flow/Markdown';
+import { Menu, type MenuEntry } from '../menus/Menu';
+import { QuotaLabel } from '../sidebar/SessionRowMenu';
 import { leavingProps, usePresence } from '../motion/usePresence';
 import './PromptPanel.css';
 
@@ -12,13 +14,24 @@ export interface PromptPanelProps {
   items: PendingPrompt[];
   /** 回应其中一个（id = PendingPrompt.id） */
   onReply: (id: string, reply: PromptReply) => void;
-  /** 计划卡「新会话执行」（id = PendingPrompt.id）；不传则不显示该按钮。失败时 reject，卡片内显示原因 */
-  onHandoff?: (id: string) => Promise<void>;
+  /** 计划卡「新会话执行」（id = PendingPrompt.id；account = 换账号执行时新会话固定的账号）；不传则不显示该按钮。失败时 reject，卡片内显示原因 */
+  onHandoff?: (id: string, account?: string) => Promise<void>;
+  /** 计划卡「换账号执行 ▾」可选的账号（不含当前会话的账号）；不传则不显示该按钮 */
+  accountMenu?: PlanAccountMenu;
+  /** 换账号执行 → 当前窗口：本会话切到 account 并固定，然后批准计划。失败时 reject */
+  onSwitchApprove?: (id: string, account: string) => Promise<void>;
+}
+
+/** 计划卡「换账号执行」菜单的数据 */
+export interface PlanAccountMenu {
+  options: { id: string; label: string; remainPct: number | null; disabled: boolean; note?: string }[];
+  /** 菜单打开时调用（刷新各账号额度） */
+  onOpen: () => void;
 }
 
 const noop = () => {};
 
-export function PromptPanel({ items, onReply, onHandoff }: PromptPanelProps) {
+export function PromptPanel({ items, onReply, onHandoff, accountMenu, onSwitchApprove }: PromptPanelProps) {
   const ref = useRef<HTMLElement>(null);
   // 退场期间 items 已经空了：继续显示最后一份
   const last = useRef(items);
@@ -38,6 +51,8 @@ export function PromptPanel({ items, onReply, onHandoff }: PromptPanelProps) {
   // 退场中不再接受回应（数字键快捷键是全局监听的）
   const reply = leaving ? noop : onReply;
   const handoff = leaving || !onHandoff ? undefined : onHandoff;
+  const switchApprove = leaving || !onSwitchApprove ? undefined : onSwitchApprove;
+  const acctMenu = leaving ? undefined : accountMenu;
   const cardCls = swap ? ' is-swap' : '';
   return (
     <section
@@ -50,7 +65,7 @@ export function PromptPanel({ items, onReply, onHandoff }: PromptPanelProps) {
       {cur.kind === 'question' ? (
         <QuestionCard key={cur.id} id={cur.id} questions={cur.questions} stale={cur.stale} onReply={reply} cls={cardCls} />
       ) : (
-        <PlanCard key={cur.id} id={cur.id} plan={cur.plan} planFilePath={cur.planFilePath} stale={cur.stale} onReply={reply} onHandoff={handoff} cls={cardCls} />
+        <PlanCard key={cur.id} id={cur.id} plan={cur.plan} planFilePath={cur.planFilePath} stale={cur.stale} onReply={reply} onHandoff={handoff} accountMenu={acctMenu} onSwitchApprove={switchApprove} cls={cardCls} />
       )}
       {more > 0 && <div className="cz-prompt__more">还有 {more} 个待处理</div>}
     </section>
@@ -208,28 +223,63 @@ function QuestionCard({ id, questions, stale, onReply, cls }: { id: string; ques
 
 // ───────────── 计划 ─────────────
 
+interface PlanCardProps {
+  id: string;
+  plan: string;
+  planFilePath?: string;
+  stale?: boolean;
+  onReply: PromptPanelProps['onReply'];
+  onHandoff?: PromptPanelProps['onHandoff'];
+  accountMenu?: PlanAccountMenu;
+  onSwitchApprove?: PromptPanelProps['onSwitchApprove'];
+  cls: string;
+}
+
 // 修改意见不在卡片里填：直接写在下方的主输入框（占位提示「继续完善…」，发送即作为意见回给模型，见 MainApp）
-function PlanCard({ id, plan, planFilePath, stale, onReply, onHandoff, cls }: { id: string; plan: string; planFilePath?: string; stale?: boolean; onReply: PromptPanelProps['onReply']; onHandoff?: PromptPanelProps['onHandoff']; cls: string }) {
-  const [handing, setHanding] = useState(false);
+function PlanCard({ id, plan, planFilePath, stale, onReply, onHandoff, accountMenu, onSwitchApprove, cls }: PlanCardProps) {
+  // 进行中的操作：新会话执行 / 换账号执行；期间所有按钮禁用，被点的按钮转圈
+  const [handing, setHanding] = useState<'handoff' | 'switch' | null>(null);
   const [error, setError] = useState('');
+  const [menuOpen, setMenuOpen] = useState(false);
+  const acctBtn = useRef<HTMLButtonElement>(null);
   const alive = useRef(true);
   useEffect(() => {
     alive.current = true; // StrictMode 下会先卸载再挂载一次
     return () => { alive.current = false; };
   }, []);
-  const handoff = () => {
-    if (!onHandoff || handing) return;
-    setHanding(true);
+  const run = (kind: 'handoff' | 'switch', fail: string, task: () => Promise<void>) => {
+    if (handing) return;
+    setHanding(kind);
     setError('');
-    onHandoff(id).then(
-      () => { if (alive.current) setHanding(false); },
+    task().then(
+      () => { if (alive.current) setHanding(null); },
       (e: unknown) => {
         if (!alive.current) return;
-        setHanding(false);
-        setError(`新会话执行失败：${e instanceof Error ? e.message : String(e)}`);
+        setHanding(null);
+        setError(`${fail}：${e instanceof Error ? e.message : String(e)}`);
       },
     );
   };
+  const handoff = () => { if (onHandoff) run('handoff', '新会话执行失败', () => onHandoff(id)); };
+  const canSwitch = !!accountMenu && accountMenu.options.length > 0 && !!onHandoff && !!onSwitchApprove;
+  const acctItems: MenuEntry[] = canSwitch
+    ? accountMenu!.options.map((o) => ({
+      key: `acct:${o.id}`,
+      label: <QuotaLabel label={o.label} pct={o.remainPct} />,
+      note: o.note,
+      disabled: o.disabled,
+      submenu: [
+        { key: `here:${o.id}`, label: '当前窗口执行', onSelect: () => run('switch', '换账号执行失败', () => onSwitchApprove!(id, o.id)) },
+        { key: `new:${o.id}`, label: '新窗口执行', onSelect: () => run('switch', '换账号执行失败', () => onHandoff!(id, o.id)) },
+      ],
+    }))
+    : [];
+  const toggleMenu = () => {
+    if (handing) return;
+    if (!menuOpen) accountMenu?.onOpen();
+    setMenuOpen((v) => !v);
+  };
+  const busy = handing !== null;
   return (
     <div className={`cz-prompt__card${cls}`}>
       <div className="cz-prompt__title">
@@ -244,20 +294,39 @@ function PlanCard({ id, plan, planFilePath, stale, onReply, onHandoff, cls }: { 
       <div className="cz-prompt__actions">
         <span className="cz-prompt__tip">想改哪里，直接在下方输入框说</span>
         <span className="cz-prompt__btns">
+          {canSwitch && (
+            <button
+              ref={acctBtn}
+              type="button"
+              className={`cz-prompt__btn${handing === 'switch' ? ' is-busy' : ''}`}
+              title="换一个账号执行计划"
+              disabled={busy}
+              aria-busy={handing === 'switch'}
+              aria-haspopup="menu"
+              aria-expanded={menuOpen}
+              onClick={toggleMenu}
+            >
+              {handing === 'switch' && <span className="cz-prompt__spin" aria-hidden="true" />}
+              换账号执行 ▾
+            </button>
+          )}
+          {menuOpen && canSwitch && (
+            <Menu anchor={acctBtn.current} items={acctItems} onClose={() => setMenuOpen(false)} placement="top" align="end" minWidth={240} />
+          )}
           {onHandoff && (
             <button
               type="button"
-              className={`cz-prompt__btn${handing ? ' is-busy' : ''}`}
+              className={`cz-prompt__btn${handing === 'handoff' ? ' is-busy' : ''}`}
               title="在新会话里按计划执行，当前会话保留"
-              disabled={handing}
-              aria-busy={handing}
+              disabled={busy}
+              aria-busy={handing === 'handoff'}
               onClick={handoff}
             >
-              {handing && <span className="cz-prompt__spin" aria-hidden="true" />}
+              {handing === 'handoff' && <span className="cz-prompt__spin" aria-hidden="true" />}
               新会话执行
             </button>
           )}
-          <button type="button" className="cz-prompt__btn cz-prompt__btn--primary" title="批准后切换到自动模式执行" disabled={handing} onClick={() => onReply(id, { kind: 'approve' })}>
+          <button type="button" className="cz-prompt__btn cz-prompt__btn--primary" title="批准后切换到自动模式执行" disabled={busy} onClick={() => onReply(id, { kind: 'approve' })}>
             批准并执行
           </button>
         </span>

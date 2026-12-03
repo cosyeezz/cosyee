@@ -218,12 +218,13 @@ export const api = {
   sessionUsage: (id: string, cwd: string) => req<SessionUsage>('GET', `/api/sessions/${id}/usage?${q({ cwd })}`),
   /** 会话按账号分段的用量与成本（含账号切换事件） */
   sessionUsageByAccount: (id: string) => req<SessionUsageByAccount>('GET', `/api/sessions/${encodeURIComponent(id)}/usage/by-account`),
-  /** 单会话切换执行账号（立即返回 202 pending 或同账号 200；冲突 409 / 不存在 404） */
-  switchSessionAccount: (id: string, account: string, mode: 'once' | 'pin', force = false) =>
+  /** 单会话切换执行账号（立即返回 202 pending 或同账号 200；冲突 409 / 不存在 404）；wait = 等切换完成再返回 200 */
+  switchSessionAccount: (id: string, account: string, mode: 'once' | 'pin', force = false, wait = false) =>
     reqDetailed<{ ok: true; pending?: boolean }>('POST', `/api/sessions/${encodeURIComponent(id)}/account`, {
       account,
       mode,
       ...(force ? { force: true } : {}),
+      ...(wait ? { wait: true } : {}),
     }),
   /** 取消等待安全点中的单会话账号切换 */
   cancelSessionAccountSwitch: (id: string) =>
@@ -238,9 +239,9 @@ export const api = {
   /** 分支：把 targetId 这条用户消息之前（省略 targetId 则整份）的记录复制成一个新会话（源会话不变），返回新会话 id */
   forkSession: (id: string, cwd: string, targetId?: string) =>
     req<{ sessionId: string }>('POST', `/api/sessions/${id}/fork`, targetId !== undefined ? { cwd, targetId } : { cwd }),
-  /** 计划审批卡「新会话执行」：中断原会话，在同一工作区新开 auto 会话按计划执行 */
-  planHandoff: (id: string, promptId: string) =>
-    req<{ sessionId: string; cwd: string }>('POST', `/api/sessions/${id}/plan-handoff`, { promptId }),
+  /** 计划审批卡「新会话执行」：中断原会话，在同一工作区新开 auto 会话按计划执行；account = 新会话固定到该账号 */
+  planHandoff: (id: string, promptId: string, account?: string) =>
+    req<{ sessionId: string; cwd: string }>('POST', `/api/sessions/${id}/plan-handoff`, account ? { promptId, account } : { promptId }),
   viewed: (id: string, cwd: string) => req<{ ok: true }>('POST', `/api/sessions/${id}/viewed`, { cwd }),
   git: (cwd: string) => req<{ branch: string | null }>('GET', `/api/git?${q({ cwd })}`),
   /**

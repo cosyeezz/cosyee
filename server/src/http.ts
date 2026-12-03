@@ -2010,6 +2010,14 @@ export function createHandler(deps: HttpDeps) {
         return sendJson(res, 200, { ok: true });
       }
 
+      // wait: true 等切换完成再返回（计划卡「换账号执行」要在切完后再批准）
+      if (body.wait === true) {
+        const r = await deps.manager.switchSessionAccount(id, body.account, { mode: body.mode, force });
+        if (!r.ok) return sendJson(res, r.code, { error: r.error });
+        deps.manager.notifySidebar();
+        return sendJson(res, 200, { ok: true });
+      }
+
       void deps.manager.switchSessionAccount(id, body.account, { mode: body.mode, force }).catch(() => {});
       return sendJson(res, 202, { ok: true, pending: true });
     }
@@ -2061,7 +2069,11 @@ export function createHandler(deps: HttpDeps) {
       const id = decodeURIComponent(m[1]!);
       if (!isSafe(id)) throw new HttpError(400, '会话 id 不合法');
       if (typeof body.promptId !== 'string' || !body.promptId) throw new HttpError(400, 'promptId 不合法');
-      return sendJson(res, 200, await deps.manager.planHandoff(id, body.promptId));
+      if (body.account !== undefined && (typeof body.account !== 'string' || !body.account)) {
+        throw new HttpError(400, 'account 不合法');
+      }
+      const handoffOpts = typeof body.account === 'string' ? { account: body.account } : {};
+      return sendJson(res, 200, await deps.manager.planHandoff(id, body.promptId, handoffOpts));
     }
 
     if (method === 'POST' && (m = /^\/api\/sessions\/([^/]+)\/viewed$/.exec(p))) {

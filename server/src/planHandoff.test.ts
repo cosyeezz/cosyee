@@ -95,6 +95,69 @@ describe('Manager.planHandoff', () => {
     await expect(b.m.planHandoff(SID, 'p1')).rejects.toMatchObject({ status: 400 });
     expect(b.sent).toHaveLength(0);
   });
+
+  function setupWithAccount(validate: (acc: string) => any) {
+    const store = new StateStore(path.join(dir, 'state.json'));
+    const bound: [string, string][] = [];
+    const pinned: [string, string, string][] = [];
+    const planMem = createPlanStore();
+    const m = new Manager({
+      dots: new DotState(store),
+      plans: planMem.store,
+      sessions: { findCwd: async () => dir, locate: async () => ({ file: path.join(dir, 's.jsonl') }) } as any,
+      accounts: {
+        bind: (id: string, acc: string) => bound.push([id, acc]),
+        validateTarget: validate,
+        setPin: (id: string, acc: string, kind: string) => pinned.push([id, acc, kind]),
+      } as any,
+    } as any);
+    const anyM = m as any;
+    const fake = {
+      sessionId: SID, cwd: dir, accountId: 'acc1', interrupted: 0,
+      config: { model: 'opus', effort: 'high', permissionMode: 'plan' },
+      promptItems: () => [{ kind: 'plan', id: 'p1', at: 1, plan: '# 计划' }],
+      interrupt() { fake.interrupted++; },
+    };
+    anyM.runners.set(SID, fake);
+    const sent: any[] = [];
+    anyM.sendInternal = (...a: any[]) => sent.push(a);
+    return { m, fake, sent, bound, pinned, plans: planMem.plans };
+  }
+
+  it('指定账号：新会话固定到该账号，原会话账号不动', async () => {
+    const { m, fake, sent, bound, pinned } = setupWithAccount(() => ({ ok: true, dir: '/acc2' }));
+    const { sessionId: newId } = await m.planHandoff(SID, 'p1', { account: 'acc2' });
+    expect(fake.interrupted).toBe(1);
+    expect(pinned).toEqual([[newId, 'acc2', 'pin']]);
+    expect(bound).toEqual([[newId, 'acc2']]);
+    expect(pinned.some(([id]) => id === SID)).toBe(false);
+    expect(sent).toHaveLength(1);
+  });
+
+  it('指定账号无效：报错，原会话没被中断、计划记录没写', async () => {
+    const { m, fake, sent, pinned, plans } = setupWithAccount(() => ({ ok: false, code: 410, error: '账号登录已失效' }));
+    await expect(m.planHandoff(SID, 'p1', { account: 'acc2' })).rejects.toMatchObject({ status: 410 });
+    expect(fake.interrupted).toBe(0);
+    expect(sent).toHaveLength(0);
+    expect(pinned).toHaveLength(0);
+    expect(plans.size).toBe(0);
+  });
+
+  it('未启用多账号时指定账号报 400', async () => {
+    const store = new StateStore(path.join(dir, 'state.json'));
+    const m = new Manager({
+      dots: new DotState(store),
+      sessions: { findCwd: async () => dir, locate: async () => null } as any,
+    } as any);
+    const fake = {
+      sessionId: SID, cwd: dir, interrupted: 0, config: { model: 'opus', effort: 'high' },
+      promptItems: () => [{ kind: 'plan', id: 'p1', at: 1, plan: '# 计划' }],
+      interrupt() { fake.interrupted++; },
+    };
+    (m as any).runners.set(SID, fake);
+    await expect(m.planHandoff(SID, 'p1', { account: 'acc2' })).rejects.toMatchObject({ status: 400 });
+    expect(fake.interrupted).toBe(0);
+  });
 });
 
 function createPlanStore(): { store: PlanStore; plans: Map<string, PlanRecord[]>; origins: Map<string, PlanOrigin> } {

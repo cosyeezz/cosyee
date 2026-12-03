@@ -6,6 +6,7 @@ import { api } from '../core/api';
 import { entryTitle, claudeUsable } from '../ui/sidebar/accountParts';
 import type { RowAccountMenu } from '../ui/sidebar/SessionRowMenu';
 import type { HeaderAccountMark } from '../ui/header/SessionHeader';
+import type { PlanAccountMenu } from '../ui/prompt/PromptPanel';
 import { SwitchAccountDialog, remainPct, type SwitchMode } from '../ui/header/SwitchAccountDialog';
 import { AccountSwitchNotice } from '../ui/flow/AccountSwitchNotice';
 import { AccountTrail } from '../ui/context/AccountTrail';
@@ -81,6 +82,14 @@ export function useSessionAccount({ accounts, current, view, running, pricing, m
       onUnpin: (s) => { void api.unpinSessionAccount(s.id).catch(() => {}); },
     };
   }, [list, parallel, activeId, options, labelOf, loadQuota, openDialog]);
+
+  // 计划卡「换账号执行」：可选账号不含当前会话的账号，一个都不剩就不显示按钮
+  const planAccounts = useMemo<PlanAccountMenu | undefined>(() => {
+    if (!rowAccount || !current) return undefined;
+    const cur = current.account ?? activeId;
+    const opts = options.filter((o) => o.id !== cur);
+    return opts.length ? { options: opts, onOpen: loadQuota } : undefined;
+  }, [rowAccount, current, activeId, options, loadQuota]);
 
   // 当前会话的切换状态：流里的事件优先，刷新页面后由会话摘要里的 accountSwitching 补上
   const live = view && current && view.id === current.id ? view : null;
@@ -187,5 +196,5 @@ export function useSessionAccount({ accounts, current, view, running, pricing, m
     );
   }
 
-  return { rowAccount, headerMark, notice, stopSwitch, trail: trailNode, dialog: dialogNode };
+  return { rowAccount, planAccounts, headerMark, notice, stopSwitch, trail: trailNode, dialog: dialogNode };
 }

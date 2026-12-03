@@ -3,19 +3,25 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { PendingPrompt } from '@cosyee/shared';
-import { PromptPanel } from './PromptPanel';
+import { PromptPanel, type PlanAccountMenu } from './PromptPanel';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 let root: Root | null = null;
 let host: HTMLElement | null = null;
 
-function mount(items: PendingPrompt[], extra: { onHandoff?: (id: string) => Promise<void> } = {}) {
+interface MountExtra {
+  onHandoff?: (id: string, account?: string) => Promise<void>;
+  accountMenu?: PlanAccountMenu;
+  onSwitchApprove?: (id: string, account: string) => Promise<void>;
+}
+
+function mount(items: PendingPrompt[], extra: MountExtra = {}) {
   const onReply = vi.fn();
   host = document.createElement('div');
   document.body.appendChild(host);
   root = createRoot(host);
-  act(() => root!.render(<PromptPanel items={items} onReply={onReply} onHandoff={extra.onHandoff} />));
+  act(() => root!.render(<PromptPanel items={items} onReply={onReply} onHandoff={extra.onHandoff} accountMenu={extra.accountMenu} onSwitchApprove={extra.onSwitchApprove} />));
   const btn = (text: string) => [...host!.querySelectorAll('button')].find((b) => b.textContent?.includes(text))!;
   const click = (el: Element) => act(() => { (el as HTMLElement).click(); });
   const type = (el: HTMLInputElement | HTMLTextAreaElement, v: string) =>
@@ -120,6 +126,69 @@ describe('PromptPanel 计划', () => {
     expect((m.btn('新会话执行') as HTMLButtonElement).disabled).toBe(false);
     expect(m.host.querySelector('[role="alert"]')?.textContent).toContain('计划请求已失效');
     expect(m.onReply).not.toHaveBeenCalled();
+  });
+
+  const accountMenu = (): PlanAccountMenu => ({
+    options: [
+      { id: 'acc2', label: '账号二', remainPct: 60, disabled: false },
+      { id: 'acc3', label: '账号三', remainPct: null, disabled: true, note: '登录已过期' },
+    ],
+    onOpen: vi.fn(),
+  });
+  const menuRow = (text: string) =>
+    [...document.querySelectorAll('[data-cz-menu] [role="menuitem"]')].find((r) => r.textContent?.includes(text)) as HTMLElement | undefined;
+
+  it('换账号执行：没有可选账号或缺回调时不显示', () => {
+    const has = (m: ReturnType<typeof mount>) => [...m.host.querySelectorAll('button')].some((b) => b.textContent?.includes('换账号执行'));
+    expect(has(mount([plan], { onHandoff: vi.fn(async () => {}), onSwitchApprove: vi.fn(async () => {}) }))).toBe(false);
+    act(() => root?.unmount()); host?.remove();
+    expect(has(mount([plan], { onHandoff: vi.fn(async () => {}), accountMenu: accountMenu() }))).toBe(false);
+    act(() => root?.unmount()); host?.remove();
+    expect(has(mount([plan], { onHandoff: vi.fn(async () => {}), onSwitchApprove: vi.fn(async () => {}), accountMenu: { options: [], onOpen: vi.fn() } }))).toBe(false);
+  });
+
+  it('换账号执行 → 当前窗口：调 onSwitchApprove，进行中禁用所有按钮', async () => {
+    let ok!: () => void;
+    const onSwitchApprove = vi.fn(() => new Promise<void>((r) => { ok = r; }));
+    const onHandoff = vi.fn(async () => {});
+    const menu = accountMenu();
+    const m = mount([plan], { onHandoff, onSwitchApprove, accountMenu: menu });
+    m.click(m.btn('换账号执行'));
+    expect(menu.onOpen).toHaveBeenCalledTimes(1);
+    m.click(menuRow('账号二')!);
+    m.click(menuRow('当前窗口执行')!);
+    expect(onSwitchApprove).toHaveBeenCalledWith('pl', 'acc2');
+    expect(onHandoff).not.toHaveBeenCalled();
+    expect(document.querySelector('[data-cz-menu]')).toBeNull();
+    for (const name of ['换账号执行', '新会话执行', '批准并执行']) expect((m.btn(name) as HTMLButtonElement).disabled).toBe(true);
+    expect(m.btn('换账号执行').querySelector('.cz-prompt__spin')).not.toBeNull();
+    await act(async () => { ok(); });
+    expect((m.btn('换账号执行') as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('换账号执行 → 新窗口：调 onHandoff(id, account)；失败显示原因并恢复按钮', async () => {
+    let fail!: (e: Error) => void;
+    const onHandoff = vi.fn((_id: string, _acc?: string) => new Promise<void>((_ok, f) => { fail = f; }));
+    const m = mount([plan], { onHandoff, onSwitchApprove: vi.fn(async () => {}), accountMenu: accountMenu() });
+    m.click(m.btn('换账号执行'));
+    m.click(menuRow('账号二')!);
+    m.click(menuRow('新窗口执行')!);
+    expect(onHandoff).toHaveBeenCalledWith('pl', 'acc2');
+    await act(async () => { fail(new Error('账号登录已失效')); });
+    expect(m.host.querySelector('[role="alert"]')?.textContent).toBe('换账号执行失败：账号登录已失效');
+    for (const name of ['换账号执行', '新会话执行', '批准并执行']) expect((m.btn(name) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('换账号执行：登录失效的账号置灰，点了不展开', () => {
+    const onSwitchApprove = vi.fn(async () => {});
+    const m = mount([plan], { onHandoff: vi.fn(async () => {}), onSwitchApprove, accountMenu: accountMenu() });
+    m.click(m.btn('换账号执行'));
+    const row = menuRow('账号三')!;
+    expect(row.getAttribute('aria-disabled')).toBe('true');
+    expect(row.textContent).toContain('登录已过期');
+    m.click(row);
+    expect(menuRow('当前窗口执行')).toBeUndefined();
+    expect(onSwitchApprove).not.toHaveBeenCalled();
   });
 
   it('继续完善：卡片里没有意见框，提示到下方主输入框里说', () => {

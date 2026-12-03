@@ -313,6 +313,93 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / unpin / force-switch
     }
   });
 
+  it('wait: true 等切换完成再返回 200，失败按错误码返回', async () => {
+    const tmp = mkTmp('cosyee-acc-wait-');
+    saveEnv(['CLAUDE_CONFIG_DIR', 'COSYEE_HOME']);
+    const claudeDir = path.join(tmp, 'claude');
+    const accA = path.join(tmp, 'accounts', 'acca');
+    const cwd = path.join(tmp, 'proj');
+    fs.mkdirSync(cwd, { recursive: true });
+    writeCreds(claudeDir, 'tok-default');
+    writeCreds(accA, 'tok-a');
+    process.env.CLAUDE_CONFIG_DIR = claudeDir;
+    process.env.COSYEE_HOME = path.join(tmp, 'home');
+    const sid = '11111111-1111-4111-8111-111111111111';
+    writeSessionJsonl(claudeDir, cwd, sid);
+    const stateFile = path.join(tmp, 'state.json');
+    fs.writeFileSync(
+      stateFile,
+      JSON.stringify({
+        accounts: { list: [{ id: 'acca', label: 'A', dir: accA, createdAt: 1 }], active: null, mode: 'switch', sessions: {} },
+      }),
+    );
+    const store = new StateStore(stateFile);
+    const dots = new DotState(store);
+    const sessions = new Sessions(dots);
+    const pins = new Pins(store);
+    const accounts = new Accounts({ store, running: () => 0, stop: async () => {}, onChanged: () => {} });
+    const manager = new Manager({
+      dots,
+      sessions,
+      pins,
+      accounts: {
+        resolve: (id) => accounts.resolve(id),
+        prepare: () => {},
+        bind: (s, a) => accounts.bind(s, a),
+        validateTarget: (id) => accounts.validateTarget(id),
+      },
+    });
+    let release!: (r: { ok: true } | { ok: false; error: string; code: 409 }) => void;
+    const switchSpy = vi.spyOn(manager, 'switchSessionAccount').mockImplementation(
+      () => new Promise((resolve) => { release = resolve; }),
+    );
+    const sidebarSpy = vi.spyOn(manager, 'notifySidebar');
+    const { base, close } = await startTestHttp({
+      port: () => 0,
+      version: '0.1.0-test',
+      webDist: null,
+      workspaces: new Workspaces(store),
+      sessions,
+      manager,
+      account: { get: async () => null },
+      accounts,
+      usage: { get: async () => null },
+      store,
+      previews: new Previews(),
+      pins,
+      trash: new Trash(store, dots, pins),
+      pricing: { table: () => BUILTIN_PRICES },
+    });
+    try {
+      const post = (body: unknown) =>
+        fetch(`${base}/api/sessions/${sid}/account`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+      let done = false;
+      const resP = post({ account: 'acca', mode: 'pin', wait: true }).then((r) => { done = true; return r; });
+      await vi.waitFor(() => expect(switchSpy).toHaveBeenCalledTimes(1));
+      expect(switchSpy).toHaveBeenCalledWith(sid, 'acca', { mode: 'pin', force: false });
+      await new Promise((r) => setTimeout(r, 30));
+      expect(done).toBe(false);
+      release({ ok: true });
+      const res = await resP;
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ ok: true });
+      expect(sidebarSpy).toHaveBeenCalled();
+
+      const failP = post({ account: 'acca', mode: 'pin', wait: true });
+      await vi.waitFor(() => expect(switchSpy).toHaveBeenCalledTimes(2));
+      release({ ok: false, error: '已取消', code: 409 });
+      const fail = await failP;
+      expect(fail.status).toBe(409);
+      expect(await fail.json()).toEqual({ error: '已取消' });
+    } finally {
+      await close();
+    }
+  });
+
   it('GET /api/accounts/quota：汇总各账号额度、命中缓存且 API/未登录账号为 null', async () => {
     const tmp = mkTmp('cosyee-quota-http-');
     saveEnv(['CLAUDE_CONFIG_DIR', 'COSYEE_HOME']);
