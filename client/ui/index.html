@@ -1058,12 +1058,15 @@
   }
   .ts-check-btn:hover:not(:disabled) { color: var(--text); background: var(--bg-hover); }
   .ts-check-btn:disabled { opacity: .5; cursor: default; }
+  .ts-check-btn[aria-expanded="true"] { color: var(--text); background: var(--bg-hover); }
   .ts-check-msg { flex: none; font: 12px/1.5 var(--font-sans); color: var(--text-3); }
   .ts-check-msg.ok { color: var(--ok); }
   .ts-check-msg.up { color: var(--accent); }
   .ts-check-msg.error { color: var(--danger); }
   .ts-acts { flex: none; display: flex; align-items: center; gap: 6px; }
   .ts-err { padding: 0 14px 12px; font-size: 12px; color: var(--danger); overflow-wrap: anywhere; }
+  .ts-log { margin: 0 14px 12px; max-height: 160px; }
+  .ts-top .st.ts-step { display: block; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .ts-auth {
     margin: 0 14px 12px; padding: 10px 12px; border-radius: var(--r-md);
     background: color-mix(in srgb, var(--accent) 9%, var(--bg-elev));
@@ -1361,6 +1364,7 @@
         <div class="ts-acts" id="ts-acts"></div>
       </div>
       <div class="ts-err" id="ts-err" hidden></div>
+      <pre class="comp-log ts-log" id="ts-log" hidden aria-live="polite"></pre>
       <div class="ts-auth" id="ts-auth" hidden>
         <div class="auth-head">
           <span>在浏览器打开链接完成登录：</span>
@@ -1441,6 +1445,8 @@
       }
       var mockSysStarted = false;
       var mockUpgraded = false;
+      var mockTsLog = [];
+      function mockSleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
       invoke = async function (cmd, args) {
         if (cmd === 'set_servers') return null;
         if (cmd === 'local_status') {
@@ -1448,7 +1454,7 @@
           return { installed: '1.0.0', running: true, pid: 1234 };
         }
         if (cmd === 'tailnet_unified_status') {
-          var curVer = (mode === 'peers-outdated' && !mockUpgraded) ? '1.0.0' : '1.1.0';
+          var curVer = ((mode === 'peers-outdated' || mode === 'ts-upgrade-fail') && !mockUpgraded) ? '1.0.0' : '1.1.0';
           var hasUpd = curVer !== '1.1.0';
           if (mode === 'sys-installed' && !mockSysStarted) {
             return { platform: 'windows', installed: true, version: curVer, latest: '1.1.0', updateAvailable: hasUpd, state: 'stopped', self: null, authUrl: null, error: null, busy: null };
@@ -1467,7 +1473,7 @@
           };
         }
         if (cmd === 'tailnet_unified_check') {
-          var cur = (mode === 'peers-outdated' && !mockUpgraded) ? '1.0.0' : '1.1.0';
+          var cur = ((mode === 'peers-outdated' || mode === 'ts-upgrade-fail') && !mockUpgraded) ? '1.0.0' : '1.1.0';
           var upd = cur !== '1.1.0';
           var isAndroid = mode === 'android';
           return {
@@ -1483,6 +1489,18 @@
           return { ok: true };
         }
         if (cmd === 'tailnet_unified_install') {
+          var steps = ['开始更新系统级 Tailscale（1.0.0 → 1.1.0）', '正在获取并校验组件清单（Ed25519）...', '使用系统代理 127.0.0.1:7890',
+            '下载进度：12%', '下载进度：48%', '下载进度：83%', '下载进度：100%', '请在弹出的系统授权框里确认（只需一次）...',
+            '停止 Tailscale 服务', '复制 tailscaled.exe', '复制 wintun.dll'];
+          for (var si = 0; si < steps.length; si++) { mockTsLog.push(steps[si]); await mockSleep(450); }
+          if (mode === 'ts-upgrade-fail') {
+            var failMsg = 'Copy-Item 拒绝访问：tailscaled.exe 正被另一进程使用';
+            mockTsLog.push('失败：' + failMsg, '更新失败：' + failMsg);
+            throw failMsg;
+          }
+          mockTsLog.push('启动 Tailscale 服务', '等待 Tailscale 服务就绪…');
+          await mockSleep(700);
+          mockTsLog.push('系统级 Tailscale 1.1.0 已安装（UDP 41641）');
           mockUpgraded = true;
           mockSysStarted = true;
           return { ok: true, version: '1.1.0', alreadyBundled: mode === 'android', message: null };
@@ -1544,7 +1562,10 @@
           var p = args && args.port ? Number(args.port) : 0;
           return p === DEFAULT_SERVER_PORT && (h === '100.64.0.21' || h === 'workstation' || h === '100.64.0.22' || h === 'dev-box');
         }
-        if (cmd === 'tailnet_log') return { lines: [], next: 0 };
+        if (cmd === 'tailnet_log') {
+          var lf = Math.min((args && args.from) || 0, mockTsLog.length);
+          return { lines: mockTsLog.slice(lf), next: mockTsLog.length };
+        }
         if (cmd === 'tailnet_system_status') {
           var sysOn = mode === 'sys-installed';
           return {
@@ -4406,6 +4427,89 @@
   var tsAutoChecked = false;
   var tsPollTimer = null;
   var tsCopyTimer = null;
+  // 过程日志：操作期间自动展开并每 500ms 增量拉取 tailnet_log；成功后收起，失败保持展开
+  var tsLogOpen = false;
+  var tsLogFrom = 0;
+  var tsLogTimer = null;
+  var tsLogInflight = null;
+  var tsLogLast = '';
+  var tsLogExternal = false;
+
+  function tsStepText() {
+    return tsLogLast.replace(/(\.{3}|…)\s*$/, '').trim();
+  }
+  function tsLogPoll() {
+    if (!invoke) return Promise.resolve();
+    if (tsLogInflight) return tsLogInflight;
+    var box = $('ts-log');
+    var p = invoke('tailnet_log', { from: tsLogFrom }).then(function (res) {
+      if (!res) return;
+      if (typeof res.next === 'number' && res.next < tsLogFrom) { tsLogFrom = 0; box.textContent = ''; return; }
+      if (Array.isArray(res.lines) && res.lines.length) {
+        var stick = box.hidden || box.scrollHeight - box.scrollTop - box.clientHeight < 24;
+        if (box.textContent === '暂无日志。\n') box.textContent = '';
+        box.textContent += res.lines.join('\n') + '\n';
+        if (stick) box.scrollTop = box.scrollHeight;
+        tsLogLast = String(res.lines[res.lines.length - 1] || '');
+        var stepEl = document.querySelector('#ts-title .ts-step');
+        if (stepEl) stepEl.textContent = tsStepText();
+      }
+      if (typeof res.next === 'number') tsLogFrom = res.next;
+    }, function () {}).finally(function () { if (tsLogInflight === p) tsLogInflight = null; });
+    tsLogInflight = p;
+    return p;
+  }
+  function tsLogStopTimer() {
+    if (tsLogTimer) { clearInterval(tsLogTimer); tsLogTimer = null; }
+  }
+  // 开始一次操作：清空日志框，只显示本次操作新增的日志
+  async function tsLogBegin() {
+    tsLogStopTimer();
+    tsLogExternal = false;
+    $('ts-log').textContent = '';
+    tsLogLast = '';
+    try {
+      var r = await invoke('tailnet_log', { from: 2147483647 });
+      tsLogFrom = r && typeof r.next === 'number' ? r.next : 0;
+    } catch (e) {
+      tsLogFrom = 0;
+    }
+    tsLogOpen = true;
+    tsLogTimer = setInterval(tsLogPoll, 500);
+  }
+  async function tsLogEnd(failed) {
+    tsLogStopTimer();
+    tsLogExternal = false;
+    await tsLogPoll();
+    tsLogLast = '';
+    if (!failed) tsLogOpen = false;
+  }
+  // 远程接口或守护进程触发的安装/更新：本机没有发起操作，也要展开日志跟进度
+  function tsLogSyncExternal(st) {
+    if (!invoke || tsActionBusy) return;
+    if (st && st.busy && !tsLogTimer) {
+      tsLogExternal = true;
+      tsLogOpen = true;
+      tsLogTimer = setInterval(tsLogPoll, 500);
+      tsLogPoll();
+    } else if ((!st || !st.busy) && tsLogExternal) {
+      tsLogStopTimer();
+      tsLogExternal = false;
+      tsLogLast = '';
+      tsLogPoll();
+    }
+  }
+  async function tsToggleLog() {
+    tsLogOpen = !tsLogOpen;
+    tsRender();
+    var box = $('ts-log');
+    if (tsLogOpen && !box.textContent.trim()) {
+      tsLogFrom = 0;
+      await tsLogPoll();
+      if (!box.textContent.trim()) box.textContent = '暂无日志。\n';
+      box.scrollTop = box.scrollHeight;
+    }
+  }
 
   function tsSelfDisplayName(self) {
     if (!self) return '';
@@ -4603,11 +4707,11 @@
     var titleEl = $('ts-title');
     titleEl.textContent = '';
     if (st.busy === 'installing' || tsActionKind === 'install') {
-      titleEl.append(st.installed ? '更新中…' : '安装中…', h('span', 'st', ''));
+      titleEl.append(st.installed ? '更新中…' : '安装中…', h('span', 'st ts-step', tsStepText()));
     } else if (st.busy === 'starting' || tsActionKind === 'start') {
-      titleEl.append('启动中…', h('span', 'st', ''));
+      titleEl.append('启动中…', h('span', 'st ts-step', tsStepText()));
     } else if (st.busy === 'logging-in' || tsActionKind === 'login') {
-      titleEl.append('登录中…', h('span', 'st', ''));
+      titleEl.append('登录中…', h('span', 'st ts-step', tsStepText()));
     } else if (state === 'connected') {
       titleEl.append('已连接');
       var stSpan = h('span', 'st');
@@ -4669,6 +4773,14 @@
         subEl.appendChild(chkBtn);
       }
     }
+    if (invoke) {
+      var logBtn = h('button', 'ts-check-btn', '日志');
+      logBtn.type = 'button';
+      logBtn.setAttribute('aria-expanded', String(tsLogOpen));
+      logBtn.setAttribute('aria-controls', 'ts-log');
+      logBtn.onclick = tsToggleLog;
+      subEl.appendChild(logBtn);
+    }
     subEl.hidden = !subEl.childNodes.length;
 
     var acts = $('ts-acts');
@@ -4705,6 +4817,7 @@
     var errEl = $('ts-err');
     errEl.textContent = errLine;
     errEl.hidden = !errLine;
+    $('ts-log').hidden = !tsLogOpen;
 
     var authUrl = (state !== 'connected' && !connectingUnder10) ? (st.authUrl || tsAuthUrl) : '';
     var authBox = $('ts-auth');
@@ -4733,6 +4846,7 @@
     try {
       var prevState = tsStatus && tsStatus.state;
       tsStatus = await invoke('tailnet_unified_status');
+      tsLogSyncExternal(tsStatus);
       if (tsStatus && tsStatus.state === 'connected') {
         tsAuthUrl = '';
         if (!tsPeersLoaded || prevState !== 'connected') tsFetchPeers();
@@ -4788,12 +4902,17 @@
   async function tsDoStart() {
     if (tsActionBusy) return;
     tsActionBusy = true; tsActionKind = 'start'; tsActionErr = '';
+    var failed = false;
+    tsRender();
+    await tsLogBegin();
     tsRender();
     try {
       await invoke('tailnet_unified_start');
     } catch (e) {
+      failed = true;
       tsActionErr = '启动失败：' + errText(e);
     } finally {
+      await tsLogEnd(failed);
       tsActionBusy = false; tsActionKind = '';
       await tsRefresh();
     }
@@ -4802,6 +4921,9 @@
     if (tsActionBusy) return;
     var isUpgrade = !!(tsStatus && tsStatus.installed);
     tsActionBusy = true; tsActionKind = 'install'; tsActionErr = '';
+    var failed = false;
+    tsRender();
+    await tsLogBegin();
     tsRender();
     try {
       var res = await invoke('tailnet_unified_install');
@@ -4812,8 +4934,10 @@
         tsCheckMsg = '';
       }
     } catch (e) {
+      failed = true;
       tsActionErr = (isUpgrade ? '更新失败：' : '安装失败：') + errText(e);
     } finally {
+      await tsLogEnd(failed);
       tsActionBusy = false; tsActionKind = '';
       await tsRefresh();
     }
@@ -4821,14 +4945,19 @@
   async function tsDoLogin() {
     if (tsActionBusy) return;
     tsActionBusy = true; tsActionKind = 'login'; tsActionErr = '';
+    var failed = false;
+    tsRender();
+    await tsLogBegin();
     tsRender();
     try {
       var res = await invoke('tailnet_unified_login');
       if (res && res.authUrl && !res.opened) tsAuthUrl = res.authUrl;
       else if (res && res.authUrl) tsAuthUrl = res.authUrl;
     } catch (e) {
+      failed = true;
       tsActionErr = errText(e);
     } finally {
+      await tsLogEnd(failed);
       tsActionBusy = false; tsActionKind = '';
       await tsRefresh();
     }

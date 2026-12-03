@@ -248,7 +248,12 @@ pub fn start(
         since: Instant::now(),
     });
     match system::ensure_running_blocking(mgr, allow_elevate) {
-        Ok(()) => Ok(current_snapshot()),
+        Ok(()) => {
+            if let Some(m) = mgr {
+                m.log("Tailscale 服务已启动，正在等待连接...");
+            }
+            Ok(current_snapshot())
+        }
         Err(e) => {
             set_state(CtlState::Error(e.clone()));
             Err(e)

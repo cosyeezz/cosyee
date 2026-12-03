@@ -1529,12 +1529,23 @@ pub async fn tailnet_unified_start() -> Result<OkResp, String> {
     #[cfg(not(target_os = "android"))]
     {
         let mgr = manager()?;
-        let guard = take_busy_kind(&mgr, BUSY_STARTING)?;
+        let guard = take_busy_kind(&mgr, BUSY_STARTING)
+            .inspect_err(|e| mgr.log(format!("启动系统级 Tailscale 失败：{e}")))?;
         tauri::async_runtime::spawn_blocking(move || {
             let _g = guard;
+            mgr.log("开始启动系统级 Tailscale...");
             match controller::resolve_owner(crate::daemon::daemon_running()) {
                 controller::Owner::Daemon => {
-                    crate::daemon::tailnet_ctl_start()?;
+                    mgr.log("检测到守护进程在线，正在通过守护进程启动 Tailscale 服务...");
+                    match crate::daemon::tailnet_ctl_start() {
+                        Ok(_) => {
+                            mgr.log("已通过守护进程启动 Tailscale，正在等待连接...");
+                        }
+                        Err(e) => {
+                            mgr.log(format!("通过守护进程启动 Tailscale 失败：{e}"));
+                            return Err(e);
+                        }
+                    }
                 }
                 controller::Owner::Local => {
                     controller::start(Some(&mgr), true)?;
