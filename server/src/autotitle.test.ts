@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { AutoTitle, MATERIAL_MAX, MAX_ATTEMPTS, type TitleTarget, eventText } from './claude/autotitle.js';
+import { ASSISTANT_MIN, AutoTitle, MATERIAL_MAX, MAX_ATTEMPTS, type TitleTarget, eventText, titleMaterial } from './claude/autotitle.js';
 
 type Json = Record<string, any>;
 
@@ -40,6 +40,32 @@ describe('eventText', () => {
     expect(eventText(asst('子代理', 'toolu_1'))).toBeNull();
     expect(eventText({ type: 'stream_event' })).toBeNull();
     expect(eventText(null)).toBeNull();
+    // 续轮 / 压缩等系统发起的消息不进素材
+    expect(eventText({ type: 'cosyee_user', text: '/compact', origin: 'compact-request' })).toBeNull();
+  });
+});
+
+describe('titleMaterial', () => {
+  it('图片 / 视频引用换成占位并标为信息量不够；其余引用留文件名', () => {
+    expect(titleMaterial('@"/Users/a/.cosyee/pastes/paste-1-ab.png" 啥意思')).toEqual({ text: '[图片] 啥意思', weak: true });
+    expect(titleMaterial('@"/Users/a/.cosyee/pastes/paste-1-ab.png"')).toEqual({ text: '[图片]', weak: true });
+    expect(titleMaterial('@"/a/1.png" @"/a/2.JPG" 修复子代理顶部被遮挡的问题').weak).toBe(true);
+    expect(titleMaterial('看下 @"/a/rec.mov" 第二段').text).toBe('看下 [视频] 第二段');
+    expect(titleMaterial('根据 @"/w/docs/交接文档.md" 整理开发前验证规划')).toEqual({ text: '根据 交接文档.md 整理开发前验证规划', weak: false });
+    expect(titleMaterial('看看 @/Users/a/src/login.ts 的登录逻辑有没有问题').text).toBe('看看 login.ts 的登录逻辑有没有问题');
+    expect(titleMaterial('发邮件给 a@b.com 说明一下延期原因').text).toBe('发邮件给 a@b.com 说明一下延期原因');
+  });
+
+  it('斜杠命令只留参数；没有参数为空', () => {
+    expect(titleMaterial('/cosyee:ship 本地所有改动都提交并推送')).toEqual({ text: '本地所有改动都提交并推送', weak: false });
+    expect(titleMaterial('/android-mirror 看看手机连接了吗').text).toBe('看看手机连接了吗');
+    expect(titleMaterial('/cosyee:evolve')).toEqual({ text: '', weak: true });
+    expect(titleMaterial('/Users/a/Downloads/报表.xlsx 看看为啥开票失败').text).toBe('/Users/a/Downloads/报表.xlsx 看看为啥开票失败');
+  });
+
+  it('正文太短标为信息量不够', () => {
+    expect(titleMaterial('修bug').weak).toBe(true);
+    expect(titleMaterial('登录页按钮样式错位，帮忙修一下').weak).toBe(false);
   });
 });
 
@@ -121,12 +147,12 @@ describe('AutoTitle', () => {
   it('observe：用户消息之后的第一个本轮事件立即触发，不等本轮结束；会话文件未落盘也照样生成', async () => {
     const t = setup({ has: null });
     const tick = () => new Promise((r) => setTimeout(r, 0));
-    t.at.observe(t.r, 'c', user('修bug'));
+    t.at.observe(t.r, 'c', user('登录页按钮样式错位，帮忙修一下'));
     await tick();
     expect(t.reqs).toHaveLength(0); // CLI 还没接收这条消息
     t.at.observe(t.r, 'c', { type: 'system', subtype: 'init' });
     await tick();
-    expect(t.reqs).toEqual([{ subtype: 'generate_session_title', description: '修bug', persist: true }]);
+    expect(t.reqs).toEqual([{ subtype: 'generate_session_title', description: '登录页按钮样式错位，帮忙修一下', persist: true }]);
     expect(t.onTitled).toHaveBeenCalledTimes(1);
     // 已生成：后续消息不再触发
     t.at.observe(t.r, 'c', user('再改一下'));
@@ -138,7 +164,7 @@ describe('AutoTitle', () => {
   it('observe：非本轮开始事件不触发；已有标题则不请求', async () => {
     const tick = () => new Promise((r) => setTimeout(r, 0));
     const t = setup();
-    t.at.observe(t.r, 'c', user('hi'));
+    t.at.observe(t.r, 'c', user('登录页按钮样式错位，帮忙修一下'));
     t.at.observe(t.r, 'c', { type: 'system', subtype: 'status' });
     await tick();
     expect(t.reqs).toHaveLength(0);
@@ -153,16 +179,47 @@ describe('AutoTitle', () => {
     expect(t2.reqs).toHaveLength(0);
   });
 
-  it('素材以斜杠命令开头：改写成 "skill: 参数"（CLI 对无来源的斜杠命令素材直接返回 null）', async () => {
+  it('observe：带图片的消息不立即生成，等 assistant 正文攒够 ASSISTANT_MIN 字', async () => {
+    const tick = () => new Promise((r) => setTimeout(r, 0));
+    const t = setup({ has: null });
+    t.at.observe(t.r, 'c', user('@"/a/.cosyee/pastes/paste-1-ab.png" 啥意思'));
+    t.at.observe(t.r, 'c', { type: 'system', subtype: 'init' });
+    t.at.observe(t.r, 'c', asst('我先看一下图片。'));
+    await tick();
+    expect(t.reqs).toHaveLength(0);
+    const reply = '截图是 Tailscale 管理后台的 ACL 报错：' + '规则里引用了不存在的 tag:server。'.repeat(12);
+    t.at.observe(t.r, 'c', asst(reply));
+    await tick();
+    expect(t.reqs).toHaveLength(1);
+    expect(reply.length).toBeGreaterThanOrEqual(ASSISTANT_MIN);
+    expect(t.reqs[0]!.description).toBe(`[图片] 啥意思\n\n我先看一下图片。\n\n${reply}`);
+  });
+
+  it('等待中本轮先结束：按已有素材兜底生成', async () => {
     const t = setup();
-    t.at.collect('s1', user('/interaction-motion 优化一下账号模块'));
+    t.at.observe(t.r, 'c', user('@"/a/1.png"'));
+    t.at.observe(t.r, 'c', asst('这是 Mac 端设置页，侧栏开关溢出了。'));
+    await t.at.ensure(t.r, 'c'); // 回合结束
+    expect(t.reqs[0]!.description).toBe('[图片]\n\n这是 Mac 端设置页，侧栏开关溢出了。');
+  });
+
+  it('只发 skill 不带参数：等 assistant 回复；带参数只用参数', async () => {
+    const t = setup();
+    t.at.collect('s1', user('/interaction-motion 优化一下账号模块的展开动效'));
     t.at.collect('s1', asst('好的'));
     await t.at.ensure(t.r, 'c');
-    expect(t.reqs[0]!.description).toBe('interaction-motion: 优化一下账号模块\n\n好的');
+    expect(t.reqs[0]!.description).toBe('优化一下账号模块的展开动效\n\n好的');
 
-    const t2 = setup({ first: '/review' });
-    await t2.at.ensure(t2.r, 'c');
-    expect(t2.reqs[0]!.description).toBe('review');
+    const tick = () => new Promise((r) => setTimeout(r, 0));
+    const t2 = setup();
+    t2.at.observe(t2.r, 'c', user('/cosyee:evolve'));
+    t2.at.observe(t2.r, 'c', { type: 'system', subtype: 'init' });
+    await tick();
+    expect(t2.reqs).toHaveLength(0);
+
+    const t3 = setup({ first: '/review 看下账号切换的改动' });
+    await t3.at.ensure(t3.r, 'c');
+    expect(t3.reqs[0]!.description).toBe('看下账号切换的改动');
   });
 
   it('素材截断到 MATERIAL_MAX', async () => {
