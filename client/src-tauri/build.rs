@@ -50,6 +50,7 @@ fn main() {
         "kiro_admin",
         "kiro_tailnet",
         "kiro_tailnet_rotate",
+        "kiro_tailnet_set",
         "components_status",
         "components_summary",
         "component_check",

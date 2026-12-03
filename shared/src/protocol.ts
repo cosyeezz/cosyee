@@ -760,6 +760,8 @@ export interface ComponentService {
  * 同一把 Key 两种协议通用；available=false 时只有 reason。
  */
 export interface KiroTailnetAccess {
+  /** 内网访问开关（POST /api/kiro/tailnet/enabled?enabled=0|1）；关掉时 /kiro/ 转发一律 404 */
+  enabled: boolean;
   available: boolean;
   reason?: string;
   /** 专用客户端 Key（x-api-key 或 Authorization: Bearer） */

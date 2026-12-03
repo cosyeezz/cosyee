@@ -8,7 +8,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { forwardHeaders, forwardToKiro, kiroUpstreamPath } from './kiro/forward.js';
 import type { AdminResponse } from './kiro/proxy.js';
-import { KiroTailnetKey, TAILNET_KEY_FILE } from './kiro/tailnet.js';
+import { KiroTailnetKey, TAILNET_ACCESS_FILE, TAILNET_KEY_FILE } from './kiro/tailnet.js';
 
 describe('kiroUpstreamPath', () => {
   it('只放行 /kiro/v1/* 与 /kiro/cc/v1/*', () => {
@@ -177,5 +177,19 @@ describe('KiroTailnetKey', () => {
     expect(await k.get()).toBe('sk-rot-5');
     keys.delete(5);
     expect(await k.rotate()).toBe('sk-new-6');
+  });
+
+  it('内网访问开关：默认开，关掉后落盘且不影响已有 Key', async () => {
+    const k = new KiroTailnetKey(proxy, () => dir);
+    expect(k.enabled()).toBe(true);
+    await k.get();
+    k.setEnabled(false);
+    expect(k.enabled()).toBe(false);
+    expect(new KiroTailnetKey(proxy, () => dir).enabled()).toBe(false);
+    expect(JSON.parse(fs.readFileSync(path.join(dir, TAILNET_KEY_FILE), 'utf8'))).toEqual({ id: 5, key: 'sk-new-5' });
+    k.setEnabled(true);
+    expect(k.enabled()).toBe(true);
+    fs.writeFileSync(path.join(dir, TAILNET_ACCESS_FILE), 'not json');
+    expect(k.enabled()).toBe(true);
   });
 });

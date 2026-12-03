@@ -1263,6 +1263,13 @@ pub async fn kiro_tailnet_rotate() -> Result<serde_json::Value, LocalApiError> {
     local_api_request("POST", "/api/kiro/tailnet/rotate".into(), Duration::from_secs(30)).await
 }
 
+/// 开关内网访问（客户端「仅本机 / Tailscale 内网」）：关掉后其它设备的请求一律 404，Key 保留；返回切换后的访问信息。
+#[tauri::command]
+pub async fn kiro_tailnet_set(enabled: bool) -> Result<serde_json::Value, LocalApiError> {
+    let flag = u8::from(enabled);
+    local_api_request("POST", format!("/api/kiro/tailnet/enabled?enabled={flag}"), Duration::from_secs(30)).await
+}
+
 /// 组件分组白名单校验。
 fn component_group(group: &str) -> Result<&'static str, LocalApiError> {
     match group {

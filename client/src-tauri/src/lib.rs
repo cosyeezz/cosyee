@@ -256,6 +256,7 @@ pub fn run() {
         local::kiro_admin,
         local::kiro_tailnet,
         local::kiro_tailnet_rotate,
+        local::kiro_tailnet_set,
         local::components_status_cmd,
         local::components_summary,
         local::component_check,

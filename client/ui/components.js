@@ -176,8 +176,7 @@
     box.append(head, statusLine, body);
 
     function baseUrl() {
-      var hostAddr = st && (st.tailnetIp || st.tailnetDns);
-      return hostAddr ? 'http://' + hostAddr + ':' + st.port : '';
+      return (st && st.available && st.anthropicBaseUrl) || '';
     }
     function masked(k) {
       if (!k) return '—';
@@ -196,7 +195,7 @@
       err = '';
       render();
       try {
-        st = await invoke(rotate ? 'kiro_tailnet_rotate' : 'kiro_tailnet_get');
+        st = await invoke(rotate ? 'kiro_tailnet_rotate' : 'kiro_tailnet');
         if (my !== seq) return;
         if (rotate) revealed = true;
       } catch (e) {
@@ -209,7 +208,7 @@
       }
     }
     async function setMode(tailnet) {
-      if (busy || loading || (st && !!st.tailnet === tailnet)) return;
+      if (busy || loading || (st && !!st.enabled === tailnet)) return;
       var my = ++seq;
       busy = true; confirm = false; err = '';
       render();
@@ -226,7 +225,7 @@
       }
     }
     function render() {
-      var enabled = !!(st && st.tailnet);
+      var enabled = !!(st && st.enabled);
       seg.set(enabled ? 'tailnet' : 'local', segReady);
       segReady = true;
       seg.setDisabled(busy || loading || !st);
@@ -240,7 +239,7 @@
       if (!showBody) return;
       var u = baseUrl();
       var k = st.apiKey || '';
-      fUrl.val.textContent = u || '未检测到 Tailscale 地址';
+      fUrl.val.textContent = u || '暂不可用';
       fUrl.cp.disabled = !u;
       fKey.val.textContent = revealed ? (k || '—') : masked(k);
       fKey.extra.textContent = revealed ? '隐藏' : '显示';
@@ -249,7 +248,7 @@
       envWrap.hidden = !(u && k);
       if (u && k) envPre.textContent = envText(revealed);
       footHint.textContent = !u
-        ? '本机还没连上 Tailscale；连上后这里的地址就能被其它设备访问。'
+        ? (st.reason || '本机还没连上 Tailscale；连上后这里的地址就能被其它设备访问。')
         : '在其它设备的 Claude Code 里按上面两行配置，或用本机地址连 Cosyee。';
       bRotate.disabled = busy || loading;
       conf.hidden = !confirm;

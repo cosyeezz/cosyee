@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-kiro-tailnet-set"
+description = "Enables the kiro_tailnet_set command without any pre-configured scope."
+commands.allow = ["kiro_tailnet_set"]
+
+[[permission]]
+identifier = "deny-kiro-tailnet-set"
+description = "Denies the kiro_tailnet_set command without any pre-configured scope."
+commands.deny = ["kiro_tailnet_set"]

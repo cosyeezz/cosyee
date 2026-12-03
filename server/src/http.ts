@@ -724,14 +724,16 @@ export function createHandler(deps: HttpDeps) {
   }
 
   async function kiroTailnet(kiro: KiroService, rotate: boolean): Promise<KiroTailnetAccess> {
+    const enabled = kiro.tailnetKey.enabled();
+    if (!enabled) return { enabled, available: false, reason: '内网访问已关闭，只有本机能用' };
     if ((deps.host ?? '127.0.0.1') !== TAILSCALE_MODE) {
-      return { available: false, reason: '本机服务没有以 Tailscale 模式运行，其它设备连不进来' };
+      return { enabled, available: false, reason: '本机服务没有以 Tailscale 模式运行，其它设备连不进来' };
     }
     const origin = tailnetOrigin();
-    if (!origin) return { available: false, reason: '还没检测到 Tailscale（没启动或没登录）' };
+    if (!origin) return { enabled, available: false, reason: '还没检测到 Tailscale（没启动或没登录）' };
     const apiKey = rotate ? await kiro.tailnetKey.rotate() : await kiro.tailnetKey.get();
     const base = origin + KIRO_TAILNET_PREFIX;
-    return { available: true, apiKey, anthropicBaseUrl: base, openaiBaseUrl: base + '/v1' };
+    return { enabled, available: true, apiKey, anthropicBaseUrl: base, openaiBaseUrl: base + '/v1' };
   }
 
   async function kiroRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string, q: URLSearchParams): Promise<void> {
@@ -750,11 +752,17 @@ export function createHandler(deps: HttpDeps) {
       return sendJson(res, 200, await kiro.adminAccess());
     }
     // tailnet 访问用的 Key 与地址：同样只给本机原生客户端（Key 明文）
-    if (method === 'POST' && (p === '/api/kiro/tailnet' || p === '/api/kiro/tailnet/rotate')) {
+    // /enabled?enabled=0|1 切换内网访问开关，返回切换后的信息（不读请求体）
+    if (method === 'POST' && (p === '/api/kiro/tailnet' || p === '/api/kiro/tailnet/rotate' || p === '/api/kiro/tailnet/enabled')) {
       if (!fromLocal(req)) throw new HttpError(403, '只能从本机获取 kiro.rs 内网访问信息');
       const h = req.headers;
       if (h.origin || h['sec-fetch-site'] || h['sec-fetch-mode']) {
         throw new HttpError(403, '浏览器网页不能读取 kiro.rs 内网访问 Key');
+      }
+      if (p.endsWith('/enabled')) {
+        const flag = q.get('enabled');
+        if (flag !== '0' && flag !== '1') throw new HttpError(400, 'enabled 只能是 0 或 1');
+        kiro.tailnetKey.setEnabled(flag === '1');
       }
       return sendJson(res, 200, await kiroTailnet(kiro, p.endsWith('/rotate')));
     }
@@ -2803,7 +2811,9 @@ export function createHandler(deps: HttpDeps) {
       // 不查 Origin：要带 Key 才能用，网页里的 tailnet 应用（CORS 由 kiro.rs 处理）也要能调。
       if (url.pathname === KIRO_TAILNET_PREFIX || url.pathname.startsWith(KIRO_TAILNET_PREFIX + '/')) {
         const upstream = kiroUpstreamPath(url.pathname);
-        if (bindHost !== TAILSCALE_MODE || !deps.kiro || !upstream) throw new HttpError(404, '未找到');
+        if (bindHost !== TAILSCALE_MODE || !deps.kiro || !upstream || !deps.kiro.tailnetKey.enabled()) {
+          throw new HttpError(404, '未找到');
+        }
         if (!hostAllowed(req.headers.host, port, bindHost)) throw new HttpError(403, 'Host 不允许');
         const running = deps.kiro.proxy.serviceState().proxy === 'ready';
         return forwardToKiro(req, res, running ? deps.kiro.proxy.port() : null, upstream + url.search);

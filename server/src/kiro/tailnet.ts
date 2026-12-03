@@ -2,6 +2,7 @@
 // - 不分组（能用全部凭据），与各账号的 Key、系统 Key（id=0）都分开，可以单独轮换
 // - 明文只在创建 / 轮换时返回一次，存在服务数据目录的 tailnet-key.json（0600），只经本机接口给桌面客户端
 // - 文件里的 id 在服务里已经不存在（服务数据被重置、在管理页面里删掉了）时重新创建
+// - 另有内网访问开关（tailnet-access.json），客户端「仅本机 / Tailscale 内网」切换用
 import fs from 'node:fs';
 import path from 'node:path';
 import type { KiroProxyManager } from './proxy.js';
@@ -9,6 +10,8 @@ import { adminErrorMessage } from './proxy.js';
 import { writeFileAtomic } from './sanitize.js';
 
 export const TAILNET_KEY_FILE = 'tailnet-key.json';
+/** 内网访问开关（{ enabled }），关掉后 /kiro/ 转发一律 404，Key 保留 */
+export const TAILNET_ACCESS_FILE = 'tailnet-access.json';
 const KEY_NAME = 'cosyee tailnet';
 
 interface StoredKey {
@@ -46,6 +49,23 @@ export class KiroTailnetKey {
 
   private write(k: StoredKey): void {
     writeFileAtomic(this.file(), JSON.stringify(k, null, 2) + '\n', 0o600);
+  }
+
+  private accessFile(): string {
+    return path.join(this.dataDir(), TAILNET_ACCESS_FILE);
+  }
+
+  /** 内网访问开关：没设置过视为开（保持旧版行为：Tailscale 模式下 /kiro/ 一直可用） */
+  enabled(): boolean {
+    try {
+      return asRecord(JSON.parse(fs.readFileSync(this.accessFile(), 'utf8'))).enabled !== false;
+    } catch {
+      return true;
+    }
+  }
+
+  setEnabled(on: boolean): void {
+    writeFileAtomic(this.accessFile(), JSON.stringify({ enabled: on }, null, 2) + '\n', 0o600);
   }
 
   private serial<T>(fn: () => Promise<T>): Promise<T> {
