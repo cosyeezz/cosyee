@@ -1,0 +1,1669 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>组件陈列 · 暖石墨</title>
+<style>
+:root {
+  --fs-3xs: 10.5px;
+  --fs-2xs: 11px;
+  --fs-xs: 12px;
+  --fs-sm: 13px;
+  --fs-md: 14px;
+  --fs-lg: 16px;
+  --fs-xl: 20px;
+  --r-xs: 4px;
+  --r-sm: 6px;
+  --r-md: 10px;
+  --r-lg: 14px;
+  --r-xl: 20px;
+  --r-pill: 999px;
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 24px;
+  --sp-6: 32px;
+  --ctl-xs: 22px;
+  --ctl-sm: 24px;
+  --ctl-md: 28px;
+  --ctl-lg: 32px;
+  --ctl-xl: 36px;
+
+  --ui-btn-sm-height: var(--ctl-sm);
+  --ui-btn-sm-radius: var(--r-sm);
+  --ui-btn-sm-fs: var(--fs-2xs);
+  --ui-btn-sm-padx: var(--sp-2);
+  --ui-btn-md-height: var(--ctl-md);
+  --ui-btn-md-radius: var(--r-sm);
+  --ui-btn-md-fs: var(--fs-xs);
+  --ui-btn-md-padx: var(--sp-3);
+  --ui-icon-btn-sm-size: var(--ctl-sm);
+  --ui-icon-btn-sm-radius: var(--r-sm);
+  --ui-icon-btn-md-size: var(--ctl-md);
+  --ui-icon-btn-md-radius: var(--r-sm);
+  --ui-toggle-group-sm-height: var(--ctl-sm);
+  --ui-toggle-group-sm-radius: var(--r-sm);
+  --ui-toggle-group-sm-fs: var(--fs-2xs);
+  --ui-toggle-group-md-height: var(--ctl-md);
+  --ui-toggle-group-md-radius: var(--r-sm);
+  --ui-toggle-group-md-fs: var(--fs-xs);
+  --ui-input-sm-height: var(--ctl-sm);
+  --ui-input-sm-radius: var(--r-sm);
+  --ui-input-sm-fs: var(--fs-2xs);
+  --ui-input-md-height: var(--ctl-md);
+  --ui-input-md-radius: var(--r-sm);
+  --ui-input-md-fs: var(--fs-xs);
+  --ui-textarea-radius: var(--r-sm);
+  --ui-textarea-fs: var(--fs-xs);
+  --ui-select-sm-height: var(--ctl-sm);
+  --ui-select-sm-radius: var(--r-sm);
+  --ui-select-sm-fs: var(--fs-2xs);
+  --ui-select-md-height: var(--ctl-md);
+  --ui-select-md-radius: var(--r-sm);
+  --ui-select-md-fs: var(--fs-xs);
+  --ui-checkbox-radius: var(--r-sm);
+  --ui-seg-sm-height: var(--ctl-sm);
+  --ui-seg-sm-radius: var(--r-pill);
+  --ui-seg-sm-fs: var(--fs-2xs);
+  --ui-seg-md-height: var(--ctl-md);
+  --ui-seg-md-radius: var(--r-pill);
+  --ui-seg-md-fs: var(--fs-xs);
+  --ui-field-gap: var(--sp-3);
+  --ui-field-fs: var(--fs-xs);
+  --ui-badge-radius: var(--r-pill);
+  --ui-badge-fs: var(--fs-xs);
+  --ui-chip-sm-height: var(--ctl-sm);
+  --ui-chip-sm-radius: var(--r-pill);
+  --ui-chip-sm-fs: var(--fs-2xs);
+  --ui-chip-md-height: var(--ctl-md);
+  --ui-chip-md-radius: var(--r-pill);
+  --ui-chip-md-fs: var(--fs-xs);
+  --ui-card-radius: var(--r-md);
+  --ui-card-pad: var(--sp-4);
+  --ui-list-rowHeight: var(--ctl-md);
+  --ui-list-radius: var(--r-sm);
+  --ui-list-fs: var(--fs-xs);
+  --ui-tooltip-radius: var(--r-sm);
+  --ui-tooltip-fs: var(--fs-xs);
+  --ui-toast-radius: var(--r-sm);
+  --ui-toast-fs: var(--fs-xs);
+  --ui-progress-radius: var(--r-sm);
+  --ui-skeleton-radius: var(--r-sm);
+  --ui-popover-radius: var(--r-md);
+  --ui-popover-pad: var(--sp-3);
+  --ui-menu-radius: var(--r-sm);
+  --ui-menu-itemHeight: var(--ctl-md);
+  --ui-menu-fs: var(--fs-xs);
+  --ui-dialog-sm-radius: var(--r-md);
+  --ui-dialog-sm-pad: var(--sp-4);
+  --ui-dialog-md-radius: var(--r-md);
+  --ui-dialog-md-pad: var(--sp-4);
+  --ui-dialog-lg-radius: var(--r-md);
+  --ui-dialog-lg-pad: var(--sp-4);
+  --ui-tabs-height: var(--ctl-md);
+  --ui-tabs-fs: var(--fs-xs);
+  --ui-collapsible-headerHeight: var(--ctl-md);
+  --ui-collapsible-fs: var(--fs-xs);
+  --ui-surface-radius: var(--r-md);
+  --ui-surface-pad: var(--sp-4);
+  --font-sans: Inter, "Noto Sans SC", "Source Han Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+  --lh: 1.6;
+  --side-w: clamp(240px, 20vw, 360px);
+  --sidebar-w: var(--side-w);
+  --context-w: var(--side-w);
+  --sidebar-w-narrow: 320px;
+  --context-w-narrow: 340px;
+  --content-max: 820px;
+  --dur-fast: 120ms;
+  --dur: 200ms;
+  --ease: cubic-bezier(.2, .8, .2, 1);
+  --dur-drawer: 280ms;
+  --ease-drawer: cubic-bezier(.32, .72, 0, 1);
+}
+
+.g-theme-dark {
+  color-scheme: dark;
+  --bg: #1b1916;
+  --bg-sidebar: #141210;
+  --bg-elev: #24221f;
+  --bg-input: #262320;
+  --bg-menu: #2a2723;
+  --bg-hover: #302d2a;
+  --bg-active: #2d2925;
+  --border: #2e2b28;
+  --border-strong: #43403c;
+  --text: #ece9e5;
+  --text-2: #bcb8b4;
+  --text-3: #99958f;
+  --accent: #e8e2d8;
+  --on-accent: #1b1916;
+  --dot-running: #3ddc97;
+  --dot-attention: #ff8a3d;
+  --ok: #3ddc97;
+  --danger: #ff5d5d;
+  --warn: #f5a524;
+  --new-chat: #ff8c42;
+  --dot-unread: var(--accent);
+  --shadow: 0 8px 28px rgba(0, 0, 0, .45);
+  --scrim: rgba(0, 0, 0, .45);
+  --ctx-1: #7f9cc4;
+  --ctx-2: #b48fb0;
+  --ctx-3: #5fae98;
+  --ctx-other: #9ca3af;
+  --ctx-buffer: #6b7280;
+  --ctx-free: #2b2826;
+  --mat-panel: rgb(20 18 16 / .78);
+  --mat-bar: rgb(27 25 22 / .62);
+  --mat-card: rgb(38 35 32 / .66);
+  --mat-pop: rgb(44 41 37 / .76);
+  --mat-blur: blur(22px) saturate(1.5);
+  --mat-edge: rgb(255 255 255 / .07);
+  --mat-hi: inset 0 1px 0 rgb(255 255 255 / .06);
+  --mat-grain-o: .05;
+  --ambient: 
+    radial-gradient(1100px 680px at 8% -12%, rgb(232 226 216 / .06), transparent 62%),
+    radial-gradient(900px 620px at 104% 112%, rgb(255 140 66 / .09), transparent 60%),
+    radial-gradient(700px 500px at 60% 40%, rgb(139 123 255 / .04), transparent 70%);
+}
+
+.g-theme-light {
+  color-scheme: light;
+  --bg: #fcfcfb;
+  --bg-sidebar: #f5f4f2;
+  --bg-elev: #ffffff;
+  --bg-input: #ffffff;
+  --bg-menu: #ffffff;
+  --bg-hover: #efeeeb;
+  --bg-active: #e9e7e3;
+  --border: #e7e5e1;
+  --border-strong: #d6d3ce;
+  --text: #1d1c1a;
+  --text-2: #4a4845;
+  --text-3: #6b6864;
+  --accent: #2b2723;
+  --on-accent: #f6f2ec;
+  --dot-running: #0f9d63;
+  --dot-attention: #e2620f;
+  --ok: #1fa971;
+  --danger: #dc2f3f;
+  --warn: #c77d0a;
+  --new-chat: #d9601a;
+  --dot-unread: var(--accent);
+  --scrim: rgba(20, 18, 15, .18);
+  --shadow: 0 10px 30px rgba(20, 18, 15, .10), 0 1px 3px rgba(20, 18, 15, .06);
+  --ctx-1: #5d7fae;
+  --ctx-2: #9a6f96;
+  --ctx-3: #3f9580;
+  --ctx-free: #ebe9e5;
+  --mat-panel: rgb(246 245 243 / .74);
+  --mat-bar: rgb(252 252 251 / .66);
+  --mat-card: rgb(255 255 255 / .72);
+  --mat-pop: rgb(255 255 255 / .80);
+  --mat-blur: blur(22px) saturate(1.8);
+  --mat-edge: rgb(20 18 15 / .07);
+  --mat-hi: inset 0 1px 0 rgb(255 255 255 / .9);
+  --mat-grain-o: .035;
+  --ambient: 
+    radial-gradient(1100px 680px at 8% -12%, rgb(43 39 35 / .05), transparent 62%),
+    radial-gradient(900px 620px at 104% 112%, rgb(217 96 26 / .07), transparent 60%),
+    radial-gradient(700px 500px at 60% 40%, rgb(139 123 255 / .04), transparent 70%);
+}
+/*
+ * Reference UI kit stylesheet (27 core + 7 layout components).
+ * Tokens: references only design-system CSS variables (roles, scales, component slots, passthrough).
+ * Modifiers: {class}--{variant} and {class}--{size}; omitting defaults to first variant and md size.
+ * States: native pseudo-classes/ARIA attributes paired with static showcase classes (.is-*).
+ */
+
+/* base */
+[class^="ui-"], [class*=" ui-"], [class^="ui-"] *, [class*=" ui-"] * { box-sizing: border-box; }
+.ui-stack, .ui-surface, .ui-card, .ui-split__main, .ui-scroll { container-type: inline-size; }
+@keyframes ui-spin { to { transform: rotate(360deg); } }
+@keyframes ui-shimmer { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
+@keyframes ui-indeterminate {
+  0% { transform: translateX(-100%); }
+  50% { transform: translateX(80%); }
+  100% { transform: translateX(260%); }
+}
+
+/* button */
+.ui-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-1);
+  min-width: 0;
+  max-width: 100%;
+  height: var(--ui-btn-md-height, var(--ctl-md));
+  padding: 0 var(--ui-btn-md-padx, var(--sp-3));
+  border-radius: var(--ui-btn-md-radius, var(--r-sm));
+  font-family: var(--font-sans);
+  font-size: var(--ui-btn-md-fs, var(--fs-xs));
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text);
+  background: color-mix(in srgb, var(--text) 4%, transparent);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  user-select: none;
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+}
+.ui-btn--sm {
+  height: var(--ui-btn-sm-height, var(--ctl-sm));
+  padding: 0 var(--ui-btn-sm-padx, var(--sp-2));
+  border-radius: var(--ui-btn-sm-radius, var(--r-sm));
+  font-size: var(--ui-btn-sm-fs, var(--fs-2xs));
+}
+.ui-btn--neutral {
+  background: color-mix(in srgb, var(--text) 4%, transparent);
+  color: var(--text);
+  border-color: var(--border);
+}
+.ui-btn--ghost { background: transparent; color: var(--text-2); border-color: transparent; }
+.ui-btn--primary {
+  background: var(--accent);
+  color: var(--on-accent);
+  border-color: transparent;
+  font-weight: 600;
+}
+.ui-btn--danger {
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 35%, transparent);
+}
+.ui-btn:is(:hover, .is-hover) { background: var(--bg-hover); border-color: var(--border-strong); color: var(--text); }
+.ui-btn--ghost:is(:hover, .is-hover) { background: var(--bg-hover); border-color: transparent; color: var(--text); }
+.ui-btn--primary:is(:hover, .is-hover) {
+  background: color-mix(in srgb, var(--accent) 88%, var(--bg));
+  border-color: transparent;
+  color: var(--on-accent);
+}
+.ui-btn--danger:is(:hover, .is-hover) {
+  background: color-mix(in srgb, var(--danger) 24%, transparent);
+  border-color: color-mix(in srgb, var(--danger) 50%, transparent);
+  color: var(--danger);
+}
+.ui-btn:is(:active, .is-press) { transform: scale(.97); }
+.ui-btn:is(:focus-visible, .is-focus) {
+  outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: 2px;
+}
+.ui-btn:is(:disabled, [aria-disabled="true"], .is-disabled) { opacity: .45; cursor: not-allowed; pointer-events: none; }
+.ui-btn.is-loading { position: relative; color: transparent; pointer-events: none; }
+.ui-btn.is-loading::after {
+  content: "";
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  border-radius: var(--r-pill);
+  border: 2px solid color-mix(in srgb, var(--text) 25%, transparent);
+  border-top-color: var(--text);
+  animation: ui-spin .7s linear infinite;
+}
+.ui-btn--primary.is-loading::after {
+  border-color: color-mix(in srgb, var(--on-accent) 30%, transparent);
+  border-top-color: var(--on-accent);
+}
+.ui-btn--danger.is-loading::after {
+  border-color: color-mix(in srgb, var(--danger) 30%, transparent);
+  border-top-color: var(--danger);
+}
+
+/* icon-button */
+.ui-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: var(--ui-icon-btn-md-size, var(--ctl-md));
+  height: var(--ui-icon-btn-md-size, var(--ctl-md));
+  padding: 0;
+  border-radius: var(--ui-icon-btn-md-radius, var(--r-sm));
+  font-size: var(--fs-md);
+  color: var(--text-2);
+  background: transparent;
+  border: 1px solid transparent;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+}
+.ui-icon-btn--sm {
+  width: var(--ui-icon-btn-sm-size, var(--ctl-sm));
+  height: var(--ui-icon-btn-sm-size, var(--ctl-sm));
+  border-radius: var(--ui-icon-btn-sm-radius, var(--r-sm));
+  font-size: var(--fs-sm);
+}
+.ui-icon-btn--neutral {
+  background: color-mix(in srgb, var(--text) 4%, transparent);
+  color: var(--text);
+  border-color: var(--border);
+}
+.ui-icon-btn:is(:hover, .is-hover) { background: var(--bg-hover); color: var(--text); }
+.ui-icon-btn--neutral:is(:hover, .is-hover) { border-color: var(--border-strong); }
+.ui-icon-btn:is(:active, .is-press) { transform: scale(.95); }
+.ui-icon-btn:is(:focus-visible, .is-focus) {
+  outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: 2px;
+}
+.ui-icon-btn:is(:disabled, [aria-disabled="true"], .is-disabled) { opacity: .45; cursor: not-allowed; pointer-events: none; }
+
+/* toggle-group */
+.ui-toggle-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  height: var(--ui-toggle-group-md-height, var(--ctl-md));
+  border-radius: var(--ui-toggle-group-md-radius, var(--r-md));
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+}
+.ui-toggle-group--sm {
+  height: var(--ui-toggle-group-sm-height, var(--ctl-sm));
+  border-radius: var(--ui-toggle-group-sm-radius, var(--r-md));
+}
+.ui-toggle-group__item {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  min-width: 0;
+  padding: 0 var(--sp-2);
+  border-radius: calc(var(--ui-toggle-group-md-radius, var(--r-md)) - 2px);
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  font-family: var(--font-sans);
+  font-size: var(--ui-toggle-group-md-fs, var(--fs-sm));
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+}
+.ui-toggle-group--sm .ui-toggle-group__item {
+  border-radius: calc(var(--ui-toggle-group-sm-radius, var(--r-md)) - 2px);
+  font-size: var(--ui-toggle-group-sm-fs, var(--fs-xs));
+}
+.ui-toggle-group__item:is(:hover, .is-hover),
+.ui-toggle-group.is-hover .ui-toggle-group__item:first-child { background: var(--bg-hover); color: var(--text); }
+.ui-toggle-group__item:is(:active, .is-press),
+.ui-toggle-group.is-press .ui-toggle-group__item:first-child { transform: scale(.96); }
+.ui-toggle-group__item:is(:focus-visible, .is-focus),
+.ui-toggle-group.is-focus .ui-toggle-group__item:first-child {
+  outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: 1px;
+}
+.ui-toggle-group__item:is([aria-pressed="true"], [data-state="on"], .is-on),
+.ui-toggle-group.is-on .ui-toggle-group__item:first-child {
+  background: color-mix(in srgb, var(--accent) 18%, var(--bg-menu));
+  color: var(--accent);
+}
+.ui-toggle-group:is(:disabled, [aria-disabled="true"], .is-disabled),
+.ui-toggle-group__item:is(:disabled, .is-disabled) { opacity: .45; pointer-events: none; }
+
+/* link */
+.ui-link {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  font-family: var(--font-sans);
+  font-size: var(--fs-sm);
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  border-radius: var(--r-sm);
+  cursor: pointer;
+  transition: color var(--dur-fast) var(--ease), text-decoration-color var(--dur-fast) var(--ease);
+}
+.ui-link--subtle { color: var(--text-2); text-decoration-color: transparent; }
+.ui-link:is(:hover, .is-hover) { text-decoration-color: currentColor; }
+.ui-link--subtle:is(:hover, .is-hover) {
+  color: var(--text);
+  text-decoration-color: color-mix(in srgb, var(--text) 45%, transparent);
+}
+.ui-link:is(:visited, .is-visited) { color: color-mix(in srgb, var(--accent) 70%, var(--text-2)); }
+.ui-link:is(:focus-visible, .is-focus) {
+  outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: 2px;
+}
+
+/* text-field */
+.ui-input {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  height: var(--ui-input-md-height, var(--ctl-md));
+  padding: 0 var(--sp-3);
+  border-radius: var(--ui-input-md-radius, var(--r-sm));
+  font-family: var(--font-sans);
+  font-size: var(--ui-input-md-fs, var(--fs-xs));
+  color: var(--text);
+  background: var(--bg-input);
+  border: 1px solid var(--border-strong);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  outline: none;
+  transition: border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
+}
+.ui-input::placeholder { color: var(--text-3); }
+.ui-input--sm {
+  height: var(--ui-input-sm-height, var(--ctl-sm));
+  padding: 0 var(--sp-2);
+  border-radius: var(--ui-input-sm-radius, var(--r-sm));
+  font-size: var(--ui-input-sm-fs, var(--fs-2xs));
+}
+.ui-input:is(:hover, .is-hover) { border-color: color-mix(in srgb, var(--text) 30%, var(--border-strong)); }
+.ui-input:is(:focus, :focus-visible, .is-focus) {
+  border-color: var(--field-focus-border, color-mix(in srgb, var(--accent) 45%, var(--border-strong)));
+  outline: none;
+}
+.ui-input:is([aria-invalid="true"], .is-invalid) { border-color: var(--danger); }
+.ui-input:is(:read-only, .is-readonly) { background: var(--bg-elev); border-style: dashed; color: var(--text-2); }
+.ui-input:is(:disabled, [aria-disabled="true"], .is-disabled) { opacity: .48; background: var(--bg-elev); cursor: not-allowed; }
+
+.ui-input-wrap {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  width: 100%;
+  min-width: 0;
+  height: var(--ui-input-md-height, var(--ctl-md));
+  padding: 0 var(--sp-2);
+  border-radius: var(--ui-input-md-radius, var(--r-sm));
+  background: var(--bg-input);
+  border: 1px solid var(--border-strong);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: var(--ui-input-md-fs, var(--fs-xs));
+  transition: border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
+}
+.ui-input-wrap--sm {
+  height: var(--ui-input-sm-height, var(--ctl-sm));
+  border-radius: var(--ui-input-sm-radius, var(--r-sm));
+  font-size: var(--ui-input-sm-fs, var(--fs-2xs));
+}
+.ui-input-wrap:hover { border-color: color-mix(in srgb, var(--text) 30%, var(--border-strong)); }
+.ui-input-wrap:focus-within {
+  border-color: var(--field-focus-border, color-mix(in srgb, var(--accent) 45%, var(--border-strong)));
+}
+.ui-input-wrap.is-invalid { border-color: var(--danger); }
+.ui-input-wrap.is-disabled { opacity: .48; background: var(--bg-elev); cursor: not-allowed; }
+.ui-input-wrap__prefix,
+.ui-input-wrap__suffix {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-3);
+}
+.ui-input-wrap__input {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  outline: none;
+}
+.ui-input-wrap__input::placeholder { color: var(--text-3); }
+
+/* textarea */
+.ui-textarea {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  min-height: 80px;
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--ui-textarea-radius, var(--r-md));
+  font-family: var(--font-sans);
+  font-size: var(--ui-textarea-fs, var(--fs-sm));
+  line-height: var(--lh);
+  color: var(--text);
+  background: var(--bg-input);
+  border: 1px solid var(--border-strong);
+  resize: vertical;
+  transition: border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
+}
+.ui-textarea::placeholder { color: var(--text-3); }
+.ui-textarea:is(:hover, .is-hover) { border-color: color-mix(in srgb, var(--text) 30%, var(--border-strong)); }
+.ui-textarea:is(:focus, :focus-visible, .is-focus) {
+  border-color: var(--accent);
+  outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: 1px;
+}
+.ui-textarea:is([aria-invalid="true"], .is-invalid) {
+  border-color: var(--danger);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--danger) 20%, transparent);
+}
+.ui-textarea:is(:disabled, [aria-disabled="true"], .is-disabled) { opacity: .48; background: var(--bg-elev); cursor: not-allowed; }
+
+/* select */
+.ui-select {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  height: var(--ui-select-md-height, var(--ctl-md));
+  padding: 0 var(--sp-5) 0 var(--sp-3);
+  border-radius: var(--ui-select-md-radius, var(--r-md));
+  font-family: var(--font-sans);
+  font-size: var(--ui-select-md-fs, var(--fs-sm));
+  color: var(--text);
+  background-color: var(--bg-input);
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--text-2) 50%),
+    linear-gradient(135deg, var(--text-2) 50%, transparent 50%);
+  background-position: calc(100% - 14px) 50%, calc(100% - 9px) 50%;
+  background-size: 5px 5px, 5px 5px;
+  background-repeat: no-repeat;
+  border: 1px solid var(--border-strong);
+  appearance: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  transition: border-color var(--dur-fast) var(--ease), background-color var(--dur-fast) var(--ease);
+}
+.ui-select--sm {
+  height: var(--ui-select-sm-height, var(--ctl-sm));
+  padding: 0 var(--sp-5) 0 var(--sp-2);
+  border-radius: var(--ui-select-sm-radius, var(--r-md));
+  font-size: var(--ui-select-sm-fs, var(--fs-xs));
+}
+.ui-select:is(:hover, .is-hover) { border-color: color-mix(in srgb, var(--text) 30%, var(--border-strong)); background-color: var(--bg-hover); }
+.ui-select:is(:focus, :focus-visible, .is-focus) {
+  border-color: var(--accent);
+  outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: 1px;
+}
+.ui-select:is([data-state="open"], .is-open) { border-color: var(--accent); background-color: var(--bg-menu); }
+.ui-select:is([aria-invalid="true"], .is-invalid) {
+  border-color: var(--danger);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--danger) 20%, transparent);
+}
+.ui-select:is(:disabled, [aria-disabled="true"], .is-disabled) { opacity: .48; cursor: not-allowed; }
+
+/* checkbox */
+.ui-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  font-family: var(--font-sans);
+  font-size: var(--fs-sm);
+  color: var(--text);
+  cursor: pointer;
+  user-select: none;
+}
+.ui-checkbox__input { position: absolute; width: 1px; height: 1px; opacity: 0; margin: 0; }
+.ui-checkbox__box {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+  border-radius: var(--ui-checkbox-radius, var(--r-sm));
+  background: var(--bg-input);
+  border: 1px solid var(--border-strong);
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+}
+.ui-checkbox:is(:hover, .is-hover) .ui-checkbox__box { border-color: var(--accent); background: var(--bg-hover); }
+.ui-checkbox__input:focus-visible + .ui-checkbox__box,
+.ui-checkbox.is-focus .ui-checkbox__box {
+  outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: 2px;
+}
+.ui-checkbox__input:checked + .ui-checkbox__box,
+.ui-checkbox:is([aria-checked="true"], [data-state="checked"], .is-checked) .ui-checkbox__box {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.ui-checkbox__input:checked + .ui-checkbox__box::after,
+.ui-checkbox:is([aria-checked="true"], [data-state="checked"], .is-checked) .ui-checkbox__box::after {
+  content: "";
+  width: 5px;
+  height: 9px;
+  border-right: 2px solid var(--on-accent);
+  border-bottom: 2px solid var(--on-accent);
+  transform: translateY(-1px) rotate(45deg);
+}
+.ui-checkbox__input:indeterminate + .ui-checkbox__box,
+.ui-checkbox:is([aria-checked="mixed"], .is-indeterminate) .ui-checkbox__box {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.ui-checkbox__input:indeterminate + .ui-checkbox__box::after,
+.ui-checkbox:is([aria-checked="mixed"], .is-indeterminate) .ui-checkbox__box::after {
+  content: "";
+  width: 10px;
+  height: 2px;
+  border: 0;
+  border-radius: var(--r-pill);
+  background: var(--on-accent);
+  transform: none;
+}
+.ui-checkbox:is([aria-disabled="true"], .is-disabled) { opacity: .45; cursor: not-allowed; pointer-events: none; }
+
+/* radio */
+.ui-radio {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  font-family: var(--font-sans);
+  font-size: var(--fs-sm);
+  color: var(--text);
+  cursor: pointer;
+  user-select: none;
+}
+.ui-radio__input { position: absolute; width: 1px; height: 1px; opacity: 0; margin: 0; }
+.ui-radio__dot {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+  border-radius: var(--r-pill);
+  background: var(--bg-input);
+  border: 1px solid var(--border-strong);
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+}
+.ui-radio:is(:hover, .is-hover) .ui-radio__dot { border-color: var(--accent); background: var(--bg-hover); }
+.ui-radio__input:focus-visible + .ui-radio__dot,
+.ui-radio.is-focus .ui-radio__dot {
+  outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: 2px;
+}
+.ui-radio__input:checked + .ui-radio__dot,
+.ui-radio:is([aria-checked="true"], [data-state="checked"], .is-checked) .ui-radio__dot {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.ui-radio__input:checked + .ui-radio__dot::after,
+.ui-radio:is([aria-checked="true"], [data-state="checked"], .is-checked) .ui-radio__dot::after {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: var(--r-pill);
+  background: var(--on-accent);
+}
+.ui-radio:is([aria-disabled="true"], .is-disabled) { opacity: .45; cursor: not-allowed; pointer-events: none; }
+
+/* switch */
+.ui-switch {
+  position: relative;
+  isolation: isolate;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  width: 34px;
+  height: 20px;
+  padding: 2px;
+  border: 0;
+  border-radius: var(--r-pill);
+  background: color-mix(in srgb, var(--text) 16%, transparent);
+  box-shadow: inset 0 1px 1px color-mix(in srgb, var(--bg) 45%, transparent), inset 0 0 0 0.5px color-mix(in srgb, var(--text) 10%, transparent);
+  cursor: pointer;
+  transition: background var(--dur) var(--ease), box-shadow var(--dur-fast) var(--ease);
+}
+:root[data-theme="light"] .ui-switch,
+.g-theme-light .ui-switch {
+  background: color-mix(in srgb, var(--text) 14%, transparent);
+  box-shadow: inset 0 1px 1px color-mix(in srgb, var(--text) 10%, transparent);
+}
+.ui-switch--sm { width: 30px; height: 18px; }
+.ui-switch__thumb {
+  display: block;
+  width: 16px;
+  height: 16px;
+  border-radius: var(--r-pill);
+  background: color-mix(in srgb, var(--text) 72%, var(--bg));
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--bg) 50%, transparent);
+  transition: transform var(--dur) var(--ease), background var(--dur) var(--ease);
+}
+:root[data-theme="light"] .ui-switch__thumb,
+.g-theme-light .ui-switch__thumb {
+  background: var(--bg-elev);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--text) 24%, transparent), 0 0 0 0.5px color-mix(in srgb, var(--text) 8%, transparent);
+}
+.ui-switch--sm .ui-switch__thumb { width: 14px; height: 14px; }
+.ui-switch:is(:hover, .is-hover) {
+  box-shadow: inset 0 1px 1px color-mix(in srgb, var(--bg) 45%, transparent), inset 0 0 0 0.5px color-mix(in srgb, var(--text) 24%, transparent);
+}
+.ui-switch:is(:focus-visible, .is-focus) {
+  outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: 2px;
+}
+.ui-switch:is([aria-checked="true"], [data-state="checked"], .is-checked) {
+  background: var(--accent);
+  box-shadow: var(--mat-hi);
+}
+.ui-switch:is([aria-checked="true"], [data-state="checked"], .is-checked) .ui-switch__thumb {
+  background: var(--on-accent);
+  transform: translateX(14px);
+}
+.ui-switch--sm:is([aria-checked="true"], [data-state="checked"], .is-checked) .ui-switch__thumb {
+  transform: translateX(12px);
+}
+.ui-switch:is(:disabled, [aria-disabled="true"], .is-disabled) { opacity: .45; cursor: not-allowed; pointer-events: none; }
+
+/* slider */
+.ui-slider {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-width: 120px;
+  height: var(--ctl-sm);
+  cursor: pointer;
+}
+.ui-slider__track { position: relative; width: 100%; height: 6px; border-radius: var(--r-pill); background: var(--border); }
+.ui-slider__fill { height: 100%; width: var(--ui-slider-pct, 60%); border-radius: var(--r-pill); background: var(--accent); }
+.ui-slider__thumb {
+  position: absolute;
+  top: 50%;
+  left: var(--ui-slider-pct, 60%);
+  width: 16px;
+  height: 16px;
+  border-radius: var(--r-pill);
+  background: var(--bg-menu);
+  border: 2px solid var(--accent);
+  box-shadow: var(--shadow);
+  transform: translate(-50%, -50%);
+  transition: transform var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
+}
+.ui-slider:is(:hover, .is-hover) .ui-slider__thumb { transform: translate(-50%, -50%) scale(1.12); }
+.ui-slider:is(:active, .is-active) .ui-slider__thumb {
+  transform: translate(-50%, -50%) scale(1.18);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 25%, transparent);
+}
+.ui-slider:is(:focus-visible, .is-focus) { outline: none; }
+.ui-slider:is(:focus-visible, .is-focus) .ui-slider__thumb {
+  outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: 2px;
+}
+.ui-slider:is([aria-disabled="true"], .is-disabled) { opacity: .45; cursor: not-allowed; pointer-events: none; }
+
+/* segmented-control */
+.ui-seg {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  height: var(--ui-seg-md-height, var(--ctl-md));
+  border-radius: var(--ui-seg-md-radius, var(--r-pill));
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  border: 0;
+}
+.ui-seg--sm {
+  height: var(--ui-seg-sm-height, var(--ctl-sm));
+  border-radius: var(--ui-seg-sm-radius, var(--r-pill));
+}
+.ui-seg__thumb {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  left: 2px;
+  border-radius: var(--ui-seg-md-radius, var(--r-pill));
+  background: color-mix(in srgb, var(--text) 16%, transparent);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--bg) 55%, transparent), var(--mat-hi);
+  transition: transform var(--dur) var(--ease), width var(--dur) var(--ease);
+  pointer-events: none;
+}
+:root[data-theme="light"] .ui-seg__thumb,
+.g-theme-light .ui-seg__thumb {
+  background: var(--bg-elev);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--text) 14%, transparent), 0 0 0 0.5px color-mix(in srgb, var(--text) 8%, transparent), var(--mat-hi);
+}
+.ui-seg__item {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  min-width: 0;
+  padding: 0 var(--sp-3);
+  border: 0;
+  border-radius: var(--ui-seg-md-radius, var(--r-pill));
+  background: transparent;
+  color: var(--text-2);
+  font-family: var(--font-sans);
+  font-size: var(--ui-seg-md-fs, var(--fs-xs));
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  transition: color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+}
+.ui-seg--sm .ui-seg__item {
+  padding: 0 var(--sp-2);
+  border-radius: var(--ui-seg-sm-radius, var(--r-pill));
+  font-size: var(--ui-seg-sm-fs, var(--fs-2xs));
+}
+.ui-seg__item:is(:hover, .is-hover),
+.ui-seg.is-hover .ui-seg__item:nth-child(2) {
+  color: var(--text);
+}
+.ui-seg__item:is(:active, .is-press):not(:disabled) { transform: scale(.97); }
+.ui-seg__item:is(:focus-visible, .is-focus),
+.ui-seg.is-focus .ui-seg__item:first-child {
+  outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: 1px;
+}
+.ui-seg__item:is([aria-selected="true"], [data-state="on"], .is-selected),
+.ui-seg.is-selected .ui-seg__item:first-child {
+  background: color-mix(in srgb, var(--text) 16%, transparent);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--bg) 55%, transparent), var(--mat-hi);
+}
+:root[data-theme="light"] .ui-seg__item:is([aria-selected="true"], [data-state="on"], .is-selected),
+:root[data-theme="light"] .ui-seg.is-selected .ui-seg__item:first-child,
+.g-theme-light .ui-seg__item:is([aria-selected="true"], [data-state="on"], .is-selected),
+.g-theme-light .ui-seg.is-selected .ui-seg__item:first-child {
+  background: var(--bg-elev);
+  color: var(--text);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--text) 14%, transparent), 0 0 0 0.5px color-mix(in srgb, var(--text) 8%, transparent), var(--mat-hi);
+}
+.ui-seg:is([aria-disabled="true"], .is-disabled),
+.ui-seg__item:is(:disabled, [aria-disabled="true"], .is-disabled) { opacity: .45; pointer-events: none; cursor: default; }
+
+/* form-field */
+.ui-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ui-field-gap, var(--sp-2));
+  width: 100%;
+  font-family: var(--font-sans);
+  font-size: var(--ui-field-fs, var(--fs-sm));
+}
+.ui-field__label { color: var(--text); font-weight: 500; }
+.ui-field__hint { font-size: var(--fs-xs); color: var(--text-3); }
+.ui-field__error { display: none; font-size: var(--fs-xs); color: var(--danger); }
+.ui-field:is([aria-invalid="true"], .is-invalid) .ui-field__hint { display: none; }
+.ui-field:is([aria-invalid="true"], .is-invalid) .ui-field__error { display: block; }
+.ui-field:is([aria-invalid="true"], .is-invalid) :is(.ui-input, .ui-textarea, .ui-select) { border-color: var(--danger); }
+.ui-field:is([aria-disabled="true"], .is-disabled) { opacity: .48; pointer-events: none; }
+
+/* badge */
+.ui-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  padding: 2px var(--sp-2);
+  border-radius: var(--ui-badge-radius, var(--r-pill));
+  font-family: var(--font-sans);
+  font-size: var(--ui-badge-fs, var(--fs-xs));
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+  color: var(--text-2);
+  background: var(--bg-menu);
+  border: 1px solid var(--border);
+}
+.ui-badge--accent {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+}
+.ui-badge--ok {
+  color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 14%, transparent);
+  border-color: color-mix(in srgb, var(--ok) 32%, transparent);
+}
+.ui-badge--warn {
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 14%, transparent);
+  border-color: color-mix(in srgb, var(--warn) 32%, transparent);
+}
+.ui-badge--danger {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
+  border-color: color-mix(in srgb, var(--danger) 32%, transparent);
+}
+
+/* chip */
+.ui-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-width: 0;
+  max-width: 100%;
+  height: var(--ui-chip-md-height, var(--ctl-md));
+  padding: 0 var(--sp-3);
+  border-radius: var(--ui-chip-md-radius, var(--r-pill));
+  font-family: var(--font-sans);
+  font-size: var(--ui-chip-md-fs, var(--fs-xs));
+  font-weight: 500;
+  color: var(--text);
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  border: 1px solid color-mix(in srgb, var(--text) 10%, transparent);
+  box-shadow: var(--mat-hi);
+  cursor: pointer;
+  user-select: none;
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+}
+:root[data-theme="light"] .ui-chip,
+.g-theme-light .ui-chip {
+  background: var(--mat-card);
+  border-color: var(--mat-edge);
+  box-shadow: var(--mat-hi), 0 1px 2px color-mix(in srgb, var(--text) 10%, transparent);
+}
+.ui-chip--sm {
+  height: var(--ui-chip-sm-height, var(--ctl-sm));
+  padding: 0 var(--sp-2);
+  border-radius: var(--ui-chip-sm-radius, var(--r-pill));
+  font-size: var(--ui-chip-sm-fs, var(--fs-2xs));
+}
+.ui-chip--removable { padding-right: var(--sp-1); }
+.ui-chip__body {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.ui-chip__label { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ui-chip__remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: var(--sp-4);
+  height: var(--sp-4);
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--text-3);
+  font-size: var(--fs-sm);
+  line-height: 1;
+  cursor: pointer;
+  transition: color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
+}
+.ui-chip__remove:hover { color: var(--text); background: var(--bg-hover); }
+.ui-chip--accent {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+}
+.ui-chip:is(:hover, .is-hover) {
+  background: color-mix(in srgb, var(--text) 11%, transparent);
+  border-color: color-mix(in srgb, var(--text) 20%, transparent);
+}
+:root[data-theme="light"] .ui-chip:is(:hover, .is-hover),
+.g-theme-light .ui-chip:is(:hover, .is-hover) {
+  background: var(--bg-elev);
+  border-color: var(--border-strong);
+}
+.ui-chip:is(:active, .is-press) { transform: scale(.96); }
+.ui-chip:is(:focus-visible, .is-focus) {
+  outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: 2px;
+}
+.ui-chip:is([aria-selected="true"], [data-state="on"], .is-selected) {
+  color: var(--text);
+  background: color-mix(in srgb, var(--accent) 16%, var(--bg-elev));
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.ui-chip:is(:disabled, [aria-disabled="true"], .is-disabled) { opacity: .45; cursor: not-allowed; pointer-events: none; }
+
+/* card */
+.ui-card {
+  width: 100%;
+  border-radius: var(--ui-card-radius, var(--r-md));
+  padding: var(--ui-card-pad, var(--sp-4));
+  background: color-mix(in srgb, var(--text) 4%, transparent);
+  border: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+  box-shadow: var(--mat-hi);
+  color: var(--text);
+  font-family: var(--font-sans);
+  transition: border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
+}
+.ui-card--raised {
+  background: var(--bg-elev);
+  border-color: var(--border);
+  box-shadow: var(--mat-hi), var(--shadow);
+}
+.ui-card--glass {
+  background: var(--mat-card);
+  backdrop-filter: var(--mat-blur);
+  -webkit-backdrop-filter: var(--mat-blur);
+  box-shadow: var(--mat-hi), var(--shadow);
+  border: 1px solid var(--mat-edge);
+}
+.ui-card__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  padding-bottom: var(--sp-2);
+  margin-bottom: var(--sp-2);
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+}
+.ui-card__footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--sp-2);
+  padding-top: var(--sp-2);
+  margin-top: var(--sp-2);
+  border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+}
+.ui-card__title { font-size: var(--fs-md); font-weight: 600; color: var(--text); margin: 0 0 var(--sp-1); }
+.ui-card__body { font-size: var(--fs-sm); color: var(--text-2); line-height: var(--lh); margin: 0; }
+.ui-card:is(:hover, .is-hover) {
+  border-color: var(--border-strong);
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+}
+.ui-card--raised:is(:hover, .is-hover) { background: var(--bg-hover); }
+.ui-card:is(:focus-visible, .is-focus) {
+  outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: 2px;
+}
+.ui-card:is([aria-selected="true"], [data-state="on"], .is-selected) {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+/* list */
+.ui-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  margin: 0;
+  padding: var(--sp-1);
+  list-style: none;
+  border-radius: var(--ui-list-radius, var(--r-md));
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  font-family: var(--font-sans);
+}
+.ui-list__item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  min-height: var(--ui-list-rowHeight, var(--ctl-md));
+  padding: 0 var(--sp-3);
+  border-radius: calc(var(--ui-list-radius, var(--r-md)) - 2px);
+  font-size: var(--ui-list-fs, var(--fs-sm));
+  color: var(--text);
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.ui-list__text { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ui-list__meta { flex-shrink: 0; font-size: var(--fs-xs); color: var(--text-2); }
+.ui-list__item:is(:hover, .is-hover),
+.ui-list.is-hover .ui-list__item:first-child { background: var(--bg-hover); }
+.ui-list__item:is(:focus-visible, .is-focus),
+.ui-list.is-focus .ui-list__item:first-child {
+  outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: -2px;
+}
+.ui-list__item:is([aria-selected="true"], [data-state="on"], .is-selected),
+.ui-list.is-selected .ui-list__item:first-child {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+}
+.ui-list:is([aria-disabled="true"], .is-disabled),
+.ui-list__item:is([aria-disabled="true"], .is-disabled) { opacity: .45; pointer-events: none; }
+
+/* divider */
+.ui-divider { display: block; width: 100%; height: 1px; margin: 0; border: 0; background: var(--border); }
+.ui-divider--vertical { width: 1px; height: auto; min-height: var(--ctl-md); align-self: stretch; }
+
+/* tooltip */
+.ui-tooltip {
+  display: inline-block;
+  max-width: 240px;
+  padding: var(--sp-1) var(--sp-2);
+  border-radius: var(--ui-tooltip-radius, var(--r-md));
+  font-family: var(--font-sans);
+  font-size: var(--ui-tooltip-fs, var(--fs-xs));
+  line-height: var(--lh);
+  color: var(--text);
+  background: var(--bg-menu);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow);
+}
+
+/* toast */
+.ui-toast {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  max-width: 360px;
+  padding: var(--sp-3) var(--sp-4);
+  border-radius: var(--ui-toast-radius, var(--r-md));
+  font-family: var(--font-sans);
+  font-size: var(--ui-toast-fs, var(--fs-sm));
+  line-height: var(--lh);
+  color: var(--text);
+  background: var(--bg-menu);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow);
+}
+.ui-toast__dot { width: 8px; height: 8px; border-radius: var(--r-pill); flex-shrink: 0; background: var(--text-3); }
+.ui-toast__text { flex: 1; min-width: 0; }
+.ui-toast__action {
+  flex-shrink: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font-family: var(--font-sans);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  cursor: pointer;
+}
+.ui-toast--ok { border-color: color-mix(in srgb, var(--ok) 45%, var(--border)); }
+.ui-toast--ok .ui-toast__dot { background: var(--ok); }
+.ui-toast--warn { border-color: color-mix(in srgb, var(--warn) 45%, var(--border)); }
+.ui-toast--warn .ui-toast__dot { background: var(--warn); }
+.ui-toast--danger { border-color: color-mix(in srgb, var(--danger) 45%, var(--border)); }
+.ui-toast--danger .ui-toast__dot { background: var(--danger); }
+
+/* progress */
+.ui-progress {
+  position: relative;
+  width: 100%;
+  height: 6px;
+  overflow: hidden;
+  border-radius: var(--ui-progress-radius, var(--r-pill));
+  background: var(--border);
+}
+.ui-progress__bar {
+  height: 100%;
+  width: var(--ui-progress-val, 62%);
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width var(--dur) var(--ease);
+}
+.ui-progress--indeterminate .ui-progress__bar {
+  width: 38%;
+  animation: ui-indeterminate 1.4s var(--ease) infinite;
+}
+
+/* skeleton */
+.ui-skeleton {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 14px;
+  overflow: hidden;
+  border-radius: var(--ui-skeleton-radius, var(--r-md));
+  background: var(--bg-menu);
+}
+.ui-skeleton::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--text) 8%, transparent), transparent);
+  animation: ui-shimmer 1.5s linear infinite;
+}
+.ui-skeleton--block { height: 64px; }
+.ui-skeleton--circle { width: var(--ctl-lg); height: var(--ctl-lg); border-radius: var(--r-pill); }
+
+/* popover */
+.ui-popover {
+  z-index: 1000;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  max-width: 280px;
+  padding: var(--ui-popover-pad, var(--sp-3));
+  border-radius: var(--ui-popover-radius, var(--r-md));
+  font-family: var(--font-sans);
+  font-size: var(--fs-sm);
+  color: var(--text);
+  background: var(--mat-pop);
+  -webkit-backdrop-filter: var(--mat-blur);
+  backdrop-filter: var(--mat-blur);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--mat-hi), var(--shadow);
+  outline: none;
+}
+.ui-popover__title { font-weight: 600; margin: 0; }
+.ui-popover__body { color: var(--text-2); line-height: var(--lh); margin: 0; }
+.ui-popover:is([data-state="open"], .is-open) { border-color: var(--border-strong); }
+
+/* dropdown-menu */
+.ui-menu {
+  z-index: 1000;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 180px;
+  padding: var(--sp-1);
+  border-radius: var(--ui-menu-radius, var(--r-md));
+  background: var(--mat-pop);
+  -webkit-backdrop-filter: var(--mat-blur);
+  backdrop-filter: var(--mat-blur);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--mat-hi), var(--shadow);
+  font-family: var(--font-sans);
+  color: var(--text);
+  user-select: none;
+  outline: none;
+}
+.ui-menu:is([data-state="open"], .is-open) { border-color: var(--border-strong); }
+.ui-menu__item {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  width: 100%;
+  min-height: var(--ui-menu-itemHeight, var(--ctl-md));
+  padding: 0 var(--sp-3);
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: var(--ui-menu-fs, var(--fs-xs));
+  text-align: left;
+  cursor: pointer;
+  outline: none;
+  transition: background var(--dur-fast) var(--ease);
+}
+.ui-menu__label { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ui-menu__sep { height: 1px; margin: var(--sp-1) var(--sp-2); background: var(--border); }
+.ui-menu__item:is(:hover, [data-highlighted], .is-hover, .is-item-hover),
+.ui-menu.is-item-hover .ui-menu__item:first-child { background: var(--bg-hover); }
+.ui-menu__item:is(:focus-visible, .is-focus, .is-item-focus),
+.ui-menu.is-item-focus .ui-menu__item:first-child {
+  background: var(--bg-hover);
+  outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: -2px;
+}
+.ui-menu__item:is(:disabled, [aria-disabled="true"], [data-disabled], .is-disabled, .is-item-disabled),
+.ui-menu.is-item-disabled .ui-menu__item:first-child { opacity: .45; cursor: not-allowed; pointer-events: none; }
+.ui-menu__item:is([aria-checked="true"], [data-state="checked"], .is-checked, .is-item-checked),
+.ui-menu.is-item-checked .ui-menu__item:first-child {
+  background: color-mix(in srgb, var(--text) 11%, transparent);
+  color: var(--text);
+}
+.ui-menu__item:is([aria-checked="true"], [data-state="checked"], .is-checked, .is-item-checked):is(:hover, [data-highlighted], .is-hover) {
+  background: color-mix(in srgb, var(--text) 15%, transparent);
+}
+.ui-menu__item:is([aria-checked="true"], [data-state="checked"], .is-checked, .is-item-checked)::after,
+.ui-menu.is-item-checked .ui-menu__item:first-child::after {
+  content: "";
+  width: 5px;
+  height: 9px;
+  margin-left: auto;
+  flex-shrink: 0;
+  border-right: 2px solid var(--accent);
+  border-bottom: 2px solid var(--accent);
+  transform: translateY(-1px) rotate(45deg);
+}
+
+/* dialog */
+.ui-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  width: 100%;
+  max-width: 440px;
+  padding: var(--ui-dialog-md-pad, var(--sp-4));
+  border-radius: var(--ui-dialog-md-radius, var(--r-lg));
+  font-family: var(--font-sans);
+  color: var(--text);
+  background: var(--bg-menu);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow);
+}
+.ui-dialog--sm { max-width: 320px; padding: var(--ui-dialog-sm-pad, var(--sp-4)); border-radius: var(--ui-dialog-sm-radius, var(--r-lg)); }
+.ui-dialog--lg { max-width: 560px; padding: var(--ui-dialog-lg-pad, var(--sp-5)); border-radius: var(--ui-dialog-lg-radius, var(--r-lg)); }
+.ui-dialog:is([data-state="open"], .is-open) { border-color: color-mix(in srgb, var(--accent) 45%, var(--border-strong)); }
+.ui-dialog__title { margin: 0; font-size: var(--fs-lg); font-weight: 600; }
+.ui-dialog__body { margin: 0; font-size: var(--fs-sm); color: var(--text-2); line-height: var(--lh); }
+.ui-dialog__footer { display: flex; justify-content: flex-end; gap: var(--sp-2); padding-top: var(--sp-1); }
+
+/* tabs */
+.ui-tabs { display: inline-flex; align-items: center; gap: var(--sp-1); border-bottom: 1px solid var(--border); font-family: var(--font-sans); }
+.ui-tabs--pill { border-bottom: 0; }
+.ui-tabs__tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: var(--ui-tabs-height, var(--ctl-md));
+  padding: 0 var(--sp-3);
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  font-family: var(--font-sans);
+  font-size: var(--ui-tabs-fs, var(--fs-sm));
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
+}
+.ui-tabs--pill .ui-tabs__tab { border-radius: var(--r-pill); }
+.ui-tabs__tab:is(:hover, .is-hover),
+.ui-tabs.is-hover .ui-tabs__tab:nth-child(2) { color: var(--text); background: var(--bg-hover); }
+.ui-tabs__tab:is(:focus-visible, .is-focus),
+.ui-tabs.is-focus .ui-tabs__tab:first-child {
+  outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: -2px;
+}
+.ui-tabs__tab:is([aria-selected="true"], [data-state="on"], .is-selected),
+.ui-tabs.is-selected .ui-tabs__tab:first-child { color: var(--text); }
+.ui-tabs:not(.ui-tabs--pill) .ui-tabs__tab:is([aria-selected="true"], [data-state="on"], .is-selected)::after,
+.ui-tabs:not(.ui-tabs--pill).is-selected .ui-tabs__tab:first-child::after {
+  content: "";
+  position: absolute;
+  left: var(--sp-2);
+  right: var(--sp-2);
+  bottom: -1px;
+  height: 2px;
+  border-radius: var(--r-pill);
+  background: var(--accent);
+}
+.ui-tabs--pill .ui-tabs__tab:is([aria-selected="true"], [data-state="on"], .is-selected),
+.ui-tabs--pill.is-selected .ui-tabs__tab:first-child {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+}
+.ui-tabs:is([aria-disabled="true"], .is-disabled),
+.ui-tabs__tab:is(:disabled, .is-disabled) { opacity: .45; pointer-events: none; }
+
+/* collapsible */
+.ui-collapsible {
+  width: 100%;
+  border-radius: var(--r-md);
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  overflow: hidden;
+  font-family: var(--font-sans);
+}
+.ui-collapsible__trigger {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  width: 100%;
+  min-height: var(--ui-collapsible-headerHeight, var(--ctl-md));
+  padding: 0 var(--sp-3);
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: var(--ui-collapsible-fs, var(--fs-sm));
+  font-weight: 500;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease);
+}
+.ui-collapsible__chevron {
+  width: 7px;
+  height: 7px;
+  flex-shrink: 0;
+  border-right: 2px solid var(--text-2);
+  border-bottom: 2px solid var(--text-2);
+  transform: rotate(45deg);
+  transition: transform var(--dur-fast) var(--ease);
+}
+.ui-collapsible__panel {
+  display: none;
+  padding: var(--sp-3);
+  border-top: 1px solid var(--border);
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+  line-height: var(--lh);
+}
+.ui-collapsible__trigger:hover,
+.ui-collapsible.is-hover .ui-collapsible__trigger { background: var(--bg-hover); }
+.ui-collapsible__trigger:focus-visible,
+.ui-collapsible.is-focus .ui-collapsible__trigger {
+  outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: -2px;
+}
+.ui-collapsible:is([data-state="open"], .is-open) .ui-collapsible__chevron { transform: rotate(-135deg); }
+.ui-collapsible:is([data-state="open"], .is-open) .ui-collapsible__panel { display: block; }
+
+/* stack */
+.ui-stack { display: flex; flex-direction: column; gap: var(--sp-3); width: 100%; }
+
+/* row */
+.ui-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3); width: 100%; }
+.ui-row--nowrap { flex-wrap: nowrap; }
+.ui-row > :is(.ui-card, .ui-surface) { width: auto; flex: 1 1 120px; }
+
+/* grid */
+.ui-grid { display: grid; gap: var(--sp-3); width: 100%; grid-template-columns: repeat(auto-fill, minmax(var(--ui-grid-min, 220px), 1fr)); }
+
+/* split */
+.ui-split { position: relative; display: flex; gap: var(--sp-4); width: 100%; min-height: 120px; }
+.ui-split__side { flex: 0 0 min(var(--ui-split-side, 220px), 38%); min-width: 0; }
+.ui-split__main { flex: 1 1 0; min-width: 0; }
+
+/* surface */
+.ui-surface {
+  width: 100%;
+  border-radius: var(--ui-surface-radius, var(--r-lg));
+  padding: var(--ui-surface-pad, var(--sp-4));
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  color: var(--text);
+}
+.ui-surface--raised { background: var(--bg-menu); box-shadow: var(--shadow); }
+.ui-surface--glass {
+  background: var(--mat-card);
+  backdrop-filter: var(--mat-blur);
+  -webkit-backdrop-filter: var(--mat-blur);
+  box-shadow: var(--shadow);
+  border: 1px solid color-mix(in srgb, var(--text) 8%, transparent);
+}
+
+/* scroll-area */
+.ui-scroll {
+  width: 100%;
+  max-height: 200px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+.ui-scroll--x { overflow-x: auto; overflow-y: hidden; }
+.ui-scroll--both { overflow: auto; }
+
+/* spacer */
+.ui-spacer { flex: 1 1 auto; min-width: var(--sp-1); min-height: var(--sp-1); }
+
+/* panel primitives: count-badge, meter-bar, setting-row, status-dot */
+.ui-count-badge {
+  flex: none;
+  color: var(--text-3);
+  font-family: var(--font-sans);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ui-meter {
+  display: flex;
+  width: 100%;
+  height: var(--sp-2);
+  border-radius: var(--r-xs);
+  overflow: hidden;
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+  gap: 1px;
+}
+.ui-meter__seg {
+  flex: 0 1 auto;
+  height: 100%;
+  min-width: 2px;
+  width: var(--seg-w, 0%);
+  background: var(--seg-bg, var(--accent));
+  transition: width var(--dur) var(--ease), opacity var(--dur) var(--ease);
+}
+.ui-meter.has-hot .ui-meter__seg:not(.is-hot) { opacity: .28; }
+
+.ui-setting-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-1) var(--sp-2);
+  min-height: var(--ctl-md);
+  font-family: var(--font-sans);
+}
+.ui-setting-row__label {
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+}
+
+.ui-status-dot {
+  position: relative;
+  display: inline-block;
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--r-pill);
+  background: var(--dot-bg, var(--accent));
+}
+.ui-status-dot--ok { background: var(--ok); }
+.ui-status-dot--warn { background: var(--warn); }
+.ui-status-dot--danger { background: var(--danger); }
+.ui-status-dot--muted { background: var(--text-3); }
+
+/* responsive & accessibility */
+@container (max-width: 599px) {
+  .ui-row--collapse { flex-direction: column; align-items: stretch; }
+}
+@media (max-width: 599px) {
+  .ui-row--collapse { flex-direction: column; align-items: stretch; }
+  .ui-split__side { display: none; }
+  .ui-split:is(.is-open, [data-state="open"]) .ui-split__side {
+    display: block;
+    position: absolute;
+    inset: 0 auto 0 0;
+    z-index: 20;
+    width: min(var(--ui-split-side, 220px), 85%);
+    background: var(--bg-menu);
+    border-right: 1px solid var(--border-strong);
+    box-shadow: var(--shadow);
+    padding: var(--sp-3);
+  }
+}
+@media (pointer: coarse) {
+  .ui-btn, .ui-icon-btn, .ui-chip, .ui-input, .ui-select, .ui-seg, .ui-list__item { min-height: var(--ctl-lg); }
+  .ui-icon-btn { min-width: var(--ctl-lg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  [class^="ui-"], [class*=" ui-"], [class^="ui-"] *, [class*=" ui-"] *,
+  [class^="ui-"]::before, [class^="ui-"]::after, [class*=" ui-"]::before, [class*=" ui-"]::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+*,*::before,*::after{box-sizing:border-box}
+body{margin:0;font-family:var(--font-sans,system-ui,sans-serif);font-size:var(--fs-sm,13px);line-height:var(--lh,1.5)}
+.g-theme{background:var(--bg);color:var(--text);padding:var(--sp-5,24px) var(--sp-4,16px)}
+.g-theme>h2{margin:0 0 var(--sp-3,12px);font-size:var(--fs-lg,16px)}
+.g-comp{margin:0 0 var(--sp-5,24px)}
+.g-comp h3{margin:0 0 var(--sp-2,8px);font-size:var(--fs-sm,13px);display:flex;gap:var(--sp-2,8px);align-items:baseline;flex-wrap:wrap}
+.g-comp h3 code{color:var(--text-3)}
+.g-comp h3 span{color:var(--text-3);font-weight:400}
+.g-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:var(--sp-2,8px)}
+.g-cell{border:1px dashed var(--border);border-radius:var(--r-md,8px);padding:var(--sp-2,8px);min-width:0;overflow:hidden}
+.g-label{font-size:var(--fs-xs,11px);color:var(--text-3);margin-bottom:var(--sp-2,8px);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.g-demo{min-width:0}
+.g-sws{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:var(--sp-2,8px);margin-bottom:var(--sp-5,24px)}
+.g-sw{display:flex;align-items:center;gap:var(--sp-2,8px);font-size:var(--fs-xs,11px);color:var(--text-3)}
+.g-sw i{width:22px;height:22px;border-radius:var(--r-sm,6px);border:1px solid var(--border)}
+</style>
+</head>
+<body>
+<div class="g-theme g-theme-dark" id="theme-dark"><h2>dark · 暖石墨</h2><div class="g-sws"><div class="g-sw"><i style="background:var(--bg)"></i><span>--bg</span></div><div class="g-sw"><i style="background:var(--bg-sidebar)"></i><span>--bg-sidebar</span></div><div class="g-sw"><i style="background:var(--bg-elev)"></i><span>--bg-elev</span></div><div class="g-sw"><i style="background:var(--bg-input)"></i><span>--bg-input</span></div><div class="g-sw"><i style="background:var(--bg-menu)"></i><span>--bg-menu</span></div><div class="g-sw"><i style="background:var(--bg-hover)"></i><span>--bg-hover</span></div><div class="g-sw"><i style="background:var(--bg-active)"></i><span>--bg-active</span></div><div class="g-sw"><i style="background:var(--border)"></i><span>--border</span></div><div class="g-sw"><i style="background:var(--border-strong)"></i><span>--border-strong</span></div><div class="g-sw"><i style="background:var(--text)"></i><span>--text</span></div><div class="g-sw"><i style="background:var(--text-2)"></i><span>--text-2</span></div><div class="g-sw"><i style="background:var(--text-3)"></i><span>--text-3</span></div><div class="g-sw"><i style="background:var(--accent)"></i><span>--accent</span></div><div class="g-sw"><i style="background:var(--on-accent)"></i><span>--on-accent</span></div><div class="g-sw"><i style="background:var(--dot-running)"></i><span>--dot-running</span></div><div class="g-sw"><i style="background:var(--dot-attention)"></i><span>--dot-attention</span></div><div class="g-sw"><i style="background:var(--ok)"></i><span>--ok</span></div><div class="g-sw"><i style="background:var(--danger)"></i><span>--danger</span></div><div class="g-sw"><i style="background:var(--warn)"></i><span>--warn</span></div><div class="g-sw"><i style="background:var(--new-chat)"></i><span>--new-chat</span></div></div><section class="g-comp" id="c-dark-button" data-c="button"><h3>button <code>.ui-btn</code><span>触发一个动作；一个视图最多一个 primary</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">neutral</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--neutral" >保存更改</button></div></div><div class="g-cell"><div class="g-label">neutral · hover</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--neutral is-hover" >保存更改</button></div></div><div class="g-cell"><div class="g-label">neutral · press</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--neutral is-press" >保存更改</button></div></div><div class="g-cell"><div class="g-label">neutral · focus</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--neutral is-focus" >保存更改</button></div></div><div class="g-cell"><div class="g-label">neutral · disabled</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--neutral is-disabled" disabled aria-disabled="true">保存更改</button></div></div><div class="g-cell"><div class="g-label">neutral · loading</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--neutral is-loading" >保存更改</button></div></div><div class="g-cell"><div class="g-label">ghost</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--ghost" >保存更改</button></div></div><div class="g-cell"><div class="g-label">ghost · hover</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--ghost is-hover" >保存更改</button></div></div><div class="g-cell"><div class="g-label">ghost · press</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--ghost is-press" >保存更改</button></div></div><div class="g-cell"><div class="g-label">ghost · focus</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--ghost is-focus" >保存更改</button></div></div><div class="g-cell"><div class="g-label">ghost · disabled</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--ghost is-disabled" disabled aria-disabled="true">保存更改</button></div></div><div class="g-cell"><div class="g-label">ghost · loading</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--ghost is-loading" >保存更改</button></div></div><div class="g-cell"><div class="g-label">primary</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--primary" >保存更改</button></div></div><div class="g-cell"><div class="g-label">primary · hover</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--primary is-hover" >保存更改</button></div></div><div class="g-cell"><div class="g-label">primary · press</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--primary is-press" >保存更改</button></div></div><div class="g-cell"><div class="g-label">primary · focus</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--primary is-focus" >保存更改</button></div></div><div class="g-cell"><div class="g-label">primary · disabled</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--primary is-disabled" disabled aria-disabled="true">保存更改</button></div></div><div class="g-cell"><div class="g-label">primary · loading</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--primary is-loading" >保存更改</button></div></div><div class="g-cell"><div class="g-label">danger</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--danger" >保存更改</button></div></div><div class="g-cell"><div class="g-label">danger · hover</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--danger is-hover" >保存更改</button></div></div><div class="g-cell"><div class="g-label">danger · press</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--danger is-press" >保存更改</button></div></div><div class="g-cell"><div class="g-label">danger · focus</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--danger is-focus" >保存更改</button></div></div><div class="g-cell"><div class="g-label">danger · disabled</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--danger is-disabled" disabled aria-disabled="true">保存更改</button></div></div><div class="g-cell"><div class="g-label">danger · loading</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--danger is-loading" >保存更改</button></div></div><div class="g-cell"><div class="g-label">size sm</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--sm" >保存更改</button></div></div><div class="g-cell"><div class="g-label">size md</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--md" >保存更改</button></div></div></div></section>
+<section class="g-comp" id="c-dark-icon-button" data-c="icon-button"><h3>icon-button <code>.ui-icon-btn</code><span>只有图标的按钮，必须带 aria-label 与悬停提示</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">ghost</div><div class="g-demo"><button type="button" class="ui-icon-btn ui-icon-btn--ghost" aria-label="刷新" >↻</button></div></div><div class="g-cell"><div class="g-label">ghost · hover</div><div class="g-demo"><button type="button" class="ui-icon-btn ui-icon-btn--ghost is-hover" aria-label="刷新" >↻</button></div></div><div class="g-cell"><div class="g-label">ghost · press</div><div class="g-demo"><button type="button" class="ui-icon-btn ui-icon-btn--ghost is-press" aria-label="刷新" >↻</button></div></div><div class="g-cell"><div class="g-label">ghost · focus</div><div class="g-demo"><button type="button" class="ui-icon-btn ui-icon-btn--ghost is-focus" aria-label="刷新" >↻</button></div></div><div class="g-cell"><div class="g-label">ghost · disabled</div><div class="g-demo"><button type="button" class="ui-icon-btn ui-icon-btn--ghost is-disabled" aria-label="刷新" disabled aria-disabled="true">↻</button></div></div><div class="g-cell"><div class="g-label">neutral</div><div class="g-demo"><button type="button" class="ui-icon-btn ui-icon-btn--neutral" aria-label="刷新" >↻</button></div></div><div class="g-cell"><div class="g-label">neutral · hover</div><div class="g-demo"><button type="button" class="ui-icon-btn ui-icon-btn--neutral is-hover" aria-label="刷新" >↻</button></div></div><div class="g-cell"><div class="g-label">neutral · press</div><div class="g-demo"><button type="button" class="ui-icon-btn ui-icon-btn--neutral is-press" aria-label="刷新" >↻</button></div></div><div class="g-cell"><div class="g-label">neutral · focus</div><div class="g-demo"><button type="button" class="ui-icon-btn ui-icon-btn--neutral is-focus" aria-label="刷新" >↻</button></div></div><div class="g-cell"><div class="g-label">neutral · disabled</div><div class="g-demo"><button type="button" class="ui-icon-btn ui-icon-btn--neutral is-disabled" aria-label="刷新" disabled aria-disabled="true">↻</button></div></div><div class="g-cell"><div class="g-label">size sm</div><div class="g-demo"><button type="button" class="ui-icon-btn ui-icon-btn--sm" aria-label="刷新" >↻</button></div></div><div class="g-cell"><div class="g-label">size md</div><div class="g-demo"><button type="button" class="ui-icon-btn ui-icon-btn--md" aria-label="刷新" >↻</button></div></div></div></section>
+<section class="g-comp" id="c-dark-toggle-group" data-c="toggle-group"><h3>toggle-group <code>.ui-toggle-group</code><span>一组可多选或单选的切换按钮（格式、筛选）</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><div class="ui-toggle-group " role="toolbar" aria-label="对齐方式" ><button type="button" class="ui-toggle-group__item" aria-pressed="false">左对齐</button><button type="button" class="ui-toggle-group__item" aria-pressed="false">居中</button><button type="button" class="ui-toggle-group__item" aria-pressed="false">右对齐</button></div></div></div><div class="g-cell"><div class="g-label">hover</div><div class="g-demo"><div class="ui-toggle-group is-hover" role="toolbar" aria-label="对齐方式" ><button type="button" class="ui-toggle-group__item" aria-pressed="false">左对齐</button><button type="button" class="ui-toggle-group__item" aria-pressed="false">居中</button><button type="button" class="ui-toggle-group__item" aria-pressed="false">右对齐</button></div></div></div><div class="g-cell"><div class="g-label">press</div><div class="g-demo"><div class="ui-toggle-group is-press" role="toolbar" aria-label="对齐方式" ><button type="button" class="ui-toggle-group__item" aria-pressed="false">左对齐</button><button type="button" class="ui-toggle-group__item" aria-pressed="false">居中</button><button type="button" class="ui-toggle-group__item" aria-pressed="false">右对齐</button></div></div></div><div class="g-cell"><div class="g-label">focus</div><div class="g-demo"><div class="ui-toggle-group is-focus" role="toolbar" aria-label="对齐方式" ><button type="button" class="ui-toggle-group__item" aria-pressed="false">左对齐</button><button type="button" class="ui-toggle-group__item" aria-pressed="false">居中</button><button type="button" class="ui-toggle-group__item" aria-pressed="false">右对齐</button></div></div></div><div class="g-cell"><div class="g-label">disabled</div><div class="g-demo"><div class="ui-toggle-group is-disabled" role="toolbar" aria-label="对齐方式" disabled aria-disabled="true"><button type="button" class="ui-toggle-group__item" aria-pressed="false">左对齐</button><button type="button" class="ui-toggle-group__item" aria-pressed="false">居中</button><button type="button" class="ui-toggle-group__item" aria-pressed="false">右对齐</button></div></div></div><div class="g-cell"><div class="g-label">on</div><div class="g-demo"><div class="ui-toggle-group is-on" role="toolbar" aria-label="对齐方式" ><button type="button" class="ui-toggle-group__item" aria-pressed="false">左对齐</button><button type="button" class="ui-toggle-group__item" aria-pressed="false">居中</button><button type="button" class="ui-toggle-group__item" aria-pressed="false">右对齐</button></div></div></div><div class="g-cell"><div class="g-label">size sm</div><div class="g-demo"><div class="ui-toggle-group ui-toggle-group--sm" role="toolbar" aria-label="对齐方式" ><button type="button" class="ui-toggle-group__item" aria-pressed="false">左对齐</button><button type="button" class="ui-toggle-group__item" aria-pressed="false">居中</button><button type="button" class="ui-toggle-group__item" aria-pressed="false">右对齐</button></div></div></div><div class="g-cell"><div class="g-label">size md</div><div class="g-demo"><div class="ui-toggle-group ui-toggle-group--md" role="toolbar" aria-label="对齐方式" ><button type="button" class="ui-toggle-group__item" aria-pressed="false">左对齐</button><button type="button" class="ui-toggle-group__item" aria-pressed="false">居中</button><button type="button" class="ui-toggle-group__item" aria-pressed="false">右对齐</button></div></div></div></div></section>
+<section class="g-comp" id="c-dark-link" data-c="link"><h3>link <code>.ui-link</code><span>行内跳转；不要用来触发破坏性动作</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">inline</div><div class="g-demo"><a href="#demo" class="ui-link ui-link--inline" >查看文档</a></div></div><div class="g-cell"><div class="g-label">inline · hover</div><div class="g-demo"><a href="#demo" class="ui-link ui-link--inline is-hover" >查看文档</a></div></div><div class="g-cell"><div class="g-label">inline · focus</div><div class="g-demo"><a href="#demo" class="ui-link ui-link--inline is-focus" >查看文档</a></div></div><div class="g-cell"><div class="g-label">inline · visited</div><div class="g-demo"><a href="#demo" class="ui-link ui-link--inline is-visited" >查看文档</a></div></div><div class="g-cell"><div class="g-label">subtle</div><div class="g-demo"><a href="#demo" class="ui-link ui-link--subtle" >查看文档</a></div></div><div class="g-cell"><div class="g-label">subtle · hover</div><div class="g-demo"><a href="#demo" class="ui-link ui-link--subtle is-hover" >查看文档</a></div></div><div class="g-cell"><div class="g-label">subtle · focus</div><div class="g-demo"><a href="#demo" class="ui-link ui-link--subtle is-focus" >查看文档</a></div></div><div class="g-cell"><div class="g-label">subtle · visited</div><div class="g-demo"><a href="#demo" class="ui-link ui-link--subtle is-visited" >查看文档</a></div></div></div></section>
+<section class="g-comp" id="c-dark-text-field" data-c="text-field"><h3>text-field <code>.ui-input</code><span>单行输入</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><input type="text" class="ui-input " placeholder="输入项目名称"  /></div></div><div class="g-cell"><div class="g-label">hover</div><div class="g-demo"><input type="text" class="ui-input is-hover" placeholder="输入项目名称"  /></div></div><div class="g-cell"><div class="g-label">focus</div><div class="g-demo"><input type="text" class="ui-input is-focus" placeholder="输入项目名称"  /></div></div><div class="g-cell"><div class="g-label">disabled</div><div class="g-demo"><input type="text" class="ui-input is-disabled" placeholder="输入项目名称" disabled aria-disabled="true" /></div></div><div class="g-cell"><div class="g-label">invalid</div><div class="g-demo"><input type="text" class="ui-input is-invalid" placeholder="输入项目名称" aria-invalid="true" /></div></div><div class="g-cell"><div class="g-label">readonly</div><div class="g-demo"><input type="text" class="ui-input is-readonly" placeholder="输入项目名称" readonly /></div></div><div class="g-cell"><div class="g-label">size sm</div><div class="g-demo"><input type="text" class="ui-input ui-input--sm" placeholder="输入项目名称"  /></div></div><div class="g-cell"><div class="g-label">size md</div><div class="g-demo"><input type="text" class="ui-input ui-input--md" placeholder="输入项目名称"  /></div></div></div></section>
+<section class="g-comp" id="c-dark-textarea" data-c="textarea"><h3>textarea <code>.ui-textarea</code><span>多行输入，可自动增高</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><textarea class="ui-textarea " rows="3" placeholder="输入补充说明" ></textarea></div></div><div class="g-cell"><div class="g-label">hover</div><div class="g-demo"><textarea class="ui-textarea is-hover" rows="3" placeholder="输入补充说明" ></textarea></div></div><div class="g-cell"><div class="g-label">focus</div><div class="g-demo"><textarea class="ui-textarea is-focus" rows="3" placeholder="输入补充说明" ></textarea></div></div><div class="g-cell"><div class="g-label">disabled</div><div class="g-demo"><textarea class="ui-textarea is-disabled" rows="3" placeholder="输入补充说明" disabled aria-disabled="true"></textarea></div></div><div class="g-cell"><div class="g-label">invalid</div><div class="g-demo"><textarea class="ui-textarea is-invalid" rows="3" placeholder="输入补充说明" aria-invalid="true"></textarea></div></div></div></section>
+<section class="g-comp" id="c-dark-select" data-c="select"><h3>select <code>.ui-select</code><span>从固定选项里选一个（选项 ≤ 7 优先用分段控件）</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><select class="ui-select " aria-label="主题模式" ><option>自动跟随</option><option>深色模式</option><option>浅色模式</option></select></div></div><div class="g-cell"><div class="g-label">hover</div><div class="g-demo"><select class="ui-select is-hover" aria-label="主题模式" ><option>自动跟随</option><option>深色模式</option><option>浅色模式</option></select></div></div><div class="g-cell"><div class="g-label">focus</div><div class="g-demo"><select class="ui-select is-focus" aria-label="主题模式" ><option>自动跟随</option><option>深色模式</option><option>浅色模式</option></select></div></div><div class="g-cell"><div class="g-label">disabled</div><div class="g-demo"><select class="ui-select is-disabled" aria-label="主题模式" disabled aria-disabled="true"><option>自动跟随</option><option>深色模式</option><option>浅色模式</option></select></div></div><div class="g-cell"><div class="g-label">invalid</div><div class="g-demo"><select class="ui-select is-invalid" aria-label="主题模式" aria-invalid="true"><option>自动跟随</option><option>深色模式</option><option>浅色模式</option></select></div></div><div class="g-cell"><div class="g-label">open</div><div class="g-demo"><select class="ui-select is-open" aria-label="主题模式" data-state="open"><option>自动跟随</option><option>深色模式</option><option>浅色模式</option></select></div></div><div class="g-cell"><div class="g-label">size sm</div><div class="g-demo"><select class="ui-select ui-select--sm" aria-label="主题模式" ><option>自动跟随</option><option>深色模式</option><option>浅色模式</option></select></div></div><div class="g-cell"><div class="g-label">size md</div><div class="g-demo"><select class="ui-select ui-select--md" aria-label="主题模式" ><option>自动跟随</option><option>深色模式</option><option>浅色模式</option></select></div></div></div></section>
+<section class="g-comp" id="c-dark-checkbox" data-c="checkbox"><h3>checkbox <code>.ui-checkbox</code><span>独立的勾选项，或列表多选</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><label class="ui-checkbox " ><input type="checkbox" class="ui-checkbox__input" /><span class="ui-checkbox__box" aria-hidden="true"></span><span class="ui-checkbox__label">记住偏好</span></label></div></div><div class="g-cell"><div class="g-label">hover</div><div class="g-demo"><label class="ui-checkbox is-hover" ><input type="checkbox" class="ui-checkbox__input" /><span class="ui-checkbox__box" aria-hidden="true"></span><span class="ui-checkbox__label">记住偏好</span></label></div></div><div class="g-cell"><div class="g-label">focus</div><div class="g-demo"><label class="ui-checkbox is-focus" ><input type="checkbox" class="ui-checkbox__input" /><span class="ui-checkbox__box" aria-hidden="true"></span><span class="ui-checkbox__label">记住偏好</span></label></div></div><div class="g-cell"><div class="g-label">disabled</div><div class="g-demo"><label class="ui-checkbox is-disabled" disabled aria-disabled="true"><input type="checkbox" class="ui-checkbox__input" /><span class="ui-checkbox__box" aria-hidden="true"></span><span class="ui-checkbox__label">记住偏好</span></label></div></div><div class="g-cell"><div class="g-label">checked</div><div class="g-demo"><label class="ui-checkbox is-checked" aria-checked="true" data-state="checked"><input type="checkbox" class="ui-checkbox__input" /><span class="ui-checkbox__box" aria-hidden="true"></span><span class="ui-checkbox__label">记住偏好</span></label></div></div><div class="g-cell"><div class="g-label">indeterminate</div><div class="g-demo"><label class="ui-checkbox is-indeterminate" ><input type="checkbox" class="ui-checkbox__input" /><span class="ui-checkbox__box" aria-hidden="true"></span><span class="ui-checkbox__label">记住偏好</span></label></div></div></div></section>
+<section class="g-comp" id="c-dark-radio" data-c="radio"><h3>radio <code>.ui-radio</code><span>一组互斥选项（选项多于 5 个改用 select）</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><label class="ui-radio " ><input type="radio" class="ui-radio__input" name="demo-radio" /><span class="ui-radio__dot" aria-hidden="true"></span><span class="ui-radio__label">标准模式</span></label></div></div><div class="g-cell"><div class="g-label">hover</div><div class="g-demo"><label class="ui-radio is-hover" ><input type="radio" class="ui-radio__input" name="demo-radio" /><span class="ui-radio__dot" aria-hidden="true"></span><span class="ui-radio__label">标准模式</span></label></div></div><div class="g-cell"><div class="g-label">focus</div><div class="g-demo"><label class="ui-radio is-focus" ><input type="radio" class="ui-radio__input" name="demo-radio" /><span class="ui-radio__dot" aria-hidden="true"></span><span class="ui-radio__label">标准模式</span></label></div></div><div class="g-cell"><div class="g-label">disabled</div><div class="g-demo"><label class="ui-radio is-disabled" disabled aria-disabled="true"><input type="radio" class="ui-radio__input" name="demo-radio" /><span class="ui-radio__dot" aria-hidden="true"></span><span class="ui-radio__label">标准模式</span></label></div></div><div class="g-cell"><div class="g-label">checked</div><div class="g-demo"><label class="ui-radio is-checked" aria-checked="true" data-state="checked"><input type="radio" class="ui-radio__input" name="demo-radio" /><span class="ui-radio__dot" aria-hidden="true"></span><span class="ui-radio__label">标准模式</span></label></div></div></div></section>
+<section class="g-comp" id="c-dark-switch" data-c="switch"><h3>switch <code>.ui-switch</code><span>即时生效的开关；需要提交才生效的用 checkbox</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><button type="button" role="switch" class="ui-switch " aria-label="自动同步" ><span class="ui-switch__thumb"></span></button></div></div><div class="g-cell"><div class="g-label">hover</div><div class="g-demo"><button type="button" role="switch" class="ui-switch is-hover" aria-label="自动同步" ><span class="ui-switch__thumb"></span></button></div></div><div class="g-cell"><div class="g-label">focus</div><div class="g-demo"><button type="button" role="switch" class="ui-switch is-focus" aria-label="自动同步" ><span class="ui-switch__thumb"></span></button></div></div><div class="g-cell"><div class="g-label">disabled</div><div class="g-demo"><button type="button" role="switch" class="ui-switch is-disabled" aria-label="自动同步" disabled aria-disabled="true"><span class="ui-switch__thumb"></span></button></div></div><div class="g-cell"><div class="g-label">checked</div><div class="g-demo"><button type="button" role="switch" class="ui-switch is-checked" aria-label="自动同步" aria-checked="true" data-state="checked"><span class="ui-switch__thumb"></span></button></div></div><div class="g-cell"><div class="g-label">size sm</div><div class="g-demo"><button type="button" role="switch" class="ui-switch ui-switch--sm" aria-label="自动同步" ><span class="ui-switch__thumb"></span></button></div></div><div class="g-cell"><div class="g-label">size md</div><div class="g-demo"><button type="button" role="switch" class="ui-switch ui-switch--md" aria-label="自动同步" ><span class="ui-switch__thumb"></span></button></div></div></div></section>
+<section class="g-comp" id="c-dark-slider" data-c="slider"><h3>slider <code>.ui-slider</code><span>连续数值</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><div class="ui-slider " role="slider" aria-label="音量" aria-valuemin="0" aria-valuemax="100" aria-valuenow="60" tabindex="0" ><div class="ui-slider__track"><div class="ui-slider__fill"></div><div class="ui-slider__thumb"></div></div></div></div></div><div class="g-cell"><div class="g-label">hover</div><div class="g-demo"><div class="ui-slider is-hover" role="slider" aria-label="音量" aria-valuemin="0" aria-valuemax="100" aria-valuenow="60" tabindex="0" ><div class="ui-slider__track"><div class="ui-slider__fill"></div><div class="ui-slider__thumb"></div></div></div></div></div><div class="g-cell"><div class="g-label">focus</div><div class="g-demo"><div class="ui-slider is-focus" role="slider" aria-label="音量" aria-valuemin="0" aria-valuemax="100" aria-valuenow="60" tabindex="0" ><div class="ui-slider__track"><div class="ui-slider__fill"></div><div class="ui-slider__thumb"></div></div></div></div></div><div class="g-cell"><div class="g-label">disabled</div><div class="g-demo"><div class="ui-slider is-disabled" role="slider" aria-label="音量" aria-valuemin="0" aria-valuemax="100" aria-valuenow="60" tabindex="0" disabled aria-disabled="true"><div class="ui-slider__track"><div class="ui-slider__fill"></div><div class="ui-slider__thumb"></div></div></div></div></div><div class="g-cell"><div class="g-label">active</div><div class="g-demo"><div class="ui-slider is-active" role="slider" aria-label="音量" aria-valuemin="0" aria-valuemax="100" aria-valuenow="60" tabindex="0" ><div class="ui-slider__track"><div class="ui-slider__fill"></div><div class="ui-slider__thumb"></div></div></div></div></div></div></section>
+<section class="g-comp" id="c-dark-segmented-control" data-c="segmented-control"><h3>segmented-control <code>.ui-seg</code><span>2–5 个互斥视图或模式的切换，选中项是滑动胶囊</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><div class="ui-seg " role="tablist" ><button type="button" class="ui-seg__item" role="tab" aria-selected="true">概览</button><button type="button" class="ui-seg__item" role="tab">配置</button><button type="button" class="ui-seg__item" role="tab">日志</button></div></div></div><div class="g-cell"><div class="g-label">hover</div><div class="g-demo"><div class="ui-seg is-hover" role="tablist" ><button type="button" class="ui-seg__item" role="tab" aria-selected="true">概览</button><button type="button" class="ui-seg__item" role="tab">配置</button><button type="button" class="ui-seg__item" role="tab">日志</button></div></div></div><div class="g-cell"><div class="g-label">focus</div><div class="g-demo"><div class="ui-seg is-focus" role="tablist" ><button type="button" class="ui-seg__item" role="tab" aria-selected="true">概览</button><button type="button" class="ui-seg__item" role="tab">配置</button><button type="button" class="ui-seg__item" role="tab">日志</button></div></div></div><div class="g-cell"><div class="g-label">disabled</div><div class="g-demo"><div class="ui-seg is-disabled" role="tablist" disabled aria-disabled="true"><button type="button" class="ui-seg__item" role="tab" aria-selected="true">概览</button><button type="button" class="ui-seg__item" role="tab">配置</button><button type="button" class="ui-seg__item" role="tab">日志</button></div></div></div><div class="g-cell"><div class="g-label">selected</div><div class="g-demo"><div class="ui-seg is-selected" role="tablist" aria-selected="true"><button type="button" class="ui-seg__item" role="tab" aria-selected="true">概览</button><button type="button" class="ui-seg__item" role="tab">配置</button><button type="button" class="ui-seg__item" role="tab">日志</button></div></div></div><div class="g-cell"><div class="g-label">size sm</div><div class="g-demo"><div class="ui-seg ui-seg--sm" role="tablist" ><button type="button" class="ui-seg__item" role="tab" aria-selected="true">概览</button><button type="button" class="ui-seg__item" role="tab">配置</button><button type="button" class="ui-seg__item" role="tab">日志</button></div></div></div><div class="g-cell"><div class="g-label">size md</div><div class="g-demo"><div class="ui-seg ui-seg--md" role="tablist" ><button type="button" class="ui-seg__item" role="tab" aria-selected="true">概览</button><button type="button" class="ui-seg__item" role="tab">配置</button><button type="button" class="ui-seg__item" role="tab">日志</button></div></div></div></div></section>
+<section class="g-comp" id="c-dark-form-field" data-c="form-field"><h3>form-field <code>.ui-field</code><span>标签 + 控件 + 说明 / 错误文字的组合</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><div class="ui-field " ><label class="ui-field__label">项目名称</label><input type="text" class="ui-input" placeholder="例如：文档中心" /><span class="ui-field__hint">用于展示和检索</span><span class="ui-field__error">名称不能为空</span></div></div></div><div class="g-cell"><div class="g-label">invalid</div><div class="g-demo"><div class="ui-field is-invalid" aria-invalid="true"><label class="ui-field__label">项目名称</label><input type="text" class="ui-input" placeholder="例如：文档中心" /><span class="ui-field__hint">用于展示和检索</span><span class="ui-field__error">名称不能为空</span></div></div></div><div class="g-cell"><div class="g-label">disabled</div><div class="g-demo"><div class="ui-field is-disabled" disabled aria-disabled="true"><label class="ui-field__label">项目名称</label><input type="text" class="ui-input" placeholder="例如：文档中心" /><span class="ui-field__hint">用于展示和检索</span><span class="ui-field__error">名称不能为空</span></div></div></div></div></section>
+<section class="g-comp" id="c-dark-badge" data-c="badge"><h3>badge <code>.ui-badge</code><span>只读的状态或计数标记，不可点</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">neutral</div><div class="g-demo"><span class="ui-badge ui-badge--neutral" >运行中</span></div></div><div class="g-cell"><div class="g-label">accent</div><div class="g-demo"><span class="ui-badge ui-badge--accent" >运行中</span></div></div><div class="g-cell"><div class="g-label">ok</div><div class="g-demo"><span class="ui-badge ui-badge--ok" >运行中</span></div></div><div class="g-cell"><div class="g-label">warn</div><div class="g-demo"><span class="ui-badge ui-badge--warn" >运行中</span></div></div><div class="g-cell"><div class="g-label">danger</div><div class="g-demo"><span class="ui-badge ui-badge--danger" >运行中</span></div></div></div></section>
+<section class="g-comp" id="c-dark-chip" data-c="chip"><h3>chip <code>.ui-chip</code><span>可点、可选或可移除的小标签</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">neutral</div><div class="g-demo"><button type="button" class="ui-chip ui-chip--neutral" ><span class="ui-chip__label">前端开发</span></button></div></div><div class="g-cell"><div class="g-label">neutral · hover</div><div class="g-demo"><button type="button" class="ui-chip ui-chip--neutral is-hover" ><span class="ui-chip__label">前端开发</span></button></div></div><div class="g-cell"><div class="g-label">neutral · press</div><div class="g-demo"><button type="button" class="ui-chip ui-chip--neutral is-press" ><span class="ui-chip__label">前端开发</span></button></div></div><div class="g-cell"><div class="g-label">neutral · focus</div><div class="g-demo"><button type="button" class="ui-chip ui-chip--neutral is-focus" ><span class="ui-chip__label">前端开发</span></button></div></div><div class="g-cell"><div class="g-label">neutral · disabled</div><div class="g-demo"><button type="button" class="ui-chip ui-chip--neutral is-disabled" disabled aria-disabled="true"><span class="ui-chip__label">前端开发</span></button></div></div><div class="g-cell"><div class="g-label">neutral · selected</div><div class="g-demo"><button type="button" class="ui-chip ui-chip--neutral is-selected" aria-selected="true"><span class="ui-chip__label">前端开发</span></button></div></div><div class="g-cell"><div class="g-label">accent</div><div class="g-demo"><button type="button" class="ui-chip ui-chip--accent" ><span class="ui-chip__label">前端开发</span></button></div></div><div class="g-cell"><div class="g-label">accent · hover</div><div class="g-demo"><button type="button" class="ui-chip ui-chip--accent is-hover" ><span class="ui-chip__label">前端开发</span></button></div></div><div class="g-cell"><div class="g-label">accent · press</div><div class="g-demo"><button type="button" class="ui-chip ui-chip--accent is-press" ><span class="ui-chip__label">前端开发</span></button></div></div><div class="g-cell"><div class="g-label">accent · focus</div><div class="g-demo"><button type="button" class="ui-chip ui-chip--accent is-focus" ><span class="ui-chip__label">前端开发</span></button></div></div><div class="g-cell"><div class="g-label">accent · disabled</div><div class="g-demo"><button type="button" class="ui-chip ui-chip--accent is-disabled" disabled aria-disabled="true"><span class="ui-chip__label">前端开发</span></button></div></div><div class="g-cell"><div class="g-label">accent · selected</div><div class="g-demo"><button type="button" class="ui-chip ui-chip--accent is-selected" aria-selected="true"><span class="ui-chip__label">前端开发</span></button></div></div><div class="g-cell"><div class="g-label">size sm</div><div class="g-demo"><button type="button" class="ui-chip ui-chip--sm" ><span class="ui-chip__label">前端开发</span></button></div></div><div class="g-cell"><div class="g-label">size md</div><div class="g-demo"><button type="button" class="ui-chip ui-chip--md" ><span class="ui-chip__label">前端开发</span></button></div></div></div></section>
+<section class="g-comp" id="c-dark-card" data-c="card"><h3>card <code>.ui-card</code><span>把一组相关内容装在一个浮起的面里</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">plain</div><div class="g-demo"><div class="ui-card ui-card--plain" ><h4 class="ui-card__title">工作区概览</h4><p class="ui-card__body">当前有 3 项待处理任务，均在正常进度内。</p></div></div></div><div class="g-cell"><div class="g-label">plain · hover</div><div class="g-demo"><div class="ui-card ui-card--plain is-hover" ><h4 class="ui-card__title">工作区概览</h4><p class="ui-card__body">当前有 3 项待处理任务，均在正常进度内。</p></div></div></div><div class="g-cell"><div class="g-label">plain · focus</div><div class="g-demo"><div class="ui-card ui-card--plain is-focus" ><h4 class="ui-card__title">工作区概览</h4><p class="ui-card__body">当前有 3 项待处理任务，均在正常进度内。</p></div></div></div><div class="g-cell"><div class="g-label">plain · selected</div><div class="g-demo"><div class="ui-card ui-card--plain is-selected" aria-selected="true"><h4 class="ui-card__title">工作区概览</h4><p class="ui-card__body">当前有 3 项待处理任务，均在正常进度内。</p></div></div></div><div class="g-cell"><div class="g-label">raised</div><div class="g-demo"><div class="ui-card ui-card--raised" ><h4 class="ui-card__title">工作区概览</h4><p class="ui-card__body">当前有 3 项待处理任务，均在正常进度内。</p></div></div></div><div class="g-cell"><div class="g-label">raised · hover</div><div class="g-demo"><div class="ui-card ui-card--raised is-hover" ><h4 class="ui-card__title">工作区概览</h4><p class="ui-card__body">当前有 3 项待处理任务，均在正常进度内。</p></div></div></div><div class="g-cell"><div class="g-label">raised · focus</div><div class="g-demo"><div class="ui-card ui-card--raised is-focus" ><h4 class="ui-card__title">工作区概览</h4><p class="ui-card__body">当前有 3 项待处理任务，均在正常进度内。</p></div></div></div><div class="g-cell"><div class="g-label">raised · selected</div><div class="g-demo"><div class="ui-card ui-card--raised is-selected" aria-selected="true"><h4 class="ui-card__title">工作区概览</h4><p class="ui-card__body">当前有 3 项待处理任务，均在正常进度内。</p></div></div></div><div class="g-cell"><div class="g-label">glass</div><div class="g-demo"><div class="ui-card ui-card--glass" ><h4 class="ui-card__title">工作区概览</h4><p class="ui-card__body">当前有 3 项待处理任务，均在正常进度内。</p></div></div></div><div class="g-cell"><div class="g-label">glass · hover</div><div class="g-demo"><div class="ui-card ui-card--glass is-hover" ><h4 class="ui-card__title">工作区概览</h4><p class="ui-card__body">当前有 3 项待处理任务，均在正常进度内。</p></div></div></div><div class="g-cell"><div class="g-label">glass · focus</div><div class="g-demo"><div class="ui-card ui-card--glass is-focus" ><h4 class="ui-card__title">工作区概览</h4><p class="ui-card__body">当前有 3 项待处理任务，均在正常进度内。</p></div></div></div><div class="g-cell"><div class="g-label">glass · selected</div><div class="g-demo"><div class="ui-card ui-card--glass is-selected" aria-selected="true"><h4 class="ui-card__title">工作区概览</h4><p class="ui-card__body">当前有 3 项待处理任务，均在正常进度内。</p></div></div></div></div></section>
+<section class="g-comp" id="c-dark-list" data-c="list"><h3>list <code>.ui-list</code><span>同构条目的纵向列表，条目可选中</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><ul class="ui-list " role="listbox" ><li class="ui-list__item" role="option"><span class="ui-list__text">常规设置</span><span class="ui-list__meta">已启用</span></li><li class="ui-list__item" role="option"><span class="ui-list__text">通知偏好</span><span class="ui-list__meta">3 项</span></li><li class="ui-list__item" role="option"><span class="ui-list__text">快捷键映射</span><span class="ui-list__meta">默认</span></li></ul></div></div><div class="g-cell"><div class="g-label">hover</div><div class="g-demo"><ul class="ui-list is-hover" role="listbox" ><li class="ui-list__item" role="option"><span class="ui-list__text">常规设置</span><span class="ui-list__meta">已启用</span></li><li class="ui-list__item" role="option"><span class="ui-list__text">通知偏好</span><span class="ui-list__meta">3 项</span></li><li class="ui-list__item" role="option"><span class="ui-list__text">快捷键映射</span><span class="ui-list__meta">默认</span></li></ul></div></div><div class="g-cell"><div class="g-label">focus</div><div class="g-demo"><ul class="ui-list is-focus" role="listbox" ><li class="ui-list__item" role="option"><span class="ui-list__text">常规设置</span><span class="ui-list__meta">已启用</span></li><li class="ui-list__item" role="option"><span class="ui-list__text">通知偏好</span><span class="ui-list__meta">3 项</span></li><li class="ui-list__item" role="option"><span class="ui-list__text">快捷键映射</span><span class="ui-list__meta">默认</span></li></ul></div></div><div class="g-cell"><div class="g-label">selected</div><div class="g-demo"><ul class="ui-list is-selected" role="listbox" aria-selected="true"><li class="ui-list__item" role="option"><span class="ui-list__text">常规设置</span><span class="ui-list__meta">已启用</span></li><li class="ui-list__item" role="option"><span class="ui-list__text">通知偏好</span><span class="ui-list__meta">3 项</span></li><li class="ui-list__item" role="option"><span class="ui-list__text">快捷键映射</span><span class="ui-list__meta">默认</span></li></ul></div></div><div class="g-cell"><div class="g-label">disabled</div><div class="g-demo"><ul class="ui-list is-disabled" role="listbox" disabled aria-disabled="true"><li class="ui-list__item" role="option"><span class="ui-list__text">常规设置</span><span class="ui-list__meta">已启用</span></li><li class="ui-list__item" role="option"><span class="ui-list__text">通知偏好</span><span class="ui-list__meta">3 项</span></li><li class="ui-list__item" role="option"><span class="ui-list__text">快捷键映射</span><span class="ui-list__meta">默认</span></li></ul></div></div></div></section>
+<section class="g-comp" id="c-dark-divider" data-c="divider"><h3>divider <code>.ui-divider</code><span>分隔线</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">horizontal</div><div class="g-demo"><hr class="ui-divider ui-divider--horizontal"  /></div></div><div class="g-cell"><div class="g-label">vertical</div><div class="g-demo"><hr class="ui-divider ui-divider--vertical"  /></div></div></div></section>
+<section class="g-comp" id="c-dark-tooltip" data-c="tooltip"><h3>tooltip <code>.ui-tooltip</code><span>悬停 / 聚焦时的简短说明，不放交互元素</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><div class="ui-tooltip " role="tooltip" >按 Ctrl+S 立即保存当前修改</div></div></div></div></section>
+<section class="g-comp" id="c-dark-toast" data-c="toast"><h3>toast <code>.ui-toast</code><span>短暂的结果反馈，可带一个撤销动作</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">neutral</div><div class="g-demo"><div class="ui-toast ui-toast--neutral" role="status" ><span class="ui-toast__dot" aria-hidden="true"></span><span class="ui-toast__text">已保存本次更改</span><button type="button" class="ui-toast__action">撤销</button></div></div></div><div class="g-cell"><div class="g-label">ok</div><div class="g-demo"><div class="ui-toast ui-toast--ok" role="status" ><span class="ui-toast__dot" aria-hidden="true"></span><span class="ui-toast__text">已保存本次更改</span><button type="button" class="ui-toast__action">撤销</button></div></div></div><div class="g-cell"><div class="g-label">warn</div><div class="g-demo"><div class="ui-toast ui-toast--warn" role="status" ><span class="ui-toast__dot" aria-hidden="true"></span><span class="ui-toast__text">已保存本次更改</span><button type="button" class="ui-toast__action">撤销</button></div></div></div><div class="g-cell"><div class="g-label">danger</div><div class="g-demo"><div class="ui-toast ui-toast--danger" role="status" ><span class="ui-toast__dot" aria-hidden="true"></span><span class="ui-toast__text">已保存本次更改</span><button type="button" class="ui-toast__action">撤销</button></div></div></div></div></section>
+<section class="g-comp" id="c-dark-progress" data-c="progress"><h3>progress <code>.ui-progress</code><span>确定或不确定进度条</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">determinate</div><div class="g-demo"><div class="ui-progress ui-progress--determinate" role="progressbar" aria-valuenow="62" aria-valuemin="0" aria-valuemax="100" ><div class="ui-progress__bar"></div></div></div></div><div class="g-cell"><div class="g-label">indeterminate</div><div class="g-demo"><div class="ui-progress ui-progress--indeterminate" role="progressbar" aria-valuenow="62" aria-valuemin="0" aria-valuemax="100" ><div class="ui-progress__bar"></div></div></div></div></div></section>
+<section class="g-comp" id="c-dark-skeleton" data-c="skeleton"><h3>skeleton <code>.ui-skeleton</code><span>加载中占位，形状与真实内容一致</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">text</div><div class="g-demo"><div class="ui-skeleton ui-skeleton--text" aria-hidden="true" ></div></div></div><div class="g-cell"><div class="g-label">block</div><div class="g-demo"><div class="ui-skeleton ui-skeleton--block" aria-hidden="true" ></div></div></div><div class="g-cell"><div class="g-label">circle</div><div class="g-demo"><div class="ui-skeleton ui-skeleton--circle" aria-hidden="true" ></div></div></div></div></section>
+<section class="g-comp" id="c-dark-popover" data-c="popover"><h3>popover <code>.ui-popover</code><span>锚定在触发器上的浮层，可放交互内容</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><div class="ui-popover " role="dialog" ><p class="ui-popover__title">筛选条件</p><p class="ui-popover__body">可按状态或更新时间快速定位条目。</p></div></div></div><div class="g-cell"><div class="g-label">open</div><div class="g-demo"><div class="ui-popover is-open" role="dialog" data-state="open"><p class="ui-popover__title">筛选条件</p><p class="ui-popover__body">可按状态或更新时间快速定位条目。</p></div></div></div></div></section>
+<section class="g-comp" id="c-dark-dropdown-menu" data-c="dropdown-menu"><h3>dropdown-menu <code>.ui-menu</code><span>触发器展开的动作菜单</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><div class="ui-menu " role="menu" ><button type="button" class="ui-menu__item" role="menuitem"><span class="ui-menu__label">重命名</span></button><button type="button" class="ui-menu__item" role="menuitem"><span class="ui-menu__label">复制副本</span></button><div class="ui-menu__sep" role="separator"></div><button type="button" class="ui-menu__item" role="menuitem"><span class="ui-menu__label">删除条目</span></button></div></div></div><div class="g-cell"><div class="g-label">open</div><div class="g-demo"><div class="ui-menu is-open" role="menu" data-state="open"><button type="button" class="ui-menu__item" role="menuitem"><span class="ui-menu__label">重命名</span></button><button type="button" class="ui-menu__item" role="menuitem"><span class="ui-menu__label">复制副本</span></button><div class="ui-menu__sep" role="separator"></div><button type="button" class="ui-menu__item" role="menuitem"><span class="ui-menu__label">删除条目</span></button></div></div></div><div class="g-cell"><div class="g-label">item-hover</div><div class="g-demo"><div class="ui-menu is-item-hover" role="menu" ><button type="button" class="ui-menu__item" role="menuitem"><span class="ui-menu__label">重命名</span></button><button type="button" class="ui-menu__item" role="menuitem"><span class="ui-menu__label">复制副本</span></button><div class="ui-menu__sep" role="separator"></div><button type="button" class="ui-menu__item" role="menuitem"><span class="ui-menu__label">删除条目</span></button></div></div></div><div class="g-cell"><div class="g-label">item-focus</div><div class="g-demo"><div class="ui-menu is-item-focus" role="menu" ><button type="button" class="ui-menu__item" role="menuitem"><span class="ui-menu__label">重命名</span></button><button type="button" class="ui-menu__item" role="menuitem"><span class="ui-menu__label">复制副本</span></button><div class="ui-menu__sep" role="separator"></div><button type="button" class="ui-menu__item" role="menuitem"><span class="ui-menu__label">删除条目</span></button></div></div></div><div class="g-cell"><div class="g-label">item-disabled</div><div class="g-demo"><div class="ui-menu is-item-disabled" role="menu" ><button type="button" class="ui-menu__item" role="menuitem"><span class="ui-menu__label">重命名</span></button><button type="button" class="ui-menu__item" role="menuitem"><span class="ui-menu__label">复制副本</span></button><div class="ui-menu__sep" role="separator"></div><button type="button" class="ui-menu__item" role="menuitem"><span class="ui-menu__label">删除条目</span></button></div></div></div><div class="g-cell"><div class="g-label">item-checked</div><div class="g-demo"><div class="ui-menu is-item-checked" role="menu" ><button type="button" class="ui-menu__item" role="menuitem"><span class="ui-menu__label">重命名</span></button><button type="button" class="ui-menu__item" role="menuitem"><span class="ui-menu__label">复制副本</span></button><div class="ui-menu__sep" role="separator"></div><button type="button" class="ui-menu__item" role="menuitem"><span class="ui-menu__label">删除条目</span></button></div></div></div></div></section>
+<section class="g-comp" id="c-dark-dialog" data-c="dialog"><h3>dialog <code>.ui-dialog</code><span>打断当前流程的模态对话框</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><div class="ui-dialog " role="dialog" aria-modal="true" ><h3 class="ui-dialog__title">确认发布版本</h3><p class="ui-dialog__body">发布后所有成员将立即看到最新配置，确定继续吗？</p><div class="ui-dialog__footer"><button type="button" class="ui-btn ui-btn--ghost">取消</button><button type="button" class="ui-btn ui-btn--primary">确认发布</button></div></div></div></div><div class="g-cell"><div class="g-label">open</div><div class="g-demo"><div class="ui-dialog is-open" role="dialog" aria-modal="true" data-state="open"><h3 class="ui-dialog__title">确认发布版本</h3><p class="ui-dialog__body">发布后所有成员将立即看到最新配置，确定继续吗？</p><div class="ui-dialog__footer"><button type="button" class="ui-btn ui-btn--ghost">取消</button><button type="button" class="ui-btn ui-btn--primary">确认发布</button></div></div></div></div><div class="g-cell"><div class="g-label">size sm</div><div class="g-demo"><div class="ui-dialog ui-dialog--sm" role="dialog" aria-modal="true" ><h3 class="ui-dialog__title">确认发布版本</h3><p class="ui-dialog__body">发布后所有成员将立即看到最新配置，确定继续吗？</p><div class="ui-dialog__footer"><button type="button" class="ui-btn ui-btn--ghost">取消</button><button type="button" class="ui-btn ui-btn--primary">确认发布</button></div></div></div></div><div class="g-cell"><div class="g-label">size md</div><div class="g-demo"><div class="ui-dialog ui-dialog--md" role="dialog" aria-modal="true" ><h3 class="ui-dialog__title">确认发布版本</h3><p class="ui-dialog__body">发布后所有成员将立即看到最新配置，确定继续吗？</p><div class="ui-dialog__footer"><button type="button" class="ui-btn ui-btn--ghost">取消</button><button type="button" class="ui-btn ui-btn--primary">确认发布</button></div></div></div></div><div class="g-cell"><div class="g-label">size lg</div><div class="g-demo"><div class="ui-dialog ui-dialog--lg" role="dialog" aria-modal="true" ><h3 class="ui-dialog__title">确认发布版本</h3><p class="ui-dialog__body">发布后所有成员将立即看到最新配置，确定继续吗？</p><div class="ui-dialog__footer"><button type="button" class="ui-btn ui-btn--ghost">取消</button><button type="button" class="ui-btn ui-btn--primary">确认发布</button></div></div></div></div></div></section>
+<section class="g-comp" id="c-dark-tabs" data-c="tabs"><h3>tabs <code>.ui-tabs</code><span>同一区域内的平级内容切换</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">line</div><div class="g-demo"><div class="ui-tabs ui-tabs--line" role="tablist" ><button type="button" class="ui-tabs__tab" role="tab" aria-selected="true">全部</button><button type="button" class="ui-tabs__tab" role="tab">进行中</button><button type="button" class="ui-tabs__tab" role="tab">已完成</button></div></div></div><div class="g-cell"><div class="g-label">line · hover</div><div class="g-demo"><div class="ui-tabs ui-tabs--line is-hover" role="tablist" ><button type="button" class="ui-tabs__tab" role="tab" aria-selected="true">全部</button><button type="button" class="ui-tabs__tab" role="tab">进行中</button><button type="button" class="ui-tabs__tab" role="tab">已完成</button></div></div></div><div class="g-cell"><div class="g-label">line · focus</div><div class="g-demo"><div class="ui-tabs ui-tabs--line is-focus" role="tablist" ><button type="button" class="ui-tabs__tab" role="tab" aria-selected="true">全部</button><button type="button" class="ui-tabs__tab" role="tab">进行中</button><button type="button" class="ui-tabs__tab" role="tab">已完成</button></div></div></div><div class="g-cell"><div class="g-label">line · selected</div><div class="g-demo"><div class="ui-tabs ui-tabs--line is-selected" role="tablist" aria-selected="true"><button type="button" class="ui-tabs__tab" role="tab" aria-selected="true">全部</button><button type="button" class="ui-tabs__tab" role="tab">进行中</button><button type="button" class="ui-tabs__tab" role="tab">已完成</button></div></div></div><div class="g-cell"><div class="g-label">line · disabled</div><div class="g-demo"><div class="ui-tabs ui-tabs--line is-disabled" role="tablist" disabled aria-disabled="true"><button type="button" class="ui-tabs__tab" role="tab" aria-selected="true">全部</button><button type="button" class="ui-tabs__tab" role="tab">进行中</button><button type="button" class="ui-tabs__tab" role="tab">已完成</button></div></div></div><div class="g-cell"><div class="g-label">pill</div><div class="g-demo"><div class="ui-tabs ui-tabs--pill" role="tablist" ><button type="button" class="ui-tabs__tab" role="tab" aria-selected="true">全部</button><button type="button" class="ui-tabs__tab" role="tab">进行中</button><button type="button" class="ui-tabs__tab" role="tab">已完成</button></div></div></div><div class="g-cell"><div class="g-label">pill · hover</div><div class="g-demo"><div class="ui-tabs ui-tabs--pill is-hover" role="tablist" ><button type="button" class="ui-tabs__tab" role="tab" aria-selected="true">全部</button><button type="button" class="ui-tabs__tab" role="tab">进行中</button><button type="button" class="ui-tabs__tab" role="tab">已完成</button></div></div></div><div class="g-cell"><div class="g-label">pill · focus</div><div class="g-demo"><div class="ui-tabs ui-tabs--pill is-focus" role="tablist" ><button type="button" class="ui-tabs__tab" role="tab" aria-selected="true">全部</button><button type="button" class="ui-tabs__tab" role="tab">进行中</button><button type="button" class="ui-tabs__tab" role="tab">已完成</button></div></div></div><div class="g-cell"><div class="g-label">pill · selected</div><div class="g-demo"><div class="ui-tabs ui-tabs--pill is-selected" role="tablist" aria-selected="true"><button type="button" class="ui-tabs__tab" role="tab" aria-selected="true">全部</button><button type="button" class="ui-tabs__tab" role="tab">进行中</button><button type="button" class="ui-tabs__tab" role="tab">已完成</button></div></div></div><div class="g-cell"><div class="g-label">pill · disabled</div><div class="g-demo"><div class="ui-tabs ui-tabs--pill is-disabled" role="tablist" disabled aria-disabled="true"><button type="button" class="ui-tabs__tab" role="tab" aria-selected="true">全部</button><button type="button" class="ui-tabs__tab" role="tab">进行中</button><button type="button" class="ui-tabs__tab" role="tab">已完成</button></div></div></div></div></section>
+<section class="g-comp" id="c-dark-collapsible" data-c="collapsible"><h3>collapsible <code>.ui-collapsible</code><span>可折叠的区块（单个折叠段）</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><div class="ui-collapsible " ><button type="button" class="ui-collapsible__trigger"><span>高级设置</span><span class="ui-collapsible__chevron" aria-hidden="true"></span></button><div class="ui-collapsible__panel">包含缓存策略与网络超时等可调参数。</div></div></div></div><div class="g-cell"><div class="g-label">open</div><div class="g-demo"><div class="ui-collapsible is-open" data-state="open"><button type="button" class="ui-collapsible__trigger"><span>高级设置</span><span class="ui-collapsible__chevron" aria-hidden="true"></span></button><div class="ui-collapsible__panel">包含缓存策略与网络超时等可调参数。</div></div></div></div><div class="g-cell"><div class="g-label">hover</div><div class="g-demo"><div class="ui-collapsible is-hover" ><button type="button" class="ui-collapsible__trigger"><span>高级设置</span><span class="ui-collapsible__chevron" aria-hidden="true"></span></button><div class="ui-collapsible__panel">包含缓存策略与网络超时等可调参数。</div></div></div></div><div class="g-cell"><div class="g-label">focus</div><div class="g-demo"><div class="ui-collapsible is-focus" ><button type="button" class="ui-collapsible__trigger"><span>高级设置</span><span class="ui-collapsible__chevron" aria-hidden="true"></span></button><div class="ui-collapsible__panel">包含缓存策略与网络超时等可调参数。</div></div></div></div></div></section>
+<section class="g-comp" id="c-dark-stack" data-c="stack"><h3>stack <code>.ui-stack</code><span>纵向排列子项</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><div class="ui-stack " ><div class="ui-card">条目一</div><div class="ui-card">条目二</div><div class="ui-card">条目三</div></div></div></div></div></section>
+<section class="g-comp" id="c-dark-row" data-c="row"><h3>row <code>.ui-row</code><span>横向排列子项，默认允许换行，紧凑档自动改纵向</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><div class="ui-row " ><div class="ui-card">模块 A</div><div class="ui-card">模块 B</div><div class="ui-card">模块 C</div></div></div></div></div></section>
+<section class="g-comp" id="c-dark-grid" data-c="grid"><h3>grid <code>.ui-grid</code><span>按最小宽度自动排列列数的网格</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><div class="ui-grid " ><div class="ui-card">网格 1</div><div class="ui-card">网格 2</div><div class="ui-card">网格 3</div></div></div></div></div></section>
+<section class="g-comp" id="c-dark-split" data-c="split"><h3>split <code>.ui-split</code><span>两栏（侧栏 + 主区），紧凑档侧栏收成抽屉</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><div class="ui-split " ><aside class="ui-split__side"><div class="ui-card">侧栏导航</div></aside><main class="ui-split__main"><div class="ui-card">主内容区域</div></main></div></div></div></div></section>
+<section class="g-comp" id="c-dark-surface" data-c="surface"><h3>surface <code>.ui-surface</code><span>承载内容的底面（普通 / 浮起 / 磨砂）</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">plain</div><div class="g-demo"><div class="ui-surface ui-surface--plain" ><p class="ui-card__body">承载内容的底面容器</p></div></div></div><div class="g-cell"><div class="g-label">raised</div><div class="g-demo"><div class="ui-surface ui-surface--raised" ><p class="ui-card__body">承载内容的底面容器</p></div></div></div><div class="g-cell"><div class="g-label">glass</div><div class="g-demo"><div class="ui-surface ui-surface--glass" ><p class="ui-card__body">承载内容的底面容器</p></div></div></div></div></section>
+<section class="g-comp" id="c-dark-scroll-area" data-c="scroll-area"><h3>scroll-area <code>.ui-scroll</code><span>带滚动的区域，滚动条按需显示</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><div class="ui-scroll " ><div class="ui-stack"><div class="ui-card">滚动项 1</div><div class="ui-card">滚动项 2</div><div class="ui-card">滚动项 3</div><div class="ui-card">滚动项 4</div></div></div></div></div></div></section>
+<section class="g-comp" id="c-dark-spacer" data-c="spacer"><h3>spacer <code>.ui-spacer</code><span>把后续子项推到另一端</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><div class="ui-row"><span class="ui-badge">左侧</span><div class="ui-spacer " ></div><span class="ui-badge">右侧</span></div></div></div></div></section></div>
+<div class="g-theme g-theme-light" id="theme-light"><h2>light · 暖石墨</h2><div class="g-sws"><div class="g-sw"><i style="background:var(--bg)"></i><span>--bg</span></div><div class="g-sw"><i style="background:var(--bg-sidebar)"></i><span>--bg-sidebar</span></div><div class="g-sw"><i style="background:var(--bg-elev)"></i><span>--bg-elev</span></div><div class="g-sw"><i style="background:var(--bg-input)"></i><span>--bg-input</span></div><div class="g-sw"><i style="background:var(--bg-menu)"></i><span>--bg-menu</span></div><div class="g-sw"><i style="background:var(--bg-hover)"></i><span>--bg-hover</span></div><div class="g-sw"><i style="background:var(--bg-active)"></i><span>--bg-active</span></div><div class="g-sw"><i style="background:var(--border)"></i><span>--border</span></div><div class="g-sw"><i style="background:var(--border-strong)"></i><span>--border-strong</span></div><div class="g-sw"><i style="background:var(--text)"></i><span>--text</span></div><div class="g-sw"><i style="background:var(--text-2)"></i><span>--text-2</span></div><div class="g-sw"><i style="background:var(--text-3)"></i><span>--text-3</span></div><div class="g-sw"><i style="background:var(--accent)"></i><span>--accent</span></div><div class="g-sw"><i style="background:var(--on-accent)"></i><span>--on-accent</span></div><div class="g-sw"><i style="background:var(--dot-running)"></i><span>--dot-running</span></div><div class="g-sw"><i style="background:var(--dot-attention)"></i><span>--dot-attention</span></div><div class="g-sw"><i style="background:var(--ok)"></i><span>--ok</span></div><div class="g-sw"><i style="background:var(--danger)"></i><span>--danger</span></div><div class="g-sw"><i style="background:var(--warn)"></i><span>--warn</span></div><div class="g-sw"><i style="background:var(--new-chat)"></i><span>--new-chat</span></div></div><section class="g-comp" id="c-light-button" data-c="button"><h3>button <code>.ui-btn</code><span>触发一个动作；一个视图最多一个 primary</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">neutral</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--neutral" >保存更改</button></div></div><div class="g-cell"><div class="g-label">neutral · hover</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--neutral is-hover" >保存更改</button></div></div><div class="g-cell"><div class="g-label">neutral · press</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--neutral is-press" >保存更改</button></div></div><div class="g-cell"><div class="g-label">neutral · focus</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--neutral is-focus" >保存更改</button></div></div><div class="g-cell"><div class="g-label">neutral · disabled</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--neutral is-disabled" disabled aria-disabled="true">保存更改</button></div></div><div class="g-cell"><div class="g-label">neutral · loading</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--neutral is-loading" >保存更改</button></div></div><div class="g-cell"><div class="g-label">ghost</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--ghost" >保存更改</button></div></div><div class="g-cell"><div class="g-label">ghost · hover</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--ghost is-hover" >保存更改</button></div></div><div class="g-cell"><div class="g-label">ghost · press</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--ghost is-press" >保存更改</button></div></div><div class="g-cell"><div class="g-label">ghost · focus</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--ghost is-focus" >保存更改</button></div></div><div class="g-cell"><div class="g-label">ghost · disabled</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--ghost is-disabled" disabled aria-disabled="true">保存更改</button></div></div><div class="g-cell"><div class="g-label">ghost · loading</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--ghost is-loading" >保存更改</button></div></div><div class="g-cell"><div class="g-label">primary</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--primary" >保存更改</button></div></div><div class="g-cell"><div class="g-label">primary · hover</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--primary is-hover" >保存更改</button></div></div><div class="g-cell"><div class="g-label">primary · press</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--primary is-press" >保存更改</button></div></div><div class="g-cell"><div class="g-label">primary · focus</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--primary is-focus" >保存更改</button></div></div><div class="g-cell"><div class="g-label">primary · disabled</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--primary is-disabled" disabled aria-disabled="true">保存更改</button></div></div><div class="g-cell"><div class="g-label">primary · loading</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--primary is-loading" >保存更改</button></div></div><div class="g-cell"><div class="g-label">danger</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--danger" >保存更改</button></div></div><div class="g-cell"><div class="g-label">danger · hover</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--danger is-hover" >保存更改</button></div></div><div class="g-cell"><div class="g-label">danger · press</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--danger is-press" >保存更改</button></div></div><div class="g-cell"><div class="g-label">danger · focus</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--danger is-focus" >保存更改</button></div></div><div class="g-cell"><div class="g-label">danger · disabled</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--danger is-disabled" disabled aria-disabled="true">保存更改</button></div></div><div class="g-cell"><div class="g-label">danger · loading</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--danger is-loading" >保存更改</button></div></div><div class="g-cell"><div class="g-label">size sm</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--sm" >保存更改</button></div></div><div class="g-cell"><div class="g-label">size md</div><div class="g-demo"><button type="button" class="ui-btn ui-btn--md" >保存更改</button></div></div></div></section>
+<section class="g-comp" id="c-light-icon-button" data-c="icon-button"><h3>icon-button <code>.ui-icon-btn</code><span>只有图标的按钮，必须带 aria-label 与悬停提示</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">ghost</div><div class="g-demo"><button type="button" class="ui-icon-btn ui-icon-btn--ghost" aria-label="刷新" >↻</button></div></div><div class="g-cell"><div class="g-label">ghost · hover</div><div class="g-demo"><button type="button" class="ui-icon-btn ui-icon-btn--ghost is-hover" aria-label="刷新" >↻</button></div></div><div class="g-cell"><div class="g-label">ghost · press</div><div class="g-demo"><button type="button" class="ui-icon-btn ui-icon-btn--ghost is-press" aria-label="刷新" >↻</button></div></div><div class="g-cell"><div class="g-label">ghost · focus</div><div class="g-demo"><button type="button" class="ui-icon-btn ui-icon-btn--ghost is-focus" aria-label="刷新" >↻</button></div></div><div class="g-cell"><div class="g-label">ghost · disabled</div><div class="g-demo"><button type="button" class="ui-icon-btn ui-icon-btn--ghost is-disabled" aria-label="刷新" disabled aria-disabled="true">↻</button></div></div><div class="g-cell"><div class="g-label">neutral</div><div class="g-demo"><button type="button" class="ui-icon-btn ui-icon-btn--neutral" aria-label="刷新" >↻</button></div></div><div class="g-cell"><div class="g-label">neutral · hover</div><div class="g-demo"><button type="button" class="ui-icon-btn ui-icon-btn--neutral is-hover" aria-label="刷新" >↻</button></div></div><div class="g-cell"><div class="g-label">neutral · press</div><div class="g-demo"><button type="button" class="ui-icon-btn ui-icon-btn--neutral is-press" aria-label="刷新" >↻</button></div></div><div class="g-cell"><div class="g-label">neutral · focus</div><div class="g-demo"><button type="button" class="ui-icon-btn ui-icon-btn--neutral is-focus" aria-label="刷新" >↻</button></div></div><div class="g-cell"><div class="g-label">neutral · disabled</div><div class="g-demo"><button type="button" class="ui-icon-btn ui-icon-btn--neutral is-disabled" aria-label="刷新" disabled aria-disabled="true">↻</button></div></div><div class="g-cell"><div class="g-label">size sm</div><div class="g-demo"><button type="button" class="ui-icon-btn ui-icon-btn--sm" aria-label="刷新" >↻</button></div></div><div class="g-cell"><div class="g-label">size md</div><div class="g-demo"><button type="button" class="ui-icon-btn ui-icon-btn--md" aria-label="刷新" >↻</button></div></div></div></section>
+<section class="g-comp" id="c-light-toggle-group" data-c="toggle-group"><h3>toggle-group <code>.ui-toggle-group</code><span>一组可多选或单选的切换按钮（格式、筛选）</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><div class="ui-toggle-group " role="toolbar" aria-label="对齐方式" ><button type="button" class="ui-toggle-group__item" aria-pressed="false">左对齐</button><button type="button" class="ui-toggle-group__item" aria-pressed="false">居中</button><button type="button" class="ui-toggle-group__item" aria-pressed="false">右对齐</button></div></div></div><div class="g-cell"><div class="g-label">hover</div><div class="g-demo"><div class="ui-toggle-group is-hover" role="toolbar" aria-label="对齐方式" ><button type="button" class="ui-toggle-group__item" aria-pressed="false">左对齐</button><button type="button" class="ui-toggle-group__item" aria-pressed="false">居中</button><button type="button" class="ui-toggle-group__item" aria-pressed="false">右对齐</button></div></div></div><div class="g-cell"><div class="g-label">press</div><div class="g-demo"><div class="ui-toggle-group is-press" role="toolbar" aria-label="对齐方式" ><button type="button" class="ui-toggle-group__item" aria-pressed="false">左对齐</button><button type="button" class="ui-toggle-group__item" aria-pressed="false">居中</button><button type="button" class="ui-toggle-group__item" aria-pressed="false">右对齐</button></div></div></div><div class="g-cell"><div class="g-label">focus</div><div class="g-demo"><div class="ui-toggle-group is-focus" role="toolbar" aria-label="对齐方式" ><button type="button" class="ui-toggle-group__item" aria-pressed="false">左对齐</button><button type="button" class="ui-toggle-group__item" aria-pressed="false">居中</button><button type="button" class="ui-toggle-group__item" aria-pressed="false">右对齐</button></div></div></div><div class="g-cell"><div class="g-label">disabled</div><div class="g-demo"><div class="ui-toggle-group is-disabled" role="toolbar" aria-label="对齐方式" disabled aria-disabled="true"><button type="button" class="ui-toggle-group__item" aria-pressed="false">左对齐</button><button type="button" class="ui-toggle-group__item" aria-pressed="false">居中</button><button type="button" class="ui-toggle-group__item" aria-pressed="false">右对齐</button></div></div></div><div class="g-cell"><div class="g-label">on</div><div class="g-demo"><div class="ui-toggle-group is-on" role="toolbar" aria-label="对齐方式" ><button type="button" class="ui-toggle-group__item" aria-pressed="false">左对齐</button><button type="button" class="ui-toggle-group__item" aria-pressed="false">居中</button><button type="button" class="ui-toggle-group__item" aria-pressed="false">右对齐</button></div></div></div><div class="g-cell"><div class="g-label">size sm</div><div class="g-demo"><div class="ui-toggle-group ui-toggle-group--sm" role="toolbar" aria-label="对齐方式" ><button type="button" class="ui-toggle-group__item" aria-pressed="false">左对齐</button><button type="button" class="ui-toggle-group__item" aria-pressed="false">居中</button><button type="button" class="ui-toggle-group__item" aria-pressed="false">右对齐</button></div></div></div><div class="g-cell"><div class="g-label">size md</div><div class="g-demo"><div class="ui-toggle-group ui-toggle-group--md" role="toolbar" aria-label="对齐方式" ><button type="button" class="ui-toggle-group__item" aria-pressed="false">左对齐</button><button type="button" class="ui-toggle-group__item" aria-pressed="false">居中</button><button type="button" class="ui-toggle-group__item" aria-pressed="false">右对齐</button></div></div></div></div></section>
+<section class="g-comp" id="c-light-link" data-c="link"><h3>link <code>.ui-link</code><span>行内跳转；不要用来触发破坏性动作</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">inline</div><div class="g-demo"><a href="#demo" class="ui-link ui-link--inline" >查看文档</a></div></div><div class="g-cell"><div class="g-label">inline · hover</div><div class="g-demo"><a href="#demo" class="ui-link ui-link--inline is-hover" >查看文档</a></div></div><div class="g-cell"><div class="g-label">inline · focus</div><div class="g-demo"><a href="#demo" class="ui-link ui-link--inline is-focus" >查看文档</a></div></div><div class="g-cell"><div class="g-label">inline · visited</div><div class="g-demo"><a href="#demo" class="ui-link ui-link--inline is-visited" >查看文档</a></div></div><div class="g-cell"><div class="g-label">subtle</div><div class="g-demo"><a href="#demo" class="ui-link ui-link--subtle" >查看文档</a></div></div><div class="g-cell"><div class="g-label">subtle · hover</div><div class="g-demo"><a href="#demo" class="ui-link ui-link--subtle is-hover" >查看文档</a></div></div><div class="g-cell"><div class="g-label">subtle · focus</div><div class="g-demo"><a href="#demo" class="ui-link ui-link--subtle is-focus" >查看文档</a></div></div><div class="g-cell"><div class="g-label">subtle · visited</div><div class="g-demo"><a href="#demo" class="ui-link ui-link--subtle is-visited" >查看文档</a></div></div></div></section>
+<section class="g-comp" id="c-light-text-field" data-c="text-field"><h3>text-field <code>.ui-input</code><span>单行输入</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><input type="text" class="ui-input " placeholder="输入项目名称"  /></div></div><div class="g-cell"><div class="g-label">hover</div><div class="g-demo"><input type="text" class="ui-input is-hover" placeholder="输入项目名称"  /></div></div><div class="g-cell"><div class="g-label">focus</div><div class="g-demo"><input type="text" class="ui-input is-focus" placeholder="输入项目名称"  /></div></div><div class="g-cell"><div class="g-label">disabled</div><div class="g-demo"><input type="text" class="ui-input is-disabled" placeholder="输入项目名称" disabled aria-disabled="true" /></div></div><div class="g-cell"><div class="g-label">invalid</div><div class="g-demo"><input type="text" class="ui-input is-invalid" placeholder="输入项目名称" aria-invalid="true" /></div></div><div class="g-cell"><div class="g-label">readonly</div><div class="g-demo"><input type="text" class="ui-input is-readonly" placeholder="输入项目名称" readonly /></div></div><div class="g-cell"><div class="g-label">size sm</div><div class="g-demo"><input type="text" class="ui-input ui-input--sm" placeholder="输入项目名称"  /></div></div><div class="g-cell"><div class="g-label">size md</div><div class="g-demo"><input type="text" class="ui-input ui-input--md" placeholder="输入项目名称"  /></div></div></div></section>
+<section class="g-comp" id="c-light-textarea" data-c="textarea"><h3>textarea <code>.ui-textarea</code><span>多行输入，可自动增高</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><textarea class="ui-textarea " rows="3" placeholder="输入补充说明" ></textarea></div></div><div class="g-cell"><div class="g-label">hover</div><div class="g-demo"><textarea class="ui-textarea is-hover" rows="3" placeholder="输入补充说明" ></textarea></div></div><div class="g-cell"><div class="g-label">focus</div><div class="g-demo"><textarea class="ui-textarea is-focus" rows="3" placeholder="输入补充说明" ></textarea></div></div><div class="g-cell"><div class="g-label">disabled</div><div class="g-demo"><textarea class="ui-textarea is-disabled" rows="3" placeholder="输入补充说明" disabled aria-disabled="true"></textarea></div></div><div class="g-cell"><div class="g-label">invalid</div><div class="g-demo"><textarea class="ui-textarea is-invalid" rows="3" placeholder="输入补充说明" aria-invalid="true"></textarea></div></div></div></section>
+<section class="g-comp" id="c-light-select" data-c="select"><h3>select <code>.ui-select</code><span>从固定选项里选一个（选项 ≤ 7 优先用分段控件）</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><select class="ui-select " aria-label="主题模式" ><option>自动跟随</option><option>深色模式</option><option>浅色模式</option></select></div></div><div class="g-cell"><div class="g-label">hover</div><div class="g-demo"><select class="ui-select is-hover" aria-label="主题模式" ><option>自动跟随</option><option>深色模式</option><option>浅色模式</option></select></div></div><div class="g-cell"><div class="g-label">focus</div><div class="g-demo"><select class="ui-select is-focus" aria-label="主题模式" ><option>自动跟随</option><option>深色模式</option><option>浅色模式</option></select></div></div><div class="g-cell"><div class="g-label">disabled</div><div class="g-demo"><select class="ui-select is-disabled" aria-label="主题模式" disabled aria-disabled="true"><option>自动跟随</option><option>深色模式</option><option>浅色模式</option></select></div></div><div class="g-cell"><div class="g-label">invalid</div><div class="g-demo"><select class="ui-select is-invalid" aria-label="主题模式" aria-invalid="true"><option>自动跟随</option><option>深色模式</option><option>浅色模式</option></select></div></div><div class="g-cell"><div class="g-label">open</div><div class="g-demo"><select class="ui-select is-open" aria-label="主题模式" data-state="open"><option>自动跟随</option><option>深色模式</option><option>浅色模式</option></select></div></div><div class="g-cell"><div class="g-label">size sm</div><div class="g-demo"><select class="ui-select ui-select--sm" aria-label="主题模式" ><option>自动跟随</option><option>深色模式</option><option>浅色模式</option></select></div></div><div class="g-cell"><div class="g-label">size md</div><div class="g-demo"><select class="ui-select ui-select--md" aria-label="主题模式" ><option>自动跟随</option><option>深色模式</option><option>浅色模式</option></select></div></div></div></section>
+<section class="g-comp" id="c-light-checkbox" data-c="checkbox"><h3>checkbox <code>.ui-checkbox</code><span>独立的勾选项，或列表多选</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><label class="ui-checkbox " ><input type="checkbox" class="ui-checkbox__input" /><span class="ui-checkbox__box" aria-hidden="true"></span><span class="ui-checkbox__label">记住偏好</span></label></div></div><div class="g-cell"><div class="g-label">hover</div><div class="g-demo"><label class="ui-checkbox is-hover" ><input type="checkbox" class="ui-checkbox__input" /><span class="ui-checkbox__box" aria-hidden="true"></span><span class="ui-checkbox__label">记住偏好</span></label></div></div><div class="g-cell"><div class="g-label">focus</div><div class="g-demo"><label class="ui-checkbox is-focus" ><input type="checkbox" class="ui-checkbox__input" /><span class="ui-checkbox__box" aria-hidden="true"></span><span class="ui-checkbox__label">记住偏好</span></label></div></div><div class="g-cell"><div class="g-label">disabled</div><div class="g-demo"><label class="ui-checkbox is-disabled" disabled aria-disabled="true"><input type="checkbox" class="ui-checkbox__input" /><span class="ui-checkbox__box" aria-hidden="true"></span><span class="ui-checkbox__label">记住偏好</span></label></div></div><div class="g-cell"><div class="g-label">checked</div><div class="g-demo"><label class="ui-checkbox is-checked" aria-checked="true" data-state="checked"><input type="checkbox" class="ui-checkbox__input" /><span class="ui-checkbox__box" aria-hidden="true"></span><span class="ui-checkbox__label">记住偏好</span></label></div></div><div class="g-cell"><div class="g-label">indeterminate</div><div class="g-demo"><label class="ui-checkbox is-indeterminate" ><input type="checkbox" class="ui-checkbox__input" /><span class="ui-checkbox__box" aria-hidden="true"></span><span class="ui-checkbox__label">记住偏好</span></label></div></div></div></section>
+<section class="g-comp" id="c-light-radio" data-c="radio"><h3>radio <code>.ui-radio</code><span>一组互斥选项（选项多于 5 个改用 select）</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><label class="ui-radio " ><input type="radio" class="ui-radio__input" name="demo-radio" /><span class="ui-radio__dot" aria-hidden="true"></span><span class="ui-radio__label">标准模式</span></label></div></div><div class="g-cell"><div class="g-label">hover</div><div class="g-demo"><label class="ui-radio is-hover" ><input type="radio" class="ui-radio__input" name="demo-radio" /><span class="ui-radio__dot" aria-hidden="true"></span><span class="ui-radio__label">标准模式</span></label></div></div><div class="g-cell"><div class="g-label">focus</div><div class="g-demo"><label class="ui-radio is-focus" ><input type="radio" class="ui-radio__input" name="demo-radio" /><span class="ui-radio__dot" aria-hidden="true"></span><span class="ui-radio__label">标准模式</span></label></div></div><div class="g-cell"><div class="g-label">disabled</div><div class="g-demo"><label class="ui-radio is-disabled" disabled aria-disabled="true"><input type="radio" class="ui-radio__input" name="demo-radio" /><span class="ui-radio__dot" aria-hidden="true"></span><span class="ui-radio__label">标准模式</span></label></div></div><div class="g-cell"><div class="g-label">checked</div><div class="g-demo"><label class="ui-radio is-checked" aria-checked="true" data-state="checked"><input type="radio" class="ui-radio__input" name="demo-radio" /><span class="ui-radio__dot" aria-hidden="true"></span><span class="ui-radio__label">标准模式</span></label></div></div></div></section>
+<section class="g-comp" id="c-light-switch" data-c="switch"><h3>switch <code>.ui-switch</code><span>即时生效的开关；需要提交才生效的用 checkbox</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><button type="button" role="switch" class="ui-switch " aria-label="自动同步" ><span class="ui-switch__thumb"></span></button></div></div><div class="g-cell"><div class="g-label">hover</div><div class="g-demo"><button type="button" role="switch" class="ui-switch is-hover" aria-label="自动同步" ><span class="ui-switch__thumb"></span></button></div></div><div class="g-cell"><div class="g-label">focus</div><div class="g-demo"><button type="button" role="switch" class="ui-switch is-focus" aria-label="自动同步" ><span class="ui-switch__thumb"></span></button></div></div><div class="g-cell"><div class="g-label">disabled</div><div class="g-demo"><button type="button" role="switch" class="ui-switch is-disabled" aria-label="自动同步" disabled aria-disabled="true"><span class="ui-switch__thumb"></span></button></div></div><div class="g-cell"><div class="g-label">checked</div><div class="g-demo"><button type="button" role="switch" class="ui-switch is-checked" aria-label="自动同步" aria-checked="true" data-state="checked"><span class="ui-switch__thumb"></span></button></div></div><div class="g-cell"><div class="g-label">size sm</div><div class="g-demo"><button type="button" role="switch" class="ui-switch ui-switch--sm" aria-label="自动同步" ><span class="ui-switch__thumb"></span></button></div></div><div class="g-cell"><div class="g-label">size md</div><div class="g-demo"><button type="button" role="switch" class="ui-switch ui-switch--md" aria-label="自动同步" ><span class="ui-switch__thumb"></span></button></div></div></div></section>
+<section class="g-comp" id="c-light-slider" data-c="slider"><h3>slider <code>.ui-slider</code><span>连续数值</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><div class="ui-slider " role="slider" aria-label="音量" aria-valuemin="0" aria-valuemax="100" aria-valuenow="60" tabindex="0" ><div class="ui-slider__track"><div class="ui-slider__fill"></div><div class="ui-slider__thumb"></div></div></div></div></div><div class="g-cell"><div class="g-label">hover</div><div class="g-demo"><div class="ui-slider is-hover" role="slider" aria-label="音量" aria-valuemin="0" aria-valuemax="100" aria-valuenow="60" tabindex="0" ><div class="ui-slider__track"><div class="ui-slider__fill"></div><div class="ui-slider__thumb"></div></div></div></div></div><div class="g-cell"><div class="g-label">focus</div><div class="g-demo"><div class="ui-slider is-focus" role="slider" aria-label="音量" aria-valuemin="0" aria-valuemax="100" aria-valuenow="60" tabindex="0" ><div class="ui-slider__track"><div class="ui-slider__fill"></div><div class="ui-slider__thumb"></div></div></div></div></div><div class="g-cell"><div class="g-label">disabled</div><div class="g-demo"><div class="ui-slider is-disabled" role="slider" aria-label="音量" aria-valuemin="0" aria-valuemax="100" aria-valuenow="60" tabindex="0" disabled aria-disabled="true"><div class="ui-slider__track"><div class="ui-slider__fill"></div><div class="ui-slider__thumb"></div></div></div></div></div><div class="g-cell"><div class="g-label">active</div><div class="g-demo"><div class="ui-slider is-active" role="slider" aria-label="音量" aria-valuemin="0" aria-valuemax="100" aria-valuenow="60" tabindex="0" ><div class="ui-slider__track"><div class="ui-slider__fill"></div><div class="ui-slider__thumb"></div></div></div></div></div></div></section>
+<section class="g-comp" id="c-light-segmented-control" data-c="segmented-control"><h3>segmented-control <code>.ui-seg</code><span>2–5 个互斥视图或模式的切换，选中项是滑动胶囊</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><div class="ui-seg " role="tablist" ><button type="button" class="ui-seg__item" role="tab" aria-selected="true">概览</button><button type="button" class="ui-seg__item" role="tab">配置</button><button type="button" class="ui-seg__item" role="tab">日志</button></div></div></div><div class="g-cell"><div class="g-label">hover</div><div class="g-demo"><div class="ui-seg is-hover" role="tablist" ><button type="button" class="ui-seg__item" role="tab" aria-selected="true">概览</button><button type="button" class="ui-seg__item" role="tab">配置</button><button type="button" class="ui-seg__item" role="tab">日志</button></div></div></div><div class="g-cell"><div class="g-label">focus</div><div class="g-demo"><div class="ui-seg is-focus" role="tablist" ><button type="button" class="ui-seg__item" role="tab" aria-selected="true">概览</button><button type="button" class="ui-seg__item" role="tab">配置</button><button type="button" class="ui-seg__item" role="tab">日志</button></div></div></div><div class="g-cell"><div class="g-label">disabled</div><div class="g-demo"><div class="ui-seg is-disabled" role="tablist" disabled aria-disabled="true"><button type="button" class="ui-seg__item" role="tab" aria-selected="true">概览</button><button type="button" class="ui-seg__item" role="tab">配置</button><button type="button" class="ui-seg__item" role="tab">日志</button></div></div></div><div class="g-cell"><div class="g-label">selected</div><div class="g-demo"><div class="ui-seg is-selected" role="tablist" aria-selected="true"><button type="button" class="ui-seg__item" role="tab" aria-selected="true">概览</button><button type="button" class="ui-seg__item" role="tab">配置</button><button type="button" class="ui-seg__item" role="tab">日志</button></div></div></div><div class="g-cell"><div class="g-label">size sm</div><div class="g-demo"><div class="ui-seg ui-seg--sm" role="tablist" ><button type="button" class="ui-seg__item" role="tab" aria-selected="true">概览</button><button type="button" class="ui-seg__item" role="tab">配置</button><button type="button" class="ui-seg__item" role="tab">日志</button></div></div></div><div class="g-cell"><div class="g-label">size md</div><div class="g-demo"><div class="ui-seg ui-seg--md" role="tablist" ><button type="button" class="ui-seg__item" role="tab" aria-selected="true">概览</button><button type="button" class="ui-seg__item" role="tab">配置</button><button type="button" class="ui-seg__item" role="tab">日志</button></div></div></div></div></section>
+<section class="g-comp" id="c-light-form-field" data-c="form-field"><h3>form-field <code>.ui-field</code><span>标签 + 控件 + 说明 / 错误文字的组合</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><div class="ui-field " ><label class="ui-field__label">项目名称</label><input type="text" class="ui-input" placeholder="例如：文档中心" /><span class="ui-field__hint">用于展示和检索</span><span class="ui-field__error">名称不能为空</span></div></div></div><div class="g-cell"><div class="g-label">invalid</div><div class="g-demo"><div class="ui-field is-invalid" aria-invalid="true"><label class="ui-field__label">项目名称</label><input type="text" class="ui-input" placeholder="例如：文档中心" /><span class="ui-field__hint">用于展示和检索</span><span class="ui-field__error">名称不能为空</span></div></div></div><div class="g-cell"><div class="g-label">disabled</div><div class="g-demo"><div class="ui-field is-disabled" disabled aria-disabled="true"><label class="ui-field__label">项目名称</label><input type="text" class="ui-input" placeholder="例如：文档中心" /><span class="ui-field__hint">用于展示和检索</span><span class="ui-field__error">名称不能为空</span></div></div></div></div></section>
+<section class="g-comp" id="c-light-badge" data-c="badge"><h3>badge <code>.ui-badge</code><span>只读的状态或计数标记，不可点</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">neutral</div><div class="g-demo"><span class="ui-badge ui-badge--neutral" >运行中</span></div></div><div class="g-cell"><div class="g-label">accent</div><div class="g-demo"><span class="ui-badge ui-badge--accent" >运行中</span></div></div><div class="g-cell"><div class="g-label">ok</div><div class="g-demo"><span class="ui-badge ui-badge--ok" >运行中</span></div></div><div class="g-cell"><div class="g-label">warn</div><div class="g-demo"><span class="ui-badge ui-badge--warn" >运行中</span></div></div><div class="g-cell"><div class="g-label">danger</div><div class="g-demo"><span class="ui-badge ui-badge--danger" >运行中</span></div></div></div></section>
+<section class="g-comp" id="c-light-chip" data-c="chip"><h3>chip <code>.ui-chip</code><span>可点、可选或可移除的小标签</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">neutral</div><div class="g-demo"><button type="button" class="ui-chip ui-chip--neutral" ><span class="ui-chip__label">前端开发</span></button></div></div><div class="g-cell"><div class="g-label">neutral · hover</div><div class="g-demo"><button type="button" class="ui-chip ui-chip--neutral is-hover" ><span class="ui-chip__label">前端开发</span></button></div></div><div class="g-cell"><div class="g-label">neutral · press</div><div class="g-demo"><button type="button" class="ui-chip ui-chip--neutral is-press" ><span class="ui-chip__label">前端开发</span></button></div></div><div class="g-cell"><div class="g-label">neutral · focus</div><div class="g-demo"><button type="button" class="ui-chip ui-chip--neutral is-focus" ><span class="ui-chip__label">前端开发</span></button></div></div><div class="g-cell"><div class="g-label">neutral · disabled</div><div class="g-demo"><button type="button" class="ui-chip ui-chip--neutral is-disabled" disabled aria-disabled="true"><span class="ui-chip__label">前端开发</span></button></div></div><div class="g-cell"><div class="g-label">neutral · selected</div><div class="g-demo"><button type="button" class="ui-chip ui-chip--neutral is-selected" aria-selected="true"><span class="ui-chip__label">前端开发</span></button></div></div><div class="g-cell"><div class="g-label">accent</div><div class="g-demo"><button type="button" class="ui-chip ui-chip--accent" ><span class="ui-chip__label">前端开发</span></button></div></div><div class="g-cell"><div class="g-label">accent · hover</div><div class="g-demo"><button type="button" class="ui-chip ui-chip--accent is-hover" ><span class="ui-chip__label">前端开发</span></button></div></div><div class="g-cell"><div class="g-label">accent · press</div><div class="g-demo"><button type="button" class="ui-chip ui-chip--accent is-press" ><span class="ui-chip__label">前端开发</span></button></div></div><div class="g-cell"><div class="g-label">accent · focus</div><div class="g-demo"><button type="button" class="ui-chip ui-chip--accent is-focus" ><span class="ui-chip__label">前端开发</span></button></div></div><div class="g-cell"><div class="g-label">accent · disabled</div><div class="g-demo"><button type="button" class="ui-chip ui-chip--accent is-disabled" disabled aria-disabled="true"><span class="ui-chip__label">前端开发</span></button></div></div><div class="g-cell"><div class="g-label">accent · selected</div><div class="g-demo"><button type="button" class="ui-chip ui-chip--accent is-selected" aria-selected="true"><span class="ui-chip__label">前端开发</span></button></div></div><div class="g-cell"><div class="g-label">size sm</div><div class="g-demo"><button type="button" class="ui-chip ui-chip--sm" ><span class="ui-chip__label">前端开发</span></button></div></div><div class="g-cell"><div class="g-label">size md</div><div class="g-demo"><button type="button" class="ui-chip ui-chip--md" ><span class="ui-chip__label">前端开发</span></button></div></div></div></section>
+<section class="g-comp" id="c-light-card" data-c="card"><h3>card <code>.ui-card</code><span>把一组相关内容装在一个浮起的面里</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">plain</div><div class="g-demo"><div class="ui-card ui-card--plain" ><h4 class="ui-card__title">工作区概览</h4><p class="ui-card__body">当前有 3 项待处理任务，均在正常进度内。</p></div></div></div><div class="g-cell"><div class="g-label">plain · hover</div><div class="g-demo"><div class="ui-card ui-card--plain is-hover" ><h4 class="ui-card__title">工作区概览</h4><p class="ui-card__body">当前有 3 项待处理任务，均在正常进度内。</p></div></div></div><div class="g-cell"><div class="g-label">plain · focus</div><div class="g-demo"><div class="ui-card ui-card--plain is-focus" ><h4 class="ui-card__title">工作区概览</h4><p class="ui-card__body">当前有 3 项待处理任务，均在正常进度内。</p></div></div></div><div class="g-cell"><div class="g-label">plain · selected</div><div class="g-demo"><div class="ui-card ui-card--plain is-selected" aria-selected="true"><h4 class="ui-card__title">工作区概览</h4><p class="ui-card__body">当前有 3 项待处理任务，均在正常进度内。</p></div></div></div><div class="g-cell"><div class="g-label">raised</div><div class="g-demo"><div class="ui-card ui-card--raised" ><h4 class="ui-card__title">工作区概览</h4><p class="ui-card__body">当前有 3 项待处理任务，均在正常进度内。</p></div></div></div><div class="g-cell"><div class="g-label">raised · hover</div><div class="g-demo"><div class="ui-card ui-card--raised is-hover" ><h4 class="ui-card__title">工作区概览</h4><p class="ui-card__body">当前有 3 项待处理任务，均在正常进度内。</p></div></div></div><div class="g-cell"><div class="g-label">raised · focus</div><div class="g-demo"><div class="ui-card ui-card--raised is-focus" ><h4 class="ui-card__title">工作区概览</h4><p class="ui-card__body">当前有 3 项待处理任务，均在正常进度内。</p></div></div></div><div class="g-cell"><div class="g-label">raised · selected</div><div class="g-demo"><div class="ui-card ui-card--raised is-selected" aria-selected="true"><h4 class="ui-card__title">工作区概览</h4><p class="ui-card__body">当前有 3 项待处理任务，均在正常进度内。</p></div></div></div><div class="g-cell"><div class="g-label">glass</div><div class="g-demo"><div class="ui-card ui-card--glass" ><h4 class="ui-card__title">工作区概览</h4><p class="ui-card__body">当前有 3 项待处理任务，均在正常进度内。</p></div></div></div><div class="g-cell"><div class="g-label">glass · hover</div><div class="g-demo"><div class="ui-card ui-card--glass is-hover" ><h4 class="ui-card__title">工作区概览</h4><p class="ui-card__body">当前有 3 项待处理任务，均在正常进度内。</p></div></div></div><div class="g-cell"><div class="g-label">glass · focus</div><div class="g-demo"><div class="ui-card ui-card--glass is-focus" ><h4 class="ui-card__title">工作区概览</h4><p class="ui-card__body">当前有 3 项待处理任务，均在正常进度内。</p></div></div></div><div class="g-cell"><div class="g-label">glass · selected</div><div class="g-demo"><div class="ui-card ui-card--glass is-selected" aria-selected="true"><h4 class="ui-card__title">工作区概览</h4><p class="ui-card__body">当前有 3 项待处理任务，均在正常进度内。</p></div></div></div></div></section>
+<section class="g-comp" id="c-light-list" data-c="list"><h3>list <code>.ui-list</code><span>同构条目的纵向列表，条目可选中</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><ul class="ui-list " role="listbox" ><li class="ui-list__item" role="option"><span class="ui-list__text">常规设置</span><span class="ui-list__meta">已启用</span></li><li class="ui-list__item" role="option"><span class="ui-list__text">通知偏好</span><span class="ui-list__meta">3 项</span></li><li class="ui-list__item" role="option"><span class="ui-list__text">快捷键映射</span><span class="ui-list__meta">默认</span></li></ul></div></div><div class="g-cell"><div class="g-label">hover</div><div class="g-demo"><ul class="ui-list is-hover" role="listbox" ><li class="ui-list__item" role="option"><span class="ui-list__text">常规设置</span><span class="ui-list__meta">已启用</span></li><li class="ui-list__item" role="option"><span class="ui-list__text">通知偏好</span><span class="ui-list__meta">3 项</span></li><li class="ui-list__item" role="option"><span class="ui-list__text">快捷键映射</span><span class="ui-list__meta">默认</span></li></ul></div></div><div class="g-cell"><div class="g-label">focus</div><div class="g-demo"><ul class="ui-list is-focus" role="listbox" ><li class="ui-list__item" role="option"><span class="ui-list__text">常规设置</span><span class="ui-list__meta">已启用</span></li><li class="ui-list__item" role="option"><span class="ui-list__text">通知偏好</span><span class="ui-list__meta">3 项</span></li><li class="ui-list__item" role="option"><span class="ui-list__text">快捷键映射</span><span class="ui-list__meta">默认</span></li></ul></div></div><div class="g-cell"><div class="g-label">selected</div><div class="g-demo"><ul class="ui-list is-selected" role="listbox" aria-selected="true"><li class="ui-list__item" role="option"><span class="ui-list__text">常规设置</span><span class="ui-list__meta">已启用</span></li><li class="ui-list__item" role="option"><span class="ui-list__text">通知偏好</span><span class="ui-list__meta">3 项</span></li><li class="ui-list__item" role="option"><span class="ui-list__text">快捷键映射</span><span class="ui-list__meta">默认</span></li></ul></div></div><div class="g-cell"><div class="g-label">disabled</div><div class="g-demo"><ul class="ui-list is-disabled" role="listbox" disabled aria-disabled="true"><li class="ui-list__item" role="option"><span class="ui-list__text">常规设置</span><span class="ui-list__meta">已启用</span></li><li class="ui-list__item" role="option"><span class="ui-list__text">通知偏好</span><span class="ui-list__meta">3 项</span></li><li class="ui-list__item" role="option"><span class="ui-list__text">快捷键映射</span><span class="ui-list__meta">默认</span></li></ul></div></div></div></section>
+<section class="g-comp" id="c-light-divider" data-c="divider"><h3>divider <code>.ui-divider</code><span>分隔线</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">horizontal</div><div class="g-demo"><hr class="ui-divider ui-divider--horizontal"  /></div></div><div class="g-cell"><div class="g-label">vertical</div><div class="g-demo"><hr class="ui-divider ui-divider--vertical"  /></div></div></div></section>
+<section class="g-comp" id="c-light-tooltip" data-c="tooltip"><h3>tooltip <code>.ui-tooltip</code><span>悬停 / 聚焦时的简短说明，不放交互元素</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><div class="ui-tooltip " role="tooltip" >按 Ctrl+S 立即保存当前修改</div></div></div></div></section>
+<section class="g-comp" id="c-light-toast" data-c="toast"><h3>toast <code>.ui-toast</code><span>短暂的结果反馈，可带一个撤销动作</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">neutral</div><div class="g-demo"><div class="ui-toast ui-toast--neutral" role="status" ><span class="ui-toast__dot" aria-hidden="true"></span><span class="ui-toast__text">已保存本次更改</span><button type="button" class="ui-toast__action">撤销</button></div></div></div><div class="g-cell"><div class="g-label">ok</div><div class="g-demo"><div class="ui-toast ui-toast--ok" role="status" ><span class="ui-toast__dot" aria-hidden="true"></span><span class="ui-toast__text">已保存本次更改</span><button type="button" class="ui-toast__action">撤销</button></div></div></div><div class="g-cell"><div class="g-label">warn</div><div class="g-demo"><div class="ui-toast ui-toast--warn" role="status" ><span class="ui-toast__dot" aria-hidden="true"></span><span class="ui-toast__text">已保存本次更改</span><button type="button" class="ui-toast__action">撤销</button></div></div></div><div class="g-cell"><div class="g-label">danger</div><div class="g-demo"><div class="ui-toast ui-toast--danger" role="status" ><span class="ui-toast__dot" aria-hidden="true"></span><span class="ui-toast__text">已保存本次更改</span><button type="button" class="ui-toast__action">撤销</button></div></div></div></div></section>
+<section class="g-comp" id="c-light-progress" data-c="progress"><h3>progress <code>.ui-progress</code><span>确定或不确定进度条</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">determinate</div><div class="g-demo"><div class="ui-progress ui-progress--determinate" role="progressbar" aria-valuenow="62" aria-valuemin="0" aria-valuemax="100" ><div class="ui-progress__bar"></div></div></div></div><div class="g-cell"><div class="g-label">indeterminate</div><div class="g-demo"><div class="ui-progress ui-progress--indeterminate" role="progressbar" aria-valuenow="62" aria-valuemin="0" aria-valuemax="100" ><div class="ui-progress__bar"></div></div></div></div></div></section>
+<section class="g-comp" id="c-light-skeleton" data-c="skeleton"><h3>skeleton <code>.ui-skeleton</code><span>加载中占位，形状与真实内容一致</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">text</div><div class="g-demo"><div class="ui-skeleton ui-skeleton--text" aria-hidden="true" ></div></div></div><div class="g-cell"><div class="g-label">block</div><div class="g-demo"><div class="ui-skeleton ui-skeleton--block" aria-hidden="true" ></div></div></div><div class="g-cell"><div class="g-label">circle</div><div class="g-demo"><div class="ui-skeleton ui-skeleton--circle" aria-hidden="true" ></div></div></div></div></section>
+<section class="g-comp" id="c-light-popover" data-c="popover"><h3>popover <code>.ui-popover</code><span>锚定在触发器上的浮层，可放交互内容</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><div class="ui-popover " role="dialog" ><p class="ui-popover__title">筛选条件</p><p class="ui-popover__body">可按状态或更新时间快速定位条目。</p></div></div></div><div class="g-cell"><div class="g-label">open</div><div class="g-demo"><div class="ui-popover is-open" role="dialog" data-state="open"><p class="ui-popover__title">筛选条件</p><p class="ui-popover__body">可按状态或更新时间快速定位条目。</p></div></div></div></div></section>
+<section class="g-comp" id="c-light-dropdown-menu" data-c="dropdown-menu"><h3>dropdown-menu <code>.ui-menu</code><span>触发器展开的动作菜单</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><div class="ui-menu " role="menu" ><button type="button" class="ui-menu__item" role="menuitem"><span class="ui-menu__label">重命名</span></button><button type="button" class="ui-menu__item" role="menuitem"><span class="ui-menu__label">复制副本</span></button><div class="ui-menu__sep" role="separator"></div><button type="button" class="ui-menu__item" role="menuitem"><span class="ui-menu__label">删除条目</span></button></div></div></div><div class="g-cell"><div class="g-label">open</div><div class="g-demo"><div class="ui-menu is-open" role="menu" data-state="open"><button type="button" class="ui-menu__item" role="menuitem"><span class="ui-menu__label">重命名</span></button><button type="button" class="ui-menu__item" role="menuitem"><span class="ui-menu__label">复制副本</span></button><div class="ui-menu__sep" role="separator"></div><button type="button" class="ui-menu__item" role="menuitem"><span class="ui-menu__label">删除条目</span></button></div></div></div><div class="g-cell"><div class="g-label">item-hover</div><div class="g-demo"><div class="ui-menu is-item-hover" role="menu" ><button type="button" class="ui-menu__item" role="menuitem"><span class="ui-menu__label">重命名</span></button><button type="button" class="ui-menu__item" role="menuitem"><span class="ui-menu__label">复制副本</span></button><div class="ui-menu__sep" role="separator"></div><button type="button" class="ui-menu__item" role="menuitem"><span class="ui-menu__label">删除条目</span></button></div></div></div><div class="g-cell"><div class="g-label">item-focus</div><div class="g-demo"><div class="ui-menu is-item-focus" role="menu" ><button type="button" class="ui-menu__item" role="menuitem"><span class="ui-menu__label">重命名</span></button><button type="button" class="ui-menu__item" role="menuitem"><span class="ui-menu__label">复制副本</span></button><div class="ui-menu__sep" role="separator"></div><button type="button" class="ui-menu__item" role="menuitem"><span class="ui-menu__label">删除条目</span></button></div></div></div><div class="g-cell"><div class="g-label">item-disabled</div><div class="g-demo"><div class="ui-menu is-item-disabled" role="menu" ><button type="button" class="ui-menu__item" role="menuitem"><span class="ui-menu__label">重命名</span></button><button type="button" class="ui-menu__item" role="menuitem"><span class="ui-menu__label">复制副本</span></button><div class="ui-menu__sep" role="separator"></div><button type="button" class="ui-menu__item" role="menuitem"><span class="ui-menu__label">删除条目</span></button></div></div></div><div class="g-cell"><div class="g-label">item-checked</div><div class="g-demo"><div class="ui-menu is-item-checked" role="menu" ><button type="button" class="ui-menu__item" role="menuitem"><span class="ui-menu__label">重命名</span></button><button type="button" class="ui-menu__item" role="menuitem"><span class="ui-menu__label">复制副本</span></button><div class="ui-menu__sep" role="separator"></div><button type="button" class="ui-menu__item" role="menuitem"><span class="ui-menu__label">删除条目</span></button></div></div></div></div></section>
+<section class="g-comp" id="c-light-dialog" data-c="dialog"><h3>dialog <code>.ui-dialog</code><span>打断当前流程的模态对话框</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><div class="ui-dialog " role="dialog" aria-modal="true" ><h3 class="ui-dialog__title">确认发布版本</h3><p class="ui-dialog__body">发布后所有成员将立即看到最新配置，确定继续吗？</p><div class="ui-dialog__footer"><button type="button" class="ui-btn ui-btn--ghost">取消</button><button type="button" class="ui-btn ui-btn--primary">确认发布</button></div></div></div></div><div class="g-cell"><div class="g-label">open</div><div class="g-demo"><div class="ui-dialog is-open" role="dialog" aria-modal="true" data-state="open"><h3 class="ui-dialog__title">确认发布版本</h3><p class="ui-dialog__body">发布后所有成员将立即看到最新配置，确定继续吗？</p><div class="ui-dialog__footer"><button type="button" class="ui-btn ui-btn--ghost">取消</button><button type="button" class="ui-btn ui-btn--primary">确认发布</button></div></div></div></div><div class="g-cell"><div class="g-label">size sm</div><div class="g-demo"><div class="ui-dialog ui-dialog--sm" role="dialog" aria-modal="true" ><h3 class="ui-dialog__title">确认发布版本</h3><p class="ui-dialog__body">发布后所有成员将立即看到最新配置，确定继续吗？</p><div class="ui-dialog__footer"><button type="button" class="ui-btn ui-btn--ghost">取消</button><button type="button" class="ui-btn ui-btn--primary">确认发布</button></div></div></div></div><div class="g-cell"><div class="g-label">size md</div><div class="g-demo"><div class="ui-dialog ui-dialog--md" role="dialog" aria-modal="true" ><h3 class="ui-dialog__title">确认发布版本</h3><p class="ui-dialog__body">发布后所有成员将立即看到最新配置，确定继续吗？</p><div class="ui-dialog__footer"><button type="button" class="ui-btn ui-btn--ghost">取消</button><button type="button" class="ui-btn ui-btn--primary">确认发布</button></div></div></div></div><div class="g-cell"><div class="g-label">size lg</div><div class="g-demo"><div class="ui-dialog ui-dialog--lg" role="dialog" aria-modal="true" ><h3 class="ui-dialog__title">确认发布版本</h3><p class="ui-dialog__body">发布后所有成员将立即看到最新配置，确定继续吗？</p><div class="ui-dialog__footer"><button type="button" class="ui-btn ui-btn--ghost">取消</button><button type="button" class="ui-btn ui-btn--primary">确认发布</button></div></div></div></div></div></section>
+<section class="g-comp" id="c-light-tabs" data-c="tabs"><h3>tabs <code>.ui-tabs</code><span>同一区域内的平级内容切换</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">line</div><div class="g-demo"><div class="ui-tabs ui-tabs--line" role="tablist" ><button type="button" class="ui-tabs__tab" role="tab" aria-selected="true">全部</button><button type="button" class="ui-tabs__tab" role="tab">进行中</button><button type="button" class="ui-tabs__tab" role="tab">已完成</button></div></div></div><div class="g-cell"><div class="g-label">line · hover</div><div class="g-demo"><div class="ui-tabs ui-tabs--line is-hover" role="tablist" ><button type="button" class="ui-tabs__tab" role="tab" aria-selected="true">全部</button><button type="button" class="ui-tabs__tab" role="tab">进行中</button><button type="button" class="ui-tabs__tab" role="tab">已完成</button></div></div></div><div class="g-cell"><div class="g-label">line · focus</div><div class="g-demo"><div class="ui-tabs ui-tabs--line is-focus" role="tablist" ><button type="button" class="ui-tabs__tab" role="tab" aria-selected="true">全部</button><button type="button" class="ui-tabs__tab" role="tab">进行中</button><button type="button" class="ui-tabs__tab" role="tab">已完成</button></div></div></div><div class="g-cell"><div class="g-label">line · selected</div><div class="g-demo"><div class="ui-tabs ui-tabs--line is-selected" role="tablist" aria-selected="true"><button type="button" class="ui-tabs__tab" role="tab" aria-selected="true">全部</button><button type="button" class="ui-tabs__tab" role="tab">进行中</button><button type="button" class="ui-tabs__tab" role="tab">已完成</button></div></div></div><div class="g-cell"><div class="g-label">line · disabled</div><div class="g-demo"><div class="ui-tabs ui-tabs--line is-disabled" role="tablist" disabled aria-disabled="true"><button type="button" class="ui-tabs__tab" role="tab" aria-selected="true">全部</button><button type="button" class="ui-tabs__tab" role="tab">进行中</button><button type="button" class="ui-tabs__tab" role="tab">已完成</button></div></div></div><div class="g-cell"><div class="g-label">pill</div><div class="g-demo"><div class="ui-tabs ui-tabs--pill" role="tablist" ><button type="button" class="ui-tabs__tab" role="tab" aria-selected="true">全部</button><button type="button" class="ui-tabs__tab" role="tab">进行中</button><button type="button" class="ui-tabs__tab" role="tab">已完成</button></div></div></div><div class="g-cell"><div class="g-label">pill · hover</div><div class="g-demo"><div class="ui-tabs ui-tabs--pill is-hover" role="tablist" ><button type="button" class="ui-tabs__tab" role="tab" aria-selected="true">全部</button><button type="button" class="ui-tabs__tab" role="tab">进行中</button><button type="button" class="ui-tabs__tab" role="tab">已完成</button></div></div></div><div class="g-cell"><div class="g-label">pill · focus</div><div class="g-demo"><div class="ui-tabs ui-tabs--pill is-focus" role="tablist" ><button type="button" class="ui-tabs__tab" role="tab" aria-selected="true">全部</button><button type="button" class="ui-tabs__tab" role="tab">进行中</button><button type="button" class="ui-tabs__tab" role="tab">已完成</button></div></div></div><div class="g-cell"><div class="g-label">pill · selected</div><div class="g-demo"><div class="ui-tabs ui-tabs--pill is-selected" role="tablist" aria-selected="true"><button type="button" class="ui-tabs__tab" role="tab" aria-selected="true">全部</button><button type="button" class="ui-tabs__tab" role="tab">进行中</button><button type="button" class="ui-tabs__tab" role="tab">已完成</button></div></div></div><div class="g-cell"><div class="g-label">pill · disabled</div><div class="g-demo"><div class="ui-tabs ui-tabs--pill is-disabled" role="tablist" disabled aria-disabled="true"><button type="button" class="ui-tabs__tab" role="tab" aria-selected="true">全部</button><button type="button" class="ui-tabs__tab" role="tab">进行中</button><button type="button" class="ui-tabs__tab" role="tab">已完成</button></div></div></div></div></section>
+<section class="g-comp" id="c-light-collapsible" data-c="collapsible"><h3>collapsible <code>.ui-collapsible</code><span>可折叠的区块（单个折叠段）</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><div class="ui-collapsible " ><button type="button" class="ui-collapsible__trigger"><span>高级设置</span><span class="ui-collapsible__chevron" aria-hidden="true"></span></button><div class="ui-collapsible__panel">包含缓存策略与网络超时等可调参数。</div></div></div></div><div class="g-cell"><div class="g-label">open</div><div class="g-demo"><div class="ui-collapsible is-open" data-state="open"><button type="button" class="ui-collapsible__trigger"><span>高级设置</span><span class="ui-collapsible__chevron" aria-hidden="true"></span></button><div class="ui-collapsible__panel">包含缓存策略与网络超时等可调参数。</div></div></div></div><div class="g-cell"><div class="g-label">hover</div><div class="g-demo"><div class="ui-collapsible is-hover" ><button type="button" class="ui-collapsible__trigger"><span>高级设置</span><span class="ui-collapsible__chevron" aria-hidden="true"></span></button><div class="ui-collapsible__panel">包含缓存策略与网络超时等可调参数。</div></div></div></div><div class="g-cell"><div class="g-label">focus</div><div class="g-demo"><div class="ui-collapsible is-focus" ><button type="button" class="ui-collapsible__trigger"><span>高级设置</span><span class="ui-collapsible__chevron" aria-hidden="true"></span></button><div class="ui-collapsible__panel">包含缓存策略与网络超时等可调参数。</div></div></div></div></div></section>
+<section class="g-comp" id="c-light-stack" data-c="stack"><h3>stack <code>.ui-stack</code><span>纵向排列子项</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><div class="ui-stack " ><div class="ui-card">条目一</div><div class="ui-card">条目二</div><div class="ui-card">条目三</div></div></div></div></div></section>
+<section class="g-comp" id="c-light-row" data-c="row"><h3>row <code>.ui-row</code><span>横向排列子项，默认允许换行，紧凑档自动改纵向</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><div class="ui-row " ><div class="ui-card">模块 A</div><div class="ui-card">模块 B</div><div class="ui-card">模块 C</div></div></div></div></div></section>
+<section class="g-comp" id="c-light-grid" data-c="grid"><h3>grid <code>.ui-grid</code><span>按最小宽度自动排列列数的网格</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><div class="ui-grid " ><div class="ui-card">网格 1</div><div class="ui-card">网格 2</div><div class="ui-card">网格 3</div></div></div></div></div></section>
+<section class="g-comp" id="c-light-split" data-c="split"><h3>split <code>.ui-split</code><span>两栏（侧栏 + 主区），紧凑档侧栏收成抽屉</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><div class="ui-split " ><aside class="ui-split__side"><div class="ui-card">侧栏导航</div></aside><main class="ui-split__main"><div class="ui-card">主内容区域</div></main></div></div></div></div></section>
+<section class="g-comp" id="c-light-surface" data-c="surface"><h3>surface <code>.ui-surface</code><span>承载内容的底面（普通 / 浮起 / 磨砂）</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">plain</div><div class="g-demo"><div class="ui-surface ui-surface--plain" ><p class="ui-card__body">承载内容的底面容器</p></div></div></div><div class="g-cell"><div class="g-label">raised</div><div class="g-demo"><div class="ui-surface ui-surface--raised" ><p class="ui-card__body">承载内容的底面容器</p></div></div></div><div class="g-cell"><div class="g-label">glass</div><div class="g-demo"><div class="ui-surface ui-surface--glass" ><p class="ui-card__body">承载内容的底面容器</p></div></div></div></div></section>
+<section class="g-comp" id="c-light-scroll-area" data-c="scroll-area"><h3>scroll-area <code>.ui-scroll</code><span>带滚动的区域，滚动条按需显示</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><div class="ui-scroll " ><div class="ui-stack"><div class="ui-card">滚动项 1</div><div class="ui-card">滚动项 2</div><div class="ui-card">滚动项 3</div><div class="ui-card">滚动项 4</div></div></div></div></div></div></section>
+<section class="g-comp" id="c-light-spacer" data-c="spacer"><h3>spacer <code>.ui-spacer</code><span>把后续子项推到另一端</span></h3><div class="g-grid"><div class="g-cell"><div class="g-label">default</div><div class="g-demo"><div class="ui-row"><span class="ui-badge">左侧</span><div class="ui-spacer " ></div><span class="ui-badge">右侧</span></div></div></div></div></section></div>
+</body>
+</html>

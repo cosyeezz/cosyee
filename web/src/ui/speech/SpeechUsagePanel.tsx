@@ -6,6 +6,7 @@ import { createPortal } from 'react-dom';
 import type { SpeechBillingPolicy, SpeechUsageDay, SpeechUsageItem, SpeechUsageKind, SpeechUsageView } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { Icon } from '../icons/Icon';
+import { Button, Card, IconButton, SegmentedControl, TextField, type SegmentedItem } from '../kit';
 import { useDismiss } from '../sidebar/useDismiss';
 import { useFocusTrap } from '../sidebar/useFocusTrap';
 import { inertLeaving, useAlwaysPresence } from '../twofa/motion';
@@ -31,6 +32,16 @@ const STOP_TEXT: Record<NonNullable<SpeechUsageItem['stopReason']>, string> = {
 
 type Load = { status: 'loading' } | { status: 'ok'; data: SpeechUsageView } | { status: 'error'; message: string };
 type ChartMode = 'tts' | 'asr';
+
+const CHART_ITEMS: readonly SegmentedItem<ChartMode>[] = [
+  { value: 'tts', label: '朗读' },
+  { value: 'asr', label: '识别' },
+];
+
+const BILLING_ITEMS: readonly SegmentedItem<SpeechBillingPolicy>[] = [
+  { value: 'free-only', label: '免费用完即停' },
+  { value: 'allow-paid', label: '允许付费' },
+];
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -67,18 +78,18 @@ function QuotaCard({ item, tick }: { item: SpeechUsageItem; tick: number }) {
   const tone = item.stopped ? 'is-stopped' : ratio >= 0.8 ? 'is-warn' : '';
   const big = formatRemaining(item.kind, item.remaining);
   return (
-    <div className={`cz-su-card ${tone}`}>
-      <div className="cz-su-card__top">
-        <span className="cz-su-card__name">{KIND_NAME[item.kind]}</span>
+    <Card className={`cz-su-quota ${tone}`}>
+      <div className="cz-su-quota__top">
+        <span className="cz-su-quota__name">{KIND_NAME[item.kind]}</span>
         {item.stopped ? (
-          <span className="cz-su-chip is-stopped">已停用</span>
+          <span className="ui-badge ui-badge--danger cz-su-stopped-state">已停用</span>
         ) : (
-          <span className="cz-su-card__role">{KIND_ROLE[item.kind]}</span>
+          <span className="cz-su-quota__role">{KIND_ROLE[item.kind]}</span>
         )}
       </div>
-      <div className="cz-su-card__num">
-        <span className="cz-su-card__value">{big.value}</span>
-        <span className="cz-su-card__unit">{big.unit}</span>
+      <div className="cz-su-quota__num">
+        <span className="cz-su-quota__value">{big.value}</span>
+        <span className="cz-su-quota__unit">{big.unit}</span>
       </div>
       <div
         className="cz-su-meter"
@@ -91,7 +102,7 @@ function QuotaCard({ item, tick }: { item: SpeechUsageItem; tick: number }) {
         <i style={{ width: `${ratio * 100}%` }} />
         <b style={{ left: `${tick * 100}%` }} title={`用到 ${Math.round(tick * 100)}% 自动停用`} />
       </div>
-      <div className="cz-su-card__foot">
+      <div className="cz-su-quota__foot">
         {item.stopped && item.stopReason ? (
           <span className="is-bad">{STOP_TEXT[item.stopReason]} · 改用{item.kind === 'tts3' ? ' 2.0' : '本机'}</span>
         ) : (
@@ -101,7 +112,7 @@ function QuotaCard({ item, tick }: { item: SpeechUsageItem; tick: number }) {
           </>
         )}
       </div>
-    </div>
+    </Card>
   );
 }
 
@@ -242,19 +253,19 @@ export default function SpeechUsagePanel({ open, onClose, onView }: SpeechUsageP
             <div className="cz-su-head__title">语音用量</div>
             <div className="cz-su-head__sub">{subtitle}</div>
           </div>
-          <button type="button" className="cz-su-icon-btn" onClick={refresh} title="刷新" aria-label="刷新">
+          <IconButton onClick={refresh} title="刷新" aria-label="刷新">
             <Icon name="refresh" size={15} />
-          </button>
-          <button type="button" className="cz-su-icon-btn" onClick={onClose} title="关闭" aria-label="关闭语音用量">
+          </IconButton>
+          <IconButton onClick={onClose} title="关闭" aria-label="关闭语音用量">
             <Icon name="close" size={16} />
-          </button>
+          </IconButton>
         </div>
 
         <div className="cz-su-body">
           {load.status === 'error' && (
             <div className="cz-su-empty">
               读不到用量：{load.message}
-              <button type="button" className="cz-su-btn" onClick={refresh}>重试</button>
+              <Button variant="neutral" onClick={refresh}>重试</Button>
             </div>
           )}
           {load.status === 'loading' && <div className="cz-su-empty">读取中…</div>}
@@ -276,7 +287,7 @@ export default function SpeechUsagePanel({ open, onClose, onView }: SpeechUsageP
                 </div>
               )}
 
-              <section className="cz-su-cards" aria-label="免费额度">
+              <section className="cz-su-quotas" aria-label="免费额度">
                 {KINDS.map((k) => (
                   <QuotaCard key={k} item={data.items[k]} tick={data.stopThreshold} />
                 ))}
@@ -285,20 +296,13 @@ export default function SpeechUsagePanel({ open, onClose, onView }: SpeechUsageP
               <section className="cz-su-sec">
                 <div className="cz-su-sec__head">
                   <span className="cz-su-sec__title">近 30 天</span>
-                  <div className="cz-su-seg" role="tablist" aria-label="图表类型">
-                    {(['tts', 'asr'] as const).map((m) => (
-                      <button
-                        key={m}
-                        type="button"
-                        role="tab"
-                        aria-selected={chart === m}
-                        className={chart === m ? 'is-on' : ''}
-                        onClick={() => setChart(m)}
-                      >
-                        {m === 'tts' ? '朗读' : '识别'}
-                      </button>
-                    ))}
-                  </div>
+                  <SegmentedControl
+                    size="md"
+                    items={CHART_ITEMS}
+                    value={chart}
+                    onChange={setChart}
+                    aria-label="图表类型"
+                  />
                   <span className="cz-su-grow" />
                   <span className="cz-su-month">
                     本月估算 <b>{yuan(data.monthEstimatedYuan)}</b>
@@ -317,21 +321,15 @@ export default function SpeechUsagePanel({ open, onClose, onView }: SpeechUsageP
                 <div className="cz-su-sec__head">
                   <span className="cz-su-sec__title">计费策略</span>
                 </div>
-                <div className="cz-su-seg is-wide" role="radiogroup" aria-label="计费策略">
-                  {(['free-only', 'allow-paid'] as const).map((b) => (
-                    <button
-                      key={b}
-                      type="button"
-                      role="radio"
-                      aria-checked={data.billing === b}
-                      className={data.billing === b ? 'is-on' : ''}
-                      disabled={saving}
-                      onClick={() => data.billing !== b && void savePolicy(b)}
-                    >
-                      {b === 'free-only' ? '免费用完即停' : '允许付费'}
-                    </button>
-                  ))}
-                </div>
+                <SegmentedControl
+                  size="md"
+                  className="cz-su-policy-seg"
+                  items={BILLING_ITEMS}
+                  value={data.billing}
+                  disabled={saving}
+                  onChange={(b) => { if (data.billing !== b) void savePolicy(b); }}
+                  aria-label="计费策略"
+                />
                 {data.billing === 'free-only' ? (
                   <p className="cz-su-hint">
                     免费额度用到 {Math.round(data.stopThreshold * 100)}% 自动停用：朗读 3.0 停了改用 2.0，都停了改用本机模型，不会产生费用。
@@ -340,23 +338,22 @@ export default function SpeechUsagePanel({ open, onClose, onView }: SpeechUsageP
                   <>
                     <label className="cz-su-cap">
                       <span>每月上限</span>
-                      <span className="cz-su-cap__field">
-                        ¥
-                        <input
-                          type="number"
-                          min={0}
-                          step={1}
-                          inputMode="decimal"
-                          value={capDraft}
-                          disabled={saving}
-                          onChange={(e) => setCapDraft(e.target.value)}
-                          onBlur={commitCap}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
-                          }}
-                          aria-label="每月费用上限（元）"
-                        />
-                      </span>
+                      <TextField
+                        className="cz-su-cap-field"
+                        prefix="¥"
+                        type="number"
+                        min={0}
+                        step={1}
+                        inputMode="decimal"
+                        value={capDraft}
+                        disabled={saving}
+                        onChange={(e) => setCapDraft(e.target.value)}
+                        onBlur={commitCap}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+                        }}
+                        aria-label="每月费用上限（元）"
+                      />
                       <span className="cz-su-hint">{data.monthlyCapYuan > 0 ? '本月估算费用到上限后全部停用' : '0 表示不设上限'}</span>
                     </label>
                     <p className="cz-su-hint">单价：{KINDS.map((k) => `${KIND_NAME[k]} ${PRICE_TEXT[k]}`).join(' · ')}</p>
@@ -369,7 +366,7 @@ export default function SpeechUsagePanel({ open, onClose, onView }: SpeechUsageP
                   <div className="cz-su-sec__head">
                     <span className="cz-su-hint">数字和火山引擎控制台对不上？</span>
                     <span className="cz-su-grow" />
-                    <button type="button" className="cz-su-btn" onClick={() => setCalOpen(true)}>校准</button>
+                    <Button variant="neutral" onClick={() => setCalOpen(true)}>校准</Button>
                   </div>
                 ) : (
                   <form
@@ -379,10 +376,16 @@ export default function SpeechUsagePanel({ open, onClose, onView }: SpeechUsageP
                       void submitCalibrate();
                     }}
                   >
-                    <select value={calKind} onChange={(e) => setCalKind(e.target.value as SpeechUsageKind)} aria-label="校准项目">
+                    <select
+                      className="ui-select cz-su-cal-select"
+                      value={calKind}
+                      onChange={(e) => setCalKind(e.target.value as SpeechUsageKind)}
+                      aria-label="校准项目"
+                    >
                       {KINDS.map((k) => <option key={k} value={k}>{KIND_NAME[k]}</option>)}
                     </select>
-                    <input
+                    <TextField
+                      className="cz-su-cal-input"
                       autoFocus
                       type="number"
                       min={0}
@@ -399,8 +402,8 @@ export default function SpeechUsagePanel({ open, onClose, onView }: SpeechUsageP
                       }}
                       aria-label="控制台显示的剩余量"
                     />
-                    <button type="button" className="cz-su-btn is-ghost" onClick={() => setCalOpen(false)}>取消</button>
-                    <button type="submit" className="cz-su-btn is-primary" disabled={saving || calValue === ''}>保存</button>
+                    <Button variant="ghost" onClick={() => setCalOpen(false)}>取消</Button>
+                    <Button type="submit" variant="primary" disabled={saving || calValue === ''}>保存</Button>
                   </form>
                 )}
                 {note && <p className={`cz-su-hint${note.bad ? ' is-bad' : ''}`} role="status">{note.text}</p>}

@@ -311,6 +311,16 @@
             },
             "samples": {
               "type": "object"
+            },
+            "chrome": {
+              "type": "object",
+              "description": "陈列页外框用的角色 { bg, text, muted, line }，不填按常见命名猜",
+              "properties": {
+                "bg": { "type": "string" },
+                "text": { "type": "string" },
+                "muted": { "type": "string" },
+                "line": { "type": "string" }
+              }
             }
           }
         }

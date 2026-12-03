@@ -853,6 +853,15 @@ function renderGallery(spec, design, proj) {
   const cssFiles = spec.gallery?.css?.length ? spec.gallery.css.map((f) => path.join(proj.root, f)) : [path.join(ASSET_DIR, 'kit.css')];
   const kitCss = cssFiles.filter((f) => fs.existsSync(f)).map((f) => fs.readFileSync(f, 'utf8')).join('\n');
   const tokens = renderTokens(spec, design, { dark: '.g-theme-dark', light: '.g-theme-light' });
+  // 陈列页外框用的角色：项目可在 gallery.chrome 指定，否则按常见命名猜，最后退回第一个角色
+  const roleNames = Object.keys(spec.roles.color);
+  const pick = (key, re, fallback) => spec.gallery?.chrome?.[key] || roleNames.find((r) => re.test(r)) || fallback;
+  const chrome = {
+    bg: pick('bg', /^(surface-0|bg|background|surface)$/, roleNames[0]),
+    text: pick('text', /^(text-1|text|fg|foreground)$/, roleNames.find((r) => /text|fg/.test(r)) || roleNames[1]),
+    muted: pick('muted', /^(text-3|text-muted|muted)$/, roleNames.find((r) => /text|fg/.test(r)) || roleNames[1]),
+    line: pick('line', /^(line|border|divider)$/, roleNames.find((r) => /line|border/.test(r)) || roleNames[1]),
+  };
   const sections = [];
   for (const mode of MODES) {
     const rows = [];
@@ -890,19 +899,19 @@ ${tokens}
 ${kitCss}
 *,*::before,*::after{box-sizing:border-box}
 body{margin:0;font-family:var(--font-sans,system-ui,sans-serif);font-size:var(--fs-sm,13px);line-height:var(--lh,1.5)}
-.g-theme{background:var(--surface-0);color:var(--text-1);padding:var(--sp-5,24px) var(--sp-4,16px)}
+.g-theme{background:var(--${chrome.bg});color:var(--${chrome.text});padding:var(--sp-5,24px) var(--sp-4,16px)}
 .g-theme>h2{margin:0 0 var(--sp-3,12px);font-size:var(--fs-lg,16px)}
 .g-comp{margin:0 0 var(--sp-5,24px)}
 .g-comp h3{margin:0 0 var(--sp-2,8px);font-size:var(--fs-sm,13px);display:flex;gap:var(--sp-2,8px);align-items:baseline;flex-wrap:wrap}
-.g-comp h3 code{color:var(--text-3)}
-.g-comp h3 span{color:var(--text-3);font-weight:400}
+.g-comp h3 code{color:var(--${chrome.muted})}
+.g-comp h3 span{color:var(--${chrome.muted});font-weight:400}
 .g-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:var(--sp-2,8px)}
-.g-cell{border:1px dashed var(--line);border-radius:var(--r-md,8px);padding:var(--sp-2,8px);min-width:0;overflow:hidden}
-.g-label{font-size:var(--fs-xs,11px);color:var(--text-3);margin-bottom:var(--sp-2,8px);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.g-cell{border:1px dashed var(--${chrome.line});border-radius:var(--r-md,8px);padding:var(--sp-2,8px);min-width:0;overflow:hidden}
+.g-label{font-size:var(--fs-xs,11px);color:var(--${chrome.muted});margin-bottom:var(--sp-2,8px);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .g-demo{min-width:0}
 .g-sws{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:var(--sp-2,8px);margin-bottom:var(--sp-5,24px)}
-.g-sw{display:flex;align-items:center;gap:var(--sp-2,8px);font-size:var(--fs-xs,11px);color:var(--text-2)}
-.g-sw i{width:22px;height:22px;border-radius:var(--r-sm,6px);border:1px solid var(--line)}
+.g-sw{display:flex;align-items:center;gap:var(--sp-2,8px);font-size:var(--fs-xs,11px);color:var(--${chrome.muted})}
+.g-sw i{width:22px;height:22px;border-radius:var(--r-sm,6px);border:1px solid var(--${chrome.line})}
 </style>
 </head>
 <body>

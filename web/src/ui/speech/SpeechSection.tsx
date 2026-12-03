@@ -1,6 +1,7 @@
 // 上下文面板「语音」小节：薄玻璃状态头（豆包 3.0/2.0/本机、密钥、云端状态、用量）、朗读（主/备音色芯片 + 语速滑块 + 试听）、发音词典芯片、识别（说完后等待 + 热词芯片）。
 // 展开时拉一次 settings + status；改动即存，密钥绝不回显，只显示末 4 位。
 import {
+  Fragment,
   useCallback,
   useEffect,
   useRef,
@@ -21,8 +22,18 @@ import { api } from '../../core/api';
 import { previewVoice, stopPreview, subscribePreview, type PreviewState } from '../../core/speech/preview';
 import { Fold, useFoldOpen } from '../context/Fold';
 import { Icon } from '../icons/Icon';
+import {
+  Button,
+  Chip,
+  Popover,
+  PopoverTrigger,
+  SegmentedControl,
+  StatusDot,
+  TextField,
+  type SegmentedItem,
+} from '../kit';
 import { PreviewBars, VoicePicker, type VoiceSlot } from './VoicePicker';
-import { probeKey, useVoiceProbe, type VoiceProbeEngine } from './voiceProbe';
+import { probeKey, useVoiceProbe, type ProbeClassification, type VoiceProbeEngine, type VoiceProbeMap } from './voiceProbe';
 import './SpeechSection.css';
 
 const SECTION_PREVIEW_KEY = 'section';
@@ -70,8 +81,6 @@ export function SpeechSection() {
   const [error, setError] = useState(false);
 
   const [pickerSlot, setPickerSlot] = useState<VoiceSlot | null>(null);
-  const mainChipRef = useRef<HTMLButtonElement>(null);
-  const backupChipRef = useRef<HTMLButtonElement>(null);
 
   const [preview, setPreview] = useState<PreviewState>({ key: null, phase: 'idle' });
   const [previewErr, setPreviewErr] = useState('');
@@ -114,7 +123,9 @@ export function SpeechSection() {
     save(patch).catch(() => { /* 已回滚 */ });
   }, [save]);
 
-  const activeAnchor = pickerSlot === 'main' ? mainChipRef.current : pickerSlot === 'backup' ? backupChipRef.current : null;
+  const handlePickerOpenChange = useCallback((slot: VoiceSlot, nextOpen: boolean) => {
+    setPickerSlot((cur) => (nextOpen ? slot : cur === slot ? null : cur));
+  }, []);
 
   return (
     <Fold
@@ -142,11 +153,14 @@ export function SpeechSection() {
             status={status}
             probeMap={probeMap}
             pickerSlot={pickerSlot}
-            mainChipRef={mainChipRef}
-            backupChipRef={backupChipRef}
             preview={preview}
             previewErr={previewErr}
-            onTogglePicker={(slot) => setPickerSlot((cur) => (cur === slot ? null : slot))}
+            onPickerOpenChange={handlePickerOpenChange}
+            onProbeResult={recordResult}
+            onApplyVoice={(slot, id, speed) => {
+              if (slot === 'main') saveQuiet({ voice3: id, speed });
+              else saveQuiet({ voice: id, speed });
+            }}
             onSaveSpeed={(speed) => saveQuiet({ speed })}
             onPreview={(engine, voice, speed) => {
               if (preview.key === SECTION_PREVIEW_KEY && preview.phase !== 'idle') {
@@ -174,23 +188,6 @@ export function SpeechSection() {
             onSaveSilence={(endSilenceMs) => saveQuiet({ endSilenceMs })}
             onSaveHotwords={(hotwords) => saveQuiet({ hotwords })}
           />
-
-          {pickerSlot && activeAnchor && (
-            <VoicePicker
-              key={pickerSlot}
-              slot={pickerSlot}
-              anchorEl={activeAnchor}
-              applied={pickerSlot === 'main' ? settings.voice3 : settings.voice}
-              appliedSpeed={settings.speed}
-              probeMap={probeMap}
-              onProbeResult={recordResult}
-              onApply={(id, speed) => {
-                if (pickerSlot === 'main') saveQuiet({ voice3: id, speed });
-                else saveQuiet({ voice: id, speed });
-              }}
-              onClose={() => setPickerSlot(null)}
-            />
-          )}
         </div>
       )}
     </Fold>
@@ -198,6 +195,11 @@ export function SpeechSection() {
 }
 
 /* ───── 1. 状态头（A2 薄玻璃卡） ───── */
+const PROVIDER_OPTS: readonly SegmentedItem<SpeechProvider>[] = [
+  { value: 'doubao', label: '豆包' },
+  { value: 'local', label: '本机' },
+];
+
 function HeroCard({ settings, status, onProvider, onSaveKey }: {
   settings: SpeechSettingsView;
   status: SpeechStatus | null;
@@ -244,11 +246,6 @@ function HeroCard({ settings, status, onProvider, onSaveKey }: {
 
   const openUsage = () => window.dispatchEvent(new CustomEvent('cosyee:speech-usage'));
 
-  const providerOpts: { id: SpeechProvider; label: string }[] = [
-    { id: 'doubao', label: '豆包' },
-    { id: 'local', label: '本机' },
-  ];
-
   const cloudErrorMsg = status?.cloudError || '云端请求失败，已用本机模型';
 
   return (
@@ -261,26 +258,20 @@ function HeroCard({ settings, status, onProvider, onSaveKey }: {
               ? <>豆包 <em>2.0</em></>
               : <>豆包 <em>3.0</em></>}
         </span>
-        <span className="cz-sset__seg" role="radiogroup" aria-label="语音服务">
-          {providerOpts.map((o) => (
-            <button
-              key={o.id}
-              type="button"
-              role="radio"
-              aria-checked={settings.provider === o.id}
-              className={settings.provider === o.id ? 'is-on' : ''}
-              onClick={() => { if (settings.provider !== o.id) onProvider(o.id); }}
-            >
-              {o.label}
-            </button>
-          ))}
-        </span>
+        <SegmentedControl
+          size="md"
+          className="cz-sset__provider"
+          items={PROVIDER_OPTS}
+          value={settings.provider}
+          onChange={(v) => { if (settings.provider !== v) onProvider(v); }}
+          aria-label="语音服务"
+        />
       </div>
 
       {cloud === 'error' ? (
         <>
           <p className="cz-sset__cloud-err" title={cloudErrorMsg}>
-            <span className="cz-sset__dot is-warn" aria-hidden="true" />
+            <StatusDot tone="warn" className="cz-sset__dot" />
             <span className="cz-sset__cloud-text">{cloudErrorMsg}</span>
           </p>
           <div className="cz-sset__hero-meta">
@@ -299,9 +290,9 @@ function HeroCard({ settings, status, onProvider, onSaveKey }: {
         </>
       ) : (
         <div className="cz-sset__hero-meta">
-          <span
-            className={`cz-sset__dot${cloud === 'ok' ? ' is-ok' : cloud === 'no-key' ? ' is-warn' : ''}`}
-            aria-hidden="true"
+          <StatusDot
+            tone={cloud === 'ok' ? 'ok' : cloud === 'no-key' ? 'warn' : 'muted'}
+            className="cz-sset__dot"
           />
           <span>
             {!cloud ? '读取云端状态…' : cloud === 'ok' ? '云端正常' : '未配置密钥，使用本机模型'}
@@ -328,9 +319,9 @@ function HeroCard({ settings, status, onProvider, onSaveKey }: {
       {showKeyInput && (
         <div className="cz-sset__keybox">
           <div className="cz-sset__keyedit">
-            <input
+            <TextField
               ref={inputRef}
-              className={`cz-sset__keyinput${err ? ' is-invalid' : ''}`}
+              className="cz-sset__keyinput"
               type="password"
               value={keyText}
               maxLength={1000}
@@ -338,18 +329,18 @@ function HeroCard({ settings, status, onProvider, onSaveKey }: {
               autoComplete="new-password"
               spellCheck={false}
               aria-label="API Key"
-              aria-invalid={!!err || undefined}
+              invalid={!!err}
               onChange={(e) => { setKeyText(e.target.value); setErr(''); }}
               onKeyDown={onKeyDown}
             />
-            <button
-              type="button"
-              className="cz-sset__btn is-primary"
+            <Button
+              variant="neutral"
+              className="cz-sset__action cz-sset__action--strong"
               onClick={commitKey}
               disabled={busy || !keyText.trim()}
             >
               {busy ? '保存中…' : '保存'}
-            </button>
+            </Button>
           </div>
           {err && <p className="cz-sset__notice">{err}</p>}
         </div>
@@ -364,23 +355,23 @@ function ReadingGroup({
   status,
   probeMap,
   pickerSlot,
-  mainChipRef,
-  backupChipRef,
   preview,
   previewErr,
-  onTogglePicker,
+  onPickerOpenChange,
+  onProbeResult,
+  onApplyVoice,
   onSaveSpeed,
   onPreview,
 }: {
   settings: SpeechSettingsView;
   status: SpeechStatus | null;
-  probeMap: Record<string, string>;
+  probeMap: VoiceProbeMap;
   pickerSlot: VoiceSlot | null;
-  mainChipRef: React.RefObject<HTMLButtonElement>;
-  backupChipRef: React.RefObject<HTMLButtonElement>;
   preview: PreviewState;
   previewErr: string;
-  onTogglePicker: (slot: VoiceSlot) => void;
+  onPickerOpenChange: (slot: VoiceSlot, open: boolean) => void;
+  onProbeResult: (engine: VoiceProbeEngine, id: string, res: Awaited<ReturnType<typeof api.speechTest>>) => ProbeClassification;
+  onApplyVoice: (slot: VoiceSlot, id: string, speed: number) => void;
   onSaveSpeed: (speed: number) => void;
   onPreview: (engine: VoiceProbeEngine, voice: string, speed: number) => void;
 }) {
@@ -408,35 +399,57 @@ function ReadingGroup({
     <section className="cz-sset__group">
       <h4 className="cz-sset__label">朗读</h4>
       <div className="cz-sset__voices">
-        <button
-          ref={mainChipRef}
-          type="button"
-          className={`cz-sset__chip is-on${pickerSlot === 'main' ? ' is-active' : ''}`}
-          aria-expanded={pickerSlot === 'main'}
-          aria-haspopup="dialog"
-          title={mainInfo ? `主音色（豆包 3.0）：${mainInfo.name}` : `主音色（豆包 3.0）：${settings.voice3}`}
-          onClick={() => onTogglePicker('main')}
+        <Popover
+          open={pickerSlot === 'main'}
+          onOpenChange={(o) => onPickerOpenChange('main', o)}
         >
-          <span className={`cz-sset__dot ${mainUnavail ? 'is-warn' : 'is-ok'}`} aria-hidden="true" />
-          <span className="cz-sset__chip-tag">主</span>
-          <span className="cz-sset__chip-name">{mainInfo?.name ?? '自定义'}</span>
-          <Icon name="chevron-down" size={12} />
-        </button>
+          <PopoverTrigger asChild>
+            <Chip
+              className="cz-sset__voice"
+              title={mainInfo ? `主音色（豆包 3.0）：${mainInfo.name}` : `主音色（豆包 3.0）：${settings.voice3}`}
+            >
+              <StatusDot tone={mainUnavail ? 'warn' : 'ok'} className="cz-sset__dot" />
+              <span className="cz-sset__slot">主</span>
+              <span className="cz-sset__name">{mainInfo?.name ?? '自定义'}</span>
+              <Icon name="chevron-down" size={12} />
+            </Chip>
+          </PopoverTrigger>
+          <VoicePicker
+            slot="main"
+            applied={settings.voice3}
+            appliedSpeed={settings.speed}
+            probeMap={probeMap}
+            onProbeResult={onProbeResult}
+            onApply={(id, speed) => onApplyVoice('main', id, speed)}
+            onClose={() => onPickerOpenChange('main', false)}
+          />
+        </Popover>
 
-        <button
-          ref={backupChipRef}
-          type="button"
-          className={`cz-sset__chip is-on${pickerSlot === 'backup' ? ' is-active' : ''}`}
-          aria-expanded={pickerSlot === 'backup'}
-          aria-haspopup="dialog"
-          title={backupInfo ? `备用音色（豆包 2.0）：${backupInfo.name}` : `备用音色（豆包 2.0）：${settings.voice}`}
-          onClick={() => onTogglePicker('backup')}
+        <Popover
+          open={pickerSlot === 'backup'}
+          onOpenChange={(o) => onPickerOpenChange('backup', o)}
         >
-          {backupUnavail && <span className="cz-sset__dot is-warn" aria-hidden="true" />}
-          <span className="cz-sset__chip-tag">备</span>
-          <span className="cz-sset__chip-dim">{backupInfo?.name ?? '自定义'}</span>
-          <Icon name="chevron-down" size={12} />
-        </button>
+          <PopoverTrigger asChild>
+            <Chip
+              className="cz-sset__voice"
+              title={backupInfo ? `备用音色（豆包 2.0）：${backupInfo.name}` : `备用音色（豆包 2.0）：${settings.voice}`}
+            >
+              {backupUnavail && <StatusDot tone="warn" className="cz-sset__dot" />}
+              <span className="cz-sset__slot">备</span>
+              <span className="cz-sset__dim">{backupInfo?.name ?? '自定义'}</span>
+              <Icon name="chevron-down" size={12} />
+            </Chip>
+          </PopoverTrigger>
+          <VoicePicker
+            slot="backup"
+            applied={settings.voice}
+            appliedSpeed={settings.speed}
+            probeMap={probeMap}
+            onProbeResult={onProbeResult}
+            onApply={(id, speed) => onApplyVoice('backup', id, speed)}
+            onClose={() => onPickerOpenChange('backup', false)}
+          />
+        </Popover>
       </div>
 
       <div className="cz-sset__row">
@@ -458,15 +471,15 @@ function ReadingGroup({
           />
           <span className="cz-sset__range-val">{speedDraft.toFixed(1)}×</span>
         </span>
-        <button
-          type="button"
-          className="cz-sset__btn"
+        <Button
+          variant="neutral"
+          className="cz-sset__action"
           aria-label={isPlaying || isLoading ? '停止试听' : '试听当前音色和语速'}
           onClick={() => onPreview(previewEngine, previewVoiceId, speedDraft)}
         >
           {isPlaying ? <PreviewBars /> : isLoading ? <span className="cz-sset__spin" aria-hidden="true" /> : <Icon name="play" size={11} />}
           {isPlaying ? '停止' : '试听'}
-        </button>
+        </Button>
       </div>
       {previewErr && <p className="cz-sset__err" title={previewErr}>{previewErr}</p>}
     </section>
@@ -582,39 +595,31 @@ function PronunciationGroup({ value, onSave }: {
       <h4 className="cz-sset__label">
         发音词典<span className="cz-sset__label-note">仅 3.0</span>
       </h4>
-      <div className="cz-sset__chips">
+      <div className="cz-sset__flow">
         {value.map((r, idx) =>
           editingIdx === idx ? (
-            <span key={`edit-${idx}`} style={{ display: 'contents' }}>{renderInline()}</span>
+            <Fragment key={`edit-${idx}`}>{renderInline()}</Fragment>
           ) : (
-            <span key={r.word} className="cz-sset__chip-item">
-              <button
-                type="button"
-                className="cz-sset__chip-body"
-                title={`编辑：${r.word} → ${r.say}`}
-                onClick={() => startEdit(idx)}
-              >
-                <span className="cz-sset__chip-name">{r.word}</span>
-                <span className="cz-sset__arrow" aria-hidden="true">→</span>
-                <span className="cz-sset__chip-dim">{r.say}</span>
-              </button>
-              <button
-                type="button"
-                className="cz-sset__chip-x"
-                aria-label={`删除 ${r.word}`}
-                onClick={() => removeAt(idx)}
-              >
-                <Icon name="close" size={11} />
-              </button>
-            </span>
+            <Chip
+              key={r.word}
+              className="cz-sset__item"
+              title={`编辑：${r.word} → ${r.say}`}
+              onClick={() => startEdit(idx)}
+              onRemove={() => removeAt(idx)}
+              removeLabel={`删除 ${r.word}`}
+            >
+              <span className="cz-sset__name">{r.word}</span>
+              <span className="cz-sset__arrow" aria-hidden="true">→</span>
+              <span className="cz-sset__dim">{r.say}</span>
+            </Chip>
           ),
         )}
         {editingIdx === -1 ? (
           renderInline()
         ) : (
-          <button type="button" className="cz-sset__chip is-off" onClick={startAdd}>
+          <Chip className="cz-sset__dashed" onClick={startAdd}>
             <Icon name="plus" size={12} />添加
-          </button>
+          </Chip>
         )}
       </div>
       {err && <p className="cz-sset__err">{err}</p>}
@@ -715,7 +720,7 @@ function RecognitionGroup({
       </div>
 
       <div className="cz-sset__sublabel">热词</div>
-      <div className="cz-sset__chips">
+      <div className="cz-sset__flow">
         {hotwords.map((w, idx) =>
           editingIdx === idx ? (
             <span key={`edit-${idx}`} className="cz-sset__inline">
@@ -733,24 +738,16 @@ function RecognitionGroup({
               />
             </span>
           ) : (
-            <span key={w} className="cz-sset__chip-item">
-              <button
-                type="button"
-                className="cz-sset__chip-body"
-                title={`编辑热词：${w}`}
-                onClick={() => startEdit(idx)}
-              >
-                <span className="cz-sset__chip-name">{w}</span>
-              </button>
-              <button
-                type="button"
-                className="cz-sset__chip-x"
-                aria-label={`删除 ${w}`}
-                onClick={() => removeAt(idx)}
-              >
-                <Icon name="close" size={11} />
-              </button>
-            </span>
+            <Chip
+              key={w}
+              className="cz-sset__item"
+              title={`编辑热词：${w}`}
+              onClick={() => startEdit(idx)}
+              onRemove={() => removeAt(idx)}
+              removeLabel={`删除 ${w}`}
+            >
+              <span className="cz-sset__name">{w}</span>
+            </Chip>
           ),
         )}
 
@@ -770,14 +767,14 @@ function RecognitionGroup({
             />
           </span>
         ) : (
-          <button type="button" className="cz-sset__chip is-off" onClick={startAdd}>
+          <Chip className="cz-sset__dashed" onClick={startAdd}>
             <Icon name="plus" size={12} />添加
-          </button>
+          </Chip>
         )}
 
         {defaultHotwords.length > 0 && (
           <span
-            className="cz-sset__chip is-off is-readonly"
+            className="ui-chip cz-sset__dashed is-readonly"
             tabIndex={0}
             title={`内置热词：${builtinList}`}
             aria-label={`内置热词 ${defaultHotwords.length} 个：${builtinList}`}

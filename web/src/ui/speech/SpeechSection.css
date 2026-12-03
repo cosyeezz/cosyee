@@ -1,38 +1,25 @@
-/* 上下文面板「语音」小节（A2 现代质感 + A1 连续滑块）：薄玻璃状态头 + 芯片流，不再套卡片框。 */
+/* 上下文面板「语音」小节（A2 现代质感 + A1 连续滑块）：薄玻璃状态头 + 芯片流，控件统一走 kit。 */
 
 :root,
 :root[data-theme="dark"] {
-  --cz-sset-ok: var(--dot-running);
+  --cz-sset-ok: var(--ok);
   --cz-sset-dim: color-mix(in srgb, var(--text-3) 82%, var(--text));
   --cz-sset-warn-ink: var(--warn);
-  --cz-sset-track: rgb(255 255 255 / .14);
-  --cz-sset-thumb: color-mix(in srgb, var(--text) 13%, var(--bg-elev));
-  --cz-sset-chip-bg: var(--cz-ctx-chip-on-bg, rgb(255 255 255 / .07));
-  --cz-sset-chip-edge: var(--cz-ctx-chip-on-edge, rgb(255 255 255 / .1));
-  --cz-sset-chip-hi: var(--cz-ctx-chip-on-hi, rgb(255 255 255 / .08));
-  --cz-sset-chip-shadow: var(--cz-ctx-chip-on-shadow, 0 0 #0000);
-  --cz-sset-chip-off-edge: var(--cz-ctx-chip-off-edge, rgb(255 255 255 / .16));
+  --cz-sset-track: color-mix(in srgb, var(--text) 14%, transparent);
+  --cz-sset-dashed-edge: color-mix(in srgb, var(--text) 16%, transparent);
 }
 :root[data-theme="light"] {
-  --cz-sset-ok: #1fa971;
+  --cz-sset-ok: var(--ok);
   --cz-sset-dim: color-mix(in srgb, var(--text-3) 82%, var(--text));
   --cz-sset-warn-ink: color-mix(in srgb, var(--warn) 68%, var(--text));
-  --cz-sset-track: rgb(60 40 20 / .14);
-  --cz-sset-thumb: #fff;
-  --cz-sset-chip-bg: var(--cz-ctx-chip-on-bg, var(--glass-sheen), var(--glass-fill));
-  --cz-sset-chip-edge: var(--cz-ctx-chip-on-edge, var(--glass-edge));
-  --cz-sset-chip-hi: var(--cz-ctx-chip-on-hi, var(--glass-hi));
-  --cz-sset-chip-shadow: var(--cz-ctx-chip-on-shadow, var(--glass-shadow));
-  --cz-sset-chip-off-edge: var(--cz-ctx-chip-off-edge, rgb(60 40 20 / .2));
-}
-:root {
-  --cz-sset-spring: cubic-bezier(.34, 1.56, .64, 1);
+  --cz-sset-track: color-mix(in srgb, var(--text) 14%, transparent);
+  --cz-sset-dashed-edge: color-mix(in srgb, var(--text) 20%, transparent);
 }
 
 .cz-sset {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: var(--sp-4);
   min-width: 0;
   padding: var(--sp-1) 0 var(--sp-2);
   color: var(--text);
@@ -51,14 +38,19 @@
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: var(--sp-2);
   min-width: 0;
   padding: 13px 10px 11px;
   border-radius: var(--r-lg);
-  background: var(--cz-sset-chip-bg);
-  border: 1px solid var(--cz-sset-chip-edge);
-  box-shadow: inset 0 1px 0 var(--cz-sset-chip-hi), var(--cz-sset-chip-shadow);
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  border: 1px solid color-mix(in srgb, var(--text) 10%, transparent);
+  box-shadow: var(--mat-hi);
   overflow: hidden;
+}
+:root[data-theme="light"] .cz-sset__hero {
+  background: var(--mat-card);
+  border-color: var(--mat-edge);
+  box-shadow: var(--mat-hi), 0 1px 2px color-mix(in srgb, var(--text) 10%, transparent);
 }
 .cz-sset__hero::before {
   content: '';
@@ -76,11 +68,11 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: var(--sp-2);
   min-width: 0;
 }
 .cz-sset__hero-big {
-  font-size: 24px;
+  font-size: var(--fs-xl);
   font-weight: 600;
   line-height: 1.05;
   letter-spacing: -.02em;
@@ -92,22 +84,26 @@
   color: var(--text-2);
 }
 
+.cz-sset__provider {
+  flex: none;
+}
+
 .cz-sset__hero-meta {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  column-gap: 4px;
-  row-gap: 4px;
+  column-gap: var(--sp-1);
+  row-gap: var(--sp-1);
   min-width: 0;
   color: var(--cz-sset-dim);
-  font-size: 11.5px;
+  font-size: var(--fs-2xs);
   line-height: 16px;
 }
-.cz-sset__hero-meta .cz-sset__link { font-size: 11.5px; }
+.cz-sset__hero-meta .cz-sset__link { font-size: var(--fs-2xs); }
 .cz-sset__sep { opacity: .6; }
 .cz-sset__mono {
   font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: 11px;
+  font-size: var(--fs-2xs);
   letter-spacing: 0;
   color: var(--text-2);
   white-space: nowrap;
@@ -121,7 +117,7 @@
   min-width: 0;
   margin: 0;
   color: var(--cz-sset-warn-ink);
-  font-size: 11.5px;
+  font-size: var(--fs-2xs);
   line-height: 1.5;
 }
 .cz-sset__cloud-err .cz-sset__dot {
@@ -140,7 +136,7 @@
 .cz-sset__notice {
   margin: 0;
   color: var(--cz-sset-warn-ink);
-  font-size: 11.5px;
+  font-size: var(--fs-2xs);
   line-height: 1.45;
   overflow-wrap: anywhere;
 }
@@ -150,7 +146,7 @@
   display: flex;
   flex-direction: column;
   gap: 5px;
-  padding-top: 4px;
+  padding-top: var(--sp-1);
   border-top: 1px solid var(--border);
 }
 .cz-sset__keyedit {
@@ -162,35 +158,10 @@
 .cz-sset__keyinput {
   flex: 1 1 0;
   min-width: 0;
-  height: 28px;
-  padding: 0 9px;
-  border: 1px solid var(--border-strong);
-  border-radius: 8px;
-  background: var(--bg-input);
-  color: var(--text);
-  font: inherit;
-  font-size: var(--fs-xs);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  outline: none;
-  transition: border-color var(--dur-fast) var(--ease);
 }
-.cz-sset__keyinput:focus { border-color: var(--field-focus-border); }
-.cz-sset__keyinput.is-invalid { border-color: var(--warn); }
 
-/* 状态点（ok 绿且在状态头内呼吸） */
-.cz-sset__dot {
-  position: relative;
-  flex: none;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: color-mix(in srgb, var(--text) 32%, transparent);
-}
-.cz-sset__dot.is-ok { background: var(--cz-sset-ok); }
-.cz-sset__dot.is-warn { background: var(--warn); }
-.cz-sset__hero .cz-sset__dot.is-ok::after {
+/* 状态点在状态头内呼吸 */
+.cz-sset__hero .cz-sset__dot.ui-status-dot--ok::after {
   content: '';
   position: absolute;
   inset: -3px;
@@ -210,7 +181,7 @@
   gap: 2px;
   padding: 0 2px;
   border: 0;
-  border-radius: 4px;
+  border-radius: var(--r-xs);
   background: none;
   color: var(--text-2);
   font: inherit;
@@ -219,44 +190,6 @@
   cursor: pointer;
 }
 .cz-sset__link:hover { color: var(--text); }
-
-/* ───── 分段 ───── */
-.cz-sset__seg {
-  display: inline-flex;
-  flex: none;
-  padding: 2px;
-  gap: 2px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--text) 7%, transparent);
-}
-.cz-sset__seg button {
-  height: 24px;
-  padding: 0 10px;
-  border: 0;
-  border-radius: 999px;
-  background: none;
-  color: var(--cz-sset-dim);
-  font: inherit;
-  font-size: var(--fs-xs);
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background-color var(--dur) var(--ease), color var(--dur) var(--ease), transform 320ms var(--cz-sset-spring);
-}
-.cz-sset__seg button:active { transform: scale(.94); transition-duration: 90ms; }
-.cz-sset__seg button.is-on {
-  color: var(--text);
-  font-weight: 600;
-  background: var(--cz-sset-thumb);
-  box-shadow: 0 1px 2px rgb(0 0 0 / .22), inset 0 1px 0 rgb(255 255 255 / .07);
-}
-:root[data-theme="light"] .cz-sset__seg button.is-on {
-  box-shadow: 0 1px 2px rgb(0 0 0 / .12), 0 0 0 .5px rgb(0 0 0 / .06);
-}
-.cz-sset__seg--sm button {
-  height: 22px;
-  padding: 0 8px;
-  font-size: 11.5px;
-}
 
 /* ───── 分组 ───── */
 .cz-sset__group {
@@ -271,7 +204,7 @@
   gap: 6px;
   margin: 0;
   color: var(--cz-sset-dim);
-  font-size: 11px;
+  font-size: var(--fs-2xs);
   font-weight: 500;
   letter-spacing: .08em;
 }
@@ -288,9 +221,9 @@
 .cz-sset__row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--sp-2);
   min-width: 0;
-  min-height: 28px;
+  min-height: var(--ctl-md);
 }
 .cz-sset__row-label {
   flex: none;
@@ -299,147 +232,114 @@
   white-space: nowrap;
 }
 
-/* ───── 芯片流（质感照搬工具区） ───── */
+/* ───── 芯片流（基于 kit Chip） ───── */
 .cz-sset__voices,
-.cz-sset__chips {
+.cz-sset__flow {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
   min-width: 0;
 }
 
-.cz-sset__chip {
+.cz-sset__voice {
+  padding: 0 10px 0 12px;
+  font-size: var(--fs-sm);
+  font-weight: 400;
+}
+.cz-sset__voice[data-state="open"] {
+  border-color: color-mix(in srgb, var(--text) 32%, transparent);
+}
+.cz-sset__voice .ui-chip__label,
+.cz-sset__item .ui-chip__label,
+.cz-sset__dashed .ui-chip__label {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  max-width: 100%;
   min-width: 0;
-  height: 28px;
-  padding: 0 11px;
-  border-radius: 999px;
-  font: inherit;
-  font-size: var(--fs-xs);
-  color: var(--text);
-  cursor: pointer;
-  user-select: none;
-  transition: transform 320ms var(--cz-sset-spring), background-color var(--dur) var(--ease), color var(--dur) var(--ease), border-color var(--dur) var(--ease);
 }
-.cz-sset__chip:active:not(.is-readonly) {
-  transform: scale(.96);
-  transition-duration: 90ms;
-  transition-timing-function: var(--ease);
-}
-.cz-sset__chip.is-on {
-  background: var(--cz-sset-chip-bg);
-  border: 1px solid var(--cz-sset-chip-edge);
-  box-shadow: inset 0 1px 0 var(--cz-sset-chip-hi), var(--cz-sset-chip-shadow);
-}
-.cz-sset__chip.is-off {
-  background: transparent;
-  border: 1px dashed var(--cz-sset-chip-off-edge);
+.cz-sset__voice svg,
+.cz-sset__dashed svg {
+  flex: none;
   color: var(--cz-sset-dim);
 }
-.cz-sset__chip.is-off:hover:not(.is-readonly) { color: var(--text); }
-.cz-sset__chip.is-active {
-  border-color: color-mix(in srgb, var(--text) 32%, transparent);
-}
-.cz-sset__chip.is-readonly { cursor: default; }
-.cz-sset__chip:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 
-.cz-sset__chip-tag {
+.cz-sset__slot {
   color: var(--cz-sset-dim);
-  font-size: 11px;
+  font-size: var(--fs-2xs);
   flex: none;
 }
-.cz-sset__chip-name {
+.cz-sset__name {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.cz-sset__chip-dim {
+.cz-sset__dim {
   color: var(--text-2);
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.cz-sset__chip svg { flex: none; color: var(--cz-sset-dim); }
 .cz-sset__arrow { color: var(--cz-sset-dim); margin: 0 -1px; flex: none; }
 
-.cz-sset__voices .cz-sset__chip {
-  height: 30px;
-  padding: 0 10px 0 12px;
-  font-size: var(--fs-sm);
-}
-
-/* 可删除芯片容器（避免嵌套 button）：主体可点编辑，悬停/聚焦出现 × 删除 */
-.cz-sset__chip-item {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  max-width: 100%;
-  min-width: 0;
-  height: 28px;
-  border-radius: 999px;
-  background: var(--cz-sset-chip-bg);
-  border: 1px solid var(--cz-sset-chip-edge);
-  box-shadow: inset 0 1px 0 var(--cz-sset-chip-hi), var(--cz-sset-chip-shadow);
-  transition: border-color var(--dur-fast) var(--ease);
-}
-.cz-sset__chip-item:hover {
-  border-color: color-mix(in srgb, var(--text) 22%, var(--cz-sset-chip-edge));
-}
-.cz-sset__chip-body {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
-  height: 100%;
+/* 可删除芯片：悬停或聚焦时展开 ×，非悬停保持紧凑 */
+.cz-sset__item {
   padding: 0 10px;
-  border: 0;
-  border-radius: 999px;
-  background: none;
-  color: var(--text);
-  font: inherit;
-  font-size: var(--fs-xs);
-  cursor: pointer;
+  font-weight: 400;
+  gap: 0;
 }
-.cz-sset__chip-x {
-  display: grid;
-  place-items: center;
-  flex: none;
+.cz-sset__item .ui-chip__remove {
   width: 0;
-  height: 22px;
-  padding: 0;
-  margin-right: 0;
-  border: 0;
-  border-radius: 50%;
-  background: none;
-  color: var(--cz-sset-dim);
+  margin-left: 0;
   opacity: 0;
   overflow: hidden;
-  cursor: pointer;
   transition: width var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease), margin var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
-.cz-sset__chip-item:hover .cz-sset__chip-x,
-.cz-sset__chip-item:focus-within .cz-sset__chip-x {
-  width: 20px;
-  margin-right: 3px;
+.cz-sset__item:hover .ui-chip__remove,
+.cz-sset__item:focus-within .ui-chip__remove {
+  width: 18px;
+  margin-left: 2px;
+  margin-right: -4px;
   opacity: 1;
 }
-.cz-sset__chip-x:hover { color: var(--text); }
+
+/* 虚线态（添加 / 只读内置热词） */
+.cz-sset__dashed {
+  background: transparent;
+  border: 1px dashed var(--cz-sset-dashed-edge);
+  box-shadow: none;
+  color: var(--cz-sset-dim);
+  font-weight: 400;
+}
+:root[data-theme="light"] .cz-sset__dashed {
+  background: transparent;
+  border-color: var(--cz-sset-dashed-edge);
+  box-shadow: none;
+}
+.cz-sset__dashed:hover:not(.is-readonly) {
+  background: transparent;
+  border-color: var(--cz-sset-dashed-edge);
+  color: var(--text);
+}
+.cz-sset__dashed.is-readonly { cursor: default; }
+.cz-sset__dashed.is-readonly:hover {
+  background: transparent;
+  border-color: var(--cz-sset-dashed-edge);
+  color: var(--cz-sset-dim);
+}
+.cz-sset__dashed.is-readonly:active { transform: none; }
 
 /* 原地芯片编辑器 */
 .cz-sset__inline {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: var(--sp-1);
   max-width: 100%;
   min-width: 0;
-  height: 28px;
-  padding: 0 8px;
-  border-radius: 999px;
+  height: var(--ctl-md);
+  padding: 0 var(--sp-2);
+  border-radius: var(--r-pill);
   background: var(--bg-input);
   border: 1px solid var(--field-focus-border);
 }
@@ -464,7 +364,7 @@
 .cz-sset__range {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--sp-2);
   flex: 1;
   min-width: 0;
 }
@@ -472,7 +372,7 @@
   --cz-sset-pct: 33%;
   flex: 1 1 0;
   min-width: 0;
-  height: 16px;
+  height: var(--ctl-xs);
   margin: 0;
   background: none;
   appearance: none;
@@ -480,17 +380,17 @@
 }
 .cz-sset__range input::-webkit-slider-runnable-track {
   height: 4px;
-  border-radius: 2px;
+  border-radius: var(--r-pill);
   background: linear-gradient(to right, var(--accent) var(--cz-sset-pct), var(--cz-sset-track) var(--cz-sset-pct));
 }
 .cz-sset__range input::-moz-range-track {
   height: 4px;
-  border-radius: 2px;
+  border-radius: var(--r-pill);
   background: var(--cz-sset-track);
 }
 .cz-sset__range input::-moz-range-progress {
   height: 4px;
-  border-radius: 2px;
+  border-radius: var(--r-pill);
   background: var(--accent);
 }
 .cz-sset__range input::-webkit-slider-thumb {
@@ -501,7 +401,7 @@
   border-radius: 50%;
   appearance: none;
   background: color-mix(in srgb, var(--text) 85%, var(--bg-elev));
-  box-shadow: 0 1px 3px rgb(0 0 0 / .3), 0 0 0 1px var(--border-strong);
+  box-shadow: 0 1px 3px color-mix(in srgb, var(--bg) 55%, transparent), 0 0 0 1px var(--border-strong);
   transition: transform var(--dur-fast) var(--ease);
 }
 .cz-sset__range input::-moz-range-thumb {
@@ -510,13 +410,15 @@
   border: 0;
   border-radius: 50%;
   background: color-mix(in srgb, var(--text) 85%, var(--bg-elev));
-  box-shadow: 0 1px 3px rgb(0 0 0 / .3), 0 0 0 1px var(--border-strong);
+  box-shadow: 0 1px 3px color-mix(in srgb, var(--bg) 55%, transparent), 0 0 0 1px var(--border-strong);
 }
 :root[data-theme="light"] .cz-sset__range input::-webkit-slider-thumb {
   background: var(--bg-elev);
+  box-shadow: 0 1px 3px color-mix(in srgb, var(--text) 18%, transparent), 0 0 0 1px var(--border-strong);
 }
 :root[data-theme="light"] .cz-sset__range input::-moz-range-thumb {
   background: var(--bg-elev);
+  box-shadow: 0 1px 3px color-mix(in srgb, var(--text) 18%, transparent), 0 0 0 1px var(--border-strong);
 }
 .cz-sset__range input:hover::-webkit-slider-thumb,
 .cz-sset__range input:active::-webkit-slider-thumb { transform: scale(1.14); }
@@ -538,34 +440,17 @@
   min-width: 3.5em;
 }
 
-/* ───── 按钮、加载圈与播放波形 ───── */
-.cz-sset__btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
+/* ───── 胶囊动作按钮微调、加载圈与播放波形 ───── */
+.cz-sset__action {
   flex: none;
-  height: 28px;
-  padding: 0 11px;
-  border: 1px solid var(--border-strong);
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--text) 4%, transparent);
-  color: var(--text);
-  font: inherit;
-  font-size: var(--fs-xs);
-  font-weight: 500;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: transform 320ms var(--cz-sset-spring), background-color var(--dur) var(--ease);
+  border-radius: var(--r-pill);
+  border-color: var(--border-strong);
 }
-.cz-sset__btn:hover:not(:disabled) { background: color-mix(in srgb, var(--text) 9%, transparent); }
-.cz-sset__btn:active:not(:disabled) { transform: scale(.95); transition-duration: 90ms; }
-.cz-sset__btn:disabled { opacity: .45; cursor: default; }
-.cz-sset__btn.is-primary {
+.cz-sset__action--strong {
   background: var(--bg-elev);
   border-color: var(--border-strong);
   font-weight: 600;
-  box-shadow: inset 0 1px 0 rgb(255 255 255 / .06), 0 1px 2px rgb(0 0 0 / .2);
+  box-shadow: var(--mat-hi);
 }
 
 .cz-sset__bars {
@@ -577,7 +462,7 @@
 .cz-sset__bars i {
   width: 2px;
   height: 100%;
-  border-radius: 1px;
+  border-radius: var(--r-pill);
   background: currentColor;
   animation: cz-sset-bar 700ms ease-in-out infinite alternate;
   transform-origin: center;
@@ -604,7 +489,7 @@
 .cz-sset__err {
   margin: -2px 0 0;
   color: var(--cz-sset-warn-ink);
-  font-size: 11.5px;
+  font-size: var(--fs-2xs);
   line-height: 1.45;
   overflow-wrap: anywhere;
 }
@@ -612,9 +497,9 @@
 /* 触屏适配：输入 16px 防缩放、滑块增高、删除钮常显 */
 @media (hover: none), (pointer: coarse) {
   .cz-sset__keyinput,
-  .cz-sset__inline input { font-size: 16px; }
-  .cz-sset__range input { height: 28px; }
-  .cz-sset__chip-x { width: 20px; margin-right: 3px; opacity: 1; }
+  .cz-sset__inline input { font-size: var(--fs-lg); }
+  .cz-sset__range input { height: var(--ctl-md); }
+  .cz-sset__item .ui-chip__remove { width: 18px; margin-left: 2px; margin-right: -4px; opacity: 1; }
 }
 
 :root[data-motion="reduce"] .cz-sset *,

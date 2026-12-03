@@ -1,36 +1,39 @@
-// 音色选择磨砂浮窗（A2 质感 + A1 连续倍速滑块）：Portal 到 body，fixed 锚定，支持试听、开通探测、批量检测与自定义 voice_id。
+// 音色选择磨砂浮窗（A2 质感 + A1 连续倍速滑块）：基于 Radix Popover，支持试听、开通探测、批量检测与自定义 voice_id。
 import {
   useCallback,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type CSSProperties,
   type KeyboardEvent,
 } from 'react';
-import { createPortal } from 'react-dom';
 import { SPEECH_VOICES_2, SPEECH_VOICES_3, type SpeechVoiceInfo } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { previewVoice, stopPreview, subscribePreview, type PreviewState } from '../../core/speech/preview';
 import { Icon } from '../icons/Icon';
-import { viewportBounds } from '../layout/viewport';
+import {
+  Button,
+  IconButton,
+  PopoverContent,
+  SegmentedControl,
+  StatusDot,
+  TextField,
+  type SegmentedItem,
+} from '../kit';
 import { probeKey, type ProbeClassification, type VoiceProbeEngine, type VoiceProbeMap } from './voiceProbe';
 import './VoicePicker.css';
 
 export type VoiceSlot = 'main' | 'backup';
 type FilterId = 'all' | 'f' | 'm' | 'special';
 
-const FILTERS: { id: FilterId; label: string }[] = [
-  { id: 'all', label: '全部' },
-  { id: 'f', label: '女声' },
-  { id: 'm', label: '男声' },
-  { id: 'special', label: '特色' },
+const FILTERS: readonly SegmentedItem<FilterId>[] = [
+  { value: 'all', label: '全部' },
+  { value: 'f', label: '女声' },
+  { value: 'm', label: '男声' },
+  { value: 'special', label: '特色' },
 ];
 
-const POP_WIDTH = 300;
-const EDGE_GAP = 8;
-const ANCHOR_GAP = 6;
 const BATCH_CONCURRENCY = 2;
 
 export function PreviewBars() {
@@ -47,16 +50,8 @@ function matchesFilter(v: SpeechVoiceInfo, filter: FilterId): boolean {
   return v.group === 'role' || v.group === 'dialect' || v.group === 'en';
 }
 
-interface PopPos {
-  top: number;
-  left: number;
-  width: number;
-  maxHeight: number;
-}
-
 export interface VoicePickerProps {
   slot: VoiceSlot;
-  anchorEl: HTMLElement;
   applied: string;
   appliedSpeed: number;
   probeMap: VoiceProbeMap;
@@ -65,9 +60,24 @@ export interface VoicePickerProps {
   onClose: () => void;
 }
 
-export function VoicePicker({
+export function VoicePicker(props: VoicePickerProps) {
+  return (
+    <PopoverContent
+      side="bottom"
+      align="start"
+      sideOffset={6}
+      collisionPadding={8}
+      className="cz-vp"
+      aria-label={props.slot === 'main' ? '选择主音色' : '选择备用音色'}
+      onOpenAutoFocus={(e) => e.preventDefault()}
+    >
+      <VoicePickerBody {...props} />
+    </PopoverContent>
+  );
+}
+
+function VoicePickerBody({
   slot,
-  anchorEl,
   applied,
   appliedSpeed,
   probeMap,
@@ -78,11 +88,9 @@ export function VoicePicker({
   const engine: VoiceProbeEngine = slot === 'main' ? 'tts3' : 'tts2';
   const list = slot === 'main' ? SPEECH_VOICES_3 : SPEECH_VOICES_2;
 
-  const popRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const batchAbortRef = useRef(false);
 
-  const [pos, setPos] = useState<PopPos>({ top: 0, left: 0, width: POP_WIDTH, maxHeight: 420 });
   const [filter, setFilter] = useState<FilterId>('all');
   const [query, setQuery] = useState('');
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -108,75 +116,6 @@ export function VoicePicker({
       stopPreview();
     };
   }, []);
-
-  const closeAndReturnFocus = useCallback(() => {
-    onClose();
-    window.setTimeout(() => anchorEl.focus(), 0);
-  }, [anchorEl, onClose]);
-
-  // 计算 fixed 坐标并按视口左右/上下夹紧
-  const updatePos = useCallback(() => {
-    if (!anchorEl.isConnected) {
-      onClose();
-      return;
-    }
-    const b = viewportBounds();
-    const r = anchorEl.getBoundingClientRect();
-    // 锚点滚出可视区时自动关闭
-    if (r.bottom < b.top || r.top > b.bottom) {
-      onClose();
-      return;
-    }
-    const width = Math.min(POP_WIDTH, Math.max(220, b.right - b.left - EDGE_GAP * 2));
-    const left = Math.max(b.left + EDGE_GAP, Math.min(r.left, b.right - width - EDGE_GAP));
-    const spaceBelow = b.bottom - r.bottom - ANCHOR_GAP - EDGE_GAP;
-    const spaceAbove = r.top - b.top - ANCHOR_GAP - EDGE_GAP;
-    if (spaceBelow >= 240 || spaceBelow >= spaceAbove) {
-      const maxHeight = Math.min(440, Math.max(180, spaceBelow));
-      setPos({ top: r.bottom + ANCHOR_GAP, left, width, maxHeight });
-    } else {
-      const maxHeight = Math.min(440, Math.max(180, spaceAbove));
-      setPos({ top: Math.max(b.top + EDGE_GAP, r.top - ANCHOR_GAP - maxHeight), left, width, maxHeight });
-    }
-  }, [anchorEl, onClose]);
-
-  useLayoutEffect(() => {
-    updatePos();
-    const scrollHost = anchorEl.closest('.cz-ctx__body');
-    const onScroll = () => updatePos();
-    const onResize = () => updatePos();
-    window.addEventListener('resize', onResize);
-    window.visualViewport?.addEventListener('resize', onResize);
-    scrollHost?.addEventListener('scroll', onScroll, { passive: true });
-    return () => {
-      window.removeEventListener('resize', onResize);
-      window.visualViewport?.removeEventListener('resize', onResize);
-      scrollHost?.removeEventListener('scroll', onScroll);
-    };
-  }, [anchorEl, updatePos]);
-
-  // 外部点击与 Esc 关闭
-  useEffect(() => {
-    const onPointerDown = (e: PointerEvent) => {
-      const t = e.target as Node | null;
-      if (!t) return;
-      if (popRef.current?.contains(t) || anchorEl.contains(t)) return;
-      closeAndReturnFocus();
-    };
-    const onKeyDown = (e: globalThis.KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        closeAndReturnFocus();
-      }
-    };
-    document.addEventListener('pointerdown', onPointerDown, true);
-    document.addEventListener('keydown', onKeyDown, true);
-    return () => {
-      document.removeEventListener('pointerdown', onPointerDown, true);
-      document.removeEventListener('keydown', onKeyDown, true);
-    };
-  }, [anchorEl, closeAndReturnFocus]);
 
   // 统计已确认可用数量
   const okCount = useMemo(
@@ -297,7 +236,7 @@ export function VoicePicker({
         const info = onProbeResult(engine, id, res);
         if (res.ok && res.audio) {
           onApply(id, appliedSpeed);
-          closeAndReturnFocus();
+          onClose();
         } else {
           setCustomErr(info.error || '该音色不可用，未保存');
         }
@@ -329,68 +268,58 @@ export function VoicePicker({
 
   const pct = ((speed - 0.5) / 1.5) * 100;
 
-  return createPortal(
-    <div
-      ref={popRef}
-      className="cz-vp"
-      role="dialog"
-      aria-label={slot === 'main' ? '选择主音色' : '选择备用音色'}
-      style={{ top: pos.top, left: pos.left, width: pos.width, maxHeight: pos.maxHeight }}
-    >
+  return (
+    <>
       <div className="cz-vp__head">
         <div className="cz-vp__title">
           <span className="cz-vp__title-main">{slot === 'main' ? '主音色 · 豆包 3.0' : '备用音色 · 豆包 2.0'}</span>
           <span className="cz-vp__sub">内置 {list.length} 个 · 已确认可用 {okCount} 个</span>
         </div>
-        <button
-          type="button"
-          className={`cz-vp__probe-btn${batch ? ' is-running' : ''}`}
+        <Button
+          size="sm"
+          variant="neutral"
+          className={`cz-vp__probe${batch ? ' is-running' : ''}`}
           onClick={toggleBatchProbe}
           disabled={!batch && unknownInShown.length === 0}
           title={batch ? '停止检测' : unknownInShown.length === 0 ? '当前列表已全部检测' : `检测当前列表未探测的 ${unknownInShown.length} 个音色`}
         >
           {batch ? `停止 ${batch.done}/${batch.total}` : '检测全部'}
-        </button>
-        <button type="button" className="cz-vp__icon-btn" aria-label="关闭" onClick={closeAndReturnFocus}>
+        </Button>
+        <IconButton size="sm" aria-label="关闭" onClick={onClose}>
           <Icon name="close" size={14} />
-        </button>
+        </IconButton>
       </div>
 
       <div className="cz-vp__tools">
-        <label className="cz-vp__search">
-          <Icon name="search" size={13} />
-          <input
-            type="text"
-            placeholder="搜索音色名、描述或 ID"
-            value={query}
-            aria-label="搜索音色"
-            onChange={(e) => { setQuery(e.target.value); setFocusIdx(-1); }}
-          />
-          {query && (
-            <button type="button" className="cz-vp__clear" aria-label="清空搜索" onClick={() => setQuery('')}>
-              <Icon name="close" size={11} />
-            </button>
-          )}
-        </label>
-        <span className="cz-sset__seg cz-sset__seg--sm" role="radiogroup" aria-label="音色筛选">
-          {FILTERS.map((f) => (
-            <button
-              key={f.id}
-              type="button"
-              role="radio"
-              aria-checked={filter === f.id}
-              className={filter === f.id ? 'is-on' : ''}
-              onClick={() => { setFilter(f.id); setFocusIdx(-1); }}
-            >
-              {f.label}
-            </button>
-          ))}
-        </span>
+        <TextField
+          className="cz-vp__search"
+          type="text"
+          placeholder="搜索音色名、描述或 ID"
+          value={query}
+          aria-label="搜索音色"
+          prefix={<Icon name="search" size={13} />}
+          suffix={
+            query ? (
+              <button type="button" className="cz-vp__clear" aria-label="清空搜索" onClick={() => setQuery('')}>
+                <Icon name="close" size={11} />
+              </button>
+            ) : undefined
+          }
+          onChange={(e) => { setQuery(e.target.value); setFocusIdx(-1); }}
+        />
+        <SegmentedControl
+          size="sm"
+          className="cz-vp__filter"
+          items={FILTERS}
+          value={filter}
+          onChange={(v) => { setFilter(v); setFocusIdx(-1); }}
+          aria-label="音色筛选"
+        />
       </div>
 
       {banner && (
         <div className="cz-vp__banner" role="status">
-          <span className="cz-sset__dot is-warn" aria-hidden="true" />
+          <StatusDot tone="warn" className="cz-vp__banner-dot" />
           <span>{banner}</span>
         </div>
       )}
@@ -430,7 +359,7 @@ export function VoicePicker({
                 <span className="cz-vp__text">
                   <span className="cz-vp__name-line">
                     <span className="cz-vp__name">{v.name}</span>
-                    {probe === 'ok' && <span className="cz-vp__ok-dot" title="已确认可用" aria-hidden="true" />}
+                    {probe === 'ok' && <StatusDot tone="ok" className="cz-vp__ok-dot" title="已确认可用" />}
                   </span>
                   <span className="cz-vp__desc">{v.desc}</span>
                 </span>
@@ -439,8 +368,7 @@ export function VoicePicker({
                 ) : isUnavail ? (
                   <span className="cz-vp__unavail">{probe === 'not-found' ? '不存在' : '未开通'}</span>
                 ) : null}
-                <button
-                  type="button"
+                <IconButton
                   className="cz-vp__play"
                   aria-label={isBusy ? `停止试听 ${v.name}` : `试听 ${v.name}`}
                   onClick={(e) => {
@@ -451,7 +379,7 @@ export function VoicePicker({
                   }}
                 >
                   {isPlaying ? <PreviewBars /> : isLoading ? <span className="cz-sset__spin" aria-hidden="true" /> : <Icon name="play" size={11} />}
-                </button>
+                </IconButton>
               </div>
               {isSel && (
                 <div className="cz-vp__more" onClick={(e) => e.stopPropagation()}>
@@ -469,17 +397,17 @@ export function VoicePicker({
                     />
                     <span className="cz-sset__range-val">{speed.toFixed(1)}×</span>
                   </span>
-                  <button
-                    type="button"
-                    className="cz-sset__btn is-primary"
+                  <Button
+                    variant="neutral"
+                    className="cz-sset__action cz-sset__action--strong"
                     disabled={isUnavail || (isApplied && Math.abs(speed - appliedSpeed) < 1e-6)}
                     onClick={() => {
                       onApply(v.id, speed);
-                      closeAndReturnFocus();
+                      onClose();
                     }}
                   >
                     {isApplied ? '应用倍速' : '应用'}
-                  </button>
+                  </Button>
                 </div>
               )}
             </div>
@@ -494,9 +422,9 @@ export function VoicePicker({
         {customOpen ? (
           <>
             <span className="cz-vp__custom">
-              <input
+              <TextField
                 type="text"
-                className="cz-vp__input"
+                className="cz-vp__custom-field"
                 placeholder={slot === 'main' ? 'voice_id，如 multi_female_…' : 'speaker ID，如 zh_male_…'}
                 value={customId}
                 spellCheck={false}
@@ -507,14 +435,14 @@ export function VoicePicker({
                   if (e.key === 'Enter') { e.preventDefault(); applyCustom(); }
                 }}
               />
-              <button
-                type="button"
-                className="cz-sset__btn"
+              <Button
+                variant="neutral"
+                className="cz-sset__action"
                 disabled={customBusy || !customId.trim()}
                 onClick={applyCustom}
               >
                 {customBusy ? '检测中…' : '应用'}
-              </button>
+              </Button>
             </span>
             {customErr && <p className="cz-vp__custom-err">{customErr}</p>}
           </>
@@ -524,7 +452,6 @@ export function VoicePicker({
           </button>
         )}
       </div>
-    </div>,
-    document.body,
+    </>
   );
 }

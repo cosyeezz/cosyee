@@ -1,38 +1,120 @@
-/* 设计变量（占位值，取自桌面端截图的深色主题；设计会话完成后替换本文件即可）。
- * 组件样式只能引用这里的变量，不要写死颜色。 */
+/* 设计变量：:root 与深浅主题两段由 `spec gen` 按 design/ui-spec.json + design/designs/<当前设计>.json 生成（标记之间不要手改）。
+ * 组件样式只能引用这里的变量，不要写死颜色。
+ * 深色暖石墨：所有中性色同一色相（OKLCH h≈70），只靠明度拉开层级；浅色近白暖灰，同一温度。 */
+/* @spec-gen:start */
+/* 由 spec gen 按设计「暖石墨」(stone) 生成：改 design/ 下的 JSON 后重新生成，不要手改本段 */
 :root {
-  --font-sans: Inter, "Noto Sans SC", "Source Han Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
-
+  --fs-3xs: 10.5px;
+  --fs-2xs: 11px;
   --fs-xs: 12px;
   --fs-sm: 13px;
   --fs-md: 14px;
   --fs-lg: 16px;
   --fs-xl: 20px;
-  --lh: 1.6;
-
+  --r-xs: 4px;
+  --r-sm: 6px;
+  --r-md: 10px;
+  --r-lg: 14px;
+  --r-xl: 20px;
+  --r-pill: 999px;
   --sp-1: 4px;
   --sp-2: 8px;
   --sp-3: 12px;
   --sp-4: 16px;
   --sp-5: 24px;
   --sp-6: 32px;
+  --ctl-xs: 22px;
+  --ctl-sm: 24px;
+  --ctl-md: 28px;
+  --ctl-lg: 32px;
+  --ctl-xl: 36px;
 
-  --r-sm: 6px;
-  --r-md: 10px;
-  --r-lg: 14px;
-  --r-xl: 20px;
-
-  /* 左右栏各占总宽的 1/5（中间会话流 3/5），下限 240px 保证栏内文字不挤，
-     上限 360px 免得超宽屏上两侧被拉成大片空白 */
+  --ui-btn-sm-height: var(--ctl-sm);
+  --ui-btn-sm-radius: var(--r-sm);
+  --ui-btn-sm-fs: var(--fs-2xs);
+  --ui-btn-sm-padx: var(--sp-2);
+  --ui-btn-md-height: var(--ctl-md);
+  --ui-btn-md-radius: var(--r-sm);
+  --ui-btn-md-fs: var(--fs-xs);
+  --ui-btn-md-padx: var(--sp-3);
+  --ui-icon-btn-sm-size: var(--ctl-sm);
+  --ui-icon-btn-sm-radius: var(--r-sm);
+  --ui-icon-btn-md-size: var(--ctl-md);
+  --ui-icon-btn-md-radius: var(--r-sm);
+  --ui-toggle-group-sm-height: var(--ctl-sm);
+  --ui-toggle-group-sm-radius: var(--r-sm);
+  --ui-toggle-group-sm-fs: var(--fs-2xs);
+  --ui-toggle-group-md-height: var(--ctl-md);
+  --ui-toggle-group-md-radius: var(--r-sm);
+  --ui-toggle-group-md-fs: var(--fs-xs);
+  --ui-input-sm-height: var(--ctl-sm);
+  --ui-input-sm-radius: var(--r-sm);
+  --ui-input-sm-fs: var(--fs-2xs);
+  --ui-input-md-height: var(--ctl-md);
+  --ui-input-md-radius: var(--r-sm);
+  --ui-input-md-fs: var(--fs-xs);
+  --ui-textarea-radius: var(--r-sm);
+  --ui-textarea-fs: var(--fs-xs);
+  --ui-select-sm-height: var(--ctl-sm);
+  --ui-select-sm-radius: var(--r-sm);
+  --ui-select-sm-fs: var(--fs-2xs);
+  --ui-select-md-height: var(--ctl-md);
+  --ui-select-md-radius: var(--r-sm);
+  --ui-select-md-fs: var(--fs-xs);
+  --ui-checkbox-radius: var(--r-sm);
+  --ui-seg-sm-height: var(--ctl-sm);
+  --ui-seg-sm-radius: var(--r-pill);
+  --ui-seg-sm-fs: var(--fs-2xs);
+  --ui-seg-md-height: var(--ctl-md);
+  --ui-seg-md-radius: var(--r-pill);
+  --ui-seg-md-fs: var(--fs-xs);
+  --ui-field-gap: var(--sp-3);
+  --ui-field-fs: var(--fs-xs);
+  --ui-badge-radius: var(--r-pill);
+  --ui-badge-fs: var(--fs-xs);
+  --ui-chip-sm-height: var(--ctl-sm);
+  --ui-chip-sm-radius: var(--r-pill);
+  --ui-chip-sm-fs: var(--fs-2xs);
+  --ui-chip-md-height: var(--ctl-md);
+  --ui-chip-md-radius: var(--r-pill);
+  --ui-chip-md-fs: var(--fs-xs);
+  --ui-card-radius: var(--r-md);
+  --ui-card-pad: var(--sp-4);
+  --ui-list-rowHeight: var(--ctl-md);
+  --ui-list-radius: var(--r-sm);
+  --ui-list-fs: var(--fs-xs);
+  --ui-tooltip-radius: var(--r-sm);
+  --ui-tooltip-fs: var(--fs-xs);
+  --ui-toast-radius: var(--r-sm);
+  --ui-toast-fs: var(--fs-xs);
+  --ui-progress-radius: var(--r-sm);
+  --ui-skeleton-radius: var(--r-sm);
+  --ui-popover-radius: var(--r-md);
+  --ui-popover-pad: var(--sp-3);
+  --ui-menu-radius: var(--r-sm);
+  --ui-menu-itemHeight: var(--ctl-md);
+  --ui-menu-fs: var(--fs-xs);
+  --ui-dialog-sm-radius: var(--r-md);
+  --ui-dialog-sm-pad: var(--sp-4);
+  --ui-dialog-md-radius: var(--r-md);
+  --ui-dialog-md-pad: var(--sp-4);
+  --ui-dialog-lg-radius: var(--r-md);
+  --ui-dialog-lg-pad: var(--sp-4);
+  --ui-tabs-height: var(--ctl-md);
+  --ui-tabs-fs: var(--fs-xs);
+  --ui-collapsible-headerHeight: var(--ctl-md);
+  --ui-collapsible-fs: var(--fs-xs);
+  --ui-surface-radius: var(--r-md);
+  --ui-surface-pad: var(--sp-4);
+  --font-sans: Inter, "Noto Sans SC", "Source Han Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+  --lh: 1.6;
   --side-w: clamp(240px, 20vw, 360px);
   --sidebar-w: var(--side-w);
   --context-w: var(--side-w);
-  /* 窄屏抽屉的宽度（另外不超过屏宽的 86% / 90%） */
   --sidebar-w-narrow: 320px;
   --context-w-narrow: 340px;
   --content-max: 820px;
-
   --dur-fast: 120ms;
   --dur: 200ms;
   --ease: cubic-bezier(.2, .8, .2, 1);
@@ -40,44 +122,38 @@
   --ease-drawer: cubic-bezier(.32, .72, 0, 1);
 }
 
-/* 深色：暖石墨。所有中性色同一色相（OKLCH h≈70，彩度 0.005–0.009），
- * 只靠明度拉开层级：两侧栏下沉（--bg-sidebar）→ 会话画布（--bg）→ 浮起的卡片、输入框、菜单。
- * 与浅色主题的暖纸色同一温度。调色时保持色相一致，只动明度。 */
 :root,
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --bg: #1b1916;          /* oklch(.215 .006 70) */
-  --bg-sidebar: #141210;  /* oklch(.183 .005 70) */
-  --bg-elev: #24221f;     /* oklch(.252 .007 70) */
-  --bg-input: #262320;    /* oklch(.258 .007 70) */
-  --bg-menu: #2a2723;     /* oklch(.275 .008 70) */
-  --bg-hover: #302d2a;    /* oklch(.300 .008 70) */
-  --bg-active: #2d2925;   /* oklch(.285 .009 70) */
+  --bg: #1b1916;
+  --bg-sidebar: #141210;
+  --bg-elev: #24221f;
+  --bg-input: #262320;
+  --bg-menu: #2a2723;
+  --bg-hover: #302d2a;
+  --bg-active: #2d2925;
   --border: #2e2b28;
   --border-strong: #43403c;
   --text: #ece9e5;
   --text-2: #bcb8b4;
   --text-3: #99958f;
   --accent: #e8e2d8;
+  --on-accent: #1b1916;
   --dot-running: #3ddc97;
-  --dot-unread: var(--accent);
   --dot-attention: #ff8a3d;
+  --ok: #3ddc97;
   --danger: #ff5d5d;
   --warn: #f5a524;
   --new-chat: #ff8c42;
+  --dot-unread: var(--accent);
   --shadow: 0 8px 28px rgba(0, 0, 0, .45);
   --scrim: rgba(0, 0, 0, .45);
-  --on-accent: #1b1916;
-
   --ctx-1: #7f9cc4;
   --ctx-2: #b48fb0;
   --ctx-3: #5fae98;
   --ctx-other: #9ca3af;
   --ctx-buffer: #6b7280;
   --ctx-free: #2b2826;
-
-  /* 磨砂材质：半透明底 + 背景模糊 + 发丝边 + 顶沿高光。
-   * panel = 两侧栏，bar = 顶栏，card = 输入框，pop = 菜单 / 气泡 / 对话框 */
   --mat-panel: rgb(20 18 16 / .78);
   --mat-bar: rgb(27 25 22 / .62);
   --mat-card: rgb(38 35 32 / .66);
@@ -86,8 +162,7 @@
   --mat-edge: rgb(255 255 255 / .07);
   --mat-hi: inset 0 1px 0 rgb(255 255 255 / .06);
   --mat-grain-o: .05;
-  /* 整个外壳底下的环境光：左上一抹暖中性光、右下一抹暖橙，透过磨砂层隐约可见 */
-  --ambient:
+  --ambient: 
     radial-gradient(1100px 680px at 8% -12%, rgb(232 226 216 / .06), transparent 62%),
     radial-gradient(900px 620px at 104% 112%, rgb(255 140 66 / .09), transparent 60%),
     radial-gradient(700px 500px at 60% 40%, rgb(139 123 255 / .04), transparent 70%);
@@ -95,7 +170,6 @@
 
 :root[data-theme="light"] {
   color-scheme: light;
-  /* 浅色：近白的暖灰，彩度压到很低（不再是米黄纸色），层级同样只靠明度 */
   --bg: #fcfcfb;
   --bg-sidebar: #f5f4f2;
   --bg-elev: #ffffff;
@@ -111,18 +185,18 @@
   --accent: #2b2723;
   --on-accent: #f6f2ec;
   --dot-running: #0f9d63;
-  --dot-unread: var(--accent);
   --dot-attention: #e2620f;
+  --ok: #1fa971;
   --danger: #dc2f3f;
   --warn: #c77d0a;
   --new-chat: #d9601a;
+  --dot-unread: var(--accent);
   --scrim: rgba(20, 18, 15, .18);
   --shadow: 0 10px 30px rgba(20, 18, 15, .10), 0 1px 3px rgba(20, 18, 15, .06);
   --ctx-1: #5d7fae;
   --ctx-2: #9a6f96;
   --ctx-3: #3f9580;
   --ctx-free: #ebe9e5;
-
   --mat-panel: rgb(246 245 243 / .74);
   --mat-bar: rgb(252 252 251 / .66);
   --mat-card: rgb(255 255 255 / .72);
@@ -131,11 +205,12 @@
   --mat-edge: rgb(20 18 15 / .07);
   --mat-hi: inset 0 1px 0 rgb(255 255 255 / .9);
   --mat-grain-o: .035;
-  --ambient:
+  --ambient: 
     radial-gradient(1100px 680px at 8% -12%, rgb(43 39 35 / .05), transparent 62%),
     radial-gradient(900px 620px at 104% 112%, rgb(217 96 26 / .07), transparent 60%),
     radial-gradient(700px 500px at 60% 40%, rgb(139 123 255 / .04), transparent 70%);
 }
+/* @spec-gen:end */
 
 /* 切换主题的那一刻：所有颜色一起过渡（core/theme.ts 临时加这个类） */
 .cz-theme-fade,
