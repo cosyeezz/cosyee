@@ -1,10 +1,16 @@
-// 上下文面板「语音」小节：服务（豆包 / 本机、API Key、云端状态）、朗读（音色、语速、试听）、识别（热词）。
-// 结构与视觉照搬「视频」小节（复用 .cz-vset 卡片行），本文件只补语音特有的控件样式（SpeechSection.css）。
-// 展开时拉一次 settings + status；改动行内即存，密钥绝不回显，只显示末 4 位。
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
+// 上下文面板「语音」小节：薄玻璃状态头（豆包 3.0/2.0/本机、密钥、云端状态、用量）、朗读（主/备音色芯片 + 语速滑块 + 试听）、发音词典芯片、识别（说完后等待 + 热词芯片）。
+// 展开时拉一次 settings + status；改动即存，密钥绝不回显，只显示末 4 位。
 import {
-  DEFAULT_SPEECH_VOICE,
-  DEFAULT_SPEECH_VOICE3,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type FocusEvent,
+  type KeyboardEvent,
+} from 'react';
+import {
+  findSpeechVoice,
   type SpeechPronunciationRule,
   type SpeechProvider,
   type SpeechSettingsPatch,
@@ -12,15 +18,14 @@ import {
   type SpeechStatus,
 } from '@cosyee/shared';
 import { api } from '../../core/api';
-import { speak } from '../../core/speech/player';
+import { previewVoice, stopPreview, subscribePreview, type PreviewState } from '../../core/speech/preview';
 import { Fold, useFoldOpen } from '../context/Fold';
-import '../video/VideoSection.css';
+import { Icon } from '../icons/Icon';
+import { PreviewBars, VoicePicker, type VoiceSlot } from './VoicePicker';
+import { probeKey, useVoiceProbe, type VoiceProbeEngine } from './voiceProbe';
 import './SpeechSection.css';
 
-const PREVIEW_KEY = 'speech-settings-preview';
-const PREVIEW_TEXT = '你好，这是 Cosyee 的朗读试听，GitHub 和 TypeScript 都能读对。';
-const DEFAULT_VOICE_NAME = '爽快思思';
-const DEFAULT_VOICE3_NAME = '小何';
+const SECTION_PREVIEW_KEY = 'section';
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -31,308 +36,18 @@ function foldExtra(settings: SpeechSettingsView | null, status: SpeechStatus | n
   if (cloud === 'no-key') return '本机（未配置密钥）';
   if (cloud === 'error') return '豆包出错，已用本机';
   if (status?.engine === 'local') return '额度已停，用本机';
-  if (status?.engine === 'tts2') return `豆包 2.0 · ${settings.voice === DEFAULT_SPEECH_VOICE ? DEFAULT_VOICE_NAME : '自定义音色'}`;
-  return `豆包 3.0 · ${settings.voice3 === DEFAULT_SPEECH_VOICE3 ? DEFAULT_VOICE3_NAME : '自定义音色'}`;
+  if (status?.engine === 'tts2') {
+    const name = findSpeechVoice('tts2', settings.voice)?.name ?? '自定义音色';
+    return `豆包 2.0 · ${name}`;
+  }
+  const name = findSpeechVoice('tts3', settings.voice3)?.name ?? '自定义音色';
+  return `豆包 3.0 · ${name}`;
 }
 
 function foldTone(settings: SpeechSettingsView | null, status: SpeechStatus | null): 'on' | 'warn' {
   if (!settings || settings.provider === 'local') return 'on';
   const cloud = status?.cloud ?? (settings.hasKey ? 'ok' : 'no-key');
   return cloud === 'ok' && status?.engine !== 'local' ? 'on' : 'warn';
-}
-
-export function SpeechSection() {
-  const [open, toggleOpen] = useFoldOpen('speech');
-  const [settings, setSettings] = useState<SpeechSettingsView | null>(null);
-  const [status, setStatus] = useState<SpeechStatus | null>(null);
-  const [error, setError] = useState(false);
-
-  const pullStatus = useCallback(() => {
-    api.speechStatus().then(setStatus).catch(() => { /* 状态行保持上次结果 */ });
-  }, []);
-  const pull = useCallback(() => {
-    api.speechSettings()
-      .then((s) => { setSettings(s); setError(false); })
-      .catch(() => setError(true));
-    pullStatus();
-  }, [pullStatus]);
-
-  // 挂载时读一次，收起时也有摘要；每次展开再刷新
-  useEffect(() => { pull(); }, [pull]);
-  useEffect(() => {
-    if (open) pull();
-  }, [open, pull]);
-
-  const save = useCallback((patch: SpeechSettingsPatch) => {
-    const { apiKey: _omit, ...visible } = patch;
-    // 乐观更新（不含密钥），失败则重新拉取
-    setSettings((s) => (s ? { ...s, ...visible } : s));
-    return api.setSpeechSettings(patch)
-      .then((s) => { setSettings(s); pullStatus(); })
-      .catch((e) => { pull(); throw e; });
-  }, [pull, pullStatus]);
-  const saveQuiet = useCallback((patch: SpeechSettingsPatch) => { save(patch).catch(() => { /* 已回滚 */ }); }, [save]);
-
-  return (
-    <Fold title="语音" icon="volume" tone={foldTone(settings, status)} extra={foldExtra(settings, status)} open={open} onToggle={toggleOpen}>
-      {!settings ? (
-        <p className="cz-vset__empty">{error ? '读取语音设置失败' : '读取中…'}</p>
-      ) : (
-        <div className="cz-vset cz-sset">
-          <div className="cz-vset__group">
-            <div className="cz-vset__sub"><span>服务</span></div>
-            <div className="cz-vset__card">
-              <ProviderRow value={settings.provider} onSave={(provider) => saveQuiet({ provider })} />
-              <KeyRow hasKey={settings.hasKey} keyHint={settings.keyHint} onSave={(apiKey) => save({ apiKey })} />
-              <CloudRow status={status} hasKey={settings.hasKey} />
-              <UsageRow notice={status?.quotaNotice} />
-            </div>
-          </div>
-
-          <div className="cz-vset__group">
-            <div className="cz-vset__sub"><span>朗读</span></div>
-            <div className="cz-vset__card">
-              <VoiceRow
-                label="主音色"
-                value={settings.voice3}
-                defaultId={DEFAULT_SPEECH_VOICE3}
-                defaultName={`${DEFAULT_VOICE3_NAME} 3.0`}
-                placeholder="3.0 voice_id，如 multi_female_…_bigtts"
-                onSave={(voice3) => saveQuiet({ voice3 })}
-              />
-              <VoiceRow
-                label="备用音色"
-                value={settings.voice}
-                defaultId={DEFAULT_SPEECH_VOICE}
-                defaultName={`${DEFAULT_VOICE_NAME} 2.0`}
-                placeholder="2.0 speaker ID，如 zh_male_…_bigtts"
-                onSave={(voice) => saveQuiet({ voice })}
-              />
-              <SpeedRow value={settings.speed} onSave={(speed) => saveQuiet({ speed })} />
-              <PreviewRow onDone={pullStatus} />
-              <PronunciationRow value={settings.pronunciation} onSave={(pronunciation) => saveQuiet({ pronunciation })} />
-            </div>
-          </div>
-
-          <div className="cz-vset__group">
-            <div className="cz-vset__sub">
-              <span>识别</span>
-            </div>
-            <div className="cz-vset__card">
-              <EndSilenceRow value={settings.endSilenceMs} onSave={(endSilenceMs) => saveQuiet({ endSilenceMs })} />
-              <HotwordsRow value={settings.hotwords} defaults={settings.defaultHotwords} onSave={(hotwords) => saveQuiet({ hotwords })} />
-            </div>
-          </div>
-        </div>
-      )}
-    </Fold>
-  );
-}
-
-function ProviderRow({ value, onSave }: { value: SpeechProvider; onSave: (v: SpeechProvider) => void }) {
-  const opts: { id: SpeechProvider; label: string }[] = [{ id: 'doubao', label: '豆包' }, { id: 'local', label: '本机' }];
-  return (
-    <div className="cz-vset__row">
-      <span className="cz-vset__label">服务</span>
-      <span className="cz-vset__seg" role="radiogroup" aria-label="语音服务">
-        {opts.map((o) => (
-          <button
-            key={o.id}
-            type="button" role="radio" aria-checked={value === o.id} className={value === o.id ? 'is-on' : ''}
-            onClick={() => { if (value !== o.id) onSave(o.id); }}
-          >
-            {o.label}
-          </button>
-        ))}
-        <span className={`cz-vset__seg-thumb${value === 'local' ? ' is-right' : ''}`} aria-hidden="true" />
-      </span>
-    </div>
-  );
-}
-
-function KeyRow({ hasKey, keyHint, onSave }: { hasKey: boolean; keyHint: string; onSave: (key: string) => Promise<void> }) {
-  const [editing, setEditing] = useState(false);
-  const [text, setText] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState('');
-  const input = useRef<HTMLInputElement>(null);
-  const showInput = editing || !hasKey;
-
-  const begin = () => {
-    setEditing(true);
-    setErr('');
-    window.setTimeout(() => input.current?.focus(), 0);
-  };
-  const cancel = () => { setEditing(false); setText(''); setErr(''); };
-  const commit = () => {
-    const v = text.trim();
-    if (!v) { if (hasKey) cancel(); return; }
-    setBusy(true);
-    setErr('');
-    onSave(v)
-      .then(() => { setText(''); setEditing(false); })
-      .catch((e) => setErr(errText(e) || '保存失败'))
-      .finally(() => setBusy(false));
-  };
-  const onKey = (e: KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'Enter') { e.preventDefault(); commit(); }
-    else if (e.key === 'Escape' && hasKey) { e.preventDefault(); cancel(); }
-  };
-
-  return (
-    <div className="cz-vset__block">
-      <div className="cz-vset__row">
-        <span className="cz-vset__label">API Key</span>
-        {hasKey && !editing && (
-          <span className="cz-sset__key" title={`已配置，末 4 位 ${keyHint}`}>
-            已配置 <span className="cz-sset__key-hint">····{keyHint}</span>
-          </span>
-        )}
-        {!hasKey && <span className="cz-sset__key is-none">未配置</span>}
-        {hasKey && (
-          <button type="button" className="cz-vset__btn is-ghost" onClick={editing ? cancel : begin}>
-            {editing ? '取消' : '更换'}
-          </button>
-        )}
-      </div>
-      {showInput && (
-        <div className="cz-vset__proxy">
-          <div className="cz-sset__keyedit">
-            <input
-              ref={input}
-              className={`cz-vset__input cz-sset__ellipsis${err ? ' is-invalid' : ''}`}
-              type="password"
-              value={text}
-              maxLength={1000}
-              placeholder={hasKey ? `留空则不修改（当前 …${keyHint}）` : '粘贴豆包语音 API Key'}
-              autoComplete="new-password"
-              spellCheck={false}
-              aria-label="API Key"
-              aria-invalid={!!err || undefined}
-              onChange={(e) => { setText(e.target.value); setErr(''); }}
-              onKeyDown={onKey}
-            />
-            <button type="button" className="cz-vset__btn is-need" onClick={commit} disabled={busy || !text.trim()}>
-              {busy ? '保存中…' : '保存'}
-            </button>
-          </div>
-          {err && <p className="cz-vset__note is-error">{err}</p>}
-        </div>
-      )}
-    </div>
-  );
-}
-
-function CloudRow({ status, hasKey }: { status: SpeechStatus | null; hasKey: boolean }) {
-  const cloud = status?.cloud ?? (hasKey ? null : 'no-key');
-  if (!cloud) return <p className="cz-sset__cloud"><span className="cz-sset__dot" aria-hidden="true" />读取云端状态…</p>;
-  if (cloud === 'ok') return <p className="cz-sset__cloud is-ok"><span className="cz-sset__dot" aria-hidden="true" />云端正常</p>;
-  if (cloud === 'no-key') return <p className="cz-sset__cloud"><span className="cz-sset__dot" aria-hidden="true" />未配置密钥，使用本机模型</p>;
-  const msg = status?.cloudError || '云端请求失败，已用本机模型';
-  return (
-    <p className="cz-sset__cloud is-error" title={msg}>
-      <span className="cz-sset__dot" aria-hidden="true" />
-      <span className="cz-sset__cloud-text">{msg}</span>
-    </p>
-  );
-}
-
-function VoiceRow({ label, value, defaultId, defaultName, placeholder, onSave }: {
-  label: string;
-  value: string;
-  defaultId: string;
-  defaultName: string;
-  placeholder: string;
-  onSave: (v: string) => void;
-}) {
-  const [custom, setCustom] = useState(value !== defaultId);
-  const [text, setText] = useState(value === defaultId ? '' : value);
-  useEffect(() => {
-    if (value !== defaultId) { setCustom(true); setText(value); }
-  }, [value, defaultId]);
-  const commit = () => {
-    const v = text.trim();
-    if (v && v !== value) onSave(v);
-  };
-  return (
-    <div className="cz-vset__block">
-      <div className="cz-vset__row">
-        <span className="cz-vset__label">{label}</span>
-        <span className="cz-sset__select">
-          <select
-            aria-label={label}
-            value={custom ? 'custom' : 'default'}
-            onChange={(e) => {
-              if (e.target.value === 'custom') { setCustom(true); return; }
-              setCustom(false);
-              if (value !== defaultId) onSave(defaultId);
-            }}
-          >
-            <option value="default">{defaultName}（默认）</option>
-            <option value="custom">自定义…</option>
-          </select>
-        </span>
-      </div>
-      {custom && (
-        <div className="cz-vset__proxy">
-          <input
-            className="cz-vset__input cz-sset__ellipsis"
-            placeholder={placeholder}
-            value={text}
-            spellCheck={false}
-            aria-label={`${label} ID`}
-            onChange={(e) => setText(e.target.value)}
-            onBlur={commit}
-            onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commit(); } }}
-          />
-        </div>
-      )}
-    </div>
-  );
-}
-
-function UsageRow({ notice }: { notice?: string }) {
-  return (
-    <div className="cz-vset__block">
-      <div className="cz-vset__row">
-        <span className="cz-vset__label">用量与计费</span>
-        <button type="button" className="cz-vset__btn is-ghost" onClick={() => window.dispatchEvent(new CustomEvent('cosyee:speech-usage'))}>
-          查看
-        </button>
-      </div>
-      {notice && <p className="cz-vset__note is-error cz-sset__err" title={notice}>{notice}</p>}
-    </div>
-  );
-}
-
-function EndSilenceRow({ value, onSave }: { value: number; onSave: (v: number) => void }) {
-  const [v, setV] = useState(value);
-  useEffect(() => setV(value), [value]);
-  const commit = () => { if (v !== value) onSave(v); };
-  const pct = ((v - 500) / 4500) * 100;
-  return (
-    <div className="cz-vset__row" title="通话时说完一句后再等多久才发给模型；这段时间里接着说会接到同一句后面">
-      <span className="cz-vset__label">说完后等待</span>
-      <span className="cz-sset__speed">
-        <input
-          type="range"
-          className="cz-sset__range"
-          min={500}
-          max={5000}
-          step={500}
-          value={v}
-          aria-label="说完后等待"
-          aria-valuetext={`${(v / 1000).toFixed(1)} 秒`}
-          style={{ '--cz-sset-pct': `${pct}%` } as CSSProperties}
-          onChange={(e) => setV(Number(e.target.value))}
-          onPointerUp={commit}
-          onKeyUp={commit}
-          onBlur={commit}
-        />
-        <span className="cz-sset__speed-val">{(v / 1000).toFixed(1)} 秒</span>
-      </span>
-    </div>
-  );
 }
 
 export function parsePronunciation(text: string): SpeechPronunciationRule[] {
@@ -348,134 +63,729 @@ export function parsePronunciation(text: string): SpeechPronunciationRule[] {
   return out;
 }
 
-const formatPronunciation = (rules: SpeechPronunciationRule[]) => rules.map((r) => `${r.word}=${r.say}`).join('\n');
+export function SpeechSection() {
+  const [open, toggleOpen] = useFoldOpen('speech');
+  const [settings, setSettings] = useState<SpeechSettingsView | null>(null);
+  const [status, setStatus] = useState<SpeechStatus | null>(null);
+  const [error, setError] = useState(false);
 
-function PronunciationRow({ value, onSave }: { value: SpeechPronunciationRule[]; onSave: (v: SpeechPronunciationRule[]) => void }) {
-  const joined = formatPronunciation(value);
-  const [text, setText] = useState(joined);
-  useEffect(() => setText(joined), [joined]);
-  const commit = () => {
-    const next = parsePronunciation(text);
-    const nextText = formatPronunciation(next);
-    setText(nextText);
-    if (nextText !== joined) onSave(next);
-  };
+  const [pickerSlot, setPickerSlot] = useState<VoiceSlot | null>(null);
+  const mainChipRef = useRef<HTMLButtonElement>(null);
+  const backupChipRef = useRef<HTMLButtonElement>(null);
+
+  const [preview, setPreview] = useState<PreviewState>({ key: null, phase: 'idle' });
+  const [previewErr, setPreviewErr] = useState('');
+
+  const { map: probeMap, recordResult } = useVoiceProbe(settings?.keyHint ?? '');
+
+  const pullStatus = useCallback(() => {
+    api.speechStatus().then(setStatus).catch(() => { /* 状态保持上次结果 */ });
+  }, []);
+
+  const pull = useCallback(() => {
+    api.speechSettings()
+      .then((s) => { setSettings(s); setError(false); })
+      .catch(() => setError(true));
+    pullStatus();
+  }, [pullStatus]);
+
+  // 挂载时读一次，收起时也有摘要；每次展开再刷新
+  useEffect(() => { pull(); }, [pull]);
+  useEffect(() => {
+    if (open) pull();
+    else {
+      setPickerSlot(null);
+      stopPreview();
+    }
+  }, [open, pull]);
+
+  useEffect(() => subscribePreview(setPreview), []);
+  useEffect(() => () => stopPreview(), []);
+
+  const save = useCallback((patch: SpeechSettingsPatch) => {
+    const { apiKey: _omit, ...visible } = patch;
+    setSettings((s) => (s ? { ...s, ...visible } : s));
+    return api.setSpeechSettings(patch)
+      .then((s) => { setSettings(s); pullStatus(); })
+      .catch((e) => { pull(); throw e; });
+  }, [pull, pullStatus]);
+
+  const saveQuiet = useCallback((patch: SpeechSettingsPatch) => {
+    save(patch).catch(() => { /* 已回滚 */ });
+  }, [save]);
+
+  const activeAnchor = pickerSlot === 'main' ? mainChipRef.current : pickerSlot === 'backup' ? backupChipRef.current : null;
+
   return (
-    <div className="cz-sset__hot">
-      <div className="cz-sset__hot-head">
-        <span className="cz-vset__label">发音词典</span>
-        <span className="cz-sset__hot-meta">每行：词=读法，仅 3.0</span>
-      </div>
-      <textarea
-        className="cz-vset__input cz-sset__textarea"
-        rows={2}
-        value={text}
-        spellCheck={false}
-        placeholder={'Cosyee=扣西\nnpm=N P M'}
-        aria-label="发音词典，每行：词=读法"
-        onChange={(e) => setText(e.target.value)}
-        onBlur={commit}
-      />
-    </div>
+    <Fold
+      title="语音"
+      icon="volume"
+      tone={foldTone(settings, status)}
+      extra={foldExtra(settings, status)}
+      open={open}
+      onToggle={toggleOpen}
+      className="cz-ctx__section--speech"
+    >
+      {!settings ? (
+        <p className="cz-sset__empty">{error ? '读取语音设置失败' : '读取中…'}</p>
+      ) : (
+        <div className="cz-sset">
+          <HeroCard
+            settings={settings}
+            status={status}
+            onProvider={(provider) => saveQuiet({ provider })}
+            onSaveKey={(apiKey) => save({ apiKey })}
+          />
+
+          <ReadingGroup
+            settings={settings}
+            status={status}
+            probeMap={probeMap}
+            pickerSlot={pickerSlot}
+            mainChipRef={mainChipRef}
+            backupChipRef={backupChipRef}
+            preview={preview}
+            previewErr={previewErr}
+            onTogglePicker={(slot) => setPickerSlot((cur) => (cur === slot ? null : slot))}
+            onSaveSpeed={(speed) => saveQuiet({ speed })}
+            onPreview={(engine, voice, speed) => {
+              if (preview.key === SECTION_PREVIEW_KEY && preview.phase !== 'idle') {
+                stopPreview();
+                return;
+              }
+              setPreviewErr('');
+              void previewVoice({ key: SECTION_PREVIEW_KEY, engine, voice, speed }).then((res) => {
+                const info = recordResult(engine, voice, res);
+                if (info.error) setPreviewErr(info.error);
+                pullStatus();
+              });
+            }}
+          />
+
+          <PronunciationGroup
+            value={settings.pronunciation}
+            onSave={(pronunciation) => saveQuiet({ pronunciation })}
+          />
+
+          <RecognitionGroup
+            endSilenceMs={settings.endSilenceMs}
+            hotwords={settings.hotwords}
+            defaultHotwords={settings.defaultHotwords}
+            onSaveSilence={(endSilenceMs) => saveQuiet({ endSilenceMs })}
+            onSaveHotwords={(hotwords) => saveQuiet({ hotwords })}
+          />
+
+          {pickerSlot && activeAnchor && (
+            <VoicePicker
+              key={pickerSlot}
+              slot={pickerSlot}
+              anchorEl={activeAnchor}
+              applied={pickerSlot === 'main' ? settings.voice3 : settings.voice}
+              appliedSpeed={settings.speed}
+              probeMap={probeMap}
+              onProbeResult={recordResult}
+              onApply={(id, speed) => {
+                if (pickerSlot === 'main') saveQuiet({ voice3: id, speed });
+                else saveQuiet({ voice: id, speed });
+              }}
+              onClose={() => setPickerSlot(null)}
+            />
+          )}
+        </div>
+      )}
+    </Fold>
   );
 }
 
-function SpeedRow({ value, onSave }: { value: number; onSave: (v: number) => void }) {
-  const [v, setV] = useState(value);
-  useEffect(() => setV(value), [value]);
-  const commit = () => { if (Math.abs(v - value) > 1e-6) onSave(v); };
-  const pct = ((v - 0.5) / 1.5) * 100;
-  return (
-    <div className="cz-vset__row">
-      <span className="cz-vset__label">语速</span>
-      <span className="cz-sset__speed">
-        <input
-          type="range"
-          className="cz-sset__range"
-          min={0.5}
-          max={2}
-          step={0.1}
-          value={v}
-          aria-label="语速"
-          aria-valuetext={`${v.toFixed(1)} 倍`}
-          style={{ '--cz-sset-pct': `${pct}%` } as CSSProperties}
-          onChange={(e) => setV(Math.round(Number(e.target.value) * 10) / 10)}
-          onPointerUp={commit}
-          onKeyUp={commit}
-          onBlur={commit}
-        />
-        <span className="cz-sset__speed-val">{v.toFixed(1)}×</span>
-      </span>
-    </div>
-  );
-}
-
-function PreviewRow({ onDone }: { onDone: () => void }) {
+/* ───── 1. 状态头（A2 薄玻璃卡） ───── */
+function HeroCard({ settings, status, onProvider, onSaveKey }: {
+  settings: SpeechSettingsView;
+  status: SpeechStatus | null;
+  onProvider: (v: SpeechProvider) => void;
+  onSaveKey: (apiKey: string) => Promise<void>;
+}) {
+  const [editingKey, setEditingKey] = useState(false);
+  const [keyText, setKeyText] = useState('');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
-  const run = () => {
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  const cloud = status?.cloud ?? (settings.hasKey ? null : 'no-key');
+  const isWarn = settings.provider === 'doubao' && (cloud === 'error' || cloud === 'no-key' || status?.engine === 'local');
+  const showKeyInput = editingKey || !settings.hasKey;
+
+  const beginEdit = () => {
+    setEditingKey(true);
+    setErr('');
+    window.setTimeout(() => inputRef.current?.focus(), 0);
+  };
+  const cancelEdit = () => {
+    setEditingKey(false);
+    setKeyText('');
+    setErr('');
+  };
+  const commitKey = () => {
+    const v = keyText.trim();
+    if (!v) {
+      if (settings.hasKey) cancelEdit();
+      return;
+    }
     setBusy(true);
     setErr('');
-    // speak 必须在点击手势里同步调用，音频元素才能解锁
-    speak(PREVIEW_KEY, PREVIEW_TEXT);
-    api.speechTest()
-      .then((r) => { if (!r.ok) setErr(r.error || '试听失败'); })
-      .catch((e) => setErr(errText(e) || '试听失败'))
-      .finally(() => { setBusy(false); onDone(); });
+    onSaveKey(v)
+      .then(() => { setKeyText(''); setEditingKey(false); })
+      .catch((e) => setErr(errText(e) || '保存失败'))
+      .finally(() => setBusy(false));
   };
+  const onKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Enter') { e.preventDefault(); commitKey(); }
+    else if (e.key === 'Escape' && settings.hasKey) { e.preventDefault(); cancelEdit(); }
+  };
+
+  const openUsage = () => window.dispatchEvent(new CustomEvent('cosyee:speech-usage'));
+
+  const providerOpts: { id: SpeechProvider; label: string }[] = [
+    { id: 'doubao', label: '豆包' },
+    { id: 'local', label: '本机' },
+  ];
+
+  const cloudErrorMsg = status?.cloudError || '云端请求失败，已用本机模型';
+
   return (
-    <div className="cz-vset__block">
-      <div className="cz-vset__row">
-        <span className="cz-vset__label cz-sset__hint">用当前音色和语速读一句</span>
-        <button type="button" className={`cz-vset__btn${busy ? ' is-busy' : ''}`} onClick={run} disabled={busy} aria-busy={busy || undefined}>
-          {busy ? <><span className="cz-sset__spin" aria-hidden="true" />试听</> : '试听'}
-        </button>
+    <div className={`cz-sset__hero${isWarn ? ' is-warn' : ''}`}>
+      <div className="cz-sset__hero-top">
+        <span className="cz-sset__hero-big">
+          {settings.provider === 'local'
+            ? '本机'
+            : status?.engine === 'tts2'
+              ? <>豆包 <em>2.0</em></>
+              : <>豆包 <em>3.0</em></>}
+        </span>
+        <span className="cz-sset__seg" role="radiogroup" aria-label="语音服务">
+          {providerOpts.map((o) => (
+            <button
+              key={o.id}
+              type="button"
+              role="radio"
+              aria-checked={settings.provider === o.id}
+              className={settings.provider === o.id ? 'is-on' : ''}
+              onClick={() => { if (settings.provider !== o.id) onProvider(o.id); }}
+            >
+              {o.label}
+            </button>
+          ))}
+        </span>
       </div>
-      {err && <p className="cz-vset__note is-error cz-sset__err" title={err}>{err}</p>}
+
+      {cloud === 'error' ? (
+        <>
+          <p className="cz-sset__cloud-err" title={cloudErrorMsg}>
+            <span className="cz-sset__dot is-warn" aria-hidden="true" />
+            <span className="cz-sset__cloud-text">{cloudErrorMsg}</span>
+          </p>
+          <div className="cz-sset__hero-meta">
+            {settings.hasKey && (
+              <>
+                <span className="cz-sset__mono" title={`已配置，末 4 位 ${settings.keyHint}`}>····{settings.keyHint}</span>
+                <button type="button" className="cz-sset__link" onClick={editingKey ? cancelEdit : beginEdit}>
+                  {editingKey ? '取消' : '更换'}
+                </button>
+              </>
+            )}
+            <button type="button" className="cz-sset__link cz-sset__usage-link" onClick={openUsage}>
+              用量<Icon name="chevron-right" size={12} />
+            </button>
+          </div>
+        </>
+      ) : (
+        <div className="cz-sset__hero-meta">
+          <span
+            className={`cz-sset__dot${cloud === 'ok' ? ' is-ok' : cloud === 'no-key' ? ' is-warn' : ''}`}
+            aria-hidden="true"
+          />
+          <span>
+            {!cloud ? '读取云端状态…' : cloud === 'ok' ? '云端正常' : '未配置密钥，使用本机模型'}
+          </span>
+          {settings.hasKey && (
+            <>
+              <span className="cz-sset__sep" aria-hidden="true">·</span>
+              <span className="cz-sset__mono" title={`已配置，末 4 位 ${settings.keyHint}`}>····{settings.keyHint}</span>
+              <button type="button" className="cz-sset__link" onClick={editingKey ? cancelEdit : beginEdit}>
+                {editingKey ? '取消' : '更换'}
+              </button>
+            </>
+          )}
+          <button type="button" className="cz-sset__link cz-sset__usage-link" onClick={openUsage}>
+            用量<Icon name="chevron-right" size={12} />
+          </button>
+        </div>
+      )}
+
+      {status?.quotaNotice && (
+        <p className="cz-sset__notice" title={status.quotaNotice}>{status.quotaNotice}</p>
+      )}
+
+      {showKeyInput && (
+        <div className="cz-sset__keybox">
+          <div className="cz-sset__keyedit">
+            <input
+              ref={inputRef}
+              className={`cz-sset__keyinput${err ? ' is-invalid' : ''}`}
+              type="password"
+              value={keyText}
+              maxLength={1000}
+              placeholder={settings.hasKey ? `留空则不修改（当前 …${settings.keyHint}）` : '粘贴豆包语音 API Key'}
+              autoComplete="new-password"
+              spellCheck={false}
+              aria-label="API Key"
+              aria-invalid={!!err || undefined}
+              onChange={(e) => { setKeyText(e.target.value); setErr(''); }}
+              onKeyDown={onKeyDown}
+            />
+            <button
+              type="button"
+              className="cz-sset__btn is-primary"
+              onClick={commitKey}
+              disabled={busy || !keyText.trim()}
+            >
+              {busy ? '保存中…' : '保存'}
+            </button>
+          </div>
+          {err && <p className="cz-sset__notice">{err}</p>}
+        </div>
+      )}
     </div>
   );
 }
 
-function normHotwords(text: string): string[] {
-  const out: string[] = [];
-  for (const line of text.split(/\r?\n/)) {
-    const w = line.trim();
-    if (w && !out.includes(w)) out.push(w);
-  }
-  return out;
+/* ───── 2. 朗读（主/备音色芯片 + 语速滑块 + 试听） ───── */
+function ReadingGroup({
+  settings,
+  status,
+  probeMap,
+  pickerSlot,
+  mainChipRef,
+  backupChipRef,
+  preview,
+  previewErr,
+  onTogglePicker,
+  onSaveSpeed,
+  onPreview,
+}: {
+  settings: SpeechSettingsView;
+  status: SpeechStatus | null;
+  probeMap: Record<string, string>;
+  pickerSlot: VoiceSlot | null;
+  mainChipRef: React.RefObject<HTMLButtonElement>;
+  backupChipRef: React.RefObject<HTMLButtonElement>;
+  preview: PreviewState;
+  previewErr: string;
+  onTogglePicker: (slot: VoiceSlot) => void;
+  onSaveSpeed: (speed: number) => void;
+  onPreview: (engine: VoiceProbeEngine, voice: string, speed: number) => void;
+}) {
+  const [speedDraft, setSpeedDraft] = useState(settings.speed);
+  useEffect(() => setSpeedDraft(settings.speed), [settings.speed]);
+
+  const commitSpeed = () => {
+    if (Math.abs(speedDraft - settings.speed) > 1e-6) onSaveSpeed(speedDraft);
+  };
+
+  const mainInfo = findSpeechVoice('tts3', settings.voice3);
+  const backupInfo = findSpeechVoice('tts2', settings.voice);
+  const mainProbe = probeMap[probeKey('tts3', settings.voice3)];
+  const backupProbe = probeMap[probeKey('tts2', settings.voice)];
+  const mainUnavail = mainProbe === 'denied' || mainProbe === 'not-found';
+  const backupUnavail = backupProbe === 'denied' || backupProbe === 'not-found';
+
+  const previewEngine: VoiceProbeEngine = status?.engine === 'tts2' ? 'tts2' : 'tts3';
+  const previewVoiceId = previewEngine === 'tts2' ? settings.voice : settings.voice3;
+  const isPlaying = preview.key === SECTION_PREVIEW_KEY && preview.phase === 'playing';
+  const isLoading = preview.key === SECTION_PREVIEW_KEY && preview.phase === 'loading';
+  const pct = ((speedDraft - 0.5) / 1.5) * 100;
+
+  return (
+    <section className="cz-sset__group">
+      <h4 className="cz-sset__label">朗读</h4>
+      <div className="cz-sset__voices">
+        <button
+          ref={mainChipRef}
+          type="button"
+          className={`cz-sset__chip is-on${pickerSlot === 'main' ? ' is-active' : ''}`}
+          aria-expanded={pickerSlot === 'main'}
+          aria-haspopup="dialog"
+          title={mainInfo ? `主音色（豆包 3.0）：${mainInfo.name}` : `主音色（豆包 3.0）：${settings.voice3}`}
+          onClick={() => onTogglePicker('main')}
+        >
+          <span className={`cz-sset__dot ${mainUnavail ? 'is-warn' : 'is-ok'}`} aria-hidden="true" />
+          <span className="cz-sset__chip-tag">主</span>
+          <span className="cz-sset__chip-name">{mainInfo?.name ?? '自定义'}</span>
+          <Icon name="chevron-down" size={12} />
+        </button>
+
+        <button
+          ref={backupChipRef}
+          type="button"
+          className={`cz-sset__chip is-on${pickerSlot === 'backup' ? ' is-active' : ''}`}
+          aria-expanded={pickerSlot === 'backup'}
+          aria-haspopup="dialog"
+          title={backupInfo ? `备用音色（豆包 2.0）：${backupInfo.name}` : `备用音色（豆包 2.0）：${settings.voice}`}
+          onClick={() => onTogglePicker('backup')}
+        >
+          {backupUnavail && <span className="cz-sset__dot is-warn" aria-hidden="true" />}
+          <span className="cz-sset__chip-tag">备</span>
+          <span className="cz-sset__chip-dim">{backupInfo?.name ?? '自定义'}</span>
+          <Icon name="chevron-down" size={12} />
+        </button>
+      </div>
+
+      <div className="cz-sset__row">
+        <span className="cz-sset__row-label">语速</span>
+        <span className="cz-sset__range">
+          <input
+            type="range"
+            min={0.5}
+            max={2}
+            step={0.1}
+            value={speedDraft}
+            aria-label="语速"
+            aria-valuetext={`${speedDraft.toFixed(1)} 倍`}
+            style={{ '--cz-sset-pct': `${pct}%` } as CSSProperties}
+            onChange={(e) => setSpeedDraft(Math.round(Number(e.target.value) * 10) / 10)}
+            onPointerUp={commitSpeed}
+            onKeyUp={commitSpeed}
+            onBlur={commitSpeed}
+          />
+          <span className="cz-sset__range-val">{speedDraft.toFixed(1)}×</span>
+        </span>
+        <button
+          type="button"
+          className="cz-sset__btn"
+          aria-label={isPlaying || isLoading ? '停止试听' : '试听当前音色和语速'}
+          onClick={() => onPreview(previewEngine, previewVoiceId, speedDraft)}
+        >
+          {isPlaying ? <PreviewBars /> : isLoading ? <span className="cz-sset__spin" aria-hidden="true" /> : <Icon name="play" size={11} />}
+          {isPlaying ? '停止' : '试听'}
+        </button>
+      </div>
+      {previewErr && <p className="cz-sset__err" title={previewErr}>{previewErr}</p>}
+    </section>
+  );
 }
 
-function HotwordsRow({ value, defaults, onSave }: { value: string[]; defaults: string[]; onSave: (v: string[]) => void }) {
-  const [text, setText] = useState(value.join('\n'));
-  const joined = value.join('\n');
-  useEffect(() => setText(joined), [joined]);
-  const commit = () => {
-    const next = normHotwords(text);
-    setText(next.join('\n'));
-    if (next.join('\n') !== joined) onSave(next);
+/* ───── 3. 发音词典（芯片原地编辑 + 添加 + 删除） ───── */
+function PronunciationGroup({ value, onSave }: {
+  value: SpeechPronunciationRule[];
+  onSave: (v: SpeechPronunciationRule[]) => void;
+}) {
+  // editingIdx: >= 0 编辑现有索引，-1 新增，null 未编辑
+  const [editingIdx, setEditingIdx] = useState<number | null>(null);
+  const [word, setWord] = useState('');
+  const [say, setSay] = useState('');
+  const [err, setErr] = useState('');
+
+  const startEdit = (idx: number) => {
+    const r = value[idx];
+    if (!r) return;
+    setEditingIdx(idx);
+    setWord(r.word);
+    setSay(r.say);
+    setErr('');
   };
-  const builtin = defaults.join('，');
-  return (
-    <div className="cz-sset__hot">
-      <div className="cz-sset__hot-head">
-        <span className="cz-vset__label">热词</span>
-        <span className="cz-sset__hot-meta">每行一个</span>
-      </div>
-      <textarea
-        className="cz-vset__input cz-sset__textarea"
-        rows={3}
-        value={text}
+  const startAdd = () => {
+    setEditingIdx(-1);
+    setWord('');
+    setSay('');
+    setErr('');
+  };
+  const cancel = () => {
+    setEditingIdx(null);
+    setWord('');
+    setSay('');
+    setErr('');
+  };
+
+  const removeAt = (idx: number) => {
+    const next = value.filter((_, i) => i !== idx);
+    onSave(next);
+    if (editingIdx === idx) cancel();
+  };
+
+  const commit = () => {
+    if (editingIdx === null) return;
+    const w = word.trim();
+    const s = say.trim();
+
+    if (!w) {
+      if (editingIdx >= 0) {
+        onSave(value.filter((_, i) => i !== editingIdx));
+      }
+      cancel();
+      return;
+    }
+    if (w.includes('/')) {
+      setErr('原词不能包含 /');
+      return;
+    }
+    if (!s) {
+      cancel();
+      return;
+    }
+
+    const base = editingIdx >= 0 ? value.filter((_, i) => i !== editingIdx) : value.slice();
+    // 去重（同 parsePronunciation 规则：已存在同 word 则覆盖/跳过）
+    const dedup = base.filter((r) => r.word !== w);
+    const next = editingIdx >= 0
+      ? [...dedup.slice(0, editingIdx), { word: w, say: s }, ...dedup.slice(editingIdx)]
+      : [...dedup, { word: w, say: s }];
+    onSave(next);
+    cancel();
+  };
+
+  const onWrapBlur = (e: FocusEvent<HTMLSpanElement>) => {
+    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+    commit();
+  };
+
+  const onInputKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Enter') { e.preventDefault(); commit(); }
+    else if (e.key === 'Escape') { e.preventDefault(); cancel(); }
+  };
+
+  const renderInline = () => (
+    <span className="cz-sset__inline" onBlur={onWrapBlur}>
+      <input
+        type="text"
+        value={word}
+        placeholder="词"
+        aria-label="原词"
         spellCheck={false}
-        placeholder={'Cosyee\n项目里的专有名词'}
-        aria-label="识别热词，每行一个"
-        onChange={(e) => setText(e.target.value)}
-        onBlur={commit}
+        autoFocus
+        onChange={(e) => { setWord(e.target.value); setErr(''); }}
+        onKeyDown={onInputKeyDown}
       />
-      {builtin && (
-        <p className="cz-sset__builtin" title={`内置：${builtin}`}>
-          内置：{builtin}
-        </p>
-      )}
-    </div>
+      <span className="cz-sset__arrow" aria-hidden="true">→</span>
+      <input
+        type="text"
+        value={say}
+        placeholder="读法"
+        aria-label="读法"
+        spellCheck={false}
+        onChange={(e) => { setSay(e.target.value); setErr(''); }}
+        onKeyDown={onInputKeyDown}
+      />
+    </span>
+  );
+
+  return (
+    <section className="cz-sset__group">
+      <h4 className="cz-sset__label">
+        发音词典<span className="cz-sset__label-note">仅 3.0</span>
+      </h4>
+      <div className="cz-sset__chips">
+        {value.map((r, idx) =>
+          editingIdx === idx ? (
+            <span key={`edit-${idx}`} style={{ display: 'contents' }}>{renderInline()}</span>
+          ) : (
+            <span key={r.word} className="cz-sset__chip-item">
+              <button
+                type="button"
+                className="cz-sset__chip-body"
+                title={`编辑：${r.word} → ${r.say}`}
+                onClick={() => startEdit(idx)}
+              >
+                <span className="cz-sset__chip-name">{r.word}</span>
+                <span className="cz-sset__arrow" aria-hidden="true">→</span>
+                <span className="cz-sset__chip-dim">{r.say}</span>
+              </button>
+              <button
+                type="button"
+                className="cz-sset__chip-x"
+                aria-label={`删除 ${r.word}`}
+                onClick={() => removeAt(idx)}
+              >
+                <Icon name="close" size={11} />
+              </button>
+            </span>
+          ),
+        )}
+        {editingIdx === -1 ? (
+          renderInline()
+        ) : (
+          <button type="button" className="cz-sset__chip is-off" onClick={startAdd}>
+            <Icon name="plus" size={12} />添加
+          </button>
+        )}
+      </div>
+      {err && <p className="cz-sset__err">{err}</p>}
+    </section>
+  );
+}
+
+/* ───── 4. 识别（说完后等待 + 热词芯片 + 内置热词芯片） ───── */
+function RecognitionGroup({
+  endSilenceMs,
+  hotwords,
+  defaultHotwords,
+  onSaveSilence,
+  onSaveHotwords,
+}: {
+  endSilenceMs: number;
+  hotwords: string[];
+  defaultHotwords: string[];
+  onSaveSilence: (ms: number) => void;
+  onSaveHotwords: (words: string[]) => void;
+}) {
+  const [ms, setMs] = useState(endSilenceMs);
+  useEffect(() => setMs(endSilenceMs), [endSilenceMs]);
+
+  const [editingIdx, setEditingIdx] = useState<number | null>(null);
+  const [draft, setDraft] = useState('');
+
+  const commitSilence = () => {
+    if (ms !== endSilenceMs) onSaveSilence(ms);
+  };
+
+  const startEdit = (idx: number) => {
+    setEditingIdx(idx);
+    setDraft(hotwords[idx] ?? '');
+  };
+  const startAdd = () => {
+    setEditingIdx(-1);
+    setDraft('');
+  };
+  const cancel = () => {
+    setEditingIdx(null);
+    setDraft('');
+  };
+  const removeAt = (idx: number) => {
+    onSaveHotwords(hotwords.filter((_, i) => i !== idx));
+    if (editingIdx === idx) cancel();
+  };
+  const commitWord = () => {
+    if (editingIdx === null) return;
+    const w = draft.trim();
+    if (!w) {
+      if (editingIdx >= 0) onSaveHotwords(hotwords.filter((_, i) => i !== editingIdx));
+      cancel();
+      return;
+    }
+    const base = editingIdx >= 0 ? hotwords.filter((_, i) => i !== editingIdx) : hotwords.slice();
+    const dedup = base.filter((x) => x !== w);
+    const next = editingIdx >= 0
+      ? [...dedup.slice(0, editingIdx), w, ...dedup.slice(editingIdx)]
+      : [...dedup, w];
+    onSaveHotwords(next);
+    cancel();
+  };
+
+  const onWordKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Enter') { e.preventDefault(); commitWord(); }
+    else if (e.key === 'Escape') { e.preventDefault(); cancel(); }
+  };
+
+  const pct = ((ms - 500) / 4500) * 100;
+  const builtinList = defaultHotwords.join('，');
+
+  return (
+    <section className="cz-sset__group">
+      <h4 className="cz-sset__label">识别</h4>
+      <div
+        className="cz-sset__row"
+        title="通话时说完一句后再等多久才发给模型；这段时间里接着说会接到同一句后面"
+      >
+        <span className="cz-sset__row-label">说完后等待</span>
+        <span className="cz-sset__range">
+          <input
+            type="range"
+            min={500}
+            max={5000}
+            step={500}
+            value={ms}
+            aria-label="说完后等待"
+            aria-valuetext={`${(ms / 1000).toFixed(1)} 秒`}
+            style={{ '--cz-sset-pct': `${pct}%` } as CSSProperties}
+            onChange={(e) => setMs(Number(e.target.value))}
+            onPointerUp={commitSilence}
+            onKeyUp={commitSilence}
+            onBlur={commitSilence}
+          />
+          <span className="cz-sset__range-val is-sec">{(ms / 1000).toFixed(1)} 秒</span>
+        </span>
+      </div>
+
+      <div className="cz-sset__sublabel">热词</div>
+      <div className="cz-sset__chips">
+        {hotwords.map((w, idx) =>
+          editingIdx === idx ? (
+            <span key={`edit-${idx}`} className="cz-sset__inline">
+              <input
+                type="text"
+                className="is-wide"
+                value={draft}
+                placeholder="热词"
+                aria-label="编辑热词"
+                spellCheck={false}
+                autoFocus
+                onChange={(e) => setDraft(e.target.value)}
+                onBlur={commitWord}
+                onKeyDown={onWordKeyDown}
+              />
+            </span>
+          ) : (
+            <span key={w} className="cz-sset__chip-item">
+              <button
+                type="button"
+                className="cz-sset__chip-body"
+                title={`编辑热词：${w}`}
+                onClick={() => startEdit(idx)}
+              >
+                <span className="cz-sset__chip-name">{w}</span>
+              </button>
+              <button
+                type="button"
+                className="cz-sset__chip-x"
+                aria-label={`删除 ${w}`}
+                onClick={() => removeAt(idx)}
+              >
+                <Icon name="close" size={11} />
+              </button>
+            </span>
+          ),
+        )}
+
+        {editingIdx === -1 ? (
+          <span className="cz-sset__inline">
+            <input
+              type="text"
+              className="is-wide"
+              value={draft}
+              placeholder="输入热词"
+              aria-label="新增热词"
+              spellCheck={false}
+              autoFocus
+              onChange={(e) => setDraft(e.target.value)}
+              onBlur={commitWord}
+              onKeyDown={onWordKeyDown}
+            />
+          </span>
+        ) : (
+          <button type="button" className="cz-sset__chip is-off" onClick={startAdd}>
+            <Icon name="plus" size={12} />添加
+          </button>
+        )}
+
+        {defaultHotwords.length > 0 && (
+          <span
+            className="cz-sset__chip is-off is-readonly"
+            tabIndex={0}
+            title={`内置热词：${builtinList}`}
+            aria-label={`内置热词 ${defaultHotwords.length} 个：${builtinList}`}
+          >
+            内置 {defaultHotwords.length} 个
+          </span>
+        )}
+      </div>
+    </section>
   );
 }

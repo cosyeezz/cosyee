@@ -18,3 +18,4 @@ export * from './evolve.ts';
 export * from './tailnet.ts';
 export * from './transfer.ts';
 export * from './lockedTools.ts';
+export * from './speechVoices.ts';

@@ -13,6 +13,7 @@ import {
   type SpeechSettingsPatch,
   type SpeechSettingsView,
   type SpeechStatus,
+  type SpeechTestOptions,
   type SpeechTestResult,
   type SpeechTtsEngine,
   type SpeechUsageKind,
@@ -25,6 +26,7 @@ import { DEFAULT_HOTWORDS, doubaoConfigPath, doubaoKeyHint, readDoubaoConfig, wr
 import { DOUBAO_TTS_MAX_SEG, DoubaoError, DoubaoSpeech, type DoubaoWebSocketLike } from './doubao.js';
 import { DOUBAO3_TTS_MAX_SEG, Doubao3BidiTtsClient, Doubao3Speech } from './doubao3.js';
 import { LocalSpeech, MAX_STT_SECONDS, SpeechNotReady, type TranscriptSegment, resolveLocalTtsSpeed } from './local.js';
+import { hasPreviewOverride, runSpeechPreview } from './preview.js';
 import {
   attachTtsStream,
   type BidiTtsClientLike,
@@ -287,8 +289,22 @@ export class Speech {
     return this.getUsage();
   }
 
-  /** 用当前配置合成一句短文本校验（按 3.0 → 2.0 链路，不回退本机，用于设置页自检） */
-  async test(): Promise<SpeechTestResult> {
+  /** 用当前配置合成一句短文本校验（按 3.0 → 2.0 链路，不回退本机，用于设置页自检）；带 engine+voice 时走临时试听并返回 WAV */
+  async test(opts?: SpeechTestOptions): Promise<SpeechTestResult> {
+    if (hasPreviewOverride(opts)) {
+      return runSpeechPreview(
+        {
+          getSettings: () => this.settingsStore.get(),
+          getApiKey: () => this.getApiKey(),
+          doubao: this.doubao,
+          doubao3: this.doubao3,
+          usage: this.usage,
+          defaultText: TEST_SAMPLE_TEXT,
+        },
+        opts,
+      );
+    }
+
     const settings = this.settingsStore.get();
     if (settings.provider === 'doubao') {
       const apiKey = this.getApiKey();

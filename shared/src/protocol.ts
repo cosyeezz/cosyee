@@ -1958,6 +1958,15 @@ export interface SpeechSettingsPatch extends Partial<SpeechSettings> {
   apiKey?: string;
 }
 
+export type SpeechTestErrorCode = 'denied' | 'not-found' | 'key' | 'quota' | 'other';
+
+export interface SpeechTestOptions {
+  engine?: 'tts3' | 'tts2';
+  voice?: string;
+  speed?: number;
+  text?: string;
+}
+
 /** POST /api/speech/test 返回结果 */
 export interface SpeechTestResult {
   ok: boolean;
@@ -1965,6 +1974,9 @@ export interface SpeechTestResult {
   engine?: SpeechTtsEngine;
   logid?: string;
   error?: string;
+  code?: SpeechTestErrorCode;
+  /** data:audio/wav;base64,...，仅带覆盖参数时返回 */
+  audio?: string;
 }
 
 /** 单项（tts3 / tts2 / asr）的额度与用量汇总 */

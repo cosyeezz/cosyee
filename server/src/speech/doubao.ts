@@ -73,6 +73,30 @@ export function speedToSpeechRate(speed: number): number {
   return Math.max(-50, Math.min(100, Math.round((speed - 1.0) * 100)));
 }
 
+/** 尝试从非 2xx HTTP 响应体（单对象 JSON 或 NDJSON）里提取豆包错误码和消息 */
+function extractDoubaoHttpError(raw: string): { code: number; message: string } | null {
+  const tryLine = (s: string): { code: number; message: string } | null => {
+    const trimmed = s.trim();
+    if (!trimmed) return null;
+    try {
+      const obj = JSON.parse(trimmed) as Record<string, unknown>;
+      if (obj && typeof obj === 'object' && typeof obj.code === 'number' && obj.code !== 0) {
+        return { code: obj.code, message: typeof obj.message === 'string' ? obj.message : '' };
+      }
+    } catch {
+      // ignore non-JSON
+    }
+    return null;
+  };
+  const whole = tryLine(raw);
+  if (whole) return whole;
+  for (const line of raw.split(/\r?\n/)) {
+    const hit = tryLine(line);
+    if (hit) return hit;
+  }
+  return null;
+}
+
 /** 解析豆包单向流式 TTS 返回的按行 JSON（NDJSON），拼出原始 PCM 并校验结束帧 code=20000000 */
 export function parseTtsNdjson(raw: string, logid?: string): Buffer {
   const chunks: Buffer[] = [];
@@ -323,6 +347,14 @@ export class DoubaoSpeech {
     const logid = res.headers.get('x-tt-logid') ?? undefined;
     const rawText = await res.text();
     if (!res.ok) {
+      const parsed = extractDoubaoHttpError(rawText);
+      if (parsed) {
+        throw new DoubaoError(`豆包朗读失败 (${parsed.code}): ${parsed.message || '未知错误'}`, {
+          code: parsed.code,
+          httpStatus: res.status,
+          logid,
+        });
+      }
       throw new DoubaoError(`豆包朗读 HTTP ${res.status}: ${rawText.slice(0, 200)}`, {
         httpStatus: res.status,
         logid,
