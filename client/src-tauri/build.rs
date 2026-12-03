@@ -34,6 +34,8 @@ fn main() {
         "tailnet_unified_logout",
         "tailnet_unified_install",
         "tailnet_unified_peers",
+        "tailnet_unified_check",
+        "tailnet_unified_start",
         "tailnet_system_status",
         "tailnet_system_install",
         "tailnet_system_uninstall",

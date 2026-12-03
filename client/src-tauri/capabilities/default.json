@@ -37,6 +37,8 @@
     "allow-tailnet-unified-logout",
     "allow-tailnet-unified-install",
     "allow-tailnet-unified-peers",
+    "allow-tailnet-unified-check",
+    "allow-tailnet-unified-start",
     "allow-tailnet-system-status",
     "allow-tailnet-system-install",
     "allow-tailnet-system-uninstall",
