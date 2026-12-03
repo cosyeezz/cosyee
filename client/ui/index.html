@@ -278,7 +278,7 @@
     transition: translate .32s var(--spring);
   }
   .toggle input:checked { background: var(--accent); }
-  .toggle input:checked::after { translate: 14px 0; }
+  .toggle input:checked::after { translate: 14px 0; background: var(--on-accent); box-shadow: 0 1px 2px rgb(0 0 0 / .25); }
   .toggle input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
   /* ───── 添加服务器：按钮原位展开成表单，关闭时原路收回 ───── */
@@ -322,12 +322,14 @@
   .prefs { margin-top: 6px; display: flex; flex-direction: column; gap: 6px; }
   .pref-row {
     display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
-    padding: 4px 2px; font-size: 13px; color: var(--text-2);
+    padding: 4px 0; font-size: 13px; color: var(--text-2);
   }
   .pref-row[hidden] { display: none; }
   .pref-lbl { flex: 0 0 auto; }
   .pref-ctl { flex: 0 1 auto; min-width: 0; }
-  .pref-ctl .seg { height: 32px; }
+  /* 选项按文字宽度分配，换行到整行时多余宽度均分，窄屏不截断「总是关闭 Tailscale」 */
+  .pref-ctl .seg { height: 32px; grid-auto-columns: auto; }
+  @media (max-width: 520px) { .pref-ctl { flex: 1 1 100%; } }
   .pref-ctl .seg button { height: 26px; padding: 0 10px; font-size: 12px; }
 
   /* ───── 关闭主窗口确认弹窗 ───── */
@@ -647,7 +649,7 @@
     transition: translate .28s var(--spring);
   }
   .comp-sw input:checked { background: var(--accent); }
-  .comp-sw input:checked::after { translate: 13px 0; }
+  .comp-sw input:checked::after { translate: 13px 0; background: var(--on-accent); }
   .comp-sw input:disabled { opacity: .45; cursor: default; }
   .comp-sw input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   /* 工具档位：与开关同高同圆角的分段选择，选中段即开关的激活色 */
@@ -713,7 +715,7 @@
   footer p { margin: 0; }
   .foot-ver {
     display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
-    margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--border);
+    margin-top: 6px;
   }
   .foot-ver-left { display: inline-flex; align-items: center; gap: 8px; font-variant-numeric: tabular-nums; }
   .foot-ver-right { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -961,12 +963,13 @@
     background: #fff; transition: translate .25s var(--spring);
   }
   .mg-row input[type=checkbox][role=switch]:checked { background: var(--accent); }
-  .mg-row input[type=checkbox][role=switch]:checked::after { translate: 14px 0; }
+  .mg-row input[type=checkbox][role=switch]:checked::after { translate: 14px 0; background: var(--on-accent); }
   .mg-row input[type=checkbox][role=switch]:disabled { opacity: .45; cursor: default; }
 
   /* ───── 组件 · 分组清单（方向 1） ───── */
   .groups { padding: 6px; }
   .grp { border-radius: 10px; }
+  .grp > .fold-hd { padding-right: 12px; }
   .grp + .grp { margin-top: 2px; }
   .fold-hd {
     display: flex; align-items: center; gap: 12px; padding: 10px 10px; border-radius: 10px;
@@ -985,12 +988,21 @@
   }
   .grp > .fold > div, .ts-peers > .fold > div { overflow: hidden; min-height: 0; }
   .grp.open > .fold, .ts-peers.open > .fold { grid-template-rows: 1fr; }
-  .gico { width: 26px; height: 26px; border-radius: 8px; display: grid; place-items: center; flex: none; color: #fff; }
-  .gico svg { width: 15px; height: 15px; }
-  .g-a { background: linear-gradient(180deg, #7a6ff0, #5b50d6); }
-  .g-r { background: linear-gradient(180deg, #3fb6a8, #23917f); }
-  .g-c { background: linear-gradient(180deg, #e0914a, #c06f2a); }
-  .g-p { background: linear-gradient(180deg, #5a9be8, #3a78c8); }
+  /* 分组图标：低饱和着色底 + 同色描边与图形，大面积保持中性 */
+  .gico {
+    width: 26px; height: 26px; border-radius: 8px; display: grid; place-items: center; flex: none; color: var(--gc);
+    background: linear-gradient(180deg, color-mix(in srgb, var(--gc) 20%, transparent), color-mix(in srgb, var(--gc) 11%, transparent));
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--gc) 26%, transparent), inset 0 1px 0 rgb(255 255 255 / .06);
+  }
+  .gico svg { width: 15px; height: 15px; stroke-width: 1.8; }
+  .g-a { --gc: #9d94ff; }
+  .g-r { --gc: #4fd1bf; }
+  .g-c { --gc: #f0a463; }
+  .g-p { --gc: #74adf2; }
+  :root[data-theme="light"] .g-a { --gc: #5b50d6; }
+  :root[data-theme="light"] .g-r { --gc: #12806f; }
+  :root[data-theme="light"] .g-c { --gc: #b55f18; }
+  :root[data-theme="light"] .g-p { --gc: #2f6dbd; }
   .gname { font-weight: 600; font-size: 13.5px; white-space: nowrap; }
   .gname small { color: var(--text-3); font-weight: 400; margin-left: 6px; font-size: 12px; }
   .gsum { flex: 1; min-width: 0; display: flex; gap: 6px; justify-content: flex-end; align-items: center; }
@@ -1000,11 +1012,15 @@
     background: var(--glass-fill); box-shadow: inset 0 1px 0 var(--glass-hi), inset 0 0 0 1px var(--glass-edge);
   }
   .groups .chip.dash, .parts .chip.dash { background: none; box-shadow: none; border: 1px dashed var(--border-strong); color: var(--text-3); }
-  .groups .chip.warn, .parts .chip.warn { color: var(--warn); }
+  .groups .chip.warn, .parts .chip.warn {
+    color: var(--warn); background: color-mix(in srgb, var(--warn) 10%, transparent);
+    box-shadow: inset 0 1px 0 var(--glass-hi), inset 0 0 0 1px color-mix(in srgb, var(--warn) 30%, transparent);
+  }
+  :root[data-theme="light"] .groups .chip.warn, :root[data-theme="light"] .parts .chip.warn { color: color-mix(in srgb, var(--warn) 78%, #000); }
   .parts .part-chip { cursor: pointer; font-family: var(--font-sans); transition: background .15s, border-color .15s, color .15s; }
   .parts .part-chip:hover { color: var(--text); }
   .parts .part-chip.sel { color: var(--text); box-shadow: inset 0 1px 0 var(--glass-hi), inset 0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent); }
-  .minibar { display: flex; width: 64px; height: 4px; border-radius: 2px; overflow: hidden; background: var(--border); gap: 1px; flex: none; }
+  .minibar { display: flex; width: 64px; height: 4px; border-radius: 2px; overflow: hidden; background: color-mix(in srgb, var(--text) 10%, transparent); gap: 1px; flex: none; }
   .minibar i { display: block; height: 100%; }
   .minibar .a { background: var(--ok); }
   .minibar .b { background: var(--warn); }
@@ -1048,12 +1064,12 @@
   .ts-dots i.o { opacity: 1; background: var(--text); }
   .ts-top .info { flex: 1; min-width: 0; }
   .ts-top .nm { display: flex; align-items: center; gap: 8px; font-weight: 600; line-height: 1.35; flex-wrap: wrap; }
-  .ts-top .st { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-3); font-weight: 400; }
+  .ts-top .st { display: inline-flex; align-items: center; gap: 6px; padding: 0; font-size: 12px; color: var(--text-3); font-weight: 400; }
   .ts-top .url { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; color: var(--text-3); font: 12px/1.5 var(--font-mono); margin-top: 2px; min-width: 0; }
   .ts-ver { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .ts-check-btn {
     flex: none; padding: 0 5px; border: 0; border-radius: 6px; background: none;
-    font: 12px/1.5 var(--font-sans); color: var(--text-3); cursor: pointer;
+    font: 12px/1.5 var(--font-sans); color: var(--text-2); cursor: pointer;
     transition: color .15s, background-color .15s;
   }
   .ts-check-btn:hover:not(:disabled) { color: var(--text); background: var(--bg-hover); }
@@ -1085,7 +1101,7 @@
     background: var(--bg-hover); color: var(--text-2); box-shadow: 0 0 0 2px var(--bg-elev);
   }
   .stack span:first-child { margin-left: 0; }
-  .peer-list { padding-bottom: 8px; }
+  .peer-list::after { content: ''; display: block; height: 8px; }
   .peer { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 0 14px; font-size: 13px; }
   .peer .pn { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 8px; overflow: hidden; }
   .peer .pn b { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1577,6 +1593,16 @@
             blocked: mode === 'sys-official',
             tsnetActive: !sysOn, retiredNodes: sysOn ? ['cosyee-desktop-old'] : [], busy: false,
           };
+        }
+        if (cmd === 'get_close_pref') return 'keep';
+        if (cmd === 'set_close_pref') return args && args.pref;
+        if (cmd === 'components_summary') {
+          return { offline: false, groups: {
+            'agent-cli': { total: 7, installed: 4, updates: 2, running: 0 },
+            'runtime': { total: 2, installed: 1, updates: 0, running: 0 },
+            'cli-tool': { total: 3, installed: null, updates: null, running: 0 },
+            'pack': { total: 2, installed: 0, updates: 0, running: 0 },
+          } };
         }
         throw { kind: 'offline', error: 'mock 模式下未启用该命令：' + cmd };
       };

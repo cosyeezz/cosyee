@@ -981,7 +981,9 @@
     gs.countEl.textContent = s && typeof s.total === 'number' ? String(s.total) : '';
     var html = '';
     if (!s || s.installed === null || s.installed === undefined) {
+      // 未检查：保留空进度轨，芯片列与其它分组对齐
       html = '<span class="chip dash">—</span>';
+      if (s && s.total > 0) html += '<span class="minibar"></span>';
     } else {
       var total = s.total || 0;
       var inst = s.installed || 0;
