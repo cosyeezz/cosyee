@@ -1,5 +1,5 @@
 <!-- section: reason-tokens -->
-this delegate has used more than {{LIMIT}} tokens
+this delegate's context has grown past {{LIMIT}} tokens
 <!-- section: reason-time -->
 this delegate has been running for more than {{DURATION}}
 <!-- section: current-tool -->

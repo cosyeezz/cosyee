@@ -1,5 +1,5 @@
 {
-  "delegate": { "warnAfterMs": 600000, "warnTokens": 500000, "maxJobMs": 7200000 },
+  "delegate": { "warnAfterMs": 600000, "warnTokens": 300000, "maxJobMs": 7200000 },
   "monitor": { "slowCallMs": 300000, "severeCallMs": 600000, "repeatCount": 3, "longContextTokens": 300000, "longJobMs": 1200000 },
   "issues": { "threshold": 5, "archiveDays": 30 }
 }

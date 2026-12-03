@@ -251,7 +251,7 @@ const GUIDANCE_DEFAULT = [
 
 const PROGRESS_DEFAULT = [
   '<!-- section: reason-tokens -->',
-  'this delegate has used more than {{LIMIT}} tokens',
+  "this delegate's context has grown past {{LIMIT}} tokens",
   '<!-- section: reason-time -->',
   'this delegate has been running for more than {{DURATION}}',
   '<!-- section: current-tool -->',
@@ -262,7 +262,7 @@ const PROGRESS_DEFAULT = [
 ].join('\n');
 
 const CONFIG_DEFAULT: EvolveConfig = {
-  delegate: { warnAfterMs: 600_000, warnTokens: 500_000, maxJobMs: 7_200_000 },
+  delegate: { warnAfterMs: 600_000, warnTokens: 300_000, maxJobMs: 7_200_000 },
   monitor: { slowCallMs: 300_000, severeCallMs: 600_000, repeatCount: 3, longContextTokens: 300_000, longJobMs: 1_200_000 },
   issues: { threshold: 5, archiveDays: 30 },
 };

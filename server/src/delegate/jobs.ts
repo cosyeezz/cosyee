@@ -251,8 +251,8 @@ export interface DelegateProgressNotice {
   toolUseId: string;
   description: string;
   kind: DelegateWarnKind;
-  /** 本次运行累计 token；后端不报 token 时缺省 */
-  tokens?: number;
+  /** 最近一次请求的上下文占用；后端不报 token 时缺省 */
+  contextTokens?: number;
   elapsedMs: number;
   /** 给主代理看的完整文本 */
   text: string;
@@ -290,7 +290,7 @@ export function formatProgressText(
     `tool_use_id: ${n.toolUseId}`,
     'status: running',
     `description: ${n.description.replace(/\s+/g, ' ').trim()}`,
-    `tokens_used: ${n.tokens ?? 'unknown'}`,
+    `context_tokens: ${n.contextTokens ?? 'unknown'}`,
     `elapsed_ms: ${n.elapsedMs}`,
     ...lines,
     `</${DELEGATE_NOTIFICATION_TAG}>`,
@@ -764,6 +764,8 @@ interface Job {
   usagePoints: Map<string, UsagePoint>;
   /** usagePoints 的合计；还没有任何 token 数据时为 null */
   usageSum: TokenSplit | null;
+  /** 本次运行最近一次请求的上下文占用（contextTokensOf）；还没有数据时为 undefined */
+  lastContextTokens: number | undefined;
   /** 本次运行已经提醒过的阈值档 */
   warned: Set<DelegateWarnKind>;
   /** 拿到工作区名额、开始运行的时间 */
@@ -1413,6 +1415,7 @@ export class DelegateJobs {
         totalTokens: undefined,
         usagePoints: new Map(),
         usageSum: null,
+        lastContextTokens: undefined,
         warned: new Set(),
         runningSince: pj.startedAt,
         warnTimer: null,
@@ -1960,6 +1963,7 @@ export class DelegateJobs {
       totalTokens: undefined,
       usagePoints: new Map(),
       usageSum: null,
+      lastContextTokens: undefined,
       warned: new Set(),
       runningSince: this.now(),
       warnTimer: null,
@@ -2041,6 +2045,7 @@ export class DelegateJobs {
     job.totalTokens = undefined;
     job.usagePoints = new Map();
     job.usageSum = null;
+    job.lastContextTokens = undefined;
     job.warned = new Set();
     job.runningSince = job.startedAt;
     delete job.fallbackNote;
@@ -2228,13 +2233,13 @@ export class DelegateJobs {
     if (!this.o.onProgress || this.disposed || this.closing || !job.background || job.warned.has(kind)) return;
     job.warned.add(kind);
     const now = this.now();
-    const tokens = job.usageSum ? splitSum(job.usageSum) : job.totalTokens;
+    const contextTokens = job.lastContextTokens;
     const n: Omit<DelegateProgressNotice, 'text'> = {
       conversationId: job.conversationId,
       toolUseId: job.toolUseId,
       description: job.description,
       kind,
-      ...(tokens !== undefined ? { tokens } : {}),
+      ...(contextTokens !== undefined ? { contextTokens } : {}),
       elapsedMs: Math.max(0, now - job.runningSince),
     };
     const running = this.o.monitor?.runningFor(job.gen.jobId);
@@ -2855,6 +2860,7 @@ export class DelegateJobs {
                 this.addUsage(job, point);
                 const ctxTokens = contextTokensOf(point);
                 if (ctxTokens !== undefined) {
+                  job.lastContextTokens = ctxTokens;
                   if (gen.peakContextTokens === undefined || ctxTokens > gen.peakContextTokens) {
                     gen.peakContextTokens = ctxTokens;
                   }
@@ -2862,7 +2868,7 @@ export class DelegateJobs {
                     this.reportLongRun(job, gen, 'long_context', ctxTokens);
                   }
                 }
-                if (this.live(job, gen) && job.usageSum && splitSum(job.usageSum) > this.warnTokens) this.warn(job, 'tokens');
+                if (this.live(job, gen) && job.lastContextTokens !== undefined && job.lastContextTokens > this.warnTokens) this.warn(job, 'tokens');
               }
               // 前端事件逻辑严格保持原有条件（有 progress 且当前代存活）
               if (!progress || !this.live(job, gen)) return;

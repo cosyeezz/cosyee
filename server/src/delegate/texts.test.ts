@@ -296,7 +296,7 @@ describe('config.json', () => {
       }),
     );
     expect(evolveConfig()).toEqual({
-      delegate: { warnAfterMs: 120_000, warnTokens: 500_000, maxJobMs: 7_200_000 },
+      delegate: { warnAfterMs: 120_000, warnTokens: 300_000, maxJobMs: 7_200_000 },
       monitor: { slowCallMs: 60_000, severeCallMs: 90_000, repeatCount: 3, longContextTokens: 300_000, longJobMs: 120_000 },
       issues: { threshold: 5, archiveDays: 14 },
     });
@@ -351,7 +351,7 @@ describe('进度提醒', () => {
     'tool_use_id: toolu_1',
     'status: running',
     'description: a b',
-    'tokens_used: unknown',
+    'context_tokens: unknown',
     'elapsed_ms: 700000',
     `Progress reminder: ${reason}. It is still running and has not been interrupted, so there is no result yet. ` +
       'If it needs a change of course, send instructions with delegate_send or stop it with delegate_stop (use the conversation_id above); ' +
@@ -362,7 +362,7 @@ describe('进度提醒', () => {
   it('不传 current 时与改动前一致', () => {
     expect(formatProgressText(n, 600_000).split('\n')).toEqual(lines('this delegate has been running for more than 10 minutes'));
     expect(formatProgressText(n, 20).split('\n')).toEqual(lines('this delegate has been running for more than 20 ms'));
-    expect(formatProgressText({ ...n, kind: 'tokens' }, 500_000).split('\n')).toEqual(lines('this delegate has used more than 500000 tokens'));
+    expect(formatProgressText({ ...n, kind: 'tokens' }, 300_000).split('\n')).toEqual(lines("this delegate's context has grown past 300000 tokens"));
   });
 
   it('传 current 时多一行当前命令与已运行时长；命令压成一行且不能闭合通知标签', () => {

@@ -724,7 +724,7 @@ describe('DelegateJobs 用量页脚与进度提醒', () => {
     expect(await call(jobs)).toContain('<usage>tool_uses: 1\nduration_ms: 0</usage>');
   });
 
-  it('token 阈值与时间阈值各只提醒一次，不打断任务；续跑重新计', async () => {
+  it('token 阈值按最近一次请求的上下文计，与时间阈值各只提醒一次，不打断任务；续跑重新计', async () => {
     const notices: DelegateProgressNotice[] = [];
     const finished: DelegateNotification[] = [];
     let finish!: () => void;
@@ -743,21 +743,22 @@ describe('DelegateJobs 用量页脚与进度提醒', () => {
     });
     await call(jobs, true);
     for (let i = 0; i < 400 && !opts; i++) await wait(5);
-    // 同 id 重发不重复累计
     opts.onUsage?.(pt('a', { input: 900 }), null);
     opts.onUsage?.(pt('a', { input: 900 }), null);
     expect(notices.filter((n) => n.kind === 'tokens')).toHaveLength(0);
+    // 上下文只有 200：按累计口径（1101）会越线，按单次上下文不越线
     opts.onUsage?.(pt('b', { read: 200, output: 1 }), null);
+    expect(notices.filter((n) => n.kind === 'tokens')).toHaveLength(0);
     opts.onUsage?.(pt('c', { input: 5000 }), null);
     for (let i = 0; i < 400 && notices.length < 2; i++) await wait(5);
     await wait(60);
     expect(notices.map((n) => n.kind).sort()).toEqual(['time', 'tokens']);
     const cid = jobs.list()[0]!.conversationId;
     const byTokens = notices.find((n) => n.kind === 'tokens')!;
-    expect(byTokens).toMatchObject({ conversationId: cid, toolUseId: 'toolu_u', description: '查 日志', tokens: 1101 });
+    expect(byTokens).toMatchObject({ conversationId: cid, toolUseId: 'toolu_u', description: '查 日志', contextTokens: 5000 });
     expect(byTokens.text).toContain(`conversation_id: ${cid}`);
     expect(byTokens.text).toContain('description: 查 日志');
-    expect(byTokens.text).toContain('tokens_used: 1101');
+    expect(byTokens.text).toContain('context_tokens: 5000');
     expect(byTokens.text).toMatch(/elapsed_ms: \d+/);
     expect(byTokens.text).toContain('delegate_send');
     expect(byTokens.text).toContain('delegate_stop');
@@ -778,8 +779,8 @@ describe('DelegateJobs 用量页脚与进度提醒', () => {
     await jobs.callTool('delegate_send', { conversation_id: cid, message: 'more' }, ctx, 'toolu_u2', new AbortController().signal);
     for (let i = 0; i < 400 && !notices.length; i++) await wait(5);
     expect(notices.map((n) => n.kind)).toEqual(['time']);
-    expect(notices[0]!.tokens).toBeUndefined();
-    expect(notices[0]!.text).toContain('tokens_used: unknown');
+    expect(notices[0]!.contextTokens).toBeUndefined();
+    expect(notices[0]!.text).toContain('context_tokens: unknown');
     finish();
   });
 
