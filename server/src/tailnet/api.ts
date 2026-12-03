@@ -50,6 +50,14 @@ export interface TailnetApiDevice {
   tags: string[];
 }
 
+export interface TailnetCredVerifyResult {
+  cred: TailnetCredInfo;
+  verify: {
+    devices: { ok: boolean; count?: number; error?: string };
+    authKey: { ok: boolean; error?: string };
+  };
+}
+
 export class TailnetApiError extends Error {
   constructor(
     readonly status: number,
@@ -315,6 +323,64 @@ export class TailnetApi {
     this.tokenCache = { clientId, token, expiresAt };
     this.tokenInFlight = null;
     return this.getCredInfo();
+  }
+
+  /** 保存 OAuth 凭据并验证设备列表（devices:core）与临时 auth key（auth_keys + tagOwners），绝不返回 secret 或 key 本体 */
+  async saveAndVerifyCred(input: TailnetCredInput, nodes?: TailnetNodes): Promise<TailnetCredVerifyResult> {
+    const rawSecret = typeof input.clientSecret === 'string' ? input.clientSecret.trim() : '';
+    const redact = (msg: string): string => (rawSecret ? msg.split(rawSecret).join('[REDACTED]') : msg);
+
+    let cred: TailnetCredInfo;
+    try {
+      cred = await this.saveCred(input);
+    } catch (e) {
+      if (e instanceof TailnetApiError) {
+        throw new TailnetApiError(e.status, e.code, redact(e.message));
+      }
+      throw e;
+    }
+
+    let devices: { ok: boolean; count?: number; error?: string };
+    try {
+      const list = await this.mergedDevices(nodes, true);
+      devices = { ok: true, count: list.devices.length };
+    } catch (e) {
+      let msg: string;
+      if (e instanceof TailnetApiError && e.code === 'insufficient_scope') {
+        msg = '缺少 devices:core 权限（请在 Tailscale 后台为该 OAuth 客户端勾选 Devices → Core 的 Write 权限）';
+      } else {
+        msg = e instanceof Error ? e.message : String(e);
+      }
+      devices = { ok: false, error: redact(msg) };
+    }
+
+    let authKey: { ok: boolean; error?: string };
+    try {
+      await this.createAuthKey({
+        reusable: false,
+        ephemeral: true,
+        preauthorized: false,
+        expirySeconds: 60,
+        tags: cred.tags,
+        description: 'cosyee-verify',
+      });
+      authKey = { ok: true };
+    } catch (e) {
+      let msg: string;
+      if (e instanceof TailnetApiError && e.code === 'insufficient_scope') {
+        msg = '缺少 auth_keys 权限（请在 Tailscale 后台为该 OAuth 客户端勾选 Keys → Auth Keys 的 Write 权限）';
+      } else if (e instanceof TailnetApiError && e.code === 'invalid_tag') {
+        msg = `Tag（${cred.tags.join(', ')}）未在 Tailscale ACL 的 tagOwners 中声明，或该 OAuth 客户端无权使用此 tag`;
+      } else {
+        msg = e instanceof Error ? e.message : String(e);
+      }
+      authKey = { ok: false, error: redact(msg) };
+    }
+
+    return {
+      cred: this.getCredInfo(),
+      verify: { devices, authKey },
+    };
   }
 
   /** 清除已保存的凭据与内存 token 缓存 */

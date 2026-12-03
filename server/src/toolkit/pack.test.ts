@@ -249,4 +249,32 @@ describe('ensureToolkitPlugin：tailnet 子技能', () => {
     expect(fs.statSync(py).mode & 0o111).not.toBe(0);
     expect(fs.statSync(path.join(dir, 'tailnet', 'SKILL.md')).mode & 0o111).toBe(0);
   });
+
+  it('OAuth 凭据配置参考文档与保存脚本均已渲染且无残留模板变量', () => {
+    const pluginDir = path.join(tmp, 'plugin-oauth');
+    ensureToolkitPlugin({ pluginDir, platform: 'win32' });
+    const posixPlugin = pluginDir.replace(/\\/g, '/');
+    const dir = path.join(pluginDir, 'skills', 'toolkit');
+    const posixDir = dir.replace(/\\/g, '/');
+
+    const top = fs.readFileSync(path.join(dir, 'SKILL.md'), 'utf8');
+    expect(top).not.toContain('{{');
+    expect(top).toContain('OAuth 凭据');
+    expect(top).not.toContain('Cosyee');
+
+    const md = fs.readFileSync(path.join(dir, 'tailnet', 'SKILL.md'), 'utf8');
+    expect(md).not.toMatch(/\{\{[A-Z0-9_]+\}\}/);
+    expect(md).toContain(`${posixDir}/tailnet/references/oauth-setup.md`);
+    expect(md).toContain(`${posixDir}/tailnet/scripts/save_cred.py`);
+
+    const oauthMd = fs.readFileSync(path.join(dir, 'tailnet', 'references', 'oauth-setup.md'), 'utf8');
+    expect(oauthMd).not.toMatch(/\{\{[A-Z0-9_]+\}\}/);
+    expect(oauthMd).toContain(`${posixPlugin}/bin/cosyee-browser`);
+    expect(oauthMd).toContain(`${posixDir}/tailnet/scripts/save_cred.py`);
+    expect(oauthMd).toContain('Ctrl+Shift+P');
+
+    const savePy = path.join(dir, 'tailnet', 'scripts', 'save_cred.py');
+    expect(fs.existsSync(savePy)).toBe(true);
+    expect(fs.readFileSync(savePy, 'utf8')).not.toMatch(/\{\{[A-Z0-9_]+\}\}/);
+  });
 });

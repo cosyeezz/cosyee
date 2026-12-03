@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -343,10 +344,85 @@ describe('TailnetApi', () => {
       cosyee: remoteProbe,
     });
   });
+
+  it('saveAndVerifyCred 保存凭据、验证设备与临时 auth key，绝不回传 secret 或 key 本体', async () => {
+    const secret = 'tskey-client-VERIFY_SECRET_XYZ';
+    const authKeySecret = 'tskey-auth-VERIFY_EPHEMERAL_KEY_123';
+    let capturedKeyBody: unknown = null;
+    const apiFetch = fakeFetch((url, init) => {
+      if (url.endsWith('/oauth/token')) return Response.json({ access_token: 'tok', expires_in: 3600 });
+      if (url.endsWith('/tailnet/-/devices?fields=all')) return Response.json(apiDevicesPayload);
+      if (url.endsWith('/tailnet/-/keys')) {
+        capturedKeyBody = JSON.parse(String(init?.body));
+        return Response.json({ id: 'kVerify', key: authKeySecret, created: '2026-12-02T00:00:00Z', expires: '2026-12-02T00:01:00Z' });
+      }
+      return Response.json({});
+    });
+    const nodes = new TailnetNodes({ readStatus: async () => localStatus, fetch: fakeFetch(() => { throw new TypeError('offline'); }) });
+    const api = new TailnetApi({ credFile, fetch: apiFetch });
+
+    const res = await api.saveAndVerifyCred({ clientId: 'k123456CNTRL', clientSecret: secret }, nodes);
+    expect(res).toEqual({
+      cred: { configured: true, clientIdHint: 'k12345…', tags: ['tag:cosyee'] },
+      verify: {
+        devices: { ok: true, count: 4 },
+        authKey: { ok: true },
+      },
+    });
+    expect(capturedKeyBody).toEqual({
+      capabilities: {
+        devices: {
+          create: {
+            reusable: false,
+            ephemeral: true,
+            preauthorized: false,
+            tags: ['tag:cosyee'],
+          },
+        },
+      },
+      expirySeconds: 60,
+      description: 'cosyee-verify',
+    });
+    const serialized = JSON.stringify(res);
+    expect(serialized).not.toContain(secret);
+    expect(serialized).not.toContain(authKeySecret);
+  });
+
+  it('saveAndVerifyCred 权限不足或 tag 未声明时给出清晰可行动中文提示', async () => {
+    const fetchScopeErr = fakeFetch((url) => {
+      if (url.endsWith('/oauth/token')) return Response.json({ access_token: 'tok', expires_in: 3600 });
+      if (url.includes('/tailnet/-/devices')) return Response.json({ message: 'insufficient scope' }, { status: 403 });
+      if (url.includes('/tailnet/-/keys')) return Response.json({ message: 'insufficient scope' }, { status: 403 });
+      return Response.json({});
+    });
+    const api1 = new TailnetApi({ credFile, fetch: fetchScopeErr });
+    const res1 = await api1.saveAndVerifyCred({ clientId: 'k123456CNTRL', clientSecret: 'sec-scope' });
+    expect(res1.cred.configured).toBe(true);
+    expect(res1.verify.devices.ok).toBe(false);
+    expect(res1.verify.devices.error).toContain('devices:core');
+    expect(res1.verify.authKey.ok).toBe(false);
+    expect(res1.verify.authKey.error).toContain('auth_keys');
+    expect(JSON.stringify(res1)).not.toContain('sec-scope');
+
+    const fetchTagErr = fakeFetch((url) => {
+      if (url.endsWith('/oauth/token')) return Response.json({ access_token: 'tok', expires_in: 3600 });
+      if (url.includes('/tailnet/-/devices')) return Response.json(apiDevicesPayload);
+      if (url.includes('/tailnet/-/keys')) {
+        return Response.json({ message: 'requested tags [tag:cosyee] are invalid or not permitted' }, { status: 400 });
+      }
+      return Response.json({});
+    });
+    const api2 = new TailnetApi({ credFile, fetch: fetchTagErr });
+    const res2 = await api2.saveAndVerifyCred({ clientId: 'k123456CNTRL', clientSecret: 'sec-tag' });
+    expect(res2.verify.devices).toEqual({ ok: true, count: 4 });
+    expect(res2.verify.authKey.ok).toBe(false);
+    expect(res2.verify.authKey.error).toContain('tagOwners');
+    expect(res2.verify.authKey.error).toContain('tag:cosyee');
+  });
 });
 
 describe('Tailnet HTTP 路由', () => {
-  async function startServer(api: TailnetApi, nodes: TailnetNodes) {
+  async function startServer(api: TailnetApi, nodes: TailnetNodes, tokens?: { authToken?: string; agentToken?: string }) {
     let boundPort = 0;
     const handler = createHandler({
       port: () => boundPort,
@@ -364,6 +440,8 @@ describe('Tailnet HTTP 路由', () => {
       pricing: { table: () => ({ models: {}, defaultModel: '' }) as never },
       tailnetNodes: nodes,
       tailnetApi: api,
+      authToken: tokens?.authToken,
+      agentToken: tokens?.agentToken,
     });
     const server = http.createServer((req, res) => void handler(req, res));
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
@@ -458,6 +536,112 @@ describe('Tailnet HTTP 路由', () => {
       expect(calls).toContain('POST https://api.tailscale.com/api/v2/device/1002/name');
       expect(calls).toContain('POST https://api.tailscale.com/api/v2/device/1002/key');
       expect(calls).toContain('DELETE https://api.tailscale.com/api/v2/device/1004');
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it('POST/GET /api/toolkit/agent/tailnet-cred 鉴权、验证与 save_cred.py 端到端', async () => {
+    const secret = 'tskey-client-AGENT_SECRET_777';
+    const verifyKey = 'tskey-auth-EPHEMERAL_VERIFY_999';
+    const apiFetch = fakeFetch((url) => {
+      if (url.endsWith('/oauth/token')) return Response.json({ access_token: 'tok', expires_in: 3600 });
+      if (url.endsWith('/tailnet/-/devices?fields=all')) return Response.json(apiDevicesPayload);
+      if (url.endsWith('/tailnet/-/keys')) {
+        return Response.json({ id: 'kVerify', key: verifyKey, created: '2026-12-02T00:00:00Z', expires: '2026-12-02T00:01:00Z' });
+      }
+      return Response.json({});
+    });
+    const nodes = new TailnetNodes({ readStatus: async () => localStatus, fetch: fakeFetch(() => { throw new TypeError('offline'); }) });
+    const api = new TailnetApi({ credFile, fetch: apiFetch });
+    const srv = await startServer(api, nodes, { authToken: 'web-auth-tok', agentToken: 'agent-tok-123' });
+
+    try {
+      // 无令牌被拒
+      const noTok = await fetch(`${srv.base}/api/toolkit/agent/tailnet-cred`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ clientId: 'k123456CNTRL', clientSecret: secret }),
+      });
+      expect(noTok.status).toBe(403);
+
+      // 错误 agent token 被拒
+      const badTok = await fetch(`${srv.base}/api/toolkit/agent/tailnet-cred`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-cosyee-agent-token': 'wrong-tok' },
+        body: JSON.stringify({ clientId: 'k123456CNTRL', clientSecret: secret }),
+      });
+      expect(badTok.status).toBe(403);
+
+      // agent token 不能访问普通 /api/tailnet/cred
+      const nonAgent = await fetch(`${srv.base}/api/tailnet/cred`, {
+        method: 'GET',
+        headers: { 'x-cosyee-agent-token': 'agent-tok-123' },
+      });
+      expect(nonAgent.status).toBe(403);
+
+      // 正确 agent token 放行并保存+验证，且绝不泄露 secret 与 auth key
+      const okRes = await fetch(`${srv.base}/api/toolkit/agent/tailnet-cred`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-cosyee-agent-token': 'agent-tok-123' },
+        body: JSON.stringify({ clientId: 'k123456CNTRL', clientSecret: secret }),
+      });
+      expect(okRes.status).toBe(200);
+      const okJson = await okRes.json();
+      expect(okJson).toEqual({
+        cred: { configured: true, clientIdHint: 'k12345…', tags: ['tag:cosyee'] },
+        verify: { devices: { ok: true, count: 4 }, authKey: { ok: true } },
+      });
+      expect(JSON.stringify(okJson)).not.toContain(secret);
+      expect(JSON.stringify(okJson)).not.toContain(verifyKey);
+
+      // GET /api/toolkit/agent/tailnet-cred 返回脱敏摘要
+      const getRes = await fetch(`${srv.base}/api/toolkit/agent/tailnet-cred`, {
+        headers: { 'x-cosyee-agent-token': 'agent-tok-123' },
+      });
+      expect(getRes.status).toBe(200);
+      expect(await getRes.json()).toEqual({ configured: true, clientIdHint: 'k12345…', tags: ['tag:cosyee'] });
+
+      // 验证 save_cred.py 兼容 cosyee-browser eval 的双层 JSON 字符串输出（异步 spawn 避免阻塞同进程 HTTP 服务）
+      const scriptPath = path.resolve(import.meta.dirname, '..', 'toolkit', 'assets', 'tailnet', 'scripts', 'save_cred.py');
+      const pyBin = process.platform === 'win32' ? 'python' : 'python3';
+      const runSaveCred = (stdin: string, extraArgs: string[] = []) =>
+        new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+          const child = spawn(pyBin, ['-I', scriptPath, ...extraArgs], {
+            env: { ...process.env, COSYEE_API_URL: srv.base, COSYEE_AGENT_TOKEN: 'agent-tok-123' },
+            stdio: ['pipe', 'pipe', 'pipe'],
+          });
+          let stdout = '';
+          let stderr = '';
+          child.stdout.on('data', (c) => { stdout += String(c); });
+          child.stderr.on('data', (c) => { stderr += String(c); });
+          child.on('error', reject);
+          child.on('close', (code) => resolve({ code, stdout, stderr }));
+          child.stdin.end(stdin);
+        });
+
+      const doubleEncoded = JSON.stringify(JSON.stringify({
+        clientId: 'k654321CNTRL',
+        clientSecret: secret,
+        tags: ['tag:cosyee'],
+      }));
+      const pyRes = await runSaveCred(doubleEncoded);
+      expect(pyRes.code, pyRes.stderr).toBe(0);
+      expect(pyRes.stdout).not.toContain(secret);
+      expect(pyRes.stdout).not.toContain(verifyKey);
+      expect(JSON.parse(pyRes.stdout)).toEqual({
+        clientIdHint: 'k65432…',
+        tags: ['tag:cosyee'],
+        verify: { devices: { ok: true, count: 4 }, authKey: { ok: true } },
+      });
+
+      const statusRes = await runSaveCred('', ['--status']);
+      expect(statusRes.code, statusRes.stderr).toBe(0);
+      expect(JSON.parse(statusRes.stdout)).toEqual({
+        configured: true,
+        clientIdHint: 'k65432…',
+        tags: ['tag:cosyee'],
+      });
     } finally {
       await srv.close();
     }

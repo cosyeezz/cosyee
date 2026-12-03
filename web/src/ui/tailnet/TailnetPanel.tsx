@@ -14,6 +14,7 @@ import type {
 } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { copyText } from '../../core/browser';
+import { startVisibleInterval } from '../../core/visibility';
 import { Icon } from '../icons/Icon';
 import { inertLeaving, useAlwaysPresence } from '../twofa/motion';
 import './TailnetPanel.css';
@@ -33,6 +34,8 @@ export interface TailnetPanelClient {
 export interface TailnetPanelProps {
   open: boolean;
   onClose: () => void;
+  /** 新开会话并发送提示词（用于「让 AI 配置」；内联预览等无回调场景不显示按钮） */
+  onStartInNewSession?: (text: string) => void;
   /** 内联模式（供 dev 预览页并排展示，不走 fixed Portal） */
   inline?: boolean;
   /** 自定义数据源（测试 / dev 预览用），默认走 api */
@@ -47,6 +50,9 @@ const HOSTNAME_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
 const DAY = 86_400_000;
 const EXPIRY_WARN_DAYS = 14;
 const PRUNE_DAYS = 30;
+const CRED_POLL_MS = 4_000;
+const AI_SETUP_PROMPT =
+  '/cosyee:toolkit 配置 Tailscale OAuth 凭据：用内置浏览器在 Tailscale 后台创建并保存（devices:core + auth_keys，tag:cosyee）';
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -112,6 +118,7 @@ const defaultClient: TailnetPanelClient = api;
 export default function TailnetPanel({
   open,
   onClose,
+  onStartInNewSession,
   inline = false,
   client = defaultClient,
   defaultCredFormOpen = false,
@@ -173,9 +180,41 @@ export default function TailnetPanel({
     [client],
   );
 
+  const managed = Boolean(cred?.configured || data?.managed);
+
   useEffect(() => {
     if (inline || open) void load(false);
   }, [inline, open, load]);
+
+  // 面板可见且尚未配置凭据时，定期轮询凭据状态；AI 在会话中写入凭据后自动刷新并停止轮询
+  useEffect(() => {
+    if (!(inline || open) || managed) return;
+    let cancelled = false;
+    let inFlight = false;
+    const stop = startVisibleInterval(() => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      void client
+        .tailnetCred()
+        .then((info) => {
+          if (cancelled || !info.configured) return;
+          stop();
+          setCred(info);
+          setCredFormOpen(false);
+          void load(true);
+        })
+        .catch(() => {
+          // 轮询静默忽略偶发错误
+        })
+        .finally(() => {
+          inFlight = false;
+        });
+    }, CRED_POLL_MS);
+    return () => {
+      cancelled = true;
+      stop();
+    };
+  }, [inline, open, managed, client, load]);
 
   useEffect(() => {
     if (!toast) return;
@@ -268,7 +307,6 @@ export default function TailnetPanel({
     });
   };
 
-  const managed = Boolean(cred?.configured || data?.managed);
   const devices = data?.devices ?? [];
   const onlineCount = useMemo(() => devices.filter((d) => d.online).length, [devices]);
   const totalCount = devices.length;
@@ -488,26 +526,41 @@ export default function TailnetPanel({
       )}
 
       <div className="cz-tn-body cz-tn-v2__body">
-        {/* 未配置凭据：顶部一行「填入 OAuth 客户端」，可展开表单 */}
+        {/* 未配置凭据：顶部一行「填入 OAuth 客户端」，可展开表单；有会话回调时右侧提供「让 AI 配置」 */}
         {!managed && (
           <section className="cz-tn-cred-wrap">
-            <button
-              type="button"
-              className={`cz-tn-cred-bar${credFormOpen ? ' is-open' : ''}`}
-              onClick={() => setCredFormOpen((v) => !v)}
-              aria-expanded={credFormOpen}
-            >
-              <Icon name="key" size={14} className="cz-tn-cred-bar__ic" />
-              <span className="cz-tn-cred-bar__title">填入 OAuth 客户端</span>
-              <span className="cz-tn-cred-bar__sub">devices:core · auth_keys</span>
-              <Icon name="chevron-right" size={14} className="cz-tn-cred-bar__chev" />
-            </button>
+            <div className="cz-tn-cred-row">
+              <button
+                type="button"
+                className={`cz-tn-cred-bar${credFormOpen ? ' is-open' : ''}`}
+                onClick={() => setCredFormOpen((v) => !v)}
+                aria-expanded={credFormOpen}
+              >
+                <Icon name="key" size={14} className="cz-tn-cred-bar__ic" />
+                <span className="cz-tn-cred-bar__title">填入 OAuth 客户端</span>
+                <span className="cz-tn-cred-bar__sub">devices:core · auth_keys</span>
+                <Icon name="chevron-right" size={14} className="cz-tn-cred-bar__chev" />
+              </button>
+              {onStartInNewSession && (
+                <button
+                  type="button"
+                  className="cz-tn-btn is-accent cz-tn-cred-ai"
+                  onClick={() => {
+                    onStartInNewSession(AI_SETUP_PROMPT);
+                    onClose();
+                  }}
+                >
+                  让 AI 配置
+                </button>
+              )}
+            </div>
             {credFormOpen && (
               <form className="cz-tn-cred" onSubmit={saveCred}>
                 <div className="cz-tn-cred__title">连接管理权限</div>
                 <div className="cz-tn-cred__hint">
                   填入 Tailscale OAuth 客户端后，可在这里改名、删除、生成授权密钥。所需权限：
                   <code>devices:core</code>、<code>auth_keys</code>。凭据只保存在本机。
+                  {onStartInNewSession && '也可以点「让 AI 配置」，登录 Tailscale 后自动创建并填好。'}
                 </div>
                 <label className="cz-tn-field">
                   <span>Client ID</span>

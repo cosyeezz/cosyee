@@ -1,6 +1,6 @@
 ---
 name: {{SKILL_NAME}}
-description: 开发效率工具集。凡是涉及某个库、框架、SDK、API、命令行工具或云服务的用法（API 写法、配置项、版本迁移、报错排查、安装配置），即使是 React、Next.js、Django、Spring Boot 这类熟悉的库，也先用本技能查最新官方文档再回答或写代码，不要只凭记忆；优先于网页搜索。也在本服务源码仓库改完代码需要编译重启、重启服务、让改动生效时使用。也在 Tailscale 节点没直连、走中继（DERP）、打洞失败、延迟高，或要改代理软件让 tailscale 直连时使用。不用于与具体库无关的重构、通用编程概念。
+description: 开发效率工具集。凡是涉及某个库、框架、SDK、API、命令行工具或云服务的用法（API 写法、配置项、版本迁移、报错排查、安装配置），即使是 React、Next.js、Django、Spring Boot 这类熟悉的库，也先用本技能查最新官方文档再回答或写代码，不要只凭记忆；优先于网页搜索。也在本服务源码仓库改完代码需要编译重启、重启服务、让改动生效时使用。也在 Tailscale 节点没直连、走中继（DERP）、打洞失败、延迟高，要改代理软件让 tailscale 直连，或配置/获取 Tailscale OAuth 凭据（Client ID / Secret）时使用。不用于与具体库无关的重构、通用编程概念。
 ---
 
 # 工具包
@@ -12,7 +12,7 @@ description: 开发效率工具集。凡是涉及某个库、框架、SDK、API�
 | 任务 | 子技能 | 说明文件 |
 |---|---|---|
 | 查库 / 框架 / SDK / API / CLI 的最新文档与代码示例 | find-docs | `{{PACKS_DIR}}/find-docs/SKILL.md` |
-| Tailscale 节点没直连 / 走中继（DERP）/ 打洞失败，或要改本机代理软件让 tailscale 直连 | tailnet | `{{TOOLKIT_DIR}}/tailnet/SKILL.md` |
+| Tailscale 节点没直连 / 走中继（DERP）/ 打洞失败，改本机代理软件让 tailscale 直连，或配置/获取 Tailscale OAuth 凭据（Client ID / Secret） | tailnet | `{{TOOLKIT_DIR}}/tailnet/SKILL.md` |
 
 ## 二、执行规则
 

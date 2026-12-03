@@ -331,4 +331,114 @@ describe('TailnetPanel', () => {
     expect(alerts).toHaveLength(1);
     expect(alerts[0]!.textContent).toContain('OAuth token 校验失败');
   });
+
+  it('未配置且有回调时显示「让 AI 配置」，点击发新会话并关闭面板且不展开表单', async () => {
+    stubFetch((url) => (url.includes('/api/tailnet/cred') ? credEmpty : localList));
+    const onClose = vi.fn();
+    const onStartInNewSession = vi.fn();
+
+    mount(<TailnetPanel open onClose={onClose} onStartInNewSession={onStartInNewSession} />);
+    await flush();
+
+    expect(buttons().some((b) => b.textContent?.trim() === '让 AI 配置')).toBe(true);
+
+    await clickButton('让 AI 配置');
+    expect(onStartInNewSession).toHaveBeenCalledTimes(1);
+    expect(onStartInNewSession.mock.calls[0]![0]).toMatch(/^\/cosyee:toolkit\b/);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(document.body.querySelector('form.cz-tn-cred')).toBeNull();
+
+    // 展开表单时说明文案包含「让 AI 配置」提示
+    await clickButton('填入 OAuth 客户端');
+    expect(document.body.querySelector('.cz-tn-cred__hint')?.textContent).toContain('让 AI 配置');
+  });
+
+  it('无回调或已配置时不显示「让 AI 配置」按钮', async () => {
+    stubFetch((url) => (url.includes('/api/tailnet/cred') ? credEmpty : localList));
+    mount(<TailnetPanel open onClose={vi.fn()} />);
+    await flush();
+    expect(buttons().some((b) => b.textContent?.trim() === '让 AI 配置')).toBe(false);
+    await clickButton('填入 OAuth 客户端');
+    expect(document.body.querySelector('.cz-tn-cred__hint')?.textContent).not.toContain('让 AI 配置');
+
+    act(() => root?.unmount());
+    host?.remove();
+    root = host = null;
+
+    stubFetch((url) => (url.includes('/api/tailnet/cred') ? credConfigured : managedList));
+    mount(<TailnetPanel open onClose={vi.fn()} onStartInNewSession={vi.fn()} />);
+    await flush();
+    expect(buttons().some((b) => b.textContent?.trim() === '让 AI 配置')).toBe(false);
+  });
+
+  it('未配置时每 4 秒轮询凭据，发现已配置后自动刷新并停止轮询', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    let configured = false;
+    const f = stubFetch((url) => {
+      if (url.includes('/api/tailnet/cred')) return configured ? credConfigured : credEmpty;
+      return configured ? managedList : localList;
+    });
+    const credCalls = () => f.mock.calls.filter(([u]) => String(u).includes('/api/tailnet/cred')).length;
+
+    mount(<TailnetPanel open onClose={vi.fn()} />);
+    await flush();
+    expect(credCalls()).toBe(1);
+    expect(document.body.textContent).not.toContain('添加设备');
+
+    // 第一次 4s 轮询：仍未配置
+    await act(async () => {
+      vi.advanceTimersByTime(4_000);
+    });
+    await flush();
+    expect(credCalls()).toBe(2);
+    expect(document.body.textContent).not.toContain('添加设备');
+
+    // 外部（AI 会话）写入凭据后，下一次 4s 轮询感知并触发 load(true)
+    configured = true;
+    await act(async () => {
+      vi.advanceTimersByTime(4_000);
+    });
+    await flush();
+    expect(document.body.textContent).toContain('添加设备');
+    expect(f.mock.calls.some(([u]) => String(u).includes('/api/tailnet/devices') && String(u).includes('force=1'))).toBe(true);
+
+    // 停止轮询：再过 12s 不再发起凭据请求
+    const afterConfigured = credCalls();
+    await act(async () => {
+      vi.advanceTimersByTime(12_000);
+    });
+    await flush();
+    expect(credCalls()).toBe(afterConfigured);
+  });
+
+  it('面板关闭或已配置时不轮询凭据', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    const f = stubFetch((url) => (url.includes('/api/tailnet/cred') ? credEmpty : localList));
+    const credCalls = () => f.mock.calls.filter(([u]) => String(u).includes('/api/tailnet/cred')).length;
+
+    mount(<TailnetPanel open={false} onClose={vi.fn()} />);
+    await flush();
+    await act(async () => {
+      vi.advanceTimersByTime(12_000);
+    });
+    await flush();
+    expect(credCalls()).toBe(0);
+
+    act(() => root?.unmount());
+    host?.remove();
+    root = host = null;
+
+    const f2 = stubFetch((url) => (url.includes('/api/tailnet/cred') ? credConfigured : managedList));
+    const credCalls2 = () => f2.mock.calls.filter(([u]) => String(u).includes('/api/tailnet/cred')).length;
+    mount(<TailnetPanel open onClose={vi.fn()} />);
+    await flush();
+    expect(credCalls2()).toBe(1);
+    await act(async () => {
+      vi.advanceTimersByTime(12_000);
+    });
+    await flush();
+    expect(credCalls2()).toBe(1);
+  });
 });

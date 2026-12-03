@@ -377,6 +377,23 @@
   gap: 8px;
 }
 
+.cz-tn-cred-row {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.cz-tn-cred-row > .cz-tn-cred-bar {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.cz-tn-cred-ai {
+  flex: none;
+  height: auto;
+  border-radius: 10px;
+}
+
 .cz-tn-cred-bar {
   display: flex;
   align-items: center;

@@ -2611,7 +2611,7 @@ export function MainApp() {
       )}
       {tailnetLoaded && (
         <Suspense fallback={null}>
-          <TailnetPanel open={tailnetOpen} onClose={closeTailnet} />
+          <TailnetPanel open={tailnetOpen} onClose={closeTailnet} onStartInNewSession={startInNewSession} />
         </Suspense>
       )}
       {speechUsageLoaded && (

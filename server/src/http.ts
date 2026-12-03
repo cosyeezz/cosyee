@@ -1231,6 +1231,24 @@ export function createHandler(deps: HttpDeps) {
             return sendJson(res, 200, { ok: true });
           }
         }
+        if (p === '/api/toolkit/agent/tailnet-cred') {
+          if (method === 'GET') return sendJson(res, 200, api.getCredInfo());
+          if (method === 'POST') {
+            const body = await readJson(req);
+            if (typeof body.clientId !== 'string' || typeof body.clientSecret !== 'string') {
+              throw new HttpError(400, 'clientId 和 clientSecret 必须是字符串');
+            }
+            const result = await api.saveAndVerifyCred(
+              {
+                clientId: body.clientId,
+                clientSecret: body.clientSecret,
+                tags: body.tags as string[] | undefined,
+              },
+              nodes,
+            );
+            return sendJson(res, 200, result);
+          }
+        }
         if (method === 'GET' && p === '/api/tailnet/devices') {
           return sendJson(res, 200, await api.mergedDevices(nodes, q.get('force') === '1'));
         }
@@ -1626,7 +1644,7 @@ export function createHandler(deps: HttpDeps) {
       return evolveRoutes(req, res, method, p, q);
     }
 
-    if (p.startsWith('/api/tailnet/')) return tailnetRoutes(req, res, method, p, q);
+    if (p.startsWith('/api/tailnet/') || p === '/api/toolkit/agent/tailnet-cred') return tailnetRoutes(req, res, method, p, q);
     if (p.startsWith('/api/transfer/')) return transferRoutes(req, res, method, p, q);
 
     if (PACK_AGENT_PREFIXES.some((prefix) => p.startsWith(prefix))) {
