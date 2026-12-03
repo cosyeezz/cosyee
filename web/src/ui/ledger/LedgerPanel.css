@@ -46,6 +46,14 @@
   max-height: none;
   overflow: visible;
 }
+.cz-ledger.is-bare {
+  padding: 0;
+  border: 0;
+  background: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  box-shadow: none;
+}
 .cz-ledger-modal {
   animation: cz-ledger-modal-in 220ms var(--ease-out);
 }

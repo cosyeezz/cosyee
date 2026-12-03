@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
-import { EXEC_CODE_LIMIT, ISSUE_LAYERS, SKILL_MODES, SUBAGENT_MODES, isDelegateAccountGroup, snippetShell, type Account, type CollabInfo, type CollabPeersResponse, type CollabSettings, type DelegateAccountGroup, type KiroTailnetAccess, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, isDelegateBackendId, type DelegateBackendId, type SubagentMode, type SubagentState, type LedgerBackend, type LedgerWindowKind, type SessionSummary, type SkillMode, type SpeechSettingsPatch, type SpeechTestOptions, type ToolProfilePatch, type ToolStats, type RecentCalls, type CompactStats, type PreviewInfo, type PriceTable, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings, type EvolveApplyInput, type EvolveReportInput, type IssueKind, type IssueLayer, type IssueStatus } from '@cosyee/shared';
+import { EXEC_CODE_LIMIT, ISSUE_LAYERS, SKILL_MODES, SUBAGENT_MODES, isDelegateAccountGroup, snippetShell, type Account, type CollabInfo, type CollabPeersResponse, type CollabSettings, type DelegateAccountGroup, type KiroTailnetAccess, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, isDelegateBackendId, type DelegateBackendId, type SubagentMode, type SubagentState, type LedgerBackend, type LedgerSummaryRange, type LedgerWindowKind, type SessionSummary, type SkillMode, type SpeechSettingsPatch, type SpeechTestOptions, type ToolProfilePatch, type ToolStats, type RecentCalls, type CompactStats, type PreviewInfo, type PriceTable, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings, type EvolveApplyInput, type EvolveReportInput, type IssueKind, type IssueLayer, type IssueStatus } from '@cosyee/shared';
 import type { AgyAccounts } from './accounts/agy.js';
 import type { CodeBuddyAccounts } from './accounts/codebuddy.js';
 import type { CheckinService } from './checkin/index.js';
@@ -109,7 +109,7 @@ export interface HttpDeps {
   /** 价格表（GET /api/pricing、子代理花费用） */
   pricing: { table(): PriceTable };
   /** 订阅用量账本；不传则 /api/ledger/windows 返回空列表且 enabled: false */
-  ledger?: Pick<LedgerService, 'list' | 'detail'> & Partial<Pick<LedgerService, 'sessionRequests'>>;
+  ledger?: Pick<LedgerService, 'list' | 'detail'> & Partial<Pick<LedgerService, 'sessionRequests' | 'summary'>>;
   /** 在文件管理器里打开文件夹用的 spawn（测试可替换，默认 explorer.exe / open / xdg-open） */
   spawner?: Spawner;
   /** 桌面版访问令牌（见 security.ts）；不设置则不校验 */
@@ -2126,6 +2126,33 @@ export function createHandler(deps: HttpDeps) {
       return sendJson(res, 200, (await deps.cliModels?.get(q.get('refresh') === '1', q.get('session'), q.get('account'))) ?? null);
     }
 
+    if (method === 'GET' && p === '/api/ledger/summary') {
+      const rawRange = q.get('range');
+      let range: LedgerSummaryRange = '7d';
+      if (rawRange) {
+        if (rawRange !== '1d' && rawRange !== '7d' && rawRange !== '30d') {
+          throw new HttpError(400, 'range 不合法');
+        }
+        range = rawRange;
+      }
+      if (!deps.ledger?.summary) {
+        return sendJson(res, 200, {
+          enabled: false,
+          range,
+          sinceAt: 0,
+          untilAt: 0,
+          totals: {
+            requests: 0,
+            tokens: { input: 0, create5m: 0, create1h: 0, read: 0, output: 0, reasoning: 0 },
+            costUsd: 0,
+            unpricedRequests: 0,
+          },
+          daily: [],
+          tree: [],
+        });
+      }
+      return sendJson(res, 200, deps.ledger.summary(range));
+    }
     if (method === 'GET' && p === '/api/ledger/windows') {
       if (!deps.ledger) return sendJson(res, 200, { windows: [], enabled: false });
       const rawBackend = q.get('backend');

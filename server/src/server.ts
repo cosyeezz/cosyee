@@ -77,7 +77,7 @@ import { createHandler, hostAllowed } from './http.js';
 import { KiroService } from './kiro/index.js';
 import { createLedger, type LedgerService } from './ledger/service.js';
 import { setLedgerSink } from './ledger/sink.js';
-import { KiroBalanceCollector, setClaudeRateLimitListener, wrapClaudeUsageFetch } from './ledger/collect/index.js';
+import { KiroBalanceCollector, recordCodeBuddyQuotaSnapshot, setClaudeRateLimitListener, wrapClaudeUsageFetch } from './ledger/collect/index.js';
 import { Pins } from './pins.js';
 import { PricingService } from './pricing.js';
 import { Replies } from './replies.js';
@@ -1142,7 +1142,10 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     onChanged: () => notifyCodeBuddyChanged(),
   });
   codebuddyAccounts.init();
-  setCodeBuddyQuotaSink((id, q) => codebuddyAccounts?.noteQuota(id, q));
+  setCodeBuddyQuotaSink((id, q) => {
+    codebuddyAccounts?.noteQuota(id, q);
+    recordCodeBuddyQuotaSnapshot(id, q);
+  });
   checkin = new CheckinService({
     listAccounts: () => codebuddyAccounts?.listRaw() ?? [],
     file: path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'checkin.json'),

@@ -9,6 +9,7 @@ import { DelegateJobs } from '../../delegate/jobs.js';
 import type { StateStore } from '../../workspaces.js';
 import { FIVE_HOURS_MS, type LedgerRequest, type LedgerSink, type LedgerSnapshot, WEEK_MS, setLedgerSink } from '../sink.js';
 import { recordAgyQuotaSnapshot } from './agy.js';
+import { CODEBUDDY_QUOTA_WINDOW_MS, recordCodeBuddyQuotaSnapshot } from './codebuddy.js';
 import { ClaudeSessionCollector } from './claudeSession.js';
 import { recordClaudeRateLimitEvent, recordClaudeUsageSnapshot } from './claudeSnapshots.js';
 import { clearActivityForTest } from './common.js';
@@ -469,6 +470,26 @@ describe('额度快照采集（Claude / Codex / agy / Kiro）', () => {
     expect(sink.snapshots).toHaveLength(2);
     expect(sink.snapshots[0]).toMatchObject({ backend: 'agy', account: 'agy-1', kind: 'session', group: 'Gemini', percent: 30 });
     expect(sink.snapshots[1]).toMatchObject({ backend: 'agy', account: 'agy-1', kind: 'weekly', group: 'Gemini', percent: 15 });
+  });
+
+  it('CodeBuddy 额度写入按模型的日额度快照', () => {
+    const now = 1_700_000_000_000;
+    recordCodeBuddyQuotaSnapshot('cb-1', { model: 'deepseek-v4.1-flash', percent: 42.5, resetAt: now + 3_600_000 }, now);
+    recordCodeBuddyQuotaSnapshot('cb-1', null, now);
+    expect(sink.snapshots).toEqual([
+      {
+        backend: 'codebuddy',
+        account: 'cb-1',
+        accountKind: 'subscription',
+        kind: 'scoped',
+        group: 'deepseek-v4.1-flash',
+        at: now,
+        percent: 42.5,
+        resetsAt: now + 3_600_000,
+        windowMs: CODEBUDDY_QUOTA_WINDOW_MS,
+        source: 'event',
+      },
+    ]);
   });
 
   it('Kiro 余额快照写入 monthly 与 used/limit，节流有效', async () => {

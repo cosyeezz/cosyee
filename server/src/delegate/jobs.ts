@@ -2615,6 +2615,7 @@ export class DelegateJobs {
               const candidates = accountCandidates(group, { pool, model: routeModel, deps });
               const nextAcc = candidates.find((id) => {
                 if (id === curAcc) return false;
+                if (job.persistedRoute?.model && modelForAccount(job.persistedRoute, id, deps) === null) return false;
                 if (!removed && availOk && quotaBlock) {
                   const m = job.persistedRoute ? modelForAccount(job.persistedRoute, id, deps) : routeModel;
                   if (quota.check({ backend: origRunner.id, accountId: id, model: m })) return false;
@@ -2699,16 +2700,23 @@ export class DelegateJobs {
           const { resolvedDefaults, fallbackEffort } = isNewSession
             ? runDefaults(job.agent, activeBackendId, defaults, routed?.accountDefault === true)
             : { resolvedDefaults: undefined, fallbackEffort: undefined };
-          tried.model = resolvedDefaults?.model ?? null;
+          const resume: BackendRunOptions['resume'] =
+            !isNewSession && job.persistedRoute && job.persistedRoute.backend === activeBackendId
+              ? {
+                  model: modelForAccount(job.persistedRoute, tried.accountId, this.effectiveRouteDeps(ctx, quota)),
+                  effort: job.persistedRoute.effort,
+                }
+              : undefined;
+          tried.model = resolvedDefaults?.model ?? resume?.model ?? null;
           if (skipped && !fellBack && !job.fallbackNote) {
             const target = routeText({ backend: runner.id, accountId: tried.accountId, model: tried.model });
             job.fallbackNote = `${routeText(skipped.from)} 暂不可用（${skipped.reason}），已改用默认路线 ${target}`;
           }
           let currentAccountId = tried.accountId;
           let currentBackendSessionId = rec?.sessionId ?? '';
-          let currentEffort: string | null = resolvedDefaults?.effort ?? fallbackEffort ?? null;
+          let currentEffort: string | null = resolvedDefaults?.effort ?? fallbackEffort ?? resume?.effort ?? null;
           // 告诉前端（并写进过程记录）这次委派实际用的后端 / 账号 / 模型：设置以后再改，已派出的委派仍按这里显示
-          let routeModel: string | null = resolvedDefaults?.model ?? null;
+          let routeModel: string | null = resolvedDefaults?.model ?? resume?.model ?? null;
           let routeKey = '';
           const emitRoute = () => {
             if (!toolUseId || !this.live(job, gen)) return;
@@ -2755,6 +2763,7 @@ export class DelegateJobs {
             systemPrompt: agentSystemPrompt(job.restored ? this.resolveRecordedAgent(ctx, rec?.agent) : job.agent),
             ...(resolvedDefaults ? { defaults: resolvedDefaults } : {}),
             ...(fallbackEffort ? { effort: fallbackEffort } : {}),
+            ...(resume ? { resume } : {}),
             ...(syncedMcp.length ? { mcpServers: syncedMcp } : {}),
             ...(activeBackendId === 'remote'
               ? {
@@ -3089,7 +3098,11 @@ export class DelegateJobs {
             const currentRoute = routed?.route ?? job.persistedRoute;
             const pool = routePool(activeBackendId, quotaModel());
             const candidates = accountCandidates(activeGroup, { pool, model: currentRoute?.model ?? quotaModel(), deps });
-            const nextAcc = candidates.find((id) => !failedAccounts.has(id));
+            const nextAcc = candidates.find((id) => {
+              if (failedAccounts.has(id)) return false;
+              if (currentRoute?.model && modelForAccount(currentRoute, id, deps) === null) return false;
+              return true;
+            });
             if (nextAcc) {
               sameAccountRetries = 0;
               gen.retries++;

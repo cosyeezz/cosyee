@@ -3,6 +3,13 @@ import {
   costTotal,
   requestCost,
   type LedgerBackend,
+  type LedgerSummary,
+  type LedgerSummaryAccount,
+  type LedgerSummaryBackend,
+  type LedgerSummaryDay,
+  type LedgerSummaryModel,
+  type LedgerSummaryRange,
+  type LedgerUsageTotals,
   type LedgerWindowDetail,
   type LedgerWindowKind,
   type LedgerWindowList,
@@ -14,8 +21,13 @@ import type { LedgerRequest, LedgerSink } from './sink.js';
 import { LedgerStore, RETENTION_MS } from './store.js';
 import {
   EXTERNAL_TOLERANCE_MS,
+  addTokens,
   buildWindowDetail,
+  calcRequestCost,
+  emptyTokens,
+  isUnfinalizedEstimate,
   parseWindowId,
+  roundCredits,
   sliceWindowShells,
   toWindowSummary,
   windowRequestBackends,
@@ -42,6 +54,7 @@ export interface LedgerService {
   sink: LedgerSink;
   list(filter?: LedgerWindowFilter): LedgerWindowList;
   detail(id: string): LedgerWindowDetail | null;
+  summary(range: LedgerSummaryRange): LedgerSummary;
   sessionRequests(sessionId: string): LedgerRequest[];
   enabled(): boolean;
   close(): void;
@@ -117,6 +130,40 @@ export function buildAccountUsageSegments(
   }
 
   return segments;
+}
+
+function emptyUsageTotals(): LedgerUsageTotals {
+  return {
+    requests: 0,
+    tokens: emptyTokens(),
+    costUsd: 0,
+    unpricedRequests: 0,
+  };
+}
+
+function addUsageTotals(
+  dst: LedgerUsageTotals,
+  r: LedgerRequest,
+  cost: number | null,
+  reqCredits: number,
+): void {
+  dst.requests++;
+  addTokens(dst.tokens, r);
+  if (cost === null) {
+    dst.unpricedRequests++;
+  } else {
+    dst.costUsd += cost;
+  }
+  if (reqCredits > 0) {
+    dst.credits = roundCredits((dst.credits ?? 0) + reqCredits);
+  }
+}
+
+function formatLocalDay(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
 }
 
 export function createLedger(opts: LedgerServiceOptions): LedgerService {
@@ -243,6 +290,166 @@ export function createLedger(opts: LedgerServiceOptions): LedgerService {
         now: currentNow,
         accountName: resolveAccountName(shell.backend, shell.account),
       });
+    },
+
+    summary(range: LedgerSummaryRange): LedgerSummary {
+      const emptyDisabled = (): LedgerSummary => ({
+        enabled: false,
+        range,
+        sinceAt: 0,
+        untilAt: 0,
+        totals: emptyUsageTotals(),
+        daily: [],
+        tree: [],
+      });
+      if (!store.enabled()) return emptyDisabled();
+
+      const untilAt = now();
+      const days = range === '1d' ? 1 : range === '7d' ? 7 : 30;
+      const endDate = new Date(untilAt);
+      const y = endDate.getFullYear();
+      const m = endDate.getMonth();
+      const d = endDate.getDate();
+
+      const daily: LedgerSummaryDay[] = [];
+      const dayMap = new Map<string, LedgerSummaryDay>();
+      for (let i = 0; i < days; i++) {
+        const dt = new Date(y, m, d - (days - 1) + i);
+        const dayKey = formatLocalDay(dt);
+        const bucket: LedgerSummaryDay = {
+          day: dayKey,
+          start: dt.getTime(),
+          byBackend: {},
+          byNode: {},
+        };
+        daily.push(bucket);
+        dayMap.set(dayKey, bucket);
+      }
+      const sinceAt = daily[0]!.start;
+
+      const requests = store.queryRequests({ sinceAt, untilAt });
+      if (!store.enabled()) return emptyDisabled();
+
+      const prices = opts.prices();
+      const totals = emptyUsageTotals();
+
+      const nameCache = new Map<string, string | null>();
+      const getName = (backend: LedgerBackend, account: string): string | null => {
+        const k = `${backend}\0${account}`;
+        if (!nameCache.has(k)) nameCache.set(k, resolveAccountName(backend, account));
+        return nameCache.get(k) ?? null;
+      };
+
+      type AccountBuild = {
+        node: LedgerSummaryAccount;
+        models: Map<string | null, LedgerSummaryModel>;
+      };
+      type BackendBuild = {
+        node: LedgerSummaryBackend;
+        accounts: Map<string, AccountBuild>;
+      };
+      const backendMap = new Map<LedgerBackend, BackendBuild>();
+
+      for (const r of requests) {
+        if (r.at < sinceAt || r.at >= untilAt) continue;
+
+        const reqCredits = typeof r.credits === 'number' && r.credits > 0 ? r.credits : 0;
+        const unfinalized = reqCredits === 0 && isUnfinalizedEstimate(r);
+        const cost = reqCredits > 0 ? 0 : unfinalized ? null : calcRequestCost(prices, r);
+
+        addUsageTotals(totals, r, cost, reqCredits);
+
+        // 按天分桶
+        const dayBucket = dayMap.get(formatLocalDay(new Date(r.at)));
+        if (dayBucket) {
+          let bTotals = dayBucket.byBackend[r.backend];
+          if (!bTotals) {
+            bTotals = emptyUsageTotals();
+            dayBucket.byBackend[r.backend] = bTotals;
+          }
+          addUsageTotals(bTotals, r, cost, reqCredits);
+
+          const accNodeKey = `${r.backend}|${r.account}`;
+          let accDayTotals = dayBucket.byNode[accNodeKey];
+          if (!accDayTotals) {
+            accDayTotals = emptyUsageTotals();
+            dayBucket.byNode[accNodeKey] = accDayTotals;
+          }
+          addUsageTotals(accDayTotals, r, cost, reqCredits);
+
+          const modelNodeKey = `${r.backend}|${r.account}|${r.model ?? ''}`;
+          let modelDayTotals = dayBucket.byNode[modelNodeKey];
+          if (!modelDayTotals) {
+            modelDayTotals = emptyUsageTotals();
+            dayBucket.byNode[modelNodeKey] = modelDayTotals;
+          }
+          addUsageTotals(modelDayTotals, r, cost, reqCredits);
+        }
+
+        // 树聚合：后端 → 账号 → 模型
+        let bBuild = backendMap.get(r.backend);
+        if (!bBuild) {
+          bBuild = {
+            node: { ...emptyUsageTotals(), backend: r.backend, accounts: [] },
+            accounts: new Map(),
+          };
+          backendMap.set(r.backend, bBuild);
+        }
+        addUsageTotals(bBuild.node, r, cost, reqCredits);
+
+        let aBuild = bBuild.accounts.get(r.account);
+        if (!aBuild) {
+          aBuild = {
+            node: {
+              ...emptyUsageTotals(),
+              account: r.account,
+              accountName: getName(r.backend, r.account),
+              accountKind: r.accountKind,
+              models: [],
+            },
+            models: new Map(),
+          };
+          bBuild.accounts.set(r.account, aBuild);
+        } else {
+          aBuild.node.accountKind = r.accountKind;
+        }
+        addUsageTotals(aBuild.node, r, cost, reqCredits);
+
+        let mNode = aBuild.models.get(r.model);
+        if (!mNode) {
+          mNode = { ...emptyUsageTotals(), model: r.model };
+          aBuild.models.set(r.model, mNode);
+        }
+        addUsageTotals(mNode, r, cost, reqCredits);
+      }
+
+      const tree: LedgerSummaryBackend[] = [];
+      for (const bBuild of backendMap.values()) {
+        const accounts: LedgerSummaryAccount[] = [];
+        for (const aBuild of bBuild.accounts.values()) {
+          aBuild.node.models = [...aBuild.models.values()].sort(
+            (a, b) => b.requests - a.requests || b.costUsd - a.costUsd || (a.model ?? '').localeCompare(b.model ?? ''),
+          );
+          accounts.push(aBuild.node);
+        }
+        bBuild.node.accounts = accounts.sort(
+          (a, b) => b.requests - a.requests || b.costUsd - a.costUsd || a.account.localeCompare(b.account),
+        );
+        tree.push(bBuild.node);
+      }
+      tree.sort(
+        (a, b) => b.requests - a.requests || b.costUsd - a.costUsd || a.backend.localeCompare(b.backend),
+      );
+
+      return {
+        enabled: store.enabled(),
+        range,
+        sinceAt,
+        untilAt,
+        totals,
+        daily,
+        tree,
+      };
     },
 
     sessionRequests(sessionId: string): LedgerRequest[] {

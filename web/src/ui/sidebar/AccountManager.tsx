@@ -9,7 +9,8 @@ import type { AccountDedupeResult, AccountEntry, AccountList, AgyAccountEntry, A
 import { api } from '../../core/api';
 import { BrandIcon } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
-import { LedgerPanel, type LedgerTarget } from '../ledger/LedgerPanel';
+import type { LedgerTarget } from '../ledger/LedgerPanel';
+import { UsageOverview } from '../ledger/UsageOverview';
 import { useMorph } from '../motion/morph';
 import { loginExpiry, subscriptionEstimate } from '../usage/format';
 import { ConfirmActionButton } from './ActionButtons';
@@ -314,8 +315,9 @@ export function AccountManager(p: AccountManagerProps) {
   const scrimRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const { requestClose } = useMorph(panelRef, { scrimRef, restoreFocus: true });
-  /** 正在查看用量统计的账号 */
-  const [ledgerTarget, setLedgerTarget] = useState<LedgerTarget | null>(null);
+  /** 总用量面板的打开方式（标题栏 = 全部；账号卡「用量」= 预选该账号） */
+  // 总用量面板：'all' = 从标题栏打开；账号 = 从账号卡「用量」打开并预选该账号
+  const [ledgerTarget, setLedgerTarget] = useState<LedgerTarget | 'all' | null>(null);
   const modalCovered = covered || ledgerTarget !== null;
   useFocusTrap(panelRef, !modalCovered);
   const close = () => requestClose(p.onClose);
@@ -421,8 +423,8 @@ export function AccountManager(p: AccountManagerProps) {
         <button
           type="button"
           className="cz-acct-mgr__btn cz-acct-mgr__btn--ico"
-          aria-label={`查看「${title}」用量统计`}
-          title="查看用量统计"
+          aria-label={`查看「${title}」用量`}
+          title="查看用量"
           onClick={() => setLedgerTarget({
             backend: 'claude',
             account: a.id,
@@ -495,8 +497,8 @@ export function AccountManager(p: AccountManagerProps) {
         <button
           type="button"
           className="cz-acct-mgr__btn cz-acct-mgr__btn--ico"
-          aria-label={`查看「${title}」用量统计`}
-          title="查看用量统计"
+          aria-label={`查看「${title}」用量`}
+          title="查看用量"
           onClick={() => setLedgerTarget({
             backend: 'agy',
             account: a.id,
@@ -576,8 +578,8 @@ export function AccountManager(p: AccountManagerProps) {
         <button
           type="button"
           className="cz-acct-mgr__btn cz-acct-mgr__btn--ico"
-          aria-label={`查看「${title}」用量统计`}
-          title="查看用量统计"
+          aria-label={`查看「${title}」用量`}
+          title="查看用量"
           onClick={() => setLedgerTarget({
             backend: 'codex',
             account: a.id,
@@ -654,8 +656,8 @@ export function AccountManager(p: AccountManagerProps) {
         <button
           type="button"
           className="cz-acct-mgr__btn cz-acct-mgr__btn--ico"
-          aria-label={`查看「${title}」用量统计`}
-          title="查看用量统计"
+          aria-label={`查看「${title}」用量`}
+          title="查看用量"
           onClick={() => setLedgerTarget({
             backend: 'codebuddy',
             account: a.id,
@@ -735,8 +737,8 @@ export function AccountManager(p: AccountManagerProps) {
         <button
           type="button"
           className="cz-acct-mgr__btn cz-acct-mgr__btn--ico"
-          aria-label={`查看「${title}」用量统计`}
-          title="查看用量统计"
+          aria-label={`查看「${title}」用量`}
+          title="查看用量"
           onClick={() => setLedgerTarget({
             backend: 'dsh',
             account: a.id,
@@ -815,8 +817,8 @@ export function AccountManager(p: AccountManagerProps) {
         <button
           type="button"
           className="cz-acct-mgr__btn cz-acct-mgr__btn--ico"
-          aria-label={`查看「${title}」用量统计`}
-          title="查看用量统计"
+          aria-label={`查看「${title}」用量`}
+          title="查看用量"
           onClick={() => setLedgerTarget({
             backend: 'pi',
             account: a.id,
@@ -851,6 +853,16 @@ export function AccountManager(p: AccountManagerProps) {
           <div ref={panelRef} className="cz-acct-mgr cz-modal" role="dialog" aria-modal="true" aria-label="管理账号">
         <div className="cz-acct-mgr__head">
           <h2 className="cz-acct-mgr__title">管理账号</h2>
+          <button
+            type="button"
+            className="cz-acct-mgr__btn cz-acct-mgr__btn--ico cz-acct-mgr__usage"
+            aria-label="查看全部账号的总用量"
+            title="全部后端、账号的请求次数、token 与花费"
+            onClick={() => setLedgerTarget('all')}
+          >
+            <Icon name="chart" size={11} />
+            总用量
+          </button>
           <button type="button" className="cz-acct-mgr__x" aria-label="关闭" title="关闭" onClick={close}>
             <Icon name="close" size={14} />
           </button>
@@ -987,7 +999,10 @@ export function AccountManager(p: AccountManagerProps) {
         document.body,
       )}
       {ledgerTarget && (
-        <LedgerPanel target={ledgerTarget} onClose={() => setLedgerTarget(null)} />
+        <UsageOverview
+          initial={ledgerTarget === 'all' ? null : ledgerTarget}
+          onClose={() => setLedgerTarget(null)}
+        />
       )}
     </>
   );

@@ -63,6 +63,8 @@ export interface LedgerPanelProps {
   now?: number;
   /** true = 内嵌渲染（不包遮罩、不 portal），便于 dev 调试页直接展示多场景；默认 false 为模态弹层 */
   inline?: boolean;
+  /** 配合 inline：去掉顶栏与外框，嵌在总用量面板里只显示额度窗口 */
+  bare?: boolean;
 }
 
 const easeOutQuart = (t: number) => 1 - (1 - t) ** 4;
@@ -275,6 +277,7 @@ export function LedgerPanel({
   defaultExpandedId = null,
   now: nowProp,
   inline = false,
+  bare = false,
 }: LedgerPanelProps) {
   const scrimRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -433,12 +436,12 @@ export function LedgerPanel({
   const panelBody = (
     <div
       ref={panelRef}
-      className={`cz-ledger${inline ? ' is-inline' : ' cz-ledger-modal'}${leaving ? ' is-leaving' : ''}`}
+      className={`cz-ledger${inline ? ' is-inline' : ' cz-ledger-modal'}${inline && bare ? ' is-bare' : ''}${leaving ? ' is-leaving' : ''}`}
       role={inline ? 'region' : 'dialog'}
       aria-modal={inline ? undefined : 'true'}
       aria-label={`${target.accountName} 用量统计`}
     >
-      <div className="cz-ledger__head">
+      {!(inline && bare) && <div className="cz-ledger__head">
         <div className="cz-ledger__ident">
           <span className="cz-ledger__brand">
             <BrandIcon kind={brand} size={16} />
@@ -476,7 +479,7 @@ export function LedgerPanel({
             </button>
           )}
         </div>
-      </div>
+      </div>}
 
       {listState.status === 'ok' && !enabled && (
         <div className="cz-ledger__banner is-warn" role="alert">
@@ -520,9 +523,9 @@ export function LedgerPanel({
       {listState.status === 'ok' && windows.length === 0 && (
         <div className="cz-ledger__state">
           <Icon name="chart" size={20} />
-          <div className="cz-ledger__state-title">暂无用量记录</div>
+          <div className="cz-ledger__state-title">这个账号还没有额度窗口记录</div>
           <div className="cz-ledger__state-desc">
-            从现在开始记录 Cosyee 发出的请求，不含历史；额度数据在使用时自动更新。
+            额度窗口按账号报出的额度百分比切分，使用这个账号后会自动出现{bare ? '。' : '；请求次数和花费可在总用量里查看。'}
           </div>
         </div>
       )}

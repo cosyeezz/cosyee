@@ -1373,6 +1373,7 @@ html.cz-browser-docked .cz-acct-dlg { width: min(400px, calc(100vw - var(--cz-br
 .cz-acct-mgr > .cz-sidebar__acct-note { padding: 6px 0 0; }
 .cz-acct-mgr__head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .cz-acct-mgr__title { margin: 0; font-size: 14px; font-weight: 600; }
+.cz-acct-mgr__usage { margin-left: auto; }
 .cz-acct-mgr__x {
   width: 24px;
   height: 24px;

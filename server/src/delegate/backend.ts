@@ -40,6 +40,8 @@ export interface BackendRunOptions {
   defaults?: BackendDefaults;
   /** 智能体定义里的强度：用户设置没填强度时才用，只用于新会话 */
   effort?: DelegateEffort;
+  /** 续接已有会话时按委派路线恢复的模型 / 强度 */
+  resume?: { model: string | null; effort: DelegateEffort | null };
   /** 同步给子代理的 MCP server（已按后端能接收的类型过滤；只在新建 / 恢复会话时生效） */
   mcpServers?: readonly SyncedMcp[];
   signal: AbortSignal;

@@ -15,7 +15,7 @@ export type LedgerAccountKind = 'subscription' | 'api' | 'kiro';
 /** 请求层级：main = 主代理；native = CLI 原生子代理（Agent/Task）；delegate = Cosyee 委派；internal = 自动标题 / compact / WebSearch 等内部调用（按每轮总量差额兜底） */
 export type LedgerLayer = 'main' | 'native' | 'delegate' | 'internal';
 
-/** 额度窗口种类：session = 5 小时；weekly = 周；scoped = 按模型的周额度（group = 模型名）；monthly = 月（Kiro credits） */
+/** 额度窗口种类：session = 5 小时；weekly = 周；scoped = 按模型的额度（group = 模型名；Claude 为周额度，CodeBuddy 为日额度）；monthly = 月（Kiro credits） */
 export type LedgerWindowKind = 'session' | 'weekly' | 'scoped' | 'monthly';
 
 export interface LedgerTokens {
@@ -122,4 +122,71 @@ export interface LedgerWindowDetail extends LedgerWindowSummary {
   rows: LedgerBreakdownRow[];
   /** 窗口内额度快照，按时间正序（相邻重复值已合并） */
   snapshots: LedgerSnapshotPoint[];
+}
+
+// ─── 总用量（GET /api/ledger/summary?range=1d|7d|30d） ───
+// 按账本请求聚合（不依赖额度快照），覆盖所有后端与账号。
+
+/** 统计范围：1d = 今天（本地时区 0 点起）；7d / 30d = 含今天在内的最近 7 / 30 个自然日 */
+export type LedgerSummaryRange = '1d' | '7d' | '30d';
+
+/** 一组请求的合计 */
+export interface LedgerUsageTotals {
+  requests: number;
+  tokens: LedgerTokens;
+  /** 等效 API 花费（美元，不含未计价请求） */
+  costUsd: number;
+  /** 未计价请求数：价格表里找不到模型，或是未定稿估算请求 */
+  unpricedRequests: number;
+  /** Kiro CLI 直接报的 credits 合计；没有时不设 */
+  credits?: number;
+}
+
+export interface LedgerSummaryModel extends LedgerUsageTotals {
+  /** 模型名；请求没记模型时为 null */
+  model: string | null;
+}
+
+export interface LedgerSummaryAccount extends LedgerUsageTotals {
+  account: string;
+  /** 账号显示名（取不到时为 null） */
+  accountName: string | null;
+  accountKind: LedgerAccountKind;
+  /** 按请求数倒序 */
+  models: LedgerSummaryModel[];
+}
+
+export interface LedgerSummaryBackend extends LedgerUsageTotals {
+  backend: LedgerBackend;
+  /** 按请求数倒序 */
+  accounts: LedgerSummaryAccount[];
+}
+
+/** 一个自然日（服务端本地时区）的合计，按后端拆开 */
+export interface LedgerSummaryDay {
+  /** YYYY-MM-DD */
+  day: string;
+  /** 当天 0 点（毫秒） */
+  start: number;
+  /** 当天没有请求的后端不出现 */
+  byBackend: Partial<Record<LedgerBackend, LedgerUsageTotals>>;
+  /**
+   * 按树节点拆开，供前端选中账号 / 模型时画按天柱；当天没有请求的节点不出现。
+   * 键：账号 = `${backend}|${account}`；模型 = `${backend}|${account}|${model ?? ''}`
+   */
+  byNode: Record<string, LedgerUsageTotals>;
+}
+
+export interface LedgerSummary {
+  /** 账本是否在工作；false 时其余字段为空值 */
+  enabled: boolean;
+  range: LedgerSummaryRange;
+  /** 统计区间 [sinceAt, untilAt)（毫秒） */
+  sinceAt: number;
+  untilAt: number;
+  totals: LedgerUsageTotals;
+  /** 区间内每天一项（含没有请求的日子），按日期正序 */
+  daily: LedgerSummaryDay[];
+  /** 后端 → 账号 → 模型，各层按请求数倒序 */
+  tree: LedgerSummaryBackend[];
 }

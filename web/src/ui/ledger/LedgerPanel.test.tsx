@@ -24,6 +24,7 @@ import {
   unpricedHint,
 } from './format';
 import { LedgerPanel } from './LedgerPanel';
+import { mockLedgerSummary } from '../../dev/ledger-summary-mock';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -155,7 +156,7 @@ describe('LedgerPanel', () => {
     vi.spyOn(api, 'ledgerWindows').mockResolvedValue({ enabled: true, windows: [] });
     mount(<LedgerPanel target={{ backend: 'claude', account: 'default', accountName: 'cosyeey' }} onClose={() => {}} now={NOW} />);
     await flush();
-    expect(document.body.textContent).toContain('从现在开始记录 Cosyee 发出的请求，不含历史');
+    expect(document.body.textContent).toContain('这个账号还没有额度窗口记录');
 
     act(() => root?.unmount());
     vi.spyOn(api, 'ledgerWindows').mockResolvedValue({ enabled: false, windows: [] });
@@ -242,8 +243,9 @@ describe('LedgerPanel', () => {
     expect(document.body.textContent).toContain('400K');
   });
 
-  it('AccountManager 的各类账号卡片均提供用量统计入口并按账号过滤', async () => {
+  it('AccountManager 的各类账号卡片均提供用量入口，点开总用量并预选该账号', async () => {
     const listSpy = vi.spyOn(api, 'ledgerWindows').mockResolvedValue({ enabled: true, windows: [] });
+    const summarySpy = vi.spyOn(api, 'ledgerSummary').mockImplementation((range) => Promise.resolve(mockLedgerSummary(range, NOW, true)));
     vi.spyOn(api, 'components').mockResolvedValue({ list: [] });
 
     const data: AccountList = {
@@ -301,16 +303,20 @@ describe('LedgerPanel', () => {
     );
     await flush();
 
-    expect(document.querySelector('[aria-label="查看「ClaudeUser」用量统计"]')).not.toBeNull();
-    expect(document.querySelector('[aria-label="查看「KiroUser」用量统计"]')).not.toBeNull();
-    expect(document.querySelector('[aria-label="查看「AgyUser」用量统计"]')).not.toBeNull();
-    const codexBtn = document.querySelector('[aria-label="查看「CodexUser」用量统计"]')!;
+    expect(document.querySelector('[aria-label="查看「ClaudeUser」用量"]')).not.toBeNull();
+    expect(document.querySelector('[aria-label="查看「KiroUser」用量"]')).not.toBeNull();
+    expect(document.querySelector('[aria-label="查看「AgyUser」用量"]')).not.toBeNull();
+    const codexBtn = document.querySelector('[aria-label="查看「CodexUser」用量"]')!;
     expect(codexBtn).not.toBeNull();
 
     click(codexBtn);
     await flush();
 
+    expect(summarySpy).toHaveBeenCalledWith('7d');
+    expect(document.querySelector('.cz-uov')).not.toBeNull();
+    // 预选账号本期没有请求：仍选中它并嵌入它的额度窗口
+    expect(document.querySelector('.cz-uov__title')?.textContent).toBe('CodexUser');
     expect(listSpy).toHaveBeenCalledWith({ backend: 'codex', account: 'x1' });
-    expect(document.querySelector('.cz-ledger')).not.toBeNull();
+    expect(document.querySelector('.cz-ledger.is-bare')).not.toBeNull();
   });
 });

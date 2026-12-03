@@ -102,9 +102,9 @@ export const agyAcpFlavor: AcpFlavor = {
   },
 
   async configureSession({ session, runOptions: o, isNewSession, getCachedModels, ensureModels }) {
-    const model = isNewSession ? (o.defaults?.model ?? undefined) : undefined;
-    // 用户设置里的默认强度优先，没填再用智能体定义里的强度
-    const effort = isNewSession ? (o.defaults?.effort ?? o.effort ?? undefined) : undefined;
+    const model = isNewSession ? (o.defaults?.model ?? undefined) : (o.resume?.model ?? undefined);
+    // 用户设置里的默认强度优先，没填再用智能体定义里的强度；续接按委派路线恢复
+    const effort = isNewSession ? (o.defaults?.effort ?? o.effort ?? undefined) : (o.resume?.effort ?? undefined);
     if (model || effort) {
       // 只给了基础模型或强度，得有列表才能拼出完整 id
       const complete = !!model && (!!effort || !!splitModelId(model).effort);

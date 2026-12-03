@@ -9,10 +9,15 @@ import {
   DEFAULT_PROMPTS_PER_PROC,
   MAX_DELEGATES_PER_CWD,
   type AcpAccountRef,
+  type AcpCachedModels,
+  type AcpConfigureSessionContext,
   type AcpFlavor,
   type AcpPoolOptions,
+  type AcpSessionRpc,
   type AcpUsageAdapter,
 } from './delegate/acpPool.js';
+import { agyAcpFlavor } from './delegate/agyAcp.js';
+import { codebuddyAcpFlavor } from './delegate/codebuddyAcp.js';
 
 type Json = Record<string, any>;
 type Reply = { result: Json } | { error: Json } | 'none' | undefined;
@@ -606,5 +611,177 @@ describe('取消 / 卡死时的最终用量上报', () => {
       expect(t.settles).toBe(1);
       expect(t.responses).toHaveLength(responsesPerTurn);
     }
+  });
+});
+
+describe('agy / CodeBuddy 续接恢复模型与强度', () => {
+  function makeSession(initialModel?: string) {
+    const calls: Array<{ method: string; params: Json }> = [];
+    const session: AcpSessionRpc = {
+      sessionId: 'sess-1',
+      account: { id: 'acc-1', dir: '/tmp/acc-1', label: '测试号' },
+      model: initialModel,
+      request: vi.fn(async (method: string, params: Json) => {
+        calls.push({ method, params });
+        return {};
+      }),
+      notify: vi.fn(),
+    };
+    return { session, calls };
+  }
+
+  function agyCachedModels(): AcpCachedModels {
+    const parsed = agyAcpFlavor.parseModels(
+      {
+        currentModelId: 'gemini-4-neon-high',
+        availableModels: [
+          { modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' },
+          { modelId: 'gemini-4-neon-medium', name: 'Gemini 4 Neon (Medium)' },
+          { modelId: 'gemini-4-neon-low', name: 'Gemini 4 Neon (Low)' },
+        ],
+      },
+      100,
+    )!;
+    return { list: parsed.list, currentModelId: parsed.currentModelId ?? null, raw: parsed.raw, at: 100 };
+  }
+
+  function codebuddyCachedModels(): AcpCachedModels {
+    const parsed = codebuddyAcpFlavor.parseModels(
+      {
+        currentModelId: 'hy4std',
+        availableModels: [
+          {
+            modelId: 'hy4std',
+            name: 'HY4 Std',
+            _meta: { effortOptions: [{ value: 'low' }, { value: 'high' }] },
+          },
+          {
+            modelId: 'glm-5',
+            name: 'GLM-5',
+            _meta: { effortOptions: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }] },
+          },
+        ],
+      },
+      100,
+    )!;
+    return { list: parsed.list, currentModelId: parsed.currentModelId ?? null, raw: parsed.raw, at: 100 };
+  }
+
+  function runCtx(
+    session: AcpSessionRpc,
+    cached: AcpCachedModels,
+    isNewSession: boolean,
+    overrides: Partial<AcpConfigureSessionContext['runOptions']>,
+  ): AcpConfigureSessionContext {
+    return {
+      session,
+      isNewSession,
+      isFirstAttempt: true,
+      getCachedModels: () => cached,
+      ensureModels: async () => cached,
+      runOptions: {
+        binPath: 'cli',
+        cwd: process.cwd(),
+        prompt: 'hi',
+        signal: new AbortController().signal,
+        ...overrides,
+      },
+    };
+  }
+
+  it('agy 续接时按 resume 拼接强度后缀并调用 session/set_model', async () => {
+    const { session, calls } = makeSession('gemini-4-neon-high');
+    const reported: Array<{ model: string; effort?: string | null }> = [];
+    await agyAcpFlavor.configureSession!(
+      runCtx(session, agyCachedModels(), false, {
+        sessionId: 'sess-1',
+        resume: { model: 'gemini-4-neon', effort: 'medium' },
+        onModel: (m) => reported.push(m),
+      }),
+    );
+    expect(calls).toEqual([{ method: 'session/set_model', params: { sessionId: 'sess-1', modelId: 'gemini-4-neon-medium' } }]);
+    expect(session.model).toBe('gemini-4-neon-medium');
+    expect(reported).toEqual([{ model: 'gemini-4-neon', effort: 'medium' }]);
+  });
+
+  it('agy 续接时 resume 与当前模型一致则不调用 session/set_model', async () => {
+    const { session, calls } = makeSession('gemini-4-neon-medium');
+    await agyAcpFlavor.configureSession!(
+      runCtx(session, agyCachedModels(), false, {
+        sessionId: 'sess-1',
+        resume: { model: 'gemini-4-neon', effort: 'medium' },
+      }),
+    );
+    expect(calls).toEqual([]);
+  });
+
+  it('agy 新会话仍按 defaults / effort 配置，忽略 resume', async () => {
+    const { session, calls } = makeSession('gemini-4-neon-high');
+    await agyAcpFlavor.configureSession!(
+      runCtx(session, agyCachedModels(), true, {
+        defaults: { model: 'gemini-4-neon', effort: 'low' },
+        resume: { model: 'gemini-4-neon', effort: 'medium' },
+      }),
+    );
+    expect(calls).toEqual([{ method: 'session/set_model', params: { sessionId: 'sess-1', modelId: 'gemini-4-neon-low' } }]);
+    expect(session.model).toBe('gemini-4-neon-low');
+  });
+
+  it('CodeBuddy 续接时按 resume 切模型并设置 thought_level', async () => {
+    const { session, calls } = makeSession('hy4std');
+    const reported: Array<{ model: string; effort?: string | null }> = [];
+    await codebuddyAcpFlavor.configureSession!(
+      runCtx(session, codebuddyCachedModels(), false, {
+        sessionId: 'sess-1',
+        resume: { model: 'glm-5', effort: 'medium' },
+        onModel: (m) => reported.push(m),
+      }),
+    );
+    expect(calls).toEqual([
+      { method: 'session/set_mode', params: { sessionId: 'sess-1', modeId: 'fullAccess' } },
+      { method: 'session/set_model', params: { sessionId: 'sess-1', modelId: 'glm-5' } },
+      { method: 'session/set_config_option', params: { sessionId: 'sess-1', configId: 'thought_level', value: 'medium' } },
+    ]);
+    expect(session.model).toBe('glm-5');
+    expect(reported).toEqual([{ model: 'glm-5', effort: 'medium' }]);
+  });
+
+  it('CodeBuddy 续接时 resume 与当前模型一致则不调用 session/set_model，但仍设 thought_level', async () => {
+    const { session, calls } = makeSession('glm-5');
+    await codebuddyAcpFlavor.configureSession!(
+      runCtx(session, codebuddyCachedModels(), false, {
+        sessionId: 'sess-1',
+        resume: { model: 'glm-5', effort: 'high' },
+      }),
+    );
+    expect(calls).toEqual([
+      { method: 'session/set_mode', params: { sessionId: 'sess-1', modeId: 'fullAccess' } },
+      { method: 'session/set_config_option', params: { sessionId: 'sess-1', configId: 'thought_level', value: 'high' } },
+    ]);
+  });
+
+  it('CodeBuddy 续接时账号模型列表不含目标模型则不切模型；新会话仍按 defaults 配置', async () => {
+    const { session: s1, calls: c1 } = makeSession('hy4std');
+    await codebuddyAcpFlavor.configureSession!(
+      runCtx(s1, codebuddyCachedModels(), false, {
+        sessionId: 'sess-1',
+        resume: { model: 'non-existent-model', effort: null },
+      }),
+    );
+    expect(c1).toEqual([{ method: 'session/set_mode', params: { sessionId: 'sess-1', modeId: 'fullAccess' } }]);
+    expect(s1.model).toBe('hy4std');
+
+    const { session: s2, calls: c2 } = makeSession('hy4std');
+    await codebuddyAcpFlavor.configureSession!(
+      runCtx(s2, codebuddyCachedModels(), true, {
+        defaults: { model: 'glm-5', effort: 'low' },
+        resume: { model: 'hy4std', effort: 'high' },
+      }),
+    );
+    expect(c2).toEqual([
+      { method: 'session/set_mode', params: { sessionId: 'sess-1', modeId: 'fullAccess' } },
+      { method: 'session/set_model', params: { sessionId: 'sess-1', modelId: 'glm-5' } },
+      { method: 'session/set_config_option', params: { sessionId: 'sess-1', configId: 'thought_level', value: 'low' } },
+    ]);
   });
 });

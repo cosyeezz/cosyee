@@ -1,6 +1,7 @@
 // 订阅用量统计调试页：http://127.0.0.1:5173/?dev=ledger
 // 支持参数：
-//   scene=claude|agy|codex|kiro|empty|disabled|error|manager
+//   scene=claude|agy|codex|kiro|empty|disabled|error|manager|overview|overview-acct|overview-empty
+//   range=1d|7d|30d（总用量场景的初始范围）
 //   theme=dark|light
 //   expand=1（自动展开首个窗口）
 import { useEffect, useState } from 'react';
@@ -9,6 +10,7 @@ import type {
   AgyAccountList,
   CodexAccountList,
   LedgerBackend,
+  LedgerSummaryRange,
   LedgerWindowDetail,
   LedgerWindowList,
 } from '@cosyee/shared';
@@ -18,6 +20,8 @@ import '../ui/sidebar/Sidebar.css';
 import { api } from '../core/api';
 import { TOKEN_UNIT_ORDER, TOKEN_UNIT_STORAGE_KEY } from '../ui/ledger/format';
 import { LedgerPanel, type LedgerTarget } from '../ui/ledger/LedgerPanel';
+import { UsageOverview } from '../ui/ledger/UsageOverview';
+import { mockLedgerSummary } from './ledger-summary-mock';
 import { AccountManager } from '../ui/sidebar/AccountManager';
 
 const H = 3_600_000;
@@ -25,7 +29,9 @@ const D = 24 * H;
 // 固定基准时间，保证截图与交互稳定可复现
 const NOW = new Date(2026, 10, 27, 15, 20, 0).getTime();
 
-type SceneId = 'claude' | 'agy' | 'codex' | 'kiro' | 'empty' | 'disabled' | 'error' | 'manager';
+type SceneId = 'claude' | 'agy' | 'codex' | 'kiro' | 'empty' | 'disabled' | 'error' | 'manager' | 'overview' | 'overview-acct' | 'overview-empty';
+type OverviewScene = 'overview' | 'overview-acct' | 'overview-empty';
+const isOverview = (s: SceneId): s is OverviewScene => s === 'overview' || s === 'overview-acct' || s === 'overview-empty';
 
 const SCENES: { id: SceneId; label: string }[] = [
   { id: 'claude', label: 'Claude 订阅' },
@@ -36,6 +42,9 @@ const SCENES: { id: SceneId; label: string }[] = [
   { id: 'disabled', label: '账本停用' },
   { id: 'error', label: '加载失败' },
   { id: 'manager', label: '账号管理入口' },
+  { id: 'overview', label: '总用量' },
+  { id: 'overview-acct', label: '总用量·预选账号' },
+  { id: 'overview-empty', label: '总用量·无请求' },
 ];
 
 const DETAILS: Record<string, LedgerWindowDetail> = {
@@ -552,7 +561,7 @@ const DETAILS: Record<string, LedgerWindowDetail> = {
 
 const stripDetail = ({ rows: _r, snapshots: _s, ...sum }: LedgerWindowDetail) => sum;
 
-const SCENE_LISTS: Record<Exclude<SceneId, 'error' | 'manager'>, LedgerWindowList> = {
+const SCENE_LISTS: Record<Exclude<SceneId, 'error' | 'manager' | OverviewScene>, LedgerWindowList> = {
   claude: {
     enabled: true,
     windows: [
@@ -585,7 +594,7 @@ const SCENE_LISTS: Record<Exclude<SceneId, 'error' | 'manager'>, LedgerWindowLis
   disabled: { enabled: false, windows: [] },
 };
 
-const SCENE_TARGETS: Record<Exclude<SceneId, 'manager'>, LedgerTarget> = {
+const SCENE_TARGETS: Record<Exclude<SceneId, 'manager' | OverviewScene>, LedgerTarget> = {
   claude: { backend: 'claude', account: 'default', accountName: 'cosyeey', brand: 'claude', plan: 'Max' },
   agy: { backend: 'agy', account: 'agy-main', accountName: 'alex.chen@example.com', brand: 'agy', plan: 'Pro' },
   codex: { backend: 'codex', account: 'codex-pro', accountName: '主力 Pro', brand: 'codex', plan: 'Pro' },
@@ -619,7 +628,7 @@ let currentScene: SceneId = 'claude';
 const apiRec = api as unknown as Record<string, unknown>;
 apiRec.ledgerWindows = (o: { backend?: LedgerBackend; account?: string } = {}) => {
   if (currentScene === 'error') return Promise.reject(new Error('HTTP 503: 账本服务暂不可用'));
-  if (currentScene === 'manager') {
+  if (currentScene === 'manager' || isOverview(currentScene)) {
     if (o.backend === 'agy') return Promise.resolve(SCENE_LISTS.agy);
     if (o.backend === 'codex') return Promise.resolve(SCENE_LISTS.codex);
     if (o.account === 'k1') return Promise.resolve(SCENE_LISTS.kiro);
@@ -627,6 +636,8 @@ apiRec.ledgerWindows = (o: { backend?: LedgerBackend; account?: string } = {}) =
   }
   return Promise.resolve(SCENE_LISTS[currentScene]);
 };
+apiRec.ledgerSummary = (range: LedgerSummaryRange) =>
+  Promise.resolve(mockLedgerSummary(range, NOW, currentScene === 'overview-empty'));
 apiRec.ledgerWindowDetail = (id: string) => {
   const hit = DETAILS[id];
   if (!hit) return Promise.reject(new Error('HTTP 404: 窗口不存在'));
@@ -654,9 +665,11 @@ export default function LedgerDev() {
     document.documentElement.dataset.theme = theme;
   }, [theme]);
 
-  const target = scene !== 'manager' ? SCENE_TARGETS[scene] : null;
+  const target = scene !== 'manager' && !isOverview(scene) ? SCENE_TARGETS[scene] : null;
+  const rangeParam = params.get('range');
+  const overviewRange: LedgerSummaryRange = rangeParam === '1d' || rangeParam === '30d' ? rangeParam : '7d';
   const firstId =
-    expandFirst && scene !== 'error' && scene !== 'manager'
+    expandFirst && scene !== 'error' && scene !== 'manager' && !isOverview(scene)
       ? SCENE_LISTS[scene].windows[0]?.id ?? null
       : null;
 
@@ -710,6 +723,19 @@ export default function LedgerDev() {
           {theme === 'dark' ? '切换浅色' : '切换深色'}
         </button>
       </div>
+
+      {isOverview(scene) && (
+        <div className="dev-uov-host" style={{ width: 'min(980px, 100%)' }}>
+          <UsageOverview
+            key={scene}
+            inline
+            now={NOW}
+            defaultRange={overviewRange}
+            initial={scene === 'overview-acct' ? { backend: 'codebuddy', account: 'cb-sky', accountName: 'Sky', plan: 'Pro' } : null}
+            onClose={() => {}}
+          />
+        </div>
+      )}
 
       {scene !== 'manager' && target && (
         <div style={{ width: 'min(820px, 100%)' }}>

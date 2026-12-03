@@ -211,13 +211,13 @@ export function windowRequestBackends(shell: { backend: LedgerBackend; accountKi
   return shell.backend === 'claude' && shell.accountKind === 'kiro' ? ['claude', 'kirocli'] : [shell.backend];
 }
 
-const roundCredits = (n: number): number => Math.round(n * 1e6) / 1e6;
+export const roundCredits = (n: number): number => Math.round(n * 1e6) / 1e6;
 
-function emptyTokens(): LedgerTokens {
+export function emptyTokens(): LedgerTokens {
   return { input: 0, create5m: 0, create1h: 0, read: 0, output: 0, reasoning: 0 };
 }
 
-function addTokens(dst: LedgerTokens, r: LedgerRequest): void {
+export function addTokens(dst: LedgerTokens, r: LedgerRequest): void {
   dst.input += r.input;
   dst.create5m += r.create5m;
   dst.create1h += r.create1h;
@@ -226,7 +226,7 @@ function addTokens(dst: LedgerTokens, r: LedgerRequest): void {
   dst.reasoning += r.reasoning;
 }
 
-function calcRequestCost(table: PriceTable, r: LedgerRequest): number | null {
+export function calcRequestCost(table: PriceTable, r: LedgerRequest): number | null {
   const parts = requestCost(table, {
     model: r.model ?? undefined,
     input: r.input,
@@ -244,7 +244,7 @@ function calcRequestCost(table: PriceTable, r: LedgerRequest): number | null {
  * 未定稿估算点：没有按本轮合计分摊过的估算请求，整次总量全记在 input 上（如被中断的 agy 轮次）。
  * 数据不带 allocated 字段时按形状兜底：已分摊的点一定拆出了缓存读写或输出。
  */
-function isUnfinalizedEstimate(r: LedgerRequest): boolean {
+export function isUnfinalizedEstimate(r: LedgerRequest): boolean {
   if (!r.estimated) return false;
   if (r.allocated !== undefined) return !r.allocated;
   return r.read === 0 && r.output === 0 && r.create5m === 0 && r.create1h === 0;

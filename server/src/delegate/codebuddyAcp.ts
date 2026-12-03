@@ -168,8 +168,8 @@ export const codebuddyAcpFlavor: AcpFlavor = {
     // 每轮都设 fullAccess（续接的旧会话可能还停在以前的 plan 模式）；只读只靠提示词，不切权限模式
     await session.request('session/set_mode', { sessionId: sid, modeId: 'fullAccess' }).catch(() => {});
 
-    const wantModel = isNewSession ? (o.defaults?.model ?? undefined) : undefined;
-    const wantEffort = isNewSession ? (o.defaults?.effort ?? o.effort ?? undefined) : undefined;
+    const wantModel = isNewSession ? (o.defaults?.model ?? undefined) : (o.resume?.model ?? undefined);
+    const wantEffort = isNewSession ? (o.defaults?.effort ?? o.effort ?? undefined) : (o.resume?.effort ?? undefined);
     let effort: DelegateEffort | null = null;
     if (wantModel || wantEffort) {
       const cached = getCachedModels() ?? (await ensureModels());

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { DEFAULT_SUBAGENTS, DELEGATE_ROUTE_SUBTYPE, delegateRouteOf, type SubagentAvailability, type SubagentConfig } from '@cosyee/shared';
+import { DEFAULT_SUBAGENTS, DELEGATE_ROUTE_SUBTYPE, delegateRouteOf, type DelegateModelList, type SubagentAvailability, type SubagentConfig } from '@cosyee/shared';
 import type { Json } from './transcript.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './delegate/backend.js';
 import { type DelegateCtx, DelegateJobs, type DelegateRouteChoice } from './delegate/jobs.js';
@@ -425,5 +425,178 @@ describe('委派任务与额度记忆', () => {
     expect(bad.runs).toHaveLength(2);
     expect(seen).toEqual([{ onDefault: true }]);
     expect(textOf(r2)).toContain('已改用同账号的默认模型');
+  });
+});
+
+describe('委派续接恢复路线与换号模型过滤', () => {
+  function modelList(values: string[]): DelegateModelList {
+    return {
+      models: values.map((v) => ({ value: v, displayName: v, efforts: [] })),
+      current: values[0] ? { model: values[0], effort: null } : null,
+      at: 100,
+    };
+  }
+
+  it('续接时后端收到 opts.resume（模型与强度来自 persistedRoute），路线事件也带模型和强度', async () => {
+    const agy = fake('agy', ok('agy'));
+    const { call, jobs, ctx, routeEvents } = setup(
+      () => ({
+        backend: agy.backend,
+        group: 'agy',
+        accountId: 'accA',
+        defaults: { model: 'gemini-4-neon', effort: 'medium' },
+        route: { backend: 'agy', group: 'agy', model: 'gemini-4-neon', effort: 'medium' },
+      }),
+      () => null,
+      agy.backend,
+    );
+    const r1 = await call('Explore', 'tr1');
+    expect(r1.isError).toBeUndefined();
+    expect(agy.runs[0]!.resume).toBeUndefined();
+
+    const r2 = await jobs.callTool(
+      'delegate_send',
+      { conversation_id: cidOf(r1), message: '继续' },
+      ctx(),
+      'tr1b',
+      new AbortController().signal,
+    );
+    expect(r2.isError).toBeUndefined();
+    for (let i = 0; i < 50 && agy.runs.length < 2; i++) await new Promise((r) => setTimeout(r, 10));
+    expect(agy.runs).toHaveLength(2);
+    expect(agy.runs[1]!.sessionId).toBe('agy-accA-sid');
+    expect(agy.runs[1]!.resume).toEqual({ model: 'gemini-4-neon', effort: 'medium' });
+
+    const lastRoute = delegateRouteOf(routeEvents('tr1').at(-1));
+    expect(lastRoute).toMatchObject({
+      backend: 'agy',
+      accountId: 'accA',
+      model: 'gemini-4-neon',
+      effort: 'medium',
+    });
+  });
+
+  it('续接前换号时跳过不支持路线模型的账号，换到支持的账号', async () => {
+    const avail: Record<string, SubagentAvailability> = {
+      accA: { ok: true },
+      accNoModel: { ok: true },
+      accGood: { ok: true },
+    };
+    const agy = fake('agy', ok('agy'), avail);
+    const modelsByAcc: Record<string, DelegateModelList> = {
+      accA: modelList(['gemini-4-neon']),
+      accNoModel: modelList(['other-model']),
+      accGood: modelList(['gemini-4-neon']),
+    };
+    const routeDeps = {
+      backendFor: (id: string) => (id === 'agy' ? agy.backend : null),
+      accountsForGroup: (g: string) => (g === 'agy' ? ['accA', 'accNoModel', 'accGood'] : []),
+      cachedModels: (_backend: string, accId: string) => modelsByAcc[accId] ?? null,
+    };
+    const { jobs, ctx } = setup(
+      () => ({
+        backend: agy.backend,
+        group: 'agy',
+        accountId: 'accA',
+        defaults: { model: 'gemini-4-neon', effort: 'medium' },
+        route: { backend: 'agy', group: 'agy', model: 'gemini-4-neon', effort: 'medium' },
+      }),
+      () => null,
+      agy.backend,
+    );
+    const ctxWithDeps = (): DelegateCtx => ({ ...ctx(), backendFor: routeDeps.backendFor, routeDeps });
+    const r1 = await jobs.callTool(
+      'delegate',
+      { description: 'd', prompt: 'p', agent: 'Explore', run_in_background: false },
+      ctxWithDeps(),
+      'tr2',
+      new AbortController().signal,
+    );
+    expect(r1.isError).toBeUndefined();
+    expect(agy.runs[0]!.routeAccountId).toBe('accA');
+
+    // accA 失效后触发续接前换号：accNoModel 不支持 gemini-4-neon 应被跳过，换到 accGood
+    avail.accA = { ok: false, reason: '未登录' };
+    const r2 = await jobs.callTool(
+      'delegate_send',
+      { conversation_id: cidOf(r1), message: '继续' },
+      ctxWithDeps(),
+      'tr2b',
+      new AbortController().signal,
+    );
+    expect(r2.isError).toBeUndefined();
+    for (let i = 0; i < 50 && agy.runs.length < 2; i++) await new Promise((r) => setTimeout(r, 10));
+    expect(agy.runs).toHaveLength(2);
+    expect(agy.runs[1]!.routeAccountId ?? agy.runs[1]!.accountId).toBe('accGood');
+  });
+
+  it('失败换号时跳过不支持路线模型的账号；全部不支持时不静默换号', async () => {
+    const agy = fake('agy', async (o) => {
+      const acc = o.routeAccountId ?? o.accountId ?? 'default';
+      if (acc === 'accA') {
+        throw new BackendError('额度已用完', undefined, acc, { replyIsError: true });
+      }
+      return ok('agy')(o, 1);
+    });
+    const modelsByAcc: Record<string, DelegateModelList> = {
+      accA: modelList(['gemini-4-neon']),
+      accNoModel: modelList(['other-model']),
+    };
+    const routeDeps = {
+      backendFor: (id: string) => (id === 'agy' ? agy.backend : null),
+      accountsForGroup: (g: string) => (g === 'agy' ? ['accA', 'accNoModel'] : []),
+      cachedModels: (_backend: string, accId: string) => modelsByAcc[accId] ?? null,
+    };
+    const { jobs, ctx } = setup(
+      () => ({
+        backend: agy.backend,
+        group: 'agy',
+        accountId: 'accA',
+        defaults: { model: 'gemini-4-neon', effort: 'medium' },
+        route: { backend: 'agy', group: 'agy', model: 'gemini-4-neon', effort: 'medium' },
+      }),
+      () => null,
+      agy.backend,
+    );
+    const r = await jobs.callTool(
+      'delegate',
+      { description: 'd', prompt: 'p', agent: 'Explore', run_in_background: false },
+      { ...ctx(), backendFor: routeDeps.backendFor, routeDeps },
+      'tr3',
+      new AbortController().signal,
+    );
+    expect(r.isError).toBe(true);
+    // 不能静默切到不支持 gemini-4-neon 的 accNoModel
+    expect(agy.runs.map((run) => run.routeAccountId ?? run.accountId)).toEqual(['accA']);
+  });
+
+  it('persistedRoute.backend 与实际后端不同时不传 opts.resume', async () => {
+    const claude = fake('claude', ok('claude'));
+    const { call, jobs, ctx } = setup(
+      () => ({
+        backend: claude.backend,
+        group: 'claude',
+        accountId: 'accB',
+        defaults: { model: 'opus', effort: 'high' },
+        route: { backend: 'agy', group: 'agy', model: 'gemini-4-neon', effort: 'medium' },
+      }),
+      () => null,
+      claude.backend,
+    );
+    const r1 = await call('Explore', 'tr4');
+    expect(r1.isError).toBeUndefined();
+
+    const r2 = await jobs.callTool(
+      'delegate_send',
+      { conversation_id: cidOf(r1), message: '继续' },
+      ctx(),
+      'tr4b',
+      new AbortController().signal,
+    );
+    expect(r2.isError).toBeUndefined();
+    for (let i = 0; i < 50 && claude.runs.length < 2; i++) await new Promise((r) => setTimeout(r, 10));
+    expect(claude.runs).toHaveLength(2);
+    expect(claude.runs[1]!.sessionId).toBe('claude-accB-sid');
+    expect(claude.runs[1]!.resume).toBeUndefined();
   });
 });

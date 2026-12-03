@@ -1,0 +1,466 @@
+/* 总用量面板：左树右详情。磨砂面板 + 发丝边 + 顶沿高光，关键数字放大，比例用细条。 */
+.cz-uov__scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 105;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--scrim);
+  -webkit-backdrop-filter: blur(6px) saturate(1.2);
+  backdrop-filter: blur(6px) saturate(1.2);
+  animation: cz-scrim-in 200ms ease-out;
+}
+
+.cz-uov {
+  container-type: inline-size;
+  container-name: cz-uov;
+  display: flex;
+  flex-direction: column;
+  width: min(980px, calc(100vw - 28px));
+  height: min(680px, calc(100dvh - 28px));
+  overflow: hidden;
+  border: 1px solid var(--mat-edge);
+  border-radius: var(--r-lg);
+  background: var(--mat-pop);
+  -webkit-backdrop-filter: var(--mat-blur);
+  backdrop-filter: var(--mat-blur);
+  box-shadow: var(--mat-hi), var(--shadow);
+  color: var(--text);
+  font-size: var(--fs-xs);
+  line-height: 1.45;
+}
+.cz-uov--modal { animation: cz-modal-in 220ms var(--ease-out); }
+.cz-uov.is-inline { width: 100%; }
+
+/* ───── 顶栏 ───── */
+.cz-uov__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  padding: var(--sp-3) var(--sp-4);
+  border-bottom: 1px solid var(--border);
+}
+.cz-uov__head-title {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+.cz-uov__head-title h2 {
+  margin: 0;
+  font-size: var(--fs-lg);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.cz-uov__range-cap {
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.cz-uov__head-acts {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  flex-shrink: 0;
+}
+.cz-uov__head-acts .ui-seg { margin-right: var(--sp-1); }
+
+/* ───── 主体：左树右详情 ───── */
+.cz-uov__body {
+  display: grid;
+  grid-template-columns: minmax(184px, 27%) minmax(0, 1fr);
+  flex: 1;
+  min-height: 0;
+}
+.cz-uov__nav {
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--sp-2);
+  border-right: 1px solid var(--border);
+  background: color-mix(in srgb, var(--text) 2%, transparent);
+}
+.cz-uov__nav-skel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-2);
+}
+.cz-uov__tree {
+  --ui-list-fs: var(--fs-sm);
+  padding: 0;
+  border: 0;
+  background: none;
+}
+.cz-uov__group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.cz-uov__row {
+  position: relative;
+  justify-content: flex-start;
+  width: 100%;
+  gap: var(--sp-2);
+  padding: 0 var(--sp-2);
+  border: 0;
+  background: none;
+  font-family: inherit;
+  text-align: left;
+}
+/* 行底占比细条：同级里这一项占多少 */
+.cz-uov__row::after {
+  content: "";
+  position: absolute;
+  left: var(--row-indent, var(--sp-2));
+  bottom: 3px;
+  width: calc((100% - var(--row-indent, var(--sp-2)) - var(--sp-2)) * var(--share-r, 0));
+  max-width: calc(100% - var(--row-indent, var(--sp-2)) - var(--sp-2));
+  height: 2px;
+  border-radius: var(--r-pill);
+  background: color-mix(in srgb, var(--row-c) 55%, transparent);
+  opacity: .5;
+  transform-origin: left;
+  transition: width var(--dur) var(--ease);
+}
+.cz-uov__row--d0 { --row-indent: var(--sp-2); }
+.cz-uov__row--d1 { padding-left: var(--sp-5); --row-indent: var(--sp-5); }
+.cz-uov__row--d2 { padding-left: calc(var(--sp-5) + var(--sp-4)); --row-indent: calc(var(--sp-5) + var(--sp-4)); color: var(--text-2); }
+.cz-uov__row[aria-selected="true"] { color: var(--text); }
+.cz-uov__row[aria-selected="true"]::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 6px;
+  bottom: 6px;
+  width: 2px;
+  border-radius: var(--r-pill);
+  background: var(--row-c);
+}
+.cz-uov__row-label { flex: 1; }
+.cz-uov__row-count {
+  font-variant-numeric: tabular-nums;
+  color: var(--text-3);
+}
+.cz-uov__row[aria-selected="true"] .cz-uov__row-count { color: var(--text-2); }
+.cz-uov__chev {
+  display: inline-flex;
+  flex-shrink: 0;
+  width: 12px;
+  color: var(--text-3);
+  transition: transform var(--dur-fast) var(--ease);
+}
+.cz-uov__chev.is-open { transform: rotate(90deg); }
+.cz-uov__chev.is-leaf { width: 0; margin-right: calc(var(--sp-2) * -1); }
+.cz-uov__row--d2 .cz-uov__chev.is-leaf { width: 0; }
+.cz-uov__dot {
+  flex-shrink: 0;
+  width: 7px;
+  height: 7px;
+  border-radius: var(--r-pill);
+  background: var(--dot-c);
+}
+
+/* ───── 详情 ───── */
+.cz-uov__detail {
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--sp-4) var(--sp-5) var(--sp-5);
+}
+.cz-uov__detail-inner,
+.cz-uov__detail-skel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+}
+.cz-uov__skel-title { width: 40%; height: var(--ctl-md); }
+.cz-uov__skel-chart { height: 140px; }
+.cz-uov__hero {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+}
+.cz-uov__ident {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+.cz-uov__brand {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: var(--ctl-lg);
+  height: var(--ctl-lg);
+  border-radius: var(--r-md);
+  border: 1px solid var(--mat-edge);
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+  box-shadow: var(--mat-hi);
+  color: var(--text-2);
+}
+.cz-uov__ident-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.cz-uov__path {
+  color: var(--text-3);
+  font-size: var(--fs-2xs);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cz-uov__title {
+  margin: 0;
+  font-size: var(--fs-lg);
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cz-uov__ident .ui-badge { font-variant-numeric: tabular-nums; }
+
+/* 关键数字 */
+.cz-uov__stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--sp-2);
+}
+.cz-uov__stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: var(--sp-3);
+  border: 1px solid var(--mat-edge);
+  border-radius: var(--r-md);
+  background: var(--mat-card);
+  box-shadow: var(--mat-hi);
+}
+.cz-uov__stat-k {
+  color: var(--text-3);
+  font-size: var(--fs-2xs);
+  letter-spacing: .02em;
+}
+.cz-uov__stat-v {
+  font-size: var(--fs-xl);
+  font-weight: 650;
+  letter-spacing: -.01em;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cz-uov__stat-note {
+  color: var(--text-3);
+  font-size: var(--fs-2xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cz-uov__empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-2);
+  padding: var(--sp-5);
+  border: 1px dashed var(--border);
+  border-radius: var(--r-md);
+  color: var(--text-3);
+  font-size: var(--fs-sm);
+}
+
+.cz-uov__block {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+.cz-uov__block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  margin-bottom: calc(var(--sp-2) * -1);
+}
+.cz-uov__block-title {
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+}
+
+/* 按天细柱 */
+.cz-uov__bars {
+  display: grid;
+  grid-template-rows: auto 120px auto;
+  gap: var(--sp-1);
+  padding: var(--sp-3);
+  border: 1px solid var(--mat-edge);
+  border-radius: var(--r-md);
+  background: var(--mat-card);
+  box-shadow: var(--mat-hi);
+}
+.cz-uov__bars-max {
+  color: var(--text-3);
+  font-size: var(--fs-3xs);
+  font-variant-numeric: tabular-nums;
+  min-height: 1em;
+}
+.cz-uov__bars-plot,
+.cz-uov__bars-axis {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: var(--sp-2);
+}
+.cz-uov__bars.is-dense .cz-uov__bars-plot,
+.cz-uov__bars.is-dense .cz-uov__bars-axis { gap: 3px; }
+.cz-uov__bars-plot {
+  align-items: end;
+  background:
+    linear-gradient(to top, color-mix(in srgb, var(--text) 8%, transparent) 1px, transparent 1px) bottom / 100% 100% no-repeat,
+    linear-gradient(to top, color-mix(in srgb, var(--text) 4%, transparent) 1px, transparent 1px) 0 50% / 100% 1px no-repeat;
+}
+.cz-uov__col {
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  height: 100%;
+  border-radius: var(--r-xs);
+  transition: background var(--dur-fast) var(--ease);
+}
+.cz-uov__col:hover { background: color-mix(in srgb, var(--text) 5%, transparent); }
+.cz-uov__col-stack {
+  display: flex;
+  flex-direction: column-reverse;
+  width: min(100%, 22px);
+  height: var(--h);
+  min-height: 0;
+  overflow: hidden;
+  border-radius: var(--r-xs) var(--r-xs) 0 0;
+  animation: cz-uov-grow 420ms var(--ease-out) both;
+  transform-origin: bottom;
+}
+.cz-uov__col-stack > span {
+  display: block;
+  flex: none;
+  height: var(--seg-h);
+  background: var(--seg-c);
+}
+.cz-uov__col-stack > span + span { box-shadow: 0 -1px 0 color-mix(in srgb, var(--bg) 60%, transparent) inset; }
+@keyframes cz-uov-grow {
+  from { transform: scaleY(0); }
+}
+.cz-uov__bars-axis span {
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: var(--fs-3xs);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  white-space: nowrap;
+}
+.cz-uov__bars.is-dense .cz-uov__bars-axis span { overflow: visible; }
+
+/* 构成 */
+.cz-uov__meter { height: 6px; border-radius: var(--r-pill); }
+.cz-uov__parts {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.cz-uov__part {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1.2fr) minmax(48px, 1fr) auto 3.2em 12px;
+  align-items: center;
+  gap: var(--sp-2);
+  width: 100%;
+  min-height: var(--ctl-md);
+  padding: 0 var(--sp-2);
+  border: 0;
+  border-radius: var(--r-sm);
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-sm);
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease);
+}
+.cz-uov__part.is-static { grid-template-columns: auto minmax(0, 1.2fr) minmax(48px, 1fr) auto 3.2em; cursor: default; }
+.cz-uov__part:not(.is-static):hover { background: var(--bg-hover); }
+.cz-uov__part:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: -2px;
+}
+.cz-uov__part > svg, .cz-uov__part > span:last-child:not(.cz-uov__part-pct) { color: var(--text-3); }
+.cz-uov__part-label {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.cz-uov__part-bar {
+  position: relative;
+  height: 4px;
+  border-radius: var(--r-pill);
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+  overflow: hidden;
+}
+.cz-uov__part-bar > span {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: var(--w);
+  border-radius: inherit;
+  background: var(--bar-c);
+}
+.cz-uov__part-val {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+.cz-uov__part-pct {
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.cz-uov__quota { padding-top: var(--sp-2); border-top: 1px solid var(--border); }
+
+/* 状态 */
+.cz-uov__state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-2);
+  flex: 1;
+  padding: var(--sp-6) var(--sp-4);
+  color: var(--text-3);
+  text-align: center;
+}
+.cz-uov__state-title { color: var(--text); font-size: var(--fs-md); font-weight: 600; }
+.cz-uov__state-desc { max-width: 42ch; font-size: var(--fs-sm); }
+
+/* 窄宽：树收成顶部一条可滚动区，详情占满 */
+@container cz-uov (max-width: 640px) {
+  .cz-uov__body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .cz-uov__nav { max-height: 168px; border-right: 0; border-bottom: 1px solid var(--border); }
+  .cz-uov__detail { padding: var(--sp-3); }
+  .cz-uov__stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .cz-uov__head { flex-wrap: wrap; padding: var(--sp-3); }
+}
+@media (max-width: 600px) {
+  .cz-uov { width: calc(100vw - 16px); height: calc(100dvh - 16px); }
+}

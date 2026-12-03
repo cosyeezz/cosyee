@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { BUILTIN_PRICES, type LedgerWindowDetail, type LedgerWindowList } from '@cosyee/shared';
+import { BUILTIN_PRICES, type LedgerSummary, type LedgerWindowDetail, type LedgerWindowList } from '@cosyee/shared';
 import { afterEach, describe, expect, it } from 'vitest';
 import { type RunningServer, startServer } from '../server.js';
 import { createLedger } from './service.js';
@@ -110,6 +110,270 @@ describe('createLedger 服务', () => {
       svc.close();
     }
   });
+
+  it('summary 多后端多账号多模型聚合、树排序、按天分桶、credits 与未计价统计、range 起点与停用兜底', () => {
+    // 使用本地时间构造，确保跨天与 0 点起点在任意时区都确定
+    const nowLocal = new Date(2026, 10, 27, 15, 30, 0).getTime(); // 2026-11-27 15:30:00
+    const day0 = new Date(2026, 10, 27, 0, 0, 0).getTime(); // 今天 11-27
+    const dayMinus1 = new Date(2026, 10, 26, 0, 0, 0).getTime(); // 昨天 11-26
+    const dayMinus3 = new Date(2026, 10, 24, 0, 0, 0).getTime(); // 3 天前 11-24
+    const dayMinus6 = new Date(2026, 10, 21, 0, 0, 0).getTime(); // 7d 起点 11-21
+    const dayMinus7 = new Date(2026, 10, 20, 23, 59, 59).getTime(); // 7d 之外
+    const dayMinus29 = new Date(2026, 9, 29, 0, 0, 0).getTime(); // 30d 起点 10-29
+
+    const svc = createLedger({
+      path: ':memory:',
+      prices: () => BUILTIN_PRICES,
+      accountInfo: (backend, account) => {
+        if (backend === 'claude' && account === 'acc_a') return { name: 'Claude 主号' };
+        if (backend === 'claude' && account === 'acc_b') return { name: 'Claude 副号' };
+        if (backend === 'kirocli' && account === 'k1') return { name: 'Kiro 号' };
+        return null;
+      },
+      now: () => nowLocal,
+    });
+
+    const baseReq = {
+      session: 's1',
+      layer: 'main' as const,
+      agent: null,
+      toolUseId: null,
+      effort: null,
+      input: 0,
+      create5m: 0,
+      create1h: 0,
+      read: 0,
+      output: 0,
+      reasoning: 0,
+      fast: false,
+      usGeo: false,
+      estimated: false,
+      allocated: false,
+    };
+
+    try {
+      // 1) 超出 7d 区间（仅 30d 包含）
+      svc.sink.record({
+        ...baseReq,
+        backend: 'claude',
+        id: 'old_1',
+        at: dayMinus7,
+        account: 'acc_a',
+        accountKind: 'subscription',
+        model: 'claude-opus-5-5',
+        input: 100_000,
+      });
+
+      // 2) 边界：at === nowLocal（右开区间 [sinceAt, untilAt)，不应计入）
+      svc.sink.record({
+        ...baseReq,
+        backend: 'claude',
+        id: 'future_1',
+        at: nowLocal,
+        account: 'acc_a',
+        accountKind: 'subscription',
+        model: 'claude-opus-5-5',
+        input: 100_000,
+      });
+
+      // 3) claude / acc_a：3 次请求（2 次 opus 正常计价 + 1 次未知模型未计价）
+      svc.sink.record({
+        ...baseReq,
+        backend: 'claude',
+        id: 'c_a_1',
+        at: day0 + 3600_000,
+        account: 'acc_a',
+        accountKind: 'subscription',
+        model: 'claude-opus-5-5',
+        input: 100_000,
+        output: 10_000,
+      });
+      svc.sink.record({
+        ...baseReq,
+        backend: 'claude',
+        id: 'c_a_2',
+        at: dayMinus1 + 3600_000,
+        account: 'acc_a',
+        accountKind: 'subscription',
+        model: 'claude-opus-5-5',
+        input: 100_000,
+        read: 50_000,
+      });
+      svc.sink.record({
+        ...baseReq,
+        backend: 'claude',
+        id: 'c_a_unknown',
+        at: dayMinus1 + 7200_000,
+        account: 'acc_a',
+        accountKind: 'subscription',
+        model: 'unknown-model-xyz',
+        input: 10_000,
+      });
+
+      // 4) claude / acc_b：1 次请求（model = null -> 未计价）
+      svc.sink.record({
+        ...baseReq,
+        backend: 'claude',
+        id: 'c_b_1',
+        at: dayMinus3 + 1000,
+        account: 'acc_b',
+        accountKind: 'api',
+        model: null,
+        input: 5_000,
+      });
+
+      // 5) agy / g1：2 次估算请求（1 次未定稿 unfinalized 计未计价 + 1 次已分摊 allocated 正常计价）
+      svc.sink.record({
+        ...baseReq,
+        backend: 'agy',
+        id: 'agy_unfin',
+        at: day0 + 1000,
+        account: 'g1',
+        accountKind: 'subscription',
+        model: 'gpt-5.4',
+        input: 20_000,
+        estimated: true,
+        allocated: false,
+      });
+      svc.sink.record({
+        ...baseReq,
+        backend: 'agy',
+        id: 'agy_alloc',
+        at: day0 + 2000,
+        account: 'g1',
+        accountKind: 'subscription',
+        model: 'gpt-5.4',
+        input: 10_000,
+        output: 2_000,
+        reasoning: 500,
+        estimated: true,
+        allocated: true,
+      });
+
+      // 6) kirocli / k1：1 次 credits 请求（花费计 0，不计入未计价，累加 credits）
+      svc.sink.record({
+        ...baseReq,
+        backend: 'kirocli',
+        id: 'kiro_1',
+        at: day0 + 3000,
+        account: 'k1',
+        accountKind: 'kiro',
+        model: 'claude-sonnet-4-5',
+        credits: 1.25,
+      });
+
+      // ── 7d 汇总校验 ──
+      const s7 = svc.summary('7d');
+      expect(s7.enabled).toBe(true);
+      expect(s7.range).toBe('7d');
+      expect(s7.sinceAt).toBe(dayMinus6);
+      expect(s7.untilAt).toBe(nowLocal);
+
+      // 总计：3 + 1 + 2 + 1 = 7 次；未计价：unknown-model + null model + agy_unfin = 3 次；credits = 1.25
+      expect(s7.totals.requests).toBe(7);
+      expect(s7.totals.unpricedRequests).toBe(3);
+      expect(s7.totals.credits).toBe(1.25);
+      expect(s7.totals.tokens).toEqual({
+        input: 245_000,
+        create5m: 0,
+        create1h: 0,
+        read: 50_000,
+        output: 12_000,
+        reasoning: 500,
+      });
+      expect(s7.totals.costUsd).toBeGreaterThan(0);
+
+      // 树结构与按请求数倒序：claude (4) > agy (2) > kirocli (1)
+      expect(s7.tree.map((b) => [b.backend, b.requests])).toEqual([
+        ['claude', 4],
+        ['agy', 2],
+        ['kirocli', 1],
+      ]);
+
+      // claude 下账号排序：acc_a (3) > acc_b (1)
+      const claudeNode = s7.tree[0]!;
+      expect('credits' in claudeNode).toBe(false);
+      expect(claudeNode.accounts.map((a) => [a.account, a.accountName, a.accountKind, a.requests])).toEqual([
+        ['acc_a', 'Claude 主号', 'subscription', 3],
+        ['acc_b', 'Claude 副号', 'api', 1],
+      ]);
+      // acc_a 下模型排序：claude-opus-5-5 (2) > unknown-model-xyz (1)
+      expect(claudeNode.accounts[0]!.models.map((m) => [m.model, m.requests, m.unpricedRequests])).toEqual([
+        ['claude-opus-5-5', 2, 0],
+        ['unknown-model-xyz', 1, 1],
+      ]);
+      expect(claudeNode.accounts[1]!.models[0]!.model).toBeNull();
+
+      // agy 节点：accountName 查不到为 null，1 条未计价 + 1 条正常计价
+      const agyNode = s7.tree[1]!;
+      expect(agyNode.accounts[0]!.accountName).toBeNull();
+      expect(agyNode.unpricedRequests).toBe(1);
+      expect(agyNode.costUsd).toBeGreaterThan(0);
+
+      // kirocli 节点：花费 0、未计价 0、credits 1.25
+      const kiroNode = s7.tree[2]!;
+      expect(kiroNode.costUsd).toBe(0);
+      expect(kiroNode.unpricedRequests).toBe(0);
+      expect(kiroNode.credits).toBe(1.25);
+
+      // daily：7 天正序，含空日
+      expect(s7.daily).toHaveLength(7);
+      expect(s7.daily[0]!.day).toBe('2026-11-21');
+      expect(s7.daily[0]!.start).toBe(dayMinus6);
+      expect(s7.daily[0]!.byBackend).toEqual({});
+      expect(s7.daily[0]!.byNode).toEqual({});
+
+      const d24 = s7.daily.find((x) => x.day === '2026-11-24')!;
+      expect(d24.byBackend.claude?.requests).toBe(1);
+      expect(d24.byNode['claude|acc_b']?.requests).toBe(1);
+      expect(d24.byNode['claude|acc_b|']?.requests).toBe(1);
+
+      const d26 = s7.daily.find((x) => x.day === '2026-11-26')!;
+      expect(d26.byBackend.claude?.requests).toBe(2);
+      expect(d26.byNode['claude|acc_a']?.requests).toBe(2);
+      expect(d26.byNode['claude|acc_a|claude-opus-5-5']?.requests).toBe(1);
+      expect(d26.byNode['claude|acc_a|unknown-model-xyz']?.requests).toBe(1);
+
+      const d27 = s7.daily[6]!;
+      expect(d27.day).toBe('2026-11-27');
+      expect(d27.start).toBe(day0);
+      expect(Object.keys(d27.byBackend).sort()).toEqual(['agy', 'claude', 'kirocli']);
+      expect(d27.byBackend.kirocli?.credits).toBe(1.25);
+      expect(d27.byBackend.kirocli?.costUsd).toBe(0);
+      expect(d27.byNode['kirocli|k1|claude-sonnet-4-5']?.credits).toBe(1.25);
+
+      // ── 1d / 30d 起点校验 ──
+      const s1 = svc.summary('1d');
+      expect(s1.sinceAt).toBe(day0);
+      expect(s1.daily).toHaveLength(1);
+      expect(s1.totals.requests).toBe(4); // 今天 4 条（不含 at === nowLocal）
+
+      const s30 = svc.summary('30d');
+      expect(s30.sinceAt).toBe(dayMinus29);
+      expect(s30.daily).toHaveLength(30);
+      expect(s30.totals.requests).toBe(8); // 含 7 天前的 old_1
+
+      // ── 账本停用（close 后）兜底 ──
+      svc.close();
+      const disabled = svc.summary('7d');
+      expect(disabled).toEqual({
+        enabled: false,
+        range: '7d',
+        sinceAt: 0,
+        untilAt: 0,
+        totals: {
+          requests: 0,
+          tokens: { input: 0, create5m: 0, create1h: 0, read: 0, output: 0, reasoning: 0 },
+          costUsd: 0,
+          unpricedRequests: 0,
+        },
+        daily: [],
+        tree: [],
+      });
+    } finally {
+      svc.close();
+    }
+  });
 });
 
 describe('HTTP /api/ledger 路由', () => {
@@ -195,5 +459,28 @@ describe('HTTP /api/ledger 路由', () => {
     expect((await fetch(`${base}/api/ledger/windows/${encodeURIComponent('agy|a1|weekly||123')}`)).status).toBe(404);
     expect((await fetch(`${base}/api/ledger/windows?backend=invalid`)).status).toBe(400);
     expect((await fetch(`${base}/api/ledger/windows?kind=invalid`)).status).toBe(400);
+
+    // GET /api/ledger/summary 缺省 7d、支持 1d/30d、非法 range 返回 400
+    const sumDefaultRes = await fetch(`${base}/api/ledger/summary`);
+    expect(sumDefaultRes.status).toBe(200);
+    const sumDefault = (await sumDefaultRes.json()) as LedgerSummary;
+    expect(sumDefault.enabled).toBe(true);
+    expect(sumDefault.range).toBe('7d');
+    expect(sumDefault.daily).toHaveLength(7);
+    expect(sumDefault.totals.requests).toBeGreaterThanOrEqual(1);
+
+    const sum1dRes = await fetch(`${base}/api/ledger/summary?range=1d`);
+    expect(sum1dRes.status).toBe(200);
+    const sum1d = (await sum1dRes.json()) as LedgerSummary;
+    expect(sum1d.range).toBe('1d');
+    expect(sum1d.daily).toHaveLength(1);
+
+    const sum30dRes = await fetch(`${base}/api/ledger/summary?range=30d`);
+    expect(sum30dRes.status).toBe(200);
+    const sum30d = (await sum30dRes.json()) as LedgerSummary;
+    expect(sum30d.range).toBe('30d');
+    expect(sum30d.daily).toHaveLength(30);
+
+    expect((await fetch(`${base}/api/ledger/summary?range=invalid`)).status).toBe(400);
   });
 });
