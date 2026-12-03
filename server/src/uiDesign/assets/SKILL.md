@@ -16,11 +16,13 @@ description: 设计、实现、打磨网页或桌面应用界面与交互动效�
 {{UI}} probe <url> --act <act> --sel <css> [--props transform,opacity,rect] [--ms 800] [--every 16]
 {{UI}} sketch <src.html> [--out <png>] [--width <px>] [--scale <n>]
 {{UI}} sketch new <file> [--force]
+{{UI}} spec init|extract|validate|gen|lint|baseline [--baseline] [--write] [--design <id>]
 ```
 
 - `shot` 输出 `sheet` 总览图（默认开，长边 `<= 1568`）与 `checks{counts,total,issues}`；`check` 不出图，仅输出截断/溢出、对比度、1–3px 错位 JSON；`rec` 输出关键帧拼图、残影图与 `summary`；`diff` 逐像素比对防误伤；`sketch` 把 body 片段套内置灰阶线框样式自动裁边渲染为 PNG + `.preview.html`。
 - `--pre`/`--act`/`--states`/`--scenario` 支持真实输入 `hover:<sel>`、`click:<sel>`、`press:<key>`、`wait:<ms>`（`;` 串联，经 CDP 触发 `:hover`）；JS `__ui.hover`/`__ui.click` 为合成事件不触发 `:hover`；`!` 开头为原始 CDP JSON 数组。`--sel`/`--clip` 支持裸选择器；`--theme-js` 中 `THEME` 替换为带引号字面量。`UI_BROWSER` 指定浏览器路径，无参运行看完整帮助。
 - 有统一预览页时优先配合 `--sel` 裁剪取图，手法与坑见 `references/verify.md`。
+- `spec` 管项目设计规范（`design/ui-spec.json` + `design/designs/*.json`，唯一来源）：`validate` 查完整性与对比度，`gen` 生成 tokens.css / `design/ui-spec.md` / `design/gallery.html`，`lint --baseline` 是硬门槛（新增违规退出码 1）。有规范时 `shot`/`check` 不传 `--widths` 默认用规范里的预设尺寸。
 
 ## 只画草图
 
@@ -36,6 +38,14 @@ description: 设计、实现、打磨网页或桌面应用界面与交互动效�
 | 基线截图、`check`、交付前回归 `diff` | `verify`（只回传路径和检查文字结果） |
 | 照选定稿件移植量很大，或界面背后不涉及外观的逻辑（状态、数据、事件、校验） | `implement`（移植时附上稿件文件） |
 | 大改版交付前的独立视觉挑刺（可选，最多 1 轮） | `ui-review`，新开会话（见第 4 步） |
+
+## 设计规范（先于一切）
+
+凡改界面先在项目根跑 `{{UI}} spec validate`：没有规范时，新项目 `spec init`，已有项目 `spec extract` 出草稿、和用户确认后 `--write`；有规范就先读 `design/ui-spec.md`。格式、模式与修复流程见 `references/design-system.md`。
+
+- **组装模式（默认）**：只用规范里的组件、阶梯和版式拼界面，**跳过第 1、2 步**（布局本身是新的除外）；交付前过 `spec lint --baseline` 和 `shot --check`，再对照总览图核对【模型】规则。
+- **设计系统模式**：改规范、加组件、做新设计时进入；在 `design/gallery.html` 上出方向稿，`validate` → `gen` 后对陈列页跑 `diff` 回归。
+- 规范里没有需要的元素：先切设计系统模式补规范，再回组装模式使用，**不在业务代码里就地自造**。
 
 ## 必走闭环
 
@@ -55,6 +65,7 @@ description: 设计、实现、打磨网页或桌面应用界面与交互动效�
 
 | 需求 | 读 |
 |------|----|
+| 设计规范格式、组装/设计系统模式、两层检查、补规范、溢出修复 | `references/design-system.md` |
 | 灰阶线稿、草图、确认/解释示意图 | `references/sketch.md` |
 | 静态排版、信息密集面板 | `references/static-ui.md` |
 | 用户审美偏好 | `references/taste.md` |

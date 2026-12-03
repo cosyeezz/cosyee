@@ -11,6 +11,7 @@ import {
   toPosixPath,
 } from './lib.mjs';
 import { cmdSketch } from './sketch.mjs';
+import { SPEC_HELP, cmdSpec, specViewports } from './spec.mjs';
 
 const HELP_TEXT = `用法: node ui.mjs <子命令> [参数...]
 
@@ -19,7 +20,7 @@ const HELP_TEXT = `用法: node ui.mjs <子命令> [参数...]
     多状态、多宽度、多主题截图，默认生成带标签总览图（长边 <= 1568），可选执行页面质量检查。
     输出: <outPrefix>-[<state>-][<theme>-]<width>.png 及 <outPrefix>-sheet.png
     选项:
-      --widths <列表>     逗号分隔宽度列表，默认 1280,760
+      --widths <列表>     逗号分隔宽度列表，默认取 design/ui-spec.json 的 viewports，没有规范时 1280,760
       --height <px>       视口高度，默认 900
       --themes <列表>     逗号分隔主题列表，例如 dark,light（不传则不切主题）
       --theme-js <js>     切主题脚本，脚本中的 THEME 会被替换为当前主题字符串
@@ -98,6 +99,8 @@ const HELP_TEXT = `用法: node ui.mjs <子命令> [参数...]
 
   sketch new <file> [--force]
     生成最小起步线稿片段模板。
+
+${SPEC_HELP}
 
 Node 端真实输入动作（--pre / --act / --states / --scenario 均支持，可用 ; 串联）:
   hover:<sel>             滚动居中并通过 CDP 发送真实鼠标移动（可触发 CSS :hover）
@@ -735,7 +738,7 @@ function parseStates(statesStr) {
 }
 
 function parseWidths(raw) {
-  const widths = (raw || '1280,760')
+  const widths = (raw || specViewports()?.join(',') || '1280,760')
     .split(',')
     .map((s) => Number(s.trim()))
     .filter((n) => Number.isFinite(n) && n > 0);
@@ -1812,6 +1815,13 @@ async function main() {
     case 'sketch':
       result = await cmdSketch(rest);
       if (result === null) throw new UsageError(0, '');
+      break;
+    case 'spec':
+      result = await cmdSpec(rest);
+      if (result === null) {
+        process.stdout.write(`${SPEC_HELP}\n`);
+        process.exit(0);
+      }
       break;
     default:
       throw new UsageError(1, `未知子命令: ${sub}`);

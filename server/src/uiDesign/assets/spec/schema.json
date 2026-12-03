@@ -1,0 +1,505 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "界面规范与设计",
+  "$defs": {
+    "uiSpec": {
+      "type": "object",
+      "required": [
+        "version",
+        "roles",
+        "scales",
+        "components",
+        "rules"
+      ],
+      "properties": {
+        "version": {
+          "const": 1
+        },
+        "name": {
+          "type": "string"
+        },
+        "roles": {
+          "type": "object",
+          "required": [
+            "color"
+          ],
+          "properties": {
+            "color": {
+              "oneOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string"
+                  }
+                }
+              ]
+            }
+          }
+        },
+        "scales": {
+          "type": "object",
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              {
+                "type": "object",
+                "required": [
+                  "steps"
+                ],
+                "properties": {
+                  "var": {
+                    "type": "string",
+                    "description": "CSS 变量前缀，生成 --<var>-<step>"
+                  },
+                  "desc": {
+                    "type": "string"
+                  },
+                  "steps": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "additionalProperties": false
+              }
+            ]
+          }
+        },
+        "breakpoints": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "number"
+          }
+        },
+        "viewports": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          }
+        },
+        "themes": {
+          "type": "object",
+          "properties": {
+            "dark": {
+              "type": "string"
+            },
+            "light": {
+              "type": "string"
+            }
+          },
+          "description": "深浅主题的 CSS 选择器"
+        },
+        "contrast": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "fg",
+              "bg",
+              "min"
+            ],
+            "properties": {
+              "fg": {
+                "type": "string"
+              },
+              "bg": {
+                "type": "string"
+              },
+              "min": {
+                "type": "number"
+              },
+              "level": {
+                "enum": [
+                  "error",
+                  "warn"
+                ]
+              }
+            }
+          }
+        },
+        "components": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": [
+              "class"
+            ],
+            "properties": {
+              "tier": {
+                "enum": [
+                  "core",
+                  "optional",
+                  "layout"
+                ]
+              },
+              "desc": {
+                "type": "string"
+              },
+              "class": {
+                "type": "string",
+                "description": "根类名；修饰类 <class>--<变体|尺寸>，状态类 is-<state>，子部件 <class>__<part>"
+              },
+              "variants": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "sizes": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "states": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "slots": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string",
+                  "description": "阶梯名（scales 的键）"
+                },
+                "description": "槽位变量：有尺寸 --<class>-<size>-<slot>，无尺寸 --<class>-<slot>"
+              },
+              "minWidth": {
+                "type": "number"
+              },
+              "content": {
+                "type": "object",
+                "properties": {
+                  "wrap": {
+                    "type": "boolean"
+                  },
+                  "maxLines": {
+                    "type": "integer"
+                  },
+                  "truncate": {
+                    "type": "boolean"
+                  }
+                }
+              },
+              "container": {
+                "type": "boolean",
+                "description": "布局容器：拼装器只允许往容器里放"
+              },
+              "a11y": {
+                "type": "string"
+              },
+              "props": {
+                "type": "object",
+                "additionalProperties": {
+                  "oneOf": [
+                    {
+                      "enum": [
+                        "text",
+                        "bool",
+                        "number",
+                        "list",
+                        "icon",
+                        "variant",
+                        "size",
+                        "space"
+                      ]
+                    },
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "patterns": {
+          "type": "object",
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "desc": {
+                    "type": "string"
+                  },
+                  "uses": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "rules": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "check"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "check": {
+                "enum": [
+                  "program",
+                  "model"
+                ]
+              },
+              "text": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "tokensOut": {
+          "type": "string",
+          "description": "生成的变量文件（相对项目根）；有 @spec-gen 标记时只替换标记之间"
+        },
+        "scan": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ignore": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "kitDir": {
+          "type": "string"
+        },
+        "kitPrefix": {
+          "type": "string",
+          "description": "组件库类名前缀，默认 ui-"
+        },
+        "gallery": {
+          "type": "object",
+          "properties": {
+            "css": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "samples": {
+              "type": "object"
+            }
+          }
+        }
+      }
+    },
+    "design": {
+      "type": "object",
+      "required": [
+        "id",
+        "palette",
+        "scales"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "desc": {
+          "type": "string"
+        },
+        "palette": {
+          "type": "object",
+          "required": [
+            "dark",
+            "light"
+          ],
+          "properties": {
+            "dark": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "light": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "scales": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
+        },
+        "recipes": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object"
+          },
+          "description": "组件 → 尺寸 → 槽位 → 档位（无尺寸组件直接 槽位 → 档位）"
+        },
+        "passthrough": {
+          "type": "object",
+          "properties": {
+            "any": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "dark": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "light": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            }
+          },
+          "description": "原样输出的非角色变量"
+        }
+      }
+    },
+    "component": {
+      "type": "object",
+      "required": [
+        "class"
+      ],
+      "properties": {
+        "tier": {
+          "enum": [
+            "core",
+            "optional",
+            "layout"
+          ]
+        },
+        "desc": {
+          "type": "string"
+        },
+        "class": {
+          "type": "string",
+          "description": "根类名；修饰类 <class>--<变体|尺寸>，状态类 is-<state>，子部件 <class>__<part>"
+        },
+        "variants": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "sizes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "states": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "slots": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "description": "阶梯名（scales 的键）"
+          },
+          "description": "槽位变量：有尺寸 --<class>-<size>-<slot>，无尺寸 --<class>-<slot>"
+        },
+        "minWidth": {
+          "type": "number"
+        },
+        "content": {
+          "type": "object",
+          "properties": {
+            "wrap": {
+              "type": "boolean"
+            },
+            "maxLines": {
+              "type": "integer"
+            },
+            "truncate": {
+              "type": "boolean"
+            }
+          }
+        },
+        "container": {
+          "type": "boolean",
+          "description": "布局容器：拼装器只允许往容器里放"
+        },
+        "a11y": {
+          "type": "string"
+        },
+        "props": {
+          "type": "object",
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "enum": [
+                  "text",
+                  "bool",
+                  "number",
+                  "list",
+                  "icon",
+                  "variant",
+                  "size",
+                  "space"
+                ]
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  "oneOf": [
+    {
+      "$ref": "#/$defs/uiSpec"
+    },
+    {
+      "$ref": "#/$defs/design"
+    }
+  ]
+}
