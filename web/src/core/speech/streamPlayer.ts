@@ -1,6 +1,7 @@
 // 通话模式流式 PCM 朗读播放器：
 // - 通过 /api/tts/stream WebSocket 把回答文字增量推给服务端（豆包双向流式 TTS）；
-// - 服务端流式返回 24kHz 单声道 s16le 原始 PCM 二进制帧，这里用 WebAudio 按块无缝排队播放；
+// - 服务端流式返回「4 字节 uint32 小端 seq 头 + 24kHz 单声道 s16le 原始 PCM」二进制帧，
+//   这里按当前 activeTurnSeq 过滤归属后用 WebAudio 按块无缝排队播放；
 // - 支持瞬时打断（barge-in）：立即停止所有已排队的 AudioBufferSourceNode 并通知服务端 CancelSession；
 // - 云端不可用或连接失败时通过 onFallback 通知调用方回退到 player.enqueue 按句合成。
 
@@ -19,8 +20,11 @@ export interface StartTurnOptions {
   onError?: (reason: string, message: string) => void;
 }
 
+/** 服务端二进制 PCM 帧头字节数：4 字节 uint32 小端 turn 序号（seq） */
+export const PCM_FRAME_HEADER_BYTES = 4;
+
 type ServerCtrlMsg =
-  | { t: 'ready'; turnId: string; sampleRate?: number; format?: string; logid?: string }
+  | { t: 'ready'; turnId: string; seq?: number; sampleRate?: number; format?: string; logid?: string }
   | { t: 'done'; turnId: string }
   | { t: 'canceled'; turnId?: string }
   | { t: 'fallback'; turnId: string; reason: string; message: string }
@@ -42,6 +46,8 @@ const activeSources = new Set<AudioBufferSourceNode>();
 let ws: WebSocket | null = null;
 let outQueue: string[] = [];
 let activeTurnId: string | null = null;
+let turnSeqCounter = 0;
+let activeTurnSeq = 0;
 let serverDone = false;
 let receivedAudio = false;
 let activeCallbacks: { onFallback?: (reason: string, message: string) => void; onError?: (reason: string, message: string) => void } | null = null;
@@ -111,6 +117,7 @@ function stopAudioNodes(): void {
 function checkDrained(): void {
   if (serverDone && activeSources.size === 0) {
     activeTurnId = null;
+    activeTurnSeq = 0;
     activeCallbacks = null;
     serverDone = false;
     receivedAudio = false;
@@ -180,6 +187,7 @@ function triggerFallback(reason: string, message: string): void {
   const cb = activeCallbacks?.onFallback;
   stopAudioNodes();
   activeTurnId = null;
+  activeTurnSeq = 0;
   activeCallbacks = null;
   serverDone = false;
   receivedAudio = false;
@@ -187,10 +195,26 @@ function triggerFallback(reason: string, message: string): void {
   cb?.(reason, message);
 }
 
+function handleBinaryFrame(buf: ArrayBuffer): void {
+  if (!activeTurnId || activeTurnSeq === 0) return;
+  if (buf.byteLength < PCM_FRAME_HEADER_BYTES) return;
+  const dv = new DataView(buf);
+  const frameSeq = dv.getUint32(0, true);
+  if (frameSeq !== activeTurnSeq) return;
+  const payload = new Uint8Array(buf, PCM_FRAME_HEADER_BYTES);
+  if (payload.byteLength === 0) return;
+  receivedAudio = true;
+  if (!state.playing) {
+    setState({ active: true, playing: true, turnId: activeTurnId });
+  }
+  enqueuePcmChunk(payload);
+}
+
 function handleServerControl(msg: ServerCtrlMsg): void {
   switch (msg.t) {
     case 'ready':
       if (msg.turnId !== activeTurnId) return;
+      if (typeof msg.seq === 'number' && msg.seq !== activeTurnSeq) return;
       if (typeof msg.sampleRate === 'number' && msg.sampleRate > 0) {
         sampleRate = msg.sampleRate;
       }
@@ -207,7 +231,19 @@ function handleServerControl(msg: ServerCtrlMsg): void {
 
     case 'fallback':
       if (msg.turnId !== activeTurnId) return;
-      triggerFallback(msg.reason, msg.message);
+      if (!receivedAudio) {
+        triggerFallback(msg.reason, msg.message);
+      } else {
+        const onErr = activeCallbacks?.onError;
+        stopAudioNodes();
+        activeTurnId = null;
+        activeTurnSeq = 0;
+        activeCallbacks = null;
+        serverDone = false;
+        receivedAudio = false;
+        setState({ active: false, playing: false, turnId: null });
+        onErr?.(msg.reason, msg.message);
+      }
       return;
 
     case 'error':
@@ -218,6 +254,7 @@ function handleServerControl(msg: ServerCtrlMsg): void {
         const onErr = activeCallbacks?.onError;
         stopAudioNodes();
         activeTurnId = null;
+        activeTurnSeq = 0;
         activeCallbacks = null;
         serverDone = false;
         receivedAudio = false;
@@ -270,20 +307,13 @@ function ensureSocket(): WebSocket | null {
     }
     if (!activeTurnId) return;
     if (ev.data instanceof ArrayBuffer) {
-      receivedAudio = true;
-      if (!state.playing) {
-        setState({ active: true, playing: true, turnId: activeTurnId });
-      }
-      enqueuePcmChunk(ev.data);
+      handleBinaryFrame(ev.data);
     } else if (typeof Blob !== 'undefined' && ev.data instanceof Blob) {
       const turnForBlob = activeTurnId;
+      const seqForBlob = activeTurnSeq;
       void ev.data.arrayBuffer().then((buf) => {
-        if (ws !== sock || activeTurnId !== turnForBlob) return;
-        receivedAudio = true;
-        if (!state.playing) {
-          setState({ active: true, playing: true, turnId: activeTurnId });
-        }
-        enqueuePcmChunk(buf);
+        if (ws !== sock || activeTurnId !== turnForBlob || activeTurnSeq !== seqForBlob) return;
+        handleBinaryFrame(buf);
       });
     }
   };
@@ -303,6 +333,7 @@ function ensureSocket(): WebSocket | null {
       } else {
         stopAudioNodes();
         activeTurnId = null;
+        activeTurnSeq = 0;
         activeCallbacks = null;
         serverDone = false;
         receivedAudio = false;
@@ -336,14 +367,17 @@ function sendCtrl(msg: Record<string, unknown>): boolean {
 /** 开始一轮流式朗读；返回 false 表示环境或连接不支持，调用方应回退按句合成 */
 export function startTurn(turnId: string, opts: StartTurnOptions = {}): boolean {
   if (!isSupported()) return false;
-  const keepDrainingAudio = activeTurnId !== null && activeTurnId !== turnId && serverDone && activeSources.size > 0;
-  if (activeTurnId && activeTurnId !== turnId && !keepDrainingAudio) {
+  // 仅允许同一交付内接续排空音频，跨交付必须先停掉旧音频，绝不混播
+  const keepDrainingAudio = activeTurnId === turnId && serverDone && activeSources.size > 0;
+  if (activeTurnId && activeTurnId !== turnId) {
     cancel();
   }
   if (!keepDrainingAudio) {
     stopAudioNodes();
   }
   sampleRate = DEFAULT_SAMPLE_RATE;
+  turnSeqCounter = (turnSeqCounter + 1) >>> 0 || 1;
+  activeTurnSeq = turnSeqCounter;
   activeTurnId = turnId;
   serverDone = false;
   receivedAudio = false;
@@ -353,10 +387,12 @@ export function startTurn(turnId: string, opts: StartTurnOptions = {}): boolean 
   const ok = sendCtrl({
     t: 'start',
     turnId,
+    seq: activeTurnSeq,
     ...(opts.sectionId ? { sectionId: opts.sectionId } : {}),
   });
   if (!ok) {
     activeTurnId = null;
+    activeTurnSeq = 0;
     activeCallbacks = null;
     if (!keepDrainingAudio) setState({ active: false, playing: false, turnId: null });
     return false;
@@ -381,6 +417,7 @@ export function cancel(): void {
   const prevTurn = activeTurnId;
   stopAudioNodes();
   activeTurnId = null;
+  activeTurnSeq = 0;
   activeCallbacks = null;
   serverDone = false;
   receivedAudio = false;
@@ -399,6 +436,7 @@ export function cancel(): void {
 /** 挂断通话时释放全部资源（停止播放、关 WebSocket、关 AudioContext） */
 export function dispose(): void {
   cancel();
+  turnSeqCounter = 0;
   if (ws) {
     const sock = ws;
     ws = null;

@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { downsampleToInt16, effectiveRate, frameRms, Pcm16kChunker, STREAM_CHUNK_SAMPLES } from './recorder';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { downsampleToInt16, effectiveRate, frameRms, openMic, Pcm16kChunker, STREAM_CHUNK_SAMPLES } from './recorder';
 
 describe('downsampleToInt16', () => {
   it('48k → 16k 长度约为 1/3，并且是区间平均', () => {
@@ -67,5 +67,61 @@ describe('Pcm16kChunker', () => {
   it('frameRms 计算静音与有声帧能量', () => {
     expect(frameRms(new Float32Array(100))).toBe(0);
     expect(frameRms(new Float32Array(100).fill(0.5))).toBeCloseTo(0.5, 5);
+  });
+});
+
+describe('openMic', () => {
+  const origAudioContext = globalThis.window?.AudioContext;
+  const origMediaDevices = navigator.mediaDevices;
+
+  afterEach(() => {
+    if (origAudioContext !== undefined) {
+      (window as unknown as { AudioContext: typeof AudioContext }).AudioContext = origAudioContext;
+    }
+    Object.defineProperty(navigator, 'mediaDevices', { value: origMediaDevices, configurable: true });
+  });
+
+  function stubAudioEnv() {
+    const getUserMedia = vi.fn(async () => ({
+      getAudioTracks: () => [{ readyState: 'live', addEventListener: vi.fn(), removeEventListener: vi.fn(), stop: vi.fn() }],
+      getTracks: () => [{ stop: vi.fn() }],
+    }));
+    Object.defineProperty(navigator, 'mediaDevices', {
+      value: { getUserMedia },
+      configurable: true,
+    });
+    class FakeAudioContext {
+      sampleRate = 48000;
+      state = 'running';
+      destination = {};
+      resume = vi.fn(async () => {});
+      close = vi.fn(async () => {});
+      createMediaStreamSource = vi.fn(() => ({ connect: vi.fn(), disconnect: vi.fn() }));
+      createScriptProcessor = vi.fn(() => ({ connect: vi.fn(), disconnect: vi.fn(), onaudioprocess: null }));
+    }
+    (window as unknown as { AudioContext: unknown }).AudioContext = FakeAudioContext;
+    return { getUserMedia };
+  }
+
+  it('默认保持 echoCancellation / noiseSuppression / autoGainControl 三项全开（通话模式）', async () => {
+    const { getUserMedia } = stubAudioEnv();
+    const mic = await openMic(() => {});
+    expect(getUserMedia).toHaveBeenCalledWith({
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+    mic.close();
+  });
+
+  it('支持按参数关闭 noiseSuppression 与 autoGainControl（输入框听写模式）', async () => {
+    const { getUserMedia } = stubAudioEnv();
+    const mic = await openMic(() => {}, undefined, {
+      echoCancellation: true,
+      noiseSuppression: false,
+      autoGainControl: false,
+    });
+    expect(getUserMedia).toHaveBeenCalledWith({
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: false, autoGainControl: false },
+    });
+    mic.close();
   });
 });

@@ -42,6 +42,8 @@ export interface CallDeps {
   interrupt(): void;
   /** 当前会话是否正在执行 */
   running(): boolean;
+  /** 可选：读取当前会话最近对话上下文（用于提升流式语音识别准确率） */
+  sttContext?: () => string[];
 }
 
 export interface SessionSnapshot {
@@ -91,7 +93,22 @@ let ackCtx: AudioContext | null = null;
 // 状态追踪
 let sessionRunning = false;
 let currentUtteranceBargeIn = false;
-let recQueue: { chunks: Float32Array[]; rate: number; bargeIn: boolean }[] = [];
+interface PendingDelivery {
+  ready: boolean;
+  text: string;
+  bargeIn: boolean;
+  stt?: ActiveStt;
+}
+interface RecQueueItem {
+  chunks: Float32Array[];
+  rate: number;
+  bargeIn: boolean;
+  fallbackText?: string;
+  delivery: PendingDelivery;
+}
+let recQueue: RecQueueItem[] = [];
+let deliveryQueue: PendingDelivery[] = [];
+let endingCarryFrames: Float32Array[] = [];
 let recDraining = false;
 let recPending = 0;
 
@@ -104,35 +121,76 @@ interface ActiveStt {
   text: string;
   lastDefinite: boolean;
   ending: boolean;
+  flushed: boolean;
   done: boolean;
   finalTimer: ReturnType<typeof setTimeout> | null;
+  endCapTimer: ReturnType<typeof setTimeout> | null;
   fallbackChunks: Float32Array[];
+  delivery: PendingDelivery | null;
 }
-const STT_FINAL_WAIT_MS = 5000;
 let activeStt: ActiveStt | null = null;
 let sttDisabledForCall = false;
 let endSilenceMs = DEFAULT_SPEECH_END_SILENCE_MS;
 
 // 边做边说与会话基线追踪
-interface StreamingBlock {
+interface PlayerDelivery {
+  kind: 'player';
+  key: string;
+  turnKey?: string;
+  text: string;
+  gen: number;
+}
+
+interface StreamDelivery {
+  kind: 'stream';
   key: string;
   turnKey: string;
+  gen: number;
   sentLen: number;
   text: string;
   ended: boolean;
+  started: boolean;
+  hadAudio: boolean;
 }
+
+type DeliveryItem = PlayerDelivery | StreamDelivery;
+
 let trackedSessionId: string | null = null;
 let sessionBaselined = false;
 let wasRunning = false;
+let lastSnapshot: SessionSnapshot | null = null;
+let speechGen = 0;
+let streamBlockSeq = 0;
+let playbackQueue: DeliveryItem[] = [];
+let activeDelivery: DeliveryItem | null = null;
 const spokenBlocks = new Set<string>();
 const spokenInTurn = new Set<string>();
 const baselinedDoneTurns = new Set<string>();
 const fallbackChecked = new Set<string>();
 const fallenBackBlocks = new Set<string>();
+const suppressedStreamTurns = new Map<string, string>();
+const fallenBackStreamTurns = new Map<string, string>();
 const warnedStreamReasons = new Set<string>();
-let streamingBlock: StreamingBlock | null = null;
+let streamingBlock: StreamDelivery | null = null;
 let callSectionId: string | null = null;
 let streamDisabledForCall = false;
+
+/** 计算文本内容的稳定哈希，替代易漂移的 steps 下标 ord */
+function hashText(text: string): string {
+  const s = text.trim();
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
+  }
+  return `${h1.toString(16)}_${h2.toString(16)}`;
+}
+
+function textBlockKey(turnKey: string, text: string): string {
+  return `${turnKey}:h:${hashText(text)}`;
+}
 
 function set(next: CallState) {
   state = next;
@@ -151,13 +209,20 @@ const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 function deriveAgent(): AgentState {
   const ps = player.getState();
-  if ((ps.phase !== 'idle' && ps.owner === 'call') || streamPlayer.isBusy()) return 'speaking';
+  if (
+    (ps.phase !== 'idle' && ps.owner === 'call') ||
+    streamPlayer.isBusy() ||
+    activeDelivery !== null ||
+    playbackQueue.length > 0
+  ) {
+    return 'speaking';
+  }
   return sessionRunning ? 'working' : 'idle';
 }
 
 function deriveUser(): UserState {
   if (vad?.active) return 'talking';
-  if (recPending > 0 || (activeStt && activeStt.ending && !activeStt.done)) return 'recognizing';
+  if (recPending > 0 || deliveryQueue.length > 0 || (activeStt && activeStt.ending && !activeStt.done)) return 'recognizing';
   return 'silent';
 }
 
@@ -197,20 +262,167 @@ function playAckTone(): void {
   }
 }
 
+function markSnapshotTurnsSpoken(snap: SessionSnapshot | null): void {
+  if (!snap?.sessionId) return;
+  const sid = snap.sessionId;
+  for (const turn of snap.turns) {
+    const turnKey = `${sid}:${turn.id}`;
+    for (const s of turn.steps) {
+      if (s.kind === 'text' && s.text.trim()) {
+        spokenBlocks.add(textBlockKey(turnKey, s.text));
+      }
+    }
+    if (turn.answer.trim()) {
+      spokenBlocks.add(textBlockKey(turnKey, turn.answer));
+      if (isTurnActive(turn)) {
+        suppressedStreamTurns.set(turnKey, turn.answer);
+      }
+    }
+    spokenInTurn.add(turnKey);
+  }
+}
+
 function cancelActiveStream(markSpoken: boolean): void {
   if (streamingBlock) {
-    if (markSpoken) spokenBlocks.add(streamingBlock.key);
+    if (markSpoken) {
+      spokenBlocks.add(streamingBlock.key);
+      if (streamingBlock.text.trim()) {
+        spokenBlocks.add(textBlockKey(streamingBlock.turnKey, streamingBlock.text));
+        suppressedStreamTurns.set(streamingBlock.turnKey, streamingBlock.text);
+      }
+    }
     streamingBlock = null;
+  }
+  if (activeDelivery?.kind === 'stream') {
+    activeDelivery = null;
   }
   streamPlayer.cancel();
 }
 
+function clearCallPlaybackQueue(markSpoken: boolean): void {
+  speechGen++;
+  playbackQueue = [];
+  activeDelivery = null;
+  cancelActiveStream(markSpoken);
+  if (markSpoken) markSnapshotTurnsSpoken(lastSnapshot);
+}
+
 function stopAllPlayback(markStreamingSpoken = true): void {
-  cancelActiveStream(markStreamingSpoken);
+  clearCallPlaybackQueue(markStreamingSpoken);
   player.stop();
 }
 
-function handleStreamFallback(block: StreamingBlock, reason: string, message: string): void {
+function startStreamDelivery(block: StreamDelivery): boolean {
+  if (block.gen !== speechGen) return false;
+  if (streamDisabledForCall || !streamPlayer.isSupported() || fallenBackBlocks.has(block.key)) {
+    if (streamingBlock === block) streamingBlock = null;
+    if (block.ended && block.text.trim() && !block.hadAudio && block.gen === speechGen) {
+      playbackQueue.unshift({
+        kind: 'player',
+        key: textBlockKey(block.turnKey, block.text),
+        turnKey: block.turnKey,
+        text: block.text,
+        gen: block.gen,
+      });
+    }
+    return false;
+  }
+  if (player.isBusy()) player.stop();
+  const started = streamPlayer.startTurn(block.key, {
+    ...(callSectionId ? { sectionId: callSectionId } : {}),
+    onFallback: (reason, message) => handleStreamFallback(block, reason, message),
+    onError: (reason, message) => handleStreamError(block, reason, message),
+  });
+  if (!started) {
+    fallenBackBlocks.add(block.key);
+    if (streamingBlock === block) streamingBlock = null;
+    if (!block.ended && block.text.trim()) {
+      fallenBackStreamTurns.set(block.turnKey, block.text);
+    }
+    if (block.ended && block.text.trim() && !block.hadAudio && block.gen === speechGen) {
+      playbackQueue.unshift({
+        kind: 'player',
+        key: textBlockKey(block.turnKey, block.text),
+        turnKey: block.turnKey,
+        text: block.text,
+        gen: block.gen,
+      });
+    }
+    return false;
+  }
+  block.started = true;
+  activeDelivery = block;
+  if (block.text.length > block.sentLen) {
+    const delta = block.text.slice(block.sentLen);
+    block.sentLen = block.text.length;
+    streamPlayer.appendText(block.key, delta);
+  }
+  if (block.ended) {
+    streamPlayer.endTurn(block.key);
+  }
+  if (!streamPlayer.isBusy() && activeDelivery === block) {
+    activeDelivery = null;
+  }
+  return true;
+}
+
+/** 统一串行交付队列：两种引擎的交付依次出声，绝不重叠 */
+function pumpDeliveryQueue(): void {
+  while (!activeDelivery && playbackQueue.length > 0) {
+    const next = playbackQueue.shift()!;
+    if (next.gen !== speechGen) continue;
+    if (next.kind === 'player') {
+      if (!next.text.trim()) continue;
+      if (streamPlayer.isBusy()) streamPlayer.cancel();
+      activeDelivery = next;
+      player.enqueue(next.key, next.text, 'call');
+      if (!player.isBusy() && activeDelivery === next) {
+        activeDelivery = null;
+        continue;
+      }
+      return;
+    }
+    if (startStreamDelivery(next) && activeDelivery) {
+      return;
+    }
+  }
+}
+
+function enqueuePlayerDelivery(key: string, text: string, turnKey?: string): void {
+  if (!text.trim()) return;
+  playbackQueue.push({
+    kind: 'player',
+    key,
+    ...(turnKey ? { turnKey } : {}),
+    text,
+    gen: speechGen,
+  });
+  pumpDeliveryQueue();
+}
+
+function enqueueStreamDelivery(turnKey: string, initialText: string): StreamDelivery {
+  const key = `${turnKey}:stream:${++streamBlockSeq}`;
+  // 流式一开始就把 answerKey 记入已念
+  spokenBlocks.add(key);
+  spokenInTurn.add(turnKey);
+  const block: StreamDelivery = {
+    kind: 'stream',
+    key,
+    turnKey,
+    gen: speechGen,
+    sentLen: 0,
+    text: initialText,
+    ended: false,
+    started: false,
+    hadAudio: false,
+  };
+  streamingBlock = block;
+  playbackQueue.push(block);
+  pumpDeliveryQueue();
+  return block;
+}
+
+function handleStreamFallback(block: StreamDelivery, reason: string, message: string): void {
   fallenBackBlocks.add(block.key);
   if (reason === 'provider-local' || reason === 'no-key') {
     streamDisabledForCall = true;
@@ -227,16 +439,55 @@ function handleStreamFallback(block: StreamingBlock, reason: string, message: st
   if (streamingBlock === block) {
     streamingBlock = null;
   }
-  // 若该块已结束流式输出但尚未出声，立即补走原按句接口避免漏念
-  if (block.ended && block.text.trim()) {
-    spokenBlocks.add(block.key);
-    spokenInTurn.add(block.turnKey);
-    player.enqueue(block.key, block.text, 'call');
+  if (activeDelivery === block) {
+    activeDelivery = null;
   }
+  if (block.gen !== speechGen) {
+    syncDerived();
+    return;
+  }
+  // 已经收到过音频的交付断线后不再整段重读
+  if (block.hadAudio) {
+    if (block.text.trim()) {
+      suppressedStreamTurns.set(block.turnKey, block.text);
+      spokenBlocks.add(textBlockKey(block.turnKey, block.text));
+    }
+    pumpDeliveryQueue();
+    syncDerived();
+    return;
+  }
+  if (!block.ended && block.text.trim()) {
+    fallenBackStreamTurns.set(block.turnKey, block.text);
+  }
+  // 若该块已结束流式输出且尚未出声，入统一队列队首走原按句接口避免漏念且不与下一条重叠
+  if (block.ended && block.text.trim()) {
+    const hashKey = textBlockKey(block.turnKey, block.text);
+    spokenBlocks.add(block.key);
+    spokenBlocks.add(hashKey);
+    spokenInTurn.add(block.turnKey);
+    playbackQueue.unshift({
+      kind: 'player',
+      key: hashKey,
+      turnKey: block.turnKey,
+      text: block.text,
+      gen: block.gen,
+    });
+  }
+  pumpDeliveryQueue();
   syncDerived();
 }
 
-function handleStreamError(reason: string, message: string): void {
+function handleStreamError(block: StreamDelivery, reason: string, message: string): void {
+  if (block.hadAudio && block.text.trim()) {
+    suppressedStreamTurns.set(block.turnKey, block.text);
+    spokenBlocks.add(textBlockKey(block.turnKey, block.text));
+  }
+  if (streamingBlock === block) {
+    streamingBlock = null;
+  }
+  if (activeDelivery === block) {
+    activeDelivery = null;
+  }
   if (!warnedStreamReasons.has(reason)) {
     warnedStreamReasons.add(reason);
     console.warn(`[call] 流式朗读异常（${message}）`);
@@ -244,6 +495,7 @@ function handleStreamError(reason: string, message: string): void {
       patch({ error: `流式朗读失败：${message}`, agent: deriveAgent() });
     }
   }
+  pumpDeliveryQueue();
   syncDerived();
 }
 
@@ -251,34 +503,68 @@ function deliverRecognizedText(rawText: string, bargeIn: boolean): void {
   const t = rawText.trim();
   if (!t || /^[\p{P}\s]*$/u.test(t)) return;
   const working = sessionRunning || !!deps?.running();
+  const clearPartial = activeStt ? {} : { partial: undefined };
   if (isStopCommand(t) && (working || bargeIn)) {
     stopAllPlayback(true);
     if (working) deps?.interrupt();
     playAckTone();
-    patch({ heard: t, partial: undefined, error: undefined, agent: deriveAgent() });
+    patch({ heard: t, ...clearPartial, error: undefined, agent: deriveAgent() });
   } else {
     stopAllPlayback(true);
     if (!deps?.send(t)) {
-      patch({ partial: undefined, error: '现在发不了消息（请先打开一个工作空间）' });
+      patch({ ...clearPartial, error: '现在发不了消息（请先打开一个工作空间）' });
     } else {
       playAckTone();
       sessionRunning = true;
-      patch({ heard: t, partial: undefined, error: undefined, agent: deriveAgent() });
+      patch({ heard: t, ...clearPartial, error: undefined, agent: deriveAgent() });
     }
   }
 }
 
-function clearActiveStt(cancelSession: boolean): void {
-  const st = activeStt;
-  activeStt = null;
-  if (!st) return;
-  st.done = true;
+function clearSttTimers(st: ActiveStt): void {
   if (st.finalTimer) {
     clearTimeout(st.finalTimer);
     st.finalTimer = null;
   }
-  if (cancelSession) {
-    st.session.cancel();
+  if (st.endCapTimer) {
+    clearTimeout(st.endCapTimer);
+    st.endCapTimer = null;
+  }
+}
+
+function flushDeliveries(my: number): void {
+  if (my !== gen) return;
+  while (deliveryQueue.length > 0 && deliveryQueue[0]!.ready) {
+    const item = deliveryQueue.shift()!;
+    if (item.text) {
+      deliverRecognizedText(item.text, item.bargeIn);
+    }
+  }
+  syncDerived();
+}
+
+function clearActiveStt(cancelSession: boolean, includeEnding = true): void {
+  const st = activeStt;
+  activeStt = null;
+  if (st) {
+    st.done = true;
+    clearSttTimers(st);
+    if (cancelSession) {
+      st.session.cancel();
+    }
+  }
+  if (includeEnding) {
+    const pending = deliveryQueue.splice(0);
+    for (const slot of pending) {
+      if (slot.stt && !slot.stt.done) {
+        slot.stt.done = true;
+        clearSttTimers(slot.stt);
+        if (cancelSession) {
+          slot.stt.session.cancel();
+        }
+      }
+    }
+    endingCarryFrames = [];
   }
 }
 
@@ -286,19 +572,28 @@ function fallbackActiveStt(st: ActiveStt, my: number, reason: string): void {
   if (st.done || my !== gen) return;
   if (activeStt === st) activeStt = null;
   st.done = true;
-  if (st.finalTimer) {
-    clearTimeout(st.finalTimer);
-    st.finalTimer = null;
-  }
+  clearSttTimers(st);
   if (reason === 'provider-local' || reason === 'no-key' || reason === 'quota-asr') {
     sttDisabledForCall = true;
   }
-  if (state.partial !== undefined) {
+  if (!activeStt && state.partial !== undefined) {
     patch({ partial: undefined });
   }
   if (st.ending) {
-    // VAD 已提前复位，立即把整段备份送入旧的 api.stt 路径
-    recQueue.push({ chunks: st.fallbackChunks, rate: st.rate, bargeIn: st.bargeIn });
+    // 超时或结束阶段异常：走整段 HTTP 兜底（/api/stt），兜底也失败才用 partial
+    let slot = st.delivery;
+    if (!slot) {
+      slot = { ready: false, text: '', bargeIn: st.bargeIn, stt: st };
+      st.delivery = slot;
+      deliveryQueue.push(slot);
+    }
+    recQueue.push({
+      chunks: st.fallbackChunks,
+      rate: st.rate,
+      bargeIn: st.bargeIn,
+      fallbackText: st.text.trim(),
+      delivery: slot,
+    });
     recPending++;
     syncDerived();
     void drainRecognition(my);
@@ -311,39 +606,44 @@ function fallbackActiveStt(st: ActiveStt, my: number, reason: string): void {
 function finalizeActiveStt(st: ActiveStt, my: number, resetVad: boolean): void {
   if (st.done || st.ending || my !== gen) return;
   st.ending = true;
+  if (activeStt === st) activeStt = null;
+  const slot: PendingDelivery = { ready: false, text: '', bargeIn: st.bargeIn, stt: st };
+  st.delivery = slot;
+  deliveryQueue.push(slot);
+
   const rest = st.chunker.flush();
   if (rest && rest.length > 0) {
     st.session.sendPcm(rest);
   }
-  st.session.end();
   if (resetVad) {
     vad?.reset();
     currentUtteranceBargeIn = false;
   }
-  st.finalTimer = setTimeout(() => {
-    st.finalTimer = null;
+  const audioSecs = sttStream.chunksDurationSeconds(st.fallbackChunks, st.rate);
+  // 收到 end 后若迟迟未收到 flushed，设总上限兜底；真正等待 final 的定时器在 onFlushed 后启动
+  st.endCapTimer = setTimeout(() => {
+    st.endCapTimer = null;
     if (st.done || my !== gen) return;
-    // 等待 final 超时：若已有流式文本则直接发送，否则回退 api.stt
-    const text = st.text.trim();
-    if (text) {
-      if (activeStt === st) activeStt = null;
-      st.done = true;
-      st.session.cancel();
-      if (state.partial !== undefined) patch({ partial: undefined });
-      deliverRecognizedText(text, st.bargeIn);
-      syncDerived();
-    } else {
-      st.session.cancel();
-      fallbackActiveStt(st, my, 'final-timeout');
-    }
-  }, STT_FINAL_WAIT_MS);
+    st.session.cancel();
+    fallbackActiveStt(st, my, 'end-cap-timeout');
+  }, sttStream.computeSttEndCapMs(audioSecs));
+  st.session.end();
   syncDerived();
 }
 
 function startActiveStt(initialFrames: Float32Array[], rate: number, bargeIn: boolean, my: number): void {
-  clearActiveStt(true);
+  // 新一句开始时不 cancel 尚在等 final 的旧会话，仅清理异常残留的未结束会话
+  if (activeStt && !activeStt.ending) {
+    clearActiveStt(true, false);
+  } else {
+    activeStt = null;
+  }
+  const carry = endingCarryFrames.length > 0 ? endingCarryFrames.splice(0) : [];
+  const seedFrames = carry.length > 0 ? [...carry, ...initialFrames] : [...initialFrames];
+
   const chunker = new Pcm16kChunker(rate);
   let stRef: ActiveStt | null = null;
+  const sttContext = deps?.sttContext?.();
   const session = sttStream.startSession(
     {
       onPartial: (text, definiteText) => {
@@ -354,30 +654,55 @@ function startActiveStt(initialFrames: Float32Array[], rate: number, bargeIn: bo
           if (text.length > definiteText.length) {
             stRef.lastDefinite = false;
           }
-          patch({ partial: text || undefined });
+          if (activeStt === stRef) {
+            patch({ partial: text || undefined });
+          }
         }
       },
       onDefinite: (text) => {
         if (!stRef || stRef.done || my !== gen) return;
         stRef.text = text;
         stRef.lastDefinite = true;
-        patch({ partial: text || undefined });
-        if (!stRef.ending && vad && vad.active && vad.quietDurationMs >= endSilenceMs) {
+        if (activeStt === stRef) {
+          patch({ partial: text || undefined });
+        }
+        if (!stRef.ending && activeStt === stRef && vad && vad.active && vad.quietDurationMs >= endSilenceMs) {
           finalizeActiveStt(stRef, my, true);
+        }
+      },
+      onFlushed: () => {
+        if (!stRef || stRef.done || my !== gen) return;
+        stRef.flushed = true;
+        if (stRef.endCapTimer) {
+          clearTimeout(stRef.endCapTimer);
+          stRef.endCapTimer = null;
+        }
+        if (!stRef.finalTimer) {
+          const audioSecs = sttStream.chunksDurationSeconds(stRef.fallbackChunks, stRef.rate);
+          stRef.finalTimer = setTimeout(() => {
+            if (!stRef) return;
+            stRef.finalTimer = null;
+            if (stRef.done || my !== gen) return;
+            stRef.session.cancel();
+            fallbackActiveStt(stRef, my, 'final-timeout');
+          }, sttStream.computeSttFinalWaitMs(audioSecs));
         }
       },
       onFinal: (text) => {
         if (!stRef || stRef.done || my !== gen) return;
         if (activeStt === stRef) activeStt = null;
         stRef.done = true;
-        if (stRef.finalTimer) {
-          clearTimeout(stRef.finalTimer);
-          stRef.finalTimer = null;
-        }
+        clearSttTimers(stRef);
         const finalText = (text || stRef.text).trim();
-        if (state.partial !== undefined) patch({ partial: undefined });
-        deliverRecognizedText(finalText, stRef.bargeIn);
-        syncDerived();
+        if (!activeStt && state.partial !== undefined) patch({ partial: undefined });
+        if (stRef.delivery) {
+          stRef.delivery.text = finalText;
+          stRef.delivery.ready = true;
+          flushDeliveries(my);
+        } else {
+          deliverRecognizedText(finalText, stRef.bargeIn);
+          syncDerived();
+        }
       },
       onFallback: (reason) => {
         if (!stRef) return;
@@ -388,7 +713,10 @@ function startActiveStt(initialFrames: Float32Array[], rate: number, bargeIn: bo
         fallbackActiveStt(stRef, my, reason);
       },
     },
-    { rate: TARGET_RATE },
+    {
+      rate: TARGET_RATE,
+      ...(sttContext && sttContext.length > 0 ? { context: sttContext } : {}),
+    },
   );
   if (!session) return;
 
@@ -400,14 +728,17 @@ function startActiveStt(initialFrames: Float32Array[], rate: number, bargeIn: bo
     text: '',
     lastDefinite: false,
     ending: false,
+    flushed: false,
     done: false,
     finalTimer: null,
-    fallbackChunks: [...initialFrames],
+    endCapTimer: null,
+    fallbackChunks: seedFrames,
+    delivery: null,
   };
   stRef = st;
   activeStt = st;
 
-  for (const frame of initialFrames) {
+  for (const frame of seedFrames) {
     for (const chunk of chunker.push(frame)) {
       session.sendPcm(chunk);
     }
@@ -447,6 +778,9 @@ function onFrame(f: Float32Array): void {
       if (activeStt.lastDefinite && vad.quietDurationMs >= endSilenceMs) {
         finalizeActiveStt(activeStt, gen, true);
       }
+    } else if (deliveryQueue.some((d) => d.stt && !d.stt.done)) {
+      // ending 期间新帧不丢：继续缓存，作为下一段的起始音频
+      endingCarryFrames.push(f);
     }
     return;
   }
@@ -454,7 +788,7 @@ function onFrame(f: Float32Array): void {
   if (wasActive && !vad.active && !utt) {
     // 太短，当作噪声丢弃
     if (activeStt && !activeStt.ending) {
-      clearActiveStt(true);
+      clearActiveStt(true, false);
       if (state.partial !== undefined) patch({ partial: undefined });
     }
     currentUtteranceBargeIn = false;
@@ -473,7 +807,11 @@ function onFrame(f: Float32Array): void {
       }
       finalizeActiveStt(activeStt, gen, false);
     } else {
-      recQueue.push({ chunks: utt, rate: mic?.rate ?? TARGET_RATE, bargeIn });
+      const carry = endingCarryFrames.length > 0 ? endingCarryFrames.splice(0) : [];
+      const chunks = carry.length > 0 ? [...carry, ...utt] : utt;
+      const slot: PendingDelivery = { ready: false, text: '', bargeIn };
+      deliveryQueue.push(slot);
+      recQueue.push({ chunks, rate: mic?.rate ?? TARGET_RATE, bargeIn, delivery: slot });
       recPending++;
       syncDerived();
       void drainRecognition(gen);
@@ -487,18 +825,25 @@ async function drainRecognition(my: number): Promise<void> {
   try {
     while (my === gen && recQueue.length > 0) {
       const item = recQueue.shift()!;
+      let resolvedText = '';
       try {
         const outRate = effectiveRate(item.rate, TARGET_RATE);
         const { text } = await api.stt(downsampleToInt16(item.chunks, item.rate, TARGET_RATE), outRate);
         if (my !== gen) return;
-        deliverRecognizedText(text, item.bargeIn);
+        resolvedText = text.trim() || (item.fallbackText ?? '');
       } catch (e) {
         if (my !== gen) return;
-        patch({ error: `识别失败：${errMsg(e)}` });
+        if (item.fallbackText) {
+          resolvedText = item.fallbackText;
+        } else {
+          patch({ error: `识别失败：${errMsg(e)}` });
+        }
       } finally {
         if (my === gen) {
           recPending = Math.max(0, recPending - 1);
-          syncDerived();
+          item.delivery.text = resolvedText;
+          item.delivery.ready = true;
+          flushDeliveries(my);
         }
       }
     }
@@ -547,11 +892,17 @@ function resetTracking(): void {
   trackedSessionId = null;
   sessionBaselined = false;
   wasRunning = false;
+  lastSnapshot = null;
+  speechGen++;
+  playbackQueue = [];
+  activeDelivery = null;
   spokenBlocks.clear();
   spokenInTurn.clear();
   baselinedDoneTurns.clear();
   fallbackChecked.clear();
   fallenBackBlocks.clear();
+  suppressedStreamTurns.clear();
+  fallenBackStreamTurns.clear();
   streamingBlock = null;
 }
 
@@ -562,15 +913,14 @@ function baselineSession(snap: SessionSnapshot): void {
     const turn = snap.turns[i]!;
     const turnKey = `${sid}:${turn.id}`;
     const isLast = i === lastIdx;
-    let ord = 0;
     for (const s of turn.steps) {
       if (s.kind === 'text' && s.text.trim()) {
-        spokenBlocks.add(`${turnKey}:text:${ord++}`);
+        spokenBlocks.add(textBlockKey(turnKey, s.text));
       }
     }
     const answerStreaming = isLast && isTurnActive(turn) && snap.answerStreaming;
     if (!answerStreaming && turn.answer.trim()) {
-      spokenBlocks.add(`${turnKey}:text:${ord}`);
+      spokenBlocks.add(textBlockKey(turnKey, turn.answer));
     }
     if (!isTurnActive(turn)) {
       baselinedDoneTurns.add(turnKey);
@@ -591,7 +941,8 @@ export function syncSession(snap: SessionSnapshot): void {
     trackedSessionId = snap.sessionId;
     sessionBaselined = false;
     wasRunning = false;
-    cancelActiveStream(false);
+    lastSnapshot = null;
+    clearCallPlaybackQueue(false);
     if (player.getState().owner === 'call' || player.isBusy()) player.stop();
     sessionRunning = snap.running;
     syncDerived();
@@ -602,6 +953,7 @@ export function syncSession(snap: SessionSnapshot): void {
 
   if (!sessionBaselined) {
     sessionBaselined = true;
+    lastSnapshot = snap;
     baselineSession(snap);
     wasRunning = snap.running;
     sessionRunning = snap.running;
@@ -609,6 +961,7 @@ export function syncSession(snap: SessionSnapshot): void {
     return;
   }
 
+  lastSnapshot = snap;
   const sid = snap.sessionId;
   sessionRunning = snap.running;
 
@@ -616,91 +969,123 @@ export function syncSession(snap: SessionSnapshot): void {
   const newPrompts = snap.prompts.filter((p) => !spokenBlocks.has(`${sid}:prompt:${p.id}`));
   if (newPrompts.length > 0) {
     for (const p of newPrompts) spokenBlocks.add(`${sid}:prompt:${p.id}`);
-    player.enqueue(`${sid}:prompt:${newPrompts[0]!.id}`, '需要你在屏幕上确认一下', 'call');
+    enqueuePlayerDelivery(`${sid}:prompt:${newPrompts[0]!.id}`, '需要你在屏幕上确认一下');
   }
 
   // 2. 边做边说：流式回答优先走豆包双向流式通道（边生成边朗读），不可用或回退时走原按句 enqueue
+  //    所有交付进入统一串行队列，保证任何时刻只有一个引擎出声
   const lastIdx = snap.turns.length - 1;
   for (let i = 0; i < snap.turns.length; i++) {
     const turn = snap.turns[i]!;
     const turnKey = `${sid}:${turn.id}`;
     if (baselinedDoneTurns.has(turnKey)) continue;
     const isLast = i === lastIdx;
-    let ord = 0;
+
+    if (turn.status === 'interrupted') {
+      for (const s of turn.steps) {
+        if (s.kind === 'text' && s.text.trim()) spokenBlocks.add(textBlockKey(turnKey, s.text));
+      }
+      if (turn.answer.trim()) spokenBlocks.add(textBlockKey(turnKey, turn.answer));
+      if (streamingBlock && streamingBlock.turnKey === turnKey) {
+        if (activeDelivery === streamingBlock) {
+          streamPlayer.cancel();
+          activeDelivery = null;
+        }
+        streamingBlock = null;
+        pumpDeliveryQueue();
+      }
+      continue;
+    }
+
+    const supPrefix = suppressedStreamTurns.get(turnKey);
+    if (supPrefix !== undefined && (!turn.answer.trim() || !turn.answer.startsWith(supPrefix))) {
+      suppressedStreamTurns.delete(turnKey);
+    }
+    const fbPrefix = fallenBackStreamTurns.get(turnKey);
+    if (fbPrefix !== undefined && (!turn.answer.trim() || !turn.answer.startsWith(fbPrefix))) {
+      fallenBackStreamTurns.delete(turnKey);
+    }
+
     for (const s of turn.steps) {
       if (s.kind === 'text' && s.text.trim()) {
-        const key = `${turnKey}:text:${ord++}`;
-        if (streamingBlock && streamingBlock.key === key) {
-          if (!streamingBlock.ended) {
+        const hashKey = textBlockKey(turnKey, s.text);
+        if (
+          streamingBlock &&
+          streamingBlock.turnKey === turnKey &&
+          !streamingBlock.ended &&
+          streamingBlock.text.length > 0 &&
+          s.text.startsWith(streamingBlock.text)
+        ) {
+          streamingBlock.text = s.text;
+          streamingBlock.ended = true;
+          if (streamingBlock.started) {
             if (s.text.length > streamingBlock.sentLen) {
-              streamPlayer.appendText(key, s.text.slice(streamingBlock.sentLen));
+              streamPlayer.appendText(streamingBlock.key, s.text.slice(streamingBlock.sentLen));
             }
             streamingBlock.sentLen = s.text.length;
-            streamingBlock.text = s.text;
-            streamingBlock.ended = true;
-            streamPlayer.endTurn(key);
+            streamPlayer.endTurn(streamingBlock.key);
           }
-          spokenBlocks.add(key);
+          spokenBlocks.add(streamingBlock.key);
+          spokenBlocks.add(hashKey);
           spokenInTurn.add(turnKey);
-        } else if (!spokenBlocks.has(key)) {
-          spokenBlocks.add(key);
+          streamingBlock = null;
+        } else if (!spokenBlocks.has(hashKey)) {
+          spokenBlocks.add(hashKey);
           spokenInTurn.add(turnKey);
-          player.enqueue(key, s.text, 'call');
+          if (isLast) {
+            enqueuePlayerDelivery(hashKey, s.text, turnKey);
+          }
         }
       }
     }
+
     const streaming = isLast && isTurnActive(turn) && snap.answerStreaming;
-    const answerKey = `${turnKey}:text:${ord}`;
-    const canStream = !streamDisabledForCall && streamPlayer.isSupported() && !fallenBackBlocks.has(answerKey);
+    const suppressed = suppressedStreamTurns.has(turnKey);
+    const fallenBack = fallenBackStreamTurns.has(turnKey);
+    const canStream = !streamDisabledForCall && streamPlayer.isSupported() && !suppressed && !fallenBack;
 
     if (streaming) {
-      if (!spokenBlocks.has(answerKey) && turn.answer.length > 0 && canStream) {
-        if (!streamingBlock || streamingBlock.key !== answerKey) {
-          const block: StreamingBlock = {
-            key: answerKey,
-            turnKey,
-            sentLen: 0,
-            text: '',
-            ended: false,
-          };
-          const started = streamPlayer.startTurn(answerKey, {
-            ...(callSectionId ? { sectionId: callSectionId } : {}),
-            onFallback: (reason, message) => handleStreamFallback(block, reason, message),
-            onError: (reason, message) => handleStreamError(reason, message),
-          });
-          if (started) {
-            streamingBlock = block;
-          } else {
-            fallenBackBlocks.add(answerKey);
-          }
-        }
-        if (streamingBlock && streamingBlock.key === answerKey && !streamingBlock.ended) {
-          if (turn.answer.length > streamingBlock.sentLen) {
+      if (!suppressed && turn.answer.length > 0 && canStream) {
+        if (!streamingBlock || streamingBlock.turnKey !== turnKey) {
+          enqueueStreamDelivery(turnKey, turn.answer);
+        } else if (!streamingBlock.ended && turn.answer.length > streamingBlock.text.length) {
+          streamingBlock.text = turn.answer;
+          if (streamingBlock.started && turn.answer.length > streamingBlock.sentLen) {
             const delta = turn.answer.slice(streamingBlock.sentLen);
             streamingBlock.sentLen = turn.answer.length;
-            streamingBlock.text = turn.answer;
-            spokenInTurn.add(turnKey);
-            streamPlayer.appendText(answerKey, delta);
+            streamPlayer.appendText(streamingBlock.key, delta);
           }
         }
       }
-    } else if (streamingBlock && streamingBlock.key === answerKey) {
+    } else if (streamingBlock && streamingBlock.turnKey === turnKey) {
       if (!streamingBlock.ended) {
-        if (turn.answer.length > streamingBlock.sentLen) {
-          streamPlayer.appendText(answerKey, turn.answer.slice(streamingBlock.sentLen));
+        if (turn.answer.length > streamingBlock.text.length) {
+          streamingBlock.text = turn.answer;
         }
-        streamingBlock.sentLen = turn.answer.length;
-        streamingBlock.text = turn.answer;
         streamingBlock.ended = true;
-        streamPlayer.endTurn(answerKey);
+        if (streamingBlock.started) {
+          if (streamingBlock.text.length > streamingBlock.sentLen) {
+            streamPlayer.appendText(streamingBlock.key, streamingBlock.text.slice(streamingBlock.sentLen));
+            streamingBlock.sentLen = streamingBlock.text.length;
+          }
+          streamPlayer.endTurn(streamingBlock.key);
+        }
       }
-      spokenBlocks.add(answerKey);
+      spokenBlocks.add(streamingBlock.key);
+      if (streamingBlock.text.trim()) {
+        spokenBlocks.add(textBlockKey(turnKey, streamingBlock.text));
+      }
       spokenInTurn.add(turnKey);
+      streamingBlock = null;
     } else if (turn.answer.trim()) {
-      if (!spokenBlocks.has(answerKey)) {
-        spokenBlocks.add(answerKey);
+      const hashKey = textBlockKey(turnKey, turn.answer);
+      if (isLast && !suppressed && !spokenBlocks.has(hashKey)) {
+        fallenBackStreamTurns.delete(turnKey);
+        spokenBlocks.add(hashKey);
         spokenInTurn.add(turnKey);
-        player.enqueue(answerKey, turn.answer, 'call');
+        enqueuePlayerDelivery(hashKey, turn.answer, turnKey);
+      } else {
+        spokenBlocks.add(hashKey);
       }
     }
   }
@@ -708,7 +1093,13 @@ export function syncSession(snap: SessionSnapshot): void {
   // 若轮次已停止而仍有未闭合的流式块（例如回答最终为空），收尾结束
   if (!snap.running && streamingBlock && !streamingBlock.ended) {
     streamingBlock.ended = true;
-    streamPlayer.endTurn(streamingBlock.key);
+    if (streamingBlock.started) {
+      streamPlayer.endTurn(streamingBlock.key);
+    }
+    if (streamingBlock.text.trim()) {
+      spokenBlocks.add(textBlockKey(streamingBlock.turnKey, streamingBlock.text));
+    }
+    streamingBlock = null;
   }
 
   // 3. 整轮结束兜底：如果这一轮一个字都没念过（且不是被用户中断），念兜底提示
@@ -720,7 +1111,7 @@ export function syncSession(snap: SessionSnapshot): void {
         fallbackChecked.add(turnKey);
         if (!spokenInTurn.has(turnKey) && last.status !== 'interrupted') {
           const fb = last.status === 'error' ? '执行出错了，请看屏幕。' : '执行完了。';
-          player.enqueue(`${turnKey}:fallback`, fb, 'call');
+          enqueuePlayerDelivery(`${turnKey}:fallback`, fb, turnKey);
         }
       }
     }
@@ -787,9 +1178,20 @@ export async function start(d: CallDeps): Promise<void> {
       /* 读取失败保留默认值 */
     }
 
+    player.setBeforePlay?.(() => {
+      if (streamPlayer.isBusy()) streamPlayer.cancel();
+    });
     offPlayer = player.subscribe(() => {
       if (my !== gen) return;
       const ps = player.getState();
+      if (ps.owner === 'manual' && ps.phase !== 'idle') {
+        if (streamPlayer.isBusy() || activeDelivery || playbackQueue.length > 0) {
+          clearCallPlaybackQueue(false);
+        }
+      } else if (activeDelivery?.kind === 'player' && !player.isBusy()) {
+        activeDelivery = null;
+        pumpDeliveryQueue();
+      }
       if (ps.owner === 'call' && ps.error && ps.error !== state.error) {
         patch({ error: ps.error, agent: deriveAgent() });
       } else {
@@ -798,6 +1200,22 @@ export async function start(d: CallDeps): Promise<void> {
     });
     offStreamPlayer = streamPlayer.subscribe(() => {
       if (my !== gen) return;
+      const ss = streamPlayer.getState?.();
+      if (activeDelivery?.kind === 'stream' && activeDelivery.started) {
+        if (ss?.playing && ss.turnId === activeDelivery.key) {
+          activeDelivery.hadAudio = true;
+        }
+        if (!streamPlayer.isBusy()) {
+          const finished = activeDelivery;
+          activeDelivery = null;
+          if (finished.hadAudio && !finished.ended && finished.text.trim()) {
+            suppressedStreamTurns.set(finished.turnKey, finished.text);
+            spokenBlocks.add(textBlockKey(finished.turnKey, finished.text));
+            if (streamingBlock === finished) streamingBlock = null;
+          }
+          pumpDeliveryQueue();
+        }
+      }
       syncDerived();
     });
     if (!visBound && typeof document !== 'undefined') {
@@ -824,6 +1242,7 @@ export function hangup(): void {
     visBound = false;
     document.removeEventListener('visibilitychange', onVisibilityChange);
   }
+  player.setBeforePlay?.(null);
   offPlayer?.();
   offPlayer = null;
   offStreamPlayer?.();

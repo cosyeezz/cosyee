@@ -2,7 +2,7 @@
 // - 帧编解码：4 字节大端头 + int32 event + [session_id / connect_id] + uint32 payload 长度 + payload。
 // - 单连接串行 session：同一连接绝不并发多个 session；打断或切轮时先发 CancelSession 等 151/152 再开下一轮。
 // - 前端通道（/api/tts/stream）：接收 start / append / end / cancel，经 IncrementalSpeechCleaner 增量清洗后
-//   推入豆包 TaskRequest，收到的 24kHz s16le PCM 原始块直接以二进制帧流式回传前端连续播放。
+//   推入豆包 TaskRequest，收到的 24kHz s16le PCM 原始块前加 4 字节 uint32 小端 seq 头以二进制帧流式回传前端连续播放。
 import crypto from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import zlib from 'node:zlib';
@@ -768,16 +768,19 @@ export class DoubaoBidiTtsClient {
   }
 }
 
+/** 前端二进制 PCM 帧头字节数：4 字节 uint32 小端 turn 序号（seq） */
+export const TTS_PCM_HEADER_BYTES = 4;
+
 /** 前端 → 服务端流式朗读控制消息 */
 export type TtsStreamClientMsg =
-  | { t: 'start'; turnId: string; sectionId?: string }
+  | { t: 'start'; turnId: string; seq?: number; sectionId?: string }
   | { t: 'append'; turnId: string; text: string }
   | { t: 'end'; turnId: string }
   | { t: 'cancel'; turnId?: string };
 
-/** 服务端 → 前端流式朗读控制消息（音频块走二进制帧：24kHz 单声道 s16le PCM） */
+/** 服务端 → 前端流式朗读控制消息（音频块走二进制帧：4 字节 uint32 小端 seq 头 + 24kHz 单声道 s16le PCM） */
 export type TtsStreamServerMsg =
-  | { t: 'ready'; turnId: string; sampleRate: number; format: 'pcm_s16le'; logid?: string }
+  | { t: 'ready'; turnId: string; seq: number; sampleRate: number; format: 'pcm_s16le'; logid?: string }
   | { t: 'done'; turnId: string }
   | { t: 'canceled'; turnId?: string }
   | { t: 'fallback'; turnId: string; reason: string; message: string }
@@ -838,10 +841,13 @@ export function attachTtsStream(ws: FrontendWebSocketLike, deps: SpeechStreamDep
     }
   };
 
-  const sendPcm = (pcm: Buffer) => {
+  const sendPcm = (turnSeq: number, pcm: Buffer) => {
     if (disposed || ws.readyState !== WebSocket.OPEN) return;
+    const frame = Buffer.allocUnsafe(TTS_PCM_HEADER_BYTES + pcm.length);
+    frame.writeUInt32LE(turnSeq >>> 0, 0);
+    pcm.copy(frame, TTS_PCM_HEADER_BYTES);
     try {
-      ws.send(pcm);
+      ws.send(frame);
     } catch {
       /* 连接已断 */
     }
@@ -870,13 +876,13 @@ export function attachTtsStream(ws: FrontendWebSocketLike, deps: SpeechStreamDep
     return client2;
   };
 
-  const handleStart = async (turnId: string, sectionId?: string): Promise<void> => {
-    if (activeClient && activeTurnId) {
-      if (receivedAudio) flushUsageOnce();
-      await activeClient.cancelSession().catch(() => {});
-    }
+  const handleStart = async (turnId: string, sectionId?: string, clientSeq?: number): Promise<void> => {
+    // 先递增 activeGen 并清掉 activeTurnId，确保 cancelSession 最多 2 秒等待窗口内旧会话音频绝不再转发
     const myGen = ++activeGen;
-    activeTurnId = turnId;
+    const prevClient = activeClient;
+    const hadPrevTurn = activeTurnId !== null;
+    if (hadPrevTurn && receivedAudio) flushUsageOnce();
+    activeTurnId = null;
     activeClient = null;
     activeEngine = null;
     cleaner = new IncrementalSpeechCleaner();
@@ -884,6 +890,17 @@ export function attachTtsStream(ws: FrontendWebSocketLike, deps: SpeechStreamDep
     sentTexts = [];
     receivedAudio = false;
     usageRecorded = false;
+
+    if (prevClient && hadPrevTurn) {
+      await prevClient.cancelSession().catch(() => {});
+      if (disposed || myGen !== activeGen) return;
+    }
+
+    const turnSeq =
+      typeof clientSeq === 'number' && Number.isInteger(clientSeq) && clientSeq > 0
+        ? clientSeq >>> 0
+        : myGen >>> 0;
+    activeTurnId = turnId;
 
     const settings = deps.getSettings();
     if (settings.provider !== 'doubao') {
@@ -928,7 +945,7 @@ export function attachTtsStream(ws: FrontendWebSocketLike, deps: SpeechStreamDep
             if (disposed || myGen !== activeGen || activeTurnId !== turnId) return;
             receivedAudio = true;
             deps.recordCloudSuccess();
-            sendPcm(pcm);
+            sendPcm(turnSeq, pcm);
           },
           onDone: () => {
             if (disposed || myGen !== activeGen || activeTurnId !== turnId) return;
@@ -954,6 +971,7 @@ export function attachTtsStream(ws: FrontendWebSocketLike, deps: SpeechStreamDep
         sendJson({
           t: 'ready',
           turnId,
+          seq: turnSeq,
           sampleRate: DOUBAO_TTS_SAMPLE_RATE,
           format: 'pcm_s16le',
           ...(bidi.logid ? { logid: bidi.logid } : {}),
@@ -1037,7 +1055,10 @@ export function attachTtsStream(ws: FrontendWebSocketLike, deps: SpeechStreamDep
     switch (msg.t) {
       case 'start':
         if (typeof msg.turnId === 'string' && msg.turnId) {
-          enqueue(() => handleStart(msg.turnId, typeof msg.sectionId === 'string' ? msg.sectionId : undefined));
+          const seq = typeof msg.seq === 'number' ? msg.seq : undefined;
+          enqueue(() =>
+            handleStart(msg.turnId, typeof msg.sectionId === 'string' ? msg.sectionId : undefined, seq),
+          );
         }
         break;
       case 'append':

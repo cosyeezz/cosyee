@@ -143,6 +143,8 @@ export interface ComposerProps {
   placeholder?: string;
   /** 计划待审批：这里输入的内容作为修改意见发出（由外部 onSend 处理）；输入框加边缘流光 + 呼吸光晕 */
   planReview?: boolean;
+  /** 可选：读取当前会话最近对话上下文（用于提升流式语音识别准确率） */
+  getSttContext?: () => string[];
 }
 
 /** 给外部（选中回复）用的命令式接口 */
@@ -694,8 +696,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     lastText: string;
     silenceMs: number;
     ending: boolean;
+    flushed: boolean;
     done: boolean;
     finalTimer: ReturnType<typeof setTimeout> | null;
+    endCapTimer: ReturnType<typeof setTimeout> | null;
   }
   const dictation = useRef<ActiveDictation | null>(null);
   const micTick = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -704,9 +708,18 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const MAX_REC_SECS = 120;
   const SILENCE_RMS_THRESHOLD = 0.012;
   const AUTO_STOP_SILENCE_MS = 10_000;
-  const FINAL_WAIT_MS = 5000;
   const clearTick = () => { if (micTick.current) { clearInterval(micTick.current); micTick.current = null; } };
   const releaseMicWake = () => { micWake.current?.(); micWake.current = null; };
+  const clearDictationTimers = (d: ActiveDictation) => {
+    if (d.finalTimer) {
+      clearTimeout(d.finalTimer);
+      d.finalTimer = null;
+    }
+    if (d.endCapTimer) {
+      clearTimeout(d.endCapTimer);
+      d.endCapTimer = null;
+    }
+  };
   const abortDictation = useCallback(() => {
     clearTick();
     releaseMicWake();
@@ -714,10 +727,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     dictation.current = null;
     if (!d) return;
     d.done = true;
-    if (d.finalTimer) {
-      clearTimeout(d.finalTimer);
-      d.finalTimer = null;
-    }
+    clearDictationTimers(d);
     d.session?.cancel();
     d.session = null;
     d.mic.close();
@@ -790,10 +800,23 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       if (t) applyDictationText(d, t);
       else if (!d.lastText) showHint('没有识别到语音');
     } catch (err) {
-      if (micAlive.current) showHint(`语音识别失败：${err instanceof Error ? err.message : err}`);
+      // 整段兜底也失败时保留已有 partial；无 partial 才报错提示
+      if (micAlive.current && !d.lastText.trim()) {
+        showHint(`语音识别失败：${err instanceof Error ? err.message : err}`);
+      }
     } finally {
       if (micAlive.current) setMic({ phase: 'idle' });
     }
+  };
+
+  const triggerDictationTimeoutFallback = (d: ActiveDictation) => {
+    if (d.done || dictation.current !== d) return;
+    d.done = true;
+    dictation.current = null;
+    clearDictationTimers(d);
+    d.session?.cancel();
+    d.session = null;
+    void runBatchFallback(d);
   };
 
   const finishRecording = async () => {
@@ -808,20 +831,13 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       setMic({ phase: 'recognizing' });
       const rest = d.chunker?.flush();
       if (rest && rest.length > 0) d.session.sendPcm(rest);
+      const audioSecs = sttStream.chunksDurationSeconds(d.rawChunks, d.rate);
+      // 收到 end 后若迟迟未收到 flushed，设总上限兜底；真正等待 final 的定时器在 onFlushed 后启动
+      d.endCapTimer = setTimeout(() => {
+        d.endCapTimer = null;
+        triggerDictationTimeoutFallback(d);
+      }, sttStream.computeSttEndCapMs(audioSecs));
       d.session.end();
-      d.finalTimer = setTimeout(() => {
-        d.finalTimer = null;
-        if (d.done || dictation.current !== d) return;
-        d.done = true;
-        dictation.current = null;
-        d.session?.cancel();
-        d.session = null;
-        if (d.lastText.trim()) {
-          if (micAlive.current) setMic({ phase: 'idle' });
-        } else {
-          void runBatchFallback(d);
-        }
-      }, FINAL_WAIT_MS);
       return;
     }
 
@@ -841,25 +857,29 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     try {
       setMic({ phase: canStream ? 'streaming' : 'recording' }); // 先占位，防止授权弹窗期间重复点击
       let dRef: ActiveDictation | null = null;
-      const m = await openMic((f) => {
-        const d = dRef;
-        if (!d || d.done || d.ending) return;
-        d.rawChunks.push(f);
-        if (d.session && d.chunker) {
-          for (const chunk of d.chunker.push(f)) {
-            d.session.sendPcm(chunk);
-          }
-          const ms = (f.length / d.rate) * 1000;
-          if (frameRms(f) > SILENCE_RMS_THRESHOLD) {
-            d.silenceMs = 0;
-          } else {
-            d.silenceMs += ms;
-            if (d.silenceMs >= AUTO_STOP_SILENCE_MS) {
-              void finishRecording();
+      const m = await openMic(
+        (f) => {
+          const d = dRef;
+          if (!d || d.done || d.ending) return;
+          d.rawChunks.push(f);
+          if (d.session && d.chunker) {
+            for (const chunk of d.chunker.push(f)) {
+              d.session.sendPcm(chunk);
+            }
+            const ms = (f.length / d.rate) * 1000;
+            if (frameRms(f) > SILENCE_RMS_THRESHOLD) {
+              d.silenceMs = 0;
+            } else {
+              d.silenceMs += ms;
+              if (d.silenceMs >= AUTO_STOP_SILENCE_MS) {
+                void finishRecording();
+              }
             }
           }
-        }
-      });
+        },
+        undefined,
+        { echoCancellation: true, noiseSuppression: false, autoGainControl: false },
+      );
       if (!micAlive.current || latest.current.callActive) { m.close(); return; }
 
       const d: ActiveDictation = {
@@ -872,8 +892,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         lastText: '',
         silenceMs: 0,
         ending: false,
+        flushed: false,
         done: false,
         finalTimer: null,
+        endCapTimer: null,
       };
       dRef = d;
       dictation.current = d;
@@ -881,26 +903,20 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       if (canStream) {
         const handleStreamFallback = () => {
           if (d.done || dictation.current !== d) return;
-          if (d.finalTimer) {
-            clearTimeout(d.finalTimer);
-            d.finalTimer = null;
-          }
+          clearDictationTimers(d);
           d.session = null;
           d.chunker = null;
           if (d.ending) {
             d.done = true;
             dictation.current = null;
-            if (d.lastText.trim()) {
-              if (micAlive.current) setMic({ phase: 'idle' });
-            } else {
-              void runBatchFallback(d);
-            }
+            void runBatchFallback(d);
           } else if (micAlive.current) {
             // 无缝降级为整段录音，继续采集原始 PCM，等用户再点停止后走 /api/stt
             setMic({ phase: 'recording' });
           }
         };
 
+        const sttContext = latest.current.getSttContext?.();
         const sess = sttStream.startSession(
           {
             onPartial: (text) => {
@@ -911,14 +927,26 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               if (d.done || dictation.current !== d || !micAlive.current) return;
               if (text !== d.lastText) applyDictationText(d, text);
             },
+            onFlushed: () => {
+              if (d.done || dictation.current !== d) return;
+              d.flushed = true;
+              if (d.endCapTimer) {
+                clearTimeout(d.endCapTimer);
+                d.endCapTimer = null;
+              }
+              if (!d.finalTimer) {
+                const audioSecs = sttStream.chunksDurationSeconds(d.rawChunks, d.rate);
+                d.finalTimer = setTimeout(() => {
+                  d.finalTimer = null;
+                  triggerDictationTimeoutFallback(d);
+                }, sttStream.computeSttFinalWaitMs(audioSecs));
+              }
+            },
             onFinal: (text) => {
               if (d.done || dictation.current !== d) return;
               d.done = true;
               dictation.current = null;
-              if (d.finalTimer) {
-                clearTimeout(d.finalTimer);
-                d.finalTimer = null;
-              }
+              clearDictationTimers(d);
               d.session = null;
               if (!micAlive.current) return;
               const finalText = (text || d.lastText).trim();
@@ -929,7 +957,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             onFallback: handleStreamFallback,
             onError: handleStreamFallback,
           },
-          { rate: TARGET_RATE },
+          {
+            rate: TARGET_RATE,
+            ...(sttContext && sttContext.length > 0 ? { context: sttContext } : {}),
+          },
         );
         if (sess) {
           d.session = sess;

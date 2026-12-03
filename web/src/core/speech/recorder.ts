@@ -172,7 +172,17 @@ export interface Mic {
   close(): void;
 }
 
-export async function openMic(onFrame: (f: Float32Array) => void, onEnded?: () => void): Promise<Mic> {
+export interface OpenMicOptions {
+  echoCancellation?: boolean;
+  noiseSuppression?: boolean;
+  autoGainControl?: boolean;
+}
+
+export async function openMic(
+  onFrame: (f: Float32Array) => void,
+  onEnded?: () => void,
+  opts?: OpenMicOptions,
+): Promise<Mic> {
   // 必须在用户点击的同步调用栈里先创建并 resume AudioContext，再 await getUserMedia（iOS Safari / WebView 手势要求）
   const Ctx: typeof AudioContext =
     window.AudioContext ?? (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
@@ -182,7 +192,12 @@ export async function openMic(onFrame: (f: Float32Array) => void, onEnded?: () =
   let stream: MediaStream;
   try {
     stream = await navigator.mediaDevices.getUserMedia({
-      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      audio: {
+        channelCount: 1,
+        echoCancellation: opts?.echoCancellation ?? true,
+        noiseSuppression: opts?.noiseSuppression ?? true,
+        autoGainControl: opts?.autoGainControl ?? true,
+      },
     });
   } catch (e) {
     void ctx.close().catch(() => {});

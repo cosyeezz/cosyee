@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { enqueue, getState, isBusy, speak, stop } from './player';
+import { enqueue, getState, isBusy, setBeforePlay, speak, stop } from './player';
 
 const flush = () => new Promise<void>((r) => setTimeout(r, 0));
 const json = (body: unknown) => Promise.resolve(new Response(JSON.stringify(body), { status: 200 }));
@@ -31,6 +31,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  setBeforePlay(null);
   stop();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -133,5 +134,28 @@ describe('朗读播放器', () => {
       URL.createObjectURL = origCreate;
       URL.revokeObjectURL = origRevoke;
     }
+  });
+
+  it('setBeforePlay 每次新交付开始播放前调用一次，同一交付的分句之间不重复触发', async () => {
+    const beforePlay = vi.fn();
+    setBeforePlay(beforePlay);
+
+    enqueue('d1', '第一条交付');
+    enqueue('d2', '第二条交付');
+    await flush(); await flush(); await flush();
+    expect(beforePlay).toHaveBeenCalledTimes(1);
+
+    // 同一交付的第 2 个分句不再次触发 beforePlay
+    const audio = lastAudio();
+    audio.dispatchEvent(new Event('ended'));
+    await flush(); await flush();
+    expect(lastSrc()).toBe('/api/tts/x1/1');
+    expect(beforePlay).toHaveBeenCalledTimes(1);
+
+    // 第一条播完、开始第二条交付时再触发一次
+    audio.dispatchEvent(new Event('ended'));
+    await flush(); await flush(); await flush();
+    expect(lastSrc()).toBe('/api/tts/x2/0');
+    expect(beforePlay).toHaveBeenCalledTimes(2);
   });
 });

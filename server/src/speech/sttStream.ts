@@ -3,14 +3,15 @@
 // 前端 ↔ 服务端协议（/api/stt/stream）：
 // - 客户端 → 服务端：
 //   - 文本 JSON：
-//     - { t: 'start', rate?: number }  开启一轮识别会话（默认 16000Hz，非 16k 时服务端重采样）
-//     - { t: 'end' }                   结束音频输入，服务端冲刷剩余 PCM 并发送最后一包（flags=0b0010），等待最终结果
+//     - { t: 'start', rate?: number, context?: string[] }  开启一轮识别会话（默认 16000Hz，非 16k 时服务端重采样，可选附带最近对话上下文）
+//     - { t: 'end' }                   结束音频输入，服务端立即冲刷剩余 PCM 并发送最后一包（flags=0b0010），发出 flushed 后等待最终结果
 //     - { t: 'cancel' }                立即中止当前会话并关闭上游连接
 //   - 二进制帧：单声道 16-bit s16le PCM 音频块（建议 16kHz、200ms = 6400 字节）
 // - 服务端 → 客户端（文本 JSON）：
 //   - { t: 'ready', logid?: string }                       上游已连上并发送初始化配置
 //   - { t: 'partial', text: string, definiteText: string } 实时增量结果（text=累计全文，definiteText=已定稿部分）
 //   - { t: 'definite', text: string, definiteText: string } 某分句定稿（或二遍识别更新定稿文本）
+//   - { t: 'flushed' }                                     最后一包音频（flags=0b0010）已送达上游，进入等待 final 阶段
 //   - { t: 'final', text: string }                         收到 end 且上游返回最后一包后的最终全文
 //   - { t: 'canceled' }                                    收到 cancel 后的确认
 //   - { t: 'fallback', reason: string, message: string }   不可用/额度停用/上游异常，前端应回退本机整段识别
@@ -39,11 +40,39 @@ export const DOUBAO_STT_CODE_IDLE_TIMEOUT = 45000081;
 export const DOUBAO_STT_CODE_PROCESS_TOO_LONG = 55001010;
 
 const CONNECT_TIMEOUT_MS = 10_000;
-const FINALIZE_TIMEOUT_MS = 10_000;
+export const FINALIZE_TIMEOUT_MIN_MS = 10_000;
+export const FINALIZE_TIMEOUT_MAX_MS = 60_000;
+const MAX_DIALOG_CONTEXT_CHARS = 800;
+const MAX_DIALOG_CONTEXT_ITEMS = 6;
+
+/** 根据实际送出的音频时长动态计算等待 final 超时：max(10s, 秒数×0.5 + 8s)，上限 60s */
+export function computeFinalizeTimeoutMs(audioSeconds: number): number {
+  const secs = Number.isFinite(audioSeconds) && audioSeconds > 0 ? audioSeconds : 0;
+  const raw = Math.round(secs * 500 + 8_000);
+  return Math.min(FINALIZE_TIMEOUT_MAX_MS, Math.max(FINALIZE_TIMEOUT_MIN_MS, raw));
+}
+
+/** 清洗并截断前端传入的最近对话上下文（最多 6 条、总长 ≤ 800 字） */
+export function normalizeDialogContext(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  let total = 0;
+  for (const item of raw) {
+    if (out.length >= MAX_DIALOG_CONTEXT_ITEMS || total >= MAX_DIALOG_CONTEXT_CHARS) break;
+    if (typeof item !== 'string') continue;
+    const cleaned = item.replace(/\s+/g, ' ').trim();
+    if (!cleaned) continue;
+    const remain = MAX_DIALOG_CONTEXT_CHARS - total;
+    const piece = cleaned.length > remain ? cleaned.slice(0, remain) : cleaned;
+    out.push(piece);
+    total += piece.length;
+  }
+  return out;
+}
 
 /** 前端 → 服务端流式识别控制消息 */
 export type SttStreamClientMsg =
-  | { t: 'start'; rate?: number }
+  | { t: 'start'; rate?: number; context?: string[] }
   | { t: 'end' }
   | { t: 'cancel' };
 
@@ -52,6 +81,7 @@ export type SttStreamServerMsg =
   | { t: 'ready'; logid?: string }
   | { t: 'partial'; text: string; definiteText: string }
   | { t: 'definite'; text: string; definiteText: string }
+  | { t: 'flushed' }
   | { t: 'final'; text: string }
   | { t: 'canceled' }
   | { t: 'fallback'; reason: string; message: string }
@@ -99,7 +129,9 @@ export class UtteranceTracker {
         const text = typeof u.text === 'string' ? u.text : '';
         const definite = u.definite === true;
         const key = typeof u.start_time === 'number' && Number.isFinite(u.start_time) ? u.start_time : i;
-        this.utterances.set(key, { text, definite });
+        if (text || !this.utterances.has(key)) {
+          this.utterances.set(key, { text, definite });
+        }
       }
     }
 
@@ -115,8 +147,9 @@ export class UtteranceTracker {
       }
     }
 
-    const definiteText = definiteParts.join('');
-    const fullText = typeof result?.text === 'string' ? result.text : allParts.join('');
+    const definiteText = definiteParts.join('') || this.lastDefiniteText;
+    const rawResultText = typeof result?.text === 'string' && result.text.trim() ? result.text : '';
+    const fullText = rawResultText || allParts.join('') || this.lastFullText;
 
     const partialChanged = fullText !== this.lastFullText || definiteText !== this.lastDefiniteText;
     const definiteChanged =
@@ -155,6 +188,7 @@ export interface DoubaoSttStreamCallbacks {
   onReady?: (logid?: string) => void;
   onPartial?: (text: string, definiteText: string) => void;
   onDefinite?: (text: string, definiteText: string) => void;
+  onFlushed?: () => void;
   onFinal?: (text: string) => void;
   onError?: (err: DoubaoError) => void;
   /** 会话结束（正常、取消或异常）时回调实际送出的音频秒数 */
@@ -164,6 +198,8 @@ export interface DoubaoSttStreamCallbacks {
 export interface DoubaoSttStreamOptions {
   apiKey: string;
   hotwords?: readonly string[];
+  /** 最近对话上下文纯文本（按从新到旧，最多 6 条、总长 ≤ 800 字） */
+  context?: readonly string[];
   /** 输入 PCM 采样率（默认 16000，非 16k 时自动重采样） */
   rate?: number;
   uid?: string;
@@ -185,7 +221,7 @@ export class DoubaoSttStreamSession {
   private readonly ws: DoubaoWebSocketLike;
   private readonly inputRate: number;
   private readonly paceMs: number;
-  private readonly finalizeTimeoutMs: number;
+  private readonly explicitFinalizeTimeoutMs: number | undefined;
   private readonly callbacks: DoubaoSttStreamCallbacks;
   private readonly tracker = new UtteranceTracker();
 
@@ -206,7 +242,7 @@ export class DoubaoSttStreamSession {
     this.callbacks = callbacks;
     this.inputRate = opts.rate && opts.rate > 0 ? opts.rate : DOUBAO_STT_SAMPLE_RATE;
     this.paceMs = opts.paceMs ?? DOUBAO_STT_PACE_MS;
-    this.finalizeTimeoutMs = opts.finalizeTimeoutMs ?? FINALIZE_TIMEOUT_MS;
+    this.explicitFinalizeTimeoutMs = opts.finalizeTimeoutMs;
 
     const requestId = crypto.randomUUID();
     const headers: Record<string, string> = {
@@ -217,6 +253,15 @@ export class DoubaoSttStreamSession {
     };
 
     const hotwords = buildHotwords(opts.hotwords ?? []);
+    const dialogCtx = normalizeDialogContext(opts.context);
+    const corpusObj: Record<string, unknown> = {};
+    if (hotwords.length > 0) {
+      corpusObj.hotwords = hotwords;
+    }
+    if (dialogCtx.length > 0) {
+      corpusObj.context_type = 'dialog_ctx';
+      corpusObj.context_data = dialogCtx.map((text) => ({ text }));
+    }
     const fullReq: Record<string, unknown> = {
       user: { uid: opts.uid ?? 'cosyee' },
       audio: {
@@ -229,12 +274,13 @@ export class DoubaoSttStreamSession {
         model_name: 'bigmodel',
         enable_itn: true,
         enable_punc: true,
+        enable_ddc: true,
         enable_nonstream: true,
         result_type: 'full',
         show_utterances: true,
         end_window_size: 800,
         force_to_speech_time: 1000,
-        ...(hotwords.length > 0 ? { corpus: { context: JSON.stringify({ hotwords }) } } : {}),
+        ...(Object.keys(corpusObj).length > 0 ? { corpus: { context: JSON.stringify(corpusObj) } } : {}),
       },
     };
 
@@ -280,6 +326,7 @@ export class DoubaoSttStreamSession {
           this.fail(mapDoubaoSttError(frame.code, frame.message, this.logid));
           return;
         }
+        const prevFullText = this.tracker.fullText;
         const upd = this.tracker.apply(frame.payload);
         if (upd.partialChanged) {
           this.callbacks.onPartial?.(upd.fullText, upd.definiteText);
@@ -288,7 +335,7 @@ export class DoubaoSttStreamSession {
           this.callbacks.onDefinite?.(upd.fullText, upd.definiteText);
         }
         if (frame.isLast) {
-          const finalText = (upd.fullText || frame.text || this.tracker.fullText).trim();
+          const finalText = (upd.fullText || frame.text || this.tracker.fullText || prevFullText).trim();
           this.finishSuccess(finalText);
         }
       } catch (e) {
@@ -334,10 +381,14 @@ export class DoubaoSttStreamSession {
     if (this.opened) this.drain();
   }
 
-  /** 结束输入：冲刷缓冲并以 flags=0b0010 发最后一包，等待服务端最终结果 */
+  /** 结束输入：立即冲刷缓冲并以 flags=0b0010 发最后一包，通知 onFlushed 并等待服务端最终结果 */
   end(): void {
     if (this.settled || this.ending) return;
     this.ending = true;
+    if (this.paceTimer) {
+      clearTimeout(this.paceTimer);
+      this.paceTimer = null;
+    }
     if (this.opened) this.drain();
   }
 
@@ -351,74 +402,78 @@ export class DoubaoSttStreamSession {
   }
 
   private drain(): void {
-    if (this.settled || !this.opened || this.lastSent) return;
-    if (this.paceTimer) return;
+    while (!this.settled && this.opened && !this.lastSent) {
+      if (!this.ending && this.paceTimer) return;
 
-    const hasFullChunk = this.pendingBuf.length >= DOUBAO_STT_CHUNK_BYTES;
-    if (!hasFullChunk && !this.ending) return;
+      const hasFullChunk = this.pendingBuf.length >= DOUBAO_STT_CHUNK_BYTES;
+      if (!hasFullChunk && !this.ending) return;
 
-    const now = Date.now();
-    if (this.paceMs > 0 && this.lastSendAt > 0) {
-      const wait = this.paceMs - (now - this.lastSendAt);
-      if (wait > 0) {
-        this.paceTimer = setTimeout(() => {
-          this.paceTimer = null;
-          this.drain();
-        }, wait);
-        return;
+      if (!this.ending && this.paceMs > 0 && this.lastSendAt > 0) {
+        const wait = this.paceMs - (Date.now() - this.lastSendAt);
+        if (wait > 0) {
+          this.paceTimer = setTimeout(() => {
+            this.paceTimer = null;
+            this.drain();
+          }, wait);
+          return;
+        }
       }
-    }
 
-    let chunk: Buffer;
-    let isLast = false;
+      let chunk: Buffer;
+      let isLast = false;
 
-    if (hasFullChunk) {
-      chunk = this.pendingBuf.subarray(0, DOUBAO_STT_CHUNK_BYTES);
-      this.pendingBuf = this.pendingBuf.subarray(DOUBAO_STT_CHUNK_BYTES);
-      if (this.ending && this.pendingBuf.length === 0) {
+      if (hasFullChunk) {
+        chunk = this.pendingBuf.subarray(0, DOUBAO_STT_CHUNK_BYTES);
+        this.pendingBuf = this.pendingBuf.subarray(DOUBAO_STT_CHUNK_BYTES);
+        if (this.ending && this.pendingBuf.length === 0) {
+          isLast = true;
+        }
+      } else {
+        // ending === true 且剩余不足一包（可能为空）
+        chunk = this.pendingBuf;
+        this.pendingBuf = Buffer.alloc(0);
         isLast = true;
       }
-    } else {
-      // ending === true 且剩余不足一包（可能为空）
-      chunk = this.pendingBuf;
-      this.pendingBuf = Buffer.alloc(0);
-      isLast = true;
-    }
 
-    try {
-      this.ws.send(encodeAudioOnlyRequest(chunk, isLast));
-      this.sentBytes += chunk.length;
-      this.lastSendAt = Date.now();
-    } catch (e) {
-      this.fail(
-        new DoubaoError(`豆包流式识别音频发送失败: ${e instanceof Error ? e.message : String(e)}`, {
-          logid: this.logid,
-          reasonKey: 'stt-send',
-        }),
-      );
-      return;
-    }
+      try {
+        this.ws.send(encodeAudioOnlyRequest(chunk, isLast));
+        this.sentBytes += chunk.length;
+        this.lastSendAt = Date.now();
+      } catch (e) {
+        this.fail(
+          new DoubaoError(`豆包流式识别音频发送失败: ${e instanceof Error ? e.message : String(e)}`, {
+            logid: this.logid,
+            reasonKey: 'stt-send',
+          }),
+        );
+        return;
+      }
 
-    if (isLast) {
-      this.lastSent = true;
-      this.finalizeTimer = setTimeout(() => {
-        if (!this.settled) {
-          this.fail(new DoubaoError('豆包流式识别等待最终结果超时', { logid: this.logid, reasonKey: 'timeout' }));
-        }
-      }, this.finalizeTimeoutMs);
-      return;
-    }
+      if (isLast) {
+        this.lastSent = true;
+        const audioSeconds = this.sentBytes / (DOUBAO_STT_SAMPLE_RATE * 2);
+        const timeoutMs = this.explicitFinalizeTimeoutMs ?? computeFinalizeTimeoutMs(audioSeconds);
+        this.finalizeTimer = setTimeout(() => {
+          if (!this.settled) {
+            this.fail(new DoubaoError('豆包流式识别等待最终结果超时', { logid: this.logid, reasonKey: 'timeout' }));
+          }
+        }, timeoutMs);
+        this.callbacks.onFlushed?.();
+        return;
+      }
 
-    // 仍有后续数据需要发送，按 paceMs 节奏继续排程
-    if (this.pendingBuf.length >= DOUBAO_STT_CHUNK_BYTES || this.ending) {
-      if (this.paceMs <= 0) {
-        this.drain();
-      } else {
+      // 结束阶段不再按 200ms 节奏 sleep，连续把剩余缓冲发完
+      if (this.ending) continue;
+
+      // 正常流式阶段：仍有后续完整包时按 paceMs 节奏排程
+      if (this.pendingBuf.length >= DOUBAO_STT_CHUNK_BYTES) {
+        if (this.paceMs <= 0) continue;
         this.paceTimer = setTimeout(() => {
           this.paceTimer = null;
           this.drain();
         }, this.paceMs);
       }
+      return;
     }
   }
 
@@ -489,6 +544,7 @@ export interface SttStreamDeps {
   recordUsage?: (seconds: number) => void;
   createWebSocket?: (url: string, headers: Record<string, string>) => DoubaoWebSocketLike;
   paceMs?: number;
+  finalizeTimeoutMs?: number;
 }
 
 /**
@@ -518,7 +574,7 @@ export function attachSttStream(ws: FrontendWebSocketLike, deps: SttStreamDeps):
     activeGen++;
   };
 
-  const handleStart = (rate?: number) => {
+  const handleStart = (rate?: number, context?: string[]) => {
     cancelActive();
     const myGen = ++activeGen;
 
@@ -545,8 +601,10 @@ export function attachSttStream(ws: FrontendWebSocketLike, deps: SttStreamDeps):
       {
         apiKey,
         hotwords: settings.hotwords,
+        ...(context && context.length > 0 ? { context } : {}),
         rate,
         ...(deps.paceMs !== undefined ? { paceMs: deps.paceMs } : {}),
+        ...(deps.finalizeTimeoutMs !== undefined ? { finalizeTimeoutMs: deps.finalizeTimeoutMs } : {}),
         ...(deps.createWebSocket ? { createWebSocket: deps.createWebSocket } : {}),
       },
       {
@@ -563,6 +621,10 @@ export function attachSttStream(ws: FrontendWebSocketLike, deps: SttStreamDeps):
           if (disposed || myGen !== activeGen) return;
           deps.recordCloudSuccess();
           sendJson({ t: 'definite', text, definiteText });
+        },
+        onFlushed: () => {
+          if (disposed || myGen !== activeGen) return;
+          sendJson({ t: 'flushed' });
         },
         onFinal: (text) => {
           if (disposed || myGen !== activeGen) return;
@@ -611,7 +673,8 @@ export function attachSttStream(ws: FrontendWebSocketLike, deps: SttStreamDeps):
     switch (msg.t) {
       case 'start': {
         const rate = typeof msg.rate === 'number' && Number.isFinite(msg.rate) && msg.rate > 0 ? msg.rate : undefined;
-        handleStart(rate);
+        const context = normalizeDialogContext(msg.context);
+        handleStart(rate, context.length > 0 ? context : undefined);
         return;
       }
       case 'end':

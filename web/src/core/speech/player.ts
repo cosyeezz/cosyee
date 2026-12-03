@@ -51,6 +51,12 @@ let abort: AbortController | null = null;
 let queue: QueueItem[] = [];
 let draining = false;
 const liveBlobUrls = new Set<string>();
+let beforePlayHook: (() => void) | null = null;
+
+/** 注册每次开始播放新交付前的钩子（如取消流式播放器）；同一交付内各分句之间不重复触发 */
+export function setBeforePlay(fn: (() => void) | null): void {
+  beforePlayHook = fn;
+}
 
 function set(next: SpeakState) {
   state = next;
@@ -128,6 +134,8 @@ async function playOne(el: HTMLAudioElement, item: QueueItem, my: number, ctl: A
   const { id, count } = await (item.prepared ?? api.ttsPrepare(item.text));
   if (my !== gen) return;
   if (count <= 0) throw new Error('没有可朗读的内容');
+  beforePlayHook?.();
+  if (my !== gen) return;
 
   let nextPrefetch: Promise<PrefetchedSeg> | null = null;
   for (let i = 0; i < count; i++) {

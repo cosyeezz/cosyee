@@ -103,13 +103,20 @@ class FakeWebSocket {
   }
 }
 
-function makePcm(samples: number[]): ArrayBuffer {
+function makePcm(samples: number[]): Uint8Array {
   const buf = new ArrayBuffer(samples.length * 2);
   const dv = new DataView(buf);
   for (let i = 0; i < samples.length; i++) {
     dv.setInt16(i * 2, samples[i]!, true);
   }
-  return buf;
+  return new Uint8Array(buf);
+}
+
+function makePcmFrame(seq: number, payload: Uint8Array): ArrayBuffer {
+  const frame = new Uint8Array(4 + payload.byteLength);
+  new DataView(frame.buffer).setUint32(0, seq, true);
+  frame.set(payload, 4);
+  return frame.buffer;
 }
 
 describe('streamPlayer 流式 PCM 播放与通道控制', () => {
@@ -146,23 +153,23 @@ describe('streamPlayer 流式 PCM 播放与通道控制', () => {
 
     ws.triggerOpen();
     expect(ws.sent.map((s) => JSON.parse(s))).toEqual([
-      { t: 'start', turnId: 'turn-1', sectionId: 'sec-1' },
+      { t: 'start', turnId: 'turn-1', seq: 1, sectionId: 'sec-1' },
       { t: 'append', turnId: 'turn-1', text: '你好' },
       { t: 'end', turnId: 'turn-1' },
     ]);
 
-    ws.triggerJson({ t: 'ready', turnId: 'turn-1', sampleRate: 24000, format: 'pcm_s16le' });
+    ws.triggerJson({ t: 'ready', turnId: 'turn-1', seq: 1, sampleRate: 24000, format: 'pcm_s16le' });
 
     // 把 4 个采样（8 字节）拆成 5 字节 + 3 字节测试奇数字节拼接
-    const full = new Uint8Array(makePcm([16384, -16384, 8192, -8192]));
-    ws.triggerBinary(full.slice(0, 5).buffer);
+    const full = makePcm([16384, -16384, 8192, -8192]);
+    ws.triggerBinary(makePcmFrame(1, full.slice(0, 5)));
     expect(streamPlayer.getState()).toEqual({ active: true, playing: true, turnId: 'turn-1' });
     expect(fakeCtx.sources).toHaveLength(1);
     expect(fakeCtx.sources[0]!.buffer!.length).toBe(2);
     expect(fakeCtx.sources[0]!.buffer!.data[0]).toBeCloseTo(0.5, 4);
     expect(fakeCtx.sources[0]!.buffer!.data[1]).toBeCloseTo(-0.5, 4);
 
-    ws.triggerBinary(full.slice(5).buffer);
+    ws.triggerBinary(makePcmFrame(1, full.slice(5)));
     expect(fakeCtx.sources).toHaveLength(2);
     expect(fakeCtx.sources[1]!.buffer!.length).toBe(2);
     expect(fakeCtx.sources[1]!.buffer!.data[0]).toBeCloseTo(0.25, 4);
@@ -190,7 +197,7 @@ describe('streamPlayer 流式 PCM 播放与通道控制', () => {
     streamPlayer.startTurn('turn-2');
     const ws = FakeWebSocket.instances[0]!;
     ws.triggerOpen();
-    ws.triggerBinary(makePcm([1000, 2000, 3000, 4000]));
+    ws.triggerBinary(makePcmFrame(1, makePcm([1000, 2000, 3000, 4000])));
     expect(fakeCtx.sources).toHaveLength(1);
 
     streamPlayer.cancel();
@@ -214,6 +221,44 @@ describe('streamPlayer 流式 PCM 播放与通道控制', () => {
     streamPlayer.startTurn('turn-4', { onFallback: onFallback2 });
     ws.triggerClose();
     expect(onFallback2).toHaveBeenCalledWith('ws-closed', expect.any(String));
+    expect(streamPlayer.isBusy()).toBe(false);
+  });
+
+  it('旧序号 PCM 分片被丢弃，且跨交付 startTurn 不再保留旧音频', () => {
+    streamPlayer.startTurn('turn-a');
+    const ws = FakeWebSocket.instances[0]!;
+    ws.triggerOpen();
+    ws.triggerBinary(makePcmFrame(1, makePcm([1000, 2000])));
+    ws.triggerJson({ t: 'done', turnId: 'turn-a' });
+    expect(fakeCtx.sources).toHaveLength(1);
+    expect(fakeCtx.sources[0]!.stopped).toBe(false);
+
+    // 开启不同交付 turn-b（seq=2）：即使 turn-a 已 done 且仍在排空，也必须立刻停掉旧节点
+    streamPlayer.startTurn('turn-b');
+    expect(fakeCtx.sources[0]!.stopped).toBe(true);
+
+    // 迟到的 seq=1 旧分片必须被丢弃，不能排进 turn-b 的时间轴
+    ws.triggerBinary(makePcmFrame(1, makePcm([3000, 4000])));
+    expect(fakeCtx.sources).toHaveLength(1);
+
+    // 匹配 seq=2 的分片正常播放
+    ws.triggerBinary(makePcmFrame(2, makePcm([5000, 6000])));
+    expect(fakeCtx.sources).toHaveLength(2);
+    expect(streamPlayer.getState()).toEqual({ active: true, playing: true, turnId: 'turn-b' });
+  });
+
+  it('已收到音频后断连或 fallback 不再触发 onFallback', () => {
+    const onFallback = vi.fn();
+    const onError = vi.fn();
+    streamPlayer.startTurn('turn-5', { onFallback, onError });
+    const ws = FakeWebSocket.instances[0]!;
+    ws.triggerOpen();
+    ws.triggerBinary(makePcmFrame(1, makePcm([1000, 2000])));
+    expect(streamPlayer.getState().playing).toBe(true);
+
+    ws.triggerJson({ t: 'fallback', turnId: 'turn-5', reason: 'network', message: '中途断线' });
+    expect(onFallback).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalledWith('network', '中途断线');
     expect(streamPlayer.isBusy()).toBe(false);
   });
 });

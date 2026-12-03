@@ -13,6 +13,7 @@ import { DrainContext, IDLE_DRAIN_STATE, normalizeDrainState } from '../core/dra
 import { DrainBanner } from '../ui/app/DrainBanner';
 import { upgradeToHttps } from '../core/speech/https';
 import * as call from '../core/speech/call';
+import { buildSttContext } from '../core/speech/sttStream';
 import { CallBar } from '../ui/call/CallBar';
 import { resolveSessionConfig } from '../core/sessionConfig';
 import { createPromptReplyTracker } from '../core/promptReply';
@@ -1145,8 +1146,9 @@ export function MainApp() {
   // 全双工通话：控制逻辑在 core/speech/call.ts，这里负责发消息、中断与同步当前会话状态。
 
   const callState = useSyncExternalStore(call.subscribe, call.getState);
-  const callLive = useRef({ sendText, onInterrupt, onQueueSendNow, running, canSend: !!selCwd });
-  callLive.current = { sendText, onInterrupt, onQueueSendNow, running, canSend: !!selCwd };
+  const callLive = useRef({ sendText, onInterrupt, onQueueSendNow, running, canSend: !!selCwd, shownTurns });
+  callLive.current = { sendText, onInterrupt, onQueueSendNow, running, canSend: !!selCwd, shownTurns };
+  const getSttContext = useCallback(() => buildSttContext(callLive.current.shownTurns), []);
 
   const onCall = useCallback(() => {
     if (call.inCall()) { call.hangup(); return; }
@@ -1161,8 +1163,9 @@ export function MainApp() {
       },
       interrupt: () => callLive.current.onInterrupt(),
       running: () => callLive.current.running,
+      sttContext: getSttContext,
     });
-  }, []);
+  }, [getSttContext]);
 
   const answerStreaming = !!view?.conv.book?.textStreaming[''];
   useEffect(() => {
@@ -2210,6 +2213,7 @@ export function MainApp() {
           running={running}
           onCall={onCall}
           callActive={callState.phase !== 'off'}
+          getSttContext={getSttContext}
           sessionKey={sel?.id ?? null}
           pick={pickFiles}
           paste={api.paste}

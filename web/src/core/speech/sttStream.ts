@@ -1,10 +1,65 @@
-// 前端流式语音识别客户端：通过 /api/stt/stream WebSocket 推 16kHz s16le PCM，接收 partial / definite / final / fallback。
+// 前端流式语音识别客户端：通过 /api/stt/stream WebSocket 推 16kHz s16le PCM，接收 partial / definite / flushed / final / fallback。
 // 每句话 / 每次听写对应一个独立会话，避免 8 秒无音频断连与跨轮串扰。
+
+export const MAX_STT_CONTEXT_CHARS = 800;
+
+/**
+ * 从最近对话轮次中提取最多 maxTurns 轮纯文本（按从新到旧排序，符合豆包 dialog_ctx 约定），总长截断至 maxChars。
+ */
+export function buildSttContext(
+  turns: readonly { userText?: string; answer?: string }[],
+  maxTurns = 3,
+  maxChars = MAX_STT_CONTEXT_CHARS,
+): string[] {
+  if (!turns || turns.length === 0 || maxTurns <= 0 || maxChars <= 0) return [];
+  const recent = turns.slice(-maxTurns);
+  const out: string[] = [];
+  let total = 0;
+  for (let i = recent.length - 1; i >= 0 && total < maxChars; i--) {
+    const turn = recent[i];
+    if (!turn) continue;
+    for (const raw of [turn.answer, turn.userText]) {
+      if (total >= maxChars) break;
+      if (typeof raw !== 'string') continue;
+      const cleaned = raw.replace(/\s+/g, ' ').trim();
+      if (!cleaned) continue;
+      const remain = maxChars - total;
+      const piece = cleaned.length > remain ? cleaned.slice(0, remain) : cleaned;
+      out.push(piece);
+      total += piece.length;
+    }
+  }
+  return out;
+}
+
+/** 计算原始 Float32Array 音频帧缓冲的总时长（秒） */
+export function chunksDurationSeconds(chunks: readonly Float32Array[], rate: number): number {
+  if (!Number.isFinite(rate) || rate <= 0) return 0;
+  let samples = 0;
+  for (const c of chunks) samples += c.length;
+  return samples / rate;
+}
+
+function serverFinalizeBudgetMs(audioSeconds: number): number {
+  const secs = Number.isFinite(audioSeconds) && audioSeconds > 0 ? audioSeconds : 0;
+  return Math.min(60_000, Math.max(10_000, Math.round(secs * 500 + 8_000)));
+}
+
+/** 收到服务端 flushed 后，等待 final 的时长（与服务端动态超时对齐并多留 3s 余量） */
+export function computeSttFinalWaitMs(audioSeconds: number): number {
+  return serverFinalizeBudgetMs(audioSeconds) + 3_000;
+}
+
+/** 调用 end() 后若迟迟未收到 flushed 的总上限兜底（音频时长相关 + 30s） */
+export function computeSttEndCapMs(audioSeconds: number): number {
+  return serverFinalizeBudgetMs(audioSeconds) + 30_000;
+}
 
 export interface SttStreamCallbacks {
   onReady?: (logid?: string) => void;
   onPartial?: (text: string, definiteText: string) => void;
   onDefinite?: (text: string, definiteText: string) => void;
+  onFlushed?: () => void;
   onFinal?: (text: string) => void;
   onFallback?: (reason: string, message: string) => void;
   onError?: (reason: string, message: string) => void;
@@ -13,6 +68,8 @@ export interface SttStreamCallbacks {
 export interface SttStreamSessionOptions {
   /** PCM 采样率（默认 16000） */
   rate?: number;
+  /** 最近对话上下文纯文本（按从新到旧） */
+  context?: readonly string[];
   /** 测试可注入自定义 WebSocket 工厂 */
   createWebSocket?: (url: string) => WebSocket;
 }
@@ -28,6 +85,7 @@ type ServerMsg =
   | { t: 'ready'; logid?: string }
   | { t: 'partial'; text: string; definiteText: string }
   | { t: 'definite'; text: string; definiteText: string }
+  | { t: 'flushed' }
   | { t: 'final'; text: string }
   | { t: 'canceled' }
   | { t: 'fallback'; reason: string; message: string }
@@ -62,7 +120,11 @@ export function startSession(
   let closed = false;
   let ended = false;
   const outQueue: Array<string | ArrayBuffer> = [
-    JSON.stringify({ t: 'start', ...(opts.rate ? { rate: opts.rate } : {}) }),
+    JSON.stringify({
+      t: 'start',
+      ...(opts.rate ? { rate: opts.rate } : {}),
+      ...(opts.context && opts.context.length > 0 ? { context: [...opts.context] } : {}),
+    }),
   ];
 
   const closeQuietly = () => {
@@ -121,6 +183,9 @@ export function startSession(
         return;
       case 'definite':
         callbacks.onDefinite?.(msg.text ?? '', msg.definiteText ?? '');
+        return;
+      case 'flushed':
+        callbacks.onFlushed?.();
         return;
       case 'final':
         closed = true;

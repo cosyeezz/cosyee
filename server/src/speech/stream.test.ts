@@ -509,7 +509,7 @@ describe('attachTtsStream 前端桥接与回退', () => {
         }),
     });
 
-    frontend.recvClient({ t: 'start', turnId: 'turn-1', sectionId: 'call-1' });
+    frontend.recvClient({ t: 'start', turnId: 'turn-1', seq: 7, sectionId: 'call-1' });
     await flush();
     fakeDoubao.emitUpgrade('logid-xyz');
     fakeDoubao.emitOpen();
@@ -519,6 +519,7 @@ describe('attachTtsStream 前端桥接与回退', () => {
     expect(frontend.texts).toContainEqual({
       t: 'ready',
       turnId: 'turn-1',
+      seq: 7,
       sampleRate: DOUBAO_TTS_SAMPLE_RATE,
       format: 'pcm_s16le',
       logid: 'logid-xyz',
@@ -542,7 +543,9 @@ describe('attachTtsStream 前端桥接与回退', () => {
     fakeDoubao.emitFrame(buildServerAudioFrame(sid, Buffer.from([1, 2, 3, 4])));
     fakeDoubao.emitFrame(buildServerEventFrame(EVENT_SESSION_FINISHED, {}, { id: sid }));
 
-    expect(frontend.binaries).toEqual([Buffer.from([1, 2, 3, 4])]);
+    expect(frontend.binaries).toHaveLength(1);
+    expect(frontend.binaries[0]!.readUInt32LE(0)).toBe(7);
+    expect(frontend.binaries[0]!.subarray(4)).toEqual(Buffer.from([1, 2, 3, 4]));
     expect(recordSuccess).toHaveBeenCalled();
     expect(frontend.texts[frontend.texts.length - 1]).toEqual({ t: 'done', turnId: 'turn-1' });
   });
@@ -624,5 +627,55 @@ describe('attachTtsStream 前端桥接与回退', () => {
 
     expect(frontend.binaries).toHaveLength(0);
     expect(frontend.texts[frontend.texts.length - 1]).toEqual({ t: 'canceled', turnId: 't-cancel' });
+  });
+
+  it('handleStart 取消窗口内旧音频不下发，且新轮 PCM 带新 seq 头', async () => {
+    const frontend = new FakeFrontendWs();
+    let resolveCancel!: () => void;
+    const onAudios: Array<(pcm: Buffer) => void> = [];
+    const fakeClient = {
+      logid: 'logid-win',
+      startSession: vi.fn(async (p: { onAudio: (pcm: Buffer) => void; onDone: () => void; onError: (e: unknown) => void }) => {
+        onAudios.push(p.onAudio);
+        return `sid-${onAudios.length}`;
+      }),
+      sendText: vi.fn(),
+      finishSession: vi.fn(),
+      cancelSession: vi.fn(() => new Promise<void>((r) => { resolveCancel = r; })),
+      close: vi.fn(),
+    };
+
+    attachTtsStream(frontend, {
+      getSettings: () => ({ ...DEFAULT_SPEECH_SETTINGS, provider: 'doubao' }),
+      getApiKey: () => 'fake-api-key',
+      warnOnce: vi.fn(),
+      recordCloudFailure: vi.fn(),
+      recordCloudSuccess: vi.fn(),
+      isEngineAllowed: (e) => e === 'tts3',
+      createBidi3Client: () => fakeClient as unknown as never,
+    });
+
+    // 第一轮启动
+    frontend.recvClient({ t: 'start', turnId: 'turn-1', seq: 1 });
+    await flush();
+    expect(onAudios).toHaveLength(1);
+
+    // 开启第二轮：此时会先 await cancelSession（尚未 resolve）
+    frontend.recvClient({ t: 'start', turnId: 'turn-2', seq: 2 });
+    await flush();
+    expect(fakeClient.cancelSession).toHaveBeenCalledTimes(1);
+
+    // 取消窗口内旧会话回调吐出 PCM：必须被丢弃，绝不转发给前端
+    onAudios[0]!(Buffer.from([0xaa, 0xbb, 0xcc, 0xdd]));
+    expect(frontend.binaries).toHaveLength(0);
+
+    // 取消完成，第二轮启动并发出带 seq=2 头的 PCM
+    resolveCancel();
+    await flush();
+    expect(onAudios).toHaveLength(2);
+    onAudios[1]!(Buffer.from([1, 2, 3, 4]));
+    expect(frontend.binaries).toHaveLength(1);
+    expect(frontend.binaries[0]!.readUInt32LE(0)).toBe(2);
+    expect(frontend.binaries[0]!.subarray(4)).toEqual(Buffer.from([1, 2, 3, 4]));
   });
 });

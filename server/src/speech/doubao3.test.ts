@@ -560,6 +560,7 @@ describe('引擎链切换（3.0 → 2.0 → 本机）与缓存 id', () => {
     expect(frontend.texts).toContainEqual({
       t: 'ready',
       turnId: 't1',
+      seq: 1,
       sampleRate: 24000,
       format: 'pcm_s16le',
       logid: 'logid-2-ok',
