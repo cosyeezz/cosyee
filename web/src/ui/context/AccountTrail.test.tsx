@@ -36,6 +36,13 @@ describe('AccountTrail', () => {
       { account: 'a', from: new Date(2026, 11, 3, 13, 5).getTime(), to: new Date(2026, 11, 3, 14, 10).getTime(), tokens: 120_000, cost: 1.2 },
       { account: 'b', from: new Date(2026, 11, 3, 14, 10).getTime(), to: null, tokens: 30_000, cost: 0.3, switch: { mode: 'once', forced: true } },
     ]);
+    // 默认收起：标题右侧显示摘要，点开才列出各段
+    const head = host!.querySelector<HTMLButtonElement>('.cz-ctx__fold')!;
+    expect(head.getAttribute('aria-expanded')).toBe('false');
+    expect(head.textContent).toContain('账号轨迹');
+    expect(head.textContent).toContain('切换 1 次');
+    act(() => head.click());
+    expect(head.getAttribute('aria-expanded')).toBe('true');
     const segs = [...host!.querySelectorAll('.cz-atrail__seg')];
     expect(segs).toHaveLength(2);
     expect(segs[0]!.querySelector('.cz-atrail__name')!.textContent).toBe('个人 Max');

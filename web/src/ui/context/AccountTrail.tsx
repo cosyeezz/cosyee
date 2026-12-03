@@ -4,6 +4,7 @@ import { memo } from 'react';
 import { formatTokens } from './formatTokens';
 import { formatUsd } from './cost';
 import { Icon } from '../icons/Icon';
+import { Fold, useFoldOpen } from './Fold';
 import './AccountTrail.css';
 
 export interface AccountSegment {
@@ -33,14 +34,32 @@ function clock(ts: number, now: number): string {
   return d.toDateString() === n.toDateString() ? hm : `${d.getMonth() + 1}/${d.getDate()} ${hm}`;
 }
 
-export const AccountTrail = memo(function AccountTrail({ segments, labelOf, now = Date.now() }: AccountTrailProps) {
+/** 收起时标题右侧的摘要：切换过就显示次数，否则显示用过几个账号（栏很窄，只放一项） */
+export function trailSummary(segments: readonly AccountSegment[]): string {
+  const accounts = new Set(segments.map((s) => s.account)).size;
+  const switches = segments.filter((s) => s.switch).length;
+  return switches > 0 ? `切换 ${switches} 次` : `${accounts} 个账号`;
+}
+
+export const AccountTrail = memo(function AccountTrail(props: AccountTrailProps) {
+  const { segments } = props;
   if (segments.length === 0 || (segments.length === 1 && !segments[0]!.switch)) return null;
+  return <TrailFold {...props} />;
+});
+
+/** 与右侧其它小节同组互斥折叠，默认收起 */
+function TrailFold({ segments, labelOf, now = Date.now() }: AccountTrailProps) {
+  const [open, toggle] = useFoldOpen('account-trail');
   const maxCost = Math.max(...segments.map((s) => s.cost), 0);
   return (
-    <section className="cz-ctx__section cz-atrail" aria-label="账号轨迹">
-      <div className="cz-ctx__sec-head">
-        <h3 className="cz-ctx__sub">账号轨迹</h3>
-      </div>
+    <Fold
+      title="账号轨迹"
+      icon="swap-h"
+      extra={open ? undefined : trailSummary(segments)}
+      open={open}
+      onToggle={toggle}
+      className="cz-atrail"
+    >
       <ol className="cz-atrail__list">
         {segments.map((s, i) => (
           <li key={`${s.account}:${s.from}`} className={`cz-atrail__seg${s.to === null ? ' is-current' : ''}`}>
@@ -70,6 +89,6 @@ export const AccountTrail = memo(function AccountTrail({ segments, labelOf, now 
           </li>
         ))}
       </ol>
-    </section>
+    </Fold>
   );
-});
+}
