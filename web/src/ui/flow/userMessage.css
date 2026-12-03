@@ -110,3 +110,32 @@
   font-size: var(--fs-sm);
   line-height: var(--lh);
 }
+
+/* ---------- 其它机器委派来的任务：强调色浅底 + 描边 + 左侧强调竖条，顶部一行来源 ---------- */
+.cz-flow__bubble--peer {
+  --peer-bg: color-mix(in srgb, var(--accent) 6%, var(--bg-elev));
+  background: var(--peer-bg);
+  border-color: color-mix(in srgb, var(--accent) 28%, var(--border));
+  box-shadow: inset 3px 0 0 color-mix(in srgb, var(--accent) 55%, transparent);
+}
+.cz-flow__bubble--peer .cz-flow__bubble-fade {
+  background: linear-gradient(to bottom, transparent, var(--peer-bg) 58%);
+}
+.cz-flow__peer-from {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-width: 0;
+  margin-bottom: var(--sp-1);
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.cz-flow__peer-icon { flex: none; color: var(--text-2); }
+.cz-flow__peer-machine { flex: none; color: var(--text-2); font-weight: 500; }
+.cz-flow__peer-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

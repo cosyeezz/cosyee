@@ -27,8 +27,9 @@ export interface SessionRowProps {
 
 export const SessionRow = memo(function SessionRow({ session: s, active, now, workspaceLabel, onSelect, onTogglePin, onDelete, account, onLocate }: SessionRowProps) {
   const running = s.dot === 'running' || s.dot === 'waiting';
-  // 标题下方的小字：工作空间（置顶区）· 账号名（并行模式，或会话单独指定了账号 / 正在切换时）
-  const sub = [workspaceLabel, rowAccountText(s, account)].filter(Boolean).join(' · ');
+  // 标题下方的小字：来源机器（跨机会话，列表与置顶区都显示）或工作空间（置顶区）· 账号名（并行模式，或会话单独指定了账号 / 正在切换时）
+  const place = s.peer ? `⇄ ${s.peer.machine}` : workspaceLabel;
+  const sub = [place, rowAccountText(s, account)].filter(Boolean).join(' · ');
   const [menu, setMenu] = useState<{ at?: { x: number; y: number } } | null>(null);
   const [armDelete, setArmDelete] = useState(false);
   const moreRef = useRef<HTMLButtonElement>(null);

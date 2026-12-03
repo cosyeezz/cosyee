@@ -2606,6 +2606,7 @@ export function MainApp() {
             account={account}
             accountVersion={accountVersion}
             remote={boot?.remote ?? false}
+            collabDir={collabDir}
             onNewSession={onSidebarNewSession}
             onCollapse={onSidebarCollapse}
             onSelectSession={onSidebarSelectSession}

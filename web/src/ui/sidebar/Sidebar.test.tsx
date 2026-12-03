@@ -183,88 +183,71 @@ describe('Sidebar', () => {
     expect(document.querySelectorAll('.cz-sidebar__group').length).toBe(1);
   });
 
-  it('跨机协同会话按来源归入虚拟组并排在工作目录组之前，不出现在原工作目录组，且组头无删除按钮', () => {
+  it('跨机会话全部归入「跨机协作」一组排在所有工作空间之后，行副标题显示来源机器，组头无删除按钮', () => {
     const sessions = [
       s('local-a', 'Alpha', { cwd: 'F:\\Cosyee', lastActiveAt: 500 }),
       s('p1-a', '子任务 A', {
-        cwd: 'F:\\Cosyee',
-        lastActiveAt: 100,
-        peer: { machine: 'macbook', sessionId: 's-1', title: '旧标题' },
-      }),
-      s('p1-b', '子任务 B', {
-        cwd: 'D:\\axiom',
+        cwd: 'C:\\collab',
         lastActiveAt: 400,
         peer: { machine: 'macbook', sessionId: 's-1', title: '重构路由' },
       }),
-      s('p2', '子任务 C', {
-        cwd: 'F:\\Cosyee',
-        lastActiveAt: 300,
-        peer: { machine: 'macbook', sessionId: 's-2', title: '' },
-      }),
       s('p3', '子任务 D', {
-        cwd: 'F:\\Cosyee',
+        cwd: 'C:\\collab',
         lastActiveAt: 200,
         peer: { machine: 'linux-box', sessionId: 's-1', title: '跑回归' },
       }),
       s('local-z', 'Zed', { cwd: 'D:\\axiom', lastActiveAt: 150 }),
     ];
-    mount(<Sidebar {...props({ sessions })} />);
+    mount(<Sidebar {...props({ sessions, collabDir: 'C:\\collab' })} />);
 
     const groups = [...document.querySelectorAll('.cz-sidebar__group')];
-    expect(groups.map((g) => g.querySelector('.cz-sidebar__group-name')!.textContent)).toEqual([
-      '⇄ macbook · 重构路由',
-      '⇄ macbook',
-      '⇄ linux-box · 跑回归',
-      'Cosyee',
-      'axiom',
-    ]);
+    expect(groups.map((g) => g.querySelector('.cz-sidebar__group-name')!.textContent)).toEqual(['Cosyee', 'axiom', '跨机协作']);
     expect(
       groups.map((g) => [...g.querySelectorAll('.cz-sidebar__row-title')].map((e) => e.textContent)),
-    ).toEqual([
-      ['子任务 A', '子任务 B'],
-      ['子任务 C'],
-      ['子任务 D'],
-      ['Alpha'],
-      ['Zed'],
-    ]);
+    ).toEqual([['Alpha'], ['Zed'], ['子任务 A', '子任务 D']]);
+    const collab = groups[2]!;
+    expect(collab.querySelector('.cz-sidebar__group-head')!.getAttribute('title')).toBe('C:\\collab');
+    expect([...collab.querySelectorAll('.cz-sidebar__row-sub')].map((e) => e.textContent)).toEqual(['⇄ macbook', '⇄ linux-box']);
 
-    // 虚拟组组头无删除按钮（及组头 .cz-sidebar__actions / has-actions），普通工作目录组保留删除按钮
-    for (const vg of groups.slice(0, 3)) {
-      const bar = vg.querySelector('.cz-sidebar__group-bar')!;
-      expect(bar.querySelector('.cz-sidebar__actions')).toBeNull();
-      expect(bar.querySelector('[aria-label="删除此工作空间的全部会话"]')).toBeNull();
-      expect(bar.classList.contains('has-actions')).toBe(false);
-    }
-    expect(groups[3]!.querySelector('[aria-label="删除此工作空间的全部会话"]')).not.toBeNull();
-    expect(groups[4]!.querySelector('[aria-label="删除此工作空间的全部会话"]')).not.toBeNull();
+    // 跨机组头无删除按钮，普通工作空间组保留
+    const bar = collab.querySelector('.cz-sidebar__group-bar')!;
+    expect(bar.querySelector('.cz-sidebar__actions')).toBeNull();
+    expect(bar.classList.contains('has-actions')).toBe(false);
+    expect(groups[0]!.querySelector('[aria-label="删除此工作空间的全部会话"]')).not.toBeNull();
   });
 
-  it('虚拟组复用折叠状态与搜索过滤，且已置顶的协同会话不重复显示在虚拟组中', () => {
+  it('没有跨机会话时不显示「跨机协作」组', () => {
+    mount(<Sidebar {...props({ sessions: [s('a', 'Alpha')], collabDir: 'C:\\collab' })} />);
+    expect(document.body.textContent).not.toContain('跨机协作');
+  });
+
+  it('跨机组可折叠、搜索时自动展开；置顶的跨机会话只出现在置顶区，副标题同样显示来源机器', () => {
     const pinnedPeer = s('p-pin', '置顶协同', {
-      cwd: 'F:\\Cosyee',
+      cwd: 'C:\\collab',
       pinned: 'manual',
       peer: { machine: 'macbook', sessionId: 's-1', title: '重构路由' },
     });
     const sessions = [
       pinnedPeer,
       s('p1', '路由检查', {
-        cwd: 'F:\\Cosyee',
+        cwd: 'C:\\collab',
         peer: { machine: 'macbook', sessionId: 's-1', title: '重构路由' },
       }),
       s('local', 'Alpha', { cwd: 'F:\\Cosyee' }),
     ];
     mount(<Sidebar {...props({ sessions, pinned: [pinnedPeer] })} />);
 
-    // 置顶的协同会话只出现在置顶区，虚拟组里只留未置顶的那条
-    expect(document.querySelector('.cz-sidebar__pinned')!.textContent).toContain('置顶协同');
-    expect(listTitles()).toEqual(['路由检查', 'Alpha']);
+    const pinnedBox = document.querySelector('.cz-sidebar__pinned')!;
+    expect(pinnedBox.textContent).toContain('置顶协同');
+    expect(pinnedBox.querySelector('.cz-sidebar__row-sub')!.textContent).toBe('⇄ macbook');
+    expect(listTitles()).toEqual(['Alpha', '路由检查']);
 
-    // 折叠虚拟组
-    const firstHead = document.querySelector('.cz-sidebar__group-head')!;
-    click(firstHead);
+    // 折叠跨机组
+    const heads = document.querySelectorAll('.cz-sidebar__group-head');
+    click(heads[heads.length - 1]!);
     expect(listTitles()).toEqual(['Alpha']);
 
-    // 搜索匹配虚拟组内会话时自动展开，并隐藏不匹配的普通组
+    // 搜索匹配跨机组内会话时自动展开，并隐藏不匹配的普通组
     click(byLabel('搜索')!);
     typeInto(document.querySelector('input') as HTMLInputElement, '路由');
     expect(listTitles()).toEqual(['路由检查']);

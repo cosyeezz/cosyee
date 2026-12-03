@@ -20,7 +20,7 @@ import { SearchRow } from './SearchRow';
 import { SessionCardProvider, useSessionCard } from './SessionCard';
 import { SessionRow } from './SessionRow';
 import type { RowAccountMenu } from './SessionRowMenu';
-import { excludePinned, filterByTitle, groupByPeer, groupByWorkspace, samePath, workspaceName } from './sidebarUtil';
+import { collabGroup, excludePinned, filterByTitle, groupByWorkspace, samePath, workspaceName } from './sidebarUtil';
 import { usePendingSelect } from './usePendingSelect';
 import { LiquidCapsule } from '../motion/LiquidCapsule';
 import './Sidebar.css';
@@ -42,6 +42,8 @@ export interface SidebarProps {
   accountVersion?: number;
   /** 是否远程访问（bootstrap.remote）：Codex 登录对话框默认选设备码 */
   remote?: boolean;
+  /** 本机跨机协作目录：「跨机协作」组头悬停显示 */
+  collabDir?: string | null;
   onNewSession: () => void;
   onCollapse: () => void;
   onSelectSession: (id: string) => void;
@@ -73,6 +75,7 @@ export const Sidebar = memo(function Sidebar({
   account,
   accountVersion = 0,
   remote = false,
+  collabDir = null,
   onNewSession,
   onCollapse,
   onSelectSession,
@@ -97,18 +100,15 @@ export const Sidebar = memo(function Sidebar({
 
   const pinnedShown = useMemo(() => filterByTitle(pinned, query), [pinned, query]);
   const searching = query.trim() !== '';
-  // 先去掉置顶、按标题过滤，再拆出跨机协同会话建虚拟组（排最前），其余按工作空间分组；搜索时没有匹配的分组整组隐藏
+  // 先去掉置顶、按标题过滤；本机会话按工作空间分组，跨机会话全部归入「跨机协作」一组排在最后；搜索时没有匹配的分组整组隐藏
   const groups = useMemo(() => {
     const visible = filterByTitle(excludePinned(sessions, pinned), query);
-    const peerSessions: SessionSummary[] = [];
-    const localSessions: SessionSummary[] = [];
-    for (const s of visible) (s.peer ? peerSessions : localSessions).push(s);
-    const peerGroups = groupByPeer(peerSessions);
-    const wsGroups = groupByWorkspace(localSessions, workspaces).filter(
+    const wsGroups = groupByWorkspace(visible.filter((s) => !s.peer), workspaces).filter(
       (g) => !searching || g.sessions.length > 0,
     );
-    return [...peerGroups, ...wsGroups];
-  }, [sessions, pinned, query, workspaces, searching]);
+    const collab = collabGroup(visible, collabDir);
+    return collab ? [...wsGroups, collab] : wsGroups;
+  }, [sessions, pinned, query, workspaces, searching, collabDir]);
   const listEmpty = groups.every((g) => g.sessions.length === 0);
   const toggleGroup = useCallback(
     (path: string) =>
@@ -170,9 +170,9 @@ export const Sidebar = memo(function Sidebar({
                     className="cz-sidebar__group-head"
                     onClick={() => toggleGroup(g.path)}
                     aria-expanded={open}
-                    title={g.virtual ? g.name : g.path}
+                    title={g.title ?? g.path}
                   >
-                    {!g.virtual && <Icon name="folder" size={15} />}
+                    <Icon name={g.virtual ? 'swap-h' : 'folder'} size={15} />
                     <span className="cz-sidebar__group-name">{g.name}</span>
                     <Icon name={open ? 'chevron-down' : 'chevron-right'} size={14} />
                   </button>

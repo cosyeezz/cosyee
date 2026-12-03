@@ -34,54 +34,23 @@ export interface WorkspaceGroup {
   path: string;
   name: string;
   sessions: SessionSummary[];
-  /** 虚拟分组（如跨机协同来源会话），不对应本机真实目录 */
+  /** 虚拟分组（跨机协作），不对应工作空间列表里的目录，不能整组删除 */
   virtual?: boolean;
+  /** 组头悬停提示；不填时用 path */
+  title?: string;
 }
 
+/** 「跨机协作」组的折叠键（不对应真实目录） */
+export const COLLAB_GROUP_KEY = 'collab:';
+
 /**
- * 按跨机协同来源（peer.machine + peer.sessionId）聚合为虚拟分组：
- * - path 合成 `peer:<machine>|<sessionId>`，用于复用折叠状态等按 path 索引的逻辑；
- * - name 为 `⇄ <machine> · <title>`（title 取组内 lastActiveAt 最大的会话所带的 peer.title；为空时只显示 `⇄ <machine>`）；
- * - 组顺序与组内会话顺序沿用传入顺序；不带 peer 的会话会被忽略。
+ * 所有带 peer 来源的会话归入一个「跨机协作」虚拟组（顺序沿用传入顺序）；没有跨机会话时返回 null，不显示这一组。
+ * dir 是本机协作目录，只用于组头悬停提示。
  */
-export function groupByPeer(sessions: SessionSummary[]): WorkspaceGroup[] {
-  const buckets = new Map<string, {
-    path: string;
-    machine: string;
-    sessions: SessionSummary[];
-    latestAt: number;
-    latestTitle: string;
-  }>();
-  for (const s of sessions) {
-    const peer = s.peer;
-    if (!peer) continue;
-    const key = `${peer.machine}|${peer.sessionId}`;
-    const existing = buckets.get(key);
-    if (existing) {
-      existing.sessions.push(s);
-      if (s.lastActiveAt > existing.latestAt) {
-        existing.latestAt = s.lastActiveAt;
-        existing.latestTitle = peer.title;
-      }
-    } else {
-      buckets.set(key, {
-        path: `peer:${key}`,
-        machine: peer.machine,
-        sessions: [s],
-        latestAt: s.lastActiveAt,
-        latestTitle: peer.title,
-      });
-    }
-  }
-  return [...buckets.values()].map((b) => {
-    const title = b.latestTitle.trim();
-    return {
-      path: b.path,
-      name: title ? `⇄ ${b.machine} · ${title}` : `⇄ ${b.machine}`,
-      sessions: b.sessions,
-      virtual: true,
-    };
-  });
+export function collabGroup(sessions: SessionSummary[], dir: string | null): WorkspaceGroup | null {
+  const list = sessions.filter((s) => s.peer);
+  if (list.length === 0) return null;
+  return { path: COLLAB_GROUP_KEY, name: '跨机协作', sessions: list, virtual: true, title: dir ?? undefined };
 }
 
 /**

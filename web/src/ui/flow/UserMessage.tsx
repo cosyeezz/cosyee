@@ -5,7 +5,7 @@ import { createPortal } from 'react-dom';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { getHighlightPlugins, useHighlightVersion } from './highlight';
-import { isElementRef, type Attachment, type PreviewInfo, type ReplySource } from '@cosyee/shared';
+import { isElementRef, parsePeerHeader, type Attachment, type PreviewInfo, type ReplySource } from '@cosyee/shared';
 import { Icon, type IconName } from '../icons/Icon';
 import { parseQuotes } from '../../core/quote';
 import { api } from '../../core/api';
@@ -206,7 +206,7 @@ function CopyButton({ text }: { text: string }) {
 }
 
 export const UserMessage = memo(function UserMessage({
-  text,
+  text: fullText,
   attachments,
   onFork,
   forkEmpty = false,
@@ -228,6 +228,9 @@ export const UserMessage = memo(function UserMessage({
   onJumpSource?: (source: ReplySource) => void;
 }) {
   const flowMeta = useFlowMeta();
+  // 其它机器委派来的任务：去掉说明头，只显示原始任务正文，气泡改用跨机样式
+  const peer = useMemo(() => parsePeerHeader(fullText), [fullText]);
+  const text = peer ? peer.body : fullText;
   const planFrom = isFirstTurn ? flowMeta.planFrom : undefined;
   const trimmedText = text.trimStart();
   const isExecPlan = Boolean(planFrom && trimmedText.startsWith(PLAN_EXEC_PREFIX));
@@ -354,7 +357,14 @@ export const UserMessage = memo(function UserMessage({
         )}
         <CopyButton text={raw} />
       </div>
-      <div className={`cz-flow__bubble cz-spot${collapsed ? ' is-collapsed' : ''}`} ref={bubbleRef}>
+      <div className={`cz-flow__bubble cz-spot${peer ? ' cz-flow__bubble--peer' : ''}${collapsed ? ' is-collapsed' : ''}`} ref={bubbleRef}>
+        {peer && (
+          <div className="cz-flow__peer-from" title={peer.title ? `来自 ${peer.machine} · 会话「${peer.title}」` : `来自 ${peer.machine}`}>
+            <Icon name="swap-h" size={13} className="cz-flow__peer-icon" />
+            <span className="cz-flow__peer-machine">来自 {peer.machine}</span>
+            {peer.title && <span className="cz-flow__peer-title">· 会话「{peer.title}」</span>}
+          </div>
+        )}
         {parts
           ? parts.map((p, i) => {
               const src = onJumpSource && replySources ? replySources[i] : undefined;

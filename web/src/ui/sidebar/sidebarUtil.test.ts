@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { SessionSummary, Workspace } from '@cosyee/shared';
-import { displayTitle, excludePinned, filterByTitle, groupByPeer, groupByWorkspace, samePath, workspaceName } from './sidebarUtil';
+import { COLLAB_GROUP_KEY, displayTitle, excludePinned, filterByTitle, collabGroup, groupByWorkspace, samePath, workspaceName } from './sidebarUtil';
 
 const mk = (id: string, title: string): SessionSummary => ({ id, cwd: 'F:\\a', title, lastActiveAt: 0, dot: null, pinned: null });
 
@@ -46,49 +46,17 @@ describe('sidebarUtil', () => {
     expect(groups.map((g) => [g.name, g.sessions.map((s) => s.id)])).toEqual([['a', ['x', 'z']], ['b', []], ['gone', ['y']]]);
   });
 
-  it('groupByPeer：按 machine + sessionId 聚合为虚拟组，标题取最近更新会话的 peer.title，空标题只显示机器名', () => {
-    const p1Old: SessionSummary = {
-      ...mk('1', '任务一'),
-      lastActiveAt: 100,
-      peer: { machine: 'macbook', sessionId: 's-1', title: '旧标题' },
-    };
-    const p1New: SessionSummary = {
-      ...mk('2', '任务二'),
-      lastActiveAt: 300,
-      peer: { machine: 'macbook', sessionId: 's-1', title: '重构路由' },
-    };
-    const p2NoTitle: SessionSummary = {
-      ...mk('3', '任务三'),
-      lastActiveAt: 200,
-      peer: { machine: 'macbook', sessionId: 's-2', title: '' },
-    };
-    const p3OtherMachine: SessionSummary = {
-      ...mk('4', '任务四'),
-      lastActiveAt: 250,
-      peer: { machine: 'linux-box', sessionId: 's-1', title: '跑回归' },
-    };
-    const local = mk('5', '本地会话');
-
-    const groups = groupByPeer([local, p1Old, p2NoTitle, p1New, p3OtherMachine]);
-    expect(groups).toEqual([
-      {
-        path: 'peer:macbook|s-1',
-        name: '⇄ macbook · 重构路由',
-        sessions: [p1Old, p1New],
-        virtual: true,
-      },
-      {
-        path: 'peer:macbook|s-2',
-        name: '⇄ macbook',
-        sessions: [p2NoTitle],
-        virtual: true,
-      },
-      {
-        path: 'peer:linux-box|s-1',
-        name: '⇄ linux-box · 跑回归',
-        sessions: [p3OtherMachine],
-        virtual: true,
-      },
-    ]);
+  it('collabGroup：所有带 peer 的会话归入一组（顺序不变），没有跨机会话返回 null', () => {
+    const p1: SessionSummary = { ...mk('1', '任务一'), peer: { machine: 'macbook', sessionId: 's-1', title: '重构路由' } };
+    const p2: SessionSummary = { ...mk('2', '任务二'), peer: { machine: 'linux-box', sessionId: 's-9', title: '' } };
+    const local = mk('3', '本地会话');
+    expect(collabGroup([p1, local, p2], 'C:\\collab')).toEqual({
+      path: COLLAB_GROUP_KEY,
+      name: '跨机协作',
+      sessions: [p1, p2],
+      virtual: true,
+      title: 'C:\\collab',
+    });
+    expect(collabGroup([local], 'C:\\collab')).toBeNull();
   });
 });

@@ -9,6 +9,7 @@ import { api } from '../../core/api';
 import { FilesContext } from '../files/FileContext';
 import { BROWSER_OPEN_EVENT, type BrowserOpenDetail } from '../browser/links';
 import { prepareUserMarkdown } from './userMarkdown';
+import { formatPeerHeader } from '@cosyee/shared';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -448,5 +449,27 @@ describe('UserMessage 长气泡折叠', () => {
     act(() => roCb?.());
     expect(h.querySelector('.cz-flow__bubble')!.classList.contains('is-collapsed')).toBe(false);
     expect(h.querySelector('.cz-flow__bubble-toggle')).toBeNull();
+  });
+});
+
+describe('UserMessage 跨机消息', () => {
+  it('带跨机说明头：隐藏说明头，气泡用跨机样式，顶部显示来源机器与会话', () => {
+    const h = render(formatPeerHeader({ machine: 'home-server', title: '查 Tailscale 状态' }, '**看一下** 状态'));
+    const bubble = h.querySelector('.cz-flow__bubble')!;
+    expect(bubble.classList.contains('cz-flow__bubble--peer')).toBe(true);
+    expect(bubble.querySelector('.cz-flow__peer-from')!.textContent).toBe('来自 home-server· 会话「查 Tailscale 状态」');
+    expect(bubble.querySelector('strong')?.textContent).toBe('看一下');
+    expect(bubble.textContent).not.toContain('跨机协同');
+    expect(bubble.textContent).not.toContain('不是用户本人输入');
+  });
+
+  it('没有会话标题时只显示来源机器；普通消息不带跨机样式', () => {
+    const h = render(formatPeerHeader({ machine: 'mac' }, 'hi'));
+    expect(h.querySelector('.cz-flow__peer-from')!.textContent).toBe('来自 mac');
+    act(() => root?.unmount());
+    host?.remove();
+    const h2 = render('⟦跨机协同｜来自 mac⟧ 只是普通文字');
+    expect(h2.querySelector('.cz-flow__bubble--peer')).toBeNull();
+    expect(h2.querySelector('.cz-flow__peer-from')).toBeNull();
   });
 });
