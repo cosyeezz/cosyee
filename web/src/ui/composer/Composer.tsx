@@ -1277,7 +1277,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               onDragOver={(e) => e.preventDefault()}
             />
           </div>
-          {running && empty && !hasQuote ? (
+          {running ? ( // 执行中始终保留停止按钮作为「进行中」标识，有输入也不切成发送；插话用 Enter、排队用 Ctrl+Enter
             <button
               type="button"
               className="cz-composer__btn cz-composer__btn--stop"
@@ -1292,7 +1292,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             <button
               type="button"
               className="cz-composer__btn cz-composer__btn--send"
-              title={uploading > 0 ? '文件还在上传' : props.planReview ? '发送修改意见（Enter）' : running ? '插话（Enter）· 排队（Ctrl+Enter）' : '发送（Enter）'}
+              title={uploading > 0 ? '文件还在上传' : props.planReview ? '发送修改意见（Enter）' : '发送（Enter）'}
               aria-label="发送"
               disabled={disabled || uploading > 0}
               onMouseDown={keepFocus}
