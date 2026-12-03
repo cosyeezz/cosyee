@@ -271,14 +271,14 @@ function KiroEngineNote({ version, id = 'kiro', label = 'kiro.rs', idle }: { ver
   const parts: string[] = [];
   if (svc) {
     parts.push(svc.state === 'stopped' && !svc.enabled ? '已手动停止' : SERVICE_TEXT[svc.state]);
-    if (svc.state === 'ready' && svc.accounts.total > 0) parts.push(`${svc.accounts.usable}/${svc.accounts.total} 账号可用`);
+    if (svc.state === 'ready' && (svc.accounts?.total ?? 0) > 0) parts.push(`${svc.accounts?.usable ?? 0}/${svc.accounts?.total ?? 0} 账号可用`);
     if (svc.outdated) parts.push('重启后用新版');
   } else if (comp.installed) {
     if (comp.updateAvailable && comp.latest) parts.push(`可更新到 ${comp.latest}`);
     else if (idle) parts.push(idle);
   }
   const quiet = !svc && !comp.updateAvailable;
-  const short = svc && svc.state === 'ready' && svc.accounts.usable < svc.accounts.total;
+  const short = svc && svc.state === 'ready' && (svc.accounts?.usable ?? 0) < (svc.accounts?.total ?? 0);
   return (
     <div className="cz-acct-mgr__note cz-kiro-eng">
       <div className="cz-kiro-eng__line">
@@ -470,7 +470,7 @@ export function AccountManager(p: AccountManagerProps) {
         off={off}
         badge={badge}
         delegateBadges={!off && a.delegateDefault ? ['委派默认'] : undefined}
-        quota={!off && a.quota && a.quota.groups.length > 0 ? <AgyQuotaView quota={a.quota} now={now} showUpdated /> : null}
+        quota={!off && a.quota && (a.quota.groups ?? []).length > 0 ? <AgyQuotaView quota={a.quota} now={now} showUpdated /> : null}
         editing={editing === key ? (
           <RenameField
             initial={a.label}
@@ -860,7 +860,7 @@ export function AccountManager(p: AccountManagerProps) {
         {SECTIONS.map((s) => {
           if (s.kind === 'agy') {
             if (agyData === null) return null;
-            const rows = agyData.list;
+            const rows = agyData.list ?? [];
             return (
               <section key={s.kind} className="cz-acct-mgr__sec" aria-label={s.title}>
                 <div className="cz-acct-mgr__sec-head">
@@ -881,7 +881,7 @@ export function AccountManager(p: AccountManagerProps) {
           }
           if (s.kind === 'codex') {
             if (codexData === null) return null;
-            const rows = codexData.list;
+            const rows = codexData.list ?? [];
             return (
               <section key={s.kind} className="cz-acct-mgr__sec" aria-label={s.title}>
                 <div className="cz-acct-mgr__sec-head">
@@ -901,7 +901,7 @@ export function AccountManager(p: AccountManagerProps) {
           }
           if (s.kind === 'codebuddy') {
             if (codebuddyData === null) return null;
-            const rows = codebuddyData.list;
+            const rows = codebuddyData.list ?? [];
             return (
               <section key={s.kind} className="cz-acct-mgr__sec" aria-label={s.title}>
                 <div className="cz-acct-mgr__sec-head">
@@ -921,7 +921,7 @@ export function AccountManager(p: AccountManagerProps) {
           }
           if (s.kind === 'dsh') {
             if (dshData === null) return null;
-            const rows = dshData.list;
+            const rows = dshData.list ?? [];
             return (
               <section key={s.kind} className="cz-acct-mgr__sec" aria-label={s.title}>
                 <div className="cz-acct-mgr__sec-head">
@@ -941,7 +941,7 @@ export function AccountManager(p: AccountManagerProps) {
           }
           if (s.kind === 'pi') {
             if (piData === null) return null;
-            const rows = piData.list;
+            const rows = piData.list ?? [];
             return (
               <section key={s.kind} className="cz-acct-mgr__sec" aria-label={s.title}>
                 <div className="cz-acct-mgr__sec-head">

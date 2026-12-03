@@ -349,7 +349,7 @@ export function AgyCardBody({ a, now }: { a: AgyAccountEntry; now: number }) {
       plan={a.plan}
       active={a.active}
       status={a.active ? '新委派使用' : '可切换'}
-      quota={a.quota && a.quota.groups.length > 0
+      quota={a.quota && (a.quota.groups ?? []).length > 0
         ? <AgyQuotaView quota={a.quota} now={now} />
         : <span className="cz-acctq__hint">暂无额度信息</span>}
       facts={facts}

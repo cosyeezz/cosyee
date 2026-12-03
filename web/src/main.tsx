@@ -7,13 +7,28 @@ import { App } from './App.tsx';
 import { installSpotlight } from './ui/motion/spotlight';
 import { installTheme } from './core/theme';
 import { installInputModality } from './core/inputModality';
+import { Button, ErrorBoundary } from './ui/kit';
 
 installTheme();
 installInputModality();
 installSpotlight();
 
+/** 根部兜底：渲染抛错时显示提示和刷新按钮，不白屏 */
+function RootCrash() {
+  return (
+    <div className="ui-crash" role="alert">
+      <p className="ui-crash__title">界面出错了</p>
+      <Button variant="primary" onClick={() => window.location.reload()}>
+        刷新
+      </Button>
+    </div>
+  );
+}
+
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <App />
+    <ErrorBoundary fallback={() => <RootCrash />}>
+      <App />
+    </ErrorBoundary>
   </StrictMode>,
 );

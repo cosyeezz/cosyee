@@ -339,7 +339,7 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
     let alive = true;
     for (const id of quotaIds.split(',')) {
       api.usage(false, null, id).then(
-        (info) => alive && setQuotas((q) => ({ ...q, [id]: info && info.limits.length ? { status: 'ok', info } : { status: 'none' } })),
+        (info) => alive && setQuotas((q) => ({ ...q, [id]: info && info.limits?.length ? { status: 'ok', info } : { status: 'none' } })),
         () => alive && setQuotas((q) => ({ ...q, [id]: q[id]?.status === 'ok' ? q[id]! : { status: 'fail' } })),
       );
     }
@@ -948,7 +948,7 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
                     <span className="cz-acct-pick-grp__tag">仅展示</span>
                   </div>
                   {usableAgy.map((a) => {
-                    const win = a.quota && a.quota.groups.length > 0 ? nearestWindow(agyWindows(a.quota)) : null;
+                    const win = a.quota && (a.quota.groups ?? []).length > 0 ? nearestWindow(agyWindows(a.quota)) : null;
                     return (
                       <DisplayRow
                         key={a.id}

@@ -63,3 +63,4 @@ export { Surface, type SurfaceProps, type SurfaceVariant } from './Surface';
 export { ScrollArea, type ScrollAreaProps, type ScrollAreaAxis } from './ScrollArea';
 export { Spacer, type SpacerProps } from './Spacer';
 export { Text, type TextProps, type TextVariant, type TextTone } from './Text';
+export { ErrorBoundary, type ErrorBoundaryProps } from './ErrorBoundary';

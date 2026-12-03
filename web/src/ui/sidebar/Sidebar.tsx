@@ -2,14 +2,19 @@
 // 工作空间的选择在新会话的输入框左下角（WorkspaceMenu），不在侧栏里。
 // 批量操作放在各自区块的标题行上（悬停出现）：工作空间组头 = 删除这一组的全部会话；已删除标题 = 全部恢复 / 全部永久删除。
 // 受控组件，数据与回调全部来自 props；搜索词是纯界面状态，留在组件内。
-import { lazy, memo, Suspense, useCallback, useMemo, useState, type CSSProperties } from 'react';
+import { memo, Suspense, useCallback, useEffect, useMemo, useState, type CSSProperties } from 'react';
 import type { Account, DeletedSession, SessionSummary, Workspace } from '@cosyee/shared';
 import { useVisibleInterval } from '../../core/visibility';
+import { scheduleIdle } from '../../core/idle';
+import { lazyRetry } from '../../core/lazyRetry';
+import { ErrorBoundary } from '../kit';
 import { Icon } from '../icons/Icon';
 import { avatarColor, avatarInitial } from './avatar';
 import { ConfirmActionButton } from './ActionButtons';
 
-const AccountMenu = lazy(() => import('./AccountMenu').then((m) => ({ default: m.AccountMenu })));
+const loadAccountMenu = () => import('./AccountMenu');
+/** 每次调用拿一个新的懒加载组件：加载失败后点重试要换新组件才会重新加载 */
+const makeAccountMenu = () => lazyRetry(() => loadAccountMenu().then((m) => ({ default: m.AccountMenu })), 'account-menu');
 import { DeletedSection } from './DeletedSection';
 import { SearchRow } from './SearchRow';
 import { SessionCardProvider, useSessionCard } from './SessionCard';
@@ -214,13 +219,17 @@ function LazyAccountMenu({ account, version, remote }: { account: Account | null
     typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('add') === 'kiro',
   );
   const [openOnLoad, setOpenOnLoad] = useState(false);
+  const [AccountMenu, setAccountMenu] = useState(makeAccountMenu);
+  // 空闲时预加载账号弹层分块，点击时不用等网络；与 lazy 复用同一个分块
+  useEffect(() => scheduleIdle(() => void loadAccountMenu().catch(() => {}), { delayMs: 3000, timeoutMs: 6000 }), []);
 
-  const trigger = (
+  const trigger = (failed?: () => void) => (
     <div className="cz-sidebar__account-wrap">
       <button
         type="button"
         className="cz-sidebar__account-main"
         onClick={() => {
+          if (failed) return failed();
           setOpenOnLoad(true);
           setLoaded(true);
         }}
@@ -239,13 +248,19 @@ function LazyAccountMenu({ account, version, remote }: { account: Account | null
             </span>
             <span className="cz-sidebar__account-text">
               <span className="cz-sidebar__account-name">{account.name}</span>
-              {account.plan && <span className="cz-sidebar__account-plan">{account.plan}</span>}
+              {failed ? (
+                <span className="cz-sidebar__account-plan cz-sidebar__account-plan--error">加载失败，点击重试</span>
+              ) : (
+                account.plan && <span className="cz-sidebar__account-plan">{account.plan}</span>
+              )}
             </span>
           </>
         ) : (
           <>
             <span className="cz-sidebar__avatar cz-sidebar__avatar--md cz-sidebar__avatar--empty" aria-hidden="true">?</span>
-            <span className="cz-sidebar__account-text cz-sidebar__account-text--muted">未登录</span>
+            <span className="cz-sidebar__account-text cz-sidebar__account-text--muted">
+              {failed ? <span className="cz-sidebar__account-plan--error">加载失败，点击重试</span> : '未登录'}
+            </span>
           </>
         )}
         <span className="cz-sidebar__account-chev" aria-hidden="true">
@@ -255,11 +270,21 @@ function LazyAccountMenu({ account, version, remote }: { account: Account | null
     </div>
   );
 
-  if (!loaded) return trigger;
+  if (!loaded) return trigger();
   return (
-    <Suspense fallback={trigger}>
-      <AccountMenu account={account} version={version} remote={remote} initialOpen={openOnLoad} />
-    </Suspense>
+    <ErrorBoundary
+      fallback={(reset) =>
+        trigger(() => {
+          setAccountMenu(() => makeAccountMenu());
+          setOpenOnLoad(true);
+          reset();
+        })
+      }
+    >
+      <Suspense fallback={trigger()}>
+        <AccountMenu account={account} version={version} remote={remote} initialOpen={openOnLoad} />
+      </Suspense>
+    </ErrorBoundary>
   );
 }
 

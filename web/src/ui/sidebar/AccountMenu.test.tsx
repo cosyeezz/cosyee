@@ -163,6 +163,16 @@ describe('AccountMenu 弹层', () => {
     expect(button('管理账号')).toBeDefined();
   });
 
+  it('额度接口缺 limits 字段（旧服务端）：不抛错，照常显示账号', async () => {
+    routes = {
+      'GET /api/accounts': () => ({ body: list([entry({})]) }),
+      'GET /api/usage?account=default': () => ({ body: { at: 1, limits: undefined } }),
+    };
+    await openMenu();
+    expect(pickOf('cosyeey')).toBeDefined();
+    expect(pickOf('cosyeey')!.querySelector('.cz-acctq-brief')).toBeNull();
+  });
+
   it('读取额度：弹层每个账号只显示最先重置的那个窗口「5h ━━ 32% 2小时14分后」；失败或没登录不显示', async () => {
     const soon = Date.now() + (2 * 60 + 14) * 60_000;
     routes = {

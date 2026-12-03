@@ -33,7 +33,7 @@ const WINDOW_SHORT: Record<string, string> = { '5h': '5h', weekly: '本周' };
 
 /** Claude 订阅的各条限制 */
 export function claudeWindows(info: UsageInfo): QuotaWindow[] {
-  return info.limits.map((l, i) => ({
+  return (info.limits ?? []).map((l, i) => ({
     key: `${l.kind}:${l.model ?? ''}:${i}`,
     label: l.kind === 'session' ? '5h' : limitShortTitle(l),
     percent: l.percent,
@@ -44,7 +44,7 @@ export function claudeWindows(info: UsageInfo): QuotaWindow[] {
 
 /** Antigravity 各模型组的各窗口 */
 export function agyWindows(q: AgyQuota): QuotaWindow[] {
-  return q.groups.flatMap((g) =>
+  return (q.groups ?? []).flatMap((g) =>
     g.buckets.map((b) => ({
       key: `${g.name}:${b.window}`,
       label: WINDOW_SHORT[b.window] ?? b.window,
@@ -93,8 +93,9 @@ export function codexWindowLabel(windowMins: number | null, slot: 'primary' | 's
 
 /** Codex 各限额分组的 primary / secondary 窗口 */
 export function codexWindows(q: CodexQuota): QuotaWindow[] {
-  const multi = q.groups.length > 1;
-  return q.groups.flatMap((g) => {
+  const groups = q.groups ?? [];
+  const multi = groups.length > 1;
+  return groups.flatMap((g) => {
     const rawGroup = g.limitName?.trim() || g.limitId;
     const group = multi || (g.limitName && g.limitName.trim().toLowerCase() !== 'codex') ? rawGroup : undefined;
     const out: QuotaWindow[] = [];
@@ -277,7 +278,7 @@ const CURRENCY_SIGN: Record<string, string> = { CNY: '¥', USD: '$' };
 
 /** 金额：¥12.34 / $0.50；未知币种写成「12.34 XXX」 */
 export function formatMoney(amount: number, currency: string): string {
-  const sign = CURRENCY_SIGN[currency.toUpperCase()];
+  const sign = CURRENCY_SIGN[(currency ?? 'usd').toUpperCase()];
   const n = amount.toFixed(2);
   return sign ? `${amount < 0 ? '-' : ''}${sign}${Math.abs(amount).toFixed(2)}` : `${n} ${currency}`;
 }

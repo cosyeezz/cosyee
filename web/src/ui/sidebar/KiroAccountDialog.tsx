@@ -200,8 +200,8 @@ export function KiroAccountDialog({
 
   const methodDisabled = (m: KiroLoginMethod): boolean => {
     if (!status) return false;
-    if (m === 'kiroIde') return !status.imports.kiroIde;
-    if (m === 'kiroCli') return !status.imports.kiroCli;
+    if (m === 'kiroIde') return !status.imports?.kiroIde;
+    if (m === 'kiroCli') return !status.imports?.kiroCli;
     return false;
   };
 
@@ -414,7 +414,7 @@ export function KiroAccountDialog({
         {!reloginId && targetSeg}
         <div className={`cz-acct-dlg__pane${enter === false ? ' cz-acct-dlg__swap' : ''}`}>
           {!reloginId && onChangeKind && <AddKindSeg kind="kiro" onChange={onChangeKind} />}
-          {status && !status.service.enabled && (
+          {status && !status.service?.enabled && (
             <div className="cz-kiro-warn" role="note">
               kiro.rs 服务已停止，请先到客户端的「组件」里启动。
             </div>
