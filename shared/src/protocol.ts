@@ -1774,7 +1774,8 @@ export interface AskQuestion {
  */
 export type PendingPrompt =
   | { kind: 'question'; id: string; toolUseId?: string; questions: AskQuestion[]; at: number; stale?: boolean }
-  | { kind: 'plan'; id: string; toolUseId?: string; plan: string; planFilePath?: string; at: number; stale?: boolean };
+  | { kind: 'plan'; id: string; toolUseId?: string; plan: string; planFilePath?: string; at: number; stale?: boolean }
+  | { kind: 'enterPlan'; id: string; toolUseId?: string; reason?: string; at: number; stale?: boolean };
 
 /**
  * 对一个 PendingPrompt 的回应：
@@ -1782,12 +1783,16 @@ export type PendingPrompt =
  * - skip：不回答（拒绝这次提问，模型自行继续）
  * - approve：批准计划，后端随即把会话切到 auto 模式
  * - revise：不批准，带上修改意见，模型留在计划模式继续完善
+ * - enterPlan：确认进入计划模式，放行 EnterPlanMode 并把会话切到 plan 模式
+ * - declinePlan：暂不进入计划模式，拒绝 EnterPlanMode，模型继续用普通文字讨论
  */
 export type PromptReply =
   | { kind: 'answer'; answers: Record<string, string> }
   | { kind: 'skip' }
   | { kind: 'approve' }
-  | { kind: 'revise'; feedback: string };
+  | { kind: 'revise'; feedback: string }
+  | { kind: 'enterPlan' }
+  | { kind: 'declinePlan' };
 
 export type UsageSeverity = 'normal' | 'warning' | 'critical';
 
@@ -2572,6 +2577,8 @@ export type ServerMsg =
    * 前端批准时自己把输入框的 config.permissionMode 改成 auto
    */
   | { t: 'prompts'; sessionId: string; items: PendingPrompt[] }
+  /** 会话权限模式由服务端主动变更（如模型调用 EnterPlanMode 经用户确认后切到 plan）：前端同步输入框与会话缓存 */
+  | { t: 'mode'; sessionId: string; permissionMode: PermissionMode }
   /** 本会话的委派任务（完整快照）。变化时广播；订阅时紧跟 prompts 发一次（没有也发空数组）。只在内存里，服务端重启后为空 */
   | { t: 'delegates'; sessionId: string; jobs: DelegateJobInfo[] }
   /** queue.cancel 的结果。ok=true 时 text 为被撤回消息的原文，前端填回输入框；ok=false 表示已开始执行或不存在 */

@@ -9,7 +9,7 @@ import type { DelegateBackend } from './delegate/backend.js';
 import { CosyeeMcp, DELEGATE_TOOL_NAMES, NATIVE_SUBAGENT_TOOLS } from './delegate/mcp.js';
 import { DelegateJobs } from './delegate/jobs.js';
 import { removePrivateSettings, writePrivateSettings } from './claude/bin.js';
-import { PATH_PROMPT, Runner, type RunnerStopInfo, type TurnEndInfo, buildArgs, cliPermissionMode, delegatePrompt, isDenied, validateConfig } from './claude/runner.js';
+import { MODE_PROMPT, PATH_PROMPT, Runner, type RunnerStopInfo, type TurnEndInfo, buildArgs, cliPermissionMode, delegatePrompt, isDenied, validateConfig } from './claude/runner.js';
 
 type Json = Record<string, any>;
 
@@ -31,6 +31,7 @@ function make(timings: Record<string, number> = {}, expandText?: (text: string) 
     settings: [] as any[],
     queues: [] as any[][],
     prompts: [] as any[][],
+    modes: [] as string[],
   };
   const writes: Json[] = [];
   const r = new Runner({
@@ -47,6 +48,7 @@ function make(timings: Record<string, number> = {}, expandText?: (text: string) 
       onSettings: (a) => log.settings.push(a),
       onQueue: (items) => log.queues.push(items),
       onPrompts: (items) => log.prompts.push(items),
+      onMode: (mode) => log.modes.push(mode),
       onWaiting: (w) => log.waiting.push(w),
       onPersistentTasks: (n) => log.persistent.push(n),
       onStopped: (info) => log.stopped.push(info),
@@ -142,18 +144,22 @@ describe('buildArgs / validateConfig', () => {
     expect(a.join(' ')).not.toContain('sk-secret');
     expect(got).toEqual({ env: { ANTHROPIC_API_KEY: 'sk-secret' } });
   });
-  it('新建与恢复、任意模型都只追加路径引用约定；没有委派就不加分工提示', () => {
+  it('新建与恢复、任意模型默认追加路径引用与模式切换提示；停用 EnterPlanMode 时不加 MODE_PROMPT', () => {
     for (const isNew of [true, false]) {
       for (const model of ['opus', 'sonnet', 'claude-haiku-5-5']) {
         const a = buildArgs('sid', isNew, { model, effort: 'low' });
         const p = a[a.indexOf('--append-system-prompt') + 1]!;
-        expect(p).toBe(PATH_PROMPT);
+        expect(p).toBe(`${PATH_PROMPT} ${MODE_PROMPT}`);
         expect(p).not.toMatch(/[\r\n]/); // .cmd 经 cmd.exe 转发时换行会截断命令行
       }
     }
+    const denied = buildArgs('sid', true, { model: 'sonnet', effort: 'low' }, { permissions: { deny: ['EnterPlanMode'] } });
+    expect(denied[denied.indexOf('--append-system-prompt') + 1]).toBe(PATH_PROMPT);
     expect(PATH_PROMPT).toContain('[filename](path)');
     expect(PATH_PROMPT).toContain('```powershell');
     expect(PATH_PROMPT).not.toMatch(/delegat|subagent|sonnet/i);
+    expect(MODE_PROMPT).toContain('EnterPlanMode');
+    expect(MODE_PROMPT).not.toMatch(/[\r\n]|cosyee/i);
   });
   it('权限模式：缺省 / auto 为 bypassPermissions，plan 为 plan；始终带 --permission-prompt-tool stdio', () => {
     const val = (a: string[], f: string) => a[a.indexOf(f) + 1];
@@ -550,6 +556,93 @@ describe('Runner 待回应请求（can_use_tool）', () => {
     const msg = resp(writes[0]!).message as string;
     expect(msg.startsWith('The user did not approve the plan. Their feedback:\n参考 @"/tmp/a.png"')).toBe(true);
     expect(msg).toContain('Read tool');
+  });
+
+  it('EnterPlanMode PreToolUse 钩子：主线程非 plan 返回 ask；子代理 / 已是 plan / 排空 / 被 gate 停用不返回 ask', () => {
+    const { r, anyR, writes } = make();
+    const enterHook = (id: string, input: Json = {}) => ({
+      type: 'control_request',
+      request_id: id,
+      request: {
+        subtype: 'hook_callback',
+        callback_id: 'enter-plan-confirm',
+        input: { hook_event_name: 'PreToolUse', tool_name: 'EnterPlanMode', tool_use_id: 'tu_ep', tool_input: {}, ...input },
+      },
+    });
+    // 主线程 auto 模式：返回 ask
+    r.handleMessage(enterHook('ep1'));
+    expect(resp(writes[0]!)).toMatchObject({
+      hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask' },
+    });
+    // 子代理（parent_tool_use_id 非空）：不干预
+    r.handleMessage(enterHook('ep2', { parent_tool_use_id: 'tu_parent' }));
+    expect(resp(writes[1]!)).toEqual({});
+    // 已是 plan 模式：不重复 ask
+    anyR.applied.permissionMode = 'plan';
+    r.handleMessage(enterHook('ep3'));
+    expect(resp(writes[2]!)).toEqual({});
+    // 排空中：不返回 ask
+    anyR.applied.permissionMode = 'auto';
+    anyR._draining = true;
+    r.handleMessage(enterHook('ep4'));
+    expect(resp(writes[3]!)).toEqual({});
+    // gate 停用了 EnterPlanMode：不返回 ask
+    anyR._draining = false;
+    anyR._startSnapshot = { profileId: 'p0', inputs: {} };
+    anyR.liveBaseDeny = ['EnterPlanMode'];
+    r.handleMessage(enterHook('ep5'));
+    expect(resp(writes[4]!)).toEqual({});
+  });
+
+  it('EnterPlanMode can_use_tool 确认：放行、切 applied.permissionMode=plan、附 HANDOFF_BLOCK 并触发 onMode', () => {
+    const { r, anyR, writes, log } = make();
+    r.handleMessage({
+      type: 'control_request',
+      request_id: 'ep_ok',
+      request: { subtype: 'can_use_tool', tool_name: 'EnterPlanMode', tool_use_id: 'tu_ep1', input: { reason: 'Ready to draft plan' } },
+    });
+    expect(r.promptItems()[0]).toMatchObject({ kind: 'enterPlan', id: 'ep_ok', toolUseId: 'tu_ep1', reason: 'Ready to draft plan' });
+    expect(r.reply('ep_ok', { kind: 'enterPlan' })).toBe(true);
+    expect(resp(writes[0]!)).toMatchObject({ behavior: 'allow', updatedInput: { reason: 'Ready to draft plan' } });
+    expect(anyR.applied.permissionMode).toBe('plan');
+    expect(anyR.handoffNoted).toBe(true);
+    expect(log.modes).toEqual(['plan']);
+    expect(r.promptItems()).toEqual([]);
+
+    // 同轮 PostToolUse 应把 HANDOFF_BLOCK 作为 additionalContext 送出
+    r.handleMessage({
+      type: 'control_request',
+      request_id: 'post_ep',
+      request: { subtype: 'hook_callback', callback_id: 'post-tool-notice', input: { tool_use_id: 'tu_ep1' } },
+    });
+    expect(resp(writes[1]!).hookSpecificOutput?.additionalContext).toContain(HANDOFF_BLOCK);
+
+    // 已是 plan 模式时再收到 EnterPlanMode can_use_tool 直接放行，不弹确认卡
+    r.handleMessage({
+      type: 'control_request',
+      request_id: 'ep_dup',
+      request: { subtype: 'can_use_tool', tool_name: 'EnterPlanMode', tool_use_id: 'tu_ep2', input: {} },
+    });
+    expect(r.promptItems()).toEqual([]);
+    expect(resp(writes[2]!)).toMatchObject({ behavior: 'allow', updatedInput: {} });
+  });
+
+  it('EnterPlanMode can_use_tool 拒绝：写 deny 并保持 auto，不发 onMode', () => {
+    const { r, anyR, writes, log } = make();
+    r.handleMessage({
+      type: 'control_request',
+      request_id: 'ep_no',
+      request: { subtype: 'can_use_tool', tool_name: 'EnterPlanMode', tool_use_id: 'tu_ep3', input: {} },
+    });
+    expect(r.promptItems()[0]).toMatchObject({ kind: 'enterPlan', id: 'ep_no' });
+    expect(r.reply('ep_no', { kind: 'declinePlan' })).toBe(true);
+    expect(resp(writes[0]!)).toEqual({
+      behavior: 'deny',
+      message: 'The user chose not to enter plan mode yet. Continue the discussion in plain text.',
+    });
+    expect(anyR.applied.permissionMode).not.toBe('plan');
+    expect(log.modes).toEqual([]);
+    expect(r.promptItems()).toEqual([]);
   });
 
   it('control_cancel_request 丢掉对应的待回应请求', () => {
@@ -1103,11 +1196,11 @@ describe('delegate（cosyee MCP）', () => {
     const a = buildArgs('sid', true, cfg, {}, { delegate: true });
     expect(JSON.parse(a[a.indexOf('--mcp-config') + 1]!)).toEqual({ mcpServers: { cosyee: { type: 'sdk', name: 'cosyee' } } });
     const p = a[a.indexOf('--append-system-prompt') + 1]!;
-    expect(p).toBe(`${PATH_PROMPT} ${full}`);
+    expect(p).toBe(`${PATH_PROMPT} ${MODE_PROMPT} ${full}`);
     expect(p).not.toContain('\n');
     const b = buildArgs('sid', true, cfg, {}, { delegate: true, delegatePrompt: '' });
     expect(b).toContain('--mcp-config');
-    expect(b[b.indexOf('--append-system-prompt') + 1]).toBe(PATH_PROMPT);
+    expect(b[b.indexOf('--append-system-prompt') + 1]).toBe(`${PATH_PROMPT} ${MODE_PROMPT}`);
     expect(buildArgs('sid', true, cfg)).not.toContain('--mcp-config');
   });
   it('delegatePrompt：按启用类型生成分工句，单行、无禁止词', () => {
@@ -1186,29 +1279,29 @@ describe('delegate（cosyee MCP）', () => {
     const cfg = { model: 'sonnet', effort: 'medium' } as const;
     const base = buildArgs('sid', true, cfg);
     const basePrompt = base[base.indexOf('--append-system-prompt') + 1];
-    expect(basePrompt).toBe(PATH_PROMPT);
+    expect(basePrompt).toBe(`${PATH_PROMPT} ${MODE_PROMPT}`);
 
     const withGlobal = buildArgs('sid', true, cfg, {}, { globalPrompt: '用户全局偏好：\n- 简洁回复' });
-    expect(withGlobal[withGlobal.indexOf('--append-system-prompt') + 1]).toBe(`${PATH_PROMPT} 用户全局偏好：\n- 简洁回复`);
+    expect(withGlobal[withGlobal.indexOf('--append-system-prompt') + 1]).toBe(`${PATH_PROMPT} ${MODE_PROMPT} 用户全局偏好：\n- 简洁回复`);
 
     const withBoth = buildArgs('sid', true, cfg, {}, { delegate: true, delegatePrompt: 'DEL', globalPrompt: 'GLOB' });
-    expect(withBoth[withBoth.indexOf('--append-system-prompt') + 1]).toBe(`${PATH_PROMPT} DEL GLOB`);
+    expect(withBoth[withBoth.indexOf('--append-system-prompt') + 1]).toBe(`${PATH_PROMPT} ${MODE_PROMPT} DEL GLOB`);
 
     const withEmpty = buildArgs('sid', true, cfg, {}, { globalPrompt: '' });
-    expect(withEmpty[withEmpty.indexOf('--append-system-prompt') + 1]).toBe(PATH_PROMPT);
+    expect(withEmpty[withEmpty.indexOf('--append-system-prompt') + 1]).toBe(`${PATH_PROMPT} ${MODE_PROMPT}`);
   });
 
   it('buildArgs 拼接 cavemanPrompt：关闭/空串不追加，lite/full 追加在 globalPrompt 之后', async () => {
     const { cavemanPrompt } = await import('./toolkit/caveman.js');
     const cfg = { model: 'sonnet', effort: 'medium' } as const;
     const off = buildArgs('sid', true, cfg, {}, { cavemanPrompt: '' });
-    expect(off[off.indexOf('--append-system-prompt') + 1]).toBe(PATH_PROMPT);
+    expect(off[off.indexOf('--append-system-prompt') + 1]).toBe(`${PATH_PROMPT} ${MODE_PROMPT}`);
 
     const lite = buildArgs('sid', true, cfg, {}, { globalPrompt: 'GLOB', cavemanPrompt: cavemanPrompt('lite') });
-    expect(lite[lite.indexOf('--append-system-prompt') + 1]).toBe(`${PATH_PROMPT} GLOB ${cavemanPrompt('lite')}`);
+    expect(lite[lite.indexOf('--append-system-prompt') + 1]).toBe(`${PATH_PROMPT} ${MODE_PROMPT} GLOB ${cavemanPrompt('lite')}`);
 
     const full = buildArgs('sid', true, cfg, {}, { cavemanPrompt: cavemanPrompt('full') });
-    expect(full[full.indexOf('--append-system-prompt') + 1]).toBe(`${PATH_PROMPT} ${cavemanPrompt('full')}`);
+    expect(full[full.indexOf('--append-system-prompt') + 1]).toBe(`${PATH_PROMPT} ${MODE_PROMPT} ${cavemanPrompt('full')}`);
   });
 
   it('global.md 改动后 resetPending 为真，markInputsChanged 更新 liveChangedAt', async () => {

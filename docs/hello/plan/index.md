@@ -1,0 +1,1 @@
+- 模型主动进入计划模式：PreToolUse(EnterPlanMode) 确认卡、模式同步与交接提示注入 → enter-plan.md

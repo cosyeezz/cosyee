@@ -15,7 +15,7 @@ import { upgradeToHttps } from '../core/speech/https';
 import * as call from '../core/speech/call';
 import { buildSttContext } from '../core/speech/sttStream';
 import { CallBar } from '../ui/call/CallBar';
-import { resolveSessionConfig } from '../core/sessionConfig';
+import { applyServerMode, resolveSessionConfig } from '../core/sessionConfig';
 import { createPromptReplyTracker } from '../core/promptReply';
 import { addQuote, type QuoteReply } from '../core/quote';
 import { uuid } from '../core/browser';
@@ -1202,6 +1202,11 @@ export function MainApp() {
       } else {
         flash(`回退失败：${m.error ?? '未知原因'}`);
       }
+    } else if (m.t === 'mode') {
+      const live = promptReplyConfigRef.current;
+      if (!live) return;
+      const next = applyServerMode(m, selIdRef.current, live.config, configs.current);
+      if (next) setConfig(next);
     } else if (m.t === 'prompt.reply.result') {
       promptRepliesRef.current?.handleResult(m, {
         currentSessionId: () => selIdRef.current,

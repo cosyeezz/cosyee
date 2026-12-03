@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { canonicalModel } from '@cosyee/shared';
-import { resolveSessionConfig } from './sessionConfig';
+import { applyServerMode, resolveSessionConfig } from './sessionConfig';
 
 const DEF = { model: 'opus', effort: 'high' as const };
 
@@ -30,5 +30,43 @@ describe('resolveSessionConfig', () => {
   it('什么都没有：全局默认', () => {
     expect(resolveSessionConfig(undefined, DEF)).toEqual(DEF);
     expect(resolveSessionConfig({ lastModel: '<synthetic>' }, DEF)).toEqual(DEF);
+  });
+});
+
+describe('applyServerMode', () => {
+  it('命中当前会话：更新缓存并返回新配置；已是目标模式则返回 null', () => {
+    const cache = new Map([['s1', { model: 'sonnet', effort: 'medium' as const, permissionMode: 'auto' as const }]]);
+    const next = applyServerMode(
+      { sessionId: 's1', permissionMode: 'plan' },
+      's1',
+      { model: 'sonnet', effort: 'medium', permissionMode: 'auto' },
+      cache,
+    );
+    expect(next).toEqual({ model: 'sonnet', effort: 'medium', permissionMode: 'plan' });
+    expect(cache.get('s1')?.permissionMode).toBe('plan');
+
+    const same = applyServerMode({ sessionId: 's1', permissionMode: 'plan' }, 's1', next!, cache);
+    expect(same).toBeNull();
+  });
+
+  it('非当前会话：只更新缓存中已有会话的配置，返回 null', () => {
+    const cache = new Map([['s2', { model: 'opus', effort: 'high' as const, permissionMode: 'auto' as const }]]);
+    const res = applyServerMode(
+      { sessionId: 's2', permissionMode: 'plan' },
+      's1',
+      { model: 'sonnet', effort: 'medium', permissionMode: 'auto' },
+      cache,
+    );
+    expect(res).toBeNull();
+    expect(cache.get('s2')?.permissionMode).toBe('plan');
+
+    // 未缓存的其它会话不凭空创建
+    applyServerMode(
+      { sessionId: 's3', permissionMode: 'plan' },
+      's1',
+      { model: 'sonnet', effort: 'medium', permissionMode: 'auto' },
+      cache,
+    );
+    expect(cache.has('s3')).toBe(false);
   });
 });

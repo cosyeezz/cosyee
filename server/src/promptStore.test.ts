@@ -745,4 +745,62 @@ describe('Manager 重启恢复：快照带 stale、三条回应路径、P3 planH
 
     await m.shutdown(200);
   });
+
+  it('enterPlan 持久化恢复、formatStalePromptReply 与 stale 确认切到 plan 并广播 mode', async () => {
+    const ps = new PromptStore(dir);
+    ps.upsertPrompt(SID1, {
+      id: 'ep-stale-1',
+      kind: 'enterPlan',
+      toolUseId: 'tu_ep',
+      input: { reason: '方案已清晰，进入计划模式' },
+      createdAt: 1234,
+    });
+    const persisted = ps.read(SID1).prompts[0]!;
+    expect(toPendingPrompt(persisted, { stale: true })).toEqual({
+      kind: 'enterPlan',
+      id: 'ep-stale-1',
+      toolUseId: 'tu_ep',
+      reason: '方案已清晰，进入计划模式',
+      at: 1234,
+      stale: true,
+    });
+    expect(formatStalePromptReply(persisted, { kind: 'enterPlan' })).toEqual({
+      text: '确认进入计划模式，请开始制定计划。',
+      switchToAuto: false,
+      switchToPlan: true,
+    });
+    expect(formatStalePromptReply(persisted, { kind: 'declinePlan' })).toEqual({
+      text: '暂不进入计划模式，请继续用普通文字讨论。',
+      switchToAuto: false,
+    });
+    expect(formatStalePromptReply(persisted, { kind: 'approve' })).toBeNull();
+
+    const { m, configs, promptStore } = createManager();
+    configs.set(SID1, { model: 'opus', effort: 'high', permissionMode: 'auto' });
+    const sent: any[] = [];
+    vi.spyOn(m as any, 'sendInternal').mockImplementation((...args: any[]) => sent.push(args));
+
+    const msgs: ServerMsg[] = [];
+    const client = { send: (msg: ServerMsg) => msgs.push(msg) };
+    m.addClient(client);
+    m.handle(client, { t: 'subscribe', sessionId: SID1 });
+    await vi.waitFor(() => {
+      expect(msgs.some((x) => x.t === 'prompts')).toBe(true);
+    });
+    msgs.length = 0;
+
+    m.handle(client, { t: 'prompt.reply', sessionId: SID1, id: 'ep-stale-1', reqId: 'req-ep', reply: { kind: 'enterPlan' } });
+    await vi.waitFor(() => {
+      expect(msgs.some((x) => x.t === 'prompt.reply.result')).toBe(true);
+    });
+
+    expect(configs.get(SID1)?.permissionMode).toBe('plan');
+    expect(sent).toHaveLength(1);
+    expect(sent[0][3]).toMatchObject({ permissionMode: 'plan' });
+    expect(promptStore.read(SID1).prompts).toEqual([]);
+    expect(msgs).toContainEqual({ t: 'mode', sessionId: SID1, permissionMode: 'plan' });
+    expect(msgs).toContainEqual({ t: 'prompt.reply.result', sessionId: SID1, id: 'ep-stale-1', reqId: 'req-ep', ok: true });
+
+    await m.shutdown(200);
+  });
 });

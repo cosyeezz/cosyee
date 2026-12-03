@@ -81,4 +81,35 @@ describe('Manager prompt.reply 回执', () => {
       { t: 'prompt.reply.result', sessionId: SID, id: 'p2', ok: false, reason: 'stale' },
     ]);
   });
+
+  it('enterPlan / declinePlan 回应校验通过并转发给 runner', () => {
+    const { m, client, received, configs, replyFn } = setup({ hasRunner: true, replyOk: true });
+    configs.set(SID, { model: 'sonnet', effort: 'medium', permissionMode: 'auto' });
+
+    m.handle(client, { t: 'prompt.reply', sessionId: SID, id: 'ep1', reqId: 'req-ep1', reply: { kind: 'enterPlan' } });
+    m.handle(client, { t: 'prompt.reply', sessionId: SID, id: 'ep2', reqId: 'req-ep2', reply: { kind: 'declinePlan' } });
+
+    expect(replyFn).toHaveBeenNthCalledWith(1, 'ep1', { kind: 'enterPlan' });
+    expect(replyFn).toHaveBeenNthCalledWith(2, 'ep2', { kind: 'declinePlan' });
+    expect(received).toEqual([
+      { t: 'prompt.reply.result', sessionId: SID, id: 'ep1', reqId: 'req-ep1', ok: true },
+      { t: 'prompt.reply.result', sessionId: SID, id: 'ep2', reqId: 'req-ep2', ok: true },
+    ]);
+    // 不会误触发 approve 的切 auto 逻辑
+    expect(configs.get(SID)?.permissionMode).toBe('auto');
+  });
+
+  it('runner 触发 onMode(plan) 时更新会话配置并向订阅客户端广播 { t: mode }', () => {
+    const { m, client, received, otherReceived, configs } = setup({ hasRunner: false });
+    configs.set(SID, { model: 'sonnet', effort: 'medium', permissionMode: 'auto' });
+    (m as any).subs.set(SID, new Set([client]));
+    const runner = (m as any).createRunner(SID, dir, true, { model: 'sonnet', effort: 'medium', permissionMode: 'auto' });
+    (m as any).runners.set(SID, runner);
+
+    (runner as any).hooks.onMode('plan');
+
+    expect(configs.get(SID)?.permissionMode).toBe('plan');
+    expect(received).toEqual([{ t: 'mode', sessionId: SID, permissionMode: 'plan' }]);
+    expect(otherReceived).toEqual([]);
+  });
 });

@@ -72,7 +72,7 @@ export const TOOL_CATALOG: Record<string, ToolInfo> = {
   TaskUpdate: { purpose: '更新任务清单条目的状态。' },
   TaskList: { purpose: '列出任务清单。' },
   TaskGet: { purpose: '读取某个任务清单条目。' },
-  EnterPlanMode: { purpose: '由模型主动请求在动手改代码前切换到计划模式。', note: '在 Cosyee 里模型自己进入计划模式不会经过你确认，界面也不会同步显示为计划模式；建议停用，需要时手动切到计划模式。' },
+  EnterPlanMode: { purpose: '由模型主动请求在动手改代码前切换到计划模式。', note: '模型判断讨论清楚后会请求进入计划模式，你确认后界面切到计划模式。' },
   ExitPlanMode: { purpose: '提交计划方案请求你确认，并在批准后退出计划模式。', note: '手动计划模式靠它提交方案，不要停用。' },
   AskUserQuestion: { purpose: '向你提出带选项的问题，等你选择后继续。', note: '在 Cosyee 里问题会显示在输入框上方；停用后模型遇到歧义只能自行猜测而不会向你确认。' },
   SetGoal: { purpose: '在向你确认后设定当前会话的目标完成条件。' },

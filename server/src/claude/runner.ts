@@ -56,7 +56,7 @@ import { apiFlagEnv, claudeEnv, killTree, killTreeSync, removePrivateSettings, r
 import type { CompactAdvisor } from './compactAdvisor.js';
 import { ControlTracker } from './control.js';
 import { type Announced, changeNotice, gateReason, PLAN_APPROVED_NOTE, stateNote } from './notices.js';
-import { type PromptStore, sanitizeQuestions } from './promptStore.js';
+import { extractEnterPlanReason, type PromptStore, sanitizeQuestions } from './promptStore.js';
 import type { QueueStore } from './queueStore.js';
 import { captureInputs, changedInputs, type StartInputSource } from './startInputs.js';
 import { readGlobalInjection } from '../hello/global.js';
@@ -99,8 +99,10 @@ export interface RunnerHooks {
   onTurnOk?(): void;
   /** 排队消息列表变了（完整快照）：新排入、开始执行、被撤回、进程退出 */
   onQueue?(items: QueueItem[]): void;
-  /** 待用户回应的请求（AskUserQuestion / ExitPlanMode）变了（完整快照） */
+  /** 待用户回应的请求（AskUserQuestion / ExitPlanMode / EnterPlanMode）变了（完整快照） */
   onPrompts?(items: PendingPrompt[]): void;
+  /** 会话权限模式由进程内触发变化（如 EnterPlanMode 经用户确认进入 plan） */
+  onMode?(permissionMode: PermissionMode): void;
   /** Claude 后台任务（子代理 / 后台命令）数量变化 */
   onBackgroundTasks?(count: number): void;
   /** 常驻后台任务（dev server / watch 等，不卡住一轮）数量变化 */
@@ -210,6 +212,8 @@ export interface AgentDefaults {
 const AGENT_HOOK_ID = 'agent-defaults';
 /** PreToolUse 拦截门：在 permissions.deny 之前返回清晰英文理由 */
 const GATE_HOOK_ID = 'tool-gate';
+/** PreToolUse(EnterPlanMode) hook：让 CLI 走 can_use_tool 弹出确认卡，用户确认后再切到计划模式 */
+const ENTER_PLAN_HOOK_ID = 'enter-plan-confirm';
 /** UserPromptSubmit hook：附加工具变更通知、压缩提醒、计划批准提示 */
 const PROMPT_HOOK_ID = 'prompt-notice';
 /** PostToolUse hook：仅主线程，附加待送达的通知与压缩提醒 */
@@ -369,6 +373,16 @@ export const PATH_PROMPT =
   'wrap the target in <> when the path contains spaces ([a b.md](<F:/repo/a b.md>)). Do not put file links inside backticks. ' +
   'Put commands for the user to run in a fenced code block tagged with the shell language (e.g. ```powershell).';
 
+/**
+ * 计划模式切换指引（仅在 EnterPlanMode 未被停用时追加到系统提示词，不含品牌名）：
+ * 修复类请求直接排查并修复；讨论或开放性问题用普通文字给出判断与推荐，避免每轮结尾都提问；
+ * 方案清晰、准备规划时直接调用 EnterPlanMode，由宿主弹出确认卡交给用户决定。
+ */
+export const MODE_PROMPT =
+  'For fix requests (bugs, errors, test failures, or unexpected behavior), investigate the root cause and fix directly without entering plan mode. ' +
+  'For discussions, open-ended questions, or design trade-offs, discuss in plain text with your assessment and recommendation, and do not end every turn by asking the user questions or requesting confirmation; ' +
+  'once the direction is clear and ready to plan, call EnterPlanMode directly — the user will receive a confirmation card to decide whether to enter plan mode.';
+
 /** flag settings 的 permissions.deny 里是否整条停用了某个工具（不含 Agent(x) 这类带参数的规则） */
 export function isDenied(settings: Record<string, unknown>, tool: string): boolean {
   const deny = (settings.permissions as { deny?: unknown } | undefined)?.deny;
@@ -415,6 +429,7 @@ export function buildArgs(
   } = {},
 ): string[] {
   const prompt = opts.delegatePrompt !== undefined ? opts.delegatePrompt : opts.delegate ? delegatePrompt(new Set(DELEGATE_CORE_AGENTS)) : '';
+  const modePrompt = isDenied(extraSettings, 'EnterPlanMode') ? '' : MODE_PROMPT;
   const args = [
     '-p',
     '--input-format', 'stream-json',
@@ -434,7 +449,7 @@ export function buildArgs(
     '--model', config.model,
     '--effort', config.effort,
     // 每次启动都要带：--resume 不会沿用上次进程的追加提示词
-    '--append-system-prompt', [PATH_PROMPT, prompt, opts.globalPrompt, opts.cavemanPrompt].filter(Boolean).join(' '),
+    '--append-system-prompt', [PATH_PROMPT, modePrompt, prompt, opts.globalPrompt, opts.cavemanPrompt].filter(Boolean).join(' '),
   ];
   if (opts.pluginDir) args.push('--plugin-dir', opts.pluginDir);
   if (opts.delegate) args.push('--mcp-config', JSON.stringify({ mcpServers: { [MCP_SERVER]: { type: 'sdk', name: MCP_SERVER } } }));
@@ -1233,7 +1248,10 @@ export class Runner {
     }
     // 注册 SDK 型 MCP 服务器与 hooks（同步写入，排在任何用户消息之前）
     const init: Json = { sdkMcpServers: [MCP_SERVER] };
-    const preHooks: Json[] = [{ hookCallbackIds: [GATE_HOOK_ID] }];
+    const preHooks: Json[] = [
+      { hookCallbackIds: [GATE_HOOK_ID] },
+      { matcher: 'EnterPlanMode', hookCallbackIds: [ENTER_PLAN_HOOK_ID] },
+    ];
     if (this.agentDefaults) preHooks.push({ matcher: 'Agent|Task', hookCallbackIds: [AGENT_HOOK_ID] });
     let rtkOn = false;
     try { rtkOn = !!this.rtkBin?.(); } catch { /* 查不到就不注册 */ }
@@ -1813,6 +1831,30 @@ export class Runner {
     } catch { /* 进程已退出 */ }
   }
 
+  /** PreToolUse(EnterPlanMode) hook：仅主线程在非 plan、未排空且未被 gate 拦截时返回 ask，让 CLI 走 can_use_tool 交用户确认 */
+  private onEnterPlanHook(requestId: string, input: Json): void {
+    let response: Json = {};
+    try {
+      const toolUseId = typeof input.tool_use_id === 'string' ? input.tool_use_id : '';
+      const tu = toolUseId ? this.toolUses.get(toolUseId) : undefined;
+      const isSubagent = (typeof input.parent_tool_use_id === 'string' && input.parent_tool_use_id.length > 0) || (tu !== undefined && !tu.mainThread);
+      const ti: Json = input.tool_input && typeof input.tool_input === 'object' ? input.tool_input : {};
+      const gated = this._startSnapshot ? Boolean(gateReason('EnterPlanMode', ti, this.currentAnnounced())) : false;
+      if (!this._draining && !isSubagent && !gated && (this.applied.permissionMode ?? 'auto') !== 'plan') {
+        response = {
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'ask',
+            permissionDecisionReason: 'Confirm entering plan mode',
+          },
+        };
+      }
+    } catch { /* 出错就不介入 */ }
+    try {
+      this.writeLine({ type: 'control_response', response: { subtype: 'success', request_id: requestId, response } });
+    } catch { /* 进程已退出 */ }
+  }
+
   /** UserPromptSubmit hook：仅主线程触发，附送待送达的变更通知、压缩提醒与一次性提示 */
   private onPromptHook(requestId: string): void {
     let response: Json = {};
@@ -1917,6 +1959,15 @@ export class Runner {
         planFilePath: typeof input.planFilePath === 'string' ? input.planFilePath : undefined,
         at: Date.now(),
       };
+    } else if (req.tool_name === 'EnterPlanMode' && (this.applied.permissionMode ?? 'auto') !== 'plan') {
+      const reason = extractEnterPlanReason(input);
+      prompt = {
+        kind: 'enterPlan',
+        id,
+        toolUseId,
+        ...(reason ? { reason } : {}),
+        at: Date.now(),
+      };
     }
     if (!prompt) {
       // 其余工具（含 plan 模式下写计划文件）自动放行
@@ -1946,6 +1997,7 @@ export class Runner {
     const orig = this.promptInputs.get(id) ?? {};
     let response: Json;
     let switchToAuto = false;
+    let switchToPlan = false;
     if (p.kind === 'question' && reply.kind === 'answer') {
       const a = reply.answers;
       if (!a || typeof a !== 'object' || Array.isArray(a) || !Object.values(a).every((v) => typeof v === 'string')) return false;
@@ -1965,6 +2017,14 @@ export class Runner {
           ? `The user did not approve the plan. Their feedback:\n${fb}${files}`
           : 'The user did not approve the plan. Revise the plan, or ask the user what to change.',
       };
+    } else if (p.kind === 'enterPlan' && reply.kind === 'enterPlan') {
+      response = { behavior: 'allow', updatedInput: orig };
+      switchToPlan = true;
+    } else if (p.kind === 'enterPlan' && reply.kind === 'declinePlan') {
+      response = {
+        behavior: 'deny',
+        message: 'The user chose not to enter plan mode yet. Continue the discussion in plain text.',
+      };
     } else {
       return false;
     }
@@ -1978,6 +2038,11 @@ export class Runner {
       this.chain = this.chain
         .then(() => (this.alive ? this.control.request('set_permission_mode', { mode: 'bypassPermissions' }).then(() => undefined) : undefined))
         .catch((e) => console.warn(`[runner ${this.sessionId.slice(0, 8)}] 切换权限模式失败:`, e instanceof Error ? e.message : e));
+    } else if (switchToPlan && (this.applied.permissionMode ?? 'auto') !== 'plan') {
+      this.applied.permissionMode = 'plan';
+      this.handoffNoted = true;
+      this.addPendingNote(HANDOFF_BLOCK);
+      this.hooks.onMode?.('plan');
     }
     return true;
   }
@@ -2152,6 +2217,8 @@ export class Runner {
           this.onAgentHook(id, msg.request.input ?? {});
         } else if (typeof id === 'string' && msg.request?.subtype === 'hook_callback' && msg.request.callback_id === GATE_HOOK_ID) {
           this.onGateHook(id, msg.request.input ?? {});
+        } else if (typeof id === 'string' && msg.request?.subtype === 'hook_callback' && msg.request.callback_id === ENTER_PLAN_HOOK_ID) {
+          this.onEnterPlanHook(id, msg.request.input ?? {});
         } else if (typeof id === 'string' && msg.request?.subtype === 'hook_callback' && msg.request.callback_id === PROMPT_HOOK_ID) {
           this.onPromptHook(id);
         } else if (typeof id === 'string' && msg.request?.subtype === 'hook_callback' && msg.request.callback_id === POST_TOOL_HOOK_ID) {

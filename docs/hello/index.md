@@ -2,3 +2,4 @@
 - 约定：模型可见文本的措辞规范 → conventions/
 - Tailnet：客户端 Tailscale 控制器状态机、系统级安装/启停与过程日志 → tailnet/
 - 跨机协作：信箱、跨机委派、执行方会话 → collab/
+- 计划模式：EnterPlanMode 确认卡、模式同步与交接提示 → plan/
