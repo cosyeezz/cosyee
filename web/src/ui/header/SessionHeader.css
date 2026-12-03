@@ -112,7 +112,7 @@
   .cz-header__copy:hover .cz-copyslot__act { opacity: 1; transform: none; }
 }
 
-/* 行尾的小图标按钮：内置终端开关（常驻）、在文件管理器显示（悬停整行才出现，见 files.css） */
+/* 行尾的小图标按钮：内置终端开关、在文件管理器显示，都常驻 */
 .cz-header__term,
 .cz-header .cz-pathact {
   position: relative;
@@ -132,6 +132,8 @@
     border-color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
 }
 .cz-header__term { margin-left: 2px; }
+/* 标题栏里「在文件管理器显示」与终端开关一样常驻，不再只在悬停整行时出现 */
+.cz-header .cz-pathact { opacity: 1; }
 .cz-header__term:hover { background: var(--bg-hover); color: var(--text); }
 .cz-header__term:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 .cz-header__term.is-active {

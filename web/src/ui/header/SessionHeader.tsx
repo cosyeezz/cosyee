@@ -157,7 +157,7 @@ export function SessionHeader({ title, cwd, branch, session, waiting = null, onR
 
         {/* 分支与工作目录并排在标题下方一行（三行叠放太占高度）。每项是一整块可点的「图标 + 文字」：
             点击复制，悬停时图标换成复制图标；不再在两项之间垫一个看不见的复制按钮，所以没有空白。
-            工作目录放最后，常驻的终端开关紧跟其后，悬停才出现的「在文件管理器显示」落在行尾 */}
+            工作目录放最后，常驻的终端开关紧跟其后，同样常驻的「在文件管理器显示」落在行尾 */}
         <div className="cz-header__metas">
           {branch !== null && (
             <div className="cz-header__meta">
