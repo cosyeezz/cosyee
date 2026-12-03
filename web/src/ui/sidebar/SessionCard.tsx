@@ -20,6 +20,7 @@ import {
   EFFORTS,
   canonicalModel,
   type PinKind,
+  type PlanBrief,
   type SessionConfig,
   type SessionDetail,
   type SessionDot,
@@ -38,6 +39,7 @@ import {
   peekSessionDetail,
   type SessionDetailLoader,
 } from './sessionDetail';
+import { PLAN_STATUS_TEXT } from './PlanMark';
 import { displayTitle, workspaceName } from './sidebarUtil';
 import { hasOpenLayer, useDismiss } from './useDismiss';
 import './SessionCard.css';
@@ -65,6 +67,8 @@ export interface SessionCardTarget {
   accountPin?: 'pin' | 'once' | null;
   config?: SessionConfig;
   lastModel?: string;
+  plan?: PlanBrief;
+  persistent?: number;
   workspaceLabel?: string;
   /** 底部弱提示（仅头部卡片使用） */
   hint?: string;
@@ -472,7 +476,7 @@ function SessionCardLayer({
 
   useEffect(() => {
     if (!snap.open || !activeTarget) return;
-    const running = activeTarget.kind === 'session' && (activeTarget.dot === 'running' || activeTarget.dot === 'attention');
+    const running = activeTarget.kind === 'session' && (activeTarget.dot === 'running' || activeTarget.dot === 'waiting' || activeTarget.dot === 'attention');
     const key = activeKey;
     const who = targetWho(activeTarget);
     const cached = peekSessionDetail(loader, key, running);
@@ -642,6 +646,7 @@ function formatModelFact(target: SessionCardTarget, d: SessionDetail | null): st
 function statusInfo(target: SessionCardTarget): { cls: string; text: string } {
   if (target.kind === 'deleted') return { cls: 'deleted', text: '已删除' };
   if (target.dot === 'attention') return { cls: 'attention', text: '需要你处理' };
+  if (target.dot === 'waiting') return { cls: 'waiting', text: '等待后台' };
   if (target.dot === 'running') return { cls: 'running', text: '执行中' };
   if (target.dot === 'unread') return { cls: 'unread', text: '已完成，未查看' };
   return { cls: 'idle', text: '空闲' };
@@ -721,6 +726,9 @@ function SessionCardBody({
     const pin = target.accountPin === 'pin' ? ' · 固定' : target.accountPin === 'once' ? ' · 单次' : '';
     facts.push({ key: 'account', label: '账号', value: `${target.account}${pin}` });
   }
+  if (target.kind === 'session' && target.persistent && target.persistent > 0) {
+    facts.push({ key: 'persistent', label: '常驻后台', value: `${target.persistent} 个任务` });
+  }
 
   let staggerIdx = 0;
   const staggerProps = () => (stagger ? { className: 'cz-scard__stagger', style: { '--stagger': staggerIdx++ } as CSSProperties } : {});
@@ -734,6 +742,9 @@ function SessionCardBody({
           <span className="cz-scard__status">
             <span className={`cz-scard__dot cz-scard__dot--${status.cls}`} />
             <span>{status.text}</span>
+            {target.kind === 'session' && target.plan && (
+              <span className="cz-scard__plan">{PLAN_STATUS_TEXT[target.plan.status]}</span>
+            )}
           </span>
           {pin && <span className={`cz-scard__pin${target.pinned === 'manual' ? ' is-manual' : ''}`}>{pin}</span>}
         </div>

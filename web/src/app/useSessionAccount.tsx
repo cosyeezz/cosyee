@@ -163,7 +163,7 @@ export function useSessionAccount({ accounts, current, view, running, pricing, m
     const isCurrent = s.id === curId;
     const from = s.account ?? activeId;
     const ctx = isCurrent ? contextTokens ?? null : null;
-    const sRunning = isCurrent ? running : s.dot === 'running';
+    const sRunning = isCurrent ? running : s.dot === 'running' || s.dot === 'waiting';
     dialogNode = (
       <SwitchAccountDialog
         from={from ? { id: from, label: labelOf(from) } : null}

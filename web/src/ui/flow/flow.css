@@ -112,13 +112,16 @@
 .cz-flow__zoom.is-shown { opacity: 1; visibility: visible; pointer-events: auto; transition-delay: 0s; }
 .cz-flow__zoom:hover { background: var(--bg-hover); color: var(--text); }
 :root[data-motion="reduce"] .cz-flow__zoom { transition: none; }
-/* 从上下文面板（花费图）跳过来：这一轮的用户消息短暂描一圈强调色 */
-.cz-flow__item.is-flash .cz-flow__bubble { animation: cz-flow-flash 1400ms var(--ease-out); }
+/* 从上下文面板（花费图）跳过来：这一轮的用户消息短暂描一圈强调色；计划定位跳到工具行同样高亮 */
+.cz-flow__item.is-flash .cz-flow__bubble,
+.cz-flow__tool.is-flash { animation: cz-flow-flash 1400ms var(--ease-out); }
+.cz-flow__tool.is-flash { border-radius: var(--r-sm); }
 @keyframes cz-flow-flash {
   0%, 40% { box-shadow: 0 0 0 2px var(--accent); }
   100% { box-shadow: 0 0 0 2px transparent; }
 }
-:root[data-motion="reduce"] .cz-flow__item.is-flash .cz-flow__bubble { animation: none; background: var(--focus-fill); }
+:root[data-motion="reduce"] .cz-flow__item.is-flash .cz-flow__bubble,
+:root[data-motion="reduce"] .cz-flow__tool.is-flash { animation: none; background: var(--focus-fill); }
 
 /* ---------- 用户消息 ---------- */
 .cz-flow__user {
@@ -396,8 +399,46 @@
    尾部按钮占满路径右边的剩余空间（点空白处展开 / 收起），失败徽标靠右 */
 .cz-flow__row-split { display: flex; align-items: stretch; min-width: 0; }
 .cz-flow__row-split > .cz-flow__row-btn { width: auto; flex: none; }
+.cz-flow__row-split > .cz-flow__row-btn--grow { flex: 1 1 auto; min-width: 0; }
 .cz-flow__row-btn--lead { padding-right: var(--sp-1); }
 .cz-flow__row-split > .cz-flow__row-btn--tail { flex: 1 0 var(--sp-4); justify-content: flex-end; padding-left: var(--sp-2); }
+.cz-flow__row-split--handoff { align-items: center; flex-wrap: wrap; column-gap: var(--sp-2); }
+/* 窄时整段换到下一行（靠右），标题省略，「打开」始终可见 */
+.cz-flow__plan-handoff {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+}
+.cz-flow__plan-handoff-label { flex: none; }
+.cz-flow__plan-handoff-title {
+  min-width: 0;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-2);
+}
+.cz-flow__plan-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: var(--r-pill);
+}
+.cz-flow__plan-dot--running { background: var(--dot-running); }
+.cz-flow__plan-dot--waiting {
+  background: transparent;
+  border: 1.5px solid var(--dot-running);
+  box-sizing: border-box;
+}
+.cz-flow__plan-dot--unread { background: var(--dot-unread); }
+.cz-flow__plan-dot--attention { background: var(--dot-attention); }
+.cz-flow__plan-open { flex: none; font-size: var(--fs-xs); }
 .cz-flow__tool-name { font-family: var(--font-mono); }
 .cz-flow__tool-path {
   flex: 0 1 auto;

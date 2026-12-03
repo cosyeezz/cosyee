@@ -2,11 +2,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { appendHandoff, HANDOFF_BLOCK, planHandoffMessage, stripHandoff, type PendingPrompt } from '@cosyee/shared';
-import { Manager } from './claude/manager.js';
+import { appendHandoff, HANDOFF_BLOCK, planHandoffMessage, stripHandoff, type PendingPrompt, type ServerMsg } from '@cosyee/shared';
+import { Manager, type PlanStore } from './claude/manager.js';
+import { Pins } from './pins.js';
+import { Sessions } from './sessions.js';
 import { stripAdded } from './transcript.js';
 import { DotState } from './state.js';
-import { StateStore } from './workspaces.js';
+import { StateStore, type PlanOrigin, type PlanRecord } from './workspaces.js';
 
 const SID = '11111111-1111-4111-8111-111111111111';
 
@@ -92,5 +94,229 @@ describe('Manager.planHandoff', () => {
     const b = setup([{ kind: 'plan', id: 'p1', at: 1, plan: '  ' }]);
     await expect(b.m.planHandoff(SID, 'p1')).rejects.toMatchObject({ status: 400 });
     expect(b.sent).toHaveLength(0);
+  });
+});
+
+function createPlanStore(): { store: PlanStore; plans: Map<string, PlanRecord[]>; origins: Map<string, PlanOrigin> } {
+  const plans = new Map<string, PlanRecord[]>();
+  const origins = new Map<string, PlanOrigin>();
+  const store: PlanStore = {
+    upsert(sessionId, rec) {
+      const list = plans.get(sessionId) ?? [];
+      const idx = list.findIndex((r) => r.promptId === rec.promptId);
+      if (idx >= 0) list[idx] = { ...rec };
+      else list.push({ ...rec });
+      plans.set(sessionId, list);
+    },
+    get(sessionId, promptId) {
+      return plans.get(sessionId)?.find((r) => r.promptId === promptId);
+    },
+    setOrigin(newId, origin) {
+      origins.set(newId, { ...origin });
+    },
+    forget(sessionId) {
+      plans.delete(sessionId);
+      origins.delete(sessionId);
+    },
+  };
+  return { store, plans, origins };
+}
+
+describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
+  let dir: string;
+  let now = 10_000;
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-plan-mgr-'));
+    now = 10_000;
+  });
+  afterEach(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  function setupFull(initialPrompts: PendingPrompt[] = []) {
+    const stateStore = new StateStore(path.join(dir, 'state.json'));
+    const dots = new DotState(stateStore);
+    const pins = new Pins(stateStore, { now: () => now, hasStatus: (id) => dots.dot(id) !== null });
+    const planMem = createPlanStore();
+    const broadcasts: ServerMsg[] = [];
+    const client = { send: (msg: ServerMsg) => broadcasts.push(msg) };
+    const m = new Manager({
+      dots,
+      pins,
+      plans: planMem.store,
+      now: () => now,
+      sessions: { findCwd: async () => dir, locate: async () => ({ file: path.join(dir, 's.jsonl') }) } as any,
+    } as any);
+    m.addClient(client);
+    const anyM = m as any;
+    let prompts = initialPrompts.slice();
+    const fake = {
+      sessionId: SID,
+      cwd: dir,
+      accountId: 'acc1',
+      status: 'running',
+      alive: true,
+      interrupted: 0,
+      config: { model: 'opus', effort: 'high', permissionMode: 'plan' },
+      promptItems: () => prompts,
+      queueItems: () => [] as any[],
+      snapshot: () => ({ events: [] as any[], status: 'running' as const }),
+      reply(pid: string) {
+        const idx = prompts.findIndex((p) => p.id === pid);
+        if (idx < 0) return false;
+        prompts = prompts.filter((p) => p.id !== pid);
+        // 模拟真实 runner.reply 同步触发 onPrompts
+        anyM.emitPrompts(SID, prompts);
+        return true;
+      },
+      interrupt() {
+        fake.interrupted++;
+        prompts = [];
+        anyM.emitPrompts(SID, prompts);
+      },
+    };
+    anyM.runners.set(SID, fake);
+    anyM.cwdOf.set(SID, dir);
+    const sent: any[] = [];
+    anyM.sendInternal = (...a: any[]) => sent.push(a);
+    return { m, anyM, fake, dots, pins, planMem, broadcasts, client, sent, setPrompts: (next: PendingPrompt[]) => { prompts = next; } };
+  }
+
+  it('四种计划结局：pending → approved / revise→dropped / 消失→dropped；重启后首次 emit 不误判消失；forgetSession 清理', () => {
+    const { m, anyM, planMem, client } = setupFull();
+    const p1: PendingPrompt = { kind: 'plan', id: 'req_1', toolUseId: 'tu_1', at: 1, plan: '# P1' };
+    const p2: PendingPrompt = { kind: 'plan', id: 'req_2', toolUseId: 'tu_2', at: 2, plan: '# P2' };
+    const p3: PendingPrompt = { kind: 'plan', id: 'req_3', toolUseId: 'tu_3', at: 3, plan: '# P3' };
+
+    // 1. 首次出现 plan → pending
+    anyM.emitPrompts(SID, [p1]);
+    expect(planMem.store.get(SID, 'req_1')).toEqual({ promptId: 'req_1', toolUseId: 'tu_1', status: 'pending', at: 10_000 });
+
+    // 2. approve → approved（同步 emitPrompts 空列表不会误覆盖为 dropped）
+    now = 11_000;
+    anyM.runners.get(SID).promptItems = () => [p1];
+    m.handle(client, { t: 'prompt.reply', sessionId: SID, id: 'req_1', reply: { kind: 'approve' } });
+    expect(planMem.store.get(SID, 'req_1')?.status).toBe('approved');
+
+    // 3. revise → dropped
+    now = 12_000;
+    anyM.emitPrompts(SID, [p2]);
+    expect(planMem.store.get(SID, 'req_2')?.status).toBe('pending');
+    now = 13_000;
+    anyM.runners.get(SID).promptItems = () => [p2];
+    m.handle(client, { t: 'prompt.reply', sessionId: SID, id: 'req_2', reply: { kind: 'revise', feedback: '改一下' } });
+    expect(planMem.store.get(SID, 'req_2')?.status).toBe('dropped');
+
+    // 4. 未经回复直接消失 → dropped
+    now = 14_000;
+    anyM.emitPrompts(SID, [p3]);
+    expect(planMem.store.get(SID, 'req_3')?.status).toBe('pending');
+    now = 15_000;
+    anyM.emitPrompts(SID, []);
+    expect(planMem.store.get(SID, 'req_3')?.status).toBe('dropped');
+
+    // 5. 模拟服务重启（清空 lastPlanIds）：已有 pending 记录在首次空 emit 时不会被判 dropped
+    planMem.store.upsert(SID, { promptId: 'req_restart', toolUseId: 'tu_r', status: 'pending', at: 16_000 });
+    anyM.lastPlanIds.clear();
+    anyM.emitPrompts(SID, []);
+    expect(planMem.store.get(SID, 'req_restart')?.status).toBe('pending');
+
+    // 6. forgetSession 清空 plans
+    m.forgetSession(SID);
+    expect(planMem.plans.has(SID)).toBe(false);
+  });
+
+  it('planHandoff：写 handoff+planOrigins、清 inflight、不出蓝点、移出自动置顶、新会话 autoPin', async () => {
+    const planPrompt: PendingPrompt = { kind: 'plan', id: 'req_h', toolUseId: 'tu_plan_h', at: 1, plan: '# 计划内容' };
+    const { m, anyM, fake, dots, pins, planMem, broadcasts } = setupFull([planPrompt]);
+
+    // 原会话执行中 + 橙点 → 自动置顶，且有 inflight
+    dots.setRunning(SID, true);
+    dots.markInflight(SID, dir, 'waiting-user');
+    anyM.emitPrompts(SID, [planPrompt]);
+    expect(dots.dot(SID)).toBe('attention');
+    expect(pins.kind(SID)).toBe('auto');
+
+    broadcasts.length = 0;
+    const { sessionId: newId } = await m.planHandoff(SID, 'req_h');
+
+    // 计划记录与来源
+    expect(planMem.store.get(SID, 'req_h')).toMatchObject({
+      promptId: 'req_h',
+      toolUseId: 'tu_plan_h',
+      status: 'handoff',
+      handoffTo: newId,
+    });
+    expect(planMem.origins.get(newId)).toEqual({ sessionId: SID, toolUseId: 'tu_plan_h' });
+
+    // 清 inflight；原会话移出自动置顶；新会话自动置顶；广播侧栏与列表刷新
+    expect(dots.getInflight(SID)).toBeNull();
+    expect(pins.kind(SID)).toBeNull();
+    expect(pins.kind(newId)).toBe('auto');
+    expect(broadcasts.some((b) => b.t === 'sidebar.changed')).toBe(true);
+    expect(broadcasts.some((b) => b.t === 'sessions.changed')).toBe(true);
+
+    // 模拟原会话中断后的回合结束（无订阅者）：不出现蓝点，也不重新自动置顶
+    dots.setRunning(SID, false);
+    anyM.onRunnerTurnEnd(SID, fake, dir, { ok: false, interrupted: true, compactedInTurn: false, compactRequestedInTurn: false });
+    expect(dots.dot(SID)).toBeNull();
+    expect(pins.kind(SID)).toBeNull();
+    pins.dispose();
+  });
+
+  it('planHandoff：原会话为手动置顶时保留手动置顶', async () => {
+    const planPrompt: PendingPrompt = { kind: 'plan', id: 'req_m', toolUseId: 'tu_m', at: 1, plan: '# 计划' };
+    const { m, anyM, dots, pins } = setupFull([planPrompt]);
+    pins.pin(SID, dir);
+    dots.setRunning(SID, true);
+    anyM.emitPrompts(SID, [planPrompt]);
+    expect(pins.kind(SID)).toBe('manual');
+
+    await m.planHandoff(SID, 'req_m');
+    expect(pins.kind(SID)).toBe('manual');
+    pins.dispose();
+  });
+
+  it('Sessions.placeholder 透出 plan / planHandoffs / planFrom / persistent，为空时不带字段', () => {
+    const stateStore = new StateStore(path.join(dir, 'state-sess.json'));
+    const dots = new DotState(stateStore);
+    const sessions = new Sessions(dots, {
+      isDeleted: () => false,
+      pinKind: () => null,
+      planOf: (id) =>
+        id === SID
+          ? {
+              plan: { status: 'handoff', toolUseId: 'tu_1', handoffTo: '22222222-2222-4222-8222-222222222222', at: 100 },
+              planHandoffs: [{ toolUseId: 'tu_1', to: '22222222-2222-4222-8222-222222222222' }],
+            }
+          : null,
+      persistentOf: (id) => (id === SID ? 2 : 0),
+    });
+
+    const withPlan = sessions.placeholder(SID, dir)!;
+    expect(withPlan.plan).toEqual({ status: 'handoff', toolUseId: 'tu_1', handoffTo: '22222222-2222-4222-8222-222222222222', at: 100 });
+    expect(withPlan.planHandoffs).toEqual([{ toolUseId: 'tu_1', to: '22222222-2222-4222-8222-222222222222' }]);
+    expect(withPlan.planFrom).toBeUndefined();
+    expect(withPlan.persistent).toBe(2);
+
+    const other = sessions.placeholder('22222222-2222-4222-8222-222222222222', dir)!;
+    expect('plan' in other).toBe(false);
+    expect('planHandoffs' in other).toBe(false);
+    expect('planFrom' in other).toBe(false);
+    expect('persistent' in other).toBe(false);
+  });
+
+  it('订阅快照在 waiting 有值时补发 t:"waiting"', async () => {
+    const { anyM, pins } = setupFull();
+    const detail = { delegates: 2, awaited: 1, queued: 0 };
+    anyM.waitingOf.set(SID, detail);
+
+    const received: ServerMsg[] = [];
+    const subClient = { send: (msg: ServerMsg) => received.push(msg) };
+    await anyM.subscribe(subClient, SID);
+
+    expect(received).toContainEqual({ t: 'status', sessionId: SID, status: 'running' });
+    expect(received).toContainEqual({ t: 'waiting', sessionId: SID, waiting: detail });
+    pins.dispose();
   });
 });

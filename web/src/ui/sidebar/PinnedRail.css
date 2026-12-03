@@ -142,8 +142,21 @@
 }
 .cz-prail__dot { width: 7px; height: 7px; border-radius: 50%; }
 .cz-prail__dot--running { background: var(--dot-running); }
+.cz-prail__dot--waiting {
+  background: transparent;
+  border: 1.5px solid var(--dot-running);
+  box-sizing: border-box;
+  animation: cz-prail-dot-waiting 2.2s ease-in-out infinite;
+}
 .cz-prail__dot--unread { background: var(--dot-unread); }
 .cz-prail__dot--attention { background: var(--dot-attention); }
+@keyframes cz-prail-dot-waiting {
+  0%, 100% { opacity: 1; }
+  50% { opacity: .4; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cz-prail__dot--waiting { animation: none; }
+}
 .cz-prail__title {
   flex: 1 1 0;
   min-width: 0;
@@ -153,9 +166,10 @@
   transition: opacity 120ms var(--ease-out);
 }
 @container (max-width: 72px) {
-  /* 有状态点的块只留点；没状态的块顶格显示标题开头（至少两个字），不加省略号 */
+  /* 有状态点的块只留点；没状态的块顶格显示标题开头（至少两个字），不加省略号；窄宽隐藏计划标记 */
+  .cz-prail__row:not(:hover, :has(:focus-visible)) .cz-prail__plan { display: none; }
   .cz-prail__row:not(:hover, :has(:focus-visible)):has(.cz-prail__dot) .cz-prail__title { opacity: 0; }
   .cz-prail__row:not(:hover, :has(:focus-visible)) .cz-prail__title { text-overflow: clip; }
 }
 
-:root[data-motion="reduce"] :is(.cz-prail, .cz-prail__row, .cz-prail__btn, .cz-prail__title) { transition: none; animation: none; }
+:root[data-motion="reduce"] :is(.cz-prail, .cz-prail__row, .cz-prail__btn, .cz-prail__title, .cz-prail__dot--waiting) { transition: none; animation: none; }

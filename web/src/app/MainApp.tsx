@@ -39,6 +39,7 @@ import { ConversationView } from '../ui/flow/ConversationView';
 import type { SelectionSource } from '../ui/flow/SelectionToolbar';
 import { FlowSkeleton, useFlowSkeleton } from '../ui/flow/FlowSkeleton';
 import { FlowMetaContext, defaultSkillLoader, type FlowMeta } from '../ui/flow/flowContext';
+import { flashToolElement, hasToolStep } from '../ui/flow/toolJump';
 import { DelegateContext, type DelegateActions } from '../ui/flow/delegateContext';
 import { FilesContext, type FileOpenRequest, type FilesApi, type ImageOpenRequest } from '../ui/files/FileContext';
 import { isBrowserToggle } from '../ui/browser/input';
@@ -1516,6 +1517,49 @@ export function MainApp() {
     el.classList.add('is-flash');
     window.setTimeout(() => el.classList.remove('is-flash'), 1400);
   }, [narrow]);
+  // 计划互跳：定位并高亮某个 tool_use（必要时先按需加载更早历史，并触发所属轮展开）
+  const [focusTool, setFocusTool] = useState<{ id: string; seq: number } | null>(null);
+  const focusToolSeqRef = useRef(0);
+  const pendingToolJumpRef = useRef<{ sessionId: string; toolUseId: string } | null>(null);
+  const scrollAndFlashTool = useCallback((toolUseId: string) => {
+    const tryFlash = () => {
+      const flowRoot = document.querySelector<HTMLElement>('.cz-app__flow');
+      const hit = flashToolElement(toolUseId, { root: flowRoot ?? document, behavior: scrollBehavior() });
+      if (hit && narrow) setDrawer(null);
+      return hit;
+    };
+    const triggerAndFlash = () => {
+      setFocusTool({ id: toolUseId, seq: ++focusToolSeqRef.current });
+      requestAnimationFrame(() => {
+        if (!tryFlash()) requestAnimationFrame(() => tryFlash());
+      });
+    };
+    if (hasToolStep(viewTurnsRef.current, toolUseId)) {
+      triggerAndFlash();
+      return;
+    }
+    if (!view?.hasMore) return;
+    void ensureLoaded((c) => hasToolStep(c.turns, toolUseId)).then((ok) => {
+      if (!ok) return;
+      triggerAndFlash();
+    });
+  }, [narrow, view?.hasMore, ensureLoaded]);
+  const onJumpSession = useCallback((sessionId: string, toolUseId?: string) => {
+    if (selRef.current?.id === sessionId) {
+      if (toolUseId) scrollAndFlashTool(toolUseId);
+      return;
+    }
+    pendingToolJumpRef.current = toolUseId ? { sessionId, toolUseId } : null;
+    if (!jumpToSession(sessionId)) {
+      pendingToolJumpRef.current = null;
+    }
+  }, [jumpToSession, scrollAndFlashTool]);
+  useEffect(() => {
+    const pending = pendingToolJumpRef.current;
+    if (!pending || !view || view.loading || view.id !== pending.sessionId) return;
+    pendingToolJumpRef.current = null;
+    scrollAndFlashTool(pending.toolUseId);
+  }, [view?.id, view?.loading, scrollAndFlashTool]);
   const findSession = useCallback(
     (id: string) => allSessions.find((s) => s.id === id) ?? pins.find((s) => s.id === id),
     [allSessions, pins],
@@ -2068,8 +2112,13 @@ export function MainApp() {
       subagentConfig: subagents?.config ?? null,
       pricing,
       delegates: view?.delegates ?? NO_JOBS,
+      planHandoffs: current?.planHandoffs,
+      planFrom: current?.planFrom,
+      findSession,
+      onJumpSession,
+      focusTool,
     }),
-    [mcpKey, subagents?.config, pricing, view?.delegates],
+    [mcpKey, subagents?.config, pricing, view?.delegates, current?.planHandoffs, current?.planFrom, findSession, onJumpSession, focusTool],
   );
 
   // 输入框是浮在会话流上的磨砂卡片：量出它的高度，会话流底部按 --composer-h 让出位置
@@ -2482,6 +2531,7 @@ export function MainApp() {
             onTogglePin={onSidebarTogglePin}
             onDeleteSession={onSidebarDeleteSession}
             rowAccount={acctUi.rowAccount}
+            onLocateSession={onJumpSession}
             onRestoreSession={onSidebarRestoreSession}
             onPurgeSession={onSidebarPurgeSession}
             onDeleteSessions={onSidebarDeleteSessions}
@@ -2495,6 +2545,7 @@ export function MainApp() {
             cwd={selCwd}
             branch={branch}
             session={current}
+            waiting={sel && view?.id === sel.id ? view.waiting : null}
             onRename={onRename}
             terminalOpen={termPrefs.open}
             onToggleTerminal={toggleTerminal}

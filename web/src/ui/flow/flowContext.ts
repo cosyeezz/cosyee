@@ -1,7 +1,7 @@
 // 会话流里技能 / MCP 面板用到的会话级信息，经 context 传入，避免给 TurnView 加一堆 props、破坏 memo。
 // 工作目录取自 FilesContext.cwd；这里只放 MCP 服务器名与技能正文加载函数。没有 Provider 时用默认值。
 import { createContext, useContext } from 'react';
-import type { DelegateJobInfo, PriceTable, SkillContent, SubagentConfig } from '@cosyee/shared';
+import type { DelegateJobInfo, PriceTable, SessionSummary, SkillContent, SubagentConfig } from '@cosyee/shared';
 import { api } from '../../core/api';
 
 export type SkillLoader = (name: string, cwd?: string) => Promise<SkillContent>;
@@ -19,6 +19,16 @@ export interface FlowMeta {
   pricing?: PriceTable;
   /** 委派任务快照：列表行取开始 / 结束时间算耗时 */
   delegates?: readonly DelegateJobInfo[];
+  /** 当前会话转到新会话执行的计划列表（ExitPlanMode tool_use id → 执行会话 id） */
+  planHandoffs?: readonly { toolUseId: string; to: string }[];
+  /** 当前会话是执行别的会话的计划而新建的：来源会话与计划块 tool_use id */
+  planFrom?: { sessionId: string; toolUseId?: string };
+  /** 按会话 id 查摘要（用于计划互链展示标题与状态点） */
+  findSession?: (id: string) => SessionSummary | undefined;
+  /** 跳转到目标会话，可选定位并高亮某个 tool_use */
+  onJumpSession?: (sessionId: string, toolUseId?: string) => void;
+  /** 需要展开并定位的 tool_use（seq 递增触发所属轮展开） */
+  focusTool?: { id: string; seq: number } | null;
 }
 
 const EMPTY: readonly string[] = [];

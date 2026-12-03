@@ -6,6 +6,7 @@ import { Menu } from '../menus/Menu';
 import { rowAccountText, sessionRowMenu, type RowAccountMenu } from './SessionRowMenu';
 import { Icon } from '../icons/Icon';
 import { formatLastActive } from './formatTime';
+import { PlanMark } from './PlanMark';
 import { useSessionCard, useSessionCardTarget, type SessionCardTarget } from './SessionCard';
 import { displayTitle } from './sidebarUtil';
 
@@ -20,10 +21,12 @@ export interface SessionRowProps {
   onDelete: (s: SessionSummary) => void;
   /** 「切换账号」子菜单与行上账号名；不传则没有 */
   account?: RowAccountMenu;
+  /** 菜单里「定位执行会话 / 定位计划来源」：跳到会话并高亮计划工具行；不传则没有 */
+  onLocate?: (sessionId: string, toolUseId?: string) => void;
 }
 
-export const SessionRow = memo(function SessionRow({ session: s, active, now, workspaceLabel, onSelect, onTogglePin, onDelete, account }: SessionRowProps) {
-  const running = s.dot === 'running';
+export const SessionRow = memo(function SessionRow({ session: s, active, now, workspaceLabel, onSelect, onTogglePin, onDelete, account, onLocate }: SessionRowProps) {
+  const running = s.dot === 'running' || s.dot === 'waiting';
   // 标题下方的小字：工作空间（置顶区）· 账号名（并行模式，或会话单独指定了账号 / 正在切换时）
   const sub = [workspaceLabel, rowAccountText(s, account)].filter(Boolean).join(' · ');
   const [menu, setMenu] = useState<{ at?: { x: number; y: number } } | null>(null);
@@ -49,8 +52,10 @@ export const SessionRow = memo(function SessionRow({ session: s, active, now, wo
     accountPin: account?.parallel ? null : s.accountPin ?? null,
     config: s.config,
     lastModel: s.lastModel,
+    plan: s.plan,
+    persistent: s.persistent,
     workspaceLabel,
-  }), [s.id, s.cwd, s.title, s.lastActiveAt, s.dot, s.pinned, s.account, s.accountPin, account, s.config, s.lastModel, workspaceLabel]);
+  }), [s.id, s.cwd, s.title, s.lastActiveAt, s.dot, s.pinned, s.account, s.accountPin, account, s.config, s.lastModel, s.plan, s.persistent, workspaceLabel]);
   // 菜单开着时不弹悬浮卡，免得盖住菜单
   const cardProps = useSessionCardTarget(menu ? null : target);
 
@@ -77,10 +82,20 @@ export const SessionRow = memo(function SessionRow({ session: s, active, now, wo
         <span className="cz-sidebar__dot-slot">
           {s.dot && <span className={`cz-sidebar__dot cz-sidebar__dot--${s.dot}`} />}
         </span>
+        {s.plan && <PlanMark status={s.plan.status} className="cz-sidebar__plan" />}
         <span className="cz-sidebar__row-body">
           <span className="cz-sidebar__row-title">{displayTitle(s.title)}</span>
           {sub && <span className="cz-sidebar__row-sub">{sub}</span>}
         </span>
+        {s.persistent && s.persistent > 0 ? (
+          <span
+            className="cz-sidebar__persistent"
+            title={`有 ${s.persistent} 个常驻后台任务`}
+            aria-label={`有 ${s.persistent} 个常驻后台任务`}
+          >
+            <Icon name="terminal" size={12} />
+          </span>
+        ) : null}
         <span className="cz-sidebar__row-time">{formatLastActive(s.lastActiveAt, now)}</span>
       </button>
       {/* 移过操作按钮是去卡片的必经之路，只在按下时关卡片 */}
@@ -119,6 +134,7 @@ export const SessionRow = memo(function SessionRow({ session: s, active, now, wo
             onArmDelete: () => setArmDelete(true),
             onTogglePin: () => onTogglePin(s),
             onDelete: () => onDelete(s),
+            onLocate,
           })}
         />
       )}

@@ -3,13 +3,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { appendHandoff, HANDOFF_BLOCK } from '@cosyee/shared';
+import { appendHandoff, HANDOFF_BLOCK, type WaitingDetail } from '@cosyee/shared';
 import { BUILTIN_AGENTS } from './delegate/agents.js';
 import type { DelegateBackend } from './delegate/backend.js';
 import { CosyeeMcp, DELEGATE_TOOL_NAMES, NATIVE_SUBAGENT_TOOLS } from './delegate/mcp.js';
 import { DelegateJobs } from './delegate/jobs.js';
 import { removePrivateSettings, writePrivateSettings } from './claude/bin.js';
-import { PATH_PROMPT, Runner, buildArgs, cliPermissionMode, delegatePrompt, isDenied, validateConfig } from './claude/runner.js';
+import { PATH_PROMPT, Runner, type RunnerStopInfo, type TurnEndInfo, buildArgs, cliPermissionMode, delegatePrompt, isDenied, validateConfig } from './claude/runner.js';
 
 type Json = Record<string, any>;
 
@@ -22,6 +22,11 @@ function make(timings: Record<string, number> = {}, expandText?: (text: string) 
     phases: [] as { phase: string; toolUseId?: string }[],
     events: [] as any[],
     turnEnds: 0,
+    turnEndInfos: [] as (TurnEndInfo | undefined)[],
+    turnOks: 0,
+    stopped: [] as RunnerStopInfo[],
+    waiting: [] as (WaitingDetail | null)[],
+    persistent: [] as number[],
     exits: 0,
     settings: [] as any[],
     queues: [] as any[][],
@@ -42,7 +47,14 @@ function make(timings: Record<string, number> = {}, expandText?: (text: string) 
       onSettings: (a) => log.settings.push(a),
       onQueue: (items) => log.queues.push(items),
       onPrompts: (items) => log.prompts.push(items),
-      onTurnEnd: () => log.turnEnds++,
+      onWaiting: (w) => log.waiting.push(w),
+      onPersistentTasks: (n) => log.persistent.push(n),
+      onStopped: (info) => log.stopped.push(info),
+      onTurnOk: () => log.turnOks++,
+      onTurnEnd: (info) => {
+        log.turnEnds++;
+        log.turnEndInfos.push(info);
+      },
       onExit: () => log.exits++,
     },
   });
@@ -1657,5 +1669,154 @@ describe('执行阶段上报 (onPhase)', () => {
       { phase: 'tool-running', toolUseId: 'tu_plan' },
       { phase: 'tool-boundary' },
     ]);
+  });
+});
+
+describe('limbo waiting 明细、常驻任务与缺陷修复 (a)(b)', () => {
+  it('limbo 时触发 onWaiting 明细并去重，变化时更新，续轮 / 收尾时清 null', async () => {
+    vi.useFakeTimers();
+    const { r, anyR, log, writes } = make({ limboQuietMs: 1000, limboBusyMs: 5000 });
+    let jobs = [
+      { state: 'running', background: true },
+      { state: 'resuming', background: true },
+      { state: 'done', background: true },
+      { state: 'running', background: false },
+    ];
+    anyR.delegateJobs = {
+      hasBackground: () => jobs.some((j) => (j.state === 'running' || j.state === 'resuming') && j.background),
+      list: () => jobs,
+    };
+
+    r.handleMessage(init);
+    r.handleMessage({ type: 'system', subtype: 'task_started', task_id: 't1', task_type: 'local_agent' });
+    expect(r.waitingDetail()).toBeNull();
+    expect(log.waiting).toEqual([]);
+
+    // 进入 limbo：2 个运行中后台委派 + 1 个 awaited 子代理
+    r.handleMessage(result);
+    expect(r.waitingDetail()).toEqual({ delegates: 2, awaited: 1, queued: 0 });
+    expect(log.waiting).toEqual([{ delegates: 2, awaited: 1, queued: 0 }]);
+
+    // 注入通知：queued 变为 1
+    r.inject('done', cfg);
+    await vi.advanceTimersByTimeAsync(0);
+    const inj = writes.find((w) => w.type === 'user' && w.message?.content?.[0]?.text === 'done')!;
+    expect(log.waiting).toEqual([
+      { delegates: 2, awaited: 1, queued: 0 },
+      { delegates: 2, awaited: 1, queued: 1 },
+    ]);
+
+    // awaited 清零：awaited 变为 0（仍有委派与注入，不收尾）
+    r.handleMessage({ type: 'system', subtype: 'task_notification', task_id: 't1' });
+    expect(log.waiting[log.waiting.length - 1]).toEqual({ delegates: 2, awaited: 0, queued: 1 });
+
+    // CLI 消费注入通知并开始续轮 → 退出 limbo，onWaiting(null)
+    r.handleMessage(echo(inj.uuid));
+    r.handleMessage(asst);
+    expect(r.waitingDetail()).toBeNull();
+    expect(log.waiting[log.waiting.length - 1]).toBeNull();
+
+    // 续轮 result 时只剩 1 个委派 → 再次进入 limbo；委派数不变时 armLimbo 轮询去重不重复发
+    jobs = [{ state: 'running', background: true }];
+    r.handleMessage(result);
+    const countAfterEnter = log.waiting.length;
+    expect(log.waiting[countAfterEnter - 1]).toEqual({ delegates: 1, awaited: 0, queued: 0 });
+    vi.advanceTimersByTime(1000);
+    expect(log.waiting.length).toBe(countAfterEnter); // 相同值去重
+
+    // 委派全部结束 → 下一次轮询 finishTurn → onWaiting(null)
+    jobs = [];
+    vi.advanceTimersByTime(1000);
+    expect(r.status).toBe('idle');
+    expect(log.waiting[log.waiting.length - 1]).toBeNull();
+  });
+
+  it('常驻任务触发 onPersistentTasks，但不阻塞 result 收尾', () => {
+    const { r, log } = make();
+    r.handleMessage(init);
+    r.handleMessage({
+      type: 'assistant',
+      message: { content: [{ type: 'tool_use', id: 'tu_dev', name: 'Bash', input: { command: 'npm run dev' } }] },
+    });
+    r.handleMessage({ type: 'system', subtype: 'task_started', task_id: 'dev1', task_type: 'local_bash', tool_use_id: 'tu_dev' });
+    expect(log.persistent).toEqual([1]);
+
+    r.handleMessage(result);
+    expect(r.status).toBe('idle');
+    expect(log.waiting).toEqual([]);
+
+    r.handleMessage({ type: 'system', subtype: 'task_notification', task_id: 'dev1' });
+    expect(log.persistent).toEqual([1, 0]);
+  });
+
+  it('缺陷(a)：limbo 中 awaited 清零后经 500ms grace 收尾，不等 limboQuietMs', () => {
+    vi.useFakeTimers();
+    const { r, log } = make({ limboQuietMs: 20_000, limboBusyMs: 60_000, limboGraceMs: 500 });
+    r.handleMessage(init);
+    r.handleMessage({ type: 'system', subtype: 'task_started', task_id: 'a1', task_type: 'local_agent' });
+    r.handleMessage(result);
+    expect(r.status).toBe('running');
+    expect(r.waitingDetail()).toEqual({ delegates: 0, awaited: 1, queued: 0 });
+
+    // awaited 任务结束，清零
+    r.handleMessage({ type: 'system', subtype: 'task_notification', task_id: 'a1' });
+    vi.advanceTimersByTime(499);
+    expect(r.status).toBe('running');
+    expect(log.turnEnds).toBe(0);
+
+    // 满 500ms 仍无续轮 → 收尾
+    vi.advanceTimersByTime(1);
+    expect(r.status).toBe('idle');
+    expect(log.turnEnds).toBe(1);
+    expect(r.waitingDetail()).toBeNull();
+    expect(log.waiting[log.waiting.length - 1]).toBeNull();
+  });
+
+  it('缺陷(a)：500ms grace 期间 CLI 自动续轮则取消收尾', () => {
+    vi.useFakeTimers();
+    const { r, log } = make({ limboQuietMs: 20_000, limboBusyMs: 60_000, limboGraceMs: 500 });
+    r.handleMessage(init);
+    r.handleMessage({ type: 'system', subtype: 'task_started', task_id: 'a1', task_type: 'local_agent' });
+    r.handleMessage(result);
+    r.handleMessage({ type: 'system', subtype: 'task_notification', task_id: 'a1' });
+
+    vi.advanceTimersByTime(200);
+    r.handleMessage(asst); // CLI 续轮
+    vi.advanceTimersByTime(1000);
+    expect(r.status).toBe('running');
+    expect(log.turnEnds).toBe(0);
+
+    r.handleMessage(result);
+    expect(r.status).toBe('idle');
+    expect(log.turnEnds).toBe(1);
+  });
+
+  it('缺陷(b)：limbo 中已收到成功 result 后进程崩溃退出：turnInfo.ok=true、不触发 onStopped、状态仍 exited', () => {
+    const { r, anyR, log } = make();
+    anyR.delegateJobs = {
+      hasBackground: () => true,
+      list: () => [{ state: 'running', background: true }],
+    };
+    r.handleMessage(init);
+    r.handleMessage(result); // 成功 result 进入 limbo
+    expect(r.status).toBe('running');
+
+    anyR.onClose(1); // 进程异常退出
+    expect(r.status).toBe('exited');
+    expect(log.turnEnds).toBe(1);
+    expect(log.turnEndInfos[0]?.ok).toBe(true);
+    expect(log.stopped).toEqual([]);
+    expect(log.turnOks).toBe(1);
+    expect(log.waiting[log.waiting.length - 1]).toBeNull();
+  });
+
+  it('缺陷(b)对照：未收到成功 result 时进程崩溃仍按 processExit 触发 onStopped', () => {
+    const { r, anyR, log } = make();
+    r.handleMessage(init);
+    anyR.onClose(1);
+    expect(r.status).toBe('exited');
+    expect(log.turnEndInfos[0]?.ok).toBe(false);
+    expect(log.stopped).toHaveLength(1);
+    expect(log.turnOks).toBe(0);
   });
 });

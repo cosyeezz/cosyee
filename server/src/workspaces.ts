@@ -1,11 +1,24 @@
 // 工作空间列表与持久化：~/.cosyee/state.json = { workspaces, current, unread }，原子写。
 import fs from 'node:fs';
 import path from 'node:path';
-import { isLockedTool, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, DEFAULT_VIDEO_SETTINGS, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SUBAGENT_MODES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountMode, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type ModelAlias, type ReplyMap, type SessionConfig, type SkillMode, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentTypeOverrides, type ToolProfile, type VideoSettings, type Workspace } from '@cosyee/shared';
+import { isLockedTool, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, DEFAULT_VIDEO_SETTINGS, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SUBAGENT_MODES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountMode, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type ModelAlias, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentTypeOverrides, type ToolProfile, type VideoSettings, type Workspace } from '@cosyee/shared';
 import { readApiConfig } from './accounts/api-config.js';
 import { cosyeeHome, isSafeId, normalizeDir, pathKey } from './paths.js';
 import { sanitizeReplies } from './replies.js';
 import { ToolProfiles, type ToolProfileState } from './toolProfiles.js';
+
+export interface PlanRecord {
+  promptId: string;
+  toolUseId?: string;
+  status: PlanStatus;
+  at: number;
+  handoffTo?: string;
+}
+
+export interface PlanOrigin {
+  sessionId: string;
+  toolUseId?: string;
+}
 
 export interface PersistedState {
   workspaces: Workspace[];
@@ -97,6 +110,10 @@ export interface PersistedState {
   delegateTuning?: DelegateTuning;
   /** 各委派后端上次探测启动成本时的 CLI 版本；第一次见到某个后端时直接记下当前版本当基线 */
   delegateProbe?: Partial<Record<DelegateBackendId, DelegateProbeRecord>>;
+  /** 按会话记录的计划结局（每会话最多 20 条，总会话上限 2000 淘汰最旧） */
+  plans: Record<string, PlanRecord[]>;
+  /** 转新会话执行时，新会话 id → 来源会话与计划块 tool_use id */
+  planOrigins: Record<string, PlanOrigin>;
 }
 
 export interface StoredAccount {
@@ -534,7 +551,7 @@ function applySubagentPresetsV2(cfg: SubagentConfig): void {
 function emptyState(): PersistedState {
   const subagents = structuredClone(DEFAULT_SUBAGENTS);
   const profiles = ToolProfiles.migrate({ subagents, disabledTools: [], disabledAgents: [] });
-  return { workspaces: [], current: null, unread: {}, defaults: null, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveEnabled: true, sessionConfigs: {}, forks: {}, replies: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, mode: 'switch', sessions: {}, pins: {} }, delegateDefaultAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, speech: { ...DEFAULT_SPEECH_SETTINGS, hotwords: [] }, delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {} };
+  return { workspaces: [], current: null, unread: {}, defaults: null, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveEnabled: true, sessionConfigs: {}, forks: {}, replies: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, mode: 'switch', sessions: {}, pins: {} }, delegateDefaultAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, speech: { ...DEFAULT_SPEECH_SETTINGS, hotwords: [] }, delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {}, plans: {}, planOrigins: {} };
 }
 
 function entries(v: unknown): [string, Record<string, unknown>][] {
@@ -596,6 +613,37 @@ function sanitize(raw: unknown): PersistedState {
   for (const [id, e] of entries(o.forks)) {
     if (!isSafeId(id) || !isSafeId(e.src) || e.src === id) continue;
     s.forks[id] = { cwd: e.cwd as string, src: e.src, at: num(e.at, 0) };
+  }
+  if (o.plans && typeof o.plans === 'object' && !Array.isArray(o.plans)) {
+    for (const [sid, v] of Object.entries(o.plans as Record<string, unknown>)) {
+      if (!isSafeId(sid) || !Array.isArray(v)) continue;
+      const list: PlanRecord[] = [];
+      for (const item of v) {
+        const r = item as Record<string, unknown> | null;
+        if (!r || typeof r !== 'object') continue;
+        if (typeof r.promptId !== 'string' || !r.promptId) continue;
+        if (!PLAN_STATUSES.includes(r.status as PlanStatus)) continue;
+        const rec: PlanRecord = {
+          promptId: r.promptId,
+          status: r.status as PlanStatus,
+          at: num(r.at, 0),
+        };
+        if (typeof r.toolUseId === 'string' && r.toolUseId.length > 0) rec.toolUseId = r.toolUseId;
+        if (typeof r.handoffTo === 'string' && isSafeId(r.handoffTo)) rec.handoffTo = r.handoffTo;
+        list.push(rec);
+      }
+      if (list.length > 0) s.plans[sid] = list.slice(-20);
+    }
+  }
+  if (o.planOrigins && typeof o.planOrigins === 'object' && !Array.isArray(o.planOrigins)) {
+    for (const [newId, v] of Object.entries(o.planOrigins as Record<string, unknown>)) {
+      const e = v as Record<string, unknown> | null;
+      if (!isSafeId(newId) || !e || typeof e !== 'object') continue;
+      if (typeof e.sessionId !== 'string' || !isSafeId(e.sessionId) || e.sessionId === newId) continue;
+      const origin: PlanOrigin = { sessionId: e.sessionId };
+      if (typeof e.toolUseId === 'string' && e.toolUseId.length > 0) origin.toolUseId = e.toolUseId;
+      s.planOrigins[newId] = origin;
+    }
   }
   s.replies = sanitizeReplies(o.replies);
   if (Array.isArray(o.disabledTools)) {
@@ -911,6 +959,7 @@ function sanitize(raw: unknown): PersistedState {
 }
 
 const EFFORT_IDS: Effort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+const PLAN_STATUSES: PlanStatus[] = ['pending', 'approved', 'handoff', 'dropped'];
 const STOP_KINDS: StopKind[] = ['rate_limit', 'transient', 'fatal', 'interrupted'];
 const STOP_STATES: StopState[] = ['waiting', 'retrying', 'gave_up', 'stopped'];
 

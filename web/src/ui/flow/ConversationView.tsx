@@ -154,6 +154,7 @@ const TurnItem = memo(function TurnItem({
             attachments={p.attachments}
             onFork={forkOf?.(p)}
             forkEmpty={p.id === firstId}
+            isFirstTurn={p.id === firstId}
             replySources={replies?.[p.userId ?? p.id]}
             onJumpSource={onJumpSource}
           />

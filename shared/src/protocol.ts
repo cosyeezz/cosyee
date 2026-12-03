@@ -25,9 +25,33 @@ export interface Workspace {
 /**
  * 会话列表的状态点（优先级从高到低）：
  * attention=橙色（需要你处理：AskUserQuestion 提问 / ExitPlanMode 计划审阅等待回应），
+ * waiting=绿色空心（模型这一轮已答完，在等后台委派 / 子代理 / 排队消息），
  * running=绿色（执行中），unread=蓝色（已完成未查看），null=不显示（看过了）
  */
-export type SessionDot = 'attention' | 'running' | 'unread' | null;
+export type SessionDot = 'attention' | 'waiting' | 'running' | 'unread' | null;
+
+/** 计划结局：pending=待审批，approved=已批准执行，handoff=已转新会话执行，dropped=未执行（被改 / 被丢弃） */
+export type PlanStatus = 'pending' | 'approved' | 'handoff' | 'dropped';
+
+/** 会话最近一次计划的摘要（记录在 state.json，不扫描会话记录） */
+export interface PlanBrief {
+  status: PlanStatus;
+  /** ExitPlanMode 的 tool_use id，用于定位计划块 */
+  toolUseId?: string;
+  /** status=handoff 时，执行计划的新会话 id */
+  handoffTo?: string;
+  at: number;
+}
+
+/** 运行中但在等后台时的明细（模型这一轮已答完）；不在等时为 null */
+export interface WaitingDetail {
+  /** 还在跑的后台委派数 */
+  delegates: number;
+  /** 要等的后台子代理 / 任务数 */
+  awaited: number;
+  /** 排队 / 已注入待处理的消息数 */
+  queued: number;
+}
 
 /**
  * 置顶来源：manual=用户手动置顶（一直保留到取消）；
@@ -54,6 +78,14 @@ export interface SessionSummary {
   config?: SessionConfig;
   /** 没有 config 记录时，从会话记录里最后一条 assistant 消息推断出的模型（原始 id，如 claude-sonnet-5-5-20260101；前端用 canonicalModel 归一） */
   lastModel?: string;
+  /** 这个会话最近一次生成的计划；没生成过计划不带 */
+  plan?: PlanBrief;
+  /** 这个会话里转到新会话执行的计划（按 ExitPlanMode 的 tool_use id 对应执行会话）；没有不带 */
+  planHandoffs?: { toolUseId: string; to: string }[];
+  /** 这个会话是执行别的会话的计划而新建的：来源会话与计划块 tool_use id */
+  planFrom?: { sessionId: string; toolUseId?: string };
+  /** 正在跑的常驻后台任务数（不卡住一轮）；0 不带 */
+  persistent?: number;
 }
 
 /**
@@ -2473,6 +2505,8 @@ export type ServerMsg =
    */
   | { t: 'replay'; sessionId: string; events: unknown[]; status: RunStatus }
   | { t: 'status'; sessionId: string; status: RunStatus; error?: string }
+  /** 运行中等后台的明细：变化时广播；订阅时若在等则补发一次；null=不在等 */
+  | { t: 'waiting'; sessionId: string; waiting: WaitingDetail | null }
   /** 排队消息列表（完整快照）。变化时广播；订阅时紧跟 replay 发一次（没有排队也发空数组） */
   | { t: 'queue'; sessionId: string; items: QueueItem[] }
   /**

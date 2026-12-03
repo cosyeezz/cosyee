@@ -1,5 +1,5 @@
-// 会话状态点：attention（有待回应的提问 / 计划审阅）→ 橙；running（进程或后台任务在跑）→ 绿；
-// unread（一轮结束时没人订阅且未查看）→ 蓝；其余不显示。状态点变化通过 onChange 通知（置顶据此保持 / 开始计时）。
+// 会话状态点：attention（有待回应的提问 / 计划审阅）→ 橙；waiting（本轮已答完，在等后台委派 / 子代理 / 排队）→ 绿空心；
+// running（进程或后台任务在跑）→ 绿；unread（一轮结束时没人订阅且未查看）→ 蓝；其余不显示。状态点变化通过 onChange 通知（置顶据此保持 / 开始计时）。
 import fs from 'node:fs';
 import path from 'node:path';
 import type { SessionDot } from '@cosyee/shared';
@@ -81,6 +81,8 @@ export class DotState {
   private running = new Set<string>();
   /** 有待用户回应请求（提问 / 计划审阅）的会话 */
   private attention = new Set<string>();
+  /** 本轮模型已答完、在等后台（委派 / 子代理 / 排队）的会话 */
+  private waiting = new Set<string>();
   /** 状态点变化时调用（manager 接到置顶：有状态一直置顶，状态消失后开始计时） */
   onChange: DotChangeListener | null = null;
   /** 按会话、按来源记录活跃后台任务数，不同来源互不覆盖 */
@@ -155,7 +157,18 @@ export class DotState {
   setRunning(id: string, running: boolean): boolean {
     const before = this.dot(id);
     if (running) this.running.add(id);
-    else this.running.delete(id);
+    else {
+      this.running.delete(id);
+      this.waiting.delete(id);
+    }
+    return this.settle(id, before);
+  }
+
+  /** 本轮模型已答完、正在等后台（limbo）。返回 dot 是否有变化。 */
+  setWaiting(id: string, on: boolean): boolean {
+    const before = this.dot(id);
+    if (on) this.waiting.add(id);
+    else this.waiting.delete(id);
     return this.settle(id, before);
   }
 
@@ -275,6 +288,7 @@ export class DotState {
 
   dot(id: string): SessionDot {
     if (this.attention.has(id)) return 'attention';
+    if (this.waiting.has(id) && this.isRunning(id)) return 'waiting';
     if (this.isRunning(id)) return 'running';
     if (this.store.state.unread[id]) return 'unread';
     return null;

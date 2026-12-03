@@ -251,6 +251,47 @@ describe('DotState：状态点优先级与变化回调', () => {
       ['attention', null],
     ]);
   });
+
+  it('waiting 优先级：attention > waiting(仅 isRunning) > running > unread；setRunning(false) 自动清 waiting', () => {
+    const dots = new DotState(newStore());
+    const seen: Array<[string | null, string | null]> = [];
+    dots.onChange = (_id, before, after) => seen.push([before, after]);
+
+    // 未在运行时设 waiting 不显示 waiting
+    expect(dots.setWaiting('a', true)).toBe(false);
+    expect(dots.dot('a')).toBeNull();
+    dots.markUnread('a');
+    expect(dots.dot('a')).toBe('unread');
+    dots.setWaiting('a', false);
+    dots.viewed('a');
+
+    // running → waiting → attention → waiting → running
+    expect(dots.setRunning('a', true)).toBe(true);
+    expect(dots.dot('a')).toBe('running');
+    expect(dots.setWaiting('a', true)).toBe(true);
+    expect(dots.dot('a')).toBe('waiting');
+    expect(dots.setAttention('a', true)).toBe(true);
+    expect(dots.dot('a')).toBe('attention');
+    expect(dots.setAttention('a', false)).toBe(true);
+    expect(dots.dot('a')).toBe('waiting');
+
+    // setRunning(false) 顺带清 waiting；下次再 setRunning(true) 是 running 而非残留 waiting
+    expect(dots.setRunning('a', false)).toBe(true);
+    expect(dots.dot('a')).toBeNull();
+    expect(dots.setRunning('a', true)).toBe(true);
+    expect(dots.dot('a')).toBe('running');
+
+    expect(seen).toEqual([
+      [null, 'unread'],
+      ['unread', null],
+      [null, 'running'],
+      ['running', 'waiting'],
+      ['waiting', 'attention'],
+      ['attention', 'waiting'],
+      ['waiting', null],
+      [null, 'running'],
+    ]);
+  });
 });
 
 describe('state.json 读取容错', () => {

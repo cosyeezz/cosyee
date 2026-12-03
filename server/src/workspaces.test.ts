@@ -131,4 +131,74 @@ describe('video 设置校验与持久化', () => {
     const s2 = new StateStore(file2);
     expect(s2.state.evolveEnabled).toBe(false);
   });
+
+  it('plans 与 planOrigins 校验清洗、单会话 20 条上限与软删除保留', async () => {
+    const file = path.join(tmp, 'state-plans.json');
+    const sid = '11111111-1111-4111-8111-111111111111';
+    const newId = '22222222-2222-4222-8222-222222222222';
+    const delId = '33333333-3333-4333-8333-333333333333';
+    const many = Array.from({ length: 25 }, (_, i) => ({
+      promptId: `p${i + 1}`,
+      toolUseId: `tu_${i + 1}`,
+      status: i % 2 === 0 ? 'approved' : 'dropped',
+      at: 1000 + i,
+    }));
+
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        plans: {
+          [sid]: [
+            ...many,
+            { promptId: '', status: 'pending', at: 1 }, // 空 promptId 丢弃
+            { promptId: 'bad_status', status: 'unknown', at: 2 }, // 非法状态丢弃
+            { promptId: 'h1', toolUseId: 'tu_h', status: 'handoff', at: 3000, handoffTo: newId },
+            { promptId: 'h2', status: 'handoff', at: 3001, handoffTo: '../evil' }, // 非法 handoffTo 被剥掉
+          ],
+          '../bad-sid': [{ promptId: 'x', status: 'pending', at: 1 }],
+          [delId]: [{ promptId: 'pd1', toolUseId: 'tu_d', status: 'approved', at: 500 }],
+        },
+        planOrigins: {
+          [newId]: { sessionId: sid, toolUseId: 'tu_h' },
+          [sid]: { sessionId: sid }, // 自环丢弃
+          '../evil': { sessionId: sid }, // 非法 key 丢弃
+          [delId]: { sessionId: sid, toolUseId: 'tu_d' },
+        },
+        deleted: {
+          [delId]: { cwd: '/tmp/ws', title: 'deleted', deletedAt: 999 },
+        },
+        pinned: {
+          [delId]: { cwd: '/tmp/ws', pinnedAt: 100 },
+        },
+      }),
+    );
+
+    const store = new StateStore(file);
+    // 超过 20 条保留末尾 20 条（many 25 条 + h1 + h2 = 27 条合法，保留最后 20 条）
+    expect(store.state.plans[sid]).toHaveLength(20);
+    expect(store.state.plans[sid][0]?.promptId).toBe('p8');
+    expect(store.state.plans[sid][18]).toEqual({
+      promptId: 'h1',
+      toolUseId: 'tu_h',
+      status: 'handoff',
+      at: 3000,
+      handoffTo: newId,
+    });
+    expect(store.state.plans[sid][19]).toEqual({
+      promptId: 'h2',
+      status: 'handoff',
+      at: 3001,
+    });
+    expect(store.state.plans['../bad-sid']).toBeUndefined();
+
+    // planOrigins 合法保留、自环与非法 key 丢弃
+    expect(store.state.planOrigins).toEqual({
+      [newId]: { sessionId: sid, toolUseId: 'tu_h' },
+      [delId]: { sessionId: sid, toolUseId: 'tu_d' },
+    });
+
+    // 软删除清 pinned 但不删 plans / planOrigins
+    expect(store.state.pinned[delId]).toBeUndefined();
+    expect(store.state.plans[delId]).toEqual([{ promptId: 'pd1', toolUseId: 'tu_d', status: 'approved', at: 500 }]);
+  });
 });

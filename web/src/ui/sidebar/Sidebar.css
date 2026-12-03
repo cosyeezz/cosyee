@@ -282,8 +282,44 @@
 }
 .cz-sidebar__dot { width: 7px; height: 7px; border-radius: 50%; }
 .cz-sidebar__dot--running { background: var(--dot-running); }
+.cz-sidebar__dot--waiting {
+  background: transparent;
+  border: 1.5px solid var(--dot-running);
+  box-sizing: border-box;
+  animation: cz-dot-waiting 2.2s ease-in-out infinite;
+}
 .cz-sidebar__dot--unread { background: var(--dot-unread); }
 .cz-sidebar__dot--attention { background: var(--dot-attention); }
+@keyframes cz-dot-waiting {
+  0%, 100% { opacity: 1; }
+  50% { opacity: .4; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cz-sidebar__dot--waiting { animation: none; }
+}
+:root[data-motion="reduce"] .cz-sidebar__dot--waiting { animation: none; }
+
+/* 计划标记（四态：pending 强调色 / approved 弱色 / handoff 图标+小箭头 / dropped 更淡） */
+.cz-plan-mark {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  color: var(--text-3);
+}
+.cz-plan-mark--pending { color: var(--accent); }
+.cz-plan-mark--approved { color: var(--text-3); }
+.cz-plan-mark--handoff { color: var(--text-3); }
+.cz-plan-mark--dropped { color: var(--text-3); opacity: .45; }
+.cz-plan-mark__arrow { margin-left: -2px; }
+
+/* 会话行常驻后台任务小图标 */
+.cz-sidebar__persistent {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-3);
+}
 .cz-sidebar__row-body {
   flex: 1 1 0;
   min-width: 0;

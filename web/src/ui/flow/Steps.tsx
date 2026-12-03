@@ -7,6 +7,8 @@ import { CodeBlock } from './Markdown';
 import { toolIconName } from './toolIcon';
 import { toolLabel } from '../../core/reducer/util';
 import { useFiles } from '../files/FileContext';
+import { displayTitle } from '../sidebar/sidebarUtil';
+import { useFlowMeta } from './flowContext';
 import { describeToolInput, parseAskAnswers, parseAskQuestions, planOf, planVerdict, toolContentToText, toolFilePath, toolLine, truncateText } from './format';
 import { hasThinkingText, thinkingFirstLine, thinkingTokensLabel } from './thinking';
 import './flow.css';
@@ -153,14 +155,14 @@ function AskBody({ step, output, turnActive }: { step: ToolStep; output: string;
 }
 
 /** ExitPlanMode 展开区：计划用 Markdown 渲染，结果压成一行状态 */
-function PlanBody({ step, output, turnActive }: { step: ToolStep; output: string; turnActive: boolean }) {
+function PlanBody({ step, output, turnActive, handedOff }: { step: ToolStep; output: string; turnActive: boolean; handedOff?: boolean }) {
   const plan = planOf(step.input);
-  const verdict = step.result ? planVerdict(output, !!step.result.isError) : null;
+  const verdict = step.result && !handedOff ? planVerdict(output, !!step.result.isError) : null;
   return (
     <div className="cz-flow__tool-body cz-flow__plan">
       {plan ? <Markdown text={plan} className="cz-flow__md--small" /> : <div className="cz-flow__io-empty">（空）</div>}
       <div className={`cz-flow__plan-status${verdict && !verdict.approved ? ' is-no' : ''}`}>
-        {verdict ? (verdict.approved ? '已批准' : `未批准${verdict.feedback ? `：${verdict.feedback}` : ''}`) : step.result ? '（无结果）' : turnActive ? '等待批准…' : '（无结果）'}
+        {handedOff ? '已转新会话执行' : verdict ? (verdict.approved ? '已批准' : `未批准${verdict.feedback ? `：${verdict.feedback}` : ''}`) : step.result ? '（无结果）' : turnActive ? '等待批准…' : '（无结果）'}
       </div>
     </div>
   );
@@ -168,8 +170,11 @@ function PlanBody({ step, output, turnActive }: { step: ToolStep; output: string
 
 const ToolRow = memo(function ToolRow({ step, turnActive }: { step: ToolStep; turnActive: boolean }) {
   const [open, setOpen] = useState(false);
-  const isError = !!step.result?.isError;
-  const running = !!step.streaming || (!step.result && turnActive);
+  const flowMeta = useFlowMeta();
+  const handoff = step.name === 'ExitPlanMode' ? flowMeta.planHandoffs?.find((h) => h.toolUseId === step.id) : undefined;
+  // 转新会话执行时原会话被中断，工具结果是 error，但这是转交的正常结果，不按失败显示
+  const isError = !!step.result?.isError && !handoff;
+  const running = !!step.streaming || (!step.result && turnActive && !handoff);
   const input = useMemo(() => (open ? describeToolInput(step) : null), [open, step]);
   const output = useMemo(() => (open && step.result ? toolContentToText(step.result.content) : ''), [open, step.result]);
   const files = useFiles();
@@ -180,10 +185,12 @@ const ToolRow = memo(function ToolRow({ step, turnActive }: { step: ToolStep; tu
   const pathLabel = step.summary?.startsWith(prefix) && step.summary.length > prefix.length ? step.summary.slice(prefix.length) : filePath;
   const line = toolLine(step);
   const interactive = step.name === 'AskUserQuestion' || step.name === 'ExitPlanMode';
+  const handoffTarget = handoff ? flowMeta.findSession?.(handoff.to) : undefined;
+  const handoffTitle = handoffTarget ? displayTitle(handoffTarget.title) : '执行会话';
   const toggle = () => setOpen((v) => !v);
   const icon = <Icon name={toolIconName(step.name, isError)} size={16} running={running} className="cz-flow__tool-icon" />;
   return (
-    <div className={`cz-flow__tool${open ? ' is-open' : ''}${isError ? ' is-error' : ''}`}>
+    <div className={`cz-flow__tool${open ? ' is-open' : ''}${isError ? ' is-error' : ''}`} data-tool-use-id={step.id}>
       {filePath && files ? (
         // 摘要里的文件路径单独是一个按钮（点击打开预览），行的其余部分仍是展开 / 收起按钮；两者是兄弟节点，不嵌套
         <div className="cz-flow__row-split">
@@ -204,6 +211,30 @@ const ToolRow = memo(function ToolRow({ step, turnActive }: { step: ToolStep; tu
             {isError && <span className="cz-flow__badge">失败</span>}
           </button>
         </div>
+      ) : handoff ? (
+        <div className="cz-flow__row-split cz-flow__row-split--handoff">
+          <button type="button" className="cz-flow__row-btn cz-flow__row-btn--grow" aria-expanded={open} onClick={toggle}>
+            {icon}
+            <span className="cz-flow__tool-summary" title={line}>
+              {line}
+            </span>
+            {isError && <span className="cz-flow__badge">失败</span>}
+          </button>
+          <span className="cz-flow__plan-handoff">
+            <span className="cz-flow__plan-handoff-label">已在新会话执行 →</span>
+            {handoffTarget?.dot && <span className={`cz-flow__plan-dot cz-flow__plan-dot--${handoffTarget.dot}`} />}
+            <span className="cz-flow__plan-handoff-title" title={handoffTitle}>{handoffTitle}</span>
+            {flowMeta.onJumpSession && (
+              <button
+                type="button"
+                className="ui-link cz-flow__plan-open"
+                onClick={() => flowMeta.onJumpSession!(handoff.to)}
+              >
+                打开
+              </button>
+            )}
+          </span>
+        </div>
       ) : (
         <button type="button" className="cz-flow__row-btn" aria-expanded={open} onClick={toggle}>
           {icon}
@@ -213,7 +244,7 @@ const ToolRow = memo(function ToolRow({ step, turnActive }: { step: ToolStep; tu
           {isError && <span className="cz-flow__badge">失败</span>}
         </button>
       )}
-      {open && interactive && (step.name === 'AskUserQuestion' ? <AskBody step={step} output={output} turnActive={turnActive} /> : <PlanBody step={step} output={output} turnActive={turnActive} />)}
+      {open && interactive && (step.name === 'AskUserQuestion' ? <AskBody step={step} output={output} turnActive={turnActive} /> : <PlanBody step={step} output={output} turnActive={turnActive} handedOff={!!handoff} />)}
       {open && !interactive && input && (
         <div className="cz-flow__tool-body">
           <div className="cz-flow__io-label">输入</div>

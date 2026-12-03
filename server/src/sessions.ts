@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import {
-  type CachePoint, type CostParts, type ModelTokenTotals, type PinKind, type PriceTable, type ReplyMap, type RequestUsage,
+  type CachePoint, type CostParts, type ModelTokenTotals, type PinKind, type PlanBrief, type PriceTable, type ReplyMap, type RequestUsage,
   type SessionConfig, type SessionDetail, type SessionSummary, type SessionUsage, type SubagentCost, type TokenTotals, type TokenUsageSide,
   ZERO_COST, addCost, cachePointOf, mergeTools, requestCost, uncachedCost,
 } from '@cosyee/shared';
@@ -303,6 +303,10 @@ export interface SessionFlags {
   configOf?(id: string): SessionConfig | null;
   /** 会话记下的回复关系（消息 id → 被回复的原文列表）；没有记录返回 {} */
   repliesOf?(id: string): ReplyMap;
+  /** 会话的计划摘要 / 转新会话记录 / 计划来源 */
+  planOf?(id: string): { plan?: PlanBrief; planHandoffs?: { toolUseId: string; to: string }[]; planFrom?: { sessionId: string; toolUseId?: string } } | null;
+  /** 会话正在运行的常驻后台任务数（不卡住一轮）；0 不带 */
+  persistentOf?(id: string): number;
 }
 
 export class Sessions {
@@ -505,7 +509,24 @@ export class Sessions {
       pinned: this.flags?.pinKind(id) ?? null,
       ...this.accountField(id),
       ...this.configField(id),
+      ...this.planField(id),
+      ...this.persistentField(id),
     };
+  }
+
+  private planField(id: string): Pick<SessionSummary, 'plan' | 'planHandoffs' | 'planFrom'> {
+    const info = this.flags?.planOf?.(id);
+    if (!info) return {};
+    return {
+      ...(info.plan ? { plan: info.plan } : {}),
+      ...(info.planHandoffs && info.planHandoffs.length > 0 ? { planHandoffs: info.planHandoffs } : {}),
+      ...(info.planFrom ? { planFrom: info.planFrom } : {}),
+    };
+  }
+
+  private persistentField(id: string): Pick<SessionSummary, 'persistent'> {
+    const n = this.flags?.persistentOf?.(id) ?? 0;
+    return n > 0 ? { persistent: n } : {};
   }
 
   private async summarize(id: string, cwd: string, file: string): Promise<SessionSummary | null> {
@@ -522,6 +543,8 @@ export class Sessions {
         pinned: this.flags?.pinKind(id) ?? null,
         ...this.accountField(id),
         ...this.configField(id, scan),
+        ...this.planField(id),
+        ...this.persistentField(id),
       };
     } catch {
       return null;

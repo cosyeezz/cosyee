@@ -26,7 +26,7 @@ import {
   planHandoffMessage,
   isLockedTool,
 } from '@cosyee/shared';
-import type { AppliedSettings, ClientMsg, ContextUsage, CosyeeUserEvent, DrainStateView, LedgerAccountKind, LedgerBackend, PendingPrompt, PromptReply, QueueItem, QueueMode, ReplySource, ServerMsg, SessionConfig, SkillDetail, SkillMode, SkillSaveResult, StopInfo, StopKind, VideoJobView } from '@cosyee/shared';
+import type { AppliedSettings, ClientMsg, ContextUsage, CosyeeUserEvent, DrainStateView, LedgerAccountKind, LedgerBackend, PendingPrompt, PlanStatus, PromptReply, QueueItem, QueueMode, ReplySource, ServerMsg, SessionConfig, SkillDetail, SkillMode, SkillSaveResult, StopInfo, StopKind, VideoJobView, WaitingDetail } from '@cosyee/shared';
 import { readApiConfig } from '../accounts/api-config.js';
 import { DEFAULT_ID } from '../accounts/index.js';
 import { AccountSwitchLog, type AccountSwitchLogEntry } from '../accounts/switchLog.js';
@@ -52,7 +52,7 @@ import { stripAdded } from '../transcript.js';
 import type { DotState, InflightPhase } from '../state.js';
 import { MAX_AUTO_RETRIES, RATE_LIMIT_BUFFER_MS, RATE_LIMIT_FALLBACK_MS, type StopStore, transientRetryDelay } from '../stops.js';
 import { ToolProfiles } from '../toolProfiles.js';
-import { AGENT_NAME_RE, HttpError, TOOL_NAME_RE, parseSubagents } from '../workspaces.js';
+import { AGENT_NAME_RE, HttpError, type PlanRecord, TOOL_NAME_RE, parseSubagents } from '../workspaces.js';
 import { AutoTitle } from './autotitle.js';
 import { CompactAdvisor, type CompactLimits } from './compactAdvisor.js';
 import { type Announced, PLAN_APPROVED_NOTE } from './notices.js';
@@ -115,6 +115,8 @@ export interface ManagerOptions {
   forks?: ForkStore;
   /** 回复关系（回复消息 id → 被回复原文列表）的记录；不传则不记录（旧测试） */
   replies?: ReplyStore;
+  /** 计划记录（计划结局与转新会话来源）；不传则不记录（旧测试） */
+  plans?: PlanStore;
   /** 委派执行过程的落盘；不传则不记（旧测试） */
   delegateRecord?: DelegateRecorder;
   /** 委派后端集合（claude / agy / codex）；不传则由 runner 用默认单例（旧测试） */
@@ -215,6 +217,13 @@ export interface ForkStore {
 
 export interface ReplyStore {
   record(sessionId: string, msgId: string, sources: ReplySource[]): void;
+}
+
+export interface PlanStore {
+  upsert(sessionId: string, rec: { promptId: string; toolUseId?: string; status: PlanStatus; at: number; handoffTo?: string }): void;
+  get(sessionId: string, promptId: string): PlanRecord | undefined;
+  setOrigin(newId: string, origin: { sessionId: string; toolUseId?: string }): void;
+  forget(sessionId: string): void;
 }
 
 export interface SessionConfigStore {
@@ -501,6 +510,15 @@ export class Manager {
   private readonly configs?: SessionConfigStore;
   private readonly forks?: ForkStore;
   private readonly replies?: ReplyStore;
+  private readonly plans?: PlanStore;
+  /** 各会话上次 emitPrompts 见过的 plan prompt id 集合（用于 diff 判 pending / dropped；服务重启后首次 emit 不判消失） */
+  private lastPlanIds = new Map<string, Set<string>>();
+  /** 刚执行过 planHandoff 的原会话：随后收到的中断回合结束跳过蓝点 */
+  private handoffQuiet = new Set<string>();
+  /** 当前处于 limbo 等后台时的明细（供订阅快照补发） */
+  private waitingOf = new Map<string, WaitingDetail>();
+  /** 各会话当前运行中的常驻后台任务数（dev server / watch 等） */
+  private persistentOf = new Map<string, number>();
   /** 会话最近一次 system/init 的 skills（带插件前缀），另按 cwd 存一份给探测进程（探测进程不发消息，收不到 init） */
   private initSkills = new Map<string, string[]>();
   private initSkillsByCwd = new Map<string, string[]>();
@@ -625,6 +643,7 @@ export class Manager {
     this.configs = opts.configs;
     this.forks = opts.forks;
     this.replies = opts.replies;
+    this.plans = opts.plans;
     this.delegateRecord = opts.delegateRecord;
     this.delegateBackends = opts.delegateBackends;
     this.delegateAccounts = opts.delegateAccounts;
@@ -675,6 +694,11 @@ export class Manager {
         if (this.promptStore.read(id).prompts.length > 0) this.dots.setAttention?.(id, true);
       }
     }
+  }
+
+  /** 某会话当前正在运行的常驻后台任务数（0 表示无） */
+  persistentTasks(id: string): number {
+    return this.persistentOf.get(id) ?? 0;
   }
 
   /** 某会话是否处于排空模式（全局排空或该会话单独排空） */
@@ -1290,8 +1314,41 @@ export class Manager {
   private emitPrompts(id: string, runnerItems?: PendingPrompt[]): void {
     const items = this.mergedPromptItems(id, runnerItems);
     this.emit(id, { t: 'prompts', sessionId: id, items });
+
+    let planChanged = false;
+    if (this.plans) {
+      const prev = this.lastPlanIds.get(id);
+      const cur = new Set<string>();
+      for (const p of items) {
+        if (p.kind !== 'plan') continue;
+        cur.add(p.id);
+        if (!prev?.has(p.id) && !this.plans.get(id, p.id)) {
+          this.plans.upsert(id, {
+            promptId: p.id,
+            ...(p.toolUseId ? { toolUseId: p.toolUseId } : {}),
+            status: 'pending',
+            at: this.now(),
+          });
+          planChanged = true;
+        }
+      }
+      // 服务重启后首次 emit（prev === undefined）只做加入不判消失，避免误标重启残留项
+      if (prev) {
+        for (const oldId of prev) {
+          if (cur.has(oldId)) continue;
+          const rec = this.plans.get(id, oldId);
+          if (rec && rec.status === 'pending') {
+            this.plans.upsert(id, { ...rec, status: 'dropped', at: this.now() });
+            planChanged = true;
+          }
+        }
+      }
+      this.lastPlanIds.set(id, cur);
+    }
+
     // 有待回应的提问 / 计划审阅 → 橙点（需要处理）
-    if (this.dots.setAttention?.(id, items.length > 0)) {
+    const dotChanged = this.dots.setAttention?.(id, items.length > 0) ?? false;
+    if (dotChanged || planChanged) {
       const cwd = this.cwdOf.get(id) ?? this.runners.get(id)?.cwd;
       if (cwd) this.changed(cwd);
     }
@@ -1320,6 +1377,19 @@ export class Manager {
         break;
       default:
         throw new Error('回应类型不合法');
+    }
+    // 在 runner.reply（会同步触发 emitPrompts）前先写计划结局，防止被 emitPrompts 快照 diff 误判为 dropped
+    const planTarget = this.mergedPromptItems(msg.sessionId).find((p) => p.id === msg.id);
+    if (planTarget?.kind === 'plan' && (msg.reply.kind === 'approve' || msg.reply.kind === 'revise')) {
+      const status: PlanStatus = msg.reply.kind === 'approve' ? 'approved' : 'dropped';
+      this.plans?.upsert(msg.sessionId, {
+        promptId: planTarget.id,
+        ...(planTarget.toolUseId ? { toolUseId: planTarget.toolUseId } : {}),
+        status,
+        at: this.now(),
+      });
+      const cwd = this.cwdOf.get(msg.sessionId) ?? this.runners.get(msg.sessionId)?.cwd;
+      if (cwd) this.changed(cwd);
     }
     const ok = this.runners.get(msg.sessionId)?.reply(msg.id, msg.reply) === true;
     const reqId = msg.reqId !== undefined ? { reqId: msg.reqId } : {};
@@ -1434,6 +1504,8 @@ export class Manager {
     const r = this.runners.get(id);
     const status = r ? r.status : 'idle';
     this.safeSend(client, { t: 'status', sessionId: id, status });
+    const waiting = this.waitingOf.get(id) ?? r?.waitingDetail?.() ?? null;
+    if (waiting) this.safeSend(client, { t: 'waiting', sessionId: id, waiting });
     // 停止记录快照（紧跟 status；没有记录发 null）
     this.safeSend(client, { t: 'stop', sessionId: id, info: this.stops?.get(id) ?? null });
     if (r) {
@@ -1921,7 +1993,11 @@ export class Manager {
         return;
       }
 
-      this.dots.turnFinished(id, this.hasSubscribers(id));
+      if (this.handoffQuiet.delete(id)) {
+        this.dots.viewed(id);
+      } else {
+        this.dots.turnFinished(id, this.hasSubscribers(id));
+      }
       this.pins?.touch(id);
       this.changed(cwd);
       if (!reset && runner.alive) void this.fetchContext(runner).catch(() => {});
@@ -1970,7 +2046,11 @@ export class Manager {
     }
 
     // 3. 常规收尾
-    this.dots.turnFinished(id, this.hasSubscribers(id));
+    if (this.handoffQuiet.delete(id)) {
+      this.dots.viewed(id);
+    } else {
+      this.dots.turnFinished(id, this.hasSubscribers(id));
+    }
     this.pins?.touch(id);
     this.changed(cwd);
     if (this._draining) return;
@@ -2429,6 +2509,24 @@ export class Manager {
           }
           if (dotChanged) this.changed(cwd);
         },
+        onPersistentTasks: (count) => {
+          const other = this.runners.get(id);
+          if (other && other !== runner) return;
+          const prev = this.persistentOf.get(id) ?? 0;
+          if (count === prev) return;
+          if (count > 0) this.persistentOf.set(id, count);
+          else this.persistentOf.delete(id);
+          this.changed(cwd);
+        },
+        onWaiting: (waiting) => {
+          const other = this.runners.get(id);
+          if (other && other !== runner) return;
+          if (waiting) this.waitingOf.set(id, waiting);
+          else this.waitingOf.delete(id);
+          const dotChanged = this.dots.setWaiting?.(id, !!waiting) ?? false;
+          this.emit(id, { t: 'waiting', sessionId: id, waiting });
+          if (dotChanged) this.changed(cwd);
+        },
         onTasksEmpty: () => {
           this.maybeResetRunner(id, runner, cwd);
         },
@@ -2463,9 +2561,13 @@ export class Manager {
           this.cancelMcpRetry(id);
           if (other === runner) this.runners.delete(id);
           // 进程退出后 Claude 后台子代理不再存活，清掉；delegate 由 Cosyee 托管，保留其状态
+          const hadWaiting = this.waitingOf.delete(id);
+          const hadPersistent = this.persistentOf.delete(id);
           const d1 = this.dots.setRunning(id, false);
           const d2 = this.dots.setBackground(id, 0, 'claude');
-          if (d1 || d2) this.changed(cwd);
+          const d3 = this.dots.setWaiting?.(id, false) ?? false;
+          if (hadWaiting) this.emit(id, { t: 'waiting', sessionId: id, waiting: null });
+          if (d1 || d2 || d3 || hadPersistent) this.changed(cwd);
           // 关闭期间到达的委派完成通知（含服务重启续跑完成的通知）：允许重新拉起进程投递
           void this.flushPending(id, { allowSpawn: true });
         },
@@ -3500,21 +3602,38 @@ export class Manager {
     const baseCfg = this.configs?.get(id) ?? r?.config ?? { model: 'sonnet', effort: 'medium' };
     const { permissionMode: _pm, ...base } = baseCfg;
     const config: SessionConfig = base;
+    const newId = randomUUID();
+    this.plans?.upsert(id, {
+      promptId,
+      ...(prompt.toolUseId ? { toolUseId: prompt.toolUseId } : {}),
+      status: 'handoff',
+      at: this.now(),
+      handoffTo: newId,
+    });
+    this.plans?.setOrigin(newId, {
+      sessionId: id,
+      ...(prompt.toolUseId ? { toolUseId: prompt.toolUseId } : {}),
+    });
+    this.dots.clearInflight(id);
+    const unpinned = !!this.pins && this.pins.kind(id) !== 'manual';
+    if (unpinned) this.pins!.clear(id);
     if (fromDisk) {
       this.promptStore?.removePrompt(id, promptId);
       this.emitPrompts(id);
-      if (this.dots.getInflight(id)?.phase === 'waiting-user') {
-        this.dots.clearInflight(id);
-      }
+      this.dots.viewed(id);
     } else {
+      this.handoffQuiet.add(id);
       r!.interrupt();
     }
 
-    const newId = randomUUID();
     const srcAccountId = r?.accountId ?? this.accounts?.resolve?.(id)?.id ?? null;
     if (this.accounts && srcAccountId) this.accounts.bind(newId, srcAccountId);
     const text = planHandoffMessage({ plan, planFilePath: prompt.planFilePath, transcript });
     this.sendInternal(newId, cwd, text, config, { isNew: true, msgId: randomUUID() });
+    this.cwdOf.set(newId, cwd);
+    const autoPinned = this.pins?.autoPin(newId, cwd) ?? false;
+    if (autoPinned || unpinned) this.notifySidebar();
+    this.changed(cwd);
     return { sessionId: newId, cwd };
   }
 
@@ -3544,6 +3663,12 @@ export class Manager {
     this.dots?.clearInflight(id);
     this.dots?.setBackground(id, 0, 'delegate');
     this.dots?.setAttention?.(id, false);
+    this.dots?.setWaiting?.(id, false);
+    this.waitingOf.delete(id);
+    this.persistentOf.delete(id);
+    this.lastPlanIds.delete(id);
+    this.handoffQuiet.delete(id);
+    this.plans?.forget(id);
     this.queueStore?.delete(id);
     this.promptStore?.delete(id);
     void this.delegateRecord?.deleteSession(id);

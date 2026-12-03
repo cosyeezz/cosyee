@@ -1,7 +1,7 @@
 // 会话标题区：标题（点击原地改名）+ 账号标记，下面一行是 git 分支与工作目录（点击复制；工作目录后面是
 // 内置终端开关，悬停时行尾出现「在文件管理器显示」）。
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { SessionSummary } from '@cosyee/shared';
+import type { SessionSummary, WaitingDetail } from '@cosyee/shared';
 import { Icon } from '../icons/Icon';
 import { CopyButton, PathActions } from '../files/PathActions';
 import { Badge, StatusDot } from '../kit';
@@ -16,6 +16,8 @@ export interface SessionHeaderProps {
   branch: string | null;
   /** 当前会话摘要；新会话不传或为 null，此时不出悬浮卡片、保留原 title */
   session?: SessionSummary | null;
+  /** 等待后台明细（来自 WS t:'waiting'）；不为 null 时在标题行显示 */
+  waiting?: WaitingDetail | null;
   /** 提交新标题（已 trim、非空、与原标题不同才会触发） */
   onRename: (title: string) => void;
   /** 内置终端面板是否打开（传入 onToggleTerminal 时在工作目录旁显示应用内终端按钮） */
@@ -37,7 +39,15 @@ export interface HeaderAccountMark {
   parallel?: boolean;
 }
 
-export function SessionHeader({ title, cwd, branch, session, onRename, terminalOpen = false, onToggleTerminal, account }: SessionHeaderProps) {
+export function formatWaitingLine(w: WaitingDetail): string {
+  const parts = ['等待后台'];
+  if (w.delegates > 0) parts.push(`${w.delegates} 个委派`);
+  if (w.awaited > 0) parts.push(`${w.awaited} 个子代理`);
+  if (w.queued > 0) parts.push(`排队 ${w.queued} 条`);
+  return parts.join(' · ');
+}
+
+export function SessionHeader({ title, cwd, branch, session, waiting = null, onRename, terminalOpen = false, onToggleTerminal, account }: SessionHeaderProps) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
@@ -93,6 +103,8 @@ export function SessionHeader({ title, cwd, branch, session, onRename, terminalO
       accountPin: account?.pin ?? null,
       config: session.config,
       lastModel: session.lastModel,
+      plan: session.plan,
+      persistent: session.persistent,
       hint: '点击标题改名',
     };
   }, [session, editing, title, account]);
@@ -130,6 +142,15 @@ export function SessionHeader({ title, cwd, branch, session, onRename, terminalO
               hasSession={!!session}
               onClick={startEdit}
             />
+          )}
+          {!editing && waiting && (
+            <span className="cz-header__waiting" role="status" title={formatWaitingLine(waiting)}>
+              <span className="cz-header__waiting-dot" aria-hidden="true" />
+              <span className="cz-header__waiting-label">等待后台</span>
+              {formatWaitingLine(waiting).length > 4 && (
+                <span className="cz-header__waiting-text">{formatWaitingLine(waiting).slice(4)}</span>
+              )}
+            </span>
           )}
           {!editing && <AccountMark account={account} />}
         </div>

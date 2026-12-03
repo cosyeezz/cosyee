@@ -45,6 +45,8 @@ export interface SidebarProps {
   onDeleteSession: (s: SessionSummary) => void;
   /** 会话行「切换账号」子菜单与行上账号名；不传则没有 */
   rowAccount?: RowAccountMenu;
+  /** 会话行菜单「定位执行会话 / 定位计划来源」 */
+  onLocateSession?: (sessionId: string, toolUseId?: string) => void;
   onRestoreSession: (id: string) => void;
   onPurgeSession: (id: string) => void;
   /** 工作空间组头的「删除全部会话」：cwd + 组里当前显示、且不在执行中的会话 id */
@@ -72,6 +74,7 @@ export const Sidebar = memo(function Sidebar({
   onTogglePin,
   onDeleteSession,
   rowAccount,
+  onLocateSession,
   onRestoreSession,
   onPurgeSession,
   onDeleteSessions,
@@ -103,7 +106,7 @@ export const Sidebar = memo(function Sidebar({
     [],
   );
 
-  const rowProps = { now, onSelect: selectSession, onTogglePin, onDelete: onDeleteSession, account: rowAccount };
+  const rowProps = { now, onSelect: selectSession, onTogglePin, onDelete: onDeleteSession, account: rowAccount, onLocate: onLocateSession };
 
   return (
     <SessionCardProvider workspaces={workspaces} placement="side">
@@ -290,7 +293,7 @@ function GroupDeleteButton({ name, sessions, searching, pinnedHere, onConfirm }:
   pinnedHere: number;
   onConfirm: (ids: string[]) => void;
 }) {
-  const ids = sessions.filter((x) => x.dot !== 'running').map((x) => x.id);
+  const ids = sessions.filter((x) => x.dot !== 'running' && x.dot !== 'waiting').map((x) => x.id);
   const running = sessions.length - ids.length;
   const notes = ['会移到「已删除」，可以恢复'];
   if (running > 0) notes.push(`${running} 个正在执行的会话会跳过`);

@@ -14,6 +14,7 @@ import { Markdown } from './Markdown';
 import { NeuralIcon } from './NeuralIcon';
 import { DoneIcon, ErrorIcon, OrbitIcon, StoppedIcon, WaitingIcon } from './StatusIcons';
 import { StepView } from './Steps';
+import { useFlowMeta } from './flowContext';
 import { getLiveText, getStatusLine, isTurnActive, type StatusLine } from './format';
 import './flow.css';
 import './status.css';
@@ -130,10 +131,17 @@ const NO_DIVIDERS: readonly InlineDivider[] = [];
 
 export const TurnView = memo(function TurnView({ turn, dividers = NO_DIVIDERS, onForkAfter }: TurnViewProps) {
   const [expanded, setExpanded] = useState(false);
+  const { focusTool } = useFlowMeta();
   const rootRef = useRef<HTMLDivElement>(null);
   const rowRef = useRef<HTMLElement>(null);
   const active = isTurnActive(turn);
   const expandable = turn.steps.length > 0;
+  useEffect(() => {
+    if (!focusTool) return;
+    if (turn.steps.some((s) => s.kind === 'tool' && s.id === focusTool.id)) {
+      setExpanded(true);
+    }
+  }, [focusTool, turn.steps]);
   const open = expandable && expanded;
   const openRef = useRef(open);
   openRef.current = open;

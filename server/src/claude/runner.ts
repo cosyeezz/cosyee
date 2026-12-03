@@ -24,6 +24,7 @@ import {
   type SubagentAccountOption,
   type SubagentConfig,
   type SubagentMode,
+  type WaitingDetail,
   appendHandoff,
   HANDOFF_BLOCK,
 } from '@cosyee/shared';
@@ -102,6 +103,10 @@ export interface RunnerHooks {
   onPrompts?(items: PendingPrompt[]): void;
   /** Claude 后台任务（子代理 / 后台命令）数量变化 */
   onBackgroundTasks?(count: number): void;
+  /** 常驻后台任务（dev server / watch 等，不卡住一轮）数量变化 */
+  onPersistentTasks?(count: number): void;
+  /** 本轮已收到 result 但仍在等后台（委派 / 子代理 / 排队）时的明细；离开 limbo 时为 null */
+  onWaiting?(detail: WaitingDetail | null): void;
   /** 全部后台任务（含常驻任务如 dev server / Monitor）清零时触发（供 manager 重新检查能否重建进程） */
   onTasksEmpty?(): void;
   /** 进程已退出，runner 可丢弃 */
@@ -116,6 +121,8 @@ export interface RunnerTimings {
   limboQuietMs: number;
   /** result 之后仍有后台任务时，多久没有任何输出就放弃等待 */
   limboBusyMs: number;
+  /** limbo 中等待的后台任务清零后，再宽限多久仍无续轮则收尾本轮 */
+  limboGraceMs: number;
   requestTimeoutMs: number;
 }
 
@@ -125,6 +132,7 @@ export const DEFAULT_TIMINGS: RunnerTimings = {
   interruptKillMs: 5_000,
   limboQuietMs: 20_000,
   limboBusyMs: 15 * 60_000,
+  limboGraceMs: 500,
   requestTimeoutMs: 30_000,
 };
 
@@ -492,7 +500,9 @@ export class Runner {
   /** 已向 monitor.start 上报过的 tool_use id（去重，避免 replay / 重复帧二次 start） */
   private monitoredToolUses = new Set<string>();
   private lastTaskCount = 0;
+  private lastPersistentCount = 0;
   private lastAllTaskCount = 0;
+  private lastWaitingJson = 'null';
   /** 本轮最近一次 rate_limit_event（新一轮清空） */
   private lastRateLimit: RateLimitHint | null = null;
   /** 错误 result 暂存：进入 limbo 等后台任务时先不发 onStopped，等真正 finishTurn 且未被成功 result 覆盖时再发 */
@@ -508,6 +518,7 @@ export class Runner {
 
   private idleTimer: NodeJS.Timeout | null = null;
   private limboTimer: NodeJS.Timeout | null = null;
+  private limboGraceTimer: NodeJS.Timeout | null = null;
   private killTimer: NodeJS.Timeout | null = null;
 
   /** 我们主动结束进程（空闲回收、中断后杀、关闭）：退出时不算异常 */
@@ -1394,7 +1405,10 @@ export class Runner {
       this.injected.add(uuid);
       this.queueWrite(text, config, uuid, 'next');
       // result 后正在等（例如等后台委派的完成通知）：按「有待执行的消息」重新计时，别让短轮询在 CLI 开轮前收尾
-      if (this.limbo) this.armLimbo();
+      if (this.limbo) {
+        this.armLimbo();
+        this.emitWaiting();
+      }
     }
   }
 
@@ -1420,7 +1434,8 @@ export class Runner {
 
   private dropInjected(id: string): void {
     if (!this.takeInjected(id)) return;
-    if (this.limbo && this.queue.length === 0 && this.injected.size === 0 && this.awaitedTaskCount() === 0 && !this.awaitingDelegates()) this.finishTurn();
+    if (this.limbo && this.canFinishLimbo()) this.finishTurn();
+    else if (this.limbo) this.emitWaiting();
   }
 
   private beginTurn(): void {
@@ -1438,6 +1453,7 @@ export class Runner {
     this.activeToolUses.clear();
     // 不清空 this.tasks：上一轮启动的后台子代理在新一轮开始时可能仍在运行
     this.clearLimbo();
+    this.emitWaiting();
     this.setPhase('generating');
   }
 
@@ -1452,6 +1468,7 @@ export class Runner {
     if (items.length === 0 && this.queue.length === 0) return;
     this.queue = items;
     this.hooks.onQueue?.(this.queueItems());
+    if (this.limbo) this.emitWaiting();
   }
 
   /** 按 id 去重插入或更新一条内存队列项 */
@@ -2170,6 +2187,7 @@ export class Runner {
       this.expectNext = false;
       this.lastRateLimit = null;
       this.clearLimbo();
+      this.emitWaiting();
     }
 
     if (msg.type === 'stream_event' && !msg.parent_tool_use_id) {
@@ -2280,6 +2298,59 @@ export class Runner {
     return n;
   }
 
+  private persistentTaskCount(): number {
+    let n = 0;
+    for (const kind of this.tasks.values()) if (kind === 'persistent') n++;
+    return n;
+  }
+
+  /** 当前在 limbo 等后台时的明细；非 limbo 返回 null */
+  waitingDetail(): WaitingDetail | null {
+    if (!this.limbo) return null;
+    const src = this.delegateJobs ?? this.localJobs;
+    const delegates =
+      typeof src?.list === 'function'
+        ? src.list().filter((j) => (j.state === 'running' || j.state === 'resuming') && j.background).length
+        : src?.hasBackground?.() ? 1 : 0;
+    const awaited = this.awaitedTaskCount();
+    const queued = this.queue.filter((q) => !q.held).length + this.injected.size;
+    return { delegates, awaited, queued };
+  }
+
+  private emitWaiting(): void {
+    const w = this.waitingDetail();
+    const json = JSON.stringify(w);
+    if (json === this.lastWaitingJson) return;
+    this.lastWaitingJson = json;
+    this.hooks.onWaiting?.(w);
+  }
+
+  private canFinishLimbo(): boolean {
+    return (
+      this.awaitedTaskCount() === 0 &&
+      !this.queue.some((q) => !q.held) &&
+      this.injected.size === 0 &&
+      !this.awaitingDelegates()
+    );
+  }
+
+  private maybeFinishLimbo(): void {
+    if (!this.limbo || !this.canFinishLimbo()) {
+      if (this.limboGraceTimer) {
+        clearTimeout(this.limboGraceTimer);
+        this.limboGraceTimer = null;
+      }
+      return;
+    }
+    if (this.limboGraceTimer) return;
+    this.limboGraceTimer = setTimeout(() => {
+      this.limboGraceTimer = null;
+      if (this.limbo && this.canFinishLimbo()) this.finishTurn();
+      // 切换账号排空中：后台任务刚结束，多给 CLI 一点时间续轮处理任务通知，避免切换时把通知丢掉
+    }, this._draining && this._drainReason === 'account' ? Math.max(this.timings.limboGraceMs, 5_000) : this.timings.limboGraceMs);
+    this.limboGraceTimer.unref();
+  }
+
   private trackTasks(msg: Json): void {
     switch (msg.subtype) {
       case 'background_tasks_changed': {
@@ -2329,10 +2400,19 @@ export class Runner {
       this.lastTaskCount = n;
       this.hooks.onBackgroundTasks?.(n);
     }
+    const p = this.persistentTaskCount();
+    if (p !== this.lastPersistentCount) {
+      this.lastPersistentCount = p;
+      this.hooks.onPersistentTasks?.(p);
+    }
     const all = this.tasks.size;
     const droppedToZero = this.lastAllTaskCount > 0 && all === 0;
     this.lastAllTaskCount = all;
     if (droppedToZero) this.hooks.onTasksEmpty?.();
+    if (this.limbo) {
+      this.emitWaiting();
+      this.maybeFinishLimbo();
+    }
   }
 
   private pushEvent(e: unknown): void {
@@ -2395,6 +2475,7 @@ export class Runner {
     if (more || this.awaitedTaskCount() > 0 || this.awaitingDelegates()) {
       this.limbo = true;
       this.armLimbo();
+      this.emitWaiting();
       return;
     }
     // 没有任何等结果类后台任务：CLI 不会再续轮，本轮结束
@@ -2415,13 +2496,15 @@ export class Runner {
    * 只在等后台委派时按短间隔轮询：委派还在跑就继续等（委派自带超时），跑完后通知已注入（injected 非空）或确实没东西可等再收尾。
    */
   private armLimbo(): void {
-    this.clearLimbo();
+    if (this.limboTimer) clearTimeout(this.limboTimer);
+    this.limboTimer = null;
     const busy = this.awaitedTaskCount() > 0 || this.expectNext || this.injected.size > 0;
     const ms = busy ? this.timings.limboBusyMs : this.timings.limboQuietMs;
     this.limboTimer = setTimeout(() => {
       this.limboTimer = null;
       if (!this.limbo) return;
       if (this.awaitingDelegates()) {
+        this.emitWaiting();
         this.armLimbo();
         return;
       }
@@ -2432,6 +2515,8 @@ export class Runner {
   private clearLimbo(): void {
     if (this.limboTimer) clearTimeout(this.limboTimer);
     this.limboTimer = null;
+    if (this.limboGraceTimer) clearTimeout(this.limboGraceTimer);
+    this.limboGraceTimer = null;
   }
 
   private finishTurn(): void {
@@ -2462,6 +2547,7 @@ export class Runner {
     }
     this.notifyTasks();
     this.clearLimbo();
+    this.emitWaiting();
     if (this.killTimer) clearTimeout(this.killTimer);
     this.killTimer = null;
     this.buffer = [];
@@ -2566,7 +2652,10 @@ export class Runner {
     this.activeToolUses.clear();
     this._phase = null;
     this._phaseToolUseId = undefined;
+    this.limbo = false;
+    this.expectNext = false;
     this.notifyTasks();
+    this.emitWaiting();
     this.clearPrompts({ persist: false }); // 进程退出只清内存，保留磁盘记录供重启后恢复
     this.clearTimers();
     this.proc = null;
@@ -2577,12 +2666,13 @@ export class Runner {
     const failed = !!why || (code !== null && code !== 0);
     // 错误 result 之后在 limbo 里等后台任务时进程没了：仍按那次错误登记（额度错误比退出原因更准确）
     const pendingStop = this.pendingStop;
+    const resultOk = this.pendingTurnOk && !pendingStop;
     this.pendingStop = null;
     this.pendingTurnOk = false;
     this.lastRateLimit = null;
 
     const turnInfo: TurnEndInfo = {
-      ok: false,
+      ok: resultOk,
       interrupted: this.turnInterrupted || this.intentional,
       compactedInTurn: this.turnCompacted,
       compactRequestedInTurn: this.turnCompactRequested,
@@ -2614,6 +2704,8 @@ export class Runner {
       // 只在一轮进行中退出时登记：空闲时退出不能往已正常结束的会话里发「继续」
       if (pendingStop) {
         this.hooks.onStopped?.(pendingStop);
+      } else if (resultOk) {
+        this.hooks.onTurnOk?.();
       } else if (error && wasTurn) {
         const classified = classifyStop(error, null, Date.now(), { processExit: true });
         this.hooks.onStopped?.({ kind: classified.kind, reason: error });

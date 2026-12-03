@@ -14,6 +14,9 @@ import { uploadExpired, uploadRef } from '../../core/uploads';
 import { ExternalLink } from '../browser/LinkMenu';
 import { ChipPreview } from '../composer/ChipPreview';
 import { useFiles } from '../files/FileContext';
+import { Card } from '../kit';
+import { displayTitle } from '../sidebar/sidebarUtil';
+import { useFlowMeta } from './flowContext';
 import { ForkButton } from './ForkButton';
 import { useFlowZoom } from './flowZoom';
 import { CodeBlock, copyText, nodeText } from './Markdown';
@@ -23,6 +26,7 @@ import './userMessage.css';
 
 /** 气泡内容高度超过该阈值时默认折叠到 240px（flow.css），避免长任务提示把下方内容顶走 */
 const COLLAPSE_THRESHOLD = 320;
+const PLAN_EXEC_PREFIX = 'Implement the following plan:';
 
 const KIND_ICON: Record<Attachment['kind'], IconName> = { file: 'file', img: 'image', folder: 'folder', el: 'pick', video: 'video' };
 
@@ -206,6 +210,7 @@ export const UserMessage = memo(function UserMessage({
   attachments,
   onFork,
   forkEmpty = false,
+  isFirstTurn = false,
   replySources,
   onJumpSource,
 }: {
@@ -215,13 +220,20 @@ export const UserMessage = memo(function UserMessage({
   onFork?: (stay: boolean) => void;
   /** 会话的第一条消息：分支出的是空白新会话，不提供「留在当前会话」 */
   forkEmpty?: boolean;
+  /** 是否为会话第一轮：配合 FlowMeta.planFrom 决定是否将「Implement the following plan:」首条消息折叠为执行计划卡 */
+  isFirstTurn?: boolean;
   /** 该消息各引用块对应的原文定位（与 parseQuotes 顺序一一对应） */
   replySources?: readonly ReplySource[];
   /** 点击引用块跳转到对应原文并短暂闪烁 */
   onJumpSource?: (source: ReplySource) => void;
 }) {
+  const flowMeta = useFlowMeta();
+  const planFrom = isFirstTurn ? flowMeta.planFrom : undefined;
+  const trimmedText = text.trimStart();
+  const isExecPlan = Boolean(planFrom && trimmedText.startsWith(PLAN_EXEC_PREFIX));
+  const [planOpen, setPlanOpen] = useState(false);
   // 选中回复的消息（`> ` 引用开头，可有多段）：按段渲染「引用 + 紧跟其后的回复」；回复 / 正文照常还原路径标签
-  const parts = useMemo(() => parseQuotes(text), [text]);
+  const parts = useMemo(() => (isExecPlan ? null : parseQuotes(text)), [isExecPlan, text]);
   const components = useMemo(() => buildComponents(attachments), [attachments]);
   const hasFence = text.includes('```') || text.includes('~~~');
   const hlVer = useHighlightVersion(hasFence);
@@ -269,6 +281,63 @@ export const UserMessage = memo(function UserMessage({
   }, [text, attachments, zoom]);
 
   const collapsed = overflow && !expanded;
+
+  if (isExecPlan && planFrom) {
+    const planBody = trimmedText.slice(PLAN_EXEC_PREFIX.length).replace(/^\r?\n+/, '');
+    const origin = flowMeta.findSession?.(planFrom.sessionId);
+    const originTitle = origin ? displayTitle(origin.title) : '原会话';
+    return (
+      <div className="cz-flow__user">
+        <div className="cz-flow__acts">
+          {onFork && (
+            <ForkButton
+              onFork={onFork}
+              className="cz-flow__icon-btn"
+              iconSize={14}
+              title="从这条消息之前分支"
+              goNote={forkEmpty ? '第一条消息：开一个空白新会话，原文填回输入框' : '这条消息的原文填回输入框'}
+              goOnly={forkEmpty}
+            />
+          )}
+          <CopyButton text={raw} />
+        </div>
+        <Card
+          className="cz-flow__exec-plan cz-spot"
+          header={
+            <div className="cz-flow__exec-plan-head">
+              <button
+                type="button"
+                className="cz-flow__exec-plan-toggle"
+                aria-expanded={planOpen}
+                onClick={() => setPlanOpen((v) => !v)}
+              >
+                <Icon name="plan" size={15} />
+                <span className="cz-flow__exec-plan-title">执行计划</span>
+                <Icon name="chevron" size={14} open={planOpen} />
+              </button>
+              <span className="cz-flow__exec-plan-origin">
+                <span className="cz-flow__exec-plan-from" title={originTitle}>来自 {originTitle}</span>
+                {flowMeta.onJumpSession && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <button
+                      type="button"
+                      className="ui-link"
+                      onClick={() => flowMeta.onJumpSession!(planFrom.sessionId, planFrom.toolUseId)}
+                    >
+                      定位计划来源
+                    </button>
+                  </>
+                )}
+              </span>
+            </div>
+          }
+        >
+          {planOpen && <div className="cz-flow__exec-plan-body">{md(planBody || text)}</div>}
+        </Card>
+      </div>
+    );
+  }
 
   return (
     <div className="cz-flow__user">

@@ -53,6 +53,21 @@ describe('sessionRowMenu', () => {
     expect(byKey(sessionRowMenu({ ...base, s: S({ pinned: 'manual' }) }), 'pin').label).toBe('取消置顶');
   });
 
+  it('计划互链：转出的会话有「定位执行会话」，执行会话有「定位计划来源」（带计划工具行 id）', () => {
+    const onLocate = vi.fn();
+    const handed = sessionRowMenu({ ...base, onLocate, s: S({ plan: { status: 'handoff', handoffTo: 'exec-1', at: 1 } }) });
+    expect(items(handed).map((e) => e.key)).toEqual(['pin', 'plan:to', 'delete']);
+    byKey(handed, 'plan:to').onSelect!();
+    expect(onLocate).toHaveBeenLastCalledWith('exec-1');
+    const exec = sessionRowMenu({ ...base, onLocate, s: S({ planFrom: { sessionId: 'src-1', toolUseId: 'toolu_x' } }) });
+    expect(items(exec).map((e) => e.key)).toEqual(['pin', 'plan:from', 'delete']);
+    byKey(exec, 'plan:from').onSelect!();
+    expect(onLocate).toHaveBeenLastCalledWith('src-1', 'toolu_x');
+    // 计划不是转交 / 没传 onLocate 时都不出现
+    expect(items(sessionRowMenu({ ...base, onLocate, s: S({ plan: { status: 'approved', at: 1 } }) })).map((e) => e.key)).toEqual(['pin', 'delete']);
+    expect(items(sessionRowMenu({ ...base, s: S({ planFrom: { sessionId: 'src-1' } }) })).map((e) => e.key)).toEqual(['pin', 'delete']);
+  });
+
   it('没有多账号时不出现切换账号', () => {
     expect(items(sessionRowMenu({ ...base, s: S() })).map((e) => e.key)).toEqual(['pin', 'delete']);
   });

@@ -251,6 +251,23 @@ describe('useSessionStream 分页加载与 rAF 流式合并', () => {
     }
   });
 
+  it('收到 t:waiting 时写入 view.waiting，收到 null 或 status:idle 时清空', async () => {
+    h.history.mockResolvedValueOnce({ version: 'v1', entries });
+    await show(SID);
+    expect(last!.waiting).toBeNull();
+
+    emit({ t: 'waiting', sessionId: SID, waiting: { delegates: 2, awaited: 1, queued: 0 } } as ServerMsg);
+    expect(last!.waiting).toEqual({ delegates: 2, awaited: 1, queued: 0 });
+
+    emit({ t: 'waiting', sessionId: SID, waiting: null } as ServerMsg);
+    expect(last!.waiting).toBeNull();
+
+    emit({ t: 'waiting', sessionId: SID, waiting: { delegates: 0, awaited: 1, queued: 1 } } as ServerMsg);
+    expect(last!.waiting).toEqual({ delegates: 0, awaited: 1, queued: 1 });
+
+    emit({ t: 'status', sessionId: SID, status: 'idle' } as ServerMsg);
+    expect(last!.waiting).toBeNull();
+  });
 
   it('收到 t:account-switch 时写入 view.accountSwitch，done/cancelled 后清空，忽略全局 * 事件', async () => {
     h.history.mockResolvedValueOnce({ version: 'v1', entries });

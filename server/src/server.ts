@@ -121,6 +121,9 @@ import { TerminalManager } from './terminal/index.js';
 
 /** state.json 里最多保留多少个会话的配置记录（超出丢最久没用的） */
 const MAX_SESSION_CONFIGS = 2000;
+/** state.json 里计划记录的上限：每会话最多 20 条，总会话最多 2000 个（超出淘汰最旧） */
+const MAX_PLAN_SESSIONS = 2000;
+const MAX_PLANS_PER_SESSION = 20;
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SERVER_ROOT = path.resolve(HERE, '..');
@@ -433,6 +436,32 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     accountOf: (id) => (accounts ? accounts.resolve(id).id : null),
     accountPinOf: (id) => accounts?.pinOf(id)?.kind ?? null,
     accountSwitchingOf: (id) => manager.pendingAccountSwitch(id),
+    planOf: (id) => {
+      const list = store.state.plans[id];
+      const origin = store.state.planOrigins[id];
+      if ((!list || list.length === 0) && !origin) return null;
+      const last = list && list.length > 0 ? list[list.length - 1] : undefined;
+      const plan = last
+        ? {
+            status: last.status,
+            ...(last.toolUseId ? { toolUseId: last.toolUseId } : {}),
+            ...(last.handoffTo ? { handoffTo: last.handoffTo } : {}),
+            at: last.at,
+          }
+        : undefined;
+      const planHandoffs = list
+        ?.filter((r) => r.status === 'handoff' && r.toolUseId && r.handoffTo)
+        .map((r) => ({ toolUseId: r.toolUseId!, to: r.handoffTo! }));
+      const planFrom = origin
+        ? { sessionId: origin.sessionId, ...(origin.toolUseId ? { toolUseId: origin.toolUseId } : {}) }
+        : undefined;
+      return {
+        ...(plan ? { plan } : {}),
+        ...(planHandoffs && planHandoffs.length > 0 ? { planHandoffs } : {}),
+        ...(planFrom ? { planFrom } : {}),
+      };
+    },
+    persistentOf: (id) => manager.persistentTasks(id),
   });
   // 内置浏览器（agent-browser）与 2FA 共用 <数据目录>/claude-plugin 本地插件目录
   const dataHome = () => (opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome());
@@ -773,6 +802,67 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       set: (sessionId, cwd, src) => {
         store.state.forks[sessionId] = { cwd, src, at: Date.now() };
         store.save();
+      },
+    },
+    plans: {
+      upsert: (sessionId, rec) => {
+        const existing = store.state.plans[sessionId] ?? [];
+        const next = existing.slice();
+        const idx = next.findIndex((r) => r.promptId === rec.promptId);
+        const clean = {
+          promptId: rec.promptId,
+          ...(rec.toolUseId ? { toolUseId: rec.toolUseId } : {}),
+          status: rec.status,
+          at: rec.at,
+          ...(rec.handoffTo ? { handoffTo: rec.handoffTo } : {}),
+        };
+        if (idx >= 0) {
+          next[idx] = {
+            ...clean,
+            ...(!clean.toolUseId && next[idx]!.toolUseId ? { toolUseId: next[idx]!.toolUseId } : {}),
+          };
+        } else {
+          next.push(clean);
+          if (next.length > MAX_PLANS_PER_SESSION) next.splice(0, next.length - MAX_PLANS_PER_SESSION);
+        }
+        delete store.state.plans[sessionId]; // 重新插入，保持最近使用在末尾
+        store.state.plans[sessionId] = next;
+        const keys = Object.keys(store.state.plans);
+        let excess = keys.length - MAX_PLAN_SESSIONS;
+        for (const k of keys) {
+          if (excess <= 0) break;
+          delete store.state.plans[k];
+          excess--;
+        }
+        store.save();
+      },
+      get: (sessionId, promptId) => store.state.plans[sessionId]?.find((r) => r.promptId === promptId),
+      setOrigin: (newId, origin) => {
+        delete store.state.planOrigins[newId];
+        store.state.planOrigins[newId] = {
+          sessionId: origin.sessionId,
+          ...(origin.toolUseId ? { toolUseId: origin.toolUseId } : {}),
+        };
+        const keys = Object.keys(store.state.planOrigins);
+        let excess = keys.length - MAX_PLAN_SESSIONS;
+        for (const k of keys) {
+          if (excess <= 0) break;
+          delete store.state.planOrigins[k];
+          excess--;
+        }
+        store.save();
+      },
+      forget: (sessionId) => {
+        let dirty = false;
+        if (store.state.plans[sessionId]) {
+          delete store.state.plans[sessionId];
+          dirty = true;
+        }
+        if (store.state.planOrigins[sessionId]) {
+          delete store.state.planOrigins[sessionId];
+          dirty = true;
+        }
+        if (dirty) store.save();
       },
     },
     replies,

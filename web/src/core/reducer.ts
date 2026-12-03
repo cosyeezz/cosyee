@@ -28,7 +28,7 @@ export function applyEvent(s: ConvState, e: unknown, now: number = Date.now()): 
 
 /**
  * 进程状态变化兜底：
- * - exited：当前轮未结束 → error，reason 取 error 文案；
+ * - exited：当前轮未结束 → error，reason 取 error 文案（已收到成功 result、只在等后台时按 done）；
  * - idle：当前轮未结束 → done（result 之后还在等后台子代理但进程已空闲时也在此收尾）。
  */
 export function applyStatus(s: ConvState, status: RunStatus, error?: string, now: number = Date.now()): ConvState {
@@ -38,7 +38,8 @@ export function applyStatus(s: ConvState, status: RunStatus, error?: string, now
   if (!isActive(last) && !clearPersistent) return s;
   const t = cloneTurn(last);
   if (isActive(t)) {
-    if (status === 'exited') finishTurn(t, 'error', now, error || '会话进程已退出');
+    // 已收到成功 result、只在等后台时进程退出：这一轮本身已成功，按 done 收尾（与服务端不重试一致）
+    if (status === 'exited' && !(s.book?.pending && !s.book.inRound)) finishTurn(t, 'error', now, error || '会话进程已退出');
     else finishTurn(t, 'done', now);
   }
   if (status === 'exited') delete t.persistentTasks;

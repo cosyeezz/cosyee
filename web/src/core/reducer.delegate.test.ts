@@ -75,6 +75,11 @@ describe('后台委派：启动', () => {
     expect(runOf(exited).status).toBe('running');
   });
 
+  it('已收到成功 result、只在等后台时进程退出：主轮按 done 收尾，不标出错', () => {
+    const exited = applyStatus(launchedAndWaiting(), 'exited', 'boom', NOW);
+    expect(exited.turns[0]!.status).toBe('done');
+  });
+
   it('开新一轮时上一轮的后台委派不被收尾', () => {
     const s = play([user('x'), call(), bgResult(), user('再来一个')]);
     expect(s.turns).toHaveLength(2);

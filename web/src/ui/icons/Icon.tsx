@@ -64,7 +64,9 @@ export type IconName =
   // 顶栏：语音用量（声波）
   | 'waveform'
   // 自我优化：解决 bug、修复提交
-  | 'bug' | 'commit';
+  | 'bug' | 'commit'
+  // 计划标记
+  | 'plan';
 
 export interface IconProps {
   name: IconName;
@@ -92,6 +94,13 @@ const SIMPLE: Record<string, JSX.Element> = {
     <>
       <rect x="2.6" y="2.6" width="10.8" height="10.8" rx="2.4" />
       <path d="M5.4 6l.9.9 1.6-1.8M5.4 10.4l.9.9 1.6-1.8M9.6 6.2h1.6M9.6 10.6h1.6" />
+    </>
+  ),
+  // 计划标记：计划清单文档
+  plan: (
+    <>
+      <rect x="2.6" y="2.2" width="10.8" height="11.6" rx="2" />
+      <path d="M5.2 6h5.6M5.2 8.8h5.6M5.2 11.6h3.2" />
     </>
   ),
   // skill 状态：开=圆里打勾；手动=圆角方框里一道斜杠（/名字）；关=圆里斜线

@@ -140,11 +140,45 @@
 }
 .cz-header__term.is-active:hover { background: color-mix(in srgb, var(--accent) 22%, transparent); }
 
-/* ───── 标题行末尾：账号标记 ───── */
+/* ───── 标题行末尾：等待后台、账号标记 ───── */
 .cz-header__title-row { gap: var(--sp-1); }
 .cz-header__title { flex: 0 1 auto; min-width: 0; }
 
 /* 账号标记：只在会话单独指定了账号或正在切换时出现；名字过长先省略名字，「固定 / 单次」常显 */
+/* 不随标题一起压缩（标题先省略）；明细过长时只省略明细，「等待后台」常显 */
+.cz-header__waiting {
+  flex: none;
+  max-width: 55%;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  padding: 0 var(--sp-1);
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+}
+.cz-header__waiting-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: var(--r-pill);
+  border: 1.5px solid var(--dot-running);
+  box-sizing: border-box;
+  animation: cz-header-waiting 2.2s ease-in-out infinite;
+}
+.cz-header__waiting-label { flex: none; white-space: nowrap; }
+.cz-header__waiting-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@keyframes cz-header-waiting {
+  0%, 100% { opacity: 1; }
+  50% { opacity: .4; }
+}
+@media (prefers-reduced-motion: reduce) { .cz-header__waiting-dot { animation: none; } }
+:root[data-motion="reduce"] .cz-header__waiting-dot { animation: none; }
+
 .cz-header__acct {
   flex: 0 1 auto;
   min-width: 0;

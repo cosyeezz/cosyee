@@ -6,6 +6,7 @@ import { useRef, useState, type CSSProperties } from 'react';
 import type { SessionSummary, Workspace } from '@cosyee/shared';
 import { LiquidCapsule } from '../motion/LiquidCapsule';
 import { leavingProps, usePresence } from '../motion/usePresence';
+import { PLAN_STATUS_TEXT, PlanMark } from './PlanMark';
 import { displayTitle, workspaceName } from './sidebarUtil';
 import { usePendingSelect } from './usePendingSelect';
 import './PinnedRail.css';
@@ -23,7 +24,7 @@ export interface PinnedRailProps {
   onSelectSession: (id: string) => void;
 }
 
-const STATUS: Record<NonNullable<SessionSummary['dot']>, string> = { attention: '需要处理', running: '执行中', unread: '有新回复' };
+const STATUS: Record<NonNullable<SessionSummary['dot']>, string> = { attention: '需要处理', waiting: '等待后台', running: '执行中', unread: '有新回复' };
 
 export function PinnedRail({ open, pinned, workspaces, currentSessionId, onSelectSession }: PinnedRailProps) {
   const ref = useRef<HTMLElement>(null);
@@ -49,7 +50,8 @@ export function PinnedRail({ open, pinned, workspaces, currentSessionId, onSelec
           const active = s.id === activeId;
           const title = displayTitle(s.title);
           const status = s.dot ? STATUS[s.dot] : null;
-          const tip = [title, workspaceName(s.cwd, workspaces), status].filter(Boolean).join('\n');
+          const planTip = s.plan ? PLAN_STATUS_TEXT[s.plan.status] : null;
+          const tip = [title, workspaceName(s.cwd, workspaces), status, planTip].filter(Boolean).join('\n');
           return (
             <div key={s.id} role="listitem" className={`cz-prail__row${active ? ' is-active' : ''}`} style={{ '--i': Math.min(i, STAGGER_MAX) } as CSSProperties}>
               <button
@@ -66,6 +68,7 @@ export function PinnedRail({ open, pinned, workspaces, currentSessionId, onSelec
                       <span className={`cz-prail__dot cz-prail__dot--${s.dot}`} />
                     </span>
                   )}
+                  {s.plan && <PlanMark status={s.plan.status} className="cz-prail__plan" />}
                   <span className="cz-prail__title">{title}</span>
                 </span>
               </button>

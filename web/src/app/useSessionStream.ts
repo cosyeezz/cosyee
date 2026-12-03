@@ -2,7 +2,7 @@
 // 时序：先挂监听再 subscribe（后端先发 status，若本轮未结束再发 replay），同时拉历史；
 // 历史回来之前收到的 event / replay / status 先排队，历史载入后按顺序应用，避免与历史重复或丢失。
 import { startTransition, useCallback, useEffect, useRef, useState } from 'react';
-import type { AppliedSettings, ContextUsage, DelegateJobInfo, PendingPrompt, QueueItem, ReplyMap, RunStatus, ServerMsg, StopInfo } from '@cosyee/shared';
+import type { AppliedSettings, ContextUsage, DelegateJobInfo, PendingPrompt, QueueItem, ReplyMap, RunStatus, ServerMsg, StopInfo, WaitingDetail } from '@cosyee/shared';
 import { api, socket } from '../core/api';
 import { dropHistory, getHistory, HISTORY_PAGE_LIMIT, putHistory } from '../core/historyCache';
 import { applyDelegates, applyEvent, applyReplay, applyStatus, batch, fromHistory, initState, prependHistory, type ConvState } from '../core/reducer';
@@ -24,6 +24,8 @@ export interface SessionView {
   delegates: DelegateJobInfo[];
   /** 订阅后收到过 delegates 快照：之后快照里没有的后台委派才算「丢失」（历史刚加载、快照未到时不能这么判） */
   delegatesKnown: boolean;
+  /** 运行中但在等后台时的明细（模型这一轮已答完）；不在等时为 null */
+  waiting: WaitingDetail | null;
   /** 会话因错误停止与自动重试的状态（后端推送；没有记录为 null） */
   stop: StopInfo | null;
   /** 单会话账号切换状态（后端 account-switch 事件推送；done / cancelled 后清空） */
@@ -72,7 +74,7 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
     let historyVersion: string | undefined;
     let olderInflight: Promise<boolean> | null = null;
     const cur: SessionView = {
-      id: sessionId, conv: initState(), status: null, applied: null, context: null, contextChecked: fresh, queue: [], prompts: [], delegates: [], delegatesKnown: false, stop: null, accountSwitch: null, replies: {}, loading: !fresh, hasMore: false, loadingMore: false, startLine: 0,
+      id: sessionId, conv: initState(), status: null, applied: null, context: null, contextChecked: fresh, queue: [], prompts: [], delegates: [], delegatesKnown: false, waiting: null, stop: null, accountSwitch: null, replies: {}, loading: !fresh, hasMore: false, loadingMore: false, startLine: 0,
     };
     curRef.current = cur;
     const commit = () => { if (alive) setView({ ...cur }); };
@@ -102,7 +104,11 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
         case 'status':
           cur.status = m.status;
           cur.error = m.error;
+          if (m.status === 'idle' || m.status === 'exited') cur.waiting = null;
           cur.conv = applyStatus(cur.conv, m.status, m.error, now);
+          break;
+        case 'waiting':
+          cur.waiting = m.waiting;
           break;
         case 'settings': cur.applied = m.applied; break;
         case 'context': cur.context = m.usage; break;
