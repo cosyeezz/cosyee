@@ -163,52 +163,80 @@ export const codebuddyAcpFlavor: AcpFlavor = {
     };
   },
 
-  async configureSession({ session, runOptions: o, isNewSession, isFirstAttempt, getCachedModels, ensureModels }) {
+  async configureSession({ session, runOptions: o, isNewSession, isFirstAttempt, getCachedModels }) {
     const sid = session.sessionId;
     // 每轮都设 fullAccess（续接的旧会话可能还停在以前的 plan 模式）；只读只靠提示词，不切权限模式
     await session.request('session/set_mode', { sessionId: sid, modeId: 'fullAccess' }).catch(() => {});
+
+    const warn = (msg: string) => {
+      try {
+        o.onWarn?.(msg);
+      } catch { /* 告警出错不影响执行 */ }
+    };
+
+    const setModel = async (modelId: string): Promise<boolean> => {
+      try {
+        await session.request('session/set_model', { sessionId: sid, modelId });
+        session.model = modelId;
+        return true;
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        warn(`CodeBuddy session/set_model(${modelId}) 失败：${msg}`);
+        return false;
+      }
+    };
+
+    const readFallbackModel = (exclude?: string): string | undefined => {
+      if (session.model && session.model !== exclude) return session.model;
+      const cached = getCachedModels();
+      const id = cached?.currentModelId || cached?.list?.current?.model || undefined;
+      return id && id !== exclude ? id : undefined;
+    };
 
     // 续接（或崩溃/取消后重新 load 的会话）一律显式调一次 session/set_model：
     // CLI 对带历史但无显式模型的会话会跳过 usage_update（replay hydrate race），不能因 session.model 相同而跳过。
     const mustSetModel = !isNewSession || isFirstAttempt === false;
     const wantModel = isNewSession ? (o.defaults?.model ?? undefined) : (o.resume?.model ?? undefined);
     const wantEffort = isNewSession ? (o.defaults?.effort ?? o.effort ?? undefined) : (o.resume?.effort ?? undefined);
-    let effort: DelegateEffort | null = null;
-    if (mustSetModel || wantModel || wantEffort) {
-      const cached = getCachedModels() ?? (await ensureModels());
-      const list = (cached?.raw as CodeBuddyModel[] | undefined) ?? [];
-      const fallbackModel = session.model || cached?.currentModelId || cached?.list.current?.model || undefined;
-      const wantUsable = Boolean(wantModel && (!list.length || list.some((m) => m.id === wantModel)));
-      // 默认 / 路线模型在这个账号不可用时：新会话沿用账号自己的当前模型；续接则显式设一次账号当前模型
-      const targetModel = wantUsable ? wantModel : mustSetModel ? fallbackModel : undefined;
-      if (targetModel && (mustSetModel || targetModel !== session.model)) {
-        try {
-          await session.request('session/set_model', { sessionId: sid, modelId: targetModel });
-          session.model = targetModel;
-        } catch (e) {
-          const msg = e instanceof Error ? e.message : String(e);
-          try {
-            o.onWarn?.(`CodeBuddy session/set_model(${targetModel}) 失败：${msg}`);
-          } catch { /* 告警出错不影响执行 */ }
-        }
-      }
-      if (wantEffort) {
-        const cur = list.find((m) => m.id === session.model);
-        effort = cur ? nearestEffort(cur.efforts, wantEffort) : null;
-        if (effort) {
-          const effortVal = effort;
-          try {
-            await session.request('session/set_config_option', { sessionId: sid, configId: 'thought_level', value: effortVal });
-          } catch (e) {
-            effort = null;
-            const msg = e instanceof Error ? e.message : String(e);
-            try {
-              o.onWarn?.(`CodeBuddy session/set_config_option(thought_level=${effortVal}) 失败：${msg}`);
-            } catch { /* 告警出错不影响执行 */ }
+
+    if (wantModel) {
+      if (mustSetModel || wantModel !== session.model) {
+        const ok = await setModel(wantModel);
+        if (!ok && mustSetModel) {
+          const fallback = readFallbackModel(wantModel);
+          if (fallback) {
+            await setModel(fallback);
+          } else if (session.model !== wantModel) {
+            warn('CodeBuddy 续接未取到账号当前模型，跳过兜底 session/set_model');
           }
         }
       }
+    } else if (mustSetModel) {
+      const fallback = readFallbackModel();
+      if (fallback) {
+        await setModel(fallback);
+      } else {
+        warn('CodeBuddy 续接未取到账号当前模型，跳过 session/set_model');
+      }
     }
+
+    let effort: DelegateEffort | null = null;
+    if (wantEffort) {
+      const list = (getCachedModels()?.raw as CodeBuddyModel[] | undefined) ?? [];
+      const cur = session.model ? list.find((m) => m.id === session.model) : undefined;
+      effort = cur ? nearestEffort(cur.efforts, wantEffort) : wantEffort;
+      if (effort) {
+        const effortVal = effort;
+        try {
+          await session.request('session/set_config_option', { sessionId: sid, configId: 'thought_level', value: effortVal });
+        } catch (e) {
+          effort = null;
+          const msg = e instanceof Error ? e.message : String(e);
+          warn(`CodeBuddy session/set_config_option(thought_level=${effortVal}) 失败：${msg}`);
+        }
+      }
+    }
+
     if (!session.model) return;
     try {
       o.onModel?.({ model: session.model, effort });

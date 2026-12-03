@@ -268,7 +268,7 @@ describe('codebuddyAcpFlavor', () => {
     );
     expect(perm).toEqual({ outcome: { outcome: 'selected', optionId: 'a' } });
 
-    // 可写：fullAccess；续接不改模型；账号没有的模型不设
+    // 不查列表直接设配置模型（即使不在缓存列表里）；权限仍放行
     calls.length = 0;
     await codebuddyAcpFlavor.configureSession!({
       session,
@@ -277,7 +277,10 @@ describe('codebuddyAcpFlavor', () => {
       getCachedModels: () => ({ raw } as any),
       ensureModels: async () => null,
     } as any);
-    expect(calls).toEqual([['session/set_mode', { sessionId: 's1', modeId: 'fullAccess' }]]);
+    expect(calls).toEqual([
+      ['session/set_mode', { sessionId: 's1', modeId: 'fullAccess' }],
+      ['session/set_model', { sessionId: 's1', modelId: 'unknown-model' }],
+    ]);
     const perm2 = codebuddyAcpFlavor.handlePermissionRequest!(
       { options: [{ kind: 'allow_once', optionId: 'a' }, { kind: 'reject_once', optionId: 'r' }] },
       { sessionId: 's1' } as any,
