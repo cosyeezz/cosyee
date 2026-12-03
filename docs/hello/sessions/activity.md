@@ -17,5 +17,14 @@
 - 旧会话没有 index.json 时，首次读取用 `jobs.json` 加上 `<toolUseId>.jsonl` 回填一次（`DelegateRecorder.backfillIndex`）。
 - 代码在 `server/src/delegate/record.ts`（`readIndex`、`upsertIndex`、`indexMtime`）。
 
+## 前端
+- 汇总放在 `web/src/core/activitySummary.ts` 这个小 store 里（`useActivitySummary`、`setActivitySummary`）。`web/src/app/MainApp.tsx` 在首载、一轮结束、委派快照变化时拉取（搜 `sessionActivity`）；重连不触发拉取。内容整体比较，没变化就不替换引用。
+- 会话流 SessionDock：`web/src/ui/flow/sessionActivity.ts` 的 `mergeActivitySummary` 处理三类数据：
+  - 子代理按汇总顺序排列。未加载轮建占位行（`turnId = t<turn>`、`placeholder`），点开时 MainApp 的 `onOpenSubagent` 先 `ensureLoaded` 到那一轮。
+  - 更早的技能从汇总补到前面。
+  - MCP 未加载的调用次数记在 `hidden` 上，McpPanel 详情里会提示。
+- 统计页：`web/src/ui/context/usageTree.ts` 列出没有用量的子代理（`noUsage`，金额显示 —）。`tools.ts` 的 `sessionToolCallCounts`、`sessionSkillCallCounts` 取「汇总 + 进行中轮」与本地两者中的较大值，供 ContextPanel 与 CallsCard 使用。
+- 测试：`web/src/ui/flow/sessionActivity.test.ts`、`web/src/ui/context/usageTree.test.ts`、`web/src/ui/context/tools.test.ts`。
+
 ## 测试
 `server/src/activity.test.ts`
