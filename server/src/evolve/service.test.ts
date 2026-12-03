@@ -6,7 +6,9 @@ import path from 'node:path';
 import type { ServerMsg } from '@cosyee/shared';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createHandler, type HttpDeps } from '../http.js';
+import { encodeCwd } from '../paths.js';
 import { setSourceRepo } from '../skillAssets.js';
+import { setWorkspaceSource } from './roots.js';
 import { EvolveService, isWaitTool, skillTargetFromSummary } from './service.js';
 import { setUserAssetsRoot, syncUserAssets } from './userAssets.js';
 
@@ -586,6 +588,7 @@ describe('HTTP 路由与鉴权', () => {
       ['POST', '/api/monitor/kill', { pids: [12345] }],
       ['GET', '/api/evolve/issues', undefined],
       ['GET', '/api/evolve/changes', undefined],
+      ['GET', '/api/evolve/memory', undefined],
       ['GET', '/api/monitor/stats', undefined],
     ] as const) {
       expect((await api(m, url, { auth: 'agent', body })).status).toBe(403);
@@ -678,5 +681,98 @@ describe('HTTP 路由与鉴权', () => {
 
     const direct = service.reportIssue({ target: 'agent:research', kind: 'other', title: '协议契约错误', layer: 'code' });
     expect(direct?.layer).toBe('code');
+  });
+
+  it('POST /api/evolve/triage 支持 agent token，校验非法请求返回 400 + details，并可通过 ?status=watching 查询', async () => {
+    const a = service.reportIssue({ target: 'agent:research', kind: 'other', title: 'triage bug' })!;
+    const b = service.reportIssue({ target: 'agent:research', kind: 'other', title: 'triage watch' })!;
+
+    // 无 token → 403
+    expect((await api('POST', '/api/evolve/triage', { auth: 'none', body: { codeIds: [a.id] } })).status).toBe(403);
+
+    // 缺少有效参数 → 400
+    expect((await api('POST', '/api/evolve/triage', { auth: 'agent', body: {} })).status).toBe(400);
+    expect((await api('POST', '/api/evolve/triage', { auth: 'agent', body: { codeIds: [] } })).status).toBe(400);
+    expect((await api('POST', '/api/evolve/triage', { auth: 'agent', body: { codeIds: [123] } })).status).toBe(400);
+
+    // 重叠 / 不存在 → 400 + details，且不改原状态
+    const badOverlap = await api('POST', '/api/evolve/triage', {
+      auth: 'agent',
+      body: { codeIds: [a.id], watchIds: [a.id, 'iss_none'] },
+    });
+    expect(badOverlap.status).toBe(400);
+    expect(typeof badOverlap.json.error).toBe('string');
+    expect(Array.isArray(badOverlap.json.details)).toBe(true);
+    expect(badOverlap.json.details.join(' ')).toContain(a.id);
+    expect(badOverlap.json.details.join(' ')).toContain('iss_none');
+    expect(service.issues.get(a.id)).toMatchObject({ layer: 'text', status: 'open' });
+
+    // 成功分流
+    const okRes = await api('POST', '/api/evolve/triage', {
+      auth: 'agent',
+      body: { codeIds: [a.id], watchIds: [b.id] },
+    });
+    expect(okRes.status).toBe(200);
+    expect(okRes.json).toMatchObject({
+      ok: true,
+      issues: [
+        { id: a.id, layer: 'code', status: 'open' },
+        { id: b.id, status: 'watching', watchBase: 1 },
+      ],
+    });
+
+    // 再次对已 watching 的问题 triage → 400
+    const nonOpen = await api('POST', '/api/evolve/triage', {
+      auth: 'agent',
+      body: { codeIds: [b.id] },
+    });
+    expect(nonOpen.status).toBe(400);
+    expect(nonOpen.json.details?.join(' ')).toContain(b.id);
+
+    // GET /api/evolve/issues?status=watching
+    const watchingList = await api('GET', '/api/evolve/issues?status=watching', { auth: 'user' });
+    expect(watchingList.status).toBe(200);
+    expect(watchingList.json.issues).toMatchObject([{ id: b.id, status: 'watching' }]);
+  });
+
+  it('GET /api/evolve/memory 仅用户 token 可访问并返回记忆视图', async () => {
+    const prevClaude = process.env.CLAUDE_CONFIG_DIR;
+    const prevSub = process.env.COSYEE_SUBAGENT_ACCOUNTS_DIR;
+    const claudeDir = path.join(tmp, 'claude-mem');
+    const subDir = path.join(tmp, 'sub-mem');
+    const wsPath = path.join(tmp, 'ws-mem');
+    fs.mkdirSync(wsPath, { recursive: true });
+    process.env.CLAUDE_CONFIG_DIR = claudeDir;
+    process.env.COSYEE_SUBAGENT_ACCOUNTS_DIR = subDir;
+    setWorkspaceSource(() => [{ path: wsPath, name: 'ws-mem' }]);
+
+    const memDir = path.join(claudeDir, 'projects', encodeCwd(wsPath), 'memory');
+    write(path.join(memDir, 'MEMORY.md'), '- [偏好](pref.md)\n');
+    write(path.join(memDir, 'pref.md'), '---\nname: 偏好\ndescription: 中文回复\nmetadata:\n  type: user\n---\n\n用简洁中文\n');
+
+    try {
+      expect((await api('GET', '/api/evolve/memory', { auth: 'agent' })).status).toBe(403);
+      expect((await api('GET', '/api/evolve/memory', { auth: 'none' })).status).toBe(403);
+
+      const res = await api('GET', '/api/evolve/memory', { auth: 'user' });
+      expect(res.status).toBe(200);
+      expect(res.json.thresholds).toEqual({ count: 10, days: 14 });
+      expect(res.json.workspaces).toHaveLength(1);
+      expect(res.json.workspaces[0]).toMatchObject({
+        wsKey: encodeCwd(wsPath),
+        name: 'ws-mem',
+        lastCuratedAt: null,
+        unorganized: 1,
+      });
+      expect(res.json.workspaces[0].entries).toMatchObject([
+        { account: 'main', file: 'pref.md', name: '偏好', type: 'user', indexed: true, unorganized: true },
+      ]);
+    } finally {
+      setWorkspaceSource(null);
+      if (prevClaude === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = prevClaude;
+      if (prevSub === undefined) delete process.env.COSYEE_SUBAGENT_ACCOUNTS_DIR;
+      else process.env.COSYEE_SUBAGENT_ACCOUNTS_DIR = prevSub;
+    }
   });
 });

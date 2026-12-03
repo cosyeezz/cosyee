@@ -31,6 +31,7 @@ import '../context/ContextPanel.css';
 import '../sidebar/Sidebar.css';
 import { ChangeCard } from './ChangeCard';
 import { Count, IssueRow } from './IssueRow';
+import { MemoryTab } from './MemoryTab';
 import { MonitorTab } from './MonitorTab';
 import { NetworkTab } from './NetworkTab';
 import { bugCommand, bugIssues, byLastAt, changeTargets, EVOLVE_COMMAND, isIssueList, STATUS_TAB, TAB_LABEL, targetLabel, type EvolveTab } from './model';
@@ -54,7 +55,7 @@ export interface EvolvePanelProps {
   onStartInNewSession: (text: string, cwd?: string) => void;
 }
 
-type ListStatus = 'open' | 'resolved' | 'ignored';
+type ListStatus = 'open' | 'resolved' | 'watching' | 'ignored';
 const ALL = '__all__';
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -153,19 +154,21 @@ export function EvolvePanel({ summary: summaryProp, rev, focusTarget, onClose, o
 
   // 当前页签的数据：切换时拉一次，服务端推送时静默再拉
   useEffect(() => {
-    if (tab !== 'monitor' && tab !== 'network') loadIssues(tab);
+    if (tab !== 'monitor' && tab !== 'network' && tab !== 'memory') loadIssues(tab);
     if (tab === 'resolved' || changes === null) loadChanges();
   }, [tab, rev, loadIssues, loadChanges]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // 「网络」页自己拉数据：头部刷新按钮只给它一个信号
+  // 「网络」「记忆」页自己拉数据：头部刷新按钮只给它们一个信号
   const [netKick, setNetKick] = useState(0);
+  const [memKick, setMemKick] = useState(0);
   const refreshAll = useCallback(() => {
     if (tab === 'network') setNetKick((n) => n + 1);
+    else if (tab === 'memory') setMemKick((n) => n + 1);
     else if (tab !== 'monitor') loadIssues(tab);
     loadChanges();
   }, [tab, loadIssues, loadChanges]);
 
-  const status: ListStatus | null = tab === 'monitor' || tab === 'network' ? null : tab;
+  const status: ListStatus | null = tab === 'monitor' || tab === 'network' || tab === 'memory' ? null : tab;
   const rawIssues = status ? lists[status] ?? null : null;
   const shown = useLeavingList(rawIssues, (i) => i.id, tab);
   const shownIssues = useMemo(() => shown.map((s) => s.item), [shown]);
@@ -187,7 +190,7 @@ export function EvolvePanel({ summary: summaryProp, rev, focusTarget, onClose, o
       }
       const extra = shownIssues.filter((i) => !out.has(i.target));
       fromIssues(extra);
-    } else if (tab === 'ignored') {
+    } else if (tab === 'ignored' || tab === 'watching') {
       fromIssues(shownIssues);
       for (const e of out.values()) {
         const t = summary?.targets.find((x) => x.target === e.target);
@@ -195,7 +198,7 @@ export function EvolvePanel({ summary: summaryProp, rev, focusTarget, onClose, o
       }
     } else if (tab === 'resolved') {
       fromIssues(shownIssues);
-      const all = [...shownIssues, ...(lists.open ?? []), ...(lists.ignored ?? [])];
+      const all = [...shownIssues, ...(lists.open ?? []), ...(lists.watching ?? []), ...(lists.ignored ?? [])];
       for (const c of changes ?? []) {
         for (const t of changeTargets(c, all)) {
           if (!out.has(t)) out.set(t, { key: t, target: t, label: targetLabel(summary, t), count: 0, severe: false, due: false, upstream: [] });
@@ -208,7 +211,7 @@ export function EvolvePanel({ summary: summaryProp, rev, focusTarget, onClose, o
     else list.sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
     if (tab === 'resolved') list.unshift({ key: ALL, target: null, label: '全部改动', count: (changes ?? []).length, severe: false, due: false, upstream: [] });
     return list;
-  }, [tab, summary, shownIssues, changes, lists.open, lists.ignored]);
+  }, [tab, summary, shownIssues, changes, lists.open, lists.watching, lists.ignored]);
 
   const effKey = entries.some((e) => e.key === sel) ? sel : entries[0]?.key ?? null;
   const entry = entries.find((e) => e.key === effKey) ?? null;
@@ -340,7 +343,7 @@ export function EvolvePanel({ summary: summaryProp, rev, focusTarget, onClose, o
   const visibleRows = shown.filter((s) => !selTarget || s.item.target === selTarget).sort((a, b) => byLastAt(a.item, b.item));
   const error = status ? errs[status] ?? null : null;
   const noData = status !== null && rawIssues === null;
-  const allIssuesForChanges = [...shownIssues, ...(lists.open ?? []), ...(lists.ignored ?? [])];
+  const allIssuesForChanges = [...shownIssues, ...(lists.open ?? []), ...(lists.watching ?? []), ...(lists.ignored ?? [])];
   const visibleChanges = (changes ?? [])
     .filter((c) => !selTarget || changeTargets(c, allIssuesForChanges).includes(selTarget))
     .sort((a, b) => b.at - a.at);
@@ -396,6 +399,15 @@ export function EvolvePanel({ summary: summaryProp, rev, focusTarget, onClose, o
               }}
             />
           </div>
+        ) : tab === 'memory' ? (
+          <MemoryTab
+            kick={memKick}
+            rev={rev}
+            onCurate={(wsKey, wsPath) => {
+              onStartInNewSession(`${EVOLVE_COMMAND} memory:${wsKey}`, wsPath);
+              close();
+            }}
+          />
         ) : (
           <div className="cz-evolve__body">
             <nav className="cz-evolve__aside" aria-label="内置对象">
@@ -534,9 +546,15 @@ export function EvolvePanel({ summary: summaryProp, rev, focusTarget, onClose, o
                   ))}
                   {visibleRows.length === 0 && tab !== 'resolved' && (
                     <div className="cz-evolve-state">
-                      <div className="cz-evolve-state__title">{tab === 'open' ? '这个对象没有待处理的问题' : '没有已忽略的问题'}</div>
+                      <div className="cz-evolve-state__title">
+                        {tab === 'open' ? '这个对象没有待处理的问题' : tab === 'watching' ? '没有观察中的问题' : '没有已忽略的问题'}
+                      </div>
                       <div className="cz-evolve-state__desc">
-                        {tab === 'open' ? '运行中发现的慢调用、卡住、重复重试等会汇总在这里。' : '被忽略的问题不再计入提醒，可以随时重新打开。'}
+                        {tab === 'open'
+                          ? '运行中发现的慢调用、卡住、重复重试等会汇总在这里。'
+                          : tab === 'watching'
+                          ? '优化时暂不改动的问题会转入观察，再出现多次或变为严重问题时会自动重新打开。'
+                          : '被忽略的问题不再计入提醒，可以随时重新打开。'}
                       </div>
                     </div>
                   )}

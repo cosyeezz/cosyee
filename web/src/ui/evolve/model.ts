@@ -3,6 +3,8 @@ import { evolveTargetLabel } from '@cosyee/shared';
 import type {
   EvolveChange,
   EvolveIssue,
+  EvolveMemoryEntry,
+  EvolveMemoryView,
   EvolveSummary,
   EvolveTarget,
   IssueKind,
@@ -35,12 +37,14 @@ export const LAYER_LABEL: Record<IssueLayer, string> = {
   code: '源码',
 };
 
-export const STATUS_TAB = ['open', 'resolved', 'ignored', 'monitor', 'network'] as const;
+export const STATUS_TAB = ['open', 'resolved', 'watching', 'ignored', 'memory', 'monitor', 'network'] as const;
 export type EvolveTab = (typeof STATUS_TAB)[number];
 export const TAB_LABEL: Record<EvolveTab, string> = {
   open: '待处理',
   resolved: '已解决',
+  watching: '观察中',
   ignored: '已忽略',
+  memory: '记忆',
   monitor: '运行监控',
   network: '网络',
 };
@@ -71,6 +75,49 @@ export function isStats(v: unknown): v is MonitorStats {
   const s = v as MonitorStats | null;
   return !!s && typeof s === 'object' && Array.isArray(s.byTool) && Array.isArray(s.byBackend)
     && Array.isArray(s.slow) && Array.isArray(s.errors) && Array.isArray(s.orphans);
+}
+
+export function isMemoryView(v: unknown): v is EvolveMemoryView {
+  const m = v as EvolveMemoryView | null;
+  return (
+    !!m &&
+    typeof m === 'object' &&
+    Array.isArray(m.workspaces) &&
+    !!m.thresholds &&
+    typeof m.thresholds.count === 'number' &&
+    typeof m.thresholds.days === 'number'
+  );
+}
+
+export const MEMORY_TYPE_ORDER = ['user', 'feedback', 'project', 'reference', 'other'] as const;
+export type MemoryGroupKey = (typeof MEMORY_TYPE_ORDER)[number];
+export const MEMORY_TYPE_LABEL: Record<MemoryGroupKey, string> = {
+  user: '用户',
+  feedback: '反馈',
+  project: '项目',
+  reference: '参考',
+  other: '其他',
+};
+
+export function memoryGroupKey(type: string): MemoryGroupKey {
+  const t = type.trim().toLowerCase();
+  if (t === 'user' || t === 'feedback' || t === 'project' || t === 'reference') return t;
+  return 'other';
+}
+
+export function groupMemoryEntries(entries: EvolveMemoryEntry[]): { key: MemoryGroupKey; label: string; entries: EvolveMemoryEntry[] }[] {
+  const buckets = new Map<MemoryGroupKey, EvolveMemoryEntry[]>();
+  for (const k of MEMORY_TYPE_ORDER) buckets.set(k, []);
+  for (const e of entries) buckets.get(memoryGroupKey(e.type))!.push(e);
+  const out: { key: MemoryGroupKey; label: string; entries: EvolveMemoryEntry[] }[] = [];
+  for (const k of MEMORY_TYPE_ORDER) {
+    const list = buckets.get(k)!;
+    if (list.length > 0) {
+      list.sort((a, b) => b.mtime - a.mtime);
+      out.push({ key: k, label: MEMORY_TYPE_LABEL[k], entries: list });
+    }
+  }
+  return out;
 }
 
 /** 更新时间倒序 */

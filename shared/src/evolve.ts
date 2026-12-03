@@ -3,13 +3,15 @@
 // 接口（全部 JSON；/api/evolve/report、/api/evolve/list、/api/evolve/apply、/api/evolve/merge、/api/evolve/revert、/api/evolve/resolve 同时接受 agent token）：
 //   GET  /api/evolve/settings                                       → { enabled: boolean }
 //   POST /api/evolve/settings    { enabled: boolean }               → { ok: true; enabled: boolean }
-//   GET  /api/evolve/issues?status=open|resolved|ignored|archived  → EvolveIssueList
+//   GET  /api/evolve/issues?status=open|resolved|ignored|watching|archived → EvolveIssueList
 //   POST /api/evolve/issues/:id  { status?, layer? }               → EvolveIssue
 //   POST /api/evolve/report      EvolveReportInput                  → { ok: true; issue?: EvolveIssue; ignored?: true } | 400 { error }
 //   GET  /api/evolve/list?target=                                   → EvolveListResult（cosyee-evolve list 用）
 //   POST /api/evolve/apply       EvolveApplyInput                   → { ok: true; change: EvolveChange } | 400 { error; details? }
 //   POST /api/evolve/revert      { changeId }                       → { ok: true } | 400 { error }
 //   POST /api/evolve/resolve     { ids: string[]; commit: string }  → { ok: true; issues: EvolveIssue[] }（bug 模式：标记已修复并记录提交）
+//   POST /api/evolve/triage      EvolveTriageInput                  → { ok: true; issues: EvolveIssue[] } | 400 { error; details? }（优化收尾：转代码层 / 转观察中；同时接受 agent token）
+//   GET  /api/evolve/memory                                         → EvolveMemoryView（面板「记忆」页，只读）
 //   POST /api/evolve/merge       { file; content }                  → { ok: true }（合并出厂更新：写入合并结果并把底稿推进到新出厂版本）
 //   POST /api/evolve/promote     { file }                           → { ok: true }（仅源码模式：用户副本回写为出厂版本）
 //   GET  /api/evolve/changes                                        → { changes: EvolveChange[] }
@@ -69,7 +71,11 @@ export type IssueKind =
 
 export const ISSUE_LAYERS = ['text', 'schema', 'config', 'script', 'code'] as const;
 export type IssueLayer = (typeof ISSUE_LAYERS)[number];
-export type IssueStatus = 'open' | 'resolved' | 'ignored' | 'archived';
+/** watching：优化时判定暂不改、转入观察；再出现 WATCH_REOPEN_COUNT 次或变成严重问题时自动重开 */
+export type IssueStatus = 'open' | 'resolved' | 'ignored' | 'watching' | 'archived';
+
+/** 观察中的问题再出现这么多次就重开 */
+export const WATCH_REOPEN_COUNT = 2;
 
 export type ToolCallStatus = 'running' | 'ok' | 'error' | 'cancelled' | 'backgrounded';
 
@@ -142,6 +148,64 @@ export interface EvolveIssue {
   changeId?: string;
   /** bug 模式修复后记录的提交哈希 */
   fixCommit?: string;
+  /** 转入观察时的 count；离开 watching 时清除 */
+  watchBase?: number;
+  /** 转入观察的时间；离开 watching 时清除 */
+  watchedAt?: number;
+}
+
+/** 优化收尾：把仍为 open 的问题转代码层（交「解决 bug」）或转入观察；两组不能重叠 */
+export interface EvolveTriageInput {
+  codeIds?: string[];
+  watchIds?: string[];
+}
+
+/** 一条记忆文件（不含 MEMORY.md） */
+export interface EvolveMemoryEntry {
+  /** 账号：main 或委派账号 id */
+  account: string;
+  /** 相对记忆目录的路径 */
+  file: string;
+  /** frontmatter name；没有时为空串 */
+  name: string;
+  description: string;
+  /** frontmatter metadata.type（或顶层 type）：user | feedback | project | reference | 其他 / 空串 */
+  type: string;
+  /** 去掉 frontmatter 后的正文 */
+  body: string;
+  chars: number;
+  mtime: number;
+  /** 修改时间晚于上次整理 */
+  unorganized: boolean;
+  /** 同目录 MEMORY.md 里有指向它的链接 */
+  indexed: boolean;
+}
+
+export interface EvolveMemoryDir {
+  account: string;
+  path: string;
+  /** MEMORY.md 原文；不存在时为 null */
+  index: string | null;
+  /** MEMORY.md 里指向不存在文件的链接 */
+  danglingLinks: string[];
+}
+
+export interface EvolveMemoryWorkspace {
+  /** memory:<wsKey> 里的 wsKey */
+  wsKey: string;
+  name: string;
+  path: string;
+  /** 上次整理时间；从未整理为 null */
+  lastCuratedAt: number | null;
+  unorganized: number;
+  dirs: EvolveMemoryDir[];
+  entries: EvolveMemoryEntry[];
+}
+
+export interface EvolveMemoryView {
+  workspaces: EvolveMemoryWorkspace[];
+  /** 自动上报门槛 */
+  thresholds: { count: number; days: number };
 }
 
 export interface EvolveReportInput {

@@ -579,6 +579,39 @@ dd.cz-evolve-net__cands { margin-top: 0; }
 }
 .cz-evolve-net__input:focus { outline: none; border-color: var(--accent); }
 
+/* ───── 记忆 ───── */
+.cz-evolve-issue__watch { color: var(--text-2); font-variant-numeric: tabular-nums; }
+.cz-evolve-mem__ws-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 11px;
+  color: var(--text-3);
+}
+.cz-evolve-mem__unorg { flex: none; color: var(--danger); font-weight: 500; font-variant-numeric: tabular-nums; }
+.cz-evolve-mem__summary { font-size: var(--fs-xs); color: var(--text-2); line-height: 1.5; }
+.cz-evolve-mem__warn {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 6px 8px;
+  border: 1px solid color-mix(in srgb, var(--warn) 38%, var(--border));
+  border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--warn) 8%, transparent);
+  font-size: var(--fs-xs);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.cz-evolve-mem__warn > .icon { flex: none; margin-top: 2px; color: var(--warn); }
+.cz-evolve-mem__groups { display: flex; flex-direction: column; gap: 10px; }
+.cz-evolve-mem__group { display: flex; flex-direction: column; }
+.cz-evolve-mem__desc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; color: var(--text-2); }
+.cz-evolve-mem__file { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: 10.5px; color: var(--text-3); }
+
 /* ───── 窄宽度：对象列表变成顶部横排标签 ───── */
 @container cz-evolve (max-width: 639.98px) {
   .cz-evolve__head { flex-wrap: wrap; gap: 8px; }
@@ -595,7 +628,7 @@ dd.cz-evolve-net__cands { margin-top: 0; }
   .cz-evolve-obj-wrap { max-width: 200px; }
   .cz-evolve-obj { padding: 6px 10px; gap: 4px; white-space: nowrap; }
   .cz-evolve-obj__name { flex: 0 1 auto; }
-  .cz-evolve-obj__chars, .cz-evolve-obj .cz-evolve-bar { display: none; }
+  .cz-evolve-obj__chars, .cz-evolve-obj .cz-evolve-bar, .cz-evolve-mem__ws-meta { display: none; }
   .cz-evolve-mon__tables { grid-template-columns: minmax(0, 1fr); }
   .cz-evolve-peer__main { grid-template-columns: 8px minmax(0, 1fr) auto; }
   .cz-evolve-peer__via { display: none; }

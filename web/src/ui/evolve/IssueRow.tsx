@@ -75,6 +75,8 @@ export function IssueRow({ issue, expanded, onToggle, fresh, leaving, busy, onSt
   const bodyId = useId();
   const now = Date.now();
   const closed = issue.status === 'ignored' || issue.status === 'resolved';
+  const watching = issue.status === 'watching';
+  const watchAfter = watching && issue.watchBase !== undefined ? Math.max(0, issue.count - issue.watchBase) : null;
   return (
     <div
       className={`cz-evolve-issue${expanded ? ' is-open' : ''}${fresh ? ' is-fresh' : ''}${leaving ? ' is-leaving' : ''}${issue.severe ? ' is-severe' : ''}`}
@@ -97,6 +99,9 @@ export function IssueRow({ issue, expanded, onToggle, fresh, leaving, busy, onSt
                 <span className="cz-evolve-tag">{KIND_LABEL[issue.kind] ?? issue.kind}</span>
                 <span className="cz-evolve-tag is-layer">{LAYER_LABEL[issue.layer] ?? issue.layer}</span>
                 <span title={formatAbsoluteTime(issue.lastAt)}>{formatRelativeTime(issue.lastAt, now)}</span>
+                {watchAfter !== null && (
+                  <span className="cz-evolve-issue__watch">观察后再出现 {watchAfter} 次</span>
+                )}
               </span>
             </span>
             <span className="cz-evolve-issue__count" title={`出现 ${issue.count} 次`}>
@@ -154,6 +159,14 @@ export function IssueRow({ issue, expanded, onToggle, fresh, leaving, busy, onSt
                   <Icon name="undo" size={12} />
                   重新打开
                 </button>
+              ) : watching ? (
+                <>
+                  <button type="button" className="cz-evolve-btn" disabled={busy} onClick={() => onStatus('open')}>
+                    <Icon name="undo" size={12} />
+                    重新打开
+                  </button>
+                  <button type="button" className="cz-evolve-btn" disabled={busy} onClick={() => onStatus('ignored')}>忽略</button>
+                </>
               ) : (
                 <>
                   <button type="button" className="cz-evolve-btn" disabled={busy} onClick={() => onStatus('ignored')}>忽略</button>

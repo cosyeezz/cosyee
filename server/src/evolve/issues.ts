@@ -5,15 +5,27 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   ISSUE_LAYERS,
+  WATCH_REOPEN_COUNT,
   type Evidence,
   type EvolveIssue,
   type EvolveSummary,
   type EvolveTarget,
   type EvolveTargetSummary,
+  type EvolveTriageInput,
   type IssueKind,
   type IssueLayer,
   type IssueStatus,
 } from '@cosyee/shared';
+
+export class IssueValidationError extends Error {
+  constructor(
+    message: string,
+    readonly details: string[],
+  ) {
+    super(message);
+    this.name = 'IssueValidationError';
+  }
+}
 
 export interface IssueStoreOptions {
   /** <数据目录>/evolve/issues.json */
@@ -133,17 +145,23 @@ export class IssueStore {
     const wasOpenSevere = issue?.status === 'open' && issue.severe;
     const suggestion = input.suggestion?.trim().slice(0, SUGGESTION_MAX);
 
+    let reopenedFromWatch = false;
     if (issue) {
       issue.count++;
       issue.lastAt = now;
       issue.severe = issue.severe || !!input.severe;
       if (input.layer) issue.layer = input.layer;
       if (suggestion) issue.suggestion = suggestion;
-      // 已解决 / 已归档的又出现了就重开；已忽略的只累加
+      // 已解决 / 已归档的又出现了就重开；观察中的再出现达到阈值或本次为严重问题时重开，否则只累加；已忽略的只累加
       if (issue.status === 'resolved' || issue.status === 'archived') {
         issue.status = 'open';
         delete issue.changeId;
         delete issue.fixCommit;
+      } else if (issue.status === 'watching') {
+        if (issue.count - (issue.watchBase ?? issue.count) >= WATCH_REOPEN_COUNT || !!input.severe) {
+          this.applyStatus(issue, 'open');
+          reopenedFromWatch = true;
+        }
       }
     } else {
       issue = {
@@ -167,7 +185,7 @@ export class IssueStore {
 
     this.schedulePersist();
     const newSevere = issue.status === 'open' && issue.severe && !wasOpenSevere;
-    if (newSevere || (!wasDue && this.isDue(target))) this.emitNow(target);
+    if (newSevere || reopenedFromWatch || (!wasDue && this.isDue(target))) this.emitNow(target);
     else this.emitThrottled();
     return structuredClone(issue);
   }
@@ -235,7 +253,69 @@ export class IssueStore {
     return done;
   }
 
-  /** 超过 archiveDays 天仍只出现过 1 次的问题归档；返回归档条数 */
+  /** 优化收尾：把仍为 open 的问题转代码层（layer=code）或转入观察（status=watching）；先全量校验再修改 */
+  triage(input: EvolveTriageInput): EvolveIssue[] {
+    const codeIds: string[] = [];
+    const codeSet = new Set<string>();
+    for (const raw of input.codeIds ?? []) {
+      const id = typeof raw === 'string' ? raw.trim() : '';
+      if (id && !codeSet.has(id)) {
+        codeSet.add(id);
+        codeIds.push(id);
+      }
+    }
+    const watchIds: string[] = [];
+    const watchSet = new Set<string>();
+    for (const raw of input.watchIds ?? []) {
+      const id = typeof raw === 'string' ? raw.trim() : '';
+      if (id && !watchSet.has(id)) {
+        watchSet.add(id);
+        watchIds.push(id);
+      }
+    }
+    if (!codeIds.length && !watchIds.length) {
+      throw new IssueValidationError('codeIds 和 watchIds 至少需要提供一个', ['codeIds 和 watchIds 不能同时为空']);
+    }
+
+    const overlap = codeIds.filter((id) => watchSet.has(id));
+    const missing: string[] = [];
+    const nonOpen: string[] = [];
+    const checked = new Set<string>();
+    for (const id of [...codeIds, ...watchIds]) {
+      if (checked.has(id)) continue;
+      checked.add(id);
+      const issue = this.issues.get(id);
+      if (!issue) missing.push(id);
+      else if (issue.status !== 'open') nonOpen.push(`${id} (${issue.status})`);
+    }
+
+    const details: string[] = [];
+    if (overlap.length) details.push(`codeIds 与 watchIds 不能重叠: ${overlap.join(', ')}`);
+    if (missing.length) details.push(`问题不存在: ${missing.join(', ')}`);
+    if (nonOpen.length) details.push(`仅允许处理 open 状态的问题: ${nonOpen.join(', ')}`);
+    if (details.length) {
+      throw new IssueValidationError(`分流校验失败：${details.join('；')}`, details);
+    }
+
+    const now = this.now();
+    const updated: EvolveIssue[] = [];
+    for (const id of codeIds) {
+      const issue = this.issues.get(id)!;
+      issue.layer = 'code';
+      updated.push(structuredClone(issue));
+    }
+    for (const id of watchIds) {
+      const issue = this.issues.get(id)!;
+      issue.status = 'watching';
+      issue.watchBase = issue.count;
+      issue.watchedAt = now;
+      updated.push(structuredClone(issue));
+    }
+    this.changed();
+    return updated;
+  }
+
+  /** 超过 archiveDays 天仍只出现过 1 次的 open 问题或长期未复现的 watching 问题归档；返回归档条数 */
   archiveStale(): number {
     this.archivedAt = this.now();
     const n = this.archive();
@@ -336,6 +416,9 @@ export class IssueStore {
       if (issue.status === 'open' && issue.count === 1 && (issue.reopenedAt ?? issue.firstAt) < cutoff) {
         issue.status = 'archived';
         n++;
+      } else if (issue.status === 'watching' && Math.max(issue.lastAt, issue.watchedAt ?? 0) < cutoff) {
+        this.applyStatus(issue, 'archived');
+        n++;
       }
     }
     return n;
@@ -354,6 +437,13 @@ export class IssueStore {
   private applyStatus(issue: EvolveIssue, status: IssueStatus, changeId?: string): void {
     // 手动重开后重新计归档期限，不然下一次清理又被归档
     if (status === 'open' && issue.status !== 'open') issue.reopenedAt = this.now();
+    if (issue.status === 'watching' && status !== 'watching') {
+      delete issue.watchBase;
+      delete issue.watchedAt;
+    } else if (status === 'watching' && issue.status !== 'watching') {
+      issue.watchBase = issue.count;
+      issue.watchedAt = this.now();
+    }
     issue.status = status;
     if (changeId) issue.changeId = changeId;
     else if (status === 'open') {

@@ -117,6 +117,7 @@ function usage(exitCode = 0) {
     '  apply <changes.json> [--json]                 校验并写入批准的优化改动',
     '  revert <changeId> [--json]                    回退一次已应用的变更',
     '  resolve <iss…> --commit <hash> [--json]       将问题标为已解决并记录修复提交',
+    '  triage [--code <iss…>] [--watch <iss…>] [--json] 将未处理问题转代码层或转入观察',
     '  merge <file> <merged-content-file> [--json]   合并出厂更新并推进底稿',
   ].join('\\n');
   const out = exitCode === 0 ? process.stdout : process.stderr;
@@ -135,7 +136,7 @@ for (const a of rawArgs) {
 const cmd = rest[0];
 if (!cmd) usage(2);
 if (cmd === '-h' || cmd === '--help' || rest.includes('-h') || rest.includes('--help')) usage(0);
-if (cmd !== 'list' && cmd !== 'apply' && cmd !== 'revert' && cmd !== 'merge' && cmd !== 'resolve') {
+if (cmd !== 'list' && cmd !== 'apply' && cmd !== 'revert' && cmd !== 'merge' && cmd !== 'resolve' && cmd !== 'triage') {
   process.stderr.write(\`未知命令：\${cmd}\\n\`);
   usage(2);
 }
@@ -378,6 +379,66 @@ async function main() {
     } else {
       console.log(\`已解决问题 (\${resolved.length})，提交 \${commit}: \${resolved.map((x) => x.id).join(', ')}\`);
     }
+    return;
+  }
+
+  if (cmd === 'triage') {
+    const codeIds = [];
+    const watchIds = [];
+    let mode = null;
+    for (let i = 1; i < rest.length; i++) {
+      const a = rest[i];
+      if (a === '--code') {
+        mode = 'code';
+      } else if (a.startsWith('--code=')) {
+        const v = a.slice(7);
+        if (!v) {
+          process.stderr.write('--code 后面要写问题 id\\n');
+          process.exit(2);
+        }
+        codeIds.push(v);
+        mode = null;
+      } else if (a === '--watch') {
+        mode = 'watch';
+      } else if (a.startsWith('--watch=')) {
+        const v = a.slice(8);
+        if (!v) {
+          process.stderr.write('--watch 后面要写问题 id\\n');
+          process.exit(2);
+        }
+        watchIds.push(v);
+        mode = null;
+      } else if (a.startsWith('-')) {
+        process.stderr.write(\`未知参数：\${a}\\n\`);
+        usage(2);
+      } else if (mode === 'code') {
+        codeIds.push(a);
+      } else if (mode === 'watch') {
+        watchIds.push(a);
+      } else {
+        process.stderr.write(\`缺少分组参数（--code 或 --watch）：\${a}\\n\`);
+        usage(2);
+      }
+    }
+    if (!codeIds.length && !watchIds.length) {
+      process.stderr.write('用法: cosyee-evolve triage [--code <iss…>] [--watch <iss…>] [--json]\\n');
+      process.exit(2);
+    }
+    const payload = {};
+    if (codeIds.length) payload.codeIds = codeIds;
+    if (watchIds.length) payload.watchIds = watchIds;
+    const data = await callApi('POST', '/api/evolve/triage', payload);
+    if (jsonOut) {
+      console.log(JSON.stringify(data, null, 2));
+      return;
+    }
+    const issues = Array.isArray(data?.issues) ? data.issues : [];
+    const codeSet = new Set(codeIds);
+    const watchSet = new Set(watchIds);
+    const turnedCode = issues.filter((x) => codeSet.has(x.id)).map((x) => x.id);
+    const turnedWatch = issues.filter((x) => watchSet.has(x.id)).map((x) => x.id);
+    if (turnedCode.length) console.log(\`已转代码层 (\${turnedCode.length}): \${turnedCode.join(', ')}\`);
+    if (turnedWatch.length) console.log(\`已转观察中 (\${turnedWatch.length}): \${turnedWatch.join(', ')}\`);
     return;
   }
 

@@ -49,6 +49,7 @@ import type { BrowserManager } from './browser/manager.js';
 import { elementTarget, elementText, toElement } from './browser/elements.js';
 import { SOCIAL_SITES, isSocialPlatform, loggedInFrom } from './browser/sites.js';
 import { EvolveValidationError } from './evolve/apply.js';
+import { IssueValidationError } from './evolve/issues.js';
 import type { EvolveService } from './evolve/service.js';
 import type { NetworkService } from './tailnet/watch.js';
 import { TailnetApiError, type TailnetApi } from './tailnet/api.js';
@@ -1289,7 +1290,7 @@ export function createHandler(deps: HttpDeps) {
 
   const packRoutes = packAgentRoutes(deps.packs ?? new Map());
 
-  const EVOLVE_STATUSES: ReadonlySet<string> = new Set<IssueStatus>(['open', 'resolved', 'ignored', 'archived']);
+  const EVOLVE_STATUSES: ReadonlySet<string> = new Set<IssueStatus>(['open', 'resolved', 'ignored', 'watching', 'archived']);
   const EVOLVE_LAYERS: ReadonlySet<string> = new Set<string>(ISSUE_LAYERS);
 
   async function tailnetRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string, q: URLSearchParams): Promise<void> {
@@ -1682,6 +1683,36 @@ export function createHandler(deps: HttpDeps) {
       }
     }
 
+    if (method === 'POST' && p === '/api/evolve/triage') {
+      const body = await readJson(req);
+      const parseIds = (raw: unknown): string[] | null => {
+        if (raw === undefined) return [];
+        if (!Array.isArray(raw) || !raw.every((id: unknown) => typeof id === 'string' && id.trim().length > 0)) {
+          return null;
+        }
+        return (raw as string[]).map((id) => id.trim());
+      };
+      const codeIds = parseIds(body.codeIds);
+      if (codeIds === null) return sendJson(res, 400, { error: 'codeIds 必须是非空字符串数组' });
+      const watchIds = parseIds(body.watchIds);
+      if (watchIds === null) return sendJson(res, 400, { error: 'watchIds 必须是非空字符串数组' });
+      if (!codeIds.length && !watchIds.length) {
+        return sendJson(res, 400, { error: 'codeIds 和 watchIds 至少需要提供一项非空数组' });
+      }
+      try {
+        const issues = evolve.triage({
+          ...(codeIds.length ? { codeIds } : {}),
+          ...(watchIds.length ? { watchIds } : {}),
+        });
+        return sendJson(res, 200, { ok: true, issues });
+      } catch (e) {
+        return sendJson(res, 400, {
+          error: e instanceof Error ? e.message : String(e),
+          ...(e instanceof IssueValidationError && e.details.length ? { details: e.details } : {}),
+        });
+      }
+    }
+
     if (method === 'POST' && p === '/api/evolve/merge') {
       const body = await readJson(req);
       if (typeof body.file !== 'string' || !body.file.trim()) return sendJson(res, 400, { error: '缺少 file' });
@@ -1710,6 +1741,10 @@ export function createHandler(deps: HttpDeps) {
 
     if (method === 'GET' && p === '/api/evolve/changes') {
       return sendJson(res, 200, { changes: evolve.listChanges() });
+    }
+
+    if (method === 'GET' && p === '/api/evolve/memory') {
+      return sendJson(res, 200, evolve.memoryView());
     }
 
     if (method === 'GET' && p === '/api/monitor/stats') {
@@ -2990,6 +3025,7 @@ const AGENT_EXACT_ROUTES: ReadonlySet<string> = new Set([
   '/api/evolve/resolve',
 ]);
 
+  '/api/evolve/triage',
 export type ParsedRange = { start: number; end: number } | 'invalid' | null;
 
 /** 解析 HTTP Range 请求头（支持 bytes=a-b、bytes=a-、bytes=-n）；无 Range 返回 null，非法/越界返回 'invalid' */

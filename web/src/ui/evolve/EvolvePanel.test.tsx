@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import type { EvolveIssue, EvolveSummary } from '@cosyee/shared';
+import type { EvolveIssue, EvolveMemoryView, EvolveSummary } from '@cosyee/shared';
 import { EvolvePanel } from './EvolvePanel';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -32,9 +32,9 @@ const issue: EvolveIssue = {
   count: 4, firstAt: Date.now() - 1000, lastAt: Date.now() - 500, status: 'open', evidence: [],
 };
 
-function stubFetch(handler: (url: string) => { ok: boolean; status: number; body: unknown }) {
-  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
-    const r = handler(String(url));
+function stubFetch(handler: (url: string, init?: RequestInit) => { ok: boolean; status: number; body: unknown }) {
+  vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+    const r = handler(String(url), init);
     return { ok: r.ok, status: r.status, json: async () => r.body };
   }));
 }
@@ -186,5 +186,230 @@ describe('EvolvePanel', () => {
     expect(head.getAttribute('aria-expanded')).toBe('true');
     expect(writeText).not.toHaveBeenCalled();
     expect(document.querySelector('.cz-evolve__notice')).toBeNull();
+  });
+
+  it('「观察中」页签列出观察中问题、显示观察后出现次数，展开提供重新打开和忽略操作', async () => {
+    const now = Date.now();
+    const w1: EvolveIssue = {
+      ...issue,
+      id: 'w1',
+      status: 'watching',
+      title: '观察中的慢调用',
+      count: 5,
+      watchBase: 3,
+      watchedAt: now - 3600_000,
+    };
+    const w2: EvolveIssue = {
+      ...issue,
+      id: 'w2',
+      status: 'watching',
+      title: '无基准的观察问题',
+      count: 2,
+      lastAt: now - 2000,
+    };
+    const posts: { url: string; body: unknown }[] = [];
+    let watchingList: EvolveIssue[] = [w1, w2];
+    stubFetch((url, init) => {
+      if (init?.method === 'POST' && url.includes('/api/evolve/issues/')) {
+        const body = JSON.parse(String(init.body));
+        posts.push({ url, body });
+        const id = url.split('/').pop();
+        watchingList = watchingList.filter((i) => i.id !== id);
+        return { ok: true, status: 200, body: { ...w1, id, ...body } };
+      }
+      if (url.includes('status=watching')) return { ok: true, status: 200, body: { issues: watchingList, summary } };
+      if (url.includes('/api/evolve/issues')) return { ok: true, status: 200, body: { issues: [issue], summary } };
+      return { ok: true, status: 200, body: { changes: [] } };
+    });
+    mount(<EvolvePanel summary={summary} {...props()} />);
+    await flush();
+
+    const segs = [...document.querySelectorAll<HTMLButtonElement>('.cz-evolve-seg__btn')];
+    const resolvedIdx = segs.findIndex((b) => b.textContent === '已解决');
+    const watchBtn = segs.find((b) => b.textContent === '观察中')!;
+    expect(segs.indexOf(watchBtn)).toBe(resolvedIdx + 1);
+
+    act(() => { watchBtn.click(); });
+    await flush();
+
+    expect(document.body.textContent).toContain('观察中的慢调用');
+    expect(document.body.textContent).toContain('观察后再出现 2 次');
+    // w2 没有 watchBase，不显示观察后出现次数
+    const rows = document.querySelectorAll('.cz-evolve-issue');
+    expect(rows).toHaveLength(2);
+    expect(rows[0]!.textContent).toContain('观察后再出现 2 次');
+    expect(rows[1]!.textContent).not.toContain('观察后再出现');
+
+    // 展开第一条：显示「重新打开」和「忽略」，不显示「标为已解决」
+    const head = rows[0]!.querySelector<HTMLButtonElement>('.cz-evolve-issue__head')!;
+    act(() => { head.click(); });
+    await flush();
+    const actionBtns = [...rows[0]!.querySelectorAll<HTMLButtonElement>('.cz-evolve-actions .cz-evolve-btn')];
+    expect(actionBtns.map((b) => b.textContent?.trim())).toEqual(['重新打开', '忽略']);
+
+    act(() => { actionBtns[0]!.click(); });
+    await flush();
+    expect(posts).toEqual([{ url: '/api/evolve/issues/w1', body: { status: 'open' } }]);
+
+    // 展开第二条（w2）并点击「忽略」
+    const w2Row = [...document.querySelectorAll('.cz-evolve-issue')].find((el) => el.textContent?.includes('无基准的观察问题'))!;
+    const head2 = w2Row.querySelector<HTMLButtonElement>('.cz-evolve-issue__head')!;
+    act(() => { head2.click(); });
+    await flush();
+    const ignoreBtn = [...w2Row.querySelectorAll<HTMLButtonElement>('.cz-evolve-actions .cz-evolve-btn')].find((b) => b.textContent?.trim() === '忽略')!;
+    act(() => { ignoreBtn.click(); });
+    await flush();
+    expect(posts[1]).toEqual({ url: '/api/evolve/issues/w2', body: { status: 'ignored' } });
+  });
+
+  it('「记忆」页签按类型分组展示、显示标签与失效链接警告、刷新重载、整理记忆带路径发起并在无条目时禁用', async () => {
+    const now = Date.now();
+    const memoryView: EvolveMemoryView = {
+      thresholds: { count: 5, days: 7 },
+      workspaces: [
+        {
+          wsKey: 'F--Cosyee',
+          name: 'Cosyee',
+          path: 'F:\\Cosyee',
+          lastCuratedAt: now - 2 * 3600_000,
+          unorganized: 2,
+          dirs: [
+            { account: 'main', path: 'C:\\mem\\main', index: '# MEMORY', danglingLinks: ['gone.md'] },
+          ],
+          entries: [
+            {
+              account: 'main',
+              file: 'other_note.md',
+              name: '',
+              description: '其他备注',
+              type: '',
+              body: '正文内容\n第二行',
+              chars: 20,
+              mtime: now - 60_000,
+              unorganized: false,
+              indexed: true,
+            },
+            {
+              account: 'sub1',
+              file: 'user_pref.md',
+              name: '用户偏好',
+              description: '用 npm 不用 pnpm',
+              type: 'user',
+              body: '始终使用 npm',
+              chars: 12,
+              mtime: now - 120_000,
+              unorganized: true,
+              indexed: false,
+            },
+            {
+              account: 'main',
+              file: 'fb.md',
+              name: '不要自动提交',
+              description: '改完不 commit',
+              type: 'feedback',
+              body: '由用户手动提交',
+              chars: 14,
+              mtime: now - 180_000,
+              unorganized: true,
+              indexed: true,
+            },
+          ],
+        },
+        {
+          wsKey: 'F--Empty',
+          name: 'EmptyProj',
+          path: 'F:\\Empty',
+          lastCuratedAt: null,
+          unorganized: 0,
+          dirs: [],
+          entries: [],
+        },
+      ],
+    };
+
+    let memCalls = 0;
+    stubFetch((url) => {
+      if (url === '/api/evolve/memory') {
+        memCalls++;
+        return { ok: true, status: 200, body: memoryView };
+      }
+      if (url.includes('/api/evolve/issues')) return { ok: true, status: 200, body: { issues: [issue], summary } };
+      return { ok: true, status: 200, body: { changes: [] } };
+    });
+
+    const src = { ...summary, sourceMode: true, sourceRepo: 'F:\\repo' };
+    const p = props();
+    mount(<EvolvePanel summary={src} {...p} />);
+    await flush();
+
+    const segs = [...document.querySelectorAll<HTMLButtonElement>('.cz-evolve-seg__btn')];
+    const memBtn = segs.find((b) => b.textContent === '记忆')!;
+    expect(segs.indexOf(memBtn)).toBeGreaterThan(segs.findIndex((b) => b.textContent === '观察中'));
+    expect(segs.indexOf(memBtn)).toBeLessThan(segs.findIndex((b) => b.textContent === '运行监控'));
+
+    act(() => { memBtn.click(); });
+    await flush();
+    expect(memCalls).toBe(1);
+
+    // 左侧卡片：工作空间名、未整理红点、上次整理 / 从未整理
+    const wsCards = document.querySelectorAll<HTMLButtonElement>('.cz-evolve-obj');
+    expect(wsCards).toHaveLength(2);
+    expect(wsCards[0]!.textContent).toContain('Cosyee');
+    expect(wsCards[0]!.querySelector('.cz-evolve-dot.is-severe')).not.toBeNull();
+    expect(wsCards[0]!.textContent).toContain('上次整理');
+    expect(wsCards[1]!.textContent).toContain('EmptyProj');
+    expect(wsCards[1]!.querySelector('.cz-evolve-dot.is-severe')).toBeNull();
+    expect(wsCards[1]!.textContent).toContain('从未整理');
+
+    // 右侧头与失效链接警告
+    const main = document.querySelector('.cz-evolve__main')!;
+    expect(main.textContent).toContain('未整理 2 条');
+    expect(main.textContent).toContain('自动提醒：≥5 条，或 ≥1 条且满 7 天');
+    expect(main.textContent).toContain('索引指向不存在的文件：gone.md');
+
+    // 分组顺序：用户 -> 反馈 -> 其他
+    const groupTitles = [...main.querySelectorAll('.cz-evolve-sec__title')].map((el) => el.textContent);
+    expect(groupTitles).toEqual(['用户1', '反馈1', '其他1']);
+
+    // 条目展示：名称/回退文件名、描述、账号标签、未整理/未写入索引标签
+    expect(main.textContent).toContain('用户偏好');
+    expect(main.textContent).toContain('用 npm 不用 pnpm');
+    expect(main.textContent).toContain('sub1');
+    expect(main.textContent).toContain('未整理');
+    expect(main.textContent).toContain('未写入索引');
+    expect(main.textContent).toContain('other_note.md');
+
+    // 展开第一行显示正文
+    const firstHead = main.querySelector<HTMLButtonElement>('.cz-evolve-issue__head')!;
+    act(() => { firstHead.click(); });
+    await flush();
+    expect(firstHead.getAttribute('aria-expanded')).toBe('true');
+    expect(main.textContent).toContain('始终使用 npm');
+
+    // 问题页签底栏按钮（「解决 bug」「优化」）不出现，只显示「整理记忆」
+    const foot = document.querySelector('.cz-evolve__foot')!;
+    expect(foot.querySelector('.is-bug')).toBeNull();
+    expect(foot.textContent).not.toContain('解决 bug');
+    const curateBtn = foot.querySelector<HTMLButtonElement>('.is-primary')!;
+    expect(curateBtn.textContent).toContain('整理记忆');
+    expect(curateBtn.disabled).toBe(false);
+
+    // 顶部刷新按钮会重新请求 /api/evolve/memory
+    const refreshBtn = document.querySelector<HTMLButtonElement>('button[aria-label="刷新"]')!;
+    act(() => { refreshBtn.click(); });
+    await flush();
+    expect(memCalls).toBe(2);
+
+    // 切换到空工作空间：「整理记忆」禁用
+    act(() => { wsCards[1]!.click(); });
+    await flush();
+    expect(document.querySelector<HTMLButtonElement>('.cz-evolve__foot .is-primary')!.disabled).toBe(true);
+
+    // 切回 Cosyee 点击「整理记忆」：带路径发送 /cosyee:evolve memory:F--Cosyee 并关闭面板
+    act(() => { wsCards[0]!.click(); });
+    await flush();
+    act(() => { document.querySelector<HTMLButtonElement>('.cz-evolve__foot .is-primary')!.click(); });
+    expect(p.onStartInNewSession).toHaveBeenCalledWith('/cosyee:evolve memory:F--Cosyee', 'F:\\Cosyee');
+    expect(p.onClose).toHaveBeenCalled();
   });
 });

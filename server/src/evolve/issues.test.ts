@@ -318,3 +318,135 @@ describe('IssueStore 落盘', () => {
     warn.mockRestore();
   });
 });
+
+describe('IssueStore watching 与 triage', () => {
+  it('triage 校验失败（不存在 / 非 open / 两组重叠 / 空入参）时抛错且不做部分修改', () => {
+    const store = make();
+    const openA = store.report(input({ title: 'open A' }));
+    const openB = store.report(input({ title: 'open B' }));
+    const resolvedC = store.report(input({ title: 'resolved C' }));
+    store.setStatus(resolvedC.id, 'resolved');
+    vi.advanceTimersByTime(2000);
+    pushed.length = 0;
+
+    // 空入参
+    expect(() => store.triage({})).toThrow();
+    expect(() => store.triage({ codeIds: [], watchIds: [] })).toThrow();
+
+    // 不存在的 id：拒绝且 openA 不被改
+    expect(() => store.triage({ codeIds: [openA.id], watchIds: ['iss_missing'] })).toThrow('iss_missing');
+    expect(store.get(openA.id)).toMatchObject({ layer: 'text', status: 'open' });
+
+    // 非 open 状态：拒绝且 openB 不被改
+    expect(() => store.triage({ codeIds: [openA.id, resolvedC.id], watchIds: [openB.id] })).toThrow(resolvedC.id);
+    expect(store.get(openA.id)).toMatchObject({ layer: 'text', status: 'open' });
+    expect(store.get(openB.id)).toMatchObject({ status: 'open' });
+
+    // 两组重叠：拒绝且不做修改
+    expect(() => store.triage({ codeIds: [openA.id], watchIds: [openA.id] })).toThrow(openA.id);
+    expect(store.get(openA.id)).toMatchObject({ layer: 'text', status: 'open' });
+    expect(pushed).toEqual([]);
+  });
+
+  it('triage 成功：codeIds 转代码层保持 open，watchIds 转 watching 并记 watchBase/watchedAt，一次落盘与推送', async () => {
+    const store = make();
+    const a = store.report(input({ title: 'bug A' }));
+    const b = store.report(input({ title: 'noise B' }));
+    store.report(input({ title: 'noise B' })); // count = 2
+    vi.advanceTimersByTime(2000);
+    pushed.length = 0;
+    now += 5000;
+
+    const updated = store.triage({ codeIds: [a.id], watchIds: [b.id] });
+    expect(updated).toHaveLength(2);
+    expect(updated[0]).toMatchObject({ id: a.id, layer: 'code', status: 'open' });
+    expect(updated[1]).toMatchObject({ id: b.id, status: 'watching', watchBase: 2, watchedAt: now });
+
+    // 返回的是副本
+    updated[0]!.layer = 'text';
+    expect(store.get(a.id)!.layer).toBe('code');
+
+    // 只推送一次，且 watching 不计入 summary
+    expect(pushed).toHaveLength(1);
+    expect(store.summary().targets).toMatchObject([{ target: 'agent:research', count: 1 }]);
+    expect(store.list('watching')).toHaveLength(1);
+
+    // 落盘后可重新读回
+    await store.flush();
+    expect(make().get(b.id)).toMatchObject({ status: 'watching', watchBase: 2, watchedAt: now });
+
+    // setStatus 离开 watching 时清除 watchBase / watchedAt
+    const moved = store.setStatus(b.id, 'ignored')!;
+    expect(moved.status).toBe('ignored');
+    expect(moved.watchBase).toBeUndefined();
+    expect(moved.watchedAt).toBeUndefined();
+  });
+
+  it('watching 再出现 1 次仍保持 watching，达到 2 次（WATCH_REOPEN_COUNT）自动重开并带 trigger 推送', () => {
+    const store = make({ config: () => ({ threshold: 10, archiveDays: 30 }) });
+    const w = store.report(input({ title: 'watch me' }));
+    store.triage({ watchIds: [w.id] });
+    vi.advanceTimersByTime(2000);
+    pushed.length = 0;
+
+    // 第 1 次复现：count=2，差值 1 < 2 → 保持 watching，不计入 summary，不带 trigger
+    now += 1000;
+    const after1 = store.report(input({ title: 'watch me' }));
+    expect(after1).toMatchObject({ id: w.id, status: 'watching', count: 2, watchBase: 1 });
+    expect(store.summary().targets).toEqual([]);
+    expect(triggers()).toEqual([]);
+
+    // 第 2 次复现：count=3，差值 2 >= 2 → 重开为 open，设置 reopenedAt，清除 watchBase/watchedAt，带 trigger 推送
+    now += 1000;
+    const after2 = store.report(input({ title: 'watch me' }));
+    expect(after2).toMatchObject({ id: w.id, status: 'open', count: 3, reopenedAt: now });
+    expect(after2.watchBase).toBeUndefined();
+    expect(after2.watchedAt).toBeUndefined();
+    expect(triggers()).toEqual(['agent:research']);
+  });
+
+  it('watching 收到 severe 上报立即重开并带 trigger 推送', () => {
+    const store = make();
+    const w = store.report(input({ title: 'watch severe' }));
+    store.triage({ watchIds: [w.id] });
+    vi.advanceTimersByTime(2000);
+    pushed.length = 0;
+
+    now += 1000;
+    const reopened = store.report(input({ title: 'watch severe', severe: true }));
+    expect(reopened).toMatchObject({ id: w.id, status: 'open', severe: true, count: 2, reopenedAt: now });
+    expect(reopened.watchBase).toBeUndefined();
+    expect(reopened.watchedAt).toBeUndefined();
+    expect(triggers()).toEqual(['agent:research']);
+  });
+
+  it('长期未复现的 watching 问题超过 archiveDays 后自动归档并清除 watchBase/watchedAt', () => {
+    const store = make();
+    const w = store.report(input({ title: 'stale watch' }));
+    store.report(input({ title: 'stale watch' })); // count = 2，验证不仅限 count===1
+    store.triage({ watchIds: [w.id] });
+
+    now += 30 * DAY;
+    expect(store.archiveStale()).toBe(0);
+    expect(store.get(w.id)!.status).toBe('watching');
+
+    now += 1;
+    expect(store.archiveStale()).toBe(1);
+    const archived = store.get(w.id)!;
+    expect(archived.status).toBe('archived');
+    expect(archived.watchBase).toBeUndefined();
+    expect(archived.watchedAt).toBeUndefined();
+  });
+
+  it('上次出现已久的问题刚转入观察时，归档期限从转入观察算起', () => {
+    const store = make();
+    const w = store.report(input({ title: 'old watch' }));
+    store.report(input({ title: 'old watch' }));
+    now += 40 * DAY;
+    store.triage({ watchIds: [w.id] });
+    expect(store.archiveStale()).toBe(0);
+    expect(store.get(w.id)!.status).toBe('watching');
+    now += 30 * DAY + 1;
+    expect(store.archiveStale()).toBe(1);
+  });
+});

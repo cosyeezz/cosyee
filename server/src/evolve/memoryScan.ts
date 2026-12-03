@@ -53,14 +53,14 @@ export function markCurated(stateFile: string, wsKey: string, at: number): void 
   }
 }
 
-interface WorkspaceGroup {
+export interface WorkspaceGroup {
   commonDir: string | null;
   rep: Workspace;
   paths: string[];
   seenPaths: Set<string>;
 }
 
-function groupWorkspaces(workspaces: readonly Workspace[]): WorkspaceGroup[] {
+export function groupWorkspaces(workspaces: readonly Workspace[]): WorkspaceGroup[] {
   const groups = new Map<string, WorkspaceGroup>();
   for (const w of workspaces) {
     if (!w?.path) continue;
@@ -86,6 +86,17 @@ function groupWorkspaces(workspaces: readonly Workspace[]): WorkspaceGroup[] {
   return [...groups.values()];
 }
 
+export function maxCuratedAt(curated: CuratedState, wsPaths: readonly string[]): number | undefined {
+  let lastCurated: number | undefined;
+  for (const wp of wsPaths) {
+    const ts = curated[encodeCwd(wp)];
+    if (ts !== undefined && (lastCurated === undefined || ts > lastCurated)) {
+      lastCurated = ts;
+    }
+  }
+  return lastCurated;
+}
+
 /**
  * 扫描各 workspace（同 git-common-dir 归并为主仓库）的 memory 收件箱：
  * 统计除 MEMORY.md 外 mtime 晚于上次整理时间的 .md 文件；
@@ -101,13 +112,7 @@ export function scanMemoryInbox(o: ScanMemoryInboxOptions): void {
 
   for (const group of groupWorkspaces(workspaces)) {
     const repKey = encodeCwd(group.rep.path);
-    let lastCurated: number | undefined;
-    for (const wp of group.paths) {
-      const ts = curated[encodeCwd(wp)];
-      if (ts !== undefined && (lastCurated === undefined || ts > lastCurated)) {
-        lastCurated = ts;
-      }
-    }
+    const lastCurated = maxCuratedAt(curated, group.paths);
 
     const dirs = memoryDirsForPaths(group.paths);
     if (!dirs.length) continue;

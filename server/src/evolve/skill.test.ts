@@ -81,7 +81,7 @@ describe('cosyee:evolve 插件', () => {
     expect(md).toContain('不要自动触发');
     expect(md).toContain('EnterPlanMode');
     expect(md).toContain('ExitPlanMode');
-    expect(md).toContain('不改的问题及原因');
+    expect(md).toContain('不改的问题及去向');
     expect(md).toContain('可以删的');
     expect(md).toContain('出厂更新的三方对比');
     expect(md).toContain('新会话生效');
@@ -172,6 +172,7 @@ describe('cosyee:evolve 插件', () => {
     expect(help.stdout).toContain('apply');
     expect(help.stdout).toContain('revert');
     expect(help.stdout).toContain('resolve');
+    expect(help.stdout).toContain('triage');
     expect(help.stdout).toContain('merge');
 
     // 起一个本地假服务验证 HTTP 交互
@@ -266,6 +267,19 @@ describe('cosyee:evolve 插件', () => {
             JSON.stringify({
               ok: true,
               issues: (b.ids ?? []).map((id) => ({ id, status: 'resolved', fixCommit: b.commit })),
+            }),
+          );
+          return;
+        }
+        if (req.url === '/api/evolve/triage') {
+          const b = body as { codeIds?: string[]; watchIds?: string[] };
+          res.end(
+            JSON.stringify({
+              ok: true,
+              issues: [
+                ...(b.codeIds ?? []).map((id) => ({ id, layer: 'code', status: 'open' })),
+                ...(b.watchIds ?? []).map((id) => ({ id, status: 'watching', watchBase: 1 })),
+              ],
             }),
           );
           return;
@@ -376,6 +390,32 @@ describe('cosyee:evolve 插件', () => {
 
       const rslMissingCommit = await runCli(['resolve', 'iss_1']);
       expect(rslMissingCommit.status).toBe(2);
+
+      // 8. triage
+      const tri = await runCli(['triage', '--code', 'iss_1', 'iss_2', '--watch', 'iss_3']);
+      expect(tri.status).toBe(0);
+      expect(tri.stdout).toContain('已转代码层 (2): iss_1, iss_2');
+      expect(tri.stdout).toContain('已转观察中 (1): iss_3');
+      expect(received[received.length - 1]).toMatchObject({
+        method: 'POST',
+        url: '/api/evolve/triage',
+        body: { codeIds: ['iss_1', 'iss_2'], watchIds: ['iss_3'] },
+      });
+
+      const triJson = await runCli(['triage', '--watch=iss_4', '--json']);
+      expect(triJson.status).toBe(0);
+      expect(JSON.parse(triJson.stdout)).toMatchObject({
+        ok: true,
+        issues: [{ id: 'iss_4', status: 'watching' }],
+      });
+      expect(received[received.length - 1]).toMatchObject({
+        method: 'POST',
+        url: '/api/evolve/triage',
+        body: { watchIds: ['iss_4'] },
+      });
+
+      const triEmpty = await runCli(['triage']);
+      expect(triEmpty.status).toBe(2);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

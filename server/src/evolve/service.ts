@@ -11,9 +11,11 @@ import type {
   EvolveChange,
   EvolveIssue,
   EvolveListResult,
+  EvolveMemoryView,
   EvolveReportInput,
   EvolveTarget,
   EvolveTargetSummary,
+  EvolveTriageInput,
   OrphanProcess,
   ServerMsg,
   ToolCallRecord,
@@ -32,6 +34,7 @@ import {
 } from './apply.js';
 import { IssueStore } from './issues.js';
 import { scanMemoryInbox } from './memoryScan.js';
+import { buildMemoryView } from './memoryView.js';
 import { Monitor, type MonitorSignal } from './monitor.js';
 import { listWorkspaces } from './roots.js';
 import { isBuiltinTarget, targetFiles, targetLabel } from './targets.js';
@@ -318,6 +321,17 @@ export class EvolveService {
 
   resolveWithCommit(ids: readonly string[], commit: string): EvolveIssue[] {
     return this.issues.resolveWithCommit(ids, commit);
+  }
+
+  triage(input: EvolveTriageInput): EvolveIssue[] {
+    return this.issues.triage(input);
+  }
+
+  memoryView(): EvolveMemoryView {
+    return buildMemoryView({
+      workspaces: listWorkspaces,
+      stateFile: this.memoryStateFile,
+    });
   }
 
   listChanges(): EvolveChange[] {
