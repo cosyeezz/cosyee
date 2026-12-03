@@ -67,13 +67,13 @@ function uiScriptPath(): string {
   return path.join(base, 'scripts', 'ui.mjs');
 }
 
-interface SpecRun<T> {
+export interface SpecRun<T> {
   code: number;
   data: T;
   stderr: string;
 }
 
-function runSpec<T>(root: string, sub: string, args: string[] = []): Promise<SpecRun<T>> {
+export function runSpec<T>(root: string, sub: string, args: string[] = []): Promise<SpecRun<T>> {
   const script = uiScriptPath();
   const env: NodeJS.ProcessEnv = {
     ...process.env,

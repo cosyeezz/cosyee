@@ -3,7 +3,7 @@ import type {
   AgyAccountList, BrowserHistoryItem, BrowserMarks, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateAccountGroup, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, AccountMode, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, LedgerBackend, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechSettingsPatch, SpeechSettingsView, SpeechStatus, SpeechTestOptions, SpeechTestResult, SpeechUsageKind, SpeechUsageView, SubagentConfig, SubagentMode, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, UsageInfo, VideoSettings, VideoStatus, Workspace,
   EvolveApplyInput, EvolveChange, EvolveIssue, EvolveIssueList, EvolveListResult, EvolveReportInput, IssueLayer, IssueStatus, MonitorStats, NetworkFixPrompt, NetworkStatus,
   TailnetAuthKey, TailnetAuthKeyInput, TailnetCredInfo, TailnetCredInput, TailnetDeviceList, TailnetOpResult, TailnetOverview, TailnetPruneResult, TransferRecord, TransferState, TransferTarget,
-  DesignApplyResult, DesignCheckResult, DesignData, DesignOverview, DesignPutResult,
+  DesignApplyResult, DesignBoardData, DesignBoardFile, DesignBoardList, DesignBoardPutResult, DesignCheckResult, DesignCodegenResult, DesignData, DesignOverview, DesignPutResult,
 } from '@cosyee/shared';
 import { localPathHref } from '@cosyee/shared';
 import type {
@@ -699,6 +699,16 @@ export class Socket {
       for (const l of this.connListeners) l(true);
     };
     ws.onmessage = (ev) => {
+  designBoards: (session: string, cwd?: string) =>
+    req<DesignBoardList>('GET', `/api/design/boards?${q({ session, ...(cwd ? { cwd } : {}) })}`),
+  designBoardGet: (session: string, id: string, cwd?: string) =>
+    req<DesignBoardFile>('GET', `/api/design/boards/${encodeURIComponent(id)}?${q({ session, ...(cwd ? { cwd } : {}) })}`),
+  designBoardPut: (session: string, id: string, body: { name?: string; data: DesignBoardData }, cwd?: string) =>
+    req<DesignBoardPutResult>('PUT', `/api/design/boards/${encodeURIComponent(id)}`, { session, ...(cwd ? { cwd } : {}), ...body }),
+  designBoardDelete: (session: string, id: string, cwd?: string) =>
+    req<{ ok: true }>('DELETE', `/api/design/boards/${encodeURIComponent(id)}?${q({ session, ...(cwd ? { cwd } : {}) })}`),
+  designCodegen: (session: string, body: { id?: string; data?: DesignBoardData; name?: string }, cwd?: string) =>
+    req<DesignCodegenResult>('POST', '/api/design/codegen', { session, ...(cwd ? { cwd } : {}), ...body }),
       let m: ServerMsg;
       try { m = JSON.parse(String(ev.data)); } catch { return; }
       for (const l of this.listeners) l(m);

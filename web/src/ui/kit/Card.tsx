@@ -1,6 +1,6 @@
 import { forwardRef, type HTMLAttributes, type ReactNode } from 'react';
 
-export type CardVariant = 'default' | 'raised' | 'glass';
+export type CardVariant = 'default' | 'plain' | 'raised' | 'glass';
 
 export interface CardProps extends HTMLAttributes<HTMLDivElement> {
   variant?: CardVariant;
@@ -14,7 +14,7 @@ export const Card = forwardRef<HTMLDivElement, CardProps>(function Card(
 ) {
   const classes = [
     'ui-card',
-    variant !== 'default' ? `ui-card--${variant}` : '',
+    variant !== 'default' && variant !== 'plain' ? `ui-card--${variant}` : '',
     className ?? '',
   ]
     .filter(Boolean)

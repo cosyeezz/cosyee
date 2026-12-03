@@ -80,6 +80,9 @@
   "collapsible": {
     "html": "<div class=\"ui-collapsible $mod\" $attrs><button type=\"button\" class=\"ui-collapsible__trigger\"><span>高级设置</span><span class=\"ui-collapsible__chevron\" aria-hidden=\"true\"></span></button><div class=\"ui-collapsible__panel\">包含缓存策略与网络超时等可调参数。</div></div>"
   },
+  "text": {
+    "html": "<span class=\"ui-text $mod\" $attrs>界面排版示例文字</span>"
+  },
   "stack": {
     "html": "<div class=\"ui-stack $mod\" $attrs><div class=\"ui-card\">条目一</div><div class=\"ui-card\">条目二</div><div class=\"ui-card\">条目三</div></div>"
   },

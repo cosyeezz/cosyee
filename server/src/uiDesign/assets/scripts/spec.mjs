@@ -1,6 +1,6 @@
 // 设计规范工具（由 ui.mjs 的 spec 子命令调用，零依赖，Node >= 22）
 // 规范：<root>/design/ui-spec.json；设计：<root>/design/designs/<id>.json；当前设计：design/active.json
-// 子命令：init / extract / validate / gen / lint / baseline，结果以 JSON 返回，由 ui.mjs 打到 stdout。
+// 子命令：init / extract / validate / gen / lint / baseline / codegen，结果以 JSON 返回，由 ui.mjs 打到 stdout。
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -20,6 +20,7 @@ export const SPEC_HELP = `spec <子命令> [选项]   设计规范：项目 desi
   gen [--design <id>] [--force]                      生成 tokens.css（只替换生成标记之间）、design/ui-spec.md、design/gallery.html
   lint [--baseline] [--files <f...>] [--max <n>]     扫描违规；--baseline 时任一「文件 × 规则」超出基线即退出码 1
   baseline [--force]                                 把当前违规写成基线（有任一项增加则拒绝）
+  codegen <board.json> [--out <file.tsx>] [--name <组件名>] [--check]  校验画板布局 JSON 并生成 TSX 代码（--check 仅校验）
   通用：--root <dir> 指定项目根（默认从当前目录向上找 design/ui-spec.json）`;
 
 // ---------- 参数 ----------
@@ -1201,6 +1202,283 @@ function cmdExtract(argv) {
   return result;
 }
 
+// ---------- codegen ----------
+
+function toPascal(key) {
+  return String(key)
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map((s) => s[0].toUpperCase() + s.slice(1))
+    .join('');
+}
+
+function deriveComponentName(nameFlag, raw, boardFile) {
+  if (nameFlag) {
+    const clean = nameFlag.trim();
+    if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(clean)) return clean;
+  }
+  const cand = (typeof raw?.id === 'string' && raw.id) || path.basename(boardFile, path.extname(boardFile));
+  const pascal = cand
+    .replace(/[^A-Za-z0-9]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((s) => s[0].toUpperCase() + s.slice(1))
+    .join('');
+  return /^[A-Z][A-Za-z0-9_$]*$/.test(pascal) ? pascal : 'BoardView';
+}
+
+function escapeJsxText(s) {
+  return String(s).replace(/[{<>}]/g, (c) => ({ '{': "{'{'}", '}': "{'}'}", '<': '&lt;', '>': '&gt;' })[c]);
+}
+
+function isBoardItemLike(v) {
+  return Boolean(v && typeof v === 'object' && !Array.isArray(v) && typeof v.type === 'string');
+}
+
+function lintCodeString(proj, file, code) {
+  let design = null;
+  try {
+    design = pickDesign(proj).data;
+  } catch {
+    design = null;
+  }
+  const ctx = { spec: proj.spec, design, kitPrefix: proj.spec.kitPrefix || 'ui-' };
+  const issues = [];
+  const push = (f, line, rule, msg) => issues.push({ file: f, line, rule, message: msg });
+  for (const b of cssBlocksOf(file, code)) lintCss(ctx, file, b.css, b.offset, push);
+  if (!/\.(css|scss|less)$/i.test(file)) lintMarkup(ctx, file, code, push);
+  const ruleIds = new Set(proj.spec.rules.filter((r) => r.check === 'program').map((r) => r.id));
+  const kept = ruleIds.size ? issues.filter((i) => ruleIds.has(i.rule)) : issues;
+  return { total: kept.length, issues: kept };
+}
+
+function cmdCodegen(argv) {
+  const { flags, pos } = parseFlags(argv, { out: 'string', name: 'string', check: 'bool', root: 'string', dir: 'string' });
+  if (flags.help) return null;
+  if (!pos.length) throw new Error('codegen 需要画板文件: spec codegen <board.json>');
+  const proj = loadProject(flags);
+  const boardPath = path.resolve(pos[0]);
+  const raw = readJson(boardPath);
+  const isBoardFile = Boolean(raw && typeof raw === 'object' && !Array.isArray(raw) && 'data' in raw && raw.data && typeof raw.data === 'object');
+  const boardData = isBoardFile ? raw.data : raw;
+
+  const compByType = new Map();
+  for (const [key, def] of Object.entries(proj.spec.components)) {
+    compByType.set(toPascal(key), { key, def });
+  }
+  const spaceSteps = proj.spec.scales?.space?.steps || [];
+
+  const errors = [];
+  const usedComponents = new Set();
+  const seenIds = new Set();
+
+  const validateItem = (item, itemPath, isRoot) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      errors.push({ path: itemPath, message: '节点必须是对象' });
+      return;
+    }
+    const props = item.props && typeof item.props === 'object' && !Array.isArray(item.props) ? item.props : {};
+    const id = typeof props.id === 'string' && props.id ? props.id : undefined;
+    const pushErr = (message) => errors.push(id ? { path: itemPath, id, message } : { path: itemPath, message });
+
+    if (id) {
+      if (seenIds.has(id)) pushErr(`节点 id 重复: ${id}`);
+      else seenIds.add(id);
+    }
+
+    if (typeof item.type !== 'string' || !item.type) {
+      pushErr('节点缺少有效的 type');
+      return;
+    }
+    const entry = compByType.get(item.type);
+    if (!entry) {
+      pushErr(`未知组件: ${item.type}`);
+      return;
+    }
+    usedComponents.add(item.type);
+    const { def } = entry;
+    const tier = def.tier || 'core';
+    if (isRoot && tier !== 'layout') {
+      pushErr(`根层只允许布局组件（tier = layout），${item.type} 为 ${tier}`);
+    }
+
+    const propDefs = def.props || {};
+    const hasSlotDef = Object.values(propDefs).some((t) => t === 'slot');
+
+    for (const [k, v] of Object.entries(props)) {
+      if (k === 'id' || v === undefined) continue;
+      if (!(k in propDefs)) {
+        const looksLikeSlot = Array.isArray(v) && (v.length === 0 || isBoardItemLike(v[0]));
+        if (!hasSlotDef && !def.container && (looksLikeSlot || k === 'items' || k === 'aside')) {
+          pushErr(`非容器组件 ${item.type} 不允许包含插槽 ${k}`);
+        } else {
+          pushErr(`组件 ${item.type} 存在未知属性: ${k}`);
+        }
+        continue;
+      }
+      const pType = propDefs[k];
+      if (pType === 'slot') {
+        if (!Array.isArray(v)) {
+          pushErr(`插槽 ${k} 必须是节点数组`);
+        } else {
+          v.forEach((child, idx) => validateItem(child, `${itemPath}.${k}[${idx}]`, false));
+        }
+        continue;
+      }
+      if (v === null) continue;
+      if (Array.isArray(pType)) {
+        if (typeof v !== 'string' || (v !== '' && !pType.includes(v))) {
+          pushErr(`属性 ${k} 取值非法: ${JSON.stringify(v)}（允许: ${pType.join(', ')}）`);
+        }
+      } else if (pType === 'variant') {
+        const allowed = def.variants || [];
+        if (typeof v !== 'string' || (v !== '' && allowed.length && !allowed.includes(v))) {
+          pushErr(`属性 ${k} 取值非法: ${JSON.stringify(v)}${allowed.length ? `（允许: ${allowed.join(', ')}）` : ''}`);
+        }
+      } else if (pType === 'size') {
+        const allowed = def.sizes || [];
+        if (typeof v !== 'string' || (v !== '' && allowed.length && !allowed.includes(v))) {
+          pushErr(`属性 ${k} 取值非法: ${JSON.stringify(v)}${allowed.length ? `（允许: ${allowed.join(', ')}）` : ''}`);
+        }
+      } else if (pType === 'space') {
+        if (typeof v !== 'string' || (v !== '' && spaceSteps.length && !spaceSteps.includes(v))) {
+          pushErr(`属性 ${k} 取值非法: ${JSON.stringify(v)}${spaceSteps.length ? `（允许: ${spaceSteps.join(', ')}）` : ''}`);
+        }
+      } else if (pType === 'bool') {
+        if (typeof v !== 'boolean') pushErr(`属性 ${k} 必须是布尔值`);
+      } else if (pType === 'number') {
+        if (typeof v !== 'number' || !Number.isFinite(v)) pushErr(`属性 ${k} 必须是数字`);
+      } else if (pType === 'text' || pType === 'icon') {
+        if (typeof v !== 'string') pushErr(`属性 ${k} 必须是字符串`);
+      } else if (pType === 'list') {
+        if (!Array.isArray(v)) pushErr(`属性 ${k} 必须是数组`);
+      }
+    }
+  };
+
+  if (!boardData || typeof boardData !== 'object' || !Array.isArray(boardData.content)) {
+    errors.push({ path: 'content', message: '缺少有效的 content 数组' });
+  } else {
+    boardData.content.forEach((item, idx) => validateItem(item, `content[${idx}]`, true));
+  }
+
+  const components = [...usedComponents].sort();
+
+  if (flags.check) {
+    if (errors.length) process.exitCode = 1;
+    return { code: '', components, errors, lint: { total: 0, issues: [] } };
+  }
+
+  const pad = (n) => '  '.repeat(n);
+  const renderAttrValue = (k, v) => {
+    if (v === undefined || v === null || v === false || v === '') return null;
+    if (v === true) return k;
+    if (typeof v === 'number') return `${k}={${v}}`;
+    if (typeof v === 'string') {
+      if (!v.includes('"') && !v.includes('\n')) return `${k}="${v}"`;
+      return `${k}={${JSON.stringify(v)}}`;
+    }
+    if (Array.isArray(v)) {
+      if (v.length === 0) return null;
+      return `${k}={${JSON.stringify(v)}}`;
+    }
+    return `${k}={${JSON.stringify(v)}}`;
+  };
+
+  const renderNode = (item, depth) => {
+    if (!item || typeof item !== 'object' || typeof item.type !== 'string' || !item.type) return '';
+    const entry = compByType.get(item.type);
+    const propDefs = entry?.def?.props || {};
+    const props = item.props && typeof item.props === 'object' && !Array.isArray(item.props) ? item.props : {};
+
+    const inlineAttrs = [];
+    const slotAttrs = [];
+    let labelText = '';
+    let childItems = [];
+
+    for (const [k, v] of Object.entries(props)) {
+      if (k === 'id' || v === undefined) continue;
+      const pType = propDefs[k];
+      if (pType === 'slot') {
+        if (k === 'items') {
+          if (Array.isArray(v)) childItems = v;
+        } else if (Array.isArray(v) && v.length > 0) {
+          slotAttrs.push([k, v]);
+        }
+        continue;
+      }
+      if (k === 'label' && (pType === 'text' || (!entry && typeof v === 'string'))) {
+        if (typeof v === 'string' && v !== '') labelText = escapeJsxText(v);
+        continue;
+      }
+      const attr = renderAttrValue(k, v);
+      if (attr) inlineAttrs.push(attr);
+    }
+
+    const renderedChildren = childItems.map((ch) => renderNode(ch, depth + 1)).filter(Boolean);
+    const openAttrsInline = inlineAttrs.length ? ' ' + inlineAttrs.join(' ') : '';
+
+    if (slotAttrs.length === 0) {
+      if (renderedChildren.length > 0) {
+        return `${pad(depth)}<${item.type}${openAttrsInline}>\n${renderedChildren.join('\n')}\n${pad(depth)}</${item.type}>`;
+      }
+      if (labelText) {
+        return `${pad(depth)}<${item.type}${openAttrsInline}>${labelText}</${item.type}>`;
+      }
+      return `${pad(depth)}<${item.type}${openAttrsInline} />`;
+    }
+
+    const attrLines = [];
+    for (const a of inlineAttrs) attrLines.push(`${pad(depth + 1)}${a}`);
+    for (const [slotName, slotItems] of slotAttrs) {
+      const inner = slotItems.map((ch) => renderNode(ch, depth + 3)).filter(Boolean);
+      attrLines.push(
+        `${pad(depth + 1)}${slotName}={\n${pad(depth + 2)}<>\n${inner.join('\n')}\n${pad(depth + 2)}</>\n${pad(depth + 1)}}`,
+      );
+    }
+    if (renderedChildren.length > 0) {
+      return `${pad(depth)}<${item.type}\n${attrLines.join('\n')}\n${pad(depth)}>\n${renderedChildren.join('\n')}\n${pad(depth)}</${item.type}>`;
+    }
+    if (labelText) {
+      return `${pad(depth)}<${item.type}\n${attrLines.join('\n')}\n${pad(depth)}>\n${pad(depth + 1)}${labelText}\n${pad(depth)}</${item.type}>`;
+    }
+    return `${pad(depth)}<${item.type}\n${attrLines.join('\n')}\n${pad(depth)}/>`;
+  };
+
+  const compName = deriveComponentName(flags.name, raw, boardPath);
+  const kitAbs = path.resolve(proj.root, proj.spec.kitDir || 'src/ui/kit');
+  const fromDir = flags.out ? path.dirname(path.resolve(flags.out)) : proj.root;
+  let kitRel = posix(path.relative(fromDir, kitAbs)).replace(/\/$/, '');
+  if (!kitRel.startsWith('.')) kitRel = `./${kitRel}`;
+
+  const content = Array.isArray(boardData?.content) ? boardData.content : [];
+  let body;
+  if (content.length === 0) {
+    body = `export default function ${compName}() {\n  return null;\n}\n`;
+  } else if (content.length === 1) {
+    const rendered = renderNode(content[0], 2);
+    body = `export default function ${compName}() {\n  return (\n${rendered}\n  );\n}\n`;
+  } else {
+    const rendered = content.map((n) => renderNode(n, 3)).filter(Boolean).join('\n');
+    body = `export default function ${compName}() {\n  return (\n    <>\n${rendered}\n    </>\n  );\n}\n`;
+  }
+
+  const importLine = components.length ? `import { ${components.join(', ')} } from '${kitRel}';\n\n` : '';
+  const code = importLine + body;
+
+  const lintFile = flags.out ? posix(path.relative(proj.root, path.resolve(flags.out))) : '<codegen>.tsx';
+  const lint = lintCodeString(proj, lintFile, code);
+
+  if (flags.out) {
+    const outAbs = path.resolve(flags.out);
+    fs.mkdirSync(path.dirname(outAbs), { recursive: true });
+    fs.writeFileSync(outAbs, code, 'utf8');
+  }
+  if (errors.length) process.exitCode = 1;
+  return { code, components, errors, lint };
+}
+
 // ---------- 入口 ----------
 
 export function specViewports(start = process.cwd()) {
@@ -1230,6 +1508,8 @@ export async function cmdSpec(argv) {
       return cmdLint(rest);
     case 'baseline':
       return cmdBaseline(rest);
+    case 'codegen':
+      return cmdCodegen(rest);
     default:
       throw new Error(`未知 spec 子命令: ${sub}`);
   }

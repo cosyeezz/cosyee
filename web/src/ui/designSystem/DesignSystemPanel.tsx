@@ -30,6 +30,7 @@ export interface DesignSystemPanelProps {
   /** 以下为 dev 预览页与测试用的可选初始参数 */
   initialView?: 'pop' | 'editor';
   initialCmp?: boolean;
+  initialTab?: 'gallery' | 'board';
   initialTryId?: string | null;
   disableOutsideClose?: boolean;
 }
@@ -51,6 +52,7 @@ export default function DesignSystemPanel({
   onGenerate,
   initialView = 'pop',
   initialCmp = false,
+  initialTab = 'gallery',
   initialTryId = null,
   disableOutsideClose = false,
 }: DesignSystemPanelProps) {
@@ -383,6 +385,8 @@ export default function DesignSystemPanel({
       {view === 'editor' && overview?.exists && overview.spec ? (
         <DesignEditor
           root={overview.root}
+          sessionId={sessionId}
+          cwd={cwd}
           spec={overview.spec}
           designs={overview.designs}
           activeId={overview.activeId}
@@ -393,12 +397,14 @@ export default function DesignSystemPanel({
           appliedBanner={appliedBanner}
           initialDesignId={editDesignId}
           initialCmp={initialCmp}
+          initialTab={initialTab}
           onBack={() => setView('pop')}
           onSaveDesign={handleSaveDesign}
           onApplyDesign={handleApplyDesign}
           onUndoApply={handleUndoApply}
           onRecheck={handleRecheck}
           onCopyDesign={handleCopyDesign}
+          onGenerate={onGenerate}
         />
       ) : (
         <DesignPopover

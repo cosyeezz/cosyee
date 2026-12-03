@@ -9,6 +9,7 @@
 | `design/ui-spec.json` | 规范（唯一来源） |
 | `design/designs/<id>.json` | 各套设计 |
 | `design/active.json` | `{ "id": "<当前设计>" }` |
+| `design/boards/<id>.json` | 画板布局 JSON（真实组件拼装），定稿后经 `spec codegen` 生成 TSX 结构代码 |
 | `design/baseline.json` | 棘轮基线 `{ rule: { file: n } }` |
 | `design/ui-spec.md` | 生成：给模型读的角色、阶梯、组件目录、规则清单 |
 | `design/gallery.html` | 生成：组件 × 变体 × 状态 × 深浅陈列页（`#c-<dark|light>-<组件>` 可 `--sel` 裁剪） |
@@ -33,7 +34,7 @@
 
 ## 两种模式
 
-**组装模式（默认）**：读 `design/ui-spec.md`，只用其中的组件、阶梯、版式；不出线稿和方向稿（布局本身是新的除外）。交付前：
+**组装模式（默认）**：读 `design/ui-spec.md`，只用其中的组件、阶梯、版式；新界面布局直接用「画板」（`design/boards/<id>.json`）拼真实组件，定稿后 `spec codegen` 生成结构代码，模型再补数据、事件与状态；不出灰阶线稿和方向稿。交付前：
 
 1. `spec lint --baseline`（硬门槛，新增违规退出码 1；单文件自查用 `--files`）。
 2. `shot --check`（宽度默认取规范预设尺寸）。
@@ -76,3 +77,73 @@
 2. **候选修法**（按优先级）：允许换行 → 放不下的收进「更多」菜单 → 文字截断加悬停看全文 → 网格按最小宽度自动排列 → 分栏紧凑档收成抽屉；最后才是只改某一档（换变体、隐藏次要项）。只用规范里已有的属性或版式，不写死宽度。
 3. **复查**：对所有预设尺寸重跑 `check`，全部无问题才算修好；别的尺寸引出新问题要一并修。
 4. **源头预防**：组件契约写 `minWidth` 和 `content`，拼装前就能预判放不下。
+
+## 画板与代码生成（codegen）
+
+有设计规范时，新界面的布局直接用「画板」拼真实组件，不用灰阶线稿（线稿只留给解释方案画示意图）：
+
+1. 模型先按需求描述写出布局 JSON 到 `design/boards/<id>.json`（也可先在画板里新建），用户可在画板里拖拽微调、多尺寸同屏预览，并借助自动检查完成溢出修复。
+2. 定稿后执行 `spec codegen` 生成结构 TSX 代码，模型再在此基础上补数据绑定、事件处理与状态逻辑。
+
+### 布局 JSON 格式
+
+画板文件结构为 `{ id, name, data, updatedAt }`（`spec codegen` 也接受裸 `data`）。`data` 采用 Puck Data 结构：`{ content: Item[], root: { props } }`。
+
+- `Item = { type, props }`：`type` 是规范组件 key 的大驼峰（如 `text-field` → `TextField`、`scroll-area` → `ScrollArea`）；`props.id` 在画板内唯一。
+- **根层约束**：`content` 顶层只能放 `tier = layout` 的布局容器（`Stack` / `Row` / `Grid` / `Split` / `Surface` / `ScrollArea`）。
+- **插槽嵌套**：容器的子节点内嵌在 `props` 的 `slot` 字段里（`items` 生成 JSX 子元素，`Split` 的 `aside` 生成 `aside={<>...</>}`）。
+
+最小示例（`design/boards/quick-form.json`）：
+
+```json
+{
+  "id": "quick-form",
+  "name": "快速表单",
+  "data": {
+    "root": { "props": {} },
+    "content": [
+      {
+        "type": "Stack",
+        "props": {
+          "id": "root-stack",
+          "gap": "4",
+          "items": [
+            {
+              "type": "Row",
+              "props": {
+                "id": "header-row",
+                "gap": "2",
+                "justify": "between",
+                "items": [
+                  { "type": "Text", "props": { "id": "title", "label": "项目设置", "variant": "title" } },
+                  { "type": "Button", "props": { "id": "save-btn", "label": "保存", "variant": "primary" } }
+                ]
+              }
+            },
+            {
+              "type": "Card",
+              "props": {
+                "id": "body-card",
+                "variant": "raised",
+                "items": [
+                  { "type": "TextField", "props": { "id": "name-input", "placeholder": "输入名称" } }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    ]
+  }
+}
+```
+
+### codegen 命令
+
+```bash
+spec codegen design/boards/<id>.json [--out <file.tsx>] [--name <组件名>] [--check]
+```
+
+- 按 `design/ui-spec.json` 校验布局 JSON（未知组件/属性、枚举/阶梯/类型、非容器带插槽、根层非布局、id 重复）。
+- `--check` 仅校验不生成代码（`code` 为空串），有校验错误时退出码 1。
+- 正常生成时输出带 `kitDir` 相对路径 import 与 `export default function <Name>()` 的 TSX（`label` 转子文本并转义 `{ } < >`，`items` 转子元素，其余插槽转 `aside={<>...</>}`，省略 `false` 与空值），并对生成代码跑一遍 `lint`，返回 `{ code, components, errors, lint }` JSON。

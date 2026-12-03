@@ -1,6 +1,8 @@
 // 设计系统全屏编辑页（停靠骨架 + 玻璃浮层/检查器）：
 // 左侧由规范数据驱动的分组导航、中间真实 kit 陈列（支持单屏/对比）、悬浮检查器（600ms 防抖保存）、底部巡检状态条。
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -31,6 +33,10 @@ import {
 } from '../kit';
 import { buildGallerySections, DesignGallery, type CellPick } from './DesignGallery';
 import { DesignInspector } from './DesignInspector';
+
+const DesignBoard = lazy(() =>
+  import('./board/DesignBoard').then((m) => ({ default: m.DesignBoard })),
+);
 import {
   checkDesignContrast,
   groupLintByModule,
@@ -147,6 +153,8 @@ function DesignSwitcher({
 
 export interface DesignEditorProps {
   root: string;
+  sessionId: string;
+  cwd?: string;
   spec: DesignSpec;
   designs: DesignData[];
   activeId: string | null;
@@ -157,16 +165,20 @@ export interface DesignEditorProps {
   appliedBanner: { id: string; name: string; prevId: string | null } | null;
   initialDesignId?: string;
   initialCmp?: boolean;
+  initialTab?: 'gallery' | 'board';
   onBack: () => void;
   onSaveDesign: (design: DesignData) => Promise<DesignValidationItem | null>;
   onApplyDesign: (design: DesignData) => Promise<boolean>;
   onUndoApply: () => void;
   onRecheck: () => void;
   onCopyDesign: (name: string, sourceId?: string) => Promise<DesignData | null>;
+  onGenerate?: (prompt: string, dir?: string) => void;
 }
 
 export function DesignEditor({
   root,
+  sessionId,
+  cwd,
   spec,
   designs,
   activeId,
@@ -177,12 +189,14 @@ export function DesignEditor({
   appliedBanner,
   initialDesignId,
   initialCmp = false,
+  initialTab = 'gallery',
   onBack,
   onSaveDesign,
   onApplyDesign,
   onUndoApply,
   onRecheck,
   onCopyDesign,
+  onGenerate,
 }: DesignEditorProps) {
   const parsedSpec = useMemo(() => parseSpec(spec), [spec]);
   const sections = useMemo(() => buildGallerySections(parsedSpec), [parsedSpec]);
@@ -194,6 +208,7 @@ export function DesignEditor({
 
   const appTheme = (document.documentElement.dataset.theme === 'light' ? 'light' : 'dark') as ThemeMode;
   const [mode, setMode] = useState<ThemeMode>(appTheme);
+  const [editorTab, setEditorTab] = useState<'gallery' | 'board'>(initialTab);
   const [cmp, setCmp] = useState(initialCmp);
   const [curId, setCurId] = useState<string>(
     () => initialDesignId ?? activeId ?? designs[0]?.id ?? '',
@@ -392,6 +407,19 @@ export function DesignEditor({
         <span className="cz-ds-top__t">设计系统</span>
         <Badge className="cz-ds-top__proj">{projectName(root)}</Badge>
         <span className="cz-ds-top__sep" aria-hidden="true" />
+        <SegmentedControl
+          size="sm"
+          value={editorTab}
+          onChange={(v) => {
+            setSel(null);
+            setEditorTab(v);
+          }}
+          items={[
+            { value: 'gallery', label: '陈列页' },
+            { value: 'board', label: '画板' },
+          ]}
+        />
+        <span className="cz-ds-top__sep" aria-hidden="true" />
         <DesignSwitcher
           designs={localDesigns}
           mode={mode}
@@ -424,18 +452,20 @@ export function DesignEditor({
               { value: 'light', label: '浅色' },
             ]}
           />
-          <SegmentedControl
-            size="sm"
-            value={cmp ? 'cmp' : 'single'}
-            onChange={(v) => {
-              setSel(null);
-              setCmp(v === 'cmp');
-            }}
-            items={[
-              { value: 'single', label: '单屏' },
-              { value: 'cmp', label: '对比' },
-            ]}
-          />
+          {editorTab === 'gallery' && (
+            <SegmentedControl
+              size="sm"
+              value={cmp ? 'cmp' : 'single'}
+              onChange={(v) => {
+                setSel(null);
+                setCmp(v === 'cmp');
+              }}
+              items={[
+                { value: 'single', label: '单屏' },
+                { value: 'cmp', label: '对比' },
+              ]}
+            />
+          )}
           <Popover open={applyOpen} onOpenChange={setApplyOpen}>
             <PopoverTrigger asChild>
               <Button size="sm" variant="primary" disabled={!curDesign}>
@@ -483,6 +513,20 @@ export function DesignEditor({
         </div>
       </header>
 
+      {editorTab === 'board' ? (
+        <Suspense fallback={null}>
+          <DesignBoard
+            root={root}
+            sessionId={sessionId}
+            cwd={cwd}
+            spec={spec}
+            design={curDesign ?? null}
+            mode={mode}
+            onGenerate={onGenerate}
+          />
+        </Suspense>
+      ) : (
+        <>
       <div className="cz-ds-body">
         <nav className="cz-ds-nav" aria-label="规范分组导航">
           {(['规范', '组件'] as const).map((group) => {
@@ -667,8 +711,10 @@ export function DesignEditor({
           </IconButton>
         </div>
       </footer>
+        </>
+      )}
 
-      {sel && selDesign && (
+      {editorTab === 'gallery' && sel && selDesign && (
         <DesignInspector
           target={sel.target}
           spec={spec}

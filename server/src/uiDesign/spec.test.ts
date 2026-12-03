@@ -216,7 +216,142 @@ describe('spec 子命令', () => {
     const help = spawnSync(process.execPath, [uiScript, 'spec'], { encoding: 'utf8' });
     expect(help.status).toBe(0);
     expect(help.stdout).toContain('spec <子命令>');
+    expect(help.stdout).toContain('codegen');
     const bad = spawnSync(process.execPath, [uiScript, 'spec', 'nope'], { encoding: 'utf8' });
     expect(bad.status).toBe(1);
+  });
+
+  it('codegen：嵌套 slot、split aside、label 转义、--out 相对路径与生成代码 lint 为 0', () => {
+    const root = initProject();
+    const board = {
+      id: 'settings-page',
+      name: '设置页',
+      data: {
+        root: { props: {} },
+        content: [
+          {
+            type: 'Split',
+            props: {
+              id: 'sp-1',
+              side: 'start',
+              sideWidth: 240,
+              collapse: 'compact',
+              aside: [
+                {
+                  type: 'Stack',
+                  props: {
+                    id: 'st-aside',
+                    gap: '2',
+                    items: [
+                      { type: 'Text', props: { id: 't-nav', label: '导航 <A> {1}', variant: 'heading' } },
+                    ],
+                  },
+                },
+              ],
+              items: [
+                {
+                  type: 'Stack',
+                  props: {
+                    id: 'st-main',
+                    gap: '4',
+                    items: [
+                      {
+                        type: 'Row',
+                        props: {
+                          id: 'r-head',
+                          gap: '2',
+                          justify: 'between',
+                          overflow: 'more',
+                          wrap: false,
+                          items: [
+                            { type: 'Text', props: { id: 't-title', label: '偏好设置', variant: 'title', truncate: true } },
+                            { type: 'Button', props: { id: 'b-save', label: '保存', variant: 'primary', disabled: false, loading: true } },
+                          ],
+                        },
+                      },
+                      {
+                        type: 'Card',
+                        props: {
+                          id: 'c-1',
+                          variant: 'raised',
+                          items: [
+                            { type: 'TextField', props: { id: 'tf-1', placeholder: '输入名称', value: '' } },
+                          ],
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      },
+    };
+    const boardFile = path.join(root, 'design', 'boards', 'settings-page.json');
+    write(root, 'design/boards/settings-page.json', JSON.stringify(board, null, 2));
+
+    const outFile = path.join(root, 'src', 'pages', 'SettingsView.tsx');
+    const r = spec(root, 'codegen', boardFile, '--out', outFile, '--name', 'SettingsView');
+    expect(r.code).toBe(0);
+    expect(r.out.errors).toEqual([]);
+    expect(r.out.lint.total).toBe(0);
+    expect(r.out.lint.issues).toEqual([]);
+    expect(r.out.components).toEqual(['Button', 'Card', 'Row', 'Split', 'Stack', 'Text', 'TextField']);
+    expect(r.out.code).toContain("import { Button, Card, Row, Split, Stack, Text, TextField } from '../ui/kit';");
+    expect(r.out.code).toContain('export default function SettingsView()');
+    expect(r.out.code).toContain('sideWidth={240}');
+    expect(r.out.code).toContain('aside={');
+    expect(r.out.code).toContain('导航 &lt;A&gt; {\'{\'}1{\'}\'}');
+    expect(r.out.code).toContain('truncate');
+    expect(r.out.code).toContain('loading');
+    expect(r.out.code).not.toContain('disabled');
+    expect(r.out.code).not.toContain('wrap');
+    expect(r.out.code).not.toContain('value=');
+    expect(fs.readFileSync(outFile, 'utf8')).toBe(r.out.code);
+
+    // 裸 DesignBoardData 输入 + 不传 --out 从项目根算相对路径
+    const bareFile = path.join(root, 'bare.json');
+    write(root, 'bare.json', JSON.stringify(board.data));
+    const rBare = spec(root, 'codegen', bareFile);
+    expect(rBare.code).toBe(0);
+    expect(rBare.out.code).toContain("from './src/ui/kit';");
+    expect(rBare.out.code).toContain('export default function Bare()');
+  });
+
+  it('codegen 校验：根层非布局、未知 prop、未知组件、非容器带 slot、id 重复与 --check 模式', () => {
+    const root = initProject();
+    const badBoard = {
+      root: { props: {} },
+      content: [
+        { type: 'Button', props: { id: 'dup', label: '顶层按钮', badProp: 'x', variant: 'nope', items: [{ type: 'Text', props: { id: 't1', label: 'a' } }] } },
+        {
+          type: 'Stack',
+          props: {
+            id: 'dup',
+            gap: '99',
+            items: [
+              { type: 'GhostWidget', props: { id: 'g1' } },
+              { type: 'Text', props: { id: 't2', truncate: 'yes' } },
+            ],
+          },
+        },
+      ],
+    };
+    const badFile = path.join(root, 'bad.json');
+    write(root, 'bad.json', JSON.stringify(badBoard));
+
+    const chk = spec(root, 'codegen', badFile, '--check');
+    expect(chk.code).toBe(1);
+    expect(chk.out.code).toBe('');
+    const msgs: string[] = chk.out.errors.map((e: any) => `${e.path}:${e.message}`);
+    expect(msgs.some((m) => m.startsWith('content[0]:') && m.includes('根层只允许布局组件'))).toBe(true);
+    expect(msgs.some((m) => m.startsWith('content[0]:') && m.includes('未知属性: badProp'))).toBe(true);
+    expect(msgs.some((m) => m.startsWith('content[0]:') && m.includes('variant'))).toBe(true);
+    expect(msgs.some((m) => m.startsWith('content[0]:') && m.includes('非容器组件 Button 不允许包含插槽 items'))).toBe(true);
+    expect(msgs.some((m) => m.startsWith('content[1]:') && m.includes('id 重复: dup'))).toBe(true);
+    expect(msgs.some((m) => m.startsWith('content[1]:') && m.includes('gap'))).toBe(true);
+    expect(msgs.some((m) => m.startsWith('content[1].items[0]:') && m.includes('未知组件: GhostWidget'))).toBe(true);
+    expect(msgs.some((m) => m.startsWith('content[1].items[1]:') && m.includes('布尔值'))).toBe(true);
   });
 });

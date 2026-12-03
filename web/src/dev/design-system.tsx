@@ -3,7 +3,13 @@
 import { useEffect, useLayoutEffect, useState } from 'react';
 import type {
   DesignApplyResult,
+  DesignBoardData,
+  DesignBoardFile,
+  DesignBoardItem,
+  DesignBoardList,
+  DesignBoardPutResult,
   DesignCheckResult,
+  DesignCodegenResult,
   DesignData,
   DesignOverview,
   DesignPutResult,
@@ -34,6 +40,154 @@ const MOCK_LINT_BY_FILE: Record<string, number> = {
   'web/src/ui/flow/MessageRow.css': 64,
   'web/src/ui/composer/Composer.css': 48,
 };
+
+function makeDemoBoardData(): DesignBoardData {
+  return {
+    root: { props: {} },
+    content: [
+      {
+        type: 'Surface',
+        props: {
+          id: 'surface-1',
+          variant: 'plain',
+          pad: '4',
+          items: [
+            {
+              type: 'Stack',
+              props: {
+                id: 'stack-1',
+                gap: '4',
+                align: 'stretch',
+                items: [
+                  {
+                    type: 'Text',
+                    props: {
+                      id: 'text-1',
+                      label: '发布设置',
+                      variant: 'title',
+                      tone: 'default',
+                      truncate: false,
+                    },
+                  },
+                  {
+                    type: 'Row',
+                    props: {
+                      id: 'row-1',
+                      gap: '2',
+                      align: 'center',
+                      justify: 'start',
+                      wrap: false,
+                      collapse: 'never',
+                      overflow: 'none',
+                      items: [
+                        { type: 'Button', props: { id: 'button-1', label: '保存草稿', variant: 'primary', size: 'md' } },
+                        { type: 'Button', props: { id: 'button-2', label: '预览效果', variant: 'neutral', size: 'md' } },
+                        { type: 'Button', props: { id: 'button-3', label: '分享链接', variant: 'neutral', size: 'md' } },
+                        { type: 'Button', props: { id: 'button-4', label: '导出 PDF', variant: 'neutral', size: 'md' } },
+                        { type: 'Button', props: { id: 'button-5', label: '发布到团队', variant: 'ghost', size: 'md' } },
+                      ],
+                    },
+                  },
+                  {
+                    type: 'Row',
+                    props: {
+                      id: 'row-2',
+                      gap: '2',
+                      align: 'center',
+                      justify: 'start',
+                      wrap: true,
+                      collapse: 'compact',
+                      overflow: 'none',
+                      items: [
+                        { type: 'TextField', props: { id: 'textfield-1', placeholder: '搜索模板', size: 'md' } },
+                        { type: 'Switch', props: { id: 'switch-1', checked: true, size: 'md' } },
+                      ],
+                    },
+                  },
+                  {
+                    type: 'Grid',
+                    props: {
+                      id: 'grid-1',
+                      gap: '3',
+                      minItem: 160,
+                      cols: 0,
+                      items: [
+                        {
+                          type: 'Card',
+                          props: {
+                            id: 'card-1',
+                            variant: 'raised',
+                            items: [
+                              { type: 'Text', props: { id: 'text-2', label: '访问', variant: 'caption', tone: 'muted' } },
+                              { type: 'Text', props: { id: 'text-3', label: '1,204 次本周', variant: 'title', tone: 'default' } },
+                            ],
+                          },
+                        },
+                        {
+                          type: 'Card',
+                          props: {
+                            id: 'card-2',
+                            variant: 'raised',
+                            items: [
+                              { type: 'Text', props: { id: 'text-4', label: '收藏', variant: 'caption', tone: 'muted' } },
+                              { type: 'Text', props: { id: 'text-5', label: '86 人', variant: 'title', tone: 'default' } },
+                            ],
+                          },
+                        },
+                        {
+                          type: 'Card',
+                          props: {
+                            id: 'card-3',
+                            variant: 'raised',
+                            items: [
+                              { type: 'Text', props: { id: 'text-6', label: '评论', variant: 'caption', tone: 'muted' } },
+                              { type: 'Text', props: { id: 'text-7', label: '12 条待回复', variant: 'title', tone: 'default' } },
+                            ],
+                          },
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    ],
+  };
+}
+
+function mockRenderJsx(items: DesignBoardItem[], depth = 2): string {
+  const pad = '  '.repeat(depth);
+  return items
+    .map((item) => {
+      const children = Array.isArray(item.props.items)
+        ? (item.props.items as DesignBoardItem[])
+        : [];
+      const attrs = Object.entries(item.props)
+        .filter(([k]) => !['id', 'items', 'aside', 'label', 'text'].includes(k))
+        .map(([k, v]) =>
+          typeof v === 'boolean'
+            ? v
+              ? ` ${k}`
+              : ` ${k}={false}`
+            : typeof v === 'number'
+              ? ` ${k}={${v}}`
+              : ` ${k}="${String(v)}"`,
+        )
+        .join('');
+      const label = item.props.label ?? item.props.text;
+      if (children.length > 0) {
+        return `${pad}<${item.type}${attrs}>\n${mockRenderJsx(children, depth + 1)}\n${pad}</${item.type}>`;
+      }
+      if (label !== undefined) {
+        return `${pad}<${item.type}${attrs}>${String(label)}</${item.type}>`;
+      }
+      return `${pad}<${item.type}${attrs} />`;
+    })
+    .join('\n');
+}
 
 function makeCheckResult(spec: DesignSpec, designs: DesignData[], activeId: string): DesignCheckResult {
   const designVals = designs.map((d) => {
@@ -85,6 +239,7 @@ function makeCheckResult(spec: DesignSpec, designs: DesignData[], activeId: stri
 export default function DesignSystemDevPage() {
   const q = new URLSearchParams(location.search);
   const view = q.get('view') === 'editor' ? 'editor' : 'pop';
+  const tab = q.get('tab') === 'board' ? 'board' : 'gallery';
   const theme = q.get('theme') === 'light' ? 'light' : 'dark';
   const cmp = q.get('cmp') === '1';
   const tryId = q.get('try');
@@ -107,7 +262,24 @@ export default function DesignSystemDevPage() {
       designApply: api.designApply,
       designCheck: api.designCheck,
       designInit: api.designInit,
+      designBoards: api.designBoards,
+      designBoardGet: api.designBoardGet,
+      designBoardPut: api.designBoardPut,
+      designBoardDelete: api.designBoardDelete,
+      designCodegen: api.designCodegen,
     };
+
+    const boardStore = new Map<string, DesignBoardFile>([
+      [
+        'publish-settings',
+        {
+          id: 'publish-settings',
+          name: '发布设置页',
+          data: makeDemoBoardData(),
+          updatedAt: new Date().toISOString(),
+        },
+      ],
+    ]);
 
     api.designOverview = async (): Promise<DesignOverview> => ({
       root: 'F:/Cosyee',
@@ -164,6 +336,59 @@ export default function DesignSystemDevPage() {
     api.designCheck = async () => makeCheckResult(spec, designs, activeId);
     api.designInit = async () => api.designOverview('');
 
+    api.designBoards = async (): Promise<DesignBoardList> => ({
+      boards: Array.from(boardStore.values()).map((b) => ({
+        id: b.id,
+        name: b.name,
+        updatedAt: b.updatedAt,
+        nodes: b.data.content.length,
+      })),
+    });
+
+    api.designBoardGet = async (_session, id): Promise<DesignBoardFile> => {
+      const found = boardStore.get(id);
+      if (!found) throw new Error(`画板不存在：${id}`);
+      return JSON.parse(JSON.stringify(found)) as DesignBoardFile;
+    };
+
+    api.designBoardPut = async (_session, id, body): Promise<DesignBoardPutResult> => {
+      const prev = boardStore.get(id);
+      const next: DesignBoardFile = {
+        id,
+        name: body.name ?? prev?.name ?? id,
+        data: JSON.parse(JSON.stringify(body.data)) as DesignBoardData,
+        updatedAt: new Date().toISOString(),
+      };
+      boardStore.set(id, next);
+      return { ok: true, file: `design/boards/${id}.json`, errors: [] };
+    };
+
+    api.designBoardDelete = async (_session, id) => {
+      boardStore.delete(id);
+      return { ok: true as const };
+    };
+
+    api.designCodegen = async (_session, body): Promise<DesignCodegenResult> => {
+      const targetData =
+        body.data ?? (body.id ? boardStore.get(body.id)?.data : undefined) ?? makeDemoBoardData();
+      const bodyJsx = mockRenderJsx(targetData.content ?? []);
+      const code = [
+        `import { Surface, Stack, Row, Grid, Card, Text, Button, TextField, Switch } from '@/ui/kit';`,
+        '',
+        `export default function BoardPage() {`,
+        `  return (`,
+        bodyJsx,
+        `  );`,
+        `}`,
+      ].join('\n');
+      return {
+        code,
+        components: ['Surface', 'Stack', 'Row', 'Grid', 'Card', 'Text', 'Button', 'TextField', 'Switch'],
+        errors: [],
+        lint: { total: 0, issues: [] },
+      };
+    };
+
     setReady(true);
     return () => {
       api.designOverview = orig.designOverview;
@@ -172,6 +397,11 @@ export default function DesignSystemDevPage() {
       api.designApply = orig.designApply;
       api.designCheck = orig.designCheck;
       api.designInit = orig.designInit;
+      api.designBoards = orig.designBoards;
+      api.designBoardGet = orig.designBoardGet;
+      api.designBoardPut = orig.designBoardPut;
+      api.designBoardDelete = orig.designBoardDelete;
+      api.designCodegen = orig.designCodegen;
     };
   }, []);
 
@@ -214,6 +444,7 @@ export default function DesignSystemDevPage() {
           cwd="F:/Cosyee"
           initialView={view}
           initialCmp={cmp}
+          initialTab={tab}
           initialTryId={tryId}
           disableOutsideClose
         />

@@ -543,7 +543,8 @@
       },
       "props": {
         "variant": "variant",
-        "interactive": "bool"
+        "interactive": "bool",
+        "items": "slot"
       }
     },
     "list": {
@@ -767,6 +768,29 @@
         "open": "bool"
       }
     },
+    "text": {
+      "tier": "core",
+      "desc": "标题与正文文字",
+      "class": "ui-text",
+      "variants": [
+        "body",
+        "title",
+        "heading",
+        "caption"
+      ],
+      "props": {
+        "label": "text",
+        "variant": "variant",
+        "tone": [
+          "default",
+          "muted"
+        ],
+        "truncate": "bool"
+      },
+      "content": {
+        "wrap": true
+      }
+    },
     "combobox": {
       "tier": "optional",
       "desc": "可输入过滤的下拉选择",
@@ -906,7 +930,8 @@
           "center",
           "end",
           "stretch"
-        ]
+        ],
+        "items": "slot"
       }
     },
     "row": {
@@ -932,7 +957,12 @@
         "collapse": [
           "compact",
           "never"
-        ]
+        ],
+        "overflow": [
+          "none",
+          "more"
+        ],
+        "items": "slot"
       }
     },
     "grid": {
@@ -943,7 +973,8 @@
       "props": {
         "gap": "space",
         "minItem": "number",
-        "cols": "number"
+        "cols": "number",
+        "items": "slot"
       }
     },
     "split": {
@@ -960,7 +991,9 @@
         "collapse": [
           "compact",
           "medium"
-        ]
+        ],
+        "aside": "slot",
+        "items": "slot"
       }
     },
     "surface": {
@@ -979,7 +1012,8 @@
       },
       "props": {
         "variant": "variant",
-        "pad": "space"
+        "pad": "space",
+        "items": "slot"
       }
     },
     "scroll-area": {
@@ -992,7 +1026,8 @@
           "y",
           "x",
           "both"
-        ]
+        ],
+        "items": "slot"
       }
     },
     "spacer": {

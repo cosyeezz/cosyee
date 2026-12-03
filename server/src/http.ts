@@ -57,6 +57,7 @@ import type { TransferService } from './tailnet/transfer.js';
 import { COMPACT_WINDOW_MAX, COMPACT_WINDOW_MIN, HttpError, SKILL_NAME_RE, TOOL_NAME_RE, AGENT_NAME_RE, parseSubagents, sanitizeCompactWindow } from './workspaces.js';
 import { DesignApplyError, designApply, designCheck, designDelete, designInit, designOverview, designPut } from './uiDesign/designApi.js';
 
+import { boardCodegen, boardDelete, boardGet, boardList, boardPut } from './uiDesign/boardApi.js';
 export const BODY_LIMIT = 1024 * 1024;
 
 export interface HttpDeps {
@@ -873,6 +874,37 @@ export function createHandler(deps: HttpDeps) {
     }
     throw new HttpError(404, '未找到');
   }
+    if (method === 'GET' && p === '/api/design/boards') {
+      const root = await sessionCwd(q.get('session'), q.get('cwd'));
+      return sendJson(res, 200, boardList(root));
+    }
+    const bm = /^\/api\/design\/boards\/([^/]+)$/.exec(p);
+    if (bm) {
+      let id: string;
+      try {
+        id = decodeURIComponent(bm[1]!);
+      } catch {
+        throw new HttpError(400, '画板 id 不合法');
+      }
+      if (method === 'GET') {
+        const root = await sessionCwd(q.get('session'), q.get('cwd'));
+        return sendJson(res, 200, boardGet(root, id));
+      }
+      if (method === 'PUT') {
+        const body = await readJson(req);
+        const root = await sessionCwd(body.session, body.cwd);
+        return sendJson(res, 200, await boardPut(root, id, { name: body.name, data: body.data }));
+      }
+      if (method === 'DELETE') {
+        const root = await sessionCwd(q.get('session'), q.get('cwd'));
+        return sendJson(res, 200, boardDelete(root, id));
+      }
+    }
+    if (method === 'POST' && p === '/api/design/codegen') {
+      const body = await readJson(req);
+      const root = await sessionCwd(body.session, body.cwd);
+      return sendJson(res, 200, await boardCodegen(root, { id: body.id, data: body.data, name: body.name }));
+    }
 
   // 内置浏览器：画面走 WebSocket /api/browser/stream（server.ts），这里是导航 / 视口 / 抓取
   async function browserRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string, browser: BrowserManager): Promise<void> {

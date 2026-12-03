@@ -57,4 +57,47 @@ describe('api 设计规范', () => {
     expect(o5.method).toBe('POST');
     expect(JSON.parse(o5.body)).toEqual({ session: 's1' });
   });
+
+  it('designBoards / designBoardGet / designBoardPut / designBoardDelete / designCodegen', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({ ok: true }) });
+    vi.stubGlobal('fetch', fetchMock);
+    const data = { content: [], root: { props: {} } };
+
+    await api.designBoards('s1', 'F:\\proj');
+    await api.designBoardGet('s1', 'home', 'F:\\proj');
+    await api.designBoardPut('s1', 'home', { name: '首页', data }, 'F:\\proj');
+    await api.designBoardDelete('s1', 'home', 'F:\\proj');
+    await api.designCodegen('s1', { id: 'home', name: 'HomeView' }, 'F:\\proj');
+
+    const [u1, o1] = fetchMock.mock.calls[0]!;
+    const listUrl = new URL(String(u1), 'http://x');
+    expect(listUrl.pathname).toBe('/api/design/boards');
+    expect(listUrl.searchParams.get('session')).toBe('s1');
+    expect(listUrl.searchParams.get('cwd')).toBe('F:\\proj');
+    expect(o1.method).toBe('GET');
+
+    const [u2, o2] = fetchMock.mock.calls[1]!;
+    const getUrl = new URL(String(u2), 'http://x');
+    expect(getUrl.pathname).toBe('/api/design/boards/home');
+    expect(getUrl.searchParams.get('session')).toBe('s1');
+    expect(getUrl.searchParams.get('cwd')).toBe('F:\\proj');
+    expect(o2.method).toBe('GET');
+
+    const [u3, o3] = fetchMock.mock.calls[2]!;
+    expect(u3).toBe('/api/design/boards/home');
+    expect(o3.method).toBe('PUT');
+    expect(JSON.parse(o3.body)).toEqual({ session: 's1', cwd: 'F:\\proj', name: '首页', data });
+
+    const [u4, o4] = fetchMock.mock.calls[3]!;
+    const delUrl = new URL(String(u4), 'http://x');
+    expect(delUrl.pathname).toBe('/api/design/boards/home');
+    expect(delUrl.searchParams.get('session')).toBe('s1');
+    expect(delUrl.searchParams.get('cwd')).toBe('F:\\proj');
+    expect(o4.method).toBe('DELETE');
+
+    const [u5, o5] = fetchMock.mock.calls[4]!;
+    expect(u5).toBe('/api/design/codegen');
+    expect(o5.method).toBe('POST');
+    expect(JSON.parse(o5.body)).toEqual({ session: 's1', cwd: 'F:\\proj', id: 'home', name: 'HomeView' });
+  });
 });
