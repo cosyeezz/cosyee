@@ -21,3 +21,4 @@ export * from './lockedTools.ts';
 export * from './speechVoices.ts';
 export * from './designBoard.ts';
 export * from './peerHeader.ts';
+export * from './activity.ts';

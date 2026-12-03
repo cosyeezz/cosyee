@@ -16,7 +16,9 @@ import {
   type DelegateJobInfo,
   type DelegateJobState,
   type DelegateNotification,
+  type DelegateRunRoute,
   type DelegateSendMode,
+  delegateRouteOf,
   isDelegateAccountGroup,
   isDelegateBackendId,
   type LedgerAccountKind,
@@ -53,7 +55,7 @@ import { type MigrateOptions, type MigrateResult, migrateSession } from './migra
 import { AcpProgress, delegateToolId } from './progress.js';
 import { delegateLimiter, remoteLimiterKey, type ReleaseSlot, type WorkspaceLimiter } from './limiter.js';
 import { delegateQuota, type QuotaMemory, routePool } from './quota.js';
-import { type DelegateIdRecord, extractTranscriptSummary, type PersistedJob, type PersistedJobs } from './record.js';
+import { type DelegateIdRecord, type DelegateIndexEntry, extractTranscriptSummary, type PersistedJob, type PersistedJobs } from './record.js';
 import { isErrorReply } from './replyCheck.js';
 import { accountCandidates, modelForAccount, type RouteDeps } from './routes.js';
 import type { MentionedSkill } from '../skillMention.js';
@@ -129,8 +131,12 @@ export interface DelegateJobsOptions {
   results?: { saveResult(id: string, text: string): Promise<void | boolean>; readResult(id: string): Promise<string | null> };
   /** conversation_id -> 后端会话映射的落盘（服务重启后仍能续聊）；不传只存内存 */
   ids?: { saveId(id: string, rec: DelegateIdRecord): Promise<void>; readId(id: string): Promise<DelegateIdRecord | null> };
-  /** 会话任务表与未送达通知的落盘（服务重启恢复） */
-  persist?: { save(data: PersistedJobs): Promise<void>; load(): PersistedJobs | null };
+  /** 会话任务表与未送达通知的落盘（服务重启恢复）；upsertIndex 写不淘汰的会话级索引 */
+  persist?: {
+    save(data: PersistedJobs): Promise<void>;
+    load(): PersistedJobs | null;
+    upsertIndex?(entries: DelegateIndexEntry[]): Promise<void>;
+  };
   /** 读某委派的过程记录（jsonl），迁移失败兜底时提取已完成工作摘要 */
   readRecord?: (toolUseId: string) => Promise<Json[] | null>;
   /** 服务重启恢复 running 任务时，按持久化信息构造执行上下文；返回 null 则退回标 error */
@@ -809,6 +815,8 @@ interface Job {
   originalPrompt: string;
   cwd: string;
   persistedRoute: SubagentRoute | null;
+  /** 最近一次发给前端的实际运行路线（供委派索引持久化） */
+  runRoute?: DelegateRunRoute;
   skillNames: string[];
   /** true = 本次运行是服务重启后自动续接的 */
   fromRestart: boolean;
@@ -974,6 +982,11 @@ export class DelegateJobs {
       tail: j.tail,
       ...(j.error ? { error: j.error } : {}),
     }));
+  }
+
+  /** 当前内存中委派任务的索引视图（用于会话活动汇总叠加实时状态） */
+  indexSnapshot(): DelegateIndexEntry[] {
+    return this.jobs.filter((j) => j.toolUseId).map((j) => this.toIndexEntry(j));
   }
 
   hasBackground(): boolean {
@@ -1497,6 +1510,22 @@ export class DelegateJobs {
     }
   }
 
+  private toIndexEntry(j: Job): DelegateIndexEntry {
+    return {
+      toolUseId: j.toolUseId,
+      conversationId: j.conversationId,
+      description: j.description,
+      agent: j.agent.name,
+      background: j.background,
+      state: j.state,
+      startedAt: j.startedAt,
+      ...(j.endedAt !== undefined ? { endedAt: j.endedAt } : {}),
+      ...(j.runRoute ? { route: j.runRoute } : {}),
+      ...(j.error ? { error: j.error } : {}),
+      ...(j.wasForeground ? { wasForeground: true } : {}),
+    };
+  }
+
   private toPersistedJob(j: Job): PersistedJob {
     return {
       conversationId: j.conversationId,
@@ -1565,7 +1594,12 @@ export class DelegateJobs {
 
   private writePersist(): void {
     if (!this.o.persist) return;
-    this.lastPersistP = this.o.persist.save(this.snapshotPersisted()).catch(() => {});
+    const tasks: Promise<void>[] = [this.o.persist.save(this.snapshotPersisted()).catch(() => {})];
+    if (this.o.persist.upsertIndex) {
+      const entries = this.indexSnapshot();
+      if (entries.length > 0) tasks.push(this.o.persist.upsertIndex(entries).catch(() => {}));
+    }
+    this.lastPersistP = tasks.length === 1 ? tasks[0]! : Promise.all(tasks).then(() => undefined);
   }
 
   // ───────────── 工具实现 ─────────────
@@ -2038,7 +2072,10 @@ export class DelegateJobs {
         if (j !== job && !isActiveState(j.state) && j.state !== 'paused' && (idx < 0 || (j.endedAt ?? 0) < (this.jobs[idx]!.endedAt ?? 0))) idx = i;
       }
       if (idx < 0) break;
-      this.jobs.splice(idx, 1);
+      const [evicted] = this.jobs.splice(idx, 1);
+      if (evicted?.toolUseId && this.o.persist?.upsertIndex) {
+        void this.o.persist.upsertIndex([this.toIndexEntry(evicted)]).catch(() => {});
+      }
     }
     return job;
   }
@@ -2735,6 +2772,11 @@ export class DelegateJobs {
             const key = JSON.stringify(ev);
             if (key === routeKey) return;
             routeKey = key;
+            const rr = delegateRouteOf(ev);
+            if (rr) {
+              job.runRoute = rr;
+              this.schedulePersist(false);
+            }
             emit([ev]);
           };
           emitRoute();

@@ -39,7 +39,7 @@ import type { DelegateBackend } from '../delegate/backend.js';
 import { type DelegateCtx, DelegateJobs } from '../delegate/jobs.js';
 import { DELEGATE_AUX_TOOL_NAMES, DELEGATE_TOOL_NAME } from '../delegate/mcp.js';
 import { accountCandidates, delegateAvailability, fallbackRoute, resolveRoute, routeDefaults, routeFallbacks, routeStatus, type RouteDeps } from '../delegate/routes.js';
-import type { DelegateRecorder, PersistedJob } from '../delegate/record.js';
+import type { DelegateIndexEntry, DelegateRecorder, PersistedJob } from '../delegate/record.js';
 import { baseClaudeHome, claudeJsonPath, cosyeeHome, isSafeId, isSessionUuid, normalizeDir } from '../paths.js';
 import type { Pins } from '../pins.js';
 import { sanitizeReplySources } from '../replies.js';
@@ -2263,6 +2263,11 @@ export class Manager {
     };
   }
 
+  /** 会话内存中活跃委派表的实时状态快照（不触盘、不建表；无则返回空数组） */
+  liveDelegateIndex(id: string): DelegateIndexEntry[] {
+    return this.delegateJobs.get(id)?.indexSnapshot() ?? [];
+  }
+
   /** 已在内存或磁盘有 jobs.json 时取会话任务表（用于订阅展示，不为空会话凭空建表） */
   private peekJobs(id: string): DelegateJobs | undefined {
     const existing = this.delegateJobs.get(id);
@@ -2358,6 +2363,7 @@ export class Manager {
               persist: {
                 save: (data) => this.delegateRecord!.saveJobs(id, data),
                 load: () => this.delegateRecord!.readJobs(id),
+                upsertIndex: (entries) => this.delegateRecord!.upsertIndex(id, entries),
               },
             }
           : {}),

@@ -10,6 +10,9 @@ import {
   type DelegateAccountGroup,
   type DelegateJobState,
   type DelegateNotification,
+  type DelegateRunFallback,
+  type DelegateRunRoute,
+  delegateRouteOf,
   isCosyeeUsageEvent,
   isDelegateAccountGroup,
   isDelegateBackendId,
@@ -59,6 +62,21 @@ export interface PersistedJobs {
   pendingNotifications: DelegateNotification[];
   /** 已送达主会话但尚未用 delegate_result 读完的通知（重启保留，供压缩后提醒） */
   unreadNotifications?: DelegateNotification[];
+}
+
+/** 会话级委派索引条目（落盘在 <dir>/<sid>/index.json，不随 MAX_JOBS 淘汰） */
+export interface DelegateIndexEntry {
+  toolUseId: string;
+  conversationId: string;
+  description: string;
+  agent: string;
+  background: boolean;
+  state: DelegateJobState;
+  startedAt: number;
+  endedAt?: number;
+  route?: DelegateRunRoute;
+  error?: string;
+  wasForeground?: boolean;
 }
 
 export type DelegateUsageSource = 'claude' | 'codex' | 'agy' | 'codebuddy' | 'dsh' | 'pi' | 'kirocli';
@@ -134,6 +152,104 @@ function parsePersistedRoute(v: unknown): SubagentRoute | null | undefined {
   };
 }
 
+function parseStoredFallback(v: unknown): DelegateRunFallback | undefined {
+  if (!v || typeof v !== 'object') return undefined;
+  const o = v as Record<string, unknown>;
+  const from = o.from && typeof o.from === 'object' ? (o.from as Record<string, unknown>) : null;
+  if (typeof o.reason !== 'string' || (o.to !== 'default' && o.to !== 'accountDefault') || !from) return undefined;
+  if (!isDelegateBackendId(from.backend) || typeof from.accountId !== 'string' || !from.accountId) return undefined;
+  return {
+    reason: o.reason,
+    to: o.to,
+    ...(o.skipped === true ? { skipped: true } : {}),
+    from: {
+      backend: from.backend,
+      accountId: from.accountId,
+      ...(typeof from.model === 'string' && from.model ? { model: from.model } : {}),
+    },
+  };
+}
+
+function parseStoredRunRoute(v: unknown): DelegateRunRoute | undefined {
+  if (!v || typeof v !== 'object') return undefined;
+  const o = v as Record<string, unknown>;
+  if ((!isDelegateBackendId(o.backend) && o.backend !== 'remote') || typeof o.accountId !== 'string' || !o.accountId) return undefined;
+  const fallback = parseStoredFallback(o.fallback);
+  return {
+    backend: o.backend,
+    accountId: o.accountId,
+    ...(typeof o.model === 'string' && o.model ? { model: o.model } : {}),
+    ...(typeof o.effort === 'string' && o.effort ? { effort: o.effort } : {}),
+    ...(fallback ? { fallback } : {}),
+  };
+}
+
+function parseIndexEntry(v: unknown): DelegateIndexEntry | null {
+  if (!v || typeof v !== 'object') return null;
+  const j = v as Partial<DelegateIndexEntry>;
+  if (
+    typeof j.toolUseId !== 'string' ||
+    !j.toolUseId ||
+    typeof j.conversationId !== 'string' ||
+    typeof j.description !== 'string' ||
+    typeof j.agent !== 'string' ||
+    typeof j.background !== 'boolean' ||
+    !j.state ||
+    !JOB_STATES.has(j.state) ||
+    typeof j.startedAt !== 'number' ||
+    !Number.isFinite(j.startedAt)
+  ) {
+    return null;
+  }
+  const route = parseStoredRunRoute(j.route);
+  return {
+    toolUseId: j.toolUseId,
+    conversationId: j.conversationId,
+    description: j.description,
+    agent: j.agent,
+    background: j.background,
+    state: j.state,
+    startedAt: j.startedAt,
+    ...(typeof j.endedAt === 'number' && Number.isFinite(j.endedAt) ? { endedAt: j.endedAt } : {}),
+    ...(route ? { route } : {}),
+    ...(typeof j.error === 'string' && j.error ? { error: j.error } : {}),
+    ...(j.wasForeground === true ? { wasForeground: true } : {}),
+  };
+}
+
+async function readJsonlRouteMeta(file: string): Promise<{ route?: DelegateRunRoute; firstTs?: number; lastTs?: number }> {
+  let raw: string;
+  try {
+    raw = await fs.promises.readFile(file, 'utf8');
+  } catch {
+    return {};
+  }
+  let route: DelegateRunRoute | undefined;
+  let firstTs: number | undefined;
+  let lastTs: number | undefined;
+  for (const line of raw.split('\n')) {
+    if (!line) continue;
+    const e = parseLine(line);
+    if (!e) continue;
+    if (typeof e.timestamp === 'string') {
+      const ts = Date.parse(e.timestamp);
+      if (Number.isFinite(ts) && ts > 0) {
+        if (firstTs === undefined) firstTs = ts;
+        lastTs = ts;
+      }
+    }
+    if (e.type === 'system' && e.subtype === DELEGATE_ROUTE_SUBTYPE) {
+      const r = delegateRouteOf(e);
+      if (r) route = r;
+    }
+  }
+  return {
+    ...(route ? { route } : {}),
+    ...(firstTs !== undefined ? { firstTs } : {}),
+    ...(lastTs !== undefined ? { lastTs } : {}),
+  };
+}
+
 /**
  * 从委派过程记录（jsonl 条目）中提取前一会话已完成工作的摘要（最后的回答文本 + 改过的文件），
  * 控制总长度，用于会话迁移失败时的兜底新会话提示词。
@@ -189,6 +305,7 @@ export function extractTranscriptSummary(
 export class DelegateRecorder {
   private readonly recs = new Map<string, Rec>();
   private readonly jobChains = new Map<string, Promise<void>>();
+  private readonly indexChains = new Map<string, Promise<void>>();
   /** 构造时启动的异步过期清理 Promise（便于测试等待） */
   readonly cleanupDone: Promise<void>;
 
@@ -404,6 +521,187 @@ export class DelegateRecorder {
     return next;
   }
 
+  private readIndexFileSync(file: string): DelegateIndexEntry[] | null {
+    try {
+      const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as { entries?: unknown } | unknown[] | null;
+      const list = Array.isArray(raw) ? raw : raw && typeof raw === 'object' && Array.isArray(raw.entries) ? raw.entries : null;
+      if (!list) return null;
+      const out: DelegateIndexEntry[] = [];
+      for (const item of list) {
+        const parsed = parseIndexEntry(item);
+        if (parsed) out.push(parsed);
+      }
+      return out;
+    } catch {
+      return null;
+    }
+  }
+
+  private async writeIndexAtomic(sessionId: string, entries: readonly DelegateIndexEntry[]): Promise<void> {
+    const dir = path.join(this.dir, sessionId);
+    const file = path.join(dir, 'index.json');
+    const tmp = path.join(dir, `index.json.${process.pid}.${randomBytes(4).toString('hex')}.tmp`);
+    try {
+      await fs.promises.mkdir(dir, { recursive: true });
+      await fs.promises.writeFile(tmp, JSON.stringify({ entries }));
+      await fs.promises.rename(tmp, file);
+    } catch (e) {
+      await fs.promises.unlink(tmp).catch(() => {});
+      console.warn('[delegate] 写委派索引失败:', e instanceof Error ? e.message : e);
+    }
+  }
+
+  /**
+   * 旧会话没有 index.json 时的一次性回填：
+   * 合并 jobs.json 与同目录下 <toolUseId>.jsonl 里的 cosyee_delegate_route 事件。
+   * 若会话目录不存在或没有任何委派数据，返回 null（不落空文件）。
+   */
+  private async backfillIndex(sessionId: string): Promise<DelegateIndexEntry[] | null> {
+    const sessionDir = path.join(this.dir, sessionId);
+    let names: string[];
+    try {
+      names = await fs.promises.readdir(sessionDir);
+    } catch {
+      return null;
+    }
+    const persisted = this.readJobs(sessionId);
+    const toolUseIds = names
+      .filter((n) => n.endsWith('.jsonl'))
+      .map((n) => n.slice(0, -'.jsonl'.length))
+      .filter((id) => isSafeId(id))
+      .sort();
+    if ((!persisted || persisted.jobs.length === 0) && toolUseIds.length === 0) return null;
+
+    const metaByTool = new Map<string, { route?: DelegateRunRoute; firstTs?: number; lastTs?: number; mtimeMs?: number }>();
+    for (const toolUseId of toolUseIds) {
+      const file = path.join(sessionDir, `${toolUseId}.jsonl`);
+      const [meta, st] = await Promise.all([
+        readJsonlRouteMeta(file),
+        fs.promises.stat(file).catch(() => null),
+      ]);
+      metaByTool.set(toolUseId, { ...meta, ...(st ? { mtimeMs: st.mtimeMs } : {}) });
+    }
+
+    const byTool = new Map<string, DelegateIndexEntry>();
+    for (const j of persisted?.jobs ?? []) {
+      if (!j.toolUseId) continue;
+      const m = metaByTool.get(j.toolUseId);
+      byTool.set(j.toolUseId, {
+        toolUseId: j.toolUseId,
+        conversationId: j.conversationId,
+        description: j.description,
+        agent: j.agent,
+        background: j.background,
+        state: j.state,
+        startedAt: j.startedAt,
+        ...(j.endedAt !== undefined ? { endedAt: j.endedAt } : {}),
+        ...(m?.route ? { route: m.route } : {}),
+        ...(j.error ? { error: j.error } : {}),
+        ...(j.wasForeground ? { wasForeground: true } : {}),
+      });
+    }
+    // 已被 jobs.json MAX_JOBS 淘汰、但仍有 .jsonl 过程记录的旧委派也一并回填
+    for (const toolUseId of toolUseIds) {
+      if (byTool.has(toolUseId)) continue;
+      const m = metaByTool.get(toolUseId);
+      const startedAt = m?.firstTs ?? m?.mtimeMs ?? 0;
+      const endedAt = m?.lastTs ?? m?.mtimeMs;
+      byTool.set(toolUseId, {
+        toolUseId,
+        conversationId: '',
+        description: '',
+        agent: '',
+        background: false,
+        state: 'done',
+        startedAt,
+        ...(endedAt !== undefined ? { endedAt } : {}),
+        ...(m?.route ? { route: m.route } : {}),
+      });
+    }
+    return [...byTool.values()];
+  }
+
+  /** 向会话级委派索引 upsert 条目（按 toolUseId 合并、不淘汰历史条目，原子写 tmp + rename） */
+  upsertIndex(sessionId: string, incoming: readonly DelegateIndexEntry[]): Promise<void> {
+    if (!isSafeId(sessionId) || incoming.length === 0) return Promise.resolve();
+    const prev = this.indexChains.get(sessionId) ?? Promise.resolve();
+    const next = prev
+      .then(async () => {
+        const file = path.join(this.dir, sessionId, 'index.json');
+        const existing = this.readIndexFileSync(file) ?? (await this.backfillIndex(sessionId)) ?? [];
+        const map = new Map<string, DelegateIndexEntry>();
+        for (const e of existing) map.set(e.toolUseId, e);
+        for (const raw of incoming) {
+          if (!raw.toolUseId) continue;
+          const prevEntry = map.get(raw.toolUseId);
+          const route = raw.route ?? prevEntry?.route;
+          const startedAt = raw.startedAt > 0 ? raw.startedAt : (prevEntry?.startedAt ?? raw.startedAt);
+          map.set(raw.toolUseId, {
+            toolUseId: raw.toolUseId,
+            conversationId: raw.conversationId || prevEntry?.conversationId || '',
+            description: raw.description || prevEntry?.description || '',
+            agent: raw.agent || prevEntry?.agent || '',
+            background: raw.background,
+            state: raw.state,
+            startedAt,
+            ...(raw.endedAt !== undefined ? { endedAt: raw.endedAt } : {}),
+            ...(route ? { route } : {}),
+            ...(raw.error ? { error: raw.error } : {}),
+            ...(raw.wasForeground || prevEntry?.wasForeground ? { wasForeground: true } : {}),
+          });
+        }
+        await this.writeIndexAtomic(sessionId, [...map.values()]);
+      })
+      .catch(() => {});
+    this.indexChains.set(sessionId, next);
+    return next;
+  }
+
+  /** 读取会话级委派索引；旧会话缺少 index.json 时首次读取用 jobs.json + <toolUseId>.jsonl 回填一次 */
+  async readIndex(sessionId: string): Promise<DelegateIndexEntry[]> {
+    if (!isSafeId(sessionId)) return [];
+    const pending = this.indexChains.get(sessionId);
+    if (pending) await pending.catch(() => {});
+
+    const file = path.join(this.dir, sessionId, 'index.json');
+    const existing = this.readIndexFileSync(file);
+    if (existing) return existing;
+
+    let result: DelegateIndexEntry[] = [];
+    const prev = this.indexChains.get(sessionId) ?? Promise.resolve();
+    const next = prev
+      .then(async () => {
+        const again = this.readIndexFileSync(file);
+        if (again) {
+          result = again;
+          return;
+        }
+        const backfilled = await this.backfillIndex(sessionId);
+        if (backfilled) {
+          result = backfilled;
+          await this.writeIndexAtomic(sessionId, backfilled);
+        }
+      })
+      .catch(() => {});
+    this.indexChains.set(sessionId, next);
+    await next;
+    return result;
+  }
+
+  /** 取委派索引文件的 mtimeMs（用于会话活动缓存版本；不存在时回退 jobs.json mtimeMs 或 0） */
+  async indexMtime(sessionId: string): Promise<number> {
+    if (!isSafeId(sessionId)) return 0;
+    const pending = this.indexChains.get(sessionId);
+    if (pending) await pending.catch(() => {});
+    for (const name of ['index.json', 'jobs.json']) {
+      try {
+        const st = await fs.promises.stat(path.join(this.dir, sessionId, name));
+        if (st.isFile()) return st.mtimeMs;
+      } catch { /* ignore */ }
+    }
+    return 0;
+  }
+
   /** 同步读取会话的委派任务快照；文件不存在或损坏返回 null */
   readJobs(sessionId: string): PersistedJobs | null {
     if (!isSafeId(sessionId)) return null;
@@ -527,6 +825,11 @@ export class DelegateRecorder {
     if (jc) {
       this.jobChains.delete(sessionId);
       waits.push(jc.catch(() => {}));
+    }
+    const ic = this.indexChains.get(sessionId);
+    if (ic) {
+      this.indexChains.delete(sessionId);
+      waits.push(ic.catch(() => {}));
     }
     if (waits.length) await Promise.all(waits);
     await fs.promises.rm(sessionDir, { recursive: true, force: true }).catch(() => {});

@@ -73,6 +73,7 @@ import { createCtx7PartLogin } from './toolkit/ctx7Part.js';
 import { cavemanPrompt } from './toolkit/caveman.js';
 import { toolkitPack } from './toolkit/pack.js';
 import { ensureToolkitPlugin } from './toolkit/skill.js';
+import { SessionActivityService } from './activity.js';
 import { createHandler, hostAllowed } from './http.js';
 import { KiroService } from './kiro/index.js';
 import { createLedger, type LedgerService } from './ledger/service.js';
@@ -1331,7 +1332,14 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     onChange: () => manager.notifyTwoFa(),
   });
   const terminals = new TerminalManager({ workspaces, dataDir: dataHome });
+  const sessionActivity = new SessionActivityService({
+    sessions,
+    forkSrcOf: (id) => store.state.forks[id]?.src ?? null,
+    delegateRecord,
+    liveDelegateIndex: (id) => manager.liveDelegateIndex(id),
+  });
   const handler = createHandler({
+    sessionActivity,
     delegateVersions: async () => {
       const out: Partial<Record<DelegateBackendId, string | null>> = {};
       for (const c of (await components.list('agent-cli')).list) {

@@ -34,6 +34,7 @@ import type { Pins } from './pins.js';
 import type { Previews } from './preview.js';
 import { type Spawner, defaultSpawner, openPath, openTerminal, revealFolder, revealPath } from './reveal.js';
 import { TAILSCALE_MODE, cookieName, hostAllowedFor, isLoopbackAddr, originAllowed, requestAuthorized, tailscaleAddrs, tokenOk } from './security.js';
+import { SessionActivityService } from './activity.js';
 import type { Sessions } from './sessions.js';
 import type { Speech } from './speech/index.js';
 import { MAX_STT_SECONDS, SpeechNotReady } from './speech/index.js';
@@ -70,6 +71,8 @@ export interface HttpDeps {
   webDist: string | null;
   workspaces: Workspaces;
   sessions: Sessions;
+  /** 会话级活动汇总服务（不传则自动用 sessions + manager 兜底构建） */
+  sessionActivity?: SessionActivityService;
   manager: Manager;
   /** 当前账号（并行模式下 = 新会话用的账号）的信息 */
   account: { get(): Promise<Account | null> };
@@ -346,6 +349,12 @@ export function fromLocal(req: IncomingMessage): boolean {
 }
 
 export function createHandler(deps: HttpDeps) {
+  const sessionActivity =
+    deps.sessionActivity ??
+    new SessionActivityService({
+      sessions: deps.sessions,
+      liveDelegateIndex: (id) => deps.manager.liveDelegateIndex?.(id) ?? [],
+    });
   const lock = new PickLock();
   /** 串行化会推送 permissions.deny 的写接口（/api/subagents、/api/tools、/api/agents），避免并发切换导致下发或缓存乱序 */
   let denyChain: Promise<void> = Promise.resolve();
@@ -2012,6 +2021,10 @@ export function createHandler(deps: HttpDeps) {
     if (method === 'GET' && (m = /^\/api\/sessions\/([^/]+)\/subagent-costs$/.exec(p))) {
       const items = await deps.sessions.subagentCosts(decodeURIComponent(m[1]!), needCwd(q.get('cwd')), deps.pricing.table());
       return sendJsonMaybeGzip(req, res, 200, { items });
+    }
+
+    if (method === 'GET' && (m = /^\/api\/sessions\/([^/]+)\/activity$/.exec(p))) {
+      return sendJsonMaybeGzip(req, res, 200, await sessionActivity.get(decodeURIComponent(m[1]!), needCwd(q.get('cwd'))));
     }
 
     if (method === 'GET' && (m = /^\/api\/sessions\/([^/]+)\/usage\/by-account$/.exec(p))) {
