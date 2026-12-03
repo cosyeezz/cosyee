@@ -57,7 +57,7 @@ const DELEGATE_TOOL_BASE = {
     'Launch a delegate agent on a self-contained task in the same directory. It can read and edit files and run commands there.',
     '',
     '- It starts cold and cannot see this conversation, so the prompt must be complete.',
-    '- A new call starts fresh. To continue an earlier one with its context intact, use delegate_send.',
+    '- Before each call, check whether it continues an earlier delegate task (a follow-up step, a fix or retry for the same problem, a question about its result, or a stopped/interrupted run). If it does, use delegate_send with that conversation_id instead of calling delegate again. Only a new, unrelated task gets a new delegate call, because a new call starts fresh and loses all earlier context.',
     "- The agent's final reply is not shown to the user: relay what matters, and review what it changed yourself.",
     '- Runs in the background by default: the call returns a conversation_id at once, so carry on with other work (or end your turn if there is none). On completion a <delegate-notification> with a result_id arrives automatically; read it with delegate_result when you are ready for it.',
     '- Independent delegates launched in the same message run in parallel.',
@@ -72,7 +72,7 @@ const DELEGATE_TOOL_BASE = {
       description: { type: 'string', description: 'Short 3-6 word label shown in the UI' },
       prompt: { type: 'string', description: 'Complete, self-contained instructions: the goal, the relevant files and any not to touch, acceptance criteria, and what to report back' },
       agent: { type: 'string', description: AGENT_DESC_LISTED },
-      conversation_id: { type: 'string', description: 'Continue an earlier delegate conversation instead of starting fresh' },
+      conversation_id: { type: 'string', description: 'Continue an earlier delegate conversation for the same task (preferred over a new delegate call). Leave it out only for an unrelated new task' },
       run_in_background: { type: 'boolean', description: 'Default true: return at once and get notified when the task finishes. false blocks until it is done' },
       skills: {
         type: 'array',
