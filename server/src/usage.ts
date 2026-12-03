@@ -5,13 +5,12 @@ import os from 'node:os';
 import type { UsageInfo, UsageLimit, UsageSeverity } from '@cosyee/shared';
 import { LineSplitter } from './transcript.js';
 import { claudeEnv, resolveClaude, spawnSpec } from './claude/bin.js';
+import { isObj, toEpochMs, utilizationToPercent } from './ledger/collect/common.js';
 
 type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 
 const TTL_OK = 60_000;
 const TTL_FAIL = 30_000;
-/** refresh=1 也至少间隔这么久，避免频繁起进程 */
-const MIN_REFRESH = 10_000;
 const TIMEOUT = 25_000;
 
 const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
@@ -116,6 +115,8 @@ export function fetchUsage(dir?: string | null): Promise<UsageInfo | null> {
 export class UsageProvider {
   private cached: { at: number; ttl: number; value: UsageInfo | null } | null = null;
   private pending: Promise<UsageInfo | null> | null = null;
+  /** 最近一次真正的 get_usage 成功时间（事件合并不会更新它） */
+  private fetchedAt = 0;
   /** 切换账号时递增：旧账号还在路上的结果直接丢弃，不进缓存 */
   private gen = 0;
 
@@ -134,6 +135,78 @@ export class UsageProvider {
     this.gen++;
     this.cached = null;
     this.pending = null;
+    this.fetchedAt = 0;
+  }
+
+  /** 将 CLI 推送的 rate_limit_event 合并到内存缓存（覆盖 session / weekly，保留 weekly.shares 与 scoped）；不改 fetchedAt / pending */
+  mergeEvent(ev: unknown, at = this.now()): void {
+    if (!isObj(ev) || ev.type !== 'rate_limit_event') return;
+    const info = ev.rate_limit_info;
+    if (!isObj(info)) return;
+
+    const toLimit = (kind: 'session' | 'weekly', raw: Record<string, unknown>): UsageLimit | null => {
+      const percent = utilizationToPercent(raw.utilization);
+      if (percent === null) return null;
+      const status = raw.status;
+      const sev: UsageSeverity =
+        status === 'rejected' ? 'critical' : status === 'allowed_warning' ? 'warning' : severity(null, percent);
+      return { kind, percent, severity: sev, resetsAt: toEpochMs(raw.resetsAt ?? raw.resets_at) };
+    };
+
+    const incoming: UsageLimit[] = [];
+    const unified = info.unifiedWindows;
+    if (isObj(unified)) {
+      const map: ReadonlyArray<readonly [string, 'session' | 'weekly']> = [
+        ['five_hour', 'session'],
+        ['seven_day', 'weekly'],
+      ];
+      for (const [key, kind] of map) {
+        const w = unified[key];
+        if (!isObj(w)) continue;
+        const lim = toLimit(kind, w);
+        if (lim) incoming.push(lim);
+      }
+    }
+
+    if (!incoming.length) {
+      const rawType = info.rateLimitType ?? info.rate_limit_type;
+      const kind = rawType === 'five_hour' ? 'session' : rawType === 'seven_day' ? 'weekly' : null;
+      if (kind) {
+        const lim = toLimit(kind, info);
+        if (lim) incoming.push(lim);
+      }
+    }
+
+    if (!incoming.length) return;
+
+    const prev = this.cached?.value;
+    let limits: UsageLimit[];
+    if (prev) {
+      limits = [...prev.limits];
+      for (const lim of incoming) {
+        const idx = limits.findIndex((x) => x.kind === lim.kind);
+        if (idx >= 0) {
+          const existing = limits[idx]!;
+          limits[idx] = lim.kind === 'weekly' && existing.shares !== undefined
+            ? { ...lim, shares: existing.shares }
+            : lim;
+        } else {
+          limits.push(lim);
+        }
+      }
+    } else {
+      limits = incoming;
+    }
+
+    this.cached = { at, ttl: TTL_OK, value: { limits, at } };
+  }
+
+  /** 轮末补全按模型每周额度：距上次真正的 get_usage 不足 minGapMs 时直接返回缓存 */
+  afterTurn(minGapMs = 180_000): Promise<UsageInfo | null> {
+    if (this.fetchedAt > 0 && this.now() - this.fetchedAt < minGapMs) {
+      return Promise.resolve(this.cached?.value ?? null);
+    }
+    return this.startFetch();
   }
 
   /** 等待后台刷新完成（测试用） */
@@ -148,9 +221,11 @@ export class UsageProvider {
       .catch(() => null)
       .then((value) => {
         if (gen !== this.gen) return null;
+        const now = this.now();
+        if (value) this.fetchedAt = now;
         // 失败时保留上一次的成功结果
         const keep = value ?? this.cached?.value ?? null;
-        this.cached = { at: this.now(), ttl: value ? TTL_OK : TTL_FAIL, value: keep };
+        this.cached = { at: now, ttl: value ? TTL_OK : TTL_FAIL, value: keep };
         return keep;
       })
       .finally(() => {
@@ -161,15 +236,13 @@ export class UsageProvider {
   }
 
   async get(refresh = false): Promise<UsageInfo | null> {
+    if (refresh) return this.startFetch();
     const c = this.cached;
     if (c) {
-      const age = this.now() - c.at;
-      if (age < (refresh ? MIN_REFRESH : c.ttl)) return c.value;
+      if (this.now() - c.at < c.ttl) return c.value;
       // 非手动强制刷新且有缓存：stale-while-revalidate，先返回缓存，后台异步刷新
-      if (!refresh) {
-        void this.startFetch();
-        return c.value;
-      }
+      void this.startFetch();
+      return c.value;
     }
     return this.startFetch();
   }

@@ -91,7 +91,7 @@ export interface HttpDeps {
   /** Kiro 账号与 kiro.rs 引擎 / 代理；不传则 /api/kiro 接口返回 404（旧测试） */
   kiro?: KiroService;
   /** 额度：传 session 时取该会话所用账号的额度，否则取当前账号的 */
-  usage: { get(refresh: boolean, session?: string | null, account?: string | null): Promise<UsageInfo | null> };
+  usage: { get(mode: boolean | 'normal' | 'refresh' | 'cached' | 'turn', session?: string | null, account?: string | null): Promise<UsageInfo | null> };
   /** CLI 报告的可用模型（模型菜单用）；账号解析同 usage。不传 = 返回 null（旧测试） */
   cliModels?: { get(refresh: boolean, session?: string | null, account?: string | null): Promise<CliModelList | null> };
   /** 委派后端的可用模型；不传则 GET /api/delegate/models 返回 404（旧测试） */
@@ -787,6 +787,7 @@ export function createHandler(deps: HttpDeps) {
     if (method === 'GET' && p === '/api/kiro/balance') {
       const id = q.get('account');
       if (!id) throw new HttpError(400, '缺少 account');
+      if (q.get('cached') === '1') return sendJson(res, 200, kiro.cachedBalance(id));
       return sendJson(res, 200, await kiro.balance(id));
     }
     if (method === 'GET' && p === '/api/kiro/models') {
@@ -2039,7 +2040,10 @@ export function createHandler(deps: HttpDeps) {
     if (deps.browser && (p === '/api/browser' || p.startsWith('/api/browser/'))) return browserRoutes(req, res, method, p, deps.browser);
     if (p === '/api/2fa' || p.startsWith('/api/2fa/')) return twoFaRoutes(req, res, method, p, q);
 
-    if (method === 'GET' && p === '/api/usage') return sendJson(res, 200, await deps.usage.get(q.get('refresh') === '1', q.get('session'), q.get('account')));
+    if (method === 'GET' && p === '/api/usage') {
+      const mode = q.get('cached') === '1' ? 'cached' : q.get('turn') === '1' ? 'turn' : q.get('refresh') === '1' ? 'refresh' : 'normal';
+      return sendJson(res, 200, await deps.usage.get(mode, q.get('session'), q.get('account')));
+    }
     if (method === 'GET' && p === '/api/models') {
       return sendJson(res, 200, (await deps.cliModels?.get(q.get('refresh') === '1', q.get('session'), q.get('account'))) ?? null);
     }
@@ -2195,16 +2199,16 @@ export function createHandler(deps: HttpDeps) {
               return deps.accounts.list().list.some((a) => a.id === accountId && !!a.kiro);
             case 'agy':
               if (!deps.agyAccounts) return null;
-              return deps.agyAccounts.list().list.some((a) => a.id === accountId);
+              return deps.agyAccounts.list({ probe: false }).list.some((a) => a.id === accountId);
             case 'codex':
               if (!deps.codexAccounts) return null;
-              return accountId === 'default' || deps.codexAccounts.list().list.some((a) => a.id === accountId);
+              return accountId === 'default' || deps.codexAccounts.list({ probe: false }).list.some((a) => a.id === accountId);
             case 'codebuddy':
               if (!deps.codebuddyAccounts) return null;
               return deps.codebuddyAccounts.list().list.some((a) => a.id === accountId);
             case 'dsh':
               if (!deps.dshAccounts) return null;
-              return deps.dshAccounts.list().list.some((a) => a.id === accountId);
+              return deps.dshAccounts.list({ probe: false }).list.some((a) => a.id === accountId);
             case 'pi':
               if (!deps.piAccounts) return null;
               return deps.piAccounts.list().list.some((a) => a.id === accountId);

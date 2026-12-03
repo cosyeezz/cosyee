@@ -273,8 +273,8 @@ export class CodexAccounts implements CodexAccountSource {
     if (hit && this.cacheValid(hit)) return hit.loggedIn;
     // 账号目录都是独立的、凭据强制落文件：没有 auth.json 就是没登录
     if (!acc.dir || !hasCodexAuthFile(acc.dir)) return false;
-    // 默认账号未缓存时触发后台探测，不阻塞当前调用
-    if (id === DEFAULT_ID && this.installed()) void this.triggerProbe(acc, false);
+    // 默认账号未缓存时触发后台探测（只查登录态，不顺带查额度），不阻塞当前调用
+    if (id === DEFAULT_ID && this.installed()) void this.triggerProbe(acc, false, false);
     const dir = this.dirForMeta(id);
     if (dir && hasCodexAuthFile(dir)) {
       const meta = readAuthJsonMeta(dir);
@@ -394,7 +394,7 @@ export class CodexAccounts implements CodexAccountSource {
   }
 
   /** 后台探测单个账号（单飞，不阻塞 list()） */
-  private triggerProbe(acc: CodexAccountRef, force: boolean): Promise<void> {
+  private triggerProbe(acc: CodexAccountRef, force: boolean, quota = true): Promise<void> {
     if (this.disposed) return Promise.resolve();
     const existing = this.probing.get(acc.id);
     if (existing) return existing;
@@ -402,7 +402,7 @@ export class CodexAccounts implements CodexAccountSource {
     if (!info) return Promise.resolve();
     const hit = this.cache.get(acc.id);
     const needAccount = force || !hit || !this.cacheValid(hit);
-    const needQuota = force || !hit || (hit.loggedIn && hit.authMode !== 'apiKey' && !this.quotaValid(hit));
+    const needQuota = quota && (force || !hit || (hit.loggedIn && hit.authMode !== 'apiKey' && !this.quotaValid(hit)));
     if (!needAccount && !needQuota) return Promise.resolve();
 
     const p = this.doProbe(info, acc, needAccount, needQuota)
@@ -586,17 +586,19 @@ export class CodexAccounts implements CodexAccountSource {
   }
 
   /** 返回账号列表（不阻塞）；按需在后台触发探测 */
-  list(opts: { refresh?: boolean } = {}): CodexAccountList {
+  list(opts: { refresh?: boolean; probe?: boolean } = {}): CodexAccountList {
     if (!this.installed()) {
       return { installed: false, list: [], login: null };
     }
     const refresh = Boolean(opts.refresh);
     // 后台触发探测（单飞，不阻塞返回）
-    const def = this.defaultRef();
-    if (hasCodexAuthFile(def.dir!) || refresh) void this.triggerProbe(def, refresh);
-    for (const a of this.s.list) {
-      if (hasCodexAuthFile(a.dir) || refresh) {
-        void this.triggerProbe({ id: a.id, dir: a.dir, label: a.label }, refresh);
+    if (opts.probe !== false) {
+      const def = this.defaultRef();
+      if (hasCodexAuthFile(def.dir!) || refresh) void this.triggerProbe(def, refresh);
+      for (const a of this.s.list) {
+        if (hasCodexAuthFile(a.dir) || refresh) {
+          void this.triggerProbe({ id: a.id, dir: a.dir, label: a.label }, refresh);
+        }
       }
     }
     const { kept, hiddenIds } = this.partition();

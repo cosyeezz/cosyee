@@ -9,6 +9,16 @@ import { CodexQuotaView, codexWindowLabel, codexWindows } from './AccountQuota';
 import { AddTargetSeg } from './AddTargetSeg';
 import { codexPlan, codexRemoveBlock, codexSubtitle, codexTitle, planChip } from './accountParts';
 
+/** 路由表不区分 refresh=1 / cached=1 / turn=1：找不到精确匹配时去掉这几个参数再找 */
+const routeKey = (key: string) => {
+  const [path, qs] = key.split('?');
+  if (!qs) return key;
+  const p = new URLSearchParams(qs);
+  for (const k of ['refresh', 'cached', 'turn']) p.delete(k);
+  const rest = p.toString();
+  return rest ? `${path}?${rest}` : path;
+};
+
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 let root: Root | null = null;
@@ -162,7 +172,7 @@ describe('AccountMenu & AccountManager · Codex 分组', () => {
       const method = init?.method ?? 'GET';
       const body = init?.body ? JSON.parse(String(init.body)) : undefined;
       calls.push({ method, url, body });
-      const r = routes[`${method} ${url}`]?.(body) ?? { status: 404, body: { error: 'not found' } };
+      const r = (routes[`${method} ${url}`] ?? routes[routeKey(`${method} ${url}`)])?.(body) ?? { status: 404, body: { error: 'not found' } };
       return new Response(JSON.stringify(r.body), { status: r.status ?? 200 });
     }));
   });

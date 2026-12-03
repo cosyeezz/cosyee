@@ -50,6 +50,8 @@ const PROBE_OK_TTL_MS = 30 * 60_000;
 const PROBE_FAIL_TTL_MS = 60_000;
 /** 余额变化快（按量扣费），列表刷新时超过这个时间就重读 */
 const QUOTA_TTL_MS = 90_000;
+/** 委派跑完一轮后的最小重读间隔（3 分钟） */
+const RUN_REFRESH_GAP_MS = 180_000;
 const ORPHAN_MAX_AGE_MS = 60 * 60_000;
 const BODY_MAX = 64 * 1024;
 const CONTACT_MAX = 80;
@@ -166,6 +168,7 @@ export class DshAccounts {
   private readonly cache = new Map<string, StatusCache>();
   private readonly gen = new Map<string, number>();
   private readonly probing = new Map<string, Promise<void>>();
+  private readonly lastRunRefresh = new Map<string, number>();
   private disposed = false;
   private readonly now: () => number;
   private readonly resolveFn: () => string | null;
@@ -312,6 +315,16 @@ export class DshAccounts {
     if (c) this.cache.set(id, { ...c, at: Math.min(c.at, this.now() - QUOTA_TTL_MS) });
   }
 
+  /** 委派跑完一轮：余额标记过期；距上次轮末查询满 3 分钟才后台重读 */
+  refreshAfterRun(id: string): void {
+    this.noteRun(id);
+    const now = this.now();
+    const prev = this.lastRunRefresh.get(id);
+    if (prev !== undefined && now - prev < RUN_REFRESH_GAP_MS) return;
+    this.lastRunRefresh.set(id, now);
+    void this.triggerRefresh(id);
+  }
+
   private partition(opts: { probe?: boolean } = {}): { kept: DshAccountEntry[]; hiddenIds: string[] } {
     const active = this.activeId();
     const rows = this.s.list.map((a, idx) => {
@@ -358,15 +371,15 @@ export class DshAccounts {
     return { kept: kept.map((r) => r.entry), hiddenIds };
   }
 
-  list(opts: { refresh?: boolean } = {}): DshAccountList {
+  list(opts: { refresh?: boolean; probe?: boolean } = {}): DshAccountList {
     if (!this.installed()) return { installed: false, list: [], login: null };
     if (opts.refresh) {
       for (const a of this.s.list) {
         const c = this.cache.get(a.id);
-        if (c && this.now() - c.at >= PROBE_FAIL_TTL_MS) this.cache.set(a.id, { ...c, at: 0 });
+        if (c) this.cache.set(a.id, { ...c, at: 0 });
       }
     }
-    const { kept, hiddenIds } = this.partition({ probe: true });
+    const { kept, hiddenIds } = this.partition({ probe: opts.probe !== false });
     const defId = effectiveDefaultAccount(this.deps.store.state.delegateDefaultAccounts.dsh, kept);
     for (const e of kept) if (e.id === defId) e.delegateDefault = true;
     return {
@@ -378,7 +391,7 @@ export class DshAccounts {
   }
 
   private shouldProbe(c: StatusCache | undefined, dir: string, creds: DshCredentials): boolean {
-    if (!c) return true;
+    if (!c || c.at === 0) return true;
     if (c.credKey !== this.credKey(dir)) return true;
     const age = this.now() - c.at;
     if (!c.ok) return age >= PROBE_FAIL_TTL_MS;

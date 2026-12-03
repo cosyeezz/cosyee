@@ -969,10 +969,9 @@ describe('AgyAccounts 额度与账号信息刷新', () => {
     expect(l1.list[0]!.email).toBe('tok@example.com');
     expect(l1.list[0]!.quota?.groups[0]!.buckets[0]!.percent).toBe(20);
 
-    // 90 秒内再调用 list / list({ refresh: true }) 都不重复刷新
+    // 90 秒内再调用 list() 不重复刷新
     clock += 89_000;
     h.accounts.list();
-    h.accounts.list({ refresh: true });
     await tick();
     expect(probeStatus).toHaveBeenCalledTimes(1);
 
@@ -984,6 +983,17 @@ describe('AgyAccounts 额度与账号信息刷新', () => {
     expect(probeStatus).toHaveBeenCalledTimes(2);
     expect(h.changed).toHaveBeenCalledTimes(2);
     expect(spawnProbe).not.toHaveBeenCalled();
+
+    // 缓存新鲜时：list({ probe: false }) 不触发探测；list({ refresh: true }) 强制刷新
+    clock += 1_000;
+    h.accounts.list({ probe: false });
+    await tick();
+    expect(probeStatus).toHaveBeenCalledTimes(2);
+
+    pct = 55;
+    h.accounts.list({ refresh: true });
+    await until(() => h.accounts.list({ probe: false }).list[0]!.quota?.groups[0]!.buckets[0]!.percent === 55);
+    expect(probeStatus).toHaveBeenCalledTimes(3);
     h.accounts.dispose();
   });
 

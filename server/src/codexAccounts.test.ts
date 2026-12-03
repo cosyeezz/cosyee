@@ -412,7 +412,42 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
 
     // 推送更新额度
     acc.noteRateLimits('default', { rateLimits: { limitId: 'codex', primary: { usedPercent: 55, windowDurationMins: 300, resetsAt: 1760000000 } } });
-    expect(acc.list().list[0]?.quota?.groups[0]?.primary?.usedPercent).toBe(55);
+    expect(acc.list({ probe: false }).list[0]?.quota?.groups[0]?.primary?.usedPercent).toBe(55);
+
+    // 缓存新鲜时：list({ refresh: true }) 强制重新探测账号与额度
+    advance(1_000);
+    acc.list({ refresh: true });
+    await acc.waitForProbes();
+    expect(accountCalls).toBe(2);
+    expect(limitCalls).toBe(3);
+
+    // list({ probe: false }) 即使缓存过期也不触发探测
+    advance(40 * 60_000);
+    acc.list({ probe: false });
+    await acc.waitForProbes();
+    expect(accountCalls).toBe(2);
+    expect(limitCalls).toBe(3);
+  });
+
+  it('loggedIn 触发默认账号探测时只查登录态，不顺带查额度', async () => {
+    let accountCalls = 0;
+    let limitCalls = 0;
+    const { acc, baseHome } = setup({
+      readAccount: async () => {
+        accountCalls++;
+        return { account: { type: 'chatgpt', email: 'def@example.com', planType: 'plus' }, requiresOpenaiAuth: true };
+      },
+      readRateLimits: async () => {
+        limitCalls++;
+        return { rateLimits: { limitId: 'codex', primary: { usedPercent: 10, windowDurationMins: 300, resetsAt: 1760000000 }, planType: 'plus' } };
+      },
+    });
+    writeChatgptAuth(baseHome, 'def@example.com', 'ws-def', 'plus');
+
+    acc.loggedIn('default');
+    await acc.waitForProbes();
+    expect(accountCalls).toBe(1);
+    expect(limitCalls).toBe(0);
   });
 
   it('默认账号用账号根目录下的 default，不碰 ~/.codex；未登录也不被当孤儿清理；重登写进该目录', async () => {

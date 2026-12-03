@@ -45,6 +45,8 @@ export class KiroService {
   private readonly accounts: KiroServiceAccounts;
   /** 各账号凭据状态（来自 GET /api/admin/credentials），key = 账号 id */
   private creds = new Map<string, { credential: KiroCredentialState; reason: string | null }>();
+  /** 各账号最近一次成功查询到的余额（内存缓存，供 /api/kiro/balance?cached=1 首帧返回） */
+  private readonly balances = new Map<string, KiroBalance>();
   private credsAt = 0;
   private credsLoading: Promise<void> | null = null;
   private readonly credsTtlMs: number;
@@ -235,7 +237,14 @@ export class KiroService {
   }
 
   async balance(accountId: string): Promise<KiroBalance> {
-    return this.admin.balance(this.accounts.existingKiroDir(accountId), accountId);
+    const bal = await this.admin.balance(this.accounts.existingKiroDir(accountId), accountId);
+    this.balances.set(accountId, bal);
+    return bal;
+  }
+
+  /** 读取最近一次成功查询到的余额缓存（不发起远端请求） */
+  cachedBalance(accountId: string): KiroBalance | null {
+    return this.balances.get(accountId) ?? null;
   }
 
   /** 内置 kiro.rs 服务的管理页面地址与密钥（按需启动服务并等就绪）；全部账号共用一个管理页面 */
@@ -265,6 +274,7 @@ export class KiroService {
 
   /** 移除账号时清理服务里的凭据、Key 与分组（服务起不来只记日志，不阻止移除） */
   removeAccount(accountId: string, dir: string): Promise<void> {
+    this.balances.delete(accountId);
     return this.admin.removeAccount(accountId, dir);
   }
 

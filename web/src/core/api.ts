@@ -242,10 +242,15 @@ export const api = {
     req<{ sessionId: string; cwd: string }>('POST', `/api/sessions/${id}/plan-handoff`, { promptId }),
   viewed: (id: string, cwd: string) => req<{ ok: true }>('POST', `/api/sessions/${id}/viewed`, { cwd }),
   git: (cwd: string) => req<{ branch: string | null }>('GET', `/api/git?${q({ cwd })}`),
-  /** 额度：传会话 id 时取该会话所用账号的额度（并行模式下各会话账号可能不同） */
-  usage: (refresh = false, session?: string | null, account?: string | null) => {
+  /**
+   * 额度：传会话 id 时取该会话所用账号的额度（并行模式下各会话账号可能不同）。
+   * refresh = 强制重新查询；mode 'cached' = 只读服务端已保存的值（可能为 null），'turn' = 一轮结束后的查询（3 分钟内查过就返回已保存的值）
+   */
+  usage: (refresh = false, session?: string | null, account?: string | null, mode?: 'cached' | 'turn') => {
     const p: Record<string, string> = {};
-    if (refresh) p.refresh = '1';
+    if (mode === 'cached') p.cached = '1';
+    else if (mode === 'turn') p.turn = '1';
+    else if (refresh) p.refresh = '1';
     if (session) p.session = session;
     if (account) p.account = account;
     const qs = q(p);
@@ -343,7 +348,9 @@ export const api = {
     reqDetailed<AccountLogin>('POST', '/api/kiro/login', o),
   kiroLoginStatus: (loginId: string) => reqDetailed<AccountLogin>('GET', `/api/kiro/login/${encodeURIComponent(loginId)}`),
   kiroLoginCancel: (loginId: string) => req<{ ok: true }>('POST', `/api/kiro/login/${encodeURIComponent(loginId)}/cancel`, {}),
-  kiroBalance: (account: string) => req<KiroBalance>('GET', `/api/kiro/balance?${q({ account })}`),
+  /** Kiro 余额；cached = 只读服务端已保存的值，没有时为 null */
+  kiroBalance: (account: string, cached = false) =>
+    req<KiroBalance | null>('GET', `/api/kiro/balance?${q(cached ? { account, cached: '1' } : { account })}`),
   /** Kiro 账号可用的模型（映射表下拉用） */
   kiroModelList: (account: string) => req<ApiModelListing>('GET', `/api/kiro/models?${q({ account })}`),
   /** 手动设置 Kiro 账号的模型映射；models = null = 恢复自动 */

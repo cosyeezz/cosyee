@@ -77,7 +77,7 @@ import { createHandler, hostAllowed } from './http.js';
 import { KiroService } from './kiro/index.js';
 import { createLedger, type LedgerService } from './ledger/service.js';
 import { setLedgerSink } from './ledger/sink.js';
-import { KiroBalanceCollector, startLedgerProbes, wrapClaudeUsageFetch } from './ledger/collect/index.js';
+import { KiroBalanceCollector, setClaudeRateLimitListener, wrapClaudeUsageFetch } from './ledger/collect/index.js';
 import { Pins } from './pins.js';
 import { PricingService } from './pricing.js';
 import { Replies } from './replies.js';
@@ -336,10 +336,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     flavor: dshAcpFlavor,
     activeAccountId: () => dshAccounts?.activeId() ?? '',
     heldAccountIds: () => heldAccountsFor('dsh'),
-    // 跑完一轮余额就变了：标记过期并后台重读
+    // 跑完一轮余额就变了：标记过期；距上次轮末查询满 3 分钟才后台重读
     onRunFinished: (id) => {
-      dshAccounts?.noteRun(id);
-      void dshAccounts?.triggerRefresh(id);
+      dshAccounts?.refreshAfterRun(id);
     },
   });
   const onExitDshPool = () => dshPool.dispose(true);
@@ -606,14 +605,14 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       return out;
     }
     if (group === 'agy') {
-      for (const a of agyAccounts?.list().list ?? []) {
+      for (const a of agyAccounts?.list({ probe: false }).list ?? []) {
         if (a.loggedIn === false) continue;
         out.push({ backend: 'agy', id: a.id, label: a.label || a.email || a.id, group: 'agy' });
       }
       return out;
     }
     if (group === 'codex') {
-      for (const a of codexAccounts?.list().list ?? []) {
+      for (const a of codexAccounts?.list({ probe: false }).list ?? []) {
         if (a.loggedIn === false) continue;
         out.push({ backend: 'codex', id: a.id, label: a.label || a.email || (a.isDefault ? '默认账号' : a.id), group: 'codex' });
       }
@@ -627,7 +626,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       return out;
     }
     if (group === 'dsh') {
-      for (const a of dshAccounts?.list().list ?? []) {
+      for (const a of dshAccounts?.list({ probe: false }).list ?? []) {
         if (a.loggedIn === false) continue;
         out.push({ backend: 'dsh', id: a.id, label: a.label || a.email || (a.authMode === 'apiKey' ? (a.baseUrl ? `API Key · ${a.baseUrl}` : 'API Key') : a.id), group: 'dsh' });
       }
@@ -943,21 +942,32 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       return providerFor(accountInfos, (d) => new AccountProvider(d), a.id, a.dir).get();
     },
   };
+  const fetchUsageByMode = (id: string, dir: string | null, mode: boolean | 'normal' | 'refresh' | 'cached' | 'turn'): Promise<UsageInfo | null> => {
+    const p = providerFor(usages, (d) => new UsageProvider(() => fetchUsage(d)), id, dir);
+    if (mode === 'cached') return Promise.resolve(p.peek());
+    if (mode === 'turn') return wrapClaudeUsageFetch(id, 'subscription', p.afterTurn());
+    return wrapClaudeUsageFetch(id, 'subscription', p.get(mode === 'refresh' || mode === true));
+  };
   const usage = {
-    get: (refresh: boolean, session?: string | null, accountId?: string | null) => {
+    get: (mode: boolean | 'normal' | 'refresh' | 'cached' | 'turn', session?: string | null, accountId?: string | null) => {
       // account 优先（账号菜单里逐个账号看额度）：必须是已存在的账号，各账号各自缓存
       if (accountId) {
         const dir = accounts?.dirFor(accountId) ?? (accountId === DEFAULT_ID ? null : undefined);
         if (dir === undefined) throw new HttpError(404, '账号不存在');
         // API 账号按量计费，没有订阅额度
         if (accounts?.isApi(accountId)) return Promise.resolve(null);
-        return wrapClaudeUsageFetch(accountId, 'subscription', providerFor(usages, (d) => new UsageProvider(() => fetchUsage(d)), accountId, dir).get(refresh));
+        return fetchUsageByMode(accountId, dir, mode);
       }
       const a = session && isSafeId(session) && accounts ? accounts.resolve(session) : activeAccount();
       if (accounts?.isApi(a.id)) return Promise.resolve(null);
-      return wrapClaudeUsageFetch(a.id, 'subscription', providerFor(usages, (d) => new UsageProvider(() => fetchUsage(d)), a.id, a.dir).get(refresh));
+      return fetchUsageByMode(a.id, a.dir, mode);
     },
   };
+  setClaudeRateLimitListener((ev, id, at) => {
+    const dir = accounts?.dirFor(id) ?? (id === DEFAULT_ID ? null : undefined);
+    if (dir === undefined || accounts?.isApi(id)) return;
+    providerFor(usages, (d) => new UsageProvider(() => fetchUsage(d)), id, dir).mergeEvent(ev, at);
+  });
   // 模型菜单：账号实际可用的模型。与额度不同，API 账号也要（别名重映射会体现在里面）
   const cliModels = {
     get: async (refresh: boolean, session?: string | null, accountId?: string | null) => {
@@ -1119,7 +1129,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
           return name ? { name } : null;
         }
         if (backend === 'agy') {
-          const a = agyAccounts?.list().list.find((x) => x.id === accountId);
+          const a = agyAccounts?.list({ probe: false }).list.find((x) => x.id === accountId);
           const name = a ? (a.label || a.email || null) : null;
           return name ? { name } : null;
         }
@@ -1135,7 +1145,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
         if (backend === 'codex') {
           const ref = codexAccounts?.accountFor(accountId);
           if (ref?.label) return { name: ref.label };
-          const a = codexAccounts?.list().list.find((x) => x.id === accountId);
+          const a = codexAccounts?.list({ probe: false }).list.find((x) => x.id === accountId);
           const name = a ? (a.label || a.email || (a.isDefault ? '默认账号' : null)) : null;
           return name ? { name } : null;
         }
@@ -1158,19 +1168,6 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     console.warn('[ledger] 初始化失败，已停用账本（不影响服务启动）:', e);
     ledger = null;
   }
-  // 账本：Claude 订阅账号近 5 小时有活动但当前空闲时，每 5 分钟补一个额度快照（复用 UsageProvider 缓存）
-  const ledgerProbes = ledger
-    ? startLedgerProbes({
-        getUsage: (id) => {
-          const dir = accounts?.dirFor(id) ?? (id === DEFAULT_ID ? null : undefined);
-          if (dir === undefined) return Promise.resolve(null);
-          return providerFor(usages, (d) => new UsageProvider(() => fetchUsage(d)), id, dir).get(false).catch(() => null);
-        },
-        isRunning: (id) => claudeRunning(id) > 0,
-        accountKind: (id) => (accounts?.isKiro(id) ? 'kiro' : accounts?.isApi(id) ? 'api' : 'subscription'),
-        listClaudeAccounts: () => [DEFAULT_ID, ...(store.state.accounts?.list ?? []).map((a) => a.id).filter((id) => id !== DEFAULT_ID)],
-      })
-    : null;
   const stopUploadSweeper = startUploadSweeper();
 
   // COSYEE_BROWSER_NAMESPACE：只给测试用（另起一个服务时用另一套 agent-browser 后台进程，不碰正在用的浏览器）
@@ -1582,7 +1579,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       kirocliPool.dispose();
       removeOwnJournal();
       pricing.stop?.();
-      ledgerProbes?.stop();
+      setClaudeRateLimitListener(null);
       setLedgerSink(null);
       try {
         ledger?.close();

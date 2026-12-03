@@ -103,7 +103,7 @@ export interface ComposerProps {
   onConfigChange: (c: SessionConfig) => void;
   disabled?: boolean;
   /** 读取订阅额度；不传则不显示额度 */
-  loadUsage?: (refresh: boolean) => Promise<UsageInfo | null>;
+  loadUsage?: (refresh: boolean | 'turn') => Promise<UsageInfo | null>;
   /** false 时模型菜单隐藏 Ultracode 开关 */
   ultracodeAvailable?: boolean;
   /** 配了模型映射的 API 账号：模型菜单改用映射项 */

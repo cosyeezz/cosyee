@@ -7,6 +7,16 @@ import { AccountMenu, accountPage } from './AccountMenu';
 import { AddKindSeg, type AddKind } from './ApiAccountDialog';
 import { KiroAccountDialog } from './KiroAccountDialog';
 
+/** 路由表不区分 refresh=1 / cached=1 / turn=1：找不到精确匹配时去掉这几个参数再找 */
+const routeKey = (key: string) => {
+  const [path, qs] = key.split('?');
+  if (!qs) return key;
+  const p = new URLSearchParams(qs);
+  for (const k of ['refresh', 'cached', 'turn']) p.delete(k);
+  const rest = p.toString();
+  return rest ? `${path}?${rest}` : path;
+};
+
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 let root: Root | null = null;
@@ -71,7 +81,7 @@ beforeEach(() => {
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
     calls.push({ method, url, body });
     const fallback = url === '/api/components' ? compsOf(kiroComp()) : { status: 404, body: { error: 'not found' } };
-    const r = routes[`${method} ${url}`]?.(body) ?? fallback;
+    const r = (routes[`${method} ${url}`] ?? routes[routeKey(`${method} ${url}`)])?.(body) ?? fallback;
     return new Response(JSON.stringify(r.body), { status: r.status ?? 200 });
   }));
 });
@@ -359,10 +369,13 @@ describe('AccountMenu Kiro 集成', () => {
       await openManager();
 
       // 只对 Claude 订阅账号请求 /api/usage，不对 Kiro 账号请求
-      expect(calls.filter((c) => c.url.startsWith('/api/usage')).map((c) => c.url)).toEqual(['/api/usage?account=default']);
+      expect(calls.filter((c) => c.url.startsWith('/api/usage')).map((c) => c.url)).toEqual(['/api/usage?cached=1&account=default', '/api/usage?refresh=1&account=default']);
+      // 每个 Kiro 账号先读已保存的余额，再查一次
       expect(calls.filter((c) => c.url.startsWith('/api/kiro/balance')).map((c) => c.url).sort()).toEqual([
         '/api/kiro/balance?account=k1',
+        '/api/kiro/balance?account=k1&cached=1',
         '/api/kiro/balance?account=k2',
+        '/api/kiro/balance?account=k2&cached=1',
       ]);
 
       // 弹层：Kiro 行没有套餐标签，一条「本月」进度条，用量放在进度条的读屏说明

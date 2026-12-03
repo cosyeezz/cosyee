@@ -842,7 +842,7 @@ export function MainApp() {
   /** 额度按当前会话所用的账号取（并行模式下不同会话可能是不同账号）；会话或账号变了就换一个函数，让额度圆环重新读取 */
   const selId = sel?.id ?? null;
   const loadUsage = useCallback(
-    (refresh: boolean) => api.usage(refresh, selId),
+    (refresh: boolean | 'turn') => (refresh === 'turn' ? api.usage(false, selId, null, 'turn') : api.usage(refresh, selId)),
     [selId, accountVersion],
   );
 

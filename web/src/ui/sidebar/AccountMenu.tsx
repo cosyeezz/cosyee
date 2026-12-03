@@ -215,10 +215,11 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
       },
     );
   }, []);
-  const loadAgy = useCallback(() => {
+  // refresh = true（打开弹层时）：服务端对所有账号强制重新查额度；false 只读，额度过期的账号服务端仍会后台补查。
+  // 查到的新值通过 *.changed → version 再读一次（不带 refresh，避免循环）
+  const loadAgy = useCallback((refresh = false) => {
     const seq = ++agySeq.current;
-    // refresh：额度超过 90 秒没更新的账号后台重新检测，结果通过 agy.changed → version 再读一次
-    api.agyAccounts(true).then(
+    api.agyAccounts(refresh).then(
       (res) => {
         if (!aliveRef.current || seq !== agySeq.current) return;
         if (res && typeof res.installed === 'boolean' && Array.isArray(res.list)) {
@@ -233,9 +234,9 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
       },
     );
   }, []);
-  const loadCodex = useCallback(() => {
+  const loadCodex = useCallback((refresh = false) => {
     const seq = ++codexSeq.current;
-    api.codexAccounts().then(
+    api.codexAccounts(refresh).then(
       (res) => {
         if (!aliveRef.current || seq !== codexSeq.current) return;
         if (res && typeof res.installed === 'boolean' && Array.isArray(res.list)) {
@@ -250,10 +251,10 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
       },
     );
   }, []);
-  const loadCodeBuddy = useCallback(() => {
+  const loadCodeBuddy = useCallback((refresh = false) => {
     const seq = ++codebuddySeq.current;
     // refresh：昵称 / 账号类型过期的账号后台重新探测，结果通过 codebuddy.changed → version 再读一次
-    api.codebuddyAccounts(true).then(
+    api.codebuddyAccounts(refresh).then(
       (res) => {
         if (!aliveRef.current || seq !== codebuddySeq.current) return;
         if (res && typeof res.installed === 'boolean' && Array.isArray(res.list)) {
@@ -268,10 +269,9 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
       },
     );
   }, []);
-  const loadDsh = useCallback(() => {
+  const loadDsh = useCallback((refresh = false) => {
     const seq = ++dshSeq.current;
-    // refresh：余额 / 登录态过期的账号后台重新探测，结果通过 dsh.changed → version 再读一次
-    api.dshAccounts(true).then(
+    api.dshAccounts(refresh).then(
       (res) => {
         if (!aliveRef.current || seq !== dshSeq.current) return;
         if (res && typeof res.installed === 'boolean' && Array.isArray(res.list)) {
@@ -303,18 +303,32 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
       },
     );
   }, []);
-  const load = useCallback(() => {
+  const load = useCallback((refresh = false) => {
     loadClaude();
-    loadAgy();
-    loadCodex();
-    loadCodeBuddy();
-    loadDsh();
+    loadAgy(refresh);
+    loadCodex(refresh);
+    loadCodeBuddy(refresh);
+    loadDsh(refresh);
     loadPi();
   }, [loadClaude, loadAgy, loadCodex, loadCodeBuddy, loadDsh, loadPi]);
 
+  // 打开（弹层或管理面板，从弹层切到管理面板不算重新打开）：强制查一次额度；开着时 version 变化：只重读
+  const wasShown = useRef(false);
+  /** 每次打开递增；额度请求按「本次打开」去重 */
+  const openSeq = useRef(0);
   useEffect(() => {
-    if (shown) load();
-  }, [shown, load, version]);
+    if (shown && !wasShown.current) {
+      openSeq.current++;
+      load(true);
+    }
+    wasShown.current = shown;
+  }, [shown, load]);
+  const loadedVersion = useRef(version);
+  useEffect(() => {
+    if (loadedVersion.current === version) return;
+    loadedVersion.current = version;
+    if (wasShown.current) load(false);
+  }, [version, load]);
 
   useEffect(() => {
     if (!shown) return;
@@ -334,31 +348,55 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
   /** 每个可用的 claude.ai 订阅账号的额度：弹层或管理面板开着时并行读取 */
   const [quotas, setQuotas] = useState<Record<string, QuotaState>>({});
   const quotaIds = list.filter((a) => claudeKind(a) === 'claude' && claudeUsable(a, now)).map((a) => a.id).join(',');
+  /** 本次打开已请求过额度的账号：每个账号每次打开只查一次；关闭时清空 */
+  const quotaAsked = useRef<{ seq: number; ids: Set<string> }>({ seq: 0, ids: new Set() });
   useEffect(() => {
     if (!shown || !quotaIds) return;
-    let alive = true;
+    const asked = quotaAsked.current.seq === openSeq.current ? quotaAsked.current.ids : new Set<string>();
+    quotaAsked.current = { seq: openSeq.current, ids: asked };
     for (const id of quotaIds.split(',')) {
-      api.usage(false, null, id).then(
-        (info) => alive && setQuotas((q) => ({ ...q, [id]: info && info.limits?.length ? { status: 'ok', info } : { status: 'none' } })),
-        () => alive && setQuotas((q) => ({ ...q, [id]: q[id]?.status === 'ok' ? q[id]! : { status: 'fail' } })),
+      if (asked.has(id)) continue;
+      asked.add(id);
+      // 先显示服务端已保存的值（还没有值时保持骨架），再强制查一次覆盖；查询失败保留已有的值
+      api.usage(false, null, id, 'cached').then(
+        (info) => {
+          if (!aliveRef.current || !info?.limits?.length) return;
+          setQuotas((q) => (q[id]?.status === 'ok' ? q : { ...q, [id]: { status: 'ok', info } }));
+        },
+        () => {},
+      );
+      api.usage(true, null, id).then(
+        (info) => aliveRef.current && setQuotas((q) => ({ ...q, [id]: info && info.limits?.length ? { status: 'ok', info } : { status: 'none' } })),
+        () => aliveRef.current && setQuotas((q) => ({ ...q, [id]: q[id]?.status === 'ok' ? q[id]! : { status: 'fail' } })),
       );
     }
-    return () => { alive = false; };
   }, [shown, quotaIds]);
 
   /** 每个已登录 Kiro 账号的额度 */
   const [kiroBalances, setKiroBalances] = useState<Record<string, KiroBalanceState>>({});
   const kiroBalanceIds = list.filter((a) => a.loggedIn && !!a.kiro).map((a) => a.id).join(',');
+  const kiroAsked = useRef<{ seq: number; ids: Set<string> }>({ seq: 0, ids: new Set() });
   useEffect(() => {
     if (!shown || !kiroBalanceIds) return;
-    let alive = true;
+    const asked = kiroAsked.current.seq === openSeq.current ? kiroAsked.current.ids : new Set<string>();
+    kiroAsked.current = { seq: openSeq.current, ids: asked };
     for (const id of kiroBalanceIds.split(',')) {
+      if (asked.has(id)) continue;
+      asked.add(id);
+      const keepOrFail = (b: Record<string, KiroBalanceState>) => ({ ...b, [id]: b[id]?.status === 'ok' ? b[id]! : { status: 'fail' as const } });
+      // 先显示已保存的余额，再查一次覆盖；查询失败保留已有的值
+      api.kiroBalance(id, true).then(
+        (info) => {
+          if (!aliveRef.current || !info) return;
+          setKiroBalances((b) => (b[id]?.status === 'ok' ? b : { ...b, [id]: { status: 'ok', info } }));
+        },
+        () => {},
+      );
       api.kiroBalance(id).then(
-        (info) => alive && setKiroBalances((b) => ({ ...b, [id]: { status: 'ok', info } })),
-        () => alive && setKiroBalances((b) => ({ ...b, [id]: b[id]?.status === 'ok' ? b[id]! : { status: 'fail' } })),
+        (info) => aliveRef.current && setKiroBalances((b) => (info ? { ...b, [id]: { status: 'ok', info } } : keepOrFail(b))),
+        () => aliveRef.current && setKiroBalances(keepOrFail),
       );
     }
-    return () => { alive = false; };
   }, [shown, kiroBalanceIds]);
 
   const doSwitch = async (id: string, force = false) => {
@@ -704,27 +742,27 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
 
   const remove = (a: AccountEntry) => {
     setError(null);
-    api.removeAccount(a.id).then(loadClaude, (e) => setError(msg(e)));
+    api.removeAccount(a.id).then(() => loadClaude(), (e) => setError(msg(e)));
   };
 
   const removeAgy = (a: AgyAccountEntry) => {
     setError(null);
-    api.removeAgyAccount(a.id).then(loadAgy, (e) => setError(msg(e)));
+    api.removeAgyAccount(a.id).then(() => loadAgy(), (e) => setError(msg(e)));
   };
 
   const removeCodex = (a: CodexAccountEntry) => {
     setError(null);
-    api.removeCodexAccount(a.id).then(loadCodex, (e) => setError(msg(e)));
+    api.removeCodexAccount(a.id).then(() => loadCodex(), (e) => setError(msg(e)));
   };
 
   const removeCodeBuddy = (a: CodeBuddyAccountEntry) => {
     setError(null);
-    api.removeCodeBuddyAccount(a.id).then(loadCodeBuddy, (e) => setError(msg(e)));
+    api.removeCodeBuddyAccount(a.id).then(() => loadCodeBuddy(), (e) => setError(msg(e)));
   };
 
   const removeDsh = (a: DshAccountEntry) => {
     setError(null);
-    api.removeDshAccount(a.id).then(loadDsh, (e) => setError(msg(e)));
+    api.removeDshAccount(a.id).then(() => loadDsh(), (e) => setError(msg(e)));
   };
 
   const reloginPi = (a: PiAccountEntry) =>
@@ -744,7 +782,7 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
 
   const removePi = (a: PiAccountEntry) => {
     setError(null);
-    api.removePiAccount(a.id).then(loadPi, (e) => setError(msg(e)));
+    api.removePiAccount(a.id).then(() => loadPi(), (e) => setError(msg(e)));
   };
 
   const setDelegateDefault = async (group: DelegateAccountGroup, accountId: string | null) => {

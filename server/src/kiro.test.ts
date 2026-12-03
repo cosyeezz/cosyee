@@ -1109,13 +1109,22 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     await h.kiro.dispose();
   });
 
-  it('额度：从服务读取并换算重置时间；凭据不在服务里时给出重新登录提示', async () => {
+  it('额度：从服务读取并换算重置时间；写入 cachedBalance 缓存并在移除账号时清理；凭据不在服务里时给出重新登录提示', async () => {
     const h = makeHarness();
-    const { id } = await loginApiKey(h, 'ksk_valid_key_001');
-    expect(await h.kiro.balance(id)).toEqual({ subscription: 'KIRO PRO', used: 12.5, limit: 500, resetsAt: 1700000000500 });
+    const { id, dir } = await loginApiKey(h, 'ksk_valid_key_001');
+    expect(h.kiro.cachedBalance(id)).toBeNull();
+    const expected = { subscription: 'KIRO PRO', used: 12.5, limit: 500, resetsAt: 1700000000500 };
+    expect(await h.kiro.balance(id)).toEqual(expected);
+    const callsAfter = h.server.calls.length;
+    expect(h.kiro.cachedBalance(id)).toEqual(expected);
+    expect(h.server.calls.length).toBe(callsAfter);
 
     h.server.creds.clear();
     await expect(h.kiro.balance(id)).rejects.toThrow('重新登录');
+    // 失败时仍保留旧缓存；移除账号后清空
+    expect(h.kiro.cachedBalance(id)).toEqual(expected);
+    await h.kiro.removeAccount(id, dir);
+    expect(h.kiro.cachedBalance(id)).toBeNull();
     await h.kiro.dispose();
   });
 
@@ -1342,9 +1351,17 @@ describe('HTTP /api/kiro 与 /api/components/kiro 路由（含 HTTP/1.0 无请�
       expect(st.service.enabled).toBe(true);
       expect(st.service.accounts).toBe(1);
 
+      const cachedBefore = await fetch(`http://127.0.0.1:${port}/api/kiro/balance?account=${accId}&cached=1`);
+      expect(cachedBefore.status).toBe(200);
+      expect(await cachedBefore.json()).toBeNull();
+
       const balRes = await fetch(`http://127.0.0.1:${port}/api/kiro/balance?account=${accId}`);
       expect(balRes.status).toBe(200);
       const bal = await balRes.json();
+
+      const cachedAfter = await fetch(`http://127.0.0.1:${port}/api/kiro/balance?account=${accId}&cached=1`);
+      expect(cachedAfter.status).toBe(200);
+      expect(await cachedAfter.json()).toEqual(bal);
       expect(bal).toEqual({
         subscription: 'KIRO PRO',
         used: 12.5,

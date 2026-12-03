@@ -8,8 +8,8 @@ import { limitTitle, resetText, worstLimit } from './format';
 import './UsageMeter.css';
 
 export interface UsageMeterProps {
-  /** 取额度；换成另一个函数（会话 / 账号变了）时重新取，并丢弃旧函数的结果 */
-  load: (refresh: boolean) => Promise<UsageInfo | null>;
+  /** 取额度；换成另一个函数（会话 / 账号变了）时重新取，并丢弃旧函数的结果。'turn' = 一轮结束后的查询（服务端 3 分钟内查过就返回已保存的值） */
+  load: (refresh: boolean | 'turn') => Promise<UsageInfo | null>;
   /** 一轮结束（running 由 true 变 false）时重新取一次 */
   running: boolean;
 }
@@ -48,7 +48,7 @@ export function UsageMeter({ load, running }: UsageMeterProps) {
 
   /** load 换了（并行模式下切到另一个账号的会话）就递增：旧 load 的迟到结果丢掉，新 load 的第一次结果即使为空也要替换 */
   const gen = useRef(0);
-  const fetchIt = useCallback((refresh: boolean, replace = false) => {
+  const fetchIt = useCallback((refresh: boolean | 'turn', replace = false) => {
     const g = gen.current;
     load(refresh)
       .then((u) => {
@@ -77,7 +77,7 @@ export function UsageMeter({ load, running }: UsageMeterProps) {
   }, [fetchIt]);
   const wasRunning = useRef(running);
   useEffect(() => {
-    if (wasRunning.current && !running) fetchIt(true);
+    if (wasRunning.current && !running) fetchIt('turn');
     wasRunning.current = running;
   }, [running, fetchIt]);
 

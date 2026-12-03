@@ -31,6 +31,14 @@ function classifyClaudeWindowKey(rawKey: string): WindowSpec | null {
   return null;
 }
 
+export type ClaudeRateLimitListener = (ev: unknown, account: string, at: number) => void;
+let rateLimitListener: ClaudeRateLimitListener | null = null;
+
+/** 注册 Claude rate_limit_event 监听器（例如喂给 UsageProvider 内存缓存） */
+export function setClaudeRateLimitListener(fn: ClaudeRateLimitListener | null): void {
+  rateLimitListener = fn;
+}
+
 /**
  * 解析并记录 Claude CLI 的 rate_limit_event。
  * 仅对订阅账号生效（API / Kiro 账号无 Claude 订阅额度窗口）。内部 try/catch，永不抛错。
@@ -43,6 +51,9 @@ export function recordClaudeRateLimitEvent(
 ): void {
   try {
     if (accountKind !== 'subscription') return;
+    try {
+      rateLimitListener?.(ev, account, at);
+    } catch { /* ignore */ }
     // 额度被拒（status = rejected）记进委派的额度记忆：重置前类型自己走这个账号的路线直接改走默认
     try {
       delegateQuota.noteClaudeRateLimitEvent(ev, account, accountKind);

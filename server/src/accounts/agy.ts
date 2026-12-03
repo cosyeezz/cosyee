@@ -420,7 +420,7 @@ export class AgyAccounts {
       const c = this.cache.get(a.id);
       if (opts.probe && loggedIn) {
         const hasLive = (this.deps.livePids?.(a.id)?.length ?? 0) > 0;
-        if (this.shouldProbe(c) || ((opts.refresh || hasLive) && this.quotaStale(c))) {
+        if (opts.refresh || this.shouldProbe(c) || (hasLive && this.quotaStale(c))) {
           void this.triggerRefresh(a.id, a.dir);
         }
       }
@@ -459,11 +459,11 @@ export class AgyAccounts {
     return { kept: kept.map((r) => r.entry), hiddenIds };
   }
 
-  list(opts: { refresh?: boolean } = {}): AgyAccountList {
+  list(opts: { refresh?: boolean; probe?: boolean } = {}): AgyAccountList {
     if (!this.installed()) {
       return { installed: false, list: [], login: null };
     }
-    const { kept, hiddenIds } = this.partition({ probe: true, refresh: opts.refresh });
+    const { kept, hiddenIds } = this.partition({ probe: opts.probe !== false, refresh: opts.refresh });
     const defId = effectiveDefaultAccount(this.deps.store.state.delegateDefaultAccounts.agy, kept);
     for (const e of kept) if (e.id === defId) e.delegateDefault = true;
     return {

@@ -738,6 +738,50 @@ describe('DshAccounts', () => {
     const store = new StateStore(file);
     expect(store.state.dshAccounts).toEqual({ list: [{ id: 'abcd1234', label: 'x'.repeat(40), dir, createdAt: 5 }], active: 'abcd1234' });
   });
+
+  it('list({ probe: false }) 不触发探测；list({ refresh: true }) 强制重读；refreshAfterRun 3 分钟节流', async () => {
+    let clock = 5_000_000;
+    const { acc, plat } = setup({ now: () => clock });
+    const l = await acc.startLogin({ method: 'apiKey', apiKey: API_KEY, label: '主力' });
+    const id = l.accountId!;
+
+    // 首次 list 触发探测
+    acc.list();
+    await until(() => acc.list({ probe: false }).list[0]?.quota != null);
+    const balCount = () => plat.calls.filter((c) => c.url.includes('/user/balance')).length;
+    const afterFirst = balCount();
+
+    // 缓存过期后 list({ probe: false }) 不触发探测
+    clock += 120_000;
+    acc.list({ probe: false });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(balCount()).toBe(afterFirst);
+
+    // 正常探测一次使缓存新鲜，1 秒后 list({ refresh: true }) 仍强制重读
+    acc.list();
+    await until(() => balCount() === afterFirst + 1);
+    await new Promise((r) => setTimeout(r, 20));
+    clock += 1_000;
+    acc.list({ refresh: true });
+    await until(() => balCount() === afterFirst + 2);
+    await new Promise((r) => setTimeout(r, 20));
+
+    // refreshAfterRun：首次立即重读，3 分钟内跳过，满 3 分钟后再次重读
+    const beforeRun = balCount();
+    acc.refreshAfterRun(id);
+    await until(() => balCount() === beforeRun + 1);
+    await new Promise((r) => setTimeout(r, 20));
+
+    clock += 179_000;
+    acc.refreshAfterRun(id);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(balCount()).toBe(beforeRun + 1);
+
+    clock += 1_000;
+    acc.refreshAfterRun(id);
+    await until(() => balCount() === beforeRun + 2);
+    acc.dispose();
+  });
 });
 
 // ───────────── HTTP ─────────────

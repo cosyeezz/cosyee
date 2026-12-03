@@ -6,6 +6,16 @@ import type { AccountEntry, AccountList, AccountLogin, AccountMode, AgyAccountEn
 import { AccountMenu, accountPage, agySubtitle, agyTitle, apiMapNote, entrySubtitle, entryTitle, planChip } from './AccountMenu';
 import { SessionRow } from './SessionRow';
 
+/** 路由表不区分 refresh=1 / cached=1 / turn=1：找不到精确匹配时去掉这几个参数再找 */
+const routeKey = (key: string) => {
+  const [path, qs] = key.split('?');
+  if (!qs) return key;
+  const p = new URLSearchParams(qs);
+  for (const k of ['refresh', 'cached', 'turn']) p.delete(k);
+  const rest = p.toString();
+  return rest ? `${path}?${rest}` : path;
+};
+
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 let root: Root | null = null;
@@ -41,7 +51,7 @@ beforeEach(() => {
     const method = init?.method ?? 'GET';
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
     calls.push({ method, url, body });
-    const r = routes[`${method} ${url}`]?.(body) ?? { status: 404, body: { error: 'not found' } };
+    const r = (routes[`${method} ${url}`] ?? routes[routeKey(`${method} ${url}`)])?.(body) ?? { status: 404, body: { error: 'not found' } };
     return new Response(JSON.stringify(r.body), { status: r.status ?? 200 });
   }));
 });
@@ -163,6 +173,43 @@ describe('AccountMenu 弹层', () => {
     expect(button('管理账号')).toBeDefined();
   });
 
+  it('打开弹层先显示服务端已保存的额度，强制查询失败时保留它；开着时 version 变化只重读不强制查询，重新打开再强制查一次', async () => {
+    const soon = Date.now() + 60 * 60_000;
+    routes = {
+      'GET /api/accounts': () => ({ body: list([entry({})]) }),
+      'GET /api/usage?cached=1&account=default': () => ({ body: { at: 1, limits: [
+        { kind: 'session', percent: 12, severity: 'normal', resetsAt: soon },
+      ] } }),
+      'GET /api/usage?refresh=1&account=default': () => ({ status: 500, body: { error: 'x' } }),
+      'GET /api/agy-accounts': () => ({ body: { installed: true, list: [], login: null } }),
+    };
+    const el = (version: number) => <AccountMenu account={{ name: 'cosyeey', plan: 'Pro' }} version={version} />;
+    mount(el(0));
+    click(document.querySelector('[aria-label="账户菜单"]')!);
+    await flush();
+    expect(pickOf('cosyeey')!.querySelector('.cz-acctq-brief')?.textContent).toContain('12%');
+    expect(calls.filter((c) => c.url.startsWith('/api/agy-accounts')).map((c) => c.url)).toEqual(['/api/agy-accounts?refresh=1']);
+
+    // 强制查询完成后服务端推送 *.changed → version 变化：只重读列表，不再强制查询
+    calls.length = 0;
+    act(() => root!.render(el(1)));
+    await flush();
+    expect(calls.filter((c) => c.url.startsWith('/api/agy-accounts')).map((c) => c.url)).toEqual(['/api/agy-accounts']);
+    expect(calls.some((c) => c.url.startsWith('/api/usage'))).toBe(false);
+
+    // 关闭后再打开：重新强制查一次
+    act(() => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
+    await flush();
+    expect(menu()).toBeNull();
+    calls.length = 0;
+    click(document.querySelector('[aria-label="账户菜单"]')!);
+    await flush();
+    expect(calls.filter((c) => c.url.startsWith('/api/agy-accounts')).map((c) => c.url)).toEqual(['/api/agy-accounts?refresh=1']);
+    expect(calls.filter((c) => c.url.startsWith('/api/usage')).map((c) => c.url)).toEqual([
+      '/api/usage?cached=1&account=default', '/api/usage?refresh=1&account=default',
+    ]);
+  });
+
   it('额度接口缺 limits 字段（旧服务端）：不抛错，照常显示账号', async () => {
     routes = {
       'GET /api/accounts': () => ({ body: list([entry({})]) }),
@@ -204,7 +251,10 @@ describe('AccountMenu 弹层', () => {
     expect(pickOf('Bob')!.querySelector('.cz-acctq-brief')).toBeNull();
     expect(pickOf('Bob')!.disabled).toBe(false);
     // 没登录的账号不取额度，也不在弹层里
-    expect(calls.filter((c) => c.url.startsWith('/api/usage')).map((c) => c.url).sort()).toEqual(['/api/usage?account=a1', '/api/usage?account=default']);
+    // 打开时每个账号先读已保存的值，再强制查一次
+    expect(calls.filter((c) => c.url.startsWith('/api/usage')).map((c) => c.url).sort()).toEqual([
+      '/api/usage?cached=1&account=a1', '/api/usage?refresh=1&account=a1', '/api/usage?cached=1&account=default', '/api/usage?refresh=1&account=default',
+    ].sort());
     expect(picks().length).toBe(2);
   });
 
@@ -327,8 +377,8 @@ describe('管理账号面板', () => {
     expect(lines[1].classList.contains('is-warning')).toBe(true);
     expect(lines[1].textContent).toContain('91%');
     expect(cardOf('Claude 订阅', 'Bob')!.textContent).toContain('额度读取失败');
-    // 打开面板不会重复读额度
-    expect(calls.filter((c) => c.url === '/api/usage?account=default').length).toBe(1);
+    // 从弹层到管理面板算同一次打开：只读一次已保存值、强制查一次
+    expect(calls.filter((c) => c.url.startsWith('/api/usage') && c.url.endsWith('account=default')).map((c) => c.url)).toEqual(['/api/usage?cached=1&account=default', '/api/usage?refresh=1&account=default']);
   });
 
   it('账号到期时间：显示推算订阅到期与登录有效期（正常 / 7天内警告）；已失效改成标记；API 只显示计费说明', async () => {
@@ -437,7 +487,7 @@ describe('管理账号面板', () => {
     expect(card.querySelector('.cz-acct-card__sub')?.textContent).toBe('proxy.example.com');
     expect(btnIn(card, '编辑')).toBeDefined();
     expect(btnIn(card, '改名')).toBeUndefined(); // API 账号在编辑里改名
-    expect(calls.filter((c) => c.url.startsWith('/api/usage')).map((c) => c.url)).toEqual(['/api/usage?account=default']);
+    expect(calls.filter((c) => c.url.startsWith('/api/usage')).map((c) => c.url)).toEqual(['/api/usage?cached=1&account=default', '/api/usage?refresh=1&account=default']);
 
     click(btnIn(section('API'), '添加 API Key')!);
     await flush();
@@ -644,7 +694,7 @@ describe('Antigravity 多账号', () => {
 
     routes = {
       'GET /api/accounts': () => ({ body: list([entry({})]) }),
-      'GET /api/agy-accounts?refresh=1': () => ({ body: agyList([
+      'GET /api/agy-accounts': () => ({ body: agyList([
         agyEntry({}),
         agyEntry({ id: 'w', label: '工作', active: false }),
         agyEntry({ id: 'x', label: '备用', plan: null, loggedIn: false, active: false }),
@@ -662,7 +712,7 @@ describe('Antigravity 多账号', () => {
   it('没有 Antigravity 账号：弹层不显示 Antigravity 分组；管理面板下面留空但保留登录入口', async () => {
     routes = {
       'GET /api/accounts': () => ({ body: list([entry({})]) }),
-      'GET /api/agy-accounts?refresh=1': () => ({ body: agyList([]) }),
+      'GET /api/agy-accounts': () => ({ body: agyList([]) }),
     };
     await openMenu();
     expect(menu()!.querySelector('[aria-label="Antigravity"]')).toBeNull();
@@ -691,7 +741,7 @@ describe('Antigravity 多账号', () => {
     };
     routes = {
       'GET /api/accounts': () => ({ body: list([entry({})]) }),
-      'GET /api/agy-accounts?refresh=1': () => ({ body: agyList([
+      'GET /api/agy-accounts': () => ({ body: agyList([
         agyEntry({ email: 'me@example.com', quota }),
         agyEntry({ id: 'w', label: '工作', email: 'w@example.com', quota: null, plan: null, loggedIn: false, active: false }),
       ]) }),
@@ -727,7 +777,7 @@ describe('Antigravity 多账号', () => {
   it('未安装 Antigravity CLI：弹层不显示 Antigravity 分组；管理面板里说明没安装，不给添加按钮', async () => {
     routes = {
       'GET /api/accounts': () => ({ body: list([entry({})]) }),
-      'GET /api/agy-accounts?refresh=1': () => ({ body: agyList([], false) }),
+      'GET /api/agy-accounts': () => ({ body: agyList([], false) }),
     };
     await openManager();
     expect(section('Antigravity')!.textContent).toContain('没有安装 Antigravity CLI');
@@ -744,7 +794,7 @@ describe('Antigravity 多账号', () => {
     const agys = [agyEntry({}), agyEntry({ id: 'w', label: '工作', plan: 'Ultra', active: false, isDefault: false })];
     routes = {
       'GET /api/accounts': () => ({ body: list([entry({})]) }),
-      'GET /api/agy-accounts?refresh=1': () => ({ body: agyList(agys) }),
+      'GET /api/agy-accounts': () => ({ body: agyList(agys) }),
     };
     await openMenu();
     const row = agyRowOf('工作')!;
@@ -766,7 +816,7 @@ describe('Antigravity 多账号', () => {
     ];
     routes = {
       'GET /api/accounts': () => ({ body: list([entry({})]) }),
-      'GET /api/agy-accounts?refresh=1': () => ({ body: agyList(agys) }),
+      'GET /api/agy-accounts': () => ({ body: agyList(agys) }),
       'POST /api/agy-accounts/switch': (b) => {
         const id = (b as { id: string }).id;
         agys = agys.map((x) => ({ ...x, active: x.id === id }));
@@ -802,7 +852,7 @@ describe('Antigravity 多账号', () => {
     let agys = [agyEntry({}), agyEntry({ id: 'w', label: '工作', active: false, isDefault: false })];
     routes = {
       'GET /api/accounts': () => ({ body: list([entry({})]) }),
-      'GET /api/agy-accounts?refresh=1': () => ({ body: agyList(agys) }),
+      'GET /api/agy-accounts': () => ({ body: agyList(agys) }),
       'POST /api/agy-accounts/label': (b) => {
         const { id, label } = b as { id: string; label: string };
         agys = agys.map((x) => (x.id === id ? { ...x, label } : x));
@@ -836,7 +886,7 @@ describe('Antigravity 多账号', () => {
     let submitCount = 0;
     routes = {
       'GET /api/accounts': () => ({ body: list([entry({})]) }),
-      'GET /api/agy-accounts?refresh=1': () => ({ body: agyList([agyEntry({})]) }),
+      'GET /api/agy-accounts': () => ({ body: agyList([agyEntry({})]) }),
       'POST /api/agy-accounts/login': () => {
         seq += 1;
         pollState = { loginId: `L${seq}`, status: 'waiting', url: `https://accounts.google.com/mock?s=${seq}`, accountId: null, error: null };
@@ -916,7 +966,7 @@ describe('Antigravity 多账号', () => {
     let pollCount = 0;
     routes = {
       'GET /api/accounts': () => ({ body: list([entry({})]) }),
-      'GET /api/agy-accounts?refresh=1': () => ({ body: agyList([agyEntry({})]) }),
+      'GET /api/agy-accounts': () => ({ body: agyList([agyEntry({})]) }),
       'POST /api/agy-accounts/login': () => ({
         body: { loginId: 'L1', status: 'waiting', url: 'https://accounts.google.com/mock', accountId: null, error: null },
       }),
@@ -978,7 +1028,7 @@ describe('Antigravity 多账号', () => {
     ];
     routes = {
       'GET /api/accounts': () => ({ body: list([entry({})]) }),
-      'GET /api/agy-accounts?refresh=1': () => ({ body: agyList(agys, true, ongoing) }),
+      'GET /api/agy-accounts': () => ({ body: agyList(agys, true, ongoing) }),
       'GET /api/agy-accounts/login/L-re': () => ({ body: { ...ongoing, status: 'failed', error: '授权已过期' } }),
       'POST /api/agy-accounts/login': (b) => {
         const body = b as { accountId?: string };
@@ -1227,7 +1277,7 @@ describe('账号弹层分组与边界', () => {
   it('无分页，按「Claude 订阅 / API / Kiro → 分隔线 → Antigravity」顺序展示；点 Claude 账号切换主账号', async () => {
     routes = {
       'GET /api/accounts': () => ({ body: mixedList() }),
-      'GET /api/agy-accounts?refresh=1': () => ({ body: { installed: true, list: [agyItem({})], login: null } satisfies AgyAccountList }),
+      'GET /api/agy-accounts': () => ({ body: { installed: true, list: [agyItem({})], login: null } satisfies AgyAccountList }),
       'POST /api/accounts/switch': () => ({ body: { ok: true } }),
     };
     await openMenu();
@@ -1258,7 +1308,7 @@ describe('账号弹层分组与边界', () => {
     });
     routes = {
       'GET /api/accounts': () => ({ body: list([entry({})]) }),
-      'GET /api/agy-accounts?refresh=1': () => ({ body: { installed: true, list: [agyItem({ id: 'g1', label: '工作', email: 'w@example.com' })], login: null } satisfies AgyAccountList }),
+      'GET /api/agy-accounts': () => ({ body: { installed: true, list: [agyItem({ id: 'g1', label: '工作', email: 'w@example.com' })], login: null } satisfies AgyAccountList }),
     };
     try {
       await openMenu();
@@ -1350,7 +1400,7 @@ describe('账号弹层分组与边界', () => {
           }),
         ]),
       }),
-      'GET /api/agy-accounts?refresh=1': () => ({
+      'GET /api/agy-accounts': () => ({
         body: {
           installed: true,
           list: [

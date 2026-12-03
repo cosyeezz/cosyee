@@ -11,9 +11,9 @@ import { FIVE_HOURS_MS, type LedgerRequest, type LedgerSink, type LedgerSnapshot
 import { recordAgyQuotaSnapshot } from './agy.js';
 import { ClaudeSessionCollector } from './claudeSession.js';
 import { recordClaudeRateLimitEvent, recordClaudeUsageSnapshot } from './claudeSnapshots.js';
-import { clearActivityForTest, recordActivity } from './common.js';
+import { clearActivityForTest } from './common.js';
 import { KiroBalanceCollector, recordKiroBalanceSnapshot } from './kiro.js';
-import { startLedgerProbes, wrapClaudeUsageFetch } from './probes.js';
+import { wrapClaudeUsageFetch } from './probes.js';
 
 /** 内存账本 sink：模拟账本核心的按 backend+id upsert（token 取较大值） */
 class MemoryLedgerSink implements LedgerSink {
@@ -495,6 +495,17 @@ describe('额度快照采集（Claude / Codex / agy / Kiro）', () => {
     await new Promise((r) => setTimeout(r, 10));
     expect(fetchBalance).toHaveBeenCalledTimes(1);
     expect(sink.snapshots).toHaveLength(2);
+
+    // 默认节流 180 秒：61 秒时仍跳过，满 180 秒后再次查询
+    now += 61_000;
+    kiroCol.poll('kiro-1');
+    await new Promise((r) => setTimeout(r, 10));
+    expect(fetchBalance).toHaveBeenCalledTimes(1);
+
+    now += 120_000;
+    kiroCol.poll('kiro-1');
+    await new Promise((r) => setTimeout(r, 10));
+    expect(fetchBalance).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -591,46 +602,7 @@ describe('DelegateJobs 无 progress 时也入账且不破坏前端事件行为',
   });
 });
 
-describe('Claude 空闲补点与采集异常隔离', () => {
-  it('仅对 5 小时内有活动、当前无运行进程的订阅账号探测，API/Kiro/无活动跳过', async () => {
-    const now = 1_700_000_000_000;
-    recordActivity('claude', 'sub-active', now - 60_000);
-    recordActivity('claude', 'sub-running', now - 60_000);
-    recordActivity('claude', 'sub-stale', now - FIVE_HOURS_MS - 1_000);
-    recordActivity('claude', 'api-acc', now - 60_000);
-
-    const usageResp: UsageInfo = {
-      at: now,
-      limits: [
-        { kind: 'session', percent: 33, severity: 'normal', resetsAt: now + FIVE_HOURS_MS },
-        { kind: 'weekly', percent: 12, severity: 'normal', resetsAt: now + WEEK_MS, shares: [] },
-        { kind: 'scoped', model: 'Opus', percent: 40, severity: 'normal', resetsAt: now + WEEK_MS, allowance: 50 },
-      ],
-    };
-    const getUsage = vi.fn().mockResolvedValue(usageResp);
-
-    const handle = startLedgerProbes({
-      getUsage,
-      isRunning: (id) => id === 'sub-running',
-      accountKind: (id) => (id === 'api-acc' ? 'api' : 'subscription'),
-      listClaudeAccounts: () => ['sub-active', 'sub-running', 'sub-stale', 'sub-never', 'api-acc'],
-      now: () => now,
-      intervalMs: 60_000,
-    });
-
-    await handle.tick();
-    handle.stop();
-
-    expect(getUsage).toHaveBeenCalledTimes(1);
-    expect(getUsage).toHaveBeenCalledWith('sub-active');
-    expect(sink.snapshots).toHaveLength(3);
-    expect(sink.snapshots.map((s) => `${s.kind}:${s.group ?? ''}:${s.percent}`)).toEqual([
-      'session::33',
-      'weekly::12',
-      'scoped:opus:40',
-    ]);
-  });
-
+describe('Claude usage 包装与采集异常隔离', () => {
   it('wrapClaudeUsageFetch 透传结果并写入快照', async () => {
     const info: UsageInfo = {
       at: 1_700_000_000_000,
