@@ -16,7 +16,7 @@ import { reducedMotion } from '../motion/reduced';
 import { Subagents, type SubagentsProps } from './Subagents';
 import { ContextTrend } from './ContextTrend';
 import { UsageSection, type Billing } from './UsageSection';
-import { Chevron, Fold, Reveal, type FoldPart, type FoldTone } from './Fold';
+import { Chevron, Fold, FoldGroupContext, Reveal, useFoldGroupState, type FoldPart, type FoldTone } from './Fold';
 import { CountBadge, GhostButton, MeterBar, SettingRow, Switch } from '../panel';
 import { EvolveSection } from '../evolve/EvolveSection';
 import { VideoSection } from '../video/VideoSection';
@@ -170,7 +170,11 @@ export function ContextPanel({
   const usage = held.value?.usage ?? null;
   const { cache, turns, tools, compactions, subCosts, sessionUsage, cliCost, model } = held.value ?? {};
   const stale = held.stale;
-  const [skillsOpen, setSkillsOpen] = useState(false);
+  // 右侧各折叠小节同一时间最多展开一个：展开新的自动收起旧的
+  const folds = useFoldGroupState();
+  const skillsOpen = folds.isOpen('skills');
+  const toolsOpen = folds.isOpen('tools');
+  const mcpOpen = folds.isOpen('mcp');
   // 批量设置之前的状态，用于撤销；手动改任何一个 skill 或移除后失效
   const [undo, setUndo] = useState<Record<string, SkillMode> | null>(null);
   const [selecting, setSelecting] = useState(false);
@@ -200,8 +204,10 @@ export function ContextPanel({
       return next;
     });
   }, []);
-  const [toolsOpen, setToolsOpen] = useState(false);
-  const [mcpOpen, setMcpOpen] = useState(false);
+  // Skills 被别的小节挤收起时也退出批量选择
+  useEffect(() => {
+    if (!skillsOpen && selecting) exitSelecting();
+  }, [skillsOpen, selecting, exitSelecting]);
   // 点击「用量与花费」里的「主会话」行：把顶部主会话走势滚进视野并短暂高亮
   const overviewRef = useRef<HTMLElement>(null);
   const [overviewFlash, setOverviewFlash] = useState(false);
@@ -337,6 +343,7 @@ export function ContextPanel({
   const offCount = toolList.filter((t) => !t.enabled).length;
 
   return (
+    <FoldGroupContext.Provider value={folds}>
     <div className={`cz-ctx${loading ? ' is-loading' : ''}${waking ? ' is-waking' : ''}${stale ? ' is-stale' : ''}`} aria-busy={stale || undefined}>
       <div className="cz-ctx__body">
         {(usage.profileStale || subagents?.state.sessionStale) && (
@@ -412,10 +419,7 @@ export function ContextPanel({
             extra={skillsOpen ? undefined : skillSummary(skills)}
             meter={skillMeter(skills)}
             open={skillsOpen}
-            onToggle={() => {
-              if (skillsOpen) exitSelecting();
-              setSkillsOpen((v) => !v);
-            }}
+            onToggle={() => folds.toggle('skills')}
             className="cz-ctx__section--skills"
           >
             <SkillStats
@@ -536,7 +540,7 @@ export function ContextPanel({
             extra={!toolsOpen && offCount > 0 ? `${offCount} 已停用` : undefined}
             meter={[{ n: toolList.length - offCount, w: 0 }, { n: offCount, w: 2 }]}
             open={toolsOpen}
-            onToggle={() => setToolsOpen((v) => !v)}
+            onToggle={() => folds.toggle('tools')}
             className="cz-ctx__section--tools"
           >
             <ToolStats
@@ -602,7 +606,7 @@ export function ContextPanel({
             }
             extra={`${servers.filter((s) => s.status === 'connected').length} 已连接`}
             open={mcpOpen}
-            onToggle={() => setMcpOpen((v) => !v)}
+            onToggle={() => folds.toggle('mcp')}
           >
             {servers.map((s) => (
               <McpRow key={s.name} server={s} busy={mcpBusy} onToggle={onMcpToggle} />
@@ -679,6 +683,7 @@ export function ContextPanel({
         </GhostButton>
       </div>
     </div>
+    </FoldGroupContext.Provider>
   );
 }
 

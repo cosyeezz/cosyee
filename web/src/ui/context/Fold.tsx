@@ -1,5 +1,5 @@
 // 上下文栏的折叠小节：整行标题可点（图标色块 + 名字 / 数量 + 占比细条 + 状态胶囊 + 悬停才出现的箭头），内容展开 / 收起；退场播完才卸载。
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Icon, type IconName } from '../icons/Icon';
 import { motionOK } from '../motion/reduced';
 import { leavingProps, usePresence } from '../motion/usePresence';
@@ -15,6 +15,39 @@ export interface FoldPart {
 }
 
 const REVEAL_MS = 220;
+
+/** 同组折叠小节同一时间最多展开一个：展开一个时其余自动收起 */
+export interface FoldGroupState {
+  isOpen: (key: string) => boolean;
+  setOpen: (key: string, open: boolean) => void;
+  toggle: (key: string) => void;
+}
+
+export const FoldGroupContext = createContext<FoldGroupState | null>(null);
+
+export function useFoldGroupState(initial: string | null = null): FoldGroupState {
+  const [openKey, setOpenKey] = useState<string | null>(initial);
+  const setOpen = useCallback((key: string, open: boolean) => {
+    setOpenKey((cur) => (open ? key : cur === key ? null : cur));
+  }, []);
+  const toggle = useCallback((key: string) => setOpenKey((cur) => (cur === key ? null : key)), []);
+  return useMemo(() => ({ isOpen: (key: string) => openKey === key, setOpen, toggle }), [openKey, setOpen, toggle]);
+}
+
+/** 小节的展开状态：在 FoldGroupContext 里与同组互斥，不在组里时各自独立 */
+export function useFoldOpen(key: string, initial = false): [boolean, () => void] {
+  const group = useContext(FoldGroupContext);
+  const [local, setLocal] = useState(initial);
+  const groupSetOpen = group?.setOpen;
+  useEffect(() => {
+    if (initial) groupSetOpen?.(key, true);
+    // 只在挂载时按初始值展开一次
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  const toggleLocal = useCallback(() => setLocal((v) => !v), []);
+  const toggleGroup = useCallback(() => group?.toggle(key), [group, key]);
+  return group ? [group.isOpen(key), toggleGroup] : [local, toggleLocal];
+}
 
 /**
  * 展开后把内容滚进上下文栏的可视区：只纵向滚最近的滚动容器，不用 scrollIntoView——

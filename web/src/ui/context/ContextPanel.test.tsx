@@ -592,6 +592,27 @@ describe('ContextPanel 上下文与缓存合并图', () => {
     expect(el.querySelector('[data-testid="ctx-tip"]')?.textContent).toContain('Read: big.ts');
   });
 
+  it('折叠小节同一时间最多展开一个：展开另一个时前一个自动收起，再点自己收起', () => {
+    const el = render(
+      <ContextPanel usage={mockContextUsage} loading={false} onRefresh={() => undefined} onCompact={() => undefined} />,
+    );
+    const fold = (title: string) =>
+      [...el.querySelectorAll<HTMLButtonElement>('.cz-ctx__fold')].find((b) => b.querySelector('.cz-ctx__fold-title')?.textContent === title)!;
+    const expanded = () =>
+      [...el.querySelectorAll<HTMLButtonElement>('.cz-ctx__fold')]
+        .filter((b) => b.getAttribute('aria-expanded') === 'true')
+        .map((b) => b.querySelector('.cz-ctx__fold-title')?.textContent);
+    expect(expanded()).toEqual([]);
+    act(() => fold('Skills').click());
+    expect(expanded()).toEqual(['Skills']);
+    act(() => fold('MCP').click());
+    expect(expanded()).toEqual(['MCP']);
+    act(() => fold('视频').click());
+    expect(expanded()).toEqual(['视频']);
+    act(() => fold('视频').click());
+    expect(expanded()).toEqual([]);
+  });
+
   it('延迟加载项并入上方分类列表（紧跟对应分类，未匹配项在 Autocompact buffer / Free space 之前），无独立节且不进占比条', () => {
     const el = render(
       <ContextPanel

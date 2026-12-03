@@ -15,7 +15,7 @@ import { Menu, type MenuEntry } from '../menus/Menu';
 import { LiquidCapsule } from '../motion/LiquidCapsule';
 import { leavingProps } from '../motion/usePresence';
 import { api } from '../../core/api';
-import { Chevron, Fold, Reveal } from './Fold';
+import { Chevron, Fold, Reveal, useFoldOpen } from './Fold';
 import { Switch } from './Switch';
 import './Subagents.css';
 
@@ -666,7 +666,7 @@ export function Subagents({
   state, onChange, modelList, modelMap, claudeModels, onLoadClaudeModels, delegateModels, onLoadDelegateModels,
   sessionAgents, fallbackDisabledAgents, onToggleAgent, onStartInNewSession, defaultOpen = false,
 }: SubagentsProps) {
-  const [open, setOpen] = useState(defaultOpen);
+  const [open, toggleOpen] = useFoldOpen('agents', defaultOpen);
   const [expandedAgents, setExpandedAgents] = useState<ReadonlySet<string>>(() => new Set());
   // 「忽略本次」已记下的版本（backend → to）：服务端会广播 subagents.changed 刷新，本地同步隐藏保证立刻消失；下次再升级仍会提示
   const [dismissedProbe, setDismissedProbe] = useState<Partial<Record<DelegateBackendId, string>>>({});
@@ -962,7 +962,7 @@ export function Subagents({
       extra={extra}
       tone={fallback || defaultDown !== null ? 'warn' : 'on'}
       open={open}
-      onToggle={() => setOpen((v) => !v)}
+      onToggle={toggleOpen}
     >
       <div className="cz-sub">
         <div

@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { VideoPlatform, VideoPlatformStatus, VideoSettings, VideoStatus } from '@cosyee/shared';
 import { api } from '../../core/api';
-import { Fold } from '../context/Fold';
+import { Fold, useFoldOpen } from '../context/Fold';
 import { Icon } from '../icons/Icon';
 import './VideoSection.css';
 
@@ -28,7 +28,7 @@ function formatLeft(ms: number): string {
 }
 
 export function VideoSection() {
-  const [open, setOpen] = useState(false);
+  const [open, toggleOpen] = useFoldOpen('video');
   const [status, setStatus] = useState<VideoStatus | null>(null);
   const [error, setError] = useState(false);
   const [now, setNow] = useState(() => Date.now());
@@ -59,7 +59,7 @@ export function VideoSection() {
   const extra = !status ? undefined : cooling ? `${cooling} 个平台冷却中` : status.cacheBytes ? `缓存 ${formatBytes(status.cacheBytes)}` : undefined;
 
   return (
-    <Fold title="视频" icon="video" tone={cooling ? 'warn' : 'on'} extra={extra} open={open} onToggle={() => setOpen((v) => !v)}>
+    <Fold title="视频" icon="video" tone={cooling ? 'warn' : 'on'} extra={extra} open={open} onToggle={toggleOpen}>
       {!status ? (
         <p className="cz-vset__empty">{error ? '读取视频设置失败' : '读取中…'}</p>
       ) : (

@@ -2,7 +2,7 @@
 // 风格与「视频」节一致，使用面板已有的 Fold 与 Switch 组件；有对象达到阈值且开关开启时在节标题旁显示强调色圆点。
 import { useState } from 'react';
 import type { EvolveSummary } from '@cosyee/shared';
-import { Fold } from '../context/Fold';
+import { Fold, useFoldOpen } from '../context/Fold';
 import { Switch } from '../context/Switch';
 import { Icon } from '../icons/Icon';
 import './EvolveSection.css';
@@ -17,7 +17,7 @@ export interface EvolveSectionProps {
 }
 
 export function EvolveSection({ summary, onOpen, onToggle }: EvolveSectionProps) {
-  const [open, setOpen] = useState(false);
+  const [open, toggleOpen] = useFoldOpen('evolve');
   const [busy, setBusy] = useState(false);
 
   const enabled = summary?.enabled ?? true;
@@ -52,7 +52,7 @@ export function EvolveSection({ summary, onOpen, onToggle }: EvolveSectionProps)
       tone={!enabled ? 'off' : undefined}
       extra={extra}
       open={open}
-      onToggle={() => setOpen((v) => !v)}
+      onToggle={toggleOpen}
     >
       <div className="cz-eset">
         <div className="cz-eset__row">

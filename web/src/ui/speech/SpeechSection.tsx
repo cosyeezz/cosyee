@@ -13,7 +13,7 @@ import {
 } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { speak } from '../../core/speech/player';
-import { Fold } from '../context/Fold';
+import { Fold, useFoldOpen } from '../context/Fold';
 import '../video/VideoSection.css';
 import './SpeechSection.css';
 
@@ -42,7 +42,7 @@ function foldTone(settings: SpeechSettingsView | null, status: SpeechStatus | nu
 }
 
 export function SpeechSection() {
-  const [open, setOpen] = useState(false);
+  const [open, toggleOpen] = useFoldOpen('speech');
   const [settings, setSettings] = useState<SpeechSettingsView | null>(null);
   const [status, setStatus] = useState<SpeechStatus | null>(null);
   const [error, setError] = useState(false);
@@ -74,7 +74,7 @@ export function SpeechSection() {
   const saveQuiet = useCallback((patch: SpeechSettingsPatch) => { save(patch).catch(() => { /* 已回滚 */ }); }, [save]);
 
   return (
-    <Fold title="语音" icon="volume" tone={foldTone(settings, status)} extra={foldExtra(settings, status)} open={open} onToggle={() => setOpen((v) => !v)}>
+    <Fold title="语音" icon="volume" tone={foldTone(settings, status)} extra={foldExtra(settings, status)} open={open} onToggle={toggleOpen}>
       {!settings ? (
         <p className="cz-vset__empty">{error ? '读取语音设置失败' : '读取中…'}</p>
       ) : (
