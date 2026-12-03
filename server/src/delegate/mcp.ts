@@ -198,6 +198,19 @@ export const NATIVE_SUBAGENT_TOOLS: readonly string[] = [
   'TeamDelete',
 ];
 
+export const DELEGATE_WARN_SUBTYPE = 'cosyee_delegate_warn';
+
+/** 委派过程里的非致命告警（落盘进过程记录，便于排查 set_model 失败 / 零用量沉默等） */
+export function delegateWarnEvent(toolUseId: string, message: string, at: number = Date.now()): Json {
+  return {
+    type: 'system',
+    subtype: DELEGATE_WARN_SUBTYPE,
+    parent_tool_use_id: toolUseId,
+    message,
+    at,
+  };
+}
+
 /** 告诉前端某次子代理调用实际用的模型 / 强度（调用参数里看不到补上的默认值） */
 export function agentParamsEvent(toolUseId: string, model: string | null | undefined, effort: string | null | undefined): Json {
   return { type: 'system', subtype: 'cosyee_agent_params', tool_use_id: toolUseId, ...(model ? { model } : {}), ...(effort ? { effort } : {}) };

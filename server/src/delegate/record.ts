@@ -19,6 +19,7 @@ import {
 import { isSafeId } from '../paths.js';
 import { parseLine, type Json } from '../transcript.js';
 import { ACCOUNT_ID_RE } from '../workspaces.js';
+import { DELEGATE_WARN_SUBTYPE } from './mcp.js';
 
 export interface DelegateIdRecord {
   backend: string;
@@ -221,6 +222,14 @@ export class DelegateRecorder {
           parent_tool_use_id: e.parent_tool_use_id,
           point: e.point,
           ...(e.window !== undefined ? { window: e.window } : {}),
+        });
+      } else if (e.type === 'system' && e.subtype === DELEGATE_WARN_SUBTYPE) {
+        this.append(r, {
+          type: e.type,
+          subtype: e.subtype,
+          parent_tool_use_id: e.parent_tool_use_id,
+          message: e.message,
+          ...(e.at !== undefined ? { at: e.at } : {}),
         });
       } else if (e.type === 'stream_event') this.stream(r, e);
       else if (e.type === 'assistant' || e.type === 'user') {

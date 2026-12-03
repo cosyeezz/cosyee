@@ -746,7 +746,7 @@ describe('agy / CodeBuddy 续接恢复模型与强度', () => {
     expect(reported).toEqual([{ model: 'glm-5', effort: 'medium' }]);
   });
 
-  it('CodeBuddy 续接时 resume 与当前模型一致则不调用 session/set_model，但仍设 thought_level', async () => {
+  it('CodeBuddy 续接时 session.model 与目标相同仍显式调用 session/set_model，并设 thought_level', async () => {
     const { session, calls } = makeSession('glm-5');
     await codebuddyAcpFlavor.configureSession!(
       runCtx(session, codebuddyCachedModels(), false, {
@@ -756,11 +756,39 @@ describe('agy / CodeBuddy 续接恢复模型与强度', () => {
     );
     expect(calls).toEqual([
       { method: 'session/set_mode', params: { sessionId: 'sess-1', modeId: 'fullAccess' } },
+      { method: 'session/set_model', params: { sessionId: 'sess-1', modelId: 'glm-5' } },
       { method: 'session/set_config_option', params: { sessionId: 'sess-1', configId: 'thought_level', value: 'high' } },
     ]);
   });
 
-  it('CodeBuddy 续接时账号模型列表不含目标模型则不切模型；新会话仍按 defaults 配置', async () => {
+  it('CodeBuddy 续接时 resume.model 为空或不在模型列表里则显式设账号当前模型；新会话仍按 defaults 配置', async () => {
+    const { session: s0, calls: c0 } = makeSession('hy4std');
+    await codebuddyAcpFlavor.configureSession!(
+      runCtx(s0, codebuddyCachedModels(), false, {
+        sessionId: 'sess-1',
+        resume: { model: null, effort: null },
+      }),
+    );
+    expect(c0).toEqual([
+      { method: 'session/set_mode', params: { sessionId: 'sess-1', modeId: 'fullAccess' } },
+      { method: 'session/set_model', params: { sessionId: 'sess-1', modelId: 'hy4std' } },
+    ]);
+    expect(s0.model).toBe('hy4std');
+
+    // session.model 为空时回退到模型列表的 currentModelId
+    const { session: s0b, calls: c0b } = makeSession(undefined);
+    await codebuddyAcpFlavor.configureSession!(
+      runCtx(s0b, codebuddyCachedModels(), false, {
+        sessionId: 'sess-1',
+      }),
+    );
+    expect(c0b).toEqual([
+      { method: 'session/set_mode', params: { sessionId: 'sess-1', modeId: 'fullAccess' } },
+      { method: 'session/set_model', params: { sessionId: 'sess-1', modelId: 'hy4std' } },
+    ]);
+    expect(s0b.model).toBe('hy4std');
+
+    // 账号模型列表不含目标模型：退回显式设账号当前模型
     const { session: s1, calls: c1 } = makeSession('hy4std');
     await codebuddyAcpFlavor.configureSession!(
       runCtx(s1, codebuddyCachedModels(), false, {
@@ -768,7 +796,10 @@ describe('agy / CodeBuddy 续接恢复模型与强度', () => {
         resume: { model: 'non-existent-model', effort: null },
       }),
     );
-    expect(c1).toEqual([{ method: 'session/set_mode', params: { sessionId: 'sess-1', modeId: 'fullAccess' } }]);
+    expect(c1).toEqual([
+      { method: 'session/set_mode', params: { sessionId: 'sess-1', modeId: 'fullAccess' } },
+      { method: 'session/set_model', params: { sessionId: 'sess-1', modelId: 'hy4std' } },
+    ]);
     expect(s1.model).toBe('hy4std');
 
     const { session: s2, calls: c2 } = makeSession('hy4std');
@@ -783,5 +814,36 @@ describe('agy / CodeBuddy 续接恢复模型与强度', () => {
       { method: 'session/set_model', params: { sessionId: 'sess-1', modelId: 'glm-5' } },
       { method: 'session/set_config_option', params: { sessionId: 'sess-1', configId: 'thought_level', value: 'low' } },
     ]);
+  });
+
+  it('CodeBuddy set_model / set_config_option 失败不吞错，通过 onWarn 留告警', async () => {
+    const warns: string[] = [];
+    const session: AcpSessionRpc = {
+      sessionId: 'sess-1',
+      account: { id: 'acc-1', dir: '/tmp/acc-1', label: '测试号' },
+      model: 'hy4std',
+      request: vi.fn(async (method: string) => {
+        if (method === 'session/set_model') throw new Error('model rejected');
+        if (method === 'session/set_config_option') throw new Error('effort rejected');
+        return {};
+      }),
+      notify: vi.fn(),
+    };
+    const reported: Array<{ model: string; effort?: string | null }> = [];
+    await codebuddyAcpFlavor.configureSession!(
+      runCtx(session, codebuddyCachedModels(), false, {
+        sessionId: 'sess-1',
+        resume: { model: 'glm-5', effort: 'high' },
+        onModel: (m) => reported.push(m),
+        onWarn: (msg) => warns.push(msg),
+      }),
+    );
+    expect(warns).toHaveLength(2);
+    expect(warns[0]).toContain('session/set_model(glm-5)');
+    expect(warns[0]).toContain('model rejected');
+    expect(warns[1]).toContain('session/set_config_option(thought_level=high)');
+    expect(warns[1]).toContain('effort rejected');
+    expect(session.model).toBe('hy4std');
+    expect(reported).toEqual([{ model: 'hy4std', effort: null }]);
   });
 });

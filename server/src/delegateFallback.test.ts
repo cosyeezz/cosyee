@@ -7,7 +7,8 @@ import { DEFAULT_SUBAGENTS, DELEGATE_ROUTE_SUBTYPE, delegateRouteOf, type Delega
 import type { Json } from './transcript.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './delegate/backend.js';
 import { type DelegateCtx, DelegateJobs, type DelegateRouteChoice } from './delegate/jobs.js';
-import type { DelegateIdRecord } from './delegate/record.js';
+import { DELEGATE_WARN_SUBTYPE } from './delegate/mcp.js';
+import { type DelegateIdRecord, DelegateRecorder } from './delegate/record.js';
 import { QuotaMemory } from './delegate/quota.js';
 import { fallbackRoute } from './delegate/routes.js';
 
@@ -598,5 +599,87 @@ describe('委派续接恢复路线与换号模型过滤', () => {
     expect(claude.runs).toHaveLength(2);
     expect(claude.runs[1]!.sessionId).toBe('claude-accB-sid');
     expect(claude.runs[1]!.resume).toBeUndefined();
+  });
+
+  it('同账号 transient 重试续接后仍带 resume.model 与 resume.effort', async () => {
+    const agy = fake('agy', async (o, n) => {
+      const acc = o.accountId ?? o.routeAccountId ?? 'default';
+      if (n === 1) {
+        o.onSession?.('agy-accA-sid', acc);
+        o.onUpdate?.({ sessionUpdate: 'tool_call', toolCallId: 't1', kind: 'read', status: 'completed' });
+        throw new BackendError('503 Service Unavailable', 'agy-accA-sid', acc);
+      }
+      return ok('agy')(o, n);
+    });
+    const { call } = setup(
+      () => ({
+        backend: agy.backend,
+        group: 'agy',
+        accountId: 'accA',
+        defaults: { model: 'gemini-4-neon', effort: 'high' },
+        route: { backend: 'agy', group: 'agy', model: 'gemini-4-neon', effort: 'high' },
+      }),
+      () => null,
+      agy.backend,
+    );
+    const r = await call('Explore', 'tr5');
+    expect(r.isError).toBeUndefined();
+    expect(agy.runs).toHaveLength(2);
+    expect(agy.runs[0]!.sessionId).toBeUndefined();
+    expect(agy.runs[0]!.resume).toBeUndefined();
+    expect(agy.runs[1]!.sessionId).toBe('agy-accA-sid');
+    expect(agy.runs[1]!.resume).toEqual({ model: 'gemini-4-neon', effort: 'high' });
+  });
+
+  it('轮末兜底：有模型输出或工具调用但零用量点时写告警进过程记录；有用量点时不告警', async () => {
+    const recDir = mkTmp();
+    const recorder = new DelegateRecorder(recDir);
+
+    const silent = fake('agy', async (o) => {
+      o.onSession?.('agy-silent-sid', 'accA');
+      o.onUpdate?.({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完成' } });
+      return { stopReason: 'end_turn', response: '完成', sessionId: 'agy-silent-sid', accountId: 'accA', toolCalls: 0 };
+    });
+    const loud = fake('agy', async (o) => {
+      o.onSession?.('agy-loud-sid', 'accA');
+      o.onUpdate?.({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完成' } });
+      o.onUsage?.({ id: 'agy:p1', turn: 0, input: 100, create: 0, read: 0, rate: 0, output: 20 }, 1_000_000);
+      return { stopReason: 'end_turn', response: '完成', sessionId: 'agy-loud-sid', accountId: 'accA', toolCalls: 0 };
+    });
+
+    const cwd = mkTmp();
+    const evs1: Json[] = [];
+    const jobs1 = new DelegateJobs({
+      git: noGit,
+      onEvents: (evs) => {
+        evs1.push(...evs);
+        recorder.write('sess-warn', evs);
+      },
+    });
+    const r1 = await jobs1.callTool(
+      'delegate',
+      { description: 'd', prompt: 'p', agent: 'Explore', run_in_background: false },
+      { cwd, backend: silent.backend, agents: { configDir: path.join(cwd, 'cfg'), cwd, disabled: [] } },
+      'tu-silent',
+      new AbortController().signal,
+    );
+    expect(r1.isError).toBeUndefined();
+    const warns1 = evs1.filter((e) => e.type === 'system' && e.subtype === DELEGATE_WARN_SUBTYPE);
+    expect(warns1).toHaveLength(1);
+    expect(warns1[0]!.message).toContain('零用量点');
+    const persisted = await recorder.read('sess-warn', 'tu-silent');
+    expect(persisted?.some((e) => e.type === 'system' && e.subtype === DELEGATE_WARN_SUBTYPE && String(e.message).includes('零用量点'))).toBe(true);
+
+    const evs2: Json[] = [];
+    const jobs2 = new DelegateJobs({ git: noGit, onEvents: (evs) => evs2.push(...evs) });
+    const r2 = await jobs2.callTool(
+      'delegate',
+      { description: 'd', prompt: 'p', agent: 'Explore', run_in_background: false },
+      { cwd, backend: loud.backend, agents: { configDir: path.join(cwd, 'cfg'), cwd, disabled: [] } },
+      'tu-loud',
+      new AbortController().signal,
+    );
+    expect(r2.isError).toBeUndefined();
+    expect(evs2.filter((e) => e.type === 'system' && e.subtype === DELEGATE_WARN_SUBTYPE)).toEqual([]);
   });
 });

@@ -8,10 +8,12 @@
 //   （多帧 zstd，每次落盘追加一帧），其中 assistant/message 事件带
 //   usage { inputTokens(未缓存), outputTokens(含推理), cacheReadTokens, cacheWriteTokens?, reasoningTokens?, totalTokens }。
 // - 拆分策略：
-//   1. 流式期间：usage_update 到达时，若刚看到一个还没出点的 messageId，就以 input = used 出一个估算点
-//      `dsh:<messageId>`（estimated）；只调用工具、没有思考 / 正文的请求没有 messageId，先不出点；
+//   1. 流式期间：usage_update 到达时，若有刚看到且尚未出点的 messageId，以 input = used 出估算点
+//      `dsh:<messageId>`（estimated）；只调用工具、没有思考 / 正文（缺 messageId）的请求也出估算点
+//      `dsh:<sid>:live:<turnId>:<seq>`（estimated），避免执行中整段沉默；
 //   2. tool_call 挂到最近一个点上；
-//   3. prompt 返回后 settle() 读会话日志，取最后一轮的 assistant/message，用同 id 重发精确点（覆盖估算点、补上没出点的请求）。
+//   3. prompt 返回后 settle() 读会话日志，取最后一轮的 assistant/message：已有 `dsh:<messageId>` 的按同 id 覆盖，
+//      其余按请求顺序写回对应的 `dsh:<sid>:live:...` id，多出来的再补 `dsh:<messageId>`，保证不双计。
 //      日志落盘有延迟：等到最后一轮的 turn/end 出现为止（最多约 1.5 秒），读不到就保留估算值。
 import fs from 'node:fs';
 import path from 'node:path';
@@ -151,6 +153,8 @@ export interface DshUsageAdapterOptions {
   /** 账号的 DSH_HOME；null = 不读日志，只出估算点 */
   home: string | null;
   model?: string | null;
+  /** 测试用：固定本轮 id（用于生成无 messageId 时的稳定 live 点 id） */
+  turnId?: string;
   /** 测试用：替换读日志 */
   readLog?: () => Promise<string | null>;
   /** 测试用：替换等待 */
@@ -165,9 +169,11 @@ export type DshUsageInput =
   | { sessionUpdate: 'tool_call'; toolCallId?: string };
 
 const SETTLE_STEP_MS = 150;
+let turnSeq = 0;
 
 export class DshUsageAdapter implements UsageAdapter {
   private readonly sessionId: string;
+  private readonly turnId: string;
   private readonly readLog: () => Promise<string | null>;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly settleMs: number;
@@ -175,6 +181,9 @@ export class DshUsageAdapter implements UsageAdapter {
   private ctxWindow: number | null = null;
   /** 最近一个带 messageId 的 chunk 的 id */
   private lastMsgId: string | null = null;
+  private liveSeq = 0;
+  /** 本轮缺 messageId 时产出的匿名估算点 id（按顺序，供 settle() 写回精确值） */
+  private readonly liveIds: string[] = [];
   private readonly points = new Map<string, CachePoint>();
   /** 最近出点的 id（tool_call 挂这里） */
   private lastPointId: string | null = null;
@@ -183,6 +192,7 @@ export class DshUsageAdapter implements UsageAdapter {
 
   constructor(opts: DshUsageAdapterOptions) {
     this.sessionId = opts.sessionId;
+    this.turnId = opts.turnId ?? `${Date.now().toString(36)}-${(++turnSeq).toString(36)}`;
     this.model = opts.model ? bareModel(opts.model) : null;
     const home = opts.home;
     this.readLog = opts.readLog ?? (home ? () => readDshSessionLog(home, this.sessionId) : async () => null);
@@ -217,10 +227,16 @@ export class DshUsageAdapter implements UsageAdapter {
       const size = posNum(raw.size);
       if (size > 0) this.ctxWindow = size;
       const used = posNum(raw.used);
+      if (used <= 0) return [];
       const mid = this.lastMsgId;
-      if (used <= 0 || !mid) return [];
-      const id = `dsh:${mid}`;
-      if (this.points.has(id)) return [];
+      let id: string;
+      if (mid) {
+        id = `dsh:${mid}`;
+        if (this.points.has(id)) return [];
+      } else {
+        id = `dsh:${this.sessionId}:live:${this.turnId}:${++this.liveSeq}`;
+        this.liveIds.push(id);
+      }
       const point: CachePoint = {
         id,
         turn: 0,
@@ -241,6 +257,10 @@ export class DshUsageAdapter implements UsageAdapter {
       const cid = typeof raw.toolCallId === 'string' ? raw.toolCallId : '';
       if (!cid || this.seenTools.has(cid)) return [];
       this.seenTools.add(cid);
+      // 上一条有 messageId 的请求已经出过点，进入工具执行后清空 lastMsgId，避免下一次纯工具请求的 usage_update 误判成重复
+      if (this.lastMsgId && this.points.has(`dsh:${this.lastMsgId}`)) {
+        this.lastMsgId = null;
+      }
       const last = this.lastPointId ? this.points.get(this.lastPointId) : undefined;
       if (!last) return [];
       const next: CachePoint = { ...last, tools: [...(last.tools ?? []), cid] };
@@ -263,11 +283,21 @@ export class DshUsageAdapter implements UsageAdapter {
       if (i < deadline) await this.sleep(SETTLE_STEP_MS);
     }
     if (!parsed || !parsed.requests.length) return [];
+    // 已按 messageId 出过点的请求仍写回 dsh:<messageId>；其余按请求顺序写回缺 messageId 时产出的 live id，多出来的再补 dsh:<messageId>
+    const namedIds = new Set<string>();
+    for (const r of parsed.requests) {
+      if (this.points.has(`dsh:${r.messageId}`)) namedIds.add(r.messageId);
+    }
+    let liveIdx = 0;
     const out: CachePoint[] = [];
     for (const r of parsed.requests) {
-      const id = `dsh:${r.messageId}`;
       const context = r.input + r.read + r.create;
       if (context + r.output <= 0) continue;
+      const id = namedIds.has(r.messageId)
+        ? `dsh:${r.messageId}`
+        : liveIdx < this.liveIds.length
+          ? this.liveIds[liveIdx++]!
+          : `dsh:${r.messageId}`;
       const model = r.model ? bareModel(r.model) : this.model;
       if (model) this.model = model;
       if (r.reasoning > 0) this.reasoningById.set(id, r.reasoning);

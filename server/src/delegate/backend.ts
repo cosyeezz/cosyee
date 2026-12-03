@@ -51,6 +51,8 @@ export interface BackendRunOptions {
   onUpdate?: (update: Json) => void;
   /** 本次 prompt 期间产生的逐次 API 请求用量（同 id 可重发更新）；window 为模型上下文窗口（未知为 null） */
   onUsage?: (point: CachePoint, window: number | null, extra?: { reasoning?: number }) => void;
+  /** 非致命告警（如 set_model / set_config_option 失败），写入委派过程记录便于排查 */
+  onWarn?: (message: string) => void;
   /** 后端会话建立（或恢复）完成、开始 prompt 之前报告会话 id 与所属账号 id */
   onSession?: (sessionId: string, accountId?: string) => void;
   /** 本次运行使用的后端子进程 PID（用于孤儿进程检测；进程重建时会再次回调） */

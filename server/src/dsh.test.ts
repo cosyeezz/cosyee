@@ -324,16 +324,33 @@ describe('DshUsageAdapter', () => {
     expect(await readDshSessionLog(path.join(tmp, 'home'), sid)).toBe(text);
   });
 
-  it('usage_update 出估算点；tool_call 挂到最近的点；settle 读日志换成精确点（含缓存与思考）', async () => {
+  it('usage_update 缺 messageId 也出 live 估算点；tool_call 挂到最近的点；settle 按顺序写回同 id 且补多出的请求（不双计）', async () => {
     let log: string | null = null;
     const sleep = vi.fn(async () => {
-      log = logLines(1, [{ id: 'm1', input: 50, read: 950, output: 40, reasoning: 12, tools: ['call-1'] }]);
+      log = logLines(1, [
+        { id: 'm0', input: 100, read: 800, output: 15, tools: ['call-0'] },
+        { id: 'm1', input: 50, read: 950, output: 40, reasoning: 12, tools: ['call-1'] },
+        { id: 'm2', input: 30, read: 970, output: 20 },
+      ]);
     });
-    const a = new DshUsageAdapter({ sessionId: 's1', home: null, model: '["deepseek-official","deepseek-v4-pro"]', readLog: async () => log, sleep, settleMs: 300 });
+    const a = new DshUsageAdapter({
+      sessionId: 's1',
+      turnId: 't1',
+      home: null,
+      model: '["deepseek-official","deepseek-v4-pro"]',
+      readLog: async () => log,
+      sleep,
+      settleMs: 300,
+    });
     expect(a.wants('agent_message_chunk')).toBe(true);
     expect(a.wants('plan')).toBe(false);
-    expect(a.push({ sessionUpdate: 'usage_update', used: 900, size: 1_000_000 })).toEqual([]); // 还没有 messageId
+    // 还没有 messageId（纯工具调用请求）也立即出估算点
+    const [liveEst] = a.push({ sessionUpdate: 'usage_update', used: 900, size: 1_000_000 });
+    expect(liveEst).toMatchObject({ id: 'dsh:s1:live:t1:1', input: 900, output: 0, estimated: true, model: 'deepseek-v4-pro' });
     expect(a.window()).toBe(1_000_000);
+    const [liveWithTool] = a.push({ sessionUpdate: 'tool_call', toolCallId: 'call-0' });
+    expect(liveWithTool).toMatchObject({ id: 'dsh:s1:live:t1:1', tools: ['call-0'] });
+
     a.push({ sessionUpdate: 'agent_message_chunk', messageId: 'm1' });
     const [est] = a.push({ sessionUpdate: 'usage_update', used: 1000, size: 1_000_000 });
     expect(est).toMatchObject({ id: 'dsh:m1', input: 1000, output: 0, estimated: true, model: 'deepseek-v4-pro' });
@@ -344,9 +361,29 @@ describe('DshUsageAdapter', () => {
 
     const exact = await a.settle();
     expect(sleep).toHaveBeenCalled();
-    expect(exact).toEqual([{ id: 'dsh:m1', turn: 0, input: 50, create: 0, read: 950, rate: 95, output: 40, at: expect.any(Number), tools: ['call-1'], model: 'deepseek-v4-flash' }]);
-    expect(exact[0]!.estimated).toBeUndefined();
+    expect(exact).toEqual([
+      { id: 'dsh:s1:live:t1:1', turn: 0, input: 100, create: 0, read: 800, rate: expect.closeTo(800 / 9, 5), output: 15, at: expect.any(Number), tools: ['call-0'], model: 'deepseek-v4-flash' },
+      { id: 'dsh:m1', turn: 0, input: 50, create: 0, read: 950, rate: 95, output: 40, at: expect.any(Number), tools: ['call-1'], model: 'deepseek-v4-flash' },
+      { id: 'dsh:m2', turn: 0, input: 30, create: 0, read: 970, rate: 97, output: 20, at: expect.any(Number), model: 'deepseek-v4-flash' },
+    ]);
+    expect(exact.every((p) => p.estimated === undefined)).toBe(true);
     expect(a.reasoningOf('dsh:m1')).toBe(12);
+  });
+
+  it('连续纯工具请求（全部缺 messageId）依次出 live 点，settle 按顺序覆盖同一批 id 且不双计', async () => {
+    const log = logLines(1, [
+      { id: 'req-1', input: 200, read: 300, output: 10 },
+      { id: 'req-2', input: 100, read: 500, output: 20 },
+    ]);
+    const a = new DshUsageAdapter({ sessionId: 's2', turnId: 't2', home: null, readLog: async () => log, sleep: async () => {}, settleMs: 100 });
+    const [p1] = a.push({ sessionUpdate: 'usage_update', used: 500 });
+    const [p2] = a.push({ sessionUpdate: 'usage_update', used: 600 });
+    expect(p1?.id).toBe('dsh:s2:live:t2:1');
+    expect(p2?.id).toBe('dsh:s2:live:t2:2');
+    const exact = await a.settle();
+    expect(exact.map((p) => p.id)).toEqual(['dsh:s2:live:t2:1', 'dsh:s2:live:t2:2']);
+    expect(exact[0]).toMatchObject({ input: 200, read: 300, output: 10 });
+    expect(exact[1]).toMatchObject({ input: 100, read: 500, output: 20 });
   });
 
   it('读不到日志：settle 不出点，估算点保留', async () => {

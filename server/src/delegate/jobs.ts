@@ -48,7 +48,7 @@ import {
   RATE_LIMIT_MAX_WAIT_MS,
   TRANSIENT_RETRY_DELAYS_MS,
 } from './failure.js';
-import { agentParamsEvent, delegateRouteEvent, type RunFn } from './mcp.js';
+import { agentParamsEvent, delegateRouteEvent, delegateWarnEvent, type RunFn } from './mcp.js';
 import { type MigrateOptions, type MigrateResult, migrateSession } from './migrate/index.js';
 import { AcpProgress, delegateToolId } from './progress.js';
 import { delegateLimiter, remoteLimiterKey, type ReleaseSlot, type WorkspaceLimiter } from './limiter.js';
@@ -2697,6 +2697,11 @@ export class DelegateJobs {
           const monStartedTools = new Set<string>();
           const monBgTools = new Set<string>();
           const turnSeenTools = new Set<string>();
+          let turnUsagePoints = 0;
+          const emitWarn = (message: string) => {
+            if (!toolUseId || !this.live(job, gen)) return;
+            emit([delegateWarnEvent(toolUseId, message, this.now())]);
+          };
           const { resolvedDefaults, fallbackEffort } = isNewSession
             ? runDefaults(job.agent, activeBackendId, defaults, routed?.accountDefault === true)
             : { resolvedDefaults: undefined, fallbackEffort: undefined };
@@ -2890,6 +2895,7 @@ export class DelegateJobs {
               emit([agentParamsEvent(toolUseId, m.model, m.effort)]);
             },
             onUsage: (point: CachePoint, win: number | null, extra?: { reasoning?: number }) => {
+              turnUsagePoints++;
               const at = point.at ?? this.now();
               // 账本采集始终生效（即使无 progress / onEvents）；异常绝不外传
               if (isLedgerBackend(activeBackendId)) {
@@ -2930,6 +2936,9 @@ export class DelegateJobs {
               };
               emit([cosyeeUsageEvent(toolUseId, mapped, win ?? undefined)]);
             },
+            onWarn: (message: string) => {
+              emitWarn(message);
+            },
           };
           const r: BackendResult = await (this.o.run ? this.o.run(opts) : runner.run(opts));
           if (r.accountId) currentAccountId = tried.accountId = r.accountId;
@@ -2960,8 +2969,16 @@ export class DelegateJobs {
           // 排队的追加会接着跑新的 prompt：前面的回答也要留在最终结果里
           const reply = r.response || job.turnText;
           const normalEnd = r.stopReason === 'end_turn' || TRUNCATED.has(r.stopReason);
+          const warnIfZeroUsage = () => {
+            if (turnUsagePoints > 0) return;
+            if (!tried.started && !tried.sawText && r.toolCalls === 0 && !reply.trim()) return;
+            emitWarn(
+              `本轮有模型输出或工具调用但零用量点（backend=${activeBackendId}, account=${currentAccountId}, model=${routeModel ?? 'unknown'}, session=${r.sessionId || currentBackendSessionId || 'unknown'}）`,
+            );
+          };
           // steer 打断后后端按取消 / 其它原因收尾（没抛错）：同样当作被打断，接着发新消息
           if (job.steered.has(ctl) && r.stopReason !== 'end_turn') {
+            warnIfZeroUsage();
             if (reply.trim()) {
               job.responses.push(`${reply}\n\n(interrupted by a new message)`);
               job.lastResponse = job.responses.join('\n\n---\n\n');
@@ -2987,6 +3004,7 @@ export class DelegateJobs {
               throw new BackendError(reply.trim(), r.sessionId || undefined, r.accountId, { replyIsError: true });
             }
           }
+          warnIfZeroUsage();
           if (reply) job.responses.push(reply);
           job.lastResponse = job.responses.join('\n\n---\n\n');
           job.lastStop = r.stopReason;
