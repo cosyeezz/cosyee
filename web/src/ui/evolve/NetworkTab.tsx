@@ -41,12 +41,18 @@ function fmtBytes(n: number): string {
   return `${(n / 1024 ** 3).toFixed(2)} GB`;
 }
 
-/** 行内显示的路径细节：直连地址 / 中继区域 / 最近一次 ping */
+/** 行内显示的路径细节：直连地址 / 中继区域 / 闲置上次端点 / 最近一次 ping */
 function pathDetail(p: Peer): string {
   const lat = p.probe?.latencyMs != null ? ` · ${Math.round(p.probe.latencyMs)} ms` : '';
   if (p.path === 'direct') return `${p.curAddr}${lat}`;
   if (p.path === 'peer-relay') return `${p.peerRelay.split(':').slice(0, 2).join(':')}${lat}`;
   if (p.path === 'derp') return `${p.probe?.kind === 'derp' ? p.probe.via : p.relay}${lat}`;
+  if (p.path === 'idle' && p.lastProbe?.endpoint) {
+    const ep = p.lastProbe.path === 'peer-relay'
+      ? p.lastProbe.endpoint.split(':').slice(0, 2).join(':')
+      : p.lastProbe.endpoint;
+    return `上次 ${ep}`;
+  }
   if (p.path === 'offline') return p.lastSeen ? `最后在线 ${formatAbsoluteTime(Date.parse(p.lastSeen))}` : '';
   return '';
 }
@@ -221,6 +227,8 @@ export function NetworkTab({ active, kick, onNotice, onFix }: NetworkTabProps) {
               const isOpen = open === p.id;
               const busy = pending.has(p.id) || st.optimizing.includes(p.id);
               const canOpt = p.online && p.path !== 'direct' && p.diagnosis.verdict !== 'key_expired';
+              const verdictTitle = p.path === 'idle' && !p.lastProbe && busy ? '闲置 · 探测中…' : p.diagnosis.title;
+              const lp = p.lastProbe ?? (p.probe ? { path: p.probe.kind, endpoint: p.probe.via, at: p.probe.at } : undefined);
               return (
                 <div className={`cz-evolve-peer is-${p.path}${isOpen ? ' is-open' : ''}`} key={p.id}>
                   <div className="cz-evolve-peer__row">
@@ -230,7 +238,7 @@ export function NetworkTab({ active, kick, onNotice, onFix }: NetworkTabProps) {
                       <span className={`cz-evolve-peer__path is-${p.path}`}>{PATH_LABEL[p.path]}</span>
                       <span className="cz-evolve-peer__via">{pathDetail(p)}</span>
                       <span className={`cz-evolve-peer__verdict is-${p.diagnosis.scope}`}>
-                        {p.diagnosis.title}
+                        {verdictTitle}
                         {p.diagnosis.persistent && <span className="cz-evolve-tag is-warn">持续中继</span>}
                       </span>
                     </button>
@@ -255,12 +263,12 @@ export function NetworkTab({ active, kick, onNotice, onFix }: NetworkTabProps) {
                           {p.endpoints.length ? p.endpoints.map((a) => <code key={a}>{a}</code>) : <span className="cz-evolve-dim">无</span>}
                         </dd>
                         {(p.rxBytes > 0 || p.txBytes > 0) && (<><dt>流量</dt><dd>收 {fmtBytes(p.rxBytes)} · 发 {fmtBytes(p.txBytes)}</dd></>)}
-                        {p.probe && (
+                        {lp && (
                           <>
                             <dt>最近探测</dt>
                             <dd>
-                              {formatAbsoluteTime(p.probe.at)} · {p.probe.kind === 'timeout' ? '超时' : PATH_LABEL[p.probe.kind]}
-                              {p.probe.via ? ` ${p.probe.via}` : ''}
+                              {formatAbsoluteTime(lp.at)} · {lp.path === 'timeout' ? '超时' : PATH_LABEL[lp.path]}
+                              {lp.endpoint ? ` ${lp.endpoint}` : ''}
                             </dd>
                           </>
                         )}

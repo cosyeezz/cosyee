@@ -284,6 +284,15 @@ export interface EvolveConfig {
 /** 当前路径：直连 / 对端中继 / DERP 中继 / 闲置（没有流量，路径未建立）/ 离线 */
 export type NetPathKind = 'direct' | 'peer-relay' | 'derp' | 'idle' | 'offline';
 
+export type NetProbeKind = 'direct' | 'derp' | 'peer-relay' | 'timeout';
+
+/** 最近一次探测记录（超过 10 分钟后不再覆盖当前路径，仍作为上次结果展示） */
+export interface NetLastProbe {
+  path: NetProbeKind;
+  endpoint: string;
+  at: number;
+}
+
 export interface NetPeerPath {
   /** StableID */
   id: string;
@@ -311,7 +320,9 @@ export interface NetPeerPath {
   /** 对端上报的候选端点（debug netmap） */
   endpoints: string[];
   /** 最近一次 disco ping 的结果 */
-  probe?: { at: number; kind: 'direct' | 'derp' | 'peer-relay' | 'timeout'; via: string; latencyMs: number | null };
+  probe?: { at: number; kind: NetProbeKind; via: string; latencyMs: number | null };
+  /** 持久化的最近一次探测结果（闲置且超过 10 分钟时作为「上次结果」展示） */
+  lastProbe?: NetLastProbe;
   /** 后台巡检连续几轮仍在中继（有流量且在线时才计） */
   relayRounds: number;
 }
@@ -379,7 +390,7 @@ export interface NetworkStatus {
   at: number;
   /** 后台巡检最近一轮时间；巡检没开或还没跑完第一轮时为 null */
   watchedAt: number | null;
-  /** 后台巡检是否开着（随自我优化开关） */
+  /** 后台巡检是否开着 */
   watching: boolean;
   /** 正在做 disco ping 的 peer id */
   optimizing: string[];

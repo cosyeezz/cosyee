@@ -241,6 +241,8 @@ pub fn run() {
         tailnet::tailnet_unified_logout,
         tailnet::tailnet_unified_install,
         tailnet::tailnet_unified_peers,
+        tailnet::tailnet_unified_check,
+        tailnet::tailnet_unified_start,
         tailnet::system::tailnet_system_status,
         tailnet::system::tailnet_system_install,
         tailnet::system::tailnet_system_uninstall,
@@ -300,6 +302,8 @@ pub fn run() {
         tailnet::tailnet_unified_logout,
         tailnet::tailnet_unified_install,
         tailnet::tailnet_unified_peers,
+        tailnet::tailnet_unified_check,
+        tailnet::tailnet_unified_start,
         remote::remote_manage
     ]);
     builder

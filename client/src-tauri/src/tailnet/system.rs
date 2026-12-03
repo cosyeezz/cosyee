@@ -28,6 +28,8 @@ pub const MAC_BIN_DIR: &str = "/usr/local/bin";
 pub const MAC_VERSION_FILE: &str = "/usr/local/share/cosyee-tailscale/version";
 pub const MAC_STATE_DIR: &str = "/Library/Tailscale";
 pub const WIN_SERVICE: &str = "Tailscale";
+/// Windows 服务 SDDL 追加项：允许已认证用户（AU）启动（RP）、停止（WP）、查询状态（LC）、读取控制（RC）。
+pub const WIN_SERVICE_USER_ACE: &str = "(A;;RPWPLCRC;;;AU)";
 
 /// 系统组件的落盘布局。
 #[derive(Debug, Clone)]
@@ -427,7 +429,43 @@ pub fn applescript_quote(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// Windows 安装 / 升级脚本：停服务 → 复制程序 → 首次注册服务 → 防火墙规则 → 启动。结果写进 done_file。
+/// 将 ACE 插入 SDDL 的 DACL（`D:...`）末尾、SACL（`S:...`）之前；已存在或非 `D:` 开头时返回 None。
+pub fn append_sddl_ace(sddl: &str, ace: &str) -> Option<String> {
+    let trimmed = sddl.trim();
+    if !trimmed.starts_with("D:") {
+        return None;
+    }
+    if trimmed.to_ascii_uppercase().contains(&ace.to_ascii_uppercase()) {
+        return None;
+    }
+    let next = match trimmed.find("S:") {
+        Some(idx) if idx > 0 => format!("{}{}{}", &trimmed[..idx], ace, &trimmed[idx..]),
+        _ => format!("{trimmed}{ace}"),
+    };
+    Some(next)
+}
+
+/// PowerShell 片段：将 Tailscale 服务设为自动启动，并追加允许已认证用户启停/查询的 SDDL ACE（不破坏原有 ACE）。
+fn windows_service_config_snippet(svc_quoted: &str) -> String {
+    let ace = ps_quote(WIN_SERVICE_USER_ACE);
+    format!(
+        r#"  Set-Service -Name {svc_quoted} -StartupType Automatic
+  $sddl = ((& sc.exe sdshow {svc_quoted} 2>$null) | Where-Object {{ $_ -and $_.Trim() -ne '' }} | Select-Object -First 1)
+  if ($sddl) {{
+    $sddl = $sddl.Trim()
+    $ace = {ace}
+    if ($sddl.StartsWith('D:') -and $sddl.IndexOf($ace, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {{
+      $sIdx = $sddl.IndexOf('S:')
+      $newSddl = if ($sIdx -gt 0) {{ $sddl.Insert($sIdx, $ace) }} else {{ $sddl + $ace }}
+      & sc.exe sdset {svc_quoted} $newSddl | Out-Null
+      if ($LASTEXITCODE -ne 0) {{ throw "设置 Tailscale 服务权限失败（退出码 $LASTEXITCODE）" }}
+    }}
+  }}
+"#
+    )
+}
+
+/// Windows 安装 / 升级脚本：停服务 → 复制程序 → 首次注册服务 → 设自动启动与用户启停权限 → 防火墙规则 → 启动。结果写进 done_file。
 pub fn windows_install_script(
     staged: &[(PathBuf, &str)],
     l: &Layout,
@@ -437,6 +475,7 @@ pub fn windows_install_script(
     let dir = ps_quote(&l.dir.to_string_lossy());
     let done = ps_quote(&done_file.to_string_lossy());
     let svc = ps_quote(WIN_SERVICE);
+    let svc_cfg = windows_service_config_snippet(&svc);
     let rule = ps_quote(FIREWALL_RULE);
     let relay_rule = ps_quote(FIREWALL_RULE_RELAY);
     let mut copies = String::new();
@@ -469,7 +508,7 @@ try {{
     & (Join-Path $dir 'tailscaled.exe') install-system-daemon
     if ($LASTEXITCODE -ne 0) {{ throw "install-system-daemon 失败（退出码 $LASTEXITCODE）" }}
   }}
-  if (-not (Get-NetFirewallRule -DisplayName {rule} -ErrorAction SilentlyContinue)) {{
+{svc_cfg}  if (-not (Get-NetFirewallRule -DisplayName {rule} -ErrorAction SilentlyContinue)) {{
     New-NetFirewallRule -DisplayName {rule} -Direction Inbound -Action Allow -Protocol UDP -LocalPort {UDP_PORT} | Out-Null
   }}
   if (-not (Get-NetFirewallRule -DisplayName {relay_rule} -ErrorAction SilentlyContinue)) {{
@@ -482,6 +521,36 @@ try {{
 }}
 "#,
         ver = ps_quote(version),
+    )
+}
+
+/// Windows 提权启动与修复脚本：校验服务归属（若缺失则注册）→ 设自动启动与普通用户启停 ACE → 启动服务。
+pub fn windows_start_service_script(l: &Layout, done_file: &Path) -> String {
+    let dir = ps_quote(&l.dir.to_string_lossy());
+    let done = ps_quote(&done_file.to_string_lossy());
+    let svc = ps_quote(WIN_SERVICE);
+    let svc_cfg = windows_service_config_snippet(&svc);
+    format!(
+        r#"$ErrorActionPreference = 'Stop'
+$done = {done}
+try {{
+  $dir = {dir}
+  $svc = Get-Service -Name {svc} -ErrorAction SilentlyContinue
+  if ($svc) {{
+    $path = (Get-CimInstance Win32_Service -Filter "Name='{WIN_SERVICE}'").PathName
+    if (-not $path.Trim('"').ToLower().StartsWith(($dir + '\').ToLower())) {{
+      throw "Tailscale 服务属于官方客户端（$path），请先卸载官方客户端"
+    }}
+  }} else {{
+    & (Join-Path $dir 'tailscaled.exe') install-system-daemon
+    if ($LASTEXITCODE -ne 0) {{ throw "install-system-daemon 失败（退出码 $LASTEXITCODE）" }}
+  }}
+{svc_cfg}  Start-Service -Name {svc}
+  Set-Content -LiteralPath $done -Value 'ok' -Encoding utf8
+}} catch {{
+  Set-Content -LiteralPath $done -Value ('error: ' + $_.Exception.Message) -Encoding utf8
+}}
+"#
     )
 }
 
@@ -592,6 +661,18 @@ if [ -L {MAC_BIN_DIR}/tailscale ] && [ "$(readlink {MAC_BIN_DIR}/tailscale)" = "
 rm -f {MAC_BIN_DIR}/tailscaled
 rm -rf "$(dirname {MAC_VERSION_FILE})"
 {state}"#
+    )
+}
+
+/// macOS 提权启动脚本：确保 launchd plist 已载入并拉起守护进程。
+pub fn macos_start_service_script() -> String {
+    format!(
+        r#"set -e
+if [ -f {LAUNCHD_PLIST} ]; then
+  launchctl bootstrap system {LAUNCHD_PLIST} 2>/dev/null || true
+fi
+launchctl kickstart -k system/{LAUNCHD_LABEL}
+"#
     )
 }
 
@@ -731,6 +812,260 @@ struct ActiveLogin {
 static ACTIVE_LOGIN: Mutex<Option<ActiveLogin>> = Mutex::new(None);
 static LOGIN_GEN: AtomicU64 = AtomicU64::new(0);
 static SYSTEM_INSTALL_BUSY: AtomicBool = AtomicBool::new(false);
+static AUTO_START_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static AUTO_START_NEEDS_ELEVATION: AtomicBool = AtomicBool::new(false);
+static LAST_AUTO_START_MS: AtomicU64 = AtomicU64::new(0);
+const AUTO_START_COOLDOWN_MS: u64 = 30_000;
+
+/// 无提权启动系统服务的判定结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnsureRunningOutcome {
+    /// 服务已在运行，或无提权启动成功并就绪。
+    Running,
+    /// 未安装系统级 Tailscale。
+    NotInstalled,
+    /// 权限不足（老安装未授权 ACE / macOS 需要管理员权限），需用户手动点击「启动」提权修复。
+    NeedsElevation(String),
+    /// 其它失败。
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ScStartClass {
+    Started,
+    NeedsElevation(String),
+    Failed(String),
+}
+
+/// 分类 Windows `sc.exe start Tailscale` 的返回结果（纯函数，便于跨平台单测）。
+fn classify_win_sc_start(code: Option<i32>, stdout: &str, stderr: &str) -> ScStartClass {
+    let combined = format!("{stdout}\n{stderr}");
+    // 0 = 成功触发启动，1056 = ERROR_SERVICE_ALREADY_RUNNING
+    if matches!(code, Some(0) | Some(1056)) {
+        return ScStartClass::Started;
+    }
+    let upper = combined.to_ascii_uppercase();
+    // 5 = ERROR_ACCESS_DENIED，1058 = ERROR_SERVICE_DISABLED，1060 = ERROR_SERVICE_DOES_NOT_EXIST
+    if matches!(code, Some(5) | Some(1058) | Some(1060))
+        || upper.contains("FAILED 5")
+        || upper.contains("ACCESS IS DENIED")
+        || combined.contains("拒绝访问")
+        || upper.contains("FAILED 1058")
+        || upper.contains("FAILED 1060")
+    {
+        return ScStartClass::NeedsElevation("需要管理员权限启动并授权 Tailscale 服务".into());
+    }
+    let detail = combined.trim();
+    ScStartClass::Failed(if detail.is_empty() {
+        format!("启动 Tailscale 服务失败（退出码 {:?}）", code)
+    } else {
+        format!("启动 Tailscale 服务失败：{detail}")
+    })
+}
+
+/// 分类 macOS `launchctl kickstart system/...` 的返回结果（纯函数，便于跨平台单测）。
+fn classify_macos_kickstart(success: bool, stdout: &str, stderr: &str) -> ScStartClass {
+    if success {
+        return ScStartClass::Started;
+    }
+    let combined = format!("{stdout}\n{stderr}");
+    let lower = combined.to_ascii_lowercase();
+    if lower.contains("operation not permitted")
+        || lower.contains("permission denied")
+        || lower.contains("not privileged")
+        || lower.contains("could not find service")
+        || lower.contains("150:")
+        || lower.contains("113:")
+    {
+        return ScStartClass::NeedsElevation("需要管理员权限启动 Tailscale 服务".into());
+    }
+    let detail = combined.trim();
+    ScStartClass::Failed(if detail.is_empty() {
+        "启动 Tailscale 服务失败".into()
+    } else {
+        format!("启动 Tailscale 服务失败：{detail}")
+    })
+}
+
+/// 无提权尝试启动系统级 tailscaled（不弹 UAC）。
+pub fn try_start_service_unprivileged(l: &Layout) -> EnsureRunningOutcome {
+    if installed_version(l).is_none() {
+        return EnsureRunningOutcome::NotInstalled;
+    }
+    if daemon_status(l).is_some() {
+        return EnsureRunningOutcome::Running;
+    }
+
+    #[cfg(windows)]
+    let cls = match run_capture(
+        Command::new("sc.exe").args(["start", WIN_SERVICE]),
+        Duration::from_secs(10),
+    ) {
+        Some(out) => classify_win_sc_start(
+            out.status.code(),
+            &String::from_utf8_lossy(&out.stdout),
+            &String::from_utf8_lossy(&out.stderr),
+        ),
+        None => ScStartClass::Failed("调用 sc.exe start 超时或失败".into()),
+    };
+
+    #[cfg(target_os = "macos")]
+    let cls = match run_capture(
+        Command::new("launchctl").args(["kickstart", &format!("system/{LAUNCHD_LABEL}")]),
+        Duration::from_secs(10),
+    ) {
+        Some(out) => classify_macos_kickstart(
+            out.status.success(),
+            &String::from_utf8_lossy(&out.stdout),
+            &String::from_utf8_lossy(&out.stderr),
+        ),
+        None => ScStartClass::Failed("调用 launchctl kickstart 超时或失败".into()),
+    };
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let cls = ScStartClass::Failed("当前平台不支持系统级 Tailscale".into());
+
+    match cls {
+        ScStartClass::Started => {
+            if wait_daemon_status(l, 20, Duration::from_millis(400)).is_some() {
+                EnsureRunningOutcome::Running
+            } else {
+                EnsureRunningOutcome::Failed("Tailscale 服务已触发启动，但守护进程尚未就绪".into())
+            }
+        }
+        ScStartClass::NeedsElevation(msg) => EnsureRunningOutcome::NeedsElevation(msg),
+        ScStartClass::Failed(msg) => EnsureRunningOutcome::Failed(msg),
+    }
+}
+
+pub fn is_auto_starting() -> bool {
+    AUTO_START_IN_FLIGHT.load(Ordering::SeqCst)
+}
+
+pub fn clear_auto_start_elevation_flag() {
+    AUTO_START_NEEDS_ELEVATION.store(false, Ordering::SeqCst);
+    LAST_AUTO_START_MS.store(0, Ordering::SeqCst);
+}
+
+struct AutoStartGuard;
+impl Drop for AutoStartGuard {
+    fn drop(&mut self) {
+        AUTO_START_IN_FLIGHT.store(false, Ordering::SeqCst);
+    }
+}
+
+/// 后台非阻塞尝试无提权拉起系统级 tailscaled（用于启动期和 stopped 态）；
+/// 已有权限不足记录、正在安装/启动或冷却期内则直接跳过，绝不自动弹 UAC。
+pub fn maybe_spawn_unprivileged_start(mgr: &Arc<TailnetManager>) {
+    if AUTO_START_NEEDS_ELEVATION.load(Ordering::SeqCst)
+        || SYSTEM_INSTALL_BUSY.load(Ordering::SeqCst)
+    {
+        return;
+    }
+    let Some(l) = layout() else {
+        return;
+    };
+    if installed_version(&l).is_none() {
+        return;
+    }
+    let now = super::now_millis();
+    let last = LAST_AUTO_START_MS.load(Ordering::SeqCst);
+    if last != 0 && now.saturating_sub(last) < AUTO_START_COOLDOWN_MS {
+        return;
+    }
+    if AUTO_START_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    LAST_AUTO_START_MS.store(now, Ordering::SeqCst);
+    let mgr_bg = mgr.clone();
+    std::thread::spawn(move || {
+        let _g = AutoStartGuard;
+        match try_start_service_unprivileged(&l) {
+            EnsureRunningOutcome::Running => {
+                AUTO_START_NEEDS_ELEVATION.store(false, Ordering::SeqCst);
+                mgr_bg.log("系统级 Tailscale 服务已自动启动");
+            }
+            EnsureRunningOutcome::NeedsElevation(msg) => {
+                AUTO_START_NEEDS_ELEVATION.store(true, Ordering::SeqCst);
+                mgr_bg.log(format!("无提权启动系统级 Tailscale 服务被拒（等待用户点击「启动」）：{msg}"));
+            }
+            EnsureRunningOutcome::Failed(msg) => {
+                mgr_bg.log(format!("自动启动系统级 Tailscale 服务失败：{msg}"));
+            }
+            EnsureRunningOutcome::NotInstalled => {}
+        }
+    });
+}
+
+/// 确保系统级 tailscaled 正在运行：先无提权尝试；若失败且 `allow_elevate` 为 true，则一次提权启动并补齐自动启动与 ACE。
+pub fn ensure_running_blocking(
+    mgr: Option<&Arc<TailnetManager>>,
+    allow_elevate: bool,
+) -> Result<(), String> {
+    let log = |msg: &str| {
+        if let Some(m) = mgr {
+            m.log(msg);
+        }
+    };
+    let (_, l) = support()?;
+    if installed_version(&l).is_none() {
+        return Err("系统级 Tailscale 未安装".into());
+    }
+    if daemon_status(&l).is_some() {
+        clear_auto_start_elevation_flag();
+        return Ok(());
+    }
+    match try_start_service_unprivileged(&l) {
+        EnsureRunningOutcome::Running => {
+            clear_auto_start_elevation_flag();
+            log("系统级 Tailscale 服务已启动");
+            return Ok(());
+        }
+        EnsureRunningOutcome::NotInstalled => {
+            return Err("系统级 Tailscale 未安装".into());
+        }
+        EnsureRunningOutcome::NeedsElevation(msg) => {
+            if !allow_elevate {
+                AUTO_START_NEEDS_ELEVATION.store(true, Ordering::SeqCst);
+                return Err(msg);
+            }
+        }
+        EnsureRunningOutcome::Failed(msg) => {
+            if !allow_elevate {
+                return Err(msg);
+            }
+            log(&format!("无提权启动未成功，将尝试提权启动：{msg}"));
+        }
+    }
+
+    let _sys_guard = take_system_install_busy()?;
+    if daemon_status(&l).is_some() {
+        clear_auto_start_elevation_flag();
+        return Ok(());
+    }
+    let work_base = mgr
+        .map(|m| m.install_dir.join("system"))
+        .unwrap_or_else(|| std::env::temp_dir().join("cosyee-tailnet-system"));
+    let work = work_dir(&work_base)?;
+    log("请在弹出的系统授权框里确认启动系统级 Tailscale 服务（只需一次）...");
+    let script = if cfg!(windows) {
+        windows_start_service_script(&l, &work.join("done.txt"))
+    } else {
+        macos_start_service_script()
+    };
+    let r = run_elevated(&script, &work);
+    let _ = std::fs::remove_dir_all(&work);
+    if let Err(e) = r {
+        log(&format!("提权启动系统级 Tailscale 服务失败：{e}"));
+        return Err(e);
+    }
+    if wait_daemon_status(&l, 40, Duration::from_millis(500)).is_none() {
+        return Err("系统级 Tailscale 服务已启动，但守护进程尚未就绪，请稍后重试".into());
+    }
+    clear_auto_start_elevation_flag();
+    log("系统级 Tailscale 服务已启动并完成权限配置");
+    Ok(())
+}
 
 /// 同一时间只允许一个 `tailscale login` 子进程；启动新登录/登出/超时前杀掉旧进程。
 pub fn kill_active_login() {
@@ -1340,6 +1675,7 @@ pub fn install_or_upgrade_blocking(mgr: Option<&Arc<TailnetManager>>) -> Result<
 
     // 安装/升级后轮询等守护进程就绪（最多约 30 秒）
     let state = wait_daemon_status(&l, 60, Duration::from_millis(500)).map(|s| s.backend_state);
+    clear_auto_start_elevation_flag();
     let retired_node = mgr.and_then(retire_tsnet);
     log(&format!("系统级 Tailscale {} 已安装（UDP {UDP_PORT}）", m.version));
     Ok(SystemInstallResp {
@@ -1410,8 +1746,9 @@ pub async fn login_and_open(app: &tauri::AppHandle, mgr: Arc<TailnetManager>) ->
         if installed_version(&l).is_none() {
             return Err("系统级 Tailscale 未安装".into());
         }
-        if wait_daemon_status(&l, 5, Duration::from_millis(600)).is_none() {
-            return Err("系统级 Tailscale 服务没有运行".into());
+        if daemon_status(&l).is_none() {
+            mgr.log("登录前检测到系统级 Tailscale 服务未运行，正在尝试启动...");
+            ensure_running_blocking(Some(&mgr), true)?;
         }
         let url = start_login(&l).inspect_err(|e| mgr.log(format!("系统级 Tailscale 登录：{e}")))?;
         if url.is_some() {
@@ -1666,6 +2003,65 @@ mod tests {
         assert!(stop < copy && copy < start);
         // 官方服务时拒绝
         assert!(s.contains("请先卸载官方客户端"));
+        // 设自动启动与普通用户启停 ACE，位于安装之后、Start-Service 之前
+        let auto = s.find("Set-Service -Name 'Tailscale' -StartupType Automatic").unwrap();
+        let sdset = s.find("& sc.exe sdset 'Tailscale' $newSddl").unwrap();
+        assert!(s.contains("'(A;;RPWPLCRC;;;AU)'"));
+        assert!(s.contains("& sc.exe sdshow 'Tailscale'"));
+        assert!(copy < auto && auto < sdset && sdset < start);
+    }
+
+    #[test]
+    fn windows_start_service_script_contents() {
+        let l = win();
+        let s = windows_start_service_script(&l, Path::new(r"C:\tmp\done.txt"));
+        assert!(s.contains("请先卸载官方客户端"));
+        assert!(s.contains("install-system-daemon"));
+        assert!(s.contains("Set-Service -Name 'Tailscale' -StartupType Automatic"));
+        assert!(s.contains("'(A;;RPWPLCRC;;;AU)'"));
+        assert!(s.contains("& sc.exe sdshow 'Tailscale'"));
+        assert!(s.contains("& sc.exe sdset 'Tailscale' $newSddl"));
+        let auto = s.find("StartupType Automatic").unwrap();
+        let sdset = s.find("sc.exe sdset").unwrap();
+        let start = s.find("Start-Service -Name 'Tailscale'").unwrap();
+        assert!(auto < sdset && sdset < start);
+    }
+
+    #[test]
+    fn sddl_ace_appending_preserves_existing_and_sacl() {
+        let with_sacl = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)S:(AU;FA;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;WD)";
+        let updated = append_sddl_ace(with_sacl, WIN_SERVICE_USER_ACE).unwrap();
+        assert_eq!(
+            updated,
+            "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;RPWPLCRC;;;AU)S:(AU;FA;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;WD)"
+        );
+        // 幂等：已有相同 ACE（含大小写不敏感）时不再追加
+        assert_eq!(append_sddl_ace(&updated, WIN_SERVICE_USER_ACE), None);
+        assert_eq!(append_sddl_ace(&updated.to_lowercase(), WIN_SERVICE_USER_ACE), None);
+
+        // 无 S: 段时直接追加在末尾
+        let dacl_only = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)";
+        assert_eq!(
+            append_sddl_ace(dacl_only, WIN_SERVICE_USER_ACE).as_deref(),
+            Some("D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;RPWPLCRC;;;AU)")
+        );
+
+        // 非 SDDL 报错文本拒绝修改
+        assert_eq!(append_sddl_ace("[SC] OpenService FAILED 1060", WIN_SERVICE_USER_ACE), None);
+    }
+
+    #[test]
+    fn sc_start_and_kickstart_classification() {
+        assert_eq!(classify_win_sc_start(Some(0), "", ""), ScStartClass::Started);
+        assert_eq!(classify_win_sc_start(Some(1056), "", ""), ScStartClass::Started);
+        assert!(matches!(classify_win_sc_start(Some(5), "[SC] StartService FAILED 5:\nAccess is denied.", ""), ScStartClass::NeedsElevation(_)));
+        assert!(matches!(classify_win_sc_start(Some(1058), "", ""), ScStartClass::NeedsElevation(_)));
+        assert!(matches!(classify_win_sc_start(Some(1), "", "拒绝访问"), ScStartClass::NeedsElevation(_)));
+        assert!(matches!(classify_win_sc_start(Some(1053), "timeout", ""), ScStartClass::Failed(_)));
+
+        assert_eq!(classify_macos_kickstart(true, "", ""), ScStartClass::Started);
+        assert!(matches!(classify_macos_kickstart(false, "", "Operation not permitted"), ScStartClass::NeedsElevation(_)));
+        assert!(matches!(classify_macos_kickstart(false, "", "Could not find service"), ScStartClass::NeedsElevation(_)));
     }
 
     #[test]
@@ -1693,6 +2089,9 @@ mod tests {
         assert!(u.contains("rm -f /usr/local/bin/tailscaled"));
         assert!(!u.contains("/Library/Tailscale"));
         assert!(macos_uninstall_script(false).contains("rm -rf /Library/Tailscale"));
+        let st = macos_start_service_script();
+        assert!(st.contains("launchctl bootstrap system /Library/LaunchDaemons/com.tailscale.tailscaled.plist"));
+        assert!(st.contains("launchctl kickstart -k system/com.tailscale.tailscaled"));
     }
 
     #[cfg(unix)]

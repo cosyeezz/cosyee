@@ -12,7 +12,6 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-#[cfg(not(target_os = "android"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -37,7 +36,6 @@ struct SettingsMeta {
     logged_in: bool,
 }
 
-#[cfg(not(target_os = "android"))]
 #[derive(Default)]
 struct CheckCache {
     latest: Option<String>,
@@ -258,7 +256,6 @@ pub struct TailnetManager {
     #[cfg(target_os = "android")]
     extra_error: Mutex<Option<String>>,
     runner: ComponentRunner,
-    #[cfg(not(target_os = "android"))]
     check_cache: Mutex<CheckCache>,
     logs: Arc<Mutex<LogStore>>,
     busy: AtomicBool,
@@ -268,6 +265,7 @@ pub struct TailnetManager {
 pub(crate) const BUSY_NONE: u8 = 0;
 pub(crate) const BUSY_INSTALLING: u8 = 1;
 pub(crate) const BUSY_LOGGING_IN: u8 = 2;
+pub(crate) const BUSY_STARTING: u8 = 3;
 
 static MANAGER: OnceLock<Arc<TailnetManager>> = OnceLock::new();
 
@@ -386,7 +384,6 @@ impl TailnetManager {
             #[cfg(target_os = "android")]
             extra_error: Mutex::new(None),
             runner,
-            #[cfg(not(target_os = "android"))]
             check_cache: Mutex::new(CheckCache::default()),
             logs,
             busy: AtomicBool::new(false),
@@ -398,6 +395,7 @@ impl TailnetManager {
         match self.busy_kind.load(Ordering::SeqCst) {
             BUSY_INSTALLING => Some("installing"),
             BUSY_LOGGING_IN => Some("logging-in"),
+            BUSY_STARTING => Some("starting"),
             _ => None,
         }
     }
@@ -546,7 +544,6 @@ fn take_busy(mgr: &Arc<TailnetManager>) -> Result<BusyGuard, String> {
     take_busy_kind(mgr, BUSY_NONE)
 }
 
-#[cfg(not(target_os = "android"))]
 fn now_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -659,9 +656,11 @@ pub fn init_on_startup<R: tauri::Runtime>(app: &tauri::App<R>) -> Option<tauri::
         let (platform_key, _) = platform_support();
         platform_key?;
 
-        // 一机一节点：装了系统级 tailscaled 就不再起 tsnet 组件，100.x 直接走系统 TUN 网卡
+        // 一机一节点：装了系统级 tailscaled 就不再起 tsnet 组件，100.x 直接走系统 TUN 网卡；
+        // 若系统级服务当前未运行，后台无提权尝试拉起（不阻塞启动，也不自动弹 UAC）。
         if system::is_installed() {
             mgr.log("本机已安装系统级 Tailscale，不启动内置组件");
+            system::maybe_spawn_unprivileged_start(&mgr);
             return None;
         }
 
@@ -1084,6 +1083,17 @@ pub struct UnifiedInstallResp {
     pub message: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct UnifiedCheckResp {
+    pub current: Option<String>,
+    pub latest: Option<String>,
+    #[serde(rename = "hasUpdate")]
+    pub has_update: bool,
+    #[serde(rename = "canUpgrade")]
+    pub can_upgrade: bool,
+    pub message: Option<String>,
+}
+
 pub(crate) fn map_backend_state(backend_state: &str) -> &'static str {
     match backend_state {
         "Running" => "connected",
@@ -1140,6 +1150,11 @@ pub async fn tailnet_unified_status() -> Result<UnifiedStatus, String> {
                 };
             }
             let version = Some(bundled_version(&mgr.runner));
+            let latest = mgr.check_cache.lock().ok().and_then(|c| c.latest.clone());
+            let update_available = match (version.as_deref(), latest.as_deref()) {
+                (Some(cur), Some(lat)) => manifest::is_newer_version(lat, cur),
+                _ => false,
+            };
             let mut error = mgr.runner.last_error().or_else(|| mgr.extra_error());
             let Some(info) = mgr.runner.running_info() else {
                 let state = if error.is_some() { "error" } else { "stopped" };
@@ -1147,8 +1162,8 @@ pub async fn tailnet_unified_status() -> Result<UnifiedStatus, String> {
                     platform: "android",
                     installed: true,
                     version,
-                    latest: None,
-                    update_available: false,
+                    latest,
+                    update_available,
                     state,
                     self_node: None,
                     auth_url: None,
@@ -1175,8 +1190,8 @@ pub async fn tailnet_unified_status() -> Result<UnifiedStatus, String> {
                         platform: "android",
                         installed: true,
                         version,
-                        latest: None,
-                        update_available: false,
+                        latest,
+                        update_available,
                         state,
                         self_node,
                         auth_url: cs.auth_url.filter(|u| !u.is_empty()),
@@ -1188,8 +1203,8 @@ pub async fn tailnet_unified_status() -> Result<UnifiedStatus, String> {
                     platform: "android",
                     installed: true,
                     version,
-                    latest: None,
-                    update_available: false,
+                    latest,
+                    update_available,
                     state: "error",
                     self_node: None,
                     auth_url: None,
@@ -1241,6 +1256,8 @@ pub async fn tailnet_unified_status() -> Result<UnifiedStatus, String> {
                 .as_deref()
                 .is_some_and(|lat| manifest::is_newer_version(lat, &version));
             let Some(ds) = system::daemon_status(&l) else {
+                system::maybe_spawn_unprivileged_start(&mgr);
+                let busy = busy.or_else(|| system::is_auto_starting().then_some("starting"));
                 return UnifiedStatus {
                     platform: "desktop",
                     installed: true,
@@ -1422,6 +1439,80 @@ pub async fn tailnet_unified_peers() -> Result<Vec<crate::peers::DetailedPeer>, 
     tauri::async_runtime::spawn_blocking(crate::peers::list_detailed)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn tailnet_unified_check() -> Result<UnifiedCheckResp, String> {
+    let mgr = manager()?;
+
+    #[cfg(target_os = "android")]
+    {
+        tauri::async_runtime::spawn_blocking(move || {
+            let current = Some(bundled_version(&mgr.runner));
+            let m = manifest::fetch_verified_manifest_with_log(|_| {})?;
+            if let Ok(mut c) = mgr.check_cache.lock() {
+                c.latest = Some(m.version.clone());
+                c.checked_at = Some(now_millis());
+            }
+            let has_update = current
+                .as_deref()
+                .is_some_and(|cur| manifest::is_newer_version(&m.version, cur));
+            let message = has_update.then(|| "Android 内置 Tailscale 随客户端更新，请更新 Cosyee 客户端".into());
+            Ok(UnifiedCheckResp {
+                current,
+                latest: Some(m.version),
+                has_update,
+                can_upgrade: false,
+                message,
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = mgr;
+        tauri::async_runtime::spawn_blocking(move || {
+            let info = system::version_info();
+            if let Some(err) = info.error {
+                return Err(err);
+            }
+            let has_update = match (&info.installed, &info.latest) {
+                (Some(cur), Some(lat)) => manifest::is_newer_version(lat, cur),
+                _ => false,
+            };
+            Ok(UnifiedCheckResp {
+                current: info.installed,
+                latest: info.latest,
+                has_update,
+                can_upgrade: true,
+                message: None,
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+}
+
+#[tauri::command]
+pub async fn tailnet_unified_start() -> Result<OkResp, String> {
+    #[cfg(target_os = "android")]
+    {
+        Ok(OkResp { ok: true })
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let mgr = manager()?;
+        let guard = take_busy_kind(&mgr, BUSY_STARTING)?;
+        tauri::async_runtime::spawn_blocking(move || {
+            let _g = guard;
+            system::ensure_running_blocking(Some(&mgr), true)?;
+            Ok(OkResp { ok: true })
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
 }
 
 #[tauri::command]

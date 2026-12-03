@@ -468,16 +468,14 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       store.state.evolveEnabled = enabled;
       store.save();
       rerenderSkills();
-      if (enabled) network.start();
-      else network.stop();
     },
   });
-  // 「网络」页：本机 tailscaled 的直连诊断与后台巡检，随自我优化开关启停
+  // 「网络」页：本机 tailscaled 的直连诊断与后台巡检（独立于自我优化开关，始终运行；没有 tailscale 时静默等待）
   const network = new NetworkService({
     dataHome: dataHome(),
     skillPath: path.join(dataHome(), 'claude-plugin', 'skills', 'toolkit', 'tailnet', 'SKILL.md'),
   });
-  if (evolve.enabled) network.start();
+  network.start();
   // 工具箱「文件传输」：后台用本机 tailscaled 接收 Taildrop 文件（没有 tailscale 时只记状态，不报错）
   const transfer = new TransferService({ dir: path.join(dataHome(), 'files'), broadcast: (msg) => broadcastGlobal(msg) });
   transfer.start();

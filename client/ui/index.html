@@ -1011,7 +1011,19 @@
   .ts-top .info { flex: 1; min-width: 0; }
   .ts-top .nm { display: flex; align-items: center; gap: 8px; font-weight: 600; line-height: 1.35; flex-wrap: wrap; }
   .ts-top .st { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-3); font-weight: 400; }
-  .ts-top .url { color: var(--text-3); font: 12px/1.5 var(--font-mono); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ts-top .url { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; color: var(--text-3); font: 12px/1.5 var(--font-mono); margin-top: 2px; min-width: 0; }
+  .ts-ver { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ts-check-btn {
+    flex: none; padding: 0 5px; border: 0; border-radius: 6px; background: none;
+    font: 12px/1.5 var(--font-sans); color: var(--text-3); cursor: pointer;
+    transition: color .15s, background-color .15s;
+  }
+  .ts-check-btn:hover:not(:disabled) { color: var(--text); background: var(--bg-hover); }
+  .ts-check-btn:disabled { opacity: .5; cursor: default; }
+  .ts-check-msg { flex: none; font: 12px/1.5 var(--font-sans); color: var(--text-3); }
+  .ts-check-msg.ok { color: var(--ok); }
+  .ts-check-msg.up { color: var(--accent); }
+  .ts-check-msg.error { color: var(--danger); }
   .ts-acts { flex: none; display: flex; align-items: center; gap: 6px; }
   .ts-err { padding: 0 14px 12px; font-size: 12px; color: var(--danger); overflow-wrap: anywhere; }
   .ts-auth {
@@ -1365,6 +1377,8 @@
           }
         } catch (e) { /* 忽略 */ }
       }
+      var mockSysStarted = false;
+      var mockUpgraded = false;
       invoke = async function (cmd, args) {
         if (cmd === 'set_servers') return null;
         if (cmd === 'local_status') {
@@ -1372,21 +1386,44 @@
           return { installed: '1.0.0', running: true, pid: 1234 };
         }
         if (cmd === 'tailnet_unified_status') {
-          if (mode === 'sys-installed') {
-            return { platform: 'windows', installed: true, version: '1.1.0', latest: '1.1.0', updateAvailable: false, state: 'stopped', self: null, authUrl: null, error: null, busy: null };
+          var curVer = (mode === 'peers-outdated' && !mockUpgraded) ? '1.0.0' : '1.1.0';
+          var hasUpd = curVer !== '1.1.0';
+          if (mode === 'sys-installed' && !mockSysStarted) {
+            return { platform: 'windows', installed: true, version: curVer, latest: '1.1.0', updateAvailable: hasUpd, state: 'stopped', self: null, authUrl: null, error: null, busy: null };
           }
           return {
             platform: mode === 'android' ? 'android' : 'windows',
             installed: true,
-            version: mode === 'peers-outdated' ? '1.0.0' : '1.1.0',
+            version: curVer,
             latest: '1.1.0',
-            updateAvailable: mode === 'peers-outdated',
+            updateAvailable: hasUpd,
             state: 'connected',
             self: { name: 'danedeMacBook-Pro', ip: '100.64.0.10', dnsName: 'cosyee-win.demo.ts.net.' },
             authUrl: null,
             error: null,
             busy: null,
           };
+        }
+        if (cmd === 'tailnet_unified_check') {
+          var cur = (mode === 'peers-outdated' && !mockUpgraded) ? '1.0.0' : '1.1.0';
+          var upd = cur !== '1.1.0';
+          var isAndroid = mode === 'android';
+          return {
+            current: cur,
+            latest: '1.1.0',
+            hasUpdate: upd,
+            canUpgrade: !isAndroid,
+            message: upd && isAndroid ? 'Android 内置 Tailscale 随客户端更新，请更新 Cosyee 客户端' : null,
+          };
+        }
+        if (cmd === 'tailnet_unified_start') {
+          mockSysStarted = true;
+          return { ok: true };
+        }
+        if (cmd === 'tailnet_unified_install') {
+          mockUpgraded = true;
+          mockSysStarted = true;
+          return { ok: true, version: '1.1.0', alreadyBundled: mode === 'android', message: null };
         }
         if (cmd === 'tailnet_unified_peers') {
           if (mode === 'peers-empty') return [];
@@ -4300,6 +4337,11 @@
   var tsAuthUrl = '';
   var tsActionErr = '';
   var tsActionBusy = false;
+  var tsActionKind = '';
+  var tsCheckBusy = false;
+  var tsCheckState = '';
+  var tsCheckMsg = '';
+  var tsAutoChecked = false;
   var tsPollTimer = null;
   var tsCopyTimer = null;
 
@@ -4493,9 +4535,11 @@
 
     var titleEl = $('ts-title');
     titleEl.textContent = '';
-    if (st.busy === 'installing') {
-      titleEl.append('安装中…', h('span', 'st', ''));
-    } else if (st.busy === 'logging-in') {
+    if (st.busy === 'installing' || tsActionKind === 'install') {
+      titleEl.append(st.installed ? '更新中…' : '安装中…', h('span', 'st', ''));
+    } else if (st.busy === 'starting' || tsActionKind === 'start') {
+      titleEl.append('启动中…', h('span', 'st', ''));
+    } else if (st.busy === 'logging-in' || tsActionKind === 'login') {
       titleEl.append('登录中…', h('span', 'st', ''));
     } else if (state === 'connected') {
       titleEl.append('已连接');
@@ -4535,8 +4579,30 @@
       subParts.push(st.updateAvailable && st.latest ? fmtVer(st.version) + ' → ' + fmtVer(st.latest) : fmtVer(st.version));
     }
     var subEl = $('ts-sub');
-    subEl.textContent = subParts.join(' · ');
-    subEl.hidden = !subParts.length;
+    subEl.textContent = '';
+    if (subParts.length) {
+      subEl.appendChild(h('span', 'ts-ver', subParts.join(' · ')));
+    }
+    var isAndroid = st.platform === 'android';
+    if (st.installed && st.version) {
+      if (tsCheckBusy) {
+        subEl.appendChild(h('span', 'ts-check-msg', '检查中…'));
+      } else {
+        if (st.updateAvailable && st.latest) {
+          subEl.appendChild(h('span', 'ts-check-msg up', isAndroid ? ('有新版 ' + fmtVer(st.latest) + '（随客户端更新）') : '有新版'));
+        } else if (tsCheckState === 'latest') {
+          subEl.appendChild(h('span', 'ts-check-msg ok', '已是最新'));
+        } else if (tsCheckState === 'error') {
+          subEl.appendChild(h('span', 'ts-check-msg error', '检查失败'));
+        }
+        var chkBtn = h('button', 'ts-check-btn', '检查更新');
+        chkBtn.type = 'button';
+        chkBtn.disabled = busy || tsCheckBusy;
+        chkBtn.onclick = function () { tsCheckUpdate(false); };
+        subEl.appendChild(chkBtn);
+      }
+    }
+    subEl.hidden = !subEl.childNodes.length;
 
     var acts = $('ts-acts');
     acts.textContent = '';
@@ -4547,12 +4613,22 @@
       b.onclick = fn;
       acts.appendChild(b);
     }
+    var canDesktopUpgrade = !!(st.updateAvailable && !isAndroid);
     if (state === 'not-installed') {
       mkBtn('primary', '安装', tsDoInstall);
     } else {
-      if (st.updateAvailable) mkBtn('primary', '更新', tsDoInstall);
-      if (state === 'needs-login' || state === 'stopped' || (state === 'error' && st.installed)) {
-        mkBtn(st.updateAvailable ? '' : 'primary', '登录', tsDoLogin);
+      if (canDesktopUpgrade) {
+        mkBtn('primary', st.latest ? ('更新到 ' + fmtVer(st.latest)) : '更新', tsDoInstall);
+      }
+      if (state === 'stopped') {
+        if (!isAndroid) {
+          mkBtn(canDesktopUpgrade ? '' : 'primary', '启动', tsDoStart);
+          mkBtn('ghost', '登录', tsDoLogin);
+        } else {
+          mkBtn('primary', '登录', tsDoLogin);
+        }
+      } else if (state === 'needs-login' || (state === 'error' && st.installed)) {
+        mkBtn(canDesktopUpgrade ? '' : 'primary', '登录', tsDoLogin);
       } else if (state === 'connected') {
         mkBtn('ghost', '登出', tsDoLogout);
       }
@@ -4597,6 +4673,10 @@
       tsRender();
       render();
       tsSyncPoll();
+      if (!tsAutoChecked && tsStatus && tsStatus.installed) {
+        tsAutoChecked = true;
+        tsCheckUpdate(true);
+      }
     } catch (e) {
       // 命令失败（含权限被拒）也要显示卡片和原因，不能整卡消失
       tsStatus = { state: 'error', installed: false, error: String((e && e.message) || e) };
@@ -4604,22 +4684,76 @@
       render();
     }
   }
-  async function tsDoInstall() {
+  async function tsCheckUpdate(silent) {
+    if (!invoke) return;
+    if (!silent && tsCheckBusy) return;
+    if (!silent) {
+      tsCheckBusy = true;
+      tsCheckState = '';
+      tsCheckMsg = '';
+      tsActionErr = '';
+      tsRender();
+    }
+    try {
+      var res = await invoke('tailnet_unified_check');
+      if (tsStatus && res) {
+        if (res.latest) tsStatus.latest = res.latest;
+        tsStatus.updateAvailable = !!res.hasUpdate;
+      }
+      if (res && res.hasUpdate) {
+        tsCheckState = 'update';
+        tsCheckMsg = res.message || '';
+      } else if (!silent) {
+        tsCheckState = 'latest';
+        tsCheckMsg = '';
+      }
+    } catch (e) {
+      if (!silent) {
+        tsCheckState = 'error';
+        tsCheckMsg = errText(e);
+        tsActionErr = '检查更新失败：' + tsCheckMsg;
+      }
+    } finally {
+      if (!silent) tsCheckBusy = false;
+      tsRender();
+    }
+  }
+  async function tsDoStart() {
     if (tsActionBusy) return;
-    tsActionBusy = true; tsActionErr = '';
+    tsActionBusy = true; tsActionKind = 'start'; tsActionErr = '';
     tsRender();
     try {
-      await invoke('tailnet_unified_install');
+      await invoke('tailnet_unified_start');
     } catch (e) {
-      tsActionErr = errText(e);
+      tsActionErr = '启动失败：' + errText(e);
     } finally {
-      tsActionBusy = false;
+      tsActionBusy = false; tsActionKind = '';
+      await tsRefresh();
+    }
+  }
+  async function tsDoInstall() {
+    if (tsActionBusy) return;
+    var isUpgrade = !!(tsStatus && tsStatus.installed);
+    tsActionBusy = true; tsActionKind = 'install'; tsActionErr = '';
+    tsRender();
+    try {
+      var res = await invoke('tailnet_unified_install');
+      if (res && res.alreadyBundled && res.message) {
+        tsActionErr = res.message;
+      } else {
+        tsCheckState = 'latest';
+        tsCheckMsg = '';
+      }
+    } catch (e) {
+      tsActionErr = (isUpgrade ? '更新失败：' : '安装失败：') + errText(e);
+    } finally {
+      tsActionBusy = false; tsActionKind = '';
       await tsRefresh();
     }
   }
   async function tsDoLogin() {
     if (tsActionBusy) return;
-    tsActionBusy = true; tsActionErr = '';
+    tsActionBusy = true; tsActionKind = 'login'; tsActionErr = '';
     tsRender();
     try {
       var res = await invoke('tailnet_unified_login');
@@ -4628,13 +4762,13 @@
     } catch (e) {
       tsActionErr = errText(e);
     } finally {
-      tsActionBusy = false;
+      tsActionBusy = false; tsActionKind = '';
       await tsRefresh();
     }
   }
   async function tsDoLogout() {
     if (tsActionBusy) return;
-    tsActionBusy = true; tsActionErr = '';
+    tsActionBusy = true; tsActionKind = 'logout'; tsActionErr = '';
     tsRender();
     try {
       await invoke('tailnet_unified_logout');
@@ -4645,7 +4779,7 @@
     } catch (e) {
       tsActionErr = errText(e);
     } finally {
-      tsActionBusy = false;
+      tsActionBusy = false; tsActionKind = '';
       await tsRefresh();
     }
   }

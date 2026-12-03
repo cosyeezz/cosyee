@@ -3,7 +3,7 @@
 //
 // 判定顺序：离线 → key 过期 → 已直连（局域网 / 公网）→ 对端中继 → 闲置未测 → 本机的重复节点 →
 // 对端没有公网候选 → 对端候选是代理出口 → 同公网出口对照 → 同机实例出口对照 → 本机 UDP 被代理接管 → 其他。
-import type { NetDiagnosis, NetPeerPath, NetSelfInfo } from '@cosyee/shared';
+import type { NetDiagnosis, NetPeerPath, NetProbeKind, NetSelfInfo } from '@cosyee/shared';
 
 export type AddrClass = 'skip' | 'private' | 'cgnat' | 'public' | 'v6' | 'v6-public';
 
@@ -52,10 +52,27 @@ export interface DiagnoseInput {
   proxyExits: string[];
   /** 本机正在运行的代理软件进程 */
   proxyProcs: string[];
+  /** 正在做 disco ping 的 peer id */
+  optimizing?: string[];
   now?: number;
 }
 
 const LOCAL_FIX = '点「交给模型修复」，由模型按工具包 tailnet 子技能检查并修改本机代理配置';
+
+const PROBE_LABEL: Record<NetProbeKind, string> = {
+  direct: '直连',
+  'peer-relay': '对端中继',
+  derp: 'DERP 中继',
+  timeout: '探测超时',
+};
+
+function formatAgo(ts: number, now: number): string {
+  const diff = Math.max(0, now - ts);
+  if (diff < 60_000) return '刚刚';
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`;
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`;
+  return `${Math.floor(diff / 86_400_000)} 天前`;
+}
 
 export function diagnosePeer(p: NetPeerPath, inp: DiagnoseInput): NetDiagnosis {
   const now = inp.now ?? Date.now();
@@ -100,6 +117,28 @@ export function diagnosePeer(p: NetPeerPath, inp: DiagnoseInput): NetDiagnosis {
     };
   }
   if (p.path === 'idle') {
+    const probing = inp.optimizing?.includes(p.id) ?? false;
+    if (p.lastProbe) {
+      const ago = formatAgo(p.lastProbe.at, now);
+      const kind = PROBE_LABEL[p.lastProbe.path];
+      const ep = p.lastProbe.endpoint ? `${p.lastProbe.endpoint}，` : '';
+      return {
+        verdict: 'idle',
+        title: `闲置 · 上次${kind}（${ago}）`,
+        detail: `最近没有流量，当前路径未建立；上次探测为${kind}（${ep}${ago}）${probing ? '，正在后台重新探测' : ''}`,
+        advice: ['点「优化」立即重新探测一次'],
+        scope: 'none',
+      };
+    }
+    if (probing) {
+      return {
+        verdict: 'idle',
+        title: '闲置 · 探测中…',
+        detail: '最近没有流量，正在后台主动探测路径',
+        advice: ['稍等几秒自动更新，也可以点「优化」手动复测'],
+        scope: 'none',
+      };
+    }
     return {
       verdict: 'idle',
       title: '闲置未测',

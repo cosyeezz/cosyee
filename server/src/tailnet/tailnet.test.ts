@@ -88,7 +88,18 @@ describe('diagnosePeer', () => {
     expect(diagnosePeer(peer({ id: 'c', path: 'direct', curAddr: '192.168.3.3:41641' }), inp([])).verdict).toBe('direct_lan');
     expect(diagnosePeer(home, inp([])).verdict).toBe('direct_wan');
     expect(diagnosePeer(peer({ id: 'd', path: 'peer-relay', peerRelay: 'x' }), inp([])).verdict).toBe('peer_relay');
-    expect(diagnosePeer(peer({ id: 'e', path: 'idle' }), inp([])).verdict).toBe('idle');
+    const e = peer({ id: 'e', path: 'idle' });
+    expect(diagnosePeer(e, inp([])).verdict).toBe('idle');
+    expect(diagnosePeer(e, inp([])).title).toBe('闲置未测');
+    expect(diagnosePeer(e, inp([], { optimizing: ['e'] })).title).toBe('闲置 · 探测中…');
+    const nowMs = Date.parse('2026-12-02T00:00:00Z');
+    const eWithLast = diagnosePeer(
+      peer({ id: 'e', path: 'idle', lastProbe: { path: 'direct', endpoint: '183.15.4.230:41641', at: nowMs - 15 * 60_000 } }),
+      inp([]),
+    );
+    expect(eWithLast.verdict).toBe('idle');
+    expect(eWithLast.title).toBe('闲置 · 上次直连（15 分钟前）');
+    expect(eWithLast.detail).toContain('183.15.4.230:41641');
   });
 
   it('内网候选和本机相同 → duplicate；.1 网桥不算', () => {
@@ -172,29 +183,126 @@ describe('NetworkService', () => {
     expect(svc.proxyExits).toEqual(['1.1.1.1']);
   });
 
-  it('巡检：只 ping DERP 节点，连续 3 轮中继标持续中继，直连后清零', async () => {
+  it('巡检：探测 DERP 与 idle 节点（跳过离线/过期/直连/无 IP），连续 3 轮中继标持续中继，直连后清零', async () => {
     let path_: NetPeerPath['path'] = 'derp';
     const peers = () => [
       peer({ id: 'r', ip: '100.64.1.9', path: path_, endpoints: ['8.8.4.4:1'] }),
+      peer({ id: 'idle1', ip: '100.64.1.6', path: 'idle' }),
+      peer({ id: 'exp', ip: '100.64.1.5', path: 'idle', expired: true }),
+      peer({ id: 'noip', ip: '', path: 'idle' }),
       peer({ id: 'ok', ip: '100.64.1.8', path: 'direct', curAddr: '1.2.3.4:1' }),
       peer({ id: 'old', ip: '100.64.1.7', online: false }),
     ];
     let res = derp;
-    const { svc, pinged } = make(() => ({ self, peers: peers() }), () => res);
+    const { svc, pinged } = make(() => ({ self, peers: peers() }), (ip) =>
+      ip === '100.64.1.6' ? { kind: 'direct', via: '5.6.7.8:41641', latencyMs: 11, tail: '' } : res,
+    );
     for (let i = 0; i < 3; i++) await svc.tick();
-    expect(pinged).toEqual(['100.64.1.9', '100.64.1.9', '100.64.1.9']);
+    expect(pinged.filter((ip) => ip === '100.64.1.9')).toHaveLength(3);
+    expect(pinged.filter((ip) => ip === '100.64.1.6')).toHaveLength(3);
+    expect(pinged).not.toContain('100.64.1.5');
+    expect(pinged).not.toContain('100.64.1.8');
+    expect(pinged).not.toContain('100.64.1.7');
     let st = await svc.status();
     const r = st.peers.find((p) => p.id === 'r')!;
     expect(r.relayRounds).toBe(3);
     expect(r.diagnosis.persistent).toBe(true);
+    expect(st.peers.find((p) => p.id === 'idle1')).toMatchObject({ path: 'direct', curAddr: '5.6.7.8:41641' });
     expect(st.watchedAt).toBe(now);
     res = { kind: 'direct', via: '8.8.4.4:1', latencyMs: 9, tail: '' };
     await svc.tick();
     st = await svc.status();
     expect(st.peers.find((p) => p.id === 'r')!.relayRounds).toBe(0);
     path_ = 'direct';
+    const before = pinged.length;
     await svc.tick();
-    expect(pinged).toHaveLength(4);
+    // 只再探测 idle1，不再探测已直连的 r
+    expect(pinged.slice(before)).toEqual(['100.64.1.6']);
+  });
+
+  it('status() 对无新鲜结果的 idle 节点后台触发探测，不阻塞返回，单飞 + 最小间隔去重', async () => {
+    const peers = [peer({ id: 'idle1', ip: '100.64.1.1', path: 'idle' })];
+    let resolvePing!: (r: PingResult) => void;
+    let rejectNext = false;
+    const pinged: string[] = [];
+    const svc = new NetworkService({
+      dataHome: tmp, skillPath: '/x/tailnet/SKILL.md', now: () => now,
+      collect: async () => ({ self, peers }),
+      ping: async (ip) => {
+        pinged.push(ip);
+        if (rejectNext) throw new Error('ping failed');
+        return new Promise<PingResult>((r) => { resolvePing = r; });
+      },
+      proxyProcs: async () => [],
+    });
+
+    // 首次 status 立即返回，且后台探测已启动
+    const st1 = await svc.status();
+    expect(pinged).toEqual(['100.64.1.1']);
+    expect(st1.optimizing).toEqual(['idle1']);
+    expect(st1.peers[0]).toMatchObject({ path: 'idle', diagnosis: { title: '闲置 · 探测中…' } });
+
+    // 探测进行中再次 status：单飞去重，不重复 ping
+    await svc.status();
+    expect(pinged).toEqual(['100.64.1.1']);
+
+    // 后台探测完成后：status 用新鲜结果覆盖，不再触发后台探测
+    resolvePing({ kind: 'direct', via: '5.6.7.8:41641', latencyMs: 12, tail: '' });
+    await Promise.resolve();
+    await Promise.resolve();
+    const st2 = await svc.status();
+    expect(st2.optimizing).toEqual([]);
+    expect(st2.peers[0]).toMatchObject({ path: 'direct', curAddr: '5.6.7.8:41641' });
+    expect(pinged).toEqual(['100.64.1.1']);
+
+    // 超过 10 分钟后再次触发，若失败则在 2 分钟最小间隔内不重复触发
+    now += 11 * 60_000;
+    rejectNext = true;
+    await svc.status();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(pinged).toHaveLength(2);
+
+    now += 60_000; // 仅过 1 分钟：被最小间隔拦截
+    await svc.status();
+    expect(pinged).toHaveLength(2);
+
+    now += 60_000; // 满 2 分钟：允许再次触发
+    await svc.status();
+    expect(pinged).toHaveLength(3);
+  });
+
+  it('探测结果持久化到 probes.json，重启后加载；10 分钟内覆盖 idle，超过 10 分钟作为 lastProbe', async () => {
+    const peers = [peer({ id: 'idle1', ip: '100.64.1.1', path: 'idle' })];
+    const t0 = now;
+    const { svc: svc1 } = make(() => ({ self, peers }), () => ({ kind: 'direct', via: '5.6.7.8:41641', latencyMs: 18, tail: '' }));
+    await svc1.tick();
+    const probesFile = path.join(tmp, 'tailnet', 'probes.json');
+    expect(JSON.parse(fs.readFileSync(probesFile, 'utf8'))).toMatchObject({
+      idle1: { path: 'direct', endpoint: '5.6.7.8:41641', at: t0 },
+    });
+
+    // 重启（新建实例），5 分钟后：仍在 10 分钟内，直接覆盖路径且不触发后台探测
+    now = t0 + 5 * 60_000;
+    const { svc: svc2, pinged: pinged2 } = make(() => ({ self, peers }), () => derp);
+    const stFresh = await svc2.status();
+    expect(stFresh.peers[0]).toMatchObject({
+      path: 'direct',
+      curAddr: '5.6.7.8:41641',
+      lastProbe: { path: 'direct', endpoint: '5.6.7.8:41641', at: t0 },
+    });
+    expect(pinged2).toEqual([]);
+
+    // 重启（新建实例），15 分钟后：超过 10 分钟，不再覆盖 path，但带 lastProbe 且诊断显示上次直连
+    now = t0 + 15 * 60_000;
+    const { svc: svc3 } = make(() => ({ self, peers }), () => derp);
+    const stStale = await svc3.status();
+    expect(stStale.peers[0]).toMatchObject({
+      path: 'idle',
+      lastProbe: { path: 'direct', endpoint: '5.6.7.8:41641', at: t0 },
+      diagnosis: { verdict: 'idle', title: '闲置 · 上次直连（15 分钟前）' },
+    });
+    expect(stStale.peers[0]!.diagnosis.detail).toContain('5.6.7.8:41641');
   });
 
   it('optimize：不传 peer 时探测所有在线未直连未过期的节点；闲置节点用探测结果覆盖路径', async () => {

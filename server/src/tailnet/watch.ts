@@ -1,16 +1,22 @@
 // 「网络」页的服务端：采集 + 诊断 + 后台巡检 + 手动优化（disco ping 触发打洞）。
-// 巡检每 10 分钟一轮：对在线、最近有流量却走 DERP 的 peer 做一轮 tailscale ping --c 10；
+// 巡检每 10 分钟一轮：对在线、未过期且走 DERP 或闲置的 peer 做一轮 tailscale ping --c 10；
 // 连续 3 轮仍是中继的标「持续中继」。结果只给「网络」页看，不写进 evolve 问题列表。
-// 设置（已知代理出口）存 <dataHome>/tailnet/network.json。
+// 设置（已知代理出口）存 <dataHome>/tailnet/network.json，最近一次探测结果存 <dataHome>/tailnet/probes.json。
 import fs from 'node:fs';
 import path from 'node:path';
-import type { NetPeerPath, NetworkFixPrompt, NetworkStatus } from '@cosyee/shared';
+import type { NetLastProbe, NetPeerPath, NetProbeKind, NetworkFixPrompt, NetworkStatus } from '@cosyee/shared';
 import { pingPeer, tailscaleCli, type PingResult } from './cli.js';
 import { diagnoseAll } from './diagnose.js';
 import { collectPaths, detectProxyProcs, type Collected } from './paths.js';
 
 export const WATCH_INTERVAL_MS = 10 * 60_000;
+export const IDLE_PROBE_MIN_INTERVAL_MS = 2 * 60_000;
 const PING_CONCURRENCY = 4;
+const VALID_PROBE_KINDS = new Set<NetProbeKind>(['direct', 'derp', 'peer-relay', 'timeout']);
+
+function isExpired(p: NetPeerPath, now: number): boolean {
+  return p.expired || (p.keyExpiry !== null && Date.parse(p.keyExpiry) < now);
+}
 
 export interface NetworkSettings {
   proxyExits: string[];
@@ -44,8 +50,10 @@ export function normalizeExits(v: unknown): string[] {
 
 export class NetworkService {
   private readonly file: string;
+  private readonly probesFile: string;
   private readonly now: () => number;
   private readonly probes = new Map<string, NonNullable<NetPeerPath['probe']>>();
+  private readonly lastProbeAttempt = new Map<string, number>();
   private readonly relayRounds = new Map<string, number>();
   private readonly optimizing = new Set<string>();
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -56,8 +64,41 @@ export class NetworkService {
 
   constructor(private readonly opts: NetworkServiceOptions) {
     this.file = path.join(opts.dataHome, 'tailnet', 'network.json');
+    this.probesFile = path.join(opts.dataHome, 'tailnet', 'probes.json');
     this.now = opts.now ?? Date.now;
     this.settings = this.load();
+    this.loadProbes();
+  }
+
+  private loadProbes(): void {
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.probesFile, 'utf8')) as Record<string, unknown>;
+      if (!raw || typeof raw !== 'object') return;
+      for (const [id, entry] of Object.entries(raw)) {
+        if (!entry || typeof entry !== 'object') continue;
+        const e = entry as { path?: unknown; endpoint?: unknown; at?: unknown; latencyMs?: unknown };
+        if (typeof e.path !== 'string' || !VALID_PROBE_KINDS.has(e.path as NetProbeKind)) continue;
+        if (typeof e.at !== 'number' || !Number.isFinite(e.at)) continue;
+        const via = typeof e.endpoint === 'string' ? e.endpoint : '';
+        const latencyMs = typeof e.latencyMs === 'number' && Number.isFinite(e.latencyMs) ? e.latencyMs : null;
+        this.probes.set(id, { at: e.at, kind: e.path as NetProbeKind, via, latencyMs });
+      }
+    } catch {
+      /* 尚无探测缓存或文件损坏：从空开始 */
+    }
+  }
+
+  private saveProbes(): void {
+    try {
+      const out: Record<string, NetLastProbe & { latencyMs: number | null }> = {};
+      for (const [id, p] of this.probes) {
+        out[id] = { path: p.kind, endpoint: p.via, at: p.at, latencyMs: p.latencyMs };
+      }
+      fs.mkdirSync(path.dirname(this.probesFile), { recursive: true });
+      fs.writeFileSync(this.probesFile, JSON.stringify(out, null, 2) + '\n');
+    } catch {
+      /* 写入失败不影响运行 */
+    }
   }
 
   private load(): NetworkSettings {
@@ -107,12 +148,17 @@ export class NetworkService {
     return (this.opts.collect ?? collectPaths)();
   }
 
-  private overlay(c: Collected): Collected {
+  private overlay(c: Collected, now: number): Collected {
     const peers = c.peers.map((p) => {
       const probe = this.probes.get(p.id);
-      const q: NetPeerPath = { ...p, relayRounds: this.relayRounds.get(p.id) ?? 0, ...(probe ? { probe } : {}) };
-      // 闲置节点的 status 没有路径信息，ping 过就用 ping 的结果
-      if (q.path === 'idle' && probe && this.now() - probe.at < WATCH_INTERVAL_MS) {
+      const lastProbe: NetLastProbe | undefined = probe ? { path: probe.kind, endpoint: probe.via, at: probe.at } : undefined;
+      const q: NetPeerPath = {
+        ...p,
+        relayRounds: this.relayRounds.get(p.id) ?? 0,
+        ...(probe ? { probe, lastProbe } : {}),
+      };
+      // 闲置节点的 status 没有路径信息：10 分钟内的新鲜探测覆盖当前路径；超过 10 分钟只保留 lastProbe
+      if (q.path === 'idle' && probe && now - probe.at < WATCH_INTERVAL_MS) {
         if (probe.kind === 'direct') {
           q.path = 'direct';
           q.curAddr = probe.via;
@@ -128,32 +174,70 @@ export class NetworkService {
     return { ...c, peers };
   }
 
+  /** 对没有新鲜探测结果的在线闲置节点发起后台探测（单飞 + 最小间隔去重，不阻塞 status） */
+  private triggerIdleProbes(peers: NetPeerPath[], now: number): void {
+    const list = peers.filter((p) => {
+      if (!p.online || isExpired(p, now) || !p.ip || p.path !== 'idle') return false;
+      if (this.optimizing.has(p.id)) return false;
+      const probe = this.probes.get(p.id);
+      if (probe && now - probe.at < WATCH_INTERVAL_MS) return false;
+      const lastTry = this.lastProbeAttempt.get(p.id);
+      if (lastTry !== undefined && now - lastTry < IDLE_PROBE_MIN_INTERVAL_MS) return false;
+      return true;
+    });
+    if (list.length === 0) return;
+    for (const p of list) this.lastProbeAttempt.set(p.id, now);
+    void this.probeAll(list);
+  }
+
   async status(): Promise<NetworkStatus> {
-    const base = {
+    let raw: Collected;
+    try {
+      raw = await this.collect();
+    } catch (e) {
+      return {
+        cli: tailscaleCli(),
+        at: this.now(),
+        watchedAt: this.watchedAt,
+        watching: this.watching,
+        optimizing: [...this.optimizing],
+        proxyExits: this.proxyExits,
+        available: false,
+        reason: e instanceof Error ? e.message : String(e),
+        self: null,
+        peers: [],
+        proxyProcs: [],
+      };
+    }
+    const now = this.now();
+    const c = this.overlay(raw, now);
+    this.triggerIdleProbes(raw.peers, now);
+    const optimizing = [...this.optimizing];
+    const proxyExits = this.proxyExits;
+    const proxyProcs = await (this.opts.proxyProcs ?? detectProxyProcs)();
+    const peers = diagnoseAll({ self: c.self, peers: c.peers, proxyExits, proxyProcs, optimizing, now });
+    return {
       cli: tailscaleCli(),
-      at: this.now(),
+      at: now,
       watchedAt: this.watchedAt,
       watching: this.watching,
-      optimizing: [...this.optimizing],
-      proxyExits: this.proxyExits,
+      optimizing,
+      proxyExits,
+      available: true,
+      self: c.self,
+      peers,
+      proxyProcs,
     };
-    let c: Collected;
-    try {
-      c = this.overlay(await this.collect());
-    } catch (e) {
-      return { ...base, available: false, reason: e instanceof Error ? e.message : String(e), self: null, peers: [], proxyProcs: [] };
-    }
-    const proxyProcs = await (this.opts.proxyProcs ?? detectProxyProcs)();
-    const peers = diagnoseAll({ self: c.self, peers: c.peers, proxyExits: base.proxyExits, proxyProcs, now: this.now() });
-    return { ...base, available: true, self: c.self, peers, proxyProcs };
   }
 
   private async probe(p: NetPeerPath): Promise<PingResult | null> {
     if (this.optimizing.has(p.id)) return null;
     this.optimizing.add(p.id);
+    this.lastProbeAttempt.set(p.id, this.now());
     try {
       const r = await (this.opts.ping ?? pingPeer)(p.ip, 10);
       this.probes.set(p.id, { at: this.now(), kind: r.kind, via: r.via, latencyMs: r.latencyMs });
+      this.saveProbes();
       return r;
     } catch {
       return null;
@@ -181,8 +265,7 @@ export class NetworkService {
     const now = this.now();
     const list = c.peers.filter((p) => {
       if (peer) return p.id === peer || p.name === peer || p.dns === peer;
-      const expired = p.expired || (p.keyExpiry !== null && Date.parse(p.keyExpiry) < now);
-      return p.online && !expired && p.path !== 'direct' && !!p.ip;
+      return p.online && !isExpired(p, now) && p.path !== 'direct' && !!p.ip;
     });
     if (peer && list.length === 0) throw new Error(`找不到节点：${peer}`);
     await this.probeAll(list);
@@ -195,11 +278,12 @@ export class NetworkService {
     this.ticking = true;
     try {
       const c = await this.collect();
-      const relayed = c.peers.filter((p) => p.online && p.path === 'derp' && !p.expired && !!p.ip);
-      const results = await this.probeAll(relayed);
-      const relayedIds = new Set(relayed.map((p) => p.id));
+      const now = this.now();
+      const targets = c.peers.filter((p) => p.online && !isExpired(p, now) && !!p.ip && (p.path === 'derp' || p.path === 'idle'));
+      const results = await this.probeAll(targets);
+      const targetIds = new Set(targets.map((p) => p.id));
       for (const p of c.peers) {
-        if (!relayedIds.has(p.id)) {
+        if (!targetIds.has(p.id)) {
           if (p.path === 'direct' || p.path === 'peer-relay' || !p.online) this.relayRounds.delete(p.id);
           continue;
         }

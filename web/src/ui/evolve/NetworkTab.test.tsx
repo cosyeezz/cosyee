@@ -83,4 +83,30 @@ describe('NetworkTab', () => {
     await flush();
     expect(host!.textContent).toContain('本机 Tailscale 没有登录');
   });
+
+  it('闲置节点有上次探测时显示上次结果与端点；无记录且探测中显示探测中', async () => {
+    const idleStatus: NetworkStatus = {
+      ...status,
+      optimizing: ['idle2'],
+      peers: [
+        {
+          ...base, id: 'idle1', name: 'mac-mini', dns: 'mac-mini.ts.net', ip: '100.64.0.4', path: 'idle',
+          lastProbe: { path: 'direct', endpoint: '183.15.4.230:41641', at: Date.parse('2026-12-02T00:00:00Z') },
+          diagnosis: { verdict: 'idle', title: '闲置 · 上次直连（15 分钟前）', detail: '上次探测为直连', advice: [], scope: 'none' },
+        },
+        {
+          ...base, id: 'idle2', name: 'nas', dns: 'nas.ts.net', ip: '100.64.0.5', path: 'idle',
+          diagnosis: { verdict: 'idle', title: '闲置 · 探测中…', detail: '正在后台探测', advice: [], scope: 'none' },
+        },
+      ],
+    };
+    stub(() => idleStatus);
+    mount(<NetworkTab active kick={0} onNotice={vi.fn()} onFix={vi.fn()} />);
+    await flush();
+    const text = host!.textContent!;
+    expect(text).toContain('上次 183.15.4.230:41641');
+    expect(text).toContain('闲置 · 上次直连（15 分钟前）');
+    expect(text).toContain('闲置 · 探测中…');
+    expect(text).not.toContain('闲置未测');
+  });
 });
