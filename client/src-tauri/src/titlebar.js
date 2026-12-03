@@ -225,7 +225,7 @@
     github: '<path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 3.5c-.3 1.15-.3 2.35 0 3.5A5.4 5.4 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4"/><path d="M9 18c-4.51 2-5-2-7-2"/>',
     twofa: '<path d="M12 3.2 5.2 6v5.2c0 4.5 2.9 7.8 6.8 9.3 3.9-1.5 6.8-4.8 6.8-9.3V6z"/><circle cx="12" cy="10" r="2"/><path d="M12 12v4.2M12 14.5h1.8"/>',
     checkin: '<rect x="3.75" y="5.25" width="16.5" height="15" rx="2.7"/><path d="M8.25 3.15v3.75M15.75 3.15v3.75M3.75 10.5h16.5"/><path d="M8.7 15.3l2.25 2.25 4.35-4.5"/>',
-    tailnet: '<circle cx="12" cy="5.4" r="2.4"/><circle cx="5.4" cy="18" r="2.4"/><circle cx="18.6" cy="18" r="2.4"/><path d="M10.8 7.5l-4.2 8.25M13.2 7.5l4.2 8.25M7.8 18h8.4"/>',
+    tailnet: '<g fill="currentColor" stroke="none"><circle cx="4.5" cy="4.5" r="2.78" fill-opacity=".32"/><circle cx="12" cy="4.5" r="2.78" fill-opacity=".32"/><circle cx="19.5" cy="4.5" r="2.78" fill-opacity=".32"/><circle cx="4.5" cy="12" r="2.78" fill-opacity="1"/><circle cx="12" cy="12" r="2.78" fill-opacity="1"/><circle cx="19.5" cy="12" r="2.78" fill-opacity="1"/><circle cx="4.5" cy="19.5" r="2.78" fill-opacity=".32"/><circle cx="12" cy="19.5" r="2.78" fill-opacity="1"/><circle cx="19.5" cy="19.5" r="2.78" fill-opacity=".32"/></g>',
     transfer: '<path d="M7.5 19.5v-15M3.9 8.1 7.5 4.5l3.6 3.6"/><path d="M16.5 4.5v15M12.9 15.9l3.6 3.6 3.6-3.6"/>',
     toolbox: '<rect x="3.3" y="7.8" width="17.4" height="12" rx="2.4"/><path d="M9 7.8V5.7a1.5 1.5 0 0 1 1.5-1.5h3a1.5 1.5 0 0 1 1.5 1.5v2.1"/><path d="M3.3 12.9h6.6M14.1 12.9h6.6"/><rect x="9.9" y="11.4" width="4.2" height="3" rx=".9"/>'
   };

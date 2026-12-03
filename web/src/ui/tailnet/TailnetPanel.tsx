@@ -44,7 +44,35 @@ export interface TailnetPanelProps {
   defaultCredFormOpen?: boolean;
 }
 
-export type TailnetFilter = 'all' | 'off' | 'up' | 'exp';
+export type TailnetFilter = 'all' | 'off' | 'up' | 'exp' | 'stale';
+
+type BatchDeleteState = {
+  devices: { id: string; name: string; ip: string }[];
+  phase: 'ask' | 'run' | 'done';
+  status: Record<string, 'wait' | 'ok' | 'fail'>;
+  errors: Record<string, string>;
+};
+
+function Check({ on, part, dis }: { on?: boolean; part?: boolean; dis?: boolean }) {
+  return (
+    <span className={`cz-tn-ck${on ? ' is-on' : ''}${part ? ' is-part' : ''}${dis ? ' is-dis' : ''}`} aria-hidden="true">
+      {!part && (
+        <svg
+          width="10"
+          height="10"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2.4"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        >
+          <path d="M3.5 8.5l3 3 6-7" />
+        </svg>
+      )}
+    </span>
+  );
+}
 
 const HOSTNAME_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
 const DAY = 86_400_000;
@@ -78,6 +106,7 @@ export function filterDevices(devices: TailnetDevice[], filter: TailnetFilter, n
   if (filter === 'all') return devices;
   if (filter === 'off') return devices.filter((d) => !d.online);
   if (filter === 'up') return devices.filter((d) => d.updateAvailable === true);
+  if (filter === 'stale') return staleDevices(devices, PRUNE_DAYS, now);
   return devices.filter((d) => isDeviceExpiring(d, now));
 }
 
@@ -137,7 +166,12 @@ export default function TailnetPanel({
   const [filter, setFilter] = useState<TailnetFilter>('all');
   const [menuId, setMenuId] = useState<string | null>(null);
   const [renaming, setRenaming] = useState<{ id: string; value: string } | null>(null);
-  const [confirmDelete, setConfirmDelete] = useState<TailnetDevice | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [picking, setPicking] = useState(false);
+  const [sel, setSel] = useState<Set<string>>(() => new Set());
+  const [batch, setBatch] = useState<BatchDeleteState | null>(null);
+  const cancelDeleteRef = useRef<HTMLButtonElement>(null);
+  const batchFocusRef = useRef<HTMLButtonElement>(null);
 
   // OAuth 凭据表单（未配置时默认收起为一行入口，或由 defaultCredFormOpen 展开；已配置时可更换/清除）
   const [credFormOpen, setCredFormOpen] = useState(defaultCredFormOpen);
@@ -256,6 +290,23 @@ export default function TailnetPanel({
   }, [inline, open]);
 
   useEffect(() => {
+    if (confirmDeleteId) {
+      cancelDeleteRef.current?.focus({ preventScroll: true });
+    }
+  }, [confirmDeleteId]);
+
+  useEffect(() => {
+    if (batch && (batch.phase === 'ask' || batch.phase === 'done')) {
+      batchFocusRef.current?.focus({ preventScroll: true });
+    }
+  }, [batch?.phase]);
+
+  const exitPick = useCallback(() => {
+    setPicking(false);
+    setSel(new Set());
+  }, []);
+
+  useEffect(() => {
     if (!open && !inline) return;
     const onDown = (e: MouseEvent) => {
       const t = e.target as HTMLElement | null;
@@ -271,12 +322,23 @@ export default function TailnetPanel({
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       e.preventDefault();
-      if (confirmDelete) setConfirmDelete(null);
-      else if (menuId) setMenuId(null);
-      else if (renaming) setRenaming(null);
-      else if (addOpen) setAddOpen(false);
-      else if (credManageOpen) setCredManageOpen(false);
-      else if (!inline) onClose();
+      if (batch) {
+        if (batch.phase !== 'run') setBatch(null);
+      } else if (confirmDeleteId) {
+        if (busy !== 'delete') setConfirmDeleteId(null);
+      } else if (menuId) {
+        setMenuId(null);
+      } else if (renaming) {
+        setRenaming(null);
+      } else if (addOpen) {
+        setAddOpen(false);
+      } else if (credManageOpen) {
+        setCredManageOpen(false);
+      } else if (picking) {
+        exitPick();
+      } else if (!inline) {
+        onClose();
+      }
     };
     document.addEventListener('mousedown', onDown);
     document.addEventListener('keydown', onKey);
@@ -284,7 +346,7 @@ export default function TailnetPanel({
       document.removeEventListener('mousedown', onDown);
       document.removeEventListener('keydown', onKey);
     };
-  }, [open, inline, onClose, confirmDelete, menuId, renaming, addOpen, credManageOpen]);
+  }, [open, inline, onClose, batch, confirmDeleteId, busy, menuId, renaming, addOpen, credManageOpen, picking, exitPick]);
 
   const run = useCallback(async (key: string, fn: () => Promise<string | void>, after?: () => Promise<void>) => {
     setBusy(key);
@@ -321,6 +383,39 @@ export default function TailnetPanel({
   );
   const filtered = useMemo(() => filterDevices(devices, filter, now), [devices, filter, now]);
   const stale = useMemo(() => staleDevices(devices, PRUNE_DAYS, now), [devices, now]);
+  const pickable = useMemo(() => filtered.filter((d) => !d.self), [filtered]);
+  const selInView = useMemo(() => pickable.filter((d) => sel.has(d.id)).length, [pickable, sel]);
+  const selected = useMemo(() => devices.filter((d) => sel.has(d.id)), [devices, sel]);
+  const allNoExpiry = selected.length > 0 && selected.every((d) => d.keyExpiryDisabled === true);
+
+  const toggleSel = (id: string) => {
+    setSel((s) => {
+      const n = new Set(s);
+      if (n.has(id)) n.delete(id);
+      else n.add(id);
+      return n;
+    });
+  };
+
+  const toggleAll = () => {
+    setSel((s) => {
+      const n = new Set(s);
+      if (selInView === pickable.length) pickable.forEach((d) => n.delete(d.id));
+      else pickable.forEach((d) => n.add(d.id));
+      return n;
+    });
+  };
+
+  const pickStale = () => {
+    setFilter('stale');
+    setPicking(true);
+    setConfirmDeleteId(null);
+    setMenuId(null);
+    setRenaming(null);
+    setAddOpen(false);
+    setCredManageOpen(false);
+    setSel(new Set(stale.map((d) => d.id)));
+  };
 
   const saveCred = (e: React.FormEvent) => {
     e.preventDefault();
@@ -360,6 +455,9 @@ export default function TailnetPanel({
         setCredManageOpen(false);
         setAddOpen(false);
         setAuthKey(null);
+        exitPick();
+        setConfirmDeleteId(null);
+        setBatch(null);
         return '已清除 OAuth 凭据';
       },
       () => load(true),
@@ -403,27 +501,89 @@ export default function TailnetPanel({
       'delete',
       async () => {
         await client.tailnetDeleteDevice(device.id);
-        setConfirmDelete(null);
+        setConfirmDeleteId(null);
         return `已删除 ${device.name}`;
       },
       () => load(true),
     );
   };
 
-  const doPrune = () => {
+  const batchCopyIps = () => {
+    const ips = selected.map((d) => d.addresses[0]).filter((x): x is string => Boolean(x));
+    if (ips.length === 0) {
+      setError('所选设备没有可复制的 IP');
+      return;
+    }
+    void copyText(ips.join('\n')).then((ok) => {
+      if (ok) setToast(`已复制 ${ips.length} 个 IP`);
+      else setError('复制 IP 失败');
+    });
+  };
+
+  const batchExpiry = () => {
+    const targets = selected;
+    if (targets.length === 0) return;
+    const nextDisabled = !allNoExpiry;
     void run(
-      'prune',
+      'batch-expiry',
       async () => {
-        const r = await client.tailnetPruneDevices(PRUNE_DAYS);
-        if (r.failed.length > 0) {
-          const detail = r.failed.map((f) => `${f.name}：${f.error}`).join('；');
-          throw new Error(`已清理 ${r.deleted.length} 台，${r.failed.length} 台失败（${detail}）`);
+        const failed: string[] = [];
+        for (const d of targets) {
+          try {
+            await client.tailnetSetKeyExpiry(d.id, nextDisabled);
+          } catch (e) {
+            failed.push(`${d.name}：${errText(e)}`);
+          }
         }
-        if (r.deleted.length === 0) return `没有离线超过 ${PRUNE_DAYS} 天的设备`;
-        return `已清理 ${r.deleted.length} 台离线设备`;
+        if (failed.length > 0) {
+          await load(true);
+          throw new Error(`${failed.length} 台失败（${failed.join('；')}）`);
+        }
+        return `${nextDisabled ? '已关闭' : '已恢复'} ${targets.length} 台的密钥过期`;
       },
       () => load(true),
     );
+  };
+
+  const openBatchDelete = () => {
+    if (selected.length === 0) return;
+    setBatch({
+      devices: selected.map((d) => ({ id: d.id, name: d.name, ip: d.addresses[0] ?? '' })),
+      phase: 'ask',
+      status: Object.fromEntries(selected.map((d) => [d.id, 'wait' as const])),
+      errors: {},
+    });
+  };
+
+  const runBatchDelete = async () => {
+    if (!batch || batch.phase !== 'ask') return;
+    const targets = batch.devices;
+    setBatch((b) => (b ? { ...b, phase: 'run' } : null));
+    const failedIds: string[] = [];
+    let okCount = 0;
+    for (const d of targets) {
+      try {
+        await client.tailnetDeleteDevice(d.id);
+        okCount += 1;
+        setBatch((b) => (b ? { ...b, status: { ...b.status, [d.id]: 'ok' } } : null));
+      } catch (e) {
+        const msg = errText(e);
+        failedIds.push(d.id);
+        setBatch((b) =>
+          b ? { ...b, status: { ...b.status, [d.id]: 'fail' }, errors: { ...b.errors, [d.id]: msg } } : null,
+        );
+      }
+    }
+    if (failedIds.length === 0) {
+      setBatch(null);
+      exitPick();
+      setToast(`已删除 ${okCount} 台设备`);
+      void load(true);
+    } else {
+      setSel(new Set(failedIds));
+      setBatch((b) => (b ? { ...b, phase: 'done' } : null));
+      void load(true);
+    }
   };
 
   const createAuthKey = (e: React.FormEvent) => {
@@ -446,16 +606,19 @@ export default function TailnetPanel({
   const offlinePct = totalCount > 0 ? ((totalCount - onlineCount) / totalCount) * 100 : 0;
   const tailnetName = data?.tailnet || (loading ? '读取中…' : 'Tailscale');
 
+  const batchDoneOk = batch ? batch.devices.filter((d) => batch.status[d.id] === 'ok').length : 0;
+  const batchDoneFail = batch ? batch.devices.filter((d) => batch.status[d.id] === 'fail').length : 0;
+
   const panelContent = (
     <div
       ref={panelRef}
-      className={`cz-tn-pop cz-tn-v2${inline ? ' is-inline' : ''}${leaving ? ' is-leaving' : ''}`}
+      className={`cz-tn-pop cz-tn-v2${inline ? ' is-inline' : ''}${leaving ? ' is-leaving' : ''}${picking ? ' is-picking' : ''}`}
       role={inline ? 'region' : 'dialog'}
       aria-label="Tailscale"
       style={!inline && anchorPos ? { top: anchorPos.top, right: anchorPos.right } : undefined}
       {...inertLeaving(leaving)}
     >
-      {/* 头部：30px 等宽大数字 + tailnet 名 + 添加设备 + 刷新 */}
+      {/* 头部：30px 等宽大数字 + tailnet 名 + 添加设备 + 选择 + 刷新 */}
       <div className="cz-tn-phead">
         <div className="cz-tn-phead__stat">
           <div className="cz-tn-big">
@@ -467,7 +630,7 @@ export default function TailnetPanel({
           </div>
         </div>
         <div className="cz-tn-phead__acts">
-          {managed && (
+          {managed && !picking && (
             <button
               type="button"
               className="cz-tn-btn is-accent"
@@ -475,11 +638,33 @@ export default function TailnetPanel({
                 setAddOpen((v) => !v);
                 setCredManageOpen(false);
                 setMenuId(null);
+                setConfirmDeleteId(null);
               }}
               aria-expanded={addOpen}
             >
               <Icon name="plus" size={14} />
               <span>添加设备</span>
+            </button>
+          )}
+          {managed && (
+            <button
+              type="button"
+              className={`cz-tn-btn${picking ? ' is-accent' : ' is-ghost'}`}
+              aria-pressed={picking}
+              onClick={() => {
+                if (picking) {
+                  exitPick();
+                } else {
+                  setPicking(true);
+                  setConfirmDeleteId(null);
+                  setMenuId(null);
+                  setRenaming(null);
+                  setAddOpen(false);
+                  setCredManageOpen(false);
+                }
+              }}
+            >
+              {picking ? '完成' : '选择'}
             </button>
           )}
           <button
@@ -525,7 +710,7 @@ export default function TailnetPanel({
         </div>
       )}
 
-      <div className="cz-tn-body cz-tn-v2__body">
+      <div className={`cz-tn-body cz-tn-v2__body${picking ? ' has-bar' : ''}`}>
         {/* 未配置凭据：顶部一行「填入 OAuth 客户端」，可展开表单；有会话回调时右侧提供「让 AI 配置」 */}
         {!managed && (
           <section className="cz-tn-cred-wrap">
@@ -781,13 +966,41 @@ export default function TailnetPanel({
               onClick={() => {
                 setFilter(k);
                 setMenuId(null);
+                setConfirmDeleteId(null);
               }}
             >
               <span>{label}</span>
               <span className="cz-tn-num">{c}</span>
             </button>
           ))}
+          {filter === 'stale' && (
+            <span className="cz-tn-fchip is-on">
+              <span>离线 &gt;{PRUNE_DAYS} 天</span>
+              <span className="cz-tn-num">{stale.length}</span>
+              <button
+                type="button"
+                className="cz-tn-fchip__x"
+                aria-label={`退出离线 >${PRUNE_DAYS} 天筛选`}
+                onClick={() => {
+                  setFilter('all');
+                  setMenuId(null);
+                  setConfirmDeleteId(null);
+                }}
+              >
+                <Icon name="close" size={10} />
+              </button>
+            </span>
+          )}
         </div>
+
+        {picking && pickable.length > 0 && (
+          <div className="cz-tn-ftop">
+            <button type="button" className="cz-tn-selall" onClick={toggleAll}>
+              <Check on={selInView === pickable.length} part={selInView > 0 && selInView < pickable.length} />
+              <span>{selInView === pickable.length ? '取消全选' : `全选当前 ${pickable.length} 台`}</span>
+            </button>
+          </div>
+        )}
 
         {/* 设备列表 */}
         {filtered.length > 0 ? (
@@ -799,11 +1012,63 @@ export default function TailnetPanel({
               const meta = [d.os, ip, d.online ? ver : offlineText(d.lastSeen, now)].filter(Boolean).join(' · ');
               const isRenaming = renaming?.id === d.id;
               const isMenuOpen = menuId === d.id;
+              const isConfirming = confirmDeleteId === d.id;
               const flipUp = filtered.length >= 3 && idx >= filtered.length - 2;
               const canRename = managed || d.self;
+              const picked = sel.has(d.id);
+              const canPick = picking && !d.self;
+
+              if (isConfirming) {
+                return (
+                  <li key={d.id} className="cz-tn-dev is-confirm" role="alertdialog" aria-label={`删除 ${d.name}`}>
+                    <div className="cz-tn-rowc">
+                      <div className="cz-tn-rowc__txt">
+                        <div>
+                          删除 <b>{d.name}</b>？
+                        </div>
+                        <small>移出 tailnet，需重新登录才能加入</small>
+                      </div>
+                      <button
+                        ref={cancelDeleteRef}
+                        type="button"
+                        className="cz-tn-btn is-ghost"
+                        disabled={busy === 'delete'}
+                        onClick={() => setConfirmDeleteId(null)}
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        className="cz-tn-rowc__go"
+                        disabled={busy === 'delete'}
+                        onClick={() => doDelete(d)}
+                      >
+                        {busy === 'delete' ? '删除中…' : '删除'}
+                      </button>
+                    </div>
+                  </li>
+                );
+              }
 
               return (
-                <li key={d.id} className={`cz-tn-dev${d.online ? '' : ' is-off'}${isMenuOpen ? ' is-menu-open' : ''}`}>
+                <li
+                  key={d.id}
+                  className={`cz-tn-dev${d.online ? '' : ' is-off'}${isMenuOpen ? ' is-menu-open' : ''}${picking ? ' is-pick' : ''}${picking && picked ? ' is-picked' : ''}${d.self ? ' is-self' : ''}`}
+                  onClick={canPick ? () => toggleSel(d.id) : undefined}
+                  onKeyDown={
+                    canPick
+                      ? (e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            toggleSel(d.id);
+                          }
+                        }
+                      : undefined
+                  }
+                  tabIndex={canPick ? 0 : undefined}
+                  aria-selected={picking ? picked : undefined}
+                  aria-disabled={picking && d.self ? true : undefined}
+                >
                   {isRenaming ? (
                     <form
                       className="cz-tn-rename cz-tn-dev__rename"
@@ -829,7 +1094,13 @@ export default function TailnetPanel({
                     </form>
                   ) : (
                     <>
-                      <span className={`cz-tn-sdot${d.online ? ' is-ok' : ' is-off'}`} aria-hidden="true" />
+                      <span className="cz-tn-lead">
+                        {picking ? (
+                          <Check on={picked} dis={d.self} />
+                        ) : (
+                          <span className={`cz-tn-sdot${d.online ? ' is-ok' : ' is-off'}`} aria-hidden="true" />
+                        )}
+                      </span>
                       <div className="cz-tn-dev__info">
                         <div className="cz-tn-dev__name">
                           <span className="cz-tn-dev__title" title={d.name}>
@@ -843,16 +1114,21 @@ export default function TailnetPanel({
                         </div>
                       </div>
                       {d.updateAvailable === true && <span className="cz-tn-fchip is-warn is-mini">有新版</span>}
-                      <button
-                        type="button"
-                        className="cz-tn-icon-btn cz-tn-more-btn"
-                        aria-label={`更多操作：${d.name}`}
-                        aria-expanded={isMenuOpen}
-                        onClick={() => setMenuId(isMenuOpen ? null : d.id)}
-                      >
-                        <Icon name="more" size={15} />
-                      </button>
-                      {isMenuOpen && (
+                      {!picking && (
+                        <button
+                          type="button"
+                          className="cz-tn-icon-btn cz-tn-more-btn"
+                          aria-label={`更多操作：${d.name}`}
+                          aria-expanded={isMenuOpen}
+                          onClick={() => {
+                            setMenuId(isMenuOpen ? null : d.id);
+                            setConfirmDeleteId(null);
+                          }}
+                        >
+                          <Icon name="more" size={15} />
+                        </button>
+                      )}
+                      {!picking && isMenuOpen && (
                         <div className={`cz-tn-menu${flipUp ? ' is-up' : ''}`} role="menu">
                           {canRename && (
                             <button
@@ -908,7 +1184,7 @@ export default function TailnetPanel({
                                     disabled={busy !== null}
                                     onClick={() => {
                                       setMenuId(null);
-                                      setConfirmDelete(d);
+                                      setConfirmDeleteId(d.id);
                                     }}
                                   >
                                     删除设备
@@ -930,62 +1206,142 @@ export default function TailnetPanel({
         )}
       </div>
 
-      {/* 底部：离线超过 30 天清理 + 凭据管理 */}
-      {managed && (
-        <div className="cz-tn-foot">
-          <span className="cz-tn-foot__stat">
-            离线超过 {PRUNE_DAYS} 天：<span className="cz-tn-num">{stale.length}</span> 台
-          </span>
-          <div className="cz-tn-foot__acts">
+      {/* 底部：选择模式为悬浮玻璃操作栏，常规模式为离线统计 + 选中清理 + 凭据管理 */}
+      {managed &&
+        (picking ? (
+          <div className="cz-tn-batch-bar" role="toolbar" aria-label="批量操作">
+            <span>
+              已选 <span className="cz-tn-batch-bar__n">{selected.length}</span> 台
+            </span>
+            <span className="cz-tn-batch-bar__grow" />
             <button
               type="button"
               className="cz-tn-btn is-ghost"
-              disabled={stale.length === 0 || busy !== null}
-              onClick={doPrune}
+              disabled={selected.length === 0 || busy !== null}
+              onClick={batchCopyIps}
             >
-              {busy === 'prune' ? '清理中…' : '清理'}
+              <Icon name="copy" size={13} />
+              <span>复制 IP</span>
             </button>
             <button
               type="button"
               className="cz-tn-btn is-ghost"
-              onClick={() => {
-                setCredManageOpen((v) => !v);
-                setCredFormOpen(false);
-                setAddOpen(false);
-                setMenuId(null);
-              }}
+              disabled={selected.length === 0 || busy !== null}
+              onClick={batchExpiry}
             >
-              凭据
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* 删除设备二次确认 */}
-      {confirmDelete && (
-        <div className="cz-tn-confirm" role="alertdialog" aria-label={`删除 ${confirmDelete.name}`}>
-          <div className="cz-tn-confirm__title">删除设备「{confirmDelete.name}」</div>
-          <div className="cz-tn-hint">
-            该设备会从 tailnet 中移除，需要重新登录才能加入。
-            {[confirmDelete.os, confirmDelete.addresses[0]].filter(Boolean).join(' · ')}
-          </div>
-          <div className="cz-tn-confirm__btns">
-            <button
-              type="button"
-              className="cz-tn-btn"
-              onClick={() => setConfirmDelete(null)}
-              disabled={busy === 'delete'}
-            >
-              取消
+              {allNoExpiry ? '恢复过期' : '关闭过期'}
             </button>
             <button
               type="button"
               className="cz-tn-btn is-danger-solid"
-              onClick={() => doDelete(confirmDelete)}
-              disabled={busy === 'delete'}
+              disabled={selected.length === 0 || busy !== null}
+              onClick={openBatchDelete}
             >
-              {busy === 'delete' ? '删除中…' : '确认删除'}
+              <Icon name="trash" size={13} />
+              <span>删除{selected.length ? ` ${selected.length} 台` : ''}</span>
             </button>
+          </div>
+        ) : (
+          <div className="cz-tn-foot">
+            <span className="cz-tn-foot__stat">
+              离线超过 {PRUNE_DAYS} 天：<span className="cz-tn-num">{stale.length}</span> 台
+            </span>
+            <div className="cz-tn-foot__acts">
+              <button
+                type="button"
+                className="cz-tn-btn is-ghost"
+                disabled={stale.length === 0 || busy !== null}
+                onClick={pickStale}
+              >
+                选中清理
+              </button>
+              <button
+                type="button"
+                className="cz-tn-btn is-ghost"
+                onClick={() => {
+                  setCredManageOpen((v) => !v);
+                  setCredFormOpen(false);
+                  setAddOpen(false);
+                  setMenuId(null);
+                  setConfirmDeleteId(null);
+                }}
+              >
+                凭据
+              </button>
+            </div>
+          </div>
+        ))}
+
+      {/* 批量删除确认卡 */}
+      {batch && (
+        <div
+          className="cz-tn-scrim"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget && batch.phase !== 'run') setBatch(null);
+          }}
+        >
+          <div className="cz-tn-card" role="alertdialog" aria-modal="true" aria-label="批量删除设备">
+            <span className="cz-tn-card__ic">
+              <Icon name={batch.phase === 'done' ? 'alert' : 'trash'} size={17} />
+            </span>
+            <div className="cz-tn-card__title">
+              {batch.phase === 'done'
+                ? `已删除 ${batchDoneOk} 台，${batchDoneFail} 台失败`
+                : batch.phase === 'run'
+                  ? `正在删除 ${batchDoneOk + batchDoneFail} / ${batch.devices.length}`
+                  : `删除 ${batch.devices.length} 台设备？`}
+            </div>
+            <div className="cz-tn-card__hint">
+              {batch.phase === 'done'
+                ? '失败的设备仍保持选中，可稍后重试。'
+                : '这些设备会移出 tailnet，需要重新登录才能加入。此操作不可撤销。'}
+            </div>
+            <div className="cz-tn-chips">
+              {batch.devices.map((d) => {
+                const st = batch.status[d.id];
+                return (
+                  <span
+                    key={d.id}
+                    className={st === 'ok' ? 'is-done' : st === 'fail' ? 'is-fail' : undefined}
+                    title={st === 'fail' ? batch.errors[d.id] || '删除失败' : d.ip || undefined}
+                  >
+                    {d.name}
+                  </span>
+                );
+              })}
+            </div>
+            {batch.phase !== 'ask' && (
+              <div className="cz-tn-card__prog">
+                <i style={{ width: `${((batchDoneOk + batchDoneFail) / batch.devices.length) * 100}%` }} />
+              </div>
+            )}
+            <div className="cz-tn-card__btns">
+              {batch.phase === 'done' ? (
+                <button ref={batchFocusRef} type="button" className="cz-tn-btn" onClick={() => setBatch(null)}>
+                  知道了
+                </button>
+              ) : (
+                <>
+                  <button
+                    ref={batchFocusRef}
+                    type="button"
+                    className="cz-tn-btn"
+                    disabled={batch.phase === 'run'}
+                    onClick={() => setBatch(null)}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    className="cz-tn-btn is-danger-solid"
+                    disabled={batch.phase === 'run'}
+                    onClick={() => void runBatchDelete()}
+                  >
+                    {batch.phase === 'run' ? '删除中…' : `删除 ${batch.devices.length} 台`}
+                  </button>
+                </>
+              )}
+            </div>
           </div>
         </div>
       )}

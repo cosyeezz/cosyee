@@ -209,14 +209,19 @@ const SIMPLE: Record<string, JSX.Element> = {
       <path d="M5.8 10.2l1.5 1.5 2.9-3" />
     </>
   ),
-  // 三点组网：上一个节点连到下面两个
+  // 官方九宫格 T：中排 + 底中实心，其余淡
   tailnet: (
-    <>
-      <circle cx="8" cy="3.6" r="1.6" />
-      <circle cx="3.6" cy="12" r="1.6" />
-      <circle cx="12.4" cy="12" r="1.6" />
-      <path d="M7.2 5l-2.8 5.5M8.8 5l2.8 5.5M5.2 12h5.6" />
-    </>
+    <g fill="currentColor" stroke="none">
+      <circle cx="3" cy="3" r="1.85" fillOpacity=".32" />
+      <circle cx="8" cy="3" r="1.85" fillOpacity=".32" />
+      <circle cx="13" cy="3" r="1.85" fillOpacity=".32" />
+      <circle cx="3" cy="8" r="1.85" fillOpacity="1" />
+      <circle cx="8" cy="8" r="1.85" fillOpacity="1" />
+      <circle cx="13" cy="8" r="1.85" fillOpacity="1" />
+      <circle cx="3" cy="13" r="1.85" fillOpacity=".32" />
+      <circle cx="8" cy="13" r="1.85" fillOpacity="1" />
+      <circle cx="13" cy="13" r="1.85" fillOpacity=".32" />
+    </g>
   ),
   // 五根高低不一的竖线：声波，代表语音用量
   waveform: <path d="M2.5 7v2M5.25 4.5v7M8 2.5v11M10.75 5v6M13.5 6.8v2.4" />,

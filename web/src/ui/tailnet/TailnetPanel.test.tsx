@@ -129,6 +129,7 @@ describe('TailnetPanel 工具函数', () => {
     expect(filterDevices(devicesFixture, 'off', NOW).map((d) => d.id)).toEqual(['d-old', 'd-rpi']);
     expect(filterDevices(devicesFixture, 'up', NOW).map((d) => d.id)).toEqual(['d-home']);
     expect(filterDevices(devicesFixture, 'exp', NOW).map((d) => d.id)).toEqual(['d-mac']);
+    expect(filterDevices(devicesFixture, 'stale', NOW).map((d) => d.id)).toEqual(['d-old']);
   });
 
   it('解析标签并自动补 tag: 前缀', () => {
@@ -222,7 +223,7 @@ describe('TailnetPanel', () => {
     expect(document.body.textContent).toContain('添加设备');
   });
 
-  it('⋯ 菜单支持行内改名、切换密钥过期与二次确认删除', async () => {
+  it('⋯ 菜单支持行内改名、切换密钥过期与行内删除确认', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW);
     const f = stubFetch((url, init) => {
@@ -251,34 +252,180 @@ describe('TailnetPanel', () => {
     const expCall = f.mock.calls.find(([u]) => String(u).includes('/api/tailnet/devices/d-mac/key-expiry'))!;
     expect(JSON.parse(String(expCall[1]!.body))).toEqual({ disabled: true });
 
-    // 删除设备（二次确认）
+    // 删除设备（行内确认）
     await clickButton('更多操作：home-server');
     await clickButton('删除设备');
-    expect(document.body.querySelector('.cz-tn-confirm')?.textContent).toContain('home-server');
+    const confirmRow = document.body.querySelector('li[role="alertdialog"]');
+    expect(confirmRow).not.toBeNull();
+    expect(confirmRow!.getAttribute('aria-label')).toBe('删除 home-server');
+    expect(confirmRow!.textContent).toContain('home-server');
     expect(f.mock.calls.some(([u, init]) => String(u).includes('/api/tailnet/devices/d-home') && init?.method === 'DELETE')).toBe(false);
-    await clickButton('确认删除');
+    const goBtn = confirmRow!.querySelector<HTMLButtonElement>('.cz-tn-rowc__go')!;
+    await act(async () => {
+      goBtn.click();
+    });
+    await flush();
     expect(f.mock.calls.some(([u, init]) => String(u).includes('/api/tailnet/devices/d-home') && init?.method === 'DELETE')).toBe(true);
   });
 
-  it('底部清理离线超过 30 天设备并提示结果', async () => {
+  it('底部「选中清理」进入离线 >30 天筛选并选中 old-laptop，可批量删除', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW);
+    let currentDevices = [...devicesFixture];
     const f = stubFetch((url, init) => {
       if (url.includes('/api/tailnet/cred')) return credConfigured;
-      if (url.includes('/api/tailnet/devices/prune') && init?.method === 'POST') {
-        return { days: 30, deleted: [{ id: 'd-old', name: 'old-laptop' }], failed: [] };
+      if (url.includes('/api/tailnet/devices/d-old') && init?.method === 'DELETE') {
+        currentDevices = currentDevices.filter((d) => d.id !== 'd-old');
+        return { ok: true };
       }
-      return managedList;
+      return { ...managedList, devices: currentDevices };
     });
 
     mount(<TailnetPanel open onClose={vi.fn()} />);
     await flush();
 
     expect(document.body.textContent).toContain('离线超过 30 天：1 台');
-    await clickButton('清理');
+    await clickButton('选中清理');
 
-    expect(f.mock.calls.some(([u, init]) => String(u).includes('/api/tailnet/devices/prune?days=30') && init?.method === 'POST')).toBe(true);
-    expect(document.body.textContent).toContain('已清理 1 台离线设备');
+    // 出现离线 >30 天临时筛选芯片，且仅展示并选中 old-laptop
+    const staleCloseBtn = document.body.querySelector<HTMLButtonElement>('.cz-tn-fchip__x');
+    expect(staleCloseBtn).not.toBeNull();
+    expect(staleCloseBtn!.getAttribute('aria-label')).toBe('退出离线 >30 天筛选');
+    const rows = [...document.body.querySelectorAll<HTMLLIElement>('.cz-tn-dev')];
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.textContent).toContain('old-laptop');
+    expect(rows[0]!.getAttribute('aria-selected')).toBe('true');
+
+    // 点击悬浮栏「删除 1 台」→ 打开确认卡 → 点击确认卡里的「删除 1 台」
+    await clickButton('删除 1 台');
+    const card = document.body.querySelector('.cz-tn-card[role="alertdialog"]');
+    expect(card).not.toBeNull();
+    expect(card!.textContent).toContain('删除 1 台设备？');
+    expect(card!.textContent).toContain('old-laptop');
+
+    const confirmBtn = card!.querySelector<HTMLButtonElement>('.is-danger-solid')!;
+    await act(async () => {
+      confirmBtn.click();
+    });
+    await flush();
+
+    expect(f.mock.calls.some(([u, init]) => String(u).includes('/api/tailnet/devices/d-old') && init?.method === 'DELETE')).toBe(true);
+    expect(f.mock.calls.some(([u]) => String(u).includes('/api/tailnet/devices/prune'))).toBe(false);
+    expect(document.body.textContent).toContain('已删除 1 台设备');
+    expect(document.body.querySelector('.cz-tn-batch-bar')).toBeNull();
+  });
+
+  it('选择模式下本机不可选，且「全选当前」只选当前筛选结果的非本机设备', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    stubFetch((url) => (url.includes('/api/tailnet/cred') ? credConfigured : managedList));
+
+    mount(<TailnetPanel open onClose={vi.fn()} />);
+    await flush();
+
+    await clickButton(/^选择$/);
+    expect(document.body.querySelector('.cz-tn-batch-bar')).not.toBeNull();
+
+    // 点击本机行不会选中
+    const selfRow = [...document.body.querySelectorAll<HTMLLIElement>('.cz-tn-dev')].find((x) =>
+      x.textContent?.includes('dane-pc'),
+    )!;
+    await act(async () => {
+      selfRow.click();
+    });
+    await flush();
+    expect(selfRow.getAttribute('aria-selected')).toBe('false');
+    expect(document.body.querySelector('.cz-tn-batch-bar')?.textContent).toContain('已选 0 台');
+
+    // 切到「离线」筛选，点「全选当前 2 台」只选中 2 台离线设备
+    await clickButton(/^离线/);
+    await clickButton('全选当前 2 台');
+    expect(document.body.querySelector('.cz-tn-batch-bar')?.textContent).toContain('已选 2 台');
+
+    // 切回「全部」，点击「全选当前 4 台」应选中全部 4 台非本机设备，本机仍未选中
+    await clickButton(/^全部/);
+    await clickButton('全选当前 4 台');
+    expect(document.body.querySelector('.cz-tn-batch-bar')?.textContent).toContain('已选 4 台');
+    const selfRowAfter = [...document.body.querySelectorAll<HTMLLIElement>('.cz-tn-dev')].find((x) =>
+      x.textContent?.includes('dane-pc'),
+    )!;
+    expect(selfRowAfter.getAttribute('aria-selected')).toBe('false');
+  });
+
+  it('批量删除部分失败时，失败设备保持选中并显示「已删除 a 台，b 台失败」', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    let currentDevices = [...devicesFixture];
+    stubFetch((url, init) => {
+      if (url.includes('/api/tailnet/cred')) return credConfigured;
+      if (url.includes('/api/tailnet/devices/d-old') && init?.method === 'DELETE') {
+        currentDevices = currentDevices.filter((d) => d.id !== 'd-old');
+        return { ok: true };
+      }
+      if (url.includes('/api/tailnet/devices/d-rpi') && init?.method === 'DELETE') {
+        return { status: 403, body: { error: '403 无权限' } };
+      }
+      return { ...managedList, devices: currentDevices };
+    });
+
+    mount(<TailnetPanel open onClose={vi.fn()} />);
+    await flush();
+
+    await clickButton(/^选择$/);
+    await clickButton(/^离线/);
+    await clickButton('全选当前 2 台');
+    await clickButton('删除 2 台');
+
+    const card = document.body.querySelector('.cz-tn-card[role="alertdialog"]')!;
+    const confirmBtn = card.querySelector<HTMLButtonElement>('.is-danger-solid')!;
+    await act(async () => {
+      confirmBtn.click();
+    });
+    await flush();
+
+    expect(card.textContent).toContain('已删除 1 台，1 台失败');
+    expect(card.textContent).toContain('失败的设备仍保持选中');
+    const failChip = card.querySelector('.cz-tn-chips span.is-fail');
+    expect(failChip?.textContent).toBe('rpi');
+    expect(failChip?.getAttribute('title')).toContain('403 无权限');
+
+    await clickButton('知道了');
+    expect(document.body.querySelector('.cz-tn-card')).toBeNull();
+    // 仍处于选择模式且 rpi 保持选中
+    expect(document.body.querySelector('.cz-tn-batch-bar')?.textContent).toContain('已选 1 台');
+    const rpiRow = [...document.body.querySelectorAll<HTMLLIElement>('.cz-tn-dev')].find((x) =>
+      x.textContent?.includes('rpi'),
+    )!;
+    expect(rpiRow.getAttribute('aria-selected')).toBe('true');
+  });
+
+  it('批量关闭过期逐台调用 key-expiry 接口', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    const f = stubFetch((url, init) => {
+      if (url.includes('/api/tailnet/cred')) return credConfigured;
+      if (url.includes('/key-expiry') && init?.method === 'POST') return { ok: true };
+      return managedList;
+    });
+
+    mount(<TailnetPanel open onClose={vi.fn()} />);
+    await flush();
+
+    await clickButton(/^选择$/);
+    await clickButton(/^离线/);
+    await clickButton('全选当前 2 台');
+    await clickButton('关闭过期');
+
+    const calls = f.mock.calls.filter(([u, init]) => String(u).includes('/key-expiry') && init?.method === 'POST');
+    expect(calls).toHaveLength(2);
+    expect(calls.map(([u]) => String(u))).toEqual([
+      expect.stringContaining('/api/tailnet/devices/d-old/key-expiry'),
+      expect.stringContaining('/api/tailnet/devices/d-rpi/key-expiry'),
+    ]);
+    for (const [, init] of calls) {
+      expect(JSON.parse(String(init!.body))).toEqual({ disabled: true });
+    }
+    expect(document.body.textContent).toContain('已关闭 2 台的密钥过期');
   });
 
   it('添加设备生成授权密钥并展示命令与二维码', async () => {
