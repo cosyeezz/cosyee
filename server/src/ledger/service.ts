@@ -53,7 +53,8 @@ export function buildAccountUsageSegments(
   switches: readonly AccountSwitchLogEntry[],
   prices: PriceTable,
 ): SessionAccountUsageSegment[] {
-  const reqs = requests.slice().sort((a, b) => a.at - b.at);
+  // 只算主会话自己的请求：委派记在父会话名下但用的是委派自己的账号 / 后端，混进来会把轨迹切成碎段
+  const reqs = requests.filter((r) => r.backend === 'claude' && r.layer !== 'delegate').sort((a, b) => a.at - b.at);
   const sws = switches.slice().sort((a, b) => a.at - b.at);
   const segments: SessionAccountUsageSegment[] = [];
 

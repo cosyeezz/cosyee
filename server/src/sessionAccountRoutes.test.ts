@@ -560,6 +560,21 @@ describe('buildAccountUsageSegments 边界行为', () => {
     expect(segs[1]).toMatchObject({ account: 'accA', from: 200, to: 300, tokens: 150 });
     expect(segs[1]!.switch).toBeUndefined();
     expect(segs[2]).toMatchObject({ account: 'accB', from: 300, to: null, tokens: 150, switch: { mode: 'once', forced: false } });
+
+    // 委派请求（记在父会话名下、用委派自己的账号或其它后端）不计入轨迹，不会把主会话切成碎段
+    const mixed = buildAccountUsageSegments(
+      [
+        req('m1', 100, 'default'),
+        { ...req('d1', 150, 'dlg-acc'), layer: 'delegate', agent: 'research' },
+        { ...req('d2', 160, 'codex-acc'), backend: 'codex', layer: 'delegate' },
+        { ...req('n1', 170, 'default'), layer: 'native' },
+        req('m2', 200, 'default'),
+      ],
+      [],
+      BUILTIN_PRICES,
+    );
+    expect(mixed).toHaveLength(1);
+    expect(mixed[0]).toMatchObject({ account: 'default', from: 100, to: null, tokens: 450 });
   });
 });
 
