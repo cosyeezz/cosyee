@@ -1005,11 +1005,13 @@ body.cz-term-resizing {
   color: var(--accent);
 }
 .cz-term__ibtn.is-run:not(:disabled) {
-  background: var(--accent);
-  color: var(--on-accent);
+  background: var(--bg-elev);
+  color: var(--text);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
 }
 .cz-term__ibtn.is-run:hover:not(:disabled) {
-  filter: brightness(1.08);
+  background: var(--bg-hover);
+  color: var(--text);
 }
 .cz-term__ibtn:disabled {
   opacity: .35;

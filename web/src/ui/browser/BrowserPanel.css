@@ -67,8 +67,8 @@ body.cz-br-resizing .cz-br__stage { pointer-events: none; }
 .cz-br__btn:focus-visible,
 .cz-br__action:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 .cz-br__pick { padding: 0 var(--sp-2); }
-.cz-br__pick.is-on { background: var(--accent); color: var(--bg); }
-.cz-br__pick.is-on:hover:not(:disabled) { background: var(--accent); color: var(--bg); opacity: .9; }
+.cz-br__pick.is-on { background: var(--bg-active); color: var(--text); box-shadow: inset 0 0 0 1px var(--border-strong); }
+.cz-br__pick.is-on:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
 
 .cz-br__url { flex: 1; min-width: 0; position: relative; display: flex; }
 .cz-br__url input {
@@ -231,8 +231,8 @@ body.cz-br-resizing .cz-br__stage { pointer-events: none; }
 .cz-br__empty p, .cz-br__overlay p { margin: 0; max-width: 360px; line-height: 1.6; }
 .cz-br__overlay { background: color-mix(in srgb, var(--bg-elev) 85%, transparent); }
 .cz-br__action { height: 30px; padding: 0 var(--sp-4); border: 1px solid var(--border-strong); color: var(--text); }
-.cz-br__action.is-primary { background: var(--accent); border-color: var(--accent); color: var(--bg); }
-.cz-br__action.is-primary:hover { background: var(--accent); color: var(--bg); opacity: .9; }
+.cz-br__action.is-primary { border-color: var(--border-strong); background: var(--bg-elev); color: var(--text); }
+.cz-br__action.is-primary:hover { background: var(--bg-hover); color: var(--text); }
 
 @media (hover: none), (pointer: coarse) {
   .cz-br__btn { min-width: 44px; height: 44px; }

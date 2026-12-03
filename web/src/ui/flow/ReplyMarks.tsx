@@ -85,9 +85,9 @@ function buildHighlightRule(name: HighlightName, alpha: number, focusThick = fal
     const thick = focusThick ? '2px' : '1.5px';
     return `::highlight(${name}){text-decoration:underline solid;text-decoration-color:color-mix(in srgb,var(--accent) ${linePct}%,transparent);text-decoration-thickness:${thick};text-underline-offset:3px;background-color:color-mix(in srgb,var(--accent) ${bgPct}%,transparent);}`;
   }
-  const flashPeak = light ? 50 : 58;
+  const flashPeak = light ? 14 : 16;
   const bgPct = (flashPeak * a).toFixed(1);
-  return `:root ::highlight(${name}){text-decoration:underline solid;text-decoration-color:var(--accent);text-decoration-thickness:1.5px;text-underline-offset:3px;background-color:color-mix(in srgb,var(--accent) ${bgPct}%,transparent);}`;
+  return `:root ::highlight(${name}){text-decoration:underline solid;text-decoration-color:var(--accent);text-decoration-thickness:1.5px;text-underline-offset:3px;background-color:color-mix(in srgb,var(--text) ${bgPct}%,transparent);}`;
 }
 
 /** 读视口坐标对应的文本节点与偏移（标准 caretPositionFromPoint，回退 caretRangeFromPoint） */

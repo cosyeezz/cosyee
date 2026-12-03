@@ -1307,13 +1307,13 @@
   font-size: 12px;
 }
 .cz-2fa-btn.is-primary {
-  border-color: transparent;
-  background: var(--accent);
-  color: var(--on-accent);
+  border-color: var(--border-strong);
+  background: var(--bg-elev);
+  color: var(--text);
 }
 .cz-2fa-btn.is-primary:hover:not(:disabled) {
-  background: var(--accent);
-  filter: brightness(1.07);
+  background: var(--bg-hover);
+  color: var(--text);
 }
 .cz-2fa-btn.is-danger {
   border-color: transparent;

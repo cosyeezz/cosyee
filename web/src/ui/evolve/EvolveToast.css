@@ -46,8 +46,8 @@
   white-space: nowrap;
 }
 .cz-evolve-toast__btn:hover { background: var(--bg-hover); }
-.cz-evolve-toast__btn.is-primary { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
-.cz-evolve-toast__btn.is-primary:hover { background: color-mix(in srgb, var(--accent) 88%, var(--text)); }
+.cz-evolve-toast__btn.is-primary { border-color: var(--border-strong); background: var(--bg-elev); color: var(--text); }
+.cz-evolve-toast__btn.is-primary:hover { background: var(--bg-hover); color: var(--text); }
 .cz-evolve-toast__x {
   flex: none;
   display: grid;

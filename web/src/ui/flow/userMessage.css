@@ -23,8 +23,13 @@
 .cz-umd li > ul, .cz-umd li > ol { margin: 0; }
 .cz-umd input[type="checkbox"] { margin: 0 var(--sp-1) 0 0; vertical-align: middle; }
 .cz-umd strong { font-weight: 600; }
-.cz-umd a { color: var(--accent); text-decoration: none; }
-.cz-umd a:hover { text-decoration: underline; }
+.cz-umd a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--text) 40%, transparent);
+  text-underline-offset: 2px;
+}
+.cz-umd a:hover { text-decoration-color: var(--accent); }
 .cz-umd blockquote {
   margin: 0 0 var(--sp-2);
   padding: 0 var(--sp-3);

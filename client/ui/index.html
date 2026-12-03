@@ -33,7 +33,7 @@
     --bg-hover: #302d2a; --bg-active: #2d2925;
     --border: #2e2b28; --border-strong: #43403c;
     --text: #ece9e5; --text-2: #bcb8b4; --text-3: #94908b;
-    --accent: #4a90e2; --on-accent: #fff; --ok: #3ddc97; --danger: #ff5d5d; --warn: #f5a524;
+    --accent: #e8e2d8; --on-accent: #1b1916; --ok: #3ddc97; --danger: #ff5d5d; --warn: #f5a524;
     --card: color-mix(in srgb, var(--bg-elev) 78%, transparent);
     --card-edge: rgb(255 244 232 / .07);
     --card-hi: rgb(255 255 255 / .045);
@@ -56,7 +56,7 @@
     --bg-hover: #ece9e2; --bg-active: #e6e2da;
     --border: #e3dfd6; --border-strong: #d0cbc0;
     --text: #1f1f1f; --text-2: #4b4b4b; --text-3: #6f6c66;
-    --accent: #2f6fd1; --ok: #0f8a57; --danger: #dc2f3f; --warn: #b26f08;
+    --accent: #2b2723; --on-accent: #f6f2ec; --ok: #0f8a57; --danger: #dc2f3f; --warn: #b26f08;
     --card: rgb(255 255 255 / .82);
     --card-edge: rgb(60 40 20 / .1);
     --card-hi: rgb(255 255 255 / 1);
@@ -65,8 +65,8 @@
     --glass-edge: rgb(60 40 20 / .09);
     --glass-hi: rgb(255 255 255 / 1);
     --glass-lo: rgb(60 40 20 / .05);
-    --spot-fill: color-mix(in srgb, var(--accent) 6%, transparent);
-    --spot-edge: color-mix(in srgb, var(--accent) 55%, transparent);
+    --spot-fill: color-mix(in srgb, var(--text) 4%, transparent);
+    --spot-edge: color-mix(in srgb, var(--text) 18%, transparent);
     --beam-head: color-mix(in oklab, var(--accent) 80%, #fff);
     --beam-tail: color-mix(in oklab, var(--accent) 50%, transparent);
     --beam-rest: color-mix(in oklab, var(--accent) 30%, var(--border));
@@ -240,9 +240,9 @@
   }
   .btn:hover:not(:disabled) { background: var(--bg-hover); }
   .btn:active:not(:disabled) { transform: scale(.97); }
-  .btn.primary { background: var(--accent); border-color: transparent; color: var(--on-accent);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / .18), 0 1px 2px rgb(0 0 0 / .2); }
-  .btn.primary:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 88%, #fff); }
+  .btn.primary { background: var(--bg-input); border-color: var(--border-strong); color: var(--text);
+    box-shadow: inset 0 1px 0 var(--card-hi); }
+  .btn.primary:hover:not(:disabled) { background: var(--bg-hover); }
   .btn.ghost { background: none; border-color: transparent; box-shadow: none; color: var(--text-2); }
   .btn.ghost:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
   .btn.danger:hover:not(:disabled) { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, var(--border-strong)); }

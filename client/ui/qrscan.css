@@ -1,7 +1,7 @@
 /* 屏幕扫码覆盖层。动画一律常开：不使用 prefers-reduced-motion 关闭（产品要求）。 */
 :root {
-  --accent: #5aa2f0;
-  --accent-soft: rgba(90, 162, 240, .22);
+  --accent: #e8e2d8;
+  --accent-soft: rgba(232, 226, 216, .22);
   --ok: #3ddc97;
   --warn: #ffb454;
   --dim: rgba(0, 0, 0, .45);
@@ -34,7 +34,7 @@ html, body { width: 100%; height: 100%; overflow: hidden; background: #000; user
   box-shadow: 0 0 0 9px color-mix(in srgb, var(--accent) 34%, transparent), 0 16px 56px rgba(0, 0, 0, .55); }
 .qr:active { transform: scale(.985); transition-duration: .1s; }
 .qr .tag { position: absolute; left: 50%; top: calc(100% + 14px); transform: translate(-50%, 0); white-space: nowrap;
-  padding: 5px 11px; border-radius: 999px; font-size: 12px; font-weight: 600; letter-spacing: .02em; color: #fff;
+  padding: 5px 11px; border-radius: 999px; font-size: 12px; font-weight: 600; letter-spacing: .02em; color: #1b1916;
   background: color-mix(in srgb, var(--accent) 78%, #0b1220); box-shadow: 0 4px 16px rgba(0, 0, 0, .4);
   transition: transform .2s var(--ease-out), background-color .2s; pointer-events: none; }
 .qr.up .tag { top: auto; bottom: calc(100% + 14px); }

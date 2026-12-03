@@ -678,8 +678,13 @@
 .cz-flow__md li > p { margin: 0; }
 .cz-flow__md li > p + :is(p, ul, ol, pre, blockquote) { margin-top: var(--sp-1); }
 .cz-flow__md strong { color: var(--cz-flow-strong); font-weight: 600; }
-.cz-flow__md a { color: var(--accent); text-decoration: none; }
-.cz-flow__md a:hover { text-decoration: underline; }
+.cz-flow__md a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--text) 40%, transparent);
+  text-underline-offset: 2px;
+}
+.cz-flow__md a:hover { text-decoration-color: var(--accent); }
 .cz-flow__md blockquote { margin: 0 0 var(--sp-3); padding: 0 var(--sp-3); border-left: 3px solid var(--border-strong); color: var(--text-2); }
 .cz-flow__md hr { border: 0; border-top: 1px solid var(--border); margin: var(--sp-4) 0; }
 .cz-flow__md :not(pre) > code {

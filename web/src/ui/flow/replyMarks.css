@@ -31,11 +31,11 @@
   text-decoration-color: var(--accent);
   text-decoration-thickness: 1.5px;
   text-underline-offset: 3px;
-  background-color: color-mix(in srgb, var(--accent) 58%, transparent);
+  background-color: color-mix(in srgb, var(--text) 16%, transparent);
 }
 
 :root[data-theme="light"] ::highlight(cz-reply-flash) {
-  background-color: color-mix(in srgb, var(--accent) 50%, transparent);
+  background-color: color-mix(in srgb, var(--text) 14%, transparent);
 }
 
 /* 指针命中标记文字时，答复容器临时切换手型光标 */

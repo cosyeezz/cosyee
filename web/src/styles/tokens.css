@@ -58,20 +58,20 @@
   --text: #ece9e5;
   --text-2: #bcb8b4;
   --text-3: #99958f;
-  --accent: #4a90e2;
+  --accent: #e8e2d8;
   --dot-running: #3ddc97;
-  --dot-unread: #4a9eff;
+  --dot-unread: var(--accent);
   --dot-attention: #ff8a3d;
   --danger: #ff5d5d;
   --warn: #f5a524;
   --new-chat: #ff8c42;
   --shadow: 0 8px 28px rgba(0, 0, 0, .45);
   --scrim: rgba(0, 0, 0, .45);
-  --on-accent: #ffffff;
+  --on-accent: #1b1916;
 
-  --ctx-1: #3b82f6;
-  --ctx-2: #f97316;
-  --ctx-3: #14b8a6;
+  --ctx-1: #7f9cc4;
+  --ctx-2: #b48fb0;
+  --ctx-3: #5fae98;
   --ctx-other: #9ca3af;
   --ctx-buffer: #6b7280;
   --ctx-free: #2b2826;
@@ -86,9 +86,9 @@
   --mat-edge: rgb(255 255 255 / .07);
   --mat-hi: inset 0 1px 0 rgb(255 255 255 / .06);
   --mat-grain-o: .05;
-  /* 整个外壳底下的环境光：左上一抹冷蓝、右下一抹暖橙，透过磨砂层隐约可见 */
+  /* 整个外壳底下的环境光：左上一抹暖中性光、右下一抹暖橙，透过磨砂层隐约可见 */
   --ambient:
-    radial-gradient(1100px 680px at 8% -12%, rgb(74 144 226 / .13), transparent 62%),
+    radial-gradient(1100px 680px at 8% -12%, rgb(232 226 216 / .06), transparent 62%),
     radial-gradient(900px 620px at 104% 112%, rgb(255 140 66 / .09), transparent 60%),
     radial-gradient(700px 500px at 60% 40%, rgb(139 123 255 / .04), transparent 70%);
 }
@@ -108,15 +108,19 @@
   --text: #1d1c1a;
   --text-2: #4a4845;
   --text-3: #6b6864;
-  --accent: #2f6fd1;
+  --accent: #2b2723;
+  --on-accent: #f6f2ec;
   --dot-running: #0f9d63;
-  --dot-unread: #2f6fd1;
+  --dot-unread: var(--accent);
   --dot-attention: #e2620f;
   --danger: #dc2f3f;
   --warn: #c77d0a;
   --new-chat: #d9601a;
   --scrim: rgba(20, 18, 15, .18);
   --shadow: 0 10px 30px rgba(20, 18, 15, .10), 0 1px 3px rgba(20, 18, 15, .06);
+  --ctx-1: #5d7fae;
+  --ctx-2: #9a6f96;
+  --ctx-3: #3f9580;
   --ctx-free: #ebe9e5;
 
   --mat-panel: rgb(246 245 243 / .74);
@@ -128,7 +132,7 @@
   --mat-hi: inset 0 1px 0 rgb(255 255 255 / .9);
   --mat-grain-o: .035;
   --ambient:
-    radial-gradient(1100px 680px at 8% -12%, rgb(47 111 209 / .09), transparent 62%),
+    radial-gradient(1100px 680px at 8% -12%, rgb(43 39 35 / .05), transparent 62%),
     radial-gradient(900px 620px at 104% 112%, rgb(217 96 26 / .07), transparent 60%),
     radial-gradient(700px 500px at 60% 40%, rgb(139 123 255 / .04), transparent 70%);
 }

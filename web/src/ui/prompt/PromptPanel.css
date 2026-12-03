@@ -167,8 +167,8 @@
   cursor: pointer;
 }
 .cz-prompt__btn:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
-.cz-prompt__btn--primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
-.cz-prompt__btn--primary:hover:not(:disabled) { background: var(--accent); color: var(--on-accent); filter: brightness(1.08); }
+.cz-prompt__btn--primary { border-color: var(--border-strong); background: var(--bg-elev); color: var(--text); }
+.cz-prompt__btn--primary:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
 .cz-prompt__btn:disabled { opacity: .45; cursor: default; }
 .cz-prompt__more { margin-top: var(--sp-1); text-align: center; font-size: var(--fs-xs); color: var(--text-3); }
 

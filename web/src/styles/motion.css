@@ -35,8 +35,8 @@
   --glass-shadow: 0 1px 2px rgb(60 40 20 / .1), 0 6px 14px -6px rgb(60 40 20 / .22);
   --glass-sheen: radial-gradient(120% 90% at 18% 0%, rgb(255 255 255 / .9), transparent 60%);
 
-  --spot-fill: color-mix(in srgb, var(--accent) 6%, transparent);
-  --spot-edge: color-mix(in srgb, var(--accent) 55%, transparent);
+  --spot-fill: color-mix(in srgb, var(--text) 4%, transparent);
+  --spot-edge: color-mix(in srgb, var(--text) 18%, transparent);
 
   --beam-head: color-mix(in oklab, var(--accent) 80%, #fff);
   --beam-tail: color-mix(in oklab, var(--accent) 50%, transparent);

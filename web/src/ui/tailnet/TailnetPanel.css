@@ -287,13 +287,13 @@
 .cz-tn-btn.is-ghost:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
 
 .cz-tn-btn.is-accent {
-  border-color: transparent;
-  background: var(--accent);
-  color: var(--on-accent);
-  box-shadow: inset 0 1px 0 rgb(255 255 255 / .18);
+  border-color: var(--border-strong);
+  background: var(--bg-elev);
+  color: var(--text);
+  box-shadow: none;
 }
 
-.cz-tn-btn.is-accent:hover:not(:disabled) { filter: brightness(1.07); background: var(--accent); }
+.cz-tn-btn.is-accent:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
 
 .cz-tn-btn.is-primary {
   border-color: transparent;

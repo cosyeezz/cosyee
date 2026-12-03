@@ -888,12 +888,13 @@
   background: var(--bg-hover);
 }
 .cz-ledger-btn.is-primary {
-  border-color: var(--accent);
-  background: var(--accent);
-  color: var(--on-accent);
+  border-color: var(--border-strong);
+  background: var(--bg-elev);
+  color: var(--text);
 }
 .cz-ledger-btn.is-primary:hover {
-  background: color-mix(in srgb, var(--accent) 88%, var(--text));
+  background: var(--bg-hover);
+  color: var(--text);
 }
 
 /* ───── 骨架加载（共用视口坐标斜向光带，1.5s 循环） ───── */

@@ -276,13 +276,14 @@
 }
 
 .cz-ep__banner-btn.is-primary {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--on-accent);
+  background: var(--bg-elev);
+  border-color: var(--border-strong);
+  color: var(--text);
 }
 
 .cz-ep__banner-btn.is-primary:hover:not(:disabled) {
-  filter: brightness(1.06);
+  background: var(--bg-hover);
+  color: var(--text);
 }
 
 .cz-ep__banner-btn.is-danger {
@@ -522,14 +523,16 @@
 }
 
 .cz-ep__save-btn.is-dirty {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--on-accent);
+  background: var(--bg-elev);
+  border-color: var(--border-strong);
+  color: var(--text);
+  font-weight: 600;
   cursor: pointer;
 }
 
 .cz-ep__save-btn.is-dirty:hover:not(:disabled) {
-  filter: brightness(1.06);
+  background: var(--bg-hover);
+  color: var(--text);
 }
 
 .cz-ep__save-btn:disabled {
