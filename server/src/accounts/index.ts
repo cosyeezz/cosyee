@@ -789,6 +789,7 @@ export class Accounts {
             ...(ps.kirocli !== undefined ? { kirocli: ps.kirocli, kirocliReason: ps.kirocliReason ?? null } : {}),
             email,
             ...(api.models ? { models: api.models } : {}),
+            ...(api.modelsCustom ? { modelsCustom: true } : {}),
           },
         });
       } else if (api) {
@@ -1122,6 +1123,27 @@ export class Accounts {
   /** Kiro 模型映射重新拉取后变了：作废该账号的模型缓存并通知前端刷新 */
   kiroModelsChanged(id: string): void {
     this.deps.onChanged({ reset: id, notify: 'refresh' });
+  }
+
+  /**
+   * 手动设置 Kiro 账号的模型映射（之后后台刷新不再覆盖）；models = null 表示恢复自动，
+   * 只清掉自定义标记、暂留旧映射，由调用方随后从 kiro.rs 重新拉取。
+   * 有执行中的会话就拒绝；空闲的进程先停掉（环境变量还是旧映射）。
+   */
+  saveKiroModels(id: string, models: unknown): Promise<void> {
+    return this.serial(async () => {
+      const dir = this.existingKiroDir(id);
+      const map = models === null ? null : normalizeModelMap(models);
+      if (models !== null && !map) throw new HttpError(400, '模型映射是空的；要回到自动映射请用「恢复自动」');
+      const running = this.deps.running(id);
+      if (running > 0) throw new HttpError(409, `该账号有 ${running} 个会话正在执行，请等它们结束后再修改`);
+      await this.stopAccountProcesses(id);
+      const cur = readApiConfig(dir);
+      if (!cur?.kiro) throw new HttpError(400, '该账号不是 Kiro 账号');
+      const { modelsCustom: _drop, ...rest } = cur;
+      writeApiConfig(dir, map ? { ...rest, models: map, modelsCustom: true } : rest);
+      this.deps.onChanged({ reset: id, notify: 'refresh' });
+    });
   }
 
   /** Kiro 账号的邮箱等显示信息变了：只刷新列表 */

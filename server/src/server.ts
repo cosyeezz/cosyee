@@ -1044,6 +1044,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       },
       discardDir: (dir) => accounts!.discardKiroDir(dir),
       modelsChanged: (id) => accounts!.kiroModelsChanged(id),
+      saveModels: (id, models) => accounts!.saveKiroModels(id, models),
       infoChanged: () => accounts!.kiroInfoChanged(),
     },
   });

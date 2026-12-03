@@ -16,6 +16,14 @@ interface ParsedModel {
   date: number;
 }
 
+/**
+ * Kiro 的点号写法 → 官方 id：claude-opus-5.5 → claude-opus-5-5。kiro.rs 两种写法都接受，
+ * 但 CLI 与价格表只认官方写法（认不出时 CLI 按旧 Opus 档位报花费）。其它 id 原样返回。
+ */
+export function officialModelId(id: string): string {
+  return MODEL_RE.test(id) ? id.replace(/^(claude-[a-z]+-\d+)\.(\d{1,2})/, '$1-$2') : id;
+}
+
 function parseModelId(id: string): ParsedModel | null {
   const m = MODEL_RE.exec(id);
   if (!m) return null;
@@ -37,13 +45,14 @@ function compareVersion(a: ParsedModel, b: ParsedModel): number {
  * - 每个系列版本最高的进 alias[系列]；没有的系列不配
  * - 其余（旧版本、认不出的）进 extra
  * - 带 -thinking 后缀的丢掉（Kiro 的 thinking 变体由客户端参数控制，不单独当模型）
+ * - Claude 模型统一换成官方 id（见 officialModelId）
  * 一个模型都没有时返回 null。
  */
 export function buildKiroModelMap(ids: readonly string[]): ApiModelMap | null {
   const seen = new Set<string>();
   const list: string[] = [];
   for (const raw of ids) {
-    const id = raw.trim();
+    const id = officialModelId(raw.trim());
     if (!id || id.endsWith('-thinking') || seen.has(id)) continue;
     seen.add(id);
     list.push(id);

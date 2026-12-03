@@ -344,6 +344,10 @@ export const api = {
   kiroLoginStatus: (loginId: string) => reqDetailed<AccountLogin>('GET', `/api/kiro/login/${encodeURIComponent(loginId)}`),
   kiroLoginCancel: (loginId: string) => req<{ ok: true }>('POST', `/api/kiro/login/${encodeURIComponent(loginId)}/cancel`, {}),
   kiroBalance: (account: string) => req<KiroBalance>('GET', `/api/kiro/balance?${q({ account })}`),
+  /** Kiro 账号可用的模型（映射表下拉用） */
+  kiroModelList: (account: string) => req<ApiModelListing>('GET', `/api/kiro/models?${q({ account })}`),
+  /** 手动设置 Kiro 账号的模型映射；models = null = 恢复自动 */
+  saveKiroModels: (account: string, models: ApiModelMap | null) => req<{ ok: true }>('POST', '/api/kiro/models', { account, models }),
   /** Antigravity（agy）多账号：列表、切换、登录、授权码、取消、移除、改备注名 */
   agyAccounts: (refresh = false) => req<AgyAccountList>('GET', '/api/agy-accounts' + (refresh ? '?refresh=1' : '')),
   switchAgyAccount: (id: string) => req<{ ok: true }>('POST', '/api/agy-accounts/switch', { id }),

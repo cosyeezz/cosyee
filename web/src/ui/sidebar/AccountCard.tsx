@@ -316,6 +316,8 @@ export function ClaudeCardBody({
     facts.push(kiroStateFact(a.kiro, balance));
     const cli = kirocliFact(a.kiro);
     if (cli) facts.push(cli);
+    const mf = modelFact(a.kiro.models);
+    if (mf) facts.push({ ...mf, label: a.kiro.modelsCustom ? '模型映射（自定义）' : '模型映射（自动）' });
   }
   return (
     <Body

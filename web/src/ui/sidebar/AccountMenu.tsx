@@ -24,6 +24,7 @@ import { CodexAccountDialog } from './CodexAccountDialog';
 import { DshAccountDialog } from './DshAccountDialog';
 import { PiAccountDialog } from './PiAccountDialog';
 import { KiroAccountDialog } from './KiroAccountDialog';
+import { KiroModelsDialog, type KiroModelsDialogProps } from './KiroModelsDialog';
 import { AccountManager, type AddDialogKind } from './AccountManager';
 import { AccountModeSwitch } from './AccountModeSwitch';
 import {
@@ -167,6 +168,8 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
   const [piSwitching, setPiSwitching] = useState<string | null>(null);
   const [delegateDefaultBusy, setDelegateDefaultBusy] = useState<string | null>(null);
   const [dialog, setDialog] = useState<DialogState | null>(null);
+  /** 正在编辑模型映射的 Kiro 账号 */
+  const [kiroModels, setKiroModels] = useState<KiroModelsDialogProps['account'] | null>(null);
   /** 弹层或管理面板开着时每分钟推进一次，驱动额度重置倒计时与到期提示刷新 */
   const [now, setNow] = useState(() => Date.now());
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -634,6 +637,11 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
     openDialog({ kind: 'api', resume: null, editApi: { id: a.id, label: a.label, title: entryTitle(a), api: a.api } });
   };
 
+  const editKiroModels = (a: AccountEntry) => {
+    if (!a.kiro) return;
+    setKiroModels({ id: a.id, title: entryTitle(a), models: a.kiro.models, custom: !!a.kiro.modelsCustom });
+  };
+
   const rename = async (a: AccountEntry, label: string) => {
     setError(null);
     try {
@@ -1084,7 +1092,7 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
           codexSwitching={codexSwitching}
           codebuddySwitching={codebuddySwitching}
           dshSwitching={dshSwitching}
-          covered={!!dialog}
+          covered={!!dialog || !!kiroModels}
           notice={notice}
           onClose={() => {
             setManage(false);
@@ -1097,6 +1105,7 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
           }}
           onRelogin={relogin}
           onEditApi={editApi}
+          onEditKiroModels={editKiroModels}
           onRename={rename}
           onRemove={remove}
           onDedupe={async () => {
@@ -1161,6 +1170,9 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
       )}
       {dialog?.kind === 'api' && (
         <ApiAccountDialog edit={dialog.editApi} onClose={closeDialog} onDone={loadClaude} onSwitch={dialogSwitchClaude} />
+      )}
+      {kiroModels && (
+        <KiroModelsDialog account={kiroModels} onClose={() => setKiroModels(null)} onDone={loadClaude} />
       )}
       {dialog?.kind === 'kiro' && (
         <KiroAccountDialog relogin={dialog.relogin} resume={dialog.resume} onClose={closeDialog} onDone={onDialogDone} onSwitch={dialogSwitchClaude} />

@@ -19,7 +19,7 @@ import { createKiroAdapter } from './components/kiro.js';
 import { ComponentUpdater } from './components/updater.js';
 import { createHandler } from './http.js';
 import { KiroEngine, KiroService, KIRO_ENGINE_MISSING, KIRO_SERVICE_STOPPED } from './kiro/index.js';
-import { buildKiroModelMap } from './kiro/models.js';
+import { buildKiroModelMap, officialModelId } from './kiro/models.js';
 import {
   KiroProxyManager,
   createServiceConfig,
@@ -298,6 +298,7 @@ function makeHarness(opts: {
       kiroEmailTaken: (email, except) => accounts.kiroEmailTaken(email, except),
       modelsChanged: (id) => modelsChanged.push(id),
       infoChanged: () => accounts.kiroInfoChanged(),
+      saveModels: (id, models) => accounts.saveKiroModels(id, models),
     },
     engine: {
       env: () => ({ ...process.env, ...(fakeBin ? { COSYEE_KIRO_RS: fakeBin } : {}) }),
@@ -424,15 +425,27 @@ describe('buildKiroModelMap（模型映射）', () => {
     expect(JSON.stringify(map)).not.toContain('thinking');
   });
 
-  it('Kiro 的点号版本号（claude-sonnet-5.5）也能比出最高版本', () => {
+  it('Kiro 的点号版本号（claude-sonnet-5.5）也能比出最高版本，并换成官方 id（CLI 与价格表只认短横线）', () => {
     const map = buildKiroModelMap([
       'auto', 'claude-haiku-4.5', 'claude-haiku-5.5', 'claude-opus-4.8', 'claude-opus-5', 'claude-opus-5.5',
-      'claude-sonnet-4.6', 'claude-sonnet-5', 'claude-sonnet-5.5', 'glm-5',
+      'claude-sonnet-4.6', 'claude-sonnet-5', 'claude-sonnet-5.5', 'glm-5', 'claude-opus-5-5',
     ]);
     expect(map?.alias).toEqual({
-      opus: { id: 'claude-opus-5.5' }, sonnet: { id: 'claude-sonnet-5.5' }, haiku: { id: 'claude-haiku-5.5' },
+      opus: { id: 'claude-opus-5-5' }, sonnet: { id: 'claude-sonnet-5-5' }, haiku: { id: 'claude-haiku-5-5' },
     });
-    expect(map?.extra?.map((m) => m.id)).toContain('claude-opus-5');
+    const extra = map?.extra?.map((m) => m.id) ?? [];
+    expect(extra).toContain('claude-opus-5');
+    expect(extra).toContain('claude-opus-4-8');
+    expect(extra).toContain('glm-5');
+    expect(JSON.stringify(map)).not.toMatch(/claude-[a-z]+-\d+\.\d/);
+  });
+
+  it('officialModelId 只改 Claude 模型的点号，其它 id 原样', () => {
+    expect(officialModelId('claude-opus-5.5')).toBe('claude-opus-5-5');
+    expect(officialModelId('claude-sonnet-4.6-20250929')).toBe('claude-sonnet-4-6-20250929');
+    expect(officialModelId('claude-opus-5-5')).toBe('claude-opus-5-5');
+    expect(officialModelId('glm-4.6')).toBe('glm-4.6');
+    expect(officialModelId('claude-opus-5.5-thinking')).toBe('claude-opus-5.5-thinking');
   });
 
   it('只有 fable 5-1 时只配 fable；版本按数字比较而不是字符串（4-10 > 4-9）', () => {
@@ -1167,6 +1180,40 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     expect(h.modelsChanged).toEqual([id]);
     await h.kiro.dispose();
   });
+
+  it('自定义映射：保存后标记自定义、刷新不覆盖、列表带出；空映射 400、忙会话 409；恢复自动后重新拉取', async () => {
+    const runningMap = new Map<string, number>();
+    const h = makeHarness({ runningMap });
+    const { id, dir } = await loginApiKey(h, 'ksk_valid_key_001');
+
+    h.server.models = ['claude-opus-5.5', 'claude-sonnet-5.5', 'glm-5'];
+    const listing = await h.kiro.modelList(id);
+    expect(listing.models).toEqual(['claude-opus-5-5', 'claude-sonnet-5-5', 'glm-5']);
+
+    const custom = { alias: { opus: { id: 'claude-opus-4-8' } }, extra: [{ id: 'glm-5' }] };
+    await h.kiro.saveModels(id, custom);
+    expect(readApiConfig(dir)).toMatchObject({ models: custom, modelsCustom: true });
+    expect(h.changes.at(-1)).toEqual({ reset: id, notify: 'refresh' });
+    expect(h.accounts.list().list.find((x) => x.id === id)!.kiro).toMatchObject({ models: custom, modelsCustom: true });
+
+    expect(await h.kiro.refreshModels(id)).toBe(false);
+    expect(readApiConfig(dir)!.models).toEqual(custom);
+
+    await expect(h.kiro.saveModels(id, {})).rejects.toMatchObject({ status: 400 });
+    runningMap.set(id, 1);
+    await expect(h.kiro.saveModels(id, null)).rejects.toMatchObject({ status: 409 });
+    expect(readApiConfig(dir)!.modelsCustom).toBe(true);
+    runningMap.delete(id);
+
+    await h.kiro.saveModels(id, null);
+    const auto = readApiConfig(dir)!;
+    expect(auto.modelsCustom).toBeUndefined();
+    expect(auto.models).toEqual({
+      alias: { opus: { id: 'claude-opus-5-5' }, sonnet: { id: 'claude-sonnet-5-5' } },
+      extra: [{ id: 'glm-5' }],
+    });
+    await h.kiro.dispose();
+  });
 });
 
 describe('随 cosyee 启动与账号凭据状态', () => {
@@ -1304,6 +1351,22 @@ describe('HTTP /api/kiro 与 /api/components/kiro 路由（含 HTTP/1.0 无请�
         limit: 500,
         resetsAt: 1700000000500,
       });
+
+      // GET / POST /api/kiro/models：拉模型列表、保存自定义映射、缺参数 400
+      expect((await fetch(`http://127.0.0.1:${port}/api/kiro/models`)).status).toBe(400);
+      const ml = await fetch(`http://127.0.0.1:${port}/api/kiro/models?account=${accId}`);
+      expect(ml.status).toBe(200);
+      expect(Array.isArray((await ml.json()).models)).toBe(true);
+      const post = (body: unknown) => fetch(`http://127.0.0.1:${port}/api/kiro/models`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      expect((await post({ account: accId })).status).toBe(400);
+      const saved = await post({ account: accId, models: { alias: { opus: { id: 'claude-opus-4-8' } } } });
+      expect(saved.status).toBe(200);
+      expect(await saved.json()).toEqual({ ok: true });
+      expect((await post({ account: accId, models: null })).status).toBe(200);
 
       // 2. 远程请求（带 Tailscale-User-Login 头）调 update 与 stop 返回 403；旧接口已删除
       expect((await fetch(`http://127.0.0.1:${port}/api/kiro/engine/build`, { method: 'POST' })).status).toBe(404);

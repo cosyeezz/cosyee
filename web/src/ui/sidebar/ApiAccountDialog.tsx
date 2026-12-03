@@ -75,7 +75,7 @@ export interface ApiAccountDialogProps {
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /** 对话框内容区的滚动状态：上面滚走了内容 → 标题下画分隔线；下面还有内容 → 按钮栏上画分隔线 */
-function useScrollEdges(ref: RefObject<HTMLElement>): { top: boolean; bottom: boolean } {
+export function useScrollEdges(ref: RefObject<HTMLElement>): { top: boolean; bottom: boolean } {
   const [edges, setEdges] = useState({ top: false, bottom: false });
   useEffect(() => {
     const el = ref.current;

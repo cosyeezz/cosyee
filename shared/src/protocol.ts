@@ -517,8 +517,10 @@ export interface AccountKiroInfo {
   credential: KiroCredentialState;
   /** credential 为 disabled 时 kiro.rs 给的原因 */
   credentialReason?: string | null;
-  /** 从服务 /v1/models 自动拉取生成的模型映射；还没拉到 = 没有，菜单用 CLI 内置别名 */
+  /** 模型映射：默认从服务 /v1/models 自动拉取生成；还没拉到 = 没有，菜单用 CLI 内置别名 */
   models?: ApiModelMap;
+  /** models 是用户手动配置的（后台刷新不覆盖）；没有 = 自动 */
+  modelsCustom?: boolean;
   /** 该账号能否作为 Kiro CLI 子代理后端（共用 kiro.rs 里的同一份凭据）：本机装了 kiro-cli 且凭据可用 */
   kirocli?: boolean;
   /** kirocli 为 false 时的原因（没装 kiro-cli / 旧版独立端口账号 / 凭据不可用） */

@@ -3,12 +3,12 @@
 // 提供：添加账号、重新登录换凭据、移除账号、查余额、读凭据状态、拉模型映射。
 import fs from 'node:fs';
 import path from 'node:path';
-import type { KiroBalance, KiroLoginMethod } from '@cosyee/shared';
+import type { ApiModelListing, KiroBalance, KiroLoginMethod } from '@cosyee/shared';
 import { type KiroAccountMeta, cleanKiroEmail, isLegacyKiro, readApiConfig, writeApiConfig } from '../accounts/api-config.js';
 import { HttpError } from '../workspaces.js';
 import { recordKiroBalanceSnapshot } from '../ledger/collect/kiro.js';
 import { delegateQuota } from '../delegate/quota.js';
-import { fetchKiroModels, buildKiroModelMap } from './models.js';
+import { fetchKiroModels, buildKiroModelMap, officialModelId } from './models.js';
 import { type AdminResponse, type KiroProxyManager, adminErrorMessage } from './proxy.js';
 import { type KiroCredentialEntry, sanitizeKiroError } from './sanitize.js';
 
@@ -197,6 +197,7 @@ export class KiroAccountAdmin {
         authType: 'apiKey',
         kiro: meta,
         ...(prev?.models ? { models: prev.models } : {}),
+        ...(prev?.modelsCustom ? { modelsCustom: true } : {}),
       });
       return meta;
     } catch (e) {
@@ -341,7 +342,8 @@ export class KiroAccountAdmin {
    */
   async refreshModels(accountId: string, dir: string, notify = true): Promise<boolean> {
     const api = readApiConfig(dir);
-    if (!api?.kiro || isLegacyKiro(api.kiro)) return false;
+    // 用户手动配置过映射就不再自动覆盖（「恢复自动」时先清掉标记再刷新）
+    if (!api?.kiro || isLegacyKiro(api.kiro) || api.modelsCustom) return false;
     try {
       await this.proxy.ready();
       const port = this.proxy.port();
@@ -350,13 +352,29 @@ export class KiroAccountAdmin {
       if (!map) return false;
       // 拉取期间 baseUrl 等字段可能变了，写之前重新读
       const cur = readApiConfig(dir);
-      if (!cur?.kiro || JSON.stringify(cur.models ?? null) === JSON.stringify(map)) return false;
+      if (!cur?.kiro || cur.modelsCustom || JSON.stringify(cur.models ?? null) === JSON.stringify(map)) return false;
       writeApiConfig(dir, { ...cur, models: map });
       if (notify) this.opts.onModelsChanged?.(accountId);
       return true;
     } catch (e) {
       this.log(`刷新 Kiro 模型列表失败：${sanitizeKiroError(e)}`);
       return false;
+    }
+  }
+
+  /** 账号可用的模型 id（映射表下拉用，Claude 模型已换成官方 id）；拉不到抛 HttpError */
+  async listModels(dir: string): Promise<ApiModelListing> {
+    const api = readApiConfig(dir);
+    if (!api?.kiro) throw new HttpError(400, '不是 Kiro 账号');
+    if (isLegacyKiro(api.kiro)) throw new HttpError(409, '这是旧版的 Kiro 账号，请重新登录');
+    await this.proxy.ready();
+    const port = this.proxy.port();
+    if (!port) throw new HttpError(503, 'kiro.rs 服务没有在运行');
+    try {
+      const ids = await fetchKiroModels(port, api.apiKey, this.opts.fetch ?? this.proxy.fetchFn());
+      return { url: `http://127.0.0.1:${port}/v1/models`, models: [...new Set(ids.map(officialModelId))] };
+    } catch (e) {
+      throw new HttpError(502, sanitizeKiroError(e));
     }
   }
 

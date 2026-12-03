@@ -789,6 +789,18 @@ export function createHandler(deps: HttpDeps) {
       if (!id) throw new HttpError(400, '缺少 account');
       return sendJson(res, 200, await kiro.balance(id));
     }
+    if (method === 'GET' && p === '/api/kiro/models') {
+      const id = q.get('account');
+      if (!id) throw new HttpError(400, '缺少 account');
+      return sendJson(res, 200, await kiro.modelList(id));
+    }
+    if (method === 'POST' && p === '/api/kiro/models') {
+      const body = await readJson(req);
+      if (typeof body.account !== 'string') throw new HttpError(400, '缺少 account');
+      if (body.models === undefined) throw new HttpError(400, '缺少 models');
+      await kiro.saveModels(body.account, body.models);
+      return sendJson(res, 200, { ok: true });
+    }
     throw new HttpError(404, '未找到');
   }
 

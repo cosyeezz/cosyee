@@ -406,6 +406,46 @@ describe('AccountMenu Kiro 集成', () => {
     }
   });
 
+  it('管理面板：Kiro 卡片「模型映射」打开映射表，下拉来自 kiro.rs，保存为自定义，可恢复自动', async () => {
+    const auto = { alias: { opus: { id: 'claude-opus-5-5' } } };
+    let custom = false;
+    const kiroAcc = () => acctEntry({
+      id: 'k1', label: 'Kiro 主号', name: 'Kiro 主号', plan: null, loggedIn: true, active: false, isDefault: false,
+      kiro: { method: 'builderId', proxy: 'ready', error: null, credential: 'ok', models: auto, ...(custom ? { modelsCustom: true } : {}) },
+    });
+    routes = {
+      'GET /api/accounts': () => ({ body: { mode: 'switch', list: [acctEntry({}), kiroAcc()], login: null } satisfies AccountList }),
+      'GET /api/kiro': () => ({ body: kiroStatusOf() }),
+      'GET /api/kiro/models?account=k1': () => ({ body: { url: 'http://127.0.0.1:1/v1/models', models: ['claude-opus-5-5', 'claude-sonnet-5-5'] } }),
+      'POST /api/kiro/models': (b) => {
+        custom = (b as { models: unknown }).models !== null;
+        return { body: { ok: true } };
+      },
+    };
+    await openManager();
+    click(btnIn(document.querySelector('.cz-acct-menu'), '管理账号')!);
+    await flush();
+    click(btnIn(cardOf('Kiro 主号'), '模型映射')!);
+    await flush();
+
+    const dlg = topDlg()!;
+    expect(dlg.getAttribute('aria-label')).toBe('模型映射：Kiro 主号');
+    expect(dlg.textContent).toContain('当前是自动映射');
+    expect(dlg.textContent).toContain('拉到 2 个模型');
+    expect(btnIn(dlg, '恢复自动')).toBeUndefined();
+    click(btnIn(dlg, '保存')!);
+    await flush();
+    expect(calls.find((c) => c.method === 'POST')?.body).toEqual({ account: 'k1', models: auto });
+
+    await flush();
+    click(btnIn(cardOf('Kiro 主号'), '模型映射')!);
+    await flush();
+    expect(topDlg()!.textContent).toContain('当前是自定义映射');
+    click(btnIn(topDlg(), '恢复自动')!);
+    await flush();
+    expect(calls.filter((c) => c.method === 'POST').at(-1)?.body).toEqual({ account: 'k1', models: null });
+  });
+
   it('管理面板：手动停止时 kiro.rs 一行显示「已手动停止」，没装时只有「安装」；对话框提示到客户端「组件」启动', async () => {
     const kiroAcc = acctEntry({
       id: 'k1', label: 'Kiro 主号', name: 'Kiro 主号', plan: null, loggedIn: true, active: false, isDefault: false,
