@@ -2837,6 +2837,7 @@ export class DelegateJobs {
                   ? { routeAccountId: rec.accountId }
                   : {}),
             ...(ctx.account ? { account: ctx.account } : {}),
+            ...(this.o.sessionId ? { parentSessionId: this.o.sessionId } : {}),
             ...(ctx.readOnly ? { readOnly: true } : {}),
             ...(isReadOnly(job.agent) ? { agentReadOnly: true } : {}),
             ...(job.agent.tools !== undefined ? { tools: job.agent.tools } : {}),

@@ -1,7 +1,7 @@
 // 前端访问后端的唯一入口。UI 组件只调用这里的函数；开发阶段可以用 web/src/mock 下的数据代替。
 import type {
   AgyAccountList, BrowserHistoryItem, BrowserMarks, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateAccountGroup, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, AccountMode, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, LedgerBackend, LedgerSummary, LedgerSummaryRange, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SessionActivity as SessionActivitySummary, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechSettingsPatch, SpeechSettingsView, SpeechStatus, SpeechTestOptions, SpeechTestResult, SpeechUsageKind, SpeechUsageView, SubagentConfig, SubagentMode, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, UsageInfo, VideoSettings, VideoStatus, Workspace,
-  EvolveApplyInput, EvolveChange, EvolveIssue, EvolveIssueList, EvolveListResult, EvolveMemoryView, EvolveReportInput, IssueLayer, IssueStatus, MonitorStats, NetworkFixPrompt, NetworkStatus, SessionUsageByAccount,
+  EvolveApplyInput, EvolveChange, EvolveIssue, EvolveIssueList, EvolveListResult, EvolveMemoryView, EvolveMetrics, EvolveReportInput, IssueLayer, IssueStatus, MonitorStats, NetworkFixPrompt, NetworkStatus, SessionUsageByAccount,
   TailnetAuthKey, TailnetAuthKeyInput, TailnetCredInfo, TailnetCredInput, TailnetDeviceList, TailnetOpResult, TailnetOverview, TailnetPruneResult, TransferRecord, TransferState, TransferTarget,
   CollabInfo, CollabPeersResponse, CollabSettings,
   DesignApplyResult, DesignBoardData, DesignBoardFile, DesignBoardList, DesignBoardPutResult, DesignCheckResult, DesignCodegenResult, DesignData, DesignOverview, DesignPutResult,
@@ -654,6 +654,7 @@ export const api = {
   evolveChanges: () => req<{ changes: EvolveChange[] }>('GET', '/api/evolve/changes'),
   /** 「记忆」页：各已登记工作空间的记忆文件清单与整理状态（只读） */
   evolveMemory: () => req<EvolveMemoryView>('GET', '/api/evolve/memory'),
+  evolveMetrics: (force = false) => req<EvolveMetrics>('GET', `/api/evolve/metrics${force ? '?force=1' : ''}`),
   /** 运行监控：工具调用统计、慢调用与报错、孤儿进程（结束进程只由用户在面板上触发） */
   monitorStats: (sinceMs?: number) =>
     req<MonitorStats>('GET', `/api/monitor/stats${sinceMs === undefined ? '' : `?${q({ sinceMs: String(sinceMs) })}`}`),

@@ -144,10 +144,22 @@ interface RecordedReport {
 async function startMockReportServer(): Promise<{
   url: string;
   reports: RecordedReport[];
+  events: Record<string, unknown>[];
   close: () => Promise<void>;
 }> {
   const reports: RecordedReport[] = [];
+  const events: Record<string, unknown>[] = [];
   const server = http.createServer((req, res) => {
+    if (req.method === 'POST' && req.url === '/api/evolve/hello-event') {
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(Buffer.from(c)));
+      req.on('end', () => {
+        events.push(JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+      return;
+    }
     if (req.method === 'POST' && req.url === '/api/evolve/report') {
       const chunks: Buffer[] = [];
       req.on('data', (c) => chunks.push(Buffer.from(c)));
@@ -172,6 +184,7 @@ async function startMockReportServer(): Promise<{
   return {
     url: `http://127.0.0.1:${addr.port}`,
     reports,
+    events,
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
   };
 }
@@ -258,6 +271,7 @@ describe('cosyee-hello CLI 子命令', () => {
     const apiEnv = {
       COSYEE_API_URL: mock.url,
       COSYEE_AGENT_TOKEN: 'tok-hello-test',
+      COSYEE_SESSION_ID: 'sess-hello',
       COSYEE_USER_ASSETS_ROOT: assetsRoot,
       // 验证 CLI 忽略 CLAUDE_PROJECT_DIR，只使用 process.cwd()
       CLAUDE_PROJECT_DIR: emptyDir,
@@ -269,6 +283,7 @@ describe('cosyee-hello CLI 子命令', () => {
       expect(rRoot.code).toBe(0);
       expect(rRoot.stdout).toContain('auth 认证登录');
       expect(rRoot.stdout).toContain('billing 账单计费');
+      expect(mock.events.at(-1)).toMatchObject({ wsKey: mainKey, cmd: 'root', sessionId: 'sess-hello', hit: true });
 
       const rEmpty = await runCli(cliPath, ['root'], { cwd: emptyDir, env: apiEnv });
       expect(rEmpty.code).toBe(0);
@@ -282,6 +297,7 @@ describe('cosyee-hello CLI 子命令', () => {
       expect(rOpen.stdout).toContain('OAuth 回调');
       expect(rOpen.stdout).toContain('=== billing/index.md ===');
       expect(rOpen.stdout).toContain('发票生成');
+      expect(mock.events.at(-1)).toMatchObject({ cmd: 'open', args: 'auth billing' });
 
       const rOpenTooMany = await runCli(cliPath, ['open', 'a', 'b', 'c', 'd'], { cwd: repoDir, env: apiEnv });
       expect(rOpenTooMany.code).toBe(2);
@@ -294,6 +310,12 @@ describe('cosyee-hello CLI 子命令', () => {
       expect(rRead.stdout).toContain('fix: oauth callback token refresh');
       expect(rRead.stdout).toContain('=== billing/invoice.md ===');
       expect(rRead.stdout).toContain('feat: init auth and billing');
+      expect(mock.events.at(-1)).toMatchObject({
+        cmd: 'read',
+        leaves: ['auth/oauth.md', 'billing/invoice.md'],
+        paths: ['src/auth/oauth', 'src/billing/invoice.ts'],
+        hit: true,
+      });
 
       // 4. read --path：最长前缀优先（src/auth/oauth 优于 src/auth）
       const rPath = await runCli(cliPath, ['read', '--path', 'src\\auth\\oauth\\callback.ts'], {
@@ -305,6 +327,7 @@ describe('cosyee-hello CLI 子命令', () => {
       const loginPos = rPath.stdout.indexOf('=== auth/login.md ===');
       expect(oauthPos).toBeGreaterThanOrEqual(0);
       expect(loginPos).toBeGreaterThan(oauthPos);
+      expect(mock.events.at(-1)).toMatchObject({ cmd: 'read', leaves: ['auth/oauth.md', 'auth/login.md'], hit: true });
 
       const rNoPath = await runCli(cliPath, ['read', '--path', 'src/unknown/foo.ts'], {
         cwd: repoDir,
@@ -312,6 +335,7 @@ describe('cosyee-hello CLI 子命令', () => {
       });
       expect(rNoPath.code).toBe(0);
       expect(rNoPath.stdout).toContain('未找到与路径');
+      expect(mock.events.at(-1)).toMatchObject({ cmd: 'read', args: '--path src/unknown/foo.ts', leaves: [], hit: false });
 
       // 5. section：支持短名与 cosyee: 前缀，有内容时前置标题，缺失或纯空白输出空
       const projSecFile = path.join(assetsRoot, 'browser', 'projects', `${mainKey}.md`);
@@ -321,6 +345,8 @@ describe('cosyee-hello CLI 子命令', () => {
       const rSec1 = await runCli(cliPath, ['section', 'browser'], { cwd: repoDir, env: apiEnv });
       expect(rSec1.code).toBe(0);
       expect(rSec1.stdout).toBe('## 本项目补充\n\n本项目登录页地址：http://localhost:3000/login\n');
+
+      expect(mock.events.at(-1)).toMatchObject({ cmd: 'section', args: 'browser', hit: true });
 
       const rSec2 = await runCli(cliPath, ['section', 'cosyee:browser'], { cwd: repoDir, env: apiEnv });
       expect(rSec2.code).toBe(0);
@@ -356,8 +382,10 @@ describe('cosyee-hello CLI 子命令', () => {
       expect(mock.reports[0]!.token).toBe('tok-hello-test');
       expect(mock.reports[0]!.body).toMatchObject({
         target: `hello:${mainKey}`,
-        kind: 'doc_mismatch',
+        kind: 'kb_miss',
+        sessionId: 'sess-hello',
       });
+      expect(mock.events.at(-1)).toMatchObject({ cmd: 'miss', args: '支付回调超时', hit: false });
       expect(String(mock.reports[0]!.body.title)).toContain('支付回调超时');
       expect(String(mock.reports[0]!.body.evidence_note)).toContain('query: 支付回调超时');
       expect(String(mock.reports[0]!.body.evidence_note)).toContain('walked: billing/invoice');

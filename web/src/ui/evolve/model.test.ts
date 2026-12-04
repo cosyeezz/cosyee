@@ -107,6 +107,10 @@ describe('页签与记忆分组', () => {
     expect(memoryIdx).toBeLessThan(monitorIdx);
     expect(TAB_LABEL.watching).toBe('观察中');
     expect(TAB_LABEL.memory).toBe('记忆');
+    // 指标在记忆之后、运行监控之前
+    expect(STATUS_TAB.indexOf('metrics')).toBe(memoryIdx + 1);
+    expect(STATUS_TAB.indexOf('metrics')).toBeLessThan(monitorIdx);
+    expect(TAB_LABEL.metrics).toBe('指标');
     // 验证中紧跟待处理，已归档在已忽略之后
     expect(STATUS_TAB.indexOf('verifying')).toBe(STATUS_TAB.indexOf('open') + 1);
     expect(STATUS_TAB.indexOf('archived')).toBe(STATUS_TAB.indexOf('ignored') + 1);

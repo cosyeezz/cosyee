@@ -159,6 +159,44 @@ async function postReport(payload, { silent = false } = {}) {
   return true;
 }
 
+// 查询事件（面板指标用）：最多等 1 秒，任何失败都吞掉，不影响命令输出
+async function postEvent(ws, cmd, { args = '', leaves = [], paths = [], hit = true } = {}) {
+  try {
+    const api = loadAgentApi();
+    if (!api.apiUrl || !api.token) return;
+    const sessionId = (process.env.COSYEE_SESSION_ID || '').trim();
+    const bodyText = JSON.stringify({
+      wsKey: ws.wsKey,
+      cmd,
+      ...(sessionId ? { sessionId } : {}),
+      ...(args ? { args } : {}),
+      leaves,
+      paths,
+      hit,
+    });
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 1000);
+    try {
+      await fetchAgentApi(api, '/api/evolve/hello-event', (tok) => ({
+        method: 'POST',
+        headers: { 'x-cosyee-agent-token': tok, 'content-type': 'application/json' },
+        body: bodyText,
+        signal: ctl.signal,
+      }));
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    /* 忽略 */
+  }
+}
+
+function leafPathsOf(list) {
+  const out = [];
+  for (const item of list) for (const p of parseFrontmatterPaths(item.content)) if (!out.includes(p)) out.push(p);
+  return out;
+}
+
 function isSafeSegment(seg) {
   return Boolean(seg) && !seg.startsWith('.') && !/[\\\\/:]/.test(seg);
 }
@@ -380,6 +418,7 @@ async function main() {
     }
     const content = fs.readFileSync(rootFile, 'utf8').replace(/\\r\\n/g, '\\n');
     process.stdout.write(content.endsWith('\\n') ? content : content + '\\n');
+    await postEvent(ws, 'root');
     await runCheck(ws, { silent: true });
     return;
   }
@@ -410,6 +449,7 @@ async function main() {
       blocks.push(\`=== \${domain}/index.md ===\\n\${content}\`);
     }
     console.log(blocks.join('\\n\\n'));
+    await postEvent(ws, 'open', { args: domains.join(' ') });
     await runCheck(ws, { silent: true });
     return;
   }
@@ -460,11 +500,17 @@ async function main() {
       }
       if (matches.length === 0) {
         console.log(\`未找到与路径「\${normFile}」匹配的叶子；可先用 root / open 按领域查找，完成后用 miss 上报。\`);
+        await postEvent(ws, 'read', { args: \`--path \${normFile}\`, hit: false });
         return;
       }
       matches.sort((a, b) => b.score - a.score || a.rel.localeCompare(b.rel));
       const selected = matches.slice(0, MAX_BATCH);
       console.log(selected.map((m) => formatLeafOutput(ws, m.rel, m.content)).join('\\n\\n'));
+      await postEvent(ws, 'read', {
+        args: \`--path \${normFile}\`,
+        leaves: selected.map((m) => m.rel),
+        paths: leafPathsOf(selected),
+      });
       return;
     }
 
@@ -478,6 +524,7 @@ async function main() {
     }
 
     const blocks = [];
+    const readOk = [];
     for (const raw of leaves) {
       let rel = raw.replace(/\\\\/g, '/').trim();
       while (rel.startsWith('./')) rel = rel.slice(2);
@@ -493,9 +540,16 @@ async function main() {
         continue;
       }
       const content = fs.readFileSync(abs, 'utf8');
+      readOk.push({ rel, content });
       blocks.push(formatLeafOutput(ws, rel, content));
     }
     console.log(blocks.join('\\n\\n'));
+    await postEvent(ws, 'read', {
+      args: leaves.join(' '),
+      leaves: readOk.map((m) => m.rel),
+      paths: leafPathsOf(readOk),
+      hit: readOk.length > 0,
+    });
     return;
   }
 
@@ -539,10 +593,12 @@ async function main() {
     const found = foundParts.filter(Boolean);
     await postReport({
       target: \`hello:\${ws.wsKey}\`,
-      kind: 'doc_mismatch',
+      kind: 'kb_miss',
       title: \`知识库未命中：\${query.slice(0, 60)}\`,
+      ...((process.env.COSYEE_SESSION_ID || '').trim() ? { sessionId: process.env.COSYEE_SESSION_ID.trim() } : {}),
       evidence_note: \`query: \${query}\\nwalked: \${walked || '（无）'}\\nfound: \${found.length ? found.join(', ') : '（无）'}\`,
     });
+    await postEvent(ws, 'miss', { args: query, hit: false });
     console.log(\`已上报未命中记录（target: hello:\${ws.wsKey}）。\`);
     return;
   }
@@ -558,8 +614,8 @@ async function main() {
     const assetsRoot = (process.env.COSYEE_USER_ASSETS_ROOT || '').trim();
     if (!skillDir || !assetsRoot) return;
     const filePath = path.join(assetsRoot, skillDir, 'projects', \`\${ws.wsKey}.md\`);
-    if (!fs.existsSync(filePath)) return;
-    const content = fs.readFileSync(filePath, 'utf8').replace(/\\r\\n/g, '\\n').trim();
+    const content = fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8').replace(/\\r\\n/g, '\\n').trim() : '';
+    await postEvent(ws, 'section', { args: shortName, hit: Boolean(content) });
     if (!content) return;
     const out = /^#{1,6}\\s/.test(content) ? content : \`## 本项目补充\\n\\n\${content}\`;
     process.stdout.write(out + '\\n');

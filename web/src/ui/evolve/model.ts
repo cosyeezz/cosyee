@@ -7,6 +7,7 @@ import type {
   EvolveIssue,
   EvolveMemoryEntry,
   EvolveMemoryView,
+  EvolveMetrics,
   EvolveSummary,
   EvolveTarget,
   IssueKind,
@@ -43,7 +44,7 @@ export const LAYER_LABEL: Record<IssueLayer, string> = {
   code: '源码',
 };
 
-export const STATUS_TAB = ['open', 'verifying', 'resolved', 'watching', 'ignored', 'archived', 'memory', 'monitor', 'network'] as const;
+export const STATUS_TAB = ['open', 'verifying', 'resolved', 'watching', 'ignored', 'archived', 'memory', 'metrics', 'monitor', 'network'] as const;
 export type EvolveTab = (typeof STATUS_TAB)[number];
 export const TAB_LABEL: Record<EvolveTab, string> = {
   open: '待处理',
@@ -53,6 +54,7 @@ export const TAB_LABEL: Record<EvolveTab, string> = {
   ignored: '已忽略',
   archived: '已归档',
   memory: '记忆',
+  metrics: '指标',
   monitor: '运行监控',
   network: '网络',
 };
@@ -95,6 +97,24 @@ export function isMemoryView(v: unknown): v is EvolveMemoryView {
     typeof m.thresholds.count === 'number' &&
     typeof m.thresholds.days === 'number'
   );
+}
+
+export function isMetrics(v: unknown): v is EvolveMetrics {
+  const m = v as EvolveMetrics | null;
+  return !!m && typeof m === 'object' && typeof m.at === 'number' && Array.isArray(m.hello) && Array.isArray(m.agents);
+}
+
+/** 0~1 的比例显示成百分比；null 显示 - */
+export function fmtPct(v: number | null | undefined): string {
+  if (v === null || v === undefined || !Number.isFinite(v)) return '-';
+  const p = v * 100;
+  return `${p >= 10 || p === 0 ? p.toFixed(0) : p.toFixed(1)}%`;
+}
+
+/** 均值显示：null 显示 -，保留一位小数 */
+export function fmtAvg(v: number | null | undefined, digits = 1): string {
+  if (v === null || v === undefined || !Number.isFinite(v)) return '-';
+  return Number.isInteger(v) ? String(v) : v.toFixed(digits);
 }
 
 export const MEMORY_TYPE_ORDER = ['user', 'feedback', 'project', 'reference', 'other'] as const;

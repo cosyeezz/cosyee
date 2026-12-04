@@ -441,4 +441,37 @@ describe('EvolvePanel', () => {
     expect(p.onStartInNewSession).toHaveBeenCalledWith('/cosyee:evolve memory:F--Cosyee', 'F:\\Cosyee');
     expect(p.onClose).toHaveBeenCalled();
   });
+
+  it('指标页签拉 /api/evolve/metrics 并渲染工作区与子代理两张表；刷新按钮强制重算', async () => {
+    const win = { events: 10, sessions: 4, helloFirstSessions: 3, usageRate: 0.75, reads: 2, readHits: 1, leafAccuracy: 0.5, searchesBeforeEditHello: 2, searchesBeforeEditNoHello: 5 };
+    const aw = { jobs: 3, successRate: 1, avgRetries: 0, avgDurationMs: 2000, avgToolCalls: 4, medianPeakContextTokens: 20000, redelegatedRate: 0, outOfScopeRate: 0, jobErrorRate: 0 };
+    const metrics = {
+      at: Date.now(),
+      hello: [{ wsKey: 'F--Repo', name: 'RepoWs', d7: win, d30: win, staleLeaves: 1, kbMiss: 2, helloOnlySample: false }],
+      agents: [{ agent: 'implement', d7: aw, d30: aw }],
+    };
+    const urls: string[] = [];
+    stubFetch((url) => {
+      if (url.startsWith('/api/evolve/metrics')) {
+        urls.push(url);
+        return { ok: true, status: 200, body: metrics };
+      }
+      if (url.includes('/api/evolve/issues')) return { ok: true, status: 200, body: { issues: [issue], summary } };
+      return { ok: true, status: 200, body: { changes: [] } };
+    });
+    mount(<EvolvePanel summary={summary} {...props()} />);
+    await flush();
+    const segs = [...document.querySelectorAll<HTMLButtonElement>('.cz-evolve-seg__btn')];
+    const btn = segs.find((b) => b.textContent === '指标')!;
+    expect(segs.indexOf(btn)).toBeGreaterThan(segs.findIndex((b) => b.textContent === '记忆'));
+    expect(segs.indexOf(btn)).toBeLessThan(segs.findIndex((b) => b.textContent === '运行监控'));
+    act(() => { btn.click(); });
+    await flush();
+    expect(urls).toEqual(['/api/evolve/metrics']);
+    const text = document.querySelector('.cz-evolve-metrics')!.textContent!;
+    expect(text).toContain('RepoWs');
+    expect(text).toContain('75%');
+    expect(text).toContain('implement');
+    expect(urls.some((u) => u.includes('issues'))).toBe(false);
+  });
 });

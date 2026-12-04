@@ -5,7 +5,7 @@
 // 页面上的「入口图标」用来验证原位放大（FLIP）与关闭路径；「预览轻提示」用真实摘要里的第一个对象弹一次提示。
 // 接口还没就绪（404）时面板显示空态，不会崩。
 import { useEffect, useState } from 'react';
-import type { EvolveChange, EvolveIssue, EvolveSummary, EvolveTarget } from '@cosyee/shared';
+import type { EvolveChange, EvolveIssue, EvolveMetrics, EvolveSummary, EvolveTarget } from '@cosyee/shared';
 import '../styles/tokens.css';
 import '../styles/motion.css';
 import '../ui/sidebar/Sidebar.css';
@@ -18,6 +18,28 @@ import { useEvolveFeed } from '../ui/evolve/useEvolveFeed';
 
 const MOCK = new URLSearchParams(location.search).get('mock');
 if (MOCK === 'src' || MOCK === 'src0' || MOCK === 'plain') installMock(MOCK !== 'plain', MOCK !== 'src0');
+
+function mockMetrics(): EvolveMetrics {
+  const hw = (events: number, usage: number | null, acc: number | null) => ({
+    events, sessions: 12, helloFirstSessions: 7, usageRate: usage, reads: 9, readHits: 7, leafAccuracy: acc,
+    searchesBeforeEditHello: 3.2, searchesBeforeEditNoHello: 8.5,
+  });
+  const aw = (jobs: number, ok: number | null) => ({
+    jobs, successRate: ok, avgRetries: 0.2, avgDurationMs: 95_000, avgToolCalls: 14.5, medianPeakContextTokens: 48_000,
+    redelegatedRate: 0.05, outOfScopeRate: 0, jobErrorRate: 0.1,
+  });
+  return {
+    at: Date.now(),
+    hello: [
+      { wsKey: 'F--Repo', name: 'Repo', d7: hw(40, 0.6, 0.8), d30: hw(160, 0.58, 0.77), staleLeaves: 3, kbMiss: 2, helloOnlySample: false },
+      { wsKey: 'F--Other', name: 'Other', d7: hw(0, null, null), d30: hw(12, 0.2, 0.4), staleLeaves: 0, kbMiss: 0, helloOnlySample: false },
+    ],
+    agents: [
+      { agent: 'implement', d7: aw(8, 0.88), d30: aw(31, 0.9) },
+      { agent: 'research', d7: aw(5, 1), d30: aw(22, 0.95) },
+    ],
+  };
+}
 
 function installMock(src: boolean, withBugs: boolean) {
   const now = Date.now();
@@ -61,6 +83,7 @@ function installMock(src: boolean, withBugs: boolean) {
     if (url.includes('/api/evolve/issues?')) return json({ issues: lists[new URL(url, location.href).searchParams.get('status') ?? 'open'] ?? [], summary });
     if (url.includes('/api/evolve/changes')) return json({ changes });
     if (url.includes('/api/evolve/list')) return json({ files: [] });
+    if (url.includes('/api/evolve/metrics')) return json(mockMetrics());
     if (url.includes('/api/evolve/')) return json({ ok: true });
     return real(input, init);
   };

@@ -51,6 +51,7 @@ import { elementTarget, elementText, toElement } from './browser/elements.js';
 import { SOCIAL_SITES, isSocialPlatform, loggedInFrom } from './browser/sites.js';
 import { EvolveValidationError } from './evolve/apply.js';
 import { IssueValidationError } from './evolve/issues.js';
+import { normalizeHelloEvent } from './evolve/helloEvents.js';
 import type { EvolveService } from './evolve/service.js';
 import type { NetworkService } from './tailnet/watch.js';
 import { TailnetApiError, type TailnetApi } from './tailnet/api.js';
@@ -1756,6 +1757,17 @@ export function createHandler(deps: HttpDeps) {
       return sendJson(res, 200, evolve.memoryView());
     }
 
+    if (method === 'POST' && p === '/api/evolve/hello-event') {
+      const input = normalizeHelloEvent(await readJson(req));
+      if (typeof input === 'string') return sendJson(res, 400, { error: input });
+      evolve.recordHelloEvent(input);
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (method === 'GET' && p === '/api/evolve/metrics') {
+      return sendJson(res, 200, await evolve.metrics(q.get('force') === '1'));
+    }
+
     if (method === 'GET' && p === '/api/monitor/stats') {
       const rawSince = q.get('sinceMs');
       let sinceMs: number | undefined;
@@ -3031,6 +3043,7 @@ const PACK_AGENT_PREFIXES = ['/api/offices/agent/', '/api/toolkit/agent/'] as co
 const AGENT_ROUTE_PREFIXES = ['/api/2fa/agent/', '/api/video/agent/', '/api/browser/agent/', '/api/delegate/agent/', ...PACK_AGENT_PREFIXES] as const;
 const AGENT_EXACT_ROUTES: ReadonlySet<string> = new Set([
   '/api/evolve/report',
+  '/api/evolve/hello-event',
   '/api/evolve/list',
   '/api/evolve/apply',
   '/api/evolve/merge',

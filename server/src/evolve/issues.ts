@@ -449,6 +449,11 @@ export class IssueStore {
         const issue: EvolveIssue = { ...(i as EvolveIssue), evidence: Array.isArray(i.evidence) ? i.evidence : [] };
         // 老数据没有 hits：只能用最近一次出现补，窗口计数前期会偏低
         if (!Array.isArray(issue.hits)) issue.hits = typeof issue.lastAt === 'number' ? [issue.lastAt] : [];
+        // 老版本 hello miss 记成 doc_mismatch：按标题前缀迁成 kb_miss
+        if (issue.kind === 'doc_mismatch' && issue.target.startsWith('hello:') && issue.title.startsWith('知识库未命中：')) {
+          issue.kind = 'kb_miss';
+          issue.key = `${issue.target}|kb_miss|${normalizeTitle(issue.title)}`;
+        }
         this.issues.set(i.id, issue);
       }
     } catch (e) {

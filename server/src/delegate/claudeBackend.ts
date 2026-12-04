@@ -660,6 +660,7 @@ export class ClaudeBackend implements DelegateBackend {
     // 子代理空间与主代理共用凭据存储（同一份令牌、同一把刷新锁），不再各持一份 refresh token 互相踢掉
     const sharedCred = account.dir !== account.mainDir ? credStorageDirFor(account.mainDir) : undefined;
     const env = claudeEnv(account.dir, account.mainDir, sharedCred);
+    if (o.parentSessionId) env.COSYEE_SESSION_ID = o.parentSessionId;
     const apiEnv = apiFlagEnv(account.mainDir);
     let settingsFile: string | null = null;
     let chosenEffort: Effort | null;

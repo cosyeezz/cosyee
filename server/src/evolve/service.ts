@@ -14,10 +14,13 @@ import type {
   EvolveIssue,
   EvolveListResult,
   EvolveMemoryView,
+  EvolveMetrics,
   EvolveReportInput,
   EvolveTarget,
   EvolveTargetSummary,
   EvolveTriageInput,
+  HelloEvent,
+  HelloEventInput,
   OrphanProcess,
   ServerMsg,
   ToolCallRecord,
@@ -38,10 +41,12 @@ import {
   revertChange as doRevertChange,
   updateChangeVerdicts,
 } from './apply.js';
+import { HELLO_EVENT_KEEP_DAYS, HelloEventStore } from './helloEvents.js';
 import { IssueStore } from './issues.js';
 import { helloWsKeyOf, parseFeedbackSection, parseHelloMismatchSection } from './jobFeedback.js';
 import { scanMemoryInbox } from './memoryScan.js';
 import { buildMemoryView } from './memoryView.js';
+import { computeMetrics, staleLeafCount, type MetricsWorkspace } from './metrics.js';
 import { Monitor, jobEndAt, type MonitorSignal } from './monitor.js';
 import { listWorkspaces } from './roots.js';
 import { isBuiltinTarget, targetFiles, targetLabel } from './targets.js';
@@ -57,6 +62,8 @@ export interface EvolveServiceOptions {
   initialEnabled?: boolean;
   /** 开关切换后的回调（持久化、重渲染内置 skill 插件等） */
   onEnabledChange?: (enabled: boolean) => void;
+  /** 会话的工作目录（指标页把会话归到工作区用）；缺省时只按 hello 事件归属会话 */
+  findCwd?: (sessionId: string) => Promise<string | null>;
 }
 
 /** 天生需要长时间等待用户输入 / 后台任务 / 权限确认的工具 */
@@ -112,6 +119,8 @@ export function skillTargetFromSummary(summary: string): EvolveTarget | null {
 
 const EMPTY_UPSTREAM = new Map<string, { base: string; next: string }>();
 const MEMORY_SCAN_INTERVAL_MS = 60 * 60_000;
+const METRICS_TTL_MS = 5 * 60_000;
+const DAY_MS = 86_400_000;
 
 function pickCall(c: ToolCallRecord): Pick<ToolCallRecord, 'tool' | 'summary' | 'durationMs' | 'status'> {
   return {
@@ -166,12 +175,18 @@ export class EvolveService {
   private memoryScanTimer: ReturnType<typeof setInterval> | null = null;
   private _enabled: boolean;
   private closed = false;
+  readonly helloEvents: HelloEventStore;
+  private metricsCache: { at: number; value: Promise<EvolveMetrics> } | null = null;
+  /** cwd → wsKey（helloWsKeyOf 要跑 git，结果缓存） */
+  private readonly wsKeyOfCwd = new Map<string, string | null>();
 
   constructor(private readonly opts: EvolveServiceOptions) {
     this.now = opts.now ?? Date.now;
     this._enabled = opts.initialEnabled ?? true;
     this.changesDir = path.join(opts.dataHome, 'evolve', 'changes');
     this.memoryStateFile = path.join(opts.dataHome, 'evolve', 'memory-state.json');
+    this.helloEvents = new HelloEventStore(path.join(opts.dataHome, 'evolve'), this.now);
+    this.pruneHelloEvents();
 
     this.issues = new IssueStore({
       file: path.join(opts.dataHome, 'evolve', 'issues.json'),
@@ -472,6 +487,7 @@ export class EvolveService {
       },
     });
     this.issues.archiveStale();
+    this.pruneHelloEvents();
     try {
       updateChangeVerdicts(this.changesDir, this.issues, (t, from, to) => this.activity(t, from, to), this.now(), evolveConfig().issues.verifyDays);
     } catch (e) {
@@ -481,7 +497,7 @@ export class EvolveService {
 
   /**
    * 对象在 [from, to) 内的活动量（变更效果结论的分母）：
-   * agent:X = 该子代理的委派任务数；skill:Y = 主会话里归因到该 skill 的调用数；hello:ws 暂记 0；其它对象不计（null）
+   * agent:X = 该子代理的委派任务数；skill:Y = 主会话里归因到该 skill 的调用数；hello:ws = 该工作区的 hello 查询事件数；其它对象不计（null）
    */
   activity(target: EvolveTarget, from: number, to: number): number | null {
     if (target.startsWith('agent:')) {
@@ -493,8 +509,83 @@ export class EvolveService {
         .callsSince(from)
         .filter((c) => c.scope === 'main' && (c.endedAt ?? c.startedAt) < to && skillTargetFromSummary(c.summary) === target).length;
     }
-    if (target.startsWith('hello:')) return 0;
+    if (target.startsWith('hello:')) {
+      const wsKey = target.slice('hello:'.length);
+      return this.helloEvents.since(from).filter((e) => e.wsKey === wsKey && e.at < to).length;
+    }
     return null;
+  }
+
+  private pruneHelloEvents(): void {
+    try {
+      this.helloEvents.prune(HELLO_EVENT_KEEP_DAYS);
+    } catch (e) {
+      console.warn('[evolve] 清理 hello 事件失败:', e instanceof Error ? e.message : e);
+    }
+  }
+
+  /** 记一条 hello CLI 查询事件（自我优化关闭时也记，只是指标用） */
+  recordHelloEvent(input: HelloEventInput): HelloEvent {
+    return this.helloEvents.append(input);
+  }
+
+  /** 面板「指标」页数据；5 分钟内重复请求直接用缓存 */
+  metrics(force = false): Promise<EvolveMetrics> {
+    const now = this.now();
+    if (!force && this.metricsCache && now - this.metricsCache.at < METRICS_TTL_MS) return this.metricsCache.value;
+    const value = this.computeMetricsNow(now);
+    this.metricsCache = { at: now, value };
+    value.catch(() => {
+      if (this.metricsCache?.value === value) this.metricsCache = null;
+    });
+    return value;
+  }
+
+  private wsKeyOf(cwd: string): string | null {
+    if (!this.wsKeyOfCwd.has(cwd)) this.wsKeyOfCwd.set(cwd, helloWsKeyOf(cwd));
+    return this.wsKeyOfCwd.get(cwd)!;
+  }
+
+  private async computeMetricsNow(now: number): Promise<EvolveMetrics> {
+    const since = now - 30 * DAY_MS;
+    const calls = this.monitor.callsSince(since);
+    const jobs = this.monitor.jobsSince(since);
+    const helloEvents = this.helloEvents.since(since);
+    const issues = this.issues.list();
+
+    const sessionWs = new Map<string, string | null>();
+    const findCwd = this.opts.findCwd;
+    if (findCwd) {
+      const ids = [...new Set(calls.filter((c) => c.scope === 'main').map((c) => c.sessionId))];
+      await Promise.all(
+        ids.map(async (id) => {
+          const cwd = await findCwd(id).catch(() => null);
+          sessionWs.set(id, cwd ? this.wsKeyOf(cwd) : null);
+        }),
+      );
+    }
+
+    const workspaces: MetricsWorkspace[] = [];
+    const seen = new Set<string>();
+    for (const w of listWorkspaces()) {
+      const wsKey = this.wsKeyOf(w.path);
+      if (!wsKey || seen.has(wsKey)) continue;
+      seen.add(wsKey);
+      workspaces.push({ wsKey, name: w.name, root: w.path });
+    }
+    // 只给有 hello 事件的工作区算过期叶子（要跑 git log）
+    const active = new Set(helloEvents.map((e) => e.wsKey));
+    for (const w of workspaces) if (active.has(w.wsKey)) w.staleLeaves = staleLeafCount(w.root);
+
+    return computeMetrics({
+      now,
+      calls,
+      jobs,
+      helloEvents,
+      issues,
+      workspaces,
+      wsOfSession: findCwd ? (id) => sessionWs.get(id) ?? null : null,
+    });
   }
 
   /** bug 模式的修复提交必须在源码仓库里存在；没有源码仓库（或不是 git 仓库）时不校验 */

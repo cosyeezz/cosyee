@@ -40,7 +40,7 @@ paths:
 - `updateChangeVerdicts`（`apply.ts`）在每小时定时器（`EvolveService.runMemoryScan`）里重算验证期和出现率窗口没过完的变更，已回退的跳过：
   - `regressed`：有 regressions；`pending`：验证期未满；
   - 期满：关联对象验证期内活动量 ≥ `VERDICT_MIN_ACTIVITY`（10）为 `effective`，否则 `insufficient`；对象都不计活动量时只看复发，判 `effective`。
-- 活动量 `EvolveService.activity(target, from, to)`：`agent:X` = monitor 里 agent=X 的任务数（`jobsSince`）；`skill:Y` = 主会话归因到该 skill 的调用数（`callsSince` + `skillTargetFromSummary`）；`hello:` 暂记 0；其它对象 null（不计）。
+- 活动量 `EvolveService.activity(target, from, to)`：`agent:X` = monitor 里 agent=X 的任务数（`jobsSince`）；`skill:Y` = 主会话归因到该 skill 的调用数（`callsSince` + `skillTargetFromSummary`）；`hello:ws` = 该工作区 hello 查询事件数（`helloEvents.since`）；其它对象 null（不计）。
 - `rates.before/after`：改动前后各 `RATE_WINDOW_DAYS`（7）天关联问题 hits 数与活动量，面板按「每 10 次活动出现几次」显示（`fmtChangeRate`）。
 
 ## 监控信号
@@ -54,6 +54,7 @@ paths:
 
 - 已没有 report_issue MCP 工具。主会话（委派指引 `report-issue` 分节）和内置 skill 页脚（`evolveFooter`）都改为运行 evolve 包装脚本 `<数据目录>/claude-plugin/bin/cosyee-evolve report --target … --kind … --title …` → `POST /api/evolve/report`（读 `COSYEE_SESSION_ID`；带 `--job` 时证据前加 `agent=<名字>`）。
 - 包装脚本路径：服务端 `currentEvolveWrapper()` 由 `ensureEvolvePlugin` 设置，没设置时委派指引不加上报句。旧版 guidance.md 覆盖里 report-issue 分节没有 `{{EVOLVE_CLI}}` 时由 `migrateGuidance` 换成出厂文本。
+- hello CLI 的 `miss` 上报 kind `kb_miss`（带 `COSYEE_SESSION_ID`）；老数据里 `hello:` 下标题以「知识库未命中：」开头的 `doc_mismatch` 在 `IssueStore.load` 迁成 `kb_miss` 并重算 key。
 - `stripEvolveFooter` 同时认新命令和旧工具名，委派子代理注入 skill 时去掉页脚。
 
 ## 子代理质量信号（source=job）

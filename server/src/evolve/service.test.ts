@@ -839,6 +839,28 @@ describe('HTTP 路由与鉴权', () => {
       else process.env.COSYEE_SUBAGENT_ACCOUNTS_DIR = prevSub;
     }
   });
+
+  it('POST /api/evolve/hello-event 接受 agent token、校验请求体并计入 hello 活动量；GET /api/evolve/metrics 返回指标', async () => {
+    expect((await api('POST', '/api/evolve/hello-event', { auth: 'none', body: { wsKey: 'ws1', cmd: 'root' } })).status).toBe(403);
+    const bad = await api('POST', '/api/evolve/hello-event', { auth: 'agent', body: { wsKey: 'ws1', cmd: 'bogus' } });
+    expect(bad.status).toBe(400);
+    const ok = await api('POST', '/api/evolve/hello-event', {
+      auth: 'agent',
+      body: { wsKey: 'ws1', cmd: 'read', sessionId: 's1', leaves: ['a.md'], paths: ['src/'], hit: true },
+    });
+    expect(ok.status).toBe(200);
+    expect(ok.json).toEqual({ ok: true });
+    expect(service.helloEvents.since(0)).toMatchObject([{ wsKey: 'ws1', cmd: 'read', sessionId: 's1', leaves: ['a.md'] }]);
+    expect(service.activity('hello:ws1', 0, Date.now() + 1)).toBe(1);
+    expect(service.activity('hello:other', 0, Date.now() + 1)).toBe(0);
+
+    expect((await api('GET', '/api/evolve/metrics', { auth: 'agent' })).status).toBe(403);
+    const m = await api('GET', '/api/evolve/metrics?force=1', { auth: 'user' });
+    expect(m.status).toBe(200);
+    expect(Array.isArray(m.json.hello)).toBe(true);
+    expect(Array.isArray(m.json.agents)).toBe(true);
+    expect(m.json.hello).toMatchObject([{ wsKey: 'ws1', helloOnlySample: true }]);
+  });
 });
 
 describe('EvolveService 子代理质量信号（reportJobResult）', () => {

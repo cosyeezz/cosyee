@@ -26,6 +26,8 @@ export interface BackendRunOptions {
   routeAccountId?: string;
   /** 主会话当前的 Claude 账号（dir 为 null = 默认账号）；Claude 委派新会话沿用 */
   account?: { id: string; dir: string | null };
+  /** 发起委派的主会话 id：Claude 后端作为 COSYEE_SESSION_ID 传给子进程（hello 事件归到该会话） */
+  parentSessionId?: string;
   /** 主会话处于计划模式（只读） */
   readOnly?: boolean;
   /** 智能体本身是只读的（内置 Explore / Plan）；支持沙箱的后端（Codex）据此用只读沙箱，其他后端忽略 */

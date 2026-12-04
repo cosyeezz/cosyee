@@ -84,6 +84,24 @@ describe('IssueStore 窗口计数', () => {
     expect(reloaded.list()[0]!.hits).toEqual([now]);
   });
 
+  it('老数据里 hello 下「知识库未命中：」的 doc_mismatch 迁成 kb_miss 并重算 key；其它对象不动', async () => {
+    const store = make();
+    store.report(input({ title: 'a' }));
+    store.report(input({ title: 'b' }));
+    await store.flush();
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as { issues: Record<string, unknown>[] };
+    const title = '知识库未命中：支付回调';
+    Object.assign(raw.issues[0]!, { target: 'hello:ws1', kind: 'doc_mismatch', title, key: `hello:ws1|doc_mismatch|${title}` });
+    Object.assign(raw.issues[1]!, { kind: 'doc_mismatch', title, key: `agent:research|doc_mismatch|${title}` });
+    fs.writeFileSync(file, JSON.stringify(raw));
+    const reloaded = make();
+    const hello = reloaded.list().find((i) => i.target === 'hello:ws1')!;
+    expect(hello.kind).toBe('kb_miss');
+    expect(hello.key.startsWith('hello:ws1|kb_miss|')).toBe(true);
+    const other = reloaded.list().find((i) => i.target === 'agent:research')!;
+    expect(other.kind).toBe('doc_mismatch');
+  });
+
   it('resolveMany / resolveWithCommit 只处理 open 和 watching；verifyCommit 失败时拒绝', () => {
     const store = make({ verifyCommit: (h) => h.startsWith('abc') });
     const a = store.report(input({ title: 'a' }));

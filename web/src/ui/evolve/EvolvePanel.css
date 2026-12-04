@@ -516,6 +516,9 @@
 /* ───── 运行监控 ───── */
 .cz-evolve-mon__bar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
 .cz-evolve-mon__hint { color: var(--text-3); font-size: 12px; }
+.cz-evolve-metrics__at { margin-left: auto; font-weight: 400; font-size: var(--fs-2xs); }
+.cz-evolve-metrics__note { margin-top: 6px; font-size: var(--fs-2xs); }
+.cz-evolve-metrics .cz-evolve-tag { margin-left: 6px; }
 .cz-evolve-mon__tables { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .cz-evolve-tbl-wrap { border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--bg-elev); overflow-x: auto; }
 .cz-evolve-tbl { width: 100%; border-collapse: collapse; font-size: 11.5px; }

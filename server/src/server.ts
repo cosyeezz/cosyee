@@ -507,6 +507,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       store.save();
       rerenderSkills();
     },
+    findCwd: (id) => sessions.findCwd(id),
   });
   // 「网络」页：本机 tailscaled 的直连诊断与后台巡检（独立于自我优化开关，始终运行；没有 tailscale 时静默等待）
   const network = new NetworkService({

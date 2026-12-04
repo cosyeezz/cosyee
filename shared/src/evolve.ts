@@ -15,6 +15,8 @@
 //   POST /api/evolve/merge       { file; content }                  → { ok: true }（合并出厂更新：写入合并结果并把底稿推进到新出厂版本）
 //   POST /api/evolve/promote     { file }                           → { ok: true }（仅源码模式：用户副本回写为出厂版本）
 //   GET  /api/evolve/changes                                        → { changes: EvolveChange[] }
+//   POST /api/evolve/hello-event HelloEventInput                   → { ok: true }（hello CLI 每次查询后发；同时接受 agent token）
+//   GET  /api/evolve/metrics                                        → EvolveMetrics（面板「指标」页，缓存 5 分钟）
 //   GET  /api/monitor/stats?sinceMs=                                → MonitorStats
 //   POST /api/monitor/kill       { pids: number[] }                 → { ok: true; killed: number[] }
 //   GET  /api/evolve/network                                        → NetworkStatus（本服务所在机器看到的 tailnet 路径与诊断）
@@ -531,4 +533,82 @@ export interface NetworkStatus {
 
 export interface NetworkFixPrompt {
   text: string;
+}
+
+/** hello CLI 的查询命令 */
+export type HelloEventCmd = 'root' | 'open' | 'read' | 'section' | 'miss';
+
+/** hello CLI 每次查询后发的事件 */
+export interface HelloEventInput {
+  sessionId?: string;
+  wsKey: string;
+  cmd: HelloEventCmd;
+  /** 查询参数（叶子名、--path、miss 的查询词等） */
+  args?: string;
+  /** 本次返回的叶子（相对 docs/hello 的路径） */
+  leaves: string[];
+  /** 这些叶子 frontmatter paths 的并集 */
+  paths: string[];
+  /** 是否命中了叶子 */
+  hit: boolean;
+}
+
+export interface HelloEvent extends HelloEventInput {
+  at: number;
+}
+
+/** 一个工作区在一个时间窗口内的 hello 指标；比例与均值在样本为 0 时为 null */
+export interface HelloMetricWindow {
+  /** hello 事件数 */
+  events: number;
+  /** 窗口内有检索调用（Grep/Glob/Read）或 hello 事件的会话数 */
+  sessions: number;
+  /** 其中在第一次 Grep/Glob/Read 之前用过 hello 的会话数 */
+  helloFirstSessions: number;
+  usageRate: number | null;
+  /** read 事件数，及其后 30 分钟内同会话 Read/Edit 至少命中 1 个 paths 前缀的次数 */
+  reads: number;
+  readHits: number;
+  leafAccuracy: number | null;
+  /** 从会话开始（用 hello 的从第一次 hello 起）到第一次写工具之间 Grep/Glob/Read 次数的均值：用过 / 没用过 hello 的会话 */
+  searchesBeforeEditHello: number | null;
+  searchesBeforeEditNoHello: number | null;
+}
+
+export interface HelloWsMetrics {
+  wsKey: string;
+  name: string;
+  d7: HelloMetricWindow;
+  d30: HelloMetricWindow;
+  /** 可能过期的叶子数（只属于一个叶子的文件比叶子提交得晚；低权重提示，不记问题） */
+  staleLeaves: number;
+  /** 未处理的 kb_miss 问题数 */
+  kbMiss: number;
+  /** 拿不到会话 cwd 时为 true：样本只含用过 hello 的会话 */
+  helloOnlySample: boolean;
+}
+
+export interface AgentMetricWindow {
+  jobs: number;
+  successRate: number | null;
+  avgRetries: number | null;
+  avgDurationMs: number | null;
+  avgToolCalls: number | null;
+  medianPeakContextTokens: number | null;
+  /** 每个任务平均出现几次：被重新委派、越界改文件、任务出错 */
+  redelegatedRate: number | null;
+  outOfScopeRate: number | null;
+  jobErrorRate: number | null;
+}
+
+export interface AgentMetrics {
+  agent: string;
+  d7: AgentMetricWindow;
+  d30: AgentMetricWindow;
+}
+
+export interface EvolveMetrics {
+  at: number;
+  hello: HelloWsMetrics[];
+  agents: AgentMetrics[];
 }
