@@ -3,7 +3,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { TranslateConfig, TranslateEvent, TranslateRoute, TranslateState } from '@cosyee/shared';
+import { detectTranslateLang, resolveTargetLang, type TranslateConfig, type TranslateEvent, type TranslateRoute, type TranslateState } from '@cosyee/shared';
 import { TranslateEngine, type TranslateRun, type TranslateRunner } from './translate/engine.js';
 import { translateSystemPrompt, translateUserMessage } from './translate/prompt.js';
 import { NO_ROUTE_MESSAGE, TranslateService } from './translate/service.js';
@@ -25,12 +25,18 @@ afterEach(() => {
 
 const CLAUDE: TranslateRoute = { backend: 'claude', group: 'claude', model: 'haiku' };
 const CB: TranslateRoute = { backend: 'codebuddy', group: 'codebuddy', model: 'deepseek-v4.1-flash' };
+const LANGS = { target: 'zh', alt: 'en' } as const;
 
 describe('sanitizeTranslateConfig', () => {
+  it('目标语言：合法代码保留，非法或缺省落回 zh / en', () => {
+    expect(sanitizeTranslateConfig({ route: null, target: 'ja', alt: 'zh-TW' })).toMatchObject({ target: 'ja', alt: 'zh-TW' });
+    expect(sanitizeTranslateConfig({ route: null, target: 'xx', alt: 3 })).toMatchObject({ target: 'zh', alt: 'en' });
+  });
+
   it('接受合法路线，缺省 warm = true', () => {
-    expect(sanitizeTranslateConfig({ route: CLAUDE })).toEqual({ route: CLAUDE, warm: true });
-    expect(sanitizeTranslateConfig({ route: null, warm: false })).toEqual({ route: null, warm: false });
-    expect(sanitizeTranslateConfig({ route: { ...CB, model: null }, warm: true })).toEqual({ route: { ...CB, model: null }, warm: true });
+    expect(sanitizeTranslateConfig({ route: CLAUDE })).toEqual({ route: CLAUDE, warm: true, ...LANGS });
+    expect(sanitizeTranslateConfig({ route: null, warm: false, ...LANGS })).toEqual({ route: null, warm: false, ...LANGS });
+    expect(sanitizeTranslateConfig({ route: { ...CB, model: null }, warm: true, ...LANGS })).toEqual({ route: { ...CB, model: null }, warm: true, ...LANGS });
   });
 
   it('非法路线 / 结构返回 null', () => {
@@ -39,7 +45,7 @@ describe('sanitizeTranslateConfig', () => {
     expect(sanitizeTranslateConfig({ route: { backend: 'codex', group: 'claude', model: null } })).toBeNull();
     expect(sanitizeTranslateConfig({ route: { backend: 'claude', group: 'nope', model: null } })).toBeNull();
     // 非法模型名落回默认模型
-    expect(sanitizeTranslateConfig({ route: { backend: 'claude', group: 'claude', model: 'a b;rm' } })).toEqual({ route: { ...CLAUDE, model: null }, warm: true });
+    expect(sanitizeTranslateConfig({ route: { backend: 'claude', group: 'claude', model: 'a b;rm' } })).toEqual({ route: { ...CLAUDE, model: null }, warm: true, ...LANGS });
     expect(sanitizeTranslateConfig({ route: 'claude' })).toBeNull();
   });
 
@@ -47,15 +53,15 @@ describe('sanitizeTranslateConfig', () => {
     const dir = tmpDir();
     const file = path.join(dir, 'state.json');
     const s = new StateStore(file);
-    expect(s.getTranslateConfig()).toEqual({ route: null, warm: true });
-    s.setTranslateConfig({ route: CB, warm: false });
+    expect(s.getTranslateConfig()).toEqual({ route: null, warm: true, ...LANGS });
+    s.setTranslateConfig({ route: CB, warm: false, ...LANGS });
     await s.idle();
-    expect(JSON.parse(fs.readFileSync(file, 'utf8')).translate).toEqual({ route: CB, warm: false });
-    expect(new StateStore(file).getTranslateConfig()).toEqual({ route: CB, warm: false });
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).translate).toEqual({ route: CB, warm: false, ...LANGS });
+    expect(new StateStore(file).getTranslateConfig()).toEqual({ route: CB, warm: false, ...LANGS });
     const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
     raw.translate = { route: { backend: 'pi', group: 'claude', model: null } };
     fs.writeFileSync(file, JSON.stringify(raw));
-    expect(new StateStore(file).getTranslateConfig()).toEqual({ route: null, warm: true });
+    expect(new StateStore(file).getTranslateConfig()).toEqual({ route: null, warm: true, ...LANGS });
   });
 });
 
@@ -209,10 +215,49 @@ function fakeFactory(o: { oneShot?: boolean; autoReady?: boolean; throwOnCreate?
 }
 
 const flush = () => new Promise<void>((r) => setImmediate(r));
-const cfg = (route: TranslateRoute | null, warm = true): TranslateConfig => ({ route, warm });
+const cfg = (route: TranslateRoute | null, warm = true): TranslateConfig => ({ route, warm, ...LANGS });
+
+describe('原文语言粗判与目标语言', () => {
+  it('按文字与常用词判断语言', () => {
+    expect(detectTranslateLang('这是一个测试，用来检查翻译。')).toBe('zh');
+    expect(detectTranslateLang('這是一個測試，用來檢查翻譯會不會出問題。')).toBe('zh-TW');
+    expect(detectTranslateLang('これはテストです。翻訳を確認します。')).toBe('ja');
+    expect(detectTranslateLang('이것은 번역 테스트입니다.')).toBe('ko');
+    expect(detectTranslateLang('Это проверка перевода.')).toBe('ru');
+    expect(detectTranslateLang('This is a test of the translation and it works.')).toBe('en');
+    expect(detectTranslateLang('Ceci est un test pour la traduction et nous verrons.')).toBe('fr');
+    expect(detectTranslateLang('Das ist ein Test und es ist nicht schwer.')).toBe('de');
+    expect(detectTranslateLang('Đây là một bài kiểm tra dịch thuật.')).toBe('vi');
+    expect(detectTranslateLang('123 + 456 = ?')).toBeNull();
+  });
+
+  it('原文已是目标语言（简繁算同一种）→ alt；alt 与目标同语系时退到 English / 简体中文', () => {
+    expect(resolveTargetLang('Hello world, this is it.', 'zh', 'en')).toBe('zh');
+    expect(resolveTargetLang('这是中文', 'zh', 'en')).toBe('en');
+    expect(resolveTargetLang('這是中文說明', 'zh', 'ja')).toBe('ja');
+    expect(resolveTargetLang('Das ist ein Test und es ist gut.', 'ja', 'zh')).toBe('ja');
+    expect(resolveTargetLang('これはテストです', 'ja', 'zh')).toBe('zh');
+    expect(resolveTargetLang('这是中文', 'zh', 'zh-TW')).toBe('en');
+    expect(resolveTargetLang('This is the end of it.', 'en', 'en')).toBe('zh');
+    expect(resolveTargetLang('ls -la', 'en', 'zh')).toBe('en');
+  });
+});
 
 describe('TranslateEngine 待命管理', () => {
   beforeEach(() => vi.useRealTimers());
+
+  it('只改目标语言：不重启待命进程', async () => {
+    const { factory, made } = fakeFactory();
+    const eng = new TranslateEngine({ factory, log: () => {} });
+    eng.applyConfig(cfg(CLAUDE));
+    await flush();
+    expect(made).toHaveLength(1);
+    const st = eng.applyConfig({ ...cfg(CLAUDE), target: 'ja', alt: 'zh' });
+    expect(made).toHaveLength(1);
+    expect(made[0]!.disposed).toBeFalsy();
+    expect(st).toMatchObject({ status: 'ready', config: { target: 'ja', alt: 'zh' } });
+    eng.dispose();
+  });
 
   it('配置切换：关掉旧待命、按新路线预热；route=null / warm=false 不起进程', async () => {
     const { factory, made } = fakeFactory({ autoReady: false });
@@ -388,7 +433,7 @@ type FakeEngine = ConstructorParameters<typeof TranslateService>[0]['engine'];
 
 async function withService(engine: FakeEngine, fn: (u: string, st: TranslationStore, svc: TranslateService) => Promise<void>): Promise<void> {
   const st = new TranslationStore(tmpDir());
-  let config: TranslateConfig = { route: null, warm: true };
+  let config: TranslateConfig = { route: null, warm: true, ...LANGS };
   const svc = new TranslateService({
     engine,
     store: st,
@@ -426,7 +471,7 @@ const lines = async (r: Response): Promise<TranslateEvent[]> =>
 
 function engineStub(route: TranslateRoute | null, translate: FakeEngine['translate']): FakeEngine {
   return {
-    state: () => ({ config: { route, warm: true }, status: route ? 'ready' : 'off', ...(route ? { modelLabel: 'Haiku' } : {}) }),
+    state: () => ({ config: { route, warm: true, ...LANGS }, status: route ? 'ready' : 'off', ...(route ? { modelLabel: 'Haiku' } : {}) }),
     applyConfig: (c) => ({ config: c, status: 'off' }),
     translate,
     dispose: () => {},
@@ -455,9 +500,24 @@ describe('POST /api/translate（NDJSON）', () => {
       expect((long[0] as { message: string }).message).toContain(String(TRANSLATE_SOURCE_MAX));
       expect(await lines(await post(u, { ...body, source: { msgId: 'm1', exact: '  ' } }))).toEqual([{ type: 'error', message: '选中的文本为空' }]);
       expect((await post(u, { ...body, sessionId: '../x' })).status).toBe(400);
-      expect((await post(u, { ...body, lang: 'fr' })).status).toBe(400);
+      expect((await post(u, { ...body, lang: 'xx' })).status).toBe(400);
       expect((await post(u, { ...body, cwd: '/w', sessionId: 'missing' })).status).toBe(400);
     });
+  });
+
+  it('目标语言：按设置与原文决定，显式 lang 优先', async () => {
+    const seen: string[] = [];
+    const engine = engineStub(CLAUDE, async (req) => {
+      seen.push(req.lang);
+      return { text: 'x', firstDeltaMs: 1, totalMs: 1 };
+    });
+    await withService(engine, async (u) => {
+      const src = { msgId: 'm9', exact: '你好世界' };
+      expect((await lines(await post(u, { ...body, source: src })))[0]).toMatchObject({ type: 'start', lang: 'en' });
+      expect((await lines(await post(u, body)))[0]).toMatchObject({ type: 'start', lang: 'zh' });
+      expect((await lines(await post(u, { ...body, source: src, lang: 'ja' })))[0]).toMatchObject({ type: 'start', lang: 'ja' });
+    });
+    expect(seen).toEqual(['en', 'zh', 'ja']);
   });
 
   it('成功：start → delta… → done(entry)，并写入 sidecar；再翻译替换旧条目', async () => {
@@ -537,7 +597,7 @@ describe('POST /api/translate（NDJSON）', () => {
       svc.forgetSession('s1');
       expect(svc.translationsOf('s1')).toEqual({});
       expect(() => svc.setConfig({ route: { backend: 'x' } })).toThrow('翻译设置不合法');
-      expect(svc.setConfig({ route: CB, warm: false }).config).toEqual({ route: CB, warm: false });
+      expect(svc.setConfig({ route: CB, warm: false, ...LANGS }).config).toEqual({ route: CB, warm: false, ...LANGS });
     });
   });
 });

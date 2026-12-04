@@ -1,7 +1,8 @@
 // 选中翻译服务：翻译设置（持久化 + 引擎预热）、流式翻译接口（NDJSON）、按会话保存的译文。
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
-  autoTargetLang,
+  isTranslateLang,
+  resolveTargetLang,
   type ReplySource,
   type TranslateConfig,
   type TranslateEvent,
@@ -97,7 +98,7 @@ export class TranslateService {
     const sessionId = b.sessionId;
     const source = parseSource(b.source);
     const want = b.lang;
-    if (want !== undefined && want !== 'auto' && want !== 'zh' && want !== 'en') throw new TranslateInputError('lang 不合法');
+    if (want !== undefined && want !== 'auto' && !isTranslateLang(want)) throw new TranslateInputError('lang 不合法');
     if (typeof b.cwd === 'string' && b.cwd && this.o.sessionExists && !(await this.o.sessionExists(sessionId, b.cwd))) {
       throw new TranslateInputError('会话不存在');
     }
@@ -121,7 +122,8 @@ export class TranslateService {
     if (text.length > TRANSLATE_SOURCE_MAX) return fail(`选中的文本太长（${text.length} 字），一次最多翻译 ${TRANSLATE_SOURCE_MAX} 字`);
     if (!this.o.engine.state().config.route) return fail(NO_ROUTE_MESSAGE);
 
-    const lang: TranslateLang = want === 'zh' || want === 'en' ? want : autoTargetLang(text);
+    const cfg = this.o.engine.state().config;
+    const lang: TranslateLang = isTranslateLang(want) ? want : resolveTargetLang(text, cfg.target, cfg.alt);
     const ac = new AbortController();
     let finished = false;
     const onClose = (): void => {

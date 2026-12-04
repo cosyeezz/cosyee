@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { ReplySource, TranslateLang, TranslationEntry, TranslationMap } from '@cosyee/shared';
+import { isTranslateLang, type ReplySource, type TranslateLang, type TranslationEntry, type TranslationMap } from '@cosyee/shared';
 import { isSafeId } from '../paths.js';
 import { writeJsonAtomicSync } from '../state.js';
 
@@ -27,7 +27,7 @@ function sanitizeEntry(raw: unknown): TranslationEntry | null {
   const exact = str(o.exact);
   const text = str(o.text);
   if (!id || !msgId || !exact || !text) return null;
-  if (o.lang !== 'zh' && o.lang !== 'en') return null;
+  if (!isTranslateLang(o.lang)) return null;
   const at = typeof o.at === 'number' && Number.isFinite(o.at) ? o.at : 0;
   const prefix = str(o.prefix);
   const suffix = str(o.suffix);

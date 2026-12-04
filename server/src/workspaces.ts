@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isLockedTool, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, DEFAULT_TRANSLATE_CONFIG, DEFAULT_VIDEO_SETTINGS, ACCOUNT_FAMILIES, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SUBAGENT_MODES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountFamily, type AccountMode, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type ModelAlias, type PeerOrigin, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentTypeOverrides, type ToolProfile, type TranslateConfig, type VideoSettings, type Workspace } from '@cosyee/shared';
+import { isLockedTool, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, DEFAULT_TRANSLATE_CONFIG, DEFAULT_VIDEO_SETTINGS, copyTranslateConfig, isTranslateLang, ACCOUNT_FAMILIES, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SUBAGENT_MODES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountFamily, type AccountMode, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type ModelAlias, type PeerOrigin, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentTypeOverrides, type ToolProfile, type TranslateConfig, type VideoSettings, type Workspace } from '@cosyee/shared';
 import { readApiConfig } from './accounts/api-config.js';
 import { cosyeeHome, defaultCollabWorkspace, isSafeId, normalizeDir, pathKey } from './paths.js';
 import { sanitizeReplies } from './replies.js';
@@ -498,7 +498,12 @@ export function sanitizeTranslateConfig(v: unknown): TranslateConfig | null {
       model: typeof r.model === 'string' && DELEGATE_MODEL_RE.test(r.model) ? r.model : null,
     };
   }
-  return { route, warm: v.warm === undefined ? DEFAULT_TRANSLATE_CONFIG.warm : v.warm === true };
+  return {
+    route,
+    warm: v.warm === undefined ? DEFAULT_TRANSLATE_CONFIG.warm : v.warm === true,
+    target: isTranslateLang(v.target) ? v.target : DEFAULT_TRANSLATE_CONFIG.target,
+    alt: isTranslateLang(v.alt) ? v.alt : DEFAULT_TRANSLATE_CONFIG.alt,
+  };
 }
 
 /** 子代理配置：非法的字段落回默认值；agents 内的非法项或全 null 项直接丢弃 */
@@ -619,7 +624,7 @@ function applySubagentPresetsV2(cfg: SubagentConfig): void {
 function emptyState(): PersistedState {
   const subagents = structuredClone(DEFAULT_SUBAGENTS);
   const profiles = ToolProfiles.migrate({ subagents, disabledTools: [], disabledAgents: [] });
-  return { workspaces: [], current: null, unread: {}, defaults: null, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveEnabled: true, sessionConfigs: {}, forks: {}, replies: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, mode: 'switch', sessions: {}, pins: {} }, delegateDefaultAccounts: {}, disabledAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, speech: { ...DEFAULT_SPEECH_SETTINGS, hotwords: [] }, translate: { ...DEFAULT_TRANSLATE_CONFIG }, delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {}, plans: {}, planOrigins: {}, sessionPeers: {}, collab: {} };
+  return { workspaces: [], current: null, unread: {}, defaults: null, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveEnabled: true, sessionConfigs: {}, forks: {}, replies: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, mode: 'switch', sessions: {}, pins: {} }, delegateDefaultAccounts: {}, disabledAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, speech: { ...DEFAULT_SPEECH_SETTINGS, hotwords: [] }, translate: copyTranslateConfig(DEFAULT_TRANSLATE_CONFIG), delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {}, plans: {}, planOrigins: {}, sessionPeers: {}, collab: {} };
 }
 
 function entries(v: unknown): [string, Record<string, unknown>][] {
@@ -881,7 +886,7 @@ function sanitize(raw: unknown): PersistedState {
   s.disabledAgents = [...curProf.disabledAgents[curProf.subagents.mode]];
   s.video = sanitizeVideoSettings(o.video, DEFAULT_VIDEO_SETTINGS);
   s.speech = sanitizeSpeechSettings(o.speech, DEFAULT_SPEECH_SETTINGS);
-  s.translate = sanitizeTranslateConfig(o.translate) ?? { ...DEFAULT_TRANSLATE_CONFIG };
+  s.translate = sanitizeTranslateConfig(o.translate) ?? copyTranslateConfig(DEFAULT_TRANSLATE_CONFIG);
   s.delegateTuning = sanitizeDelegateTuning(o.delegateTuning);
   s.delegateProbe = sanitizeDelegateProbe(o.delegateProbe);
   s.collab = sanitizeCollabSettings(o.collab);
@@ -1153,13 +1158,12 @@ export class StateStore {
 
   /** 读取翻译设置（副本） */
   getTranslateConfig(): TranslateConfig {
-    const cur = this.data.translate ?? DEFAULT_TRANSLATE_CONFIG;
-    return { route: cur.route ? { ...cur.route } : null, warm: cur.warm };
+    return copyTranslateConfig(this.data.translate ?? DEFAULT_TRANSLATE_CONFIG);
   }
 
   /** 保存翻译设置（调用方已用 sanitizeTranslateConfig 校验） */
   setTranslateConfig(c: TranslateConfig): TranslateConfig {
-    this.data.translate = { route: c.route ? { ...c.route } : null, warm: c.warm };
+    this.data.translate = copyTranslateConfig(c);
     this.save();
     return this.getTranslateConfig();
   }

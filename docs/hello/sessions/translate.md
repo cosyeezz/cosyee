@@ -9,7 +9,8 @@ paths:
 
 - 协议在 `shared/src/translate.ts`：设置 `TranslateConfig`（存 `~/.cosyee/state.json` 的 `translate`，`sanitizeTranslateConfig` 在 `workspaces.ts`，路线的 backend 必须等于 `backendForGroup(group)`）、NDJSON 事件 `TranslateEvent`、按会话的译文表 `TranslationMap`。
 - 接口（`http.ts` 的 `translateRoutes`）：`GET/POST /api/translate/config` → `TranslateState`；`POST /api/translate` 流式 NDJSON（start → delta… → done / error）；`DELETE /api/sessions/:id/translations/:entryId`。WS 广播 `{ t: 'translate.state', state }`（ServerMsg 判别字段是 `t`）。历史接口 `historyVersioned` 三个分支都带 `translations`（`Sessions` flags 的 `translationsOf`）。
-- `service.ts` `TranslateService`：校验、自动目标语言（`autoTargetLang`）、客户端断开即 abort 且不保存；`store.ts` `TranslationStore` 存 `~/.cosyee/translations/<sessionId>.json`，同一 (msgId, exact, prefix, suffix) 替换并沿用 id，每会话 500 条、原文 8000 字、译文 20000 字；`manager.forgetSession` 删 sidecar。
+- 目标语言：设置里的 `target`（译成，默认 zh）与 `alt`（原文已是 target 时译成，默认 en），可选语言表 `TRANSLATE_LANGS`。auto 时 `resolveTargetLang` 用 `detectTranslateLang`（按文字系统 + 拉丁语系常用词粗判，简繁算同语系）决定；只改语言时 `engine.applyConfig` 不重启待命进程。
+- `service.ts` `TranslateService`：校验、按设置解析目标语言、客户端断开即 abort 且不保存；`store.ts` `TranslationStore` 存 `~/.cosyee/translations/<sessionId>.json`，同一 (msgId, exact, prefix, suffix) 替换并沿用 id，每会话 500 条、原文 8000 字、译文 20000 字；`manager.forgetSession` 删 sidecar。
 - `engine.ts` `TranslateEngine`：按设置保持一个待命运行器；单次运行器（claude / pi）用完即弃再补；待命被占用时另起临时运行器；待命意外退出按指数退避重启，连续失败 `maxAutoRestarts` 次后停，等下次请求再试；`warm=false` 时每次临时起、用完关。
 - 运行器：`claudeRunner.ts`（`claude -p` stream-json，`--tools ""`、`--strict-mcp-config`、`--setting-sources local`，settings env 关思考与 CLAUDE.md）、`piRunner.ts`（`pi --mode rpc --no-tools --no-skills … --thinking off`）、`acpRunner.ts`（每后端独立 `AcpPool` + 翻译 flavor，固定 cwd `~/.cosyee/translate`，每次 session/new、用完 session/close，权限请求一律拒绝）、`codexRunner.ts`（复用委派 CodexPool，`developerInstructions` 直接是翻译提示）。
 - 系统提示只在 `prompt.ts`，不用委派 / 主会话提示。待命进程启动时还不知道目标语言，所以提示写「按用户消息首行『目标语言：X』翻译」，原文放在 `---` 之后。

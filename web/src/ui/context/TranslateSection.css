@@ -16,3 +16,9 @@
   font-weight: 500;
 }
 .cz-trs__err { color: var(--danger); }
+.cz-trs__langs { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.cz-trs__langs .cz-sub__field-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

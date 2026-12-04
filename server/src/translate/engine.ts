@@ -1,6 +1,6 @@
 // 翻译引擎管理器：按全局翻译设置保持一个待命的翻译运行器（claude / pi 是预启动的单次进程，用完换新的），
 // 请求到来时直接占用待命运行器；占用中再来请求就另起临时运行器，互不串流。
-import type { TranslateConfig, TranslateLang, TranslateEngineStatus, TranslateRoute, TranslateState } from '@cosyee/shared';
+import { DEFAULT_TRANSLATE_CONFIG, copyTranslateConfig, type TranslateConfig, type TranslateLang, type TranslateEngineStatus, type TranslateRoute, type TranslateState } from '@cosyee/shared';
 
 export interface TranslateRun {
   /** 目标语言 */
@@ -61,7 +61,7 @@ interface Slot {
 }
 
 export class TranslateEngine {
-  private config: TranslateConfig = { route: null, warm: true };
+  private config: TranslateConfig = copyTranslateConfig(DEFAULT_TRANSLATE_CONFIG);
   private status: TranslateEngineStatus = 'off';
   private error: string | undefined;
   private modelLabel: string | undefined;
@@ -87,7 +87,7 @@ export class TranslateEngine {
 
   state(): TranslateState {
     return {
-      config: { route: this.config.route ? { ...this.config.route } : null, warm: this.config.warm },
+      config: copyTranslateConfig(this.config),
       status: this.status,
       ...(this.error ? { error: this.error } : {}),
       ...(this.modelLabel ? { modelLabel: this.modelLabel } : {}),
@@ -96,7 +96,16 @@ export class TranslateEngine {
 
   /** 应用新设置：关掉旧待命进程，按新设置预热（warm=true 且选了路线时） */
   applyConfig(cfg: TranslateConfig): TranslateState {
-    this.config = { route: cfg.route ? { ...cfg.route } : null, warm: cfg.warm };
+    const prev = this.config;
+    this.config = copyTranslateConfig(cfg);
+    // 只改了目标语言：待命进程的系统提示与语言无关（语言写在每次的用户消息里），不必重启
+    const sameEngine = prev.warm === cfg.warm
+      && (prev.route === null ? cfg.route === null : cfg.route !== null
+        && prev.route.backend === cfg.route.backend && prev.route.group === cfg.route.group && prev.route.model === cfg.route.model);
+    if (sameEngine) {
+      this.emit();
+      return this.state();
+    }
     this.reset();
     this.failures = 0;
     this.status = 'off';

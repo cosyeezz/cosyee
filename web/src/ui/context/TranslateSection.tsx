@@ -2,7 +2,7 @@
 // 以及是否常驻热进程。状态（预热中 / 就绪 / 翻译中 / 出错）由服务端 WS translate.state 推送，
 // MainApp 转发成 window 事件 cosyee:translate-state。协议见 shared/src/translate.ts。
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { backendForGroup, type DelegateAccountGroup, type SubagentRoute, type TranslateConfig, type TranslateRoute, type TranslateState } from '@cosyee/shared';
+import { TRANSLATE_LANGS, backendForGroup, translateLangLabel, type DelegateAccountGroup, type SubagentRoute, type TranslateConfig, type TranslateLang, type TranslateRoute, type TranslateState } from '@cosyee/shared';
 import { translateApi } from '../../core/translateApi';
 import { BrandIcon } from '../icons/BrandIcon';
 import type { MenuEntry } from '../menus/Menu';
@@ -21,6 +21,9 @@ type ModelSource = Pick<SubagentsProps, 'state' | 'modelList' | 'modelMap' | 'cl
 
 const toSub = (r: TranslateRoute): SubagentRoute => ({ backend: r.backend, group: r.group, model: r.model, effort: null });
 const fromSub = (r: SubagentRoute): TranslateRoute => ({ backend: r.backend, group: r.group, model: r.model });
+
+const langItems = (cur: TranslateLang, onPick: (l: TranslateLang) => void, disabled?: TranslateLang): MenuEntry[] =>
+  TRANSLATE_LANGS.map((l) => ({ key: l.code, label: l.label, checked: l.code === cur, disabled: l.code === disabled, onSelect: () => onPick(l.code) }));
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -148,6 +151,30 @@ export function TranslateSection({ sub }: { sub: ModelSource }) {
               )}
             </div>
           )}
+          <div className="cz-sub__fields cz-trs__langs">
+            <div className="cz-sub__field">
+              <span className="cz-sub__field-label">译成</span>
+              <RoutePick
+                name="翻译目标语言"
+                label={translateLangLabel(config.target)}
+                items={langItems(config.target, (l) => {
+                  if (l === config.target) return;
+                  // 新目标与「原文已是目标语言时」相同：两者互换，避免译成原文本身的语言
+                  save({ ...config, target: l, alt: l === config.alt ? config.target : config.alt });
+                })}
+                minWidth={160}
+              />
+            </div>
+            <div className="cz-sub__field">
+              <span className="cz-sub__field-label" title={`选中的文字本身已是${translateLangLabel(config.target)}时，改译成这种语言`}>原文已是{translateLangLabel(config.target)}时</span>
+              <RoutePick
+                name="原文已是目标语言时译成"
+                label={translateLangLabel(config.alt)}
+                items={langItems(config.alt, (l) => { if (l !== config.alt) save({ ...config, alt: l }); }, config.target)}
+                minWidth={160}
+              />
+            </div>
+          </div>
           <div className="cz-sub__route-head">
             <span className="cz-trs__warm">保持热进程</span>
             <Switch
@@ -159,7 +186,7 @@ export function TranslateSection({ sub }: { sub: ModelSource }) {
           </div>
           {error && <p className="cz-sub__route-hint cz-trs__err" role="alert">{error}</p>}
           <p className="cz-sub__route-hint">
-            选中助手回复里的文字点「翻译」，中文译成英文、其余译成中文。不带工具与技能、不开思考；热进程常驻时请求即刻发出，关闭则每次现启动。
+            选中助手回复里的文字点「翻译」，译成{translateLangLabel(config.target)}；原文已是{translateLangLabel(config.target)}时译成{translateLangLabel(config.alt)}。不带工具与技能、不开思考；热进程常驻时请求即刻发出，关闭则每次现启动。
           </p>
         </div>
       )}

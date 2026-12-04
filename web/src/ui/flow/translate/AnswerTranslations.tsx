@@ -3,7 +3,7 @@
 // 容器是插进答复 DOM 的 div（带 data-cz-translation，定位原文和选区上下文时跳过），内容用 portal 渲染。
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
-import type { Turn } from '@cosyee/shared';
+import { translateLangLabel, type Turn } from '@cosyee/shared';
 import { Icon } from '../../icons/Icon';
 import { IconButton } from '../../kit/IconButton';
 import { copyText } from '../Markdown';
@@ -159,8 +159,6 @@ export function AnswerTranslations({ contentRef, turns, items, actions }: Answer
   );
 }
 
-const LANG_LABEL = { zh: '中文', en: 'English' } as const;
-
 function TranslationRow({ item, actions, showSource }: { item: TranslationItem; actions: TranslationActions; showSource: boolean }) {
   const { pending, entry } = item;
   const phase = pending?.phase ?? 'done';
@@ -180,7 +178,7 @@ function TranslationRow({ item, actions, showSource }: { item: TranslationItem; 
       <div className="cz-tr__head">
         <span className="cz-tr__tag">
           <Icon name="translate" size={12} />
-          <span>{lang ? `译文 · ${LANG_LABEL[lang]}` : '译文'}</span>
+          <span>{lang ? `译文 · ${translateLangLabel(lang)}` : '译文'}</span>
         </span>
         {showSource && <span className="cz-tr__src" title={item.source.exact}>{item.source.exact}</span>}
         {model && <span className="cz-tr__model">{model}</span>}
