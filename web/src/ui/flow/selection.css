@@ -32,7 +32,10 @@
   cursor: pointer;
   white-space: nowrap;
 }
-.cz-sel__btn:hover { background: var(--bg-hover); }
+@media (hover: hover) {
+  .cz-sel__btn:hover { background: var(--bg-hover); }
+}
+.cz-sel__btn:active { background: var(--bg-hover); }
 .cz-sel__btn .icon { color: var(--text-2); }
 .cz-sel__sep { width: 1px; height: 16px; margin: 0 2px; background: var(--border-strong); }
 .cz-sel__done { display: inline-flex; align-items: center; gap: 6px; padding: 4px var(--sp-3); color: var(--text-2); white-space: nowrap; }
@@ -65,3 +68,13 @@
   user-select: text;
 }
 .cz-sel__input::placeholder { color: var(--text-3); }
+
+/* 触屏：按钮加大到手指好点的尺寸，去掉点击高亮 */
+@media (pointer: coarse) {
+  .cz-sel { -webkit-tap-highlight-color: transparent; -webkit-touch-callout: none; }
+  .cz-sel__btn { min-height: 36px; padding: 6px var(--sp-4, 16px); font-size: var(--fs-md); }
+  .cz-sel__done { min-height: 36px; padding: 6px var(--sp-4, 16px); font-size: var(--fs-md); }
+  .cz-sel__sep { height: 20px; }
+  /* 手机输入框字号低于 16px 时 iOS 聚焦会自动放大页面 */
+  .cz-sel__input { font-size: max(16px, var(--fs-md)); }
+}

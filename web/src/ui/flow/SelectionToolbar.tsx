@@ -12,7 +12,11 @@ import './selection.css';
 const ANSWER_SELECTOR = '.cz-flow__answer';
 const CONTEXT_LEN = 32;
 const GAP = 8;
+/** 触屏：系统选区手柄画在选区下方，浮条再往下让开 */
+const TOUCH_GAP = 30;
 const EDGE = 8;
+/** 触屏选区（长按、拖手柄）没有 mouseup，选区停止变化这么久后再弹浮条 */
+const TOUCH_SETTLE_MS = 350;
 
 /** 选区所在答复的原始定位信息（turnId 随后由上层按 turns 换算成 msgId） */
 export interface SelectionSource {
@@ -102,12 +106,17 @@ export function SelectionToolbar({ scrollRef, resetKey, onReply, onTranslate, an
   const pickRef = useRef({ answerSelector, turnIdOf });
   pickRef.current = { answerSelector, turnIdOf };
   const read = useCallback((root: HTMLElement) => readAnchor(root, pickRef.current.answerSelector, pickRef.current.turnIdOf), []);
+  /** 最近一次按下是不是触屏（手机长按选字） */
+  const touchRef = useRef(false);
+  /** 视口变化（手机键盘弹出）时重新定位回复框 */
+  const [layoutTick, setLayoutTick] = useState(0);
 
   // 切换会话时关闭
   useEffect(() => { setSt(null); }, [resetKey]);
 
-  // 选区结束（鼠标抬起 / 键盘选择）后计算位置；回复输入中不再响应选区变化
+  // 选区结束（鼠标抬起 / 键盘选择 / 触屏选区停止变化）后计算位置；回复输入中不再响应选区变化
   useEffect(() => {
+    let settleTimer = 0;
     const evaluate = () => {
       const root = scrollRef.current;
       if (!root || stRef.current?.mode === 'reply') return;
@@ -116,7 +125,7 @@ export function SelectionToolbar({ scrollRef, resetKey, onReply, onTranslate, an
     };
     const inBox = (t: EventTarget | null) => !!t && boxRef.current?.contains(t as Node);
     const onMouseUp = (e: MouseEvent) => {
-      if (inBox(e.target)) return;
+      if (touchRef.current || inBox(e.target)) return;
       // 等浏览器处理完这次点击（点在选区里会折叠选区）再读
       window.setTimeout(evaluate, 0);
     };
@@ -124,7 +133,8 @@ export function SelectionToolbar({ scrollRef, resetKey, onReply, onTranslate, an
       if (inBox(e.target) || e.key === 'Escape') return;
       evaluate();
     };
-    const onMouseDown = (e: MouseEvent) => {
+    const onPointerDown = (e: PointerEvent) => {
+      touchRef.current = e.pointerType === 'touch' || e.pointerType === 'pen';
       if (stRef.current && !inBox(e.target)) setSt(null);
     };
     const onKeyDown = (e: KeyboardEvent) => {
@@ -132,32 +142,54 @@ export function SelectionToolbar({ scrollRef, resetKey, onReply, onTranslate, an
     };
     const onSelectionChange = () => {
       const cur = stRef.current;
+      // 回复输入中、「已复制」提示中都不跟随选区（复制兜底实现会临时改选区）
+      if (cur && cur.mode !== 'bar') return;
+      if (touchRef.current) {
+        // 触屏：长按选字、拖动手柄都只有 selectionchange，等选区稳定后再读。
+        // 点浮条按钮时系统可能先清掉选区，所以选区消失不立即关浮条，关闭交给点空白处 / 滚动
+        window.clearTimeout(settleTimer);
+        settleTimer = window.setTimeout(() => {
+          const root = scrollRef.current;
+          if (!root || stRef.current?.mode === 'reply') return;
+          const anchor = read(root);
+          if (anchor) setSt({ mode: 'bar', anchor });
+        }, TOUCH_SETTLE_MS);
+        return;
+      }
       if (!cur || cur.mode !== 'bar') return;
       const root = scrollRef.current;
       if (!root || !read(root)) setSt(null);
     };
     const onScroll = () => { if (stRef.current && stRef.current.mode !== 'reply') setSt(null); };
-    const onResize = () => setSt(null);
+    // 回复输入中视口变化多半是手机键盘弹出，只重新定位不关闭
+    const onResize = () => {
+      if (stRef.current?.mode === 'reply') setLayoutTick((n) => n + 1);
+      else setSt(null);
+    };
+    const vv = window.visualViewport;
     const scroller = scrollRef.current;
     document.addEventListener('mouseup', onMouseUp);
     document.addEventListener('keyup', onKeyUp);
-    document.addEventListener('mousedown', onMouseDown);
+    document.addEventListener('pointerdown', onPointerDown);
     document.addEventListener('keydown', onKeyDown);
     document.addEventListener('selectionchange', onSelectionChange);
     scroller?.addEventListener('scroll', onScroll);
     window.addEventListener('resize', onResize);
+    vv?.addEventListener('resize', onResize);
     return () => {
+      window.clearTimeout(settleTimer);
       document.removeEventListener('mouseup', onMouseUp);
       document.removeEventListener('keyup', onKeyUp);
-      document.removeEventListener('mousedown', onMouseDown);
+      document.removeEventListener('pointerdown', onPointerDown);
       document.removeEventListener('keydown', onKeyDown);
       document.removeEventListener('selectionchange', onSelectionChange);
       scroller?.removeEventListener('scroll', onScroll);
       window.removeEventListener('resize', onResize);
+      vv?.removeEventListener('resize', onResize);
     };
   }, [scrollRef, read]);
 
-  // 定位：优先放选区下方，放不下放上方；水平居中并夹在视口内。直接改样式，避免多一次渲染
+  // 定位：优先放选区下方，放不下放上方；水平居中并夹在可见视口内（手机键盘弹出时按可见区域算）。直接改样式，避免多一次渲染
   const mode = st?.mode;
   const anchor = st?.anchor;
   useLayoutEffect(() => {
@@ -165,15 +197,19 @@ export function SelectionToolbar({ scrollRef, resetKey, onReply, onTranslate, an
     if (!el || !anchor) return;
     const w = el.offsetWidth;
     const h = el.offsetHeight;
+    const vv = window.visualViewport;
     const vw = window.innerWidth;
-    const vh = window.innerHeight;
+    const minTop = (vv?.offsetTop ?? 0) + EDGE;
+    const maxBottom = (vv ? vv.offsetTop + vv.height : window.innerHeight) - EDGE;
+    // 触屏选区下方有系统手柄，上方是系统自带的复制菜单，浮条放下方并让开手柄
+    const gap = touchRef.current ? TOUCH_GAP : GAP;
     const left = Math.max(EDGE, Math.min(anchor.cx - w / 2, vw - w - EDGE));
-    let top = anchor.bottom + GAP;
-    if (top + h > vh - EDGE) top = anchor.top - GAP - h;
-    top = Math.max(EDGE, Math.min(top, vh - h - EDGE));
+    let top = anchor.bottom + gap;
+    if (top + h > maxBottom) top = anchor.top - gap - h;
+    top = Math.max(minTop, Math.min(top, maxBottom - h));
     el.style.left = `${left}px`;
     el.style.top = `${top}px`;
-  }, [anchor, mode]);
+  }, [anchor, mode, layoutTick]);
 
   // 「已复制」短暂显示后关闭
   useEffect(() => {
