@@ -730,10 +730,10 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   });
   const onExitTranslatePools = () => acpTranslate.dispose();
   process.once('exit', onExitTranslatePools);
-  const acpTranslateRunner = (route: Parameters<AcpTranslatePools['create']>[0]) => acpTranslate.create(route);
+  const acpTranslateRunner = (...a: Parameters<AcpTranslatePools['create']>) => acpTranslate.create(...a);
   const translateEngine = new TranslateEngine({
     factory: routeFactory({
-      claude: (route) =>
+      claude: (route, o) =>
         createClaudeRunner(
           {
             claudePath: () => (opts.claudePath !== undefined ? opts.claudePath : findClaude()),
@@ -743,15 +743,19 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
             cwd: translateCwd,
           },
           route,
+          o,
         ),
-      pi: (route) => createPiRunner({ info: () => resolvePiInfo(), candidates: translateCandidates, accountFor: (id) => piAccounts?.accountFor(id) ?? null, cwd: translateCwd }, route),
-      codex: (route) => createCodexRunner({ backend: () => codexBackend, candidates: translateCandidates, cwd: translateCwd }, route),
+      pi: (route, o) => createPiRunner({ info: () => resolvePiInfo(), candidates: translateCandidates, accountFor: (id) => piAccounts?.accountFor(id) ?? null, cwd: translateCwd }, route, o),
+      codex: (route, o) => createCodexRunner({ backend: () => codexBackend, candidates: translateCandidates, cwd: translateCwd }, route, o),
       agy: acpTranslateRunner,
       codebuddy: acpTranslateRunner,
       dsh: acpTranslateRunner,
       kirocli: acpTranslateRunner,
     }),
     onState: (state) => broadcastGlobal({ t: 'translate.state', state }),
+    // 翻译失败认出额度用尽：记进委派共用的额度记忆（选号排到最后），换下一个账号重试
+    quota: delegateQuota,
+    accountLabel: (backend, id) => delegateAccounts().find((a) => a.backend === backend && a.id === id)?.label,
   });
   const translate = new TranslateService({
     engine: translateEngine,

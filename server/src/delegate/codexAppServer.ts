@@ -1036,7 +1036,7 @@ export class CodexPool {
           approvalPolicy: 'never',
           sandbox: OPEN_SANDBOX,
           ...(choice.model ? { model: choice.model } : {}),
-          developerInstructions: delegateInstructions(o.systemPrompt),
+          developerInstructions: o.developerInstructions ?? delegateInstructions(o.systemPrompt),
           ...mcpConfigParam(o),
         }, this.sessionTimeoutMs),
       );

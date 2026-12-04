@@ -17,7 +17,7 @@ import {
 import { recordTranslateUsage } from '../ledger/collect/translate.js';
 import { isSafeId } from '../paths.js';
 import { sanitizeTranslateConfig } from '../workspaces.js';
-import type { TranslateEngine, TranslateRunner, TranslateRunnerFactory, TranslateUsageMeta } from './engine.js';
+import type { TranslateCreateOptions, TranslateEngine, TranslateRunner, TranslateRunnerFactory, TranslateUsageMeta } from './engine.js';
 import { TRANSLATE_SOURCE_MAX, type TranslationStore } from './store.js';
 
 export const NO_ROUTE_MESSAGE = '还没选择翻译子代理，请在右侧「全局设置 → 翻译」里选择';
@@ -168,7 +168,15 @@ export class TranslateService {
           this.o.store.appendUsage(sessionId, point.at === undefined ? { ...point, at: (this.o.now ?? Date.now)() } : point);
         } catch { /* 用量只为记账，不影响翻译 */ }
       };
-      const out = await this.o.engine.translate({ lang, text, signal: ac.signal, onDelta: (d) => write({ type: 'delta', text: d }), onUsage });
+      const out = await this.o.engine.translate({
+        lang,
+        text,
+        signal: ac.signal,
+        onDelta: (d) => write({ type: 'delta', text: d }),
+        onUsage,
+        // 额度用尽换号（引擎已记日志）：告诉前端，只做提示不保存
+        onSwitch: (message) => write({ type: 'switch', message }),
+      });
       if (ac.signal.aborted) return;
       const result = out.text.replace(/\s+$/, '');
       if (!result.trim()) return fail('翻译结果为空');
@@ -193,12 +201,12 @@ export class TranslateService {
 }
 
 /** 按路线的 backend 分派到对应运行器 */
-export function routeFactory(byBackend: Partial<Record<TranslateRoute['backend'], (route: TranslateRoute) => TranslateRunner>>): TranslateRunnerFactory {
+export function routeFactory(byBackend: Partial<Record<TranslateRoute['backend'], (route: TranslateRoute, opts?: TranslateCreateOptions) => TranslateRunner>>): TranslateRunnerFactory {
   return {
-    create(route) {
+    create(route, opts) {
       const make = byBackend[route.backend];
       if (!make) throw new Error(`翻译暂不支持该账号类型（${route.group}）`);
-      return make(route);
+      return make(route, opts);
     },
   };
 }

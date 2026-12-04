@@ -11,7 +11,7 @@ import { codebuddyAcpFlavor } from '../delegate/codebuddyAcp.js';
 import { dshAcpFlavor } from '../delegate/dshAcp.js';
 import { KIROCLI_AGENT_ID, kirocliAcpFlavor } from '../delegate/kirocliAcp.js';
 import type { Json } from '../transcript.js';
-import type { TranslateRun, TranslateRunResult, TranslateRunner } from './engine.js';
+import { pickAccount, type TranslateCreateOptions, type TranslateRun, type TranslateRunResult, type TranslateRunner } from './engine.js';
 import { translateSystemPromptHot, translateUserMessage } from './prompt.js';
 
 export type AcpTranslateBackend = 'agy' | 'codebuddy' | 'dsh' | 'kirocli';
@@ -132,11 +132,11 @@ export class AcpTranslatePools {
     return p;
   }
 
-  create(route: TranslateRoute): TranslateRunner {
+  create(route: TranslateRoute, opts?: TranslateCreateOptions): TranslateRunner {
     const backend = route.backend as AcpTranslateBackend;
     const bin = this.deps.bin(backend);
     if (!bin) throw new Error(`没有安装 ${translateFlavor(backend).label} CLI`);
-    const id = this.deps.candidates(route)[0];
+    const id = pickAccount(this.deps.candidates(route), opts?.exclude);
     const account = id ? this.deps.accountFor(backend, id) : null;
     if (!account) throw new Error(`没有可用的 ${translateFlavor(backend).label} 账号（未登录或已停用）`);
     const cwd = this.deps.cwd();
@@ -208,7 +208,7 @@ export class AcpTranslatePools {
       pool.stopAccount(account.id);
     };
     // 池自己处理进程崩溃（下次 run 重建），不向引擎报告退出
-    return { oneShot: false, ready, exited: new Promise<string>(() => {}), run, dispose };
+    return { oneShot: false, accountId: account.id, ready, exited: new Promise<string>(() => {}), run, dispose };
   }
 
   dispose(): void {

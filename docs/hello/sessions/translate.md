@@ -4,6 +4,7 @@ paths:
   - shared/src/translate.ts
   - server/src/translate.test.ts
   - server/src/translateUsage.test.ts
+  - server/src/translateSwitch.test.ts
   - server/src/ledger/collect/translate.ts
 ---
 
@@ -16,6 +17,7 @@ paths:
 - `engine.ts` `TranslateEngine`：按设置保持一个待命运行器；单次运行器（claude / pi）用完即弃再补；待命被占用时另起临时运行器；待命意外退出按指数退避重启，连续失败 `maxAutoRestarts` 次后停，等下次请求再试；`warm=false` 时每次临时起、用完关。
 - 运行器：`claudeRunner.ts`（`claude -p` stream-json，`--tools ""`、`--strict-mcp-config`、`--setting-sources local`，settings env 关思考与 CLAUDE.md）、`piRunner.ts`（`pi --mode rpc --no-tools --no-skills … --thinking off`）、`acpRunner.ts`（每后端独立 `AcpPool` + 翻译 flavor，固定 cwd `~/.cosyee/translate`，每次 session/new、用完 session/close，权限请求一律拒绝）、`codexRunner.ts`（复用委派 CodexPool，`developerInstructions` 直接是翻译提示）。
 - 用量：`TranslateRun.onUsage(point, { backend, account?, accountKind? })` 逐点回调（claude / pi 用委派的 `ClaudeUsageAdapter` / `PiUsageAdapter` 解析，ACP / codex 把 `onUsage` 传给池，池才建适配器），取消 / 出错前已到的点也会回调。`service.handle` 收到点：`ledger/collect/translate.ts` `recordTranslateUsage` 写账本（layer `translate`，id `translate:<sessionId>:<point.id>`，账号类型缺省按 `server.ts` 注入的 codex / pi 解析器或后端规则），并由 `TranslationStore.appendUsage` 追加到 `~/.cosyee/translations/<sessionId>.usage.jsonl`（`delete` 一并删）。`Sessions` flags `translateUsageOf` 沿 fork 链读它：`usage()` 计入 subs，`subagentCosts()` 多出一条 `source: 'translate'`，前端作为「子代理」下的来源「翻译」显示；账号轨迹 `buildAccountUsageSegments` 排除 translate。kirocli 只报 credits，翻译时记 credits 不记 token。
+- 额度用尽换号：运行器带 `accountId`，工厂 `create(route, { exclude })` 用 `pickAccount` 跳过本次已失败的账号。`translate()` 失败时用 `quota.noteFailure`（`server.ts` 注入 `delegateQuota`，与委派共用）认额度用尽；认出且还没吐过 delta、未取消时先丢掉该账号的待命（常驻的也丢，重建时它已排到最后），再换下一个候选重试，每号一次，候选用完抛最后一次的错误；换号时回调 `onSwitch`，服务写 `{ type: 'switch', message }`，前端在进行中的译文块显示一行淡色提示（`notice`，不保存）。成功时 `noteSuccess`。
 - 系统提示只在 `prompt.ts`，不用委派 / 主会话提示。待命进程启动时还不知道目标语言，所以提示写「按用户消息首行『目标语言：X』翻译」，原文放在 `---` 之后。
 
 ## 踩坑

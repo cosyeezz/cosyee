@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import type { CachePoint, TranslateRoute } from '@cosyee/shared';
 import type { BackendResult, BackendRunOptions } from '../delegate/backend.js';
-import type { TranslateRun, TranslateRunResult, TranslateRunner } from './engine.js';
+import { pickAccount, type TranslateCreateOptions, type TranslateRun, type TranslateRunResult, type TranslateRunner } from './engine.js';
 import { translateSystemPromptHot, translateUserMessage } from './prompt.js';
 
 export interface CodexTranslateBackend {
@@ -20,10 +20,10 @@ export interface CodexTranslateDeps {
   cwd(): string;
 }
 
-export function createCodexRunner(deps: CodexTranslateDeps, route: TranslateRoute): TranslateRunner {
+export function createCodexRunner(deps: CodexTranslateDeps, route: TranslateRoute, opts?: TranslateCreateOptions): TranslateRunner {
   const backend = deps.backend();
   if (!backend) throw new Error('没有安装 Codex CLI');
-  const accountId = deps.candidates(route)[0];
+  const accountId = pickAccount(deps.candidates(route), opts?.exclude);
   if (!accountId) throw new Error('没有可用的 Codex 账号（未登录或已停用）');
   const cwd = deps.cwd();
   fs.mkdirSync(cwd, { recursive: true });
@@ -80,5 +80,5 @@ export function createCodexRunner(deps: CodexTranslateDeps, route: TranslateRout
     release();
   };
   // 预热是后台的（prewarm 不报告完成），这里直接视为就绪
-  return { oneShot: false, ready: Promise.resolve(), exited: new Promise<string>(() => {}), run, dispose };
+  return { oneShot: false, accountId, ready: Promise.resolve(), exited: new Promise<string>(() => {}), run, dispose };
 }

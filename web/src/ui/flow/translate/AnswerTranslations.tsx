@@ -198,6 +198,7 @@ function TranslationRow({ item, actions, showSource }: { item: TranslationItem; 
           </IconButton>
         </span>
       </div>
+      {busy && pending?.notice && <p className="cz-tr__notice">{pending.notice}</p>}
       {phase === 'loading' && (
         <div className="cz-tr__skel" aria-label="正在翻译">
           <span className="ui-skeleton" />

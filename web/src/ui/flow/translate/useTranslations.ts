@@ -11,7 +11,7 @@ export interface TranslationItem {
   key: string;
   source: ReplySource;
   entry?: TranslationEntry;
-  pending?: { phase: TranslationPhase; text: string; lang?: TranslateLang; model?: string; error?: string };
+  pending?: { phase: TranslationPhase; text: string; lang?: TranslateLang; model?: string; error?: string; notice?: string };
 }
 
 export interface TranslationActions {
@@ -28,6 +28,8 @@ interface Pending {
   lang?: TranslateLang;
   model?: string;
   error?: string;
+  /** 进行中的提示（如额度用尽换号），只在这次翻译里显示，不保存 */
+  notice?: string;
   ctrl: AbortController;
 }
 
@@ -100,6 +102,8 @@ export function useTranslations({ sessionId, cwd, saved, patchSaved }: UseTransl
           update(id, (c) => (c.ctrl === ctrl ? { ...c, lang: ev.lang, model: ev.model } : c));
         } else if (ev.type === 'delta') {
           update(id, (c) => (c.ctrl === ctrl ? { ...c, phase: 'streaming', text: c.text + ev.text } : c));
+        } else if (ev.type === 'switch') {
+          update(id, (c) => (c.ctrl === ctrl ? { ...c, notice: ev.message } : c));
         } else if (ev.type === 'done') {
           patchRef.current(sid, (m) => upsertEntry(m, ev.entry));
           update(id, (c) => (c.ctrl === ctrl ? null : c));
@@ -153,7 +157,7 @@ export function useTranslations({ sessionId, cwd, saved, patchSaved }: UseTransl
           key: p.key,
           source: p.source,
           ...(prev?.entry ? { entry: prev.entry } : {}),
-          pending: { phase: p.phase, text: p.text, ...(p.lang ? { lang: p.lang } : {}), ...(p.model ? { model: p.model } : {}), ...(p.error ? { error: p.error } : {}) },
+          pending: { phase: p.phase, text: p.text, ...(p.lang ? { lang: p.lang } : {}), ...(p.model ? { model: p.model } : {}), ...(p.error ? { error: p.error } : {}), ...(p.notice ? { notice: p.notice } : {}) },
         });
       }
     }

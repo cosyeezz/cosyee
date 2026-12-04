@@ -116,7 +116,9 @@ export type TranslateEvent =
   /** 新增的一段译文（追加） */
   | { type: 'delta'; text: string }
   | { type: 'done'; entry: TranslationEntry }
-  | { type: 'error'; message: string };
+  | { type: 'error'; message: string }
+  /** 账号额度用尽，换下一个账号重试（还没输出译文时才会发生；前端只做提示，不保存） */
+  | { type: 'switch'; message: string };
 
 // ---- 原文语言粗判：只用于决定「原文是不是已经是目标语言」 ----
 

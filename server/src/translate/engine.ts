@@ -31,6 +31,8 @@ export interface TranslateRunner {
   readonly oneShot: boolean;
   /** 模型显示名（已知时） */
   modelLabel?: string;
+  /** 运行器用的账号 id（已知时；额度用尽换号按它排除） */
+  readonly accountId?: string;
   /** 预热完成（进程已起好、可以收请求）；失败 reject 原因 */
   readonly ready: Promise<void>;
   /** 运行器意外结束（不是 dispose 引起）时 resolve 原因 */
@@ -39,9 +41,25 @@ export interface TranslateRunner {
   dispose(): void;
 }
 
+export interface TranslateCreateOptions {
+  /** 不要用这些账号（本次请求里已因额度用尽失败过的） */
+  exclude?: readonly string[];
+}
+
 export interface TranslateRunnerFactory {
   /** 按路线选账号并创建运行器（立即开始预热）；没有可用账号等情况抛错 */
-  create(route: TranslateRoute): TranslateRunner;
+  create(route: TranslateRoute, opts?: TranslateCreateOptions): TranslateRunner;
+}
+
+/** 从候选账号（已按额度排好序）里取第一个没被排除的 */
+export function pickAccount(ids: readonly string[], exclude?: readonly string[]): string | undefined {
+  return exclude?.length ? ids.find((id) => !exclude.includes(id)) : ids[0];
+}
+
+/** 额度记忆（生产用 delegateQuota）：noteFailure 返回非 null 表示认出了额度用尽 */
+export interface TranslateQuotaHooks {
+  noteFailure(backend: string, accountId: string, model: string | null | undefined, message: string): unknown;
+  noteSuccess(backend: string, accountId: string, model: string | null | undefined): void;
 }
 
 export interface TranslateEngineOptions {
@@ -56,6 +74,15 @@ export interface TranslateEngineOptions {
   backoffMaxMs?: number;
   /** 连续失败多少次后不再自动重启（等下次请求或配置变化再试） */
   maxAutoRestarts?: number;
+  /** 额度记忆：翻译失败认出额度用尽时记下（之后选号排到最后）并换下一个账号重试 */
+  quota?: TranslateQuotaHooks;
+  /** 账号显示名（换号提示用；缺省显示 id） */
+  accountLabel?: (backend: string, accountId: string) => string | null | undefined;
+}
+
+export interface TranslateEngineRequest extends Pick<TranslateRun, 'lang' | 'text' | 'signal' | 'onDelta' | 'onUsage'> {
+  /** 额度用尽换号重试时回调提示文字（还没输出任何译文时才会换号） */
+  onSwitch?: (message: string) => void;
 }
 
 export interface TranslateOutcome extends TranslateRunResult {
@@ -67,6 +94,12 @@ export interface TranslateOutcome extends TranslateRunResult {
 interface Slot {
   runner: TranslateRunner;
   taken: boolean;
+}
+
+/** 一次翻译占用的运行器：待命的（slot）或临时起的（temp） */
+interface Lease {
+  runner: TranslateRunner;
+  slot: Slot | null;
 }
 
 export class TranslateEngine {
@@ -208,8 +241,52 @@ export class TranslateEngine {
     this.restartTimer.unref?.();
   }
 
-  /** 执行一次翻译（全新上下文）。取消通过 signal；失败抛 Error */
-  async translate(req: Pick<TranslateRun, 'lang' | 'text' | 'signal' | 'onDelta' | 'onUsage'>): Promise<TranslateOutcome> {
+  /** 占用运行器：待命的没被占用且账号没被排除就用它，否则另起临时运行器（create 抛错原样抛出） */
+  private acquire(route: TranslateRoute, exclude: readonly string[]): Lease {
+    const s = this.standby;
+    if (s && !s.taken && !(s.runner.accountId && exclude.includes(s.runner.accountId))) {
+      if (s.runner.oneShot) {
+        s.taken = true;
+        this.setStatus('busy');
+      }
+      return { runner: s.runner, slot: s };
+    }
+    const runner = this.o.factory.create(route, exclude.length ? { exclude } : undefined);
+    this.temps.add(runner);
+    return { runner, slot: null };
+  }
+
+  /** 归还运行器；drop = 账号额度用尽，常驻的待命运行器也丢掉，按新的候选顺序重建 */
+  private release(lease: Lease, gen: number, drop: boolean): void {
+    const { runner, slot } = lease;
+    if (!slot) {
+      this.temps.delete(runner);
+      runner.dispose();
+    } else if (runner.oneShot) {
+      // 用完即换：单次进程不复用，保证下一次是全新上下文
+      runner.dispose();
+      if (this.standby === slot) this.standby = null;
+      if (gen === this.gen) this.ensureStandby();
+    } else if (drop && this.standby === slot) {
+      this.standby = null;
+      runner.dispose();
+      if (gen === this.gen) this.ensureStandby();
+    }
+  }
+
+  private label(backend: string, accountId: string): string {
+    try {
+      return this.o.accountLabel?.(backend, accountId) || accountId;
+    } catch {
+      return accountId;
+    }
+  }
+
+  /**
+   * 执行一次翻译（全新上下文）。取消通过 signal；失败抛 Error。
+   * 失败且认出是账号额度用尽：还没输出任何译文时换下一个候选账号重试（每个账号最多试一次），候选用完抛原错误。
+   */
+  async translate(req: TranslateEngineRequest): Promise<TranslateOutcome> {
     const route = this.config.route;
     if (!route) throw new Error('还没选择翻译子代理，请在右侧「全局设置 → 翻译」里选择');
     if (this.disposed) throw new Error('翻译服务已关闭');
@@ -220,48 +297,65 @@ export class TranslateEngine {
       this.failures = 0;
       this.ensureStandby();
     }
-    let slot: Slot | null = null;
-    let temp: TranslateRunner | null = null;
-    let runner: TranslateRunner;
-    const s = this.standby;
-    if (s && !s.taken) {
-      slot = s;
-      runner = s.runner;
-      if (runner.oneShot) {
-        s.taken = true;
-        this.setStatus('busy');
-      }
-    } else {
-      runner = this.o.factory.create(route);
-      temp = runner;
-      this.temps.add(runner);
-    }
+    const tried: string[] = [];
+    let lease = this.acquire(route, tried);
     let first: number | null = null;
-    try {
-      const out = await runner.run({
-        lang: req.lang,
-        text: req.text,
-        signal: req.signal,
-        onDelta: (d) => {
-          if (first === null) {
-            first = this.now() - t0;
-            this.log(`[translate] 请求到达 → 首个 delta ${first}ms`);
-          }
-          req.onDelta(d);
-        },
-        ...(req.onUsage ? { onUsage: req.onUsage } : {}),
-      });
-      return { ...out, firstDeltaMs: first, totalMs: this.now() - t0 };
-    } finally {
-      if (temp) {
-        this.temps.delete(temp);
-        temp.dispose();
-      } else if (slot && runner.oneShot) {
-        // 用完即换：单次进程不复用，保证下一次是全新上下文
-        runner.dispose();
-        if (this.standby === slot) this.standby = null;
-        if (gen === this.gen) this.ensureStandby();
+    for (;;) {
+      const runner = lease.runner;
+      let out: TranslateRunResult;
+      try {
+        out = await runner.run({
+          lang: req.lang,
+          text: req.text,
+          signal: req.signal,
+          onDelta: (d) => {
+            if (first === null) {
+              first = this.now() - t0;
+              this.log(`[translate] 请求到达 → 首个 delta ${first}ms`);
+            }
+            req.onDelta(d);
+          },
+          ...(req.onUsage ? { onUsage: req.onUsage } : {}),
+        });
+      } catch (e) {
+        const acc = errorAccount(e) ?? runner.accountId;
+        let exhausted = false;
+        if (acc && this.o.quota && !req.signal.aborted) {
+          try {
+            exhausted = this.o.quota.noteFailure(route.backend, acc, route.model, e instanceof Error ? e.message : String(e)) != null;
+          } catch { /* 记忆出错不影响翻译 */ }
+        }
+        // 先记额度再归还：待命运行器重建时候选顺序已把这个账号排到最后
+        this.release(lease, gen, exhausted);
+        if (!exhausted || !acc || first !== null || req.signal.aborted || this.disposed) throw e;
+        tried.push(acc);
+        let next: Lease;
+        try {
+          next = this.acquire(route, tried);
+        } catch {
+          throw e;
+        }
+        const to = next.runner.accountId;
+        if (!to || tried.includes(to)) {
+          this.release(next, gen, false);
+          throw e;
+        }
+        const msg = `账号 ${this.label(route.backend, acc)} 额度已用尽，改用 ${this.label(route.backend, to)}`;
+        this.log(`[translate] ${msg}`);
+        try {
+          req.onSwitch?.(msg);
+        } catch { /* 提示失败不影响翻译 */ }
+        lease = next;
+        continue;
       }
+      const acc = runner.accountId;
+      if (acc && this.o.quota) {
+        try {
+          this.o.quota.noteSuccess(route.backend, acc, route.model);
+        } catch { /* ignore */ }
+      }
+      this.release(lease, gen, false);
+      return { ...out, firstDeltaMs: first, totalMs: this.now() - t0 };
     }
   }
 
@@ -272,4 +366,10 @@ export class TranslateEngine {
     this.temps.clear();
     this.status = 'off';
   }
+}
+
+/** 后端错误（BackendError）带的账号 id */
+function errorAccount(e: unknown): string | undefined {
+  const id = e && typeof e === 'object' ? (e as { accountId?: unknown }).accountId : undefined;
+  return typeof id === 'string' && id ? id : undefined;
 }

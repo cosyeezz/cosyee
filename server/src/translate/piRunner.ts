@@ -9,7 +9,7 @@ import { piSpawnSpec, type PiInfo } from '../delegate/pi.js';
 import type { PiAccountRef } from '../delegate/piBackend.js';
 import { PiRpcProcess } from '../delegate/piRpc.js';
 import { PiUsageAdapter } from '../delegate/usage/piUsage.js';
-import type { TranslateRun, TranslateRunResult, TranslateRunner } from './engine.js';
+import { pickAccount, type TranslateCreateOptions, type TranslateRun, type TranslateRunResult, type TranslateRunner } from './engine.js';
 import { translateSystemPromptHot, translateUserMessage } from './prompt.js';
 
 type Obj = Record<string, unknown>;
@@ -39,10 +39,10 @@ export function piTranslateArgs(o: { provider: string; model: string | null; sys
   ];
 }
 
-export function createPiRunner(deps: PiTranslateDeps, route: TranslateRoute): TranslateRunner {
+export function createPiRunner(deps: PiTranslateDeps, route: TranslateRoute, opts?: TranslateCreateOptions): TranslateRunner {
   const info = deps.info();
   if (!info) throw new Error('未安装 Pi');
-  const id = deps.candidates(route)[0];
+  const id = pickAccount(deps.candidates(route), opts?.exclude);
   const account = id ? deps.accountFor(id) : null;
   if (!account) throw new Error('没有可用的 Pi 账号（未登录或已停用）');
   ensurePiAgentDir(account.dir);
@@ -156,6 +156,6 @@ export function createPiRunner(deps: PiTranslateDeps, route: TranslateRoute): Tr
       );
     });
   };
-  const runner: TranslateRunner = { oneShot: true, ready, exited, run, dispose };
+  const runner: TranslateRunner = { oneShot: true, accountId: id, ready, exited, run, dispose };
   return runner;
 }
