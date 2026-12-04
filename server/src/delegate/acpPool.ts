@@ -312,7 +312,11 @@ export interface AcpPoolBaseOptions {
   extraProcessIdleMs?: number;
   sweepMs?: number;
   firstUpdateMs?: number;
-  /** 运行中无工具调用时，多久无任何 session update 视为卡死，默认 10 分钟 */
+  /**
+   * 运行中没有工具在跑时，多久无任何 session update 视为卡死，默认 5 分钟。
+   * 实测 agy：工具结果回来后模型流可能静默不再推进（它自己的流空闲重试要 10 分钟），
+   * 第一次判卡会 cancel 并换进程 load 回原会话续接，第二次才按无响应报错换账号。
+   */
   idleUpdateMs?: number;
   /**
    * 本轮拒绝过权限后，多久无任何 session update 视为卡死（不管有没有进行中的工具），默认 45s。
@@ -776,7 +780,7 @@ export class AcpPool {
     this.extraProcessIdleMs = opts.extraProcessIdleMs ?? 2 * 60_000;
     this.sweepMs = opts.sweepMs ?? 60_000;
     this.firstUpdateMs = opts.firstUpdateMs ?? 90_000;
-    this.idleUpdateMs = opts.idleUpdateMs ?? 600_000;
+    this.idleUpdateMs = opts.idleUpdateMs ?? 300_000;
     this.rejectedIdleMs = opts.rejectedIdleMs ?? 45_000;
     this.cancelGraceMs = opts.cancelGraceMs ?? 10_000;
     this.requestTimeoutMs = opts.requestTimeoutMs ?? 60_000;
