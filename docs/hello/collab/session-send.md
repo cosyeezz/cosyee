@@ -16,6 +16,9 @@ paths:
   - web/src/ui/flow/Markdown.tsx
   - web/src/ui/composer/sessionChip.ts
   - web/src/ui/composer/editorDom.ts
+  - web/src/ui/flow/TalkPanel.tsx
+  - web/src/ui/flow/sessionTalk.ts
+  - web/src/ui/flow/sessionTalk.css
 ---
 
 # 会话间消息（session_send）
@@ -39,6 +42,15 @@ paths:
 - **会话流 markdown**：`remarkSessionRefs.tsx` 只处理 mdast 的 text 节点，跳过 code、inlineCode、link 和 html，把候选包成 `<cz-sref>`，由 `sessionRefComponents` 在渲染时查标题。插件本身不查表，所以会话列表变化时不用重新解析 markdown。`Markdown.tsx` 在有 baseFile 时不挂这个插件（预览浮窗里的 .md 文件不转换）；`UserMessage.tsx` 的 buildComponents 合入了这组组件。
 - **输入框**：`composer/sessionChip.ts` 的 `chipifySessionRefs` 在 `afterChange` 和恢复草稿时运行，输入法组合期间不运行。它在 scanEditor 的扁平文本上找已知 id，换成 `.cz-chip.cz-sref--edit[data-sid][data-stitle]` 芯片，并按偏移挪回光标。`editorDom.readSegments` 把会话芯片还原成 `会话「标题」（sessionId: id）` 文字：不编号、不进 attachments，`relabelChips` 也跳过它。点芯片不打开附件预览；芯片里的复制按钮自己监听 click 并 stopPropagation。
 - **踩坑**：lint 规则 `no-custom-component` 按类名末段识别 chip、btn 等字样，所以会话芯片的附加样式只用 `.cz-sref--edit` / `.cz-sref__*`，不写 `.cz-chip--session`。
+
+## 会话往来面板
+
+会话流底部活动区（`SessionDock`）最上面一块，在子代理面板上方，展示本会话经 session_send 与其他会话的全部收发。
+
+- **数据**：`web/src/ui/flow/sessionTalk.ts`。`collectSessionMsgs` 从已加载轮收集：收到的取轮的 `userText`，用 `splitSessionMsgs` 拆出全部来源行（空闲时排队的几条消息会拼进同一条用户消息）；发出的取 `mcp__cosyee__session_send` 工具步骤，状态跟着工具结果走（无结果且轮进行中 = 发送中，轮已结束 = 失败）；`⟦会话间消息送达失败｜消息 id: …⟧` 通知按消息 id 把对应发送标为失败。没加载的轮由服务端汇总 `SessionActivity.sessionMsgs` 补齐（`server/src/activity.ts`，开轮条目即 user 或 queued_command 附件），`mergeSessionMsgs` 合并：早于 `turnOffset` 的用汇总，已加载的用实时数据，时间取汇总里的精确时间戳。`groupTalkThreads` 按对方 sessionId 分组，组按最近一条消息先后排列。
+- **解析函数**：`shared/src/peerHeader.ts` 的 `splitSessionMsgs`、`parseSessionMsgFailures`、`parseSessionSendMsgId`，前后端共用。第一条消息前若有用户自己的文字无法区分，会算进第一条的正文。
+- **界面**：`TalkPanel.tsx`（样式 `sessionTalk.css`），面板头图标 `StatusIcons.tsx` 的 `TalkIcon`（两个气泡，有消息发送中时三个点跳动）。每个对方会话一行：本机 / 跨机图标、标题（本机会话表 → 来源行标题 → id 前 8 位）、机器、发出 / 收到条数、失败数、最近时间；点开是对话流：左边对方（冷色）、右边本会话（暖色），间隔超过 10 分钟插时间分隔，长消息折叠，发出的消息标插话 / 排队和发送状态；本机已知会话有「打开这个会话」按钮（`FlowMeta.onJumpSession`）。预览页 `/?dev=session-talk`。
+- `MainApp` 的 `hasDockActivity` 也看用户消息里有没有来源行、汇总里有没有 sessionMsgs，否则只有会话往来的会话不显示活动区。
 
 ## 踩坑
 

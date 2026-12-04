@@ -5,7 +5,7 @@
 ## 接口
 - `GET /api/sessions/:id/activity?cwd=<cwd>` → `SessionActivity`（类型见 `shared/src/activity.ts`）。
 - 路由在 `server/src/http.ts`（搜 `/activity`），服务实现在 `server/src/activity.ts` 的 `SessionActivityService`，纯计算函数是 `computeSessionActivity`。
-- 字段：`subagents[]`（原生子代理 + 委派，含已被内存淘汰的委派）、`skills[]`、`mcp[]`（不计 cosyee 内置 MCP）、`toolCalls{name:{main,sub}}`、`skillCalls{name:{model,user,sub}}`、`version`。
+- 字段：`subagents[]`（原生子代理 + 委派，含已被内存淘汰的委派）、`skills[]`、`mcp[]`（不计 cosyee 内置 MCP）、`toolCalls{name:{main,sub}}`、`skillCalls{name:{model,user,sub}}`、`sessionMsgs[]`（会话间消息收发，见 collab/session-send「会话往来面板」）、`version`。
 - `turn` 是全量活跃分支里从 0 开始的绝对轮序号，和 history 分页的 `range.startTurn`、前端 `turnOffset` 一致。rewind 后废弃的分支不计入；fork 会话沿 `forkSrcOf` 链合并源会话。
 
 ## 缓存与版本

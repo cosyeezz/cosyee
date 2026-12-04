@@ -6,12 +6,16 @@ import path from 'node:path';
 import readline from 'node:readline';
 import {
   type ActivityMcpCall,
+  type ActivitySessionMsg,
   type ActivitySkill,
   type ActivitySubagent,
   DELEGATE_BG_MARKER,
   type DelegateJobState,
   type SessionActivity,
   parseDelegateNotification,
+  parseSessionMsgFailures,
+  parseSessionSendMsgId,
+  splitSessionMsgs,
 } from '@cosyee/shared';
 import type { DelegateIndexEntry, DelegateRecorder } from './delegate/record.js';
 import { isSafeId } from './paths.js';
@@ -27,6 +31,7 @@ const DEFAULT_CACHE_MAX = 64;
 
 const COSYEE_TOOL_PREFIX = 'mcp__cosyee__';
 const DELEGATE_TOOL = 'mcp__cosyee__delegate';
+const SESSION_SEND_TOOL = 'mcp__cosyee__session_send';
 const INTERRUPT_PREFIX = '[Request interrupted by user';
 const CMD_NAME_RE = /<command-name>\s*([^<]*?)\s*<\/command-name>/;
 const SKILL_BODY_RE = /^Base directory for this skill:[ \t]*([^\r\n]*)(?:\r?\n\r?\n?|$)([\s\S]*)$/;
@@ -300,6 +305,14 @@ export function computeSessionActivity(parsed: ParsedHistory, opts: ComputeActiv
   let curTurnSubs: ActivitySubagent[] = [];
   /** 原生后台任务通知（taskId → status），用于补齐异步原生子代理的结束状态 */
   const nativeTaskStatus = new Map<string, { status: 'done' | 'error'; at?: number }>();
+  /** 会话间消息：开轮消息里收到的 + session_send 发出的，按出现顺序 */
+  const sessionMsgs: ActivitySessionMsg[] = [];
+  const sendByToolId = new Map<string, ActivitySessionMsg>();
+  const sendByMsgId = new Map<string, ActivitySessionMsg>();
+  const failSend = (m: ActivitySessionMsg, reason: string): void => {
+    m.status = 'failed';
+    if (reason) m.error = reason;
+  };
 
   const settleCurTurnSubs = (status: 'done' | 'error', at: number): void => {
     for (const r of curTurnSubs) {
@@ -322,10 +335,32 @@ export function computeSessionActivity(parsed: ParsedHistory, opts: ComputeActiv
       curTurn = nextOpenerPtr++;
       curTurnSubs = [];
       pendingCmd = null;
+      let openerText: string | null = null;
       if (raw.type === 'user') {
         const text = userText(isObj(raw.message) ? raw.message.content : undefined);
+        openerText = text;
         const c = text !== null ? CMD_NAME_RE.exec(text) : null;
         if (c?.[1]) pendingCmd = c[1].replace(/^\//, '');
+      } else if (raw.type === 'attachment' && isObj(raw.attachment)) {
+        const p = raw.attachment.prompt;
+        openerText = typeof p === 'string' ? p : userText(p);
+      }
+      if (openerText) {
+        for (const seg of splitSessionMsgs(openerText)) {
+          sessionMsgs.push({
+            dir: 'in',
+            peer: seg.sessionId,
+            ...(seg.machine ? { machine: seg.machine } : {}),
+            ...(seg.title ? { title: seg.title } : {}),
+            text: seg.body,
+            ...(at > 0 ? { at } : {}),
+            turn: curTurn,
+          });
+        }
+        for (const f of parseSessionMsgFailures(openerText)) {
+          const m = sendByMsgId.get(f.msgId);
+          if (m) failSend(m, f.reason);
+        }
       }
       continue;
     }
@@ -384,6 +419,21 @@ export function computeSessionActivity(parsed: ParsedHistory, opts: ComputeActiv
             const id = str(b.tool_use_id);
             if (!id) continue;
             const isError = b.is_error === true;
+
+            // session_send 结果：成功拿到消息 id，失败记原因
+            const send = sendByToolId.get(id);
+            if (send) {
+              const rt = textOf(b.content);
+              if (isError) failSend(send, rt.trim());
+              else {
+                send.status = 'sent';
+                const msgId = parseSessionSendMsgId(rt);
+                if (msgId) {
+                  send.msgId = msgId;
+                  sendByMsgId.set(msgId, send);
+                }
+              }
+            }
 
             // Skill 工具失败标记
             const sk = skillByToolId.get(id);
@@ -486,6 +536,27 @@ export function computeSessionActivity(parsed: ParsedHistory, opts: ComputeActiv
           addToolCall(name, 'main');
           recordMcp(name);
 
+          if (name === SESSION_SEND_TOOL) {
+            const peer = str(input.session_id).trim();
+            if (peer) {
+              const machine = str(input.machine).trim();
+              const mode = input.mode === 'queue' ? 'queue' : 'steer';
+              const m: ActivitySessionMsg = {
+                dir: 'out',
+                peer,
+                ...(machine ? { machine } : {}),
+                text: str(input.message),
+                mode,
+                status: 'sending',
+                toolUseId: id,
+                ...(at > 0 ? { at } : {}),
+                turn: curTurn,
+              };
+              sessionMsgs.push(m);
+              sendByToolId.set(id, m);
+            }
+          }
+
           if (name === 'Skill') {
             const skillName = str(input.skill);
             const sk: ActivitySkill = {
@@ -516,6 +587,10 @@ export function computeSessionActivity(parsed: ParsedHistory, opts: ComputeActiv
 
   if (curTurn >= 0 && !opts.sessionRunning) {
     settleCurTurnSubs('done', lastTs);
+  }
+  // 没拿到结果的发送：会话已不在执行时算失败（所在轮被中断）
+  if (!opts.sessionRunning) {
+    for (const m of sendByToolId.values()) if (m.status === 'sending') failSend(m, '没有拿到发送结果（所在轮已中断）');
   }
 
   // 汇总主会话技能计数（失败不计、空名不计，与 tools.ts skillCallCounts 一致）
@@ -585,6 +660,7 @@ export function computeSessionActivity(parsed: ParsedHistory, opts: ComputeActiv
     mcp,
     toolCalls,
     skillCalls,
+    sessionMsgs,
   };
 }
 

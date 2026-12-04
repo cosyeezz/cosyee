@@ -237,3 +237,38 @@ export const StoppedIcon = memo(function StoppedIcon({ size = 20, className }: I
     </svg>
   );
 });
+
+/**
+ * 两个对话气泡：左上冷色气泡是对方，右下暖色气泡是本会话，里面三个点。会话往来面板头部。
+ * 有消息正在发送：三个点依次跳动、后面的气泡轻轻浮动；没有（is-still）：静止，表示「已送出」。
+ */
+export const TalkIcon = memo(function TalkIcon({ size = 16, className }: IconProps) {
+  const uid = useUid();
+  return (
+    <svg viewBox="0 0 64 64" width={size} height={size} className={cls('talk', className)} aria-hidden focusable="false">
+      <defs>
+        <linearGradient id={`${uid}-l`} gradientUnits="userSpaceOnUse" x1="4" y1="6" x2="40" y2="40">
+          <stop offset="0" style={{ stopColor: 'var(--tk-b)' }} />
+          <stop offset="1" style={{ stopColor: 'var(--tk-a)' }} />
+        </linearGradient>
+        <linearGradient id={`${uid}-r`} gradientUnits="userSpaceOnUse" x1="22" y1="24" x2="60" y2="60">
+          <stop offset="0" style={{ stopColor: 'var(--tk-d)' }} />
+          <stop offset="1" style={{ stopColor: 'var(--tk-c)' }} />
+        </linearGradient>
+      </defs>
+      <g className="cz-ss-back" fill={`url(#${uid}-l)`}>
+        <path d="M14 6H30A11 11 0 0 1 41 17V22A11 11 0 0 1 30 33H19L8 41L10 31.6A11 11 0 0 1 3 22V17A11 11 0 0 1 14 6Z" />
+      </g>
+      <g className="cz-ss-front">
+        <path
+          className="cz-ss-bubble"
+          fill={`url(#${uid}-r)`}
+          d="M33 23H49A12 12 0 0 1 61 35V40A12 12 0 0 1 55 50.4L58 60L46 52H33A12 12 0 0 1 21 40V35A12 12 0 0 1 33 23Z"
+        />
+        <circle className="cz-ss-dt cz-ss-dt1" cx="31.5" cy="37.5" r="3.4" />
+        <circle className="cz-ss-dt cz-ss-dt2" cx="41" cy="37.5" r="3.4" />
+        <circle className="cz-ss-dt cz-ss-dt3" cx="50.5" cy="37.5" r="3.4" />
+      </g>
+    </svg>
+  );
+});

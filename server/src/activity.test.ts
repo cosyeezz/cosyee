@@ -698,3 +698,47 @@ describe('SessionActivity 计算与缓存', () => {
     expect(sub?.endedAt).toBeGreaterThanOrEqual(sub!.startedAt!);
   });
 });
+
+describe('computeSessionActivity：会话间消息', () => {
+  it('收集收到的消息（含一条用户消息里拼了两条）、发出的消息与成功 / 失败 / 送达失败', async () => {
+    const { buildSessionMsgFooter } = await import('@cosyee/shared');
+    const PEER = '22222222-2222-4222-8222-222222222222';
+    const footer = buildSessionMsgFooter({ title: '对方', machine: 'pc-b', sessionId: PEER });
+    const ts = (s: number) => new Date(1_700_000_000_000 + s * 1000).toISOString();
+    const lines = [
+      jline({ type: 'user', uuid: 'u0', parentUuid: null, timestamp: ts(0), message: { role: 'user', content: '开始' } }),
+      jline({
+        type: 'assistant', uuid: 'a0', parentUuid: 'u0', timestamp: ts(1),
+        message: { id: 'm0', role: 'assistant', content: [
+          { type: 'tool_use', id: 'tu_ok', name: 'mcp__cosyee__session_send', input: { session_id: PEER, machine: 'pc-b', message: '你好', mode: 'queue' } },
+          { type: 'tool_use', id: 'tu_bad', name: 'mcp__cosyee__session_send', input: { session_id: PEER, message: '再问一次' } },
+        ] },
+      }),
+      jline({
+        type: 'user', uuid: 'r0', parentUuid: 'a0', timestamp: ts(2),
+        message: { role: 'user', content: [
+          { type: 'tool_result', tool_use_id: 'tu_ok', content: '消息 id：aaaaaaaa-0000-4000-8000-000000000001' },
+          { type: 'tool_result', tool_use_id: 'tu_bad', content: '目标会话不存在', is_error: true },
+        ] },
+      }),
+      jline({ type: 'user', uuid: 'u1', parentUuid: 'r0', timestamp: ts(10), message: { role: 'user', content: `第一条\n\n${footer}\n第二条\n\n${footer}` } }),
+      jline({
+        type: 'user', uuid: 'u2', parentUuid: 'u1', timestamp: ts(20),
+        message: { role: 'user', content: `⟦会话间消息送达失败｜消息 id: aaaaaaaa-0000-4000-8000-000000000001｜目标 sessionId: ${PEER}｜原因：对端离线⟧` },
+      }),
+    ];
+    const hf = new HistoryFilter();
+    lines.forEach((l, i) => hf.push(l, i + 1));
+    const act = computeSessionActivity(hf.parsed(), { version: 'v' });
+    const msgs = act.sessionMsgs!;
+    expect(msgs.map((m) => [m.dir, m.text, m.status ?? null, m.turn])).toEqual([
+      ['out', '你好', 'failed', 0],
+      ['out', '再问一次', 'failed', 0],
+      ['in', '第一条', null, 1],
+      ['in', '第二条', null, 1],
+    ]);
+    expect(msgs[0]).toMatchObject({ peer: PEER, machine: 'pc-b', mode: 'queue', msgId: 'aaaaaaaa-0000-4000-8000-000000000001', error: '对端离线' });
+    expect(msgs[1]).toMatchObject({ mode: 'steer', error: '目标会话不存在' });
+    expect(msgs[2]).toMatchObject({ peer: PEER, machine: 'pc-b', title: '对方' });
+  });
+});

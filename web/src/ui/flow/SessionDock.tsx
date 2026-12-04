@@ -1,16 +1,18 @@
-// 会话级活动区：放在会话流末尾（随内容滚动），依次以独立面板展示整个会话执行过的子代理、技能与 MCP。
+// 会话级活动区：放在会话流末尾（随内容滚动），依次以独立面板展示整个会话的会话往来（session_send）、子代理、技能与 MCP。
 // 每个面板各自：进行中展开，交付后收起成标题行（点标题行可再开合）；切换会话（sessionKey 变化）时通过 key 复位。
 import { memo, useId, useMemo, useState, type ReactNode } from 'react';
 import type { DelegateJobInfo, Turn } from '@cosyee/shared';
 import { useActivitySummary } from '../../core/activitySummary';
 import { resolveDelegateState } from '../../core/delegateState';
 import { useFlowMeta } from './flowContext';
-import { subagentProgress } from './format';
+import { isTurnActive, subagentProgress } from './format';
 import { McpList } from './McpPanel';
 import { collectActivity, mergeActivitySummary } from './sessionActivity';
 import { groupSkills, SkillList } from './SkillPanel';
-import { AgentIcon, McpIcon, SkillIcon } from './StatusIcons';
+import { AgentIcon, McpIcon, SkillIcon, TalkIcon } from './StatusIcons';
 import { SubagentList } from './SubagentList';
+import { TalkList } from './TalkPanel';
+import { collectSessionMsgs, groupTalkThreads, mergeSessionMsgs } from './sessionTalk';
 import './flow.css';
 import './status.css';
 import './SessionDock.css';
@@ -71,12 +73,25 @@ export const SessionDock = memo(function SessionDock({ turns, sessionKey, onOpen
   );
   const skillGroups = useMemo(() => groupSkills(activity.skills), [activity.skills]);
   const subProg = useMemo(() => subagentProgress(activity.runs.map((a) => a.run)), [activity.runs]);
+  const localTalk = useMemo(() => collectSessionMsgs(turns, turnOffset), [turns, turnOffset]);
+  const talkMsgs = useMemo(() => mergeSessionMsgs(localTalk, summary, turnOffset), [localTalk, summary, turnOffset]);
+  const threads = useMemo(() => groupTalkThreads(talkMsgs), [talkMsgs]);
+  // 进行中：有消息正在发送，或进行中的轮里收发过消息
+  const talkLive = useMemo(() => {
+    if (talkMsgs.some((m) => m.status === 'sending')) return true;
+    const activeTurns = new Set<number>();
+    turns.forEach((t, i) => { if (isTurnActive(t)) activeTurns.add(turnOffset + i); });
+    return activeTurns.size > 0 && talkMsgs.some((m) => activeTurns.has(m.turn));
+  }, [talkMsgs, turns, turnOffset]);
 
+  const hasTalk = threads.length > 0;
   const hasRuns = activity.runs.length > 0;
   const hasSkills = skillGroups.length > 0;
   const hasMcp = activity.mcp.length > 0;
-  if (!hasRuns && !hasSkills && !hasMcp) return null;
+  if (!hasTalk && !hasRuns && !hasSkills && !hasMcp) return null;
 
+  const talkSending = threads.some((t) => t.sending);
+  const talkSent = talkMsgs.filter((m) => m.dir === 'out').length;
   const skillLoading = hasSkills && skillGroups.some((g) => g.status === 'loading');
   const mcpRunning = hasMcp && activity.mcp.some((g) => g.running);
   const unfinishedRuns = activity.runs.filter((a) => a.run.status === 'running');
@@ -84,6 +99,17 @@ export const SessionDock = memo(function SessionDock({ turns, sessionKey, onOpen
 
   return (
     <div className="cz-dock" key={sessionKey ?? ''}>
+      {hasTalk && (
+        <DockPanel
+          className="cz-flow__talk"
+          icon={<TalkIcon size={18} className={talkSending ? undefined : 'is-still'} />}
+          busy={talkSending}
+          label={`与 ${threads.length} 个会话往来 · 发出 ${talkSent} 条 · 收到 ${talkMsgs.length - talkSent} 条`}
+          live={talkLive}
+        >
+          <TalkList threads={threads} />
+        </DockPanel>
+      )}
       {hasRuns && (
         <DockPanel
           icon={<AgentIcon size={18} className={subProg.allDone || allUnfinishedPaused ? 'is-still' : undefined} />}

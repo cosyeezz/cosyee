@@ -2382,8 +2382,8 @@ export function MainApp() {
   const dockSummary = useActivitySummary(sel?.id ?? null);
   const hasDockActivity = useMemo(
     () =>
-      turns.some((t) => t.subagents.length > 0 || t.steps.length > 0) ||
-      !!(dockSummary && (dockSummary.subagents.length > 0 || dockSummary.skills.length > 0 || dockSummary.mcp.length > 0)),
+      turns.some((t) => t.subagents.length > 0 || t.steps.length > 0 || t.userText.includes('⟦会话间消息｜')) ||
+      !!(dockSummary && (dockSummary.subagents.length > 0 || dockSummary.skills.length > 0 || dockSummary.mcp.length > 0 || (dockSummary.sessionMsgs?.length ?? 0) > 0)),
     [turns, dockSummary],
   );
 

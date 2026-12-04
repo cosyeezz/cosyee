@@ -91,6 +91,17 @@
 .cz-ss-agent.is-still .cz-ss-eyes { display: none; }
 .cz-ss-agent.is-still .cz-ss-smile { display: inline; }
 
+/* 对话气泡（会话往来面板）：三个点依次跳动、后面的气泡轻浮；静止（is-still）时定格 */
+.cz-ss-talk .cz-ss-bubble { stroke: var(--bg); stroke-width: 3.5; paint-order: stroke; }
+.cz-ss-talk .cz-ss-dt { fill: var(--tk-on); transform-box: fill-box; transform-origin: center; animation: cz-ss-dot 1.2s ease-in-out infinite; }
+.cz-ss-talk .cz-ss-dt2 { animation-delay: .15s; }
+.cz-ss-talk .cz-ss-dt3 { animation-delay: .3s; }
+.cz-ss-talk .cz-ss-back { animation: cz-ss-bob 2.4s ease-in-out infinite; }
+@keyframes cz-ss-dot { 0%, 60%, 100% { transform: none; opacity: .65; } 30% { transform: translateY(-3.5px); opacity: 1; } }
+@keyframes cz-ss-bob { 0%, 100% { transform: none; } 50% { transform: translateY(-1.5px); } }
+.cz-ss-talk.is-still * { animation: none; }
+.cz-ss-talk.is-still .cz-ss-dt { opacity: .9; }
+
 /* 魔法书（技能面板）：右页翻到左边后隐入左页，再从右边出现；三颗星依次闪烁 */
 .cz-ss-skill .cz-ss-ln { fill: none; stroke: var(--tk-on); stroke-opacity: .55; stroke-width: 2.6; stroke-linecap: round; }
 .cz-ss-skill .cz-ss-flip {
@@ -220,8 +231,8 @@
 :root[data-motion="reduce"] :is(.cz-ss-tool, .cz-ss-thinking, .cz-ss-waiting) { animation: cz-ss-fade 2.4s ease-in-out infinite; }
 :root[data-motion="reduce"] :is(.cz-ss-thinking, .cz-ss-waiting) * { animation: none !important; }
 :root[data-motion="reduce"] .cz-ss-waiting .cz-ss-ripple { opacity: 0; }
-:root[data-motion="reduce"] :is(.cz-ss-agent, .cz-ss-skill, .cz-ss-mcp):not(.is-still) { animation: cz-ss-fade 2.4s ease-in-out infinite; }
-:root[data-motion="reduce"] :is(.cz-ss-agent, .cz-ss-skill, .cz-ss-mcp) * { animation: none !important; }
+:root[data-motion="reduce"] :is(.cz-ss-agent, .cz-ss-skill, .cz-ss-mcp, .cz-ss-talk):not(.is-still) { animation: cz-ss-fade 2.4s ease-in-out infinite; }
+:root[data-motion="reduce"] :is(.cz-ss-agent, .cz-ss-skill, .cz-ss-mcp, .cz-ss-talk) * { animation: none !important; }
 :root[data-motion="reduce"] .cz-ss-skill .cz-ss-flip { opacity: 0; }
 :root[data-motion="reduce"] .cz-ss-skill .cz-ss-sp { transform: scale(.85); opacity: .9; }
 :root[data-motion="reduce"] .cz-ss-done :is(.cz-ss-r, .cz-ss-c) { animation: none; stroke-dashoffset: 0; }
