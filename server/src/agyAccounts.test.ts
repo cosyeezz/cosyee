@@ -528,6 +528,31 @@ describe('AgyAccounts 切换、移除与启动整理', () => {
     h.accounts.dispose();
   });
 
+  it('停用：list 带 disabled 且不当委派默认，switchTo 拒绝 400，移除时清掉停用记录', async () => {
+    const h = makeHarness();
+    addStored(h, 'aaaa1111', 1);
+    addStored(h, 'bbbb2222', 2);
+    h.store.state.agyAccounts.active = 'bbbb2222';
+    h.store.state.delegateDefaultAccounts.agy = 'aaaa1111';
+    h.store.setAccountDisabled('agy', 'aaaa1111', true);
+
+    const l = h.accounts.list({ probe: false }).list;
+    const a = l.find((x) => x.id === 'aaaa1111')!;
+    expect(a.disabled).toBe(true);
+    expect(a.delegateDefault).toBeUndefined();
+    // 配置的默认已停用：回落到第一个未停用的账号
+    expect(l.find((x) => x.id === 'bbbb2222')!.delegateDefault).toBe(true);
+    expect(l.find((x) => x.id === 'bbbb2222')!.disabled).toBeUndefined();
+
+    await expect(h.accounts.switchTo('aaaa1111')).rejects.toMatchObject({ status: 400, message: '该账号已停用，先启用再切换' });
+    expect(h.store.state.agyAccounts.active).toBe('bbbb2222');
+
+    await h.accounts.remove('aaaa1111');
+    expect(h.store.isAccountDisabled('agy', 'aaaa1111')).toBe(false);
+    expect(h.store.state.disabledAccounts.agy).toBeUndefined();
+    h.accounts.dispose();
+  });
+
   it('init()：没有记录当前账号时取第一个；记录的当前账号已不存在时同样回落', async () => {
     const h = makeHarness();
     addStored(h, 'aaaa1111', 1);

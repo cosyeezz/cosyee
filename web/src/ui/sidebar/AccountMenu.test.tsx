@@ -1451,3 +1451,94 @@ describe('账号弹层分组与边界', () => {
     expect(delegateBadges(cardOf('Antigravity', '备用'))).toEqual(['委派默认']);
   });
 });
+
+describe('账号停用', () => {
+  it('停用卡片显示「已停用」与「启用」，没有「切换」和委派默认；当前账号的「停用」不可点；点「停用」调用接口并重读列表', async () => {
+    let disabled = new Set<string>(['a1']);
+    routes = {
+      'GET /api/accounts': () => ({
+        body: list([
+          entry({}),
+          entry({ id: 'a1', label: '工作', name: 'Bob', active: false, isDefault: false, disabled: disabled.has('a1') || undefined }),
+          entry({ id: 'a5', name: 'Carol', active: false, isDefault: false, disabled: disabled.has('a5') || undefined }),
+        ]),
+      }),
+      'GET /api/agy-accounts': () => ({
+        body: {
+          installed: true,
+          list: [
+            { id: 'g1', label: '', email: 'a@example.com', plan: 'Pro', loggedIn: true, active: true, isDefault: false, running: 0, delegateDefault: true },
+            { id: 'g2', label: '备用', email: 'b@example.com', plan: 'Pro', loggedIn: true, active: false, isDefault: false, running: 0, disabled: true },
+          ],
+          login: null,
+        } satisfies AgyAccountList,
+      }),
+      'POST /api/account-disabled': (body) => {
+        const b = body as { family: string; id: string; disabled: boolean };
+        disabled = new Set(disabled);
+        if (b.disabled) disabled.add(b.id);
+        else disabled.delete(b.id);
+        return { body: { ok: true } };
+      },
+    };
+    await openManager();
+
+    const bob = cardOf('Claude 订阅', 'Bob')!;
+    expect(bob.classList.contains('is-disabled')).toBe(true);
+    expect(bob.querySelector('.cz-acct-card__badge')?.textContent).toBe('已停用');
+    expect(bob.querySelector('.cz-acct-card__badge.is-danger')).toBeNull();
+    expect(btnIn(bob, '启用')?.classList.contains('is-primary')).toBe(true);
+    expect(btnIn(bob, '切换')).toBeUndefined();
+    expect(btnIn(bob, '设为委派默认')).toBeUndefined();
+    expect(btnIn(bob, '改名')).toBeDefined();
+    expect(bob.querySelector('[aria-label^="移除"]')).not.toBeNull();
+
+    const cur = cardOf('Claude 订阅', 'cosyeey')!;
+    expect(btnIn(cur, '停用')?.disabled).toBe(true);
+    expect(btnIn(cur, '停用')?.title).toBe('当前账号不能停用，先切换到其他账号');
+
+    const g2 = cardOf('Antigravity', '备用')!;
+    expect(g2.querySelector('.cz-acct-card__badge')?.textContent).toBe('已停用');
+    expect(btnIn(g2, '切换')).toBeUndefined();
+    expect(btnIn(g2, '启用')).toBeDefined();
+
+    // 停用 Carol
+    const carol = cardOf('Claude 订阅', 'Carol')!;
+    expect(btnIn(carol, '切换')).toBeDefined();
+    click(btnIn(carol, '停用')!);
+    await flush();
+    expect(calls.find((c) => c.url === '/api/account-disabled')?.body).toEqual({ family: 'claude', id: 'a5', disabled: true });
+    expect(cardOf('Claude 订阅', 'Carol')!.classList.contains('is-disabled')).toBe(true);
+    expect(btnIn(cardOf('Claude 订阅', 'Carol'), '启用')).toBeDefined();
+
+    // 启用 agy 备用
+    click(btnIn(cardOf('Antigravity', '备用'), '启用')!);
+    await flush();
+    expect(calls.filter((c) => c.url === '/api/account-disabled').at(-1)?.body).toEqual({ family: 'agy', id: 'g2', disabled: false });
+  });
+
+  it('弹层的可选列表不含停用账号', async () => {
+    routes = {
+      'GET /api/accounts': () => ({
+        body: list([
+          entry({}),
+          entry({ id: 'a1', label: '工作', name: 'Bob', active: false, isDefault: false, disabled: true }),
+          entry({ id: 'a5', name: 'Carol', active: false, isDefault: false }),
+        ]),
+      }),
+      'GET /api/agy-accounts': () => ({
+        body: {
+          installed: true,
+          list: [
+            { id: 'g1', label: '', email: 'a@example.com', plan: 'Pro', loggedIn: true, active: true, isDefault: false, running: 0 },
+            { id: 'g2', label: '备用', email: 'b@example.com', plan: 'Pro', loggedIn: true, active: false, isDefault: false, running: 0, disabled: true },
+          ],
+          login: null,
+        } satisfies AgyAccountList,
+      }),
+    };
+    await openMenu();
+    expect(picks().map((r) => r.querySelector('.cz-acct-pick__name b')?.textContent)).toEqual(['cosyeey', 'Carol']);
+    expect(agyRows().map((r) => r.querySelector('.cz-acct-pick__name b')?.textContent)).toEqual(['a@example.com']);
+  });
+});

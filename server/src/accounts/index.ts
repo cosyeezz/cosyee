@@ -504,6 +504,7 @@ export class Accounts {
     const dir = this.dirFor(id);
     if (dir === undefined) return { ok: false, code: 404, error: '账号不存在' };
     if (dir && !fs.existsSync(dir)) return { ok: false, code: 410, error: '账号的配置目录不存在了，请移除后重新添加' };
+    if (this.deps.store.isAccountDisabled('claude', id)) return { ok: false, code: 400, error: '该账号已停用' };
     if (!localInfo(dir).loggedIn) return { ok: false, code: 400, error: '该账号还没有登录' };
     return { ok: true, dir };
   }
@@ -563,7 +564,7 @@ export class Accounts {
       const bound = this.s.sessions[sessionId];
       if (bound) {
         const dir = this.dirFor(bound);
-        if (dir !== undefined) return { id: bound, dir };
+        if (dir !== undefined && !this.deps.store.isAccountDisabled('claude', bound)) return { id: bound, dir };
       }
     }
     return { id: this.activeId(), dir: this.activeDir() };
@@ -691,6 +692,7 @@ export class Accounts {
   /** 设置 Claude 委派子代理使用的默认账号（旧接口兼容；只影响新的委派，与主代理模式和当前账号无关） */
   setSubagentClaude(id: string): AccountList {
     const dir = this.dirOf(id);
+    if (this.deps.store.isAccountDisabled('claude', id)) throw new HttpError(400, '账号已停用');
     if (dir && !fs.existsSync(dir)) throw new HttpError(410, '账号的配置目录不存在了，请移除后重新添加');
     if (!localInfo(dir).loggedIn) throw new HttpError(400, '该账号还没有登录');
     this.deps.store.state.delegateDefaultAccounts.claude = id;
@@ -838,6 +840,7 @@ export class Accounts {
   }
 
   private formatList({ kept, hiddenIds, byKind }: { kept: AccountEntry[]; hiddenIds: string[]; byKind: Partial<Record<DupKind, number>> }): AccountList {
+    for (const e of kept) if (this.deps.store.isAccountDisabled('claude', e.id)) e.disabled = true;
     const defs = this.deps.store.state.delegateDefaultAccounts;
     const claudeDef = effectiveDefaultAccount(
       defs.claude,
@@ -851,7 +854,7 @@ export class Accounts {
     const kiroDef = effectiveDefaultAccount(defs.kiro, kiroItems);
     const kirocliDef = effectiveDefaultAccount(
       defs.kirocli,
-      kiroItems.map((e) => ({ id: e.id, loggedIn: e.kiro?.kirocli !== false && e.loggedIn })),
+      kiroItems.map((e) => ({ id: e.id, loggedIn: e.kiro?.kirocli !== false && e.loggedIn, disabled: e.disabled })),
     );
     for (const e of kept) {
       if (e.kiro) {
@@ -994,6 +997,7 @@ export class Accounts {
   private async doSwitch(id: string, force: boolean): Promise<void> {
     const dir = this.dirOf(id);
     if (id === this.activeId()) return;
+    if (this.deps.store.isAccountDisabled('claude', id)) throw new HttpError(400, '该账号已停用，先启用再切换');
     if (dir && !fs.existsSync(dir)) throw new HttpError(410, '账号的配置目录不存在了，请移除后重新添加');
     if (!localInfo(dir).loggedIn) throw new HttpError(400, '该账号还没有登录');
     const parallel = this.s.mode === 'parallel';
@@ -1266,6 +1270,7 @@ export class Accounts {
     if (this.s.pins) {
       for (const [sid, pin] of Object.entries(this.s.pins)) if (pin.account === id) delete this.s.pins[sid];
     }
+    this.deps.store.clearAccountDisabled('claude', id);
     for (const g of ['claude', 'api', 'kiro', 'kirocli'] as const) {
       if (this.deps.store.clearDelegateDefaultAccount(g, id) && g === 'claude') {
         this.subagentClaudeError = null;

@@ -1464,6 +1464,8 @@ html.cz-browser-docked .cz-acct-dlg { width: min(400px, calc(100vw - var(--cz-br
   background: var(--selected-fill);
 }
 .cz-acct-card.is-off { opacity: .8; }
+/* 已停用：内容变淡，操作按钮保持清晰（要能点「启用」） */
+.cz-acct-card.is-disabled > :not(.cz-acct-card__acts) { opacity: .55; }
 .cz-acct-card__top { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 7px; align-items: center; }
 /* 徽标和名字那一行居中（高度同名字的行高），有副标题时也不掉到两行中间，同组卡片的徽标在同一高度 */
 .cz-acct-card__badges { align-self: start; display: inline-flex; align-items: center; gap: 4px; height: 1.5em; }

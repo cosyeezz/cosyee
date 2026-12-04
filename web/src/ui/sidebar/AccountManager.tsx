@@ -5,7 +5,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { KIROCLI_NOT_INSTALLED } from '@cosyee/shared';
-import type { AccountDedupeResult, AccountEntry, AccountList, AgyAccountEntry, AgyAccountList, CodeBuddyAccountEntry, CodeBuddyAccountList, CodexAccountEntry, CodexAccountList, ComponentStatus, DelegateAccountGroup, DshAccountEntry, DshAccountList, PiAccountEntry, PiAccountList } from '@cosyee/shared';
+import type { AccountDedupeResult, AccountEntry, AccountFamily, AccountList, AgyAccountEntry, AgyAccountList, CodeBuddyAccountEntry, CodeBuddyAccountList, CodexAccountEntry, CodexAccountList, ComponentStatus, DelegateAccountGroup, DshAccountEntry, DshAccountList, PiAccountEntry, PiAccountList } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { BrandIcon } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
@@ -91,6 +91,10 @@ export interface AccountManagerProps {
   onDedupePi?: () => Promise<AccountDedupeResult>;
   /** 正在设置默认委派账号的 key（`${group}:${accountId}`） */
   delegateDefaultBusy?: string | null;
+  /** 停用 / 启用账号 */
+  onSetDisabled?: (family: AccountFamily, id: string, disabled: boolean) => void;
+  /** 正在停用 / 启用的账号 key（`${family}:${id}`） */
+  disabledBusy?: string | null;
   onSetDelegateDefault?: (group: DelegateAccountGroup, accountId: string | null) => void;
 }
 
@@ -164,6 +168,8 @@ interface CardProps {
   issue?: string | null;
   sub?: string;
   active: boolean;
+  /** 用户在 Cosyee 里停用了：整体变淡，徽标显示「已停用」，不显示委派默认 */
+  disabled?: boolean;
   /** 不能直接使用（没登录 / 登录已失效） */
   off: boolean;
   badge?: { text: string; danger?: boolean } | null;
@@ -176,10 +182,12 @@ interface CardProps {
   children: ReactNode;
 }
 
-function Card({ title, plan, issue, sub, active, off, badge, delegateBadges, meta, quota, editing, children }: CardProps) {
+function Card({ title, plan, issue, sub, active, disabled, off, badge: rawBadge, delegateBadges: rawDelegateBadges, meta, quota, editing, children }: CardProps) {
+  const badge = disabled && !rawBadge?.danger ? { text: '已停用' } : rawBadge;
+  const delegateBadges = disabled ? undefined : rawDelegateBadges;
   const hasBadges = !!(badge || issue || (delegateBadges && delegateBadges.length > 0));
   return (
-    <div className={`cz-acct-card${active ? ' is-active' : ''}${off ? ' is-off' : ''}`} aria-current={active ? 'true' : undefined}>
+    <div className={`cz-acct-card${active ? ' is-active' : ''}${off ? ' is-off' : ''}${disabled ? ' is-disabled' : ''}`} aria-current={active ? 'true' : undefined}>
       <div className="cz-acct-card__top">
         {editing ?? (
           <div className="cz-acct-card__head">
@@ -343,6 +351,25 @@ export function AccountManager(p: AccountManagerProps) {
     );
   };
 
+  const disableBtn = (family: AccountFamily, a: { id: string; active: boolean; disabled?: boolean }) => {
+    if (!p.onSetDisabled) return null;
+    const busyKey = `${family}:${a.id}`;
+    const busy = p.disabledBusy === busyKey;
+    const off = !!a.disabled;
+    const blocked = !off && a.active;
+    return (
+      <button
+        type="button"
+        className={`cz-acct-mgr__btn${off ? ' is-primary' : ''}`}
+        disabled={p.disabledBusy != null || blocked}
+        title={blocked ? '当前账号不能停用，先切换到其他账号' : off ? '启用后可在 Cosyee 里选用' : '停用后保持登录与刷新，但不出现在可选列表'}
+        onClick={() => p.onSetDisabled?.(family, a.id, !off)}
+      >
+        {busy ? (off ? '启用中…' : '停用中…') : off ? '启用' : '停用'}
+      </button>
+    );
+  };
+
   const claudeCard = (a: AccountEntry) => {
     const kind = claudeKind(a);
     const title = entryTitle(a);
@@ -388,6 +415,7 @@ export function AccountManager(p: AccountManagerProps) {
         issue={kiroIssue(a)}
         sub={sub}
         active={a.active}
+        disabled={a.disabled}
         off={!usable}
         badge={badge}
         delegateBadges={delegateBadges}
@@ -407,19 +435,20 @@ export function AccountManager(p: AccountManagerProps) {
       >
         {!usable ? (
           kind !== 'api' && <button type="button" className="cz-acct-mgr__btn is-primary" onClick={() => p.onRelogin(a)}>重新登录</button>
-        ) : !a.active && (
+        ) : !a.active && !a.disabled && (
           <button type="button" className="cz-acct-mgr__btn" disabled={switching !== null} onClick={() => p.onSwitch(a)}>
             {switching === a.id ? '切换中…' : '切换'}
           </button>
         )}
-        {usable && !a.delegateDefault && delegateBtn(kind, a.id, '设为委派默认')}
-        {kind === 'kiro' && usable && a.kiro?.kirocli === true && !a.kiro?.kirocliDelegateDefault && delegateBtn('kirocli', a.id, '设为 Kiro CLI 默认')}
+        {usable && !a.disabled && !a.delegateDefault && delegateBtn(kind, a.id, '设为委派默认')}
+        {kind === 'kiro' && usable && a.kiro?.kirocli === true && !a.disabled && !a.kiro?.kirocliDelegateDefault && delegateBtn('kirocli', a.id, '设为 Kiro CLI 默认')}
         {a.api && <button type="button" className="cz-acct-mgr__btn" onClick={() => p.onEditApi(a)}>编辑</button>}
         {kind === 'kiro' && usable && <button type="button" className="cz-acct-mgr__btn" onClick={() => p.onRelogin(a)}>重新登录</button>}
         {kind === 'kiro' && usable && p.onEditKiroModels && (
           <button type="button" className="cz-acct-mgr__btn" onClick={() => p.onEditKiroModels?.(a)}>模型映射</button>
         )}
         {!a.isDefault && !a.api && <button type="button" className="cz-acct-mgr__btn" onClick={() => setEditing(key)}>改名</button>}
+        {disableBtn('claude', a)}
         <button
           type="button"
           className="cz-acct-mgr__btn cz-acct-mgr__btn--ico"
@@ -469,6 +498,7 @@ export function AccountManager(p: AccountManagerProps) {
         plan={a.plan}
         sub={sub}
         active={a.active}
+        disabled={a.disabled}
         off={off}
         badge={badge}
         delegateBadges={!off && a.delegateDefault ? ['委派默认'] : undefined}
@@ -487,13 +517,14 @@ export function AccountManager(p: AccountManagerProps) {
       >
         {off ? (
           <button type="button" className="cz-acct-mgr__btn is-primary" onClick={() => p.onReloginAgy(a)}>重新登录</button>
-        ) : !a.active && (
+        ) : !a.active && !a.disabled && (
           <button type="button" className="cz-acct-mgr__btn" disabled={agySwitching !== null} onClick={() => p.onSwitchAgy(a)}>
             {agySwitching === a.id ? '切换中…' : '切换'}
           </button>
         )}
-        {!off && a.loggedIn === true && !a.delegateDefault && delegateBtn('agy', a.id, '设为委派默认')}
+        {!off && a.loggedIn === true && !a.disabled && !a.delegateDefault && delegateBtn('agy', a.id, '设为委派默认')}
         <button type="button" className="cz-acct-mgr__btn" onClick={() => setEditing(key)}>改名</button>
+        {disableBtn('agy', a)}
         <button
           type="button"
           className="cz-acct-mgr__btn cz-acct-mgr__btn--ico"
@@ -549,6 +580,7 @@ export function AccountManager(p: AccountManagerProps) {
         plan={plan}
         sub={sub}
         active={a.active}
+        disabled={a.disabled}
         off={off}
         badge={badge}
         delegateBadges={!off && a.delegateDefault ? ['委派默认'] : undefined}
@@ -568,13 +600,14 @@ export function AccountManager(p: AccountManagerProps) {
       >
         {off ? (
           <button type="button" className="cz-acct-mgr__btn is-primary" onClick={() => p.onReloginCodex?.(a)}>重新登录</button>
-        ) : !a.active && a.loggedIn === true && (
+        ) : !a.active && !a.disabled && a.loggedIn === true && (
           <button type="button" className="cz-acct-mgr__btn" disabled={codexSwitching !== null} onClick={() => p.onSwitchCodex?.(a)}>
             {codexSwitching === a.id ? '切换中…' : '切换'}
           </button>
         )}
-        {!off && a.loggedIn === true && !a.delegateDefault && delegateBtn('codex', a.id, '设为委派默认')}
+        {!off && a.loggedIn === true && !a.disabled && !a.delegateDefault && delegateBtn('codex', a.id, '设为委派默认')}
         {!a.isDefault && <button type="button" className="cz-acct-mgr__btn" onClick={() => setEditing(key)}>改名</button>}
+        {disableBtn('codex', a)}
         <button
           type="button"
           className="cz-acct-mgr__btn cz-acct-mgr__btn--ico"
@@ -627,6 +660,7 @@ export function AccountManager(p: AccountManagerProps) {
         plan={a.plan}
         sub={sub}
         active={a.active}
+        disabled={a.disabled}
         off={off}
         badge={badge}
         delegateBadges={!off && a.delegateDefault ? ['委派默认'] : undefined}
@@ -646,13 +680,14 @@ export function AccountManager(p: AccountManagerProps) {
       >
         {off ? (
           <button type="button" className="cz-acct-mgr__btn is-primary" onClick={() => p.onReloginCodeBuddy?.(a)}>重新登录</button>
-        ) : !a.active && a.loggedIn === true && (
+        ) : !a.active && !a.disabled && a.loggedIn === true && (
           <button type="button" className="cz-acct-mgr__btn" disabled={codebuddySwitching !== null} onClick={() => p.onSwitchCodeBuddy?.(a)}>
             {codebuddySwitching === a.id ? '切换中…' : '切换'}
           </button>
         )}
-        {!off && a.loggedIn === true && !a.delegateDefault && delegateBtn('codebuddy', a.id, '设为委派默认')}
+        {!off && a.loggedIn === true && !a.disabled && !a.delegateDefault && delegateBtn('codebuddy', a.id, '设为委派默认')}
         <button type="button" className="cz-acct-mgr__btn" onClick={() => setEditing(key)}>改名</button>
+        {disableBtn('codebuddy', a)}
         <button
           type="button"
           className="cz-acct-mgr__btn cz-acct-mgr__btn--ico"
@@ -706,6 +741,7 @@ export function AccountManager(p: AccountManagerProps) {
         plan={a.plan}
         sub={sub}
         active={a.active}
+        disabled={a.disabled}
         off={off}
         badge={badge}
         delegateBadges={!off && a.delegateDefault ? ['委派默认'] : undefined}
@@ -727,13 +763,14 @@ export function AccountManager(p: AccountManagerProps) {
           <button type="button" className="cz-acct-mgr__btn is-primary" onClick={() => p.onReloginDsh?.(a)}>
             {a.authMode === 'apiKey' ? '更换 Key' : '重新登录'}
           </button>
-        ) : !a.active && a.loggedIn === true && (
+        ) : !a.active && !a.disabled && a.loggedIn === true && (
           <button type="button" className="cz-acct-mgr__btn" disabled={dshSwitching !== null} onClick={() => p.onSwitchDsh?.(a)}>
             {dshSwitching === a.id ? '切换中…' : '切换'}
           </button>
         )}
-        {!off && a.loggedIn === true && !a.delegateDefault && delegateBtn('dsh', a.id, '设为委派默认')}
+        {!off && a.loggedIn === true && !a.disabled && !a.delegateDefault && delegateBtn('dsh', a.id, '设为委派默认')}
         <button type="button" className="cz-acct-mgr__btn" onClick={() => setEditing(key)}>改名</button>
+        {disableBtn('dsh', a)}
         <button
           type="button"
           className="cz-acct-mgr__btn cz-acct-mgr__btn--ico"
@@ -787,6 +824,7 @@ export function AccountManager(p: AccountManagerProps) {
         plan={plan}
         sub={sub}
         active={a.active}
+        disabled={a.disabled}
         off={off}
         badge={badge}
         delegateBadges={!off && a.delegateDefault ? ['委派默认'] : undefined}
@@ -806,14 +844,15 @@ export function AccountManager(p: AccountManagerProps) {
       >
         {off ? (
           <button type="button" className="cz-acct-mgr__btn is-primary" onClick={() => p.onReloginPi?.(a)}>重新登录</button>
-        ) : !a.active && (
+        ) : !a.active && !a.disabled && (
           <button type="button" className="cz-acct-mgr__btn" disabled={piSwitching !== null} onClick={() => p.onSwitchPi?.(a)}>
             {piSwitching === a.id ? '切换中…' : '切换'}
           </button>
         )}
-        {!off && !a.delegateDefault && delegateBtn('pi', a.id, '设为委派默认')}
+        {!off && !a.disabled && !a.delegateDefault && delegateBtn('pi', a.id, '设为委派默认')}
         {!off && <button type="button" className="cz-acct-mgr__btn" onClick={() => p.onReloginPi?.(a)}>{a.authType === 'oauth' ? '重新登录' : '更换 Key'}</button>}
         <button type="button" className="cz-acct-mgr__btn" onClick={() => setEditing(key)}>改名</button>
+        {disableBtn('pi', a)}
         <button
           type="button"
           className="cz-acct-mgr__btn cz-acct-mgr__btn--ico"

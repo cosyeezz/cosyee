@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
-import { EXEC_CODE_LIMIT, ISSUE_LAYERS, SKILL_MODES, SUBAGENT_MODES, isDelegateAccountGroup, snippetShell, type Account, type CollabInfo, type CollabPeersResponse, type CollabSettings, type DelegateAccountGroup, type KiroTailnetAccess, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, isDelegateBackendId, type DelegateBackendId, type SubagentMode, type SubagentState, type LedgerBackend, type LedgerSummaryRange, type LedgerWindowKind, type SessionSummary, type SkillMode, type SpeechSettingsPatch, type SpeechTestOptions, type ToolProfilePatch, type ToolStats, type RecentCalls, type CompactStats, type PreviewInfo, type PriceTable, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings, type EvolveApplyInput, type EvolveReportInput, type IssueKind, type IssueLayer, type IssueStatus } from '@cosyee/shared';
+import { EXEC_CODE_LIMIT, ISSUE_LAYERS, SKILL_MODES, SUBAGENT_MODES, isAccountFamily, isDelegateAccountGroup, snippetShell, type Account, type CollabInfo, type CollabPeersResponse, type CollabSettings, type DelegateAccountGroup, type KiroTailnetAccess, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, isDelegateBackendId, type DelegateBackendId, type SubagentMode, type SubagentState, type LedgerBackend, type LedgerSummaryRange, type LedgerWindowKind, type SessionSummary, type SkillMode, type SpeechSettingsPatch, type SpeechTestOptions, type ToolProfilePatch, type ToolStats, type RecentCalls, type CompactStats, type PreviewInfo, type PriceTable, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings, type EvolveApplyInput, type EvolveReportInput, type IssueKind, type IssueLayer, type IssueStatus } from '@cosyee/shared';
 import type { AgyAccounts } from './accounts/agy.js';
 import type { CodeBuddyAccounts } from './accounts/codebuddy.js';
 import type { CheckinService } from './checkin/index.js';
@@ -43,7 +43,7 @@ import type { Trash } from './trash.js';
 import { TWOFA_IMPORT_BODY_LIMIT, TwoFaConflictError, type TwoFaService } from './twofa/index.js';
 import { VideoFailure, type FrameMode, type InspectOptions, type VideoApi, type ZoomRequest } from './video/api.js';
 import type { PlatformGate } from './video/gate.js';
-import { ROUTE_ACCOUNT_RE, type StateStore, type Workspaces } from './workspaces.js';
+import { ACCOUNT_ID_RE, ROUTE_ACCOUNT_RE, type StateStore, type Workspaces } from './workspaces.js';
 import { type ComponentUpdater, componentRoutes } from './components/updater.js';
 import { packAgentRoutes } from './pack/api.js';
 import type { PackManager } from './pack/manager.js';
@@ -2377,6 +2377,41 @@ export function createHandler(deps: HttpDeps) {
       const group = body.group;
       let accountId: string | null;
       if (body.accountId === null || body.accountId === '') {
+    // 停用 / 启用账号：停用的账号保持登录与刷新，但不出现在可选列表、不能切换、不参与委派
+    if (method === 'POST' && p === '/api/account-disabled') {
+      const body = await readJson(req);
+      if (!isAccountFamily(body.family)) throw new HttpError(400, 'family 不合法');
+      if (typeof body.id !== 'string' || !(body.id === 'default' || ACCOUNT_ID_RE.test(body.id))) throw new HttpError(400, 'id 不合法');
+      if (typeof body.disabled !== 'boolean') throw new HttpError(400, 'disabled 需为布尔值');
+      const family = body.family;
+      const id = body.id;
+      const disabled = body.disabled;
+      type Row = { id: string; active?: boolean; isDefault?: boolean; api?: unknown; kiro?: unknown };
+      const rows = ((): Row[] | null => {
+        switch (family) {
+          case 'claude': return deps.accounts ? deps.accounts.list().list : null;
+          case 'agy': return deps.agyAccounts ? deps.agyAccounts.list({ probe: false }).list : null;
+          case 'codex': return deps.codexAccounts ? deps.codexAccounts.list({ probe: false }).list : null;
+          case 'codebuddy': return deps.codebuddyAccounts ? deps.codebuddyAccounts.list().list : null;
+          case 'dsh': return deps.dshAccounts ? deps.dshAccounts.list({ probe: false }).list : null;
+          case 'pi': return deps.piAccounts ? deps.piAccounts.list().list : null;
+        }
+      })();
+      const entry = rows?.find((a) => a.id === id);
+      if (!entry) throw new HttpError(404, '账号不存在');
+      if (disabled && entry.active) throw new HttpError(409, '这是当前账号，先切换到其他账号再停用');
+      if (disabled) {
+        const groups: DelegateAccountGroup[] =
+          family === 'claude' ? (entry.kiro ? ['kiro', 'kirocli'] : entry.api ? ['api'] : ['claude']) : [family];
+        for (const g of groups) deps.store.clearDelegateDefaultAccount(g, id);
+      }
+      deps.store.setAccountDisabled(family, id, disabled);
+      deps.store.save();
+      if (deps.onDelegateDefaultChanged) deps.onDelegateDefaultChanged(family);
+      else deps.manager.notifySubagents();
+      return sendJson(res, 200, { ok: true });
+    }
+
         accountId = null;
       } else if (typeof body.accountId === 'string' && ROUTE_ACCOUNT_RE.test(body.accountId)) {
         accountId = body.accountId;
@@ -2422,6 +2457,9 @@ export function createHandler(deps: HttpDeps) {
     }
 
     // 子代理配置与状态（全局：native / delegate 及各路线配置）；提交后对运行中的会话立即推送 deny
+      if (accountId !== null && deps.store.isAccountDisabled(group === 'claude' || group === 'api' || group === 'kiro' || group === 'kirocli' ? 'claude' : group, accountId)) {
+        throw new HttpError(400, '账号已停用');
+      }
     if (p === '/api/subagents') {
       const cwd = q.get('cwd');
       if (method === 'GET') {

@@ -51,9 +51,12 @@ export function useSessionAccount({ accounts, current, view, running, pricing, m
     api.accountsQuota().then(setQuota).catch(() => { quotaAt.current = 0; });
   }, []);
 
+  // 可选账号：停用的账号不出现在任何选择列表里（labelOf 仍用全量列表，已停用账号的名字照常显示）
+  const selectable = useMemo(() => (list ?? []).filter((a) => !a.disabled), [list]);
+
   const options = useMemo(() => {
     const now = Date.now();
-    return (list ?? []).map((a) => {
+    return selectable.map((a) => {
       const usable = claudeUsable(a, now);
       return {
         id: a.id,
@@ -63,7 +66,7 @@ export function useSessionAccount({ accounts, current, view, running, pricing, m
         note: usable ? undefined : a.loggedIn ? '登录已过期' : '未登录',
       };
     });
-  }, [list, quota]);
+  }, [selectable, quota]);
 
   const [dialog, setDialog] = useState<DialogState | null>(null);
   const openDialog = useCallback((s: SessionSummary, initial: string | null, initialMode: SwitchMode = 'once') => {
@@ -72,7 +75,7 @@ export function useSessionAccount({ accounts, current, view, running, pricing, m
   }, [loadQuota]);
 
   const rowAccount = useMemo<RowAccountMenu | undefined>(() => {
-    if (!list || list.length < 2) return undefined;
+    if (!list || selectable.length < 2) return undefined;
     return {
       parallel,
       active: activeId,
@@ -82,13 +85,13 @@ export function useSessionAccount({ accounts, current, view, running, pricing, m
       onPick: (s, id) => openDialog(s, id),
       onUnpin: (s) => { void api.unpinSessionAccount(s.id).catch(() => {}); },
     };
-  }, [list, parallel, activeId, options, labelOf, loadQuota, openDialog]);
+  }, [list, selectable, parallel, activeId, options, labelOf, loadQuota, openDialog]);
 
   // 计划卡「选择账号」：可选账号不含当前会话的账号，一个都不剩就不显示按钮；额度与会话切换框共用同一份数据
   const planAccounts = useMemo<PlanAccountMenu | undefined>(() => {
     if (!rowAccount || !current || !list) return undefined;
     const cur = current.account ?? activeId;
-    const targets = list
+    const targets = selectable
       .filter((a) => a.id !== cur)
       .map((a) => {
         const o = options.find((x) => x.id === a.id)!;
@@ -96,18 +99,18 @@ export function useSessionAccount({ accounts, current, view, running, pricing, m
       });
     if (!targets.length) return undefined;
     return { from: cur ? { id: cur, label: labelOf(cur) } : null, targets, onOpen: loadQuota };
-  }, [rowAccount, current, activeId, list, options, quota, labelOf, loadQuota]);
+  }, [rowAccount, current, activeId, list, selectable, options, quota, labelOf, loadQuota]);
 
   // 新会话底栏「选择账号」：列出全部账号（选全局当前账号也会固定）；只有一个账号时不显示
   const draftAccounts = useMemo<DraftAccountMenu | undefined>(() => {
     if (!rowAccount || !list) return undefined;
-    const targets = list.map((a) => {
+    const targets = selectable.map((a) => {
       const o = options.find((x) => x.id === a.id)!;
       return { id: a.id, label: o.label, quota: quota ? quota[a.id] ?? null : undefined, disabled: o.disabled, note: o.note };
     });
     const defaultLabel = parallel ? '自动分配账号' : activeId ? labelOf(activeId) : '默认账号';
     return { defaultLabel, targets, onOpen: loadQuota };
-  }, [rowAccount, list, options, quota, parallel, activeId, labelOf, loadQuota]);
+  }, [rowAccount, list, selectable, options, quota, parallel, activeId, labelOf, loadQuota]);
 
   // 当前会话的切换状态：流里的事件优先，刷新页面后由会话摘要里的 accountSwitching 补上
   const live = view && current && view.id === current.id ? view : null;
@@ -194,7 +197,7 @@ export function useSessionAccount({ accounts, current, view, running, pricing, m
     dialogNode = (
       <SwitchAccountDialog
         from={from ? { id: from, label: labelOf(from) } : null}
-        targets={(list ?? [])
+        targets={selectable
           .filter((a) => a.id !== from)
           .map((a) => {
             const o = options.find((x) => x.id === a.id)!;

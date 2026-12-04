@@ -8,7 +8,7 @@ import { useCallback, useEffect, useRef, useState, type CSSProperties, type Reac
 import {
   type Account, type AccountApiInfo, type AccountEntry, type AccountList, type AccountLogin,
   type AgyAccountEntry, type AgyAccountList, type CodexAccountEntry, type CodexAccountList,
-  type CodeBuddyAccountEntry, type CodeBuddyAccountList, type DelegateAccountGroup, type DshAccountEntry, type DshAccountList,
+  type AccountFamily, type CodeBuddyAccountEntry, type CodeBuddyAccountList, type DelegateAccountGroup, type DshAccountEntry, type DshAccountList,
   type PiAccountEntry, type PiAccountList, type PiLoginMethod,
 } from '@cosyee/shared';
 import { leavingProps, usePresence } from '../motion/usePresence';
@@ -167,6 +167,7 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
   const [dshSwitching, setDshSwitching] = useState<string | null>(null);
   const [piSwitching, setPiSwitching] = useState<string | null>(null);
   const [delegateDefaultBusy, setDelegateDefaultBusy] = useState<string | null>(null);
+  const [disabledBusy, setDisabledBusy] = useState<string | null>(null);
   const [dialog, setDialog] = useState<DialogState | null>(null);
   /** 正在编辑模型映射的 Kiro 账号 */
   const [kiroModels, setKiroModels] = useState<KiroModelsDialogProps['account'] | null>(null);
@@ -805,6 +806,26 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
     }
   };
 
+  const setDisabled = async (family: AccountFamily, id: string, disabled: boolean) => {
+    setError(null);
+    setDisabledBusy(`${family}:${id}`);
+    try {
+      await api.setAccountDisabled(family, id, disabled);
+      if (!aliveRef.current) return;
+      if (family === 'claude') loadClaude();
+      else if (family === 'agy') loadAgy();
+      else if (family === 'codex') loadCodex();
+      else if (family === 'codebuddy') loadCodeBuddy();
+      else if (family === 'dsh') loadDsh();
+      else if (family === 'pi') loadPi();
+    } catch (e) {
+      if (!aliveRef.current) return;
+      setError(msg(e));
+    } finally {
+      if (aliveRef.current) setDisabledBusy(null);
+    }
+  };
+
   const confirmEntry = confirm ? list.find((a) => a.id === confirm.id) : undefined;
   const confirmName = confirmEntry ? entryTitle(confirmEntry) : '该账号';
   const confirmBar = confirm && (
@@ -876,7 +897,7 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
   const mainGroupRows = MAIN_GROUPS.map((g) => ({
     g,
     rows: list
-      .filter((a) => claudeKind(a) === g.kind && claudeUsable(a, now))
+      .filter((a) => claudeKind(a) === g.kind && claudeUsable(a, now) && !a.disabled)
       .map((a) => (
         <PickRow
           key={a.id}
@@ -893,11 +914,11 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
       )),
   })).filter((x) => x.rows.length > 0);
 
-  const usableAgy = agyData?.installed ? agyList.filter((a) => a.loggedIn === true) : [];
-  const usableCodex = codexData?.installed ? codexList.filter((a) => a.loggedIn === true) : [];
-  const usableCodeBuddy = codebuddyData?.installed ? codebuddyList.filter((a) => a.loggedIn === true) : [];
-  const usableDsh = dshData?.installed ? dshList.filter((a) => a.loggedIn === true) : [];
-  const usablePi = piData?.installed ? piList.filter((a) => a.loggedIn) : [];
+  const usableAgy = agyData?.installed ? agyList.filter((a) => a.loggedIn === true && !a.disabled) : [];
+  const usableCodex = codexData?.installed ? codexList.filter((a) => a.loggedIn === true && !a.disabled) : [];
+  const usableCodeBuddy = codebuddyData?.installed ? codebuddyList.filter((a) => a.loggedIn === true && !a.disabled) : [];
+  const usableDsh = dshData?.installed ? dshList.filter((a) => a.loggedIn === true && !a.disabled) : [];
+  const usablePi = piData?.installed ? piList.filter((a) => a.loggedIn && !a.disabled) : [];
 
   // 悬浮详情卡的内容：从最新列表里取，额度读回来后跟着更新；账号不在了就不显示
   const cardClaude = list.find((a) => `c:${a.id}` === card.hover.key);
@@ -1199,6 +1220,8 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
             return r;
           }}
           delegateDefaultBusy={delegateDefaultBusy}
+          disabledBusy={disabledBusy}
+          onSetDisabled={(family, id, disabled) => void setDisabled(family, id, disabled)}
           onSetDelegateDefault={(group, accountId) => void setDelegateDefault(group, accountId)}
         />
       )}

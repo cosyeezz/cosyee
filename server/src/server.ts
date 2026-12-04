@@ -633,7 +633,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     const out: SubagentAccountOption[] = [];
     if (group === 'claude' || group === 'api' || group === 'kiro') {
       for (const a of accounts?.list().list ?? [{ id: DEFAULT_ID, label: '默认账号', name: null, loggedIn: true, isDefault: true }]) {
-        if (!a.loggedIn) continue;
+        if (!a.loggedIn || store.isAccountDisabled('claude', a.id)) continue;
         const e = a as { api?: unknown; kiro?: unknown };
         const g: DelegateAccountGroup = e.kiro ? 'kiro' : e.api ? 'api' : 'claude';
         if (g === group) {
@@ -644,42 +644,42 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     }
     if (group === 'agy') {
       for (const a of agyAccounts?.list({ probe: false }).list ?? []) {
-        if (a.loggedIn === false) continue;
+        if (a.loggedIn === false || a.disabled) continue;
         out.push({ backend: 'agy', id: a.id, label: a.label || a.email || a.id, group: 'agy' });
       }
       return out;
     }
     if (group === 'codex') {
       for (const a of codexAccounts?.list({ probe: false }).list ?? []) {
-        if (a.loggedIn === false) continue;
+        if (a.loggedIn === false || a.disabled) continue;
         out.push({ backend: 'codex', id: a.id, label: a.label || a.email || (a.isDefault ? '默认账号' : a.id), group: 'codex' });
       }
       return out;
     }
     if (group === 'codebuddy') {
       for (const a of codebuddyAccounts?.list().list ?? []) {
-        if (a.loggedIn === false) continue;
+        if (a.loggedIn === false || a.disabled) continue;
         out.push({ backend: 'codebuddy', id: a.id, label: a.label || a.nickname || a.id, group: 'codebuddy' });
       }
       return out;
     }
     if (group === 'dsh') {
       for (const a of dshAccounts?.list({ probe: false }).list ?? []) {
-        if (a.loggedIn === false) continue;
+        if (a.loggedIn === false || a.disabled) continue;
         out.push({ backend: 'dsh', id: a.id, label: a.label || a.email || (a.authMode === 'apiKey' ? (a.baseUrl ? `API Key · ${a.baseUrl}` : 'API Key') : a.id), group: 'dsh' });
       }
       return out;
     }
     if (group === 'pi') {
       for (const a of piAccounts?.list().list ?? []) {
-        if (!a.loggedIn) continue;
+        if (!a.loggedIn || a.disabled) continue;
         out.push({ backend: 'pi', id: a.id, label: a.label || a.email || a.providerName || a.id, group: 'pi', subscription: a.authType === 'oauth' });
       }
       return out;
     }
     if (group === 'kirocli' && kirocliCli.installed()) {
       for (const a of accounts?.listKiroAccounts() ?? []) {
-        if (kirocliAccounts.check(a.id).usable === false || !kirocliAccounts.accountFor(a.id)) continue;
+        if (store.isAccountDisabled('claude', a.id) || kirocliAccounts.check(a.id).usable === false || !kirocliAccounts.accountFor(a.id)) continue;
         out.push({ backend: 'kirocli', id: a.id, label: a.label || a.id, group: 'kirocli' });
       }
     }
@@ -688,7 +688,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const delegateAccounts = (): SubagentAccountOption[] => {
     const out: SubagentAccountOption[] = [];
     for (const a of accounts?.list().list ?? [{ id: DEFAULT_ID, label: '默认账号', name: null, loggedIn: true, isDefault: true }]) {
-      if (!a.loggedIn) continue;
+      if (!a.loggedIn || store.isAccountDisabled('claude', a.id)) continue;
       const e = a as { api?: unknown; kiro?: unknown };
       out.push({ backend: 'claude', id: a.id, label: a.label || a.name || (a.isDefault ? '默认账号' : a.id), group: e.kiro ? 'kiro' : e.api ? 'api' : 'claude' });
     }

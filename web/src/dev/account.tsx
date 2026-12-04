@@ -50,6 +50,7 @@ const list: AccountEntry[] = [
   // 缺项：没有订阅时间与登录到期时间
   {
     id: 'a5', label: '备用', name: 'backup-acct', plan: 'Pro', loggedIn: true, active: false, isDefault: false,
+    disabled: true,
     subscribedAt: null,
     loginExpiresAt: null,
   },
@@ -128,6 +129,7 @@ a.usage = (_f: boolean, _s: unknown, id: string) => delay(usage[id] ?? null, 300
 a.setAccountMode = (m: AccountMode) => { mode = m; return delay({ ok: true }); };
 a.switchAccount = (id: string) => { for (const e of list) e.active = e.id === id; return delay({ ok: true }); };
 a.removeAccount = () => delay({ ok: true });
+a.setAccountDisabled = (_f: string, id: string, disabled: boolean) => { for (const e of list) if (e.id === id) e.disabled = disabled || undefined; return delay({ ok: true }); };
 a.saveApiAccount = () => delay({ ok: true, id: 'a2' });
 a.apiModelList = () => delay({ url: 'http://100.64.0.10:8990/v1/models', models: ['glm-4.6', 'glm-4.5-air', 'kimi-k2-turbo-preview', 'deepseek-v3.2-exp', 'qwen3-coder-plus-2025-09-23'] }, 400);
 

@@ -380,6 +380,7 @@ export class DshAccounts {
       }
     }
     const { kept, hiddenIds } = this.partition({ probe: opts.probe !== false });
+    for (const e of kept) if (this.deps.store.isAccountDisabled('dsh', e.id)) e.disabled = true;
     const defId = effectiveDefaultAccount(this.deps.store.state.delegateDefaultAccounts.dsh, kept);
     for (const e of kept) if (e.id === defId) e.delegateDefault = true;
     return {
@@ -558,6 +559,7 @@ export class DshAccounts {
 
   switchTo(id: string): Promise<void> {
     return this.serial(async () => {
+      if (this.deps.store.isAccountDisabled('dsh', id)) throw new HttpError(400, '该账号已停用，先启用再切换');
       const a = this.find(id);
       if (!a) throw new HttpError(404, '账号不存在');
       if (!fs.existsSync(a.dir)) throw new HttpError(410, '账号的数据目录不存在了，请移除后重新添加');
@@ -598,6 +600,7 @@ export class DshAccounts {
     await safeRemoveAccountDir(a.dir, dshAccountsRoot());
     this.s.list = this.s.list.filter((x) => x.id !== id);
     this.deps.store.clearDelegateDefaultAccount('dsh', id);
+    this.deps.store.clearAccountDisabled('dsh', id);
     this.bumpGen(id);
     this.cache.delete(id);
     this.syncActive();

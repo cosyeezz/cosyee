@@ -602,6 +602,7 @@ export class CodexAccounts implements CodexAccountSource {
       }
     }
     const { kept, hiddenIds } = this.partition();
+    for (const e of kept) if (this.deps.store.isAccountDisabled('codex', e.id)) e.disabled = true;
     const defId = effectiveDefaultAccount(this.deps.store.state.delegateDefaultAccounts.codex, kept);
     for (const e of kept) if (e.id === defId) e.delegateDefault = true;
     return {
@@ -615,6 +616,7 @@ export class CodexAccounts implements CodexAccountSource {
   /** 切换当前账号：只影响新的委派任务，不停任何进程 */
   switchTo(id: string): Promise<void> {
     return this.serial(async () => {
+      if (this.deps.store.isAccountDisabled('codex', id)) throw new HttpError(400, '该账号已停用，先启用再切换');
       if (id === DEFAULT_ID) {
         if (this.s.active === null) return;
         this.s.active = null;
@@ -656,6 +658,7 @@ export class CodexAccounts implements CodexAccountSource {
     this.cache.delete(id);
     this.s.list = this.s.list.filter((x) => x.id !== id);
     this.deps.store.clearDelegateDefaultAccount('codex', id);
+    this.deps.store.clearAccountDisabled('codex', id);
     if (this.s.active === id) this.s.active = null;
   }
 

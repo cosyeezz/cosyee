@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isLockedTool, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, DEFAULT_VIDEO_SETTINGS, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SUBAGENT_MODES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountMode, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type ModelAlias, type PeerOrigin, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentTypeOverrides, type ToolProfile, type VideoSettings, type Workspace } from '@cosyee/shared';
+import { isLockedTool, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, DEFAULT_VIDEO_SETTINGS, ACCOUNT_FAMILIES, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SUBAGENT_MODES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountFamily, type AccountMode, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type ModelAlias, type PeerOrigin, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentTypeOverrides, type ToolProfile, type VideoSettings, type Workspace } from '@cosyee/shared';
 import { readApiConfig } from './accounts/api-config.js';
 import { cosyeeHome, defaultCollabWorkspace, isSafeId, normalizeDir, pathKey } from './paths.js';
 import { sanitizeReplies } from './replies.js';
@@ -94,6 +94,8 @@ export interface PersistedState {
   };
   /** 各账号类型的默认委派账号 id（没设或对应账号不可用时回落为列表第一个） */
   delegateDefaultAccounts: Partial<Record<DelegateAccountGroup, string>>;
+  /** 用户停用的账号（按存储族）：保持登录与刷新，但不可选、不可切换、不参与委派 */
+  disabledAccounts: Partial<Record<AccountFamily, string[]>>;
   /** Antigravity（agy）额外账号（默认账号 = 本机系统凭据，不在列表里）；active 为 null 表示默认账号 */
   agyAccounts: { list: StoredAccount[]; active: string | null };
   /** Codex 额外账号（默认账号目录 = ~/.cosyee/codex-accounts/default，不在列表里）；active 为 null 表示默认账号 */
@@ -431,11 +433,26 @@ export function sanitizeDelegateDefaultAccounts(v: unknown): Partial<Record<Dele
 /** 从配置值与当前列表算出该账号类型生效的默认账号 id（没设或不在列表里则回落为列表第一个已登录账号 / 第一个账号） */
 export function effectiveDefaultAccount(
   configured: string | undefined,
-  items: readonly { id: string; loggedIn?: boolean | null }[],
+  allItems: readonly { id: string; loggedIn?: boolean | null; disabled?: boolean }[],
 ): string | null {
+  // 停用的账号不能当默认：配置的默认若已停用则不认，回退时也跳过
+  const items = allItems.filter((x) => !x.disabled);
   if (configured && items.some((x) => x.id === configured)) return configured;
   const firstLoggedIn = items.find((x) => x.loggedIn !== false);
   return firstLoggedIn?.id ?? items[0]?.id ?? null;
+}
+
+/** 校验停用账号映射：只留合法族、合法 id（ACCOUNT_ID_RE 或 'default'），去重 */
+export function sanitizeDisabledAccounts(v: unknown): Partial<Record<AccountFamily, string[]>> {
+  const out: Partial<Record<AccountFamily, string[]>> = {};
+  if (!isPlainObj(v)) return out;
+  for (const family of ACCOUNT_FAMILIES) {
+    const raw = v[family];
+    if (!Array.isArray(raw)) continue;
+    const ids = [...new Set(raw.filter((id): id is string => typeof id === 'string' && (id === 'default' || ACCOUNT_ID_RE.test(id))))];
+    if (ids.length) out[family] = ids;
+  }
+  return out;
 }
 
 /** 一条委派路线：类型（group）不合法返回 null；模型、强度不合法落回 null（= 默认）。claude 仅允许 Effort，kirocli 不支持强度 */
@@ -581,7 +598,7 @@ function applySubagentPresetsV2(cfg: SubagentConfig): void {
 function emptyState(): PersistedState {
   const subagents = structuredClone(DEFAULT_SUBAGENTS);
   const profiles = ToolProfiles.migrate({ subagents, disabledTools: [], disabledAgents: [] });
-  return { workspaces: [], current: null, unread: {}, defaults: null, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveEnabled: true, sessionConfigs: {}, forks: {}, replies: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, mode: 'switch', sessions: {}, pins: {} }, delegateDefaultAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, speech: { ...DEFAULT_SPEECH_SETTINGS, hotwords: [] }, delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {}, plans: {}, planOrigins: {}, sessionPeers: {}, collab: {} };
+  return { workspaces: [], current: null, unread: {}, defaults: null, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveEnabled: true, sessionConfigs: {}, forks: {}, replies: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, mode: 'switch', sessions: {}, pins: {} }, delegateDefaultAccounts: {}, disabledAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, speech: { ...DEFAULT_SPEECH_SETTINGS, hotwords: [] }, delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {}, plans: {}, planOrigins: {}, sessionPeers: {}, collab: {} };
 }
 
 function entries(v: unknown): [string, Record<string, unknown>][] {
@@ -736,6 +753,7 @@ function sanitize(raw: unknown): PersistedState {
     }
   }
   s.delegateDefaultAccounts = sanitizeDelegateDefaultAccounts(o.delegateDefaultAccounts);
+  s.disabledAccounts = sanitizeDisabledAccounts(o.disabledAccounts);
   const claudeGroupOf = (accountId: string): 'claude' | 'api' | 'kiro' => {
     if (accountId === 'default') return 'claude';
     const found = s.accounts.list.find((x) => x.id === accountId);
@@ -1197,6 +1215,33 @@ export class StateStore {
   clearDelegateDefaultAccount(group: DelegateAccountGroup, accountId: string): boolean {
     if (this.data.delegateDefaultAccounts[group] !== accountId) return false;
     delete this.data.delegateDefaultAccounts[group];
+    return true;
+  }
+
+  /** 账号是否被用户停用 */
+  isAccountDisabled(family: AccountFamily, id: string): boolean {
+    return !!this.data.disabledAccounts[family]?.includes(id);
+  }
+
+  /** 停用 / 启用账号并落盘；返回是否有变化 */
+  setAccountDisabled(family: AccountFamily, id: string, on: boolean): boolean {
+    const cur = this.data.disabledAccounts[family] ?? [];
+    const has = cur.includes(id);
+    if (on === has) return false;
+    const next = on ? [...cur, id] : cur.filter((x) => x !== id);
+    if (next.length) this.data.disabledAccounts[family] = next;
+    else delete this.data.disabledAccounts[family];
+    this.save();
+    return true;
+  }
+
+  /** 账号被删除时清掉它的停用记录（不自动落盘，随移除操作一起 save） */
+  clearAccountDisabled(family: AccountFamily, id: string): boolean {
+    const cur = this.data.disabledAccounts[family];
+    if (!cur?.includes(id)) return false;
+    const next = cur.filter((x) => x !== id);
+    if (next.length) this.data.disabledAccounts[family] = next;
+    else delete this.data.disabledAccounts[family];
     return true;
   }
 

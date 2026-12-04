@@ -348,6 +348,7 @@ export class PiAccounts implements PiAccountSource {
     const activeId = this.activeId();
     const { kept, hiddenIds } = this.partition();
     const list = kept.map((a) => this.entryOf(a, activeId));
+    for (const e of list) if (this.deps.store.isAccountDisabled('pi', e.id)) e.disabled = true;
     const defId = effectiveDefaultAccount(this.deps.store.state.delegateDefaultAccounts.pi, list);
     for (const e of list) if (e.id === defId) e.delegateDefault = true;
     return {
@@ -360,6 +361,7 @@ export class PiAccounts implements PiAccountSource {
 
   switchTo(id: string): Promise<void> {
     return this.serial(async () => {
+      if (this.deps.store.isAccountDisabled('pi', id)) throw new HttpError(400, '该账号已停用，先启用再切换');
       const a = this.find(id);
       if (!a) throw new HttpError(404, '账号不存在');
       if (!fs.existsSync(a.dir)) throw new HttpError(410, '账号的数据目录不存在了，请移除后重新添加');
@@ -389,6 +391,7 @@ export class PiAccounts implements PiAccountSource {
     this.authErrors.delete(id);
     this.s.list = this.s.list.filter((x) => x.id !== id);
     this.deps.store.clearDelegateDefaultAccount('pi', id);
+    this.deps.store.clearAccountDisabled('pi', id);
     if (this.s.active === id) this.s.active = null;
     this.deps.resetAccount?.(id);
   }

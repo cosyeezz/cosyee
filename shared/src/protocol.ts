@@ -217,6 +217,8 @@ export interface AccountEntry {
   isDefault: boolean;
   /** 是否为本账号类型（claude / api / kiro）的默认委派账号；与 isDefault（基础配置目录账号）无关 */
   delegateDefault?: boolean;
+  /** 用户在 Cosyee 里停用了：保持登录与刷新，但不出现在可选列表 */
+  disabled?: boolean;
   /** 订阅开始时间，毫秒（来自登录信息）。官方不提供到期日，前端据此按月推算并标明是推算；读不到为 null / 不带 */
   subscribedAt?: number | null;
   /** 登录凭据的失效时间，毫秒（到时需要重新登录）；读不到为 null / 不带 */
@@ -343,6 +345,13 @@ export function isDelegateAccountGroup(v: unknown): v is DelegateAccountGroup {
 }
 export function backendForGroup(group: DelegateAccountGroup): DelegateBackendId {
   return DELEGATE_GROUP_BACKEND[group];
+}
+
+/** 账号停用的存储族：claude 族覆盖 Claude 订阅 / API / Kiro（同在 AccountManager 一个存储里） */
+export type AccountFamily = 'claude' | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi';
+export const ACCOUNT_FAMILIES: readonly AccountFamily[] = ['claude', 'agy', 'codex', 'codebuddy', 'dsh', 'pi'];
+export function isAccountFamily(v: unknown): v is AccountFamily {
+  return typeof v === 'string' && (ACCOUNT_FAMILIES as readonly string[]).includes(v);
 }
 
 /**
@@ -1042,6 +1051,8 @@ export interface AgyAccountEntry {
   isDefault: boolean;
   /** 是否为 agy 账号类型的默认委派账号 */
   delegateDefault?: boolean;
+  /** 用户在 Cosyee 里停用了：保持登录与刷新，但不出现在可选列表 */
+  disabled?: boolean;
   /** 正在用该账号执行的委派任务数 */
   running: number;
   /** 登录的 Google 账号邮箱（优先读自令牌文件，探测结果可作补充，不落盘）；读不到为 null。没起备注名时用它当标题 */
@@ -1139,6 +1150,8 @@ export interface PiAccountEntry {
   active: boolean;
   /** 是否为 pi 账号类型的默认委派账号 */
   delegateDefault?: boolean;
+  /** 用户在 Cosyee 里停用了：保持登录与刷新，但不出现在可选列表 */
+  disabled?: boolean;
   /** 正在用该账号执行的委派任务数 */
   running: number;
   /** 登录的邮箱（能从令牌里读到才有）；读不到为 null */
@@ -1201,6 +1214,8 @@ export interface CodexAccountEntry {
   isDefault: boolean;
   /** 是否为 codex 账号类型的默认委派账号；与 isDefault（基础配置目录账号）无关 */
   delegateDefault?: boolean;
+  /** 用户在 Cosyee 里停用了：保持登录与刷新，但不出现在可选列表 */
+  disabled?: boolean;
   /** 正在用该账号执行的委派任务数 */
   running: number;
   /** 登录的邮箱；还没读到为 null。没起备注名时用它当标题 */
@@ -1246,6 +1261,8 @@ export interface CodeBuddyAccountEntry {
   isDefault: boolean;
   /** 是否为 codebuddy 账号类型的默认委派账号 */
   delegateDefault?: boolean;
+  /** 用户在 Cosyee 里停用了：保持登录与刷新，但不出现在可选列表 */
+  disabled?: boolean;
   /** 正在用该账号执行的委派任务数 */
   running: number;
   /** 登录的 CodeBuddy 昵称；读不到为 null。没起备注名时用它当标题 */
@@ -1325,6 +1342,8 @@ export interface DshAccountEntry {
   isDefault: boolean;
   /** 是否为 dsh 账号类型的默认委派账号 */
   delegateDefault?: boolean;
+  /** 用户在 Cosyee 里停用了：保持登录与刷新，但不出现在可选列表 */
+  disabled?: boolean;
   /** 正在用该账号执行的委派任务数 */
   running: number;
   /** 开放平台账号的邮箱或打码手机号；API Key 账号为 null */
