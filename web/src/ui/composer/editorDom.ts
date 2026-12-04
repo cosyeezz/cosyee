@@ -1,5 +1,6 @@
 // 编辑区（contenteditable）的 DOM 读写辅助。不依赖 React / Icon，可在 jsdom 里单测。
 import { labelChips, labelOf, type ChipKind, type Segment } from '../../core/composer';
+import { sessionRefText } from '../../core/sessionRefs';
 
 export const CHIP_CLASS = 'cz-chip';
 const LABEL_CLASS = 'cz-chip__label';
@@ -15,6 +16,11 @@ export interface ChipData {
 /** 「上传中」占位标签：也是 .cz-chip（着色时和标签一样整体搬动），但不算内容、不编号、不发送 */
 export const PENDING_ATTR = 'data-pending';
 export const isPendingChip = (el: Element): boolean => el.hasAttribute(PENDING_ATTR);
+
+/** 会话芯片（sessionChip.ts）：也是 .cz-chip（编辑区里整体搬动），但不是附件：不编号、不进 attachments，发送时还原成文字 */
+export const SESSION_ID_ATTR = 'data-sid';
+export const SESSION_TITLE_ATTR = 'data-stitle';
+export const isSessionChip = (el: Element): boolean => el.hasAttribute(SESSION_ID_ATTR);
 
 export function readChip(el: HTMLElement): ChipData {
   const kind = (el.dataset.kind as ChipKind) || 'file';
@@ -41,6 +47,10 @@ export function readSegments(root: HTMLElement): Segment[] {
     const el = node as HTMLElement;
     if (el.classList.contains(CHIP_CLASS)) {
       if (isPendingChip(el)) return;
+      if (isSessionChip(el)) {
+        pushText(sessionRefText(el.getAttribute(SESSION_TITLE_ATTR) ?? '', el.getAttribute(SESSION_ID_ATTR) ?? ''));
+        return;
+      }
       const c = readChip(el);
       out.push({ t: 'chip', kind: c.kind, path: c.path, label: c.label });
       endsWithNewline = false;
@@ -67,7 +77,7 @@ export function isEditorEmpty(root: HTMLElement): boolean {
 
 /** 按文档顺序重新给标签编号并更新显示。返回是否有变化 */
 export function relabelChips(root: HTMLElement): void {
-  const els = Array.from(root.querySelectorAll<HTMLElement>(`.${CHIP_CLASS}:not([${PENDING_ATTR}])`));
+  const els = Array.from(root.querySelectorAll<HTMLElement>(`.${CHIP_CLASS}:not([${PENDING_ATTR}]):not([${SESSION_ID_ATTR}])`));
   const segs = labelChips(
     els.map((el): Segment => {
       const c = readChip(el);

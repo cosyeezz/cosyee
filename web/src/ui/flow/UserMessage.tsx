@@ -22,6 +22,9 @@ import { ForkButton } from './ForkButton';
 import { useFlowZoom } from './flowZoom';
 import { CodeBlock, copyText, nodeText } from './Markdown';
 import { attachmentIndex, prepareUserMarkdown } from './userMarkdown';
+import { remarkSessionRefs, sessionRefComponents } from './remarkSessionRefs';
+import { SessionRef, useSessionTitleLookup } from './SessionRef';
+import { resolveSessionTitle } from '../../core/sessionRefs';
 import './flow.css';
 import './userMessage.css';
 
@@ -124,13 +127,14 @@ export const AttachmentTag = memo(function AttachmentTag({ attachment }: { attac
   );
 });
 
-const remarkPlugins = [remarkGfm];
+const remarkPlugins = [remarkGfm, remarkSessionRefs];
 
 const INLINE_URL = /^https?:\/\/\S+$/i;
 
 /** 带附件表的 components：附件链接 → AttachmentTag；图片不加载远程资源，按链接文字显示 */
 function buildComponents(attachments: Attachment[]): Components {
   return {
+    ...sessionRefComponents,
     a({ children, href }) {
       const idx = attachmentIndex(href);
       if (idx !== null && attachments[idx]) return <AttachmentTag attachment={attachments[idx]} />;
@@ -236,6 +240,9 @@ export const UserMessage = memo(function UserMessage({
   // 会话间消息（session_send）：来源取自末尾来源行，优先于会话级来源；正文去掉来源行
   const sessionMsg = useMemo(() => parseSessionMsgFooter(fullText), [fullText]);
   const localMachine = useLocalMachine(sessionMsg !== null);
+  // 来源会话标识：本机会话用当前标题，查不到（别的机器上的会话）用来源行里带的标题；都没有时只显示 id 前 8 位
+  const sessionTitleOf = useSessionTitleLookup();
+  const sessionMsgTitle = sessionMsg ? (resolveSessionTitle(sessionMsg.sessionId, sessionTitleOf) ?? sessionMsg.title) : '';
   const parsedPeer = useMemo(() => (sessionMsg ? null : parsePeerHeader(fullText)), [sessionMsg, fullText]);
   const peer = sessionMsg ? null : (peerProp ?? parsedPeer);
   const text = sessionMsg ? sessionMsg.body : parsedPeer ? parsedPeer.body : fullText;
@@ -377,9 +384,9 @@ export const UserMessage = memo(function UserMessage({
             title={`会话间消息 · 来自 ${sessionMsgMachine}${sessionMsg.title ? ` · 会话「${sessionMsg.title}」` : ''} · ${sessionMsg.sessionId}`}
           >
             <Icon name="collab-pc" size={13} className="cz-flow__peer-icon" />
-            {sessionMsg.title && <span className="cz-flow__peer-title">会话「{sessionMsg.title}」</span>}
-            <span className="cz-flow__peer-machine">{sessionMsg.title ? '· ' : '来自 '}{sessionMsgMachine}</span>
-            <span className="cz-flow__peer-sid" title={sessionMsg.sessionId}>{sessionMsg.sessionId.slice(0, 8)}</span>
+            {sessionMsgTitle && <SessionRef id={sessionMsg.sessionId} title={sessionMsgTitle} className="cz-flow__peer-ref" />}
+            <span className="cz-flow__peer-machine">{sessionMsgTitle ? '· ' : '来自 '}{sessionMsgMachine}</span>
+            {!sessionMsgTitle && <span className="cz-flow__peer-sid" title={sessionMsg.sessionId}>{sessionMsg.sessionId.slice(0, 8)}</span>}
           </div>
         )}
         {peer && (

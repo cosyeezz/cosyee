@@ -1,0 +1,154 @@
+// @vitest-environment jsdom
+// 输入框里的会话芯片：粘贴 / 输入本机已知会话的完整 sessionId → 芯片（标题 + 复制按钮）；发送时还原成 会话「标题」（sessionId: id）
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, createRef } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import type { SessionSummary } from '@cosyee/shared';
+import { Composer, type ComposerHandle, type ComposerProps } from './Composer';
+import { FlowMetaContext, defaultSkillLoader, type FlowMeta } from '../flow/flowContext';
+import { writeSessionDraft } from './draft';
+import { readSegments } from './editorDom';
+import { chipifySessionRefs, createSessionChip } from './sessionChip';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const A = '3f2a1b4c-5d6e-4f70-8a9b-0c1d2e3f4a5b';
+const UNKNOWN = '00000000-1111-4222-8333-444444444444';
+const titles: Record<string, string> = { [A]: '修复登录' };
+const meta: FlowMeta = {
+  mcpServers: [],
+  loadSkill: defaultSkillLoader,
+  findSession: (id) => (titles[id] ? ({ id, title: titles[id] } as SessionSummary) : undefined),
+};
+
+let root: Root | null = null;
+let host: HTMLElement | null = null;
+
+function mount(extra: Partial<ComposerProps> = {}) {
+  const onSend = vi.fn();
+  const ref = createRef<ComposerHandle>();
+  host = document.createElement('div');
+  document.body.appendChild(host);
+  root = createRoot(host);
+  const props: ComposerProps = {
+    onSend, onInterrupt: () => {}, running: false,
+    pick: async () => ({ items: [], supportsMixed: false }), supportsMixed: false,
+    previewInfo: async () => { throw new Error('unused'); }, previewRawUrl: () => '',
+    slashCommands: [], skills: [], config: { model: 'sonnet', effort: 'medium' }, onConfigChange: () => {},
+    ...extra,
+  };
+  act(() => root!.render(<FlowMetaContext.Provider value={meta}><Composer ref={ref} {...props} /></FlowMetaContext.Provider>));
+  const ed = () => host!.querySelector<HTMLElement>('.cz-composer__editor')!;
+  const key = (k: string) => {
+    act(() => { ed().dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true })); });
+  };
+  const type = (text: string) => {
+    act(() => {
+      ed().textContent = text;
+      window.getSelection()!.collapse(ed().firstChild, text.length);
+      ed().dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  };
+  const paste = (text: string) => {
+    act(() => {
+      ed().focus();
+      const sel = window.getSelection()!;
+      // 光标放到最后一个文本节点末尾（着色后文字在 .cz-md-line 里）
+      const walker = document.createTreeWalker(ed(), NodeFilter.SHOW_TEXT);
+      let last: Text | null = null;
+      for (let n = walker.nextNode(); n; n = walker.nextNode()) last = n as Text;
+      if (!last) last = ed().appendChild(document.createTextNode(''));
+      sel.collapse(last, last.data.length);
+      const ev = new Event('paste', { bubbles: true, cancelable: true });
+      Object.defineProperty(ev, 'clipboardData', { value: { files: [], getData: () => text } });
+      ed().dispatchEvent(ev);
+    });
+  };
+  const chips = () => Array.from(ed().querySelectorAll<HTMLElement>('.cz-sref--edit'));
+  return { onSend, ref, ed, key, type, paste, chips };
+}
+
+let writeText: ReturnType<typeof vi.fn>;
+beforeEach(() => {
+  localStorage.clear();
+  // jsdom 没有 execCommand：粘贴退回 insertNodesAt
+  (document as { execCommand?: unknown }).execCommand = () => false;
+  writeText = vi.fn(async () => {});
+  Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+});
+afterEach(() => {
+  act(() => root?.unmount());
+  host?.remove();
+  root = host = null;
+  localStorage.clear();
+  window.getSelection()?.removeAllRanges();
+});
+
+describe('输入框会话芯片', () => {
+  it('粘贴已知 sessionId 变成会话芯片，发送时还原成文字（不算附件）', () => {
+    const m = mount();
+    m.type('看看 ');
+    m.paste(A);
+    const [chip, ...rest] = m.chips();
+    expect(rest).toHaveLength(0);
+    expect(chip!.querySelector('.cz-sref__title')!.textContent).toBe('修复登录');
+    expect(chip!.title).toContain(A);
+    expect(m.ed().textContent).not.toContain(A);
+    m.key('Enter');
+    expect(m.onSend).toHaveBeenCalledWith(`看看 会话「修复登录」（sessionId: ${A}）`, []);
+  });
+
+  it('输入完整 id 后也转成芯片；未知 id、行内代码里的不转', () => {
+    const m = mount();
+    m.type(`${UNKNOWN} \`${A}\``);
+    expect(m.chips()).toHaveLength(0);
+    m.type(`问 ${A}`);
+    expect(m.chips()).toHaveLength(1);
+  });
+
+  it('粘贴整段 会话「标题」（sessionId: id） 只出一个芯片', () => {
+    const m = mount();
+    m.paste(`会话「旧名」（sessionId: ${A}）`);
+    expect(m.chips()).toHaveLength(1);
+    expect(m.ed().textContent).not.toContain('旧名');
+  });
+
+  it('复制按钮复制完整 id，点芯片不打开附件预览', async () => {
+    const m = mount();
+    m.paste(A);
+    const chip = m.chips()[0]!;
+    await act(async () => { chip.querySelector<HTMLButtonElement>('.cz-sref__copy')!.click(); });
+    expect(writeText).toHaveBeenCalledWith(A);
+    act(() => { chip.querySelector<HTMLElement>('.cz-sref__title')!.click(); });
+    expect(document.querySelector('.cz-preview')).toBeNull();
+  });
+
+  it('草稿里的会话文字恢复后仍是芯片', () => {
+    writeSessionDraft('s1', { text: `接着 ${A}`, quotes: [] });
+    const m = mount({ sessionKey: 's1' });
+    expect(m.chips()).toHaveLength(1);
+  });
+});
+
+describe('chipifySessionRefs / readSegments', () => {
+  it('换成芯片后 readSegments 输出还原文字，光标落在芯片之后', () => {
+    const ed = document.createElement('div');
+    ed.contentEditable = 'true';
+    document.body.appendChild(ed);
+    ed.textContent = `a ${A} b`;
+    window.getSelection()!.collapse(ed.firstChild, ed.textContent.length);
+    expect(chipifySessionRefs(ed, (id) => titles[id])).toBe(true);
+    expect(ed.querySelectorAll('.cz-sref--edit')).toHaveLength(1);
+    expect(readSegments(ed)).toEqual([{ t: 'text', text: `a 会话「修复登录」（sessionId: ${A}） b` }]);
+    expect(chipifySessionRefs(ed, (id) => titles[id])).toBe(false); // 已是芯片，不再重复
+    ed.remove();
+  });
+
+  it('芯片本身：标题 + 复制按钮，悬停完整 id', () => {
+    const el = createSessionChip(A, '修复登录');
+    expect(el.classList.contains('cz-chip')).toBe(true);
+    expect(el.contentEditable).toBe('false');
+    expect(el.title).toContain(A);
+    expect(el.querySelector('button.cz-sref__copy')).not.toBeNull();
+  });
+});

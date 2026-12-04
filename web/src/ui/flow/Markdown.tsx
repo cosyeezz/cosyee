@@ -13,8 +13,11 @@ import { FilePathLink } from '../files/FilePathLink';
 import { ImageThumbs, imageGroup, isImagePath } from '../files/ImageThumbs';
 import { SketchFence } from '../sketch/LazySketch';
 import { hideOpenSketch } from '../sketch/sketchEdits';
+import { remarkSessionRefs, sessionRefComponents } from './remarkSessionRefs';
 
 const remarkPlugins = [remarkGfm];
+/** 会话消息里本机已知会话的 id 显示成会话标识（预览浮窗里的 .md 文件不转换） */
+const flowRemarkPlugins = [remarkGfm, remarkSessionRefs];
 
 /**
  * 默认的 urlTransform 会把 `F:\a.md`、`file:///…` 这类「未知协议」的 href 清空：
@@ -397,6 +400,7 @@ function MdCodeBlock({ lang, text, children }: { lang?: string; text: string; ch
 }
 
 const components: Components = {
+  ...sessionRefComponents,
   pre({ children }) {
     // children 通常是一个 <code className="hljs language-xxx">
     const el = Array.isArray(children) ? children[0] : children;
@@ -462,7 +466,7 @@ export const Markdown = memo(function Markdown({ text, className, baseFile }: { 
   return (
     <div className={`cz-flow__md${className ? ' ' + className : ''}`}>
       <BaseFileContext.Provider value={baseFile}>
-        <ReactMarkdown remarkPlugins={remarkPlugins} rehypePlugins={rehypePlugins} components={components} urlTransform={urlTransform}>
+        <ReactMarkdown remarkPlugins={baseFile ? remarkPlugins : flowRemarkPlugins} rehypePlugins={rehypePlugins} components={components} urlTransform={urlTransform}>
           {hideOpenSketch(text)}
         </ReactMarkdown>
       </BaseFileContext.Provider>

@@ -139,7 +139,10 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
-/* 会话间消息来源的 sessionId：等宽小字，悬停 title 给完整值 */
+/* 会话间消息来源会话：会话标识（标题 + 复制按钮），窄时标题截断 */
+.cz-flow__peer-ref { min-width: 0; }
+.cz-flow__peer-ref .cz-sref__icon { display: none; } /* 行首已有来源图标 */
+/* 会话间消息来源的 sessionId（没有标题时）：等宽小字，悬停 title 给完整值 */
 .cz-flow__peer-sid {
   flex: none;
   font-family: var(--font-mono);

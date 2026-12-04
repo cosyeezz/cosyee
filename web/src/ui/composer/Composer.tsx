@@ -33,7 +33,9 @@ import { RewindPicker, type RewindTarget } from './RewindPicker';
 import { SlashMenu } from './SlashMenu';
 import { createChipElement, createPendingChip } from './chipElement';
 import { prepareUpload } from './compressImage';
-import { CHIP_CLASS, insertNodesAt, isEditorEmpty, isPendingChip, readSegments, relabelChips } from './editorDom';
+import { CHIP_CLASS, insertNodesAt, isEditorEmpty, isPendingChip, isSessionChip, readSegments, relabelChips } from './editorDom';
+import { chipifySessionRefs } from './sessionChip';
+import { useSessionTitleLookup } from '../flow/SessionRef';
 import { clearSessionDraft, DRAFT_DELAY_MS, readSessionDraft, writeSessionDraft } from './draft';
 import { applyTextEdit, charBeforeNode, getSelectionOffsets, highlightEditor, scanEditor, setEditorContent, setSelectionOffsets } from './mdEditorDom';
 import { computeDictationReplace, type DictationSpan } from './dictationRange';
@@ -220,6 +222,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   // 把会变的回调放进 ref，给 ChipPreview 传稳定引用，避免它反复请求
   const latest = useRef(props);
   latest.current = props;
+  // 本机已知会话 id → 标题：输入 / 粘贴完整 sessionId 后换成会话芯片
+  const sessionTitleOf = useSessionTitleLookup();
+  const sessionTitleRef = useRef(sessionTitleOf);
+  sessionTitleRef.current = sessionTitleOf;
   const previewInfo = useCallback((t: string) => latest.current.previewInfo(t), []);
   const previewRawUrl = useCallback((t: string) => latest.current.previewRawUrl(t), []);
   const closePreview = useCallback(() => setPreview(null), []);
@@ -330,7 +336,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const afterChange = useCallback((skipHighlight = false) => {
     const ed = editorRef.current;
     if (!ed) return;
-    if (skipHighlight !== true && !composing.current) highlightEditor(ed);
+    if (skipHighlight !== true && !composing.current) {
+      chipifySessionRefs(ed, sessionTitleRef.current);
+      highlightEditor(ed);
+    }
     relabelChips(ed);
     setEmpty(isEditorEmpty(ed));
     setPreview((p) => (p && p.isConnected ? p : null));
@@ -486,7 +495,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     const draft = readSessionDraft(sessionKey);
     ed.innerHTML = '';
     if (draft.text) ed.append(...textToNodes(draft.text));
-    if (!composing.current) highlightEditor(ed);
+    if (!composing.current) {
+      chipifySessionRefs(ed, sessionTitleRef.current);
+      highlightEditor(ed);
+    }
     relabelChips(ed);
     setEmpty(isEditorEmpty(ed));
     setPreview(null);
@@ -1089,7 +1101,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const onEditorClick = (e: React.MouseEvent<HTMLDivElement>) => {
     const chip = (e.target as Element).closest<HTMLElement>(`.${CHIP_CLASS}`);
     if (chip) {
-      if (isPendingChip(chip)) return; // 上传中的占位没有可预览的内容
+      if (isPendingChip(chip) || isSessionChip(chip)) return; // 上传中的占位、会话芯片没有可预览的内容
       setPreview((p) => (p === chip ? null : chip)); // 再点同一个标签关闭
       return;
     }

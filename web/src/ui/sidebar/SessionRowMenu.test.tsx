@@ -46,9 +46,9 @@ describe('rowAccountText', () => {
 });
 
 describe('sessionRowMenu', () => {
-  it('依次是置顶、切换账号、复制会话 ID、删除会话', () => {
+  it('依次是置顶、切换账号、复制标题、复制会话 ID、删除会话', () => {
     const es = sessionRowMenu({ ...base, s: S(), account: acct() });
-    expect(items(es).map((e) => e.key)).toEqual(['pin', 'account', 'copy-id', 'delete']);
+    expect(items(es).map((e) => e.key)).toEqual(['pin', 'account', 'copy-title', 'copy-id', 'delete']);
     expect(byKey(es, 'pin').label).toBe('置顶');
     expect(byKey(sessionRowMenu({ ...base, s: S({ pinned: 'manual' }) }), 'pin').label).toBe('取消置顶');
   });
@@ -56,20 +56,20 @@ describe('sessionRowMenu', () => {
   it('计划互链：转出的会话有「定位执行会话」，执行会话有「定位计划来源」（带计划工具行 id）', () => {
     const onLocate = vi.fn();
     const handed = sessionRowMenu({ ...base, onLocate, s: S({ plan: { status: 'handoff', handoffTo: 'exec-1', at: 1 } }) });
-    expect(items(handed).map((e) => e.key)).toEqual(['pin', 'plan:to', 'copy-id', 'delete']);
+    expect(items(handed).map((e) => e.key)).toEqual(['pin', 'plan:to', 'copy-title', 'copy-id', 'delete']);
     byKey(handed, 'plan:to').onSelect!();
     expect(onLocate).toHaveBeenLastCalledWith('exec-1');
     const exec = sessionRowMenu({ ...base, onLocate, s: S({ planFrom: { sessionId: 'src-1', toolUseId: 'toolu_x' } }) });
-    expect(items(exec).map((e) => e.key)).toEqual(['pin', 'plan:from', 'copy-id', 'delete']);
+    expect(items(exec).map((e) => e.key)).toEqual(['pin', 'plan:from', 'copy-title', 'copy-id', 'delete']);
     byKey(exec, 'plan:from').onSelect!();
     expect(onLocate).toHaveBeenLastCalledWith('src-1', 'toolu_x');
     // 计划不是转交 / 没传 onLocate 时都不出现
-    expect(items(sessionRowMenu({ ...base, onLocate, s: S({ plan: { status: 'approved', at: 1 } }) })).map((e) => e.key)).toEqual(['pin', 'copy-id', 'delete']);
-    expect(items(sessionRowMenu({ ...base, s: S({ planFrom: { sessionId: 'src-1' } }) })).map((e) => e.key)).toEqual(['pin', 'copy-id', 'delete']);
+    expect(items(sessionRowMenu({ ...base, onLocate, s: S({ plan: { status: 'approved', at: 1 } }) })).map((e) => e.key)).toEqual(['pin', 'copy-title', 'copy-id', 'delete']);
+    expect(items(sessionRowMenu({ ...base, s: S({ planFrom: { sessionId: 'src-1' } }) })).map((e) => e.key)).toEqual(['pin', 'copy-title', 'copy-id', 'delete']);
   });
 
   it('没有多账号时不出现切换账号', () => {
-    expect(items(sessionRowMenu({ ...base, s: S() })).map((e) => e.key)).toEqual(['pin', 'copy-id', 'delete']);
+    expect(items(sessionRowMenu({ ...base, s: S() })).map((e) => e.key)).toEqual(['pin', 'copy-title', 'copy-id', 'delete']);
   });
 
   it('切换账号子菜单：勾选当前账号，选别的账号回调 onPick，选当前账号不回调', () => {
@@ -122,6 +122,20 @@ describe('sessionRowMenu', () => {
     const del = byKey(sessionRowMenu({ ...base, s: S(), running: true }), 'delete');
     expect(del.disabled).toBe(true);
     expect(del.note).toBe('正在执行，不能删除');
+  });
+});
+
+describe('sessionRowMenu 复制标题', () => {
+  it('复制会话标题（去掉首尾空白）', async () => {
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    const item = byKey(sessionRowMenu({ ...base, s: S({ title: ' 修复登录 ' }) }), 'copy-title');
+    expect(item.label).toBe('复制标题');
+    item.onSelect?.();
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalledWith('修复登录'));
+  });
+  it('还没有标题的新会话不出现「复制标题」', () => {
+    expect(items(sessionRowMenu({ ...base, s: S({ title: '' }) })).map((e) => e.key)).toEqual(['pin', 'copy-id', 'delete']);
   });
 });
 

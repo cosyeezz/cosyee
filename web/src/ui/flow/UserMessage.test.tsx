@@ -529,8 +529,10 @@ describe('UserMessage 会话间消息', () => {
     const bubble = h.querySelector('.cz-flow__bubble')!;
     expect(bubble.classList.contains('cz-flow__bubble--peer')).toBe(true);
     const from = bubble.querySelector('.cz-flow__peer-from')!;
-    expect(from.textContent).toBe('会话「计划会话」· 本机aaaaaaaa');
-    expect(from.querySelector('.cz-flow__peer-sid')!.getAttribute('title')).toBe(SID);
+    // 来源会话是会话标识（标题 + 复制按钮，悬停完整 id）；不在本机会话列表里时用来源行里的标题
+    expect(from.textContent).toBe('计划会话· 本机');
+    expect(from.querySelector('.cz-sref')!.getAttribute('title')).toContain(SID);
+    expect(from.querySelector('.cz-flow__peer-sid')).toBeNull();
     expect(bubble.querySelector('strong')?.textContent).toBe('改用');
     expect(bubble.textContent).not.toContain('⟦会话间消息');
 

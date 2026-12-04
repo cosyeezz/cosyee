@@ -1,0 +1,80 @@
+/* 会话标识（SessionRef）：行内的「会话图标 + 标题 + 复制按钮」，外观接近附件标签但更轻，嵌在正文里不打断阅读。
+   复制按钮平时半透明，悬停整块或聚焦时变清楚；复制成功后对勾用 --ok。
+   输入框里的会话芯片（.cz-sref--edit）外框沿用 .cz-chip，这里只补标题截断与复制按钮。 */
+.cz-sref {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  max-width: 100%;
+  margin: 0 1px;
+  padding: 0 2px 0 5px;
+  vertical-align: bottom;
+  border: 1px solid var(--border);
+  border-radius: var(--r-xs);
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+  color: var(--text);
+  line-height: 1.45;
+  white-space: nowrap;
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+}
+.cz-sref:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+.cz-sref__icon {
+  flex: none;
+  color: var(--text-3);
+}
+.cz-sref__title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 500;
+}
+.cz-sref__copy {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-xs);
+  background: transparent;
+  color: var(--text-3);
+  opacity: 0.55;
+  cursor: pointer;
+  transition: opacity var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.cz-sref:hover .cz-sref__copy,
+.cz-sref--edit:hover .cz-sref__copy,
+.cz-sref__copy:focus-visible {
+  opacity: 1;
+}
+.cz-sref__copy:hover {
+  background: var(--bg-active);
+  color: var(--text);
+}
+.cz-sref__copy:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+.cz-sref__copy.is-copied {
+  opacity: 1;
+  color: var(--ok);
+}
+
+/* 输入框里的会话芯片：标题过长截断，右侧给复制按钮让出更窄的内边距 */
+span.cz-sref--edit {
+  max-width: 100%;
+  padding-right: 3px;
+}
+.cz-sref--edit .cz-sref__icon {
+  display: inline-flex;
+  color: var(--text-2);
+}
+.cz-sref--edit .cz-sref__title {
+  max-width: 16em;
+  white-space: nowrap;
+}
