@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { TranslateEvent, TranslateRoute } from '@cosyee/shared';
 import { QuotaMemory } from './delegate/quota.js';
 import { pickAccount, TranslateEngine, type TranslateCreateOptions, type TranslateRun, type TranslateRunner } from './translate/engine.js';
+import { AcpTranslatePools } from './translate/acpRunner.js';
 import { TranslateService } from './translate/service.js';
 import { TranslationStore } from './translate/store.js';
 
@@ -221,5 +222,54 @@ describe('翻译额度用尽换号（服务）', () => {
     expect(saved.map((e) => e.text)).toEqual(['译文-b']);
     expect(JSON.stringify(saved)).not.toContain('额度');
     engine.dispose();
+  });
+});
+
+// ---- ACP 运行器：预热探测没结束前不发 prompt（换号后新待命被立刻拿来重试时，并发会话会吞掉结果） ----
+describe('ACP 翻译运行器等预热', () => {
+  function fakePools(models: () => Promise<unknown>) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-tsw-'));
+    tmpDirs.push(dir);
+    const pools = new AcpTranslatePools({ bin: () => 'codebuddy', candidates: () => ['b'], accountFor: (_b, id) => ({ id, dir: null }), cwd: () => dir });
+    const calls: string[] = [];
+    const fakePool = {
+      hold: () => () => {},
+      models: () => models(),
+      prewarm: () => {},
+      forgetSession: () => {},
+      stopAccount: () => {},
+      run: async () => {
+        calls.push('run');
+        return { response: '译文' };
+      },
+    };
+    (pools as unknown as { pool: () => unknown }).pool = () => fakePool;
+    return { runner: pools.create(ROUTE), calls };
+  }
+
+  it('探测完成后才调用 pool.run；探测失败照常跑', async () => {
+    let finish!: () => void;
+    const { runner, calls } = fakePools(() => new Promise<void>((r) => (finish = r)));
+    const p = runner.run({ lang: 'zh', text: 'hi', signal: new AbortController().signal, onDelta: () => {} });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(calls).toEqual([]);
+    finish();
+    await expect(p).resolves.toMatchObject({ text: '译文' });
+    expect(calls).toEqual(['run']);
+    runner.dispose();
+
+    const bad = fakePools(() => Promise.reject(new Error('probe failed')));
+    await expect(bad.runner.run({ lang: 'zh', text: 'hi', signal: new AbortController().signal, onDelta: () => {} })).resolves.toMatchObject({ text: '译文' });
+    bad.runner.dispose();
+  });
+
+  it('等预热时取消：直接抛「已取消」，不发 prompt', async () => {
+    const { runner, calls } = fakePools(() => new Promise<void>(() => {}));
+    const ac = new AbortController();
+    const p = runner.run({ lang: 'zh', text: 'hi', signal: ac.signal, onDelta: () => {} });
+    ac.abort();
+    await expect(p).rejects.toThrow('已取消');
+    expect(calls).toEqual([]);
+    runner.dispose();
   });
 });
