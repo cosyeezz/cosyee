@@ -93,6 +93,14 @@ describe('TurnView 首行：进行中', () => {
     expect(v.host.querySelector('.cz-flow__answer')).toBeNull();
   });
 
+  it('进行中展开：正在写的 answer 也列在展开区末尾（不被拦掉）', () => {
+    const v = mount({ ...base, steps: toolSteps, answer: '你说得对：手动的 skill 模型看不到\n细节' });
+    v.click();
+    const notes = v.steps()!.querySelectorAll('.cz-flow__note');
+    expect(notes[notes.length - 1]!.textContent).toContain('细节');
+    expect(v.host.querySelector('.cz-flow__answer')).toBeNull();
+  });
+
   it('回合结束：交付文字出现在下方', () => {
     const v = mount({ ...base, status: 'done', answer: '最终结论如下\n细节', endedAt: base.startedAt + 1000 });
     expect(v.answer()).toContain('细节');

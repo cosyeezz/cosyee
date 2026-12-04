@@ -166,6 +166,7 @@ export const TurnView = memo(function TurnView({ turn, dividers = NO_DIVIDERS, o
 
   // 交付文字：执行中为空，回合结束才出现（见 getLiveText）
   const delivered = getLiveText(turn, open);
+  const streamingText = turn.answer.trim() ? turn.answer : '';
   const compacts = dividers.reduce((n, d) => (d.item.kind === 'compact' ? n + 1 : n), 0);
 
   return (
@@ -181,6 +182,8 @@ export const TurnView = memo(function TurnView({ turn, dividers = NO_DIVIDERS, o
             </Fragment>
           ))}
           {dividers.map((d) => (d.at >= turn.steps.length ? <FlowDivider key={d.item.key} item={d.item} /> : null))}
+          {/* 执行中正在写的那段文字还在 answer 里（后面跟了工具才会并入 steps），状态行已在显示它，展开区也要列出 */}
+          {active && streamingText && <StepView step={{ kind: 'text', text: streamingText }} turnActive />}
         </div>
       ) : (
         dividers.map((d) => (d.item.kind === 'compact' ? null : <FlowDivider key={d.item.key} item={d.item} />))
