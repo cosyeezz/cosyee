@@ -2,7 +2,10 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
   isTranslateLang,
+  type CachePoint,
   resolveTargetLang,
+  type LedgerAccountKind,
+  type LedgerBackend,
   type ReplySource,
   type TranslateConfig,
   type TranslateEvent,
@@ -11,9 +14,10 @@ import {
   type TranslateState,
   type TranslationMap,
 } from '@cosyee/shared';
+import { recordTranslateUsage } from '../ledger/collect/translate.js';
 import { isSafeId } from '../paths.js';
 import { sanitizeTranslateConfig } from '../workspaces.js';
-import type { TranslateEngine, TranslateRunner, TranslateRunnerFactory } from './engine.js';
+import type { TranslateEngine, TranslateRunner, TranslateRunnerFactory, TranslateUsageMeta } from './engine.js';
 import { TRANSLATE_SOURCE_MAX, type TranslationStore } from './store.js';
 
 export const NO_ROUTE_MESSAGE = '还没选择翻译子代理，请在右侧「全局设置 → 翻译」里选择';
@@ -25,10 +29,13 @@ export interface TranslateConfigStore {
 
 export interface TranslateServiceOptions {
   engine: Pick<TranslateEngine, 'state' | 'applyConfig' | 'translate' | 'dispose'>;
-  store: Pick<TranslationStore, 'read' | 'upsert' | 'remove' | 'delete'>;
+  store: Pick<TranslationStore, 'read' | 'upsert' | 'remove' | 'delete' | 'appendUsage'>;
   config: TranslateConfigStore;
   /** 请求带了 cwd 时校验会话存在；不传 = 不校验 */
   sessionExists?: (sessionId: string, cwd: string) => Promise<boolean>;
+  /** 解析 pi / codex 等账号的计费类型（运行器没给 accountKind 时用）；不传或未覆盖的后端按固定规则 */
+  accountKind?: (backend: LedgerBackend, accountId: string) => LedgerAccountKind | null | undefined;
+  now?: () => number;
   log?: (msg: string) => void;
 }
 
@@ -46,6 +53,13 @@ function parseSource(v: unknown): ReplySource {
     ...(typeof o.prefix === 'string' && o.prefix ? { prefix: o.prefix } : {}),
     ...(typeof o.suffix === 'string' && o.suffix ? { suffix: o.suffix } : {}),
   };
+}
+
+/** 翻译用量的账号计费类型：agy / codebuddy 订阅，dsh 按量，kirocli 走 Kiro 月额度，其余由 resolver 决定 */
+function fallbackKind(backend: LedgerBackend): LedgerAccountKind {
+  if (backend === 'dsh' || backend === 'pi') return 'api';
+  if (backend === 'kirocli') return 'kiro';
+  return 'subscription';
 }
 
 export class TranslateService {
@@ -134,7 +148,27 @@ export class TranslateService {
     const model = this.o.engine.state().modelLabel;
     write({ type: 'start', lang, ...(model ? { model } : {}) });
     try {
-      const out = await this.o.engine.translate({ lang, text, signal: ac.signal, onDelta: (d) => write({ type: 'delta', text: d }) });
+      // 用量逐点即时记（账本 + 会话 sidecar）：取消 / 出错前已产生的也算
+      const onUsage = (point: CachePoint, meta: TranslateUsageMeta): void => {
+        try {
+          const account = meta.account || 'default';
+          let kind = meta.accountKind;
+          if (!kind) {
+            try {
+              kind = this.o.accountKind?.(meta.backend, account) ?? undefined;
+            } catch { /* 用兜底 */ }
+          }
+          recordTranslateUsage(point, {
+            backend: meta.backend,
+            account,
+            accountKind: kind ?? fallbackKind(meta.backend),
+            session: sessionId,
+            at: point.at ?? (this.o.now ?? Date.now)(),
+          });
+          this.o.store.appendUsage(sessionId, point.at === undefined ? { ...point, at: (this.o.now ?? Date.now)() } : point);
+        } catch { /* 用量只为记账，不影响翻译 */ }
+      };
+      const out = await this.o.engine.translate({ lang, text, signal: ac.signal, onDelta: (d) => write({ type: 'delta', text: d }), onUsage });
       if (ac.signal.aborted) return;
       const result = out.text.replace(/\s+$/, '');
       if (!result.trim()) return fail('翻译结果为空');

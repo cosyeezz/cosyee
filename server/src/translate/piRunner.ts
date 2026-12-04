@@ -1,12 +1,14 @@
 // Pi 翻译运行器：预启动一个单次待命的 `pi --mode rpc` 进程（不存会话、无工具 / skill / 扩展 / MCP / 上下文文件、思考关），
 // 起好后用 get_state 确认就绪；请求到来时发一条 prompt，流式转发 text_delta，结束（agent_settled）后进程即弃。
 import { spawn as nodeSpawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import type { TranslateRoute } from '@cosyee/shared';
 import { ensurePiAgentDir, piAccountEnv } from '../accounts/pi-env.js';
 import { piSpawnSpec, type PiInfo } from '../delegate/pi.js';
 import type { PiAccountRef } from '../delegate/piBackend.js';
 import { PiRpcProcess } from '../delegate/piRpc.js';
+import { PiUsageAdapter } from '../delegate/usage/piUsage.js';
 import type { TranslateRun, TranslateRunResult, TranslateRunner } from './engine.js';
 import { translateSystemPromptHot, translateUserMessage } from './prompt.js';
 
@@ -85,6 +87,7 @@ export function createPiRunner(deps: PiTranslateDeps, route: TranslateRoute): Tr
       let model: string | undefined = modelLabel;
       let errMsg = '';
       let settled = false;
+      const usage = r.onUsage ? new PiUsageAdapter({ sessionId: `translate-${randomUUID()}`, model: route.model }) : null;
       const done = (fn: () => void): void => {
         if (settled) return;
         settled = true;
@@ -117,6 +120,11 @@ export function createPiRunner(deps: PiTranslateDeps, route: TranslateRoute): Tr
         if (ev.type === 'message_end') {
           const m = isObj(ev.message) ? ev.message : null;
           if (!m || m.role !== 'assistant') return;
+          if (usage) {
+            try {
+              for (const pt of usage.push(ev)) r.onUsage?.(pt, { backend: 'pi', account: account.id });
+            } catch { /* 用量只为记账 */ }
+          }
           if (str(m.model)) model = str(m.model);
           if (str(m.stopReason) === 'error') errMsg = str(m.errorMessage) || 'Pi 翻译失败';
           if (!streamed && Array.isArray(m.content)) {

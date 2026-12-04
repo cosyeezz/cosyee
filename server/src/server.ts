@@ -450,6 +450,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const translationStore = new TranslationStore(dots.stateDir);
   sessions.setFlags({
     translationsOf: (id) => translationStore.read(id),
+    translateUsageOf: (id) => translationStore.readUsage(id),
     isDeleted: (id) => trash.isDeleted(id),
     pinKind: (id) => pins.kind(id),
     configOf: (id) => store.state.sessionConfigs[id] ?? null,
@@ -757,6 +758,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     store: translationStore,
     config: store,
     sessionExists: async (id, cwd) => !!(await sessions.locate(id, cwd)),
+    accountKind: (backend, id) => (backend === 'codex' ? codexAccounts?.accountKind(id) : backend === 'pi' ? piAccounts?.accountKind(id) : undefined),
   });
   const rebuild = new RebuildOrchestrator({
     sourceRepo,

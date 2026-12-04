@@ -3,7 +3,7 @@
 // 翻译 flavor 在委派 flavor 的基础上：去掉委派角色说明注入、能关的工具都关掉、拒绝一切权限请求、思考强度取最低。
 import fs from 'node:fs';
 import path from 'node:path';
-import type { DelegateEffort, TranslateRoute } from '@cosyee/shared';
+import type { CachePoint, DelegateEffort, TranslateRoute } from '@cosyee/shared';
 import { agyAccountArgs, agyGeminiDir } from '../accounts/agy-env.js';
 import { type AcpAccountRef, type AcpFlavor, AcpPool, type AcpPoolBaseOptions } from '../delegate/acpPool.js';
 import { agyAcpFlavor } from '../delegate/agyAcp.js';
@@ -173,6 +173,7 @@ export class AcpTranslatePools {
           signal: r.signal,
           onSession: (s) => (sid = s),
           onModel: (m) => (model = m.model),
+          ...(r.onUsage ? { onUsage: (pt: CachePoint) => r.onUsage?.(pt, { backend, account: account.id }) } : {}),
           onUpdate: (u) => {
             if (u?.sessionUpdate !== 'agent_message_chunk') return;
             const t = u.content?.type === 'text' && typeof u.content.text === 'string' ? u.content.text : '';

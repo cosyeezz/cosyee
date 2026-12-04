@@ -562,12 +562,12 @@ export class Manager {
   private readonly getPendingRemoteTask?: (conversationId: string) => { peer: string; sessionId: string | null } | null;
   private peerTurnListener: PeerTurnListener | null = null;
   private peerSessions = new Set<string>();
-  private readonly plans?: PlanStore;
-  /** 各会话上次 emitPrompts 见过的 plan prompt id 集合（用于 diff 判 pending / dropped；服务重启后首次 emit 不判消失） */
   /** 会话间消息（session_send）发送入口，由 server 装配后注入（Runner 的 session_send 工具回调用） */
   private sessionSender: ((fromId: string, args: Record<string, unknown>) => Promise<{ ok: true; msgId: string } | { ok: false; error: string }>) | null = null;
   /** 本进程已投递过的会话间消息 id（崩溃重分发 / 临时失败重试时防重复轮次） */
   private deliveredSessionMsgs = new Set<string>();
+  private readonly plans?: PlanStore;
+  /** 各会话上次 emitPrompts 见过的 plan prompt id 集合（用于 diff 判 pending / dropped；服务重启后首次 emit 不判消失） */
   private lastPlanIds = new Map<string, Set<string>>();
   /** 刚执行过 planHandoff 的原会话：随后收到的中断回合结束跳过蓝点 */
   private handoffQuiet = new Set<string>();
@@ -1624,8 +1624,6 @@ export class Manager {
     this.peerTurnListener = fn;
   }
 
-  private isPeerSession(id: string): boolean {
-    return this.peerSessions.has(id) || Boolean(this.peers?.get?.(id));
   /** 注入会话间消息发送入口（session_send 工具） */
   setSessionSender(fn: ((fromId: string, args: Record<string, unknown>) => Promise<{ ok: true; msgId: string } | { ok: false; error: string }>) | null): void {
     this.sessionSender = fn;
@@ -1667,6 +1665,8 @@ export class Manager {
     return 'ok';
   }
 
+  private isPeerSession(id: string): boolean {
+    return this.peerSessions.has(id) || Boolean(this.peers?.get?.(id));
   }
 
   private notifyPeerTurnEnd(id: string, info?: TurnEndInfo): void {
@@ -2683,6 +2683,8 @@ export class Manager {
       ...(this.rtkBin ? { rtkBin: this.rtkBin } : {}),
       ...(this.cavemanPrompt ? { cavemanPrompt: this.cavemanPrompt } : {}),
       peerPrompt: () => this.peerPromptOf(id),
+      sessionSend: (fromId, args) =>
+        this.sessionSender ? this.sessionSender(fromId, args) : Promise.resolve({ ok: false as const, error: '会话间消息暂不可用' }),
       ...(this.evolve ? { evolve: this.evolve } : {}),
       ...(this.queueStore ? { queueStore: this.queueStore } : {}),
       ...(this.promptStore ? { promptStore: this.promptStore } : {}),
@@ -2708,8 +2710,6 @@ export class Manager {
             this.initSkills.set(id, list);
             this.initSkillsByCwd.set(cwd, list);
             this.reapplySkillModesAfterInit(id, cwd);
-      sessionSend: (fromId, args) =>
-        this.sessionSender ? this.sessionSender(fromId, args) : Promise.resolve({ ok: false as const, error: '会话间消息暂不可用' }),
           }
           if (ev?.type === 'system' && ev.subtype === 'init' && Array.isArray(ev.slash_commands)) {
             const list = ev.slash_commands.filter((x): x is string => typeof x === 'string');

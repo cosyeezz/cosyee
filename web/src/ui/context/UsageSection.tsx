@@ -77,6 +77,7 @@ const SIBLING_PALETTE = [
   'var(--cz-ctx-dsh)',
   'var(--cz-ctx-mcp-instr)',
   'var(--cz-ctx-kirocli)',
+  'var(--cz-ctx-translate)',
 ];
 
 function assignColors(items: readonly UsageNode[]): string[] {
@@ -313,7 +314,7 @@ function DrillRow({
       <>
         {topContent}
         <span className="cz-ctx__usage-info">
-          {node.source && <BrandIcon kind={sourceBrand(node.source)} size={12} />}
+          {node.source && sourceBrand(node.source) && <BrandIcon kind={sourceBrand(node.source)!} size={12} />}
           {modelText && (
             <span className="cz-ctx__usage-model" title={rawModel !== modelText ? rawModel : undefined}>
               {modelText}

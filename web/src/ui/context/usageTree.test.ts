@@ -308,3 +308,23 @@ describe('computeUsageTree 合并服务端活动汇总', () => {
     expect(all.find((n) => n.key === 'run:tu-new')).toMatchObject({ noUsage: true, run: { turnIdx: 2 } });
   });
 });
+
+describe('选中翻译', () => {
+  it('服务端的 source=translate 记录作为独立来源「翻译」，与原生 / Codex 同级，token 与花费都计入', () => {
+    const base = fixture();
+    const t1 = pt({ id: 't1', input: 800, read: 4000, output: 600, model: H55 });
+    const t2 = pt({ id: 't2', input: 300, output: 200, model: H55 });
+    const tr = mkSub('translate', [t1, t2], { agentType: '翻译', source: 'translate' });
+    const r = computeUsageTree({ ...base, subs: [...base.subs, tr] });
+    expectAdditive(r.total);
+    const src = r.subs.children.find((n) => n.key === 'src:translate')!;
+    expect(src).toMatchObject({ label: '翻译', color: 'var(--cz-ctx-translate)', source: 'translate', count: 1 });
+    expect(src.tokens).toMatchObject({ requests: 2, input: 1100, read: 4000, output: 800 });
+    expect(src.cost).toBeCloseTo(costTotal(priceOf(t1)) + costTotal(priceOf(t2)), 9);
+    expect(src.cost).toBeCloseTo(r.cost.bySource.translate, 9);
+    // 来源下只有一个类型：直接挂调用节点，没有 toolUseId（不能打开浮层）
+    expect(src.children).toHaveLength(1);
+    expect(src.children[0]!.run).toMatchObject({ toolUseId: null, title: '翻译', agentType: '翻译' });
+    expect(r.subs.children.map((n) => n.key).sort()).toEqual(['src:codex', 'src:native', 'src:translate']);
+  });
+});

@@ -1,6 +1,13 @@
 // 翻译引擎管理器：按全局翻译设置保持一个待命的翻译运行器（claude / pi 是预启动的单次进程，用完换新的），
 // 请求到来时直接占用待命运行器；占用中再来请求就另起临时运行器，互不串流。
-import { DEFAULT_TRANSLATE_CONFIG, copyTranslateConfig, type TranslateConfig, type TranslateLang, type TranslateEngineStatus, type TranslateRoute, type TranslateState } from '@cosyee/shared';
+import { DEFAULT_TRANSLATE_CONFIG, copyTranslateConfig, type CachePoint, type LedgerAccountKind, type LedgerBackend, type TranslateConfig, type TranslateLang, type TranslateEngineStatus, type TranslateRoute, type TranslateState } from '@cosyee/shared';
+
+/** 用量点所属的后端与账号（运行器知道时给出；账号类型缺省由服务层按后端 / 账号解析） */
+export interface TranslateUsageMeta {
+  backend: LedgerBackend;
+  account?: string;
+  accountKind?: LedgerAccountKind;
+}
 
 export interface TranslateRun {
   /** 目标语言 */
@@ -9,6 +16,8 @@ export interface TranslateRun {
   text: string;
   signal: AbortSignal;
   onDelta: (text: string) => void;
+  /** 模型每上报一个用量点就回调（同 id 的点可能多次到达，后到的覆盖先到的）；取消 / 出错前已产生的用量也经此回调 */
+  onUsage?: (point: CachePoint, meta: TranslateUsageMeta) => void;
 }
 
 export interface TranslateRunResult {
@@ -200,7 +209,7 @@ export class TranslateEngine {
   }
 
   /** 执行一次翻译（全新上下文）。取消通过 signal；失败抛 Error */
-  async translate(req: { lang: TranslateLang; text: string; signal: AbortSignal; onDelta: (t: string) => void }): Promise<TranslateOutcome> {
+  async translate(req: Pick<TranslateRun, 'lang' | 'text' | 'signal' | 'onDelta' | 'onUsage'>): Promise<TranslateOutcome> {
     const route = this.config.route;
     if (!route) throw new Error('还没选择翻译子代理，请在右侧「全局设置 → 翻译」里选择');
     if (this.disposed) throw new Error('翻译服务已关闭');
@@ -240,6 +249,7 @@ export class TranslateEngine {
           }
           req.onDelta(d);
         },
+        ...(req.onUsage ? { onUsage: req.onUsage } : {}),
       });
       return { ...out, firstDeltaMs: first, totalMs: this.now() - t0 };
     } finally {

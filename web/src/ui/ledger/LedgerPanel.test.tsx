@@ -122,6 +122,7 @@ describe('ledger/format', () => {
       native: '原生子代理',
       delegate: '委派',
       internal: '内部调用',
+      translate: '翻译',
     });
   });
 

@@ -9,11 +9,16 @@ import {
 
 import type { BrandKind } from '../icons/BrandIcon';
 
-export type CostSource = 'main' | 'native' | 'claude' | 'codex' | 'agy' | 'codebuddy' | 'dsh' | 'pi' | 'kirocli';
+export type CostSource = 'main' | 'native' | 'claude' | 'codex' | 'agy' | 'codebuddy' | 'dsh' | 'pi' | 'kirocli' | 'translate';
 export type SubagentCostSource = Exclude<CostSource, 'main'>;
+/** 子代理运行（SubagentRun）的来源：不含选中翻译（翻译只来自服务端汇总，没有对应的运行） */
+export type RunCostSource = Exclude<SubagentCostSource, 'translate'>;
 
-/** 子代理来源对应的品牌图标 */
-export function sourceBrand(source: SubagentCostSource): BrandKind {
+/** 子代理来源对应的品牌图标；选中翻译没有品牌图标，返回 null */
+export function sourceBrand(source: RunCostSource): BrandKind;
+export function sourceBrand(source: SubagentCostSource): BrandKind | null;
+export function sourceBrand(source: SubagentCostSource): BrandKind | null {
+  if (source === 'translate') return null;
   if (source === 'native' || source === 'claude') return 'claude';
   if (source === 'kirocli') return 'kiro';
   return source;
@@ -142,11 +147,11 @@ const usageOf = (p: CachePoint, fallbackModel?: string) => ({
 
 const emptyTurn = (turn: number): TurnCost => ({ turn, main: ZERO_COST, sub: ZERO_COST, requests: 0, subRuns: 0 });
 
-const emptyBySource = (): Record<CostSource, number> => ({ main: 0, native: 0, claude: 0, codex: 0, agy: 0, codebuddy: 0, dsh: 0, pi: 0, kirocli: 0 });
+const emptyBySource = (): Record<CostSource, number> => ({ main: 0, native: 0, claude: 0, codex: 0, agy: 0, codebuddy: 0, dsh: 0, pi: 0, kirocli: 0, translate: 0 });
 
 const emptyBySourceParts = (): Record<CostSource, CostParts> => ({
   main: ZERO_COST, native: ZERO_COST, claude: ZERO_COST, codex: ZERO_COST, agy: ZERO_COST,
-  codebuddy: ZERO_COST, dsh: ZERO_COST, pi: ZERO_COST, kirocli: ZERO_COST,
+  codebuddy: ZERO_COST, dsh: ZERO_COST, pi: ZERO_COST, kirocli: ZERO_COST, translate: ZERO_COST,
 });
 
 /** 按 credits 计量的点（Kiro CLI）：没有 token，不按价格表定价 */
@@ -157,7 +162,7 @@ const creditsOf = (p: CachePoint): number => (typeof p.credits === 'number' && p
  * 服务端上报的实际路线 → 带 credits 的点（只有 Kiro CLI 有）→ 当前设置里的路线 → 模型名 → claude。
  * 设置排在 credits 之后：设置可能在运行后改过；排在模型名之前：pi / dsh 等后端也会跑 gemini / gpt 模型。
  */
-export function inferRunSource(run: SubagentRun, cfg?: SubagentConfig | null): SubagentCostSource {
+export function inferRunSource(run: SubagentRun, cfg?: SubagentConfig | null): RunCostSource {
   if (run.delegate !== true) return 'native';
   if (run.route?.backend) return run.route.backend === 'remote' ? 'claude' : run.route.backend;
   if (run.cache?.some((p) => creditsOf(p) > 0)) return 'kirocli';
@@ -185,7 +190,8 @@ function isSubSourceSubscription(
 ): boolean {
   const configured = (agentType ? inp.subagents?.delegate.agents?.[agentType] : undefined) ?? inp.subagents?.delegate.default;
   if (src === 'agy' || src === 'codex' || src === 'codebuddy' || src === 'kirocli') return true;
-  if (src === 'native') return inp.billing === 'subscription';
+  // 选中翻译没有按账号的计费信息：跟随会话主账号的计费，避免凭空把整体判成混合计费
+  if (src === 'native' || src === 'translate') return inp.billing === 'subscription';
   if (src === 'pi') {
     // Pi：订阅登录按订阅计，API Key / 自定义接口按量计
     const opt = actual?.backend === 'pi'
@@ -465,7 +471,7 @@ export function sessionCost(inp: CostInput): SessionCost {
         hasNonSubBilling = true;
       }
     }
-    for (const src of ['native', 'claude', 'codex', 'agy', 'codebuddy', 'dsh', 'pi', 'kirocli'] as const) {
+    for (const src of ['native', 'claude', 'codex', 'agy', 'codebuddy', 'dsh', 'pi', 'kirocli', 'translate'] as const) {
       if (bySource[src] <= 0) continue;
       const flag = subBillBySource[src];
       if (flag?.sub) {
@@ -539,4 +545,5 @@ export const COST_SOURCES: { key: CostSource; label: string; color: string }[] =
   { key: 'dsh', label: 'DeepSeek', color: 'var(--cz-ctx-dsh)' },
   { key: 'pi', label: 'Pi', color: 'var(--cz-ctx-mcp-instr)' },
   { key: 'kirocli', label: 'Kiro CLI', color: 'var(--cz-ctx-kirocli)' },
+  { key: 'translate', label: '翻译', color: 'var(--cz-ctx-translate)' },
 ];

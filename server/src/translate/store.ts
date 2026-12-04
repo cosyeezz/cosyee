@@ -1,8 +1,9 @@
 // 选中翻译的译文按会话落盘：<stateDir>/translations/<sessionId>.json（内容为 TranslationMap），同步原子写。
+// 翻译的 token 用量按会话追加：<stateDir>/translations/<sessionId>.usage.jsonl（每行一个 CachePoint，同 id 读取时合并）。
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { isTranslateLang, type ReplySource, type TranslateLang, type TranslationEntry, type TranslationMap } from '@cosyee/shared';
+import { isTranslateLang, pushCachePoint, type CachePoint, type ReplySource, type TranslateLang, type TranslationEntry, type TranslationMap } from '@cosyee/shared';
 import { isSafeId } from '../paths.js';
 import { writeJsonAtomicSync } from '../state.js';
 
@@ -79,6 +80,43 @@ export class TranslationStore {
     return path.join(this.dir, `${sessionId}.json`);
   }
 
+  usagePath(sessionId: string): string {
+    if (!isSafeId(sessionId)) throw new Error(`非法的 sessionId: ${sessionId}`);
+    return path.join(this.dir, `${sessionId}.usage.jsonl`);
+  }
+
+  /** 追加一个用量点（取消 / 出错时已产生的用量也要记，所以逐点即时写）；写失败静默 */
+  appendUsage(sessionId: string, point: CachePoint): void {
+    if (!isSafeId(sessionId) || !point.id) return;
+    try {
+      fs.mkdirSync(this.dir, { recursive: true });
+      fs.appendFileSync(this.usagePath(sessionId), `${JSON.stringify(point)}\n`, 'utf8');
+    } catch { /* 用量只为展示 */ }
+  }
+
+  /** 读取会话的全部翻译用量点（同 id 合并，输出取较大值） */
+  readUsage(sessionId: string): CachePoint[] {
+    if (!isSafeId(sessionId)) return [];
+    let raw: string;
+    try {
+      raw = fs.readFileSync(this.usagePath(sessionId), 'utf8');
+    } catch {
+      return [];
+    }
+    const points: CachePoint[] = [];
+    for (const line of raw.split('\n')) {
+      if (!line) continue;
+      try {
+        const p = JSON.parse(line) as unknown;
+        if (!p || typeof p !== 'object' || Array.isArray(p)) continue;
+        const o = p as CachePoint;
+        if (typeof o.id !== 'string' || !o.id) continue;
+        pushCachePoint(points, o);
+      } catch { /* 跳过坏行 */ }
+    }
+    return points;
+  }
+
   read(sessionId: string): TranslationMap {
     if (!isSafeId(sessionId)) return {};
     try {
@@ -144,6 +182,7 @@ export class TranslationStore {
   delete(sessionId: string): void {
     if (!isSafeId(sessionId)) return;
     this.removeFile(this.filePath(sessionId));
+    this.removeFile(this.usagePath(sessionId));
   }
 
   private removeFile(file: string): void {

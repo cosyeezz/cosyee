@@ -3,11 +3,12 @@
 import { spawn as nodeSpawn } from 'node:child_process';
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import type { TranslateRoute } from '@cosyee/shared';
+import type { LedgerAccountKind, TranslateRoute } from '@cosyee/shared';
 import { readApiConfig } from '../accounts/api-config.js';
 import { apiFlagEnv, claudeEnv, credStorageDirFor, killTree, removePrivateSettings, spawnSpec, writePrivateSettings } from '../claude/bin.js';
 import { formatSpawnCmd, recordChild } from '../childRegistry.js';
 import { kiroModelCheck } from '../delegate/claudeBackend.js';
+import { ClaudeUsageAdapter } from '../delegate/usage/claudeUsage.js';
 import { LineSplitter, parseLine } from '../transcript.js';
 import type { TranslateRun, TranslateRunResult, TranslateRunner } from './engine.js';
 import { translateSystemPromptHot, translateUserMessage } from './prompt.js';
@@ -59,6 +60,7 @@ export function createClaudeRunner(deps: ClaudeTranslateDeps, route: TranslateRo
   const account = deps.prepare(accountId);
   if (!account) throw new Error('翻译用的 Claude 账号不存在，请重新选择');
   const apiCfg = readApiConfig(account.mainDir);
+  const accountKind: LedgerAccountKind = apiCfg?.kiro ? 'kiro' : apiCfg ? 'api' : 'subscription';
   let model = route.model;
   if (apiCfg?.kiro) {
     const check = kiroModelCheck(apiCfg.models, { model: route.model, effort: null });
@@ -169,6 +171,8 @@ export function createClaudeRunner(deps: ClaudeTranslateDeps, route: TranslateRo
       let streamed = '';
       let modelName: string | undefined;
       let settled = false;
+      // 用量：逐帧喂给委派同款适配器；取消 / 出错前已到的点照样上报
+      const usage = r.onUsage ? new ClaudeUsageAdapter() : null;
       const done = (fn: () => void): void => {
         if (settled) return;
         settled = true;
@@ -184,6 +188,11 @@ export function createClaudeRunner(deps: ClaudeTranslateDeps, route: TranslateRo
       r.signal.addEventListener('abort', onAbort, { once: true });
       onExit = (reason) => done(() => reject(new Error(reason)));
       onLine = (msg) => {
+        if (usage) {
+          try {
+            for (const pt of usage.push(msg)) r.onUsage?.(pt, { backend: 'claude', account: accountId, accountKind });
+          } catch { /* 用量只为记账 */ }
+        }
         if (msg.type === 'system' && typeof msg.model === 'string') modelName = msg.model;
         if (msg.type === 'stream_event') {
           const ev = msg.event;

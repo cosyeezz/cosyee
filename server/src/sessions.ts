@@ -299,6 +299,8 @@ export interface SessionFlags {
   delegateEntries?(id: string, toolUseId: string): Promise<Json[] | null>;
   /** 委派子代理的逐次用量记录（按会话 id 列出）；没有返回空数组 */
   delegateUsages?(id: string): Promise<DelegateUsageRecord[]>;
+  /** 选中翻译产生的逐次用量（单会话 sidecar，已按 point.id 合并）；没有返回空数组 */
+  translateUsageOf?(id: string): CachePoint[];
   /** 会话实际使用的账号 id（两种模式均返回；未启用多账号时返回 null / 不提供） */
   accountOf?(id: string): string | null;
   /** 会话单独指定的账号覆盖类型（pin / once / null） */
@@ -897,6 +899,21 @@ export class Sessions {
     return out;
   }
 
+  /** 沿分支链收集选中翻译的用量点（同 point.id 当前会话优先；翻译的点 id 是后端消息 id，跨会话不重复，去重只是保险） */
+  private collectTranslateUsage(chain: string[]): CachePoint[] {
+    if (!this.flags?.translateUsageOf) return [];
+    const out: CachePoint[] = [];
+    const seen = new Set<string>();
+    for (const sid of chain) {
+      for (const p of this.flags.translateUsageOf(sid)) {
+        if (seen.has(p.id)) continue;
+        seen.add(p.id);
+        out.push(p);
+      }
+    }
+    return out;
+  }
+
   /** 主会话完整 token 用量：按 mtimeMs + size 缓存，并发请求合并成一次流式读取 */
   private async mainUsage(file: string): Promise<TokenUsageSide> {
     let st: fs.Stats;
@@ -947,6 +964,7 @@ export class Sessions {
     const subPoints: CachePoint[] = [];
     for (const pts of nativePointLists) subPoints.push(...pts);
     for (const rec of delegateRecs) subPoints.push(...rec.points);
+    subPoints.push(...this.collectTranslateUsage(chain));
 
     return {
       main,
@@ -990,7 +1008,27 @@ export class Sessions {
       };
     });
 
-    return [...nativeCosts, ...delegateCosts];
+    // 3) 选中翻译：整个会话（含分支链）合成一条，source = translate
+    const translatePoints = this.collectTranslateUsage(chain);
+    const translateCosts: SubagentCost[] = [];
+    if (translatePoints.length > 0) {
+      const { cost, uncached, unpriced, models, credits, creditPoints } = this.pricePoints(translatePoints, table);
+      translateCosts.push({
+        agentId: 'translate',
+        toolUseId: null,
+        agentType: '翻译',
+        source: 'translate',
+        requests: translatePoints.length - creditPoints,
+        cost,
+        uncached,
+        unpriced,
+        models,
+        ...(credits > 0 ? { credits } : {}),
+        points: translatePoints,
+      });
+    }
+
+    return [...nativeCosts, ...delegateCosts, ...translateCosts];
   }
 
   private pricePoints(points: readonly CachePoint[], table: PriceTable): {

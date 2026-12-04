@@ -2,7 +2,7 @@
 // 固定 cwd 预热并 hold；每次翻译开一个新线程，developerInstructions 直接是翻译提示（不套委派角色说明），
 // 强度取 low（模型不支持时落到其默认档）；用完关闭线程。app-server 仍会注册自带的 shell / 补丁等工具，无法全部关掉。
 import fs from 'node:fs';
-import type { TranslateRoute } from '@cosyee/shared';
+import type { CachePoint, TranslateRoute } from '@cosyee/shared';
 import type { BackendResult, BackendRunOptions } from '../delegate/backend.js';
 import type { TranslateRun, TranslateRunResult, TranslateRunner } from './engine.js';
 import { translateSystemPromptHot, translateUserMessage } from './prompt.js';
@@ -54,6 +54,7 @@ export function createCodexRunner(deps: CodexTranslateDeps, route: TranslateRout
           if (a) acc = a;
         },
         onModel: (m) => (model = m.model),
+        ...(r.onUsage ? { onUsage: (pt: CachePoint) => r.onUsage?.(pt, { backend: 'codex', account: acc }) } : {}),
         onUpdate: (u) => {
           if (u?.sessionUpdate !== 'agent_message_chunk') return;
           const t = u.content?.type === 'text' && typeof u.content.text === 'string' ? u.content.text : '';

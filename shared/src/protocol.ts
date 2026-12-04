@@ -1496,8 +1496,8 @@ export interface SubagentCost {
   toolUseId: string | null;
   /** meta 里的 agentType，如 general-purpose / web-fetch；压缩等内部任务可能没有 */
   agentType?: string;
-  /** 来源后端：native = 原生 Claude 子代理；其余为委派后端 */
-  source?: 'native' | 'claude' | 'codex' | 'agy' | 'codebuddy' | 'dsh' | 'pi' | 'kirocli';
+  /** 来源后端：native = 原生 Claude 子代理；translate = 选中翻译；其余为委派后端 */
+  source?: 'native' | 'claude' | 'codex' | 'agy' | 'codebuddy' | 'dsh' | 'pi' | 'kirocli' | 'translate';
   /** 有 usage 的请求数 */
   requests: number;
   /** 能定价的请求的花费 */

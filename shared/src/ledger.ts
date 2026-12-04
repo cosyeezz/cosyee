@@ -12,8 +12,8 @@ export type LedgerBackend = 'claude' | 'codex' | 'agy' | 'codebuddy' | 'dsh' | '
 /** 账号计费类型：subscription = 订阅额度（Claude Pro/Max、Codex Plus/Pro、Antigravity）；api = API Key / 中转；kiro = Kiro credits */
 export type LedgerAccountKind = 'subscription' | 'api' | 'kiro';
 
-/** 请求层级：main = 主代理；native = CLI 原生子代理（Agent/Task）；delegate = Cosyee 委派；internal = 自动标题 / compact / WebSearch 等内部调用（按每轮总量差额兜底） */
-export type LedgerLayer = 'main' | 'native' | 'delegate' | 'internal';
+/** 请求层级：main = 主代理；native = CLI 原生子代理（Agent/Task）；delegate = Cosyee 委派；internal = 自动标题 / compact / WebSearch 等内部调用（按每轮总量差额兜底）；translate = 选中翻译 */
+export type LedgerLayer = 'main' | 'native' | 'delegate' | 'internal' | 'translate';
 
 /** 额度窗口种类：session = 5 小时；weekly = 周；scoped = 按模型的额度（group = 模型名；Claude 为周额度，CodeBuddy 为日额度）；monthly = 月（Kiro credits） */
 export type LedgerWindowKind = 'session' | 'weekly' | 'scoped' | 'monthly';
