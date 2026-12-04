@@ -346,4 +346,66 @@ describe('CollabExecutor', () => {
     h.mailbox.stop();
     h.db.close();
   });
+
+  it('runs a task from the local machine under a derived id even when the out row already exists, and replies with the wire id', async () => {
+    const h = makeHarness({ detailReply: '本机执行结果' });
+    const results: Array<{ taskId: string; turn: number; payload: Record<string, unknown> }> = [];
+    h.mailbox.registerHandler('task.result', (mail, payload) => {
+      results.push({ taskId: mail.task_id, turn: mail.turn, payload });
+    });
+    // A 侧（RemoteBackend）已在同一个库里写了 out 行
+    h.db.insertTask({
+      task_id: 'dlg_self_1',
+      role: 'out',
+      peer: 'mac-b',
+      session_id: null,
+      origin: null,
+      state: 'running',
+      created_at: 1,
+      updated_at: 1,
+    });
+
+    // 本机 → 本机：信箱本机分支不走 HTTP（fetch 不应被调用）
+    h.mailbox.enqueue('mac-b', 'task.new', 'dlg_self_1', 1, {
+      prompt: '本机任务',
+      origin: { machine: 'mac-b', sessionId: 'main-1', title: '主会话' },
+    });
+    await waitUntil(() => h.fakeMgr.started.length === 1);
+    expect(h.sentToA).toHaveLength(0);
+
+    const call = h.fakeMgr.started[0]!;
+    expect(call.text).toBe('本机任务');
+    expect(call.peer.machine).toBe('mac-b');
+    expect(h.db.getTask('dlg_self_1')?.role).toBe('out');
+    const inTask = h.db.getTask('dlg_self_1#local');
+    expect(inTask?.role).toBe('in');
+    expect(inTask?.session_id).toBe(call.sessionId);
+    expect(h.db.getTurn('dlg_self_1#local', 1)?.msg_id).toBe(call.msgId);
+    expect(h.db.getTurn('dlg_self_1', 1)).toBeNull();
+
+    h.fakeMgr.emit(call.sessionId, { kind: 'start', msgId: call.msgId });
+    h.fakeMgr.emit(call.sessionId, {
+      kind: 'end',
+      info: { ok: true, interrupted: false, compactedInTurn: false, compactRequestedInTurn: false },
+    });
+    await h.executor.drain();
+    await waitUntil(() => results.length === 1);
+    await h.mailbox.drainDispatch();
+
+    // 回发用原 task_id，不带派生后缀
+    expect(results[0]!.taskId).toBe('dlg_self_1');
+    expect(results[0]!.payload).toMatchObject({ status: 'done', text: '本机执行结果', sessionId: call.sessionId });
+    expect(h.db.getTurn('dlg_self_1#local', 1)?.state).toBe('done');
+    expect(h.sentToA).toHaveLength(0);
+
+    // 追加一轮：仍按原 id 寻址，落到派生 id 的任务上
+    h.mailbox.enqueue('mac-b', 'task.append', 'dlg_self_1', 2, { text: '继续' });
+    await waitUntil(() => h.fakeMgr.started.length === 2);
+    expect(h.fakeMgr.started[1]!.sessionId).toBe(call.sessionId);
+    expect(h.db.getTurn('dlg_self_1#local', 2)).not.toBeNull();
+
+    h.executor.stop();
+    h.mailbox.stop();
+    h.db.close();
+  });
 });

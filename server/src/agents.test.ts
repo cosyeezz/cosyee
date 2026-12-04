@@ -399,4 +399,17 @@ describe('remote agents provider', () => {
     expect(explores[0]!.remote).toBeUndefined();
     expect(all.some((a) => a.name === 'linux-box')).toBe(true);
   });
+
+  it('代理名被改成 remote-<机器名> 后，resolveAgent 也能按机器名匹配', () => {
+    setRemoteAgentsProvider(() => [makeRemote('remote-Explore', 'explore')]);
+    const scope = { configDir, cwd, disabled: [] as string[] };
+    // 'explore' 与内置 Explore 大小写不敏感命中本地代理，本地优先
+    const byLocal = resolveAgent(scope, 'explore');
+    expect('error' in byLocal ? undefined : byLocal.remote).toBeUndefined();
+
+    setRemoteAgentsProvider(() => [makeRemote('remote-Mini', 'mini')]);
+    const hit = resolveAgent(scope, 'MINI');
+    expect('error' in hit).toBe(false);
+    if (!('error' in hit)) expect(hit.name).toBe('remote-Mini');
+  });
 });

@@ -631,15 +631,26 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const tailnetNodes = new TailnetNodes();
   const collabPeers = new CollabPeers({
     overview: () => tailnetNodes.overview(),
+    selfUrl: () => `http://127.0.0.1:${actualPort}`,
     localAgentNames: () => listLocalAgentNames({ configDir: accounts?.activeDir() ?? baseClaudeHome(), cwd: store.state.current ?? '' }),
   });
   const collabDb = new CollabDb(path.join(store.dir, 'collab.db'));
   const collabMailbox = new Mailbox({ db: collabDb, peers: collabPeers });
   const remoteBackend = new RemoteBackend({ peers: collabPeers, db: collabDb, mailbox: collabMailbox });
-  setRemoteAgentsProvider(() =>
-    collabPeers
+  setRemoteAgentsProvider(() => {
+    const self = collabPeers.selfPeer();
+    const selfAgent = {
+      name: self.agent,
+      description: '在本机新建一个独立会话执行：会话出现在侧栏，用户可随时打开查看或接手，结果回到这里。适合需要完整会话能力（可再委派、可被用户介入）的较大任务。',
+      prompt: '',
+      source: 'userSettings' as const,
+      omitClaudeMd: true,
+      omitGitStatus: true,
+      remote: { machine: self.name },
+    };
+    const remotes = collabPeers
       .list()
-      .filter((peer) => peer.online)
+      .filter((peer) => peer.online && peer.name.toLowerCase() !== self.name.toLowerCase())
       .map((peer) => ({
         name: peer.agent,
         description: `在 ${peer.name}（${peer.os ?? '未知系统'}）上执行：由那台机器上的 agent 用它自己的环境处理，适合需要该机器文件、进程、网络、配置的任务`,
@@ -648,8 +659,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
         omitClaudeMd: true,
         omitGitStatus: true,
         remote: { machine: peer.name },
-      })),
-  );
+      }));
+    return [...remotes, selfAgent];
+  });
   const delegateBackends = { claude: claudeBackend, agy: agyBackend, codex: codexBackend, codebuddy: codebuddyBackend, dsh: dshBackend, pi: piBackend, kirocli: kirocliBackend, remote: remoteBackend };
   const delegateAccountsForGroup = (group: DelegateAccountGroup): SubagentAccountOption[] => {
     const out: SubagentAccountOption[] = [];

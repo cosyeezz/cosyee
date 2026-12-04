@@ -201,7 +201,9 @@ export class RemoteBackend implements DelegateBackend {
         }
         // 新任务发出前：若对方当前可达，先查 /api/collab/info 确认具备 mailbox 能力
         const target = this.peers.resolve(machine);
-        if (target?.url && target.online !== false) {
+        // 本机目标：信箱在同进程内，无需探测能力
+        const isSelfTarget = machine.trim().toLowerCase() === selfName.trim().toLowerCase();
+        if (!isSelfTarget && target?.url && target.online !== false) {
           await this.checkMailboxCapability(target.url, machine, o.sessionId, o.signal);
           if (o.signal.aborted) {
             throw new Error('已取消');

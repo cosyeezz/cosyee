@@ -5,6 +5,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { createPortal } from 'react-dom';
 import type { CollabInfo, CollabPeer, CollabPeersResponse, CollabSettings, SessionSummary } from '@cosyee/shared';
 import { api } from '../../core/api';
+import { machineLabel, useLocalMachine } from '../../core/localMachine';
 import { Icon } from '../icons/Icon';
 import { Button, GhostButton, IconButton, StatusDot, TextField } from '../kit';
 import { formatRelativeTime } from '../sidebar/formatTime';
@@ -232,6 +233,7 @@ export default function CollabPanel({
   }, [open, inline, onClose]);
 
   const received = useMemo(() => collabReceived(sessions), [sessions]);
+  const localMachine = useLocalMachine(received.length > 0);
 
   if (!mounted) return null;
 
@@ -323,7 +325,7 @@ export default function CollabPanel({
                 <Icon name="collab-pc" size={14} className="cz-collab-recv__ic" />
                 <span className="cz-collab-recv__text">
                   <span className="cz-collab-recv__title">{r.title.trim() || '（未命名会话）'}</span>
-                  <span className="cz-collab-recv__meta">来自 {r.machine} · {r.count} 个会话</span>
+                  <span className="cz-collab-recv__meta">来自 {machineLabel(r.machine, localMachine)} · {r.count} 个会话</span>
                 </span>
                 {r.running ? (
                   <span className="cz-collab-recv__state is-run"><StatusDot tone="ok" />运行中</span>

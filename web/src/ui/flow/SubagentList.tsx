@@ -8,6 +8,7 @@ import { BrandIcon } from '../icons/BrandIcon';
 import { Icon, type IconName } from '../icons/Icon';
 import { useDelegateActions } from './delegateContext';
 import { useFlowMeta } from './flowContext';
+import { machineLabel, useLocalMachine } from '../../core/localMachine';
 import { formatDuration, prettyModel, runParams } from './format';
 import type { ActivityRun } from './sessionActivity';
 import { BACKEND_LABEL } from './subagentLabels';
@@ -94,7 +95,9 @@ const SubagentRow = memo(function SubagentRow({
   const brand = sourceBrand(source);
   // 跨机协同（委派给另一台机器）：图标用跨机交互图标，不用推算出的后端品牌图标
   const remote = run.route?.backend === 'remote';
-  const backendLabel = remote ? BACKEND_LABEL.remote : source === 'native' ? BACKEND_LABEL.claude : BACKEND_LABEL[source];
+  const localMachine = useLocalMachine(remote);
+  const remoteIsLocal = remote && machineLabel(run.route?.accountId ?? '', localMachine) === '本机';
+  const backendLabel = remote ? (remoteIsLocal ? '本机' : BACKEND_LABEL.remote) : source === 'native' ? BACKEND_LABEL.claude : BACKEND_LABEL[source];
   const rawModel = runParams(run, cfg).model;
   const model = prettyModel(rawModel);
   const agentType = run.subagentType || (run.delegate !== true ? 'general-purpose' : '');

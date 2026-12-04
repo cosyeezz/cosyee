@@ -39,6 +39,8 @@ export interface CollabPeersOptions {
   ttlMs?: number;
   probeTimeoutMs?: number;
   hostname?: () => string;
+  /** 本机回环地址（本机作为委派目标时的 url），缺省用默认端口 */
+  selfUrl?: () => string;
 }
 
 export class CollabPeers {
@@ -50,6 +52,7 @@ export class CollabPeers {
   private readonly ttlMs: number;
   private readonly probeTimeoutMs: number;
   private readonly hostnameFn: () => string;
+  private readonly selfUrlFn: () => string;
 
   private cached: CollabPeer[] = [];
   private cachedSelf: string | null = null;
@@ -68,6 +71,7 @@ export class CollabPeers {
     this.ttlMs = opts.ttlMs ?? CACHE_TTL_MS;
     this.probeTimeoutMs = opts.probeTimeoutMs ?? PROBE_TIMEOUT_MS;
     this.hostnameFn = opts.hostname ?? os.hostname;
+    this.selfUrlFn = opts.selfUrl ?? (() => `http://127.0.0.1:${COLLAB_PORT}`);
   }
 
   /** 启动后台定时刷新（立马拉一次，之后按 ttlMs 周期刷新，定时器 unref 不阻塞退出） */
@@ -98,6 +102,22 @@ export class CollabPeers {
     return this.cachedSelf || shortMachineName(this.hostnameFn()) || 'local';
   }
 
+  /**
+   * 本机作为委派目标：不在 list() 里（协同面板与 /api/collab/peers 只列远端机器），仅供 resolve / 委派代理列表使用。
+   * agent 名与远端机器同规则，撞本地代理名时加 remote- 前缀。
+   */
+  selfPeer(): CollabPeer {
+    const name = this.selfName();
+    const localLower = new Set(this.localAgentNames().map((n) => n.trim().toLowerCase()).filter(Boolean));
+    return {
+      name,
+      agent: this.agentNameFor(name, localLower),
+      url: this.selfUrlFn().replace(/\/+$/, ''),
+      os: process.platform,
+      online: true,
+    };
+  }
+
   /** 订阅「机器上线」事件（刷新时对比新旧在线集合，新上线的机器各触发一次） */
   onPeerOnline(fn: (peer: CollabPeer) => void): () => void {
     this.onlineListeners.add(fn);
@@ -117,7 +137,10 @@ export class CollabPeers {
     const key = nameOrAgent.trim().toLowerCase();
     if (!key) return undefined;
     const hit = this.cached.find((p) => p.name.toLowerCase() === key || p.agent.toLowerCase() === key);
-    return hit ? { ...hit } : undefined;
+    if (hit) return { ...hit };
+    const self = this.selfPeer();
+    if (self.name.toLowerCase() === key || self.agent.toLowerCase() === key) return self;
+    return undefined;
   }
 
   /** 异步刷新发现结果；TTL 内直接返回缓存（force=true 时强制重新探测） */

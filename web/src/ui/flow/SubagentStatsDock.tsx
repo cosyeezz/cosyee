@@ -15,6 +15,7 @@ import { effortText, formatDuration, prettyModel, runParams } from './format';
 import './SubagentStatsDock.css';
 
 import { BACKEND_LABEL } from './subagentLabels';
+import { machineLabel, useLocalMachine } from '../../core/localMachine';
 export { BACKEND_LABEL };
 
 export interface ResolvedDelegateRoute {
@@ -90,12 +91,14 @@ export function resolveSubagentAccountText(opts: {
   run: SubagentRun;
   subagents?: SubagentConfig | null;
   subagentAccounts?: readonly SubagentAccountOption[];
+  /** 本机机器名；委派目标是本机时后端显示「本机」而非「远端」 */
+  localMachine?: string | null;
 }): string {
-  const { run, subagents, subagentAccounts } = opts;
+  const { run, subagents, subagentAccounts, localMachine = null } = opts;
   if (run.delegate !== true) return '主会话账号';
   const route = resolveDelegateRoute(run, subagents);
   if (!route) return '委派账号';
-  const backend = BACKEND_LABEL[route.backend];
+  const backend = route.backend === 'remote' && machineLabel(route.accountId ?? '', localMachine) === '本机' ? '本机' : BACKEND_LABEL[route.backend];
   const label = route.backend === 'remote'
     ? route.accountId
     : route.accountId
@@ -103,6 +106,7 @@ export function resolveSubagentAccountText(opts: {
       : route.group
         ? defaultGroupOption(subagentAccounts, route.group)?.label
         : undefined;
+  if (backend === '本机') return '本机';
   return label ? `${label} (${backend})` : backend;
 }
 
@@ -195,7 +199,8 @@ export function SubagentStatsDock({
     [points, windowTokens, billing],
   );
 
-  const accountText = resolveSubagentAccountText({ run, subagents, subagentAccounts });
+  const localMachine = useLocalMachine(run.route?.backend === 'remote');
+  const accountText = resolveSubagentAccountText({ run, subagents, subagentAccounts, localMachine });
   const fallback = resolveSubagentFallback({ run, subagentAccounts });
   const startedAt = job?.startedAt ?? (run.turn.startedAt > 0 ? run.turn.startedAt : undefined);
   const endedAt = job?.endedAt ?? run.turn.endedAt;

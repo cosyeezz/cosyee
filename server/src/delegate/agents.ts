@@ -532,6 +532,9 @@ export function resolveAgent(scope: AgentScope, name: string | undefined): Deleg
   const lower = target.toLowerCase();
   const ci = agents.find((a) => a.name.toLowerCase() === lower);
   if (ci) return ci;
+  // 远端机器代理改名为 remote-<机器名> 后，也允许直接填机器名
+  const byMachine = agents.find((a) => a.remote?.machine.toLowerCase() === lower);
+  if (byMachine) return byMachine;
   // 用户停用的：说清楚是停用，免得模型以为名字写错去试别的写法
   const off = scope.disabled.find((n) => n.toLowerCase() === lower);
   if (off) return { error: `Agent "${off}" is turned off in settings. Use another agent or do the work yourself.` };

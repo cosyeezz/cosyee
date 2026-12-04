@@ -9,7 +9,7 @@ import { isElementRef, parsePeerHeader, parseSessionMsgFooter, type Attachment, 
 import { Icon, type IconName } from '../icons/Icon';
 import { parseQuotes } from '../../core/quote';
 import { api } from '../../core/api';
-import { useLocalMachine } from '../../core/localMachine';
+import { machineLabel, useLocalMachine } from '../../core/localMachine';
 import { elementName, expandLabels } from '../../core/composer';
 import { uploadExpired, uploadRef } from '../../core/uploads';
 import { ExternalLink } from '../browser/LinkMenu';
@@ -239,7 +239,7 @@ export const UserMessage = memo(function UserMessage({
   // 其它机器委派来的任务：优先用结构化 peer prop；旧消息仍从文本信封头解析并剥离说明头
   // 会话间消息（session_send）：来源取自末尾来源行，优先于会话级来源；正文去掉来源行
   const sessionMsg = useMemo(() => parseSessionMsgFooter(fullText), [fullText]);
-  const localMachine = useLocalMachine(sessionMsg !== null);
+  const localMachine = useLocalMachine(sessionMsg !== null || Boolean(peerProp));
   // 来源会话标识：本机会话用当前标题，查不到（别的机器上的会话）用来源行里带的标题；都没有时只显示 id 前 8 位
   const sessionTitleOf = useSessionTitleLookup();
   const sessionMsgTitle = sessionMsg ? (resolveSessionTitle(sessionMsg.sessionId, sessionTitleOf) ?? sessionMsg.title) : '';
@@ -390,9 +390,9 @@ export const UserMessage = memo(function UserMessage({
           </div>
         )}
         {peer && (
-          <div className="cz-flow__peer-from" title={peer.title ? `来自 ${peer.machine} · 会话「${peer.title}」` : `来自 ${peer.machine}`}>
+          <div className="cz-flow__peer-from" title={peer.title ? `来自 ${machineLabel(peer.machine, localMachine)} · 会话「${peer.title}」` : `来自 ${machineLabel(peer.machine, localMachine)}`}>
             <Icon name="collab-pc" size={13} className="cz-flow__peer-icon" />
-            <span className="cz-flow__peer-machine">来自 {peer.machine}</span>
+            <span className="cz-flow__peer-machine">来自 {machineLabel(peer.machine, localMachine)}</span>
             {peer.title && <span className="cz-flow__peer-title">· 会话「{peer.title}」</span>}
           </div>
         )}

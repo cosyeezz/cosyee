@@ -285,6 +285,17 @@ export class Mailbox {
     return this.receive({ id, from: this.peers.selfName(), type, taskId, turn, payload, createdAt: this.now() });
   }
 
+  /** 本机名（与 CollabPeers.selfName 一致） */
+  selfName(): string {
+    return this.peers.selfName();
+  }
+
+  /** 对端是否就是本机（本机委派本机：邮件不走 HTTP） */
+  isSelfPeer(peer: string): boolean {
+    const key = peer.trim().toLowerCase();
+    return key !== '' && key === this.peers.selfName().trim().toLowerCase();
+  }
+
   /** 冲刷所有有待投递邮件的机器 */
   flushAll(forceNow = true): void {
     if (this.stopped || this.db.isClosed) return;
@@ -456,6 +467,20 @@ export class Mailbox {
   private async deliverOne(
     row: MailOutRow,
   ): Promise<{ kind: 'acked' } | { kind: 'failed'; error: string } | { kind: 'retry'; error: string }> {
+    if (this.isSelfPeer(row.peer)) {
+      // 本机目标：直接入本机收件箱（与远端收件同一 receive），不走 HTTP / 来源 IP 校验
+      let local: Record<string, unknown> = {};
+      try {
+        const parsed = JSON.parse(row.payload) as unknown;
+        if (isObj(parsed)) local = parsed;
+      } catch { /* empty */ }
+      try {
+        this.receiveLocal(row.id, row.type, row.task_id, row.turn, local);
+        return { kind: 'acked' };
+      } catch (e) {
+        return { kind: 'retry', error: errMsg(e) };
+      }
+    }
     const target = this.peers.resolve(row.peer);
     if (!target?.url) {
       return { kind: 'retry', error: `机器 ${row.peer} 离线或未发现` };

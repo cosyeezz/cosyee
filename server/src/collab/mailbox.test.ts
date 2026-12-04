@@ -97,6 +97,29 @@ describe('Mailbox', () => {
     db.close();
   });
 
+  it('delivers mail addressed to the local machine via receiveLocal (no HTTP) and marks it acked', async () => {
+    const db = new CollabDb(':memory:');
+    const fetchFn = vi.fn();
+    const peers = makePeersStub('Mac-B', new Map());
+    const mb = new Mailbox({ db, peers, fetch: fetchFn as unknown as typeof fetch });
+    const got: Array<{ peer: string; taskId: string; turn: number; prompt: unknown }> = [];
+    mb.registerHandler('task.new', (mail, payload) => {
+      got.push({ peer: mail.peer, taskId: mail.task_id, turn: mail.turn, prompt: payload.prompt });
+    });
+    mb.start();
+
+    const row = mb.enqueue('mac-b', 'task.new', 'task-self', 1, { prompt: 'hi' });
+    await waitUntil(() => db.getMailOut(row.id)?.acked_at != null);
+    await mb.drainDispatch();
+
+    expect(fetchFn).not.toHaveBeenCalled();
+    expect(db.getMailIn(row.id)?.peer).toBe('Mac-B');
+    expect(got).toEqual([{ peer: 'Mac-B', taskId: 'task-self', turn: 1, prompt: 'hi' }]);
+
+    mb.stop();
+    db.close();
+  });
+
   it('delivers per-peer FIFO strictly in order with retry backoff', async () => {
     const db = new CollabDb(':memory:');
     const peerMap = new Map<string, CollabPeer>([

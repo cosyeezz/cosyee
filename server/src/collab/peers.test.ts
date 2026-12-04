@@ -502,4 +502,20 @@ describe('/api/collab HTTP 接口', () => {
     db.close();
     pins.dispose();
   });
+
+  it('selfPeer：本机可 resolve 但不进 list()，撞本地代理名时 agent 加 remote- 前缀，url 为回环地址', async () => {
+    const peers = new CollabPeers({
+      overview: async () => ({ backendState: '', version: '', tailnet: '', self: null, peers: [], error: 'x' }),
+      fetch: vi.fn(),
+      env: {},
+      hostname: () => 'Dev-Box',
+      selfUrl: () => 'http://127.0.0.1:9999/',
+      localAgentNames: () => ['dev-box'],
+    });
+    const self = peers.selfPeer();
+    expect(self).toMatchObject({ name: 'dev-box', agent: 'remote-dev-box', url: 'http://127.0.0.1:9999', online: true });
+    expect(peers.resolve('DEV-BOX')?.url).toBe('http://127.0.0.1:9999');
+    expect(peers.resolve('remote-dev-box')?.name).toBe('dev-box');
+    expect(peers.list()).toEqual([]);
+  });
 });

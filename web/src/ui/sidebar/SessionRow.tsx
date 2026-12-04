@@ -9,6 +9,7 @@ import { formatLastActive } from './formatTime';
 import { PlanMark } from './PlanMark';
 import { useSessionCard, useSessionCardTarget, type SessionCardTarget } from './SessionCard';
 import { displayTitle } from './sidebarUtil';
+import { machineLabel, useLocalMachine } from '../../core/localMachine';
 
 export interface SessionRowProps {
   session: SessionSummary;
@@ -28,7 +29,8 @@ export interface SessionRowProps {
 export const SessionRow = memo(function SessionRow({ session: s, active, now, workspaceLabel, onSelect, onTogglePin, onDelete, account, onLocate }: SessionRowProps) {
   const running = s.dot === 'running' || s.dot === 'waiting';
   // 标题下方的小字：来源机器（跨机会话，列表与置顶区都显示）或工作空间（置顶区）· 账号名（并行模式，或会话单独指定了账号 / 正在切换时）
-  const place = s.peer ? `⇄ ${s.peer.machine}` : workspaceLabel;
+  const localMachine = useLocalMachine(Boolean(s.peer));
+  const place = s.peer ? `⇄ ${machineLabel(s.peer.machine, localMachine)}` : workspaceLabel;
   const sub = [place, rowAccountText(s, account)].filter(Boolean).join(' · ');
   const [menu, setMenu] = useState<{ at?: { x: number; y: number } } | null>(null);
   const [armDelete, setArmDelete] = useState(false);

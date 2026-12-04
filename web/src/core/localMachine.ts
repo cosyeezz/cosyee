@@ -22,6 +22,11 @@ function loadLocalMachine(): Promise<string | null> {
   return inflight;
 }
 
+/** 机器名等于本机名时显示「本机」（本机委派本机的会话 / 任务） */
+export function machineLabel(machine: string, local: string | null): string {
+  return local && machine.trim().toLowerCase() === local.trim().toLowerCase() ? '本机' : machine;
+}
+
 /** enabled 为 false 时不发请求（只有会话间消息气泡需要） */
 export function useLocalMachine(enabled: boolean): string | null {
   const [name, setName] = useState<string | null>(cached);
