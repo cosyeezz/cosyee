@@ -9,6 +9,8 @@ import { Icon } from '../icons/Icon';
 import { useMorph } from '../motion/morph';
 import { isDelegateUnfinished, resolveDelegateState } from '../../core/delegateState';
 import { ConversationView } from './ConversationView';
+import type { SelectionSource } from './SelectionToolbar';
+import type { TranslationActions, TranslationItem } from './translate/useTranslations';
 import { SessionDock } from './SessionDock';
 import { DELEGATE_BADGE_STATE, DELEGATE_ICON, DELEGATE_ICON_CLASS, DELEGATE_TITLE_CLASS } from './SubagentList';
 import { SubagentStatsDock } from './SubagentStatsDock';
@@ -35,6 +37,10 @@ export interface SubagentOverlayProps {
   /** 本会话的委派任务快照：运行中的委派子代理按 toolUseId 找到对应任务，显示停止按钮与耗时/排队信息 */
   delegates?: readonly DelegateJobInfo[];
   onDelegateStop?: (toolUseId: string) => void;
+  /** 选中翻译（译文存在主会话下，锚点是子代理轮 id sub-<toolUseId>）；不传则浮层里不能翻译 */
+  onTranslate?: (source: SelectionSource) => void;
+  translations?: readonly TranslationItem[];
+  translationActions?: TranslationActions;
 }
 
 /** 面板主体：只在 run 存在时挂载，切换子代理时由外层 key 重置 */
@@ -50,6 +56,9 @@ function OverlayPanel({
   modelMap,
   delegates,
   onDelegateStop,
+  onTranslate,
+  translations,
+  translationActions,
 }: SubagentOverlayProps & { run: SubagentRun }) {
   // 未结束的委派任务（running / resuming / paused 且有任务快照）才能停止
   const job = run.delegate === true ? delegates?.find((j) => j.toolUseId === run.toolUseId) : undefined;
@@ -114,6 +123,9 @@ function OverlayPanel({
           <ConversationView
             turns={turns}
             sessionKey={run.toolUseId}
+            onTranslate={onTranslate}
+            translations={translations}
+            translationActions={translationActions}
             footer={<>{noRecord}<SessionDock turns={turns} sessionKey={run.toolUseId} /></>}
           />
         </div>

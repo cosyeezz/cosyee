@@ -490,7 +490,14 @@ export function ConversationView({
         {Math.round(zoom * 100)}%
       </button>
       <div className="cz-flow cz-flow__scroll" ref={scrollRef} tabIndex={-1}>
-        {onReply && <SelectionToolbar scrollRef={scrollRef} resetKey={sessionKey} onReply={stableReply} onTranslate={onTranslate ? stableTranslate : undefined} />}
+        {(onReply || onTranslate) && (
+          <SelectionToolbar
+            scrollRef={scrollRef}
+            resetKey={sessionKey}
+            onReply={onReply ? stableReply : undefined}
+            onTranslate={onTranslate ? stableTranslate : undefined}
+          />
+        )}
         <div className="cz-flow__column" ref={contentRef}>
           {hasMore && (
             <div

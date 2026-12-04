@@ -2855,6 +2855,9 @@ export function MainApp() {
             modelMap={modelMap}
             delegates={view?.delegates ?? NO_JOBS}
             onDelegateStop={onDelegateStop}
+            onTranslate={onTranslate}
+            translations={translations.items}
+            translationActions={translations.actions}
           />
         </Suspense>
       )}

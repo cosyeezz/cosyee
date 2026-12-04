@@ -78,8 +78,8 @@ export interface SelectionToolbarProps {
   scrollRef: RefObject<HTMLElement>;
   /** 变化时关闭（切换会话） */
   resetKey?: string | null;
-  /** 确认回复：quote 是选中的文字，reply 是弹层里输入的内容（可为空），source 是原文定位 */
-  onReply: (quote: string, reply: string, source?: SelectionSource) => void;
+  /** 确认回复：quote 是选中的文字，reply 是弹层里输入的内容（可为空），source 是原文定位；不传则不显示「回复」（如子代理浮层） */
+  onReply?: (quote: string, reply: string, source?: SelectionSource) => void;
   /** 翻译选中文字（不传则不显示「翻译」）；没有原文定位（source）时不显示 */
   onTranslate?: (source: SelectionSource) => void;
 }
@@ -193,9 +193,9 @@ export function SelectionToolbar({ scrollRef, resetKey, onReply, onTranslate }: 
             <Icon name="copy" size={14} />
             <span>复制</span>
           </button>
-          <span className="cz-sel__sep" aria-hidden />
           {onTranslate && st.anchor.source && (
             <>
+              <span className="cz-sel__sep" aria-hidden />
               <button
                 type="button"
                 className="cz-sel__btn"
@@ -209,17 +209,21 @@ export function SelectionToolbar({ scrollRef, resetKey, onReply, onTranslate }: 
                 <Icon name="translate" size={14} />
                 <span>翻译</span>
               </button>
-              <span className="cz-sel__sep" aria-hidden />
             </>
           )}
-          <button
-            type="button"
-            className="cz-sel__btn"
-            onClick={() => setSt((cur) => (cur ? { ...cur, mode: 'reply' } : cur))}
-          >
-            <Icon name="reply" size={14} />
-            <span>回复</span>
-          </button>
+          {onReply && (
+            <>
+              <span className="cz-sel__sep" aria-hidden />
+              <button
+                type="button"
+                className="cz-sel__btn"
+                onClick={() => setSt((cur) => (cur ? { ...cur, mode: 'reply' } : cur))}
+              >
+                <Icon name="reply" size={14} />
+                <span>回复</span>
+              </button>
+            </>
+          )}
         </>
       )}
       {st.mode === 'copied' && (
@@ -228,7 +232,7 @@ export function SelectionToolbar({ scrollRef, resetKey, onReply, onTranslate }: 
           <span>已复制</span>
         </span>
       )}
-      {st.mode === 'reply' && (
+      {st.mode === 'reply' && onReply && (
         <ReplyBox
           quote={st.anchor.text}
           onCancel={close}
