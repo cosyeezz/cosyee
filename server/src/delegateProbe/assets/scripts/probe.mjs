@@ -486,7 +486,8 @@ async function probeAgy(ctx) {
     if (/generateContent/i.test(urlStr)) {
       let json = null;
       try { json = JSON.parse(body.toString('utf8')); } catch { /* ignore */ }
-      if (json) resolveCap(json);
+      // 会话标题生成（requestType: checkpoint）和主代理请求并发发出，只截主代理那条
+      if (json && json.requestType !== 'checkpoint') resolveCap(json);
       res.writeHead(499, { 'Content-Type': 'application/json' });
       res.end('{"error":{"code":499,"message":"probe_captured"}}');
       return;
