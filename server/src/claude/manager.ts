@@ -59,7 +59,9 @@ import { type Announced, PLAN_APPROVED_NOTE } from './notices.js';
 import { type PersistedPrompt, PromptStore, sanitizeQuestions, toPendingPrompt } from './promptStore.js';
 import { TranslationStore } from '../translate/store.js';
 import { QueueStore, toQueueItems, type QueuedMessage } from './queueStore.js';
-import { type AgentDefaults, type DrainReason, Runner, type RunnerStopInfo, type RunnerTimings, type TurnEndInfo, validateConfig } from './runner.js';
+import { type AgentDefaults, type DrainReason, delegatePrompt, isDenied, MODE_PROMPT, PATH_PROMPT, Runner, type RunnerStopInfo, type RunnerTimings, type TurnEndInfo, validateConfig } from './runner.js';
+import type { AppParts } from '../systemPrompt/segments.js';
+import { readGlobalInjection } from '../hello/global.js';
 
 /** 宿主暂存、等压缩完成后再投递的用户消息 */
 interface HeldMessage {
@@ -2618,6 +2620,29 @@ export class Manager {
     } finally {
       this.flushing.delete(id);
     }
+  }
+
+  /**
+   * 本应用当前会追加到系统提示词的各段（按当前配置计算，供系统提示词查看切段、无记录时重拼）。
+   * 与 runner 启动时的取值可能不同（启动后改过设置），切段时找不到的段会被跳过。
+   */
+  appPromptParts(id: string): AppParts {
+    const profile = this.profileOf(id);
+    const mode = isDenied(this.toolFlagSettings(id), 'EnterPlanMode') ? '' : MODE_PROMPT;
+    let guidance = '';
+    if (profile.subagents.mode !== 'native') {
+      const disabled = new Set(profile.disabledAgents.delegate ?? []);
+      const core = ['research', 'verify', 'implement', 'ui-review'].filter((n) => !disabled.has(n));
+      guidance = delegatePrompt(new Set(core), undefined, { reportIssue: this.evolve ? this.evolve.enabled : true });
+    }
+    return {
+      path: PATH_PROMPT,
+      mode,
+      guidance,
+      global: readGlobalInjection('main'),
+      caveman: this.cavemanPrompt?.() ?? '',
+      peer: this.peerPromptOf(id),
+    };
   }
 
   private peerPromptOf(id: string): string {

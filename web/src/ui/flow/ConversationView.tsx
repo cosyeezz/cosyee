@@ -49,6 +49,8 @@ export interface ConversationViewProps {
   onFork?: (targetId: string, stay: boolean) => void;
   /** 助手回复下方的「分支」：targetId 是下一组用户消息的 id，省略表示复制整份记录，stay=true 表示分支完留在当前会话 */
   onForkAfter?: (targetId: string | undefined, stay: boolean) => void;
+  /** 渲染在内容列最前的附加区域（会话开头，如系统提示词入口）；还有更早历史未加载时不显示 */
+  header?: ReactNode;
   /** 渲染在内容列末尾的附加区域（不传则不渲染） */
   footer?: ReactNode;
   /** 会话因错误 / 服务重启停止与自动重试状态 */
@@ -197,6 +199,7 @@ export function ConversationView({
   reveal = false,
   onFork,
   onForkAfter,
+  header,
   footer,
   stop = null,
   onRetryNow,
@@ -499,6 +502,7 @@ export function ConversationView({
           />
         )}
         <div className="cz-flow__column" ref={contentRef}>
+          {!hasMore && header}
           {hasMore && (
             <div
               className={`cz-flow__more${loadingMore ? ' is-loading' : ''}`}

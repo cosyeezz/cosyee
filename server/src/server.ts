@@ -1425,6 +1425,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   });
   const handler = createHandler({
     sessionActivity,
+    delegatePromptOf: (id, toolUseId) => delegateRecord.readPrompt(id, toolUseId),
     delegateVersions: async () => {
       const out: Partial<Record<DelegateBackendId, string | null>> = {};
       for (const c of (await components.list('agent-cli')).list) {

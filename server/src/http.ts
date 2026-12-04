@@ -37,6 +37,8 @@ import { type Spawner, defaultSpawner, openPath, openTerminal, revealFolder, rev
 import { TAILSCALE_MODE, cookieName, hostAllowedFor, isLoopbackAddr, originAllowed, requestAuthorized, tailscaleAddrs, tokenOk } from './security.js';
 import { SessionActivityService } from './activity.js';
 import type { Sessions } from './sessions.js';
+import { delegateSystemPromptView } from './systemPrompt/delegate.js';
+import { mainSystemPromptView } from './systemPrompt/main.js';
 import type { Speech } from './speech/index.js';
 import { TranslateInputError, type TranslateService } from './translate/service.js';
 import { MAX_STT_SECONDS, SpeechNotReady } from './speech/index.js';
@@ -77,6 +79,8 @@ export interface HttpDeps {
   sessions: Sessions;
   /** 会话级活动汇总服务（不传则自动用 sessions + manager 兜底构建） */
   sessionActivity?: SessionActivityService;
+  /** 委派首轮存档的系统提示事件（过程记录）；不传则委派的系统提示接口返回 none */
+  delegatePromptOf?: (sessionId: string, toolUseId: string) => Promise<Record<string, any> | null>;
   manager: Manager;
   /** 当前账号（并行模式下 = 新会话用的账号）的信息 */
   account: { get(): Promise<Account | null> };
@@ -2082,6 +2086,17 @@ export function createHandler(deps: HttpDeps) {
 
     if (method === 'GET' && (m = /^\/api\/sessions\/([^/]+)\/detail$/.exec(p))) {
       return sendJson(res, 200, await deps.sessions.detail(decodeURIComponent(m[1]!), needCwd(q.get('cwd')), { full: q.get('full') === '1' }));
+    }
+
+    if (method === 'GET' && (m = /^\/api\/sessions\/([^/]+)\/system-prompt$/.exec(p))) {
+      const id = decodeURIComponent(m[1]!);
+      const loc = await deps.sessions.locate(id, needCwd(q.get('cwd')));
+      return sendJson(res, 200, await mainSystemPromptView(loc?.file ?? null, deps.manager.appPromptParts(id)));
+    }
+
+    if (method === 'GET' && (m = /^\/api\/sessions\/([^/]+)\/subagent\/([^/]+)\/system-prompt$/.exec(p))) {
+      const ev = await deps.delegatePromptOf?.(decodeURIComponent(m[1]!), decodeURIComponent(m[2]!));
+      return sendJson(res, 200, delegateSystemPromptView(ev ? [ev] : null));
     }
 
     if (method === 'GET' && (m = /^\/api\/sessions\/([^/]+)\/subagent\/([^/]+)$/.exec(p))) {

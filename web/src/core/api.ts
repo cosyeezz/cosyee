@@ -4,6 +4,7 @@ import type {
   EvolveApplyInput, EvolveChange, EvolveIssue, EvolveIssueList, EvolveListResult, EvolveMemoryView, EvolveMetrics, EvolveReportInput, IssueLayer, IssueStatus, MonitorStats, NetworkFixPrompt, NetworkStatus, SessionUsageByAccount,
   TailnetAuthKey, TailnetAuthKeyInput, TailnetCredInfo, TailnetCredInput, TailnetDeviceList, TailnetOpResult, TailnetOverview, TailnetPruneResult, TransferRecord, TransferState, TransferTarget,
   CollabInfo, CollabPeersResponse, CollabSettings,
+  SystemPromptView,
   DesignApplyResult, DesignBoardData, DesignBoardFile, DesignBoardList, DesignBoardPutResult, DesignCheckResult, DesignCodegenResult, DesignData, DesignOverview, DesignPutResult,
 } from '@cosyee/shared';
 import { localPathHref } from '@cosyee/shared';
@@ -216,6 +217,11 @@ export const api = {
   },
   subagent: (id: string, toolUseId: string, cwd: string) =>
     req<{ entries: unknown[] }>('GET', `/api/sessions/${id}/subagent/${toolUseId}?${q({ cwd })}`),
+  /** 主会话实际发出的系统提示词（按段 + 全文原样） */
+  systemPrompt: (id: string, cwd: string) => req<SystemPromptView>('GET', `/api/sessions/${id}/system-prompt?${q({ cwd })}`),
+  /** 委派子代理组装时存档的提示词 */
+  subagentSystemPrompt: (id: string, toolUseId: string, cwd: string) =>
+    req<SystemPromptView>('GET', `/api/sessions/${id}/subagent/${toolUseId}/system-prompt?${q({ cwd })}`),
   /** 会话里各子代理的花费（服务端读子代理记录、按价格表算） */
   subagentCosts: (id: string, cwd: string) => req<{ items: SubagentCost[] }>('GET', `/api/sessions/${id}/subagent-costs?${q({ cwd })}`),
   /** 会话活动汇总：全量活跃分支上的子代理、技能、MCP 与工具 / 技能调用次数（历史懒加载下以它为准） */

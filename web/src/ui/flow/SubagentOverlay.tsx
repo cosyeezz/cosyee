@@ -11,6 +11,8 @@ import { isDelegateUnfinished, resolveDelegateState } from '../../core/delegateS
 import { ConversationView } from './ConversationView';
 import type { SelectionSource } from './SelectionToolbar';
 import type { TranslationActions, TranslationItem } from './translate/useTranslations';
+import { SystemPromptCapsule } from './systemPrompt/SystemPrompt';
+import { api } from '../../core/api';
 import { SessionDock } from './SessionDock';
 import { DELEGATE_BADGE_STATE, DELEGATE_ICON, DELEGATE_ICON_CLASS, DELEGATE_TITLE_CLASS } from './SubagentList';
 import { SubagentStatsDock } from './SubagentStatsDock';
@@ -37,6 +39,9 @@ export interface SubagentOverlayProps {
   /** 本会话的委派任务快照：运行中的委派子代理按 toolUseId 找到对应任务，显示停止按钮与耗时/排队信息 */
   delegates?: readonly DelegateJobInfo[];
   onDelegateStop?: (toolUseId: string) => void;
+  /** 主会话 id 与目录：委派子代理据此读组装时存档的提示词 */
+  sessionId?: string | null;
+  cwd?: string | null;
   /** 选中翻译（译文存在主会话下，锚点是子代理轮 id sub-<toolUseId>）；不传则浮层里不能翻译 */
   onTranslate?: (source: SelectionSource) => void;
   translations?: readonly TranslationItem[];
@@ -56,6 +61,8 @@ function OverlayPanel({
   modelMap,
   delegates,
   onDelegateStop,
+  sessionId,
+  cwd,
   onTranslate,
   translations,
   translationActions,
@@ -69,6 +76,13 @@ function OverlayPanel({
   const scrimRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLElement>(null);
   const turns = useMemo(() => [run.turn], [run.turn]);
+  const toolUseId = run.toolUseId;
+  const loadPrompt = useCallback(
+    () => (sessionId && cwd ? api.subagentSystemPrompt(sessionId, toolUseId, cwd) : Promise.reject(new Error('no session'))),
+    [sessionId, cwd, toolUseId],
+  );
+  const promptHeader =
+    run.delegate === true && sessionId && cwd ? <SystemPromptCapsule kind="delegate" load={loadPrompt} /> : undefined;
   // 从被点击的子代理卡片原位展开，关闭时缩回那张卡片
   const { requestClose } = useMorph(panelRef, { scrimRef, restoreFocus: true });
   const close = useCallback(() => requestClose(onClose), [requestClose, onClose]);
@@ -123,6 +137,7 @@ function OverlayPanel({
           <ConversationView
             turns={turns}
             sessionKey={run.toolUseId}
+            header={promptHeader}
             onTranslate={onTranslate}
             translations={translations}
             translationActions={translationActions}

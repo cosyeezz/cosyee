@@ -22,6 +22,7 @@ import {
 import { isSafeId } from '../paths.js';
 import { parseLine, type Json } from '../transcript.js';
 import { ACCOUNT_ID_RE } from '../workspaces.js';
+import { DELEGATE_PROMPT_SUBTYPE } from '../systemPrompt/delegate.js';
 import { DELEGATE_WARN_SUBTYPE } from './mcp.js';
 
 export interface DelegateIdRecord {
@@ -332,6 +333,12 @@ export class DelegateRecorder {
       }
       const r = this.rec(sessionId, e?.parent_tool_use_id);
       if (!r) continue;
+      if (e.type === 'system' && e.subtype === DELEGATE_PROMPT_SUBTYPE) {
+        // 新会话首轮组装的系统提示各段：只存档，不进过程渲染（read 会过滤）
+        const { parent_tool_use_id: _p, ...rest } = e;
+        this.append(r, rest);
+        continue;
+      }
       if (e.type === 'system' && e.subtype === COSYEE_USAGE_SUBTYPE) {
         this.append(r, {
           type: e.type,
@@ -369,9 +376,32 @@ export class DelegateRecorder {
     } catch {
       if (!rec?.open) return null;
     }
-    const out = raw.split('\n').map((l) => (l ? parseLine(l) : null)).filter((x): x is Json => !!x);
+    const out = raw.split('\n').map((l) => (l ? parseLine(l) : null)).filter((x): x is Json => !!x && !(x.type === 'system' && x.subtype === DELEGATE_PROMPT_SUBTYPE));
     if (rec?.open?.text) out.push(this.blockEntry(rec, rec.open));
     return out.length ? out : null;
+  }
+
+  /** 首轮组装时存档的系统提示事件（at = 写入时间 ms）；没有（旧记录）返回 null */
+  async readPrompt(sessionId: string, toolUseId: string): Promise<Json | null> {
+    const file = this.fileOf(sessionId, toolUseId);
+    if (!file) return null;
+    const rec = this.recs.get(file);
+    if (rec) await rec.chain;
+    let raw: string;
+    try {
+      raw = await fs.promises.readFile(file, 'utf8');
+    } catch {
+      return null;
+    }
+    for (const line of raw.split('\n')) {
+      if (!line || !line.includes(DELEGATE_PROMPT_SUBTYPE)) continue;
+      const e = parseLine(line);
+      if (e?.type === 'system' && e.subtype === DELEGATE_PROMPT_SUBTYPE) {
+        const ms = typeof e.timestamp === 'string' ? Date.parse(e.timestamp) : NaN;
+        return Number.isFinite(ms) ? { ...e, at: ms } : e;
+      }
+    }
+    return null;
   }
 
   /** 读取一个会话下所有委派落盘文件里的 cosyee_usage，按 point.id 去重合并后返回 */

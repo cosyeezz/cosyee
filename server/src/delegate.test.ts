@@ -324,7 +324,7 @@ describe('CosyeeMcp', () => {
       { type: 'system', subtype: 'cosyee_delegate_route', tool_use_id: 'toolu_1', backend: ctxBackend, account_id: expect.any(String), model: 'neon' },
       { type: 'system', subtype: 'cosyee_delegate_route', tool_use_id: 'toolu_1', backend: ctxBackend, account_id: expect.any(String), model: 'gemini-4-neon', effort: 'high' },
     ]);
-    const rest = evs.filter((e) => e.subtype !== 'cosyee_delegate_route');
+    const rest = evs.filter((e) => e.subtype !== 'cosyee_delegate_route' && e.subtype !== 'cosyee_delegate_prompt');
     expect(rest[0]).toEqual({ type: 'system', subtype: 'cosyee_agent_params', tool_use_id: 'toolu_1', model: 'gemini-4-neon', effort: 'high' });
     expect(rest[1].event.message.model).toBe('gemini-4-neon');
     agy = { model: null, effort: null };

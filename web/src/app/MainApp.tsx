@@ -8,6 +8,7 @@ import {
 } from '@cosyee/shared';
 import type { SpeechUsageView, TranslationMap } from '@cosyee/shared';
 import { api, isTransientDisconnectError, socket } from '../core/api';
+import { SystemPromptCapsule } from '../ui/flow/systemPrompt/SystemPrompt';
 import { clearActivitySummary, keepActivitySummaryFor, setActivitySummary, useActivitySummary } from '../core/activitySummary';
 import { scheduleIdle } from '../core/idle';
 import { isPageVisible, startVisibleInterval, useVisibleInterval } from '../core/visibility';
@@ -891,6 +892,13 @@ export function MainApp() {
   // ───────────── 当前会话派生数据 ─────────────
 
   const turns = view?.conv.turns ?? NO_TURNS;
+  // 会话开头的系统提示词入口：换会话重新拉；轮数或最后一轮状态变了也重拉（新一轮可能带来新版本）
+  const loadSysPrompt = useCallback(
+    () => (sel ? api.systemPrompt(sel.id, sel.cwd) : Promise.reject(new Error('no session'))),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [sel?.id, sel?.cwd],
+  );
+  const sysPromptKey = `${turns.length}:${turns[turns.length - 1]?.status ?? ''}`;
   // 会话流里真正显示的轮：本地命令（/compact、/model 等）整轮不渲染，判断「空会话」也按这个数
   const shownTurns = useMemo(() => turns.filter((t) => !isHiddenTurn(t)), [turns]);
   // 加载会话：骨架屏 → 骨架淡出、内容逐块浮现
@@ -2400,6 +2408,7 @@ export function MainApp() {
             onLoadAllMore={loadAllOlder}
             turnOffset={view?.conv.turnOffset ?? 0}
             onEnsureSource={onEnsureSource}
+            header={sel && !isDraft(sel) ? <SystemPromptCapsule kind="main" load={loadSysPrompt} refreshKey={sysPromptKey} /> : undefined}
             footer={
               // 会话活动区（子代理 / 技能 / MCP）与视频任务放在会话流末尾，按需加载
               <>
@@ -2855,6 +2864,8 @@ export function MainApp() {
             modelMap={modelMap}
             delegates={view?.delegates ?? NO_JOBS}
             onDelegateStop={onDelegateStop}
+            sessionId={selId}
+            cwd={selDir}
             onTranslate={onTranslate}
             translations={translations.items}
             translationActions={translations.actions}

@@ -1,4 +1,5 @@
 - 状态点：侧栏 / 置顶栏 / 悬浮卡标题前的会话状态（执行中、待处理、出错、等重试、未读）与优先级、清除时机 → status-dots.md
 - 历史分页：翻页拼接、跨页的后台委派落定（子代理一直「进行中」/用时虚高） → history-paging.md
-- 会话活动汇总：/activity 接口（子代理、技能、MCP、工具次数的全量统计，不受懒加载影响）、委派不淘汰索引 index.json → activity.md
+- 会话活动汇总：/activity 接口（子代理、技能、MCP、工具次数全量统计）、委派不淘汰索引 → activity.md
+- 系统提示词：会话开头胶囊与抽屉、切段、委派存档 → system-prompt.md
 - 选中翻译：设置与待命进程、NDJSON 接口、译文 sidecar、翻译用量记账 → translate.md

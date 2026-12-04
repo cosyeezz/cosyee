@@ -62,7 +62,9 @@ import type { MentionedSkill } from '../skillMention.js';
 import { mcpServersFor, readMainMcpServers, type SyncedMcp } from './mcpSync.js';
 import { injectSkills, missingMcp, resolveDelegateSkills, syncedMcpNames } from './skillInject.js';
 import { HELLO_FULL_SKILL } from '../hello/skill.js';
-import { evolveConfig, progressTemplate, renderProgress } from './texts.js';
+import { readGlobalInjection } from '../hello/global.js';
+import { delegatePromptEvent } from '../systemPrompt/delegate.js';
+import { evolveConfig, progressTemplate, renderProgress, roleText, systemNotesText } from './texts.js';
 
 /** 一次委派选用的后端 / 账号 / 默认值 */
 export interface DelegateRouteChoice {
@@ -777,6 +779,8 @@ interface Job {
   agent: DelegateAgent;
   /** 新会话首条消息要附上的 skill */
   skills: MentionedSkill[];
+  /** 本任务的系统提示已存进过程记录 */
+  promptRecorded?: boolean;
   /** true = 从 jobs.json 恢复，尚未在本次运行里按 ctx.agents 重新解析 */
   restored: boolean;
   background: boolean;
@@ -2620,6 +2624,8 @@ export class DelegateJobs {
       const initialIsNewSession = !rec?.sessionId;
       let isNewSession = initialIsNewSession;
       let backendPrompt = prompt;
+      /** 首轮的环境上下文前缀，随系统提示存档 */
+      let recordedCtx = '';
       if (!isAttach && isNewSession && firstInRun) {
         const ctxPrefix = await taskContext({
           agent: job.agent,
@@ -2629,6 +2635,7 @@ export class DelegateJobs {
           ...(this.o.git ? { git: this.o.git } : {}),
         });
         if (!this.live(job, gen)) return;
+        recordedCtx = ctxPrefix || '';
         if (ctxPrefix) backendPrompt = `${ctxPrefix}\n\n${prompt}`;
         backendPrompt = injectSkills(backendPrompt, job.skills);
       }
@@ -2820,6 +2827,24 @@ export class DelegateJobs {
             emit([ev]);
           };
           emitRoute();
+          // 新会话首轮：把系统提示各段存进过程记录（续接轮不再写；回退重试同一轮只写一次）
+          if (isNewSession && !isAttach && toolUseId && !job.promptRecorded && this.live(job, gen)) {
+            job.promptRecorded = true;
+            try {
+              emit([
+                delegatePromptEvent(toolUseId, {
+                  backend: activeBackendId,
+                  role: roleText(),
+                  agentName: job.agent.name,
+                  agentPrompt: job.agent.prompt,
+                  notes: systemNotesText(),
+                  global: readGlobalInjection('sub').trim(),
+                  context: recordedCtx,
+                  skills: job.skills.map((sk) => ({ name: sk.name, body: sk.body })),
+                }),
+              ]);
+            } catch { /* 存档失败不影响委派 */ }
+          }
           const resolveAccountKind = (backend: LedgerBackend, accId: string): LedgerAccountKind => {
             try {
               return this.o.accountKind?.(backend, accId) ?? 'subscription';
