@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import type { EvolveChange, EvolveIssue } from '@cosyee/shared';
 import { setSourceRepo } from '../skillAssets.js';
 import { encodeCwd } from '../paths.js';
 import {
@@ -12,8 +13,11 @@ import {
   listForCli,
   mergeUpstream,
   promote,
+  computeVerdict,
   readFileInfo,
+  recordRegression,
   revertChange,
+  updateChangeVerdicts,
 } from './apply.js';
 import { IssueStore } from './issues.js';
 import { readCurated } from './memoryScan.js';
@@ -206,7 +210,8 @@ describe('applyChanges 校验与落盘', () => {
 
     expect(change.id).toMatch(/^chg_[0-9a-f]{16}$/);
     expect(fs.readFileSync(userFile(file), 'utf8')).toBe(after);
-    expect(issues.get(iss.id)).toMatchObject({ status: 'resolved', changeId: change.id });
+    expect(issues.get(iss.id)).toMatchObject({ status: 'verifying', changeId: change.id });
+    expect(change.verdict).toBe('pending');
     expect(listChanges(changesDir)).toEqual([change]);
   });
 
@@ -379,7 +384,7 @@ describe('revertChange / mergeUpstream / promote', () => {
       changesDir,
       now: () => now,
     });
-    expect(issues.get(iss.id)!.status).toBe('resolved');
+    expect(issues.get(iss.id)!.status).toBe('verifying');
 
     now += 5000;
     const reverted = revertChange(chg.id, issues, { changesDir, now: () => now });
@@ -657,7 +662,8 @@ describe('多根路径模型与新对象（global / hello / memory）', () => {
       ),
     ).toThrow(/不允许新建/);
 
-    // 减字通过并写入 markCurated
+    // 减字通过并写入 markCurated，该 workspace 的记忆问题直接标为已解决（不走验证期）
+    const memIssue = issues.report({ target: `memory:${wsKey}`, kind: 'other', title: '收件箱待整理' });
     const shrinkChg = applyChanges(
       { files: [{ file: noteFile, before: noteBefore, after: '精简后。\n' }], reasons: ['精简'], issueIds: [] },
       issues,
@@ -665,6 +671,7 @@ describe('多根路径模型与新对象（global / hello / memory）', () => {
     );
     expect(fs.readFileSync(path.join(mainMemDir, 'note.md'), 'utf8')).toBe('精简后。\n');
     expect(readCurated(stateFile)[wsKey]).toBe(now + 500);
+    expect(issues.get(memIssue.id)!.status).toBe('resolved');
 
     // 删除 subagent 账号里的记忆条目并回退
     const subFile = `@memory/${wsKey}/acc1/sub.md`;
@@ -908,5 +915,79 @@ describe('多根路径模型与新对象（global / hello / memory）', () => {
     );
     expect(fs.existsSync(path.join(mainMemDir, 'sub'))).toBe(false);
     expect(fs.existsSync(mainMemDir)).toBe(true);
+  });
+});
+
+describe('变更效果结论', () => {
+  const DAY = 24 * 60 * 60_000;
+  const issue = (over: Partial<EvolveIssue>): EvolveIssue => ({
+    id: 'i1',
+    key: 'k',
+    target: 'agent:research',
+    kind: 'other',
+    layer: 'text',
+    severe: false,
+    title: 't',
+    count: 1,
+    firstAt: 0,
+    lastAt: 0,
+    status: 'verifying',
+    evidence: [],
+    ...over,
+  });
+  const change = (over: Partial<EvolveChange> = {}): EvolveChange => ({
+    id: 'chg_0000000000000001',
+    at: 100 * DAY,
+    files: [],
+    reasons: [],
+    issueIds: ['i1'],
+    ...over,
+  });
+
+  it('验证期内 pending；有复发 regressed；期满按活动量判 effective / insufficient；不计活动量的对象只看复发', () => {
+    const at = 100 * DAY;
+    const i1 = issue({ hits: [at - 2 * DAY, at - DAY, at - 1, at + DAY] });
+    const of = (id: string) => (id === 'i1' ? i1 : undefined);
+    const act = (n: number) => () => n;
+
+    const r = computeVerdict(change(), of, act(4), at + 3 * DAY, 7);
+    expect(r.verdict).toBe('pending');
+    expect(r.rates).toEqual({ before: { hits: 3, activity: 4 }, after: { hits: 1, activity: 4 } });
+
+    expect(computeVerdict(change({ regressions: [{ issueId: 'i1', at }] }), of, act(50), at + 8 * DAY, 7).verdict).toBe('regressed');
+    expect(computeVerdict(change(), of, act(10), at + 7 * DAY, 7).verdict).toBe('effective');
+    expect(computeVerdict(change(), of, act(9), at + 7 * DAY, 7).verdict).toBe('insufficient');
+
+    const cfg = issue({ target: 'config:delegate' });
+    const r2 = computeVerdict(change(), () => cfg, () => null, at + 7 * DAY, 7);
+    expect(r2.verdict).toBe('effective');
+    expect(r2.rates.after.activity).toBeNull();
+  });
+
+  it('recordRegression 写进变更记录，updateChangeVerdicts 只写有变化的、跳过已回退的', () => {
+    const at = now;
+    const i1 = issues.report({ target: 'agent:research', kind: 'other', title: 'x' });
+    const a = change({ id: 'chg_aaaaaaaaaaaaaaaa', at, issueIds: [i1.id], verdict: 'pending' });
+    const b = change({ id: 'chg_bbbbbbbbbbbbbbbb', at, issueIds: [i1.id], revertedAt: at + 1 });
+    fs.mkdirSync(changesDir, { recursive: true });
+    for (const c of [a, b]) fs.writeFileSync(path.join(changesDir, `${c.id}.json`), JSON.stringify(c));
+
+    const activity = () => 20;
+    expect(updateChangeVerdicts(changesDir, issues, activity, at + 8 * DAY, 7)).toBe(1);
+    const read = (id: string) => JSON.parse(fs.readFileSync(path.join(changesDir, `${id}.json`), 'utf8')) as EvolveChange;
+    expect(read(a.id).verdict).toBe('effective');
+    expect(read(b.id).verdict).toBeUndefined();
+    // 再跑一次没有变化
+    expect(updateChangeVerdicts(changesDir, issues, activity, at + 8 * DAY, 7)).toBe(0);
+
+    recordRegression(changesDir, a.id, i1.id, at + 2 * DAY);
+    expect(read(a.id)).toMatchObject({ verdict: 'regressed', regressions: [{ issueId: i1.id, at: at + 2 * DAY }] });
+    // 已回退的变更不记复发；不合法的 id 忽略
+    recordRegression(changesDir, b.id, i1.id, at);
+    expect(read(b.id).regressions).toBeUndefined();
+    expect(() => recordRegression(changesDir, '../x', i1.id, at)).not.toThrow();
+    // 列表给老记录补 pending
+    fs.writeFileSync(path.join(changesDir, 'chg_cccccccccccccccc.json'), JSON.stringify(change({ id: 'chg_cccccccccccccccc' })));
+    expect(listChanges(changesDir).find((c) => c.id === 'chg_cccccccccccccccc')?.verdict).toBe('pending');
   });
 });

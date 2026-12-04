@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { EvolveIssue, EvolveMemoryEntry } from '@cosyee/shared';
-import { bugCommand, bugIssues, collapseDiff, diffLines, diffStat, EVOLVE_COMMAND, fmtMs, fmtRate, groupMemoryEntries, isIssueList, isMemoryView, isStats, shortHash, STATUS_TAB, TAB_LABEL, taskText } from './model';
+import { bugCommand, bugIssues, collapseDiff, diffLines, diffStat, EVOLVE_COMMAND, fmtChangeRate, fmtMs, fmtRate, groupMemoryEntries, isIssueList, isMemoryView, isStats, shortHash, STATUS_TAB, TAB_LABEL, taskText } from './model';
 
 describe('diffLines', () => {
   it('行级增删，公共头尾保留', () => {
@@ -37,6 +37,13 @@ describe('格式化', () => {
     expect(fmtMs(undefined)).toBe('-');
     expect(fmtRate(1, 4)).toBe('25%');
     expect(fmtRate(0, 0)).toBe('-');
+  });
+
+  it('改动前后出现率', () => {
+    expect(fmtChangeRate({ hits: 3, activity: 20 })).toBe('每 10 次 1.5 次（3/20）');
+    expect(fmtChangeRate({ hits: 0, activity: 20 })).toBe('每 10 次 0 次（0/20）');
+    expect(fmtChangeRate({ hits: 2, activity: null })).toBe('出现 2 次');
+    expect(fmtChangeRate({ hits: 0, activity: 0 })).toBe('无活动');
   });
 });
 
@@ -100,6 +107,11 @@ describe('页签与记忆分组', () => {
     expect(memoryIdx).toBeLessThan(monitorIdx);
     expect(TAB_LABEL.watching).toBe('观察中');
     expect(TAB_LABEL.memory).toBe('记忆');
+    // 验证中紧跟待处理，已归档在已忽略之后
+    expect(STATUS_TAB.indexOf('verifying')).toBe(STATUS_TAB.indexOf('open') + 1);
+    expect(STATUS_TAB.indexOf('archived')).toBe(STATUS_TAB.indexOf('ignored') + 1);
+    expect(TAB_LABEL.verifying).toBe('验证中');
+    expect(TAB_LABEL.archived).toBe('已归档');
   });
 
   it('isMemoryView 校验响应结构', () => {

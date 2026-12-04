@@ -116,6 +116,7 @@ interface CachedFile {
   mtimeMs: number;
   size: number;
   calls: ToolCallRecord[];
+  jobs: JobRecord[];
 }
 
 const clip = (s: string, max: number): string => (s.length > max ? s.slice(0, max) : s);
@@ -372,6 +373,16 @@ export class Monitor {
     }
   }
 
+  /** 此后结束的工具调用（不含运行中） */
+  callsSince(since: number): ToolCallRecord[] {
+    return this.readCalls().filter((c) => (c.endedAt ?? c.startedAt) >= since);
+  }
+
+  /** 此后结束的委派任务；缺 startedAt 的记录无法定位时间，丢掉 */
+  jobsSince(since: number): JobRecord[] {
+    return this.readAll().jobs.filter((j) => jobEndAt(j) >= since);
+  }
+
   /** sinceMs 是起始时间戳：只统计此后结束的调用；运行中的调用总是列出 */
   stats(sinceMs?: number): MonitorStats {
     const since = sinceMs ?? 0;
@@ -535,14 +546,16 @@ export class Monitor {
       let c = this.cache.get(file);
       if (!c || c.mtimeMs !== st.mtimeMs || c.size !== st.size) {
         const calls: ToolCallRecord[] = [];
+        const jobs: JobRecord[] = [];
         for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
           if (!line) continue;
           try {
-            const r = JSON.parse(line) as ToolCallRecord | null;
+            const r = JSON.parse(line) as ToolCallRecord | JobRecord | null;
             if (r && r.kind === 'call' && typeof r.tool === 'string' && typeof r.startedAt === 'number') calls.push(r);
+            else if (r && r.kind === 'job' && typeof r.agent === 'string' && typeof r.durationMs === 'number') jobs.push(r);
           } catch { /* 跳过坏行 */ }
         }
-        this.cache.set(file, (c = { mtimeMs: st.mtimeMs, size: st.size, calls }));
+        this.cache.set(file, (c = { mtimeMs: st.mtimeMs, size: st.size, calls, jobs }));
       }
       return c.calls;
     } catch {
@@ -553,23 +566,35 @@ export class Monitor {
 
   /** 所有会话文件里的调用记录；按 mtime + 大小缓存解析结果 */
   private readCalls(): ToolCallRecord[] {
+    return this.readAll().calls;
+  }
+
+  private readAll(): { calls: ToolCallRecord[]; jobs: JobRecord[] } {
     let names: string[];
     try {
       names = fs.readdirSync(this.opts.dir);
     } catch {
       this.cache.clear();
-      return [];
+      return { calls: [], jobs: [] };
     }
     const seen = new Set<string>();
-    const out: ToolCallRecord[] = [];
+    const calls: ToolCallRecord[] = [];
+    const jobs: JobRecord[] = [];
     for (const name of names) {
       if (!name.endsWith('.jsonl')) continue;
       const file = path.join(this.opts.dir, name);
-      const calls = this.readFileCalls(file);
-      if (this.cache.has(file)) seen.add(file);
-      for (const r of calls) out.push(r);
+      for (const r of this.readFileCalls(file)) calls.push(r);
+      const c = this.cache.get(file);
+      if (!c) continue;
+      seen.add(file);
+      for (const j of c.jobs) jobs.push(j);
     }
     for (const file of this.cache.keys()) if (!seen.has(file)) this.cache.delete(file);
-    return out;
+    return { calls, jobs };
   }
+}
+
+/** 委派任务的结束时间；缺 startedAt 时返回 -Infinity */
+export function jobEndAt(j: JobRecord): number {
+  return typeof j.startedAt === 'number' ? j.startedAt + j.durationMs : -Infinity;
 }

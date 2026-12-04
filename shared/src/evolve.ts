@@ -3,7 +3,7 @@
 // 接口（全部 JSON；/api/evolve/report、/api/evolve/list、/api/evolve/apply、/api/evolve/merge、/api/evolve/revert、/api/evolve/resolve 同时接受 agent token）：
 //   GET  /api/evolve/settings                                       → { enabled: boolean }
 //   POST /api/evolve/settings    { enabled: boolean }               → { ok: true; enabled: boolean }
-//   GET  /api/evolve/issues?status=open|resolved|ignored|watching|archived → EvolveIssueList
+//   GET  /api/evolve/issues?status=open|verifying|resolved|ignored|watching|archived → EvolveIssueList
 //   POST /api/evolve/issues/:id  { status?, layer? }               → EvolveIssue
 //   POST /api/evolve/report      EvolveReportInput                  → { ok: true; issue?: EvolveIssue; ignored?: true } | 400 { error }
 //   GET  /api/evolve/list?target=                                   → EvolveListResult（cosyee-evolve list 用）
@@ -83,7 +83,8 @@ export type IssueSource = 'monitor' | 'report' | 'scan' | 'hello' | 'validation'
 export const ISSUE_LAYERS = ['text', 'schema', 'config', 'script', 'code'] as const;
 export type IssueLayer = (typeof ISSUE_LAYERS)[number];
 /** watching：优化时判定暂不改、转入观察；再出现 WATCH_REOPEN_COUNT 次或变成严重问题时自动重开 */
-export type IssueStatus = 'open' | 'resolved' | 'ignored' | 'watching' | 'archived';
+/** verifying：改动 / 修复后的验证期（issues.verifyDays 天），期内复发转回 open，期满无复发转 resolved */
+export type IssueStatus = 'open' | 'verifying' | 'resolved' | 'ignored' | 'watching' | 'archived';
 
 /** 观察中的问题再出现这么多次就重开 */
 export const WATCH_REOPEN_COUNT = 2;
@@ -170,6 +171,8 @@ export interface EvolveIssue {
   source?: IssueSource;
   /** 改动后复发的记录 */
   history?: IssueHistoryEntry[];
+  /** verifying 状态的验证期截止时间 */
+  verifyUntil?: number;
 }
 
 export interface IssueHistoryEntry {
@@ -334,7 +337,26 @@ export interface EvolveChange {
   reasons: string[];
   issueIds: string[];
   revertedAt?: number;
+  /** 验证期内复发的问题 */
+  regressions?: { issueId: string; at: number }[];
+  /** 效果结论；老记录缺省，列表接口按 pending 补 */
+  verdict?: ChangeVerdict;
+  /** 改动前后各 RATE_WINDOW_DAYS 天：关联问题出现次数与对象活动量（活动量为 null = 对象不计活动量） */
+  rates?: { before: ChangeRate; after: ChangeRate };
 }
+
+/** pending：验证期内；effective：期满无复发且活动量足够；regressed：期内复发；insufficient：期满无复发但活动量不足 */
+export type ChangeVerdict = 'pending' | 'effective' | 'regressed' | 'insufficient';
+
+export interface ChangeRate {
+  hits: number;
+  activity: number | null;
+}
+
+/** 变更效果结论：期满后活动量至少这么多才算有效 */
+export const VERDICT_MIN_ACTIVITY = 10;
+/** 出现率对比的窗口（天） */
+export const RATE_WINDOW_DAYS = 7;
 
 export interface MonitorToolStat {
   key: string;
@@ -377,7 +399,7 @@ export interface EvolveConfig {
     /** 委派任务运行这么久仍无工具调用和输出时报「长时间无动作」 */
     silentJobMs: number;
   };
-  issues: { threshold: number; archiveDays: number; windowDays: number };
+  issues: { threshold: number; archiveDays: number; windowDays: number; verifyDays: number };
 }
 
 // ───────── 自我优化「网络」页：本机 tailnet 直连诊断 ─────────

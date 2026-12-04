@@ -55,8 +55,15 @@ export interface EvolvePanelProps {
   onStartInNewSession: (text: string, cwd?: string) => void;
 }
 
-type ListStatus = 'open' | 'resolved' | 'watching' | 'ignored';
+type ListStatus = 'open' | 'verifying' | 'resolved' | 'watching' | 'ignored' | 'archived';
 const ALL = '__all__';
+const EMPTY_TEXT: Record<Exclude<ListStatus, 'resolved'>, [string, string]> = {
+  open: ['这个对象没有待处理的问题', '运行中发现的慢调用、卡住、重复重试等会汇总在这里。'],
+  verifying: ['没有验证中的问题', '优化或修复后，关联问题会在这里观察一段时间：期内再出现就重新打开，期满没出现就转为已解决。'],
+  watching: ['没有观察中的问题', '优化时暂不改动的问题会转入观察，再出现多次或变为严重问题时会自动重新打开。'],
+  ignored: ['没有已忽略的问题', '被忽略的问题不再计入提醒，可以随时重新打开。'],
+  archived: ['没有已归档的问题', '长时间没再出现、或对象已下线的问题会自动归档，再出现时会重新打开。'],
+};
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 interface Entry {
@@ -190,7 +197,7 @@ export function EvolvePanel({ summary: summaryProp, rev, focusTarget, onClose, o
       }
       const extra = shownIssues.filter((i) => !out.has(i.target));
       fromIssues(extra);
-    } else if (tab === 'ignored' || tab === 'watching') {
+    } else if (tab === 'ignored' || tab === 'watching' || tab === 'verifying' || tab === 'archived') {
       fromIssues(shownIssues);
       for (const e of out.values()) {
         const t = summary?.targets.find((x) => x.target === e.target);
@@ -198,7 +205,7 @@ export function EvolvePanel({ summary: summaryProp, rev, focusTarget, onClose, o
       }
     } else if (tab === 'resolved') {
       fromIssues(shownIssues);
-      const all = [...shownIssues, ...(lists.open ?? []), ...(lists.watching ?? []), ...(lists.ignored ?? [])];
+      const all = [...shownIssues, ...(lists.open ?? []), ...(lists.verifying ?? []), ...(lists.watching ?? []), ...(lists.ignored ?? []), ...(lists.archived ?? [])];
       for (const c of changes ?? []) {
         for (const t of changeTargets(c, all)) {
           if (!out.has(t)) out.set(t, { key: t, target: t, label: targetLabel(summary, t), count: 0, severe: false, due: false, upstream: [] });
@@ -211,7 +218,7 @@ export function EvolvePanel({ summary: summaryProp, rev, focusTarget, onClose, o
     else list.sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
     if (tab === 'resolved') list.unshift({ key: ALL, target: null, label: '全部改动', count: (changes ?? []).length, severe: false, due: false, upstream: [] });
     return list;
-  }, [tab, summary, shownIssues, changes, lists.open, lists.watching, lists.ignored]);
+  }, [tab, summary, shownIssues, changes, lists.open, lists.verifying, lists.watching, lists.ignored, lists.archived]);
 
   const effKey = entries.some((e) => e.key === sel) ? sel : entries[0]?.key ?? null;
   const entry = entries.find((e) => e.key === effKey) ?? null;
@@ -547,14 +554,10 @@ export function EvolvePanel({ summary: summaryProp, rev, focusTarget, onClose, o
                   {visibleRows.length === 0 && tab !== 'resolved' && (
                     <div className="cz-evolve-state">
                       <div className="cz-evolve-state__title">
-                        {tab === 'open' ? '这个对象没有待处理的问题' : tab === 'watching' ? '没有观察中的问题' : '没有已忽略的问题'}
+                        {EMPTY_TEXT[tab as Exclude<ListStatus, 'resolved'>]?.[0]}
                       </div>
                       <div className="cz-evolve-state__desc">
-                        {tab === 'open'
-                          ? '运行中发现的慢调用、卡住、重复重试等会汇总在这里。'
-                          : tab === 'watching'
-                          ? '优化时暂不改动的问题会转入观察，再出现多次或变为严重问题时会自动重新打开。'
-                          : '被忽略的问题不再计入提醒，可以随时重新打开。'}
+                        {EMPTY_TEXT[tab as Exclude<ListStatus, 'resolved'>]?.[1]}
                       </div>
                     </div>
                   )}

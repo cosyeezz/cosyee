@@ -273,7 +273,7 @@ const CONFIG_DEFAULT: EvolveConfig = {
     longJobMs: 1_200_000,
     silentJobMs: 300_000,
   },
-  issues: { threshold: 5, archiveDays: 30, windowDays: 14 },
+  issues: { threshold: 5, archiveDays: 30, windowDays: 14, verifyDays: 7 },
 };
 
 /** 数值配置的 [下限, 上限]（整数）；越界的项退回默认 */
@@ -289,7 +289,7 @@ export const CONFIG_BOUNDS: { [S in keyof EvolveConfig]: { [K in keyof EvolveCon
     longJobMs: [60_000, 14_400_000],
     silentJobMs: [60_000, 3_600_000],
   },
-  issues: { threshold: [2, 50], archiveDays: [7, 365], windowDays: [3, 90] },
+  issues: { threshold: [2, 50], archiveDays: [7, 365], windowDays: [3, 90], verifyDays: [1, 60] },
 };
 
 const AGENT_DEFAULTS = {

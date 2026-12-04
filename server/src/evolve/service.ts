@@ -32,12 +32,14 @@ import {
   mergeUpstream as doMergeUpstream,
   promote as doPromote,
   readFileInfo,
+  recordRegression,
   revertChange as doRevertChange,
+  updateChangeVerdicts,
 } from './apply.js';
 import { IssueStore } from './issues.js';
 import { scanMemoryInbox } from './memoryScan.js';
 import { buildMemoryView } from './memoryView.js';
-import { Monitor, type MonitorSignal } from './monitor.js';
+import { Monitor, jobEndAt, type MonitorSignal } from './monitor.js';
 import { listWorkspaces } from './roots.js';
 import { isBuiltinTarget, targetFiles, targetLabel } from './targets.js';
 import { pendingUpstream } from './userAssets.js';
@@ -179,6 +181,9 @@ export class EvolveService {
       enabled: () => this._enabled,
       targetInfo: (t) => this.buildTargetInfo(t),
       verifyCommit: (hash) => this.commitExists(hash),
+      onRegression: (_issueId, changeId, at) => {
+        if (changeId) recordRegression(this.changesDir, changeId, _issueId, at);
+      },
       onSummary: (summary) => opts.broadcast({ t: 'evolve', summary }),
     });
 
@@ -392,6 +397,29 @@ export class EvolveService {
       },
     });
     this.issues.archiveStale();
+    try {
+      updateChangeVerdicts(this.changesDir, this.issues, (t, from, to) => this.activity(t, from, to), this.now(), evolveConfig().issues.verifyDays);
+    } catch (e) {
+      console.warn('[evolve] 更新变更结论失败:', e instanceof Error ? e.message : e);
+    }
+  }
+
+  /**
+   * 对象在 [from, to) 内的活动量（变更效果结论的分母）：
+   * agent:X = 该子代理的委派任务数；skill:Y = 主会话里归因到该 skill 的调用数；hello:ws 暂记 0；其它对象不计（null）
+   */
+  activity(target: EvolveTarget, from: number, to: number): number | null {
+    if (target.startsWith('agent:')) {
+      const agent = target.slice('agent:'.length);
+      return this.monitor.jobsSince(from).filter((j) => j.agent === agent && jobEndAt(j) < to).length;
+    }
+    if (target.startsWith('skill:')) {
+      return this.monitor
+        .callsSince(from)
+        .filter((c) => c.scope === 'main' && (c.endedAt ?? c.startedAt) < to && skillTargetFromSummary(c.summary) === target).length;
+    }
+    if (target.startsWith('hello:')) return 0;
+    return null;
   }
 
   /** bug 模式的修复提交必须在源码仓库里存在；没有源码仓库（或不是 git 仓库）时不校验 */

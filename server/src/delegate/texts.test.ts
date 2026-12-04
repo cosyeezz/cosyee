@@ -307,7 +307,7 @@ describe('config.json', () => {
         longJobMs: 120_000,
         silentJobMs: 300_000,
       },
-      issues: { threshold: 5, archiveDays: 14, windowDays: 14 },
+      issues: { threshold: 5, archiveDays: 14, windowDays: 14, verifyDays: 7 },
     });
     expect(issues.map((i) => i.target)).toEqual(['config:delegate']);
   });

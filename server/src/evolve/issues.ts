@@ -31,7 +31,7 @@ export class IssueValidationError extends Error {
 export interface IssueStoreOptions {
   /** <数据目录>/evolve/issues.json */
   file: string;
-  config: () => { threshold: number; archiveDays: number; windowDays?: number };
+  config: () => { threshold: number; archiveDays: number; windowDays?: number; verifyDays?: number };
   now?: () => number;
   /** 带 trigger = 有对象新达到阈值或出现新的严重问题；不带 = 静默刷新（已节流） */
   onSummary?: (s: EvolveSummary) => void;
@@ -44,6 +44,8 @@ export interface IssueStoreOptions {
   targetInfo?: (t: EvolveTarget) => Partial<EvolveTargetSummary>;
   /** 校验修复提交确实存在；返回 false 时 resolveWithCommit 拒绝 */
   verifyCommit?: (hash: string) => boolean;
+  /** 验证期内复发：把复发记进对应变更（changeId 为空 = bug 模式修复，没有变更记录） */
+  onRegression?: (issueId: string, changeId: string | undefined, at: number) => void;
 }
 
 export interface IssueReport {
@@ -88,6 +90,7 @@ const SUMMARY_THROTTLE_MS = 1000;
 const COMMIT_RE = /^[0-9a-f]{7,40}$/i;
 const HITS_MAX = 200;
 const DEFAULT_WINDOW_DAYS = 14;
+const DEFAULT_VERIFY_DAYS = 7;
 /** 可以被一次改动 / 修复关闭的状态 */
 const RESOLVABLE: ReadonlySet<IssueStatus> = new Set<IssueStatus>(['open', 'watching']);
 
@@ -173,8 +176,18 @@ export class IssueStore {
       issue.severe = issue.severe || !!input.severe;
       if (input.layer) issue.layer = input.layer;
       if (suggestion) issue.suggestion = suggestion;
-      // 已解决 / 已归档的又出现了就重开（改动记进 history）；观察中的再出现达到阈值或本次为严重问题时重开，否则只累加
-      if (issue.status === 'resolved' || issue.status === 'archived') {
+      // 验证中 / 已解决 / 已归档的又出现了就重开（改动记进 history，验证期内的还记进变更）；观察中的再出现达到阈值或本次为严重问题时重开，否则只累加
+      // 验证期已满但定时器还没跑到：按已解决处理，不算进这次变更的复发
+      if (issue.status === 'verifying' && (issue.verifyUntil ?? 0) <= now) this.applyStatus(issue, 'resolved');
+      if (issue.status === 'verifying') {
+        const changeId = issue.changeId;
+        this.regress(issue, now);
+        try {
+          this.opts.onRegression?.(issue.id, changeId, now);
+        } catch (e) {
+          console.warn('[evolve] 记录复发失败:', e instanceof Error ? e.message : e);
+        }
+      } else if (issue.status === 'resolved' || issue.status === 'archived') {
         this.regress(issue, now);
       } else if (issue.status === 'watching') {
         if (issue.count - (issue.watchBase ?? issue.count) >= WATCH_REOPEN_COUNT || !!input.severe) {
@@ -240,20 +253,20 @@ export class IssueStore {
     return structuredClone(issue);
   }
 
-  /** 把一次改动关联的问题标为已解决；不存在或不是 open / watching 的 id 忽略 */
+  /** 把一次改动关联的问题转入验证期；不存在或不是 open / watching 的 id 忽略 */
   resolveMany(ids: readonly string[], changeId: string): EvolveIssue[] {
     const done: EvolveIssue[] = [];
     for (const id of ids) {
       const issue = this.issues.get(id);
       if (!issue || !RESOLVABLE.has(issue.status)) continue;
-      this.applyStatus(issue, 'resolved', changeId);
+      this.applyStatus(issue, 'verifying', changeId);
       done.push(structuredClone(issue));
     }
     if (done.length) this.changed();
     return done;
   }
 
-  /** bug 模式：把问题标为已解决并记录修复提交哈希；不存在或不是 open / watching 的 id 忽略 */
+  /** bug 模式：把问题转入验证期并记录修复提交哈希；不存在或不是 open / watching 的 id 忽略 */
   resolveWithCommit(ids: readonly string[], commit: string): EvolveIssue[] {
     const hash = typeof commit === 'string' ? commit.trim() : '';
     if (!COMMIT_RE.test(hash)) {
@@ -269,7 +282,8 @@ export class IssueStore {
       seen.add(id);
       const issue = this.issues.get(id);
       if (!issue || !RESOLVABLE.has(issue.status)) continue;
-      this.applyStatus(issue, 'resolved');
+      this.applyStatus(issue, 'verifying');
+      delete issue.changeId;
       issue.fixCommit = hash;
       done.push(structuredClone(issue));
     }
@@ -351,7 +365,7 @@ export class IssueStore {
     return updated;
   }
 
-  /** 超过 archiveDays 天没再出现的 open / watching 问题、对象已下线的问题归档；返回归档条数 */
+  /** 超过 archiveDays 天没再出现的 open / watching 问题、对象已下线的问题归档，验证期满的转已解决；返回变动条数 */
   archiveStale(): number {
     this.archivedAt = this.now();
     const n = this.archive();
@@ -451,8 +465,16 @@ export class IssueStore {
 
   private archive(): number {
     const cutoff = this.now() - this.opts.config().archiveDays * DAY_MS;
+    const now = this.now();
     let n = 0;
     for (const issue of this.issues.values()) {
+      if (issue.status === 'verifying') {
+        if ((issue.verifyUntil ?? 0) <= now) {
+          this.applyStatus(issue, 'resolved');
+          n++;
+        }
+        continue;
+      }
       if (issue.status !== 'open' && issue.status !== 'watching') continue;
       const retired = isEvolveSkill(issue.target) || !this.opts.isBuiltinTarget(issue.target);
       const last = Math.max(issue.lastAt, issue.reopenedAt ?? 0, issue.status === 'watching' ? (issue.watchedAt ?? 0) : 0);
@@ -506,6 +528,9 @@ export class IssueStore {
       issue.watchBase = issue.count;
       issue.watchedAt = this.now();
     }
+    if (status === 'verifying') {
+      issue.verifyUntil = this.now() + (this.opts.config().verifyDays ?? DEFAULT_VERIFY_DAYS) * DAY_MS;
+    } else delete issue.verifyUntil;
     issue.status = status;
     if (changeId) issue.changeId = changeId;
     else if (status === 'open') {

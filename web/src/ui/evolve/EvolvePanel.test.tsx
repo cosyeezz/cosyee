@@ -188,6 +188,42 @@ describe('EvolvePanel', () => {
     expect(document.querySelector('.cz-evolve__notice')).toBeNull();
   });
 
+  it('「验证中」页签显示验证截止与复发次数，可重新打开或结束验证；已解决页的变更显示效果结论与出现率', async () => {
+    const until = Date.now() + 3 * 86_400_000;
+    const v1: EvolveIssue = {
+      ...issue, id: 'v1', status: 'verifying', title: '改过的问题', verifyUntil: until,
+      history: [{ at: Date.now() - 86_400_000, changeId: 'chg_x', outcome: 'regressed' }],
+    };
+    const change = {
+      id: 'chg_1', at: Date.now() - 86_400_000, files: [], reasons: ['收紧措辞'], issueIds: ['v1'],
+      verdict: 'regressed', regressions: [{ issueId: 'v1', at: Date.now() }],
+      rates: { before: { hits: 4, activity: 20 }, after: { hits: 1, activity: 10 } },
+    };
+    stubFetch((url) => url.includes('status=verifying')
+      ? { ok: true, status: 200, body: { issues: [v1], summary } }
+      : url.includes('/api/evolve/issues')
+      ? { ok: true, status: 200, body: { issues: [], summary } }
+      : { ok: true, status: 200, body: { changes: [change] } });
+    mount(<EvolvePanel summary={summary} {...props()} />);
+    await flush();
+    const segs = [...document.querySelectorAll<HTMLButtonElement>('.cz-evolve-seg__btn')];
+    act(() => { segs.find((b) => b.textContent === '验证中')!.click(); });
+    await flush();
+    const row = document.querySelector('.cz-evolve-issue')!;
+    expect(row.textContent).toContain('验证至');
+    expect(row.textContent).toContain('复发 1');
+    act(() => { row.querySelector<HTMLButtonElement>('.cz-evolve-issue__head')!.click(); });
+    await flush();
+    expect([...row.querySelectorAll('.cz-evolve-actions .cz-evolve-btn')].map((b) => b.textContent?.trim())).toEqual(['重新打开', '结束验证']);
+
+    act(() => { segs.find((b) => b.textContent === '已解决')!.click(); });
+    await flush();
+    const card = document.querySelector('.cz-evolve-change')!;
+    expect(card.querySelector('.cz-evolve-tag.is-regressed')?.textContent).toBe('复发');
+    expect(card.textContent).toContain('改动前 7 天：每 10 次 2 次（4/20）');
+    expect(card.textContent).toContain('改动后 7 天：每 10 次 1 次（1/10）');
+  });
+
   it('「观察中」页签列出观察中问题、显示观察后出现次数，展开提供重新打开和忽略操作', async () => {
     const now = Date.now();
     const w1: EvolveIssue = {

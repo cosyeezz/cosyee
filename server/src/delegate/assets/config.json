@@ -1,5 +1,5 @@
 {
   "delegate": { "warnAfterMs": 600000, "warnTokens": 300000, "maxJobMs": 7200000 },
   "monitor": { "slowCallMs": 300000, "severeCallMs": 600000, "shellSlowMs": 90000, "shellSevereMs": 300000, "repeatCount": 3, "longContextTokens": 300000, "longJobMs": 1200000, "silentJobMs": 300000 },
-  "issues": { "threshold": 5, "archiveDays": 30, "windowDays": 14 }
+  "issues": { "threshold": 5, "archiveDays": 30, "windowDays": 14, "verifyDays": 7 }
 }

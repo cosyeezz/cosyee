@@ -4,7 +4,7 @@ import type { EvolveChange } from '@cosyee/shared';
 import { Chevron, Reveal } from '../context/Fold';
 import { ConfirmActionButton } from '../sidebar/ActionButtons';
 import { formatAbsoluteTime } from '../sidebar/formatTime';
-import { collapseDiff, diffLines, diffStat } from './model';
+import { collapseDiff, diffLines, diffStat, fmtChangeRate, VERDICT_LABEL, VERDICT_TITLE } from './model';
 
 function FileDiff({ file, before, after }: { file: string; before: string; after: string }) {
   const [open, setOpen] = useState(false);
@@ -47,12 +47,16 @@ export function ChangeCard({
   onRevert: (id: string) => void;
 }) {
   const reverted = typeof change.revertedAt === 'number';
+  const verdict = reverted ? undefined : change.verdict;
   return (
     <article className={`cz-evolve-change${reverted ? ' is-reverted' : ''}`}>
       <header className="cz-evolve-change__head">
         <span className="cz-evolve-change__time">{formatAbsoluteTime(change.at)}</span>
         <span className="cz-evolve-dim">{change.files.length} 个文件</span>
         {reverted && <span className="cz-evolve-tag is-warn" title={formatAbsoluteTime(change.revertedAt!)}>已回退</span>}
+        {verdict && (
+          <span className={`cz-evolve-tag is-verdict is-${verdict}`} title={VERDICT_TITLE[verdict]}>{VERDICT_LABEL[verdict]}</span>
+        )}
         <span className="cz-evolve-change__sp" />
         {!reverted && (
           <ConfirmActionButton
@@ -70,6 +74,13 @@ export function ChangeCard({
           />
         )}
       </header>
+      {!reverted && change.rates && (
+        <div className="cz-evolve-change__rates">
+          <span>改动前 7 天：{fmtChangeRate(change.rates.before)}</span>
+          <span>改动后 7 天：{fmtChangeRate(change.rates.after)}</span>
+          {!!change.regressions?.length && <span className="is-bad">复发 {change.regressions.length} 次</span>}
+        </div>
+      )}
       {change.reasons.length > 0 && (
         <ul className="cz-evolve-change__reasons">
           {change.reasons.map((r, i) => <li key={i}>{r}</li>)}

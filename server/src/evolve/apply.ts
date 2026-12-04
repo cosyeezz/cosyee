@@ -5,13 +5,18 @@ import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type {
-  EvolveApplyInput,
-  EvolveChange,
-  EvolveConfig,
-  EvolveFileInfo,
-  EvolveListResult,
-  EvolveTarget,
+import {
+  RATE_WINDOW_DAYS,
+  VERDICT_MIN_ACTIVITY,
+  type ChangeRate,
+  type ChangeVerdict,
+  type EvolveApplyInput,
+  type EvolveChange,
+  type EvolveConfig,
+  type EvolveFileInfo,
+  type EvolveIssue,
+  type EvolveListResult,
+  type EvolveTarget,
 } from '@cosyee/shared';
 import type { DelegateAgent } from '../delegate/agents.js';
 import {
@@ -579,6 +584,7 @@ export function applyChanges(input: EvolveApplyInput, issues: IssueStore, opts: 
     })),
     reasons: [...input.reasons],
     issueIds: [...input.issueIds],
+    verdict: 'pending',
   };
 
   writeAtomic(path.join(opts.changesDir, `${change.id}.json`), JSON.stringify(change, null, 2) + '\n', 0o644);
@@ -586,6 +592,8 @@ export function applyChanges(input: EvolveApplyInput, issues: IssueStore, opts: 
     const stateFile = path.join(path.dirname(opts.changesDir), 'memory-state.json');
     for (const wsKey of touchedMemoryWs) {
       markCurated(stateFile, wsKey, at);
+      // 收件箱整理完成即满足条件，不走验证期
+      issues.resolveCondition(`memory:${wsKey}`);
     }
   }
   if (change.issueIds.length) issues.resolveMany(change.issueIds, change.id);
@@ -664,13 +672,113 @@ export function listChanges(changesDir: string): EvolveChange[] {
     try {
       const parsed = JSON.parse(fs.readFileSync(path.join(changesDir, name), 'utf8')) as Partial<EvolveChange>;
       if (parsed && typeof parsed.id === 'string' && typeof parsed.at === 'number' && Array.isArray(parsed.files)) {
-        out.push(parsed as EvolveChange);
+        const c = parsed as EvolveChange;
+        out.push(c.verdict || c.revertedAt ? c : { ...c, verdict: 'pending' });
       }
     } catch {
       /* 跳过损坏的记录文件 */
     }
   }
   return out.sort((a, b) => b.at - a.at || b.id.localeCompare(a.id));
+}
+
+const DAY_MS = 24 * 60 * 60_000;
+
+function readChange(file: string): EvolveChange | null {
+  try {
+    const c = JSON.parse(fs.readFileSync(file, 'utf8')) as EvolveChange;
+    return c && typeof c.id === 'string' && typeof c.at === 'number' ? c : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 验证期内复发：记进变更记录并把结论定为 regressed；变更不存在时忽略 */
+export function recordRegression(changesDir: string, changeId: string, issueId: string, at: number): void {
+  if (!isSafeId(changeId)) return;
+  const file = path.join(changesDir, `${changeId}.json`);
+  const change = readChange(file);
+  if (!change || change.revertedAt) return;
+  const updated: EvolveChange = {
+    ...change,
+    regressions: [...(change.regressions ?? []), { issueId, at }],
+    verdict: 'regressed',
+  };
+  writeAtomic(file, JSON.stringify(updated, null, 2) + '\n', 0o644);
+}
+
+/** 对象在 [from, to) 内的活动量；null = 该类对象不计活动量 */
+export type ActivityFn = (target: EvolveTarget, from: number, to: number) => number | null;
+
+/** 关联对象在窗口内的活动量合计；所有对象都不计活动量时为 null */
+function sumActivity(targets: readonly EvolveTarget[], activity: ActivityFn, from: number, to: number): number | null {
+  let total: number | null = null;
+  for (const t of targets) {
+    const n = activity(t, from, to);
+    if (n !== null) total = (total ?? 0) + n;
+  }
+  return total;
+}
+
+function countHits(list: readonly EvolveIssue[], from: number, to: number): number {
+  let n = 0;
+  for (const i of list) for (const t of i.hits ?? []) if (t >= from && t < to) n++;
+  return n;
+}
+
+/**
+ * 变更的效果结论与改动前后出现率（纯函数）。
+ * - regressed：验证期内有复发
+ * - pending：验证期未满
+ * - effective：期满无复发，且关联对象验证期内活动量 ≥ VERDICT_MIN_ACTIVITY（对象都不计活动量时只看复发）
+ * - insufficient：期满无复发但活动量不足
+ */
+export function computeVerdict(
+  change: EvolveChange,
+  issuesOf: (id: string) => EvolveIssue | undefined,
+  activity: ActivityFn,
+  now: number,
+  verifyDays: number,
+): { verdict: ChangeVerdict; rates: { before: ChangeRate; after: ChangeRate } } {
+  const list = change.issueIds.map(issuesOf).filter((i): i is EvolveIssue => !!i);
+  const targets = [...new Set(list.map((i) => i.target))];
+  const win = RATE_WINDOW_DAYS * DAY_MS;
+  const rates = {
+    before: { hits: countHits(list, change.at - win, change.at), activity: sumActivity(targets, activity, change.at - win, change.at) },
+    after: { hits: countHits(list, change.at, change.at + win), activity: sumActivity(targets, activity, change.at, Math.min(now, change.at + win)) },
+  };
+  const verifyEnd = change.at + verifyDays * DAY_MS;
+  let verdict: ChangeVerdict;
+  if (change.regressions?.length) verdict = 'regressed';
+  else if (now < verifyEnd) verdict = 'pending';
+  else {
+    const act = sumActivity(targets, activity, change.at, verifyEnd);
+    verdict = act === null || act >= VERDICT_MIN_ACTIVITY ? 'effective' : 'insufficient';
+  }
+  return { verdict, rates };
+}
+
+/** 每小时：重算验证期和出现率窗口还没过完的变更（已回退的跳过），有变化才写回；返回写回条数 */
+export function updateChangeVerdicts(
+  changesDir: string,
+  issues: IssueStore,
+  activity: ActivityFn,
+  now: number,
+  verifyDays: number,
+): number {
+  const settleMs = (Math.max(verifyDays, RATE_WINDOW_DAYS) + 1) * DAY_MS;
+  let n = 0;
+  for (const change of listChanges(changesDir)) {
+    if (change.revertedAt) continue;
+    const stored = readChange(path.join(changesDir, `${change.id}.json`));
+    if (!stored) continue;
+    if (stored.verdict && stored.rates && now - stored.at > settleMs) continue;
+    const next = computeVerdict(stored, (id) => issues.get(id), activity, now, verifyDays);
+    if (stored.verdict === next.verdict && JSON.stringify(stored.rates) === JSON.stringify(next.rates)) continue;
+    writeAtomic(path.join(changesDir, `${change.id}.json`), JSON.stringify({ ...stored, ...next }, null, 2) + '\n', 0o644);
+    n++;
+  }
+  return n;
 }
 
 /** 合并出厂更新：写入合并结果到用户副本后推进底稿 */

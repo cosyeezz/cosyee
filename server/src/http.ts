@@ -1299,7 +1299,7 @@ export function createHandler(deps: HttpDeps) {
 
   const packRoutes = packAgentRoutes(deps.packs ?? new Map());
 
-  const EVOLVE_STATUSES: ReadonlySet<string> = new Set<IssueStatus>(['open', 'resolved', 'ignored', 'watching', 'archived']);
+  const EVOLVE_STATUSES: ReadonlySet<string> = new Set<IssueStatus>(['open', 'verifying', 'resolved', 'ignored', 'watching', 'archived']);
   const EVOLVE_LAYERS: ReadonlySet<string> = new Set<string>(ISSUE_LAYERS);
 
   async function tailnetRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string, q: URLSearchParams): Promise<void> {

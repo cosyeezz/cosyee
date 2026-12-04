@@ -1,6 +1,8 @@
 // 自我优化面板的纯逻辑：文案、响应校验、行级 diff、「优化 / 解决 bug」预填命令。不依赖 React，方便单测。
 import { evolveTargetLabel } from '@cosyee/shared';
 import type {
+  ChangeRate,
+  ChangeVerdict,
   EvolveChange,
   EvolveIssue,
   EvolveMemoryEntry,
@@ -41,13 +43,15 @@ export const LAYER_LABEL: Record<IssueLayer, string> = {
   code: '源码',
 };
 
-export const STATUS_TAB = ['open', 'resolved', 'watching', 'ignored', 'memory', 'monitor', 'network'] as const;
+export const STATUS_TAB = ['open', 'verifying', 'resolved', 'watching', 'ignored', 'archived', 'memory', 'monitor', 'network'] as const;
 export type EvolveTab = (typeof STATUS_TAB)[number];
 export const TAB_LABEL: Record<EvolveTab, string> = {
   open: '待处理',
+  verifying: '验证中',
   resolved: '已解决',
   watching: '观察中',
   ignored: '已忽略',
+  archived: '已归档',
   memory: '记忆',
   monitor: '运行监控',
   network: '网络',
@@ -238,6 +242,28 @@ export function bugIssues(open: EvolveIssue[]): EvolveIssue[] {
 /** 「解决 bug」预填的文字：第一行命令，之后每个问题一段，段间空一行 */
 export function bugCommand(issues: EvolveIssue[], label: (target: string) => string): string {
   return [`${EVOLVE_COMMAND} bug`, ...issues.map((i) => taskText(i, label(i.target)))].join('\n\n');
+}
+
+export const VERDICT_LABEL: Record<ChangeVerdict, string> = {
+  pending: '验证中',
+  effective: '有效',
+  regressed: '复发',
+  insufficient: '样本不足',
+};
+
+export const VERDICT_TITLE: Record<ChangeVerdict, string> = {
+  pending: '验证期内，期满后给出结论',
+  effective: '验证期内没有复发，且相关对象有足够的使用量',
+  regressed: '验证期内关联问题又出现了',
+  insufficient: '验证期内没有复发，但相关对象用得太少，无法确认',
+};
+
+/** 改动前后的出现率：有活动量时为「每 10 次活动出现几次」，否则只给次数 */
+export function fmtChangeRate(r: ChangeRate): string {
+  if (r.activity === null) return `出现 ${r.hits} 次`;
+  if (r.activity === 0) return r.hits ? `出现 ${r.hits} 次（无活动）` : '无活动';
+  const per10 = (r.hits / r.activity) * 10;
+  return `每 10 次 ${per10 >= 10 ? Math.round(per10) : Number(per10.toFixed(1))} 次（${r.hits}/${r.activity}）`;
 }
 
 /** 修复提交的短哈希（7 位） */

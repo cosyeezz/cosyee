@@ -501,6 +501,37 @@ describe('EvolveService 第 1 批新增信号', () => {
   });
 });
 
+describe('EvolveService 效果验证', () => {
+  it('activity：agent 数任务、skill 数主会话归因调用、hello 暂记 0、其它不计', () => {
+    const end = (jobId: string, agent: string, startedAt: number) =>
+      service.monitor.jobEnd({ kind: 'job', jobId, sessionId: 's1', agent, backend: 'codex', state: 'done', durationMs: 10, retries: 0, startedAt });
+    end('j1', 'research', now);
+    end('j2', 'research', now + 100);
+    end('j3', 'verify', now);
+    service.monitor.start({ id: 'c1', sessionId: 's1', scope: 'main', tool: 'Bash', summary: '/x/claude-plugin/bin/cosyee-browser open a', startedAt: now });
+    service.monitor.end('c1', 'ok', undefined, now + 5);
+    expect(service.activity('agent:research', now, now + 50)).toBe(1);
+    expect(service.activity('agent:research', now, now + 1000)).toBe(2);
+    expect(service.activity('skill:cosyee:browser', now, now + 1000)).toBe(1);
+    expect(service.activity('hello:ws' as never, now, now + 1000)).toBe(0);
+    expect(service.activity('config:delegate', now, now + 1000)).toBeNull();
+  });
+
+  it('验证期内复发写进变更记录', () => {
+    const iss = service.issues.report({ target: 'agent:research', kind: 'other', title: 'x' });
+    const changeId = 'chg_1234567890abcdef';
+    fs.mkdirSync(service.changesDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(service.changesDir, `${changeId}.json`),
+      JSON.stringify({ id: changeId, at: now, files: [], reasons: [], issueIds: [iss.id], verdict: 'pending' }),
+    );
+    service.issues.resolveMany([iss.id], changeId);
+    now += 1000;
+    service.issues.report({ target: 'agent:research', kind: 'other', title: 'x' });
+    expect(service.listChanges()[0]).toMatchObject({ id: changeId, verdict: 'regressed', regressions: [{ issueId: iss.id, at: now }] });
+  });
+});
+
 describe('HTTP 路由与鉴权', () => {
   let srv: http.Server;
   let port = 0;
@@ -608,7 +639,7 @@ describe('HTTP 路由与鉴权', () => {
     expect(resolveRes.status).toBe(200);
     expect(resolveRes.json).toMatchObject({
       ok: true,
-      issues: [{ id: issueId, status: 'resolved', fixCommit: '1234567abcdef' }],
+      issues: [{ id: issueId, status: 'verifying', fixCommit: '1234567abcdef' }],
     });
     // 恢复为 open，不影响后续用例对 open 列表的断言
     service.issues.setStatus(issueId, 'open');

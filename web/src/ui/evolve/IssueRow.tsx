@@ -74,7 +74,10 @@ function FixCommit({ hash, onNotice }: { hash: string; onNotice?: (msg: string) 
 export function IssueRow({ issue, expanded, onToggle, fresh, leaving, busy, onStatus, onLayer, onJump, onNotice }: IssueRowProps) {
   const bodyId = useId();
   const now = Date.now();
-  const closed = issue.status === 'ignored' || issue.status === 'resolved';
+  const closed = issue.status === 'ignored' || issue.status === 'resolved' || issue.status === 'archived';
+  const verifying = issue.status === 'verifying';
+  const hasCommitSlot = issue.status === 'resolved' || verifying;
+  const regressed = issue.history?.length ?? 0;
   const watching = issue.status === 'watching';
   const watchAfter = watching && issue.watchBase !== undefined ? Math.max(0, issue.count - issue.watchBase) : null;
   return (
@@ -102,6 +105,10 @@ export function IssueRow({ issue, expanded, onToggle, fresh, leaving, busy, onSt
                 {watchAfter !== null && (
                   <span className="cz-evolve-issue__watch">观察后再出现 {watchAfter} 次</span>
                 )}
+                {verifying && issue.verifyUntil !== undefined && (
+                  <span className="cz-evolve-issue__watch" title={formatAbsoluteTime(issue.verifyUntil)}>验证至 {formatAbsoluteTime(issue.verifyUntil)}</span>
+                )}
+                {regressed > 0 && <span className="cz-evolve-tag is-warn" title="改动或修复后又出现的次数">复发 {regressed}</span>}
               </span>
             </span>
             <span className="cz-evolve-issue__count" title={`出现 ${issue.count} 次`}>
@@ -109,7 +116,7 @@ export function IssueRow({ issue, expanded, onToggle, fresh, leaving, busy, onSt
             </span>
           </button>
           {/* 已解决的行都留同宽的提交位（没有提交时留空），右侧「×N」计数才能上下对齐 */}
-          {issue.status === 'resolved' && (
+          {hasCommitSlot && (
             <span className="cz-evolve-issue__commit">
               {issue.fixCommit && <FixCommit hash={issue.fixCommit} onNotice={onNotice} />}
             </span>
@@ -117,7 +124,7 @@ export function IssueRow({ issue, expanded, onToggle, fresh, leaving, busy, onSt
         </div>
         <Reveal open={expanded} id={bodyId}>
           <div className="cz-evolve-issue__body">
-            {issue.status === 'resolved' && issue.fixCommit && (
+            {hasCommitSlot && issue.fixCommit && (
               <div className="cz-evolve-block">
                 <div className="cz-evolve-block__k">修复提交</div>
                 <div className="cz-evolve-block__v is-mono">{issue.fixCommit}</div>
@@ -159,6 +166,17 @@ export function IssueRow({ issue, expanded, onToggle, fresh, leaving, busy, onSt
                   <Icon name="undo" size={12} />
                   重新打开
                 </button>
+              ) : verifying ? (
+                <>
+                  <button type="button" className="cz-evolve-btn" disabled={busy} onClick={() => onStatus('open')}>
+                    <Icon name="undo" size={12} />
+                    重新打开
+                  </button>
+                  <button type="button" className="cz-evolve-btn" disabled={busy} onClick={() => onStatus('resolved')}>
+                    <Icon name="check" size={12} />
+                    结束验证
+                  </button>
+                </>
               ) : watching ? (
                 <>
                   <button type="button" className="cz-evolve-btn" disabled={busy} onClick={() => onStatus('open')}>

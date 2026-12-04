@@ -6,6 +6,7 @@ paths:
   - shared/src/evolve.ts
   - server/src/evolve/monitor.ts
   - server/src/evolve/service.ts
+  - server/src/evolve/apply.ts
   - web/src/ui/evolve/
 ---
 
@@ -24,11 +25,21 @@ paths:
 ## 状态
 
 - `open` 待处理：只有它计入面板角标、`summary()` 和 `isDue()`。
-- `resolved` 已解决：evolve apply 的 `issueIds`，或 bug 模式 `resolve --commit`（提交哈希在源码仓库里 `git cat-file -e` 校验，不存在则 400）。只接受 open / watching 的问题。再出现就重开，并把原 `changeId` / `fixCommit` 记进 `history`（`outcome: 'regressed'`）。
-- 按条件判定的问题（记忆收件箱）在整理完成时由 `resolveCondition` 直接转 resolved。
+- `verifying` 验证中：evolve apply 的 `issueIds`，或 bug 模式 `resolve --commit`（提交哈希在源码仓库里 `git cat-file -e` 校验，不存在则 400）。只接受 open / watching 的问题。`verifyUntil = now + issues.verifyDays`（默认 7）。期内再出现：转回 open、`history` 记 `{changeId|fixCommit, outcome:'regressed'}`，并经 `onRegression` 把 `{issueId, at}` 写进变更记录的 `regressions`。期满由每小时定时器（`archive()`）转 resolved；期满后定时器没跑到之前再出现，按 resolved 处理，不算这次变更的复发。
+- `resolved` 已解决：验证期满，或面板「结束验证」/「标为已解决」手动转入。再出现就重开，同样记 `history`。
+- 按条件判定的问题（记忆收件箱）在 apply 改到 `@memory/<ws>` 时由 `resolveCondition('memory:<ws>')` 直接转 resolved，不走验证期。
 - `watching` 观察中：优化时判定暂不改（偶发、任务本身重、证据不足）。转入时记 `watchBase = count`、`watchedAt`；再出现 `WATCH_REOPEN_COUNT`（2）次或收到严重上报时自动重开并立即推送；`max(lastAt, watchedAt)` 超过 `archiveDays` 归档。
 - `ignored` 已忽略：只由用户在面板上手动操作，再出现只追加证据，不计数、不升级严重、不重开，所以 evolve 不用它收尾。
 - `archived` 已归档：`lastAt` 超过 `archiveDays` 的 open 问题（不论次数）、超期的观察中问题、对象已下线（`!isBuiltinTarget`）的问题。归档在加载时和每小时的定时器里执行。再出现就重开。
+
+## 变更效果结论
+
+- 变更记录（`<数据目录>/evolve/changes/<id>.json`）带 `verdict`、`regressions`、`rates`。apply 时写 `pending`；老记录在 `listChanges` 里补 `pending`。
+- `updateChangeVerdicts`（`apply.ts`）在每小时定时器（`EvolveService.runMemoryScan`）里重算验证期和出现率窗口没过完的变更，已回退的跳过：
+  - `regressed`：有 regressions；`pending`：验证期未满；
+  - 期满：关联对象验证期内活动量 ≥ `VERDICT_MIN_ACTIVITY`（10）为 `effective`，否则 `insufficient`；对象都不计活动量时只看复发，判 `effective`。
+- 活动量 `EvolveService.activity(target, from, to)`：`agent:X` = monitor 里 agent=X 的任务数（`jobsSince`）；`skill:Y` = 主会话归因到该 skill 的调用数（`callsSince` + `skillTargetFromSummary`）；`hello:` 暂记 0；其它对象 null（不计）。
+- `rates.before/after`：改动前后各 `RATE_WINDOW_DAYS`（7）天关联问题 hits 数与活动量，面板按「每 10 次活动出现几次」显示（`fmtChangeRate`）。
 
 ## 监控信号
 

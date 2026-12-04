@@ -435,3 +435,17 @@ describe('Monitor 第 1 批新增信号', () => {
     expect(signals).toEqual([{ type: 'redelegated', sessionId: 's1', jobId: 'j2', prevJobId: 'j1', prevAgent: 'research' }]);
   });
 });
+
+describe('Monitor 按时间读取', () => {
+  it('callsSince 只返回此后结束的调用；jobsSince 按 startedAt + durationMs 过滤并丢掉缺 startedAt 的', () => {
+    run('a', {}, 'ok', undefined, 10);
+    const mid = now;
+    run('b', { sessionId: 's2' }, 'ok', undefined, 10);
+    monitor.jobEnd(job('old', { startedAt: 0, durationMs: 100 }));
+    monitor.jobEnd(job('new', { sessionId: 's2', startedAt: mid, durationMs: 100 }));
+    monitor.jobEnd(job('nostart'));
+    expect(monitor.callsSince(mid + 1).map((c) => c.id)).toEqual(['b']);
+    expect(monitor.jobsSince(mid).map((j) => j.jobId)).toEqual(['new']);
+    expect(monitor.jobsSince(0).map((j) => j.jobId).sort()).toEqual(['new', 'old']);
+  });
+});

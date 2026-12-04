@@ -171,23 +171,32 @@ describe('IssueStore 记录与去重', () => {
     expect(kept.layer).toBe('code');
   });
 
-  it('已解决和已归档的再次出现时重开并记 history，已忽略的只留证据', () => {
-    const store = make();
+  it('验证中 / 已解决 / 已归档的再次出现时重开并记 history，已忽略的只留证据', () => {
+    const regressions: [string, string | undefined, number][] = [];
+    const store = make({ onRegression: (i, c, at) => regressions.push([i, c, at]) });
     const { id } = store.report(input());
     store.resolveMany([id, 'missing'], 'chg1');
-    expect(store.get(id)).toMatchObject({ status: 'resolved', changeId: 'chg1' });
+    expect(store.get(id)).toMatchObject({ status: 'verifying', changeId: 'chg1', verifyUntil: now + 7 * DAY });
     const reopened = store.report(input());
     expect(reopened).toMatchObject({ id, status: 'open', count: 2 });
     expect(reopened.changeId).toBeUndefined();
+    expect(reopened.verifyUntil).toBeUndefined();
     expect(reopened.history).toEqual([{ at: now, changeId: 'chg1', outcome: 'regressed' }]);
+    expect(regressions).toEqual([[id, 'chg1', now]]);
+
+    // 已解决（验证期满后）再出现：记 history，但不算进变更的复发
+    store.setStatus(id, 'resolved', 'chg2');
+    expect(store.report(input())).toMatchObject({ status: 'open', count: 3 });
+    expect(store.get(id)!.history).toHaveLength(2);
+    expect(regressions).toHaveLength(1);
 
     store.setStatus(id, 'archived');
-    expect(store.report(input())).toMatchObject({ status: 'open', count: 3 });
+    expect(store.report(input())).toMatchObject({ status: 'open', count: 4 });
 
     store.setStatus(id, 'ignored');
     pushed.length = 0;
     const ignored = store.report(input({ severe: true, evidence: { at: now, sessionId: 's9', note: 'late' } }));
-    expect(ignored).toMatchObject({ status: 'ignored', count: 3, severe: false });
+    expect(ignored).toMatchObject({ status: 'ignored', count: 4, severe: false });
     expect(ignored.evidence.at(-1)?.note).toBe('late');
     expect(triggers()).toEqual([]);
     expect(store.summary().targets).toEqual([]);
@@ -205,7 +214,7 @@ describe('IssueStore 记录与去重', () => {
     expect(store.list('open')).toHaveLength(1);
   });
 
-  it('resolveWithCommit 标为已解决并记录 fixCommit、校验哈希、持久化并推送 summary，重开时清除 fixCommit', async () => {
+  it('resolveWithCommit 转入验证期并记录 fixCommit、校验哈希、持久化并推送 summary，重开时清除 fixCommit', async () => {
     const store = make();
     const a = store.report(input({ title: 'bug A' }));
     const b = store.report(input({ title: 'bug B' }));
@@ -221,21 +230,59 @@ describe('IssueStore 记录与去重', () => {
     const resolved = store.resolveWithCommit([a.id, a.id, 'missing', b.id], `  ${hash}  `);
     expect(resolved).toHaveLength(2);
     expect(resolved).toMatchObject([
-      { id: a.id, status: 'resolved', fixCommit: hash },
-      { id: b.id, status: 'resolved', fixCommit: hash },
+      { id: a.id, status: 'verifying', fixCommit: hash },
+      { id: b.id, status: 'verifying', fixCommit: hash },
     ]);
     expect(pushed).toHaveLength(1);
     expect(pushed[0]!.targets).toEqual([]);
 
     // 落盘后可重新读回
     await store.flush();
-    expect(make().get(a.id)).toMatchObject({ status: 'resolved', fixCommit: hash });
+    expect(make().get(a.id)).toMatchObject({ status: 'verifying', fixCommit: hash });
 
     // 重开后清除 fixCommit
     expect(store.setStatus(a.id, 'open')?.fixCommit).toBeUndefined();
     const reopened = store.report(input({ title: 'bug B' }));
     expect(reopened).toMatchObject({ id: b.id, status: 'open' });
     expect(reopened.fixCommit).toBeUndefined();
+  });
+});
+
+describe('IssueStore 验证期', () => {
+  it('验证期满无复发转已解决；期满后定时器未跑到时再出现也不算复发', () => {
+    const regressions: string[] = [];
+    const store = make({
+      config: () => ({ threshold: 3, archiveDays: 30, verifyDays: 3 }),
+      onRegression: (i) => regressions.push(i),
+    });
+    const a = store.report(input({ title: 'A' }));
+    const b = store.report(input({ title: 'B' }));
+    store.resolveMany([a.id, b.id], 'chg1');
+    expect(store.get(a.id)!.verifyUntil).toBe(now + 3 * DAY);
+    expect(store.list('verifying')).toHaveLength(2);
+    // 验证中不计入待处理
+    expect(store.summary().targets).toEqual([]);
+
+    // 到期前一刻跑过一次定时清理，下一次要一小时后才跑
+    now += 3 * DAY - 1;
+    expect(store.archiveStale()).toBe(0);
+    now += 1;
+    // a 到期后再出现（定时器还没跑）：按已解决重开，不记变更复发
+    expect(store.report(input({ title: 'A' }))).toMatchObject({ status: 'open' });
+    expect(regressions).toEqual([]);
+    expect(store.get(a.id)!.history).toEqual([{ at: now, changeId: 'chg1', outcome: 'regressed' }]);
+    // b 由定时清理转为已解决
+    expect(store.archiveStale()).toBe(1);
+    expect(store.get(b.id)).toMatchObject({ status: 'resolved', changeId: 'chg1' });
+    expect(store.get(b.id)!.verifyUntil).toBeUndefined();
+  });
+
+  it('只有 open / watching 的问题能转入验证期', () => {
+    const store = make();
+    const a = store.report(input({ title: 'A' }));
+    store.setStatus(a.id, 'ignored');
+    expect(store.resolveMany([a.id], 'chg1')).toEqual([]);
+    expect(store.get(a.id)!.status).toBe('ignored');
   });
 });
 
