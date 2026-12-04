@@ -564,6 +564,10 @@ export class Manager {
   private peerSessions = new Set<string>();
   private readonly plans?: PlanStore;
   /** 各会话上次 emitPrompts 见过的 plan prompt id 集合（用于 diff 判 pending / dropped；服务重启后首次 emit 不判消失） */
+  /** 会话间消息（session_send）发送入口，由 server 装配后注入（Runner 的 session_send 工具回调用） */
+  private sessionSender: ((fromId: string, args: Record<string, unknown>) => Promise<{ ok: true; msgId: string } | { ok: false; error: string }>) | null = null;
+  /** 本进程已投递过的会话间消息 id（崩溃重分发 / 临时失败重试时防重复轮次） */
+  private deliveredSessionMsgs = new Set<string>();
   private lastPlanIds = new Map<string, Set<string>>();
   /** 刚执行过 planHandoff 的原会话：随后收到的中断回合结束跳过蓝点 */
   private handoffQuiet = new Set<string>();
@@ -1622,6 +1626,47 @@ export class Manager {
 
   private isPeerSession(id: string): boolean {
     return this.peerSessions.has(id) || Boolean(this.peers?.get?.(id));
+  /** 注入会话间消息发送入口（session_send 工具） */
+  setSessionSender(fn: ((fromId: string, args: Record<string, unknown>) => Promise<{ ok: true; msgId: string } | { ok: false; error: string }>) | null): void {
+    this.sessionSender = fn;
+  }
+
+  /** 本机是否有这个会话（内存里有 cwd 或磁盘记录找得到） */
+  async sessionExists(id: string): Promise<boolean> {
+    if (!isSafeId(id)) return false;
+    return Boolean(this.cwdOf.get(id) ?? (await this.sessions.findCwd(id)));
+  }
+
+  /**
+   * 会话间消息投递（session_send 的接收侧）：返回 'ok' 表示已写入 stdin / 已开始执行 / 已写入 queueStore 排队；
+   * 'not_found' 表示目标会话不存在（永久失败）；其余异常（如写 stdin 失败）原样抛出，由信箱保留重试。
+   * 同一 msgId 重复调用不产生重复轮次。不写会话级来源（peers / peerSessions）。
+   */
+  async deliverSessionMessage(p: {
+    toId: string;
+    text: string;
+    msgId: string;
+    mode: 'next' | 'later';
+    source?: 'peer' | 'system';
+  }): Promise<'ok' | 'not_found'> {
+    this.requireId(p.toId);
+    this.requireMsgId(p.msgId);
+    if (this.deliveredSessionMsgs.has(p.msgId)) return 'ok';
+    const queued =
+      this.queueStore?.read(p.toId).some((m) => m.id === p.msgId) ||
+      this.runners.get(p.toId)?.queueItems().some((q) => q.id === p.msgId);
+    if (queued) {
+      this.deliveredSessionMsgs.add(p.msgId);
+      return 'ok';
+    }
+    const cwd = this.cwdOf.get(p.toId) ?? (await this.sessions.findCwd(p.toId));
+    if (!cwd) return 'not_found';
+    const config = this.configs?.get(p.toId) ?? { model: 'sonnet', effort: 'medium' };
+    this.sendInternal(p.toId, cwd, p.text, config, { isNew: false, msgId: p.msgId, mode: p.mode, source: p.source ?? 'peer' });
+    this.deliveredSessionMsgs.add(p.msgId);
+    return 'ok';
+  }
+
   }
 
   private notifyPeerTurnEnd(id: string, info?: TurnEndInfo): void {
@@ -2663,6 +2708,8 @@ export class Manager {
             this.initSkills.set(id, list);
             this.initSkillsByCwd.set(cwd, list);
             this.reapplySkillModesAfterInit(id, cwd);
+      sessionSend: (fromId, args) =>
+        this.sessionSender ? this.sessionSender(fromId, args) : Promise.resolve({ ok: false as const, error: '会话间消息暂不可用' }),
           }
           if (ev?.type === 'system' && ev.subtype === 'init' && Array.isArray(ev.slash_commands)) {
             const list = ev.slash_commands.filter((x): x is string => typeof x === 'string');

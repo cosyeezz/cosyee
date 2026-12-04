@@ -1,0 +1,78 @@
+// Manager.deliverSessionMessage（session_send 接收侧）：mode 映射、目标不存在、按 msgId 幂等、不写会话级来源。
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Manager } from './claude/manager.js';
+import { Sessions } from './sessions.js';
+import { DotState } from './state.js';
+import { StateStore } from './workspaces.js';
+
+const TO = '33333333-3333-4333-8333-333333333333';
+
+describe('Manager.deliverSessionMessage', () => {
+  let dir: string;
+  let manager: Manager;
+  let sent: Array<{ id: string; cwd: string; text: string; opts: Record<string, unknown> }>;
+  const peerSet = vi.fn(() => true);
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-sessionsend-'));
+    const store = new StateStore(path.join(dir, 'state.json'));
+    const dots = new DotState(store);
+    const sessions = new Sessions(dots);
+    vi.spyOn(sessions, 'findCwd').mockImplementation(async (id: string) => (id === TO ? dir : null));
+    manager = new Manager({
+      dots,
+      sessions,
+      claudePath: 'node',
+      peers: { get: () => undefined, set: peerSet },
+      retryPollMs: 0,
+    });
+    sent = [];
+    vi.spyOn(manager as unknown as { sendInternal: (...a: unknown[]) => void }, 'sendInternal').mockImplementation(
+      (...a: unknown[]) => {
+        sent.push({ id: a[0] as string, cwd: a[1] as string, text: a[2] as string, opts: a[4] as Record<string, unknown> });
+      },
+    );
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('steer → next、queue → later，source 为 peer，isNew 为 false', async () => {
+    const a = randomUUID();
+    const b = randomUUID();
+    expect(await manager.deliverSessionMessage({ toId: TO, text: 'x', msgId: a, mode: 'next' })).toBe('ok');
+    expect(await manager.deliverSessionMessage({ toId: TO, text: 'y', msgId: b, mode: 'later' })).toBe('ok');
+    expect(sent.map((s) => s.opts)).toEqual([
+      { isNew: false, msgId: a, mode: 'next', source: 'peer' },
+      { isNew: false, msgId: b, mode: 'later', source: 'peer' },
+    ]);
+    expect(sent[0].cwd).toBe(dir);
+    expect(peerSet).not.toHaveBeenCalled();
+  });
+
+  it('同一 msgId 重复投递只发一次', async () => {
+    const id = randomUUID();
+    await manager.deliverSessionMessage({ toId: TO, text: 'x', msgId: id, mode: 'next' });
+    await manager.deliverSessionMessage({ toId: TO, text: 'x', msgId: id, mode: 'next' });
+    expect(sent).toHaveLength(1);
+  });
+
+  it('目标会话不存在返回 not_found', async () => {
+    const res = await manager.deliverSessionMessage({
+      toId: '44444444-4444-4444-8444-444444444444',
+      text: 'x',
+      msgId: randomUUID(),
+      mode: 'next',
+    });
+    expect(res).toBe('not_found');
+    expect(sent).toHaveLength(0);
+    expect(await manager.sessionExists('44444444-4444-4444-8444-444444444444')).toBe(false);
+    expect(await manager.sessionExists(TO)).toBe(true);
+  });
+});

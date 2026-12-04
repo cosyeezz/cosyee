@@ -95,6 +95,7 @@ import { CollabDb } from './collab/db.js';
 import { CollabExecutor } from './collab/executor.js';
 import { Mailbox } from './collab/mailbox.js';
 import { CollabPeers } from './collab/peers.js';
+import { SessionMessenger } from './collab/sessionMsg.js';
 import { AgyCli } from './delegate/agyCli.js';
 import { DelegateRecorder } from './delegate/record.js';
 import { delegateQuota } from './delegate/quota.js';
@@ -455,7 +456,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     forkSrcOf: (id) => store.state.forks[id]?.src ?? null,
     repliesOf: (id) => replies.get(id),
     peerOf: (id) => store.getSessionPeer(id),
-    peerMsgIdsOf: (id) => collabDb.listInTurnMsgIdsBySession(id),
+    peerMsgIdsOf: (id) => [...collabDb.listInTurnMsgIdsBySession(id), ...collabDb.listLocalTurnMsgIdsBySession(id)],
     delegateEntries: (id, toolUseId) => delegateRecord.read(id, toolUseId),
     delegateUsages: (id) => delegateRecord.listUsage(id),
     // 两种模式都返回会话实际账号 id（pin ?? 并行绑定 ?? 当前全局账号）
@@ -998,6 +999,15 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     collabWorkspace: () => store.collabWorkspace(),
     defaultConfig: () => store.state.defaults ?? { model: 'sonnet', effort: 'medium' },
   });
+  // 会话间消息（session_send）：Runner 的工具回调经 Manager 转到这里
+  const sessionMessenger = new SessionMessenger({
+    db: collabDb,
+    mailbox: collabMailbox,
+    peers: collabPeers,
+    manager,
+    titleOf: (id) => sessions.cachedTitle(id),
+  });
+  manager.setSessionSender((fromId, args) => sessionMessenger.send(fromId, args));
   const drain = new DrainController({
     manager,
     delegates: {

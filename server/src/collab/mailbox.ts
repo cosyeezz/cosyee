@@ -14,6 +14,8 @@ const VALID_MAIL_TYPES: ReadonlySet<string> = new Set<MailType>([
   'task.cancel',
   'task.status',
   'task.result',
+  'session.msg',
+  'session.msg.failed',
 ]);
 
 export interface MailEnvelope {
@@ -34,7 +36,8 @@ export interface MailboxPeers {
   isOverrideMode?(): boolean;
 }
 
-export type MailHandler = (mail: MailInRow, payload: Record<string, unknown>) => Promise<void> | void;
+/** 返回 'retry' 表示临时失败：邮件保持未处理，下次分发（新邮件 / 启动 / 定时重分发）时重试 */
+export type MailHandler = (mail: MailInRow, payload: Record<string, unknown>) => Promise<void | 'retry'> | void | 'retry';
 
 export interface MailboxOptions {
   db: CollabDb;
@@ -43,6 +46,8 @@ export interface MailboxOptions {
   now?: () => number;
   backoffMs?: readonly number[];
   sendTimeoutMs?: number;
+  /** 处理器返回 'retry' 后的重分发间隔，默认 30s */
+  redispatchMs?: number;
 }
 
 function isObj(v: unknown): v is Record<string, unknown> {
@@ -133,6 +138,8 @@ export class Mailbox {
   private readonly now: () => number;
   private readonly backoffMs: readonly number[];
   private readonly sendTimeoutMs: number;
+  private readonly redispatchMs: number;
+  private redispatchTimer: ReturnType<typeof setTimeout> | null = null;
 
   private readonly handlers = new Map<MailType, MailHandler>();
   private readonly deliveredListeners = new Set<(mail: MailOutRow) => void>();
@@ -155,6 +162,7 @@ export class Mailbox {
     this.now = opts.now ?? Date.now;
     this.backoffMs = opts.backoffMs && opts.backoffMs.length > 0 ? [...opts.backoffMs] : MAIL_BACKOFF_MS;
     this.sendTimeoutMs = opts.sendTimeoutMs ?? DEFAULT_SEND_TIMEOUT_MS;
+    this.redispatchMs = opts.redispatchMs ?? 30_000;
   }
 
   /** 注册某类邮件的接收处理器（每个类型一个处理器） */
@@ -203,6 +211,8 @@ export class Mailbox {
     }
     this.retryTimers.clear();
     this.pendingForceFlush.clear();
+    if (this.redispatchTimer) clearTimeout(this.redispatchTimer);
+    this.redispatchTimer = null;
   }
 
   /**
@@ -216,8 +226,10 @@ export class Mailbox {
     turn: number,
     payload: Record<string, unknown>,
     extraTx?: () => void,
+    /** 指定邮件 id（缺省随机生成）；会话间消息用它让 msgId 等于邮件 id */
+    fixedId?: string,
   ): MailOutRow {
-    const id = randomUUID();
+    const id = fixedId ?? randomUUID();
     const createdAt = this.now();
     const payloadStr = JSON.stringify(payload);
     const row = this.db.transaction(() => {
@@ -255,6 +267,20 @@ export class Mailbox {
       this.scheduleDispatch();
     }
     return { ok: true, dup: !inserted };
+  }
+
+  /**
+   * 本机收件：不走 HTTP，直接以本机名义走与远端收件相同的入箱逻辑（按 id 去重）并异步分发。
+   * 同一 id 重复调用返回 dup: true。
+   */
+  receiveLocal(
+    id: string,
+    type: MailType,
+    taskId: string,
+    turn: number,
+    payload: Record<string, unknown>,
+  ): { ok: true; dup: boolean } {
+    return this.receive({ id, from: this.peers.selfName(), type, taskId, turn, payload, createdAt: this.now() });
   }
 
   /** 冲刷所有有待投递邮件的机器 */
@@ -301,6 +327,15 @@ export class Mailbox {
     });
   }
 
+  private scheduleRedispatch(): void {
+    if (this.stopped || this.redispatchTimer) return;
+    this.redispatchTimer = setTimeout(() => {
+      this.redispatchTimer = null;
+      this.scheduleDispatch();
+    }, this.redispatchMs);
+    this.redispatchTimer.unref?.();
+  }
+
   private async dispatchLoop(): Promise<void> {
     if (this.dispatching || this.stopped || this.db.isClosed) return;
     this.dispatching = true;
@@ -321,7 +356,11 @@ export class Mailbox {
             continue;
           }
           try {
-            await handler(row, payload);
+            const outcome = await handler(row, payload);
+            if (outcome === 'retry') {
+              this.scheduleRedispatch();
+              continue;
+            }
             if (!this.db.isClosed) {
               this.db.markMailInProcessed(row.id, this.now(), null);
             }

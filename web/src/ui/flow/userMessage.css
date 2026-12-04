@@ -139,3 +139,10 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* 会话间消息来源的 sessionId：等宽小字，悬停 title 给完整值 */
+.cz-flow__peer-sid {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: 0.92em;
+  opacity: 0.8;
+}

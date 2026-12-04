@@ -4,7 +4,14 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 
-export type MailType = 'task.new' | 'task.append' | 'task.cancel' | 'task.status' | 'task.result';
+export type MailType =
+  | 'task.new'
+  | 'task.append'
+  | 'task.cancel'
+  | 'task.status'
+  | 'task.result'
+  | 'session.msg'
+  | 'session.msg.failed';
 export type CollabRole = 'out' | 'in';
 export type TurnState = 'sent' | 'queued' | 'running' | 'done' | 'error' | 'cancelled';
 
@@ -147,6 +154,14 @@ CREATE TABLE IF NOT EXISTS collab_turn (
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (task_id, turn)
 );
+
+CREATE TABLE IF NOT EXISTS local_turn (
+  msg_id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  origin TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_local_turn_session ON local_turn(session_id);
 `;
 
 function asStr(v: unknown): string {
@@ -481,6 +496,26 @@ export class CollabDb {
          JOIN collab_task k ON k.task_id = t.task_id
          WHERE k.role = 'in' AND k.session_id = ? AND t.msg_id IS NOT NULL`,
       )
+      .all(sessionId) as Array<{ msg_id: unknown }>;
+    return rows.map((r) => String(r.msg_id));
+  }
+
+  /** 会话间消息（session.msg）在接收方落成的本地轮次：按 msg_id 幂等，origin 为发送方 JSON */
+  insertLocalTurn(row: { msg_id: string; session_id: string; origin: string; created_at: number }): boolean {
+    const res = this.db
+      .prepare('INSERT OR IGNORE INTO local_turn (msg_id, session_id, origin, created_at) VALUES (?, ?, ?, ?)')
+      .run(row.msg_id, row.session_id, row.origin, row.created_at);
+    return Number(res.changes) > 0;
+  }
+
+  hasLocalTurn(msgId: string): boolean {
+    return Boolean(this.db.prepare('SELECT 1 AS ok FROM local_turn WHERE msg_id = ?').get(msgId));
+  }
+
+  /** 列出某会话收到的会话间消息 id，供历史接口标记 fromPeer */
+  listLocalTurnMsgIdsBySession(sessionId: string): string[] {
+    const rows = this.db
+      .prepare('SELECT msg_id FROM local_turn WHERE session_id = ? ORDER BY created_at ASC')
       .all(sessionId) as Array<{ msg_id: unknown }>;
     return rows.map((r) => String(r.msg_id));
   }

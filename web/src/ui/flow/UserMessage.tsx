@@ -5,10 +5,11 @@ import { createPortal } from 'react-dom';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { getHighlightPlugins, useHighlightVersion } from './highlight';
-import { isElementRef, parsePeerHeader, type Attachment, type PreviewInfo, type ReplySource } from '@cosyee/shared';
+import { isElementRef, parsePeerHeader, parseSessionMsgFooter, type Attachment, type PreviewInfo, type ReplySource } from '@cosyee/shared';
 import { Icon, type IconName } from '../icons/Icon';
 import { parseQuotes } from '../../core/quote';
 import { api } from '../../core/api';
+import { useLocalMachine } from '../../core/localMachine';
 import { elementName, expandLabels } from '../../core/composer';
 import { uploadExpired, uploadRef } from '../../core/uploads';
 import { ExternalLink } from '../browser/LinkMenu';
@@ -232,9 +233,17 @@ export const UserMessage = memo(function UserMessage({
 }) {
   const flowMeta = useFlowMeta();
   // 其它机器委派来的任务：优先用结构化 peer prop；旧消息仍从文本信封头解析并剥离说明头
-  const parsedPeer = useMemo(() => parsePeerHeader(fullText), [fullText]);
-  const peer = peerProp ?? parsedPeer;
-  const text = parsedPeer ? parsedPeer.body : fullText;
+  // 会话间消息（session_send）：来源取自末尾来源行，优先于会话级来源；正文去掉来源行
+  const sessionMsg = useMemo(() => parseSessionMsgFooter(fullText), [fullText]);
+  const localMachine = useLocalMachine(sessionMsg !== null);
+  const parsedPeer = useMemo(() => (sessionMsg ? null : parsePeerHeader(fullText)), [sessionMsg, fullText]);
+  const peer = sessionMsg ? null : (peerProp ?? parsedPeer);
+  const text = sessionMsg ? sessionMsg.body : parsedPeer ? parsedPeer.body : fullText;
+  const sessionMsgMachine = sessionMsg
+    ? localMachine && sessionMsg.machine.toLowerCase() === localMachine.toLowerCase()
+      ? '本机'
+      : sessionMsg.machine
+    : '';
   const planFrom = isFirstTurn ? flowMeta.planFrom : undefined;
   const trimmedText = text.trimStart();
   const isExecPlan = Boolean(planFrom && trimmedText.startsWith(PLAN_EXEC_PREFIX));
@@ -361,7 +370,18 @@ export const UserMessage = memo(function UserMessage({
         )}
         <CopyButton text={raw} />
       </div>
-      <div className={`cz-flow__bubble cz-spot${peer ? ' cz-flow__bubble--peer' : ''}${collapsed ? ' is-collapsed' : ''}`} ref={bubbleRef}>
+      <div className={`cz-flow__bubble cz-spot${peer || sessionMsg ? ' cz-flow__bubble--peer' : ''}${collapsed ? ' is-collapsed' : ''}`} ref={bubbleRef}>
+        {sessionMsg && (
+          <div
+            className="cz-flow__peer-from"
+            title={`会话间消息 · 来自 ${sessionMsgMachine}${sessionMsg.title ? ` · 会话「${sessionMsg.title}」` : ''} · ${sessionMsg.sessionId}`}
+          >
+            <Icon name="collab-pc" size={13} className="cz-flow__peer-icon" />
+            {sessionMsg.title && <span className="cz-flow__peer-title">会话「{sessionMsg.title}」</span>}
+            <span className="cz-flow__peer-machine">{sessionMsg.title ? '· ' : '来自 '}{sessionMsgMachine}</span>
+            <span className="cz-flow__peer-sid" title={sessionMsg.sessionId}>{sessionMsg.sessionId.slice(0, 8)}</span>
+          </div>
+        )}
         {peer && (
           <div className="cz-flow__peer-from" title={peer.title ? `来自 ${peer.machine} · 会话「${peer.title}」` : `来自 ${peer.machine}`}>
             <Icon name="collab-pc" size={13} className="cz-flow__peer-icon" />

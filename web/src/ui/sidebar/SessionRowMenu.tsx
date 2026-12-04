@@ -1,6 +1,7 @@
 // 会话行的操作菜单：行尾一个「⋯」按钮（悬停 / 聚焦时出现），右键整行也能打开。
-// 菜单项：置顶 / 取消置顶、切换账号 ›（各账号剩余额度）、定位执行会话 / 定位计划来源（有计划互链时）、删除会话（二次确认）。
+// 菜单项：置顶 / 取消置顶、切换账号 ›（各账号剩余额度）、定位执行会话 / 定位计划来源（有计划互链时）、复制会话 ID、删除会话（二次确认）。
 import type { SessionSummary } from '@cosyee/shared';
+import { copyText } from '../../core/browser';
 import type { MenuEntry } from '../menus/Menu';
 import './SessionRowMenu.css';
 
@@ -100,6 +101,8 @@ export function sessionRowMenu({
       items.push({ key: 'plan:from', icon: 'plan', label: '定位计划来源', onSelect: () => onLocate(from.sessionId, from.toolUseId) });
     }
   }
+  // 复制会话 ID（给 session_send 等需要 sessionId 的场合）
+  items.push({ key: 'copy-id', icon: 'copy', label: '复制会话 ID', onSelect: () => { void copyText(s.id); } });
   items.push({ kind: 'sep', key: 'sep:del' });
   if (running) {
     items.push({ key: 'delete', icon: 'trash', label: '删除会话', note: '正在执行，不能删除', disabled: true });

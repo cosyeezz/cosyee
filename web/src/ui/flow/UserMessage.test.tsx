@@ -517,3 +517,36 @@ describe('UserMessage 跨机消息', () => {
     expect(h2.querySelector('.cz-flow__peer-from')).toBeNull();
   });
 });
+
+describe('UserMessage 会话间消息', () => {
+  const SID = 'aaaaaaaa-0000-4000-8000-000000000001';
+  it('按末尾来源行显示来源会话、机器（本机显示「本机」）与 sessionId，正文去掉来源行', async () => {
+    const info = vi.spyOn(api, 'collabInfo').mockResolvedValue({ version: '1', machine: 'win-a', workspace: '', defaults: { model: 'sonnet', effort: 'medium' } });
+    const h = render(`**改用** 方案 B
+
+⟦会话间消息｜来自会话「计划会话」｜machine: win-a｜sessionId: ${SID}⟧`, [], undefined, { machine: 'other' });
+    await act(async () => {});
+    const bubble = h.querySelector('.cz-flow__bubble')!;
+    expect(bubble.classList.contains('cz-flow__bubble--peer')).toBe(true);
+    const from = bubble.querySelector('.cz-flow__peer-from')!;
+    expect(from.textContent).toBe('会话「计划会话」· 本机aaaaaaaa');
+    expect(from.querySelector('.cz-flow__peer-sid')!.getAttribute('title')).toBe(SID);
+    expect(bubble.querySelector('strong')?.textContent).toBe('改用');
+    expect(bubble.textContent).not.toContain('⟦会话间消息');
+
+    act(() => root?.unmount());
+    host?.remove();
+    const h2 = render(`hi
+
+⟦会话间消息｜machine: mac-b｜sessionId: ${SID}⟧`);
+    await act(async () => {});
+    expect(h2.querySelector('.cz-flow__peer-from')!.textContent).toBe('来自 mac-baaaaaaaa');
+    info.mockRestore();
+  });
+
+  it('送达失败通知按普通文字显示，不崩', () => {
+    const h = render(`⟦会话间消息送达失败｜消息 id: x｜目标 sessionId: ${SID}｜原因：目标会话不存在⟧`);
+    expect(h.querySelector('.cz-flow__bubble--peer')).toBeNull();
+    expect(h.textContent).toContain('会话间消息送达失败');
+  });
+});

@@ -42,6 +42,7 @@ import {
   REQUEST_COMPACTION_TOOL,
   REQUEST_COMPACTION_TOOL_NAME,
 } from '../delegate/mcp.js';
+import { SESSION_SEND_TOOL, sessionSendOkText } from '../collab/sessionMsg.js';
 import type { EvolveService } from '../evolve/service.js';
 import { currentEvolveWrapper } from '../evolve/skill.js';
 import { DelegateJobs } from '../delegate/jobs.js';
@@ -162,6 +163,8 @@ export interface RunnerInit {
   cavemanPrompt?: () => string;
   /** 跨机协同会话的系统提示词（非跨机会话返回空串）；启动时读取一次 */
   peerPrompt?: () => string;
+  /** session_send 工具回调：fromSessionId 是本会话；成功返回消息 id，校验失败返回错误文本 */
+  sessionSend?: (fromSessionId: string, args: Record<string, unknown>) => Promise<{ ok: true; msgId: string } | { ok: false; error: string }>;
   /** 用户消息写给 CLI 前的改写（附上句中引用的 skill 正文）；界面与排队列表仍用原文 */
   expandText?: (text: string) => string;
   /** 用哪个账号启动（多账号）：dir 为 null = 默认账号；不传 = 当前账号 */
@@ -568,6 +571,7 @@ export class Runner {
     this.rtkBin = init.rtkBin;
     this.cavemanPrompt = init.cavemanPrompt;
     this.peerPrompt = init.peerPrompt;
+    this.sessionSend = init.sessionSend;
     this.expandText = init.expandText;
     this.agentDefaults = init.agentDefaults;
     this.delegateJobs = init.delegateJobs;
@@ -654,6 +658,7 @@ export class Runner {
   private readonly rtkBin?: () => string | null;
   private readonly cavemanPrompt?: () => string;
   private readonly peerPrompt?: () => string;
+  private readonly sessionSend?: RunnerInit['sessionSend'];
   private _startPeerPrompt: string | null = null;
   private initArgs: { isNew: boolean; flagSettings?: () => Record<string, unknown>; pluginDir?: () => string | null };
   /** API / Kiro 账号这次启动用的私有 settings 文件（含密钥），进程退出后删掉 */
@@ -1166,6 +1171,16 @@ export class Runner {
             return {
               content: [{ type: 'text', text: 'Compaction scheduled. End your turn now with a one-line status.' }],
             };
+          },
+        },
+        {
+          def: SESSION_SEND_TOOL,
+          call: async (args) => {
+            if (!this.sessionSend) return { content: [{ type: 'text', text: '会话间消息暂不可用' }], isError: true };
+            const res = await this.sessionSend(this.sessionId, args ?? {});
+            return res.ok
+              ? { content: [{ type: 'text', text: sessionSendOkText(res.msgId) }] }
+              : { content: [{ type: 'text', text: res.error }], isError: true };
           },
         },
       ],

@@ -1,1 +1,2 @@
 - 跨机协作信箱：可靠投递、去重、A/B 执行与重启恢复、跨机会话置顶豁免、协同工作空间默认目录 → mailbox.md
+- 会话间消息 session_send：会话发消息给本机/跨机会话、session.msg 投递、失败通知、来源行气泡、复制会话 ID → session-send.md
