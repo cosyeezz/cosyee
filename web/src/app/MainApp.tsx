@@ -84,6 +84,7 @@ const EntityPreview = lazy(() => import('../ui/preview/EntityPreview').then((m) 
 import { Composer, type ComposerHandle } from '../ui/composer/Composer';
 import { writeSessionDraft } from '../ui/composer/draft';
 import { rewriteEvolve, withLocalCommands } from '../ui/composer/slash';
+import { carrySketchEdits } from '../ui/sketch/sketchEdits';
 import { TransferNotice } from '../ui/transfer/TransferNotice';
 import { useEvolveFeed } from '../ui/evolve/useEvolveFeed';
 import { BootSkeleton, ContextSkeleton } from './BootSkeleton';
@@ -1165,8 +1166,8 @@ export function MainApp() {
       if (feedback) promptRepliesRef.current!.send(sel.id, enterPlanId, { kind: 'declinePlan', feedback });
       return undefined;
     }
-    return sendText(rewriteEvolve(text), mode, replyTo);
-  }, [sendText, reviewPlanId, enterPlanId, sel]);
+    return sendText(carrySketchEdits(current?.id, rewriteEvolve(text)), mode, replyTo);
+  }, [sendText, reviewPlanId, enterPlanId, sel, current?.id]);
 
   const onQueueSendNow = useCallback((id: string) => {
     if (sel) socket.send({ t: 'queue.sendNow', sessionId: sel.id, id });
@@ -2229,11 +2230,12 @@ export function MainApp() {
       delegates: view?.delegates ?? NO_JOBS,
       planHandoffs: current?.planHandoffs,
       planFrom: current?.planFrom,
+      sessionId: current?.id,
       findSession,
       onJumpSession,
       focusTool,
     }),
-    [mcpKey, subagents?.config, pricing, view?.delegates, current?.planHandoffs, current?.planFrom, findSession, onJumpSession, focusTool],
+    [mcpKey, subagents?.config, pricing, view?.delegates, current?.planHandoffs, current?.planFrom, current?.id, findSession, onJumpSession, focusTool],
   );
 
   // 输入框是浮在会话流上的磨砂卡片：量出它的高度，会话流底部按 --composer-h 让出位置

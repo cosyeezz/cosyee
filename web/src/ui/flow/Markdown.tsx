@@ -11,6 +11,8 @@ import { ExternalLink } from '../browser/LinkMenu';
 import { useFiles } from '../files/FileContext';
 import { FilePathLink } from '../files/FilePathLink';
 import { ImageThumbs, imageGroup, isImagePath } from '../files/ImageThumbs';
+import { SketchFence } from '../sketch/LazySketch';
+import { hideOpenSketch } from '../sketch/sketchEdits';
 
 const remarkPlugins = [remarkGfm];
 
@@ -349,6 +351,7 @@ const components: Components = {
       const cls = (el.props as { className?: string }).className ?? '';
       lang = /language-([\w+#-]+)/.exec(cls)?.[1];
     }
+    if (lang === 'sketch') return <SketchFence src={nodeText(children).replace(/\n$/, '')} />;
     return (
       <MdCodeBlock lang={lang} text={nodeText(children).replace(/\n$/, '')}>
         {children}
@@ -403,7 +406,7 @@ export const Markdown = memo(function Markdown({ text, className, baseFile }: { 
     <div className={`cz-flow__md${className ? ' ' + className : ''}`}>
       <BaseFileContext.Provider value={baseFile}>
         <ReactMarkdown remarkPlugins={remarkPlugins} rehypePlugins={rehypePlugins} components={components} urlTransform={urlTransform}>
-          {text}
+          {hideOpenSketch(text)}
         </ReactMarkdown>
       </BaseFileContext.Provider>
     </div>

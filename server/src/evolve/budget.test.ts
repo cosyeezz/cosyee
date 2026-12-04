@@ -1,5 +1,11 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { checkBudget, countChars, countRules, estimateTokens } from './budget.js';
+import { checkBudget, checkSkillTokens, countChars, countRules, estimateTokens, isSkillTokenFile, skillTokenUsage } from './budget.js';
+import { SKILL_DIR_BY_NAME, SKILL_TOKEN_BUDGETS } from './targets.js';
+
+const SRC = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 describe('提示词预算', () => {
   it('按码点计字数，空白也算', () => {
@@ -50,5 +56,34 @@ describe('提示词预算', () => {
     expect(estimateTokens('')).toBe(0);
     expect(estimateTokens('中文，abcdefgh')).toBe(5);
     expect(estimateTokens('abcde')).toBe(2);
+  });
+});
+
+describe('内置 skill token 上限', () => {
+  const walk = (d: string, base = ''): string[] =>
+    fs.readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(path.join(d, e.name), `${base}${e.name}/`) : [`${base}${e.name}`]));
+
+  it('每个内置 skill 都有上限，出厂文件不超限', () => {
+    for (const [name, dir] of Object.entries(SKILL_DIR_BY_NAME)) {
+      const budget = SKILL_TOKEN_BUDGETS[name];
+      expect(budget, `SKILL_TOKEN_BUDGETS.${name}`).toBeDefined();
+      const root = path.join(SRC, dir, 'assets');
+      const files: Record<string, string> = {};
+      for (const rel of walk(root)) if (isSkillTokenFile(rel)) files[rel] = fs.readFileSync(path.join(root, rel), 'utf8').replace(/\r\n/g, '\n');
+      expect(checkSkillTokens(name, budget!, {}, files), name).toEqual([]);
+    }
+  });
+
+  it('占位符按 60 字符计；超限只减不增', () => {
+    expect(skillTokenUsage({ 'SKILL.md': '{{UI}}' }).body).toBe(15);
+    expect(skillTokenUsage({ 'SKILL.md': '中', 'references/a.md': '中文', 'scripts/x.md': '中' })).toEqual({ body: 1, refs: { 'references/a.md': 2 }, refTotal: 2 });
+    const budget = { body: 2, refEach: 2, refTotal: 3 };
+    expect(checkSkillTokens('x', budget, {}, { 'SKILL.md': '中中中' })[0]).toMatch(/正文 token 超出上限：3 > 2/);
+    // 已超限：变短放行，变长拒绝
+    expect(checkSkillTokens('x', budget, { 'SKILL.md': '中中中中' }, { 'SKILL.md': '中中中' })).toEqual([]);
+    expect(checkSkillTokens('x', budget, {}, { 'references/a.md': '中中', 'references/b.md': '中中' })).toEqual([
+      'cosyee:x reference 合计 token 超出上限：4 > 3',
+    ]);
+    expect(checkSkillTokens('x', { body: 9, refEach: 0, refTotal: 0 }, {}, { 'references/a.md': '中' })).toHaveLength(2);
   });
 });

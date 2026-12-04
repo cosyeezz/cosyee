@@ -1,6 +1,6 @@
 ---
 name: {{SKILL_NAME}}
-description: 设计、实现、打磨网页或桌面应用界面与交互动效，或画灰阶线稿/草图/示意图时使用：新做或改版页面/组件、调样式布局、修溢出对齐、做选中/展开/悬停/拖拽/加载动效、用户说「丑」「不精致」「动画不对」「布局乱」；以及要线稿、草图、布局初稿、示意图，或在确认、解释界面需求与方案时画个图（「你说的是这样吗」「方案大概长这样」）。带草图渲染与截图/录帧/对比验收闭环。不用于纯后端逻辑、只改文案不动样式、与界面无关的重构，或纯数据图表。
+description: 设计、实现、打磨网页或桌面应用界面与交互动效时使用：新做或改版页面/组件、调样式布局、修溢出对齐、做选中/展开/悬停/拖拽/加载动效、用户说「丑」「不精致」「动画不对」「布局乱」。带截图/录帧/对比验收闭环。不用于纯后端逻辑、只改文案不动样式、与界面无关的重构、纯数据图表，也不用于画示意图和草图。
 ---
 
 # 界面设计与动效
@@ -14,19 +14,17 @@ description: 设计、实现、打磨网页或桌面应用界面与交互动效�
 {{UI}} compare <before.png> <after.png> <out.png> [--labels before,after] [--stack h|v]
 {{UI}} diff <baseDir> <curDir> <outPrefix> [--threshold 0.005]
 {{UI}} probe <url> --act <act> --sel <css> [--props transform,opacity,rect] [--ms 800] [--every 16]
-{{UI}} sketch <src.html> [--out <png>] [--width <px>] [--scale <n>]
-{{UI}} sketch new <file> [--force]
 {{UI}} spec init|extract|validate|gen|lint|baseline|codegen [--baseline] [--write] [--design <id>] [--out <file.tsx>] [--name <组件名>] [--check]
 ```
 
-- `shot` 输出 `sheet` 总览图（默认开，长边 `<= 1568`）与 `checks{counts,total,issues}`；`check` 不出图，仅输出截断/溢出、对比度、1–3px 错位 JSON；`rec` 输出关键帧拼图、残影图与 `summary`；`diff` 逐像素比对防误伤；`sketch` 把 body 片段套内置灰阶线框样式自动裁边渲染为 PNG + `.preview.html`。
+- `shot` 输出 `sheet` 总览图（默认开，长边 `<= 1568`）与 `checks{counts,total,issues}`；`check` 不出图，仅输出截断/溢出、对比度、1–3px 错位 JSON；`rec` 输出关键帧拼图、残影图与 `summary`；`diff` 逐像素比对防误伤。
 - `--pre`/`--act`/`--states`/`--scenario` 支持真实输入 `hover:<sel>`、`click:<sel>`、`press:<key>`、`wait:<ms>`（`;` 串联，经 CDP 触发 `:hover`）；JS `__ui.hover`/`__ui.click` 为合成事件不触发 `:hover`；`!` 开头为原始 CDP JSON 数组。`--sel`/`--clip` 支持裸选择器；`--theme-js` 中 `THEME` 替换为带引号字面量。`UI_BROWSER` 指定浏览器路径，无参运行看完整帮助。
 - 有统一预览页时优先配合 `--sel` 裁剪取图，手法与坑见 `references/verify.md`。
 - `spec` 管项目设计规范（`design/ui-spec.json` + `design/designs/*.json`，唯一来源）：`validate` 查完整性与对比度，`gen` 生成 tokens.css / `design/ui-spec.md` / `design/gallery.html`，`lint --baseline` 是硬门槛（新增违规退出码 1），`codegen` 校验画板布局 JSON（`design/boards/<id>.json`）并生成 TSX 结构代码与 lint 结果。有规范时 `shot`/`check` 不传 `--widths` 默认用规范里的预设尺寸。
 
-## 只画示意图（线稿）
+## 示意图、草图、布局初稿
 
-线稿只用于**解释方案、梳理结构或确认需求时画示意图**（「你说的是这样吗」「方案大概长这样」），走本节，**不走下方完整闭环**：读 `references/sketch.md`，用 `{{UI}} sketch <src.html>` 出图（起稿用 `sketch new`），很小的示意直接用字符画；每轮 1 张图、自己最多看 1 次，交付 PNG 链接或用内置浏览器开 `.preview.html`。项目已有设计规范时，新界面布局直接用「画板」拼真实组件，不用灰阶线稿。
+用 `cosyee:sketch`，不走下方闭环。项目已有设计规范时，新界面布局直接用「画板」拼真实组件。
 
 ## 分工
 
@@ -50,7 +48,7 @@ description: 设计、实现、打磨网页或桌面应用界面与交互动效�
 ## 必走闭环
 
 0. **读规范与写现状摘要**：先读 `references/taste.md`、`references/static-ui.md` 及项目 `docs/ui-gallery/index.md`（若有）；必要时派 `verify` 跑基线 `shot --check`（有动效加 `rec`）。对每个涉及区块写 3–5 行现状摘要（信息项、交互、问题）；改版先列删减项再列新增项。
-1. **布局（画板）**：有设计规范时，直接写出 `design/boards/<id>.json` 用「画板」拼真实组件、多尺寸同屏微调与修溢出，定稿后跑 `{{UI}} spec codegen` 生成结构代码（格式与命令见 `references/design-system.md`）；需要解释方案或梳理流程时才用 `{{UI}} sketch` 画示意图；几行小改可跳过。
+1. **布局（画板）**：有设计规范时，直接写出 `design/boards/<id>.json` 用「画板」拼真实组件、多尺寸同屏微调与修溢出，定稿后跑 `{{UI}} spec codegen` 生成结构代码（格式与命令见 `references/design-system.md`）；需要解释方案或梳理流程时用 `cosyee:sketch` 画草图；几行小改可跳过。
 2. **方向稿**：针对选定布局在独立预览页出 1–2 种质感（见 `references/static-ui.md`「方向稿」），让用户在内置浏览器点着试并拍板（可混搭）；几行小改可跳过。
 3. **照稿实现**：读技术栈、设计令牌与已有组件，变量**优先复用，改版可新增并列出**；量化时长、缓动、位移、层级，补齐 `references/engineering.md` 约束，按需读对应 reference。忠实移植选定方向稿，聚焦还原度、全部状态、窄宽、触屏与可访问性；移植量大时派 `implement` 并附稿件。
 4. **验收**：
@@ -66,7 +64,6 @@ description: 设计、实现、打磨网页或桌面应用界面与交互动效�
 | 需求 | 读 |
 |------|----|
 | 设计规范格式、组装/设计系统模式、两层检查、补规范、溢出修复 | `references/design-system.md` |
-| 灰阶线稿、草图、确认/解释示意图 | `references/sketch.md` |
 | 静态排版、信息密集面板 | `references/static-ui.md` |
 | 用户审美偏好 | `references/taste.md` |
 | 液态玻璃选中（滑动胶囊）、粘性融合、玻璃停靠栏（波浪放大） | `references/motion-selection.md` |

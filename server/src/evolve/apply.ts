@@ -17,6 +17,7 @@ import {
   type EvolveFileInfo,
   type EvolveIssue,
   type EvolveListResult,
+  type EvolveSkillTokens,
   type EvolveTarget,
   type ReplayArm,
 } from '@cosyee/shared';
@@ -33,12 +34,14 @@ import {
 import { applySchemaOverride, type ToolDef } from '../delegate/schemaOverride.js';
 import { CONFIG_BOUNDS, FACTORY_CONFIG } from '../delegate/texts.js';
 import { isSafeId } from '../paths.js';
-import { budgetLimits, checkBudget, countChars, countRules } from './budget.js';
+import { budgetLimits, checkBudget, checkSkillTokens, countChars, countRules, isSkillTokenFile, skillTokenUsage } from './budget.js';
 import type { IssueStore } from './issues.js';
 import { markCurated } from './memoryScan.js';
 import { listWorkspaceSummaries, resolveEvolveFile, type ResolvedFile } from './roots.js';
 import {
   OWN_TOOL_NAMES,
+  SKILL_NAME_BY_DIR,
+  SKILL_TOKEN_BUDGETS,
   isBuiltinTarget,
   targetFiles,
   targetOfFile,
@@ -50,6 +53,7 @@ import {
   pendingUpstream,
   promoteToFactory,
   syncUserAssets,
+  userAssetFiles,
   userAssetsRoot,
 } from './userAssets.js';
 
@@ -384,6 +388,61 @@ export function readFileInfo(
   };
 }
 
+/** 用户副本里某个内置 skill 计 token 的文件（相对 skill 根目录 → 内容） */
+function skillTokenFiles(dir: string): Record<string, string> {
+  const root = userAssetsRoot();
+  const out: Record<string, string> = {};
+  if (!root) return out;
+  for (const f of userAssetFiles(dir)) {
+    const rel = f.slice(dir.length + 1);
+    if (!isSkillTokenFile(rel)) continue;
+    try {
+      out[rel] = normalizeLf(fs.readFileSync(path.join(root, ...f.split('/')), 'utf8'));
+    } catch {
+      /* 读不到就不计 */
+    }
+  }
+  return out;
+}
+
+function listSkillTokens(dirs: Set<string>): EvolveSkillTokens[] {
+  const out: EvolveSkillTokens[] = [];
+  for (const dir of dirs) {
+    const skill = SKILL_NAME_BY_DIR[dir];
+    const budget = skill ? SKILL_TOKEN_BUDGETS[skill] : undefined;
+    if (!skill || !budget) continue;
+    const u = skillTokenUsage(skillTokenFiles(dir));
+    out.push({ skill, body: u.body, refMax: Math.max(0, ...Object.values(u.refs)), refTotal: u.refTotal, budget });
+  }
+  return out;
+}
+
+/** 按 skill 汇总校验 token 上限：把本次改动套到用户副本上再算（只减不增） */
+function skillTokenErrors(prepared: { file: string; resolved: ResolvedFile; after: string; delete?: boolean }[]): string[] {
+  const byDir = new Map<string, typeof prepared>();
+  for (const item of prepared) {
+    if (item.resolved.kind !== 'assets') continue;
+    const dir = dirOf(item.file);
+    if (!SKILL_NAME_BY_DIR[dir]) continue;
+    byDir.set(dir, [...(byDir.get(dir) ?? []), item]);
+  }
+  const errors: string[] = [];
+  for (const [dir, items] of byDir) {
+    const skill = SKILL_NAME_BY_DIR[dir]!;
+    const budget = SKILL_TOKEN_BUDGETS[skill];
+    if (!budget) continue;
+    const before = skillTokenFiles(dir);
+    const after = { ...before };
+    for (const item of items) {
+      const rel = item.file.slice(dir.length + 1);
+      if (item.delete) delete after[rel];
+      else after[rel] = item.after;
+    }
+    errors.push(...checkSkillTokens(skill, budget, before, after));
+  }
+  return errors;
+}
+
 /** cosyee-evolve list：列出未处理问题 + 对应文件的当前内容、字数/规则预算和出厂更新底稿 */
 export function listForCli(issues: IssueStore, target?: string): EvolveListResult {
   if (target !== undefined && !isBuiltinTarget(target)) {
@@ -430,7 +489,9 @@ export function listForCli(issues: IssueStore, target?: string): EvolveListResul
     const info = readFileInfo(file, t, upstreamMap);
     if (info) files.push(info);
   }
-  return target ? { issues: openIssues, files } : { issues: openIssues, files, workspaces: listWorkspaceSummaries() };
+  const skillTokens = listSkillTokens(new Set(files.map((f) => dirOf(f.file))));
+  const extra = skillTokens.length ? { skillTokens } : {};
+  return target ? { issues: openIssues, files, ...extra } : { issues: openIssues, files, workspaces: listWorkspaceSummaries(), ...extra };
 }
 
 /** 校验全部通过后原子写入用户副本、落盘变更记录并把关联问题标为已解决 */
@@ -553,6 +614,7 @@ export function applyChanges(input: EvolveApplyInput, issues: IssueStore, opts: 
     prepared.push({ file, resolved, before: normBefore, after: normAfter });
   }
 
+  if (!errors.length) errors.push(...skillTokenErrors(prepared));
   if (errors.length) {
     throw new EvolveValidationError(errors[0]!, errors);
   }

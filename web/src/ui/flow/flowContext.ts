@@ -29,6 +29,8 @@ export interface FlowMeta {
   onJumpSession?: (sessionId: string, toolUseId?: string) => void;
   /** 需要展开并定位的 tool_use（seq 递增触发所属轮展开） */
   focusTool?: { id: string; seq: number } | null;
+  /** 当前会话 id（草图画布按会话暂存改动）；草稿 / 没有会话时为空 */
+  sessionId?: string;
 }
 
 const EMPTY: readonly string[] = [];

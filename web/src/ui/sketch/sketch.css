@@ -1,0 +1,30 @@
+/* 会话里的手绘草图画布：外框沿用代码块（.cz-flow__code）。草图本身是白底黑墨，深色主题下整体反相成深底浅墨 */
+.cz-sketch__note { color: var(--text-3); font-family: var(--font-sans, inherit); }
+.cz-sketch__issues { color: var(--warn); }
+.cz-sketch__issue-list {
+  margin: 0;
+  padding: var(--sp-2) var(--sp-3) var(--sp-2) var(--sp-5);
+  border-bottom: 1px solid var(--border);
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  line-height: 1.55;
+}
+.cz-sketch__loading { min-height: 120px; }
+.cz-sketch__scroll { overflow-x: auto; background: var(--bg-elev); }
+.cz-sketch__stage { position: relative; width: 100%; }
+.cz-sketch__svg { display: block; width: 100%; height: auto; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; filter: invert(1); }
+:root[data-theme="light"] .cz-sketch__svg { filter: none; }
+.cz-sketch__item.is-drag { cursor: grab; }
+.cz-sketch.is-dragging .cz-sketch__item { cursor: grabbing; }
+.cz-sketch__input {
+  position: absolute;
+  transform: translateY(-50%);
+  box-sizing: border-box;
+  padding: 2px var(--sp-1);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-xs);
+  background: var(--bg-input);
+  color: var(--text);
+  font-size: var(--fs-sm);
+  outline: none;
+}

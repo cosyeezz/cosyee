@@ -10,7 +10,6 @@ import {
   stitchGrid,
   toPosixPath,
 } from './lib.mjs';
-import { cmdSketch } from './sketch.mjs';
 import { SPEC_HELP, cmdSpec, specViewports } from './spec.mjs';
 
 const HELP_TEXT = `用法: node ui.mjs <子命令> [参数...]
@@ -88,17 +87,6 @@ const HELP_TEXT = `用法: node ui.mjs <子命令> [参数...]
       --theme-js <js>     切主题脚本（同 shot）
       --wait <ms>         页面加载后额外等待毫秒数，默认 1500
       --reduce            启用 prefers-reduced-motion: reduce
-
-  sketch <src.html> [选项]
-    将精简 HTML body 片段套内置灰阶线框样式无头渲染，按内容自动裁边。
-    输出: <out>.png 与 <out>.preview.html，stdout 输出 {png, html, width, height} JSON。
-    选项:
-      --out <png>         输出 PNG 路径（默认与源文件同目录同名 .png）
-      --width <px>        初始视口宽度，默认 1600
-      --scale <n>         渲染缩放倍数，默认 1
-
-  sketch new <file> [--force]
-    生成最小起步线稿片段模板。
 
 ${SPEC_HELP}
 
@@ -1811,10 +1799,6 @@ async function main() {
       break;
     case 'probe':
       result = await cmdProbe(rest);
-      break;
-    case 'sketch':
-      result = await cmdSketch(rest);
-      if (result === null) throw new UsageError(0, '');
       break;
     case 'spec':
       result = await cmdSpec(rest);

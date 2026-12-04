@@ -24,6 +24,7 @@ import { openDownload, openRaw, previewFile, resolveForAction } from './files.js
 import { gitBranch } from './git.js';
 import { baseClaudeHome, isSafeId, normalizeDir, pathKey } from './paths.js';
 import { readSkillContent } from './skillsDisk.js';
+import { checkSketch, sketchToSvg } from '@cosyee/shared/sketch';
 import { SkillConflictError } from './skillDetail.js';
 import { setDelegateTuning } from './delegate/tuning.js';
 import { delegateTuningView } from './delegate/tuningView.js';
@@ -1894,6 +1895,13 @@ export function createHandler(deps: HttpDeps) {
       return videoRoutes(req, res, method, p, q);
     }
 
+    if (method === 'POST' && (p === '/api/sketch/check' || p === '/api/sketch/svg')) {
+      const body = await readJson(req);
+      if (typeof body.src !== 'string') return sendJson(res, 400, { error: '缺少 src' });
+      if (body.src.length > 64_000) return sendJson(res, 413, { error: '草图源码过长' });
+      return sendJson(res, 200, p === '/api/sketch/check' ? checkSketch(body.src) : sketchToSvg(body.src));
+    }
+
     if (p.startsWith('/api/evolve/') || p.startsWith('/api/monitor/')) {
       return evolveRoutes(req, res, method, p, q);
     }
@@ -3013,7 +3021,7 @@ export function createHandler(deps: HttpDeps) {
         return forwardToKiro(req, res, running ? deps.kiro.proxy.port() : null, upstream + url.search);
       }
       // 令牌放最前面：没带令牌的请求不暴露任何其它信息（请求头或 cookie 任一匹配即可）。
-      // Agent 令牌（x-cosyee-agent-token）只允许访问 /api/2fa/agent/*、/api/video/agent/*、/api/browser/agent/*、/api/delegate/agent/*、/api/offices/agent/*、/api/toolkit/agent/* 与 evolve 包装脚本路由，不能用于其它路由。
+      // Agent 令牌（x-cosyee-agent-token）只允许访问 /api/2fa/agent/*、/api/video/agent/*、/api/browser/agent/*、/api/delegate/agent/*、/api/offices/agent/*、/api/toolkit/agent/* 、草图自检渲染与 evolve 包装脚本路由，不能用于其它路由。
       const isAgentRoute =
         AGENT_ROUTE_PREFIXES.some((prefix) => url.pathname.startsWith(prefix)) ||
         AGENT_EXACT_ROUTES.has(url.pathname);
@@ -3055,6 +3063,8 @@ function isSafe(id: string): boolean {
 const PACK_AGENT_PREFIXES = ['/api/offices/agent/', '/api/toolkit/agent/'] as const;
 const AGENT_ROUTE_PREFIXES = ['/api/2fa/agent/', '/api/video/agent/', '/api/browser/agent/', '/api/delegate/agent/', ...PACK_AGENT_PREFIXES] as const;
 const AGENT_EXACT_ROUTES: ReadonlySet<string> = new Set([
+  '/api/sketch/check',
+  '/api/sketch/svg',
   '/api/evolve/report',
   '/api/evolve/hello-event',
   '/api/evolve/list',

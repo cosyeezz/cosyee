@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { evolveTargetLabel, type EvolveTarget } from '@cosyee/shared';
+import type { SkillTokenBudget } from './budget.js';
 import { helloFiles, listMdFiles, memoryDirs, workspaceByKey } from './roots.js';
 import { userAssetFiles, userAssetsRoot } from './userAssets.js';
 
@@ -17,7 +18,26 @@ export const SKILL_DIR_BY_NAME: Readonly<Record<string, string>> = {
   'delegate-probe': 'delegateProbe',
   'builtin-skill-creator': 'builtinSkillCreator',
   'ui-design': 'uiDesign',
+  sketch: 'sketchSkill',
   hello: 'hello',
+};
+
+/**
+ * 内置 skill 的 token 上限（SKILL.md 正文 / 单个 reference / reference 合计，计数见 budget.ts skillTokenUsage）。
+ * 取值为登记时的实测值向上取整到 10，只能往下调；/evolve 应用改动时按 skill 汇总校验。
+ */
+export const SKILL_TOKEN_BUDGETS: Readonly<Record<string, SkillTokenBudget>> = {
+  browser: { body: 3300, refEach: 7680, refTotal: 7680 },
+  video: { body: 2760, refEach: 0, refTotal: 0 },
+  offices: { body: 1640, refEach: 0, refTotal: 0 },
+  toolkit: { body: 1160, refEach: 0, refTotal: 0 },
+  ship: { body: 1710, refEach: 0, refTotal: 0 },
+  '2fa': { body: 1350, refEach: 0, refTotal: 0 },
+  'delegate-probe': { body: 1580, refEach: 0, refTotal: 0 },
+  'builtin-skill-creator': { body: 790, refEach: 720, refTotal: 1840 },
+  'ui-design': { body: 2690, refEach: 2950, refTotal: 14360 },
+  sketch: { body: 2000, refEach: 0, refTotal: 0 },
+  hello: { body: 930, refEach: 0, refTotal: 0 },
 };
 
 /** assets 目录名 → 内置 skill 名 */

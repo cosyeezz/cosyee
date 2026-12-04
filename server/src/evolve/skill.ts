@@ -29,6 +29,7 @@ export const EVOLVE_SKILL_DIRS: Readonly<Record<string, string>> = {
   'cosyee:delegate-probe': 'delegateProbe',
   'cosyee:builtin-skill-creator': 'builtinSkillCreator',
   'cosyee:ui-design': 'uiDesign',
+  'cosyee:sketch': 'sketchSkill',
   'cosyee:hello': 'hello',
 };
 
@@ -273,6 +274,14 @@ function printHumanList(data) {
         console.log(f.upstream.next);
         console.log('NEXT');
       }
+    }
+  }
+
+  if (Array.isArray(data?.skillTokens) && data.skillTokens.length) {
+    console.log('');
+    console.log('=== skill token（上限只能往下调） ===');
+    for (const t of data.skillTokens) {
+      console.log(\`cosyee:\${t.skill} 正文 \${t.body} / \${t.budget.body} | 单篇 reference 最大 \${t.refMax} / \${t.budget.refEach} | reference 合计 \${t.refTotal} / \${t.budget.refTotal}\`);
     }
   }
 

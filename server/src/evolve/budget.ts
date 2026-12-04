@@ -59,3 +59,59 @@ export function estimateTokens(text: string): number {
   const cjk = text.match(CJK_RE)?.length ?? 0;
   return cjk + Math.ceil((countChars(text) - cjk) / 4);
 }
+
+/** 内置 skill 的 token 上限：正文、单个 reference、reference 合计；0 表示不允许有 reference */
+export interface SkillTokenBudget {
+  body: number;
+  refEach: number;
+  refTotal: number;
+}
+
+export interface SkillTokenUsage {
+  body: number;
+  /** reference 相对路径（references/...）→ token */
+  refs: Record<string, number>;
+  refTotal: number;
+}
+
+/** 占位符按渲染后的路径长度估：统一当 60 个字符 */
+const PLACEHOLDER_RE = /\{\{[A-Z0-9_]+\}\}/g;
+const PLACEHOLDER_FILL = 'x'.repeat(60);
+
+/** 是否计入 token 的文件：SKILL.md 与 references/ 下的 .md（相对 skill assets 根目录） */
+export function isSkillTokenFile(rel: string): boolean {
+  return rel === 'SKILL.md' || (rel.startsWith('references/') && rel.endsWith('.md'));
+}
+
+/** files：相对 skill assets 根目录的路径 → 内容（不含页脚）；不计入的文件自动忽略 */
+export function skillTokenUsage(files: Record<string, string>): SkillTokenUsage {
+  const count = (t: string) => estimateTokens(t.replace(PLACEHOLDER_RE, PLACEHOLDER_FILL));
+  const refs: Record<string, number> = {};
+  let refTotal = 0;
+  for (const [rel, text] of Object.entries(files)) {
+    if (rel === 'SKILL.md' || !isSkillTokenFile(rel)) continue;
+    refs[rel] = count(text);
+    refTotal += refs[rel]!;
+  }
+  return { body: files['SKILL.md'] !== undefined ? count(files['SKILL.md']) : 0, refs, refTotal };
+}
+
+/** 校验改动后的 token 用量；超限时只要没有比改动前更多就放行（只减不增） */
+export function checkSkillTokens(
+  name: string,
+  budget: SkillTokenBudget,
+  before: Record<string, string>,
+  after: Record<string, string>,
+): string[] {
+  const b = skillTokenUsage(before);
+  const a = skillTokenUsage(after);
+  const errors: string[] = [];
+  if (a.body > budget.body && a.body > b.body) errors.push(`cosyee:${name} 正文 token 超出上限：${a.body} > ${budget.body}`);
+  for (const [rel, n] of Object.entries(a.refs)) {
+    if (n > budget.refEach && n > (b.refs[rel] ?? 0)) errors.push(`cosyee:${name} ${rel} token 超出单篇上限：${n} > ${budget.refEach}`);
+  }
+  if (a.refTotal > budget.refTotal && a.refTotal > b.refTotal) {
+    errors.push(`cosyee:${name} reference 合计 token 超出上限：${a.refTotal} > ${budget.refTotal}`);
+  }
+  return errors;
+}

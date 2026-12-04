@@ -301,6 +301,18 @@ export interface EvolveListResult {
   files: EvolveFileInfo[];
   /** 未指定 --target 时列出已登记 workspace（worktree 归并到主仓库），供发现 hello:/memory: 对象 */
   workspaces?: EvolveWorkspaceInfo[];
+  /** 涉及到的内置 skill 的 token 用量与上限（只能往下调） */
+  skillTokens?: EvolveSkillTokens[];
+}
+
+export interface EvolveSkillTokens {
+  /** 内置 skill 短名，如 ui-design */
+  skill: string;
+  body: number;
+  /** 最大的单篇 reference */
+  refMax: number;
+  refTotal: number;
+  budget: { body: number; refEach: number; refTotal: number };
 }
 
 export interface EvolveFileInfo {
