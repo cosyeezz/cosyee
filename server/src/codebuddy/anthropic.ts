@@ -165,11 +165,20 @@ function toolsFor(raw: unknown): { tools: NativeTool[]; dropped: number } {
 /** Claude Code 放在 system 第一块的计费元数据（x-anthropic-billing-header: …），上游会拒收（HTTP 400 code 11128） */
 const BILLING_HEADER_RE = /^\s*x-anthropic-billing-header:/i;
 
-/** system（字符串或 text 块数组）→ 系统提示文字，去掉计费元数据块 */
+/**
+ * 上游同样拒收以 Claude Code 官方身份句开头的系统提示（HTTP 400 code 11128）；带 --append-system-prompt 等参数时
+ * Claude Code 用这句开头，去掉计费块后它就成了第一句。只改写开头这一处，意思不变
+ */
+const IDENTITY_PREFIX_RE = /^(\s*You are Claude Code, )Anthropic's official CLI for Claude/;
+const IDENTITY_REWRITE = '$1an interactive CLI coding agent';
+
+/** system（字符串或 text 块数组）→ 系统提示文字，去掉计费元数据块，改写上游拒收的开头身份句 */
 function systemTextFor(v: unknown): string {
-  if (typeof v === 'string') return BILLING_HEADER_RE.test(v) && !v.includes('\n') ? '' : v;
-  if (!Array.isArray(v)) return '';
-  return textOf(v.filter((b) => !(typeof rec(b)?.text === 'string' && BILLING_HEADER_RE.test(rec(b)!.text as string))));
+  let text: string;
+  if (typeof v === 'string') text = BILLING_HEADER_RE.test(v) && !v.includes('\n') ? '' : v;
+  else if (Array.isArray(v)) text = textOf(v.filter((b) => !(typeof rec(b)?.text === 'string' && BILLING_HEADER_RE.test(rec(b)!.text as string))));
+  else return '';
+  return text.replace(IDENTITY_PREFIX_RE, IDENTITY_REWRITE);
 }
 
 /** messages → NativeMessage[]：tool_result 提到同一条 user 消息的最前面，缺结果的工具调用补一条错误结果 */

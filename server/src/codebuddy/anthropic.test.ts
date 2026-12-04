@@ -579,4 +579,23 @@ describe('system 计费元数据', () => {
     expect(n.context.systemPrompt).toBe('You are Claude Code.');
     expect(toNative({ model: 'm', max_tokens: 1, system: 'x-anthropic-billing-header: a=b;', messages: [{ role: 'user', content: 'x' }] }, MODELS).context.systemPrompt).toBeUndefined();
   });
+
+  it('改写开头的 Claude Code 官方身份句（上游 11128），中间出现的不动', () => {
+    const id = "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.";
+    const n = toNative({
+      model: 'claude-opus-5-5',
+      max_tokens: 100,
+      system: [
+        { type: 'text', text: 'x-anthropic-billing-header: cc_version=2.1;' },
+        { type: 'text', text: id },
+        { type: 'text', text: `main prompt. ${id}` },
+      ],
+      messages: [{ role: 'user', content: 'x' }],
+    }, MODELS);
+    const sp = n.context.systemPrompt!;
+    expect(sp.startsWith('You are Claude Code, an interactive CLI coding agent, running within the Claude Agent SDK.')).toBe(true);
+    expect(sp).toContain(`main prompt. ${id}`);
+    expect(toNative({ model: 'm', max_tokens: 1, system: id, messages: [{ role: 'user', content: 'x' }] }, MODELS).context.systemPrompt)
+      .toBe('You are Claude Code, an interactive CLI coding agent, running within the Claude Agent SDK.');
+  });
 });
