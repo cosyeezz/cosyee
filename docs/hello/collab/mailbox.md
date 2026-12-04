@@ -7,6 +7,9 @@ paths:
   - server/src/pins.ts
   - server/src/http.ts
   - shared/src/peerHeader.ts
+  - server/src/workspaces.ts
+  - server/src/paths.ts
+  - web/src/ui/collab/
 ---
 
 # 跨机协作信箱
@@ -22,6 +25,7 @@ paths:
   - `/api/collab/info` 暴露 `mailbox: 1` 能力标记。
 - **B 侧执行器**（`server/src/collab/executor.ts`）：消费 `task.new` / `task.append` / `task.cancel`；用共享 `formatPeerHeader` 拼说明头；调用 `Manager.startPeerTurn` / `cancelPeerTurn` 并挂 `setPeerTurnListener`（只对 peer 会话触发）；轮结束从 `sessions.detail(..., { full: true })` 取 `lastReplyFull`、用 `ClaudeUsageAdapter` 汇总用量并回发 `task.result`；启动扫描补发已空闲 `running` 轮的结果并调用 `deliverPeerQueue` 补投 `queued` 轮。
 - **A 侧远端后端与恢复**（`server/src/delegate/remote.ts`、`server/src/delegate/jobs.ts`）：新任务先查对方 `mailbox` 能力（离线不阻断入箱，推「等待送达」），写 `collab_task`/`collab_turn` 并入箱等待 `task.result`；收到 `task.status` 后 `onSession` 并尽力而为 WS 订阅按 `msgId` 过滤进度；`jobs.ts` 重启时若 `collab_task` 有未消费任务则以 `attach: true` 恢复为运行中而不重发信，无记录旧任务仍标中断；远端任务不设硬超时。
+- **协同工作空间**（`StateStore.collabWorkspace`，`server/src/workspaces.ts`）：B 侧新建协同会话的 cwd。设置里指定且目录存在就用它；否则用 `defaultCollabWorkspace()`（`server/src/paths.ts`，即 `<cosyeeHome>/collab-workspace`，按需创建），创建失败才回落用户主目录。
 - **置顶豁免**（`server/src/pins.ts`）：`Pins` 注入 `isPeer`，`onStatus` / `autoPin` / `kind` 对 peer 会话跳过自动置顶（含历史 `autoPinned` 立即失效），手动置顶不受影响。
 
 ## 踩坑

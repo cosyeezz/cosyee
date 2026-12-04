@@ -128,7 +128,7 @@ function Workspace({
               if (e.key === 'Enter') { e.preventDefault(); void save(); }
               if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); setEditing(false); }
             }}
-            placeholder="留空 = 用户主目录"
+            placeholder="留空 = ~/.cosyee/collab-workspace"
             aria-label="协同工作空间"
             autoFocus
           />

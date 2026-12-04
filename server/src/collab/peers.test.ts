@@ -11,6 +11,7 @@ import { COLLAB_PORT, CollabPeers } from './peers.js';
 import { createHandler } from '../http.js';
 import { StateStore, Workspaces } from '../workspaces.js';
 import { DotState } from '../state.js';
+import { defaultCollabWorkspace } from '../paths.js';
 import { Sessions } from '../sessions.js';
 import { Pins } from '../pins.js';
 import { Trash } from '../trash.js';
@@ -324,10 +325,10 @@ describe('/api/collab HTTP 接口', () => {
     port = (server.address() as AddressInfo).port;
     const base = `http://127.0.0.1:${port}`;
 
-    // 1. /api/collab/info 默认 workspace 为 os.homedir()
+    // 1. /api/collab/info 默认 workspace 为 ~/.cosyee/collab-workspace
     const info1 = (await (await fetch(`${base}/api/collab/info`)).json()) as CollabInfo;
     expect(info1.version).toBe('0.8.8');
-    expect(info1.workspace).toBe(os.homedir());
+    expect(info1.workspace).toBe(defaultCollabWorkspace());
     expect(info1.defaults).toEqual({ model: 'sonnet', effort: 'medium' });
     expect(['windows', 'macOS', 'linux']).toContain(info1.os);
     expect(info1.mailbox).toBe(1);
@@ -371,7 +372,7 @@ describe('/api/collab HTTP 接口', () => {
     expect(clearRes.status).toBe(200);
     expect(await clearRes.json()).toEqual({});
     const info3 = (await (await fetch(`${base}/api/collab/info`)).json()) as CollabInfo;
-    expect(info3.workspace).toBe(os.homedir());
+    expect(info3.workspace).toBe(defaultCollabWorkspace());
 
     // 4. GET /api/sessions/:id/detail?full=1 透传 full=true
     const detailSpy = vi.spyOn(sessions, 'detail').mockResolvedValue({

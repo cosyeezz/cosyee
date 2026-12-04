@@ -70,6 +70,11 @@ export function cosyeeHome(): string {
   return process.env.COSYEE_HOME || path.join(os.homedir(), '.cosyee');
 }
 
+/** 跨机协同工作空间的默认目录（未在设置里指定时用） */
+export function defaultCollabWorkspace(): string {
+  return path.join(cosyeeHome(), 'collab-workspace');
+}
+
 /** Antigravity（agy）额外账号的数据目录（每个账号一个子目录）。可用 COSYEE_AGY_ACCOUNTS_DIR 覆盖（测试用）。 */
 export function agyAccountsRoot(): string {
   return process.env.COSYEE_AGY_ACCOUNTS_DIR || path.join(cosyeeHome(), 'agy-accounts');

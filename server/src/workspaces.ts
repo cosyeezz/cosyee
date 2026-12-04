@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { isLockedTool, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, DEFAULT_VIDEO_SETTINGS, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SUBAGENT_MODES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountMode, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type ModelAlias, type PeerOrigin, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentTypeOverrides, type ToolProfile, type VideoSettings, type Workspace } from '@cosyee/shared';
 import { readApiConfig } from './accounts/api-config.js';
-import { cosyeeHome, isSafeId, normalizeDir, pathKey } from './paths.js';
+import { cosyeeHome, defaultCollabWorkspace, isSafeId, normalizeDir, pathKey } from './paths.js';
 import { sanitizeReplies } from './replies.js';
 import { ToolProfiles, type ToolProfileState } from './toolProfiles.js';
 
@@ -1094,7 +1094,7 @@ export class StateStore {
     return { ...clean };
   }
 
-  /** 跨机协同实际生效的工作空间：未配置或目录不存在时回落用户主目录 */
+  /** 跨机协同实际生效的工作空间：未配置或目录不存在时回落 ~/.cosyee/collab-workspace（按需创建），建不了再回落用户主目录 */
   collabWorkspace(): string {
     const ws = this.data.collab?.workspace;
     if (ws) {
@@ -1102,7 +1102,13 @@ export class StateStore {
         if (fs.statSync(ws).isDirectory()) return ws;
       } catch { /* 不存在 */ }
     }
-    return os.homedir();
+    const def = defaultCollabWorkspace();
+    try {
+      fs.mkdirSync(def, { recursive: true });
+      return def;
+    } catch {
+      return os.homedir();
+    }
   }
 
   /** 读取语音设置（副本） */

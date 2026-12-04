@@ -5,6 +5,7 @@ import { DEFAULT_VIDEO_SETTINGS } from '@cosyee/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { StateStore, sanitizeCollabSettings, sanitizePeerOrigin, sanitizeVideoSettings } from './workspaces.js';
 import { DotState } from './state.js';
+import { defaultCollabWorkspace } from './paths.js';
 import { Pins } from './pins.js';
 import { Trash } from './trash.js';
 
@@ -232,7 +233,8 @@ describe('video 设置校验与持久化', () => {
     expect(store.getSessionPeer(sidType)).toBeUndefined();
     expect(store.state.sessionPeers?.['../bad']).toBeUndefined();
     expect(store.getCollabSettings()).toEqual({});
-    expect(store.collabWorkspace()).toBe(os.homedir());
+    expect(store.collabWorkspace()).toBe(defaultCollabWorkspace());
+    expect(fs.statSync(defaultCollabWorkspace()).isDirectory()).toBe(true);
 
     // sanitize helper 单测
     expect(sanitizePeerOrigin({ machine: ' ', sessionId: 's1', title: 't' })).toBeNull();
@@ -249,11 +251,11 @@ describe('video 设置校验与持久化', () => {
     expect(saveSpy).toHaveBeenCalledTimes(1);
     expect(store.getSessionPeer(sidOk)).toEqual({ machine: 'mac-mini', sessionId: 'src-1', title: '新标题' });
 
-    // collabWorkspace 存在时返回配置目录，不存在时回落 os.homedir()
+    // collabWorkspace 存在时返回配置目录，不存在时回落 ~/.cosyee/collab-workspace
     store.setCollabSettings({ workspace: wsDir });
     expect(store.collabWorkspace()).toBe(wsDir);
     store.setCollabSettings({ workspace: path.join(tmp, 'does-not-exist') });
-    expect(store.collabWorkspace()).toBe(os.homedir());
+    expect(store.collabWorkspace()).toBe(defaultCollabWorkspace());
     store.setCollabSettings({ workspace: wsDir });
     await store.idle();
 

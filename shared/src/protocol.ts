@@ -137,7 +137,7 @@ export interface CollabPeersResponse {
 
 /** GET/POST /api/collab/settings */
 export interface CollabSettings {
-  /** 跨机协同工作空间；空 = 用户主目录 */
+  /** 跨机协同工作空间；空 = ~/.cosyee/collab-workspace */
   workspace?: string;
 }
 
