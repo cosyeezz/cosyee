@@ -97,6 +97,11 @@ import { useSessionStream } from './useSessionStream';
 import { useSubagents } from './useSubagents';
 import { useToolDraft } from './useToolDraft';
 import { motionOK } from '../ui/motion/reduced';
+import { HubShell } from '../ui/hub/HubShell';
+import { ModeSwitch } from '../ui/hub/ModeSwitch';
+import { runModeTransition } from '../ui/hub/modeTransition';
+import { MODE_EVENT, MODE_STATE_EVENT, readMode, saveMode, type AppMode, type ModeEventDetail } from '../core/hubMode';
+import { installHubModeTitlebarCompat } from '../core/hubModeTitlebarCompat';
 import { useCssHeight } from '../ui/layout/useCssHeight';
 import { NARROW_QUERY, useMediaQuery } from '../ui/layout/useMediaQuery';
 import './MainApp.css';
@@ -553,6 +558,31 @@ export function MainApp() {
   }, [boot]);
 
   const [hasTitlebar, setHasTitlebar] = useState(() => hasCosyeeTitlebar());
+  // 工作台 / 中枢：标题栏（或浏览器顶栏）派发 cosyee:mode，这里统一切换并回报 cosyee:mode-state
+  const [mode, setMode] = useState<AppMode>(readMode);
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
+  const switchMode = useCallback((next: AppMode, at?: { x?: number; y?: number }) => {
+    if (next === modeRef.current) return;
+    modeRef.current = next;
+    saveMode(next);
+    runModeTransition(next, () => setMode(next), at);
+  }, []);
+  useEffect(() => {
+    const onMode = (e: Event) => {
+      const d = (e as CustomEvent<ModeEventDetail>).detail;
+      if (d && (d.mode === 'work' || d.mode === 'hub')) switchMode(d.mode, d);
+    };
+    window.addEventListener(MODE_EVENT, onMode);
+    const stopCompat = installHubModeTitlebarCompat(() => modeRef.current);
+    return () => {
+      window.removeEventListener(MODE_EVENT, onMode);
+      stopCompat();
+    };
+  }, [switchMode]);
+  useEffect(() => {
+    window.dispatchEvent(new CustomEvent(MODE_STATE_EVENT, { detail: { mode } }));
+  }, [mode, hasTitlebar]);
   useEffect(() => {
     window.addEventListener('cosyee:2fa', toggleTwoFa);
     window.addEventListener('cosyee:checkin', toggleCheckin);
@@ -2588,7 +2618,11 @@ export function MainApp() {
     <FilesContext.Provider value={filesApi}>
     <FlowMetaContext.Provider value={flowMeta}>
     <DelegateContext.Provider value={delegateActions}>
+      {mode === 'hub' ? (
+        <HubShell showModeSwitch={!hasTitlebar} />
+      ) : (
       <AppShell
+        lead={!hasTitlebar ? <ModeSwitch mode={mode} /> : undefined}
         narrow={narrow}
         onDismiss={closeDrawer}
         sidebarCollapsed={narrow ? drawer !== 'left' : collapsed}
@@ -2844,6 +2878,7 @@ export function MainApp() {
           </Suspense>
         ) : null}
       />
+      )}
       {acctUi.dialog}
       {webPick && (
         <Suspense fallback={null}>

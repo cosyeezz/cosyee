@@ -1,0 +1,1 @@
+- 中枢模式：工作台 / 中枢切换、cz-mode 与 cosyee:mode 事件、标题栏兼容注入、HubShell 与演示数据 → hub-mode.md

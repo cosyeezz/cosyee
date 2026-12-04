@@ -25,11 +25,13 @@ export interface AppShellProps {
   onDismiss?: () => void;
   /** 中间区底部停靠面板（如内置终端），不遮挡左右侧栏 */
   bottom?: ReactNode;
+  /** 顶栏里 header 之前的槽（无客户端标题栏时放「工作台 | 中枢」切换） */
+  lead?: ReactNode;
 }
 
 export function AppShell({
   sidebar, header, main, context, sidebarCollapsed, onToggleSidebar, onNewSession, contextCollapsed = false, onToggleContext,
-  topActions, narrow = false, onDismiss, bottom,
+  topActions, narrow = false, onDismiss, bottom, lead,
 }: AppShellProps) {
   const centerRef = useRef<HTMLDivElement>(null);
   const topRef = useRef<HTMLDivElement>(null);
@@ -39,7 +41,7 @@ export function AppShell({
   const shellRef = useRef<HTMLDivElement>(null);
   useCssHeight(shellRef, centerRef, '--center-h');
   const drawerOpen = narrow && (!sidebarCollapsed || !contextCollapsed);
-  const cls = `cz-shell${narrow ? ' cz-shell--narrow' : ''}${sidebarCollapsed ? ' cz-shell--collapsed' : ''}${contextCollapsed ? ' cz-shell--ctx-collapsed' : ''}`;
+  const cls = `cz-shell${narrow ? ' cz-shell--narrow' : ''}${sidebarCollapsed ? ' cz-shell--collapsed' : ''}${contextCollapsed ? ' cz-shell--ctx-collapsed' : ''}${lead ? ' cz-shell--lead' : ''}`;
   return (
     <div className={cls} ref={shellRef}>
       {/* 收起时宽度变 0 并隐藏内容（visibility 使其不可聚焦），内层保持固定宽度避免重排 */}
@@ -73,6 +75,7 @@ export function AppShell({
               )}
             </div>
           )}
+          {lead && <div className="cz-shell__modesw">{lead}</div>}
           <div className="cz-shell__header">{header}</div>
           {(topActions || (contextCollapsed && onToggleContext)) && (
             <div className="cz-shell__trail">

@@ -1,0 +1,20 @@
+/* 模式切换的圆形揭幕（View Transitions）：新画面从切换按钮处展开，旧画面后退、缩小、虚化。
+   标题栏单独命名并关掉过渡，不参与揭幕。圆心与半径由 modeTransition.ts 写在根上。 */
+cosyee-titlebar { view-transition-name: cosyee-titlebar; }
+::view-transition-group(cosyee-titlebar),
+::view-transition-old(cosyee-titlebar),
+::view-transition-new(cosyee-titlebar) { animation: none; }
+:root[data-cz-vt] ::view-transition-old(root) {
+  animation: cz-vt-recede 560ms cubic-bezier(.4, 0, .2, 1) both;
+}
+:root[data-cz-vt] ::view-transition-new(root) {
+  animation: cz-vt-reveal 720ms cubic-bezier(.2, .8, .2, 1) both;
+  mix-blend-mode: normal;
+}
+@keyframes cz-vt-reveal {
+  from { clip-path: circle(0 at var(--cz-vt-x) var(--cz-vt-y)); }
+  to { clip-path: circle(var(--cz-vt-r) at var(--cz-vt-x) var(--cz-vt-y)); }
+}
+@keyframes cz-vt-recede {
+  to { transform: scale(.94); filter: blur(6px) brightness(.8); opacity: .35; }
+}

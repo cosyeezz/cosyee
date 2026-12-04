@@ -92,7 +92,7 @@
   // localStorage 按源隔离，换一台服务器就是另一份；切换时把这几项编码进目标地址的 #cz-carry=，
   // 目标页面上本脚本先于页面脚本运行，在页面读取之前写进它的 localStorage，再把 hash 去掉。
   // 值为 null 表示当前页面没设（用默认），目标上也删掉，两边保持一致。
-  var CARRY = ['cz-layout', 'cz-theme', 'cz.flowZoom', 'cosyee.browser.width'];
+  var CARRY = ['cz-layout', 'cz-mode', 'cz-theme', 'cz.flowZoom', 'cosyee.browser.width'];
   var CARRY_TAG = '#cz-carry=';
   function carryHash() {
     var o = {};
@@ -274,6 +274,18 @@
     '.ib:hover,.ib[aria-expanded=true]{background:var(--_hover);color:var(--_fg)}',
     '.ib:active{transform:scale(.92)}',
     '.brand{display:flex;align-items:center;gap:7px;margin-left:6px;font-weight:600;letter-spacing:.01em;color:var(--_fg)}',
+    /* 模式切换：工作台 | 中枢，选中项是滑动胶囊（与 web/src/core/hubModeTitlebarCompat.ts 注入的样式一致） */
+    '.mode{position:relative;display:flex;align-items:center;height:24px;margin-left:10px;padding:2px;border-radius:999px;',
+    '  background:color-mix(in srgb,var(--_hover) 70%,transparent);border:1px solid var(--_line)}',
+    '.mode[hidden]{display:none}',
+    '.mode .pill{position:absolute;top:2px;bottom:2px;left:2px;width:calc(50% - 2px);border-radius:999px;background:var(--_g-fill);',
+    '  border:1px solid var(--_g-edge);box-shadow:inset 0 1px 0 var(--_g-hi),0 1px 2px rgb(0 0 0/.12);',
+    '  transition:transform .26s cubic-bezier(.2,.9,.25,1.1)}',
+    '.mode[data-mode=hub] .pill{transform:translateX(100%)}',
+    '.mode button{position:relative;z-index:1;height:100%;padding:0 10px;border-radius:999px;font-size:12px;color:var(--_fg3);',
+    '  transition:color .16s}',
+    '.mode button:hover{color:var(--_fg)}',
+    '.mode button[aria-checked=true]{color:var(--_fg)}',
     '.sep{margin:0 2px 0 8px;color:var(--_fg3);opacity:.6;font-weight:300}',
     '.crumb{display:flex;align-items:center;gap:6px;height:26px;max-width:min(320px,40vw);padding:0 6px 0 8px;border-radius:7px;',
     '  color:var(--_fg2);transition:background-color .12s,color .12s}',
@@ -340,10 +352,15 @@
     '.sm .mi.cur .ck{color:var(--_accent)}',
     '.sm .none{padding:10px;color:var(--_fg3);font-size:12px}',
     '.hr{height:1px;margin:5px 8px;background:var(--_line)}',
-    '@media (prefers-reduced-motion:reduce){.menu,.cap{transition:none}}'
+    '@media (prefers-reduced-motion:reduce){.menu,.cap,.mode .pill{transition:none}}'
   ].join('\n');
 
   var host, root, bar, menu, smenu, cap, maxBtn, hot = -1, items = [];
+
+  // 当前模式（工作台 / 中枢），与 web/src/core/hubMode.ts 同键同义；页面稍后会派发 cosyee:mode-state 校正
+  function readMode() {
+    try { return localStorage.getItem('cz-mode') === 'hub' ? 'hub' : 'work'; } catch (e) { return 'work'; }
+  }
 
   function serverLabel() {
     var h = location.hostname;
@@ -386,6 +403,14 @@
       + '<div class="bar" data-tauri-drag-region="deep">'
       + '<button class="ib" id="m" aria-label="菜单" aria-haspopup="menu" aria-expanded="false" title="菜单">' + icon('menu') + '</button>'
       + '<span class="brand">' + LOGO + 'Cosyee</span>';
+    // 工作台 | 中枢：服务器列表页（isHome）没有会话，不放
+    if (!isHome) {
+      html += '<div class="mode" id="hubmode" role="radiogroup" aria-label="模式" data-mode="' + readMode() + '">'
+        + '<span class="pill" aria-hidden="true"></span>'
+        + '<button type="button" role="radio" data-m="work" aria-checked="' + (readMode() === 'work') + '">工作台</button>'
+        + '<button type="button" role="radio" data-m="hub" aria-checked="' + (readMode() === 'hub') + '">中枢</button>'
+        + '</div>';
+    }
     if (!isHome) {
       html += '<span class="sep">/</span>'
         + '<button class="crumb" id="c" aria-haspopup="menu" aria-expanded="false" title="' + location.origin + ' — 切换服务器">'
@@ -436,6 +461,25 @@
       smenu.addEventListener('keydown', onServersKey);
     }
     root.getElementById('m').onclick = function () { toggle(); };
+    var modeEl = root.getElementById('hubmode');
+    if (modeEl) {
+      var paintMode = function (m) {
+        modeEl.setAttribute('data-mode', m);
+        Array.prototype.forEach.call(modeEl.querySelectorAll('button[data-m]'), function (b) {
+          b.setAttribute('aria-checked', String(b.getAttribute('data-m') === m));
+        });
+      };
+      modeEl.onclick = function (e) {
+        var b = e.target.closest ? e.target.closest('button[data-m]') : null;
+        if (!b || b.getAttribute('data-m') === modeEl.getAttribute('data-mode')) return;
+        var r = b.getBoundingClientRect();
+        window.dispatchEvent(new CustomEvent('cosyee:mode', { detail: { mode: b.getAttribute('data-m'), x: r.left + r.width / 2, y: r.top + r.height / 2 } }));
+      };
+      window.addEventListener('cosyee:mode-state', function (e) {
+        var m = e.detail && e.detail.mode;
+        if (m === 'work' || m === 'hub') paintMode(m);
+      });
+    }
     var twoFaBtn = root.getElementById('t');
     if (twoFaBtn) {
       twoFaBtn.onclick = function () { window.dispatchEvent(new CustomEvent('cosyee:2fa')); };
