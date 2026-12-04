@@ -401,6 +401,7 @@ async function probeCodex(ctx) {
     '-c', 'features.multi_agent_v2.max_concurrent_threads_per_session=1',
     '-c', 'skills.include_instructions=false',
     '-c', 'skills.bundled.enabled=false',
+    '-c', 'tools.experimental_request_user_input.enabled=false',
     '-c', 'model_auto_compact_token_limit=190000',
     '-c', 'model_auto_compact_token_limit_scope="total"',
     'app-server', '--listen', 'stdio://',

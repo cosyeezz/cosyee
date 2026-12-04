@@ -225,6 +225,9 @@ function mcpConfigParam(o: CodexRunOptions): { config?: Record<string, unknown> 
  *   用户配置里 multi_agent_v2 写成布尔或表都能被这条覆盖（离线假模型实测）。
  * - 其余是委派用不上、只会撑大首请求的内容：整块 skill 清单与自带 skill（委派只用主代理传入的），
  *   以及目标、休眠、插件、应用、工具推荐、生图、浏览器这些功能的工具。
+ * - 向用户提问：request_user_input / request_user_input_async 由 tools.experimental_request_user_input.enabled（默认开）控制，
+ *   与 features 无关，关掉后两者都不再注册；委派没人回答提问。send_message_to_user_async 由模型目录的
+ *   experimental_supported_tools 强制加入，只能整体替换模型目录才能去掉，代价太大，保留。
  * 另外设自动压缩触发点（见 compact.ts）：model_auto_compact_token_limit 直接是 token 阈值，
  * scope=total 按整个上下文的用量算。
  */
@@ -253,6 +256,8 @@ export function codexDelegateFeatureArgs(tuning: DelegateTuning = EMPTY_DELEGATE
     'skills.include_instructions=false',
     '-c',
     'skills.bundled.enabled=false',
+    '-c',
+    'tools.experimental_request_user_input.enabled=false',
     '-c',
     `model_auto_compact_token_limit=${DELEGATE_AUTO_COMPACT_TOKENS}`,
     '-c',

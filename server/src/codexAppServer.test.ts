@@ -179,6 +179,7 @@ describe('CodexPool 基本流程', () => {
       'features.multi_agent_v2.max_concurrent_threads_per_session=1',
       'skills.include_instructions=false',
       'skills.bundled.enabled=false',
+      'tools.experimental_request_user_input.enabled=false',
       'model_auto_compact_token_limit=190000',
       'model_auto_compact_token_limit_scope="total"',
     ];
