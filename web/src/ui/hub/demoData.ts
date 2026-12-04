@@ -1,4 +1,4 @@
-// 中枢视图的演示数据（后端「前台 / Worker」尚未接入，先用稿里的定稿数据撑起界面）。
+// 管家视图的演示数据（后端「前台 / Worker」尚未接入，先用稿里的定稿数据撑起界面）。
 // 接入后端时替换这里的 ITEMS 与 HubFlow 里的示例流，组件的 props 不变。
 export type ItemState = 'attention' | 'running' | 'done' | 'failed';
 

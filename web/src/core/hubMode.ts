@@ -1,4 +1,4 @@
-// 工作台 / 中枢 模式：存在 localStorage，刷新、重开都保持；
+// 工作台 / 管家 模式：存在 localStorage，刷新、重开都保持；
 // 桌面客户端切换服务器时，标题栏外壳脚本（client/src-tauri/src/titlebar.js）会把这个键原样带到新服务器。
 export const MODE_KEY = 'cz-mode';
 

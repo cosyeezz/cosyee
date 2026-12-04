@@ -1,4 +1,4 @@
-/* 「中枢」模式：居中会话流 + 右上事项胶囊 + 右侧事项抽屉 + 磨砂输入框。
+/* 「管家」模式：居中会话流 + 右上事项胶囊 + 右侧事项抽屉 + 磨砂输入框。
    只用角色变量与阶梯；入场动效在文件末尾，由 modeTransition 在根上写 data-cz-vt="hub" 时触发。 */
 .cz-hub {
   position: relative;
@@ -243,7 +243,7 @@ button.cz-hub-receipt:active { transform: scale(.98); }
   .cz-hub-receipt__meta { white-space: normal; }
 }
 
-/* ───────── 工作台 → 中枢 的入场编排（根上有 data-cz-vt="hub" 时） ───────── */
+/* ───────── 工作台 → 管家 的入场编排（根上有 data-cz-vt="hub" 时） ───────── */
 :root[data-cz-vt="hub"] .cz-hub-flow > * { animation: cz-hub-rise 520ms cubic-bezier(.2, .8, .2, 1) both; }
 :root[data-cz-vt="hub"] .cz-hub-flow > *:nth-child(1) { animation-delay: 140ms; }
 :root[data-cz-vt="hub"] .cz-hub-flow > *:nth-child(2) { animation-delay: 180ms; }

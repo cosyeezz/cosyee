@@ -1,5 +1,5 @@
 // 兼容旧版桌面客户端标题栏（client/src-tauri/src/titlebar.js）：
-// 旧版没有「工作台 | 中枢」切换控件，这里在 shadowRoot 的 .brand 之后幂等注入同样的分段控件。
+// 旧版没有「工作台 | 管家」切换控件，这里在 shadowRoot 的 .brand 之后幂等注入同样的分段控件。
 // 样式与事件同新版：点击派发 window 的 cosyee:mode（detail { mode, x, y }），监听 cosyee:mode-state 同步高亮。
 // 新版标题栏已原生带 #hubmode，此时什么都不做。
 import { MODE_EVENT, MODE_STATE_EVENT, type AppMode, type ModeEventDetail } from './hubMode';
@@ -27,7 +27,7 @@ export function hubModeMarkup(mode: AppMode): string {
   return '<div class="mode" id="hubmode" role="radiogroup" aria-label="模式" data-mode="' + mode + '">'
     + '<span class="pill" aria-hidden="true"></span>'
     + '<button type="button" role="radio" data-m="work" aria-checked="' + on('work') + '">工作台</button>'
-    + '<button type="button" role="radio" data-m="hub" aria-checked="' + on('hub') + '">中枢</button>'
+    + '<button type="button" role="radio" data-m="hub" aria-checked="' + on('hub') + '">管家</button>'
     + '</div>';
 }
 

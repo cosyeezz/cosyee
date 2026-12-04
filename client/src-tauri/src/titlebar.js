@@ -274,7 +274,7 @@
     '.ib:hover,.ib[aria-expanded=true]{background:var(--_hover);color:var(--_fg)}',
     '.ib:active{transform:scale(.92)}',
     '.brand{display:flex;align-items:center;gap:7px;margin-left:6px;font-weight:600;letter-spacing:.01em;color:var(--_fg)}',
-    /* 模式切换：工作台 | 中枢，选中项是滑动胶囊（与 web/src/core/hubModeTitlebarCompat.ts 注入的样式一致） */
+    /* 模式切换：工作台 | 管家，选中项是滑动胶囊（与 web/src/core/hubModeTitlebarCompat.ts 注入的样式一致） */
     '.mode{position:relative;display:flex;align-items:center;height:24px;margin-left:10px;padding:2px;border-radius:999px;',
     '  background:color-mix(in srgb,var(--_hover) 70%,transparent);border:1px solid var(--_line)}',
     '.mode[hidden]{display:none}',
@@ -357,7 +357,7 @@
 
   var host, root, bar, menu, smenu, cap, maxBtn, hot = -1, items = [];
 
-  // 当前模式（工作台 / 中枢），与 web/src/core/hubMode.ts 同键同义；页面稍后会派发 cosyee:mode-state 校正
+  // 当前模式（工作台 / 管家），与 web/src/core/hubMode.ts 同键同义；页面稍后会派发 cosyee:mode-state 校正
   function readMode() {
     try { return localStorage.getItem('cz-mode') === 'hub' ? 'hub' : 'work'; } catch (e) { return 'work'; }
   }
@@ -403,12 +403,12 @@
       + '<div class="bar" data-tauri-drag-region="deep">'
       + '<button class="ib" id="m" aria-label="菜单" aria-haspopup="menu" aria-expanded="false" title="菜单">' + icon('menu') + '</button>'
       + '<span class="brand">' + LOGO + 'Cosyee</span>';
-    // 工作台 | 中枢：服务器列表页（isHome）没有会话，不放
+    // 工作台 | 管家：服务器列表页（isHome）没有会话，不放
     if (!isHome) {
       html += '<div class="mode" id="hubmode" role="radiogroup" aria-label="模式" data-mode="' + readMode() + '">'
         + '<span class="pill" aria-hidden="true"></span>'
         + '<button type="button" role="radio" data-m="work" aria-checked="' + (readMode() === 'work') + '">工作台</button>'
-        + '<button type="button" role="radio" data-m="hub" aria-checked="' + (readMode() === 'hub') + '">中枢</button>'
+        + '<button type="button" role="radio" data-m="hub" aria-checked="' + (readMode() === 'hub') + '">管家</button>'
         + '</div>';
     }
     if (!isHome) {

@@ -1,4 +1,4 @@
-// 中枢输入框：磨砂胶囊。发送只把话追加到本地会话流，不调后端。
+// 管家输入框：磨砂胶囊。发送只把话追加到本地会话流，不调后端。
 import { useState } from 'react';
 import { Icon } from '../icons/Icon';
 import { IconButton } from '../kit';

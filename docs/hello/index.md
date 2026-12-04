@@ -7,4 +7,4 @@
 - 计划模式：EnterPlanMode 确认卡、模式同步与交接提示 → plan/
 - 自我优化：问题状态与优化收尾、记忆整理与「记忆」页 → evolve/
 - 社交站点：站点表、免开浏览器的登录态检测、全站点风控冷却、browser / social / video skill 分工、「社交」面板 → social/
-- 中枢模式：工作台 / 中枢切换（cz-mode、cosyee:mode）、标题栏兼容注入、HubShell、演示数据待接后端 → hub/
+- 管家模式：工作台 / 管家切换（cz-mode、cosyee:mode）、标题栏兼容注入、HubShell、演示数据待接后端 → hub/

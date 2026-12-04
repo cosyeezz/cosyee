@@ -1,4 +1,4 @@
-// 中枢会话流：你的话、前台回复、派活回执、结果卡片、歧义选择。数据是演示数据。
+// 管家会话流：你的话、前台回复、派活回执、结果卡片、歧义选择。数据是演示数据。
 import { useState, type ReactNode } from 'react';
 import { Receipt } from './Receipt';
 import { ResultCard } from './ResultCard';

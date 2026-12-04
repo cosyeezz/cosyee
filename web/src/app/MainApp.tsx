@@ -558,7 +558,7 @@ export function MainApp() {
   }, [boot]);
 
   const [hasTitlebar, setHasTitlebar] = useState(() => hasCosyeeTitlebar());
-  // 工作台 / 中枢：标题栏（或浏览器顶栏）派发 cosyee:mode，这里统一切换并回报 cosyee:mode-state
+  // 工作台 / 管家：标题栏（或浏览器顶栏）派发 cosyee:mode，这里统一切换并回报 cosyee:mode-state
   const [mode, setMode] = useState<AppMode>(readMode);
   const modeRef = useRef(mode);
   modeRef.current = mode;

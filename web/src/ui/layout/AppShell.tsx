@@ -25,7 +25,7 @@ export interface AppShellProps {
   onDismiss?: () => void;
   /** 中间区底部停靠面板（如内置终端），不遮挡左右侧栏 */
   bottom?: ReactNode;
-  /** 顶栏里 header 之前的槽（无客户端标题栏时放「工作台 | 中枢」切换） */
+  /** 顶栏里 header 之前的槽（无客户端标题栏时放「工作台 | 管家」切换） */
   lead?: ReactNode;
 }
 

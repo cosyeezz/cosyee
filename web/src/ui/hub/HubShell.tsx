@@ -1,4 +1,4 @@
-// 中枢模式外壳：居中会话流 + 右上事项胶囊（点开右侧抽屉）+ 磨砂输入框。
+// 管家模式外壳：居中会话流 + 右上事项胶囊（点开右侧抽屉）+ 磨砂输入框。
 // 数据暂用演示数据（demoData.ts），后端「前台 / Worker」接入前发送只留在本地。
 // 入口：app/MainApp.tsx 在 mode === 'hub' 时渲染它，替代三栏 AppShell。
 import { useCallback, useRef, useState } from 'react';
@@ -11,7 +11,7 @@ import { ModeSwitch } from './ModeSwitch';
 import './hub.css';
 
 export interface HubShellProps {
-  /** 无客户端标题栏时在顶栏左侧放「工作台 | 中枢」切换 */
+  /** 无客户端标题栏时在顶栏左侧放「工作台 | 管家」切换 */
   showModeSwitch: boolean;
 }
 

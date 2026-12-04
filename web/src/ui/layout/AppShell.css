@@ -242,15 +242,15 @@
 :root[data-motion="reduce"] .cz-shell--narrow .cz-shell__context,
 :root[data-motion="reduce"] .cz-shell__scrim { transition-duration: 0s !important; transition-delay: 0s !important; }
 
-/* 顶栏最前面的槽：无客户端标题栏时放「工作台 | 中枢」切换 */
+/* 顶栏最前面的槽：无客户端标题栏时放「工作台 | 管家」切换 */
 .cz-shell__modesw { flex: none; display: flex; align-items: center; }
 /* 窄屏：切换占第一行中间，会话标题整行落到第二行 */
 .cz-shell--narrow.cz-shell--lead .cz-shell__modesw { grid-area: 1 / 2; justify-self: start; }
 .cz-shell--narrow.cz-shell--lead .cz-shell__header { grid-area: 2 / 1 / 3 / 4; }
 
-/* ───── 中枢 → 工作台的切换动效 ─────
+/* ───── 管家 → 工作台的切换动效 ─────
    切换由 MainApp 的 switchMode 用 View Transitions 驱动，动效期间根上有 data-cz-vt="work"。
-   新画面圆形揭幕的同时，两侧栏从各自边缘滑入（与 ui/hub/hub.css 末尾的中枢入场成对） */
+   新画面圆形揭幕的同时，两侧栏从各自边缘滑入（与 ui/hub/hub.css 末尾的管家入场成对） */
 :root[data-cz-vt="work"] .cz-shell__sidebar { animation: cz-vt-side-l 620ms cubic-bezier(.2, .8, .2, 1) 120ms both; }
 :root[data-cz-vt="work"] .cz-shell__context { animation: cz-vt-side-r 620ms cubic-bezier(.2, .8, .2, 1) 180ms both; }
 :root[data-cz-vt="work"] .cz-shell__center { animation: cz-vt-frame-in 720ms cubic-bezier(.2, .8, .2, 1) both; }
