@@ -10,7 +10,22 @@
   line-height: 1.55;
 }
 .cz-sketch__loading { min-height: 120px; }
-.cz-sketch__scroll { overflow-x: auto; background: var(--bg-elev); }
+.cz-sketch__scroll {
+  overflow-x: auto;
+  background: var(--bg-elev);
+  /* 全局隐藏了滚动条；草图放不下时要让人看出还能横向滚动 */
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+  --sk-fade: 32px; /* mask 只看不透明度，用任一不透明角色色即可 */
+}
+.cz-sketch__scroll::-webkit-scrollbar { display: block; height: 6px; }
+.cz-sketch__scroll::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: var(--r-pill); }
+.cz-sketch__scroll::-webkit-scrollbar-track { background: transparent; }
+.cz-sketch__scroll.has-right { mask-image: linear-gradient(to right, var(--bg) calc(100% - var(--sk-fade)), transparent); }
+.cz-sketch__scroll.has-left { mask-image: linear-gradient(to left, var(--bg) calc(100% - var(--sk-fade)), transparent); }
+.cz-sketch__scroll.has-left.has-right {
+  mask-image: linear-gradient(to right, transparent, var(--bg) var(--sk-fade), var(--bg) calc(100% - var(--sk-fade)), transparent);
+}
 .cz-sketch__stage { position: relative; width: 100%; }
 .cz-sketch__svg { display: block; width: 100%; height: auto; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; filter: invert(1); }
 :root[data-theme="light"] .cz-sketch__svg { filter: none; }

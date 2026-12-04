@@ -60,6 +60,9 @@ export default function SketchBlock({ src: original }: { src: string }) {
   const dragRef = useRef<Drag | null>(null);
   dragRef.current = drag;
   const svgRef = useRef<SVGSVGElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  // 画布比列宽时横向滚动（全局隐藏了滚动条），记下两侧是否还有内容，用于渐隐提示
+  const [more, setMore] = useState({ left: false, right: false });
   const pressTimer = useRef<number | null>(null);
 
   // 这块是否还在待带回列表里（发消息后清空）
@@ -97,6 +100,25 @@ export default function SketchBlock({ src: original }: { src: string }) {
     };
     el.addEventListener('touchmove', block, { passive: false });
     return () => el.removeEventListener('touchmove', block);
+  }, [view, scene.fatal]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const update = () => {
+      const left = el.scrollLeft > 1;
+      const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 1;
+      setMore((m) => (m.left === left && m.right === right ? m : { left, right }));
+    };
+    update();
+    el.addEventListener('scroll', update, { passive: true });
+    const ro = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(update);
+    ro?.observe(el);
+    if (el.firstElementChild) ro?.observe(el.firstElementChild);
+    return () => {
+      el.removeEventListener('scroll', update);
+      ro?.disconnect();
+    };
   }, [view, scene.fatal]);
 
   const clearPress = () => {
@@ -235,7 +257,10 @@ export default function SketchBlock({ src: original }: { src: string }) {
         </ul>
       )}
       {canvas ? (
-        <div className="cz-sketch__scroll">
+        <div
+          ref={scrollRef}
+          className={`cz-sketch__scroll${more.left ? ' has-left' : ''}${more.right ? ' has-right' : ''}`}
+        >
           <div
             className="cz-sketch__stage"
             style={{ maxWidth: W * MAX_SCALE, minWidth: Math.min(W, Math.ceil((W * MIN_TEXT_PX) / minText)) }}
