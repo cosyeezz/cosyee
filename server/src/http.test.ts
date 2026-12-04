@@ -835,7 +835,7 @@ describe('GET/POST /api/evolve/settings 与内置 skill 页脚重渲染', () => 
       for (const dirName of builtinSkillDirs) {
         const md = fs.readFileSync(path.join(pluginSkillsDir, dirName, 'SKILL.md'), 'utf8');
         expect(md, dirName).toContain('## 问题记录');
-        expect(md, dirName).toContain('mcp__cosyee__report_issue');
+        expect(md, dirName).toMatch(/cosyee-evolve'? report --target/);
       }
       const evolveMdOn = fs.readFileSync(path.join(pluginSkillsDir, 'evolve', 'SKILL.md'), 'utf8');
       expect(evolveMdOn).not.toContain('## 问题记录');
