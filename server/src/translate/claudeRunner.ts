@@ -1,0 +1,221 @@
+// Claude 系（group: claude / api / kiro）翻译运行器：预启动一个单次待命的 `claude -p` 进程（stream-json 输入输出），
+// 不带工具 / skill / MCP / 项目说明文件、不开思考；请求到来时写入一条 user 消息，流式解析文本增量，结果出来后进程即弃。
+import { spawn as nodeSpawn } from 'node:child_process';
+import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import type { TranslateRoute } from '@cosyee/shared';
+import { readApiConfig } from '../accounts/api-config.js';
+import { apiFlagEnv, claudeEnv, credStorageDirFor, killTree, removePrivateSettings, spawnSpec, writePrivateSettings } from '../claude/bin.js';
+import { formatSpawnCmd, recordChild } from '../childRegistry.js';
+import { kiroModelCheck } from '../delegate/claudeBackend.js';
+import { LineSplitter, parseLine } from '../transcript.js';
+import type { TranslateRun, TranslateRunResult, TranslateRunner } from './engine.js';
+import { translateSystemPromptHot, translateUserMessage } from './prompt.js';
+
+const isWin = process.platform === 'win32';
+
+export interface ClaudeTranslateDeps {
+  claudePath(): string | null;
+  /** 该账号类型下当前可用账号 id（按优先级，停用 / 未登录的已剔除） */
+  candidates(route: TranslateRoute): string[];
+  /** 准备账号的配置空间（同委派）；账号不存在返回 null */
+  prepare(accountId: string): { id: string; dir: string | null; mainDir: string | null } | null;
+  /** 进程用完后回写凭据 */
+  finish?(accountId: string): void;
+  /** 固定工作目录（空目录，不含 CLAUDE.md / .claude） */
+  cwd(): string;
+  spawn?: typeof nodeSpawn;
+  kill?: (pid: number) => void;
+}
+
+/** 构造翻译用 claude 的命令行参数（不含可执行文件） */
+export function buildClaudeTranslateArgs(o: { model: string | null; settingsFile: string | null; claudePath: string }): string[] {
+  const sys = translateSystemPromptHot();
+  const args = [
+    '-p',
+    '--input-format', 'stream-json',
+    '--output-format', 'stream-json',
+    '--include-partial-messages',
+    '--verbose',
+    '--no-session-persistence',
+    '--tools', '',
+    '--disable-slash-commands',
+    '--strict-mcp-config',
+    // 只读本地设置（cwd 是空目录），不读 user / project 设置里的 hooks、skill、CLAUDE.md 之外的东西；账号凭据不在设置里
+    '--setting-sources', 'local',
+    '--system-prompt', isWin && /\.(cmd|bat)$/i.test(o.claudePath) ? sys.replace(/[\r\n]+/g, ' ') : sys,
+  ];
+  if (o.model) args.push('--model', o.model);
+  if (o.settingsFile) args.push('--settings', o.settingsFile);
+  return args;
+}
+
+export function createClaudeRunner(deps: ClaudeTranslateDeps, route: TranslateRoute): TranslateRunner {
+  const claudePath = deps.claudePath();
+  if (!claudePath) throw new Error('未安装 Claude CLI');
+  const ids = deps.candidates(route);
+  if (!ids.length) throw new Error('没有可用的 Claude 账号（未登录或已停用）');
+  const accountId = ids[0]!;
+  const account = deps.prepare(accountId);
+  if (!account) throw new Error('翻译用的 Claude 账号不存在，请重新选择');
+  const apiCfg = readApiConfig(account.mainDir);
+  let model = route.model;
+  if (apiCfg?.kiro) {
+    const check = kiroModelCheck(apiCfg.models, { model: route.model, effort: null });
+    if (check.error) throw new Error(`Kiro 账号没有 ${check.error} 模型`);
+    if (check.model) model = check.model;
+  }
+  const sharedCred = account.dir !== account.mainDir ? credStorageDirFor(account.mainDir) : undefined;
+  const env = claudeEnv(account.dir, account.mainDir, sharedCred);
+  const apiEnv = apiFlagEnv(account.mainDir);
+  let settingsFile: string | null = null;
+  try {
+    // 关思考与不读 CLAUDE.md / AGENTS.md：走 --settings 的 env（用户 settings.json 的 env 会盖过进程环境变量）
+    settingsFile = writePrivateSettings(`translate-${randomUUID()}`, {
+      env: { MAX_THINKING_TOKENS: '0', CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1', ...apiEnv },
+      alwaysThinkingEnabled: false,
+    });
+  } catch (e) {
+    removePrivateSettings(settingsFile);
+    throw e;
+  }
+  const spec = spawnSpec(claudePath, buildClaudeTranslateArgs({ model, settingsFile, claudePath }));
+  const cwd = deps.cwd();
+  fs.mkdirSync(cwd, { recursive: true });
+  const spawnFn = deps.spawn ?? nodeSpawn;
+  const kill = deps.kill ?? killTree;
+
+  let disposed = false;
+  let proc: ReturnType<typeof nodeSpawn>;
+  try {
+    proc = spawnFn(spec.command, spec.args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, windowsVerbatimArguments: spec.verbatim });
+  } catch (e) {
+    removePrivateSettings(settingsFile);
+    throw new Error(`无法启动 Claude：${e instanceof Error ? e.message : String(e)}`);
+  }
+  if (proc.pid) recordChild(proc.pid, 'claude-delegate', formatSpawnCmd(spec.command, spec.args));
+  let stderrTail = '';
+  let exitReason: string | null = null;
+  let onLine: ((msg: Record<string, any>) => void) | null = null;
+  let onExit: ((reason: string) => void) | null = null;
+  let resolveExited!: (r: string) => void;
+  const exited = new Promise<string>((r) => (resolveExited = r));
+  let resolveReady!: () => void;
+  let rejectReady!: (e: Error) => void;
+  const ready = new Promise<void>((res, rej) => {
+    resolveReady = res;
+    rejectReady = rej;
+  });
+  ready.catch(() => {});
+
+  const cleanup = (): void => {
+    removePrivateSettings(settingsFile);
+    settingsFile = null;
+    try {
+      deps.finish?.(accountId);
+    } catch { /* ignore */ }
+  };
+  const die = (reason: string): void => {
+    if (exitReason !== null) return;
+    exitReason = reason;
+    cleanup();
+    rejectReady(new Error(reason));
+    onExit?.(reason);
+    if (!disposed) resolveExited(reason);
+  };
+  const splitter = new LineSplitter();
+  proc.stdout?.on('data', (d: Buffer | string) => {
+    for (const line of splitter.push(d)) {
+      const msg = parseLine(line);
+      if (msg) onLine?.(msg as Record<string, any>);
+    }
+  });
+  proc.stderr?.on('data', (d: Buffer | string) => {
+    stderrTail = (stderrTail + d.toString()).slice(-2000);
+  });
+  proc.stdin?.on('error', () => { /* 进程提前退出 */ });
+  proc.on('error', (e) => die(`无法启动 Claude：${e.message}`));
+  proc.on('close', (code, sig) => {
+    const tail = stderrTail.trim().split(/\r?\n/).filter(Boolean).slice(-2).join(' ').slice(0, 300);
+    die(`Claude 翻译进程退出（${code ?? sig ?? '?'}）${tail ? `：${tail}` : ''}`);
+  });
+  // 进程创建成功即视为就绪：CLI 在 stream-json 输入模式下直接在 stdin 上等第一条消息
+  proc.on('spawn', () => resolveReady());
+
+  const dispose = (): void => {
+    if (disposed) return;
+    disposed = true;
+    if (exitReason === null) {
+      try {
+        proc.stdin?.destroy();
+      } catch { /* ignore */ }
+      if (proc.pid) {
+        try {
+          kill(proc.pid);
+        } catch { /* ignore */ }
+      }
+      cleanup();
+    }
+  };
+
+  let used = false;
+  const run = async (r: TranslateRun): Promise<TranslateRunResult> => {
+    if (used) throw new Error('翻译进程只能用一次');
+    used = true;
+    if (r.signal.aborted) throw new Error('已取消');
+    await ready;
+    return new Promise<TranslateRunResult>((resolve, reject) => {
+      let text = '';
+      let streamed = '';
+      let modelName: string | undefined;
+      let settled = false;
+      const done = (fn: () => void): void => {
+        if (settled) return;
+        settled = true;
+        onLine = null;
+        onExit = null;
+        r.signal.removeEventListener('abort', onAbort);
+        fn();
+      };
+      const onAbort = (): void => {
+        done(() => reject(new Error('已取消')));
+        dispose();
+      };
+      r.signal.addEventListener('abort', onAbort, { once: true });
+      onExit = (reason) => done(() => reject(new Error(reason)));
+      onLine = (msg) => {
+        if (msg.type === 'system' && typeof msg.model === 'string') modelName = msg.model;
+        if (msg.type === 'stream_event') {
+          const ev = msg.event;
+          if (ev?.type === 'content_block_delta' && ev.delta?.type === 'text_delta' && typeof ev.delta.text === 'string' && ev.delta.text) {
+            streamed += ev.delta.text;
+            r.onDelta(ev.delta.text);
+          }
+          return;
+        }
+        if (msg.type === 'assistant' && typeof msg.message?.model === 'string') modelName = msg.message.model;
+        if (msg.type === 'result') {
+          const isError = msg.is_error === true || (typeof msg.subtype === 'string' && msg.subtype.startsWith('error'));
+          const final = typeof msg.result === 'string' ? msg.result : '';
+          if (isError) {
+            done(() => reject(new Error(final || `Claude 翻译失败（${String(msg.subtype ?? 'error')}）`)));
+          } else {
+            text = streamed || final;
+            // 没流出增量（没开 partial 或模型一次吐完）：把整段补发一次
+            if (!streamed && final) r.onDelta(final);
+            done(() => resolve({ text, ...(modelName ? { model: modelName } : {}) }));
+          }
+          dispose();
+        }
+      };
+      const payload = { type: 'user', message: { role: 'user', content: [{ type: 'text', text: translateUserMessage(r.lang, r.text) }] } };
+      try {
+        proc.stdin?.write(`${JSON.stringify(payload)}\n`);
+      } catch (e) {
+        done(() => reject(new Error(`写入 Claude 失败：${e instanceof Error ? e.message : String(e)}`)));
+        dispose();
+      }
+    });
+  };
+  return { oneShot: true, ready, exited, run, dispose };
+}

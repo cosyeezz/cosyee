@@ -1,0 +1,18 @@
+/* 上下文栏「翻译」小节（TranslateSection.tsx）；字段与下拉复用子代理的 .cz-sub__* 样式 */
+.cz-trs__status {
+  color: var(--text-2);
+  font-size: 11px;
+  line-height: 16px;
+}
+.cz-trs__status > span:last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cz-trs__warm {
+  color: var(--text);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+}
+.cz-trs__err { color: var(--danger); }

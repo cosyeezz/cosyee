@@ -18,10 +18,16 @@ interface NormalizedText {
 
 const WS = /\s/;
 
-/** 收集容器内全部文本节点及其在拼接原文中的偏移 */
+/** 内嵌译文块（AnswerTranslations 插进答复里的节点）带这个属性：定位原文、计算选区上下文时跳过 */
+export const TRANSLATION_HOST_ATTR = 'data-cz-translation';
+const TRANSLATION_HOST_SEL = `[${TRANSLATION_HOST_ATTR}]`;
+
+/** 收集容器内全部文本节点（不含内嵌译文）及其在拼接原文中的偏移 */
 function collectText(root: Element): { raw: string; segments: TextSegment[] } {
   const doc = root.ownerDocument;
-  const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode: (n) => (n.parentElement?.closest(TRANSLATION_HOST_SEL) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
+  });
   const segments: TextSegment[] = [];
   let raw = '';
   let cur: Node | null;
@@ -217,4 +223,38 @@ export function findAnswerForMsgId(container: Element, turns: readonly Turn[], m
   const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(turnId) : turnId;
   const item = container.querySelector<HTMLElement>(`.cz-flow__item[data-turn-id~="${escaped}"]`);
   return item?.querySelector<HTMLElement>('.cz-flow__answer') ?? null;
+}
+
+/** DOM 位置在拼接原文（不含内嵌译文）里的偏移 */
+function textOffsetAt(doc: Document, segments: readonly TextSegment[], rawLen: number, container: Node, offset: number): number {
+  if (container.nodeType === Node.TEXT_NODE) {
+    const seg = segments.find((x) => x.node === container);
+    if (seg) return seg.start + Math.min(offset, seg.end - seg.start);
+  }
+  const point = doc.createRange();
+  try {
+    point.setStart(container, offset);
+  } catch {
+    return rawLen;
+  }
+  point.collapse(true);
+  for (const seg of segments) {
+    if (point.comparePoint(seg.node, 0) >= 0) return seg.start;
+  }
+  return rawLen;
+}
+
+/** 选区前后各 len 字的答复原文（跳过内嵌译文），用于 ReplySource 的 prefix / suffix */
+export function answerContext(answerEl: Element, range: Range, len: number): { prefix: string; suffix: string } {
+  const { raw, segments } = collectText(answerEl);
+  const doc = answerEl.ownerDocument;
+  const start = textOffsetAt(doc, segments, raw.length, range.startContainer, range.startOffset);
+  const end = textOffsetAt(doc, segments, raw.length, range.endContainer, range.endOffset);
+  return { prefix: raw.slice(Math.max(0, start - len), start), suffix: raw.slice(end, end + len) };
+}
+
+/** 判断节点是否在内嵌译文块里 */
+export function inTranslationHost(node: Node | null): boolean {
+  const el = node && (node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement);
+  return !!el?.closest(TRANSLATION_HOST_SEL);
 }

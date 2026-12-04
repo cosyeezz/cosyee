@@ -130,7 +130,7 @@ describe('Sessions', () => {
     expect(a.entries).toEqual(await sessions.history(SID, CWD));
     expect(a.version).toMatch(/^\d+\.\d+\./);
     expect(a.replies).toEqual({});
-    expect(await sessions.historyVersioned(SID, CWD, a.version)).toEqual({ version: a.version, unchanged: true, replies: {} });
+    expect(await sessions.historyVersioned(SID, CWD, a.version)).toEqual({ version: a.version, unchanged: true, replies: {}, translations: {} });
     expect((await sessions.historyVersioned(SID, CWD, 'stale')).entries).toEqual(a.entries);
 
     const EMPTY = '99999999-0000-4000-8000-000000000000';
@@ -167,6 +167,7 @@ describe('Sessions', () => {
       version: p1.version,
       unchanged: true,
       replies: {},
+      translations: {},
     });
 
     // 翻页带相同 since + before → 必须返回更早的条目而不是 unchanged

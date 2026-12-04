@@ -265,6 +265,7 @@ describe('replies 清洗与持久化', () => {
         version: fullA.version,
         unchanged: true,
         replies: { [MSG_1]: [{ msgId: 'turn-0', exact: 'hello world', prefix: 'say ' }] },
+        translations: {},
       });
 
       const urlB = `http://127.0.0.1:${srv.port}/api/sessions/${SID_B}/history?cwd=${encodeURIComponent(wsDir)}`;
@@ -275,7 +276,7 @@ describe('replies 清洗与持久化', () => {
         unchanged?: true;
         replies: Record<string, ReplySource[]>;
       };
-      expect(unchangedB).toEqual({ version: fullB.version, unchanged: true, replies: {} });
+      expect(unchangedB).toEqual({ version: fullB.version, unchanged: true, replies: {}, translations: {} });
     } finally {
       await srv.stop();
       if (prevClaude === undefined) delete process.env.CLAUDE_CONFIG_DIR;

@@ -95,6 +95,8 @@ export interface CodexRunOptions extends BackendRunOptions {
   execPath: string;
   /** 本次调用使用的 Codex 账号；不传 = 默认账号 */
   account?: CodexAccountRef;
+  /** 直接作为新线程的 developerInstructions（不再套委派角色说明）；选中翻译用 */
+  developerInstructions?: string;
 }
 
 export interface CodexPoolOptions {

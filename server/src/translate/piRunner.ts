@@ -1,0 +1,153 @@
+// Pi 翻译运行器：预启动一个单次待命的 `pi --mode rpc` 进程（不存会话、无工具 / skill / 扩展 / MCP / 上下文文件、思考关），
+// 起好后用 get_state 确认就绪；请求到来时发一条 prompt，流式转发 text_delta，结束（agent_settled）后进程即弃。
+import { spawn as nodeSpawn } from 'node:child_process';
+import fs from 'node:fs';
+import type { TranslateRoute } from '@cosyee/shared';
+import { ensurePiAgentDir, piAccountEnv } from '../accounts/pi-env.js';
+import { piSpawnSpec, type PiInfo } from '../delegate/pi.js';
+import type { PiAccountRef } from '../delegate/piBackend.js';
+import { PiRpcProcess } from '../delegate/piRpc.js';
+import type { TranslateRun, TranslateRunResult, TranslateRunner } from './engine.js';
+import { translateSystemPromptHot, translateUserMessage } from './prompt.js';
+
+type Obj = Record<string, unknown>;
+const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !Array.isArray(v);
+const str = (v: unknown): string => (typeof v === 'string' ? v : '');
+
+export interface PiTranslateDeps {
+  info(): PiInfo | null;
+  candidates(route: TranslateRoute): string[];
+  accountFor(id: string): PiAccountRef | null;
+  cwd(): string;
+  spawn?: typeof nodeSpawn;
+  kill?: (pid: number) => void;
+}
+
+/** 翻译用 pi 的命令行参数（不含 node 与 cli.js） */
+export function piTranslateArgs(o: { provider: string; model: string | null; system: string }): string[] {
+  return [
+    '--mode', 'rpc',
+    '--offline',
+    '--no-session',
+    '--no-tools', '--no-skills', '--no-extensions', '--no-mcp', '--no-context-files', '--no-prompt-templates', '--no-themes', '--no-approve',
+    '--thinking', 'off',
+    '--system-prompt', o.system,
+    // Pi 要求 --provider 必须配 --model；没选模型时都不传，由 Pi 按账号目录里的凭据挑默认模型
+    ...(o.model ? ['--provider', o.provider, '--model', o.model] : []),
+  ];
+}
+
+export function createPiRunner(deps: PiTranslateDeps, route: TranslateRoute): TranslateRunner {
+  const info = deps.info();
+  if (!info) throw new Error('未安装 Pi');
+  const id = deps.candidates(route)[0];
+  const account = id ? deps.accountFor(id) : null;
+  if (!account) throw new Error('没有可用的 Pi 账号（未登录或已停用）');
+  ensurePiAgentDir(account.dir);
+  const cwd = deps.cwd();
+  fs.mkdirSync(cwd, { recursive: true });
+  const spec = piSpawnSpec(info, piTranslateArgs({ provider: account.provider, model: route.model, system: translateSystemPromptHot() }));
+  let onEvent: ((ev: Obj) => void) | null = null;
+  const proc = new PiRpcProcess(
+    { command: spec.command, args: spec.args, verbatim: spec.verbatim, cwd, env: piAccountEnv(account.dir) },
+    { ...(deps.spawn ? { spawn: deps.spawn } : {}), ...(deps.kill ? { kill: deps.kill } : {}), onEvent: (ev) => onEvent?.(ev) },
+  );
+  let disposed = false;
+  let modelLabel: string | undefined;
+  const ready = proc.request('get_state', {}, 30_000).then((st) => {
+    if (!st.success) throw new Error(st.error || 'Pi 启动失败');
+    const sm = isObj(st.data) && isObj(st.data.model) ? st.data.model : null;
+    if (sm && typeof sm.id === 'string') {
+      modelLabel = typeof sm.name === 'string' && sm.name ? sm.name : sm.id;
+      runner.modelLabel = modelLabel;
+    }
+  });
+  ready.catch(() => {});
+  const exited = proc.exited.then(() => proc.exitMessage());
+  let onExit: ((reason: string) => void) | null = null;
+  void exited.then((r) => onExit?.(r));
+
+  const dispose = (): void => {
+    if (disposed) return;
+    disposed = true;
+    proc.dispose();
+  };
+
+  let used = false;
+  const run = async (r: TranslateRun): Promise<TranslateRunResult> => {
+    if (used) throw new Error('翻译进程只能用一次');
+    used = true;
+    if (r.signal.aborted) throw new Error('已取消');
+    await ready;
+    return new Promise<TranslateRunResult>((resolve, reject) => {
+      let text = '';
+      let streamed = false;
+      let model: string | undefined = modelLabel;
+      let errMsg = '';
+      let settled = false;
+      const done = (fn: () => void): void => {
+        if (settled) return;
+        settled = true;
+        onEvent = null;
+        onExit = null;
+        r.signal.removeEventListener('abort', onAbort);
+        fn();
+      };
+      const onAbort = (): void => {
+        proc.write({ type: 'abort', id: 'translate-abort' });
+        done(() => reject(new Error('已取消')));
+        dispose();
+      };
+      r.signal.addEventListener('abort', onAbort, { once: true });
+      onExit = (reason) => done(() => reject(new Error(reason)));
+      onEvent = (ev) => {
+        if (ev.type === 'message_start') streamed = false;
+        if (ev.type === 'message_update') {
+          const e = isObj(ev.assistantMessageEvent) ? ev.assistantMessageEvent : null;
+          if (e?.type === 'text_delta') {
+            const d = str(e.delta);
+            if (d) {
+              streamed = true;
+              text += d;
+              r.onDelta(d);
+            }
+          }
+          return;
+        }
+        if (ev.type === 'message_end') {
+          const m = isObj(ev.message) ? ev.message : null;
+          if (!m || m.role !== 'assistant') return;
+          if (str(m.model)) model = str(m.model);
+          if (str(m.stopReason) === 'error') errMsg = str(m.errorMessage) || 'Pi 翻译失败';
+          if (!streamed && Array.isArray(m.content)) {
+            const t = m.content.filter(isObj).map((c) => (c.type === 'text' ? str(c.text) : '')).join('');
+            if (t) {
+              text += t;
+              r.onDelta(t);
+            }
+          }
+          return;
+        }
+        if (ev.type === 'agent_settled' || ev.type === 'agent_end') {
+          if (errMsg && !text) done(() => reject(new Error(`Pi：${errMsg}`)));
+          else done(() => resolve({ text, ...(model ? { model } : {}) }));
+          dispose();
+        }
+      };
+      proc.request('prompt', { message: translateUserMessage(r.lang, r.text) }, 60_000).then(
+        (res) => {
+          if (!res.success) {
+            done(() => reject(new Error(`Pi：${res.error || '拒绝了请求'}`)));
+            dispose();
+          }
+        },
+        (e) => {
+          done(() => reject(e instanceof Error ? e : new Error(String(e))));
+          dispose();
+        },
+      );
+    });
+  };
+  const runner: TranslateRunner = { oneShot: true, ready, exited, run, dispose };
+  return runner;
+}

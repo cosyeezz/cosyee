@@ -624,9 +624,9 @@ describe('ContextPanel 上下文与缓存合并图', () => {
     expect(expanded()).toEqual(['Skills']);
     act(() => fold('MCP').click());
     expect(expanded()).toEqual(['MCP']);
-    act(() => fold('视频').click());
-    expect(expanded()).toEqual(['视频']);
-    act(() => fold('视频').click());
+    act(() => fold('社交').click());
+    expect(expanded()).toEqual(['社交']);
+    act(() => fold('社交').click());
     expect(expanded()).toEqual([]);
   });
 
@@ -1201,7 +1201,7 @@ describe('ContextPanel 工具', () => {
     const el = render(<ContextPanel usage={mockContextUsage} loading={false} onRefresh={() => undefined} onCompact={() => undefined} />);
     const titles = [...el.querySelectorAll('.cz-ctx__fold-title')].map((t) => t.textContent);
     expect(titles).not.toContain('智能体');
-    expect(titles).toEqual(['Skills', '工具', 'MCP', '视频', '语音', '自我优化']);
+    expect(titles).toEqual(['Skills', '工具', 'MCP', '社交', '语音', '自我优化']);
   });
 });
 

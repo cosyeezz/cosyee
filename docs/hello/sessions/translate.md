@@ -1,0 +1,25 @@
+---
+paths:
+  - server/src/translate/
+  - shared/src/translate.ts
+  - server/src/translate.test.ts
+---
+
+## 概要
+
+- 协议在 `shared/src/translate.ts`：设置 `TranslateConfig`（存 `~/.cosyee/state.json` 的 `translate`，`sanitizeTranslateConfig` 在 `workspaces.ts`，路线的 backend 必须等于 `backendForGroup(group)`）、NDJSON 事件 `TranslateEvent`、按会话的译文表 `TranslationMap`。
+- 接口（`http.ts` 的 `translateRoutes`）：`GET/POST /api/translate/config` → `TranslateState`；`POST /api/translate` 流式 NDJSON（start → delta… → done / error）；`DELETE /api/sessions/:id/translations/:entryId`。WS 广播 `{ t: 'translate.state', state }`（ServerMsg 判别字段是 `t`）。历史接口 `historyVersioned` 三个分支都带 `translations`（`Sessions` flags 的 `translationsOf`）。
+- `service.ts` `TranslateService`：校验、自动目标语言（`autoTargetLang`）、客户端断开即 abort 且不保存；`store.ts` `TranslationStore` 存 `~/.cosyee/translations/<sessionId>.json`，同一 (msgId, exact, prefix, suffix) 替换并沿用 id，每会话 500 条、原文 8000 字、译文 20000 字；`manager.forgetSession` 删 sidecar。
+- `engine.ts` `TranslateEngine`：按设置保持一个待命运行器；单次运行器（claude / pi）用完即弃再补；待命被占用时另起临时运行器；待命意外退出按指数退避重启，连续失败 `maxAutoRestarts` 次后停，等下次请求再试；`warm=false` 时每次临时起、用完关。
+- 运行器：`claudeRunner.ts`（`claude -p` stream-json，`--tools ""`、`--strict-mcp-config`、`--setting-sources local`，settings env 关思考与 CLAUDE.md）、`piRunner.ts`（`pi --mode rpc --no-tools --no-skills … --thinking off`）、`acpRunner.ts`（每后端独立 `AcpPool` + 翻译 flavor，固定 cwd `~/.cosyee/translate`，每次 session/new、用完 session/close，权限请求一律拒绝）、`codexRunner.ts`（复用委派 CodexPool，`developerInstructions` 直接是翻译提示）。
+- 系统提示只在 `prompt.ts`，不用委派 / 主会话提示。待命进程启动时还不知道目标语言，所以提示写「按用户消息首行『目标语言：X』翻译」，原文放在 `---` 之后。
+
+## 踩坑
+
+- codebuddy 的工具禁用名单在账号 settings.json（与委派共用），翻译只能靠拒绝权限 + 提示约束；dsh 无法关工具；codex app-server 自带 shell / 补丁工具关不掉。
+- claude 的「就绪」= 进程 spawn 成功：CLI 在 stream-json 输入模式下收到首条消息前不输出 init，冷启动约 2–4 秒和等待重叠；待命刚起就来请求时首个 delta 会慢几秒。
+- ACP 每次翻译都付一次 session/new + set_model 的开销（首个请求约 3 秒，之后约 1 秒）。
+
+## 关键变更
+
+- 跨后端都用「热进程 + 每次全新上下文」：单次进程用完即弃，池化后端每次新会话并 close，保证译文不串上下文。

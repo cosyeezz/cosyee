@@ -2,7 +2,7 @@
 // 时序：先挂监听再 subscribe（后端先发 status，若本轮未结束再发 replay），同时拉历史；
 // 历史回来之前收到的 event / replay / status 先排队，历史载入后按顺序应用，避免与历史重复或丢失。
 import { startTransition, useCallback, useEffect, useRef, useState } from 'react';
-import type { AppliedSettings, ContextUsage, DelegateJobInfo, PendingPrompt, QueueItem, ReplyMap, RunStatus, ServerMsg, StopInfo, WaitingDetail } from '@cosyee/shared';
+import type { AppliedSettings, ContextUsage, DelegateJobInfo, PendingPrompt, QueueItem, ReplyMap, RunStatus, TranslationMap, ServerMsg, StopInfo, WaitingDetail } from '@cosyee/shared';
 import { api, socket } from '../core/api';
 import { dropHistory, getHistory, HISTORY_PAGE_TURNS, putHistory } from '../core/historyCache';
 import { applyDelegates, applyEvent, applyReplay, applyStatus, batch, fromHistory, initState, prependHistory, type ConvState, type DelegateNoteAt } from '../core/reducer';
@@ -40,6 +40,8 @@ export interface SessionView {
   } | null;
   /** 本会话已发出的回复关系（回复消息 id → 原文列表） */
   replies: ReplyMap;
+  /** 本会话保存的选中译文（原文所在轮 msgId → 译文列表） */
+  translations: TranslationMap;
   /** 历史加载中 */
   loading: boolean;
   loadError?: string;
@@ -95,7 +97,7 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
     let historyVersion: string | undefined;
     let olderInflight: Promise<boolean> | null = null;
     const cur: SessionView = {
-      id: sessionId, conv: initState(), status: null, applied: null, context: null, contextChecked: fresh, queue: [], prompts: [], delegates: [], delegatesKnown: false, waiting: null, stop: null, accountSwitch: null, replies: {}, loading: !fresh, hasMore: false, loadingMore: false, startLine: 0, delegateNotes: [],
+      id: sessionId, conv: initState(), status: null, applied: null, context: null, contextChecked: fresh, queue: [], prompts: [], delegates: [], delegatesKnown: false, waiting: null, stop: null, accountSwitch: null, replies: {}, translations: {}, loading: !fresh, hasMore: false, loadingMore: false, startLine: 0, delegateNotes: [],
     };
     curRef.current = cur;
     const commit = () => { if (alive) setView({ ...cur }); };
@@ -265,6 +267,7 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
         .then(async (r) => {
           if (stale()) return;
           if (r.replies) cur.replies = r.replies;
+          if (r.translations) cur.translations = r.translations;
           // 没变且进程不在跑：直接复用上次构建好的状态（含已加载页范围）
           if (r.unchanged && hit && !isRunning()) {
             cur.conv = hit.conv;
@@ -279,6 +282,7 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
           if (!r.entries) r = await api.history(sessionId, cwd, { turns: HISTORY_PAGE_TURNS });
           if (stale()) return;
           if (r.replies) cur.replies = r.replies;
+          if (r.translations) cur.translations = r.translations;
           if (!r.entries) throw new Error('历史记录为空');
           const running = isRunning();
           const notes: DelegateNoteAt[] = [];

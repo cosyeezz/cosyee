@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isLockedTool, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, DEFAULT_VIDEO_SETTINGS, ACCOUNT_FAMILIES, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SUBAGENT_MODES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountFamily, type AccountMode, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type ModelAlias, type PeerOrigin, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentTypeOverrides, type ToolProfile, type VideoSettings, type Workspace } from '@cosyee/shared';
+import { isLockedTool, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, DEFAULT_TRANSLATE_CONFIG, DEFAULT_VIDEO_SETTINGS, ACCOUNT_FAMILIES, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SUBAGENT_MODES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountFamily, type AccountMode, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type ModelAlias, type PeerOrigin, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentTypeOverrides, type ToolProfile, type TranslateConfig, type VideoSettings, type Workspace } from '@cosyee/shared';
 import { readApiConfig } from './accounts/api-config.js';
 import { cosyeeHome, defaultCollabWorkspace, isSafeId, normalizeDir, pathKey } from './paths.js';
 import { sanitizeReplies } from './replies.js';
@@ -114,6 +114,8 @@ export interface PersistedState {
   video?: VideoSettings;
   /** 语音设置（提供方、音色、语速、自定义热词） */
   speech?: SpeechSettings;
+  /** 选中翻译设置（翻译子代理路线 + 是否常驻热进程） */
+  translate?: TranslateConfig;
   /** 委派各后端禁用名单的覆盖（默认在代码里；最终 = 默认 ∪ extraDenied − allowed） */
   delegateTuning?: DelegateTuning;
   /** 各委派后端上次探测启动成本时的 CLI 版本；第一次见到某个后端时直接记下当前版本当基线 */
@@ -480,6 +482,25 @@ export function sanitizeRoute(v: unknown, opts?: RouteSanitizeOptions): Subagent
   };
 }
 
+/**
+ * 翻译设置：结构不合法返回 null；route 的 backend / group 必须合法且互相一致（model 不合法落回 null），
+ * 不合法的 route 视为未选择。翻译固定不开思考，所以不保留 effort。
+ */
+export function sanitizeTranslateConfig(v: unknown): TranslateConfig | null {
+  if (!isPlainObj(v)) return null;
+  let route: TranslateConfig['route'] = null;
+  if (v.route !== null && v.route !== undefined) {
+    const r = isPlainObj(v.route) ? v.route : null;
+    if (!r || !isDelegateAccountGroup(r.group) || r.backend !== backendForGroup(r.group)) return null;
+    route = {
+      backend: backendForGroup(r.group),
+      group: r.group,
+      model: typeof r.model === 'string' && DELEGATE_MODEL_RE.test(r.model) ? r.model : null,
+    };
+  }
+  return { route, warm: v.warm === undefined ? DEFAULT_TRANSLATE_CONFIG.warm : v.warm === true };
+}
+
 /** 子代理配置：非法的字段落回默认值；agents 内的非法项或全 null 项直接丢弃 */
 export function sanitizeSubagents(v: unknown, opts?: RouteSanitizeOptions): SubagentConfig {
   const obj = (x: unknown): Record<string, unknown> => (isPlainObj(x) ? x : {});
@@ -598,7 +619,7 @@ function applySubagentPresetsV2(cfg: SubagentConfig): void {
 function emptyState(): PersistedState {
   const subagents = structuredClone(DEFAULT_SUBAGENTS);
   const profiles = ToolProfiles.migrate({ subagents, disabledTools: [], disabledAgents: [] });
-  return { workspaces: [], current: null, unread: {}, defaults: null, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveEnabled: true, sessionConfigs: {}, forks: {}, replies: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, mode: 'switch', sessions: {}, pins: {} }, delegateDefaultAccounts: {}, disabledAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, speech: { ...DEFAULT_SPEECH_SETTINGS, hotwords: [] }, delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {}, plans: {}, planOrigins: {}, sessionPeers: {}, collab: {} };
+  return { workspaces: [], current: null, unread: {}, defaults: null, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveEnabled: true, sessionConfigs: {}, forks: {}, replies: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, mode: 'switch', sessions: {}, pins: {} }, delegateDefaultAccounts: {}, disabledAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, speech: { ...DEFAULT_SPEECH_SETTINGS, hotwords: [] }, translate: { ...DEFAULT_TRANSLATE_CONFIG }, delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {}, plans: {}, planOrigins: {}, sessionPeers: {}, collab: {} };
 }
 
 function entries(v: unknown): [string, Record<string, unknown>][] {
@@ -860,6 +881,7 @@ function sanitize(raw: unknown): PersistedState {
   s.disabledAgents = [...curProf.disabledAgents[curProf.subagents.mode]];
   s.video = sanitizeVideoSettings(o.video, DEFAULT_VIDEO_SETTINGS);
   s.speech = sanitizeSpeechSettings(o.speech, DEFAULT_SPEECH_SETTINGS);
+  s.translate = sanitizeTranslateConfig(o.translate) ?? { ...DEFAULT_TRANSLATE_CONFIG };
   s.delegateTuning = sanitizeDelegateTuning(o.delegateTuning);
   s.delegateProbe = sanitizeDelegateProbe(o.delegateProbe);
   s.collab = sanitizeCollabSettings(o.collab);
@@ -1127,6 +1149,19 @@ export class StateStore {
     } catch {
       return os.homedir();
     }
+  }
+
+  /** 读取翻译设置（副本） */
+  getTranslateConfig(): TranslateConfig {
+    const cur = this.data.translate ?? DEFAULT_TRANSLATE_CONFIG;
+    return { route: cur.route ? { ...cur.route } : null, warm: cur.warm };
+  }
+
+  /** 保存翻译设置（调用方已用 sanitizeTranslateConfig 校验） */
+  setTranslateConfig(c: TranslateConfig): TranslateConfig {
+    this.data.translate = { route: c.route ? { ...c.route } : null, warm: c.warm };
+    this.save();
+    return this.getTranslateConfig();
   }
 
   /** 读取语音设置（副本） */

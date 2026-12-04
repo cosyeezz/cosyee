@@ -114,6 +114,7 @@ export interface HistoryResp {
   entries?: unknown[];
   unchanged?: true;
   replies?: ReplyMap;
+  translations?: import('@cosyee/shared').TranslationMap;
   hasMore?: boolean;
   range?: HistoryRange;
   meta?: HistoryPageMeta;

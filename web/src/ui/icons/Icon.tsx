@@ -17,6 +17,8 @@ export type IconName =
   | 'file' | 'image' | 'compact'
   // 选中回复
   | 'reply' | 'copy'
+  // 选中翻译
+  | 'translate'
   // 朗读
   | 'volume'
   // 通话模式
@@ -359,6 +361,8 @@ const SIMPLE: Record<string, JSX.Element> = {
   stop: <rect x="3.5" y="3.5" width="9" height="9" rx="2" fill="currentColor" stroke="none" />,
   // 回复：向左弯的箭头
   reply: <path d="M6.5 3.5l-4 4 4 4M2.5 7.5H9a4.5 4.5 0 014.5 4.5v.5" />,
+  // 翻译：左上「文」字笔画 + 右下字母 A
+  translate: <path d="M2 3.5h6M5 2v1.5M3.2 3.5c.5 2.2 2 3.8 4.3 4.6M6.8 3.5c-.4 2-1.7 3.9-4.3 5.1M8.5 14l2.5-6.5 2.5 6.5M9.3 12h3.4" />,
   // 朗读：喇叭 + 两道声波
   phone: <path d="M5.4 2.4l-2 .6c-.6.2-1 .8-.9 1.4.5 4.5 4.1 8.1 8.6 8.6.6.1 1.2-.3 1.4-.9l.6-2-2.7-1.5-1.3 1.3c-1.6-.7-2.9-2-3.6-3.6l1.3-1.3z" />,
   volume: (

@@ -6,6 +6,7 @@ import type { CachePoint } from './view.ts';
 import type { EvolveSummary } from './evolve.ts';
 import type { TransferRecord } from './transfer.ts';
 import type { TailnetRemoteStatus } from './tailnet.ts';
+import type { TranslateState } from './translate.ts';
 
 // ───────────── 基础数据 ─────────────
 
@@ -2669,6 +2670,8 @@ export type ServerMsg =
   | { t: 'kirocli.changed' }
   /** 子代理配置或可用性变了（任一窗口改了设置、开关了代理类型、后端装上 / 卸载 / 登录状态变化）：前端重新 GET /api/subagents */
   | { t: 'subagents.changed' }
+  /** 选中翻译的设置或待命进程状态变了（见 TranslateState） */
+  | { t: 'translate.state'; state: TranslateState }
   /** 2FA 条目 / 分组 / 标签 / 同步状态变化：前端重新 GET /api/2fa/data */
   | { t: '2fa.changed' }
   | { t: 'context'; sessionId: string; usage: ContextUsage }

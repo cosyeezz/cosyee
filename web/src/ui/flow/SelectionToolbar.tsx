@@ -1,9 +1,11 @@
-// 选中回复：在助手答复里选中文字后，选区附近弹出「复制 | 回复」浮条；点「回复」变成带引用的小输入框。
+// 选中回复：在助手答复里选中文字后，选区附近弹出「复制 | 翻译 | 回复」浮条；点「回复」变成带引用的小输入框，
+// 点「翻译」关闭浮条，由上层把译文内嵌到选区最后一行所在块的下方。
 // 位置用 position: fixed + range 的视口坐标，滚动时关闭（回复输入中不关，避免流式自动滚动丢掉已输入的内容）。
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { Icon } from '../icons/Icon';
 import { copyText } from './Markdown';
+import { answerContext, inTranslationHost } from './replyAnchor';
 import './selection.css';
 
 /** 只有助手答复的 Markdown 区域算数（不含用户气泡、展开区、输入框） */
@@ -41,6 +43,8 @@ function readAnchor(root: HTMLElement): Anchor | null {
   const el = node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement;
   const answer = el?.closest(ANSWER_SELECTOR);
   if (!answer || !root.contains(answer)) return null;
+  // 选区碰到内嵌译文块（在译文里选，或跨过译文）不弹浮条
+  if (inTranslationHost(range.startContainer) || inTranslationHost(range.endContainer)) return null;
   const text = sel.toString().replace(/\r\n?/g, '\n').trim();
   if (!text) return null;
   const item = answer.closest('.cz-flow__item');
@@ -51,14 +55,7 @@ function readAnchor(root: HTMLElement): Anchor | null {
     let prefix = '';
     let suffix = '';
     try {
-      const before = document.createRange();
-      before.selectNodeContents(answer);
-      before.setEnd(range.startContainer, range.startOffset);
-      prefix = before.toString().slice(-CONTEXT_LEN);
-      const after = document.createRange();
-      after.selectNodeContents(answer);
-      after.setStart(range.endContainer, range.endOffset);
-      suffix = after.toString().slice(0, CONTEXT_LEN);
+      ({ prefix, suffix } = answerContext(answer, range, CONTEXT_LEN));
     } catch {
       /* 兜底忽略 */
     }
@@ -83,9 +80,11 @@ export interface SelectionToolbarProps {
   resetKey?: string | null;
   /** 确认回复：quote 是选中的文字，reply 是弹层里输入的内容（可为空），source 是原文定位 */
   onReply: (quote: string, reply: string, source?: SelectionSource) => void;
+  /** 翻译选中文字（不传则不显示「翻译」）；没有原文定位（source）时不显示 */
+  onTranslate?: (source: SelectionSource) => void;
 }
 
-export function SelectionToolbar({ scrollRef, resetKey, onReply }: SelectionToolbarProps) {
+export function SelectionToolbar({ scrollRef, resetKey, onReply, onTranslate }: SelectionToolbarProps) {
   const [st, setSt] = useState<State | null>(null);
   const stRef = useRef(st);
   stRef.current = st;
@@ -195,6 +194,24 @@ export function SelectionToolbar({ scrollRef, resetKey, onReply }: SelectionTool
             <span>复制</span>
           </button>
           <span className="cz-sel__sep" aria-hidden />
+          {onTranslate && st.anchor.source && (
+            <>
+              <button
+                type="button"
+                className="cz-sel__btn"
+                onClick={() => {
+                  const src = st.anchor.source;
+                  close();
+                  window.getSelection()?.removeAllRanges();
+                  if (src) onTranslate(src);
+                }}
+              >
+                <Icon name="translate" size={14} />
+                <span>翻译</span>
+              </button>
+              <span className="cz-sel__sep" aria-hidden />
+            </>
+          )}
           <button
             type="button"
             className="cz-sel__btn"

@@ -1,0 +1,106 @@
+/* 内嵌译文（AnswerTranslations.tsx）：插在选区最后一行所在块的下方 */
+.cz-tr-host { display: block; }
+.cz-flow__answer li > .cz-tr-host { margin-top: var(--sp-1); }
+
+.cz-tr {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  margin: var(--sp-1) 0 var(--sp-3);
+  user-select: text;
+}
+
+.cz-tr__item {
+  position: relative;
+  padding: 6px var(--sp-3) var(--sp-2) 14px;
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--bg-hover) 62%, transparent);
+  animation: cz-tr-in var(--dur-fast, 160ms) var(--ease, ease-out);
+}
+/* 左侧细竖线：和正文区分，又不加整圈描边 */
+.cz-tr__item::before {
+  content: "";
+  position: absolute;
+  left: 6px;
+  top: 9px;
+  bottom: 9px;
+  width: 2px;
+  border-radius: var(--r-pill);
+  background: var(--border-strong);
+}
+.cz-tr__item.is-streaming::before,
+.cz-tr__item.is-loading::before { background: var(--text-3); }
+.cz-tr__item.is-error::before { background: var(--danger); }
+@keyframes cz-tr-in { from { opacity: 0; transform: translateY(-2px); } }
+
+.cz-tr__head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-height: var(--ctl-sm);
+  font-size: var(--fs-2xs);
+  color: var(--text-3);
+  user-select: none;
+}
+.cz-tr__tag { display: inline-flex; align-items: center; gap: 4px; flex: none; white-space: nowrap; }
+.cz-tr__src,
+.cz-tr__model {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.cz-tr__src { flex: 0 1 auto; max-width: 40%; }
+.cz-tr__src::before { content: "「"; }
+.cz-tr__src::after { content: "」"; }
+.cz-tr__model { flex: 0 1 auto; opacity: 0.8; }
+.cz-tr__model::before { content: "·"; margin-right: var(--sp-2); }
+
+/* 操作：悬停或键盘聚焦时浮现；触屏常显 */
+.cz-tr__acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
+  opacity: 0;
+  transition: opacity var(--dur-fast, 160ms) var(--ease, ease-out);
+}
+.cz-tr__item:hover .cz-tr__acts,
+.cz-tr__item:focus-within .cz-tr__acts,
+.cz-tr__item.is-error .cz-tr__acts,
+.cz-tr__item.is-loading .cz-tr__acts,
+.cz-tr__item.is-streaming .cz-tr__acts { opacity: 1; }
+@media (hover: none) { .cz-tr__acts { opacity: 1; } }
+.cz-tr__acts .ui-icon-btn { color: var(--text-3); }
+.cz-tr__acts .ui-icon-btn:hover { color: var(--text); }
+
+.cz-tr__text {
+  margin: 0;
+  color: var(--text-2);
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.cz-tr__text.is-stale { margin-top: var(--sp-1); opacity: 0.6; }
+.cz-tr__caret {
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  margin-left: 2px;
+  vertical-align: -0.15em;
+  border-radius: 1px;
+  background: var(--text-2);
+  animation: cz-tr-caret 1s steps(1) infinite;
+}
+@keyframes cz-tr-caret { 50% { opacity: 0; } }
+
+.cz-tr__skel { display: flex; flex-direction: column; gap: 6px; padding: 4px 0 2px; }
+.cz-tr__skel .ui-skeleton { height: 10px; --ui-skeleton-radius: var(--r-xs); }
+.cz-tr__skel .ui-skeleton:last-child { width: 62%; }
+
+.cz-tr__err { margin: 0; color: var(--danger); font-size: var(--fs-sm); line-height: 1.5; }
+
+@media (prefers-reduced-motion: reduce) {
+  .cz-tr__item { animation: none; }
+  .cz-tr__caret { animation: none; }
+}

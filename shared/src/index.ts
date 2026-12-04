@@ -22,3 +22,4 @@ export * from './speechVoices.ts';
 export * from './designBoard.ts';
 export * from './peerHeader.ts';
 export * from './activity.ts';
+export * from './translate.ts';

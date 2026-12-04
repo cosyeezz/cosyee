@@ -17,7 +17,7 @@ import { CodexAccounts } from './accounts/codex.js';
 import { PiAccounts } from './accounts/pi.js';
 import { Accounts, DEFAULT_ID } from './accounts/index.js';
 import { readApiConfig } from './accounts/api-config.js';
-import { setBeforeClaudeEnv } from './claude/bin.js';
+import { findClaude, setBeforeClaudeEnv } from './claude/bin.js';
 import { Manager, RESUME_STAGGER_MS } from './claude/manager.js';
 import type { RunnerTimings } from './claude/runner.js';
 import { AcpPool, AgyBackend } from './delegate/acp.js';
@@ -101,6 +101,14 @@ import { delegateQuota } from './delegate/quota.js';
 import { setDelegatePluginDir } from './delegate/jobs.js';
 import { TAILSCALE_MODE, connectionAllowed, listenAddress, originAllowed, requestAuthorized } from './security.js';
 import { Sessions } from './sessions.js';
+import { AcpTranslatePools, translateFlavor } from './translate/acpRunner.js';
+import { createClaudeRunner } from './translate/claudeRunner.js';
+import { createCodexRunner } from './translate/codexRunner.js';
+import { TranslateEngine } from './translate/engine.js';
+import { createPiRunner } from './translate/piRunner.js';
+import { routeFactory, TranslateService } from './translate/service.js';
+import { TranslationStore } from './translate/store.js';
+import { resolvePiInfo } from './delegate/pi.js';
 import { Trash } from './trash.js';
 import { StopStore } from './stops.js';
 import { ToolProfiles } from './toolProfiles.js';
@@ -437,7 +445,10 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     cliModelList: (id, refresh) => cliModels.get(refresh, null, id).then((r) => r?.models ?? null).catch(() => null),
     accountLabel: (id) => accounts?.displayName(id) ?? null,
   });
+  // 选中翻译：译文按会话存 sidecar（~/.cosyee/translations/<id>.json）
+  const translationStore = new TranslationStore(dots.stateDir);
   sessions.setFlags({
+    translationsOf: (id) => translationStore.read(id),
     isDeleted: (id) => trash.isDeleted(id),
     pinKind: (id) => pins.kind(id),
     configOf: (id) => store.state.sessionConfigs[id] ?? null,
@@ -705,6 +716,47 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     accountsForGroup: (group) => delegateAccountsForGroup(group).map((a) => a.id),
     defaultAccountForGroup: (group) => store.state.delegateDefaultAccounts[group] ?? null,
   });
+  // 选中翻译引擎：按「全局设置 → 翻译」选的路线保持一个待命进程；固定空目录做 cwd，不带项目上下文
+  const translateCwd = () => path.join(dataHome(), 'translate');
+  const translateCandidates = (r: { group: DelegateAccountGroup; model: string | null }) => accountCandidates(r.group, { model: r.model });
+  const acpTranslate = new AcpTranslatePools({
+    bin: (b) => translateFlavor(b).resolveBin?.() ?? null,
+    candidates: translateCandidates,
+    accountFor: (b, id) =>
+      (b === 'agy' ? agyAccounts?.accountFor(id) : b === 'codebuddy' ? codebuddyAccounts?.accountFor(id) : b === 'dsh' ? dshAccounts?.accountFor(id) : kirocliAccounts.accountFor(id)) ?? null,
+    cwd: translateCwd,
+  });
+  const onExitTranslatePools = () => acpTranslate.dispose();
+  process.once('exit', onExitTranslatePools);
+  const acpTranslateRunner = (route: Parameters<AcpTranslatePools['create']>[0]) => acpTranslate.create(route);
+  const translateEngine = new TranslateEngine({
+    factory: routeFactory({
+      claude: (route) =>
+        createClaudeRunner(
+          {
+            claudePath: () => (opts.claudePath !== undefined ? opts.claudePath : findClaude()),
+            candidates: translateCandidates,
+            prepare: (id) => (accounts ? accounts.prepareSubagent(id) : id === DEFAULT_ID ? { id, dir: null, mainDir: null } : null),
+            finish: (id) => accounts?.syncSubagentBack(id),
+            cwd: translateCwd,
+          },
+          route,
+        ),
+      pi: (route) => createPiRunner({ info: () => resolvePiInfo(), candidates: translateCandidates, accountFor: (id) => piAccounts?.accountFor(id) ?? null, cwd: translateCwd }, route),
+      codex: (route) => createCodexRunner({ backend: () => codexBackend, candidates: translateCandidates, cwd: translateCwd }, route),
+      agy: acpTranslateRunner,
+      codebuddy: acpTranslateRunner,
+      dsh: acpTranslateRunner,
+      kirocli: acpTranslateRunner,
+    }),
+    onState: (state) => broadcastGlobal({ t: 'translate.state', state }),
+  });
+  const translate = new TranslateService({
+    engine: translateEngine,
+    store: translationStore,
+    config: store,
+    sessionExists: async (id, cwd) => !!(await sessions.locate(id, cwd)),
+  });
   const rebuild = new RebuildOrchestrator({
     sourceRepo,
     stateDir: dots.stateDir,
@@ -715,6 +767,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   await cleanupPreviousChildren().catch((e) => console.warn('清理残留子进程失败', e));
   const manager = new Manager({
     evolve,
+    translations: translationStore,
     toolProfiles,
     resumeExtras: (sessionId) => rebuild.resumeExtras(sessionId),
     onKiroTurnEnd: (id) => kiroBalanceCollector.poll(id),
@@ -1432,6 +1485,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     onShutdown: opts.onShutdown,
     speech,
     video,
+    translate,
     packs: new Map([
       ['offices', officesPackManager],
       ['toolkit', toolkitPackManager],
@@ -1608,6 +1662,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   twoFa.start();
   checkin.start();
   collabPeers.start();
+  // 按持久化的翻译设置起待命进程（放在 broadcastGlobal 赋值之后，状态变化能推给前端）
+  translate.start();
   collabMailbox.start();
   void collabExecutor.scanOnStartup().catch(() => {});
   void rebuild.deliverStartupNoticeIfNotResuming();
@@ -1669,6 +1725,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       dshPool.dispose();
       process.off('exit', onExitKirocliPool);
       kirocliPool.dispose();
+      translate.dispose();
+      process.off('exit', onExitTranslatePools);
+      acpTranslate.dispose();
       removeOwnJournal();
       pricing.stop?.();
       setClaudeRateLimitListener(null);

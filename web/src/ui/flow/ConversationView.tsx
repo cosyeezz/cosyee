@@ -14,6 +14,8 @@ import { setFlowZoom, useFlowZoomControls } from './flowZoom';
 import { ReplyMarks, type ReplyMarksHandle } from './ReplyMarks';
 import { ScrollNav } from './ScrollNav';
 import { SelectionToolbar, type SelectionSource } from './SelectionToolbar';
+import { AnswerTranslations } from './translate/AnswerTranslations';
+import type { TranslationActions, TranslationItem } from './translate/useTranslations';
 import { StopNotice } from './StopNotice';
 import { TurnView } from './TurnView';
 import { UserMessage } from './UserMessage';
@@ -28,6 +30,11 @@ export interface ConversationViewProps {
   onReply?: (quote: string, reply: string, source?: SelectionSource) => void;
   /** 已发出的回复关系（回复消息 id → 原文定位列表） */
   replies?: ReplyMap;
+  /** 选中文字后点「翻译」（不传则浮条里没有「翻译」） */
+  onTranslate?: (source: SelectionSource) => void;
+  /** 要内嵌显示的译文（已保存的 + 进行中的）与其操作 */
+  translations?: readonly TranslationItem[];
+  translationActions?: TranslationActions;
   /** 当前草稿里的引用卡片（用于在原答复中显示草稿态高亮与页边图标） */
   draftQuotes?: readonly QuoteReply[];
   /** 点击草稿态页边图标：聚焦 Composer 里对应的引用卡片 */
@@ -180,6 +187,9 @@ export function ConversationView({
   meta,
   onReply,
   replies,
+  onTranslate,
+  translations,
+  translationActions,
   draftQuotes,
   onFocusDraftQuote,
   onJumpReply,
@@ -394,6 +404,9 @@ export function ConversationView({
   const replyRef = useRef(onReply);
   replyRef.current = onReply;
   const stableReply = useCallback((quote: string, reply: string, source?: SelectionSource) => replyRef.current?.(quote, reply, source), []);
+  const translateRef = useRef(onTranslate);
+  translateRef.current = onTranslate;
+  const stableTranslate = useCallback((source: SelectionSource) => translateRef.current?.(source), []);
   const replyMarksRef = useRef<ReplyMarksHandle>(null);
   const ensureSourceRef = useRef(onEnsureSource);
   ensureSourceRef.current = onEnsureSource;
@@ -477,7 +490,7 @@ export function ConversationView({
         {Math.round(zoom * 100)}%
       </button>
       <div className="cz-flow cz-flow__scroll" ref={scrollRef} tabIndex={-1}>
-        {onReply && <SelectionToolbar scrollRef={scrollRef} resetKey={sessionKey} onReply={stableReply} />}
+        {onReply && <SelectionToolbar scrollRef={scrollRef} resetKey={sessionKey} onReply={stableReply} onTranslate={onTranslate ? stableTranslate : undefined} />}
         <div className="cz-flow__column" ref={contentRef}>
           {hasMore && (
             <div
@@ -526,6 +539,9 @@ export function ConversationView({
             onFocusDraftQuote={onFocusDraftQuote}
             onJumpReply={onJumpReply}
           />
+          {translationActions && translations && (
+            <AnswerTranslations contentRef={contentRef} turns={allTurns} items={translations} actions={translationActions} />
+          )}
         </div>
       </div>
       <ScrollNav

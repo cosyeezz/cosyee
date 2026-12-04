@@ -38,6 +38,7 @@ import { TAILSCALE_MODE, cookieName, hostAllowedFor, isLoopbackAddr, originAllow
 import { SessionActivityService } from './activity.js';
 import type { Sessions } from './sessions.js';
 import type { Speech } from './speech/index.js';
+import { TranslateInputError, type TranslateService } from './translate/service.js';
 import { MAX_STT_SECONDS, SpeechNotReady } from './speech/index.js';
 import type { Trash } from './trash.js';
 import { TWOFA_IMPORT_BODY_LIMIT, TwoFaConflictError, type TwoFaService } from './twofa/index.js';
@@ -133,6 +134,8 @@ export interface HttpDeps {
   onShutdown?: () => void;
   /** 朗读 / 语音输入（见 speech/）；不传则语音接口 404 */
   speech?: Speech;
+  /** 选中翻译（见 translate/）；不传则 /api/translate* 与译文删除接口 404 */
+  translate?: Pick<TranslateService, 'state' | 'setConfig' | 'handle' | 'removeEntry'>;
   /** 2FA 保管库与 GitHub 同步（见 twofa/）；不传则 /api/2fa 接口 404 */
   twoFa?: TwoFaService;
   /** 视频理解服务（见 video/）；不传则 /api/video/* 返回 503 */
@@ -822,6 +825,28 @@ export function createHandler(deps: HttpDeps) {
       if (body.models === undefined) throw new HttpError(400, '缺少 models');
       await kiro.saveModels(body.account, body.models);
       return sendJson(res, 200, { ok: true });
+    }
+    throw new HttpError(404, '未找到');
+  }
+
+  async function translateRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string): Promise<void> {
+    const tr = deps.translate;
+    if (!tr) throw new HttpError(404, '未找到');
+    try {
+      if (method === 'GET' && p === '/api/translate/config') return sendJson(res, 200, tr.state());
+      if (method === 'POST' && p === '/api/translate/config') return sendJson(res, 200, tr.setConfig(await readJson(req)));
+      if (method === 'POST' && p === '/api/translate') return await tr.handle(await readJson(req), req, res);
+      let m: RegExpExecArray | null;
+      if (method === 'DELETE' && (m = /^\/api\/sessions\/([^/]+)\/translations\/([^/]+)$/.exec(p))) {
+        const id = decodeURIComponent(m[1]!);
+        const entryId = decodeURIComponent(m[2]!);
+        if (!isSafe(id)) throw new HttpError(400, '会话 id 不合法');
+        tr.removeEntry(id, entryId);
+        return sendJson(res, 200, { ok: true });
+      }
+    } catch (e) {
+      if (e instanceof TranslateInputError) throw new HttpError(400, e.message);
+      throw e;
     }
     throw new HttpError(404, '未找到');
   }
@@ -1894,6 +1919,10 @@ export function createHandler(deps: HttpDeps) {
     // 桌面版退出前询问：有几个会话正在执行
     if (method === 'GET' && p === '/api/running') return sendJson(res, 200, { count: deps.manager.runningCount() });
 
+    if (p === '/api/translate' || p.startsWith('/api/translate/') || /^\/api\/sessions\/[^/]+\/translations\/[^/]+$/.test(p)) {
+      return translateRoutes(req, res, method, p);
+    }
+
     if (p.startsWith('/api/speech/') || p === '/api/tts' || p.startsWith('/api/tts/') || p === '/api/stt') {
       return speechRoutes(req, res, method, p, q);
     }
@@ -2377,13 +2406,6 @@ export function createHandler(deps: HttpDeps) {
       }
     }
 
-    // 设置某账号类型的默认委派账号（落盘并广播 subagents.changed 与对应账号列表变化事件）
-    if (method === 'POST' && p === '/api/delegate-default-account') {
-      const body = await readJson(req);
-      if (!isDelegateAccountGroup(body.group)) throw new HttpError(400, 'group 不合法');
-      const group = body.group;
-      let accountId: string | null;
-      if (body.accountId === null || body.accountId === '') {
     // 停用 / 启用账号：停用的账号保持登录与刷新，但不出现在可选列表、不能切换、不参与委派
     if (method === 'POST' && p === '/api/account-disabled') {
       const body = await readJson(req);
@@ -2419,6 +2441,13 @@ export function createHandler(deps: HttpDeps) {
       return sendJson(res, 200, { ok: true });
     }
 
+    // 设置某账号类型的默认委派账号（落盘并广播 subagents.changed 与对应账号列表变化事件）
+    if (method === 'POST' && p === '/api/delegate-default-account') {
+      const body = await readJson(req);
+      if (!isDelegateAccountGroup(body.group)) throw new HttpError(400, 'group 不合法');
+      const group = body.group;
+      let accountId: string | null;
+      if (body.accountId === null || body.accountId === '') {
         accountId = null;
       } else if (typeof body.accountId === 'string' && ROUTE_ACCOUNT_RE.test(body.accountId)) {
         accountId = body.accountId;
@@ -2457,6 +2486,9 @@ export function createHandler(deps: HttpDeps) {
         })();
         if (exists === false) throw new HttpError(404, '账号不存在或不属于该类型');
       }
+      if (accountId !== null && deps.store.isAccountDisabled(group === 'claude' || group === 'api' || group === 'kiro' || group === 'kirocli' ? 'claude' : group, accountId)) {
+        throw new HttpError(400, '账号已停用');
+      }
       const defaultAccounts = deps.store.setDelegateDefaultAccount(group, accountId);
       if (deps.onDelegateDefaultChanged) deps.onDelegateDefaultChanged(group);
       else deps.manager.notifySubagents();
@@ -2464,9 +2496,6 @@ export function createHandler(deps: HttpDeps) {
     }
 
     // 子代理配置与状态（全局：native / delegate 及各路线配置）；提交后对运行中的会话立即推送 deny
-      if (accountId !== null && deps.store.isAccountDisabled(group === 'claude' || group === 'api' || group === 'kiro' || group === 'kirocli' ? 'claude' : group, accountId)) {
-        throw new HttpError(400, '账号已停用');
-      }
     if (p === '/api/subagents') {
       const cwd = q.get('cwd');
       if (method === 'GET') {

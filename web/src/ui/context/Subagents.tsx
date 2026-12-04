@@ -94,7 +94,7 @@ const ACCOUNT_GROUPS: { group: DelegateAccountGroup; label: string; brand: Brand
 const groupMeta = (group: DelegateAccountGroup) =>
   ACCOUNT_GROUPS.find((g) => g.group === group) ?? { group, label: group, brand: 'api' as BrandKind };
 
-const brandOf = (group: DelegateAccountGroup): BrandKind => groupMeta(group).brand;
+export const brandOf = (group: DelegateAccountGroup): BrandKind => groupMeta(group).brand;
 
 const delegateCacheKey = (backend: DelegateBackendId, accountId: string) => `${backend}:${accountId}`;
 
@@ -167,7 +167,7 @@ function resolveGroupDefaultAccount(
   return list.find((a) => a.delegateDefault) ?? list[0];
 }
 
-const resolveGroupDefaultAccountId = (
+export const resolveGroupDefaultAccountId = (
   group: DelegateAccountGroup,
   accounts: readonly SubagentAccountOption[],
   defaultAccounts?: Partial<Record<DelegateAccountGroup, string>>,
@@ -386,7 +386,7 @@ function switchRouteGroup(
 }
 
 /** 构建按账号类型（group）展示的下拉菜单项：每项显示品牌图标、类型名、账号数与当前默认账号；无账号的类型置灰 */
-function buildGroupMenuItems(o: {
+export function buildGroupMenuItems(o: {
   accounts: readonly SubagentAccountOption[];
   defaultAccounts?: Partial<Record<DelegateAccountGroup, string>>;
   currentRoute: SubagentRoute | null;
@@ -443,7 +443,7 @@ interface RouteControls {
 }
 
 /** 为某条委派路线（默认路线或某代理类型的独立路线）构造模型与思考强度下拉（按该类型默认账号取模型列表） */
-function buildRouteControls(o: {
+export function buildRouteControls(o: {
   route: SubagentRoute;
   defaultAccountId?: string;
   onChangeRoute: (next: SubagentRoute) => void;
@@ -636,7 +636,7 @@ function buildRouteControls(o: {
 }
 
 /** 把某条委派路线格式化成简短摘要（收起行或标题栏用） */
-function formatRouteSummary(
+export function formatRouteSummary(
   route: SubagentRoute | null,
   accounts: readonly SubagentAccountOption[],
   defaultAccounts?: Partial<Record<DelegateAccountGroup, string>>,
@@ -1538,7 +1538,7 @@ function DelegateAgentRow({
   );
 }
 
-function Pick({
+export function Pick({
   name, label, icon, items, onOpen, effort, minWidth = 196,
 }: {
   name: string;

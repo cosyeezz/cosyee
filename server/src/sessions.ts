@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import {
-  type CachePoint, type CostParts, type ModelTokenTotals, type PeerOrigin, type PinKind, type PlanBrief, type PriceTable, type ReplyMap, type RequestUsage,
+  type CachePoint, type CostParts, type ModelTokenTotals, type PeerOrigin, type PinKind, type PlanBrief, type PriceTable, type ReplyMap, type RequestUsage, type TranslationMap,
   type SessionConfig, type SessionDetail, type SessionSummary, type SessionUsage, type SubagentCost, type TokenTotals, type TokenUsageSide,
   ZERO_COST, addCost, cachePointOf, mergeTools, requestCost, uncachedCost,
 } from '@cosyee/shared';
@@ -268,6 +268,8 @@ export interface HistoryVersionedResult {
   entries?: Json[];
   unchanged?: true;
   replies: ReplyMap;
+  /** 选中翻译保存的译文（msgId → 译文列表）；没有为 {} */
+  translations: TranslationMap;
   hasMore?: boolean;
   range?: HistoryRange;
   meta?: HistoryPageMeta;
@@ -307,6 +309,8 @@ export interface SessionFlags {
   configOf?(id: string): SessionConfig | null;
   /** 会话记下的回复关系（消息 id → 被回复的原文列表）；没有记录返回 {} */
   repliesOf?(id: string): ReplyMap;
+  /** 会话保存的选中翻译译文（消息 id → 译文列表）；没有记录返回 {} */
+  translationsOf?(id: string): TranslationMap;
   /** 会话的计划摘要 / 转新会话记录 / 计划来源 */
   planOf?(id: string): { plan?: PlanBrief; planHandoffs?: { toolUseId: string; to: string }[]; planFrom?: { sessionId: string; toolUseId?: string } } | null;
   /** 会话正在运行的常驻后台任务数（不卡住一轮）；0 不带 */
@@ -762,13 +766,14 @@ export class Sessions {
     }
     const version = `${HISTORY_FORMAT}.${st.size}.${st.mtimeMs}`;
     const replies = this.flags?.repliesOf?.(id) ?? {};
+    const translations = this.flags?.translationsOf?.(id) ?? {};
     const paged = opts !== undefined && (opts.turns !== undefined || opts.limit !== undefined || opts.before !== undefined);
     // 仅在未指定 before（请求最新范围 / 全量）时 since 命中 unchanged 才成立
-    if (since && since === version && opts?.before === undefined) return { version, unchanged: true, replies };
+    if (since && since === version && opts?.before === undefined) return { version, unchanged: true, replies, translations };
     const peerMsgIds = this.flags?.peerMsgIdsOf?.(id);
     const peerField = peerMsgIds && peerMsgIds.length > 0 ? { peerMsgIds } : {};
     if (!paged) {
-      return { version, entries: await this.filterFile(loc.file), replies, ...peerField };
+      return { version, entries: await this.filterFile(loc.file), replies, translations, ...peerField };
     }
     const before = opts.before !== undefined && Number.isFinite(opts.before) && opts.before > 0 ? Math.floor(opts.before) : undefined;
     const parsed = await this.getParsedHistory(loc.file, st);
@@ -786,6 +791,7 @@ export class Sessions {
       version,
       entries: page.entries,
       replies,
+      translations,
       hasMore: page.hasMore,
       range: page.range,
       ...(page.meta ? { meta: page.meta } : {}),

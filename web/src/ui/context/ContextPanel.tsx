@@ -14,6 +14,7 @@ import { useWake } from '../motion/useWake';
 import { useHeld } from '../motion/useHeld';
 import { reducedMotion } from '../motion/reduced';
 import { Subagents, type SubagentsProps } from './Subagents';
+import { TranslateSection } from './TranslateSection';
 import { ContextTrend } from './ContextTrend';
 import { UsageSection, type Billing } from './UsageSection';
 import { Chevron, Fold, FoldGroupContext, Reveal, useFoldGroupState, type FoldPart, type FoldTone } from './Fold';
@@ -625,6 +626,9 @@ export function ContextPanel({
         <div className="cz-ctx__fgroup" role="group" aria-label="全局设置">
           <p className="cz-ctx__fgroup-label" aria-hidden="true" title="对所有会话生效；派发子代理时点名的模型优先">全局设置</p>
           {subagents && <Subagents {...subagents} fallbackDisabledAgents={subagents.fallbackDisabledAgents ?? usage.disabledAgents} />}
+
+          {/* 可展开：选中翻译的专用子代理（全局，不随会话变） */}
+          {subagents && <TranslateSection sub={subagents} />}
 
           {/* 可展开：视频理解设置（全局，不随会话变） */}
           <VideoSection />

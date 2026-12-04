@@ -6,7 +6,7 @@ import {
   type Account, type AccountList, type Attachment, type Bootstrap, type BrowserPickResult, type CachePoint, type CliModelList, type DelegateBackendId, type DelegateJobInfo, type DelegateRunRoute, type DeletedSession, type DrainStateView, type PendingPrompt, type PriceTable, type PromptReply, type QueueMode, type ReplySource,
   type EvolveTarget, type SessionConfig, type SessionSummary, type SessionUsage, type SkillMode, type SubagentCost, type SubagentRun, type ToolStats, type Workspace, type Turn,
 } from '@cosyee/shared';
-import type { SpeechUsageView } from '@cosyee/shared';
+import type { SpeechUsageView, TranslationMap } from '@cosyee/shared';
 import { api, isTransientDisconnectError, socket } from '../core/api';
 import { clearActivitySummary, keepActivitySummaryFor, setActivitySummary, useActivitySummary } from '../core/activitySummary';
 import { scheduleIdle } from '../core/idle';
@@ -40,6 +40,7 @@ import { isHiddenTurn } from '../ui/flow/format';
 import { scrollBehavior } from '../ui/flow/motion';
 import { ConversationView } from '../ui/flow/ConversationView';
 import type { SelectionSource } from '../ui/flow/SelectionToolbar';
+import { useTranslations } from '../ui/flow/translate/useTranslations';
 import { FlowSkeleton, useFlowSkeleton } from '../ui/flow/FlowSkeleton';
 import { FlowMetaContext, defaultSkillLoader, type FlowMeta } from '../ui/flow/flowContext';
 import { flashToolElement, hasToolStep } from '../ui/flow/toolJump';
@@ -652,6 +653,23 @@ export function MainApp() {
     setQuotes((list) => addQuote(list, q, reply, source));
     composerRef.current?.appendText(''); // 只聚焦输入框，Enter 即可发送
   }, []);
+  // 选中翻译：已保存的译文在会话视图里，进行中的在 useTranslations 里
+  const patchTranslations = useCallback((sid: string, fn: (m: TranslationMap) => TranslationMap) => {
+    patch((v) => {
+      if (v.id === sid) v.translations = fn(v.translations);
+    });
+  }, [patch]);
+  const translations = useTranslations({ sessionId: view?.id ?? null, cwd: selCwd ?? undefined, saved: view?.translations, patchSaved: patchTranslations });
+  const translateSelection = translations.translate;
+  const onTranslate = useCallback((selSource: SelectionSource) => {
+    const turn = viewTurnsRef.current.find((t) => t.id === selSource.turnId);
+    translateSelection({
+      msgId: turn?.userId || selSource.turnId,
+      exact: selSource.exact,
+      ...(selSource.prefix ? { prefix: selSource.prefix } : {}),
+      ...(selSource.suffix ? { suffix: selSource.suffix } : {}),
+    });
+  }, [translateSelection]);
   const onRemoveQuote = useCallback((index: number) => setQuotes((list) => list.filter((_, i) => i !== index)), []);
   const onEditQuoteReply = useCallback(
     (index: number, reply: string) => setQuotes((list) => list.map((q, i) => (i === index ? { ...q, reply } : q))),
@@ -846,6 +864,9 @@ export function MainApp() {
       // 多窗口同步：任一窗口改了子代理设置 / 代理类型开关 / 后端可用性变化时刷新子代理和账号菜单
       refreshSubagents();
       setAccountVersion((v) => v + 1);
+    } else if (m.t === 'translate.state') {
+      // 翻译子代理状态（预热中 / 就绪 / 翻译中 / 出错）：转给右侧「翻译」小节
+      window.dispatchEvent(new CustomEvent('cosyee:translate-state', { detail: m.state }));
     } else if (m.t === 'drain.state') {
       setDrainState(normalizeDrainState(m.state));
     } else if (m.t === 'error') flash(m.message);
@@ -2359,6 +2380,9 @@ export function MainApp() {
             meta={meta}
             onReply={onReply}
             replies={view?.replies}
+            onTranslate={onTranslate}
+            translations={translations.items}
+            translationActions={translations.actions}
             draftQuotes={quotes}
             onFocusDraftQuote={onFocusDraftQuote}
             onJumpReply={onJumpReply}

@@ -1,0 +1,168 @@
+// 选中翻译服务：翻译设置（持久化 + 引擎预热）、流式翻译接口（NDJSON）、按会话保存的译文。
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import {
+  autoTargetLang,
+  type ReplySource,
+  type TranslateConfig,
+  type TranslateEvent,
+  type TranslateLang,
+  type TranslateRoute,
+  type TranslateState,
+  type TranslationMap,
+} from '@cosyee/shared';
+import { isSafeId } from '../paths.js';
+import { sanitizeTranslateConfig } from '../workspaces.js';
+import type { TranslateEngine, TranslateRunner, TranslateRunnerFactory } from './engine.js';
+import { TRANSLATE_SOURCE_MAX, type TranslationStore } from './store.js';
+
+export const NO_ROUTE_MESSAGE = '还没选择翻译子代理，请在右侧「全局设置 → 翻译」里选择';
+
+export interface TranslateConfigStore {
+  getTranslateConfig(): TranslateConfig;
+  setTranslateConfig(c: TranslateConfig): TranslateConfig;
+}
+
+export interface TranslateServiceOptions {
+  engine: Pick<TranslateEngine, 'state' | 'applyConfig' | 'translate' | 'dispose'>;
+  store: Pick<TranslationStore, 'read' | 'upsert' | 'remove' | 'delete'>;
+  config: TranslateConfigStore;
+  /** 请求带了 cwd 时校验会话存在；不传 = 不校验 */
+  sessionExists?: (sessionId: string, cwd: string) => Promise<boolean>;
+  log?: (msg: string) => void;
+}
+
+/** 校验失败时抛出（HTTP 层转 400） */
+export class TranslateInputError extends Error {}
+
+function parseSource(v: unknown): ReplySource {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) throw new TranslateInputError('缺少 source');
+  const o = v as Record<string, unknown>;
+  if (typeof o.msgId !== 'string' || !o.msgId.trim() || o.msgId.length > 200) throw new TranslateInputError('source.msgId 不合法');
+  if (typeof o.exact !== 'string') throw new TranslateInputError('source.exact 不合法');
+  return {
+    msgId: o.msgId,
+    exact: o.exact,
+    ...(typeof o.prefix === 'string' && o.prefix ? { prefix: o.prefix } : {}),
+    ...(typeof o.suffix === 'string' && o.suffix ? { suffix: o.suffix } : {}),
+  };
+}
+
+export class TranslateService {
+  private readonly log: (m: string) => void;
+
+  constructor(private readonly o: TranslateServiceOptions) {
+    this.log = o.log ?? ((m) => console.log(m));
+  }
+
+  /** 启动时按持久化的设置预热 */
+  start(): TranslateState {
+    return this.o.engine.applyConfig(this.o.config.getTranslateConfig());
+  }
+
+  state(): TranslateState {
+    return this.o.engine.state();
+  }
+
+  /** 保存设置（不合法抛 TranslateInputError），并按新设置重建待命进程 */
+  setConfig(raw: unknown): TranslateState {
+    const c = sanitizeTranslateConfig(raw);
+    if (!c) throw new TranslateInputError('翻译设置不合法');
+    const saved = this.o.config.setTranslateConfig(c);
+    return this.o.engine.applyConfig(saved);
+  }
+
+  translationsOf(sessionId: string): TranslationMap {
+    return this.o.store.read(sessionId);
+  }
+
+  removeEntry(sessionId: string, entryId: string): boolean {
+    return this.o.store.remove(sessionId, entryId);
+  }
+
+  forgetSession(sessionId: string): void {
+    this.o.store.delete(sessionId);
+  }
+
+  dispose(): void {
+    this.o.engine.dispose();
+  }
+
+  /**
+   * POST /api/translate：body 已解析。响应 NDJSON（每行一个 TranslateEvent）。
+   * 客户端断开（响应在完成前关闭）= 取消：中止生成、不保存。
+   */
+  async handle(body: unknown, req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const b = body && typeof body === 'object' && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
+    if (!isSafeId(b.sessionId)) throw new TranslateInputError('会话 id 不合法');
+    const sessionId = b.sessionId;
+    const source = parseSource(b.source);
+    const want = b.lang;
+    if (want !== undefined && want !== 'auto' && want !== 'zh' && want !== 'en') throw new TranslateInputError('lang 不合法');
+    if (typeof b.cwd === 'string' && b.cwd && this.o.sessionExists && !(await this.o.sessionExists(sessionId, b.cwd))) {
+      throw new TranslateInputError('会话不存在');
+    }
+
+    res.writeHead(200, {
+      'content-type': 'application/x-ndjson; charset=utf-8',
+      'cache-control': 'no-store',
+      'x-accel-buffering': 'no',
+    });
+    res.flushHeaders?.();
+    const write = (ev: TranslateEvent): void => {
+      if (!res.writableEnded && !res.destroyed) res.write(`${JSON.stringify(ev)}\n`);
+    };
+    const fail = (message: string): void => {
+      write({ type: 'error', message });
+      res.end();
+    };
+
+    const text = source.exact;
+    if (!text.trim()) return fail('选中的文本为空');
+    if (text.length > TRANSLATE_SOURCE_MAX) return fail(`选中的文本太长（${text.length} 字），一次最多翻译 ${TRANSLATE_SOURCE_MAX} 字`);
+    if (!this.o.engine.state().config.route) return fail(NO_ROUTE_MESSAGE);
+
+    const lang: TranslateLang = want === 'zh' || want === 'en' ? want : autoTargetLang(text);
+    const ac = new AbortController();
+    let finished = false;
+    const onClose = (): void => {
+      if (!finished) ac.abort();
+    };
+    res.on('close', onClose);
+    req.on('aborted', onClose);
+    const model = this.o.engine.state().modelLabel;
+    write({ type: 'start', lang, ...(model ? { model } : {}) });
+    try {
+      const out = await this.o.engine.translate({ lang, text, signal: ac.signal, onDelta: (d) => write({ type: 'delta', text: d }) });
+      if (ac.signal.aborted) return;
+      const result = out.text.replace(/\s+$/, '');
+      if (!result.trim()) return fail('翻译结果为空');
+      const entry = this.o.store.upsert(sessionId, source, { lang, text: result, ...(out.model ?? model ? { model: out.model ?? model } : {}) });
+      this.log(`[translate] ${text.length} 字 → ${result.length} 字：首个 delta ${out.firstDeltaMs ?? '-'}ms，总计 ${out.totalMs}ms`);
+      finished = true;
+      write({ type: 'done', entry });
+      res.end();
+    } catch (e) {
+      if (ac.signal.aborted) {
+        this.log('[translate] 客户端已取消');
+        return;
+      }
+      finished = true;
+      fail(e instanceof Error ? e.message : String(e));
+    } finally {
+      finished = true;
+      res.off('close', onClose);
+      req.off('aborted', onClose);
+    }
+  }
+}
+
+/** 按路线的 backend 分派到对应运行器 */
+export function routeFactory(byBackend: Partial<Record<TranslateRoute['backend'], (route: TranslateRoute) => TranslateRunner>>): TranslateRunnerFactory {
+  return {
+    create(route) {
+      const make = byBackend[route.backend];
+      if (!make) throw new Error(`翻译暂不支持该账号类型（${route.group}）`);
+      return make(route);
+    },
+  };
+}

@@ -57,6 +57,7 @@ import { AutoTitle } from './autotitle.js';
 import { CompactAdvisor, type CompactLimits } from './compactAdvisor.js';
 import { type Announced, PLAN_APPROVED_NOTE } from './notices.js';
 import { type PersistedPrompt, PromptStore, sanitizeQuestions, toPendingPrompt } from './promptStore.js';
+import { TranslationStore } from '../translate/store.js';
 import { QueueStore, toQueueItems, type QueuedMessage } from './queueStore.js';
 import { type AgentDefaults, type DrainReason, Runner, type RunnerStopInfo, type RunnerTimings, type TurnEndInfo, validateConfig } from './runner.js';
 
@@ -156,6 +157,8 @@ export interface ManagerOptions {
   queues?: QueueStore;
   /** 主会话待回应请求与待送达提示持久化存储；不传时若 dots.stateDir 可用则自动创建 */
   prompts?: PromptStore;
+  /** 选中翻译的译文存储（永久删除会话时删 sidecar）；不传时若 dots.stateDir 可用则自动创建 */
+  translations?: Pick<TranslationStore, 'delete'>;
   /** 会话级/全局账号切换状态通知回调 */
   onAccountSwitch?: (ev: AccountSwitchEvent) => void;
   /** 账号切换事件日志存储；不传时若 dots.stateDir 可用则自动创建 */
@@ -594,6 +597,7 @@ export class Manager {
   private readonly queueStore?: QueueStore;
   /** 主会话待回应请求与待送达提示持久化存储 */
   private readonly promptStore?: PromptStore;
+  private readonly translationStore?: Pick<TranslationStore, 'delete'>;
   /** 排空重启开关：打开后新收到的用户消息存为 held(restart) 落盘，不写 stdin */
   private _holdForRestart = false;
   /** 排空模式：打开后主会话在安全点停下、不开续轮、保留 drained inflight 记录 */
@@ -708,6 +712,7 @@ export class Manager {
     this.cavemanPrompt = opts.cavemanPrompt;
     this.queueStore = opts.queues ?? (opts.dots?.stateDir ? new QueueStore(opts.dots.stateDir) : undefined);
     this.promptStore = opts.prompts ?? (opts.dots?.stateDir ? new PromptStore(opts.dots.stateDir) : undefined);
+    this.translationStore = opts.translations ?? (opts.dots?.stateDir ? new TranslationStore(opts.dots.stateDir) : undefined);
     this.switchLog = opts.switchLog ?? (opts.dots?.stateDir ? new AccountSwitchLog(opts.dots.stateDir) : undefined);
     this.autoTitle = new AutoTitle({
       hasTitle: async (id, cwd) => {
@@ -4016,6 +4021,7 @@ export class Manager {
     this.plans?.forget(id);
     this.queueStore?.delete(id);
     this.promptStore?.delete(id);
+    this.translationStore?.delete(id);
     void this.delegateRecord?.deleteSession(id);
   }
 
