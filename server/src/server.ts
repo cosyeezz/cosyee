@@ -817,6 +817,13 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
         Object.assign(store.state.skillOverrides, modes);
         store.save();
       },
+      seen: () => store.state.seenSkills,
+      addSeen: (names) => {
+        const set = new Set(store.state.seenSkills ?? []);
+        for (const n of names) set.add(n);
+        store.state.seenSkills = [...set];
+        store.save();
+      },
     },
     accounts: {
       resolve: (id) => accounts?.resolve(id) ?? { id: DEFAULT_ID, dir: null },

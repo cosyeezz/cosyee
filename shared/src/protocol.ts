@@ -1688,6 +1688,8 @@ export interface ContextSkill {
    * 模型看到的那一行是「- 名字: 描述」。都取不到时不带
    */
   description?: string;
+  /** 新出现的外部 skill（不在基线、用户也没设过）：默认手动，面板标「新」；设置一次后不再带 */
+  isNew?: true;
 }
 
 /** 磁盘上的 SKILL.md（GET /api/skills/content） */

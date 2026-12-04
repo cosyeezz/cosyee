@@ -106,6 +106,18 @@ describe('toContextUsage', () => {
     expect(r.skills).toEqual([{ name: 'cosyee:browser', mode: 'user-invocable-only', tokens: null, source: 'plugin' }]);
   });
 
+  it('skills：新出现的标 isNew，其它不带该字段；被隐藏的不出现', () => {
+    const r = toContextUsage({ skills: { skillFrontmatter: [] } }, 1, {
+      initSkills: ['fresh', 'old', 'claude-approvals'],
+      cosyeeOverrides: { fresh: 'user-invocable-only', 'claude-approvals': 'off' },
+      hidden: ['claude-approvals'],
+      newSkills: new Set(['fresh', 'claude-approvals']),
+    });
+    expect(r.skills.find((s) => s.name === 'fresh')).toMatchObject({ isNew: true, mode: 'user-invocable-only' });
+    expect(r.skills.find((s) => s.name === 'old')).not.toHaveProperty('isNew');
+    expect(r.skills.some((s) => s.name === 'claude-approvals')).toBe(false);
+  });
+
   it('skills：内置组置顶且按开→手动→关排序，2fa 手动排在 browser/ship 之后', () => {
     const r = toContextUsage({}, 1, {
       initSkills: ['alpha', 'cosyee:ship', 'anthropic-skills:pdf', 'cosyee:2fa', 'zeta', 'cosyee:browser'],

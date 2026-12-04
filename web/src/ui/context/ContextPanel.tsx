@@ -1290,6 +1290,11 @@ function SkillChip({
     </span>
   );
   const dot = skill.mode !== 'off' && <span className="cz-ctx__tchip-dot" aria-hidden="true" />;
+  const fresh = skill.isNew && (
+    <span className="cz-ctx__schip-new" title="新出现的 skill，默认手动；设置一次后不再标记">
+      新
+    </span>
+  );
 
   return (
     <>
@@ -1311,6 +1316,7 @@ function SkillChip({
             }}
           />
           {name}
+          {fresh}
         </label>
       ) : (
         <button
@@ -1341,6 +1347,7 @@ function SkillChip({
         >
           {dot}
           {name}
+          {fresh}
         </button>
       )}
       {menuAt && <Menu anchor={menuAt} items={items} onClose={() => setMenuAt(null)} placement="bottom" align="start" minWidth={230} />}

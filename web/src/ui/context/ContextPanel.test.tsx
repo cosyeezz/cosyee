@@ -278,6 +278,23 @@ describe('ContextPanel Skills', () => {
     expect(names).toEqual(['pdf', 'anthropic-skills:skill-creator', 'skill-creator:skill-creator']);
   });
 
+  it('新出现的 skill 在名字后标「新」，其它不标', () => {
+    const usage: ContextUsage = {
+      ...mockContextUsage,
+      skills: [
+        { name: 'fresh', mode: 'user-invocable-only', tokens: null, source: 'bundled', isNew: true },
+        { name: 'old', mode: 'on', tokens: 10, source: 'bundled' },
+      ],
+    };
+    const el = mount2({ usage });
+    openFold(el, 'Skills');
+    const badge = (n: string) => el.querySelector(`[data-skill="${n}"] .cz-ctx__schip-new`);
+    expect(badge('fresh')?.textContent).toBe('新');
+    expect(badge('old')).toBeNull();
+    // 标记不混进名字本身
+    expect(el.querySelector('[data-skill="fresh"] .cz-ctx__row-label')?.textContent).toBe('fresh');
+  });
+
   it('按内置组与状态排序，且切换 mode 乐观更新后立即重排', () => {
     const initial: ContextUsage = {
       ...mockContextUsage,

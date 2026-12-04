@@ -35,6 +35,11 @@ export interface PersistedState {
   deleted: Record<string, { cwd: string; title: string; deletedAt: number }>;
   /** skill 状态（全局）：启动会话时经 --settings、运行中经 apply_flag_settings 下发；不写 ~/.claude 配置 */
   skillOverrides: Record<string, SkillMode>;
+  /**
+   * 见过的外部 skill 名（基线）：不在其中、用户也没设过的外部 skill 视为新出现，默认手动并在面板标「新」。
+   * 缺省（undefined）= 还没建立基线，此时不做默认手动；首次采集上下文时以当时已有的 skill 建立。
+   */
+  seenSkills?: string[];
   /** 是否开启内置能力自我优化（默认 true；关闭后不再记录监控与问题，新会话不附带相关提示与工具） */
   evolveEnabled: boolean;
   /** 每个会话最近一次使用的配置（模型 / 思考强度 / ultracode）：发送与切换配置时写入，刷新页面后据此还原 */
@@ -619,6 +624,9 @@ function sanitize(raw: unknown): PersistedState {
     for (const [k, v] of Object.entries(o.skillOverrides as Record<string, unknown>)) {
       if (SKILL_NAME_RE.test(k) && SKILL_MODES.includes(v as SkillMode)) s.skillOverrides[k] = v as SkillMode;
     }
+  }
+  if (Array.isArray(o.seenSkills)) {
+    s.seenSkills = [...new Set(o.seenSkills.filter((k): k is string => typeof k === 'string' && SKILL_NAME_RE.test(k)))];
   }
   // 旧状态里的 evolveSkills 字段不再使用，读到时直接忽略
   if (typeof o.evolveEnabled === 'boolean') s.evolveEnabled = o.evolveEnabled;

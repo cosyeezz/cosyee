@@ -16,6 +16,7 @@ describe('内置 skill 整合、云端不可用集合与 API 保护', () => {
     'anthropic-skills:google-workspace': 'off',
     'anthropic-skills:morning': 'off',
     'anthropic-skills:setup-writing-style': 'off',
+    'anthropic-skills:artifact-emulator': 'off',
   };
 
   const makeManager = (stored: Record<string, SkillMode> | null, disk: string[] = [], synced: string[] = []) => {
@@ -164,5 +165,82 @@ describe('内置 skill 整合、云端不可用集合与 API 保护', () => {
     // 但云端 built-in-browser / computer-use 依然拒绝
     await expect(m2.setSkillMode('anthropic-skills:built-in-browser', 'on')).rejects.toMatchObject({ status: 400 });
     await expect(m2.setSkillMode('anthropic-skills:computer-use', 'on')).rejects.toMatchObject({ status: 400 });
+  });
+
+  describe('新出现的外部 skill 默认手动，用不了的 bundled skill 强制关', () => {
+    const makeSeen = (stored: Record<string, SkillMode>, seen: string[] | undefined, disk: string[] = [], init: string[] = []) => {
+      let base = seen;
+      const store = {
+        get: () => stored,
+        setMany: vi.fn((m: Record<string, SkillMode>) => Object.assign(stored, m)),
+        seen: () => base,
+        addSeen: vi.fn((names: string[]) => { base = [...new Set([...(base ?? []), ...names])]; }),
+      };
+      const m = new Manager({ skills: store } as never) as any;
+      m.scanDiskSkills = () => disk.map((name) => ({ name }));
+      m.scanSyncedSkills = () => new Map();
+      if (init.length) m.initSkills.set('sid', init);
+      return { m, store, modes: (): Record<string, SkillMode> => m.skillModes('sid', '/w') };
+    };
+
+    it('基线未建立时不做默认手动', () => {
+      expect(makeSeen({}, undefined, ['foo'], ['bar']).modes()).toEqual({ ...ON, ...UNUSABLE_OFF });
+    });
+
+    it('基线建立后，不在基线、也没设过的外部 skill 默认手动；cosyee: 与已设过的不受影响', () => {
+      const { modes } = makeSeen({ done: 'on' }, ['old'], ['old', 'fresh', 'done', 'p:x'], ['newbundled', 'cosyee:hello']);
+      expect(modes()).toEqual({
+        ...ON,
+        ...UNUSABLE_OFF,
+        done: 'on',
+        fresh: 'user-invocable-only',
+        'p:x': 'user-invocable-only',
+        newbundled: 'user-invocable-only',
+      });
+    });
+
+    it('按短名设过的也不算新', () => {
+      expect(makeSeen({ xlsx: 'off', 'cosyee:offices': 'off' }, [], ['anthropic-skills:xlsx']).modes()['anthropic-skills:xlsx']).toBeUndefined();
+    });
+
+    it('用户设置后不再是新的', async () => {
+      const { m, modes } = makeSeen({}, [], ['fresh']);
+      expect(modes().fresh).toBe('user-invocable-only');
+      await m.setSkillModes({ fresh: 'on' });
+      expect(modes().fresh).toBe('on');
+      expect(m.newSkillNames('sid', '/w', m.skills.get(), [{ name: 'fresh' }]).size).toBe(0);
+    });
+
+    it('claude-approvals 在 init 中出现时强制关且拒绝操作；磁盘上有自建同名时不误杀', async () => {
+      const { m, modes } = makeSeen({}, undefined, [], ['claude-approvals']);
+      expect(modes()['claude-approvals']).toBe('off');
+      await expect(m.setSkillMode('claude-approvals', 'on')).rejects.toMatchObject({ status: 400 });
+      expect(makeSeen({}, undefined, ['claude-approvals'], ['claude-approvals']).modes()['claude-approvals']).toBeUndefined();
+    });
+
+    it('首次采集时建立基线：只写基线、不改已存状态', () => {
+      const { m, store } = makeSeen({ a: 'on' }, undefined, ['d1', 'cosyee:hello'], ['b1']);
+      m.seedSeenSkills({ sessionId: 'sid', cwd: '/w' }, [{ name: 'd1' }, { name: 'cosyee:hello' }], new Set(['anthropic-skills:s1']), { e1: 'on' });
+      expect(store.addSeen).toHaveBeenCalledTimes(1);
+      expect(new Set(store.seen())).toEqual(new Set(['a', 'd1', 'anthropic-skills:s1', 'b1', 'e1']));
+      expect(store.setMany).not.toHaveBeenCalled();
+      m.seedSeenSkills({ sessionId: 'sid', cwd: '/w' }, [], new Set(), null);
+      expect(store.addSeen).toHaveBeenCalledTimes(1);
+    });
+
+    it('init 报告了启动前不知道的新 skill：给该会话补发一次完整映射，映射不变时不重复下发', () => {
+      const { m } = makeSeen({}, []);
+      const request = vi.fn(async () => ({}));
+      m.runners.set('sid', { alive: true, request });
+      m.skillFlagSettings('sid', '/w');
+      m.reapplySkillModesAfterInit('sid', '/w');
+      expect(request).not.toHaveBeenCalled();
+      m.initSkills.set('sid', ['newbundled']);
+      m.reapplySkillModesAfterInit('sid', '/w');
+      expect(request).toHaveBeenCalledTimes(1);
+      expect((request.mock.calls[0] as unknown[])[1]).toMatchObject({ settings: { skillOverrides: { newbundled: 'user-invocable-only' } } });
+      m.reapplySkillModesAfterInit('sid', '/w');
+      expect(request).toHaveBeenCalledTimes(1);
+    });
   });
 });

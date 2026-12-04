@@ -319,6 +319,10 @@ export interface SkillStore {
   setMany(modes: Record<string, SkillMode>): void;
   /** 删掉某个 skill 的已存状态（skill 被移除后不再留条目） */
   remove(name: string): void;
+  /** 见过的外部 skill 基线；undefined = 尚未建立。不实现时不启用「新 skill 默认手动」 */
+  seen?(): readonly string[] | undefined;
+  /** 把名字并入基线（首次建立基线时使用） */
+  addSeen?(names: string[]): void;
 }
 
 /** MCP 服务器还在连接（pending）时，隔多久再采一次上下文、最多几次 */
@@ -337,8 +341,13 @@ const BUILTIN_OVERLAP_SKILLS: Record<string, readonly string[]> = {
 };
 const CLOUD_SYNC_PREFIX = 'anthropic-skills:';
 /** 云端同步、在本应用 CLI 会话里用不了的 skill 短名（依赖 Claude 桌面版 / claude.ai 专属工具与连接器，且本应用不以 --chrome 启动）：不论内置开关一律强制 off + 隐藏 */
-const UNUSABLE_CLOUD_SKILLS = new Set(['built-in-browser', 'chrome-browser', 'computer-use', 'import-memory', 'docs', 'google-workspace', 'morning', 'setup-writing-style']);
+const UNUSABLE_CLOUD_SKILLS = new Set(['built-in-browser', 'chrome-browser', 'computer-use', 'import-memory', 'docs', 'google-workspace', 'morning', 'setup-writing-style', 'artifact-emulator']);
 const UNUSABLE_CLOUD_SKILL_NAMES = [...UNUSABLE_CLOUD_SKILLS].map((n) => `${CLOUD_SYNC_PREFIX}${n}`);
+/** CLI 自带、在本应用一定用不了的 skill 裸名（claude-approvals 需要 GitHub 团队/企业版的 Approvals App）：磁盘没有同名自建 skill 时一律强制 off + 隐藏 */
+const UNUSABLE_BUNDLED_SKILLS = new Set(['claude-approvals']);
+/** skill 映射的稳定签名（键排序后序列化），用于判断是否需要补发 */
+const skillModesSig = (map: Record<string, SkillMode>): string =>
+  JSON.stringify(Object.keys(map).sort().map((k) => [k, map[k]]));
 const MCP_PENDING_RETRY_MS = 3000;
 const MCP_PENDING_RETRIES = 5;
 
@@ -2625,6 +2634,7 @@ export class Manager {
             const list = ev.skills.filter((x): x is string => typeof x === 'string');
             this.initSkills.set(id, list);
             this.initSkillsByCwd.set(cwd, list);
+            this.reapplySkillModesAfterInit(id, cwd);
           }
           if (ev?.type === 'system' && ev.subtype === 'init' && Array.isArray(ev.slash_commands)) {
             const list = ev.slash_commands.filter((x): x is string => typeof x === 'string');
@@ -2767,7 +2777,63 @@ export class Manager {
   /** 启动参数里的 --settings 附加项：Cosyee 保存的 skill 状态 */
   private skillFlagSettings(sessionId: string, cwd: string | null): Record<string, unknown> {
     const map = this.skillModes(sessionId, cwd);
+    this.appliedSkillSig.set(sessionId, skillModesSig(map));
     return Object.keys(map).length ? { skillOverrides: map } : {};
+  }
+
+  /** 每个会话最近一次下发的 skill 映射签名：init 报告了启动前不知道的 skill（CLI 升级带来的新 bundled 等）时据此补发 */
+  private readonly appliedSkillSig = new Map<string, string>();
+
+  /**
+   * 收到 system/init 后：启动前不知道的 skill（新 bundled skill、CLI 自带但用不了的）会让完整映射变化，
+   * 变了就给这个会话补发一次，让它们在同一会话里也按默认（手动 / 强制关）生效。
+   */
+  private reapplySkillModesAfterInit(sessionId: string, cwd: string): void {
+    if (!this.skills) return;
+    const map = this.skillModes(sessionId, cwd);
+    const sig = skillModesSig(map);
+    if (this.appliedSkillSig.get(sessionId) === sig) return;
+    const r = this.runners.get(sessionId);
+    if (!r?.alive) return;
+    this.appliedSkillSig.set(sessionId, sig);
+    void r.request('apply_flag_settings', { settings: { skillOverrides: map } }).catch(() => {
+      this.appliedSkillSig.delete(sessionId);
+    });
+  }
+
+  /** 本会话 / 目录最近一次 system/init 报告的 skill 名 */
+  private initSkillNames(sessionId: string, cwd: string | null): string[] {
+    return this.initSkills.get(sessionId) ?? (cwd ? this.initSkillsByCwd.get(cwd) : null) ?? [];
+  }
+
+  /**
+   * 新出现的外部 skill：不在基线（seenSkills）里、用户也没设过（含按短名设过）的非 cosyee: skill。
+   * 基线还没建立（或 store 不支持）时返回空集，不改变任何现有行为。
+   */
+  private newSkillNames(sessionId: string, cwd: string | null, stored: Record<string, SkillMode>, disk: DiskSkill[]): Set<string> {
+    const seen = this.skills?.seen?.();
+    const out = new Set<string>();
+    if (!seen) return out;
+    const base = new Set(seen);
+    const names = [...disk.map((d) => d.name), ...this.scanSyncedSkills(sessionId || null).keys(), ...this.initSkillNames(sessionId, cwd)];
+    for (const n of names) {
+      if (isCosyeeSkill(n) || base.has(n) || n in stored || skillBase(n) in stored) continue;
+      out.add(n);
+    }
+    return out;
+  }
+
+  /** 首次采集上下文时建立基线：以当时已有的全部 skill 为「见过的」，只写基线、不改任何已生效状态 */
+  private seedSeenSkills(r: Runner, disk: DiskSkill[] | null, synced: ReadonlySet<string>, eff: unknown): void {
+    if (!this.skills?.seen || !this.skills.addSeen || this.skills.seen() !== undefined) return;
+    const names = new Set<string>([
+      ...Object.keys(this.skills.get()),
+      ...(disk ?? []).map((d) => d.name),
+      ...synced,
+      ...this.initSkillNames(r.sessionId, r.cwd),
+      ...(eff && typeof eff === 'object' ? Object.keys(eff) : []),
+    ]);
+    this.skills.addSeen([...names].filter((n) => !isCosyeeSkill(n)));
   }
 
   /**
@@ -2789,6 +2855,8 @@ export class Manager {
     if (this.pluginDir) {
       for (const n of BUILTIN_MANUAL_SKILLS) if (!(n in stored)) out[n] = 'user-invocable-only';
     }
+    // 新出现的外部 skill（云端同步 / CLI 升级 / 新装插件带进来的）默认手动：模型看不到，等用户在面板里决定
+    for (const n of this.newSkillNames(sessionId, cwd, stored, disk)) if (!(n in out)) out[n] = 'user-invocable-only';
     for (const n of this.forcedOffSkills(sessionId, cwd, out, disk)) out[n] = 'off';
     return out;
   }
@@ -2812,6 +2880,10 @@ export class Manager {
     const diskNames = new Set(disk.map((d) => d.name));
     for (const u of UNUSABLE_CLOUD_SKILLS) {
       if (u in modes && !diskNames.has(u)) out.add(u);
+    }
+    const init = this.initSkillNames(sessionId, cwd);
+    for (const u of UNUSABLE_BUNDLED_SKILLS) {
+      if ((u in modes || init.includes(u)) && !diskNames.has(u)) out.add(u);
     }
     const overlap = this.activeOverlapBases(modes);
     if (overlap.size) {
@@ -2845,7 +2917,7 @@ export class Manager {
     if (name.startsWith(CLOUD_SYNC_PREFIX) && UNUSABLE_CLOUD_SKILLS.has(name.slice(CLOUD_SYNC_PREFIX.length))) {
       return `skill「${name}」在当前应用不可用，不能操作`;
     }
-    if (!name.includes(':') && UNUSABLE_CLOUD_SKILLS.has(name) && !this.hasDiskSkill(name, sessionId, cwd)) {
+    if (!name.includes(':') && (UNUSABLE_CLOUD_SKILLS.has(name) || UNUSABLE_BUNDLED_SKILLS.has(name)) && !this.hasDiskSkill(name, sessionId, cwd)) {
       return `skill「${name}」在当前应用不可用，不能操作`;
     }
     const stored = this.skills?.get() ?? {};
@@ -2898,7 +2970,10 @@ export class Manager {
     const hasTools = !!(this.tools || this.customProfiles);
     const hasAgents = !!(this.tools?.agents || this.customProfiles);
     const hasSubagents = !!(this.subagents || this.customProfiles);
+    this.seedSeenSkills(r, disk, synced, eff);
     const modes = this.skills ? this.skillModes(r.sessionId, r.cwd) : null;
+    const newSkills = this.skills ? this.newSkillNames(r.sessionId, r.cwd, this.skills.get(), disk ?? []) : null;
+    const bundledHidden = [...UNUSABLE_BUNDLED_SKILLS].filter((u) => !(disk ?? []).some((d) => d.name === u));
     const runningMode = hasSubagents ? r.runningSubagent(this.denyList(sessionProfile)) : null;
     const usage = toContextUsage(raw, Date.now(), {
       initSkills: this.initSkills.get(r.sessionId) ?? this.initSkillsByCwd.get(r.cwd) ?? null,
@@ -2906,8 +2981,9 @@ export class Manager {
       cosyeeOverrides: modes,
       diskSkills: disk,
       syncedSkills: synced,
-      hidden: [...this.hiddenSkills(disk), ...UNUSABLE_CLOUD_SKILL_NAMES],
+      hidden: [...this.hiddenSkills(disk), ...UNUSABLE_CLOUD_SKILL_NAMES, ...bundledHidden],
       hiddenBases: modes ? [...this.activeOverlapBases(modes)] : null,
+      newSkills,
       mcpStatus: mcp,
       disabledTools: hasTools ? [...cur.profile.disabledTools] : null,
       disabledAgents: hasAgents
@@ -3155,7 +3231,9 @@ export class Manager {
     await Promise.all(
       alive.map(async (r) => {
         try {
-          await r.request('apply_flag_settings', { settings: { skillOverrides: this.skillModes(r.sessionId, r.cwd) } });
+          const map = this.skillModes(r.sessionId, r.cwd);
+          await r.request('apply_flag_settings', { settings: { skillOverrides: map } });
+          this.appliedSkillSig.set(r.sessionId, skillModesSig(map));
         } catch { /* 进程忙 / 已退出：下次启动时经 --settings 生效 */ }
         if (this.hasSubscribers(r.sessionId)) void this.fetchContext(r).catch(() => {});
       }),
@@ -3166,7 +3244,11 @@ export class Manager {
       let skills = usage.skills;
       for (const [name, mode] of entries) {
         skills = skills.some((s) => s.name === name)
-          ? skills.map((s) => (s.name === name ? { ...s, mode, tokens: mode === 'on' ? s.tokens : null } : s))
+          ? skills.map((s) => {
+              if (s.name !== name) return s;
+              const { isNew: _isNew, ...rest } = s;
+              return { ...rest, mode, tokens: mode === 'on' ? s.tokens : null };
+            })
           : [...skills, { name, mode, tokens: null, source: name.includes(':') ? 'plugin' : null }];
       }
       skills = [...skills].sort(compareSkills);

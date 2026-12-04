@@ -37,6 +37,16 @@
 /* 内置 / 撞名的前缀淡一级，短名仍是主角 */
 .cz-ctx__schip-prefix { color: var(--text-3); }
 .cz-ctx__schip.is-off .cz-ctx__schip-prefix { opacity: .8; }
+/* 新出现的外部 skill：名字后一枚强调色小标，设置一次后消失 */
+.cz-ctx__schip-new {
+  flex: none;
+  padding: 0 4px;
+  border-radius: var(--r-pill);
+  font-size: var(--fs-3xs);
+  line-height: 1.5;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
 .cz-ctx__schip.is-open { border-color: var(--border-strong); }
 .cz-ctx__schip:disabled { cursor: default; }
 /* 批量勾选：芯片前换成小号圆形勾选，选中后芯片染一层强调色 */

@@ -25,6 +25,8 @@ export interface ContextExtra {
   hidden?: string[] | null;
   /** 被内置 skill 整合、按短名（skillBase）整组隐藏的非 cosyee: skill */
   hiddenBases?: string[] | null;
+  /** 新出现（不在基线、用户也没设过）的外部 skill 名：面板上标「新」 */
+  newSkills?: ReadonlySet<string> | null;
   /** mcp_status 的响应 */
   mcpStatus?: Raw | null;
   /** Cosyee 保存的已停用内置工具 */
@@ -107,6 +109,7 @@ function buildSkills(raw: Raw, extra: ContextExtra): ContextSkill[] {
       source: typeof f?.source === 'string' ? f.source : (disk.get(name)?.source ?? (name.includes(':') ? 'plugin' : null)),
       ...(extra.diskSkills ? { removable: disk.get(name)?.removable === true, onDisk: disk.has(name) || !!synced?.has(name) } : {}),
       ...descOf(name),
+      ...(extra.newSkills?.has(name) ? { isNew: true } : {}),
     });
   };
   const findFm = (name: string): Raw | null => {
