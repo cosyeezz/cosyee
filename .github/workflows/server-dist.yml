@@ -1,22 +1,31 @@
-# main 有服务端 / 前端改动时，把打好的独立服务端包推到 server-dist 分支（孤立分支，每次强推覆盖）。
-# 这样就能直接从 git 用 npm 安装，不需要发 npm 包，也不会在安装时拉整个仓库的开发依赖去构建：
+# 服务端包发版：标签机制与客户端分端发版一致（见 server/scripts/release.mjs）。
+#   - 以「server-v*」和「v*」标签里版本最大的为基线，基线之后改了服务端 / 共享 / 前端 / 依赖清单才发；
+#   - 新版本号 = 基线补丁号 + 1，在源码提交上打 server-vX.Y.Z 标签，打好的包强推到 server-dist 孤立分支；
+#   - 本地预览这次会不会发、版本号多少：node server/scripts/release.mjs plan
+# 从 git 直接用 npm 安装，不需要发 npm 包，也不会在安装时拉整个仓库的开发依赖去构建：
 #   npm i -g github:cosyeezz/cosyee#server-dist
 #   npm i -g https://codeload.github.com/cosyeezz/cosyee/tar.gz/refs/heads/server-dist   （不需要本机装 git）
+# 旧版本号 X.Y.Z-main.N 已停用；客户端与服务端的版本比较仍兼容它（新版 server-v 的补丁号更大，旧端照样提示更新）。
 name: server-dist
 
 on:
   push:
     branches: [main]
-    tags: ['v*']   # 发版打 tag 时再构建一次，服务端版本号就恰好等于 tag（0.1.4）
     paths: ['server/**', 'shared/**', 'web/**', 'package.json', 'package-lock.json', '.github/workflows/server-dist.yml']
   workflow_dispatch:
+    inputs:
+      force:
+        description: '没有改动也发一版'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
+# 不取消进行中的发版，避免推了 server-dist 却没打上标签
 concurrency:
   group: server-dist
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
@@ -26,33 +35,52 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }   # 版本号要数提交数
+        with: { fetch-depth: 0 }   # 要所有标签和历史来比对改动
       - uses: actions/setup-node@v4
         with: { node-version: '24', cache: npm }
-      - run: npm ci
-      - run: npm test -w server
-      - name: 打包
+      - id: p
+        name: 发版计划
+        env:
+          FORCE: ${{ inputs.force }}
         run: |
-          # 版本号和 git tag 对齐：恰好在 tag 上就是 0.1.4；tag 之后又有 N 个提交就是 0.1.4-main.N
-          # 没有任何 tag 时才退回 package.json 的版本
-          if desc=$(git describe --tags --match 'v*' 2>/dev/null); then
-            if [[ "$desc" =~ ^v([0-9][^-]*.*)-([0-9]+)-g[0-9a-f]+$ ]]; then
-              v="${BASH_REMATCH[1]}-main.${BASH_REMATCH[2]}"
-            else
-              v="${desc#v}"
-            fi
-          else
-            v="$(node -p "require('./server/package.json').version")-main.$(git rev-list --count HEAD)"
+          set -o pipefail
+          node server/scripts/release.mjs plan --force "${FORCE:-false}" --github-output "$GITHUB_OUTPUT" | tee plan.txt
+          publish=true
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "::warning::非 main 分支只构建，不推 server-dist、不打标签"
+            publish=false
           fi
-          echo "版本：$v"
-          COSYEE_VERSION="$v" npm run pack:server
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          { echo '## 发版计划'; echo '```'; cat plan.txt; echo "publish=$publish"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - if: steps.p.outputs.build == 'true'
+        run: npm ci
+      - if: steps.p.outputs.build == 'true'
+        run: npm test -w server
+      - name: 打包
+        if: steps.p.outputs.build == 'true'
+        env:
+          COSYEE_VERSION: ${{ steps.p.outputs.version }}
+        run: |
+          npm run pack:server
           cat server/dist/cosyee-server/package.json
       - name: 推送 server-dist 分支
+        if: steps.p.outputs.build == 'true' && steps.p.outputs.publish == 'true'
         working-directory: server/dist/cosyee-server
+        env:
+          TAG: ${{ steps.p.outputs.tag }}
         run: |
           git init -q -b server-dist
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add -A
-          git commit -q -m "server-dist: ${GITHUB_SHA::7}"
+          git commit -q -m "server-dist: $TAG (${GITHUB_SHA::7})"
           git push -f "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}.git" server-dist
+      - name: 打标签
+        if: steps.p.outputs.build == 'true' && steps.p.outputs.publish == 'true'
+        env:
+          TAG: ${{ steps.p.outputs.tag }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git tag -a "$TAG" -m "Cosyee 服务端 ${TAG#server-v}" "$GITHUB_SHA"
+          git push origin "refs/tags/$TAG"

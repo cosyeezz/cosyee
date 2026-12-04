@@ -64,7 +64,7 @@ npm i -g github:cosyeezz/cosyee#server-dist
 cosyee-server                        # 默认 Tailscale 模式；--local 只监听 127.0.0.1；--port 改端口；--help 看用法
 ```
 
-更新：重新执行同一条 `npm i -g` 命令（`--prefer-online` 可跳过 npm 缓存）。`server-dist` 分支由 `.github/workflows/server-dist.yml` 在 main 每次改动服务端 / 前端后自动构建并覆盖推送，内容是打好的单文件 `server.mjs` + 前端静态文件，没有任何依赖和安装脚本。不直接装 main 是因为 npm 装 git 仓库时会先在本机装全部开发依赖（Electron、Vite、Tauri CLI…，几百 MB）再构建。
+更新：重新执行同一条 `npm i -g` 命令（`--prefer-online` 可跳过 npm 缓存）。`server-dist` 分支由 `.github/workflows/server-dist.yml` 在 main 每次改动服务端 / 前端后自动构建并覆盖推送，版本号和客户端一样走标签：以 `server-v*` 与 `v*` 标签里最大的为基线、补丁号 + 1，同时在源码提交上打 `server-vX.Y.Z` 标签（本地预览：`node server/scripts/release.mjs plan`）。包内容是打好的单文件 `server.mjs` + 前端静态文件，没有任何依赖和安装脚本。不直接装 main 是因为 npm 装 git 仓库时会先在本机装全部开发依赖（Electron、Vite、Tauri CLI…，几百 MB）再构建。
 
 也可以自己打包成免安装目录：`npm run pack:server`，输出到 `server/dist/cosyee-server/`，Windows 双击 `start.cmd`，macOS / Linux 运行 `./start.sh`，默认就是 Tailscale 模式。（发布页不再附带 `cosyee-server_*.zip`。）
 

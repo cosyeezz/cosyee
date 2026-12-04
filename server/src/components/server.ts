@@ -6,7 +6,7 @@ export const SERVER_UPDATE_BY_CLIENT = '由桌面客户端更新';
 
 export interface ParsedServerVersion {
   base: [number, number, number];
-  /** CI 生成的 `X.Y.Z-main.N` 里的 N：tag X.Y.Z 之后的第 N 个提交；没有 = 0 */
+  /** 旧 CI 生成的 `X.Y.Z-main.N` 里的 N（已停用，现发版为 server-vX.Y.Z，仍兼容已装的旧版本）；没有 = 0 */
   main: number;
 }
 
