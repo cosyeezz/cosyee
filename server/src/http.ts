@@ -49,7 +49,8 @@ import { packAgentRoutes } from './pack/api.js';
 import type { PackManager } from './pack/manager.js';
 import type { BrowserManager } from './browser/manager.js';
 import { elementTarget, elementText, toElement } from './browser/elements.js';
-import { SOCIAL_SITES, isSocialPlatform, loggedInFrom } from './browser/sites.js';
+import type { LoginStateResult } from './browser/loginState.js';
+import { SOCIAL_SITES, isSocialPlatform } from './browser/sites.js';
 import { EvolveValidationError } from './evolve/apply.js';
 import { IssueValidationError } from './evolve/issues.js';
 import { normalizeHelloEvent } from './evolve/helloEvents.js';
@@ -140,6 +141,8 @@ export interface HttpDeps {
   packs?: Map<string, PackManager>;
   /** 社交平台风控冷却闸门（与视频模块共用）；不传则 sites 冷却为空，/api/browser/agent/sites/block 返回 503 */
   siteGate?: Pick<PlatformGate, 'status' | 'markBlocked'>;
+  /** 社交站点登录态检测（不启动浏览器，见 browser/loginState.ts）；不传则 sites 的登录态全为未检测 */
+  loginStates?: (profile: string) => Promise<LoginStateResult>;
   /** 运行监控与自我优化服务（见 evolve/）；不传则 /api/evolve/* 与 /api/monitor/* 返回 404 */
   evolve?: EvolveService;
   /** 自我优化「网络」页（见 tailnet/watch.ts）；不传则 /api/evolve/network* 返回 404 */
@@ -1092,8 +1095,8 @@ export function createHandler(deps: HttpDeps) {
     if (method === 'GET' && p === '/api/browser/agent/sites') {
       const q = new URL(req.url ?? '/', 'http://x').searchParams;
       const profile = q.get('profile') || 'default';
-      const s = browser.session(profile);
-      const cookies = await s.cookies().catch(() => null);
+      browser.session(profile);
+      const login = await deps.loginStates?.(profile).catch(() => null);
       const gateStatus = deps.siteGate?.status();
       const sites = SOCIAL_SITES.map((site) => {
         const g = gateStatus?.[site.platform];
@@ -1101,12 +1104,16 @@ export function createHandler(deps: HttpDeps) {
           platform: site.platform,
           name: site.name,
           home: site.home,
-          loggedIn: cookies ? loggedInFrom(cookies, site.platform) : null,
+          category: site.category,
+          login: site.login,
+          loggedIn: site.login === 'none' ? null : (login?.states[site.platform] ?? null),
+          checkedAt: login?.checkedAt ?? null,
+          source: login?.source ?? 'none',
           cooldownUntil: g?.cooldownUntil ?? null,
           ...(g?.cooldownReason ? { cooldownReason: g.cooldownReason } : {}),
         };
       });
-      return sendJson(res, 200, { profile, sites });
+      return sendJson(res, 200, { profile, checkedAt: login?.checkedAt ?? null, source: login?.source ?? 'none', sites });
     }
     if (method === 'POST' && p === '/api/browser/agent/sites/block') {
       if (!deps.siteGate) throw new HttpError(503, '平台冷却服务未启用');

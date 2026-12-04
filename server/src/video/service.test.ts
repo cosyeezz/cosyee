@@ -7,7 +7,7 @@ import { VideoFailure } from './api.js';
 import type { BrowserCookie } from './cookies.js';
 import type { FetchContext, FetchResult } from './fetchers/types.js';
 import { PlatformGate } from './gate.js';
-import { VideoService, loggedInFrom } from './service.js';
+import { VideoService, loggedInFrom, type VideoServiceOptions } from './service.js';
 
 const dirs: string[] = [];
 const services: VideoService[] = [];
@@ -16,7 +16,7 @@ afterEach(() => {
   for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true });
 });
 
-function setup(fetcher: (ctx: FetchContext) => Promise<FetchResult>) {
+function setup(fetcher: (ctx: FetchContext) => Promise<FetchResult>, loginStates?: VideoServiceOptions['loginStates']) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'video-svc-'));
   dirs.push(dir);
   let settings: VideoSettings = { ...DEFAULT_VIDEO_SETTINGS };
@@ -43,6 +43,7 @@ function setup(fetcher: (ctx: FetchContext) => Promise<FetchResult>) {
     onJob: (j) => events.push(j),
     fetchers: { youtube: wrapped, douyin: wrapped, bilibili: wrapped },
     gate,
+    loginStates,
   });
   services.push(svc);
   return { svc, dir, events, calls, gate };
@@ -138,6 +139,21 @@ describe('VideoService', () => {
     expect((await svc.wait(j.id, 5000))?.error?.code).toBe('EMPTY_RESULT');
   });
 
+  it('status 的登录态和冷却来自 loginStates 与闸门，覆盖全部站点', async () => {
+    const { svc, gate } = setup(async (ctx) => imagesResult(ctx), async () => ({
+      states: { bilibili: true, douyin: false, xiaohongshu: null, youtube: null, tiktok: null, x: true, linuxdo: false, 'wechat-mp': null },
+      checkedAt: 123,
+      source: 'file',
+    }));
+    gate.markBlocked('x', '测试');
+    const st = await svc.status();
+    expect(st.platforms.find((p) => p.platform === 'bilibili')?.loggedIn).toBe(true);
+    const x = st.sites.find((s) => s.platform === 'x')!;
+    expect(x).toMatchObject({ loggedIn: true, checkedAt: 123, source: 'file', cooldownReason: '测试' });
+    expect(x.cooldownUntil).not.toBeNull();
+    expect(st.sites.find((s) => s.platform === 'linuxdo')?.loggedIn).toBe(false);
+  });
+
   it('本地文件不存在直接报错', () => {
     const { svc } = setup(async (ctx) => imagesResult(ctx));
     expect(() => svc.inspect(path.join(os.tmpdir(), 'nope-404.mp4'), {})).toThrow(VideoFailure);
@@ -151,6 +167,11 @@ describe('VideoService', () => {
     expect(st.platforms.map((p) => p.platform)).toContain('bilibili');
     expect(st.platforms.find((p) => p.platform === 'youtube')?.today).toBe(1);
     expect(st.platforms.every((p) => p.loggedIn === null)).toBe(true);
+    expect(st.sites.map((s) => s.platform)).toEqual(['bilibili', 'douyin', 'xiaohongshu', 'youtube', 'tiktok', 'x', 'linuxdo', 'wechat-mp']);
+    expect(st.sites.find((s) => s.platform === 'youtube')).toMatchObject({ category: 'video', login: 'cookie', today: 1, loggedIn: null, source: 'none' });
+    const wx = st.sites.find((s) => s.platform === 'wechat-mp')!;
+    expect(wx).toMatchObject({ category: 'community', login: 'none', loggedIn: null });
+    expect(wx.today).toBeUndefined();
     expect(st.jobs.map((x) => x.id)).toContain(j.id);
     expect(st.cacheBytes).toBeGreaterThan(0);
     await svc.clearCache();

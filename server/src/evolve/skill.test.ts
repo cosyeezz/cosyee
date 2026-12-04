@@ -48,6 +48,7 @@ describe('cosyee:evolve 插件', () => {
       'cosyee:offices',
       'cosyee:ship',
       'cosyee:sketch',
+      'cosyee:social',
       'cosyee:toolkit',
       'cosyee:ui-design',
       'cosyee:video',

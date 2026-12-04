@@ -37,8 +37,10 @@ import { PiBackend } from './delegate/piBackend.js';
 import { PiCli } from './delegate/piCli.js';
 import { accountCandidates, setDefaultRouteDeps } from './delegate/routes.js';
 import { BrowserInstall } from './browser/install.js';
+import { createLoginStates } from './browser/loginState.js';
 import { BrowserManager } from './browser/manager.js';
 import { ensureBrowserPlugin } from './browser/skill.js';
+import { ensureSocialPlugin } from './social/skill.js';
 import { createAgyAdapter } from './components/agy.js';
 import { createBrowserAdapter } from './components/browser.js';
 import { createClaudeAdapter } from './components/claude.js';
@@ -566,6 +568,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
           evolveFooter: evolveFooterFor('cosyee:browser'),
         }),
       );
+      renderSafely('social', () => ensureSocialPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:social') }));
       renderSafely('2fa', () => ensureTwoFaPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:2fa') }));
       renderSafely('ship', () => ensureShipPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:ship') }));
       renderSafely('video', () => ensureVideoPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:video') }));
@@ -1241,6 +1244,11 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     dataDir: () => path.join(dataHome(), 'browser'),
     namespace: process.env.COSYEE_BROWSER_NAMESPACE || undefined,
   });
+  const loginStates = createLoginStates({
+    profileDir: (id) => browser.profileDir(id),
+    session: (id) => browser.session(id),
+    cacheFile: path.join(dataHome(), 'browser', 'login-cache.json'),
+  });
   const componentHome = () => (opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome());
   const ffmpegEngine = new FfmpegEngine({ rootDir: () => path.join(componentHome(), 'ffmpeg') });
   const ytdlpEngine = new YtdlpEngine({ rootDir: () => path.join(componentHome(), 'yt-dlp') });
@@ -1335,6 +1343,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     speech,
     settings: { get: () => store.getVideoSettings(), set: (patch) => store.setVideoSettings(patch) },
     onJob: (job) => manager.notifyVideoJob(job),
+    loginStates,
   });
   const twoFa = new TwoFaService({
     dir: () => path.join(dataHome(), '2fa'),
@@ -1428,6 +1437,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       ['toolkit', toolkitPackManager],
     ]),
     siteGate: video.gate,
+    loginStates,
     evolve,
     network,
     tailnetNodes,

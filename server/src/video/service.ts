@@ -3,9 +3,10 @@
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { VideoJobStage, VideoJobView, VideoPlatformStatus, VideoSettings, VideoStatus } from '@cosyee/shared';
+import type { SocialSiteStatus, VideoJobStage, VideoJobView, VideoPlatformStatus, VideoSettings, VideoStatus } from '@cosyee/shared';
 import { DEFAULT_VIDEO_SETTINGS } from '@cosyee/shared';
-import { loggedInFrom } from '../browser/sites.js';
+import type { LoginStateResult } from '../browser/loginState.js';
+import { SOCIAL_SITES, loggedInFrom } from '../browser/sites.js';
 import { VideoFailure, type InspectOptions, type VideoApi, type VideoResult, type ZoomRequest, type ZoomResult } from './api.js';
 import type { BrowserCookie } from './cookies.js';
 import type { FfmpegEngine, FfmpegPair } from './ffmpegEngine.js';
@@ -58,6 +59,8 @@ export interface VideoServiceOptions {
   /** 测试注入 */
   fetchers?: Partial<Record<Platform, Fetcher>>;
   gate?: PlatformGate;
+  /** 社交站点登录态检测（不启动浏览器）；不传则登录态全为未知 */
+  loginStates?: (profile: string) => Promise<LoginStateResult>;
   now?: () => number;
 }
 
@@ -682,18 +685,34 @@ export class VideoService implements VideoApi {
 
   async status(): Promise<VideoStatus> {
     const gate = this.gate.status();
-    // 浏览器没在运行时不去启动它，登录态显示为未知
-    let cookies: BrowserCookie[] | null = null;
-    if (this.o.browser.running()) cookies = await this.o.browser.cookies().catch(() => null);
+    // 登录态由注入的检测给出（不启动浏览器）；没有注入时显示为未知
+    const login = await this.o.loginStates?.('default').catch(() => null);
     const platforms: VideoPlatformStatus[] = ALL_PLATFORMS.map((p) => ({
       platform: p,
       cooldownUntil: gate[p].cooldownUntil,
       ...(gate[p].cooldownReason ? { cooldownReason: gate[p].cooldownReason } : {}),
       today: gate[p].today,
       limit: gate[p].limit,
-      loggedIn: cookies ? loggedInFrom(cookies, p) : null,
+      loggedIn: login ? (login.states as Partial<Record<string, boolean | null>>)[p] ?? null : null,
       homeUrl: PLATFORM_HOME[p],
     }));
+    const sites: SocialSiteStatus[] = SOCIAL_SITES.map((s) => {
+      const g = gate[s.platform];
+      const video = s.category === 'video';
+      return {
+        platform: s.platform,
+        name: s.name,
+        category: s.category,
+        login: s.login,
+        cooldownUntil: g.cooldownUntil,
+        ...(g.cooldownReason ? { cooldownReason: g.cooldownReason } : {}),
+        ...(video ? { today: g.today, limit: g.limit } : {}),
+        loggedIn: s.login === 'none' ? null : (login?.states[s.platform] ?? null),
+        homeUrl: s.home,
+        checkedAt: login?.checkedAt ?? null,
+        source: login?.source ?? 'none',
+      };
+    });
     const [ff, yt] = await Promise.all([
       this.o.ffmpeg.locate().catch(() => null),
       this.o.ytdlp.locate().catch(() => null),
@@ -702,6 +721,7 @@ export class VideoService implements VideoApi {
     return {
       settings: this.settings(),
       platforms,
+      sites,
       components: { ffmpeg: !!ff, ytdlp: !!yt },
       cacheBytes: this.cacheBytes(),
       jobs: [...this.jobs.values()].map((j) => j.view).filter((v) => !isFinished(v.stage) || v.updatedAt >= cutoff),

@@ -1,7 +1,6 @@
-/* 上下文面板「视频」小节：设置卡片 → 平台卡片 → 组件与缓存卡片。
- * 三张卡片同一套列：标签贴卡片左内边距，值 / 控件贴右内边距；平台行不做整行悬停（行不可点）。
- * 卡片底色 / 边框与「自我优化」节的概况卡一致；按钮是安静的描边小按钮，只有需要行动的用强调色。
- * 悬停、按下、滑块等微反馈不随「减少动态效果」关闭。 */
+/* 上下文面板「社交」小节：登录状态头（薄玻璃）→ 站点行（色块 + 名称 / 用量 + 登录胶囊 + 按钮，无卡片框）
+ * → 视频下载卡片 → 组件与缓存卡片。设置卡片同一套列：标签贴左内边距，值 / 控件贴右内边距。
+ * 胶囊与色块的质感对齐上下文面板工具区、折叠小节（docs/ui-gallery）。悬停、按下、滑块等微反馈不随「减少动态效果」关闭；呼吸光晕随之关闭。 */
 .cz-vset {
   --cz-vset-ctl-w: 136px;
   --cz-vset-ctl-h: 28px;
@@ -9,7 +8,6 @@
   --cz-vset-pad-x: 10px;
   /* 按钮盒：所有按钮同宽，放得下「重新登录」「确认清空」 */
   --cz-vset-btn-col: 64px;
-  --cz-vset-use-col: 108px;
   --cz-vset-card-bg: color-mix(in srgb, var(--text) 3%, transparent);
   /* 小号次要文字、强调字、警示字：浅色下压深到 4.5:1 以上 */
   --cz-vset-dim: color-mix(in srgb, var(--text-3) 85%, var(--text));
@@ -17,6 +15,17 @@
   --cz-vset-warn-ink: var(--warn);
   --cz-vset-danger-ink: color-mix(in srgb, var(--danger) 78%, var(--text));
   --cz-vset-need-bg: color-mix(in srgb, var(--accent) 18%, transparent);
+  --cz-vset-ok: var(--dot-running);
+  --cz-vset-glass-bg: rgb(255 255 255 / .07);
+  --cz-vset-glass-edge: rgb(255 255 255 / .1);
+  --cz-vset-glass-hi: rgb(255 255 255 / .08);
+  --cz-vset-glass-shadow: 0 0 #0000;
+  --cz-vset-off-edge: rgb(255 255 255 / .16);
+  --cz-vset-track: rgb(255 255 255 / .08);
+  --cz-vset-tile-l: .36;
+  --cz-vset-tile-c: .05;
+  --cz-vset-tile-fg-l: .86;
+  --cz-vset-tile-fg-c: .07;
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -27,6 +36,17 @@
   --cz-vset-dim: color-mix(in srgb, var(--text-3) 78%, var(--text));
   --cz-vset-warn-ink: color-mix(in srgb, var(--warn) 62%, var(--text));
   --cz-vset-need-bg: color-mix(in srgb, var(--accent) 14%, transparent);
+  --cz-vset-ok: #1fa971;
+  --cz-vset-glass-bg: var(--glass-sheen), var(--glass-fill);
+  --cz-vset-glass-edge: var(--glass-edge);
+  --cz-vset-glass-hi: var(--glass-hi);
+  --cz-vset-glass-shadow: var(--glass-shadow);
+  --cz-vset-off-edge: rgb(60 40 20 / .22);
+  --cz-vset-track: rgb(60 40 20 / .09);
+  --cz-vset-tile-l: .93;
+  --cz-vset-tile-c: .035;
+  --cz-vset-tile-fg-l: .5;
+  --cz-vset-tile-fg-c: .1;
 }
 .cz-vset__empty { margin: 0; padding: var(--sp-2) 0; color: var(--text-3); font-size: var(--fs-sm); }
 .cz-vset__group { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
@@ -81,15 +101,6 @@
   font-size: 11px;
   font-weight: 500;
   letter-spacing: .06em;
-}
-.cz-vset__sub-meta {
-  /* 罩住卡片内的用量列：与列同宽、左缘对齐进度条起点
-   * （右侧留出 边框 + 内边距 + 按钮列 + 列间距 − 标题自身内边距） */
-  flex: none;
-  width: var(--cz-vset-use-col);
-  margin-right: calc(1px + var(--cz-vset-pad-x) + var(--cz-vset-btn-col) + 10px - 2px);
-  font-weight: 400;
-  letter-spacing: .02em;
 }
 .cz-vset__note { margin: 0; color: var(--cz-vset-dim); font-size: var(--fs-xs); line-height: 1.55; }
 .cz-vset__note.is-error { color: var(--danger); }
@@ -222,61 +233,96 @@
   40%, 80% { transform: translateX(3px); }
 }
 
-/* ───── 平台列表：名称 | 用量（定宽列）| 按钮（定宽列） ───── */
-.cz-vset__platforms { list-style: none; margin: 0; padding: 0; }
-.cz-vset__platform {
+/* ───── 登录状态头：薄玻璃，大数字 + 三段细条 + 一行淡字 ───── */
+.cz-vset__head {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 12px 10px;
+  border: 1px solid var(--cz-vset-glass-edge);
+  border-radius: 12px;
+  background: var(--cz-vset-glass-bg);
+  box-shadow: inset 0 1px 0 var(--cz-vset-glass-hi), var(--cz-vset-glass-shadow);
+}
+.cz-vset__hero { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+.cz-vset__num { color: var(--text); font-size: 28px; font-weight: 600; line-height: 1; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+.cz-vset__of { min-width: 0; color: var(--text-2); font-size: var(--fs-sm); }
+.cz-vset__meter { display: flex; gap: 2px; height: 4px; overflow: hidden; border-radius: 999px; background: var(--cz-vset-track); }
+.cz-vset__meter i { flex-basis: 0; border-radius: 999px; background: var(--cz-vset-ok); transition: flex-grow 420ms cubic-bezier(.16, 1, .3, 1); }
+.cz-vset__meter i.is-no { background: var(--accent); opacity: .55; }
+.cz-vset__meter i.is-unk { background: var(--cz-vset-track); }
+.cz-vset__head-sub { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin: 0; color: var(--cz-vset-dim); font-size: 11px; line-height: 16px; }
+.cz-vset__src { display: inline-flex; align-items: center; gap: 5px; }
+.cz-vset__src i { position: relative; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--cz-vset-dim); opacity: .7; }
+.cz-vset__src.is-live i { background: var(--cz-vset-ok); opacity: 1; }
+.cz-vset__head-cool { color: var(--cz-vset-warn-ink); }
+
+/* 呼吸光晕：浏览器运行中、未登录的状态点 */
+:is(.cz-vset__src.is-live, .cz-vset__login.is-no) i::after {
+  content: '';
+  position: absolute;
+  inset: -3px;
+  border-radius: 50%;
+  animation: cz-vset-breathe 2.4s ease-in-out infinite alternate;
+}
+.cz-vset__src.is-live i::after { background: color-mix(in srgb, var(--cz-vset-ok) 45%, transparent); }
+.cz-vset__login.is-no i::after { background: color-mix(in srgb, var(--accent) 45%, transparent); }
+@keyframes cz-vset-breathe { from { opacity: .15; transform: scale(.7); } to { opacity: .8; transform: scale(1.15); } }
+[data-motion="reduce"] :is(.cz-vset__src, .cz-vset__login) i::after { animation: none; opacity: .5; }
+@media (prefers-reduced-motion: reduce) { :is(.cz-vset__src, .cz-vset__login) i::after { animation: none; opacity: .5; } }
+
+/* ───── 站点行：色块 | 名称 + 用量 / 冷却 | 登录胶囊 | 按钮（定宽列，各行对齐） ───── */
+.cz-vset__sites { list-style: none; margin: 0; padding: 0; }
+.cz-vset__site {
+  --spot-r: 120px;
+  --spot-edge: transparent;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) var(--cz-vset-use-col) var(--cz-vset-btn-col);
-  grid-template-areas: "name use btn";
+  grid-template-columns: 24px minmax(0, 1fr) auto var(--cz-vset-btn-col);
   align-items: center;
   column-gap: 10px;
-  row-gap: 5px;
-  min-height: var(--cz-vset-row-h);
-  padding: 0 var(--cz-vset-pad-x);
+  min-height: 44px;
+  margin-inline: -8px;
+  padding: 4px 8px;
+  border-radius: 10px;
+  transition: background-color var(--dur-fast) var(--ease);
 }
-.cz-vset__platform + .cz-vset__platform { border-top: 1px solid color-mix(in srgb, var(--border) 80%, transparent); }
-.cz-vset__pname { grid-area: name; display: flex; align-items: center; gap: 6px; min-width: 0; }
-.cz-vset__pname-text {
+.cz-vset__site:hover { background: var(--bg-hover); }
+.cz-vset__tile {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  background: oklch(var(--cz-vset-tile-l) var(--cz-vset-tile-c) var(--h, 250));
+  color: oklch(var(--cz-vset-tile-fg-l) var(--cz-vset-tile-fg-c) var(--h, 250));
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / .08), inset 0 0 0 .5px rgb(255 255 255 / .06);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+}
+.cz-vset__site-main { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; min-width: 0; }
+.cz-vset__site-line { display: flex; align-items: baseline; gap: 6px; max-width: 100%; min-width: 0; }
+.cz-vset__site-name {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--text);
-  font-weight: 500;
+  font-weight: 600;
 }
 /* 线路属性：纯文字，比登录状态弱一级 */
 .cz-vset__route { flex: none; color: var(--cz-vset-dim); font-size: 11px; white-space: nowrap; }
-/* 登录状态标签：同一形状，只靠色调区分 */
-.cz-vset__tag {
-  flex: none;
-  padding: 0 6px;
-  border-radius: 4px;
-  font-size: 11px;
-  line-height: 18px;
-  white-space: nowrap;
-}
-.cz-vset__tag.is-ok { background: var(--cz-ctx-tag-bg); color: var(--text-2); }
-.cz-vset__tag.is-no { background: color-mix(in srgb, var(--text) 8%, transparent); color: var(--text-2); }
 
-/* 今日用量：细条 + 数字；用满转警示色 */
-.cz-vset__usage {
-  grid-area: use;
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  white-space: nowrap;
-}
-.cz-vset__today { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+/* 今日用量：72px 细条 + 数字；用满转警示色 */
+.cz-vset__usage { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
 .cz-vset__bar {
   position: relative;
-  flex: 1 1 0;
-  min-width: 24px;
-  height: 4px;
+  flex: none;
+  width: 72px;
+  height: 3px;
   overflow: hidden;
-  border-radius: 2px;
-  background: color-mix(in srgb, var(--text) 24%, transparent);
+  border-radius: 999px;
+  background: var(--cz-vset-track);
 }
 .cz-vset__bar-fill {
   position: absolute;
@@ -286,23 +332,13 @@
   transform-origin: left center;
   transition: transform 420ms cubic-bezier(.16, 1, .3, 1), background-color 200ms var(--ease);
 }
-.cz-vset__count {
-  flex: none;
-  /* 定宽（按 em，不随加粗变宽），让各行进度条起止对齐 */
-  width: 3.4em;
-  color: var(--text-2);
-  font-size: var(--fs-xs);
-  font-variant-numeric: tabular-nums;
-  text-align: right;
-}
-.cz-vset__count-of { color: var(--cz-vset-dim); }
-.cz-vset__platform.is-full .cz-vset__bar-fill { background: var(--warn); }
-.cz-vset__platform.is-full :is(.cz-vset__count, .cz-vset__count-of, .cz-vset__today) { color: var(--cz-vset-warn-ink); font-weight: 600; }
+.cz-vset__count { color: var(--cz-vset-dim); font-size: 11px; font-variant-numeric: tabular-nums; }
+.cz-vset__count-of { opacity: .8; }
+.cz-vset__site.is-full .cz-vset__bar-fill { background: var(--warn); }
+.cz-vset__site.is-full .cz-vset__count { color: var(--cz-vset-warn-ink); font-weight: 600; }
 
-/* 冷却：警示色胶囊，收在用量列内 */
+/* 冷却：警示色胶囊，替换用量那一行 */
 .cz-vset__cool {
-  grid-area: use;
-  justify-self: start;
   display: inline-flex;
   align-items: center;
   gap: 3px;
@@ -321,19 +357,39 @@
 }
 .cz-vset__cool svg { flex: none; }
 
-/* 卡片脚注 */
-.cz-vset__foot {
-  display: flex;
-  align-items: flex-start;
-  gap: 6px;
-  margin: 0;
-  padding: 7px var(--cz-vset-pad-x) 8px;
-  background: color-mix(in srgb, var(--text) 2%, transparent);
-  color: var(--cz-vset-dim);
+/* 登录胶囊：已登录薄玻璃 + 绿点；未登录薄玻璃 + 强调色呼吸点；未检测 / 免登录虚线淡字 */
+.cz-vset__login {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  /* 定宽：各行胶囊左右缘对齐成一列 */
+  width: 66px;
+  height: 22px;
+  box-sizing: border-box;
+  padding: 0 6px;
+  border-radius: 999px;
   font-size: 11px;
-  line-height: 1.55;
+  white-space: nowrap;
+  cursor: default;
 }
-.cz-vset__foot svg { flex: none; margin-top: 2.5px; }
+.cz-vset__login:is(.is-ok, .is-no) {
+  border: 1px solid var(--cz-vset-glass-edge);
+  background: var(--cz-vset-glass-bg);
+  box-shadow: inset 0 1px 0 var(--cz-vset-glass-hi), var(--cz-vset-glass-shadow);
+  color: var(--text-2);
+}
+.cz-vset__login.is-no { color: var(--text); }
+.cz-vset__login:is(.is-unknown, .is-none) { border: 1px dashed var(--cz-vset-off-edge); color: var(--cz-vset-dim); }
+.cz-vset__login i { position: relative; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--cz-vset-ok); }
+.cz-vset__login.is-no i { background: var(--accent); }
+.cz-vset__login.is-unknown i { box-sizing: border-box; border: 1.5px solid var(--cz-vset-dim); background: none; }
+
+.cz-vset__site > .cz-vset__btn { justify-self: end; }
+.cz-vset__site:not(:hover):not(:focus-within) > .cz-vset__btn.is-ghost { color: var(--text-3); }
+
+.cz-vset__sites-foot { margin: -8px 0 0; padding-inline: 2px; color: var(--cz-vset-dim); font-size: 11px; line-height: 1.55; }
 
 /* ───── 组件：状态胶囊（不可点，就绪带勾，未安装写明文字） ───── */
 .cz-vset__comps { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; min-width: 0; }
@@ -364,8 +420,6 @@
 
 /* ───── 小按钮（登录 / 清空）：常规字重、透明底；需要行动的用强调色，已登录的用幽灵按钮 ───── */
 .cz-vset__btn {
-  grid-area: btn;
-  justify-self: stretch;
   flex: none;
   display: inline-flex;
   align-items: center;
@@ -410,20 +464,13 @@
 }
 .cz-vset__btn.is-danger:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 13%, transparent); color: var(--cz-vset-danger-ink); }
 
-/* 面板不够宽（< 352px）时平台行排成两行：名称 / 用量在左，按钮在右居中；用量条保留，「今日」写出来 */
-@container cz-ctx (max-width: 351px) {
-  .cz-vset__platform {
-    grid-template-columns: minmax(0, 1fr) var(--cz-vset-btn-col);
-    grid-template-areas: "name btn" "use btn";
-    padding-block: 8px;
-  }
-  .cz-vset__usage { justify-self: stretch; }
-  .cz-vset__usage .cz-vset__today { position: static; height: auto; overflow: visible; clip-path: none; order: -2; flex: none; width: 2.2em; white-space: nowrap; color: var(--cz-vset-dim); font-size: var(--fs-xs); }
-  /* 数字占固定宽度（等宽数字），各行进度条起止点对齐 */
-  .cz-vset__usage .cz-vset__count { order: -1; flex: none; margin-left: -4px; text-align: left; }
-  .cz-vset__bar { flex: 0 1 72px; }
-  .cz-vset__cool { justify-self: start; }
-  .cz-vset__sub-meta { display: none; }
+/* 窄面板（< 300px）：登录胶囊收成只剩状态点（文字留给 title 与读屏），按钮列收窄 */
+@container cz-ctx (max-width: 299px) {
+  .cz-vset__site { grid-template-columns: 24px minmax(0, 1fr) auto 60px; column-gap: 8px; }
+  .cz-vset__login { width: 22px; padding: 0; justify-content: center; gap: 0; }
+  .cz-vset__login-text { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .cz-vset__login.is-none::before { content: '—'; font-size: 11px; }
+  .cz-vset__site > .cz-vset__btn { width: 60px; }
 }
 
 /* 很窄（< 270px）：设置控件收窄，标签不被挤 */
@@ -435,6 +482,7 @@
 @media (hover: none), (pointer: coarse) {
   .cz-vset { --cz-vset-ctl-h: 36px; --cz-vset-row-h: 48px; }
   .cz-vset__btn { height: 32px; }
+  .cz-vset__site > .cz-vset__btn.is-ghost { color: var(--text-2); }
   /* 16px：iOS 聚焦输入框时不自动放大页面 */
   .cz-vset__input, .cz-vset__field-input { font-size: 16px; }
 }

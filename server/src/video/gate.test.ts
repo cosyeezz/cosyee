@@ -120,6 +120,28 @@ describe('PlatformGate', () => {
     expect(gate2.status().douyin.cooldownUntil).toBeNull();
   });
 
+  it('非视频站点（X、linux.do、公众号）可冷却并持久化，不计用量，旧 gate.json 缺键按空状态', () => {
+    const clock = new Date(2026, 4, 1, 10, 0, 0).getTime();
+    const file = makeGateFile();
+    // 旧版文件只有视频平台
+    fs.writeFileSync(file, JSON.stringify({ version: 1, platforms: { youtube: { cooldownUntil: null, today: 3, date: '2026-05-01' } } }));
+    const g1 = new PlatformGate({ file, now: () => clock, sleep: async () => {} });
+    const st0 = g1.status();
+    expect(st0.youtube.today).toBe(3);
+    for (const p of ['x', 'linuxdo', 'wechat-mp'] as const) {
+      expect(st0[p]).toEqual({ cooldownUntil: null, today: 0, limit: 0 });
+    }
+    g1.markBlocked('linuxdo', '测试');
+    g1.markBlocked('wechat-mp', '验证码');
+    const g2 = new PlatformGate({ file, now: () => clock, sleep: async () => {} });
+    expect(g2.status().linuxdo).toMatchObject({ cooldownUntil: clock + 60 * 60 * 1000, cooldownReason: '测试', today: 0, limit: 0 });
+    expect(g2.status()['wechat-mp'].cooldownUntil).not.toBeNull();
+    expect(g2.status().x.cooldownUntil).toBeNull();
+    expect(g2.status().youtube.today).toBe(3);
+    g2.clearCooldown('linuxdo');
+    expect(g2.status().linuxdo.cooldownUntil).toBeNull();
+  });
+
   it('每日上限拦截且跨日自动归零，并持久化到磁盘', async () => {
     let clock = new Date(2026, 4, 1, 23, 50, 0).getTime();
     const file = makeGateFile();

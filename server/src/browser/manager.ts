@@ -1032,7 +1032,7 @@ export class BrowserManager {
   }
 
   /** 身份的 profile 目录：默认身份沿用 <数据目录>/profile */
-  private profileDir(id: string): string {
+  profileDir(id: string): string {
     return id === DEFAULT_PROFILE ? path.join(this.dataDir(), 'profile') : path.join(this.dataDir(), 'profiles', id);
   }
 

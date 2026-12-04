@@ -19,6 +19,7 @@ import {
 /** 有用户副本的出厂资源目录名 */
 export const ASSET_DIRS: readonly string[] = [
   'browser',
+  'social',
   'video',
   'offices',
   'toolkit',

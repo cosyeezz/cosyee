@@ -5,7 +5,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { VideoFailure } from './api.js';
 import { detectRisk } from './risk.js';
+import type { SocialPlatform } from '@cosyee/shared';
+import { SOCIAL_SITES } from '../browser/sites.js';
 import { ALL_PLATFORMS, type Platform } from './source.js';
+
+/** 非视频站点（X、linux.do、公众号）：只记风控冷却，不计每日用量、不走下载闸门 */
+const EXTRA_SITES: readonly Exclude<SocialPlatform, Platform>[] = SOCIAL_SITES
+  .filter((s) => s.category !== 'video')
+  .map((s) => s.platform as Exclude<SocialPlatform, Platform>);
+
+/** 可记录冷却的站点：视频平台 + 非视频站点 */
+export type GatePlatform = Platform | Exclude<SocialPlatform, Platform>;
+const GATE_PLATFORMS: readonly GatePlatform[] = [...ALL_PLATFORMS, ...EXTRA_SITES];
 
 const MIN_TASK_GAP_MS = 20_000;
 const EXTRA_TASK_GAP_MS = 20_000;
@@ -39,7 +50,7 @@ interface PersistedPlatformState {
 
 interface PersistedGateFile {
   version: 1;
-  platforms: Partial<Record<Platform, PersistedPlatformState>>;
+  platforms: Partial<Record<GatePlatform, PersistedPlatformState>>;
 }
 
 interface Waiter {
@@ -139,7 +150,7 @@ export class PlatformGate {
   private readonly random: () => number;
   private readonly limitFn: () => number;
 
-  private readonly state = new Map<Platform, PersistedPlatformState>();
+  private readonly state = new Map<GatePlatform, PersistedPlatformState>();
   private readonly lastReleaseAt = new Map<Platform, number>();
   private readonly lastPaceAt = new Map<Platform, number>();
 
@@ -156,7 +167,7 @@ export class PlatformGate {
     this.load();
   }
 
-  private getPlatformState(p: Platform): PersistedPlatformState {
+  private getPlatformState(p: GatePlatform): PersistedPlatformState {
     const today = localDateKey(this.now());
     let st = this.state.get(p);
     if (!st) {
@@ -317,7 +328,7 @@ export class PlatformGate {
   }
 
   /** 标记平台命中风控：进入 60 分钟冷却并落盘 */
-  markBlocked(p: Platform, reason: string): void {
+  markBlocked(p: GatePlatform, reason: string): void {
     const st = this.getPlatformState(p);
     st.cooldownUntil = this.now() + COOLDOWN_MS;
     st.cooldownReason = reason;
@@ -325,7 +336,7 @@ export class PlatformGate {
   }
 
   /** 手动解除冷却并落盘 */
-  clearCooldown(p: Platform): void {
+  clearCooldown(p: GatePlatform): void {
     const st = this.getPlatformState(p);
     st.cooldownUntil = null;
     delete st.cooldownReason;
@@ -333,16 +344,17 @@ export class PlatformGate {
   }
 
   /** 返回所有平台的冷却与今日用量快照 */
-  status(): Record<Platform, PlatformGateSnapshot> {
+  status(): Record<GatePlatform, PlatformGateSnapshot> {
     const maxDaily = Math.max(1, Math.floor(this.limitFn()));
-    const out = {} as Record<Platform, PlatformGateSnapshot>;
-    for (const p of ALL_PLATFORMS) {
+    const out = {} as Record<GatePlatform, PlatformGateSnapshot>;
+    for (const p of GATE_PLATFORMS) {
+      const extra = (EXTRA_SITES as readonly string[]).includes(p);
       const st = this.getPlatformState(p);
       out[p] = {
         cooldownUntil: st.cooldownUntil,
         ...(st.cooldownReason ? { cooldownReason: st.cooldownReason } : {}),
-        today: st.today,
-        limit: maxDaily,
+        today: extra ? 0 : st.today,
+        limit: extra ? 0 : maxDaily,
       };
     }
     return out;
@@ -373,7 +385,7 @@ export class PlatformGate {
       const raw = fs.readFileSync(this.file, 'utf8');
       const parsed = JSON.parse(raw) as PersistedGateFile;
       if (!parsed || typeof parsed !== 'object' || !parsed.platforms) return;
-      for (const p of ALL_PLATFORMS) {
+      for (const p of GATE_PLATFORMS) {
         const item = parsed.platforms[p];
         if (!item || typeof item !== 'object') continue;
         this.state.set(p, {
@@ -390,7 +402,7 @@ export class PlatformGate {
 
   private save(): void {
     const payload: PersistedGateFile = { version: 1, platforms: {} };
-    for (const p of ALL_PLATFORMS) {
+    for (const p of GATE_PLATFORMS) {
       const st = this.state.get(p);
       if (st) payload.platforms[p] = { ...st };
     }

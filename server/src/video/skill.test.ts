@@ -44,8 +44,12 @@ describe('video 插件与 CLI 生成', () => {
     expect(md).toContain('AUTH_REQUIRED');
     expect(md).toContain('COMPONENT_MISSING');
     expect(md).toContain('frames');
-    expect(md).toContain('读画面里的小字');
-    expect(md).toContain('测试整条流程');
+    expect(md).toContain('用户问画面里的小字、铭牌、序列号、屏幕参数时，读 `references/small-text.md`');
+    expect(md).toContain('用户要求测试视频功能时，读 `references/testing.md`');
+    expect(md).toContain('social');
+    const refDir = path.join(pluginDir, 'skills', 'video', 'references');
+    expect(fs.existsSync(path.join(refDir, 'small-text.md'))).toBe(true);
+    expect(fs.existsSync(path.join(refDir, 'testing.md'))).toBe(true);
     // 模型可见文本不带品牌名（命令名 cosyee-video 是机器标识，除外）
     expect(md.replace(/cosyee-video/g, '')).not.toMatch(/cosyee/i);
 

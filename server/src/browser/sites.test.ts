@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { BrowserCookie } from './manager.js';
 import {
   LOGIN_COOKIE,
+  VIDEO_SITES,
   SOCIAL_PLATFORMS,
   SOCIAL_SITES,
   SOCIAL_SITE_BY_PLATFORM,
@@ -21,23 +22,29 @@ const cookie = (domain: string, name: string, value = 'v', expires = -1): Browse
 });
 
 describe('browser/sites 社交平台规则', () => {
-  it('覆盖 5 个社交平台，且与 video/source.ts 的 PLATFORM_HOME 保持同源', () => {
-    expect(SOCIAL_PLATFORMS).toEqual(['youtube', 'tiktok', 'douyin', 'xiaohongshu', 'bilibili']);
-    expect(SOCIAL_SITES).toHaveLength(5);
+  it('覆盖 8 个社交站点，且与 video/source.ts 的 PLATFORM_HOME 保持同源', () => {
+    expect(SOCIAL_PLATFORMS).toEqual(['bilibili', 'douyin', 'xiaohongshu', 'youtube', 'tiktok', 'x', 'linuxdo', 'wechat-mp']);
+    expect(SOCIAL_SITES).toHaveLength(8);
+    expect(VIDEO_SITES.map((s) => s.platform)).toEqual(['bilibili', 'douyin', 'xiaohongshu', 'youtube', 'tiktok']);
     for (const s of SOCIAL_SITES) {
       expect(s.name.length).toBeGreaterThan(0);
       expect(s.home).toMatch(/^https:\/\//);
       expect(s.cookieDomain.length).toBeGreaterThan(0);
-      expect(s.loginCookies.length).toBeGreaterThan(0);
       expect(SOCIAL_SITE_BY_PLATFORM[s.platform]).toBe(s);
-      expect(PLATFORM_HOME[s.platform]).toBe(s.home);
-      expect(LOGIN_COOKIE[s.platform]).toEqual({ domain: s.cookieDomain, names: s.loginCookies });
+      if (s.login === 'cookie') {
+        expect(s.loginCookies.length).toBeGreaterThan(0);
+        expect(LOGIN_COOKIE[s.platform as keyof typeof LOGIN_COOKIE]).toEqual({ domain: s.cookieDomain, names: s.loginCookies });
+      } else {
+        expect(s.loginCookies).toEqual([]);
+        expect(LOGIN_COOKIE[s.platform as keyof typeof LOGIN_COOKIE]).toBeUndefined();
+      }
+      if (s.category === 'video') expect(PLATFORM_HOME[s.platform as keyof typeof PLATFORM_HOME]).toBe(s.home);
     }
     expect(PLATFORM_HOME.generic).toBe('');
     expect(LOGIN_COOKIE.generic).toBeUndefined();
   });
 
-  it('isSocialPlatform 仅接受 5 个社交平台', () => {
+  it('isSocialPlatform 仅接受 8 个社交站点', () => {
     for (const p of SOCIAL_PLATFORMS) expect(isSocialPlatform(p)).toBe(true);
     for (const bad of ['generic', '', 'wechat', 'toString', '__proto__', null, undefined, 123]) {
       expect(isSocialPlatform(bad)).toBe(false);
@@ -66,5 +73,13 @@ describe('browser/sites 社交平台规则', () => {
 
     // generic 无规则返回 null
     expect(loggedInFrom([cookie('.example.com', 'sid')], 'generic')).toBeNull();
+
+    // 新站点：X 用 auth_token，linux.do 用 _t（游客的 _forum_session 不算）
+    expect(loggedInFrom([cookie('.x.com', 'auth_token')], 'x')).toBe(true);
+    expect(loggedInFrom([cookie('.x.com', 'ct0')], 'x')).toBe(false);
+    expect(loggedInFrom([cookie('linux.do', '_t')], 'linuxdo')).toBe(true);
+    expect(loggedInFrom([cookie('linux.do', '_forum_session')], 'linuxdo')).toBe(false);
+    // 免登录站点恒为 null
+    expect(loggedInFrom([cookie('.weixin.qq.com', 'sid')], 'wechat-mp')).toBeNull();
   });
 });

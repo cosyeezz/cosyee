@@ -13,6 +13,7 @@ import { PlatformGate } from './video/gate.js';
 import type { BrowserCookie, BrowserManager } from './browser/manager.js';
 import type { VideoJobView, VideoSettings, VideoStatus } from '@cosyee/shared';
 import { DEFAULT_SUBAGENTS, DEFAULT_VIDEO_SETTINGS } from '@cosyee/shared';
+import { createLoginStates } from './browser/loginState.js';
 import { type Command, revealFileCommand } from './reveal.js';
 import { type RunningServer, startServer } from './server.js';
 import { HttpError } from './workspaces.js';
@@ -1065,7 +1066,7 @@ describe('视频理解路由与 Agent 令牌范围', () => {
     };
     const fakeStatus: VideoStatus = {
       settings,
-      platforms: [],
+      platforms: [], sites: [],
       components: { ffmpeg: true, ytdlp: true },
       cacheBytes: 1234,
       jobs: [job1],
@@ -1214,6 +1215,7 @@ describe('视频理解路由与 Agent 令牌范围', () => {
       session: (id = 'default') => {
         if (!(id in cookiesByProfile)) throw new HttpError(404, '没有这个浏览器身份');
         return {
+          status: () => ({ running: true }),
           cookies: async () => {
             const c = cookiesByProfile[id];
             if (c === 'fail') throw new Error('cdp offline');
@@ -1234,6 +1236,11 @@ describe('视频理解路由与 Agent 令牌范围', () => {
       agentToken: AGENT,
       browser: fakeBrowser,
       siteGate: gate,
+      loginStates: createLoginStates({
+        profileDir: () => path.join(tmpDir, 'no-profile'),
+        session: (id) => (fakeBrowser as unknown as { session(id: string): never }).session(id),
+        cacheFile: path.join(tmpDir, 'login-cache.json'),
+      }),
     } as unknown as HttpDeps);
     const server = http.createServer((req, res) => void handler(req, res));
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -1252,7 +1259,9 @@ describe('视频理解路由与 Agent 令牌范围', () => {
       expect(raw1).not.toContain(SECRET_COOKIE);
       const d1 = JSON.parse(raw1) as { profile: string; sites: Array<{ platform: string; name: string; home: string; loggedIn: boolean | null; cooldownUntil: number | null; cooldownReason?: string }> };
       expect(d1.profile).toBe('default');
-      expect(d1.sites).toHaveLength(5);
+      expect(d1.sites).toHaveLength(8);
+      expect(d1.sites.find((s) => s.platform === 'wechat-mp')).toMatchObject({ category: 'community', login: 'none', loggedIn: null });
+      expect(d1.sites.find((s) => s.platform === 'bilibili')).toMatchObject({ category: 'video', login: 'cookie', source: 'cdp' });
       expect(d1.sites.find((s) => s.platform === 'bilibili')).toMatchObject({ name: 'B站', loggedIn: true, cooldownUntil: null });
       expect(d1.sites.find((s) => s.platform === 'xiaohongshu')).toMatchObject({ name: '小红书', loggedIn: false, cooldownUntil: null });
 
@@ -1263,6 +1272,13 @@ describe('视频理解路由与 Agent 令牌范围', () => {
         body: JSON.stringify({ platform: 'generic', reason: '测试' }),
       });
       expect(bad.status).toBe(400);
+      // 新站点合法，未知站点非法
+      const okNew = await fetch(`${u}/api/browser/agent/sites/block`, {
+        method: 'POST',
+        headers: { 'x-cosyee-agent-token': AGENT, 'content-type': 'application/json' },
+        body: JSON.stringify({ platform: 'linuxdo', reason: '测试' }),
+      });
+      expect(okNew.status).toBe(200);
 
       // POST /api/browser/agent/sites/block：标记小红书风控冷却
       const blk = await fetch(`${u}/api/browser/agent/sites/block`, {

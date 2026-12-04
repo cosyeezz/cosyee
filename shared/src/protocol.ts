@@ -1687,7 +1687,7 @@ export const AUTO_CONTINUE_TEXT = 'The conversation was compacted at your reques
 export type SkillMode = 'on' | 'user-invocable-only' | 'off';
 export const SKILL_MODES: readonly SkillMode[] = ['on', 'user-invocable-only', 'off'];
 /** Cosyee 内置的 skill：默认开启（盖过用户 settings.json），面板里可以改成手动 / 关；列表上显示完整名 */
-export const BUILTIN_SKILLS: readonly string[] = ['cosyee:browser', 'cosyee:video', 'cosyee:offices', 'cosyee:toolkit', 'cosyee:ship', 'cosyee:ui-design', 'cosyee:sketch', 'cosyee:hello'];
+export const BUILTIN_SKILLS: readonly string[] = ['cosyee:browser', 'cosyee:video', 'cosyee:offices', 'cosyee:toolkit', 'cosyee:ship', 'cosyee:ui-design', 'cosyee:sketch', 'cosyee:hello', 'cosyee:social'];
 export const isBuiltinSkill = (name: string): boolean => BUILTIN_SKILLS.includes(name);
 
 export interface ContextSkill {
@@ -2519,6 +2519,9 @@ export function parseDelegateNotification(text: string): DelegateNotification | 
 
 export type VideoPlatform = 'youtube' | 'tiktok' | 'douyin' | 'xiaohongshu' | 'bilibili' | 'generic';
 
+/** 社交站点：视频平台 ∪ 非视频站点（X、linux.do、微信公众号），用于登录态与风控冷却 */
+export type SocialPlatform = Exclude<VideoPlatform, 'generic'> | 'x' | 'linuxdo' | 'wechat-mp';
+
 export type VideoErrorCode =
   | 'AUTH_REQUIRED' | 'SECURITY_BLOCK' | 'COOLDOWN' | 'DAILY_LIMIT' | 'PAID_CONTENT' | 'UNAVAILABLE'
   | 'UNSUPPORTED_URL' | 'TOO_LONG' | 'BROWSER_BUSY' | 'COMPONENT_MISSING' | 'NETWORK' | 'EMPTY_RESULT'
@@ -2581,9 +2584,32 @@ export interface VideoPlatformStatus {
   homeUrl: string;
 }
 
+/** 社交站点状态（含非视频站点）；视频平台附带今日用量 */
+export interface SocialSiteStatus {
+  platform: SocialPlatform;
+  name: string;
+  /** video 支持视频解析（带 today / limit）；community 为社区与资讯站点 */
+  category: 'video' | 'community';
+  /** cookie：靠登录 Cookie 判断；none：免登录（loggedIn 恒为 null） */
+  login: 'cookie' | 'none';
+  cooldownUntil: number | null;
+  cooldownReason?: string;
+  today?: number;
+  limit?: number;
+  /** login 为 none 或未检测到时为 null */
+  loggedIn: boolean | null;
+  homeUrl: string;
+  /** 登录态检测时间（毫秒时间戳）；从未检测为 null */
+  checkedAt?: number | null;
+  /** 登录态来源：cdp 浏览器在线读取，file 读 Cookie 文件，cache 上次结果，none 没有结果 */
+  source?: 'cdp' | 'file' | 'cache' | 'none';
+}
+
 export interface VideoStatus {
   settings: VideoSettings;
   platforms: VideoPlatformStatus[];
+  /** 全部社交站点（面板「网站」列表用） */
+  sites: SocialSiteStatus[];
   components: { ffmpeg: boolean; ytdlp: boolean };
   /** 视频缓存总字节数 */
   cacheBytes: number;

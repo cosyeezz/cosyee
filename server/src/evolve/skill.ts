@@ -21,6 +21,7 @@ export const LEGACY_EVOLVE_FULL_SKILL = `${PLUGIN_NAME}:${LEGACY_EVOLVE_SKILL_NA
 /** 可参与自我优化的内置 skill 全名 → server/src 下的资源目录名（不含 cosyee:evolve） */
 export const EVOLVE_SKILL_DIRS: Readonly<Record<string, string>> = {
   'cosyee:browser': 'browser',
+  'cosyee:social': 'social',
   'cosyee:video': 'video',
   'cosyee:offices': 'offices',
   'cosyee:toolkit': 'toolkit',

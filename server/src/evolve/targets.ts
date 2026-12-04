@@ -10,6 +10,7 @@ import { userAssetFiles, userAssetsRoot } from './userAssets.js';
 /** 内置 skill 名（cosyee:<name> 中的 <name>）→ assets 目录名；不含 evolve */
 export const SKILL_DIR_BY_NAME: Readonly<Record<string, string>> = {
   browser: 'browser',
+  social: 'social',
   video: 'video',
   offices: 'offices',
   toolkit: 'toolkit',
@@ -27,8 +28,9 @@ export const SKILL_DIR_BY_NAME: Readonly<Record<string, string>> = {
  * 取值为登记时的实测值向上取整到 10，只能往下调；/evolve 应用改动时按 skill 汇总校验。
  */
 export const SKILL_TOKEN_BUDGETS: Readonly<Record<string, SkillTokenBudget>> = {
-  browser: { body: 3300, refEach: 7680, refTotal: 7680 },
-  video: { body: 2760, refEach: 0, refTotal: 0 },
+  browser: { body: 2690, refEach: 510, refTotal: 630 },
+  social: { body: 1980, refEach: 1560, refTotal: 7080 },
+  video: { body: 1700, refEach: 780, refTotal: 1160 },
   offices: { body: 1640, refEach: 0, refTotal: 0 },
   toolkit: { body: 1160, refEach: 0, refTotal: 0 },
   ship: { body: 1710, refEach: 0, refTotal: 0 },

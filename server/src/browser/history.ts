@@ -22,14 +22,14 @@ interface Row {
   lastMs: number;
 }
 
-interface SqliteDb {
+export interface SqliteDb {
   prepare(sql: string): { all(...params: unknown[]): Record<string, unknown>[] };
   close(): void;
 }
-type SqliteModule = { DatabaseSync: new (file: string, opts?: { readOnly?: boolean }) => SqliteDb };
+export type SqliteModule = { DatabaseSync: new (file: string, opts?: { readOnly?: boolean }) => SqliteDb };
 
 let sqlite: SqliteModule | null | undefined;
-function loadSqlite(): SqliteModule | null {
+export function loadSqlite(): SqliteModule | null {
   if (sqlite === undefined) {
     try {
       sqlite = createRequire(import.meta.url)('node:sqlite') as SqliteModule;

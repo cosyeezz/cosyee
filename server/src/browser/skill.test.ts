@@ -179,11 +179,13 @@ describe('cosyee:browser 插件', () => {
     expect(script).not.toContain('--args "$ARGS" --user-agent "$UA"');
   });
 
-  it('SKILL.md 含社交平台 sites 说明与 references/social.md 指引，且不含品牌名', () => {
+  it('SKILL.md 指向 social skill 与 references 读取条件，且不含品牌名', () => {
     const md = skillMarkdown('/tmp/cosyee-browser', 'darwin');
-    expect(md).toContain('references/social.md');
-    expect(md).toContain('sites');
-    expect(md).toContain('sites block');
+    expect(md).toContain('social skill');
+    expect(md).toContain('references/grab.md');
+    expect(md).toContain('references/scripting.md');
+    expect(md).toContain('⟦内置浏览器元素｜');
+    expect(md).not.toContain('references/social.md');
     expect(md).not.toMatch(/Cosyee/);
   });
 
