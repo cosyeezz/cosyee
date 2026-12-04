@@ -92,7 +92,9 @@ const SubagentRow = memo(function SubagentRow({
   const stateBadge = DELEGATE_BADGE_STATE[state];
   const source = inferRunSource(run, cfg);
   const brand = sourceBrand(source);
-  const backendLabel = source === 'native' ? BACKEND_LABEL.claude : BACKEND_LABEL[source];
+  // 跨机协同（委派给另一台机器）：图标用跨机交互图标，不用推算出的后端品牌图标
+  const remote = run.route?.backend === 'remote';
+  const backendLabel = remote ? BACKEND_LABEL.remote : source === 'native' ? BACKEND_LABEL.claude : BACKEND_LABEL[source];
   const rawModel = runParams(run, cfg).model;
   const model = prettyModel(rawModel);
   const agentType = run.subagentType || (run.delegate !== true ? 'general-purpose' : '');
@@ -120,7 +122,7 @@ const SubagentRow = memo(function SubagentRow({
         title={tip}
         onClick={() => onOpenSubagent?.(turnId, run.toolUseId)}
       >
-        <BrandIcon kind={brand} size={14} />
+        {remote ? <Icon name="collab-pc" size={14} /> : <BrandIcon kind={brand} size={14} />}
         <span className="cz-flow__agent-title">
           <span className={DELEGATE_TITLE_CLASS[state]}>{run.title}</span>
         </span>

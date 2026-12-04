@@ -118,6 +118,25 @@ describe('SubagentList', () => {
     expect(list[1].querySelector('.cz-flow__agent-bg')?.textContent).toBe('后台');
   });
 
+  it('跨机协同（route.backend = remote）用跨机交互图标，不用后端品牌图标', () => {
+    render(
+      <SubagentList
+        runs={[
+          mkItem('r', {
+            title: '另一台机器跑测试',
+            delegate: true,
+            subagentType: 'home-server',
+            route: { backend: 'remote', accountId: 'home-server' },
+          }),
+        ]}
+      />,
+    );
+    const [row] = rows();
+    expect(row.querySelector('[data-brand]')).toBeNull();
+    expect(row.querySelector('.icon-collab-pc')).not.toBeNull();
+    expect(row.title).toBe('另一台机器跑测试｜远端 · home-server（点击查看子代理会话）');
+  });
+
   it('原生缺类型时兜底显示 general-purpose；委派缺类型时不渲染类型胶囊；模型为空时不渲染模型', () => {
     render(
       <SubagentList
