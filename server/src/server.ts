@@ -442,6 +442,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     forkSrcOf: (id) => store.state.forks[id]?.src ?? null,
     repliesOf: (id) => replies.get(id),
     peerOf: (id) => store.getSessionPeer(id),
+    peerMsgIdsOf: (id) => collabDb.listInTurnMsgIdsBySession(id),
     delegateEntries: (id, toolUseId) => delegateRecord.read(id, toolUseId),
     delegateUsages: (id) => delegateRecord.listUsage(id),
     // 两种模式都返回会话实际账号 id（pin ?? 并行绑定 ?? 当前全局账号）

@@ -2,7 +2,7 @@
 // 使用 writeJsonAtomicSync 同步原子落盘，队列为空时删除文件，确保服务重启后未开始执行的消息不丢。
 import fs from 'node:fs';
 import path from 'node:path';
-import type { QueueItem, QueueMode } from '@cosyee/shared';
+import type { CosyeeUserEvent, QueueItem, QueueMode } from '@cosyee/shared';
 import { isSafeId } from '../paths.js';
 import { writeJsonAtomicSync } from '../state.js';
 
@@ -16,6 +16,7 @@ export interface QueuedMessage {
   createdAt: number;
   state: QueuedMessageState;
   heldReason?: QueuedMessageHeldReason;
+  source?: CosyeeUserEvent['source'];
 }
 
 const VALID_MODES: readonly QueueMode[] = ['next', 'later'];
@@ -36,6 +37,7 @@ function sanitizeEntry(raw: unknown): QueuedMessage | null {
     state === 'held' && VALID_HELD_REASONS.includes(r.heldReason as QueuedMessageHeldReason)
       ? (r.heldReason as QueuedMessageHeldReason)
       : undefined;
+  const source: CosyeeUserEvent['source'] = r.source === 'system' || r.source === 'peer' ? r.source : undefined;
   return {
     id: r.id,
     text: r.text,
@@ -43,6 +45,7 @@ function sanitizeEntry(raw: unknown): QueuedMessage | null {
     createdAt,
     state,
     ...(heldReason ? { heldReason } : {}),
+    ...(source ? { source } : {}),
   };
 }
 
@@ -174,6 +177,7 @@ export class QueueStore {
       createdAt: cur.createdAt,
       state,
       ...(nextReason ? { heldReason: nextReason } : {}),
+      ...(cur.source ? { source: cur.source } : {}),
     };
     this.write(sessionId, list);
     return true;

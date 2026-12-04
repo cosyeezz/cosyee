@@ -12,6 +12,10 @@ export interface ImageViewerProps {
   paths: string[];
   /** 初始展示序号（0 起） */
   initialIndex: number;
+  /** 与 paths 一一对应的图片地址；不给则按 rawUrl(path) 取 */
+  srcs?: string[];
+  /** paths 不是本地文件：隐藏下载 / 在文件管理器中显示 / 在预览中打开 */
+  virtual?: boolean;
   /** 触发打开的元素：用于 FLIP 动画起止位置，以及关闭后还原焦点 */
   opener?: HTMLElement | null;
   /** 关闭完成回调；restoreFocus 表示是否应把焦点还给触发元素 */
@@ -111,13 +115,15 @@ function rectToTransform(rect: DOMRect, nw: number, nh: number): ViewTransform {
   return { tx, ty, scale };
 }
 
-export function ImageViewer({ paths, initialIndex, opener, onClose }: ImageViewerProps) {
-  const files = useFiles();
+export function ImageViewer({ paths, initialIndex, srcs, virtual = false, opener, onClose }: ImageViewerProps) {
+  const ctx = useFiles();
+  // 不是本地文件时，文件相关的操作（下载 / 在文件管理器中显示 / 在预览中打开）都不提供
+  const files = virtual ? null : ctx;
   const safeInitial = Math.max(0, Math.min(initialIndex, Math.max(0, paths.length - 1)));
   const [index, setIndex] = useState(safeInitial);
   const currentPath = paths[index] ?? paths[0] ?? '';
   const name = pathBasename(currentPath) || currentPath;
-  const src = files?.rawUrl ? files.rawUrl(currentPath) : '';
+  const src = srcs?.[index] ?? (ctx?.rawUrl ? ctx.rawUrl(currentPath) : '');
 
   const [vp, setVp] = useState(() => ({ vw: window.innerWidth, vh: window.innerHeight }));
   const [status, setStatus] = useState<'loading' | 'ok' | 'error'>(src ? 'loading' : 'error');
@@ -712,7 +718,7 @@ export function ImageViewer({ paths, initialIndex, opener, onClose }: ImageViewe
         >
           1:1
         </button>
-        <span className="cz-iv__sep" aria-hidden="true" />
+        {(files?.downloadUrl || files?.reveal) && <span className="cz-iv__sep" aria-hidden="true" />}
         {files?.downloadUrl && (
           <a
             className="cz-iv__btn"

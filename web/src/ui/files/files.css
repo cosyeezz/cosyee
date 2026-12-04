@@ -91,6 +91,8 @@ li > .cz-thumbs { margin: var(--sp-1) 0 var(--sp-2); }
   transition: opacity 180ms var(--ease);
 }
 .cz-thumb.is-loaded img { opacity: 1; }
+/* Markdown 里的 ![图片]：在段落里成块显示，上下留点间距 */
+.cz-thumb--md { margin: var(--sp-2) 0; }
 .cz-thumb:hover { border-color: var(--border-strong); box-shadow: 0 2px 8px rgb(0 0 0 / .12); }
 .cz-thumb:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 @media (max-width: 520px) {

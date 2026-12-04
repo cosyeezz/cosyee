@@ -94,6 +94,8 @@
   display: grid;
   width: 14px;
   height: 14px;
+  /* 光学对齐：盒子已居中，但图标墨迹中心比小写字母（x 高度）中心高约 1.5px，下移 1px 落在大小写之间 */
+  translate: 0 1px;
 }
 .cz-copyslot > .icon {
   grid-area: 1 / 1;
@@ -134,6 +136,9 @@
 .cz-header__term { margin-left: 2px; }
 /* 标题栏里「在文件管理器显示」与终端开关一样常驻，不再只在悬停整行时出现 */
 .cz-header .cz-pathact { opacity: 1; }
+/* 与前导图标同样下移 1px，整行图标在一条线上 */
+.cz-header__term > .icon,
+.cz-header .cz-pathact > .icon { translate: 0 1px; }
 .cz-header__term:hover { background: var(--bg-hover); color: var(--text); }
 .cz-header__term:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 .cz-header__term.is-active {

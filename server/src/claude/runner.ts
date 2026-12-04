@@ -160,6 +160,8 @@ export interface RunnerInit {
   rtkBin?: () => string | null;
   /** 工具包「回复精简」规则文本（开启时返回对应档位的提示词，关闭时返回空串）；启动时读取一次 */
   cavemanPrompt?: () => string;
+  /** 跨机协同会话的系统提示词（非跨机会话返回空串）；启动时读取一次 */
+  peerPrompt?: () => string;
   /** 用户消息写给 CLI 前的改写（附上句中引用的 skill 正文）；界面与排队列表仍用原文 */
   expandText?: (text: string) => string;
   /** 用哪个账号启动（多账号）：dir 为 null = 默认账号；不传 = 当前账号 */
@@ -416,6 +418,7 @@ export function buildArgs(
    * delegatePrompt：追加到系统提示词的委派使用约定（空串 = 不追加；缺省时若 delegate 为 true 则用全部核心类型的指引）；
    * globalPrompt：追加到系统提示词的用户全局注入片段（空串或未传 = 不追加）；
    * cavemanPrompt：追加到系统提示词的「回复精简」规则片段（空串或未传 = 不追加）；
+   * peerPrompt：追加到系统提示词的跨机委派角色说明片段（空串或未传 = 不追加）；
    * settingsFile：settings 含密钥时把它写进私有文件，返回路径代替命令行里的 JSON；
    * pluginDir：Cosyee 生成的 Claude 插件目录（内置浏览器的 skill）
    */
@@ -424,6 +427,7 @@ export function buildArgs(
     delegatePrompt?: string;
     globalPrompt?: string;
     cavemanPrompt?: string;
+    peerPrompt?: string;
     settingsFile?: (settings: Record<string, unknown>) => string;
     pluginDir?: string | null;
   } = {},
@@ -449,7 +453,7 @@ export function buildArgs(
     '--model', config.model,
     '--effort', config.effort,
     // 每次启动都要带：--resume 不会沿用上次进程的追加提示词
-    '--append-system-prompt', [PATH_PROMPT, modePrompt, prompt, opts.globalPrompt, opts.cavemanPrompt].filter(Boolean).join(' '),
+    '--append-system-prompt', [PATH_PROMPT, modePrompt, prompt, opts.globalPrompt, opts.cavemanPrompt, opts.peerPrompt].filter(Boolean).join(' '),
   ];
   if (opts.pluginDir) args.push('--plugin-dir', opts.pluginDir);
   if (opts.delegate) args.push('--mcp-config', JSON.stringify({ mcpServers: { [MCP_SERVER]: { type: 'sdk', name: MCP_SERVER } } }));
@@ -495,7 +499,7 @@ export class Runner {
    * 由 command_lifecycle 驱动：started / completed / cancelled / discarded / refused 都会移出。
    * 空闲时发的开轮消息不在内（cosyee_user 在 send 时就发了）。
    */
-  private queue: QueueItem[] = [];
+  private queue: Array<QueueItem & { source?: CosyeeUserEvent['source'] }> = [];
   private interrupting = false;
   /** rewind_conversation 在途：它带来的中断 result 当作本轮结束（不等排队消息续轮） */
   private rewinding = false;
@@ -561,6 +565,7 @@ export class Runner {
     this.extraEnv = init.extraEnv;
     this.rtkBin = init.rtkBin;
     this.cavemanPrompt = init.cavemanPrompt;
+    this.peerPrompt = init.peerPrompt;
     this.expandText = init.expandText;
     this.agentDefaults = init.agentDefaults;
     this.delegateJobs = init.delegateJobs;
@@ -646,6 +651,8 @@ export class Runner {
   private readonly extraEnv?: () => Record<string, string>;
   private readonly rtkBin?: () => string | null;
   private readonly cavemanPrompt?: () => string;
+  private readonly peerPrompt?: () => string;
+  private _startPeerPrompt: string | null = null;
   private initArgs: { isNew: boolean; flagSettings?: () => Record<string, unknown>; pluginDir?: () => string | null };
   /** API / Kiro 账号这次启动用的私有 settings 文件（含密钥），进程退出后删掉 */
   private settingsFile: string | null = null;
@@ -745,9 +752,11 @@ export class Runner {
           createdAt: item.at,
           state: 'held',
           heldReason: 'restart',
+          ...(item.source ? { source: item.source } : {}),
         });
-        const heldItem: QueueItem = { ...item, held: 'restart' };
-        reclaimed.push(heldItem);
+        const heldItem: QueueItem & { source?: CosyeeUserEvent['source'] } = { ...item, held: 'restart' };
+        const { source: _source, ...publicHeldItem } = heldItem;
+        reclaimed.push(publicHeldItem);
         nextQueue.push(heldItem);
         const pending = this.pendingWrites.get(item.id);
         if (pending) {
@@ -781,6 +790,11 @@ export class Runner {
   /** 本进程最近一次启动时使用的工具 / 子代理快照 id */
   get startProfileId(): string | null {
     return this._startProfileId;
+  }
+
+  /** 本进程最近一次启动时注入的跨机系统提示（未启动为 null，非跨机会话为空串） */
+  get startPeerPrompt(): string | null {
+    return this._startPeerPrompt;
   }
 
   /** 本进程启动时的工具 / 子代理与全局注入快照（未启动为 null） */
@@ -822,6 +836,7 @@ export class Runner {
       { key: 'deny', read: () => JSON.stringify([...new Set(this.desiredBaseDeny)].sort()) },
       { key: 'globalMain', read: () => readGlobalInjection('main') },
       { key: 'caveman', read: () => this.cavemanPrompt?.() ?? '' },
+      { key: 'peerPrompt', read: () => this.peerPrompt?.() ?? '' },
     ];
   }
 
@@ -1161,6 +1176,7 @@ export class Runner {
     const startDelegatePrompt = this.currentDelegatePrompt(startMode);
     const startGlobalPrompt = readGlobalInjection('main');
     const startCavemanPrompt = this.cavemanPrompt?.() ?? '';
+    const startPeerPrompt = this.peerPrompt?.() ?? '';
     const { agents: startAgents } = splitBaseDeny(baseDeny);
     this.startBaseDeny = [...baseDeny];
     this.startMode = startMode;
@@ -1207,6 +1223,7 @@ export class Runner {
       delegatePrompt: startDelegatePrompt,
       globalPrompt: flattenForCmd(startGlobalPrompt),
       cavemanPrompt: flattenForCmd(startCavemanPrompt),
+      peerPrompt: flattenForCmd(startPeerPrompt),
       settingsFile,
       pluginDir,
     });
@@ -1224,6 +1241,7 @@ export class Runner {
     this.proc = proc;
     this._startProfileId = startProfileId;
     this._profileId = startProfileId;
+    this._startPeerPrompt = startPeerPrompt;
     this.closed = false;
     this.intentional = false;
     // 之后重启一律用 --resume
@@ -1296,7 +1314,14 @@ export class Runner {
    * id：消息 uuid（写进 stdin 的 uuid，lifecycle / 回显 / transcript 的关联键），没传则生成一个。
    * mode：运行中的排队方式，next=steering（并入当前轮），later=follow-up（本轮结束后另开一轮），缺省 next；空闲时忽略。
    */
-  send(text: string, config: SessionConfig, id?: string, mode?: QueueMode, origin?: CosyeeUserEvent['origin']): void {
+  send(
+    text: string,
+    config: SessionConfig,
+    id?: string,
+    mode?: QueueMode,
+    origin?: CosyeeUserEvent['origin'],
+    source?: CosyeeUserEvent['source'],
+  ): void {
     validateConfig(config);
     if (this._holdForRestart && !origin) {
       const uuid = id || randomUUID();
@@ -1309,8 +1334,9 @@ export class Runner {
         createdAt: at,
         state: 'held',
         heldReason: 'restart',
+        ...(source ? { source } : {}),
       });
-      this.upsertQueueItem({ id: uuid, text, mode: m, at, held: 'restart' });
+      this.upsertQueueItem({ id: uuid, text, mode: m, at, held: 'restart', ...(source ? { source } : {}) });
       return;
     }
     this.clearIdle();
@@ -1346,10 +1372,11 @@ export class Runner {
           mode: m,
           createdAt: at,
           state: 'pending',
+          ...(source ? { source } : {}),
         });
         this.stdinQueued.add(uuid);
       }
-      this.upsertQueueItem({ id: uuid, text, mode: m, at });
+      this.upsertQueueItem({ id: uuid, text, mode: m, at, ...(source ? { source } : {}) });
       this.queueWrite(wire, config, uuid, m);
       return;
     }
@@ -1361,6 +1388,7 @@ export class Runner {
       id: uuid,
       mode: 'start',
       ...(origin ? { origin } : {}),
+      ...(source ? { source } : {}),
     };
     this.pushEvent(ev);
     this.queueWrite(wire, config, uuid);
@@ -1489,10 +1517,10 @@ export class Runner {
 
   /** 排队列表（拷贝）：订阅时补发快照用 */
   queueItems(): QueueItem[] {
-    return this.queue.map((q) => ({ ...q }));
+    return this.queue.map(({ source: _source, ...q }) => q);
   }
 
-  private setQueue(items: QueueItem[]): void {
+  private setQueue(items: Array<QueueItem & { source?: CosyeeUserEvent['source'] }>): void {
     if (items.length === 0 && this.queue.length === 0) return;
     this.queue = items;
     this.hooks.onQueue?.(this.queueItems());
@@ -1500,7 +1528,7 @@ export class Runner {
   }
 
   /** 按 id 去重插入或更新一条内存队列项 */
-  private upsertQueueItem(item: QueueItem): void {
+  private upsertQueueItem(item: QueueItem & { source?: CosyeeUserEvent['source'] }): void {
     const idx = this.queue.findIndex((q) => q.id === item.id);
     if (idx >= 0) {
       const next = this.queue.slice();
@@ -1512,7 +1540,7 @@ export class Runner {
   }
 
   /** 把一条消息移出排队列表（已开始 / 已完成 / 被取消 / 被拒绝）；返回被移出的记录 */
-  private takeQueued(id: string): QueueItem | undefined {
+  private takeQueued(id: string): (QueueItem & { source?: CosyeeUserEvent['source'] }) | undefined {
     const i = this.queue.findIndex((q) => q.id === id);
     if (i < 0) return undefined;
     const item = this.queue[i]!;
@@ -1539,7 +1567,14 @@ export class Runner {
       this.clearIdle();
       this.setStatus('running');
     }
-    const ev: CosyeeUserEvent = { type: 'cosyee_user', text: item.text, at: Date.now(), id: item.id, mode: item.mode };
+    const ev: CosyeeUserEvent = {
+      type: 'cosyee_user',
+      text: item.text,
+      at: Date.now(),
+      id: item.id,
+      mode: item.mode,
+      ...(item.source ? { source: item.source } : {}),
+    };
     this.pushEvent(ev);
   }
 

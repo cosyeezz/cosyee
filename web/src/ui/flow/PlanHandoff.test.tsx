@@ -128,7 +128,7 @@ describe('原会话计划块行尾链接与 tool 定位', () => {
     endedAt: 2,
   };
 
-  it('ExitPlanMode 匹配 planHandoffs 时显示执行会话标题、状态点与打开按钮，且带 data-tool-use-id', () => {
+  it('ExitPlanMode 匹配 planHandoffs 时，回合收起状态下也在正文显示执行会话标题、状态点与打开按钮', () => {
     const onJumpSession = vi.fn();
     const execSession = mkSession('exec-1', '执行重构', 'waiting');
     const el = mount(
@@ -138,23 +138,37 @@ describe('原会话计划块行尾链接与 tool 定位', () => {
           planHandoffs: [{ toolUseId: 'toolu_exit_1', to: 'exec-1' }],
           findSession: (id) => (id === 'exec-1' ? execSession : undefined),
           onJumpSession,
-          focusTool: { id: 'toolu_exit_1', seq: 1 },
         }}
       >
         <TurnView turn={planTurn} />
       </FlowMetaContext.Provider>,
     );
 
-    // focusTool 自动展开 TurnView，tool 行挂载并带 data-tool-use-id
-    const toolEl = el.querySelector<HTMLElement>('.cz-flow__tool[data-tool-use-id="toolu_exit_1"]');
-    expect(toolEl).not.toBeNull();
-    expect(toolEl!.textContent).toContain('已在新会话执行 →');
-    expect(toolEl!.textContent).toContain('执行重构');
-    expect(toolEl!.querySelector('.cz-flow__plan-dot--waiting')).not.toBeNull();
+    // 未展开：展开区没挂载，提醒仍在
+    expect(el.querySelector('.cz-flow__steps')).toBeNull();
+    const note = el.querySelector<HTMLElement>('.cz-flow__turn > .cz-flow__plan-handoff');
+    expect(note).not.toBeNull();
+    expect(note!.textContent).toContain('已在新会话执行 →');
+    expect(note!.textContent).toContain('执行重构');
+    expect(note!.querySelector('.cz-flow__plan-dot--waiting')).not.toBeNull();
 
-    const openBtn = toolEl!.querySelector<HTMLButtonElement>('.cz-flow__plan-open')!;
+    const openBtn = note!.querySelector<HTMLButtonElement>('.cz-flow__plan-open')!;
     act(() => openBtn.click());
     expect(onJumpSession).toHaveBeenCalledWith('exec-1');
+  });
+
+  it('展开后工具行带 data-tool-use-id，提醒不在工具行里重复', () => {
+    const el = mount(
+      <FlowMetaContext.Provider
+        value={{ ...baseMeta, planHandoffs: [{ toolUseId: 'toolu_exit_1', to: 'exec-1' }], focusTool: { id: 'toolu_exit_1', seq: 1 } }}
+      >
+        <TurnView turn={planTurn} />
+      </FlowMetaContext.Provider>,
+    );
+    const toolEl = el.querySelector<HTMLElement>('.cz-flow__tool[data-tool-use-id="toolu_exit_1"]');
+    expect(toolEl).not.toBeNull();
+    expect(toolEl!.querySelector('.cz-flow__plan-handoff')).toBeNull();
+    expect(el.querySelectorAll('.cz-flow__plan-handoff')).toHaveLength(1);
   });
 
   it('转交后原会话的计划工具结果是中断错误，但不按失败显示', () => {

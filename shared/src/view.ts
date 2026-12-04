@@ -124,6 +124,8 @@ export interface Turn {
    * rewind 的目标 id。旧数据可能没有。
    */
   userId?: string;
+  /** 这条用户消息来自跨机协同的远端 agent 委派（实时由 cosyee_user.source='peer' 标记，历史由协同库 msg_id 标记） */
+  fromPeer?: boolean;
   /** 这条用户消息是 steering（并入上一轮执行的插话）。CLI 的 rewind 选择列表不含它们 */
   steer?: boolean;
   /**

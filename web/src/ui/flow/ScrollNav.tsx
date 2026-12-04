@@ -18,6 +18,12 @@ export interface ScrollNavProps {
   scrollRef: RefObject<HTMLElement>;
   /** 滚到底并恢复自动贴底（useStickToBottom 提供） */
   onJumpBottom: (behavior?: ScrollBehavior) => void;
+  /** 分页：是否还有更早的历史未加载 */
+  hasMore?: boolean;
+  /** 分页：向上加载更早一轮（返回是否成功加载） */
+  onLoadOlder?: () => Promise<boolean>;
+  /** 分页：一次性加载全部更早历史（双击回到顶部用） */
+  onLoadAllOlder?: () => Promise<boolean>;
 }
 
 const LABEL: Record<NavDirection, { single: string; double: string }> = {
@@ -31,13 +37,21 @@ function scrollToTop(sc: HTMLElement, top: number) {
   else sc.scrollTop = top;
 }
 
-export function ScrollNav({ scrollRef, onJumpBottom }: ScrollNavProps) {
+export function ScrollNav({ scrollRef, onJumpBottom, hasMore = false, onLoadOlder, onLoadAllOlder }: ScrollNavProps) {
   const [shown, setShown] = useState<NavDirection | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hovered = useRef(false);
   const lastTop = useRef(0);
   const jumpRef = useRef(onJumpBottom);
   jumpRef.current = onJumpBottom;
+  const hasMoreRef = useRef(hasMore);
+  hasMoreRef.current = hasMore;
+  const loadOlderRef = useRef(onLoadOlder);
+  loadOlderRef.current = onLoadOlder;
+  const loadAllRef = useRef(onLoadAllOlder);
+  loadAllRef.current = onLoadAllOlder;
+  const navBusyRef = useRef(false);
+  const pendingRafRef = useRef<number | null>(null);
 
   const armFade = useCallback(() => {
     if (timer.current !== null) clearTimeout(timer.current);
@@ -58,7 +72,8 @@ export function ScrollNav({ scrollRef, onJumpBottom }: ScrollNavProps) {
       const delta = top - lastTop.current;
       if (Math.abs(delta) < 1) return;
       lastTop.current = top;
-      const next = navVisible(delta < 0 ? 'up' : 'down', top, sc.scrollHeight - sc.clientHeight);
+      const dir: NavDirection = delta < 0 ? 'up' : 'down';
+      const next = dir === 'up' && hasMoreRef.current ? 'up' : navVisible(dir, top, sc.scrollHeight - sc.clientHeight);
       setShown(next);
       if (next) armFade();
     };
@@ -70,19 +85,81 @@ export function ScrollNav({ scrollRef, onJumpBottom }: ScrollNavProps) {
   }, [scrollRef, armFade]);
 
   const dispatchers = useMemo(() => {
+    const scheduleAfterRender = (fn: () => void) => {
+      if (pendingRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(pendingRafRef.current);
+        pendingRafRef.current = null;
+      }
+      if (typeof requestAnimationFrame === 'function') {
+        pendingRafRef.current = requestAnimationFrame(() => {
+          pendingRafRef.current = null;
+          fn();
+        });
+      } else {
+        fn();
+      }
+    };
     const go = (dir: NavDirection, double: boolean) => {
       const sc = scrollRef.current;
       if (!sc) return;
       const behavior = scrollBehavior();
       const max = sc.scrollHeight - sc.clientHeight;
       if (double) {
-        if (dir === 'down') jumpRef.current(behavior);
-        else scrollToTop(sc, 0);
+        if (dir === 'down') {
+          jumpRef.current(behavior);
+          return;
+        }
+        if (hasMoreRef.current && loadAllRef.current) {
+          if (navBusyRef.current) return;
+          navBusyRef.current = true;
+          void loadAllRef.current().then(
+            () => {
+              navBusyRef.current = false;
+              scheduleAfterRender(() => {
+                const cur = scrollRef.current;
+                if (cur) scrollToTop(cur, 0);
+              });
+            },
+            () => {
+              navBusyRef.current = false;
+            },
+          );
+          return;
+        }
+        scrollToTop(sc, 0);
         return;
       }
       const { top, edge } = pickTarget(collectPoints(sc), sc.scrollTop, max, dir);
-      if (edge && dir === 'down') jumpRef.current(behavior);
-      else scrollToTop(sc, top);
+      if (edge && dir === 'down') {
+        jumpRef.current(behavior);
+        return;
+      }
+      if (edge && dir === 'up' && hasMoreRef.current && loadOlderRef.current) {
+        if (navBusyRef.current) return;
+        navBusyRef.current = true;
+        void loadOlderRef.current().then(
+          (ok) => {
+            navBusyRef.current = false;
+            if (!ok) {
+              const cur = scrollRef.current;
+              if (cur) scrollToTop(cur, 0);
+              return;
+            }
+            scheduleAfterRender(() => {
+              const cur = scrollRef.current;
+              if (!cur) return;
+              const nextMax = cur.scrollHeight - cur.clientHeight;
+              const next = pickTarget(collectPoints(cur), cur.scrollTop, nextMax, 'up');
+              scrollToTop(cur, next.top);
+            });
+          },
+          () => {
+            navBusyRef.current = false;
+          },
+        );
+        return;
+      }
+      scrollToTop(sc, top);
     };
     return {
       up: createClickDispatcher({ onSingle: () => go('up', false), onDouble: () => go('up', true) }),
@@ -93,6 +170,10 @@ export function ScrollNav({ scrollRef, onJumpBottom }: ScrollNavProps) {
     () => () => {
       dispatchers.up.cancel();
       dispatchers.down.cancel();
+      if (pendingRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(pendingRafRef.current);
+        pendingRafRef.current = null;
+      }
     },
     [dispatchers],
   );

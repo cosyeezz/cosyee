@@ -176,6 +176,15 @@ describe('Sessions', () => {
     expect(p2.entries?.map((e) => e.uuid)).toEqual(['u1', 'a1']);
     expect(p2.range?.startTurn).toBe(0);
     expect(p2.meta).toBeUndefined();
+
+    // 按轮分页（turns=1 与 turns='all'）
+    const t1 = await sessions.historyVersioned(PAGED, CWD, null, { turns: 1 });
+    expect(t1.hasMore).toBe(true);
+    expect(t1.entries?.map((e) => e.uuid)).toEqual(['u2', 'a2']);
+    const tAll = await sessions.historyVersioned(PAGED, CWD, t1.version, { turns: 'all', before: t1.range!.startLine });
+    expect(tAll.unchanged).toBeUndefined();
+    expect(tAll.hasMore).toBe(false);
+    expect(tAll.entries?.map((e) => e.uuid)).toEqual(['u1', 'a1']);
   });
 
   it('subagent：按 meta.json 的 toolUseId 找到记录', async () => {

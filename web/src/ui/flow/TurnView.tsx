@@ -5,13 +5,14 @@
 //   结束 → 完成 / 中断 / 出错图标 + 「已完成 · 14:32 · 共 N 步 · 用时 18 秒」。
 // 整行可点击展开；展开后状态行吸顶，点击吸顶的行收起并滚回原位。工具行只在展开区出现。
 // 状态行下方只放交付：执行中不显示任何正文（过程全部在状态行与展开区里），回合结束才出现最终答复（见 getLiveText）。
-import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import type { Turn } from '@cosyee/shared';
 import { AnswerActions } from './AnswerActions';
 import type { InlineDivider } from './dividers';
 import { FlowDivider } from './FlowDivider';
 import { Markdown } from './Markdown';
 import { NeuralIcon } from './NeuralIcon';
+import { PlanHandoffNote, turnPlanHandoffs } from './PlanHandoffNote';
 import { DoneIcon, ErrorIcon, OrbitIcon, StoppedIcon, WaitingIcon } from './StatusIcons';
 import { StepView } from './Steps';
 import { useFlowMeta } from './flowContext';
@@ -131,7 +132,8 @@ const NO_DIVIDERS: readonly InlineDivider[] = [];
 
 export const TurnView = memo(function TurnView({ turn, dividers = NO_DIVIDERS, onForkAfter }: TurnViewProps) {
   const [expanded, setExpanded] = useState(false);
-  const { focusTool } = useFlowMeta();
+  const { focusTool, planHandoffs } = useFlowMeta();
+  const handoffs = useMemo(() => turnPlanHandoffs(turn, planHandoffs), [turn, planHandoffs]);
   const rootRef = useRef<HTMLDivElement>(null);
   const rowRef = useRef<HTMLElement>(null);
   const active = isTurnActive(turn);
@@ -188,6 +190,10 @@ export const TurnView = memo(function TurnView({ turn, dividers = NO_DIVIDERS, o
       ) : (
         dividers.map((d) => (d.item.kind === 'compact' ? null : <FlowDivider key={d.item.key} item={d.item} />))
       )}
+
+      {handoffs.map((h) => (
+        <PlanHandoffNote key={h.toolUseId} to={h.to} />
+      ))}
 
       {delivered && <Markdown text={delivered} className="cz-flow__answer" />}
       {delivered && !active && <AnswerActions turnId={turn.id} text={delivered} onFork={onForkAfter} />}

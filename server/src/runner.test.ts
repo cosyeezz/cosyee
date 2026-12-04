@@ -882,6 +882,33 @@ describe('排队消息（steering / follow-up / 撤回 / 立即发送 / 回退�
     expect(users(log.events)).toHaveLength(2);
   });
 
+  it('source:system 在空闲开轮与运行中排队开始执行时都会带入 cosyee_user，普通用户消息不带', async () => {
+    const { r, log } = make();
+    // 1. 空闲开轮带 source: 'system'
+    r.send('【自动重试】继续', cfg, U1, undefined, undefined, 'system');
+    await flush();
+    expect(users(log.events)[0]).toMatchObject({ type: 'cosyee_user', text: '【自动重试】继续', id: U1, mode: 'start', source: 'system' });
+
+    // 2. 运行中排队：一条普通用户消息、一条 system 消息
+    r.handleMessage(init);
+    r.send('用户补充', cfg, U2, 'next');
+    r.send('系统通知', cfg, U3, 'later', undefined, 'system');
+    expect(r.queueItems().map((q) => q.id)).toEqual([U2, U3]);
+    expect(r.queueItems().every((q) => !('source' in q))).toBe(true);
+
+    // steering 回显触发：普通用户消息不带 source
+    r.handleMessage(echo(U2, '用户补充'));
+    const u2Ev = users(log.events).find((e) => e.id === U2)!;
+    expect(u2Ev).toMatchObject({ type: 'cosyee_user', text: '用户补充', id: U2, mode: 'next' });
+    expect('source' in u2Ev).toBe(false);
+
+    // follow-up started 触发：system 排队消息带 source: 'system'
+    r.handleMessage(result);
+    r.handleMessage(life(U3, 'started'));
+    const u3Ev = users(log.events).find((e) => e.id === U3)!;
+    expect(u3Ev).toMatchObject({ type: 'cosyee_user', text: '系统通知', id: U3, mode: 'later', source: 'system' });
+  });
+
   it('D 撤回：cancel_async_message 成功返回原文，队列移除，随后 result 直接 idle', async () => {
     const [u1, u2] = sentUuids('queue-d') as [string, string];
     const { r, log, writes } = make();
@@ -1317,6 +1344,16 @@ describe('delegate（cosyee MCP）', () => {
 
     const full = buildArgs('sid', true, cfg, {}, { cavemanPrompt: cavemanPrompt('full') });
     expect(full[full.indexOf('--append-system-prompt') + 1]).toBe(`${PATH_PROMPT} ${MODE_PROMPT} ${cavemanPrompt('full')}`);
+  });
+
+  it('buildArgs 拼接 peerPrompt：空串不追加，非空追加在 --append-system-prompt 末尾', () => {
+    const cfg = { model: 'sonnet', effort: 'medium' } as const;
+    const off = buildArgs('sid', true, cfg, {}, { peerPrompt: '' });
+    expect(off[off.indexOf('--append-system-prompt') + 1]).toBe(`${PATH_PROMPT} ${MODE_PROMPT}`);
+
+    const peerText = '本会话的消息来自 mac-a 上的 agent 委派，不是本机用户直接输入；你每一轮的最后一条回复会自动作为结果送回对方，请在结尾给出完整结论。';
+    const on = buildArgs('sid', true, cfg, {}, { globalPrompt: 'GLOB', cavemanPrompt: 'CAVE', peerPrompt: peerText });
+    expect(on[on.indexOf('--append-system-prompt') + 1]).toBe(`${PATH_PROMPT} ${MODE_PROMPT} GLOB CAVE ${peerText}`);
   });
 
   it('global.md 改动后 resetPending 为真，markInputsChanged 更新 liveChangedAt', async () => {

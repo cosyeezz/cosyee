@@ -6,6 +6,7 @@ import type { ReplyMap, ReplySource, SessionMeta, StopInfo, Turn } from '@cosyee
 import type { QuoteReply } from '../../core/quote';
 import { canAnimate } from '../motion/reduced';
 import { buildDividers, placeDividers, type InlineDivider } from './dividers';
+import { useFlowMeta } from './flowContext';
 import { FlowDivider } from './FlowDivider';
 import { compactTurnLabel, isActiveCompactTurn, isHiddenTurn, shouldShowStop } from './format';
 import { groupSteered, type TurnGroup } from './mergeSteer';
@@ -55,8 +56,10 @@ export interface ConversationViewProps {
   hasMore?: boolean;
   /** 分页：正在向上加载更早一页 */
   loadingMore?: boolean;
-  /** 分页：触发向上加载更早一页 */
-  onLoadMore?: () => void;
+  /** 分页：触发向上加载更早一轮 */
+  onLoadMore?: () => void | Promise<boolean>;
+  /** 分页：一次性加载全部更早历史（ScrollNav 双击回到顶部用） */
+  onLoadAllMore?: () => void | Promise<boolean>;
   /** 分页：已加载第一轮在全量里的 0-based 轮次下标 */
   turnOffset?: number;
   /** 反向跳到引用原文时，若原文尚未加载则按需向上加载到包含该原文为止 */
@@ -67,6 +70,10 @@ export interface ConversationViewProps {
 const REVEAL_STEP = 60;
 const REVEAL_MAX = 12;
 const REVEAL_BLOCKS = ':scope > .cz-flow__item > .cz-flow__user, :scope > .cz-flow__item > .cz-flow__turn > *';
+/** 首屏内容不足以产生滚动时的余量（px）：scrollHeight <= clientHeight + FILL_SLACK 时继续往上补一轮 */
+const FILL_SLACK = 48;
+/** 向上滚到距离顶部多近时自动加载上一轮（px） */
+const TOP_LOAD_MARGIN = 200;
 
 function revealVisible(scroll: HTMLElement, column: HTMLElement) {
   // 先贴到底（useStickToBottom 也会做，但它在 useEffect 里，晚于这里），再挑出视口里的块
@@ -116,6 +123,7 @@ const TurnItem = memo(function TurnItem({
   replies?: ReplyMap;
   onJumpSource?: (source: ReplySource) => void;
 }) {
+  const flowMeta = useFlowMeta();
   const { parts, turn } = group;
   const compacting = isActiveCompactTurn(turn);
   const isRestartInterrupted = stop?.kind === 'interrupted';
@@ -157,6 +165,7 @@ const TurnItem = memo(function TurnItem({
             isFirstTurn={p.id === firstId}
             replySources={replies?.[p.userId ?? p.id]}
             onJumpSource={onJumpSource}
+            peer={p.fromPeer ? (flowMeta.peer ? { machine: flowMeta.peer.machine, title: flowMeta.peer.title } : { machine: '其它机器' }) : undefined}
           />
         ),
       )}
@@ -186,6 +195,7 @@ export function ConversationView({
   hasMore = false,
   loadingMore = false,
   onLoadMore,
+  onLoadAllMore,
   turnOffset = 0,
   onEnsureSource,
 }: ConversationViewProps) {
@@ -229,16 +239,28 @@ export function ConversationView({
   const { pinToBottom, followIfStuck, pauseStick } = useStickToBottom(scrollRef, contentRef);
 
   // 向上 prepend 更早历史时保持视口位置不跳：记录加载前首轮 id 与 scrollHeight/scrollTop，新轮挂载后绘制前同步补偿高度差
-  const prependSnapRef = useRef<{ firstId: string; scrollHeight: number; scrollTop: number } | null>(null);
+  const prependSnapRef = useRef<{ firstId: string; scrollHeight: number; scrollTop: number; keepStick?: boolean } | null>(null);
   const onLoadMoreRef = useRef(onLoadMore);
   onLoadMoreRef.current = onLoadMore;
+  const onLoadAllMoreRef = useRef(onLoadAllMore);
+  onLoadAllMoreRef.current = onLoadAllMore;
+  const loadingMoreRef = useRef(loadingMore);
+  loadingMoreRef.current = loadingMore;
+  const loadGuardRef = useRef(false);
+  const autoFillFailedFirstIdRef = useRef<string | null>(null);
   const firstLoadedId = allTurns[0]?.id ?? '';
   const firstLoadedIdRef = useRef(firstLoadedId);
   firstLoadedIdRef.current = firstLoadedId;
 
-  const triggerLoadMore = useCallback(() => {
+  useEffect(() => {
+    autoFillFailedFirstIdRef.current = null;
+    loadGuardRef.current = false;
+  }, [sessionKey]);
+
+  const triggerLoadMore = useCallback((opts?: { keepStick?: boolean }): Promise<boolean> => {
     const fn = onLoadMoreRef.current;
-    if (!fn) return;
+    if (!fn || loadGuardRef.current || loadingMoreRef.current) return Promise.resolve(false);
+    loadGuardRef.current = true;
     const sc = scrollRef.current;
     pauseStick();
     if (sc && !prependSnapRef.current) {
@@ -246,49 +268,106 @@ export function ConversationView({
         firstId: firstLoadedIdRef.current,
         scrollHeight: sc.scrollHeight,
         scrollTop: sc.scrollTop,
+        keepStick: opts?.keepStick,
       };
     }
-    fn();
+    return Promise.resolve(fn()).then(
+      (ok) => {
+        loadGuardRef.current = false;
+        return ok !== false;
+      },
+      () => {
+        loadGuardRef.current = false;
+        return false;
+      },
+    );
   }, [pauseStick]);
 
-  // 顶部哨兵：滚到顶部附近自动加载上一页；挂载后延后一帧启用，避免初始滚底前误触发
+  const triggerLoadAllMore = useCallback((): Promise<boolean> => {
+    const fn = onLoadAllMoreRef.current;
+    if (!fn) return Promise.resolve(false);
+    pauseStick();
+    prependSnapRef.current = null;
+    return Promise.resolve(fn()).then(
+      (ok) => ok !== false,
+      () => false,
+    );
+  }, [pauseStick]);
+
+  // 首屏补满一屏：内容高度不足以产生滚动时继续往上每次加载一轮，直到满一屏或没有更多
   useEffect(() => {
-    if (!hasMore || !onLoadMore || typeof IntersectionObserver === 'undefined') return;
+    if (!hasMore || loadingMore || !onLoadMore) return;
+    if (autoFillFailedFirstIdRef.current === firstLoadedId) return;
+    const sc = scrollRef.current;
+    if (!sc || sc.clientHeight <= 0) return;
+    if (sc.scrollHeight <= sc.clientHeight + FILL_SLACK) {
+      void triggerLoadMore({ keepStick: true }).then((ok) => {
+        if (!ok) autoFillFailedFirstIdRef.current = firstLoadedIdRef.current;
+      });
+    }
+  }, [hasMore, loadingMore, onLoadMore, firstLoadedId, allTurns.length, triggerLoadMore]);
+
+  // 顶部哨兵 + 向上滚到顶部附近自动加载上一轮：
+  // 不做延后一帧的 armed 拦截，避免首屏内容不足或哨兵初始可见时错过触发；
+  // 满屏且停在底部时不通过哨兵多加载（用户向上滚时由 scroll 监听接管）。
+  useEffect(() => {
+    if (!hasMore || loadingMore || !onLoadMore) return;
     const sc = scrollRef.current;
     const el = sentinelRef.current;
     if (!sc || !el) return;
-    let armed = false;
-    const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(() => { armed = true; }) : 0;
-    if (!raf) armed = true;
-    const io = new IntersectionObserver(
-      (entries) => {
-        if (!armed) return;
-        if (entries.some((e) => e.isIntersecting)) triggerLoadMore();
-      },
-      { root: sc, rootMargin: '200px 0px 0px 0px' },
-    );
-    io.observe(el);
-    return () => {
-      if (raf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf);
-      io.disconnect();
+
+    const isAtBottomOfFullScreen = () =>
+      sc.clientHeight > 0 &&
+      sc.scrollHeight > sc.clientHeight + FILL_SLACK &&
+      sc.scrollHeight - sc.scrollTop - sc.clientHeight < 40;
+
+    let lastTop = sc.scrollTop;
+    const onScroll = () => {
+      const top = sc.scrollTop;
+      const movingUp = top < lastTop;
+      lastTop = top;
+      if (movingUp && top <= TOP_LOAD_MARGIN) {
+        void triggerLoadMore();
+      }
     };
-  }, [hasMore, onLoadMore, triggerLoadMore]);
+    sc.addEventListener('scroll', onScroll, { passive: true });
+
+    let io: IntersectionObserver | null = null;
+    if (typeof IntersectionObserver !== 'undefined') {
+      io = new IntersectionObserver(
+        (entries) => {
+          if (!entries.some((e) => e.isIntersecting)) return;
+          if (isAtBottomOfFullScreen()) return;
+          void triggerLoadMore();
+        },
+        { root: sc, rootMargin: `${TOP_LOAD_MARGIN}px 0px 0px 0px` },
+      );
+      io.observe(el);
+    }
+    return () => {
+      sc.removeEventListener('scroll', onScroll);
+      io?.disconnect();
+    };
+  }, [hasMore, loadingMore, onLoadMore, firstLoadedId, triggerLoadMore]);
 
   useLayoutEffect(() => {
     const snap = prependSnapRef.current;
     if (snap && firstLoadedId && firstLoadedId !== snap.firstId) {
       prependSnapRef.current = null;
+      loadGuardRef.current = false;
       const sc = scrollRef.current;
       if (sc) {
         const delta = sc.scrollHeight - snap.scrollHeight;
         if (delta > 0) sc.scrollTop = snap.scrollTop + delta;
+        if (snap.keepStick) pinToBottom('auto');
       }
       return;
     }
     if (!loadingMore && snap && firstLoadedId === snap.firstId) {
       prependSnapRef.current = null;
+      loadGuardRef.current = false;
     }
-  }, [firstLoadedId, loadingMore]);
+  }, [firstLoadedId, loadingMore, pinToBottom]);
 
   useLayoutEffect(() => {
     const sc = scrollRef.current;
@@ -401,15 +480,14 @@ export function ConversationView({
         {onReply && <SelectionToolbar scrollRef={scrollRef} resetKey={sessionKey} onReply={stableReply} />}
         <div className="cz-flow__column" ref={contentRef}>
           {hasMore && (
-            <div className="cz-flow__more" ref={sentinelRef}>
-              <button
-                type="button"
-                className="cz-flow__more-btn"
-                disabled={loadingMore}
-                onClick={triggerLoadMore}
-              >
-                {loadingMore ? '正在加载更早消息…' : '加载更早消息'}
-              </button>
+            <div
+              className={`cz-flow__more${loadingMore ? ' is-loading' : ''}`}
+              ref={sentinelRef}
+              aria-hidden={!loadingMore || undefined}
+              role={loadingMore ? 'progressbar' : undefined}
+              aria-label={loadingMore ? '正在加载更早历史' : undefined}
+            >
+              {loadingMore && <span className="cz-flow__more-bar" />}
             </div>
           )}
           {groups.map((g, i) => {
@@ -450,7 +528,13 @@ export function ConversationView({
           />
         </div>
       </div>
-      <ScrollNav scrollRef={scrollRef} onJumpBottom={pinToBottom} />
+      <ScrollNav
+        scrollRef={scrollRef}
+        onJumpBottom={pinToBottom}
+        hasMore={hasMore}
+        onLoadOlder={onLoadMore ? triggerLoadMore : undefined}
+        onLoadAllOlder={onLoadAllMore ? triggerLoadAllMore : undefined}
+      />
     </div>
   );
 }

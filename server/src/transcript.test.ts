@@ -379,6 +379,63 @@ describe('历史分页与活跃分支裁剪', () => {
     const combined = [...p3.entries, ...p2.entries, ...p1.entries].map((e) => e.uuid);
     expect(combined).toEqual(['u1', 'a1', 'u2', 'a2a', 'a2b', 'cb1', 'u3', 'a3']);
   });
+
+  it('按轮分页（turns=N / turns=all）：首屏只取最后一轮，末尾本地命令或压缩续接向前并入上一条真实提问', () => {
+    const autoContinue = 'The conversation was compacted at your request. Continue the task from the summary.';
+    const lines = [
+      user('u0-local', null, '<command-name>/model</command-name>', '2026-01-01T00:00:00Z'),
+      user('u1', 'u0-local', '第一问', '2026-01-01T00:00:10Z'),
+      asst('a1', 'u1', 'm1', '第一答', '2026-01-01T00:00:11Z'),
+      user('u2', 'a1', '第二问', '2026-01-01T00:01:00Z'),
+      asst('a2', 'u2', 'm2', '第二答', '2026-01-01T00:01:01Z'),
+      user('u3', 'a2', '第三问', '2026-01-01T00:02:00Z'),
+      asst('a3a', 'u3', 'm3a', '第三答前半', '2026-01-01T00:02:01Z'),
+      user('u3-compact', 'a3a', '<command-name>/compact</command-name>', '2026-01-01T00:02:10Z'),
+      j({
+        type: 'system',
+        subtype: 'compact_boundary',
+        uuid: 'cb1',
+        parentUuid: null,
+        logicalParentUuid: 'u3-compact',
+        timestamp: '2026-01-01T00:02:11Z',
+        compactMetadata: { trigger: 'manual', preTokens: 100000, postTokens: 15000, durationMs: 800 },
+      }),
+      j({ type: 'user', uuid: 'u3-sum', parentUuid: 'cb1', isCompactSummary: true, timestamp: '2026-01-01T00:02:12Z', message: { role: 'user', content: '摘要' } }),
+      user('u3-cont', 'u3-sum', autoContinue, '2026-01-01T00:02:13Z'),
+      asst('a3b', 'u3-cont', 'm3b', '第三答续接', '2026-01-01T00:02:14Z'),
+    ];
+
+    // 首屏 turns=1：末尾是 /compact + 摘要 + 续接，应向前扩到 u3（真实用户提问）
+    const p1 = filterHistoryPage(lines, { turns: 1 });
+    expect(p1.entries.map((e) => e.uuid)).toEqual(['u3', 'a3a', 'u3-compact', 'cb1', 'u3-sum', 'u3-cont', 'a3b']);
+    expect(p1.hasMore).toBe(true);
+    expect(p1.range.startLine).toBe(6);
+    expect(p1.range.startTurn).toBe(3);
+    expect(p1.range.totalTurns).toBe(6);
+    expect(p1.meta?.cache).toHaveLength(4);
+
+    // 向上取 1 轮：before=6，返回 u2 + a2
+    const p2 = filterHistoryPage(lines, { turns: 1, before: p1.range.startLine });
+    expect(p2.entries.map((e) => e.uuid)).toEqual(['u2', 'a2']);
+    expect(p2.hasMore).toBe(true);
+    expect(p2.range.startLine).toBe(4);
+    expect(p2.range.startTurn).toBe(2);
+    expect(p2.meta).toBeUndefined();
+
+    // 再向上取 1 轮：已到第一条真实用户提问，连同开头的本地命令 u0-local 一起返回且 hasMore=false
+    const p3 = filterHistoryPage(lines, { turns: 1, before: p2.range.startLine });
+    expect(p3.entries.map((e) => e.uuid)).toEqual(['u0-local', 'u1', 'a1']);
+    expect(p3.hasMore).toBe(false);
+    expect(p3.range.startLine).toBe(1);
+    expect(p3.range.startTurn).toBe(0);
+
+    // turns='all' + before=6：一次取回 u3 之前的全部条目
+    const rest = filterHistoryPage(lines, { turns: 'all', before: p1.range.startLine });
+    expect(rest.entries.map((e) => e.uuid)).toEqual(['u0-local', 'u1', 'a1', 'u2', 'a2']);
+    expect(rest.hasMore).toBe(false);
+    expect(rest.range.startTurn).toBe(0);
+    expect(rest.range.endTurn).toBe(3);
+  });
 });
 
 describe('DetailScan（会话详情统计）', () => {

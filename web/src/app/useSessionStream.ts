@@ -4,8 +4,8 @@
 import { startTransition, useCallback, useEffect, useRef, useState } from 'react';
 import type { AppliedSettings, ContextUsage, DelegateJobInfo, PendingPrompt, QueueItem, ReplyMap, RunStatus, ServerMsg, StopInfo, WaitingDetail } from '@cosyee/shared';
 import { api, socket } from '../core/api';
-import { dropHistory, getHistory, HISTORY_PAGE_LIMIT, putHistory } from '../core/historyCache';
-import { applyDelegates, applyEvent, applyReplay, applyStatus, batch, fromHistory, initState, prependHistory, type ConvState } from '../core/reducer';
+import { dropHistory, getHistory, HISTORY_PAGE_TURNS, putHistory } from '../core/historyCache';
+import { applyDelegates, applyEvent, applyReplay, applyStatus, batch, fromHistory, initState, prependHistory, type ConvState, type DelegateNoteAt } from '../core/reducer';
 
 export interface SessionView {
   id: string;
@@ -49,6 +49,8 @@ export interface SessionView {
   loadingMore: boolean;
   /** 已加载最早条目的 1-based 行号游标（用于 before 参数） */
   startLine: number;
+  /** 已加载历史页里的委派完成 / 停止通知：向上翻页时用来落定更早一页里调用、后来才完成的委派 */
+  delegateNotes: DelegateNoteAt[];
 }
 
 type SessionMsg = Extract<ServerMsg, { sessionId: string }>;
@@ -56,15 +58,34 @@ type SessionMsg = Extract<ServerMsg, { sessionId: string }>;
 /**
  * @param fresh 本页新建、还没有磁盘记录的会话：不拉历史，直接从空状态开始
  */
+/**
+ * 重连补拉到的最新一页从全量第 pageStart 轮开始；之前已向上翻到更早的轮次时，把 pageStart 之前的那些轮接回前面，
+ * 不让重连把已加载的历史（以及其中的子代理行）整体换成只有一页。对不上（历史被 rewind / 改写过）时返回 null，按整体替换处理。
+ */
+export function keepOlderTurns(prev: ConvState, next: ConvState, pageStart: number): ConvState | null {
+  const prevOffset = prev.turnOffset ?? 0;
+  const keepCount = pageStart - prevOffset;
+  if (keepCount <= 0 || keepCount > prev.turns.length) return null;
+  const keep = prev.turns.slice(0, keepCount);
+  if (keep[keep.length - 1]?.id !== `t${pageStart - 1}`) return null;
+  if (next.turns.length > 0 && next.turns[0]!.id !== `t${pageStart}`) return null;
+  const turns = [...keep, ...next.turns];
+  return prevOffset > 0
+    ? { turns, meta: next.meta, book: next.book, turnOffset: prevOffset }
+    : { turns, meta: next.meta, book: next.book };
+}
+
 export function useSessionStream(sessionId: string | null, cwd: string | null, fresh: boolean) {
   const [view, setView] = useState<SessionView | null>(null);
   const curRef = useRef<SessionView | null>(null);
   const loadOlderRef = useRef<() => Promise<boolean>>(async () => false);
+  const loadAllOlderRef = useRef<() => Promise<boolean>>(async () => false);
 
   useEffect(() => {
     if (!sessionId || !cwd) {
       curRef.current = null;
       loadOlderRef.current = async () => false;
+      loadAllOlderRef.current = async () => false;
       setView(null);
       return;
     }
@@ -74,7 +95,7 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
     let historyVersion: string | undefined;
     let olderInflight: Promise<boolean> | null = null;
     const cur: SessionView = {
-      id: sessionId, conv: initState(), status: null, applied: null, context: null, contextChecked: fresh, queue: [], prompts: [], delegates: [], delegatesKnown: false, waiting: null, stop: null, accountSwitch: null, replies: {}, loading: !fresh, hasMore: false, loadingMore: false, startLine: 0,
+      id: sessionId, conv: initState(), status: null, applied: null, context: null, contextChecked: fresh, queue: [], prompts: [], delegates: [], delegatesKnown: false, waiting: null, stop: null, accountSwitch: null, replies: {}, loading: !fresh, hasMore: false, loadingMore: false, startLine: 0, delegateNotes: [],
     };
     curRef.current = cur;
     const commit = () => { if (alive) setView({ ...cur }); };
@@ -186,22 +207,27 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
 
     const isRunning = () => cur.status === 'running' || cur.status === 'starting';
 
-    const loadOlder = (): Promise<boolean> => {
+    const fetchOlder = (turns: number | 'all'): Promise<boolean> => {
       if (!alive || !cur.hasMore || cur.startLine <= 1) return Promise.resolve(false);
       if (olderInflight) return olderInflight;
       const before = cur.startLine;
       cur.loadingMore = true;
       commit();
-      const job = api.history(sessionId, cwd, { limit: HISTORY_PAGE_LIMIT, before })
+      const job = api.history(sessionId, cwd, { turns, before })
         .then((r) => {
           if (!alive) return false;
           if (!r.entries) return false;
           const startTurn = r.range?.startTurn ?? 0;
-          cur.conv = prependHistory(cur.conv, r.entries, startTurn);
-          cur.hasMore = r.hasMore === true && (r.range?.startLine ?? 0) > 1 && (r.range?.startLine ?? 0) < before;
-          cur.startLine = r.range?.startLine ?? 0;
+          const olderNotes: DelegateNoteAt[] = [];
+          cur.conv = prependHistory(cur.conv, r.entries, startTurn, cur.delegateNotes, olderNotes, r.peerMsgIds);
+          cur.delegateNotes = [...olderNotes, ...cur.delegateNotes];
+          // 更早一页里的后台委派：通知可能早已被丢弃（只留最近的任务），再用服务端任务快照落定一遍
+          applyJobs();
+          const nextStartLine = r.range?.startLine ?? 0;
+          cur.hasMore = turns !== 'all' && r.hasMore === true && nextStartLine > 1 && nextStartLine < before;
+          cur.startLine = nextStartLine;
           if (historyVersion && !isRunning()) {
-            putHistory(cwd, sessionId, historyVersion, cur.conv, { hasMore: cur.hasMore, startLine: cur.startLine });
+            putHistory(cwd, sessionId, historyVersion, cur.conv, { hasMore: cur.hasMore, startLine: cur.startLine, delegateNotes: cur.delegateNotes });
           }
           return true;
         })
@@ -215,7 +241,18 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
       olderInflight = job;
       return job;
     };
+
+    const loadOlder = (): Promise<boolean> => fetchOlder(HISTORY_PAGE_TURNS);
+
+    const loadAllOlder = async (): Promise<boolean> => {
+      if (!alive) return false;
+      if (olderInflight) await olderInflight;
+      if (!alive) return false;
+      if (!cur.hasMore || cur.startLine <= 1) return true;
+      return fetchOlder('all');
+    };
     loadOlderRef.current = loadOlder;
+    loadAllOlderRef.current = loadAllOlder;
 
     /** 拉历史并重建会话流，期间到达的 event / replay / status 排队，载入后按顺序应用 */
     let loadSeq = 0;
@@ -224,7 +261,7 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
       const stale = () => !alive || seq !== loadSeq;
       const hit = getHistory(cwd, sessionId);
       let ok = false;
-      api.history(sessionId, cwd, { since: hit?.version, limit: HISTORY_PAGE_LIMIT })
+      api.history(sessionId, cwd, { since: hit?.version, turns: HISTORY_PAGE_TURNS })
         .then(async (r) => {
           if (stale()) return;
           if (r.replies) cur.replies = r.replies;
@@ -233,27 +270,43 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
             cur.conv = hit.conv;
             cur.hasMore = hit.hasMore;
             cur.startLine = hit.startLine;
+            cur.delegateNotes = hit.delegateNotes;
             historyVersion = r.version ?? hit.version;
             ok = true;
             return;
           }
           // 没变但进程在跑（缓存是按「已结束」构建的，最后一轮要保持未结束）：重新拉首页
-          if (!r.entries) r = await api.history(sessionId, cwd, { limit: HISTORY_PAGE_LIMIT });
+          if (!r.entries) r = await api.history(sessionId, cwd, { turns: HISTORY_PAGE_TURNS });
           if (stale()) return;
           if (r.replies) cur.replies = r.replies;
           if (!r.entries) throw new Error('历史记录为空');
           const running = isRunning();
-          cur.conv = fromHistory(r.entries, {
+          const notes: DelegateNoteAt[] = [];
+          const pageStart = r.range?.startTurn ?? 0;
+          const next = fromHistory(r.entries, {
             running,
-            turnOffset: r.range?.startTurn ?? 0,
+            turnOffset: pageStart,
             meta: r.meta,
+            notesOut: notes,
+            peerMsgIds: r.peerMsgIds,
           });
-          cur.hasMore = r.hasMore === true;
-          cur.startLine = r.range?.startLine ?? 0;
+          const nextStartLine = r.range?.startLine ?? 0;
+          const kept = quiet ? keepOlderTurns(cur.conv, next, pageStart) : null;
+          if (kept) {
+            // 重连补拉：只替换最新一页，之前向上翻过的更早轮次保留（翻页位置也保留）
+            cur.conv = kept;
+            const seenNote = new Set(notes.map((x) => `${x.n.toolUseId}:${x.at}`));
+            cur.delegateNotes = [...cur.delegateNotes.filter((x) => !seenNote.has(`${x.n.toolUseId}:${x.at}`)), ...notes];
+          } else {
+            cur.conv = next;
+            cur.delegateNotes = notes;
+            cur.hasMore = r.hasMore === true && nextStartLine > 1;
+            cur.startLine = nextStartLine;
+          }
           historyVersion = r.version;
           ok = true;
           if (r.version && !running) {
-            putHistory(cwd, sessionId, r.version, cur.conv, { hasMore: cur.hasMore, startLine: cur.startLine });
+            putHistory(cwd, sessionId, r.version, cur.conv, { hasMore: cur.hasMore, startLine: cur.startLine, delegateNotes: cur.delegateNotes });
           } else {
             dropHistory(cwd, sessionId);
           }
@@ -306,8 +359,11 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
     };
   }, [sessionId, cwd, fresh]);
 
-  /** 向上加载更早一页历史 */
+  /** 向上加载更早一轮历史 */
   const loadOlder = useCallback(() => loadOlderRef.current(), []);
+
+  /** 一次性向上加载全部剩余更早历史（用于回到顶部、rewind 列表） */
+  const loadAllOlder = useCallback(() => loadAllOlderRef.current(), []);
 
   /** 按需循环向上加载，直到满足条件或没有更早历史（用于按轮跳转、回复定位、rewind 列表） */
   const ensureLoaded = useCallback(async (predicate: (conv: ConvState) => boolean): Promise<boolean> => {
@@ -330,5 +386,5 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
     setView({ ...cur });
   }, []);
 
-  return { view, patch, loadOlder, ensureLoaded };
+  return { view, patch, loadOlder, loadAllOlder, ensureLoaded };
 }

@@ -68,6 +68,7 @@ interface HeldMessage {
   config: SessionConfig;
   mode: QueueMode;
   at: number;
+  source?: CosyeeUserEvent['source'];
 }
 
 /** 进行中的动态压缩流水线（按会话） */
@@ -1182,7 +1183,7 @@ export class Manager {
           try {
             for (; idx < restartHeld.length; idx++) {
               const m = restartHeld[idx]!;
-              this.sendToRunner(sid, r.cwd, m.text, config, { msgId: m.id, mode: m.mode });
+              this.sendToRunner(sid, r.cwd, m.text, config, { msgId: m.id, mode: m.mode, ...(m.source ? { source: m.source } : {}) });
             }
           } catch (e) {
             for (const m of restartHeld.slice(idx)) this.queueStore.upsert(sid, m);
@@ -1642,6 +1643,7 @@ export class Manager {
       isNew: params.isNew,
       msgId: params.msgId,
       mode: 'later',
+      source: 'peer',
     });
     if (peerChanged) this.changed(cwd);
   }
@@ -1708,6 +1710,14 @@ export class Manager {
     if (msg.id !== undefined) this.requireMsgId(msg.id); // 没带 id 的旧客户端：runner 自己生成
     const id = msg.sessionId;
     const cwd = normalizeDir(msg.cwd);
+    // 新会话指定了执行账号：先校验再固定；草稿已有探测进程时，投递前按账号不符重建（见 sendInternal 的 accountMismatch）。
+    // 校验不过直接报错，不发消息
+    if (msg.isNew && typeof msg.account === 'string' && msg.account) {
+      if (!this.accounts) throw new Error('多账号未启用');
+      const check = this.accounts.validateTarget?.(msg.account);
+      if (check && !check.ok) throw new Error(check.error);
+      this.accounts.setPin?.(id, msg.account, 'pin');
+    }
 
     // 发送者自动订阅，保证收到本轮事件
     let set = this.subs.get(id);
@@ -1735,7 +1745,7 @@ export class Manager {
     cwd: string,
     text: string,
     config: SessionConfig,
-    opts: { isNew?: boolean; msgId?: string; mode?: QueueMode; origin?: CosyeeUserEvent['origin']; skipCompactCheck?: boolean } = {},
+    opts: { isNew?: boolean; msgId?: string; mode?: QueueMode; origin?: CosyeeUserEvent['origin']; source?: CosyeeUserEvent['source']; skipCompactCheck?: boolean } = {},
   ): void {
     if (!opts.origin && this.isHolding(id)) {
       const heldId = opts.msgId || randomUUID();
@@ -1749,6 +1759,7 @@ export class Manager {
         createdAt: at,
         state: 'held',
         heldReason: 'restart',
+        ...(opts.source ? { source: opts.source } : {}),
       });
       this.configs?.set(id, config);
       this.cwdOf.set(id, cwd);
@@ -1761,7 +1772,7 @@ export class Manager {
         const heldId = opts.msgId || randomUUID();
         const mode: QueueMode = opts.mode ?? 'later';
         const at = this.now();
-        const entry: HeldMessage = { id: heldId, text, cwd, config, mode, at };
+        const entry: HeldMessage = { id: heldId, text, cwd, config, mode, at, ...(opts.source ? { source: opts.source } : {}) };
         const existingIdx = active.held.findIndex((h) => h.id === heldId);
         if (existingIdx >= 0) active.held[existingIdx] = entry;
         else active.held.push(entry);
@@ -1772,6 +1783,7 @@ export class Manager {
           createdAt: at,
           state: 'held',
           heldReason: 'compact',
+          ...(opts.source ? { source: opts.source } : {}),
         });
         this.emitQueue(id);
         this.configs?.set(id, config);
@@ -1791,7 +1803,7 @@ export class Manager {
               startedAt: at,
               cwd,
               config,
-              held: [{ id: heldId, text, cwd, config, mode, at }],
+              held: [{ id: heldId, text, cwd, config, mode, at, ...(opts.source ? { source: opts.source } : {}) }],
             };
             this.compactFlows.set(id, flow);
             this.queueStore?.upsert(id, {
@@ -1801,6 +1813,7 @@ export class Manager {
               createdAt: at,
               state: 'held',
               heldReason: 'compact',
+              ...(opts.source ? { source: opts.source } : {}),
             });
             this.emitQueue(id);
             try {
@@ -1827,7 +1840,7 @@ export class Manager {
     cwd: string,
     text: string,
     config: SessionConfig,
-    opts: { isNew?: boolean; msgId?: string; mode?: QueueMode; origin?: CosyeeUserEvent['origin'] } = {},
+    opts: { isNew?: boolean; msgId?: string; mode?: QueueMode; origin?: CosyeeUserEvent['origin']; source?: CosyeeUserEvent['source'] } = {},
   ): void {
     // 若冷会话还有重启残留的未投递队列（且非合并续接/压缩内部消息），先按原顺序发旧消息，再发当前新消息
     if (
@@ -1868,7 +1881,7 @@ export class Manager {
         this.runners.set(id, r);
       }
       try {
-        if (opts.origin) r.send(text, config, opts.msgId, opts.mode, opts.origin);
+        if (opts.origin || opts.source) r.send(text, config, opts.msgId, opts.mode, opts.origin, opts.source);
         else r.send(text, config, opts.msgId, opts.mode);
       } catch (e) {
         if (created && !r.alive) this.runners.delete(id);
@@ -1887,10 +1900,11 @@ export class Manager {
     };
 
     const existing = this.runners.get(id);
-    // 空闲的进程与当前应使用的账号或工具快照不符（例如新会话草稿的探测进程启动后换了账号、unpin 或改了新会话设置）→ 等旧进程真正退出再重建
+    // 空闲的进程与当前应使用的账号、工具快照或跨机系统提示不符 → 等旧进程真正退出再重建
     const accountMismatch = !!(this.accounts && existing && existing.accountId !== this.accounts.resolve(id).id);
     const profileMismatch = !!(existing && existing.profileId != null && existing.profileId !== this.profileIdOf(id));
-    if (existing && existing.status === 'idle' && (accountMismatch || profileMismatch)) {
+    const peerPromptMismatch = !!(existing && existing.startPeerPrompt != null && existing.startPeerPrompt !== this.peerPromptOf(id));
+    if (existing && existing.status === 'idle' && (accountMismatch || profileMismatch || peerPromptMismatch)) {
       const old = existing;
       this.runners.delete(id);
       if (accountMismatch) this.clearSessionAccountCache(id);
@@ -2123,6 +2137,7 @@ export class Manager {
             createdAt: h.at,
             state: 'held',
             heldReason: 'restart',
+            ...(h.source ? { source: h.source } : {}),
           });
         }
         if (held.length > 0) this.emitQueue(id);
@@ -2142,7 +2157,7 @@ export class Manager {
         if (held.length > 0) {
           for (const h of held) {
             try {
-              this.sendToRunner(id, h.cwd, h.text, h.config, { msgId: h.id, mode: h.mode });
+              this.sendToRunner(id, h.cwd, h.text, h.config, { msgId: h.id, mode: h.mode, ...(h.source ? { source: h.source } : {}) });
             } catch (e) {
               this.emit(id, { t: 'error', message: e instanceof Error ? e.message : String(e) });
             }
@@ -2219,7 +2234,7 @@ export class Manager {
     this.pins?.touch(id);
     this.changed(cwd);
     this.notifyPeerTurnEnd(id, info);
-    if (this._draining) return;
+    if (this.isDraining(id)) return;
     const reset = this.maybeResetRunner(id, runner, cwd);
     if (!reset && runner.alive) void this.fetchContext(runner).catch(() => {});
     if (!reset && runner.alive) void this.autoTitle.ensure(runner, cwd);
@@ -2555,6 +2570,12 @@ export class Manager {
     }
   }
 
+  private peerPromptOf(id: string): string {
+    const machine = this.peers?.get?.(id)?.machine?.trim();
+    if (!machine) return '';
+    return `本会话的消息来自 ${machine} 上的 agent 委派，不是本机用户直接输入；你每一轮的最后一条回复会自动作为结果送回对方，请在结尾给出完整结论。`;
+  }
+
   private createRunner(id: string, cwd: string, isNew: boolean, config: ClientMsgConfig, probe: boolean): Runner {
     if (isNew && !this.profiles.isBound(id)) this.drafts.add(id);
     const account = this.accounts?.resolve(id);
@@ -2611,6 +2632,7 @@ export class Manager {
       extraEnv: () => ({ ...(this.extraEnv?.() ?? {}), COSYEE_SESSION_ID: id }),
       ...(this.rtkBin ? { rtkBin: this.rtkBin } : {}),
       ...(this.cavemanPrompt ? { cavemanPrompt: this.cavemanPrompt } : {}),
+      peerPrompt: () => this.peerPromptOf(id),
       ...(this.evolve ? { evolve: this.evolve } : {}),
       ...(this.queueStore ? { queueStore: this.queueStore } : {}),
       ...(this.promptStore ? { promptStore: this.promptStore } : {}),
@@ -2768,8 +2790,8 @@ export class Manager {
         },
       },
     });
-    if (this._holdForRestart) runner.setHoldForRestart(true);
-    if (this._draining) runner.setDraining(true);
+    if (this.isHolding(id)) runner.setHoldForRestart(true);
+    if (this.isDraining(id)) runner.setDraining(true, this.drainReasonOf(id));
     return runner;
   }
 
@@ -3149,6 +3171,43 @@ export class Manager {
    * 立即重新采集；会话没有进程时拉起一个不发消息的探测进程（已有记录用 --resume）。
    * draft：前端新开、还没发过消息的会话（磁盘上没有记录）——用 --session-id 拉起，之后第一条消息直接复用这个进程。
    */
+  /**
+   * 新会话草稿选 / 清执行账号：立即写入固定（清除时去掉），预热进程的账号对不上就关掉旧的、用新账号重新预热，
+   * 这样第一条消息能直接复用预热好的进程。只用于草稿：磁盘上已有会话记录时拒绝。
+   * 旧进程退出期间发来的消息经 replacingRunner 排在后面，不会并发起两个进程。
+   */
+  async setDraftAccount(id: string, cwd: string, account: string | null): Promise<ContextUsage | null> {
+    if (!this.accounts) throw new HttpError(400, '多账号未启用');
+    const dir = normalizeDir(cwd);
+    if (await this.sessions.locate(id, dir)) throw new HttpError(409, '会话已开始，请用「切换账号」');
+    if (account) {
+      const check = this.accounts.validateTarget?.(account);
+      if (check && !check.ok) throw new HttpError(check.code, check.error);
+      this.accounts.setPin?.(id, account, 'pin');
+    } else {
+      this.accounts.clearPin?.(id);
+    }
+    const old = this.runners.get(id);
+    if (old && old.status === 'idle' && old.accountId !== this.accounts.resolve(id).id) {
+      this.runners.delete(id);
+      this.clearSessionAccountCache(id);
+      old.shutdown(2000);
+      if (!old.exited) {
+        const wait = (async () => {
+          const deadline = Date.now() + 5000;
+          while (!old.exited && Date.now() < deadline) await new Promise((res) => setTimeout(res, 50));
+          if (!old.exited) old.killSync();
+        })();
+        this.replacingRunner.set(id, wait);
+        void wait.finally(() => {
+          if (this.replacingRunner.get(id) === wait) this.replacingRunner.delete(id);
+        });
+        await wait;
+      }
+    }
+    return this.refreshContext(id, dir, true);
+  }
+
   async refreshContext(id: string, cwdHint?: string, draft = false): Promise<ContextUsage | null> {
     if (draft && !this.profiles.isBound(id)) this.drafts.add(id);
     const r = this.runners.get(id);
@@ -4069,7 +4128,7 @@ export class Manager {
     const text = resumePromptText(phase, extras, reason);
     this.resumingSession.add(id);
     try {
-      this.sendInternal(id, cwd, text, config);
+      this.sendInternal(id, cwd, text, config, queued.length === 0 ? { source: 'system' } : undefined);
       if (queued.length > 0) {
         this.runners.get(id)?.clearHeldForRestart();
         this.queueStore?.removeMany(id, new Set(queued.map((m) => m.id)));
@@ -4139,7 +4198,7 @@ export class Manager {
     try {
       for (; idx < queued.length; idx++) {
         const m = queued[idx]!;
-        this.sendToRunner(id, cwd, m.text, config, { msgId: m.id, mode: m.mode });
+        this.sendToRunner(id, cwd, m.text, config, { msgId: m.id, mode: m.mode, ...(m.source ? { source: m.source } : {}) });
       }
     } catch (e) {
       // 将尚未发出的条目写回磁盘，避免丢失
@@ -4187,29 +4246,7 @@ export class Manager {
       const timer = setTimeout(() => {
         this.resumeTimers.delete(timer);
         this.pendingResume.delete(id);
-        if (this.shuttingDown || this._draining || this._holdForRestart) return;
-        const existing = this.runners.get(id);
-        if (existing && existing.status !== 'idle') return;
-        if (!dirExists(cwd)) {
-          this.fallbackRestartInterrupted(id);
-          return;
-        }
-        const latestConfig = this.configs?.get(id) ?? config;
-        const queued = this.queueStore?.read(id).filter((m) => m.state !== 'started') ?? [];
-        const extras = [...this.collectResumeExtras(id), ...queued.map((m) => m.text)];
-        const text = resumePromptText(phase, extras);
-        this.resumingSession.add(id);
-        try {
-          this.sendInternal(id, cwd, text, latestConfig);
-          if (queued.length > 0) {
-            this.queueStore?.removeMany(id, new Set(queued.map((m) => m.id)));
-            this.emitQueue(id);
-          }
-        } catch {
-          this.fallbackRestartInterrupted(id);
-        } finally {
-          this.resumingSession.delete(id);
-        }
+        void this.resumeSession(id, phase, 'restart', { cwd });
       }, delay);
       timer.unref?.();
       this.resumeTimers.add(timer);
@@ -4376,7 +4413,7 @@ export class Manager {
       if (!latest || latest.state !== expected.state) return { ok: false, error: '停止记录已变更' };
       if (!this.isSessionIdleForRetry(id)) return { ok: false, error: '会话正在执行中，无法重试' };
       const config = this.configs?.get(id) ?? { model: 'sonnet', effort: 'medium' };
-      this.sendInternal(id, cwd, retryPromptText(latest.kind), config);
+      this.sendInternal(id, cwd, retryPromptText(latest.kind), config, { source: 'system' });
       this.stops.set(id, {
         kind: latest.kind,
         reason: latest.reason,
@@ -4858,7 +4895,7 @@ export class Manager {
       }
       if (!cwd || !dirExists(cwd)) return false;
       const config = this.configs?.get(sessionId) ?? { model: 'sonnet', effort: 'medium' };
-      this.sendInternal(sessionId, cwd, text, config);
+      this.sendInternal(sessionId, cwd, text, config, { source: 'system' });
       return true;
     } catch (e) {
       console.warn(`[manager] 补发内部通知失败 (${sessionId.slice(0, 8)}):`, e instanceof Error ? e.message : e);

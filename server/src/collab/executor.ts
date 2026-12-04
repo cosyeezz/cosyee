@@ -2,7 +2,6 @@
 // 通过 Manager 驱动本地 peer 会话执行，轮次开始/结束时回发 task.status / task.result，并在启动时扫描恢复残留轮次。
 import { randomUUID } from 'node:crypto';
 import {
-  formatPeerHeader,
   type CachePoint,
   type PeerOrigin,
   type SessionConfig,
@@ -197,7 +196,7 @@ export class CollabExecutor {
     const msgId = randomUUID();
     const cwd = this.collabWorkspace();
     const config = this.defaultConfig();
-    const text = formatPeerHeader({ machine: origin.machine, title: origin.title }, prompt);
+    const text = prompt;
     const now = this.now();
 
     // 先写库再发送
@@ -272,7 +271,7 @@ export class CollabExecutor {
     const msgId = randomUUID();
     const cwd = this.collabWorkspace();
     const config = this.defaultConfig();
-    const text = formatPeerHeader({ machine: nextOrigin.machine, title: nextOrigin.title }, rawText);
+    const text = rawText;
     const now = this.now();
 
     const inserted = this.db.transaction(() => {

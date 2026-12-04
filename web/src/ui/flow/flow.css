@@ -53,27 +53,32 @@
   scroll-margin-top: var(--sp-4);
 }
 .cz-flow__more {
-  display: flex;
-  justify-content: center;
-  padding: var(--sp-1) 0;
+  position: relative;
+  height: 2px;
+  margin-bottom: calc(var(--sp-5) * -1);
+  overflow: hidden;
+  border-radius: var(--r-pill);
+  pointer-events: none;
 }
-.cz-flow__more-btn {
-  padding: 4px var(--sp-3);
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  background: var(--bg-elev);
-  color: var(--text-2);
-  font-size: var(--fs-xs);
-  cursor: pointer;
-  transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+.cz-flow__more.is-loading {
+  background: var(--border);
 }
-.cz-flow__more-btn:hover:not(:disabled) {
-  background: var(--bg-hover);
-  color: var(--text);
+.cz-flow__more-bar {
+  position: absolute;
+  inset: 0;
+  width: 35%;
+  border-radius: var(--r-pill);
+  background: var(--text-3);
+  animation: cz-flow-more-slide 1100ms var(--ease) infinite;
 }
-.cz-flow__more-btn:disabled {
-  opacity: 0.65;
-  cursor: default;
+@keyframes cz-flow-more-slide {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(300%); }
+}
+:root[data-motion="reduce"] .cz-flow__more-bar {
+  width: 100%;
+  opacity: 0.45;
+  animation: none;
 }
 
 /* ---------- 字号缩放（Ctrl + 滚轮，flowZoom.ts） ---------- */
@@ -402,23 +407,20 @@
 .cz-flow__row-split > .cz-flow__row-btn--grow { flex: 1 1 auto; min-width: 0; }
 .cz-flow__row-btn--lead { padding-right: var(--sp-1); }
 .cz-flow__row-split > .cz-flow__row-btn--tail { flex: 1 0 var(--sp-4); justify-content: flex-end; padding-left: var(--sp-2); }
-.cz-flow__row-split--handoff { align-items: center; flex-wrap: wrap; column-gap: var(--sp-2); }
-/* 窄时整段换到下一行（靠右），标题省略，「打开」始终可见 */
+/* 计划转新会话执行的提醒：回合正文里的一行（不随展开区折叠），与状态行文字左对齐；标题省略，「打开」始终可见 */
 .cz-flow__plan-handoff {
-  flex: 0 1 auto;
-  min-width: 0;
-  max-width: 100%;
-  margin-left: auto;
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: var(--sp-1);
-  font-size: var(--fs-xs);
+  min-width: 0;
+  padding-left: calc(20px + var(--sp-2));
+  font-size: var(--fs-sm);
   color: var(--text-3);
 }
 .cz-flow__plan-handoff-label { flex: none; }
 .cz-flow__plan-handoff-title {
   min-width: 0;
-  max-width: 180px;
+  max-width: 240px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -444,7 +446,7 @@
   border: 1.5px solid var(--dot-retry);
   box-sizing: border-box;
 }
-.cz-flow__plan-open { flex: none; font-size: var(--fs-xs); }
+.cz-flow__plan-open { flex: none; font-size: var(--fs-sm); }
 .cz-flow__tool-name { font-family: var(--font-mono); }
 .cz-flow__tool-path {
   flex: 0 1 auto;
@@ -689,6 +691,8 @@
   color: var(--text-2);
 }
 .cz-flow__pimg { display: block; max-width: 100%; margin-bottom: var(--sp-2); border-radius: var(--r-sm); }
+.cz-flow__pimg-btn { display: block; max-width: 100%; padding: 0; border: 0; background: none; cursor: zoom-in; }
+.cz-flow__pimg-btn:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; border-radius: var(--r-sm); }
 .cz-flow__pcall + .cz-flow__pcall { margin-top: var(--sp-3); padding-top: var(--sp-2); border-top: 1px solid var(--border); }
 .cz-flow__pcall-no { color: var(--text-3); font-size: var(--fs-xs); margin-bottom: var(--sp-1); }
 .cz-flow__icon-btn {

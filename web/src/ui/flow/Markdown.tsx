@@ -5,7 +5,7 @@ import { Children, createContext, isValidElement, memo, useContext, useEffect, u
 import ReactMarkdown, { defaultUrlTransform, type Components, type UrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { getHighlightPlugins, useHighlightVersion } from './highlight';
-import { type ExecResult, SHELL_LABEL, guessSnippetLang, isLocalPath, localFileLink, localPathHref, pathRelativeToFile, resolveAgainst, snippetShell } from '@cosyee/shared';
+import { type ExecResult, SHELL_LABEL, guessSnippetLang, isLocalPath, localFileLink, localPathHref, pathBasename, pathRelativeToFile, resolveAgainst, snippetShell } from '@cosyee/shared';
 import { copyText } from '../../core/browser';
 import { ExternalLink } from '../browser/LinkMenu';
 import { useFiles } from '../files/FileContext';
@@ -18,9 +18,9 @@ const remarkPlugins = [remarkGfm];
 
 /**
  * 默认的 urlTransform 会把 `F:\a.md`、`file:///…` 这类「未知协议」的 href 清空：
- * href 能解析成本地文件链接就原样保留，其余（含图片 src）仍走默认的安全过滤。
+ * href / 图片 src 能解析成本地文件链接就原样保留（图片 src 由 MdImage 换成服务端读取地址，不直接给 <img>），其余仍走默认的安全过滤。
  */
-const urlTransform: UrlTransform = (url, key) => (key === 'href' && localFileLink(url) ? url : defaultUrlTransform(url));
+const urlTransform: UrlTransform = (url, key) => ((key === 'href' || key === 'src') && localFileLink(url) ? url : defaultUrlTransform(url));
 
 /** 相对路径的基准文件：预览浮窗里渲染 .md 时是该文件的完整路径，其中的相对链接按它所在目录解析 */
 const BaseFileContext = createContext<string | undefined>(undefined);
@@ -57,6 +57,60 @@ function MdLink({ children, href }: { children?: ReactNode; href?: string }) {
     );
   }
   return <span>{children}</span>;
+}
+
+const REMOTE_IMG = /^https?:/i;
+
+/**
+ * Markdown 图片 `![说明](地址)`：本地图片按服务端读取地址显示缩略图，点击进图片查看器（和同一条消息里的缩略图一组）；
+ * 网络图片直接显示、点击放大。读取失败或地址不可用（被安全过滤清空）时退回链接文字，不出现破图图标。
+ */
+function MdImage({ src, alt }: { src?: string; alt?: string }) {
+  const files = useFiles();
+  const baseFile = useContext(BaseFileContext);
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const [loadedSrc, setLoadedSrc] = useState<string | null>(null);
+  const link = src ? localFileLink(src) : null;
+  const label = alt || (link ? pathBasename(link.path) || link.path : src) || '图片';
+  const failed = !!src && failedSrc === src;
+  if (link) {
+    const resolved = fullPath(link.path, files?.cwd, baseFile);
+    if (!files?.rawUrl || failed) return <MdLink href={src}>{label}</MdLink>;
+    return (
+      <button
+        type="button"
+        className={`cz-thumb cz-thumb--md${loadedSrc === src ? ' is-loaded' : ''}`}
+        title={resolved}
+        aria-label={`预览图片 ${label}`}
+        data-file-path={resolved}
+        onClick={(e) => {
+          const el = e.currentTarget;
+          if (files.openImage) files.openImage(imageGroup(el, resolved), el);
+          else files.open({ path: resolved }, el);
+        }}
+      >
+        <img src={files.rawUrl(resolved)} alt={alt ?? ''} loading="lazy" decoding="async" draggable={false} onLoad={() => setLoadedSrc(src!)} onError={() => setFailedSrc(src!)} />
+      </button>
+    );
+  }
+  if (src && REMOTE_IMG.test(src)) {
+    if (failed) return <ExternalLink href={src}>{label}</ExternalLink>;
+    const img = <img src={src} alt={alt ?? ''} loading="lazy" decoding="async" referrerPolicy="no-referrer" draggable={false} onLoad={() => setLoadedSrc(src)} onError={() => setFailedSrc(src)} />;
+    const cls = `cz-thumb cz-thumb--md${loadedSrc === src ? ' is-loaded' : ''}`;
+    if (!files?.openImage) return <span className={cls} title={src}>{img}</span>;
+    return (
+      <button
+        type="button"
+        className={cls}
+        title={src}
+        aria-label={`预览图片 ${label}`}
+        onClick={(e) => files.openImage!({ paths: [src], index: 0, srcs: [src], virtual: true }, e.currentTarget)}
+      >
+        {img}
+      </button>
+    );
+  }
+  return <span>{label}</span>;
 }
 
 /** 语法树节点（只用到这几个字段，免得引入 hast 类型依赖） */
@@ -360,6 +414,9 @@ const components: Components = {
   },
   a({ children, href }) {
     return <MdLink href={href}>{children}</MdLink>;
+  },
+  img({ src, alt }) {
+    return <MdImage src={typeof src === 'string' ? src : undefined} alt={alt} />;
   },
   p({ children, node }) {
     return (

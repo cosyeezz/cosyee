@@ -1,11 +1,13 @@
 // 标签预览浮窗：贴在标签上方（空间不够则下方），无遮罩，不抢焦点。
 // 不含任何可聚焦元素；容器 mousedown 默认 preventDefault，使焦点留在编辑区（路径文字除外，允许选中复制）。
+// 图片缩略图点击打开图片查看器（灯箱）并关掉浮窗；没有文件上下文（未选会话）时不可点击。
 import { useEffect, useLayoutEffect, useState } from 'react';
 import { parseElementRef, type ElementRef, type PreviewInfo } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { startVisibleInterval } from '../../core/visibility';
 import { elementName } from '../../core/composer';
 import { uploadExpired, uploadRef } from '../../core/uploads';
+import { useFiles } from '../files/FileContext';
 import { Icon } from '../icons/Icon';
 import { readChip, type ChipData } from './editorDom';
 import { CHIP_ICON } from './chipElement';
@@ -65,6 +67,7 @@ export function ChipPreview({ anchor, chip: chipProp, onClose, onRemove, preview
   const [info, setInfo] = useState<PreviewInfo | null>(null);
   const [imgFailed, setImgFailed] = useState(false);
   const [videoFailed, setVideoFailed] = useState(false);
+  const files = useFiles();
 
   // 取文件信息（大小 / 修改时间）
   useEffect(() => {
@@ -136,11 +139,26 @@ export function ChipPreview({ anchor, chip: chipProp, onClose, onRemove, preview
         if (!(e.target as Element).closest('.cz-preview__path, video')) e.preventDefault();
       }}
     >
-      {rawUrl && !imgFailed && (
+      {rawUrl && !imgFailed && (files?.openImage ? (
+        <button
+          type="button"
+          tabIndex={-1}
+          className="cz-preview__thumb is-zoomable"
+          title="点击放大"
+          aria-label={`放大查看 ${chip.label}`}
+          onClick={() => {
+            // 抓取元素的截图不是标签指向的文件，只按名字显示，不提供文件操作
+            files.openImage!({ paths: [element ? chip.label : path], index: 0, srcs: [rawUrl], virtual: !!element }, anchor);
+            onClose();
+          }}
+        >
+          <img src={rawUrl} alt={chip.label} draggable={false} onError={() => setImgFailed(true)} />
+        </button>
+      ) : (
         <div className="cz-preview__thumb">
           <img src={rawUrl} alt={chip.label} onError={() => setImgFailed(true)} />
         </div>
-      )}
+      ))}
       {videoUrl && !videoFailed && (
         <div className="cz-preview__thumb cz-preview__thumb--video">
           <video src={videoUrl} preload="metadata" controls playsInline onError={() => setVideoFailed(true)} />

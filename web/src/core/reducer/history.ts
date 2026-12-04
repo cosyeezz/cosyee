@@ -3,7 +3,7 @@
 //   实时：cosyee_user 开轮、result 收尾；历史：真实用户消息开轮，system/turn_duration 收尾（没有就在下一轮开始或文件结束时收尾）。
 // 历史里每条条目只含一个 content block（同 message.id 分多行），与流式 index 一致，直接复用 applyAssistantMessage。
 
-import { isCosyeeUsageEvent, parseDelegateNotification, type CachePoint, type SessionMeta, type Turn } from '@cosyee/shared';
+import { isCosyeeUsageEvent, parseDelegateNotification, type CachePoint, type DelegateNotification, type SessionMeta, type Turn } from '@cosyee/shared';
 import {
   addUserSkill,
   applyAssistantMessage,
@@ -44,6 +44,22 @@ interface Ctx {
   turnOffset: number;
   /** 服务端已随首页给出全量 meta（cache / compactions），无需再从局部条目覆盖 */
   serverMeta: boolean;
+  /** 本页出现的委派完成 / 停止通知（按出现顺序）；分页时供更早一页落定其中的委派 */
+  notes: DelegateNoteAt[];
+  /** 跨机协同入站任务的消息 uuid 集合（命中时标 fromPeer） */
+  peerMsgIds: ReadonlySet<string> | null;
+}
+
+/** 历史里的一条委派完成 / 停止通知与它出现的时间 */
+export interface DelegateNoteAt {
+  n: DelegateNotification;
+  at: number;
+}
+
+/** 落定本页里对应的委派，并记下通知：委派调用可能在更早、尚未加载的一页（分页 / 中途 compact） */
+function noteDelegate(ctx: Ctx, n: DelegateNotification, at: number): void {
+  settleFromNotification(ctx.cur ? [...ctx.turns, ctx.cur.turn] : ctx.turns, n, at);
+  ctx.notes.push({ n, at });
 }
 
 /** user 条目的文字：字符串，或 text 块拼接；含 tool_result 的返回 null */
@@ -84,7 +100,7 @@ function closeCur(ctx: Ctx, running: boolean): void {
   ctx.cur = null;
 }
 
-function openTurn(ctx: Ctx, text: string, at: number, extra?: { userId?: string; steer?: boolean }): void {
+function openTurn(ctx: Ctx, text: string, at: number, extra?: { userId?: string; steer?: boolean; fromPeer?: boolean }): void {
   closeCur(ctx, false);
   ctx.cur = { turn: makeTurn(ctx.turnOffset + ctx.turns.length, text, at, extra), book: newBook(at), now: at };
 }
@@ -186,8 +202,7 @@ function settleStopped(ctx: Ctx, content: unknown, at: number): void {
     if (!isObj(b) || b.type !== 'tool_result' || b.is_error === true) continue;
     const stop = parseDelegateStop(textOf(b.content));
     if (!stop) continue;
-    const turns = ctx.cur ? [...ctx.turns, ctx.cur.turn] : ctx.turns;
-    settleFromNotification(turns, { ...stop, status: 'stopped', conversationId: '', description: '' }, at);
+    noteDelegate(ctx, { ...stop, status: 'stopped', conversationId: '', description: '' }, at);
   }
 }
 
@@ -197,6 +212,7 @@ function processEntries(
   running: boolean,
   turnOffset = 0,
   serverMeta?: Pick<SessionMeta, 'cache' | 'compactions'>,
+  peerMsgIds?: readonly string[],
 ): Ctx {
   const hasServerMeta = !sub && Boolean(serverMeta && (serverMeta.cache?.length || serverMeta.compactions?.length));
   const initialMeta: SessionMeta = hasServerMeta
@@ -205,7 +221,8 @@ function processEntries(
         ...(serverMeta?.compactions?.length ? { compactions: serverMeta.compactions.slice() } : {}),
       }
     : {};
-  const ctx: Ctx = { turns: [], cur: null, last: null, meta: initialMeta, sub, cmd: null, turnOffset, serverMeta: hasServerMeta };
+  const peerSet = !sub && peerMsgIds && peerMsgIds.length > 0 ? new Set(peerMsgIds) : null;
+  const ctx: Ctx = { turns: [], cur: null, last: null, meta: initialMeta, sub, cmd: null, turnOffset, serverMeta: hasServerMeta, notes: [], peerMsgIds: peerSet };
   let last = 0;
   // 分页条目已由服务端基于全量裁剪过活跃分支（turnOffset > 0 或带 serverMeta）；全量/旧版客户端仍走 activeBranch
   const source = sub || turnOffset > 0 || hasServerMeta ? entries : activeBranch(entries);
@@ -228,7 +245,7 @@ function processEntries(
           const nt = userText(isObj(raw.message) ? raw.message.content : undefined);
           const note = nt !== null && nt.includes('delegate-notification') ? parseDelegateNotification(nt) : null;
           if (note) {
-            settleFromNotification(ctx.cur ? [...ctx.turns, ctx.cur.turn] : ctx.turns, note, at);
+            noteDelegate(ctx, note, at);
             break;
           }
         }
@@ -270,7 +287,8 @@ function processEntries(
         }
         const real = realUserText(text);
         if (real !== null) {
-          openTurn(ctx, real, at, { userId: str(raw.uuid) || undefined });
+          const userId = str(raw.uuid) || undefined;
+          openTurn(ctx, real, at, { userId, fromPeer: userId ? ctx.peerMsgIds?.has(userId) : undefined });
           const c = CMD_NAME_RE.exec(text);
           ctx.cmd = c?.[1] ? { name: c[1].replace(/^\//, ''), args: CMD_ARGS_RE.exec(text)?.[1]?.trim() ?? '' } : null;
         }
@@ -285,11 +303,14 @@ function processEntries(
         // 执行中送达的委派完成通知也是这种附件：只落定对应的委派子代理
         const note = prompt ? parseDelegateNotification(prompt) : null;
         if (note) {
-          settleFromNotification(ctx.cur ? [...ctx.turns, ctx.cur.turn] : ctx.turns, note, at);
+          noteDelegate(ctx, note, at);
           break;
         }
         const real = prompt ? realUserText(prompt) : null;
-        if (real !== null) openTurn(ctx, real, at, { userId: str(a.source_uuid) || undefined, steer: true });
+        if (real !== null) {
+          const userId = str(a.source_uuid) || undefined;
+          openTurn(ctx, real, at, { userId, steer: true, fromPeer: userId ? ctx.peerMsgIds?.has(userId) : undefined });
+        }
         break;
       }
       case 'assistant': {
@@ -349,10 +370,19 @@ function processEntries(
  */
 export function buildFromHistory(
   entries: unknown[],
-  opts: { running?: boolean; turnOffset?: number; meta?: Pick<SessionMeta, 'cache' | 'compactions'> } = {},
+  opts: {
+    running?: boolean;
+    turnOffset?: number;
+    meta?: Pick<SessionMeta, 'cache' | 'compactions'>;
+    /** 收集本页的委派完成 / 停止通知（分页翻到更早一页时用来落定那页里的委派） */
+    notesOut?: DelegateNoteAt[];
+    /** 跨机协同入站任务的消息 uuid 列表（命中时标 fromPeer） */
+    peerMsgIds?: readonly string[];
+  } = {},
 ): ConvState {
   const offset = opts.turnOffset && opts.turnOffset > 0 ? opts.turnOffset : 0;
-  const ctx = processEntries(entries, false, opts.running === true, offset, opts.meta);
+  const ctx = processEntries(entries, false, opts.running === true, offset, opts.meta, opts.peerMsgIds);
+  if (opts.notesOut) opts.notesOut.push(...ctx.notes);
   return offset > 0
     ? { turns: ctx.turns, meta: ctx.meta, book: ctx.last?.book ?? null, turnOffset: offset }
     : { turns: ctx.turns, meta: ctx.meta, book: ctx.last?.book ?? null };
@@ -361,10 +391,22 @@ export function buildFromHistory(
 /**
  * 把翻页拿到的更早一批历史条目拼到当前状态前面，保持当前 book / meta 与已有轮的对象引用不变。
  * 按 turn.id 去重，避免边界重合时重复插入。
+ * newerNotes：已加载各页里的委派完成 / 停止通知。后台委派的调用常在更早一页、通知在后面的页（中途 compact 或用户续问），
+ * 只靠本页条目会让这些委派一直停在「运行中」、用时一直涨，所以拼接前按时间顺序再落定一遍。
+ * notesOut：收集更早这一页自己的通知，供调用方累积。
  */
-export function prependFromHistory(conv: ConvState, olderEntries: unknown[], startTurn: number): ConvState {
+export function prependFromHistory(
+  conv: ConvState,
+  olderEntries: unknown[],
+  startTurn: number,
+  newerNotes: readonly DelegateNoteAt[] = [],
+  notesOut?: DelegateNoteAt[],
+  peerMsgIds?: readonly string[],
+): ConvState {
   const offset = startTurn > 0 ? startTurn : 0;
-  const older = buildFromHistory(olderEntries, { running: false, turnOffset: offset });
+  const older = buildFromHistory(olderEntries, { running: false, turnOffset: offset, notesOut, peerMsgIds });
+  // older.turns 是刚构建的、没人持有引用，可以原地落定
+  for (const { n, at } of newerNotes) settleFromNotification(older.turns, n, at);
   if (older.turns.length === 0) {
     return offset === (conv.turnOffset ?? 0)
       ? conv

@@ -808,9 +808,9 @@ describe('Manager 错误停止与自动重试', () => {
 
     // 1) stop 里带有 cwd，即使 cwdOf 和 sessions.findCwd 都没有，也能正常重试
     const fake = makeFakeRunner(SID, dir);
-    const sendCalls: { id: string; cwd: string; text: string }[] = [];
-    anyM.sendInternal = (id: string, cwd: string, text: string) => {
-      sendCalls.push({ id, cwd, text });
+    const sendCalls: { id: string; cwd: string; text: string; opts?: Record<string, unknown> }[] = [];
+    anyM.sendInternal = (id: string, cwd: string, text: string, _cfg: unknown, opts?: Record<string, unknown>) => {
+      sendCalls.push({ id, cwd, text, opts });
       fake.status = 'running';
     };
     stops.set(SID, {
@@ -825,7 +825,7 @@ describe('Manager 错误停止与自动重试', () => {
     });
     await m.pollRetries();
     expect(sendCalls).toHaveLength(1);
-    expect(sendCalls[0]).toEqual({ id: SID, cwd: dir, text: retryPromptText('rate_limit') });
+    expect(sendCalls[0]).toEqual({ id: SID, cwd: dir, text: retryPromptText('rate_limit'), opts: { source: 'system' } });
     expect(m.knownCwd(SID)).toBe(dir);
     expect(stops.get(SID)).toEqual({
       kind: 'rate_limit',

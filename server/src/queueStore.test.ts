@@ -518,9 +518,9 @@ describe('Manager CompactFlow 并入、排空、重启恢复、订阅快照与 f
     ]);
 
     // 模拟重启
-    const sent: Array<{ id: string; cwd: string; text: string; config: SessionConfig }> = [];
+    const sent: Array<{ id: string; cwd: string; text: string; config: SessionConfig; opts?: Record<string, unknown> }> = [];
     vi.spyOn(Manager.prototype as any, 'sendInternal').mockImplementation((...args: any[]) => {
-      sent.push({ id: args[0], cwd: args[1], text: args[2], config: args[3] });
+      sent.push({ id: args[0], cwd: args[1], text: args[2], config: args[3], opts: args[4] });
     });
 
     const store2 = new StateStore(stateFile);
@@ -557,13 +557,14 @@ describe('Manager CompactFlow 并入、排空、重启恢复、订阅快照与 f
       '第三条重启暂存',
     ]);
 
-    // 推进定时器触发续接：续接文案在前，用户消息原文按原顺序在后
+    // 推进定时器触发续接：续接文案在前，用户消息原文按原顺序在后（合并了真实用户消息，不标 source:system）
     vi.advanceTimersByTime(0);
     expect(sent).toHaveLength(1);
     expect(sent[0]).toEqual({
       id: SID1,
       cwd,
       config: CFG,
+      opts: undefined,
       text: [
         '服务已重启，从中断处继续。上次的工具调用在执行中被中断，结果可能不完整，先核实再继续。',
         '第一条待发消息',
@@ -652,5 +653,115 @@ describe('Manager CompactFlow 并入、排空、重启恢复、订阅快照与 f
     manager.forgetSession(SID1);
     expect(fs.existsSync(qs.filePath(SID1))).toBe(false);
     expect(qs.read(SID1)).toEqual([]);
+  });
+
+  it('QueueStore 落盘与 updateState 保留 source:system 与 source:peer', () => {
+    const qs = new QueueStore(dir);
+    const idSys = randomUUID();
+    const idPeer = randomUUID();
+    qs.upsert(SID1, { id: idSys, text: '内部通知', mode: 'later', createdAt: 100, state: 'held', heldReason: 'restart', source: 'system' });
+    qs.upsert(SID1, { id: idPeer, text: '跨机任务', mode: 'later', createdAt: 101, state: 'held', heldReason: 'restart', source: 'peer' });
+    expect(qs.read(SID1).map((m) => [m.id, m.source])).toEqual([
+      [idSys, 'system'],
+      [idPeer, 'peer'],
+    ]);
+    expect(qs.updateState(SID1, idSys, 'pending')).toBe(true);
+    expect(qs.updateState(SID1, idPeer, 'pending')).toBe(true);
+    expect(qs.read(SID1)).toMatchObject([
+      { id: idSys, state: 'pending', source: 'system' },
+      { id: idPeer, state: 'pending', source: 'peer' },
+    ]);
+  });
+
+  it('Manager.startPeerTurn 发出 source=peer 且空闲进程 peerPrompt 不匹配时自动重建', async () => {
+    const store = new StateStore(path.join(dir, 'state.json'));
+    const dots = new DotState(store);
+    const peerMap = new Map<string, { machine: string; sessionId: string; title: string }>();
+    const manager = new Manager({
+      dots,
+      sessions: new Sessions(dots),
+      claudePath,
+      extraEnv: () => ({ FAKE_LOG: logFile }),
+      peers: {
+        get: (id) => peerMap.get(id),
+        set: (id, p) => {
+          peerMap.set(id, p);
+          return true;
+        },
+      },
+      retryPollMs: 0,
+    });
+    managers.push(manager);
+
+    const msgs: ServerMsg[] = [];
+    const client: Client = { send: (m) => msgs.push(m) };
+    manager.addClient(client);
+    manager.handle(client, { t: 'subscribe', sessionId: SID1 });
+
+    // 先以非 peer 身份发一轮并跑完回到 idle
+    manager.handle(client, { t: 'send', sessionId: SID1, cwd, id: randomUUID(), text: '本机消息 AUTO_FINISH', isNew: true, config: CFG });
+    await vi.waitFor(() => {
+      const r = (manager as unknown as { runners: Map<string, Runner> }).runners.get(SID1);
+      expect(readUserLogs(logFile)).toHaveLength(1);
+      expect(r?.status).toBe('idle');
+    }, { timeout: 5000 });
+    const firstRunner = (manager as unknown as { runners: Map<string, Runner> }).runners.get(SID1);
+    expect(firstRunner).toBeDefined();
+    expect(firstRunner!.startPeerPrompt).toBe('');
+
+    // 再通过 startPeerTurn 发送：peers 变为 mac-a → 空闲 runner peerPrompt 不匹配 → 销毁重建并带 peerPrompt + source:'peer'
+    const peerMsgId = randomUUID();
+    manager.startPeerTurn({
+      sessionId: SID1,
+      cwd,
+      config: CFG,
+      text: '跨机检查 AUTO_FINISH',
+      msgId: peerMsgId,
+      peer: { machine: 'mac-a', sessionId: 'src-1', title: '巡检' },
+      isNew: false,
+    });
+
+    await vi.waitFor(() => {
+      expect(readUserLogs(logFile)).toHaveLength(2);
+    }, { timeout: 5000 });
+
+    const secondRunner = (manager as unknown as { runners: Map<string, Runner> }).runners.get(SID1);
+    expect(secondRunner).toBeDefined();
+    expect(secondRunner).not.toBe(firstRunner);
+    expect(secondRunner!.startPeerPrompt).toContain('mac-a');
+    expect(secondRunner!.startPeerPrompt).not.toContain('请在本机环境里处理');
+
+    // 同 peer 再次发送：peerPrompt 一致，复用同一空闲进程不重建
+    await vi.waitFor(() => {
+      expect(secondRunner!.status).toBe('idle');
+    }, { timeout: 5000 });
+    manager.startPeerTurn({
+      sessionId: SID1,
+      cwd,
+      config: CFG,
+      text: '跨机追加 AUTO_FINISH',
+      msgId: randomUUID(),
+      peer: { machine: 'mac-a', sessionId: 'src-1', title: '巡检' },
+      isNew: false,
+    });
+    await vi.waitFor(() => {
+      expect(readUserLogs(logFile)).toHaveLength(3);
+    }, { timeout: 5000 });
+    expect((manager as unknown as { runners: Map<string, Runner> }).runners.get(SID1)).toBe(secondRunner);
+
+    const peerUserEv = msgs.find(
+      (m) =>
+        m.t === 'event' &&
+        m.sessionId === SID1 &&
+        (m.e as { type?: string; id?: string }).type === 'cosyee_user' &&
+        (m.e as { id?: string }).id === peerMsgId,
+    );
+    expect(peerUserEv).toBeDefined();
+    expect((peerUserEv as Extract<ServerMsg, { t: 'event' }>).e).toMatchObject({
+      type: 'cosyee_user',
+      id: peerMsgId,
+      text: '跨机检查 AUTO_FINISH',
+      source: 'peer',
+    });
   });
 });

@@ -473,6 +473,18 @@ export class CollabDb {
     return rows.map(toTurn);
   }
 
+  /** 列出指定本地会话上所有入站（role='in'）跨机协同轮次的消息 uuid，供历史接口标记 fromPeer */
+  listInTurnMsgIdsBySession(sessionId: string): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT t.msg_id FROM collab_turn t
+         JOIN collab_task k ON k.task_id = t.task_id
+         WHERE k.role = 'in' AND k.session_id = ? AND t.msg_id IS NOT NULL`,
+      )
+      .all(sessionId) as Array<{ msg_id: unknown }>;
+    return rows.map((r) => String(r.msg_id));
+  }
+
   insertTurnIfAbsent(row: {
     task_id: string;
     turn: number;

@@ -4,8 +4,7 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import type { AskQuestion, PendingPrompt, PromptReply } from '@cosyee/shared';
 import { Markdown } from '../flow/Markdown';
-import { Menu, type MenuEntry } from '../menus/Menu';
-import { QuotaLabel } from '../sidebar/SessionRowMenu';
+import { SwitchAccountDialog, type SwitchAccountTarget } from '../header/SwitchAccountDialog';
 import { leavingProps, usePresence } from '../motion/usePresence';
 import './PromptPanel.css';
 
@@ -16,16 +15,19 @@ export interface PromptPanelProps {
   onReply: (id: string, reply: PromptReply) => void;
   /** 计划卡「新会话执行」（id = PendingPrompt.id；account = 换账号执行时新会话固定的账号）；不传则不显示该按钮。失败时 reject，卡片内显示原因 */
   onHandoff?: (id: string, account?: string) => Promise<void>;
-  /** 计划卡「换账号执行 ▾」可选的账号（不含当前会话的账号）；不传则不显示该按钮 */
+  /** 计划卡「选择账号」可选的账号（不含当前会话的账号）；不传则不显示该按钮 */
   accountMenu?: PlanAccountMenu;
-  /** 换账号执行 → 当前窗口：本会话切到 account 并固定，然后批准计划。失败时 reject */
+  /** 所选账号 → 当前窗口批准：本会话切到 account 并固定，然后批准计划。失败时 reject */
   onSwitchApprove?: (id: string, account: string) => Promise<void>;
 }
 
-/** 计划卡「换账号执行」菜单的数据 */
+/** 计划卡「选择账号」的数据：选择框与会话切换框共用同一份账号信息 */
 export interface PlanAccountMenu {
-  options: { id: string; label: string; remainPct: number | null; disabled: boolean; note?: string }[];
-  /** 菜单打开时调用（刷新各账号额度） */
+  /** 当前会话的账号（选择框里显示为「从」） */
+  from: { id: string; label: string } | null;
+  /** 可选账号（不含当前会话的账号） */
+  targets: SwitchAccountTarget[];
+  /** 打开选择框时调用（刷新各账号额度） */
   onOpen: () => void;
 }
 
@@ -223,8 +225,6 @@ function QuestionCard({ id, questions, stale, onReply, cls }: { id: string; ques
   );
 }
 
-// ───────────── 计划 ─────────────
-
 // ───────────── 进入计划模式确认 ─────────────
 
 function EnterPlanCard({ id, reason, stale, onReply, cls }: { id: string; reason?: string; stale?: boolean; onReply: PromptPanelProps['onReply']; cls: string }) {
@@ -249,6 +249,8 @@ function EnterPlanCard({ id, reason, stale, onReply, cls }: { id: string; reason
   );
 }
 
+// ───────────── 计划 ─────────────
+
 interface PlanCardProps {
   id: string;
   plan: string;
@@ -263,11 +265,12 @@ interface PlanCardProps {
 
 // 修改意见不在卡片里填：直接写在下方的主输入框（占位提示「继续完善…」，发送即作为意见回给模型，见 MainApp）
 function PlanCard({ id, plan, planFilePath, stale, onReply, onHandoff, accountMenu, onSwitchApprove, cls }: PlanCardProps) {
-  // 进行中的操作：新会话执行 / 换账号执行；期间所有按钮禁用，被点的按钮转圈
+  // 进行中的操作：新会话执行 / 批准并执行（所选账号时为换账号）；期间所有按钮禁用，被点的按钮转圈
   const [handing, setHanding] = useState<'handoff' | 'switch' | null>(null);
   const [error, setError] = useState('');
-  const [menuOpen, setMenuOpen] = useState(false);
-  const acctBtn = useRef<HTMLButtonElement>(null);
+  // 「选择账号」只决定账号，不切换；执行位置由旁边两个按钮决定
+  const [picked, setPicked] = useState<string | null>(null);
+  const [pickOpen, setPickOpen] = useState(false);
   const alive = useRef(true);
   useEffect(() => {
     alive.current = true; // StrictMode 下会先卸载再挂载一次
@@ -286,24 +289,22 @@ function PlanCard({ id, plan, planFilePath, stale, onReply, onHandoff, accountMe
       },
     );
   };
-  const handoff = () => { if (onHandoff) run('handoff', '新会话执行失败', () => onHandoff(id)); };
-  const canSwitch = !!accountMenu && accountMenu.options.length > 0 && !!onHandoff && !!onSwitchApprove;
-  const acctItems: MenuEntry[] = canSwitch
-    ? accountMenu!.options.map((o) => ({
-      key: `acct:${o.id}`,
-      label: <QuotaLabel label={o.label} pct={o.remainPct} />,
-      note: o.note,
-      disabled: o.disabled,
-      submenu: [
-        { key: `here:${o.id}`, label: '当前窗口执行', onSelect: () => run('switch', '换账号执行失败', () => onSwitchApprove!(id, o.id)) },
-        { key: `new:${o.id}`, label: '新窗口执行', onSelect: () => run('switch', '换账号执行失败', () => onHandoff!(id, o.id)) },
-      ],
-    }))
-    : [];
-  const toggleMenu = () => {
+  // 新会话执行：没选账号就沿用当前会话的账号；选了就用所选账号
+  const handoff = () => {
+    if (!onHandoff) return;
+    run('handoff', '新会话执行失败', () => (picked ? onHandoff(id, picked) : onHandoff(id)));
+  };
+  // 批准并执行：没选账号就在当前账号下直接批准；选了就先切到所选账号并固定，再批准
+  const approve = () => {
+    if (picked && onSwitchApprove) run('switch', '换账号执行失败', () => onSwitchApprove(id, picked));
+    else onReply(id, { kind: 'approve' });
+  };
+  const canPick = !!accountMenu && accountMenu.targets.length > 0 && !!onHandoff && !!onSwitchApprove;
+  const pickedLabel = picked ? accountMenu?.targets.find((t) => t.id === picked)?.label ?? null : null;
+  const openPick = () => {
     if (handing) return;
-    if (!menuOpen) accountMenu?.onOpen();
-    setMenuOpen((v) => !v);
+    accountMenu?.onOpen();
+    setPickOpen(true);
   };
   const busy = handing !== null;
   return (
@@ -320,30 +321,23 @@ function PlanCard({ id, plan, planFilePath, stale, onReply, onHandoff, accountMe
       <div className="cz-prompt__actions">
         <span className="cz-prompt__tip">想改哪里，直接在下方输入框说</span>
         <span className="cz-prompt__btns">
-          {canSwitch && (
+          {canPick && (
             <button
-              ref={acctBtn}
               type="button"
-              className={`cz-prompt__btn${handing === 'switch' ? ' is-busy' : ''}`}
-              title="换一个账号执行计划"
+              className="cz-prompt__btn cz-prompt__btn--acct"
+              title={pickedLabel ? `执行账号：${pickedLabel}，点按更换` : '选择计划执行的账号；不选则用当前账号'}
               disabled={busy}
-              aria-busy={handing === 'switch'}
-              aria-haspopup="menu"
-              aria-expanded={menuOpen}
-              onClick={toggleMenu}
+              aria-haspopup="dialog"
+              onClick={openPick}
             >
-              {handing === 'switch' && <span className="cz-prompt__spin" aria-hidden="true" />}
-              换账号执行 ▾
+              {pickedLabel ? `账号：${pickedLabel} ▾` : '选择账号 ▾'}
             </button>
-          )}
-          {menuOpen && canSwitch && (
-            <Menu anchor={acctBtn.current} items={acctItems} onClose={() => setMenuOpen(false)} placement="top" align="end" minWidth={240} />
           )}
           {onHandoff && (
             <button
               type="button"
               className={`cz-prompt__btn${handing === 'handoff' ? ' is-busy' : ''}`}
-              title="在新会话里按计划执行，当前会话保留"
+              title={picked ? '用所选账号在新会话里按计划执行，当前会话保留' : '在新会话里按计划执行，当前会话保留'}
               disabled={busy}
               aria-busy={handing === 'handoff'}
               onClick={handoff}
@@ -352,11 +346,31 @@ function PlanCard({ id, plan, planFilePath, stale, onReply, onHandoff, accountMe
               新会话执行
             </button>
           )}
-          <button type="button" className="cz-prompt__btn cz-prompt__btn--primary" title="批准后切换到自动模式执行" disabled={busy} onClick={() => onReply(id, { kind: 'approve' })}>
+          <button
+            type="button"
+            className={`cz-prompt__btn cz-prompt__btn--primary${handing === 'switch' ? ' is-busy' : ''}`}
+            title={picked ? '切到所选账号并固定，再批准执行' : '批准后切换到自动模式执行'}
+            disabled={busy}
+            aria-busy={handing === 'switch'}
+            onClick={approve}
+          >
+            {handing === 'switch' && <span className="cz-prompt__spin" aria-hidden="true" />}
             批准并执行
           </button>
         </span>
       </div>
+      {pickOpen && accountMenu && (
+        <SwitchAccountDialog
+          pickOnly
+          from={accountMenu.from}
+          targets={accountMenu.targets}
+          initial={picked}
+          modeChoice={false}
+          running={false}
+          onConfirm={(t) => setPicked(t)}
+          onClose={() => setPickOpen(false)}
+        />
+      )}
     </div>
   );
 }

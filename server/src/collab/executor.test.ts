@@ -1,4 +1,4 @@
-import { parsePeerHeader, type CollabPeer, type SessionConfig, type SessionDetail } from '@cosyee/shared';
+import type { CollabPeer, SessionConfig, SessionDetail } from '@cosyee/shared';
 import { describe, expect, it, vi } from 'vitest';
 import type { PeerTurnEvent, PeerTurnListener, PeerTurnStartParams } from '../claude/manager.js';
 import { CollabDb } from './db.js';
@@ -122,9 +122,10 @@ describe('CollabExecutor', () => {
     expect(startCall.isNew).toBe(true);
     expect(startCall.cwd).toBe('/collab/ws');
     expect(startCall.peer).toEqual({ machine: 'win-a', sessionId: 'sess-a1', title: '运维排查' });
-    // Uses shared formatPeerHeader
-    const parsed = parsePeerHeader(startCall.text);
-    expect(parsed).toEqual({ machine: 'win-a', title: '运维排查', body: '检查磁盘空间' });
+    // Raw prompt without envelope header
+    expect(startCall.text).toBe('检查磁盘空间');
+    // Inbound turn msg_id is recorded in collab.db for history peerMsgIds lookup
+    expect(h.db.listInTurnMsgIdsBySession(startCall.sessionId)).toEqual([startCall.msgId]);
 
     await waitUntil(() => h.sentToA.some((m) => m.type === 'task.status' && m.payload.state === 'queued'));
 
@@ -203,7 +204,11 @@ describe('CollabExecutor', () => {
     expect(h.fakeMgr.started).toHaveLength(2);
     expect(h.fakeMgr.started[1]!.sessionId).toBe(sid);
     expect(h.fakeMgr.started[1]!.isNew).toBe(false);
-    expect(parsePeerHeader(h.fakeMgr.started[1]!.text)?.body).toBe('第二轮追加');
+    expect(h.fakeMgr.started[1]!.text).toBe('第二轮追加');
+    expect(h.db.listInTurnMsgIdsBySession(sid)).toEqual([
+      h.fakeMgr.started[0]!.msgId,
+      h.fakeMgr.started[1]!.msgId,
+    ]);
 
     h.executor.stop();
     h.mailbox.stop();

@@ -1105,3 +1105,38 @@ describe('动态压缩与续接事件（Part C）', () => {
     expect(hist.turns[0]).toMatchObject({ note: 'continue', answer: '好的，继续。' });
   });
 });
+
+describe('跨机消息结构化标记（fromPeer）', () => {
+  it('实时：cosyee_user source=peer 标记 fromPeer，普通或 system 不标', () => {
+    const s = applyEvents(
+      initState(),
+      [
+        { type: 'cosyee_user', id: 'u1', text: '远端任务', at: 1000, source: 'peer' },
+        { type: 'result', subtype: 'success' },
+        { type: 'cosyee_user', id: 'u2', text: '本机消息', at: 2000 },
+        { type: 'result', subtype: 'success' },
+        { type: 'cosyee_user', id: 'u3', text: '系统重试', at: 3000, source: 'system' },
+      ],
+      3000,
+    );
+    expect(s.turns[0]?.fromPeer).toBe(true);
+    expect(s.turns[1]?.fromPeer).toBeUndefined();
+    expect(s.turns[2]?.fromPeer).toBeUndefined();
+  });
+
+  it('历史：peerMsgIds 命中普通 user.uuid 与 steering source_uuid 时标 fromPeer', () => {
+    const hist = fromHistory(
+      [
+        { type: 'user', uuid: 'peer-1', parentUuid: null, timestamp: '2026-12-01T10:00:00.000Z', sessionId: 'S', message: { role: 'user', content: '查磁盘' } },
+        { type: 'attachment', timestamp: '2026-12-01T10:00:01.000Z', attachment: { type: 'queued_command', commandMode: 'prompt', prompt: '顺便查内存', source_uuid: 'peer-2' } },
+        { type: 'user', uuid: 'local-1', parentUuid: 'peer-1', timestamp: '2026-12-01T10:00:05.000Z', sessionId: 'S', message: { role: 'user', content: '本机插一句' } },
+      ],
+      { peerMsgIds: ['peer-1', 'peer-2'] },
+    );
+    expect(hist.turns).toHaveLength(3);
+    expect(hist.turns[0]).toMatchObject({ userId: 'peer-1', fromPeer: true, userText: '查磁盘' });
+    expect(hist.turns[1]).toMatchObject({ userId: 'peer-2', steer: true, fromPeer: true, userText: '顺便查内存' });
+    expect(hist.turns[2]?.userId).toBe('local-1');
+    expect(hist.turns[2]?.fromPeer).toBeUndefined();
+  });
+});

@@ -213,6 +213,7 @@ export const UserMessage = memo(function UserMessage({
   isFirstTurn = false,
   replySources,
   onJumpSource,
+  peer: peerProp,
 }: {
   text: string;
   attachments: Attachment[];
@@ -226,11 +227,14 @@ export const UserMessage = memo(function UserMessage({
   replySources?: readonly ReplySource[];
   /** 点击引用块跳转到对应原文并短暂闪烁 */
   onJumpSource?: (source: ReplySource) => void;
+  /** 跨机协同来源（结构化标记；未传时退回解析旧版三行说明头） */
+  peer?: { machine: string; title?: string };
 }) {
   const flowMeta = useFlowMeta();
-  // 其它机器委派来的任务：去掉说明头，只显示原始任务正文，气泡改用跨机样式
-  const peer = useMemo(() => parsePeerHeader(fullText), [fullText]);
-  const text = peer ? peer.body : fullText;
+  // 其它机器委派来的任务：优先用结构化 peer prop；旧消息仍从文本信封头解析并剥离说明头
+  const parsedPeer = useMemo(() => parsePeerHeader(fullText), [fullText]);
+  const peer = peerProp ?? parsedPeer;
+  const text = parsedPeer ? parsedPeer.body : fullText;
   const planFrom = isFirstTurn ? flowMeta.planFrom : undefined;
   const trimmedText = text.trimStart();
   const isExecPlan = Boolean(planFrom && trimmedText.startsWith(PLAN_EXEC_PREFIX));

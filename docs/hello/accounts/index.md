@@ -1,0 +1,2 @@
+- 会话换账号：行菜单子面板、计划审批卡选账号、切换接口与安全点流程 → session-switch.md
+- 账户菜单：白屏防护（ErrorBoundary、懒加载重试）、额度判空与先显示已保存值 → account-menu.md

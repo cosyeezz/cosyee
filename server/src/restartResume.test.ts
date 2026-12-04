@@ -183,13 +183,13 @@ describe('Manager.recoverInterrupted 主会话自动续接', () => {
     dots1.markInflight(SID4, dir, 'waiting-user');
 
     // 模拟重启
-    const sent: { id: string; cwd: string; text: string; config: SessionConfig; at: number }[] = [];
+    const sent: { id: string; cwd: string; text: string; config: SessionConfig; opts?: Record<string, unknown>; at: number }[] = [];
     const store2 = new StateStore(stateFile);
     const dots2 = new DotState(store2);
     const stops2 = new StopStore(store2);
     const sendSpy = vi.spyOn(Manager.prototype as any, 'sendInternal').mockImplementation(function (...args: any[]) {
-      const [id, cwd, text, config] = args as [string, string, string, SessionConfig];
-      sent.push({ id, cwd, text, config, at: Date.now() });
+      const [id, cwd, text, config, opts] = args as [string, string, string, SessionConfig, Record<string, unknown> | undefined];
+      sent.push({ id, cwd, text, config, opts, at: Date.now() });
     });
 
     const t0 = Date.now();
@@ -215,7 +215,7 @@ describe('Manager.recoverInterrupted 主会话自动续接', () => {
     // t = 0ms：第 1 个会话（generating）续跑
     vi.advanceTimersByTime(0);
     expect(sent).toHaveLength(1);
-    expect(sent[0]).toMatchObject({ id: SID1, cwd: dir, text: '服务已重启，从中断处继续。', config: CFG });
+    expect(sent[0]).toMatchObject({ id: SID1, cwd: dir, text: '服务已重启，从中断处继续。', config: CFG, opts: { source: 'system' } });
 
     // t = 999ms：第 2 个尚未触发
     vi.advanceTimersByTime(RESUME_STAGGER_MS - 1);
@@ -229,13 +229,14 @@ describe('Manager.recoverInterrupted 主会话自动续接', () => {
       cwd: dir,
       text: '服务已重启，从中断处继续。上次的工具调用在执行中被中断，结果可能不完整，先核实再继续。',
       config: CFG,
+      opts: { source: 'system' },
     });
     expect(sent[1]!.at - t0).toBe(RESUME_STAGGER_MS);
 
     // t = 2000ms：第 3 个会话（drained）续跑
     vi.advanceTimersByTime(RESUME_STAGGER_MS);
     expect(sent).toHaveLength(3);
-    expect(sent[2]).toMatchObject({ id: SID3, cwd: dir, text: '服务已重启，从中断处继续。', config: CFG });
+    expect(sent[2]).toMatchObject({ id: SID3, cwd: dir, text: '服务已重启，从中断处继续。', config: CFG, opts: { source: 'system' } });
     expect(sent[2]!.at - t0).toBe(2 * RESUME_STAGGER_MS);
 
     // 再推进一段时间：waiting-user 仍不续跑、也不记 interrupted stop

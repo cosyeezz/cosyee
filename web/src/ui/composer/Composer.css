@@ -435,3 +435,22 @@
 .cz-composer__btn.is-calling:hover {
   background: #1c8c4b;
 }
+
+/* 新会话底栏：工作空间右侧的「选择账号」；选了账号后名字用主文字色，旁边带一个清除 */
+.cz-composer__foot-left { gap: var(--sp-1); }
+.cz-draft-acct { position: relative; display: flex; align-items: center; min-width: 0; flex: 0 1 auto; }
+.cz-draft-acct__btn { max-width: 200px; color: var(--text-2); }
+.cz-draft-acct__btn.is-picked { color: var(--text); }
+.cz-draft-acct__clear {
+  display: inline-grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+}
+.cz-draft-acct__clear:hover { background: var(--bg-hover); color: var(--text); }

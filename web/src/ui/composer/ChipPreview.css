@@ -28,6 +28,15 @@
   object-fit: contain;
   border-radius: var(--r-sm);
 }
+button.cz-preview__thumb {
+  width: 100%;
+  padding: 0;
+  border: 0;
+  font: inherit;
+  color: inherit;
+}
+.cz-preview__thumb.is-zoomable { cursor: zoom-in; }
+.cz-preview__thumb.is-zoomable:hover img { opacity: .9; }
 .cz-preview__thumb--video { background: #000; overflow: hidden; }
 .cz-preview__thumb video {
   display: block;

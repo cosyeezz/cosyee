@@ -2225,6 +2225,8 @@ export type ClientMsg =
       replyTo?: ReplySource[];
       /** 跨机协同：别的机器上的 agent 委派过来的消息，带来源机器与会话（服务端记进 sessionPeers，列表据此归组） */
       peer?: PeerOrigin;
+      /** 只在 isNew 时有效：新会话固定用这个账号执行（新会话输入框旁「选择账号」），不随全局切换 */
+      account?: string;
     }
   | { t: 'interrupt'; sessionId: string }
   /** 撤回一条还没开始执行的排队消息（CLI cancel_async_message）。结果用 queue.cancelled 回复 */
@@ -2317,6 +2319,13 @@ export interface CosyeeUserEvent {
    * continue = 压缩后的续接消息（前端渲染成系统提示，不显示成用户气泡）。用户自己发的没有
    */
   origin?: 'compact-request' | 'compact-presend' | 'continue';
+  /**
+   * 消息来源：'system' 表示宿主以用户身份代发、非用户意图（如自动 / 手动重试、重启或换账号续接、内部系统通知，不当用户输入、不作标题素材）；
+   * 'peer' 表示跨机 agent 委派发来的消息（作标题素材，前端渲染跨机样式）；
+   * 缺省表示真实本机用户发出的消息。与 origin 独立——origin 会绕过压缩暂存 / 重启暂存并影响前端渲染，
+   * source 不改变投递流程（照常参与排队与暂存），供自动标题与前端渲染区分消息来源。
+   */
+  source?: 'system' | 'peer';
 }
 
 /** 执行中发送的两种排队方式 */

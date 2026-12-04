@@ -169,7 +169,7 @@ export function makeTurn(
   index: number,
   text: string,
   at: number,
-  extra?: { userId?: string; steer?: boolean; origin?: CosyeeUserEvent['origin'] },
+  extra?: { userId?: string; steer?: boolean; origin?: CosyeeUserEvent['origin']; fromPeer?: boolean },
 ): Turn {
   const { userText, attachments } = parseUserText(text);
   const origin = extra?.origin;
@@ -185,6 +185,7 @@ export function makeTurn(
   return {
     id: `t${index}`,
     ...(extra?.userId ? { userId: extra.userId } : {}),
+    ...(extra?.fromPeer ? { fromPeer: true } : {}),
     ...(extra?.steer ? { steer: true } : {}),
     ...(local ? { local: true } : {}),
     ...(isContinue ? { note: 'continue' as const } : {}),

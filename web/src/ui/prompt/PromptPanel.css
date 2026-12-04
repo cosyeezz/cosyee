@@ -132,8 +132,10 @@
 }
 .cz-prompt__path { font-size: var(--fs-xs); color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cz-prompt__actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--sp-2); }
-/* 左侧提示：修改意见写在下方主输入框。两个按钮编成一组靠右，窄了整组换到下一行，不拆开 */
-.cz-prompt__btns { display: flex; gap: var(--sp-2); margin-left: auto; }
+/* 左侧提示：修改意见写在下方主输入框。按钮编成一组靠右；整组放不下时组内自己折行，不溢出卡片 */
+.cz-prompt__btns { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--sp-2); min-width: 0; max-width: 100%; margin-left: auto; }
+/* 已选账号：名字太长时省略，不把按钮组撑破 */
+.cz-prompt__btn--acct { max-width: 200px; overflow: hidden; text-overflow: ellipsis; }
 .cz-prompt__tip {
   flex: 1 1 auto;
   min-width: 0;

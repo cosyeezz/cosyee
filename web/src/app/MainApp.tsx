@@ -32,6 +32,7 @@ import { excludePinned, samePath } from '../ui/sidebar/sidebarUtil';
 import { WorkspaceMenu } from '../ui/sidebar/WorkspaceMenu';
 import { SessionHeader } from '../ui/header/SessionHeader';
 import { useSessionAccount } from './useSessionAccount';
+import { DraftAccountPicker } from '../ui/composer/DraftAccountPicker';
 import type { ClaudeAccountModels, DelegateModelsEntry } from '../ui/context/Subagents';
 import type { Billing } from '../ui/context/UsageSection';
 import { isHiddenTurn } from '../ui/flow/format';
@@ -625,7 +626,7 @@ export function MainApp() {
   }, []);
   /** 当前打开的会话所属的目录（没有打开会话时就是当前工作空间） */
   const selCwd = sel?.cwd ?? cwd;
-  const { view, patch, loadOlder, ensureLoaded } = useSessionStream(sel?.id ?? null, selCwd, sel?.fresh ?? false);
+  const { view, patch, loadOlder, loadAllOlder, ensureLoaded } = useSessionStream(sel?.id ?? null, selCwd, sel?.fresh ?? false);
 
   const viewTurnsRef = useRef<readonly Turn[]>([]);
   viewTurnsRef.current = view?.conv.turns ?? [];
@@ -1078,6 +1079,11 @@ export function MainApp() {
 
   // ───────────── 发送、中断、配置 ─────────────
 
+  // 新会话底栏选的执行账号：按草稿会话 id 记，换了草稿就不算数
+  const [draftAcct, setDraftAcct] = useState<{ id: string; account: string } | null>(null);
+  const draftAcctRef = useRef(draftAcct);
+  draftAcctRef.current = draftAcct;
+
   /** 向指定会话发一条消息（sendText 与 startInNewSession 共用，避免 setSel 后闭包仍持有旧会话） */
   const dispatchSend = useCallback((
     target: { id: string; cwd: string; isNew: boolean; config: SessionConfig },
@@ -1085,6 +1091,10 @@ export function MainApp() {
     mode?: QueueMode,
     replyTo?: ReplySource[],
   ): string => {
+    // 新会话底栏选了账号：首条消息带上，服务端把新会话固定到该账号
+    const pick = draftAcctRef.current;
+    const account = target.isNew && pick && pick.id === target.id ? pick.account : undefined;
+    if (account) setDraftAcct(null);
     // 任何方式发出消息，立刻停止正在进行的朗读（含手动朗读）并清空队列
     call.onUserTextSent();
     sentIds.current.add(target.id);
@@ -1103,6 +1113,7 @@ export function MainApp() {
       id: msgId,
       ...(mode ? { mode } : {}),
       ...(hasReplyTo ? { replyTo } : {}),
+      ...(account ? { account } : {}),
     });
     if (hasReplyTo) {
       patch((v) => {
@@ -1403,6 +1414,21 @@ export function MainApp() {
       .catch((e) => flash(`分支失败：${errText(e)}`));
   }, [sel, selCwd, config, selectSession, flash]);
 
+  // 新会话底栏选 / 清执行账号：服务端立即固定并用该账号重新预热（首条消息直接复用预热进程），顺带刷新上下文面板；
+  // 失败时退回原来的选择。首条消息仍带上账号，作为兜底
+  const pickDraftAccount = useCallback((account: string | null) => {
+    if (!sel) return;
+    const { id, cwd: dir } = sel;
+    const prev = draftAcctRef.current;
+    setDraftAcct(account ? { id, account } : null);
+    api.setDraftAccount(id, dir, account)
+      .then((u) => { if (u) patch((v) => { if (v.id === id) v.context = u; }); })
+      .catch((e) => {
+        setDraftAcct((cur) => (cur?.id === id && cur.account === (account ?? undefined) ? prev : cur));
+        flash(`选择账号失败：${errText(e)}`);
+      });
+  }, [sel, patch, flash]);
+
   // ───────────── 上下文面板 ─────────────
 
   const refreshContext = useCallback((opts?: { background?: boolean }) => {
@@ -1700,10 +1726,10 @@ export function MainApp() {
     (source: ReplySource) => ensureLoaded((c) => c.turns.some((t) => t.userId === source.msgId || t.id === source.msgId)),
     [ensureLoaded],
   );
-  // 双击 Esc 打开回退列表时，若还有更早页则后台补全全部轮次
+  // 双击 Esc 打开回退列表时，若还有更早页则一次补全全部轮次
   const onOpenRewind = useCallback(() => {
-    if (view?.hasMore) void ensureLoaded(() => false);
-  }, [view?.hasMore, ensureLoaded]);
+    if (view?.hasMore) void loadAllOlder();
+  }, [view?.hasMore, loadAllOlder]);
 
   // 打开已有会话时后端若没有缓存（例如刚重启），自动采集一次，不用再点「刷新」；
   // 新会话草稿也自动采集（后端用 --session-id 拉起探测进程），这样发第一条消息前就能调整 skill / MCP。
@@ -2182,6 +2208,8 @@ export function MainApp() {
     setImageViewer((v) => ({
       paths: req.paths,
       index: req.index,
+      srcs: req.srcs,
+      virtual: req.virtual,
       opener: opener ?? (document.activeElement as HTMLElement | null),
       nonce: (v?.nonce ?? 0) + 1,
     }));
@@ -2230,12 +2258,13 @@ export function MainApp() {
       delegates: view?.delegates ?? NO_JOBS,
       planHandoffs: current?.planHandoffs,
       planFrom: current?.planFrom,
+      peer: current?.peer,
       sessionId: current?.id,
       findSession,
       onJumpSession,
       focusTool,
     }),
-    [mcpKey, subagents?.config, pricing, view?.delegates, current?.planHandoffs, current?.planFrom, current?.id, findSession, onJumpSession, focusTool],
+    [mcpKey, subagents?.config, pricing, view?.delegates, current?.planHandoffs, current?.planFrom, current?.peer, current?.id, findSession, onJumpSession, focusTool],
   );
 
   // 输入框是浮在会话流上的磨砂卡片：量出它的高度，会话流底部按 --composer-h 让出位置
@@ -2343,6 +2372,7 @@ export function MainApp() {
             hasMore={view?.hasMore ?? false}
             loadingMore={view?.loadingMore ?? false}
             onLoadMore={loadOlder}
+            onLoadAllMore={loadAllOlder}
             turnOffset={view?.conv.turnOffset ?? 0}
             onEnsureSource={onEnsureSource}
             footer={
@@ -2462,16 +2492,25 @@ export function MainApp() {
           modelList={modelList}
           onRefreshModels={refreshModels}
           footLeft={showWorkspacePicker ? (
-            // 只在新会话（还没发出第一条消息）时显示；会话开始后工作空间就固定了
-            <WorkspaceMenu
-              workspaces={wsState.list}
-              currentWorkspace={selCwd}
-              onSelectWorkspace={selectWorkspace}
-              onOpenFolder={openFolder}
-              onMoveToTop={moveWorkspaceTop}
-              onRemove={removeWorkspace}
-              onReveal={remote ? undefined : revealWorkspace}
-            />
+            // 只在新会话（还没发出第一条消息）时显示；会话开始后工作空间与账号就固定了
+            <>
+              <WorkspaceMenu
+                workspaces={wsState.list}
+                currentWorkspace={selCwd}
+                onSelectWorkspace={selectWorkspace}
+                onOpenFolder={openFolder}
+                onMoveToTop={moveWorkspaceTop}
+                onRemove={removeWorkspace}
+                onReveal={remote ? undefined : revealWorkspace}
+              />
+              {sel && acctUi.draftAccounts && (
+                <DraftAccountPicker
+                  menu={acctUi.draftAccounts}
+                  value={draftAcct && draftAcct.id === sel.id ? draftAcct.account : null}
+                  onChange={pickDraftAccount}
+                />
+              )}
+            </>
           ) : undefined}
         />
       </div>
@@ -2805,6 +2844,8 @@ export function MainApp() {
             key={imageViewer.nonce}
             paths={imageViewer.paths}
             initialIndex={imageViewer.index}
+            srcs={imageViewer.srcs}
+            virtual={imageViewer.virtual}
             opener={imageViewer.opener}
             onClose={closeImage}
           />

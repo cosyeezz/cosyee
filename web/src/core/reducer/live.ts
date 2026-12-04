@@ -54,7 +54,7 @@ export function startTurn(
   s: ConvState,
   text: string,
   at: number,
-  opts: { id?: string; steer?: boolean; origin?: CosyeeUserEvent['origin'] } = {},
+  opts: { id?: string; steer?: boolean; origin?: CosyeeUserEvent['origin']; fromPeer?: boolean } = {},
 ): ConvState {
   if (opts.id && s.turns.some((t) => t.userId === opts.id)) return s;
   let turns = s.turns;
@@ -66,7 +66,7 @@ export function startTurn(
     turns = [...turns.slice(0, -1), c];
   }
   const offset = s.turnOffset ?? 0;
-  const turn = makeTurn(offset + turns.length, text, at, { userId: opts.id, steer: opts.steer, origin: opts.origin });
+  const turn = makeTurn(offset + turns.length, text, at, { userId: opts.id, steer: opts.steer, origin: opts.origin, fromPeer: opts.fromPeer });
   // 用户输入「/技能名 参数」：CLI 实时不回传正文，只记一条没有 body 的手动加载
   const cmd = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(text.trim());
   if (cmd && s.meta.skills?.includes(cmd[1]!)) addUserSkill(turn, cmd[1]!, (cmd[2] ?? '').trim());
@@ -437,6 +437,7 @@ export function applyLive(s: ConvState, e: unknown, now: number): ConvState {
         id: str(e.id) || undefined,
         steer: e.mode === 'next',
         origin,
+        fromPeer: e.source === 'peer' || undefined,
       });
     }
     case 'system':

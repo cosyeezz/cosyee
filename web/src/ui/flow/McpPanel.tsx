@@ -1,6 +1,7 @@
 // MCP 服务列表（供 SessionDock 使用）：每个服务一行，行内列出各工具，点击工具在其下方展开每次调用的入参与结果。
 import { memo, useCallback, useState } from 'react';
 import type { ToolStep } from '@cosyee/shared';
+import { useFiles } from '../files/FileContext';
 import { Icon } from '../icons/Icon';
 import { toolContentToText } from './format';
 import type { McpServerGroup, McpToolGroup } from './mcp';
@@ -15,21 +16,42 @@ function pretty(v: unknown): string {
   }
 }
 
-/** 结果：文本块当文字；图片块有数据就显示，否则标「[图片]」 */
+const imageSrc = (b: unknown): string | null => {
+  const o = b && typeof b === 'object' ? (b as Record<string, any>) : null;
+  return o?.type === 'image' && o.source?.type === 'base64' && o.source.data
+    ? `data:${o.source.media_type ?? 'image/png'};base64,${o.source.data}`
+    : null;
+};
+
+/** 结果：文本块当文字；图片块有数据就显示（点击放大，同一结果里的多张图可切换），否则标「[图片]」 */
 function ResultView({ content }: { content: unknown }) {
+  const files = useFiles();
   if (!Array.isArray(content)) {
     const t = toolContentToText(content);
     return t ? <pre className="cz-flow__ppre">{t}</pre> : <div className="cz-flow__pdetail-note">（无输出）</div>;
   }
+  const srcs = content.map(imageSrc).filter((s): s is string => !!s);
+  const names = srcs.map((_, i) => (srcs.length > 1 ? `MCP 返回的图片 ${i + 1}` : 'MCP 返回的图片'));
   return (
     <>
       {content.map((b, i) => {
-        const o = b && typeof b === 'object' ? (b as Record<string, any>) : null;
-        const src =
-          o?.type === 'image' && o.source?.type === 'base64' && o.source.data
-            ? `data:${o.source.media_type ?? 'image/png'};base64,${o.source.data}`
-            : null;
-        if (src) return <img key={i} className="cz-flow__pimg" src={src} alt="MCP 返回的图片" />;
+        const src = imageSrc(b);
+        if (src) {
+          const img = <img className="cz-flow__pimg" src={src} alt="MCP 返回的图片" draggable={false} />;
+          if (!files?.openImage) return <span key={i}>{img}</span>;
+          return (
+            <button
+              key={i}
+              type="button"
+              className="cz-flow__pimg-btn"
+              title="点击放大"
+              aria-label="放大查看 MCP 返回的图片"
+              onClick={(e) => files.openImage!({ paths: names, index: srcs.indexOf(src), srcs, virtual: true }, e.currentTarget)}
+            >
+              {img}
+            </button>
+          );
+        }
         const t = toolContentToText([b]);
         return t ? (
           <pre key={i} className="cz-flow__ppre">

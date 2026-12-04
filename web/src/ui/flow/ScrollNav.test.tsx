@@ -12,25 +12,36 @@ let root: Root | null = null;
 let host: HTMLElement | null = null;
 
 /** 可滚动的假容器：scrollTop 可写，scrollTo 记录调用，两个回合的答复在内容坐标 300 / 900 处 */
-function setup(startTop = 500) {
+function setup(
+  startTop = 500,
+  extra?: { hasMore?: boolean; onLoadOlder?: () => Promise<boolean>; onLoadAllOlder?: () => Promise<boolean> },
+) {
   host = document.createElement('div');
   document.body.appendChild(host);
   const sc = document.createElement('div');
   let top = startTop;
+  let scrollHeight = MAX + 600;
   Object.defineProperty(sc, 'scrollTop', { get: () => top, set: (v: number) => void (top = v), configurable: true });
-  Object.defineProperty(sc, 'scrollHeight', { value: MAX + 600, configurable: true });
+  Object.defineProperty(sc, 'scrollHeight', { get: () => scrollHeight, configurable: true });
   Object.defineProperty(sc, 'clientHeight', { value: 600, configurable: true });
   const rect = (t: number) => ({ top: t, bottom: t + 20, left: 0, right: 0, width: 0, height: 20, x: 0, y: t, toJSON: () => ({}) }) as DOMRect;
   sc.getBoundingClientRect = () => rect(0);
-  for (const y of [300, 900]) {
+  const pointYs: number[] = [];
+  const addPoint = (y: number) => {
+    const idx = pointYs.length;
+    pointYs.push(y);
     const turn = document.createElement('div');
     turn.className = 'cz-flow__turn is-done';
     const a = document.createElement('div');
     a.className = 'cz-flow__answer';
-    a.getBoundingClientRect = () => rect(y - top);
+    a.getBoundingClientRect = () => rect(pointYs[idx]! - top);
     turn.appendChild(a);
     sc.appendChild(turn);
-  }
+  };
+  const shiftPoints = (delta: number) => {
+    for (let i = 0; i < pointYs.length; i++) pointYs[i]! += delta;
+  };
+  for (const y of [300, 900]) addPoint(y);
   const scrollTo = vi.fn((o: ScrollToOptions) => {
     if (typeof o.top === 'number') top = o.top;
   });
@@ -39,13 +50,29 @@ function setup(startTop = 500) {
 
   const onJumpBottom = vi.fn();
   root = createRoot(host);
-  act(() => root!.render(<ScrollNav scrollRef={{ current: sc }} onJumpBottom={onJumpBottom} />));
+  const render = (props = extra) =>
+    act(() =>
+      root!.render(
+        <ScrollNav
+          scrollRef={{ current: sc }}
+          onJumpBottom={onJumpBottom}
+          hasMore={props?.hasMore}
+          onLoadOlder={props?.onLoadOlder}
+          onLoadAllOlder={props?.onLoadAllOlder}
+        />,
+      ),
+    );
+  render();
 
   const btn = (dir: 'top' | 'bottom') => host!.querySelector(`.cz-flow__nav--${dir}`) as HTMLButtonElement;
   return {
     sc,
     scrollTo,
     onJumpBottom,
+    addPoint,
+    shiftPoints,
+    setScrollHeight: (h: number) => { scrollHeight = h; },
+    setTop: (v: number) => { top = v; },
     up: () => btn('top'),
     down: () => btn('bottom'),
     scrollTo_: (v: number) =>
@@ -179,5 +206,54 @@ describe('ScrollNav 单击 / 双击', () => {
     v.wait(1000);
     expect(v.scrollTo).not.toHaveBeenCalled();
     expect(v.onJumpBottom).toHaveBeenCalledTimes(1);
+  });
+
+  it('hasMore 时双击「上」：先加载全部更早历史再滚到顶部', async () => {
+    let resolveAll!: (ok: boolean) => void;
+    const onLoadAllOlder = vi.fn(() => new Promise<boolean>((r) => { resolveAll = r; }));
+    const v = setup(1000, { hasMore: true, onLoadAllOlder });
+    v.scrollTo_(950);
+    v.click(v.up());
+    v.wait(100);
+    v.click(v.up());
+    expect(onLoadAllOlder).toHaveBeenCalledTimes(1);
+    expect(v.scrollTo).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveAll(true);
+      await Promise.resolve();
+    });
+    v.wait(50);
+    expect(v.scrollTo).toHaveBeenCalledTimes(1);
+    expect(v.scrollTo).toHaveBeenCalledWith(expect.objectContaining({ top: 0 }));
+  });
+
+  it('hasMore 时单击「上」：已到已加载顶部时先加载上一轮再跳到新交付点；未到顶时不触发加载', async () => {
+    let v!: ReturnType<typeof setup>;
+    const onLoadOlder = vi.fn(async () => {
+      // 模拟在顶部插入一轮（+500px，原有交付点整体下移 500，scrollTop 同步补偿 +500，新交付点位于内容坐标 200）
+      v.shiftPoints(500);
+      v.setScrollHeight(MAX + 1100);
+      v.setTop(v.sc.scrollTop + 500);
+      v.addPoint(200);
+      return true;
+    });
+    v = setup(1000, { hasMore: true, onLoadOlder });
+
+    // 1) 当前在 950，上方还有已加载的 900 交付点：不触发加载
+    v.scrollTo_(950);
+    v.click(v.up());
+    v.wait(DOUBLE_CLICK_MS);
+    expect(onLoadOlder).not.toHaveBeenCalled();
+    expect(v.scrollTo).toHaveBeenLastCalledWith(expect.objectContaining({ top: 900 - POINT_MARGIN }));
+
+    // 2) 当前在 200（已位于所有已加载交付点之上）：触发 onLoadOlder，完成后跳到新交付点 200 - POINT_MARGIN
+    v.scrollTo_(200);
+    v.click(v.up());
+    v.wait(DOUBLE_CLICK_MS);
+    expect(onLoadOlder).toHaveBeenCalledTimes(1);
+    await act(async () => { await Promise.resolve(); });
+    v.wait(50);
+    expect(v.scrollTo).toHaveBeenLastCalledWith(expect.objectContaining({ top: 200 - POINT_MARGIN }));
   });
 });

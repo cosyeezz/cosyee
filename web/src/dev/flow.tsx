@@ -534,6 +534,8 @@ export default function FlowDev() {
         setImageViewer((v) => ({
           paths: req.paths,
           index: req.index,
+          srcs: req.srcs,
+          virtual: req.virtual,
           opener: el ?? (document.activeElement as HTMLElement | null),
           nonce: (v?.nonce ?? 0) + 1,
         }));
@@ -688,6 +690,8 @@ export default function FlowDev() {
           key={imageViewer.nonce}
           paths={imageViewer.paths}
           initialIndex={imageViewer.index}
+          srcs={imageViewer.srcs}
+          virtual={imageViewer.virtual}
           opener={imageViewer.opener}
           onClose={closeImage}
         />

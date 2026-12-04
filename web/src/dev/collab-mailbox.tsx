@@ -1,7 +1,7 @@
 // 跨机协作界面验收页：侧栏「跨机协作」组 + 跨机用户消息气泡（假数据）
 // http://127.0.0.1:5173/?dev=collab-mailbox&theme=dark|light
 import { useLayoutEffect } from 'react';
-import { formatPeerHeader, type SessionSummary, type Workspace } from '@cosyee/shared';
+import type { SessionSummary, Workspace } from '@cosyee/shared';
 import { Sidebar } from '../ui/sidebar/Sidebar';
 import { UserMessage } from '../ui/flow/UserMessage';
 
@@ -28,15 +28,9 @@ const SESSIONS: SessionSummary[] = [
   ...PINNED,
 ];
 
-const MSG_A = formatPeerHeader(
-  { machine: 'mac-mini', title: '发版前检查' },
-  '在本机跑一遍 `npm run build`，把 **签名失败** 的完整报错贴回来，并检查钥匙串里证书是否过期。',
-);
-const MSG_B = formatPeerHeader({ machine: 'build-box' }, '追加：顺便看下最近 3 次 nightly 的耗时变化。');
-const MSG_LONG = formatPeerHeader(
-  { machine: 'nas', title: '一个非常非常长的来源会话标题，用来检查顶部来源行在窄宽时的截断表现是否正常' },
-  Array.from({ length: 24 }, (_, i) => `第 ${i + 1} 步：检查对应目录并记录结果。`).join('\n'),
-);
+const MSG_A = '在本机跑一遍 `npm run build`，把 **签名失败** 的完整报错贴回来，并检查钥匙串里证书是否过期。';
+const MSG_B = '追加：顺便看下最近 3 次 nightly 的耗时变化。';
+const MSG_LONG = Array.from({ length: 24 }, (_, i) => `第 ${i + 1} 步：检查对应目录并记录结果。`).join('\n');
 
 export default function CollabMailboxDev() {
   useLayoutEffect(() => {
@@ -68,9 +62,13 @@ export default function CollabMailboxDev() {
       </div>
       <main className="dev-collab__flow" style={{ flex: 1, minWidth: 0, overflow: 'auto', padding: 'var(--sp-5)', display: 'flex', flexDirection: 'column', gap: 'var(--sp-5)' }}>
         <UserMessage text="普通的本机用户消息：帮我看下侧栏分组。" attachments={[]} />
-        <UserMessage text={MSG_A} attachments={[]} onFork={() => {}} />
-        <UserMessage text={MSG_B} attachments={[]} />
-        <UserMessage text={MSG_LONG} attachments={[]} />
+        <UserMessage text={MSG_A} attachments={[]} peer={{ machine: 'mac-mini', title: '发版前检查' }} onFork={() => {}} />
+        <UserMessage text={MSG_B} attachments={[]} peer={{ machine: 'build-box' }} />
+        <UserMessage
+          text={MSG_LONG}
+          attachments={[]}
+          peer={{ machine: 'nas', title: '一个非常非常长的来源会话标题，用来检查顶部来源行在窄宽时的截断表现是否正常' }}
+        />
       </main>
     </div>
   );

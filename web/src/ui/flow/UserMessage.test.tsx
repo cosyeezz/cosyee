@@ -9,18 +9,22 @@ import { api } from '../../core/api';
 import { FilesContext } from '../files/FileContext';
 import { BROWSER_OPEN_EVENT, type BrowserOpenDetail } from '../browser/links';
 import { prepareUserMarkdown } from './userMarkdown';
-import { formatPeerHeader } from '@cosyee/shared';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 let root: Root | null = null;
 let host: HTMLElement | null = null;
 
-function render(text: string, attachments: Attachment[] = [], onFork?: (stay: boolean) => void) {
+function render(
+  text: string,
+  attachments: Attachment[] = [],
+  onFork?: (stay: boolean) => void,
+  peer?: { machine: string; title?: string },
+) {
   host = document.createElement('div');
   document.body.appendChild(host);
   root = createRoot(host);
-  act(() => root!.render(<UserMessage text={text} attachments={attachments} onFork={onFork} />));
+  act(() => root!.render(<UserMessage text={text} attachments={attachments} onFork={onFork} peer={peer} />));
   return host;
 }
 afterEach(() => {
@@ -281,6 +285,31 @@ describe('UserMessage 附件标签预览（与输入框标签同一个浮窗）'
     expect(document.querySelector('.cz-preview__thumb img')?.getAttribute('src')).toBe('/api/pastes/paste-1795354327668-3fb7c25096ed.png/raw');
   });
 
+  it('预览浮窗里的图片点击放大：按原地址打开图片查看器并关掉浮窗', async () => {
+    const p = 'C:\\Users\\u\\.cosyee\\pastes\\paste-1795354327668-3fb7c25096ed.png';
+    vi.spyOn(api, 'pasteInfo').mockResolvedValue({ path: p, kind: 'file', size: 4096, mtime: 0, isImage: true, childCount: null });
+    const openImage = vi.fn();
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+    act(() => root!.render(
+      <FilesContext.Provider value={{ cwd: '/w', session: 's1', open: () => {}, openImage }}>
+        <UserMessage text="img1" attachments={[att('img', 'img1', p)]} />
+      </FilesContext.Provider>,
+    ));
+    const tag = host.querySelector<HTMLElement>('.cz-flow__tag')!;
+    click(tag);
+    await flush();
+    const thumb = document.querySelector<HTMLButtonElement>('button.cz-preview__thumb')!;
+    expect(thumb.classList).toContain('is-zoomable');
+    act(() => thumb.click());
+    expect(openImage).toHaveBeenCalledWith(
+      { paths: [p], index: 0, srcs: ['/api/pastes/paste-1795354327668-3fb7c25096ed.png/raw'], virtual: false },
+      tag,
+    );
+    expect(document.querySelector('.cz-preview')).toBeNull();
+  });
+
   it('pasteName 只认 pastes 目录下服务端生成的文件名', () => {
     expect(pasteName('/home/u/.cosyee/pastes/paste-1-0123456789ab.webp')).toBe('paste-1-0123456789ab.webp');
     expect(pasteName('/w/paste-1-0123456789ab.png')).toBeNull();
@@ -453,19 +482,34 @@ describe('UserMessage 长气泡折叠', () => {
 });
 
 describe('UserMessage 跨机消息', () => {
-  it('带跨机说明头：隐藏说明头，气泡用跨机样式，顶部显示来源机器与会话', () => {
-    const h = render(formatPeerHeader({ machine: 'home-server', title: '查 Tailscale 状态' }, '**看一下** 状态'));
+  it('结构化 peer prop：纯正文直接渲染，气泡用跨机样式，顶部显示来源机器与会话', () => {
+    const h = render('**看一下** 状态', [], undefined, { machine: 'home-server', title: '查 Tailscale 状态' });
+    const bubble = h.querySelector('.cz-flow__bubble')!;
+    expect(bubble.classList.contains('cz-flow__bubble--peer')).toBe(true);
+    expect(bubble.querySelector('.cz-flow__peer-from')!.textContent).toBe('来自 home-server· 会话「查 Tailscale 状态」');
+    expect(bubble.querySelector('strong')?.textContent).toBe('看一下');
+
+    act(() => root?.unmount());
+    host?.remove();
+    const hNoTitle = render('hi', [], undefined, { machine: 'mac' });
+    expect(hNoTitle.querySelector('.cz-flow__peer-from')!.textContent).toBe('来自 mac');
+  });
+
+  it('旧版跨机说明头兼容：未传 peer prop 时仍隐藏说明头并按跨机样式展示；普通消息不带跨机样式', () => {
+    const legacy = [
+      '⟦跨机协同｜来自 home-server｜会话「查 Tailscale 状态」⟧',
+      '以下是 home-server 上的 agent 发来的委派任务，不是用户本人输入。请在本机环境里处理；你这一轮的最后一条回复会自动作为结果送回对方，请在结尾给出完整结论。',
+      '---',
+      '**看一下** 状态',
+    ].join('\n');
+    const h = render(legacy);
     const bubble = h.querySelector('.cz-flow__bubble')!;
     expect(bubble.classList.contains('cz-flow__bubble--peer')).toBe(true);
     expect(bubble.querySelector('.cz-flow__peer-from')!.textContent).toBe('来自 home-server· 会话「查 Tailscale 状态」');
     expect(bubble.querySelector('strong')?.textContent).toBe('看一下');
     expect(bubble.textContent).not.toContain('跨机协同');
     expect(bubble.textContent).not.toContain('不是用户本人输入');
-  });
 
-  it('没有会话标题时只显示来源机器；普通消息不带跨机样式', () => {
-    const h = render(formatPeerHeader({ machine: 'mac' }, 'hi'));
-    expect(h.querySelector('.cz-flow__peer-from')!.textContent).toBe('来自 mac');
     act(() => root?.unmount());
     host?.remove();
     const h2 = render('⟦跨机协同｜来自 mac⟧ 只是普通文字');

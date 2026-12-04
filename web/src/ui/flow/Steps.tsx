@@ -7,7 +7,6 @@ import { CodeBlock } from './Markdown';
 import { toolIconName } from './toolIcon';
 import { toolLabel } from '../../core/reducer/util';
 import { useFiles } from '../files/FileContext';
-import { displayTitle } from '../sidebar/sidebarUtil';
 import { useFlowMeta } from './flowContext';
 import { describeToolInput, parseAskAnswers, parseAskQuestions, planOf, planVerdict, toolContentToText, toolFilePath, toolLine, truncateText } from './format';
 import { hasThinkingText, thinkingFirstLine, thinkingTokensLabel } from './thinking';
@@ -185,8 +184,6 @@ const ToolRow = memo(function ToolRow({ step, turnActive }: { step: ToolStep; tu
   const pathLabel = step.summary?.startsWith(prefix) && step.summary.length > prefix.length ? step.summary.slice(prefix.length) : filePath;
   const line = toolLine(step);
   const interactive = step.name === 'AskUserQuestion' || step.name === 'ExitPlanMode';
-  const handoffTarget = handoff ? flowMeta.findSession?.(handoff.to) : undefined;
-  const handoffTitle = handoffTarget ? displayTitle(handoffTarget.title) : '执行会话';
   const toggle = () => setOpen((v) => !v);
   const icon = <Icon name={toolIconName(step.name, isError)} size={16} running={running} className="cz-flow__tool-icon" />;
   return (
@@ -210,30 +207,6 @@ const ToolRow = memo(function ToolRow({ step, turnActive }: { step: ToolStep; tu
           <button type="button" className="cz-flow__row-btn cz-flow__row-btn--tail" aria-expanded={open} aria-label={open ? '收起工具详情' : '展开工具详情'} onClick={toggle}>
             {isError && <span className="cz-flow__badge">失败</span>}
           </button>
-        </div>
-      ) : handoff ? (
-        <div className="cz-flow__row-split cz-flow__row-split--handoff">
-          <button type="button" className="cz-flow__row-btn cz-flow__row-btn--grow" aria-expanded={open} onClick={toggle}>
-            {icon}
-            <span className="cz-flow__tool-summary" title={line}>
-              {line}
-            </span>
-            {isError && <span className="cz-flow__badge">失败</span>}
-          </button>
-          <span className="cz-flow__plan-handoff">
-            <span className="cz-flow__plan-handoff-label">已在新会话执行 →</span>
-            {handoffTarget?.dot && <span className={`cz-flow__plan-dot cz-flow__plan-dot--${handoffTarget.dot}`} />}
-            <span className="cz-flow__plan-handoff-title" title={handoffTitle}>{handoffTitle}</span>
-            {flowMeta.onJumpSession && (
-              <button
-                type="button"
-                className="ui-link cz-flow__plan-open"
-                onClick={() => flowMeta.onJumpSession!(handoff.to)}
-              >
-                打开
-              </button>
-            )}
-          </span>
         </div>
       ) : (
         <button type="button" className="cz-flow__row-btn" aria-expanded={open} onClick={toggle}>

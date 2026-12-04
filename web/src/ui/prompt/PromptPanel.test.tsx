@@ -129,66 +129,104 @@ describe('PromptPanel 计划', () => {
   });
 
   const accountMenu = (): PlanAccountMenu => ({
-    options: [
-      { id: 'acc2', label: '账号二', remainPct: 60, disabled: false },
-      { id: 'acc3', label: '账号三', remainPct: null, disabled: true, note: '登录已过期' },
+    from: { id: 'acc1', label: '账号一' },
+    targets: [
+      { id: 'acc2', label: '账号二', quota: null, disabled: false },
+      { id: 'acc3', label: '账号三', quota: undefined, disabled: true, note: '登录已过期' },
     ],
     onOpen: vi.fn(),
   });
-  const menuRow = (text: string) =>
-    [...document.querySelectorAll('[data-cz-menu] [role="menuitem"]')].find((r) => r.textContent?.includes(text)) as HTMLElement | undefined;
+  // 账号切换框渲染在 body 里（portal），不在卡片 host 内
+  const dialogBtn = (text: string) =>
+    [...document.querySelectorAll('.cz-acct-dlg button')].find((b) => b.textContent?.trim() === text) as HTMLButtonElement | undefined;
+  const dialogRadio = (text: string) =>
+    [...document.querySelectorAll('.cz-swacct [role="radio"]')].find((r) => r.textContent?.includes(text)) as HTMLButtonElement | undefined;
+  /** 点「选择账号」→ 在弹窗里点选 → 点「选择」，返回卡片上的按钮 */
+  const pick = (m: ReturnType<typeof mount>, text: string) => {
+    m.click(m.btn('选择账号'));
+    m.click(dialogRadio(text)!);
+    m.click(dialogBtn('选择')!);
+  };
 
-  it('换账号执行：没有可选账号或缺回调时不显示', () => {
-    const has = (m: ReturnType<typeof mount>) => [...m.host.querySelectorAll('button')].some((b) => b.textContent?.includes('换账号执行'));
+  it('选择账号：没有可选账号或缺回调时不显示', () => {
+    const has = (m: ReturnType<typeof mount>) => [...m.host.querySelectorAll('button')].some((b) => b.textContent?.includes('选择账号'));
     expect(has(mount([plan], { onHandoff: vi.fn(async () => {}), onSwitchApprove: vi.fn(async () => {}) }))).toBe(false);
     act(() => root?.unmount()); host?.remove();
     expect(has(mount([plan], { onHandoff: vi.fn(async () => {}), accountMenu: accountMenu() }))).toBe(false);
     act(() => root?.unmount()); host?.remove();
-    expect(has(mount([plan], { onHandoff: vi.fn(async () => {}), onSwitchApprove: vi.fn(async () => {}), accountMenu: { options: [], onOpen: vi.fn() } }))).toBe(false);
+    expect(has(mount([plan], { onHandoff: vi.fn(async () => {}), onSwitchApprove: vi.fn(async () => {}), accountMenu: { from: null, targets: [], onOpen: vi.fn() } }))).toBe(false);
   });
 
-  it('换账号执行 → 当前窗口：调 onSwitchApprove，进行中禁用所有按钮', async () => {
+  it('选择账号：打开复用的账号切换框（只选择，不显示风险信息与单次/固定），不含当前账号', () => {
+    const menu = accountMenu();
+    const m = mount([plan], { onHandoff: vi.fn(async () => {}), onSwitchApprove: vi.fn(async () => {}), accountMenu: menu });
+    m.click(m.btn('选择账号'));
+    expect(menu.onOpen).toHaveBeenCalledTimes(1);
+    expect(document.querySelector('.cz-swacct__head')?.textContent).toContain('选择执行账号');
+    expect(dialogRadio('账号一')).toBeUndefined();
+    expect(dialogRadio('账号二')).toBeDefined();
+    expect(document.querySelector('.cz-swacct__facts')).toBeNull();
+    expect(document.querySelector('.cz-swacct__mode')).toBeNull();
+    expect(dialogBtn('选择')).toBeDefined();
+  });
+
+  it('选择账号：只决定账号，不切换；按钮显示所选账号', () => {
+    const onSwitchApprove = vi.fn(async () => {});
+    const onHandoff = vi.fn(async () => {});
+    const m = mount([plan], { onHandoff, onSwitchApprove, accountMenu: accountMenu() });
+    pick(m, '账号二');
+    expect(onSwitchApprove).not.toHaveBeenCalled();
+    expect(onHandoff).not.toHaveBeenCalled();
+    expect(m.onReply).not.toHaveBeenCalled();
+    expect(m.btn('账号：账号二')).toBeDefined();
+  });
+
+  it('选择账号：登录失效的账号置灰，选不了', () => {
+    const m = mount([plan], { onHandoff: vi.fn(async () => {}), onSwitchApprove: vi.fn(async () => {}), accountMenu: accountMenu() });
+    m.click(m.btn('选择账号'));
+    const row = dialogRadio('账号三')!;
+    expect(row.disabled).toBe(true);
+    expect(row.textContent).toContain('登录已过期');
+  });
+
+  it('所选账号 → 批准并执行：先切到该账号并固定，进行中禁用所有按钮，成功后恢复', async () => {
     let ok!: () => void;
     const onSwitchApprove = vi.fn(() => new Promise<void>((r) => { ok = r; }));
     const onHandoff = vi.fn(async () => {});
-    const menu = accountMenu();
-    const m = mount([plan], { onHandoff, onSwitchApprove, accountMenu: menu });
-    m.click(m.btn('换账号执行'));
-    expect(menu.onOpen).toHaveBeenCalledTimes(1);
-    m.click(menuRow('账号二')!);
-    m.click(menuRow('当前窗口执行')!);
+    const m = mount([plan], { onHandoff, onSwitchApprove, accountMenu: accountMenu() });
+    pick(m, '账号二');
+    m.click(m.btn('批准并执行'));
     expect(onSwitchApprove).toHaveBeenCalledWith('pl', 'acc2');
+    expect(m.onReply).not.toHaveBeenCalled();
     expect(onHandoff).not.toHaveBeenCalled();
-    expect(document.querySelector('[data-cz-menu]')).toBeNull();
-    for (const name of ['换账号执行', '新会话执行', '批准并执行']) expect((m.btn(name) as HTMLButtonElement).disabled).toBe(true);
-    expect(m.btn('换账号执行').querySelector('.cz-prompt__spin')).not.toBeNull();
+    for (const name of ['账号：账号二', '新会话执行', '批准并执行']) expect((m.btn(name) as HTMLButtonElement).disabled).toBe(true);
+    expect(m.btn('批准并执行').querySelector('.cz-prompt__spin')).not.toBeNull();
     await act(async () => { ok(); });
-    expect((m.btn('换账号执行') as HTMLButtonElement).disabled).toBe(false);
+    expect((m.btn('批准并执行') as HTMLButtonElement).disabled).toBe(false);
   });
 
-  it('换账号执行 → 新窗口：调 onHandoff(id, account)；失败显示原因并恢复按钮', async () => {
+  it('所选账号 → 新会话执行：调 onHandoff(id, account)；失败显示原因并恢复按钮', async () => {
     let fail!: (e: Error) => void;
     const onHandoff = vi.fn((_id: string, _acc?: string) => new Promise<void>((_ok, f) => { fail = f; }));
     const m = mount([plan], { onHandoff, onSwitchApprove: vi.fn(async () => {}), accountMenu: accountMenu() });
-    m.click(m.btn('换账号执行'));
-    m.click(menuRow('账号二')!);
-    m.click(menuRow('新窗口执行')!);
+    pick(m, '账号二');
+    m.click(m.btn('新会话执行'));
     expect(onHandoff).toHaveBeenCalledWith('pl', 'acc2');
     await act(async () => { fail(new Error('账号登录已失效')); });
-    expect(m.host.querySelector('[role="alert"]')?.textContent).toBe('换账号执行失败：账号登录已失效');
-    for (const name of ['换账号执行', '新会话执行', '批准并执行']) expect((m.btn(name) as HTMLButtonElement).disabled).toBe(false);
+    expect(m.host.querySelector('[role="alert"]')?.textContent).toBe('新会话执行失败：账号登录已失效');
+    for (const name of ['账号：账号二', '新会话执行', '批准并执行']) expect((m.btn(name) as HTMLButtonElement).disabled).toBe(false);
   });
 
-  it('换账号执行：登录失效的账号置灰，点了不展开', () => {
+  it('未选账号：批准并执行仍在当前账号下批准；新会话执行不带账号', () => {
     const onSwitchApprove = vi.fn(async () => {});
-    const m = mount([plan], { onHandoff: vi.fn(async () => {}), onSwitchApprove, accountMenu: accountMenu() });
-    m.click(m.btn('换账号执行'));
-    const row = menuRow('账号三')!;
-    expect(row.getAttribute('aria-disabled')).toBe('true');
-    expect(row.textContent).toContain('登录已过期');
-    m.click(row);
-    expect(menuRow('当前窗口执行')).toBeUndefined();
+    const onHandoff = vi.fn(async () => {});
+    const m = mount([plan], { onHandoff, onSwitchApprove, accountMenu: accountMenu() });
+    expect(m.btn('选择账号')).toBeDefined();
+    m.click(m.btn('批准并执行'));
+    expect(m.onReply).toHaveBeenCalledWith('pl', { kind: 'approve' });
     expect(onSwitchApprove).not.toHaveBeenCalled();
+    m.click(m.btn('新会话执行'));
+    expect(onHandoff).toHaveBeenCalledWith('pl');
   });
 
   it('继续完善：卡片里没有意见框，提示到下方主输入框里说', () => {

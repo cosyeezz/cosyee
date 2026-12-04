@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Cosyee 应用图标 · 候选</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#1b1916;color:#ece9e5;font:14px/1.5 system-ui,"Microsoft YaHei",sans-serif}
+#sheet{width:1140px;padding:28px;display:grid;grid-template-columns:repeat(2,1fr);gap:20px}
+.card{background:#24221f;border:1px solid #2e2b28;border-radius:16px;padding:20px;display:flex;gap:22px}
+.big{flex:none;width:220px;height:220px}
+.meta{display:flex;flex-direction:column;gap:10px;min-width:0}
+.meta h2{margin:0;font-size:16px;font-weight:600}
+.meta p{margin:0;color:#99958f;font-size:12.5px}
+.strip{display:flex;align-items:center;gap:14px;padding:10px 12px;border-radius:10px}
+.strip.dark{background:#141210}
+.strip.light{background:#f3f1ee}
+.tab{display:flex;align-items:center;gap:6px;padding:5px 10px;border-radius:8px 8px 0 0;font-size:12px}
+.strip.dark .tab{background:#2a2723;color:#ece9e5}
+.strip.light .tab{background:#fff;color:#1b1916}
+.tray{display:flex;gap:8px;align-items:center;margin-left:auto}
+.tray i{display:block;width:16px;height:16px;border-radius:3px;background:currentColor;opacity:.18}
+.strip.dark .tray{color:#fff}.strip.light .tray{color:#000}
+</style>
+</head>
+<body>
+<div id="sheet"></div>
+<script>
+let uid = 0;
+const BG = (id) => `<defs><linearGradient id="${id}bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2e2a25"/><stop offset="1" stop-color="#151311"/></linearGradient>
+<linearGradient id="${id}iv" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f7f3ec"/><stop offset="1" stop-color="#d8cfc1"/></linearGradient>
+<radialGradient id="${id}or" cx=".4" cy=".35" r=".75"><stop offset="0" stop-color="#ffc58f"/><stop offset=".55" stop-color="#ff8c42"/><stop offset="1" stop-color="#e2621d"/></radialGradient>
+<filter id="${id}gl" x="-80%" y="-80%" width="260%" height="260%"><feGaussianBlur stdDeviation="26"/></filter></defs>
+<rect x="80" y="80" width="864" height="864" rx="200" fill="url(#${id}bg)"/>
+<rect x="81.5" y="81.5" width="861" height="861" rx="198.5" fill="none" stroke="#fff" stroke-opacity=".07" stroke-width="3"/>`;
+
+const DESIGNS = [
+  {
+    key: 'A', name: 'A · 暖光 C',
+    desc: '象牙色 C 形环，开口处一颗橙色光点像正在闪的光标。沿用现有客户端图标的构图，换成应用的暖色。',
+    body: (id) => `<circle cx="512" cy="512" r="236" fill="none" stroke="url(#${id}iv)" stroke-width="118" stroke-linecap="round" pathLength="100" stroke-dasharray="80 20" stroke-dashoffset="-10"/>
+<circle cx="748" cy="512" r="70" fill="#ff8c42" filter="url(#${id}gl)" opacity=".75"/>
+<circle cx="748" cy="512" r="62" fill="url(#${id}or)"/>`,
+  },
+  {
+    key: 'B', name: 'B · 炉火对话',
+    desc: '对话气泡里一簇小火苗：对话 + 「cosy」的温暖感。小尺寸下仍是气泡 + 橙点。',
+    body: (id) => `<path d="M300 268h424a92 92 0 0 1 92 92v258a92 92 0 0 1-92 92H492l-138 104v-104h-54a92 92 0 0 1-92-92V360a92 92 0 0 1 92-92z" fill="url(#${id}iv)"/>
+<path d="M512 330c52 70 104 112 104 190 0 64-46 110-104 110s-104-46-104-110c0-50 30-78 52-112 6 40 24 62 46 68-10-50-12-98 6-146z" fill="url(#${id}or)"/>
+<path d="M512 488c26 32 48 52 48 86 0 30-21 50-48 50s-48-20-48-50c0-26 20-42 30-60 4 18 10 26 18 28-2-20-4-36 0-54z" fill="#ffe2c2" opacity=".9"/>`,
+  },
+  {
+    key: 'C', name: 'C · 提示符光标',
+    desc: '命令行提示符 ›_，下划线是暖橙色光标：直接点出「Claude Code 命令行的界面」。最小尺寸最清楚。',
+    body: (id) => `<path d="M292 366l168 146-168 146" fill="none" stroke="url(#${id}iv)" stroke-width="104" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="528" y="612" width="236" height="92" rx="46" fill="#ff8c42" filter="url(#${id}gl)" opacity=".6"/>
+<rect x="528" y="612" width="236" height="92" rx="46" fill="url(#${id}or)"/>`,
+  },
+  {
+    key: 'D', name: 'D · 星轨核心',
+    desc: '橙色核心与三条环绕的轨道：主会话调度多个子代理协作。呼应会话流里「正在理解」的星轨动效。',
+    body: (id) => {
+      const orbit = (a) => `<g transform="rotate(${a} 512 512)"><ellipse cx="512" cy="512" rx="318" ry="118" fill="none" stroke="url(#${id}iv)" stroke-width="40" stroke-opacity=".9"/><circle cx="830" cy="512" r="40" fill="#f7f3ec"/></g>`;
+      return orbit(-30) + orbit(30) + orbit(90) +
+        `<circle cx="512" cy="512" r="118" fill="#ff8c42" filter="url(#${id}gl)" opacity=".7"/><circle cx="512" cy="512" r="104" fill="url(#${id}or)"/>`;
+    },
+  },
+];
+
+const svg = (d, size) => {
+  const id = 'g' + (++uid);
+  return `<svg width="${size}" height="${size}" viewBox="0 0 1024 1024">${BG(id)}${d.body(id)}</svg>`;
+};
+
+document.getElementById('sheet').innerHTML = DESIGNS.map((d) => `
+<div class="card">
+  <div class="big">${svg(d, 220)}</div>
+  <div class="meta">
+    <h2>${d.name}</h2>
+    <p>${d.desc}</p>
+    ${['dark', 'light'].map((t) => `<div class="strip ${t}">${svg(d, 64)}${svg(d, 32)}${svg(d, 24)}
+      <span class="tab">${svg(d, 16)}Cosyee</span>
+      <span class="tray"><i></i>${svg(d, 16)}<i></i></span></div>`).join('')}
+  </div>
+</div>`).join('');
+</script>
+</body>
+</html>

@@ -1,7 +1,7 @@
 // 会话流里技能 / MCP 面板用到的会话级信息，经 context 传入，避免给 TurnView 加一堆 props、破坏 memo。
 // 工作目录取自 FilesContext.cwd；这里只放 MCP 服务器名与技能正文加载函数。没有 Provider 时用默认值。
 import { createContext, useContext } from 'react';
-import type { DelegateJobInfo, PriceTable, SessionSummary, SkillContent, SubagentConfig } from '@cosyee/shared';
+import type { DelegateJobInfo, PeerOrigin, PriceTable, SessionSummary, SkillContent, SubagentConfig } from '@cosyee/shared';
 import { api } from '../../core/api';
 
 export type SkillLoader = (name: string, cwd?: string) => Promise<SkillContent>;
@@ -29,6 +29,8 @@ export interface FlowMeta {
   onJumpSession?: (sessionId: string, toolUseId?: string) => void;
   /** 需要展开并定位的 tool_use（seq 递增触发所属轮展开） */
   focusTool?: { id: string; seq: number } | null;
+  /** 跨机协同：当前会话的来源机器与会话（本机会话为空） */
+  peer?: PeerOrigin;
   /** 当前会话 id（草图画布按会话暂存改动）；草稿 / 没有会话时为空 */
   sessionId?: string;
 }

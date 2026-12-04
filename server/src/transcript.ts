@@ -1,7 +1,7 @@
 // 会话记录 jsonl 的纯函数：行解析、标题 / 活动时间提取、历史过滤。
 // 规则来自 spike/FINDINGS2.md（B2）。这里不做 IO，方便单测。
 import { StringDecoder } from 'node:string_decoder';
-import { cachePointOf, pushCachePoint, stripHandoff, type CachePoint, type CompactMark, type SessionDetail } from '@cosyee/shared';
+import { AUTO_CONTINUE_TEXT, cachePointOf, pushCachePoint, stripHandoff, type CachePoint, type CompactMark, type SessionDetail } from '@cosyee/shared';
 import { stripSkillBlock } from './skillMention.js';
 
 /** 去掉宿主附在用户消息里、只给模型看的部分（skill 正文、计划交接要求），还原用户原文 */
@@ -382,16 +382,52 @@ interface IndexedEntry {
 
 export interface ParsedHistory {
   active: IndexedEntry[];
-  /** 每个开轮条目在 active 里的下标（严格递增） */
+  /** 每个开轮条目在 active 里的下标（严格递增，与前端 fromHistory 的 turns 一一对应） */
   turnOpeners: number[];
+  /** 真实用户提问开轮条目在 active 里的下标（排除本地命令 /compact、/model 等与压缩续接 AUTO_CONTINUE_TEXT） */
+  realTurnOpeners: number[];
   totalTurns: number;
   meta: HistoryPageMeta;
+}
+
+export interface HistorySliceOptions {
+  /** 按真实用户提问轮次分页：正整数 N 取 before 之前最近 N 轮，'all' 取 before 之前全部 */
+  turns?: number | 'all';
+  /** 旧版按条目行数分页（未传 turns 时生效，保留兼容） */
+  limit?: number;
+  /** 1-based 原 jsonl 行号游标，只返回 line < before 的条目 */
+  before?: number;
 }
 
 const INTERRUPT_PREFIX = '[Request interrupted by user';
 const MAX_COMPACT_MARKS = 100;
 const NOISE_USER_RE = /^\s*<(?:bash-[\w-]+|local-command-[\w-]+|task-notification|system-reminder|tick|teammate-message|cross-session-message|(?:cosyee-)?delegate-notification|command-[\w-]+)[\s>]/;
 const CMD_NAME_RE = /<command-name>\s*([^<]*?)\s*<\/command-name>/;
+const CMD_ARGS_RE = /<command-args>([\s\S]*?)<\/command-args>/;
+/** 与前端 web/src/core/reducer/util.ts LOCAL_COMMANDS 一致：本地命令轮不是真实用户提问 */
+const LOCAL_COMMANDS = new Set([
+  'add-dir', 'agents', 'bashes', 'clear', 'compact', 'config', 'context', 'cost', 'doctor',
+  'exit', 'export', 'fast', 'feedback', 'help', 'hooks', 'ide', 'install-github-app', 'login',
+  'logout', 'mcp', 'memory', 'migrate-installer', 'model', 'output-style', 'permissions', 'plan',
+  'plugin', 'plugins', 'privacy-settings', 'quit', 'release-notes', 'reload-plugins', 'resume',
+  'rewind', 'sandbox', 'status', 'statusline', 'terminal-setup', 'todos', 'upgrade', 'usage', 'vim',
+]);
+
+function isLocalCommandText(text: string): boolean {
+  const m = /^\/(\S+)/.exec(text.trim());
+  return m !== null && LOCAL_COMMANDS.has(m[1]!.toLowerCase());
+}
+
+/** 还原与前端 history.ts realUserText 一致的展示文本（<command-name> 还原成 /name args） */
+function normalizePromptText(text: string): string | null {
+  const cmd = CMD_NAME_RE.exec(text);
+  if (cmd && cmd[1]) {
+    const args = CMD_ARGS_RE.exec(text)?.[1]?.trim();
+    return args ? `${cmd[1]} ${args}` : cmd[1];
+  }
+  if (!text.trim() || NOISE_USER_RE.test(text)) return null;
+  return text;
+}
 
 function entryUserText(content: unknown): string | null {
   if (typeof content === 'string') return content;
@@ -433,6 +469,29 @@ function isTurnOpenerEntry(e: Json): boolean {
     return isRealPromptText(prompt);
   }
   return false;
+}
+
+/**
+ * 判断一条已确认的开轮条目是否属于「真实用户提问」（用于按轮分页边界）：
+ * 排除压缩后自动续接（AUTO_CONTINUE_TEXT）与本地命令（/compact、/model 等），
+ * 使这些附属轮自动归并到前一条真实用户提问所在轮里，避免首屏落到空白或半截续接上。
+ */
+function isRealUserOpenerEntry(e: Json): boolean {
+  let rawText: string | null = null;
+  if (e.type === 'user') {
+    rawText = entryUserText(e.message?.content);
+  } else if (e.type === 'attachment') {
+    const a = e.attachment;
+    if (a && typeof a === 'object') {
+      rawText = typeof a.prompt === 'string' ? a.prompt : entryUserText(a.prompt);
+    }
+  }
+  if (rawText === null) return false;
+  const norm = normalizePromptText(rawText);
+  if (norm === null) return false;
+  if (norm.trim() === AUTO_CONTINUE_TEXT) return false;
+  if (isLocalCommandText(norm)) return false;
+  return true;
 }
 
 /**
@@ -546,6 +605,7 @@ function compactMarkOfEntry(raw: Json, turn: number, after: string | null, at: n
 /** 从活跃分支计算每个轮次起点与全量 meta（cache / compactions），供分页接口直接切页与首屏返回 */
 function analyzeActive(active: IndexedEntry[]): ParsedHistory {
   const turnOpeners: number[] = [];
+  const realTurnOpeners: number[] = [];
   const cache: CachePoint[] = [];
   const compactions: CompactMark[] = [];
   let hasCur = false;
@@ -560,6 +620,7 @@ function analyzeActive(active: IndexedEntry[]): ParsedHistory {
 
     if (isTurnOpenerEntry(raw)) {
       turnOpeners.push(i);
+      if (isRealUserOpenerEntry(raw)) realTurnOpeners.push(i);
       hasCur = true;
       continue;
     }
@@ -583,13 +644,17 @@ function analyzeActive(active: IndexedEntry[]): ParsedHistory {
   const meta: HistoryPageMeta = {};
   if (cache.length) meta.cache = cache;
   if (compactions.length) meta.compactions = compactions;
-  return { active, turnOpeners, totalTurns: turnOpeners.length, meta };
+  return { active, turnOpeners, realTurnOpeners, totalTurns: turnOpeners.length, meta };
 }
 
-/** 按 limit + before（1-based 行号游标）切出一页，并向前回退对齐到轮次起点，保证不把一轮切碎 */
-export function sliceHistoryPage(parsed: ParsedHistory, opts: { limit: number; before?: number }): HistoryPage {
-  const { active, turnOpeners, totalTurns, meta } = parsed;
-  const limit = Math.max(1, Math.floor(opts.limit));
+/**
+ * 切出一页历史：
+ * - turns='all'：返回 before 之前全部条目（startIdx=0，hasMore=false）；
+ * - turns=N：返回 before 之前最近 N 个完整真实用户提问轮（若末尾是本地命令/续接轮则自动向前并入上一条真实用户提问）；
+ * - 否则按旧版 limit + before 切页并对齐到 turnOpeners（保留兼容）。
+ */
+export function sliceHistoryPage(parsed: ParsedHistory, opts: HistorySliceOptions): HistoryPage {
+  const { active, turnOpeners, realTurnOpeners, totalTurns, meta } = parsed;
   const before = opts.before;
 
   // 找所有 line < before 的条目区间 [0, endIdx)
@@ -606,26 +671,47 @@ export function sliceHistoryPage(parsed: ParsedHistory, opts: { limit: number; b
     endIdx = lo;
   }
 
-  let startIdx = Math.max(0, endIdx - limit);
-  // 对齐到开轮条目，避免某轮被拦腰截断导致前端 fromHistory 丢弃半截 assistant/tool_result：
-  // 若向前回退会让本页超过 limit 且区间 (startIdx, endIdx) 内还有更近的完整开轮点，则向前收拢到该开轮点，
-  // 既保证绝不切碎一轮，又把单页体积控在 limit 以内；若落进最后一轮内则向前回退以保证至少返回完整一轮。
-  if (startIdx > 0 && startIdx < endIdx && turnOpeners.length > 0) {
-    let lo = 0;
-    let hi = turnOpeners.length;
-    while (lo < hi) {
-      const mid = (lo + hi) >>> 1;
-      if (turnOpeners[mid]! <= startIdx) lo = mid + 1;
-      else hi = mid;
-    }
-    const prevOpener = lo > 0 ? turnOpeners[lo - 1]! : 0;
-    const nextOpener = lo < turnOpeners.length ? turnOpeners[lo]! : endIdx;
-    if (prevOpener === startIdx) {
-      startIdx = prevOpener;
-    } else if (endIdx - prevOpener > limit && nextOpener < endIdx) {
-      startIdx = nextOpener;
+  let startIdx = 0;
+  if (opts.turns === 'all') {
+    startIdx = 0;
+  } else if (opts.turns !== undefined) {
+    const turns = Math.max(1, Math.floor(opts.turns));
+    if (endIdx === 0) {
+      startIdx = 0;
     } else {
-      startIdx = prevOpener;
+      // 二分找 realTurnOpeners 中严格小于 endIdx 的个数 k
+      let lo = 0;
+      let hi = realTurnOpeners.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (realTurnOpeners[mid]! < endIdx) lo = mid + 1;
+        else hi = mid;
+      }
+      startIdx = lo <= turns ? 0 : realTurnOpeners[lo - turns]!;
+    }
+  } else {
+    const limit = Math.max(1, Math.floor(opts.limit ?? 120));
+    startIdx = Math.max(0, endIdx - limit);
+    // 对齐到开轮条目，避免某轮被拦腰截断导致前端 fromHistory 丢弃半截 assistant/tool_result：
+    // 若向前回退会让本页超过 limit 且区间 (startIdx, endIdx) 内还有更近的完整开轮点，则向前收拢到该开轮点，
+    // 既保证绝不切碎一轮，又把单页体积控在 limit 以内；若落进最后一轮内则向前回退以保证至少返回完整一轮。
+    if (startIdx > 0 && startIdx < endIdx && turnOpeners.length > 0) {
+      let lo = 0;
+      let hi = turnOpeners.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (turnOpeners[mid]! <= startIdx) lo = mid + 1;
+        else hi = mid;
+      }
+      const prevOpener = lo > 0 ? turnOpeners[lo - 1]! : 0;
+      const nextOpener = lo < turnOpeners.length ? turnOpeners[lo]! : endIdx;
+      if (prevOpener === startIdx) {
+        startIdx = prevOpener;
+      } else if (endIdx - prevOpener > limit && nextOpener < endIdx) {
+        startIdx = nextOpener;
+      } else {
+        startIdx = prevOpener;
+      }
     }
   }
 
@@ -713,7 +799,7 @@ export function filterHistory(lines: string[]): Json[] {
 }
 
 /** 过滤并按活跃分支切页（测试用）。 */
-export function filterHistoryPage(lines: string[], opts: { limit: number; before?: number }): HistoryPage {
+export function filterHistoryPage(lines: string[], opts: HistorySliceOptions): HistoryPage {
   const f = new HistoryFilter();
   for (let i = 0; i < lines.length; i++) f.push(lines[i]!, i + 1);
   return sliceHistoryPage(f.parsed(), opts);

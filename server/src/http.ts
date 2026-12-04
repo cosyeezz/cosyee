@@ -2036,9 +2036,11 @@ export function createHandler(deps: HttpDeps) {
         const n = Number(v);
         return Number.isInteger(n) && n > 0 ? n : undefined;
       };
+      const turnsRaw = q.get('turns');
+      const turns: number | 'all' | undefined = turnsRaw === 'all' ? 'all' : parsePosInt(turnsRaw);
       const limit = parsePosInt(q.get('limit'));
       const before = parsePosInt(q.get('before'));
-      const pageOpts = limit !== undefined || before !== undefined ? { limit, before } : undefined;
+      const pageOpts = turns !== undefined || limit !== undefined || before !== undefined ? { turns, limit, before } : undefined;
       return sendJsonMaybeGzip(req, res, 200, await deps.sessions.historyVersioned(decodeURIComponent(m[1]!), needCwd(q.get('cwd')), q.get('since'), pageOpts));
     }
 
@@ -2072,6 +2074,17 @@ export function createHandler(deps: HttpDeps) {
     if (method === 'GET' && (m = /^\/api\/sessions\/([^/]+)\/usage$/.exec(p))) {
       const usage = await deps.sessions.usage(decodeURIComponent(m[1]!), needCwd(q.get('cwd')));
       return sendJsonMaybeGzip(req, res, 200, usage);
+    }
+
+    // 新会话草稿选执行账号：立即固定并用该账号重新预热，返回新进程的上下文
+    if (method === 'POST' && (m = /^\/api\/sessions\/([^/]+)\/draft-account$/.exec(p))) {
+      const id = decodeURIComponent(m[1]!);
+      if (!isSafe(id)) throw new HttpError(400, '会话 id 不合法');
+      const body = await readJson(req);
+      if (typeof body.cwd !== 'string' || !body.cwd) throw new HttpError(400, '缺少 cwd');
+      const account = body.account === null ? null : typeof body.account === 'string' && body.account ? body.account : undefined;
+      if (account === undefined) throw new HttpError(400, 'account 不合法');
+      return sendJson(res, 200, await deps.manager.setDraftAccount(id, body.cwd, account));
     }
 
     if (method === 'POST' && (m = /^\/api\/sessions\/([^/]+)\/account$/.exec(p))) {

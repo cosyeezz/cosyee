@@ -50,6 +50,8 @@ function Harness({
             setViewer((v) => ({
               paths: req.paths,
               index: req.index,
+              srcs: req.srcs,
+              virtual: req.virtual,
               opener: opener ?? (document.activeElement as HTMLElement | null),
               nonce: (v?.nonce ?? 0) + 1,
             })),
@@ -65,6 +67,8 @@ function Harness({
           key={viewer.nonce}
           paths={viewer.paths}
           initialIndex={viewer.index}
+          srcs={viewer.srcs}
+          virtual={viewer.virtual}
           opener={viewer.opener}
           onClose={() => setViewer(null)}
         />
@@ -250,5 +254,40 @@ describe('ImageViewer', () => {
     expect(document.body.querySelector('.cz-iv')).toBeNull();
     expect(openSpy2).toHaveBeenCalledTimes(1);
     expect(openSpy2.mock.calls[0]![0]).toEqual({ path: 'F:\\proj\\shots\\a.png' });
+  });
+
+  it('Markdown 本地图片 ![]()：显示缩略图，点击打开查看器；读取失败退回链接文字，不留破图', () => {
+    const openSpy = vi.fn();
+    const el = mount(<Harness markdown="截图：![登录页](shots/login.png)" openSpy={openSpy} />);
+    const thumb = el.querySelector<HTMLButtonElement>('button.cz-thumb--md')!;
+    expect(thumb.dataset.filePath).toBe('F:\\proj\\shots\\login.png');
+    const img = thumb.querySelector('img')!;
+    expect(img.getAttribute('src')).toBe(`data:image/png;base64,${encodeURIComponent('F:\\proj\\shots\\login.png')}`);
+    act(() => thumb.click());
+    expect(document.body.querySelector('.cz-iv__name')?.textContent).toBe('login.png');
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      vi.advanceTimersByTime(300);
+    });
+
+    act(() => {
+      img.dispatchEvent(new Event('error'));
+    });
+    expect(el.querySelector('.cz-thumb--md')).toBeNull();
+    expect(el.querySelector('img')).toBeNull();
+    expect(el.querySelector('button.cz-filelink')?.textContent).toBe('登录页');
+  });
+
+  it('Markdown 网络图片：点击按原地址放大，不提供文件操作；地址被安全过滤时只显示说明文字', () => {
+    const openSpy = vi.fn();
+    const revealSpy = vi.fn();
+    const el = mount(<Harness markdown="![图](https://example.com/a.png) ![坏](javascript:alert(1))" openSpy={openSpy} revealSpy={revealSpy} />);
+    const imgs = el.querySelectorAll('img');
+    expect(imgs).toHaveLength(1);
+    expect(el.textContent).toContain('坏');
+    act(() => el.querySelector<HTMLButtonElement>('button.cz-thumb--md')!.click());
+    const dialog = document.body.querySelector<HTMLElement>('.cz-iv')!;
+    expect(dialog.querySelector('.cz-iv__img')?.getAttribute('src')).toBe('https://example.com/a.png');
+    expect(dialog.querySelector('[aria-label="在文件管理器中显示"]')).toBeNull();
   });
 });

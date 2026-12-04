@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { DELEGATE_BG_MARKER, formatDelegateNotification, type DelegateJobInfo } from '@cosyee/shared';
-import { applyDelegates, applyEvent, applyEvents, applyStatus, fromHistory, initState, recordFuller, subagentTurnFromHistory, toolSummary, withRecord, type ConvState } from './reducer';
+import { applyDelegates, applyEvent, applyEvents, applyStatus, fromHistory, initState, prependHistory, recordFuller, subagentTurnFromHistory, toolSummary, withRecord, type ConvState, type DelegateNoteAt } from './reducer';
 
 // 后台委派（delegate run_in_background / delegate_send 续跑）：主轮结束不影响它，状态由任务快照或完成通知决定
 const D = 'toolu_D';
@@ -348,6 +348,27 @@ describe('后台委派：完成通知', () => {
     ]);
     expect(h.turns.map((t) => t.userText)).toEqual(['后台做一下', '第二问']);
     expect(runOf(h, 0).status).toBe('done');
+  });
+
+  it('分页：委派调用在更早一页、通知在后面的页（中途 compact / 续问），翻页拼接后落定，不再一直运行', () => {
+    const olderPage = histEntries('占位').slice(0, 4);
+    const newerPage = [
+      { type: 'user', timestamp: '2026-11-16T10:04:00.000Z', message: { role: 'user', content: '第二问' } },
+      { type: 'user', timestamp: '2026-11-16T10:05:00.000Z', message: { role: 'user', content: [{ type: 'text', text: idNote('done') }] } },
+    ];
+    const notes: DelegateNoteAt[] = [];
+    const first = fromHistory(newerPage, { turnOffset: 1, notesOut: notes });
+    expect(notes.map((x) => x.n.toolUseId)).toEqual([D]);
+    // 不带通知（旧行为）：更早一页的委派停在运行中
+    expect(runOf(prependHistory(first, olderPage, 0), 0).status).toBe('running');
+    const olderNotes: DelegateNoteAt[] = [];
+    const merged = prependHistory(first, olderPage, 0, notes, olderNotes);
+    expect(merged.turns.map((t) => t.userText)).toEqual(['后台做一下', '第二问']);
+    const run = runOf(merged, 0);
+    expect(run.status).toBe('done');
+    expect(run.turn.status).toBe('done');
+    expect(run.turn.endedAt).toBe(Date.parse('2026-11-16T10:05:00.000Z'));
+    expect(olderNotes).toEqual([]);
   });
 
   it('历史：执行中送达的通知存成 queued_command 附件，同样落定、不开轮', () => {

@@ -7,6 +7,7 @@ import { entryTitle, claudeUsable } from '../ui/sidebar/accountParts';
 import type { RowAccountMenu } from '../ui/sidebar/SessionRowMenu';
 import type { HeaderAccountMark } from '../ui/header/SessionHeader';
 import type { PlanAccountMenu } from '../ui/prompt/PromptPanel';
+import type { DraftAccountMenu } from '../ui/composer/DraftAccountPicker';
 import { SwitchAccountDialog, remainPct, type SwitchMode } from '../ui/header/SwitchAccountDialog';
 import { AccountSwitchNotice } from '../ui/flow/AccountSwitchNotice';
 import { AccountTrail } from '../ui/context/AccountTrail';
@@ -83,13 +84,30 @@ export function useSessionAccount({ accounts, current, view, running, pricing, m
     };
   }, [list, parallel, activeId, options, labelOf, loadQuota, openDialog]);
 
-  // 计划卡「换账号执行」：可选账号不含当前会话的账号，一个都不剩就不显示按钮
+  // 计划卡「选择账号」：可选账号不含当前会话的账号，一个都不剩就不显示按钮；额度与会话切换框共用同一份数据
   const planAccounts = useMemo<PlanAccountMenu | undefined>(() => {
-    if (!rowAccount || !current) return undefined;
+    if (!rowAccount || !current || !list) return undefined;
     const cur = current.account ?? activeId;
-    const opts = options.filter((o) => o.id !== cur);
-    return opts.length ? { options: opts, onOpen: loadQuota } : undefined;
-  }, [rowAccount, current, activeId, options, loadQuota]);
+    const targets = list
+      .filter((a) => a.id !== cur)
+      .map((a) => {
+        const o = options.find((x) => x.id === a.id)!;
+        return { id: a.id, label: o.label, quota: quota ? quota[a.id] ?? null : undefined, disabled: o.disabled, note: o.note };
+      });
+    if (!targets.length) return undefined;
+    return { from: cur ? { id: cur, label: labelOf(cur) } : null, targets, onOpen: loadQuota };
+  }, [rowAccount, current, activeId, list, options, quota, labelOf, loadQuota]);
+
+  // 新会话底栏「选择账号」：列出全部账号（选全局当前账号也会固定）；只有一个账号时不显示
+  const draftAccounts = useMemo<DraftAccountMenu | undefined>(() => {
+    if (!rowAccount || !list) return undefined;
+    const targets = list.map((a) => {
+      const o = options.find((x) => x.id === a.id)!;
+      return { id: a.id, label: o.label, quota: quota ? quota[a.id] ?? null : undefined, disabled: o.disabled, note: o.note };
+    });
+    const defaultLabel = parallel ? '自动分配账号' : activeId ? labelOf(activeId) : '默认账号';
+    return { defaultLabel, targets, onOpen: loadQuota };
+  }, [rowAccount, list, options, quota, parallel, activeId, labelOf, loadQuota]);
 
   // 当前会话的切换状态：流里的事件优先，刷新页面后由会话摘要里的 accountSwitching 补上
   const live = view && current && view.id === current.id ? view : null;
@@ -196,5 +214,5 @@ export function useSessionAccount({ accounts, current, view, running, pricing, m
     );
   }
 
-  return { rowAccount, planAccounts, headerMark, notice, stopSwitch, trail: trailNode, dialog: dialogNode };
+  return { rowAccount, planAccounts, draftAccounts, headerMark, notice, stopSwitch, trail: trailNode, dialog: dialogNode };
 }

@@ -40,8 +40,9 @@ describe('eventText', () => {
     expect(eventText(asst('子代理', 'toolu_1'))).toBeNull();
     expect(eventText({ type: 'stream_event' })).toBeNull();
     expect(eventText(null)).toBeNull();
-    // 续轮 / 压缩等系统发起的消息不进素材
+    // 续轮 / 压缩 / 宿主代发等系统消息不进素材
     expect(eventText({ type: 'cosyee_user', text: '/compact', origin: 'compact-request' })).toBeNull();
+    expect(eventText({ type: 'cosyee_user', text: '【自动重试】上一次请求因额度用尽中断', source: 'system' })).toBeNull();
   });
 });
 
@@ -159,6 +160,32 @@ describe('AutoTitle', () => {
     t.at.observe(t.r, 'c', { type: 'stream_event' });
     await tick();
     expect(t.reqs).toHaveLength(1);
+  });
+
+  it('observe：source 为 system 的消息不进素材、不触发生成；重启后首条为 system 重试消息时 ensure 素材只有正文', async () => {
+    const tick = () => new Promise((r) => setTimeout(r, 0));
+    // 后端重启后状态清空，第一条看到的就是宿主代发的 system 重试消息
+    const t = setup();
+    t.at.observe(t.r, 'c', {
+      type: 'cosyee_user',
+      text: '【自动重试】上一次请求因额度用尽中断，现在继续完成之前的任务，不要重复已完成的步骤。',
+      at: 0,
+      source: 'system',
+    });
+    t.at.observe(t.r, 'c', { type: 'system', subtype: 'init' });
+    t.at.observe(t.r, 'c', {
+      type: 'cosyee_user',
+      text: '服务已重启，从中断处继续。',
+      at: 0,
+      source: 'system',
+    });
+    t.at.observe(t.r, 'c', { type: 'stream_event' });
+    await tick();
+    expect(t.reqs).toHaveLength(0);
+    t.at.observe(t.r, 'c', asst('已定位到登录页按钮错位的原因'));
+    await t.at.ensure(t.r, 'c');
+    expect(t.reqs).toHaveLength(1);
+    expect(t.reqs[0]!.description).toBe('已定位到登录页按钮错位的原因');
   });
 
   it('observe：非本轮开始事件不触发；已有标题则不请求', async () => {

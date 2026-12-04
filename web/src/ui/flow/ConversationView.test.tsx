@@ -325,38 +325,118 @@ describe('ConversationView：助手回复下方分支（onForkAfter）', () => {
   });
 });
 
-describe('ConversationView：分页 prepend 滚动位置保持', () => {
-  it('点击加载更早消息并在顶部 prepend 新轮后，按 scrollHeight 增量补偿 scrollTop 不跳动', async () => {
-    const onLoadMore = vi.fn();
+describe('ConversationView：分页哨兵、自动补满一屏与 prepend 滚动位置保持', () => {
+  it('不渲染「加载更早消息」按钮；加载中仅在顶部显示无文字进度线，不加载时哨兵为空', async () => {
     const t1 = makeTurn('turn-1', { userId: 'u1', answer: '第二轮' });
-    await mount({ turns: [t1], hasMore: true, loadingMore: false, onLoadMore, turnOffset: 1 });
+    await mount({ turns: [t1], hasMore: true, loadingMore: false, onLoadMore: vi.fn(), turnOffset: 1 });
 
-    const sc = host!.querySelector<HTMLDivElement>('.cz-flow__scroll')!;
-    let sh = 1000;
-    Object.defineProperty(sc, 'scrollHeight', { configurable: true, get: () => sh });
-    Object.defineProperty(sc, 'clientHeight', { configurable: true, get: () => 500 });
-    sc.scrollTop = 120;
+    expect(host!.querySelector('.cz-flow__more-btn')).toBeNull();
+    expect(host!.textContent).not.toContain('加载更早消息');
+    const sentinel = host!.querySelector('.cz-flow__more')!;
+    expect(sentinel).not.toBeNull();
+    expect(sentinel.querySelector('.cz-flow__more-bar')).toBeNull();
+    expect(sentinel.getAttribute('role')).toBeNull();
 
-    const btn = host!.querySelector<HTMLButtonElement>('.cz-flow__more-btn')!;
-    expect(btn).not.toBeNull();
-    await act(async () => { btn.click(); });
-    expect(onLoadMore).toHaveBeenCalledTimes(1);
-
-    // 模拟更早一页回来：总高度增加 600px，同时 prepend turn-0
-    sh = 1600;
-    const t0 = makeTurn('turn-0', { userId: 'u0', answer: '第一轮' });
     await act(async () => {
       root!.render(
         <ConversationView
-          turns={[t0, t1]}
-          hasMore={false}
-          loadingMore={false}
-          onLoadMore={onLoadMore}
-          turnOffset={0}
+          turns={[t1]}
+          hasMore={true}
+          loadingMore={true}
+          onLoadMore={vi.fn()}
+          turnOffset={1}
         />,
       );
     });
+    const loadingSentinel = host!.querySelector('.cz-flow__more')!;
+    expect(loadingSentinel.classList.contains('is-loading')).toBe(true);
+    expect(loadingSentinel.getAttribute('role')).toBe('progressbar');
+    expect(loadingSentinel.querySelector('.cz-flow__more-bar')).not.toBeNull();
+    expect(loadingSentinel.textContent).toBe('');
+  });
 
-    expect(sc.scrollTop).toBe(720);
+  it('首屏内容不足以产生滚动且 hasMore 时自动加载上一轮；满屏时不自动多加载', async () => {
+    const origScrollHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollHeight');
+    const origClientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight');
+    let sh = 300;
+    let ch = 800;
+    Object.defineProperty(HTMLElement.prototype, 'scrollHeight', { configurable: true, get: () => sh });
+    Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, get: () => ch });
+    try {
+      const onLoadMore = vi.fn(async () => true);
+      const t2 = makeTurn('turn-2', { userId: 'u2', answer: '最新一轮' });
+      await mount({ turns: [t2], hasMore: true, loadingMore: false, onLoadMore, turnOffset: 2 });
+      expect(onLoadMore).toHaveBeenCalledTimes(1);
+
+      // 补进一轮后高度仍满屏（1100 > 800 + 48）：停止继续自动加载
+      sh = 1100;
+      const t1 = makeTurn('turn-1', { userId: 'u1', answer: '上一轮' });
+      await act(async () => {
+        root!.render(
+          <ConversationView
+            turns={[t1, t2]}
+            hasMore={true}
+            loadingMore={false}
+            onLoadMore={onLoadMore}
+            turnOffset={1}
+          />,
+        );
+      });
+      expect(onLoadMore).toHaveBeenCalledTimes(1);
+    } finally {
+      if (origScrollHeight) Object.defineProperty(HTMLElement.prototype, 'scrollHeight', origScrollHeight);
+      else delete (HTMLElement.prototype as { scrollHeight?: unknown }).scrollHeight;
+      if (origClientHeight) Object.defineProperty(HTMLElement.prototype, 'clientHeight', origClientHeight);
+      else delete (HTMLElement.prototype as { clientHeight?: unknown }).clientHeight;
+    }
+  });
+
+  it('顶部哨兵初始即命中（无需等待下一帧）并触发加载，prepend 后按 scrollHeight 增量补偿 scrollTop 不跳动', async () => {
+    let ioCb: IntersectionObserverCallback | null = null;
+    const origIO = globalThis.IntersectionObserver;
+    class FakeIO {
+      constructor(cb: IntersectionObserverCallback) { ioCb = cb; }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+    globalThis.IntersectionObserver = FakeIO as unknown as typeof IntersectionObserver;
+    try {
+      const onLoadMore = vi.fn(async () => true);
+      const t1 = makeTurn('turn-1', { userId: 'u1', answer: '第二轮' });
+      await mount({ turns: [t1], hasMore: true, loadingMore: false, onLoadMore, turnOffset: 1 });
+
+      const sc = host!.querySelector<HTMLDivElement>('.cz-flow__scroll')!;
+      let sh = 1000;
+      Object.defineProperty(sc, 'scrollHeight', { configurable: true, get: () => sh });
+      Object.defineProperty(sc, 'clientHeight', { configurable: true, get: () => 500 });
+      sc.scrollTop = 120;
+
+      // 直接触发初始 IntersectionObserver 回调（不延后一帧），应立即调用 onLoadMore
+      expect(ioCb).not.toBeNull();
+      await act(async () => {
+        ioCb!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver);
+      });
+      expect(onLoadMore).toHaveBeenCalledTimes(1);
+
+      // 模拟更早一页回来：总高度增加 600px，同时 prepend turn-0
+      sh = 1600;
+      const t0 = makeTurn('turn-0', { userId: 'u0', answer: '第一轮' });
+      await act(async () => {
+        root!.render(
+          <ConversationView
+            turns={[t0, t1]}
+            hasMore={false}
+            loadingMore={false}
+            onLoadMore={onLoadMore}
+            turnOffset={0}
+          />,
+        );
+      });
+
+      expect(sc.scrollTop).toBe(720);
+    } finally {
+      globalThis.IntersectionObserver = origIO;
+    }
   });
 });

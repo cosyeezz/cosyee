@@ -32,6 +32,8 @@ export interface SwitchAccountDialogProps {
   initial?: string | null;
   /** 切换模式下才有「单次 / 固定」；并行模式一律固定 */
   modeChoice: boolean;
+  /** 只选账号、不切换（计划卡「选择账号」）：标题与按钮换成「选择」，不显示风险信息与单次 / 固定，由调用方决定何时切换 */
+  pickOnly?: boolean;
   initialMode?: SwitchMode;
   /** 会话正在执行：会在安全点暂停后再切 */
   running: boolean;
@@ -75,6 +77,7 @@ export function SwitchAccountDialog({
   initial,
   modeChoice,
   initialMode = 'once',
+  pickOnly = false,
   running,
   contextTokens,
   recacheUsd,
@@ -118,7 +121,7 @@ export function SwitchAccountDialog({
     setBusy(true);
     setError(null);
     try {
-      await onConfirm(pick, modeChoice ? mode : 'pin');
+      await onConfirm(pick, modeChoice && !pickOnly ? mode : 'pin');
       requestClose(onClose);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -130,7 +133,7 @@ export function SwitchAccountDialog({
     <div ref={scrimRef} className="cz-acct-dlg__scrim cz-modal-scrim" onMouseDown={(e) => { if (e.target === e.currentTarget && !busy) close(); }}>
       <div ref={panelRef} className="cz-acct-dlg cz-swacct cz-modal" role="dialog" aria-modal="true" aria-labelledby="cz-swacct-title">
         <div className="cz-swacct__head">
-          <div id="cz-swacct-title" className="cz-acct-dlg__title">切换执行账号</div>
+          <div id="cz-swacct-title" className="cz-acct-dlg__title">{pickOnly ? '选择执行账号' : '切换执行账号'}</div>
           <div className="cz-swacct__route">
             <span className="cz-swacct__from" title="当前账号">{from?.label ?? '当前账号'}</span>
             <Icon name="arrow-right" size={14} className="cz-swacct__arrow" />
@@ -187,26 +190,28 @@ export function SwitchAccountDialog({
           </div>
         )}
 
-        <dl className="cz-swacct__facts">
-          <div className="cz-swacct__fact">
-            <dt>当前上下文</dt>
-            <dd>{contextTokens ? `${formatTokens(contextTokens)} tokens` : '—'}</dd>
-          </div>
-          <div className="cz-swacct__fact">
-            <dt>重新写缓存</dt>
-            <dd>{recacheUsd == null ? '—' : `约 ${formatUsd(recacheUsd)}`}</dd>
-          </div>
-          <p className="cz-swacct__fact-hint">换账号后原来的缓存不能用，下一次请求要把整段上下文重新写入缓存。</p>
-        </dl>
+        {!pickOnly && (
+          <dl className="cz-swacct__facts">
+            <div className="cz-swacct__fact">
+              <dt>当前上下文</dt>
+              <dd>{contextTokens ? `${formatTokens(contextTokens)} tokens` : '—'}</dd>
+            </div>
+            <div className="cz-swacct__fact">
+              <dt>重新写缓存</dt>
+              <dd>{recacheUsd == null ? '—' : `约 ${formatUsd(recacheUsd)}`}</dd>
+            </div>
+            <p className="cz-swacct__fact-hint">换账号后原来的缓存不能用，下一次请求要把整段上下文重新写入缓存。</p>
+          </dl>
+        )}
 
-        {running && (
+        {running && !pickOnly && (
           <p className="cz-swacct__running">
             <span className="cz-swacct__pulse" aria-hidden="true" />
             正在执行：会在下一个安全点（工具调用结束或回复结束）暂停后切换，期间发的消息先暂存。
           </p>
         )}
 
-        {modeChoice && (
+        {modeChoice && !pickOnly && (
           <div className="cz-swacct__mode">
             <SegmentedControl size="sm" items={MODE_ITEMS} value={mode} onChange={setMode} aria-label="切换方式" disabled={busy} />
             <span className="cz-swacct__mode-hint">{MODE_HINT[mode]}</span>
@@ -218,7 +223,7 @@ export function SwitchAccountDialog({
         <div className="cz-acct-dlg__btns">
           <Button variant="ghost" onClick={close} disabled={busy}>取消</Button>
           <Button variant="primary" onClick={() => void confirm()} disabled={!pick} loading={busy}>
-            {running ? '在安全点切换' : '切换'}
+            {pickOnly ? '选择' : running ? '在安全点切换' : '切换'}
           </Button>
         </div>
       </div>

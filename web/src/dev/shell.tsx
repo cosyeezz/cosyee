@@ -567,6 +567,7 @@ export default function ShellDev() {
   };
 
   // 标题栏账号标记演示：?acct=pin | once | switching
+  const [devTerm, setDevTerm] = useState(false);
   const devAcctMode = new URLSearchParams(location.search).get('acct');
   const [devAcct, setDevAcct] = useState('b');
   const DEV_ACCTS: Record<string, string> = { a: '个人 Max', b: '团队 Pro', c: '工作账号', d: '备用' };
@@ -676,6 +677,8 @@ export default function ShellDev() {
           branch={mockNonGitPaths.includes(currentWs) ? null : 'main'}
           session={current}
           onRename={rename}
+          terminalOpen={devTerm}
+          onToggleTerminal={() => setDevTerm((v) => !v)}
           account={devAccount}
         />
       }

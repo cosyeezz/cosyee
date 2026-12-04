@@ -342,7 +342,8 @@ function SubPanel({ children, minWidth }: { children: ReactNode; minWidth: numbe
       visibility: 'visible',
       top: top - r.top,
       maxHeight: full > room ? room : undefined,
-      ...(flip ? { right: '100%', marginRight: -2 } : { left: '100%', marginLeft: -2 }),
+      // 与父面板留 4px 间距，不压住父面板的边框；指针跨过间隙时不会触发悬停切换，子面板保持打开
+      ...(flip ? { right: '100%', marginRight: 4 } : { left: '100%', marginLeft: 4 }),
     });
   }, []);
   return (

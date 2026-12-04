@@ -27,9 +27,9 @@ import type {
   TwoFaUsage,
 } from './twofa/types';
 import type { CheckinAccount, CheckinOverview } from './checkin/types';
-import { HISTORY_PAGE_LIMIT } from './historyCache';
+import { HISTORY_PAGE_TURNS } from './historyCache';
 
-export { HISTORY_PAGE_LIMIT };
+export { HISTORY_PAGE_TURNS };
 
 /** 文件预览请求的目标：session + cwd 用于服务端确定授权范围，path 是会话里出现的路径（相对 / 绝对均可） */
 export interface FileTarget {
@@ -117,10 +117,12 @@ export interface HistoryResp {
   hasMore?: boolean;
   range?: HistoryRange;
   meta?: HistoryPageMeta;
+  peerMsgIds?: string[];
 }
 
 export interface HistoryOptions {
   since?: string;
+  turns?: number | 'all';
   limit?: number;
   before?: number;
 }
@@ -128,8 +130,8 @@ export interface HistoryOptions {
 /** 启动时为上次会话预拉的 history（一次性消费 + 短 TTL，让 useSessionStream 直接复用在途请求） */
 let prefetchedHistory: { key: string; promise: Promise<HistoryResp>; at: number } | null = null;
 const PREFETCH_HISTORY_TTL_MS = 15_000;
-const historyPrefetchKey = (id: string, cwd: string, limit?: number) =>
-  `${cwd.replace(/[\\/]+$/, '').toLowerCase()}\n${id}\n${limit ?? ''}`;
+const historyPrefetchKey = (id: string, cwd: string, turns?: number | 'all', limit?: number) =>
+  `${cwd.replace(/[\\/]+$/, '').toLowerCase()}\n${id}\n${turns ?? ''}\n${limit ?? ''}`;
 
 export const api = {
   bootstrap: () => req<Bootstrap>('GET', '/api/bootstrap'),
@@ -183,13 +185,13 @@ export const api = {
   sessions: (cwd: string) => req<SessionSummary[]>('GET', `/api/sessions?${q({ cwd })}`),
   sessionDetail: (id: string, cwd: string) => req<SessionDetail>('GET', `/api/sessions/${id}/detail?${q({ cwd })}`),
   /** 启动期提前发起上次会话的 history 第一页请求（与 bootstrap / workspaces / sessions 并行），useSessionStream 首次读取时自动复用 */
-  prefetchHistory: (id: string, cwd: string, limit = HISTORY_PAGE_LIMIT) => {
-    const key = historyPrefetchKey(id, cwd, limit);
+  prefetchHistory: (id: string, cwd: string, turns: number | 'all' = HISTORY_PAGE_TURNS) => {
+    const key = historyPrefetchKey(id, cwd, turns);
     if (prefetchedHistory && prefetchedHistory.key === key && Date.now() - prefetchedHistory.at < PREFETCH_HISTORY_TTL_MS) {
       return;
     }
     const params: Record<string, string> = { cwd };
-    if (limit > 0) params.limit = String(limit);
+    if (turns === 'all' || turns > 0) params.turns = String(turns);
     const promise = req<HistoryResp>('GET', `/api/sessions/${id}/history?${q(params)}`);
     promise.catch(() => { /* 若启动校验发现该会话已不存在，忽略预拉错误避免未捕获拒绝 */ });
     prefetchedHistory = { key, promise, at: Date.now() };
@@ -198,7 +200,7 @@ export const api = {
     const o: HistoryOptions = typeof opts === 'string' ? { since: opts } : (opts ?? {});
     if (!o.since && o.before === undefined && prefetchedHistory) {
       const hit = prefetchedHistory;
-      if (hit.key === historyPrefetchKey(id, cwd, o.limit) && Date.now() - hit.at < PREFETCH_HISTORY_TTL_MS) {
+      if (hit.key === historyPrefetchKey(id, cwd, o.turns, o.limit) && Date.now() - hit.at < PREFETCH_HISTORY_TTL_MS) {
         prefetchedHistory = null;
         return hit.promise;
       }
@@ -206,6 +208,7 @@ export const api = {
     }
     const params: Record<string, string> = { cwd };
     if (o.since) params.since = o.since;
+    if (o.turns === 'all' || (typeof o.turns === 'number' && o.turns > 0)) params.turns = String(o.turns);
     if (o.limit !== undefined && o.limit > 0) params.limit = String(o.limit);
     if (o.before !== undefined && o.before > 0) params.before = String(o.before);
     return req<HistoryResp>('GET', `/api/sessions/${id}/history?${q(params)}`);
@@ -234,6 +237,9 @@ export const api = {
   /** 立即中断当前等待安全点的单会话账号切换 */
   forceSessionAccountSwitch: (id: string) =>
     req<{ ok: true; forced: boolean }>('POST', `/api/sessions/${encodeURIComponent(id)}/account/force`, {}),
+  /** 新会话草稿选 / 清执行账号：服务端立即固定并用该账号重新预热，返回新进程的上下文 */
+  setDraftAccount: (id: string, cwd: string, account: string | null) =>
+    req<ContextUsage | null>('POST', `/api/sessions/${encodeURIComponent(id)}/draft-account`, { cwd, account }),
   /** 取消单会话账号固定（下一轮生效，恢复跟随全局账号） */
   unpinSessionAccount: (id: string) =>
     req<{ ok: true }>('POST', `/api/sessions/${encodeURIComponent(id)}/account/unpin`, {}),

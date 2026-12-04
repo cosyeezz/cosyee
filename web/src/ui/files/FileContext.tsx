@@ -14,6 +14,10 @@ export interface ImageOpenRequest {
   paths: string[];
   /** 当前要打开的序号（0 起） */
   index: number;
+  /** 与 paths 一一对应的图片地址；不给则按 rawUrl(path) 取（粘贴的图片、MCP 返回的 data: 图片、网络图片要给） */
+  srcs?: string[];
+  /** paths 只是显示名、不是本地文件（MCP 返回的图片、网络图片）：不提供下载 / 在文件管理器中显示 / 在预览中打开 */
+  virtual?: boolean;
 }
 
 export interface FilesApi {

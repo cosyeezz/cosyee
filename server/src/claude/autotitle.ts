@@ -5,7 +5,8 @@
 // 素材就是这条用户消息，不等这一轮跑完。每轮结束时再检查一次，作为失败后的重试。
 // 用户消息信息量不够时（带图片 / 视频——标题模型只看文字，看不到图；只发了 skill 没写参数；正文太短）
 // 改为等 assistant 回复出 ASSISTANT_MIN 字正文（通常已读完图、说清了要做什么）或本轮结束再生成。
-// 素材先清洗：@"路径" 引用换成 [图片] / [视频] / 文件名，斜杠命令只留参数——不让路径、文件名、skill 名进标题。
+// 素材先清洗：@"路径" 引用换成 [图片] / [视频] / 文件名，斜杠命令只留参数——不让路径、文件名、skill 名进标题；
+// 宿主代发的消息（cosyee_user 带 origin 或 source === 'system'，如压缩续轮、自动重试、重启 / 换账号续接、内部通知）不进素材、不触发生成。
 // CLI 用同一套提示词生成，并自己写入 ai-title
 // （更新内存状态，不会被后续的元数据重写覆盖；已有标题或已有在途请求时直接返回那个结果）。
 
@@ -62,7 +63,7 @@ function isTurnStart(e: unknown): boolean {
 export function eventText(e: unknown): string | null {
   const m = e as Json | null;
   if (!m || typeof m !== 'object') return null;
-  if (m.type === 'cosyee_user') return typeof m.text === 'string' && !m.origin ? titleMaterial(m.text).text : null;
+  if (m.type === 'cosyee_user') return typeof m.text === 'string' && !m.origin && m.source !== 'system' ? titleMaterial(m.text).text : null;
   if (m.type === 'assistant' && !m.parent_tool_use_id) {
     const c = m.message?.content;
     if (!Array.isArray(c)) return null;
@@ -130,9 +131,10 @@ export class AutoTitle {
     if (s.done) return;
     const m = e as Json | null;
     if (m?.type === 'cosyee_user') {
-      if (m.origin || typeof m.text !== 'string') return; // 续轮 / 压缩等系统发起的消息不算
+      if (m.origin || m.source === 'system' || typeof m.text !== 'string') return; // 续轮 / 压缩 / 重试 / 续接等宿主发起的消息不算
+      const mat = titleMaterial(m.text);
       // 已在等 assistant 回复的会话保持等待；否则看这条消息本身够不够
-      if (!s.waiting && titleMaterial(m.text).weak) s.waiting = true;
+      if (!s.waiting && mat.weak) s.waiting = true;
       else if (!s.waiting) s.armed = true;
       return;
     }

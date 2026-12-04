@@ -4,7 +4,7 @@
 
 import { delegateRouteOf, type DelegateRunRoute, type RunStatus, type SessionMeta, type Turn } from '@cosyee/shared';
 import { batch, cloneTurn, commit, finishTurn, isActive, openDraft, touch, type ConvState } from './reducer/core';
-import { buildFromHistory, buildSubagentHistory, buildSubagentTurn, prependFromHistory, type SubagentHistory } from './reducer/history';
+import { buildFromHistory, buildSubagentHistory, buildSubagentTurn, prependFromHistory, type DelegateNoteAt, type SubagentHistory } from './reducer/history';
 import { applyLive } from './reducer/live';
 import { trimCache } from './reducer/cacheHit';
 import { isObj, str, toolSummary } from './reducer/util';
@@ -50,14 +50,26 @@ export function applyStatus(s: ConvState, status: RunStatus, error?: string, now
 /** 主会话 jsonl 条目 → 状态。opts.running：进程仍在跑，最后一轮保持未结束 */
 export function fromHistory(
   entries: unknown[],
-  opts?: { running?: boolean; turnOffset?: number; meta?: Pick<SessionMeta, 'cache' | 'compactions'> },
+  opts?: { running?: boolean; turnOffset?: number; meta?: Pick<SessionMeta, 'cache' | 'compactions'>; notesOut?: DelegateNoteAt[]; peerMsgIds?: readonly string[] },
 ): ConvState {
   return buildFromHistory(entries, opts);
 }
 
-/** 分页向上翻页时把更早的条目拼到当前会话状态前面 */
-export function prependHistory(conv: ConvState, olderEntries: unknown[], startTurn: number): ConvState {
-  return prependFromHistory(conv, olderEntries, startTurn);
+export type { DelegateNoteAt };
+
+/**
+ * 分页向上翻页时把更早的条目拼到当前会话状态前面。
+ * newerNotes：已加载页里的委派通知，用来落定更早一页里调用、后来才完成的委派；notesOut 收集更早这页自己的通知
+ */
+export function prependHistory(
+  conv: ConvState,
+  olderEntries: unknown[],
+  startTurn: number,
+  newerNotes?: readonly DelegateNoteAt[],
+  notesOut?: DelegateNoteAt[],
+  peerMsgIds?: readonly string[],
+): ConvState {
+  return prependFromHistory(conv, olderEntries, startTurn, newerNotes, notesOut, peerMsgIds);
 }
 
 /**

@@ -4,6 +4,8 @@ paths:
   - server/src/delegate/remote.ts
   - server/src/delegate/jobs.ts
   - server/src/claude/manager.ts
+  - server/src/claude/runner.ts
+  - server/src/sessions.ts
   - server/src/pins.ts
   - server/src/http.ts
   - shared/src/peerHeader.ts
@@ -23,7 +25,7 @@ paths:
   - 发件箱按对端机器一条 FIFO 串行 `POST /api/collab/mail`，保证 `task.new → task.append → task.cancel` 不乱序；失败按 `1/2/5/15/30/60s` 封顶无限退避；`CollabPeers.onPeerOnline` 上线回调和启动时立即冲刷；对方回 404 标永久失败并报错「对方版本过旧，不支持跨机信箱」。
   - 收件箱按 `POST /api/collab/mail` 校验来源 IP（tailnet 或本机回环，且匹配 `from` 机器在 `CollabPeers` 解析出的 IP，未命中/不匹配强制刷新一次，否则 403），`INSERT OR IGNORE` 写盘成功才回 200（重复带 `dup: true`），再串行异步分发；启动时重分发 `processed_at` 为空的邮件。
   - `/api/collab/info` 暴露 `mailbox: 1` 能力标记。
-- **B 侧执行器**（`server/src/collab/executor.ts`）：消费 `task.new` / `task.append` / `task.cancel`；用共享 `formatPeerHeader` 拼说明头；调用 `Manager.startPeerTurn` / `cancelPeerTurn` 并挂 `setPeerTurnListener`（只对 peer 会话触发）；轮结束从 `sessions.detail(..., { full: true })` 取 `lastReplyFull`、用 `ClaudeUsageAdapter` 汇总用量并回发 `task.result`；启动扫描补发已空闲 `running` 轮的结果并调用 `deliverPeerQueue` 补投 `queued` 轮。
+- **B 侧执行器**（`server/src/collab/executor.ts`）：消费 `task.new` / `task.append` / `task.cancel`；消息正文直传不拼信封头；调用 `Manager.startPeerTurn`（内部以 `source: 'peer'` 发出 `cosyee_user`） / `cancelPeerTurn` 并挂 `setPeerTurnListener`（只对 peer 会话触发）；角色说明由 `Runner` 通过 `--append-system-prompt` 注入（`peerPrompt` 不一致且进程空闲时自动重建）；历史接口由 `collab_turn.msg_id` 经 `peerMsgIds` 标记跨机轮次（前端 `Turn.fromPeer` + 会话 `peer` 渲染跨机气泡，旧消息仍用 `parsePeerHeader` 兼容）；轮结束从 `sessions.detail(..., { full: true })` 取 `lastReplyFull`、用 `ClaudeUsageAdapter` 汇总用量并回发 `task.result`；启动扫描补发已空闲 `running` 轮的结果并调用 `deliverPeerQueue` 补投 `queued` 轮。
 - **A 侧远端后端与恢复**（`server/src/delegate/remote.ts`、`server/src/delegate/jobs.ts`）：新任务先查对方 `mailbox` 能力（离线不阻断入箱，推「等待送达」），写 `collab_task`/`collab_turn` 并入箱等待 `task.result`；收到 `task.status` 后 `onSession` 并尽力而为 WS 订阅按 `msgId` 过滤进度；`jobs.ts` 重启时若 `collab_task` 有未消费任务则以 `attach: true` 恢复为运行中而不重发信，无记录旧任务仍标中断；远端任务不设硬超时。
 - **协同工作空间**（`StateStore.collabWorkspace`，`server/src/workspaces.ts`）：B 侧新建协同会话的 cwd。设置里指定且目录存在就用它；否则用 `defaultCollabWorkspace()`（`server/src/paths.ts`，即 `<cosyeeHome>/collab-workspace`，按需创建），创建失败才回落用户主目录。
 - **置顶豁免**（`server/src/pins.ts`）：`Pins` 注入 `isPeer`，`onStatus` / `autoPin` / `kind` 对 peer 会话跳过自动置顶（含历史 `autoPinned` 立即失效），手动置顶不受影响。
@@ -36,4 +38,4 @@ paths:
 
 ## 关键变更
 
-- 用 HTTP 信箱 + SQLite 替代原 WS 直发任务与 10 分钟重连预算 / detail 兜底，使 A/B 任意一方离线或重启都不丢任务与结果；`formatRemotePrompt` 移除，统一改用 `shared/src/peerHeader.ts`。
+- 用 HTTP 信箱 + SQLite 替代原 WS 直发任务与 10 分钟重连预算 / detail 兜底，使 A/B 任意一方离线或重启都不丢任务与结果；跨机委派改为正文直传 + `--append-system-prompt` 注入角色说明 + 实时 `cosyee_user.source='peer'` / 历史 `peerMsgIds` 结构化标记，避免污染自动标题与重复信封头，`shared/src/peerHeader.ts` 仅保留 `parsePeerHeader` 兼容旧消息。

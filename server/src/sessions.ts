@@ -249,14 +249,16 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (x: T) => Promise<R
   return out;
 }
 
-/** 历史过滤规则变化时递增，让前端缓存的旧结果失效 */
-const HISTORY_FORMAT = 4;
+/** 历史过滤规则 / 分页格式变化时递增，让前端缓存的旧结果失效 */
+const HISTORY_FORMAT = 6;
 /** 分页历史的解析结果 LRU 上限（翻页时免重复读盘与解析） */
 const PAGED_HISTORY_CACHE_MAX = 4;
 const DEFAULT_HISTORY_PAGE_LIMIT = 120;
 const MAX_HISTORY_PAGE_LIMIT = 2000;
+const MAX_HISTORY_PAGE_TURNS = 200;
 
 export interface HistoryPageOptions {
+  turns?: number | 'all';
   limit?: number;
   before?: number;
 }
@@ -269,6 +271,8 @@ export interface HistoryVersionedResult {
   hasMore?: boolean;
   range?: HistoryRange;
   meta?: HistoryPageMeta;
+  /** 跨机协同入站任务的消息 uuid 列表（用于前端标记对应轮次为跨机消息）；空则省略 */
+  peerMsgIds?: string[];
 }
 
 /** 分支会话的标题：「分支 · 原标题」（原标题已经带前缀时不重复加） */
@@ -309,6 +313,8 @@ export interface SessionFlags {
   persistentOf?(id: string): number;
   /** 跨机协同来源（别的机器委派过来的会话）；本机会话返回 undefined / null */
   peerOf?(id: string): PeerOrigin | null | undefined;
+  /** 跨机协同入站任务的各轮消息 uuid（用于历史记录标记 fromPeer）；无或未启用协同库时返回空数组 */
+  peerMsgIdsOf?(id: string): string[];
 }
 
 export class Sessions {
@@ -756,16 +762,26 @@ export class Sessions {
     }
     const version = `${HISTORY_FORMAT}.${st.size}.${st.mtimeMs}`;
     const replies = this.flags?.repliesOf?.(id) ?? {};
-    const paged = opts !== undefined && (opts.limit !== undefined || opts.before !== undefined);
+    const paged = opts !== undefined && (opts.turns !== undefined || opts.limit !== undefined || opts.before !== undefined);
     // 仅在未指定 before（请求最新范围 / 全量）时 since 命中 unchanged 才成立
     if (since && since === version && opts?.before === undefined) return { version, unchanged: true, replies };
+    const peerMsgIds = this.flags?.peerMsgIdsOf?.(id);
+    const peerField = peerMsgIds && peerMsgIds.length > 0 ? { peerMsgIds } : {};
     if (!paged) {
-      return { version, entries: await this.filterFile(loc.file), replies };
+      return { version, entries: await this.filterFile(loc.file), replies, ...peerField };
     }
-    const limit = Math.min(MAX_HISTORY_PAGE_LIMIT, Math.max(1, Math.floor(opts.limit ?? DEFAULT_HISTORY_PAGE_LIMIT)));
     const before = opts.before !== undefined && Number.isFinite(opts.before) && opts.before > 0 ? Math.floor(opts.before) : undefined;
     const parsed = await this.getParsedHistory(loc.file, st);
-    const page = sliceHistoryPage(parsed, { limit, before });
+    const page =
+      opts.turns !== undefined
+        ? sliceHistoryPage(parsed, {
+            turns: opts.turns === 'all' ? 'all' : Math.min(MAX_HISTORY_PAGE_TURNS, Math.max(1, Math.floor(opts.turns))),
+            before,
+          })
+        : sliceHistoryPage(parsed, {
+            limit: Math.min(MAX_HISTORY_PAGE_LIMIT, Math.max(1, Math.floor(opts.limit ?? DEFAULT_HISTORY_PAGE_LIMIT))),
+            before,
+          });
     return {
       version,
       entries: page.entries,
@@ -773,6 +789,7 @@ export class Sessions {
       hasMore: page.hasMore,
       range: page.range,
       ...(page.meta ? { meta: page.meta } : {}),
+      ...peerField,
     };
   }
 
