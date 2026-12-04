@@ -43,7 +43,7 @@ export const ModelMenu = memo(function ModelMenu({ config, onChange, disabled, u
       <button
         ref={btnRef}
         type="button"
-        className={`cz-menu__trigger${open ? ' is-open' : ''}`}
+        className={`cz-menu__trigger cz-model__trigger${open ? ' is-open' : ''}`}
         disabled={disabled}
         aria-haspopup="menu"
         aria-expanded={open}

@@ -117,12 +117,22 @@
   pointer-events: none;
 }
 
-.cz-composer__foot { position: relative; display: flex; align-items: center; justify-content: flex-end; gap: var(--sp-2); padding: var(--sp-1) var(--sp-2) 0; }
+.cz-composer__foot { position: relative; display: flex; align-items: center; justify-content: flex-end; gap: var(--sp-2); padding: var(--sp-1) var(--sp-2) 0; container: cz-composer-foot / inline-size; }
 /* 左下角的槽位：把模型菜单和额度推到右边 */
 .cz-composer__foot-left { margin-right: auto; min-width: 0; display: flex; align-items: center; }
 /* 工作空间菜单在侧栏里是 flex: none；放进底栏后要能被挤窄，名字走省略号，右侧模型 / 模式按钮不被压到折行 */
 .cz-composer__foot-left .cz-sidebar__ws { flex: 0 1 auto; }
-.cz-composer__foot-left .cz-sidebar__ws-btn { max-width: 100%; }
+.cz-composer__foot-left .cz-sidebar__ws-btn { max-width: 100%; gap: 4px; padding: 2px 6px; }
+/* 挤不下时左侧（工作空间 / 账号名）先让，模型名后让 */
+.cz-composer__foot-left { flex-shrink: 50; }
+/* 窄底栏（手机）：工作空间 / 账号只留图标 + 展开箭头，收紧间距；模型名再放不下才省略（见 ModelMenu.css） */
+@container cz-composer-foot (max-width: 460px) {
+  .cz-composer__foot > .cz-composer__foot-left { flex: none; gap: 2px; }
+  .cz-composer__foot-left .cz-sidebar__ws,
+  .cz-composer__foot-left .cz-draft-acct { flex: none; }
+  .cz-composer__foot-left .cz-sidebar__ws-name { display: none; }
+  .cz-composer__foot-left .cz-sidebar__ws-btn { gap: 1px; padding: 2px 4px; }
+}
 
 /* 排队中的消息：输入框上方，一行一条（类型 + 单行截断文字 + 操作） */
 .cz-queue {
@@ -439,7 +449,7 @@
 /* 新会话底栏：工作空间右侧的「选择账号」；选了账号后名字用主文字色，旁边带一个清除 */
 .cz-composer__foot-left { gap: var(--sp-1); }
 .cz-draft-acct { position: relative; display: flex; align-items: center; min-width: 0; flex: 0 1 auto; }
-.cz-draft-acct__btn { max-width: 200px; color: var(--text-2); }
+.cz-draft-acct__btn { min-width: 0; max-width: 200px; color: var(--text-2); }
 .cz-draft-acct__btn.is-picked { color: var(--text); }
 .cz-draft-acct__clear {
   display: inline-grid;

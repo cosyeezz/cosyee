@@ -23,3 +23,8 @@
 
 .cz-menu__trigger-model { color: var(--text); }
 .cz-menu__trigger-sub { color: var(--text-3); }
+
+/* 模型按钮：底栏挤不下时模型名走省略号（思考强度等副标常显），不把旁边的控件挤到重叠 */
+.cz-model__trigger { flex: 0 1 auto; min-width: 0; }
+.cz-model__trigger > .cz-menu__trigger-model { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.cz-model__trigger > .cz-menu__trigger-sub { flex: none; }
