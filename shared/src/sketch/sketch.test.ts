@@ -39,6 +39,11 @@ win 会话页 h=420
     box c 输入框 fill h=52`;
     expect(checkSketch(src).issues.join()).toMatch(/留白/);
   });
+  it('并排过宽、窄栏里只能横向滚动时报过宽，改竖排后不报', () => {
+    const wide = ['sketch layout', 'row gap=24', ...['甲', '乙', '丙'].flatMap((n) => [`  win ${n} 窗口`, `    box ${n}1 一个比较长的标题文字|副标题说明文字 h=52`])].join('\n');
+    expect(checkSketch(wide).issues.join()).toMatch(/过宽/);
+    expect(checkSketch(wide.replace('row gap=24', 'col gap=24')).issues.join()).not.toMatch(/过宽/);
+  });
   it('挤压换行与连线穿框', () => {
     const squeeze = `sketch layout 300
 row

@@ -2,14 +2,12 @@
 // 只能做两件事：拖动元素（写回 move 行）、双击 / 长按改字（只改这一行的文字）。
 // 改动按会话暂存，下次发消息时自动带上（见 sketchEdits.ts）。
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
-import { SKETCH_FONT, applyMove, setLabel, sketchScene, type SkItem, type SketchScene } from '@cosyee/shared/sketch';
+import { SKETCH_FONT, applyMove, setLabel, sketchMinWidth, sketchScene, type SkItem, type SketchScene } from '@cosyee/shared/sketch';
 import { copyText } from '../../core/browser';
 import { useFlowMeta } from '../flow/flowContext';
 import { hashSrc, loadEdited, loadPending, onPendingChange, saveEdit } from './sketchEdits';
 import './sketch.css';
 
-/** 文字缩到小于这个像素就不再缩，改为横向滚动 */
-const MIN_TEXT_PX = 11;
 /** 最多放大到自然宽度的倍数 */
 const MAX_SCALE = 1.5;
 /** 鼠标移动超过这个距离（px）才算拖动 */
@@ -205,11 +203,8 @@ export default function SketchBlock({ src: original }: { src: string }) {
     }
   };
 
-  const minText = useMemo(() => {
-    let m = Infinity;
-    for (const it of scene.items) for (const t of it.texts) m = Math.min(m, t.size);
-    return Number.isFinite(m) ? m : 14;
-  }, [scene.items]);
+  // 字号不小于 11px 时最多能缩到的宽度，再窄就横向滚动
+  const minWidth = useMemo(() => sketchMinWidth(scene), [scene]);
 
   const edited = src !== original;
   const canvas = view === 'canvas' && !scene.fatal;
@@ -263,7 +258,7 @@ export default function SketchBlock({ src: original }: { src: string }) {
         >
           <div
             className="cz-sketch__stage"
-            style={{ maxWidth: W * MAX_SCALE, minWidth: Math.min(W, Math.ceil((W * MIN_TEXT_PX) / minText)) }}
+            style={{ maxWidth: W * MAX_SCALE, minWidth }}
           >
             <svg
               ref={svgRef}
