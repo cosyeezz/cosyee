@@ -133,6 +133,8 @@ describe('TransferService', () => {
 
   it.skipIf(process.platform === 'win32')('后台接收：--loop 出错后重试成功，状态回到接收中', async () => {
     process.env.FAKE_TS_GET_ERR = '1';
+    // 上一个用例把 autoReceive 关掉并落盘了，这里从默认设置开始
+    fs.rmSync(path.join(tmp, 'data', 'settings.json'), { force: true });
     try {
       svc = make();
       svc.start();
