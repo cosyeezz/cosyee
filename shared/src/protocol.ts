@@ -230,6 +230,23 @@ export interface AccountEntry {
   kiro?: AccountKiroInfo;
   /** CodeBuddy 主代理账号：经内嵌网关用一个已登录的 CodeBuddy 账号（同时带 api，按 API 账号分组与计费） */
   codebuddy?: { accountId: string; loggedIn: boolean };
+  /** 模型映射可编辑：账号有「模型来源」（能列出可选模型、能恢复默认映射）才带；界面按它显示「模型映射」按钮 */
+  modelMap?: AccountModelMapInfo;
+}
+
+export interface AccountModelMapInfo {
+  /** 映射是用户手动配置的；false = 自动 / 默认映射 */
+  custom: boolean;
+  /** 非自定义时后台是否按来源自动更新映射（true = 自动，false = 只是默认映射） */
+  autoUpdates: boolean;
+  /** 模型来源标识（仅用于区分，界面不据此分支） */
+  source: string;
+}
+
+/** GET /api/accounts/model-map：模型来源信息与可选模型 */
+export interface ModelMapOptions {
+  source: { label: string; autoUpdates: boolean };
+  models: string[];
 }
 
 /** API 账号的认证方式：apiKey = ANTHROPIC_API_KEY（x-api-key 头）；authToken = ANTHROPIC_AUTH_TOKEN（Authorization: Bearer） */

@@ -10,7 +10,7 @@ import { type ChildProcess, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AccountDedupeResult, AccountEntry, AccountKiroInfo, AccountList, AccountLogin, AccountMode, ApiAuthType, ApiModelListing, ApiModelMap } from '@cosyee/shared';
+import type { AccountDedupeResult, AccountEntry, AccountKiroInfo, AccountList, AccountLogin, AccountMode, AccountModelMapInfo, ApiAuthType, ApiModelListing, ApiModelMap, ModelMapOptions } from '@cosyee/shared';
 import { nameFromOauth, planLabel, readClaudeJson, readClaudeJsonAsync } from '../account.js';
 import { claudeEnv, resolveClaude, spawnSpec } from '../claude/bin.js';
 import { accountsRoot, baseClaudeHome, claudeJsonPath, pathKey, setActiveConfigDir } from '../paths.js';
@@ -19,6 +19,7 @@ import { ACCOUNT_ID_RE, HttpError, effectiveDefaultAccount, type StateStore, typ
 import { type ApiConfig, apiHost, apiInfo, isLegacyKiro, normalizeApiKey, normalizeBaseUrl, normalizeModelMap, readApiConfig, readApiConfigAsync, writeApiConfig } from './api-config.js';
 import { ensureLinks, removeLink, unlinkShared } from './links.js';
 import { fetchModelList } from './model-list.js';
+import type { ModelMapSource } from './model-map-source.js';
 import { SNAPSHOT_FILE, syncMcp } from './mcp-sync.js';
 import {
   prepareSubagentSpace,
@@ -589,6 +590,7 @@ export class Accounts {
   }
 
   private names: { at: number; map: Map<string, string> } | null = null;
+  private readonly modelMapSources: ModelMapSource[] = [];
 
   /** 会话列表里显示的账号名：备注名优先（同一个人的几个账号显示名往往一样），其次显示名；缓存几秒 */
   displayName(id: string): string | null {
@@ -798,6 +800,7 @@ export class Accounts {
             ...(api.models ? { models: api.models } : {}),
             ...(api.modelsCustom ? { modelsCustom: true } : {}),
           },
+          ...this.modelMapInfo(api),
         });
       } else if (api?.codebuddy) {
         // 带上 api（不含密钥），让委派分组、计费等按 API 账号处理；codebuddy 字段供界面区分、禁止编辑
@@ -808,6 +811,7 @@ export class Accounts {
           loggedIn: cb?.loggedIn ?? false,
           api: { ...apiInfo(api), keyHint: '' },
           codebuddy: { accountId: api.codebuddy.accountId, loggedIn: cb?.loggedIn ?? false },
+          ...this.modelMapInfo(api),
         });
       } else if (api) {
         Object.assign(e, { name: a.label || i.name, api: apiInfo(api) });
@@ -1182,23 +1186,68 @@ export class Accounts {
     this.deps.onChanged({ reset: id, notify: 'refresh' });
   }
 
+  /** 下发给前端的 modelMap 字段：有匹配来源的账号才带 */
+  private modelMapInfo(cfg: ApiConfig): { modelMap?: AccountModelMapInfo } {
+    const src = this.modelMapSourceOf(cfg);
+    return src ? { modelMap: { custom: cfg.modelsCustom === true, autoUpdates: src.autoUpdates, source: src.id } } : {};
+  }
+
+  /** 注册模型映射来源（server.ts 启动时按接入方注册） */
+  registerModelMapSource(src: ModelMapSource): void {
+    this.modelMapSources.push(src);
+  }
+
+  /** 账号匹配的模型映射来源；没有返回 null */
+  modelMapSourceOf(cfg: ApiConfig | null): ModelMapSource | null {
+    return cfg ? this.modelMapSources.find((s) => s.match(cfg)) ?? null : null;
+  }
+
+  /** 校验账号存在且有模型来源，返回目录与来源 */
+  private modelMapTarget(id: string): { dir: string; source: ModelMapSource } {
+    if (id === DEFAULT_ID) throw new HttpError(400, '默认账号没有可编辑的模型映射');
+    const a = this.find(id);
+    if (!a) throw new HttpError(404, '账号不存在');
+    const source = this.modelMapSourceOf(readApiConfig(a.dir));
+    if (!source) throw new HttpError(400, '该账号没有可编辑的模型映射');
+    return { dir: a.dir, source };
+  }
+
+  /** 映射表下拉用：来源信息 + 可选模型 id */
+  async modelMapOptions(id: string): Promise<ModelMapOptions> {
+    const { source } = this.modelMapTarget(id);
+    return { source: { label: source.label, autoUpdates: source.autoUpdates }, models: await source.list(id) };
+  }
+
   /**
-   * 手动设置 Kiro 账号的模型映射（之后后台刷新不再覆盖）；models = null 表示恢复自动，
-   * 只清掉自定义标记、暂留旧映射，由调用方随后从 kiro.rs 重新拉取。
+   * 手动设置账号的模型映射（写 modelsCustom 标记，之后来源的自动更新不再覆盖）；
+   * models = null 表示恢复自动 / 默认：先清掉自定义标记，再让来源恢复。
    * 有执行中的会话就拒绝；空闲的进程先停掉（环境变量还是旧映射）。
    */
-  saveKiroModels(id: string, models: unknown): Promise<void> {
-    return this.serial(async () => {
-      const dir = this.existingKiroDir(id);
+  async saveModelMap(id: string, models: unknown): Promise<void> {
+    const source = await this.serial(async () => {
+      const { dir, source } = this.modelMapTarget(id);
       const map = models === null ? null : normalizeModelMap(models);
-      if (models !== null && !map) throw new HttpError(400, '模型映射是空的；要回到自动映射请用「恢复自动」');
+      if (models !== null && !map) throw new HttpError(400, '模型映射是空的；要回到自动或默认映射请用「恢复自动」「恢复默认」按钮');
       const running = this.deps.running(id);
       if (running > 0) throw new HttpError(409, `该账号有 ${running} 个会话正在执行，请等它们结束后再修改`);
       await this.stopAccountProcesses(id);
       const cur = readApiConfig(dir);
-      if (!cur?.kiro) throw new HttpError(400, '该账号不是 Kiro 账号');
+      if (!cur || !source.match(cur)) throw new HttpError(400, '该账号没有可编辑的模型映射');
       const { modelsCustom: _drop, ...rest } = cur;
       writeApiConfig(dir, map ? { ...rest, models: map, modelsCustom: true } : rest);
+      this.deps.onChanged({ reset: id, notify: 'refresh' });
+      return source;
+    });
+    if (models === null) await source.restore(id);
+  }
+
+  /** 把账号的模型映射换成 map（不设自定义标记）：来源「恢复默认」时用 */
+  replaceModelMap(id: string, map: ApiModelMap): Promise<void> {
+    return this.serial(async () => {
+      const { dir } = this.modelMapTarget(id);
+      const cur = readApiConfig(dir)!;
+      const { modelsCustom: _drop, ...rest } = cur;
+      writeApiConfig(dir, { ...rest, models: map });
       this.deps.onChanged({ reset: id, notify: 'refresh' });
     });
   }

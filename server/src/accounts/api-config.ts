@@ -37,7 +37,7 @@ export interface ApiConfig {
   authType: ApiAuthType;
   /** 模型映射；没配 = 不介入 */
   models?: ApiModelMap;
-  /** Kiro 账号：models 是用户手动配置的（后台刷新不再覆盖）；没有 = 自动从 kiro.rs 拉取 */
+  /** models 是用户手动配置的（有「模型来源」的账号才有：Kiro 的后台刷新不再覆盖；没有 = 自动 / 默认映射） */
   modelsCustom?: boolean;
   /** Kiro 账号元数据（内置 kiro.rs 服务）；普通 API 账号没有 */
   kiro?: KiroAccountMeta | KiroLegacyMeta;
@@ -93,7 +93,7 @@ function parseApiConfigRaw(raw: string): ApiConfig | null {
       apiKey: j.apiKey,
       authType: j.authType === 'authToken' ? 'authToken' : 'apiKey',
       ...(models ? { models } : {}),
-      ...(kiro && models && j.modelsCustom === true ? { modelsCustom: true } : {}),
+      ...((kiro || codebuddy) && models && j.modelsCustom === true ? { modelsCustom: true } : {}),
       ...(kiro ? { kiro } : {}),
       ...(codebuddy ? { codebuddy } : {}),
     };

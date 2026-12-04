@@ -19,8 +19,6 @@ export interface KiroServiceAccounts extends KiroAccountHooks {
   listKiroAccounts(): Array<{ id: string; dir: string; label: string }>;
   /** 账号的模型映射被后台刷新后调用（让该账号的会话重置） */
   modelsChanged?(accountId: string): void;
-  /** 写入手动配置的模型映射（null = 清掉自定义标记，回到自动） */
-  saveModels?(accountId: string, models: unknown): Promise<void>;
   /** 账号显示用的信息（邮箱）变了后调用（刷新列表） */
   infoChanged?(accountId: string): void;
 }
@@ -260,16 +258,6 @@ export class KiroService {
   /** 账号可用的模型列表（映射表下拉用） */
   modelList(accountId: string): Promise<ApiModelListing> {
     return this.admin.listModels(this.accounts.existingKiroDir(accountId));
-  }
-
-  /**
-   * 手动配置模型映射；models = null 表示恢复自动：清掉自定义标记后立即从 kiro.rs 重新拉取
-   * （拉取失败时保留原映射，之后的后台刷新会继续尝试）。
-   */
-  async saveModels(accountId: string, models: unknown): Promise<void> {
-    if (!this.accounts.saveModels) throw new HttpError(501, '不支持修改 Kiro 模型映射');
-    await this.accounts.saveModels(accountId, models);
-    if (models === null) await this.refreshModels(accountId);
   }
 
   /** 移除账号时清理服务里的凭据、Key 与分组（服务起不来只记日志，不阻止移除） */

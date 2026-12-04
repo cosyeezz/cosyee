@@ -58,8 +58,8 @@ export interface AccountManagerProps {
   onSwitch: (a: AccountEntry) => void;
   onRelogin: (a: AccountEntry) => void;
   onEditApi: (a: AccountEntry) => void;
-  /** Kiro 账号的模型映射 */
-  onEditKiroModels?: (a: AccountEntry) => void;
+  /** 编辑账号的模型映射（账号带 modelMap 才显示按钮） */
+  onEditModelMap?: (a: AccountEntry) => void;
   /** 保存备注名，成功返回 true */
   onRename: (a: AccountEntry, label: string) => Promise<boolean>;
   onRemove: (a: AccountEntry) => void;
@@ -449,8 +449,8 @@ export function AccountManager(p: AccountManagerProps) {
         {kind === 'kiro' && usable && a.kiro?.kirocli === true && !a.disabled && !a.kiro?.kirocliDelegateDefault && delegateBtn('kirocli', a.id, '设为 Kiro CLI 默认')}
         {a.api && !a.codebuddy && <button type="button" className="cz-acct-mgr__btn" onClick={() => p.onEditApi(a)}>编辑</button>}
         {kind === 'kiro' && usable && <button type="button" className="cz-acct-mgr__btn" onClick={() => p.onRelogin(a)}>重新登录</button>}
-        {kind === 'kiro' && usable && p.onEditKiroModels && (
-          <button type="button" className="cz-acct-mgr__btn" onClick={() => p.onEditKiroModels?.(a)}>模型映射</button>
+        {a.modelMap && usable && p.onEditModelMap && (
+          <button type="button" className="cz-acct-mgr__btn" onClick={() => p.onEditModelMap?.(a)}>模型映射</button>
         )}
         {!a.isDefault && (!a.api || a.codebuddy) && <button type="button" className="cz-acct-mgr__btn" onClick={() => setEditing(key)}>改名</button>}
         {disableBtn('claude', a)}

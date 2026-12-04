@@ -9,6 +9,8 @@ import { PassThrough } from 'node:stream';
 import type { ChildProcess } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { Accounts, DEFAULT_ID, findLoginUrl, stripAnsi, type AccountsDeps, type GlobalSwitchDrainOutcome, type GlobalSwitchEvent } from './accounts/index.js';
+import { readApiConfig } from './accounts/api-config.js';
+import { DEFAULT_CODEBUDDY_MODEL_MAP } from './codebuddy/anthropic.js';
 import { ensureLinks, unlinkShared } from './accounts/links.js';
 import { syncMcp } from './accounts/mcp-sync.js';
 import { claudeEnv } from './claude/bin.js';
@@ -914,5 +916,72 @@ describe('Accounts', () => {
     expect(store.state.accounts.mode).toBe('switch');
     expect(drainedIds).toEqual(['s-other-run']);
     expect(resumedIds).toEqual(['s-other-run']);
+  });
+
+  it('通用模型映射：CodeBuddy 主账号保存后 modelsCustom 读回 true、恢复默认写回常量；路由 404 / 400 / 200', async () => {
+    loginFiles(base, 'u-default', 'Main');
+    const a = makeAccounts({ extraDeps: { codebuddyBaseUrl: () => 'http://127.0.0.1:1/codebuddy' } });
+    const { accounts, store } = a;
+    const plain = addAccount(a, 'u-plain', 'Plain');
+    const cbId = await accounts.addCodeBuddyMain('cb1', '', 'cbk_test', DEFAULT_CODEBUDDY_MODEL_MAP);
+    const cbDir = store.state.accounts.list.find((x) => x.id === cbId)!.dir;
+    let listed: string[] = ['glm-5.2', 'kimi-k2'];
+    accounts.registerModelMapSource({
+      id: 'codebuddy',
+      label: 'CodeBuddy 网关',
+      autoUpdates: false,
+      match: (c) => !!c.codebuddy,
+      list: async () => listed,
+      restore: (id) => accounts.replaceModelMap(id, DEFAULT_CODEBUDDY_MODEL_MAP),
+    });
+    expect(accounts.list().list.find((x) => x.id === cbId)!.modelMap).toEqual({ custom: false, autoUpdates: false, source: 'codebuddy' });
+    expect(accounts.list().list.find((x) => x.id === plain.id)!.modelMap).toBeUndefined();
+
+    const custom = { alias: { opus: { id: 'kimi-k2' } } };
+    await accounts.saveModelMap(cbId, custom);
+    expect(readApiConfig(cbDir)).toMatchObject({ models: custom, modelsCustom: true });
+    expect(accounts.list().list.find((x) => x.id === cbId)!.modelMap).toEqual({ custom: true, autoUpdates: false, source: 'codebuddy' });
+    await expect(accounts.saveModelMap(cbId, {})).rejects.toMatchObject({ status: 400 });
+    await expect(accounts.saveModelMap(plain.id, custom)).rejects.toMatchObject({ status: 400 });
+    await expect(accounts.saveModelMap('nope', custom)).rejects.toMatchObject({ status: 404 });
+
+    await accounts.saveModelMap(cbId, null);
+    const back = readApiConfig(cbDir)!;
+    expect(back.modelsCustom).toBeUndefined();
+    expect(back.models).toEqual(DEFAULT_CODEBUDDY_MODEL_MAP);
+
+    const token = 'tok';
+    let port = 0;
+    const handler = createHandler({
+      port: () => port, version: '0.0.0', webDist: null, workspaces: new Workspaces(store), sessions: {} as any,
+      manager: { runningCount: () => 0 } as any, account: { get: async () => null }, usage: { get: async () => null },
+      store, previews: {} as any, pins: {} as any, trash: {} as any, pricing: { table: () => ({}) as any }, accounts, authToken: token,
+    });
+    const srv = http.createServer((req, res) => void handler(req, res));
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
+    port = (srv.address() as AddressInfo).port;
+    const req = async (method: string, urlPath: string, body?: unknown) => {
+      const r = await fetch(`http://127.0.0.1:${port}${urlPath}`, {
+        method,
+        headers: { 'x-cosyee-token': token, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+      return { status: r.status, json: await r.json() };
+    };
+    try {
+      expect((await req('GET', '/api/accounts/model-map')).status).toBe(400);
+      expect((await req('GET', '/api/accounts/model-map?account=nope')).status).toBe(404);
+      expect((await req('GET', `/api/accounts/model-map?account=${plain.id}`)).status).toBe(400);
+      const ok = await req('GET', `/api/accounts/model-map?account=${cbId}`);
+      expect(ok.status).toBe(200);
+      expect(ok.json).toEqual({ source: { label: 'CodeBuddy 网关', autoUpdates: false }, models: listed });
+      expect((await req('POST', '/api/accounts/model-map', { account: cbId })).status).toBe(400);
+      expect((await req('POST', '/api/accounts/model-map', { account: cbId, models: custom })).status).toBe(200);
+      expect(readApiConfig(cbDir)!.modelsCustom).toBe(true);
+      expect((await req('POST', '/api/accounts/model-map', { account: cbId, models: null })).status).toBe(200);
+      expect(readApiConfig(cbDir)!.models).toEqual(DEFAULT_CODEBUDDY_MODEL_MAP);
+    } finally {
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
   });
 });

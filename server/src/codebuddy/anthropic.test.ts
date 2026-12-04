@@ -39,6 +39,10 @@ describe('resolveModel', () => {
     expect(resolveModel('GLM-5.2', MODELS)).toBe(MAIN);
     expect(resolveModel('TEXT-ONLY', MODELS)).toBe(TEXT_ONLY);
   });
+  it('末尾的 [1m] 后缀先剥掉再匹配', () => {
+    expect(resolveModel('text-only[1m]', MODELS)).toBe(TEXT_ONLY);
+    expect(resolveModel('TEXT-ONLY[1M]', MODELS)).toBe(TEXT_ONLY);
+  });
   it('claude-* 用主力模型，haiku 档用快模型', () => {
     expect(resolveModel('claude-sonnet-4-5', MODELS)).toBe(MAIN);
     expect(resolveModel('claude-3-5-haiku-latest', MODELS)).toBe(FLASH);

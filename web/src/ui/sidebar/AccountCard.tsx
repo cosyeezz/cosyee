@@ -259,6 +259,11 @@ function modelFact(m: ApiModelMap | undefined): Fact | null {
   return { label: '模型映射', value: lines.map((l, i) => <span key={i} className="cz-acard__line">{l}</span>) };
 }
 
+/** 带模型来源的账号：映射标签标明是自定义还是自动 / 默认 */
+function modelMapLabel(m: NonNullable<AccountEntry['modelMap']>): string {
+  return m.custom ? '模型映射（自定义）' : m.autoUpdates ? '模型映射（自动）' : '模型映射（默认）';
+}
+
 /** Kiro 账号「状态」一行：服务没在跑时说服务，在跑时说凭据 */
 export function kiroStateFact(k: NonNullable<AccountEntry['kiro']>, balance: KiroBalanceState | undefined): Fact {
   if (k.proxy === 'failed') return { label: '状态', value: k.error ? `kiro.rs 启动失败：${k.error}` : 'kiro.rs 启动失败', tone: 'danger' };
@@ -307,7 +312,10 @@ export function ClaudeCardBody({
     if (a.api.keyHint) facts.push({ label: '密钥', value: `•••• ${a.api.keyHint}` });
     if (a.codebuddy) facts.push({ label: 'CodeBuddy', value: a.codebuddy.loggedIn ? '经本机网关，用 CodeBuddy 账号额度' : '绑定的 CodeBuddy 账号未登录', tone: a.codebuddy.loggedIn ? undefined : 'danger' });
     else facts.push({ label: '计费', value: '按量计费' });
-    facts.push(modelFact(a.api.models) ?? { label: '模型映射', value: '未配置' });
+    const mf = modelFact(a.api.models);
+    if (a.modelMap) {
+      if (mf) facts.push({ ...mf, label: modelMapLabel(a.modelMap) });
+    } else facts.push(mf ?? { label: '模型映射', value: '未配置' });
   }
   if (a.kiro) {
     if (a.kiro.email && a.kiro.email !== title) facts.push({ label: '邮箱', value: a.kiro.email });
@@ -318,7 +326,7 @@ export function ClaudeCardBody({
     const cli = kirocliFact(a.kiro);
     if (cli) facts.push(cli);
     const mf = modelFact(a.kiro.models);
-    if (mf) facts.push({ ...mf, label: a.kiro.modelsCustom ? '模型映射（自定义）' : '模型映射（自动）' });
+    if (mf && a.modelMap) facts.push({ ...mf, label: modelMapLabel(a.modelMap) });
   }
   return (
     <Body

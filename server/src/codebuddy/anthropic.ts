@@ -3,6 +3,7 @@
 // 上游要求严格（工具调用必须紧跟结果、工具名合法、图片只给支持图片的模型），这里把 Claude Code 常见的
 // 历史形状整理成上游能接受的形状，整理不了的才报 400。
 import { randomBytes } from 'node:crypto';
+import type { ApiModelMap } from '@cosyee/shared';
 import type {
   NativeContext,
   NativeInputContent,
@@ -38,9 +39,16 @@ const MISSING_RESULT = '[工具没有返回结果]';
 export const DEFAULT_MODEL_ID = 'glm-5.2';
 export const DEFAULT_FAST_MODEL_ID = 'glm-5.3-flash';
 
+/** CodeBuddy 主会话账号的默认模型映射（创建账号与「恢复默认」都用它） */
+export const DEFAULT_CODEBUDDY_MODEL_MAP: ApiModelMap = {
+  alias: { opus: { id: DEFAULT_MODEL_ID }, sonnet: { id: DEFAULT_MODEL_ID }, haiku: { id: DEFAULT_FAST_MODEL_ID } },
+  fallback: DEFAULT_MODEL_ID,
+};
+
 /** 按请求里的模型名找 CodeBuddy 模型：id / 名称不区分大小写；claude-* 或找不到时用默认模型 */
 export function resolveModel(requested: unknown, models: readonly NativeModel[]): NativeModel {
-  const want = typeof requested === 'string' ? requested.trim().toLowerCase() : '';
+  // 映射表里勾了 1M 会给 id 带 [1m] 后缀，网关不认，先剥掉
+  const want = typeof requested === 'string' ? requested.trim().replace(/\[1m\]$/i, '').toLowerCase() : '';
   const hit = want ? models.find((m) => m.id.toLowerCase() === want || m.name.toLowerCase() === want) : undefined;
   if (hit) return hit;
   const fallback = /haiku/.test(want) ? DEFAULT_FAST_MODEL_ID : DEFAULT_MODEL_ID;

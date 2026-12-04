@@ -1,16 +1,17 @@
-// Kiro 账号的模型映射：和 API 账号同一张映射表，下拉选项来自内置 kiro.rs 的 /v1/models。
-// 保存后标记为自定义，后台刷新不再覆盖；「恢复自动」清掉自定义，重新按 kiro.rs 的模型列表生成。
+// API 账号的模型映射编辑（通用）：账号有「模型来源」（带 modelMap）就用这一个对话框，
+// 下拉选项与来源名由 /api/accounts/model-map 返回。保存后标记为自定义；
+// 「恢复自动 / 恢复默认」清掉自定义，由来源重新生成映射。
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import type { ApiModelMap } from '@cosyee/shared';
+import type { ApiModelMap, ModelMapOptions } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { useMorph } from '../motion/morph';
 import { useFocusTrap } from './useFocusTrap';
 import { ModelMapTable } from './ModelMapTable';
 import { useScrollEdges } from './ApiAccountDialog';
 
-export interface KiroModelsDialogProps {
-  account: { id: string; title: string; models?: ApiModelMap; custom: boolean };
+export interface ModelMapDialogProps {
+  account: { id: string; title: string; models?: ApiModelMap; custom: boolean; autoUpdates: boolean };
   onClose: () => void;
   /** 保存或恢复自动成功（列表需要刷新） */
   onDone: () => void;
@@ -18,7 +19,7 @@ export interface KiroModelsDialogProps {
 
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-export function KiroModelsDialog({ account, onClose, onDone }: KiroModelsDialogProps) {
+export function ModelMapDialog({ account, onClose, onDone }: ModelMapDialogProps) {
   const scrimRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const { requestClose } = useMorph(panelRef, { scrimRef, restoreFocus: true });
@@ -29,6 +30,7 @@ export function KiroModelsDialog({ account, onClose, onDone }: KiroModelsDialogP
 
   const [models, setModels] = useState<ApiModelMap>(account.models ?? {});
   const [options, setOptions] = useState<string[]>([]);
+  const [source, setSource] = useState<ModelMapOptions['source'] | null>(null);
   const [fetching, setFetching] = useState(false);
   const [fetchHint, setFetchHint] = useState<{ text: string; error: boolean } | null>(null);
   const [busy, setBusy] = useState<'save' | 'auto' | null>(null);
@@ -42,9 +44,10 @@ export function KiroModelsDialog({ account, onClose, onDone }: KiroModelsDialogP
     setFetching(true);
     setFetchHint(null);
     try {
-      const r = await api.kiroModelList(account.id);
+      const r = await api.modelMapOptions(account.id);
       setOptions(r.models);
-      setFetchHint({ text: `从 kiro.rs 拉到 ${r.models.length} 个模型。`, error: false });
+      setSource(r.source);
+      setFetchHint({ text: `从 ${r.source.label} 拉到 ${r.models.length} 个模型。`, error: false });
     } catch (e) {
       setFetchHint({ text: msg(e), error: true });
     } finally {
@@ -64,7 +67,7 @@ export function KiroModelsDialog({ account, onClose, onDone }: KiroModelsDialogP
     setBusy(next ? 'save' : 'auto');
     setError(null);
     try {
-      await api.saveKiroModels(account.id, next);
+      await api.saveModelMap(account.id, next);
       onDone();
       close();
     } catch (e) {
@@ -74,13 +77,19 @@ export function KiroModelsDialog({ account, onClose, onDone }: KiroModelsDialogP
     }
   };
 
+  // 是否自动更新随账号列表下发，打开即准；来源名要等拉取成功才有，没拿到时不写具体名字
+  const autoUpdates = source?.autoUpdates ?? account.autoUpdates;
+  const restoreText = autoUpdates ? '恢复自动' : '恢复默认';
+  const from = source ? `按 ${source.label} 的模型列表` : '按来源的模型列表';
   const title = `模型映射：${account.title}`;
   const body: ReactNode = (
     <>
       <p className="cz-acct-dlg__text">
         {account.custom
-          ? '当前是自定义映射，后台不会再按 kiro.rs 的模型列表自动更新。'
-          : '当前是自动映射：每个系列取 kiro.rs 里版本最高的模型。保存后改为自定义，不再自动更新。'}
+          ? `当前是自定义映射${autoUpdates ? `，后台不会再${from}自动更新` : ''}。`
+          : autoUpdates
+            ? `当前是自动映射：后台${from}更新。保存后改为自定义，不再自动更新。`
+            : '当前是默认映射，保存后改为自定义。'}
         保存会结束该账号空闲的后台进程，下一轮对话起生效。
       </p>
       <ModelMapTable
@@ -106,7 +115,7 @@ export function KiroModelsDialog({ account, onClose, onDone }: KiroModelsDialogP
         <div className={`cz-acct-dlg__btns${edges.bottom ? ' is-scrolled' : ''}`}>
           {account.custom && (
             <button type="button" className="cz-acct-dlg__btn" disabled={busy !== null} onClick={() => void submit(null)}>
-              {busy === 'auto' ? '正在恢复…' : '恢复自动'}
+              {busy === 'auto' ? '正在恢复…' : restoreText}
             </button>
           )}
           <button type="button" className="cz-acct-dlg__btn" onClick={close}>取消</button>
@@ -114,7 +123,7 @@ export function KiroModelsDialog({ account, onClose, onDone }: KiroModelsDialogP
             type="button"
             className="cz-acct-dlg__btn cz-acct-dlg__btn--primary"
             disabled={busy !== null || empty}
-            title={empty ? '映射是空的；要回到自动映射请用「恢复自动」' : undefined}
+            title={empty ? `映射是空的；要回到${autoUpdates ? '自动' : '默认'}映射请用「${restoreText}」` : undefined}
             onClick={() => void submit(models)}
           >
             {busy === 'save' ? '正在保存…' : '保存'}

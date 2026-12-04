@@ -16,6 +16,7 @@ import { type Accounts, RunningError } from './accounts/index.js';
 import type { KiroService } from './kiro/index.js';
 import { forwardToKiro, kiroUpstreamPath, KIRO_TAILNET_PREFIX } from './kiro/forward.js';
 import { GATEWAY_PREFIX as CODEBUDDY_GATEWAY_PREFIX, type CodeBuddyGateway } from './codebuddy/gateway.js';
+import { DEFAULT_CODEBUDDY_MODEL_MAP } from './codebuddy/anthropic.js';
 import { newGatewayKey, type GatewayKeyStore } from './codebuddy/keys.js';
 import { buildAccountUsageSegments, type LedgerService } from './ledger/service.js';
 import { browseDir, statFolder, statPicked } from './browse.js';
@@ -396,7 +397,7 @@ export function createHandler(deps: HttpDeps) {
     }
   };
 
-  async function accountRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string): Promise<void> {
+  async function accountRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string, q: URLSearchParams): Promise<void> {
     const accounts = deps.accounts;
     if (!accounts) throw new HttpError(404, '未找到');
     let m: RegExpExecArray | null;
@@ -430,6 +431,19 @@ export function createHandler(deps: HttpDeps) {
         }),
       );
       return sendJson(res, 200, Object.fromEntries(entries));
+    }
+    // 通用的模型映射编辑：账号有「模型来源」（Kiro、CodeBuddy 主会话账号……）就能用
+    if (method === 'GET' && p === '/api/accounts/model-map') {
+      const id = q.get('account');
+      if (!id) throw new HttpError(400, '缺少 account');
+      return sendJson(res, 200, await accounts.modelMapOptions(id));
+    }
+    if (method === 'POST' && p === '/api/accounts/model-map') {
+      const body = await readJson(req);
+      if (typeof body.account !== 'string') throw new HttpError(400, '缺少 account');
+      if (body.models === undefined) throw new HttpError(400, '缺少 models');
+      await accounts.saveModelMap(body.account, body.models);
+      return sendJson(res, 200, { ok: true });
     }
     if (method === 'POST' && p === '/api/accounts/login') {
       const body = await readJson(req);
@@ -567,10 +581,7 @@ export function createHandler(deps: HttpDeps) {
       const id = m[1]!;
       if (!cb.listRaw().some((a) => a.id === id)) throw new HttpError(404, 'CodeBuddy 账号不存在');
       if (cb.loggedIn(id) === false) throw new HttpError(400, '这个 CodeBuddy 账号还没登录');
-      const accountId = await accounts.addCodeBuddyMain(id, '', newGatewayKey(), {
-        alias: { opus: { id: 'glm-5.2' }, sonnet: { id: 'glm-5.2' }, haiku: { id: 'glm-5.3-flash' } },
-        fallback: 'glm-5.2',
-      });
+      const accountId = await accounts.addCodeBuddyMain(id, '', newGatewayKey(), DEFAULT_CODEBUDDY_MODEL_MAP);
       return sendJson(res, 200, { id: accountId });
     }
     if (method === 'POST' && p === '/api/codebuddy-accounts/remove') {
@@ -869,18 +880,6 @@ export function createHandler(deps: HttpDeps) {
       if (!id) throw new HttpError(400, '缺少 account');
       if (q.get('cached') === '1') return sendJson(res, 200, kiro.cachedBalance(id));
       return sendJson(res, 200, await kiro.balance(id));
-    }
-    if (method === 'GET' && p === '/api/kiro/models') {
-      const id = q.get('account');
-      if (!id) throw new HttpError(400, '缺少 account');
-      return sendJson(res, 200, await kiro.modelList(id));
-    }
-    if (method === 'POST' && p === '/api/kiro/models') {
-      const body = await readJson(req);
-      if (typeof body.account !== 'string') throw new HttpError(400, '缺少 account');
-      if (body.models === undefined) throw new HttpError(400, '缺少 models');
-      await kiro.saveModels(body.account, body.models);
-      return sendJson(res, 200, { ok: true });
     }
     throw new HttpError(404, '未找到');
   }
@@ -2299,7 +2298,7 @@ export function createHandler(deps: HttpDeps) {
 
     if (method === 'GET' && p === '/api/account') return sendJson(res, 200, await deps.account.get());
 
-    if (p === '/api/accounts' || p.startsWith('/api/accounts/')) return accountRoutes(req, res, method, p);
+    if (p === '/api/accounts' || p.startsWith('/api/accounts/')) return accountRoutes(req, res, method, p, q);
     if (p === '/api/agy-accounts' || p.startsWith('/api/agy-accounts/')) return agyAccountRoutes(req, res, method, p);
     if (p === '/api/codebuddy-accounts' || p.startsWith('/api/codebuddy-accounts/')) return codebuddyAccountRoutes(req, res, method, p);
     if (p === '/api/checkin' || p.startsWith('/api/checkin/')) return checkinRoutes(req, res, method, p, q);

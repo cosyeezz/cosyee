@@ -425,12 +425,13 @@ describe('AccountMenu Kiro 集成', () => {
     const kiroAcc = () => acctEntry({
       id: 'k1', label: 'Kiro 主号', name: 'Kiro 主号', plan: null, loggedIn: true, active: false, isDefault: false,
       kiro: { method: 'builderId', proxy: 'ready', error: null, credential: 'ok', models: auto, ...(custom ? { modelsCustom: true } : {}) },
+      modelMap: { custom, autoUpdates: true, source: 'kiro' },
     });
     routes = {
       'GET /api/accounts': () => ({ body: { mode: 'switch', list: [acctEntry({}), kiroAcc()], login: null } satisfies AccountList }),
       'GET /api/kiro': () => ({ body: kiroStatusOf() }),
-      'GET /api/kiro/models?account=k1': () => ({ body: { url: 'http://127.0.0.1:1/v1/models', models: ['claude-opus-5-5', 'claude-sonnet-5-5'] } }),
-      'POST /api/kiro/models': (b) => {
+      'GET /api/accounts/model-map?account=k1': () => ({ body: { source: { label: 'kiro.rs', autoUpdates: true }, models: ['claude-opus-5-5', 'claude-sonnet-5-5'] } }),
+      'POST /api/accounts/model-map': (b) => {
         custom = (b as { models: unknown }).models !== null;
         return { body: { ok: true } };
       },
@@ -444,7 +445,7 @@ describe('AccountMenu Kiro 集成', () => {
     const dlg = topDlg()!;
     expect(dlg.getAttribute('aria-label')).toBe('模型映射：Kiro 主号');
     expect(dlg.textContent).toContain('当前是自动映射');
-    expect(dlg.textContent).toContain('拉到 2 个模型');
+    expect(dlg.textContent).toContain('从 kiro.rs 拉到 2 个模型');
     expect(btnIn(dlg, '恢复自动')).toBeUndefined();
     click(btnIn(dlg, '保存')!);
     await flush();
@@ -457,6 +458,49 @@ describe('AccountMenu Kiro 集成', () => {
     click(btnIn(topDlg(), '恢复自动')!);
     await flush();
     expect(calls.filter((c) => c.method === 'POST').at(-1)?.body).toEqual({ account: 'k1', models: null });
+  });
+
+  it('管理面板：CodeBuddy 主会话账号同样有「模型映射」按钮，打开同一个对话框（默认映射、恢复默认）', async () => {
+    const dflt = { alias: { opus: { id: 'glm-5.2' } }, fallback: 'glm-5.2' };
+    let custom = false;
+    const cbAcc = () => acctEntry({
+      id: 'cb1', label: 'CB 主号', name: 'CB 主号', plan: 'CodeBuddy', loggedIn: true, active: false, isDefault: false,
+      api: { baseUrl: 'http://127.0.0.1:1/codebuddy', authType: 'apiKey', keyHint: '', models: dflt },
+      codebuddy: { accountId: 'x1', loggedIn: true },
+      modelMap: { custom, autoUpdates: false, source: 'codebuddy' },
+    });
+    routes = {
+      'GET /api/accounts': () => ({ body: { mode: 'switch', list: [acctEntry({}), cbAcc()], login: null } satisfies AccountList }),
+      'GET /api/kiro': () => ({ body: kiroStatusOf() }),
+      'GET /api/accounts/model-map?account=cb1': () => ({ body: { source: { label: 'CodeBuddy 网关', autoUpdates: false }, models: ['glm-5.2', 'kimi-k2'] } }),
+      'POST /api/accounts/model-map': (b) => {
+        custom = (b as { models: unknown }).models !== null;
+        return { body: { ok: true } };
+      },
+    };
+    await openManager();
+    click(btnIn(document.querySelector('.cz-acct-menu'), '管理账号')!);
+    await flush();
+    expect(btnIn(cardOf('CB 主号'), '编辑')).toBeUndefined();
+    click(btnIn(cardOf('CB 主号'), '模型映射')!);
+    await flush();
+
+    const dlg = topDlg()!;
+    expect(dlg.getAttribute('aria-label')).toBe('模型映射：CB 主号');
+    expect(dlg.textContent).toContain('当前是默认映射');
+    expect(dlg.textContent).toContain('从 CodeBuddy 网关 拉到 2 个模型');
+    expect(btnIn(dlg, '恢复默认')).toBeUndefined();
+    click(btnIn(dlg, '保存')!);
+    await flush();
+    expect(calls.find((c) => c.method === 'POST')?.body).toEqual({ account: 'cb1', models: dflt });
+
+    await flush();
+    click(btnIn(cardOf('CB 主号'), '模型映射')!);
+    await flush();
+    expect(topDlg()!.textContent).toContain('当前是自定义映射');
+    click(btnIn(topDlg(), '恢复默认')!);
+    await flush();
+    expect(calls.filter((c) => c.method === 'POST').at(-1)?.body).toEqual({ account: 'cb1', models: null });
   });
 
   it('管理面板：手动停止时 kiro.rs 一行显示「已手动停止」，没装时只有「安装」；对话框提示到客户端「组件」启动', async () => {

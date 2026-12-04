@@ -298,7 +298,6 @@ function makeHarness(opts: {
       kiroEmailTaken: (email, except) => accounts.kiroEmailTaken(email, except),
       modelsChanged: (id) => modelsChanged.push(id),
       infoChanged: () => accounts.kiroInfoChanged(),
-      saveModels: (id, models) => accounts.saveKiroModels(id, models),
     },
     engine: {
       env: () => ({ ...process.env, ...(fakeBin ? { COSYEE_KIRO_RS: fakeBin } : {}) }),
@@ -325,6 +324,16 @@ function makeHarness(opts: {
       kiroIdeTokenPath: () => ideFile,
       kiroCliDbPath: () => cliFile,
       pollDelayMs: () => 5,
+    },
+  });
+  accounts.registerModelMapSource({
+    id: 'kiro',
+    label: 'kiro.rs',
+    autoUpdates: true,
+    match: (c) => !!c.kiro,
+    list: async (id) => (await kiro.modelList(id)).models,
+    restore: async (id) => {
+      await kiro.refreshModels(id);
     },
   });
   kiroRef = kiro;
@@ -1200,21 +1209,22 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     expect(listing.models).toEqual(['claude-opus-5-5', 'claude-sonnet-5-5', 'glm-5']);
 
     const custom = { alias: { opus: { id: 'claude-opus-4-8' } }, extra: [{ id: 'glm-5' }] };
-    await h.kiro.saveModels(id, custom);
+    await h.accounts.saveModelMap(id, custom);
     expect(readApiConfig(dir)).toMatchObject({ models: custom, modelsCustom: true });
     expect(h.changes.at(-1)).toEqual({ reset: id, notify: 'refresh' });
     expect(h.accounts.list().list.find((x) => x.id === id)!.kiro).toMatchObject({ models: custom, modelsCustom: true });
+    expect(h.accounts.list().list.find((x) => x.id === id)!.modelMap).toEqual({ custom: true, autoUpdates: true, source: 'kiro' });
 
     expect(await h.kiro.refreshModels(id)).toBe(false);
     expect(readApiConfig(dir)!.models).toEqual(custom);
 
-    await expect(h.kiro.saveModels(id, {})).rejects.toMatchObject({ status: 400 });
+    await expect(h.accounts.saveModelMap(id, {})).rejects.toMatchObject({ status: 400 });
     runningMap.set(id, 1);
-    await expect(h.kiro.saveModels(id, null)).rejects.toMatchObject({ status: 409 });
+    await expect(h.accounts.saveModelMap(id, null)).rejects.toMatchObject({ status: 409 });
     expect(readApiConfig(dir)!.modelsCustom).toBe(true);
     runningMap.delete(id);
 
-    await h.kiro.saveModels(id, null);
+    await h.accounts.saveModelMap(id, null);
     const auto = readApiConfig(dir)!;
     expect(auto.modelsCustom).toBeUndefined();
     expect(auto.models).toEqual({
@@ -1369,12 +1379,15 @@ describe('HTTP /api/kiro 与 /api/components/kiro 路由（含 HTTP/1.0 无请�
         resetsAt: 1700000000500,
       });
 
-      // GET / POST /api/kiro/models：拉模型列表、保存自定义映射、缺参数 400
-      expect((await fetch(`http://127.0.0.1:${port}/api/kiro/models`)).status).toBe(400);
-      const ml = await fetch(`http://127.0.0.1:${port}/api/kiro/models?account=${accId}`);
+      // GET / POST /api/accounts/model-map：拉模型列表、保存自定义映射、缺参数 400、账号不存在 404
+      expect((await fetch(`http://127.0.0.1:${port}/api/accounts/model-map`)).status).toBe(400);
+      expect((await fetch(`http://127.0.0.1:${port}/api/accounts/model-map?account=nope`)).status).toBe(404);
+      const ml = await fetch(`http://127.0.0.1:${port}/api/accounts/model-map?account=${accId}`);
       expect(ml.status).toBe(200);
-      expect(Array.isArray((await ml.json()).models)).toBe(true);
-      const post = (body: unknown) => fetch(`http://127.0.0.1:${port}/api/kiro/models`, {
+      const mlBody = await ml.json();
+      expect(Array.isArray(mlBody.models)).toBe(true);
+      expect(mlBody.source).toEqual({ label: 'kiro.rs', autoUpdates: true });
+      const post = (body: unknown) => fetch(`http://127.0.0.1:${port}/api/accounts/model-map`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(body),

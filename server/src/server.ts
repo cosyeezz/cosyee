@@ -17,6 +17,7 @@ import { CodexAccounts } from './accounts/codex.js';
 import { PiAccounts } from './accounts/pi.js';
 import { Accounts, DEFAULT_ID } from './accounts/index.js';
 import { readApiConfig } from './accounts/api-config.js';
+import { DEFAULT_CODEBUDDY_MODEL_MAP } from './codebuddy/anthropic.js';
 import { CodeBuddyGateway } from './codebuddy/gateway.js';
 import { GatewayKeyStore, keyEquals } from './codebuddy/keys.js';
 import { findClaude, setBeforeClaudeEnv } from './claude/bin.js';
@@ -1198,11 +1199,21 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       },
       discardDir: (dir) => accounts!.discardKiroDir(dir),
       modelsChanged: (id) => accounts!.kiroModelsChanged(id),
-      saveModels: (id, models) => accounts!.saveKiroModels(id, models),
       infoChanged: () => accounts!.kiroInfoChanged(),
     },
   });
   kiro.init();
+  accounts.registerModelMapSource({
+    id: 'kiro',
+    label: 'kiro.rs',
+    autoUpdates: true,
+    match: (c) => !!c.kiro,
+    list: async (id) => (await kiro!.modelList(id)).models,
+    // 自定义标记已清掉：立即从 kiro.rs 重新拉取（失败保留旧映射，后台刷新会继续尝试）
+    restore: async (id) => {
+      await kiro!.refreshModels(id);
+    },
+  });
   setBeforeClaudeEnv((dir) => {
     const c = readApiConfig(dir);
     if (c?.kiro) kiro?.proxy.kick();
@@ -1252,6 +1263,14 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       return null;
     },
     shareKey: codebuddyKeys,
+  });
+  accounts.registerModelMapSource({
+    id: 'codebuddy',
+    label: 'CodeBuddy 网关',
+    autoUpdates: false,
+    match: (c) => !!c.codebuddy,
+    list: async () => (codebuddyGateway?.modelList() ?? []).map((m) => m.id),
+    restore: (id) => accounts!.replaceModelMap(id, DEFAULT_CODEBUDDY_MODEL_MAP),
   });
   setCodeBuddyQuotaSink((id, q) => {
     codebuddyAccounts?.noteQuota(id, q);
