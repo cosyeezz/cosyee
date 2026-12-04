@@ -272,6 +272,200 @@
     };
   }
 
+  // CodeBuddy 网关：Cosyee 端口上的 /codebuddy（Anthropic Messages 协议），复用已登录的 CodeBuddy 账号
+  function createCodeBuddyGateway() {
+    var wrap = h('div', 'comp-parts');
+    var inner = h('div', 'comp-parts-in');
+    inner.id = 'comp-net-codebuddy';
+    inner.hidden = true;
+    var box = h('div', 'comp-parts-box kt');
+    inner.appendChild(box);
+    wrap.appendChild(inner);
+    var flow = heightFlow(wrap, inner);
+
+    var head = h('div', 'kt-head');
+    var seg = createSeg({
+      label: 'CodeBuddy 网关访问范围',
+      options: [
+        { value: 'local', label: '仅本机', title: '只有本机程序能用这个网关' },
+        { value: 'tailnet', label: 'Tailscale 内网', title: '其它设备也可以通过 Tailscale 使用这个网关' },
+      ],
+      onSelect: function (val) { setMode(val === 'tailnet'); },
+    });
+    seg.el.classList.add('kt-seg');
+    var headNote = h('span', 'kt-note');
+    head.append(seg.el, headNote);
+
+    var statusLine = h('p', 'kt-status');
+    statusLine.hidden = true;
+    var body = h('div', 'kt-body');
+    body.hidden = true;
+    var fields = h('div', 'kt-fields');
+
+    function copyBtn(title, getText) {
+      var b = iconBtn('i-copy', title);
+      b.classList.add('kt-copy');
+      var t = null;
+      b.onclick = async function () {
+        var text = getText();
+        if (!text) return;
+        if (!(await copyText(text))) return;
+        b.classList.add('copied');
+        b.querySelector('use').setAttribute('href', '#i-check');
+        if (t) clearTimeout(t);
+        t = setTimeout(function () {
+          b.classList.remove('copied');
+          b.querySelector('use').setAttribute('href', '#i-copy');
+        }, 1600);
+      };
+      return b;
+    }
+    function field(label, opts) {
+      var row = h('div', 'kt-row');
+      var lbl = h('span', 'kt-lbl', label);
+      var val = h('code', 'kt-val');
+      row.append(lbl, val);
+      var extra = null;
+      if (opts && opts.reveal) {
+        extra = h('button', 'comp-link kt-reveal', '显示');
+        extra.type = 'button';
+        row.appendChild(extra);
+      }
+      var cp = copyBtn('复制' + label, function () { return opts.get(); });
+      row.appendChild(cp);
+      fields.appendChild(row);
+      return { row: row, val: val, extra: extra, cp: cp };
+    }
+
+    var st = null, loading = false, busy = false, err = '', revealed = false, confirm = false, seq = 0, segReady = false;
+    var fLocal = field('本机地址', { get: function () { return (st && st.localBaseUrl) || ''; } });
+    var fNet = field('内网地址', { get: function () { return tailnetUrl(); } });
+    var fKey = field('密钥', { reveal: true, get: function () { return (st && st.apiKey) || ''; } });
+    var envWrap = h('div', 'kt-env');
+    var envPre = h('pre', 'kt-env-pre');
+    var envCopy = copyBtn('复制环境变量', function () { return envText(true); });
+    envWrap.append(envPre, envCopy);
+
+    var foot = h('div', 'kt-foot');
+    var footHint = h('span', 'kt-hint');
+    var bRotate = h('button', 'btn sm ghost kt-btn', '重新生成密钥');
+    bRotate.type = 'button';
+    foot.append(footHint, bRotate);
+
+    var conf = h('div', 'comp-confirm');
+    conf.setAttribute('role', 'alert');
+    conf.hidden = true;
+    var confText = h('span', '', '换新密钥后，之前填过旧密钥的程序和设备需要改成新的。主代理账号不受影响。确认更换？');
+    var confOk = h('button', 'btn sm danger', '确认更换');
+    var confNo = h('button', 'btn sm ghost', '取消');
+    confOk.type = confNo.type = 'button';
+    conf.append(confText, confOk, confNo);
+
+    body.append(fields, envWrap, foot, conf);
+    box.append(head, statusLine, body);
+
+    function tailnetUrl() {
+      return (st && st.enabled && st.tailnet && st.tailnet.available && st.tailnet.anthropicBaseUrl) || '';
+    }
+    function masked(k) {
+      if (!k) return '—';
+      return k.length <= 12 ? k : k.slice(0, 8) + '…' + k.slice(-4);
+    }
+    // 环境变量：内网地址可用时给内网地址（其它设备也能用），否则给本机地址
+    function envText(full) {
+      var u = tailnetUrl() || (st && st.localBaseUrl) || '';
+      var k = (st && st.apiKey) || '';
+      if (!u || !k) return '';
+      return 'export ANTHROPIC_BASE_URL=' + u + '\nexport ANTHROPIC_API_KEY=' + (full ? k : masked(k));
+    }
+    async function load(rotate) {
+      var my = ++seq;
+      if (rotate) { busy = true; confirm = false; }
+      else loading = true;
+      err = '';
+      render();
+      try {
+        st = await invoke(rotate ? 'codebuddy_gateway_rotate' : 'codebuddy_gateway');
+        if (my !== seq) return;
+        if (rotate) revealed = true;
+      } catch (e) {
+        if (my !== seq) return;
+        err = apiErrInfo(e).error || errText(e);
+      } finally {
+        if (my !== seq) return;
+        loading = false; busy = false;
+        render();
+      }
+    }
+    async function setMode(tailnet) {
+      if (busy || loading || (st && !!st.enabled === tailnet)) return;
+      var my = ++seq;
+      busy = true; confirm = false; err = '';
+      render();
+      try {
+        st = await invoke('codebuddy_gateway_set', { enabled: tailnet });
+        if (my !== seq) return;
+      } catch (e) {
+        if (my !== seq) return;
+        err = apiErrInfo(e).error || errText(e);
+      } finally {
+        if (my !== seq) return;
+        busy = false;
+        render();
+      }
+    }
+    function render() {
+      var enabled = !!(st && st.enabled);
+      seg.set(enabled ? 'tailnet' : 'local', segReady);
+      segReady = true;
+      seg.setDisabled(busy || loading || !st);
+      headNote.textContent = busy ? '正在应用…' : (st && !enabled ? '仅本机可访问' : '');
+      var msg = err || (loading && !st ? '正在读取配置…' : '');
+      statusLine.hidden = !msg;
+      statusLine.textContent = msg;
+      statusLine.className = 'kt-status' + (err ? ' error' : '');
+      body.hidden = !st;
+      if (!st) return;
+      var lu = st.localBaseUrl || '';
+      var nu = tailnetUrl();
+      var k = st.apiKey || '';
+      fLocal.val.textContent = lu || '—';
+      fLocal.cp.disabled = !lu;
+      fNet.row.hidden = !enabled;
+      fNet.val.textContent = nu || '暂不可用';
+      fNet.cp.disabled = !nu;
+      fKey.val.textContent = revealed ? (k || '—') : masked(k);
+      fKey.extra.textContent = revealed ? '隐藏' : '显示';
+      fKey.extra.disabled = !k;
+      fKey.cp.disabled = !k;
+      var env = envText(revealed);
+      envWrap.hidden = !env;
+      if (env) envPre.textContent = env;
+      footHint.textContent = enabled && !nu
+        ? ((st.tailnet && st.tailnet.reason) || '本机还没连上 Tailscale；连上后内网地址就能被其它设备访问。')
+        : '按上面两行配置 Claude Code 等 Anthropic 客户端，用已登录的 CodeBuddy 账号额度，额度用完自动换号。';
+      bRotate.disabled = busy || loading;
+      conf.hidden = !confirm;
+      confOk.disabled = busy;
+      confNo.disabled = busy;
+    }
+
+    fKey.extra.onclick = function () { revealed = !revealed; render(); };
+    bRotate.onclick = function () { confirm = !confirm; render(); };
+    confNo.onclick = function () { confirm = false; render(); };
+    confOk.onclick = function () { load(true); };
+
+    return {
+      wrap: wrap,
+      inner: inner,
+      setOpen: function (v, animate) {
+        if (v) load(false);
+        else { seq++; loading = busy = confirm = false; }
+        flow.set(v, animate);
+      },
+    };
+  }
+
   function createCompItem(groupState, c) {
     var id = c.id;
     var root = h('div', 'comp-item');
@@ -310,8 +504,12 @@
     partDetail.hidden = true;
     partsWrap.append(partsChips, partDetail);
 
-    var tn = id === 'kiro' ? createKiroTailnet() : null;
+    var tn = id === 'kiro' ? createKiroTailnet() : id === 'codebuddy' ? createCodeBuddyGateway() : null;
     if (tn) bNet.setAttribute('aria-controls', tn.inner.id);
+    if (id === 'codebuddy') {
+      bNet.title = 'CodeBuddy 网关（Anthropic API 地址与密钥）';
+      bNet.setAttribute('aria-label', bNet.title);
+    }
 
     var ghBox = null, ghBlock = null, ghVersion = null;
     if (id === 'gh') {

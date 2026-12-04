@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-codebuddy-gateway-rotate"
+description = "Enables the codebuddy_gateway_rotate command without any pre-configured scope."
+commands.allow = ["codebuddy_gateway_rotate"]
+
+[[permission]]
+identifier = "deny-codebuddy-gateway-rotate"
+description = "Denies the codebuddy_gateway_rotate command without any pre-configured scope."
+commands.deny = ["codebuddy_gateway_rotate"]

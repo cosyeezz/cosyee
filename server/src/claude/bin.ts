@@ -84,8 +84,9 @@ export function claudeEnv(
   }
   if (apiDir) {
     const api0 = readApiConfig(apiDir);
-    if (api0?.kiro) beforeClaudeEnvHook?.(apiDir);
-    const api = api0?.kiro ? readApiConfig(apiDir) : api0;
+    const hooked = !!(api0?.kiro || api0?.codebuddy);
+    if (hooked) beforeClaudeEnvHook?.(apiDir);
+    const api = hooked ? readApiConfig(apiDir) : api0;
     if (api) applyApiEnv(env, api);
     // 添加的订阅账号：外部环境里的 ANTHROPIC_API_KEY / BASE_URL 会盖过它自己的登录，清掉
     else if (dir) stripApiEnv(env);

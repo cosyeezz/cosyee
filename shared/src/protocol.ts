@@ -228,6 +228,8 @@ export interface AccountEntry {
   api?: AccountApiInfo;
   /** Kiro 账号（本机 kiro.rs 代理）才有；这类账号不下发 api */
   kiro?: AccountKiroInfo;
+  /** CodeBuddy 主代理账号：经内嵌网关用一个已登录的 CodeBuddy 账号（同时带 api，按 API 账号分组与计费） */
+  codebuddy?: { accountId: string; loggedIn: boolean };
 }
 
 /** API 账号的认证方式：apiKey = ANTHROPIC_API_KEY（x-api-key 头）；authToken = ANTHROPIC_AUTH_TOKEN（Authorization: Bearer） */

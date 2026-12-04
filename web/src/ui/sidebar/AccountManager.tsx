@@ -77,6 +77,8 @@ export interface AccountManagerProps {
   onSwitchCodeBuddy?: (a: CodeBuddyAccountEntry) => void;
   onReloginCodeBuddy?: (a: CodeBuddyAccountEntry) => void;
   onRenameCodeBuddy?: (a: CodeBuddyAccountEntry, label: string) => Promise<boolean>;
+  /** 用这个 CodeBuddy 账号生成主代理账号 */
+  onUseCodeBuddyMain?: (a: CodeBuddyAccountEntry) => Promise<void>;
   onRemoveCodeBuddy?: (a: CodeBuddyAccountEntry) => void;
   onDedupeCodeBuddy?: () => Promise<AccountDedupeResult>;
   onSwitchDsh?: (a: DshAccountEntry) => void;
@@ -332,6 +334,7 @@ export function AccountManager(p: AccountManagerProps) {
   useDismiss(!modalCovered, panelRef, close);
   /** 正在改备注名的卡片：c:<id> 或 g:<id> */
   const [editing, setEditing] = useState<string | null>(null);
+  const [mainBusy, setMainBusy] = useState<string | null>(null);
 
   const list = data?.list ?? [];
   const hasKiro = list.some((a) => !!a.kiro);
@@ -376,7 +379,9 @@ export function AccountManager(p: AccountManagerProps) {
     const usable = claudeUsable(a, now);
     const sub = [
       a.label && a.label !== title ? a.label : null,
-      a.api && apiHost(a.api.baseUrl) !== title ? apiHost(a.api.baseUrl) : null,
+      a.api && !a.codebuddy && apiHost(a.api.baseUrl) !== title ? apiHost(a.api.baseUrl) : null,
+      a.codebuddy ? '经本机 CodeBuddy 网关' : null,
+      a.codebuddy && !a.codebuddy.loggedIn ? 'CodeBuddy 账号未登录' : null,
       a.kiro?.email && a.kiro.email !== title ? a.kiro.email : null,
     ].filter(Boolean).join(' · ');
     const subEst = kind === 'claude' && a.loggedIn && a.plan ? subscriptionEstimate(a.subscribedAt, now) : null;
@@ -395,7 +400,7 @@ export function AccountManager(p: AccountManagerProps) {
       <>
         {subEst && <span title={subEst.title}>{subEst.text}</span>}
         {exp && exp.tone !== 'danger' && <span className={exp.tone === 'warn' ? 'is-warn' : undefined}>{exp.text}</span>}
-        {a.api && <span>{apiMapNote(a.api)}</span>}
+        {a.api && <span>{a.codebuddy ? apiMapNote(a.api).replace('按量计费', '用 CodeBuddy 额度') : apiMapNote(a.api)}</span>}
         {a.kiro?.proxy === 'failed' && <span className="is-danger" role="status">代理异常：{a.kiro.error ?? '启动失败'}</span>}
         {cliIssue && <span className="is-warn" title="这个 Kiro 账号暂时不能用作 Kiro CLI 子代理">Kiro CLI 不可用：{cliIssue}</span>}
       </>
@@ -442,12 +447,12 @@ export function AccountManager(p: AccountManagerProps) {
         )}
         {usable && !a.disabled && !a.delegateDefault && delegateBtn(kind, a.id, '设为委派默认')}
         {kind === 'kiro' && usable && a.kiro?.kirocli === true && !a.disabled && !a.kiro?.kirocliDelegateDefault && delegateBtn('kirocli', a.id, '设为 Kiro CLI 默认')}
-        {a.api && <button type="button" className="cz-acct-mgr__btn" onClick={() => p.onEditApi(a)}>编辑</button>}
+        {a.api && !a.codebuddy && <button type="button" className="cz-acct-mgr__btn" onClick={() => p.onEditApi(a)}>编辑</button>}
         {kind === 'kiro' && usable && <button type="button" className="cz-acct-mgr__btn" onClick={() => p.onRelogin(a)}>重新登录</button>}
         {kind === 'kiro' && usable && p.onEditKiroModels && (
           <button type="button" className="cz-acct-mgr__btn" onClick={() => p.onEditKiroModels?.(a)}>模型映射</button>
         )}
-        {!a.isDefault && !a.api && <button type="button" className="cz-acct-mgr__btn" onClick={() => setEditing(key)}>改名</button>}
+        {!a.isDefault && (!a.api || a.codebuddy) && <button type="button" className="cz-acct-mgr__btn" onClick={() => setEditing(key)}>改名</button>}
         {disableBtn('claude', a)}
         <button
           type="button"
@@ -653,6 +658,7 @@ export function AccountManager(p: AccountManagerProps) {
     const quota = off ? null : <CodeBuddyQuotaView quota={a.quota} now={now} />;
     const removeBlock = codebuddyRemoveBlock(a);
     const key = `b:${a.id}`;
+    const asMain = !!p.data?.list.some((c) => c.codebuddy?.accountId === a.id);
     return (
       <Card
         key={a.id}
@@ -663,7 +669,7 @@ export function AccountManager(p: AccountManagerProps) {
         disabled={a.disabled}
         off={off}
         badge={badge}
-        delegateBadges={!off && a.delegateDefault ? ['委派默认'] : undefined}
+        delegateBadges={[...(!off && a.delegateDefault ? ['委派默认'] : []), ...(asMain ? ['主代理'] : [])]}
         meta={null}
         quota={quota}
         editing={editing === key ? (
@@ -686,6 +692,20 @@ export function AccountManager(p: AccountManagerProps) {
           </button>
         )}
         {!off && a.loggedIn === true && !a.disabled && !a.delegateDefault && delegateBtn('codebuddy', a.id, '设为委派默认')}
+        {!off && a.loggedIn === true && !asMain && p.onUseCodeBuddyMain && (
+          <button
+            type="button"
+            className="cz-acct-mgr__btn"
+            title="在 Claude 账号里加一个走这个 CodeBuddy 账号的主代理账号，切换过去后主会话就用 CodeBuddy 模型"
+            disabled={mainBusy !== null}
+            onClick={() => {
+              setMainBusy(a.id);
+              void p.onUseCodeBuddyMain!(a).finally(() => setMainBusy(null));
+            }}
+          >
+            {mainBusy === a.id ? '添加中…' : '用作主代理'}
+          </button>
+        )}
         <button type="button" className="cz-acct-mgr__btn" onClick={() => setEditing(key)}>改名</button>
         {disableBtn('codebuddy', a)}
         <button

@@ -717,6 +717,16 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
     }
   };
 
+  const makeCodeBuddyMain = async (a: CodeBuddyAccountEntry) => {
+    setError(null);
+    try {
+      await api.addCodeBuddyMain(a.id);
+      loadClaude();
+    } catch (e) {
+      setError(msg(e));
+    }
+  };
+
   const renameCodeBuddy = async (a: CodeBuddyAccountEntry, label: string) => {
     setError(null);
     try {
@@ -1193,6 +1203,7 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
           onSwitchCodeBuddy={pickCodeBuddy}
           onReloginCodeBuddy={reloginCodeBuddy}
           onRenameCodeBuddy={renameCodeBuddy}
+          onUseCodeBuddyMain={makeCodeBuddyMain}
           onRemoveCodeBuddy={removeCodeBuddy}
           onDedupeCodeBuddy={async () => {
             const r = await api.dedupeCodeBuddyAccounts();

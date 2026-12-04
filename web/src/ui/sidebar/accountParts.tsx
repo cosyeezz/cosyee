@@ -35,7 +35,7 @@ export function entryTitle(a: AccountEntry): string {
 export function entrySubtitle(a: AccountEntry): string {
   const parts: string[] = [];
   if (a.label && a.label !== entryTitle(a)) parts.push(a.label);
-  if (a.api) {
+  if (a.api && !a.codebuddy) {
     const host = apiHost(a.api.baseUrl);
     if (host !== entryTitle(a)) parts.push(host);
   }

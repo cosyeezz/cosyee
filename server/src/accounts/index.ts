@@ -10,7 +10,7 @@ import { type ChildProcess, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AccountDedupeResult, AccountEntry, AccountKiroInfo, AccountList, AccountLogin, AccountMode, ApiAuthType, ApiModelListing } from '@cosyee/shared';
+import type { AccountDedupeResult, AccountEntry, AccountKiroInfo, AccountList, AccountLogin, AccountMode, ApiAuthType, ApiModelListing, ApiModelMap } from '@cosyee/shared';
 import { nameFromOauth, planLabel, readClaudeJson, readClaudeJsonAsync } from '../account.js';
 import { claudeEnv, resolveClaude, spawnSpec } from '../claude/bin.js';
 import { accountsRoot, baseClaudeHome, claudeJsonPath, pathKey, setActiveConfigDir } from '../paths.js';
@@ -107,6 +107,10 @@ export interface AccountsDeps {
   kiroState?: (id: string, dir: string) => Pick<AccountKiroInfo, 'proxy' | 'error' | 'credential' | 'credentialReason' | 'kirocli' | 'kirocliReason'>;
   /** 移除 Kiro 账号前，把它在内置 kiro.rs 服务里的凭据 / Key / 分组一并删掉（失败只记日志，不阻止移除） */
   removeKiroAccount?: (id: string, dir: string) => Promise<void>;
+  /** CodeBuddy 主代理账号绑定的 CodeBuddy 账号：显示名与是否已登录；账号不存在返回 null */
+  codebuddyInfo?: (accountId: string) => { name: string; loggedIn: boolean } | null;
+  /** CodeBuddy 主代理账号的 Base URL（http://127.0.0.1:<端口>/codebuddy） */
+  codebuddyBaseUrl?: () => string;
   /** 测试替换：子代理配置空间的平台与钥匙串适配器 */
   subagentSpace?: SubagentSpaceOptions;
 }
@@ -171,7 +175,7 @@ function sameClaudeIdentity(a: Pick<LocalInfo, 'uuid' | 'emailHash'>, b: Pick<Lo
   return false;
 }
 
-type DupKind = 'claude' | 'api' | 'kiro';
+type DupKind = 'claude' | 'api' | 'kiro' | 'codebuddy';
 
 /** Kiro 账号的身份：登录邮箱（小写）；旧格式或还没读到邮箱时为 null，不参与去重 */
 function kiroIdentity(k: NonNullable<ApiConfig['kiro']>): string | null {
@@ -317,6 +321,7 @@ async function readJsonAsync(file: string): Promise<Record<string, unknown> | nu
 
 function buildLocalInfo(api: ApiConfig | null, j: Record<string, unknown> | null, creds: Record<string, unknown> | null): LocalInfo {
   if (api?.kiro) return { name: 'Kiro', plan: 'Kiro', loggedIn: true, subscribedAt: null, loginExpiresAt: null, uuid: null, emailHash: null };
+  if (api?.codebuddy) return { name: 'CodeBuddy', plan: 'CodeBuddy', loggedIn: true, subscribedAt: null, loginExpiresAt: null, uuid: null, emailHash: null };
   if (api) return { name: apiHost(api.baseUrl), plan: 'API', loggedIn: true, subscribedAt: null, loginExpiresAt: null, uuid: null, emailHash: null };
   const oauth = j?.oauthAccount as Record<string, unknown> | undefined;
   const ai = creds?.claudeAiOauth as Record<string, unknown> | undefined;
@@ -794,6 +799,16 @@ export class Accounts {
             ...(api.modelsCustom ? { modelsCustom: true } : {}),
           },
         });
+      } else if (api?.codebuddy) {
+        // 带上 api（不含密钥），让委派分组、计费等按 API 账号处理；codebuddy 字段供界面区分、禁止编辑
+        const cb = this.deps.codebuddyInfo?.(api.codebuddy.accountId) ?? null;
+        Object.assign(e, {
+          name: a.label || `CodeBuddy · ${cb?.name ?? api.codebuddy.accountId}`,
+          plan: 'CodeBuddy',
+          loggedIn: cb?.loggedIn ?? false,
+          api: { ...apiInfo(api), keyHint: '' },
+          codebuddy: { accountId: api.codebuddy.accountId, loggedIn: cb?.loggedIn ?? false },
+        });
       } else if (api) {
         Object.assign(e, { name: a.label || i.name, api: apiInfo(api) });
       }
@@ -802,8 +817,8 @@ export class Accounts {
         createdAt: a.createdAt,
         entry: e,
         info: i,
-        kind: api?.kiro ? 'kiro' : api ? 'api' : 'claude',
-        key: api?.kiro ? kiroIdentity(api.kiro) : api ? `${api.baseUrl}\0${api.apiKey}` : null,
+        kind: api?.kiro ? 'kiro' : api?.codebuddy ? 'codebuddy' : api ? 'api' : 'claude',
+        key: api?.kiro ? kiroIdentity(api.kiro) : api?.codebuddy ? api.codebuddy.accountId : api ? `${api.baseUrl}\0${api.apiKey}` : null,
       });
     }
 
@@ -1092,6 +1107,43 @@ export class Accounts {
     return { id, dir };
   }
 
+  /** CodeBuddy 主代理账号（网关按内部 key 找绑定的 CodeBuddy 账号用） */
+  codebuddyMainAccounts(): Array<{ id: string; dir: string }> {
+    const out: Array<{ id: string; dir: string }> = [];
+    for (const a of this.s.list) if (readApiConfig(a.dir)?.codebuddy) out.push({ id: a.id, dir: a.dir });
+    return out;
+  }
+
+  /**
+   * 用一个已登录的 CodeBuddy 账号生成主代理账号（不需要登录）：准备目录、写 cosyee-api.json、登记。
+   * 同一个 CodeBuddy 账号已经生成过就直接返回原来的 id。
+   */
+  addCodeBuddyMain(codebuddyAccountId: string, label: string, apiKey: string, models: ApiModelMap): Promise<string> {
+    return this.serial(async () => {
+      const base = this.deps.codebuddyBaseUrl?.();
+      if (!base) throw new HttpError(500, 'CodeBuddy 网关没有启用');
+      const existing = this.s.list.find((a) => readApiConfig(a.dir)?.codebuddy?.accountId === codebuddyAccountId);
+      if (existing) return existing.id;
+      const { id, dir } = this.allocateKiroDir();
+      try {
+        writeApiConfig(dir, { baseUrl: base, apiKey, authType: 'apiKey', models, codebuddy: { accountId: codebuddyAccountId } });
+      } catch (e) {
+        this.discardDir(dir);
+        throw e;
+      }
+      this.commitNewKiro(id, dir, label);
+      return id;
+    });
+  }
+
+  /** 启动 claude 前：CodeBuddy 主代理账号的 Base URL 端口跟着 Cosyee 当前端口走 */
+  syncCodeBuddyBaseUrl(dir: string): void {
+    const cfg = readApiConfig(dir);
+    const base = this.deps.codebuddyBaseUrl?.();
+    if (!cfg?.codebuddy || !base || cfg.baseUrl === base) return;
+    writeApiConfig(dir, { ...cfg, baseUrl: base });
+  }
+
   /** 校验并返回已有 Kiro 账号的目录 */
   existingKiroDir(id: string): string {
     if (id === DEFAULT_ID) throw new HttpError(400, '默认账号不是 Kiro 账号');
@@ -1208,6 +1260,7 @@ export class Accounts {
         const old = readApiConfig(a.dir);
         if (!old) throw new HttpError(400, '该账号不是 API 账号');
         if (old.kiro) throw new HttpError(400, 'Kiro 账号不能通过 API 账号接口修改');
+        if (old.codebuddy) throw new HttpError(400, 'CodeBuddy 主代理账号不能通过 API 账号接口修改');
         const running = this.deps.running(a.id);
         if (running > 0) throw new HttpError(409, `该账号有 ${running} 个会话正在执行，请等它们结束后再修改`);
         const nextKey = apiKey ?? old.apiKey;
@@ -1364,6 +1417,7 @@ export class Accounts {
       const d = this.dirOf(target);
       const existingApi = readApiConfig(d);
       if (existingApi?.kiro) throw new HttpError(400, 'Kiro 账号请通过 Kiro 登录');
+      if (existingApi?.codebuddy) throw new HttpError(400, 'CodeBuddy 主代理账号不需要登录，它用的是已登录的 CodeBuddy 账号');
       if (existingApi) throw new HttpError(400, 'API 账号不需要登录，请直接修改它的 API Key');
       dir = d ?? baseClaudeHome();
     } else {

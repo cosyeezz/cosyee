@@ -399,6 +399,8 @@ export const api = {
   removeCodeBuddyAccount: (id: string) => reqDetailed<{ ok: true }>('POST', '/api/codebuddy-accounts/remove', { id }),
   dedupeCodeBuddyAccounts: () => req<AccountDedupeResult>('POST', '/api/codebuddy-accounts/dedupe', {}),
   setCodeBuddyLabel: (id: string, label: string) => req<{ ok: true }>('POST', '/api/codebuddy-accounts/label', { id, label }),
+  /** 用这个 CodeBuddy 账号生成主代理账号（走本机 CodeBuddy 网关），返回主代理账号 id */
+  addCodeBuddyMain: (id: string) => req<{ id: string }>('POST', `/api/codebuddy-accounts/${encodeURIComponent(id)}/main`, {}),
   /** DeepSeek Harness 多账号：列表、切换、登录（DeepSeek 账号网页登录 / API Key）、取消、移除、去重、改备注名 */
   dshAccounts: (refresh = false) =>
     req<DshAccountList>('GET', refresh ? '/api/dsh-accounts?refresh=1' : '/api/dsh-accounts'),

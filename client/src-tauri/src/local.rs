@@ -1270,6 +1270,25 @@ pub async fn kiro_tailnet_set(enabled: bool) -> Result<serde_json::Value, LocalA
     local_api_request("POST", format!("/api/kiro/tailnet/enabled?enabled={flag}"), Duration::from_secs(30)).await
 }
 
+/// CodeBuddy 网关的复制信息（共享 key 明文 + 本机 / 内网 Base URL），只给本地页面显示、复制。
+#[tauri::command]
+pub async fn codebuddy_gateway() -> Result<serde_json::Value, LocalApiError> {
+    local_api_request("POST", "/api/codebuddy/gateway".into(), Duration::from_secs(30)).await
+}
+
+/// 轮换 CodeBuddy 网关共享 key：旧 key 立即失效（主代理账号各用自己的内部 key，不受影响）。
+#[tauri::command]
+pub async fn codebuddy_gateway_rotate() -> Result<serde_json::Value, LocalApiError> {
+    local_api_request("POST", "/api/codebuddy/gateway/rotate".into(), Duration::from_secs(30)).await
+}
+
+/// 开关 CodeBuddy 网关的内网访问：关掉后只有本机能用；返回切换后的信息。
+#[tauri::command]
+pub async fn codebuddy_gateway_set(enabled: bool) -> Result<serde_json::Value, LocalApiError> {
+    let flag = u8::from(enabled);
+    local_api_request("POST", format!("/api/codebuddy/gateway/enabled?enabled={flag}"), Duration::from_secs(30)).await
+}
+
 /// 组件分组白名单校验。
 fn component_group(group: &str) -> Result<&'static str, LocalApiError> {
     match group {

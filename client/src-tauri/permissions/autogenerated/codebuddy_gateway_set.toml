@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-codebuddy-gateway-set"
+description = "Enables the codebuddy_gateway_set command without any pre-configured scope."
+commands.allow = ["codebuddy_gateway_set"]
+
+[[permission]]
+identifier = "deny-codebuddy-gateway-set"
+description = "Denies the codebuddy_gateway_set command without any pre-configured scope."
+commands.deny = ["codebuddy_gateway_set"]

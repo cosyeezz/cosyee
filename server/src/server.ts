@@ -17,6 +17,8 @@ import { CodexAccounts } from './accounts/codex.js';
 import { PiAccounts } from './accounts/pi.js';
 import { Accounts, DEFAULT_ID } from './accounts/index.js';
 import { readApiConfig } from './accounts/api-config.js';
+import { CodeBuddyGateway } from './codebuddy/gateway.js';
+import { GatewayKeyStore, keyEquals } from './codebuddy/keys.js';
 import { findClaude, setBeforeClaudeEnv } from './claude/bin.js';
 import { Manager, RESUME_STAGGER_MS } from './claude/manager.js';
 import type { RunnerTimings } from './claude/runner.js';
@@ -261,6 +263,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   let dshAccounts: DshAccounts | null = null;
   let piAccounts: PiAccounts | null = null;
   let kiro: KiroService | null = null;
+  let codebuddyGateway: CodeBuddyGateway | null = null;
+  const codebuddyKeys = new GatewayKeyStore();
   // 保活委派路线里用到的 agy / codex / codebuddy / dsh / kirocli 账号（子代理模式为 delegate 时）
   const heldAccountsFor = (backend: 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'kirocli'): string[] => {
     const cfg = store.state.subagents;
@@ -1144,6 +1148,12 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       return { ...st, kirocli: c.usable !== false, kirocliReason: c.reason };
     },
     removeKiroAccount: (id, dir) => kiro?.removeAccount(id, dir) ?? Promise.resolve(),
+    codebuddyInfo: (id) => {
+      const a = codebuddyAccounts?.listRaw().find((x) => x.id === id);
+      if (!a) return null;
+      return { name: a.label || a.nickname || id, loggedIn: codebuddyAccounts?.loggedIn(id) === true };
+    },
+    codebuddyBaseUrl: () => `http://127.0.0.1:${actualPort}/codebuddy`,
     onChanged: (e) => {
       accounts?.invalidateLoginCache(e.reset);
       if (e.reset) {
@@ -1193,7 +1203,11 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     },
   });
   kiro.init();
-  setBeforeClaudeEnv(() => kiro?.proxy.kick());
+  setBeforeClaudeEnv((dir) => {
+    const c = readApiConfig(dir);
+    if (c?.kiro) kiro?.proxy.kick();
+    else if (c?.codebuddy) accounts?.syncCodeBuddyBaseUrl(dir);
+  });
   const onExitKiro = () => kiro?.disposeSync();
   process.once('exit', onExitKiro);
   agyAccounts = new AgyAccounts({
@@ -1226,6 +1240,19 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     onChanged: () => notifyCodeBuddyChanged(),
   });
   codebuddyAccounts.init();
+  codebuddyGateway = new CodeBuddyGateway({
+    listAccounts: () => (codebuddyAccounts?.listRaw() ?? []).map((a) => ({ id: a.id, dir: a.dir, label: a.label || a.nickname || undefined })),
+    loggedIn: (id) => codebuddyAccounts?.loggedIn(id) ?? null,
+    resolveMainKey: (key) => {
+      if (!key.startsWith('cbk_')) return null;
+      for (const m of accounts?.codebuddyMainAccounts() ?? []) {
+        const c = readApiConfig(m.dir);
+        if (c?.codebuddy && c.apiKey && keyEquals(key, c.apiKey)) return c.codebuddy.accountId;
+      }
+      return null;
+    },
+    shareKey: codebuddyKeys,
+  });
   setCodeBuddyQuotaSink((id, q) => {
     codebuddyAccounts?.noteQuota(id, q);
     recordCodeBuddyQuotaSnapshot(id, q);
@@ -1485,6 +1512,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     components,
     browser,
     kiro,
+    codebuddyGateway: () => codebuddyGateway,
+    codebuddyKeys,
     usage,
     cliModels,
     store,

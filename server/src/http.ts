@@ -15,6 +15,8 @@ import type { PiAccounts } from './accounts/pi.js';
 import { type Accounts, RunningError } from './accounts/index.js';
 import type { KiroService } from './kiro/index.js';
 import { forwardToKiro, kiroUpstreamPath, KIRO_TAILNET_PREFIX } from './kiro/forward.js';
+import { GATEWAY_PREFIX as CODEBUDDY_GATEWAY_PREFIX, type CodeBuddyGateway } from './codebuddy/gateway.js';
+import { newGatewayKey, type GatewayKeyStore } from './codebuddy/keys.js';
 import { buildAccountUsageSegments, type LedgerService } from './ledger/service.js';
 import { browseDir, statFolder, statPicked } from './browse.js';
 import { validateConfig } from './claude/runner.js';
@@ -104,6 +106,10 @@ export interface HttpDeps {
   browser?: BrowserManager;
   /** Kiro 账号与 kiro.rs 引擎 / 代理；不传则 /api/kiro 接口返回 404（旧测试） */
   kiro?: KiroService;
+  /** CodeBuddy 网关（/codebuddy/v1/*）；不传则 /codebuddy 与 /api/codebuddy/gateway 返回 404（旧测试） */
+  codebuddyGateway?: () => CodeBuddyGateway | null;
+  /** CodeBuddy 网关的共享 key 与内网开关 */
+  codebuddyKeys?: GatewayKeyStore;
   /** 额度：传 session 时取该会话所用账号的额度，否则取当前账号的 */
   usage: { get(mode: boolean | 'normal' | 'refresh' | 'cached' | 'turn', session?: string | null, account?: string | null): Promise<UsageInfo | null> };
   /** CLI 报告的可用模型（模型菜单用）；账号解析同 usage。不传 = 返回 null（旧测试） */
@@ -554,6 +560,19 @@ export function createHandler(deps: HttpDeps) {
       cb.cancelLogin(m[1]!);
       return sendJson(res, 200, { ok: true });
     }
+    // 用这个 CodeBuddy 账号生成主代理账号（走本机 /codebuddy 网关），返回主代理账号 id
+    if (method === 'POST' && (m = /^\/api\/codebuddy-accounts\/([a-z0-9]{1,32})\/main$/.exec(p))) {
+      const accounts = deps.accounts;
+      if (!accounts || !deps.codebuddyGateway?.()) throw new HttpError(404, '未找到');
+      const id = m[1]!;
+      if (!cb.listRaw().some((a) => a.id === id)) throw new HttpError(404, 'CodeBuddy 账号不存在');
+      if (cb.loggedIn(id) === false) throw new HttpError(400, '这个 CodeBuddy 账号还没登录');
+      const accountId = await accounts.addCodeBuddyMain(id, '', newGatewayKey(), {
+        alias: { opus: { id: 'glm-5.2' }, sonnet: { id: 'glm-5.2' }, haiku: { id: 'glm-5.3-flash' } },
+        fallback: 'glm-5.2',
+      });
+      return sendJson(res, 200, { id: accountId });
+    }
     if (method === 'POST' && p === '/api/codebuddy-accounts/remove') {
       const body = await readJson(req);
       if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
@@ -762,6 +781,39 @@ export function createHandler(deps: HttpDeps) {
     const apiKey = rotate ? await kiro.tailnetKey.rotate() : await kiro.tailnetKey.get();
     const base = origin + KIRO_TAILNET_PREFIX;
     return { enabled, available: true, apiKey, anthropicBaseUrl: base, openaiBaseUrl: base + '/v1' };
+  }
+
+  /** CodeBuddy 网关的复制信息：本机地址恒有；内网地址要 Tailscale 模式 + 开关打开 + 检测到 tailnet */
+  function codebuddyGatewayInfo(keys: GatewayKeyStore, rotate: boolean) {
+    const apiKey = rotate ? keys.rotate() : keys.get();
+    const enabled = keys.enabled();
+    const localBaseUrl = `http://127.0.0.1:${deps.port()}${CODEBUDDY_GATEWAY_PREFIX}`;
+    let tailnet: { available: boolean; reason?: string; anthropicBaseUrl?: string };
+    if (!enabled) tailnet = { available: false, reason: '内网访问已关闭，只有本机能用' };
+    else if ((deps.host ?? '127.0.0.1') !== TAILSCALE_MODE) tailnet = { available: false, reason: '本机服务没有以 Tailscale 模式运行，其它设备连不进来' };
+    else {
+      const origin = tailnetOrigin();
+      tailnet = origin
+        ? { available: true, anthropicBaseUrl: origin + CODEBUDDY_GATEWAY_PREFIX }
+        : { available: false, reason: '还没检测到 Tailscale（没启动或没登录）' };
+    }
+    return { enabled, localBaseUrl, tailnet, apiKey };
+  }
+
+  async function codebuddyGatewayRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string, q: URLSearchParams): Promise<void> {
+    const keys = deps.codebuddyKeys;
+    if (!keys || !deps.codebuddyGateway?.() || method !== 'POST') throw new HttpError(404, '未找到');
+    if (p !== '/api/codebuddy/gateway' && p !== '/api/codebuddy/gateway/rotate' && p !== '/api/codebuddy/gateway/enabled') throw new HttpError(404, '未找到');
+    // key 明文只给本机原生客户端：浏览器请求必带 Origin 或 Sec-Fetch-Site / Sec-Fetch-Mode，一律拒绝
+    if (!fromLocal(req)) throw new HttpError(403, '只能从本机获取 CodeBuddy 网关信息');
+    const h = req.headers;
+    if (h.origin || h['sec-fetch-site'] || h['sec-fetch-mode']) throw new HttpError(403, '浏览器网页不能读取 CodeBuddy 网关 key');
+    if (p.endsWith('/enabled')) {
+      const flag = q.get('enabled');
+      if (flag !== '0' && flag !== '1') throw new HttpError(400, 'enabled 只能是 0 或 1');
+      keys.setEnabled(flag === '1');
+    }
+    return sendJson(res, 200, codebuddyGatewayInfo(keys, p.endsWith('/rotate')));
   }
 
   async function kiroRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string, q: URLSearchParams): Promise<void> {
@@ -2260,6 +2312,7 @@ export function createHandler(deps: HttpDeps) {
       return sendJson(res, r.status, r.body);
     }
     if (p === '/api/kiro' || p.startsWith('/api/kiro/')) return kiroRoutes(req, res, method, p, q);
+    if (p === '/api/codebuddy/gateway' || p.startsWith('/api/codebuddy/gateway/')) return codebuddyGatewayRoutes(req, res, method, p, q);
     if (deps.browser && (p === '/api/browser' || p.startsWith('/api/browser/'))) return browserRoutes(req, res, method, p, deps.browser);
     if (p === '/api/2fa' || p.startsWith('/api/2fa/')) return twoFaRoutes(req, res, method, p, q);
 
@@ -3121,6 +3174,15 @@ export function createHandler(deps: HttpDeps) {
         if (!hostAllowed(req.headers.host, port, bindHost)) throw new HttpError(403, 'Host 不允许');
         const running = deps.kiro.proxy.serviceState().proxy === 'ready';
         return forwardToKiro(req, res, running ? deps.kiro.proxy.port() : null, upstream + url.search);
+      }
+      // CodeBuddy 网关（/codebuddy/v1/*）：鉴权用网关 key（主代理账号的内部 key 或共享 key），不走桌面令牌。
+      // 本机请求恒放行；其它设备要 Tailscale 模式且内网开关打开。
+      if (url.pathname === CODEBUDDY_GATEWAY_PREFIX || url.pathname.startsWith(CODEBUDDY_GATEWAY_PREFIX + '/')) {
+        const gw = deps.codebuddyGateway?.();
+        if (!gw) throw new HttpError(404, '未找到');
+        if (!fromLocal(req) && (bindHost !== TAILSCALE_MODE || !deps.codebuddyKeys?.enabled())) throw new HttpError(404, '未找到');
+        if (!hostAllowed(req.headers.host, port, bindHost)) throw new HttpError(403, 'Host 不允许');
+        return gw.handle(req, res, url.pathname.slice(CODEBUDDY_GATEWAY_PREFIX.length));
       }
       // 令牌放最前面：没带令牌的请求不暴露任何其它信息（请求头或 cookie 任一匹配即可）。
       // Agent 令牌（x-cosyee-agent-token）只允许访问 /api/2fa/agent/*、/api/video/agent/*、/api/browser/agent/*、/api/delegate/agent/*、/api/offices/agent/*、/api/toolkit/agent/* 、草图自检渲染与 evolve 包装脚本路由，不能用于其它路由。

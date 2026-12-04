@@ -41,6 +41,21 @@ export interface ApiConfig {
   modelsCustom?: boolean;
   /** Kiro 账号元数据（内置 kiro.rs 服务）；普通 API 账号没有 */
   kiro?: KiroAccountMeta | KiroLegacyMeta;
+  /** CodeBuddy 主代理账号：经 Cosyee 内嵌的 CodeBuddy 网关，绑定一个已登录的 CodeBuddy 账号 */
+  codebuddy?: CodeBuddyMainMeta;
+}
+
+export interface CodeBuddyMainMeta {
+  /** 绑定的 CodeBuddy 账号 id（codebuddy-accounts 下的目录名） */
+  accountId: string;
+}
+
+const CODEBUDDY_ACCOUNT_ID_RE = /^[a-z0-9]{1,32}$/;
+
+function parseCodeBuddyMeta(v: unknown): CodeBuddyMainMeta | null {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  const id = (v as Record<string, unknown>).accountId;
+  return typeof id === 'string' && CODEBUDDY_ACCOUNT_ID_RE.test(id) ? { accountId: id } : null;
 }
 
 /** 邮箱只用于显示：去空白、不含控制字符、限长；不合格返回 null */
@@ -72,6 +87,7 @@ function parseApiConfigRaw(raw: string): ApiConfig | null {
     if (!j || typeof j !== 'object' || typeof j.apiKey !== 'string' || !j.apiKey) return null;
     const models = normalizeModelMap(j.models);
     const kiro = parseKiroMeta(j.kiro);
+    const codebuddy = kiro ? null : parseCodeBuddyMeta(j.codebuddy);
     return {
       baseUrl: typeof j.baseUrl === 'string' ? j.baseUrl : '',
       apiKey: j.apiKey,
@@ -79,6 +95,7 @@ function parseApiConfigRaw(raw: string): ApiConfig | null {
       ...(models ? { models } : {}),
       ...(kiro && models && j.modelsCustom === true ? { modelsCustom: true } : {}),
       ...(kiro ? { kiro } : {}),
+      ...(codebuddy ? { codebuddy } : {}),
     };
   } catch {
     return null;

@@ -305,7 +305,8 @@ export function ClaudeCardBody({
     facts.push({ label: '地址', value: a.api.baseUrl || 'https://api.anthropic.com' });
     facts.push({ label: '认证', value: a.api.authType === 'authToken' ? 'Bearer' : 'x-api-key' });
     if (a.api.keyHint) facts.push({ label: '密钥', value: `•••• ${a.api.keyHint}` });
-    facts.push({ label: '计费', value: '按量计费' });
+    if (a.codebuddy) facts.push({ label: 'CodeBuddy', value: a.codebuddy.loggedIn ? '经本机网关，用 CodeBuddy 账号额度' : '绑定的 CodeBuddy 账号未登录', tone: a.codebuddy.loggedIn ? undefined : 'danger' });
+    else facts.push({ label: '计费', value: '按量计费' });
     facts.push(modelFact(a.api.models) ?? { label: '模型映射', value: '未配置' });
   }
   if (a.kiro) {
