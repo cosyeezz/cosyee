@@ -147,6 +147,7 @@ describe('CosyeeMcp', () => {
     const props = byName.get('delegate')!.inputSchema.properties;
     expect(props).toHaveProperty('agent');
     expect(props).toHaveProperty('run_in_background');
+    expect(props).toHaveProperty('no_auto_skills');
     expect(props).not.toHaveProperty('model');
     expect(props).not.toHaveProperty('effort');
 
@@ -677,7 +678,30 @@ describe('DelegateJobs', () => {
         await until(() => s.finished.length === n + 1);
       }
 
-      // 5) 设置里关闭 hello skill 时不追加
+      // 5) no_auto_skills：不自动追加，显式传入的照常带上；非布尔值报参数错误
+      const nNo = s.calls.length;
+      const rNo = await s.tool('delegate', { agent: 'research', description: 'd', prompt: 'FIND_NO_AUTO', no_auto_skills: true }, 'toolu_noauto', sig(), mkCtx(repoWithHello));
+      expect(rNo.isError).toBeUndefined();
+      await until(() => s.calls.length === nNo + 1);
+      expect(s.calls[nNo]!.o.prompt).not.toContain('Skill: cosyee:hello');
+      s.calls[nNo]!.finish('done');
+      await until(() => s.finished.length === nNo + 1);
+      const rNoExplicit = await s.tool(
+        'delegate',
+        { agent: 'research', description: 'd', prompt: 'FIND_NO_AUTO_EXPLICIT', no_auto_skills: true, skills: ['cosyee:hello'] },
+        'toolu_noauto2',
+        sig(),
+        mkCtx(repoWithHello),
+      );
+      expect(rNoExplicit.isError).toBeUndefined();
+      await until(() => s.calls.length === nNo + 2);
+      expect(s.calls[nNo + 1]!.o.prompt).toContain('Skill: cosyee:hello');
+      s.calls[nNo + 1]!.finish('done');
+      await until(() => s.finished.length === nNo + 2);
+      const rBad = await s.tool('delegate', { agent: 'research', description: 'd', prompt: 'p', no_auto_skills: 'yes' }, 'toolu_noauto3', sig(), mkCtx(repoWithHello));
+      expect(rBad.isError).toBe(true);
+
+      // 6) 设置里关闭 hello skill 时不追加
       const sOff = setup({ pluginDir: () => pluginDir, isSkillEnabled: (name) => name !== 'cosyee:hello' });
       const rOff = await sOff.tool('delegate', { agent: 'research', description: 'd', prompt: 'FIND_OFF' }, 'toolu_off1', sig(), mkCtx(repoWithHello));
       expect(rOff.isError).toBeUndefined();

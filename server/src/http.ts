@@ -1660,6 +1660,19 @@ export function createHandler(deps: HttpDeps) {
       }
     }
 
+    if (method === 'POST' && p === '/api/evolve/replay-result') {
+      const body = await readJson(req);
+      if (typeof body.changeId !== 'string' || !body.changeId.trim()) {
+        return sendJson(res, 400, { error: '缺少 changeId' });
+      }
+      try {
+        return sendJson(res, 200, { change: evolve.recordReplay(body.changeId.trim(), body.replay) });
+      } catch (e) {
+        if (e instanceof EvolveValidationError) return sendJson(res, 400, { error: e.message });
+        throw e;
+      }
+    }
+
     if (method === 'POST' && p === '/api/evolve/revert') {
       const body = await readJson(req);
       if (typeof body.changeId !== 'string' || !body.changeId.trim()) {
@@ -3048,6 +3061,7 @@ const AGENT_EXACT_ROUTES: ReadonlySet<string> = new Set([
   '/api/evolve/apply',
   '/api/evolve/merge',
   '/api/evolve/revert',
+  '/api/evolve/replay-result',
   '/api/evolve/resolve',
   '/api/evolve/triage',
 ]);

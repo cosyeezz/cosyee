@@ -76,6 +76,10 @@ const DELEGATE_TOOL_BASE = {
         description:
           "Skills to give the delegate, by the names you know them by. Each one's instructions are appended to the first message of a new delegate conversation (ignored when continuing an existing one). The delegate has no other skills, so pass any the task needs",
       },
+      no_auto_skills: {
+        type: 'boolean',
+        description: 'Default false. true gives the delegate only the skills you pass, without the project knowledge skill some agents get automatically. Use it only for comparison runs',
+      },
     },
     required: ['description', 'prompt'],
   },

@@ -861,6 +861,22 @@ describe('HTTP 路由与鉴权', () => {
     expect(Array.isArray(m.json.agents)).toBe(true);
     expect(m.json.hello).toMatchObject([{ wsKey: 'ws1', helloOnlySample: true }]);
   });
+
+  it('POST /api/evolve/replay-result 接受 agent token，结论写进变更，找不到变更返回 400', async () => {
+    const replay = { questions: 1, withHello: { recall: 1, avgToolCalls: 2, avgTokens: 10 }, withoutHello: { recall: 0, avgToolCalls: 4, avgTokens: 20 } };
+    expect((await api('POST', '/api/evolve/replay-result', { auth: 'none', body: { changeId: 'hello:ws1', replay } })).status).toBe(403);
+    expect((await api('POST', '/api/evolve/replay-result', { auth: 'agent', body: { replay } })).status).toBe(400);
+    const none = await api('POST', '/api/evolve/replay-result', { auth: 'agent', body: { changeId: 'hello:ws1', replay } });
+    expect(none.status).toBe(400);
+    expect(none.json.error).toContain('还没有未回退的变更');
+    fs.mkdirSync(service.changesDir, { recursive: true });
+    const chg = { id: 'chg_replay_0000000', at: 1, files: [{ file: '@hello/ws1/a.md', before: '', after: 'x' }], reasons: [], issueIds: [] };
+    fs.writeFileSync(path.join(service.changesDir, `${chg.id}.json`), JSON.stringify(chg));
+    const ok = await api('POST', '/api/evolve/replay-result', { auth: 'agent', body: { changeId: 'hello:ws1', replay } });
+    expect(ok.status).toBe(200);
+    expect(ok.json.change).toMatchObject({ id: chg.id, replay: { questions: 1 } });
+    expect(service.listChanges()[0]!.replay?.withHello.recall).toBe(1);
+  });
 });
 
 describe('EvolveService 子代理质量信号（reportJobResult）', () => {

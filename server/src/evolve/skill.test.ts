@@ -258,6 +258,11 @@ describe('cosyee:evolve 插件', () => {
           );
           return;
         }
+        if (req.url === '/api/evolve/replay-result') {
+          const b = body as { changeId: string };
+          res.end(JSON.stringify({ change: { id: b.changeId.startsWith('hello:') ? 'chg_hello' : b.changeId } }));
+          return;
+        }
         if (req.url === '/api/evolve/revert' || req.url === '/api/evolve/merge') {
           res.end(JSON.stringify({ ok: true }));
           return;
@@ -363,6 +368,20 @@ describe('cosyee:evolve 插件', () => {
       expect(rev.status).toBe(0);
       expect(rev.stdout).toContain('chg_abc');
       expect(received[received.length - 1]).toMatchObject({ method: 'POST', url: '/api/evolve/revert', body: { changeId: 'chg_abc' } });
+
+      // 5b. replay-result：文件或内联 JSON；hello:<ws> 原样传给服务端；坏 JSON 退出码 2
+      const replay = { questions: 2, withHello: { recall: 1, avgToolCalls: 3, avgTokens: 100 }, withoutHello: { recall: 0.5, avgToolCalls: 6, avgTokens: 200 } };
+      const replayFile = path.join(dir, 'replay.json');
+      fs.writeFileSync(replayFile, JSON.stringify(replay));
+      const rp = await runCli(['replay-result', 'hello:ws1', replayFile]);
+      expect(rp.status).toBe(0);
+      expect(rp.stdout).toContain('chg_hello');
+      expect(received[received.length - 1]).toMatchObject({ method: 'POST', url: '/api/evolve/replay-result', body: { changeId: 'hello:ws1', replay } });
+      const rpInline = await runCli(['replay-result', 'chg_abc', JSON.stringify(replay)]);
+      expect(rpInline.status).toBe(0);
+      expect(received[received.length - 1]).toMatchObject({ body: { changeId: 'chg_abc', replay } });
+      expect((await runCli(['replay-result', 'chg_abc', '{bad'])).status).toBe(2);
+      expect((await runCli(['replay-result', 'chg_abc'])).status).toBe(2);
 
       // 6. merge
       const mergedFile = path.join(dir, 'merged.md');

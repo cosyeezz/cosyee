@@ -9,6 +9,7 @@ import {
   RATE_WINDOW_DAYS,
   VERDICT_MIN_ACTIVITY,
   type ChangeRate,
+  type ChangeReplay,
   type ChangeVerdict,
   type EvolveApplyInput,
   type EvolveChange,
@@ -17,6 +18,7 @@ import {
   type EvolveIssue,
   type EvolveListResult,
   type EvolveTarget,
+  type ReplayArm,
 } from '@cosyee/shared';
 import type { DelegateAgent } from '../delegate/agents.js';
 import {
@@ -703,6 +705,56 @@ export function recordRegression(changesDir: string, changeId: string, issueId: 
     verdict: 'regressed',
   };
   writeAtomic(file, JSON.stringify(updated, null, 2) + '\n', 0o644);
+}
+
+/** 校验回放评测结果（不含 at）；不合法返回错误说明 */
+export function normalizeReplay(raw: unknown): Omit<ChangeReplay, 'at'> | string {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return '回放结果必须是对象';
+  const r = raw as Record<string, unknown>;
+  const q = r.questions;
+  if (typeof q !== 'number' || !Number.isInteger(q) || q <= 0) return 'questions 必须是正整数';
+  const arm = (name: 'withHello' | 'withoutHello'): ReplayArm | string => {
+    const a = r[name];
+    if (!a || typeof a !== 'object') return `缺少 ${name}`;
+    const o = a as Record<string, unknown>;
+    const num = (k: string) => (typeof o[k] === 'number' && Number.isFinite(o[k]) && (o[k] as number) >= 0 ? (o[k] as number) : null);
+    const recall = num('recall');
+    const avgToolCalls = num('avgToolCalls');
+    const avgTokens = num('avgTokens');
+    if (recall === null || recall > 1) return `${name}.recall 必须在 0 到 1 之间`;
+    if (avgToolCalls === null) return `${name}.avgToolCalls 必须是非负数`;
+    if (avgTokens === null) return `${name}.avgTokens 必须是非负数`;
+    return { recall, avgToolCalls, avgTokens };
+  };
+  const withHello = arm('withHello');
+  if (typeof withHello === 'string') return withHello;
+  const withoutHello = arm('withoutHello');
+  if (typeof withoutHello === 'string') return withoutHello;
+  if (r.note !== undefined && typeof r.note !== 'string') return 'note 必须是字符串';
+  const note = typeof r.note === 'string' ? r.note.trim().slice(0, 500) : '';
+  return { questions: q, withHello, withoutHello, ...(note ? { note } : {}) };
+}
+
+/**
+ * 把回放评测结论写进变更（覆盖上一次）。ref 是变更 id，或 `hello:<wsKey>` = 该项目知识最近一次未回退的变更。
+ * 找不到变更或结果不合法时抛 EvolveValidationError。
+ */
+export function recordReplay(changesDir: string, ref: string, raw: unknown, at: number): EvolveChange {
+  const replay = normalizeReplay(raw);
+  if (typeof replay === 'string') throw new EvolveValidationError(replay);
+  let change: EvolveChange | null = null;
+  if (ref.startsWith('hello:')) {
+    const prefix = `@hello/${ref.slice('hello:'.length)}/`;
+    change = listChanges(changesDir).find((c) => !c.revertedAt && c.files.some((f) => f.file.startsWith(prefix))) ?? null;
+    if (!change) throw new EvolveValidationError(`${ref} 还没有未回退的变更，回放结果无处记录`);
+  } else {
+    if (!isSafeId(ref)) throw new EvolveValidationError(`不合法的变更 id: ${ref}`);
+    change = readChange(path.join(changesDir, `${ref}.json`));
+    if (!change) throw new EvolveValidationError(`找不到变更记录: ${ref}`);
+  }
+  const updated: EvolveChange = { ...change, replay: { at, ...replay } };
+  writeAtomic(path.join(changesDir, `${change.id}.json`), JSON.stringify(updated, null, 2) + '\n', 0o644);
+  return updated;
 }
 
 /** 对象在 [from, to) 内的活动量；null = 该类对象不计活动量 */

@@ -132,6 +132,8 @@ function usage(exitCode = 0) {
     '  merge <file> <merged-content-file> [--json]   合并出厂更新并推进底稿',
     '  report --target <对象> --kind <类型> --title <一句话> [--layer code] [--suggestion <建议>] [--severe] [--evidence <说明>] [--job <任务 id>] [--json]',
     '                                                记录一条内置对象问题（对象如 skill:cosyee:hello、agent:research、delegate:guidance）',
+    '  replay-result <changeId|hello:<wsKey>> <结果 JSON 文件或 JSON 文本> [--json]',
+    '                                                把回放评测结论写进变更（hello:<wsKey> = 该知识库最近一次变更）',
   ].join('\\n');
   const out = exitCode === 0 ? process.stdout : process.stderr;
   out.write(msg + '\\n');
@@ -149,7 +151,7 @@ for (const a of rawArgs) {
 const cmd = rest[0];
 if (!cmd) usage(2);
 if (cmd === '-h' || cmd === '--help' || rest.includes('-h') || rest.includes('--help')) usage(0);
-if (cmd !== 'list' && cmd !== 'apply' && cmd !== 'revert' && cmd !== 'merge' && cmd !== 'resolve' && cmd !== 'triage' && cmd !== 'report') {
+if (cmd !== 'list' && cmd !== 'apply' && cmd !== 'revert' && cmd !== 'merge' && cmd !== 'resolve' && cmd !== 'triage' && cmd !== 'report' && cmd !== 'replay-result') {
   process.stderr.write(\`未知命令：\${cmd}\\n\`);
   usage(2);
 }
@@ -518,6 +520,29 @@ async function main() {
     }
     const it = data.issue;
     console.log(\`已记录问题 \${it.id}（\${it.target}，类型 \${it.kind}，累计 \${it.count} 次\${it.severe ? '，严重' : ''}）。\`);
+    return;
+  }
+
+  if (cmd === 'replay-result') {
+    const ref = rest[1];
+    const src = rest[2];
+    if (!ref || !src || rest.length > 3) {
+      process.stderr.write('用法: cosyee-evolve replay-result <changeId|hello:<wsKey>> <结果 JSON 文件或 JSON 文本> [--json]\\n');
+      process.exit(2);
+    }
+    let replay;
+    try {
+      replay = JSON.parse(src.trim().startsWith('{') ? src : fs.readFileSync(src, 'utf8'));
+    } catch (e) {
+      process.stderr.write(\`读不到回放结果：\${e instanceof Error ? e.message : String(e)}\\n\`);
+      process.exit(2);
+    }
+    const data = await callApi('POST', '/api/evolve/replay-result', { changeId: ref, replay });
+    if (jsonOut) {
+      console.log(JSON.stringify(data, null, 2));
+      return;
+    }
+    console.log(\`已记录回放结论到变更 \${data?.change?.id || ref}。\`);
     return;
   }
 }

@@ -1429,7 +1429,7 @@ export class DelegateJobs {
     job.persistedRoute = pj.route ?? null;
     job.skillNames = pj.skills ?? [];
     if (!hasSession && job.skillNames.length) {
-      const sk = this.resolveSkills(ctx, job.agent, job.skillNames);
+      const sk = this.resolveSkills(ctx, job.agent, job.skillNames, true);
       if (!('error' in sk)) job.skills = sk;
     }
     job.progress = this.mkProgress(job.toolUseId, '');
@@ -1653,10 +1653,14 @@ export class DelegateJobs {
     return DEFAULT_AGENT;
   }
 
-  /** 解析要带给子代理的 skill（调用参数 + 智能体定义，合并去重）；有找不到的名字或缺依赖的 MCP 时返回错误 */
-  private resolveSkills(ctx: DelegateCtx, agent: DelegateAgent, requested: string[]): MentionedSkill[] | { error: string } {
+  /**
+   * 解析要带给子代理的 skill（调用参数 + 智能体定义，合并去重）；有找不到的名字或缺依赖的 MCP 时返回错误。
+   * noAuto：不自动追加项目知识 skill（delegate 的 no_auto_skills，供回放评测做对照；重启恢复时 skillNames 已含当初的追加）
+   */
+  private resolveSkills(ctx: DelegateCtx, agent: DelegateAgent, requested: string[], noAuto = false): MentionedSkill[] | { error: string } {
     const names = [...requested, ...(agent.skills ?? [])];
     const autoHello =
+      !noAuto &&
       AUTO_HELLO_AGENTS.has(agent.name) &&
       (this.o.isSkillEnabled ? this.o.isSkillEnabled(HELLO_FULL_SKILL) : true) &&
       !names.some((n) => n.trim().replace(/^\//, '') === HELLO_FULL_SKILL) &&
@@ -1697,10 +1701,12 @@ export class DelegateJobs {
     if (a.skills !== undefined && !(Array.isArray(a.skills) && a.skills.every((s: unknown) => typeof s === 'string'))) {
       return toolError('参数错误：skills 必须是字符串数组');
     }
+    if (a.no_auto_skills !== undefined && typeof a.no_auto_skills !== 'boolean') return toolError('参数错误：no_auto_skills 必须是布尔值');
     if (signal.aborted) return toolError('已取消');
     if (this.draining) return toolText(DRAINING_REJECT_TEXT);
 
     const requestedSkills: string[] = a.skills ?? [];
+    const noAutoSkills = a.no_auto_skills === true;
     const cid: string | undefined = a.conversation_id;
     const description: string = a.description ?? '';
 
@@ -1747,7 +1753,7 @@ export class DelegateJobs {
       if (!rec.sessionId) {
         const effective = agent ?? (job && !job.restored ? job.agent : this.resolveRecordedAgent(ctx, rec.agent));
         if (requestedSkills.length || agent || !job?.skills.length) {
-          const r = this.resolveSkills(ctx, effective, requestedSkills);
+          const r = this.resolveSkills(ctx, effective, requestedSkills, noAutoSkills);
           if ('error' in r) return toolError(r.error);
           skills = r;
         }
@@ -1780,7 +1786,7 @@ export class DelegateJobs {
     } else {
       const chosen = agent ?? DEFAULT_AGENT;
       if (ctx.readOnly && !allowedInPlanMode(chosen)) return toolError(planModeErr(ctx));
-      const skills = this.resolveSkills(ctx, chosen, requestedSkills);
+      const skills = this.resolveSkills(ctx, chosen, requestedSkills, noAutoSkills);
       if ('error' in skills) return toolError(skills.error);
       const id = newConversationId();
       const chosenRoute = ctx.route?.(chosen.name) ?? null;

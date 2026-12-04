@@ -3,8 +3,9 @@ import { useMemo, useState } from 'react';
 import type { EvolveChange } from '@cosyee/shared';
 import { Chevron, Reveal } from '../context/Fold';
 import { ConfirmActionButton } from '../sidebar/ActionButtons';
+import { formatTokens } from '../context/formatTokens';
 import { formatAbsoluteTime } from '../sidebar/formatTime';
-import { collapseDiff, diffLines, diffStat, fmtChangeRate, VERDICT_LABEL, VERDICT_TITLE } from './model';
+import { collapseDiff, diffLines, diffStat, fmtAvg, fmtChangeRate, fmtPct, VERDICT_LABEL, VERDICT_TITLE } from './model';
 
 function FileDiff({ file, before, after }: { file: string; before: string; after: string }) {
   const [open, setOpen] = useState(false);
@@ -79,6 +80,15 @@ export function ChangeCard({
           <span>改动前 7 天：{fmtChangeRate(change.rates.before)}</span>
           <span>改动后 7 天：{fmtChangeRate(change.rates.after)}</span>
           {!!change.regressions?.length && <span className="is-bad">复发 {change.regressions.length} 次</span>}
+        </div>
+      )}
+      {change.replay && (
+        <div className="cz-evolve-change__rates" title={`回放评测 ${formatAbsoluteTime(change.replay.at)}：同一批题目分别派带 / 不带项目知识的子代理定位文件`}>
+          <span>回放 {change.replay.questions} 题（带知识 / 不带）</span>
+          <span>召回 {fmtPct(change.replay.withHello.recall)} / {fmtPct(change.replay.withoutHello.recall)}</span>
+          <span>工具调用 {fmtAvg(change.replay.withHello.avgToolCalls)} / {fmtAvg(change.replay.withoutHello.avgToolCalls)}</span>
+          <span>token {formatTokens(change.replay.withHello.avgTokens)} / {formatTokens(change.replay.withoutHello.avgTokens)}</span>
+          {change.replay.note && <span className="cz-evolve-dim">{change.replay.note}</span>}
         </div>
       )}
       {change.reasons.length > 0 && (

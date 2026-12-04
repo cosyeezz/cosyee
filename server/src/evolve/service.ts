@@ -38,6 +38,7 @@ import {
   promote as doPromote,
   readFileInfo,
   recordRegression,
+  recordReplay as doRecordReplay,
   revertChange as doRevertChange,
   updateChangeVerdicts,
 } from './apply.js';
@@ -436,6 +437,11 @@ export class EvolveService {
       workspaces: listWorkspaces,
       stateFile: this.memoryStateFile,
     });
+  }
+
+  /** 回放评测结论写进变更；ref 是变更 id 或 hello:<wsKey>（该知识库最近一次变更） */
+  recordReplay(ref: string, replay: unknown): EvolveChange {
+    return doRecordReplay(this.changesDir, ref, replay, this.now());
   }
 
   listChanges(): EvolveChange[] {

@@ -198,6 +198,11 @@ describe('EvolvePanel', () => {
       id: 'chg_1', at: Date.now() - 86_400_000, files: [], reasons: ['收紧措辞'], issueIds: ['v1'],
       verdict: 'regressed', regressions: [{ issueId: 'v1', at: Date.now() }],
       rates: { before: { hits: 4, activity: 20 }, after: { hits: 1, activity: 10 } },
+      replay: {
+        at: Date.now(), questions: 20, note: '带知识更快',
+        withHello: { recall: 0.8, avgToolCalls: 9.5, avgTokens: 41_000 },
+        withoutHello: { recall: 0.6, avgToolCalls: 17.2, avgTokens: 73_000 },
+      },
     };
     stubFetch((url) => url.includes('status=verifying')
       ? { ok: true, status: 200, body: { issues: [v1], summary } }
@@ -222,6 +227,11 @@ describe('EvolvePanel', () => {
     expect(card.querySelector('.cz-evolve-tag.is-regressed')?.textContent).toBe('复发');
     expect(card.textContent).toContain('改动前 7 天：每 10 次 2 次（4/20）');
     expect(card.textContent).toContain('改动后 7 天：每 10 次 1 次（1/10）');
+    expect(card.textContent).toContain('回放 20 题');
+    expect(card.textContent).toContain('召回 80% / 60%');
+    expect(card.textContent).toContain('工具调用 9.5 / 17.2');
+    expect(card.textContent).toContain('token 41k / 73k');
+    expect(card.textContent).toContain('带知识更快');
   });
 
   it('「观察中」页签列出观察中问题、显示观察后出现次数，展开提供重新打开和忽略操作', async () => {

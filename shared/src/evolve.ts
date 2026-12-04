@@ -345,6 +345,28 @@ export interface EvolveChange {
   verdict?: ChangeVerdict;
   /** 改动前后各 RATE_WINDOW_DAYS 天：关联问题出现次数与对象活动量（活动量为 null = 对象不计活动量） */
   rates?: { before: ChangeRate; after: ChangeRate };
+  /** 回放评测结论（/evolve replay 手动跑，cosyee-evolve replay-result 写入；再跑覆盖） */
+  replay?: ChangeReplay;
+}
+
+/** 回放评测：同一批题目各派一个带 / 不带项目知识的子代理定位文件，对比两组 */
+export interface ChangeReplay {
+  at: number;
+  /** 题数（抽取的功能提交数） */
+  questions: number;
+  withHello: ReplayArm;
+  withoutHello: ReplayArm;
+  /** 一句话结论 */
+  note?: string;
+}
+
+export interface ReplayArm {
+  /** 平均召回率 0–1：答到的提交改动文件 / 提交改动文件 */
+  recall: number;
+  /** 平均工具调用次数 */
+  avgToolCalls: number;
+  /** 平均 token 用量 */
+  avgTokens: number;
 }
 
 /** pending：验证期内；effective：期满无复发且活动量足够；regressed：期内复发；insufficient：期满无复发但活动量不足 */

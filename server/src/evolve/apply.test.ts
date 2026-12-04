@@ -16,6 +16,7 @@ import {
   computeVerdict,
   readFileInfo,
   recordRegression,
+  recordReplay,
   revertChange,
   updateChangeVerdicts,
 } from './apply.js';
@@ -989,5 +990,36 @@ describe('变更效果结论', () => {
     // 列表给老记录补 pending
     fs.writeFileSync(path.join(changesDir, 'chg_cccccccccccccccc.json'), JSON.stringify(change({ id: 'chg_cccccccccccccccc' })));
     expect(listChanges(changesDir).find((c) => c.id === 'chg_cccccccccccccccc')?.verdict).toBe('pending');
+  });
+
+  it('recordReplay：按 id 或 hello:<ws> 最近一次未回退的变更写入，校验结果', () => {
+    const file = (f: string) => ({ file: f, before: '', after: 'x' });
+    const old = change({ id: 'chg_hello_old_00000', at: now - 2 * DAY, files: [file('@hello/ws1/a.md')] });
+    const fresh = change({ id: 'chg_hello_new_00000', at: now - DAY, files: [file('@hello/ws1/b.md')] });
+    const reverted = change({ id: 'chg_hello_rev_00000', at: now, files: [file('@hello/ws1/c.md')], revertedAt: now + 1 });
+    const other = change({ id: 'chg_other_000000000', at: now, files: [file('@hello/ws10/a.md')] });
+    fs.mkdirSync(changesDir, { recursive: true });
+    for (const c of [old, fresh, reverted, other]) fs.writeFileSync(path.join(changesDir, `${c.id}.json`), JSON.stringify(c));
+    const read = (id: string) => JSON.parse(fs.readFileSync(path.join(changesDir, `${id}.json`), 'utf8')) as EvolveChange;
+    const replay = {
+      questions: 20,
+      withHello: { recall: 0.8, avgToolCalls: 9, avgTokens: 40_000 },
+      withoutHello: { recall: 0.6, avgToolCalls: 17, avgTokens: 70_000 },
+      note: '  带知识更快  ',
+      extra: 'dropped',
+    };
+    expect(recordReplay(changesDir, 'hello:ws1', replay, now + 5).id).toBe(fresh.id);
+    expect(read(fresh.id).replay).toEqual({ at: now + 5, questions: 20, withHello: replay.withHello, withoutHello: replay.withoutHello, note: '带知识更快' });
+    expect(read(old.id).replay).toBeUndefined();
+    // 按 id 写入并覆盖
+    recordReplay(changesDir, old.id, { ...replay, note: undefined }, now + 6);
+    expect(read(old.id).replay).not.toHaveProperty('note');
+    // 错误：没有变更、找不到 id、不合法 id、结果不合法
+    expect(() => recordReplay(changesDir, 'hello:none', replay, now)).toThrow(EvolveValidationError);
+    expect(() => recordReplay(changesDir, 'chg_missing_0000000', replay, now)).toThrow(/找不到变更/);
+    expect(() => recordReplay(changesDir, '../x', replay, now)).toThrow(/不合法/);
+    expect(() => recordReplay(changesDir, fresh.id, { ...replay, questions: 0 }, now)).toThrow(/questions/);
+    expect(() => recordReplay(changesDir, fresh.id, { ...replay, withHello: { ...replay.withHello, recall: 1.5 } }, now)).toThrow(/recall/);
+    expect(() => recordReplay(changesDir, fresh.id, { ...replay, withoutHello: undefined }, now)).toThrow(/withoutHello/);
   });
 });

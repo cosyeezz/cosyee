@@ -42,6 +42,7 @@ paths:
   - 期满：关联对象验证期内活动量 ≥ `VERDICT_MIN_ACTIVITY`（10）为 `effective`，否则 `insufficient`；对象都不计活动量时只看复发，判 `effective`。
 - 活动量 `EvolveService.activity(target, from, to)`：`agent:X` = monitor 里 agent=X 的任务数（`jobsSince`）；`skill:Y` = 主会话归因到该 skill 的调用数（`callsSince` + `skillTargetFromSummary`）；`hello:ws` = 该工作区 hello 查询事件数（`helloEvents.since`）；其它对象 null（不计）。
 - `rates.before/after`：改动前后各 `RATE_WINDOW_DAYS`（7）天关联问题 hits 数与活动量，面板按「每 10 次活动出现几次」显示（`fmtChangeRate`）。
+- `replay`：回放评测结论（SKILL.md 第九节，`/evolve replay hello:<ws>` 手动跑：20 个功能提交当题目，每题派带 / 不带项目知识的 research 各一个，B 组传 `no_auto_skills`）。`cosyee-evolve replay-result <changeId|hello:<ws>> <json>` → `POST /api/evolve/replay-result` → `recordReplay`（`apply.ts`，`normalizeReplay` 校验，`hello:<ws>` 取文件在 `@hello/<ws>/` 下最近一次未回退的变更，再跑覆盖）；已解决页 `ChangeCard` 显示两组召回、工具调用、token。
 
 ## 监控信号
 
