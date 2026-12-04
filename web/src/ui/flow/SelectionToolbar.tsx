@@ -34,22 +34,27 @@ interface Anchor {
 type Mode = 'bar' | 'copied' | 'reply';
 interface State { mode: Mode; anchor: Anchor }
 
+/** 默认：答复所在会话项的 data-turn-id（合并组取最后一个） */
+function defaultTurnId(answer: Element): string {
+  const item = answer.closest('.cz-flow__item');
+  const turnIds = item?.getAttribute('data-turn-id')?.trim().split(/\s+/).filter(Boolean) ?? [];
+  return turnIds[turnIds.length - 1] ?? '';
+}
+
 /** 读取当前选区；不在同一个答复容器内、折叠或全是空白时返回 null */
-function readAnchor(root: HTMLElement): Anchor | null {
+function readAnchor(root: HTMLElement, selector: string, turnIdOf: (answer: Element) => string): Anchor | null {
   const sel = window.getSelection();
   if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return null;
   const range = sel.getRangeAt(0);
   const node = range.commonAncestorContainer;
   const el = node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement;
-  const answer = el?.closest(ANSWER_SELECTOR);
+  const answer = el?.closest(selector);
   if (!answer || !root.contains(answer)) return null;
   // 选区碰到内嵌译文块（在译文里选，或跨过译文）不弹浮条
   if (inTranslationHost(range.startContainer) || inTranslationHost(range.endContainer)) return null;
   const text = sel.toString().replace(/\r\n?/g, '\n').trim();
   if (!text) return null;
-  const item = answer.closest('.cz-flow__item');
-  const turnIds = item?.getAttribute('data-turn-id')?.trim().split(/\s+/).filter(Boolean) ?? [];
-  const turnId = turnIds[turnIds.length - 1] ?? '';
+  const turnId = turnIdOf(answer);
   let source: SelectionSource | undefined;
   if (turnId) {
     let prefix = '';
@@ -82,14 +87,21 @@ export interface SelectionToolbarProps {
   onReply?: (quote: string, reply: string, source?: SelectionSource) => void;
   /** 翻译选中文字（不传则不显示「翻译」）；没有原文定位（source）时不显示 */
   onTranslate?: (source: SelectionSource) => void;
+  /** 哪些元素算可选的「答复」（默认会话流的助手答复）；选区必须落在同一个里面 */
+  answerSelector?: string;
+  /** 由答复元素得到定位用的 turnId（默认取所在会话项的 data-turn-id） */
+  turnIdOf?: (answer: Element) => string;
 }
 
-export function SelectionToolbar({ scrollRef, resetKey, onReply, onTranslate }: SelectionToolbarProps) {
+export function SelectionToolbar({ scrollRef, resetKey, onReply, onTranslate, answerSelector = ANSWER_SELECTOR, turnIdOf = defaultTurnId }: SelectionToolbarProps) {
   const [st, setSt] = useState<State | null>(null);
   const stRef = useRef(st);
   stRef.current = st;
   const boxRef = useRef<HTMLDivElement>(null);
   const close = useCallback(() => setSt(null), []);
+  const pickRef = useRef({ answerSelector, turnIdOf });
+  pickRef.current = { answerSelector, turnIdOf };
+  const read = useCallback((root: HTMLElement) => readAnchor(root, pickRef.current.answerSelector, pickRef.current.turnIdOf), []);
 
   // 切换会话时关闭
   useEffect(() => { setSt(null); }, [resetKey]);
@@ -99,7 +111,7 @@ export function SelectionToolbar({ scrollRef, resetKey, onReply, onTranslate }: 
     const evaluate = () => {
       const root = scrollRef.current;
       if (!root || stRef.current?.mode === 'reply') return;
-      const anchor = readAnchor(root);
+      const anchor = read(root);
       setSt(anchor ? { mode: 'bar', anchor } : null);
     };
     const inBox = (t: EventTarget | null) => !!t && boxRef.current?.contains(t as Node);
@@ -122,7 +134,7 @@ export function SelectionToolbar({ scrollRef, resetKey, onReply, onTranslate }: 
       const cur = stRef.current;
       if (!cur || cur.mode !== 'bar') return;
       const root = scrollRef.current;
-      if (!root || !readAnchor(root)) setSt(null);
+      if (!root || !read(root)) setSt(null);
     };
     const onScroll = () => { if (stRef.current && stRef.current.mode !== 'reply') setSt(null); };
     const onResize = () => setSt(null);
@@ -143,7 +155,7 @@ export function SelectionToolbar({ scrollRef, resetKey, onReply, onTranslate }: 
       scroller?.removeEventListener('scroll', onScroll);
       window.removeEventListener('resize', onResize);
     };
-  }, [scrollRef]);
+  }, [scrollRef, read]);
 
   // 定位：优先放选区下方，放不下放上方；水平居中并夹在视口内。直接改样式，避免多一次渲染
   const mode = st?.mode;

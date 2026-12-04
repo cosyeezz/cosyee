@@ -1,10 +1,14 @@
 // 会话开头的「系统提示词」胶囊 + 右侧抽屉：左侧按来源分组的分节目录，右侧是全文原样，点目录跳到对应位置。
 // 数据来自 /api/sessions/:id/system-prompt（主会话）或 …/subagent/:toolUseId/system-prompt（委派）。
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { SpSegment, SpSource, SystemPromptVersion, SystemPromptView } from '@cosyee/shared';
 import { IconButton } from '../../kit';
 import { Icon } from '../../icons/Icon';
+import { SelectionToolbar, type SelectionSource } from '../SelectionToolbar';
+import { TranslationRow } from '../translate/AnswerTranslations';
+import type { TranslationActions, TranslationItem } from '../translate/useTranslations';
+import { SP_MSG_PREFIX, SP_PRE_ID, splitForTranslations } from './spTranslate';
 import './systemPrompt.css';
 
 const SRC_LABEL: Record<SpSource, string> = { cli: 'CLI 内置', app: '应用追加', user: '用户偏好', context: '环境上下文', skill: 'Skill' };
@@ -63,9 +67,22 @@ export interface SystemPromptCapsuleProps {
   load: () => Promise<SystemPromptView>;
   /** 变化时重新拉取（主会话用轮数：新一轮可能带来新版本） */
   refreshKey?: unknown;
+  /** 选中翻译（不传则抽屉里没有「翻译」）：turnId 是 sysprompt:<段 id>，译文按所在会话保存 */
+  onTranslate?: (source: SelectionSource) => void;
+  translations?: readonly TranslationItem[];
+  translationActions?: TranslationActions;
 }
 
-export function SystemPromptCapsule({ kind, load, refreshKey }: SystemPromptCapsuleProps) {
+interface DrawerTranslate {
+  onTranslate: (source: SelectionSource) => void;
+  items: readonly TranslationItem[];
+  actions: TranslationActions;
+}
+
+const SP_BLOCK_SELECTOR = '.sp-block[data-sp-tr]';
+const spTurnId = (el: Element) => SP_MSG_PREFIX + (el.getAttribute('data-sp-tr') || SP_PRE_ID);
+
+export function SystemPromptCapsule({ kind, load, refreshKey, onTranslate, translations, translationActions }: SystemPromptCapsuleProps) {
   const [view, setView] = useState<SystemPromptView | null>(null);
   const [open, setOpen] = useState(false);
   useEffect(() => {
@@ -96,12 +113,20 @@ export function SystemPromptCapsule({ kind, load, refreshKey }: SystemPromptCaps
         {view.versions.length > 1 && <span className="sp-cap__upd">已更新</span>}
         <Icon name="chevron-right" size={14} />
       </button>
-      {open && createPortal(<Drawer view={view} kind={kind} onClose={() => setOpen(false)} />, document.body)}
+      {open && createPortal(
+        <Drawer
+          view={view}
+          kind={kind}
+          onClose={() => setOpen(false)}
+          tr={onTranslate && translationActions ? { onTranslate, items: translations ?? [], actions: translationActions } : undefined}
+        />,
+        document.body,
+      )}
     </>
   );
 }
 
-function Drawer({ view, kind, onClose }: { view: SystemPromptView; kind: 'main' | 'delegate'; onClose: () => void }) {
+function Drawer({ view, kind, onClose, tr }: { view: SystemPromptView; kind: 'main' | 'delegate'; onClose: () => void; tr?: DrawerTranslate }) {
   const [vi, setVi] = useState(Math.max(0, view.versions.length - 1));
   const ver = view.versions[vi] as SystemPromptVersion | undefined;
   const [active, setActive] = useState<string | null>(ver?.segments[0]?.id ?? null);
@@ -113,6 +138,20 @@ function Drawer({ view, kind, onClose }: { view: SystemPromptView; kind: 'main' 
   const changed = useMemo(() => changedIds(view, vi), [view, vi]);
   const blocks = useMemo(() => (ver ? toBlocks(ver) : []), [ver]);
   const firstMsg = ver?.segments.find((s) => s.channel === 'message')?.id ?? null;
+  // 译文按块分组（msgId = sysprompt:<段 id>）；原文找不到（段内容变了）的不显示
+  const trItems = tr?.items;
+  const trByBlock = useMemo(() => {
+    const m = new Map<string, TranslationItem[]>();
+    for (const it of trItems ?? []) {
+      const id = it.source.msgId;
+      if (!id.startsWith(SP_MSG_PREFIX)) continue;
+      const key = id.slice(SP_MSG_PREFIX.length);
+      const list = m.get(key);
+      if (list) list.push(it);
+      else m.set(key, [it]);
+    }
+    return m;
+  }, [trItems]);
 
   const close = useCallback(() => {
     setShut(true);
@@ -286,8 +325,22 @@ function Drawer({ view, kind, onClose }: { view: SystemPromptView; kind: 'main' 
                     <div
                       className={`sp-block${b.seg ? ` sp-src-${b.seg.source}` : ''}${flash === b.id ? ' is-flash' : ''}${b.id && changed.has(b.id) ? ' is-changed' : ''}`}
                       data-id={b.id ?? undefined}
+                      data-sp-tr={tr ? b.id ?? SP_PRE_ID : undefined}
                     >
-                      {b.text}
+                      {tr && trByBlock.has(b.id ?? SP_PRE_ID)
+                        ? splitForTranslations(b.text, trByBlock.get(b.id ?? SP_PRE_ID)!).map((p, pi) => (
+                            <Fragment key={pi}>
+                              {p.text}
+                              {p.after.length > 0 && (
+                                <div className="cz-tr-host sp-tr" data-cz-translation="">
+                                  <div className="cz-tr" role="group" aria-label="译文">
+                                    {p.after.map((it) => <TranslationRow key={it.key} item={it} actions={tr.actions} showSource={p.after.length > 1} />)}
+                                  </div>
+                                </div>
+                              )}
+                            </Fragment>
+                          ))
+                        : b.text}
                     </div>
                   </div>
                 ))}
@@ -298,6 +351,15 @@ function Drawer({ view, kind, onClose }: { view: SystemPromptView; kind: 'main' 
           <div className="sp-empty">{view.note ?? '没有记录'}</div>
         )}
       </aside>
+      {tr && ver && (
+        <SelectionToolbar
+          scrollRef={bodyRef}
+          resetKey={String(vi)}
+          onTranslate={tr.onTranslate}
+          answerSelector={SP_BLOCK_SELECTOR}
+          turnIdOf={spTurnId}
+        />
+      )}
     </div>
   );
 }

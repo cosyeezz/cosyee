@@ -159,7 +159,7 @@ export function AnswerTranslations({ contentRef, turns, items, actions }: Answer
   );
 }
 
-function TranslationRow({ item, actions, showSource }: { item: TranslationItem; actions: TranslationActions; showSource: boolean }) {
+export function TranslationRow({ item, actions, showSource }: { item: TranslationItem; actions: TranslationActions; showSource: boolean }) {
   const { pending, entry } = item;
   const phase = pending?.phase ?? 'done';
   const text = pending ? pending.text : entry?.text ?? '';

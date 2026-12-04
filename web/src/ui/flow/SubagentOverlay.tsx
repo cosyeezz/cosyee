@@ -82,7 +82,7 @@ function OverlayPanel({
     [sessionId, cwd, toolUseId],
   );
   const promptHeader =
-    run.delegate === true && sessionId && cwd ? <SystemPromptCapsule kind="delegate" load={loadPrompt} /> : undefined;
+    run.delegate === true && sessionId && cwd ? <SystemPromptCapsule kind="delegate" load={loadPrompt} onTranslate={onTranslate} translations={translations} translationActions={translationActions} /> : undefined;
   // 从被点击的子代理卡片原位展开，关闭时缩回那张卡片
   const { requestClose } = useMorph(panelRef, { scrimRef, restoreFocus: true });
   const close = useCallback(() => requestClose(onClose), [requestClose, onClose]);

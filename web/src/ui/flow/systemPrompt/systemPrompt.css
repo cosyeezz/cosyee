@@ -166,3 +166,7 @@
   .sp-head { padding-left: var(--sp-4); }
   .sp-body { padding: var(--sp-2) var(--sp-3) 40vh; }
 }
+
+/* 选中翻译：译文插在选区最后一行之后，用正文字体、不继承 pre-wrap */
+.sp-tr { white-space: normal; font-family: var(--font-sans); font-size: var(--fs-sm); line-height: 1.6; color: var(--text); }
+.sp-tr .cz-tr { margin: var(--sp-1) 0 var(--sp-2); }

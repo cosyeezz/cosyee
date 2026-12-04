@@ -2408,7 +2408,7 @@ export function MainApp() {
             onLoadAllMore={loadAllOlder}
             turnOffset={view?.conv.turnOffset ?? 0}
             onEnsureSource={onEnsureSource}
-            header={sel && !isDraft(sel) ? <SystemPromptCapsule kind="main" load={loadSysPrompt} refreshKey={sysPromptKey} /> : undefined}
+            header={sel && !isDraft(sel) ? <SystemPromptCapsule kind="main" load={loadSysPrompt} refreshKey={sysPromptKey} onTranslate={onTranslate} translations={translations.items} translationActions={translations.actions} /> : undefined}
             footer={
               // 会话活动区（子代理 / 技能 / MCP）与视频任务放在会话流末尾，按需加载
               <>
