@@ -765,6 +765,7 @@ export default function ShellDev() {
           onRefresh={refresh}
           onCompact={compact}
           onCompactWindow={(w) => setUsage((u) => (u ? { ...u, compactWindow: w } : u))}
+          onIdleCompact={(c) => setUsage((u) => (u ? { ...u, idleCompact: { ...(u.idleCompact ?? { enabled: true, minTokens: 50_000 }), ...c } } : u))}
           onCollapse={() => (narrow ? setDrawer(null) : setCtxCollapsed(true))}
           onSkillMode={(name, mode) => setSkillModes({ [name]: mode })}
           onSkillModes={setSkillModes}

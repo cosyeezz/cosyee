@@ -11,9 +11,9 @@
 
 /* 自动压缩窗口：一行显示，点开就地编辑 */
 .cz-ctx__cw-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--sp-1) var(--sp-2); min-height: 26px; }
-.cz-ctx__cw-chip { flex: none; margin-left: auto; display: inline-flex; align-items: center; gap: 5px; min-height: 24px; border: 1px solid transparent; font-variant-numeric: tabular-nums; }
-.cz-ctx__cw-chip:not(:disabled) { border-color: var(--border-strong); }
-.cz-ctx__cw-chip svg { flex: none; color: var(--text-3); }
+.cz-ctx__cw-chip, .cz-ctx__idle-chip { flex: none; margin-left: auto; display: inline-flex; align-items: center; gap: 5px; min-height: 24px; border: 1px solid transparent; font-variant-numeric: tabular-nums; }
+.cz-ctx__cw-chip:not(:disabled), .cz-ctx__idle-chip:not(:disabled) { border-color: var(--border-strong); }
+.cz-ctx__cw-chip svg, .cz-ctx__idle-chip svg { flex: none; color: var(--text-3); }
 .cz-ctx__cw-edit { display: flex; flex-direction: column; gap: 2px; }
 .cz-ctx__cw-edit .cz-ctx__note { margin: 0; }
 .cz-ctx__cw-edit .cz-ctx__note.is-error { color: var(--danger); }
@@ -70,3 +70,10 @@
   padding: var(--sp-5);
 }
 .cz-ctx__empty-text { color: var(--text-3); }
+
+/* 闲置预压缩：阈值芯片 + 开关 */
+.cz-ctx__idle { display: flex; flex-direction: column; gap: 2px; }
+.cz-ctx__idle .cz-ctx__note { margin: 0; }
+.cz-ctx__idle .cz-ctx__note.is-error { color: var(--danger); }
+.cz-ctx__idle-ctl { display: inline-flex; align-items: center; gap: var(--sp-2); margin-left: auto; }
+.cz-ctx__idle-ctl .cz-ctx__idle-chip { margin-left: 0; }

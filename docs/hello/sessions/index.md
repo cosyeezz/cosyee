@@ -3,3 +3,4 @@
 - 会话活动汇总：/activity 接口（子代理、技能、MCP、工具次数全量统计）、委派不淘汰索引 → activity.md
 - 系统提示词：会话开头胶囊与抽屉、切段、委派存档 → system-prompt.md
 - 选中翻译：设置与待命进程、NDJSON 接口、译文 sidecar、翻译用量记账 → translate.md
+- 闲置预压缩：会话空闲约 50 分钟、1h 缓存即将过期时请模型判断是否预先压缩，设置 / 看门狗 / 安静收尾 → idle-compact.md

@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, type ReactElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { BUILTIN_PRICES, type CachePoint, type ContextUsage, type Turn } from '@cosyee/shared';
-import { ContextPanel, parseCompactWindow } from './ContextPanel';
+import { ContextPanel, parseCompactWindow, parseIdleCompactTokens } from './ContextPanel';
 import { mockContextUsage } from '../../mock/shell';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -372,7 +372,7 @@ describe('ContextPanel MCP', () => {
     );
     expect(el.textContent).toContain('2 已连接');
     openFold(el, 'MCP');
-    const switches = el.querySelectorAll<HTMLButtonElement>('[role="switch"]');
+    const switches = el.querySelectorAll<HTMLButtonElement>('[role="switch"]:not(.cz-ctx__foot *)');
     expect(switches.length).toBe(4);
     expect([...switches].map((s) => s.getAttribute('aria-checked'))).toEqual(['true', 'true', 'false', 'true']);
     expect(el.textContent).toContain('已停用');
@@ -401,11 +401,11 @@ describe('ContextPanel MCP', () => {
     const props = { usage, loading: false, onRefresh: () => undefined, onCompact: () => undefined, onMcpToggle: vi.fn() };
     const el = render(<ContextPanel {...props} mcpBusy="playwright" />);
     openFold(el, 'MCP');
-    for (const s of el.querySelectorAll<HTMLButtonElement>('[role="switch"]')) expect(s.disabled).toBe(true);
+    for (const s of el.querySelectorAll<HTMLButtonElement>('[role="switch"]:not(.cz-ctx__foot *)')) expect(s.disabled).toBe(true);
     expect(el.textContent).toContain('切换中');
 
     act(() => root!.render(<ContextPanel {...props} mcpBusy={null} />));
-    const switches = [...el.querySelectorAll<HTMLButtonElement>('[role="switch"]')];
+    const switches = [...el.querySelectorAll<HTMLButtonElement>('[role="switch"]:not(.cz-ctx__foot *)')];
     expect(switches.map((s) => s.disabled)).toEqual([false, false, false, false, true]);
   });
 
@@ -502,6 +502,73 @@ describe('ContextPanel 自动压缩窗口', () => {
     const chip = el.querySelector('.cz-ctx__cw-chip') as HTMLButtonElement;
     expect(chip.textContent).toBe('窗口 默认');
     expect(chip.disabled).toBe(true);
+  });
+});
+
+describe('ContextPanel 闲置预压缩', () => {
+  const typeIn = (input: HTMLInputElement, value: string) => {
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  };
+  const key = (el: Element, k: string) => act(() => { el.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true })); });
+  const mountIc = (usage: ContextUsage, on?: (c: { enabled?: boolean; minTokens?: number }) => void) =>
+    render(<ContextPanel usage={usage} loading={false} onRefresh={() => undefined} onCompact={() => undefined} onIdleCompact={on} />);
+  const sw = (el: HTMLElement) => el.querySelector('.cz-ctx__foot [role="switch"][aria-label="闲置预压缩"]') as HTMLButtonElement;
+
+  it('parseIdleCompactTokens：k / m 单位，10–1000k 之外不合法', () => {
+    expect(parseIdleCompactTokens('50')).toBe(50_000);
+    expect(parseIdleCompactTokens(' 80k ')).toBe(80_000);
+    expect(parseIdleCompactTokens('1m')).toBe(1_000_000);
+    expect(parseIdleCompactTokens('9')).toBeUndefined();
+    expect(parseIdleCompactTokens('1001')).toBeUndefined();
+    expect(parseIdleCompactTokens('')).toBeUndefined();
+  });
+
+  it('缺省按默认值显示 ≥ 50k 且开关开启', () => {
+    const el = mountIc({ ...mockContextUsage, idleCompact: undefined }, vi.fn());
+    expect((el.querySelector('.cz-ctx__idle-chip') as HTMLElement).textContent).toBe('≥ 50k');
+    expect(sw(el).getAttribute('aria-checked')).toBe('true');
+    expect(el.textContent).toContain('闲置预压缩');
+  });
+
+  it('点开编辑阈值，回车保存；越界红字提示且不回调；Esc 取消', () => {
+    const on = vi.fn();
+    const el = mountIc({ ...mockContextUsage, idleCompact: { enabled: true, minTokens: 50_000 } }, on);
+    click(el.querySelector('.cz-ctx__idle-chip'));
+    const input = el.querySelector('.cz-ctx__idle input') as HTMLInputElement;
+    expect(input.value).toBe('50');
+    typeIn(input, '5');
+    key(input, 'Enter');
+    expect(on).not.toHaveBeenCalled();
+    expect(input.classList.contains('is-invalid')).toBe(true);
+    expect(el.querySelector('.cz-ctx__idle .is-error')?.textContent).toBe('需在 10–1000k 之间');
+    typeIn(input, '120');
+    key(input, 'Enter');
+    expect(on).toHaveBeenCalledWith({ minTokens: 120_000 });
+    expect(el.querySelector('.cz-ctx__idle input')).toBeNull();
+    click(el.querySelector('.cz-ctx__idle-chip'));
+    key(el.querySelector('.cz-ctx__idle input')!, 'Escape');
+    expect(el.querySelector('.cz-ctx__idle input')).toBeNull();
+    expect(on).toHaveBeenCalledTimes(1);
+  });
+
+  it('开关回调 enabled；关闭时阈值芯片禁用；不传回调时全部禁用', () => {
+    const on = vi.fn();
+    const el = mountIc({ ...mockContextUsage, idleCompact: { enabled: true, minTokens: 50_000 } }, on);
+    click(sw(el));
+    expect(on).toHaveBeenCalledWith({ enabled: false });
+    act(() => root?.unmount());
+    host?.remove();
+    const off = mountIc({ ...mockContextUsage, idleCompact: { enabled: false, minTokens: 50_000 } }, on);
+    expect((off.querySelector('.cz-ctx__idle-chip') as HTMLButtonElement).disabled).toBe(true);
+    expect(sw(off).getAttribute('aria-checked')).toBe('false');
+    act(() => root?.unmount());
+    host?.remove();
+    const ro = mountIc({ ...mockContextUsage });
+    expect(sw(ro).disabled).toBe(true);
+    expect((ro.querySelector('.cz-ctx__idle-chip') as HTMLButtonElement).disabled).toBe(true);
   });
 });
 

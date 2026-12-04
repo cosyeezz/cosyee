@@ -1651,6 +1651,8 @@ export interface ContextUsage {
   autoCompactThreshold?: number;
   /** Cosyee 设置的自动压缩窗口（全局，CLAUDE_CODE_AUTO_COMPACT_WINDOW）；null = 不覆盖，沿用用户设置 / CLI 默认 */
   compactWindow?: number | null;
+  /** 闲置预压缩设置（全局）；缺省按默认值显示 */
+  idleCompact?: { enabled: boolean; minTokens: number };
   /** 本会话运行中被停用、但定义仍在上下文里的工具名（实时生效后、重建进程前） */
   liveDisabled?: string[];
   /** 本会话仍在用修改前的工具 / 子代理设置（与全局当前设置不同） */
@@ -2355,9 +2357,10 @@ export interface CosyeeUserEvent {
   mode?: 'start' | QueueMode;
   /**
    * 宿主自动发出的消息：compact-request = 模型请求的压缩（/compact）；compact-presend = 用户发消息前先压缩；
-   * continue = 压缩后的续接消息（前端渲染成系统提示，不显示成用户气泡）。用户自己发的没有
+   * continue = 压缩后的续接消息（前端渲染成系统提示，不显示成用户气泡）；
+   * idle-check = 闲置预压缩：缓存即将过期时请模型判断是否预先压缩（前端渲染成分隔线）。用户自己发的没有
    */
-  origin?: 'compact-request' | 'compact-presend' | 'continue';
+  origin?: 'compact-request' | 'compact-presend' | 'continue' | 'idle-check';
   /**
    * 消息来源：'system' 表示宿主以用户身份代发、非用户意图（如自动 / 手动重试、重启或换账号续接、内部系统通知，不当用户输入、不作标题素材）；
    * 'peer' 表示跨机 agent 委派发来的消息（作标题素材，前端渲染跨机样式）；

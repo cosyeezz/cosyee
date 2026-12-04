@@ -2,7 +2,7 @@
 // 约定：对外的 applyXxx 都是不可变更新——先 openDraft 克隆最后一轮，在草稿上随意改，再 commit 生成新状态。
 // 簿记只服务当前这一轮，开新轮时整体重置，所以克隆的开销不随会话长度增长。
 
-import { AUTO_CONTINUE_TEXT, DELEGATE_BG_MARKER } from '@cosyee/shared';
+import { AUTO_CONTINUE_TEXT, DELEGATE_BG_MARKER, IDLE_CHECK_PREFIX } from '@cosyee/shared';
 import type { BackgroundTaskInfo, CosyeeUserEvent, SessionMeta, SkillLoad, Step, SubagentRun, ThinkingStep, ToolStep, Turn, TurnStatus } from '@cosyee/shared';
 import { arr, DELEGATE_TOOL, isLocalCommand, isSubagentTool, isObj, peekJsonString, statusLine, str, textOf, toolSummary, tryParse } from './util';
 import { normalizeForeignTool } from './foreignTool';
@@ -188,7 +188,7 @@ export function makeTurn(
     ...(extra?.fromPeer ? { fromPeer: true } : {}),
     ...(extra?.steer ? { steer: true } : {}),
     ...(local ? { local: true } : {}),
-    ...(isContinue ? { note: 'continue' as const } : {}),
+    ...(isContinue ? { note: 'continue' as const } : origin === 'idle-check' || userText.startsWith(IDLE_CHECK_PREFIX) ? { note: 'idle-check' as const } : {}),
     userText,
     attachments,
     status: 'understanding',

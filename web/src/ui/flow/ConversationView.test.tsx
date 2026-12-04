@@ -272,6 +272,18 @@ describe('ConversationView：模型切换与上下文压缩分隔提示', () => 
     expect(host!.textContent).toContain('继续处理');
   });
 
+  it('idle-check 轮渲染成分隔线而非用户气泡，模型的回答照常显示', async () => {
+    const turns = [
+      makeTurn('t0', { userText: '正常问题', answer: '正常回答' }),
+      makeTurn('t1', { note: 'idle-check', userText: '【缓存即将过期】会话已空闲约 50 分钟', answer: '无需压缩' }),
+    ];
+    await mount({ turns });
+    expect(host!.querySelector('[data-kind="idle-check"]')?.textContent).toBe('缓存即将过期，已请模型判断是否预先压缩');
+    expect(host!.textContent).not.toContain('【缓存即将过期】');
+    expect(host!.textContent).toContain('无需压缩');
+    expect(host!.querySelectorAll('.cz-flow__bubble')).toHaveLength(1);
+  });
+
   it('压缩轮结束后带出了内容（CLI 自动续轮）：显示内容但不把 /compact <focus> 渲染成用户气泡', async () => {
     const turns = [
       makeTurn('t0', { userText: '正常问题', answer: '正常回答' }),

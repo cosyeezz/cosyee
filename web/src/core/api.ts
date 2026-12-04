@@ -602,6 +602,9 @@ export const api = {
   setTool: (name: string, enabled: boolean) => req<{ ok: true; disabledTools: string[] }>('POST', '/api/tools', { name, enabled }),
   /** 自动压缩窗口（全局，token 数；null = 不覆盖）；运行中的会话立即生效，服务端随后推送新的上下文 */
   setCompactWindow: (window: number | null) => req<{ ok: true; window: number | null }>('POST', '/api/compact-window', { window }),
+  /** 闲置预压缩（全局）：缓存即将过期时，上下文超过阈值就请模型判断是否预先压缩 */
+  setIdleCompact: (patch: { enabled?: boolean; minTokens?: number }) =>
+    req<{ ok: true; settings: { enabled: boolean; minTokens: number } }>('POST', '/api/idle-compact', patch),
   /** 视频理解：设置、各平台冷却 / 今日用量 / 登录状态、组件、缓存与进行中的任务 */
   videoStatus: () => req<VideoStatus>('GET', '/api/video/status'),
   setVideoSettings: (patch: Partial<VideoSettings>) => req<VideoSettings>('POST', '/api/video/settings', patch),

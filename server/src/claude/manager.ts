@@ -55,6 +55,8 @@ import { ToolProfiles } from '../toolProfiles.js';
 import { AGENT_NAME_RE, HttpError, type PlanRecord, TOOL_NAME_RE, parseSubagents } from '../workspaces.js';
 import { AutoTitle } from './autotitle.js';
 import { CompactAdvisor, type CompactLimits } from './compactAdvisor.js';
+import { IdleCompactWatch, idleCheckText } from './idleCompact.js';
+import { IDLE_COMPACT_DEFAULT, sanitizeIdleCompact, type IdleCompactSettings } from '@cosyee/shared';
 import { type Announced, PLAN_APPROVED_NOTE } from './notices.js';
 import { type PersistedPrompt, PromptStore, sanitizeQuestions, toPendingPrompt } from './promptStore.js';
 import { TranslationStore } from '../translate/store.js';
@@ -76,7 +78,9 @@ interface HeldMessage {
 
 /** 进行中的动态压缩流水线（按会话） */
 interface CompactFlow {
-  origin: 'request' | 'presend';
+  origin: 'request' | 'presend' | 'idle';
+  /** 闲置预压缩的压缩轮：收尾保持安静（用户插话后置 false） */
+  quiet?: boolean;
   startedAt: number;
   cwd: string;
   config: SessionConfig;
@@ -107,6 +111,8 @@ export interface ManagerOptions {
   tools?: ToolStore;
   /** 自动压缩窗口的存取（全局，null = 不覆盖）；不传则不下发（旧测试） */
   compactWindow?: CompactWindowStore;
+  /** 闲置预压缩设置的存取（全局）；不传则按默认值、不持久化 */
+  idleCompact?: IdleCompactStore;
   /** 子代理配置（类型与各后端默认模型 / 强度）的存取（全局）；不传则使用默认配置（旧测试） */
   subagents?: SubagentStore;
   /** 工具 / 子代理设置的版本化快照存储；不传则由 tools / subagents 在内存中自动构造一份（旧测试） */
@@ -295,6 +301,11 @@ export interface SessionAccounts {
 export interface CompactWindowStore {
   get(): number | null;
   set(window: number | null): void;
+}
+
+export interface IdleCompactStore {
+  get(): IdleCompactSettings;
+  set(s: IdleCompactSettings): void;
 }
 
 export interface SubagentStore {
@@ -542,6 +553,12 @@ export class Manager {
   private readonly skills?: SkillStore;
   private readonly tools?: ToolStore;
   private readonly compactWindow?: CompactWindowStore;
+  private readonly idleCompactStore?: IdleCompactStore;
+  private idleCompactMem: IdleCompactSettings = { ...IDLE_COMPACT_DEFAULT };
+  /** 闲置预压缩看门狗 */
+  private readonly idleWatch: IdleCompactWatch;
+  /** 看门狗回合进行中的标记（按回合精确消费；quiet=false 表示用户已插话，收尾恢复正常） */
+  private idleTurns = new Map<string, { runner: Runner; quiet: boolean }>();
   private readonly subagents?: SubagentStore;
   private readonly profiles: ToolProfiles;
   /** 调用方显式传入了 toolProfiles（区别于旧测试无 store 时自动构造的内存实例） */
@@ -687,6 +704,19 @@ export class Manager {
     this.skills = opts.skills;
     this.tools = opts.tools;
     this.compactWindow = opts.compactWindow;
+    this.idleCompactStore = opts.idleCompact;
+    this.idleWatch = new IdleCompactWatch({
+      now: () => this.now(),
+      setTimer: (fn, ms) => setTimeout(fn, ms),
+      clearTimer: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
+      settings: () => this.idleCompactSettings(),
+      advisor: (id) => {
+        const a = this.advisors.get(id);
+        return a ? { used: a.used, lastAssistantAt: a.lastAssistantAt, ttlMs: a.ttlMs } : undefined;
+      },
+      quiescent: (id) => this.idleQuiescent(id),
+      fire: (id) => this.fireIdleCheck(id),
+    });
     this.subagents = opts.subagents;
     this.customProfiles = !!opts.toolProfiles;
     this.profiles =
@@ -1894,6 +1924,16 @@ export class Manager {
     config: SessionConfig,
     opts: { isNew?: boolean; msgId?: string; mode?: QueueMode; origin?: CosyeeUserEvent['origin']; source?: CosyeeUserEvent['source'] } = {},
   ): void {
+    // 任何新消息（看门狗自己发的除外）都结束本空闲期：取消定时器、清除「已检查」标记
+    if (opts.origin !== 'idle-check') {
+      this.idleWatch.cancel(id);
+      if (!opts.origin) {
+        const t = this.idleTurns.get(id);
+        if (t) t.quiet = false;
+        const f = this.compactFlows.get(id);
+        if (f?.origin === 'idle') f.quiet = false;
+      }
+    }
     // 若冷会话还有重启残留的未投递队列（且非合并续接/压缩内部消息），先按原顺序发旧消息，再发当前新消息
     if (
       !opts.origin &&
@@ -2124,6 +2164,53 @@ export class Manager {
     }
   }
 
+  /** 闲置预压缩设置（缺省按默认值） */
+  idleCompactSettings(): IdleCompactSettings {
+    return { ...(this.idleCompactStore?.get() ?? this.idleCompactMem) };
+  }
+
+  /** 更新闲置预压缩设置并刷新各会话的面板占用推送 */
+  setIdleCompact(patch: Partial<IdleCompactSettings>): IdleCompactSettings {
+    const next = sanitizeIdleCompact({ ...this.idleCompactSettings(), ...patch });
+    if (this.idleCompactStore) this.idleCompactStore.set(next);
+    else this.idleCompactMem = next;
+    for (const [id, usage] of this.contextCache) {
+      const u = { ...usage, idleCompact: { ...next } };
+      this.contextCache.set(id, u);
+      if (this.hasSubscribers(id)) this.emit(id, { t: 'context', sessionId: id, usage: u });
+    }
+    if (!next.enabled) this.idleWatch.forgetAll();
+    else for (const id of this.runners.keys()) if (!this.idleWatch.has(id) && this.idleQuiescent(id)) this.idleWatch.schedule(id);
+    return next;
+  }
+
+  /** 看门狗到点时的静止校验：进程空闲、无压缩流水线 / 排空 / 暂存 / 待回应卡片 / 待发队列 */
+  private idleQuiescent(id: string): boolean {
+    const r = this.runners.get(id);
+    if (!r || !r.alive || r.status !== 'idle') return false;
+    if (this.shuttingDown || this.isDraining(id) || this.isHolding(id)) return false;
+    if (this.compactFlows.has(id) || this.replacingRunner.has(id) || this.resumingSession.has(id)) return false;
+    if (this.promptStore && this.promptStore.read(id).prompts.length > 0) return false;
+    if (r.queueItems().length > 0) return false;
+    if (this.queueStore && toQueueItems(this.queueStore.read(id)).length > 0) return false;
+    return true;
+  }
+
+  /** 发看门狗消息：请模型判断是否预先压缩 */
+  private fireIdleCheck(id: string): void {
+    const r = this.runners.get(id);
+    if (!r) return;
+    const config = this.configs?.get(id) ?? r.config;
+    const cwd = this.cwdOf.get(id) ?? r.cwd;
+    this.idleTurns.set(id, { runner: r, quiet: true });
+    try {
+      this.sendToRunner(id, cwd, idleCheckText(), config, { origin: 'idle-check', source: 'system' });
+    } catch (e) {
+      this.idleTurns.delete(id);
+      this.emit(id, { t: 'error', message: e instanceof Error ? e.message : String(e) });
+    }
+  }
+
   /** 按会话取（或懒建）动态压缩顾问 */
   private advisorFor(id: string): CompactAdvisor {
     let a = this.advisors.get(id);
@@ -2172,6 +2259,11 @@ export class Manager {
       this.drainedSessions.add(id);
       drainWaiter.resolve(outcome);
     }
+
+    // 看门狗回合：按回合精确消费标记（进程已换的旧标记直接丢弃）
+    const idleEntry = this.idleTurns.get(id);
+    if (idleEntry) this.idleTurns.delete(id);
+    const idleTurn = idleEntry && idleEntry.runner === runner ? idleEntry : undefined;
 
     // 1. 刚结束的是宿主发起的 /compact 流水线轮
     const flow = this.compactFlows.get(id);
@@ -2224,6 +2316,12 @@ export class Manager {
         return;
       }
 
+      // 闲置预压缩的压缩回合：安静收尾（不改未读、排序，不通知委派方，不起标题），面板占用照常更新
+      if (flow.origin === 'idle' && flow.quiet !== false) {
+        this.changed(cwd);
+        if (!reset && runner.alive) void this.fetchContext(runner).catch(() => {});
+        return;
+      }
       if (this.handoffQuiet.delete(id)) {
         this.dots.viewed(id);
       } else {
@@ -2244,7 +2342,9 @@ export class Manager {
       const requested = req !== null || info?.compactRequestedInTurn === true;
       if (requested && !info?.interrupted) {
         const config = this.configs?.get(id) ?? runner.config ?? { model: 'sonnet', effort: 'medium' };
-        if (info?.compactedInTurn) {
+        if (idleTurn && info?.compactedInTurn) {
+          // 看门狗回合内 CLI 已自动压缩：不再发 /compact，也不续接，走下面的安静收尾
+        } else if (info?.compactedInTurn) {
           // 本轮内 CLI 已自动压缩：不再发第二次 /compact，按需重建后直接续接
           this.maybeResetRunner(id, runner, cwd, { skipRefresh: true });
           if (!runner.alive && this.runners.get(id) === runner) this.runners.delete(id);
@@ -2255,9 +2355,10 @@ export class Manager {
           }
           return;
         }
-        if (info?.ok !== false && req !== null && runner.alive) {
+        if (!(idleTurn && info?.compactedInTurn) && info?.ok !== false && req !== null && runner.alive) {
           const nextFlow: CompactFlow = {
-            origin: 'request',
+            origin: idleTurn ? 'idle' : 'request',
+            ...(idleTurn ? { quiet: idleTurn.quiet } : {}),
             startedAt: this.now(),
             cwd,
             config,
@@ -2277,19 +2378,24 @@ export class Manager {
       }
     }
 
-    // 3. 常规收尾
-    if (this.handoffQuiet.delete(id)) {
-      this.dots.viewed(id);
-    } else {
-      this.dots.turnFinished(id, this.hasSubscribers(id));
+    // 3. 常规收尾（看门狗回合保持安静：不改未读 / 排序，不通知委派方，不起标题）
+    const quietEnd = idleTurn?.quiet === true;
+    if (!quietEnd) {
+      if (this.handoffQuiet.delete(id)) {
+        this.dots.viewed(id);
+      } else {
+        this.dots.turnFinished(id, this.hasSubscribers(id));
+      }
+      this.pins?.touch(id);
     }
-    this.pins?.touch(id);
     this.changed(cwd);
-    this.notifyPeerTurnEnd(id, info);
+    if (!quietEnd) this.notifyPeerTurnEnd(id, info);
     if (this.isDraining(id)) return;
     const reset = this.maybeResetRunner(id, runner, cwd);
     if (!reset && runner.alive) void this.fetchContext(runner).catch(() => {});
-    if (!reset && runner.alive) void this.autoTitle.ensure(runner, cwd);
+    if (!quietEnd && !reset && runner.alive) void this.autoTitle.ensure(runner, cwd);
+    // 看门狗回合结束不再重排（本空闲期已检查过）；普通回合结束安排下一次检查
+    if (!reset && runner.alive && !this.isHolding(id) && !this.shuttingDown) this.idleWatch.schedule(id);
   }
 
   /** 解析指定会话应使用的工具 / 子代理快照 id */
@@ -3094,6 +3200,7 @@ export class Manager {
       tools: this.initTools.get(r.sessionId) ?? this.tools?.known?.() ?? null,
       slashCommands: this.initSlash.get(r.sessionId) ?? this.initSlashByCwd.get(r.cwd) ?? (init?.commandNames.length ? init.commandNames : null),
       compactWindow: this.compactWindow?.get() ?? null,
+      idleCompact: this.idleCompactSettings(),
       skillDescriptions: desc.skills,
       agentDescriptions: desc.agents,
       sessionToolLoad,
@@ -4063,6 +4170,8 @@ export class Manager {
   forgetSession(id: string): void {
     this.drafts.delete(id);
     this.advisors.delete(id);
+    this.idleWatch.forget(id);
+    this.idleTurns.delete(id);
     this.learnedToolTokens.delete(id);
     this.announced.delete(id);
     this.compactFlows.delete(id);
@@ -4618,6 +4727,8 @@ export class Manager {
     this.initSlash.delete(id);
     this.initTools.delete(id);
     this.advisors.delete(id);
+    this.idleWatch.forget(id);
+    this.idleTurns.delete(id);
     this.learnedToolTokens.delete(id);
     this.announced.delete(id);
     this.compactFlows.delete(id);
@@ -4861,6 +4972,8 @@ export class Manager {
     this.initSlashByCwd.clear();
     this.initTools.clear();
     this.advisors.clear();
+    this.idleWatch.forgetAll();
+    this.idleTurns.clear();
     this.learnedToolTokens.clear();
     this.announced.clear();
   }
@@ -4893,6 +5006,8 @@ export class Manager {
       this.initSlash.delete(id);
       this.initTools.delete(id);
       this.advisors.delete(id);
+      this.idleWatch.forget(id);
+      this.idleTurns.delete(id);
       this.learnedToolTokens.delete(id);
       this.announced.delete(id);
       this.compactFlows.delete(id);

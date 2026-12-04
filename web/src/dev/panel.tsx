@@ -400,6 +400,7 @@ export default function PanelDev() {
           onCompact={noop}
           compactDisabled={INITIAL.compactDisabled}
           onCompactWindow={(w) => setUsage((u) => (u ? { ...u, compactWindow: w } : u))}
+          onIdleCompact={(c) => setUsage((u) => (u ? { ...u, idleCompact: { ...(u.idleCompact ?? { enabled: true, minTokens: 50_000 }), ...c } } : u))}
           onSkillMode={(name, mode) =>
             setUsage((u) => (u ? { ...u, skills: u.skills?.map((s) => (s.name === name ? { ...s, mode } : s)) } : u))
           }

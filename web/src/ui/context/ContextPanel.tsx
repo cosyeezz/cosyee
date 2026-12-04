@@ -23,7 +23,7 @@ import { EvolveSection } from '../evolve/EvolveSection';
 import { VideoSection } from '../video/VideoSection';
 import { SpeechSection } from '../speech/SpeechSection';
 import { toolInfo } from './toolCatalog';
-import { isLockedTool } from '@cosyee/shared';
+import { IDLE_COMPACT_DEFAULT, IDLE_COMPACT_MIN_TOKENS_MAX, IDLE_COMPACT_MIN_TOKENS_MIN, isLockedTool } from '@cosyee/shared';
 import { COSYEE_TOOL_PREFIX, isCosyeeTool } from '../../core/reducer/util';
 import { useActivitySummary } from '../../core/activitySummary';
 import {
@@ -71,6 +71,8 @@ export interface ContextPanelProps {
   compactDisabled?: boolean;
   /** 设置自动压缩窗口（全局，token 数；null = 恢复默认）；不传则只显示不可改 */
   onCompactWindow?: (window: number | null) => void;
+  /** 修改闲置预压缩设置（全局）；不传则控件禁用 */
+  onIdleCompact?: (change: { enabled?: boolean; minTokens?: number }) => void;
   /** 收起面板；不传则不显示收起按钮 */
   onCollapse?: () => void;
   /** 压缩记录（SessionMeta.compactions）：花费图上画成虚线，并用于预估下一次请求 */
@@ -156,7 +158,7 @@ function categoryColor(name: string): string {
 const isFree = (name: string) => name.toLowerCase().includes('free');
 
 export function ContextPanel({
-  usage: liveUsage, loading, onRefresh, onCompact, onSkillMode, onSkillModes, onSkillRemove, onSkillReveal, onOpenSkill, onMcpToggle, mcpBusy = null, tools: liveTools, onToolToggle, onOpenTool, cache: liveCache, turns: liveTurns, toolStats = null, compactDisabled = false, onCompactWindow, onCollapse,
+  usage: liveUsage, loading, onRefresh, onCompact, onSkillMode, onSkillModes, onSkillRemove, onSkillReveal, onOpenSkill, onMcpToggle, mcpBusy = null, tools: liveTools, onToolToggle, onOpenTool, cache: liveCache, turns: liveTurns, toolStats = null, compactDisabled = false, onCompactWindow, onIdleCompact, onCollapse,
   compactions: liveCompactions, pricing = BUILTIN_PRICES, subCosts: liveSubCosts = null, sessionUsage: liveSessionUsage = null, cliCost: liveCliCost, model: liveModel, billing = 'api', onJumpTurn, onOpenSubagent, accounts, subagents, toolDraft, evolve, accountTrail,
 }: ContextPanelProps) {
   // 切换会话时新会话的上下文要晚到一点：这期间留着上一份（变淡），不闪成空态，也不从 0 重新滚一遍
@@ -681,6 +683,10 @@ export function ContextPanel({
 
       {/* 底部：自动压缩 */}
       <div className="cz-ctx__foot">
+        <IdleCompactRow
+          value={usage.idleCompact ?? IDLE_COMPACT_DEFAULT}
+          onChange={onIdleCompact}
+        />
         <CompactWindowRow
           until={usage.untilAutocompact}
           value={usage.compactWindow ?? null}
@@ -961,6 +967,108 @@ function CompactWindowRow({
         {onChange && <Icon name="pencil" size={12} />}
       </GhostButton>
     </SettingRow>
+  );
+}
+
+/** 与 shared 的 IDLE_COMPACT_MIN_TOKENS_MIN / MAX 一致（单位 k token） */
+const IDLE_MIN_K = IDLE_COMPACT_MIN_TOKENS_MIN / 1000;
+const IDLE_MAX_K = IDLE_COMPACT_MIN_TOKENS_MAX / 1000;
+
+/** 输入框内容 → token 数：接受「50」「50k」「1m」；空或不合法返回 undefined */
+export function parseIdleCompactTokens(text: string): number | undefined {
+  const t = text.trim().toLowerCase().replace(/,/g, '');
+  const m = /^(\d+(?:\.\d+)?)\s*(k|m)?$/.exec(t);
+  if (!m) return undefined;
+  const k = Number(m[1]) * (m[2] === 'm' ? 1000 : 1);
+  if (!Number.isFinite(k) || k < IDLE_MIN_K || k > IDLE_MAX_K) return undefined;
+  return Math.round(k * 1000);
+}
+
+const IDLE_COMPACT_TIP =
+  '会话停下约 50 分钟、提示缓存即将过期时，若上下文超过阈值，请模型判断原任务是否还会继续；会继续就整理要点（必要时写入文件）后压缩，之后再回复不必为整段上下文重付无缓存费用。仅对 1 小时缓存的会话生效，对所有会话生效。';
+
+/** 底部一行：闲置预压缩（阈值芯片点开就地编辑，单位 k token）+ 开关 */
+function IdleCompactRow({
+  value, onChange,
+}: {
+  value: { enabled: boolean; minTokens: number };
+  onChange?: (change: { enabled?: boolean; minTokens?: number }) => void;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [text, setText] = useState('');
+  const [invalid, setInvalid] = useState(false);
+  const inputRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (editing) inputRef.current?.select();
+  }, [editing]);
+
+  const commit = () => {
+    const n = parseIdleCompactTokens(text);
+    if (n === undefined) {
+      setInvalid(true);
+      return;
+    }
+    setEditing(false);
+    if (n !== value.minTokens) onChange?.({ minTokens: n });
+  };
+
+  return (
+    <div className="cz-ctx__idle">
+      <SettingRow className="cz-ctx__cw-row" labelClassName="cz-ctx__autocompact" label={<span title={IDLE_COMPACT_TIP}>闲置预压缩</span>}>
+        <span className="cz-ctx__idle-ctl">
+          {editing ? (
+            <span className="cz-ctx__cw-field">
+              <span className="cz-ctx__cw-unit">≥</span>
+              <input
+                ref={inputRef}
+                className={`cz-ctx__cw-input${invalid ? ' is-invalid' : ''}`}
+                aria-label="闲置预压缩阈值"
+                inputMode="numeric"
+                value={text}
+                aria-invalid={invalid || undefined}
+                onChange={(e) => {
+                  setText(e.target.value);
+                  setInvalid(false);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    commit();
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setEditing(false);
+                    setInvalid(false);
+                  }
+                }}
+              />
+              <span className="cz-ctx__cw-unit">k</span>
+            </span>
+          ) : (
+            <GhostButton
+              className="cz-ctx__link cz-ctx__idle-chip"
+              title={IDLE_COMPACT_TIP}
+              disabled={!onChange || !value.enabled}
+              onClick={() => {
+                setText(String(Math.round(value.minTokens / 1000)));
+                setInvalid(false);
+                setEditing(true);
+              }}
+            >
+              <span>≥ {Math.round(value.minTokens / 1000)}k</span>
+              {onChange && value.enabled && <Icon name="pencil" size={12} />}
+            </GhostButton>
+          )}
+          <Switch
+            on={value.enabled}
+            label="闲置预压缩"
+            title={IDLE_COMPACT_TIP}
+            disabled={!onChange}
+            onChange={() => onChange?.({ enabled: !value.enabled })}
+          />
+        </span>
+      </SettingRow>
+      {editing && invalid && <p className="cz-ctx__note is-error">{`需在 ${IDLE_MIN_K}–${IDLE_MAX_K}k 之间`}</p>}
+    </div>
   );
 }
 

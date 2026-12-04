@@ -44,6 +44,8 @@ export interface ContextExtra {
   slashCommands?: string[] | null;
   /** Cosyee 保存的自动压缩窗口（null = 不覆盖） */
   compactWindow?: number | null;
+  /** 闲置预压缩设置（全局） */
+  idleCompact?: { enabled: boolean; minTokens: number } | null;
   /** skill 名 → 描述原文（键为完整名或去掉插件前缀的名字） */
   skillDescriptions?: ReadonlyMap<string, string> | null;
   /** 智能体名 → 描述原文 */
@@ -538,6 +540,7 @@ export function toContextUsage(raw: Raw, at: number = Date.now(), extra: Context
     untilAutocompact,
     ...(raw.isAutoCompactEnabled !== false && typeof threshold === 'number' ? { autoCompactThreshold: threshold } : {}),
     compactWindow: extra.compactWindow ?? null,
+    ...(extra.idleCompact ? { idleCompact: { ...extra.idleCompact } } : {}),
     ...(liveDisabledList.length ? { liveDisabled: liveDisabledList } : {}),
     ...(extra.resetPending ? { resetPending: true } : {}),
     at,

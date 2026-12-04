@@ -1252,7 +1252,7 @@ export function MainApp() {
    * 会话流里没显示的本地命令轮（/compact、/model 等）也不列出
    */
   const rewindTargets = useMemo(
-    () => shownTurns.filter((t) => t.userId && !t.steer && !t.local && t.note !== 'continue').map((t) => ({ id: t.userId!, text: t.userText })),
+    () => shownTurns.filter((t) => t.userId && !t.steer && !t.local && !t.note).map((t) => ({ id: t.userId!, text: t.userText })),
     [shownTurns],
   );
   /** 进行中的 rewind 请求 id，用来对应 rewind.result */
@@ -1943,6 +1943,22 @@ export function MainApp() {
         flash(`设置压缩窗口失败：${errText(e)}`);
         refreshContext({ background: true });
       });
+  }, [sel, patch, flash, refreshContext]);
+
+  // 闲置预压缩（全局）：乐观更新显示值，失败时提示并后台刷新
+  const setIdleCompact = useCallback((change: { enabled?: boolean; minTokens?: number }) => {
+    const id = sel?.id;
+    if (id) {
+      patch((v) => {
+        if (v.id !== id || !v.context) return;
+        const cur = v.context.idleCompact ?? { enabled: true, minTokens: 50_000 };
+        v.context = { ...v.context, idleCompact: { ...cur, ...change } };
+      });
+    }
+    api.setIdleCompact(change).catch((e) => {
+      flash(`设置闲置预压缩失败：${errText(e)}`);
+      refreshContext({ background: true });
+    });
   }, [sel, patch, flash, refreshContext]);
 
   const compact = useCallback(() => {
@@ -2825,6 +2841,7 @@ export function MainApp() {
               onRefresh={onRefreshContext}
               onCompact={compact}
               onCompactWindow={setCompactWindow}
+              onIdleCompact={setIdleCompact}
               compactDisabled={!sel || isDraft(sel) || running}
               onCollapse={narrow ? closeDrawer : () => setCtxCollapsed(true)}
               onSkillMode={setSkillMode}

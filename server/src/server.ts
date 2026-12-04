@@ -6,6 +6,7 @@ import net from 'node:net';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { sanitizeIdleCompact } from '@cosyee/shared';
 import { isDelegateBackendId, KIROCLI_NOT_INSTALLED, type ClientMsg, type DelegateAccountGroup, type DelegateBackendId, type PriceTable, type ServerMsg, type SubagentAccountOption, type UsageInfo } from '@cosyee/shared';
 import { WebSocket, WebSocketServer } from 'ws';
 import { AccountProvider } from './account.js';
@@ -865,6 +866,13 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       get: () => store.state.subagents,
       set: (c) => {
         store.state.subagents = structuredClone(c);
+        store.save();
+      },
+    },
+    idleCompact: {
+      get: () => sanitizeIdleCompact(store.state.idleCompact),
+      set: (s) => {
+        store.state.idleCompact = s;
         store.save();
       },
     },

@@ -28,6 +28,7 @@ import { gitBranch } from './git.js';
 import { baseClaudeHome, isSafeId, normalizeDir, pathKey } from './paths.js';
 import { readSkillContent } from './skillsDisk.js';
 import { checkSketch, sketchToSvg } from '@cosyee/shared/sketch';
+import { IDLE_COMPACT_MIN_TOKENS_MAX, IDLE_COMPACT_MIN_TOKENS_MIN, sanitizeIdleCompactTokens } from '@cosyee/shared';
 import { SkillConflictError } from './skillDetail.js';
 import { setDelegateTuning } from './delegate/tuning.js';
 import { delegateTuningView } from './delegate/tuningView.js';
@@ -2450,6 +2451,23 @@ export function createHandler(deps: HttpDeps) {
       if (body.window !== null && w === null) throw new HttpError(400, `窗口需在 ${COMPACT_WINDOW_MIN}–${COMPACT_WINDOW_MAX} token 之间`);
       const window = await deps.manager.setCompactWindow(w);
       return sendJson(res, 200, { ok: true, window });
+    }
+
+    // 闲置预压缩设置（全局）：会话停下约 50 分钟、缓存即将过期时，上下文超过阈值就请模型判断是否预先压缩
+    if (method === 'POST' && p === '/api/idle-compact') {
+      const body = await readJson(req);
+      const patch: { enabled?: boolean; minTokens?: number } = {};
+      if (body.enabled !== undefined) {
+        if (typeof body.enabled !== 'boolean') throw new HttpError(400, 'enabled 需为布尔值');
+        patch.enabled = body.enabled;
+      }
+      if (body.minTokens !== undefined) {
+        const n = sanitizeIdleCompactTokens(body.minTokens);
+        if (n === null) throw new HttpError(400, `阈值需在 ${IDLE_COMPACT_MIN_TOKENS_MIN}–${IDLE_COMPACT_MIN_TOKENS_MAX} token 之间`);
+        patch.minTokens = n;
+      }
+      const settings = deps.manager.setIdleCompact(patch);
+      return sendJson(res, 200, { ok: true, settings });
     }
 
     // 探测完某个后端的启动成本后记下它现在的 CLI 版本（版本变了时面板提醒重新探测）

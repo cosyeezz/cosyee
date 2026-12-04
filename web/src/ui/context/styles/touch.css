@@ -13,6 +13,7 @@
   .cz-ctx__switch.is-on:active:not(:disabled) .cz-ctx__knob { transform: translateX(14px) scale(1.18, 1); }
   .cz-ctx__link { min-height: 36px; padding-inline: var(--sp-3); }
   .cz-ctx__cw-chip,
+  .cz-ctx__idle-chip,
   .cz-ctx__cw-acts .cz-ctx__link { min-height: 36px; }
   /* 16px：iOS 聚焦输入框时不自动放大页面 */
   .cz-ctx__cw-input { height: 36px; font-size: 16px; flex-basis: 76px; }

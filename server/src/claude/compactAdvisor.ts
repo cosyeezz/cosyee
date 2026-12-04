@@ -135,6 +135,11 @@ export class CompactAdvisor {
     return this._used;
   }
 
+  /** 最近一次 assistant 消息的时间（毫秒，0 = 尚无） */
+  get lastAssistantAt(): number {
+    return this.lastAt;
+  }
+
   get ttlMs(): number {
     return this._ttlMs;
   }

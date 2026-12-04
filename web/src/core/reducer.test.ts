@@ -1089,6 +1089,18 @@ describe('动态压缩与续接事件（Part C）', () => {
     expect(s2.turns[0]).toMatchObject({ local: true, status: 'understanding', statusText: '发送前先压缩上下文' });
   });
 
+  it('cosyee_user origin=idle-check 以及历史回放中以看门狗开头的消息标为 note=idle-check', () => {
+    const text = '【缓存即将过期】会话已空闲约 50 分钟';
+    const live = applyEvents(initState(), [{ type: 'cosyee_user', text, at: 1000, origin: 'idle-check', source: 'system' }], 1000);
+    expect(live.turns[0]).toMatchObject({ note: 'idle-check', userText: text });
+    expect(live.turns[0]!.local).toBeUndefined();
+    const hist = fromHistory([
+      { type: 'user', timestamp: '2026-11-30T10:00:00.000Z', sessionId: 'S', message: { role: 'user', content: text } },
+      { type: 'assistant', timestamp: '2026-11-30T10:00:02.000Z', message: { id: 'm1', role: 'assistant', content: [{ type: 'text', text: '无需压缩' }] } },
+    ]);
+    expect(hist.turns[0]).toMatchObject({ note: 'idle-check' });
+  });
+
   it('cosyee_user origin=continue 以及历史回放中等于 AUTO_CONTINUE_TEXT 的消息标为 note=continue', () => {
     const autoText = 'The conversation was compacted at your request. Continue the task from the summary.';
     const live = applyEvents(

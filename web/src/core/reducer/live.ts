@@ -430,7 +430,7 @@ export function applyLive(s: ConvState, e: unknown, now: number): ConvState {
   switch (e.type) {
     case 'cosyee_user': {
       const origin =
-        e.origin === 'compact-request' || e.origin === 'compact-presend' || e.origin === 'continue'
+        e.origin === 'compact-request' || e.origin === 'compact-presend' || e.origin === 'continue' || e.origin === 'idle-check'
           ? e.origin
           : undefined;
       return startTurn(s, str(e.text), typeof e.at === 'number' ? e.at : now, {

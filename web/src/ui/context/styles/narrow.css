@@ -2,7 +2,7 @@
 @container cz-ctx (max-width: 289.9px) {
   .cz-ctx__list--cats .cz-ctx__item { gap: 6px; }
   .cz-ctx__list--cats :is(.cz-ctx__item-tokens, .cz-ctx__item-pct) { min-width: 40px; font-size: var(--fs-xs); }
-  .cz-ctx__cw-chip svg { display: none; }
+  .cz-ctx__cw-chip svg, .cz-ctx__idle-chip svg { display: none; }
 }
 /* 极窄面板（240px） */
 @container cz-ctx (max-width: 259.9px) {

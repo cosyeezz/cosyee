@@ -102,7 +102,7 @@ process.stdin.on('data', (d) => {
       continue;
     }
 
-    if (text === 'TRIGGER_REQUEST_COMPACT' || text === 'TRIGGER_AUTO_COMPACT') {
+    if (text === 'TRIGGER_REQUEST_COMPACT' || text === 'TRIGGER_AUTO_COMPACT' || text.startsWith('【缓存即将过期】')) {
       if (text === 'TRIGGER_AUTO_COMPACT') process.env.FAKE_AUTO_COMPACT = '1';
       else process.env.FAKE_AUTO_COMPACT = '0';
       const tuId = 'tu_rc_' + (++mcpSeq);
@@ -290,6 +290,34 @@ describe('动态压缩流水线（Step 6）', () => {
       { text: AUTO_CONTINUE_TEXT, origin: 'continue' },
     ]);
   }, 15_000);
+
+  it('idle flow：看门狗消息让模型请求压缩后发 /compact <focus>，压缩完成后不发续接消息', async () => {
+    const env = (active = setup());
+    const sid = randomUUID();
+
+    env.manager.handle(env.client, { t: 'send', sessionId: sid, cwd: env.cwd, isNew: true, text: 'hello', config: CFG, id: randomUUID() });
+    await vi.waitFor(() => expect(env.userLogs().map((u) => u.text)).toEqual(['hello']), { timeout: 10_000 });
+    await vi.waitFor(() => expect((env.manager as unknown as { runners: Map<string, Runner> }).runners.get(sid)?.status).toBe('idle'), { timeout: 10_000 });
+
+    (env.manager as unknown as { fireIdleCheck(id: string): void }).fireIdleCheck(sid);
+
+    await vi.waitFor(() => {
+      const texts = env.userLogs().map((u) => u.text);
+      expect(texts.length).toBe(3);
+      expect(texts[0]).toBe('hello');
+      expect(texts[1]).toContain('【缓存即将过期】');
+      expect(texts[2]).toBe('/compact keep plan\nnext: step B');
+    }, { timeout: 10_000 });
+    // 留出时间确认没有续接消息
+    await new Promise((r) => setTimeout(r, 800));
+    expect(env.userLogs().map((u) => u.text)).not.toContain(AUTO_CONTINUE_TEXT);
+    expect(env.userLogs().length).toBe(3);
+
+    const evs = userEvents(env.msgs, sid);
+    expect(evs.map((e) => e.origin)).toEqual([undefined, 'idle-check', 'compact-request']);
+    expect(evs[1]!.source).toBe('system');
+    expect((env.manager as unknown as { compactFlows: Map<string, unknown> }).compactFlows.size).toBe(0);
+  }, 20_000);
 
   it('auto-compact satisfied：同轮内 CLI 自动压缩后不再发第二次 /compact，直接发续接消息', async () => {
     const env = (active = setup());
