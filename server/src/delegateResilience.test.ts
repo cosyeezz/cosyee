@@ -83,6 +83,7 @@ describe('failure.ts 失败分类', () => {
     expect(classifyFailure({ backend: 'claude', message: 'API Error: 401 Unauthorized', now: T0 }).kind).toBe('auth');
     expect(classifyFailure({ backend: 'claude', message: 'Not logged in · Please run /login', now: T0 }).kind).toBe('auth');
     expect(classifyFailure({ backend: 'agy', message: '账号已移除', now: T0 }).kind).toBe('auth');
+    expect(classifyFailure({ backend: 'agy', message: '⚠ Verification Required', now: T0 }).kind).toBe('auth');
     expect(classifyFailure({ backend: 'claude', message: 'Kiro 账号的请求被 kiro.rs 拒绝（401）：可能是登录已失效、额度已用完，或凭据被禁用', now: T0 }).kind).toBe('auth');
 
     // rate_limit（含 resetsAt 解析）
@@ -230,6 +231,27 @@ describe('DelegateJobs 重试、换账号迁移与兜底', () => {
     expect(fake.forgotten).toEqual([{ accountId: 'acc2', sessionId: 'sess-1' }]);
     // DelegateIdRecord 已更新为 acc2 与 group
     expect(ids.get(cidOf(r))).toMatchObject({ backend: 'claude', group: 'claude', accountId: 'acc2', sessionId: 'sess-1' });
+  });
+
+  it('agy 回答只有「⚠ Verification Required」：按认证失效处理并换下一个账号，不当作完成交回', async () => {
+    const fake = fakeBackend('agy', async (o) => {
+      const acc = o.accountId ?? o.routeAccountId ?? 'acc1';
+      if (acc === 'acc1') {
+        o.onSession?.('sess-v', 'acc1');
+        o.onUpdate?.({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '⚠ Verification Required' } });
+        return { stopReason: 'end_turn', response: '⚠ Verification Required', sessionId: 'sess-v', accountId: acc, toolCalls: 0 };
+      }
+      return { stopReason: 'end_turn', response: 'acc2 完成', sessionId: o.sessionId ?? 'sess-2', accountId: acc, toolCalls: 0 };
+    });
+
+    const { jobs, ctx } = harness(fake.backend, { accounts: ['acc1', 'acc2'], group: 'agy' });
+    const r = await jobs.callTool('delegate', { agent: 'general-purpose', description: 'v', prompt: '原任务', run_in_background: false }, ctx(), 'tu-verify', new AbortController().signal);
+    expect(r.isError).toBeUndefined();
+    expect(fake.runs).toHaveLength(2);
+    expect(fake.runs[1]!.accountId ?? fake.runs[1]!.routeAccountId).toBe('acc2');
+    expect(textOf(r)).toContain('acc2 完成');
+    expect(textOf(r)).toContain('账号 acc1 认证失效');
+    expect(textOf(r)).not.toMatch(/^⚠ Verification Required/);
   });
 
   it('quota 立即换账号（不重试同账号）并调用迁移，DelegateIdRecord 与 fallbackNote 已更新', async () => {

@@ -30,6 +30,8 @@ const ERROR_START_RE = new RegExp(
       String.raw`(?:unauthori[sz]ed|not logged in|authentication(?:_error| (?:failed|error|fails))|(?:invalid (?:x-)?api[-_ ]?key|incorrect api key)(?: provided)?)${END}`,
       String.raw`(?:your )?(?:api key|(?:access|oauth|auth|authentication) token) (?:is |has )?(?:expired|invalid|been revoked|revoked)${END}`,
       String.raw`please (?:run /login|(?:log|sign) ?in (?:again|to continue))`,
+      // Antigravity 账号要人工验证时整条回答只有「⚠ Verification Required」
+      String.raw`(?:account |identity )?verification required${END}`,
       String.raw`(?:错误|请求失败|调用失败)\s*[:：]`,
       String.raw`(?:认证失败|鉴权失败|未登录|请先登录|登录(?:状态|凭据)?已(?:过期|失效)|(?:账户|账号)?余额不足)${END}`,
       String.raw`(?:[^\n。，]{0,40}账号[^\n。，]{0,40}?)?(?:额度|配额)(?:已用完|已用尽|不足)${END}`,
@@ -41,7 +43,7 @@ const ERROR_START_RE = new RegExp(
 const RATE_LIMIT_RE = /\b429\b|too many requests|rate[_ ]?limit(?: ?(?:reached|exceeded|error)|_error|_exceeded|ed)/i;
 
 const AUTH_RE =
-  /\b(?:401|403)\b[^\n]{0,200}?(?:unauthori[sz]ed|forbidden|authentication|invalid|expired)|^(?:http\s*)?401\b|unauthori[sz]ed|authentication[_ ](?:error|failed|fails)|failed to authenticate|invalid (?:x-)?api[-_ ]?key|incorrect api key|(?:api key|(?:access|oauth|auth|authentication) token) (?:is |has )?(?:expired|invalid|been revoked|revoked)|not logged in|please (?:run \/login|(?:log|sign) ?in)|认证失败|鉴权失败|未登录|请先登录|登录(?:状态|凭据)?已(?:过期|失效)/i;
+  /\b(?:401|403)\b[^\n]{0,200}?(?:unauthori[sz]ed|forbidden|authentication|invalid|expired)|^(?:http\s*)?401\b|unauthori[sz]ed|authentication[_ ](?:error|failed|fails)|failed to authenticate|invalid (?:x-)?api[-_ ]?key|incorrect api key|(?:api key|(?:access|oauth|auth|authentication) token) (?:is |has )?(?:expired|invalid|been revoked|revoked)|not logged in|verification required|please (?:run \/login|(?:log|sign) ?in)|认证失败|鉴权失败|未登录|请先登录|登录(?:状态|凭据)?已(?:过期|失效)/i;
 
 /** 回答看起来就是一条额度 / 限流 / 鉴权报错 */
 export function isErrorReply(backend: string, reply: string, model: string | null, now: number): boolean {

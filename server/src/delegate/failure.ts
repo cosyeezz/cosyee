@@ -48,6 +48,7 @@ const AUTH_RE = new RegExp(
     String.raw`incorrect api key`,
     String.raw`(?:api key|(?:access|oauth|auth|authentication|refresh) token) (?:is |has )?(?:expired|invalid|been revoked|revoked)`,
     String.raw`not logged in`,
+    String.raw`verification required|verify your (?:account|identity)`,
     String.raw`please (?:run /login|(?:log|sign) ?in)`,
     String.raw`no available credentials`,
     String.raw`credential(?:s)? (?:expired|invalid|disabled|missing)`,
