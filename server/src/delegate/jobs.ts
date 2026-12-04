@@ -3382,6 +3382,7 @@ export class DelegateJobs {
   /**
    * 孤儿进程检测：结束时先对独占进程取一次子孙快照，10 秒后再取快照；
    * 第一次工具调用之后才启动、pid 与 cmd 均相同且仍存活的（排除后端进程本身）上报给 onOrphans，不自动杀进程。
+   * 后端进程仍存活时，还挂在它进程树下的不报（池化 CLI 的常驻子进程，回收时随进程树一起杀）。
    */
   private scheduleOrphanCheck(job: Job, gen: Gen, pid: number): void {
     if (!this.o.onOrphans || this.disposed || this.closing) return;
@@ -3393,8 +3394,14 @@ export class DelegateJobs {
     const delayMs = this.orphanCheckDelayMs;
     void (async () => {
       let before: ProcessInfo[];
+      let rootCmd: string | undefined;
       try {
-        before = listDesc ? await listDesc(pid) : collectDescendants(pid, await listProcs());
+        if (listDesc) before = await listDesc(pid);
+        else {
+          const all = await listProcs();
+          rootCmd = all.find((p) => p.pid === pid)?.cmd;
+          before = collectDescendants(pid, all);
+        }
       } catch {
         return;
       }
@@ -3415,9 +3422,16 @@ export class DelegateJobs {
           }
           if (this.disposed) return;
           const afterByPid = new Map(after.map((p) => [p.pid, p]));
+          // 后端进程还活着（池化复用的 CLI）时，仍挂在它进程树下的是它自己的常驻辅助进程或在跑的工具
+          // （如 CodeBuddy 的 sandbox-center.exe、工具 bash），随 CLI 回收一起杀，不算孤儿；只报已脱离进程树的
+          const rootNow = rootCmd === undefined ? undefined : afterByPid.get(pid);
+          const attached =
+            !listDesc && rootNow !== undefined && rootNow.cmd === rootCmd
+              ? new Set(collectDescendants(pid, after).map((p) => p.pid))
+              : null;
           const survived = before.filter((b) => {
             const cur = afterByPid.get(b.pid);
-            return cur !== undefined && cur.cmd === b.cmd;
+            return cur !== undefined && cur.cmd === b.cmd && !attached?.has(b.pid);
           });
           if (!survived.length) return;
           try {

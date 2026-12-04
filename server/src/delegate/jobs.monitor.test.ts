@@ -595,6 +595,55 @@ describe('DelegateJobs 监控埋点与孤儿检测', () => {
     });
   });
 
+  it('孤儿检测：后端进程仍存活时，还挂在它进程树下的子进程不报；后端已退出时残留的照报', async () => {
+    vi.useFakeTimers();
+    const late = Date.now() + 3_600_000;
+    const run = async (snap2: ProcessInfo[], tu: string) => {
+      const reported: OrphanProcess[] = [];
+      let started!: () => void;
+      const toolStarted = new Promise<void>((r) => (started = r));
+      const backend = makeBackend(async (o) => {
+        o.onPid?.(3000);
+        o.onUpdate?.({ sessionUpdate: 'tool_call', toolCallId: 't1', name: 'Bash', status: 'in_progress', rawInput: { command: 'npm test' } });
+        started();
+        await new Promise<void>((_, rej) => o.signal.addEventListener('abort', () => rej(new Error('已取消')), { once: true }));
+        return { stopReason: 'end_turn', response: '', sessionId: 'bs-6', toolCalls: 0 };
+      });
+      const snap1: ProcessInfo[] = [
+        { pid: 3000, ppid: 1, cmd: 'codebuddy --acp', startedAt: Date.now() - 3_600_000 },
+        { pid: 3001, ppid: 3000, cmd: 'sandbox-center.exe --app_home x', startedAt: late },
+        { pid: 3002, ppid: 3000, cmd: 'bash.exe -c npm test', startedAt: late },
+      ];
+      let snapCall = 0;
+      const jobs = mkJobs({
+        orphanCheckDelayMs: 10_000,
+        listProcesses: async () => (snapCall++ === 0 ? snap1 : snap2),
+        onOrphans: (o) => reported.push(o),
+      });
+      await jobs.callTool('delegate', { agent: 'verify', description: 'bg', prompt: 'p', run_in_background: true }, makeCtx(backend), tu, new AbortController().signal);
+      await toolStarted;
+      jobs.stopByToolUse(tu);
+      await vi.advanceTimersByTimeAsync(1);
+      now += 10_000;
+      await vi.advanceTimersByTimeAsync(10_000);
+      return reported;
+    };
+
+    // 池化 CLI 还活着：sandbox-center / 工具 bash 仍是它的子进程 → 不报
+    expect(await run([
+      { pid: 3000, ppid: 1, cmd: 'codebuddy --acp' },
+      { pid: 3001, ppid: 3000, cmd: 'sandbox-center.exe --app_home x' },
+      { pid: 3002, ppid: 3000, cmd: 'bash.exe -c npm test' },
+    ], 'tu-alive')).toEqual([]);
+
+    // CLI 已退出（Windows 上子进程 ppid 仍指向已死的 pid）→ 照报
+    const dead = await run([
+      { pid: 3001, ppid: 3000, cmd: 'sandbox-center.exe --app_home x' },
+    ], 'tu-dead');
+    expect(dead).toHaveLength(1);
+    expect(dead[0]!.procs).toEqual([{ pid: 3001, ppid: 3000, cmd: 'sandbox-center.exe --app_home x' }]);
+  });
+
   it('孤儿检测：正常 done 且无 cancelled/backgrounded 不检查；池化后端非独占进程跳过检查', async () => {
     vi.useFakeTimers();
     const listProcs = vi.fn(async (): Promise<ProcessInfo[]> => [
