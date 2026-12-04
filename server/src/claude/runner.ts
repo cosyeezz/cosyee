@@ -378,13 +378,14 @@ export const PATH_PROMPT =
 /**
  * 计划模式切换指引（仅在 EnterPlanMode 未被停用时追加到系统提示词，不含品牌名）：
  * 修复类请求直接排查并修复；讨论或开放性问题用普通文字给出判断与推荐，避免每轮结尾都提问；
- * 与用户讨论清楚方向后才调用 EnterPlanMode（自己查完、用户还没看到发现和思路时不调），由宿主弹出确认卡交给用户决定。
+ * 计划模式里没有向用户提问的工具，进去只能直接出方案，所以不要为了确认而进；先用文字和用户沟通清楚，
+ * 方向清楚后直接调用 EnterPlanMode，由宿主弹出确认卡交给用户决定。
  */
 export const MODE_PROMPT =
   'For fix requests (bugs, errors, test failures, or unexpected behavior), investigate the root cause and fix directly without entering plan mode. ' +
   'For discussions, open-ended questions, or design trade-offs, discuss in plain text with your assessment and recommendation, and do not end every turn by asking the user questions or requesting confirmation; ' +
-  'call EnterPlanMode only after the direction has been discussed with the user and is clear — never right after your own investigation, before the user has seen your findings and approach. ' +
-  'Once it is clear, call it directly; the user will receive a confirmation card to decide whether to enter plan mode.';
+  'plan mode has no tool for asking the user questions — once in it you can only draft and submit the plan, so do not enter it to clarify things; ' +
+  'settle open questions with the user in plain text first, and once the direction is clear, call EnterPlanMode directly — the user will receive a confirmation card to decide whether to enter plan mode.';
 
 /** flag settings 的 permissions.deny 里是否整条停用了某个工具（不含 Agent(x) 这类带参数的规则） */
 export function isDenied(settings: Record<string, unknown>, tool: string): boolean {
