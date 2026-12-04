@@ -13,6 +13,7 @@ import type { GitRunner } from './context.js';
 import {
   type DelegateCtx,
   DelegateJobs,
+  type DelegateJobResultInfo,
   type DelegateJobsOptions,
   type DelegateLongRunInfo,
   type DelegateProgressNotice,
@@ -302,6 +303,61 @@ describe('DelegateJobs 监控埋点与孤儿检测', () => {
       status: 'backgrounded',
     });
     expect(signals).toEqual([]);
+  });
+
+  it('onJobResult：任务结束回调带上状态、回答与只读标记；出错带 error；用户停止不回调', async () => {
+    const results: { info: DelegateJobResultInfo; agent: string }[] = [];
+    const onJobResult = (info: DelegateJobResultInfo, agent: string): void => {
+      results.push({ info, agent });
+    };
+
+    const ok = mkJobs({ onJobResult });
+    await ok.callTool(
+      'delegate',
+      { agent: 'research', description: 'look', prompt: 'find it', run_in_background: false },
+      makeCtx(makeBackend(async () => ({ stopReason: 'end_turn', response: '结论\n## 问题反馈\n- 说明不对', sessionId: 'bs', toolCalls: 0 }))),
+      'tu-ok',
+      new AbortController().signal,
+    );
+    expect(results).toHaveLength(1);
+    expect(results[0]).toMatchObject({ agent: 'research', info: { state: 'done', readOnly: true, jobId: 'tu-ok', cwd: '/work' } });
+    expect(results[0]!.info.response).toContain('## 问题反馈');
+
+    const bad = mkJobs({ onJobResult });
+    await bad.callTool(
+      'delegate',
+      { agent: 'implement', description: 'fix', prompt: 'fix it', run_in_background: false },
+      makeCtx(
+        makeBackend(async () => {
+          throw new Error('invalid_request_error: prompt is malformed');
+        }),
+      ),
+      'tu-bad',
+      new AbortController().signal,
+    );
+    expect(results).toHaveLength(2);
+    expect(results[1]).toMatchObject({ agent: 'implement', info: { state: 'error', readOnly: false } });
+    expect(results[1]!.info.error).toContain('malformed');
+
+    let release!: () => void;
+    const hang = mkJobs({ onJobResult });
+    await hang.callTool(
+      'delegate',
+      { agent: 'research', description: 'slow', prompt: 'wait', run_in_background: true },
+      makeCtx(
+        makeBackend(async () => {
+          await new Promise<void>((r) => (release = r));
+          return { stopReason: 'end_turn', response: 'late', sessionId: 'bs', toolCalls: 0 };
+        }),
+      ),
+      'tu-user',
+      new AbortController().signal,
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    expect(hang.stopByToolUse('tu-user')).toBe(true);
+    release?.();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(results).toHaveLength(2);
   });
 
   it('stopJob 先把未结束的调用标为 cancelled，再写一次 JobRecord（即使后端稍后才返回也不重复写）', async () => {

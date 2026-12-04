@@ -377,7 +377,7 @@ describe('toContextUsage', () => {
     expect(co.tools[0]!.description).toMatch(/^Launch a delegate agent[\s\S]*input_schema: \{/);
   });
 
-  it('mcpServers / 分类明细：cosyee 的 report_issue 补上定义并按延迟加载归入 System tools (deferred)', () => {
+  it('mcpServers / 分类明细：cosyee 的 delegate_agents 补上定义并按延迟加载归入 System tools (deferred)', () => {
     const u = toContextUsage(
       {
         maxTokens: 10_000,
@@ -389,28 +389,28 @@ describe('toContextUsage', () => {
           { name: 'System tools (deferred)', tokens: 600, kind: 'deferred' },
         ],
         mcpTools: [
-          { name: 'mcp__cosyee__report_issue', serverName: 'cosyee', tokens: 260, isLoaded: false },
+          { name: 'mcp__cosyee__delegate_agents', serverName: 'cosyee', tokens: 260, isLoaded: false },
         ],
       },
       1,
       {
-        tools: ['Bash', 'mcp__cosyee__report_issue'],
+        tools: ['Bash', 'mcp__cosyee__delegate_agents'],
         mcpStatus: {
-          mcpServers: [{ name: 'cosyee', status: 'connected', tools: [{ name: 'report_issue' }] }],
+          mcpServers: [{ name: 'cosyee', status: 'connected', tools: [{ name: 'delegate_agents' }] }],
         },
       },
     );
     const co = u.mcpServers.find((s) => s.name === 'cosyee')!;
-    const rep = co.tools.find((t) => t.name === 'report_issue')!;
+    const rep = co.tools.find((t) => t.name === 'delegate_agents')!;
     expect(rep.tokens).toBe(260);
-    expect(rep.description).toMatch(/^Record a recurring or severe issue[\s\S]*input_schema: \{/);
+    expect(rep.description).toMatch(/^List the agents delegate can run[\s\S]*input_schema: \{/);
     expect(u.deferred).toEqual([
       { name: 'MCP tools (deferred)', tokens: 140 },
       { name: 'System tools (deferred)', tokens: 860 },
     ]);
-    expect(u.toolLoad?.mcp__cosyee__report_issue).toEqual({ load: 'deferred', source: 'session' });
-    expect(u.toolTokens?.find((t) => t.name === 'mcp__cosyee__report_issue')).toEqual({
-      name: 'mcp__cosyee__report_issue',
+    expect(u.toolLoad?.mcp__cosyee__delegate_agents).toEqual({ load: 'deferred', source: 'session' });
+    expect(u.toolTokens?.find((t) => t.name === 'mcp__cosyee__delegate_agents')).toEqual({
+      name: 'mcp__cosyee__delegate_agents',
       tokens: 260,
       deferred: true,
     });

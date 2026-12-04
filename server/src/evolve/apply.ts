@@ -37,7 +37,6 @@ import { markCurated } from './memoryScan.js';
 import { listWorkspaceSummaries, resolveEvolveFile, type ResolvedFile } from './roots.js';
 import {
   OWN_TOOL_NAMES,
-  REPORT_ISSUE_TOOL,
   isBuiltinTarget,
   targetFiles,
   targetOfFile,
@@ -157,7 +156,6 @@ function ownToolBaseDefs(): Record<string, { def: ToolDef; placeholders?: string
     delegate_result: { def: DELEGATE_RESULT_TOOL as unknown as ToolDef },
     delegate_agents: { def: DELEGATE_AGENTS_TOOL as unknown as ToolDef },
     request_compaction: { def: REQUEST_COMPACTION_TOOL as unknown as ToolDef },
-    report_issue: { def: REPORT_ISSUE_TOOL },
   };
 }
 

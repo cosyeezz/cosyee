@@ -840,3 +840,78 @@ describe('HTTP 路由与鉴权', () => {
     }
   });
 });
+
+describe('EvolveService 子代理质量信号（reportJobResult）', () => {
+  const base = {
+    sessionId: 's1',
+    jobId: 'j1',
+    backend: 'codex',
+    state: 'done' as const,
+    files: [] as string[],
+    response: '完成',
+    cwd: '',
+    readOnly: false,
+    at: 1_700_000_000_000,
+  };
+
+  it('只读子代理改了文件记为严重越界；出错记 job_error，额度/限流/取消类不记；非内置子代理不记', () => {
+    service.reportJobResult({ ...base, agent: 'research', readOnly: true, files: ['a.ts', 'b.ts'] });
+    service.reportJobResult({ ...base, agent: 'implement', state: 'error', error: 'invalid_request_error: prompt is malformed' });
+    service.reportJobResult({ ...base, agent: 'implement', state: 'error', error: 'Error: 429 Too Many Requests' });
+    service.reportJobResult({ ...base, agent: 'implement', state: 'error', error: 'cancelled by user' });
+    service.reportJobResult({ ...base, agent: 'custom-x', readOnly: true, files: ['a.ts'], state: 'error', error: 'boom' });
+    const list = service.issues.list();
+    expect(list).toHaveLength(2);
+    expect(list.find((i) => i.kind === 'out_of_scope')).toMatchObject({
+      target: 'agent:research',
+      severe: true,
+      title: '只读子代理改了文件',
+      source: 'job',
+    });
+    expect(list.find((i) => i.kind === 'out_of_scope')!.evidence[0]).toMatchObject({ sessionId: 's1', jobId: 'j1' });
+    expect(list.find((i) => i.kind === 'job_error')).toMatchObject({ target: 'agent:implement', source: 'job' });
+    expect(list.find((i) => i.kind === 'job_error')!.title).toContain('任务出错');
+  });
+
+  it('问题反馈段：内置对象按原对象记，非内置或省略对象归到执行的子代理；开关关闭时不记', () => {
+    const response = [
+      '结论',
+      '## 问题反馈',
+      '- [skill:cosyee:browser] 说明里的 open 参数不存在',
+      '- [some-third-party] 工具挡路',
+      '- 指令要求的文件不存在',
+    ].join('\n');
+    service.reportJobResult({ ...base, agent: 'research', response });
+    const list = service.issues.list();
+    expect(list.map((i) => [i.target, i.kind, i.title])).toEqual(
+      expect.arrayContaining([
+        ['skill:cosyee:browser', 'other', '说明里的 open 参数不存在'],
+        ['agent:research', 'other', '工具挡路'],
+        ['agent:research', 'other', '指令要求的文件不存在'],
+      ]),
+    );
+    expect(list.every((i) => i.source === 'job')).toBe(true);
+
+    service.setEnabled(false);
+    service.reportJobResult({ ...base, agent: 'research', response: '## 问题反馈\n- 新问题' });
+    service.setEnabled(true);
+    expect(service.issues.list().some((i) => i.title === '新问题')).toBe(false);
+  });
+
+  it('知识库不符段归到任务 cwd 所在工作区的 hello 对象；工作区未登记时不记', () => {
+    const ws = path.join(tmp, 'ws-hello');
+    fs.mkdirSync(ws, { recursive: true });
+    const response = '## 知识库不符\n- a.md 写的入口已改名\n';
+    service.reportJobResult({ ...base, agent: 'research', cwd: ws, response });
+    expect(service.issues.list()).toEqual([]);
+    setWorkspaceSource(() => [{ path: ws, name: 'ws-hello' }]);
+    try {
+      service.reportJobResult({ ...base, agent: 'research', cwd: ws, response });
+      expect(service.issues.list()).toMatchObject([
+        { target: `hello:${encodeCwd(ws)}`, kind: 'doc_mismatch', title: '知识库与代码不符: a.md 写的入口已改名', source: 'job' },
+      ]);
+    } finally {
+      setWorkspaceSource(null);
+    }
+  });
+});

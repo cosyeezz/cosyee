@@ -177,6 +177,8 @@ export interface DelegateJobsOptions {
   monitor?: Monitor;
   /** 当前上下文占用超阈值（long_context）或单次运行过久（long_job）时的上报回调（每代每类一次） */
   onLongRun?: (info: DelegateLongRunInfo, agent: string) => void;
+  /** 每代运行结束（自然结束、出错，或被模型 / 超时 / 调用取消停止）后回调一次，供自我优化检查交付质量；用户停止与服务端关闭不回调 */
+  onJobResult?: (info: DelegateJobResultInfo, agent: string) => void;
   /** 单次请求上下文占用超过它时上报 long_context，默认取 config.json monitor.longContextTokens */
   longContextTokens?: number;
   /** 单次运行时长（不含排队）超过它时上报 long_job，默认取 config.json monitor.longJobMs */
@@ -252,6 +254,24 @@ export interface DelegateLongRunInfo {
   threshold: number;
   description: string;
   prompt: string;
+  at: number;
+}
+
+/** 委派任务一代运行结束时的结果（onJobResult 用） */
+export interface DelegateJobResultInfo {
+  sessionId: string;
+  jobId: string;
+  backend: string;
+  state: 'done' | 'error' | 'stopped';
+  stopBy?: string;
+  error?: string;
+  /** 本次运行改动的文件 */
+  files: string[];
+  /** 子代理的回答（出错时为已有的部分输出） */
+  response: string;
+  cwd: string;
+  /** 计划模式下也允许运行的内置子代理（只读类型与 verify）：不应改文件 */
+  readOnly: boolean;
   at: number;
 }
 
@@ -3317,6 +3337,28 @@ export class DelegateJobs {
     return hadOpen;
   }
 
+  /** 交付质量检查回调：回调异常不影响主流程 */
+  private emitJobResult(
+    job: Job,
+    gen: Gen,
+    r: Pick<DelegateJobResultInfo, 'state' | 'stopBy' | 'error' | 'files' | 'response' | 'at'>,
+  ): void {
+    if (!this.o.onJobResult || this.disposed) return;
+    try {
+      this.o.onJobResult(
+        {
+          ...r,
+          sessionId: this.o.sessionId ?? '',
+          jobId: gen.jobId,
+          backend: gen.backendId || job.ctx?.backend.id || 'unknown',
+          cwd: job.cwd || job.ctx?.cwd || '',
+          readOnly: allowedInPlanMode(job.agent),
+        },
+        job.agent.name,
+      );
+    } catch { /* 上报异常不影响委派 */ }
+  }
+
   /** 取本任务独占的后端进程 pid；池化后端有其他活跃会话或拿不到 pid 时返回 null */
   private exclusivePidOf(gen: Gen): number | null {
     const runner = gen.activeRunner;
@@ -3410,6 +3452,7 @@ export class DelegateJobs {
     this.schedulePersist(true);
     this.changed();
     this.onDrainJobSettled(job, 'finished');
+    this.emitJobResult(job, gen, { state: raw.state, ...(raw.state === 'error' && o.error ? { error: o.error } : {}), files, response, at: endedAt });
     if (job.background) {
       if (o.state === 'done') {
         const body =
@@ -3477,6 +3520,9 @@ export class DelegateJobs {
     this.schedulePersist(true);
     this.changed();
     this.onDrainJobSettled(job, 'finished');
+    if (by !== 'user') {
+      this.emitJobResult(job, gen, { state: nextState, stopBy: by, ...(timeout ? { error: '超时' } : {}), files, response: full, at: endedAt });
+    }
     if (job.background && (by === 'user' || timeout)) {
       const foot = handbackFooter(conv, stats, files);
       const base = timeout ? (full ? `超时\n\n已有输出：\n${full}` : '超时') : full || '(no output)';

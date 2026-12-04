@@ -57,7 +57,6 @@ export const STATIC_DEFERRED_TOOLS: ReadonlySet<string> = new Set([
   'Workflow',
   // Cosyee 自带 MCP 懒加载工具
   'mcp__cosyee__delegate_agents',
-  'mcp__cosyee__report_issue',
 ]);
 
 /** CLI 2.1.332 静态默认常驻表 */

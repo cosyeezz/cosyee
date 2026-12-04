@@ -2355,6 +2355,7 @@ export class Manager {
               monitor: this.evolve.monitor,
               onOrphans: (o, a) => this.evolve?.reportOrphans(o, a),
               onLongRun: (info, a) => this.evolve?.reportLongRun(info, a),
+              onJobResult: (info, a) => this.evolve?.reportJobResult({ ...info, agent: a }),
             }
           : {}),
         ...(this.delegateBackends

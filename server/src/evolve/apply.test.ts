@@ -30,7 +30,7 @@ import {
   setWorkspaceSource,
   workspaceByKey,
 } from './roots.js';
-import { REPORT_ISSUE_TOOL, builtinTargets, isBuiltinTarget, targetFiles, targetLabel, targetOfFile } from './targets.js';
+import { builtinTargets, isBuiltinTarget, targetFiles, targetLabel, targetOfFile } from './targets.js';
 import { pendingUpstream, setUserAssetsRoot, syncUserAssets } from './userAssets.js';
 
 let tmp: string;
@@ -131,7 +131,7 @@ describe('targets 白名单与映射', () => {
     expect(ids).toContain('delegate:guidance');
     expect(ids).toContain('delegate:progress');
     expect(ids).toContain('tool:delegate');
-    expect(ids).toContain('tool:report_issue');
+    expect(ids).not.toContain('tool:report_issue');
     expect(ids).toContain('config:delegate');
     expect(ids.some((id) => id.includes('evolve'))).toBe(false);
 
@@ -309,11 +309,16 @@ describe('applyChanges 校验与落盘', () => {
       applyChanges({ files: [{ file, before, after: unknownTool }], reasons: ['bad'], issueIds: [] }, issues, { changesDir }),
     ).toThrow(/未知或不允许覆盖/);
 
-    // 合法覆盖（收紧 enum + 修改 report_issue 描述）
+    // report_issue 已改为脚本上报，不再允许覆盖
+    const removedTool = JSON.stringify({ report_issue: { description: 'Record a verified issue.' } });
+    expect(() =>
+      applyChanges({ files: [{ file, before, after: removedTool }], reasons: ['bad'], issueIds: [] }, issues, { changesDir }),
+    ).toThrow(/未知或不允许覆盖/);
+
+    // 合法覆盖（收紧 enum）
     const valid = JSON.stringify(
       {
         delegate_send: { properties: { mode: { enum: ['steer'] } } },
-        report_issue: { description: 'Record a verified issue with a built-in skill, delegate agent, or own tool.' },
       },
       null,
       2,
@@ -462,7 +467,7 @@ describe('多根路径模型与新对象（global / hello / memory）', () => {
     else process.env.COSYEE_SUBAGENT_ACCOUNTS_DIR = origSubagentDir;
   });
 
-  it('targets 白名单、标签、文件映射与 REPORT_ISSUE_TOOL 描述', () => {
+  it('targets 白名单、标签与文件映射', () => {
     const ids = builtinTargets().map((t) => t.target);
     expect(ids).toContain('global:injection');
     expect(ids.some((id) => id.startsWith('hello:') || id.startsWith('memory:'))).toBe(false);
@@ -478,11 +483,6 @@ describe('多根路径模型与新对象（global / hello / memory）', () => {
     expect(targetLabel('global:injection')).toBe('全局注入');
     expect(targetLabel(`hello:${wsKey}`)).toBe('项目知识: alpha');
     expect(targetLabel(`memory:${wsKey}`)).toBe('记忆收件箱: alpha');
-
-    // REPORT_ISSUE_TOOL 描述含 hello:<workspace> 且不写品牌名
-    const targetDesc = REPORT_ISSUE_TOOL.inputSchema.properties?.target?.description ?? '';
-    expect(targetDesc).toContain('hello:<workspace>');
-    expect(targetDesc).not.toMatch(/Cosyee/);
 
     // workspaceByKey 命中多个相同 key 时拒绝
     setWorkspaceSource(() => [

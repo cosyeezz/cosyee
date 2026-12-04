@@ -23,7 +23,9 @@ import type {
   ToolCallRecord,
 } from '@cosyee/shared';
 import { killTree } from '../claude/bin.js';
-import type { DelegateLongRunInfo } from '../delegate/jobs.js';
+import type { DelegateJobResultInfo, DelegateLongRunInfo } from '../delegate/jobs.js';
+import { classifyFailure } from '../delegate/failure.js';
+import { isErrorReply } from '../delegate/replyCheck.js';
 import { evolveConfig, setOverrideIssueReporter } from '../delegate/texts.js';
 import {
   applyChanges as doApplyChanges,
@@ -37,6 +39,7 @@ import {
   updateChangeVerdicts,
 } from './apply.js';
 import { IssueStore } from './issues.js';
+import { helloWsKeyOf, parseFeedbackSection, parseHelloMismatchSection } from './jobFeedback.js';
 import { scanMemoryInbox } from './memoryScan.js';
 import { buildMemoryView } from './memoryView.js';
 import { Monitor, jobEndAt, type MonitorSignal } from './monitor.js';
@@ -236,16 +239,18 @@ export class EvolveService {
     return this._enabled;
   }
 
-  /** 主动上报一条内置对象问题（/api/evolve/report 与 report_issue 工具用）；关闭时直接不记录并返回 null */
+  /** 主动上报一条内置对象问题（/api/evolve/report，cosyee-evolve report 脚本用）；带 jobId 时把执行任务的子代理类型补进证据；关闭时直接不记录并返回 null */
   reportIssue(input: EvolveReportInput): EvolveIssue | null {
     if (!this._enabled) return null;
+    const jobAgent = input.jobId ? this.monitor.agentOfJob(input.jobId, input.sessionId || undefined) : undefined;
+    const note = [jobAgent ? `agent=${jobAgent}` : '', input.evidence_note ?? ''].filter(Boolean).join('；');
     const evidence: Evidence | undefined =
-      input.evidence_note || input.sessionId || input.jobId
+      note || input.sessionId || input.jobId
         ? {
             at: this.now(),
             sessionId: input.sessionId ?? '',
             ...(input.jobId ? { jobId: input.jobId } : {}),
-            ...(input.evidence_note ? { note: input.evidence_note } : {}),
+            ...(note ? { note } : {}),
           }
         : undefined;
     return this.issues.report({
@@ -319,6 +324,76 @@ export class EvolveService {
         note: parts.join('；'),
       },
     });
+  }
+
+  /**
+   * 委派任务一代运行结束后的交付质量检查（DelegateJobs.onJobResult）：
+   * 只读子代理改了文件记 out_of_scope；非用户中止、非额度 / 鉴权 / 限流的出错记 job_error；
+   * 报告里的「## 问题反馈」每行一条（对象省略归执行的子代理），「## 知识库不符」记到任务所在仓库的 hello 对象。
+   */
+  reportJobResult(info: DelegateJobResultInfo & { agent: string }): void {
+    if (!this._enabled) return;
+    const agentTarget = `agent:${info.agent}`;
+    const builtinAgent = isBuiltinTarget(agentTarget);
+    const evidence = (note: string): Evidence => ({ at: info.at, sessionId: info.sessionId, jobId: info.jobId, note: note.slice(0, 500) });
+    if (builtinAgent && info.readOnly && info.files.length) {
+      this.issues.report({
+        target: agentTarget,
+        kind: 'out_of_scope',
+        severe: true,
+        title: '只读子代理改了文件',
+        source: 'job',
+        evidence: evidence(`backend=${info.backend}；改动：${info.files.slice(0, 10).join(', ')}`),
+      });
+    }
+    if (builtinAgent && info.state === 'error' && info.error && !this.isAccountError(info.backend, info.error)) {
+      this.issues.report({
+        target: agentTarget,
+        kind: 'job_error',
+        severe: false,
+        title: `任务出错: ${clipTitlePart(info.error)}`,
+        source: 'job',
+        evidence: evidence(`backend=${info.backend}${info.stopBy ? `；stopBy=${info.stopBy}` : ''}；${info.error}`),
+      });
+    }
+    const text = info.response || '';
+    for (const item of parseFeedbackSection(text)) {
+      const named = item.target?.trim();
+      const target = named && isBuiltinTarget(named) ? named : agentTarget;
+      if (!isBuiltinTarget(target)) continue;
+      this.issues.report({
+        target,
+        kind: 'other',
+        severe: false,
+        title: clipTitlePart(item.title, 200),
+        source: 'job',
+        evidence: evidence(`由 ${info.agent} 子代理反馈${named && named !== target ? `（原对象 ${named}）` : ''}`),
+      });
+    }
+    const mismatches = parseHelloMismatchSection(text);
+    if (mismatches.length) {
+      const wsKey = helloWsKeyOf(info.cwd);
+      const target = wsKey ? `hello:${wsKey}` : '';
+      if (target && isBuiltinTarget(target)) {
+        for (const m of mismatches) {
+          this.issues.report({
+            target,
+            kind: 'doc_mismatch',
+            severe: false,
+            title: `知识库与代码不符: ${clipTitlePart(m)}`,
+            source: 'job',
+            evidence: evidence(`由 ${info.agent} 子代理在 ${info.cwd} 发现`),
+          });
+        }
+      }
+    }
+  }
+
+  /** 额度 / 限流 / 鉴权类出错与取消：是账号或用户的事，不算子代理的问题 */
+  private isAccountError(backend: string, error: string): boolean {
+    if (isErrorReply(backend, error, null, this.now())) return true;
+    const kind = classifyFailure({ backend, message: error, model: null, now: this.now(), aborted: false }).kind;
+    return kind === 'quota' || kind === 'rate_limit' || kind === 'auth' || kind === 'cancelled';
   }
 
   listForCli(target?: string): EvolveListResult {

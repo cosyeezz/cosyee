@@ -374,6 +374,21 @@ export class Monitor {
   }
 
   /** 此后结束的工具调用（不含运行中） */
+  /** 委派任务的子代理类型：先查内存里的委派记录，再查最近 30 天的任务记录；查不到返回 undefined */
+  agentOfJob(jobId: string, sessionId?: string): string | undefined {
+    if (!jobId) return undefined;
+    const lists = sessionId ? [this.delegations.get(sessionId) ?? []] : [...this.delegations.values()];
+    for (const list of lists) {
+      const d = list.find((x) => x.jobId === jobId);
+      if (d?.agent) return d.agent;
+    }
+    const jobs = this.jobsSince(this.now() - 30 * 86_400_000);
+    for (let i = jobs.length - 1; i >= 0; i--) {
+      if (jobs[i]!.jobId === jobId) return jobs[i]!.agent;
+    }
+    return undefined;
+  }
+
   callsSince(since: number): ToolCallRecord[] {
     return this.readCalls().filter((c) => (c.endedAt ?? c.startedAt) >= since);
   }

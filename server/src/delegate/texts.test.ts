@@ -116,29 +116,45 @@ function legacyDelegatePrompt(enabled: ReadonlySet<string>): string {
   return `${head} ${sentences.join(' ')} You keep all final judgments.`;
 }
 
-const ADDED_SENTENCE =
-  "When a delegate's result fails verification, or a built-in skill's instructions do not match what actually happens, record it with mcp__cosyee__report_issue.";
+const CLI = '/data/bin/cosyee-evolve';
+const ADDED_SENTENCE = `When a delegate's result fails verification, or a built-in skill's instructions do not match what actually happens, record it by running ${CLI} report --target <target> --kind <verify_mismatch|doc_mismatch|other> --title "<one line>"; a delegate's bad result goes to target agent:<the agent type that ran it>.`;
 
 describe('委派指引', () => {
   const names = ['research', 'verify', 'implement'];
   const subsets = Array.from({ length: 8 }, (_, m) => new Set(names.filter((_, i) => m & (1 << i))));
 
-  it('八种启用组合都与改动前逐字一致，开启时附带记录问题那一句，关闭时不含该句', () => {
+  it('八种启用组合都与改动前逐字一致，有上报脚本时附带记录问题那一句，关闭或没有脚本时不含该句', () => {
+    const tpl = FACTORY_TEXTS['prompts/guidance.md']!;
     for (const s of subsets) {
       const expected = `${legacyDelegatePrompt(s)} ${ADDED_SENTENCE}`;
-      expect(delegatePrompt(s)).toBe(expected);
-      expect(renderGuidance(FACTORY_TEXTS['prompts/guidance.md']!, s)).toBe(expected);
-      expect(renderGuidance(FACTORY_TEXTS['prompts/guidance.md']!, s, { reportIssue: true })).toBe(expected);
+      expect(renderGuidance(tpl, s, { evolveCli: CLI })).toBe(expected);
+      expect(renderGuidance(tpl, s, { reportIssue: true, evolveCli: CLI })).toBe(expected);
       // 工作区里可能是 CRLF
-      expect(renderGuidance(FACTORY_TEXTS['prompts/guidance.md']!.replaceAll('\n', '\r\n'), s)).toBe(expected);
+      expect(renderGuidance(tpl.replaceAll('\n', '\r\n'), s, { evolveCli: CLI })).toBe(expected);
 
-      // 自我优化关闭时：不含 report_issue 提示句，与旧版逐字一致
+      // 自我优化关闭、或还没有上报脚本时：不含提示句，与旧版逐字一致
       const withoutReport = legacyDelegatePrompt(s);
       expect(delegatePrompt(s, undefined, { reportIssue: false })).toBe(withoutReport);
-      expect(renderGuidance(FACTORY_TEXTS['prompts/guidance.md']!, s, { reportIssue: false })).toBe(withoutReport);
-      expect(withoutReport).not.toContain('report_issue');
+      expect(renderGuidance(tpl, s, { reportIssue: false, evolveCli: CLI })).toBe(withoutReport);
+      expect(renderGuidance(tpl, s)).toBe(withoutReport);
+      expect(withoutReport).not.toContain(' report --target');
     }
+    // 路径含空格时按 shell 单词加引号
+    expect(renderGuidance(tpl, new Set(names), { evolveCli: '/a b/cosyee-evolve' })).toContain("'/a b/cosyee-evolve' report --target");
     expect(issues).toEqual([]);
+  });
+
+  it('旧版覆盖文件的 report-issue 分节仍指向已移除的上报工具时，换成出厂文本且不上报', () => {
+    const old = readFactory('prompts/guidance.md')
+      .replace(/(<!-- section: report-issue -->\n)[^\n]+/, '$1Record it with mcp__cosyee__report_issue.')
+      .replace('You keep all final judgments.', 'You make the final call.');
+    expect(old).not.toContain('{{EVOLVE_CLI}}');
+    write('prompts/guidance.md', old);
+    const rendered = renderGuidance(guidanceTemplate(), new Set(names), { evolveCli: CLI });
+    expect(issues).toEqual([]);
+    expect(rendered).toContain('You make the final call.');
+    expect(rendered).toContain(`${CLI} report --target`);
+    expect(rendered).not.toContain('report_issue');
   });
 
   it('ui-work 始终输出且单行；ui-review 开启时拼在其后', () => {

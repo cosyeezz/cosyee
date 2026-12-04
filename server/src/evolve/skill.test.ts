@@ -118,7 +118,7 @@ describe('cosyee:evolve 插件', () => {
     const md = stripAllowed(evolveSkillMarkdown('/data/bin/cosyee-evolve'));
     expect(md).not.toMatch(forbidden);
 
-    const footer = stripAllowed(evolveFooter('cosyee:video'));
+    const footer = stripAllowed(evolveFooter('cosyee:video', '/data/bin/cosyee-evolve'));
     expect(footer).not.toMatch(forbidden);
   });
 
@@ -133,17 +133,17 @@ describe('cosyee:evolve 插件', () => {
       pluginDir,
       dataDir: path.join(dir, 'browser'),
       install: fakeInstall,
-      evolveFooter: evolveFooter('cosyee:browser'),
+      evolveFooter: evolveFooter('cosyee:browser', '/data/bin/cosyee-evolve'),
     });
-    ensureVideoPlugin({ pluginDir, evolveFooter: evolveFooter('cosyee:video') });
-    ensureShipPlugin({ pluginDir, evolveFooter: evolveFooter('cosyee:ship') });
-    ensureTwoFaPlugin({ pluginDir, evolveFooter: evolveFooter('cosyee:2fa') });
+    ensureVideoPlugin({ pluginDir, evolveFooter: evolveFooter('cosyee:video', '/data/bin/cosyee-evolve') });
+    ensureShipPlugin({ pluginDir, evolveFooter: evolveFooter('cosyee:ship', '/data/bin/cosyee-evolve') });
+    ensureTwoFaPlugin({ pluginDir, evolveFooter: evolveFooter('cosyee:2fa', '/data/bin/cosyee-evolve') });
 
     for (const name of ['browser', 'video', 'ship', '2fa']) {
       const md = fs.readFileSync(path.join(pluginDir, 'skills', name, 'SKILL.md'), 'utf8');
       expect(md).toContain('## 问题记录');
-      expect(md).toContain('mcp__cosyee__report_issue');
-      expect(md).toContain(`target: "skill:cosyee:${name}"`);
+      expect(md).toContain(`'/data/bin/cosyee-evolve' report --target "skill:cosyee:${name}"`);
+      expect(md).not.toContain('mcp__cosyee__report_issue');
       expect(md).toContain('不要直接修改技能文件');
     }
 
@@ -174,6 +174,7 @@ describe('cosyee:evolve 插件', () => {
     expect(help.stdout).toContain('resolve');
     expect(help.stdout).toContain('triage');
     expect(help.stdout).toContain('merge');
+    expect(help.stdout).toContain('report');
 
     // 起一个本地假服务验证 HTTP 交互
     const received: { method: string; url: string; token: string | undefined; body: unknown }[] = [];
@@ -269,6 +270,11 @@ describe('cosyee:evolve 插件', () => {
               issues: (b.ids ?? []).map((id) => ({ id, status: 'resolved', fixCommit: b.commit })),
             }),
           );
+          return;
+        }
+        if (req.url === '/api/evolve/report') {
+          const b = body as { target: string; kind: string; severe?: boolean };
+          res.end(JSON.stringify({ issue: { id: 'iss_r', target: b.target, kind: b.kind, count: 1, severe: !!b.severe } }));
           return;
         }
         if (req.url === '/api/evolve/triage') {
@@ -416,6 +422,30 @@ describe('cosyee:evolve 插件', () => {
 
       const triEmpty = await runCli(['triage']);
       expect(triEmpty.status).toBe(2);
+
+      // report：参数映射到 /api/evolve/report 的字段，带上 COSYEE_SESSION_ID
+      Object.assign(env, { COSYEE_SESSION_ID: 'sess-r' });
+      const rep = await runCli([
+        'report', '--target', 'skill:cosyee:hello', '--kind', 'doc_mismatch', '--title', '步骤与实际不符',
+        '--evidence=跑了 hello find', '--job', 'job_1', '--severe',
+      ]);
+      expect(rep.status).toBe(0);
+      expect(rep.stdout).toContain('已记录问题 iss_r');
+      expect(received.at(-1)).toMatchObject({
+        method: 'POST',
+        url: '/api/evolve/report',
+        body: {
+          target: 'skill:cosyee:hello',
+          kind: 'doc_mismatch',
+          title: '步骤与实际不符',
+          evidence_note: '跑了 hello find',
+          jobId: 'job_1',
+          severe: true,
+          sessionId: 'sess-r',
+        },
+      });
+      expect((await runCli(['report', '--target', 'agent:research'])).status).toBe(2);
+      expect((await runCli(['report', '--target', 'agent:research', '--kind', 'other', '--title', 't', '--bogus', 'x'])).status).toBe(2);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

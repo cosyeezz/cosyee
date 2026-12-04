@@ -17,7 +17,6 @@ export const LOCKED_TOOLS: readonly string[] = [
   'ExitPlanMode',
   'mcp__cosyee__delegate',
   'mcp__cosyee__request_compaction',
-  'mcp__cosyee__report_issue',
 ];
 
 const LOCKED_SET = new Set(LOCKED_TOOLS);

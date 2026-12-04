@@ -14,6 +14,7 @@ description: 人工发起的内置能力优化、记忆整理与代码问题修�
 - `{{W}} resolve <iss…> --commit <hash>`：记录修复提交，问题进入验证期
 - `{{W}} triage [--code <iss…>] [--watch <iss…>]`：优化收尾，把不改的问题转代码层（交「解决 bug」）或转入观察中
 - `{{W}} merge <file> <merged-content-file>`：提交出厂更新的三方合并结果并推进底稿
+- `{{W}} report --target <对象> --kind <类型> --title "<一句话>"`：记录一条问题（内置 skill 页脚与委派指引用它上报，优化流程本身一般不用）
 
 **模式分流**：
 - 参数以 `bug` 开头（后接问题列表）→ 直接执行「**六、bug 模式**」，不走 apply 审批。

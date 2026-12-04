@@ -2,8 +2,7 @@
 // 明确排除 cosyee:evolve（及 evolve 目录）与校验器本身，避免自我放权。
 import fs from 'node:fs';
 import path from 'node:path';
-import { evolveTargetLabel, ISSUE_LAYERS, type EvolveTarget } from '@cosyee/shared';
-import type { ToolDef } from '../delegate/schemaOverride.js';
+import { evolveTargetLabel, type EvolveTarget } from '@cosyee/shared';
 import { helloFiles, listMdFiles, memoryDirs, workspaceByKey } from './roots.js';
 import { userAssetFiles, userAssetsRoot } from './userAssets.js';
 
@@ -36,7 +35,6 @@ export const OWN_TOOL_NAMES = [
   'delegate_result',
   'delegate_agents',
   'request_compaction',
-  'report_issue',
 ] as const;
 export type OwnToolName = (typeof OWN_TOOL_NAMES)[number];
 
@@ -51,64 +49,6 @@ const DELEGATE_CONFIG_FILES: readonly string[] = ['delegate/config.json'];
 
 const BUILTIN_AGENT_SET: ReadonlySet<string> = new Set(BUILTIN_AGENT_NAMES);
 const OWN_TOOL_SET: ReadonlySet<string> = new Set(OWN_TOOL_NAMES);
-
-/** report_issue 工具的出厂定义（延迟加载，不带 ALWAYS_LOAD；供 schema 校验与 MCP 注册共用） */
-export const REPORT_ISSUE_TOOL: ToolDef = {
-  name: 'report_issue',
-  description:
-    'Record a recurring or severe issue with a built-in skill, delegate agent, delegate guidance, own MCP tool, or delegate config so it can be reviewed and improved later.',
-  inputSchema: {
-    type: 'object',
-    properties: {
-      target: {
-        type: 'string',
-        description:
-          '内置对象：skill:cosyee:<name>、agent:<name>、delegate:guidance、delegate:progress、tool:<name>、config:delegate、global:injection 或 hello:<workspace>',
-      },
-      kind: {
-        type: 'string',
-        enum: [
-          'slow_call',
-          'stuck',
-          'repeat_cmd',
-          'retry_loop',
-          'redelegated',
-          'orphan',
-          'long_context',
-          'long_job',
-          'invalid_override',
-          'verify_mismatch',
-          'doc_mismatch',
-          'over_restrictive',
-          'other',
-        ],
-        description: 'Category of the issue',
-      },
-      title: {
-        type: 'string',
-        description: 'Short summary of the problem (max 200 chars)',
-      },
-      layer: {
-        type: 'string',
-        enum: [...ISSUE_LAYERS],
-        description: '问题只能通过改源码或协议契约解决时填 code；提示词/文档能解决的留空',
-      },
-      suggestion: {
-        type: 'string',
-        description: 'Optional concrete suggestion for improving the prompt, doc, schema, or config',
-      },
-      severe: {
-        type: 'boolean',
-        description: 'True if severe (wrong result delivered, secret/brand leak, read-only agent wrote files, etc.)',
-      },
-      evidence_note: {
-        type: 'string',
-        description: 'Optional factual note or reproduction details (max 500 chars)',
-      },
-    },
-    required: ['target', 'kind', 'title'],
-  },
-};
 
 export interface BuiltinTargetInfo {
   target: EvolveTarget;

@@ -5,7 +5,7 @@ import path from 'node:path';
 import type { ToolCallRecord } from '@cosyee/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EvolveService, isWaitTool } from '../evolve/service.js';
-import { CosyeeMcp, createReportIssueTool, REPORT_ISSUE_TOOL } from '../delegate/mcp.js';
+import { ensureEvolvePlugin } from '../evolve/skill.js';
 import { DelegateJobs } from '../delegate/jobs.js';
 import { Runner, toolCallSummary } from './runner.js';
 
@@ -274,58 +274,7 @@ describe('Runner 主会话埋点', () => {
     ]);
   });
 
-  it('通过 mcp_message 调用 report_issue 可落库并返回 id 与计数', async () => {
-    const { r, anyR, writes } = makeRunner();
-    anyR.mcp = new CosyeeMcp({
-      jobs: new DelegateJobs(),
-      ctx: () => {
-        throw new Error('unused');
-      },
-      extra: [createReportIssueTool(evolve, SESSION_ID)],
-    });
-
-    r.handleMessage({
-      type: 'control_request',
-      request_id: 'req_1',
-      request: {
-        subtype: 'mcp_message',
-        server_name: 'cosyee',
-        message: {
-          jsonrpc: '2.0',
-          id: 7,
-          method: 'tools/call',
-          params: {
-            name: 'report_issue',
-            arguments: {
-              target: 'agent:research',
-              kind: 'verify_mismatch',
-              title: 'Missed config loader path',
-              evidence_note: 'Checked server/src/config.ts manually',
-            },
-          },
-        },
-      },
-    });
-    await new Promise((res) => setTimeout(res, 10));
-
-    const resp = writes.find((w) => w.type === 'control_response' && w.response?.request_id === 'req_1');
-    expect(resp).toBeDefined();
-    const text: string = resp!.response.response.mcp_response.result.content[0].text;
-    const issues = evolve.issues.list('open');
-    expect(issues).toHaveLength(1);
-    expect(issues[0]).toMatchObject({
-      target: 'agent:research',
-      kind: 'verify_mismatch',
-      title: 'Missed config loader path',
-      count: 1,
-    });
-    expect(issues[0]!.evidence[0]).toMatchObject({ sessionId: SESSION_ID, note: 'Checked server/src/config.ts manually' });
-    expect(text).toContain(issues[0]!.id);
-    expect(text).toContain('count: 1');
-    expect(REPORT_ISSUE_TOOL._meta).toBeUndefined();
-  });
-
-  it('自我优化关闭时新会话不注册 report_issue 且指引不含该句；开启时均包含，且已运行会话不受后续切换影响', async () => {
+  it('自我优化关闭时新会话的委派指引不含上报脚本句；开启时包含，且已运行会话不受后续切换影响', async () => {
     const okBackend = { id: 'claude' as const, label: 'claude', available: () => true };
     const mkStartable = (svc: EvolveService) =>
       new Runner({
@@ -350,7 +299,10 @@ describe('Runner 主会话埋点', () => {
         },
       });
 
-    // 1. 关闭状态启动新会话：不注册 report_issue，委派指引不含 report_issue
+    const pluginDir = fs.mkdtempSync(path.join(os.tmpdir(), 'evolve-plugin-'));
+    ensureEvolvePlugin({ pluginDir, agentApiFile: null });
+
+    // 1. 关闭状态启动新会话：委派指引不含上报脚本句；工具表也不再有 report_issue
     evolve.setEnabled(false);
     const rOff = mkStartable(evolve);
     rOff.start();
@@ -360,23 +312,22 @@ describe('Runner 主会话埋点', () => {
     const argsOff = spawnMock.calls.at(-1)!.args;
     const promptOff = argsOff[argsOff.indexOf('--append-system-prompt') + 1]!;
     expect(promptOff).toContain('mcp__cosyee__delegate');
-    expect(promptOff).not.toContain('report_issue');
+    expect(promptOff).not.toContain(' report --target');
 
-    // 2. 开启状态启动新会话：注册 report_issue，委派指引包含 report_issue
+    // 2. 开启状态启动新会话：委派指引包含上报脚本句（脚本路径为 evolve 包装脚本），不再注册 report_issue 工具
     evolve.setEnabled(true);
     const rOn = mkStartable(evolve);
     rOn.start();
     const listOn = await (rOn as any).mcp.handle({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
     const namesOn = (listOn.result.tools as { name: string }[]).map((t) => t.name);
-    expect(namesOn).toContain('report_issue');
+    expect(namesOn).not.toContain('report_issue');
     const argsOn = spawnMock.calls.at(-1)!.args;
     const promptOn = argsOn[argsOn.indexOf('--append-system-prompt') + 1]!;
-    expect(promptOn).toContain('mcp__cosyee__report_issue');
+    expect(promptOn).toMatch(/cosyee-evolve'? report --target/);
+    expect(promptOn).not.toContain('mcp__cosyee__report_issue');
 
-    // 3. 运行中再关闭：已运行的会话（rOn）MCP 工具表与冻结的指引保持不变，但不再写入监控
+    // 3. 运行中再关闭：已运行的会话不再写入监控
     evolve.setEnabled(false);
-    const listStill = await (rOn as any).mcp.handle({ jsonrpc: '2.0', id: 3, method: 'tools/list' });
-    expect((listStill.result.tools as { name: string }[]).map((t) => t.name)).toContain('report_issue');
     rOn.handleMessage({
       type: 'assistant',
       message: { content: [{ type: 'tool_use', id: 'tu_after_off', name: 'Read', input: { file_path: 'a.ts' } }] },

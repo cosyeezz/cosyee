@@ -120,7 +120,7 @@ import { NetworkService } from './tailnet/watch.js';
 import { TailnetApi } from './tailnet/api.js';
 import { TailnetNodes } from './tailnet/nodes.js';
 import { TransferService } from './tailnet/transfer.js';
-import { EVOLVE_SKILL_DIRS, ensureEvolvePlugin, evolveFooter, watchSkillAssets } from './evolve/skill.js';
+import { EVOLVE_SKILL_DIRS, ensureEvolvePlugin, evolveFooter, evolveWrapperPath, watchSkillAssets } from './evolve/skill.js';
 import { SKILL_NAME_BY_DIR } from './evolve/targets.js';
 import { readGlobalInjection } from './hello/global.js';
 import { ensureHelloPlugin, helloWrapperPath } from './hello/skill.js';
@@ -520,7 +520,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const evolveFooterFor = (fullSkill: string): string | undefined => {
     if (!evolve.enabled) return undefined;
     if (!EVOLVE_SKILL_DIRS[fullSkill]) return undefined;
-    return evolveFooter(fullSkill);
+    return evolveFooter(fullSkill, evolveWrapperPath(path.join(dataHome(), 'claude-plugin')));
   };
   const browserInstall = new BrowserInstall({ rootDir: () => path.join(dataHome(), 'agent-browser') });
   const officesRoot = () => path.join(dataHome(), 'offices');

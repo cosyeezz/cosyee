@@ -8,6 +8,8 @@ paths:
   - server/src/evolve/service.ts
   - server/src/evolve/apply.ts
   - web/src/ui/evolve/
+  - server/src/evolve/jobFeedback.ts
+  - server/src/delegate/jobs.ts
 ---
 
 ## 概要
@@ -47,6 +49,22 @@ paths:
 - 调用以 error 结束且错误匹配 `/timed? ?out|超时/i` 时发 `timeout` 信号，报 kind `timeout`。
 - 委派任务运行超过 `monitor.silentJobMs` 仍无工具调用、无输出时报 `agent:<名字>` 的 `stuck`「子代理长时间无动作」。
 - redelegated：先前任务是内置子代理时归 `agent:<先前子代理>`，否则归 `delegate:guidance`。
+
+## 上报入口
+
+- 已没有 report_issue MCP 工具。主会话（委派指引 `report-issue` 分节）和内置 skill 页脚（`evolveFooter`）都改为运行 evolve 包装脚本 `<数据目录>/claude-plugin/bin/cosyee-evolve report --target … --kind … --title …` → `POST /api/evolve/report`（读 `COSYEE_SESSION_ID`；带 `--job` 时证据前加 `agent=<名字>`）。
+- 包装脚本路径：服务端 `currentEvolveWrapper()` 由 `ensureEvolvePlugin` 设置，没设置时委派指引不加上报句。旧版 guidance.md 覆盖里 report-issue 分节没有 `{{EVOLVE_CLI}}` 时由 `migrateGuidance` 换成出厂文本。
+- `stripEvolveFooter` 同时认新命令和旧工具名，委派子代理注入 skill 时去掉页脚。
+
+## 子代理质量信号（source=job）
+
+- `DelegateJobs` 每个任务结束（endGen；非用户发起的 stopJob）调用 `onJobResult`，manager 转给 `EvolveService.reportJobResult`：
+  - 只读子代理（`allowedInPlanMode`）改了文件 → `out_of_scope` 严重「只读子代理改了文件」；
+  - `error` 状态 → `job_error`「任务出错: …」，额度 / 限流 / 鉴权 / 取消（`classifyFailure`、`isErrorReply`）不记；
+  - 回答末尾的 `## 问题反馈` 段（system-notes 要求，每行 `- [对象] 问题`，最多 5 条）→ kind `other`，对象是内置的就用它，否则归 `agent:<名字>`；
+  - `## 知识库不符` 段 → 任务 cwd 所在主仓库（worktree 归主仓库，`helloWsKeyOf`）的 `hello:<wsKey>` 的 `doc_mismatch`，工作区未登记时不记。
+- 只对内置子代理记 out_of_scope / job_error；解析逻辑在 `jobFeedback.ts`。
+- claude 后端的系统提示也拼上 `roleText()`（含 system-notes），否则 claude 子代理看不到「问题反馈」要求。
 
 ## 优化收尾 triage
 

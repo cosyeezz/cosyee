@@ -19,7 +19,7 @@ changes to implement
 <!-- section: research-before-implement -->
 before dispatching implement, establish the facts with research and put its file:line findings into the implement task
 <!-- section: report-issue -->
-When a delegate's result fails verification, or a built-in skill's instructions do not match what actually happens, record it with mcp__cosyee__report_issue.
+When a delegate's result fails verification, or a built-in skill's instructions do not match what actually happens, record it by running {{EVOLVE_CLI}} report --target <target> --kind <verify_mismatch|doc_mismatch|other> --title "<one line>"; a delegate's bad result goes to target agent:<the agent type that ran it>.
 <!-- section: ui-work -->
 Do visual UI work yourself following the ui-design skill: start with sketch wireframes so the user can pick a layout, then build direction drafts, and implement from the chosen draft; delegate screenshots, checks, and regression diffs to verify, and dispatch implement with the draft files when porting is large.
 <!-- section: ui-review -->

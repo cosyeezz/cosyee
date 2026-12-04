@@ -4,7 +4,7 @@
 //       bin/cosyee-evolve.mjs       零依赖 Node CLI，通过 COSYEE_API_URL + COSYEE_AGENT_TOKEN 访问 /api/evolve/*
 //       skills/evolve/SKILL.md      人工发起的优化流程说明（本身不是优化对象，不追加页脚）
 //   - 渲染时顺带清理旧版 skills/skill-evolve/ 目录
-//   - 开启自我优化时为 EVOLVE_SKILL_DIRS 中的内置 skill 生成末尾「问题记录」段落（引导调用 mcp__cosyee__report_issue）
+//   - 开启自我优化时为 EVOLVE_SKILL_DIRS 中的内置 skill 生成末尾「问题记录」段落（引导运行 cosyee-evolve report）
 //   - 监听源码 assets 目录与用户 assets 目录，改动后去抖重渲染
 import fs from 'node:fs';
 import path from 'node:path';
@@ -62,26 +62,37 @@ function evolveSkillVars(wrapper: string): Record<string, string> {
 
 const EVOLVE_FOOTER_HEADING = '## 问题记录';
 
-/** 生成附加在参与优化的内置 skill 的 SKILL.md 末尾的问题记录段落（源码与服务模式均适用） */
-export function evolveFooter(fullSkill: string): string {
+/** 插件目录下 evolve 包装脚本的路径（写进文档与提示词用：Windows 上换成正斜杠） */
+export function evolveWrapperPath(pluginDir: string, platform: NodeJS.Platform = process.platform): string {
+  return posixPath(path.join(pluginDir, 'bin', 'cosyee-evolve'), platform);
+}
+
+/** 最近一次 ensureEvolvePlugin 生成的包装脚本路径（主会话委派指引里的上报句用）；还没生成过时为 null */
+let currentWrapper: string | null = null;
+export function currentEvolveWrapper(): string | null {
+  return currentWrapper;
+}
+
+/** 生成附加在参与优化的内置 skill 的 SKILL.md 末尾的问题记录段落（源码与服务模式均适用）；wrapper 为 evolve 包装脚本路径 */
+export function evolveFooter(fullSkill: string, wrapper: string): string {
   const normalized = fullSkill.startsWith(`${PLUGIN_NAME}:`) ? fullSkill : `${PLUGIN_NAME}:${fullSkill}`;
   const target = `skill:${normalized}`;
   return [
     EVOLVE_FOOTER_HEADING,
     '',
-    `执行中遇到问题（说明与实际不符、命令很慢或卡住、反复失败、限制过严）时，调用 \`mcp__cosyee__report_issue\` 记录（\`target: "${target}"\`），不要直接修改技能文件。`,
+    `执行中遇到问题（说明与实际不符、命令很慢或卡住、反复失败、限制过严）时，运行 \`${shq(wrapper)} report --target "${target}" --kind <doc_mismatch|slow_call|stuck|retry_loop|over_restrictive|other> --title "<一句话>"\` 记录，不要直接修改技能文件。`,
   ].join('\n');
 }
 
 /**
- * 去掉正文末尾由 evolveFooter 追加的问题记录段落（委派子代理没有上报工具，留着会被当成缺 MCP 而拒绝注入）。
- * 只认最后一个该标题、且其后到结尾不再有二级标题并提到 report_issue 的段落
+ * 去掉正文末尾由 evolveFooter 追加的问题记录段落（委派子代理改用报告末尾的「问题反馈」段，不跑上报脚本）。
+ * 只认最后一个该标题、且其后到结尾不再有二级标题并带上报命令的段落（旧版页脚提到上报工具名，也认）
  */
 export function stripEvolveFooter(body: string): string {
   const at = body.lastIndexOf(`\n${EVOLVE_FOOTER_HEADING}\n`);
   if (at < 0) return body;
   const tail = body.slice(at + 1);
-  if (!tail.includes('mcp__cosyee__report_issue') || /\n## /.test(tail.slice(EVOLVE_FOOTER_HEADING.length))) return body;
+  if (!/cosyee-evolve'? report --target|mcp__cosyee__report_issue/.test(tail) || /\n## /.test(tail.slice(EVOLVE_FOOTER_HEADING.length))) return body;
   return `${body.slice(0, at).replace(/\n+$/, '')}\n`;
 }
 
@@ -119,6 +130,8 @@ function usage(exitCode = 0) {
     '  resolve <iss…> --commit <hash> [--json]       将问题标为已解决并记录修复提交',
     '  triage [--code <iss…>] [--watch <iss…>] [--json] 将未处理问题转代码层或转入观察',
     '  merge <file> <merged-content-file> [--json]   合并出厂更新并推进底稿',
+    '  report --target <对象> --kind <类型> --title <一句话> [--layer code] [--suggestion <建议>] [--severe] [--evidence <说明>] [--job <任务 id>] [--json]',
+    '                                                记录一条内置对象问题（对象如 skill:cosyee:hello、agent:research、delegate:guidance）',
   ].join('\\n');
   const out = exitCode === 0 ? process.stdout : process.stderr;
   out.write(msg + '\\n');
@@ -136,7 +149,7 @@ for (const a of rawArgs) {
 const cmd = rest[0];
 if (!cmd) usage(2);
 if (cmd === '-h' || cmd === '--help' || rest.includes('-h') || rest.includes('--help')) usage(0);
-if (cmd !== 'list' && cmd !== 'apply' && cmd !== 'revert' && cmd !== 'merge' && cmd !== 'resolve' && cmd !== 'triage') {
+if (cmd !== 'list' && cmd !== 'apply' && cmd !== 'revert' && cmd !== 'merge' && cmd !== 'resolve' && cmd !== 'triage' && cmd !== 'report') {
   process.stderr.write(\`未知命令：\${cmd}\\n\`);
   usage(2);
 }
@@ -464,6 +477,49 @@ async function main() {
     console.log(\`已合并出厂更新: \${file}\`);
     return;
   }
+
+  if (cmd === 'report') {
+    const VALUE_FLAGS = { '--target': 'target', '--kind': 'kind', '--title': 'title', '--layer': 'layer', '--suggestion': 'suggestion', '--evidence': 'evidence_note', '--job': 'jobId' };
+    const payload = {};
+    for (let i = 1; i < rest.length; i++) {
+      const a = rest[i];
+      if (a === '--severe') {
+        payload.severe = true;
+        continue;
+      }
+      const eq = a.indexOf('=');
+      const flag = eq > 0 ? a.slice(0, eq) : a;
+      const key = VALUE_FLAGS[flag];
+      if (!key) {
+        process.stderr.write(\`未知参数：\${a}\\n\`);
+        usage(2);
+      }
+      const v = eq > 0 ? a.slice(eq + 1) : rest[++i];
+      if (v === undefined || v === '') {
+        process.stderr.write(\`\${flag} 后面要写值\\n\`);
+        process.exit(2);
+      }
+      payload[key] = v;
+    }
+    if (!payload.target || !payload.kind || !payload.title) {
+      process.stderr.write('用法: cosyee-evolve report --target <对象> --kind <类型> --title <一句话> [--json]\\n');
+      process.exit(2);
+    }
+    const sessionId = process.env.COSYEE_SESSION_ID;
+    if (sessionId) payload.sessionId = sessionId;
+    const data = await callApi('POST', '/api/evolve/report', payload);
+    if (jsonOut) {
+      console.log(JSON.stringify(data, null, 2));
+      return;
+    }
+    if (data?.ignored || !data?.issue) {
+      console.log('自我优化已关闭，未记录。');
+      return;
+    }
+    const it = data.issue;
+    console.log(\`已记录问题 \${it.id}（\${it.target}，类型 \${it.kind}，累计 \${it.count} 次\${it.severe ? '，严重' : ''}）。\`);
+    return;
+  }
 }
 
 main().catch((e) => {
@@ -491,6 +547,7 @@ export function ensureEvolvePlugin(o: EvolvePluginOptions): string {
 
   const cliScript = path.join(o.pluginDir, 'bin', 'cosyee-evolve.mjs');
   const wrapper = path.join(o.pluginDir, 'bin', 'cosyee-evolve');
+  currentWrapper = posixPath(wrapper, platform);
   const rawApiFile = o.agentApiFile !== undefined ? o.agentApiFile : defaultAgentApiFile();
   const agentApiFile = rawApiFile ? posixPath(rawApiFile, platform) : null;
   writeIfChanged(cliScript, evolveCliSource(), 0o644);

@@ -65,7 +65,7 @@ describe('resolveDelegateSkills', () => {
 
   it('内置 skill 去掉末尾的问题记录段落，不再被当成依赖 cosyee MCP；中间同名标题的正文保留', () => {
     const body = '# T\n\n正文\n\n## 问题记录\n\n这是正文自己的一节，没有上报工具。\n\n## 其它\n\n尾\n';
-    writeFile(path.join(pluginDir, 'skills', 'ui-design', 'SKILL.md'), `${md(body)}\n${evolveFooter('ui-design')}\n`);
+    writeFile(path.join(pluginDir, 'skills', 'ui-design', 'SKILL.md'), `${md(body)}\n${evolveFooter('ui-design', '/data/bin/cosyee-evolve')}\n`);
     const r = resolveDelegateSkills(['cosyee:ui-design'], { configDir, cwd, pluginDir });
     expect(r.skills[0]!.body.trim()).toBe(body.trim());
     expect(missingMcp(r.skills, new Set())).toEqual([]);

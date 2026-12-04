@@ -35,7 +35,6 @@ import { classifyStop, type RateLimitHint } from '../stops.js';
 import {
   agentParamsEvent,
   CosyeeMcp,
-  createReportIssueTool,
   DELEGATE_TOOL_NAME,
   DELEGATE_TOOL_NAMES,
   MCP_SERVER,
@@ -44,6 +43,7 @@ import {
   REQUEST_COMPACTION_TOOL_NAME,
 } from '../delegate/mcp.js';
 import type { EvolveService } from '../evolve/service.js';
+import { currentEvolveWrapper } from '../evolve/skill.js';
 import { DelegateJobs } from '../delegate/jobs.js';
 import { sharedAgyBackend } from '../delegate/acp.js';
 import { findDiskAgent, listAgents, resolveAgent } from '../delegate/agents.js';
@@ -402,7 +402,7 @@ export function delegatePrompt(
   template: string = guidanceTemplate(),
   opts?: { reportIssue?: boolean },
 ): string {
-  return renderGuidance(template, enabled, opts);
+  return renderGuidance(template, enabled, { ...opts, evolveCli: currentEvolveWrapper() });
 }
 
 /** 构造 claude 命令行参数（不含可执行文件）。 */
@@ -1071,7 +1071,7 @@ export class Runner {
     const jobs = this.delegateJobs ?? (this.localJobs ??= new DelegateJobs({ onEvents: (evs) => evs.forEach((e) => this.pushExternal(e)) }));
     // 始终注册 cosyee MCP（提供常驻的 request_compaction 与按模式放行的 delegate 工具）；
     // 无可用委派后端时 ctx() 抛错，使委派工具返回工具错误，生效模式保持 native。
-    // 自我优化开关在进程启动时冻结：关闭时不注册 report_issue 且委派指引不提它，已运行会话不受后续切换影响。
+    // 自我优化开关在进程启动时冻结：关闭时委派指引不提问题上报，已运行会话不受后续切换影响。
     const evolveEnabled = this.evolve ? this.evolve.enabled : true;
     this.evolveEnabled = evolveEnabled;
     const mcp = new CosyeeMcp({
@@ -1151,7 +1151,6 @@ export class Runner {
             };
           },
         },
-        ...(evolveEnabled ? [createReportIssueTool(this.evolve, this.sessionId)] : []),
       ],
     });
     this.mcp = mcp;
