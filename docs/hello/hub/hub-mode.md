@@ -15,7 +15,10 @@ paths:
 - 事件：切换控件派发 `window` 的 `cosyee:mode`，detail `{ mode, x, y }`（x/y 为被点分段中心，圆形揭幕圆心）；MainApp 切完派发 `cosyee:mode-state`，detail `{ mode }`，标题栏据此同步高亮。
 - 入口：`app/MainApp.tsx` 的 `switchMode()` 统一处理；`mode==='hub'` 渲染 `ui/hub/HubShell.tsx`，否则 `AppShell`，全局浮层与 Provider 不变。切换会卸载另一边外壳（侧栏、上下文面板、会话流滚动位置会重建）。
 - 切换控件三处：新版桌面标题栏 `titlebar.js` 在 `.brand` 后原生带 `#hubmode`；旧版客户端由 `core/hubModeTitlebarCompat.ts` 向 shadowRoot 的 `.brand` 后幂等注入（两处样式须逐字一致）；纯浏览器（!hasTitlebar）用 `ui/hub/ModeSwitch.tsx`（kit SegmentedControl），放 `AppShell` 的 `lead` 槽和 HubShell 顶栏左侧。
-- 动画：`ui/hub/modeTransition.ts` 用 View Transitions + flushSync，从切换按钮圆形揭幕 720ms；`reducedMotion()`（`data-motion="reduce"`）或不支持时直切。动效期间根上有 `data-cz-vt=work|hub`；管家入场写在 `hub.css` 末尾，工作台两侧栏滑入写在 `AppShell.css` 末尾；`cosyee-titlebar` 设了 view-transition-name 并关过渡，不参与揭幕。
+- 动画：`ui/hub/modeTransition.ts` 用 View Transitions + flushSync；`reducedMotion()`（`data-motion="reduce"`）或不支持时直切。动效期间根上有 `data-cz-vt=work|hub`。
+  - 进管家（约 3.3s，每次切换都播）：旧画面迎面穿过、新画面从景深浮出（`modeTransition.css`）；`ui/hub/entryFx.ts` 在回调里挂全屏叠层 `.cz-hx-layer`（独立 view-transition-name，不被快照遮住），星流冲出→刹停→吸回核心，光丝汇聚点亮，冲击波+点阵，核心拉成横条落成输入框（输入框亮边绕一圈、占位字逐字打出、发送键弹出），标题对焦、胶囊扫光。小屏按面积减粒子。再次切换会先取消上一段。预览页 `?dev=hub-entry`（未入库的方向稿目录 `web/src/dev/`）。
+  - 回工作台：从切换按钮圆形揭幕 720ms，两侧栏滑入写在 `AppShell.css` 末尾。
+  - `cosyee-titlebar` 设了 view-transition-name 并关过渡，不参与动画。
 - 抽屉：Esc / 点遮罩关闭，<600px 占满宽。
 
 ## 踩坑

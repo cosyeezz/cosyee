@@ -1,5 +1,5 @@
 /* 「管家」模式：居中会话流 + 右上事项胶囊 + 右侧事项抽屉 + 磨砂输入框。
-   只用角色变量与阶梯；入场动效在文件末尾，由 modeTransition 在根上写 data-cz-vt="hub" 时触发。 */
+   只用角色变量与阶梯；进入管家的入场特效见 entryFx.ts / modeTransition.css。 */
 .cz-hub {
   position: relative;
   isolation: isolate;
@@ -245,24 +245,3 @@ button.cz-hub-receipt:active { transform: scale(.98); }
   .cz-hub-receipt { align-items: flex-start; padding-block: var(--sp-1); border-radius: var(--r-lg); }
   .cz-hub-receipt__meta { white-space: normal; }
 }
-
-/* ───────── 工作台 → 管家 的入场编排（根上有 data-cz-vt="hub" 时） ───────── */
-:root[data-cz-vt="hub"] .cz-hub-flow > * { animation: cz-hub-rise 520ms cubic-bezier(.2, .8, .2, 1) both; }
-:root[data-cz-vt="hub"] .cz-hub-flow > *:nth-child(1) { animation-delay: 140ms; }
-:root[data-cz-vt="hub"] .cz-hub-flow > *:nth-child(2) { animation-delay: 180ms; }
-:root[data-cz-vt="hub"] .cz-hub-flow > *:nth-child(3) { animation-delay: 220ms; }
-:root[data-cz-vt="hub"] .cz-hub-flow > *:nth-child(4) { animation-delay: 260ms; }
-:root[data-cz-vt="hub"] .cz-hub-flow > *:nth-child(5) { animation-delay: 300ms; }
-:root[data-cz-vt="hub"] .cz-hub-flow > *:nth-child(6) { animation-delay: 340ms; }
-:root[data-cz-vt="hub"] .cz-hub-flow > *:nth-child(n+7) { animation-delay: 380ms; }
-:root[data-cz-vt="hub"] .cz-hub-composer { animation: cz-hub-dock-in 640ms cubic-bezier(.2, .9, .25, 1.15) 220ms both; }
-:root[data-cz-vt="hub"] .cz-hub-capsule { animation: cz-hub-pop 480ms cubic-bezier(.2, .9, .25, 1.25) 420ms both; }
-:root[data-cz-vt="hub"] .cz-hub { animation: cz-hub-frame-in 720ms cubic-bezier(.2, .8, .2, 1) both; }
-@keyframes cz-hub-rise { from { opacity: 0; transform: translateY(18px); filter: blur(3px); } }
-@keyframes cz-hub-dock-in { from { opacity: 0; transform: translateY(32px) scale(.96); } }
-@keyframes cz-hub-pop { from { opacity: 0; transform: scale(.85); } }
-@keyframes cz-hub-frame-in { from { transform: scale(1.03); } }
-:root[data-motion="reduce"] .cz-hub,
-:root[data-motion="reduce"] .cz-hub-flow > *,
-:root[data-motion="reduce"] .cz-hub-composer,
-:root[data-motion="reduce"] .cz-hub-capsule { animation: none !important; }

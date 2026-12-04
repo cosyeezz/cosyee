@@ -1,13 +1,15 @@
-/* 模式切换的圆形揭幕（View Transitions）：新画面从切换按钮处展开，旧画面后退、缩小、虚化。
-   标题栏单独命名并关掉过渡，不参与揭幕。圆心与半径由 modeTransition.ts 写在根上。 */
+/* 模式切换（View Transitions）。圆心与半径由 modeTransition.ts 写在根上（--cz-vt-x/y/r）。
+   标题栏单独命名并关掉过渡，不参与揭幕；入场叠层（.cz-hx-layer）单独命名，绘在快照之上。 */
 cosyee-titlebar { view-transition-name: cosyee-titlebar; }
 ::view-transition-group(cosyee-titlebar),
 ::view-transition-old(cosyee-titlebar),
 ::view-transition-new(cosyee-titlebar) { animation: none; }
-:root[data-cz-vt] ::view-transition-old(root) {
+
+/* 回工作台：圆形揭幕 */
+:root[data-cz-vt="work"]::view-transition-old(root) {
   animation: cz-vt-recede 560ms cubic-bezier(.4, 0, .2, 1) both;
 }
-:root[data-cz-vt] ::view-transition-new(root) {
+:root[data-cz-vt="work"]::view-transition-new(root) {
   animation: cz-vt-reveal 720ms cubic-bezier(.2, .8, .2, 1) both;
   mix-blend-mode: normal;
 }
@@ -18,3 +20,68 @@ cosyee-titlebar { view-transition-name: cosyee-titlebar; }
 @keyframes cz-vt-recede {
   to { transform: scale(.94); filter: blur(6px) brightness(.8); opacity: .35; }
 }
+
+/* 进管家：旧画面迎面穿过；新画面在星流刹停时从景深浮出，随后由叠层的点亮接管 */
+:root[data-cz-vt="hub"]::view-transition-old(root) {
+  animation: cz-vt-fly-through 760ms cubic-bezier(.6, 0, .9, .4) both;
+}
+:root[data-cz-vt="hub"]::view-transition-new(root) {
+  animation: cz-vt-arrive 1000ms cubic-bezier(.16, 1, .3, 1) 520ms both;
+  mix-blend-mode: normal;
+}
+@keyframes cz-vt-fly-through {
+  to { transform: scale(1.7); filter: blur(18px) brightness(1.4); opacity: 0; }
+}
+@keyframes cz-vt-arrive {
+  from { transform: scale(.82); filter: blur(14px) brightness(.6); opacity: 0; }
+}
+
+/* ── 入场叠层（entryFx.ts） ── */
+.cz-hx-layer {
+  position: fixed; inset: 0; z-index: 50; pointer-events: none;
+  view-transition-name: cz-hx-fx;
+}
+::view-transition-group(cz-hx-fx), ::view-transition-old(cz-hx-fx), ::view-transition-new(cz-hx-fx) { animation: none; }
+.cz-hx-canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.cz-hx-orb {
+  position: absolute; width: 22px; height: 22px; border-radius: 999px;
+  background: radial-gradient(circle, color-mix(in srgb, var(--text) 85%, var(--dot-attention)) 0 30%, var(--dot-attention) 70%);
+  box-shadow:
+    0 0 18px 4px color-mix(in srgb, var(--dot-attention) 80%, transparent),
+    0 0 70px 24px color-mix(in srgb, var(--dot-attention) 35%, transparent);
+  opacity: 0;
+}
+.cz-hx-shock {
+  position: absolute; width: 40px; height: 40px; border-radius: 999px;
+  transform: translate(-50%, -50%);
+  border: 1.5px solid color-mix(in srgb, var(--dot-attention) 75%, var(--text));
+  box-shadow: 0 0 12px color-mix(in srgb, var(--dot-attention) 50%, transparent), inset 0 0 12px color-mix(in srgb, var(--dot-attention) 40%, transparent);
+  opacity: 0;
+}
+.cz-hx-grid {
+  position: absolute; inset: 0; opacity: 0;
+  background-image: radial-gradient(circle, color-mix(in srgb, var(--dot-attention) 70%, var(--text)) 1px, transparent 1.6px);
+  background-size: 22px 22px;
+  background-position: var(--cx) var(--cy);
+  -webkit-mask-image: radial-gradient(circle at var(--cx) var(--cy), transparent calc(var(--cz-hx-r) - 160px), var(--bg) calc(var(--cz-hx-r) - 20px), transparent var(--cz-hx-r));
+  mask-image: radial-gradient(circle at var(--cx) var(--cy), transparent calc(var(--cz-hx-r) - 160px), var(--bg) calc(var(--cz-hx-r) - 20px), transparent var(--cz-hx-r));
+}
+
+/* 输入框落定：亮边绕一圈 */
+.cz-hub-composer.cz-hx-lit { position: relative; }
+.cz-hub-composer.cz-hx-lit::after {
+  content: ''; position: absolute; inset: -1px; border-radius: inherit; padding: 2px; pointer-events: none;
+  background: conic-gradient(from var(--cz-hx-a), transparent 0 55%, color-mix(in srgb, var(--dot-attention) 95%, var(--text)) 78%, var(--text) 82%, transparent 94%);
+  -webkit-mask: linear-gradient(var(--bg) 0 0) content-box, linear-gradient(var(--bg) 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(var(--bg) 0 0) content-box exclude, linear-gradient(var(--bg) 0 0);
+}
+/* 胶囊扫一道光 */
+.cz-hub-capsule.cz-hx-shine { position: relative; overflow: hidden; }
+.cz-hub-capsule.cz-hx-shine::after {
+  content: ''; position: absolute; inset: 0; pointer-events: none;
+  background: linear-gradient(105deg, transparent 35%, color-mix(in srgb, var(--text) 28%, transparent) 50%, transparent 65%);
+  transform: translateX(-120%);
+  animation: cz-hx-shine 900ms cubic-bezier(.4, 0, .2, 1) 2050ms both;
+}
+@keyframes cz-hx-shine { to { transform: translateX(120%); } }
