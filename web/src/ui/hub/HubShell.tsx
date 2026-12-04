@@ -1,54 +1,57 @@
 // 管家模式外壳：居中会话流 + 右上事项胶囊（点开右侧抽屉）+ 磨砂输入框。
-// 数据暂用演示数据（demoData.ts），后端「前台 / Worker」接入前发送只留在本地。
+// 数据全由 props 传入；后端（前台 / 调度 / 事项表）接入前 MainApp 不传，界面显示空态。
 // 入口：app/MainApp.tsx 在 mode === 'hub' 时渲染它，替代三栏 AppShell。
-import { useCallback, useRef, useState } from 'react';
-import { Badge } from '../kit';
+import { useCallback, useState } from 'react';
 import { HubComposer } from './HubComposer';
-import { HubFlow, type LocalMsg } from './HubFlow';
+import { HubFlow } from './HubFlow';
 import { ItemsCapsule } from './ItemsCapsule';
 import { ItemsDrawer } from './ItemsDrawer';
 import { ModeSwitch } from './ModeSwitch';
+import type { FlowEntry, HubItem } from './types';
 import './hub.css';
+
+const NO_ITEMS: HubItem[] = [];
+const NO_FLOW: FlowEntry[] = [];
 
 export interface HubShellProps {
   /** 无客户端标题栏时在顶栏左侧放「工作台 | 管家」切换 */
   showModeSwitch: boolean;
+  items?: HubItem[];
+  flow?: FlowEntry[];
+  /** 不传时输入框不可发送（前台未接入） */
+  onSend?: (text: string) => void;
+  /** 卡片回复：按事项 ID 直投执行方 */
+  onReply?: (itemId: number, text: string) => void;
+  /** 歧义候选：id 为 null 表示「都不是，新开一件」 */
+  onPick?: (entryKey: string, itemId: number | null) => void;
+  /** 在工作台打开该事项的会话 */
+  onOpenSession?: (itemId: number) => void;
 }
 
-export function HubShell({ showModeSwitch }: HubShellProps) {
+export function HubShell({ showModeSwitch, items = NO_ITEMS, flow = NO_FLOW, onSend, onReply, onPick, onOpenSession }: HubShellProps) {
   const [drawer, setDrawer] = useState<'none' | 'list' | number>('none');
-  const [local, setLocal] = useState<LocalMsg[]>([]);
-  const seq = useRef(0);
-  const scrollRef = useRef<HTMLDivElement>(null);
-
-  const send = useCallback((text: string) => {
-    setLocal((l) => [...l, { id: ++seq.current, text }]);
-    requestAnimationFrame(() => {
-      const el = scrollRef.current;
-      if (el) el.scrollTo({ top: el.scrollHeight });
-    });
-  }, []);
   const close = useCallback(() => setDrawer('none'), []);
 
   return (
     <div className="cz-hub">
       <header className="cz-hub__top">
         {showModeSwitch && <ModeSwitch mode="hub" />}
-        <Badge className="cz-hub__demo">演示数据</Badge>
         <span className="cz-hub-grow" />
-        <ItemsCapsule open={drawer !== 'none'} onClick={() => setDrawer(drawer === 'none' ? 'list' : 'none')} />
+        <ItemsCapsule items={items} open={drawer !== 'none'} onClick={() => setDrawer(drawer === 'none' ? 'list' : 'none')} />
       </header>
 
       <main className="cz-hub__main">
-        <div className="cz-hub__scroll" ref={scrollRef}>
-          <HubFlow onOpen={setDrawer} local={local} />
+        <div className="cz-hub__scroll">
+          <HubFlow flow={flow} items={items} onOpen={setDrawer} onReply={onReply} onPick={onPick} />
         </div>
         <div className="cz-hub__dock">
-          <HubComposer onSend={send} />
+          <HubComposer onSend={onSend} />
         </div>
       </main>
 
-      {drawer !== 'none' && <ItemsDrawer view={drawer} onView={setDrawer} onClose={close} />}
+      {drawer !== 'none' && (
+        <ItemsDrawer items={items} view={drawer} onView={setDrawer} onClose={close} onReply={onReply} onOpenSession={onOpenSession} />
+      )}
     </div>
   );
 }

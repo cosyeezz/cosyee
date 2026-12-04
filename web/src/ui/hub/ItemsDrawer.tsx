@@ -3,7 +3,7 @@
 import { useEffect, useState } from 'react';
 import { Icon } from '../icons/Icon';
 import { Badge, Button, GhostButton, IconButton, MeterBar, StatusDot } from '../kit';
-import { ITEMS, STATE_LABEL, dotProps, itemCounts, type HubItem, type ItemState } from './demoData';
+import { STATE_LABEL, dotProps, itemCounts, type HubItem, type ItemState } from './types';
 
 function ItemRow({ it, onOpen }: { it: HubItem; onOpen: (id: number) => void }) {
   return (
@@ -20,13 +20,24 @@ function ItemRow({ it, onOpen }: { it: HubItem; onOpen: (id: number) => void }) 
   );
 }
 
-function ItemsList({ onOpen }: { onOpen: (id: number) => void }) {
-  const c = itemCounts();
-  const total = ITEMS.length;
+function ItemsList({ items, onOpen }: { items: readonly HubItem[]; onOpen: (id: number) => void }) {
+  if (!items.length) {
+    return (
+      <div className="cz-hub-items">
+        <div className="cz-hub-empty">
+          <p className="cz-hub-empty__title">还没有事项</p>
+          <p className="cz-hub-empty__text">交代给管家的事会在这里列出进度和结果。</p>
+        </div>
+      </div>
+    );
+  }
+  const c = itemCounts(items);
+  const total = items.length;
+  const machines = new Set(items.map((i) => i.machine)).size;
   const groups: { label: string; states: ItemState[] }[] = [
     { label: '待处理', states: ['attention', 'failed'] },
     { label: '进行中', states: ['running'] },
-    { label: '今天完成', states: ['done'] },
+    { label: '已完成', states: ['done'] },
   ];
   return (
     <div className="cz-hub-items">
@@ -35,7 +46,7 @@ function ItemsList({ onOpen }: { onOpen: (id: number) => void }) {
           <b>{c.attention + c.failed}</b>
           <span>件等你</span>
         </div>
-        <div className="cz-hub-items__sub">进行中 {c.running} · 今天完成 {c.done} · 4 台机器</div>
+        <div className="cz-hub-items__sub">进行中 {c.running} · 已完成 {c.done} · {machines} 台机器</div>
         <MeterBar
           className="cz-hub-items__meter"
           ariaLabel="事项占比"
@@ -47,7 +58,8 @@ function ItemsList({ onOpen }: { onOpen: (id: number) => void }) {
         />
       </div>
       {groups.map((g) => {
-        const list = ITEMS.filter((i) => g.states.includes(i.state));
+        const list = items.filter((i) => g.states.includes(i.state));
+        if (!list.length) return null;
         return (
           <section key={g.label} className="cz-hub-group">
             <div className="cz-hub-group__label">
@@ -64,9 +76,35 @@ function ItemsList({ onOpen }: { onOpen: (id: number) => void }) {
   );
 }
 
-function ItemDetail({ id, onBack }: { id: number; onBack: () => void }) {
-  const it = ITEMS.find((i) => i.id === id) ?? ITEMS[0];
+function ItemDetail({ it, onBack, onReply, onOpenSession }: {
+  it: HubItem;
+  onBack: () => void;
+  onReply?: (itemId: number, text: string) => void;
+  onOpenSession?: (itemId: number) => void;
+}) {
   const [more, setMore] = useState(false);
+  const [replying, setReplying] = useState(false);
+  const [draft, setDraft] = useState('');
+  const r = it.report ?? {};
+  const files = r.files ?? [];
+  const hasMore = files.length > 0 || !!r.process;
+  const send = () => {
+    const t = draft.trim();
+    if (!t || !onReply) return;
+    onReply(it.id, t);
+    setDraft('');
+    setReplying(false);
+  };
+  const rows: { label: string; cls?: string; value?: string; mono?: boolean }[] = [
+    { label: '结论', value: r.conclusion },
+    { label: '需要你决定', cls: 'is-accent', value: r.decision?.q },
+    { label: '和要求不一致', cls: 'is-warn', value: r.deviation },
+    { label: '风险', cls: 'is-warn', value: r.risk },
+    { label: '已执行的外部动作', value: r.actions },
+    { label: '验证', value: r.verify, mono: true },
+    { label: '注入的历史', value: r.history },
+  ];
+  const shown = rows.filter((x) => x.value);
   return (
     <div className="cz-hub-detail">
       <div className="cz-hub-detail__head">
@@ -81,53 +119,81 @@ function ItemDetail({ id, onBack }: { id: number; onBack: () => void }) {
       <div className="cz-hub-detail__chips">
         <Badge><StatusDot {...dotProps(it.state)} />{STATE_LABEL[it.state]}</Badge>
         <Badge><Icon name="collab-pc" size={12} />{it.machine}</Badge>
-        <Badge>implement · Opus 5.5</Badge>
-        <Badge>用时 18 分钟</Badge>
+        {it.agent && <Badge>{it.agent}</Badge>}
+        {it.elapsed && <Badge>{it.elapsed}</Badge>}
       </div>
 
-      <dl className="cz-hub-report">
-        <dt>结论</dt>
-        <dd>按 requestId 去重，重复请求返回首次结果；单测已补。</dd>
-        <dt className="is-accent">需要你决定</dt>
-        <dd>旧版客户端会重复传同一个 requestId 但金额不同，要兼容吗？</dd>
-        <dt className="is-warn">和要求不一致</dt>
-        <dd>对账脚本没改：没有生产库只读权限。</dd>
-        <dt>验证</dt>
-        <dd className="cz-hub-mono">npm test -- refund　42/42 通过</dd>
-        <dt>注入的历史</dt>
-        <dd>「支付重构」#4 的 3 条结论 · 来自本机会话 a91f…</dd>
-      </dl>
+      {shown.length > 0 ? (
+        <dl className="cz-hub-report">
+          {shown.map((x) => (
+            <div key={x.label} className="cz-hub-report__row">
+              <dt className={x.cls}>{x.label}</dt>
+              <dd className={x.mono ? 'cz-hub-mono' : undefined}>{x.value}</dd>
+            </div>
+          ))}
+        </dl>
+      ) : (
+        <p className="cz-hub-empty__text">{it.meta}</p>
+      )}
 
-      <button type="button" className="cz-hub-more" onClick={() => setMore((v) => !v)} aria-expanded={more}>
-        <Icon name={more ? 'chevron-down' : 'chevron-right'} size={13} />
-        过程与改动明细
-        <span>6 个文件 · 31 次工具调用</span>
-      </button>
-      {more && (
-        <ul className="cz-hub-files">
-          <li>server/src/pay/refund.ts <span>+48 −12</span></li>
-          <li>server/src/pay/idempotency.ts <span>+71</span></li>
-          <li>server/src/pay/refund.test.ts <span>+96</span></li>
-        </ul>
+      {hasMore && (
+        <>
+          <button type="button" className="cz-hub-more" onClick={() => setMore((v) => !v)} aria-expanded={more}>
+            <Icon name={more ? 'chevron-down' : 'chevron-right'} size={13} />
+            过程与改动明细
+            <span>{[files.length ? `${files.length} 个文件` : '', r.process ?? ''].filter(Boolean).join(' · ')}</span>
+          </button>
+          {more && files.length > 0 && (
+            <ul className="cz-hub-files">
+              {files.map((f) => (
+                <li key={f.path}>{f.path}{f.diff && <span>{f.diff}</span>}</li>
+              ))}
+            </ul>
+          )}
+        </>
+      )}
+
+      {replying && (
+        <div className="cz-hub-reply">
+          <span className="cz-hub-reply__id">#{it.id}</span>
+          <input
+            className="cz-hub-reply__input"
+            placeholder="重做、补充要求或提问，直接发给这件事的执行方"
+            aria-label={`回复 #${it.id}`}
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); send(); }
+            }}
+            autoFocus
+          />
+          <IconButton aria-label="发送" size="sm" variant="neutral" onClick={send} disabled={!draft.trim()}>
+            <Icon name="send" size={13} />
+          </IconButton>
+        </div>
       )}
 
       <div className="cz-hub-detail__foot">
-        <GhostButton><Icon name="open" size={13} /> 在工作台打开会话</GhostButton>
+        <GhostButton disabled={!onOpenSession} onClick={() => onOpenSession?.(it.id)}><Icon name="open" size={13} /> 在工作台打开会话</GhostButton>
         <span className="cz-hub-grow" />
-        <Button size="sm">回复这件事</Button>
+        <Button size="sm" disabled={!onReply} onClick={() => setReplying((v) => !v)}>回复这件事</Button>
       </div>
     </div>
   );
 }
 
 export interface ItemsDrawerProps {
+  items: readonly HubItem[];
+  onReply?: (itemId: number, text: string) => void;
+  onOpenSession?: (itemId: number) => void;
   /** 'list' 显示列表，数字显示该事项详情 */
   view: 'list' | number;
   onView: (v: 'list' | number) => void;
   onClose: () => void;
 }
 
-export function ItemsDrawer({ view, onView, onClose }: ItemsDrawerProps) {
+export function ItemsDrawer({ items, view, onView, onClose, onReply, onOpenSession }: ItemsDrawerProps) {
+  const detail = typeof view === 'number' ? items.find((i) => i.id === view) : undefined;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') { e.stopPropagation(); onClose(); }
@@ -139,10 +205,10 @@ export function ItemsDrawer({ view, onView, onClose }: ItemsDrawerProps) {
     <>
       <div className="cz-hub-scrim" onClick={onClose} aria-hidden="true" />
       <aside className="cz-hub-drawer" role="dialog" aria-label="事项">
-        {typeof view === 'number' ? (
-          <ItemDetail id={view} onBack={() => onView('list')} />
+        {detail ? (
+          <ItemDetail key={detail.id} it={detail} onBack={() => onView('list')} onReply={onReply} onOpenSession={onOpenSession} />
         ) : (
-          <ItemsList onOpen={(id) => onView(id)} />
+          <ItemsList items={items} onOpen={(id) => onView(id)} />
         )}
       </aside>
     </>

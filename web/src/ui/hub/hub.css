@@ -20,15 +20,16 @@
   display: flex; align-items: center; gap: var(--sp-2);
   padding: var(--sp-3) var(--sp-3) var(--sp-2) var(--sp-4);
 }
-.cz-hub__demo { opacity: .7; }
 .cz-hub__main { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .cz-hub__scroll { flex: 1; min-height: 0; overflow-y: auto; }
 .cz-hub__dock { flex: none; padding: 0 var(--sp-5) var(--sp-4); }
 
 /* 会话流 */
 .cz-hub-flow { max-width: 720px; margin: 0 auto; padding: var(--sp-4) var(--sp-5) var(--sp-6); display: flex; flex-direction: column; gap: var(--sp-4); }
-.cz-hub-local { display: flex; flex-direction: column; gap: var(--sp-4); }
-.cz-hub-day { align-self: center; font-size: var(--fs-2xs); letter-spacing: .06em; color: var(--text-3); }
+.cz-hub-flow--empty { min-height: 100%; justify-content: center; }
+.cz-hub-empty { display: flex; flex-direction: column; align-items: center; gap: var(--sp-1); padding: var(--sp-6) var(--sp-4); text-align: center; }
+.cz-hub-empty__title { margin: 0; font-size: var(--fs-lg); font-weight: 600; color: var(--text); }
+.cz-hub-empty__text { margin: 0; font-size: var(--fs-sm); line-height: 1.55; color: var(--text-3); }
 .cz-hub-user { display: flex; justify-content: flex-end; }
 .cz-hub-user__bubble {
   max-width: 78%;
@@ -115,8 +116,9 @@ button.cz-hub-receipt:active { transform: scale(.98); }
   box-shadow: var(--mat-hi);
   transition: background-color .15s, border-color .15s, transform .12s;
 }
-.cz-hub-opt:hover { background: var(--bg-hover); }
-.cz-hub-opt:active { transform: scale(.96); }
+.cz-hub-opt:hover:not(:disabled) { background: var(--bg-hover); }
+.cz-hub-opt:disabled { cursor: default; opacity: .55; }
+.cz-hub-opt:active:not(:disabled) { transform: scale(.96); }
 .cz-hub-opt.is-on { background: var(--accent); color: var(--on-accent); border-color: transparent; }
 .cz-hub-opt--ghost { background: none; border-style: dashed; color: var(--text-2); box-shadow: none; }
 .cz-hub-opt__id { color: var(--text-3); font-variant-numeric: tabular-nums; }
@@ -217,6 +219,7 @@ button.cz-hub-receipt:active { transform: scale(.98); }
 .cz-hub-detail__title { font-size: var(--fs-lg); font-weight: 600; overflow-wrap: anywhere; }
 .cz-hub-detail__chips { display: flex; flex-wrap: wrap; gap: var(--sp-1); }
 .cz-hub-report { margin: 0; display: grid; grid-template-columns: 1fr; gap: var(--sp-1); }
+.cz-hub-report__row { display: contents; }
 .cz-hub-report dt { margin-top: var(--sp-2); font-size: var(--fs-2xs); letter-spacing: .06em; color: var(--text-3); }
 .cz-hub-report dt.is-accent { color: color-mix(in srgb, var(--dot-attention) 62%, var(--text)); }
 .cz-hub-report dt.is-warn { color: color-mix(in srgb, var(--warn) 58%, var(--text)); }

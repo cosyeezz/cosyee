@@ -1,1 +1,1 @@
-- 管家模式：工作台 / 管家切换、cz-mode 与 cosyee:mode 事件、标题栏兼容注入、HubShell 与演示数据 → hub-mode.md
+- 管家模式：工作台 / 管家切换、cz-mode 与 cosyee:mode 事件、标题栏兼容注入、HubShell 与数据类型（无演示数据）→ hub-mode.md

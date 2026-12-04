@@ -9,7 +9,7 @@ paths:
 
 ## 概要
 
-「管家」是和「工作台」并列的第二种界面：居中会话流 + 右上事项胶囊（点开右侧抽屉：事项列表 ↔ 详情）+ 磨砂输入框。目前只有前端，数据全是演示数据（`web/src/ui/hub/demoData.ts` 的 `ITEMS` 与 `HubFlow.tsx` 里的示例流），后端「前台 / Worker」未接入：`HubComposer` 发送只把话追加到本地流并跟一行「前台尚未接入」回执，顶栏有「演示数据」小标记。接后端时替换 demoData 与 HubFlow 的示例，组件 props 不变。
+「管家」是和「工作台」并列的第二种界面：居中会话流 + 右上事项胶囊（点开右侧抽屉：事项列表 ↔ 详情）+ 磨砂输入框。目前只有前端、不含任何演示数据：`HubShell` 的 `items` / `flow` / `onSend` / `onReply` / `onPick` / `onOpenSession` 全由 props 传入（类型在 `web/src/ui/hub/types.ts`：`HubItem`、`ItemReport` 固定字段交付报告、`FlowEntry`），MainApp 暂不传，界面显示空态，输入框显示「管家尚未接入」不可发送。接后端时由 MainApp 传这些 props 即可。
 
 - 模式状态：`core/hubMode.ts`，`'work' | 'hub'`，localStorage 键 `cz-mode`（默认 work，work 时删键）；`titlebar.js` 的 CARRY 带着它切服务器。
 - 事件：切换控件派发 `window` 的 `cosyee:mode`，detail `{ mode, x, y }`（x/y 为被点分段中心，圆形揭幕圆心）；MainApp 切完派发 `cosyee:mode-state`，detail `{ mode }`，标题栏据此同步高亮。
