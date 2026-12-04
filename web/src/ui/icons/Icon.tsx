@@ -53,6 +53,8 @@ export type IconName =
   | 'chart' | 'alert'
   // Markdown 编辑器：左右互换、分栏、预览
   | 'swap-h' | 'md-split' | 'md-preview'
+  // 侧栏「跨机协作」组：显示器里一对反向箭头
+  | 'collab-pc'
   // 图片查看器：缩小、左箭头
   | 'minus' | 'chevron-left'
   // 委派任务暂停
@@ -515,6 +517,15 @@ const SIMPLE: Record<string, JSX.Element> = {
     <>
       <path d="M8 2.6L13.8 13H2.2z" />
       <path d="M8 6.4v3.2M8 11.4v.01" />
+    </>
+  ),
+  // 跨机协作：带底座的显示器，屏内上下两支反向水平箭头
+  'collab-pc': (
+    <>
+      <rect x="1.8" y="2.2" width="12.4" height="8.6" rx="1.6" />
+      <path d="M8 10.8v2.8M5.6 13.6h4.8" />
+      <path className="icon-part-a" d="M4.6 5.2h6.8M9.9 3.9l1.5 1.3-1.5 1.3" />
+      <path className="icon-part-b" d="M11.4 7.8H4.6M6.1 6.5L4.6 7.8l1.5 1.3" />
     </>
   ),
   // 左右互换：上下两支反向水平箭头（分开命名，悬停时可各自做轻微方向位移）

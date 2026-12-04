@@ -172,7 +172,7 @@ export const Sidebar = memo(function Sidebar({
                     aria-expanded={open}
                     title={g.title ?? g.path}
                   >
-                    <Icon name={g.virtual ? 'swap-h' : 'folder'} size={15} />
+                    <Icon name={g.virtual ? 'collab-pc' : 'folder'} size={15} />
                     <span className="cz-sidebar__group-name">{g.name}</span>
                     <Icon name={open ? 'chevron-down' : 'chevron-right'} size={14} />
                   </button>
