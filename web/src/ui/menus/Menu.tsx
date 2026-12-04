@@ -86,7 +86,9 @@ export function Menu({ anchor, items, onClose, placement = 'top', align = 'start
     const m = 8;
     const a = at ? { top: at.y, bottom: at.y, left: at.x, right: at.x } : anchor!.getBoundingClientRect();
     const w = panel.offsetWidth;
-    const h = panel.scrollHeight + (panel.offsetHeight - panel.clientHeight);
+    // 带二级菜单的面板不限高，直接量 offsetHeight：绝对定位的二级面板伸出底部时会撑大 scrollHeight，
+    // 面板随之上移、指针移出父行、二级面板卸载、面板落回——父组件每次重渲染都重新定位，就来回抖
+    const h = scrollable ? panel.scrollHeight + (panel.offsetHeight - panel.clientHeight) : panel.offsetHeight;
     const gap = at ? 2 : 6;
     const roomTop = a.top - gap - (vb.top + m);
     const roomBottom = vb.bottom - m - (a.bottom + gap);

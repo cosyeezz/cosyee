@@ -1,5 +1,5 @@
 // 模型菜单：触发按钮（模型名 · 强度）+ 弹出菜单。内容见 SPEC §5 与 shared/models.ts。
-import { useRef, useState } from 'react';
+import { memo, useRef, useState } from 'react';
 import type { ApiModelMap, CliModel, SessionConfig } from '@cosyee/shared';
 import { menuModelLabel } from '@cosyee/shared';
 import { Menu } from './Menu';
@@ -20,7 +20,8 @@ export interface ModelMenuProps {
   onRefreshModels?: () => Promise<unknown>;
 }
 
-export function ModelMenu({ config, onChange, disabled, ultracodeAvailable, modelMap, modelList, onRefreshModels }: ModelMenuProps) {
+// memo：props 都是稳定引用，会话流每帧重渲染输入框时不跟着重渲染
+export const ModelMenu = memo(function ModelMenu({ config, onChange, disabled, ultracodeAvailable, modelMap, modelList, onRefreshModels }: ModelMenuProps) {
   const [open, setOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const btnRef = useRef<HTMLButtonElement>(null);
@@ -68,4 +69,4 @@ export function ModelMenu({ config, onChange, disabled, ultracodeAvailable, mode
       )}
     </>
   );
-}
+});
