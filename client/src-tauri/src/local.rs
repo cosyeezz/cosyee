@@ -510,6 +510,7 @@ fn spawn_server(entry: &Path, tailnet: bool) -> Result<bool, String> {
     if running() {
         return Ok(false);
     }
+    crate::logs::job_line(&format!("启动服务端 来源={}", crate::logs::origin()));
     let lf = log_file();
     crate::logs::rotate_server_log(&lf);
     let file = std::fs::File::create(&lf).map_err(|e| format!("无法写日志 {}：{e}", lf.display()))?;
@@ -882,7 +883,9 @@ pub(crate) enum OpError {
 /// 后台跑一个任务；返回时任务状态已经是 running，结束后才释放操作锁
 fn spawn_job(kind: &'static str, guard: BusyGuard, f: impl FnOnce() -> Result<(), String> + Send + 'static) {
     begin_job(kind);
+    let origin = crate::logs::origin();
     std::thread::spawn(move || {
+        let _origin = crate::logs::set_origin(origin);
         let _ = finish_job(f());
         drop(guard);
     });
