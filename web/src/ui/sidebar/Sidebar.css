@@ -181,11 +181,12 @@
 .cz-sidebar__menu-item:focus-within .cz-sidebar__menu-main,
 .cz-sidebar__menu-item:has(.cz-sidebar__confirm-wrap:where(.is-open)) .cz-sidebar__menu-main { padding-right: 108px; }
 
-/* ───── 置顶区 ───── */
+/* ───── 置顶区 ─────
+ * 按内容高度全部展开，不设比例上限；下方的工作空间列表只占剩余高度（自己滚动）。
+ * 只有置顶多到连工作空间列表最小高度（60px）都放不下时，置顶区才收缩并在内部滚动。 */
 .cz-sidebar__pinned {
   flex: 0 1 auto;
   min-height: 0;
-  max-height: 38%;
   display: flex;
   flex-direction: column;
 }
