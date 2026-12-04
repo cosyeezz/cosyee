@@ -360,7 +360,7 @@ export const UserMessage = memo(function UserMessage({
       <div className={`cz-flow__bubble cz-spot${peer ? ' cz-flow__bubble--peer' : ''}${collapsed ? ' is-collapsed' : ''}`} ref={bubbleRef}>
         {peer && (
           <div className="cz-flow__peer-from" title={peer.title ? `来自 ${peer.machine} · 会话「${peer.title}」` : `来自 ${peer.machine}`}>
-            <Icon name="swap-h" size={13} className="cz-flow__peer-icon" />
+            <Icon name="collab-pc" size={13} className="cz-flow__peer-icon" />
             <span className="cz-flow__peer-machine">来自 {peer.machine}</span>
             {peer.title && <span className="cz-flow__peer-title">· 会话「{peer.title}」</span>}
           </div>

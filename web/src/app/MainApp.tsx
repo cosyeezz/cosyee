@@ -2622,7 +2622,7 @@ export function MainApp() {
                 aria-label="跨机协同"
                 aria-pressed={collabOpen}
               >
-                <Icon name="swap-h" size={18} />
+                <Icon name="collab-pc" size={18} />
               </button>
             )}
             {toolPlacement.design && (

@@ -320,7 +320,7 @@ export default function CollabPanel({
                   if (onJump(r.latestId) !== false && !inline) onClose();
                 }}
               >
-                <Icon name="swap-h" size={14} className="cz-collab-recv__ic" />
+                <Icon name="collab-pc" size={14} className="cz-collab-recv__ic" />
                 <span className="cz-collab-recv__text">
                   <span className="cz-collab-recv__title">{r.title.trim() || '（未命名会话）'}</span>
                   <span className="cz-collab-recv__meta">来自 {r.machine} · {r.count} 个会话</span>
