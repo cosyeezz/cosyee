@@ -21,6 +21,8 @@ mod http_client;
 #[cfg(desktop)]
 mod local;
 #[cfg(desktop)]
+mod logs;
+#[cfg(desktop)]
 mod manage;
 // Android 也要：tailnet_unified_peers 和内置 Tailscale 的本机节点信息用到它
 mod peers;

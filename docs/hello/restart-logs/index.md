@@ -1,0 +1,1 @@
+- 服务重启与日志：server.log 轮转与 7 天清理、客户端任务日志、进程退出记录、rebuild 流程与排查顺序 → restart-logs.md

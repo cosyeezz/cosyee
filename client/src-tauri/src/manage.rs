@@ -536,6 +536,7 @@ pub async fn dispatch(method: &str, path: &str, body: Option<Value>, ctx: Ctx) -
 }
 
 fn handle(route: Route, body: &Value, ctx: Ctx) -> Result<Value, ApiErr> {
+    let _origin = crate::logs::set_origin(crate::logs::origin_label(ctx.daemon, ctx.loopback));
     match route {
         Route::Status => to_value(status(ctx.daemon)),
         Route::SetConfig => {

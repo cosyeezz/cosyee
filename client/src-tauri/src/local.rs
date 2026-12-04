@@ -30,7 +30,9 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn log(line: impl Into<String>) {
     if let Ok(mut l) = LOG.lock() {
-        l.push(line.into());
+        let line = line.into();
+        crate::logs::job_line(&line);
+        l.push(line);
     }
 }
 
@@ -84,6 +86,7 @@ fn clear_job() {
 
 fn begin_job(kind: &'static str) {
     clear_log();
+    crate::logs::job_start(kind);
     *job_slot() = Some(Job {
         kind,
         state: "running",
@@ -107,6 +110,10 @@ fn finish_job<T>(result: Result<T, String>) -> Result<T, String> {
     if let Err(e) = &result {
         log(e.clone());
     }
+    crate::logs::job_line(&match &result {
+        Ok(_) => "任务结束 state=done".to_string(),
+        Err(e) => format!("任务失败 state=failed 原因={e}"),
+    });
     if let Some(j) = job_slot().as_mut() {
         j.state = if result.is_ok() { "done" } else { "failed" };
         j.error = result.as_ref().err().cloned();
@@ -504,6 +511,7 @@ fn spawn_server(entry: &Path, tailnet: bool) -> Result<bool, String> {
         return Ok(false);
     }
     let lf = log_file();
+    crate::logs::rotate_server_log(&lf);
     let file = std::fs::File::create(&lf).map_err(|e| format!("无法写日志 {}：{e}", lf.display()))?;
     let file2 = file.try_clone().map_err(|e| e.to_string())?;
     let entry_s = entry.to_string_lossy().into_owned();
@@ -580,6 +588,7 @@ pub async fn local_stop() -> Result<(), String> {
 }
 
 fn stop_inner() -> Result<(), String> {
+    crate::logs::job_line(&format!("停止服务端 来源={}", crate::logs::origin()));
     let r = http_local("POST", "/api/shutdown").ok_or("服务端没有运行")?;
     if !is_ok(&r) {
         return Err("这个服务端版本不支持从客户端停止（先更新），或者 7878 端口上是别的程序".into());

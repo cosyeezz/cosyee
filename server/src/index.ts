@@ -3,6 +3,7 @@
 import os from 'node:os';
 import { TAILSCALE_MODE, devPort, setTailscaleNames, tailscaleAddrs } from './security.js';
 import { runComponentsCli } from './components/cli.js';
+import { installProcessLog, logShutdownRequest } from './processLog.js';
 import { startServer } from './server.js';
 import { createTailnetIdentity, type TailnetIdentity } from './tailscaleHttps.js';
 
@@ -55,6 +56,7 @@ async function main(): Promise<void> {
   const shutdown = (sig: string) => {
     if (closing) return;
     closing = true;
+    logShutdownRequest(sig);
     console.log(`收到 ${sig}，正在关闭…`);
     const force = setTimeout(() => process.exit(1), 10_000);
     force.unref();
@@ -77,6 +79,7 @@ if (process.argv[2] === 'components') {
   console.info = console.error;
   void runComponentsCli(process.argv.slice(3)).then((code) => process.exit(code));
 } else {
+  installProcessLog({ version: typeof __COSYEE_VERSION__ === 'string' ? __COSYEE_VERSION__ : undefined });
   main().catch((e) => {
     console.error('启动失败:', e instanceof Error ? e.message : e);
     process.exit(1);
