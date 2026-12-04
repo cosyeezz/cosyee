@@ -58,7 +58,7 @@ function foldExtra(settings: SpeechSettingsView | null, status: SpeechStatus | n
 function foldTone(settings: SpeechSettingsView | null, status: SpeechStatus | null): 'on' | 'warn' {
   if (!settings || settings.provider === 'local') return 'on';
   const cloud = status?.cloud ?? (settings.hasKey ? 'ok' : 'no-key');
-  return cloud === 'ok' && status?.engine !== 'local' ? 'on' : 'warn';
+  return cloud === 'ok' && status?.engine !== 'local' && !status?.stopped?.tts3 ? 'on' : 'warn';
 }
 
 export function parsePronunciation(text: string): SpeechPronunciationRule[] {
@@ -213,7 +213,7 @@ function HeroCard({ settings, status, onProvider, onSaveKey }: {
   const inputRef = useRef<HTMLInputElement>(null);
 
   const cloud = status?.cloud ?? (settings.hasKey ? null : 'no-key');
-  const isWarn = settings.provider === 'doubao' && (cloud === 'error' || cloud === 'no-key' || status?.engine === 'local');
+  const isWarn = settings.provider === 'doubao' && (cloud === 'error' || cloud === 'no-key' || status?.engine === 'local' || !!status?.stopped?.tts3);
   const showKeyInput = editingKey || !settings.hasKey;
 
   const beginEdit = () => {
@@ -386,8 +386,10 @@ function ReadingGroup({
   const backupInfo = findSpeechVoice('tts2', settings.voice);
   const mainProbe = probeMap[probeKey('tts3', settings.voice3)];
   const backupProbe = probeMap[probeKey('tts2', settings.voice)];
-  const mainUnavail = mainProbe === 'denied' || mainProbe === 'not-found';
-  const backupUnavail = backupProbe === 'denied' || backupProbe === 'not-found';
+  const mainStopped = settings.provider === 'doubao' && !!status?.stopped?.tts3;
+  const backupStopped = settings.provider === 'doubao' && !!status?.stopped?.tts2;
+  const mainUnavail = mainStopped || mainProbe === 'denied' || mainProbe === 'not-found';
+  const backupUnavail = backupStopped || backupProbe === 'denied' || backupProbe === 'not-found';
 
   const previewEngine: VoiceProbeEngine = status?.engine === 'tts2' ? 'tts2' : 'tts3';
   const previewVoiceId = previewEngine === 'tts2' ? settings.voice : settings.voice3;
@@ -406,11 +408,12 @@ function ReadingGroup({
           <PopoverTrigger asChild>
             <Chip
               className="cz-sset__voice"
-              title={mainInfo ? `主音色（豆包 3.0）：${mainInfo.name}` : `主音色（豆包 3.0）：${settings.voice3}`}
+              title={`主音色（豆包 3.0）：${mainInfo?.name ?? settings.voice3}${mainStopped ? '（额度已停用）' : ''}`}
             >
               <StatusDot tone={mainUnavail ? 'warn' : 'ok'} className="cz-sset__dot" />
               <span className="cz-sset__slot">主</span>
-              <span className="cz-sset__name">{mainInfo?.name ?? '自定义'}</span>
+              <span className={mainStopped ? 'cz-sset__dim' : 'cz-sset__name'}>{mainInfo?.name ?? '自定义'}</span>
+              {mainStopped && <span className="cz-sset__off">已停用</span>}
               <Icon name="chevron-down" size={12} />
             </Chip>
           </PopoverTrigger>
@@ -432,11 +435,14 @@ function ReadingGroup({
           <PopoverTrigger asChild>
             <Chip
               className="cz-sset__voice"
-              title={backupInfo ? `备用音色（豆包 2.0）：${backupInfo.name}` : `备用音色（豆包 2.0）：${settings.voice}`}
+              title={`备用音色（豆包 2.0）：${backupInfo?.name ?? settings.voice}${backupStopped ? '（额度已停用）' : mainStopped ? '（当前在用）' : ''}`}
             >
-              {backupUnavail && <StatusDot tone="warn" className="cz-sset__dot" />}
+              {backupUnavail
+                ? <StatusDot tone="warn" className="cz-sset__dot" />
+                : mainStopped && <StatusDot tone="ok" className="cz-sset__dot" />}
               <span className="cz-sset__slot">备</span>
-              <span className="cz-sset__dim">{backupInfo?.name ?? '自定义'}</span>
+              <span className={mainStopped && !backupStopped ? 'cz-sset__name' : 'cz-sset__dim'}>{backupInfo?.name ?? '自定义'}</span>
+              {backupStopped && <span className="cz-sset__off">已停用</span>}
               <Icon name="chevron-down" size={12} />
             </Chip>
           </PopoverTrigger>

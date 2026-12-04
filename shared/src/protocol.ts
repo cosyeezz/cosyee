@@ -2030,7 +2030,7 @@ export interface SpeechStatus {
   quotaExhausted: boolean;
   /** 各项云端能力是否已因额度/上限停用 */
   stopped?: Record<SpeechUsageKind, boolean>;
-  /** 全部云端朗读停用并回退本机时的提示文案 */
+  /** 云端朗读停用提示：全部停用回退本机，或仅 3.0 停用改走 2.0 */
   quotaNotice?: string;
 }
 

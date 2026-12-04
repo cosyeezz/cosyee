@@ -221,12 +221,21 @@ export class Speech {
     const ttsCloudReady = settings.provider === 'doubao' && cloud === 'ok' && engine !== 'local';
     const sttCloudReady = settings.provider === 'doubao' && cloud === 'ok' && !stopped.asr;
     const quotaExhausted = settings.provider === 'doubao' && (usageView.ttsStopped || usageView.asrStopped);
+    const tts3Reason = usageView.items.tts3.stopReason;
     const quotaNotice =
-      settings.provider === 'doubao' && usageView.ttsStopped
-        ? settings.billing === 'allow-paid'
-          ? '豆包云端本月费用已达上限，已自动切换为本机朗读'
-          : '豆包云端免费朗读额度已用完，已自动切换为本机朗读'
-        : undefined;
+      settings.provider !== 'doubao'
+        ? undefined
+        : usageView.ttsStopped
+          ? settings.billing === 'allow-paid'
+            ? '豆包云端本月费用已达上限，已自动切换为本机朗读'
+            : '豆包云端免费朗读额度已用完，已自动切换为本机朗读'
+          : stopped.tts3
+            ? tts3Reason === 'free-quota'
+              ? '豆包 3.0 免费额度已用完，朗读已改用 2.0 备用音色'
+              : tts3Reason === 'expired'
+                ? '豆包 3.0 免费期已过，朗读已改用 2.0 备用音色'
+                : '豆包 3.0 已达费用上限，朗读已改用 2.0 备用音色'
+            : undefined;
 
     return {
       tts: ttsCloudReady ? { phase: 'ready' } : localSt.tts,

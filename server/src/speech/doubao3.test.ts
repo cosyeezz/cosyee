@@ -482,7 +482,10 @@ describe('引擎链切换（3.0 → 2.0 → 本机）与缓存 id', () => {
 
     // 2. 校准 tts3 剩余 0（>=98%）→ 自动跳过 3.0 改走 2.0
     speech.calibrateUsage('tts3', 0);
-    expect(speech.status().engine).toBe('tts2');
+    const st2 = speech.status();
+    expect(st2.engine).toBe('tts2');
+    expect(st2.stopped?.tts3).toBe(true);
+    expect(st2.quotaNotice).toContain('3.0');
     const prep2 = speech.ttsPrepare('你好世界。');
     // 同文本但引擎不同，缓存 id 必须不同
     expect(prep2.id).not.toBe(prep1.id);

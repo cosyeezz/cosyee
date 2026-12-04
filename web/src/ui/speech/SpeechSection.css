@@ -281,6 +281,16 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* 额度停用标记：音色芯片内的小号警示字 */
+.cz-sset__off {
+  flex: none;
+  padding: 0 5px;
+  border-radius: var(--r-pill);
+  background: color-mix(in srgb, var(--warn) 14%, transparent);
+  color: var(--cz-sset-warn-ink);
+  font-size: var(--fs-2xs);
+  line-height: 16px;
+}
 .cz-sset__arrow { color: var(--cz-sset-dim); margin: 0 -1px; flex: none; }
 
 /* 可删除芯片：悬停或聚焦时展开 ×，非悬停保持紧凑 */

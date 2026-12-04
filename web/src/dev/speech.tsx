@@ -30,10 +30,10 @@ import { FoldGroupContext, useFoldGroupState } from '../ui/context/Fold';
 import { SpeechSection } from '../ui/speech/SpeechSection';
 import SpeechUsagePanel from '../ui/speech/SpeechUsagePanel';
 
-type DevState = 'doubao' | 'local' | 'unconfigured' | 'picker';
+type DevState = 'doubao' | 'tts3-off' | 'local' | 'unconfigured' | 'picker';
 type Theme = 'dark' | 'light';
 
-const STATES: readonly DevState[] = ['doubao', 'local', 'unconfigured', 'picker'];
+const STATES: readonly DevState[] = ['doubao', 'tts3-off', 'local', 'unconfigured', 'picker'];
 const DEFAULT_WIDTH = 360;
 const KEY_HINT = '8f2a';
 const PROBE_STORAGE_KEY = 'cosyee.speech.voiceProbe.v1';
@@ -189,9 +189,10 @@ function buildFixtures(state: DevState): { settings: SpeechSettingsView; status:
       stt: { phase: 'ready' },
       provider: isLocal ? 'local' : 'doubao',
       cloud: 'ok',
-      engine: isLocal ? 'local' : 'tts3',
+      engine: isLocal ? 'local' : state === 'tts3-off' ? 'tts2' : 'tts3',
       quotaExhausted: false,
-      stopped: { tts3: false, tts2: false, asr: false },
+      stopped: { tts3: state === 'tts3-off', tts2: false, asr: false },
+      ...(state === 'tts3-off' ? { quotaNotice: '豆包 3.0 免费额度已用完，朗读已改用 2.0 备用音色' } : {}),
     },
   };
 }
