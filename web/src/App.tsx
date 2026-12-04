@@ -3,8 +3,9 @@
 import { lazy, Suspense } from 'react';
 import { MainApp } from './app/MainApp';
 import { isPopoutPage } from './ui/browser/popout';
+import { lazyRetry } from './core/lazyRetry';
 
-const BrowserWindowApp = lazy(() => import('./ui/browser/BrowserWindowApp').then((m) => ({ default: m.BrowserWindowApp })));
+const BrowserWindowApp = lazyRetry(() => import('./ui/browser/BrowserWindowApp').then((m) => ({ default: m.BrowserWindowApp })), 'browser-window-app');
 const devPages = import.meta.glob<{ default: React.ComponentType }>('./dev/*.tsx');
 
 export function App() {

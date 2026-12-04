@@ -1,5 +1,6 @@
 // 主界面接线：把 api / socket / reducer 与 C3–C5 的组件连起来。组件本身不直接访问后端。
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { lazyRetry } from '../core/lazyRetry';
 import {
   BUILTIN_PRICES, hasModelMapping, normalizeDisabledAgents,
   type Account, type AccountList, type Attachment, type Bootstrap, type BrowserPickResult, type CachePoint, type CliModelList, type DelegateBackendId, type DelegateJobInfo, type DelegateRunRoute, type DeletedSession, type DrainStateView, type PendingPrompt, type PriceTable, type PromptReply, type QueueMode, type ReplySource,
@@ -61,27 +62,27 @@ import { hasPendingAutoCheckin, type CheckinOverview } from '../core/checkin/typ
 import { useToolboxPlacement, type ToolboxToolId } from '../core/toolbox/prefs';
 import { ToolboxMenu } from '../ui/toolbox/ToolboxMenu';
 
-const ContextPanel = lazy(() => import('../ui/context/ContextPanel').then((m) => ({ default: m.ContextPanel })));
-const ChartRail = lazy(() => import('../ui/context/ChartRail').then((m) => ({ default: m.ChartRail })));
-const SessionDock = lazy(() => import('../ui/flow/SessionDock').then((m) => ({ default: m.SessionDock })));
-const VideoJobs = lazy(() => import('../ui/video/VideoJobs').then((m) => ({ default: m.VideoJobs })));
-const SubagentOverlay = lazy(() => import('../ui/flow/SubagentOverlay').then((m) => ({ default: m.SubagentOverlay })));
-const FilePreview = lazy(() => import('../ui/files/FilePreview').then((m) => ({ default: m.FilePreview })));
-const ImageViewer = lazy(() => import('../ui/files/ImageViewer').then((m) => ({ default: m.ImageViewer })));
-const BrowserPanel = lazy(() => import('../ui/browser/BrowserPanel').then((m) => ({ default: m.BrowserPanel })));
-const TerminalPanel = lazy(() => import('../ui/terminal/TerminalPanel').then((m) => ({ default: m.TerminalPanel })));
-const PickerDialog = lazy(() => import('../ui/files/PickerDialog').then((m) => ({ default: m.PickerDialog })));
-const EvolvePanel = lazy(() => import('../ui/evolve/EvolvePanel').then((m) => ({ default: m.EvolvePanel })));
-const PromptPanel = lazy(() => import('../ui/prompt/PromptPanel').then((m) => ({ default: m.PromptPanel })));
-const TwoFactorPanel = lazy(() => import('../ui/twofa/TwoFactorPanel'));
-const CheckinPanel = lazy(() => import('../ui/checkin/CheckinPanel'));
-const TailnetPanel = lazy(() => import('../ui/tailnet/TailnetPanel'));
-const CollabPanel = lazy(() => import('../ui/collab/CollabPanel'));
-const SpeechUsagePanel = lazy(() => import('../ui/speech/SpeechUsagePanel'));
-const FilesPanel = lazy(() => import('../ui/transfer/FilesPanel'));
-const DesignSystemPanel = lazy(() => import('../ui/designSystem/DesignSystemPanel'));
+const ContextPanel = lazyRetry(() => import('../ui/context/ContextPanel').then((m) => ({ default: m.ContextPanel })), 'context-panel');
+const ChartRail = lazyRetry(() => import('../ui/context/ChartRail').then((m) => ({ default: m.ChartRail })), 'chart-rail');
+const SessionDock = lazyRetry(() => import('../ui/flow/SessionDock').then((m) => ({ default: m.SessionDock })), 'session-dock');
+const VideoJobs = lazyRetry(() => import('../ui/video/VideoJobs').then((m) => ({ default: m.VideoJobs })), 'video-jobs');
+const SubagentOverlay = lazyRetry(() => import('../ui/flow/SubagentOverlay').then((m) => ({ default: m.SubagentOverlay })), 'subagent-overlay');
+const FilePreview = lazyRetry(() => import('../ui/files/FilePreview').then((m) => ({ default: m.FilePreview })), 'file-preview');
+const ImageViewer = lazyRetry(() => import('../ui/files/ImageViewer').then((m) => ({ default: m.ImageViewer })), 'image-viewer');
+const BrowserPanel = lazyRetry(() => import('../ui/browser/BrowserPanel').then((m) => ({ default: m.BrowserPanel })), 'browser-panel');
+const TerminalPanel = lazyRetry(() => import('../ui/terminal/TerminalPanel').then((m) => ({ default: m.TerminalPanel })), 'terminal-panel');
+const PickerDialog = lazyRetry(() => import('../ui/files/PickerDialog').then((m) => ({ default: m.PickerDialog })), 'picker-dialog');
+const EvolvePanel = lazyRetry(() => import('../ui/evolve/EvolvePanel').then((m) => ({ default: m.EvolvePanel })), 'evolve-panel');
+const PromptPanel = lazyRetry(() => import('../ui/prompt/PromptPanel').then((m) => ({ default: m.PromptPanel })), 'prompt-panel');
+const TwoFactorPanel = lazyRetry(() => import('../ui/twofa/TwoFactorPanel'), 'two-factor-panel');
+const CheckinPanel = lazyRetry(() => import('../ui/checkin/CheckinPanel'), 'checkin-panel');
+const TailnetPanel = lazyRetry(() => import('../ui/tailnet/TailnetPanel'), 'tailnet-panel');
+const CollabPanel = lazyRetry(() => import('../ui/collab/CollabPanel'), 'collab-panel');
+const SpeechUsagePanel = lazyRetry(() => import('../ui/speech/SpeechUsagePanel'), 'speech-usage-panel');
+const FilesPanel = lazyRetry(() => import('../ui/transfer/FilesPanel'), 'files-panel');
+const DesignSystemPanel = lazyRetry(() => import('../ui/designSystem/DesignSystemPanel'), 'design-system-panel');
 import type { EntityTarget } from '../ui/preview/EntityPreview';
-const EntityPreview = lazy(() => import('../ui/preview/EntityPreview').then((m) => ({ default: m.EntityPreview })));
+const EntityPreview = lazyRetry(() => import('../ui/preview/EntityPreview').then((m) => ({ default: m.EntityPreview })), 'entity-preview');
 import { Composer, type ComposerHandle } from '../ui/composer/Composer';
 import { writeSessionDraft } from '../ui/composer/draft';
 import { rewriteEvolve, withLocalCommands } from '../ui/composer/slash';
