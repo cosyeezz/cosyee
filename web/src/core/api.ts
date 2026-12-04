@@ -327,7 +327,9 @@ export const api = {
   recordDelegateProbe: (backend: DelegateBackendId) =>
     req<{ ok: true; data: { backend: DelegateBackendId; version: string; at: number } }>('POST', '/api/delegate/agent/probe', { backend }),
   /** 记住模型与思考强度（全局） */
-  saveDefaults: (c: SessionConfig) => req<{ ok: true }>('POST', '/api/defaults', { model: c.model, effort: c.effort }),
+  /** account：同时记为该账号的最后一次模型配置（新会话切到该账号时选回） */
+  saveDefaults: (c: SessionConfig, account?: string | null) =>
+    req<{ ok: true }>('POST', '/api/defaults', { model: c.model, effort: c.effort, ...(account ? { account } : {}) }),
   account: () => req<Account | null>('GET', '/api/account'),
   /** 多账号：列表、切换（有执行中的会话时抛 ApiError，status 409，data.running = 数量）、添加 / 重新登录、移除 */
   accounts: () => req<AccountList>('GET', '/api/accounts'),
@@ -347,6 +349,8 @@ export const api = {
   dedupeAccounts: () => req<AccountDedupeResult>('POST', '/api/accounts/dedupe', {}),
   /** 切换模式 / 并行模式；回到切换模式时其它账号有执行中的会话抛 ApiError 409（data.running），force 强制停止 */
   setAccountMode: (mode: AccountMode, force = false) => reqDetailed<{ ok: true }>('POST', '/api/accounts/mode', { mode, force }),
+  /** 主会话额度用尽时自动换同类型账号的开关 */
+  setAutoSwitchAccount: (enabled: boolean) => req<{ ok: true; enabled: boolean }>('POST', '/api/accounts/auto-switch', { enabled }),
   /** 设置或清除某个账号类型的默认委派账号 */
   setDelegateDefaultAccount: (group: DelegateAccountGroup, accountId: string | null) =>
     req<{ ok: true; group: DelegateAccountGroup; accountId: string | null; defaultAccounts: Partial<Record<DelegateAccountGroup, string>> }>(
@@ -359,8 +363,10 @@ export const api = {
     req<{ ok: true }>('POST', '/api/account-disabled', { family, id, disabled }),
   setAccountLabel: (id: string, label: string) => req<{ ok: true }>('POST', '/api/accounts/label', { id, label }),
   /** 添加（不带 id）或修改 API 账号；baseUrl 空 = 官方地址，修改时 apiKey 留空 = 不变，models 不传 = 不改映射 */
-  saveApiAccount: (o: { id?: string; label?: string; baseUrl: string; apiKey?: string; authType: ApiAuthType; models?: ApiModelMap | null }) =>
+  saveApiAccount: (o: { id?: string; label?: string; baseUrl: string; apiKey?: string; authType: ApiAuthType; models?: ApiModelMap | null; tag?: string }) =>
     req<{ ok: true; id: string }>('POST', '/api/accounts/api', o),
+  /** 只改 API 接入账号（含 Kiro / CodeBuddy 主账号）的类型标签；空 = 清空 */
+  setApiTag: (account: string, tag: string) => req<{ ok: true }>('POST', '/api/accounts/api-tag', { account, tag }),
   /** 拉取服务商的模型列表（服务端代发）；apiKey 留空 = 用该账号已存的密钥 */
   apiModelList: (o: { id?: string; baseUrl: string; apiKey?: string; authType: ApiAuthType }) =>
     req<ApiModelListing>('POST', '/api/accounts/api/models', o),
@@ -377,6 +383,10 @@ export const api = {
   modelMapOptions: (account: string) => req<ModelMapOptions>('GET', `/api/accounts/model-map?${q({ account })}`),
   /** 手动设置账号的模型映射；models = null = 恢复自动 / 默认 */
   saveModelMap: (account: string, models: ApiModelMap | null) => req<{ ok: true }>('POST', '/api/accounts/model-map', { account, models }),
+  /** 同类型（tag）分组的共享模型映射：当前值、成员数与可选模型 */
+  groupModelMap: (tag: string) => req<{ tag: string; models: ApiModelMap | null; members: number; options: string[] }>('GET', `/api/accounts/group-model-map?${q({ tag })}`),
+  /** 设置 / 清除（models = null）分组映射 */
+  saveGroupModelMap: (tag: string, models: ApiModelMap | null) => req<{ ok: true }>('POST', '/api/accounts/group-model-map', { tag, models }),
   /** Antigravity（agy）多账号：列表、切换、登录、授权码、取消、移除、改备注名 */
   agyAccounts: (refresh = false) => req<AgyAccountList>('GET', '/api/agy-accounts' + (refresh ? '?refresh=1' : '')),
   switchAgyAccount: (id: string) => req<{ ok: true }>('POST', '/api/agy-accounts/switch', { id }),

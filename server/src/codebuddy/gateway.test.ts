@@ -246,6 +246,15 @@ describe('协议往返', () => {
     expect(ev[0]!.data.message.model).toBe('glm-5.2');
   });
 
+  it('响应与记账的模型名是实际解析后的上游模型 id，不回显请求里的别名', async () => {
+    scripts.set('tok-da', [okText(), okText()]);
+    const j = (await (await post('/v1/messages', body({ model: 'sonnet' }))).json()) as any;
+    expect(j.model).toBe('glm-5.2');
+    expect(calls[0]!.modelId).toBe('glm-5.2');
+    const j2 = (await (await post('/v1/messages', body({ model: 'claude-3-5-haiku-latest' }))).json()) as any;
+    expect(j2.model).toBe('glm-5.3-flash');
+  });
+
   it('haiku 请求落到快模型', async () => {
     scripts.set('tok-da', [okText()]);
     await post('/v1/messages', body({ model: 'claude-3-5-haiku-latest' }));

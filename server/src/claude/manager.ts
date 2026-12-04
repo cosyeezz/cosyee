@@ -26,8 +26,8 @@ import {
   planHandoffMessage,
   isLockedTool,
 } from '@cosyee/shared';
-import type { AppliedSettings, ClientMsg, ContextUsage, CosyeeUserEvent, DrainStateView, LedgerAccountKind, LedgerBackend, PeerOrigin, PendingPrompt, PlanStatus, PromptReply, QueueItem, QueueMode, ReplySource, ServerMsg, SessionConfig, SkillDetail, SkillMode, SkillSaveResult, StopInfo, StopKind, VideoJobView, WaitingDetail } from '@cosyee/shared';
-import { readApiConfig } from '../accounts/api-config.js';
+import type { AppliedSettings, ClientMsg, CliModel, ContextUsage, CosyeeUserEvent, DrainStateView, LedgerAccountKind, LedgerBackend, PeerOrigin, PendingPrompt, PlanStatus, PromptReply, QueueItem, QueueMode, ReplySource, ServerMsg, SessionConfig, SkillDetail, SkillMode, SkillSaveResult, StopInfo, StopKind, VideoJobView, WaitingDetail } from '@cosyee/shared';
+import { readApiConfig, readEffectiveApiConfig } from '../accounts/api-config.js';
 import { DEFAULT_ID } from '../accounts/index.js';
 import { AccountSwitchLog, type AccountSwitchLogEntry } from '../accounts/switchLog.js';
 import { ClaudeSessionCollector } from '../ledger/collect/claudeSession.js';
@@ -38,6 +38,8 @@ import { listAllAgents, listAllAgentsAsync, toSubagentTypeInfo } from '../delega
 import type { DelegateBackend } from '../delegate/backend.js';
 import { type DelegateCtx, DelegateJobs } from '../delegate/jobs.js';
 import { DELEGATE_AUX_TOOL_NAMES, DELEGATE_TOOL_NAME } from '../delegate/mcp.js';
+import { delegateQuota } from '../delegate/quota.js';
+import { AUTO_SWITCH_MAX_PER_TURN, pickAutoSwitchCandidates, resetsSoon } from '../accounts/autoSwitch.js';
 import { accountCandidates, delegateAvailability, fallbackRoute, resolveRoute, routeDefaults, routeFallbacks, routeStatus, type RouteDeps } from '../delegate/routes.js';
 import type { DelegateIndexEntry, DelegateRecorder, PersistedJob } from '../delegate/record.js';
 import { baseClaudeHome, claudeJsonPath, cosyeeHome, isSafeId, isSessionUuid, normalizeDir } from '../paths.js';
@@ -53,6 +55,7 @@ import type { DotState, InflightPhase } from '../state.js';
 import { MAX_AUTO_RETRIES, RATE_LIMIT_BUFFER_MS, RATE_LIMIT_FALLBACK_MS, type StopStore, transientRetryDelay } from '../stops.js';
 import { ToolProfiles } from '../toolProfiles.js';
 import { AGENT_NAME_RE, HttpError, type PlanRecord, TOOL_NAME_RE, parseSubagents } from '../workspaces.js';
+import { type AlignAccount, alignSessionConfig } from './accountAlign.js';
 import { AutoTitle } from './autotitle.js';
 import { CompactAdvisor, type CompactLimits } from './compactAdvisor.js';
 import { IdleCompactWatch, idleCheckText } from './idleCompact.js';
@@ -121,6 +124,8 @@ export interface ManagerOptions {
   accounts?: SessionAccounts;
   /** 每个会话最近一次使用的配置（模型 / 强度）的存取；不传则不记录（旧测试） */
   configs?: SessionConfigStore;
+  /** 换账号对齐模型配置用的数据：账号记忆配置 / 全局默认 / 已缓存的 CLI 模型表；不传则只用内置规则（旧测试） */
+  accountModels?: AccountModelSources;
   /** 分支关系（新会话 ← 来源会话）的记录；不传则不记录（旧测试），分支仍可用，只是分支点之前的子代理面板打不开 */
   forks?: ForkStore;
   /** 回复关系（回复消息 id → 被回复原文列表）的记录；不传则不记录（旧测试） */
@@ -186,6 +191,8 @@ export interface AccountSwitchEvent {
   error?: string;
   forced?: boolean;
   waiting?: number;
+  /** 额度用尽后自动换号触发 */
+  auto?: true;
 }
 
 /** 单会话切换账号返回结果 */
@@ -266,6 +273,15 @@ export interface PlanStore {
   forget(sessionId: string): void;
 }
 
+export interface AccountModelSources {
+  /** state.json accountConfigs[账号]：该账号上次使用的模型 / 强度 */
+  remembered?(accountId: string): SessionConfig | null;
+  /** 全局默认配置 */
+  defaults?(): SessionConfig | null;
+  /** 该账号已缓存的 CLI 模型表（同步读，没有返回 null） */
+  cliModels?(accountId: string): CliModel[] | null;
+}
+
 export interface SessionConfigStore {
   get(sessionId: string): SessionConfig | null;
   set(sessionId: string, config: SessionConfig): void;
@@ -296,6 +312,14 @@ export interface SessionAccounts {
   clearPin?(sessionId: string): void;
   /** 查询会话级账号覆盖 */
   pinOf?(sessionId: string): { account: string; kind: 'pin' | 'once' } | null;
+  /** 当前全局账号 id */
+  activeId?(): string;
+  /** 额度用尽时是否自动换同类型账号 */
+  autoSwitchEnabled?(): boolean;
+  /** 与某账号同类型分组且可用的其它账号 id（按列表顺序） */
+  autoSwitchMembers?(accountId: string): string[];
+  /** 全局切换当前账号（切换模式下会排空并续跑所有未固定会话） */
+  switchTo?(accountId: string, force: boolean): Promise<void>;
 }
 
 export interface CompactWindowStore {
@@ -575,6 +599,7 @@ export class Manager {
   private compactFlows = new Map<string, CompactFlow>();
   private readonly accounts?: SessionAccounts;
   private readonly configs?: SessionConfigStore;
+  private readonly accountModels?: AccountModelSources;
   private readonly forks?: ForkStore;
   private readonly replies?: ReplyStore;
   private readonly peers?: PeerStore;
@@ -612,6 +637,10 @@ export class Manager {
   private flushing = new Set<string>();
   /** 正在执行重试发送的会话 id，避免轮询与手动重试并发重复触发 */
   private retrying = new Set<string>();
+  /** 额度用尽自动换号：每个会话本失败回合已失败过的账号与已自动换号次数（回合成功清空；超过 30 分钟没动静也作废） */
+  private autoSwitchState = new Map<string, { failed: Set<string>; count: number; at: number }>();
+  /** 正在执行自动换号的会话（事件与切换日志据此标 auto） */
+  private autoSwitching = new Set<string>();
   private retryTimer: NodeJS.Timeout | null = null;
   private unsubStops: (() => void) | null = null;
   private resumeTimers = new Set<NodeJS.Timeout>();
@@ -731,6 +760,7 @@ export class Manager {
       );
     this.accounts = opts.accounts;
     this.configs = opts.configs;
+    this.accountModels = opts.accountModels;
     this.forks = opts.forks;
     this.replies = opts.replies;
     this.peers = opts.peers;
@@ -1924,6 +1954,8 @@ export class Manager {
     config: SessionConfig,
     opts: { isNew?: boolean; msgId?: string; mode?: QueueMode; origin?: CosyeeUserEvent['origin']; source?: CosyeeUserEvent['source'] } = {},
   ): void {
+    // 账号变了而配置还是上一个账号的：模型在新账号可能不存在，先对齐再发（覆盖续跑 / 重试 / 计划交接等所有路径）
+    config = this.alignedForSend(id, config);
     // 任何新消息（看门狗自己发的除外）都结束本空闲期：取消定时器、清除「已检查」标记
     if (opts.origin !== 'idle-check') {
       this.idleWatch.cancel(id);
@@ -2423,7 +2455,7 @@ export class Manager {
   private agentDefaults(sessionId: string, accountDir: string | null | undefined): AgentDefaults | null {
     if (!this.subagents && !this.customProfiles) return null;
     const cfg = this.profileOf(sessionId).subagents;
-    const map = readApiConfig(accountDir)?.models;
+    const map = readEffectiveApiConfig(accountDir)?.models;
     const canUseModel = (m: ModelAlias): boolean => !(map && hasModelMapping(map) && !map.alias?.[m]);
     const canUseEffort = !process.env.CLAUDE_CODE_EFFORT_LEVEL;
     let agents: Record<string, { model?: string; effort?: string }> | undefined;
@@ -2941,6 +2973,7 @@ export class Manager {
         },
         onTurnOk: () => {
           this.stops?.clear(id);
+          this.noteAutoSwitchTurnOk(id, runner.accountId);
         },
         onExit: () => {
           ledgerCollector.dispose();
@@ -4486,7 +4519,7 @@ export class Manager {
         } catch { /* ignore */ }
       }
     }
-    this.stops.set(id, {
+    const info: StopInfo = {
       kind: ev.kind,
       reason: ev.reason,
       ...(retryAt !== undefined ? { retryAt } : {}),
@@ -4497,7 +4530,93 @@ export class Manager {
       attempts,
       state,
       at: now,
+    };
+    this.stops.set(id, info);
+    if (ev.kind === 'rate_limit' && account) {
+      try {
+        delegateQuota.noteFailure('claude', account, null, ev.reason);
+      } catch { /* ignore */ }
+      void this.maybeAutoSwitchAccount(id, info).catch(() => {});
+    }
+  }
+
+  /** 本回合成功：清掉自动换号的失败记录，并给当前账号记一次成功（解除之前记下的额度用完） */
+  private noteAutoSwitchTurnOk(id: string, accountId: string | null): void {
+    if (!this.autoSwitchState.delete(id)) return;
+    if (!accountId) return;
+    try {
+      delegateQuota.noteSuccess('claude', accountId, null);
+    } catch { /* ignore */ }
+  }
+
+  /**
+   * 主会话额度用尽后自动换到同类型分组内的另一个账号继续（API 账号按类型标签，订阅账号同组，无类型不换）。
+   * 条件：开关开；rate_limit；重置时间未知或 >2 分钟；没有进行中的切换；有候选（排除失败过的 / 停用 / 未登录 / 已知额度用完的）；
+   * 单回合最多换 3 次。切换模式 + 未固定 + 失败账号就是全局账号 → 全局切换；否则只切本会话。
+   */
+  private async maybeAutoSwitchAccount(id: string, stop: StopInfo): Promise<void> {
+    const accounts = this.accounts;
+    if (!accounts?.autoSwitchEnabled?.() || !accounts.autoSwitchMembers) return;
+    if (this.shuttingDown || stop.kind !== 'rate_limit' || !stop.account) return;
+    if (this.activeAccountSwitches.has(id) || this.autoSwitching.has(id)) return;
+    const now = this.now();
+    if (resetsSoon(stop.resetsAt, now)) return;
+    const failedId = stop.account;
+
+    let st = this.autoSwitchState.get(id);
+    if (!st || now - st.at > 30 * 60_000) {
+      st = { failed: new Set(), count: 0, at: now };
+      this.autoSwitchState.set(id, st);
+    }
+    st.failed.add(failedId);
+    st.at = now;
+    if (st.count >= AUTO_SWITCH_MAX_PER_TURN) return;
+
+    const candidates = pickAutoSwitchCandidates(accounts.autoSwitchMembers(failedId), st.failed, (acc) => {
+      try {
+        return !!delegateQuota.check({ backend: 'claude', accountId: acc });
+      } catch {
+        return false;
+      }
     });
+    const next = candidates[0];
+    if (!next) return;
+
+    st.count++;
+    this.autoSwitching.add(id);
+    try {
+      const pin = accounts.pinOf?.(id) ?? null;
+      const parallel = accounts.mode?.() === 'parallel';
+      const followGlobal =
+        !parallel && !pin && !!accounts.switchTo && accounts.activeId?.() === failedId;
+      if (followGlobal) {
+        try {
+          await accounts.switchTo!(next, false);
+        } catch {
+          // 全局切换失败（目标不可用、有执行中会话等）：退回只切本会话
+          const res = await this.switchSessionAccount(id, next, { mode: 'once' });
+          if (!res.ok) st.failed.add(next);
+          return;
+        }
+        try {
+          this.switchLog?.append({ sessionId: id, at: this.now(), from: failedId, to: next, mode: 'once', forced: false, auto: true });
+        } catch { /* ignore */ }
+        this.clearSessionAccountCache(id);
+        this.emitAccountSwitch({ sessionId: id, state: 'done', from: failedId, to: next, mode: 'once', auto: true });
+        this.autoSwitching.delete(id);
+        // 全局切换只续跑执行中的会话；本会话是停下的，立即按停止记录重试
+        const latest = this.stops?.get(id);
+        if (latest && latest.state !== 'retrying' && latest.at === stop.at) {
+          await this.executeRetry(id, latest).catch(() => {});
+        }
+        return;
+      }
+      const mode: 'once' | 'pin' = parallel || pin?.kind === 'pin' ? 'pin' : 'once';
+      const res = await this.switchSessionAccount(id, next, { mode });
+      if (!res.ok) st.failed.add(next);
+    } finally {
+      this.autoSwitching.delete(id);
+    }
   }
 
   /** 判断会话当前是否满足重试的空闲条件 */
@@ -4669,6 +4788,7 @@ export class Manager {
       ...(ev.waiting !== undefined ? { waiting: ev.waiting } : {}),
       ...(ev.error !== undefined ? { error: ev.error } : {}),
       ...(ev.forced !== undefined ? { forced: ev.forced } : {}),
+      ...(ev.auto || (ev.sessionId !== '*' && this.autoSwitching.has(ev.sessionId)) ? { auto: true as const } : {}),
     };
     if (ev.sessionId === '*') this.broadcast(msg);
     else this.emit(ev.sessionId, msg);
@@ -4732,6 +4852,52 @@ export class Manager {
     this.learnedToolTokens.delete(id);
     this.announced.delete(id);
     this.compactFlows.delete(id);
+  }
+
+  /**
+   * 让会话配置（模型 / 强度）跟上账号：当前模型在该账号下不可用（如上一个账号专属的映射别名 / 自定义型号）时，
+   * 依次换成该账号的记忆配置 → 全局默认 → 第一个可用模型，强度夹取到模型支持的档位；
+   * 变了就写回会话配置并广播 session.config，前端据此更新输入框与缓存。
+   * 返回对齐后的配置；没有可对齐的配置（会话没记过配置、也没传 base）返回 null。
+   */
+  alignConfigToAccount(
+    id: string,
+    accountId: string,
+    opts: { base?: SessionConfig; dir?: string | null } = {},
+  ): SessionConfig | null {
+    const base = opts.base ?? this.configs?.get(id) ?? this.runners.get(id)?.config ?? null;
+    if (!base) return null;
+    let dir = opts.dir;
+    if (dir === undefined) {
+      const check = this.accounts?.validateTarget?.(accountId);
+      dir = check?.ok ? check.dir : accountId === DEFAULT_ID ? null : this.accounts?.resolve(id).dir ?? null;
+    }
+    let api: ReturnType<typeof readEffectiveApiConfig> = null;
+    try {
+      api = dir ? readEffectiveApiConfig(dir) : null;
+    } catch { /* 读不到按订阅账号处理 */ }
+    const acc: AlignAccount = {
+      api: !!api,
+      models: api?.models ?? null,
+      cliModels: this.accountModels?.cliModels?.(accountId) ?? null,
+    };
+    const next = alignSessionConfig(base, acc, {
+      remembered: this.accountModels?.remembered?.(accountId) ?? null,
+      defaults: this.accountModels?.defaults?.() ?? null,
+    });
+    if (next === base) return base;
+    this.configs?.set(id, next);
+    this.broadcast({ t: 'session.config', sessionId: id, config: next, account: accountId });
+    return next;
+  }
+
+  /** 发送前按「实际会用的账号」对齐配置；旧账号的进程还在跑时（消息直接进它的 stdin）不动 */
+  private alignedForSend(id: string, config: SessionConfig): SessionConfig {
+    if (!this.accounts) return config;
+    const res = this.accounts.resolve(id);
+    const existing = this.runners.get(id);
+    if (existing && existing.status !== 'idle' && existing.accountId !== res.id) return config;
+    return this.alignConfigToAccount(id, res.id, { base: config, dir: res.dir }) ?? config;
   }
 
   /**
@@ -4868,11 +5034,15 @@ export class Manager {
             to: target,
             mode: effectiveMode,
             forced,
+            ...(this.autoSwitching.has(id) ? { auto: true as const } : {}),
           });
         } catch { /* ignore */ }
 
         this.cancelSessionDrain(id, { release: false });
         drainStarted = false;
+
+        // 模型配置跟着账号走：旧账号专属的模型别名在新账号不存在，显示 ≠ 实际
+        this.alignConfigToAccount(id, target);
 
         const phase: ResumePhase = hasPrompt ? 'waiting-user' : resumePhaseOf(outcome, prevPhase);
         await this.resumeSession(id, phase, 'account', cwd ? { cwd } : undefined);
@@ -4885,6 +5055,8 @@ export class Manager {
           mode: effectiveMode,
           forced,
         });
+        // 账号变了：侧栏摘要里的 account / 配置要刷新（不依赖 HTTP 路由的同步 / 异步分支）
+        this.notifySidebar();
         // 会话是因错误（如额度用尽）停下的：换到新账号后立即重试原消息，不用等自动重试或手动重发
         const stop = this.stops?.get(id);
         if (stop && stop.state !== 'retrying' && outcome === 'idle' && !hasPrompt) {

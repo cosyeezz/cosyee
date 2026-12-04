@@ -226,7 +226,6 @@ export class CodeBuddyGateway {
 
   private async messages(req: IncomingMessage, res: ServerResponse, caller: Caller): Promise<void> {
     const body = await readBody(req);
-    const requestedModel = typeof (body as { model?: unknown })?.model === 'string' ? (body as { model: string }).model : '';
     const native = toNative(body, this.models);
     if (native.droppedTools) this.log(`工具数超过上限，丢掉了 ${native.droppedTools} 个 MCP 工具`);
     const ids = this.sessionIds(sessionKeyOf(req, body));
@@ -235,7 +234,8 @@ export class CodeBuddyGateway {
       if (!res.writableEnded) abort.abort(new DOMException('客户端已断开', 'AbortError'));
     };
     res.on('close', onClose);
-    const modelName = requestedModel || native.model.id;
+    // 响应与记账用实际解析后的上游模型 id：请求名可能是别名（sonnet / claude-*），回显它会让界面永远显示别名而不是真正调用的模型
+    const modelName = native.model.id;
     let sse: AnthropicSseWriter | null = null;
     const startSse = () => {
       if (sse) return sse;

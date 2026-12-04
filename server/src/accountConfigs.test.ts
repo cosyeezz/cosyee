@@ -1,0 +1,132 @@
+// 按账号记忆模型配置与上次新会话账号：state.json 清洗、bootstrap 下发、POST /api/defaults 带 account、
+// POST /api/sessions/:id/draft-account 成功后记下 lastDraftAccount。全部用临时目录，不碰真实的 ~/.cosyee。
+import fs from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createHandler, type HttpDeps } from './http.js';
+import { StateStore, Workspaces } from './workspaces.js';
+
+let tmp: string;
+
+beforeEach(() => {
+  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-acc-configs-'));
+});
+
+afterEach(() => {
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+describe('存储：accountConfigs / lastDraftAccount 清洗', () => {
+  it('只留合法账号 id、合法模型与强度；lastDraftAccount 不合法时丢弃', () => {
+    const file = path.join(tmp, 'state.json');
+    fs.writeFileSync(file, JSON.stringify({
+      accountConfigs: {
+        default: { model: 'opus', effort: 'high', ultracode: true },
+        abcd1234: { model: 'deepseek-v3.2', effort: 'low' },
+        'BAD!': { model: 'opus', effort: 'high' },
+        efgh5678: { model: 'opus', effort: 'nope' },
+        ijkl9012: { model: 'bad model', effort: 'high' },
+      },
+      lastDraftAccount: 'abcd1234',
+    }));
+    const store = new StateStore(file);
+    expect(store.state.accountConfigs).toEqual({
+      default: { model: 'opus', effort: 'high' },
+      abcd1234: { model: 'deepseek-v3.2', effort: 'low' },
+    });
+    expect(store.state.lastDraftAccount).toBe('abcd1234');
+
+    fs.writeFileSync(file, JSON.stringify({ accountConfigs: [1], lastDraftAccount: '../x' }));
+    const bad = new StateStore(file);
+    expect(bad.state.accountConfigs).toEqual({});
+    expect(bad.state.lastDraftAccount).toBeUndefined();
+  });
+});
+
+describe('HTTP：按账号记忆', () => {
+  async function serve(store: StateStore, setDraftAccount: (id: string, cwd: string, account: string | null) => Promise<unknown>) {
+    const token = 'test-token-acc-configs';
+    let port = 0;
+    const handler = createHandler({
+      port: () => port,
+      version: '0.0.0',
+      webDist: null,
+      workspaces: new Workspaces(store),
+      store,
+      sessions: {} as HttpDeps['sessions'],
+      manager: { runningCount: () => 0, setDraftAccount } as unknown as HttpDeps['manager'],
+      account: { get: async () => null },
+      usage: { get: async () => null },
+      previews: {} as HttpDeps['previews'],
+      pins: {} as HttpDeps['pins'],
+      trash: {} as HttpDeps['trash'],
+      pricing: { table: () => ({ source: 'builtin', updatedAt: '', fetchedAt: 0, models: [] }) },
+      authToken: token,
+    } as HttpDeps);
+    const srv = http.createServer((req, res) => void handler(req, res));
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
+    port = (srv.address() as AddressInfo).port;
+    const req = async (method: string, urlPath: string, body?: unknown) => {
+      const r = await fetch(`http://127.0.0.1:${port}${urlPath}`, {
+        method,
+        headers: { 'x-cosyee-token': token, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+      return { status: r.status, json: (await r.json()) as Record<string, unknown> };
+    };
+    return { req, close: () => new Promise<void>((r) => srv.close(() => r())) };
+  }
+
+  it('defaults 带 account 时写入该账号记忆并经 bootstrap 下发；不合法 account 400；draft-account 成功才记 lastDraftAccount', async () => {
+    const file = path.join(tmp, 'state.json');
+    const store = new StateStore(file);
+    let fail = false;
+    const calls: (string | null)[] = [];
+    const { req, close } = await serve(store, async (_id, _cwd, account) => {
+      calls.push(account);
+      if (fail) throw Object.assign(new Error('账号不可用'), { status: 409 });
+      return null;
+    });
+    try {
+      let b = await req('GET', '/api/bootstrap');
+      expect(b.json.accountConfigs).toEqual({});
+      expect(b.json.lastDraftAccount).toBeNull();
+
+      expect((await req('POST', '/api/defaults', { model: 'opus', effort: 'high' })).status).toBe(200);
+      expect(store.state.accountConfigs).toEqual({});
+      expect((await req('POST', '/api/defaults', { model: 'deepseek-v3.2', effort: 'low', account: 'abcd1234' })).status).toBe(200);
+      expect((await req('POST', '/api/defaults', { model: 'sonnet', effort: 'medium', account: 'default' })).status).toBe(200);
+      expect((await req('POST', '/api/defaults', { model: 'sonnet', effort: 'medium', account: 'BAD!' })).status).toBe(400);
+      expect(store.state.defaults).toEqual({ model: 'sonnet', effort: 'medium' });
+
+      expect((await req('POST', '/api/sessions/draft-1/draft-account', { cwd: tmp, account: 'abcd1234' })).status).toBe(200);
+      expect(store.state.lastDraftAccount).toBe('abcd1234');
+      fail = true;
+      expect((await req('POST', '/api/sessions/draft-1/draft-account', { cwd: tmp, account: 'efgh5678' })).status).not.toBe(200);
+      expect(store.state.lastDraftAccount).toBe('abcd1234');
+      fail = false;
+
+      b = await req('GET', '/api/bootstrap');
+      expect(b.json.accountConfigs).toEqual({
+        abcd1234: { model: 'deepseek-v3.2', effort: 'low' },
+        default: { model: 'sonnet', effort: 'medium' },
+      });
+      expect(b.json.lastDraftAccount).toBe('abcd1234');
+
+      // 清掉选择：下次新会话回落全局当前账号
+      expect((await req('POST', '/api/sessions/draft-1/draft-account', { cwd: tmp, account: null })).status).toBe(200);
+      expect(store.state.lastDraftAccount).toBeUndefined();
+      expect(calls).toEqual(['abcd1234', 'efgh5678', null]);
+
+      await store.idle();
+      const reloaded = new StateStore(file);
+      expect(reloaded.state.accountConfigs.abcd1234).toEqual({ model: 'deepseek-v3.2', effort: 'low' });
+      expect(reloaded.state.lastDraftAccount).toBeUndefined();
+    } finally {
+      await close();
+    }
+  });
+});

@@ -6,7 +6,7 @@
 // 状态和接口调用都在这里，弹层和管理面板共用。
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import {
-  type Account, type AccountApiInfo, type AccountEntry, type AccountList, type AccountLogin,
+  type Account, type AccountApiInfo, type AccountEntry, type AccountList, type ApiModelMap, type AccountLogin,
   type AgyAccountEntry, type AgyAccountList, type CodexAccountEntry, type CodexAccountList,
   type AccountFamily, type CodeBuddyAccountEntry, type CodeBuddyAccountList, type DelegateAccountGroup, type DshAccountEntry, type DshAccountList,
   type PiAccountEntry, type PiAccountList, type PiLoginMethod,
@@ -27,11 +27,12 @@ import { KiroAccountDialog } from './KiroAccountDialog';
 import { ModelMapDialog, type ModelMapDialogProps } from './ModelMapDialog';
 import { AccountManager, type AddDialogKind } from './AccountManager';
 import { AccountModeSwitch } from './AccountModeSwitch';
+import { AutoSwitchToggle } from './AutoSwitchToggle';
 import {
   agyWindows, claudeWindows, codebuddyWindows, codexWindows, DshBalanceBrief, kiroWindow, nearestWindow, QuotaBrief, type KiroBalanceState, type QuotaState,
 } from './AccountQuota';
 import {
-  ActiveMark, agyTitle, Avatar, claudeKind, claudeUsable, codebuddyTitle, codexPlan, codexTitle, dshTitle, entryTitle, piPlan, piTitle, IssueChip, kiroIssue, loginPending, msg, PlanChip, planChip, type ClaudeKind,
+  ActiveMark, agyTitle, Avatar, claudeKind, claudeUsable, isApiAccess, codebuddyTitle, codexPlan, codexTitle, dshTitle, entryTitle, piPlan, piTitle, IssueChip, kiroIssue, loginPending, msg, PlanChip, planChip, type ClaudeKind,
 } from './accountParts';
 import { ThemeSwitch } from './ThemeSwitch';
 import { useDismiss } from './useDismiss';
@@ -56,7 +57,7 @@ interface DialogState {
   relogin?: { id: string; title: string; active: boolean; provider?: string; authType?: PiLoginMethod };
   resume: AccountLogin | null;
   /** 修改的 API 账号 */
-  editApi?: { id: string; label: string; title: string; api: AccountApiInfo };
+  editApi?: { id: string; label: string; title: string; api: AccountApiInfo; tag?: string };
   /** DeepSeek 重新登录时默认选中的登录方式（API Key 账号直接换 Key） */
   dshMethod?: 'account' | 'apiKey';
 }
@@ -77,17 +78,18 @@ function consumeAddKiroParam(): boolean {
 
 const MAIN_GROUPS: { kind: ClaudeKind; title: string; tip: string }[] = [
   { kind: 'claude', title: 'Claude 订阅', tip: 'claude.ai 订阅账号' },
-  { kind: 'api', title: 'API', tip: '用 API Key 按量计费' },
-  { kind: 'kiro', title: 'Kiro', tip: '经 kiro.rs 代理使用 Kiro 额度' },
+  { kind: 'api', title: 'API', tip: 'API 接入账号：API Key、Kiro、CodeBuddy 主账号' },
 ];
 
 /** 弹层里的一个账号：名字、套餐，右端是选中勾 / 切换中和问题标签，下面一条最近额度。
  *  同组的行共用一套列（CSS subgrid）：套餐标签排成一列，问题标签靠右、和下面的百分比右对齐 */
 function PickRow({
-  title, plan, issue, active, busy, disabled, quota, card, onPick,
+  title, plan, tag, issue, active, busy, disabled, quota, card, onPick,
 }: {
   title: string;
   plan?: string | null;
+  /** API 接入账号的类型标签 */
+  tag?: string | null;
   /** 红色问题标签（Kiro 额度用完 / 已停用） */
   issue?: string | null;
   active: boolean;
@@ -110,6 +112,7 @@ function PickRow({
     >
       <span className="cz-acct-pick__name"><b>{title}</b></span>
       <PlanChip plan={plan} tip={false} />
+      {tag && <span className="cz-sidebar__acct-tag" title="类型">{tag}</span>}
       {(state || issue) && (
         <span className="cz-acct-pick__end">
           {state}
@@ -673,18 +676,37 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
 
   const editApi = (a: AccountEntry) => {
     if (!a.api) return;
-    openDialog({ kind: 'api', resume: null, editApi: { id: a.id, label: a.label, title: entryTitle(a), api: a.api } });
+    openDialog({ kind: 'api', resume: null, editApi: { id: a.id, label: a.label, title: entryTitle(a), api: a.api.followsGroup ? { ...a.api, models: undefined } : a.api, tag: a.apiTag ?? '' } });
   };
 
   const editModelMap = (a: AccountEntry) => {
     if (!a.modelMap) return;
-    setModelMap({ id: a.id, title: entryTitle(a), models: a.api?.models ?? a.kiro?.models, custom: a.modelMap.custom, autoUpdates: a.modelMap.autoUpdates });
+    const groupTag = a.apiTag && data?.apiGroups?.[a.apiTag] ? a.apiTag : undefined;
+    setModelMap({
+      id: a.id, title: entryTitle(a), models: a.api?.models ?? a.kiro?.models, custom: a.modelMap.custom, autoUpdates: a.modelMap.autoUpdates,
+      ...(groupTag ? { groupTag } : {}), ...(a.modelMap.followsGroup ? { followsGroup: true } : {}),
+    });
   };
+
+  const editGroupModelMap = (tag: string, models: ApiModelMap | undefined) =>
+    setModelMap({ id: `group:${tag}`, title: tag, models, custom: !!models, autoUpdates: false, group: tag });
 
   const rename = async (a: AccountEntry, label: string) => {
     setError(null);
     try {
       await api.setAccountLabel(a.id, label);
+      loadClaude();
+      return true;
+    } catch (e) {
+      setError(msg(e));
+      return false;
+    }
+  };
+
+  const setApiTag = async (a: AccountEntry, tag: string) => {
+    setError(null);
+    try {
+      await api.setApiTag(a.id, tag);
       loadClaude();
       return true;
     } catch (e) {
@@ -904,20 +926,23 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
     return null;
   };
 
+  const apiTagOptions = [...new Set(['wb', 'kiro', ...list.map((x) => x.apiTag).filter((t): t is string => !!t)])];
+
   const mainGroupRows = MAIN_GROUPS.map((g) => ({
     g,
     rows: list
-      .filter((a) => claudeKind(a) === g.kind && claudeUsable(a, now) && !a.disabled)
+      .filter((a) => (g.kind === 'api' ? isApiAccess(a) : claudeKind(a) === g.kind) && claudeUsable(a, now) && !a.disabled)
       .map((a) => (
         <PickRow
           key={a.id}
           title={entryTitle(a)}
-          plan={g.kind === 'kiro' && planChip(a.plan)?.toLowerCase() === 'kiro' ? null : a.plan}
+          plan={claudeKind(a) === 'kiro' && planChip(a.plan)?.toLowerCase() === 'kiro' ? null : a.plan}
+          tag={a.apiTag}
           issue={kiroIssue(a)}
           active={a.active}
           busy={switching === a.id}
           disabled={switching !== null && switching !== a.id}
-          quota={claudeBrief(a, g.kind)}
+          quota={claudeBrief(a, claudeKind(a))}
           card={card.bind(`c:${a.id}`)}
           onPick={() => pick(a)}
         />
@@ -984,6 +1009,7 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
           style={{ '--pop-origin': 'bottom left', '--pop-dy': '4px' } as CSSProperties}
         >
           <AccountModeSwitch mode={data?.mode ?? null} onChanged={loadClaude} />
+          {data && <AutoSwitchToggle enabled={data.autoSwitch} onChanged={loadClaude} />}
           <div className="cz-sidebar__menu-list">
             {data === null && !error && <div className="cz-acct-pick-empty">正在读取…</div>}
             {data !== null && mainGroupRows.length === 0 && (
@@ -1174,8 +1200,10 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
           }}
           onRelogin={relogin}
           onEditApi={editApi}
+          onEditGroupModelMap={editGroupModelMap}
           onEditModelMap={editModelMap}
           onRename={rename}
+          onSetApiTag={setApiTag}
           onRemove={remove}
           onDedupe={async () => {
             const r = await api.dedupeAccounts();
@@ -1241,7 +1269,7 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
         <AccountDialog relogin={dialog.relogin} resume={dialog.resume} onClose={closeDialog} onDone={onDialogDone} onSwitch={dialogSwitchClaude} />
       )}
       {dialog?.kind === 'api' && (
-        <ApiAccountDialog edit={dialog.editApi} onClose={closeDialog} onDone={loadClaude} onSwitch={dialogSwitchClaude} />
+        <ApiAccountDialog tagOptions={apiTagOptions} edit={dialog.editApi} onClose={closeDialog} onDone={loadClaude} onSwitch={dialogSwitchClaude} />
       )}
       {modelMap && (
         <ModelMapDialog account={modelMap} onClose={() => setModelMap(null)} onDone={loadClaude} />

@@ -21,7 +21,7 @@ export interface UseSessionAccountArgs {
   /** 当前选中的（非草稿）会话 */
   current: SessionSummary | null;
   /** 当前会话的流状态（id 不同时忽略） */
-  view: Pick<SessionView, 'id' | 'accountSwitch' | 'stop'> | null;
+  view: Pick<SessionView, 'id' | 'accountSwitch' | 'autoSwitched' | 'stop'> | null;
   running: boolean;
   pricing: PriceTable;
   model?: string | null;
@@ -135,6 +135,8 @@ export function useSessionAccount({ accounts, current, view, running, pricing, m
   // 失败提示可关闭：按错误内容记住已关闭的那一条
   const [dismissed, setDismissed] = useState<string | null>(null);
   const failKey = sw?.state === 'failed' ? `${current?.id}:${sw.to}:${sw.error ?? ''}` : null;
+  const [autoDismissed, setAutoDismissed] = useState<number | null>(null);
+  const autoDone = live?.autoSwitched ?? null;
   let notice: ReactNode = null;
   if (current && pendingTo) {
     const id = current.id;
@@ -143,6 +145,7 @@ export function useSessionAccount({ accounts, current, view, running, pricing, m
         key={`${id}:${pendingTo}`}
         state="waiting"
         to={labelOf(pendingTo)}
+        auto={sw?.auto === true}
         phase={sw?.phase ?? null}
         onCancel={() => { void api.cancelSessionAccountSwitch(id).catch(() => {}); }}
         onForce={() => { void api.forceSessionAccountSwitch(id).catch(() => {}); }}
@@ -155,6 +158,15 @@ export function useSessionAccount({ accounts, current, view, running, pricing, m
         to={sw.to ? labelOf(sw.to) : '目标账号'}
         error={sw.error ?? null}
         onDismiss={() => setDismissed(failKey)}
+      />
+    );
+  } else if (current && autoDone && autoDone.key !== autoDismissed) {
+    notice = (
+      <AccountSwitchNotice
+        key={`auto:${autoDone.key}`}
+        state="auto-done"
+        to={labelOf(autoDone.to)}
+        onDismiss={() => setAutoDismissed(autoDone.key)}
       />
     );
   }

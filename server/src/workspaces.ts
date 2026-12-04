@@ -28,6 +28,10 @@ export interface PersistedState {
   unread: Record<string, true>;
   /** 上次选的模型与思考强度（全局），新会话与未改过配置的会话沿用 */
   defaults: SessionConfig | null;
+  /** 按主会话账号 id 记住的最后一次模型配置（模型 + 思考强度）：新会话草稿切到该账号时自动选回 */
+  accountConfigs: Record<string, SessionConfig>;
+  /** 上次新会话底栏选的执行账号 id；下次新建会话默认选它（账号已删除 / 停用 / 未登录时前端忽略） */
+  lastDraftAccount?: string;
   /** 手动置顶：会话 id -> 所属工作空间与置顶时间；一直保留到取消置顶 */
   pinned: Record<string, { cwd: string; pinnedAt: number }>;
   /** 自动置顶：新会话 / 有状态点（橙 / 绿 / 蓝）的会话自动置顶；at = 最近一次状态消失 / 查看 / 活动的时间，无状态后空闲满 15 分钟失效 */
@@ -43,6 +47,8 @@ export interface PersistedState {
   seenSkills?: string[];
   /** 是否开启内置能力自我优化（默认 true；关闭后不再记录监控与问题，新会话不附带相关提示与工具） */
   evolveEnabled: boolean;
+  /** 主会话额度用尽时自动换到同类型分组内的另一个账号（默认开） */
+  autoSwitchAccount: boolean;
   /** 每个会话最近一次使用的配置（模型 / 思考强度 / ultracode）：发送与切换配置时写入，刷新页面后据此还原 */
   sessionConfigs: Record<string, SessionConfig>;
   /**
@@ -627,7 +633,7 @@ function applySubagentPresetsV2(cfg: SubagentConfig): void {
 function emptyState(): PersistedState {
   const subagents = structuredClone(DEFAULT_SUBAGENTS);
   const profiles = ToolProfiles.migrate({ subagents, disabledTools: [], disabledAgents: [] });
-  return { workspaces: [], current: null, unread: {}, defaults: null, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveEnabled: true, sessionConfigs: {}, forks: {}, replies: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, mode: 'switch', sessions: {}, pins: {} }, delegateDefaultAccounts: {}, disabledAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, speech: { ...DEFAULT_SPEECH_SETTINGS, hotwords: [] }, translate: copyTranslateConfig(DEFAULT_TRANSLATE_CONFIG), delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {}, plans: {}, planOrigins: {}, sessionPeers: {}, collab: {} };
+  return { workspaces: [], current: null, unread: {}, defaults: null, accountConfigs: {}, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveEnabled: true, autoSwitchAccount: true, sessionConfigs: {}, forks: {}, replies: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, mode: 'switch', sessions: {}, pins: {} }, delegateDefaultAccounts: {}, disabledAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, speech: { ...DEFAULT_SPEECH_SETTINGS, hotwords: [] }, translate: copyTranslateConfig(DEFAULT_TRANSLATE_CONFIG), delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {}, plans: {}, planOrigins: {}, sessionPeers: {}, collab: {} };
 }
 
 function entries(v: unknown): [string, Record<string, unknown>][] {
@@ -661,6 +667,17 @@ function sanitize(raw: unknown): PersistedState {
   if (d && typeof d.model === 'string' && /^[A-Za-z0-9._\[\]-]{1,100}$/.test(d.model) && EFFORT_IDS.includes(d.effort as Effort)) {
     s.defaults = { model: d.model, effort: d.effort as Effort };
   }
+  if (o.accountConfigs && typeof o.accountConfigs === 'object' && !Array.isArray(o.accountConfigs)) {
+    for (const [aid, v] of Object.entries(o.accountConfigs as Record<string, unknown>)) {
+      const c = v as Record<string, unknown> | null;
+      if (!(aid === 'default' || ACCOUNT_ID_RE.test(aid)) || !c || typeof c !== 'object') continue;
+      if (typeof c.model !== 'string' || !MODEL_ID_RE.test(c.model) || !EFFORT_IDS.includes(c.effort as Effort)) continue;
+      s.accountConfigs[aid] = { model: c.model, effort: c.effort as Effort };
+    }
+  }
+  if (typeof o.lastDraftAccount === 'string' && (o.lastDraftAccount === 'default' || ACCOUNT_ID_RE.test(o.lastDraftAccount))) {
+    s.lastDraftAccount = o.lastDraftAccount;
+  }
   for (const [id, e] of entries(o.pinned)) s.pinned[id] = { cwd: e.cwd as string, pinnedAt: num(e.pinnedAt, 0) };
   for (const [id, e] of entries(o.autoPinned)) s.autoPinned[id] = { cwd: e.cwd as string, at: num(e.at, 0) };
   for (const [id, e] of entries(o.deleted)) {
@@ -676,6 +693,7 @@ function sanitize(raw: unknown): PersistedState {
   }
   // 旧状态里的 evolveSkills 字段不再使用，读到时直接忽略
   if (typeof o.evolveEnabled === 'boolean') s.evolveEnabled = o.evolveEnabled;
+  if (typeof o.autoSwitchAccount === 'boolean') s.autoSwitchAccount = o.autoSwitchAccount;
   if (o.sessionConfigs && typeof o.sessionConfigs === 'object' && !Array.isArray(o.sessionConfigs)) {
     for (const [sid, v] of Object.entries(o.sessionConfigs as Record<string, unknown>)) {
       const c = v as Record<string, unknown> | null;

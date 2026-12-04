@@ -150,7 +150,7 @@ describe('AccountMenu 弹层', () => {
     routes = { 'GET /api/accounts': () => ({ body: mixedList() }) };
     await openMenu();
     const groups = [...menu()!.querySelectorAll('.cz-acct-pick-sec')].map((g) => g.getAttribute('aria-label'));
-    expect(groups).toEqual(['Claude 订阅', 'API', 'Kiro']);
+    expect(groups).toEqual(['Claude 订阅', 'API']);
     const rows = picks();
     expect(rows.map((r) => r.querySelector('.cz-acct-pick__name b')?.textContent)).toEqual(['cosyeey', 'Bob', '代理', 'Kiro 主号']);
     expect(rows[0].classList.contains('is-active')).toBe(true);
@@ -162,7 +162,7 @@ describe('AccountMenu 弹层', () => {
     expect(rows[2].querySelector('.cz-acctq-brief')).toBeNull();
     // 账号行没有头像，图标在组名前
     expect(menu()!.querySelector('.cz-sidebar__avatar')).toBeNull();
-    expect([...menu()!.querySelectorAll('.cz-acct-pick-grp [data-brand]')].map((e) => e.getAttribute('data-brand'))).toEqual(['claude', 'api', 'kiro']);
+    expect([...menu()!.querySelectorAll('.cz-acct-pick-grp [data-brand]')].map((e) => e.getAttribute('data-brand'))).toEqual(['claude', 'api']);
     const text = menu()!.textContent!;
     expect(text).not.toContain('需要登录');
     expect(text).not.toContain('工作'); // 备注名等副标题不进弹层
@@ -322,13 +322,13 @@ describe('管理账号面板', () => {
     expect(manager()).not.toBeNull();
     expect(menu()).toBeNull();
     // agy 请求失败：不显示 Antigravity 组，其它组照常
-    expect([...manager()!.querySelectorAll('section')].map((s) => s.getAttribute('aria-label'))).toEqual(['Claude 订阅', 'API', 'Kiro']);
+    expect([...manager()!.querySelectorAll('section')].map((s) => s.getAttribute('aria-label'))).toEqual(['Claude 订阅', 'API']);
     expect(cards('Claude 订阅').length).toBe(4);
     expect(section('Claude 订阅')!.querySelector('.cz-acct-mgr__count')?.textContent).toBe('4');
     // 每组有自己的添加按钮
     expect(btnIn(section('Claude 订阅'), '用 claude.ai 登录')).toBeDefined();
-    expect(btnIn(section('API'), '添加 API Key')).toBeDefined();
-    expect(btnIn(section('Kiro'), '登录 Kiro')).toBeDefined();
+    expect(btnIn(section('API'), '添加 API 账号')).toBeDefined();
+    // Kiro 并入 API 分区，添加入口是同一个按钮（对话框顶部可切到 Kiro）
 
     const cur = cardOf('Claude 订阅', 'cosyeey')!;
     expect(cur.classList.contains('is-active')).toBe(true);
@@ -489,14 +489,14 @@ describe('管理账号面板', () => {
     expect(btnIn(card, '改名')).toBeUndefined(); // API 账号在编辑里改名
     expect(calls.filter((c) => c.url.startsWith('/api/usage')).map((c) => c.url)).toEqual(['/api/usage?cached=1&account=default', '/api/usage?refresh=1&account=default']);
 
-    click(btnIn(section('API'), '添加 API Key')!);
+    click(btnIn(section('API'), '添加 API 账号')!);
     await flush();
     const d = dlg()!;
     // 入口已经定了类型：没有「添加方式」切换
     expect(d.querySelector('[role="radiogroup"][aria-label="添加方式"]')).toBeNull();
     // 主字段：备注名 / Base URL / API Key（模型映射表里的输入框都带 cz-mmap__input，排除掉）
     const inputs = d.querySelectorAll<HTMLInputElement>('.cz-acct-dlg__input:not(.cz-mmap__input)');
-    expect(inputs.length).toBe(3);
+    expect(inputs.length).toBe(4);
     expect(dlgBtn('添加').disabled).toBe(true); // 没填密钥
     type(inputs[1], 'https://gw.example.com/');
     type(inputs[2], 'sk-test-123456789');
@@ -504,7 +504,7 @@ describe('管理账号面板', () => {
     click(dlgBtn('添加'));
     await flush();
     expect(calls.find((c) => c.url === '/api/accounts/api')?.body).toEqual({
-      label: '', baseUrl: 'https://gw.example.com/', apiKey: 'sk-test-123456789', authType: 'authToken', models: null,
+      label: '', baseUrl: 'https://gw.example.com/', apiKey: 'sk-test-123456789', authType: 'authToken', models: null, tag: '',
     });
     expect(dlg()!.textContent).toContain('已添加');
     expect(dlgBtn('切换到该账号')).toBeDefined();
@@ -529,7 +529,7 @@ describe('管理账号面板', () => {
     await flush();
     // 该账号没配映射，映射表也没动过 → models: null（显式清空，服务端规范化后仍是「没有映射」）
     expect(calls.find((c) => c.url === '/api/accounts/api')?.body).toEqual({
-      id: 'a2', label: '代理', baseUrl: 'https://proxy.example.com/v1', authType: 'authToken', models: null,
+      id: 'a2', label: '代理', baseUrl: 'https://proxy.example.com/v1', authType: 'authToken', models: null, tag: '',
     });
     expect(dlg()).toBeNull();
     expect(manager()).not.toBeNull();
@@ -1286,9 +1286,9 @@ describe('账号弹层分组与边界', () => {
 
     const listEl = menu()!.querySelector('.cz-sidebar__menu-list')!;
     const groups = [...listEl.querySelectorAll('.cz-acct-pick-sec')];
-    expect(groups.map((g) => g.getAttribute('aria-label'))).toEqual(['Claude 订阅', 'API', 'Kiro', 'Antigravity']);
+    expect(groups.map((g) => g.getAttribute('aria-label'))).toEqual(['Claude 订阅', 'API', 'Antigravity']);
     // Antigravity 分组前有分隔线
-    const agySec = groups[3];
+    const agySec = groups[2];
     expect(agySec.previousElementSibling?.classList.contains('cz-sidebar__menu-sep')).toBe(true);
     expect(agySec.querySelector('.cz-acct-pick-grp')?.textContent).toContain('仅展示');
 
@@ -1437,12 +1437,12 @@ describe('账号弹层分组与边界', () => {
     expect(delegateBadges(cardOf('Claude 订阅', 'cosyeey'))).toEqual([]);
 
     // Kiro 一号同时有「委派默认」与「Kiro CLI 默认」，Kiro 二号有两个独立按钮
-    expect(delegateBadges(cardOf('Kiro', 'Kiro 一号'))).toEqual(['委派默认', 'Kiro CLI 默认']);
-    click(btnIn(cardOf('Kiro', 'Kiro 二号'), '设为 Kiro CLI 默认')!);
+    expect(delegateBadges(cardOf('API', 'Kiro 一号'))).toEqual(['委派默认', 'Kiro CLI 默认']);
+    click(btnIn(cardOf('API', 'Kiro 二号'), '设为 Kiro CLI 默认')!);
     await flush();
     expect(calls.filter((c) => c.url === '/api/delegate-default-account').at(-1)?.body).toEqual({ group: 'kirocli', accountId: 'k2' });
-    expect(delegateBadges(cardOf('Kiro', 'Kiro 二号'))).toEqual(['Kiro CLI 默认']);
-    expect(delegateBadges(cardOf('Kiro', 'Kiro 一号'))).toEqual(['委派默认']);
+    expect(delegateBadges(cardOf('API', 'Kiro 二号'))).toEqual(['Kiro CLI 默认']);
+    expect(delegateBadges(cardOf('API', 'Kiro 一号'))).toEqual(['委派默认']);
 
     // Antigravity 设置委派默认
     click(btnIn(cardOf('Antigravity', '备用'), '设为委派默认')!);
@@ -1540,5 +1540,36 @@ describe('账号停用', () => {
     await openMenu();
     expect(picks().map((r) => r.querySelector('.cz-acct-pick__name b')?.textContent)).toEqual(['cosyeey', 'Carol']);
     expect(agyRows().map((r) => r.querySelector('.cz-acct-pick__name b')?.textContent)).toEqual(['a@example.com']);
+  });
+});
+
+describe('API 分区按类型分组', () => {
+  const tagged = (id: string, name: string, apiTag?: string, extra: Partial<AccountEntry> = {}) =>
+    entry({ id, name, plan: 'API', active: false, isDefault: false, api: { baseUrl: `https://${id}.example.com`, authType: 'apiKey', keyHint: '1234' }, ...(apiTag ? { apiTag } : {}), ...extra });
+
+  it('有类型标签时按 tag 分组（无类型放最后）；组标题带徽标、数量与「模型映射」；保存组映射走 group-model-map', async () => {
+    const grp = { alias: { opus: { id: 'g-opus' } } };
+    const l = { ...list([entry({}), tagged('w1', 'W 一号', 'wb'), tagged('w2', 'W 二号', 'wb'), tagged('p1', '普通')]), apiGroups: { wb: { models: grp } } };
+    routes = {
+      'GET /api/accounts': () => ({ body: l }),
+      'GET /api/accounts/group-model-map': () => ({ body: { tag: 'wb', models: grp, members: 2, options: ['g-opus', 'g-sonnet'] } }),
+      'POST /api/accounts/group-model-map': () => ({ body: { ok: true } }),
+    };
+    await openManager();
+    const groups = [...section('API')!.querySelectorAll<HTMLElement>('.cz-acct-mgr__grp')];
+    expect(groups.map((g) => g.getAttribute('aria-label'))).toEqual(['类型 wb', '未分组']);
+    expect(groups[0].querySelectorAll('.cz-acct-card').length).toBe(2);
+    expect(groups[0].textContent).toContain('已配分组映射');
+    expect(btnIn(groups[1], '模型映射')).toBeUndefined();
+    // 卡片上的类型徽标
+    expect(cardOf('API', 'W 一号')!.querySelector('.cz-acct-card__badge')?.textContent).toBe('wb');
+
+    click(btnIn(groups[0], '模型映射')!);
+    await flush();
+    expect(dlg()?.getAttribute('aria-label')).toBe('分组模型映射：wb');
+    expect(btnIn(dlg(), '清除分组映射')).toBeDefined();
+    click(btnIn(dlg(), '清除分组映射')!);
+    await flush();
+    expect(calls.find((c) => c.url === '/api/accounts/group-model-map' && c.method === 'POST')?.body).toEqual({ tag: 'wb', models: null });
   });
 });

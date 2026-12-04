@@ -17,7 +17,7 @@ import { DshAccounts } from './accounts/dsh.js';
 import { CodexAccounts } from './accounts/codex.js';
 import { PiAccounts } from './accounts/pi.js';
 import { Accounts, DEFAULT_ID } from './accounts/index.js';
-import { readApiConfig } from './accounts/api-config.js';
+import { readApiConfig, readEffectiveApiConfig } from './accounts/api-config.js';
 import { DEFAULT_CODEBUDDY_MODEL_MAP } from './codebuddy/anthropic.js';
 import { CodeBuddyGateway } from './codebuddy/gateway.js';
 import { GatewayKeyStore, keyEquals } from './codebuddy/keys.js';
@@ -447,7 +447,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     // 委派模型列表按账号的模型映射（Kiro / 配了映射的 API 账号），强度取该账号的 CLI 模型表
     apiConfigFor: (id) => {
       const dir = accounts?.dirFor(id);
-      return dir ? readApiConfig(dir) : null;
+      return dir ? readEffectiveApiConfig(dir) : null;
     },
     cliModelList: (id, refresh) => cliModels.get(refresh, null, id).then((r) => r?.models ?? null).catch(() => null),
     accountLabel: (id) => accounts?.displayName(id) ?? null,
@@ -812,6 +812,11 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     delegateDefaultAccounts: () => store.state.delegateDefaultAccounts,
     timings: opts.timings,
     claudePath: opts.claudePath,
+    accountModels: {
+      remembered: (aid) => store.state.accountConfigs?.[aid] ?? null,
+      defaults: () => store.state.defaults,
+      cliModels: (aid) => modelsDisk.get(aid)?.models ?? null,
+    },
     configs: {
       get: (id) => store.state.sessionConfigs[id] ?? null,
       set: (id, c) => {
@@ -918,6 +923,10 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       setPin: (sid, id, kind) => accounts?.setPin(sid, id, kind),
       clearPin: (sid) => accounts?.clearPin(sid),
       pinOf: (sid) => accounts?.pinOf(sid) ?? null,
+      activeId: () => accounts?.activeId() ?? DEFAULT_ID,
+      autoSwitchEnabled: () => accounts?.autoSwitchEnabled() ?? false,
+      autoSwitchMembers: (id) => accounts?.autoSwitchMembers(id) ?? [],
+      switchTo: (id, force) => accounts?.switchTo(id, force) ?? Promise.resolve(),
     },
     forks: {
       set: (sessionId, cwd, src) => {

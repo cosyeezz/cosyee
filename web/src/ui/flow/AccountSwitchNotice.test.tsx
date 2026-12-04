@@ -51,4 +51,16 @@ describe('AccountSwitchNotice', () => {
     click(buttons()[0]!);
     expect(onDismiss).toHaveBeenCalledTimes(1);
   });
+
+  it('自动换号：等待中显示额度用尽文案，完成后显示已自动切换并可关闭', () => {
+    mount({ state: 'waiting', to: 'wb-2', auto: true });
+    expect(host!.textContent).toContain('额度用尽，等待安全点，然后自动切换到 wb-2…');
+    act(() => root?.unmount());
+    host?.remove();
+    const onDismiss = vi.fn();
+    mount({ state: 'auto-done', to: 'wb-2', onDismiss });
+    expect(host!.textContent).toContain('额度用尽，已自动切换到 wb-2');
+    click(buttons()[0]!);
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+  });
 });

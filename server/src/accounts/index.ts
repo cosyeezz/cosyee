@@ -16,7 +16,8 @@ import { claudeEnv, resolveClaude, spawnSpec } from '../claude/bin.js';
 import { accountsRoot, baseClaudeHome, claudeJsonPath, pathKey, setActiveConfigDir } from '../paths.js';
 import type { InflightPhase } from '../state.js';
 import { ACCOUNT_ID_RE, HttpError, effectiveDefaultAccount, type StateStore, type StoredAccount } from '../workspaces.js';
-import { type ApiConfig, apiHost, apiInfo, isLegacyKiro, normalizeApiKey, normalizeBaseUrl, normalizeModelMap, readApiConfig, readApiConfigAsync, writeApiConfig } from './api-config.js';
+import { type ApiConfig, type ApiGroupMaps, apiHost, apiInfo, effectiveApiTag, isLegacyKiro, normalizeApiKey, effectiveModels, normalizeApiTag, normalizeBaseUrl, normalizeModelMap, readApiConfig, readApiConfigAsync, readApiGroups, followsGroupModels, withEffectiveModels, writeApiConfig, writeApiGroups } from './api-config.js';
+import { type AutoSwitchAccountInfo, autoSwitchGroupMembers } from './autoSwitch.js';
 import { ensureLinks, removeLink, unlinkShared } from './links.js';
 import { fetchModelList } from './model-list.js';
 import type { ModelMapSource } from './model-map-source.js';
@@ -720,8 +721,9 @@ export class Accounts {
   /** 把所有账号按真实身份分为「列表保留项」与「去重隐藏项」；优先级 当前账号 > 默认账号 > 最早添加 */
   private partition(): { kept: AccountEntry[]; hiddenIds: string[]; byKind: Partial<Record<DupKind, number>> } {
     const def = localInfo(null);
+    const groups = readApiGroups();
     const items = this.s.list.map((a) => {
-      const api = readApiConfig(a.dir);
+      const api = withEffectiveModels(readApiConfig(a.dir), groups);
       const info = api ? buildLocalInfo(api, null, null) : localInfo(a.dir);
       return { a, info, api };
     });
@@ -729,11 +731,12 @@ export class Accounts {
   }
 
   private async partitionAsync(): Promise<{ kept: AccountEntry[]; hiddenIds: string[]; byKind: Partial<Record<DupKind, number>> }> {
+    const groups = readApiGroups();
     const [def, items] = await Promise.all([
       localInfoAsync(null),
       Promise.all(
         this.s.list.map(async (a) => {
-          const api = await readApiConfigAsync(a.dir);
+          const api = withEffectiveModels(await readApiConfigAsync(a.dir), groups);
           const info = await localInfoAsync(a.dir, api);
           return { a, info, api };
         }),
@@ -747,6 +750,7 @@ export class Accounts {
     items: Array<{ a: StoredAccount; info: LocalInfo; api: ApiConfig | null }>,
   ): { kept: AccountEntry[]; hiddenIds: string[]; byKind: Partial<Record<DupKind, number>> } {
     const active = this.activeId();
+    const groups = readApiGroups();
     type Row = {
       idx: number;
       createdAt: number;
@@ -782,6 +786,10 @@ export class Accounts {
         isDefault: false,
         ...(api ? {} : timeFields(i)),
       };
+      if (api) {
+        const tag = effectiveApiTag(api);
+        if (tag) e.apiTag = tag;
+      }
       // Kiro 账号不下发 api，改下发 kiro；普通 API 账号标题用备注名或主机名
       if (api?.kiro) {
         const ps = this.deps.kiroState?.(a.id, a.dir) ?? { proxy: 'stopped' as const, error: null, credential: 'unknown' as const };
@@ -800,7 +808,7 @@ export class Accounts {
             ...(api.models ? { models: api.models } : {}),
             ...(api.modelsCustom ? { modelsCustom: true } : {}),
           },
-          ...this.modelMapInfo(api),
+          ...this.modelMapInfo(api, groups),
         });
       } else if (api?.codebuddy) {
         // 带上 api（不含密钥），让委派分组、计费等按 API 账号处理；codebuddy 字段供界面区分、禁止编辑
@@ -811,10 +819,10 @@ export class Accounts {
           loggedIn: cb?.loggedIn ?? false,
           api: { ...apiInfo(api), keyHint: '' },
           codebuddy: { accountId: api.codebuddy.accountId, loggedIn: cb?.loggedIn ?? false },
-          ...this.modelMapInfo(api),
+          ...this.modelMapInfo(api, groups),
         });
       } else if (api) {
-        Object.assign(e, { name: a.label || i.name, api: apiInfo(api) });
+        Object.assign(e, { name: a.label || i.name, api: { ...apiInfo(api), ...(followsGroupModels(api, groups) ? { followsGroup: true } : {}) } });
       }
       rows.push({
         idx: k + 1,
@@ -871,6 +879,7 @@ export class Accounts {
     );
     const kiroItems = kept.filter((e) => !!e.kiro);
     const kiroDef = effectiveDefaultAccount(defs.kiro, kiroItems);
+    const groups = readApiGroups();
     const kirocliDef = effectiveDefaultAccount(
       defs.kirocli,
       kiroItems.map((e) => ({ id: e.id, loggedIn: e.kiro?.kirocli !== false && e.loggedIn, disabled: e.disabled })),
@@ -890,6 +899,8 @@ export class Accounts {
       list: kept,
       login: this.login ? { ...this.login.state } : null,
       ...(hiddenIds.length > 0 ? { duplicates: hiddenIds.length, duplicateKinds: byKind } : {}),
+      ...(Object.keys(groups).length ? { apiGroups: groups } : {}),
+      autoSwitch: this.autoSwitchEnabled(),
       subagent: {
         claude: this.subagentClaudeId(),
         ...(this.subagentClaudeError ? { claudeError: this.subagentClaudeError } : {}),
@@ -1089,6 +1100,115 @@ export class Accounts {
     return !!readApiConfig(this.dirFor(id))?.kiro;
   }
 
+  /** API 接入账号（普通 API / Kiro / CodeBuddy 主账号）的生效类型标签；不是 API 账号或无类型返回 null */
+  apiTagOf(id: string): string | null {
+    const cfg = readApiConfig(this.dirFor(id));
+    return cfg ? effectiveApiTag(cfg) : null;
+  }
+
+  /** 主会话额度用尽时是否自动换同类型账号（默认开） */
+  autoSwitchEnabled(): boolean {
+    return this.deps.store.state.autoSwitchAccount !== false;
+  }
+
+  setAutoSwitch(enabled: unknown): void {
+    if (typeof enabled !== 'boolean') throw new HttpError(400, 'enabled 必须是布尔值');
+    if (this.deps.store.state.autoSwitchAccount === enabled) return;
+    this.deps.store.state.autoSwitchAccount = enabled;
+    this.deps.store.save();
+    this.deps.onChanged({ notify: 'refresh' });
+  }
+
+  /** 与 failedId 同类型分组（API 按类型标签，订阅账号同组；无类型的 API 账号不参与）且可用（已登录、未停用）的账号 id，不含自身 */
+  autoSwitchMembers(failedId: string): string[] {
+    const ids = [DEFAULT_ID, ...this.s.list.map((a) => a.id)];
+    const infos: AutoSwitchAccountInfo[] = ids.map((id) => ({
+      id,
+      api: this.isApi(id),
+      tag: this.apiTagOf(id),
+      usable: this.validateTarget(id).ok,
+    }));
+    return autoSwitchGroupMembers(failedId, infos);
+  }
+
+  /**
+   * 只改类型标签（Kiro / CodeBuddy 主账号的 baseUrl 与 Key 由 Cosyee 托管，不能走 saveApi）。
+   * 不动凭据，所以不要求账号空闲、也不停进程。tag 空 = 清空类型（不再按来源推断）。
+   */
+  setApiTag(id: string, tag: unknown): void {
+    if (id === DEFAULT_ID) throw new HttpError(400, '默认账号不是 API 账号');
+    const a = this.find(id);
+    if (!a) throw new HttpError(404, '账号不存在');
+    const t = normalizeApiTag(tag);
+    if (t === null) throw new HttpError(400, '类型不合法：只能用小写字母、数字、- 和 _，最多 16 个字符');
+    const cfg = readApiConfig(a.dir);
+    if (!cfg) throw new HttpError(400, '该账号不是 API 账号');
+    // 类型变了会换掉生效的组映射：该账号有执行中的会话就拒绝，空闲的进程停掉让新映射生效
+    const next: ApiConfig = { ...cfg, tag: t };
+    const changed = JSON.stringify(effectiveModels(cfg) ?? null) !== JSON.stringify(effectiveModels(next) ?? null);
+    if (changed) {
+      const running = this.deps.running(id);
+      if (running > 0) throw new HttpError(409, `该账号有 ${running} 个会话正在执行，请等它们结束后再修改类型`);
+    }
+    writeApiConfig(a.dir, next);
+    this.deps.store.save();
+    if (changed && (this.deps.processes?.(id) ?? 0) > 0) void this.deps.stop((x) => x === id);
+    this.deps.onChanged({ reset: id, notify: 'refresh' });
+  }
+
+  /** 某个类型下的 API 接入账号（含停用的）：id、目录与配置 */
+  private apiGroupMembers(tag: string): Array<{ id: string; dir: string; cfg: ApiConfig }> {
+    const out: Array<{ id: string; dir: string; cfg: ApiConfig }> = [];
+    for (const a of this.s.list) {
+      const cfg = readApiConfig(a.dir);
+      if (cfg && effectiveApiTag(cfg) === tag) out.push({ id: a.id, dir: a.dir, cfg });
+    }
+    return out;
+  }
+
+  /** 组映射编辑用：当前组映射、成员数、可选模型（成员各自来源 / 服务商的模型列表合并，拉不到的忽略） */
+  async apiGroupModelMap(tagRaw: unknown): Promise<{ tag: string; models: ApiModelMap | null; members: number; options: string[] }> {
+    const tag = normalizeApiTag(tagRaw);
+    if (!tag) throw new HttpError(400, '类型不合法');
+    const members = this.apiGroupMembers(tag);
+    const options = new Set<string>();
+    await Promise.all(members.map(async (m) => {
+      try {
+        const src = this.modelMapSourceOf(m.cfg);
+        const list = src ? await src.list(m.id) : (await this.modelList({ id: m.id, baseUrl: m.cfg.baseUrl })).models;
+        for (const x of list) options.add(x);
+      } catch { /* 拉不到就少一些候选 */ }
+    }));
+    return { tag, models: readApiGroups()[tag]?.models ?? null, members: members.length, options: [...options] };
+  }
+
+  /**
+   * 设置 / 清除类型组的共享模型映射（models = null 清除）。写在账号根目录下的组映射文件，不改任何账号的配置文件。
+   * 受影响的账号 = 组内没有单独配置映射的账号；它们有执行中的会话就拒绝，空闲的进程停掉让新映射生效。
+   */
+  saveApiGroupModelMap(tagRaw: unknown, models: unknown): Promise<void> {
+    return this.serial(async () => {
+      const tag = normalizeApiTag(tagRaw);
+      if (!tag) throw new HttpError(400, '类型不合法');
+      const map = models === null ? null : normalizeModelMap(models);
+      if (models !== null && !map) throw new HttpError(400, '模型映射是空的；要清除组映射请用「清除分组映射」');
+      const affected = this.apiGroupMembers(tag).filter((m) => !(m.cfg.modelsCustom && m.cfg.models));
+      for (const m of affected) {
+        const running = this.deps.running(m.id);
+        if (running > 0) throw new HttpError(409, `组内有账号正在执行会话（${running} 个），请等它们结束后再修改分组映射`);
+      }
+      const groups = readApiGroups();
+      if (map) groups[tag] = { models: map };
+      else delete groups[tag];
+      writeApiGroups(groups);
+      for (const m of affected) {
+        await this.stopAccountProcesses(m.id);
+        this.deps.onChanged({ reset: m.id });
+      }
+      this.deps.onChanged({ notify: 'refresh' });
+    });
+  }
+
   /** 全部 Kiro 账号列表（供 KiroService 管理代理和总状态） */
   listKiroAccounts(): Array<{ id: string; dir: string; label: string }> {
     const out: Array<{ id: string; dir: string; label: string }> = [];
@@ -1130,12 +1250,13 @@ export class Accounts {
       if (existing) return existing.id;
       const { id, dir } = this.allocateKiroDir();
       try {
-        writeApiConfig(dir, { baseUrl: base, apiKey, authType: 'apiKey', models, codebuddy: { accountId: codebuddyAccountId } });
+        writeApiConfig(dir, { baseUrl: base, apiKey, authType: 'apiKey', models, codebuddy: { accountId: codebuddyAccountId }, tag: 'wb' });
       } catch (e) {
         this.discardDir(dir);
         throw e;
       }
-      this.commitNewKiro(id, dir, label);
+      // 备注沿用 CodeBuddy 账号的备注 / 昵称（调用方没给时）
+      this.commitNewKiro(id, dir, label || this.deps.codebuddyInfo?.(codebuddyAccountId)?.name || '');
       return id;
     });
   }
@@ -1187,9 +1308,11 @@ export class Accounts {
   }
 
   /** 下发给前端的 modelMap 字段：有匹配来源的账号才带 */
-  private modelMapInfo(cfg: ApiConfig): { modelMap?: AccountModelMapInfo } {
+  private modelMapInfo(cfg: ApiConfig, groups?: ApiGroupMaps): { modelMap?: AccountModelMapInfo } {
     const src = this.modelMapSourceOf(cfg);
-    return src ? { modelMap: { custom: cfg.modelsCustom === true, autoUpdates: src.autoUpdates, source: src.id } } : {};
+    if (!src) return {};
+    const followsGroup = followsGroupModels(cfg, groups);
+    return { modelMap: { custom: cfg.modelsCustom === true, autoUpdates: src.autoUpdates, source: src.id, ...(followsGroup ? { followsGroup: true } : {}) } };
   }
 
   /** 注册模型映射来源（server.ts 启动时按接入方注册） */
@@ -1290,7 +1413,7 @@ export class Accounts {
    * 添加（不传 id）或修改 API 账号。baseUrl 空 = 官方地址；修改时 apiKey 留空 = 沿用原来的。
    * 修改时该账号有执行中的会话就拒绝；空闲的进程先停掉（它们的环境变量还是旧配置），下次启动用新配置。
    */
-  saveApi(opts: { id?: unknown; label?: unknown; baseUrl?: unknown; apiKey?: unknown; authType?: unknown; models?: unknown }): Promise<string> {
+  saveApi(opts: { id?: unknown; label?: unknown; baseUrl?: unknown; apiKey?: unknown; authType?: unknown; models?: unknown; tag?: unknown }): Promise<string> {
     return this.serial(async () => {
       const baseUrl = normalizeBaseUrl(opts.baseUrl);
       if (baseUrl === null) throw new HttpError(400, 'Base URL 不合法：需要以 http:// 或 https:// 开头，不能带查询参数');
@@ -1300,6 +1423,10 @@ export class Accounts {
       if (keyGiven && !apiKey) throw new HttpError(400, 'API Key 不合法（不能含空格或非 ASCII 字符）');
       // 没传 models = 沿用原来的（改 Key 时前端可以不带映射）；传了就整体替换
       const models = opts.models === undefined ? undefined : normalizeModelMap(opts.models);
+      // 没传 tag = 沿用；传了（含空 = 清空）就按传的
+      const tagGiven = opts.tag !== undefined && opts.tag !== null;
+      const tag = tagGiven ? normalizeApiTag(opts.tag) : null;
+      if (tagGiven && tag === null) throw new HttpError(400, '类型不合法：只能用小写字母、数字、- 和 _，最多 16 个字符');
 
       if (opts.id !== undefined && opts.id !== null) {
         if (typeof opts.id !== 'string') throw new HttpError(400, 'id 不合法');
@@ -1321,7 +1448,8 @@ export class Accounts {
         if (dupOther) throw new HttpError(409, '这个 Base URL 和 API Key 已经添加过了');
         if ((this.deps.processes?.(a.id) ?? 0) > 0) await this.deps.stop((x) => x === a.id);
         const keep = opts.models === undefined ? old.models : models;
-        writeApiConfig(a.dir, { baseUrl, authType, apiKey: nextKey, ...(keep ? { models: keep } : {}) });
+        const keepTag = tagGiven ? tag : old.tag;
+        writeApiConfig(a.dir, { baseUrl, authType, apiKey: nextKey, ...(keep ? { models: keep } : {}), ...(keepTag !== undefined && keepTag !== null ? { tag: keepTag } : {}) });
         if (opts.label !== undefined) a.label = cleanLabel(opts.label);
         this.deps.store.save();
         this.names = null;
@@ -1338,7 +1466,7 @@ export class Accounts {
       let id = newId();
       while (this.find(id) || fs.existsSync(path.join(accountsRoot(), id))) id = newId();
       const dir = path.join(accountsRoot(), id);
-      const cfg: ApiConfig = { baseUrl, apiKey, authType, ...(models ? { models } : {}) };
+      const cfg: ApiConfig = { baseUrl, apiKey, authType, ...(models ? { models } : {}), ...(tag ? { tag } : {}) };
       try {
         if (ensureLinks(baseClaudeHome(), dir).includes('projects')) throw new Error('无法在账号目录里创建共享链接');
         writeApiConfig(dir, cfg);

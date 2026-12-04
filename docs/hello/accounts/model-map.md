@@ -27,3 +27,10 @@ paths:
 
 - 为什么通用化：原先映射编辑是 Kiro 专属（`/api/kiro/models`、KiroModelsDialog、`kiro.modelsCustom`），CodeBuddy 主账号默认映射写死 glm 且无编辑入口。改成「账号有模型来源就用同一按钮 / 对话框 / 接口」，以后接新来源只需注册一个 `ModelMapSource`，界面与路由不用改。
 - `autoUpdates` 随 `modelMap` 下发，是为了卡片标签（自动 / 默认）不必再判断账号种类。
+
+## 类型分组的共享映射（组映射）
+- 存储：`<accountsRoot>/cosyee-api-groups.json`（`{ [tag]: { models } }`），读写在 `api-config.ts` 的 `readApiGroups/writeApiGroups`。放在账号根目录而不是 state.json，因为启动 claude 的 `claudeEnv` 等同步消费方只拿账号目录，读不到 StateStore。
+- 生效映射只有一个函数：`effectiveModels(cfg, groups)`，优先级 账号单独配置（`modelsCustom` 且有 models）> 所在 tag 的组映射 > 账号自身默认 / 自动映射。`readEffectiveApiConfig(dir)` / `withEffectiveModels` 是套了它的只读副本，env 生成（claude/bin.ts）、子代理默认模型（manager.ts agentDefaults）、委派 apiConfigFor（server.ts）、账号列表下发（`AccountEntry.api.models` / `kiro.models`）都用它；写盘路径仍用 `readApiConfig`，不会把组映射落进账号文件。
+- 普通 API 账号的映射视为单独配置（`parseApiConfigRaw` 里 modelsCustom 对普通 API 默认 true，除非显式 false）；表单里清空映射 = 跟随分组。Kiro / CodeBuddy 主账号「恢复自动 / 默认」= 清单独配置，之后跟随组映射（对话框里按钮叫「跟随分组」）。
+- 接口：`GET /api/accounts/group-model-map?tag=`（当前值、成员数、可选模型）、`POST /api/accounts/group-model-map {tag, models|null}`；服务端 `Accounts.apiGroupModelMap / saveApiGroupModelMap`。受影响账号 = 组内没有单独配置的；有执行中会话拒绝（409），空闲进程停掉。改账号 tag（`setApiTag`）若换掉了生效映射同样检查。
+- 下发：`AccountList.apiGroups`、`AccountModelMapInfo.followsGroup`、`AccountApiInfo.followsGroup`（编辑普通 API 时不要把组映射当成账号自己的预填）。界面：API 分区按 tag 分小组，组标题行的「模型映射」按钮复用 ModelMapDialog（`account.group` 为分组模式）。

@@ -3,7 +3,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { applyApiEnv, apiSettingsEnv, readApiConfig, stripApiEnv } from '../accounts/api-config.js';
+import { applyApiEnv, apiSettingsEnv, readEffectiveApiConfig, stripApiEnv } from '../accounts/api-config.js';
 import { activeConfigDir, cosyeeHome } from '../paths.js';
 
 const isWin = process.platform === 'win32';
@@ -83,10 +83,10 @@ export function claudeEnv(
     env[CRED_STORAGE_ENV] = credDir;
   }
   if (apiDir) {
-    const api0 = readApiConfig(apiDir);
+    const api0 = readEffectiveApiConfig(apiDir);
     const hooked = !!(api0?.kiro || api0?.codebuddy);
     if (hooked) beforeClaudeEnvHook?.(apiDir);
-    const api = hooked ? readApiConfig(apiDir) : api0;
+    const api = hooked ? readEffectiveApiConfig(apiDir) : api0;
     if (api) applyApiEnv(env, api);
     // 添加的订阅账号：外部环境里的 ANTHROPIC_API_KEY / BASE_URL 会盖过它自己的登录，清掉
     else if (dir) stripApiEnv(env);
@@ -99,7 +99,7 @@ export function claudeEnv(
  * 在 claudeEnv(dir) 之后调用：Kiro 账号那时已完成端口同步。
  */
 export function apiFlagEnv(dir: string | null | undefined): Record<string, string> | null {
-  const api = readApiConfig(dir);
+  const api = readEffectiveApiConfig(dir);
   return api ? apiSettingsEnv(api) : null;
 }
 

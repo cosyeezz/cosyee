@@ -446,6 +446,16 @@ export function createHandler(deps: HttpDeps) {
       await accounts.saveModelMap(body.account, body.models);
       return sendJson(res, 200, { ok: true });
     }
+    // 同类型（相同 tag）API 账号的共享模型映射；POST models = null 清除
+    if (method === 'GET' && p === '/api/accounts/group-model-map') {
+      return sendJson(res, 200, await accounts.apiGroupModelMap(q.get('tag')));
+    }
+    if (method === 'POST' && p === '/api/accounts/group-model-map') {
+      const body = await readJson(req);
+      if (body.models === undefined) throw new HttpError(400, '缺少 models');
+      await accounts.saveApiGroupModelMap(body.tag, body.models);
+      return sendJson(res, 200, { ok: true });
+    }
     if (method === 'POST' && p === '/api/accounts/login') {
       const body = await readJson(req);
       return sendJson(res, 200, accounts.startLogin({ label: body.label, accountId: body.accountId }));
@@ -479,6 +489,12 @@ export function createHandler(deps: HttpDeps) {
       }
       return sendJson(res, 200, { ok: true });
     }
+    // 主会话额度用尽时自动换同类型账号的开关
+    if (method === 'POST' && p === '/api/accounts/auto-switch') {
+      const body = await readJson(req);
+      accounts.setAutoSwitch(body.enabled);
+      return sendJson(res, 200, { ok: true, enabled: accounts.autoSwitchEnabled() });
+    }
     // 设置 Claude 委派子代理使用的账号（返回最新 AccountList，同时广播 account.changed {reload: false}）
     if (method === 'POST' && p === '/api/accounts/subagent') {
       const body = await readJson(req);
@@ -494,9 +510,15 @@ export function createHandler(deps: HttpDeps) {
     if (method === 'POST' && p === '/api/accounts/api') {
       const body = await readJson(req);
       const id = await accounts.saveApi({
-        id: body.id, label: body.label, baseUrl: body.baseUrl, apiKey: body.apiKey, authType: body.authType, models: body.models,
+        id: body.id, label: body.label, baseUrl: body.baseUrl, apiKey: body.apiKey, authType: body.authType, models: body.models, tag: body.tag,
       });
       return sendJson(res, 200, { ok: true, id });
+    }
+    if (method === 'POST' && p === '/api/accounts/api-tag') {
+      const body = await readJson(req);
+      if (typeof body.account !== 'string') throw new HttpError(400, '缺少 account');
+      accounts.setApiTag(body.account, body.tag);
+      return sendJson(res, 200, { ok: true });
     }
     if (method === 'POST' && p === '/api/accounts/api/models') {
       const body = await readJson(req);
@@ -1965,6 +1987,8 @@ export function createHandler(deps: HttpDeps) {
         homeDir: os.homedir(),
         supportsMixedPick: supportsMixed,
         defaults: deps.store.state.defaults ?? { model: 'sonnet', effort: 'medium' },
+        accountConfigs: deps.store.state.accountConfigs ?? {},
+        lastDraftAccount: deps.store.state.lastDraftAccount ?? null,
         remote: !fromLocal(req),
         httpsUrl: deps.httpsUrl?.() ?? null,
       };
@@ -2187,7 +2211,15 @@ export function createHandler(deps: HttpDeps) {
       if (typeof body.cwd !== 'string' || !body.cwd) throw new HttpError(400, '缺少 cwd');
       const account = body.account === null ? null : typeof body.account === 'string' && body.account ? body.account : undefined;
       if (account === undefined) throw new HttpError(400, 'account 不合法');
-      return sendJson(res, 200, await deps.manager.setDraftAccount(id, body.cwd, account));
+      const ctx = await deps.manager.setDraftAccount(id, body.cwd, account);
+      // 记住上次新会话选的账号（清掉选择 = 下次回落全局当前账号）
+      const last = account && (account === 'default' || ACCOUNT_ID_RE.test(account)) ? account : undefined;
+      if (deps.store.state.lastDraftAccount !== last) {
+        if (last) deps.store.state.lastDraftAccount = last;
+        else delete deps.store.state.lastDraftAccount;
+        deps.store.save();
+      }
+      return sendJson(res, 200, ctx);
     }
 
     if (method === 'POST' && (m = /^\/api\/sessions\/([^/]+)\/account$/.exec(p))) {
@@ -2393,7 +2425,16 @@ export function createHandler(deps: HttpDeps) {
       } catch (e) {
         throw new HttpError(400, e instanceof Error ? e.message : String(e));
       }
+      // 带 account 时同时记为该账号的最后一次模型配置（新会话切到该账号时选回）
+      const account = body.account;
+      if (account !== undefined && account !== null && (typeof account !== 'string' || !(account === 'default' || ACCOUNT_ID_RE.test(account)))) {
+        throw new HttpError(400, 'account 不合法');
+      }
       deps.store.state.defaults = c;
+      if (account) {
+        deps.store.state.accountConfigs ??= {};
+        deps.store.state.accountConfigs[account] = { model: c.model, effort: c.effort };
+      }
       deps.store.save();
       return sendJson(res, 200, { ok: true });
     }

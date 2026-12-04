@@ -14,7 +14,9 @@ export const RECOVER_RETRY_DELAY_MS = 60_000;
 /** 累计自动重试上限（达到后再次失败则转为 gave_up） */
 export const MAX_AUTO_RETRIES = 3;
 
-const RATE_LIMIT_RE = /hit your .*limit|usage limit|rate limit/i;
+// 额度类：订阅用量上限、429 / 限流，以及 API 账号的额度 / 余额报错（credit balance、402、insufficient balance、exceeded quota）
+const RATE_LIMIT_RE =
+  /hit your .*limit|usage limit|rate[_ ]?limit|\b429\b|too many requests|quota (?:has been )?(?:exceeded|exhausted|reached)|exceeded your (?:current )?quota|insufficient[_ ]quota|credit balance is too low|insufficient (?:account )?(?:balance|credits?|funds)|\b402 payment required\b|^(?:http\s*|api error:?\s*)?402\b|额度.{0,8}已用(?:完|尽)|额度不足|余额不足/i;
 const FATAL_RE = /safeguards|\baup\b|usage policy|not logged in|\b401\b|authentication|invalid api key|prompt is too long/i;
 const TRANSIENT_RE =
   /overloaded|\b529\b|\b5\d\d\b|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|fetch failed|socket hang up|network|timed? ?out/i;

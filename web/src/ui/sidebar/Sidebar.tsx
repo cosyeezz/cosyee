@@ -3,7 +3,7 @@
 // 批量操作放在各自区块的标题行上（悬停出现）：工作空间组头 = 删除这一组的全部会话；已删除标题 = 全部恢复 / 全部永久删除。
 // 受控组件，数据与回调全部来自 props；搜索词是纯界面状态，留在组件内。
 import { memo, Suspense, useCallback, useEffect, useMemo, useState, type CSSProperties } from 'react';
-import type { Account, DeletedSession, SessionSummary, Workspace } from '@cosyee/shared';
+import type { Account, ApiModelMap, DeletedSession, SessionSummary, Workspace } from '@cosyee/shared';
 import { useVisibleInterval } from '../../core/visibility';
 import { scheduleIdle } from '../../core/idle';
 import { lazyRetry } from '../../core/lazyRetry';
@@ -52,6 +52,8 @@ export interface SidebarProps {
   onDeleteSession: (s: SessionSummary) => void;
   /** 会话行「切换账号」子菜单与行上账号名；不传则没有 */
   rowAccount?: RowAccountMenu;
+  /** 账号 id → 生效的模型映射：会话悬浮卡片在映射账号上显示映射后的真实模型 */
+  modelMapOf?: (accountId: string) => ApiModelMap | null;
   /** 会话行菜单「定位执行会话 / 定位计划来源」 */
   onLocateSession?: (sessionId: string, toolUseId?: string) => void;
   onRestoreSession: (id: string) => void;
@@ -82,6 +84,7 @@ export const Sidebar = memo(function Sidebar({
   onTogglePin,
   onDeleteSession,
   rowAccount,
+  modelMapOf,
   onLocateSession,
   onRestoreSession,
   onPurgeSession,
@@ -119,7 +122,7 @@ export const Sidebar = memo(function Sidebar({
   const rowProps = { now, onSelect: selectSession, onTogglePin, onDelete: onDeleteSession, account: rowAccount, onLocate: onLocateSession };
 
   return (
-    <SessionCardProvider workspaces={workspaces} placement="side">
+    <SessionCardProvider workspaces={workspaces} placement="side" modelMapOf={modelMapOf}>
       <div className="cz-sidebar">
         {/* 顶部：新建会话 + 收起，同一行 */}
         <div className="cz-sidebar__top">

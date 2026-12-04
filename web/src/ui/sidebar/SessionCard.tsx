@@ -18,7 +18,9 @@ import {
 import { createPortal } from 'react-dom';
 import {
   EFFORTS,
+  MODEL_ALIASES,
   canonicalModel,
+  type ApiModelMap,
   type PinKind,
   type PlanBrief,
   type SessionConfig,
@@ -366,10 +368,12 @@ export interface SessionCardProviderProps {
   placement: PlacementMode;
   /** 可选覆盖详情加载函数，默认走 SessionDetailContext（进而走 api.sessionDetail） */
   loadDetail?: SessionDetailLoader;
+  /** 账号 id → 该账号生效的模型映射（没配映射 / 订阅账号返回 null）：映射账号上卡片显示映射后的真实模型 */
+  modelMapOf?: (accountId: string) => ApiModelMap | null;
   children: ReactNode;
 }
 
-export function SessionCardProvider({ workspaces = [], placement, loadDetail, children }: SessionCardProviderProps) {
+export function SessionCardProvider({ workspaces = [], placement, loadDetail, modelMapOf, children }: SessionCardProviderProps) {
   const ctrlRef = useRef<SessionCardController | null>(null);
   if (!ctrlRef.current) ctrlRef.current = createController();
   const ctrl = ctrlRef.current;
@@ -379,7 +383,7 @@ export function SessionCardProvider({ workspaces = [], placement, loadDetail, ch
   return (
     <SessionCardContext.Provider value={ctrl}>
       {children}
-      <SessionCardLayer ctrl={ctrl} workspaces={workspaces} placement={placement} loadDetail={loadDetail} />
+      <SessionCardLayer ctrl={ctrl} workspaces={workspaces} placement={placement} loadDetail={loadDetail} modelMapOf={modelMapOf} />
     </SessionCardContext.Provider>
   );
 }
@@ -436,11 +440,13 @@ function SessionCardLayer({
   workspaces,
   placement,
   loadDetail,
+  modelMapOf,
 }: {
   ctrl: SessionCardController;
   workspaces: Workspace[];
   placement: PlacementMode;
   loadDetail?: SessionDetailLoader;
+  modelMapOf?: (accountId: string) => ApiModelMap | null;
 }) {
   const ctxLoader = useContext(SessionDetailContext);
   const loader = loadDetail ?? ctxLoader;
@@ -620,7 +626,7 @@ function SessionCardLayer({
         >
           <div ref={innerRef} className="cz-scard__inner">
             <div key={snap.switchSeq} className={`cz-scard__content${snap.switching ? ' is-crossfade' : ''}`}>
-              <SessionCardBody target={target} detail={curDetail} workspaces={workspaces} />
+              <SessionCardBody target={target} detail={curDetail} workspaces={workspaces} modelMap={target.account ? modelMapOf?.(target.account) ?? null : null} />
             </div>
           </div>
         </div>
@@ -632,9 +638,24 @@ function SessionCardLayer({
 
 // ───────────── 卡片正文 ─────────────
 
-function formatModelFact(target: SessionCardTarget, d: SessionDetail | null): string | null {
+/**
+ * 映射账号上的模型显示：别名 → 映射后的真实模型（有自定义名时「名字（真实 id）」，没有就直接显示真实 id）；
+ * extra 条目显示名字或 id。映射里没有的返回 null，由调用方按内置名处理。
+ */
+export function mappedModelText(model: string, map: ApiModelMap | null | undefined): string | null {
+  if (!map) return null;
+  const id = model.trim().replace(/\[[^\]]*\]$/, '');
+  const alias = MODEL_ALIASES.find((a) => a === id);
+  const t = alias ? map.alias?.[alias] : map.extra?.find((e) => e.id === id);
+  if (!t?.id) return null;
+  const label = t.label?.trim();
+  if (alias) return label && label !== t.id ? `${label}（${t.id}）` : t.id;
+  return label || t.id;
+}
+
+function formatModelFact(target: SessionCardTarget, d: SessionDetail | null, map?: ApiModelMap | null): string | null {
   if (target.config) {
-    const m = prettyModel(canonicalModel(target.config.model) ?? target.config.model);
+    const m = mappedModelText(target.config.model, map) ?? prettyModel(canonicalModel(target.config.model) ?? target.config.model);
     const e = EFFORTS.find((x) => x.id === target.config!.effort)?.label;
     return e ? `${m} · 思考 ${e}` : m;
   }
@@ -664,10 +685,12 @@ function SessionCardBody({
   target,
   detail,
   workspaces,
+  modelMap,
 }: {
   target: SessionCardTarget;
   detail: DetailState;
   workspaces: Workspace[];
+  modelMap?: ApiModelMap | null;
 }) {
   const now = Date.now();
   const title = displayTitle(target.title);
@@ -696,7 +719,7 @@ function SessionCardBody({
   const hasPreview = showFirst || showLatest || showReply;
 
   // 事实网格条目（没有值的不渲染）
-  const modelVal = formatModelFact(target, d);
+  const modelVal = formatModelFact(target, d, modelMap);
   const scaleVal = d && (d.userMessages > 0 || d.toolCalls > 0)
     ? `${d.userMessages} 条消息 · ${d.toolCalls} 次工具调用`
     : null;

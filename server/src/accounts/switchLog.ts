@@ -8,6 +8,8 @@ export interface AccountSwitchLogEntry {
   to: string;
   mode: 'once' | 'pin';
   forced: boolean;
+  /** 额度用尽后自动换号触发 */
+  auto?: true;
 }
 
 /** 单个会话账号切换事件日志（落盘为 <stateDir>/account-switches.jsonl，每行一条 JSON） */
@@ -53,6 +55,7 @@ export class AccountSwitchLog {
           to: obj.to,
           mode: obj.mode,
           forced: obj.forced,
+          ...(obj.auto === true ? { auto: true as const } : {}),
         });
       } catch {
         // 忽略损坏行

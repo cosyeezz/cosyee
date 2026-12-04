@@ -5,7 +5,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { KIROCLI_NOT_INSTALLED } from '@cosyee/shared';
-import type { AccountDedupeResult, AccountEntry, AccountFamily, AccountList, AgyAccountEntry, AgyAccountList, CodeBuddyAccountEntry, CodeBuddyAccountList, CodexAccountEntry, CodexAccountList, ComponentStatus, DelegateAccountGroup, DshAccountEntry, DshAccountList, PiAccountEntry, PiAccountList } from '@cosyee/shared';
+import type { AccountDedupeResult, AccountEntry, ApiModelMap, AccountFamily, AccountList, AgyAccountEntry, AgyAccountList, CodeBuddyAccountEntry, CodeBuddyAccountList, CodexAccountEntry, CodexAccountList, ComponentStatus, DelegateAccountGroup, DshAccountEntry, DshAccountList, PiAccountEntry, PiAccountList } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { BrandIcon } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
@@ -16,7 +16,7 @@ import { loginExpiry, subscriptionEstimate } from '../usage/format';
 import { ConfirmActionButton } from './ActionButtons';
 import { AccountQuota, AgyQuotaView, CodeBuddyQuotaView, CodexQuotaView, codexWindows, DshQuotaView, KiroQuotaView, type KiroBalanceState, type QuotaState } from './AccountQuota';
 import {
-  agyRemoveBlock, agyTitle, apiHost, apiMapNote, claudeKind, claudeRemoveBlock, claudeUsable,
+  agyRemoveBlock, agyTitle, apiHost, apiMapNote, claudeKind, claudeRemoveBlock, claudeUsable, isApiAccess,
   codebuddyRemoveBlock, codebuddyTitle, codexPlan, codexRemoveBlock, codexTitle, dshRemoveBlock, dshTitle, DuplicateNote, entryTitle, piPlan, piRemoveBlock, piTitle, kiroIssue, msg, PlanChip, planChip, type ClaudeKind,
 } from './accountParts';
 import { useDismiss } from './useDismiss';
@@ -26,6 +26,19 @@ import { useFocusTrap } from './useFocusTrap';
 function dupCount(data: AccountList, kind: ClaudeKind): number {
   if (data.duplicateKinds) return data.duplicateKinds[kind] ?? 0;
   return kind === 'claude' ? data.duplicates ?? 0 : 0;
+}
+
+/** API 分区按类型标签分组：有标签的按首次出现的顺序，无标签的放最后 */
+function apiTagGroups(rows: AccountEntry[]): { tag: string | null; items: AccountEntry[] }[] {
+  const map = new Map<string | null, AccountEntry[]>();
+  for (const a of rows) {
+    const k = a.apiTag ?? null;
+    const arr = map.get(k);
+    if (arr) arr.push(a);
+    else map.set(k, [a]);
+  }
+  const out = [...map].map(([tag, items]) => ({ tag, items }));
+  return [...out.filter((g) => g.tag), ...out.filter((g) => !g.tag)];
 }
 
 export type AddDialogKind = 'login' | 'api' | 'kiro' | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi';
@@ -60,8 +73,12 @@ export interface AccountManagerProps {
   onEditApi: (a: AccountEntry) => void;
   /** 编辑账号的模型映射（账号带 modelMap 才显示按钮） */
   onEditModelMap?: (a: AccountEntry) => void;
+  /** 编辑某个类型分组的共享模型映射 */
+  onEditGroupModelMap?: (tag: string, models: ApiModelMap | undefined) => void;
   /** 保存备注名，成功返回 true */
   onRename: (a: AccountEntry, label: string) => Promise<boolean>;
+  /** 只改 API 接入账号的类型标签（Kiro / CodeBuddy 主账号的入口） */
+  onSetApiTag?: (a: AccountEntry, tag: string) => Promise<boolean>;
   onRemove: (a: AccountEntry) => void;
   onDedupe: () => Promise<AccountDedupeResult>;
   onSwitchAgy: (a: AgyAccountEntry) => void;
@@ -102,8 +119,7 @@ export interface AccountManagerProps {
 
 const SECTIONS: { kind: ClaudeKind | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi'; title: string; tip: string; add: string; dialog: AddDialogKind; empty: string }[] = [
   { kind: 'claude', title: 'Claude 订阅', tip: 'claude.ai 订阅账号', add: '用 claude.ai 登录', dialog: 'login', empty: '还没有 Claude 订阅账号' },
-  { kind: 'api', title: 'API', tip: '用 API Key 按量计费，可配置模型映射', add: '添加 API Key', dialog: 'api', empty: '还没有 API 账号' },
-  { kind: 'kiro', title: 'Kiro', tip: '经 kiro.rs 代理使用 Kiro 额度', add: '登录 Kiro', dialog: 'kiro', empty: '还没有 Kiro 账号' },
+  { kind: 'api', title: 'API', tip: 'API 接入账号：API Key、Kiro、CodeBuddy 主账号；类型标签用于主会话同类型自动换号分组', add: '添加 API 账号', dialog: 'api', empty: '还没有 API 账号' },
   { kind: 'agy', title: 'Antigravity', tip: '委派任务用的账号：新的委派使用选中的账号，已有的委派继续用原来的账号', add: '登录 Antigravity', dialog: 'agy', empty: '' },
   { kind: 'codex', title: 'Codex', tip: '委派任务用的 OpenAI Codex 账号：新的委派使用选中的账号，已有的委派继续用原来的账号', add: '登录 Codex', dialog: 'codex', empty: '' },
   { kind: 'codebuddy', title: 'CodeBuddy', tip: '委派任务用的腾讯 CodeBuddy Code 账号：新的委派使用选中的账号，已有的委派继续用原来的账号', add: '添加 CodeBuddy', dialog: 'codebuddy', empty: '' },
@@ -123,7 +139,17 @@ const REMOVE_NOTE: Record<ClaudeKind | 'agy' | 'codex' | 'codebuddy' | 'dsh' | '
 };
 
 /** 卡片里改备注名：Enter 保存，Esc 取消（通过 useDismiss 分层，不关外层面板） */
-function RenameField({ initial, onSave, onCancel }: { initial: string; onSave: (v: string) => Promise<boolean>; onCancel: () => void }) {
+function RenameField({ initial, onSave, onCancel, ariaLabel = '修改备注名', saveLabel = '保存备注名', placeholder = '输入备注名', maxLength = 40, listId }: {
+  initial: string;
+  onSave: (v: string) => Promise<boolean>;
+  onCancel: () => void;
+  ariaLabel?: string;
+  saveLabel?: string;
+  placeholder?: string;
+  maxLength?: number;
+  /** 候选列表（datalist）的 id */
+  listId?: string;
+}) {
   const [draft, setDraft] = useState(initial);
   const [busy, setBusy] = useState(false);
   const boxRef = useRef<HTMLDivElement>(null);
@@ -144,11 +170,12 @@ function RenameField({ initial, onSave, onCancel }: { initial: string; onSave: (
       <input
         ref={inputRef}
         className="cz-acct-card__input"
-        aria-label="修改备注名"
+        aria-label={ariaLabel}
         value={draft}
-        maxLength={40}
+        maxLength={maxLength}
         disabled={busy}
-        placeholder="输入备注名"
+        placeholder={placeholder}
+        list={listId}
         onChange={(e) => setDraft(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === 'Enter') {
@@ -157,7 +184,7 @@ function RenameField({ initial, onSave, onCancel }: { initial: string; onSave: (
           }
         }}
       />
-      <button type="button" className="cz-acct-mgr__btn" aria-label="保存备注名" disabled={busy} onClick={() => void save()}>保存</button>
+      <button type="button" className="cz-acct-mgr__btn" aria-label={saveLabel} disabled={busy} onClick={() => void save()}>保存</button>
       <button type="button" className="cz-acct-mgr__btn" aria-label="取消修改" disabled={busy} onClick={onCancel}>取消</button>
     </div>
   );
@@ -177,6 +204,8 @@ interface CardProps {
   badge?: { text: string; danger?: boolean } | null;
   /** 委派默认徽标（如「委派默认」「Kiro CLI 默认」） */
   delegateBadges?: string[];
+  /** API 接入账号的类型标签（wb / kiro 等） */
+  tag?: string | null;
   meta?: ReactNode;
   quota?: ReactNode;
   /** 改备注名时替换名字那一块 */
@@ -184,10 +213,10 @@ interface CardProps {
   children: ReactNode;
 }
 
-function Card({ title, plan, issue, sub, active, disabled, off, badge: rawBadge, delegateBadges: rawDelegateBadges, meta, quota, editing, children }: CardProps) {
+function Card({ title, plan, issue, sub, active, disabled, off, badge: rawBadge, delegateBadges: rawDelegateBadges, tag, meta, quota, editing, children }: CardProps) {
   const badge = disabled && !rawBadge?.danger ? { text: '已停用' } : rawBadge;
   const delegateBadges = disabled ? undefined : rawDelegateBadges;
-  const hasBadges = !!(badge || issue || (delegateBadges && delegateBadges.length > 0));
+  const hasBadges = !!(badge || issue || tag || (delegateBadges && delegateBadges.length > 0));
   return (
     <div className={`cz-acct-card${active ? ' is-active' : ''}${off ? ' is-off' : ''}${disabled ? ' is-disabled' : ''}`} aria-current={active ? 'true' : undefined}>
       <div className="cz-acct-card__top">
@@ -204,6 +233,7 @@ function Card({ title, plan, issue, sub, active, disabled, off, badge: rawBadge,
         {!editing && hasBadges && (
           <span className="cz-acct-card__badges">
             {badge && <span className={`cz-acct-card__badge${badge.danger ? ' is-danger' : ''}`}>{badge.text}</span>}
+            {tag && <span className="cz-acct-card__badge" title="类型：主会话自动换号时只在同类型账号间切换">{tag}</span>}
             {delegateBadges?.map((text) => (
               <span key={text} className="cz-acct-card__badge is-delegate">{text}</span>
             ))}
@@ -412,6 +442,10 @@ export function AccountManager(p: AccountManagerProps) {
           : null;
     const removeBlock = claudeRemoveBlock(a);
     const key = `c:${a.id}`;
+    const tagKey = `t:${a.id}`;
+    const tag = a.apiTag ?? null;
+    // Kiro / CodeBuddy 主账号的地址与 Key 由 Cosyee 托管，只能改备注与类型；普通 API 在编辑对话框里一起改
+    const managed = !!a.kiro || !!a.codebuddy;
     return (
       <Card
         key={a.id}
@@ -424,9 +458,25 @@ export function AccountManager(p: AccountManagerProps) {
         off={!usable}
         badge={badge}
         delegateBadges={delegateBadges}
+        tag={tag}
         meta={hasMeta ? meta : null}
         quota={quota}
-        editing={editing === key ? (
+        editing={editing === tagKey ? (
+          <RenameField
+            initial={tag ?? ''}
+            ariaLabel="修改类型"
+            saveLabel="保存类型"
+            placeholder="类型，如 wb、kiro；留空 = 无类型"
+            maxLength={16}
+            listId="cz-api-tags"
+            onCancel={() => setEditing(null)}
+            onSave={async (v) => {
+              const ok = (await p.onSetApiTag?.(a, v)) ?? false;
+              if (ok) setEditing(null);
+              return ok;
+            }}
+          />
+        ) : editing === key ? (
           <RenameField
             initial={a.label}
             onCancel={() => setEditing(null)}
@@ -453,6 +503,7 @@ export function AccountManager(p: AccountManagerProps) {
           <button type="button" className="cz-acct-mgr__btn" onClick={() => p.onEditModelMap?.(a)}>模型映射</button>
         )}
         {!a.isDefault && (!a.api || a.codebuddy) && <button type="button" className="cz-acct-mgr__btn" onClick={() => setEditing(key)}>改名</button>}
+        {managed && p.onSetApiTag && <button type="button" className="cz-acct-mgr__btn" onClick={() => setEditing(tagKey)}>类型</button>}
         {disableBtn('claude', a)}
         <button
           type="button"
@@ -476,7 +527,7 @@ export function AccountManager(p: AccountManagerProps) {
           className="cz-acct-mgr__btn is-danger"
           label={`移除账号「${title}」`}
           confirmText={`移除账号「${title}」？`}
-          note={REMOVE_NOTE[kind]}
+          note={a.codebuddy ? '会删除这个主代理账号；CodeBuddy 账号本身不受影响，skill、设置和会话历史是共享的' : REMOVE_NOTE[kind]}
           confirmLabel="移除"
           disabled={removeBlock !== null}
           disabledTitle={removeBlock ?? undefined}
@@ -1031,7 +1082,7 @@ export function AccountManager(p: AccountManagerProps) {
             );
           }
           if (data === null) return null;
-          const rows = list.filter((a) => claudeKind(a) === s.kind);
+          const rows = list.filter((a) => (s.kind === 'api' ? isApiAccess(a) : claudeKind(a) === s.kind));
           return (
             <section key={s.kind} className="cz-acct-mgr__sec" aria-label={s.title}>
               <div className="cz-acct-mgr__sec-head">
@@ -1042,13 +1093,33 @@ export function AccountManager(p: AccountManagerProps) {
                   <Icon name="plus" size={12} />{s.add}
                 </button>
               </div>
-              {rows.length
-                ? <div className="cz-acct-mgr__cards">{rows.map(claudeCard)}</div>
-                : <div className="cz-acct-mgr__empty">{s.empty}</div>}
-              <DuplicateNote count={dupCount(data, s.kind)} onClean={p.onDedupe} />
-              {s.kind === 'kiro' && hasKiro && <KiroEngineNote version={p.version} />}
-              {s.kind === 'kiro' && hasKiro && (
+              {rows.length === 0
+                ? <div className="cz-acct-mgr__empty">{s.empty}</div>
+                : s.kind === 'api' && rows.some((a) => a.apiTag)
+                  ? apiTagGroups(rows).map((g) => (
+                    <div key={g.tag ?? ''} className="cz-acct-mgr__grp" role="group" aria-label={g.tag ? `类型 ${g.tag}` : '未分组'}>
+                      <div className="cz-acct-mgr__sec-head">
+                        {g.tag ? <span className="cz-acct-card__badge" title="类型：同类型账号组成一组，主会话自动换号只在组内切换">{g.tag}</span> : <span className="cz-acct-mgr__count">未分组</span>}
+                        <span className="cz-acct-mgr__count">{g.items.length}</span>
+                        {g.tag && data.apiGroups?.[g.tag] && <span className="cz-acct-mgr__count">已配分组映射</span>}
+                        <span className="cz-acct-mgr__tip" />
+                        {g.tag && p.onEditGroupModelMap && (
+                          <button type="button" className="cz-acct-mgr__btn" aria-label={`编辑「${g.tag}」组的模型映射`} onClick={() => p.onEditGroupModelMap?.(g.tag!, data.apiGroups?.[g.tag!]?.models)}>模型映射</button>
+                        )}
+                      </div>
+                      <div className="cz-acct-mgr__cards">{g.items.map(claudeCard)}</div>
+                    </div>
+                  ))
+                  : <div className="cz-acct-mgr__cards">{rows.map(claudeCard)}</div>}
+              <DuplicateNote count={s.kind === 'api' ? dupCount(data, 'api') + dupCount(data, 'kiro') : dupCount(data, s.kind)} onClean={p.onDedupe} />
+              {s.kind === 'api' && hasKiro && <KiroEngineNote version={p.version} />}
+              {s.kind === 'api' && hasKiro && (
                 <KiroEngineNote version={p.version} id="kirocli" label="Kiro CLI" idle="已登录的 Kiro 账号可直接用作子代理" />
+              )}
+              {s.kind === 'api' && (
+                <datalist id="cz-api-tags">
+                  {[...new Set(['wb', 'kiro', ...list.map((x) => x.apiTag).filter((t): t is string => !!t)])].map((t) => <option key={t} value={t} />)}
+                </datalist>
               )}
             </section>
           );

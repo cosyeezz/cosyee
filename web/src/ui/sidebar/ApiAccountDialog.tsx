@@ -56,7 +56,9 @@ const AUTH_OPTIONS: { type: ApiAuthType; label: string; tip: string }[] = [
 
 export interface ApiAccountDialogProps {
   /** 修改的账号；不传 = 添加 */
-  edit?: { id: string; label: string; title: string; api: AccountApiInfo };
+  edit?: { id: string; label: string; title: string; api: AccountApiInfo; tag?: string };
+  /** 类型输入的候选（wb、kiro 与列表里出现过的 tag） */
+  tagOptions?: string[];
   onClose: () => void;
   /** 保存成功（列表需要刷新） */
   onDone: (accountId: string) => void;
@@ -102,7 +104,7 @@ export function useScrollEdges(ref: RefObject<HTMLElement>): { top: boolean; bot
   return edges;
 }
 
-export function ApiAccountDialog({ edit, onClose, onDone, onSwitch, onChangeKind, onUseLogin, targetSeg, enter }: ApiAccountDialogProps) {
+export function ApiAccountDialog({ edit, tagOptions, onClose, onDone, onSwitch, onChangeKind, onUseLogin, targetSeg, enter }: ApiAccountDialogProps) {
   const changeKind = onChangeKind ?? (onUseLogin ? (k: AddKind) => { if (k === 'login') onUseLogin(); } : undefined);
   const scrimRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -110,6 +112,7 @@ export function ApiAccountDialog({ edit, onClose, onDone, onSwitch, onChangeKind
   const { requestClose } = useMorph(panelRef, { scrimRef, restoreFocus: true, enter });
   const close = (fn: () => void = onClose) => requestClose(fn);
   const [label, setLabel] = useState(edit?.label ?? '');
+  const [tag, setTag] = useState(edit?.tag ?? '');
   const [baseUrl, setBaseUrl] = useState(edit?.api.baseUrl ?? '');
   const [apiKey, setApiKey] = useState('');
   const [authType, setAuthType] = useState<ApiAuthType>(edit?.api.authType ?? 'apiKey');
@@ -170,6 +173,7 @@ export function ApiAccountDialog({ edit, onClose, onDone, onSwitch, onChangeKind
         authType,
         // 映射表是这个对话框里的唯一来源：一项都没填就显式清掉原来的映射
         models: Object.keys(models).length ? models : null,
+        tag: tag.trim().toLowerCase(),
       });
       onDone(r.id);
       if (edit) close();
@@ -268,6 +272,23 @@ export function ApiAccountDialog({ edit, onClose, onDone, onSwitch, onChangeKind
             </div>
             <span>{AUTH_OPTIONS.find((o) => o.type === authType)!.tip}</span>
           </div>
+          <label className="cz-acct-dlg__field">
+            <span>类型（可选，如 wb、kiro）</span>
+            <input
+              className="cz-acct-dlg__input"
+              value={tag}
+              maxLength={16}
+              list="cz-api-dlg-tags"
+              placeholder="同类型账号间可自动换号"
+              autoComplete="off"
+              spellCheck={false}
+              onChange={(e) => setTag(e.target.value)}
+              onKeyDown={onEnter}
+            />
+            <datalist id="cz-api-dlg-tags">
+              {(tagOptions ?? []).map((t) => <option key={t} value={t} />)}
+            </datalist>
+          </label>
         </div>
         <ModelMapTable
           value={models}

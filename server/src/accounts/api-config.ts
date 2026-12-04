@@ -3,6 +3,7 @@
 // 密钥绝不下发前端，列表里只给 Base URL 与密钥末 4 位。
 import fs from 'node:fs';
 import path from 'node:path';
+import { accountsRoot } from '../paths.js';
 import { type AccountApiInfo, type ApiAuthType, type ApiModelMap, type ApiModelTarget, type KiroLoginMethod, MODEL_ALIASES, type ModelAlias } from '@cosyee/shared';
 
 export const API_FILE = 'cosyee-api.json';
@@ -43,6 +44,29 @@ export interface ApiConfig {
   kiro?: KiroAccountMeta | KiroLegacyMeta;
   /** CodeBuddy 主代理账号：经 Cosyee 内嵌的 CodeBuddy 网关，绑定一个已登录的 CodeBuddy 账号 */
   codebuddy?: CodeBuddyMainMeta;
+  /**
+   * 类型标签（小写字母数字与 - _，≤16 字符），用于主会话同类型自动换号的分组。
+   * 没有 = 按来源推断（kiro / wb / 无）；空字符串 = 用户明确清空（无类型，不再推断）。
+   */
+  tag?: string;
+}
+
+export const API_TAG_MAX = 16;
+const API_TAG_RE = /^[a-z0-9_-]{1,16}$/;
+
+/** 规范类型标签：trim + 小写；空 = ''（无类型）；不合法返回 null */
+export function normalizeApiTag(v: unknown): string | null {
+  if (v === undefined || v === null) return '';
+  if (typeof v !== 'string') return null;
+  const t = v.trim().toLowerCase();
+  if (!t) return '';
+  return API_TAG_RE.test(t) ? t : null;
+}
+
+/** 生效的类型标签：显式设置优先（'' = 无类型），否则 Kiro → kiro、CodeBuddy 主账号 → wb、普通 API 无 */
+export function effectiveApiTag(cfg: ApiConfig): string | null {
+  if (cfg.tag !== undefined) return cfg.tag || null;
+  return cfg.kiro ? 'kiro' : cfg.codebuddy ? 'wb' : null;
 }
 
 export interface CodeBuddyMainMeta {
@@ -88,14 +112,17 @@ function parseApiConfigRaw(raw: string): ApiConfig | null {
     const models = normalizeModelMap(j.models);
     const kiro = parseKiroMeta(j.kiro);
     const codebuddy = kiro ? null : parseCodeBuddyMeta(j.codebuddy);
+    const tag = j.tag === undefined ? null : normalizeApiTag(j.tag);
     return {
       baseUrl: typeof j.baseUrl === 'string' ? j.baseUrl : '',
       apiKey: j.apiKey,
       authType: j.authType === 'authToken' ? 'authToken' : 'apiKey',
       ...(models ? { models } : {}),
-      ...((kiro || codebuddy) && models && j.modelsCustom === true ? { modelsCustom: true } : {}),
+      // 有「模型来源」的账号（Kiro / CodeBuddy）按落盘标记；普通 API 的映射本来就是用户在表单里配的，视为单独配置
+      ...(models && ((kiro || codebuddy) ? j.modelsCustom === true : j.modelsCustom !== false) ? { modelsCustom: true } : {}),
       ...(kiro ? { kiro } : {}),
       ...(codebuddy ? { codebuddy } : {}),
+      ...(tag !== null ? { tag } : {}),
     };
   } catch {
     return null;
@@ -110,6 +137,71 @@ export function readApiConfig(dir: string | null | undefined): ApiConfig | null 
   } catch {
     return null;
   }
+}
+
+/** 组映射文件：放在账号根目录下（同步读取，启动 claude 的环境生成与列表下发共用） */
+export const API_GROUPS_FILE = 'cosyee-api-groups.json';
+
+/** 同类型（相同 tag）API 账号共享的模型映射；目前只有 models */
+export type ApiGroupMaps = Record<string, { models: ApiModelMap }>;
+
+function apiGroupsFile(): string {
+  return path.join(accountsRoot(), API_GROUPS_FILE);
+}
+
+/** 读组映射；文件不存在 / 损坏 = 没有。tag 不合法的、映射为空的项丢掉 */
+export function readApiGroups(): ApiGroupMaps {
+  try {
+    const j = JSON.parse(fs.readFileSync(apiGroupsFile(), 'utf8')) as Record<string, unknown>;
+    const out: ApiGroupMaps = {};
+    if (!j || typeof j !== 'object' || Array.isArray(j)) return out;
+    for (const [tag, v] of Object.entries(j)) {
+      if (!API_TAG_RE.test(tag) || !v || typeof v !== 'object') continue;
+      const models = normalizeModelMap((v as Record<string, unknown>).models);
+      if (models) out[tag] = { models };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function writeApiGroups(groups: ApiGroupMaps): void {
+  const file = apiGroupsFile();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(groups, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(tmp, file);
+}
+
+/**
+ * 生效的模型映射（env 生成与下发前端共用同一个函数，保证显示与实际调用一致）：
+ * 账号单独配置（modelsCustom）> 所在类型的组映射 > 账号自身的默认 / 自动映射。
+ */
+export function effectiveModels(cfg: ApiConfig, groups: ApiGroupMaps = readApiGroups()): ApiModelMap | undefined {
+  if (cfg.modelsCustom && cfg.models) return cfg.models;
+  const tag = effectiveApiTag(cfg);
+  return (tag ? groups[tag]?.models : undefined) ?? cfg.models;
+}
+
+/** 组映射是否正在覆盖这个账号自身的映射 */
+export function followsGroupModels(cfg: ApiConfig, groups: ApiGroupMaps = readApiGroups()): boolean {
+  if (cfg.modelsCustom && cfg.models) return false;
+  const tag = effectiveApiTag(cfg);
+  return !!(tag && groups[tag]);
+}
+
+/** 把生效映射套到配置上（只读副本，不能写回账号文件） */
+export function withEffectiveModels(cfg: ApiConfig | null, groups?: ApiGroupMaps): ApiConfig | null {
+  if (!cfg) return cfg;
+  const models = effectiveModels(cfg, groups);
+  const { models: _own, ...rest } = cfg;
+  return models ? { ...rest, models } : rest;
+}
+
+/** 读账号目录的 API 配置并套上组映射：给「用映射」的消费方（启动 claude、委派模型列表、账号列表） */
+export function readEffectiveApiConfig(dir: string | null | undefined): ApiConfig | null {
+  return withEffectiveModels(readApiConfig(dir));
 }
 
 /** 异步读账号目录里的 API 配置（不阻塞事件循环） */

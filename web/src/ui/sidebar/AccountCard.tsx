@@ -306,6 +306,7 @@ export function ClaudeCardBody({
     if (exp) facts.push({ label: '登录', value: exp.text.replace(/^登录\s*/, ''), tone: exp.tone === 'normal' ? undefined : exp.tone });
     if (quota?.status === 'ok') facts.push({ label: '额度更新', value: formatFullTime(quota.info.at, now) });
   }
+  if (a.apiTag) facts.push({ label: '类型', value: a.apiTag });
   if (a.api) {
     facts.push({ label: '地址', value: a.api.baseUrl || 'https://api.anthropic.com' });
     facts.push({ label: '认证', value: a.api.authType === 'authToken' ? 'Bearer' : 'x-api-key' });
@@ -331,7 +332,7 @@ export function ClaudeCardBody({
   return (
     <Body
       brand={kind}
-      group={kind === 'claude' ? 'Claude 订阅' : kind === 'api' ? 'API' : 'Kiro'}
+      group={kind === 'claude' ? 'Claude 订阅' : 'API'}
       title={title}
       plan={kind === 'kiro' && planChip(a.plan)?.toLowerCase() === 'kiro' ? null : a.plan}
       active={a.active}

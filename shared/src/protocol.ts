@@ -230,6 +230,8 @@ export interface AccountEntry {
   kiro?: AccountKiroInfo;
   /** CodeBuddy 主代理账号：经内嵌网关用一个已登录的 CodeBuddy 账号（同时带 api，按 API 账号分组与计费） */
   codebuddy?: { accountId: string; loggedIn: boolean };
+  /** API 接入账号（普通 API / Kiro / CodeBuddy 主账号）的类型标签（如 wb、kiro），用于主会话同类型自动换号分组；无类型不带 */
+  apiTag?: string;
   /** 模型映射可编辑：账号有「模型来源」（能列出可选模型、能恢复默认映射）才带；界面按它显示「模型映射」按钮 */
   modelMap?: AccountModelMapInfo;
 }
@@ -241,6 +243,8 @@ export interface AccountModelMapInfo {
   autoUpdates: boolean;
   /** 模型来源标识（仅用于区分，界面不据此分支） */
   source: string;
+  /** 该账号没有单独配置，当前生效的是所在类型的组映射 */
+  followsGroup?: boolean;
 }
 
 /** GET /api/accounts/model-map：模型来源信息与可选模型 */
@@ -257,6 +261,8 @@ export interface AccountApiInfo {
   /** 空字符串 = 官方地址 */
   baseUrl: string;
   authType: ApiAuthType;
+  /** 下面的 models 来自类型分组的共享映射（账号自己没配）；编辑账号时不要把它当成账号自己的映射预填 */
+  followsGroup?: boolean;
   /** 密钥末 4 位，用于辨认；密钥太短时为空 */
   keyHint: string;
   /** 模型映射；没配置时不存在（= 不介入，别名原样发给服务商） */
@@ -559,6 +565,10 @@ export interface AccountList {
   duplicateKinds?: Partial<Record<'claude' | 'api' | 'kiro', number>>;
   /** 子代理按类型选用的账号；老服务端没有。见 SubagentAccounts */
   subagent?: SubagentAccounts;
+  /** 类型分组（AccountEntry.apiTag）的共享模型映射；没配过的类型不在里面 */
+  apiGroups?: Record<string, { models: ApiModelMap }>;
+  /** 主会话额度用尽时自动换同类型账号（API 账号按类型标签分组，订阅账号同组）；老服务端没有，视为开 */
+  autoSwitch?: boolean;
 }
 
 /**
@@ -1978,7 +1988,8 @@ export interface UsageInfo {
 // POST /api/workspaces/open {path}          → { workspace }   网页里选好的工作空间文件夹
 // GET  /api/preview/:token/info             → PreviewInfo
 // GET  /api/preview/:token/raw              → 文件原始内容（仅图片）
-// POST /api/defaults {model,effort}         → { ok: true }   记住模型与思考强度（全局，下次启动沿用）
+// POST /api/defaults {model,effort,account?} → { ok: true }   记住模型与思考强度（全局，下次启动沿用）；带 account 时同时记为该账号的
+//                                             最后一次配置（Bootstrap.accountConfigs，新会话草稿切到该账号时选回）
 // GET  /api/usage?refresh=1&session=&account= → UsageInfo | null   订阅额度（refresh=1 跳过缓存）；带 session 时取该会话所用账号的额度（并行模式），
 //                                             否则取当前账号的；带 account=<账号 id> 时取指定账号的（各账号各自缓存，账号菜单逐个账号显示额度用），优先于 session；账号不存在 404
 // POST /api/skills {name, mode}             → { ok: true }   设置一个 skill 的状态（全局，存 ~/.cosyee/state.json，不改 ~/.claude 配置）；
@@ -2008,6 +2019,10 @@ export interface Bootstrap {
   homeDir: string;
   supportsMixedPick: boolean;
   defaults: SessionConfig;
+  /** 按主会话账号 id 记住的最后一次模型配置（model + effort）；老服务端不给 */
+  accountConfigs?: Record<string, SessionConfig>;
+  /** 上次新会话底栏选的执行账号（POST /api/sessions/:id/draft-account 成功时记下）；null / 不给 = 没有 */
+  lastDraftAccount?: string | null;
   /**
    * 这次连接不是来自服务端本机（经 Tailscale 等远程访问）。此时不显示「在文件管理器中显示」「打开终端」
    * 「打开工作空间文件夹」——这些窗口会弹在服务端机器的桌面上，远程设备看不到；「添加文件」「打开文件夹」
@@ -2662,6 +2677,8 @@ export type ServerMsg =
   | { t: 'prompts'; sessionId: string; items: PendingPrompt[] }
   /** 会话权限模式由服务端主动变更（如模型调用 EnterPlanMode 经用户确认后切到 plan）：前端同步输入框与会话缓存 */
   | { t: 'mode'; sessionId: string; permissionMode: PermissionMode }
+  /** 会话的模型 / 强度由服务端改了（换账号后原模型在新账号不可用，已对齐到新账号的模型）：前端以它为准更新输入框与会话缓存 */
+  | { t: 'session.config'; sessionId: string; config: SessionConfig; account?: string }
   /** 本会话的委派任务（完整快照）。变化时广播；订阅时紧跟 prompts 发一次（没有也发空数组）。只在内存里，服务端重启后为空 */
   | { t: 'delegates'; sessionId: string; jobs: DelegateJobInfo[] }
   /** queue.cancel 的结果。ok=true 时 text 为被撤回消息的原文，前端填回输入框；ok=false 表示已开始执行或不存在 */
@@ -2713,6 +2730,8 @@ export type ServerMsg =
       waiting?: number;
       error?: string;
       forced?: boolean;
+      /** 额度用尽后由服务端自动换到同类型账号触发（前端文案显示「额度用尽，已自动切换到 X」） */
+      auto?: true;
     }
   /** 自我优化：有对象达到阈值 / 出现严重问题（新出现时推送一次），或问题清单变化（trigger 为空，前端静默刷新） */
   | { t: 'evolve'; summary: EvolveSummary }

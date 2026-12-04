@@ -198,6 +198,7 @@ export class KiroAccountAdmin {
         kiro: meta,
         ...(prev?.models ? { models: prev.models } : {}),
         ...(prev?.modelsCustom ? { modelsCustom: true } : {}),
+        ...(prev?.tag !== undefined ? { tag: prev.tag } : {}),
       });
       return meta;
     } catch (e) {

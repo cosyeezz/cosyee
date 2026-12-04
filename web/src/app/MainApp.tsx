@@ -34,6 +34,7 @@ import { excludePinned, samePath } from '../ui/sidebar/sidebarUtil';
 import { WorkspaceMenu } from '../ui/sidebar/WorkspaceMenu';
 import { SessionHeader } from '../ui/header/SessionHeader';
 import { useSessionAccount } from './useSessionAccount';
+import { draftModelAccount, draftPreselect, useDraftModelMemory } from './useDraftModelMemory';
 import { DraftAccountPicker } from '../ui/composer/DraftAccountPicker';
 import type { ClaudeAccountModels, DelegateModelsEntry } from '../ui/context/Subagents';
 import type { Billing } from '../ui/context/UsageSection';
@@ -114,6 +115,7 @@ function startSocket() {
 }
 
 const FALLBACK_CONFIG: SessionConfig = { model: 'sonnet', effort: 'medium' };
+const NO_ACCOUNT_CONFIGS: Record<string, SessionConfig> = {};
 const NO_PROMPTS: PendingPrompt[] = [];
 const NO_JOBS: DelegateJobInfo[] = [];
 const NO_TURNS: Turn[] = [];
@@ -874,6 +876,21 @@ export function MainApp() {
       loadPins();
     } else if (m.t === 'sidebar.changed') {
       refreshSidebar();
+    } else if (m.t === 'account-switch') {
+      // 单会话换账号完成：先就地改会话行的账号（模型菜单 / 映射 / 计费都按它走），随后的 sidebar.changed 再从服务端对齐
+      if (m.state === 'done' && m.sessionId !== '*' && m.to) {
+        const to = m.to;
+        const setAccount = (l: SessionSummary[]) => l.map((s) => (s.id === m.sessionId && s.account !== to ? { ...s, account: to, accountSwitching: null } : s));
+        mapSessions(setAccount);
+        setPins(setAccount);
+      }
+    } else if (m.t === 'session.config') {
+      // 服务端因换账号把模型 / 强度对齐到了新账号：以它为准更新本页缓存与输入框，并同步会话行里记下的配置
+      configs.current.set(m.sessionId, { ...m.config });
+      if (m.sessionId === selIdRef.current) setConfig({ ...m.config });
+      const setCfg = (l: SessionSummary[]) => l.map((s) => (s.id === m.sessionId ? { ...s, config: { ...m.config } } : s));
+      mapSessions(setCfg);
+      setPins(setCfg);
     } else if (m.t === 'account.changed') {
       if (m.reload) {
         // 切换模式下换了账号（可能是别的窗口切的）：整页刷新，所有数据都从新账号重新读取，不残留旧账号的信息
@@ -1032,6 +1049,7 @@ export function MainApp() {
     });
     setOpenSub(null);
     setConfig(boot?.defaults ?? FALLBACK_CONFIG);
+    setDraftEpoch((n) => n + 1); // 沿用同一个草稿时也重新选回账号记忆的模型
   }, [boot]);
 
   // 自我优化：达阈值圆点 / 轻提示来自服务端推送；面板里发起优化、跳转会话都走已有的新建 / 切换会话
@@ -1143,6 +1161,8 @@ export function MainApp() {
   const [draftAcct, setDraftAcct] = useState<{ id: string; account: string } | null>(null);
   const draftAcctRef = useRef(draftAcct);
   draftAcctRef.current = draftAcct;
+  /** 新建会话次数（沿用同一草稿 id 时也变），让草稿重新选回账号记忆的模型 */
+  const [draftEpoch, setDraftEpoch] = useState(0);
 
   /** 向指定会话发一条消息（sendText 与 startInNewSession 共用，避免 setSel 后闭包仍持有旧会话） */
   const dispatchSend = useCallback((
@@ -1368,13 +1388,23 @@ export function MainApp() {
     if (callState.phase === 'off' && callState.error) flash(callState.error);
   }, [callState, flash]);
 
+  /** 模型菜单所用账号（下方 modelAccount）；onConfigChange 定义在它之前，经 ref 读取 */
+  const modelAccountRef = useRef<string | null>(null);
   const onConfigChange = useCallback((c: SessionConfig) => {
     setConfig(c);
     // 全局记忆：下次启动 / 新会话沿用
     // 权限模式只属于当前会话：不进全局默认，新会话永远从自动模式开始
     const { permissionMode: _pm, ...persistent } = c;
-    api.saveDefaults(persistent).catch(() => { /* 记忆失败不影响使用 */ });
-    setBoot((b) => (b ? { ...b, defaults: persistent } : b));
+    // 同时记为模型菜单所用账号的最后一次配置（新会话切到该账号时选回）
+    const acct = modelAccountRef.current;
+    api.saveDefaults(persistent, acct).catch(() => { /* 记忆失败不影响使用 */ });
+    setBoot((b) => (b
+      ? {
+          ...b,
+          defaults: persistent,
+          ...(acct ? { accountConfigs: { ...b.accountConfigs, [acct]: { model: c.model, effort: c.effort } } } : {}),
+        }
+      : b));
     if (!sel) return;
     configs.current.set(sel.id, c);
     // 进程在就立即下发（下一轮生效）；不在则服务端只记下，随下一次 send 带上。无论哪种都要发，服务端据此持久化这个会话的配置
@@ -1476,18 +1506,25 @@ export function MainApp() {
 
   // 新会话底栏选 / 清执行账号：服务端立即固定并用该账号重新预热（首条消息直接复用预热进程），顺带刷新上下文面板；
   // 失败时退回原来的选择。首条消息仍带上账号，作为兜底
-  const pickDraftAccount = useCallback((account: string | null) => {
-    if (!sel) return;
-    const { id, cwd: dir } = sel;
+  // 底栏手动选账号与新草稿预选记忆账号共用这一条路径
+  const applyDraftAccount = useCallback((id: string, dir: string, account: string | null) => {
     const prev = draftAcctRef.current;
     setDraftAcct(account ? { id, account } : null);
     api.setDraftAccount(id, dir, account)
-      .then((u) => { if (u) patch((v) => { if (v.id === id) v.context = u; }); })
+      .then((u) => {
+        // 服务端已记为上次新会话账号；值没变时不换 boot 对象，免得白白重渲染
+        setBoot((b) => (b && (b.lastDraftAccount ?? null) !== account ? { ...b, lastDraftAccount: account } : b));
+        if (u) patch((v) => { if (v.id === id) v.context = u; });
+      })
       .catch((e) => {
         setDraftAcct((cur) => (cur?.id === id && cur.account === (account ?? undefined) ? prev : cur));
         flash(`选择账号失败：${errText(e)}`);
       });
-  }, [sel, patch, flash]);
+  }, [patch, flash]);
+  const pickDraftAccount = useCallback((account: string | null) => {
+    if (!sel) return;
+    applyDraftAccount(sel.id, sel.cwd, account);
+  }, [sel, applyDraftAccount]);
 
   // ───────────── 上下文面板 ─────────────
 
@@ -1599,14 +1636,28 @@ export function MainApp() {
     const base = acc.api.baseUrl.trim();
     return !base || /^https?:\/\/api\.anthropic\.com(\/|$)/i.test(base) ? 'api' : 'thirdParty';
   }, [sessionAccount]);
+  // 新会话草稿：模型菜单跟着底栏选的账号走（没选时是全局当前账号）；已开始的会话仍是会话账号
+  const draftId = sel && isDraft(sel) ? sel.id : null;
+  const draftPick = draftId && draftAcct?.id === draftId ? draftAcct.account : null;
+  const modelSource = useMemo(
+    () => draftModelAccount(accounts?.list, sessionAccount, draftPick),
+    [accounts, sessionAccount, draftPick],
+  );
+  /** 任一账号生效的模型映射（会话悬浮卡片用）；订阅账号 / 没配映射 = null */
+  const accountModelMapOf = useCallback((id: string) => {
+    const a = accounts?.list.find((x) => x.id === id);
+    const m = a?.api?.models ?? a?.kiro?.models;
+    return hasModelMapping(m) ? m! : null;
+  }, [accounts]);
   /** 配了映射的 API 账号：模型菜单改用它的映射项（订阅账号与没配映射的 API 账号不变） */
   const modelMap = useMemo(() => {
     // Kiro 账号的映射是从内置 kiro.rs 服务自动拉取的，放在 kiro.models
-    const m = sessionAccount?.api?.models ?? sessionAccount?.kiro?.models;
+    const m = modelSource?.api?.models ?? modelSource?.kiro?.models;
     return hasModelMapping(m) ? m! : null;
-  }, [sessionAccount]);
+  }, [modelSource]);
   // 模型菜单：会话所用账号实际可用的模型（CLI 报告的）。按账号记住，切会话时不闪回内置表；拉不到 = null（菜单用内置表）
-  const modelAccount = sessionAccount?.id ?? null;
+  const modelAccount = modelSource?.id ?? null;
+  modelAccountRef.current = modelAccount;
   const modelLists = useRef(new Map<string, CliModelList | null>());
   const [modelListTick, setModelListTick] = useState(0);
   const storeModels = useCallback((account: string, r: CliModelList | null) => {
@@ -1633,6 +1684,30 @@ export function MainApp() {
     if (!modelAccount) return;
     storeModels(modelAccount, await api.cliModels({ account: modelAccount, refresh: true }));
   }, [modelAccount, storeModels]);
+  // 新会话默认选上次新会话用的账号（已删除 / 停用 / 未登录则忽略）；每个草稿只初始化一次（draftInitRef 防止重复请求），
+  // 用户清掉后不再填回。与全局当前账号不同时走和底栏手动选一样的 setDraftAccount，让预热进程与上下文面板也用它；
+  // 服务端记下的 lastDraftAccount 就是这个账号，不会被改成别的值
+  const draftInitRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!draftId || !sel || !boot || !accounts || draftInitRef.current === draftId) return;
+    draftInitRef.current = draftId;
+    if (draftAcctRef.current?.id === draftId) return;
+    const pre = draftPreselect(boot.lastDraftAccount, accounts.list);
+    if (!pre) return;
+    if (pre.sync) applyDraftAccount(draftId, sel.cwd, pre.account);
+    else setDraftAcct({ id: draftId, account: pre.account });
+  }, [draftId, sel, boot, accounts, applyDraftAccount]);
+  // 草稿的有效账号变了：选回该账号记忆的模型，没有记忆时按该账号可选模型兜底
+  useDraftModelMemory({
+    draftId,
+    account: modelAccount,
+    memory: boot ? boot.accountConfigs ?? NO_ACCOUNT_CONFIGS : undefined,
+    list: modelList,
+    map: modelMap,
+    epoch: draftEpoch,
+    fallback: boot?.defaults ?? null,
+    setConfig,
+  });
   // 子代理委派：Claude 账号按账号复用 modelLists 缓存；agy / codex 按 backend+account 打开菜单时才拉
   const [claudeLoading, setClaudeLoading] = useState<Record<string, boolean>>({});
   const claudeSeqs = useRef(new Map<string, number>());
@@ -2796,6 +2871,7 @@ export function MainApp() {
             onTogglePin={onSidebarTogglePin}
             onDeleteSession={onSidebarDeleteSession}
             rowAccount={acctUi.rowAccount}
+            modelMapOf={accountModelMapOf}
             onLocateSession={onJumpSession}
             onRestoreSession={onSidebarRestoreSession}
             onPurgeSession={onSidebarPurgeSession}

@@ -1,0 +1,128 @@
+// 新会话草稿的「按账号记忆模型」与「记住上次新会话账号」（记忆存服务端 ~/.cosyee/state.json，经 bootstrap 下发）：
+// - 草稿的有效账号 = 底栏选的账号 ?? 会话账号（全局当前账号）；模型菜单的可选模型按它算（draftModelAccount）。
+// - 有效账号变了（选账号 / 全局当前账号变了 / 新建草稿）：该账号有记忆就选回记忆的 model + effort；
+//   没有记忆就保持当前模型，但当前模型不在该账号可选模型里时先回落到全局 defaults 的模型（该账号可用时），
+//   再不行取可选列表的第一项（fitConfigToModels）。
+// - 新草稿预选上次新会话账号（draftPreselect）：与全局当前账号不同时 MainApp 走和底栏手动选一样的 setDraftAccount。
+// - 已开始的会话不经过这里，仍按会话配置。
+import { useEffect, useRef, type Dispatch, type SetStateAction } from 'react';
+import {
+  clampEffort,
+  effortsFor,
+  findModel,
+  hasModelMapping,
+  menuModels,
+  type AccountEntry,
+  type ApiModelMap,
+  type CliModel,
+  type SessionConfig,
+} from '@cosyee/shared';
+
+export interface ModelSource {
+  list: readonly CliModel[] | null;
+  map: ApiModelMap | null;
+}
+
+/** 记忆里的上次新会话账号是否还能用：已删除 / 停用 / 未登录的忽略 */
+export function rememberedDraftAccount(id: string | null | undefined, list: readonly AccountEntry[] | null | undefined): string | null {
+  if (!id || !list) return null;
+  const a = list.find((x) => x.id === id);
+  return a && !a.disabled && a.loggedIn ? a.id : null;
+}
+
+/**
+ * 新草稿要预选的账号：记忆账号可用时返回它；sync = 它不是全局当前账号，需要像底栏手动选一样调 setDraftAccount
+ * （让预热进程和上下文面板也换到这个账号）。是全局当前账号时只设前端状态，不发请求。
+ */
+export function draftPreselect(
+  last: string | null | undefined,
+  list: readonly AccountEntry[] | null | undefined,
+): { account: string; sync: boolean } | null {
+  const account = rememberedDraftAccount(last, list);
+  if (!account) return null;
+  return { account, sync: !list!.find((a) => a.id === account)!.active };
+}
+
+/** 模型菜单所用的账号：草稿且底栏选了（还在列表里的）账号时用它，否则用会话账号 */
+export function draftModelAccount(
+  list: readonly AccountEntry[] | null | undefined,
+  sessionAccount: AccountEntry | undefined,
+  draftPick: string | null,
+): AccountEntry | undefined {
+  if (!draftPick) return sessionAccount;
+  return list?.find((a) => a.id === draftPick) ?? sessionAccount;
+}
+
+/**
+ * 当前模型在不在该账号的可选模型里；null = 判断不了（没拉到 CLI 列表也没有映射，菜单用的是内置表），此时不动配置。
+ */
+export function modelAvailable(model: string, src: ModelSource): boolean | null {
+  if (!src.list?.length && !hasModelMapping(src.map)) return null;
+  const { primary, more } = menuModels(src.list, src.map);
+  const cur = findModel(model, src.list)?.value ?? model;
+  return [...primary, ...more].some((m) => m.id === cur || m.id === model);
+}
+
+/**
+ * 当前模型不在可选模型里：先换成全局 defaults 的模型与强度（该账号可用时），再不行换成可选列表的第一项；
+ * 强度按新模型收敛。当前模型可用或判断不了时原样返回同一个对象
+ */
+export function fitConfigToModels(config: SessionConfig, src: ModelSource, fallback?: SessionConfig | null): SessionConfig {
+  if (modelAvailable(config.model, src) !== false) return config;
+  if (fallback && fallback.model !== config.model && modelAvailable(fallback.model, src)) {
+    return { ...config, model: fallback.model, effort: clampEffort(fallback.effort, effortsFor(fallback.model, src.list)) };
+  }
+  const { primary, more } = menuModels(src.list, src.map);
+  const first = primary[0] ?? more[0];
+  if (!first || first.id === config.model) return config;
+  return { ...config, model: first.id, effort: clampEffort(config.effort, effortsFor(first.id, src.list)) };
+}
+
+/** 切到某账号时的配置：有记忆选回记忆的模型与强度（权限模式、Ultracode 等保持），再按可选模型兜底（同 fitConfigToModels） */
+export function configForAccount(
+  config: SessionConfig,
+  memory: SessionConfig | undefined,
+  src: ModelSource,
+  fallback?: SessionConfig | null,
+): SessionConfig {
+  const base = memory && (memory.model !== config.model || memory.effort !== config.effort)
+    ? { ...config, model: memory.model, effort: memory.effort }
+    : config;
+  return fitConfigToModels(base, src, fallback);
+}
+
+export interface DraftModelMemoryArgs {
+  /** 当前是新会话草稿时为草稿 id，否则 null（不做任何事） */
+  draftId: string | null;
+  /** 草稿的有效账号 id；账号列表没加载时为 null */
+  account: string | null;
+  /** 按账号记住的配置；bootstrap 还没回来时为 undefined（先不处理，免得回来后不再选回） */
+  memory: Record<string, SessionConfig> | undefined;
+  list: readonly CliModel[] | null;
+  map: ApiModelMap | null;
+  /** 新建会话（沿用同一个草稿 id）时递增，强制重新选回记忆 */
+  epoch: number;
+  /** 全局 defaults：当前模型不在该账号可选模型里时优先回落到它 */
+  fallback?: SessionConfig | null;
+  setConfig: Dispatch<SetStateAction<SessionConfig>>;
+}
+
+export function useDraftModelMemory({ draftId, account, memory, list, map, epoch, fallback, setConfig }: DraftModelMemoryArgs): void {
+  const applied = useRef<string | null>(null);
+  useEffect(() => {
+    if (!draftId) {
+      applied.current = null;
+      return;
+    }
+    if (!account || !memory) return;
+    const src: ModelSource = { list, map };
+    const key = `${epoch}:${draftId}:${account}`;
+    if (applied.current !== key) {
+      applied.current = key;
+      setConfig((c) => configForAccount(c, memory[account], src, fallback));
+    } else {
+      // 同一账号：可选模型列表后到时再兜底一次（不覆盖用户刚选的合法模型）
+      setConfig((c) => fitConfigToModels(c, src, fallback));
+    }
+  }, [draftId, account, memory, list, map, epoch, fallback, setConfig]);
+}

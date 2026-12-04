@@ -4,10 +4,12 @@ import { memo, useState } from 'react';
 import './flow.css';
 
 export interface AccountSwitchNoticeProps {
-  state: 'waiting' | 'failed';
+  state: 'waiting' | 'failed' | 'auto-done';
   /** 目标账号显示名 */
   to: string;
   /** 会话在等安全点时所处阶段：tool-running / generating 等 */
+  /** 额度用尽后服务端自动换号（waiting 状态下文案改为「额度用尽，正在自动切换到 X」） */
+  auto?: boolean;
   phase?: string | null;
   error?: string | null;
   onCancel?: () => void;
@@ -20,7 +22,7 @@ const PHASE_TEXT: Record<string, string> = {
   generating: '等这段回复结束',
 };
 
-export const AccountSwitchNotice = memo(function AccountSwitchNotice({ state, to, phase, error, onCancel, onForce, onDismiss }: AccountSwitchNoticeProps) {
+export const AccountSwitchNotice = memo(function AccountSwitchNotice({ state, to, auto, phase, error, onCancel, onForce, onDismiss }: AccountSwitchNoticeProps) {
   const [forcing, setForcing] = useState(false);
   if (state === 'failed') {
     const text = `切换到 ${to} 失败${error ? ` · ${error.replace(/\s+/g, ' ').trim()}` : ''}`;
@@ -36,8 +38,26 @@ export const AccountSwitchNotice = memo(function AccountSwitchNotice({ state, to
       </div>
     );
   }
+  if (state === 'auto-done') {
+    const text = `额度用尽，已自动切换到 ${to}`;
+    return (
+      <div className="cz-flow__stop is-switching" role="status">
+        <span className="cz-flow__stop-dot" aria-hidden />
+        <span className="cz-flow__stop-text" title={text}>{text}</span>
+        {onDismiss && (
+          <span className="cz-flow__stop-actions">
+            <button type="button" className="cz-flow__stop-btn" onClick={onDismiss}>知道了</button>
+          </span>
+        )}
+      </div>
+    );
+  }
   const wait = (phase && PHASE_TEXT[phase]) || '等待安全点';
-  const text = forcing ? `正在停止，切到 ${to}…` : `${wait}，然后切到 ${to}…`;
+  const text = forcing
+    ? `正在停止，切到 ${to}…`
+    : auto
+      ? `额度用尽，${wait}，然后自动切换到 ${to}…`
+      : `${wait}，然后切到 ${to}…`;
   return (
     <div className="cz-flow__stop is-switching" role="status" aria-busy>
       <span className="cz-flow__stop-dot" aria-hidden />

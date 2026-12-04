@@ -89,7 +89,8 @@
 
 /* ───── 工作空间 ───── */
 /* 选择器在新会话输入框的左下角（与右侧的模型菜单同一行），菜单向上展开 */
-.cz-sidebar__ws { position: relative; flex: none; min-width: 0; max-width: 260px; }
+/* 用 flex 居中按钮：块级容器里的 inline-flex 按钮按文字基线排，下面多出行高余量，会比旁边的账号按钮高 */
+.cz-sidebar__ws { position: relative; flex: none; min-width: 0; max-width: 260px; display: flex; align-items: center; }
 .cz-sidebar__ws-btn {
   max-width: 100%;
   display: inline-flex;
@@ -1390,6 +1391,7 @@ html.cz-browser-docked .cz-acct-dlg { width: min(400px, calc(100vw - var(--cz-br
 .cz-acct-mgr__sec { margin-top: 10px; }
 .cz-acct-mgr__sec-head { display: flex; align-items: center; gap: 6px; margin-bottom: 5px; }
 .cz-acct-mgr__sec-head > h3 { display: flex; flex: none; align-items: center; gap: 6px; margin: 0; font-size: 12px; font-weight: 600; }
+.cz-acct-mgr__grp + .cz-acct-mgr__grp { margin-top: 8px; }
 .cz-acct-mgr__count { font-size: 10.5px; color: var(--text-3); font-variant-numeric: tabular-nums; }
 .cz-acct-mgr__tip { flex: 1; min-width: 0; font-size: 11px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cz-acct-mgr__add {
@@ -1555,3 +1557,8 @@ html.cz-browser-docked .cz-acct-dlg { width: min(400px, calc(100vw - var(--cz-br
 }
 :root[data-motion="reduce"] .cz-acctq-brief--loading { animation: none; }
 :root[data-motion="reduce"] :is(.cz-acct-pick .cz-sidebar__acct-tag, .cz-acct-pick .cz-acct-chip.is-danger, .cz-acct-card__badge) { transition: none; }
+
+/* 账号菜单：额度用尽自动换同类型账号开关 */
+.cz-sidebar__auto { padding: 2px 10px 6px; }
+.cz-sidebar__auto-row { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--cz-text-dim, inherit); cursor: pointer; user-select: none; }
+.cz-sidebar__auto-row input { margin: 0; cursor: pointer; }
