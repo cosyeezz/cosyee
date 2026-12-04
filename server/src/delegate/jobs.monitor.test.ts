@@ -380,7 +380,7 @@ describe('DelegateJobs 监控埋点与孤儿检测', () => {
       new AbortController().signal,
     );
     expect(spy).toHaveBeenCalledTimes(1);
-    expect(spy).toHaveBeenCalledWith('sess-1', 'tu-a', prompt);
+    expect(spy).toHaveBeenCalledWith('sess-1', 'tu-a', prompt, 'research');
 
     const cidMatch = /conversation_id: (dlg_[0-9a-f]+)/.exec(r1.content[0].text);
     expect(cidMatch).not.toBeNull();
@@ -676,6 +676,37 @@ describe('DelegateJobs 监控埋点与孤儿检测', () => {
     const jobRecs = readJsonl(monDir, 'sess-1').filter((e): e is JobRecord => e.kind === 'job');
     expect(jobRecs).toHaveLength(1);
     expect(jobRecs[0]!.peakContextTokens).toBe(450_000);
+  });
+
+  it('运行超过 silentJobMs 仍无工具调用和输出时报一次 silent；有输出的不报', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+    const longRuns: Array<{ info: DelegateLongRunInfo; agent: string }> = [];
+    const releases: Array<() => void> = [];
+    let emit: ((output: number) => void) | null = null;
+    const backend = makeBackend(async (o) => {
+      emit = (output) => o.onUsage?.({ id: 'u1', turn: 0, input: 10, read: 0, create: 0, rate: 0, output }, 1_000_000);
+      await new Promise<void>((r) => releases.push(r));
+      return { stopReason: 'end_turn', response: 'done', sessionId: 'bs-silent', toolCalls: 0 };
+    });
+    const jobs = mkJobs({ longJobMs: 3_600_000, silentJobMs: 300_000, onLongRun: (info, agent) => longRuns.push({ info, agent }) });
+
+    await jobs.callTool('delegate', { agent: 'verify', description: 'silent', prompt: 'run tests', run_in_background: true }, makeCtx(backend), 'tu-silent', new AbortController().signal);
+    await vi.advanceTimersByTimeAsync(10);
+    now += 300_000;
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(longRuns.map((r) => [r.info.kind, r.agent, r.info.threshold])).toEqual([['silent', 'verify', 300_000]]);
+    releases.shift()?.();
+    await vi.advanceTimersByTimeAsync(10);
+
+    await jobs.callTool('delegate', { agent: 'verify', description: 'talky', prompt: 'run other tests', run_in_background: true }, makeCtx(backend), 'tu-talky', new AbortController().signal);
+    await vi.advanceTimersByTimeAsync(10);
+    emit!(50);
+    now += 300_000;
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(longRuns).toHaveLength(1);
+    releases.shift()?.();
+    await vi.advanceTimersByTimeAsync(10);
   });
 
   it('长上下文支持 kirocli 的 contextTokens 口径；未超阈值不报，且结束后清理 longJobTimer', async () => {

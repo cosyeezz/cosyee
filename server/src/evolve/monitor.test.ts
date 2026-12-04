@@ -394,3 +394,44 @@ describe('Monitor 统计', () => {
     expect(fs.existsSync(otherFile)).toBe(true);
   });
 });
+
+describe('Monitor 第 1 批新增信号', () => {
+  const make2 = () =>
+    new Monitor({
+      dir,
+      config: () => ({ slowCallMs: 1000, severeCallMs: 5000, shellSlowMs: 300, shellSevereMs: 600, repeatCount: 3 }),
+      now: () => now,
+      onSignal: (s) => signals.push(s),
+    });
+
+  it('Bash 类工具用 shell 阈值，其他工具用通用阈值；卡住时记录 stuck', () => {
+    monitor = make2();
+    start('b1', { tool: 'Bash' });
+    start('r1', { tool: 'Read', summary: 'read a' });
+    now += 700;
+    monitor.tick();
+    expect(signals.map((s) => s.type)).toEqual(['slow', 'stuck']);
+    expect(monitor.running().find((c) => c.id === 'b1')).toMatchObject({ slow: true, stuck: true });
+    expect(monitor.running().find((c) => c.id === 'r1')?.slow).toBeUndefined();
+    now += 400;
+    monitor.tick();
+    expect(signals.filter((s) => s.type === 'slow')).toHaveLength(2);
+    monitor.end('b1', 'ok');
+    expect(lines().find((l) => (l as ToolCallRecord).id === 'b1')).toMatchObject({ stuck: true });
+  });
+
+  it('以超时错误结束时发 timeout 信号', () => {
+    run('t1', {}, 'error', 'Command timed out after 2m');
+    run('t2', {}, 'error', '执行超时');
+    run('t3', {}, 'error', 'permission denied');
+    expect(signals.filter((s) => s.type === 'timeout').map((s) => (s as { call: ToolCallRecord }).call.id)).toEqual(['t1', 't2']);
+  });
+
+  it('redelegated 带上先前任务的子代理', () => {
+    const prompt = '查一下 server/src 里所有读取配置文件的位置，列出文件和行号';
+    monitor.noteDelegateStart('s1', 'j1', prompt, 'research');
+    monitor.jobEnd({ kind: 'job', jobId: 'j1', sessionId: 's1', agent: 'research', backend: 'codex', state: 'done', durationMs: 1, retries: 0 });
+    monitor.noteDelegateStart('s1', 'j2', prompt, 'implement');
+    expect(signals).toEqual([{ type: 'redelegated', sessionId: 's1', jobId: 'j2', prevJobId: 'j1', prevAgent: 'research' }]);
+  });
+});

@@ -49,7 +49,7 @@ beforeEach(() => {
     factoryFile('delegate', 'config.json'),
     JSON.stringify({
       delegate: { warnAfterMs: 600_000, warnTokens: 500_000, maxJobMs: 7_200_000 },
-      monitor: { slowCallMs: 30_000, severeCallMs: 60_000, repeatCount: 3 },
+      monitor: { slowCallMs: 30_000, severeCallMs: 60_000, shellSlowMs: 30_000, shellSevereMs: 60_000, repeatCount: 3 },
       issues: { threshold: 2, archiveDays: 30 },
     }),
   );
@@ -465,6 +465,39 @@ describe('EvolveService 信号升级、孤儿进程与推送', () => {
     } finally {
       await s2.close();
     }
+  });
+});
+
+describe('EvolveService 第 1 批新增信号', () => {
+  it('timeout 信号归到调用所属对象，带来源 monitor', () => {
+    service.monitor.start({ id: 't1', sessionId: 's1', scope: 'delegate', jobId: 'j1', agent: 'research', tool: 'Bash', summary: 'npm test', startedAt: now });
+    now += 1000;
+    service.monitor.end('t1', 'error', 'Command timed out after 120000ms');
+    expect(service.issues.list()).toMatchObject([{ target: 'agent:research', kind: 'timeout', source: 'monitor', severe: false }]);
+  });
+
+  it('redelegated 先前任务是内置子代理时归到它，否则归委派指引', () => {
+    const prompt = '查一下 server/src 里所有读取配置文件的位置，列出文件和行号';
+    const end = (jobId: string, agent: string) =>
+      service.monitor.jobEnd({ kind: 'job', jobId, sessionId: 's1', agent, backend: 'codex', state: 'done', durationMs: 1, retries: 0 });
+    service.monitor.noteDelegateStart('s1', 'j1', prompt, 'research');
+    end('j1', 'research');
+    service.monitor.noteDelegateStart('s1', 'j2', prompt, 'implement');
+    expect(service.issues.list()).toMatchObject([{ target: 'agent:research', kind: 'redelegated' }]);
+
+    service.monitor.noteDelegateStart('s2', 'j3', prompt, 'custom-agent');
+    end('j3', 'custom-agent');
+    service.monitor.noteDelegateStart('s2', 'j4', prompt, 'research');
+    // 非内置子代理不归到 agent:<名字>（测试环境里 delegate:guidance 没有出厂文件，不会入库）
+    expect(service.issues.list().some((i) => i.target === ('agent:custom-agent' as never))).toBe(false);
+  });
+
+  it('silent 长时间无动作报为 stuck', () => {
+    service.reportLongRun(
+      { kind: 'silent', sessionId: 's1', jobId: 'j1', backend: 'codex', elapsedMs: 300_000, threshold: 300_000, description: 'x', prompt: 'p', at: now },
+      'verify',
+    );
+    expect(service.issues.list()).toMatchObject([{ target: 'agent:verify', kind: 'stuck', title: '子代理长时间无动作', source: 'monitor' }]);
   });
 });
 

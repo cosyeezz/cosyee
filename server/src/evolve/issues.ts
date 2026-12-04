@@ -14,6 +14,7 @@ import {
   type EvolveTriageInput,
   type IssueKind,
   type IssueLayer,
+  type IssueSource,
   type IssueStatus,
 } from '@cosyee/shared';
 
@@ -30,7 +31,7 @@ export class IssueValidationError extends Error {
 export interface IssueStoreOptions {
   /** <数据目录>/evolve/issues.json */
   file: string;
-  config: () => { threshold: number; archiveDays: number };
+  config: () => { threshold: number; archiveDays: number; windowDays?: number };
   now?: () => number;
   /** 带 trigger = 有对象新达到阈值或出现新的严重问题；不带 = 静默刷新（已节流） */
   onSummary?: (s: EvolveSummary) => void;
@@ -41,6 +42,8 @@ export interface IssueStoreOptions {
   /** 是否开启自我优化（写入 summary.enabled，关闭时推送不带 trigger） */
   enabled?: () => boolean;
   targetInfo?: (t: EvolveTarget) => Partial<EvolveTargetSummary>;
+  /** 校验修复提交确实存在；返回 false 时 resolveWithCommit 拒绝 */
+  verifyCommit?: (hash: string) => boolean;
 }
 
 export interface IssueReport {
@@ -51,6 +54,7 @@ export interface IssueReport {
   severe?: boolean;
   suggestion?: string;
   evidence?: Evidence;
+  source?: IssueSource;
 }
 
 const KINDS: ReadonlySet<string> = new Set<IssueKind>([
@@ -66,6 +70,10 @@ const KINDS: ReadonlySet<string> = new Set<IssueKind>([
   'verify_mismatch',
   'doc_mismatch',
   'over_restrictive',
+  'timeout',
+  'out_of_scope',
+  'job_error',
+  'kb_miss',
   'other',
 ]);
 const LAYERS: ReadonlySet<string> = new Set(ISSUE_LAYERS);
@@ -78,12 +86,18 @@ const ARCHIVE_EVERY_MS = 60 * 60_000;
 const PERSIST_DEBOUNCE_MS = 200;
 const SUMMARY_THROTTLE_MS = 1000;
 const COMMIT_RE = /^[0-9a-f]{7,40}$/i;
+const HITS_MAX = 200;
+const DEFAULT_WINDOW_DAYS = 14;
+/** 可以被一次改动 / 修复关闭的状态 */
+const RESOLVABLE: ReadonlySet<IssueStatus> = new Set<IssueStatus>(['open', 'watching']);
 
-/** 去掉标题里的大小写、路径、数字和空白差异；去完什么都不剩时保留原文，避免不相干的问题并到一起 */
-function normalizeTitle(title: string): string {
+const basename = (p: string): string => p.split(/[\\/]/).filter(Boolean).pop() ?? '';
+
+/** 去掉标题里的大小写、目录、数字和空白差异（路径只留文件名）；去完什么都不剩时保留原文，避免不相干的问题并到一起 */
+export function normalizeTitle(title: string): string {
   const lower = title.toLowerCase();
   const stripped = lower
-    .replace(/(?:\b[a-z]:)?(?:[\w.~@-]*[\\/])+[\w.~@-]*/g, ' ')
+    .replace(/(?:\b[a-z]:)?(?:[\w.~@-]*[\\/])+[\w.~@-]*/g, (m) => ` ${basename(m)} `)
     .replace(/\d+/g, '')
     .replace(/\s+/g, ' ')
     .trim();
@@ -94,7 +108,7 @@ function normalizeTitle(title: string): string {
 const isEvolveSkill = (target: string): boolean => /^skill:.*evolve/i.test(target);
 
 function defaultLayer(target: string, kind: IssueKind): IssueLayer {
-  if (kind === 'orphan') return 'text';
+  if (kind === 'orphan') return 'code';
   if (target === 'config:delegate') return 'config';
   if (kind === 'invalid_override' && target.startsWith('tool:')) return 'schema';
   return 'text';
@@ -146,17 +160,22 @@ export class IssueStore {
     const suggestion = input.suggestion?.trim().slice(0, SUGGESTION_MAX);
 
     let reopenedFromWatch = false;
+    if (issue?.status === 'ignored') {
+      // 已忽略的只留证据：不计数、不升级为严重，也不推送
+      if (input.evidence) issue.evidence = [...issue.evidence, trimEvidence(input.evidence)].slice(-EVIDENCE_MAX);
+      this.schedulePersist();
+      return structuredClone(issue);
+    }
     if (issue) {
       issue.count++;
+      issue.hits = [...(issue.hits ?? []), now].slice(-HITS_MAX);
       issue.lastAt = now;
       issue.severe = issue.severe || !!input.severe;
       if (input.layer) issue.layer = input.layer;
       if (suggestion) issue.suggestion = suggestion;
-      // 已解决 / 已归档的又出现了就重开；观察中的再出现达到阈值或本次为严重问题时重开，否则只累加；已忽略的只累加
+      // 已解决 / 已归档的又出现了就重开（改动记进 history）；观察中的再出现达到阈值或本次为严重问题时重开，否则只累加
       if (issue.status === 'resolved' || issue.status === 'archived') {
-        issue.status = 'open';
-        delete issue.changeId;
-        delete issue.fixCommit;
+        this.regress(issue, now);
       } else if (issue.status === 'watching') {
         if (issue.count - (issue.watchBase ?? issue.count) >= WATCH_REOPEN_COUNT || !!input.severe) {
           this.applyStatus(issue, 'open');
@@ -174,10 +193,12 @@ export class IssueStore {
         title,
         ...(suggestion ? { suggestion } : {}),
         count: 1,
+        hits: [now],
         firstAt: now,
         lastAt: now,
         status: 'open',
         evidence: [],
+        ...(input.source ? { source: input.source } : {}),
       };
       this.issues.set(issue.id, issue);
     }
@@ -219,12 +240,12 @@ export class IssueStore {
     return structuredClone(issue);
   }
 
-  /** 把一次改动关联的问题标为已解决；不存在的 id 忽略 */
+  /** 把一次改动关联的问题标为已解决；不存在或不是 open / watching 的 id 忽略 */
   resolveMany(ids: readonly string[], changeId: string): EvolveIssue[] {
     const done: EvolveIssue[] = [];
     for (const id of ids) {
       const issue = this.issues.get(id);
-      if (!issue) continue;
+      if (!issue || !RESOLVABLE.has(issue.status)) continue;
       this.applyStatus(issue, 'resolved', changeId);
       done.push(structuredClone(issue));
     }
@@ -232,11 +253,14 @@ export class IssueStore {
     return done;
   }
 
-  /** bug 模式：把问题标为已解决并记录修复提交哈希；不存在的 id 忽略 */
+  /** bug 模式：把问题标为已解决并记录修复提交哈希；不存在或不是 open / watching 的 id 忽略 */
   resolveWithCommit(ids: readonly string[], commit: string): EvolveIssue[] {
     const hash = typeof commit === 'string' ? commit.trim() : '';
     if (!COMMIT_RE.test(hash)) {
       throw new Error('提交哈希不合法（需要 7-40 位十六进制字符）');
+    }
+    if (this.opts.verifyCommit && !this.opts.verifyCommit(hash)) {
+      throw new Error(`源码仓库里找不到提交 ${hash}`);
     }
     const done: EvolveIssue[] = [];
     const seen = new Set<string>();
@@ -244,9 +268,21 @@ export class IssueStore {
       if (seen.has(id)) continue;
       seen.add(id);
       const issue = this.issues.get(id);
-      if (!issue) continue;
+      if (!issue || !RESOLVABLE.has(issue.status)) continue;
       this.applyStatus(issue, 'resolved');
       issue.fixCommit = hash;
+      done.push(structuredClone(issue));
+    }
+    if (done.length) this.changed();
+    return done;
+  }
+
+  /** 按条件判定的问题（如记忆收件箱整理完成）：把该对象下 open 的问题直接标为已解决 */
+  resolveCondition(target: string): EvolveIssue[] {
+    const done: EvolveIssue[] = [];
+    for (const issue of this.issues.values()) {
+      if (issue.target !== target || issue.status !== 'open') continue;
+      this.applyStatus(issue, 'resolved');
       done.push(structuredClone(issue));
     }
     if (done.length) this.changed();
@@ -315,7 +351,7 @@ export class IssueStore {
     return updated;
   }
 
-  /** 超过 archiveDays 天仍只出现过 1 次的 open 问题或长期未复现的 watching 问题归档；返回归档条数 */
+  /** 超过 archiveDays 天没再出现的 open / watching 问题、对象已下线的问题归档；返回归档条数 */
   archiveStale(): number {
     this.archivedAt = this.now();
     const n = this.archive();
@@ -325,12 +361,13 @@ export class IssueStore {
 
   summary(): EvolveSummary {
     const { threshold } = this.opts.config();
+    const since = this.windowStart();
     const agg = new Map<EvolveTarget, { count: number; severe: boolean }>();
     for (const i of this.issues.values()) {
       if (i.status !== 'open') continue;
       const a = agg.get(i.target) ?? { count: 0, severe: false };
-      a.count += i.count;
-      a.severe = a.severe || i.severe;
+      a.count += windowCount(i, since);
+      a.severe = a.severe || (i.severe && i.lastAt >= since);
       agg.set(i.target, a);
     }
     const targets: EvolveTargetSummary[] = [...agg].map(([target, a]) => {
@@ -341,7 +378,7 @@ export class IssueStore {
         label: info.label ?? this.opts.targetLabel?.(target) ?? target,
         count: a.count,
         severe: a.severe,
-        due: a.count >= threshold || a.severe,
+        due: (a.count > 0 && a.count >= threshold) || a.severe,
       };
     });
     targets.sort(
@@ -395,7 +432,10 @@ export class IssueStore {
       if (!Array.isArray(data?.issues)) throw new Error('缺少 issues 数组');
       for (const i of data.issues as Partial<EvolveIssue>[]) {
         if (!i || typeof i.id !== 'string' || typeof i.key !== 'string' || typeof i.target !== 'string' || typeof i.count !== 'number') continue;
-        this.issues.set(i.id, { ...(i as EvolveIssue), evidence: Array.isArray(i.evidence) ? i.evidence : [] });
+        const issue: EvolveIssue = { ...(i as EvolveIssue), evidence: Array.isArray(i.evidence) ? i.evidence : [] };
+        // 老数据没有 hits：只能用最近一次出现补，窗口计数前期会偏低
+        if (!Array.isArray(issue.hits)) issue.hits = typeof issue.lastAt === 'number' ? [issue.lastAt] : [];
+        this.issues.set(i.id, issue);
       }
     } catch (e) {
       console.warn('[evolve] 问题清单损坏，另存后从空清单开始:', e instanceof Error ? e.message : e);
@@ -413,10 +453,10 @@ export class IssueStore {
     const cutoff = this.now() - this.opts.config().archiveDays * DAY_MS;
     let n = 0;
     for (const issue of this.issues.values()) {
-      if (issue.status === 'open' && issue.count === 1 && (issue.reopenedAt ?? issue.firstAt) < cutoff) {
-        issue.status = 'archived';
-        n++;
-      } else if (issue.status === 'watching' && Math.max(issue.lastAt, issue.watchedAt ?? 0) < cutoff) {
+      if (issue.status !== 'open' && issue.status !== 'watching') continue;
+      const retired = isEvolveSkill(issue.target) || !this.opts.isBuiltinTarget(issue.target);
+      const last = Math.max(issue.lastAt, issue.reopenedAt ?? 0, issue.status === 'watching' ? (issue.watchedAt ?? 0) : 0);
+      if (retired || last < cutoff) {
         this.applyStatus(issue, 'archived');
         n++;
       }
@@ -424,14 +464,36 @@ export class IssueStore {
     return n;
   }
 
+  private windowStart(): number {
+    const days = this.opts.config().windowDays ?? DEFAULT_WINDOW_DAYS;
+    return this.now() - days * DAY_MS;
+  }
+
   private isDue(target: EvolveTarget): boolean {
+    const since = this.windowStart();
     let count = 0;
     for (const i of this.issues.values()) {
       if (i.target !== target || i.status !== 'open') continue;
-      if (i.severe) return true;
-      count += i.count;
+      if (i.severe && i.lastAt >= since) return true;
+      count += windowCount(i, since);
     }
     return count > 0 && count >= this.opts.config().threshold;
+  }
+
+  /** 改动 / 修复后又出现：把关联的改动记进 history 再重开 */
+  private regress(issue: EvolveIssue, at: number): void {
+    if (issue.changeId || issue.fixCommit) {
+      issue.history = [
+        ...(issue.history ?? []),
+        {
+          at,
+          ...(issue.changeId ? { changeId: issue.changeId } : {}),
+          ...(issue.fixCommit ? { fixCommit: issue.fixCommit } : {}),
+          outcome: 'regressed' as const,
+        },
+      ];
+    }
+    this.applyStatus(issue, 'open');
   }
 
   private applyStatus(issue: EvolveIssue, status: IssueStatus, changeId?: string): void {
@@ -492,4 +554,12 @@ export class IssueStore {
     }, SUMMARY_THROTTLE_MS);
     this.cooldown.unref?.();
   }
+}
+
+/** 窗口期内的出现次数；没有 hits 的老数据按最近一次出现算 */
+function windowCount(issue: EvolveIssue, since: number): number {
+  const hits = issue.hits?.length ? issue.hits : [issue.lastAt];
+  let n = 0;
+  for (const t of hits) if (t >= since) n++;
+  return n;
 }

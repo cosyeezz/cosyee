@@ -67,7 +67,18 @@ export type IssueKind =
   | 'verify_mismatch'
   | 'doc_mismatch'
   | 'over_restrictive'
+  /** 工具调用以超时错误结束 */
+  | 'timeout'
+  /** 只读子代理改了文件 */
+  | 'out_of_scope'
+  /** 委派任务以错误结束（非用户中止、非额度/鉴权） */
+  | 'job_error'
+  /** 项目知识库没覆盖要找的内容 */
+  | 'kb_miss'
   | 'other';
+
+/** 问题来源：monitor = 运行监控；report = 主动上报；scan = 定时扫描；hello = 知识库 CLI；validation = 覆盖文件校验；job = 委派结束检查 */
+export type IssueSource = 'monitor' | 'report' | 'scan' | 'hello' | 'validation' | 'job';
 
 export const ISSUE_LAYERS = ['text', 'schema', 'config', 'script', 'code'] as const;
 export type IssueLayer = (typeof ISSUE_LAYERS)[number];
@@ -98,6 +109,8 @@ export interface ToolCallRecord {
   status: ToolCallStatus;
   /** 是否已超过 slowCallMs（运行中也会被定时器标上） */
   slow?: boolean;
+  /** 是否已超过 severeCallMs（卡住） */
+  stuck?: boolean;
   /** ≤500 字符 */
   error?: string;
 }
@@ -152,6 +165,18 @@ export interface EvolveIssue {
   watchBase?: number;
   /** 转入观察的时间；离开 watching 时清除 */
   watchedAt?: number;
+  /** 最近 200 次出现的时间戳（窗口计数用） */
+  hits?: number[];
+  source?: IssueSource;
+  /** 改动后复发的记录 */
+  history?: IssueHistoryEntry[];
+}
+
+export interface IssueHistoryEntry {
+  at: number;
+  changeId?: string;
+  fixCommit?: string;
+  outcome: 'regressed';
 }
 
 /** 优化收尾：把仍为 open 的问题转代码层（交「解决 bug」）或转入观察；两组不能重叠 */
@@ -218,6 +243,7 @@ export interface EvolveReportInput {
   evidence_note?: string;
   sessionId?: string;
   jobId?: string;
+  source?: IssueSource;
 }
 
 /** 单个对象的汇总（面板左列、提醒） */
@@ -225,7 +251,7 @@ export interface EvolveTargetSummary {
   target: EvolveTarget;
   /** 展示名 */
   label: string;
-  /** 未处理问题的出现次数合计 */
+  /** 未处理问题在窗口期（issues.windowDays）内的出现次数合计 */
   count: number;
   severe: boolean;
   /** 达到阈值（count ≥ threshold 或有严重问题） */
@@ -339,8 +365,19 @@ export interface MonitorStats {
 /** config.json 里的数值配置（白名单，各自有上下限） */
 export interface EvolveConfig {
   delegate: { warnAfterMs: number; warnTokens: number; maxJobMs: number };
-  monitor: { slowCallMs: number; severeCallMs: number; repeatCount: number; longContextTokens: number; longJobMs: number };
-  issues: { threshold: number; archiveDays: number };
+  monitor: {
+    slowCallMs: number;
+    severeCallMs: number;
+    /** Bash 类工具单独的慢 / 卡住阈值（前台 Bash 约 2 分钟就超时） */
+    shellSlowMs: number;
+    shellSevereMs: number;
+    repeatCount: number;
+    longContextTokens: number;
+    longJobMs: number;
+    /** 委派任务运行这么久仍无工具调用和输出时报「长时间无动作」 */
+    silentJobMs: number;
+  };
+  issues: { threshold: number; archiveDays: number; windowDays: number };
 }
 
 // ───────── 自我优化「网络」页：本机 tailnet 直连诊断 ─────────

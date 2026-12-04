@@ -263,8 +263,17 @@ const PROGRESS_DEFAULT = [
 
 const CONFIG_DEFAULT: EvolveConfig = {
   delegate: { warnAfterMs: 600_000, warnTokens: 300_000, maxJobMs: 7_200_000 },
-  monitor: { slowCallMs: 300_000, severeCallMs: 600_000, repeatCount: 3, longContextTokens: 300_000, longJobMs: 1_200_000 },
-  issues: { threshold: 5, archiveDays: 30 },
+  monitor: {
+    slowCallMs: 300_000,
+    severeCallMs: 600_000,
+    shellSlowMs: 90_000,
+    shellSevereMs: 300_000,
+    repeatCount: 3,
+    longContextTokens: 300_000,
+    longJobMs: 1_200_000,
+    silentJobMs: 300_000,
+  },
+  issues: { threshold: 5, archiveDays: 30, windowDays: 14 },
 };
 
 /** 数值配置的 [下限, 上限]（整数）；越界的项退回默认 */
@@ -273,11 +282,14 @@ export const CONFIG_BOUNDS: { [S in keyof EvolveConfig]: { [K in keyof EvolveCon
   monitor: {
     slowCallMs: [30_000, 3_600_000],
     severeCallMs: [30_000, 7_200_000],
+    shellSlowMs: [30_000, 600_000],
+    shellSevereMs: [60_000, 3_600_000],
     repeatCount: [2, 20],
     longContextTokens: [50_000, 2_000_000],
     longJobMs: [60_000, 14_400_000],
+    silentJobMs: [60_000, 3_600_000],
   },
-  issues: { threshold: [2, 50], archiveDays: [7, 365] },
+  issues: { threshold: [2, 50], archiveDays: [7, 365], windowDays: [3, 90] },
 };
 
 const AGENT_DEFAULTS = {
@@ -638,6 +650,10 @@ function parseConfig(raw: string): Parsed<EvolveConfig> {
   if (m.severeCallMs < m.slowCallMs) {
     problems.push('monitor.severeCallMs 不能小于 monitor.slowCallMs');
     m.severeCallMs = Math.max(CONFIG_DEFAULT.monitor.severeCallMs, m.slowCallMs);
+  }
+  if (m.shellSevereMs < m.shellSlowMs) {
+    problems.push('monitor.shellSevereMs 不能小于 monitor.shellSlowMs');
+    m.shellSevereMs = Math.max(CONFIG_DEFAULT.monitor.shellSevereMs, m.shellSlowMs);
   }
   return { value, problems };
 }

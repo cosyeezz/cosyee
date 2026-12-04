@@ -16,13 +16,22 @@ export type MonitorSignal =
   | { type: 'repeat_cmd'; calls: ToolCallRecord[] }
   /** 同一工具以同一错误连续失败 3 次 */
   | { type: 'retry_loop'; calls: ToolCallRecord[] }
-  /** 新委派与同会话里刚结束的任务高度相似 */
-  | { type: 'redelegated'; sessionId: string; jobId: string; prevJobId: string };
+  /** 以超时错误结束 */
+  | { type: 'timeout'; call: ToolCallRecord }
+  /** 新委派与同会话里刚结束的任务高度相似；prevAgent 为先前任务的子代理 */
+  | { type: 'redelegated'; sessionId: string; jobId: string; prevJobId: string; prevAgent?: string };
 
 export interface MonitorOptions {
   /** <数据目录>/monitor */
   dir: string;
-  config: () => { slowCallMs: number; severeCallMs: number; repeatCount: number };
+  config: () => {
+    slowCallMs: number;
+    severeCallMs: number;
+    repeatCount: number;
+    /** Bash 类工具的阈值；缺省时用 slowCallMs / severeCallMs */
+    shellSlowMs?: number;
+    shellSevereMs?: number;
+  };
   now?: () => number;
   onSignal?: (s: MonitorSignal) => void;
   /** 是否开启运行监控（关闭时不记录、不落盘、不发信号；默认 true） */
@@ -44,6 +53,9 @@ const PROMPT_CHARS = 400;
 const SIMILARITY = 0.8;
 const DAY_MS = 24 * 60 * 60_000;
 const EXPIRE_DAYS = 30;
+/** 命令行类工具：前台约 2 分钟就超时，用单独的阈值 */
+export const SHELL_TOOL_RE = /^(?:Bash|Shell|PowerShell|run_command|execute_command)$/i;
+const TIMEOUT_RE = /timed? ?out|超时/i;
 const CJK_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu;
 
 /** 会修改文件内容的写工具（跨主会话与委派后端；成功写入后重置该作用域内其他命令的重复计数） */
@@ -95,6 +107,7 @@ interface Scope {
 
 interface DelegatePromptRec {
   jobId: string;
+  agent?: string;
   words: Set<string>;
   endedAt?: number;
 }
@@ -251,6 +264,7 @@ export class Monitor {
     // 两次扫描之间结束的慢调用在这里补判；转后台的调用不算慢调用
     if (status !== 'backgrounded') this.checkDuration(o, rec.durationMs);
     this.append(rec.sessionId, rec);
+    if (status === 'error' && rec.error && TIMEOUT_RE.test(rec.error)) this.emit({ type: 'timeout', call: { ...rec } });
     this.checkPatterns(rec);
   }
 
@@ -318,7 +332,7 @@ export class Monitor {
     this.timer = null;
   }
 
-  noteDelegateStart(sessionId: string, jobId: string, prompt: string): void {
+  noteDelegateStart(sessionId: string, jobId: string, prompt: string, agent?: string): void {
     if (!this.isEnabled()) return;
     const now = this.now();
     const words = promptWords(prompt);
@@ -326,15 +340,17 @@ export class Monitor {
       // 同一个任务续跑不和自己比
       (d) => d.jobId !== jobId && (d.endedAt === undefined || now - d.endedAt <= WINDOW_MS),
     );
-    let best: { jobId: string; score: number } | null = null;
+    let best: { jobId: string; agent?: string; score: number } | null = null;
     for (const d of list) {
       if (d.endedAt === undefined) continue;
       const score = jaccard(words, d.words);
-      if (score >= SIMILARITY && (!best || score >= best.score)) best = { jobId: d.jobId, score };
+      if (score >= SIMILARITY && (!best || score >= best.score)) best = { jobId: d.jobId, ...(d.agent ? { agent: d.agent } : {}), score };
     }
-    list.push({ jobId, words });
+    list.push({ jobId, words, ...(agent ? { agent } : {}) });
     this.delegations.set(sessionId, list);
-    if (best) this.emit({ type: 'redelegated', sessionId, jobId, prevJobId: best.jobId });
+    if (best) {
+      this.emit({ type: 'redelegated', sessionId, jobId, prevJobId: best.jobId, ...(best.agent ? { prevAgent: best.agent } : {}) });
+    }
   }
 
   noteOrphans(o: OrphanProcess): void {
@@ -386,7 +402,10 @@ export class Monitor {
   }
 
   private checkDuration(o: Open, elapsed: number): void {
-    const { slowCallMs, severeCallMs } = this.opts.config();
+    const cfg = this.opts.config();
+    const shell = SHELL_TOOL_RE.test(o.rec.tool);
+    const slowCallMs = shell ? (cfg.shellSlowMs ?? cfg.slowCallMs) : cfg.slowCallMs;
+    const severeCallMs = shell ? (cfg.shellSevereMs ?? cfg.severeCallMs) : cfg.severeCallMs;
     if (!o.slowSent && elapsed > slowCallMs) {
       o.slowSent = true;
       o.rec.slow = true;
@@ -394,6 +413,7 @@ export class Monitor {
     }
     if (!o.stuckSent && elapsed > severeCallMs) {
       o.stuckSent = true;
+      o.rec.stuck = true;
       this.emit({ type: 'stuck', call: { ...o.rec } });
     }
   }

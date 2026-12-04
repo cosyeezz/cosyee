@@ -25,6 +25,10 @@ export const KIND_LABEL: Record<IssueKind, string> = {
   verify_mismatch: '核验不一致',
   doc_mismatch: '文档不符',
   over_restrictive: '限制过严',
+  timeout: '调用超时',
+  out_of_scope: '越界改动',
+  job_error: '任务出错',
+  kb_miss: '知识库未命中',
   other: '其他',
 };
 

@@ -181,6 +181,8 @@ export interface DelegateJobsOptions {
   longContextTokens?: number;
   /** 单次运行时长（不含排队）超过它时上报 long_job，默认取 config.json monitor.longJobMs */
   longJobMs?: number;
+  /** 运行这么久仍没有工具调用和任何输出时上报 silent，默认取 config.json monitor.silentJobMs */
+  silentJobMs?: number;
   /** 任务结束 10 秒后仍存活的孤儿进程上报回调（不自动杀进程） */
   onOrphans?: (o: OrphanProcess, agent: string) => void;
   /** 孤儿进程二次快照延迟（毫秒），默认 10s（测试可注入缩短） */
@@ -236,9 +238,9 @@ export function setDelegatePluginDir(fn: (() => string) | undefined): void {
 
 export type DelegateWarnKind = 'tokens' | 'time';
 
-/** 运行中委派触发自我优化问题（上下文过长 / 单次任务运行过久）时的上报信息 */
+/** 运行中委派触发自我优化问题（上下文过长 / 单次任务运行过久 / 长时间无动作）时的上报信息 */
 export interface DelegateLongRunInfo {
-  kind: 'long_context' | 'long_job';
+  kind: 'long_context' | 'long_job' | 'silent';
   sessionId: string;
   jobId: string;
   backend: string;
@@ -715,7 +717,7 @@ interface Gen {
   /** 本代次观测到的单次请求上下文占用峰值（token） */
   peakContextTokens?: number;
   /** 本代次已上报过的长上下文 / 长耗时问题类型（每代每类最多报一次） */
-  longRunReported: Set<'long_context' | 'long_job'>;
+  longRunReported: Set<DelegateLongRunInfo['kind']>;
   /** 跨机重启恢复模式：只等待信箱结果，不重新发信 */
   attach?: boolean;
 }
@@ -782,6 +784,7 @@ interface Job {
   runningSince: number;
   warnTimer: ReturnType<typeof setTimeout> | null;
   longJobTimer: ReturnType<typeof setTimeout> | null;
+  silentTimer: ReturnType<typeof setTimeout> | null;
   /** 本次运行期间由结构化编辑/删除/移动工具修改的文件路径（按顺序去重） */
   filesChanged: Set<string>;
   /** 当前 prompt 中尚未完成（非 completed/failed）的 toolCallId 集合 */
@@ -886,6 +889,7 @@ export class DelegateJobs {
   private readonly warnAfterMs: number;
   private readonly longContextTokens: number;
   private readonly longJobMs: number;
+  private readonly silentJobMs: number;
   private readonly tailThrottleMs: number;
   private readonly steerWaitMs: number;
   private readonly persistDebounceMs: number;
@@ -909,6 +913,7 @@ export class DelegateJobs {
     this.warnAfterMs = o.warnAfterMs ?? limits.warnAfterMs;
     this.longContextTokens = o.longContextTokens ?? cfg.monitor.longContextTokens;
     this.longJobMs = o.longJobMs ?? cfg.monitor.longJobMs;
+    this.silentJobMs = o.silentJobMs ?? cfg.monitor.silentJobMs;
     this.tailThrottleMs = o.tailThrottleMs ?? 1000;
     this.steerWaitMs = o.steerWaitMs ?? 30_000;
     this.persistDebounceMs = o.persistDebounceMs ?? 200;
@@ -1464,6 +1469,7 @@ export class DelegateJobs {
         runningSince: pj.startedAt,
         warnTimer: null,
         longJobTimer: null,
+        silentTimer: null,
         filesChanged: new Set(),
         inProgressTools: new Set(),
         toolKinds: new Map(),
@@ -1784,7 +1790,7 @@ export class DelegateJobs {
       this.jobs.some((j) => j !== job && isActiveState(j.state) && !j.agent.remote && !allowedInPlanMode(j.agent) && !!j.ctx && pathKey(j.ctx.cwd) === pathKey(ctx.cwd));
     const gen = this.start(job, a.prompt, ctx, { background: bg });
     if (!cid) {
-      this.o.monitor?.noteDelegateStart(this.o.sessionId ?? '', gen.jobId, a.prompt);
+      this.o.monitor?.noteDelegateStart(this.o.sessionId ?? '', gen.jobId, a.prompt, job.agent.name);
     }
 
     if (bg) {
@@ -2033,6 +2039,7 @@ export class DelegateJobs {
       runningSince: this.now(),
       warnTimer: null,
       longJobTimer: null,
+      silentTimer: null,
       filesChanged: new Set(),
       inProgressTools: new Set(),
       toolKinds: new Map(),
@@ -2234,6 +2241,13 @@ export class DelegateJobs {
         if (this.live(job, gen)) this.reportLongRun(job, gen, 'long_job');
       }, this.longJobMs);
       job.longJobTimer.unref?.();
+      job.silentTimer = setTimeout(() => {
+        job.silentTimer = null;
+        // 一直没有工具调用、没有输出 token、也没有文字：多半卡在后端或启动阶段
+        const silent = job.toolCalls === 0 && !(job.usageSum?.output ?? 0) && !job.turnText.trim() && !job.responses.some((r) => r.trim());
+        if (silent && this.live(job, gen)) this.reportLongRun(job, gen, 'silent');
+      }, this.silentJobMs);
+      job.silentTimer.unref?.();
       await this.loop(job, gen);
     } catch (e) {
       if (this.closing) {
@@ -2323,7 +2337,7 @@ export class DelegateJobs {
   }
 
   /** 当前上下文占用超长或单次运行过久：每代每类最多上报一次，供自我优化分析 */
-  private reportLongRun(job: Job, gen: Gen, kind: 'long_context' | 'long_job', contextTokens?: number): void {
+  private reportLongRun(job: Job, gen: Gen, kind: DelegateLongRunInfo['kind'], contextTokens?: number): void {
     if (!this.o.onLongRun || this.disposed || this.closing || gen.longRunReported.has(kind)) return;
     gen.longRunReported.add(kind);
     const now = this.now();
@@ -2336,7 +2350,7 @@ export class DelegateJobs {
           backend: gen.backendId || job.ctx?.backend.id || 'unknown',
           ...(contextTokens !== undefined ? { contextTokens } : {}),
           elapsedMs: Math.max(0, now - job.runningSince),
-          threshold: kind === 'long_context' ? this.longContextTokens : this.longJobMs,
+          threshold: kind === 'long_context' ? this.longContextTokens : kind === 'silent' ? this.silentJobMs : this.longJobMs,
           description: job.description,
           prompt: gen.prompt || job.originalPrompt,
           at: now,
@@ -3613,8 +3627,10 @@ export class DelegateJobs {
     if (job.steerTimer) clearTimeout(job.steerTimer);
     if (job.warnTimer) clearTimeout(job.warnTimer);
     if (job.longJobTimer) clearTimeout(job.longJobTimer);
+    if (job.silentTimer) clearTimeout(job.silentTimer);
     job.warnTimer = null;
     job.longJobTimer = null;
+    job.silentTimer = null;
     job.maxTimer = null;
     job.tailTimer = null;
     job.steerTimer = null;

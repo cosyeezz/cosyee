@@ -297,8 +297,17 @@ describe('config.json', () => {
     );
     expect(evolveConfig()).toEqual({
       delegate: { warnAfterMs: 120_000, warnTokens: 300_000, maxJobMs: 7_200_000 },
-      monitor: { slowCallMs: 60_000, severeCallMs: 90_000, repeatCount: 3, longContextTokens: 300_000, longJobMs: 120_000 },
-      issues: { threshold: 5, archiveDays: 14 },
+      monitor: {
+        slowCallMs: 60_000,
+        severeCallMs: 90_000,
+        shellSlowMs: 90_000,
+        shellSevereMs: 300_000,
+        repeatCount: 3,
+        longContextTokens: 300_000,
+        longJobMs: 120_000,
+        silentJobMs: 300_000,
+      },
+      issues: { threshold: 5, archiveDays: 14, windowDays: 14 },
     });
     expect(issues.map((i) => i.target)).toEqual(['config:delegate']);
   });

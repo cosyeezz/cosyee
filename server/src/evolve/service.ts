@@ -4,6 +4,8 @@
 // - 注册委派覆盖文件校验失败的上报回调
 // - 把 Monitor 的可靠信号（排除等待类工具）升级为内置对象的问题
 // - 封装 apply / revert / list / merge / promote / killOrphans 供 HTTP 与后续埋点调用
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 import type {
   Evidence,
@@ -176,6 +178,7 @@ export class EvolveService {
       sourceRepo: opts.sourceRepo,
       enabled: () => this._enabled,
       targetInfo: (t) => this.buildTargetInfo(t),
+      verifyCommit: (hash) => this.commitExists(hash),
       onSummary: (summary) => opts.broadcast({ t: 'evolve', summary }),
     });
 
@@ -194,6 +197,7 @@ export class EvolveService {
         kind: 'invalid_override',
         severe: true,
         title: info.title,
+        source: 'validation',
         evidence: { at: this.now(), sessionId: '', note: info.note },
       });
     });
@@ -247,6 +251,7 @@ export class EvolveService {
       suggestion: input.suggestion,
       severe: input.severe,
       evidence,
+      source: input.source ?? 'report',
     });
   }
 
@@ -263,6 +268,7 @@ export class EvolveService {
       kind: 'orphan',
       severe: true,
       title: '委派结束后残留孤儿进程',
+      source: 'monitor',
       evidence: {
         at: o.at,
         sessionId: o.sessionId,
@@ -272,7 +278,7 @@ export class EvolveService {
     });
   }
 
-  /** 记录委派子代理上下文过长或单次任务运行过久的问题；关闭或非内置代理时直接忽略 */
+  /** 记录委派子代理上下文过长、单次任务运行过久或长时间无动作的问题；关闭或非内置代理时直接忽略 */
   reportLongRun(info: DelegateLongRunInfo, agent?: string): void {
     if (!this._enabled || !agent) return;
     const target = `agent:${agent}`;
@@ -280,7 +286,9 @@ export class EvolveService {
     const title =
       info.kind === 'long_context'
         ? `上下文超过 ${formatTokenThreshold(info.threshold)} token`
-        : `单次任务超过 ${formatDurationZh(info.threshold)}`;
+        : info.kind === 'silent'
+          ? '子代理长时间无动作'
+          : `单次任务超过 ${formatDurationZh(info.threshold)}`;
     const metric =
       info.kind === 'long_context'
         ? `当前上下文 ${info.contextTokens ?? 0} token`
@@ -293,10 +301,11 @@ export class EvolveService {
     const calls = this.monitor.recentCallsFor(info.jobId, 5, info.sessionId || undefined).map(pickCall);
     this.issues.report({
       target,
-      kind: info.kind,
+      kind: info.kind === 'silent' ? 'stuck' : info.kind,
       layer: 'text',
       severe: false,
       title,
+      source: 'monitor',
       evidence: {
         at: info.at,
         sessionId: info.sessionId,
@@ -379,9 +388,27 @@ export class EvolveService {
       stateFile: this.memoryStateFile,
       now: this.now,
       report: (r) => {
-        this.issues.report(r);
+        this.issues.report({ ...r, source: 'scan' });
       },
     });
+    this.issues.archiveStale();
+  }
+
+  /** bug 模式的修复提交必须在源码仓库里存在；没有源码仓库（或不是 git 仓库）时不校验 */
+  private commitExists(hash: string): boolean {
+    const repo = this.opts.sourceRepo?.();
+    if (!repo || !fs.existsSync(path.join(repo, '.git'))) return true;
+    const git = (args: string[]): boolean => {
+      try {
+        execFileSync('git', args, { cwd: repo, stdio: 'ignore', windowsHide: true, timeout: 10_000 });
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    // 不是可用的 git 仓库（如测试里的空 .git）时无从校验
+    if (!git(['rev-parse', '--verify', '--quiet', 'HEAD'])) return true;
+    return git(['cat-file', '-e', `${hash}^{commit}`]);
   }
 
   private startMemoryScan(): void {
@@ -415,12 +442,35 @@ export class EvolveService {
           kind: severe ? 'stuck' : 'slow_call',
           severe,
           title,
+          source: 'monitor',
           evidence: {
             at: this.now(),
             sessionId: call.sessionId,
             ...(call.jobId ? { jobId: call.jobId } : {}),
             calls: [pickCall(call)],
             note: `已运行 ${formatDuration(elapsed)}`,
+          },
+        });
+        return;
+      }
+      case 'timeout': {
+        const call = s.call;
+        if (isWaitTool(call.tool, call.summary)) return;
+        const target = targetOfCall(call);
+        if (!target) return;
+        const detail = clipTitlePart(call.summary);
+        this.issues.report({
+          target,
+          kind: 'timeout',
+          severe: false,
+          title: detail ? `调用超时 (${call.tool}): ${detail}` : `调用超时: ${call.tool}`,
+          source: 'monitor',
+          evidence: {
+            at: this.now(),
+            sessionId: call.sessionId,
+            ...(call.jobId ? { jobId: call.jobId } : {}),
+            calls: [pickCall(call)],
+            ...(call.error ? { note: call.error } : {}),
           },
         });
         return;
@@ -435,6 +485,7 @@ export class EvolveService {
           target,
           kind: 'repeat_cmd',
           severe: false,
+          source: 'monitor',
           title: detail ? `重复执行命令 (${ref.tool}): ${detail}` : `重复调用工具: ${ref.tool}`,
           evidence: {
             at: this.now(),
@@ -456,6 +507,7 @@ export class EvolveService {
           target,
           kind: 'retry_loop',
           severe: s.calls.length >= 3,
+          source: 'monitor',
           title: errPart ? `同类错误反复重试 (${ref.tool}): ${errPart}` : `反复失败重试: ${ref.tool}`,
           evidence: {
             at: this.now(),
@@ -468,11 +520,14 @@ export class EvolveService {
         return;
       }
       case 'redelegated': {
+        // 先前任务是内置子代理时归到它（多半是交付不合格才重派），否则归委派指引
+        const agentTarget = s.prevAgent ? `agent:${s.prevAgent}` : '';
         this.issues.report({
-          target: 'delegate:guidance',
+          target: agentTarget && isBuiltinTarget(agentTarget) ? agentTarget : 'delegate:guidance',
           kind: 'redelegated',
           severe: false,
           title: '短时间内重复委派相似任务',
+          source: 'monitor',
           evidence: {
             at: this.now(),
             sessionId: s.sessionId,

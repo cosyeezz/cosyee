@@ -49,20 +49,80 @@ afterEach(async () => {
 
 const triggers = () => pushed.filter((s) => s.trigger).map((s) => s.trigger);
 
-describe('IssueStore 记录与去重', () => {
-  it('同 key 累加次数，标题忽略大小写、数字、路径和空白差异', () => {
+describe('IssueStore 窗口计数', () => {
+  it('count / due 只看 windowDays 内的出现次数，严重问题过了窗口不再 due', () => {
+    const store = make({ config: () => ({ threshold: 3, archiveDays: 60, windowDays: 14 }) });
+    store.report(input());
+    store.report(input());
+    now += 15 * DAY;
+    store.report(input());
+    let t = store.summary().targets.find((x) => x.target === 'agent:research')!;
+    expect(t).toMatchObject({ count: 1, due: false });
+    expect(store.get(store.list()[0]!.id)!.hits).toHaveLength(3);
+    store.report(input());
+    store.report(input());
+    t = store.summary().targets.find((x) => x.target === 'agent:research')!;
+    expect(t).toMatchObject({ count: 3, due: true });
+
+    store.report(input({ title: '严重问题', severe: true, target: 'tool:delegate' }));
+    expect(store.summary().due).toContain('tool:delegate');
+    now += 15 * DAY;
+    expect(store.summary().due).not.toContain('tool:delegate');
+  });
+
+  it('hits 只保留最近 200 次；老数据没有 hits 时用 lastAt 补', async () => {
     const store = make();
-    const a = store.report(input({ title: 'Slow  grep in C:\\repo\\src took 400s', suggestion: '缩小范围' }));
+    let last;
+    for (let i = 0; i < 205; i++) last = store.report(input());
+    expect(last!.hits).toHaveLength(200);
+    expect(last!.count).toBe(205);
+    await store.flush();
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as { issues: Record<string, unknown>[] };
+    delete raw.issues[0]!.hits;
+    fs.writeFileSync(file, JSON.stringify(raw));
+    const reloaded = make();
+    expect(reloaded.list()[0]!.hits).toEqual([now]);
+  });
+
+  it('resolveMany / resolveWithCommit 只处理 open 和 watching；verifyCommit 失败时拒绝', () => {
+    const store = make({ verifyCommit: (h) => h.startsWith('abc') });
+    const a = store.report(input({ title: 'a' }));
+    const b = store.report(input({ title: 'b' }));
+    store.setStatus(b.id, 'ignored');
+    expect(store.resolveMany([a.id, b.id], 'chg1').map((i) => i.id)).toEqual([a.id]);
+    expect(store.get(b.id)!.status).toBe('ignored');
+    const c = store.report(input({ title: 'c' }));
+    expect(() => store.resolveWithCommit([c.id], 'def1234')).toThrow('找不到提交');
+    expect(store.resolveWithCommit([a.id, c.id], 'abc1234').map((i) => i.id)).toEqual([c.id]);
+  });
+
+  it('resolveCondition 把该对象下 open 的问题直接标为已解决', () => {
+    const store = make({ isBuiltinTarget: (t) => t === 'agent:research' || t === 'memory:ws1' });
+    const m = store.report(input({ target: 'memory:ws1', kind: 'other', title: '收件箱待整理' }));
+    const other = store.report(input());
+    expect(store.resolveCondition('memory:ws1').map((i) => i.id)).toEqual([m.id]);
+    expect(store.get(m.id)!.status).toBe('resolved');
+    expect(store.get(other.id)!.status).toBe('open');
+  });
+});
+
+describe('IssueStore 记录与去重', () => {
+  it('同 key 累加次数，标题忽略大小写、数字、目录和空白差异（保留文件名）', () => {
+    const store = make();
+    const a = store.report(input({ title: 'Slow  grep in C:\\repo\\src\\app.ts took 400s', suggestion: '缩小范围' }));
     now += 1000;
-    const b = store.report(input({ title: 'slow grep in /home/x/lib took 12s', severe: true }));
+    const b = store.report(input({ title: 'slow grep in /home/x/lib/app.ts took 12s', severe: true }));
     expect(b.id).toBe(a.id);
     expect(b).toMatchObject({ count: 2, severe: true, suggestion: '缩小范围', firstAt: a.firstAt, lastAt: now, status: 'open' });
     // 严重标记取或
-    expect(store.report(input({ title: 'slow grep in took s' })).severe).toBe(true);
+    expect(store.report(input({ title: 'slow grep in app.ts took s' })).severe).toBe(true);
 
-    store.report(input({ title: 'slow grep in took s', kind: 'stuck' }));
-    store.report(input({ title: 'slow grep in took s', target: 'tool:delegate' }));
+    store.report(input({ title: 'slow grep in app.ts took s', kind: 'stuck' }));
+    store.report(input({ title: 'slow grep in app.ts took s', target: 'tool:delegate' }));
     expect(store.list()).toHaveLength(3);
+    // 文件名不同的不合并
+    store.report(input({ title: 'slow grep in /home/x/lib/other.ts took 12s' }));
+    expect(store.list()).toHaveLength(4);
   });
 
   it('只有路径的标题不会并到一起', () => {
@@ -97,7 +157,7 @@ describe('IssueStore 记录与去重', () => {
     expect(store.report(input({ target: 'tool:delegate', kind: 'invalid_override' })).layer).toBe('schema');
     expect(store.report(input({ kind: 'invalid_override' })).layer).toBe('text');
     expect(store.report(input({ target: 'config:delegate' })).layer).toBe('config');
-    expect(store.report(input({ kind: 'orphan' })).layer).toBe('text');
+    expect(store.report(input({ kind: 'orphan' })).layer).toBe('code');
     expect(store.report(input({ target: 'skill:cosyee:browser', layer: 'script' })).layer).toBe('script');
     expect(store.report(input({ target: 'tool:delegate', title: '源码缺陷', layer: 'code' })).layer).toBe('code');
 
@@ -111,7 +171,7 @@ describe('IssueStore 记录与去重', () => {
     expect(kept.layer).toBe('code');
   });
 
-  it('已解决和已归档的再次出现时重开，已忽略的只累加', () => {
+  it('已解决和已归档的再次出现时重开并记 history，已忽略的只留证据', () => {
     const store = make();
     const { id } = store.report(input());
     store.resolveMany([id, 'missing'], 'chg1');
@@ -119,13 +179,16 @@ describe('IssueStore 记录与去重', () => {
     const reopened = store.report(input());
     expect(reopened).toMatchObject({ id, status: 'open', count: 2 });
     expect(reopened.changeId).toBeUndefined();
+    expect(reopened.history).toEqual([{ at: now, changeId: 'chg1', outcome: 'regressed' }]);
 
     store.setStatus(id, 'archived');
     expect(store.report(input())).toMatchObject({ status: 'open', count: 3 });
 
     store.setStatus(id, 'ignored');
     pushed.length = 0;
-    expect(store.report(input({ severe: true }))).toMatchObject({ status: 'ignored', count: 4 });
+    const ignored = store.report(input({ severe: true, evidence: { at: now, sessionId: 's9', note: 'late' } }));
+    expect(ignored).toMatchObject({ status: 'ignored', count: 3, severe: false });
+    expect(ignored.evidence.at(-1)?.note).toBe('late');
     expect(triggers()).toEqual([]);
     expect(store.summary().targets).toEqual([]);
   });
@@ -177,17 +240,30 @@ describe('IssueStore 记录与去重', () => {
 });
 
 describe('IssueStore 归档', () => {
-  it('超过期限只出现过 1 次的问题归档，出现多次的保留', () => {
+  it('最近一次出现超过期限的 open 问题归档（不论次数），期内又出现的保留', () => {
     const store = make();
-    const once = store.report(input({ title: 'once' }));
-    const twice = store.report(input({ title: 'twice' }));
-    store.report(input({ title: 'twice' }));
-    now += 30 * DAY;
+    const stale = store.report(input({ title: 'stale' }));
+    store.report(input({ title: 'stale' }));
+    const recent = store.report(input({ title: 'recent' }));
+    now += 20 * DAY;
+    store.report(input({ title: 'recent' }));
+    now += 10 * DAY;
     expect(store.archiveStale()).toBe(0);
     now += 1;
     expect(store.archiveStale()).toBe(1);
-    expect(store.get(once.id)!.status).toBe('archived');
-    expect(store.get(twice.id)!.status).toBe('open');
+    expect(store.get(stale.id)!.status).toBe('archived');
+    expect(store.get(recent.id)!.status).toBe('open');
+  });
+
+  it('对象已下线的问题直接归档', () => {
+    let builtin = true;
+    const store = make({ isBuiltinTarget: (t) => t === 'agent:research' || (builtin && t === 'agent:ui-build') });
+    const gone = store.report(input({ target: 'agent:ui-build' }));
+    const kept = store.report(input());
+    builtin = false;
+    expect(store.archiveStale()).toBe(1);
+    expect(store.get(gone.id)!.status).toBe('archived');
+    expect(store.get(kept.id)!.status).toBe('open');
   });
 
   it('report 时顺带归档，最多每小时一次', () => {
