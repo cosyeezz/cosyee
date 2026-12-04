@@ -6,6 +6,8 @@ import type { CollabDb, MailInRow, MailOutRow, MailType } from './db.js';
 
 export const MAIL_BACKOFF_MS: readonly number[] = [1_000, 2_000, 5_000, 15_000, 30_000, 60_000];
 export const MAIL_OLD_VERSION_ERROR = '对方版本过旧，不支持跨机信箱';
+/** 对端 400：信封校验不过，多半是对方版本不认识这类邮件（如 session.msg），重试也不会成功 */
+export const MAIL_REJECTED_ERROR = '对方拒收（HTTP 400），可能版本过旧，不支持这类消息';
 const DEFAULT_SEND_TIMEOUT_MS = 10_000;
 
 const VALID_MAIL_TYPES: ReadonlySet<string> = new Set<MailType>([
@@ -484,6 +486,9 @@ export class Mailbox {
       });
       if (res.status === 404) {
         return { kind: 'failed', error: MAIL_OLD_VERSION_ERROR };
+      }
+      if (res.status === 400) {
+        return { kind: 'failed', error: MAIL_REJECTED_ERROR };
       }
       if (res.ok) {
         return { kind: 'acked' };

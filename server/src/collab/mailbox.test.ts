@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CollabDb } from './db.js';
 import {
   MAIL_OLD_VERSION_ERROR,
+  MAIL_REJECTED_ERROR,
   Mailbox,
   parseMailEnvelope,
   verifyMailSource,
@@ -133,6 +134,29 @@ describe('Mailbox', () => {
 
     mb.stop();
     db.close();
+  });
+
+  it('marks mail permanently failed on HTTP 400 (peer rejects unknown mail type)', async () => {
+    const db = new CollabDb(':memory:');
+    const peerMap = new Map<string, CollabPeer>([
+      ['old-mac', { name: 'old-mac', agent: 'old-mac', url: 'http://100.64.0.9:7878', online: true }],
+    ]);
+    const peers = makePeersStub('win-a', peerMap);
+    const fetchMock = vi.fn(async () => new Response('bad', { status: 400 }));
+    const mb = new Mailbox({ db, peers, fetch: fetchMock as unknown as typeof fetch });
+    const failures: string[] = [];
+    mb.onDeliveryFailed((_mail, error) => {
+      failures.push(error);
+    });
+    mb.start();
+
+    const row = mb.enqueue('old-mac', 'session.msg', 'msg-400', 1, { text: 'hi' });
+    await waitUntil(() => failures.length === 1);
+
+    expect(failures).toEqual([MAIL_REJECTED_ERROR]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(db.getMailOut(row.id)?.failed_at).not.toBeNull();
+    mb.stop();
   });
 
   it('marks mail permanently failed on HTTP 404 and notifies onDeliveryFailed', async () => {
