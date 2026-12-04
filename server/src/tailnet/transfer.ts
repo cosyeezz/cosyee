@@ -276,6 +276,8 @@ export class TransferService {
         buf = buf.slice(i + 1);
         this.onReceiveLine(line, dir);
       }
+      // --loop 出错后 5 秒自己重试；重试成功只输出不带换行的 `waiting for file...`，据此清掉上次的错误
+      if (/^(?:waiting for file\.\.\.)+$/.test(buf.trim())) this.setReceiver('running', null);
       if (buf.length > 65536) buf = buf.slice(-4096);
     });
     child.stderr!.setEncoding('utf8');

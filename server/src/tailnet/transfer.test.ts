@@ -60,6 +60,12 @@ if (a[0] === 'file' && a[1] === 'cp') {
   process.stdin.on('end', () => { fs.writeFileSync(path.join(process.env.FAKE_TS_OUT, target + name), Buffer.concat(chunks)); process.exit(0); });
 } else if (a[0] === 'file' && a[1] === 'get') {
   const dir = a[a.length - 1];
+  if (process.env.FAKE_TS_GET_ERR) {
+    process.stdout.write('moved 0/0 files\\ngetting WaitingFiles: pipe not found\\n');
+    setTimeout(() => process.stdout.write('waiting for file...'), 300);
+    setInterval(() => {}, 1000);
+    return;
+  }
   fs.writeFileSync(path.join(dir, 'hello.txt'), 'hello');
   process.stdout.write('waiting for file...wrote hello.txt as ' + path.join(dir, 'hello.txt') + ' (5 bytes)\\nmoved 1/1 files\\nwaiting for file...');
   setInterval(() => {}, 1000);
@@ -123,6 +129,24 @@ describe('TransferService', () => {
     await svc.update({ autoReceive: false });
     expect(svc.state(true)).toMatchObject({ receiver: 'off', autoReceive: false });
     await expect(svc.update({ receiveDir: 'relative/dir' })).rejects.toThrow('绝对路径');
+  });
+
+  it.skipIf(process.platform === 'win32')('后台接收：--loop 出错后重试成功，状态回到接收中', async () => {
+    process.env.FAKE_TS_GET_ERR = '1';
+    try {
+      svc = make();
+      svc.start();
+      const wait = async (ok: () => boolean) => {
+        const deadline = Date.now() + 5000;
+        while (!ok() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+      };
+      await wait(() => svc!.state(true).receiver === 'error');
+      expect(svc.state(true)).toMatchObject({ receiver: 'error', receiverError: 'getting WaitingFiles: pipe not found' });
+      await wait(() => svc!.state(true).receiver === 'running');
+      expect(svc.state(true)).toMatchObject({ receiver: 'running', receiverError: null });
+    } finally {
+      delete process.env.FAKE_TS_GET_ERR;
+    }
   });
 
   it.skipIf(process.platform === 'win32')('HTTP：/api/transfer/send 把请求体流式转发，参数不合法返回 400', async () => {

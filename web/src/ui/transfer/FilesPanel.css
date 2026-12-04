@@ -17,9 +17,17 @@
 }
 
 .cz-ft-sec__title {
+  flex-shrink: 0;
+  white-space: nowrap;
   font-size: var(--fs-xs);
   font-weight: 600;
   color: var(--text-2);
+}
+
+/* 长报错（含不断行的管道路径）在标题旁换行，不把标题挤成竖排 */
+.cz-ft-sec__head > .cz-tn-hint {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 /* ───── 设备 ───── */
