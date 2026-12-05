@@ -353,7 +353,7 @@ describe('AccountMenu Kiro 集成', () => {
       kiro: { method: 'apiKey', proxy: 'ready', error: null, credential: 'quota', credentialReason: 'QuotaExceeded' },
     });
     routes = {
-      'GET /api/accounts': () => ({ body: { mode: 'switch', list: [acctEntry({}), kiroOk, kiroFail], login: null } satisfies AccountList }),
+      'GET /api/accounts': () => ({ body: { list: [acctEntry({}), kiroOk, kiroFail], login: null } satisfies AccountList }),
       'GET /api/usage?account=default': () => ({ body: { at: base, limits: [] } }),
       'GET /api/kiro/balance?account=k1': () => ({
         body: { subscription: 'Kiro Pro', used: 120, limit: 500, resetsAt: base + 2 * 3_600_000 } satisfies KiroBalance,
@@ -428,7 +428,7 @@ describe('AccountMenu Kiro 集成', () => {
       modelMap: { custom, autoUpdates: true, source: 'kiro' },
     });
     routes = {
-      'GET /api/accounts': () => ({ body: { mode: 'switch', list: [acctEntry({}), kiroAcc()], login: null } satisfies AccountList }),
+      'GET /api/accounts': () => ({ body: { list: [acctEntry({}), kiroAcc()], login: null } satisfies AccountList }),
       'GET /api/kiro': () => ({ body: kiroStatusOf() }),
       'GET /api/accounts/model-map?account=k1': () => ({ body: { source: { label: 'kiro.rs', autoUpdates: true }, models: ['claude-opus-5-5', 'claude-sonnet-5-5'] } }),
       'POST /api/accounts/model-map': (b) => {
@@ -470,7 +470,7 @@ describe('AccountMenu Kiro 集成', () => {
       modelMap: { custom, autoUpdates: false, source: 'codebuddy' },
     });
     routes = {
-      'GET /api/accounts': () => ({ body: { mode: 'switch', list: [acctEntry({}), cbAcc()], login: null } satisfies AccountList }),
+      'GET /api/accounts': () => ({ body: { list: [acctEntry({}), cbAcc()], login: null } satisfies AccountList }),
       'GET /api/kiro': () => ({ body: kiroStatusOf() }),
       'GET /api/accounts/model-map?account=cb1': () => ({ body: { source: { label: 'CodeBuddy 网关', autoUpdates: false }, models: ['glm-5.2', 'kimi-k2'] } }),
       'POST /api/accounts/model-map': (b) => {
@@ -512,7 +512,7 @@ describe('AccountMenu Kiro 集成', () => {
       service: { state: 'stopped', error: null, enabled: false, outdated: true, port: null, accounts: { total: 1, usable: 0 } },
     });
     routes = {
-      'GET /api/accounts': () => ({ body: { mode: 'switch', list: [acctEntry({}), kiroAcc], login: null } satisfies AccountList }),
+      'GET /api/accounts': () => ({ body: { list: [acctEntry({}), kiroAcc], login: null } satisfies AccountList }),
       'GET /api/usage?account=default': () => ({ body: { at: 1, limits: [] } }),
       'GET /api/kiro/balance?account=k1': () => ({ status: 500, body: { error: 'stopped' } }),
       'GET /api/kiro': () => ({ body: kiroStatusOf({ service: { enabled: false, outdated: 1 } }) }),
@@ -539,7 +539,7 @@ describe('AccountMenu Kiro 集成', () => {
       kiro: { method: 'builderId', proxy: 'stopped', error: null, credential: 'unknown' },
     });
     routes = {
-      'GET /api/accounts': () => ({ body: { mode: 'switch', list: [acctEntry({}), kiroAcc], login: null } satisfies AccountList }),
+      'GET /api/accounts': () => ({ body: { list: [acctEntry({}), kiroAcc], login: null } satisfies AccountList }),
       'GET /api/usage?account=default': () => ({ body: { at: 1, limits: [] } }),
       'GET /api/kiro/balance?account=k1': () => ({ status: 500, body: { error: 'stopped' } }),
       'GET /api/components': () => compsOf(notInstalled()),

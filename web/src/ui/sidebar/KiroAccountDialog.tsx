@@ -19,8 +19,8 @@ export interface KiroAccountDialogProps {
   onClose: () => void;
   /** 登录成功（列表需要刷新） */
   onDone: (accountId: string | null) => void;
-  /** 成功后点「切换到该账号」 */
-  onSwitch: (accountId: string) => void;
+  /** 成功后点「切换到该账号」；不传则没有这个按钮（账号绑定在会话上，不再有全局切换） */
+  onSwitch?: (accountId: string) => void;
   /** 添加时切换其它方式（Claude 账号登录 / API Key） */
   onChangeKind?: (kind: AddKind) => void;
   /** 顶部的「添加到」分组选择（添加新账号且未开始登录时显示） */
@@ -306,14 +306,16 @@ export function KiroAccountDialog({
   } else if (login?.status === 'done') {
     body = <p className="cz-acct-dlg__text">登录成功。</p>;
     const id = login.accountId;
-    buttons = relogin?.active || !id ? (
+    buttons = relogin?.active || !id || !onSwitch ? (
       <button type="button" className="cz-acct-dlg__btn cz-acct-dlg__btn--primary" onClick={() => close()}>完成</button>
     ) : (
       <>
         <button type="button" className="cz-acct-dlg__btn" onClick={() => close()}>完成</button>
-        <button type="button" className="cz-acct-dlg__btn cz-acct-dlg__btn--primary" onClick={() => close(() => onSwitch(id))}>
-          切换到该账号
-        </button>
+        {onSwitch && (
+          <button type="button" className="cz-acct-dlg__btn cz-acct-dlg__btn--primary" onClick={() => close(() => onSwitch(id))}>
+            切换到该账号
+          </button>
+        )}
       </>
     );
   } else if (login?.status === 'failed') {

@@ -301,12 +301,10 @@ export interface SessionFlags {
   delegateUsages?(id: string): Promise<DelegateUsageRecord[]>;
   /** 选中翻译产生的逐次用量（单会话 sidecar，已按 point.id 合并）；没有返回空数组 */
   translateUsageOf?(id: string): CachePoint[];
-  /** 会话实际使用的账号 id（两种模式均返回；未启用多账号时返回 null / 不提供） */
+  /** 会话实际使用的账号 id（未启用多账号时返回 null / 不提供） */
   accountOf?(id: string): string | null;
-  /** 会话单独指定的账号覆盖类型（pin / once / null） */
-  accountPinOf?(id: string): 'pin' | 'once' | null;
   /** 会话正在进行中的单会话账号切换摘要（无则返回 null） */
-  accountSwitchingOf?(id: string): { to: string; mode: 'once' | 'pin'; since: number } | null;
+  accountSwitchingOf?(id: string): { to: string; since: number } | null;
   /** 会话最近一次使用的配置（发送 / 切换时记下）；没有记录返回 null */
   configOf?(id: string): SessionConfig | null;
   /** 会话记下的回复关系（消息 id → 被回复的原文列表）；没有记录返回 {} */
@@ -411,14 +409,12 @@ export class Sessions {
     this.flags = flags;
   }
 
-  /** 账号、固定标记与进行中的单会话账号切换字段 */
-  private accountField(id: string): Pick<SessionSummary, 'account' | 'accountPin' | 'accountSwitching'> {
+  /** 账号与进行中的单会话账号切换字段 */
+  private accountField(id: string): Pick<SessionSummary, 'account' | 'accountSwitching'> {
     const a = this.flags?.accountOf?.(id);
-    const pin = this.flags?.accountPinOf?.(id);
     const switching = this.flags?.accountSwitchingOf?.(id);
     return {
       ...(a ? { account: a } : {}),
-      ...(pin !== undefined ? { accountPin: pin } : {}),
       ...(switching !== undefined ? { accountSwitching: switching } : {}),
     };
   }

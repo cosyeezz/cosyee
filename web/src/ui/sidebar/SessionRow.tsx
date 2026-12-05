@@ -28,7 +28,7 @@ export interface SessionRowProps {
 
 export const SessionRow = memo(function SessionRow({ session: s, active, now, workspaceLabel, onSelect, onTogglePin, onDelete, account, onLocate }: SessionRowProps) {
   const running = s.dot === 'running' || s.dot === 'waiting';
-  // 标题下方的小字：来源机器（跨机会话，列表与置顶区都显示）或工作空间（置顶区）· 账号名（并行模式，或会话单独指定了账号 / 正在切换时）
+  // 标题下方的小字：来源机器（跨机会话，列表与置顶区都显示）或工作空间（置顶区）· 账号名（会话所用账号，切换中显示目标）
   const localMachine = useLocalMachine(Boolean(s.peer));
   const place = s.peer ? `⇄ ${machineLabel(s.peer.machine, localMachine)}` : workspaceLabel;
   const sub = [place, rowAccountText(s, account)].filter(Boolean).join(' · ');
@@ -38,7 +38,6 @@ export const SessionRow = memo(function SessionRow({ session: s, active, now, wo
   const openMenu = (at?: { x: number; y: number }) => {
     card?.closeNow();
     setArmDelete(false);
-    account?.onOpen?.();
     setMenu({ at });
   };
   const card = useSessionCard();
@@ -50,15 +49,14 @@ export const SessionRow = memo(function SessionRow({ session: s, active, now, wo
     lastActiveAt: s.lastActiveAt,
     dot: s.dot,
     pinned: s.pinned,
-    // 卡片上的账号行同样只在并行模式或单独指定时显示，用显示名
-    account: s.account && account && (account.parallel || s.accountPin) ? account.labelOf(s.account) : null,
-    accountPin: account?.parallel ? null : s.accountPin ?? null,
+    // 卡片上的账号行一律显示会话所用账号，用显示名
+    account: account ? ((s.account ?? account.active) ? account.labelOf((s.account ?? account.active)!) : null) : null,
     config: s.config,
     lastModel: s.lastModel,
     plan: s.plan,
     persistent: s.persistent,
     workspaceLabel,
-  }), [s.id, s.cwd, s.title, s.lastActiveAt, s.dot, s.pinned, s.account, s.accountPin, account, s.config, s.lastModel, s.plan, s.persistent, workspaceLabel]);
+  }), [s.id, s.cwd, s.title, s.lastActiveAt, s.dot, s.pinned, s.account, account, s.config, s.lastModel, s.plan, s.persistent, workspaceLabel]);
   // 菜单开着时不弹悬浮卡，免得盖住菜单
   const cardProps = useSessionCardTarget(menu ? null : target);
 

@@ -72,12 +72,10 @@ export interface SessionSummary {
   dot: SessionDot;
   /** 置顶状态；null=未置顶 */
   pinned: PinKind | null;
-  /** 这个会话实际使用的账号 id：单独指定的账号 ?? 并行模式下绑定的账号 ?? 当前账号 */
+  /** 这个会话实际使用的账号 id：会话绑定的账号 ?? 新会话默认账号 */
   account?: string | null;
-  /** 会话单独指定了账号：pin = 固定（不随全局切换），once = 单次（全局账号一变就改回跟随全局） */
-  accountPin?: 'pin' | 'once' | null;
   /** 正在进行中的单会话账号切换（等待安全点或切换中）；无则为 null */
-  accountSwitching?: { to: string; mode: 'once' | 'pin'; since: number } | null;
+  accountSwitching?: { to: string; since: number } | null;
   /** 这个会话最近一次使用的配置（发送 / 切换模型时由服务端记下）；没有记录的旧会话不带 */
   config?: SessionConfig;
   /** 没有 config 记录时，从会话记录里最后一条 assistant 消息推断出的模型（原始 id，如 claude-sonnet-5-5-20260101；前端用 canonicalModel 归一） */
@@ -169,7 +167,7 @@ export interface SessionDetail {
   /** 最近一次请求的上下文占用（输入 + 缓存读写），token */
   contextTokens: number | null;
   /** 正在进行中的单会话账号切换（等待安全点或切换中）；无则为 null */
-  accountSwitching?: { to: string; mode: 'once' | 'pin'; since: number } | null;
+  accountSwitching?: { to: string; since: number } | null;
 }
 
 /** GET /api/sessions/:id/usage/by-account 的单段账号用量 */
@@ -179,7 +177,7 @@ export interface SessionAccountUsageSegment {
   to: number | null;
   tokens: number;
   cost: number;
-  switch?: { mode: 'once' | 'pin'; forced: boolean };
+  switch?: { forced: boolean };
 }
 
 /** GET /api/sessions/:id/usage/by-account 返回体 */
@@ -551,11 +549,7 @@ export interface DelegateModelList {
   at: number;
 }
 
-/** 多账号模式：switch = 同一时间只有一个账号生效（切换时停止所有会话）；parallel = 每个会话绑定自己的账号，多个账号同时生效 */
-export type AccountMode = 'switch' | 'parallel';
-
 export interface AccountList {
-  mode: AccountMode;
   list: AccountEntry[];
   /** 当前正在进行的登录（添加 / 重新登录账号），没有为 null */
   login: AccountLogin | null;
@@ -567,13 +561,11 @@ export interface AccountList {
   subagent?: SubagentAccounts;
   /** 类型分组（AccountEntry.apiTag）的共享模型映射；没配过的类型不在里面 */
   apiGroups?: Record<string, { models: ApiModelMap }>;
-  /** 主会话额度用尽时自动换同类型账号（API 账号按类型标签分组，订阅账号同组）；老服务端没有，视为开 */
-  autoSwitch?: boolean;
 }
 
 /**
  * 账号分主代理 / 子代理两部分：
- * - 主代理：上面的 list，切换模式 / 并行模式只对主代理生效。
+ * - 主代理：上面的 list；每个会话绑定自己的账号（新会话默认账号 = list 里 active 的那个）。
  * - 子代理：按类型各选一个账号，复用账号列表里已有的登录态，不单独登录；与主代理的模式、当前账号无关。
  *   原生子代理（Agent 工具）在主进程里运行，只能跟随主代理的账号，没有单独的选项。
  *   Claude 委派：从上面的 list 里选（claude.ai 登录 / API / Kiro 都行）。执行环境与主代理隔离：
@@ -1941,13 +1933,13 @@ export interface UsageInfo {
 // POST /api/deleted/purge   {ids}           → { purged: number; failed: number; error: string | null }   批量永久删除；
 //                                             每个 id 走单个 purge 的全部校验，单个失败不影响其它，error 为第一个失败的原因
 // GET  /api/git?cwd=                        → { branch: string | null }
-// GET  /api/account                         → Account | null   当前账号（并行模式下 = 新会话使用的账号）
+// GET  /api/account                         → Account | null   新会话默认使用的账号
 // GET  /api/accounts                        → AccountList   账号列表（默认账号 + 添加的账号）与进行中的登录
-// POST /api/accounts/switch {id, force?}    → { ok: true }   切换账号；有执行中的会话且没带 force 时返回 409 { error, running }。
-//                                             切换模式：成功后停止所有会话进程并广播 account.changed {reload: true}；
-//                                             并行模式：只改「新会话使用的账号」，不停止任何会话，广播 account.changed {reload: false}
-// POST /api/accounts/mode {mode, force?}    → { ok: true }   切换多账号模式。并行 → 切换时，其它账号还有执行中的会话且没带 force 返回 409 { error, running }；
-//                                             成功后停掉其它账号的进程并广播 account.changed {reload: true}
+// GET  /api/accounts/quota[?refresh=1]      → Record<账号 id, UsageInfo | null>   各账号额度窗口：订阅账号 = 订阅额度；Kiro = 「本月」一个窗口；
+//                                             CodeBuddy 主代理账号 = 「积分」窗口 + 未过期的按模型观测额度；普通 API 账号 / 未登录 = null；
+//                                             已过重置时间的窗口不返回；refresh=1 强制刷新（订阅账号 / Kiro balance / CodeBuddy refresh）
+// POST /api/sessions/:id/account {account, model?, effort?, run?, wait?, force?} → 200 { ok: true } | 202 { ok: true, pending: true }
+//                                             会话换绑账号；给 model 时必须在目标账号可用（400「该账号不支持模型 X」）；run:true 只在会话有停止记录且空闲时允许（否则 400）
 // POST /api/accounts/login {label?, accountId?} → AccountLogin   添加账号（或给已有账号重新登录）：后台运行 claude auth login，
 //                                             自动打开浏览器；同一时间只允许一个
 // GET  /api/accounts/login/:loginId         → AccountLogin
@@ -2727,8 +2719,7 @@ export type ServerMsg =
   | { t: 'sidebar.changed' }
   /** 服务排空状态（编译重启前）：active 时前端显示「即将重启」横幅；连接建立时补发一次当前状态 */
   | { t: 'drain.state'; state: DrainStateView }
-  /** 当前账号变了：前端整页重新加载，避免残留上一个账号的任何数据 */
-  /** 账号变了。reload = true：前端整页刷新（切换模式下切换账号）；false：只重取账号列表 / 会话列表 / 额度（并行模式） */
+  /** 账号变了。reload = true：前端整页刷新（已不再发出，保留兼容）；false：只重取账号列表 / 会话列表 / 额度 */
   | { t: 'account.changed'; reload: boolean }
   /** Antigravity 账号列表 / 当前账号 / 登录状态变了：前端重取列表，并丢掉缓存的委派模型列表 */
   | { t: 'agy.changed' }
@@ -2751,20 +2742,16 @@ export type ServerMsg =
   | { t: 'settings'; sessionId: string; applied: AppliedSettings }
   /** 会话的停止记录（见 StopInfo）。变化时广播；订阅时紧跟 status 发一次（没有记录发 null） */
   | { t: 'stop'; sessionId: string; info: StopInfo | null }
-  /** 会话级 / 全局账号切换状态（单会话推给订阅者，全局 sessionId='*' 推给所有连接） */
+  /** 会话级账号切换状态（推给订阅该会话的连接） */
   | {
       t: 'account-switch';
       sessionId: string;
       state: 'waiting' | 'done' | 'failed' | 'cancelled';
       from?: string | null;
       to?: string;
-      mode?: 'once' | 'pin';
       phase?: string;
-      waiting?: number;
       error?: string;
       forced?: boolean;
-      /** 额度用尽后由服务端自动换到同类型账号触发（前端文案显示「额度用尽，已自动切换到 X」） */
-      auto?: true;
     }
   /** 自我优化：有对象达到阈值 / 出现严重问题（新出现时推送一次），或问题清单变化（trigger 为空，前端静默刷新） */
   | { t: 'evolve'; summary: EvolveSummary }

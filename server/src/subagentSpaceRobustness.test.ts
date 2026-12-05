@@ -452,11 +452,10 @@ describe('3. 账号选择、主目录丢失与 Claude / Antigravity 互不干扰
     expect(a.accounts.subagentClaudeId()).toBe(work.id);
     expect(agy.activeId()).toBe('agy001');
 
-    // 切换 Claude 主账号到 work（与子代理同一账号），开启并行模式，再切回 default
-    await a.accounts.switchTo(work.id, false);
+    // 切换 Claude 主账号到 work（与子代理同一账号），再切回 default
+    a.accounts.setDefaultAccount(work.id);
     expect(a.accounts.prepareSubagent(work.id)?.id).toBe(work.id);
-    await a.accounts.setMode('parallel', false);
-    await a.accounts.switchTo(DEFAULT_ID, false);
+    a.accounts.setDefaultAccount(DEFAULT_ID);
 
     // Claude 子代理与 Agy 均不受影响
     expect(a.accounts.subagentClaudeId()).toBe(work.id);

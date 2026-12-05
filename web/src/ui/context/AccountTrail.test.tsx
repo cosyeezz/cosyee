@@ -34,7 +34,7 @@ describe('AccountTrail', () => {
   it('多段：按顺序列出账号显示名、时段与切换方式，最后一段标为当前', () => {
     mount([
       { account: 'a', from: new Date(2026, 11, 3, 13, 5).getTime(), to: new Date(2026, 11, 3, 14, 10).getTime(), tokens: 120_000, cost: 1.2 },
-      { account: 'b', from: new Date(2026, 11, 3, 14, 10).getTime(), to: null, tokens: 30_000, cost: 0.3, switch: { mode: 'once', forced: true } },
+      { account: 'b', from: new Date(2026, 11, 3, 14, 10).getTime(), to: null, tokens: 30_000, cost: 0.3, switch: { forced: true } },
     ]);
     // 默认收起：标题右侧显示摘要，点开才列出各段
     const head = host!.querySelector<HTMLButtonElement>('.cz-ctx__fold')!;
@@ -47,7 +47,7 @@ describe('AccountTrail', () => {
     expect(segs).toHaveLength(2);
     expect(segs[0]!.querySelector('.cz-atrail__name')!.textContent).toBe('个人 Max');
     expect(segs[0]!.textContent).toContain('13:05 – 14:10');
-    expect(segs[1]!.textContent).toContain('强制停止后切换 · 单次');
+    expect(segs[1]!.textContent).toContain('强制停止后切换');
     expect(segs[1]!.textContent).toContain('14:10 – 现在');
     expect(segs[1]!.classList.contains('is-current')).toBe(true);
   });

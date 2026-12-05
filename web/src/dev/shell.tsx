@@ -457,7 +457,7 @@ const devTools = [
 ];
 
 
-// 会话行账号演示（?acct=pin | once | switching | parallel）：把模拟数据里的账号名换成账号 id，行上才显示「团队 Pro · 固定」等
+// 会话行账号演示（?acct=switching）：把模拟数据里的账号名换成账号 id，行上显示账号名；switching 时 s1 显示「切换中 → 工作账号」
 const DEV_ACCT_Q = new URLSearchParams(location.search).get('acct');
 const DEV_ACCT_IDS: Record<string, string> = { 个人: 'a', 工作: 'b' };
 function withDevAcct(s: SessionSummary): SessionSummary {
@@ -465,8 +465,7 @@ function withDevAcct(s: SessionSummary): SessionSummary {
   return {
     ...s,
     account: DEV_ACCT_IDS[s.account],
-    accountPin: s.id === 's1' && (DEV_ACCT_Q === 'pin' || DEV_ACCT_Q === 'once') ? DEV_ACCT_Q : s.accountPin,
-    accountSwitching: s.id === 's1' && DEV_ACCT_Q === 'switching' ? { to: 'c', mode: 'once', since: Date.now() } : s.accountSwitching,
+    accountSwitching: s.id === 's1' && DEV_ACCT_Q === 'switching' ? { to: 'c', since: Date.now() } : s.accountSwitching,
   };
 }
 
@@ -571,32 +570,25 @@ export default function ShellDev() {
     selectWorkspace(ws.path);
   };
 
-  // 标题栏账号标记演示：?acct=pin | once | switching
+  // 标题栏账号按钮演示（常显，点击打开切换框）：?acct=switching 看「切换中 → 工作账号」
   const [devTerm, setDevTerm] = useState(false);
   const devAcctMode = new URLSearchParams(location.search).get('acct');
   const [devAcct, setDevAcct] = useState('b');
   const DEV_ACCTS: Record<string, string> = { a: '个人 Max', b: '团队 Pro', c: '工作账号', d: '备用' };
   const devAccount: HeaderAccountMark = {
     label: DEV_ACCTS[devAcct] ?? devAcct,
-    pin: devAcctMode === 'pin' ? 'pin' : devAcctMode === 'once' ? 'once' : null,
     switching: devAcctMode === 'switching' ? '工作账号' : null,
+    onOpen: () => setDevSwitch(''),
   };
   const devRowAccount = {
-    parallel: devAcctMode === 'parallel',
     active: devAcct,
     labelOf: (id: string) => DEV_ACCTS[id] ?? id,
-    options: [
-      { id: 'a', label: '个人 Max', remainPct: 3 },
-      { id: 'b', label: '团队 Pro', remainPct: 64 },
-      { id: 'c', label: '工作账号', remainPct: 90 },
-      { id: 'd', label: '备用', remainPct: null, disabled: true, note: '未登录' },
-    ],
-    onPick: (_s: SessionSummary, id: string) => setDevSwitch(id),
-    onUnpin: () => {},
+    onSwitch: (_s: SessionSummary) => setDevSwitch(''),
   };
-  // 切换确认框演示：?swdlg=1 | low | running（打开时预选「个人 Max」）；在菜单里选账号也会打开
+  // 切换确认框演示：?swdlg=1 | low | running | stopped（low 预选「个人 Max」，stopped 带「立即执行」）；
+  // 点标题栏账号按钮或会话行菜单「切换账号」也会打开（devSwitch 为空串 = 不预选）
   const devSwdlg = new URLSearchParams(location.search).get('swdlg');
-  const [devSwitch, setDevSwitch] = useState<string | null>(devSwdlg ? (devSwdlg === 'low' ? 'a' : 'c') : null);
+  const [devSwitch, setDevSwitch] = useState<string | null>(devSwdlg ? (devSwdlg === 'low' ? 'a' : '') : null);
   const devQuota = (used5h: number, usedWeek: number): UsageInfo => ({
     at: Date.now(),
     limits: [
@@ -687,21 +679,24 @@ export default function ShellDev() {
           account={devAccount}
         />
       }
-      main={<>{devSwitch && (
+      main={<>{devSwitch !== null && (
         <SwitchAccountDialog
           from={{ id: devAcct, label: devAccount.label }}
           targets={[
+            { id: 'b', label: '团队 Pro', quota: devQuota(42, 20) },
             { id: 'a', label: '个人 Max', quota: devQuota(97, 61) },
             { id: 'c', label: '工作账号', quota: devQuota(10, 34) },
             { id: 'e', label: 'API Key（按量）', quota: null },
             { id: 'd', label: '备用', disabled: true, note: '未登录' },
-          ].filter((t) => t.id !== devAcct)}
-          initial={devSwitch}
-          modeChoice
+          ].map((t) => ({ ...t, current: t.id === devAcct })).sort((x, y) => Number(y.current) - Number(x.current))}
+          initial={devSwitch || null}
           running={devSwdlg === 'running' || devSwdlg === 'low'}
+          stopped={devSwdlg === 'stopped'}
+          memory={{ c: { model: 'claude-sonnet-4-6', effort: 'high' } }}
+          defaults={{ model: 'claude-opus-4-8', effort: 'medium' }}
           contextTokens={128_400}
           recacheUsd={0.4815}
-          onConfirm={async (id) => { await new Promise((r) => setTimeout(r, 600)); setDevAcct(id); }}
+          onConfirm={async (r) => { await new Promise((ok) => setTimeout(ok, 600)); setDevAcct(r.account); }}
           onClose={() => setDevSwitch(null)}
         />
       )}

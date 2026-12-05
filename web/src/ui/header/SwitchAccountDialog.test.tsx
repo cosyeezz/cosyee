@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { UsageInfo } from '@cosyee/shared';
-import { SwitchAccountDialog, lowText, remainPct, type SwitchAccountDialogProps } from './SwitchAccountDialog';
+import { SwitchAccountDialog, defaultModelConfig, lowText, remainPct, type SwitchAccountDialogProps } from './SwitchAccountDialog';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -31,7 +31,6 @@ function mount(p: Partial<SwitchAccountDialogProps> = {}) {
       { id: 'c', label: '工作账号', quota: q(97) },
       { id: 'd', label: '备用', disabled: true, note: '未登录' },
     ],
-    modeChoice: true,
     running: false,
     onConfirm: vi.fn(),
     onClose: vi.fn(),
@@ -45,7 +44,25 @@ const radios = () => [...dlg().querySelectorAll<HTMLButtonElement>('.cz-swacct__
 const btn = (text: string) => [...dlg().querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === text)!;
 const click = async (el: Element) => act(async () => void el.dispatchEvent(new MouseEvent('click', { bubbles: true })));
 
+const MODELS = {
+  list: [
+    { value: 'm1', displayName: 'M1', efforts: ['low', 'medium', 'high'] },
+    { value: 'm2', displayName: 'M2', efforts: ['low', 'medium', 'high'] },
+    { value: 'm3', displayName: 'M3', efforts: ['low', 'medium', 'high'] },
+  ] as never,
+  map: null,
+};
+
 describe('remainPct', () => {
+  it('忽略已过重置时间的窗口', () => {
+    const now = 1_000_000;
+    const info: UsageInfo = { at: 0, limits: [
+      { kind: 'session', percent: 100, severity: 'critical', resetsAt: now - 1 },
+      { kind: 'weekly', percent: 30, severity: 'normal', resetsAt: now + 1 },
+    ] as never };
+    expect(remainPct(info, now)).toBe(70);
+    expect(remainPct({ at: 0, limits: [info.limits[0]!] }, now)).toBeNull();
+  });
   it('取用量最高的窗口；没有数据为 null', () => {
     expect(remainPct(q(36, 80))).toBe(20);
     expect(remainPct(null)).toBeNull();
@@ -82,30 +99,93 @@ describe('SwitchAccountDialog', () => {
     expect(lowText('cosyeex', { ...win, resetsAt: null }, 0, now)).toBe('cosyeex 的「5h」额度已用尽，切过去请求会被限制，要等额度重置。');
   });
 
-  it('切换模式：选「固定」后确认，回调目标与方式', async () => {
+  it('「仅切换」回调 run:false，stopped 时才多出「立即执行」并回调 run:true', async () => {
     const p = mount({ initial: 'c' });
-    const fixed = [...dlg().querySelectorAll<HTMLElement>('[role="radio"], button')].find((b) => b.textContent === '固定')!;
-    await click(fixed);
-    await click(btn('切换'));
-    expect(p.onConfirm).toHaveBeenCalledWith('c', 'pin');
+    expect(btn('立即执行')).toBeUndefined();
+    await click(btn('仅切换'));
+    expect(p.onConfirm).toHaveBeenCalledWith(expect.objectContaining({ account: 'c', run: false }));
+    act(() => root!.unmount());
+    host!.remove();
+    const p2 = mount({ initial: 'c', stopped: true });
+    await click(btn('立即执行'));
+    expect(p2.onConfirm).toHaveBeenCalledWith(expect.objectContaining({ account: 'c', run: true }));
   });
 
-  it('并行模式没有单次 / 固定，一律固定', async () => {
-    const p = mount({ modeChoice: false });
-    expect(dlg().textContent).not.toContain('单次');
-    await click(btn('切换'));
-    expect(p.onConfirm).toHaveBeenCalledWith('b', 'pin');
+  it('pickOnly：只有「选择」，没有模型下拉与「立即执行」', async () => {
+    const p = mount({ pickOnly: true, stopped: true, defaults: { model: 'm1', effort: 'high' }, models: { b: MODELS } });
+    expect(dlg().querySelector('select')).toBeNull();
+    expect(btn('立即执行')).toBeUndefined();
+    expect(btn('仅切换')).toBeUndefined();
+    await click(btn('选择'));
+    expect(p.onConfirm).toHaveBeenCalledWith(expect.objectContaining({ account: 'b' }));
   });
 
-  it('会话正在执行：说明会在安全点切换，按钮文案随之变化', () => {
-    mount({ running: true });
-    expect(dlg().textContent).toContain('会在下一个安全点');
-    expect(btn('在安全点切换')).toBeTruthy();
+  it('模型默认值：账号记忆 → 全局默认 → 列表第一项，确认时带上所选模型', async () => {
+    const sel = () => dlg().querySelector<HTMLSelectElement>('select')!;
+    mount({ models: { b: MODELS }, memory: { b: { model: 'm2', effort: 'low' } }, defaults: { model: 'm3', effort: 'high' } });
+    expect(sel().value).toBe('m2');
+    act(() => root!.unmount());
+    host!.remove();
+    mount({ models: { b: MODELS }, defaults: { model: 'm3', effort: 'high' } });
+    expect(sel().value).toBe('m3');
+    act(() => root!.unmount());
+    host!.remove();
+    const p = mount({ models: { b: MODELS }, defaults: { model: 'gone', effort: 'high' } });
+    expect(sel().value).toBe('m1');
+    await click(btn('仅切换'));
+    expect(p.onConfirm).toHaveBeenCalledWith(expect.objectContaining({ account: 'b', model: 'm1', run: false }));
+  });
+
+  it('defaultModelConfig：记忆的模型不在该账号列表里时落到全局默认，再落到第一项', () => {
+    const src = { list: MODELS.list, map: null };
+    expect(defaultModelConfig('b', { b: { model: 'zz', effort: 'low' } }, { model: 'm3', effort: 'high' }, src).model).toBe('m3');
+    expect(defaultModelConfig('b', undefined, { model: 'zz', effort: 'high' }, src).model).toBe('m1');
+  });
+
+  it('目标含会话当前账号：排第一带「当前」、默认选中；没改模型 / 思考程度时「仅切换」置灰，改了才可点；「立即执行」同账号重试', async () => {
+    const targets = [
+      { id: 'a', label: '个人 Max', quota: q(40), current: true },
+      { id: 'b', label: '团队 Pro', quota: q(36, 10) },
+    ];
+    const common = { targets, models: { a: MODELS, b: MODELS }, defaults: { model: 'm1', effort: 'high' as const } };
+    const p = mount({ ...common });
+    expect(radios()[0]!.textContent).toContain('当前');
+    expect(radios().map((r) => r.getAttribute('aria-checked'))).toEqual(['true', 'false']);
+    expect(btn('仅切换').disabled).toBe(true);
+    expect(dlg().textContent).not.toContain('重新写缓存');
+    // 改了模型：可点，回调当前账号 + 新模型
+    const sel = dlg().querySelector<HTMLSelectElement>('select')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(sel, 'm2');
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(btn('仅切换').disabled).toBe(false);
+    await click(btn('仅切换'));
+    expect(p.onConfirm).toHaveBeenCalledWith(expect.objectContaining({ account: 'a', model: 'm2', run: false }));
+    // 选别的账号后「仅切换」可点
+    act(() => root!.unmount());
+    host!.remove();
+    mount({ ...common });
+    await click(radios()[1]!);
+    expect(btn('仅切换').disabled).toBe(false);
+    // stopped：当前账号下「立即执行」可用（同账号重试），仅切换仍置灰
+    act(() => root!.unmount());
+    host!.remove();
+    const p2 = mount({ ...common, stopped: true });
+    expect(btn('仅切换').disabled).toBe(true);
+    expect(btn('立即执行').disabled).toBe(false);
+    await click(btn('立即执行'));
+    expect(p2.onConfirm).toHaveBeenCalledWith(expect.objectContaining({ account: 'a', run: true }));
+    // 有 suggest（initial）时默认选它
+    act(() => root!.unmount());
+    host!.remove();
+    mount({ ...common, initial: 'b' });
+    expect(radios().map((r) => r.getAttribute('aria-checked'))).toEqual(['false', 'true']);
   });
 
   it('确认失败：留在对话框里显示错误', async () => {
     mount({ onConfirm: vi.fn().mockRejectedValue(new Error('目标账号未登录')) });
-    await click(btn('切换'));
+    await click(btn('仅切换'));
     expect(dlg().textContent).toContain('目标账号未登录');
   });
 });

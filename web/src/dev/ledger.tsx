@@ -605,7 +605,6 @@ const SCENE_TARGETS: Record<Exclude<SceneId, 'manager' | OverviewScene>, LedgerT
 };
 
 const MOCK_ACCOUNTS: AccountList = {
-  mode: 'parallel',
   login: null,
   list: [
     { id: 'default', label: '', name: 'cosyeey', plan: 'Max', loggedIn: true, active: true, isDefault: true, subscribedAt: NOW - 18 * D, loginExpiresAt: NOW + 22 * D },
@@ -760,13 +759,11 @@ export default function LedgerDev() {
           kiroBalances={{ k1: { status: 'ok', info: { subscription: 'Kiro Pro', used: 184.5, limit: 500, resetsAt: NOW + 4 * D } } }}
           now={NOW}
           version={1}
-          switching={null}
           agySwitching={null}
           codexSwitching={null}
           covered={false}
           onClose={() => setMgrOpen(false)}
           onAdd={() => {}}
-          onSwitch={() => {}}
           onRelogin={() => {}}
           onEditApi={() => {}}
           onRename={async () => true}

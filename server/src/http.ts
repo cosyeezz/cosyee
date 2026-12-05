@@ -5,14 +5,15 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
-import { EXEC_CODE_LIMIT, ISSUE_LAYERS, SKILL_MODES, SUBAGENT_MODES, isAccountFamily, isDelegateAccountGroup, snippetShell, type Account, type CollabInfo, type CollabPeersResponse, type CollabSettings, type DelegateAccountGroup, type KiroTailnetAccess, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, isDelegateBackendId, type DelegateBackendId, type SubagentMode, type SubagentState, type LedgerBackend, type LedgerSummaryRange, type LedgerWindowKind, type SessionSummary, type SkillMode, type SpeechSettingsPatch, type SpeechTestOptions, type ToolProfilePatch, type ToolStats, type RecentCalls, type CompactStats, type PreviewInfo, type PriceTable, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings, type EvolveApplyInput, type EvolveReportInput, type IssueKind, type IssueLayer, type IssueStatus } from '@cosyee/shared';
+import { EXEC_CODE_LIMIT, ISSUE_LAYERS, SKILL_MODES, SUBAGENT_MODES, isAccountFamily, isDelegateAccountGroup, snippetShell, type Account, type CollabInfo, type CollabPeersResponse, type CollabSettings, type DelegateAccountGroup, type KiroTailnetAccess, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, isDelegateBackendId, type DelegateBackendId, type SubagentMode, type SubagentState, type LedgerBackend, type LedgerSummaryRange, type LedgerWindowKind, type SessionSummary, type SkillMode, type SpeechSettingsPatch, type SpeechTestOptions, type ToolProfilePatch, type ToolStats, type RecentCalls, type CompactStats, type PreviewInfo, type PriceTable, type CodeBuddyAccountEntry, type Effort, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings, type EvolveApplyInput, type EvolveReportInput, type IssueKind, type IssueLayer, type IssueStatus } from '@cosyee/shared';
 import type { AgyAccounts } from './accounts/agy.js';
 import type { CodeBuddyAccounts } from './accounts/codebuddy.js';
 import type { CheckinService } from './checkin/index.js';
 import type { DshAccounts } from './accounts/dsh.js';
 import type { CodexAccounts } from './accounts/codex.js';
 import type { PiAccounts } from './accounts/pi.js';
-import { type Accounts, RunningError } from './accounts/index.js';
+import type { Accounts } from './accounts/index.js';
+import { codebuddyUsage, dropExpiredWindows, kiroUsage } from './accounts/quotaWindows.js';
 import type { KiroService } from './kiro/index.js';
 import { forwardToKiro, kiroUpstreamPath, KIRO_TAILNET_PREFIX } from './kiro/forward.js';
 import { GATEWAY_PREFIX as CODEBUDDY_GATEWAY_PREFIX, type CodeBuddyGateway } from './codebuddy/gateway.js';
@@ -405,27 +406,44 @@ export function createHandler(deps: HttpDeps) {
     if (method === 'GET' && p === '/api/accounts') {
       return sendJson(res, 200, accounts.listAsync ? await accounts.listAsync() : accounts.list());
     }
-    if (method === 'POST' && p === '/api/accounts/switch') {
-      const body = await readJson(req);
-      if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
-      try {
-        await accounts.switchTo(body.id, body.force === true);
-      } catch (e) {
-        if (e instanceof RunningError) return sendJson(res, 409, { error: e.message, running: e.running });
-        throw e;
-      }
-      return sendJson(res, 200, { ok: true });
-    }
-    if (method === 'POST' && p === '/api/accounts/force-switch') {
-      return sendJson(res, 200, { forced: accounts.forceGlobalSwitch() });
-    }
     if (method === 'GET' && p === '/api/accounts/quota') {
+      // 各账号额度：订阅 = 订阅额度；Kiro = 「本月」；CodeBuddy 主代理账号 = 积分 + 观测额度；普通 API / 未登录 = null；已过重置时间的窗口不返回
+      const refresh = q.get('refresh') === '1';
+      const now = Date.now();
       const list = accounts.listAsync ? await accounts.listAsync() : accounts.list();
+      let cbById: Map<string, CodeBuddyAccountEntry> | null = null;
+      const cbEntry = (id: string): CodeBuddyAccountEntry | null => {
+        if (!cbById) {
+          cbById = new Map();
+          try {
+            for (const e of deps.codebuddyAccounts?.list({ refresh }).list ?? []) cbById.set(e.id, e);
+          } catch { /* 读不到就没有 CodeBuddy 额度 */ }
+        }
+        return cbById.get(id) ?? null;
+      };
       const entries = await Promise.all(
         list.list.map(async (a): Promise<[string, UsageInfo | null]> => {
-          if (a.api || a.kiro || !a.loggedIn || accounts.isApi(a.id)) return [a.id, null];
+          if (!a.loggedIn) return [a.id, null];
           try {
-            return [a.id, await deps.usage.get(false, null, a.id)];
+            if (a.kiro) {
+              const kiro = deps.kiro;
+              if (!kiro) return [a.id, null];
+              let bal = refresh ? null : kiro.cachedBalance(a.id);
+              if (!bal) {
+                try {
+                  bal = await kiro.balance(a.id);
+                } catch {
+                  bal = refresh ? kiro.cachedBalance(a.id) : null;
+                }
+              }
+              return [a.id, dropExpiredWindows(kiroUsage(bal, now), now)];
+            }
+            if (a.codebuddy) {
+              const e = cbEntry(a.codebuddy.accountId);
+              return [a.id, dropExpiredWindows(codebuddyUsage(e, now), now)];
+            }
+            if (a.api || accounts.isApi(a.id)) return [a.id, null];
+            return [a.id, dropExpiredWindows(await deps.usage.get(refresh, null, a.id), now)];
           } catch {
             return [a.id, null];
           }
@@ -478,22 +496,6 @@ export function createHandler(deps: HttpDeps) {
     }
     if (method === 'POST' && p === '/api/accounts/dedupe') {
       return sendJson(res, 200, await accounts.dedupe());
-    }
-    if (method === 'POST' && p === '/api/accounts/mode') {
-      const body = await readJson(req);
-      try {
-        await accounts.setMode(body.mode, body.force === true);
-      } catch (e) {
-        if (e instanceof RunningError) return sendJson(res, 409, { error: e.message, running: e.running });
-        throw e;
-      }
-      return sendJson(res, 200, { ok: true });
-    }
-    // 主会话额度用尽时自动换同类型账号的开关
-    if (method === 'POST' && p === '/api/accounts/auto-switch') {
-      const body = await readJson(req);
-      accounts.setAutoSwitch(body.enabled);
-      return sendJson(res, 200, { ok: true, enabled: accounts.autoSwitchEnabled() });
     }
     // 设置 Claude 委派子代理使用的账号（返回最新 AccountList，同时广播 account.changed {reload: false}）
     if (method === 'POST' && p === '/api/accounts/subagent') {
@@ -2212,13 +2214,8 @@ export function createHandler(deps: HttpDeps) {
       const account = body.account === null ? null : typeof body.account === 'string' && body.account ? body.account : undefined;
       if (account === undefined) throw new HttpError(400, 'account 不合法');
       const ctx = await deps.manager.setDraftAccount(id, body.cwd, account);
-      // 记住上次新会话选的账号（清掉选择 = 下次回落全局当前账号）
-      const last = account && (account === 'default' || ACCOUNT_ID_RE.test(account)) ? account : undefined;
-      if (deps.store.state.lastDraftAccount !== last) {
-        if (last) deps.store.state.lastDraftAccount = last;
-        else delete deps.store.state.lastDraftAccount;
-        deps.store.save();
-      }
+      // 记住上次新会话选的账号（清掉选择 = 下次回落新会话默认账号）
+      deps.store.setLastDraftAccount(account);
       return sendJson(res, 200, ctx);
     }
 
@@ -2228,8 +2225,24 @@ export function createHandler(deps: HttpDeps) {
       if (!deps.accounts) throw new HttpError(404, '未找到');
       const body = await readJson(req);
       if (typeof body.account !== 'string' || !body.account) throw new HttpError(400, '缺少 account');
-      if (body.mode !== 'once' && body.mode !== 'pin') throw new HttpError(400, 'mode 不合法');
       const force = body.force === true;
+      if (body.run !== undefined && typeof body.run !== 'boolean') throw new HttpError(400, 'run 不合法');
+      if (body.model !== undefined && (typeof body.model !== 'string' || !body.model)) throw new HttpError(400, 'model 不合法');
+      if (body.effort !== undefined && typeof body.effort !== 'string') throw new HttpError(400, 'effort 不合法');
+      if (body.model !== undefined || body.effort !== undefined) {
+        // 只给 effort 不给 model 时按会话当前模型校验强度（不允许空强度字符串）
+        try {
+          validateConfig({ model: body.model ?? 'sonnet', effort: body.effort ?? 'medium' });
+        } catch (e) {
+          throw new HttpError(400, e instanceof Error ? e.message : String(e));
+        }
+      }
+      const switchOpts = {
+        force,
+        ...(body.run === true ? { run: true } : {}),
+        ...(typeof body.model === 'string' ? { model: body.model } : {}),
+        ...(typeof body.effort === 'string' ? { effort: body.effort as Effort } : {}),
+      };
 
       const pending = deps.manager.pendingAccountSwitch(id);
       if (pending) {
@@ -2238,30 +2251,24 @@ export function createHandler(deps: HttpDeps) {
         return sendJson(res, 202, { ok: true, pending: true });
       }
 
-      const check = deps.accounts.validateTarget(body.account);
-      if (!check.ok) return sendJson(res, check.code, { error: check.error });
-
       const hasSession =
         deps.manager.listActiveSessions().some((s) => s.id === id) || (await deps.sessions.findCwd(id)) !== null;
       if (!hasSession) return sendJson(res, 404, { error: '会话不存在' });
 
+      // 同步校验（目标账号可用 / 模型在目标账号可用 / run 只在有停止记录且没在执行时允许），失败时不进入异步分支
+      const valid = deps.manager.validateAccountSwitch(id, body.account, switchOpts);
+      if (!valid.ok) return sendJson(res, valid.code, { error: valid.error });
+
       const curAccount = deps.manager.runnerAccount(id) ?? deps.accounts.resolve(id).id;
-      if (curAccount === body.account) {
-        const r = await deps.manager.switchSessionAccount(id, body.account, { mode: body.mode, force });
+      // 同账号（只改绑定 / 配置）或 wait: true（计划卡「换账号执行」要在切完后再批准）：等完成再返回
+      if (curAccount === body.account || body.wait === true) {
+        const r = await deps.manager.switchSessionAccount(id, body.account, switchOpts);
         if (!r.ok) return sendJson(res, r.code, { error: r.error });
         deps.manager.notifySidebar();
         return sendJson(res, 200, { ok: true });
       }
 
-      // wait: true 等切换完成再返回（计划卡「换账号执行」要在切完后再批准）
-      if (body.wait === true) {
-        const r = await deps.manager.switchSessionAccount(id, body.account, { mode: body.mode, force });
-        if (!r.ok) return sendJson(res, r.code, { error: r.error });
-        deps.manager.notifySidebar();
-        return sendJson(res, 200, { ok: true });
-      }
-
-      void deps.manager.switchSessionAccount(id, body.account, { mode: body.mode, force }).catch(() => {});
+      void deps.manager.switchSessionAccount(id, body.account, switchOpts).catch(() => {});
       return sendJson(res, 202, { ok: true, pending: true });
     }
 
@@ -2277,15 +2284,6 @@ export function createHandler(deps: HttpDeps) {
       if (!isSafe(id)) throw new HttpError(400, '会话 id 不合法');
       const forced = deps.manager.forceSessionSwitch(id);
       return sendJson(res, 200, { ok: true, forced });
-    }
-
-    if (method === 'POST' && (m = /^\/api\/sessions\/([^/]+)\/account\/unpin$/.exec(p))) {
-      const id = decodeURIComponent(m[1]!);
-      if (!isSafe(id)) throw new HttpError(400, '会话 id 不合法');
-      if (!deps.accounts) throw new HttpError(404, '未找到');
-      deps.accounts.clearPin(id);
-      deps.manager.notifySidebar();
-      return sendJson(res, 200, { ok: true });
     }
 
     if (method === 'GET' && p === '/api/pricing') return sendJson(res, 200, deps.pricing.table());
@@ -2430,12 +2428,7 @@ export function createHandler(deps: HttpDeps) {
       if (account !== undefined && account !== null && (typeof account !== 'string' || !(account === 'default' || ACCOUNT_ID_RE.test(account)))) {
         throw new HttpError(400, 'account 不合法');
       }
-      deps.store.state.defaults = c;
-      if (account) {
-        deps.store.state.accountConfigs ??= {};
-        deps.store.state.accountConfigs[account] = { model: c.model, effort: c.effort };
-      }
-      deps.store.save();
+      deps.store.rememberModelChoice(c, account || undefined);
       return sendJson(res, 200, { ok: true });
     }
 

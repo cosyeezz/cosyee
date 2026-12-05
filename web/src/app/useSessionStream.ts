@@ -33,15 +33,10 @@ export interface SessionView {
     state: 'waiting' | 'done' | 'failed' | 'cancelled';
     from?: string | null;
     to?: string;
-    mode?: 'once' | 'pin';
     phase?: string;
     error?: string;
     forced?: boolean;
-    /** 额度用尽后服务端自动换号触发 */
-    auto?: boolean;
   } | null;
-  /** 最近一次自动换号完成（额度用尽 → 同类型账号）：提示条显示「已自动切换到 X」，用户关闭或下次切换时清掉 */
-  autoSwitched?: { to: string; from?: string | null; key: number } | null;
   /** 本会话已发出的回复关系（回复消息 id → 原文列表） */
   replies: ReplyMap;
   /** 本会话保存的选中译文（原文所在轮 msgId → 译文列表） */
@@ -153,18 +148,14 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
         case 'account-switch':
           if (m.state === 'done' || m.state === 'cancelled') {
             cur.accountSwitch = null;
-            cur.autoSwitched = m.state === 'done' && m.auto && m.to ? { to: m.to, from: m.from ?? null, key: Date.now() } : null;
           } else {
-            if (m.state === 'waiting') cur.autoSwitched = null;
             cur.accountSwitch = {
               state: m.state,
               ...(m.from !== undefined ? { from: m.from } : {}),
               ...(m.to !== undefined ? { to: m.to } : {}),
-              ...(m.mode !== undefined ? { mode: m.mode } : {}),
               ...(m.phase !== undefined ? { phase: m.phase } : {}),
               ...(m.error !== undefined ? { error: m.error } : {}),
               ...(m.forced !== undefined ? { forced: m.forced } : {}),
-              ...(m.auto ? { auto: true } : {}),
             };
           }
           break;

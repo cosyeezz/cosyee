@@ -3,7 +3,7 @@
 // w = 侧栏宽度；dlg=api|edit|agy|kiro|codex|pi 直接打开对话框；agy/codex/pi=open|none|missing 控制分组状态；remote=1 模拟远程访问。
 import { useState } from 'react';
 import {
-  type AccountEntry, type AccountList, type AccountLogin, type AccountMode, type AgyAccountEntry, type AgyAccountList, type CodexAccountEntry, type CodexAccountList, type CodexLoginMethod, type ComponentList, type PiAccountEntry, type PiAccountList, type PiLoginMethod, type KiroBalance, type KiroStatus, type UsageInfo,
+  type AccountEntry, type AccountList, type AccountLogin, type AgyAccountEntry, type AgyAccountList, type CodexAccountEntry, type CodexAccountList, type CodexLoginMethod, type ComponentList, type PiAccountEntry, type PiAccountList, type PiLoginMethod, type KiroBalance, type KiroStatus, type UsageInfo,
 } from '@cosyee/shared';
 import '../styles/tokens.css';
 import '../styles/motion.css';
@@ -27,7 +27,6 @@ const remoteParam = params.get('remote') === '1';
 const H = 3_600_000;
 const D = 24 * H;
 const now = Date.now();
-let mode: AccountMode = 'parallel';
 const list: AccountEntry[] = [
   // 正常：订阅推算 + 登录有效期正常（超过 7 天）
   {
@@ -114,7 +113,6 @@ const a = api as unknown as Record<string, unknown>;
 // dup=N：模拟 N 个被隐藏的重复账号（清理入口）
 let dupCount = Number(params.get('dup') ?? 0);
 const buildAccountList = (): AccountList => ({
-  mode,
   list: list.map((e) => ({ ...e })),
   login: null,
   duplicates: dupCount,
@@ -126,8 +124,6 @@ a.dedupeAccounts = () => {
   return delay(r);
 };
 a.usage = (_f: boolean, _s: unknown, id: string) => delay(usage[id] ?? null, 300);
-a.setAccountMode = (m: AccountMode) => { mode = m; return delay({ ok: true }); };
-a.switchAccount = (id: string) => { for (const e of list) e.active = e.id === id; return delay({ ok: true }); };
 a.removeAccount = () => delay({ ok: true });
 a.setAccountDisabled = (_f: string, id: string, disabled: boolean) => { for (const e of list) if (e.id === id) e.disabled = disabled || undefined; return delay({ ok: true }); };
 a.saveApiAccount = () => delay({ ok: true, id: 'a2' });

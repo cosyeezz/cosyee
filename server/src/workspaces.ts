@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isLockedTool, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, DEFAULT_TRANSLATE_CONFIG, DEFAULT_VIDEO_SETTINGS, copyTranslateConfig, isTranslateLang, ACCOUNT_FAMILIES, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SUBAGENT_MODES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountFamily, type AccountMode, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type ModelAlias, type PeerOrigin, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentTypeOverrides, type ToolProfile, type TranslateConfig, type VideoSettings, type Workspace } from '@cosyee/shared';
+import { isLockedTool, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, DEFAULT_TRANSLATE_CONFIG, DEFAULT_VIDEO_SETTINGS, copyTranslateConfig, isTranslateLang, ACCOUNT_FAMILIES, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SUBAGENT_MODES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountFamily, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type ModelAlias, type PeerOrigin, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentTypeOverrides, type ToolProfile, type TranslateConfig, type VideoSettings, type Workspace } from '@cosyee/shared';
 import { sanitizeIdleCompact, type IdleCompactSettings } from '@cosyee/shared';
 import { readApiConfig } from './accounts/api-config.js';
 import { cosyeeHome, defaultCollabWorkspace, isSafeId, normalizeDir, pathKey } from './paths.js';
@@ -48,8 +48,6 @@ export interface PersistedState {
   seenSkills?: string[];
   /** 是否开启内置能力自我优化（默认 true；关闭后不再记录监控与问题，新会话不附带相关提示与工具） */
   evolveEnabled: boolean;
-  /** 主会话额度用尽时自动换到同类型分组内的另一个账号（默认开） */
-  autoSwitchAccount: boolean;
   /** 每个会话最近一次使用的配置（模型 / 思考强度 / ultracode）：发送与切换配置时写入，刷新页面后据此还原 */
   sessionConfigs: Record<string, SessionConfig>;
   /**
@@ -88,17 +86,13 @@ export interface PersistedState {
   sessionProfiles: Record<string, string>;
   /**
    * 额外账号（默认账号 = 基础配置目录，不在列表里）；active 为 null 表示默认账号。
-   * mode：switch = 切换模式（默认），parallel = 并行模式（只管主代理）。
-   * sessions：会话 id → 它最近一次发消息时用的账号 id（'default' 或添加的账号）；并行模式下会话按它启动进程。
+   * sessions：会话 id → 它绑定的账号 id（'default' 或添加的账号）；会话按它启动进程，没有绑定的会话用 active（新会话默认账号）。
    * subagent：子代理按类型选用的账号 id（claude 委派用，与主代理模式和当前账号无关；账号不存在时退回 'default'）。
    */
   accounts: {
     list: StoredAccount[];
     active: string | null;
-    mode: AccountMode;
     sessions: Record<string, string>;
-    /** 会话级账号覆盖：pin = 固定（不随全局切换），once = 单次（下次全局切换时清除） */
-    pins: Record<string, { account: string; kind: 'pin' | 'once' }>;
     /** @deprecated 旧版兜底字段，仅迁移读取，不再使用 */
     subagent?: { claude: string };
   };
@@ -634,7 +628,7 @@ function applySubagentPresetsV2(cfg: SubagentConfig): void {
 function emptyState(): PersistedState {
   const subagents = structuredClone(DEFAULT_SUBAGENTS);
   const profiles = ToolProfiles.migrate({ subagents, disabledTools: [], disabledAgents: [] });
-  return { workspaces: [], current: null, unread: {}, defaults: null, accountConfigs: {}, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveEnabled: true, autoSwitchAccount: true, sessionConfigs: {}, forks: {}, replies: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, mode: 'switch', sessions: {}, pins: {} }, delegateDefaultAccounts: {}, disabledAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, speech: { ...DEFAULT_SPEECH_SETTINGS, hotwords: [] }, translate: copyTranslateConfig(DEFAULT_TRANSLATE_CONFIG), delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {}, plans: {}, planOrigins: {}, sessionPeers: {}, collab: {} };
+  return { workspaces: [], current: null, unread: {}, defaults: null, accountConfigs: {}, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveEnabled: true, sessionConfigs: {}, forks: {}, replies: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, sessions: {} }, delegateDefaultAccounts: {}, disabledAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, speech: { ...DEFAULT_SPEECH_SETTINGS, hotwords: [] }, translate: copyTranslateConfig(DEFAULT_TRANSLATE_CONFIG), delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {}, plans: {}, planOrigins: {}, sessionPeers: {}, collab: {} };
 }
 
 function entries(v: unknown): [string, Record<string, unknown>][] {
@@ -697,7 +691,6 @@ function sanitize(raw: unknown): PersistedState {
   }
   // 旧状态里的 evolveSkills 字段不再使用，读到时直接忽略
   if (typeof o.evolveEnabled === 'boolean') s.evolveEnabled = o.evolveEnabled;
-  if (typeof o.autoSwitchAccount === 'boolean') s.autoSwitchAccount = o.autoSwitchAccount;
   if (o.sessionConfigs && typeof o.sessionConfigs === 'object' && !Array.isArray(o.sessionConfigs)) {
     for (const [sid, v] of Object.entries(o.sessionConfigs as Record<string, unknown>)) {
       const c = v as Record<string, unknown> | null;
@@ -786,22 +779,24 @@ function sanitize(raw: unknown): PersistedState {
       }
     }
     if (typeof acc.active === 'string' && s.accounts.list.some((x) => x.id === acc.active)) s.accounts.active = acc.active;
-    if (acc.mode === 'parallel') s.accounts.mode = 'parallel';
     if (acc.sessions && typeof acc.sessions === 'object' && !Array.isArray(acc.sessions)) {
       for (const [sid, v] of Object.entries(acc.sessions as Record<string, unknown>)) {
         if (!isSafeId(sid) || typeof v !== 'string') continue;
         if (v === 'default' || s.accounts.list.some((x) => x.id === v)) s.accounts.sessions[sid] = v;
       }
     }
+    // 旧版会话级覆盖 pins 迁移成会话绑定（幂等）：pin 覆盖 sessions[sid]；once 只在没有绑定时写入；之后 pins 与 mode 都丢弃
     if (acc.pins && typeof acc.pins === 'object' && !Array.isArray(acc.pins)) {
+      const onces: Array<[string, string]> = [];
       for (const [sid, v] of Object.entries(acc.pins as Record<string, unknown>)) {
         if (!isSafeId(sid) || !v || typeof v !== 'object' || Array.isArray(v)) continue;
         const p = v as Record<string, unknown>;
         if (typeof p.account !== 'string') continue;
         if (p.account !== 'default' && !s.accounts.list.some((x) => x.id === p.account)) continue;
-        if (p.kind !== 'pin' && p.kind !== 'once') continue;
-        s.accounts.pins[sid] = { account: p.account, kind: p.kind };
+        if (p.kind === 'pin') s.accounts.sessions[sid] = p.account;
+        else if (p.kind === 'once') onces.push([sid, p.account]);
       }
+      for (const [sid, account] of onces) if (!(sid in s.accounts.sessions)) s.accounts.sessions[sid] = account;
     }
   }
   s.delegateDefaultAccounts = sanitizeDelegateDefaultAccounts(o.delegateDefaultAccounts);
@@ -1281,6 +1276,29 @@ export class StateStore {
     if (this.data.delegateDefaultAccounts[group] !== accountId) return false;
     delete this.data.delegateDefaultAccounts[group];
     return true;
+  }
+
+  /**
+   * 记下一次模型选择：全局默认的 model / effort（保留 defaults 的其它字段）；传 account 时同时记为该账号的最后一次模型配置。
+   * /api/defaults 与新会话首条消息共用。
+   */
+  rememberModelChoice(config: Pick<SessionConfig, 'model' | 'effort'>, account?: string | null): void {
+    const c = { model: config.model, effort: config.effort };
+    this.data.defaults = { ...this.data.defaults, ...c };
+    if (account) {
+      this.data.accountConfigs ??= {};
+      this.data.accountConfigs[account] = { ...c };
+    }
+    this.save();
+  }
+
+  /** 记住上次新会话选的账号（空 / 不合法 = 清掉，下次回落新会话默认账号）；有变化才落盘 */
+  setLastDraftAccount(account: string | null | undefined): void {
+    const last = account && (account === 'default' || ACCOUNT_ID_RE.test(account)) ? account : undefined;
+    if (this.data.lastDraftAccount === last) return;
+    if (last) this.data.lastDraftAccount = last;
+    else delete this.data.lastDraftAccount;
+    this.save();
   }
 
   /** 账号是否被用户停用 */

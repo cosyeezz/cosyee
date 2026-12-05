@@ -8,7 +8,6 @@ import '../ui/layout/AppShell.css';
 import '../ui/sidebar/Sidebar.css';
 import './account-mock.css';
 import { Icon } from '../ui/icons/Icon';
-import { GooeyIndicator } from '../ui/motion/GooeyIndicator';
 import { ThemeSwitch } from '../ui/sidebar/ThemeSwitch';
 import { avatarColor, avatarInitial } from '../ui/sidebar/avatar';
 import { planChip } from '../ui/sidebar/AccountMenu';
@@ -62,27 +61,10 @@ function nearest(a: MockAccount): Nearest | null {
   }
   return null;
 }
-const MODES = [
-  { key: 'switch', label: '切换模式', tip: '同一时间只用一个账号，换账号时停止执行中的会话' },
-  { key: 'parallel', label: '并行模式', tip: '每个会话用自己的账号，多个账号可以同时运行；切换只影响新会话' },
-];
-
-/** 弹层：模式切换 + 已登录账号分组列表（每个账号一条最近额度）+ 管理账号入口 + 外观 */
+/** 弹层：已登录账号分组列表（每个账号一条最近额度）+ 管理账号入口 + 外观 */
 function Switcher({ onManage }: { onManage: () => void }) {
-  const [mode, setMode] = useState('parallel');
   return (
     <div className="mk-pop cz-sidebar__menu--up">
-      <div className="cz-sidebar__mode">
-        <div className="cz-sidebar__seg" role="radiogroup" aria-label="账号模式">
-          <GooeyIndicator activeKey={mode} selector=".cz-sidebar__seg-btn.is-on" />
-          {MODES.map((m) => (
-            <button key={m.key} type="button" role="radio" aria-checked={mode === m.key} title={m.tip}
-              className={`cz-sidebar__seg-btn${mode === m.key ? ' is-on' : ''}`} onClick={() => setMode(m.key)}>
-              {m.label}
-            </button>
-          ))}
-        </div>
-      </div>
       <div className="mk-list">
         {GROUPS.map((g) => {
           const rows = ACCOUNTS.filter((a) => a.kind === g.kind && usable(a));

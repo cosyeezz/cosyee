@@ -287,12 +287,11 @@ const KIRO_METHOD = {
 } as const;
 
 export function ClaudeCardBody({
-  a, quota, balance, parallel, now,
+  a, quota, balance, now,
 }: {
   a: AccountEntry;
   quota: QuotaState | undefined;
   balance: KiroBalanceState | undefined;
-  parallel: boolean;
   now: number;
 }) {
   const kind = claudeKind(a);
@@ -336,7 +335,7 @@ export function ClaudeCardBody({
       title={title}
       plan={kind === 'kiro' && planChip(a.plan)?.toLowerCase() === 'kiro' ? null : a.plan}
       active={a.active}
-      status={a.active ? (parallel ? '新会话使用' : '当前账号') : '可切换'}
+      status={a.active ? '新会话使用' : '可用'}
       quota={kind === 'claude' ? <AccountQuota state={quota ?? { status: 'loading' }} now={now} />
         : kind === 'kiro' ? <KiroQuotaView state={balance ?? { status: 'loading' }} now={now} /> : null}
       facts={facts}

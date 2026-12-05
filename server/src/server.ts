@@ -467,9 +467,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     peerMsgIdsOf: (id) => [...collabDb.listInTurnMsgIdsBySession(id), ...collabDb.listLocalTurnMsgIdsBySession(id)],
     delegateEntries: (id, toolUseId) => delegateRecord.read(id, toolUseId),
     delegateUsages: (id) => delegateRecord.listUsage(id),
-    // 两种模式都返回会话实际账号 id（pin ?? 并行绑定 ?? 当前全局账号）
+    // 会话实际账号 id（会话绑定的账号 ?? 新会话默认账号）
     accountOf: (id) => (accounts ? accounts.resolve(id).id : null),
-    accountPinOf: (id) => accounts?.pinOf(id)?.kind ?? null,
     accountSwitchingOf: (id) => manager.pendingAccountSwitch(id),
     planOf: (id) => {
       const list = store.state.plans[id];
@@ -929,17 +928,14 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       prepare: (id) => accounts?.prepare(id),
       syncFromSubagent: (id) => accounts?.syncSubagentBack(id, { silent: true }),
       bind: (sid, id) => accounts?.bind(sid, id),
+      boundAccount: (sid) => accounts?.boundAccount(sid) ?? null,
+      unbind: (sid) => accounts?.unbind(sid),
       isApi: (id) => accounts?.isApi(id) ?? false,
       isKiro: (id) => accounts?.isKiro(id) ?? false,
       validateTarget: (id) => accounts?.validateTarget(id) ?? { ok: false, code: 404, error: '账号不存在' },
-      mode: () => accounts?.mode() ?? 'switch',
-      setPin: (sid, id, kind) => accounts?.setPin(sid, id, kind),
-      clearPin: (sid) => accounts?.clearPin(sid),
-      pinOf: (sid) => accounts?.pinOf(sid) ?? null,
       activeId: () => accounts?.activeId() ?? DEFAULT_ID,
-      autoSwitchEnabled: () => accounts?.autoSwitchEnabled() ?? false,
-      autoSwitchMembers: (id) => accounts?.autoSwitchMembers(id) ?? [],
-      switchTo: (id, force) => accounts?.switchTo(id, force) ?? Promise.resolve(),
+      setDefaultAccount: (id) => accounts?.setDefaultAccount(id),
+      onProcessesIdle: (id) => accounts?.onProcessesIdle(id),
     },
     forks: {
       set: (sessionId, cwd, src) => {
@@ -1017,6 +1013,11 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       },
     },
     replies,
+    // 新会话首条消息：记下该账号的模型、全局默认模型、上次新会话账号（与 /api/defaults、draft-account 共用 StateStore 方法）
+    onNewSessionStart: (account, config) => {
+      store.rememberModelChoice(config, account);
+      store.setLastDraftAccount(account);
+    },
     suggestAccount: (exclude) => {
       if (!accounts) return null;
       const list = accounts.list().list;
@@ -1167,18 +1168,6 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     running: claudeRunning,
     processes: (id) => manager.processCount(id),
     stop: (match) => (match ? manager.stopAccounts(match, 5000) : manager.resetAll(5000)),
-    listSessions: () => manager.listActiveSessions(),
-    drainSession: (id, o) => manager.drainSession(id, o),
-    sessionPhase: (id) => manager.sessionPhase(id),
-    hasPendingPrompt: (id) => manager.hasPendingPrompt(id),
-    awaitRunnerExit: async (id, ms) => {
-      await manager.awaitRunnerExit(id, ms);
-      manager.clearSessionAccountCache(id);
-    },
-    cancelSessionDrain: (id, o) => manager.cancelSessionDrain(id, o),
-    resumeSession: (id, phase, reason, o) => manager.resumeSession(id, phase, reason, o),
-    onAccountSwitch: (ev) => manager.emitAccountSwitch(ev),
-    resumeStaggerMs: RESUME_STAGGER_MS,
     kiroState: (id, dir) => {
       const st = kiro?.accountState(id, dir) ?? { proxy: 'stopped' as const, error: null, credential: 'unknown' as const };
       if (!kirocliCli.installed()) return { ...st, kirocli: false, kirocliReason: KIROCLI_NOT_INSTALLED };

@@ -365,9 +365,8 @@ function PlanCard({ id, plan, planFilePath, stale, onReply, onHandoff, accountMe
           from={accountMenu.from}
           targets={accountMenu.targets}
           initial={picked}
-          modeChoice={false}
           running={false}
-          onConfirm={(t) => setPicked(t)}
+          onConfirm={(r) => setPicked(r.account)}
           onClose={() => setPickOpen(false)}
         />
       )}

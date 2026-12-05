@@ -1,23 +1,19 @@
 // 多账号：默认账号 = 基础配置目录（CLAUDE_CONFIG_DIR 或 ~/.claude）；添加的账号各有一个配置目录（~/.claude-accounts/<id>），
 // 共享项链接到基础目录（links.ts），MCP 配置三方同步（mcp-sync.ts），私有的只有登录凭据与账号状态。
-// 两种模式：
-//   切换模式（默认）：同一时间只有一个账号生效。切换 = 停掉所有 claude 进程 → 改当前账号 → 之后启动的进程都用它的配置目录。
-//   并行模式：每个会话绑定一个账号（发送时用的账号），进程按会话的账号启动，多个账号同时运行；
-//            「当前账号」只决定新会话用哪个账号，切换它不停任何进程。
+// 每个会话绑定一个账号（sessions[sid]，发送 / 换号时写入），进程按会话绑定的账号启动，多个账号同时运行；
+// 「当前账号」（active）只决定新会话（含绑定失效的会话）用哪个账号，设置它不停任何进程、不打断任何会话。
 // 列表只下发显示名 / 套餐 / 是否已登录，绝不下发邮箱、uuid、令牌。
 // 账号有两种来源：claude.ai 登录（claude auth login），或 API 账号（API Key + 可选的自定义 Base URL，见 api-config.ts）。
 import { type ChildProcess, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AccountDedupeResult, AccountEntry, AccountKiroInfo, AccountList, AccountLogin, AccountMode, AccountModelMapInfo, ApiAuthType, ApiModelListing, ApiModelMap, ModelMapOptions } from '@cosyee/shared';
+import type { AccountDedupeResult, AccountEntry, AccountKiroInfo, AccountList, AccountLogin, AccountModelMapInfo, ApiAuthType, ApiModelListing, ApiModelMap, ModelMapOptions } from '@cosyee/shared';
 import { nameFromOauth, planLabel, readClaudeJson, readClaudeJsonAsync } from '../account.js';
 import { claudeEnv, resolveClaude, spawnSpec } from '../claude/bin.js';
 import { accountsRoot, baseClaudeHome, claudeJsonPath, pathKey, setActiveConfigDir } from '../paths.js';
-import type { InflightPhase } from '../state.js';
 import { ACCOUNT_ID_RE, HttpError, effectiveDefaultAccount, type StateStore, type StoredAccount } from '../workspaces.js';
 import { type ApiConfig, type ApiGroupMaps, apiHost, apiInfo, effectiveApiTag, isLegacyKiro, normalizeApiKey, effectiveModels, normalizeApiTag, normalizeBaseUrl, normalizeModelMap, readApiConfig, readApiConfigAsync, readApiGroups, followsGroupModels, withEffectiveModels, writeApiConfig, writeApiGroups } from './api-config.js';
-import { type AutoSwitchAccountInfo, autoSwitchGroupMembers } from './autoSwitch.js';
 import { ensureLinks, removeLink, unlinkShared } from './links.js';
 import { fetchModelList } from './model-list.js';
 import type { ModelMapSource } from './model-map-source.js';
@@ -34,43 +30,8 @@ export const DEFAULT_ID = 'default';
 const LABEL_MAX = 40;
 const LOGIN_TIMEOUT_MS = 10 * 60_000;
 const OUTPUT_MAX = 16 * 1024;
-const GLOBAL_RESUME_STAGGER_MS = 1_000;
-
-export type GlobalSwitchDrainOutcome = 'idle' | 'waiting-user' | 'tool-boundary' | 'text-done' | 'forced';
-export type GlobalSwitchResumePhase = InflightPhase | 'deliver-only';
-
-export interface GlobalSwitchSession {
-  id: string;
-  accountId: string | null;
-  running: boolean;
-  cwd?: string;
-}
-
-export interface GlobalSwitchEvent {
-  sessionId: string;
-  state: 'waiting' | 'done' | 'failed' | 'cancelled';
-  from?: string | null;
-  to?: string;
-  mode?: 'once' | 'pin';
-  phase?: string;
-  error?: string;
-  forced?: boolean;
-  waiting?: number;
-}
-
-function mapResumePhase(outcome: GlobalSwitchDrainOutcome, runnerPhase?: InflightPhase | null): GlobalSwitchResumePhase {
-  switch (outcome) {
-    case 'idle':
-    case 'text-done':
-      return 'deliver-only';
-    case 'waiting-user':
-      return 'waiting-user';
-    case 'tool-boundary':
-      return 'tool-boundary';
-    case 'forced':
-      return runnerPhase === 'tool-running' ? 'tool-running' : 'generating';
-  }
-}
+/** 会话绑定账号的「文件层可用性」（目录在 + 已登录）缓存时长：会话列表每行都要解析一次账号，不能每次读凭据文件 */
+const USABLE_TTL_MS = 2_000;
 
 export interface AccountsDeps {
   store: StateStore;
@@ -80,27 +41,9 @@ export interface AccountsDeps {
   processes?(account: string): number;
   /** 停止 claude 进程（不传 match = 全部，并清空与账号相关的缓存） */
   stop(match?: (accountId: string | null) => boolean): Promise<void>;
-  /** 列出当前有存活进程的 Claude 主会话（供全局切换/切模式筛选受影响会话） */
-  listSessions?: () => GlobalSwitchSession[];
-  /** 排空单个主会话（安全点停下或 force 强停） */
-  drainSession?: (id: string, opts?: { timeoutMs?: number; force?: boolean; reason?: 'account' | 'restart' }) => Promise<GlobalSwitchDrainOutcome>;
-  /** 查询单个主会话当前阶段（用于 forced 排空映射续接阶段） */
-  sessionPhase?: (id: string) => InflightPhase | null;
-  /** 检查会话是否有待回应的 prompt（有则跳过续接） */
-  hasPendingPrompt?: (id: string) => boolean;
-  /** 等待旧 Runner 进程退出并清理会话级账号缓存 */
-  awaitRunnerExit?: (id: string, timeoutMs?: number) => Promise<void>;
-  /** 取消单会话排空标记 */
-  cancelSessionDrain?: (id: string, opts?: { release?: boolean }) => void;
-  /** 续接单个主会话 */
-  resumeSession?: (id: string, phase: GlobalSwitchResumePhase, reason: 'account', opts?: { cwd?: string }) => Promise<void>;
-  /** 账号切换状态通知（全局等待时发 { sessionId: '*', state: 'waiting', waiting: N }） */
-  onAccountSwitch?: (ev: GlobalSwitchEvent) => void;
-  /** 全局切换错峰续接间隔（毫秒，默认 1000） */
-  resumeStaggerMs?: number;
   /**
    * 账号有变化。reset：该账号的身份变了（重新登录 / 移除），重置它的账号信息与额度缓存；
-   * notify：通知前端，reload = 整页刷新（切换模式下换了账号），refresh = 重新拉取账号与会话列表。
+   * notify：通知前端，reload = 整页刷新，refresh = 重新拉取账号与会话列表。
    */
   onChanged(e: { reset?: string; notify?: 'reload' | 'refresh' }): void;
   /** 测试替换：启动登录进程 */
@@ -450,10 +393,6 @@ export class Accounts {
     return this.s.active ?? DEFAULT_ID;
   }
 
-  mode(): AccountMode {
-    return this.s.mode;
-  }
-
   /** Claude 委派子代理当前选用的默认账号 id（账号不在时退回 'default'） */
   subagentClaudeId(): string {
     const id = this.deps.store.state.delegateDefaultAccounts.claude;
@@ -467,8 +406,10 @@ export class Accounts {
     if (id !== undefined) {
       const c = this.loginCache.get(id);
       if (c) c.at = 0;
+      this.usableCache.delete(id);
     } else {
       for (const c of this.loginCache.values()) c.at = 0;
+      this.usableCache.clear();
     }
   }
 
@@ -517,64 +458,28 @@ export class Accounts {
   }
 
   /**
-   * 设置会话级账号覆盖：pin = 固定（不随全局切换），once = 单次（下次全局切换时清除）。
-   * 并行模式下 kind 一律归一为 'pin'。
-   */
-  setPin(sessionId: string, account: string, kind: 'pin' | 'once'): void {
-    if (!this.has(account)) return;
-    const effectiveKind: 'pin' | 'once' = this.s.mode === 'parallel' ? 'pin' : kind;
-    if (!this.s.pins) this.s.pins = {};
-    const cur = this.s.pins[sessionId];
-    if (cur && cur.account === account && cur.kind === effectiveKind) return;
-    this.s.pins[sessionId] = { account, kind: effectiveKind };
-    this.deps.store.save();
-  }
-
-  /** 清除单个会话的账号覆盖（改回跟随全局/默认逻辑） */
-  clearPin(sessionId: string): void {
-    if (!this.s.pins?.[sessionId]) return;
-    delete this.s.pins[sessionId];
-    this.deps.store.save();
-  }
-
-  /** 清除所有 kind === 'once' 的会话覆盖，返回被清掉的 sessionId 列表 */
-  clearOncePins(): string[] {
-    if (!this.s.pins) return [];
-    const cleared: string[] = [];
-    for (const [sid, pin] of Object.entries(this.s.pins)) {
-      if (pin.kind === 'once') {
-        delete this.s.pins[sid];
-        cleared.push(sid);
-      }
-    }
-    if (cleared.length > 0) this.deps.store.save();
-    return cleared;
-  }
-
-  /** 查询单个会话的账号覆盖（无则返回 null） */
-  pinOf(sessionId: string): { account: string; kind: 'pin' | 'once' } | null {
-    const p = this.s.pins?.[sessionId];
-    return p ? { account: p.account, kind: p.kind } : null;
-  }
-
-  /**
-   * 会话该用哪个账号：先查 pin（账号存在且可用则用之，不可用则忽略回落）；
-   * 否则并行模式下是会话绑定的账号（账号被移除了就用当前账号），切换模式下是当前账号。
+   * 会话该用哪个账号：会话绑定的账号（存在、目录在、未停用、已登录则用之）；否则回落到全局默认账号 active（新会话默认账号）。
+   * 停用每次实时查；目录 / 登录态要读文件，短时缓存（会话列表每行都会来解析一次）。
    */
   resolve(sessionId: string): { id: string; dir: string | null } {
-    const pin = this.s.pins?.[sessionId];
-    if (pin) {
-      const check = this.validateTarget(pin.account);
-      if (check.ok) return { id: pin.account, dir: check.dir };
-    }
-    if (this.s.mode === 'parallel') {
-      const bound = this.s.sessions[sessionId];
-      if (bound) {
-        const dir = this.dirFor(bound);
-        if (dir !== undefined && !this.deps.store.isAccountDisabled('claude', bound)) return { id: bound, dir };
-      }
+    const bound = this.s.sessions[sessionId];
+    if (bound && !this.deps.store.isAccountDisabled('claude', bound)) {
+      const dir = this.dirFor(bound);
+      if (dir !== undefined && this.fileUsable(bound, dir)) return { id: bound, dir };
     }
     return { id: this.activeId(), dir: this.activeDir() };
+  }
+
+  private usableCache = new Map<string, { ok: boolean; at: number }>();
+
+  /** 目录在 + 已登录（短时缓存） */
+  private fileUsable(id: string, dir: string | null): boolean {
+    const now = Date.now();
+    const c = this.usableCache.get(id);
+    if (c && now - c.at < USABLE_TTL_MS) return c.ok;
+    const ok = !(dir && !fs.existsSync(dir)) && localInfo(dir).loggedIn;
+    this.usableCache.set(id, { ok, at: now });
+    return ok;
   }
 
   /** 会话绑定的账号（不存在了返回 null） */
@@ -583,10 +488,17 @@ export class Accounts {
     return id && this.has(id) ? id : null;
   }
 
-  /** 记下会话最近一次用的账号（两种模式都记，换到并行模式后老会话沿用） */
+  /** 把会话绑定到账号：发送时记下实际用的账号，草稿选号 / 换号 / 计划交接也用它（账号不存在忽略） */
   bind(sessionId: string, accountId: string): void {
     if (this.s.sessions[sessionId] === accountId || !this.has(accountId)) return;
     this.s.sessions[sessionId] = accountId;
+    this.deps.store.save();
+  }
+
+  /** 去掉会话绑定（草稿清掉账号选择时用）：之后会话跟随新会话默认账号 */
+  unbind(sessionId: string): void {
+    if (!(sessionId in this.s.sessions)) return;
+    delete this.s.sessions[sessionId];
     this.deps.store.save();
   }
 
@@ -624,7 +536,12 @@ export class Accounts {
     }
     if (dirty) this.deps.store.save();
     setActiveConfigDir(dir);
-    this.prepare(this.activeId());
+    // 启动时所有账号都还没有进程：逐个补链接并同步 MCP（不只当前账号，并行运行的账号早就可能与主文件漂移）
+    for (const id of [DEFAULT_ID, ...this.s.list.map((a) => a.id)]) {
+      const d = this.dirFor(id);
+      if (d && !fs.existsSync(d)) continue; // 目录没了的账号别在 prepare 里把它重建出来
+      if ((this.deps.processes?.(id) ?? 0) === 0) this.prepare(id);
+    }
   }
 
   /**
@@ -710,12 +627,37 @@ export class Accounts {
     return this.list();
   }
 
-  /** 同步会写主文件：默认账号有进程在跑时（并行模式）跳过，避免与它的 CLI 写入冲突，下次再同步 */
+  /**
+   * 同步会写主文件：默认账号有进程在跑时跳过（避免与它的 CLI 写入冲突），记入 pendingSync，
+   * 等默认账号进程数归零时由 onProcessesIdle 补做。
+   */
   private sync(dir: string): void {
-    if ((this.deps.processes?.(DEFAULT_ID) ?? 0) > 0) return;
+    if ((this.deps.processes?.(DEFAULT_ID) ?? 0) > 0) {
+      this.pendingSync.add(dir);
+      return;
+    }
+    this.pendingSync.delete(dir);
     try {
       syncMcp(claudeJsonPath(null), claudeJsonPath(dir), path.join(dir, SNAPSHOT_FILE));
     } catch { /* 下次再同步 */ }
+  }
+
+  /** 因默认账号有进程而推迟的 MCP 同步（配置目录） */
+  private readonly pendingSync = new Set<string>();
+
+  /**
+   * 某个账号的 claude 进程数归零（runner 退出 / 空闲回收）时调用：
+   * 默认账号归零 → 补做被推迟的同步；其它账号归零 → 把它运行期间改过的 MCP 配置同步回主文件。
+   * 任何错误都吞掉。
+   */
+  onProcessesIdle(accountId: string): void {
+    if ((this.deps.processes?.(accountId) ?? 0) > 0) return;
+    if (accountId === DEFAULT_ID) {
+      for (const dir of [...this.pendingSync]) this.sync(dir);
+      return;
+    }
+    const a = this.find(accountId);
+    if (a && fs.existsSync(a.dir)) this.sync(a.dir);
   }
 
   /** 把所有账号按真实身份分为「列表保留项」与「去重隐藏项」；优先级 当前账号 > 默认账号 > 最早添加 */
@@ -895,12 +837,10 @@ export class Accounts {
       }
     }
     return {
-      mode: this.s.mode,
       list: kept,
       login: this.login ? { ...this.login.state } : null,
       ...(hiddenIds.length > 0 ? { duplicates: hiddenIds.length, duplicateKinds: byKind } : {}),
       ...(Object.keys(groups).length ? { apiGroups: groups } : {}),
-      autoSwitch: this.autoSwitchEnabled(),
       subagent: {
         claude: this.subagentClaudeId(),
         ...(this.subagentClaudeError ? { claudeError: this.subagentClaudeError } : {}),
@@ -924,162 +864,20 @@ export class Accounts {
     return run;
   }
 
-  private globalSwitchWaiting = new Set<string>();
-  private globalResumeTimers = new Set<NodeJS.Timeout>();
-
-  /** 强制停止全局切换中剩余仍在等待安全点的会话；返回被强制的会话数 */
-  forceGlobalSwitch(): number {
-    if (this.globalSwitchWaiting.size === 0 || !this.deps.drainSession) return 0;
-    const ids = [...this.globalSwitchWaiting];
-    for (const sid of ids) {
-      void this.deps.drainSession(sid, { force: true, reason: 'account' });
-    }
-    return ids.length;
-  }
-
-  /** 当前全局切换正在等待安全点的会话数 */
-  globalSwitchPending(): number {
-    return this.globalSwitchWaiting.size;
-  }
-
-  private async drainForGlobalSwitch(
-    filter: (s: GlobalSwitchSession) => boolean,
-    from: string | null,
-    to: string,
-    force: boolean,
-  ): Promise<Array<{ id: string; outcome: GlobalSwitchDrainOutcome; prevPhase: InflightPhase | null; hasPrompt: boolean; cwd?: string }>> {
-    if (!this.deps.listSessions || !this.deps.drainSession || !this.deps.awaitRunnerExit) return [];
-    const affected = this.deps.listSessions().filter((s) => this.s.pins?.[s.id]?.kind !== 'pin' && filter(s));
-    const runningSessions = affected.filter((s) => s.running);
-    const idleSessions = affected.filter((s) => !s.running);
-    const drained: Array<{ id: string; outcome: GlobalSwitchDrainOutcome; prevPhase: InflightPhase | null; hasPrompt: boolean; cwd?: string }> = [];
-
-    if (runningSessions.length > 0) {
-      for (const s of runningSessions) this.globalSwitchWaiting.add(s.id);
-      this.deps.onAccountSwitch?.({ sessionId: '*', state: 'waiting', from, to, waiting: this.globalSwitchWaiting.size });
-      try {
-        const results = await Promise.all(
-          runningSessions.map(async (s) => {
-            const outcome = await this.deps.drainSession!(s.id, { reason: 'account', force });
-            this.globalSwitchWaiting.delete(s.id);
-            const prevPhase = this.deps.sessionPhase?.(s.id) ?? null;
-            const hasPrompt = this.deps.hasPendingPrompt?.(s.id) ?? false;
-            return { id: s.id, outcome, prevPhase, hasPrompt, cwd: s.cwd };
-          }),
-        );
-        drained.push(...results);
-      } catch (e) {
-        for (const s of runningSessions) {
-          this.globalSwitchWaiting.delete(s.id);
-          this.deps.cancelSessionDrain?.(s.id, { release: true });
-        }
-        this.deps.onAccountSwitch?.({
-          sessionId: '*',
-          state: 'failed',
-          from,
-          to,
-          error: e instanceof Error ? e.message : String(e),
-        });
-        throw e;
-      }
-      await Promise.all(drained.map((d) => this.deps.awaitRunnerExit!(d.id, 5000)));
-    }
-    if (idleSessions.length > 0) {
-      await Promise.all(idleSessions.map((s) => this.deps.awaitRunnerExit!(s.id, 5000)));
-    }
-    return drained;
-  }
-
-  private scheduleGlobalResumes(
-    drained: Array<{ id: string; outcome: GlobalSwitchDrainOutcome; prevPhase: InflightPhase | null; hasPrompt: boolean; cwd?: string }>,
-  ): void {
-    if (drained.length === 0) return;
-    const staggerMs = this.deps.resumeStaggerMs ?? GLOBAL_RESUME_STAGGER_MS;
-    for (let i = 0; i < drained.length; i++) {
-      const d = drained[i]!;
-      const run = () => {
-        this.deps.cancelSessionDrain?.(d.id, { release: false });
-        const phase: GlobalSwitchResumePhase = d.hasPrompt ? 'waiting-user' : mapResumePhase(d.outcome, d.prevPhase);
-        void this.deps.resumeSession?.(d.id, phase, 'account', d.cwd ? { cwd: d.cwd } : undefined);
-      };
-      const delay = i * staggerMs;
-      if (delay <= 0) {
-        run();
-      } else {
-        const timer = setTimeout(() => {
-          this.globalResumeTimers.delete(timer);
-          run();
-        }, delay);
-        timer.unref?.();
-        this.globalResumeTimers.add(timer);
-      }
-    }
-  }
-
   /**
-   * 切换当前账号。切换模式下对未固定（非 pin）的执行中主会话走安全点排空（force=true 立即强停），
-   * 完成后切换当前账号、清除 once 覆盖并错峰续接；并行模式下只改新会话用的账号，不停任何进程。
+   * 设置新会话默认账号（active）：新会话与绑定失效的会话用它。不停任何进程、不打断任何会话、不整页刷新，
+   * 只写 active、更新当前配置目录并通知前端重新拉取账号列表。已经是默认账号时什么都不做。
    */
-  switchTo(id: string, force: boolean): Promise<void> {
-    return this.serial(() => this.doSwitch(id, force));
-  }
-
-  private async doSwitch(id: string, force: boolean): Promise<void> {
+  setDefaultAccount(id: string): void {
     const dir = this.dirOf(id);
     if (id === this.activeId()) return;
-    if (this.deps.store.isAccountDisabled('claude', id)) throw new HttpError(400, '该账号已停用，先启用再切换');
+    if (this.deps.store.isAccountDisabled('claude', id)) throw new HttpError(400, '该账号已停用，先启用再使用');
     if (dir && !fs.existsSync(dir)) throw new HttpError(410, '账号的配置目录不存在了，请移除后重新添加');
     if (!localInfo(dir).loggedIn) throw new HttpError(400, '该账号还没有登录');
-    const parallel = this.s.mode === 'parallel';
-    const oldActive = this.activeId();
-    if (!parallel) {
-      const drained = await this.drainForGlobalSwitch(() => true, oldActive, id, force);
-      // 旧账号期间改过的 MCP 配置写回主文件，再切到新账号并拉取
-      const old = this.activeDir();
-      if (old) this.sync(old);
-      this.s.active = id === DEFAULT_ID ? null : id;
-      this.clearOncePins();
-      this.deps.store.save();
-      setActiveConfigDir(dir);
-      this.prepare(id);
-      this.deps.onChanged({ notify: 'reload' });
-      this.scheduleGlobalResumes(drained);
-      if (drained.length > 0) {
-        this.deps.onAccountSwitch?.({ sessionId: '*', state: 'done', from: oldActive, to: id });
-      }
-      return;
-    }
     this.s.active = id === DEFAULT_ID ? null : id;
     this.deps.store.save();
     setActiveConfigDir(dir);
     this.deps.onChanged({ notify: 'refresh' });
-  }
-
-  /** 切换模式。并行 → 切换：其它账号未固定（非 pin）的执行中会话走安全点排空后切回当前账号并续接。 */
-  setMode(mode: unknown, force: boolean): Promise<void> {
-    if (mode !== 'switch' && mode !== 'parallel') return Promise.reject(new HttpError(400, 'mode 不合法'));
-    return this.serial(async () => {
-      if (mode === this.s.mode) return;
-      if (mode === 'parallel') {
-        this.s.mode = 'parallel';
-        this.deps.store.save();
-        this.deps.onChanged({ notify: 'refresh' });
-        return;
-      }
-      const active = this.activeId();
-      const drained = await this.drainForGlobalSwitch((s) => s.accountId !== active, null, active, force);
-      this.s.mode = 'switch';
-      this.clearOncePins();
-      this.deps.store.save();
-      // 其它账号这段时间改过的 MCP 配置写回主文件
-      for (const a of this.s.list) if (a.id !== active) this.sync(a.dir);
-      // 当前账号不变，轻量刷新即可，不整页刷新
-      this.deps.onChanged({ notify: 'refresh' });
-      this.scheduleGlobalResumes(drained);
-      if (drained.length > 0) {
-        this.deps.onAccountSwitch?.({ sessionId: '*', state: 'done', from: null, to: active });
-      }
-    });
   }
 
   setLabel(id: string, label: unknown): void {
@@ -1104,31 +902,6 @@ export class Accounts {
   apiTagOf(id: string): string | null {
     const cfg = readApiConfig(this.dirFor(id));
     return cfg ? effectiveApiTag(cfg) : null;
-  }
-
-  /** 主会话额度用尽时是否自动换同类型账号（默认开） */
-  autoSwitchEnabled(): boolean {
-    return this.deps.store.state.autoSwitchAccount !== false;
-  }
-
-  setAutoSwitch(enabled: unknown): void {
-    if (typeof enabled !== 'boolean') throw new HttpError(400, 'enabled 必须是布尔值');
-    if (this.deps.store.state.autoSwitchAccount === enabled) return;
-    this.deps.store.state.autoSwitchAccount = enabled;
-    this.deps.store.save();
-    this.deps.onChanged({ notify: 'refresh' });
-  }
-
-  /** 与 failedId 同类型分组（API 按类型标签，订阅账号同组；无类型的 API 账号不参与）且可用（已登录、未停用）的账号 id，不含自身 */
-  autoSwitchMembers(failedId: string): string[] {
-    const ids = [DEFAULT_ID, ...this.s.list.map((a) => a.id)];
-    const infos: AutoSwitchAccountInfo[] = ids.map((id) => ({
-      id,
-      api: this.isApi(id),
-      tag: this.apiTagOf(id),
-      usable: this.validateTarget(id).ok,
-    }));
-    return autoSwitchGroupMembers(failedId, infos);
   }
 
   /**
@@ -1487,7 +1260,7 @@ export class Accounts {
     if (id === DEFAULT_ID) throw new HttpError(400, '默认账号不能移除');
     const a = this.find(id);
     if (!a) throw new HttpError(404, '账号不存在');
-    if (id === this.activeId()) throw new HttpError(409, '不能移除当前账号，请先切换到其它账号');
+    if (id === this.activeId()) throw new HttpError(409, '不能移除当前账号（新会话默认账号），请先用其它账号开一个新会话');
     if (this.login && this.login.target === id && this.busy()) throw new HttpError(409, '该账号正在登录');
     const running = this.deps.running(id);
     if (running > 0) throw new HttpError(409, `该账号有 ${running} 个会话正在执行，请等它们结束后再移除`);
@@ -1497,9 +1270,8 @@ export class Accounts {
     this.removeDir(a.dir);
     this.s.list = this.s.list.filter((x) => x.id !== id);
     for (const [sid, acc] of Object.entries(this.s.sessions)) if (acc === id) delete this.s.sessions[sid];
-    if (this.s.pins) {
-      for (const [sid, pin] of Object.entries(this.s.pins)) if (pin.account === id) delete this.s.pins[sid];
-    }
+    this.usableCache.delete(id);
+    this.pendingSync.delete(a.dir);
     this.deps.store.clearAccountDisabled('claude', id);
     for (const g of ['claude', 'api', 'kiro', 'kirocli'] as const) {
       if (this.deps.store.clearDelegateDefaultAccount(g, id) && g === 'claude') {
@@ -1729,11 +1501,8 @@ export class Accounts {
     } catch { /* 留着也无害 */ }
   }
 
-  /** 服务关闭时：结束进行中的登录并清理全局切换续接定时器 */
+  /** 服务关闭时：结束进行中的登录 */
   dispose(): void {
-    for (const t of this.globalResumeTimers) clearTimeout(t);
-    this.globalResumeTimers.clear();
-    this.globalSwitchWaiting.clear();
     if (this.login && this.busy()) {
       if (this.login.proc) killTree(this.login.proc);
       this.finishLogin(this.login, null, '服务已关闭');
@@ -1741,7 +1510,7 @@ export class Accounts {
   }
 }
 
-/** 有执行中的会话、需要确认才能切换 */
+/** 有执行中的会话、需要确认才能操作（Kiro / 其它后端的账号接口仍在用） */
 export class RunningError extends HttpError {
   constructor(public running: number, message?: string) {
     super(409, message ?? `有 ${running} 个会话正在执行，切换账号会停止它们`);

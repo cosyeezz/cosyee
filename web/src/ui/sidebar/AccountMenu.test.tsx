@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, StrictMode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import type { AccountEntry, AccountList, AccountLogin, AccountMode, AgyAccountEntry, AgyAccountList, KiroStatus, SessionSummary } from '@cosyee/shared';
+import type { AccountEntry, AccountList, AccountLogin, AgyAccountEntry, AgyAccountList, KiroStatus, SessionSummary } from '@cosyee/shared';
 import { AccountMenu, accountPage, agySubtitle, agyTitle, apiMapNote, entrySubtitle, entryTitle, planChip } from './AccountMenu';
 import { SessionRow } from './SessionRow';
 
@@ -64,7 +64,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-const list = (l: AccountEntry[], mode: AccountMode = 'switch'): AccountList => ({ mode, list: l, login: null });
+const list = (l: AccountEntry[]): AccountList => ({ list: l, login: null });
 
 const openMenu = async () => {
   mount(<AccountMenu account={{ name: 'cosyeey', plan: 'Pro' }} />);
@@ -73,9 +73,9 @@ const openMenu = async () => {
 };
 /** 账号弹层 */
 const menu = () => document.querySelector<HTMLElement>('.cz-acct-menu');
-const picks = () => [...document.querySelectorAll<HTMLButtonElement>('button.cz-acct-pick')];
+const picks = () => [...document.querySelectorAll<HTMLElement>('.cz-acct-pick')].filter((r) => !r.closest('[aria-label="Antigravity"]'));
 const pickOf = (name: string) => picks().find((b) => b.querySelector('.cz-acct-pick__name b')?.textContent === name);
-const agyRows = () => [...(menu()?.querySelectorAll<HTMLElement>('.cz-acct-pick--readonly') ?? [])];
+const agyRows = () => [...(menu()?.querySelectorAll<HTMLElement>('[aria-label="Antigravity"] .cz-acct-pick') ?? [])];
 const agyRowOf = (name: string) => agyRows().find((r) => r.querySelector('.cz-acct-pick__name b')?.textContent === name);
 /** 管理账号面板 */
 const manager = () => document.querySelector<HTMLElement>('[role="dialog"][aria-label="管理账号"]');
@@ -249,7 +249,6 @@ describe('AccountMenu 弹层', () => {
     expect(bars[0].getAttribute('aria-valuenow')).toBe('32');
     // 读取失败不显示额度，也不影响切换
     expect(pickOf('Bob')!.querySelector('.cz-acctq-brief')).toBeNull();
-    expect(pickOf('Bob')!.disabled).toBe(false);
     // 没登录的账号不取额度，也不在弹层里
     // 打开时每个账号先读已保存的值，再强制查一次
     expect(calls.filter((c) => c.url.startsWith('/api/usage')).map((c) => c.url).sort()).toEqual([
@@ -286,33 +285,6 @@ describe('AccountMenu 弹层', () => {
     }
   });
 
-  it('有执行中的会话时提示，强制切换带 force 并刷新页面', async () => {
-    routes = {
-      'GET /api/accounts': () => ({ body: list([entry({}), entry({ id: 'a1', name: 'Bob', active: false, isDefault: false })]) }),
-      'POST /api/accounts/switch': (b) => ((b as { force?: boolean }).force
-        ? { body: { ok: true } }
-        : { status: 409, body: { error: '有会话正在执行', running: 2 } }),
-    };
-    await openMenu();
-    click(pickOf('Bob')!);
-    await flush();
-    expect(menu()!.textContent).toContain('有 2 个会话正在执行，切换到「Bob」会停止它们。');
-    expect(reload).not.toHaveBeenCalled();
-    click(button('强制切换')!);
-    await flush();
-    const sw = calls.filter((c) => c.url === '/api/accounts/switch');
-    expect(sw.map((c) => c.body)).toEqual([{ id: 'a1', force: false }, { id: 'a1', force: true }]);
-    expect(reload).toHaveBeenCalledTimes(1);
-  });
-
-  it('点当前账号只关闭弹层，不发切换请求', async () => {
-    routes = { 'GET /api/accounts': () => ({ body: list([entry({})]) }) };
-    await openMenu();
-    click(pickOf('cosyeey')!);
-    await flush();
-    expect(menu()).toBeNull();
-    expect(calls.some((c) => c.url === '/api/accounts/switch')).toBe(false);
-  });
 });
 
 describe('管理账号面板', () => {
@@ -341,7 +313,7 @@ describe('管理账号面板', () => {
 
     const bob = cardOf('Claude 订阅', 'Bob')!;
     expect(bob.querySelector('.cz-acct-card__sub')?.textContent).toBe('工作');
-    expect(btnIn(bob, '切换')).toBeDefined();
+    expect(btnIn(bob, '切换')).toBeUndefined(); // 全局切换已取消，账号只在会话里切
     expect(btnIn(bob, '改名')).toBeDefined();
     expect(bob.querySelector<HTMLButtonElement>('[aria-label="移除账号「Bob」"]')!.disabled).toBe(false);
 
@@ -442,23 +414,6 @@ describe('管理账号面板', () => {
     expect(document.querySelector('.cz-acct-dup')).toBeNull();
   });
 
-  it('卡片上切换遇到执行中的会话：提示放在面板里，强制切换后刷新页面', async () => {
-    routes = {
-      'GET /api/accounts': () => ({ body: list([entry({}), entry({ id: 'a1', name: 'Bob', active: false, isDefault: false })]) }),
-      'POST /api/accounts/switch': (b) => ((b as { force?: boolean }).force
-        ? { body: { ok: true } }
-        : { status: 409, body: { error: '有会话正在执行', running: 1 } }),
-    };
-    await openManager();
-    click(btnIn(cardOf('Claude 订阅', 'Bob'), '切换')!);
-    await flush();
-    expect(manager()!.querySelector('.cz-sidebar__acct-confirm')?.textContent).toContain('有 1 个会话正在执行');
-    click(btnIn(manager(), '强制切换')!);
-    await flush();
-    expect(calls.filter((c) => c.url === '/api/accounts/switch').map((c) => c.body)).toEqual([{ id: 'a1', force: false }, { id: 'a1', force: true }]);
-    expect(reload).toHaveBeenCalledTimes(1);
-  });
-
   it('没登录的账号点「重新登录」：带 accountId 发起登录，对话框叠在面板上', async () => {
     routes = {
       'GET /api/accounts': () => ({ body: list([entry({}), entry({ id: 'a1', label: '工作', name: null, loggedIn: false, active: false, isDefault: false })]) }),
@@ -507,7 +462,7 @@ describe('管理账号面板', () => {
       label: '', baseUrl: 'https://gw.example.com/', apiKey: 'sk-test-123456789', authType: 'authToken', models: null, tag: '',
     });
     expect(dlg()!.textContent).toContain('已添加');
-    expect(dlgBtn('切换到该账号')).toBeDefined();
+    expect(dlgBtn('切换到该账号')).toBeUndefined();
   });
 
   it('修改 API 账号：预填 Base URL，密钥留空不提交；保存后回到面板', async () => {
@@ -575,88 +530,13 @@ describe('管理账号面板', () => {
   });
 });
 
-describe('并行模式', () => {
-  it('弹层里选另一个账号：只换新会话用的账号，不刷新页面，关闭弹层', async () => {
-    routes = {
-      'GET /api/accounts': () => ({ body: list([entry({}), entry({ id: 'a1', name: 'Bob', active: false, isDefault: false })], 'parallel') }),
-      'POST /api/accounts/switch': () => ({ body: { ok: true } }),
-    };
-    await openMenu();
-    expect(menu()!.textContent).not.toContain('选择新会话使用的账号');
-    click(pickOf('Bob')!);
-    await flush();
-    expect(calls.find((c) => c.url === '/api/accounts/switch')?.body).toEqual({ id: 'a1', force: false });
-    expect(reload).not.toHaveBeenCalled();
-    expect(menu()).toBeNull();
-  });
-
-  it('管理面板里切换：不刷新页面，面板保持打开', async () => {
-    routes = {
-      'GET /api/accounts': () => ({ body: list([entry({}), entry({ id: 'a1', name: 'Bob', active: false, isDefault: false })], 'parallel') }),
-      'POST /api/accounts/switch': () => ({ body: { ok: true } }),
-    };
-    await openManager();
-    click(btnIn(cardOf('Claude 订阅', 'Bob'), '切换')!);
-    await flush();
-    expect(calls.find((c) => c.url === '/api/accounts/switch')?.body).toEqual({ id: 'a1', force: false });
-    expect(reload).not.toHaveBeenCalled();
-    expect(manager()).not.toBeNull();
-  });
-
-  const seg = (label: string) =>
-    [...document.querySelectorAll('[role="radio"]')].find((b) => b.textContent === label) as HTMLButtonElement;
-
-  it('模式切换在弹层顶部、第一个账号上方，说明放在悬停提示里；默认切换模式，选并行模式不刷新页面', async () => {
-    let mode: AccountMode = 'switch';
-    routes = {
-      'GET /api/accounts': () => ({ body: list([entry({})], mode) }),
-      'POST /api/accounts/mode': (b) => { mode = (b as { mode: AccountMode }).mode; return { body: { ok: true } }; },
-    };
-    await openMenu();
-    expect(document.querySelector('[role="switch"]')).toBeNull();
-    const group = menu()!.querySelector('[role="radiogroup"]')!;
-    expect(group.compareDocumentPosition(menu()!.querySelector('.cz-acct-pick')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(seg('切换模式').getAttribute('aria-checked')).toBe('true');
-    expect(seg('并行模式').getAttribute('aria-checked')).toBe('false');
-    expect(seg('并行模式').title).not.toBe('');
-    click(seg('切换模式'));
-    await flush();
-    expect(calls.some((c) => c.url === '/api/accounts/mode')).toBe(false);
-    click(seg('并行模式'));
-    await flush();
-    expect(calls.find((c) => c.url === '/api/accounts/mode')?.body).toEqual({ mode: 'parallel', force: false });
-    expect(seg('并行模式').getAttribute('aria-checked')).toBe('true');
-    expect(reload).not.toHaveBeenCalled();
-  });
-
-  it('关闭并行模式时其它账号有执行中的会话：提示，强制切换带 force，不刷新页面、重读账号列表', async () => {
-    routes = {
-      'GET /api/accounts': () => ({ body: list([entry({})], 'parallel') }),
-      'POST /api/accounts/mode': (b) => ((b as { force?: boolean }).force
-        ? { body: { ok: true } }
-        : { status: 409, body: { error: '其它账号有 1 个会话正在执行', running: 1 } }),
-    };
-    await openMenu();
-    click(seg('切换模式'));
-    await flush();
-    expect(document.body.textContent).toContain('其它账号有 1 个会话正在执行');
-    expect(reload).not.toHaveBeenCalled();
-    const lists = () => calls.filter((c) => c.method === 'GET' && c.url === '/api/accounts').length;
-    const before = lists();
-    click(button('强制切换')!);
-    await flush();
-    const ms = calls.filter((c) => c.url === '/api/accounts/mode');
-    expect(ms.map((c) => c.body)).toEqual([{ mode: 'switch', force: false }, { mode: 'switch', force: true }]);
-    expect(reload).not.toHaveBeenCalled();
-    expect(lists()).toBeGreaterThan(before);
-  });
-
+describe('会话行账号', () => {
   it('会话行：有账号名时显示在标题下方（置顶区与工作空间名用 · 连接）', () => {
     const s = {
       id: 's1', cwd: 'F:/p', title: '修 bug', lastActiveAt: Date.now(), pinned: null, dot: null, account: '工作',
     } as unknown as SessionSummary;
     const noop = () => {};
-    const account = { parallel: true, active: '工作', options: [], labelOf: (id: string) => id, onPick: noop, onUnpin: noop };
+    const account = { active: '工作', labelOf: (id: string) => id, onSwitch: noop };
     mount(<SessionRow session={s} active={false} now={Date.now()} workspaceLabel="p" onSelect={noop} onTogglePin={noop} onDelete={noop} account={account} />);
     const row = document.querySelector('.cz-sidebar__row')!;
     expect(row.classList.contains('has-sub')).toBe(true);
@@ -1274,11 +1154,10 @@ describe('账号弹层分组与边界', () => {
     id: 'g1', label: '', email: 'agy@example.com', plan: 'Google AI Pro', loggedIn: true, active: true, isDefault: false, running: 0, ...over,
   });
 
-  it('无分页，按「Claude 订阅 / API / Kiro → 分隔线 → Antigravity」顺序展示；点 Claude 账号切换主账号', async () => {
+  it('无分页，按「Claude 订阅 / API / Kiro → 分隔线 → Antigravity」顺序展示；账号行只读，点 Claude 账号不切换', async () => {
     routes = {
       'GET /api/accounts': () => ({ body: mixedList() }),
       'GET /api/agy-accounts': () => ({ body: { installed: true, list: [agyItem({})], login: null } satisfies AgyAccountList }),
-      'POST /api/accounts/switch': () => ({ body: { ok: true } }),
     };
     await openMenu();
     expect(menu()!.querySelector('[role="tablist"]')).toBeNull();
@@ -1292,11 +1171,11 @@ describe('账号弹层分组与边界', () => {
     expect(agySec.previousElementSibling?.classList.contains('cz-sidebar__menu-sep')).toBe(true);
     expect(agySec.querySelector('.cz-acct-pick-grp')?.textContent).toContain('仅展示');
 
-    // 点击 Claude 账号切换主账号
+    // 账号行只读：点击不发任何切换请求
     click(pickOf('Bob')!);
     await flush();
-    expect(calls.find((c) => c.url === '/api/accounts/switch')?.body).toEqual({ id: 'a1', force: false });
-    expect(reload).toHaveBeenCalledTimes(1);
+    expect(calls.some((c) => c.url.includes('switch'))).toBe(false);
+    expect(reload).not.toHaveBeenCalled();
   });
 
   it('Antigravity 行支持悬停详情卡，点击不触发任何切换', async () => {
@@ -1325,22 +1204,6 @@ describe('账号弹层分组与边界', () => {
     } finally {
       vi.useRealTimers();
     }
-  });
-
-  it('模式切换支持键盘方向键和 roving tabindex', async () => {
-    let mode: AccountMode = 'switch';
-    routes = {
-      'GET /api/accounts': () => ({ body: list([entry({})], mode) }),
-      'POST /api/accounts/mode': (b) => { mode = (b as { mode: AccountMode }).mode; return { body: { ok: true } }; },
-    };
-    await openMenu();
-    const modeGroup = menu()!.querySelector<HTMLElement>('[role="radiogroup"][aria-label="账号模式"]')!;
-    const modeBtns = [...modeGroup.querySelectorAll<HTMLButtonElement>('[role="radio"]')];
-    expect(modeBtns[0].tabIndex).toBe(0);
-    expect(modeBtns[1].tabIndex).toBe(-1);
-    press(modeGroup, 'ArrowRight');
-    await flush();
-    expect(calls.find((c) => c.url === '/api/accounts/mode')?.body).toEqual({ mode: 'parallel', force: false });
   });
 
   it('请求失败后 version 递增重读成功会清除旧错误', async () => {
@@ -1504,7 +1367,7 @@ describe('账号停用', () => {
 
     // 停用 Carol
     const carol = cardOf('Claude 订阅', 'Carol')!;
-    expect(btnIn(carol, '切换')).toBeDefined();
+    expect(btnIn(carol, '切换')).toBeUndefined();
     click(btnIn(carol, '停用')!);
     await flush();
     expect(calls.find((c) => c.url === '/api/account-disabled')?.body).toEqual({ family: 'claude', id: 'a5', disabled: true });

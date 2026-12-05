@@ -270,7 +270,6 @@ describe('AccountMenu & AccountManager · Pi 分组', () => {
   beforeEach(() => {
     localStorage.clear();
     const accounts: AccountList = {
-      mode: 'parallel',
       list: [{ id: 'default', label: '', name: 'cosyeey', plan: 'Pro', loggedIn: true, active: true, isDefault: true }],
       login: null,
     };

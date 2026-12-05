@@ -80,7 +80,7 @@ export function buildAccountUsageSegments(
       to: null,
       tokens: 0,
       cost: 0,
-      switch: { mode: sw.mode, forced: sw.forced },
+      switch: { forced: sw.forced },
     });
   };
 

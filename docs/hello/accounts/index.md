@@ -1,6 +1,7 @@
-- 会话换账号：行菜单子面板、计划审批卡选账号、切换接口与安全点流程、新会话底栏账号与按账号记忆模型（accountConfigs、lastDraftAccount） → session-switch.md
-- 账户菜单：白屏防护（ErrorBoundary、懒加载重试）、额度判空与先显示已保存值 → account-menu.md
-- 账号停用：disabledAccounts 存储、/api/account-disabled、候选池与 validateTarget 闸门 → disable.md
-- 模型映射：通用的 API 账号模型映射编辑，ModelMapSource 来源抽象（Kiro、CodeBuddy 主账号）、/api/accounts/model-map、modelsCustom、ModelMapDialog、同类型组映射（cosyee-api-groups.json、effectiveModels、group-model-map） → model-map.md
-- API 账号统一：类型标签 tag（wb / kiro 推断默认）、apiTag、/api/accounts/api-tag、apiTagOf 供主会话同类型换号、托管字段不可改、API 分区合并与分组 → api-accounts.md
-- 主会话额度用尽自动换号：同类型分组（API 按 tag、订阅同组）、maybeAutoSwitchAccount、autoSwitchAccount 开关、/api/accounts/auto-switch、防循环与 auto 事件提示 → auto-switch.md
+- 会话绑定账号、换号接口、新会话默认账号 → session-switch.md
+- 额度接口、自动换号已移除 → quota.md
+- MCP 同步补漏 → mcp-sync.md
+- 账户菜单白屏防护、额度判空 → account-menu.md
+- 账号停用 → disable.md
+- 模型映射、组映射 → model-map.md
+- API 账号类型标签 → api-accounts.md

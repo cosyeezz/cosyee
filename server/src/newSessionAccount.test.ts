@@ -16,11 +16,23 @@ describe('新会话首条消息指定执行账号', () => {
   afterEach(() => { fs.rmSync(dir, { recursive: true, force: true }); });
 
   function setup(validate: (acc: string) => any, withAccounts = true) {
-    const pinned: [string, string, string][] = [];
+    const pinned: [string, string][] = [];
+    const defaults: string[] = [];
+    const started: [string, unknown][] = [];
+    const bound = new Map<string, string>();
     const m = new Manager({
       dots: new DotState(new StateStore(path.join(dir, 'state.json'))),
+      onNewSessionStart: (acc: string, cfg: unknown) => started.push([acc, cfg]),
       ...(withAccounts
-        ? { accounts: { validateTarget: validate, setPin: (id: string, acc: string, kind: string) => pinned.push([id, acc, kind]) } as any }
+        ? {
+            accounts: {
+              validateTarget: validate,
+              bind: (id: string, acc: string) => { pinned.push([id, acc]); bound.set(id, acc); },
+              // 绑定优先，否则回落默认账号 acc1
+              resolve: (id: string) => ({ id: bound.get(id) ?? 'acc1', dir: null }),
+              setDefaultAccount: (acc: string) => { defaults.push(acc); },
+            } as any,
+          }
         : {}),
     } as any);
     const sent: any[] = [];
@@ -29,25 +41,25 @@ describe('新会话首条消息指定执行账号', () => {
     const client = { send: (msg: ServerMsg) => got.push(msg) } as any;
     const send = (extra: Record<string, unknown>) =>
       m.handle(client, { t: 'send', sessionId: SID, cwd: dir, text: '你好', config: CONFIG, ...extra } as any);
-    return { m, pinned, sent, got, send };
+    return { m, pinned, defaults, started, sent, got, send };
   }
 
-  it('isNew 带账号：先固定再发送', () => {
+  it('isNew 带账号：先绑定再发送', () => {
     const { pinned, sent, send } = setup(() => ({ ok: true, dir: '/acc2' }));
     send({ isNew: true, account: 'acc2' });
-    expect(pinned).toEqual([[SID, 'acc2', 'pin']]);
+    expect(pinned).toEqual([[SID, 'acc2']]);
     expect(sent).toHaveLength(1);
   });
 
-  it('草稿已有探测进程时照样固定（投递前按账号不符重建进程）', () => {
+  it('草稿已有探测进程时照样绑定（投递前按账号不符重建进程）', () => {
     const { pinned, sent, send, m } = setup(() => ({ ok: true, dir: '/acc2' }));
     (m as any).runners.set(SID, { sessionId: SID, accountId: 'acc1', status: 'idle' });
     send({ isNew: true, account: 'acc2' });
-    expect(pinned).toEqual([[SID, 'acc2', 'pin']]);
+    expect(pinned).toEqual([[SID, 'acc2']]);
     expect(sent).toHaveLength(1);
   });
 
-  it('账号无效：报错，不固定也不发送', () => {
+  it('账号无效：报错，不绑定也不发送', () => {
     const { pinned, sent, got, send } = setup(() => ({ ok: false, code: 400, error: '该账号还没有登录' }));
     send({ isNew: true, account: 'acc2' });
     expect(pinned).toHaveLength(0);
@@ -67,5 +79,76 @@ describe('新会话首条消息指定执行账号', () => {
     send({ isNew: true, account: 'acc2' });
     expect(sent).toHaveLength(0);
     expect(got.some((x) => x.t === 'error')).toBe(true);
+  });
+
+  it('isNew 带账号：setDefaultAccount 以绑定账号调用，onNewSessionStart 收到 (账号, 对齐后配置)', () => {
+    const { defaults, started, send } = setup(() => ({ ok: true, dir: '/acc2' }));
+    send({ isNew: true, account: 'acc2' });
+    expect(defaults).toEqual(['acc2']);
+    expect(started).toEqual([['acc2', CONFIG]]);
+  });
+
+  it('isNew 不带账号：按 resolve 出的实际账号（默认 acc1）同样记录', () => {
+    const { defaults, pinned, started, send } = setup(() => ({ ok: true, dir: null }));
+    send({ isNew: true });
+    expect(pinned).toHaveLength(0);
+    expect(defaults).toEqual(['acc1']);
+    expect(started).toEqual([['acc1', CONFIG]]);
+  });
+
+  it('非 isNew 消息不触发 setDefaultAccount / onNewSessionStart', () => {
+    const { defaults, started, sent, send } = setup(() => ({ ok: true, dir: null }));
+    send({ isNew: false });
+    expect(sent).toHaveLength(1);
+    expect(defaults).toHaveLength(0);
+    expect(started).toHaveLength(0);
+  });
+
+  it('setDefaultAccount 抛错被吞掉，仍记录模型并发送', () => {
+    const { m, started, sent, send } = setup(() => ({ ok: true, dir: null }));
+    (m as any).accounts.setDefaultAccount = () => { throw new Error('该账号已停用'); };
+    send({ isNew: true });
+    expect(started).toEqual([['acc1', CONFIG]]);
+    expect(sent).toHaveLength(1);
+  });
+});
+
+describe('StateStore：新会话模型 / 账号记忆', () => {
+  let dir: string;
+  beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-newacct-store-')); });
+  afterEach(() => { fs.rmSync(dir, { recursive: true, force: true }); });
+
+  it('rememberModelChoice：写 defaults.model/effort 保留其它字段，并写 accountConfigs[account]', async () => {
+    const file = path.join(dir, 'state.json');
+    const store = new StateStore(file);
+    const s = store.state as any;
+    s.defaults = { ...s.defaults, permissionMode: 'plan', model: 'sonnet', effort: 'low' };
+    store.rememberModelChoice({ model: 'opus', effort: 'high' } as any, 'acc2');
+    expect(s.defaults).toMatchObject({ model: 'opus', effort: 'high', permissionMode: 'plan' });
+    expect(s.accountConfigs.acc2).toEqual({ model: 'opus', effort: 'high' });
+    // 不带账号只改 defaults
+    store.rememberModelChoice({ model: 'haiku', effort: 'low' } as any);
+    expect(s.defaults).toMatchObject({ model: 'haiku', effort: 'low', permissionMode: 'plan' });
+    expect(s.accountConfigs.acc2).toEqual({ model: 'opus', effort: 'high' });
+    await store.idle();
+    const re = new StateStore(file).state as any;
+    expect(re.defaults).toEqual({ model: 'haiku', effort: 'low' }); // 加载时 defaults 只保留 model / effort
+    expect(re.accountConfigs.acc2).toEqual({ model: 'opus', effort: 'high' });
+  });
+
+  it('setLastDraftAccount：写入、不合法 / 空清除', async () => {
+    const file = path.join(dir, 'state.json');
+    const store = new StateStore(file);
+    const s = store.state as any;
+    store.setLastDraftAccount('acc2');
+    expect(s.lastDraftAccount).toBe('acc2');
+    store.setLastDraftAccount('bad id!');
+    expect(s.lastDraftAccount).toBeUndefined();
+    store.setLastDraftAccount('default');
+    expect(s.lastDraftAccount).toBe('default');
+    store.setLastDraftAccount(null);
+    expect(s.lastDraftAccount).toBeUndefined();
+    await store.idle();
+    expect((new StateStore(file).state as any).lastDraftAccount).toBeUndefined();
   });
 });

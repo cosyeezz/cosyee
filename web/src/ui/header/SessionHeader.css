@@ -194,11 +194,15 @@
   align-items: center;
   gap: 5px;
   color: var(--text-2);
+  font: inherit;
+  font-size: var(--fs-xs);
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
 }
+.cz-header__acct:hover { background: var(--bg-hover); }
+.cz-header__acct:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 .cz-header__acct > .icon { flex: none; color: var(--text-3); }
 .cz-header__acct-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cz-header__acct-kind { flex: none; color: var(--text-3); }
-.cz-header__acct-kind::before { content: "·"; margin-right: 5px; }
 .cz-header__acct.is-switching { color: var(--accent); }
 .cz-header__acct-short { display: none; }
 .cz-header__acct-dot { flex: none; animation: cz-header-breathe 1.6s var(--ease) infinite; }
@@ -235,6 +239,5 @@
 
 /* 窄屏：标题优先，账号标记只留图标和「固定 / 单次」 */
 .cz-shell--narrow .cz-header__acct > .cz-header__acct-text { display: none; }
-.cz-shell--narrow .cz-header__acct-kind::before { content: none; }
 .cz-shell--narrow .cz-header__acct { max-width: none; flex-shrink: 0; }
 .cz-shell--narrow .cz-header__acct-short { display: inline; }

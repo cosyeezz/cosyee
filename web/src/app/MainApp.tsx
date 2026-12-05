@@ -893,16 +893,11 @@ export function MainApp() {
       mapSessions(setCfg);
       setPins(setCfg);
     } else if (m.t === 'account.changed') {
-      if (m.reload) {
-        // 切换模式下换了账号（可能是别的窗口切的）：整页刷新，所有数据都从新账号重新读取，不残留旧账号的信息
-        window.location.reload();
-      } else {
-        // 并行模式：各会话仍用各自的账号，只重读账号相关的数据（账户栏、额度、会话行上的账号名）
-        api.account().then(setAccount).catch(() => setAccount(null));
-        setAccountVersion((v) => v + 1);
-        refreshSubagents();
-        refreshSidebar();
-      }
+      // 各会话绑定各自的账号：只重读账号相关的数据（账户栏、额度、会话行上的账号名）
+      api.account().then(setAccount).catch(() => setAccount(null));
+      setAccountVersion((v) => v + 1);
+      refreshSubagents();
+      refreshSidebar();
     } else if (m.t === 'agy.changed' || m.t === 'codex.changed' || m.t === 'codebuddy.changed' || m.t === 'dsh.changed' || m.t === 'pi.changed' || m.t === 'kirocli.changed') {
       // Antigravity / Codex / CodeBuddy / DeepSeek / Pi 账号变化、Kiro CLI 装上 / 升级：让开着的账号菜单重读列表，并清空已缓存的委派模型列表（不整页刷新）
       setAccountVersion((v) => v + 1);
@@ -1439,7 +1434,7 @@ export function MainApp() {
   /** 计划审批卡「换账号执行 → 当前窗口」：等本会话切到 account 并固定（旧进程已关），再批准计划，走 stale 批准路径用新账号续接 */
   const onPlanSwitchApprove = useCallback(async (promptId: string, account: string) => {
     if (!sel) return;
-    await api.switchSessionAccount(sel.id, account, 'pin', false, true);
+    await api.switchSessionAccount(sel.id, { account, wait: true });
     onPromptReply(promptId, { kind: 'approve' });
   }, [sel, onPromptReply]);
 
@@ -1957,6 +1952,10 @@ export function MainApp() {
     model: sel && view?.id === sel.id ? view.conv.meta.model : null,
     contextTokens: liveContext?.usedTokens ?? null,
     findSession,
+    models: claudeSubagentModels,
+    loadModels: (id) => loadClaudeModels(id, false),
+    accountConfigs: boot?.accountConfigs,
+    defaults: boot?.defaults ?? null,
   });
   const toolDraft = useToolDraft(
     {

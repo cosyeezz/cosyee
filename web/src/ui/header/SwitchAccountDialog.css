@@ -107,8 +107,11 @@
 }
 @keyframes cz-swacct-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
 
-.cz-swacct__mode { display: flex; flex-direction: column; align-items: flex-start; gap: var(--sp-1); }
-.cz-swacct__mode-hint { font-size: var(--fs-xs); line-height: 1.5; color: var(--text-3); }
+.cz-swacct__cfg { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--sp-2) var(--sp-3); }
+.cz-swacct__cfg > .cz-swacct__field:only-child { grid-column: 1 / -1; }
+.cz-swacct__field { display: flex; flex-direction: column; gap: var(--sp-1); min-width: 0; }
+.cz-swacct__field-label { font-size: var(--fs-2xs); color: var(--text-3); }
+.cz-swacct__field .ui-select { max-width: 100%; }
 
 @media (prefers-reduced-motion: reduce) { .cz-swacct__pulse { animation: none; } }
 :root[data-motion="reduce"] .cz-swacct__pulse { animation: none; }

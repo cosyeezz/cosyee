@@ -48,9 +48,8 @@ export function DraftAccountPicker({ menu, value, onChange }: DraftAccountPicker
           from={{ id: '', label: menu.defaultLabel }}
           targets={menu.targets}
           initial={value}
-          modeChoice={false}
           running={false}
-          onConfirm={(t) => onChange(t)}
+          onConfirm={(r) => onChange(r.account)}
           onClose={() => setOpen(false)}
         />
       )}

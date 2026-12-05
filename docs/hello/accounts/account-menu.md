@@ -13,7 +13,8 @@ paths:
 - 懒加载分块失败：`core/lazyRetry.ts` 等 300ms 重试一次，再失败整页刷新一次（sessionStorage 标记防循环），仍失败抛给错误边界。账户菜单用 `makeAccountMenu`，空闲时 `scheduleIdle` 预加载，Suspense 期间显示账户按钮。
 - 额度字段一律判空：`AccountQuota` 的 `limits` / `groups`、`AccountMenu` 的 `info?.limits`，`AccountCard`、`AccountManager`、`KiroAccountDialog` 对 groups / accounts / imports / service 同样兜底；新增额度字段照此处理。
 - 额度显示：`AccountMenu` 先 `api.usage(…, 'cached')` 显示已保存值，再强制刷新覆盖，失败保留旧值（Kiro 同理，服务端直接返回 `cachedBalance`）。服务端 `fetchUsageByMode`：cached 返回 `peek()`，turn 调 `afterTurn()`（3 分钟节流）；`UsageProvider.mergeEvent` 合并 Claude `rate_limit_event` 的 5 小时 / 每周窗口（保留 `weekly.shares`、不更新 fetchedAt），接线在 `server.ts` 的 `setClaudeRateLimitListener`。
-- 切换确认框额度文案在 `SwitchAccountDialog` 的 `lowText`。
+- 换号确认框额度文案在 `SwitchAccountDialog` 的 `lowText`。
+- 账户菜单里的「切换模式 / 全局切换 / 自动换号开关（`AutoSwitchToggle`）」对应的 `/api/accounts/switch`、`mode`、`auto-switch` 服务端已删除，前端待跟进移除；账号额度改读 `GET /api/accounts/quota`（见 quota.md），选账号只设新会话默认账号（`Accounts.setDefaultAccount`，不打断会话）。
 
 ## 踩坑
 

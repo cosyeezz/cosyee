@@ -54,17 +54,23 @@ describe('SessionHeader 工作目录的路径操作', () => {
     expect(files.terminal).toHaveBeenCalledTimes(1);
   });
 
-  it('账号标记：单独指定显示「名字 · 固定」，切换中显示「切换中 → 目标」，跟随全局不显示', () => {
+  it('账号按钮：常显会话所用账号，点击打开切换框；切换中显示「切换中 → 目标」', () => {
     host = document.createElement('div');
     document.body.appendChild(host);
     root = createRoot(host);
-    const render = (account: { label: string; pin?: 'pin' | 'once' | null; switching?: string | null }) =>
-      act(() => root!.render(<SessionHeader title="标题" cwd={CWD} branch={null} onRename={() => {}} account={account} />));
-    render({ label: '乙', pin: 'pin' });
-    expect(host.querySelector('.cz-header__acct')!.textContent).toBe('乙固定');
-    render({ label: '乙', pin: 'pin', switching: '甲' });
-    expect(host.querySelector('.cz-header__acct-text')!.textContent).toBe('切换中 → 甲');
+    const onOpen = vi.fn();
+    const render = (account: { label: string; switching?: string | null } | null) =>
+      act(() => root!.render(<SessionHeader title="标题" cwd={CWD} branch={null} onRename={() => {}} account={account ? { ...account, onOpen } : null} />));
     render({ label: '乙' });
+    const btn = host.querySelector<HTMLButtonElement>('button.cz-header__acct')!;
+    expect(btn.textContent).toBe('乙');
+    act(() => btn.click());
+    expect(onOpen).toHaveBeenCalledTimes(1);
+    render({ label: '乙', switching: '甲' });
+    expect(host.querySelector('.cz-header__acct-text')!.textContent).toBe('切换中 → 甲');
+    act(() => host!.querySelector<HTMLButtonElement>('button.cz-header__acct')!.click());
+    expect(onOpen).toHaveBeenCalledTimes(2);
+    render(null);
     expect(host.querySelector('.cz-header__acct')).toBeNull();
   });
 

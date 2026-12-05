@@ -314,11 +314,9 @@ describe('Accounts.listAsync 与 list 一致', () => {
     fs.mkdirSync(accDir, { recursive: true });
     writeApiConfig(accDir, { baseUrl: 'https://api.example.com', apiKey: 'sk-test-1234', authType: 'apiKey' });
     store.state.accounts = {
-      mode: 'parallel',
       active: null,
       list: [{ id: 'api1', label: 'My API', dir: accDir, createdAt: 1 }],
       sessions: {},
-      pins: {},
     };
     const accounts = new Accounts({
       store,

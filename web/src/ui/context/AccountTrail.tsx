@@ -1,5 +1,5 @@
 // 会话详情里的「账号轨迹」：这个会话先后由哪些账号执行，每段用了多少 token、花了多少钱，
-// 段与段之间标出切换方式（单次 / 固定、是否强制停止）。只有一段且没有切换记录时不显示。
+// 段与段之间标出切换方式（是否强制停止）。只有一段且没有切换记录时不显示。
 import { memo } from 'react';
 import { formatTokens } from './formatTokens';
 import { formatUsd } from './cost';
@@ -15,7 +15,7 @@ export interface AccountSegment {
   tokens: number;
   cost: number;
   /** 这一段是切换过来的 */
-  switch?: { mode: 'once' | 'pin'; forced: boolean };
+  switch?: { forced: boolean };
 }
 
 export interface AccountTrailProps {
@@ -67,7 +67,7 @@ function TrailFold({ segments, labelOf, now = Date.now() }: AccountTrailProps) {
               <div className="cz-atrail__switch">
                 <Icon name="swap-h" size={12} />
                 <span>
-                  {s.switch.forced ? '强制停止后' : '在安全点'}切换 · {s.switch.mode === 'pin' ? '固定' : '单次'}
+                  {s.switch.forced ? '强制停止后' : '在安全点'}切换
                 </span>
               </div>
             )}

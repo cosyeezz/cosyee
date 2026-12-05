@@ -313,18 +313,18 @@ describe('useSessionStream 分页加载与 rAF 流式合并', () => {
     emit({ t: 'account-switch', sessionId: '*', state: 'waiting', waiting: 2 } as ServerMsg);
     expect(last!.accountSwitch).toBeNull();
 
-    emit({ t: 'account-switch', sessionId: SID, state: 'waiting', from: 'default', to: 'acca', mode: 'pin', phase: 'tool-running' } as ServerMsg);
-    expect(last!.accountSwitch).toEqual({ state: 'waiting', from: 'default', to: 'acca', mode: 'pin', phase: 'tool-running' });
+    emit({ t: 'account-switch', sessionId: SID, state: 'waiting', from: 'default', to: 'acca', phase: 'tool-running' } as ServerMsg);
+    expect(last!.accountSwitch).toEqual({ state: 'waiting', from: 'default', to: 'acca', phase: 'tool-running' });
 
-    emit({ t: 'account-switch', sessionId: SID, state: 'failed', from: 'default', to: 'acca', mode: 'pin', error: '目标账号已失效' } as ServerMsg);
-    expect(last!.accountSwitch).toEqual({ state: 'failed', from: 'default', to: 'acca', mode: 'pin', error: '目标账号已失效' });
+    emit({ t: 'account-switch', sessionId: SID, state: 'failed', from: 'default', to: 'acca', error: '目标账号已失效' } as ServerMsg);
+    expect(last!.accountSwitch).toEqual({ state: 'failed', from: 'default', to: 'acca', error: '目标账号已失效' });
 
-    emit({ t: 'account-switch', sessionId: SID, state: 'done', from: 'default', to: 'acca', mode: 'pin', forced: false } as ServerMsg);
+    emit({ t: 'account-switch', sessionId: SID, state: 'done', from: 'default', to: 'acca', forced: false } as ServerMsg);
     expect(last!.accountSwitch).toBeNull();
 
-    emit({ t: 'account-switch', sessionId: SID, state: 'waiting', from: 'acca', to: 'default', mode: 'once' } as ServerMsg);
+    emit({ t: 'account-switch', sessionId: SID, state: 'waiting', from: 'acca', to: 'default' } as ServerMsg);
     expect(last!.accountSwitch?.state).toBe('waiting');
-    emit({ t: 'account-switch', sessionId: SID, state: 'cancelled', from: 'acca', to: 'default', mode: 'once' } as ServerMsg);
+    emit({ t: 'account-switch', sessionId: SID, state: 'cancelled', from: 'acca', to: 'default' } as ServerMsg);
     expect(last!.accountSwitch).toBeNull();
   });
 });

@@ -250,7 +250,6 @@ describe('LedgerPanel', () => {
     vi.spyOn(api, 'components').mockResolvedValue({ list: [] });
 
     const data: AccountList = {
-      mode: 'parallel',
       login: null,
       list: [
         { id: 'c1', label: '', name: 'ClaudeUser', plan: 'Pro', loggedIn: true, active: true, isDefault: true },
@@ -278,13 +277,11 @@ describe('LedgerPanel', () => {
         kiroBalances={{ k1: { status: 'fail' } }}
         now={NOW}
         version={1}
-        switching={null}
         agySwitching={null}
         codexSwitching={null}
         covered={false}
         onClose={() => {}}
         onAdd={() => {}}
-        onSwitch={() => {}}
         onRelogin={() => {}}
         onEditApi={() => {}}
         onRename={async () => true}

@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { SessionSummary, WaitingDetail } from '@cosyee/shared';
 import { Icon } from '../icons/Icon';
 import { CopyButton, PathActions } from '../files/PathActions';
-import { Badge, StatusDot } from '../kit';
+import { StatusDot } from '../kit';
 import { SessionCardProvider, useSessionCardTarget, type SessionCardTarget } from '../sidebar/SessionCard';
 import './SessionHeader.css';
 
@@ -23,7 +23,7 @@ export interface SessionHeaderProps {
   /** 内置终端面板是否打开（传入 onToggleTerminal 时在工作目录旁显示应用内终端按钮） */
   terminalOpen?: boolean;
   onToggleTerminal?: () => void;
-  /** 会话执行账号标记（单独指定 / 切换中）；不传或跟随全局时不显示 */
+  /** 会话所用账号标记（常显，点击打开切换账号框；切换中显示目标）；不传时不显示 */
   account?: HeaderAccountMark | null;
 }
 
@@ -31,12 +31,10 @@ export interface SessionHeaderProps {
 export interface HeaderAccountMark {
   /** 会话当前执行账号的显示名 */
   label: string;
-  /** 会话账号是否被单独指定：pin = 固定，once = 单次（全局一变就跟随全局） */
-  pin?: 'pin' | 'once' | null;
   /** 正在等待安全点切换到的账号显示名 */
   switching?: string | null;
-  /** 并行模式：悬浮卡片常显账号名 */
-  parallel?: boolean;
+  /** 点击标记：打开切换账号框 */
+  onOpen: () => void;
 }
 
 export function formatWaitingLine(w: WaitingDetail): string {
@@ -98,9 +96,8 @@ export function SessionHeader({ title, cwd, branch, session, waiting = null, onR
       lastActiveAt: session.lastActiveAt,
       dot: session.dot,
       pinned: session.pinned,
-      // 账号只在并行模式或单独指定时显示，用显示名
-      account: account && (account.parallel || account.pin) ? account.label : null,
-      accountPin: account?.pin ?? null,
+      // 账号一律显示会话所用账号，用显示名
+      account: account?.label || null,
       config: session.config,
       lastModel: session.lastModel,
       plan: session.plan,
@@ -190,29 +187,28 @@ export function SessionHeader({ title, cwd, branch, session, waiting = null, onR
   );
 }
 
-/** 标题后的账号标记：等待安全点切换时显示「切换中 → B」，单独指定了账号时显示「B · 固定 / 单次」，跟随全局不显示 */
+/** 标题后的账号按钮：常显会话所用账号，点击打开切换框；等待安全点切换时显示「切换中 → B」 */
 function AccountMark({ account }: { account?: HeaderAccountMark | null }) {
   if (!account) return null;
   if (account.switching) {
     return (
-      <Badge variant="accent" className="cz-header__acct is-switching" title={`等待安全点后切换到 ${account.switching}`}>
+      <button
+        type="button"
+        className="ui-badge ui-badge--accent cz-header__acct is-switching"
+        title={`等待安全点后切换到 ${account.switching}`}
+        onClick={account.onOpen}
+      >
         <StatusDot tone="accent" className="cz-header__acct-dot" />
         <span className="cz-header__acct-text">切换中 → {account.switching}</span>
         <span className="cz-header__acct-short">切换中</span>
-      </Badge>
+      </button>
     );
   }
-  if (!account.pin) return null;
-  const kind = account.pin === 'pin' ? '固定' : '单次';
   return (
-    <Badge
-      className="cz-header__acct"
-      title={account.pin === 'pin' ? `本会话固定使用 ${account.label}，不随全局账号切换` : `本会话临时使用 ${account.label}，全局账号切换后改为跟随全局`}
-    >
-      <Icon name={account.pin === 'pin' ? 'lock' : 'users'} size={12} />
+    <button type="button" className="ui-badge cz-header__acct" title={`本会话使用 ${account.label}，点击切换账号`} onClick={account.onOpen}>
+      <Icon name="users" size={12} />
       <span className="cz-header__acct-text">{account.label}</span>
-      <span className="cz-header__acct-kind">{kind}</span>
-    </Badge>
+    </button>
   );
 }
 

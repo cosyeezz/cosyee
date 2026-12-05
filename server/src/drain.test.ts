@@ -1136,39 +1136,36 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  function makeMockAccounts(initial?: { mode?: 'switch' | 'parallel'; valid?: string[] }) {
-    let curMode: 'switch' | 'parallel' = initial?.mode ?? 'switch';
+  function makeMockAccounts(initial?: { valid?: string[] }) {
     const valid = new Set(initial?.valid ?? ['default', 'acc-b', 'acc-c']);
-    const pins = new Map<string, { account: string; kind: 'pin' | 'once' }>();
+    const bindings = new Map<string, string>();
     const active = 'default';
     const api: SessionAccounts & {
       valid: Set<string>;
-      pins: Map<string, { account: string; kind: 'pin' | 'once' }>;
-      setMode: (m: 'switch' | 'parallel') => void;
-      pinOf: (sid: string) => { account: string; kind: 'pin' | 'once' } | null;
+      bindings: Map<string, string>;
     } = {
       valid,
-      pins,
-      setMode: (m) => { curMode = m; },
+      bindings,
       resolve: (sid) => {
-        const p = pins.get(sid);
-        if (p && valid.has(p.account)) return { id: p.account, dir: p.account === 'default' ? null : path.join(dir, p.account) };
+        const b = bindings.get(sid);
+        if (b && valid.has(b)) return { id: b, dir: b === 'default' ? null : path.join(dir, b) };
         return { id: active, dir: null };
       },
       prepare: () => {},
-      bind: () => {},
+      bind: (sid, account) => {
+        bindings.set(sid, account);
+      },
+      unbind: (sid) => {
+        bindings.delete(sid);
+      },
+      boundAccount: (sid) => {
+        const b = bindings.get(sid);
+        return b && valid.has(b) ? b : null;
+      },
       validateTarget: (id) => {
         if (!valid.has(id)) return { ok: false, code: 404, error: '账号不存在' };
         return { ok: true, dir: id === 'default' ? null : path.join(dir, id) };
       },
-      mode: () => curMode,
-      setPin: (sid, account, kind) => {
-        pins.set(sid, { account, kind: curMode === 'parallel' ? 'pin' : kind });
-      },
-      clearPin: (sid) => {
-        pins.delete(sid);
-      },
-      pinOf: (sid) => pins.get(sid) ?? null,
     };
     return api;
   }
@@ -1180,7 +1177,7 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
     return '';
   }
 
-  it('正常切换：tool-boundary 停下、切号写 pin、落盘 switchLog、以账号续接文案续跑', async () => {
+  it('正常切换：tool-boundary 停下、切号写绑定、落盘 switchLog、以账号续接文案续跑', async () => {
     const T_NOW = 1_700_000_500_000;
     const acc = makeMockAccounts();
     const events: AccountSwitchEvent[] = [];
@@ -1197,12 +1194,12 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
       message: { content: [{ type: 'tool_use', id: 'tu-1', name: 'Bash', input: {} }] },
     });
 
-    const switchP = h.manager.switchSessionAccount(SID1, 'acc-b', { mode: 'once' });
+    const switchP = h.manager.switchSessionAccount(SID1, 'acc-b');
     await new Promise((res) => setImmediate(res));
 
-    expect(h.manager.pendingAccountSwitch(SID1)).toEqual({ to: 'acc-b', mode: 'once', since: T_NOW });
+    expect(h.manager.pendingAccountSwitch(SID1)).toEqual({ to: 'acc-b', since: T_NOW });
     expect(events).toEqual([
-      { sessionId: SID1, state: 'waiting', from: 'default', to: 'acc-b', mode: 'once', phase: 'tool-running' },
+      { sessionId: SID1, state: 'waiting', from: 'default', to: 'acc-b', phase: 'tool-running' },
     ]);
 
     // 排空期间来一条新消息应进 queueStore 暂存
@@ -1221,7 +1218,7 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
     const res = await switchP;
     expect(res).toEqual({ ok: true });
     expect(h.manager.pendingAccountSwitch(SID1)).toBeNull();
-    expect(acc.pinOf(SID1)).toEqual({ account: 'acc-b', kind: 'once' });
+    expect(acc.boundAccount!(SID1)).toBe('acc-b');
 
     // 新 runner 用 acc-b 启动并发送账号续接文案（含暂存消息）
     const newRunner = h.runnersBySession.get(SID1)!;
@@ -1237,12 +1234,12 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
 
     // 事件与落盘日志
     expect(events).toEqual([
-      { sessionId: SID1, state: 'waiting', from: 'default', to: 'acc-b', mode: 'once', phase: 'tool-running' },
-      { sessionId: SID1, state: 'done', from: 'default', to: 'acc-b', mode: 'once', forced: false },
+      { sessionId: SID1, state: 'waiting', from: 'default', to: 'acc-b', phase: 'tool-running' },
+      { sessionId: SID1, state: 'done', from: 'default', to: 'acc-b', forced: false },
     ]);
     const log = new AccountSwitchLog(dir);
     expect(log.read(SID1)).toEqual([
-      { sessionId: SID1, at: T_NOW, from: 'default', to: 'acc-b', mode: 'once', forced: false },
+      { sessionId: SID1, at: T_NOW, from: 'default', to: 'acc-b', forced: false },
     ]);
   });
 
@@ -1257,7 +1254,7 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
       message: { content: [{ type: 'tool_use', id: 'tu-c1', name: 'Bash', input: {} }] },
     });
 
-    const switchP = h.manager.switchSessionAccount(SID1, 'acc-b', { mode: 'pin' });
+    const switchP = h.manager.switchSessionAccount(SID1, 'acc-b');
     await new Promise((res) => setImmediate(res));
 
     // 排空期间发消息进暂存
@@ -1268,7 +1265,7 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
     expect(h.manager.cancelSessionSwitch(SID1)).toBe(true);
     const res = await switchP;
     expect(res).toMatchObject({ ok: false, code: 409 });
-    expect(acc.pinOf(SID1)).toBeNull();
+    expect(acc.boundAccount!(SID1)).toBe('default');
     expect(events.map((e) => e.state)).toEqual(['waiting', 'cancelled']);
 
     // 原进程仍存活，本轮结束后暂存消息放行到原账号
@@ -1295,7 +1292,7 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
       message: { content: [{ type: 'tool_use', id: 'tu-f1', name: 'Bash', input: {} }] },
     });
 
-    const switchP = h.manager.switchSessionAccount(SID1, 'acc-b', { mode: 'pin' });
+    const switchP = h.manager.switchSessionAccount(SID1, 'acc-b');
     await new Promise((res) => setImmediate(res));
 
     expect(h.manager.forceSessionSwitch(SID1)).toBe(true);
@@ -1315,16 +1312,16 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
     expect(log.read(SID1)[0]?.forced).toBe(true);
   });
 
-  it('同账号直接写/改 pin 不排空；并发同会话同 target 复用 Promise、不同 target 返回 409', async () => {
+  it('同账号直接写绑定不排空；并发同会话同 target 复用 Promise、不同 target 返回 409', async () => {
     const acc = makeMockAccounts();
     const events: AccountSwitchEvent[] = [];
     const h = makeFakeHarness(dir, { accounts: acc, onAccountSwitch: (ev) => events.push(ev) });
 
     const { r } = h.startSession(SID1, '干活');
     // 同账号 default 直接写 pin，不排空也不发事件
-    const sameRes = await h.manager.switchSessionAccount(SID1, 'default', { mode: 'pin' });
+    const sameRes = await h.manager.switchSessionAccount(SID1, 'default');
     expect(sameRes).toEqual({ ok: true });
-    expect(acc.pinOf(SID1)).toEqual({ account: 'default', kind: 'pin' });
+    expect(acc.boundAccount!(SID1)).toBe('default');
     expect(events).toEqual([]);
     expect(h.runnersBySession.get(SID1)).toBe(r);
 
@@ -1333,12 +1330,12 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
       type: 'assistant',
       message: { content: [{ type: 'tool_use', id: 'tu-cc', name: 'Bash', input: {} }] },
     });
-    const p1 = h.manager.switchSessionAccount(SID1, 'acc-b', { mode: 'once' });
-    const p2 = h.manager.switchSessionAccount(SID1, 'acc-b', { mode: 'once' });
+    const p1 = h.manager.switchSessionAccount(SID1, 'acc-b');
+    const p2 = h.manager.switchSessionAccount(SID1, 'acc-b');
     expect(p2).toBe(p1);
 
     // 不同 target 返回 409
-    const diff = await h.manager.switchSessionAccount(SID1, 'acc-c', { mode: 'once' });
+    const diff = await h.manager.switchSessionAccount(SID1, 'acc-c');
     expect(diff).toMatchObject({ ok: false, code: 409 });
 
     // 收尾
@@ -1357,7 +1354,7 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
       message: { content: [{ type: 'tool_use', id: 'tu-rm', name: 'Bash', input: {} }] },
     });
 
-    const switchP = h.manager.switchSessionAccount(SID1, 'acc-b', { mode: 'once' });
+    const switchP = h.manager.switchSessionAccount(SID1, 'acc-b');
     await new Promise((res) => setImmediate(res));
 
     // 排空期间发消息进暂存，同时删除目标账号
@@ -1376,7 +1373,7 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
     const res = await switchP;
     expect(res).toMatchObject({ ok: false, code: 410 });
     expect(events.map((e) => e.state)).toEqual(['waiting', 'failed']);
-    expect(acc.pinOf(SID1)).toBeNull();
+    expect(acc.boundAccount!(SID1)).toBe('default');
 
     // 暂存消息已放行到原账号（没丢失）
     await new Promise((res2) => setTimeout(res2, 20));
@@ -1384,7 +1381,7 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
     expect(texts).toContain('别丢这条消息');
   });
 
-  it('waiting-user 切换：停旧进程写 pin 但不续跑，避免重复一轮', async () => {
+  it('waiting-user 切换：停旧进程写绑定但不续跑，避免重复一轮', async () => {
     const acc = makeMockAccounts();
     const h = makeFakeHarness(dir, { accounts: acc });
 
@@ -1401,9 +1398,9 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
     });
     expect(r.phase).toBe('waiting-user');
 
-    const res = await h.manager.switchSessionAccount(SID1, 'acc-b', { mode: 'pin' });
+    const res = await h.manager.switchSessionAccount(SID1, 'acc-b');
     expect(res).toEqual({ ok: true });
-    expect(acc.pinOf(SID1)).toEqual({ account: 'acc-b', kind: 'pin' });
+    expect(acc.boundAccount!(SID1)).toBe('acc-b');
     // 旧进程已退出，且没有拉起新进程发续接消息
     expect((h.manager as any).runners.has(SID1)).toBe(false);
   });
@@ -1412,8 +1409,8 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
     const acc = makeMockAccounts();
     const h = makeFakeHarness(dir, { accounts: acc, findCwd: async () => null });
 
-    expect(await h.manager.switchSessionAccount(SID1, 'no-acc', { mode: 'once' })).toMatchObject({ ok: false, code: 404 });
-    expect(await h.manager.switchSessionAccount(SID1, 'acc-b', { mode: 'once' })).toMatchObject({ ok: false, code: 404 });
+    expect(await h.manager.switchSessionAccount(SID1, 'no-acc')).toMatchObject({ ok: false, code: 404 });
+    expect(await h.manager.switchSessionAccount(SID1, 'acc-b')).toMatchObject({ ok: false, code: 404 });
   });
 
   it('回合已答完、还在等后台任务时：安全点切换等任务跑完再切，不提前杀掉进程', async () => {
@@ -1426,7 +1423,7 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
     expect(r.status).toBe('running');
 
     let settled = false;
-    const switchP = h.manager.switchSessionAccount(SID1, 'acc-b', { mode: 'once' });
+    const switchP = h.manager.switchSessionAccount(SID1, 'acc-b');
     void switchP.then(() => { settled = true; });
     await new Promise((res) => setImmediate(res));
 
@@ -1435,32 +1432,128 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
     await new Promise((res) => setImmediate(res));
     expect(settled).toBe(false);
     expect((h.manager as any).runners.get(SID1)).toBe(r);
-    expect(acc.pinOf(SID1)).toBeNull();
+    expect(acc.boundAccount!(SID1)).toBe('default');
 
     // 任务结束 → CLI 续轮处理通知 → 这一轮结束才是安全点
     r.handleMessage({ type: 'system', subtype: 'task_notification', task_id: 't1' });
     r.handleMessage(resultOk);
     vi.useRealTimers();
     expect(await switchP).toEqual({ ok: true });
-    expect(acc.pinOf(SID1)).toEqual({ account: 'acc-b', kind: 'once' });
+    expect(acc.boundAccount!(SID1)).toBe('acc-b');
   });
 
-  it('因额度用尽停下的会话：切换账号后立即重试原消息', async () => {
-    const acc = makeMockAccounts();
-    const h = makeFakeHarness(dir, { accounts: acc, withStops: true });
+  async function setupStoppedSession(h: ReturnType<typeof makeFakeHarness>) {
     const { r } = h.startSession(SID1, '只回复 ok');
     r.handleMessage(resultOk);
     expect(r.status).not.toBe('running');
     h.stops!.set(SID1, { kind: 'rate_limit', reason: '已达额度上限', attempts: 0, state: 'waiting', retryAt: Date.now() + 3_600_000, cwd: dir, at: Date.now() });
+    return r;
+  }
 
-    expect(await h.manager.switchSessionAccount(SID1, 'acc-b', { mode: 'once' })).toEqual({ ok: true });
+  it('因额度用尽停下的会话：换号不带 run 只改绑定、不重试原消息', async () => {
+    const acc = makeMockAccounts();
+    const h = makeFakeHarness(dir, { accounts: acc, withStops: true });
+    const r = await setupStoppedSession(h);
+    const writesBefore = h.writesBySession.get(SID1)!;
+
+    expect(await h.manager.switchSessionAccount(SID1, 'acc-b')).toEqual({ ok: true });
+    await new Promise((res) => setTimeout(res, 15));
+    expect(acc.boundAccount!(SID1)).toBe('acc-b');
+    // 空闲且没给 run：不起新进程、不发任何用户消息（runnersBySession 仍是旧 runner）
+    const next = h.runnersBySession.get(SID1)!;
+    expect(next).toBe(r);
+    const userFrames = h.writesBySession.get(SID1)!.filter((w) => w.type === 'user');
+    expect(h.writesBySession.get(SID1)).toBe(writesBefore);
+    expect(userFrames.map(userFrameText)).toEqual(['只回复 ok']);
+    expect(h.stops!.get(SID1)?.state).toBe('waiting');
+  });
+
+  it('因额度用尽停下的会话：换号带 run:true 立即重试原消息', async () => {
+    const acc = makeMockAccounts();
+    const h = makeFakeHarness(dir, { accounts: acc, withStops: true });
+    const r = await setupStoppedSession(h);
+
+    expect(await h.manager.switchSessionAccount(SID1, 'acc-b', { run: true })).toEqual({ ok: true });
     await new Promise((res) => setTimeout(res, 15));
     const next = h.runnersBySession.get(SID1)!;
     expect(next).not.toBe(r);
     next.handleMessage(initFrame);
     await new Promise((res) => setTimeout(res, 15));
-    expect(h.writesBySession.get(SID1)!.filter((w) => w.type === 'user')).toHaveLength(1);
+    const userFrames = h.writesBySession.get(SID1)!.filter((w) => w.type === 'user');
+    expect(userFrames).toHaveLength(1);
+    expect(userFrameText(userFrames[0]!)).toContain('自动重试');
     expect(h.stops!.get(SID1)?.state).toBe('retrying');
+  });
+
+  it('validateAccountSwitch：run:true 无停止记录 / 正在重试 / 会话执行中返回 400，目标账号不可用返回其 code', async () => {
+    const acc = makeMockAccounts();
+    const h = makeFakeHarness(dir, { accounts: acc, withStops: true });
+    const { r } = h.startSession(SID1, '干活');
+    const waitingStop = { kind: 'rate_limit' as const, reason: 'x', attempts: 0, state: 'waiting' as const, retryAt: Date.now() + 60_000, cwd: dir, at: Date.now() };
+
+    // 无停止记录
+    expect(h.manager.validateAccountSwitch(SID1, 'acc-b', { run: true })).toMatchObject({ ok: false, code: 400 });
+    expect(h.manager.validateAccountSwitch(SID1, 'acc-b')).toEqual({ ok: true });
+    expect(h.manager.validateAccountSwitch(SID1, 'no-acc')).toMatchObject({ ok: false, code: 404 });
+
+    // 有停止记录但会话仍在执行
+    h.stops!.set(SID1, waitingStop);
+    expect(r.status).toBe('running');
+    expect(h.manager.validateAccountSwitch(SID1, 'acc-b', { run: true })).toMatchObject({ ok: false, code: 400 });
+
+    // 空闲后可以；retrying 状态不可以
+    r.handleMessage(resultOk);
+    h.stops!.set(SID1, waitingStop);
+    expect(h.manager.validateAccountSwitch(SID1, 'acc-b', { run: true })).toEqual({ ok: true });
+    h.stops!.set(SID1, { ...waitingStop, attempts: 1, state: 'retrying' });
+    expect(h.manager.validateAccountSwitch(SID1, 'acc-b', { run: true })).toMatchObject({ ok: false, code: 400 });
+  });
+
+  it('换号带 model/effort：写入会话配置并广播 session.config；model 在目标账号不可用返回 400', async () => {
+    const acc = makeMockAccounts();
+    const h = makeFakeHarness(dir, { accounts: acc });
+    h.startSession(SID1, '干活').r.handleMessage(resultOk);
+    h.configs.set(SID1, CFG);
+    h.client.msgs.length = 0;
+
+    expect(await h.manager.switchSessionAccount(SID1, 'acc-b', { model: 'opus', effort: 'high' })).toEqual({ ok: true });
+    expect(h.configs.get(SID1)).toMatchObject({ model: 'opus', effort: 'high' });
+    expect(h.client.msgs).toContainEqual(
+      expect.objectContaining({ t: 'session.config', sessionId: SID1, account: 'acc-b', config: expect.objectContaining({ model: 'opus', effort: 'high' }) }),
+    );
+
+    const bad = await h.manager.switchSessionAccount(SID1, 'acc-c', { model: 'glm-4.6' });
+    expect(bad).toMatchObject({ ok: false, code: 400 });
+    expect((bad as { error: string }).error).toContain('该账号不支持模型');
+    expect(acc.boundAccount!(SID1)).toBe('acc-b');
+  });
+
+  it('retryCancel 重建 StopInfo 时保留 suggest / account / resetsAt', async () => {
+    const h = makeFakeHarness(dir, { withStops: true });
+    h.stops!.set(SID1, {
+      kind: 'rate_limit',
+      reason: '已达额度上限',
+      cwd: dir,
+      account: 'acc-a',
+      suggest: { account: 'acc-b', remainPct: 70 },
+      resetsAt: 2_000_000,
+      attempts: 2,
+      state: 'waiting',
+      retryAt: Date.now() + 60_000,
+      at: 1234,
+    });
+    h.manager.handle(h.client, { t: 'retry.cancel', sessionId: SID1 });
+    expect(h.stops!.get(SID1)).toEqual({
+      kind: 'rate_limit',
+      reason: '已达额度上限',
+      cwd: dir,
+      account: 'acc-a',
+      suggest: { account: 'acc-b', remainPct: 70 },
+      resetsAt: 2_000_000,
+      attempts: 2,
+      state: 'stopped',
+      at: 1234,
+    });
   });
 
   it('resetAll 与 stopAccounts 不再删除压缩暂存消息', async () => {
@@ -1468,7 +1561,7 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
     const h = makeFakeHarness(dir, { accounts: acc });
 
     const { r: r1 } = h.startSession(SID1, 's1');
-    acc.setPin!(SID2, 'acc-b', 'pin');
+    acc.bind(SID2, 'acc-b');
     const { r: r2 } = h.startSession(SID2, 's2');
     // 在 queueStore 写入压缩暂存消息并在 compactFlows 登记
     h.queues.write(SID1, [{ id: MSG1, text: '压缩暂存1', mode: 'next', state: 'held', heldReason: 'compact', createdAt: 1 }]);

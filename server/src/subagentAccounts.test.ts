@@ -466,7 +466,7 @@ describe('账号移除清理与主代理模式隔离', () => {
     expect(fs.readFileSync(path.join(base, 'settings.json'), 'utf8')).toBe('{"keep":true}');
   });
 
-  it('切换主代理账号与改模式（switch <-> parallel）不改变子代理账号', async () => {
+  it('setDefaultAccount 切换默认账号不改变子代理账号', async () => {
     writeLoginFiles(base, 'u-def', 'Default', { expiresAt: 1000 });
     const a = makeAccounts({ subagentSpace: { platform: 'linux' } });
     const work = addClaudeAccount(a, 'u-work', 'Work', { expiresAt: 2000 });
@@ -474,16 +474,12 @@ describe('账号移除清理与主代理模式隔离', () => {
     a.accounts.setSubagentClaude(work.id);
     expect(a.accounts.subagentClaudeId()).toBe(work.id);
 
-    await a.accounts.switchTo(work.id, false);
+    a.accounts.setDefaultAccount(work.id);
+    expect(a.accounts.activeId()).toBe(work.id);
     expect(a.accounts.subagentClaudeId()).toBe(work.id);
 
-    await a.accounts.switchTo(DEFAULT_ID, false);
-    expect(a.accounts.subagentClaudeId()).toBe(work.id);
-
-    await a.accounts.setMode('parallel', false);
-    expect(a.accounts.subagentClaudeId()).toBe(work.id);
-
-    await a.accounts.setMode('switch', false);
+    a.accounts.setDefaultAccount(DEFAULT_ID);
+    expect(a.accounts.activeId()).toBe(DEFAULT_ID);
     expect(a.accounts.subagentClaudeId()).toBe(work.id);
   });
 });

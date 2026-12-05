@@ -145,7 +145,6 @@ describe('AccountMenu & AccountManager · Codex 分组', () => {
     calls = [];
     const now = Date.now();
     const accounts: AccountList = {
-      mode: 'parallel',
       list: [{ id: 'default', label: '', name: 'cosyeey', plan: 'Pro', loggedIn: true, active: true, isDefault: true }],
       login: null,
     };

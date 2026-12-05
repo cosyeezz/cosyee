@@ -113,8 +113,8 @@ afterEach(() => {
   }
 });
 
-describe('HTTP 路由：单会话切换 / 取消 / 强停 / unpin / force-switch / quota / by-account', () => {
-  it('覆盖 400 / 404 / 200（同账号） / 202（异步切号） / 409（并发冲突）与取消、强停、unpin、force-switch', async () => {
+describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota / by-account', () => {
+  it('覆盖 400 / 404 / 200（同账号） / 202（异步切号） / 409（并发冲突）与取消、强停，旧模式 / unpin / force-switch 路由已删', async () => {
     const tmp = mkTmp('cosyee-acc-http-');
     saveEnv(['CLAUDE_CONFIG_DIR', 'COSYEE_HOME']);
     const claudeDir = path.join(tmp, 'claude');
@@ -141,7 +141,6 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / unpin / force-switch
             { id: 'nologin1', label: 'NoLogin', dir: accNoLogin, createdAt: 2 },
           ],
           active: null,
-          mode: 'switch',
           sessions: {},
         },
       }),
@@ -173,10 +172,8 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / unpin / force-switch
         prepare: () => {},
         bind: (s, a) => accounts.bind(s, a),
         validateTarget: (id) => accounts.validateTarget(id),
-        mode: () => accounts.mode(),
-        setPin: (s, a, k) => accounts.setPin(s, a, k),
-        clearPin: (s) => accounts.clearPin(s),
-        pinOf: (s) => accounts.pinOf(s),
+        boundAccount: (s) => accounts.boundAccount(s),
+        unbind: (s) => accounts.unbind(s),
       },
     });
 
@@ -197,7 +194,6 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / unpin / force-switch
       stop: async () => {},
       onChanged: () => {},
     });
-    const forceGlobalSpy = vi.spyOn(accounts, 'forceGlobalSwitch').mockReturnValue(2);
 
     const { base, close } = await startTestHttp({
       port: () => 0,
@@ -224,34 +220,35 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / unpin / force-switch
           body: JSON.stringify(body),
         });
 
-      // 400：缺 account / 非法 mode
-      expect((await post(`/api/sessions/${sid}/account`, { mode: 'pin' })).status).toBe(400);
-      expect((await post(`/api/sessions/${sid}/account`, { account: 'acca', mode: 'bad' })).status).toBe(400);
+      // 400：缺 account / run 非布尔 / model 空串 / effort 非字符串
+      expect((await post(`/api/sessions/${sid}/account`, {})).status).toBe(400);
+      expect((await post(`/api/sessions/${sid}/account`, { account: 'acca', run: 'yes' })).status).toBe(400);
+      expect((await post(`/api/sessions/${sid}/account`, { account: 'acca', model: '' })).status).toBe(400);
+      expect((await post(`/api/sessions/${sid}/account`, { account: 'acca', effort: 5 })).status).toBe(400);
 
       // 404：目标账号不存在
-      expect((await post(`/api/sessions/${sid}/account`, { account: 'nope', mode: 'pin' })).status).toBe(404);
+      expect((await post(`/api/sessions/${sid}/account`, { account: 'nope' })).status).toBe(404);
 
       // 400：目标账号未登录
-      expect((await post(`/api/sessions/${sid}/account`, { account: 'nologin1', mode: 'pin' })).status).toBe(400);
+      expect((await post(`/api/sessions/${sid}/account`, { account: 'nologin1' })).status).toBe(400);
 
       // 404：会话不存在
-      expect((await post('/api/sessions/22222222-2222-4222-8222-222222222222/account', { account: 'acca', mode: 'pin' })).status).toBe(404);
+      expect((await post('/api/sessions/22222222-2222-4222-8222-222222222222/account', { account: 'acca' })).status).toBe(404);
 
-      // 200：同账号直接成功（写 pin，不排空）
-      const sameRes = await post(`/api/sessions/${sid}/account`, { account: DEFAULT_ID, mode: 'pin' });
+      // 200：同账号直接成功（写绑定，不排空）
+      const sameRes = await post(`/api/sessions/${sid}/account`, { account: DEFAULT_ID });
       expect(sameRes.status).toBe(200);
       expect(await sameRes.json()).toEqual({ ok: true });
-      expect(accounts.pinOf(sid)).toEqual({ account: DEFAULT_ID, kind: 'pin' });
+      expect(accounts.boundAccount(sid)).toBe(DEFAULT_ID);
       expect(drainSpy).not.toHaveBeenCalled();
 
-      // unpin：清除 pin
-      const unpinRes = await post(`/api/sessions/${sid}/account/unpin`, {});
-      expect(unpinRes.status).toBe(200);
-      expect(await unpinRes.json()).toEqual({ ok: true });
-      expect(accounts.pinOf(sid)).toBeNull();
+      // 已删除的旧路由不再可用
+      for (const p of ['/api/accounts/switch', '/api/accounts/mode', '/api/accounts/auto-switch', '/api/accounts/force-switch', `/api/sessions/${sid}/account/unpin`]) {
+        expect((await post(p, {})).status, p).toBe(404);
+      }
 
       // 202：切到不同账号，不阻塞等待安全点
-      const swRes = await post(`/api/sessions/${sid}/account`, { account: 'acca', mode: 'once' });
+      const swRes = await post(`/api/sessions/${sid}/account`, { account: 'acca' });
       expect(swRes.status).toBe(202);
       expect(await swRes.json()).toEqual({ ok: true, pending: true });
 
@@ -261,11 +258,11 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / unpin / force-switch
       });
 
       // 409：进行中再切另一个账号
-      const conflictRes = await post(`/api/sessions/${sid}/account`, { account: DEFAULT_ID, mode: 'pin' });
+      const conflictRes = await post(`/api/sessions/${sid}/account`, { account: DEFAULT_ID });
       expect(conflictRes.status).toBe(409);
 
       // 202：进行中再切同一账号幂等返回 202
-      const samePendingRes = await post(`/api/sessions/${sid}/account`, { account: 'acca', mode: 'once' });
+      const samePendingRes = await post(`/api/sessions/${sid}/account`, { account: 'acca' });
       expect(samePendingRes.status).toBe(202);
 
       // DELETE：取消等待中的切换
@@ -290,7 +287,7 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / unpin / force-switch
         await drainGate2;
         return 'forced';
       });
-      const sw2 = await post(`/api/sessions/${sid}/account`, { account: 'acca', mode: 'pin' });
+      const sw2 = await post(`/api/sessions/${sid}/account`, { account: 'acca' });
       expect(sw2.status).toBe(202);
       await vi.waitFor(() => {
         expect(manager.pendingAccountSwitch(sid)?.to).toBe('acca');
@@ -301,13 +298,7 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / unpin / force-switch
       await vi.waitFor(() => {
         expect(manager.pendingAccountSwitch(sid)).toBeNull();
       });
-      expect(accounts.pinOf(sid)).toEqual({ account: 'acca', kind: 'pin' });
-
-      // POST /api/accounts/force-switch
-      const fgRes = await post('/api/accounts/force-switch', {});
-      expect(fgRes.status).toBe(200);
-      expect(await fgRes.json()).toEqual({ forced: 2 });
-      expect(forceGlobalSpy).toHaveBeenCalledTimes(1);
+      expect(accounts.boundAccount(sid)).toBe('acca');
     } finally {
       await close();
     }
@@ -330,7 +321,7 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / unpin / force-switch
     fs.writeFileSync(
       stateFile,
       JSON.stringify({
-        accounts: { list: [{ id: 'acca', label: 'A', dir: accA, createdAt: 1 }], active: null, mode: 'switch', sessions: {} },
+        accounts: { list: [{ id: 'acca', label: 'A', dir: accA, createdAt: 1 }], active: null, sessions: {} },
       }),
     );
     const store = new StateStore(stateFile);
@@ -378,9 +369,9 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / unpin / force-switch
           body: JSON.stringify(body),
         });
       let done = false;
-      const resP = post({ account: 'acca', mode: 'pin', wait: true }).then((r) => { done = true; return r; });
+      const resP = post({ account: 'acca', wait: true }).then((r) => { done = true; return r; });
       await vi.waitFor(() => expect(switchSpy).toHaveBeenCalledTimes(1));
-      expect(switchSpy).toHaveBeenCalledWith(sid, 'acca', { mode: 'pin', force: false });
+      expect(switchSpy).toHaveBeenCalledWith(sid, 'acca', { force: false });
       await new Promise((r) => setTimeout(r, 30));
       expect(done).toBe(false);
       release({ ok: true });
@@ -389,7 +380,7 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / unpin / force-switch
       expect(await res.json()).toEqual({ ok: true });
       expect(sidebarSpy).toHaveBeenCalled();
 
-      const failP = post({ account: 'acca', mode: 'pin', wait: true });
+      const failP = post({ account: 'acca', wait: true });
       await vi.waitFor(() => expect(switchSpy).toHaveBeenCalledTimes(2));
       release({ ok: false, error: '已取消', code: 409 });
       const fail = await failP;
@@ -426,7 +417,6 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / unpin / force-switch
             { id: 'off1', label: 'Off', dir: accOff, createdAt: 3 },
           ],
           active: null,
-          mode: 'switch',
           sessions: {},
         },
       }),
@@ -544,9 +534,9 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / unpin / force-switch
     ledger.sink.record(baseReq('m1', 1000, 'default', sid, 1000, 500));
     ledger.sink.record(baseReq('m2', 2000, 'default', sid, 2000, 500));
     ledger.sink.record(baseReq('other', 2500, 'accB', 'other-session', 9999, 9999));
-    switchLog.append({ sessionId: sid, at: 3000, from: 'default', to: 'accA', mode: 'pin', forced: false });
+    switchLog.append({ sessionId: sid, at: 3000, from: 'default', to: 'accA', forced: false });
     ledger.sink.record(baseReq('m3', 3500, 'accA', sid, 4000, 1000));
-    switchLog.append({ sessionId: sid, at: 5000, from: 'accA', to: 'accB', mode: 'once', forced: true });
+    switchLog.append({ sessionId: sid, at: 5000, from: 'accA', to: 'accB', forced: true });
     ledger.sink.record(baseReq('m4', 5500, 'accB', sid, 1000, 1000));
 
     const { base, close } = await startTestHttp({
@@ -576,7 +566,7 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / unpin / force-switch
           to: number | null;
           tokens: number;
           cost: number;
-          switch?: { mode: 'once' | 'pin'; forced: boolean };
+          switch?: { forced: boolean };
         }>;
       };
       expect(data.segments).toHaveLength(3);
@@ -594,7 +584,7 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / unpin / force-switch
         from: 3000,
         to: 5000,
         tokens: 5000,
-        switch: { mode: 'pin', forced: false },
+        switch: { forced: false },
       });
       expect(data.segments[1]!.cost).toBeGreaterThan(0);
 
@@ -603,12 +593,319 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / unpin / force-switch
         from: 5000,
         to: null,
         tokens: 2000,
-        switch: { mode: 'once', forced: true },
+        switch: { forced: true },
       });
       expect(data.segments[2]!.cost).toBeGreaterThan(0);
     } finally {
       ledger.close();
       await close();
+    }
+  });
+});
+
+describe('GET /api/accounts/quota：Kiro / CodeBuddy / 订阅 / API 各类账号的换算', () => {
+  type StubAcc = { id: string; loggedIn: boolean; api?: object; kiro?: object; codebuddy?: { accountId: string; loggedIn: boolean } };
+
+  async function startQuota(opts: {
+    list: StubAcc[];
+    apiIds?: string[];
+    kiro?: { cachedBalance: (id: string) => unknown; balance: (id: string) => Promise<unknown> };
+    codebuddyList?: (o: { refresh?: boolean }) => { list: unknown[] };
+    usageGet?: (refresh: boolean, session: string | null, accountId: string | null) => Promise<UsageInfo | null>;
+  }) {
+    const tmp = mkTmp('cosyee-quota-kinds-');
+    const store = new StateStore(path.join(tmp, 'state.json'));
+    const dots = new DotState(store);
+    const sessions = new Sessions(dots);
+    const pins = new Pins(store);
+    const manager = new Manager({ dots, sessions, pins });
+    const accounts = {
+      list: () => ({ list: opts.list }),
+      isApi: (id: string) => (opts.apiIds ?? []).includes(id),
+    };
+    const srv = await startTestHttp({
+      port: () => 0,
+      version: '0.1.0-test',
+      webDist: null,
+      workspaces: new Workspaces(store),
+      sessions,
+      manager,
+      account: { get: async () => null },
+      accounts: accounts as unknown as Accounts,
+      usage: { get: opts.usageGet ?? (async () => null) },
+      ...(opts.kiro ? { kiro: opts.kiro as unknown as NonNullable<HttpDeps['kiro']> } : {}),
+      ...(opts.codebuddyList ? { codebuddyAccounts: { list: opts.codebuddyList } as unknown as NonNullable<HttpDeps['codebuddyAccounts']> } : {}),
+      store,
+      previews: new Previews(),
+      pins,
+      trash: new Trash(store, dots, pins),
+      pricing: { table: () => BUILTIN_PRICES },
+    });
+    return srv;
+  }
+
+  const FUTURE = Date.now() + 3_600_000 * 24 * 365;
+  const getQuota = async (base: string, refresh = false) =>
+    (await (await fetch(`${base}/api/accounts/quota${refresh ? '?refresh=1' : ''}`)).json()) as Record<string, UsageInfo | null>;
+
+  it('Kiro：有缓存用缓存、无缓存走 balance、balance 抛错为 null、refresh=1 调 balance', async () => {
+    const bal = { subscription: 'Pro', used: 25, limit: 100, resetsAt: FUTURE };
+    const cached = vi.fn((id: string) => (id === 'k-cached' ? bal : null));
+    const balance = vi.fn(async (id: string) => {
+      if (id === 'k-err') throw new Error('boom');
+      return { subscription: 'Pro', used: 150, limit: 100, resetsAt: FUTURE };
+    });
+    const { base, close } = await startQuota({
+      list: [
+        { id: 'k-cached', loggedIn: true, kiro: {} },
+        { id: 'k-fresh', loggedIn: true, kiro: {} },
+        { id: 'k-err', loggedIn: true, kiro: {} },
+      ],
+      kiro: { cachedBalance: cached, balance },
+    });
+    try {
+      const q = await getQuota(base);
+      expect(q['k-cached']?.limits).toEqual([{ kind: 'scoped', model: '本月', percent: 25, severity: 'normal', resetsAt: FUTURE }]);
+      // 无缓存走 balance；用量超限额夹到 100
+      expect(q['k-fresh']?.limits[0]).toMatchObject({ kind: 'scoped', model: '本月', percent: 100, resetsAt: FUTURE });
+      expect(q['k-err']).toBeNull();
+      expect(balance).toHaveBeenCalledTimes(2);
+      expect(balance).not.toHaveBeenCalledWith('k-cached');
+
+      balance.mockClear();
+      const q2 = await getQuota(base, true);
+      expect(balance).toHaveBeenCalledWith('k-cached');
+      expect(q2['k-cached']?.limits[0]).toMatchObject({ percent: 100 });
+      // refresh 时 balance 失败回落缓存（k-err 无缓存仍为 null）
+      expect(q2['k-err']).toBeNull();
+    } finally {
+      await close();
+    }
+  });
+
+  it('CodeBuddy：积分窗口（今日切片优先 / 否则积分）+ 未过期的按模型额度，过期窗口被去掉', async () => {
+    const list = vi.fn((_o: { refresh?: boolean }) => ({
+      list: [
+        {
+          id: 'cb-acc-1',
+          credits: {
+            credits: 50,
+            total: 100,
+            used: 50,
+            at: 1,
+            groups: [
+              { kind: 'base', name: '基础', total: 100, used: 50, remain: 50 },
+              { kind: 'slice-today', name: '今日', total: 20, used: 5, remain: 15, resetsAt: FUTURE },
+            ],
+          },
+          quota: [
+            { model: 'glm-live', percent: 30, resetAt: FUTURE },
+            { model: 'glm-old', percent: 90, resetAt: 1 },
+          ],
+        },
+        { id: 'cb-acc-2', credits: { credits: 60, total: 100, used: 40, at: 1, groups: [] } },
+      ],
+    }));
+    const { base, close } = await startQuota({
+      list: [
+        { id: 'cb1', loggedIn: true, codebuddy: { accountId: 'cb-acc-1', loggedIn: true } },
+        { id: 'cb2', loggedIn: true, codebuddy: { accountId: 'cb-acc-2', loggedIn: true } },
+      ],
+      codebuddyList: list,
+    });
+    try {
+      const q = await getQuota(base);
+      expect(q.cb1?.limits).toEqual([
+        { kind: 'scoped', model: '今日', percent: 25, severity: 'normal', resetsAt: FUTURE },
+        { kind: 'scoped', model: 'glm-live', percent: 30, severity: 'normal', resetsAt: FUTURE },
+      ]);
+      expect(q.cb2?.limits).toEqual([{ kind: 'scoped', model: '积分', percent: 40, severity: 'normal', resetsAt: null }]);
+      expect(list).toHaveBeenLastCalledWith({ refresh: false });
+      await getQuota(base, true);
+      expect(list).toHaveBeenLastCalledWith({ refresh: true });
+    } finally {
+      await close();
+    }
+  });
+
+  it('订阅账号：refresh=1 时 usage.get 第一个参数为 true，过期窗口被去掉；API 账号与未登录为 null', async () => {
+    const usageGet = vi.fn(async (_refresh: boolean, _session: string | null, _acc: string | null): Promise<UsageInfo | null> => ({
+      limits: [
+        { kind: 'session', percent: 10, severity: 'normal', resetsAt: 1 },
+        { kind: 'weekly', percent: 20, severity: 'normal', resetsAt: FUTURE },
+      ],
+      at: 1,
+    }));
+    const { base, close } = await startQuota({
+      list: [
+        { id: 'sub1', loggedIn: true },
+        { id: 'api1', loggedIn: true, api: {} },
+        { id: 'api2', loggedIn: true },
+        { id: 'off1', loggedIn: false },
+      ],
+      apiIds: ['api2'],
+      usageGet,
+    });
+    try {
+      const q = await getQuota(base);
+      expect(usageGet).toHaveBeenCalledTimes(1);
+      expect(usageGet.mock.calls[0]).toEqual([false, null, 'sub1']);
+      expect(q.sub1?.limits).toEqual([{ kind: 'weekly', percent: 20, severity: 'normal', resetsAt: FUTURE }]);
+      expect(q.api1).toBeNull();
+      expect(q.api2).toBeNull();
+      expect(q.off1).toBeNull();
+
+      usageGet.mockClear();
+      await getQuota(base, true);
+      expect(usageGet.mock.calls[0]![0]).toBe(true);
+    } finally {
+      await close();
+    }
+  });
+});
+
+describe('HTTP 换号：model / effort / run 校验与执行', () => {
+  const sid = '11111111-1111-4111-8111-111111111111';
+
+  async function setup() {
+    const tmp = mkTmp('cosyee-acc-run-');
+    saveEnv(['CLAUDE_CONFIG_DIR', 'COSYEE_HOME']);
+    const claudeDir = path.join(tmp, 'claude');
+    const accA = path.join(tmp, 'accounts', 'acca');
+    const cwd = path.join(tmp, 'proj');
+    fs.mkdirSync(cwd, { recursive: true });
+    writeCreds(claudeDir, 'tok-default');
+    writeCreds(accA, 'tok-a');
+    process.env.CLAUDE_CONFIG_DIR = claudeDir;
+    process.env.COSYEE_HOME = path.join(tmp, 'home');
+    writeSessionJsonl(claudeDir, cwd, sid);
+    const stateFile = path.join(tmp, 'state.json');
+    fs.writeFileSync(
+      stateFile,
+      JSON.stringify({ accounts: { list: [{ id: 'acca', label: 'A', dir: accA, createdAt: 1 }], active: null, sessions: {} } }),
+    );
+    const store = new StateStore(stateFile);
+    const dots = new DotState(store);
+    const sessions = new Sessions(dots);
+    const pins = new Pins(store);
+    const stops = new StopStore(store);
+    const cfgMap = new Map<string, SessionConfig>([[sid, { model: 'sonnet', effort: 'medium' }]]);
+    const configs = { get: (id: string) => cfgMap.get(id) ?? null, set: (id: string, c: SessionConfig) => void cfgMap.set(id, { ...c }) };
+    const accounts = new Accounts({ store, running: () => 0, stop: async () => {}, onChanged: () => {} });
+    const manager = new Manager({
+      dots,
+      sessions,
+      pins,
+      stops,
+      configs,
+      accounts: {
+        resolve: (id) => accounts.resolve(id),
+        activeDir: () => accounts.activeDir(),
+        prepare: () => {},
+        bind: (s, a) => accounts.bind(s, a),
+        validateTarget: (id) => accounts.validateTarget(id),
+        boundAccount: (s) => accounts.boundAccount(s),
+        unbind: (s) => accounts.unbind(s),
+      },
+    });
+    vi.spyOn(manager, 'drainSession').mockResolvedValue('idle');
+    vi.spyOn(manager, 'resumeSession').mockResolvedValue(undefined);
+    const retrySpy = vi
+      .spyOn(manager as unknown as { executeRetry: (...a: unknown[]) => Promise<{ ok: boolean }> }, 'executeRetry')
+      .mockResolvedValue({ ok: true });
+    const recv: ServerMsg[] = [];
+    manager.addClient({ send: (m) => recv.push(m) });
+    const srv = await startTestHttp({
+      port: () => 0,
+      version: '0.1.0-test',
+      webDist: null,
+      workspaces: new Workspaces(store),
+      sessions,
+      manager,
+      account: { get: async () => null },
+      accounts,
+      usage: { get: async () => null },
+      store,
+      previews: new Previews(),
+      pins,
+      trash: new Trash(store, dots, pins),
+      pricing: { table: () => BUILTIN_PRICES },
+    });
+    const post = (body: unknown) =>
+      fetch(`${srv.base}/api/sessions/${sid}/account`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+    const setStop = () =>
+      stops.set(sid, { kind: 'rate_limit', reason: '已达额度上限', attempts: 0, state: 'waiting', retryAt: Date.now() + 3_600_000, cwd, at: Date.now() });
+    return { srv, post, manager, accounts, cfgMap, retrySpy, recv, setStop };
+  }
+
+  it('model 在目标账号不可用返回 400 且文案含「该账号不支持模型」，绑定不变', async () => {
+    const t = await setup();
+    try {
+      const res = await t.post({ account: 'acca', model: 'glm-4.6', wait: true });
+      expect(res.status).toBe(400);
+      expect(((await res.json()) as { error: string }).error).toContain('该账号不支持模型');
+      expect(t.accounts.boundAccount(sid)).toBeNull();
+    } finally {
+      await t.srv.close();
+    }
+  });
+
+  it('model / effort 可用时写入会话配置并广播 session.config', async () => {
+    const t = await setup();
+    try {
+      const res = await t.post({ account: 'acca', model: 'opus', effort: 'high', wait: true });
+      expect(res.status).toBe(200);
+      expect(t.cfgMap.get(sid)).toMatchObject({ model: 'opus', effort: 'high' });
+      expect(t.recv).toContainEqual(
+        expect.objectContaining({ t: 'session.config', sessionId: sid, account: 'acca', config: expect.objectContaining({ model: 'opus', effort: 'high' }) }),
+      );
+      expect(t.accounts.boundAccount(sid)).toBe('acca');
+    } finally {
+      await t.srv.close();
+    }
+  });
+
+  it('run 非布尔 400；run:true 无停止记录 400；run:true 会话执行中 400', async () => {
+    const t = await setup();
+    try {
+      expect((await t.post({ account: 'acca', run: 'true' })).status).toBe(400);
+
+      const noStop = await t.post({ account: 'acca', run: true, wait: true });
+      expect(noStop.status).toBe(400);
+      expect(t.accounts.boundAccount(sid)).toBeNull();
+
+      t.setStop();
+      const runners = (t.manager as unknown as { runners: Map<string, unknown> }).runners;
+      runners.set(sid, { sessionId: sid, status: 'running', alive: true, exited: false, accountId: 'default', config: { model: 'sonnet', effort: 'medium' } });
+      const running = await t.post({ account: 'acca', run: true, wait: true });
+      expect(running.status).toBe(400);
+      expect(((await running.json()) as { error: string }).error).toContain('执行中');
+      runners.delete(sid);
+      expect(t.retrySpy).not.toHaveBeenCalled();
+    } finally {
+      await t.srv.close();
+    }
+  });
+
+  it('空闲且没给 run：只改绑定，不重试；run:true 且有停止记录：重试', async () => {
+    const t = await setup();
+    try {
+      t.setStop();
+      const noRun = await t.post({ account: 'acca', wait: true });
+      expect(noRun.status).toBe(200);
+      expect(t.accounts.boundAccount(sid)).toBe('acca');
+      expect(t.retrySpy).not.toHaveBeenCalled();
+
+      const run = await t.post({ account: DEFAULT_ID, run: true, wait: true });
+      expect(run.status).toBe(200);
+      expect(t.accounts.boundAccount(sid)).toBe(DEFAULT_ID);
+      await vi.waitFor(() => expect(t.retrySpy).toHaveBeenCalledTimes(1));
+    } finally {
+      await t.srv.close();
     }
   });
 });
@@ -639,14 +936,14 @@ describe('buildAccountUsageSegments 边界行为', () => {
     });
     const segs = buildAccountUsageSegments(
       [req('r1', 100, 'default'), req('r2', 200, 'accA'), req('r3', 300, 'accB')],
-      [{ sessionId: 's1', at: 300, from: 'accA', to: 'accB', mode: 'once', forced: false }],
+      [{ sessionId: 's1', at: 300, from: 'accA', to: 'accB', forced: false }],
       BUILTIN_PRICES,
     );
     expect(segs).toHaveLength(3);
     expect(segs[0]).toMatchObject({ account: 'default', from: 100, to: 200, tokens: 150 });
     expect(segs[1]).toMatchObject({ account: 'accA', from: 200, to: 300, tokens: 150 });
     expect(segs[1]!.switch).toBeUndefined();
-    expect(segs[2]).toMatchObject({ account: 'accB', from: 300, to: null, tokens: 150, switch: { mode: 'once', forced: false } });
+    expect(segs[2]).toMatchObject({ account: 'accB', from: 300, to: null, tokens: 150, switch: { forced: false } });
 
     // 委派请求（记在父会话名下、用委派自己的账号或其它后端）不计入轨迹，不会把主会话切成碎段
     const mixed = buildAccountUsageSegments(
@@ -665,8 +962,8 @@ describe('buildAccountUsageSegments 边界行为', () => {
   });
 });
 
-describe('accountOf 两种模式、accountPin 与 accountSwitching', () => {
-  it('切换模式与并行模式均返回实际账号 id，并填 accountPin 与实时 accountSwitching', async () => {
+describe('accountOf 会话绑定与 accountSwitching', () => {
+  it('未绑定回落默认账号、绑定后返回绑定账号 id，并填实时 accountSwitching', async () => {
     const tmp = mkTmp('cosyee-accof-');
     saveEnv(['CLAUDE_CONFIG_DIR', 'COSYEE_HOME']);
     const claudeDir = path.join(tmp, 'claude');
@@ -688,7 +985,6 @@ describe('accountOf 两种模式、accountPin 与 accountSwitching', () => {
         accounts: {
           list: [{ id: 'acca', label: '工作', dir: accA, createdAt: 1 }],
           active: null,
-          mode: 'switch',
           sessions: {},
         },
       }),
@@ -697,44 +993,43 @@ describe('accountOf 两种模式、accountPin 与 accountSwitching', () => {
     const dots = new DotState(store);
     const sessions = new Sessions(dots);
     const accounts = new Accounts({ store, running: () => 0, stop: async () => {}, onChanged: () => {} });
-    let pendingSwitch: { to: string; mode: 'once' | 'pin'; since: number } | null = null;
+    let pendingSwitch: { to: string; since: number } | null = null;
 
     sessions.setFlags({
       isDeleted: () => false,
       pinKind: () => null,
       accountOf: (id) => accounts.resolve(id).id,
-      accountPinOf: (id) => accounts.pinOf(id)?.kind ?? null,
       accountSwitchingOf: () => pendingSwitch,
     });
 
-    // 切换模式：未 pin 时返回全局账号 default，accountPin 为 null
+    // 未绑定：返回全局默认账号
     const s1 = await sessions.get(sid, cwd);
     expect(s1?.account).toBe(DEFAULT_ID);
-    expect(s1?.accountPin).toBeNull();
     expect(s1?.accountSwitching).toBeNull();
+    expect(accounts.boundAccount(sid)).toBeNull();
 
-    // 切换模式：once pin 到 acca
-    accounts.setPin(sid, 'acca', 'once');
-    pendingSwitch = { to: 'acca', mode: 'once', since: 12345 };
+    // 绑定到 acca
+    accounts.bind(sid, 'acca');
+    pendingSwitch = { to: 'acca', since: 12345 };
+    expect(accounts.boundAccount(sid)).toBe('acca');
+    expect(store.state.accounts.sessions[sid]).toBeTruthy();
     const s2 = await sessions.get(sid, cwd);
     expect(s2?.account).toBe('acca');
-    expect(s2?.accountPin).toBe('once');
-    expect(s2?.accountSwitching).toEqual({ to: 'acca', mode: 'once', since: 12345 });
+    expect(s2?.accountSwitching).toEqual({ to: 'acca', since: 12345 });
 
     // SessionDetail 实时附带 accountSwitching（且不污染缓存）
     const d1 = await sessions.detail(sid, cwd);
-    expect(d1.accountSwitching).toEqual({ to: 'acca', mode: 'once', since: 12345 });
+    expect(d1.accountSwitching).toEqual({ to: 'acca', since: 12345 });
     pendingSwitch = null;
     const d2 = await sessions.detail(sid, cwd);
     expect(d2.accountSwitching).toBeNull();
 
-    // 并行模式：清 pin 后返回并行绑定或当前全局账号
-    accounts.clearPin(sid);
-    await accounts.setMode('parallel', false);
-    accounts.bind(sid, 'acca');
-    const s3 = await sessions.get(sid, cwd);
-    expect(s3?.account).toBe('acca');
-    expect(s3?.accountPin).toBeNull();
+    // 解绑后回落默认账号；setDefaultAccount 改的是新会话默认账号，未绑定会话跟随
+    accounts.unbind(sid);
+    expect(accounts.boundAccount(sid)).toBeNull();
+    expect((await sessions.get(sid, cwd))?.account).toBe(DEFAULT_ID);
+    accounts.setDefaultAccount('acca');
+    expect(accounts.resolve(sid).id).toBe('acca');
   });
 });
 
@@ -812,7 +1107,7 @@ describe('StopInfo.account 与 StopInfo.suggest 选择', () => {
 });
 
 describe('WS account-switch 事件推送与 sendToRunner 等待旧进程退出', () => {
-  it('单会话事件仅推给该会话订阅者，全局 "*" 事件推给所有已连接客户端', () => {
+  it('account-switch 事件只推给该会话的订阅者，不再有全局 "*" 广播', () => {
     const tmp = mkTmp('cosyee-ws-acc-');
     const store = new StateStore(path.join(tmp, 'state.json'));
     const dots = new DotState(store);
@@ -842,7 +1137,6 @@ describe('WS account-switch 事件推送与 sendToRunner 等待旧进程退出',
       state: 'waiting',
       from: 'default',
       to: 'accA',
-      mode: 'pin',
       phase: 'tool-running',
     };
     manager.emitAccountSwitch(singleEv);
@@ -851,18 +1145,11 @@ describe('WS account-switch 事件推送与 sendToRunner 等待旧进程退出',
     expect(recvB).toEqual([]);
     expect(recvC).toEqual([]);
 
-    const globalEv: AccountSwitchEvent = {
-      sessionId: '*',
-      state: 'waiting',
-      from: 'default',
-      to: 'accA',
-      waiting: 2,
-    };
-    manager.emitAccountSwitch(globalEv);
-
-    expect(recvA).toContainEqual({ t: 'account-switch', ...globalEv });
-    expect(recvB).toEqual([{ t: 'account-switch', ...globalEv }]);
-    expect(recvC).toEqual([{ t: 'account-switch', ...globalEv }]);
+    // 不再有全局广播：sessionId 为 '*' 时没有订阅者，谁也收不到
+    manager.emitAccountSwitch({ sessionId: '*', state: 'waiting', from: 'default', to: 'accA' });
+    expect(recvA).toEqual([{ t: 'account-switch', ...singleEv }]);
+    expect(recvB).toEqual([]);
+    expect(recvC).toEqual([]);
     expect(onSwitch).toHaveBeenCalledTimes(2);
   });
 
@@ -927,7 +1214,7 @@ describe('WS account-switch 事件推送与 sendToRunner 等待旧进程退出',
       });
 
     const cfg: SessionConfig = { model: 'sonnet', effort: 'medium', permissionMode: 'auto' };
-    (manager as unknown as { sendToRunner: (...args: unknown[]) => void }).sendToRunner(sid, tmp, 'hello after unpin', cfg, {});
+    (manager as unknown as { sendToRunner: (...args: unknown[]) => void }).sendToRunner(sid, tmp, 'hello after switch', cfg, {});
 
     // 同步阶段：旧进程尚未退出，不应立即 createRunner
     expect(oldRunner.shutdown).toHaveBeenCalledTimes(1);

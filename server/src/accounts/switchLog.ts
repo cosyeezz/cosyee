@@ -6,10 +6,7 @@ export interface AccountSwitchLogEntry {
   at: number;
   from: string | null;
   to: string;
-  mode: 'once' | 'pin';
   forced: boolean;
-  /** 额度用尽后自动换号触发 */
-  auto?: true;
 }
 
 /** 单个会话账号切换事件日志（落盘为 <stateDir>/account-switches.jsonl，每行一条 JSON） */
@@ -40,22 +37,20 @@ export class AccountSwitchLog {
       const trimmed = line.trim();
       if (!trimmed) continue;
       try {
+        // 旧日志里的 mode / auto 字段直接忽略
         const obj = JSON.parse(trimmed) as Record<string, unknown> | null;
         if (!obj || typeof obj !== 'object' || Array.isArray(obj)) continue;
         if (obj.sessionId !== sessionId) continue;
         if (typeof obj.at !== 'number' || !Number.isFinite(obj.at)) continue;
         if (obj.from !== null && typeof obj.from !== 'string') continue;
         if (typeof obj.to !== 'string' || !obj.to) continue;
-        if (obj.mode !== 'once' && obj.mode !== 'pin') continue;
         if (typeof obj.forced !== 'boolean') continue;
         out.push({
           sessionId: obj.sessionId,
           at: obj.at,
           from: obj.from,
           to: obj.to,
-          mode: obj.mode,
           forced: obj.forced,
-          ...(obj.auto === true ? { auto: true as const } : {}),
         });
       } catch {
         // 忽略损坏行

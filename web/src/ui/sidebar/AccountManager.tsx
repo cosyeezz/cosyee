@@ -56,7 +56,6 @@ export interface AccountManagerProps {
   now: number;
   /** 账号信息有变化时递增：重读 kiro.rs 引擎状态 */
   version: number;
-  switching: string | null;
   agySwitching: string | null;
   codexSwitching?: string | null;
   codebuddySwitching?: string | null;
@@ -68,7 +67,6 @@ export interface AccountManagerProps {
   notice?: ReactNode;
   onClose: () => void;
   onAdd: (kind: AddDialogKind) => void;
-  onSwitch: (a: AccountEntry) => void;
   onRelogin: (a: AccountEntry) => void;
   onEditApi: (a: AccountEntry) => void;
   /** 编辑账号的模型映射（账号带 modelMap 才显示按钮） */
@@ -351,7 +349,7 @@ function KiroEngineNote({ version, id = 'kiro', label = 'kiro.rs', idle }: { ver
 }
 
 export function AccountManager(p: AccountManagerProps) {
-  const { data, agyData, codexData = null, quotas, kiroBalances, now, switching, agySwitching, codexSwitching = null, codebuddyData = null, codebuddySwitching = null, dshData = null, dshSwitching = null, piData = null, piSwitching = null, covered } = p;
+  const { data, agyData, codexData = null, quotas, kiroBalances, now, agySwitching, codexSwitching = null, codebuddyData = null, codebuddySwitching = null, dshData = null, dshSwitching = null, piData = null, piSwitching = null, covered } = p;
   const scrimRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const { requestClose } = useMorph(panelRef, { scrimRef, restoreFocus: true });
@@ -490,11 +488,7 @@ export function AccountManager(p: AccountManagerProps) {
       >
         {!usable ? (
           kind !== 'api' && <button type="button" className="cz-acct-mgr__btn is-primary" onClick={() => p.onRelogin(a)}>重新登录</button>
-        ) : !a.active && !a.disabled && (
-          <button type="button" className="cz-acct-mgr__btn" disabled={switching !== null} onClick={() => p.onSwitch(a)}>
-            {switching === a.id ? '切换中…' : '切换'}
-          </button>
-        )}
+        ) : null}
         {usable && !a.disabled && !a.delegateDefault && delegateBtn(kind, a.id, '设为委派默认')}
         {kind === 'kiro' && usable && a.kiro?.kirocli === true && !a.disabled && !a.kiro?.kirocliDelegateDefault && delegateBtn('kirocli', a.id, '设为 Kiro CLI 默认')}
         {a.api && !a.codebuddy && <button type="button" className="cz-acct-mgr__btn" onClick={() => p.onEditApi(a)}>编辑</button>}

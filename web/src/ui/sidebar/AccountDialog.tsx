@@ -18,8 +18,8 @@ export interface AccountDialogProps {
   onClose: () => void;
   /** 登录成功（列表需要刷新） */
   onDone: (accountId: string | null) => void;
-  /** 成功后点「切换到该账号」 */
-  onSwitch: (accountId: string) => void;
+  /** 成功后点「切换到该账号」；不传则没有这个按钮（账号绑定在会话上，不再有全局切换） */
+  onSwitch?: (accountId: string) => void;
   /** 添加时切换其它方式（还没开始登录时显示切换） */
   onChangeKind?: (kind: AddKind) => void;
   /** 添加时改用 API Key（旧回调，优先用 onChangeKind） */
@@ -194,14 +194,16 @@ export function AccountDialog({ relogin, resume, onClose, onDone, onSwitch, onCh
   } else if (login.status === 'done') {
     body = <p className="cz-acct-dlg__text">登录成功。</p>;
     const id = login.accountId;
-    buttons = relogin?.active || !id ? (
+    buttons = relogin?.active || !id || !onSwitch ? (
       <button type="button" className="cz-acct-dlg__btn cz-acct-dlg__btn--primary" onClick={() => close()}>完成</button>
     ) : (
       <>
         <button type="button" className="cz-acct-dlg__btn" onClick={() => close()}>完成</button>
-        <button type="button" className="cz-acct-dlg__btn cz-acct-dlg__btn--primary" onClick={() => close(() => onSwitch(id))}>
-          切换到该账号
-        </button>
+        {onSwitch && (
+          <button type="button" className="cz-acct-dlg__btn cz-acct-dlg__btn--primary" onClick={() => close(() => onSwitch(id))}>
+            切换到该账号
+          </button>
+        )}
       </>
     );
   } else {

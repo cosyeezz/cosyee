@@ -63,7 +63,8 @@ export interface ApiAccountDialogProps {
   /** 保存成功（列表需要刷新） */
   onDone: (accountId: string) => void;
   /** 添加成功后点「切换到该账号」 */
-  onSwitch: (accountId: string) => void;
+  /** 成功后点「切换到该账号」；不传则没有这个按钮 */
+  onSwitch?: (accountId: string) => void;
   /** 添加时改用其它方式 */
   onChangeKind?: (kind: AddKind) => void;
   /** 添加时改用 claude.ai 登录（旧回调，优先用 onChangeKind） */
@@ -198,9 +199,11 @@ export function ApiAccountDialog({ edit, tagOptions, onClose, onDone, onSwitch, 
     buttons = (
       <>
         <button type="button" className="cz-acct-dlg__btn" onClick={() => close()}>完成</button>
-        <button type="button" className="cz-acct-dlg__btn cz-acct-dlg__btn--primary" onClick={() => close(() => onSwitch(added))}>
-          切换到该账号
-        </button>
+        {onSwitch && (
+          <button type="button" className="cz-acct-dlg__btn cz-acct-dlg__btn--primary" onClick={() => close(() => onSwitch(added))}>
+            切换到该账号
+          </button>
+        )}
       </>
     );
   } else {

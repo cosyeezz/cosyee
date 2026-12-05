@@ -121,7 +121,7 @@ describe('存储：disabledAccounts 清洗与读写', () => {
 });
 
 describe('Claude 账号：停用闸门', () => {
-  it('list 带 disabled 且不当委派默认；validateTarget / switchTo / setSubagentClaude 拒绝；并行模式绑定停用账号回落当前账号；移除清停用记录', async () => {
+  it('list 带 disabled 且不当委派默认；validateTarget / setDefaultAccount / setSubagentClaude 拒绝；会话绑定停用账号回落 active；移除清停用记录', async () => {
     const { store, accounts } = makeAccounts();
     store.state.delegateDefaultAccounts.claude = 'work0001';
     store.setAccountDisabled('claude', 'work0001', true);
@@ -135,15 +135,11 @@ describe('Claude 账号：停用闸门', () => {
 
     expect(accounts.validateTarget('work0001')).toEqual({ ok: false, code: 400, error: '该账号已停用' });
     expect(accounts.validateTarget('work0002').ok).toBe(true);
-    await expect(accounts.switchTo('work0001', false)).rejects.toMatchObject({ status: 400, message: '该账号已停用，先启用再切换' });
+    expect(() => accounts.setDefaultAccount('work0001')).toThrow('该账号已停用');
     expect(accounts.activeId()).toBe(DEFAULT_ID);
     expect(() => accounts.setSubagentClaude('work0001')).toThrow('账号已停用');
 
-    // pin 到停用账号：resolve 忽略 pin，回落当前账号
-    accounts.setPin('s-pin', 'work0001', 'pin');
-    expect(accounts.resolve('s-pin').id).toBe(DEFAULT_ID);
-
-    await accounts.setMode('parallel', false);
+    // 绑定到停用账号：resolve 忽略绑定，回落 active
     accounts.bind('s-bound', 'work0001');
     accounts.bind('s-ok', 'work0002');
     expect(accounts.resolve('s-bound').id).toBe(DEFAULT_ID);
@@ -188,7 +184,7 @@ describe('HTTP /api/account-disabled', () => {
     return { req, close: () => new Promise<void>((r) => srv.close(() => r())) };
   }
 
-  it('校验参数、404、当前账号 409；停用清掉委派默认并广播；委派默认 / 全局切换拒绝停用账号；可再启用', async () => {
+  it('校验参数、404、当前账号 409；停用清掉委派默认并广播；委派默认 / setDefaultAccount 拒绝停用账号；可再启用', async () => {
     const { store, accounts } = makeAccounts();
     store.state.delegateDefaultAccounts.claude = 'work0001';
     const agyList = [{ id: 'agy00001', label: 'A1', plan: null, loggedIn: true, active: true, isDefault: false, running: 0 }];
@@ -230,8 +226,7 @@ describe('HTTP /api/account-disabled', () => {
       expect(def.json.error).toBe('账号已停用');
       expect(store.state.delegateDefaultAccounts.claude).toBeUndefined();
 
-      const sw = await req('POST', '/api/accounts/switch', { id: 'work0001' });
-      expect(sw.status).toBe(400);
+      expect(() => accounts.setDefaultAccount('work0001')).toThrow('该账号已停用');
       expect(accounts.activeId()).toBe(DEFAULT_ID);
 
       const on = await post({ family: 'claude', id: 'work0001', disabled: false });
@@ -254,7 +249,7 @@ describe('委派候选池不含停用账号', () => {
     });
     const stateFile = path.join(tmp, 'state.json');
     writeJson(stateFile, {
-      accounts: { list: accountsList, active: null, mode: 'switch', sessions: {} },
+      accounts: { list: accountsList, active: null, sessions: {} },
       disabledAccounts: { claude: ['work0001'] },
     });
     const srv = await startServer({ port: 0, webDist: null, stateFile, claudePath: path.join(tmp, 'no-such-claude') });

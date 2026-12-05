@@ -1,6 +1,6 @@
 // 前端访问后端的唯一入口。UI 组件只调用这里的函数；开发阶段可以用 web/src/mock 下的数据代替。
 import type {
-  AgyAccountList, BrowserHistoryItem, BrowserMarks, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateAccountGroup, AccountFamily, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, AccountMode, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, ModelMapOptions, LedgerBackend, LedgerSummary, LedgerSummaryRange, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SessionActivity as SessionActivitySummary, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechSettingsPatch, SpeechSettingsView, SpeechStatus, SpeechTestOptions, SpeechTestResult, SpeechUsageKind, SpeechUsageView, SubagentConfig, SubagentMode, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, UsageInfo, VideoSettings, VideoStatus, Workspace,
+  AgyAccountList, BrowserHistoryItem, BrowserMarks, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateAccountGroup, AccountFamily, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, ModelMapOptions, LedgerBackend, LedgerSummary, LedgerSummaryRange, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SessionActivity as SessionActivitySummary, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechSettingsPatch, SpeechSettingsView, SpeechStatus, SpeechTestOptions, SpeechTestResult, SpeechUsageKind, SpeechUsageView, SubagentConfig, SubagentMode, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, UsageInfo, VideoSettings, VideoStatus, Workspace,
   EvolveApplyInput, EvolveChange, EvolveIssue, EvolveIssueList, EvolveListResult, EvolveMemoryView, EvolveMetrics, EvolveReportInput, IssueLayer, IssueStatus, MonitorStats, NetworkFixPrompt, NetworkStatus, SessionUsageByAccount,
   TailnetAuthKey, TailnetAuthKeyInput, TailnetCredInfo, TailnetCredInput, TailnetDeviceList, TailnetOpResult, TailnetOverview, TailnetPruneResult, TransferRecord, TransferState, TransferTarget,
   CollabInfo, CollabPeersResponse, CollabSettings,
@@ -230,13 +230,19 @@ export const api = {
   sessionUsage: (id: string, cwd: string) => req<SessionUsage>('GET', `/api/sessions/${id}/usage?${q({ cwd })}`),
   /** 会话按账号分段的用量与成本（含账号切换事件） */
   sessionUsageByAccount: (id: string) => req<SessionUsageByAccount>('GET', `/api/sessions/${encodeURIComponent(id)}/usage/by-account`),
-  /** 单会话切换执行账号（立即返回 202 pending 或同账号 200；冲突 409 / 不存在 404）；wait = 等切换完成再返回 200 */
-  switchSessionAccount: (id: string, account: string, mode: 'once' | 'pin', force = false, wait = false) =>
+  /**
+   * 会话换绑账号（立即返回 202 pending 或同账号 200；冲突 409 / 不存在 404）；wait = 等切换完成再返回 200。
+   * model / effort 同时应用（目标账号不支持该模型时 400）；run = 切号后重试（只在会话有停止记录时允许）；
+   * 不传 run 时只改绑定：空闲会话不执行，执行中的会话在安全点自己换号
+   */
+  switchSessionAccount: (id: string, o: { account: string; model?: string; effort?: string; run?: boolean; wait?: boolean; force?: boolean }) =>
     reqDetailed<{ ok: true; pending?: boolean }>('POST', `/api/sessions/${encodeURIComponent(id)}/account`, {
-      account,
-      mode,
-      ...(force ? { force: true } : {}),
-      ...(wait ? { wait: true } : {}),
+      account: o.account,
+      ...(o.model ? { model: o.model } : {}),
+      ...(o.effort ? { effort: o.effort } : {}),
+      ...(o.run ? { run: true } : {}),
+      ...(o.wait ? { wait: true } : {}),
+      ...(o.force ? { force: true } : {}),
     }),
   /** 取消等待安全点中的单会话账号切换 */
   cancelSessionAccountSwitch: (id: string) =>
@@ -247,9 +253,6 @@ export const api = {
   /** 新会话草稿选 / 清执行账号：服务端立即固定并用该账号重新预热，返回新进程的上下文 */
   setDraftAccount: (id: string, cwd: string, account: string | null) =>
     req<ContextUsage | null>('POST', `/api/sessions/${encodeURIComponent(id)}/draft-account`, { cwd, account }),
-  /** 取消单会话账号固定（下一轮生效，恢复跟随全局账号） */
-  unpinSessionAccount: (id: string) =>
-    req<{ ok: true }>('POST', `/api/sessions/${encodeURIComponent(id)}/account/unpin`, {}),
   rename: (id: string, cwd: string, title: string) => req<{ ok: true }>('POST', `/api/sessions/${id}/rename`, { cwd, title }),
   /** 分支：把 targetId 这条用户消息之前（省略 targetId 则整份）的记录复制成一个新会话（源会话不变），返回新会话 id */
   forkSession: (id: string, cwd: string, targetId?: string) =>
@@ -333,11 +336,9 @@ export const api = {
   account: () => req<Account | null>('GET', '/api/account'),
   /** 多账号：列表、切换（有执行中的会话时抛 ApiError，status 409，data.running = 数量）、添加 / 重新登录、移除 */
   accounts: () => req<AccountList>('GET', '/api/accounts'),
-  /** 各账号剩余额度汇总（复用服务端按账号缓存；API 账号为 null） */
-  accountsQuota: () => req<Record<string, UsageInfo | null>>('GET', '/api/accounts/quota'),
-  switchAccount: (id: string, force = false) => reqDetailed<{ ok: true }>('POST', '/api/accounts/switch', { id, force }),
-  /** 强制立即中断正在等待安全点的全局账号切换 */
-  forceGlobalAccountSwitch: () => req<{ forced: number }>('POST', '/api/accounts/force-switch', {}),
+  /** 各账号剩余额度汇总（复用服务端按账号缓存；API 账号为 null）；refresh = 强制刷新 */
+  accountsQuota: (o: { refresh?: boolean } = {}) =>
+    req<Record<string, UsageInfo | null>>('GET', `/api/accounts/quota${o.refresh ? '?refresh=1' : ''}`),
   startAccountLogin: (o: { label?: string; accountId?: string }) => req<AccountLogin>('POST', '/api/accounts/login', o),
   accountLogin: (loginId: string) => req<AccountLogin>('GET', `/api/accounts/login/${encodeURIComponent(loginId)}`),
   submitAccountCode: (loginId: string, code: string) =>
@@ -347,10 +348,6 @@ export const api = {
   removeAccount: (id: string) => reqDetailed<{ ok: true }>('POST', '/api/accounts/remove', { id }),
   /** 删掉列表里被隐藏的重复账号（同一个账号添加了多次）；默认 / 当前 / 忙碌的条目跳过 */
   dedupeAccounts: () => req<AccountDedupeResult>('POST', '/api/accounts/dedupe', {}),
-  /** 切换模式 / 并行模式；回到切换模式时其它账号有执行中的会话抛 ApiError 409（data.running），force 强制停止 */
-  setAccountMode: (mode: AccountMode, force = false) => reqDetailed<{ ok: true }>('POST', '/api/accounts/mode', { mode, force }),
-  /** 主会话额度用尽时自动换同类型账号的开关 */
-  setAutoSwitchAccount: (enabled: boolean) => req<{ ok: true; enabled: boolean }>('POST', '/api/accounts/auto-switch', { enabled }),
   /** 设置或清除某个账号类型的默认委派账号 */
   setDelegateDefaultAccount: (group: DelegateAccountGroup, accountId: string | null) =>
     req<{ ok: true; group: DelegateAccountGroup; accountId: string | null; defaultAccounts: Partial<Record<DelegateAccountGroup, string>> }>(

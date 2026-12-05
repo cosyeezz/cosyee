@@ -99,7 +99,6 @@ describe('Manager.planHandoff', () => {
   function setupWithAccount(validate: (acc: string) => any) {
     const store = new StateStore(path.join(dir, 'state.json'));
     const bound: [string, string][] = [];
-    const pinned: [string, string, string][] = [];
     const planMem = createPlanStore();
     const m = new Manager({
       dots: new DotState(store),
@@ -108,7 +107,6 @@ describe('Manager.planHandoff', () => {
       accounts: {
         bind: (id: string, acc: string) => bound.push([id, acc]),
         validateTarget: validate,
-        setPin: (id: string, acc: string, kind: string) => pinned.push([id, acc, kind]),
       } as any,
     } as any);
     const anyM = m as any;
@@ -121,25 +119,24 @@ describe('Manager.planHandoff', () => {
     anyM.runners.set(SID, fake);
     const sent: any[] = [];
     anyM.sendInternal = (...a: any[]) => sent.push(a);
-    return { m, fake, sent, bound, pinned, plans: planMem.plans };
+    return { m, fake, sent, bound, plans: planMem.plans };
   }
 
-  it('指定账号：新会话固定到该账号，原会话账号不动', async () => {
-    const { m, fake, sent, bound, pinned } = setupWithAccount(() => ({ ok: true, dir: '/acc2' }));
+  it('指定账号：新会话绑定到该账号，原会话账号不动', async () => {
+    const { m, fake, sent, bound } = setupWithAccount(() => ({ ok: true, dir: '/acc2' }));
     const { sessionId: newId } = await m.planHandoff(SID, 'p1', { account: 'acc2' });
     expect(fake.interrupted).toBe(1);
-    expect(pinned).toEqual([[newId, 'acc2', 'pin']]);
     expect(bound).toEqual([[newId, 'acc2']]);
-    expect(pinned.some(([id]) => id === SID)).toBe(false);
+    expect(bound.some(([id]) => id === SID)).toBe(false);
     expect(sent).toHaveLength(1);
   });
 
   it('指定账号无效：报错，原会话没被中断、计划记录没写', async () => {
-    const { m, fake, sent, pinned, plans } = setupWithAccount(() => ({ ok: false, code: 410, error: '账号登录已失效' }));
+    const { m, fake, sent, bound, plans } = setupWithAccount(() => ({ ok: false, code: 410, error: '账号登录已失效' }));
     await expect(m.planHandoff(SID, 'p1', { account: 'acc2' })).rejects.toMatchObject({ status: 410 });
     expect(fake.interrupted).toBe(0);
     expect(sent).toHaveLength(0);
-    expect(pinned).toHaveLength(0);
+    expect(bound).toHaveLength(0);
     expect(plans.size).toBe(0);
   });
 

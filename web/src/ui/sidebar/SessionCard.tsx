@@ -65,8 +65,6 @@ export interface SessionCardTarget {
   dot: SessionDot;
   pinned: PinKind | null;
   account?: string | null;
-  /** 会话单独指定了账号：固定 / 单次 */
-  accountPin?: 'pin' | 'once' | null;
   config?: SessionConfig;
   lastModel?: string;
   plan?: PlanBrief;
@@ -748,8 +746,7 @@ function SessionCardBody({
     ),
   });
   if (target.account) {
-    const pin = target.accountPin === 'pin' ? ' · 固定' : target.accountPin === 'once' ? ' · 单次' : '';
-    facts.push({ key: 'account', label: '账号', value: `${target.account}${pin}` });
+    facts.push({ key: 'account', label: '账号', value: target.account });
   }
   if (target.kind === 'session' && target.persistent && target.persistent > 0) {
     facts.push({ key: 'persistent', label: '常驻后台', value: `${target.persistent} 个任务` });

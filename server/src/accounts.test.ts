@@ -8,7 +8,7 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import type { ChildProcess } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { Accounts, DEFAULT_ID, findLoginUrl, stripAnsi, type AccountsDeps, type GlobalSwitchDrainOutcome, type GlobalSwitchEvent } from './accounts/index.js';
+import { Accounts, DEFAULT_ID, findLoginUrl, stripAnsi, type AccountsDeps } from './accounts/index.js';
 import { readApiConfig } from './accounts/api-config.js';
 import { DEFAULT_CODEBUDDY_MODEL_MAP } from './codebuddy/anthropic.js';
 import { ensureLinks, unlinkShared } from './accounts/links.js';
@@ -210,7 +210,7 @@ function addAccount(a: ReturnType<typeof makeAccounts>, uuid: string, name: stri
 }
 
 describe('Accounts', () => {
-  it('登录添加账号、列表不含邮箱、切换后子进程带 CLAUDE_CONFIG_DIR，会话目录仍是基础目录', async () => {
+  it('登录添加账号、列表不含邮箱、设为默认账号后子进程带 CLAUDE_CONFIG_DIR，会话目录仍是基础目录', async () => {
     loginFiles(base, 'u-default', 'Main');
     const { accounts, events, proc, env, store } = makeAccounts();
     const login = accounts.startLogin({ label: '工作' });
@@ -239,15 +239,15 @@ describe('Accounts', () => {
     ]);
     expect(list.list[1]!.label).toBe('工作');
 
-    await accounts.switchTo(id, false);
-    expect(events).toEqual(['reload']);
+    accounts.setDefaultAccount(id);
+    expect(events).toEqual(['refresh']); // 不整页刷新
     expect(activeConfigDir()).toBe(dir);
     expect(claudeEnv().CLAUDE_CONFIG_DIR).toBe(dir);
     expect(projectsDir()).toBe(path.join(base, 'projects'));
     expect(store.state.accounts.active).toBe(id);
 
     await expect(accounts.remove(id)).rejects.toThrow(/当前账号/);
-    await accounts.switchTo(DEFAULT_ID, false);
+    accounts.setDefaultAccount(DEFAULT_ID);
     expect(activeConfigDir()).toBeNull();
     expect(claudeEnv().CLAUDE_CONFIG_DIR).toBe(base); // 默认账号沿用外部环境
     await accounts.remove(id);
@@ -256,85 +256,85 @@ describe('Accounts', () => {
     expect(fs.existsSync(path.join(base, 'settings.json'))).toBe(true);
   });
 
-  it('有执行中的会话时走安全点排空而非抛 RunningError，force=true 透传给 drainSession', async () => {
+  it('设为默认账号：有执行中的会话也不排空、不停进程，只写 active 并通知刷新；已是默认账号什么都不做', async () => {
     loginFiles(base, 'u-default', 'Main');
-    const drainCalls: Array<{ id: string; force?: boolean; reason?: string }> = [];
-    const exited: string[] = [];
-    const resumed: Array<{ id: string; phase: string; reason: string }> = [];
-    const { accounts, events, proc, env } = makeAccounts({
-      running: 2,
-      extraDeps: {
-        listSessions: () => [
-          { id: 's-1', accountId: DEFAULT_ID, running: true, cwd: tmp },
-          { id: 's-2', accountId: DEFAULT_ID, running: true, cwd: tmp },
-        ],
-        drainSession: async (sid, o) => {
-          drainCalls.push({ id: sid, force: o?.force, reason: o?.reason });
-          return o?.force ? 'forced' : 'tool-boundary';
-        },
-        awaitRunnerExit: async (sid) => { exited.push(sid); },
-        cancelSessionDrain: () => {},
-        resumeSession: async (sid, phase, reason) => { resumed.push({ id: sid, phase, reason }); },
-        resumeStaggerMs: 0,
-      },
-    });
-    const login = accounts.startLogin({});
-    loginFiles(env().CLAUDE_CONFIG_DIR!, 'u-2', 'Two');
-    proc().exit(0);
-    const id = accounts.getLogin(login.loginId).accountId!;
-    await accounts.switchTo(id, false);
-    expect(events).toEqual(['reload']); // 不调用 stop/resetAll
-    expect(drainCalls).toEqual([
-      { id: 's-1', force: false, reason: 'account' },
-      { id: 's-2', force: false, reason: 'account' },
-    ]);
-    expect(exited).toEqual(['s-1', 's-2']);
-    expect(resumed).toEqual([
-      { id: 's-1', phase: 'tool-boundary', reason: 'account' },
-      { id: 's-2', phase: 'tool-boundary', reason: 'account' },
-    ]);
+    const a = makeAccounts({ running: { [DEFAULT_ID]: 2 } });
+    const { accounts, events, store } = a;
+    const work = addAccount(a, 'u-work', 'Work', '工作');
+    events.length = 0;
 
-    drainCalls.length = 0;
-    await accounts.switchTo(DEFAULT_ID, true);
-    expect(drainCalls.every((c) => c.force === true)).toBe(true);
+    accounts.setDefaultAccount(work.id);
+    expect(events).toEqual(['refresh']); // 没有 stop / reload
+    expect(store.state.accounts.active).toBe(work.id);
+    expect(activeConfigDir()).toBe(work.dir);
+    events.length = 0;
+    accounts.setDefaultAccount(work.id);
+    expect(events).toEqual([]);
+    expect(() => accounts.setDefaultAccount('nope')).toThrow(/不存在/);
+    // list() 不再带 mode / autoSwitch
+    const l = accounts.list() as unknown as Record<string, unknown>;
+    expect('mode' in l).toBe(false);
+    expect('autoSwitch' in l).toBe(false);
   });
 
-  it('并行模式：会话按绑定的账号运行，切换当前账号不停进程，只影响新会话', async () => {
+  it('会话绑定账号：绑定的会话不随默认账号变；没绑定的跟默认账号；绑定失效回落默认', async () => {
     loginFiles(base, 'u-default', 'Main');
     const a = makeAccounts({ running: { [DEFAULT_ID]: 1 } });
     const { accounts, events, store } = a;
     const work = addAccount(a, 'u-work', 'Work', '工作');
-    expect(accounts.list().mode).toBe('switch');
-
-    await accounts.setMode('parallel', false);
-    expect(accounts.list().mode).toBe('parallel');
-    expect(events).toEqual(['refresh']);
 
     accounts.bind('s-old', DEFAULT_ID);
-    await accounts.switchTo(work.id, false); // 默认账号有会话在跑也不拦
-    expect(events).toEqual(['refresh', 'refresh']);
+    accounts.setDefaultAccount(work.id); // 默认账号有会话在跑也不拦
+    expect(events).toEqual(['refresh']);
     expect(activeConfigDir()).toBe(work.dir);
     expect(accounts.resolve('s-old')).toEqual({ id: DEFAULT_ID, dir: null });
     expect(accounts.resolve('s-new')).toEqual({ id: work.id, dir: work.dir });
     expect(accounts.displayName(work.id)).toBe('工作');
     expect(accounts.displayName(DEFAULT_ID)).toBe('Main');
+    expect(accounts.boundAccount('s-old')).toBe(DEFAULT_ID);
+    expect(accounts.boundAccount('s-new')).toBeNull();
 
-    // 换回切换模式：其它账号（默认账号）有执行中的会话，走安全点排空而不调用 stop
-    events.length = 0;
-    await accounts.setMode('switch', false);
-    expect(events).toEqual(['refresh']); // 当前账号不变，轻量刷新不整页刷新
-    expect(store.state.accounts.mode).toBe('switch');
-    // 切换模式下所有会话都用当前账号
+    // 去掉绑定后跟默认账号
+    accounts.unbind('s-old');
     expect(accounts.resolve('s-old')).toEqual({ id: work.id, dir: work.dir });
+    expect(store.state.accounts.sessions['s-old']).toBeUndefined();
   });
 
-  it('并行模式：有执行中会话的账号不能移除；移除后绑定它的会话改用当前账号', async () => {
+  it('resolve：绑定账号停用 / 未登录 / 目录没了都回落默认账号，不改绑定', async () => {
+    loginFiles(base, 'u-default', 'Main');
+    const a = makeAccounts();
+    const { accounts, store } = a;
+    const w1 = addAccount(a, 'u-w1', 'W1');
+    const w2 = addAccount(a, 'u-w2', 'W2');
+    accounts.setDefaultAccount(w2.id);
+    accounts.bind('s1', w1.id);
+    expect(accounts.resolve('s1')).toEqual({ id: w1.id, dir: w1.dir });
+
+    store.setAccountDisabled('claude', w1.id, true);
+    expect(accounts.resolve('s1')).toEqual({ id: w2.id, dir: w2.dir });
+    store.setAccountDisabled('claude', w1.id, false);
+    expect(accounts.resolve('s1').id).toBe(w1.id);
+
+    accounts.invalidateLoginCache();
+    fs.rmSync(path.join(w1.dir, '.credentials.json'));
+    accounts.invalidateLoginCache();
+    expect(accounts.resolve('s1').id).toBe(w2.id);
+    loginFiles(w1.dir, 'u-w1', 'W1');
+    accounts.invalidateLoginCache();
+    expect(accounts.resolve('s1').id).toBe(w1.id);
+    expect(store.state.accounts.sessions.s1).toBe(w1.id);
+
+    fs.rmSync(w1.dir, { recursive: true, force: true });
+    accounts.invalidateLoginCache();
+    expect(accounts.resolve('s1').id).toBe(w2.id);
+  });
+
+  it('有执行中会话的账号不能移除；移除后绑定它的会话改用当前账号', async () => {
     loginFiles(base, 'u-default', 'Main');
     const running: Record<string, number> = {};
     const a = makeAccounts({ running });
     const { accounts, events, store } = a;
     const two = addAccount(a, 'u-2', 'Two');
-    await accounts.setMode('parallel', false);
     accounts.bind('s1', two.id);
     expect(accounts.resolve('s1').id).toBe(two.id);
     running[two.id] = 1;
@@ -345,7 +345,6 @@ describe('Accounts', () => {
     expect(events).toEqual([`reset:${two.id}`, 'refresh']);
     expect(store.state.accounts.sessions).toEqual({});
     expect(accounts.resolve('s1')).toEqual({ id: DEFAULT_ID, dir: null });
-    await expect(accounts.setMode('bogus', false)).rejects.toThrow(/mode/);
   });
 
   it('重复添加同一账号失败并清理目录；取消登录也清理目录', async () => {
@@ -368,9 +367,9 @@ describe('Accounts', () => {
     expect(accounts.list().list).toHaveLength(1);
   });
 
-  it('未登录的账号不能切换', async () => {
+  it('未登录的账号不能设为默认', async () => {
     const { accounts } = makeAccounts();
-    await expect(accounts.switchTo('nope', false)).rejects.toThrow(/不存在/);
+    expect(() => accounts.setDefaultAccount('nope')).toThrow(/不存在/);
   });
 
   it('API 账号：添加后列表不含密钥、切换后子进程带 API Key / Base URL，修改时留空密钥沿用原来的', async () => {
@@ -392,7 +391,7 @@ describe('Accounts', () => {
       expect(accounts.displayName(id)).toBe('代理');
       expect(() => accounts.startLogin({ accountId: id })).toThrow(/不需要登录/);
 
-      await accounts.switchTo(id, false);
+      accounts.setDefaultAccount(id);
       let env = claudeEnv();
       expect(env.ANTHROPIC_AUTH_TOKEN).toBe('sk-secret-123456');
       expect(env.ANTHROPIC_API_KEY).toBeUndefined(); // 外部环境的同名变量被去掉
@@ -409,7 +408,7 @@ describe('Accounts', () => {
       expect(accounts.list().list.find((a) => a.id === id)!.name).toBe('代理');
 
       // 默认账号 / OAuth 账号不受影响，也不能改成 API 账号
-      await accounts.switchTo(DEFAULT_ID, false);
+      accounts.setDefaultAccount(DEFAULT_ID);
       expect(claudeEnv().ANTHROPIC_API_KEY).toBe('outer-key');
       await expect(accounts.saveApi({ id: DEFAULT_ID, apiKey: 'x' })).rejects.toThrow(/默认账号/);
       await accounts.remove(id);
@@ -519,7 +518,7 @@ describe('Accounts', () => {
     expect(store.state.accounts.list).toHaveLength(5);
 
     // 若当前活跃账号切换到了 dupnew01：优先显示当前活跃的 dupnew01（隐藏 dupold01）
-    await accounts.switchTo('dupnew01', false);
+    accounts.setDefaultAccount('dupnew01');
     expect(accounts.list().list.map((x) => x.id)).toEqual([DEFAULT_ID, 'dupnew01', 'unauth01', 'unauth02']);
     expect(accounts.list().list.find((x) => x.id === 'dupnew01')?.active).toBe(true);
 
@@ -624,8 +623,7 @@ describe('Accounts', () => {
     const dirBusy = mkHist('busy0001', 400, '执行中重复', 'u-same');
     const dirLogin = mkHist('login001', 500, '登录中重复', 'u-same');
 
-    await accounts.setMode('parallel', false);
-    await accounts.switchTo('dupdef01', false);
+    accounts.setDefaultAccount('dupdef01');
     accounts.bind('s-bound', 'rm000001');
     running['busy0001'] = 1;
     const loginJob = accounts.startLogin({ accountId: 'login001' });
@@ -653,7 +651,7 @@ describe('Accounts', () => {
     // 解除执行中与登录中，再切回默认账号后，剩余 3 个重复项（dupdef01 / busy0001 / login001）均可清掉
     running['busy0001'] = 0;
     accounts.cancelLogin(loginJob.loginId);
-    await accounts.switchTo(DEFAULT_ID, false);
+    accounts.setDefaultAccount(DEFAULT_ID);
     expect(accounts.list().duplicates).toBe(3);
 
     const r2 = await accounts.dedupe();
@@ -720,19 +718,23 @@ describe('Accounts', () => {
     }
   });
 
-  it('pins 持久化与坏数据过滤', () => {
+  it('\u8fc1\u79fb\uff1a\u65e7 pins / mode \u5e76\u5165\u4f1a\u8bdd\u7ed1\u5b9a\uff08pin \u8986\u76d6\u3001once \u53ea\u8865\u7a7a\u7f3a\uff09\uff0c\u4e4b\u540e\u4e22\u5f03\u5b57\u6bb5\uff1b\u91cd\u590d\u8fc1\u79fb\u7ed3\u679c\u4e0d\u53d8\uff0c\u574f\u6570\u636e\u8fc7\u6ee4', () => {
     const accDir = path.join(root, 'acc1');
     fs.mkdirSync(accDir, { recursive: true });
     const stateFile = path.join(tmp, 'pins-state.json');
+    const S = (n: number) => `${String(n).repeat(8)}-${String(n).repeat(4)}-4${String(n).repeat(3)}-8${String(n).repeat(3)}-${String(n).repeat(12)}`;
     writeJson(stateFile, {
+      autoSwitchAccount: false,
       accounts: {
         list: [{ id: 'acc1', label: 'A1', dir: accDir, createdAt: 100 }],
         active: null,
-        mode: 'switch',
-        sessions: {},
+        mode: 'parallel',
+        sessions: { [S(1)]: 'default', [S(2)]: 'default', [S(3)]: 'acc1' },
         pins: {
-          '11111111-1111-4111-8111-111111111111': { account: 'acc1', kind: 'pin' },
-          '22222222-2222-4222-8222-222222222222': { account: 'default', kind: 'once' },
+          [S(1)]: { account: 'acc1', kind: 'pin' }, // pin \u8986\u76d6\u5df2\u6709\u7ed1\u5b9a
+          [S(2)]: { account: 'acc1', kind: 'once' }, // once \u4e0d\u8986\u76d6\u5df2\u6709\u7ed1\u5b9a
+          [S(4)]: { account: 'acc1', kind: 'once' }, // once \u6ca1\u6709\u7ed1\u5b9a\u65f6\u5199\u5165
+          [S(5)]: { account: 'default', kind: 'pin' },
           'bad-missing-acc': { account: 'nope', kind: 'pin' },
           'bad-kind': { account: 'acc1', kind: 'invalid' },
           'bad/id': { account: 'acc1', kind: 'pin' },
@@ -741,181 +743,72 @@ describe('Accounts', () => {
       },
     });
     const store = new StateStore(stateFile);
-    expect(store.state.accounts.pins).toEqual({
-      '11111111-1111-4111-8111-111111111111': { account: 'acc1', kind: 'pin' },
-      '22222222-2222-4222-8222-222222222222': { account: 'default', kind: 'once' },
-    });
+    const expected = { [S(1)]: 'acc1', [S(2)]: 'default', [S(3)]: 'acc1', [S(4)]: 'acc1', [S(5)]: 'default' };
+    expect(store.state.accounts.sessions).toEqual(expected);
+    const acc = store.state.accounts as unknown as Record<string, unknown>;
+    expect('pins' in acc).toBe(false);
+    expect('mode' in acc).toBe(false);
+    expect('autoSwitchAccount' in (store.state as unknown as Record<string, unknown>)).toBe(false);
+
+    // \u5e42\u7b49\uff1a\u628a\u8fc1\u79fb\u540e\u7684\u72b6\u6001\u518d\u8bfb\u4e00\u904d\u7ed3\u679c\u4e0d\u53d8
+    const again = path.join(tmp, 'pins-state2.json');
+    writeJson(again, { accounts: store.state.accounts });
+    expect(new StateStore(again).state.accounts).toEqual(store.state.accounts);
   });
 
-  it('resolve：pin / once / 并行模式组合，不可用 pin 回落，删除账号清 pin', async () => {
+  it('MCP \u540c\u6b65\uff1a\u9ed8\u8ba4\u8d26\u53f7\u6709\u8fdb\u7a0b\u65f6\u63a8\u8fdf\uff0c\u8fdb\u7a0b\u6570\u5f52\u96f6\u65f6\u8865\u505a\uff1b\u5176\u5b83\u8d26\u53f7\u5f52\u96f6\u65f6\u540c\u6b65\u81ea\u5df1', async () => {
     loginFiles(base, 'u-default', 'Main');
-    const a = makeAccounts();
-    const { accounts, store } = a;
-    const w1 = addAccount(a, 'u-w1', 'W1');
-    const w2 = addAccount(a, 'u-w2', 'W2');
+    const masterFile = path.join(base, '.claude.json');
+    writeJson(masterFile, { oauthAccount: { accountUuid: 'u-default', displayName: 'Main' }, mcpServers: { a: { command: 'a' } } });
+    const running: Record<string, number> = { [DEFAULT_ID]: 1 };
+    const a = makeAccounts({ running });
+    const { accounts } = a;
+    const w = addAccount(a, 'u-w', 'W'); // \u6dfb\u52a0\u65f6\u9ed8\u8ba4\u8d26\u53f7\u6709\u8fdb\u7a0b\uff1a\u540c\u6b65\u88ab\u63a8\u8fdf
+    expect(readJson(path.join(w.dir, '.claude.json')).mcpServers).toBeUndefined();
 
-    // 切换模式：pin 与 once 都优先于全局 active (default)
-    accounts.setPin('s-pin', w1.id, 'pin');
-    accounts.setPin('s-once', w2.id, 'once');
-    expect(accounts.pinOf('s-pin')).toEqual({ account: w1.id, kind: 'pin' });
-    expect(accounts.pinOf('s-once')).toEqual({ account: w2.id, kind: 'once' });
-    expect(accounts.resolve('s-pin')).toEqual({ id: w1.id, dir: w1.dir });
-    expect(accounts.resolve('s-once')).toEqual({ id: w2.id, dir: w2.dir });
-    expect(accounts.resolve('s-normal')).toEqual({ id: DEFAULT_ID, dir: null });
+    // \u9ed8\u8ba4\u8d26\u53f7\u8fd8\u6709\u8fdb\u7a0b\uff1a\u4ecd\u7136\u4e0d\u540c\u6b65
+    accounts.onProcessesIdle(DEFAULT_ID);
+    expect(readJson(path.join(w.dir, '.claude.json')).mcpServers).toBeUndefined();
 
-    // clearOncePins 只清 once，保留 pin
-    expect(accounts.clearOncePins()).toEqual(['s-once']);
-    expect(accounts.pinOf('s-once')).toBeNull();
-    expect(accounts.pinOf('s-pin')).toEqual({ account: w1.id, kind: 'pin' });
+    // \u9ed8\u8ba4\u8d26\u53f7\u8fdb\u7a0b\u6570\u5f52\u96f6\uff1a\u8865\u505a
+    running[DEFAULT_ID] = 0;
+    accounts.onProcessesIdle(DEFAULT_ID);
+    expect(readJson(path.join(w.dir, '.claude.json')).mcpServers).toEqual({ a: { command: 'a' } });
 
-    // 并行模式：setPin 一律归一为 kind 'pin'，且优先于 sessions 绑定
-    await accounts.setMode('parallel', false);
-    accounts.bind('s-par', DEFAULT_ID);
-    accounts.setPin('s-par', w2.id, 'once');
-    expect(accounts.pinOf('s-par')).toEqual({ account: w2.id, kind: 'pin' });
-    expect(accounts.resolve('s-par')).toEqual({ id: w2.id, dir: w2.dir });
-
-    // pin 指向未登录账号时忽略 pin 回落到原逻辑（并行模式回落到绑定账号 default）
-    fs.rmSync(path.join(w2.dir, '.credentials.json'));
-    expect(accounts.resolve('s-par')).toEqual({ id: DEFAULT_ID, dir: null });
-
-    // 恢复登录并删除账号：removeOne 同步清掉指向它的 pin，不影响其它 pin
-    loginFiles(w2.dir, 'u-w2', 'W2');
-    expect(accounts.resolve('s-par')).toEqual({ id: w2.id, dir: w2.dir });
-    await accounts.remove(w2.id);
-    expect(accounts.pinOf('s-par')).toBeNull();
-    expect(store.state.accounts.pins['s-par']).toBeUndefined();
-    expect(accounts.pinOf('s-pin')).toEqual({ account: w1.id, kind: 'pin' });
-
-    // clearPin 清除单个 pin
-    accounts.clearPin('s-pin');
-    expect(accounts.pinOf('s-pin')).toBeNull();
+    // \u5176\u5b83\u8d26\u53f7\uff1a\u4e3b\u6587\u4ef6\u6539\u4e86 MCP\uff0c\u8be5\u8d26\u53f7\u8fd8\u6709\u8fdb\u7a0b\u65f6\u4e0d\u540c\u6b65\uff0c\u5f52\u96f6\u540e\u540c\u6b65
+    writeJson(masterFile, { ...readJson(masterFile), mcpServers: { a: { command: 'a' }, b: { command: 'b' } } });
+    running[w.id] = 1;
+    accounts.onProcessesIdle(w.id);
+    expect(readJson(path.join(w.dir, '.claude.json')).mcpServers.b).toBeUndefined();
+    running[w.id] = 0;
+    accounts.onProcessesIdle(w.id);
+    expect(readJson(path.join(w.dir, '.claude.json')).mcpServers.b).toEqual({ command: 'b' });
+    // \u5f52\u96f6\u901a\u77e5\u4e0d\u8ba4\u8bc6\u7684\u8d26\u53f7\u4e0d\u62a5\u9519
+    expect(() => accounts.onProcessesIdle('nope')).not.toThrow();
   });
 
-  it('全局切换：清 once、跳过 pin、等待中发 sessionId:* 事件并支持 forceGlobalSwitch', async () => {
+  it('init\uff1a\u542f\u52a8\u65f6\u5bf9\u6240\u6709\u5f53\u524d\u6ca1\u6709\u8fdb\u7a0b\u7684\u8d26\u53f7\u8865\u94fe\u63a5\u5e76\u540c\u6b65 MCP\uff08\u4e0d\u53ea\u5f53\u524d\u8d26\u53f7\uff09\uff0c\u76ee\u5f55\u6ca1\u4e86\u7684\u8d26\u53f7\u4e0d\u91cd\u5efa', () => {
     loginFiles(base, 'u-default', 'Main');
-    const switchEvents: GlobalSwitchEvent[] = [];
-    const drainResolvers = new Map<string, (outcome: GlobalSwitchDrainOutcome) => void>();
-    const drainedIds: string[] = [];
-    const exitedIds: string[] = [];
-    const cancelledDrains: Array<{ id: string; release?: boolean }> = [];
-    const resumedCalls: Array<{ id: string; phase: string; reason: string; cwd?: string }> = [];
-
-    const a = makeAccounts({
-      extraDeps: {
-        listSessions: () => [
-          { id: 's-pin', accountId: DEFAULT_ID, running: true, cwd: tmp },
-          { id: 's-once', accountId: DEFAULT_ID, running: true, cwd: tmp },
-          { id: 's-run', accountId: DEFAULT_ID, running: true, cwd: tmp },
-          { id: 's-idle', accountId: DEFAULT_ID, running: false, cwd: tmp },
+    writeJson(path.join(base, '.claude.json'), { oauthAccount: { accountUuid: 'u-default', displayName: 'Main' }, mcpServers: { a: { command: 'a' } } });
+    const w1 = path.join(root, 'w1');
+    const w2 = path.join(root, 'w2');
+    const gone = path.join(root, 'gone');
+    for (const [d, n] of [[w1, 'W1'], [w2, 'W2']] as const) loginFiles(d, `u-${n}`, n);
+    writeJson(path.join(tmp, 'state.json'), {
+      accounts: {
+        list: [
+          { id: 'ww01', label: '', dir: w1, createdAt: 1 },
+          { id: 'ww02', label: '', dir: w2, createdAt: 2 },
+          { id: 'gone', label: '', dir: gone, createdAt: 3 },
         ],
-        drainSession: (sid, o) => {
-          drainedIds.push(sid);
-          if (o?.force) {
-            const r = drainResolvers.get(sid);
-            if (r) {
-              drainResolvers.delete(sid);
-              r('forced');
-            }
-            return Promise.resolve('forced');
-          }
-          return new Promise<GlobalSwitchDrainOutcome>((resolve) => {
-            drainResolvers.set(sid, resolve);
-          });
-        },
-        sessionPhase: (sid) => (sid === 's-run' ? 'tool-running' : 'generating'),
-        awaitRunnerExit: async (sid) => { exitedIds.push(sid); },
-        cancelSessionDrain: (sid, o) => { cancelledDrains.push({ id: sid, release: o?.release }); },
-        resumeSession: async (sid, phase, reason, o) => {
-          resumedCalls.push({ id: sid, phase, reason, cwd: o?.cwd });
-        },
-        onAccountSwitch: (ev) => { switchEvents.push(ev); },
-        resumeStaggerMs: 0,
+        active: null,
+        sessions: {},
       },
     });
-    const { accounts, events } = a;
-    const work = addAccount(a, 'u-work', 'Work');
-
-    accounts.setPin('s-pin', DEFAULT_ID, 'pin');
-    accounts.setPin('s-once', work.id, 'once');
-
-    const switchPromise = accounts.switchTo(work.id, false);
-    await new Promise((r) => setImmediate(r));
-
-    // 只排空未 pin 的运行中会话（s-once 与 s-run），跳过 s-pin；不调 stop
-    expect(drainedIds).toEqual(['s-once', 's-run']);
-    expect(accounts.globalSwitchPending()).toBe(2);
-    expect(switchEvents).toContainEqual({
-      sessionId: '*',
-      state: 'waiting',
-      from: DEFAULT_ID,
-      to: work.id,
-      waiting: 2,
-    });
-
-    // s-once 正常在 tool-boundary 停下
-    drainResolvers.get('s-once')!('tool-boundary');
-    drainResolvers.delete('s-once');
-    await new Promise((r) => setImmediate(r));
-    expect(accounts.globalSwitchPending()).toBe(1);
-
-    // 对剩余等待会话（s-run）触发 forceGlobalSwitch
-    expect(accounts.forceGlobalSwitch()).toBe(1);
-    await switchPromise;
-
-    expect(events).toEqual(['reload']);
-    expect(accounts.activeId()).toBe(work.id);
-    // pin 保留，once 被清掉
-    expect(accounts.pinOf('s-pin')).toEqual({ account: DEFAULT_ID, kind: 'pin' });
-    expect(accounts.pinOf('s-once')).toBeNull();
-    // idle 非 pin 会话也退出旧进程，但不需要 resume；s-pin 不受影响
-    expect(exitedIds).toEqual(['s-once', 's-run', 's-idle']);
-    expect(cancelledDrains).toEqual([
-      { id: 's-once', release: false },
-      { id: 's-run', release: false },
-    ]);
-    expect(resumedCalls).toEqual([
-      { id: 's-once', phase: 'tool-boundary', reason: 'account', cwd: tmp },
-      { id: 's-run', phase: 'tool-running', reason: 'account', cwd: tmp },
-    ]);
-    expect(switchEvents).toContainEqual({
-      sessionId: '*',
-      state: 'done',
-      from: DEFAULT_ID,
-      to: work.id,
-    });
-  });
-
-  it('setMode(switch)：只排空其它账号未 pin 的运行中会话并续接', async () => {
-    loginFiles(base, 'u-default', 'Main');
-    const drainedIds: string[] = [];
-    const resumedIds: string[] = [];
-    const a = makeAccounts({
-      extraDeps: {
-        listSessions: () => [
-          { id: 's-active', accountId: DEFAULT_ID, running: true, cwd: tmp },
-          { id: 's-other-pin', accountId: 'other', running: true, cwd: tmp },
-          { id: 's-other-run', accountId: 'other', running: true, cwd: tmp },
-        ],
-        drainSession: async (sid) => {
-          drainedIds.push(sid);
-          return 'tool-boundary';
-        },
-        awaitRunnerExit: async () => {},
-        cancelSessionDrain: () => {},
-        resumeSession: async (sid) => { resumedIds.push(sid); },
-        resumeStaggerMs: 0,
-      },
-    });
-    const { accounts, store } = a;
-    const w = addAccount(a, 'u-w', 'W');
-    await accounts.setMode('parallel', false);
-    // 把 s-other-pin 固定到 w
-    accounts.setPin('s-other-pin', w.id, 'pin');
-    await accounts.setMode('switch', false);
-    expect(store.state.accounts.mode).toBe('switch');
-    expect(drainedIds).toEqual(['s-other-run']);
-    expect(resumedIds).toEqual(['s-other-run']);
+    makeAccounts();
+    expect(readJson(path.join(w1, '.claude.json')).mcpServers).toEqual({ a: { command: 'a' } });
+    expect(readJson(path.join(w2, '.claude.json')).mcpServers).toEqual({ a: { command: 'a' } });
+    expect(fs.existsSync(gone)).toBe(false);
   });
 
   it('通用模型映射：CodeBuddy 主账号保存后 modelsCustom 读回 true、恢复默认写回常量；路由 404 / 400 / 200', async () => {

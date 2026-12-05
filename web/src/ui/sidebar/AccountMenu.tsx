@@ -1,5 +1,5 @@
 // 左下角账户栏 + 账号弹层（向上弹出）。
-// 弹层顶部是模式切换（切换模式 / 并行模式）+ 已登录的 Claude 订阅 / API / Kiro 分组（点击切换主账号），
+// 弹层是已登录的 Claude 订阅 / API / Kiro 分组（只展示，账号绑定在各会话上；打勾的是新会话默认账号），
 // 每个账号一行名字 + 一条最先重置的额度「5h ━━━ 94% 2小时14分后」，悬停显示详情卡（AccountCard）；
 // 下面用分隔线隔开 Antigravity / Codex / CodeBuddy / DeepSeek 分组（仅展示额度与悬停详情，不可点击切换；未安装或无已登录账号时不显示）；
 // 底部是「管理账号」（AccountManager：全部账号的卡片、添加、编辑、改名、移除、清理重复、kiro.rs 引擎）、外观。
@@ -12,7 +12,7 @@ import {
   type PiAccountEntry, type PiAccountList, type PiLoginMethod,
 } from '@cosyee/shared';
 import { leavingProps, usePresence } from '../motion/usePresence';
-import { api, ApiError, socket } from '../../core/api';
+import { api } from '../../core/api';
 import { BrandIcon } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
 import { AccountCardLayer, AgyCardBody, ClaudeCardBody, CodeBuddyCardBody, CodexCardBody, DshCardBody, PiCardBody, useAccountCard } from './AccountCard';
@@ -26,8 +26,6 @@ import { PiAccountDialog } from './PiAccountDialog';
 import { KiroAccountDialog } from './KiroAccountDialog';
 import { ModelMapDialog, type ModelMapDialogProps } from './ModelMapDialog';
 import { AccountManager, type AddDialogKind } from './AccountManager';
-import { AccountModeSwitch } from './AccountModeSwitch';
-import { AutoSwitchToggle } from './AutoSwitchToggle';
 import {
   agyWindows, claudeWindows, codebuddyWindows, creditBriefWindow, codexWindows, DshBalanceBrief, kiroWindow, nearestWindow, QuotaBrief, type KiroBalanceState, type QuotaState,
 } from './AccountQuota';
@@ -81,10 +79,10 @@ const MAIN_GROUPS: { kind: ClaudeKind; title: string; tip: string }[] = [
   { kind: 'api', title: 'API', tip: 'API 接入账号：API Key、Kiro、CodeBuddy 主账号' },
 ];
 
-/** 弹层里的一个账号：名字、套餐，右端是选中勾 / 切换中和问题标签，下面一条最近额度。
+/** 弹层里的一个账号（只读）：名字、套餐，右端是新会话默认账号勾和问题标签，下面一条最近额度。
  *  同组的行共用一套列（CSS subgrid）：套餐标签排成一列，问题标签靠右、和下面的百分比右对齐 */
 function PickRow({
-  title, plan, tag, issue, active, busy, disabled, quota, card, onPick,
+  title, plan, tag, issue, active, quota, card,
 }: {
   title: string;
   plan?: string | null;
@@ -93,23 +91,13 @@ function PickRow({
   /** 红色问题标签（Kiro 额度用完 / 已停用） */
   issue?: string | null;
   active: boolean;
-  busy: boolean;
-  disabled: boolean;
   quota: ReactNode;
   /** 悬浮详情卡的事件绑定 */
   card: ReturnType<ReturnType<typeof useAccountCard>['bind']>;
-  onPick: () => void;
 }) {
-  const state = busy ? <span className="cz-sidebar__acct-tag">切换中…</span> : active ? <ActiveMark /> : null;
+  const state = active ? <ActiveMark /> : null;
   return (
-    <button
-      type="button"
-      className={`cz-acct-pick${active ? ' is-active' : ''}`}
-      aria-current={active ? 'true' : undefined}
-      disabled={disabled}
-      {...card}
-      onClick={onPick}
-    >
+    <div className={`cz-acct-pick cz-acct-pick--readonly${active ? ' is-active' : ''}`} aria-current={active ? 'true' : undefined} {...card}>
       <span className="cz-acct-pick__name"><b>{title}</b></span>
       <PlanChip plan={plan} tip={false} />
       {tag && <span className="cz-sidebar__acct-tag" title="类型">{tag}</span>}
@@ -120,7 +108,7 @@ function PickRow({
         </span>
       )}
       {quota}
-    </button>
+    </div>
   );
 }
 
@@ -153,17 +141,6 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
   const [dshData, setDshData] = useState<DshAccountList | null>(null);
   const [piData, setPiData] = useState<PiAccountList | null>(null);
   const [error, setError] = useState<string | null>(null);
-  /** 切换被执行中的会话拦下：等用户决定是否强制切换 */
-  const [confirm, setConfirm] = useState<{ id: string; running: number } | null>(null);
-  const [switching, setSwitching] = useState<string | null>(null);
-  /** 全局切换在等执行中的会话到安全点：还剩几个、切到哪个账号 */
-  const [globalWait, setGlobalWait] = useState<{ n: number; to: string | null; forcing: boolean } | null>(null);
-  useEffect(() => socket.on((m) => {
-    if (m.t !== 'account-switch' || m.sessionId !== '*') return;
-    if (m.state === 'waiting' && (m.waiting ?? 0) > 0) {
-      setGlobalWait((g) => ({ n: m.waiting ?? 0, to: m.to ?? null, forcing: g?.forcing ?? false }));
-    } else setGlobalWait(null);
-  }), []);
   const [agySwitching, setAgySwitching] = useState<string | null>(null);
   const [codexSwitching, setCodexSwitching] = useState<string | null>(null);
   const [codebuddySwitching, setCodeBuddySwitching] = useState<string | null>(null);
@@ -196,7 +173,6 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
 
   const close = useCallback(() => {
     setOpen(false);
-    setConfirm(null);
     setError(null);
   }, []);
   useDismiss(open && !dialog && !manage, wrapRef, close);
@@ -341,7 +317,6 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
     return () => window.clearInterval(id);
   }, [shown]);
 
-  const parallel = data?.mode === 'parallel';
   const list = data?.list ?? [];
   const agyList = agyData?.list ?? [];
   const codexList = codexData?.list ?? [];
@@ -403,27 +378,6 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
     }
   }, [shown, kiroBalanceIds]);
 
-  const doSwitch = async (id: string, force = false) => {
-    setError(null);
-    setConfirm(null);
-    setSwitching(id);
-    try {
-      await api.switchAccount(id, force);
-      if (!aliveRef.current) return;
-      if (parallel) {
-        setSwitching(null);
-        loadClaude();
-        if (!manage) close();
-      } else accountPage.reload();
-    } catch (e) {
-      if (!aliveRef.current) return;
-      setSwitching(null);
-      if (e instanceof ApiError && e.status === 409 && typeof e.data.running === 'number') {
-        setConfirm({ id, running: e.data.running });
-      } else setError(msg(e));
-    }
-  };
-
   const doSwitchAgy = async (id: string) => {
     setError(null);
     setAgySwitching(id);
@@ -482,15 +436,6 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
     } finally {
       if (aliveRef.current) setDshSwitching(null);
     }
-  };
-
-  const pick = (a: AccountEntry) => {
-    if (switching) return;
-    if (a.active) {
-      close();
-      return;
-    }
-    void doSwitch(a.id);
   };
 
   const pickAgy = (a: AgyAccountEntry) => {
@@ -554,12 +499,6 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
     setDialog(null);
     if (reload) accountPage.reload();
     else load();
-  };
-
-  const dialogSwitchClaude = (id: string) => {
-    setDialog(null);
-    if (!manage) setOpen(true);
-    void doSwitch(id);
   };
 
   const dialogSwitchAgy = (id: string) => {
@@ -858,58 +797,8 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
     }
   };
 
-  const confirmEntry = confirm ? list.find((a) => a.id === confirm.id) : undefined;
-  const confirmName = confirmEntry ? entryTitle(confirmEntry) : '该账号';
-  const confirmBar = confirm && (
-    <div className="cz-sidebar__acct-confirm" role="alert">
-      <div className="cz-sidebar__confirm-text">
-        有 {confirm.running} 个会话正在执行，切换到「{confirmName}」会停止它们。
-      </div>
-      <div className="cz-sidebar__confirm-btns">
-        <button type="button" className="cz-sidebar__confirm-btn" onClick={() => setConfirm(null)}>取消</button>
-        <button
-          type="button"
-          className="cz-sidebar__confirm-btn cz-sidebar__confirm-btn--danger"
-          onClick={() => void doSwitch(confirm.id, true)}
-        >
-          强制切换
-        </button>
-      </div>
-    </div>
-  );
-  const waitEntry = globalWait?.to ? list.find((a) => a.id === globalWait.to) : undefined;
-  const waitBar = globalWait && (
-    <div className="cz-sidebar__acct-confirm" role="status">
-      <div className="cz-sidebar__confirm-text">
-        {globalWait.forcing
-          ? `正在停止 ${globalWait.n} 个会话…`
-          : `${globalWait.n} 个会话正在执行，等它们到安全点（工具调用或回复结束）后切到「${waitEntry ? entryTitle(waitEntry) : '新账号'}」。`}
-      </div>
-      {!globalWait.forcing && (
-        <div className="cz-sidebar__confirm-btns">
-          <button
-            type="button"
-            className="cz-sidebar__confirm-btn cz-sidebar__confirm-btn--danger"
-            title="立即中断这些会话当前这一步并切换，可能要重做被中断的工具调用"
-            onClick={() => {
-              setGlobalWait((g) => (g ? { ...g, forcing: true } : g));
-              void api.forceGlobalAccountSwitch().catch((e) => setError(msg(e)));
-            }}
-          >
-            强制停止并切换
-          </button>
-        </div>
-      )}
-    </div>
-  );
   const errorBar = error && <div className="cz-sidebar__acct-note cz-sidebar__acct-note--error">{error}</div>;
-  const notice = (
-    <>
-      {waitBar}
-      {confirmBar}
-      {errorBar}
-    </>
-  );
+  const notice = errorBar;
 
   /** 弹层里的 Claude 类账号：最近额度一行 */
   const claudeBrief = (a: AccountEntry, kind: ClaudeKind) => {
@@ -940,11 +829,8 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
           tag={a.apiTag}
           issue={kiroIssue(a)}
           active={a.active}
-          busy={switching === a.id}
-          disabled={switching !== null && switching !== a.id}
           quota={claudeBrief(a, claudeKind(a))}
           card={card.bind(`c:${a.id}`)}
-          onPick={() => pick(a)}
         />
       )),
   })).filter((x) => x.rows.length > 0);
@@ -963,7 +849,7 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
   const cardDsh = usableDsh.find((a) => `d:${a.id}` === card.hover.key);
   const cardPi = usablePi.find((a) => `p:${a.id}` === card.hover.key);
   const cardBody = cardClaude ? (
-    <ClaudeCardBody a={cardClaude} quota={quotas[cardClaude.id]} balance={kiroBalances[cardClaude.id]} parallel={parallel} now={now} />
+    <ClaudeCardBody a={cardClaude} quota={quotas[cardClaude.id]} balance={kiroBalances[cardClaude.id]} now={now} />
   ) : cardAgy ? <AgyCardBody a={cardAgy} now={now} />
     : cardCodex ? <CodexCardBody a={cardCodex} now={now} />
     : cardCodeBuddy ? <CodeBuddyCardBody a={cardCodeBuddy} now={now} />
@@ -1008,8 +894,6 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
           {...leavingProps(leaving)}
           style={{ '--pop-origin': 'bottom left', '--pop-dy': '4px' } as CSSProperties}
         >
-          <AccountModeSwitch mode={data?.mode ?? null} onChanged={loadClaude} />
-          {data && <AutoSwitchToggle enabled={data.autoSwitch} onChanged={loadClaude} />}
           <div className="cz-sidebar__menu-list">
             {data === null && !error && <div className="cz-acct-pick-empty">正在读取…</div>}
             {data !== null && mainGroupRows.length === 0 && (
@@ -1182,7 +1066,6 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
           kiroBalances={kiroBalances}
           now={now}
           version={version}
-          switching={switching}
           agySwitching={agySwitching}
           codexSwitching={codexSwitching}
           codebuddySwitching={codebuddySwitching}
@@ -1191,13 +1074,9 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
           notice={notice}
           onClose={() => {
             setManage(false);
-            setConfirm(null);
             setError(null);
           }}
           onAdd={add}
-          onSwitch={(a) => {
-            if (!switching && !a.active) void doSwitch(a.id);
-          }}
           onRelogin={relogin}
           onEditApi={editApi}
           onEditGroupModelMap={editGroupModelMap}
@@ -1266,16 +1145,16 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
       )}
 
       {dialog?.kind === 'login' && (
-        <AccountDialog relogin={dialog.relogin} resume={dialog.resume} onClose={closeDialog} onDone={onDialogDone} onSwitch={dialogSwitchClaude} />
+        <AccountDialog relogin={dialog.relogin} resume={dialog.resume} onClose={closeDialog} onDone={onDialogDone} />
       )}
       {dialog?.kind === 'api' && (
-        <ApiAccountDialog tagOptions={apiTagOptions} edit={dialog.editApi} onClose={closeDialog} onDone={loadClaude} onSwitch={dialogSwitchClaude} />
+        <ApiAccountDialog tagOptions={apiTagOptions} edit={dialog.editApi} onClose={closeDialog} onDone={loadClaude} />
       )}
       {modelMap && (
         <ModelMapDialog account={modelMap} onClose={() => setModelMap(null)} onDone={loadClaude} />
       )}
       {dialog?.kind === 'kiro' && (
-        <KiroAccountDialog relogin={dialog.relogin} resume={dialog.resume} onClose={closeDialog} onDone={onDialogDone} onSwitch={dialogSwitchClaude} />
+        <KiroAccountDialog relogin={dialog.relogin} resume={dialog.resume} onClose={closeDialog} onDone={onDialogDone} />
       )}
       {dialog?.kind === 'agy' && (
         <AgyAccountDialog relogin={dialog.relogin} resume={dialog.resume} onClose={closeDialog} onDone={onDialogDone} onSwitch={dialogSwitchAgy} />
