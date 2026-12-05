@@ -115,18 +115,18 @@ export class CodeBuddyUsageAdapter implements UsageAdapter {
     };
     const messageId = strOf(meta?.['codebuddy.ai/messageId']);
     const topCost = isObj(raw.cost) ? num(raw.cost.amount) : 0;
-    if (!usage || !messageId) {
-      // 只有积分、没有请求用量的帧（工具 / team 成员）
-      return topCost > 0 ? this.pushCreditOnly(topCost, strOf(meta?.['codebuddy.ai/messageId'], meta?.messageId, meta?.['codebuddy.ai/requestId'], meta?.requestId)) : [];
-    }
-
-    if (this.onQuota) {
+    // quota 不依赖 messageId：有就回调，空 / null 忽略
+    if (this.onQuota && usage) {
       const q = parseCodeBuddyQuota(usage.quota);
       if (q) {
         try {
           this.onQuota(q);
         } catch { /* 记录出错不影响用量 */ }
       }
+    }
+    if (!usage || !messageId) {
+      // 只有积分、没有请求用量的帧（工具 / team 成员）
+      return topCost > 0 ? this.pushCreditOnly(topCost, strOf(meta?.['codebuddy.ai/messageId'], meta?.messageId, meta?.['codebuddy.ai/requestId'], meta?.requestId)) : [];
     }
 
     const prompt = num(usage.prompt_tokens);

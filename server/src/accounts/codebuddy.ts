@@ -38,6 +38,7 @@ import {
   ensureCodeBuddySettings,
   localCredFile,
 } from './codebuddy-env.js';
+import { loadQuotaFile, saveQuotaFile, scanTranscriptQuota } from './codebuddy-quota.js';
 import { lstat, mkdirPrivate, replaceAuthFiles, retrySilently, safeRemoveAccountDir } from './fs.js';
 
 const LABEL_MAX = 40;
@@ -50,6 +51,8 @@ const ORPHAN_MAX_AGE_MS = 60 * 60_000;
 /** 凭据文件只读这么大 */
 const CRED_FILE_MAX = 256 * 1024;
 const NICK_MAX = 60;
+/** 每账号回填 transcript 额度的最小间隔 */
+const QUOTA_SCAN_TTL_MS = 5 * 60_000;
 
 export interface CodeBuddyAccountRef {
   id: string;
@@ -180,6 +183,8 @@ export interface CodeBuddyAccountsDeps {
   spawnAcp?: (binPath: string, env: NodeJS.ProcessEnv, cwd: string) => ChildProcess;
   /** 测试替换：本机凭据文件路径 */
   localCredFile?: () => string;
+  /** 额度观测持久化文件（只存 accountId→[{model, percent, resetAt, at}]）；不给就不落盘 */
+  quotaFile?: string;
   now?: () => number;
   loginTimeoutMs?: number;
   probeTimeoutMs?: number;
@@ -311,7 +316,9 @@ export class CodeBuddyAccounts {
   private readonly gen = new Map<string, number>();
   private readonly probing = new Map<string, Promise<void>>();
   private readonly activeProbes = new Set<ChildProcess>();
-  private readonly quota = new Map<string, Map<string, CodeBuddyQuotaObserved>>();
+  private readonly quota: Map<string, Map<string, CodeBuddyQuotaObserved>> = new Map();
+  private readonly quotaScanAt = new Map<string, number>();
+  private readonly quotaScanning = new Set<string>();
   private disposed = false;
   private readonly now: () => number;
   private readonly resolveFn: () => string | null;
@@ -325,6 +332,7 @@ export class CodeBuddyAccounts {
     this.localFile = deps.localCredFile ?? localCredFile;
     this.loginTimeoutMs = deps.loginTimeoutMs ?? LOGIN_TIMEOUT_MS;
     this.probeTimeoutMs = deps.probeTimeoutMs ?? PROBE_TIMEOUT_MS;
+    if (deps.quotaFile) this.quota = loadQuotaFile(deps.quotaFile, this.now());
   }
 
   private get s() {
@@ -446,7 +454,13 @@ export class CodeBuddyAccounts {
 
   private quotaOf(id: string): CodeBuddyQuotaObserved[] {
     const m = this.quota.get(id);
-    return m ? [...m.values()].sort((a, b) => b.at - a.at) : [];
+    if (!m) return [];
+    const now = this.now();
+    return [...m.values()].filter((q) => q.resetAt === null || q.resetAt > now).sort((a, b) => b.at - a.at);
+  }
+
+  private persistQuota(): void {
+    if (this.deps.quotaFile) saveQuotaFile(this.deps.quotaFile, this.quota, this.now());
   }
 
   /** 委派用量帧里观测到额度百分比（AcpPool 用量适配器经 setCodeBuddyQuotaSink 调进来） */
@@ -456,7 +470,40 @@ export class CodeBuddyAccounts {
     if (!m) this.quota.set(id, (m = new Map()));
     const prev = m.get(q.model);
     m.set(q.model, { model: q.model, percent: q.percent, resetAt: q.resetAt, at: this.now() });
-    if (!prev || prev.percent !== q.percent || prev.resetAt !== q.resetAt) this.deps.onChanged?.();
+    if (!prev || prev.percent !== q.percent || prev.resetAt !== q.resetAt) {
+      this.persistQuota();
+      this.deps.onChanged?.();
+    }
+  }
+
+  /** 后台从 CLI transcript 回填各模型最新额度（每账号节流，不阻塞 list）；返回是否有新数据并入 */
+  async backfillQuota(id: string): Promise<boolean> {
+    const a = this.find(id);
+    if (!a || this.disposed || this.quotaScanning.has(id)) return false;
+    const t = this.now();
+    const last = this.quotaScanAt.get(id);
+    if (last !== undefined && t - last < QUOTA_SCAN_TTL_MS) return false;
+    this.quotaScanAt.set(id, t);
+    this.quotaScanning.add(id);
+    try {
+      const found = await scanTranscriptQuota(a.dir, this.now());
+      if (this.disposed || !this.find(id)) return false;
+      let m = this.quota.get(id);
+      let changed = false;
+      for (const q of found) {
+        const prev = m?.get(q.model);
+        if (prev && prev.at >= q.at) continue;
+        if (!m) this.quota.set(id, (m = new Map()));
+        m.set(q.model, q);
+        if (!prev || prev.percent !== q.percent || prev.resetAt !== q.resetAt) changed = true;
+      }
+      if (changed) this.persistQuota();
+      return changed;
+    } catch {
+      return false;
+    } finally {
+      this.quotaScanning.delete(id);
+    }
   }
 
   /** 列表请求时后台刷新积分余额（服务端节流，不阻塞响应；刷新到新值就推一次变更） */
@@ -530,6 +577,12 @@ export class CodeBuddyAccounts {
     const { kept, hiddenIds } = this.partition({ probe: true });
     for (const e of kept) {
       if (e.loggedIn) this.refreshCreditsInBackground(e.id);
+      void this.backfillQuota(e.id).then(
+        (changed) => {
+          if (changed && !this.disposed) this.deps.onChanged?.();
+        },
+        () => {},
+      );
       const cr = this.deps.creditsOf?.(e.id);
       if (cr) e.credits = cr;
     }

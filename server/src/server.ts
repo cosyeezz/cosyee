@@ -1287,6 +1287,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     onChanged: () => notifyCodeBuddyChanged(),
     creditsOf: (id) => checkin?.getBalanceSnapshot(id) ?? null,
     refreshCredits: (id) => checkin?.refreshBalanceThrottled(id) ?? Promise.resolve(false),
+    quotaFile: path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'codebuddy-quota.json'),
   });
   codebuddyAccounts.init();
   codebuddyGateway = new CodeBuddyGateway({

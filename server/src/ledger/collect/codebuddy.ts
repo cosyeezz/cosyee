@@ -1,5 +1,6 @@
 // CodeBuddy 额度快照：委派过程里 _meta.usage.quota 每次报出按模型的已用百分比时写入账本。
-// CodeBuddy 的额度按模型、按天重置（reset_at 约在 UTC+8 午夜），用 scoped + group = 计费模型名 + 24 小时窗口表达。
+// CodeBuddy 的额度按模型独立计，各账号 / 模型的重置时刻固定但不在零点（实测 07:04、11:01、16:03、23:35 等，跨度约 22–30 小时），
+// 以 reset_at 为准；这里用 scoped + group = 计费模型名 + 24 小时窗口表达。
 import type { CodeBuddyQuota } from '../../delegate/usage/codebuddyUsage.js';
 import { ledger } from '../sink.js';
 import { clampPercent } from './common.js';

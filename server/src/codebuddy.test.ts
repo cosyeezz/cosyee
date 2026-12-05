@@ -326,6 +326,15 @@ describe('CodeBuddyUsageAdapter', () => {
     expect(again!.tools).toEqual(['t1']);
   });
 
+  it('quota 不依赖 messageId：没 messageId 的帧也回调，null / 空 quota 忽略', () => {
+    const quotas: any[] = [];
+    const ad = new CodeBuddyUsageAdapter({ sessionId: 'S', onQuota: (q) => quotas.push(q) });
+    ad.push({ sessionUpdate: 'usage_update', _meta: { usage: { quota: { model: 'm1', percent: 30, reset_at: '1800000000' } } } });
+    ad.push({ sessionUpdate: 'usage_update', _meta: { usage: { quota: null } } });
+    ad.push({ sessionUpdate: 'usage_update', _meta: { usage: { quota: {} } } });
+    expect(quotas).toEqual([{ model: 'm1', percent: 30, resetAt: 1_800_000_000_000 }]);
+  });
+
   it('积分：顶层 cost.amount / usage.credit 记入 credits；original_credit 不计；cost-only 帧并入上一个点重发且同 key 覆盖', () => {
     const ad = new CodeBuddyUsageAdapter({ sessionId: 'S', model: 'glm-5' });
     const usageFrame = (mid: string, usage: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({
@@ -552,6 +561,68 @@ describe('CodeBuddyAccounts', () => {
     expect(acc.getLogin(l.loginId).error).toBe('已取消');
     expect(store.state.codebuddyAccounts.list).toHaveLength(0);
     await until(() => (fs.existsSync(process.env.COSYEE_CODEBUDDY_ACCOUNTS_DIR!) ? fs.readdirSync(process.env.COSYEE_CODEBUDDY_ACCOUNTS_DIR!).length === 0 : true));
+  });
+
+  it('额度观测持久化：落盘只含观测、重启读回并丢弃过期项、同模型较新者覆盖', async () => {
+    const quotaFile = path.join(tmp, 'codebuddy-quota.json');
+    let now = 1_000_000;
+    const { acc, local, store } = setup({ quotaFile, now: () => now });
+    writeCred(local);
+    const { accountId: a1 } = await acc.startLogin({ method: 'importLocal' });
+    acc.noteQuota(a1!, { model: 'm-live', percent: 40, resetAt: 5_000_000 });
+    acc.noteQuota(a1!, { model: 'm-soon', percent: 90, resetAt: 2_000_000 });
+    now = 1_500_000;
+    acc.noteQuota(a1!, { model: 'm-live', percent: 55, resetAt: 5_000_000 });
+    const saved = JSON.parse(fs.readFileSync(quotaFile, 'utf8'));
+    expect(Object.keys(saved)).toEqual([a1]);
+    expect(saved[a1!].find((q: any) => q.model === 'm-live')).toEqual({ model: 'm-live', percent: 55, resetAt: 5_000_000, at: 1_500_000 });
+    expect(JSON.stringify(saved)).not.toContain(SECRET);
+
+    // 重启：m-soon 在 now=2_500_000 时已过期，不读回、也不输出
+    now = 2_500_000;
+    const again = new CodeBuddyAccounts({ store, resolveCodeBuddy: () => 'C:\\codebuddy.js', localCredFile: () => local, quotaFile, now: () => now });
+    expect(again.list().list.find((x) => x.id === a1)?.quota?.map((q) => q.model)).toEqual(['m-live']);
+    // 运行中过期也不再输出
+    now = 6_000_000;
+    expect(again.list().list.find((x) => x.id === a1)?.quota).toEqual([]);
+  });
+
+  it('transcript 回填：每个模型取最新非空 quota，跳过 null / 过期项，并入后持久化并推 onChanged', async () => {
+    const quotaFile = path.join(tmp, 'codebuddy-quota.json');
+    const now = Date.now();
+    const { acc, local, store, changed } = setup({ quotaFile });
+    writeCred(local);
+    const { accountId: a1 } = await acc.startLogin({ method: 'importLocal' });
+    const dir = store.state.codebuddyAccounts.list.find((x) => x.id === a1)!.dir;
+    const proj = path.join(dir, '.codebuddy', 'projects', 'p1');
+    fs.mkdirSync(proj, { recursive: true });
+    const sec = (ms: number) => String(Math.floor(ms / 1000));
+    const row = (ts: number, quota: unknown) => JSON.stringify({ timestamp: ts, providerData: { rawUsage: { quota } } });
+    fs.writeFileSync(
+      path.join(proj, 's1.jsonl'),
+      [
+        row(now - 5000, { model: 'ds-flash', percent: 10, reset_at: sec(now + 3_600_000), shared_models: [] }),
+        row(now - 4000, null),
+        row(now - 3000, { model: 'ds-flash', percent: 20, reset_at: sec(now + 3_600_000), shared_models: [] }),
+        row(now - 2000, { model: 'hy4-flash', percent: 5, reset_at: sec(now + 7_200_000), shared_models: [] }),
+        row(now - 1000, { model: 'old-model', percent: 99, reset_at: sec(now - 60_000), shared_models: [] }),
+        row(now - 500, null),
+        '{broken json "quota":{',
+      ].join('\n') + '\n',
+    );
+    const stale = path.join(proj, 'stale.jsonl');
+    fs.writeFileSync(stale, row(now, { model: 'stale-file', percent: 1, reset_at: sec(now + 3_600_000) }) + '\n');
+    const old = new Date(now - 10 * 24 * 3600_000);
+    fs.utimesSync(stale, old, old);
+
+    changed.mockClear();
+    acc.list();
+    await until(() => acc.list().list.find((x) => x.id === a1)?.quota?.length === 2);
+    const quota = acc.list().list.find((x) => x.id === a1)!.quota!;
+    expect(quota.map((q) => [q.model, q.percent]).sort()).toEqual([['ds-flash', 20], ['hy4-flash', 5]]);
+    expect(quota.find((q) => q.model === 'ds-flash')).toMatchObject({ resetAt: Math.floor((now + 3_600_000) / 1000) * 1000, at: now - 3000 });
+    await until(() => changed.mock.calls.length > 0);
+    expect(Object.keys(JSON.parse(fs.readFileSync(quotaFile, 'utf8')))).toEqual([a1]);
   });
 
   it('额度观测、切换、改名、执行中不能移除、移除删目录', async () => {
