@@ -85,17 +85,38 @@ describe('Pins：手动 / 自动置顶', () => {
     expect(store.state.pinned.a).toBeUndefined();
   });
 
-  it('手动置顶按置顶时间倒序，排在自动置顶之前', () => {
+  it('手动置顶按置顶时间正序，排在自动置顶之前', () => {
     pins.onRunning('auto1', CWD, true);
     now += 1000;
     pins.pin('m1', CWD);
     now += 1000;
     pins.pin('m2', CWD2);
     expect(pins.list().map((e) => [e.id, e.kind])).toEqual([
-      ['m2', 'manual'],
       ['m1', 'manual'],
+      ['m2', 'manual'],
       ['auto1', 'auto'],
     ]);
+  });
+
+  it('自动置顶按进入先后排列；查看 / 状态变化不改变顺序，后进来的排在后面', () => {
+    pins.autoPin('a1', CWD);
+    now += 1000;
+    pins.onStatus('a2', CWD, true);
+    now += 1000;
+    pins.touch('a1');
+    pins.onStatus('a2', CWD, false);
+    pins.onStatus('a1', CWD, true);
+    pins.autoPin('a1', CWD);
+    now += 1000;
+    pins.autoPin('a3', CWD);
+    expect(pins.list().map((e) => e.id)).toEqual(['a1', 'a2', 'a3']);
+  });
+
+  it('旧数据没有 since 时按 at 排，之后查看不再挪动', () => {
+    store.state.autoPinned.old1 = { cwd: CWD, at: now - 2000 };
+    store.state.autoPinned.old2 = { cwd: CWD, at: now - 1000 };
+    pins.touch('old1');
+    expect(pins.list().map((e) => e.id)).toEqual(['old1', 'old2']);
   });
 
   it('开始执行就自动置顶；执行期间永不过期', () => {

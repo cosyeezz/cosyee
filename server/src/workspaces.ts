@@ -34,8 +34,9 @@ export interface PersistedState {
   lastDraftAccount?: string;
   /** 手动置顶：会话 id -> 所属工作空间与置顶时间；一直保留到取消置顶 */
   pinned: Record<string, { cwd: string; pinnedAt: number }>;
-  /** 自动置顶：新会话 / 有状态点（橙 / 绿 / 蓝）的会话自动置顶；at = 最近一次状态消失 / 查看 / 活动的时间，无状态后空闲满 15 分钟失效 */
-  autoPinned: Record<string, { cwd: string; at: number }>;
+  /** 自动置顶：新会话 / 有状态点（橙 / 绿 / 蓝）的会话自动置顶；at = 最近一次状态消失 / 查看 / 活动的时间，无状态后空闲满 15 分钟失效；
+   * since = 进入置顶区的时间（决定置顶区里的排列顺序，查看 / 活动不改它；旧数据没有时按 at 补） */
+  autoPinned: Record<string, { cwd: string; at: number; since?: number }>;
   /** 已删除（软删除）：会话记录文件原样保留，只是从列表隐藏；title 为删除时的快照 */
   deleted: Record<string, { cwd: string; title: string; deletedAt: number }>;
   /** skill 状态（全局）：启动会话时经 --settings、运行中经 apply_flag_settings 下发；不写 ~/.claude 配置 */
@@ -679,7 +680,10 @@ function sanitize(raw: unknown): PersistedState {
     s.lastDraftAccount = o.lastDraftAccount;
   }
   for (const [id, e] of entries(o.pinned)) s.pinned[id] = { cwd: e.cwd as string, pinnedAt: num(e.pinnedAt, 0) };
-  for (const [id, e] of entries(o.autoPinned)) s.autoPinned[id] = { cwd: e.cwd as string, at: num(e.at, 0) };
+  for (const [id, e] of entries(o.autoPinned)) {
+    s.autoPinned[id] = { cwd: e.cwd as string, at: num(e.at, 0) };
+    if (typeof e.since === 'number') s.autoPinned[id]!.since = e.since;
+  }
   for (const [id, e] of entries(o.deleted)) {
     s.deleted[id] = { cwd: e.cwd as string, title: typeof e.title === 'string' ? e.title : '', deletedAt: num(e.deletedAt, 0) };
   }

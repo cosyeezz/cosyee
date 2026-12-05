@@ -70,13 +70,14 @@ export class Pins {
       if (st.deleted[id] || st.pinned[id]) return false;
       const a = st.autoPinned[id];
       if (a) {
+        a.since ??= a.at;
         a.at = this.now();
         this.store.save();
         this.schedule();
         return false;
       }
       if (!cwd) return false;
-      st.autoPinned[id] = { cwd, at: this.now() };
+      st.autoPinned[id] = { cwd, at: this.now(), since: this.now() };
       this.store.save();
       this.schedule();
       return true;
@@ -84,6 +85,7 @@ export class Pins {
     this.active.delete(id);
     const a = st.autoPinned[id];
     if (a) {
+      a.since ??= a.at;
       a.at = this.now(); // 从状态消失的时刻开始计 15 分钟
       this.store.save();
     }
@@ -96,8 +98,9 @@ export class Pins {
     if (this.isPeer(id)) return false;
     const st = this.store.state;
     if (st.deleted[id] || st.pinned[id]) return false;
-    const existed = !!st.autoPinned[id];
-    st.autoPinned[id] = { cwd, at: this.now() };
+    const prev = st.autoPinned[id];
+    const existed = !!prev && this.kind(id) === 'auto';
+    st.autoPinned[id] = { cwd, at: this.now(), since: existed ? (prev.since ?? prev.at) : this.now() };
     this.store.save();
     this.schedule();
     return !existed;
@@ -107,6 +110,7 @@ export class Pins {
   touch(id: string): void {
     const a = this.store.state.autoPinned[id];
     if (!a) return;
+    a.since ??= a.at;
     a.at = this.now();
     this.store.save();
     this.schedule();
@@ -155,15 +159,18 @@ export class Pins {
     this.schedule();
   }
 
-  /** 当前有效的置顶：手动在前（置顶时间倒序），其后自动（最近活动倒序） */
+  /**
+   * 当前有效的置顶：手动在前，其后自动；组内都按进入置顶区的先后正序，后进来的排在后面。
+   * 查看 / 点击 / 新活动只顺延自动置顶的到期时间，不改变顺序。
+   */
   list(): PinEntry[] {
     const st = this.store.state;
     const manual = Object.entries(st.pinned)
-      .sort((a, b) => b[1].pinnedAt - a[1].pinnedAt)
+      .sort((a, b) => a[1].pinnedAt - b[1].pinnedAt)
       .map(([id, e]): PinEntry => ({ id, cwd: e.cwd, kind: 'manual' }));
     const auto = Object.entries(st.autoPinned)
       .filter(([id]) => this.kind(id) === 'auto')
-      .sort((a, b) => b[1].at - a[1].at)
+      .sort((a, b) => (a[1].since ?? a[1].at) - (b[1].since ?? b[1].at))
       .map(([id, e]): PinEntry => ({ id, cwd: e.cwd, kind: 'auto' }));
     return [...manual, ...auto];
   }

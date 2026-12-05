@@ -520,7 +520,12 @@ export default function ShellDev() {
 
   // 置顶 / 删除 / 恢复 / 工作空间管理：dev 页全在本地模拟，不走网络
   const togglePin = (s: SessionSummary) =>
-    setPins((l) => (s.pinned ? l.filter((x) => x.id !== s.id) : [{ ...s, pinned: 'manual' }, ...l]));
+    setPins((l) => {
+      if (s.pinned) return l.filter((x) => x.id !== s.id);
+      // 与服务端一致：新手动置顶排在已有手动置顶之后、自动置顶之前
+      const n = l.filter((x) => x.pinned === 'manual').length;
+      return [...l.slice(0, n), { ...s, pinned: 'manual' as const }, ...l.slice(n)];
+    });
 
   const deleteSession = (s: SessionSummary) => {
     if (s.dot === 'running') return;

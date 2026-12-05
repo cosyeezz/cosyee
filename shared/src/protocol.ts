@@ -1895,7 +1895,7 @@ export interface UsageInfo {
 // GET  /api/pricing                            → PriceTable   当前价格表（官方页面抓取成功则为 official，否则内置）
 // POST /api/sessions/:id/rename {cwd,title} → { ok: true }
 // POST /api/sessions/:id/viewed {cwd}       → { ok: true }   清除蓝点
-// GET  /api/pins                            → SessionSummary[]   所有工作空间的置顶会话（手动置顶在前，按置顶时间倒序；其后是自动置顶）
+// GET  /api/pins                            → SessionSummary[]   所有工作空间的置顶会话（手动置顶在前，其后是自动置顶；组内按进入置顶的先后正序，查看不改变顺序）
 // POST /api/sessions/:id/pin    {cwd}       → { ok: true }   手动置顶
 // POST /api/sessions/:id/unpin  {cwd}       → { ok: true }   取消置顶（自动置顶的会话取消后隐藏，直到下次开始执行）
 // GET  /api/deleted                         → DeletedSession[]   已删除（软删除）的会话，按删除时间倒序
