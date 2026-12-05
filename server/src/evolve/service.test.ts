@@ -74,6 +74,10 @@ afterEach(async () => {
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
+/** 新上报格式：exec_issue（target / what / evidence） */
+const execReport = (svc: { reportIssue: EvolveService['reportIssue'] }, target: string, what: string) =>
+  svc.reportIssue({ point: 'exec_issue', fields: { target, what, evidence: '证据' } });
+
 describe('isWaitTool 与 skillTargetFromSummary', () => {
   it('排除主会话前台委派、交互等待、权限等待与后台 Bash', () => {
     expect(isWaitTool('mcp__cosyee__delegate', 'research something')).toBe(true);
@@ -119,7 +123,9 @@ describe('EvolveService 信号升级、孤儿进程与推送', () => {
     });
     now += 35_000;
     service.monitor.tick();
-    expect(service.issues.list()).toMatchObject([{ target: 'agent:research', kind: 'slow_call', severe: false }]);
+    expect(service.issues.list()).toMatchObject([{ target: 'agent:research', kind: 'slow_call', point: 'sys.slow_call', severe: false }]);
+    // 信号自带 monitor 调用：定位点直接取调用 id，并透传入库
+    expect(service.issues.list()[0]!.anchor).toMatchObject({ sessionId: 's1', toolUseId: 'c1', source: 'monitor' });
 
     now += 35_000;
     service.monitor.tick();
@@ -207,14 +213,17 @@ describe('EvolveService 信号升级、孤儿进程与推送', () => {
     const prompt = 'Check all HTTP routes under server/src and report file and line numbers.';
     service.monitor.noteDelegateStart('s1', 'j1', prompt);
     service.monitor.jobEnd({ kind: 'job', jobId: 'j1', sessionId: 's1', agent: 'research', backend: 'codex', state: 'done', durationMs: 100, retries: 0 });
-    service.monitor.noteDelegateStart('s1', 'j2', prompt);
-    expect(service.issues.list().some((i) => i.target === 'delegate:guidance' && i.kind === 'redelegated')).toBe(true);
+    service.monitor.noteDelegateStart('s1', 'j2', prompt, undefined, 'dlg_2');
+    const redelegated = service.issues.list().find((i) => i.target === 'delegate:guidance' && i.kind === 'redelegated');
+    expect(redelegated).toBeTruthy();
+    expect(redelegated!.anchor).toEqual({ sessionId: 's1', taskId: 'dlg_2', source: 'delegate' });
 
     service.reportOrphans(
-      { jobId: 'j2', sessionId: 's1', at: now, procs: [{ pid: 4242, ppid: 1, cmd: 'sleep 999' }] },
+      { jobId: 'j2', conversationId: 'dlg_2', sessionId: 's1', at: now, procs: [{ pid: 4242, ppid: 1, cmd: 'sleep 999' }] },
       'research',
     );
     expect(service.issues.list().some((i) => i.target === 'agent:research' && i.kind === 'orphan' && i.severe)).toBe(true);
+    expect(service.issues.list().find((i) => i.kind === 'orphan')!.anchor).toEqual({ sessionId: 's1', taskId: 'dlg_2', source: 'delegate' });
     expect(broadcasts.some((m) => m.t === 'evolve' && m.summary.due.includes('agent:research'))).toBe(true);
 
     const killedCalls: number[] = [];
@@ -258,6 +267,7 @@ describe('EvolveService 信号升级、孤儿进程与推送', () => {
         kind: 'long_context',
         sessionId: 's-lr',
         jobId: 'job-lr-1',
+        conversationId: 'dlg_lr1',
         backend: 'codex',
         contextTokens: 320_000,
         elapsedMs: 120_000,
@@ -316,6 +326,7 @@ describe('EvolveService 信号升级、孤儿进程与推送', () => {
     );
 
     const ctxIssue = service.issues.list().find((i) => i.kind === 'long_context')!;
+    expect(ctxIssue.anchor).toMatchObject({ source: 'delegate' });
     expect(ctxIssue).toMatchObject({
       target: 'agent:research',
       kind: 'long_context',
@@ -369,7 +380,7 @@ describe('EvolveService 信号升级、孤儿进程与推送', () => {
     write(factoryFile('browser', 'SKILL.md'), '# Browser\nUpstream v2.\n');
     syncUserAssets('browser');
 
-    service.reportIssue({ target: 'skill:cosyee:browser', kind: 'doc_mismatch', title: '文档过期' });
+    execReport(service, 'skill:cosyee:browser', '文档过期');
     const summary = service.issues.summary();
     expect(summary.sourceRepo).toBe(repo);
     const browserTarget = summary.targets.find((t) => t.target === 'skill:cosyee:browser')!;
@@ -380,7 +391,7 @@ describe('EvolveService 信号升级、孤儿进程与推送', () => {
 
   it('开关关闭时不记录监控与问题、不推送提醒，但已有数据仍保留可查看；重新开启后恢复记录', async () => {
     // 先记录一条已有问题与一条已有监控调用
-    service.reportIssue({ target: 'agent:research', kind: 'doc_mismatch', title: '已有问题' });
+    execReport(service, 'agent:research', '已有问题');
     service.monitor.start({
       id: 'before_off',
       sessionId: 's_prev',
@@ -443,7 +454,7 @@ describe('EvolveService 信号升级、孤儿进程与推送', () => {
       });
       expect(fs.existsSync(path.join(dataHome, 'monitor', 's_off.jsonl'))).toBe(false);
 
-      expect(s2.reportIssue({ target: 'agent:research', kind: 'other', title: '关闭期间上报', severe: true })).toBeNull();
+      expect(execReport(s2, 'agent:research', '关闭期间上报')).toBeNull();
       s2.reportOrphans(
         { jobId: 'j_off', sessionId: 's_off', at: now, procs: [{ pid: 7777, ppid: 1, cmd: 'sleep 1' }] },
         'research',
@@ -459,7 +470,7 @@ describe('EvolveService 信号升级、孤儿进程与推送', () => {
       expect(toggled).toEqual([false, true]);
       expect(broadcasts.at(-1)).toMatchObject({ t: 'evolve', summary: { enabled: true } });
 
-      const added = s2.reportIssue({ target: 'agent:research', kind: 'other', title: '开启后上报' });
+      const added = execReport(s2, 'agent:research', '开启后上报');
       expect(added).not.toBeNull();
       expect(added!.title).toBe('开启后上报');
     } finally {
@@ -518,7 +529,7 @@ describe('EvolveService 效果验证', () => {
   });
 
   it('验证期内复发写进变更记录', () => {
-    const iss = service.issues.report({ target: 'agent:research', kind: 'other', title: 'x' });
+    const iss = service.issues.report({ target: 'agent:research', point: 'exec_issue', title: 'x' });
     const changeId = 'chg_1234567890abcdef';
     fs.mkdirSync(service.changesDir, { recursive: true });
     fs.writeFileSync(
@@ -527,7 +538,7 @@ describe('EvolveService 效果验证', () => {
     );
     service.issues.resolveMany([iss.id], changeId);
     now += 1000;
-    service.issues.report({ target: 'agent:research', kind: 'other', title: 'x' });
+    service.issues.report({ target: 'agent:research', point: 'exec_issue', title: 'x' });
     expect(service.listChanges()[0]).toMatchObject({ id: changeId, verdict: 'regressed', regressions: [{ issueId: iss.id, at: now }] });
   });
 });
@@ -587,13 +598,13 @@ describe('HTTP 路由与鉴权', () => {
     // 1. report（agent token 允许；非内置对象返回 400）
     const badReport = await api('POST', '/api/evolve/report', {
       auth: 'agent',
-      body: { target: 'skill:cosyee:evolve', kind: 'other', title: 'no' },
+      body: { point: 'exec_issue', fields: { target: 'skill:cosyee:evolve', what: 'no', evidence: 'e' } },
     });
     expect(badReport.status).toBe(400);
 
     const okReport = await api('POST', '/api/evolve/report', {
       auth: 'agent',
-      body: { target: 'agent:research', kind: 'doc_mismatch', title: '提示不够清晰', evidence_note: 'observed in s1', sessionId: 's1' },
+      body: { point: 'exec_issue', fields: { target: 'agent:research', what: '提示不够清晰', evidence: 'observed in s1' }, sessionId: 's1' },
     });
     expect(okReport.status).toBe(200);
     expect(okReport.json.ok).toBe(true);
@@ -675,7 +686,7 @@ describe('HTTP 路由与鉴权', () => {
 
     const ignoredReport = await api('POST', '/api/evolve/report', {
       auth: 'agent',
-      body: { target: 'agent:research', kind: 'doc_mismatch', title: '关闭时不应落库' },
+      body: { point: 'exec_issue', fields: { target: 'agent:research', what: '关闭时不应落库', evidence: 'e' } },
     });
     expect(ignoredReport.status).toBe(200);
     expect(ignoredReport.json).toEqual({ ok: true, ignored: true });
@@ -729,27 +740,88 @@ describe('HTTP 路由与鉴权', () => {
     expect(fs.readFileSync(factoryFile('browser', 'SKILL.md'), 'utf8')).toBe('# Browser\nMerged.\n');
   });
 
-  it('POST /api/evolve/report 与 service.reportIssue 支持可选 layer 并校验枚举', async () => {
-    const badLayer = await api('POST', '/api/evolve/report', {
-      auth: 'agent',
-      body: { target: 'agent:research', kind: 'other', title: '协议 bug', layer: 'invalid' },
-    });
-    expect(badLayer.status).toBe(400);
+  it('POST /api/evolve/report：旧 kind 被拒、sys.* 被拒、exec_issue 的 target 必须是已登记对象并列出可选项、按声明校验字段', async () => {
+    const report = (body: Record<string, unknown>) => api('POST', '/api/evolve/report', { auth: 'agent', body });
+    const ok = { point: 'exec_issue', fields: { target: 'agent:research', what: '协议 bug', evidence: 'cmd -> err' } };
 
-    const codeReport = await api('POST', '/api/evolve/report', {
-      auth: 'agent',
-      body: { target: 'tool:delegate', kind: 'other', title: '流式解析缺陷', layer: 'code' },
-    });
-    expect(codeReport.status).toBe(200);
-    expect(codeReport.json.issue.layer).toBe('code');
+    // 旧调用：带 kind 直接 400，并提示声明制与可选上报点
+    const legacy = await report({ target: 'agent:research', kind: 'other', title: 'x' });
+    expect(legacy.status).toBe(400);
+    expect(legacy.json.error).toContain('上报点已改为声明制');
+    expect(legacy.json.error).toContain('exec_issue');
+    expect((await report({ ...ok, kind: 'other' })).status).toBe(400);
 
-    const direct = service.reportIssue({ target: 'agent:research', kind: 'other', title: '协议契约错误', layer: 'code' });
-    expect(direct?.layer).toBe('code');
+    // sys.* 只能服务端内部记录
+    const sys = await report({ point: 'sys.slow_call', fields: {} });
+    expect(sys.status).toBe(400);
+    expect(sys.json.error).toContain('系统信号');
+    expect((await report({ point: 'sys.nope', fields: {} })).status).toBe(400);
+
+    // 未知点、缺字段、未知字段
+    expect((await report({ point: 'nope.x', fields: {} })).json.error).toContain('可选');
+    expect((await report({ point: 'exec_issue', fields: { target: 'agent:research', what: 'w' } })).json.error).toContain('evidence');
+    expect((await report({ point: 'exec_issue', fields: { ...ok.fields, title: 't' } })).json.error).toContain('没有字段');
+    expect((await report({ point: 'exec_issue', fields: { ...ok.fields, what: 'x'.repeat(301) } })).json.error).toContain('300');
+
+    // target 填错：拒绝并列出可选项
+    const badTarget = await report({ point: 'exec_issue', fields: { ...ok.fields, target: 'skill:cosyee:nope' } });
+    expect(badTarget.status).toBe(400);
+    expect(badTarget.json.error).toContain('不是已登记对象');
+    expect(badTarget.json.error).toContain('agent:research');
+    expect(badTarget.json.error).toContain('skill:cosyee:hello');
+    expect((await report({ point: 'exec_issue', fields: { ...ok.fields, target: 'skill:cosyee:evolve' } })).status).toBe(400);
+
+    // 正常上报：key = 对象|上报点|去重键（what），sessionId 透传进 anchor，并记一条命中事件
+    const good = await report({ ...ok, sessionId: 's9', taskId: 't1' });
+    expect(good.status).toBe(200);
+    expect(good.json.issue).toMatchObject({
+      point: 'exec_issue',
+      kind: 'other',
+      target: 'agent:research',
+      title: '协议 bug',
+      anchor: { sessionId: 's9', taskId: 't1' },
+    });
+    expect(good.json.issue.key).toBe('agent:research|exec_issue|协议 bug');
+    expect(service.helloEvents.countsSince(0)['exec_issue']).toEqual({ hits: 1, uses: 0 });
+    // 同一现象再报：累加而不是新增
+    const again = await report(ok);
+    expect(again.json.issue.count).toBe(2);
+
+    // 可上报点列表不含 sys.*
+    const pts = await api('GET', '/api/evolve/points', { auth: 'agent' });
+    expect(pts.status).toBe(200);
+    const ids = (pts.json.points as { id: string }[]).map((p) => p.id);
+    expect(ids).toContain('exec_issue');
+    expect(ids).toContain('hello.miss');
+    expect(ids.some((i) => i.startsWith('sys.'))).toBe(false);
+  });
+
+  it('hello.miss：found 路径不存在被拒；通过时记到 hello:<工作区> 并按 query 去重', async () => {
+    const ws = path.join(dataHome, 'ws-miss');
+    write(path.join(ws, 'src', 'a.ts'), 'x');
+    fs.mkdirSync(path.join(ws, 'docs', 'hello'), { recursive: true });
+    setWorkspaceSource(() => [{ path: ws, name: 'ws-miss' }]);
+    const key = encodeCwd(ws);
+    const report = (fields: Record<string, string>) =>
+      api('POST', '/api/evolve/report', { auth: 'agent', body: { point: 'hello.miss', fields, cwd: ws, sessionId: 's1' } });
+
+    const bad = await report({ query: '支付回调', walked: 'pay/index', found: 'src/not-here.ts' });
+    expect(bad.status).toBe(400);
+    expect(bad.json.error).toContain('路径不存在');
+    expect((await report({ walked: 'x' })).json.error).toContain('query');
+
+    const ok = await report({ query: '支付回调', walked: 'pay/index', found: 'src/a.ts' });
+    expect(ok.status).toBe(200);
+    expect(ok.json.issue).toMatchObject({ target: `hello:${key}`, point: 'hello.miss', kind: 'kb_miss', title: '知识库未命中：支付回调' });
+    expect(ok.json.issue.key).toBe(`hello:${key}|hello.miss|支付回调`);
+    const again = await report({ query: '支付回调' });
+    expect(again.json.issue.count).toBe(2);
+    setWorkspaceSource(null);
   });
 
   it('POST /api/evolve/triage 支持 agent token，校验非法请求返回 400 + details，并可通过 ?status=watching 查询', async () => {
-    const a = service.reportIssue({ target: 'agent:research', kind: 'other', title: 'triage bug' })!;
-    const b = service.reportIssue({ target: 'agent:research', kind: 'other', title: 'triage watch' })!;
+    const a = execReport(service, 'agent:research', 'triage bug')!;
+    const b = execReport(service, 'agent:research', 'triage watch')!;
 
     // 无 token → 403
     expect((await api('POST', '/api/evolve/triage', { auth: 'none', body: { codeIds: [a.id] } })).status).toBe(403);
@@ -879,6 +951,24 @@ describe('HTTP 路由与鉴权', () => {
   });
 });
 
+describe('EvolveService 标签页冲突（reportTabConflict）', () => {
+  const info = { session: 'cosyee', owner: 'cosyee-c-job1', caller: 'job1', targetId: 'T1', url: 'https://a.test/', title: 'A', at: 1_700_000_000_000 };
+
+  it('记到 browser skill 的 sys.tab_conflict，证据带 caller / owner / 标签页；同一问题合并计数；开关关闭时不记', () => {
+    service.reportTabConflict(info);
+    service.reportTabConflict({ ...info, targetId: 'T2' });
+    const list = service.issues.list();
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({ target: 'skill:cosyee:browser', point: 'sys.tab_conflict', kind: 'other', source: 'monitor', count: 2 });
+    expect(list[0]!.evidence[0]!.note).toContain('caller=job1');
+    expect(list[0]!.evidence[0]!.note).toContain('tab=T1');
+    service.setEnabled(false);
+    service.reportTabConflict(info);
+    service.setEnabled(true);
+    expect(service.issues.list()[0]!.count).toBe(2);
+  });
+});
+
 describe('EvolveService 子代理质量信号（reportJobResult）', () => {
   const base = {
     sessionId: 's1',
@@ -889,6 +979,8 @@ describe('EvolveService 子代理质量信号（reportJobResult）', () => {
     response: '完成',
     cwd: '',
     readOnly: false,
+    toolCalls: 3,
+    conversationId: 'dlg_1',
     at: 1_700_000_000_000,
   };
 
@@ -908,48 +1000,285 @@ describe('EvolveService 子代理质量信号（reportJobResult）', () => {
     });
     expect(list.find((i) => i.kind === 'out_of_scope')!.evidence[0]).toMatchObject({ sessionId: 's1', jobId: 'j1' });
     expect(list.find((i) => i.kind === 'job_error')).toMatchObject({ target: 'agent:implement', source: 'job' });
+    for (const k of ['out_of_scope', 'job_error']) {
+      expect(list.find((i) => i.kind === k)!.anchor).toEqual({ sessionId: 's1', taskId: 'dlg_1', source: 'delegate' });
+    }
+    // 取不到 conversationId 时只留 sessionId
+    service.reportJobResult({ ...base, conversationId: undefined, agent: 'verify', readOnly: true, files: ['a.ts'] });
+    expect(service.issues.list().find((i) => i.target === 'agent:verify')!.anchor).toEqual({ sessionId: 's1', source: 'delegate' });
     expect(list.find((i) => i.kind === 'job_error')!.title).toContain('任务出错');
   });
 
-  it('问题反馈段：内置对象按原对象记，非内置或省略对象归到执行的子代理；开关关闭时不记', () => {
-    const response = [
-      '结论',
-      '## 问题反馈',
-      '- [skill:cosyee:browser] 说明里的 open 参数不存在',
-      '- [some-third-party] 工具挡路',
-      '- 指令要求的文件不存在',
-    ].join('\n');
+  it('结果里的「## 问题反馈」「## 知识库不符」不再产生问题', () => {
+    const response = ['结论', '## 问题反馈', '- [skill:cosyee:browser] 说明里的 open 参数不存在', '- 指令要求的文件不存在', '## 知识库不符', '- a.md 写的入口已改名'].join('\n');
     service.reportJobResult({ ...base, agent: 'research', response });
-    const list = service.issues.list();
-    expect(list.map((i) => [i.target, i.kind, i.title])).toEqual(
-      expect.arrayContaining([
-        ['skill:cosyee:browser', 'other', '说明里的 open 参数不存在'],
-        ['agent:research', 'other', '工具挡路'],
-        ['agent:research', 'other', '指令要求的文件不存在'],
-      ]),
-    );
-    expect(list.every((i) => i.source === 'job')).toBe(true);
-
-    service.setEnabled(false);
-    service.reportJobResult({ ...base, agent: 'research', response: '## 问题反馈\n- 新问题' });
-    service.setEnabled(true);
-    expect(service.issues.list().some((i) => i.title === '新问题')).toBe(false);
+    expect(service.issues.list()).toEqual([]);
   });
 
-  it('知识库不符段归到任务 cwd 所在工作区的 hello 对象；工作区未登记时不记', () => {
-    const ws = path.join(tmp, 'ws-hello');
-    fs.mkdirSync(ws, { recursive: true });
-    const response = '## 知识库不符\n- a.md 写的入口已改名\n';
-    service.reportJobResult({ ...base, agent: 'research', cwd: ws, response });
-    expect(service.issues.list()).toEqual([]);
-    setWorkspaceSource(() => [{ path: ws, name: 'ws-hello' }]);
+  it('0 次工具调用正常结束记 sys.empty_job（target agent:<类型>，带 session / job）；有文本也算；出错、中止、有调用、非内置、开关关闭都不记', () => {
+    service.reportJobResult({ ...base, agent: 'research', toolCalls: 0, response: '我直接回答了' });
+    service.reportJobResult({ ...base, agent: 'research', toolCalls: 1 });
+    service.reportJobResult({ ...base, agent: 'implement', toolCalls: 0, state: 'stopped' });
+    service.reportJobResult({ ...base, agent: 'implement', toolCalls: 0, state: 'error', error: 'invalid_request_error: bad' });
+    service.reportJobResult({ ...base, agent: 'custom-x', toolCalls: 0 });
+    const list = service.issues.list().filter((i) => i.point === 'sys.empty_job');
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({ target: 'agent:research', point: 'sys.empty_job', source: 'job' });
+    expect(list[0]!.evidence[0]).toMatchObject({ sessionId: 's1', jobId: 'j1' });
+    service.setEnabled(false);
+    service.reportJobResult({ ...base, agent: 'verify', toolCalls: 0 });
+    service.setEnabled(true);
+    expect(service.issues.list().some((i) => i.target === 'agent:verify')).toBe(false);
+  });
+});
+
+describe('reportIssue 定位点与 trace', () => {
+  it('主会话上报：匹配 monitor 里进行中的上报命令，写入定位点；trace 能取回；匹配不到只留会话 id', () => {
+    service.monitor.start({
+      id: 'toolu_rep',
+      sessionId: 's1',
+      scope: 'main',
+      tool: 'Bash',
+      summary: 'cosyee-evolve report --point exec_issue --target tool:delegate --what "文档说明与实际不符" --evidence 证据',
+      startedAt: now,
+    });
+    const issue = service.reportIssue({ point: 'exec_issue', fields: { target: 'tool:delegate', what: '文档说明与实际不符', evidence: '证据' }, sessionId: 's1' })!;
+    expect(issue.anchor).toEqual({ sessionId: 's1', toolUseId: 'toolu_rep', source: 'monitor' });
+    service.monitor.end('toolu_rep', 'ok');
+    const t = service.traceIssue(issue.id)!;
+    expect(t.anchored).toBe(true);
+    expect(t.sections[0]!.lines.some((l) => l.anchor && l.text.includes('report --point exec_issue'))).toBe(true);
+    const bare = service.reportIssue({ point: 'exec_issue', fields: { target: 'tool:delegate', what: '另一个没有命令记录的问题', evidence: '证据' }, sessionId: 's1' })!;
+    expect(bare.anchor).toEqual({ sessionId: 's1' });
+    expect(service.traceIssue(bare.id)!.anchored).toBe(false);
+    expect(service.traceIssue('nope')).toBeNull();
+  });
+});
+
+describe('纳入成长名单与自装 skill 页脚区块', () => {
+  const mkSkill = (root: string, name: string) => {
+    const d = path.join(root, name);
+    write(path.join(d, 'SKILL.md'), `---\nname: ${name}\n---\n\n# ${name}\n`);
+    return { name, dir: d };
+  };
+
+  it('growth 名单读写：出厂默认 hello，用户层整体覆盖；页脚只在纳入且开关开启时渲染', () => {
+    const changes: number[] = [];
+    const svc = new EvolveService({
+      dataHome: path.join(tmp, 'data2'),
+      sourceMode: () => true,
+      sourceRepo: () => repo,
+      broadcast: () => {},
+      now: () => now,
+      onGrowthChange: () => changes.push(1),
+      userSkills: () => [],
+    });
     try {
-      service.reportJobResult({ ...base, agent: 'research', cwd: ws, response });
-      expect(service.issues.list()).toMatchObject([
-        { target: `hello:${encodeCwd(ws)}`, kind: 'doc_mismatch', title: '知识库与代码不符: a.md 写的入口已改名', source: 'job' },
-      ]);
+      expect(svc.growthIncluded()).toEqual(['skill:cosyee:hello']);
+      const footer = svc.growthFooter('skill:cosyee:hello')!;
+      expect(footer.startsWith('## 上报\n\n下列情况发生时运行对应命令上报一次。')).toBe(true);
+      expect(footer).toContain('{{W}} miss --query');
+      expect(svc.growthFooter('skill:cosyee:browser')).toBeUndefined();
+
+      expect(svc.setGrowthIncluded('skill:cosyee:hello', false)).toEqual([]);
+      expect(changes).toHaveLength(1);
+      expect(svc.growthFooter('skill:cosyee:hello')).toBeUndefined();
+      const file = path.join(tmp, 'data2', 'evolve', 'growth', 'config.json');
+      expect(JSON.parse(fs.readFileSync(file, 'utf8')).included).toEqual([]);
+      // 状态没变不写、不回调
+      expect(svc.setGrowthIncluded('skill:cosyee:hello', false)).toEqual([]);
+      expect(changes).toHaveLength(1);
+
+      expect(() => svc.setGrowthIncluded('skill:cosyee:nope', true)).toThrow('不能纳入');
+      expect(() => svc.setGrowthIncluded('skill:user:ghost', true)).toThrow('不能纳入');
+      expect(svc.setGrowthIncluded('skill:cosyee:hello', true)).toEqual(['skill:cosyee:hello']);
+      svc.setEnabled(false);
+      expect(svc.growthFooter('skill:cosyee:hello')).toBeUndefined();
     } finally {
-      setWorkspaceSource(null);
+      void svc.close();
+    }
+  });
+
+  it('自装 skill：纳入后写区块（内容为用户层声明渲染的「上报」一节），取消纳入或关开关时移除；重复同步不写盘', () => {
+    const skillsRoot = path.join(tmp, 'claude', 'skills');
+    const mine = mkSkill(skillsRoot, 'mine');
+    const other = mkSkill(skillsRoot, 'other');
+    const data = path.join(tmp, 'data3');
+    write(
+      path.join(data, 'evolve', 'growth', 'skill__user__mine', 'points.json'),
+      JSON.stringify({
+        points: [{ id: 'mine.miss', trigger: '没找到', fields: [{ name: 'q', required: true, validator: 'non_empty' }], dedupe: ['q'], footer: '没找到时：运行 `mine-cli miss`。' }],
+      }),
+    );
+    const svc = new EvolveService({
+      dataHome: data,
+      sourceMode: () => true,
+      sourceRepo: () => repo,
+      broadcast: () => {},
+      now: () => now,
+      userSkills: () => [mine, other],
+    });
+    const md = (s: { dir: string }) => fs.readFileSync(path.join(s.dir, 'SKILL.md'), 'utf8');
+    const origMine = md(mine);
+    try {
+      expect(svc.syncUserSkillBlocks()).toEqual([]);
+      expect(svc.isGrowthCandidate('skill:user:mine')).toBe(true);
+      svc.setGrowthIncluded('skill:user:mine', true);
+      expect(svc.syncUserSkillBlocks()).toEqual([path.join(mine.dir, 'SKILL.md')]);
+      expect(md(mine)).toBe(
+        `${origMine}\n<!-- cosyee-evolve:begin -->\n## 上报\n\n下列情况发生时运行对应命令上报一次。上报不算修改文件，只读任务也要执行；没发生就不报。\n\n- 没找到时：运行 \`mine-cli miss\`。\n<!-- cosyee-evolve:end -->\n`,
+      );
+      expect(md(other)).not.toContain('cosyee-evolve:begin');
+      expect(svc.syncUserSkillBlocks()).toEqual([]);
+
+      svc.setEnabled(false);
+      expect(svc.syncUserSkillBlocks()).toEqual([path.join(mine.dir, 'SKILL.md')]);
+      expect(md(mine)).toBe(origMine);
+      svc.setEnabled(true);
+      svc.syncUserSkillBlocks();
+      expect(md(mine)).toContain('cosyee-evolve:begin');
+
+      svc.setGrowthIncluded('skill:user:mine', false);
+      svc.syncUserSkillBlocks();
+      expect(md(mine)).toBe(origMine);
+    } finally {
+      void svc.close();
+    }
+  });
+});
+
+describe('面板接口数据：skills / growth overview / promote growth', () => {
+  const DAY = 86_400_000;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const dayName = (t: number) => {
+    const d = new Date(t);
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  };
+  let home: string;
+  let prevHome: string | undefined;
+  beforeEach(() => {
+    home = path.join(tmp, 'cosyee-home');
+    fs.mkdirSync(home, { recursive: true });
+    prevHome = process.env.COSYEE_HOME;
+    process.env.COSYEE_HOME = home;
+  });
+  afterEach(() => {
+    if (prevHome === undefined) delete process.env.COSYEE_HOME;
+    else process.env.COSYEE_HOME = prevHome;
+  });
+
+  it('listSkillRows：内置在前、自装在后，带纳入状态、可纳入与未处理问题数', () => {
+    const d = path.join(tmp, 'claude-skills', 'mine');
+    write(path.join(d, 'SKILL.md'), '---\nname: mine\n---\n\n# mine\n');
+    const svc = new EvolveService({ dataHome, sourceMode: () => true, sourceRepo: () => repo, broadcast: () => {}, now: () => now, userSkills: () => [{ name: 'mine', dir: d }] });
+    try {
+      svc.issues.report({ target: 'skill:cosyee:browser', point: 'exec_issue', title: '浏览器问题' });
+      const rows = svc.listSkillRows();
+      const names = rows.map((r) => r.name);
+      expect(rows.find((r) => r.target === 'skill:cosyee:hello')).toMatchObject({ kind: 'builtin', included: true, candidate: true });
+      expect(rows.find((r) => r.target === 'skill:cosyee:browser')).toMatchObject({ kind: 'builtin', included: false, openIssues: 1 });
+      expect(names).toContain('evolve');
+      const firstUser = rows.findIndex((r) => r.kind === 'user');
+      if (firstUser >= 0) expect(rows.slice(firstUser).every((r) => r.kind === 'user')).toBe(true);
+      const builtin = rows.filter((r) => r.kind === 'builtin').map((r) => r.name);
+      expect(builtin).toEqual([...builtin].sort((a, b) => a.localeCompare(b)));
+      expect(new Set(rows.map((r) => r.target)).size).toBe(rows.length);
+    } finally {
+      void svc.close();
+    }
+  });
+
+  it('growthOverview：上报点 7/30 天命中与使用、trace 来源、经验库有效/过期与 top、知识库覆盖标记', () => {
+    // 用户层声明：toolkit 一个点，纳入成长
+    write(
+      path.join(dataHome, 'evolve', 'growth', 'skill__cosyee__toolkit', 'points.json'),
+      JSON.stringify({ points: [{ id: 'toolkit.gap', trigger: '工具缺口', fields: [{ name: 'q', required: true, validator: 'non_empty' }], dedupe: ['q'], footer: '缺口时上报。' }] }),
+    );
+    service.setGrowthIncluded('skill:cosyee:toolkit', true);
+    // toolkit trace：窗口内 2 行（1 行 3 天前、1 行 20 天前）+ 40 天前 1 行
+    const trace = (t: number, n: number) =>
+      write(path.join(home, 'trace', 'toolkit', `${dayName(t)}.jsonl`), Array.from({ length: n }, () => JSON.stringify({ at: t, skill: 'toolkit', cmd: 'x', rc: 0, ms: 1 })).join('\n') + '\n');
+    trace(now - 3 * DAY, 1);
+    trace(now - 20 * DAY, 1);
+    trace(now - 40 * DAY, 1);
+    // 命中：1 次 3 天前、1 次 20 天前
+    now -= 20 * DAY;
+    service.reportIssue({ point: 'toolkit.gap', fields: { q: '旧缺口' } });
+    now += 17 * DAY;
+    service.reportIssue({ point: 'toolkit.gap', fields: { q: '新缺口' } });
+    now += 3 * DAY;
+    // hello 使用：1 次 hello 查询
+    service.helloEvents.append({ wsKey: 'ws1', cmd: 'read', leaves: [], paths: [], hit: true });
+    // 经验库：1 有效（score 3）、1 有效（score 1）、1 过期
+    write(
+      path.join(home, 'notes', 'toolkit', 'example.com.json'),
+      JSON.stringify({
+        object: 'example.com',
+        items: [
+          { id: 'a', type: 'tip', steps: ['先登录'], ok: 3, fail: 0, score: 3, verifiedAt: now - DAY },
+          { id: 'b', type: 'tip', steps: ['再点击'], ok: 1, fail: 0, score: 1, verifiedAt: now - 2 * DAY },
+          { id: 'c', type: 'tip', steps: ['旧的'], ok: 1, fail: 0, score: 1, verifiedAt: now - 61 * DAY },
+        ],
+      }),
+    );
+    // 知识库：用户层改了 hello 的 points.json（与出厂不同）
+    write(path.join(dataHome, 'evolve', 'growth', 'skill__cosyee__hello', 'points.json'), '{"points":[]}');
+
+    const ov = service.growthOverview();
+    const gap = ov.points.find((p) => p.point === 'toolkit.gap')!;
+    expect(gap).toMatchObject({ target: 'skill:cosyee:toolkit', hits7: 1, hits30: 2, uses7: 1, uses30: 2, usesFrom: 'trace', rate30: 1 });
+    expect(ov.points.some((p) => p.point === 'exec_issue' || p.point.startsWith('sys.'))).toBe(false);
+    const hello = ov.points.filter((p) => p.target === 'skill:cosyee:hello');
+    for (const p of hello) expect(p.usesFrom).toBe('hello');
+    const note = ov.notes.find((n) => n.object === 'example.com')!;
+    expect(note).toMatchObject({ skill: 'toolkit', valid: 2, expired: 1 });
+    expect(note.top.map((t) => t.score)).toEqual([3, 1]);
+    expect(note.top[0]!.text).toContain('先登录');
+    const k = ov.knowledge.find((e) => e.target === 'skill:cosyee:hello')!;
+    expect(k.files.find((f) => f.name === 'points.json')).toMatchObject({ user: true, differs: true });
+    expect(ov.sourceMode).toBe(true);
+  });
+
+  it('growthOverview：没有 trace 日志的对象 usesFrom=none、uses 为 0、rate30 为 null', () => {
+    write(
+      path.join(dataHome, 'evolve', 'growth', 'skill__cosyee__video', 'points.json'),
+      JSON.stringify({ points: [{ id: 'video.gap', trigger: 't', fields: [{ name: 'q', required: true, validator: 'non_empty' }], dedupe: ['q'], footer: 'f' }] }),
+    );
+    service.setGrowthIncluded('skill:cosyee:video', true);
+    const p = service.growthOverview().points.find((x) => x.point === 'video.gap')!;
+    expect(p).toMatchObject({ uses7: 0, uses30: 0, usesFrom: 'none', rate30: null });
+  });
+
+  it('promoteGrowth：非法文件名、路径穿越、非源码模式拒绝；合法时写入出厂并重载声明', () => {
+    const user = (rel: string, text: string) => write(path.join(dataHome, 'evolve', 'growth', ...rel.split('/')), text);
+    const factory = (rel: string) => path.join(repo, 'server', 'src', 'evolve', 'growth', ...rel.split('/'));
+    user('skill__cosyee__hello/points.json', '{"points":[]}');
+    user('skill__cosyee__hello/other.json', '{}');
+    expect(() => service.promoteGrowth('skill__cosyee__hello/other.json')).toThrow(/只能回写/);
+    expect(() => service.promoteGrowth('skill__cosyee__hello/../points.json')).toThrow();
+    expect(() => service.promoteGrowth('../skill__cosyee__hello/points.json')).toThrow();
+    expect(() => service.promoteGrowth('..\\x\\points.json')).toThrow();
+    expect(() => service.promoteGrowth('plain/points.json')).toThrow(/不是对象目录/);
+    expect(() => service.promoteGrowth('skill__cosyee__hello')).toThrow();
+    expect(() => service.promoteGrowth('skill__cosyee__browser/points.json')).toThrow(/没有这个文件/);
+
+    let reloaded = 0;
+    const svc2 = new EvolveService({ dataHome, sourceMode: () => true, sourceRepo: () => repo, broadcast: () => {}, now: () => now, onGrowthChange: () => reloaded++ });
+    try {
+      svc2.promoteGrowth('skill__cosyee__hello/points.json');
+      expect(fs.readFileSync(factory('skill__cosyee__hello/points.json'), 'utf8')).toBe('{"points":[]}');
+      expect(reloaded).toBe(1);
+    } finally {
+      void svc2.close();
+    }
+
+    const svc3 = new EvolveService({ dataHome, sourceMode: () => false, sourceRepo: () => null, broadcast: () => {}, now: () => now });
+    try {
+      setSourceRepo(null);
+      expect(() => svc3.promoteGrowth('skill__cosyee__hello/points.json')).toThrow(/仅源码模式/);
+    } finally {
+      setSourceRepo(repo);
+      void svc3.close();
     }
   });
 });

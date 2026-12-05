@@ -784,13 +784,31 @@ describe('POST /api/skills 与 /api/skills/remove 拒绝托管隐藏 skill', () 
   });
 });
 
-describe('GET/POST /api/evolve/settings 与内置 skill 页脚重渲染', () => {
-  it('开启时全部内置 skill 均追加页脚，关闭时立即重渲染去掉页脚并持久化，非法参数返回 400', async () => {
+describe('GET/POST /api/evolve/settings、/api/evolve/growth 与内置 skill 页脚重渲染', () => {
+  it('只有纳入成长且开关开启的 skill 有「上报」页脚；关闭 / 移出名单立即重渲染去掉，非法参数返回 400', async () => {
     const stateDir = path.join(tmp, 'evolve-settings-home');
     fs.mkdirSync(stateDir, { recursive: true });
     const stateFile = path.join(stateDir, 'state.json');
     const pluginSkillsDir = path.join(stateDir, 'claude-plugin', 'skills');
-    const builtinSkillDirs = ['browser', 'video', 'offices', 'toolkit', 'ship', '2fa', 'delegate-probe'];
+    const otherSkillDirs = ['browser', 'video', 'offices', 'toolkit', 'ship', '2fa', 'delegate-probe', 'evolve'];
+    const readMd = (name: string) => fs.readFileSync(path.join(pluginSkillsDir, name, 'SKILL.md'), 'utf8');
+    const helloW = path.join(stateDir, 'claude-plugin', 'bin', 'cosyee-hello').replace(/\\/g, '/');
+    const post = (p: string, body: unknown) =>
+      fetch(`http://127.0.0.1:${s.port}${p}`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    const expectFooters = (hello: boolean) => {
+      const md = readMd('hello');
+      if (hello) {
+        expect(md).toContain('## 上报\n\n下列情况发生时运行对应命令上报一次。');
+        expect(md).toContain(`- 按读取流程查完 3 轮仍没找到相关记录：照常完成任务后运行 \`${helloW} miss --query`);
+      } else {
+        expect(md).not.toContain('## 上报');
+      }
+      for (const dirName of otherSkillDirs) {
+        const other = readMd(dirName);
+        expect(other, dirName).not.toContain('## 上报');
+        expect(other, dirName).not.toContain('## 问题记录');
+      }
+    };
 
     const s = await startServer({ port: 0, webDist: null, stateFile });
     try {
@@ -800,46 +818,39 @@ describe('GET/POST /api/evolve/settings 与内置 skill 页脚重渲染', () => 
       expect(await getRes.json()).toEqual({ enabled: true });
 
       // 非法参数返回 400
-      const bad = await fetch(url, {
-        method: 'POST',
-        headers: { ...auth, 'content-type': 'application/json' },
-        body: JSON.stringify({ enabled: 'yes' }),
-      });
-      expect(bad.status).toBe(400);
+      expect((await post('/api/evolve/settings', { enabled: 'yes' })).status).toBe(400);
 
-      // 关闭 → 触发重渲染，全部内置 skill 都不含页脚
-      const offRes = await fetch(url, {
-        method: 'POST',
-        headers: { ...auth, 'content-type': 'application/json' },
-        body: JSON.stringify({ enabled: false }),
-      });
+      // 关闭 → 触发重渲染，hello 也不含页脚
+      const offRes = await post('/api/evolve/settings', { enabled: false });
       expect(offRes.status).toBe(200);
       expect(await offRes.json()).toEqual({ ok: true, enabled: false });
+      expectFooters(false);
 
-      for (const dirName of builtinSkillDirs) {
-        const md = fs.readFileSync(path.join(pluginSkillsDir, dirName, 'SKILL.md'), 'utf8');
-        expect(md, dirName).not.toContain('## 问题记录');
-      }
-      // evolve 自己仍存在且不含页脚（/evolve 照旧可用）
-      const evolveMdOff = fs.readFileSync(path.join(pluginSkillsDir, 'evolve', 'SKILL.md'), 'utf8');
-      expect(evolveMdOff).not.toContain('## 问题记录');
-
-      // 重新开启 → 触发重渲染，全部内置 skill（除 evolve 自己）均追加页脚
-      const onRes = await fetch(url, {
-        method: 'POST',
-        headers: { ...auth, 'content-type': 'application/json' },
-        body: JSON.stringify({ enabled: true }),
-      });
-      expect(onRes.status).toBe(200);
+      // 重新开启 → 只有纳入的 hello 有页脚
+      const onRes = await post('/api/evolve/settings', { enabled: true });
       expect(await onRes.json()).toEqual({ ok: true, enabled: true });
+      expectFooters(true);
 
-      for (const dirName of builtinSkillDirs) {
-        const md = fs.readFileSync(path.join(pluginSkillsDir, dirName, 'SKILL.md'), 'utf8');
-        expect(md, dirName).toContain('## 问题记录');
-        expect(md, dirName).toMatch(/cosyee-evolve'? report --target/);
-      }
-      const evolveMdOn = fs.readFileSync(path.join(pluginSkillsDir, 'evolve', 'SKILL.md'), 'utf8');
-      expect(evolveMdOn).not.toContain('## 问题记录');
+      // 纳入名单：默认出厂只有 hello
+      const g = await fetch(`http://127.0.0.1:${s.port}/api/evolve/growth`, { headers: auth });
+      expect(await g.json()).toEqual({ included: ['skill:cosyee:hello'] });
+      expect((await post('/api/evolve/growth', { target: 'skill:cosyee:nope', included: true })).status).toBe(400);
+      expect((await post('/api/evolve/growth', { target: 'skill:cosyee:hello', included: 'no' })).status).toBe(400);
+
+      // 移出 hello → 写用户层名单并去掉页脚
+      const ex = await post('/api/evolve/growth', { target: 'skill:cosyee:hello', included: false });
+      expect(await ex.json()).toEqual({ ok: true, included: [] });
+      expect(JSON.parse(fs.readFileSync(path.join(stateDir, 'evolve', 'growth', 'config.json'), 'utf8')).included).toEqual([]);
+      expectFooters(false);
+
+      // 纳入没有可渲染上报点的 browser：仍不加页脚
+      const inc = await post('/api/evolve/growth', { target: 'skill:cosyee:browser', included: true });
+      expect(await inc.json()).toEqual({ ok: true, included: ['skill:cosyee:browser'] });
+      expectFooters(false);
+
+      const back = await post('/api/evolve/growth', { target: 'skill:cosyee:hello', included: true });
+      expect(await back.json()).toEqual({ ok: true, included: ['skill:cosyee:browser', 'skill:cosyee:hello'] });
+      expectFooters(true);
     } finally {
       await s.stop();
     }

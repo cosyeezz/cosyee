@@ -1,0 +1,181 @@
+/* 自我优化面板：待审批 / Skill / 自成长 三页与一级 tab 子栏的样式。只用角色变量与 --fs / --r / --sp / --ctl 阶梯。 */
+
+/* ───── 一级 tab 数量 / 子栏 ───── */
+.cz-evolve-seg__n { margin-left: var(--sp-1); }
+.cz-evolve-subbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  padding: var(--sp-2) var(--sp-3);
+  border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+}
+.cz-evolve-subbar .cz-evolve-chips { flex-wrap: nowrap; gap: var(--sp-1); }
+
+/* ───── 词级 diff ───── */
+.cz-evolve-diff__w { border-radius: var(--r-xs); color: inherit; }
+.cz-evolve-diff__line.is-del .cz-evolve-diff__w { background: color-mix(in srgb, var(--danger) 32%, transparent); }
+.cz-evolve-diff__line.is-add .cz-evolve-diff__w { background: color-mix(in srgb, var(--dot-running) 34%, transparent); }
+
+/* ───── 共用：细条 / KPI / 上报点行 ───── */
+.cz-evolve-meter { height: var(--sp-1); min-width: var(--sp-5); }
+.cz-evolve-kpis { margin-bottom: var(--sp-1); }
+.ui-grid.cz-evolve-kpis--3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.ui-grid.cz-evolve-kpis--4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.cz-evolve-kpi { display: flex; flex-direction: column; gap: var(--sp-1); min-width: 0; }
+.cz-evolve-kpi__v { display: flex; align-items: baseline; gap: var(--sp-1); min-width: 0; }
+.cz-evolve-kpi__n { font-size: var(--fs-xl); font-weight: 600; line-height: 1.2; font-variant-numeric: tabular-nums; color: var(--text); }
+.cz-evolve-kpi__sub { font-size: var(--fs-xs); color: var(--text-3); font-variant-numeric: tabular-nums; }
+.cz-evolve-kpi.is-danger .cz-evolve-kpi__n { color: var(--danger); }
+
+.cz-evolve-points { display: flex; flex-direction: column; }
+.cz-evolve-point {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1.6fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-2) 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+  font-size: var(--fs-xs);
+}
+.cz-evolve-point:last-child { border-bottom: 0; }
+.cz-evolve-point__id { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cz-evolve-point__trigger { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); }
+.cz-evolve-point__num { display: flex; flex-direction: column; align-items: flex-end; color: var(--text-3); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.cz-evolve-point__num em { font-style: normal; font-size: var(--fs-2xs); }
+.cz-evolve-point__rate { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; }
+.cz-evolve-point__rate .cz-evolve-meter { flex: 1 1 auto; }
+.cz-evolve-point__pct { flex: none; min-width: 4ch; text-align: right; font-variant-numeric: tabular-nums; color: var(--text); font-weight: 600; }
+@container cz-evolve (max-width: 639.98px) {
+  .cz-evolve-point { grid-template-columns: minmax(0, 1fr) auto; row-gap: var(--sp-1); }
+  .cz-evolve-point__trigger { grid-column: 1 / -1; grid-row: 2; }
+  .cz-evolve-point__rate { grid-column: 1 / -1; }
+  .cz-evolve-point__num { align-items: flex-end; }
+}
+
+/* ───── Skill 页 ───── */
+.cz-evolve__body.cz-evolve-skills-body { display: flex; min-height: 0; }
+.cz-evolve-skills { flex: 1 1 auto; gap: 0; min-height: 0; height: 100%; }
+.cz-evolve-skills > .ui-split__side { min-height: 0; display: flex; }
+.cz-evolve-skills > .ui-split__main { display: flex; min-height: 0; }
+.cz-evolve-skills__aside { flex: 1 1 auto; }
+.cz-evolve-skills__main { flex: 1 1 auto; container: cz-evolve-skill / inline-size; }
+/* 详情栏变窄（窄面板或侧栏占位后）：KPI 改 2×2，上报点行折成两行，点 id 不再被截断 */
+@container cz-evolve-skill (max-width: 559.98px) {
+  .ui-grid.cz-evolve-kpis--4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .cz-evolve-point { grid-template-columns: minmax(0, 1fr) auto; row-gap: var(--sp-1); }
+  .cz-evolve-point__trigger { grid-column: 1 / -1; grid-row: 2; }
+  .cz-evolve-point__rate { grid-column: 1 / -1; }
+}
+.cz-evolve-skills__group { margin: var(--sp-2) var(--sp-1) var(--sp-1); }
+.cz-evolve-skills__group:first-of-type { margin-top: 0; }
+.cz-evolve-skill-row__meta { flex: none; display: flex; align-items: center; gap: var(--sp-1); }
+.cz-evolve-skill__head { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2); min-width: 0; }
+.cz-evolve-skill__name { font-size: var(--fs-lg); font-weight: 600; }
+.cz-evolve-skill__target { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; color: var(--text-3); }
+.cz-evolve-skill__switch { margin-left: auto; display: inline-flex; align-items: center; gap: var(--sp-2); color: var(--text-2); }
+.cz-evolve-metrics-list { display: flex; flex-direction: column; }
+.cz-evolve-metric {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-1) 0;
+  font-size: var(--fs-xs);
+}
+.cz-evolve-metric__name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); }
+.cz-evolve-metric__name.is-mono { font-family: var(--font-mono); }
+.cz-evolve-metric__n { min-width: 9ch; text-align: right; font-family: var(--font-mono); font-variant-numeric: tabular-nums; color: var(--text-3); }
+.cz-evolve-metric__n.is-over { color: var(--danger); font-weight: 600; }
+
+/* 窄屏：kit 的 Split 在 <600px 会藏起侧栏，这里改成上下排，列表保持可见 */
+@media (max-width: 599px) {
+  .cz-evolve-skills { flex-direction: column; }
+  .cz-evolve-skills > .ui-split__side { display: block; flex: none; max-height: 30%; overflow-y: auto; }
+}
+@container cz-evolve (max-width: 639.98px) {
+  .cz-evolve-skills { flex-direction: column; }
+  .cz-evolve-skills > .ui-split__side { display: block; flex: none; max-height: 34%; overflow-y: auto; }
+  .cz-evolve-skills .cz-evolve__aside { border-right: 0; border-bottom: 1px solid var(--border); }
+}
+
+/* ───── 自成长页 ───── */
+.cz-evolve-growth { display: flex; flex-direction: column; gap: var(--sp-3); }
+.cz-evolve-growth__card { display: flex; flex-direction: column; gap: var(--sp-2); }
+.cz-evolve-growth__title { display: flex; align-items: baseline; gap: var(--sp-2); min-width: 0; }
+.cz-evolve-growth__title strong { font-size: var(--fs-md); font-weight: 600; white-space: nowrap; }
+.cz-evolve-growth__title code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-3); }
+.cz-evolve-note { display: flex; flex-direction: column; gap: var(--sp-2); min-width: 0; }
+.cz-evolve-note__title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.cz-evolve-note__big { display: flex; align-items: baseline; gap: var(--sp-2); }
+.cz-evolve-note__top { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: var(--sp-1); }
+.cz-evolve-note__top li { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); min-width: 0; font-size: var(--fs-xs); color: var(--text-2); }
+.cz-evolve-note__top li > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.cz-evolve-note__score { flex: none; font-variant-numeric: tabular-nums; }
+.cz-evolve-knowledge { display: flex; flex-direction: column; }
+.cz-evolve-knowledge__row {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-3) 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+}
+.cz-evolve-knowledge__row:last-child { border-bottom: 0; }
+.cz-evolve-knowledge__files { display: flex; flex-wrap: wrap; gap: var(--sp-2) var(--sp-3); }
+.cz-evolve-knowledge__file { display: inline-flex; align-items: center; gap: var(--sp-1); }
+.cz-evolve-knowledge__name { font-family: var(--font-mono); }
+
+/* ───── 待审批页 ───── */
+.cz-evolve-proposals { display: flex; flex-direction: column; gap: var(--sp-3); }
+.cz-evolve-proposals__bar { display: flex; }
+.cz-evolve-proposals__list { display: flex; flex-direction: column; gap: var(--sp-3); }
+.cz-evolve-proposal { display: flex; flex-direction: column; gap: var(--sp-3); }
+.cz-evolve-proposal__head { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; flex-wrap: wrap; }
+.cz-evolve-proposal__target { font-size: var(--fs-md); font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cz-evolve-proposal__sum { display: flex; flex-direction: column; gap: var(--sp-1); }
+.cz-evolve-proposal__sum1 { font-size: var(--fs-md); font-weight: 600; color: var(--text); }
+.cz-evolve-proposal__sum2 { font-size: var(--fs-sm); color: var(--text-3); }
+.cz-evolve-proposal__items { display: flex; flex-direction: column; gap: var(--sp-3); }
+.cz-evolve-pitem {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-3);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--text) 3%, transparent);
+}
+.cz-evolve-pitem__title { font-weight: 550; color: var(--text); overflow-wrap: anywhere; }
+.cz-evolve-pitem__done { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
+.cz-evolve-pitem__note { color: var(--text-2); overflow-wrap: anywhere; }
+.cz-evolve-proposal__foot { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); flex-wrap: wrap; }
+.cz-evolve-evidence { display: flex; flex-direction: column; }
+.cz-evolve-evidence__btn {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  padding: var(--sp-1) var(--sp-1) var(--sp-1) 0;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+}
+.cz-evolve-evidence__btn:hover { color: var(--text); }
+.cz-evolve-evidence__body { display: flex; flex-direction: column; gap: var(--sp-2); padding-top: var(--sp-1); }
+.cz-evolve-evidence__part { min-width: 0; border: 1px solid var(--border); border-radius: var(--r-sm); overflow: hidden; }
+.cz-evolve-evidence__part > .cz-evolve-block__k { margin: 0; padding: var(--sp-1) var(--sp-2); border-bottom: 1px solid var(--border); }
+.cz-evolve-evidence__part .cz-evolve-diff { border-top: 0; }
+.cz-evolve-evidence__pre {
+  margin: 0;
+  padding: var(--sp-2);
+  max-height: 240px;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  line-height: 1.55;
+  white-space: pre;
+  color: var(--text-2);
+}

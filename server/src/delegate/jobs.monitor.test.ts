@@ -437,7 +437,7 @@ describe('DelegateJobs 监控埋点与孤儿检测', () => {
       new AbortController().signal,
     );
     expect(spy).toHaveBeenCalledTimes(1);
-    expect(spy).toHaveBeenCalledWith('sess-1', 'tu-a', prompt, 'research');
+    expect(spy).toHaveBeenCalledWith('sess-1', 'tu-a', prompt, 'research', expect.stringMatching(/^dlg_/));
 
     const cidMatch = /conversation_id: (dlg_[0-9a-f]+)/.exec(r1.content[0].text);
     expect(cidMatch).not.toBeNull();
@@ -589,6 +589,7 @@ describe('DelegateJobs 监控埋点与孤儿检测', () => {
       agent: 'implement',
       o: {
         jobId: 'tu-orp',
+        conversationId: expect.stringMatching(/^dlg_/),
         sessionId: 'sess-1',
         at: now,
         procs: [{ pid: 1002, ppid: 1001, cmd: 'sleep 999' }],
@@ -778,6 +779,7 @@ describe('DelegateJobs 监控埋点与孤儿检测', () => {
         kind: 'long_context',
         sessionId: 'sess-1',
         jobId: 'tu-long',
+        conversationId: expect.stringMatching(/^dlg_/),
         backend: 'fake',
         contextTokens: 320_000,
         elapsedMs: 0,

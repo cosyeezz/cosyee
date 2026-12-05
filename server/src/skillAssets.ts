@@ -146,7 +146,7 @@ export interface RenderSkillDirOptions {
   target: string;
   /** 模板变量 */
   vars?: Record<string, string>;
-  /** 仅源码模式追加到 SKILL.md 末尾的复盘说明 */
+  /** 追加到 SKILL.md 末尾的页脚（纳入成长的 skill 的「上报」一节）；其中的模板变量按 vars 替换 */
   footer?: string;
   /** 可选覆盖 assets 源目录（测试用） */
   sourceDir?: string;
@@ -307,7 +307,9 @@ export function renderSkillDir(opts: RenderSkillDirOptions): void {
       text = applyProjectSection(text, projectSection);
     }
     if (rel === 'SKILL.md' && opts.footer && opts.footer.trim()) {
-      text = text.replace(/\n*$/, '\n\n') + opts.footer.replace(/^\n+/, '').replace(/\n*$/, '\n');
+      // 页脚与正文用同一套模板变量（如 {{W}} 换成该 skill 自己的包装脚本）
+      const footer = fillTemplate(opts.footer.replace(/\r\n/g, '\n'), vars, false);
+      text = text.replace(/\n*$/, '\n\n') + footer.replace(/^\n+/, '').replace(/\n*$/, '\n');
     }
     writeIfChanged(dstFile, text, mode);
   }

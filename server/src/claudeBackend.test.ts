@@ -448,6 +448,8 @@ process.stdin.on('end', () => {
         configDir: process.env.CLAUDE_CONFIG_DIR ?? null,
         claudeCodeLeak: process.env.CLAUDECODE ?? process.env.CLAUDE_CODE_ENTRYPOINT ?? null,
         browserCaller: process.env.COSYEE_BROWSER_CALLER ?? null,
+        taskId: process.env.COSYEE_TASK_ID ?? null,
+        sessionId: process.env.COSYEE_SESSION_ID ?? null,
       }),
     }) + '\n');
     return;
@@ -592,6 +594,14 @@ process.stdin.on('end', () => {
       expect(await caller({ taskId: 'dlg_0123456789abcdef01234567' })).toMatch(/^[A-Za-z0-9_-]{1,24}$/);
       expect(await caller({ taskId: 'dlg_abc' })).toBe('dlg_abc');
       expect(await caller({})).toBeNull();
+    });
+
+    it('委派任务注入 COSYEE_TASK_ID（= taskId）与 COSYEE_SESSION_ID（= 父会话 id），上报时据此定位', async () => {
+      const b = new ClaudeBackend({ claudePath: fakeBin });
+      const ids = async (extra: Record<string, unknown>) =>
+        JSON.parse((await b.run({ cwd: tmp, prompt: 'ENV_AND_ECHO:x', signal: new AbortController().signal, ...extra })).response) as { taskId: string | null; sessionId: string | null };
+      expect(await ids({ taskId: 'dlg_abc', parentSessionId: 'sess-1' })).toMatchObject({ taskId: 'dlg_abc', sessionId: 'sess-1' });
+      expect(await ids({})).toMatchObject({ taskId: null, sessionId: null });
     });
 
     it('每次都带 --settings 设自动压缩窗口（API 账号合并接入环境变量），退出后删掉文件', async () => {

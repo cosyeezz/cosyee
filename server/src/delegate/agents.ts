@@ -5,7 +5,7 @@ import path from 'node:path';
 import type { Effort, SubagentTypeInfo } from '@cosyee/shared';
 import { frontmatterDescription, splitFrontmatter } from '../skillsDisk.js';
 import { readGlobalInjection } from '../hello/global.js';
-import { agentPromptText, systemNotesText } from './texts.js';
+import { agentPromptText, execIssueText, systemNotesText } from './texts.js';
 
 export interface DelegateAgent {
   name: string;
@@ -569,8 +569,10 @@ export function formatAgentList(agents: DelegateAgent[], query?: string): string
   return list.map((a) => `- ${a.name}: ${collapseDesc(a.description)}`).join('\n');
 }
 
-export function agentSystemPrompt(agent: DelegateAgent): string {
+/** evolveCli：自我优化开启且包装脚本已生成时传入，末尾追加「问题上报」段（见 execIssueText） */
+export function agentSystemPrompt(agent: DelegateAgent, evolveCli?: string | null): string {
   const base = `${agent.prompt}\n\n${systemNotesText()}`;
   const global = readGlobalInjection('sub').trim();
-  return global ? `${base}\n\n${global}` : base;
+  const withGlobal = global ? `${base}\n\n${global}` : base;
+  return evolveCli ? `${withGlobal}\n\n${execIssueText('sub', evolveCli)}` : withGlobal;
 }

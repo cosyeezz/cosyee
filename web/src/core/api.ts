@@ -1,7 +1,7 @@
 // 前端访问后端的唯一入口。UI 组件只调用这里的函数；开发阶段可以用 web/src/mock 下的数据代替。
 import type {
   AgyAccountList, HandoffChoice, HandoffPrefs, BrowserHistoryItem, BrowserMarks, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateAccountGroup, AccountFamily, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, ModelMapOptions, LedgerBackend, LedgerSummary, LedgerSummaryRange, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SessionActivity as SessionActivitySummary, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechSettingsPatch, SpeechSettingsView, SpeechStatus, SpeechTestOptions, SpeechTestResult, SpeechUsageKind, SpeechUsageView, SubagentConfig, SubagentMode, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, UsageInfo, VideoSettings, VideoStatus, Workspace,
-  EvolveApplyInput, EvolveChange, EvolveIssue, EvolveIssueList, EvolveListResult, EvolveMemoryView, EvolveMetrics, EvolveReportInput, IssueLayer, IssueStatus, MonitorStats, NetworkFixPrompt, NetworkStatus, SessionUsageByAccount,
+  EvolveApplyInput, EvolveChange, EvolveGrowthOverview, EvolveIssue, EvolveIssueList, EvolveListResult, EvolveMemoryView, EvolveMetrics, EvolveProposal, EvolveReportInput, EvolveSkillRow, IssueLayer, IssueStatus, MonitorStats, ProposalDecision, NetworkFixPrompt, NetworkStatus, SessionUsageByAccount,
   TailnetAuthKey, TailnetAuthKeyInput, TailnetCredInfo, TailnetCredInput, TailnetDeviceList, TailnetOpResult, TailnetOverview, TailnetPruneResult, TransferRecord, TransferState, TransferTarget,
   CollabInfo, CollabPeersResponse, CollabSettings,
   SystemPromptView,
@@ -687,6 +687,22 @@ export const api = {
   evolveMerge: (file: string, content: string) => req<{ ok: true }>('POST', '/api/evolve/merge', { file, content }),
   /** 仅源码模式：用户副本回写为仓库里的出厂版本 */
   evolvePromote: (file: string) => req<{ ok: true }>('POST', '/api/evolve/promote', { file }),
+  /** 仅源码模式：用户层 growth 声明（<对象目录>/<文件名>，仅 points.json / spec.json）回写为出厂版本 */
+  evolvePromoteGrowth: (file: string) => req<{ ok: true }>('POST', '/api/evolve/promote', { growth: file }),
+  /** Skill 页：内置 + 自装 skill 清单（纳入状态、结构度量、未处理问题数） */
+  evolveSkills: () => req<{ skills: EvolveSkillRow[] }>('GET', '/api/evolve/skills'),
+  /** 纳入成长名单 */
+  evolveGrowth: () => req<{ included: string[] }>('GET', '/api/evolve/growth'),
+  evolveSetGrowth: (target: string, included: boolean) => req<{ ok: true; included: string[] }>('POST', '/api/evolve/growth', { target, included }),
+  /** 「自成长」页：上报点统计、经验库汇总、growth 知识库文件 */
+  evolveGrowthOverview: () => req<EvolveGrowthOverview>('GET', '/api/evolve/growth/overview'),
+  evolveProposals: (status?: 'pending' | 'resolved') =>
+    req<{ proposals: EvolveProposal[] }>('GET', `/api/evolve/proposals${status ? `?${q({ status })}` : ''}`),
+  evolveDecide: (id: string, decisions: ProposalDecision[]) =>
+    req<{ ok: true; proposal: EvolveProposal; delivered: 'ok' | 'not_found' | 'bad_cwd' | 'error' }>('POST', `/api/evolve/proposals/${encodeURIComponent(id)}/decide`, { decisions }),
+  /** 问题的现场追溯（sections 为服务端 IssueTrace 结构，text 是渲染好的文本） */
+  evolveTrace: (id: string) =>
+    req<{ id: string; point: string; anchored: boolean; sections: unknown[]; notes: string[]; text: string }>('GET', `/api/evolve/trace/${encodeURIComponent(id)}`),
   evolveChanges: () => req<{ changes: EvolveChange[] }>('GET', '/api/evolve/changes'),
   /** 「记忆」页：各已登记工作空间的记忆文件清单与整理状态（只读） */
   evolveMemory: () => req<EvolveMemoryView>('GET', '/api/evolve/memory'),

@@ -73,6 +73,21 @@ export interface BrowserManagerOptions {
   agentHome?: string;
   /** 仅测试注入：替换 execFile / 进程列举 / killTree / 读 pid */
   execDeps?: BrowserExecDeps;
+  /** 主会话当前活动页被子会话占用（随后会自动切回）；同一页同一占用方只通知一次 */
+  onTabConflict?: (info: TabConflictInfo) => void;
+}
+
+/** 标签页冲突信息：浏览器层只认 agent-browser 会话名与 caller，拿不到 Cosyee 会话 id */
+export interface TabConflictInfo {
+  /** 主会话的 agent-browser 会话名 */
+  session: string;
+  /** 占用该页的子会话名 */
+  owner: string;
+  caller?: string;
+  targetId: string;
+  url?: string;
+  title?: string;
+  at: number;
 }
 
 /** 传给 agent-browser 的环境变量：固定 HOME / USERPROFILE 到规范 home，清除外部 namespace / session */
@@ -272,6 +287,7 @@ interface SessionOptions {
   /** 这个身份的收藏夹和固定的标签页 */
   marks: MarksStore;
   execDeps?: BrowserExecDeps;
+  onTabConflict?: (info: TabConflictInfo) => void;
 }
 
 /** 推流 / tab list 里的标签页 → 只留页面（不含 worker 之类） */
@@ -366,6 +382,8 @@ export class BrowserSession {
   private retargets = new Set<() => void>();
   /** 主会话最后一个不属于子代理的活动页（子代理弹窗被主会话接管时切回它） */
   private lastMain: string | null = null;
+  /** 上一次已通知的标签页冲突（targetId|owner），状态恢复后清空 */
+  private lastConflict = '';
 
   /** 浏览器级 CDP 连接：订阅 Target.targetCreated，子代理页被主会话接管时立刻触发守护 */
   private watchWs: WebSocket | null = null;
@@ -1156,6 +1174,25 @@ export class BrowserSession {
       const shown = shownChildTabs(owned, lists, targets, (s) => this.callerOf(s));
       // 子代理页面里 target=_blank 弹出的新标签页会被主会话接管成它的活动页（面板画面被切走）：切回原来的
       const active = main.find((t) => t.active)?.targetId;
+      const owner = active ? owned.get(active) : undefined;
+      if (active && owner) {
+        const key = `${active}|${owner}`;
+        if (key !== this.lastConflict) {
+          this.lastConflict = key;
+          const tab = main.find((t) => t.targetId === active);
+          try {
+            this.opts.onTabConflict?.({
+              session: this.opts.session,
+              owner,
+              caller: this.callerOf(owner),
+              targetId: active,
+              ...(tab?.url ? { url: tab.url } : {}),
+              ...(tab?.title ? { title: tab.title } : {}),
+              at: Date.now(),
+            });
+          } catch { /* 上报异常不影响接管切回 */ }
+        }
+      } else this.lastConflict = '';
       if (active && owned.has(active)) {
         const back = this.lastMain && main.some((t) => t.targetId === this.lastMain && !owned.has(t.targetId)) ? this.lastMain : main.find((t) => !owned.has(t.targetId))?.targetId;
         if (back) await this.serial(() => this.run(['tab', back])).catch(() => { /* 切不回去：下一轮再试 */ });
@@ -1495,6 +1532,7 @@ export class BrowserManager {
         uaFile: path.join(this.dataDir(), 'ua.txt'),
         marks: this.marksOf(id),
         execDeps: this.opts.execDeps,
+        onTabConflict: this.opts.onTabConflict,
       });
       this.sessions.set(id, s);
     }

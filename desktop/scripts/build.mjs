@@ -44,6 +44,9 @@ if (!mainOnly) {
       fs.cpSync(assets, path.join(dist, 'server/skill-assets', entry.name), { recursive: true });
     }
   }
+  // 上报点声明与纳入名单：points.ts 在 skill-assets/growth 找出厂层
+  const growth = path.join(repo, 'server/src/evolve/growth');
+  if (fs.existsSync(growth)) fs.cpSync(growth, path.join(dist, 'server/skill-assets/growth'), { recursive: true });
 }
 
 for (const [entry, out] of [['src/main.ts', 'main.cjs'], ['src/preload.ts', 'preload.cjs'], ['src/settings-preload.ts', 'settings-preload.cjs']]) {

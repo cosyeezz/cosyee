@@ -116,7 +116,7 @@ export function carrySketchEdits(session: string | null | undefined, text: strin
   const r = takeSketchEdits(session, text);
   for (const rep of r.reports) {
     api
-      .evolveReport({ target: 'skill:cosyee:sketch', kind: 'other', title: rep.title, suggestion: rep.suggestion, sessionId: session ?? undefined, source: 'report' })
+      .evolveReport({ point: 'exec_issue', fields: { target: 'skill:cosyee:sketch', what: rep.title, evidence: rep.suggestion || rep.title }, sessionId: session ?? undefined, source: 'report' })
       .catch(() => {});
   }
   return r.text;

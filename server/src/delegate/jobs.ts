@@ -28,6 +28,7 @@ import {
 } from '@cosyee/shared';
 import { collectDescendants, listProcesses, type ProcessInfo } from '../claude/bin.js';
 import type { Monitor } from '../evolve/monitor.js';
+import { currentEvolveWrapper } from '../evolve/skill.js';
 import { isLedgerBackend, recordDelegateUsage } from '../ledger/collect/delegate.js';
 import { pathKey } from '../paths.js';
 import type { Json } from '../transcript.js';
@@ -65,7 +66,7 @@ import { releaseBrowserCaller, releaseBrowserCallerId } from '../browser/caller.
 import { HELLO_FULL_SKILL } from '../hello/skill.js';
 import { readGlobalInjection } from '../hello/global.js';
 import { delegatePromptEvent } from '../systemPrompt/delegate.js';
-import { evolveConfig, progressTemplate, renderProgress, roleText, systemNotesText } from './texts.js';
+import { evolveConfig, execIssueText, progressTemplate, renderProgress, roleText, systemNotesText } from './texts.js';
 
 /** 一次委派选用的后端 / 账号 / 默认值 */
 export interface DelegateRouteChoice {
@@ -178,6 +179,8 @@ export interface DelegateJobsOptions {
   prevRunWaitMs?: number;
   /** 运行监控：记录每次子代理工具调用与委派任务结束 */
   monitor?: Monitor;
+  /** 自我优化是否开启（每次启动子代理时读取）：开启且包装脚本已生成时，子代理系统提示末尾追加「问题上报」段 */
+  evolveEnabled?: () => boolean;
   /** 当前上下文占用超阈值（long_context）或单次运行过久（long_job）时的上报回调（每代每类一次） */
   onLongRun?: (info: DelegateLongRunInfo, agent: string) => void;
   /** 每代运行结束（自然结束、出错，或被模型 / 超时 / 调用取消停止）后回调一次，供自我优化检查交付质量；用户停止与服务端关闭不回调 */
@@ -248,6 +251,8 @@ export interface DelegateLongRunInfo {
   kind: 'long_context' | 'long_job' | 'silent';
   sessionId: string;
   jobId: string;
+  /** 任务自有 id（定位点用） */
+  conversationId?: string;
   backend: string;
   /** 触发时的当前上下文占用（long_context 时有值） */
   contextTokens?: number;
@@ -264,6 +269,8 @@ export interface DelegateLongRunInfo {
 export interface DelegateJobResultInfo {
   sessionId: string;
   jobId: string;
+  /** 任务自有 id（定位点用） */
+  conversationId?: string;
   backend: string;
   state: 'done' | 'error' | 'stopped';
   stopBy?: string;
@@ -275,6 +282,8 @@ export interface DelegateJobResultInfo {
   cwd: string;
   /** 计划模式下也允许运行的内置子代理（只读类型与 verify）：不应改文件 */
   readOnly: boolean;
+  /** 本任务累计工具调用次数（sys.empty_job 用） */
+  toolCalls: number;
   at: number;
 }
 
@@ -1821,7 +1830,7 @@ export class DelegateJobs {
       this.jobs.some((j) => j !== job && isActiveState(j.state) && !j.agent.remote && !allowedInPlanMode(j.agent) && !!j.ctx && pathKey(j.ctx.cwd) === pathKey(ctx.cwd));
     const gen = this.start(job, a.prompt, ctx, { background: bg });
     if (!cid) {
-      this.o.monitor?.noteDelegateStart(this.o.sessionId ?? '', gen.jobId, a.prompt, job.agent.name);
+      this.o.monitor?.noteDelegateStart(this.o.sessionId ?? '', gen.jobId, a.prompt, job.agent.name, job.conversationId);
     }
 
     if (bg) {
@@ -2378,6 +2387,7 @@ export class DelegateJobs {
           kind,
           sessionId: this.o.sessionId ?? '',
           jobId: gen.jobId,
+          ...(job.conversationId ? { conversationId: job.conversationId } : {}),
           backend: gen.backendId || job.ctx?.backend.id || 'unknown',
           ...(contextTokens !== undefined ? { contextTokens } : {}),
           elapsedMs: Math.max(0, now - job.runningSince),
@@ -2828,6 +2838,7 @@ export class DelegateJobs {
             emit([ev]);
           };
           emitRoute();
+          const evolveCli = this.o.evolveEnabled?.() ? currentEvolveWrapper() : null;
           // 新会话首轮：把系统提示各段存进过程记录（续接轮不再写；回退重试同一轮只写一次）
           if (isNewSession && !isAttach && toolUseId && !job.promptRecorded && this.live(job, gen)) {
             job.promptRecorded = true;
@@ -2840,6 +2851,7 @@ export class DelegateJobs {
                   agentPrompt: job.agent.prompt,
                   notes: systemNotesText(),
                   global: readGlobalInjection('sub').trim(),
+                  ...(evolveCli ? { report: execIssueText('sub', evolveCli) } : {}),
                   context: recordedCtx,
                   skills: job.skills.map((sk) => ({ name: sk.name, body: sk.body })),
                 }),
@@ -2874,7 +2886,7 @@ export class DelegateJobs {
             ...(isReadOnly(job.agent) ? { agentReadOnly: true } : {}),
             ...(job.agent.tools !== undefined ? { tools: job.agent.tools } : {}),
             ...(agentDisallowed.length ? { disallowedTools: agentDisallowed } : {}),
-            systemPrompt: agentSystemPrompt(job.restored ? this.resolveRecordedAgent(ctx, rec?.agent) : job.agent),
+            systemPrompt: agentSystemPrompt(job.restored ? this.resolveRecordedAgent(ctx, rec?.agent) : job.agent, evolveCli),
             ...(resolvedDefaults ? { defaults: resolvedDefaults } : {}),
             ...(fallbackEffort ? { effort: fallbackEffort } : {}),
             ...(resume ? { resume } : {}),
@@ -3385,13 +3397,27 @@ export class DelegateJobs {
           ...r,
           sessionId: this.o.sessionId ?? '',
           jobId: gen.jobId,
+          ...(job.conversationId ? { conversationId: job.conversationId } : {}),
           backend: gen.backendId || job.ctx?.backend.id || 'unknown',
           cwd: job.cwd || job.ctx?.cwd || '',
           readOnly: allowedInPlanMode(job.agent),
+          toolCalls: job.toolCalls,
         },
         job.agent.name,
       );
     } catch { /* 上报异常不影响委派 */ }
+  }
+
+  /** 池化后端（ACP / Codex）的进程级浏览器 caller：仅当本任务独占该进程（没有其他活跃会话）才释放，别关掉同进程别的任务在用的标签页 */
+  private releaseProcessBrowserCaller(gen: Gen): void {
+    try {
+      const runner = gen.activeRunner;
+      if (!runner?.processFor || !gen.activeBackendSessionId) return;
+      const info = runner.processFor(gen.activeBackendSessionId, gen.activeAccountId || undefined);
+      if (!info?.browserCaller) return;
+      const isExclusive = info.exclusive !== undefined ? info.exclusive : info.activeSessions <= 1;
+      if (isExclusive) releaseBrowserCallerId(info.browserCaller);
+    } catch { /* 清理尽力而为 */ }
   }
 
   /** 取本任务独占的后端进程 pid；池化后端有其他活跃会话或拿不到 pid 时返回 null */
@@ -3416,21 +3442,10 @@ export class DelegateJobs {
     if (!this.o.onOrphans || this.disposed || this.closing) return;
     const sessionId = this.o.sessionId ?? '';
     const jobId = gen.jobId;
+    const conversationId = job.conversationId;
     const agent = job.agent.name;
     const listProcs = this.o.listProcesses ?? listProcesses;
     const listDesc = this.o.listDescendants;
-  /** 池化后端（ACP / Codex）的进程级浏览器 caller：仅当本任务独占该进程（没有其他活跃会话）才释放，别关掉同进程别的任务在用的标签页 */
-  private releaseProcessBrowserCaller(gen: Gen): void {
-    try {
-      const runner = gen.activeRunner;
-      if (!runner?.processFor || !gen.activeBackendSessionId) return;
-      const info = runner.processFor(gen.activeBackendSessionId, gen.activeAccountId || undefined);
-      if (!info?.browserCaller) return;
-      const isExclusive = info.exclusive !== undefined ? info.exclusive : info.activeSessions <= 1;
-      if (isExclusive) releaseBrowserCallerId(info.browserCaller);
-    } catch { /* 清理尽力而为 */ }
-  }
-
     const delayMs = this.orphanCheckDelayMs;
     void (async () => {
       let before: ProcessInfo[];
@@ -3475,7 +3490,7 @@ export class DelegateJobs {
           });
           if (!survived.length) return;
           try {
-            this.o.onOrphans?.({ jobId, sessionId, at: this.now(), procs: survived.map(({ pid, ppid, cmd }) => ({ pid, ppid, cmd })) }, agent);
+            this.o.onOrphans?.({ jobId, ...(conversationId ? { conversationId } : {}), sessionId, at: this.now(), procs: survived.map(({ pid, ppid, cmd }) => ({ pid, ppid, cmd })) }, agent);
           } catch { /* 孤儿上报异常不影响主流程 */ }
         })();
       }, delayMs);

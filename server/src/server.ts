@@ -137,7 +137,7 @@ import { NetworkService } from './tailnet/watch.js';
 import { TailnetApi } from './tailnet/api.js';
 import { TailnetNodes } from './tailnet/nodes.js';
 import { TransferService } from './tailnet/transfer.js';
-import { EVOLVE_SKILL_DIRS, ensureEvolvePlugin, evolveFooter, evolveWrapperPath, watchSkillAssets } from './evolve/skill.js';
+import { ensureEvolvePlugin, watchSkillAssets } from './evolve/skill.js';
 import { SKILL_NAME_BY_DIR } from './evolve/targets.js';
 import { readGlobalInjection } from './hello/global.js';
 import { ensureHelloPlugin, helloWrapperPath } from './hello/skill.js';
@@ -529,9 +529,22 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       store.state.evolveEnabled = enabled;
       store.save();
       rerenderSkills();
+      syncUserSkillBlocks();
+    },
+    onGrowthChange: () => {
+      rerenderSkills();
+      syncUserSkillBlocks();
     },
     findCwd: (id) => sessions.findCwd(id),
   });
+  // 自装 skill 原件末尾的「上报」区块：纳入状态、开关切换与启动时同步；失败只记日志
+  function syncUserSkillBlocks(): void {
+    try {
+      evolve.syncUserSkillBlocks();
+    } catch (e) {
+      console.error('同步自装 skill 上报区块失败', e);
+    }
+  }
   // 「网络」页：本机 tailscaled 的直连诊断与后台巡检（独立于自我优化开关，始终运行；没有 tailscale 时静默等待）
   const network = new NetworkService({
     dataHome: dataHome(),
@@ -541,11 +554,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   // 工具箱「文件传输」：后台用本机 tailscaled 接收 Taildrop 文件（没有 tailscale 时只记状态，不报错）
   const transfer = new TransferService({ dir: path.join(dataHome(), 'files'), broadcast: (msg) => broadcastGlobal(msg) });
   transfer.start();
-  const evolveFooterFor = (fullSkill: string): string | undefined => {
-    if (!evolve.enabled) return undefined;
-    if (!EVOLVE_SKILL_DIRS[fullSkill]) return undefined;
-    return evolveFooter(fullSkill, evolveWrapperPath(path.join(dataHome(), 'claude-plugin')));
-  };
+  // 只有纳入成长（growth/config.json）且开关开启的 skill 才有页脚，内容按其上报点声明渲染
+  const evolveFooterFor = (fullSkill: string): string | undefined => evolve.growthFooter(`skill:${fullSkill}`);
   const browserInstall = new BrowserInstall({ rootDir: () => path.join(dataHome(), 'agent-browser') });
   const officesRoot = () => path.join(dataHome(), 'offices');
   const toolkitRoot = () => path.join(dataHome(), 'toolkit');
@@ -618,6 +628,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     onGlobalChanged();
   };
   rerenderSkills = () => { browserPlugin(); };
+  syncUserSkillBlocks();
   const stopSkillWatcher = watchSkillAssets({ repoRoot: sourceRepo, userRoot: userAssetsDir }, () => {
     rerenderSkills();
     checkGlobalInjection();
@@ -1395,6 +1406,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     install: browserInstall,
     dataDir: () => path.join(dataHome(), 'browser'),
     namespace: process.env.COSYEE_BROWSER_NAMESPACE || undefined,
+    onTabConflict: (info) => evolve.reportTabConflict(info),
   });
   const loginStates = createLoginStates({
     profileDir: (id) => browser.profileDir(id),

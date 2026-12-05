@@ -9,6 +9,7 @@ import { encodeCwd } from '../paths.js';
 import {
   EvolveValidationError,
   applyChanges,
+  setApprovalHook,
   listChanges,
   listForCli,
   mergeUpstream,
@@ -21,6 +22,7 @@ import {
   updateChangeVerdicts,
 } from './apply.js';
 import { IssueStore } from './issues.js';
+import { ProposalStore } from './proposals.js';
 import { readCurated } from './memoryScan.js';
 import {
   GLOBAL_LIMIT,
@@ -31,7 +33,7 @@ import {
   setWorkspaceSource,
   workspaceByKey,
 } from './roots.js';
-import { builtinTargets, isBuiltinTarget, targetFiles, targetLabel, targetOfFile } from './targets.js';
+import { builtinTargets, isBuiltinTarget, setUserSkillConfigDir, targetFiles, targetLabel, targetOfFile } from './targets.js';
 import { pendingUpstream, setUserAssetsRoot, syncUserAssets } from './userAssets.js';
 
 let tmp: string;
@@ -170,7 +172,7 @@ describe('targets 白名单与映射', () => {
 
 describe('listForCli', () => {
   it('返回未处理问题、目标文件预算信息与待合并出厂底稿', () => {
-    issues.report({ target: 'agent:research', kind: 'slow_call', title: 'grep 过慢' });
+    issues.report({ target: 'agent:research', point: 'sys.slow_call', title: 'grep 过慢' });
     // 制造一个 browser 的出厂更新
     write(userFile('browser/SKILL.md'), '# Browser\nMy custom note.\n');
     write(factoryFile('browser', 'SKILL.md'), '# Browser\nUpdated upstream doc.\n');
@@ -188,13 +190,15 @@ describe('listForCli', () => {
     const filtered = listForCli(issues, 'agent:research');
     expect(filtered.issues).toHaveLength(1);
     expect(filtered.files.map((f) => f.file)).toEqual(['delegate/prompts/agents/research.md']);
-    expect(() => listForCli(issues, 'skill:cosyee:evolve')).toThrow(EvolveValidationError);
+    // evolve 自身可以 list（评估对象），但不在 apply 白名单里；未知对象仍被拒
+    expect(listForCli(issues, 'skill:cosyee:evolve').files.map((f) => f.file)).toEqual(['evolve/SKILL.md']);
+    expect(() => listForCli(issues, 'skill:cosyee:nope')).toThrow(EvolveValidationError);
   });
 });
 
 describe('applyChanges 校验与落盘', () => {
   it('合法 apply 原子写入文件、保存变更记录并把关联问题标为已解决', () => {
-    const iss = issues.report({ target: 'agent:research', kind: 'slow_call', title: 'grep 太慢' });
+    const iss = issues.report({ target: 'agent:research', point: 'sys.slow_call', title: 'grep 太慢' });
     const file = 'delegate/prompts/agents/research.md';
     const before = fs.readFileSync(userFile(file), 'utf8');
     const after = before.replace('Read files directly', 'Read targeted files');
@@ -381,7 +385,7 @@ describe('applyChanges 校验与落盘', () => {
 
 describe('revertChange / mergeUpstream / promote', () => {
   it('revertChange 还原文件内容、标记 revertedAt 并把问题改回 open', () => {
-    const iss = issues.report({ target: 'agent:research', kind: 'slow_call', title: '慢命令' });
+    const iss = issues.report({ target: 'agent:research', point: 'sys.slow_call', title: '慢命令' });
     const file = 'delegate/prompts/agents/research.md';
     const before = fs.readFileSync(userFile(file), 'utf8');
     const after = before.replace('change nothing', 'modify nothing');
@@ -664,7 +668,7 @@ describe('多根路径模型与新对象（global / hello / memory）', () => {
     ).toThrow(/不允许新建/);
 
     // 减字通过并写入 markCurated，该 workspace 的记忆问题直接标为已解决（不走验证期）
-    const memIssue = issues.report({ target: `memory:${wsKey}`, kind: 'other', title: '收件箱待整理' });
+    const memIssue = issues.report({ target: `memory:${wsKey}`, point: 'exec_issue', title: '收件箱待整理' });
     const shrinkChg = applyChanges(
       { files: [{ file: noteFile, before: noteBefore, after: '精简后。\n' }], reasons: ['精简'], issueIds: [] },
       issues,
@@ -922,7 +926,7 @@ describe('多根路径模型与新对象（global / hello / memory）', () => {
 describe('变更效果结论', () => {
   const DAY = 24 * 60 * 60_000;
   const issue = (over: Partial<EvolveIssue>): EvolveIssue => ({
-    id: 'i1',
+    id: 'i1', point: 'exec_issue',
     key: 'k',
     target: 'agent:research',
     kind: 'other',
@@ -965,9 +969,20 @@ describe('变更效果结论', () => {
     expect(r2.rates.after.activity).toBeNull();
   });
 
+  it('出现率按关联问题的 (对象, 上报点) 统计：同点的其它记录一并计，别的点与 legacy 不计', () => {
+    const at = 100 * DAY;
+    const i1 = issue({ point: 'sys.slow_call', hits: [at - DAY] });
+    const same = issue({ id: 'i2', key: 'k2', point: 'sys.slow_call', hits: [at - 2 * DAY, at + DAY] });
+    const other = issue({ id: 'i3', key: 'k3', point: 'sys.timeout', hits: [at - DAY] });
+    const legacy = issue({ id: 'i4', key: 'k4', point: 'legacy', hits: [at - DAY] });
+    const otherTarget = issue({ id: 'i5', key: 'k5', point: 'sys.slow_call', target: 'agent:verify', hits: [at - DAY] });
+    const r = computeVerdict(change(), (id) => (id === 'i1' ? i1 : undefined), () => 4, at + 3 * DAY, 7, () => [i1, same, other, legacy, otherTarget]);
+    expect(r.rates).toEqual({ before: { hits: 2, activity: 4 }, after: { hits: 1, activity: 4 } });
+  });
+
   it('recordRegression 写进变更记录，updateChangeVerdicts 只写有变化的、跳过已回退的', () => {
     const at = now;
-    const i1 = issues.report({ target: 'agent:research', kind: 'other', title: 'x' });
+    const i1 = issues.report({ target: 'agent:research', point: 'exec_issue', title: 'x' });
     const a = change({ id: 'chg_aaaaaaaaaaaaaaaa', at, issueIds: [i1.id], verdict: 'pending' });
     const b = change({ id: 'chg_bbbbbbbbbbbbbbbb', at, issueIds: [i1.id], revertedAt: at + 1 });
     fs.mkdirSync(changesDir, { recursive: true });
@@ -1021,5 +1036,192 @@ describe('变更效果结论', () => {
     expect(() => recordReplay(changesDir, fresh.id, { ...replay, questions: 0 }, now)).toThrow(/questions/);
     expect(() => recordReplay(changesDir, fresh.id, { ...replay, withHello: { ...replay.withHello, recall: 1.5 } }, now)).toThrow(/recall/);
     expect(() => recordReplay(changesDir, fresh.id, { ...replay, withoutHello: undefined }, now)).toThrow(/withoutHello/);
+  });
+});
+
+describe('软上限、规范配置、自装 skill 与 @growth', () => {
+  const growthDir = (): string => path.join(tmp, 'data', 'evolve', 'growth');
+  const writeSpec = (id: string, spec: Record<string, unknown>): void => {
+    write(path.join(growthDir(), id.replace(/:/g, '__'), 'spec.json'), JSON.stringify(spec));
+  };
+  const SPEC = { type: 'specialist', descriptionMax: 100, skillMdMax: 100, sectionMax: 30, referenceMax: 50, conditionalRatio: 0.3, hardRuleMax: 5 };
+  let userSkillsRoot: string;
+
+  beforeEach(() => {
+    userSkillsRoot = path.join(tmp, 'claude');
+    write(path.join(userSkillsRoot, 'skills', 'mytool', 'SKILL.md'), '---\nname: mytool\ndescription: 我自己装的\n---\n\n# T\n\n## 用法\nrun it\n');
+    write(path.join(userSkillsRoot, 'skills', 'mytool', 'references', 'a.md'), 'ref a\n');
+    // 第三方插件 skill：在 plugins/installed_plugins.json 的 installPath 下，不能被当成自装 skill
+    const plug = path.join(tmp, 'plug');
+    write(path.join(plug, 'skills', 'thirdparty', 'SKILL.md'), '---\nname: thirdparty\n---\n');
+    write(path.join(userSkillsRoot, 'plugins', 'installed_plugins.json'), JSON.stringify({ plugins: { 'foo@market': [{ installPath: plug }] } }));
+    setUserSkillConfigDir(() => userSkillsRoot);
+  });
+
+  afterEach(() => {
+    setUserSkillConfigDir(null);
+    setApprovalHook(null);
+  });
+
+  it('skill 超限不再拒绝：照常写入，change 与结果带 overLimits（字数 / 规则 / token）', () => {
+    const file = 'browser/SKILL.md';
+    const before = fs.readFileSync(userFile(file), 'utf8');
+    const after = `# Browser\n${'必须 x\n'.repeat(10)}${'x'.repeat(12_000)}\n`;
+    const change = applyChanges({ files: [{ file, before, after }], reasons: ['长'], issueIds: [] }, issues, { changesDir });
+    expect(fs.readFileSync(userFile(file), 'utf8')).toBe(after);
+    const items = (change.overLimits ?? []).map((o) => o.item);
+    expect(items).toEqual(expect.arrayContaining(['SKILL.md 字数', '硬性规则条数', 'token:正文']));
+    expect(change.overLimits!.every((o) => o.actual > o.limit)).toBe(true);
+    // 持久化
+    expect(listChanges(changesDir)[0]!.overLimits).toEqual(change.overLimits);
+    // 没超限的改动不带 overLimits
+    const small = applyChanges({ files: [{ file, before: after, after: before }], reasons: ['短'], issueIds: [] }, issues, { changesDir });
+    expect(small.overLimits).toBeUndefined();
+  });
+
+  it('有 spec.json 用自己的上限（替代出厂 ×1.15 / +3），list 给出每节字数与上限', () => {
+    writeSpec('skill:cosyee:browser', SPEC);
+    const file = 'browser/SKILL.md';
+    const before = fs.readFileSync(userFile(file), 'utf8');
+    // spec：skillMdMax=100、description 100、每节 30 字（用 spec 上限，不是出厂 ×1.15）
+    const after = `---\nname: b\ndescription: ${'d'.repeat(120)}\n---\n\n## 甲\n${'a'.repeat(40)}\n\n## 乙\n短\n`;
+    const change = applyChanges({ files: [{ file, before, after }], reasons: ['spec'], issueIds: [] }, issues, { changesDir });
+    expect(change.overLimits!.map((o) => o.item)).toEqual(['description', 'SKILL.md 字数', '## 甲']);
+    expect(change.overLimits![0]).toEqual({ item: 'description', actual: 120, limit: 100 });
+
+    const res = listForCli(issues, 'skill:cosyee:browser', undefined, { growthDir: growthDir() });
+    const st = res.skillStructures![0]!;
+    expect(st).toMatchObject({ target: 'skill:cosyee:browser', hasSpec: true, specType: 'specialist', conditionalRatio: 0.3 });
+    expect(st.description).toEqual({ actual: 120, limit: 100, over: true });
+    expect(st.sections.map((s) => [s.name, s.limit, s.over])).toEqual([
+      ['甲', 30, true],
+      ['乙', 30, false],
+    ]);
+    expect(st.hardRules.limit).toBe(5);
+    // 没有 spec 的对象退回全局默认
+    const video = listForCli(issues, 'skill:cosyee:video', undefined, { growthDir: growthDir() }).skillStructures![0]!;
+    expect(video.hasSpec).toBe(false);
+    expect(video.skillMd.limit).toBe(Math.ceil(('# Video\nInspect videos safely.\n'.length * 115) / 100));
+  });
+
+  it('list --target skill:cosyee:hello 输出每节字数和上限（hello 出厂 SKILL.md）', () => {
+    write(factoryFile('hello', 'SKILL.md'), '---\nname: hello\ndescription: 查项目知识\n---\n\n# 项目知识库\n\n## 读取流程\n步骤。\n\n## 写入规范\n- 必须更新。\n');
+    syncUserAssets('hello');
+    const st = listForCli(issues, 'skill:cosyee:hello', undefined, { growthDir: growthDir() }).skillStructures![0]!;
+    expect(st.sections.map((s) => s.name)).toEqual(['（前言）', '读取流程', '写入规范']);
+    expect(st.description.actual).toBe(5);
+    expect(st.skillMd.limit).toBeGreaterThan(st.skillMd.actual);
+    expect(st.hardRules.actual).toBe(1);
+  });
+
+  it('evolve 自身能 list（含结构），apply 仍被排除', () => {
+    const res = listForCli(issues, 'skill:cosyee:evolve', undefined, { growthDir: growthDir() });
+    expect(res.files.map((f) => f.file)).toEqual(['evolve/SKILL.md']);
+    expect(res.skillStructures![0]!.target).toBe('skill:cosyee:evolve');
+    const before = fs.readFileSync(userFile('evolve/SKILL.md'), 'utf8');
+    expect(() => applyChanges({ files: [{ file: 'evolve/SKILL.md', before, after: 'x' }], reasons: ['s'], issueIds: [] }, issues, { changesDir })).toThrow(/白名单/);
+    expect(isBuiltinTarget('skill:cosyee:evolve')).toBe(false);
+    expect(targetOfFile('evolve/SKILL.md')).toBeNull();
+  });
+
+  it('自装 skill 可 list，第三方插件 skill 不算', () => {
+    const res = listForCli(issues, 'skill:user:mytool', undefined, { growthDir: growthDir() });
+    expect(res.files.map((f) => f.file)).toEqual(['@userskill/mytool/SKILL.md', '@userskill/mytool/references/a.md']);
+    expect(res.skillStructures![0]!.sections.map((s) => s.name)).toEqual(['（前言）', '用法']);
+    expect(res.skillStructures![0]!.references).toHaveLength(1);
+    expect(() => listForCli(issues, 'skill:user:thirdparty')).toThrow(EvolveValidationError);
+    expect(() => listForCli(issues, 'skill:user:foo:thirdparty')).toThrow(EvolveValidationError);
+    expect(isBuiltinTarget('skill:user:mytool')).toBe(false);
+  });
+
+  it('审批钩子接上待审批卡片后：处理且有采纳条目才放行改自装原件', () => {
+    const file = '@userskill/mytool/SKILL.md';
+    const abs = path.join(userSkillsRoot, 'skills', 'mytool', 'SKILL.md');
+    const before = fs.readFileSync(abs, 'utf8').replace(/\r\n/g, '\n');
+    const store = new ProposalStore(path.join(changesDir, '..', 'proposals.json'));
+    setApprovalHook((id, target) => store.isApproved(id, target));
+    const card = store.create({ sessionId: 's1', target: 'skill:user:mytool', summary: ['x'], items: [{ id: 'a', title: 't' }] });
+    const input = { files: [{ file, before, after: `${before}extra\n` }], reasons: [], issueIds: [], proposalId: card.id };
+    expect(() => applyChanges(input, issues, { changesDir })).toThrow(/已批准/);
+    store.decide(card.id, [{ itemId: 'a', verdict: 'adopt' }]);
+    expect(applyChanges(input, issues, { changesDir }).proposalId).toBe(card.id);
+  });
+
+  it('改自装 skill 原件：不带 / 带未批准 proposalId 被拒；钩子批准后写入并记录 proposalId', () => {
+    const file = '@userskill/mytool/SKILL.md';
+    const abs = path.join(userSkillsRoot, 'skills', 'mytool', 'SKILL.md');
+    const before = fs.readFileSync(abs, 'utf8').replace(/\r\n/g, '\n');
+    const input = { files: [{ file, before, after: `${before}extra\n` }], reasons: ['结构评估'], issueIds: [] };
+    expect(() => applyChanges(input, issues, { changesDir })).toThrow('改自装 skill 原件需要已批准的待审批卡片 id');
+    expect(() => applyChanges({ ...input, proposalId: 'p1' }, issues, { changesDir })).toThrow(/已批准的待审批卡片 id/);
+    expect(() => applyChanges({ ...input, proposalId: 'p1' }, issues, { changesDir, isApprovedProposal: () => false })).toThrow(/已批准/);
+    expect(fs.readFileSync(abs, 'utf8').replace(/\r\n/g, '\n')).toBe(before);
+
+    const seen: [string, string][] = [];
+    const change = applyChanges({ ...input, proposalId: 'p1' }, issues, {
+      changesDir,
+      isApprovedProposal: (id, target) => {
+        seen.push([id, target]);
+        return id === 'p1';
+      },
+    });
+    expect(seen).toEqual([['p1', 'skill:user:mytool']]);
+    expect(change.proposalId).toBe('p1');
+    expect(fs.readFileSync(abs, 'utf8').replace(/\r\n/g, '\n')).toBe(`${before}extra\n`);
+    // 新建 references/*.md 允许，其它路径与删除不允许
+    expect(() =>
+      applyChanges({ files: [{ file: '@userskill/mytool/notes.md', before: '', after: 'x' }], reasons: [], issueIds: [], proposalId: 'p1' }, issues, { changesDir, isApprovedProposal: () => true }),
+    ).toThrow(/不允许新建/);
+    applyChanges({ files: [{ file: '@userskill/mytool/references/b.md', before: '', after: 'b' }], reasons: [], issueIds: [], proposalId: 'p1' }, issues, { changesDir, isApprovedProposal: () => true });
+    // 越权路径与第三方 skill
+    expect(resolveEvolveFile('@userskill/mytool/../x.md')).toBeNull();
+    expect(resolveEvolveFile('@userskill/thirdparty/SKILL.md')).toBeNull();
+    // revert 不需要审批
+    const reverted = revertChange(change.id, issues, { changesDir });
+    expect(reverted.revertedAt).toBeDefined();
+    expect(fs.readFileSync(abs, 'utf8').replace(/\r\n/g, '\n')).toBe(before);
+  });
+
+  it('@growth 写入 points.json / spec.json：合法声明通过，非法声明被拒', () => {
+    const point = { id: 'mytool.miss', trigger: '没命中', fields: [{ name: 'query', required: true, validator: 'non_empty' }], dedupe: ['query'], footer: '' };
+    const apply = (file: string, after: string, before = '') =>
+      applyChanges({ files: [{ file, before, after }], reasons: ['声明'], issueIds: [] }, issues, { changesDir });
+    const pointsFile = '@growth/skill:user:mytool/points.json';
+    const c = apply(pointsFile, JSON.stringify({ points: [point] }));
+    expect(c.files[0]).toMatchObject({ file: pointsFile, created: true });
+    expect(fs.existsSync(path.join(growthDir(), 'skill__user__mytool', 'points.json'))).toBe(true);
+    // 修改
+    const cur = fs.readFileSync(path.join(growthDir(), 'skill__user__mytool', 'points.json'), 'utf8');
+    apply(pointsFile, JSON.stringify({ points: [] }), cur);
+
+    // 非法：未知校验器、sys.* 保留点、顶层结构、JSON 语法
+    const bad = (obj: unknown) => JSON.stringify(obj);
+    expect(() => apply('@growth/skill:user:mytool/spec.json', 'nope')).toThrow(/JSON 解析失败/);
+    expect(() => apply(pointsFile, bad({ points: [{ ...point, fields: [{ name: 'query', required: true, validator: 'regex' }] }] }), JSON.stringify({ points: [] }))).toThrow(/未知校验器/);
+    expect(() => apply(pointsFile, bad({ points: [{ ...point, id: 'sys.slow_call' }] }), JSON.stringify({ points: [] }))).toThrow(/保留点/);
+    expect(() => apply(pointsFile, bad([point]), JSON.stringify({ points: [] }))).toThrow(/points/);
+    // spec 校验
+    const specFile = '@growth/skill:cosyee:browser/spec.json';
+    expect(() => apply(specFile, bad({ ...SPEC, type: 'weird' }))).toThrow(/type/);
+    expect(() => apply(specFile, bad({ ...SPEC, sectionMax: 'a' }))).toThrow(/sectionMax/);
+    apply(specFile, bad(SPEC));
+    expect(listForCli(issues, 'skill:cosyee:browser', undefined, { growthDir: growthDir() }).skillStructures![0]!.hasSpec).toBe(true);
+    // 路径限制：只允许两个文件名、必须是可评估对象、不可删除
+    expect(resolveEvolveFile('@growth/skill:cosyee:browser/other.json', { growthDir: growthDir() })).toBeNull();
+    expect(resolveEvolveFile('@growth/skill:cosyee:nope/spec.json', { growthDir: growthDir() })).toBeNull();
+    expect(resolveEvolveFile('@growth/skill:cosyee:browser/spec.json')).toBeNull();
+    expect(() => applyChanges({ files: [{ file: specFile, before: bad(SPEC), after: '', delete: true }], reasons: [], issueIds: [] }, issues, { changesDir })).toThrow(/不允许删除/);
+  });
+
+  it('非 skill 对象的硬上限不变：hello/global.md 超 300 字仍被拒，delegate 提示词超预算仍被拒', () => {
+    write(factoryFile('hello', 'global.md'), '# g\n');
+    syncUserAssets('hello');
+    const before = fs.readFileSync(userFile('hello/global.md'), 'utf8');
+    expect(() =>
+      applyChanges({ files: [{ file: 'hello/global.md', before, after: 'x'.repeat(GLOBAL_LIMIT + 1) }], reasons: [], issueIds: [] }, issues, { changesDir }),
+    ).toThrow(/字数超出上限/);
+    const file = 'delegate/prompts/agents/research.md';
+    const b = fs.readFileSync(userFile(file), 'utf8');
+    expect(() => applyChanges({ files: [{ file, before: b, after: `${b}${'x'.repeat(200)}` }], reasons: [], issueIds: [] }, issues, { changesDir })).toThrow(/字数超出预算/);
   });
 });

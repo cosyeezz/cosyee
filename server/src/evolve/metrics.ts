@@ -89,7 +89,13 @@ interface SessionData {
   events: HelloEvent[];
 }
 
-function helloWindow(ws: MetricsWorkspace, sessions: Map<string, SessionData>, events: HelloEvent[], since: number): HelloMetricWindow {
+function helloWindow(
+  ws: MetricsWorkspace,
+  sessions: Map<string, SessionData>,
+  events: HelloEvent[],
+  since: number,
+  issues: EvolveIssue[],
+): HelloMetricWindow {
   const evts = events.filter((e) => e.at >= since);
   let total = 0;
   let helloFirst = 0;
@@ -131,6 +137,7 @@ function helloWindow(ws: MetricsWorkspace, sessions: Map<string, SessionData>, e
 
   return {
     events: evts.length,
+    missRate: ratio(pointHits(issues, `hello:${ws.wsKey}`, 'hello.miss', since), evts.length),
     sessions: total,
     helloFirstSessions: helloFirst,
     usageRate: ratio(helloFirst, total),
@@ -142,10 +149,11 @@ function helloWindow(ws: MetricsWorkspace, sessions: Map<string, SessionData>, e
   };
 }
 
-function issueHits(issues: EvolveIssue[], target: string, kind: string, since: number): number {
+/** 「对象 + 上报点」在 [since, ∞) 的命中次数；legacy 记录不进任何指标 */
+export function pointHits(issues: EvolveIssue[], target: string, point: string, since: number): number {
   let n = 0;
   for (const i of issues) {
-    if (i.target !== target || i.kind !== kind) continue;
+    if (i.point === 'legacy' || i.target !== target || i.point !== point) continue;
     n += (i.hits ?? [i.lastAt]).filter((t) => t >= since).length;
   }
   return n;
@@ -163,9 +171,9 @@ function agentWindow(agent: string, jobs: JobRecord[], callsByJob: Map<string, n
     avgDurationMs: mean(js.map((j) => j.durationMs)),
     avgToolCalls: mean(js.map((j) => callsByJob.get(j.jobId) ?? 0)),
     medianPeakContextTokens: median(peaks),
-    redelegatedRate: ratio(issueHits(issues, target, 'redelegated', since), n),
-    outOfScopeRate: ratio(issueHits(issues, target, 'out_of_scope', since), n),
-    jobErrorRate: ratio(issueHits(issues, target, 'job_error', since), n),
+    redelegatedRate: ratio(pointHits(issues, target, 'sys.redelegated', since), n),
+    outOfScopeRate: ratio(pointHits(issues, target, 'sys.out_of_scope', since), n),
+    jobErrorRate: ratio(pointHits(issues, target, 'sys.job_error', since), n),
   };
 }
 
@@ -206,7 +214,7 @@ export function computeMetrics(input: MetricsInput): EvolveMetrics {
     const ws = known.get(wsKey) ?? { wsKey, name: wsKey, root: '' };
     const sessions = perWs.get(wsKey) ?? new Map<string, SessionData>();
     const wsEvents = events.filter((e) => e.wsKey === wsKey);
-    const [d7, d30] = METRIC_WINDOWS.map((d) => helloWindow(ws, sessions, wsEvents, sinceOf(d)));
+    const [d7, d30] = METRIC_WINDOWS.map((d) => helloWindow(ws, sessions, wsEvents, sinceOf(d), input.issues));
     // 没有任何活动的工作区不列出
     if (!d30!.sessions && !d30!.events) continue;
     hello.push({
@@ -215,7 +223,7 @@ export function computeMetrics(input: MetricsInput): EvolveMetrics {
       d7: d7!,
       d30: d30!,
       staleLeaves: ws.staleLeaves ?? 0,
-      kbMiss: input.issues.filter((i) => i.target === `hello:${wsKey}` && i.kind === 'kb_miss' && i.status === 'open').length,
+      kbMiss: pointHits(input.issues, `hello:${wsKey}`, 'hello.miss', sinceOf(30)),
       helloOnlySample: !input.wsOfSession,
     });
   }

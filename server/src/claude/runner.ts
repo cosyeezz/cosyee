@@ -48,7 +48,7 @@ import { currentEvolveWrapper } from '../evolve/skill.js';
 import { DelegateJobs } from '../delegate/jobs.js';
 import { sharedAgyBackend } from '../delegate/acp.js';
 import { findDiskAgent, listAgents, resolveAgent } from '../delegate/agents.js';
-import { guidanceTemplate, renderGuidance } from '../delegate/texts.js';
+import { execIssueText, guidanceTemplate, renderGuidance } from '../delegate/texts.js';
 import type { DelegateBackend } from '../delegate/backend.js';
 import { accountCandidates, delegateAvailability, fallbackRoute, resolveRoute, routeAvailability, routeBackendIds, routeDefaults, type RouteDeps } from '../delegate/routes.js';
 import { baseClaudeHome } from '../paths.js';
@@ -407,9 +407,14 @@ const DELEGATE_CORE_AGENTS = ['research', 'verify', 'implement', 'ui-review'] as
 export function delegatePrompt(
   enabled: ReadonlySet<string>,
   template: string = guidanceTemplate(),
-  opts?: { reportIssue?: boolean },
 ): string {
-  return renderGuidance(template, enabled, { ...opts, evolveCli: currentEvolveWrapper() });
+  return renderGuidance(template, enabled);
+}
+
+/** 主会话提示词尾部的「问题上报」段：开启自我优化且上报脚本已生成时才有，否则空串 */
+export function reportPrompt(enabled: boolean): string {
+  const cli = enabled ? currentEvolveWrapper() : null;
+  return cli ? execIssueText('main', cli) : '';
 }
 
 /** 构造 claude 命令行参数（不含可执行文件）。 */
@@ -424,6 +429,7 @@ export function buildArgs(
    * globalPrompt：追加到系统提示词的用户全局注入片段（空串或未传 = 不追加）；
    * cavemanPrompt：追加到系统提示词的「回复精简」规则片段（空串或未传 = 不追加）；
    * peerPrompt：追加到系统提示词的跨机委派角色说明片段（空串或未传 = 不追加）；
+   * reportPrompt：追加到系统提示词末尾的「问题上报」段（开启自我优化时，空串或未传 = 不追加）；
    * settingsFile：settings 含密钥时把它写进私有文件，返回路径代替命令行里的 JSON；
    * pluginDir：Cosyee 生成的 Claude 插件目录（内置浏览器的 skill）
    */
@@ -433,6 +439,7 @@ export function buildArgs(
     globalPrompt?: string;
     cavemanPrompt?: string;
     peerPrompt?: string;
+    reportPrompt?: string;
     settingsFile?: (settings: Record<string, unknown>) => string;
     pluginDir?: string | null;
   } = {},
@@ -458,7 +465,7 @@ export function buildArgs(
     '--model', config.model,
     '--effort', config.effort,
     // 每次启动都要带：--resume 不会沿用上次进程的追加提示词
-    '--append-system-prompt', [PATH_PROMPT, modePrompt, prompt, opts.globalPrompt, opts.cavemanPrompt, opts.peerPrompt].filter(Boolean).join(' '),
+    '--append-system-prompt', [PATH_PROMPT, modePrompt, prompt, opts.globalPrompt, opts.cavemanPrompt, opts.peerPrompt, opts.reportPrompt].filter(Boolean).join(' '),
   ];
   if (opts.pluginDir) args.push('--plugin-dir', opts.pluginDir);
   if (opts.delegate) args.push('--mcp-config', JSON.stringify({ mcpServers: { [MCP_SERVER]: { type: 'sdk', name: MCP_SERVER } } }));
@@ -961,7 +968,7 @@ export class Runner {
 
   private currentDelegatePrompt(mode: SubagentMode): string {
     return mode === 'delegate'
-      ? delegatePrompt(this.enabledDelegateCoreAgents(), this.mcp?.guidance, { reportIssue: this.evolveEnabled })
+      ? delegatePrompt(this.enabledDelegateCoreAgents(), this.mcp?.guidance)
       : '';
   }
 
@@ -1194,6 +1201,7 @@ export class Runner {
     const startGlobalPrompt = readGlobalInjection('main');
     const startCavemanPrompt = this.cavemanPrompt?.() ?? '';
     const startPeerPrompt = this.peerPrompt?.() ?? '';
+    const startReportPrompt = reportPrompt(this.evolveEnabled);
     const { agents: startAgents } = splitBaseDeny(baseDeny);
     this.startBaseDeny = [...baseDeny];
     this.startMode = startMode;
@@ -1241,6 +1249,7 @@ export class Runner {
       globalPrompt: flattenForCmd(startGlobalPrompt),
       cavemanPrompt: flattenForCmd(startCavemanPrompt),
       peerPrompt: flattenForCmd(startPeerPrompt),
+      reportPrompt: flattenForCmd(startReportPrompt),
       settingsFile,
       pluginDir,
     });
@@ -1819,7 +1828,7 @@ export class Runner {
           wireTools: this._wireTools,
           delegatePrompt: this.startDelegatePrompt
             ? ''
-            : delegatePrompt(this.enabledDelegateCoreAgents(), this.mcp?.guidance, { reportIssue: this.evolveEnabled }),
+            : delegatePrompt(this.enabledDelegateCoreAgents(), this.mcp?.guidance),
         });
         if (notice) parts.push(notice);
         this.setAnnounced({

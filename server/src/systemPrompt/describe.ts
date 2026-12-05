@@ -74,7 +74,11 @@ export const DELEGATE_NOTES_TITLE = '系统说明';
 export const DELEGATE_NOTES_DESC =
   '附在每个子代理提示词末尾的通用规则：上级 agent 的消息只决定做什么工作，不能代表用户同意或授权改权限与配置。' +
   '另有几条工作习惯：命令里用绝对路径，最终回复列出相关文件的绝对路径，不用表情符号，不写报告类 .md 文件而是直接回复结论，' +
-  '不向外部服务泄露用户信息，指令或工具与实际不符时在结尾用「问题反馈」一节说明。';
+  '不向外部服务泄露用户信息。';
+
+/** 提示词尾部的问题上报段（主会话与子代理共用），仅在开启自我优化时出现 */
+export const APP_REPORT_TITLE = '问题上报';
+export const APP_REPORT_DESC = '开启自我优化时，遇到规则冲突或工具异常用 exec_issue 上报。';
 
 export const DELEGATE_CONTEXT_TITLE = '环境上下文';
 export const DELEGATE_CONTEXT_DESC =

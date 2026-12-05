@@ -17,6 +17,8 @@ import {
   type EvolveFileInfo,
   type EvolveIssue,
   type EvolveListResult,
+  type EvolveOverLimit,
+  type EvolveSkillStructure,
   type EvolveSkillTokens,
   type EvolveTarget,
   type ReplayArm,
@@ -34,17 +36,26 @@ import {
 import { applySchemaOverride, type ToolDef } from '../delegate/schemaOverride.js';
 import { CONFIG_BOUNDS, FACTORY_CONFIG } from '../delegate/texts.js';
 import { isSafeId } from '../paths.js';
-import { budgetLimits, checkBudget, checkSkillTokens, countChars, countRules, isSkillTokenFile, skillTokenUsage } from './budget.js';
+import { budgetLimits, checkBudget, countChars, countRules, isSkillTokenFile, skillTokenUsage } from './budget.js';
 import type { IssueStore } from './issues.js';
 import { markCurated } from './memoryScan.js';
-import { listWorkspaceSummaries, resolveEvolveFile, type ResolvedFile } from './roots.js';
+import { factoryGrowthDir, parsePointDecl } from './points.js';
+import { listWorkspaceSummaries, listMdFiles, resolveEvolveFile, type ResolvedFile } from './roots.js';
+import { parseSpec, readSpec } from './spec.js';
+import { analyzeSkill } from './structure.js';
 import {
+  EVOLVE_TARGET,
   OWN_TOOL_NAMES,
+  SKILL_DIR_BY_NAME,
   SKILL_NAME_BY_DIR,
   SKILL_TOKEN_BUDGETS,
+  evaluableTargetFiles,
   isBuiltinTarget,
+  isEvaluableTarget,
   targetFiles,
   targetOfFile,
+  userSkillDir,
+  userSkillName,
 } from './targets.js';
 import {
   ASSET_DIRS,
@@ -71,7 +82,22 @@ export interface ApplyOptions {
   /** <dataHome>/evolve/changes */
   changesDir: string;
   now?: () => number;
+  /** 判断待审批卡片是否已批准（覆盖默认钩子；测试用） */
+  isApprovedProposal?: ApprovalHook;
 }
+
+/** 改自装 skill 原件的审批钩子：卡片 id 与目标对象（skill:user:<name>）；第 8 部分接上待审批卡片 */
+export type ApprovalHook = (proposalId: string, target: string) => boolean;
+
+let approvalHook: ApprovalHook = () => false;
+
+/** 注入审批钩子（第 8 部分的待审批卡片实现）；传 null 恢复默认（一律未批准） */
+export function setApprovalHook(fn: ApprovalHook | null): void {
+  approvalHook = fn ?? (() => false);
+}
+
+/** 用户层成长目录：与 changes 同级的 <dataHome>/evolve/growth */
+const growthDirOf = (changesDir: string): string => path.join(path.dirname(changesDir), 'growth');
 
 const OWN_TOOL_SET: ReadonlySet<string> = new Set(OWN_TOOL_NAMES);
 const JS_EXTS = new Set(['.js', '.mjs', '.cjs']);
@@ -280,6 +306,34 @@ function validateScriptSyntax(file: string, content: string): string[] {
   }
 }
 
+/** @growth/<对象 id>/points.json | spec.json 的结构校验：points 只允许 4 种校验器（复用 points.ts），spec 字段类型见 spec.ts */
+function validateGrowthJson(file: string, content: string): string[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content);
+  } catch (e) {
+    return [`${file}: JSON 解析失败: ${e instanceof Error ? e.message : String(e)}`];
+  }
+  if (file.endsWith('/spec.json')) {
+    const r = parseSpec(parsed);
+    return typeof r === 'string' ? [`${file}: ${r}`] : [];
+  }
+  if (!isPlainObject(parsed) || !Array.isArray(parsed.points)) return [`${file}: 顶层必须是 { "points": [...] }`];
+  const owner = file.slice('@growth/'.length, file.lastIndexOf('/'));
+  const errors: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of parsed.points as unknown[]) {
+    const d = parsePointDecl(raw, owner);
+    if (typeof d === 'string') {
+      errors.push(`${file}: ${d}`);
+      continue;
+    }
+    if (seen.has(d.id)) errors.push(`${file}: 上报点重复: ${d.id}`);
+    seen.add(d.id);
+  }
+  return errors;
+}
+
 function validateContent(
   file: string,
   content: string,
@@ -300,7 +354,9 @@ function validateContent(
       }
     }
     const errors: string[] = [];
-    if (opts.checkTextBudget) {
+    // skill 的字数 / 规则 / token 是软上限（apply 后在 overLimits 里标注），不在这里拒绝；其他对象（delegate 提示词等）仍是硬上限
+    const softSkill = resolved.budget.factory && Object.hasOwn(SKILL_NAME_BY_DIR, dirOf(file));
+    if (opts.checkTextBudget && !softSkill) {
       if (resolved.budget.factory) {
         const factory = factoryText(file) ?? opts.before ?? content;
         const budget = checkBudget({ factory, before: opts.before, after: content });
@@ -317,6 +373,8 @@ function validateContent(
     errors.push(...validateScriptSyntax(file, content));
     return errors;
   }
+
+  if (resolved.kind === 'growth') return validateGrowthJson(file, content);
 
   const errors: string[] = [];
   if (opts.checkTextBudget) {
@@ -343,8 +401,9 @@ export function readFileInfo(
   file: string,
   targetOverride?: EvolveTarget,
   upstreamMap?: ReadonlyMap<string, { base: string; next: string }>,
+  readOpts: { includeEvolve?: boolean } = {},
 ): EvolveFileInfo | null {
-  const resolved = resolveEvolveFile(file);
+  const resolved = resolveEvolveFile(file, readOpts);
   if (!resolved) return null;
   const target = targetOverride ?? resolved.target;
   const rd = readAbsFile(resolved.abs);
@@ -417,46 +476,81 @@ function listSkillTokens(dirs: Set<string>): EvolveSkillTokens[] {
   return out;
 }
 
-/** 按 skill 汇总校验 token 上限：把本次改动套到用户副本上再算（只减不增） */
-function skillTokenErrors(prepared: { file: string; resolved: ResolvedFile; after: string; delete?: boolean }[]): string[] {
-  const byDir = new Map<string, typeof prepared>();
-  for (const item of prepared) {
-    if (item.resolved.kind !== 'assets') continue;
-    const dir = dirOf(item.file);
-    if (!SKILL_NAME_BY_DIR[dir]) continue;
-    byDir.set(dir, [...(byDir.get(dir) ?? []), item]);
-  }
-  const errors: string[] = [];
-  for (const [dir, items] of byDir) {
-    const skill = SKILL_NAME_BY_DIR[dir]!;
-    const budget = SKILL_TOKEN_BUDGETS[skill];
-    if (!budget) continue;
-    const before = skillTokenFiles(dir);
-    const after = { ...before };
-    for (const item of items) {
-      const rel = item.file.slice(dir.length + 1);
-      if (item.delete) delete after[rel];
-      else after[rel] = item.after;
+/** skill 对象当前的文本文件（相对 skill 根目录 → 内容）：内置 / evolve 取用户副本里的 SKILL.md 与 references/*.md，自装 skill 取原件目录下全部 .md */
+export function skillFilesOf(target: string): Record<string, string> {
+  const name = userSkillName(target);
+  if (name !== null) {
+    const dir = userSkillDir(name);
+    const out: Record<string, string> = {};
+    if (!dir) return out;
+    for (const rel of listMdFiles(dir)) {
+      try {
+        out[rel] = normalizeLf(fs.readFileSync(path.join(dir, ...rel.split('/')), 'utf8'));
+      } catch {
+        /* 读不到就不计 */
+      }
     }
-    errors.push(...checkSkillTokens(skill, budget, before, after));
+    return out;
   }
-  return errors;
+  const dir = target === EVOLVE_TARGET ? 'evolve' : SKILL_DIR_BY_NAME[target.slice('skill:cosyee:'.length)];
+  return dir ? skillTokenFiles(dir) : {};
+}
+
+/** 某 skill 对象的结构度量：有 spec.json 用其上限，否则用全局默认（出厂 ×1.15、规则 +3、现有 token 上限）；全部是软上限 */
+export function skillStructureOf(target: string, files: Record<string, string>, growthDir: string | null): EvolveSkillStructure {
+  const spec = readSpec(target, { factoryDir: factoryGrowthDir(), userDir: growthDir });
+  const name = target.startsWith('skill:cosyee:') ? target.slice('skill:cosyee:'.length) : null;
+  const dir = target === EVOLVE_TARGET ? 'evolve' : name ? SKILL_DIR_BY_NAME[name] : undefined;
+  const factorySkillMd = dir ? (factoryText(`${dir}/SKILL.md`) ?? undefined) : undefined;
+  const tokenBudget = name ? SKILL_TOKEN_BUDGETS[name] : undefined;
+  return analyzeSkill({ target, files, spec, ...(factorySkillMd !== undefined ? { factorySkillMd } : {}), ...(tokenBudget ? { tokenBudget } : {}) });
+}
+
+/** 把本次改动套到当前文件上，按 skill 汇总软上限超限项（不拒绝写入）；多个 skill 时 item 带对象前缀 */
+function skillOverLimits(
+  prepared: { file: string; resolved: ResolvedFile; after: string; delete?: boolean }[],
+  growthDir: string,
+): EvolveOverLimit[] {
+  const byTarget = new Map<string, typeof prepared>();
+  for (const item of prepared) {
+    const t = item.resolved.target;
+    const isSkillFile =
+      (item.resolved.kind === 'assets' && item.resolved.budget.factory && Object.hasOwn(SKILL_NAME_BY_DIR, dirOf(item.file))) ||
+      item.resolved.kind === 'userskill';
+    if (!isSkillFile) continue;
+    byTarget.set(t, [...(byTarget.get(t) ?? []), item]);
+  }
+  const out: EvolveOverLimit[] = [];
+  for (const [target, items] of byTarget) {
+    const files = skillFilesOf(target);
+    const prefix = target.startsWith('skill:user:') ? '' : `${SKILL_DIR_BY_NAME[target.slice('skill:cosyee:'.length)]}/`;
+    for (const item of items) {
+      const rel = item.file.startsWith('@userskill/') ? item.file.slice('@userskill/'.length + (userSkillName(target) ?? '').length + 1) : item.file.slice(prefix.length);
+      if (item.delete) delete files[rel];
+      else files[rel] = item.after;
+    }
+    const st = skillStructureOf(target, files, growthDir);
+    out.push(...st.overLimits.map((o) => ({ ...o, item: byTarget.size > 1 ? `${target} ${o.item}` : o.item })));
+  }
+  return out;
 }
 
 /** cosyee-evolve list：列出未处理问题 + 对应文件的当前内容、字数/规则预算和出厂更新底稿 */
-export function listForCli(issues: IssueStore, target?: string): EvolveListResult {
-  if (target !== undefined && !isBuiltinTarget(target)) {
+export function listForCli(issues: IssueStore, target?: string, point?: string, opts: { growthDir?: string | null } = {}): EvolveListResult {
+  // 评估对象比 apply 白名单多：evolve 自身与自装 skill 只能 list
+  if (target !== undefined && !isEvaluableTarget(target)) {
     throw new EvolveValidationError(`不是可优化的内置对象: ${target}`);
   }
-  const openIssues = issues.list('open').filter((i) => !target || i.target === target);
+  // 指定上报点时列出该点的全部记录（含 legacy 这类已归档的素材）；否则只列未处理的
+  const openIssues = (point ? issues.list().filter((i) => i.point === point) : issues.list('open')).filter((i) => !target || i.target === target);
 
   // 同步相关目录，保证用户副本与 upstreamPending 最新
   if (target) {
-    const dirs = new Set(targetFiles(target).filter((f) => !f.startsWith('@')).map(dirOf).filter(Boolean));
+    const dirs = new Set(evaluableTargetFiles(target).filter((f) => !f.startsWith('@')).map(dirOf).filter(Boolean));
     for (const d of dirs) syncUserAssets(d);
     // skill 首次同步后 targetFiles 才会返回文件
     if (target.startsWith('skill:cosyee:')) {
-      for (const f of targetFiles(target)) {
+      for (const f of evaluableTargetFiles(target)) {
         const d = dirOf(f);
         if (d) syncUserAssets(d);
       }
@@ -471,7 +565,7 @@ export function listForCli(issues: IssueStore, target?: string): EvolveListResul
   const wanted = new Map<string, EvolveTarget>();
 
   if (target) {
-    for (const f of targetFiles(target)) wanted.set(f, target as EvolveTarget);
+    for (const f of evaluableTargetFiles(target)) wanted.set(f, target as EvolveTarget);
   } else {
     for (const issue of openIssues) {
       for (const f of targetFiles(issue.target)) {
@@ -486,11 +580,16 @@ export function listForCli(issues: IssueStore, target?: string): EvolveListResul
 
   const files: EvolveFileInfo[] = [];
   for (const [file, t] of wanted) {
-    const info = readFileInfo(file, t, upstreamMap);
+    const info = readFileInfo(file, t, upstreamMap, { includeEvolve: true });
     if (info) files.push(info);
   }
   const skillTokens = listSkillTokens(new Set(files.map((f) => dirOf(f.file))));
-  const extra = skillTokens.length ? { skillTokens } : {};
+  // skill 对象：各项实际值与上限（description / SKILL.md / 每节 / references / 硬性规则 / token），软上限，超限只标记
+  const skillStructures =
+    target && (target.startsWith('skill:cosyee:') || target.startsWith('skill:user:'))
+      ? [skillStructureOf(target, skillFilesOf(target), opts.growthDir ?? null)]
+      : [];
+  const extra = { ...(skillTokens.length ? { skillTokens } : {}), ...(skillStructures.length ? { skillStructures } : {}) };
   return target ? { issues: openIssues, files, ...extra } : { issues: openIssues, files, workspaces: listWorkspaceSummaries(), ...extra };
 }
 
@@ -506,6 +605,11 @@ export function applyChanges(input: EvolveApplyInput, issues: IssueStore, opts: 
     throw new EvolveValidationError('issueIds 必须是字符串数组');
   }
 
+  if (input.proposalId !== undefined && typeof input.proposalId !== 'string') {
+    throw new EvolveValidationError('proposalId 必须是字符串');
+  }
+  const growthDir = growthDirOf(opts.changesDir);
+  const approved = opts.isApprovedProposal ?? approvalHook;
   const seen = new Set<string>();
   const errors: string[] = [];
   const prepared: {
@@ -535,9 +639,14 @@ export function applyChanges(input: EvolveApplyInput, issues: IssueStore, opts: 
     }
     seen.add(file);
 
-    const resolved = resolveEvolveFile(file);
+    const resolved = resolveEvolveFile(file, { growthDir });
     if (!resolved) {
       errors.push(`文件不在可优化白名单内: ${file}`);
+      continue;
+    }
+    // 自装 skill 原件：必须带已批准的待审批卡片 id（第 8 部分接上审批钩子，默认一律未批准）
+    if (resolved.kind === 'userskill' && !(input.proposalId && approved(input.proposalId, resolved.target))) {
+      errors.push(`${file}: 改自装 skill 原件需要已批准的待审批卡片 id`);
       continue;
     }
 
@@ -614,7 +723,6 @@ export function applyChanges(input: EvolveApplyInput, issues: IssueStore, opts: 
     prepared.push({ file, resolved, before: normBefore, after: normAfter });
   }
 
-  if (!errors.length) errors.push(...skillTokenErrors(prepared));
   if (errors.length) {
     throw new EvolveValidationError(errors[0]!, errors);
   }
@@ -634,6 +742,7 @@ export function applyChanges(input: EvolveApplyInput, issues: IssueStore, opts: 
 
   const now = opts.now ?? Date.now;
   const at = now();
+  const overLimits = skillOverLimits(prepared, growthDir);
   const change: EvolveChange = {
     id: `chg_${randomBytes(8).toString('hex')}`,
     at,
@@ -646,6 +755,8 @@ export function applyChanges(input: EvolveApplyInput, issues: IssueStore, opts: 
     })),
     reasons: [...input.reasons],
     issueIds: [...input.issueIds],
+    ...(overLimits.length ? { overLimits } : {}),
+    ...(input.proposalId ? { proposalId: input.proposalId } : {}),
     verdict: 'pending',
   };
 
@@ -681,7 +792,7 @@ export function revertChange(changeId: string, issues: IssueStore, opts: ApplyOp
   const mismatches: string[] = [];
   const resolvedList: { entry: EvolveChange['files'][number]; resolved: ResolvedFile }[] = [];
   for (const f of change.files) {
-    const resolved = resolveEvolveFile(f.file);
+    const resolved = resolveEvolveFile(f.file, { growthDir: growthDirOf(opts.changesDir) });
     if (!resolved) {
       mismatches.push(`文件不在白名单内: ${f.file}`);
       continue;
@@ -832,9 +943,13 @@ function sumActivity(targets: readonly EvolveTarget[], activity: ActivityFn, fro
   return total;
 }
 
-function countHits(list: readonly EvolveIssue[], from: number, to: number): number {
+/** 按「对象 + 上报点」统计 [from, to) 内的命中次数；legacy 记录（迁移留下的旧通用上报）不计 */
+function countHits(pairs: ReadonlySet<string>, all: readonly EvolveIssue[], from: number, to: number): number {
   let n = 0;
-  for (const i of list) for (const t of i.hits ?? []) if (t >= from && t < to) n++;
+  for (const i of all) {
+    if (i.point === 'legacy' || !pairs.has(`${i.target}|${i.point}`)) continue;
+    for (const t of i.hits ?? []) if (t >= from && t < to) n++;
+  }
   return n;
 }
 
@@ -851,13 +966,17 @@ export function computeVerdict(
   activity: ActivityFn,
   now: number,
   verifyDays: number,
+  /** 全部问题（按关联问题的 (对象, 上报点) 统计命中用）；缺省只统计关联问题自己 */
+  allIssues?: () => readonly EvolveIssue[],
 ): { verdict: ChangeVerdict; rates: { before: ChangeRate; after: ChangeRate } } {
   const list = change.issueIds.map(issuesOf).filter((i): i is EvolveIssue => !!i);
   const targets = [...new Set(list.map((i) => i.target))];
+  const pairs = new Set(list.filter((i) => i.point !== 'legacy').map((i) => `${i.target}|${i.point}`));
+  const pool = allIssues ? allIssues() : list;
   const win = RATE_WINDOW_DAYS * DAY_MS;
   const rates = {
-    before: { hits: countHits(list, change.at - win, change.at), activity: sumActivity(targets, activity, change.at - win, change.at) },
-    after: { hits: countHits(list, change.at, change.at + win), activity: sumActivity(targets, activity, change.at, Math.min(now, change.at + win)) },
+    before: { hits: countHits(pairs, pool, change.at - win, change.at), activity: sumActivity(targets, activity, change.at - win, change.at) },
+    after: { hits: countHits(pairs, pool, change.at, change.at + win), activity: sumActivity(targets, activity, change.at, Math.min(now, change.at + win)) },
   };
   const verifyEnd = change.at + verifyDays * DAY_MS;
   let verdict: ChangeVerdict;
@@ -885,7 +1004,7 @@ export function updateChangeVerdicts(
     const stored = readChange(path.join(changesDir, `${change.id}.json`));
     if (!stored) continue;
     if (stored.verdict && stored.rates && now - stored.at > settleMs) continue;
-    const next = computeVerdict(stored, (id) => issues.get(id), activity, now, verifyDays);
+    const next = computeVerdict(stored, (id) => issues.get(id), activity, now, verifyDays, () => issues.list());
     if (stored.verdict === next.verdict && JSON.stringify(stored.rates) === JSON.stringify(next.rates)) continue;
     writeAtomic(path.join(changesDir, `${change.id}.json`), JSON.stringify({ ...stored, ...next }, null, 2) + '\n', 0o644);
     n++;

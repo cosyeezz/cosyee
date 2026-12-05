@@ -96,22 +96,14 @@ export function skillTokenUsage(files: Record<string, string>): SkillTokenUsage 
   return { body: files['SKILL.md'] !== undefined ? count(files['SKILL.md']) : 0, refs, refTotal };
 }
 
-/** 校验改动后的 token 用量；超限时只要没有比改动前更多就放行（只减不增） */
-export function checkSkillTokens(
-  name: string,
-  budget: SkillTokenBudget,
-  before: Record<string, string>,
-  after: Record<string, string>,
-): string[] {
-  const b = skillTokenUsage(before);
-  const a = skillTokenUsage(after);
-  const errors: string[] = [];
-  if (a.body > budget.body && a.body > b.body) errors.push(`cosyee:${name} 正文 token 超出上限：${a.body} > ${budget.body}`);
+/** token 软上限：返回超限项（正文、单篇 reference、reference 合计），不拒绝写入；files 为相对 skill 根目录的路径 → 内容 */
+export function skillTokenOverLimits(budget: SkillTokenBudget, files: Record<string, string>): { item: string; actual: number; limit: number }[] {
+  const a = skillTokenUsage(files);
+  const out: { item: string; actual: number; limit: number }[] = [];
+  if (a.body > budget.body) out.push({ item: 'token:正文', actual: a.body, limit: budget.body });
   for (const [rel, n] of Object.entries(a.refs)) {
-    if (n > budget.refEach && n > (b.refs[rel] ?? 0)) errors.push(`cosyee:${name} ${rel} token 超出单篇上限：${n} > ${budget.refEach}`);
+    if (n > budget.refEach) out.push({ item: `token:${rel}`, actual: n, limit: budget.refEach });
   }
-  if (a.refTotal > budget.refTotal && a.refTotal > b.refTotal) {
-    errors.push(`cosyee:${name} reference 合计 token 超出上限：${a.refTotal} > ${budget.refTotal}`);
-  }
-  return errors;
+  if (a.refTotal > budget.refTotal) out.push({ item: 'token:reference 合计', actual: a.refTotal, limit: budget.refTotal });
+  return out;
 }

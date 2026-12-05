@@ -28,7 +28,7 @@ const summary: EvolveSummary = {
   ],
 };
 const issue: EvolveIssue = {
-  id: 'i1', key: 'k', target: 'skill:browser', kind: 'repeat_cmd', layer: 'text', severe: false, title: '重复执行同一条命令',
+  id: 'i1', key: 'k', target: 'skill:browser', point: 'sys.repeat_cmd', kind: 'repeat_cmd', layer: 'text', severe: false, title: '重复执行同一条命令',
   count: 4, firstAt: Date.now() - 1000, lastAt: Date.now() - 500, status: 'open', evidence: [],
 };
 
@@ -48,6 +48,14 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
+
+const q = (sel: string) => [...document.querySelectorAll<HTMLButtonElement>(sel)];
+/** 一级 tab（按文字开头匹配，数量胶囊会接在文字后面） */
+const topTab = (label: string) => q('.cz-evolve-seg__btn').find((b) => b.textContent?.startsWith(label))!;
+/** 「问题」页的状态筛选芯片 */
+const statusChip = (label: string) => q('.cz-evolve-subbar [role="radio"]').find((b) => b.textContent === label)!;
+/** 「运行」页的子页切换 */
+const runSeg = (label: string) => q('.cz-evolve-subbar .ui-seg__item').find((b) => b.textContent === label)!;
 
 const props = () => ({
   rev: 0,
@@ -168,8 +176,7 @@ describe('EvolvePanel', () => {
       : { ok: true, status: 200, body: { changes: [] } });
     mount(<EvolvePanel summary={summary} {...props()} />);
     await flush();
-    const tab = [...document.querySelectorAll<HTMLButtonElement>('.cz-evolve-seg__btn')].find((b) => b.textContent === '已解决')!;
-    act(() => { tab.click(); });
+    act(() => { statusChip('已解决').click(); });
     await flush();
     const chips = document.querySelectorAll<HTMLButtonElement>('.cz-evolve-commit');
     expect(chips).toHaveLength(1);
@@ -211,8 +218,7 @@ describe('EvolvePanel', () => {
       : { ok: true, status: 200, body: { changes: [change] } });
     mount(<EvolvePanel summary={summary} {...props()} />);
     await flush();
-    const segs = [...document.querySelectorAll<HTMLButtonElement>('.cz-evolve-seg__btn')];
-    act(() => { segs.find((b) => b.textContent === '验证中')!.click(); });
+    act(() => { statusChip('验证中').click(); });
     await flush();
     const row = document.querySelector('.cz-evolve-issue')!;
     expect(row.textContent).toContain('验证至');
@@ -221,7 +227,7 @@ describe('EvolvePanel', () => {
     await flush();
     expect([...row.querySelectorAll('.cz-evolve-actions .cz-evolve-btn')].map((b) => b.textContent?.trim())).toEqual(['重新打开', '结束验证']);
 
-    act(() => { segs.find((b) => b.textContent === '已解决')!.click(); });
+    act(() => { statusChip('已解决').click(); });
     await flush();
     const card = document.querySelector('.cz-evolve-change')!;
     expect(card.querySelector('.cz-evolve-tag.is-regressed')?.textContent).toBe('复发');
@@ -270,10 +276,10 @@ describe('EvolvePanel', () => {
     mount(<EvolvePanel summary={summary} {...props()} />);
     await flush();
 
-    const segs = [...document.querySelectorAll<HTMLButtonElement>('.cz-evolve-seg__btn')];
-    const resolvedIdx = segs.findIndex((b) => b.textContent === '已解决');
-    const watchBtn = segs.find((b) => b.textContent === '观察中')!;
-    expect(segs.indexOf(watchBtn)).toBe(resolvedIdx + 1);
+    const chips = q('.cz-evolve-subbar [role="radio"]');
+    const resolvedIdx = chips.findIndex((b) => b.textContent === '已解决');
+    const watchBtn = statusChip('观察中');
+    expect(chips.indexOf(watchBtn)).toBe(resolvedIdx + 1);
 
     act(() => { watchBtn.click(); });
     await flush();
@@ -388,10 +394,8 @@ describe('EvolvePanel', () => {
     mount(<EvolvePanel summary={src} {...p} />);
     await flush();
 
-    const segs = [...document.querySelectorAll<HTMLButtonElement>('.cz-evolve-seg__btn')];
-    const memBtn = segs.find((b) => b.textContent === '记忆')!;
-    expect(segs.indexOf(memBtn)).toBeGreaterThan(segs.findIndex((b) => b.textContent === '观察中'));
-    expect(segs.indexOf(memBtn)).toBeLessThan(segs.findIndex((b) => b.textContent === '运行监控'));
+    const memBtn = topTab('记忆');
+    expect(q('.cz-evolve-seg__btn').indexOf(memBtn)).toBe(4);
 
     act(() => { memBtn.click(); });
     await flush();
@@ -453,7 +457,7 @@ describe('EvolvePanel', () => {
   });
 
   it('指标页签拉 /api/evolve/metrics 并渲染工作区与子代理两张表；刷新按钮强制重算', async () => {
-    const win = { events: 10, sessions: 4, helloFirstSessions: 3, usageRate: 0.75, reads: 2, readHits: 1, leafAccuracy: 0.5, searchesBeforeEditHello: 2, searchesBeforeEditNoHello: 5 };
+    const win = { events: 10, missRate: 0.1, sessions: 4, helloFirstSessions: 3, usageRate: 0.75, reads: 2, readHits: 1, leafAccuracy: 0.5, searchesBeforeEditHello: 2, searchesBeforeEditNoHello: 5 };
     const aw = { jobs: 3, successRate: 1, avgRetries: 0, avgDurationMs: 2000, avgToolCalls: 4, medianPeakContextTokens: 20000, redelegatedRate: 0, outOfScopeRate: 0, jobErrorRate: 0 };
     const metrics = {
       at: Date.now(),
@@ -471,11 +475,9 @@ describe('EvolvePanel', () => {
     });
     mount(<EvolvePanel summary={summary} {...props()} />);
     await flush();
-    const segs = [...document.querySelectorAll<HTMLButtonElement>('.cz-evolve-seg__btn')];
-    const btn = segs.find((b) => b.textContent === '指标')!;
-    expect(segs.indexOf(btn)).toBeGreaterThan(segs.findIndex((b) => b.textContent === '记忆'));
-    expect(segs.indexOf(btn)).toBeLessThan(segs.findIndex((b) => b.textContent === '运行监控'));
-    act(() => { btn.click(); });
+    // 「运行」页默认落在「指标」子页，顶部是 指标 / 监控 / 网络 分段
+    act(() => { topTab('运行').click(); });
+    expect(q('.cz-evolve-subbar .ui-seg__item').map((b) => b.textContent)).toEqual(['指标', '监控', '网络']);
     await flush();
     expect(urls).toEqual(['/api/evolve/metrics']);
     const text = document.querySelector('.cz-evolve-metrics')!.textContent!;
@@ -483,5 +485,262 @@ describe('EvolvePanel', () => {
     expect(text).toContain('75%');
     expect(text).toContain('implement');
     expect(urls.some((u) => u.includes('issues'))).toBe(false);
+  });
+
+  it('一级 tab 为 6 个，「问题」「待审批」带数量；刷新「待审批」数量随进面板拉取', async () => {
+    const proposal = {
+      id: 'p1', createdAt: Date.now() - 60_000, sessionId: 's-1', target: 'skill:user:foo', summary: ['改了一处措辞'],
+      items: [{ id: 'a', title: '收紧描述', evidence: {} }], issueIds: [], status: 'pending', decisions: [],
+    };
+    stubFetch((url) => {
+      if (url.includes('/api/evolve/proposals')) return { ok: true, status: 200, body: { proposals: [proposal] } };
+      if (url.includes('/api/evolve/issues')) return { ok: true, status: 200, body: { issues: [issue], summary } };
+      return { ok: true, status: 200, body: { changes: [] } };
+    });
+    mount(<EvolvePanel summary={summary} {...props()} />);
+    await flush();
+    const tabs = q('.cz-evolve-seg__btn');
+    expect(tabs.map((b) => b.textContent!.replace(/\d+$/, ''))).toEqual(['问题', '待审批', 'Skill', '自成长', '记忆', '运行']);
+    expect(tabs[0]!.querySelector('.ui-count-badge')!.textContent).toBe('4');
+    expect(tabs[1]!.querySelector('.ui-count-badge')!.textContent).toBe('1');
+    // 默认落在「问题 / 待处理」
+    expect(statusChip('待处理').getAttribute('aria-checked')).toBe('true');
+    // 键盘：向右切到「待审批」
+    act(() => {
+      tabs[0]!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    });
+    expect(topTab('待审批').getAttribute('aria-selected')).toBe('true');
+  });
+
+  it('「待审批」页：卡片摘要、逐条结论、全部选完才能提交，提交后按 delivered 提示', async () => {
+    const proposal = {
+      id: 'p1', createdAt: Date.now() - 60_000, sessionId: 's-1', target: 'skill:user:foo',
+      summary: ['收紧 foo 的描述', '第二行说明', '第三行说明'],
+      items: [
+        { id: 'a', title: '收紧描述', evidence: { diff: '@@ -1,1 +1,1 @@\n-使用 pnpm\n+使用 npm', rules: '规则甲' } },
+        { id: 'b', title: '删除旧节', evidence: {} },
+      ],
+      issueIds: [], status: 'pending', decisions: [],
+    };
+    const posted: unknown[] = [];
+    stubFetch((url, init) => {
+      if (url.includes('/decide')) { posted.push(JSON.parse(String(init?.body))); return { ok: true, status: 200, body: { ok: true, proposal: { ...proposal, status: 'resolved' }, delivered: 'ok' } }; }
+      if (url.includes('/api/evolve/proposals')) return { ok: true, status: 200, body: { proposals: [proposal] } };
+      if (url.includes('/api/evolve/issues')) return { ok: true, status: 200, body: { issues: [], summary } };
+      return { ok: true, status: 200, body: { changes: [] } };
+    });
+    const p = props();
+    mount(<EvolvePanel summary={summary} {...p} />);
+    await flush();
+    act(() => { topTab('待审批').click(); });
+    await flush();
+    const card = document.querySelector('.cz-evolve-proposal')!;
+    expect(card.textContent).toContain('收紧 foo 的描述');
+    expect(card.textContent).toContain('2 条');
+    const submit = () => [...card.querySelectorAll<HTMLButtonElement>('.cz-evolve-proposal__foot .ui-btn')].find((b) => b.textContent?.startsWith('提交结论'))!;
+    expect(submit().textContent).toBe('提交结论 0/2');
+    expect(submit().disabled).toBe(true);
+    expect(submit().classList.contains('ui-btn--primary')).toBe(true);
+
+    // 证据默认折叠，展开后看到 diff（词级高亮）与规则
+    const ev = card.querySelector<HTMLButtonElement>('.cz-evolve-evidence__btn')!;
+    expect(ev.getAttribute('aria-expanded')).toBe('false');
+    act(() => { ev.click(); });
+    expect(ev.getAttribute('aria-expanded')).toBe('true');
+    expect(card.querySelector('.cz-evolve-diff__w')).not.toBeNull();
+    expect(card.textContent).toContain('规则甲');
+
+    // 选「改后采纳」出现说明输入框
+    const items = card.querySelectorAll('.cz-evolve-pitem');
+    const pick = (i: number, label: string) => act(() => {
+      [...items[i]!.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find((b) => b.textContent === label)!.click();
+    });
+    pick(0, '改后采纳');
+    expect(items[0]!.querySelector('input.ui-input')).not.toBeNull();
+    const input = items[0]!.querySelector<HTMLInputElement>('input.ui-input')!;
+    act(() => {
+      const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      set.call(input, '把「收紧」改成「精简」');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(submit().disabled).toBe(true);
+    pick(1, '拒绝');
+    expect(submit().textContent).toBe('提交结论 2/2');
+    expect(submit().disabled).toBe(false);
+
+    await act(async () => { submit().click(); await Promise.resolve(); await Promise.resolve(); });
+    await flush();
+    expect(posted).toEqual([{ decisions: [{ itemId: 'a', verdict: 'adopt_modified', note: '把「收紧」改成「精简」' }, { itemId: 'b', verdict: 'reject' }] }]);
+    expect(document.querySelector('.cz-evolve__notice')!.textContent).toBe('已发回原会话');
+  });
+
+  it('「待审批」页空状态', async () => {
+    stubFetch((url) => url.includes('/api/evolve/proposals')
+      ? { ok: true, status: 200, body: { proposals: [] } }
+      : { ok: true, status: 200, body: { issues: [], summary } });
+    mount(<EvolvePanel summary={summary} {...props()} />);
+    await flush();
+    act(() => { topTab('待审批').click(); });
+    await flush();
+    expect(document.querySelector('.cz-evolve-state__title')!.textContent).toBe('没有待审批的改动');
+  });
+
+  const metric = (actual: number, limit?: number) => ({ actual, ...(limit !== undefined ? { limit } : {}), over: limit !== undefined && actual > limit });
+  const structure = (target: string, over = false) => ({
+    target, hasSpec: true, specType: 'specialist' as const,
+    description: metric(120, 200), skillMd: metric(over ? 5200 : 1800, 4000),
+    sections: [{ name: '## 用法', ...metric(600, 800) }, { name: '## 规则', ...metric(over ? 1500 : 300, 900) }],
+    references: [{ file: 'references/a.md', ...metric(900) }],
+    hardRules: metric(4, 8),
+    overLimits: over ? [{ item: 'SKILL.md', actual: 5200, limit: 4000 }, { item: '## 规则', actual: 1500, limit: 900 }] : [],
+  });
+  const overview = {
+    points: [
+      { target: 'skill:user:foo', point: 'foo.miss', trigger: '遇到 foo 失败时', hits7: 1, uses7: 2, hits30: 3, uses30: 6, rate30: 0.5, usesFrom: 'hello' as const },
+      { target: 'skill:user:foo', point: 'foo.none', trigger: '无来源', hits7: 0, uses7: 0, hits30: 0, uses30: 0, rate30: null, usesFrom: 'none' as const },
+    ],
+    notes: [{ skill: 'foo', object: 'bar', valid: 3, expired: 1, top: [{ text: '先读后改', score: 4 }] }],
+    knowledge: [{ target: 'skill:user:foo', dir: 'skill__user__foo', files: [{ name: 'points.json', user: true, differs: true }, { name: 'spec.json', user: false, differs: false }] }],
+    sourceMode: true,
+  };
+  const skillsFetch = (extra?: (url: string, init?: RequestInit) => { ok: boolean; status: number; body: unknown } | undefined) => stubFetch((url, init) => {
+    const x = extra?.(url, init);
+    if (x) return x;
+    if (url.includes('/api/evolve/skills')) {
+      return { ok: true, status: 200, body: { skills: [
+        { target: 'skill:cosyee:hello', name: 'hello', kind: 'builtin', included: false, candidate: true, structure: structure('skill:cosyee:hello'), openIssues: 0 },
+        { target: 'skill:user:foo', name: 'foo', kind: 'user', included: true, candidate: true, structure: structure('skill:user:foo', true), openIssues: 2 },
+        { target: 'skill:user:gone', name: 'gone', kind: 'user', included: false, candidate: false, structure: null, openIssues: 0 },
+      ] } };
+    }
+    if (url.includes('/api/evolve/growth/overview')) return { ok: true, status: 200, body: overview };
+    if (url.includes('/api/evolve/proposals')) return { ok: true, status: 200, body: { proposals: [] } };
+    if (url.includes('/api/evolve/issues')) return { ok: true, status: 200, body: { issues: [issue], summary } };
+    return { ok: true, status: 200, body: { changes: [] } };
+  });
+
+  it('「Skill」页：分组列表、体检数字、超限标红、上报点，「发起评估」带 structure 命令并关闭面板', async () => {
+    skillsFetch();
+    const p = props();
+    mount(<EvolvePanel summary={summary} {...p} />);
+    await flush();
+    act(() => { topTab('Skill').click(); });
+    await flush();
+    const aside = document.querySelector('.cz-evolve-skills__aside')!;
+    expect(aside.textContent).toContain('内置1');
+    expect(aside.textContent).toContain('自装2');
+    expect(aside.textContent).toContain('超 2');
+    // 默认选中第一行（内置 hello）：未纳入成长，上报点区显示提示
+    const main = document.querySelector('.cz-evolve-skills__main')!;
+    expect(main.textContent).toContain('hello');
+    expect(main.textContent).toContain('纳入成长后，skill 末尾会渲染上报段，并在这里统计命中与使用。');
+    expect(main.querySelectorAll('.cz-evolve-kpi')).toHaveLength(4);
+
+    // 选中 foo：超限项 2、上报点两行（其一无使用来源）
+    act(() => { [...aside.querySelectorAll<HTMLButtonElement>('.cz-evolve-obj')].find((b) => b.textContent!.startsWith('foo'))!.click(); });
+    await flush();
+    const kpis = [...main.querySelectorAll('.cz-evolve-kpi')];
+    expect(kpis[3]!.classList.contains('is-danger')).toBe(true);
+    expect(kpis[3]!.textContent).toContain('2');
+    expect(main.querySelectorAll('.cz-evolve-metric__n.is-over').length).toBeGreaterThan(0);
+    expect(main.querySelectorAll('.cz-evolve-point')).toHaveLength(2);
+    expect(main.textContent).toContain('30 天 命中 3 / 使用 6');
+    expect(main.textContent).toContain('50%');
+    expect(main.textContent).toContain('无使用记录来源');
+
+    const evalBtn = [...document.querySelectorAll<HTMLButtonElement>('.cz-evolve__foot .ui-btn--primary')];
+    expect(evalBtn).toHaveLength(1);
+    act(() => { evalBtn[0]!.click(); });
+    expect(p.onStartInNewSession).toHaveBeenCalledWith('/cosyee:evolve structure:skill:user:foo');
+    expect(p.onClose).toHaveBeenCalled();
+  });
+
+  it('「Skill」页：structure 为 null 时提示读不到文件；「查看问题」切到「问题 / 待处理」', async () => {
+    skillsFetch();
+    mount(<EvolvePanel summary={summary} {...props()} />);
+    await flush();
+    act(() => { topTab('Skill').click(); });
+    await flush();
+    const aside = document.querySelector('.cz-evolve-skills__aside')!;
+    act(() => { [...aside.querySelectorAll<HTMLButtonElement>('.cz-evolve-obj')].find((b) => b.textContent!.startsWith('gone'))!.click(); });
+    await flush();
+    expect(document.querySelector('.cz-evolve-skills__main .cz-evolve-state__title')!.textContent).toBe('读不到这个 skill 的文件');
+    act(() => { [...aside.querySelectorAll<HTMLButtonElement>('.cz-evolve-obj')].find((b) => b.textContent!.startsWith('foo'))!.click(); });
+    await flush();
+    const view = [...document.querySelectorAll<HTMLButtonElement>('.cz-evolve__foot .ui-btn--ghost')].find((b) => b.textContent === '查看问题 2')!;
+    act(() => { view.click(); });
+    await flush();
+    expect(topTab('问题').getAttribute('aria-selected')).toBe('true');
+    expect(statusChip('待处理').getAttribute('aria-checked')).toBe('true');
+  });
+
+  it('「Skill」页：切换纳入成长调用接口，失败时回滚并提示', async () => {
+    const calls: unknown[] = [];
+    skillsFetch((url, init) => {
+      if (url.includes('/api/evolve/growth') && !url.includes('overview') && init?.method === 'POST') {
+        calls.push(JSON.parse(String(init.body)));
+        return { ok: false, status: 500, body: { error: 'boom' } };
+      }
+      return undefined;
+    });
+    mount(<EvolvePanel summary={summary} {...props()} />);
+    await flush();
+    act(() => { topTab('Skill').click(); });
+    await flush();
+    const sw = document.querySelector<HTMLButtonElement>('.cz-evolve-skill__switch .ui-switch')!;
+    expect(sw.getAttribute('aria-checked')).toBe('false');
+    await act(async () => { sw.click(); await Promise.resolve(); await Promise.resolve(); });
+    await flush();
+    expect(calls).toEqual([{ target: 'skill:cosyee:hello', included: true }]);
+    expect(document.querySelector('.cz-evolve__notice')!.textContent).toContain('切换失败');
+    expect(document.querySelector('.cz-evolve-skill__switch .ui-switch')!.getAttribute('aria-checked')).toBe('false');
+  });
+
+  it('「自成长」页：KPI、上报点、经验库、知识库；源码模式且与出厂不同时可写入出厂', async () => {
+    const promoted: unknown[] = [];
+    skillsFetch((url, init) => {
+      if (url.includes('/api/evolve/promote')) { promoted.push(JSON.parse(String(init?.body))); return { ok: true, status: 200, body: { ok: true } }; }
+      return undefined;
+    });
+    mount(<EvolvePanel summary={summary} {...props()} />);
+    await flush();
+    act(() => { topTab('自成长').click(); });
+    await flush();
+    const page = document.querySelector('.cz-evolve-growth')!;
+    const kpis = [...page.querySelectorAll('.cz-evolve-kpis .cz-evolve-kpi__n')].map((n) => n.textContent);
+    // 声明点位 2、30 天命中 3、平均命中率 3/6 = 50%
+    expect(kpis).toEqual(['2', '3', '50%']);
+    expect(page.querySelectorAll('.cz-evolve-point')).toHaveLength(2);
+    expect(page.textContent).toContain('7 天 1 / 2');
+    expect(page.textContent).toContain('foo / bar');
+    expect(page.textContent).toContain('条有效');
+    expect(page.textContent).toContain('1 条过期');
+    expect(page.textContent).toContain('先读后改');
+    expect(page.textContent).toContain('points.json');
+    expect(page.textContent).toContain('与出厂不同');
+    const write = [...page.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === '写入出厂')!;
+    expect(write).toBeTruthy();
+    // 确认气泡后才真正写入
+    act(() => { write.click(); });
+    act(() => { vi.advanceTimersByTime(1000); });
+    await flush();
+    const confirm = [...document.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === '写入' );
+    expect(confirm).toBeTruthy();
+    await act(async () => { confirm!.click(); await Promise.resolve(); await Promise.resolve(); });
+    await flush();
+    expect(promoted).toEqual([{ growth: 'skill__user__foo/points.json' }]);
+  });
+
+  it('「自成长」页空状态', async () => {
+    stubFetch((url) => url.includes('/growth/overview')
+      ? { ok: true, status: 200, body: { points: [], notes: [], knowledge: [], sourceMode: false } }
+      : url.includes('/api/evolve/issues') ? { ok: true, status: 200, body: { issues: [], summary } } : { ok: true, status: 200, body: { proposals: [] } });
+    mount(<EvolvePanel summary={summary} {...props()} />);
+    await flush();
+    act(() => { topTab('自成长').click(); });
+    await flush();
+    const t = document.querySelector('.cz-evolve-growth')!.textContent!;
+    expect(t).toContain('经验库还是空的：CLI 执行 note add 记下的经验会出现在这里。');
+    expect(t).toContain('还没有成长知识：纳入成长的对象，其上报点与规范配置会列在这里。');
   });
 });

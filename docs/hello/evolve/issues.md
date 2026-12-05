@@ -8,8 +8,12 @@ paths:
   - server/src/evolve/service.ts
   - server/src/evolve/apply.ts
   - web/src/ui/evolve/
-  - server/src/evolve/jobFeedback.ts
+  - server/src/evolve/helloWsKey.ts
   - server/src/delegate/jobs.ts
+  - server/src/delegate/texts.ts
+  - server/src/delegate/agents.ts
+  - server/src/claude/runner.ts
+  - server/src/browser/manager.ts
 ---
 
 ## 概要
@@ -41,7 +45,7 @@ paths:
   - `regressed`：有 regressions；`pending`：验证期未满；
   - 期满：关联对象验证期内活动量 ≥ `VERDICT_MIN_ACTIVITY`（10）为 `effective`，否则 `insufficient`；对象都不计活动量时只看复发，判 `effective`。
 - 活动量 `EvolveService.activity(target, from, to)`：`agent:X` = monitor 里 agent=X 的任务数（`jobsSince`）；`skill:Y` = 主会话归因到该 skill 的调用数（`callsSince` + `skillTargetFromSummary`）；`hello:ws` = 该工作区 hello 查询事件数（`helloEvents.since`）；其它对象 null（不计）。
-- `rates.before/after`：改动前后各 `RATE_WINDOW_DAYS`（7）天关联问题 hits 数与活动量，面板按「每 10 次活动出现几次」显示（`fmtChangeRate`）。
+- `rates.before/after`：改动前后各 `RATE_WINDOW_DAYS`（7）天按关联问题的 (对象, 上报点) 统计的 hits 数（同点的其它记录一并计，legacy 不计）与活动量，面板按「每 10 次活动出现几次」显示（`fmtChangeRate`）。
 - `replay`：回放评测结论（SKILL.md 第九节，`/evolve replay hello:<ws>` 手动跑：20 个功能提交当题目，每题派带 / 不带项目知识的 research 各一个，B 组传 `no_auto_skills`）。`cosyee-evolve replay-result <changeId|hello:<ws>> <json>` → `POST /api/evolve/replay-result` → `recordReplay`（`apply.ts`，`normalizeReplay` 校验，`hello:<ws>` 取文件在 `@hello/<ws>/` 下最近一次未回退的变更，再跑覆盖）；已解决页 `ChangeCard` 显示两组召回、工具调用、token。
 
 ## 监控信号
@@ -53,20 +57,25 @@ paths:
 
 ## 上报入口
 
-- 已没有 report_issue MCP 工具。主会话（委派指引 `report-issue` 分节）和内置 skill 页脚（`evolveFooter`）都改为运行 evolve 包装脚本 `<数据目录>/claude-plugin/bin/cosyee-evolve report --target … --kind … --title …` → `POST /api/evolve/report`（读 `COSYEE_SESSION_ID`；带 `--job` 时证据前加 `agent=<名字>`）。
-- 包装脚本路径：服务端 `currentEvolveWrapper()` 由 `ensureEvolvePlugin` 设置，没设置时委派指引不加上报句。旧版 guidance.md 覆盖里 report-issue 分节没有 `{{EVOLVE_CLI}}` 时由 `migrateGuidance` 换成出厂文本。
+- 已没有 report_issue MCP 工具。纳入成长的 skill 页脚（见 growth.md）、主会话与子代理的提示词尾部「## 问题上报」段都运行 evolve 包装脚本 `<数据目录>/claude-plugin/bin/cosyee-evolve report --point <上报点> --<字段> …`（上报点声明制，字段随点而定，如 `exec_issue` 要 `--target --what --evidence`；旧 `--kind` 已不再接受）→ `POST /api/evolve/report`（读 `COSYEE_SESSION_ID`；带 `--job` 时证据前加 `agent=<名字>`）。
+- 提示词尾部 exec_issue 段：文字 `execIssueText('sub'|'main', cli)`（`server/src/delegate/texts.ts`）。子代理由 `agentSystemPrompt(agent, evolveCli)` 在全局偏好之后追加，`DelegateJobs` 的 `evolveEnabled()` 为真且 `currentEvolveWrapper()` 已生成时才传，各后端（claude / codex / pi / acp 系）都吃 `BackendRunOptions.systemPrompt`，所以都有；主会话由 `runner.ts` 的 `reportPrompt(enabled)` 经 `buildArgs` 的 `reportPrompt` 追加到 `--append-system-prompt` 末尾，开关在进程启动时冻结。对象可填 `skill:cosyee:<名>`、`tool:<工具名>`、`delegate:guidance`、`agent:<类型>`（主会话版多后两项说明）；填错由服务端返回可选列表。系统提示词面板的 `app:report` 段对应此文字，系统说明与委派指引里不再有「问题反馈」/ report-issue 句。
+- 包装脚本路径：服务端 `currentEvolveWrapper()` 由 `ensureEvolvePlugin` 设置，没设置时不追加上报段。旧版 guidance.md 覆盖里残留的 report-issue 分节与 `{{REPORT_ISSUE}}` 占位符由 `migrateGuidance` 读取时丢掉。
 - hello CLI 的 `miss` 上报 kind `kb_miss`（带 `COSYEE_SESSION_ID`）；老数据里 `hello:` 下标题以「知识库未命中：」开头的 `doc_mismatch` 在 `IssueStore.load` 迁成 `kb_miss` 并重算 key。
-- `stripEvolveFooter` 同时认新命令和旧工具名，委派子代理注入 skill 时去掉页脚。
+- evolve 正文（`assets/SKILL.md`）含 `report --point` / `trace` / `propose` 命令表、`structure:` 模式分流、第十节「上报点定制」（`@growth/<对象 id>/points.json`）与第十一节「结构评估」；渲染走通用 `renderSkillDir`，assets 下 `references/` 随之复制，bundle 脚本整目录复制 assets。
+- `stripEvolveFooter` 认新「## 上报」与旧「## 问题记录」两种页脚；委派子代理注入 skill 时只去旧版（见 growth.md）。
 
 ## 子代理质量信号（source=job）
 
 - `DelegateJobs` 每个任务结束（endGen；非用户发起的 stopJob）调用 `onJobResult`，manager 转给 `EvolveService.reportJobResult`：
   - 只读子代理（`allowedInPlanMode`）改了文件 → `out_of_scope` 严重「只读子代理改了文件」；
   - `error` 状态 → `job_error`「任务出错: …」，额度 / 限流 / 鉴权 / 取消（`classifyFailure`、`isErrorReply`）不记；
-  - 回答末尾的 `## 问题反馈` 段（system-notes 要求，每行 `- [对象] 问题`，最多 5 条）→ kind `other`，对象是内置的就用它，否则归 `agent:<名字>`；
-  - `## 知识库不符` 段 → 任务 cwd 所在主仓库（worktree 归主仓库，`helloWsKeyOf`）的 `hello:<wsKey>` 的 `doc_mismatch`，工作区未登记时不记。
-- 只对内置子代理记 out_of_scope / job_error；解析逻辑在 `jobFeedback.ts`。
-- claude 后端的系统提示也拼上 `roleText()`（含 system-notes），否则 claude 子代理看不到「问题反馈」要求。
+  - `done` 状态但整个任务 0 次工具调用（`DelegateJobResultInfo.toolCalls`，结果有正常文本也算）→ `sys.empty_job`，对象 `agent:<类型>`；
+  - job 结果不再解析回答里的「## 问题反馈」「## 知识库不符」段，写了也不产生问题（`jobFeedback.ts` 已删；`helloWsKeyOf` 搬到 `helloWsKey.ts`，供 `wsKeyOf` 把 cwd 归到 `hello:<wsKey>`）。
+- 只对内置子代理记 sys.out_of_scope / sys.job_error / sys.empty_job。`delegate_result` 末尾的 `helloMismatchNote` 提醒仍在 `delegate/jobs.ts`，与问题清单无关。
+- 系统信号一律显式传 `point: 'sys.<kind>'`，`IssueReport.point` 必填，不再按 kind 推；kind 由 `kindOfPoint` 派生用于显示。
+- 定位点（anchor）：有 monitor 调用的信号（slow / stuck / timeout / repeat_cmd / retry_loop）用 `anchorFromMonitorCall(call)`，带 `toolUseId`；委派类信号（orphan / long_context / long_job / redelegated / out_of_scope / job_error / empty_job）用 `delegateAnchor`：`{sessionId, taskId: conversationId, source:'delegate'}`，`taskId` 必须是任务自有 id（`dlg_…`，与注入的 `COSYEE_TASK_ID` 一致，不是 `jobId`——jobId 优先取 toolUseId），取不到就只留 sessionId。`conversationId` 由 `jobs.ts` 经 `DelegateJobResultInfo` / `DelegateLongRunInfo` / `OrphanProcess` / `noteDelegateStart` 透传。
+- `sys.tab_conflict`：`BrowserSession.refreshChildren`（`browser/manager.ts`）发现主会话活动页属于某子会话（随后自动切回）时，按 `targetId|owner` 边沿触发 `onTabConflict`（`BrowserManagerOptions`，server.ts 接到 `EvolveService.reportTabConflict`），记到 `skill:cosyee:browser`；浏览器层拿不到 Cosyee 会话 id，caller / owner / 标签页写在证据 note 里，无 anchor。
+- `sys.memory_backlog`（`memoryScan.ts`）、`sys.invalid_override`（覆盖文件校验回调）、`sys.index_overflow`（hello check）同样显式传点；未纳入成长的 skill 系统信号照常记录。
 
 ## 优化收尾 triage
 

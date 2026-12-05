@@ -5,7 +5,7 @@ import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { WebSocketServer } from 'ws';
-import { BrowserManager, filterStreamTabsMessage, type BrowserExecDeps } from './manager.js';
+import { BrowserManager, filterStreamTabsMessage, type BrowserExecDeps, type TabConflictInfo } from './manager.js';
 import type { BrowserInstall } from './install.js';
 
 const id = (n: number) => n.toString(16).toUpperCase().padStart(32, '0');
@@ -181,7 +181,8 @@ describe('BrowserSession 子代理守护：不依赖面板', () => {
   });
 
   const out = (data: unknown) => JSON.stringify({ success: true, data });
-  function make() {
+  let noSwitch = false;
+  function make(onTabConflict?: (info: TabConflictInfo) => void) {
     const execFile: NonNullable<BrowserExecDeps['execFile']> = (_f, args, _o, cb) => {
       const a = [...args];
       cmds.push(a);
@@ -196,7 +197,7 @@ describe('BrowserSession 子代理守护：不依赖面板', () => {
           : [{ type: 'page', targetId: MAIN, active: false }, { type: 'page', targetId: CHILD, active: true }];
         return cb(null, out({ tabs }));
       }
-      if (rest[0] === 'tab' && rest[1] && rest[1] !== 'list' && session === 'cosyee') mainActive = rest[1];
+      if (rest[0] === 'tab' && rest[1] && rest[1] !== 'list' && session === 'cosyee' && !noSwitch) mainActive = rest[1];
       return cb(null, out({}));
     };
     const m = new BrowserManager({
@@ -204,6 +205,7 @@ describe('BrowserSession 子代理守护：不依赖面板', () => {
       dataDir: () => dir,
       agentHome: dir,
       execDeps: { execFile, readDaemonPid: () => process.pid, sleep: async () => {} },
+      ...(onTabConflict ? { onTabConflict } : {}),
     });
     managers.push(m);
     return m;
@@ -240,6 +242,29 @@ describe('BrowserSession 子代理守护：不依赖面板', () => {
     for (const ws of sockets) ws.send(JSON.stringify({ method: 'Target.targetCreated', params: { targetInfo: { targetId: 'W', type: 'service_worker' } } }));
     await wait(500);
     expect(cmds.length).toBe(n);
+  });
+
+  it('标签页冲突回调：主会话活动页被子会话占用时通知一次（边沿），恢复后再被占用才再通知', async () => {
+    const got: TabConflictInfo[] = [];
+    const m = make((info) => got.push(info));
+    const s = await sess(m);
+    fs.writeFileSync(path.join(dir, 'callers', 'cosyee-c-job1'), '');
+    await s.refreshChildren();
+    expect(got).toEqual([]);
+    noSwitch = true; // 切不回去：冲突持续，不应重复通知
+    mainActive = CHILD;
+    await s.refreshChildren();
+    await s.refreshChildren();
+    expect(got).toHaveLength(1);
+    expect(got[0]).toMatchObject({ session: 'cosyee', owner: 'cosyee-c-job1', caller: 'job1', targetId: CHILD });
+    noSwitch = false;
+    mainActive = MAIN; // 恢复
+    await s.refreshChildren();
+    expect(got).toHaveLength(1);
+    mainActive = CHILD; // 再次被占用
+    await s.refreshChildren();
+    expect(got).toHaveLength(2);
+    noSwitch = false;
   });
 
   it('releaseCaller 能关掉被主会话接管的子代理页', async () => {

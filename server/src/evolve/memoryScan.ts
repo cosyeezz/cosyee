@@ -144,7 +144,7 @@ export function scanMemoryInbox(o: ScanMemoryInboxOptions): void {
     try {
       o.report({
         target: `memory:${repKey}`,
-        kind: 'other',
+        point: 'sys.memory_backlog',
         layer: 'text',
         severe: false,
         title: `记忆收件箱有 ${count} 条未整理`,

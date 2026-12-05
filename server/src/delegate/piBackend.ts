@@ -15,7 +15,7 @@ import type { Json } from '../transcript.js';
 import { browserCallerEnv } from '../browser/caller.js';
 import { piAccountEnv, ensurePiAgentDir, ensurePiCompactionSettings } from '../accounts/pi-env.js';
 import { isPiAuthError } from '../accounts/pi-status.js';
-import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
+import { BackendError, taskIdentityEnv, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
 import { delegateInstructions } from './prompts.js';
 import { PI_NOT_LOGGED_IN, piSpawnSpec, resolvePiInfo, type PiInfo } from './pi.js';
 import { PiEventTranslator } from './piEvents.js';
@@ -474,7 +474,7 @@ export class PiBackend implements DelegateBackend {
     if (known) ensurePiCompactionSettings(account.dir, known);
     let proc: PiRpcProcess;
     try {
-      proc = this.spawnRpc(info, account, o.cwd, args, onEvent, browserCallerEnv(o.taskId));
+      proc = this.spawnRpc(info, account, o.cwd, args, onEvent, { ...taskIdentityEnv(o), ...browserCallerEnv(o.taskId) });
     } catch (e) {
       release();
       throw new BackendError(`无法启动 Pi：${e instanceof Error ? e.message : String(e)}`, resume ? sessionId : undefined, account.id);

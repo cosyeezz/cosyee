@@ -11,11 +11,14 @@ import type {
   Evidence,
   EvolveApplyInput,
   EvolveChange,
+  EvolveGrowthOverview,
   EvolveIssue,
   EvolveListResult,
   EvolveMemoryView,
   EvolveMetrics,
   EvolveReportInput,
+  EvolveSkillRow,
+  IssueAnchor,
   EvolveTarget,
   EvolveTargetSummary,
   EvolveTriageInput,
@@ -32,25 +35,38 @@ import { isErrorReply } from '../delegate/replyCheck.js';
 import { evolveConfig, setOverrideIssueReporter } from '../delegate/texts.js';
 import {
   applyChanges as doApplyChanges,
+  setApprovalHook,
   listChanges as doListChanges,
   listForCli as doListForCli,
   mergeUpstream as doMergeUpstream,
   promote as doPromote,
   readFileInfo,
   recordRegression,
+  skillFilesOf,
+  skillStructureOf,
   recordReplay as doRecordReplay,
   revertChange as doRevertChange,
   updateChangeVerdicts,
 } from './apply.js';
+import { judgeCliEvent, type CliEventInput } from './cliEvents.js';
 import { HELLO_EVENT_KEEP_DAYS, HelloEventStore } from './helloEvents.js';
 import { IssueStore } from './issues.js';
-import { helloWsKeyOf, parseFeedbackSection, parseHelloMismatchSection } from './jobFeedback.js';
+import { anchorFromMonitorCall, resolveAnchor } from './anchor.js';
+import { traceIssue, type IssueTrace } from './trace.js';
+import { cosyeeHome } from '../paths.js';
+import type { TabConflictInfo } from '../browser/manager.js';
+import { helloWsKeyOf } from './helloWsKey.js';
+import { decodeObjectDir, factoryGrowthDir, footerPoints, PointRegistry, readGrowthConfig, userGrowthDir, writeGrowthConfig } from './points.js';
+import { GROWTH_FILES, knowledgeEntries, noteGroups, pointStats } from './growthOverview.js';
+import { getSourceRepo, isSourceRepo } from '../skillAssets.js';
+import { EVOLVE_SKILL_DIRS, evolveFooter, syncUserSkillBlocks } from './skill.js';
 import { scanMemoryInbox } from './memoryScan.js';
 import { buildMemoryView } from './memoryView.js';
+import { ProposalStore } from './proposals.js';
 import { computeMetrics, staleLeafCount, type MetricsWorkspace } from './metrics.js';
 import { Monitor, jobEndAt, type MonitorSignal } from './monitor.js';
 import { listWorkspaces } from './roots.js';
-import { isBuiltinTarget, targetFiles, targetLabel } from './targets.js';
+import { builtinTargets, evaluableExtraTargets, isBuiltinTarget, listUserSkills, targetFiles, targetLabel, userSkillDir, userSkillName } from './targets.js';
 import { pendingUpstream } from './userAssets.js';
 
 export interface EvolveServiceOptions {
@@ -63,6 +79,10 @@ export interface EvolveServiceOptions {
   initialEnabled?: boolean;
   /** 开关切换后的回调（持久化、重渲染内置 skill 插件等） */
   onEnabledChange?: (enabled: boolean) => void;
+  /** 纳入名单或上报点声明变化后的回调（重渲染内置 skill 页脚、同步自装 skill 区块） */
+  onGrowthChange?: () => void;
+  /** 自装 skill 列表（测试注入；缺省读配置目录 skills/） */
+  userSkills?: () => { name: string; dir: string }[];
   /** 会话的工作目录（指标页把会话归到工作区用）；缺省时只按 hello 事件归属会话 */
   findCwd?: (sessionId: string) => Promise<string | null>;
 }
@@ -123,6 +143,11 @@ const MEMORY_SCAN_INTERVAL_MS = 60 * 60_000;
 const METRICS_TTL_MS = 5 * 60_000;
 const DAY_MS = 86_400_000;
 
+/** 委派类系统信号的定位点：父会话 + 任务自有 id（conversationId，与 COSYEE_TASK_ID 一致；取不到时不填 taskId；没有具体调用，toolUseId 缺省） */
+function delegateAnchor(sessionId: string, conversationId?: string): IssueAnchor {
+  return { ...(sessionId ? { sessionId } : {}), ...(conversationId ? { taskId: conversationId } : {}), source: 'delegate' };
+}
+
 function pickCall(c: ToolCallRecord): Pick<ToolCallRecord, 'tool' | 'summary' | 'durationMs' | 'status'> {
   return {
     tool: c.tool,
@@ -130,6 +155,29 @@ function pickCall(c: ToolCallRecord): Pick<ToolCallRecord, 'tool' | 'summary' | 
     ...(c.durationMs !== undefined ? { durationMs: c.durationMs } : {}),
     status: c.status,
   };
+}
+
+/** 上报点问题的标题：exec_issue 用现象；hello.miss 沿用旧 kb_miss 的格式；其余用去重字段值 */
+function pointTitle(id: string, dedupe: string[], f: Record<string, string>): string {
+  if (id === 'exec_issue') return f.what ?? '';
+  if (id === 'hello.miss') return `知识库未命中：${(f.query ?? '').slice(0, 60)}`;
+  return `${id}：${dedupe.map((n) => f[n] ?? '').join(' / ')}`;
+}
+
+/** 上报命令所在目录的工作区根目录（git toplevel，worktree 取 worktree 自己的根）；不是 git 仓库时用目录本身；目录不存在返回 null */
+function workspaceRootOf(cwd: string): string | null {
+  try {
+    if (!fs.statSync(cwd).isDirectory()) return null;
+  } catch {
+    return null;
+  }
+  try {
+    const top = execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd, encoding: 'utf8', timeout: 3000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    if (top) return path.resolve(top);
+  } catch {
+    /* 不是 git 仓库 */
+  }
+  return path.resolve(cwd);
 }
 
 function clipTitlePart(s: string, max = 80): string {
@@ -177,6 +225,7 @@ export class EvolveService {
   private _enabled: boolean;
   private closed = false;
   readonly helloEvents: HelloEventStore;
+  readonly proposals: ProposalStore;
   private metricsCache: { at: number; value: Promise<EvolveMetrics> } | null = null;
   /** cwd → wsKey（helloWsKeyOf 要跑 git，结果缓存） */
   private readonly wsKeyOfCwd = new Map<string, string | null>();
@@ -188,8 +237,18 @@ export class EvolveService {
     this.memoryStateFile = path.join(opts.dataHome, 'evolve', 'memory-state.json');
     this.helloEvents = new HelloEventStore(path.join(opts.dataHome, 'evolve'), this.now);
     this.pruneHelloEvents();
+    this.proposals = new ProposalStore(path.join(opts.dataHome, 'evolve', 'proposals.json'), this.now);
+    setApprovalHook((id, target) => this.proposals.isApproved(id, target));
 
     this.issues = new IssueStore({
+      points: new PointRegistry({ factoryDir: factoryGrowthDir(), userDir: userGrowthDir(opts.dataHome) }),
+      onHit: (h) =>
+        this.helloEvents.appendHit({
+          point: h.point,
+          target: h.target,
+          ...(h.anchor?.sessionId ? { sessionId: h.anchor.sessionId } : {}),
+          ...(h.anchor?.taskId ? { taskId: h.anchor.taskId } : {}),
+        }),
       file: path.join(opts.dataHome, 'evolve', 'issues.json'),
       config: () => evolveConfig().issues,
       now: this.now,
@@ -218,7 +277,7 @@ export class EvolveService {
       if (this.closed || !this._enabled || !isBuiltinTarget(info.target)) return;
       this.issues.report({
         target: info.target,
-        kind: 'invalid_override',
+        point: 'sys.invalid_override',
         severe: true,
         title: info.title,
         source: 'validation',
@@ -255,30 +314,100 @@ export class EvolveService {
     return this._enabled;
   }
 
-  /** 主动上报一条内置对象问题（/api/evolve/report，cosyee-evolve report 脚本用）；带 jobId 时把执行任务的子代理类型补进证据；关闭时直接不记录并返回 null */
+  /** 待审批卡片有变化：复用 evolve 汇总事件让面板刷新 */
+  notifyProposalsChanged(): void {
+    this.opts.broadcast({ t: 'evolve', summary: this.issues.summary() });
+  }
+
+  /** 按问题的定位点拉出原始记录前后片段（cosyee-evolve trace）；问题不存在返回 null */
+  traceIssue(id: string): IssueTrace | null {
+    const issue = this.issues.get(id);
+    if (!issue) return null;
+    return traceIssue(issue, {
+      monitorDir: path.join(this.opts.dataHome, 'monitor'),
+      delegatesDir: path.join(this.opts.dataHome, 'delegates'),
+      traceDir: path.join(cosyeeHome(), 'trace'),
+    });
+  }
+
+  /** 上报点注册表（声明 + 内置点） */
+  get points(): PointRegistry {
+    return this.issues.points;
+  }
+
+  /**
+   * 按上报点声明记录一条问题（/api/evolve/report，cosyee-evolve report / cosyee-hello miss 用）：校验必填与校验器，sys.* 一律拒绝（抛错）；
+   * 带 jobId 时把执行任务的子代理类型补进证据；关闭时校验通过后不记录并返回 null
+   */
   reportIssue(input: EvolveReportInput): EvolveIssue | null {
+    const cwd = typeof input.cwd === 'string' && input.cwd ? input.cwd : undefined;
+    const v = this.points.validate(input.point, input.fields, {
+      targets: () => builtinTargets().map((t) => t.target),
+      isTarget: isBuiltinTarget,
+      workspaceRoot: cwd ? workspaceRootOf(cwd) : null,
+    });
+    if (!v.ok) throw new Error(v.error);
     if (!this._enabled) return null;
+    const f = v.fields;
+    const target = this.pointTarget(v.point.id, v.point.owner, f, cwd);
     const jobAgent = input.jobId ? this.monitor.agentOfJob(input.jobId, input.sessionId || undefined) : undefined;
-    const note = [jobAgent ? `agent=${jobAgent}` : '', input.evidence_note ?? ''].filter(Boolean).join('；');
-    const evidence: Evidence | undefined =
-      note || input.sessionId || input.jobId
-        ? {
-            at: this.now(),
-            sessionId: input.sessionId ?? '',
-            ...(input.jobId ? { jobId: input.jobId } : {}),
-            ...(note ? { note } : {}),
-          }
-        : undefined;
+    const body =
+      v.point.id === 'exec_issue'
+        ? (f.evidence ?? '')
+        : v.point.fields.map((x) => `${x.name}: ${f[x.name] ?? '（无）'}`).join('\n');
+    const note = [jobAgent ? `agent=${jobAgent}` : '', body].filter(Boolean).join('；');
+    const evidence: Evidence = {
+      at: this.now(),
+      sessionId: input.sessionId ?? '',
+      ...(input.jobId ? { jobId: input.jobId } : {}),
+      ...(note ? { note } : {}),
+    };
+    const identity: IssueAnchor = { ...(input.sessionId ? { sessionId: input.sessionId } : {}), ...(input.taskId ? { taskId: input.taskId } : {}) };
+    // 定位点：按会话 + 时间 + 命令原文匹配上报命令所在的工具调用；匹配不到就只留会话 / 任务 id（无定位点）
+    const located = resolveAnchor(
+      { point: v.point.id, fields: f, ...(input.sessionId ? { sessionId: input.sessionId } : {}), ...(input.taskId ? { taskId: input.taskId } : {}) },
+      { running: () => this.monitor.running(), delegatesDir: path.join(this.opts.dataHome, 'delegates'), now: this.now, log: (m) => console.warn(`[evolve] ${m}`) },
+    );
+    const anchor: IssueAnchor | undefined = located ?? (Object.keys(identity).length ? identity : undefined);
     return this.issues.report({
-      target: input.target,
-      kind: input.kind,
-      title: input.title,
-      ...(input.layer !== undefined ? { layer: input.layer } : {}),
-      suggestion: input.suggestion,
-      severe: input.severe,
+      target,
+      point: v.point.id,
+      fields: f,
+      title: pointTitle(v.point.id, v.point.dedupe, f),
       evidence,
+      ...(anchor ? { anchor } : {}),
       source: input.source ?? 'report',
     });
+  }
+
+  /** 上报点的问题归到哪个对象：exec_issue 取 target 字段；hello 的点归到调用所在工作区的 hello:<wsKey>；其余归声明所在对象 */
+  private pointTarget(id: string, owner: string | undefined, fields: Record<string, string>, cwd: string | undefined): string {
+    if (id === 'exec_issue') return fields.target!;
+    if (owner === 'skill:cosyee:hello') {
+      const wsKey = cwd ? this.wsKeyOf(cwd) : null;
+      if (!wsKey) throw new Error('无法确定工作区（缺少 cwd 或目录不存在）');
+      return `hello:${wsKey}`;
+    }
+    if (!owner) throw new Error(`上报点 ${id} 没有归属对象`);
+    return owner;
+  }
+
+  /** hello CLI check 命令发现索引超字数：服务端内部记 sys.index_overflow（hello CLI 不能直接上报 sys.*） */
+  reportIndexOverflow(wsKey: string, items: { rel: string; chars: number }[], limit: number, sessionId?: string): void {
+    if (!this._enabled) return;
+    const target = `hello:${wsKey}`;
+    if (!isBuiltinTarget(target)) return;
+    for (const it of items) {
+      this.issues.report({
+        target,
+        point: 'sys.index_overflow',
+        severe: true,
+        title: `项目知识索引超字数：${it.rel}`,
+        source: 'hello',
+        ...(sessionId ? { anchor: { sessionId } } : {}),
+        evidence: { at: this.now(), sessionId: sessionId ?? '', note: `docs/hello/${it.rel} 当前 ${it.chars} 字，超过上限 ${limit} 字` },
+      });
+    }
   }
 
   /** 记录委派结束后残留的孤儿进程，并在 agent 为内置类型时记一条严重问题；关闭时直接忽略 */
@@ -291,7 +420,8 @@ export class EvolveService {
     const desc = o.procs.map((p) => `${p.pid}: ${p.cmd}`).join('; ');
     this.issues.report({
       target,
-      kind: 'orphan',
+      point: 'sys.orphan',
+      anchor: delegateAnchor(o.sessionId, o.conversationId),
       severe: true,
       title: '委派结束后残留孤儿进程',
       source: 'monitor',
@@ -302,6 +432,59 @@ export class EvolveService {
         note: desc.slice(0, 500),
       },
     });
+  }
+
+  /** 浏览器主会话的活动页被子会话占用（BrowserSession.refreshChildren 已做边沿去重）：记到 browser skill；关闭时忽略 */
+  reportTabConflict(info: TabConflictInfo): void {
+    if (!this._enabled) return;
+    const target = 'skill:cosyee:browser';
+    if (!isBuiltinTarget(target)) return;
+    const note = [
+      info.caller ? `caller=${info.caller}` : '',
+      `owner=${info.owner}`,
+      `tab=${info.targetId}`,
+      info.url ? `url=${info.url}` : '',
+      info.title ? `title=${info.title}` : '',
+    ]
+      .filter(Boolean)
+      .join('；');
+    this.issues.report({
+      target,
+      point: 'sys.tab_conflict',
+      severe: false,
+      title: '浏览器标签页被别的会话占用',
+      source: 'monitor',
+      evidence: { at: info.at, sessionId: '', note: note.slice(0, 500) },
+    });
+  }
+
+  /**
+   * CLI 执行事件（toolkit / offices / video / browser）：服务端判定 429 / 403 / 风控 / 超时 / 慢 / 反复失败并记 sys.*，
+   * anchor 用 {sessionId, taskId}，trace 据此拉出 CLI 执行日志。关闭时忽略；返回记下的上报点数
+   */
+  recordCliEvent(evt: CliEventInput): number {
+    if (!this._enabled) return 0;
+    const target = `skill:cosyee:${evt.skill}`;
+    if (!isBuiltinTarget(target)) return 0;
+    const anchor = evt.sessionId || evt.taskId ? { ...(evt.sessionId ? { sessionId: evt.sessionId } : {}), ...(evt.taskId ? { taskId: evt.taskId } : {}) } : undefined;
+    let n = 0;
+    for (const j of judgeCliEvent(evt)) {
+      try {
+        this.issues.report({
+          target,
+          point: j.point,
+          severe: j.severe,
+          title: j.title,
+          source: 'monitor',
+          ...(anchor ? { anchor } : {}),
+          evidence: { at: evt.at, sessionId: evt.sessionId ?? '', note: j.note },
+        });
+        n++;
+      } catch (e) {
+        console.warn('[evolve] 记录 CLI 执行事件失败:', e instanceof Error ? e.message : e);
+      }
+    }
+    return n;
   }
 
   /** 记录委派子代理上下文过长、单次任务运行过久或长时间无动作的问题；关闭或非内置代理时直接忽略 */
@@ -327,9 +510,10 @@ export class EvolveService {
     const calls = this.monitor.recentCallsFor(info.jobId, 5, info.sessionId || undefined).map(pickCall);
     this.issues.report({
       target,
-      kind: info.kind === 'silent' ? 'stuck' : info.kind,
+      point: `sys.${info.kind === 'silent' ? 'stuck' : info.kind}`,
       layer: 'text',
       severe: false,
+      anchor: delegateAnchor(info.sessionId, info.conversationId),
       title,
       source: 'monitor',
       evidence: {
@@ -344,8 +528,7 @@ export class EvolveService {
 
   /**
    * 委派任务一代运行结束后的交付质量检查（DelegateJobs.onJobResult）：
-   * 只读子代理改了文件记 out_of_scope；非用户中止、非额度 / 鉴权 / 限流的出错记 job_error；
-   * 报告里的「## 问题反馈」每行一条（对象省略归执行的子代理），「## 知识库不符」记到任务所在仓库的 hello 对象。
+   * 只读子代理改了文件记 out_of_scope；正常结束但 0 次工具调用记 empty_job；非用户中止、非额度 / 鉴权 / 限流的出错记 job_error；
    */
   reportJobResult(info: DelegateJobResultInfo & { agent: string }): void {
     if (!this._enabled) return;
@@ -355,53 +538,35 @@ export class EvolveService {
     if (builtinAgent && info.readOnly && info.files.length) {
       this.issues.report({
         target: agentTarget,
-        kind: 'out_of_scope',
+        point: 'sys.out_of_scope',
+        anchor: delegateAnchor(info.sessionId, info.conversationId),
         severe: true,
         title: '只读子代理改了文件',
         source: 'job',
         evidence: evidence(`backend=${info.backend}；改动：${info.files.slice(0, 10).join(', ')}`),
       });
     }
+    if (builtinAgent && info.state === 'done' && info.toolCalls === 0) {
+      this.issues.report({
+        target: agentTarget,
+        point: 'sys.empty_job',
+        severe: false,
+        title: '委派 0 次工具调用即结束',
+        source: 'job',
+        anchor: delegateAnchor(info.sessionId, info.conversationId),
+        evidence: evidence(`backend=${info.backend}；子代理没有调用任何工具就结束`),
+      });
+    }
     if (builtinAgent && info.state === 'error' && info.error && !this.isAccountError(info.backend, info.error)) {
       this.issues.report({
         target: agentTarget,
-        kind: 'job_error',
+        point: 'sys.job_error',
+        anchor: delegateAnchor(info.sessionId, info.conversationId),
         severe: false,
         title: `任务出错: ${clipTitlePart(info.error)}`,
         source: 'job',
         evidence: evidence(`backend=${info.backend}${info.stopBy ? `；stopBy=${info.stopBy}` : ''}；${info.error}`),
       });
-    }
-    const text = info.response || '';
-    for (const item of parseFeedbackSection(text)) {
-      const named = item.target?.trim();
-      const target = named && isBuiltinTarget(named) ? named : agentTarget;
-      if (!isBuiltinTarget(target)) continue;
-      this.issues.report({
-        target,
-        kind: 'other',
-        severe: false,
-        title: clipTitlePart(item.title, 200),
-        source: 'job',
-        evidence: evidence(`由 ${info.agent} 子代理反馈${named && named !== target ? `（原对象 ${named}）` : ''}`),
-      });
-    }
-    const mismatches = parseHelloMismatchSection(text);
-    if (mismatches.length) {
-      const wsKey = helloWsKeyOf(info.cwd);
-      const target = wsKey ? `hello:${wsKey}` : '';
-      if (target && isBuiltinTarget(target)) {
-        for (const m of mismatches) {
-          this.issues.report({
-            target,
-            kind: 'doc_mismatch',
-            severe: false,
-            title: `知识库与代码不符: ${clipTitlePart(m)}`,
-            source: 'job',
-            evidence: evidence(`由 ${info.agent} 子代理在 ${info.cwd} 发现`),
-          });
-        }
-      }
     }
   }
 
@@ -412,16 +577,168 @@ export class EvolveService {
     return kind === 'quota' || kind === 'rate_limit' || kind === 'auth' || kind === 'cancelled';
   }
 
-  listForCli(target?: string): EvolveListResult {
-    return doListForCli(this.issues, target);
+  listForCli(target?: string, point?: string): EvolveListResult {
+    return doListForCli(this.issues, target, point, { growthDir: path.join(path.dirname(this.changesDir), 'growth') });
   }
 
   applyChanges(input: EvolveApplyInput): EvolveChange {
-    return doApplyChanges(input, this.issues, { changesDir: this.changesDir, now: this.now });
+    const change = doApplyChanges(input, this.issues, { changesDir: this.changesDir, now: this.now });
+    // 写了 @growth 声明就重载上报点注册表，并按新声明重渲染页脚
+    if (change.files.some((f) => f.file.startsWith('@growth/'))) {
+      this.points.reload();
+      this.opts.onGrowthChange?.();
+    }
+    return change;
   }
 
   revertChange(changeId: string): EvolveChange {
-    return doRevertChange(changeId, this.issues, { changesDir: this.changesDir, now: this.now });
+    const change = doRevertChange(changeId, this.issues, { changesDir: this.changesDir, now: this.now });
+    if (change.files.some((f) => f.file.startsWith('@growth/'))) {
+      this.points.reload();
+      this.opts.onGrowthChange?.();
+    }
+    return change;
+  }
+
+  // ---- 纳入成长（页脚按上报点声明渲染） ----
+
+  private get userGrowthDir(): string {
+    return userGrowthDir(this.opts.dataHome);
+  }
+
+  /** 当前纳入成长的对象 id（用户层 growth/config.json 整体覆盖出厂名单） */
+  growthIncluded(): string[] {
+    return readGrowthConfig({ factoryDir: factoryGrowthDir(), userDir: this.userGrowthDir }).included;
+  }
+
+  /** 可纳入成长的对象：参与优化的内置 skill 与已装的自装 skill */
+  isGrowthCandidate(target: string): boolean {
+    if (target.startsWith('skill:') && EVOLVE_SKILL_DIRS[target.slice('skill:'.length)]) return true;
+    const name = userSkillName(target);
+    if (name === null) return false;
+    return this.opts.userSkills ? this.opts.userSkills().some((s) => s.name === name) : userSkillDir(name) !== null;
+  }
+
+  /**
+   * 设置某个 skill 是否纳入成长：写用户层名单（整体覆盖出厂名单），随后重渲染页脚并同步自装 skill 区块。
+   * 纳入不可纳入的对象时抛错（已不存在的对象仍可移出名单）；返回新名单
+   */
+  setGrowthIncluded(target: string, included: boolean): string[] {
+    const cur = this.growthIncluded();
+    if (cur.includes(target) === included) return cur;
+    if (included && !this.isGrowthCandidate(target)) throw new Error(`不能纳入成长的对象: ${target}`);
+    const next = included ? [...cur, target] : cur.filter((t) => t !== target);
+    writeGrowthConfig(this.userGrowthDir, next);
+    // 名单变化可能伴随手工改过的 points.json，重载一次再重渲染
+    this.points.reload();
+    this.opts.onGrowthChange?.();
+    return next;
+  }
+
+  /** 面板 Skill 页：内置 skill（含 evolve 自身）在前、自装在后，组内按名字排序；读不到文件时 structure 为 null */
+  listSkillRows(): EvolveSkillRow[] {
+    const included = new Set(this.growthIncluded());
+    const open = new Map<string, number>();
+    for (const i of this.issues.list()) {
+      if (i.status === 'open' || i.status === 'verifying') open.set(i.target, (open.get(i.target) ?? 0) + 1);
+    }
+    const seen = new Set<string>();
+    const rows: EvolveSkillRow[] = [];
+    for (const t of [...builtinTargets(), ...evaluableExtraTargets()]) {
+      const target = t.target;
+      const user = userSkillName(target);
+      if ((user === null && !target.startsWith('skill:cosyee:')) || seen.has(target)) continue;
+      seen.add(target);
+      let structure: EvolveSkillRow['structure'] = null;
+      try {
+        structure = skillStructureOf(target, skillFilesOf(target), this.userGrowthDir);
+      } catch {
+        /* 读不到就留 null */
+      }
+      rows.push({
+        target,
+        name: user ?? target.slice('skill:cosyee:'.length),
+        kind: user === null ? 'builtin' : 'user',
+        included: included.has(target),
+        candidate: this.isGrowthCandidate(target),
+        structure,
+        openIssues: open.get(target) ?? 0,
+      });
+    }
+    return rows.sort((a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === 'builtin' ? -1 : 1));
+  }
+
+  /** 「自成长」页：已纳入对象的上报点 7/30 天统计、CLI 经验库汇总、growth 知识库文件清单 */
+  growthOverview(): EvolveGrowthOverview {
+    // 声明文件可能被手工改过（或应用前才写），读之前重载一次，保证页面与实际一致
+    this.points.reload();
+    const now = this.now();
+    const home = cosyeeHome();
+    const repo = this.opts.sourceRepo?.() ?? getSourceRepo();
+    return {
+      points: pointStats({
+        included: this.growthIncluded(),
+        decls: this.points.list(),
+        issues: this.issues.list(),
+        now,
+        home,
+        helloCounts: (since) => this.helloEvents.countsSince(since),
+      }),
+      notes: noteGroups(home, now),
+      knowledge: knowledgeEntries(factoryGrowthDir(), this.userGrowthDir, decodeObjectDir),
+      sourceMode: this.opts.sourceMode() && !!repo,
+    };
+  }
+
+  /**
+   * 仅源码模式：把用户层 growth/<对象目录>/<文件名> 写成出厂版本 server/src/evolve/growth/<对象目录>/<文件名>，
+   * 随后与 apply 改 @growth 一样重载声明并重渲染页脚。file 形如 skill__cosyee__hello/points.json
+   */
+  promoteGrowth(file: string): void {
+    const m = /^([^/\\]+)\/([^/\\]+)$/.exec(file);
+    if (!m) throw new Error(`growth 文件必须是 <对象目录>/<文件名>: ${file}`);
+    const [, dir, name] = m as unknown as [string, string, string];
+    if (!GROWTH_FILES.includes(name)) throw new Error(`只能回写 ${GROWTH_FILES.join('、')}: ${name}`);
+    if (dir === '.' || dir === '..' || decodeObjectDir(dir) === null) throw new Error(`不是对象目录: ${dir}`);
+    const repo = this.opts.sourceRepo?.() ?? getSourceRepo();
+    if (!this.opts.sourceMode() || !repo || !isSourceRepo(repo)) throw new Error('仅源码模式可回写出厂版本');
+    const src = path.join(this.userGrowthDir, dir, name);
+    let text: string;
+    try {
+      text = fs.readFileSync(src, 'utf8');
+    } catch {
+      throw new Error(`用户目录里没有这个文件: ${file}`);
+    }
+    const dest = path.join(repo, 'server', 'src', 'evolve', 'growth', dir, name);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    if (!fs.existsSync(dest) || fs.readFileSync(dest, 'utf8') !== text) fs.writeFileSync(dest, text, 'utf8');
+    this.points.reload();
+    this.opts.onGrowthChange?.();
+  }
+
+  /** 某 skill（对象 id，如 skill:cosyee:hello）的「上报」页脚；开关关闭、未纳入或没有可渲染的上报点时为 undefined */
+  growthFooter(target: string): string | undefined {
+    if (!this._enabled || !this.growthIncluded().includes(target)) return undefined;
+    return evolveFooter(footerPoints(this.points.list(), target));
+  }
+
+  /** 把「上报」一节写进 / 移出自装 skill 原件末尾的标记区块（纳入状态、开关切换与服务启动时调用）；返回改写过的文件 */
+  syncUserSkillBlocks(): string[] {
+    const record = path.join(this.userGrowthDir, 'blocks.json');
+    let owned: string[] = [];
+    try {
+      const d = JSON.parse(fs.readFileSync(record, 'utf8')) as { files?: unknown };
+      if (Array.isArray(d.files)) owned = d.files.filter((f): f is string => typeof f === 'string');
+    } catch {
+      /* 没有记录：本数据目录还没写过区块 */
+    }
+    const skills = (this.opts.userSkills ?? listUserSkills)();
+    const r = syncUserSkillBlocks(skills, (name) => this.growthFooter(`skill:user:${name}`), owned);
+    if (JSON.stringify(r.owned) !== JSON.stringify([...owned].sort())) {
+      fs.mkdirSync(this.userGrowthDir, { recursive: true });
+      fs.writeFileSync(record, `${JSON.stringify({ files: r.owned }, null, 2)}\n`, 'utf8');
+    }
+    return r.changed;
   }
 
   resolveWithCommit(ids: readonly string[], commit: string): EvolveIssue[] {
@@ -477,6 +794,7 @@ export class EvolveService {
   close(): Promise<void> {
     this.closed = true;
     setOverrideIssueReporter(null);
+    setApprovalHook(null);
     this.monitor.stopTimer();
     this.stopMemoryScan();
     return this.issues.flush();
@@ -639,7 +957,8 @@ export class EvolveService {
         const title = detail ? `${prefix} (${call.tool}): ${detail}` : `${prefix}: ${call.tool}`;
         this.issues.report({
           target,
-          kind: severe ? 'stuck' : 'slow_call',
+          point: severe ? 'sys.stuck' : 'sys.slow_call',
+          anchor: anchorFromMonitorCall(call),
           severe,
           title,
           source: 'monitor',
@@ -661,7 +980,8 @@ export class EvolveService {
         const detail = clipTitlePart(call.summary);
         this.issues.report({
           target,
-          kind: 'timeout',
+          point: 'sys.timeout',
+          anchor: anchorFromMonitorCall(call),
           severe: false,
           title: detail ? `调用超时 (${call.tool}): ${detail}` : `调用超时: ${call.tool}`,
           source: 'monitor',
@@ -683,7 +1003,8 @@ export class EvolveService {
         const detail = clipTitlePart(ref.summary);
         this.issues.report({
           target,
-          kind: 'repeat_cmd',
+          point: 'sys.repeat_cmd',
+          anchor: anchorFromMonitorCall(ref),
           severe: false,
           source: 'monitor',
           title: detail ? `重复执行命令 (${ref.tool}): ${detail}` : `重复调用工具: ${ref.tool}`,
@@ -705,7 +1026,8 @@ export class EvolveService {
         const errPart = clipTitlePart(ref.error ?? ref.summary);
         this.issues.report({
           target,
-          kind: 'retry_loop',
+          point: 'sys.retry_loop',
+          anchor: anchorFromMonitorCall(ref),
           severe: s.calls.length >= 3,
           source: 'monitor',
           title: errPart ? `同类错误反复重试 (${ref.tool}): ${errPart}` : `反复失败重试: ${ref.tool}`,
@@ -724,7 +1046,8 @@ export class EvolveService {
         const agentTarget = s.prevAgent ? `agent:${s.prevAgent}` : '';
         this.issues.report({
           target: agentTarget && isBuiltinTarget(agentTarget) ? agentTarget : 'delegate:guidance',
-          kind: 'redelegated',
+          point: 'sys.redelegated',
+          anchor: delegateAnchor(s.sessionId, s.conversationId),
           severe: false,
           title: '短时间内重复委派相似任务',
           source: 'monitor',

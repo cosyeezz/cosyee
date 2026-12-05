@@ -142,7 +142,8 @@ function readBuiltinSkill(name: string, pluginDir: string, cwd: string): Mention
   const dir = path.resolve(pluginDir, 'skills', short);
   try {
     const text = fs.readFileSync(path.join(dir, 'SKILL.md'), 'utf8');
-    let body = stripEvolveFooter(splitFrontmatter(text).body);
+    // 只去旧版通用「问题记录」页脚；纳入成长的「上报」页脚保留（只读子代理也要按它上报）
+    let body = stripEvolveFooter(splitFrontmatter(text).body, { legacyOnly: true });
     if (cwd) {
       body = expandBangLines(body, { cwd, allow: helloAllowRegex(pluginDir) });
     }

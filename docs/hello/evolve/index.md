@@ -1,3 +1,8 @@
 - 问题去向：问题状态流转、观察中与自动重开、优化收尾 triage、「解决 bug」只认代码层 → issues.md
 - 记忆：记忆目录发现、未整理判定、面板「记忆」页与「整理记忆」入口 → memory.md
 - 指标：hello 查询事件、面板「指标」页（知识库使用率 / 叶子准确率 / 子代理任务指标） → metrics.md
+- 面板：6 个一级页签、待审批 / Skill / 自成长页、词级 diff、dev 预览参数 → panel.md
+- 结构规范：spec.json、skill 软上限与 overLimits、自装 skill 评估与审批、@growth 写入 → structure.md
+- 待审批：propose 卡片、面板 decide、结论发回会话与 apply 审批钩子 → proposals.md
+- 纳入成长与页脚：growth 名单、「## 上报」页脚按上报点渲染、自装 skill 区块 → growth.md
+- CLI 信封：{ok,error,next,notes,learn} 统一输出、冷却拦截、执行日志 trace/、经验 notes/、/api/evolve/cli-event 服务端判 sys.* → cli-envelope.md

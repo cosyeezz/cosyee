@@ -86,7 +86,7 @@ describe('scanMemoryInbox', () => {
     expect(reports).toHaveLength(1);
     expect(reports[0]).toMatchObject({
       target: `memory:${encodeCwd(ws)}`,
-      kind: 'other',
+      point: 'sys.memory_backlog',
       layer: 'text',
       severe: false,
       title: '记忆收件箱有 1 条未整理',
@@ -288,7 +288,7 @@ describe('scanMemoryInbox', () => {
       expect(list).toHaveLength(1);
       expect(list[0]).toMatchObject({
         target: `memory:${encodeCwd(ws)}`,
-        kind: 'other',
+        point: 'sys.memory_backlog',
         layer: 'text',
         severe: false,
         title: '记忆收件箱有 1 条未整理',

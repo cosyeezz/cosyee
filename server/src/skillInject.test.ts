@@ -63,12 +63,20 @@ describe('resolveDelegateSkills', () => {
     for (const s of r.skills) expect(path.isAbsolute(s.dir)).toBe(true);
   });
 
-  it('内置 skill 去掉末尾的问题记录段落，不再被当成依赖 cosyee MCP；中间同名标题的正文保留', () => {
+  it('内置 skill 去掉末尾旧版问题记录段落，不再被当成依赖 cosyee MCP；中间同名标题的正文保留；纳入成长的「上报」页脚保留', () => {
     const body = '# T\n\n正文\n\n## 问题记录\n\n这是正文自己的一节，没有上报工具。\n\n## 其它\n\n尾\n';
-    writeFile(path.join(pluginDir, 'skills', 'ui-design', 'SKILL.md'), `${md(body)}\n${evolveFooter('ui-design', '/data/bin/cosyee-evolve')}\n`);
+    const legacy =
+      '## 问题记录\n\n执行中遇到问题时，运行 `\'/data/bin/cosyee-evolve\' report --target "skill:cosyee:ui-design" --kind other --title "<一句话>"` 记录，不要直接修改技能文件。';
+    writeFile(path.join(pluginDir, 'skills', 'ui-design', 'SKILL.md'), `${md(body)}\n${legacy}\n`);
     const r = resolveDelegateSkills(['cosyee:ui-design'], { configDir, cwd, pluginDir });
     expect(r.skills[0]!.body.trim()).toBe(body.trim());
     expect(missingMcp(r.skills, new Set())).toEqual([]);
+
+    const growth = evolveFooter([{ footer: '情况 A：运行 `/data/bin/cosyee-hello miss`。' }])!;
+    writeFile(path.join(pluginDir, 'skills', 'ui-design', 'SKILL.md'), `${md(body)}\n${growth}\n`);
+    const r2 = resolveDelegateSkills(['cosyee:ui-design'], { configDir, cwd, pluginDir });
+    expect(r2.skills[0]!.body).toContain(`尾\n`);
+    expect(r2.skills[0]!.body.trim().endsWith(growth)).toBe(true);
   });
 
   it('未知名字（含路径穿越、不带前缀的内置短名）进 unknown', () => {

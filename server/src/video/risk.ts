@@ -19,6 +19,15 @@ const XHS_RISK_RE = /(?:"code"\s*:\s*-?(?:300017|300031)\b|\b(?:300017|300031)\b
 const DOUYIN_RISK_RE = /(?:验证码中间页|"status_code"\s*:\s*(?:2151|2154|2483|10000)\b|"status_msg"\s*:\s*"[^"]*(?:验证|频繁|异常|限制))/;
 const BILI_RISK_RE = /(?:"code"\s*:\s*(?:-352|-412|-799)\b|风控校验失败|请求过于频繁)/;
 
+/** 供 CLI 信封的本地风控分类复用同一批正则（见 cliEnvelope.ts） */
+export const RISK_PATTERNS = {
+  captchaBody: RISK_BODY_CAPTCHA_RE,
+  ytBot: YT_BOT_RE,
+  xhs: XHS_RISK_RE,
+  douyin: DOUYIN_RISK_RE,
+  bili: BILI_RISK_RE,
+} as const;
+
 /**
  * URL 只看域名和路径：抖音正常接口的查询参数里就带 `verifyFp=verify_xxx`，
  * 对整条 URL 匹配会把普通请求误判成验证码页

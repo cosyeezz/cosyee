@@ -4,23 +4,26 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { BrowserInstall } from '../browser/install.js';
-import { ensureBrowserPlugin } from '../browser/skill.js';
-import { ensureShipPlugin } from '../ship/skill.js';
-import { ensureTwoFaPlugin } from '../twofa/skill.js';
+import { ensureHelloPlugin, helloWrapperPath } from '../hello/skill.js';
 import { ensureVideoPlugin } from '../video/skill.js';
 import {
   ensureEvolvePlugin,
   EVOLVE_FULL_SKILL,
   EVOLVE_SKILL_DIRS,
   EVOLVE_SKILL_NAME,
+  applyGrowthBlock,
   evolveFooter,
   evolveSkillMarkdown,
   evolveWrapperScript,
+  GROWTH_BLOCK_BEGIN,
+  GROWTH_BLOCK_END,
   LEGACY_EVOLVE_FULL_SKILL,
   LEGACY_EVOLVE_SKILL_NAME,
+  stripEvolveFooter,
+  syncUserSkillBlocks,
   watchSkillAssets,
 } from './skill.js';
+import { factoryGrowthDir, footerPoints, PointRegistry, type PointDecl } from './points.js';
 
 let dir: string;
 beforeEach(() => {
@@ -92,6 +95,14 @@ describe('cosyee:evolve 插件', () => {
     expect(md).toContain(wrapperPath.replace(/\\/g, '/'));
     // evolve skill 本身不追加问题记录页脚
     expect(md).not.toContain('## 问题记录');
+    // 第 11 部分：新机制正文
+    expect(md).toContain('report --point');
+    expect(md).toContain('## 十、上报点定制');
+    expect(md).toContain('## 十一、结构评估');
+    expect(md).toContain('structure:');
+    expect(md).toContain('@growth/<对象 id>/points.json');
+    expect(md).not.toContain('{{W}}');
+    expect(md).not.toContain('--kind');
 
     const wrapperText = fs.readFileSync(wrapperPath, 'utf8');
     expect(wrapperText).toContain('#!/bin/sh');
@@ -120,45 +131,140 @@ describe('cosyee:evolve 插件', () => {
     const md = stripAllowed(evolveSkillMarkdown('/data/bin/cosyee-evolve'));
     expect(md).not.toMatch(forbidden);
 
-    const footer = stripAllowed(evolveFooter('cosyee:video', '/data/bin/cosyee-evolve'));
+    const footer = stripAllowed(evolveFooter(footerPoints(new PointRegistry({ factoryDir: factoryGrowthDir() }).list(), 'skill:cosyee:hello'))!);
     expect(footer).not.toMatch(forbidden);
   });
 
-  it('evolveFooter 为记录型页脚，且四个内置 skill 的 ensure* 支持按需追加与移除', () => {
-    const pluginDir = path.join(dir, 'plugin');
-    const fakeInstall = {
-      binPath: () => null,
-      skillsDir: () => path.join(dir, 'ab-skills'),
-    } as unknown as BrowserInstall;
-
-    ensureBrowserPlugin({
-      pluginDir,
-      dataDir: path.join(dir, 'browser'),
-      install: fakeInstall,
-      evolveFooter: evolveFooter('cosyee:browser', '/data/bin/cosyee-evolve'),
+  it('evolveFooter 按上报点声明渲染：标题 + 固定句 + 每点一条；footer 为空、sys / 内置点不渲染，没有可渲染点时为 undefined', () => {
+    const decl = (id: string, footer: string, extra: Partial<PointDecl> = {}): PointDecl => ({
+      id,
+      trigger: 't',
+      fields: [],
+      dedupe: ['title'],
+      footer,
+      owner: 'skill:cosyee:video',
+      ...extra,
     });
-    ensureVideoPlugin({ pluginDir, evolveFooter: evolveFooter('cosyee:video', '/data/bin/cosyee-evolve') });
-    ensureShipPlugin({ pluginDir, evolveFooter: evolveFooter('cosyee:ship', '/data/bin/cosyee-evolve') });
-    ensureTwoFaPlugin({ pluginDir, evolveFooter: evolveFooter('cosyee:2fa', '/data/bin/cosyee-evolve') });
+    const points = [
+      decl('video.a', '情况 A：运行 `{{W}} a`。'),
+      decl('video.empty', '   '),
+      decl('video.other', '别人的点', { owner: 'skill:cosyee:browser' }),
+      decl('sys.slow_call', '系统点', { sys: true, builtin: true, owner: undefined }),
+      decl('video.b', '情况 B'),
+    ];
+    expect(evolveFooter(footerPoints(points, 'skill:cosyee:video'))).toBe(
+      [
+        '## 上报',
+        '',
+        '下列情况发生时运行对应命令上报一次。上报不算修改文件，只读任务也要执行；没发生就不报。',
+        '',
+        '- 情况 A：运行 `{{W}} a`。',
+        '- 情况 B',
+      ].join('\n'),
+    );
+    expect(evolveFooter(footerPoints(points, 'skill:cosyee:ship'))).toBeUndefined();
+    expect(evolveFooter([decl('video.empty', '')])).toBeUndefined();
 
-    for (const name of ['browser', 'video', 'ship', '2fa']) {
-      const md = fs.readFileSync(path.join(pluginDir, 'skills', name, 'SKILL.md'), 'utf8');
-      expect(md).toContain('## 问题记录');
-      expect(md).toContain(`'/data/bin/cosyee-evolve' report --target "skill:cosyee:${name}"`);
-      expect(md).not.toContain('mcp__cosyee__report_issue');
-      expect(md).toContain('不要直接修改技能文件');
-    }
+    // 出厂 hello.miss 声明逐字渲染
+    const hello = evolveFooter(footerPoints(new PointRegistry({ factoryDir: factoryGrowthDir() }).list(), 'skill:cosyee:hello'))!;
+    expect(hello).toContain(
+      '- 按读取流程查完 3 轮仍没找到相关记录：照常完成任务后运行 `{{W}} miss --query "<问题摘要>" --walked "<查过的领域/叶子>" --found "<实际定位到的文件，相对仓库根目录，逗号分隔>"`。`--found` 填不存在的路径会被拒绝。',
+    );
+  });
 
-    // 关闭参与（不传 footer）重渲染后问题记录段消失
-    ensureBrowserPlugin({ pluginDir, dataDir: path.join(dir, 'browser'), install: fakeInstall });
+  it('页脚里的 {{W}} 换成该 skill 自己的包装脚本；不传页脚重渲染后页脚消失，重复渲染不变', () => {
+    const pluginDir = path.join(dir, 'plugin');
+    const footer = evolveFooter([{ footer: '情况：运行 `{{W}} miss --query "<q>"`。' }]);
+    ensureHelloPlugin({ pluginDir, assetsRoot: null, agentApiFile: null, evolveFooter: footer });
+    ensureVideoPlugin({ pluginDir, evolveFooter: footer });
+    const helloMd = path.join(pluginDir, 'skills', 'hello', 'SKILL.md');
+    const videoMd = path.join(pluginDir, 'skills', 'video', 'SKILL.md');
+    const helloW = helloWrapperPath(pluginDir).replace(/\\/g, '/');
+    const h1 = fs.readFileSync(helloMd, 'utf8');
+    expect(h1).toContain(`## 上报\n\n下列情况发生时运行对应命令上报一次。`);
+    expect(h1).toContain(`- 情况：运行 \`${helloW} miss --query "<q>"\`。`);
+    expect(h1).not.toContain('{{W}}');
+    expect(h1).not.toContain('## 问题记录');
+    const v1 = fs.readFileSync(videoMd, 'utf8');
+    expect(v1).toMatch(/- 情况：运行 `'[^']*\/bin\/cosyee-video' miss/);
+
+    ensureHelloPlugin({ pluginDir, assetsRoot: null, agentApiFile: null, evolveFooter: footer });
+    expect(fs.readFileSync(helloMd, 'utf8')).toBe(h1);
+
+    ensureHelloPlugin({ pluginDir, assetsRoot: null, agentApiFile: null });
     ensureVideoPlugin({ pluginDir });
-    ensureShipPlugin({ pluginDir });
-    ensureTwoFaPlugin({ pluginDir });
+    expect(fs.readFileSync(helloMd, 'utf8')).not.toContain('## 上报');
+    expect(fs.readFileSync(videoMd, 'utf8')).not.toContain('## 上报');
+    expect(stripEvolveFooter(h1.replace(/^---[\s\S]*?---\n/, ''))).toBe(fs.readFileSync(helloMd, 'utf8').replace(/^---[\s\S]*?---\n/, ''));
+  });
 
-    for (const name of ['browser', 'video', 'ship', '2fa']) {
-      const md = fs.readFileSync(path.join(pluginDir, 'skills', name, 'SKILL.md'), 'utf8');
-      expect(md).not.toContain('## 问题记录');
-    }
+  it('stripEvolveFooter 剥离新「上报」与旧「问题记录」页脚，幂等；正文里的同名章节保留；legacyOnly 只剥旧版', () => {
+    const body = '# T\n\n正文\n\n## 上报\n\n这是正文自己的一节。\n\n## 其它\n\n尾\n';
+    const growth = evolveFooter([{ footer: '情况 A' }])!;
+    const legacy =
+      '## 问题记录\n\n执行中遇到问题时，运行 `\'/d/bin/cosyee-evolve\' report --target "skill:cosyee:x" --kind other --title "<一句话>"` 记录，不要直接修改技能文件。';
+    const withGrowth = `${body}\n${growth}\n`;
+    expect(stripEvolveFooter(withGrowth)).toBe(body);
+    expect(stripEvolveFooter(stripEvolveFooter(withGrowth))).toBe(body);
+    expect(stripEvolveFooter(`${body}\n${legacy}\n`)).toBe(body);
+    // 旧页脚后又追加了新页脚（升级前后各渲染一次）也能一并去掉
+    expect(stripEvolveFooter(`${body}\n${legacy}\n\n${growth}\n`)).toBe(body);
+    // 正文自己以「## 上报」结尾但不是页脚：不动
+    const own = '# T\n\n## 上报\n\n正文自己的说明。\n';
+    expect(stripEvolveFooter(own)).toBe(own);
+    expect(stripEvolveFooter(withGrowth, { legacyOnly: true })).toBe(withGrowth);
+    expect(stripEvolveFooter(`${body}\n${legacy}\n`, { legacyOnly: true })).toBe(body);
+  });
+
+  it('applyGrowthBlock 在自装 skill 末尾写入 / 替换 / 移除标记区块，只动区块本身', () => {
+    const orig = '---\nname: mine\n---\n\n# Mine\n\n正文\n';
+    const s1 = evolveFooter([{ footer: '情况 A' }])!;
+    const s2 = evolveFooter([{ footer: '情况 B' }])!;
+    const added = applyGrowthBlock(orig, s1);
+    expect(added).toBe(`${orig}\n${GROWTH_BLOCK_BEGIN}\n${s1}\n${GROWTH_BLOCK_END}\n`);
+    expect(applyGrowthBlock(added, s1)).toBe(added);
+    const replaced = applyGrowthBlock(added, s2);
+    expect(replaced).toBe(`${orig}\n${GROWTH_BLOCK_BEGIN}\n${s2}\n${GROWTH_BLOCK_END}\n`);
+    expect(applyGrowthBlock(replaced, null)).toBe(orig);
+    expect(applyGrowthBlock(orig, null)).toBe(orig);
+    // 用户在区块后面又加了内容：替换与移除都保留它
+    const tailed = `${added}\n## 用户后加\n\n尾\n`;
+    expect(applyGrowthBlock(tailed, s2)).toBe(`${orig}\n${GROWTH_BLOCK_BEGIN}\n${s2}\n${GROWTH_BLOCK_END}\n\n## 用户后加\n\n尾\n`);
+    expect(applyGrowthBlock(tailed, undefined)).toBe(`${orig}\n## 用户后加\n\n尾\n`);
+    // CRLF 原件保持 CRLF
+    const crlf = orig.replace(/\n/g, '\r\n');
+    const addedCrlf = applyGrowthBlock(crlf, s1);
+    expect(addedCrlf).not.toMatch(/[^\r]\n/);
+    expect(applyGrowthBlock(addedCrlf, null)).toBe(crlf);
+  });
+
+  it('syncUserSkillBlocks 只给要纳入的写区块，只移除本数据目录写过的区块', () => {
+    const mk = (name: string, text: string) => {
+      const d = path.join(dir, 'skills', name);
+      fs.mkdirSync(d, { recursive: true });
+      fs.writeFileSync(path.join(d, 'SKILL.md'), text);
+      return { name, dir: d, file: path.join(d, 'SKILL.md') };
+    };
+    const a = mk('a', '# A\n');
+    const b = mk('b', '# B\n');
+    const foreign = mk('c', applyGrowthBlock('# C\n', '别的实例写的'));
+    const skills = [a, b, foreign];
+    const sec = evolveFooter([{ footer: '情况 A' }])!;
+
+    let r = syncUserSkillBlocks(skills, (n) => (n === 'a' ? sec : undefined), []);
+    expect(r.changed).toEqual([a.file]);
+    expect(r.owned).toEqual([a.file]);
+    expect(fs.readFileSync(a.file, 'utf8')).toContain(GROWTH_BLOCK_BEGIN);
+    expect(fs.readFileSync(b.file, 'utf8')).toBe('# B\n');
+    // 再同步一次不写盘
+    r = syncUserSkillBlocks(skills, (n) => (n === 'a' ? sec : undefined), r.owned);
+    expect(r.changed).toEqual([]);
+    // 取消纳入：移除 a 的区块；c 的区块不是本数据目录写的，不动
+    r = syncUserSkillBlocks(skills, () => undefined, r.owned);
+    expect(r.changed).toEqual([a.file]);
+    expect(r.owned).toEqual([]);
+    expect(fs.readFileSync(a.file, 'utf8')).toBe('# A\n');
+    expect(fs.readFileSync(foreign.file, 'utf8')).toContain('别的实例写的');
   });
 
   it('渲染出的 cosyee-evolve.mjs 语法正确、--help 可执行，且 list / apply / revert / resolve / merge 正确调接口', async () => {
@@ -280,8 +386,12 @@ describe('cosyee:evolve 插件', () => {
           return;
         }
         if (req.url === '/api/evolve/report') {
-          const b = body as { target: string; kind: string; severe?: boolean };
-          res.end(JSON.stringify({ issue: { id: 'iss_r', target: b.target, kind: b.kind, count: 1, severe: !!b.severe } }));
+          const b = body as { point: string; fields: { target?: string } };
+          res.end(JSON.stringify({ issue: { id: 'iss_r', target: b.fields?.target ?? 'x', point: b.point, count: 1, severe: false } }));
+          return;
+        }
+        if (req.url === '/api/evolve/points') {
+          res.end(JSON.stringify({ points: [{ id: 'exec_issue' }, { id: 'hello.miss' }] }));
           return;
         }
         if (req.url === '/api/evolve/triage') {
@@ -445,10 +555,10 @@ describe('cosyee:evolve 插件', () => {
       expect(triEmpty.status).toBe(2);
 
       // report：参数映射到 /api/evolve/report 的字段，带上 COSYEE_SESSION_ID
-      Object.assign(env, { COSYEE_SESSION_ID: 'sess-r' });
+      Object.assign(env, { COSYEE_SESSION_ID: 'sess-r', COSYEE_TASK_ID: 'task-r' });
       const rep = await runCli([
-        'report', '--target', 'skill:cosyee:hello', '--kind', 'doc_mismatch', '--title', '步骤与实际不符',
-        '--evidence=跑了 hello find', '--job', 'job_1', '--severe',
+        'report', '--point', 'exec_issue', '--target', 'skill:cosyee:hello', '--what', '步骤与实际不符',
+        '--evidence=跑了 hello find', '--job', 'job_1',
       ]);
       expect(rep.status).toBe(0);
       expect(rep.stdout).toContain('已记录问题 iss_r');
@@ -456,17 +566,25 @@ describe('cosyee:evolve 插件', () => {
         method: 'POST',
         url: '/api/evolve/report',
         body: {
-          target: 'skill:cosyee:hello',
-          kind: 'doc_mismatch',
-          title: '步骤与实际不符',
-          evidence_note: '跑了 hello find',
+          point: 'exec_issue',
+          fields: { target: 'skill:cosyee:hello', what: '步骤与实际不符', evidence: '跑了 hello find' },
           jobId: 'job_1',
-          severe: true,
           sessionId: 'sess-r',
+          taskId: 'task-r',
+          cwd: process.cwd(),
         },
       });
-      expect((await runCli(['report', '--target', 'agent:research'])).status).toBe(2);
-      expect((await runCli(['report', '--target', 'agent:research', '--kind', 'other', '--title', 't', '--bogus', 'x'])).status).toBe(2);
+      // 缺 --point：用法错误并列出可选点；旧 --kind：直接拒绝并提示声明制
+      const noPoint = await runCli(['report', '--target', 'agent:research']);
+      expect(noPoint.status).toBe(2);
+      expect(noPoint.stderr).toContain('exec_issue');
+      const nBefore = received.length;
+      const oldKind = await runCli(['report', '--target', 'agent:research', '--kind', 'other', '--title', 't']);
+      expect(oldKind.status).not.toBe(0);
+      expect(oldKind.stderr).toContain('上报点已改为声明制');
+      expect(oldKind.stderr).toContain('--point');
+      expect(oldKind.stderr).toContain('hello.miss');
+      expect(received.filter((r) => r.url === '/api/evolve/report')).toHaveLength(received.slice(0, nBefore).filter((r) => r.url === '/api/evolve/report').length);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

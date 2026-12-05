@@ -16,6 +16,7 @@ import {
   guidanceTemplate,
   type OverrideIssueInfo,
   progressTemplate,
+  execIssueText,
   renderGuidance,
   roleText,
   setOverrideIssueReporter,
@@ -117,58 +118,70 @@ function legacyDelegatePrompt(enabled: ReadonlySet<string>): string {
 }
 
 const CLI = '/data/bin/cosyee-evolve';
-const ADDED_SENTENCE = `When a delegate's result fails verification, or a built-in skill's instructions do not match what actually happens, record it by running ${CLI} report --target <target> --kind <verify_mismatch|doc_mismatch|other> --title "<one line>"; a delegate's bad result goes to target agent:<the agent type that ran it>.`;
 
 describe('委派指引', () => {
   const names = ['research', 'verify', 'implement'];
   const subsets = Array.from({ length: 8 }, (_, m) => new Set(names.filter((_, i) => m & (1 << i))));
 
-  it('八种启用组合都与改动前逐字一致，有上报脚本时附带记录问题那一句，关闭或没有脚本时不含该句', () => {
+  it('八种启用组合都与改动前逐字一致，不含问题上报句；工作区 CRLF 也一样', () => {
     const tpl = FACTORY_TEXTS['prompts/guidance.md']!;
+    expect(tpl).not.toContain('report-issue');
+    expect(tpl).not.toContain('REPORT_ISSUE');
     for (const s of subsets) {
-      const expected = `${legacyDelegatePrompt(s)} ${ADDED_SENTENCE}`;
-      expect(renderGuidance(tpl, s, { evolveCli: CLI })).toBe(expected);
-      expect(renderGuidance(tpl, s, { reportIssue: true, evolveCli: CLI })).toBe(expected);
-      // 工作区里可能是 CRLF
-      expect(renderGuidance(tpl.replaceAll('\n', '\r\n'), s, { evolveCli: CLI })).toBe(expected);
-
-      // 自我优化关闭、或还没有上报脚本时：不含提示句，与旧版逐字一致
-      const withoutReport = legacyDelegatePrompt(s);
-      expect(delegatePrompt(s, undefined, { reportIssue: false })).toBe(withoutReport);
-      expect(renderGuidance(tpl, s, { reportIssue: false, evolveCli: CLI })).toBe(withoutReport);
-      expect(renderGuidance(tpl, s)).toBe(withoutReport);
-      expect(withoutReport).not.toContain(' report --target');
+      const expected = legacyDelegatePrompt(s);
+      expect(renderGuidance(tpl, s)).toBe(expected);
+      expect(renderGuidance(tpl.replaceAll('\n', '\r\n'), s)).toBe(expected);
+      expect(expected).not.toContain(' report --');
     }
-    // 路径含空格时按 shell 单词加引号
-    expect(renderGuidance(tpl, new Set(names), { evolveCli: '/a b/cosyee-evolve' })).toContain("'/a b/cosyee-evolve' report --target");
     expect(issues).toEqual([]);
   });
 
-  it('旧版覆盖文件的 report-issue 分节仍指向已移除的上报工具时，换成出厂文本且不上报', () => {
+  it('旧版覆盖文件里的 report-issue 分节与 {{REPORT_ISSUE}} 占位符被忽略，不让覆盖失效', () => {
     const old = readFactory('prompts/guidance.md')
-      .replace(/(<!-- section: report-issue -->\n)[^\n]+/, '$1Record it with mcp__cosyee__report_issue.')
-      .replace('You keep all final judgments.', 'You make the final call.');
-    expect(old).not.toContain('{{EVOLVE_CLI}}');
+      .replace('You keep all final judgments.', 'You make the final call.\n{{REPORT_ISSUE}}')
+      .replace(/(<!-- section: ui-work -->)/, '<!-- section: report-issue -->\nRecord it with {{EVOLVE_CLI}} report.\n$1');
     write('prompts/guidance.md', old);
-    const rendered = renderGuidance(guidanceTemplate(), new Set(names), { evolveCli: CLI });
+    const rendered = renderGuidance(guidanceTemplate(), new Set(names));
     expect(issues).toEqual([]);
     expect(rendered).toContain('You make the final call.');
-    expect(rendered).toContain(`${CLI} report --target`);
-    expect(rendered).not.toContain('report_issue');
+    expect(rendered).not.toContain('report');
+    expect(rendered).not.toContain('{{');
+  });
+
+  it('execIssueText：子代理与主会话各一版，带包装脚本路径（含空格时加引号）', () => {
+    const sub = execIssueText('sub', CLI);
+    expect(sub.startsWith('## 问题上报\n')).toBe(true);
+    expect(sub).toContain(`${CLI} report --point exec_issue --target <对象> --what "<现象>" --evidence "<命令与输出，或规则原文与出处>"`);
+    expect(sub).toContain('对象填 skill:cosyee:<名>、tool:<工具名> 或 agent:<你的代理类型>；填错会返回可选列表。');
+    expect(sub).not.toContain('delegate:guidance');
+    const main = execIssueText('main', '/a b/cosyee-evolve');
+    expect(main).toContain("'/a b/cosyee-evolve' report --point exec_issue");
+    expect(main).toContain('delegate:guidance，或 agent:<代理类型>（委派结果核验不通过时用它）');
+  });
+
+  it('agentSystemPrompt：开关开启（传脚本路径）时末尾追加问题上报段，否则不追加；系统说明不再含「问题反馈」', () => {
+    const research = BUILTIN_AGENTS.find((a) => a.name === 'research')!;
+    const off = agentSystemPrompt(research);
+    expect(off).not.toContain('问题反馈');
+    expect(off).not.toContain('问题上报');
+    const on = agentSystemPrompt(research, CLI);
+    expect(on).toBe(`${off}\n\n${execIssueText('sub', CLI)}`);
+    expect(agentSystemPrompt(research, null)).toBe(off);
+    expect(FACTORY_TEXTS['prompts/system-notes.md']).not.toContain('问题反馈');
   });
 
   it('ui-work 始终输出且单行；ui-review 开启时拼在其后', () => {
     const tpl = FACTORY_TEXTS['prompts/guidance.md']!;
 
-    const coreWithReview = renderGuidance(tpl, new Set(['research', 'verify', 'implement', 'ui-review']), { reportIssue: false });
+    const coreWithReview = renderGuidance(tpl, new Set(['research', 'verify', 'implement', 'ui-review']));
     expect(coreWithReview).toBe(legacyDelegatePrompt(new Set(['research', 'verify', 'implement', 'ui-review'])));
     expect(coreWithReview).not.toMatch(/[\r\n]/);
 
-    const onlyUiReview = renderGuidance(tpl, new Set(['ui-review']), { reportIssue: false });
+    const onlyUiReview = renderGuidance(tpl, new Set(['ui-review']));
     expect(onlyUiReview).toBe(legacyDelegatePrompt(new Set(['ui-review'])));
     expect(onlyUiReview).not.toMatch(/[\r\n]/);
 
-    const coreOnly = renderGuidance(tpl, new Set(['research', 'verify', 'implement']), { reportIssue: false });
+    const coreOnly = renderGuidance(tpl, new Set(['research', 'verify', 'implement']));
     expect(coreOnly).toContain(UI_WORK_SENTENCE);
     expect(coreOnly).not.toContain(UI_REVIEW_SENTENCE);
     expect(issues).toEqual([]);
@@ -234,10 +247,8 @@ describe('委派指引', () => {
 
     for (const bad of [
       readFactory('prompts/guidance.md').replace('{{ROUTING}}', ''),
-      readFactory('prompts/guidance.md').replace('{{REPORT_ISSUE}}', ''),
       readFactory('prompts/guidance.md').replace('{{ROUTING}}', '{{ROUTING}} {{OTHER}}'),
       readFactory('prompts/guidance.md').replace('<!-- section: verify-next -->', ''),
-      readFactory('prompts/guidance.md').replace('<!-- section: report-issue -->', ''),
       readFactory('prompts/guidance.md').replace(
         /<!-- section: ui-work -->\n[^\n]+/,
         '<!-- section: ui-work -->',

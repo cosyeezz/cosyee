@@ -225,11 +225,26 @@ describe('生成的 CLI 对接 agent 接口', () => {
     expect(JSON.parse(noService.stdout).error.code).toBe('INTERNAL');
   });
 
+  it('notes / note add：经验库可写可读，下次 install 同一对象的信封计数加 1', async () => {
+    const added = await run(['note', 'add', 'docx', '--type', 'quirk', '--step', 'run pandoc']);
+    expect(added.code).toBe(0);
+    expect(JSON.parse(added.stdout)).toMatchObject({ ok: true });
+    const listed = await run(['notes', 'docx']);
+    expect(listed.code).toBe(0);
+    expect(JSON.parse(listed.stdout)).toMatchObject({ ok: true });
+    outcome.set('docx', { polls: 1, state: 'done' });
+    const r = await run(['install', 'docx']);
+    expect(JSON.parse(r.stdout).notes).toMatchObject({ scope: 'offices:docx', count: 1 });
+  });
+
   it('install 轮询到结束，进度写 stderr；失败给 INSTALL_FAILED', async () => {
     outcome.set('docx', { polls: 2, state: 'done' });
     const r = await run(['install', 'docx']);
     expect(r.code).toBe(0);
-    expect(JSON.parse(r.stdout)).toEqual({ ok: true, data: { jobId: 'offices-1', target: 'docx', state: 'done' } });
+    const out = JSON.parse(r.stdout);
+    expect(out).toMatchObject({ ok: true, data: { jobId: 'offices-1', target: 'docx', state: 'done' } });
+    // 输出过信封：带上该对象的经验库摘要
+    expect(out.notes).toMatchObject({ scope: 'offices:docx' });
     expect(r.stderr).toContain('正在安装 docx');
     expect(r.stderr).toContain('下载中 50%');
     expect(calls.filter((c) => c === 'GET job')).toHaveLength(2);

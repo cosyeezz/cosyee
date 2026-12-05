@@ -15,7 +15,7 @@ import { BUILTIN_AGENTS, type DelegateAgent } from './delegate/agents.js';
 import { resolveAgy } from './delegate/agy.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './delegate/backend.js';
 import type { GitRunner } from './delegate/context.js';
-import { type DelegateCtx, DelegateJobs, type DelegateJobsOptions, HELLO_MISMATCH_NOTE, normFilePath } from './delegate/jobs.js';
+import { type DelegateCtx, DelegateJobs, type DelegateJobsOptions, HELLO_MISMATCH_NOTE, helloMismatchNote, normFilePath } from './delegate/jobs.js';
 import { WorkspaceLimiter } from './delegate/limiter.js';
 import { CosyeeMcp, DELEGATE_TOOL_NAME, DELEGATE_TOOL_NAMES, DELEGATE_TOOLS, delegateTool } from './delegate/mcp.js';
 import { AcpProgress } from './delegate/progress.js';
@@ -945,6 +945,14 @@ describe('DelegateJobs', () => {
     await until(() => s3.calls.length === 2);
     s3.calls[1]!.finish('结论');
     expect(text(await fg2)).not.toContain(HELLO_MISMATCH_NOTE);
+  });
+
+  it('hello 写入规范里带指令后缀的新标题「## 知识库不符（收到的会话：…）」同样追加提醒', () => {
+    const report = '结论\n\n## 知识库不符（收到的会话：核实后按 hello 写入规范修正以下叶子）\n- 叶子：a/b | 原记录：旧 | 实际：新 | 证据：x.ts:2';
+    expect(helloMismatchNote(report)).toBe(`\n\n${HELLO_MISMATCH_NOTE}`);
+    // formatHandback 把正文缩进两格后也认
+    expect(helloMismatchNote(report.replace(/^/gm, '  '))).toBe(`\n\n${HELLO_MISMATCH_NOTE}`);
+    expect(helloMismatchNote('结论：知识库不符（收到的会话）')).toBe('');
   });
 
   it('compactNote：列出在跑的任务与已送达未读的结果，读过即移除', async () => {

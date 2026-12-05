@@ -12,14 +12,17 @@ import {
   subagentAccountDir,
   subagentAccountsRoot,
 } from '../paths.js';
-import { targetOfFile } from './targets.js';
+import { encodeObjectDir } from './points.js';
+import { USER_SKILL_FILE_PREFIX, isEvaluableTarget, targetOfFile, userSkillDir } from './targets.js';
 import { userAssetsRoot } from './userAssets.js';
 
 export const HELLO_INDEX_LIMIT = 300;
 export const HELLO_LEAF_LIMIT = 1500;
 export const GLOBAL_LIMIT = 300;
+/** 用户层成长目录文件路径前缀：`@growth/<对象 id>/points.json|spec.json` */
+export const GROWTH_FILE_PREFIX = '@growth/';
 
-export type RootKind = 'assets' | 'hello' | 'memory';
+export type RootKind = 'assets' | 'hello' | 'memory' | 'userskill' | 'growth';
 
 export interface ResolvedFile {
   kind: RootKind;
@@ -248,9 +251,65 @@ function isHelloIndex(rel: string): boolean {
   return rel === 'index.md' || /^[^/]+\/index\.md$/.test(rel);
 }
 
-/** 解析 evolve 文件路径到绝对路径、所属对象、预算与建删权限；非法或不在白名单时返回 null */
-export function resolveEvolveFile(file: string): ResolvedFile | null {
+/**
+ * 解析 evolve 文件路径到绝对路径、所属对象、预算与建删权限；非法或不在白名单时返回 null。
+ * includeEvolve：只读路径（list / 评估）放行 evolve 自身的文件，apply 路径不传。
+ */
+export function resolveEvolveFile(file: string, opts: { includeEvolve?: boolean; growthDir?: string | null } = {}): ResolvedFile | null {
   if (!file || typeof file !== 'string') return null;
+
+  // 用户层成长目录：@growth/<对象 id>/points.json | spec.json（对象 id 必须是可评估对象；可新建，不可删除）
+  if (file.startsWith(GROWTH_FILE_PREFIX)) {
+    const base = opts.growthDir;
+    if (!base) return null;
+    const rest = file.slice(GROWTH_FILE_PREFIX.length);
+    const slash = rest.lastIndexOf('/');
+    if (slash <= 0) return null;
+    const id = rest.slice(0, slash);
+    const name = rest.slice(slash + 1);
+    if (name !== 'points.json' && name !== 'spec.json') return null;
+    if (!isEvaluableTarget(id)) return null;
+    let dir: string;
+    try {
+      dir = encodeObjectDir(id);
+    } catch {
+      return null;
+    }
+    const abs = path.join(base, dir, name);
+    if (!isWithinDir(base, abs)) return null;
+    return {
+      kind: 'growth',
+      abs,
+      rootDir: path.resolve(base),
+      target: id as EvolveTarget,
+      budget: { factory: false },
+      allowCreate: true,
+      allowDelete: false,
+    };
+  }
+
+  // 自装 skill 原件：@userskill/<name>/<rel>，只允许 .md；可新建 references/*.md，不可删除
+  if (file.startsWith(USER_SKILL_FILE_PREFIX)) {
+    const rest = file.slice(USER_SKILL_FILE_PREFIX.length);
+    const slash = rest.indexOf('/');
+    if (slash <= 0) return null;
+    const name = rest.slice(0, slash);
+    const rel = rest.slice(slash + 1);
+    if (!isSafeRelPath(rel) || !rel.endsWith('.md')) return null;
+    const dir = userSkillDir(name);
+    if (!dir) return null;
+    const abs = path.join(dir, ...rel.split('/'));
+    if (!isWithinDir(dir, abs)) return null;
+    return {
+      kind: 'userskill',
+      abs,
+      rootDir: path.resolve(dir),
+      target: `skill:user:${name}`,
+      budget: { factory: false },
+      allowCreate: rel.startsWith('references/'),
+      allowDelete: false,
+    };
+  }
 
   if (file.startsWith('@hello/')) {
     const rest = file.slice('@hello/'.length);
@@ -320,7 +379,7 @@ export function resolveEvolveFile(file: string): ResolvedFile | null {
 
   const root = userAssetsRoot();
   if (!root) return null;
-  const target = targetOfFile(file);
+  const target = targetOfFile(file, opts);
   if (!target) return null;
   const abs = path.join(root, ...file.split('/'));
   if (!isWithinDir(root, abs)) return null;

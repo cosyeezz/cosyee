@@ -27,7 +27,7 @@ import { apiFlagEnv, claudeEnv, credStorageDirFor, findClaude, killTree, removeP
 import { formatSpawnCmd, recordChild } from '../childRegistry.js';
 import { recordClaudeRateLimitEvent } from '../ledger/collect/claudeSnapshots.js';
 import { type Json, LineSplitter, parseLine } from '../transcript.js';
-import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
+import { BackendError, taskIdentityEnv, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
 import { DELEGATE_CLAUDE_COMPACT_WINDOW } from './compact.js';
 import { safePush } from './usage/index.js';
 import { getDelegateTuning } from './tuning.js';
@@ -661,8 +661,7 @@ export class ClaudeBackend implements DelegateBackend {
     // 子代理空间与主代理共用凭据存储（同一份令牌、同一把刷新锁），不再各持一份 refresh token 互相踢掉
     const sharedCred = account.dir !== account.mainDir ? credStorageDirFor(account.mainDir) : undefined;
     const env = claudeEnv(account.dir, account.mainDir, sharedCred);
-    if (o.parentSessionId) env.COSYEE_SESSION_ID = o.parentSessionId;
-    Object.assign(env, browserCallerEnv(o.taskId));
+    Object.assign(env, taskIdentityEnv(o), browserCallerEnv(o.taskId));
     const apiEnv = apiFlagEnv(account.mainDir);
     let settingsFile: string | null = null;
     let chosenEffort: Effort | null;

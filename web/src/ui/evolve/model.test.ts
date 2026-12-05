@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { EvolveIssue, EvolveMemoryEntry } from '@cosyee/shared';
-import { bugCommand, bugIssues, collapseDiff, diffLines, diffStat, EVOLVE_COMMAND, fmtChangeRate, fmtMs, fmtRate, groupMemoryEntries, isIssueList, isMemoryView, isStats, shortHash, STATUS_TAB, TAB_LABEL, taskText } from './model';
+import { bugCommand, bugIssues, collapseDiff, diffLines, diffStat, EVOLVE_COMMAND, fmtChangeRate, fmtMs, fmtRate, groupMemoryEntries, isIssueList, isMemoryView, isStats, ISSUE_STATUS, ISSUE_STATUS_LABEL, parseUnifiedDiff, RUN_TAB, RUN_TAB_LABEL, shortHash, STATUS_TAB, TAB_LABEL, taskText, wordDiff, wordTokens } from './model';
 
 describe('diffLines', () => {
   it('行级增删，公共头尾保留', () => {
@@ -50,7 +50,7 @@ describe('格式化', () => {
 describe('taskText', () => {
   it('包含标题、对象、建议和证据', () => {
     const issue: EvolveIssue = {
-      id: 'i1', key: 'k', target: 'tool:bash', kind: 'slow_call', layer: 'code', severe: true, title: '构建命令超时',
+      id: 'i1', key: 'k', target: 'tool:bash', point: 'sys.slow_call', kind: 'slow_call', layer: 'code', severe: true, title: '构建命令超时',
       suggestion: '给 bash 加后台模式', count: 3, firstAt: 1, lastAt: 2, status: 'open',
       evidence: [{ at: 1, sessionId: 's1', calls: [{ tool: 'bash', summary: 'npm run build', status: 'ok', durationMs: 90_000 }] }],
     };
@@ -66,7 +66,7 @@ describe('taskText', () => {
 
 describe('优化 / 解决 bug 的预填', () => {
   const base: EvolveIssue = {
-    id: 'x', key: 'k', target: 'tool:bash', kind: 'stuck', layer: 'code', severe: false, title: 't',
+    id: 'x', key: 'k', target: 'tool:bash', point: 'sys.stuck', kind: 'stuck', layer: 'code', severe: false, title: 't',
     count: 1, firstAt: 1, lastAt: 1, status: 'open', evidence: [],
   };
   it('优化不带对象', () => {
@@ -97,25 +97,11 @@ describe('优化 / 解决 bug 的预填', () => {
 });
 
 describe('页签与记忆分组', () => {
-  it('观察中紧跟已解决，记忆在观察中之后、运行监控之前', () => {
-    const resolvedIdx = STATUS_TAB.indexOf('resolved');
-    const watchingIdx = STATUS_TAB.indexOf('watching');
-    const memoryIdx = STATUS_TAB.indexOf('memory');
-    const monitorIdx = STATUS_TAB.indexOf('monitor');
-    expect(watchingIdx).toBe(resolvedIdx + 1);
-    expect(memoryIdx).toBeGreaterThan(watchingIdx);
-    expect(memoryIdx).toBeLessThan(monitorIdx);
-    expect(TAB_LABEL.watching).toBe('观察中');
-    expect(TAB_LABEL.memory).toBe('记忆');
-    // 指标在记忆之后、运行监控之前
-    expect(STATUS_TAB.indexOf('metrics')).toBe(memoryIdx + 1);
-    expect(STATUS_TAB.indexOf('metrics')).toBeLessThan(monitorIdx);
-    expect(TAB_LABEL.metrics).toBe('指标');
-    // 验证中紧跟待处理，已归档在已忽略之后
-    expect(STATUS_TAB.indexOf('verifying')).toBe(STATUS_TAB.indexOf('open') + 1);
-    expect(STATUS_TAB.indexOf('archived')).toBe(STATUS_TAB.indexOf('ignored') + 1);
-    expect(TAB_LABEL.verifying).toBe('验证中');
-    expect(TAB_LABEL.archived).toBe('已归档');
+  it('一级 tab 为 问题 / 待审批 / Skill / 自成长 / 记忆 / 运行，问题状态与运行子页另有顺序', () => {
+    expect([...STATUS_TAB]).toEqual(['issues', 'proposals', 'skills', 'growth', 'memory', 'run']);
+    expect(STATUS_TAB.map((t) => TAB_LABEL[t])).toEqual(['问题', '待审批', 'Skill', '自成长', '记忆', '运行']);
+    expect(ISSUE_STATUS.map((s) => ISSUE_STATUS_LABEL[s])).toEqual(['待处理', '验证中', '已解决', '观察中', '已忽略', '已归档']);
+    expect(RUN_TAB.map((t) => RUN_TAB_LABEL[t])).toEqual(['指标', '监控', '网络']);
   });
 
   it('isMemoryView 校验响应结构', () => {
@@ -148,5 +134,57 @@ describe('页签与记忆分组', () => {
     ]);
     expect(groups.map((g) => g.label)).toEqual(['用户', '反馈', '项目', '参考', '其他']);
     expect(groups[0]!.entries.map((e) => e.file)).toEqual(['u2.md', 'u1.md']);
+  });
+});
+
+describe('wordDiff', () => {
+  const text = (segs: { text: string }[]) => segs.map((x) => x.text).join('');
+  const changed = (segs: { text: string; changed: boolean }[]) => segs.filter((x) => x.changed).map((x) => x.text);
+
+  it('分词：空白、单个汉字、连续单词字符、单个符号', () => {
+    expect(wordTokens('foo  bar')).toEqual(['foo', '  ', 'bar']);
+    expect(wordTokens('改为 npm-run')).toEqual(['改', '为', ' ', 'npm', '-', 'run']);
+  });
+
+  it('只标出改动的词，两侧各自拼回原文', () => {
+    const r = wordDiff('使用 pnpm 安装依赖', '使用 npm 安装依赖');
+    expect(text(r.a)).toBe('使用 pnpm 安装依赖');
+    expect(text(r.b)).toBe('使用 npm 安装依赖');
+    expect(changed(r.a)).toEqual(['pnpm']);
+    expect(changed(r.b)).toEqual(['npm']);
+  });
+
+  it('中文按单字比较', () => {
+    const r = wordDiff('参数名称不一致', '参数名字不一致');
+    expect(changed(r.a)).toEqual(['称']);
+    expect(changed(r.b)).toEqual(['字']);
+  });
+
+  it('完全相同没有改动段；一侧为空时另一侧整行改动', () => {
+    expect(changed(wordDiff('same', 'same').a)).toEqual([]);
+    expect(wordDiff('', 'new').b).toEqual([{ text: 'new', changed: true }]);
+    expect(wordDiff('old', '').a).toEqual([{ text: 'old', changed: true }]);
+  });
+
+  it('超过 400 个 token 退化为整行', () => {
+    const a = Array.from({ length: 450 }, (_, i) => `w${i}`).join(' ');
+    const b = `${a} tail`;
+    const r = wordDiff(a, b);
+    expect(r.a).toEqual([{ text: a, changed: true }]);
+    expect(r.b).toEqual([{ text: b, changed: true }]);
+  });
+});
+
+describe('parseUnifiedDiff', () => {
+  it('按前缀解析，文件头跳过，@@ 变成省略', () => {
+    const rows = parseUnifiedDiff(['--- a/x.md', '+++ b/x.md', '@@ -1,2 +1,2 @@', ' 保持', '-旧', '+新', '@@ -9,1 +9,1 @@', '-甲', '+乙', ''].join('\n'));
+    expect(rows).toEqual([
+      { t: 'same', text: '保持' },
+      { t: 'del', text: '旧' },
+      { t: 'add', text: '新' },
+      { t: 'gap', n: 0 },
+      { t: 'del', text: '甲' },
+      { t: 'add', text: '乙' },
+    ]);
   });
 });

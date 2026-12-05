@@ -1,9 +1,12 @@
 // 可优化的内置对象清单与文件路径映射（白名单）。
-// 明确排除 cosyee:evolve（及 evolve 目录）与校验器本身，避免自我放权。
+// 明确排除 cosyee:evolve（及 evolve 目录）与校验器本身，避免自我放权；
+// evolve 自身与自装 skill（skill:user:<name>）只作为 list / 评估对象（isEvaluableTarget），不在这份 apply 白名单里。
 import fs from 'node:fs';
 import path from 'node:path';
 import { evolveTargetLabel, type EvolveTarget } from '@cosyee/shared';
 import type { SkillTokenBudget } from './budget.js';
+import { baseClaudeHome } from '../paths.js';
+import { listDiskSkills } from '../skillsDisk.js';
 import { helloFiles, listMdFiles, memoryDirs, workspaceByKey } from './roots.js';
 import { userAssetFiles, userAssetsRoot } from './userAssets.js';
 
@@ -115,6 +118,71 @@ function skillTextFiles(dir: string): string[] {
 /** 拒绝任何以 evolve 为目标的名字 */
 const isEvolveTargetName = (t: string): boolean => /^skill:.*evolve/i.test(t);
 
+// ---- 评估对象：evolve 自身与自装 skill ----
+
+export const EVOLVE_TARGET = 'skill:cosyee:evolve';
+const EVOLVE_DIR = 'evolve';
+export const USER_SKILL_PREFIX = 'skill:user:';
+/** 自装 skill 文件在 evolve 文件路径里的前缀：`@userskill/<name>/<rel>` */
+export const USER_SKILL_FILE_PREFIX = '@userskill/';
+
+let userSkillConfigDir: (() => string) | null = null;
+
+/** 测试用：指定自装 skill 所在的 Claude 配置目录；传 null 恢复默认（baseClaudeHome） */
+export function setUserSkillConfigDir(fn: (() => string) | null): void {
+  userSkillConfigDir = fn;
+}
+
+/**
+ * 自装 skill：<配置目录>/skills/<name>/SKILL.md（skillsDisk 的 userSettings 来源）。
+ * 第三方插件 skill 来自 plugins/installed_plugins.json 的 installPath（source = 'plugin'，名字带 `插件名:` 前缀），
+ * cosyee 自己的 skill 在 cosyee 插件目录里，不在配置目录的 skills/ 下；两者都不会出现在这里。
+ * 项目级 skill（<cwd>/.claude/skills）与云端同步 skill 也不算。
+ */
+export function listUserSkills(): { name: string; dir: string }[] {
+  const configDir = userSkillConfigDir ? userSkillConfigDir() : baseClaudeHome();
+  return listDiskSkills(configDir, null)
+    .filter((s) => s.source === 'userSettings')
+    .map((s) => ({ name: s.name, dir: s.dir }));
+}
+
+export function userSkillDir(name: string): string | null {
+  return listUserSkills().find((s) => s.name === name)?.dir ?? null;
+}
+
+/** `skill:user:<name>` → name；不是自装 skill 对象 id 返回 null */
+export function userSkillName(t: string): string | null {
+  return t.startsWith(USER_SKILL_PREFIX) && t.length > USER_SKILL_PREFIX.length ? t.slice(USER_SKILL_PREFIX.length) : null;
+}
+
+/** 可 list / 评估的对象：全部内置对象 + evolve 自身 + 已装的自装 skill */
+export function isEvaluableTarget(t: string): boolean {
+  if (isBuiltinTarget(t) || t === EVOLVE_TARGET) return true;
+  const name = userSkillName(t);
+  return name !== null && userSkillDir(name) !== null;
+}
+
+/** 评估对象的文件列表（evolve 自身与自装 skill 的文件只用于读取，apply 不接受 evolve） */
+export function evaluableTargetFiles(t: string): string[] {
+  if (t === EVOLVE_TARGET) return skillTextFiles(EVOLVE_DIR);
+  const name = userSkillName(t);
+  if (name !== null) {
+    const dir = userSkillDir(name);
+    return dir ? listMdFiles(dir).map((rel) => `${USER_SKILL_FILE_PREFIX}${name}/${rel}`) : [];
+  }
+  return targetFiles(t);
+}
+
+/** 评估对象列表（自装 skill 与 evolve 自身；内置对象见 builtinTargets） */
+export function evaluableExtraTargets(): BuiltinTargetInfo[] {
+  const out: BuiltinTargetInfo[] = [{ target: EVOLVE_TARGET, label: evolveTargetLabel(EVOLVE_TARGET), files: evaluableTargetFiles(EVOLVE_TARGET) }];
+  for (const s of listUserSkills()) {
+    const target: EvolveTarget = `${USER_SKILL_PREFIX}${s.name}`;
+    out.push({ target, label: `自装技能: ${s.name}`, files: evaluableTargetFiles(target) });
+  }
+  return out;
+}
+
 export function isBuiltinTarget(t: string): t is EvolveTarget {
   if (!t || isEvolveTargetName(t)) return false;
   if (t.startsWith('skill:cosyee:')) {
@@ -187,12 +255,13 @@ export function targetFiles(t: string): string[] {
 }
 
 /** 根据相对 assets 根目录的路径反查所属内置对象；不在白名单或为 evolve / 二进制文件时返回 null */
-export function targetOfFile(file: string): EvolveTarget | null {
+export function targetOfFile(file: string, opts: { includeEvolve?: boolean } = {}): EvolveTarget | null {
   if (!isSafeAssetPath(file)) return null;
   if (file === 'hello/global.md') return 'global:injection';
   const slash = file.indexOf('/');
   const dir = file.slice(0, slash);
-  if (dir === 'evolve') return null;
+  // evolve 自身只在读取（list / 评估）路径放行，apply 路径一律排除
+  if (dir === EVOLVE_DIR) return opts.includeEvolve ? EVOLVE_TARGET : null;
 
   if (Object.hasOwn(SKILL_NAME_BY_DIR, dir)) {
     const root = userAssetsRoot();

@@ -19,7 +19,7 @@ import {
   type KeyboardEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
-import type { EvolveChange, EvolveFileInfo, EvolveIssue, EvolveSummary, EvolveTarget, EvolveTargetSummary, IssueLayer, IssueStatus } from '@cosyee/shared';
+import type { EvolveChange, EvolveFileInfo, EvolveIssue, EvolveProposal, EvolveSummary, EvolveTarget, EvolveTargetSummary, IssueLayer, IssueStatus } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { Icon } from '../icons/Icon';
 import { LiquidCapsule } from '../motion/LiquidCapsule';
@@ -29,13 +29,17 @@ import { useDismiss } from '../sidebar/useDismiss';
 import { useFocusTrap } from '../sidebar/useFocusTrap';
 import '../context/ContextPanel.css';
 import '../sidebar/Sidebar.css';
+import { Chip, CountBadge, SegmentedControl } from '../kit';
 import { ChangeCard } from './ChangeCard';
+import { GrowthTab } from './GrowthTab';
 import { Count, IssueRow } from './IssueRow';
 import { MemoryTab } from './MemoryTab';
 import { MetricsTab } from './MetricsTab';
 import { MonitorTab } from './MonitorTab';
 import { NetworkTab } from './NetworkTab';
-import { bugCommand, bugIssues, byLastAt, changeTargets, EVOLVE_COMMAND, isIssueList, STATUS_TAB, TAB_LABEL, targetLabel, type EvolveTab } from './model';
+import { ProposalsTab } from './ProposalsTab';
+import { SkillsTab } from './SkillsTab';
+import { bugCommand, bugIssues, byLastAt, changeTargets, EVOLVE_COMMAND, ISSUE_STATUS, ISSUE_STATUS_LABEL, isIssueList, RUN_TAB, RUN_TAB_LABEL, STATUS_TAB, TAB_LABEL, targetLabel, type EvolveTab, type IssueListStatus, type RunTab } from './model';
 import { useLeavingList } from './useLeavingList';
 import './EvolvePanel.css';
 
@@ -46,6 +50,8 @@ export interface EvolvePanelProps {
   rev: number;
   /** 打开后定位到这个对象（点轻提示进来时） */
   focusTarget?: EvolveTarget | null;
+  /** 打开时落在哪个一级 tab（调试页用；缺省「问题」） */
+  initialTab?: EvolveTab;
   onClose: () => void;
   /** 跳转到会话；找不到该会话时返回 false（面板给出提示，不关闭） */
   onJumpSession: (sessionId: string) => boolean;
@@ -56,7 +62,9 @@ export interface EvolvePanelProps {
   onStartInNewSession: (text: string, cwd?: string) => void;
 }
 
-type ListStatus = 'open' | 'verifying' | 'resolved' | 'watching' | 'ignored' | 'archived';
+type ListStatus = IssueListStatus;
+/** 当前正在看的具体页（一级 tab 与其子页合并后的键） */
+type SubTab = ListStatus | RunTab | 'proposals' | 'skills' | 'growth' | 'memory';
 const ALL = '__all__';
 const EMPTY_TEXT: Record<Exclude<ListStatus, 'resolved'>, [string, string]> = {
   open: ['这个对象没有待处理的问题', '运行中发现的慢调用、卡住、重复重试等会汇总在这里。'],
@@ -92,7 +100,7 @@ function charsTone(c: NonNullable<EvolveTargetSummary['chars']>) {
   return c.current > c.limit ? 'danger' : c.current > c.factory ? 'accent' : 'dim';
 }
 
-export function EvolvePanel({ summary: summaryProp, rev, focusTarget, onClose, onJumpSession, onStartInNewSession }: EvolvePanelProps) {
+export function EvolvePanel({ summary: summaryProp, rev, focusTarget, initialTab, onClose, onJumpSession, onStartInNewSession }: EvolvePanelProps) {
   const scrimRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -111,7 +119,11 @@ export function EvolvePanel({ summary: summaryProp, rev, focusTarget, onClose, o
     return () => { alive.current = false; };
   }, []);
 
-  const [tab, setTab] = useState<EvolveTab>('open');
+  // 一级 tab：问题 / 待审批 / Skill / 自成长 / 记忆 / 运行；「问题」下再按状态筛选，「运行」下再分指标 / 监控 / 网络
+  const [top, setTop] = useState<EvolveTab>(initialTab ?? 'issues');
+  const [issueStatus, setIssueStatus] = useState<ListStatus>('open'); // focusTarget 打开时落在「问题 / 待处理」
+  const [runTab, setRunTab] = useState<RunTab>('metrics');
+  const tab: SubTab = top === 'issues' ? issueStatus : top === 'run' ? runTab : top;
   const [sel, setSel] = useState<string | null>(focusTarget ?? null);
   const [summary, setSummary] = useState<EvolveSummary | null>(summaryProp);
   useEffect(() => { if (summaryProp) setSummary(summaryProp); }, [summaryProp]);
@@ -160,25 +172,49 @@ export function EvolvePanel({ summary: summaryProp, rev, focusTarget, onClose, o
     );
   }, []);
 
+  // 待审批：进面板拉一次，服务端推送时再拉；一级 tab 的「待审批」数量与列表都用它
+  const [pending, setPending] = useState<EvolveProposal[] | null>(null);
+  const [pendingErr, setPendingErr] = useState<string | null>(null);
+  const loadPending = useCallback(() => {
+    api.evolveProposals('pending').then(
+      (r) => {
+        if (!alive.current) return;
+        if (r && Array.isArray(r.proposals)) { setPending(r.proposals); setPendingErr(null); }
+        else setPendingErr('返回的数据格式不对');
+      },
+      (e) => { if (alive.current) setPendingErr(errText(e)); },
+    );
+  }, []);
+  useEffect(() => { loadPending(); }, [rev, loadPending]);
+
   // 当前页签的数据：切换时拉一次，服务端推送时静默再拉
   useEffect(() => {
-    if (tab !== 'monitor' && tab !== 'network' && tab !== 'memory' && tab !== 'metrics') loadIssues(tab);
-    if (tab === 'resolved' || changes === null) loadChanges();
-  }, [tab, rev, loadIssues, loadChanges]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (top !== 'issues') return;
+    loadIssues(issueStatus);
+    if (issueStatus === 'resolved' || changes === null) loadChanges();
+  }, [top, issueStatus, rev, loadIssues, loadChanges]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // 「网络」「记忆」「指标」页自己拉数据：头部刷新按钮只给它们一个信号
+  // 其余页自己拉数据：头部刷新按钮只给当前页一个信号
   const [netKick, setNetKick] = useState(0);
   const [memKick, setMemKick] = useState(0);
   const [metricKick, setMetricKick] = useState(0);
+  const [skillKick, setSkillKick] = useState(0);
+  const [growthKick, setGrowthKick] = useState(0);
   const refreshAll = useCallback(() => {
-    if (tab === 'network') setNetKick((n) => n + 1);
-    else if (tab === 'memory') setMemKick((n) => n + 1);
-    else if (tab === 'metrics') setMetricKick((n) => n + 1);
-    else if (tab !== 'monitor') loadIssues(tab);
-    loadChanges();
-  }, [tab, loadIssues, loadChanges]);
+    if (top === 'issues') {
+      loadIssues(issueStatus);
+      loadChanges();
+    } else if (top === 'proposals') {
+      loadPending();
+      setSkillKick((n) => n + 1);
+    } else if (top === 'skills') setSkillKick((n) => n + 1);
+    else if (top === 'growth') setGrowthKick((n) => n + 1);
+    else if (top === 'memory') setMemKick((n) => n + 1);
+    else if (runTab === 'network') setNetKick((n) => n + 1);
+    else if (runTab === 'metrics') setMetricKick((n) => n + 1);
+  }, [top, issueStatus, runTab, loadIssues, loadChanges, loadPending]);
 
-  const status: ListStatus | null = tab === 'monitor' || tab === 'network' || tab === 'memory' || tab === 'metrics' ? null : tab;
+  const status: ListStatus | null = top === 'issues' ? issueStatus : null;
   const rawIssues = status ? lists[status] ?? null : null;
   const shown = useLeavingList(rawIssues, (i) => i.id, tab);
   const shownIssues = useMemo(() => shown.map((s) => s.item), [shown]);
@@ -337,7 +373,7 @@ export function EvolvePanel({ summary: summaryProp, rev, focusTarget, onClose, o
   };
 
   const onTabKey = (e: KeyboardEvent<HTMLDivElement>) => {
-    const i = STATUS_TAB.indexOf(tab);
+    const i = STATUS_TAB.indexOf(top);
     let n = i;
     if (e.key === 'ArrowRight') n = (i + 1) % STATUS_TAB.length;
     else if (e.key === 'ArrowLeft') n = (i - 1 + STATUS_TAB.length) % STATUS_TAB.length;
@@ -345,9 +381,11 @@ export function EvolvePanel({ summary: summaryProp, rev, focusTarget, onClose, o
     else if (e.key === 'End') n = STATUS_TAB.length - 1;
     else return;
     e.preventDefault();
-    setTab(STATUS_TAB[n]!);
+    setTop(STATUS_TAB[n]!);
     e.currentTarget.querySelectorAll<HTMLButtonElement>('.cz-evolve-seg__btn')[n]?.focus();
   };
+
+  const issueCount = useMemo(() => (summary?.targets ?? []).reduce((n, t) => n + t.count, 0), [summary]);
 
   // 右列内容
   const visibleRows = shown.filter((s) => !selTarget || s.item.target === selTarget).sort((a, b) => byLastAt(a.item, b.item));
@@ -368,18 +406,20 @@ export function EvolvePanel({ summary: summaryProp, rev, focusTarget, onClose, o
             <h2>自我优化</h2>
           </div>
           <div className="cz-evolve-seg" role="tablist" aria-label="问题状态" onKeyDown={onTabKey}>
-            <LiquidCapsule activeKey={tab} selector=".cz-evolve-seg__btn.is-active" axis="x" />
+            <LiquidCapsule activeKey={top} selector=".cz-evolve-seg__btn.is-active" axis="x" />
             {STATUS_TAB.map((t) => (
               <button
                 key={t}
                 type="button"
                 role="tab"
-                aria-selected={t === tab}
-                tabIndex={t === tab ? 0 : -1}
-                className={`cz-evolve-seg__btn${t === tab ? ' is-active' : ''}`}
-                onClick={() => setTab(t)}
+                aria-selected={t === top}
+                tabIndex={t === top ? 0 : -1}
+                className={`cz-evolve-seg__btn${t === top ? ' is-active' : ''}`}
+                onClick={() => setTop(t)}
               >
                 {TAB_LABEL[t]}
+                {t === 'issues' && issueCount > 0 && <CountBadge className="cz-evolve-seg__n">{issueCount}</CountBadge>}
+                {t === 'proposals' && (pending?.length ?? 0) > 0 && <CountBadge className="cz-evolve-seg__n">{pending!.length}</CountBadge>}
               </button>
             ))}
           </div>
@@ -393,15 +433,74 @@ export function EvolvePanel({ summary: summaryProp, rev, focusTarget, onClose, o
           </div>
         </header>
 
-        {tab === 'monitor' ? (
+        {top === 'issues' && (
+          <div className="cz-evolve-subbar">
+            <div className="cz-evolve-chips" role="radiogroup" aria-label="问题状态">
+              {ISSUE_STATUS.map((s) => (
+                <Chip
+                  key={s}
+                  size="sm"
+                  role="radio"
+                  aria-pressed={undefined}
+                  aria-checked={s === issueStatus}
+                  selected={s === issueStatus}
+                  onClick={() => setIssueStatus(s)}
+                >
+                  {ISSUE_STATUS_LABEL[s]}
+                </Chip>
+              ))}
+            </div>
+          </div>
+        )}
+        {top === 'run' && (
+          <div className="cz-evolve-subbar">
+            <SegmentedControl
+              size="sm"
+              aria-label="运行子页"
+              value={runTab}
+              onChange={setRunTab}
+              items={RUN_TAB.map((t) => ({ value: t, label: RUN_TAB_LABEL[t] }))}
+            />
+          </div>
+        )}
+
+        {top === 'proposals' ? (
+          <ProposalsTab
+            pending={pending}
+            error={pendingErr}
+            kick={skillKick}
+            rev={rev}
+            label={(t) => targetLabel(summary, t)}
+            onJump={jump}
+            onNotice={flash}
+            onChanged={loadPending}
+          />
+        ) : top === 'skills' ? (
+          <SkillsTab
+            kick={skillKick}
+            rev={rev}
+            onNotice={flash}
+            onEvaluate={(text) => {
+              onStartInNewSession(text);
+              close();
+            }}
+            onViewIssues={(target) => {
+              setTop('issues');
+              setIssueStatus('open');
+              setSel(target);
+            }}
+          />
+        ) : top === 'growth' ? (
+          <GrowthTab kick={growthKick} rev={rev} onNotice={flash} />
+        ) : top === 'run' && runTab === 'monitor' ? (
           <div className="cz-evolve__scroll">
             <MonitorTab active rev={rev} onJump={jump} onNotice={flash} />
           </div>
-        ) : tab === 'metrics' ? (
+        ) : top === 'run' && runTab === 'metrics' ? (
           <div className="cz-evolve__scroll">
             <MetricsTab active kick={metricKick} />
           </div>
-        ) : tab === 'network' ? (
+        ) : top === 'run' && runTab === 'network' ? (
           <div className="cz-evolve__scroll">
             <NetworkTab
               active
@@ -413,7 +512,7 @@ export function EvolvePanel({ summary: summaryProp, rev, focusTarget, onClose, o
               }}
             />
           </div>
-        ) : tab === 'memory' ? (
+        ) : top === 'memory' ? (
           <MemoryTab
             kick={memKick}
             rev={rev}

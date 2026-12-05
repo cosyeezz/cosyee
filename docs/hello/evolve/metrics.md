@@ -26,6 +26,6 @@ paths:
   - 叶子准确率：hit 的 read 事件之后 30 分钟内（遇到同会话下一个 hello 事件截止）的 Read/Edit/Write 至少一个落在事件 paths 内；之后没开文件的事件不计。摘要里的路径去掉「 [范围]」后缀，相对工作区根比较；不在根下（worktree）时按路径段后缀匹配。
   - 改前检索：第一次写工具前的 Grep/Glob/Read 次数，用了 hello 的从首次 hello 起算，分两组求均值；之后没改文件的会话不计。主会话 Grep/Glob 摘要没有路径，只按次数算。
   - 可能过期（`staleLeafCount`）：只看文件级且只属于一个叶子的 paths，文件最近一次提交晚于叶子最近一次提交即算；一次 `git log --since=1.year`，只对有事件的工作区跑。
-  - 未命中 = 该工作区 open 的 `kb_miss` 问题数。
-- 子代理（`monitor.jobsSince`）：任务数、成功率（state=done）、平均重试 / 耗时 / 工具调用（按 jobId 数 calls）、上下文峰值中位数；重委派 / 越界 / 报错率 = `agent:X` 对应 kind 问题在窗口内的 hits 数 / 任务数。
-- 面板：`model.ts` 的 `STATUS_TAB` 在「记忆」与「运行监控」之间加 `metrics`；`MetricsTab` 用 `cz-evolve-tbl` 两张表，格内「30 天 (7 天)」。dev 预览 `?dev=evolve&mock=src` 有 `mockMetrics`。
+  - 未命中：`kbMiss` = 近 30 天 `hello:<ws>` 的 `hello.miss` 命中数；`missRate`（7 / 30 天窗口）= hello.miss 命中数 / 该窗口 hello 查询事件数。均按 (对象, 上报点) 数 `hits`（`metrics.ts` `pointHits`），legacy 记录不计。
+- 子代理（`monitor.jobsSince`）：任务数、成功率（state=done）、平均重试 / 耗时 / 工具调用（按 jobId 数 calls）、上下文峰值中位数；重委派 / 越界 / 报错率 = `agent:X` 的 `sys.redelegated` / `sys.out_of_scope` / `sys.job_error` 在窗口内的 hits 数 / 任务数（按 (对象, 上报点) 计，legacy 不计）。
+- 面板：「运行」页的「指标」子页（`RUN_TAB`）；`MetricsTab` 用 `cz-evolve-tbl` 两张表，格内「30 天 (7 天)」。dev 预览 `?dev=evolve&mock=src&tab=run` 有 `mockMetrics`。

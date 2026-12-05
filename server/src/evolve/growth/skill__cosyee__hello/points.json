@@ -1,0 +1,15 @@
+{
+  "points": [
+    {
+      "id": "hello.miss",
+      "trigger": "按读取流程最多 3 轮仍没查到相关记录",
+      "fields": [
+        { "name": "query", "required": true, "validator": "non_empty" },
+        { "name": "walked", "required": false, "validator": "non_empty" },
+        { "name": "found", "required": false, "validator": "path_exists" }
+      ],
+      "dedupe": ["query"],
+      "footer": "按读取流程查完 3 轮仍没找到相关记录：照常完成任务后运行 `{{W}} miss --query \"<问题摘要>\" --walked \"<查过的领域/叶子>\" --found \"<实际定位到的文件，相对仓库根目录，逗号分隔>\"`。`--found` 填不存在的路径会被拒绝。"
+    }
+  ]
+}

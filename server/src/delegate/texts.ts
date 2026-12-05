@@ -199,7 +199,6 @@ const SYSTEM_NOTES = [
   '- Do not use a colon before tool calls. Text like "Let me read the file:" followed by a read tool call should just be "Let me read the file." with a period.',
   '- Do NOT write report/summary/findings/analysis .md files. Return findings directly as your final message — the agent that launched you reads your text output, not files you create. (Files written as input to another tool are fine; this note is about report files.)',
   "- You must treat information you learn about the user and their project as private. Never include the user's name, project, email address or other personal details in requests to outside services, such as in a header, URL, or payload, unless the user explicitly asks you to do so. If an external service asks automated clients for contact details, such as an email in the User-Agent, use a generic client name or ask the user.",
-  "- If your instructions or a skill's steps did not match what actually happened, or a tool or skill got in your way, end your final response with a `## 问题反馈` section, one line per problem: `- [target] problem`, where target is skill:<full skill name> or tool:<tool name> (omit `[target]` for problems with your own instructions).",
 ].join('\n');
 
 /**
@@ -221,16 +220,12 @@ const GUIDANCE_UI_WORK_DEFAULT =
 const GUIDANCE_UI_REVIEW_DEFAULT =
   'Agent ui-review is optional: run at most one round before delivering a major redesign, passing only the target description, overview sheet path, and checklist path, and fix only broken issues and gaps you agree with.';
 
-const GUIDANCE_REPORT_ISSUE_DEFAULT =
-  `When a delegate's result fails verification, or a built-in skill's instructions do not match what actually happens, record it by running {{EVOLVE_CLI}} report --target <target> --kind <verify_mismatch|doc_mismatch|other> --title "<one line>"; a delegate's bad result goes to target agent:<the agent type that ran it>.`;
-
 const GUIDANCE_DEFAULT = [
   '<!-- section: main -->',
   'Delegation: use mcp__cosyee__delegate proactively, without waiting for the user to ask, for research that takes more than a few lookups (including tracing a bug), for running tests, builds or other checks, and for implementation you can specify up front; split such work into independent tasks first.',
   'Do yourself only one- or two-call lookups, edits of a few lines, and decisions that cannot be specified in advance.',
   '{{ROUTING}}',
   'You keep all final judgments.',
-  '{{REPORT_ISSUE}}',
   '<!-- section: research-first -->',
   'Investigation goes to agent research',
   '<!-- section: research-next -->',
@@ -245,8 +240,6 @@ const GUIDANCE_DEFAULT = [
   'changes to implement',
   '<!-- section: research-before-implement -->',
   'before dispatching implement, establish the facts with research and put its file:line findings into the implement task',
-  '<!-- section: report-issue -->',
-  GUIDANCE_REPORT_ISSUE_DEFAULT,
   '<!-- section: ui-work -->',
   GUIDANCE_UI_WORK_DEFAULT,
   '<!-- section: ui-review -->',
@@ -433,7 +426,7 @@ const PLACEHOLDER_RE = /\{\{([A-Z_]+)\}\}/g;
 type SectionSpec = Record<string, readonly string[]>;
 
 const GUIDANCE_SPEC: SectionSpec = {
-  main: ['ROUTING', 'REPORT_ISSUE'],
+  main: ['ROUTING'],
   'research-first': [],
   'research-next': [],
   'verify-first': [],
@@ -441,7 +434,6 @@ const GUIDANCE_SPEC: SectionSpec = {
   'implement-first': [],
   'implement-next': [],
   'research-before-implement': [],
-  'report-issue': ['EVOLVE_CLI'],
   'ui-work': [],
   'ui-review': [],
 };
@@ -547,14 +539,10 @@ export function guidanceTemplate(): string {
 }
 
 /**
- * 按已启用的核心类型拼出分工句填进 {{ROUTING}}；按 reportIssue 决定是否附带问题上报句；结果是单行
+ * 按已启用的核心类型拼出分工句填进 {{ROUTING}}；结果是单行
  * （claude 若解析到 .cmd / .bat，参数要经 cmd.exe 转发，换行会把整条命令行截断）。
  */
-export function renderGuidance(
-  template: string,
-  enabled: ReadonlySet<string>,
-  opts?: { reportIssue?: boolean; evolveCli?: string | null },
-): string {
+export function renderGuidance(template: string, enabled: ReadonlySet<string>): string {
   const s = parseSections(migrateGuidance(template), GUIDANCE_SPEC, GUIDANCE_OPTIONAL_DEFAULTS);
   const parts: string[] = [];
   for (const name of ['research', 'verify', 'implement'] as const) {
@@ -569,10 +557,22 @@ export function renderGuidance(
   sentences.push(s['ui-work']!);
   if (enabled.has('ui-review')) sentences.push(s['ui-review']!);
   const routing = sentences.join(' ');
-  // 上报句要带上报脚本的路径：没开自我优化或还不知道脚本在哪（插件未生成）时整句不加
-  const report = opts?.reportIssue === false || !opts?.evolveCli ? '' : fill(s['report-issue']!, { EVOLVE_CLI: shellWord(opts.evolveCli) });
   // 占位符为空时连同它旁边多出的空格一起去掉
-  return fill(s.main!, { ROUTING: routing, REPORT_ISSUE: report }).replace(/ {2,}/g, ' ').trim();
+  return fill(s.main!, { ROUTING: routing }).replace(/ {2,}/g, ' ').trim();
+}
+
+/**
+ * 提示词尾部的「问题上报」段（自我优化开启时追加）：遇到问题当场跑 report --point exec_issue，定位点由服务端取。
+ * 子代理与主会话各一版，差别只在对象列表；evolveCli 是 cosyee-evolve 包装脚本的绝对路径。
+ */
+export function execIssueText(kind: 'sub' | 'main', evolveCli: string): string {
+  const target = kind === 'main' ? 'skill:cosyee:<名>、tool:<工具名>、delegate:guidance，或 agent:<代理类型>（委派结果核验不通过时用它）' : 'skill:cosyee:<名>、tool:<工具名> 或 agent:<你的代理类型>';
+  return [
+    '## 问题上报',
+    '执行中遇到规则冲突、文档与实际不符、工具或环境异常，且影响了做法或结果时，当场上报一次：',
+    `${shellWord(evolveCli)} report --point exec_issue --target <对象> --what "<现象>" --evidence "<命令与输出，或规则原文与出处>"`,
+    `对象填 ${target}；填错会返回可选列表。没有问题不报；自己的操作失误已当场纠正的不报。`,
+  ].join('\n');
 }
 
 /** 路径里有空格等特殊字符时加单引号（Bash 里能直接运行） */
@@ -581,17 +581,20 @@ function shellWord(p: string): string {
 }
 
 /**
- * 旧版覆盖文件的 report-issue 分节还指向已移除的上报工具（没有 {{EVOLVE_CLI}}）：整节换成出厂文本，
- * 不让整份覆盖因为占位符不符而失效
+ * 旧版覆盖文件还带着已移除的 report-issue 分节与 {{REPORT_ISSUE}} 占位符（问题上报改由提示词尾部的 exec_issue 段负责）：
+ * 读取时丢掉，不让整份覆盖因为占位符不符而失效
  */
 function migrateGuidance(raw: string): string {
   const lines = raw.split(/\r?\n|\r/);
-  const at = lines.findIndex((l) => SECTION_RE.exec(l.trim())?.[1] === 'report-issue');
-  if (at < 0) return raw;
-  let end = at + 1;
-  while (end < lines.length && !SECTION_RE.test(lines[end]!.trim())) end++;
-  if (lines.slice(at + 1, end).join('\n').includes('{{EVOLVE_CLI}}')) return raw;
-  return [...lines.slice(0, at + 1), GUIDANCE_REPORT_ISSUE_DEFAULT, ...lines.slice(end)].join('\n');
+  const out: string[] = [];
+  let skipping = false;
+  for (const l of lines) {
+    const name = SECTION_RE.exec(l.trim())?.[1];
+    if (name !== undefined) skipping = name === 'report-issue';
+    if (skipping || l.trim() === '{{REPORT_ISSUE}}') continue;
+    out.push(l);
+  }
+  return out.join('\n');
 }
 
 export function progressTemplate(): string {

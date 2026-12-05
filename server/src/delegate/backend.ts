@@ -67,6 +67,14 @@ export interface BackendRunOptions {
   attach?: boolean;
 }
 
+/** 注入子进程的会话身份环境变量：COSYEE_SESSION_ID = 父会话 id，COSYEE_TASK_ID = 委派任务 id（conversationId）；cosyee-evolve / cosyee-hello 上报时带上 */
+export function taskIdentityEnv(o: { parentSessionId?: string; taskId?: string }): Record<string, string> {
+  return {
+    ...(o.parentSessionId ? { COSYEE_SESSION_ID: o.parentSessionId } : {}),
+    ...(o.taskId ? { COSYEE_TASK_ID: o.taskId } : {}),
+  };
+}
+
 export interface BackendResult {
   stopReason: string;
   /** 最终回答（见实现：最后一个工具调用之后的文字，没有就是全部文字） */

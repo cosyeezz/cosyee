@@ -44,24 +44,48 @@ export const LAYER_LABEL: Record<IssueLayer, string> = {
   code: '源码',
 };
 
-export const STATUS_TAB = ['open', 'verifying', 'resolved', 'watching', 'ignored', 'archived', 'memory', 'metrics', 'monitor', 'network'] as const;
+/** 一级 tab：问题 / 待审批 / Skill / 自成长 / 记忆 / 运行 */
+export const STATUS_TAB = ['issues', 'proposals', 'skills', 'growth', 'memory', 'run'] as const;
 export type EvolveTab = (typeof STATUS_TAB)[number];
 export const TAB_LABEL: Record<EvolveTab, string> = {
+  issues: '问题',
+  proposals: '待审批',
+  skills: 'Skill',
+  growth: '自成长',
+  memory: '记忆',
+  run: '运行',
+};
+
+/** 「问题」页顶部的状态筛选 */
+export const ISSUE_STATUS = ['open', 'verifying', 'resolved', 'watching', 'ignored', 'archived'] as const;
+export type IssueListStatus = (typeof ISSUE_STATUS)[number];
+export const ISSUE_STATUS_LABEL: Record<IssueListStatus, string> = {
   open: '待处理',
   verifying: '验证中',
   resolved: '已解决',
   watching: '观察中',
   ignored: '已忽略',
   archived: '已归档',
-  memory: '记忆',
+};
+
+/** 「运行」页顶部的子页 */
+export const RUN_TAB = ['metrics', 'monitor', 'network'] as const;
+export type RunTab = (typeof RUN_TAB)[number];
+export const RUN_TAB_LABEL: Record<RunTab, string> = {
   metrics: '指标',
-  monitor: '运行监控',
+  monitor: '监控',
   network: '网络',
 };
 
 /** 展示名：优先用服务端给的 label */
+/** 对象展示名：共享函数没覆盖的自装 skill（skill:user:<名>）显示为「自装技能: <名>」 */
+export function displayTarget(target: string): string {
+  if (target.startsWith('skill:user:')) return `自装技能: ${target.slice('skill:user:'.length)}`;
+  return evolveTargetLabel(target);
+}
+
 export function targetLabel(summary: EvolveSummary | null, target: string): string {
-  return summary?.targets.find((t) => t.target === target)?.label ?? evolveTargetLabel(target);
+  return summary?.targets.find((t) => t.target === target)?.label ?? displayTarget(target);
 }
 
 export function isSummary(v: unknown): v is EvolveSummary {
@@ -217,6 +241,85 @@ export function collapseDiff(ops: DiffOp[], ctx = 2): (DiffOp | { t: 'gap'; n: n
   });
   if (skipped) out.push({ t: 'gap', n: skipped });
   return out;
+}
+
+export type DiffRow = DiffOp | { t: 'gap'; n: number };
+
+/**
+ * 解析统一 diff 字符串：按 `+` / `-` / 空格前缀分行；`---`、`+++` 行跳过；`@@` 行变成 gap（n = 0，只画省略号）。
+ * 连续的 `@@` 只留一个；开头的 `@@` 不画。
+ */
+export function parseUnifiedDiff(diff: string): DiffRow[] {
+  const out: DiffRow[] = [];
+  let pendingGap = false;
+  for (const line of diff.split(/\r?\n/)) {
+    if (line.startsWith('+++') || line.startsWith('---')) continue;
+    if (line.startsWith('@@')) {
+      pendingGap = out.length > 0;
+      continue;
+    }
+    const c = line[0];
+    if (c !== '+' && c !== '-' && c !== ' ') continue;
+    if (pendingGap) {
+      out.push({ t: 'gap', n: 0 });
+      pendingGap = false;
+    }
+    out.push({ t: c === '+' ? 'add' : c === '-' ? 'del' : 'same', text: line.slice(1) });
+  }
+  return out;
+}
+
+export interface WordSeg {
+  text: string;
+  /** 这一段是改动的部分 */
+  changed: boolean;
+}
+
+/** 分词：连续空白 / 单个 CJK 字 / 连续单词字符 / 单个其他符号 */
+export function wordTokens(s: string): string[] {
+  return s.match(/\s+|\p{Script=Han}|\p{Script=Hiragana}|\p{Script=Katakana}|\p{Script=Hangul}|\w+|[^\s\w]/gu) ?? [];
+}
+
+const WORD_LIMIT = 400;
+
+function mergeSegs(tokens: string[], changedAt: boolean[]): WordSeg[] {
+  const out: WordSeg[] = [];
+  tokens.forEach((text, i) => {
+    const changed = changedAt[i]!;
+    const last = out[out.length - 1];
+    if (last && last.changed === changed) last.text += text;
+    else out.push({ text, changed });
+  });
+  return out;
+}
+
+/**
+ * 词级 diff：对一对「删除行 / 新增行」按 token 做 LCS，返回两侧各自的片段（changed = 该侧独有的 token）。
+ * 任一侧超过 400 个 token 时退化为整行改动。
+ */
+export function wordDiff(a: string, b: string): { a: WordSeg[]; b: WordSeg[] } {
+  const ta = wordTokens(a);
+  const tb = wordTokens(b);
+  if (ta.length > WORD_LIMIT || tb.length > WORD_LIMIT) {
+    return { a: a ? [{ text: a, changed: true }] : [], b: b ? [{ text: b, changed: true }] : [] };
+  }
+  const w = tb.length + 1;
+  const dp = new Uint16Array((ta.length + 1) * w);
+  for (let i = ta.length - 1; i >= 0; i--) {
+    for (let j = tb.length - 1; j >= 0; j--) {
+      dp[i * w + j] = ta[i] === tb[j] ? dp[(i + 1) * w + j + 1]! + 1 : Math.max(dp[(i + 1) * w + j]!, dp[i * w + j + 1]!);
+    }
+  }
+  const ca = new Array<boolean>(ta.length).fill(true);
+  const cb = new Array<boolean>(tb.length).fill(true);
+  let i = 0;
+  let j = 0;
+  while (i < ta.length && j < tb.length) {
+    if (ta[i] === tb[j]) { ca[i] = false; cb[j] = false; i++; j++; }
+    else if (dp[(i + 1) * w + j]! >= dp[i * w + j + 1]!) i++;
+    else j++;
+  }
+  return { a: mergeSegs(ta, ca), b: mergeSegs(tb, cb) };
 }
 
 export function diffStat(ops: DiffOp[]): { add: number; del: number } {

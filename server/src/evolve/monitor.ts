@@ -19,7 +19,7 @@ export type MonitorSignal =
   /** 以超时错误结束 */
   | { type: 'timeout'; call: ToolCallRecord }
   /** 新委派与同会话里刚结束的任务高度相似；prevAgent 为先前任务的子代理 */
-  | { type: 'redelegated'; sessionId: string; jobId: string; prevJobId: string; prevAgent?: string };
+  | { type: 'redelegated'; sessionId: string; jobId: string; prevJobId: string; prevAgent?: string; conversationId?: string };
 
 export interface MonitorOptions {
   /** <数据目录>/monitor */
@@ -333,7 +333,7 @@ export class Monitor {
     this.timer = null;
   }
 
-  noteDelegateStart(sessionId: string, jobId: string, prompt: string, agent?: string): void {
+  noteDelegateStart(sessionId: string, jobId: string, prompt: string, agent?: string, conversationId?: string): void {
     if (!this.isEnabled()) return;
     const now = this.now();
     const words = promptWords(prompt);
@@ -350,7 +350,14 @@ export class Monitor {
     list.push({ jobId, words, ...(agent ? { agent } : {}) });
     this.delegations.set(sessionId, list);
     if (best) {
-      this.emit({ type: 'redelegated', sessionId, jobId, prevJobId: best.jobId, ...(best.agent ? { prevAgent: best.agent } : {}) });
+      this.emit({
+        type: 'redelegated',
+        sessionId,
+        jobId,
+        prevJobId: best.jobId,
+        ...(best.agent ? { prevAgent: best.agent } : {}),
+        ...(conversationId ? { conversationId } : {}),
+      });
     }
   }
 

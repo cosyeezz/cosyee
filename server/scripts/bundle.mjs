@@ -50,6 +50,9 @@ for (const entry of fs.readdirSync(path.join(serverRoot, 'src'), { withFileTypes
     fs.cpSync(assets, path.join(out, 'skill-assets', entry.name), { recursive: true });
   }
 }
+// 上报点声明与纳入名单（server/src/evolve/growth）：points.ts 在 skill-assets/growth 找出厂层
+const growth = path.join(serverRoot, 'src', 'evolve', 'growth');
+if (fs.existsSync(growth)) fs.cpSync(growth, path.join(out, 'skill-assets', 'growth'), { recursive: true });
 fs.cpSync(webDist, path.join(out, 'web'), { recursive: true });
 
 // .cmd 用 CRLF；chcp 65001 让中文提示不乱码

@@ -13,7 +13,7 @@ import { codexMcpConfig } from './mcpSync.js';
 import { codexDefaultAccountHome } from '../paths.js';
 import type { Json } from '../transcript.js';
 import { CRASH_RETRY_PREFIX } from './acp.js';
-import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
+import { BackendError, taskIdentityEnv, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
 import { safePush } from './usage/index.js';
 import { getDelegateTuning } from './tuning.js';
 import { CODEX_NOT_LOGGED_IN, type CodexInfo, probeCodexVersion, resolveCodexInfo } from './codex.js';
@@ -227,9 +227,17 @@ export function browserCallerConfigParam(o: { taskId?: string }): { config?: Rec
   return o.taskId ? { config: { [`shell_environment_policy.set.${BROWSER_CALLER_ENV}`]: browserCallerOf(o.taskId) } } : {};
 }
 
+/** 线程级会话身份（COSYEE_SESSION_ID / COSYEE_TASK_ID）：写进该线程的 shell_environment_policy.set，不动进程级默认 */
+export function identityConfigParam(o: { parentSessionId?: string; taskId?: string }): { config?: Record<string, unknown> } {
+  const env = taskIdentityEnv(o);
+  const config: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(env)) config[`shell_environment_policy.set.${k}`] = v;
+  return Object.keys(config).length ? { config } : {};
+}
+
 /** 合并线程级 config：MCP 与浏览器调用方各自一份 */
 function threadConfigParam(o: CodexRunOptions): { config?: Record<string, unknown> } {
-  const config = { ...(mcpConfigParam(o).config ?? {}), ...(browserCallerConfigParam(o).config ?? {}) };
+  const config = { ...(mcpConfigParam(o).config ?? {}), ...(browserCallerConfigParam(o).config ?? {}), ...(identityConfigParam(o).config ?? {}) };
   return Object.keys(config).length > 0 ? { config } : {};
 }
 

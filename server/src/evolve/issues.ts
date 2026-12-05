@@ -12,11 +12,15 @@ import {
   type EvolveTarget,
   type EvolveTargetSummary,
   type EvolveTriageInput,
+  type IssueAnchor,
   type IssueKind,
   type IssueLayer,
   type IssueSource,
   type IssueStatus,
+  LEGACY_POINT,
 } from '@cosyee/shared';
+import { ISSUES_VERSION, migrateIssues } from './migrate.js';
+import { factoryGrowthDir, kindOfPoint, PointRegistry } from './points.js';
 
 export class IssueValidationError extends Error {
   constructor(
@@ -46,11 +50,20 @@ export interface IssueStoreOptions {
   verifyCommit?: (hash: string) => boolean;
   /** 验证期内复发：把复发记进对应变更（changeId 为空 = bug 模式修复，没有变更记录） */
   onRegression?: (issueId: string, changeId: string | undefined, at: number) => void;
+  /** 上报点注册表；缺省只读出厂层 + 内置点 */
+  points?: PointRegistry;
+  /** 每次上报被接受（含被忽略对象的重复上报）时回调，记上报点命中事件 */
+  onHit?: (hit: { point: string; target: string; anchor?: IssueAnchor }) => void;
 }
 
 export interface IssueReport {
   target: string;
-  kind: IssueKind;
+  /** 上报点 id（必填；kind 由它派生用于显示） */
+  point: string;
+  /** 按上报点声明取去重键用的字段值（sys.* 不需要，取标题） */
+  fields?: Record<string, string>;
+  /** 定位点（本部分只透传 sessionId，其余由后续部分填） */
+  anchor?: IssueAnchor;
   title: string;
   layer?: IssueLayer;
   severe?: boolean;
@@ -59,30 +72,11 @@ export interface IssueReport {
   source?: IssueSource;
 }
 
-const KINDS: ReadonlySet<string> = new Set<IssueKind>([
-  'slow_call',
-  'stuck',
-  'repeat_cmd',
-  'retry_loop',
-  'redelegated',
-  'orphan',
-  'long_context',
-  'long_job',
-  'invalid_override',
-  'verify_mismatch',
-  'doc_mismatch',
-  'over_restrictive',
-  'timeout',
-  'out_of_scope',
-  'job_error',
-  'kb_miss',
-  'other',
-]);
 const LAYERS: ReadonlySet<string> = new Set(ISSUE_LAYERS);
 const EVIDENCE_MAX = 5;
 const TITLE_MAX = 200;
 const SUGGESTION_MAX = 1000;
-const NOTE_MAX = 500;
+const NOTE_MAX = 2000;
 const DAY_MS = 24 * 60 * 60_000;
 const ARCHIVE_EVERY_MS = 60 * 60_000;
 const PERSIST_DEBOUNCE_MS = 200;
@@ -132,9 +126,13 @@ export class IssueStore {
   private writing: Promise<void> = Promise.resolve();
   private cooldown: ReturnType<typeof setTimeout> | null = null;
   private summaryPending = false;
+  /** 迁移前备份失败：不覆盖原文件 */
+  private persistBlocked = false;
+  readonly points: PointRegistry;
 
   constructor(private readonly opts: IssueStoreOptions) {
     this.now = opts.now ?? Date.now;
+    this.points = opts.points ?? new PointRegistry({ factoryDir: factoryGrowthDir() });
     this.load();
     // 构造期间不推送：回调里可能引用还没赋值的实例
     this.archivedAt = this.now();
@@ -147,7 +145,11 @@ export class IssueStore {
     if (typeof target !== 'string' || !target || isEvolveSkill(target) || !this.opts.isBuiltinTarget(target)) {
       throw new Error(`不是可优化的内置对象: ${String(input.target)}`);
     }
-    if (!KINDS.has(input.kind)) throw new Error(`未知的问题类型: ${String(input.kind)}`);
+    const point = input.point;
+    if (typeof point !== 'string' || !point) throw new Error('缺少上报点 id');
+    if (point === LEGACY_POINT) throw new Error('legacy 是迁移留下的旧通用上报，不能再上报');
+    if (!this.points.get(point)) throw new Error(`未登记的上报点: ${point}`);
+    const kind = kindOfPoint(point) as IssueKind;
     if (input.layer !== undefined && !LAYERS.has(input.layer)) {
       throw new Error(`未知的问题层级: ${String(input.layer)}`);
     }
@@ -156,7 +158,12 @@ export class IssueStore {
 
     this.archiveIfDue();
     const now = this.now();
-    const key = `${target}|${input.kind}|${normalizeTitle(title)}`;
+    try {
+      this.opts.onHit?.({ point, target, ...(input.anchor ? { anchor: input.anchor } : {}) });
+    } catch (e) {
+      console.warn('[evolve] 记录上报点命中失败:', e instanceof Error ? e.message : e);
+    }
+    const key = [target, point, ...this.points.dedupeParts(point, input.fields, title).map(normalizeTitle)].join('|');
     const wasDue = this.isDue(target);
     let issue = [...this.issues.values()].find((i) => i.key === key);
     const wasOpenSevere = issue?.status === 'open' && issue.severe;
@@ -173,6 +180,7 @@ export class IssueStore {
       issue.count++;
       issue.hits = [...(issue.hits ?? []), now].slice(-HITS_MAX);
       issue.lastAt = now;
+      if (input.anchor && Object.keys(input.anchor).length) issue.anchor = { ...input.anchor };
       issue.severe = issue.severe || !!input.severe;
       if (input.layer) issue.layer = input.layer;
       if (suggestion) issue.suggestion = suggestion;
@@ -200,8 +208,10 @@ export class IssueStore {
         id: `iss_${randomBytes(8).toString('hex')}`,
         key,
         target,
-        kind: input.kind,
-        layer: input.layer ?? defaultLayer(target, input.kind),
+        point,
+        kind,
+        ...(input.anchor && Object.keys(input.anchor).length ? { anchor: { ...input.anchor } } : {}),
+        layer: input.layer ?? defaultLayer(target, kind),
         severe: !!input.severe,
         title,
         ...(suggestion ? { suggestion } : {}),
@@ -413,9 +423,9 @@ export class IssueStore {
   flush(): Promise<void> {
     if (this.persistTimer) clearTimeout(this.persistTimer);
     this.persistTimer = null;
-    if (!this.dirty) return this.writing;
+    if (!this.dirty || this.persistBlocked) return this.writing;
     this.dirty = false;
-    const data = JSON.stringify({ issues: [...this.issues.values()] });
+    const data = JSON.stringify({ version: ISSUES_VERSION, issues: [...this.issues.values()] });
     this.writing = this.writing.then(async () => {
       const dir = path.dirname(this.opts.file);
       const tmp = `${this.opts.file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
@@ -442,19 +452,33 @@ export class IssueStore {
       return;
     }
     try {
-      const data = JSON.parse(raw) as { issues?: unknown };
+      const data = JSON.parse(raw) as { version?: unknown; issues?: unknown };
       if (!Array.isArray(data?.issues)) throw new Error('缺少 issues 数组');
+      const loaded: EvolveIssue[] = [];
       for (const i of data.issues as Partial<EvolveIssue>[]) {
         if (!i || typeof i.id !== 'string' || typeof i.key !== 'string' || typeof i.target !== 'string' || typeof i.count !== 'number') continue;
         const issue: EvolveIssue = { ...(i as EvolveIssue), evidence: Array.isArray(i.evidence) ? i.evidence : [] };
         // 老数据没有 hits：只能用最近一次出现补，窗口计数前期会偏低
         if (!Array.isArray(issue.hits)) issue.hits = typeof issue.lastAt === 'number' ? [issue.lastAt] : [];
-        // 老版本 hello miss 记成 doc_mismatch：按标题前缀迁成 kb_miss
-        if (issue.kind === 'doc_mismatch' && issue.target.startsWith('hello:') && issue.title.startsWith('知识库未命中：')) {
-          issue.kind = 'kb_miss';
-          issue.key = `${issue.target}|kb_miss|${normalizeTitle(issue.title)}`;
+        loaded.push(issue);
+      }
+      const version = typeof data.version === 'number' ? data.version : 1;
+      if (version < ISSUES_VERSION) {
+        // 先把原文件复制成备份再迁移写回；备份失败时只在内存里迁移、本次运行不写盘，原文件保持不动
+        const bak = `${this.opts.file}.bak-${this.now()}`;
+        try {
+          fs.copyFileSync(this.opts.file, bak);
+        } catch (e) {
+          this.persistBlocked = true;
+          console.warn(`[evolve] 备份 ${bak} 失败，本次运行不写回问题清单: ${e instanceof Error ? e.message : e}`);
         }
-        this.issues.set(i.id, issue);
+        const res = migrateIssues(loaded, normalizeTitle);
+        for (const l of res.log) console.warn('[evolve] 迁移合并:', l);
+        console.warn(`[evolve] issues.json v${version} → v${ISSUES_VERSION}：${loaded.length} 条 → ${res.issues.length} 条（合并 ${res.merged}），备份 ${bak}`);
+        for (const i of res.issues) this.issues.set(i.id, i);
+        this.schedulePersist();
+      } else {
+        for (const i of loaded) this.issues.set(i.id, i);
       }
     } catch (e) {
       console.warn('[evolve] 问题清单损坏，另存后从空清单开始:', e instanceof Error ? e.message : e);

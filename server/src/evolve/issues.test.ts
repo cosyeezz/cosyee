@@ -29,7 +29,7 @@ function make(extra: Partial<IssueStoreOptions> = {}): IssueStore {
 
 const input = (extra: Partial<IssueReport> = {}): IssueReport => ({
   target: 'agent:research',
-  kind: 'slow_call',
+  point: 'sys.slow_call',
   title: '命令运行过慢',
   ...extra,
 });
@@ -89,7 +89,8 @@ describe('IssueStore 窗口计数', () => {
     store.report(input({ title: 'a' }));
     store.report(input({ title: 'b' }));
     await store.flush();
-    const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as { issues: Record<string, unknown>[] };
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as { version?: number; issues: Record<string, unknown>[] };
+    delete raw.version; // 老文件没有版本号
     const title = '知识库未命中：支付回调';
     Object.assign(raw.issues[0]!, { target: 'hello:ws1', kind: 'doc_mismatch', title, key: `hello:ws1|doc_mismatch|${title}` });
     Object.assign(raw.issues[1]!, { kind: 'doc_mismatch', title, key: `agent:research|doc_mismatch|${title}` });
@@ -97,9 +98,12 @@ describe('IssueStore 窗口计数', () => {
     const reloaded = make();
     const hello = reloaded.list().find((i) => i.target === 'hello:ws1')!;
     expect(hello.kind).toBe('kb_miss');
-    expect(hello.key.startsWith('hello:ws1|kb_miss|')).toBe(true);
+    expect(hello.point).toBe('hello.miss');
+    expect(hello.key).toBe('hello:ws1|hello.miss|支付回调');
     const other = reloaded.list().find((i) => i.target === 'agent:research')!;
     expect(other.kind).toBe('doc_mismatch');
+    expect(other.point).toBe('legacy');
+    expect(other.status).toBe('archived');
   });
 
   it('resolveMany / resolveWithCommit 只处理 open 和 watching；verifyCommit 失败时拒绝', () => {
@@ -116,7 +120,7 @@ describe('IssueStore 窗口计数', () => {
 
   it('resolveCondition 把该对象下 open 的问题直接标为已解决', () => {
     const store = make({ isBuiltinTarget: (t) => t === 'agent:research' || t === 'memory:ws1' });
-    const m = store.report(input({ target: 'memory:ws1', kind: 'other', title: '收件箱待整理' }));
+    const m = store.report(input({ target: 'memory:ws1', point: 'exec_issue', title: '收件箱待整理' }));
     const other = store.report(input());
     expect(store.resolveCondition('memory:ws1').map((i) => i.id)).toEqual([m.id]);
     expect(store.get(m.id)!.status).toBe('resolved');
@@ -135,7 +139,7 @@ describe('IssueStore 记录与去重', () => {
     // 严重标记取或
     expect(store.report(input({ title: 'slow grep in app.ts took s' })).severe).toBe(true);
 
-    store.report(input({ title: 'slow grep in app.ts took s', kind: 'stuck' }));
+    store.report(input({ title: 'slow grep in app.ts took s', point: 'sys.stuck' }));
     store.report(input({ title: 'slow grep in app.ts took s', target: 'tool:delegate' }));
     expect(store.list()).toHaveLength(3);
     // 文件名不同的不合并
@@ -164,7 +168,7 @@ describe('IssueStore 记录与去重', () => {
     for (const target of ['skill:cosyee:evolve', 'skill:evolve', 'skill:cosyee:skill-evolve']) {
       expect(() => store.report(input({ target }))).toThrow('内置对象');
     }
-    expect(() => store.report(input({ kind: 'nope' as never }))).toThrow('类型');
+    expect(() => store.report(input({ point: 'nope' }))).toThrow('上报点');
     expect(() => store.report(input({ layer: 'bogus' as never }))).toThrow('层级');
     expect(() => store.report(input({ title: '   ' }))).toThrow('标题');
     expect(store.list()).toEqual([]);
@@ -172,10 +176,10 @@ describe('IssueStore 记录与去重', () => {
 
   it('按对象和类型推断层级，支持显式指定及后续上报更新层级', () => {
     const store = make();
-    expect(store.report(input({ target: 'tool:delegate', kind: 'invalid_override' })).layer).toBe('schema');
-    expect(store.report(input({ kind: 'invalid_override' })).layer).toBe('text');
+    expect(store.report(input({ target: 'tool:delegate', point: 'sys.invalid_override' })).layer).toBe('schema');
+    expect(store.report(input({ point: 'sys.invalid_override' })).layer).toBe('text');
     expect(store.report(input({ target: 'config:delegate' })).layer).toBe('config');
-    expect(store.report(input({ kind: 'orphan' })).layer).toBe('code');
+    expect(store.report(input({ point: 'sys.orphan' })).layer).toBe('code');
     expect(store.report(input({ target: 'skill:cosyee:browser', layer: 'script' })).layer).toBe('script');
     expect(store.report(input({ target: 'tool:delegate', title: '源码缺陷', layer: 'code' })).layer).toBe('code');
 
@@ -398,7 +402,7 @@ describe('IssueStore 汇总与推送', () => {
     store.report(input({ target: 'tool:delegate', severe: true }));
     expect(triggers()).toEqual(['tool:delegate']);
     // 对象已经 due，另一个严重问题仍然提醒
-    store.report(input({ target: 'tool:delegate', kind: 'orphan', severe: true }));
+    store.report(input({ target: 'tool:delegate', point: 'sys.orphan', severe: true }));
     expect(triggers()).toEqual(['tool:delegate', 'tool:delegate']);
   });
 

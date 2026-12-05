@@ -209,6 +209,19 @@ describe('CodexPool 基本流程', () => {
     expect(starts.at(-1)!.params).not.toHaveProperty('config');
   });
 
+  it('会话身份：线程级 config 带 COSYEE_TASK_ID / COSYEE_SESSION_ID，进程级参数不带', async () => {
+    const { pool, children } = h();
+    const r = await pool.run(runOpts({ taskId: 'job-1', parentSessionId: 'sess-1' }));
+    const cfg = children[0]!.msgs.find((m) => m.method === 'thread/start')!.params.config as Record<string, string>;
+    expect(cfg['shell_environment_policy.set.COSYEE_TASK_ID']).toBe('job-1');
+    expect(cfg['shell_environment_policy.set.COSYEE_SESSION_ID']).toBe('sess-1');
+    expect(children[0]!.args.some((a) => a.includes('COSYEE_TASK_ID') || a.includes('COSYEE_SESSION_ID'))).toBe(false);
+    pool.stopAll();
+    await pool.run(runOpts({ sessionId: r.sessionId, taskId: 'job-1', parentSessionId: 'sess-1' }));
+    const resumed = children.at(-1)!.msgs.find((m) => m.method === 'thread/resume')!.params.config as Record<string, string>;
+    expect(resumed['shell_environment_policy.set.COSYEE_TASK_ID']).toBe('job-1');
+  });
+
   it('浏览器调用方：进程级 -c 默认值；有 taskId 时线程级 config 按任务覆盖（与 MCP 合并）；进程退出释放进程级 caller', async () => {
     const released: string[] = [];
     setBrowserCallerReleaser((c) => void released.push(c));
@@ -220,10 +233,11 @@ describe('CodexPool 基本流程', () => {
       expect(children[0]!.msgs.find((m) => m.method === 'thread/start')!.params.config).toEqual({
         'mcp_servers.web': { url: 'https://x/mcp' },
         [key]: 'job-1',
+        'shell_environment_policy.set.COSYEE_TASK_ID': 'job-1',
       });
       pool.stopAll();
       await pool.run(runOpts({ sessionId: r.sessionId, taskId: 'job-1' }));
-      expect(children.at(-1)!.msgs.find((m) => m.method === 'thread/resume')!.params.config).toEqual({ [key]: 'job-1' });
+      expect(children.at(-1)!.msgs.find((m) => m.method === 'thread/resume')!.params.config).toEqual({ [key]: 'job-1', 'shell_environment_policy.set.COSYEE_TASK_ID': 'job-1' });
       // 没有 taskId：不带线程级 config，只剩进程级默认值
       await pool.run(runOpts());
       const starts = children.flatMap((c) => c.msgs.filter((m) => m.method === 'thread/start'));

@@ -79,8 +79,11 @@ describe('computeMetrics：hello', () => {
     jobs: [],
     helloEvents: events,
     issues: [
-      { target: 'hello:ws', kind: 'kb_miss', status: 'open' } as unknown as EvolveIssue,
-      { target: 'hello:ws', kind: 'kb_miss', status: 'resolved' } as unknown as EvolveIssue,
+      { target: 'hello:ws', point: 'hello.miss', hits: [NOW - DAY], lastAt: NOW - DAY } as unknown as EvolveIssue,
+      { target: 'hello:ws', point: 'hello.miss', hits: [NOW - 9 * DAY, NOW - 8 * DAY], lastAt: NOW - 8 * DAY } as unknown as EvolveIssue,
+      // legacy 与别的上报点不进 hello.miss 指标
+      { target: 'hello:ws', point: 'legacy', kind: 'kb_miss', hits: [NOW - DAY], lastAt: NOW - DAY } as unknown as EvolveIssue,
+      { target: 'hello:ws', point: 'exec_issue', hits: [NOW - DAY], lastAt: NOW - DAY } as unknown as EvolveIssue,
     ],
     workspaces: [{ wsKey: 'ws', name: 'Repo', root: ROOT, staleLeaves: 2 }],
   };
@@ -89,7 +92,10 @@ describe('computeMetrics：hello', () => {
     const m = computeMetrics({ ...base, wsOfSession: (id) => sessionWs[id] ?? null });
     expect(m.hello).toHaveLength(1);
     const w = m.hello[0]!;
-    expect(w).toMatchObject({ wsKey: 'ws', name: 'Repo', staleLeaves: 2, kbMiss: 1, helloOnlySample: false });
+    expect(w).toMatchObject({ wsKey: 'ws', name: 'Repo', staleLeaves: 2, kbMiss: 3, helloOnlySample: false });
+    // hello.miss 命中数 / hello 事件数
+    expect(w.d7.missRate).toBeCloseTo(1 / 4);
+    expect(w.d30.missRate).toBeCloseTo(3 / 5);
     // 30 天：s1 s2 s3 s4 四个会话，先 hello 的是 s1 s3 s4
     expect(w.d30.sessions).toBe(4);
     expect(w.d30.helloFirstSessions).toBe(3);
@@ -136,8 +142,11 @@ describe('computeMetrics：子代理', () => {
       call('s', NOW - 2 * DAY, 'Read', 'c', { scope: 'delegate', jobId: 'j2' }),
     ];
     const issues = [
-      { target: 'agent:impl', kind: 'job_error', hits: [NOW - 2 * DAY], lastAt: NOW - 2 * DAY } as unknown as EvolveIssue,
-      { target: 'agent:impl', kind: 'redelegated', hits: [NOW - 20 * DAY, NOW - 50 * DAY], lastAt: NOW - 20 * DAY } as unknown as EvolveIssue,
+      { target: 'agent:impl', point: 'sys.job_error', hits: [NOW - 2 * DAY], lastAt: NOW - 2 * DAY } as unknown as EvolveIssue,
+      { target: 'agent:impl', point: 'sys.redelegated', hits: [NOW - 20 * DAY, NOW - 50 * DAY], lastAt: NOW - 20 * DAY } as unknown as EvolveIssue,
+      // 同一 (对象, 上报点) 的另一条记录一并计数；legacy 记录不计
+      { target: 'agent:impl', point: 'sys.job_error', hits: [NOW - 3 * DAY], lastAt: NOW - 3 * DAY } as unknown as EvolveIssue,
+      { target: 'agent:impl', point: 'legacy', kind: 'job_error', hits: [NOW - DAY], lastAt: NOW - DAY } as unknown as EvolveIssue,
     ];
     const m = computeMetrics({ now: NOW, calls, jobs, helloEvents: [], issues, workspaces: [], wsOfSession: null });
     expect(m.agents.map((a) => a.agent)).toEqual(['impl', 'research']);
@@ -150,7 +159,7 @@ describe('computeMetrics：子代理', () => {
     expect(a.d30.avgRetries).toBeCloseTo(1 / 3);
     expect(a.d30.medianPeakContextTokens).toBe(20_000);
     expect(a.d7.medianPeakContextTokens).toBe(20_000);
-    expect(a.d30.jobErrorRate).toBeCloseTo(1 / 3);
+    expect(a.d30.jobErrorRate).toBeCloseTo(2 / 3);
     expect(a.d30.redelegatedRate).toBeCloseTo(1 / 3);
     expect(a.d7.redelegatedRate).toBe(0);
     expect(a.d30.outOfScopeRate).toBe(0);

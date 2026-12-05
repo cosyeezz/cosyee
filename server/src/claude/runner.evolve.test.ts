@@ -274,7 +274,7 @@ describe('Runner 主会话埋点', () => {
     ]);
   });
 
-  it('自我优化关闭时新会话的委派指引不含上报脚本句；开启时包含，且已运行会话不受后续切换影响', async () => {
+  it('自我优化关闭时新会话的委派指引不含上报脚本句、不含问题上报段；开启时包含，且已运行会话不受后续切换影响', async () => {
     const okBackend = { id: 'claude' as const, label: 'claude', available: () => true };
     const mkStartable = (svc: EvolveService) =>
       new Runner({
@@ -302,7 +302,7 @@ describe('Runner 主会话埋点', () => {
     const pluginDir = fs.mkdtempSync(path.join(os.tmpdir(), 'evolve-plugin-'));
     ensureEvolvePlugin({ pluginDir, agentApiFile: null });
 
-    // 1. 关闭状态启动新会话：委派指引不含上报脚本句；工具表也不再有 report_issue
+    // 1. 关闭状态启动新会话：委派指引不含上报脚本句、不含问题上报段；工具表也不再有 report_issue
     evolve.setEnabled(false);
     const rOff = mkStartable(evolve);
     rOff.start();
@@ -312,9 +312,10 @@ describe('Runner 主会话埋点', () => {
     const argsOff = spawnMock.calls.at(-1)!.args;
     const promptOff = argsOff[argsOff.indexOf('--append-system-prompt') + 1]!;
     expect(promptOff).toContain('mcp__cosyee__delegate');
-    expect(promptOff).not.toContain(' report --target');
+    expect(promptOff).not.toContain(' report --');
+    expect(promptOff).not.toContain('## 问题上报');
 
-    // 2. 开启状态启动新会话：委派指引包含上报脚本句（脚本路径为 evolve 包装脚本），不再注册 report_issue 工具
+    // 2. 开启状态启动新会话：提示词末尾包含问题上报段（脚本路径为 evolve 包装脚本），不再注册 report_issue 工具
     evolve.setEnabled(true);
     const rOn = mkStartable(evolve);
     rOn.start();
@@ -323,7 +324,9 @@ describe('Runner 主会话埋点', () => {
     expect(namesOn).not.toContain('report_issue');
     const argsOn = spawnMock.calls.at(-1)!.args;
     const promptOn = argsOn[argsOn.indexOf('--append-system-prompt') + 1]!;
-    expect(promptOn).toMatch(/cosyee-evolve'? report --target/);
+    expect(promptOn).toMatch(/cosyee-evolve'? report --point exec_issue --target/);
+    expect(promptOn).toContain('## 问题上报');
+    expect(promptOn).not.toContain(' report --target');
     expect(promptOn).not.toContain('mcp__cosyee__report_issue');
 
     // 3. 运行中再关闭：已运行的会话不再写入监控

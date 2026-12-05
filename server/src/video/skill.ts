@@ -5,6 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { agentApiCliHelperSource, agentApiFileExportLine, defaultAgentApiFile } from '../agentApiCli.js';
+import { cliEnvelopeSource, REDACT_FLAGS } from '../cliEnvelope.js';
 import { PLUGIN_NAME, shq } from '../browser/skill.js';
 import { fillTemplate, readSkillAsset, renderSkillDir, writeIfChanged } from '../skillAssets.js';
 
@@ -53,6 +54,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 ${agentApiCliHelperSource()}
+${cliEnvelopeSource()}
 
 const api = loadAgentApi();
 const sessionId = (process.env.COSYEE_SESSION_ID || '').trim() || undefined;
@@ -63,8 +65,23 @@ const POLL_WAIT_MS = 2000;
 const args = process.argv.slice(2);
 const cmd = args[0];
 
+// 信封对象：输入里第一个网址的域名（平台）；执行日志、经验库、冷却都按它归类
+const OBJECT = cmd === 'inspect' ? envFirstUrlHost(args.slice(1).join(' ')) : '';
+const ENVELOPE = createEnvelope({
+  skill: 'video',
+  bin: path.join(path.dirname(envFileURLToPath(import.meta.url)), 'cosyee-video'),
+  api: () => api,
+  redactFlags: ${JSON.stringify(REDACT_FLAGS)},
+  noteTypes: ['route', 'quirk'],
+  learnCmds: ['inspect'],
+  longCmds: ['inspect', 'wait', 'frames'],
+  exempt: ['status', 'cancel', 'wait', 'frames', 'notes', 'note'],
+});
+let T0 = 0;
+
 function outJson(obj, exitCode = 0) {
-  process.stdout.write(JSON.stringify(obj) + '\\n');
+  const out = ENVELOPE.finish(obj, { cmd, args: args.slice(1), object: OBJECT, rc: exitCode, t0: T0 });
+  process.stdout.write(JSON.stringify(out) + '\\n');
   if (exitCode !== 0) process.exit(exitCode);
 }
 
@@ -81,12 +98,30 @@ function usage(exitCode = 0) {
     '  frames <key> --from <时间> --to <时间> [--fps <n>|--count <n>] [--max-edge <px>]',
     '  status',
     '  cancel <jobId>',
+    '  notes [对象]',
+    '  note add <对象> --type <类型> --step "<动作 目标>"',
   ].join('\\n');
   process.stderr.write(msg + '\\n');
   process.exit(exitCode);
 }
 
 if (!cmd || cmd === '-h' || cmd === '--help') usage(cmd ? 0 : 2);
+
+if (cmd === 'notes' || cmd === 'note') {
+  const res = ENVELOPE.handleNotes(cmd, args.slice(1), ENVELOPE.currentObject());
+  process.stdout.write(JSON.stringify(res) + '\\n');
+  process.exit(res.ok ? 0 : 1);
+}
+
+// 冷却期内的对象：命令不执行，直接返回 COOLDOWN 信封
+{
+  const gate = ENVELOPE.begin(cmd, args.slice(1), OBJECT);
+  if (gate.blocked) {
+    process.stdout.write(JSON.stringify(gate.envelope) + '\\n');
+    process.exit(1);
+  }
+  T0 = gate.t0;
+}
 
 if (!api.apiUrl || !api.token) {
   fail('INTERNAL', '未找到本机服务（agent-api.json），也未设置 COSYEE_API_URL / COSYEE_AGENT_TOKEN。');

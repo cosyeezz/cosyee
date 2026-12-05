@@ -380,34 +380,43 @@ describe('cosyee-hello CLI 子命令', () => {
       expect(rMiss.code).toBe(0);
       expect(mock.reports).toHaveLength(1);
       expect(mock.reports[0]!.token).toBe('tok-hello-test');
+      // miss 转发到统一上报接口 point=hello.miss；对象与标题由服务端按声明和 cwd 生成
       expect(mock.reports[0]!.body).toMatchObject({
-        target: `hello:${mainKey}`,
-        kind: 'kb_miss',
+        point: 'hello.miss',
+        fields: { query: '支付回调超时', walked: 'billing/invoice', found: 'src/billing/webhook.ts\nsrc/billing/retry.ts' },
         sessionId: 'sess-hello',
       });
+      expect(mock.reports[0]!.body).not.toHaveProperty('kind');
+      expect(fs.realpathSync(String(mock.reports[0]!.body.cwd))).toBe(fs.realpathSync(repoDir));
       expect(mock.events.at(-1)).toMatchObject({ cmd: 'miss', args: '支付回调超时', hit: false });
-      expect(String(mock.reports[0]!.body.title)).toContain('支付回调超时');
-      expect(String(mock.reports[0]!.body.evidence_note)).toContain('query: 支付回调超时');
-      expect(String(mock.reports[0]!.body.evidence_note)).toContain('walked: billing/invoice');
-      expect(String(mock.reports[0]!.body.evidence_note)).toContain('src/billing/webhook.ts, src/billing/retry.ts');
 
-      // 7. check：正常时不上报；超 300 字上报 severe=true, kind=other
+      // 页脚写的是「逗号分隔」：一个参数里的逗号分隔路径拆成多行，与多个参数等价
+      const rMissComma = await runCli(
+        cliPath,
+        ['miss', '--query', '逗号分隔', '--found', 'src/billing/webhook.ts, src/billing/retry.ts'],
+        { cwd: repoDir, env: apiEnv },
+      );
+      expect(rMissComma.code).toBe(0);
+      expect(mock.reports.at(-1)!.body).toMatchObject({ fields: { query: '逗号分隔', found: 'src/billing/webhook.ts\nsrc/billing/retry.ts' } });
+      mock.reports.pop();
+
+      // 7. check：正常时不发事件；超 300 字发 check 事件（带超限文件，服务端内部记 sys.index_overflow，不走 report）
       const rCheckOk = await runCli(cliPath, ['check'], { cwd: repoDir, env: apiEnv });
       expect(rCheckOk.code).toBe(0);
       expect(rCheckOk.stdout).toContain('正常');
       expect(mock.reports).toHaveLength(1);
+      expect(mock.events.some((e) => e.cmd === 'check')).toBe(false);
 
       fs.writeFileSync(path.join(repoDir, 'docs', 'hello', 'auth', 'index.md'), '超'.repeat(HELLO_INDEX_LIMIT + 15));
       const rCheckOver = await runCli(cliPath, ['check'], { cwd: repoDir, env: apiEnv });
       expect(rCheckOver.code).toBe(0);
       expect(rCheckOver.stdout).toContain('超限');
-      expect(mock.reports).toHaveLength(2);
-      expect(mock.reports[1]!.body).toMatchObject({
-        target: `hello:${mainKey}`,
-        kind: 'other',
-        severe: true,
+      expect(mock.reports).toHaveLength(1);
+      expect(mock.events.at(-1)).toMatchObject({
+        cmd: 'check',
+        wsKey: mainKey,
+        over: [{ rel: 'auth/index.md', chars: HELLO_INDEX_LIMIT + 15 }],
       });
-      expect(String(mock.reports[1]!.body.title)).toContain('auth/index.md');
 
       // root 内部调用 check，上报失败时静默且不影响输出
       const rRootOffline = await runCli(cliPath, ['root'], {
@@ -435,8 +444,9 @@ describe('cosyee-hello CLI 子命令', () => {
         );
         expect(rWtMiss.code).toBe(0);
         const lastReport = mock.reports[mock.reports.length - 1]!;
-        expect(lastReport.body.target).toBe(`hello:${mainKey}`);
-        expect(lastReport.body.target).not.toBe(`hello:${encodeCwd(normalizeDir(fs.realpathSync(wtDir)))}`);
+        // 对象由服务端按 cwd 解析（helloWsKeyOf 把 worktree 归并到主仓库）；CLI 只带工作目录
+        expect(lastReport.body.point).toBe('hello.miss');
+        expect(fs.realpathSync(String(lastReport.body.cwd))).toBe(fs.realpathSync(wtDir));
       } finally {
         git(repoDir, ['worktree', 'remove', '--force', wtDir]);
       }

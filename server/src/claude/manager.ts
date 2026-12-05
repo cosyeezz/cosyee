@@ -67,7 +67,7 @@ import { type Announced, PLAN_APPROVED_NOTE } from './notices.js';
 import { type PersistedPrompt, PromptStore, sanitizeQuestions, toPendingPrompt } from './promptStore.js';
 import { TranslationStore } from '../translate/store.js';
 import { QueueStore, toQueueItems, type QueuedMessage } from './queueStore.js';
-import { type AgentDefaults, type DrainReason, delegatePrompt, isDenied, MODE_PROMPT, PATH_PROMPT, Runner, type RunnerStopInfo, type RunnerTimings, type TurnEndInfo, validateConfig } from './runner.js';
+import { type AgentDefaults, type DrainReason, delegatePrompt, isDenied, MODE_PROMPT, PATH_PROMPT, reportPrompt, Runner, type RunnerStopInfo, type RunnerTimings, type TurnEndInfo, validateConfig } from './runner.js';
 import type { AppParts } from '../systemPrompt/segments.js';
 import { readGlobalInjection } from '../hello/global.js';
 
@@ -2643,6 +2643,7 @@ export class Manager {
         sessionId: id,
         titleOf: (sid) => this.delegateTitleOf?.(sid) ?? this.sessions?.cachedTitle?.(sid) ?? '',
         isSkillEnabled: (name) => this.skills?.get()[name] !== 'off',
+        evolveEnabled: () => (this.evolve ? this.evolve.enabled : true),
         accountKind: (backend, accId) => this.resolveLedgerAccountKind(backend, accId),
         ...(this.onKiroTurnEnd ? { onKiroTurnEnd: this.onKiroTurnEnd } : {}),
         onEvents: (evs) => {
@@ -2884,7 +2885,7 @@ export class Manager {
     if (profile.subagents.mode !== 'native') {
       const disabled = new Set(profile.disabledAgents.delegate ?? []);
       const core = ['research', 'verify', 'implement', 'ui-review'].filter((n) => !disabled.has(n));
-      guidance = delegatePrompt(new Set(core), undefined, { reportIssue: this.evolve ? this.evolve.enabled : true });
+      guidance = delegatePrompt(new Set(core));
     }
     return {
       path: PATH_PROMPT,
@@ -2893,6 +2894,7 @@ export class Manager {
       global: readGlobalInjection('main'),
       caveman: this.cavemanPrompt?.() ?? '',
       peer: this.peerPromptOf(id),
+      report: reportPrompt(this.evolve ? this.evolve.enabled : true),
     };
   }
 

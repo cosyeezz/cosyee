@@ -1,42 +1,10 @@
 // 已解决页的一条变更：时间、原因、改了哪些文件（行级 diff，可展开）、单条回退。
-import { useMemo, useState } from 'react';
 import type { EvolveChange } from '@cosyee/shared';
-import { Chevron, Reveal } from '../context/Fold';
 import { ConfirmActionButton } from '../sidebar/ActionButtons';
 import { formatTokens } from '../context/formatTokens';
 import { formatAbsoluteTime } from '../sidebar/formatTime';
-import { collapseDiff, diffLines, diffStat, fmtAvg, fmtChangeRate, fmtPct, VERDICT_LABEL, VERDICT_TITLE } from './model';
-
-function FileDiff({ file, before, after }: { file: string; before: string; after: string }) {
-  const [open, setOpen] = useState(false);
-  const { rows, add, del } = useMemo(() => {
-    const ops = diffLines(before, after);
-    return { rows: collapseDiff(ops), ...diffStat(ops) };
-  }, [before, after]);
-  return (
-    <div className="cz-evolve-file">
-      <button type="button" className="cz-evolve-file__head" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
-        <Chevron open={open} size={13} />
-        <span className="cz-evolve-file__name" title={file}>{file}</span>
-        <span className="cz-evolve-file__stat"><b className="is-add">+{add}</b> <b className="is-del">-{del}</b></span>
-      </button>
-      <Reveal open={open}>
-        <pre className="cz-evolve-diff">
-          {rows.map((r, i) =>
-            r.t === 'gap' ? (
-              <span className="cz-evolve-diff__gap" key={i}>… 省略 {r.n} 行未改动</span>
-            ) : (
-              <span className={`cz-evolve-diff__line is-${r.t}`} key={i}>
-                <i aria-hidden="true">{r.t === 'add' ? '+' : r.t === 'del' ? '-' : ' '}</i>
-                {r.text || ' '}
-              </span>
-            ),
-          )}
-        </pre>
-      </Reveal>
-    </div>
-  );
-}
+import { FileDiff } from './DiffView';
+import { fmtAvg, fmtChangeRate, fmtPct, VERDICT_LABEL, VERDICT_TITLE } from './model';
 
 export function ChangeCard({
   change,

@@ -4,6 +4,8 @@ import { withStarts } from './segments.js';
 import { frontmatterDescription, splitFrontmatter } from '../skillsDisk.js';
 import {
   agentDesc,
+  APP_REPORT_DESC,
+  APP_REPORT_TITLE,
   DELEGATE_CONTEXT_DESC,
   DELEGATE_CONTEXT_TITLE,
   DELEGATE_NOTES_DESC,
@@ -28,6 +30,8 @@ export interface DelegatePromptParts {
   notes: string;
   /** 子代理全局偏好（readGlobalInjection('sub')），没有则空 */
   global: string;
+  /** 提示词尾部的「问题上报」段（自我优化开启时），没有则不传 */
+  report?: string;
   /** 环境上下文前缀（taskContext），没有则空 */
   context: string;
   skills: Array<{ name: string; body: string }>;
@@ -44,6 +48,7 @@ export function delegatePromptEvent(toolUseId: string, p: DelegatePromptParts): 
     agent: { name: p.agentName, prompt: p.agentPrompt },
     notes: p.notes,
     ...(p.global ? { global: p.global } : {}),
+    ...(p.report ? { report: p.report } : {}),
     ...(p.context ? { context: p.context } : {}),
     skills: p.skills.map((s) => {
       const desc = frontmatterDescription(splitFrontmatter(s.body).head);
@@ -102,6 +107,8 @@ export function delegateSystemPromptView(events: Json[] | null): SystemPromptVie
   if (notes) segs.push(seg({ id: 'app:notes', title: DELEGATE_NOTES_TITLE, source: 'app', channel: sysChannel, text: notes, descZh: DELEGATE_NOTES_DESC }));
   const global = str(ev.global);
   if (global) segs.push(seg({ id: 'user:global', title: USER_GLOBAL_TITLE, source: 'user', channel: sysChannel, text: global }));
+  const report = str(ev.report);
+  if (report) segs.push(seg({ id: 'app:report', title: APP_REPORT_TITLE, source: 'app', channel: sysChannel, text: report, descZh: APP_REPORT_DESC }));
   const context = str(ev.context);
   if (context) {
     segs.push(seg({ id: 'context:env', title: DELEGATE_CONTEXT_TITLE, source: 'context', channel: 'message', text: context, lang: langOf(context), descZh: DELEGATE_CONTEXT_DESC }));

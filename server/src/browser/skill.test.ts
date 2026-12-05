@@ -546,7 +546,7 @@ esac
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
-  });
+  }, 20_000);
 
   it('agentHome：只在调用 $BIN 时临时设置 HOME/USERPROFILE，不全局导出也不破坏 sites 分支', async () => {
     const script = wrapperScript({

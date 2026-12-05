@@ -5,6 +5,8 @@ import {
   APP_MODE_DESC,
   APP_PATH_DESC,
   APP_PEER_DESC,
+  APP_REPORT_DESC,
+  APP_REPORT_TITLE,
   CLI_HEADINGS,
   CLI_INTRO,
   langOf,
@@ -21,6 +23,8 @@ export interface AppParts {
   global?: string;
   caveman?: string;
   peer?: string;
+  /** 提示词尾部的问题上报段（开启自我优化时） */
+  report?: string;
 }
 
 const GLOBAL_MARK = '用户全局偏好：';
@@ -44,6 +48,7 @@ const APP_DEFS: Array<{
   { key: 'global', mark: GLOBAL_MARK, seg: { id: 'user:global', title: USER_GLOBAL_TITLE, source: 'user', channel: 'system' } },
   { key: 'caveman', mark: CAVEMAN_MARK, seg: { id: 'user:caveman', title: USER_CAVEMAN_TITLE, source: 'user', channel: 'system' } },
   { key: 'peer', seg: { id: 'app:peer', title: '跨机委派说明', source: 'app', channel: 'system', descZh: APP_PEER_DESC } },
+  { key: 'report', seg: { id: 'app:report', title: APP_REPORT_TITLE, source: 'app', channel: 'system', descZh: APP_REPORT_DESC } },
 ];
 
 /** Windows 下 .cmd 转发会把换行压成空格，两种形态都试 */
@@ -178,5 +183,5 @@ export function makeVersion(hash: string, at: number | null, full: string, app: 
 
 /** 没有落盘记录时，按当前配置重拼本应用追加的段（顺序同 runner buildArgs） */
 export function reconstructAppParts(app: AppParts): string {
-  return [app.path, app.mode, app.guidance, app.global, app.caveman, app.peer].filter(Boolean).join(' ');
+  return [app.path, app.mode, app.guidance, app.global, app.caveman, app.peer, app.report].filter(Boolean).join(' ');
 }

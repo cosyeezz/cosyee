@@ -160,7 +160,7 @@ async function postReport(payload, { silent = false } = {}) {
 }
 
 // 查询事件（面板指标用）：最多等 1 秒，任何失败都吞掉，不影响命令输出
-async function postEvent(ws, cmd, { args = '', leaves = [], paths = [], hit = true } = {}) {
+async function postEvent(ws, cmd, { args = '', leaves = [], paths = [], hit = true, over } = {}) {
   try {
     const api = loadAgentApi();
     if (!api.apiUrl || !api.token) return;
@@ -173,6 +173,7 @@ async function postEvent(ws, cmd, { args = '', leaves = [], paths = [], hit = tr
       leaves,
       paths,
       hit,
+      ...(over ? { over } : {}),
     });
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), 1000);
@@ -356,22 +357,8 @@ async function runCheck(ws, { silent = false } = {}) {
     }
     if (over) overItems.push({ rel: f.rel, chars });
   }
-  for (const item of overItems) {
-    try {
-      await postReport(
-        {
-          target: \`hello:\${ws.wsKey}\`,
-          kind: 'other',
-          severe: true,
-          title: \`项目知识索引超字数：\${item.rel}\`,
-          evidence_note: \`docs/hello/\${item.rel} 当前 \${item.chars} 字，超过上限 \${HELLO_INDEX_LIMIT} 字\`,
-        },
-        { silent: true },
-      );
-    } catch {
-      // 上报失败静默，不影响输出
-    }
-  }
+  // 索引超字数是程序判定的系统信号：不能走 report（sys.* 拒绝外部上报），由服务端收到 check 事件后内部记 sys.index_overflow
+  if (overItems.length) await postEvent(ws, 'check', { over: overItems, hit: false });
 }
 
 function formatLeafOutput(ws, rel, content) {
@@ -590,13 +577,15 @@ async function main() {
       process.exit(2);
     }
     const walked = walkedParts.join(' ').trim();
-    const found = foundParts.filter(Boolean);
+    // 页脚写的是「逗号分隔」：一个参数里的多个路径按逗号拆开，与空格分隔的多个参数等价
+    const found = foundParts.flatMap((p) => p.split(',')).map((p) => p.trim()).filter(Boolean);
+    // 转发到统一上报接口 point=hello.miss：字段校验（found 路径须存在）在服务端做
     await postReport({
-      target: \`hello:\${ws.wsKey}\`,
-      kind: 'kb_miss',
-      title: \`知识库未命中：\${query.slice(0, 60)}\`,
+      point: 'hello.miss',
+      fields: { query, ...(walked ? { walked } : {}), ...(found.length ? { found: found.join('\\n') } : {}) },
       ...((process.env.COSYEE_SESSION_ID || '').trim() ? { sessionId: process.env.COSYEE_SESSION_ID.trim() } : {}),
-      evidence_note: \`query: \${query}\\nwalked: \${walked || '（无）'}\\nfound: \${found.length ? found.join(', ') : '（无）'}\`,
+      ...((process.env.COSYEE_TASK_ID || '').trim() ? { taskId: process.env.COSYEE_TASK_ID.trim() } : {}),
+      cwd: ws.baseDir,
     });
     await postEvent(ws, 'miss', { args: query, hit: false });
     console.log(\`已上报未命中记录（target: hello:\${ws.wsKey}）。\`);

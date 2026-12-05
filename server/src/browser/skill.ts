@@ -9,6 +9,7 @@ import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { agentApiFileExportLine, defaultAgentApiFile } from '../agentApiCli.js';
+import { browserEnvelopeScript } from '../cliEnvelope.js';
 import type { BrowserInstall } from './install.js';
 import { fillTemplate, readSkillAsset, renderSkillDir, writeIfChanged } from '../skillAssets.js';
 
@@ -28,6 +29,10 @@ export interface BrowserPluginOptions {
   agentHome?: string;
   /** agent-api.json 绝对路径覆盖（默认取 cosyeeHome()/agent-api.json，传 null 不写入） */
   agentApiFile?: string | null;
+  /** Node / Electron 可执行文件路径（信封助手用），默认 process.execPath */
+  nodePath?: string;
+  /** 当前是否运行在 Electron 下（需要 ELECTRON_RUN_AS_NODE=1） */
+  isElectron?: boolean;
 }
 
 /**
@@ -145,6 +150,35 @@ export interface WrapperPaths {
   agentHome?: string;
   /** agent-api.json 绝对路径（未传或 null 时不导出） */
   agentApiFile?: string | null;
+  /** 信封助手（cosyee-browser-envelope.mjs）：冷却拦截、执行日志、经验库与 stderr 信封行；不传则不接入 */
+  envelope?: { nodeBin: string; script: string; isElectron: boolean };
+}
+
+/** 包装脚本里的信封钩子：命令的 stdout 原样透传，信封字段只写 stderr 单行（`[envelope] ` + JSON） */
+function envelopeHookSh(e: WrapperPaths['envelope']): string {
+  if (!e) return '';
+  return `ENV_NODE=${shq(e.nodeBin)}
+ENV_JS=${shq(e.script)}
+_envn() { ${e.isElectron ? 'ELECTRON_RUN_AS_NODE=1 ' : ''}"$ENV_NODE" "$ENV_JS" "$@"; }
+# 信封：冷却期内直接返回 COOLDOWN（不执行）；其余命令照常执行，stdout 逐字不变，结束后在 stderr 补一行提示（有需要时）
+if [ -z "\${COSYEE_ENV_INNER:-}" ] && [ -f "$ENV_JS" ]; then
+  _ECMD=\${1:-}
+  case "$_ECMD" in --profile) _ECMD=\${3:-} ;; --profile=*) _ECMD=\${2:-} ;; esac
+  case "$_ECMD" in
+    notes|note) [ "$_ECMD" = "\${1:-}" ] || { echo "notes / note 不带 --profile" >&2; exit 2; }; _envn "$@"; exit $? ;;
+    ''|-h|--help|profiles|sites|skills|close|quit|exit|install|upgrade) ;;
+    *)
+      _ET0=$(_envn pre -- "$@"); _ER=$?
+      [ "$_ER" -eq 6 ] && exit 6
+      _EERR=$(mktemp 2>/dev/null || printf '%s' "\${TMPDIR:-/tmp}/cosyee-browser-env-$$.err")
+      COSYEE_ENV_INNER=1 sh "$0" "$@" 2>"$_EERR"; _ERC=$?
+      cat "$_EERR" >&2
+      _envn post --rc "$_ERC" --t0 "$_ET0" --err "$_EERR" -- "$@"
+      rm -f "$_EERR"
+      exit "$_ERC" ;;
+  esac
+fi
+`;
 }
 
 /**
@@ -298,7 +332,7 @@ fi
 [ -f "$SKILLS/core/SKILL.md" ] && export AGENT_BROWSER_SKILLS_DIR="$SKILLS"
 unset AGENT_BROWSER_NAMESPACE AGENT_BROWSER_SESSION
 
-PROFILE=default
+${envelopeHookSh(p.envelope)}PROFILE=default
 case "$1" in
   --profile) [ $# -ge 2 ] || { echo "--profile 后面要写身份 id" >&2; exit 2; }; PROFILE=$2; shift 2 ;;
   --profile=*) PROFILE=\${1#--profile=}; shift ;;
@@ -495,6 +529,8 @@ export function ensureBrowserPlugin(o: BrowserPluginOptions): string {
   const rawApiFile = o.agentApiFile !== undefined ? o.agentApiFile : defaultAgentApiFile();
   const agentApiFile = rawApiFile ? posixPath(rawApiFile, platform) : null;
   const agentHome = posixPath(o.agentHome ?? os.homedir(), platform);
+  const envelopeScript = path.join(o.pluginDir, 'bin', 'cosyee-browser-envelope.mjs');
+  writeIfChanged(envelopeScript, browserEnvelopeScript(), 0o644);
   writeIfChanged(
     wrapper,
     wrapperScript({
@@ -503,6 +539,11 @@ export function ensureBrowserPlugin(o: BrowserPluginOptions): string {
       skillsDir: posixPath(o.install.skillsDir(), platform),
       agentHome,
       agentApiFile,
+      envelope: {
+        nodeBin: posixPath(o.nodePath ?? process.execPath, platform),
+        script: posixPath(envelopeScript, platform),
+        isElectron: o.isElectron ?? Boolean(process.versions.electron),
+      },
     }),
     0o755,
   );

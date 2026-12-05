@@ -5,6 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { agentApiCliHelperSource, agentApiFileExportLine, defaultAgentApiFile } from '../agentApiCli.js';
+import { cliEnvelopeSource, REDACT_FLAGS } from '../cliEnvelope.js';
 import { PLUGIN_NAME, shq } from '../browser/skill.js';
 import { renderSkillDir, writeIfChanged } from '../skillAssets.js';
 
@@ -36,12 +37,33 @@ const DRAINING_NOTICE = '已开始排空与重启，本轮将结束，重启后�
 
 __AGENT_API_HELPER__
 
+__ENVELOPE__
+
 const api = loadAgentApi();
 
 const args = process.argv.slice(2);
 const cmd = args[0];
-// run 的 stdout 留给子进程，env 的 stdout 会被 eval：这两个命令的错误写到 stderr
+// run 的 stdout 留给子进程，env 的 stdout 会被 eval：这两个命令的错误写到 stderr，也不加信封字段
 const errorStream = cmd === 'run' || cmd === 'env' ? process.stderr : process.stdout;
+const NOENV = cmd === 'run' || cmd === 'env' || cmd === 'rebuild';
+// 信封对象：install 的目标；执行日志与经验库按它归类
+const OBJECT = cmd === 'install' ? (args[1] || '').trim().toLowerCase().replace(/[^a-z0-9._-]/g, '') : '';
+const ENVELOPE = createEnvelope({
+  skill: PACK,
+  bin: path.join(path.dirname(envFileURLToPath(import.meta.url)), NAME),
+  api: () => api,
+  redactPos: { run: 'all' },
+  redactFlags: __REDACT_FLAGS__,
+  noteTypes: ['route', 'quirk'],
+  longCmds: ['install', 'wait', 'run', 'rebuild'],
+  exempt: ['doctor', 'wait', 'env', 'notes', 'note'],
+  // 任意程序的退出码不算 CLI 失败，不通知服务端
+  noPost: ['run', 'rebuild'],
+});
+let T0 = 0;
+function finishEnvelope(result, rc) {
+  return ENVELOPE.finish(result, { cmd, args: args.slice(1), object: OBJECT, rc, t0: T0 });
+}
 
 class CliError extends Error {
   constructor(code, message, hint) {
@@ -55,8 +77,10 @@ function fail(code, message, hint) {
   throw new CliError(code, message, hint);
 }
 
+// JSON 输出统一过信封（补 next / read / notes / learn 并写执行日志）；run / env / rebuild 的 stdout 不加信封
 function outJson(obj) {
-  process.stdout.write(JSON.stringify(obj) + '\n');
+  const out = NOENV ? obj : finishEnvelope(obj, obj.ok === false ? 1 : 0);
+  process.stdout.write(JSON.stringify(out) + '\n');
 }
 
 function usage(exitCode) {
@@ -67,6 +91,8 @@ function usage(exitCode) {
     '  wait <jobId>                    继续等待安装任务',
     '  run [--] <命令> [参数...]       按需补装依赖后，在托管环境里运行命令',
     '  env [--shell sh|powershell]     输出可 eval 的环境变量设置语句',
+    '  notes [对象]                    查看该对象的历史经验',
+    '  note add <对象> --type <类型> --step "<动作 目标>"   记一条经验（note mark <对象> <id> ok|fail 标记成败）',
   ];
   if (PACK === 'toolkit') {
     lines.push('  rebuild                         在源码仓库改完代码后，触发拉取、编译、排空并重启本服务');
@@ -497,6 +523,8 @@ async function main() {
 
   if (cmd === 'run') {
     await runCommand();
+    // 子进程的输出不加信封；只记执行日志（参数只记长度）
+    finishEnvelope(process.exitCode ? { ok: false, error: { code: 'EXIT', message: '退出码 ' + process.exitCode } } : { ok: true, data: null }, process.exitCode || 0);
     return;
   }
 
@@ -510,11 +538,31 @@ async function main() {
 
 if (!cmd || cmd === '-h' || cmd === '--help') usage(cmd ? 0 : 2);
 
+// 经验库：notes 查看、note add / mark 记录（不经过冷却与执行日志）
+if (cmd === 'notes' || cmd === 'note') {
+  const res = ENVELOPE.handleNotes(cmd, args.slice(1), ENVELOPE.currentObject());
+  process.stdout.write(JSON.stringify(res) + '\n');
+  process.exit(res.ok ? 0 : 1);
+}
+
+// 冷却期内的对象：命令不执行，直接返回 COOLDOWN 信封
+{
+  const gate = ENVELOPE.begin(cmd, args.slice(1), OBJECT);
+  if (gate.blocked) {
+    (NOENV ? process.stderr : process.stdout).write(JSON.stringify(gate.envelope) + '\n');
+    process.exit(1);
+  }
+  T0 = gate.t0;
+}
+
 // 用 exitCode 而不是 process.exit：让输出写完、连接自己收尾
 main().catch((e) => {
   const error = { code: e instanceof CliError ? e.code : 'INTERNAL', message: e instanceof Error ? e.message : String(e) };
   if (e instanceof CliError && e.hint) error.hint = e.hint;
-  errorStream.write(JSON.stringify({ ok: false, error }) + '\n');
+  const result = { ok: false, error };
+  // run / env / rebuild：错误原样写（run 写 stderr），只记执行日志；其余命令的错误也过信封
+  const out = finishEnvelope(result, 1);
+  errorStream.write(JSON.stringify(NOENV ? result : out) + '\n');
   process.exitCode = 1;
 });
 `;
@@ -522,7 +570,10 @@ main().catch((e) => {
 /** 零依赖 CLI（cosyee-<包>.mjs）源码 */
 export function packCliSource(pack: string): string {
   assertPackName(pack);
-  return CLI_TEMPLATE.replace('__PACK__', pack).replace('__AGENT_API_HELPER__', () => agentApiCliHelperSource());
+  return CLI_TEMPLATE.replace('__PACK__', pack)
+    .replace('__AGENT_API_HELPER__', () => agentApiCliHelperSource())
+    .replace('__ENVELOPE__', () => cliEnvelopeSource())
+    .replace('__REDACT_FLAGS__', () => JSON.stringify(REDACT_FLAGS));
 }
 
 /** POSIX sh 包装脚本 */

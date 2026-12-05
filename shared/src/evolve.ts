@@ -5,7 +5,8 @@
 //   POST /api/evolve/settings    { enabled: boolean }               → { ok: true; enabled: boolean }
 //   GET  /api/evolve/issues?status=open|verifying|resolved|ignored|watching|archived → EvolveIssueList
 //   POST /api/evolve/issues/:id  { status?, layer? }               → EvolveIssue
-//   POST /api/evolve/report      EvolveReportInput                  → { ok: true; issue?: EvolveIssue; ignored?: true } | 400 { error }
+//   POST /api/evolve/report      EvolveReportInput                  → { ok: true; issue?: EvolveIssue; ignored?: true } | 400 { error }（按上报点声明校验；带 kind 或 sys.* 一律 400）
+//   GET  /api/evolve/points                                         → { points: EvolvePointInfo[] }（可上报的点）
 //   GET  /api/evolve/list?target=                                   → EvolveListResult（cosyee-evolve list 用）
 //   POST /api/evolve/apply       EvolveApplyInput                   → { ok: true; change: EvolveChange } | 400 { error; details? }
 //   POST /api/evolve/revert      { changeId }                       → { ok: true } | 400 { error }
@@ -14,6 +15,9 @@
 //   GET  /api/evolve/memory                                         → EvolveMemoryView（面板「记忆」页，只读）
 //   POST /api/evolve/merge       { file; content }                  → { ok: true }（合并出厂更新：写入合并结果并把底稿推进到新出厂版本）
 //   POST /api/evolve/promote     { file }                           → { ok: true }（仅源码模式：用户副本回写为出厂版本）
+//   POST /api/evolve/promote     { growth: '<对象目录>/<文件名>' }   → { ok: true }（仅源码模式：用户层 growth/points.json|spec.json 回写为出厂版本）
+//   GET  /api/evolve/skills                                         → { skills: EvolveSkillRow[] }（面板专用）
+//   GET  /api/evolve/growth/overview                                → EvolveGrowthOverview（面板专用）
 //   GET  /api/evolve/changes                                        → { changes: EvolveChange[] }
 //   POST /api/evolve/hello-event HelloEventInput                   → { ok: true }（hello CLI 每次查询后发；同时接受 agent token）
 //   GET  /api/evolve/metrics                                        → EvolveMetrics（面板「指标」页，缓存 5 分钟）
@@ -143,12 +147,30 @@ export interface Evidence {
   note?: string;
 }
 
+/** 问题的定位点：在哪个会话 / 任务 / 工具调用里发生；缺失 = 无定位点（存量数据、系统信号补不出来时） */
+export interface IssueAnchor {
+  sessionId?: string;
+  taskId?: string;
+  toolUseId?: string;
+  source?: string;
+}
+
+/** 迁移后无法归入任何上报点的旧通用上报：只保留素材，不进指标 */
+export const LEGACY_POINT = 'legacy';
+
 export interface EvolveIssue {
   id: string;
-  /** target + kind + 规范化标题，用于去重 */
+  /** 对象 + 上报点 id + 去重键，用于去重 */
   key: string;
   target: EvolveTarget;
+  /** 上报点 id：sys.<信号> / exec_issue / <对象声明的点，如 hello.miss> / legacy */
+  point: string;
+  /** 由上报点派生的显示分类（sys.slow_call → slow_call、hello.miss → kb_miss、其余 other） */
   kind: IssueKind;
+  /** 最近一次上报的定位点；缺失 = 无定位点 */
+  anchor?: IssueAnchor;
+  /** point=legacy 的记录迁移前的状态（迁移后状态一律为 archived） */
+  legacyStatus?: IssueStatus;
   layer: IssueLayer;
   severe: boolean;
   title: string;
@@ -238,17 +260,24 @@ export interface EvolveMemoryView {
   thresholds: { count: number; days: number };
 }
 
+/** POST /api/evolve/report：按上报点声明上报；带旧的 kind 字段直接 400；sys.* 不接受 */
 export interface EvolveReportInput {
-  target: string;
-  kind: IssueKind;
-  title: string;
-  layer?: IssueLayer;
-  suggestion?: string;
-  severe?: boolean;
-  evidence_note?: string;
+  point: string;
+  /** 声明的字段（字符串值） */
+  fields: Record<string, string>;
   sessionId?: string;
+  taskId?: string;
+  /** 上报命令所在目录（hello.miss 的 found 相对工作区根目录校验、定位工作区） */
+  cwd?: string;
   jobId?: string;
   source?: IssueSource;
+}
+
+/** GET /api/evolve/points：CLI 提示可选上报点用 */
+export interface EvolvePointInfo {
+  id: string;
+  trigger: string;
+  fields: { name: string; required: boolean; validator: string }[];
 }
 
 /** 单个对象的汇总（面板左列、提醒） */
@@ -303,6 +332,52 @@ export interface EvolveListResult {
   workspaces?: EvolveWorkspaceInfo[];
   /** 涉及到的内置 skill 的 token 用量与上限（只能往下调） */
   skillTokens?: EvolveSkillTokens[];
+  /** skill 对象（内置 / 自装 / evolve 自身）的结构明细：各项实际值与上限（软上限，超限只标记） */
+  skillStructures?: EvolveSkillStructure[];
+}
+
+/** 一项可计数的实际值与上限；limit 缺省 = 没有上限 */
+export interface EvolveMetric {
+  actual: number;
+  limit?: number;
+  over: boolean;
+}
+
+/** 软上限超限项：apply 照常写入，结果与变更记录里标注 */
+export interface EvolveOverLimit {
+  /** 如 `description`、`SKILL.md`、`## 节名`、`references/a.md`、`硬性规则`、`token:正文` */
+  item: string;
+  actual: number;
+  limit: number;
+}
+
+export type EvolveSkillSpecType = 'specialist' | 'catalog';
+
+/** `growth/<对象目录>/spec.json` 规范配置 */
+export interface EvolveSkillSpec {
+  type: EvolveSkillSpecType;
+  descriptionMax: number;
+  skillMdMax: number;
+  sectionMax: number;
+  referenceMax: number;
+  /** 按条件才用内容占比阈值（0–1，人工评估用，程序不判） */
+  conditionalRatio: number;
+  hardRuleMax: number;
+}
+
+export interface EvolveSkillStructure {
+  target: string;
+  /** 是否有 spec.json（false = 用全局默认） */
+  hasSpec: boolean;
+  specType?: EvolveSkillSpecType;
+  conditionalRatio?: number;
+  description: EvolveMetric;
+  skillMd: EvolveMetric;
+  /** 按 `##` 切分；第一个 `##` 之前的内容记为「（前言）」 */
+  sections: ({ name: string } & EvolveMetric)[];
+  references: ({ file: string } & EvolveMetric)[];
+  hardRules: EvolveMetric;
+  overLimits: EvolveOverLimit[];
 }
 
 export interface EvolveSkillTokens {
@@ -341,6 +416,8 @@ export interface EvolveApplyInput {
   files: { file: string; before: string; after: string; delete?: boolean }[];
   reasons: string[];
   issueIds: string[];
+  /** 改自装 skill 原件（skill:user:*）时必须带：已批准的待审批卡片 id */
+  proposalId?: string;
 }
 
 export interface EvolveChange {
@@ -350,6 +427,10 @@ export interface EvolveChange {
   files: { file: string; before: string; after: string; delete?: boolean; created?: boolean }[];
   reasons: string[];
   issueIds: string[];
+  /** 本次写入后 skill 对象的软上限超限项（不拒绝写入，留到优化时处理） */
+  overLimits?: EvolveOverLimit[];
+  /** 改自装 skill 原件时批准它的待审批卡片 id */
+  proposalId?: string;
   revertedAt?: number;
   /** 验证期内复发的问题 */
   regressions?: { issueId: string; at: number }[];
@@ -404,6 +485,8 @@ export interface MonitorToolStat {
 
 export interface OrphanProcess {
   jobId: string;
+  /** 任务自有 id（dlg_...，即 COSYEE_TASK_ID）；定位点用 */
+  conversationId?: string;
   sessionId: string;
   at: number;
   procs: { pid: number; ppid: number; cmd: string }[];
@@ -570,7 +653,7 @@ export interface NetworkFixPrompt {
 }
 
 /** hello CLI 的查询命令 */
-export type HelloEventCmd = 'root' | 'open' | 'read' | 'section' | 'miss';
+export type HelloEventCmd = 'root' | 'open' | 'read' | 'section' | 'miss' | 'check';
 
 /** hello CLI 每次查询后发的事件 */
 export interface HelloEventInput {
@@ -585,16 +668,34 @@ export interface HelloEventInput {
   paths: string[];
   /** 是否命中了叶子 */
   hit: boolean;
+  /** cmd=check 时：超过字数上限的索引文件（服务端据此内部记 sys.index_overflow，不当作查询事件） */
+  over?: { rel: string; chars: number }[];
 }
 
 export interface HelloEvent extends HelloEventInput {
   at: number;
+  /** 上报点 id（旧文件没有；hello 查询事件为 hello.use） */
+  point?: string;
+  /** 事件所属对象（旧文件没有；hello 事件为 hello:<wsKey>） */
+  target?: string;
+}
+
+/** 上报点命中事件（与 hello 查询事件同文件；没有 wsKey，hello 指标读不到它） */
+export interface PointHitEvent {
+  at: number;
+  point: string;
+  target: string;
+  sessionId?: string;
+  taskId?: string;
+  type: 'hit';
 }
 
 /** 一个工作区在一个时间窗口内的 hello 指标；比例与均值在样本为 0 时为 null */
 export interface HelloMetricWindow {
   /** hello 事件数 */
   events: number;
+  /** hello.miss 命中数 / hello 事件数 */
+  missRate: number | null;
   /** 窗口内有检索调用（Grep/Glob/Read）或 hello 事件的会话数 */
   sessions: number;
   /** 其中在第一次 Grep/Glob/Read 之前用过 hello 的会话数 */
@@ -616,7 +717,7 @@ export interface HelloWsMetrics {
   d30: HelloMetricWindow;
   /** 可能过期的叶子数（只属于一个叶子的文件比叶子提交得晚；低权重提示，不记问题） */
   staleLeaves: number;
-  /** 未处理的 kb_miss 问题数 */
+  /** 近 30 天 hello.miss 命中数 */
   kbMiss: number;
   /** 拿不到会话 cwd 时为 true：样本只含用过 hello 的会话 */
   helloOnlySample: boolean;
@@ -645,4 +746,112 @@ export interface EvolveMetrics {
   at: number;
   hello: HelloWsMetrics[];
   agents: AgentMetrics[];
+}
+
+/** 待审批卡片的逐条结论 */
+export const PROPOSAL_VERDICTS = ['adopt', 'adopt_modified', 'watch', 'to_code', 'reject'] as const;
+export type ProposalVerdict = (typeof PROPOSAL_VERDICTS)[number];
+
+export interface ProposalItem {
+  id: string;
+  title: string;
+  evidence: { diff?: string; rules?: string; migration?: string; rendered?: string };
+  verdict?: ProposalVerdict;
+}
+
+export interface ProposalDecision {
+  itemId: string;
+  verdict: ProposalVerdict;
+  note?: string;
+}
+
+/** 待审批卡片：evolve 会话提交，用户在面板逐条处理 */
+export interface EvolveProposal {
+  id: string;
+  createdAt: number;
+  /** 发起的 evolve 会话；处理结论发回这里 */
+  sessionId: string;
+  /** 对象 id（如 skill:user:<name>） */
+  target: string;
+  /** 三行摘要 */
+  summary: string[];
+  items: ProposalItem[];
+  issueIds: string[];
+  status: 'pending' | 'resolved';
+  decisions: ProposalDecision[];
+  resolvedAt?: number;
+}
+
+export interface EvolveProposalInput {
+  sessionId: string;
+  target: string;
+  summary: string[];
+  items: { id: string; title: string; evidence?: ProposalItem['evidence'] }[];
+  issueIds?: string[];
+}
+
+/** GET /api/evolve/skills：面板 Skill 页的一行（全部内置 + 自装 skill） */
+export interface EvolveSkillRow {
+  /** 对象 id，如 skill:cosyee:hello、skill:user:foo、evolve */
+  target: string;
+  /** 展示名（skill 短名） */
+  name: string;
+  kind: 'builtin' | 'user';
+  /** 是否在纳入成长名单里 */
+  included: boolean;
+  /** 能否纳入成长（isGrowthCandidate） */
+  candidate: boolean;
+  /** 读不到文件时为 null（如自装 skill 已删除） */
+  structure: EvolveSkillStructure | null;
+  /** 未处理问题数（open + verifying） */
+  openIssues: number;
+}
+
+/** 一个上报点在一个窗口内的统计；比率在使用次数为 0 时为 null */
+export interface EvolvePointStat {
+  target: string;
+  point: string;
+  trigger: string;
+  hits7: number;
+  uses7: number;
+  hits30: number;
+  uses30: number;
+  rate30: number | null;
+  /** 使用次数的来源：hello 事件 / CLI 执行日志 / 无来源 */
+  usesFrom: 'hello' | 'trace' | 'none';
+}
+
+/** 经验库里一个对象的汇总 */
+export interface EvolveNoteGroup {
+  skill: string;
+  object: string;
+  /** 有效条数（未过期） */
+  valid: number;
+  expired: number;
+  top: { text: string; score: number; verifiedAt?: number }[];
+}
+
+/** 知识库（growth 层）里一个对象目录 */
+export interface EvolveKnowledgeEntry {
+  target: string;
+  /** growth 下的目录名（对象 id 的 `:` 编码为 `__`）；写入出厂时用 `<dir>/<文件名>` */
+  dir: string;
+  files: {
+    /** 如 points.json、spec.json */
+    name: string;
+    /** 用户层是否有覆盖 */
+    user: boolean;
+    /** 用户层与出厂层内容不同（可写入出厂） */
+    differs: boolean;
+    mtime?: number;
+  }[];
+}
+
+/** GET /api/evolve/growth/overview：自成长页 */
+export interface EvolveGrowthOverview {
+  points: EvolvePointStat[];
+  notes: EvolveNoteGroup[];
+  knowledge: EvolveKnowledgeEntry[];
+  /** 是否源码模式（决定能否写入出厂） */
+  sourceMode: boolean;
 }
