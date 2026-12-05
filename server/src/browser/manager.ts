@@ -44,6 +44,7 @@ const PROFILE_CLEANUP_POLL_MS = 200;
 const PROFILE_CLEANUP_TIMEOUT_MS = 5_000;
 /** 有人在看面板时，多久刷新一次子代理的标签页 */
 const CHILD_POLL_MS = 2_000;
+const WATCH_DEBOUNCE_MS = 200;
 
 export type ExecFileFn = (
   file: string,
@@ -366,7 +367,15 @@ export class BrowserSession {
   /** 主会话最后一个不属于子代理的活动页（子代理弹窗被主会话接管时切回它） */
   private lastMain: string | null = null;
 
-  constructor(private readonly opts: SessionOptions) {}
+  /** 浏览器级 CDP 连接：订阅 Target.targetCreated，子代理页被主会话接管时立刻触发守护 */
+  private watchWs: WebSocket | null = null;
+  private watchUrl: string | null = null;
+  private watchDebounce: NodeJS.Timeout | null = null;
+
+  constructor(private readonly opts: SessionOptions) {
+    // 子代理守护不依赖面板：定时看登记目录，没有子会话时不跑任何命令
+    this.startChildPoll();
+  }
 
   inWindow(): boolean {
     return this.win !== null;
@@ -1035,11 +1044,77 @@ export class BrowserSession {
     this.childTimer.unref?.();
   }
 
+  /** 守护定时器常驻（没有子会话时每轮只读一次登记目录），不再随面板连接停止 */
   private syncChildPoll(): void {
-    if (this.clients.size === 0 && this.childTimer) {
-      clearInterval(this.childTimer);
-      this.childTimer = null;
+    this.startChildPoll();
+  }
+
+  /** 主会话的后台进程在跑（面板没 start 过也算：服务重启后 daemon 仍在） */
+  private mainAlive(): boolean {
+    if (this.started) return true;
+    const pid = (this.opts.execDeps?.readDaemonPid ?? readDaemonPid)(this.daemonPidFile());
+    if (!pid) return false;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
     }
+  }
+
+  /** 连浏览器 CDP 订阅 page 创建事件；已连着同一地址就不动 */
+  private ensureWatch(cdpUrl: string): void {
+    if (this.watchWs && this.watchUrl === cdpUrl) return;
+    this.stopWatch();
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(cdpUrl, { perMessageDeflate: false });
+    } catch {
+      return;
+    }
+    this.watchWs = ws;
+    this.watchUrl = cdpUrl;
+    const drop = (): void => {
+      if (this.watchWs === ws) {
+        this.watchWs = null;
+        this.watchUrl = null; // 下一轮轮询会重连
+      }
+    };
+    ws.on('open', () => ws.send(JSON.stringify({ id: 1, method: 'Target.setDiscoverTargets', params: { discover: true } })));
+    ws.on('message', (data) => {
+      let m: { method?: unknown; params?: { targetInfo?: { type?: unknown } } };
+      try {
+        m = JSON.parse(String(data));
+      } catch {
+        return;
+      }
+      if (m.method !== 'Target.targetCreated' || m.params?.targetInfo?.type !== 'page') return;
+      // 稍等一下，让子会话先完成 pin 再判断
+      if (this.watchDebounce) clearTimeout(this.watchDebounce);
+      this.watchDebounce = setTimeout(() => {
+        this.watchDebounce = null;
+        void this.refreshChildren();
+      }, WATCH_DEBOUNCE_MS);
+      this.watchDebounce.unref?.();
+    });
+    ws.on('close', drop);
+    ws.on('error', () => {
+      drop();
+      ws.terminate();
+    });
+  }
+
+  private stopWatch(): void {
+    if (this.watchDebounce) clearTimeout(this.watchDebounce);
+    this.watchDebounce = null;
+    const ws = this.watchWs;
+    this.watchWs = null;
+    this.watchUrl = null;
+    if (!ws) return;
+    ws.removeAllListeners('message');
+    ws.on('error', () => { /* 关闭中忽略 */ });
+    if (ws.readyState === WebSocket.OPEN) ws.close();
+    else ws.terminate();
   }
 
   /**
@@ -1057,12 +1132,15 @@ export class BrowserSession {
       this.hasChildren = sessions.length > 0;
       const live = sessions.filter((s) => this.childAlive(s));
       for (const s of sessions) if (!live.includes(s)) fs.rmSync(this.childMarker(s), { force: true }); // 会话已经没了
-      if (live.length === 0 || this.win || !this.started) {
-        if (live.length === 0) this.applyChildren([], [], new Map());
+      if (live.length === 0) {
+        this.stopWatch();
+        this.applyChildren([], [], new Map());
         return;
       }
+      if (this.win || !this.mainAlive()) return;
       const cdpUrl = await this.serial(() => this.fetchCdpUrl());
       if (!cdpUrl) return;
+      this.ensureWatch(cdpUrl);
       this.cdpHttp = cdpHttpBase(cdpUrl);
       const main = pagesOf((await this.serial(() => this.run(['tab', 'list'], OPEN_TIMEOUT_MS))).tabs).filter((t) => !isBackgroundTarget(t.targetId));
       const lists = new Map<string, RawTab[]>();
@@ -1074,7 +1152,7 @@ export class BrowserSession {
         }),
       );
       const targets = targetInfosOf((await cdpCall<{ targetInfos?: unknown }>(cdpUrl, 'Target.getTargets')).targetInfos);
-      const owned = classifyOwned(this.owned, new Set(main.map((t) => t.targetId)), lists, targets);
+      const owned = classifyOwned(this.owned, new Set(main.map((t) => t.targetId)), lists, targets, this.mainKeep());
       const shown = shownChildTabs(owned, lists, targets, (s) => this.callerOf(s));
       // 子代理页面里 target=_blank 弹出的新标签页会被主会话接管成它的活动页（面板画面被切走）：切回原来的
       const active = main.find((t) => t.active)?.targetId;
@@ -1090,6 +1168,10 @@ export class BrowserSession {
         void this.refreshChildren();
       }
     }
+  }
+
+  private mainKeep(): Set<string> {
+    return this.lastMain ? new Set([this.lastMain]) : new Set();
   }
 
   private applyChildren(shown: ChildTab[], main: RawTab[], owned: Map<string, string>): void {
@@ -1119,7 +1201,7 @@ export class BrowserSession {
             const main = pagesOf((await this.serial(() => this.run(['tab', 'list'], OPEN_TIMEOUT_MS))).tabs);
             const lists = new Map([[session, pagesOf((await this.execChild(session, cdpUrl, ['tab', 'list'])).tabs)]]);
             const targets = targetInfosOf((await cdpCall<{ targetInfos?: unknown }>(cdpUrl, 'Target.getTargets')).targetInfos);
-            const owned = classifyOwned(this.owned, new Set(main.map((t) => t.targetId)), lists, targets);
+            const owned = classifyOwned(this.owned, new Set(main.map((t) => t.targetId)), lists, targets, this.mainKeep());
             const base = cdpHttpBase(cdpUrl);
             for (const id of tabsOfSession(owned, session)) {
               await fetch(`${base}/json/close/${id}`, { signal: AbortSignal.timeout(3000) }).catch(() => { /* 关不掉：随浏览器退出 */ });
@@ -1228,6 +1310,7 @@ export class BrowserSession {
     this.titlesTimer = null;
     if (this.childTimer) clearInterval(this.childTimer);
     this.childTimer = null;
+    this.stopWatch();
     for (const c of this.clients) c.terminate();
     this.clients.clear();
   }
@@ -1270,8 +1353,18 @@ export class BrowserManager {
   private marksStores = new Map<string, MarksStore>();
   private profiles: BrowserProfile[] | null = null;
 
+  private guardTimer: NodeJS.Timeout | null = null;
+
   constructor(private readonly opts: BrowserManagerOptions) {
     this.clearWindowMarkers();
+    // 服务重启后会话对象还没创建，但子代理会话可能还活着：登记目录里有东西就把各身份的会话建出来，它们自带守护
+    this.guardTimer = setInterval(() => {
+      try {
+        if (fs.readdirSync(path.join(this.dataDir(), 'callers')).length === 0) return;
+        for (const p of this.list()) this.session(p.id);
+      } catch { /* 没有登记目录 */ }
+    }, CHILD_POLL_MS);
+    this.guardTimer.unref?.();
   }
 
   /** 上次服务退出时没收尾的窗口标记：不清掉的话包装脚本会一直以为在窗口模式 */
@@ -1502,6 +1595,8 @@ export class BrowserManager {
   }
 
   dispose(): void {
+    if (this.guardTimer) clearInterval(this.guardTimer);
+    this.guardTimer = null;
     for (const s of this.sessions.values()) s.dispose();
   }
 }

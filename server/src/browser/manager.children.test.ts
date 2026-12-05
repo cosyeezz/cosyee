@@ -130,3 +130,123 @@ describe('BrowserSession.releaseCaller：委派结束时关掉子会话的标签
     expect(cmds.every((c) => !c.includes('cosyee-c-job9'))).toBe(true);
   });
 });
+
+describe('BrowserSession 子代理守护：不依赖面板', () => {
+  let dir: string;
+  let cdp: http.Server;
+  let wss: WebSocketServer;
+  let cdpUrl: string;
+  let cmds: string[][];
+  let closedViaHttp: string[];
+  let mainActive: string;
+  let sockets: import('ws').WebSocket[];
+  let discover: number;
+  const managers: BrowserManager[] = [];
+
+  beforeEach(async () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cz-guard-'));
+    fs.mkdirSync(path.join(dir, 'callers'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'ua.txt'), 'Mozilla/5.0 Chrome/158.0.0.0\n');
+    cmds = [];
+    closedViaHttp = [];
+    sockets = [];
+    discover = 0;
+    mainActive = MAIN;
+    cdp = http.createServer((req, res) => {
+      const m = /^\/json\/close\/([0-9A-F]+)$/.exec(req.url ?? '');
+      if (m) closedViaHttp.push(m[1]!);
+      res.end('ok');
+    });
+    wss = new WebSocketServer({ server: cdp });
+    wss.on('connection', (ws) => {
+      sockets.push(ws);
+      ws.on('message', (d) => {
+        const q = JSON.parse(String(d)) as { id: number; method: string };
+        if (q.method === 'Target.setDiscoverTargets') discover++;
+        const targetInfos = [
+          { targetId: MAIN, type: 'page', url: 'main', title: 'm' },
+          { targetId: CHILD, type: 'page', url: 'c', title: 'c' },
+        ];
+        ws.send(JSON.stringify({ id: q.id, result: q.method === 'Target.getTargets' ? { targetInfos } : {} }));
+      });
+    });
+    await new Promise<void>((r) => cdp.listen(0, '127.0.0.1', r));
+    cdpUrl = `ws://127.0.0.1:${(cdp.address() as AddressInfo).port}/devtools/browser/x`;
+  });
+  afterEach(async () => {
+    for (const m of managers.splice(0)) m.dispose();
+    wss.close();
+    await new Promise((r) => cdp.close(r));
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const out = (data: unknown) => JSON.stringify({ success: true, data });
+  function make() {
+    const execFile: NonNullable<BrowserExecDeps['execFile']> = (_f, args, _o, cb) => {
+      const a = [...args];
+      cmds.push(a);
+      const session = a[a.indexOf('--session') + 1];
+      const ti = a.indexOf('tab');
+      const rest = ti >= 0 ? a.slice(ti) : a.includes('get') ? ['get', 'cdp-url'] : a.slice(-1);
+      if (rest.join(' ').includes('get cdp-url')) return cb(null, out({ cdpUrl }));
+      if (rest[0] === 'tab' && rest[1] === 'list') {
+        // 主会话被接管：活动页是子代理 pin 的 CHILD；两个会话都能看到 CHILD
+        const tabs = session === 'cosyee'
+          ? [{ type: 'page', targetId: MAIN, active: mainActive === MAIN }, { type: 'page', targetId: CHILD, active: mainActive === CHILD }]
+          : [{ type: 'page', targetId: MAIN, active: false }, { type: 'page', targetId: CHILD, active: true }];
+        return cb(null, out({ tabs }));
+      }
+      if (rest[0] === 'tab' && rest[1] && rest[1] !== 'list' && session === 'cosyee') mainActive = rest[1];
+      return cb(null, out({}));
+    };
+    const m = new BrowserManager({
+      install: { binPath: () => '/fake/agent-browser' } as unknown as BrowserInstall,
+      dataDir: () => dir,
+      agentHome: dir,
+      execDeps: { execFile, readDaemonPid: () => process.pid, sleep: async () => {} },
+    });
+    managers.push(m);
+    return m;
+  }
+  async function sess(m: BrowserManager) {
+    return m.session() as unknown as { refreshChildren(): Promise<void> };
+  }
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  it('没有子会话：不发任何命令，也不连 CDP', async () => {
+    const m = make();
+    const s = await sess(m);
+    await s.refreshChildren();
+    expect(cmds).toEqual([]);
+    expect(discover).toBe(0);
+  });
+
+  it('面板没连：主会话活动页被子代理页占据时切回 lastMain；订阅 targetCreated，事件触发刷新', async () => {
+    const m = make();
+    const s = await sess(m);
+    fs.writeFileSync(path.join(dir, 'callers', 'cosyee-c-job1'), '');
+    await s.refreshChildren(); // 正常：lastMain = MAIN，同时连上 CDP 订阅
+    expect(discover).toBe(1);
+    expect(mainActive).toBe(MAIN);
+    mainActive = CHILD; // 被劫持
+    const before = cmds.length;
+    for (const ws of sockets) ws.send(JSON.stringify({ method: 'Target.targetCreated', params: { targetInfo: { targetId: CHILD, type: 'page' } } }));
+    await wait(700);
+    expect(cmds.length).toBeGreaterThan(before);
+    expect(mainActive).toBe(MAIN);
+    expect(cmds.some((c) => c.includes('tab') && c.includes(MAIN) && c[c.indexOf('--session') + 1] === 'cosyee')).toBe(true);
+    // 非 page 的事件不触发
+    const n = cmds.length;
+    for (const ws of sockets) ws.send(JSON.stringify({ method: 'Target.targetCreated', params: { targetInfo: { targetId: 'W', type: 'service_worker' } } }));
+    await wait(500);
+    expect(cmds.length).toBe(n);
+  });
+
+  it('releaseCaller 能关掉被主会话接管的子代理页', async () => {
+    const m = make();
+    fs.writeFileSync(path.join(dir, 'callers', 'cosyee-c-job1'), '');
+    mainActive = CHILD;
+    await m.releaseCaller('job1');
+    expect(closedViaHttp).toEqual([CHILD]);
+  });
+});

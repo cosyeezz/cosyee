@@ -1,7 +1,8 @@
 // 委派子代理的浏览器会话（<身份会话>-c-<调用方>，附着同一个 Chrome、--pin-tab 绑定自己的标签页）在面板里的呈现。
-// 归属判断：主会话（agent-browser）的 tab list 看不到子会话自己开的标签页，而每个子会话的 tab list 能看到整个浏览器的标签页，
-// 所以「在某个子会话里是活动页、且主会话没有」的就是它绑定的标签页；子代理页面里 target=_blank 弹出的标签页，
-// 主会话会接管并变成它的活动页，这类标签页用 CDP Target.getTargets 的 openerId 沿着打开链追到子代理的标签页来识别。
+// 归属判断：每个子会话的 tab list 能看到整个浏览器的标签页，其中的活动页就是它 pin 住的标签页。
+// 主会话（owner daemon）会把浏览器里任何新建的 page 接管成自己的活动页（实测：子会话 tab new / window.open / PUT /json/new 都会），
+// 所以子代理的页可能同时出现在主会话 tab list 里——仍然归该子会话，除非它是主会话之前已确认自己在用的页（mainKeep）。
+// 子代理页面里 target=_blank 弹出的标签页用 CDP Target.getTargets 的 openerId 沿着打开链追到子代理的标签页来识别。
 import { TARGET_ID } from './marks.js';
 
 export interface RawTab {
@@ -50,19 +51,23 @@ export function targetInfosOf(raw: unknown): TargetInfo[] {
 
 /**
  * 归属：返回 targetId → 子会话名。owned 是上一轮的结果（粘性：标签页还在就保持归属，子会话后来切走了也不丢）。
- * mainIds = 主会话 tab list 里的标签页；lists = 各子会话 tab list；targets = 浏览器里全部页面（带 openerId）
+ * mainIds = 主会话 tab list 里的标签页（仅用于文档化：被接管的页同样在其中，不再作为排除条件）；
+ * mainKeep = 此前已确认归主会话的活动页（lastMain）：子会话 tab list 的活动页若恰好是它，不归子会话（避免子会话尚未建出自己的页时误判）；
+ * lists = 各子会话 tab list；targets = 浏览器里全部页面（带 openerId）
  */
 export function classifyOwned(
   prev: ReadonlyMap<string, string>,
   mainIds: ReadonlySet<string>,
   lists: ReadonlyMap<string, RawTab[]>,
   targets: readonly TargetInfo[],
+  mainKeep: ReadonlySet<string> = new Set(),
 ): Map<string, string> {
+  void mainIds;
   const alive = new Set(targets.map((t) => t.targetId));
   const out = new Map<string, string>();
   for (const [id, session] of prev) if (alive.has(id) && lists.has(session)) out.set(id, session);
   for (const [session, tabs] of lists) {
-    for (const t of tabs) if (t.active && !mainIds.has(t.targetId) && !out.has(t.targetId)) out.set(t.targetId, session);
+    for (const t of tabs) if (t.active && !mainKeep.has(t.targetId) && !out.has(t.targetId)) out.set(t.targetId, session);
   }
   // 弹出的标签页：沿 openerId 追到已归属的标签页（可能是弹窗里再弹窗，迭代到不再增加）
   for (let grew = true; grew; ) {

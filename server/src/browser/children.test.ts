@@ -22,6 +22,14 @@ describe('子代理标签页归属', () => {
     expect(owned.has(MAIN)).toBe(false);
   });
 
+  it('被主会话接管的 pin 页（主会话 tab list 里也有）仍归子会话；主会话已确认在用的页（mainKeep）不算', () => {
+    const lists = new Map([['s-a', [tab(MAIN, false), tab(A, true)]]]);
+    const targets = [info(MAIN), info(A)];
+    expect(classifyOwned(new Map(), new Set([MAIN, A]), lists, targets, new Set([MAIN])).get(A)).toBe('s-a');
+    const lists2 = new Map([['s-a', [tab(MAIN, true)]]]);
+    expect(classifyOwned(new Map(), new Set([MAIN]), lists2, [info(MAIN)], new Set([MAIN])).has(MAIN)).toBe(false);
+  });
+
   it('弹窗（主会话会接管成活动页）沿 openerId 归到打开它的子代理，弹窗里再弹窗也是', () => {
     const lists = new Map([['s-a', [tab(MAIN, false), tab(A, true), tab(POP, false)]]]);
     const targets = [info(MAIN), info(A), info(POP, A), info(POP2, POP)];
