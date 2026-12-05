@@ -7,7 +7,7 @@
 
 1. 打开首页并定位搜索框：
    - 首页搜索框的 `placeholder` 为动态热搜词（每次不同），在 `snapshot -i` 中表现为顶部的 `textbox "<热词>"`，稳定 CSS 选择器为 `input.nav-search-input`。
-2. 手工输入并搜索（回车后会**自动新开一个搜索结果标签页**并切过去）：
+2. 手工输入并搜索（回车后会**新开一个搜索结果标签页**，不保证自动切过去）：
 
 ```bash
 {{W}} tab new "https://www.bilibili.com/"
@@ -21,7 +21,8 @@
 {{W}} wait 1600
 {{W}} press Enter
 {{W}} wait 3200
-{{W}} tab                                # 记录首页标签页与自动新开的搜索页标签页，结束后一并关闭
+{{W}} tab                                # 找到 search.bilibili.com 的标签页 id
+{{W}} tab tN                             # 切过去再取结果；首页和搜索页结束后一并关闭
 ```
 
 - **结果页 URL 形态**：`https://search.bilibili.com/all?keyword=<URL编码关键词>&from_source=web_search...`

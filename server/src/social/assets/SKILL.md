@@ -50,13 +50,15 @@ description: 在 B站、抖音、小红书、YouTube、TikTok、X（Twitter）�
 ### 3. 真人手工节奏（防风控）
 
 - **完整手工路径**：打开平台首页 → 等待页面渲染 → `snapshot -i` 定位搜索框 → 带鼠标轨迹点击搜索框 → 输入关键词 → `press Enter`（或带轨迹点击搜索按钮）→ 等待结果出现 → 被动读取结果。不要直接拼搜索结果页 URL 打开。
+- **以当次 snapshot 为准**：站点规则文件里的 CSS 选择器只作参考，网站改版后可能隐藏或失效。定位输入框、按钮优先用当次 `snapshot -i` 的 ref；选择器报 not visible 或找不到时改用 ref，并在回复里注明该站点的规则文件需要更新。
+- **每次搜索都核对**：页面跳转后（包括同站换关键词）旧的 `@eN` 全部作废，先重新 `snapshot -i` 再点输入框；回车前用 `get value @eN` 确认框里是新关键词，回车后用 `get url` 或标题确认关键词已经变了。任何一步报 ✗ 就从 `snapshot -i` 重来，不要把输出丢进 `/dev/null` 后接着往下走。
 - **点击一律带 `--human`**：`{{W}} click <目标> --human`，从当前光标位置沿拟人轨迹移过去再点（页面收到连续的 mousemove、mousedown、click）。不带 `--human` 的点击是光标瞬移，滚动、悬停前也可以先 `{{W}} mouse move <x> <y> --human`（坐标用 `get box <目标>` 取）。
 - **输入关键词不要用 `fill` 和 `type`**：这两个命令只往输入框里塞文字，页面收不到任何按键事件，是明显的机器特征。按关键词选下面一种（已实测，事件序列和真人一致）：
-  - 含中文等非 ASCII 字符：像真人从别处复制过来一样粘贴。`{{W}} clipboard write "露营装备"` 后 `{{W}} press Control+v`（macOS 用 `Meta+v`），页面收到 keydown → paste → input(insertFromPaste) → keyup。剪贴板是浏览器内部的，不会覆盖用户的系统剪贴板。
+  - 含中文等非 ASCII 字符：像真人从别处复制过来一样粘贴。先 `click <输入框> --human`，**3 秒内**接着 `{{W}} clipboard write "露营装备"`，再 `{{W}} press Control+v`（macOS 用 `Meta+v`），页面收到 keydown → paste → input(insertFromPaste) → keyup。`clipboard write` 依赖同一标签页刚发生的点击（Chrome 只在点击后约 5 秒内允许写剪贴板），报 `Write permission denied` 时重新点一次输入框再写，不要改用 `fill`。剪贴板是浏览器内部的，不会覆盖用户的系统剪贴板。
   - 纯英文 / 数字：逐键 `press`，每键之间随机停 80~250 毫秒（大写字母用 `Shift+B`，空格用 `Space`），页面收到完整的 keydown → keypress → input → keyup：
 
 ```bash
-for k in c a m p i n g Space g e a r; do {{W}} press "$k" >/dev/null; sleep 0.$(printf %02d $(( RANDOM % 17 + 8 ))); done
+for k in c a m p i n g Space g e a r; do {{W}} press "$k" >/dev/null || { echo "按键失败：$k" >&2; break; }; sleep 0.$(printf %02d $(( RANDOM % 17 + 8 ))); done
 ```
 
   - 输入前如果框里有旧内容，先 `{{W}} press Control+a`（macOS `Meta+a`）再 `{{W}} press Backspace`，不要用 `fill` 清空。

@@ -6,14 +6,14 @@
 ### 搜索步骤
 
 1. 打开首页并定位搜索框：
-   - 首页搜索框 `placeholder` 为动态热词，在 `snapshot -i` 中表现为 `textbox "<热词>"`，稳定 CSS 选择器为 `#search-input`（或 `input.search-input`）。
+   - 首页搜索框 `placeholder` 为动态热词，在 `snapshot -i` 中表现为 `textbox "<热词>"`，**以这个 ref 为准**。2026-12 实测可见的是 `TEXTAREA#search-input-in-feeds`；旧的 `#search-input` 还在页面里但是隐藏的，点它报 not visible。
 2. 手工输入并搜索（在**当前标签页**跳转结果页）：
 
 ```bash
 {{W}} tab new "https://www.xiaohongshu.com/"
 {{W}} wait 3200
 {{W}} snapshot -i
-{{W}} click '#search-input' --human
+{{W}} click @eN --human                # 上一步 snapshot 里 textbox "<热词>" 的 ref
 {{W}} wait 1400
 {{W}} clipboard write "露营装备"
 {{W}} wait 600
