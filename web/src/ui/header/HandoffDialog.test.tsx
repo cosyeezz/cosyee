@@ -1,0 +1,110 @@
+// @vitest-environment jsdom
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { HANDOFF_RUNNING_HINT, HandoffDialog, type HandoffDialogProps } from './HandoffDialog';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let root: Root | null = null;
+let host: HTMLElement | null = null;
+afterEach(() => {
+  act(() => root?.unmount());
+  host?.remove();
+  root = host = null;
+});
+
+const MODELS = {
+  list: [
+    { value: 'm1', displayName: 'M1', efforts: ['low', 'medium', 'high'] },
+    { value: 'm2', displayName: 'M2', efforts: ['low', 'medium', 'high'] },
+    { value: 'm3', displayName: 'M3', efforts: ['low', 'medium', 'high'] },
+  ] as never,
+  map: null,
+};
+
+function mount(p: Partial<HandoffDialogProps> = {}) {
+  host = document.createElement('div');
+  document.body.appendChild(host);
+  root = createRoot(host);
+  const props: HandoffDialogProps = {
+    from: { id: 'a', label: '个人 Max' },
+    accounts: [
+      { id: 'a', label: '个人 Max', quota: null },
+      { id: 'b', label: '团队 Pro', quota: null },
+      { id: 'c', label: '备用', disabled: true, note: '未登录' },
+    ],
+    models: { a: MODELS, b: MODELS },
+    memory: { a: { model: 'm2', effort: 'low' }, b: { model: 'm3', effort: 'high' } },
+    defaults: { model: 'm1', effort: 'medium' },
+    session: { model: 'm3', effort: 'high' },
+    running: false,
+    onConfirm: vi.fn(),
+    onClose: vi.fn(),
+    ...p,
+  };
+  act(() => root!.render(<HandoffDialog {...props} />));
+  return props;
+}
+const dlg = () => document.querySelector<HTMLElement>('[role="dialog"]')!;
+const sel = (label: string) => dlg().querySelector<HTMLSelectElement>(`select[aria-label="${label}"]`)!;
+const btn = (text: string) => [...dlg().querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === text)!;
+const click = async (el: Element) => act(async () => void el.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+const change = async (el: HTMLSelectElement, value: string) =>
+  act(async () => {
+    el.value = value;
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+
+describe('HandoffDialog', () => {
+  it('没有记忆：整理 = 原账号 + 会话当前模型，新会话 = 原账号 + 该账号默认模型', () => {
+    mount();
+    expect(sel('整理用账号').value).toBe('a');
+    expect(sel('整理用模型').value).toBe('m3');
+    expect(sel('整理用思考程度').value).toBe('high');
+    expect(sel('新会话用账号').value).toBe('a');
+    expect(sel('新会话用模型').value).toBe('m2');
+    expect(sel('新会话用思考程度').value).toBe('low');
+  });
+
+  it('有记忆：两组按记忆取值', () => {
+    mount({ pref: { organize: { account: 'b', model: 'm1', effort: 'medium' }, target: { account: 'b', model: 'm3', effort: 'high' } } });
+    expect(sel('整理用账号').value).toBe('b');
+    expect(sel('整理用模型').value).toBe('m1');
+    expect(sel('新会话用账号').value).toBe('b');
+    expect(sel('新会话用模型').value).toBe('m3');
+    expect(sel('新会话用思考程度').value).toBe('high');
+  });
+
+  it('记忆里的账号不可用：落回原账号', () => {
+    mount({ pref: { organize: { account: 'c', model: 'm1' }, target: { account: 'zz', model: 'm1' } } });
+    expect(sel('整理用账号').value).toBe('a');
+    expect(sel('新会话用账号').value).toBe('a');
+  });
+
+  it('执行中：主按钮置灰并提示', () => {
+    mount({ running: true });
+    expect(btn('交给新会话').disabled).toBe(true);
+    expect(dlg().textContent).toContain(HANDOFF_RUNNING_HINT);
+  });
+
+  it('提交：回调收到两组生效值（换账号后模型取该账号默认）', async () => {
+    const onConfirm = vi.fn();
+    mount({ onConfirm });
+    await change(sel('新会话用账号'), 'b');
+    expect(sel('新会话用模型').value).toBe('m3');
+    await click(btn('交给新会话'));
+    expect(onConfirm).toHaveBeenCalledWith({
+      organize: { account: 'a', model: 'm3', effort: 'high' },
+      target: { account: 'b', model: 'm3', effort: 'high' },
+    });
+  });
+
+  it('提交失败：错误显示在框内，不关闭', async () => {
+    const onClose = vi.fn();
+    mount({ onConfirm: () => Promise.reject(new Error('会话正在执行，停下后再交接')), onClose });
+    await click(btn('交给新会话'));
+    expect(dlg().textContent).toContain('会话正在执行，停下后再交接');
+    expect(onClose).not.toHaveBeenCalled();
+  });
+});

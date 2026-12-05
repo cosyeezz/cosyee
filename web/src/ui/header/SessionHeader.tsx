@@ -1,5 +1,5 @@
 // 会话标题区：标题（点击原地改名）+ 账号标记，下面一行是 git 分支与工作目录（点击复制；工作目录后面是
-// 内置终端开关，悬停时行尾出现「在文件管理器显示」）。
+// 内置终端开关，悬停时行尾出现「在文件管理器显示」；最后是「交给新会话」）。
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { SessionSummary, WaitingDetail } from '@cosyee/shared';
 import { Icon } from '../icons/Icon';
@@ -25,6 +25,8 @@ export interface SessionHeaderProps {
   onToggleTerminal?: () => void;
   /** 会话所用账号标记（常显，点击打开切换账号框；切换中显示目标）；不传时不显示 */
   account?: HeaderAccountMark | null;
+  /** 打开「交给新会话」框；不传时不显示按钮 */
+  onHandoff?: () => void;
 }
 
 /** 标题后的账号标记数据 */
@@ -45,7 +47,7 @@ export function formatWaitingLine(w: WaitingDetail): string {
   return parts.join(' · ');
 }
 
-export function SessionHeader({ title, cwd, branch, session, waiting = null, onRename, terminalOpen = false, onToggleTerminal, account }: SessionHeaderProps) {
+export function SessionHeader({ title, cwd, branch, session, waiting = null, onRename, terminalOpen = false, onToggleTerminal, account, onHandoff }: SessionHeaderProps) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
@@ -181,6 +183,14 @@ export function SessionHeader({ title, cwd, branch, session, waiting = null, onR
             )}
             <PathActions path={cwd} hideCopy hideTerminal={!!onToggleTerminal} />
           </div>
+          {onHandoff && (
+            <div className="cz-header__meta">
+              <button type="button" className="cz-header__handoff" title="整理未完成的工作，交给新会话继续" onClick={onHandoff}>
+                <Icon name="arrow-right" size={14} />
+                <span className="cz-header__meta-text">交给新会话</span>
+              </button>
+            </div>
+          )}
         </div>
       </div>
     </SessionCardProvider>

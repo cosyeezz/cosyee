@@ -16,11 +16,21 @@ import { ScrollNav } from './ScrollNav';
 import { SelectionToolbar, type SelectionSource } from './SelectionToolbar';
 import { AnswerTranslations } from './translate/AnswerTranslations';
 import type { TranslationActions, TranslationItem } from './translate/useTranslations';
-import { StopNotice } from './StopNotice';
+import { StopNotice, type ResetAction } from './StopNotice';
 import { TurnView } from './TurnView';
 import { UserMessage } from './UserMessage';
 import { useStickToBottom } from './useStickToBottom';
 import './flow.css';
+
+/** 停止提示条上「交给新会话」相关的操作（由 useSessionAccount 提供） */
+export interface StopHandoff {
+  /** 打开交接框 */
+  onOpen: () => void;
+  /** 额度等待中改「到点后」的动作 */
+  onResetAction: (action: ResetAction) => Promise<void> | void;
+  /** 选「原账号开新会话继续」时的说明小字 */
+  summary?: string | null;
+}
 
 export interface ConversationViewProps {
   turns: Turn[];
@@ -59,8 +69,8 @@ export interface ConversationViewProps {
   onRetryNow?: () => void;
   /** 取消自动重试 */
   onRetryCancel?: () => void;
-  /** 额度用尽时「切到 X 继续」（显示在停止提示条上） */
-  stopSwitch?: { label: string; onClick: () => void } | null;
+  /** 停止提示条上的「交给新会话…」与额度等待的「到点后」动作 */
+  stopHandoff?: StopHandoff | null;
   /** 分页：是否还有更早的历史页未加载 */
   hasMore?: boolean;
   /** 分页：正在向上加载更早一页 */
@@ -111,7 +121,7 @@ const TurnItem = memo(function TurnItem({
   stop,
   onRetryNow,
   onRetryCancel,
-  stopSwitch,
+  stopHandoff,
   dividers,
   replies,
   onJumpSource,
@@ -128,7 +138,7 @@ const TurnItem = memo(function TurnItem({
   stop?: StopInfo | null;
   onRetryNow?: () => void;
   onRetryCancel?: () => void;
-  stopSwitch?: { label: string; onClick: () => void } | null;
+  stopHandoff?: StopHandoff | null;
   replies?: ReplyMap;
   onJumpSource?: (source: ReplySource) => void;
 }) {
@@ -184,7 +194,7 @@ const TurnItem = memo(function TurnItem({
         ),
       )}
       <TurnView turn={displayTurn} dividers={dividers} onForkAfter={onForkAfter} />
-      {showStop && stop && <StopNotice stop={stop} onRetryNow={onRetryNow} onRetryCancel={onRetryCancel} switchAccount={stopSwitch} />}
+      {showStop && stop && <StopNotice stop={stop} onRetryNow={onRetryNow} onRetryCancel={onRetryCancel} onHandoff={stopHandoff?.onOpen} onResetAction={stopHandoff?.onResetAction} handoffSummary={stopHandoff?.summary} />}
     </section>
   );
 });
@@ -209,7 +219,7 @@ export function ConversationView({
   stop = null,
   onRetryNow,
   onRetryCancel,
-  stopSwitch = null,
+  stopHandoff = null,
   hasMore = false,
   loadingMore = false,
   onLoadMore,
@@ -534,7 +544,7 @@ export function ConversationView({
                   stop={isLast ? stop : null}
                   onRetryNow={isLast ? onRetryNow : undefined}
                   onRetryCancel={isLast ? onRetryCancel : undefined}
-                  stopSwitch={isLast ? stopSwitch : null}
+                  stopHandoff={isLast ? stopHandoff : null}
                   dividers={inlineFor(g.turn.id, placedDividers.inGroup[i])}
                   replies={replies}
                   onJumpSource={onJumpSource}

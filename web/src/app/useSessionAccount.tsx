@@ -1,7 +1,7 @@
 // 会话绑定账号的前端接线：会话行「切换账号」与标题栏账号按钮打开的确认框、对话末尾的等待提示条、
-// 额度用尽提示里的「切换账号」、会话详情的账号轨迹。组件本身不访问后端，都在这里调 api。
+// 「交给新会话」框与停止提示条上的交接操作、会话详情的账号轨迹。组件本身不访问后端，都在这里调 api。
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { recacheCost, type AccountList, type PriceTable, type SessionAccountUsageSegment, type SessionConfig, type SessionSummary, type StopInfo, type UsageInfo } from '@cosyee/shared';
+import { menuModelLabel, recacheCost, type AccountList, type HandoffPrefs, type PriceTable, type SessionAccountUsageSegment, type SessionConfig, type SessionSummary, type StopInfo, type UsageInfo } from '@cosyee/shared';
 import { api } from '../core/api';
 import { entryTitle, claudeUsable } from '../ui/sidebar/accountParts';
 import type { RowAccountMenu } from '../ui/sidebar/SessionRowMenu';
@@ -9,12 +9,17 @@ import type { HeaderAccountMark } from '../ui/header/SessionHeader';
 import type { PlanAccountMenu } from '../ui/prompt/PromptPanel';
 import type { DraftAccountMenu } from '../ui/composer/DraftAccountPicker';
 import { SwitchAccountDialog, type AccountModelSource } from '../ui/header/SwitchAccountDialog';
+import { HandoffDialog } from '../ui/header/HandoffDialog';
+import { handoffSummaryText, resetHandoffChoices } from '../ui/header/handoffDefaults';
+import { NO_MODEL_SOURCE } from '../ui/header/modelPick';
 import { AccountSwitchNotice } from '../ui/flow/AccountSwitchNotice';
+import type { StopHandoff } from '../ui/flow/ConversationView';
 import { AccountTrail } from '../ui/context/AccountTrail';
 import type { SessionView } from './useSessionStream';
 
 /** 额度读一次后这么久内不重读 */
 const QUOTA_TTL_MS = 30_000;
+const FALLBACK_DEFAULTS: SessionConfig = { model: 'sonnet', effort: 'medium' };
 
 export interface UseSessionAccountArgs {
   accounts: AccountList | null;
@@ -34,6 +39,8 @@ export interface UseSessionAccountArgs {
   /** 各账号最后一次用的模型配置 / 全局默认配置（切换框里模型的默认值） */
   accountConfigs?: Record<string, SessionConfig>;
   defaults?: SessionConfig | null;
+  /** 当前会话的模型 / 思考程度（交接框「整理用」的默认值） */
+  config?: SessionConfig | null;
 }
 
 interface DialogState {
@@ -41,7 +48,7 @@ interface DialogState {
   initial: string | null;
 }
 
-export function useSessionAccount({ accounts, current, view, running, pricing, model, contextTokens, findSession, models, loadModels, accountConfigs, defaults }: UseSessionAccountArgs) {
+export function useSessionAccount({ accounts, current, view, running, pricing, model, contextTokens, findSession, models, loadModels, accountConfigs, defaults, config }: UseSessionAccountArgs) {
   const list = accounts?.list;
   const activeId = list?.find((a) => a.active)?.id ?? null;
   const labels = useMemo(() => new Map((list ?? []).map((a) => [a.id, entryTitle(a)])), [list]);
@@ -159,18 +166,47 @@ export function useSessionAccount({ accounts, current, view, running, pricing, m
     );
   }
 
-  // 额度用尽：可选账号不少于 2 个就提供「切换账号」；服务端建议的账号（suggest）只用作弹框里的默认选中
+  // 交给新会话：交接设置记忆按原账号取，打开交接框或额度等待时读
   const stop: StopInfo | null = live?.stop ?? null;
-  const stopOffer = stop?.kind === 'rate_limit' && rowAccount && !pendingTo ? stop : null;
-  const suggest = stopOffer?.suggest;
-  const stopSwitch = useMemo(() => {
-    if (!stopOffer || !current) return null;
-    const s = current;
+  const [prefs, setPrefs] = useState<HandoffPrefs | null>(null);
+  const loadPrefs = useCallback(() => api.handoffPrefs().then((p) => { setPrefs(p); return p; }).catch(() => ({} as HandoffPrefs)), []);
+  // 交接框：prefs 读到后才渲染（框内默认值只在打开时算一次）
+  const [handoff, setHandoff] = useState<{ session: SessionSummary; pref: HandoffPrefs | null } | null>(null);
+  const openHandoff = useCallback((s: SessionSummary) => {
+    loadQuota(true);
+    setHandoff({ session: s, pref: null });
+    void loadPrefs().then((p) => setHandoff((h) => (h && h.session.id === s.id ? { ...h, pref: p } : h)));
+  }, [loadQuota, loadPrefs]);
+  const curAccount = current ? current.account ?? activeId ?? 'default' : null;
+  const onHandoff = useMemo(() => (current && list ? () => openHandoff(current) : undefined), [current, list, openHandoff]);
+
+  // 额度等待倒计时：读交接设置与原账号的模型列表，算出「原账号开新会话继续」的说明小字
+  const resetWaiting = !!stop && stop.kind === 'rate_limit' && stop.state === 'waiting' && stop.retryAt != null;
+  const resetFrom = resetWaiting ? stop!.account ?? curAccount : null;
+  useEffect(() => {
+    if (!resetFrom) return;
+    void loadPrefs();
+    loadModels?.(resetFrom);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [resetFrom, loadPrefs]);
+  const modelLabel = useCallback((acct: string, m: string) => {
+    const src = models?.[acct] ?? NO_MODEL_SOURCE;
+    return menuModelLabel(m, src.list, src.map);
+  }, [models]);
+  const summary = useMemo(() => {
+    if (!resetFrom) return null;
+    const c = resetHandoffChoices({ from: resetFrom, pref: prefs?.[resetFrom] ?? null, session: config, memory: accountConfigs, defaults: defaults ?? FALLBACK_DEFAULTS, models });
+    return handoffSummaryText(c, labelOf, modelLabel);
+  }, [resetFrom, prefs, config, accountConfigs, defaults, models, labelOf, modelLabel]);
+  const stopHandoff = useMemo<StopHandoff | null>(() => {
+    if (!current || !list || !stop || stop.state === 'retrying') return null;
+    const id = current.id;
     return {
-      label: suggest ? `切到 ${labelOf(suggest.account)} 继续（余 ${Math.round(suggest.remainPct)}%）` : '切换账号',
-      onClick: () => openDialog(s, suggest?.account ?? null),
+      onOpen: () => openHandoff(current),
+      onResetAction: (action) => api.setRetryAction(id, action).then(() => {}),
+      summary,
     };
-  }, [stopOffer, suggest, current, labelOf, openDialog]);
+  }, [current, list, stop, openHandoff, summary]);
 
   // 账号轨迹：切会话、切换完成、一轮结束后重读
   const [trail, setTrail] = useState<{ id: string; segments: SessionAccountUsageSegment[] } | null>(null);
@@ -223,5 +259,38 @@ export function useSessionAccount({ accounts, current, view, running, pricing, m
     );
   }
 
-  return { rowAccount, planAccounts, draftAccounts, headerMark, notice, stopSwitch, trail: trailNode, dialog: dialogNode };
+  let handoffNode: ReactNode = null;
+  if (handoff && handoff.pref) {
+    const s = findSession(handoff.session.id) ?? handoff.session;
+    const isCurrent = s.id === curId;
+    const from = s.account ?? activeId ?? 'default';
+    const sRunning = isCurrent ? running : s.dot === 'running' || s.dot === 'waiting';
+    const close = () => setHandoff(null);
+    handoffNode = (
+      <HandoffDialog
+        key={s.id}
+        from={{ id: from, label: labelOf(from) }}
+        accounts={[...selectable]
+          .sort((a, b) => Number(b.id === from) - Number(a.id === from))
+          .map((a) => {
+            const o = options.find((x) => x.id === a.id)!;
+            return { id: a.id, label: o.label, quota: quota ? quota[a.id] ?? null : undefined, disabled: o.disabled, note: o.note };
+          })}
+        pref={handoff.pref[from] ?? null}
+        session={isCurrent ? config ?? null : null}
+        models={models}
+        memory={accountConfigs}
+        defaults={defaults ?? FALLBACK_DEFAULTS}
+        onNeedModels={loadModels}
+        running={sRunning}
+        onConfirm={async (r) => {
+          await api.handoffSession(s.id, r);
+          void loadPrefs();
+        }}
+        onClose={close}
+      />
+    );
+  }
+
+  return { rowAccount, planAccounts, draftAccounts, headerMark, notice, stopHandoff, onHandoff, trail: trailNode, dialog: dialogNode, handoffDialog: handoffNode };
 }

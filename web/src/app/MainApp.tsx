@@ -1943,7 +1943,7 @@ export function MainApp() {
 
   // 工具 / 子代理草稿：开关与子代理修改先写入补丁式草稿，点底部「新会话生效 / 实时生效」统一提交
   const liveContext = sel && view?.id === sel.id ? view.context : null;
-  // 会话级切换执行账号：会话行菜单、确认框、等待提示条、额度用尽时一键切换、账号轨迹
+  // 会话级切换执行账号：会话行菜单、确认框、等待提示条、交给新会话、账号轨迹
   const acctUi = useSessionAccount({
     accounts,
     current: activeSessionId ? current : null,
@@ -1957,6 +1957,7 @@ export function MainApp() {
     loadModels: (id) => loadClaudeModels(id, false),
     accountConfigs: boot?.accountConfigs,
     defaults: boot?.defaults ?? null,
+    config: activeSessionId ? config : null,
   });
   const toolDraft = useToolDraft(
     {
@@ -2525,7 +2526,7 @@ export function MainApp() {
             stop={view?.stop ?? null}
             onRetryNow={onRetryNow}
             onRetryCancel={onRetryCancel}
-            stopSwitch={acctUi.stopSwitch}
+            stopHandoff={acctUi.stopHandoff}
             hasMore={view?.hasMore ?? false}
             loadingMore={view?.loadingMore ?? false}
             onLoadMore={loadOlder}
@@ -2894,6 +2895,7 @@ export function MainApp() {
             terminalOpen={termPrefs.open}
             onToggleTerminal={toggleTerminal}
             account={acctUi.headerMark}
+            onHandoff={acctUi.onHandoff}
           />
         ) : null}
         main={main}
@@ -2976,6 +2978,7 @@ export function MainApp() {
       />
       )}
       {acctUi.dialog}
+      {acctUi.handoffDialog}
       {webPick && (
         <Suspense fallback={null}>
           <PickerDialog mode={webPick.mode} title={webPick.title} onDone={finishWebPick} />

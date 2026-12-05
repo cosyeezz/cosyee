@@ -3,8 +3,9 @@
 // 目标账号任一窗口剩余不足 5% 时醒目提示但不禁止。
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { EFFORTS, clampEffort, effortsFor, menuModelLabel, menuModels, type Effort, type SessionConfig, type UsageInfo } from '@cosyee/shared';
+import { clampEffort, effortsFor, type Effort, type SessionConfig, type UsageInfo } from '@cosyee/shared';
 import { fitConfigToModels, type ModelSource } from '../../app/useDraftModelMemory';
+import { NO_MODEL_SOURCE, effortOptionList, modelOptionList } from './modelPick';
 import { useMorph } from '../motion/morph';
 import { useFocusTrap } from '../sidebar/useFocusTrap';
 import { claudeWindows, QuotaLines, type QuotaWindow } from '../sidebar/AccountQuota';
@@ -94,8 +95,6 @@ export function defaultModelConfig(
   return { ...fit, effort: clampEffort(fit.effort, effortsFor(fit.model, src.list)) };
 }
 
-const NO_SOURCE: ModelSource = { list: null, map: null };
-
 const LOW_PCT = 5;
 
 /** 低额度提示：用完了说「已用尽」并带重置时间，没用完才说「可能很快用尽」 */
@@ -104,6 +103,13 @@ export function lowText(label: string, win: QuotaWindow | null, remain: number, 
   if (remain > 0) return `${which}只剩 ${remain}%，切过去可能很快用尽。`;
   const reset = win ? resetShort(win.resetsAt, now) : '';
   return `${which}已用尽，切过去请求会被限制${reset ? `，${reset}` : '，要等额度重置'}。`;
+}
+
+/** 额度窗口里用量最高的那个（低额度提示里点名的窗口）；没有窗口返回 null */
+export function lowestWindow(quota: UsageInfo | null | undefined): QuotaWindow | null {
+  if (!quota) return null;
+  const ws = claudeWindows({ ...quota, limits: liveLimits(quota) });
+  return ws.reduce<QuotaWindow | null>((a, w) => (!a || w.percent > a.percent ? w : a), null);
 }
 
 export function SwitchAccountDialog({
@@ -142,14 +148,11 @@ export function SwitchAccountDialog({
   const targetRemain = remainPct(target?.quota);
   const low = targetRemain !== null && targetRemain < LOW_PCT;
   const targetWindows = useMemo(() => (target?.quota ? claudeWindows({ ...target.quota, limits: liveLimits(target.quota) }) : []), [target]);
-  const lowWindow = useMemo(
-    () => targetWindows.reduce<(typeof targetWindows)[number] | null>((a, w) => (!a || w.percent > a.percent ? w : a), null),
-    [targetWindows],
-  );
+  const lowWindow = useMemo(() => lowestWindow(target?.quota), [target]);
 
   // 模型 / 思考程度：按选中账号取可选模型；默认值见 defaultModelConfig
   const showModel = !pickOnly && !!defaults && !!pick;
-  const src = (pick ? models?.[pick] : undefined) ?? NO_SOURCE;
+  const src = (pick ? models?.[pick] : undefined) ?? NO_MODEL_SOURCE;
   const modelLoading = !!(pick && models?.[pick]?.loading);
   useEffect(() => {
     if (showModel && pick) onNeedModels?.(pick);
@@ -160,16 +163,11 @@ export function SwitchAccountDialog({
   const model = showModel ? ov?.model ?? base!.model : null;
   const levels = model ? effortsFor(model, src.list) : null;
   const effort = model ? clampEffort(ov?.effort ?? base!.effort, levels) : null;
-  const modelOptions = useMemo(() => {
-    if (!showModel) return [];
-    const mm = menuModels(src.list, src.map);
-    const all = [...mm.primary, ...mm.more].map((o) => ({ id: o.id, label: o.label }));
-    return model && !all.some((o) => o.id === model) ? [{ id: model, label: menuModelLabel(model, src.list, src.map) }, ...all] : all;
-  }, [showModel, src, model]);
+  const modelOptions = useMemo(() => (showModel ? modelOptionList(src, model) : []), [showModel, src, model]);
   // 选的是会话当前账号：没改模型 / 思考程度就等于什么都没变，「仅切换」不可点
   const sameAccount = !pickOnly && !!target?.current;
   const unchanged = sameAccount && (!ov || ((ov.model ?? base?.model) === base?.model && (ov.effort ?? base?.effort) === base?.effort));
-  const effortOptions = levels ? EFFORTS.filter((e) => levels.includes(e.id)) : [];
+  const effortOptions = model && levels ? effortOptionList(model, src) : [];
   const pickModel = (id: string) => {
     if (!pick) return;
     setOverride({ account: pick, model: id, effort: clampEffort(effort ?? base!.effort, effortsFor(id, src.list)) });

@@ -241,3 +241,30 @@
 .cz-shell--narrow .cz-header__acct > .cz-header__acct-text { display: none; }
 .cz-shell--narrow .cz-header__acct { max-width: none; flex-shrink: 0; }
 .cz-shell--narrow .cz-header__acct-short { display: inline; }
+
+/* 「交给新会话」：外观同复制按钮（透明底、悬停浅底），图标与前导图标同样下移 1px */
+.cz-header__handoff {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 22px;
+  margin-left: 4px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-3);
+  font: inherit;
+  font-size: var(--fs-sm);
+  line-height: 22px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.cz-header__handoff > .icon { flex: none; translate: 0 1px; }
+.cz-header__handoff:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+.cz-header__handoff:active { background: var(--bg-active, var(--bg-hover)); }
+@media (hover: hover) {
+  .cz-header__handoff:hover { background: var(--bg-hover); color: var(--text-2); }
+}

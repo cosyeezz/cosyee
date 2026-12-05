@@ -1105,8 +1105,33 @@
   color: var(--text-3);
 }
 
-/* 额度用尽提示里的「切到某账号继续」：文字较长，窄时省略 */
-.cz-flow__stop-btn--switch { flex: 0 1 auto; min-width: 0; max-width: 220px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; display: inline-block; line-height: 22px; }
+/* 停止提示条可换行：窄屏时「到点后」下拉与按钮组折到下一行，不溢出 */
+.cz-flow__stop { flex-wrap: wrap; row-gap: 6px; }
+.cz-flow__stop-text { flex: 1 1 12em; }
+.cz-flow__stop-actions { flex-wrap: wrap; max-width: 100%; }
+/* 额度倒计时文案是固定格式，不省略：放不下时把「到点后」整块折到下一行，倒计时保持完整 */
+.cz-flow__stop.has-reset .cz-flow__stop-text { flex: 1 0 auto; }
+/* 额度等待倒计时：「到点后 [自动重试 / 原账号开新会话继续]」 */
+.cz-flow__stop-reset {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  max-width: 100%;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+.cz-flow__stop-select { width: auto; max-width: 100%; height: 24px; }
+/* 选「原账号开新会话继续」时的说明小字：独占一行，与正文左对齐（圆点 7px + 间距） */
+.cz-flow__stop-sub {
+  flex: 1 0 100%;
+  min-width: 0;
+  padding-left: calc(7px + var(--sp-2));
+  color: var(--text-3);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
 
 /* ---------- 切换执行账号的等待提示条（AccountSwitchNotice，复用停止提示条外观） ---------- */
 .cz-flow__stop.is-switching { border-color: color-mix(in srgb, var(--accent) 42%, var(--border)); }

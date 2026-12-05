@@ -95,3 +95,19 @@ describe('SessionHeader 复制按钮', () => {
     expect(v.cwdBtn().querySelector('.icon-copy')).not.toBeNull();
   });
 });
+
+describe('SessionHeader 交给新会话', () => {
+  it('传了 onHandoff 才显示按钮，点击回调', async () => {
+    const onHandoff = vi.fn();
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+    act(() => root!.render(<SessionHeader title="标题" cwd={CWD} branch={BRANCH} onRename={() => {}} />));
+    expect(host.querySelector('.cz-header__handoff')).toBeNull();
+    act(() => root!.render(<SessionHeader title="标题" cwd={CWD} branch={BRANCH} onRename={() => {}} onHandoff={onHandoff} />));
+    const b = host.querySelector<HTMLButtonElement>('.cz-header__handoff')!;
+    expect(b.textContent).toBe('交给新会话');
+    await act(async () => b.click());
+    expect(onHandoff).toHaveBeenCalledTimes(1);
+  });
+});

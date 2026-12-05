@@ -10,6 +10,7 @@ paths:
   - server/src/codebuddy/gateway.ts
   - web/src/app/useSessionAccount.tsx
   - web/src/ui/header/SwitchAccountDialog.tsx
+  - web/src/ui/flow/StopNotice.tsx
   - web/src/ui/header/SessionHeader.tsx
   - web/src/ui/sidebar/SessionRowMenu.tsx
   - web/src/ui/prompt/PromptPanel.tsx
@@ -31,7 +32,7 @@ paths:
 - 模型：给了 `model` → `applyModelToSession` 写 `configs` 并广播 `session.config`（`effort` 经 `clampEffort` 夹取到模型支持档位，没给沿用会话强度，没变不广播）；没给 → `alignConfigToAccount`（纯逻辑 `accountAlign.ts`）：当前模型在目标账号不可用时依次取 `accountConfigs[账号]` → 全局 `defaults` → 第一个可用模型（优先 sonnet）。其余续跑 / 重试 / 重启恢复 / 计划交接经 `sendToRunner` 的 `alignedForSend` 统一对齐。
 - stop 记录：`retryCancel` 重建 `StopInfo` 时保留 `suggest / account / resetsAt`，换号弹框仍能默认选中建议账号。
 - 已删接口 / 类型：`/api/accounts/switch`、`/api/accounts/mode`、`/api/accounts/auto-switch`、`/api/accounts/force-switch`、`/api/sessions/:id/account/unpin`；shared 的 `AccountMode`、`AccountList.mode / autoSwitch`、`SessionSummary.accountPin`、`accountSwitching.mode`；switchLog 与 by-account 的 switch 不再带 `mode` / `auto`。
-- 前端入口统一用 `SwitchAccountDialog`：标题栏账号常显按钮（`SessionHeader` AccountMark）、会话行菜单「切换账号」（直接开框，无子面板；会话行一律显示所用账号）、额度提示条（`useSessionAccount.stopSwitch`，可选账号 ≥2 即显示，`suggest` 只作默认选中）。会话模式下列表首项是当前账号（标「当前」），下方选模型 / 思考程度（默认 `memory[账号]` → `defaults` → 首项），按钮 [取消][仅切换][立即执行]：仅切换 = 不带 run；立即执行只在 `stopped`（有 stop 记录且没在执行）时出现，`run:true`；当前账号且模型未改时仅切换置灰。打开时 `accountsQuota({refresh})` 强制刷新额度，`remainPct` 忽略已过期窗口。计划审批卡与新会话底栏 `DraftAccountPicker` 用 `pickOnly`（只选账号）；底栏仍由 `useDraftModelMemory` 按账号恢复模型 / 强度（`accountConfigs`、`lastDraftAccount`）。账户菜单不再提供换号、模式与自动换号开关。
+- 前端入口统一用 `SwitchAccountDialog`：标题栏账号常显按钮（`SessionHeader` AccountMark）、会话行菜单「切换账号」（直接开框，无子面板；会话行一律显示所用账号）。额度提示条不再有「切到 X 继续」，改为 [交给新会话…] 与额度倒计时的「到点后」下拉（见 handoff.md）；`StopInfo.suggest` 不再用于前端。会话模式下列表首项是当前账号（标「当前」），下方选模型 / 思考程度（默认 `memory[账号]` → `defaults` → 首项），按钮 [取消][仅切换][立即执行]：仅切换 = 不带 run；立即执行只在 `stopped`（有 stop 记录且没在执行）时出现，`run:true`；当前账号且模型未改时仅切换置灰。打开时 `accountsQuota({refresh})` 强制刷新额度，`remainPct` 忽略已过期窗口。计划审批卡与新会话底栏 `DraftAccountPicker` 用 `pickOnly`（只选账号）；底栏仍由 `useDraftModelMemory` 按账号恢复模型 / 强度（`accountConfigs`、`lastDraftAccount`）。账户菜单不再提供换号、模式与自动换号开关。
 
 ## 踩坑
 

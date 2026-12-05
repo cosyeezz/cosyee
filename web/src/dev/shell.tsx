@@ -10,6 +10,7 @@ import { SessionDetailContext } from '../ui/sidebar/sessionDetail';
 import { WorkspaceMenu } from '../ui/sidebar/WorkspaceMenu';
 import { SessionHeader, type HeaderAccountMark } from '../ui/header/SessionHeader';
 import { SwitchAccountDialog } from '../ui/header/SwitchAccountDialog';
+import { HandoffDialog } from '../ui/header/HandoffDialog';
 import { ContextPanel } from '../ui/context/ContextPanel';
 import { ChartRail } from '../ui/context/ChartRail';
 import { SubagentOverlay } from '../ui/flow/SubagentOverlay';
@@ -589,6 +590,9 @@ export default function ShellDev() {
   // 点标题栏账号按钮或会话行菜单「切换账号」也会打开（devSwitch 为空串 = 不预选）
   const devSwdlg = new URLSearchParams(location.search).get('swdlg');
   const [devSwitch, setDevSwitch] = useState<string | null>(devSwdlg ? (devSwdlg === 'low' ? 'a' : '') : null);
+  // 交给新会话框演示：?handoff=1（第一次，无记忆）| saved（有记忆）| running（会话执行中，主按钮置灰）；点标题下方「交给新会话」也会打开
+  const devHandoffQ = new URLSearchParams(location.search).get('handoff');
+  const [devHandoff, setDevHandoff] = useState(!!devHandoffQ);
   const devQuota = (used5h: number, usedWeek: number): UsageInfo => ({
     at: Date.now(),
     limits: [
@@ -677,9 +681,31 @@ export default function ShellDev() {
           terminalOpen={devTerm}
           onToggleTerminal={() => setDevTerm((v) => !v)}
           account={devAccount}
+          onHandoff={() => setDevHandoff(true)}
         />
       }
-      main={<>{devSwitch !== null && (
+      main={<>{devHandoff && (
+        <HandoffDialog
+          from={{ id: devAcct, label: devAccount.label }}
+          accounts={[
+            { id: 'b', label: '团队 Pro', quota: devQuota(97, 40) },
+            { id: 'a', label: '个人 Max', quota: devQuota(42, 20) },
+            { id: 'c', label: '工作账号', quota: devQuota(10, 34) },
+            { id: 'e', label: 'API Key（按量）', quota: null },
+            { id: 'd', label: '备用', disabled: true, note: '未登录' },
+          ]}
+          pref={devHandoffQ === 'saved'
+            ? { organize: { account: 'a', model: 'claude-sonnet-4-6', effort: 'low' }, target: { account: 'c', model: 'claude-opus-4-8', effort: 'high' } }
+            : null}
+          session={{ model: 'claude-opus-4-8', effort: 'high' }}
+          memory={{ c: { model: 'claude-sonnet-4-6', effort: 'high' } }}
+          defaults={{ model: 'claude-opus-4-8', effort: 'medium' }}
+          running={devHandoffQ === 'running'}
+          onConfirm={async () => { await new Promise((ok) => setTimeout(ok, 600)); }}
+          onClose={() => setDevHandoff(false)}
+        />
+      )}
+      {devSwitch !== null && (
         <SwitchAccountDialog
           from={{ id: devAcct, label: devAccount.label }}
           targets={[
