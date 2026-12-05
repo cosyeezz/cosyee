@@ -27,6 +27,13 @@ export interface CheckinAccountEntry {
   weekProgress: boolean[];
   error?: string;
   checkedAt?: number;
+  /** 剩余积分（两位小数）；未查到时缺省 */
+  balance?: number;
+  balanceAt?: number;
+  planName?: string;
+  /** 今日 / 昨日积分变化（两位小数，可为负） */
+  balanceToday?: number;
+  balanceYesterday?: number;
 }
 
 export interface CheckinNextRun {
@@ -41,6 +48,9 @@ export interface CheckinOverview {
   todayCredit: number;
   totalCredits: number;
   refreshedAt: number | null;
+  balance: number | null;
+  balanceToday: number | null;
+  balanceYesterday: number | null;
 }
 
 /** 上游 CodeBuddy 账号列表的精简只读视图 */

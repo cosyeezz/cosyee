@@ -1,9 +1,11 @@
 export { CheckinService } from './service.js';
 export {
   CheckinApiError,
+  WORKBUDDY_BALANCE_URL,
   WORKBUDDY_CLAIM_URL,
   WORKBUDDY_STATUS_URL,
   buildWorkbuddyHeaders,
+  fetchWorkbuddyBalance,
   fetchWorkbuddyClaim,
   fetchWorkbuddyStatus,
   normalizeWeekProgress,
@@ -12,6 +14,7 @@ export {
 export type {
   CheckinCredentialOk,
   CheckinCredentialResult,
+  WorkbuddyBalance,
   WorkbuddyClaimResult,
   WorkbuddyRequestOpts,
   WorkbuddyStatusData,

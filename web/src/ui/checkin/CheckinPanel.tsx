@@ -78,6 +78,22 @@ function formatHHMM(ts: number): string {
   return `${hh}:${mm}`;
 }
 
+/** 额度数值：千分位，最多两位小数 */
+function formatCredits(n: number): string {
+  return n.toLocaleString('zh-CN', { maximumFractionDigits: 2 });
+}
+
+/** 额度变化：带符号（减号用 U+2212），无数据显示 — */
+function BalanceDelta({ value }: { value: number | null | undefined }) {
+  if (value === null || value === undefined || !Number.isFinite(value)) {
+    return <span className="cz-ck-delta is-none">—</span>;
+  }
+  const rounded = Math.round(value * 100) / 100;
+  const cls = rounded > 0 ? ' is-up' : rounded < 0 ? ' is-down' : '';
+  const text = rounded > 0 ? `+${formatCredits(rounded)}` : rounded < 0 ? `−${formatCredits(-rounded)}` : '±0';
+  return <span className={`cz-ck-delta cz-ck-num${cls}`}>{text}</span>;
+}
+
 function recalcTotals(accounts: CheckinAccount[]): { todayCredit: number; totalCredits: number } {
   let todayCredit = 0;
   let totalCredits = 0;
@@ -447,6 +463,24 @@ export default function CheckinPanel({
         </button>
       </div>
 
+      {/* 额度汇总：剩余总额 + 今日/昨日变化（按每日快照计算） */}
+      {typeof overview?.balance === 'number' && (
+        <div className="cz-ck-bal" aria-label="额度汇总">
+          <div className="cz-ck-bal__stat is-main">
+            <span className="cz-ck-bal__lbl">剩余额度</span>
+            <span className="cz-ck-bal__val cz-ck-num">{formatCredits(overview.balance)}</span>
+          </div>
+          <div className="cz-ck-bal__stat">
+            <span className="cz-ck-bal__lbl">今日变化</span>
+            <BalanceDelta value={overview.balanceToday} />
+          </div>
+          <div className="cz-ck-bal__stat">
+            <span className="cz-ck-bal__lbl">昨日变化</span>
+            <BalanceDelta value={overview.balanceYesterday} />
+          </div>
+        </div>
+      )}
+
       {/* L1 账号卡片列表 */}
       <div className="cz-ck-body">
         {loading && accounts.length === 0 ? (
@@ -555,8 +589,28 @@ export default function CheckinPanel({
                       );
                     })}
                   </div>
-                  <span className="cz-ck-total cz-ck-num">累计 {acc.totalCredits}</span>
+                  <span className="cz-ck-total cz-ck-num" title="签到累计领取">累计 {acc.totalCredits}</span>
                 </div>
+
+                {typeof acc.balance === 'number' && (
+                  <div
+                    className="cz-ck-row3"
+                    title={acc.balanceAt ? `额度更新于 ${formatHHMM(acc.balanceAt)}` : undefined}
+                  >
+                    <span className="cz-ck-bal-acc">
+                      <span className="cz-ck-bal-acc__lbl">余额</span>
+                      <span className="cz-ck-bal-acc__val cz-ck-num">{formatCredits(acc.balance)}</span>
+                      {acc.planName && <span className="cz-ck-plan">{acc.planName}</span>}
+                    </span>
+                    <span className="cz-ck-bal-chg">
+                      <span>今日</span>
+                      <BalanceDelta value={acc.balanceToday} />
+                      <span className="cz-ck-bal-chg__sep" aria-hidden="true">·</span>
+                      <span>昨日</span>
+                      <BalanceDelta value={acc.balanceYesterday} />
+                    </span>
+                  </div>
+                )}
 
                 {acc.state === 'failed' && acc.error && (
                   <div className="cz-ck-err" title={acc.error}>

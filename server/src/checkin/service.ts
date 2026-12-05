@@ -8,10 +8,12 @@ import {
   CheckinApiError,
   type WorkbuddyClaimResult,
   type WorkbuddyStatusData,
+  fetchWorkbuddyBalance,
   fetchWorkbuddyClaim,
   fetchWorkbuddyStatus,
   normalizeWeekProgress,
   readCheckinCredential,
+  type CheckinCredentialOk,
 } from './client.js';
 import {
   ACCOUNT_INTERVAL_MIN_MS,
@@ -44,6 +46,21 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 const MAX_TIMEOUT_MS = 2_147_483_647;
 const EMPTY_WEEK: readonly boolean[] = [false, false, false, false, false, false, false];
 
+const DATE_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
+const BALANCE_DAYS_KEEP = 8;
+
+function round2(x: number): number {
+  return Math.round(x * 100) / 100;
+}
+
+/** 日期 d 的积分变化：有前一天记录用 last(d)-last(d-1)，否则 last(d)-first(d) */
+function balanceChange(days: PersistedAccount['balanceDays'], d: string, prev: string): number | undefined {
+  const cur = days?.[d];
+  if (!cur) return undefined;
+  const p = days?.[prev];
+  return round2(p ? cur.last - p.last : cur.last - cur.first);
+}
+
 type PersistedState = 'checked' | 'unchecked' | 'failed' | 'expired' | 'unavailable';
 
 interface PersistedAccount {
@@ -58,6 +75,11 @@ interface PersistedAccount {
   checkedAt?: number;
   /** 当天自动流程失败的日期（北京时间 YYYY-MM-DD）；当天自动流程绝不再碰该账号 */
   autoFailedDate?: string;
+  balance?: number;
+  balanceAt?: number;
+  planName?: string;
+  /** 按北京时间日期记录的当天首次/最后一次余额快照，仅保留最近 8 天 */
+  balanceDays?: Record<string, { first: number; last: number }>;
 }
 
 interface CheckinStoreData {
@@ -157,6 +179,27 @@ function sanitizePersistedAccount(raw: unknown): PersistedAccount | null {
   if (checkedAt !== null && checkedAt > 0) out.checkedAt = checkedAt;
   if (typeof raw.autoFailedDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(raw.autoFailedDate)) {
     out.autoFailedDate = raw.autoFailedDate;
+  }
+  const balance = finiteNumber(raw.balance);
+  if (balance !== null && balance >= 0) out.balance = balance;
+  const balanceAt = finiteNumber(raw.balanceAt);
+  if (balanceAt !== null && balanceAt > 0) out.balanceAt = balanceAt;
+  if (typeof raw.planName === 'string' && raw.planName.trim()) out.planName = raw.planName.slice(0, 40);
+  if (isPlainObj(raw.balanceDays)) {
+    const keys = Object.keys(raw.balanceDays)
+      .filter((k) => DATE_KEY_RE.test(k))
+      .sort()
+      .slice(-BALANCE_DAYS_KEEP);
+    const days: Record<string, { first: number; last: number }> = {};
+    for (const k of keys) {
+      const v = raw.balanceDays[k];
+      if (!isPlainObj(v)) continue;
+      const first = finiteNumber(v.first);
+      const last = finiteNumber(v.last);
+      if (first === null || last === null || first < 0 || last < 0) continue;
+      days[k] = { first, last };
+    }
+    if (Object.keys(days).length > 0) out.balanceDays = days;
   }
   return out;
 }
@@ -316,6 +359,13 @@ export class CheckinService {
     const todayCredit = state === 'checked' && isToday ? (rec?.todayCredit ?? 0) : 0;
     const checkedAt = state === 'checked' && isToday ? rec?.checkedAt : undefined;
 
+    const balanceToday = balanceChange(rec?.balanceDays, today, beijingDateKey(ts - DAY_MS));
+    const balanceYesterday = balanceChange(
+      rec?.balanceDays,
+      beijingDateKey(ts - DAY_MS),
+      beijingDateKey(ts - 2 * DAY_MS),
+    );
+
     return {
       id: acc.id,
       nickname,
@@ -327,7 +377,39 @@ export class CheckinService {
       weekProgress,
       ...(error ? { error } : {}),
       ...(checkedAt !== undefined ? { checkedAt } : {}),
+      ...(rec?.balance !== undefined ? { balance: round2(rec.balance) } : {}),
+      ...(rec?.balance !== undefined && rec.balanceAt !== undefined ? { balanceAt: rec.balanceAt } : {}),
+      ...(rec?.planName ? { planName: rec.planName } : {}),
+      ...(balanceToday !== undefined ? { balanceToday } : {}),
+      ...(balanceYesterday !== undefined ? { balanceYesterday } : {}),
     };
+  }
+
+  /** 在账号锁内查询剩余积分并写入缓存；任何失败都只吞掉，不影响账号状态 */
+  private async refreshBalance(id: string, cred: CheckinCredentialOk, signal?: AbortSignal): Promise<void> {
+    try {
+      const r = await fetchWorkbuddyBalance(cred, {
+        fetch: this.fetchFn,
+        timeoutMs: this.requestTimeoutMs,
+        signal,
+      });
+      if (this.disposed) return;
+      const ts = this.now();
+      const rec = this.ensureRecord(id);
+      rec.balance = r.balance;
+      rec.balanceAt = ts;
+      if (r.planName) rec.planName = r.planName;
+      else delete rec.planName;
+      const days = rec.balanceDays ?? {};
+      const key = beijingDateKey(ts);
+      const cur = days[key];
+      days[key] = cur ? { first: cur.first, last: r.balance } : { first: r.balance, last: r.balance };
+      const keep = Object.keys(days).sort().slice(-BALANCE_DAYS_KEEP);
+      rec.balanceDays = Object.fromEntries(keep.map((k) => [k, days[k]]));
+    } catch (e) {
+      const why = e instanceof CheckinApiError ? e.message : '未知错误';
+      console.warn(`[checkin] 查询额度失败（${id}）：${why}`);
+    }
   }
 
   /** 把状态接口返回写入当天缓存 */
@@ -491,9 +573,15 @@ export class CheckinService {
     const accounts = sources.map((acc) => this.buildEntry(acc, nowTs));
     let todayCredit = 0;
     let totalCredits = 0;
+    let balance: number | null = null;
+    let balanceToday: number | null = null;
+    let balanceYesterday: number | null = null;
     for (const a of accounts) {
       todayCredit += a.todayCredit;
       totalCredits += a.totalCredits;
+      if (a.balance !== undefined) balance = (balance ?? 0) + a.balance;
+      if (a.balanceToday !== undefined) balanceToday = (balanceToday ?? 0) + a.balanceToday;
+      if (a.balanceYesterday !== undefined) balanceYesterday = (balanceYesterday ?? 0) + a.balanceYesterday;
     }
 
     return {
@@ -503,6 +591,9 @@ export class CheckinService {
       todayCredit,
       totalCredits,
       refreshedAt: this.data.refreshedAt,
+      balance: balance === null ? null : round2(balance),
+      balanceToday: balanceToday === null ? null : round2(balanceToday),
+      balanceYesterday: balanceYesterday === null ? null : round2(balanceYesterday),
     };
   }
 
@@ -532,6 +623,7 @@ export class CheckinService {
           signal: this.sleepAbort?.signal,
         });
         this.applyStatusToCache(id, status, this.now(), { preserveTodayFailed: true });
+        await this.refreshBalance(id, cred, this.sleepAbort?.signal);
       } catch (e) {
         const errTs = this.now();
         this.lastStatusAt.set(id, errTs);
@@ -643,6 +735,7 @@ export class CheckinService {
 
         const doneTs = this.now();
         this.applyClaimToCache(id, status, result, doneTs);
+        await this.refreshBalance(id, cred);
         this.save();
         this.reconcileSchedule();
         this.signingIds.delete(id);
@@ -904,6 +997,7 @@ export class CheckinService {
         this.applyStatusToCache(id, status, this.now());
 
         if (status.today_checked_in) {
+          await this.refreshBalance(id, cred, this.sleepAbort?.signal);
           this.save();
           return true;
         }
@@ -947,6 +1041,7 @@ export class CheckinService {
         }
 
         this.applyClaimToCache(id, status, result, this.now());
+        await this.refreshBalance(id, cred, this.sleepAbort?.signal);
         this.save();
         return true;
       } finally {

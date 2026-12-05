@@ -8,6 +8,7 @@ import { CODEBUDDY_CRED_FILE, credFileIn } from './accounts/codebuddy-env.js';
 import {
   ACCOUNT_INTERVAL_MIN_MS,
   CheckinService,
+  WORKBUDDY_BALANCE_URL,
   WORKBUDDY_CLAIM_URL,
   WORKBUDDY_STATUS_URL,
   beijingDateKey,
@@ -19,6 +20,7 @@ import {
   computeLateStartMs,
   computePreClaimDelayMs,
   computeRefreshGapMs,
+  fetchWorkbuddyBalance,
   readCheckinCredential,
   type CheckinAccountSource,
 } from './checkin/index.js';
@@ -142,6 +144,32 @@ function claimPayload(overrides: Record<string, unknown> = {}) {
   };
 }
 
+function balancePayload(total: string | number = '1755.23000461', plan = '标准版') {
+  return {
+    code: 0,
+    msg: 'OK',
+    data: {
+      TotalCredits: total,
+      SubscriptionPackageName: plan,
+      CreditGroups: [{ Kind: 'benefit', CycleRemainCapacity: String(total) }],
+    },
+  };
+}
+
+const BALANCE_URL_PART = '/billing/meter/get-user-resource-summary';
+
+/** 按 URL 分路由：额度接口走固定响应（不进入原 mock 的调用记录），其余交给原 mock */
+function withBalance(
+  inner: (input: string | URL | Request, init?: RequestInit) => Promise<Response>,
+  balance: () => Response | Promise<Response> = () => jsonResponse(balancePayload()),
+) {
+  return async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes(BALANCE_URL_PART)) return balance();
+    return inner(input, init);
+  };
+}
+
 // ───────────── 1. 时间计算与凭据读取 ─────────────
 
 describe('北京时间边界与调度间隔计算', () => {
@@ -247,7 +275,7 @@ describe('CheckinService 核心行为与安全规则', () => {
       new CheckinService({
         listAccounts: () => [acc],
         file,
-        fetch: fetchMock as unknown as typeof fetch,
+        fetch: withBalance(fetchMock) as unknown as typeof fetch,
         now: () => nowTs,
         sleep: async () => {
           throw new Error('手动签到不应等待');
@@ -304,7 +332,7 @@ describe('CheckinService 核心行为与安全规则', () => {
       new CheckinService({
         listAccounts: () => [acc],
         file: path.join(tmp, 'checkin.json'),
-        fetch: fetchMock as unknown as typeof fetch,
+        fetch: withBalance(fetchMock) as unknown as typeof fetch,
         now: () => bjMs(2026, 12, 1, 10, 0, 0),
       }),
     );
@@ -337,7 +365,7 @@ describe('CheckinService 核心行为与安全规则', () => {
       new CheckinService({
         listAccounts: () => [acc],
         file: path.join(tmp, 'checkin.json'),
-        fetch: fetchMock as unknown as typeof fetch,
+        fetch: withBalance(fetchMock) as unknown as typeof fetch,
         now: () => bjMs(2026, 12, 1, 10, 0, 0),
       }),
     );
@@ -366,7 +394,7 @@ describe('CheckinService 核心行为与安全规则', () => {
       new CheckinService({
         listAccounts: () => [acc],
         file,
-        fetch: fetchMock as unknown as typeof fetch,
+        fetch: withBalance(fetchMock) as unknown as typeof fetch,
         now: () => bjMs(2026, 12, 1, 10, 0, 0),
       }),
     );
@@ -420,7 +448,7 @@ describe('CheckinService 核心行为与安全规则', () => {
       new CheckinService({
         listAccounts: () => [acc],
         file: path.join(tmp, 'checkin.json'),
-        fetch: fetchMock as unknown as typeof fetch,
+        fetch: withBalance(fetchMock) as unknown as typeof fetch,
         now: () => bjMs(2026, 12, 1, 10, 0, 0),
       }),
     );
@@ -460,7 +488,7 @@ describe('CheckinService 核心行为与安全规则', () => {
       new CheckinService({
         listAccounts: () => [a1, a2, a3],
         file: path.join(tmp, 'checkin.json'),
-        fetch: fetchMock as unknown as typeof fetch,
+        fetch: withBalance(fetchMock) as unknown as typeof fetch,
         now: () => nowTs,
         random: () => 0.5,
         sleep: async (ms) => {
@@ -526,7 +554,7 @@ describe('CheckinService 自动调度与重启安全', () => {
       new CheckinService({
         listAccounts: () => [a1, a2],
         file: path.join(tmp, 'checkin.json'),
-        fetch: fetchMock as unknown as typeof fetch,
+        fetch: withBalance(fetchMock) as unknown as typeof fetch,
         random: () => 0.5,
       }),
     );
@@ -594,7 +622,7 @@ describe('CheckinService 自动调度与重启安全', () => {
       new CheckinService({
         listAccounts: () => [a1, a2],
         file,
-        fetch: fetchMock as unknown as typeof fetch,
+        fetch: withBalance(fetchMock) as unknown as typeof fetch,
         random: () => 0.99,
       }),
     );
@@ -622,7 +650,7 @@ describe('CheckinService 自动调度与重启安全', () => {
       new CheckinService({
         listAccounts: () => [a1, a2],
         file,
-        fetch: fetchMock as unknown as typeof fetch,
+        fetch: withBalance(fetchMock) as unknown as typeof fetch,
         random: () => 0, // late start 仅 2 分钟（restartAt + 2m < a1RunAt + 10m），应被重启间隔约束推迟！
       }),
     );
@@ -650,7 +678,7 @@ describe('CheckinService 自动调度与重启安全', () => {
       new CheckinService({
         listAccounts: () => [a1, a2],
         file,
-        fetch: recoverFetch as unknown as typeof fetch,
+        fetch: withBalance(recoverFetch) as unknown as typeof fetch,
       }),
     );
     const manualRes = await svc3.claim('a1');
@@ -680,7 +708,7 @@ describe('CheckinService 自动调度与重启安全', () => {
       new CheckinService({
         listAccounts: () => [a1, a2],
         file: path.join(tmp, 'checkin.json'),
-        fetch: fetchMock as unknown as typeof fetch,
+        fetch: withBalance(fetchMock) as unknown as typeof fetch,
         random: () => 0.5,
       }),
     );
@@ -733,7 +761,7 @@ describe('CheckinService 自动调度与重启安全', () => {
       new CheckinService({
         listAccounts: () => [a1, a2, a3],
         file: path.join(tmp, 'checkin.json'),
-        fetch: fetchMock as unknown as typeof fetch,
+        fetch: withBalance(fetchMock) as unknown as typeof fetch,
         random: () => 0.99,
       }),
     );
@@ -816,7 +844,7 @@ describe('HTTP 路由 /api/checkin*', () => {
       new CheckinService({
         listAccounts: () => list,
         file: path.join(tmp, 'checkin.json'),
-        fetch: fetchMock as unknown as typeof fetch,
+        fetch: withBalance(fetchMock) as unknown as typeof fetch,
         now: () => bjMs(2026, 12, 1, 9, 0, 0),
         sleep: async () => {},
       }),
@@ -831,6 +859,9 @@ describe('HTTP 路由 /api/checkin*', () => {
       expect(Object.keys(ov1).sort()).toEqual([
         'accounts',
         'activity',
+        'balance',
+        'balanceToday',
+        'balanceYesterday',
         'nextRun',
         'refreshedAt',
         'todayCredit',
@@ -900,5 +931,111 @@ describe('HTTP 路由 /api/checkin*', () => {
     } finally {
       await srv.close();
     }
+  });
+});
+
+describe('额度（剩余积分）查询与按天变化', () => {
+  const okCred = { kind: 'ok', accessToken: 'tk', uid: 'u1', domain: 'd.example', nickname: 'n' } as const;
+  const statusOnly = async () => jsonResponse(statusPayload({ today_checked_in: true }));
+
+  it('fetchWorkbuddyBalance：请求 /billing/meter 无 v2 前缀，解析字符串小数与套餐名', async () => {
+    let seenUrl = '';
+    const f = vi.fn(async (input: string | URL | Request) => {
+      seenUrl = String(input);
+      return jsonResponse(balancePayload('1755.23000461', '标准版'));
+    });
+    const r = await fetchWorkbuddyBalance(okCred, { fetch: f as unknown as typeof fetch });
+    expect(seenUrl).toBe(WORKBUDDY_BALANCE_URL);
+    expect(seenUrl).not.toContain('/v2/');
+    expect(r.balance).toBeCloseTo(1755.23, 5);
+    expect(r.planName).toBe('标准 版');
+    for (const bad of ['abc', '-1', '', null]) {
+      const g = async () => jsonResponse(balancePayload(bad as unknown as string));
+      await expect(fetchWorkbuddyBalance(okCred, { fetch: g as unknown as typeof fetch })).rejects.toMatchObject({
+        kind: 'failed',
+      });
+    }
+  });
+
+  it('余额请求失败（含 401）不影响签到与账号状态', async () => {
+    const acc = makeAccountDir('a1');
+    for (const failing of [() => jsonResponse({}, 401), () => jsonResponse({ code: 5, msg: 'x' }, 500)]) {
+      const svc = track(
+        new CheckinService({
+          listAccounts: () => [acc],
+          file: path.join(tmp, `c-${Math.random()}.json`),
+          fetch: withBalance(statusOnly, failing) as unknown as typeof fetch,
+          now: () => bjMs(2026, 12, 1, 9, 0, 0),
+          sleep: async () => {},
+        }),
+      );
+      const ov = await svc.overview({ refresh: true });
+      expect(ov.accounts[0]!.state).toBe('checked');
+      expect(ov.accounts[0]!.balance).toBeUndefined();
+      expect(ov.balance).toBeNull();
+      expect(ov.balanceToday).toBeNull();
+    }
+  });
+
+  it('跨日 change：无昨日记录用当日 last-first，有昨日记录用 last(d)-last(d-1)；overview 求和；持久化后重载', async () => {
+    const a1 = makeAccountDir('a1');
+    const a2 = makeAccountDir('a2');
+    const file = path.join(tmp, 'checkin.json');
+    let now = bjMs(2026, 12, 1, 9, 0, 0);
+    const bal: Record<string, string> = { 'uid-a1': '100', 'uid-a2': '50' };
+    const f = async (input: string | URL | Request, init?: RequestInit) => {
+      const uid = (init?.headers as Record<string, string>)['X-User-Id']!;
+      if (String(input).includes(BALANCE_URL_PART)) return jsonResponse(balancePayload(bal[uid]!, '体验版'));
+      return jsonResponse(statusPayload({ today_checked_in: true }));
+    };
+    const mk = () =>
+      track(
+        new CheckinService({
+          listAccounts: () => [a1, a2],
+          file,
+          fetch: f as unknown as typeof fetch,
+          now: () => now,
+          random: () => 0,
+          sleep: async () => {},
+        }),
+      );
+    const svc = mk();
+    let ov = await svc.overview({ refresh: true });
+    expect(ov.balance).toBe(150);
+    expect(ov.accounts[0]!.planName).toBe('体验版');
+    expect(ov.accounts[0]!.balanceToday).toBe(0);
+    expect(ov.balanceToday).toBe(0);
+    expect(ov.balanceYesterday).toBeNull();
+
+    // 当天内消耗：a1 100 -> 90.555（无昨日记录：last-first = -9.45）
+    now = bjMs(2026, 12, 1, 15, 0, 0) + 120_000;
+    bal['uid-a1'] = '90.555';
+    ov = await svc.overview({ refresh: true });
+    expect(ov.accounts[0]!.balance).toBe(90.56);
+    expect(ov.accounts[0]!.balanceToday).toBe(-9.44);
+    expect(ov.accounts[1]!.balanceToday).toBe(0);
+    expect(ov.balanceToday).toBe(-9.44);
+
+    // 次日：今日变化 = last(today)-last(yesterday)；昨日无更早记录 = last-first
+    now = bjMs(2026, 12, 2, 9, 0, 0);
+    bal['uid-a1'] = '80';
+    bal['uid-a2'] = '70';
+    ov = await svc.overview({ refresh: true });
+    expect(ov.accounts[0]!.balanceToday).toBe(Math.round((80 - 90.555) * 100) / 100);
+    expect(ov.accounts[1]!.balanceToday).toBe(20);
+    expect(ov.accounts[0]!.balanceYesterday).toBe(-9.44);
+    expect(ov.balance).toBe(150);
+    expect(ov.balanceToday).toBe(Math.round((80 - 90.555 + 20) * 100) / 100);
+
+    // 重载后保持
+    const svc2 = mk();
+    const ov2 = await svc2.overview();
+    expect(ov2.balance).toBe(150);
+    expect(ov2.accounts[1]!.balanceToday).toBe(20);
+    expect(ov2.accounts[0]!.balanceYesterday).toBe(-9.44);
+    const persisted = JSON.parse(fs.readFileSync(file, 'utf8')) as {
+      accounts: Record<string, { balanceDays: Record<string, unknown> }>;
+    };
+    expect(Object.keys(persisted.accounts.a1!.balanceDays).sort()).toEqual(['2026-12-01', '2026-12-02']);
   });
 });

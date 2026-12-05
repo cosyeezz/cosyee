@@ -27,6 +27,11 @@ export interface CheckinAccount {
   weekProgress: boolean[];
   error?: string;
   checkedAt?: number;
+  balance?: number;
+  balanceAt?: number;
+  planName?: string;
+  balanceToday?: number;
+  balanceYesterday?: number;
 }
 
 export interface CheckinNextRun {
@@ -41,6 +46,9 @@ export interface CheckinOverview {
   todayCredit: number;
   totalCredits: number;
   refreshedAt: number | null;
+  balance?: number | null;
+  balanceToday?: number | null;
+  balanceYesterday?: number | null;
 }
 
 /** 是否存在今日未签的自动签到账号（用于顶栏/工具箱图标上的警告色圆点） */

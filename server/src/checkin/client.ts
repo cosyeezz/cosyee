@@ -9,6 +9,7 @@ import { CODEBUDDY_CRED_FILE, credFileIn } from '../accounts/codebuddy-env.js';
 import { lstat } from '../accounts/fs.js';
 
 export const WORKBUDDY_STATUS_URL = 'https://www.workbuddy.cn/v2/billing/meter/checkin-activity-status';
+export const WORKBUDDY_BALANCE_URL = 'https://www.workbuddy.cn/billing/meter/get-user-resource-summary';
 export const WORKBUDDY_CLAIM_URL = 'https://www.workbuddy.cn/v2/billing/meter/daily-checkin';
 
 const CRED_FILE_MAX = 256 * 1024;
@@ -187,11 +188,11 @@ async function postWorkbuddy(
       signal,
     });
   } catch (e) {
-    if (timeout.aborted) throw new CheckinApiError('failed', '签到接口请求超时');
+    if (timeout.aborted) throw new CheckinApiError('failed', '接口请求超时');
     if (opts.signal?.aborted) throw new CheckinApiError('failed', '签到请求已取消');
     // 绝不把底层错误对象直接拼出去，防止某些实现把请求头带进消息
     void e;
-    throw new CheckinApiError('failed', '签到接口网络请求失败');
+    throw new CheckinApiError('failed', '接口网络请求失败');
   }
 
   if (res.status === 401) {
@@ -200,32 +201,32 @@ async function postWorkbuddy(
   }
   if (!res.ok) {
     await res.body?.cancel().catch(() => {});
-    throw new CheckinApiError('failed', `签到接口请求失败（HTTP ${res.status}）`);
+    throw new CheckinApiError('failed', `接口请求失败（HTTP ${res.status}）`);
   }
 
   let text: string;
   try {
     text = await res.text();
   } catch {
-    throw new CheckinApiError('failed', '读取签到接口响应失败');
+    throw new CheckinApiError('failed', '读取接口响应失败');
   }
   if (text.length > BODY_MAX) {
-    throw new CheckinApiError('failed', '签到接口响应过大');
+    throw new CheckinApiError('failed', '接口响应过大');
   }
 
   let parsed: unknown;
   try {
     parsed = JSON.parse(text) as unknown;
   } catch {
-    throw new CheckinApiError('failed', '签到接口返回格式异常');
+    throw new CheckinApiError('failed', '接口返回格式异常');
   }
 
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new CheckinApiError('failed', '签到接口返回格式异常');
+    throw new CheckinApiError('failed', '接口返回格式异常');
   }
   const obj = parsed as Record<string, unknown>;
   if (typeof obj.code !== 'number' || !Number.isFinite(obj.code)) {
-    throw new CheckinApiError('failed', '签到接口返回缺少状态码');
+    throw new CheckinApiError('failed', '接口返回缺少状态码');
   }
   const msg = sanitizeUpstreamMsg(obj.msg, cred.accessToken);
   return { code: obj.code, msg, data: obj.data };
@@ -282,4 +283,30 @@ export async function fetchWorkbuddyClaim(
     streak_days: finiteNonNeg(d.streak_days, 0),
     is_streak_day: Boolean(d.is_streak_day),
   };
+}
+
+export interface WorkbuddyBalance {
+  balance: number;
+  planName: string;
+}
+
+/** 只读查询 WorkBuddy 剩余积分（TotalCredits）与套餐名 */
+export async function fetchWorkbuddyBalance(
+  cred: CheckinCredentialOk,
+  opts: WorkbuddyRequestOpts = {},
+): Promise<WorkbuddyBalance> {
+  const env = await postWorkbuddy(WORKBUDDY_BALANCE_URL, cred, opts);
+  if (env.code !== 0) throw mapBusinessError(env.code, env.msg);
+  if (!env.data || typeof env.data !== 'object' || Array.isArray(env.data)) {
+    throw new CheckinApiError('failed', '额度返回数据异常');
+  }
+  const d = env.data as Record<string, unknown>;
+  const raw = d.TotalCredits;
+  const n = typeof raw === 'number' ? raw : typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN;
+  if (!Number.isFinite(n) || n < 0) throw new CheckinApiError('failed', '额度返回数据异常');
+  const planName =
+    typeof d.SubscriptionPackageName === 'string'
+      ? d.SubscriptionPackageName.replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 40)
+      : '';
+  return { balance: n, planName };
 }
