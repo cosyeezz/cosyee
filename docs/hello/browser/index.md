@@ -1,0 +1,1 @@
+- 委派子代理的浏览器会话：每个委派独立 agent-browser 会话、附着同一个 Chrome、--pin-tab、面板「子代理」标签、结束清理 → children.md

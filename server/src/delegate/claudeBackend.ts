@@ -32,6 +32,7 @@ import { DELEGATE_CLAUDE_COMPACT_WINDOW } from './compact.js';
 import { safePush } from './usage/index.js';
 import { getDelegateTuning } from './tuning.js';
 import { NATIVE_SUBAGENT_TOOLS } from './mcp.js';
+import { browserCallerEnv } from '../browser/caller.js';
 import { delegateInstructions } from './prompts.js';
 import { roleText } from './texts.js';
 import { ClaudeUsageAdapter } from './usage/claudeUsage.js';
@@ -661,6 +662,7 @@ export class ClaudeBackend implements DelegateBackend {
     const sharedCred = account.dir !== account.mainDir ? credStorageDirFor(account.mainDir) : undefined;
     const env = claudeEnv(account.dir, account.mainDir, sharedCred);
     if (o.parentSessionId) env.COSYEE_SESSION_ID = o.parentSessionId;
+    Object.assign(env, browserCallerEnv(o.taskId));
     const apiEnv = apiFlagEnv(account.mainDir);
     let settingsFile: string | null = null;
     let chosenEffort: Effort | null;

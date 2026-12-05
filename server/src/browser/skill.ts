@@ -311,6 +311,31 @@ if [ -z "$UA" ]; then
   fi
 fi
 
+# 委派子代理（带 COSYEE_BROWSER_CALLER）：每个委派一个独立会话，附着主会话的同一个 Chrome，用 --pin-tab 绑定自己的标签页，
+# 并行的子代理不共用活动标签页和 @eN 引用表。启动参数（--profile / --args / UA）在主会话里已固定，附着时不再传
+CALLER=$(printf '%s' "\${COSYEE_BROWSER_CALLER:-}" | tr -cd 'A-Za-z0-9_-' | cut -c1-24)
+if [ -n "$CALLER" ]; then
+  _cdp_url() {
+    HOME="$AB_HOME" USERPROFILE="$AB_HOME" "$BIN" --json --namespace cosyee --session "$SESSION" get cdp-url 2>/dev/null \\
+      | sed -n 's/.*"cdpUrl":"\\([^"]*\\)".*/\\1/p' | head -n 1
+  }
+  CDP=$(_cdp_url)
+  if [ -z "$CDP" ]; then
+    # 主会话的浏览器还没启动：用和面板一致的启动参数先把它拉起来
+    if [ -n "$UA" ]; then MAIN_ARGS="$ARGS,--user-agent=$UA"; else MAIN_ARGS="$ARGS"; fi
+    HOME="$AB_HOME" USERPROFILE="$AB_HOME" "$BIN" --json --namespace cosyee --session "$SESSION" --profile "$DIR" --idle-timeout 1h --args "$MAIN_ARGS" tab list >/dev/null 2>&1
+    CDP=$(_cdp_url)
+  fi
+  case "$CDP" in
+    ws://127.0.0.1:*|ws://localhost:*) ;;
+    *) echo "拿不到内置浏览器的调试地址，无法为这个委派开独立的浏览器会话。请让用户在浏览器面板里确认内置浏览器可用后重试。" >&2; exit 5 ;;
+  esac
+  CSESSION="$SESSION-c-$CALLER"
+  # 登记子会话，面板据此把它开的标签页显示成「子代理」标签（委派结束时服务端清理）
+  (umask 077; mkdir -p "$DATA/callers" && : > "$DATA/callers/$CSESSION") 2>/dev/null
+  HOME="$AB_HOME" USERPROFILE="$AB_HOME" exec "$BIN" --namespace cosyee --session "$CSESSION" --cdp "$CDP" --pin-tab --idle-timeout 1h "$@"
+fi
+
 if [ -n "$UA" ]; then
   HOME="$AB_HOME" USERPROFILE="$AB_HOME" exec "$BIN" --namespace cosyee --session "$SESSION" --profile "$DIR" --idle-timeout 1h --args "$ARGS,--user-agent=$UA" "$@"
 fi

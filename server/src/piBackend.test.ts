@@ -214,7 +214,7 @@ describe('PiBackend 委派', () => {
     const f = fakePi(scriptedTurn());
     const acc = accounts();
     const be = new PiBackend({ resolve: () => INFO, accounts: acc, spawn: f.spawn, kill: f.kill });
-    const o = runOpts({ systemPrompt: '你是测试智能体', defaults: { model: 'm-think', effort: 'high' } as any });
+    const o = runOpts({ systemPrompt: '你是测试智能体', defaults: { model: 'm-think', effort: 'high' } as any, taskId: 'dlg_abc' });
     const r = await be.run(o);
     expect(r.response).toBe('内容是 hello。');
     expect(r.toolCalls).toBe(1);
@@ -236,6 +236,9 @@ describe('PiBackend 委派', () => {
     const runArgs = f.spawned[1]!.args;
     expect(runArgs).toEqual(expect.arrayContaining(['--model', 'm-think', '--thinking', 'high', '--session-id', r.sessionId]));
     expect(f.spawned[1]!.env.PI_CODING_AGENT_DIR).toBe(path.resolve(acct.dir));
+    // 内置浏览器：委派任务 id 作为调用方（每个委派一个独立会话）；读模型列表的进程没有
+    expect(f.spawned[1]!.env.COSYEE_BROWSER_CALLER).toBe('dlg_abc');
+    expect(f.spawned[0]!.env.COSYEE_BROWSER_CALLER).toBeUndefined();
     // 系统提示词写在账号目录里，含角色说明与智能体正文
     const pf = runArgs[runArgs.indexOf('--append-system-prompt') + 1]!;
     expect(pf.startsWith(acct.dir)).toBe(true);

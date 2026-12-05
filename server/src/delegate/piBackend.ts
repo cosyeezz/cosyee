@@ -12,6 +12,7 @@ import { randomUUID } from 'node:crypto';
 import type { spawn as nodeSpawn } from 'node:child_process';
 import { DELEGATE_EFFORTS, type DelegateEffort, type DelegateModel, type DelegateModelList, type SubagentAvailability } from '@cosyee/shared';
 import type { Json } from '../transcript.js';
+import { browserCallerEnv } from '../browser/caller.js';
 import { piAccountEnv, ensurePiAgentDir, ensurePiCompactionSettings } from '../accounts/pi-env.js';
 import { isPiAuthError } from '../accounts/pi-status.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
@@ -287,11 +288,11 @@ export class PiBackend implements DelegateBackend {
     return this.live.size;
   }
 
-  private spawnRpc(info: PiInfo, account: PiAccountRef, cwd: string, args: string[], onEvent?: (ev: Obj) => void): PiRpcProcess {
+  private spawnRpc(info: PiInfo, account: PiAccountRef, cwd: string, args: string[], onEvent?: (ev: Obj) => void, extraEnv?: Record<string, string>): PiRpcProcess {
     ensurePiAgentDir(account.dir);
     const spec = piSpawnSpec(info, args);
     const proc = new PiRpcProcess(
-      { command: spec.command, args: spec.args, verbatim: spec.verbatim, cwd, env: piAccountEnv(account.dir) },
+      { command: spec.command, args: spec.args, verbatim: spec.verbatim, cwd, env: { ...piAccountEnv(account.dir), ...extraEnv } },
       { ...(this.spawnFn ? { spawn: this.spawnFn } : {}), ...(this.killFn ? { kill: this.killFn } : {}), onEvent },
     );
     this.live.add(proc);
@@ -473,7 +474,7 @@ export class PiBackend implements DelegateBackend {
     if (known) ensurePiCompactionSettings(account.dir, known);
     let proc: PiRpcProcess;
     try {
-      proc = this.spawnRpc(info, account, o.cwd, args, onEvent);
+      proc = this.spawnRpc(info, account, o.cwd, args, onEvent, browserCallerEnv(o.taskId));
     } catch (e) {
       release();
       throw new BackendError(`无法启动 Pi：${e instanceof Error ? e.message : String(e)}`, resume ? sessionId : undefined, account.id);

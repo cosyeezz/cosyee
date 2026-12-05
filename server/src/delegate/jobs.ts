@@ -61,6 +61,7 @@ import { accountCandidates, modelForAccount, type RouteDeps } from './routes.js'
 import type { MentionedSkill } from '../skillMention.js';
 import { mcpServersFor, readMainMcpServers, type SyncedMcp } from './mcpSync.js';
 import { injectSkills, missingMcp, resolveDelegateSkills, syncedMcpNames } from './skillInject.js';
+import { releaseBrowserCaller } from '../browser/caller.js';
 import { HELLO_FULL_SKILL } from '../hello/skill.js';
 import { readGlobalInjection } from '../hello/global.js';
 import { delegatePromptEvent } from '../systemPrompt/delegate.js';
@@ -3332,6 +3333,7 @@ export class DelegateJobs {
         break;
       }
     }
+          releaseBrowserCaller(job.conversationId); // 关掉这个委派开的浏览器标签页和会话
     if (this.closing) {
       this.stopJob(job, 'abort', true);
       return;

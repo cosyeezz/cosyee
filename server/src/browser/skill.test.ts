@@ -30,7 +30,10 @@ function fakeBin(): string {
     bin,
     `#!/bin/sh
 printf '%s\\n' "--- AGENT_BROWSER_SKILLS_DIR=\${AGENT_BROWSER_SKILLS_DIR:-}" "$@" >> ${JSON.stringify(path.join(dir, 'args.log'))}
-case " $* " in *" eval "*) echo '{"success":true,"data":{"result":"Mozilla/5.0 HeadlessChrome/158.0.0.0 Safari/537.36"}}' ;; esac
+case " $* " in
+  *" eval "*) echo '{"success":true,"data":{"result":"Mozilla/5.0 HeadlessChrome/158.0.0.0 Safari/537.36"}}' ;;
+  *" get cdp-url "*) [ -n "\${FAKE_NO_CDP:-}" ] || echo '{"success":true,"data":{"cdpUrl":"ws://127.0.0.1:9999/devtools/browser/x"}}' ;;
+esac
 `,
     { mode: 0o755 },
   );
@@ -55,6 +58,15 @@ function gen(bin: string | null) {
       .filter(Boolean)
       .map((c) => c.trim().split('\n'));
   return { pluginDir, dataDir, wrapper, run, calls };
+}
+
+/** 同 gen，但用 sh 显式执行包装脚本（Windows 上不能直接执行 shebang 脚本），可带额外环境变量 */
+function genSh(bin: string | null) {
+  const g = gen(bin);
+  const sh = findSh() ?? 'sh';
+  const shRun = (env: Record<string, string>, ...args: string[]) =>
+    spawnSync(sh, [g.wrapper, ...args], { encoding: 'utf8', env: { ...process.env, COSYEE_BROWSER_CALLER: '', FAKE_NO_CDP: '', ...env } });
+  return { ...g, shRun };
 }
 
 describe('cosyee:browser 插件', () => {
@@ -152,6 +164,56 @@ describe('cosyee:browser 插件', () => {
     expect(r.stderr).toContain('独立的 Chrome 窗口');
     expect(fs.existsSync(path.join(dir, 'args.log'))).toBe(false);
     expect(run('--profile', 'deadbeef', 'get', 'url').status).toBe(0);
+  });
+
+  it('委派子代理（COSYEE_BROWSER_CALLER）：独立会话附着主会话的 Chrome、--pin-tab，不带启动参数，并登记子会话', () => {
+    const { shRun, calls, dataDir } = genSh(fakeBin());
+    expect(shRun({}, 'get', 'url').status).toBe(0); // 先让主会话写好 ua.txt
+    fs.rmSync(path.join(dir, 'args.log'));
+    expect(shRun({ COSYEE_BROWSER_CALLER: 'job_A-1' }, 'press', 'a').status).toBe(0);
+    expect(shRun({ COSYEE_BROWSER_CALLER: 'job_A-1' }, '--profile', 'deadbeef', 'press', 'b').status).toBe(0);
+    const c = calls();
+    const cdp = 'ws://127.0.0.1:9999/devtools/browser/x';
+    // 默认身份：先问主会话的 cdp 地址（浏览器在跑，不再拉起），再用独立会话附着
+    expect(c).toHaveLength(4);
+    expect(c[0]).toEqual(['AGENT_BROWSER_SKILLS_DIR=', '--json', '--namespace', 'cosyee', '--session', 'cosyee', 'get', 'cdp-url']);
+    expect(c[1]).toEqual(['AGENT_BROWSER_SKILLS_DIR=', '--namespace', 'cosyee', '--session', 'cosyee-c-job_A-1', '--cdp', cdp, '--pin-tab', '--idle-timeout', '1h', 'press', 'a']);
+    expect(c[1]!.join(' ')).not.toMatch(/--profile|--args|--user-agent/);
+    // 非默认身份：会话名带身份前缀
+    expect(c[2]!.slice(0, 7)).toEqual(['AGENT_BROWSER_SKILLS_DIR=', '--json', '--namespace', 'cosyee', '--session', 'cosyee-deadbeef', 'get']);
+    expect(c[3]!.slice(1, 8)).toEqual(['--namespace', 'cosyee', '--session', 'cosyee-deadbeef-c-job_A-1', '--cdp', cdp, '--pin-tab']);
+    expect(fs.existsSync(path.join(dataDir, 'callers', 'cosyee-c-job_A-1'))).toBe(true);
+    expect(fs.existsSync(path.join(dataDir, 'callers', 'cosyee-deadbeef-c-job_A-1'))).toBe(true);
+  });
+
+  it('委派子代理：主会话浏览器没启动时先按面板的启动参数拉起；拿不到 cdp 地址就报错，不回退到共享会话', () => {
+    const { shRun, calls } = genSh(fakeBin());
+    const r = shRun({ COSYEE_BROWSER_CALLER: 'x'.repeat(40) + '!/..', FAKE_NO_CDP: '1' }, 'open', 'https://example.com');
+    expect(r.status).toBe(5);
+    expect(r.stderr).toContain('拿不到内置浏览器的调试地址');
+    const all = calls().map((c) => c.join(' '));
+    expect(all.some((l) => /--session cosyee --profile .* tab list$/.test(l))).toBe(true); // 拉起主会话
+    expect(all.some((l) => l.includes('--pin-tab'))).toBe(false);
+    expect(all.every((l) => !/ open /.test(l))).toBe(true);
+  });
+
+  it('委派子代理：profiles / skills / close 等命令不碰浏览器，也不开子会话；调用方 id 被净化截断', () => {
+    const { shRun, calls, dataDir } = genSh(fakeBin());
+    const env = { COSYEE_BROWSER_CALLER: 'a'.repeat(30) + '$(x)' };
+    expect(shRun(env, 'profiles').status).toBe(0);
+    expect(shRun(env, 'close').status).toBe(2);
+    expect(shRun(env, 'skills', 'get', 'core').status).toBe(0);
+    expect(fs.existsSync(path.join(dataDir, 'callers'))).toBe(false);
+    expect(shRun(env, 'press', 'a').status).toBe(0);
+    const sessions = calls().flatMap((c) => (c.includes('--pin-tab') ? [c[c.indexOf('--session') + 1]] : []));
+    expect(sessions).toEqual([`cosyee-c-${'a'.repeat(24)}`]);
+  });
+
+  it('没有 COSYEE_BROWSER_CALLER（主会话）：行为不变，不附着、不登记', () => {
+    const { shRun, calls, dataDir } = genSh(fakeBin());
+    expect(shRun({}, 'get', 'url').status).toBe(0);
+    expect(calls().flat().some((a) => a === '--pin-tab' || a === '--cdp')).toBe(false);
+    expect(fs.existsSync(path.join(dataDir, 'callers'))).toBe(false);
   });
 
   it('CHROME_ARGS / chromeArgs：反自动化参数、系统语言解析与 UA 拼接和包装脚本一致', () => {
@@ -437,7 +499,7 @@ describe('cosyee:browser 插件', () => {
     const binInvokeLines = script
       .split('\n')
       .filter((line) => line.includes('"$BIN"') && !line.includes('if [ -z "$BIN"'));
-    expect(binInvokeLines.length).toBe(4);
+    expect(binInvokeLines.length).toBe(7);
     for (const line of binInvokeLines) {
       expect(line).toContain('HOME="$AB_HOME" USERPROFILE="$AB_HOME"');
     }
@@ -471,7 +533,10 @@ describe('cosyee:browser 插件', () => {
       fakeEnvBin,
       `#!/bin/sh
 printf 'HOME=%s USERPROFILE=%s ARGS=%s\\n' "$HOME" "$USERPROFILE" "$*" >> '${toPosix(envLog)}'
-case " $* " in *" eval "*) echo '{"success":true,"data":{"result":"Mozilla/5.0 HeadlessChrome/158.0.0.0 Safari/537.36"}}' ;; esac
+case " $* " in
+  *" eval "*) echo '{"success":true,"data":{"result":"Mozilla/5.0 HeadlessChrome/158.0.0.0 Safari/537.36"}}' ;;
+  *" get cdp-url "*) [ -n "\${FAKE_NO_CDP:-}" ] || echo '{"success":true,"data":{"cdpUrl":"ws://127.0.0.1:9999/devtools/browser/x"}}' ;;
+esac
 `,
       { mode: 0o755 },
     );

@@ -42,6 +42,7 @@ import { PiCli } from './delegate/piCli.js';
 import { accountCandidates, setDefaultRouteDeps } from './delegate/routes.js';
 import { BrowserInstall } from './browser/install.js';
 import { createLoginStates } from './browser/loginState.js';
+import { setBrowserCallerReleaser } from './browser/caller.js';
 import { BrowserManager } from './browser/manager.js';
 import { ensureBrowserPlugin } from './browser/skill.js';
 import { ensureSocialPlugin } from './social/skill.js';
@@ -1404,6 +1405,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     cacheFile: path.join(dataHome(), 'browser', 'login-cache.json'),
   });
   const componentHome = () => (opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome());
+  setBrowserCallerReleaser((caller) => browser.releaseCaller(caller));
   const ffmpegEngine = new FfmpegEngine({ rootDir: () => path.join(componentHome(), 'ffmpeg') });
   const ytdlpEngine = new YtdlpEngine({ rootDir: () => path.join(componentHome(), 'yt-dlp') });
 

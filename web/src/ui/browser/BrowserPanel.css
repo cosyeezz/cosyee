@@ -430,6 +430,7 @@ body.cz-br-resizing .cz-br__stage { pointer-events: none; }
 :root[data-input="keyboard"] .cz-brt__pin:focus-visible,
 :root[data-input="keyboard"] .cz-brt__tab:focus-visible { outline: none; background: var(--focus-fill); }
 .cz-brt__new:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+.cz-brt__badge { flex: none; margin-right: 5px; padding: 0 4px; border-radius: 3px; font-size: 10px; line-height: 15px; background: var(--bg-hover); color: var(--text-2); }
 .cz-brt__title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: left; }
 .cz-brt__x,
 .cz-brt__new {

@@ -15,7 +15,9 @@ import { cosyeeHome } from '../paths.js';
 import { HttpError } from '../workspaces.js';
 import type { BrowserInstall } from './install.js';
 import { parseRawPick, pickScript, type RawPick } from './elements.js';
+import { CHILD_INFIX } from './caller.js';
 import { cdpCall, hasBackgroundTargets, isBackgroundTarget } from './cdpTab.js';
+import { classifyOwned, pagesOf, shownChildTabs, tabsOfSession, targetInfosOf, type ChildTab, type RawTab } from './children.js';
 import { searchHistory } from './history.js';
 import { MarksStore, placeholderTitle, TARGET_ID, type LiveTab } from './marks.js';
 import { chromeArgs } from './skill.js';
@@ -40,6 +42,8 @@ const CLIENT_MSG_MAX = 64 * 1024;
 const WINDOW_BUSY = '这个身份正在独立的 Chrome 窗口里登录，在面板上点「登录完成」后会回到内置浏览器';
 const PROFILE_CLEANUP_POLL_MS = 200;
 const PROFILE_CLEANUP_TIMEOUT_MS = 5_000;
+/** 有人在看面板时，多久刷新一次子代理的标签页 */
+const CHILD_POLL_MS = 2_000;
 
 export type ExecFileFn = (
   file: string,
@@ -347,6 +351,20 @@ export class BrowserSession {
   private win: LoginWindow | null = null;
   /** 窗口关掉后是否切回无界面并打开最后的地址（停止 / 删除身份时不切） */
   private restoreAfterWindow = true;
+  /** 子代理会话的标签页归属（targetId → 子会话名）、面板上显示的子代理标签、主会话自己的标签页 */
+  private owned = new Map<string, string>();
+  private childTabs: ChildTab[] = [];
+  private mainTabs: RawTab[] = [];
+  private childSig = '';
+  private childTimer: NodeJS.Timeout | null = null;
+  private childBusy = false;
+  private childAgain = false;
+  private hasChildren = false;
+  /** 面板正在看的子会话（null = 主会话） */
+  private viewing: string | null = null;
+  private retargets = new Set<() => void>();
+  /** 主会话最后一个不属于子代理的活动页（子代理弹窗被主会话接管时切回它） */
+  private lastMain: string | null = null;
 
   constructor(private readonly opts: SessionOptions) {}
 
@@ -399,12 +417,12 @@ export class BrowserSession {
     }
   }
 
-  private execOnce(bin: string, args: string[], timeoutMs: number, withUa: boolean): Promise<Record<string, unknown>> {
+  private execOnce(bin: string, args: string[], timeoutMs: number, withUa: boolean, argv?: string[]): Promise<Record<string, unknown>> {
     const runFile = this.opts.execDeps?.execFile ?? execFile;
     return new Promise((resolve, reject) => {
       runFile(
         bin,
-        [...this.baseArgs(withUa), ...args],
+        argv ?? [...this.baseArgs(withUa), ...args],
         {
           timeout: timeoutMs,
           maxBuffer: 16 * 1024 * 1024,
@@ -585,6 +603,7 @@ export class BrowserSession {
    * 所以优先直接用 CDP 的 Page.navigate 跳转：服务器开始响应就返回，加载过程照常推画面。连不上 CDP 时退回 CLI 的 open。
    */
   async open(input: string): Promise<{ url: string | null; title: string | null }> {
+    this.setViewing(null);
     const url = normalizeUrl(input);
     const viaCli = () =>
       this.serial(async () => {
@@ -694,6 +713,7 @@ export class BrowserSession {
    * 返回新标签页的 targetId
    */
   async newTab(input?: string): Promise<string> {
+    this.setViewing(null);
     const url = input ? normalizeUrl(input) : null;
     const { targetId, cdpUrl } = await this.serial(async () => {
       const d = await this.run(['tab', 'new'], OPEN_TIMEOUT_MS);
@@ -720,6 +740,13 @@ export class BrowserSession {
   /** 切到标签页 */
   switchTab(targetId: string): Promise<void> {
     if (!TARGET_ID.test(targetId)) return Promise.reject(new HttpError(400, '标签页无效'));
+    // 子代理的标签页：只切面板看的画面，不动子会话（它绑定的标签页不能被换掉）
+    const child = this.childTabs.find((t) => t.targetId === targetId);
+    if (child) {
+      this.setViewing(child.session);
+      return Promise.resolve();
+    }
+    this.setViewing(null);
     return this.serial(async () => {
       this.remember(await this.run(['tab', targetId]));
     });
@@ -728,6 +755,7 @@ export class BrowserSession {
   /** 关掉标签页；是最后一个时先开一个空白页（浏览器里总要留一个标签页） */
   closeTab(targetId: string): Promise<void> {
     if (!TARGET_ID.test(targetId)) return Promise.reject(new HttpError(400, '标签页无效'));
+    if (this.owned.has(targetId)) return Promise.reject(new HttpError(409, '这是子代理正在使用的标签页，委派结束后会自动关闭'));
     return this.serial(async () => {
       const tabs = liveTabs((await this.run(['tab', 'list'], OPEN_TIMEOUT_MS)).tabs);
       if (!tabs.some((t) => t.targetId === targetId)) return;
@@ -833,40 +861,68 @@ export class BrowserSession {
     this.syncKeepalive();
     let upstream: WebSocket | null = null;
     let done = false;
+    let retarget: () => void = () => {};
     const cleanup = (): void => {
       if (done) return;
       done = true;
       this.clients.delete(client);
+      this.retargets.delete(retarget);
       this.syncKeepalive();
+      this.syncChildPoll();
       upstream?.close();
       if (client.readyState === WebSocket.OPEN) client.close();
     };
     client.on('close', cleanup);
     client.on('error', cleanup);
-    let port: number;
-    try {
-      port = await this.streamPort();
-    } catch (e) {
-      if (client.readyState === WebSocket.OPEN) {
-        client.send(JSON.stringify({ type: 'cosyee_error', message: e instanceof Error ? e.message : String(e) }));
+    let gen = 0;
+    const connect = async (): Promise<void> => {
+      const my = ++gen;
+      const old = upstream;
+      upstream = null;
+      old?.close();
+      let port: number;
+      try {
+        port = this.viewing ? await this.childStreamPort(this.viewing) : await this.streamPort();
+      } catch (e) {
+        if (my !== gen || done) return;
+        if (this.viewing) {
+          // 子会话的画面开不起来：退回主会话
+          this.setViewing(null);
+          return;
+        }
+        if (client.readyState === WebSocket.OPEN) {
+          client.send(JSON.stringify({ type: 'cosyee_error', message: e instanceof Error ? e.message : String(e) }));
+        }
+        return cleanup();
       }
-      cleanup();
-      return;
-    }
-    if (client.readyState !== WebSocket.OPEN) return cleanup();
-    upstream = new WebSocket(`ws://127.0.0.1:${port}/?maxFps=30&pacing=ack`, { maxPayload: 32 * 1024 * 1024 });
-    upstream.on('message', (data, isBinary) => {
-      if (isBinary) {
-        if (client.readyState === WebSocket.OPEN) client.send(data, { binary: true });
-        return;
-      }
-      // 后台标签（视频理解等临时开的）不给前端看，也不记到固定页签上
-      const s = hasBackgroundTargets() ? filterStreamTabsMessage(String(data)) : String(data);
-      if (client.readyState === WebSocket.OPEN) client.send(s, { binary: false });
-      this.trackTabs(s);
-    });
-    upstream.on('close', cleanup);
-    upstream.on('error', cleanup);
+      if (my !== gen || done) return;
+      if (client.readyState !== WebSocket.OPEN) return cleanup();
+      const up = new WebSocket(`ws://127.0.0.1:${port}/?maxFps=30&pacing=ack`, { maxPayload: 32 * 1024 * 1024 });
+      upstream = up;
+      const child = this.viewing !== null;
+      up.on('message', (data, isBinary) => {
+        if (up !== upstream) return;
+        if (isBinary) {
+          if (client.readyState === WebSocket.OPEN) client.send(data, { binary: true });
+          return;
+        }
+        const raw = String(data);
+        // 看子会话时：它的 tabs / url 消息是整个浏览器的，不转发（标签栏由 cosyee_children 消息带）
+        if (child && tabsMessage(raw)) return;
+        if (!child) this.noteMainTabs(raw);
+        // 后台标签（视频理解等临时开的）和子代理的标签不给前端看，也不记到固定页签上
+        const s = hasBackgroundTargets() || this.owned.size > 0 ? filterStreamTabsMessage(raw, (id) => this.owned.has(id)) : raw;
+        if (client.readyState === WebSocket.OPEN) client.send(s, { binary: false });
+        if (!child) this.trackTabs(s);
+      });
+      up.on('close', () => up === upstream && cleanup());
+      up.on('error', () => up === upstream && cleanup());
+    };
+    retarget = (): void => {
+      if (!done) void connect();
+    };
+    this.retargets.add(retarget);
+    this.startChildPoll();
     client.on('message', (data, isBinary) => {
       if (isBinary || !upstream || upstream.readyState !== WebSocket.OPEN) return;
       const s = String(data);
@@ -880,6 +936,206 @@ export class BrowserSession {
       if (!m || typeof m !== 'object' || !INPUT_TYPES.has(String((m as { type?: unknown }).type))) return;
       upstream.send(s);
     });
+    await connect();
+    if (!done && this.childTabs.length > 0 && client.readyState === WebSocket.OPEN) client.send(this.childrenMessage());
+  }
+
+  // ───── 委派子代理的浏览器会话（见 children.ts）─────
+
+  private callersDir(): string {
+    return path.join(path.dirname(this.opts.uaFile), 'callers');
+  }
+
+  /** 包装脚本登记过的子会话名（<会话>-c-<调用方>） */
+  private childSessions(): string[] {
+    const prefix = `${this.opts.session}${CHILD_INFIX}`;
+    try {
+      return fs.readdirSync(this.callersDir()).filter((n) => n.startsWith(prefix) && n.length > prefix.length && /^[A-Za-z0-9_-]+$/.test(n));
+    } catch {
+      return [];
+    }
+  }
+
+  private callerOf(session: string): string {
+    return session.slice(this.opts.session.length + CHILD_INFIX.length);
+  }
+
+  private childMarker(session: string): string {
+    return path.join(this.callersDir(), session);
+  }
+
+  /** 子会话的后台进程还在（没在的不能再发命令：会重新起一个会话） */
+  private childAlive(session: string): boolean {
+    const pid = (this.opts.execDeps?.readDaemonPid ?? readDaemonPid)(path.join(path.dirname(this.daemonPidFile()), `${session}.pid`));
+    if (!pid) return false;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** 在子会话里跑命令（附着参数和包装脚本一致，免得 agent-browser 当成换了启动参数） */
+  private execChild(session: string, cdpUrl: string, args: string[], timeoutMs = CMD_TIMEOUT_MS): Promise<Record<string, unknown>> {
+    const bin = this.binPath();
+    if (!bin) return Promise.reject(new HttpError(409, '内置浏览器未安装'));
+    const argv = ['--json', '--namespace', this.opts.namespace, '--session', session, '--cdp', cdpUrl, '--pin-tab', ...args];
+    return this.execOnce(bin, args, timeoutMs, false, argv);
+  }
+
+  private async childStreamPort(session: string): Promise<number> {
+    const cdpUrl = await this.serial(() => this.fetchCdpUrl());
+    if (!cdpUrl || !this.childAlive(session)) throw new HttpError(502, '子代理的浏览器会话已经结束');
+    let d = await this.execChild(session, cdpUrl, ['stream', 'status']);
+    if (d.enabled !== true) d = await this.execChild(session, cdpUrl, ['stream', 'enable']);
+    if (d.port === undefined) d = await this.execChild(session, cdpUrl, ['stream', 'status']);
+    const port = Number(d.port);
+    if (!Number.isInteger(port) || port <= 0 || port > 65535) throw new HttpError(502, '子代理的浏览器画面推流没有开启');
+    return port;
+  }
+
+  /** 给前端的子代理标签页消息：viewing 非空时前端的主会话标签都不是活动页，main 是主会话自己的标签页（看子会话时推流不再带它） */
+  private childrenMessage(): string {
+    return JSON.stringify({
+      type: 'cosyee_children',
+      viewing: this.viewing,
+      tabs: this.childTabs.map((t) => ({ targetId: t.targetId, url: t.url, title: t.title, active: t.session === this.viewing, session: t.session, caller: t.caller })),
+      ...(this.viewing ? { main: this.mainTabs.map((t) => ({ ...t, active: false })) } : {}),
+    });
+  }
+
+  private broadcastChildren(): void {
+    const sig = this.childrenMessage();
+    if (sig === this.childSig) return;
+    this.childSig = sig;
+    for (const c of this.clients) if (c.readyState === WebSocket.OPEN) c.send(sig);
+  }
+
+  /** 切换面板正在看的会话（null = 主会话）；所有连着的窗口把画面接到对应的推流上 */
+  private setViewing(session: string | null): void {
+    if (this.viewing === session) return;
+    this.viewing = session;
+    for (const r of this.retargets) r();
+    this.broadcastChildren();
+  }
+
+  /** 推流里主会话的标签页变了：活动页换了而且不是已知的子代理页，可能是子代理弹窗被主会话接管，马上查一次 */
+  private noteMainTabs(raw: string): void {
+    if (!this.hasChildren) return;
+    const msg = tabsMessage(raw);
+    if (!msg || !('tabs' in msg)) return;
+    const active = msg.tabs.find((t) => t.active)?.targetId;
+    if (active && !this.owned.has(active) && active !== this.lastMain) void this.refreshChildren();
+  }
+
+  private startChildPoll(): void {
+    if (this.childTimer) return;
+    this.childTimer = setInterval(() => void this.refreshChildren(), CHILD_POLL_MS);
+    this.childTimer.unref?.();
+  }
+
+  private syncChildPoll(): void {
+    if (this.clients.size === 0 && this.childTimer) {
+      clearInterval(this.childTimer);
+      this.childTimer = null;
+    }
+  }
+
+  /**
+   * 刷新子代理标签页：归属、面板标签、弹窗被主会话接管时切回原来的活动页。
+   * 没有子会话时什么命令都不跑；浏览器没启动时不去启动它
+   */
+  private async refreshChildren(): Promise<void> {
+    if (this.childBusy) {
+      this.childAgain = true;
+      return;
+    }
+    this.childBusy = true;
+    try {
+      const sessions = this.childSessions();
+      this.hasChildren = sessions.length > 0;
+      const live = sessions.filter((s) => this.childAlive(s));
+      for (const s of sessions) if (!live.includes(s)) fs.rmSync(this.childMarker(s), { force: true }); // 会话已经没了
+      if (live.length === 0 || this.win || !this.started) {
+        if (live.length === 0) this.applyChildren([], [], new Map());
+        return;
+      }
+      const cdpUrl = await this.serial(() => this.fetchCdpUrl());
+      if (!cdpUrl) return;
+      this.cdpHttp = cdpHttpBase(cdpUrl);
+      const main = pagesOf((await this.serial(() => this.run(['tab', 'list'], OPEN_TIMEOUT_MS))).tabs).filter((t) => !isBackgroundTarget(t.targetId));
+      const lists = new Map<string, RawTab[]>();
+      await Promise.all(
+        live.map(async (s) => {
+          try {
+            lists.set(s, pagesOf((await this.execChild(s, cdpUrl, ['tab', 'list'])).tabs));
+          } catch { /* 这一轮读不到：下一轮再说 */ }
+        }),
+      );
+      const targets = targetInfosOf((await cdpCall<{ targetInfos?: unknown }>(cdpUrl, 'Target.getTargets')).targetInfos);
+      const owned = classifyOwned(this.owned, new Set(main.map((t) => t.targetId)), lists, targets);
+      const shown = shownChildTabs(owned, lists, targets, (s) => this.callerOf(s));
+      // 子代理页面里 target=_blank 弹出的新标签页会被主会话接管成它的活动页（面板画面被切走）：切回原来的
+      const active = main.find((t) => t.active)?.targetId;
+      if (active && owned.has(active)) {
+        const back = this.lastMain && main.some((t) => t.targetId === this.lastMain && !owned.has(t.targetId)) ? this.lastMain : main.find((t) => !owned.has(t.targetId))?.targetId;
+        if (back) await this.serial(() => this.run(['tab', back])).catch(() => { /* 切不回去：下一轮再试 */ });
+      } else if (active) this.lastMain = active;
+      this.applyChildren(shown, main.filter((t) => !owned.has(t.targetId)), owned);
+    } catch { /* 浏览器忙或已退出：保持上一轮的结果 */ } finally {
+      this.childBusy = false;
+      if (this.childAgain) {
+        this.childAgain = false;
+        void this.refreshChildren();
+      }
+    }
+  }
+
+  private applyChildren(shown: ChildTab[], main: RawTab[], owned: Map<string, string>): void {
+    this.owned = owned;
+    this.childTabs = shown;
+    this.mainTabs = main;
+    if (this.viewing && !shown.some((t) => t.session === this.viewing)) this.setViewing(null);
+    this.broadcastChildren();
+  }
+
+  /**
+   * 委派结束：关掉这个调用方的子会话开的全部标签页（含它弹出的），再关会话。没登记过（没用过浏览器）什么都不做。
+   * 标签页走 CDP /json/close 关：对附着会话执行 close 只会结束会话、不会关它开的标签页
+   */
+  async releaseCaller(caller: string): Promise<void> {
+    const session = `${this.opts.session}${CHILD_INFIX}${caller}`;
+    const marker = this.childMarker(session);
+    if (!/^[A-Za-z0-9_-]+$/.test(caller) || !fs.existsSync(marker)) return;
+    try {
+      if (this.childAlive(session)) {
+        let cdpUrl: string | null = null;
+        try {
+          cdpUrl = await this.serial(() => this.fetchCdpUrl()); // get cdp-url 不会启动浏览器
+        } catch { /* 主会话浏览器已退出 */ }
+        if (cdpUrl) {
+          try {
+            const main = pagesOf((await this.serial(() => this.run(['tab', 'list'], OPEN_TIMEOUT_MS))).tabs);
+            const lists = new Map([[session, pagesOf((await this.execChild(session, cdpUrl, ['tab', 'list'])).tabs)]]);
+            const targets = targetInfosOf((await cdpCall<{ targetInfos?: unknown }>(cdpUrl, 'Target.getTargets')).targetInfos);
+            const owned = classifyOwned(this.owned, new Set(main.map((t) => t.targetId)), lists, targets);
+            const base = cdpHttpBase(cdpUrl);
+            for (const id of tabsOfSession(owned, session)) {
+              await fetch(`${base}/json/close/${id}`, { signal: AbortSignal.timeout(3000) }).catch(() => { /* 关不掉：随浏览器退出 */ });
+            }
+            if (this.viewing === session) this.setViewing(null);
+          } catch { /* 关标签失败也要结束会话 */ }
+          await this.execChild(session, cdpUrl, ['close']).catch(() => { /* 会话自己会在空闲后退出 */ });
+        }
+      }
+    } finally {
+      fs.rmSync(marker, { force: true });
+      for (const [id, s] of this.owned) if (s === session) this.owned.delete(id);
+      this.childTabs = this.childTabs.filter((t) => t.session !== session);
+      if (this.viewing === session) this.setViewing(null);
+      this.broadcastChildren();
+    }
   }
 
   /** 标签页列表变了：固定的标签页跟着记下最后的地址和标题（多个窗口在看时每条消息都会收到多份，内容没变不写盘） */
@@ -938,7 +1194,7 @@ export class BrowserSession {
     try {
       const r = await fetch(`${this.cdpHttp}/json/list`, { signal: AbortSignal.timeout(2000) });
       if (!r.ok) throw new Error(String(r.status));
-      pages = cdpPages(await r.json()).filter((p) => !isBackgroundTarget(p.targetId));
+      pages = cdpPages(await r.json()).filter((p) => !isBackgroundTarget(p.targetId) && !this.owned.has(p.targetId));
     } catch {
       this.cdpHttp = null; // 浏览器重启过，端口变了
       return false;
@@ -970,13 +1226,15 @@ export class BrowserSession {
     this.keepalive = null;
     if (this.titlesTimer) clearTimeout(this.titlesTimer);
     this.titlesTimer = null;
+    if (this.childTimer) clearInterval(this.childTimer);
+    this.childTimer = null;
     for (const c of this.clients) c.terminate();
     this.clients.clear();
   }
 }
 
 /** 过滤推流里混入的后台标签（如视频理解临时打开的 CDP 后台页），避免前端标签栏闪烁 */
-export function filterStreamTabsMessage(raw: string): string {
+export function filterStreamTabsMessage(raw: string, hide?: (targetId: string) => boolean): string {
   if (!raw.includes('"tabs"')) return raw;
   let m: Record<string, unknown>;
   try {
@@ -986,7 +1244,7 @@ export function filterStreamTabsMessage(raw: string): string {
   }
   if (m.type !== 'tabs' || !Array.isArray(m.tabs)) return raw;
   const orig = m.tabs as Record<string, unknown>[];
-  const kept = orig.filter((t) => !(t && typeof t === 'object' && typeof t.targetId === 'string' && isBackgroundTarget(t.targetId)));
+  const kept = orig.filter((t) => !(t && typeof t === 'object' && typeof t.targetId === 'string' && (isBackgroundTarget(t.targetId) || hide?.(t.targetId))));
   if (kept.length === orig.length) return raw;
   if (kept.length > 0 && !kept.some((t) => t && t.active === true)) {
     kept[0] = { ...kept[0], active: true };
@@ -1221,6 +1479,11 @@ export class BrowserManager {
   /** 关闭所有身份的浏览器（更新程序前调用） */
   async close(): Promise<void> {
     await Promise.all([...this.sessions.values()].map((s) => s.close()));
+  }
+
+  /** 委派结束：关掉这个调用方在各身份里开的浏览器会话和标签页 */
+  async releaseCaller(caller: string): Promise<void> {
+    await Promise.all(this.list().map((p) => this.session(p.id).releaseCaller(caller)));
   }
 
   /** 前端画面连接；身份不存在时回一条错误再断开 */

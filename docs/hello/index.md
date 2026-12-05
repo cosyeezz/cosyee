@@ -9,3 +9,4 @@
 - 社交站点：站点表、免开浏览器的登录态检测、全站点风控冷却、browser / social / video skill 分工、「社交」面板 → social/
 - 管家模式：工作台 / 管家切换（cz-mode、cosyee:mode）、标题栏兼容注入、HubShell（空态，待接后端）→ hub/
 - 服务重启与日志：server.log 轮转与 7 天清理、客户端任务日志、进程退出记录、rebuild 排查顺序 → restart-logs/
+- 内置浏览器：委派子代理的独立浏览器会话（COSYEE_BROWSER_CALLER、--pin-tab、面板「子代理」标签与清理）→ browser/

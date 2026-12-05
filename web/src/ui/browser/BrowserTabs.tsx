@@ -168,6 +168,7 @@ export function BrowserTabs({ profile, tabs, marks, onMarks, disabled, onError, 
   const menuItems = (m: Menu): MenuItem[] => {
     if (m.kind === 'pin') return [{ label: '取消固定', run: () => unpin(m.pin) }];
     if (m.kind === 'bookmark') return [];
+    if (m.tab.child) return []; // 子代理的标签页：委派结束后自动关闭
     const items: MenuItem[] = [];
     const p = m.pin;
     if (p) items.push({ label: '取消固定', run: () => unpin(p) });
@@ -201,7 +202,7 @@ export function BrowserTabs({ profile, tabs, marks, onMarks, disabled, onError, 
             tabIndex={disabled ? -1 : 0}
             aria-selected={t.active}
             className={`cz-brt__tab${t.active ? ' is-active' : ''}`}
-            title={tabLabel(t)}
+            title={t.child ? `子代理的标签页：${tabLabel(t)}` : tabLabel(t)}
             onClick={() => !disabled && switchTo(t)}
             onKeyDown={(e) => {
               if (disabled || (e.key !== 'Enter' && e.key !== ' ')) return;
@@ -211,14 +212,15 @@ export function BrowserTabs({ profile, tabs, marks, onMarks, disabled, onError, 
             // 中键关闭；按下时就拦住，免得触发自动滚动
             onMouseDown={(e) => e.button === 1 && e.preventDefault()}
             onAuxClick={(e) => {
-              if (e.button !== 1 || disabled) return;
+              if (e.button !== 1 || disabled || t.child) return;
               e.preventDefault();
               close(t);
             }}
-            onContextMenu={(e) => onCtx(e, { kind: 'tab', tab: t, pin: null })}
+            onContextMenu={(e) => (t.child ? e.preventDefault() : onCtx(e, { kind: 'tab', tab: t, pin: null }))}
           >
+            {t.child && <span className="cz-brt__badge">子代理</span>}
             <span className="cz-brt__title">{tabLabel(t)}</span>
-            <button
+            {!t.child && <button
               type="button"
               className="cz-brt__x"
               aria-label={`关闭 ${tabLabel(t)}`}
@@ -230,7 +232,7 @@ export function BrowserTabs({ profile, tabs, marks, onMarks, disabled, onError, 
               }}
             >
               <Icon name="close" size={11} />
-            </button>
+            </button>}
           </div>
         ))}
       </div>

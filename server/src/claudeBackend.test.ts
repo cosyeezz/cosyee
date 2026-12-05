@@ -447,6 +447,7 @@ process.stdin.on('end', () => {
         settings,
         configDir: process.env.CLAUDE_CONFIG_DIR ?? null,
         claudeCodeLeak: process.env.CLAUDECODE ?? process.env.CLAUDE_CODE_ENTRYPOINT ?? null,
+        browserCaller: process.env.COSYEE_BROWSER_CALLER ?? null,
       }),
     }) + '\n');
     return;
@@ -582,6 +583,15 @@ process.stdin.on('end', () => {
       expect(await run({ defaults: { model: null, effort: null, parentModel: 'haiku' } })).toBe('haiku');
       expect(await run({ defaults: { model: 'deepseek-3.2', effort: null } })).toBe('deepseek-3.2');
       expect(await run({ sessionId: 's1', accountId: 'kiro1', defaults: { model: 'opus', effort: null } })).toBeNull();
+    });
+
+    it('委派任务的 id 注入 COSYEE_BROWSER_CALLER（内置浏览器每个委派一个独立会话）；没有 taskId 不注入', async () => {
+      const b = new ClaudeBackend({ claudePath: fakeBin });
+      const caller = async (extra: Record<string, unknown>) =>
+        (JSON.parse((await b.run({ cwd: tmp, prompt: 'ENV_AND_ECHO:x', signal: new AbortController().signal, ...extra })).response) as { browserCaller: string | null }).browserCaller;
+      expect(await caller({ taskId: 'dlg_0123456789abcdef01234567' })).toMatch(/^[A-Za-z0-9_-]{1,24}$/);
+      expect(await caller({ taskId: 'dlg_abc' })).toBe('dlg_abc');
+      expect(await caller({})).toBeNull();
     });
 
     it('每次都带 --settings 设自动压缩窗口（API 账号合并接入环境变量），退出后删掉文件', async () => {

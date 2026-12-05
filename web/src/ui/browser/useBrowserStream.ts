@@ -2,7 +2,7 @@
 // 推流消息：status（视口）、tabs（标签页：取活动页的地址 / 标题）、frame（base64 JPEG + 页面尺寸），cosyee_error 是服务端自己的错误，
 // cosyee_window 表示这个身份切到了独立的登录窗口（服务端随后断开推流），
 // cosyee_titles 是服务端从 Chrome 取的标签页真标题（tabs 消息里的标题只是去掉协议的地址）。
-import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { api } from '../../core/api';
 import type { PageSize } from './input';
 
@@ -14,6 +14,35 @@ export interface StreamTab {
   url: string;
   title: string;
   active: boolean;
+  /** 委派子代理的浏览器会话开的标签页（面板上标成「子代理」）；点它只切换看的画面，不动子代理自己的标签页 */
+  child?: { session: string; caller: string };
+}
+
+/** 服务端 cosyee_children 消息：子代理的标签页；viewing = 面板正在看的子会话；main = 看子会话时主会话自己的标签页（推流不再带它） */
+export interface ChildrenState {
+  viewing: string | null;
+  tabs: StreamTab[];
+  main: StreamTab[] | null;
+}
+
+const NO_CHILDREN: ChildrenState = { viewing: null, tabs: [], main: null };
+
+export function parseChildren(m: Record<string, unknown>): ChildrenState {
+  const tabs = Array.isArray(m.tabs)
+    ? (m.tabs as Record<string, unknown>[]).flatMap((t) =>
+        t && typeof t.targetId === 'string' && TARGET_ID.test(t.targetId) && typeof t.session === 'string'
+          ? [{ ...parseTabs([t])[0]!, child: { session: t.session, caller: typeof t.caller === 'string' ? t.caller : '' } }]
+          : [],
+      )
+    : [];
+  return { viewing: typeof m.viewing === 'string' ? m.viewing : null, tabs, main: Array.isArray(m.main) ? parseTabs(m.main.map((t) => ({ type: 'page', ...(t as object) }))) : null };
+}
+
+/** 推流的主会话标签页 + 子代理标签页 → 标签栏用的列表（看子会话时主会话的标签页都不是活动页） */
+export function mergeChildTabs(main: StreamTab[], c: ChildrenState): StreamTab[] {
+  if (!c.tabs.length) return main;
+  const base = c.viewing ? (c.main ?? main).map((t) => (t.active ? { ...t, active: false } : t)) : main;
+  return [...base, ...c.tabs];
 }
 
 const TARGET_ID = /^[0-9A-F]{32}$/i;
@@ -71,6 +100,7 @@ export function useBrowserStream(canvasRef: RefObject<HTMLCanvasElement>, profil
   const [page, setPage] = useState<PageSize | null>(null);
   const [tab, setTab] = useState<{ url: string; title: string } | null>(null);
   const [tabs, setTabs] = useState<StreamTab[]>([]);
+  const [children, setChildren] = useState<ChildrenState>(NO_CHILDREN);
   const [windowed, setWindowed] = useState(false);
   const [nonce, setNonce] = useState(0);
   const wsRef = useRef<WebSocket | null>(null);
@@ -86,6 +116,7 @@ export function useBrowserStream(canvasRef: RefObject<HTMLCanvasElement>, profil
     setPage(null);
     setTab(null);
     setTabs([]);
+    setChildren(NO_CHILDREN);
     titlesRef.current = new Map();
     const ws = new WebSocket(api.browserStreamUrl(profile));
     wsRef.current = ws;
@@ -143,6 +174,8 @@ export function useBrowserStream(canvasRef: RefObject<HTMLCanvasElement>, profil
         const map: TitleMap = new Map(parseTabs(m.tabs).map((t) => [t.targetId, { url: t.url, title: t.title }]));
         titlesRef.current = map;
         setTabs((list) => applyTitles(list, map));
+      } else if (m.type === 'cosyee_children') {
+        setChildren(parseChildren(m));
       } else if (m.type === 'cosyee_window') {
         setWindowed(true);
       } else if (m.type === 'cosyee_error') {
@@ -168,5 +201,11 @@ export function useBrowserStream(canvasRef: RefObject<HTMLCanvasElement>, profil
   }, []);
   const reconnect = useCallback(() => setNonce((n) => n + 1), []);
 
-  return { state, error, page, tab, tabs, windowed, send, reconnect };
+  const allTabs = useMemo(() => mergeChildTabs(tabs, children), [tabs, children]);
+  const shownTab = useMemo(() => {
+    const a = children.viewing ? children.tabs.find((t) => t.active) : null;
+    return a ? { url: a.url, title: a.title } : tab;
+  }, [tab, children]);
+
+  return { state, error, page, tab: shownTab, tabs: allTabs, windowed, send, reconnect };
 }
