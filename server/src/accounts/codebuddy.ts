@@ -18,6 +18,7 @@ import type {
   AccountDedupeResult,
   AccountLogin,
   CodeBuddyAccountEntry,
+  CodeBuddyCredits,
   CodeBuddyAccountList,
   CodeBuddyLoginMethod,
   CodeBuddyQuotaObserved,
@@ -169,6 +170,10 @@ export interface CodeBuddyAccountsDeps {
   stopAccount?: (accountId: string) => boolean;
   resetAccount?: (accountId: string) => void;
   onChanged?: () => void;
+  /** 积分余额快照（签到服务缓存）；没有为 null */
+  creditsOf?: (accountId: string) => CodeBuddyCredits | null;
+  /** 后台节流刷新积分余额；有更新返回 true。失败自己吞掉 */
+  refreshCredits?: (accountId: string) => Promise<boolean>;
   /** 测试替换 */
   resolveCodeBuddy?: () => string | null;
   /** 测试替换：起 codebuddy --acp（登录 / 探测共用） */
@@ -454,6 +459,18 @@ export class CodeBuddyAccounts {
     if (!prev || prev.percent !== q.percent || prev.resetAt !== q.resetAt) this.deps.onChanged?.();
   }
 
+  /** 列表请求时后台刷新积分余额（服务端节流，不阻塞响应；刷新到新值就推一次变更） */
+  private refreshCreditsInBackground(id: string): void {
+    const fn = this.deps.refreshCredits;
+    if (!fn || this.disposed) return;
+    void fn(id).then(
+      (changed) => {
+        if (changed && !this.disposed) this.deps.onChanged?.();
+      },
+      () => {},
+    );
+  }
+
   private partition(opts: { probe?: boolean } = {}): { kept: CodeBuddyAccountEntry[]; hiddenIds: string[] } {
     const active = this.activeId();
     const rows = this.s.list.map((a, idx) => {
@@ -511,6 +528,11 @@ export class CodeBuddyAccounts {
       }
     }
     const { kept, hiddenIds } = this.partition({ probe: true });
+    for (const e of kept) {
+      if (e.loggedIn) this.refreshCreditsInBackground(e.id);
+      const cr = this.deps.creditsOf?.(e.id);
+      if (cr) e.credits = cr;
+    }
     for (const e of kept) if (this.deps.store.isAccountDisabled('codebuddy', e.id)) e.disabled = true;
     const defId = effectiveDefaultAccount(this.deps.store.state.delegateDefaultAccounts.codebuddy, kept);
     for (const e of kept) if (e.id === defId) e.delegateDefault = true;

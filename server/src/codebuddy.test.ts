@@ -326,6 +326,42 @@ describe('CodeBuddyUsageAdapter', () => {
     expect(again!.tools).toEqual(['t1']);
   });
 
+  it('积分：顶层 cost.amount / usage.credit 记入 credits；original_credit 不计；cost-only 帧并入上一个点重发且同 key 覆盖', () => {
+    const ad = new CodeBuddyUsageAdapter({ sessionId: 'S', model: 'glm-5' });
+    const usageFrame = (mid: string, usage: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({
+      sessionUpdate: 'usage_update',
+      size: 960000,
+      ...extra,
+      _meta: { 'codebuddy.ai/messageId': mid, usage: { prompt_tokens: 100, completion_tokens: 10, ...usage } },
+    });
+    // 免费模型：credit 0 + original_credit 原价，不计
+    const [free] = ad.push(usageFrame('f1', { credit: 0, original_credit: 0.22 }));
+    expect(free!.credits).toBeUndefined();
+    // 顶层 cost
+    const [a] = ad.push(usageFrame('m1', {}, { cost: { amount: 0.5, currency: '' } }));
+    expect(a).toMatchObject({ id: 'codebuddy:S:m1', credits: 0.5 });
+    // usage.credit 兜底（也认 credits）
+    expect(ad.push(usageFrame('m2', { credit: 1.25 }))[0]!.credits).toBe(1.25);
+    expect(ad.push(usageFrame('m3', { credits: 2 }))[0]!.credits).toBe(2);
+    // 重发覆盖
+    expect(ad.push(usageFrame('m3', { credits: 2 }))[0]!.credits).toBe(2);
+    // cost-only 工具帧：并入最近的点 m3，重发；同 key 覆盖，不同 key 累加
+    const tool = { sessionUpdate: 'usage_update', used: 0, size: 0, cost: { amount: 0.3 }, _meta: { 'codebuddy.ai/messageId': 'img1' } };
+    const [t1] = ad.push(tool);
+    expect(t1).toMatchObject({ id: 'codebuddy:S:m3', credits: 2.3, input: 100 });
+    expect(ad.push(tool)[0]!.credits).toBe(2.3);
+    expect(ad.push({ ...tool, cost: { amount: 0.4 }, _meta: { 'codebuddy.ai/messageId': 'img2' } })[0]!.credits).toBe(2.7);
+    // key 就是已有点的 messageId：覆盖该点自己的积分
+    expect(ad.push({ sessionUpdate: 'usage_update', cost: { amount: 0.75 }, _meta: { 'codebuddy.ai/messageId': 'm1' } })[0]).toMatchObject({ id: 'codebuddy:S:m1', credits: 0.75 });
+  });
+
+  it('积分：没有任何请求点时 cost-only 帧生成独立零 token 点', () => {
+    const ad = new CodeBuddyUsageAdapter({ sessionId: 'S' });
+    const [p] = ad.push({ sessionUpdate: 'usage_update', used: 0, size: 0, cost: { amount: 0.6, currency: '' }, _meta: { requestId: 'q1', messageId: 'x' } });
+    expect(p).toMatchObject({ id: 'codebuddy:S:credit:x', input: 0, read: 0, output: 0, credits: 0.6 });
+    expect(ad.push({ sessionUpdate: 'usage_update', cost: { amount: 0 } })).toEqual([]);
+  });
+
   it('parseCodeBuddyQuota 校验与夹紧', () => {
     expect(parseCodeBuddyQuota({ model: 'm', percent: 150 })).toEqual({ model: 'm', percent: 100, resetAt: null });
     expect(parseCodeBuddyQuota({ model: 'm', percent: '30', reset_at: 1_800_000_000_000 })).toEqual({ model: 'm', percent: 30, resetAt: 1_800_000_000_000 });

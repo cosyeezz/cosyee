@@ -9,6 +9,9 @@ import { BreakdownTable } from './BreakdownTable';
 import {
   barRatios,
   estimateHint,
+  CODEBUDDY_CNY_HINT,
+  formatCodeBuddyCny,
+  formatCodeBuddyCredits,
   formatKiroCredits,
   formatPercentRange,
   formatWindowRange,
@@ -120,7 +123,15 @@ export function WindowRow({
                   {unpriced.unfinalized === 0 ? '含无价格' : unpriced.noPrice === 0 ? '含未定稿' : '含未计价'}
                 </span>
               )}
-              {win.credits != null && win.credits > 0 && (
+              {win.credits != null && win.credits > 0 && win.backend === 'codebuddy' && (
+                <span
+                  className="cz-ledger-row__cli-credits"
+                  title={`CodeBuddy 按积分计费，消耗 ${formatCodeBuddyCredits(win.credits)}（${CODEBUDDY_CNY_HINT}）`}
+                >
+                  + {formatCodeBuddyCredits(win.credits)} {formatCodeBuddyCny(win.credits)}
+                </span>
+              )}
+              {win.credits != null && win.credits > 0 && win.backend !== 'codebuddy' && (
                 <span
                   className="cz-ledger-row__cli-credits"
                   title={`Kiro CLI 委派按 credits 计量，消耗 ${formatCredits(win.credits)}（走本月 Kiro 额度，不折算美元）`}
@@ -192,6 +203,7 @@ export function WindowRow({
               />
               <BreakdownTable
                 rows={detail.detail.rows}
+                backend={win.backend}
                 tokenUnit={tokenUnit}
                 onCycleTokenUnit={onCycleTokenUnit}
               />

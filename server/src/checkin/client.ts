@@ -10,6 +10,8 @@ import { lstat } from '../accounts/fs.js';
 
 export const WORKBUDDY_STATUS_URL = 'https://www.workbuddy.cn/v2/billing/meter/checkin-activity-status';
 export const WORKBUDDY_BALANCE_URL = 'https://www.workbuddy.cn/billing/meter/get-user-resource-summary';
+export const WORKBUDDY_PAID_PACKAGES_URL = 'https://www.workbuddy.cn/billing/meter/get-user-resource-paid-packages';
+export const WORKBUDDY_FREE_PACKAGES_URL = 'https://www.workbuddy.cn/billing/meter/get-user-resource-free-packages';
 export const WORKBUDDY_CLAIM_URL = 'https://www.workbuddy.cn/v2/billing/meter/daily-checkin';
 
 const CRED_FILE_MAX = 256 * 1024;
@@ -169,10 +171,16 @@ export interface WorkbuddyRequestOpts {
   signal?: AbortSignal;
 }
 
+interface PostExtra {
+  body?: unknown;
+  headers?: Record<string, string>;
+}
+
 async function postWorkbuddy(
   url: string,
   cred: CheckinCredentialOk,
   opts: WorkbuddyRequestOpts = {},
+  extra: PostExtra = {},
 ): Promise<Envelope> {
   const fetchFn = opts.fetch ?? globalThis.fetch;
   const timeout = AbortSignal.timeout(opts.timeoutMs ?? DEFAULT_TIMEOUT_MS);
@@ -182,8 +190,8 @@ async function postWorkbuddy(
   try {
     res = await fetchFn(url, {
       method: 'POST',
-      headers: buildWorkbuddyHeaders(cred),
-      body: '{}',
+      headers: { ...buildWorkbuddyHeaders(cred), ...extra.headers },
+      body: extra.body === undefined ? '{}' : JSON.stringify(extra.body),
       redirect: 'error',
       signal,
     });
@@ -285,9 +293,47 @@ export async function fetchWorkbuddyClaim(
   };
 }
 
+export interface WorkbuddyCreditGroup {
+  kind: string;
+  name: string;
+  total: number;
+  used: number;
+  remain: number;
+}
+
 export interface WorkbuddyBalance {
   balance: number;
   planName: string;
+  /** 按积分类别的额度；旧返回（无 CreditGroups）为空数组 */
+  groups: WorkbuddyCreditGroup[];
+}
+
+function numLoose(v: unknown): number | null {
+  const n = typeof v === 'number' ? v : typeof v === 'string' && v.trim() !== '' ? Number(v) : NaN;
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+function cleanCreditText(v: unknown, max: number): string {
+  return typeof v === 'string' ? v.replace(/[ -]+/g, ' ').trim().slice(0, max) : '';
+}
+
+function parseCreditGroups(raw: unknown): WorkbuddyCreditGroup[] {
+  if (!Array.isArray(raw)) return [];
+  const out: WorkbuddyCreditGroup[] = [];
+  for (const g of raw.slice(0, 20)) {
+    if (!g || typeof g !== 'object' || Array.isArray(g)) continue;
+    const o = g as Record<string, unknown>;
+    const total = numLoose(o.CycleTotalCapacity);
+    const used = numLoose(o.CycleUsedCapacity);
+    const remain = numLoose(o.CycleRemainCapacity);
+    if (total === null || used === null || remain === null) continue;
+    const kind = cleanCreditText(o.Kind, 40);
+    const name = cleanCreditText(o.Name, 40);
+    if (!kind && !name) continue;
+    const r2 = (x: number) => Math.round(x * 100) / 100;
+    out.push({ kind, name: name || kind, total: r2(total), used: r2(used), remain: r2(remain) });
+  }
+  return out;
 }
 
 /** 只读查询 WorkBuddy 剩余积分（TotalCredits）与套餐名 */
@@ -308,5 +354,166 @@ export async function fetchWorkbuddyBalance(
     typeof d.SubscriptionPackageName === 'string'
       ? d.SubscriptionPackageName.replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 40)
       : '';
-  return { balance: n, planName };
+  return { balance: n, planName, groups: parseCreditGroups(d.CreditGroups) };
+}
+
+/** WorkBuddy 客户端内置的套餐编码（两个包列表接口都传全部） */
+export const WORKBUDDY_PACKAGE_CODES: readonly string[] = [
+  'TCACA_code_001_PqouKr6QWV',
+  'TCACA_code_002_AkiJS3ZHF5',
+  'TCACA_code_005_maRGyrHhw1',
+  'TCACA_code_006_DbXS0lrypC',
+  'TCACA_code_007_nzdH5h4Nl0',
+  'TCACA_code_003_FAnt7lcmRT',
+  'TCACA_code_008_cfWoLwvjU4',
+  'TCACA_code_009_0XmEQc2xOf',
+  'TCACA_code_023_4xbGhMrE6q',
+  'TCACA_code_026_BaESVICNoi',
+  'TCACA_code_027_0FCGVA6vSa',
+  'TCACA_code_028_NtpWi0jzXs',
+  'TCACA_code_029_6wCGEWquYy',
+  'TCACA_code_030_BjSt89qTvr',
+  'TCACA_code_038_OhvqZtiPKr',
+  'TCACA_code_039_KRcQj7wUat',
+  'TCACA_code_040_mi9rCYg46x',
+  'TCACA_code_043_6oIkxT7Z0S',
+];
+
+const PACKAGE_PAGE_SIZE = 200;
+const PACKAGE_MAX_PAGES = 10;
+const PACKAGE_KEEP_MAX = 200;
+
+/**
+ * 精简后的积分包：只留展示需要的字段，绝不保留 AccountId / Uin / ResourceId / payerUin 等标识。
+ * 时间一律是毫秒时间戳（接口里的北京时间字符串已解析）。
+ */
+export interface WorkbuddyPackage {
+  /** 来自哪个接口：付费包 / 免费包 */
+  src: 'paid' | 'free';
+  code: string;
+  name: string;
+  /** 1 一次性包 / 2 订阅周期 / 4 切片周期 */
+  capacityType: number;
+  /** 0 有效 / 3 用完 */
+  status: number;
+  cycleStart: number | null;
+  cycleEnd: number | null;
+  /** 包可用截止（DeductionEndTime） */
+  deductionEnd: number | null;
+  total: number;
+  remain: number;
+  used: number;
+  /** 切片周期包当天的切片额度；day 为北京日期，隔天作废 */
+  slice?: { day: string; total: number; remain: number };
+}
+
+export interface WorkbuddyPackagesResult {
+  /** 接口失败为 null */
+  paid: WorkbuddyPackage[] | null;
+  free: WorkbuddyPackage[] | null;
+}
+
+/** 北京时间「YYYY-MM-DD HH:mm:ss」→ 毫秒时间戳；格式不对返回 null */
+export function parseBeijingTime(v: unknown): number | null {
+  if (typeof v !== 'string') return null;
+  const m = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}):(\d{2}))?$/.exec(v.trim());
+  if (!m) return null;
+  const ms = Date.UTC(+m[1]!, +m[2]! - 1, +m[3]!, +(m[4] ?? 0), +(m[5] ?? 0), +(m[6] ?? 0)) - 8 * 3_600_000;
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function beijingDay(ts: number): string {
+  return new Date(ts + 8 * 3_600_000).toISOString().slice(0, 10);
+}
+
+function parsePackage(raw: unknown, src: 'paid' | 'free', today: string): WorkbuddyPackage | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const o = raw as Record<string, unknown>;
+  const code = cleanCreditText(o.PackageCode, 60);
+  const status = numLoose(o.Status);
+  const capacityType = numLoose(o.CapacityType);
+  const total = numLoose(o.CycleCapacitySizePrecise);
+  const remain = numLoose(o.CycleCapacityRemainPrecise);
+  if (!code || status === null || capacityType === null || total === null || remain === null) return null;
+  const used = numLoose(o.CycleCapacityUsedPrecise);
+  const r2 = (x: number) => Math.round(x * 100) / 100;
+  const deduction = numLoose(o.DeductionEndTime);
+  const pkg: WorkbuddyPackage = {
+    src,
+    code,
+    name: cleanCreditText(o.PackageName, 40) || code,
+    capacityType,
+    status,
+    cycleStart: parseBeijingTime(o.CycleStartTime),
+    cycleEnd: parseBeijingTime(o.CycleEndTime),
+    deductionEnd: deduction !== null && deduction > 0 ? deduction : null,
+    total: r2(total),
+    remain: r2(remain),
+    used: r2(used ?? Math.max(0, total - remain)),
+  };
+  const details = o.SlicePeriodUsageDetails;
+  const d0 = Array.isArray(details) && details[0] && typeof details[0] === 'object' ? (details[0] as Record<string, unknown>) : null;
+  if (d0) {
+    const st = numLoose(d0.SlicePeriodCapacitySizePrecise);
+    const sr = numLoose(d0.SlicePeriodCapacityRemainPrecise);
+    if (st !== null && sr !== null && st > 0) pkg.slice = { day: today, total: r2(st), remain: r2(sr) };
+  }
+  return pkg;
+}
+
+async function fetchPackagePages(
+  url: string,
+  src: 'paid' | 'free',
+  cred: CheckinCredentialOk,
+  opts: WorkbuddyRequestOpts,
+  now: number,
+  pageSize: number,
+): Promise<WorkbuddyPackage[]> {
+  const today = beijingDay(now);
+  const out: WorkbuddyPackage[] = [];
+  for (let page = 1; page <= PACKAGE_MAX_PAGES; page++) {
+    const body: Record<string, unknown> = {
+      PageNumber: page,
+      PageSize: pageSize,
+      PackageCodes: WORKBUDDY_PACKAGE_CODES,
+      Status: [0, 3],
+      IsDisplayTotalInfo: true,
+      ...(src === 'paid'
+        ? { NeedRenewInfo: true }
+        : { SlicePeriodStartTime: `${today} 00:00:00`, SlicePeriodEndTime: `${today} 23:59:59` }),
+    };
+    const env = await postWorkbuddy(url, cred, opts, { body, headers: { 'Accept-Language': 'zh' } });
+    if (env.code !== 0) throw mapBusinessError(env.code, env.msg);
+    if (!env.data || typeof env.data !== 'object' || Array.isArray(env.data)) {
+      throw new CheckinApiError('failed', '积分包返回数据异常');
+    }
+    const d = env.data as Record<string, unknown>;
+    const list = Array.isArray(d.Accounts) ? d.Accounts : [];
+    for (const it of list) {
+      const p = parsePackage(it, src, today);
+      if (p) out.push(p);
+    }
+    const totalCount = numLoose(d.TotalCount);
+    if (list.length === 0 || list.length < pageSize || (totalCount !== null && page * pageSize >= totalCount)) break;
+  }
+  return out;
+}
+
+/**
+ * 只读查询 WorkBuddy 积分包（付费 + 免费两个接口并发，各自失败互不影响，失败的一侧为 null）。
+ * 只保留有效（Status 0）的包，用于推算各积分类别的重置 / 过期时间与当天切片额度。
+ */
+export async function fetchWorkbuddyPackages(
+  cred: CheckinCredentialOk,
+  opts: WorkbuddyRequestOpts & { now?: number; pageSize?: number } = {},
+): Promise<WorkbuddyPackagesResult> {
+  const now = opts.now ?? Date.now();
+  const pageSize = opts.pageSize ?? PACKAGE_PAGE_SIZE;
+  const [paid, free] = await Promise.allSettled([
+    fetchPackagePages(WORKBUDDY_PAID_PACKAGES_URL, 'paid', cred, opts, now, pageSize),
+    fetchPackagePages(WORKBUDDY_FREE_PACKAGES_URL, 'free', cred, opts, now, pageSize),
+  ]);
+  const keep = (r: PromiseSettledResult<WorkbuddyPackage[]>) =>
+    r.status === 'fulfilled' ? r.value.filter((p) => p.status === 0).slice(0, PACKAGE_KEEP_MAX) : null;
+  return { paid: keep(paid), free: keep(free) };
 }

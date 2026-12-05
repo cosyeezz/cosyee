@@ -706,7 +706,7 @@ export function AccountManager(p: AccountManagerProps) {
       a.loggedIn === null ? '正在检测…' : null,
     ].filter(Boolean).join(' · ');
     const badge = off ? { text: '需要登录', danger: true } : a.active ? { text: '当前' } : null;
-    const quota = off ? null : <CodeBuddyQuotaView quota={a.quota} now={now} />;
+    const quota = off ? null : <CodeBuddyQuotaView quota={a.quota} credits={a.credits} now={now} />;
     const removeBlock = codebuddyRemoveBlock(a);
     const key = `b:${a.id}`;
     const asMain = !!p.data?.list.some((c) => c.codebuddy?.accountId === a.id);

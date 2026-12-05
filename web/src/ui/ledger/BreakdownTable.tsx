@@ -1,9 +1,12 @@
 // 窗口明细表：按 模型 × 层级 × agent 展示 token（输入 / 缓存写 5m / 缓存写 1h / 缓存读 / 输出（含推理））、请求数与等效花费。
 // 点击任意 token 表头或数值可在 自动 → M → B → 完整 间循环切换；悬停始终显示完整千分位 token 数。
 // 窄容器（@container max-width: 580px）自动折叠为紧凑卡片结构，避免横向滚动与截断。
-import type { LedgerBreakdownRow } from '@cosyee/shared';
+import type { LedgerBackend, LedgerBreakdownRow } from '@cosyee/shared';
 import { formatCredits, formatUsd } from '../context/cost';
 import {
+  CODEBUDDY_CNY_HINT,
+  formatCodeBuddyCny,
+  formatCodeBuddyCredits,
   formatFullTokens,
   formatLedgerTokens,
   formatModelName,
@@ -15,6 +18,8 @@ import {
 
 export interface BreakdownTableProps {
   rows: readonly LedgerBreakdownRow[];
+  /** 窗口所属后端：credits 的口径随后端不同（Kiro credits / CodeBuddy 积分） */
+  backend?: LedgerBackend;
   tokenUnit: TokenUnitMode;
   onCycleTokenUnit: () => void;
 }
@@ -79,7 +84,7 @@ function TokenCell({
   );
 }
 
-export function BreakdownTable({ rows, tokenUnit, onCycleTokenUnit }: BreakdownTableProps) {
+export function BreakdownTable({ rows, backend, tokenUnit, onCycleTokenUnit }: BreakdownTableProps) {
   if (rows.length === 0) {
     return <div className="cz-ledger-tbl__empty">本窗口暂无按模型分类的请求明细</div>;
   }
@@ -162,6 +167,11 @@ export function BreakdownTable({ rows, tokenUnit, onCycleTokenUnit }: BreakdownT
                 <td className="cz-ledger-tbl__num cz-ledger-tbl__cost" data-label="花费">
                   {allUnpriced ? (
                     <span className="is-zero" title={unpricedHint(r)}>—</span>
+                  ) : credits > 0 && backend === 'codebuddy' ? (
+                    <span title={`CodeBuddy 按积分计费：${formatCodeBuddyCredits(credits)}（${CODEBUDDY_CNY_HINT}）`}>
+                      {formatCodeBuddyCredits(credits)}
+                      <span className="cz-ledger-tbl__sub">{formatCodeBuddyCny(credits)}</span>
+                    </span>
                   ) : credits > 0 && r.costUsd <= 0 ? (
                     <span title="Kiro CLI 按 credits 计量，走本月 Kiro 额度">{formatCredits(credits)}</span>
                   ) : (

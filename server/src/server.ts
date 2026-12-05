@@ -1278,6 +1278,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     stopAccount: (id) => codebuddyPool.stopAccount(id),
     resetAccount: (id) => codebuddyPool.resetAccount(id),
     onChanged: () => notifyCodeBuddyChanged(),
+    creditsOf: (id) => checkin?.getBalanceSnapshot(id) ?? null,
+    refreshCredits: (id) => checkin?.refreshBalanceThrottled(id) ?? Promise.resolve(false),
   });
   codebuddyAccounts.init();
   codebuddyGateway = new CodeBuddyGateway({

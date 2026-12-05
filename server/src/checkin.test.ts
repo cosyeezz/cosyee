@@ -21,9 +21,11 @@ import {
   computePreClaimDelayMs,
   computeRefreshGapMs,
   fetchWorkbuddyBalance,
+  fetchWorkbuddyPackages,
   readCheckinCredential,
   type CheckinAccountSource,
 } from './checkin/index.js';
+import { enrichCreditGroups } from './checkin/credits.js';
 import { Manager } from './claude/manager.js';
 import { createHandler } from './http.js';
 import { Pins } from './pins.js';
@@ -157,6 +159,7 @@ function balancePayload(total: string | number = '1755.23000461', plan = '标准
 }
 
 const BALANCE_URL_PART = '/billing/meter/get-user-resource-summary';
+const PACKAGES_URL_PART = '/billing/meter/get-user-resource-';
 
 /** 按 URL 分路由：额度接口走固定响应（不进入原 mock 的调用记录），其余交给原 mock */
 function withBalance(
@@ -166,6 +169,7 @@ function withBalance(
   return async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
     if (url.includes(BALANCE_URL_PART)) return balance();
+    if (url.includes(PACKAGES_URL_PART)) return jsonResponse({ code: 0, msg: 'OK', data: { Accounts: [], TotalCount: 0 } });
     return inner(input, init);
   };
 }
@@ -1037,5 +1041,270 @@ describe('额度（剩余积分）查询与按天变化', () => {
       accounts: Record<string, { balanceDays: Record<string, unknown> }>;
     };
     expect(Object.keys(persisted.accounts.a1!.balanceDays).sort()).toEqual(['2026-12-01', '2026-12-02']);
+  });
+});
+
+describe('积分分组与节流刷新', () => {
+  const okCred = { kind: 'ok', accessToken: 'tk', uid: 'u1', domain: 'd.example', nickname: 'n' } as const;
+  const groupsPayload = {
+    code: 0,
+    msg: 'OK',
+    data: {
+      TotalCredits: '5226.0900013',
+      SubscriptionPackageName: '体验版',
+      CreditGroups: [
+        { Kind: 'plan_base', Name: '套餐基础积分', CycleTotalCapacity: '500', CycleRemainCapacity: '159.69000103', CycleUsedCapacity: '340.30999897' },
+        { Kind: 'plan_bonus', Name: '套餐赠送积分', CycleTotalCapacity: '0', CycleRemainCapacity: '0', CycleUsedCapacity: '0' },
+        { Kind: 'benefit', Name: '平台奖励积分', CycleTotalCapacity: '6617', CycleRemainCapacity: '5066.4', CycleUsedCapacity: '2981.76999539000000000000000000000000001' },
+        { Kind: 'bad', Name: '坏数据', CycleTotalCapacity: 'abc', CycleRemainCapacity: '1', CycleUsedCapacity: '1' },
+      ],
+    },
+  };
+
+  it('fetchWorkbuddyBalance 解析 CreditGroups（两位小数、超长小数、跳过非法），旧返回得到空数组', async () => {
+    const f = async () => jsonResponse(groupsPayload);
+    const r = await fetchWorkbuddyBalance(okCred, { fetch: f as unknown as typeof fetch });
+    expect(r.groups).toEqual([
+      { kind: 'plan_base', name: '套餐基础积分', total: 500, used: 340.31, remain: 159.69 },
+      { kind: 'plan_bonus', name: '套餐赠送积分', total: 0, used: 0, remain: 0 },
+      { kind: 'benefit', name: '平台奖励积分', total: 6617, used: 2981.77, remain: 5066.4 },
+    ]);
+    const old = async () => jsonResponse({ code: 0, msg: 'OK', data: { TotalCredits: '10' } });
+    expect((await fetchWorkbuddyBalance(okCred, { fetch: old as unknown as typeof fetch })).groups).toEqual([]);
+  });
+
+  it('refreshBalanceThrottled：5 分钟内不重复查，不触发签到，快照汇总 total>0 的组并落盘', async () => {
+    const acc = makeAccountDir('a1');
+    const file = path.join(tmp, `thr-${Math.random()}.json`);
+    let now = bjMs(2026, 12, 4, 9, 0, 0);
+    const calls: string[] = [];
+    const f = async (input: string | URL | Request) => {
+      if (!String(input).includes(BALANCE_URL_PART)) return jsonResponse({ code: 0, msg: 'OK', data: { Accounts: [], TotalCount: 0 } });
+      calls.push(String(input));
+      return jsonResponse(groupsPayload);
+    };
+    const mk = () =>
+      track(new CheckinService({ listAccounts: () => [acc], file, fetch: f as unknown as typeof fetch, now: () => now, sleep: async () => {} }));
+    const svc = mk();
+    expect(svc.getBalanceSnapshot('a1')).toBeNull();
+    expect(await svc.refreshBalanceThrottled('a1')).toBe(true);
+    expect(await svc.refreshBalanceThrottled('a1')).toBe(false);
+    now += 4 * 60_000;
+    expect(await svc.refreshBalanceThrottled('a1')).toBe(false);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toContain(BALANCE_URL_PART);
+    const snap = svc.getBalanceSnapshot('a1')!;
+    expect(snap.credits).toBe(5226.09);
+    expect(snap.total).toBe(7117);
+    expect(snap.used).toBe(3322.08);
+    expect(snap.planName).toBe('体验版');
+    expect(snap.groups).toHaveLength(3);
+    now += 2 * 60_000;
+    expect(await svc.refreshBalanceThrottled('a1')).toBe(true);
+    expect(calls).toHaveLength(2);
+    // 没有碰签到状态
+    expect((await svc.overview()).accounts[0]!.state).toBe('unchecked');
+    // 落盘后重载仍在
+    expect(mk().getBalanceSnapshot('a1')?.groups).toHaveLength(3);
+  });
+
+  it('refreshBalanceThrottled：请求失败只吞掉，返回 false', async () => {
+    const acc = makeAccountDir('a1');
+    const svc = track(
+      new CheckinService({
+        listAccounts: () => [acc],
+        file: path.join(tmp, `thr-${Math.random()}.json`),
+        fetch: (async () => jsonResponse({}, 500)) as unknown as typeof fetch,
+        now: () => bjMs(2026, 12, 4, 9, 0, 0),
+        sleep: async () => {},
+      }),
+    );
+    expect(await svc.refreshBalanceThrottled('a1')).toBe(false);
+    expect(await svc.refreshBalanceThrottled('nope')).toBe(false);
+    expect(svc.getBalanceSnapshot('a1')).toBeNull();
+  });
+});
+
+describe('积分包：重置 / 过期 / 今日切片', () => {
+  const okCred = { kind: 'ok', accessToken: 'tk', uid: 'u1', domain: 'd.example', nickname: 'n' } as const;
+  // 北京 2026-12-05 10:00
+  const NOW = bjMs(2026, 12, 5, 10, 0, 0);
+  const PAID_URL_PART = 'get-user-resource-paid-packages';
+  const FREE_URL_PART = 'get-user-resource-free-packages';
+
+  const pkg = (o: Record<string, unknown>) => ({
+    AccountId: 'secret-account-id',
+    Uin: 'secret-uin',
+    ResourceId: 'secret-res',
+    payerUin: 'secret-payer',
+    PackageName: 'Buddy AI个人标准版',
+    CapacityType: 2,
+    Status: 0,
+    CycleStartTime: '2026-11-06 00:00:00',
+    CycleEndTime: '2026-12-06 23:59:59',
+    CycleCapacitySizePrecise: '2000',
+    CycleCapacityRemainPrecise: '1500.123456',
+    CycleCapacityUsedPrecise: '499.876544',
+    ...o,
+  });
+  const pkgPage = (accounts: unknown[], total: number) => jsonResponse({ code: 0, msg: 'OK', data: { Accounts: accounts, TotalCount: total } });
+
+  const paidList = [
+    pkg({ PackageCode: 'TCACA_code_002_AkiJS3ZHF5' }),
+    pkg({ PackageCode: 'TCACA_code_028_NtpWi0jzXs', PackageName: '赠送', CycleEndTime: '2026-12-07 23:59:59' }),
+    pkg({ PackageCode: 'TCACA_code_003_FAnt7lcmRT', Status: 3 }),
+  ];
+  const freeList = [
+    pkg({
+      PackageCode: 'TCACA_code_008_cfWoLwvjU4',
+      PackageName: 'CodeBuddy个人体验版',
+      CapacityType: 4,
+      CycleStartTime: '2026-12-01 00:00:00',
+      CycleEndTime: '2026-12-31 23:59:59',
+      CycleCapacitySizePrecise: '500',
+      CycleCapacityRemainPrecise: '159.69',
+      CycleCapacityUsedPrecise: '340.31',
+    }),
+    pkg({ PackageCode: 'TCACA_code_007_nzdH5h4Nl0', CapacityType: 1, CycleCapacitySizePrecise: '100', CycleCapacityRemainPrecise: '100', CycleCapacityUsedPrecise: '0', DeductionEndTime: NOW + 3 * 86_400_000 }),
+    pkg({ PackageCode: 'TCACA_code_007_nzdH5h4Nl0', CapacityType: 1, CycleCapacitySizePrecise: '100', CycleCapacityRemainPrecise: '40', CycleCapacityUsedPrecise: '60', DeductionEndTime: NOW + 10 * 86_400_000 }),
+    pkg({ PackageCode: 'TCACA_code_007_nzdH5h4Nl0', CapacityType: 1, Status: 3, CycleCapacityRemainPrecise: '0', CycleCapacityUsedPrecise: '100', CycleCapacitySizePrecise: '100', DeductionEndTime: NOW + 86_400_000 }),
+  ];
+
+  it('请求形状：两个接口都带全部 PackageCodes / Accept-Language，free 带当天切片区间，paid 带 NeedRenewInfo', async () => {
+    const seen: { url: string; headers: Record<string, string>; body: Record<string, unknown> }[] = [];
+    const f = async (input: string | URL | Request, init?: RequestInit) => {
+      seen.push({ url: String(input), headers: init!.headers as Record<string, string>, body: JSON.parse(String(init!.body)) });
+      return String(input).includes(PAID_URL_PART) ? pkgPage(paidList, 3) : pkgPage(freeList, 4);
+    };
+    const r = await fetchWorkbuddyPackages(okCred, { fetch: f as unknown as typeof fetch, now: NOW });
+    const paid = seen.find((s) => s.url.includes(PAID_URL_PART))!;
+    const free = seen.find((s) => s.url.includes(FREE_URL_PART))!;
+    expect(paid.headers['Accept-Language']).toBe('zh');
+    expect(paid.body).toMatchObject({ PageNumber: 1, PageSize: 200, Status: [0, 3], IsDisplayTotalInfo: true, NeedRenewInfo: true });
+    expect((paid.body.PackageCodes as string[]).length).toBe(18);
+    expect(paid.body.SlicePeriodStartTime).toBeUndefined();
+    expect(free.body).toMatchObject({ SlicePeriodStartTime: '2026-12-05 00:00:00', SlicePeriodEndTime: '2026-12-05 23:59:59' });
+    expect(free.body.NeedRenewInfo).toBeUndefined();
+    // Status 3 的包丢弃；时间按北京时间解析；标识字段不保留
+    expect(r.paid!.map((p) => p.code)).toEqual(['TCACA_code_002_AkiJS3ZHF5', 'TCACA_code_028_NtpWi0jzXs']);
+    expect(r.free).toHaveLength(3);
+    expect(r.paid![0]!.cycleEnd).toBe(bjMs(2026, 12, 6, 23, 59, 59));
+    expect(r.paid![0]!.remain).toBe(1500.12);
+    expect(JSON.stringify(r)).not.toMatch(/secret-/);
+  });
+
+  it('翻页：按 TotalCount 继续取下一页，最多 10 页', async () => {
+    const pages: number[] = [];
+    const f = async (input: string | URL | Request, init?: RequestInit) => {
+      if (!String(input).includes(PAID_URL_PART)) return pkgPage([], 0);
+      const body = JSON.parse(String(init!.body)) as { PageNumber: number };
+      pages.push(body.PageNumber);
+      return pkgPage([pkg({ PackageCode: `TCACA_code_00${body.PageNumber}` }), pkg({ PackageCode: `TCACA_code_00${body.PageNumber}b` })], 5);
+    };
+    const r = await fetchWorkbuddyPackages(okCred, { fetch: f as unknown as typeof fetch, now: NOW, pageSize: 2 });
+    expect(pages).toEqual([1, 2, 3]);
+    expect(r.paid).toHaveLength(6);
+    // TotalCount 永远很大时也最多 10 页
+    pages.length = 0;
+    const g = async (input: string | URL | Request, init?: RequestInit) => {
+      if (!String(input).includes(PAID_URL_PART)) return pkgPage([], 0);
+      pages.push((JSON.parse(String(init!.body)) as { PageNumber: number }).PageNumber);
+      return pkgPage([pkg({ PackageCode: 'x' }), pkg({ PackageCode: 'y' })], 99999);
+    };
+    await fetchWorkbuddyPackages(okCred, { fetch: g as unknown as typeof fetch, now: NOW, pageSize: 2 });
+    expect(pages).toHaveLength(10);
+  });
+
+  it('单接口失败互不影响：失败的一侧为 null，另一侧照常', async () => {
+    const f = async (input: string | URL | Request) =>
+      String(input).includes(PAID_URL_PART) ? jsonResponse({}, 500) : pkgPage(freeList, 4);
+    const r = await fetchWorkbuddyPackages(okCred, { fetch: f as unknown as typeof fetch, now: NOW });
+    expect(r.paid).toBeNull();
+    expect(r.free).toHaveLength(3);
+  });
+
+  const groups = [
+    { kind: 'plan_base', name: '套餐基础积分', total: 2500, used: 840, remain: 1660 },
+    { kind: 'plan_bonus', name: '套餐赠送积分', total: 2000, used: 0, remain: 2000 },
+    { kind: 'benefit', name: '平台奖励积分', total: 200, used: 60, remain: 140 },
+  ];
+  const parsed = async (free: unknown[] = freeList) => {
+    const f = async (input: string | URL | Request) => (String(input).includes(PAID_URL_PART) ? pkgPage(paidList, 3) : pkgPage(free, free.length));
+    const r = await fetchWorkbuddyPackages(okCred, { fetch: f as unknown as typeof fetch, now: NOW });
+    return [...r.paid!, ...r.free!];
+  };
+
+  it('重置 / 过期推算：周期组取最早 CycleEndTime+1s，奖励组取最早过期的有效包及其剩余', async () => {
+    const out = enrichCreditGroups(groups, await parsed(), NOW);
+    expect(out).toHaveLength(3);
+    // 标准版 code_002 周期 12-06 23:59:59 → +1s = 12-07 00:00:00；体验版 12-31 → 次年 1-1
+    expect(out[0]!.resetsAt).toBe(bjMs(2026, 12, 7, 0, 0, 0));
+    expect(out[1]!.resetsAt).toBe(bjMs(2026, 12, 8, 0, 0, 0));
+    expect(out[2]!.expiresAt).toBe(NOW + 3 * 86_400_000);
+    expect(out[2]!.expiringCredits).toBe(100);
+    // 最早的包已过期（或已用完）时跳过，取下一个
+    const later = enrichCreditGroups(groups, await parsed(), NOW + 4 * 86_400_000);
+    expect(later[2]!.expiresAt).toBe(NOW + 10 * 86_400_000);
+    expect(later[2]!.expiringCredits).toBe(40);
+    // 没有包数据时不带时间
+    expect(enrichCreditGroups(groups, undefined, NOW)[0]!.resetsAt).toBeUndefined();
+  });
+
+  it('切片：有 SlicePeriodUsageDetails 时多一个「今日」组，次日 0 点重置；缺失或隔天作废则没有', async () => {
+    const sliced = freeList.map((p, i) =>
+      i === 0
+        ? { ...p, SlicePeriodUsageDetails: [{ SlicePeriodCapacitySizePrecise: '50', SlicePeriodCapacityRemainPrecise: '12.5' }] }
+        : p,
+    );
+    const pk = await parsed(sliced);
+    const out = enrichCreditGroups(groups, pk, NOW);
+    expect(out).toHaveLength(4);
+    expect(out[3]).toMatchObject({ kind: 'slice:TCACA_code_008_cfWoLwvjU4', total: 50, remain: 12.5, used: 37.5, resetsAt: bjMs(2026, 12, 6, 0, 0, 0) });
+    expect(enrichCreditGroups(groups, pk, NOW + 86_400_000)).toHaveLength(3);
+    expect(enrichCreditGroups(groups, await parsed(), NOW)).toHaveLength(3);
+  });
+
+  it('服务：余额刷新一并持久化包，快照带时间且合计不含切片；包接口失败时保留旧包、余额照常', async () => {
+    const acc = makeAccountDir('a1');
+    const file = path.join(tmp, `pk-${Math.random()}.json`);
+    let now = NOW;
+    let paidFails = false;
+    const sliced = freeList.map((p, i) =>
+      i === 0 ? { ...p, SlicePeriodUsageDetails: [{ SlicePeriodCapacitySizePrecise: '50', SlicePeriodCapacityRemainPrecise: '12.5' }] } : p,
+    );
+    const f = async (input: string | URL | Request) => {
+      const u = String(input);
+      if (u.includes(PAID_URL_PART)) return paidFails ? jsonResponse({}, 500) : pkgPage(paidList, 3);
+      if (u.includes(FREE_URL_PART)) return pkgPage(sliced, 4);
+      return jsonResponse({
+        code: 0,
+        msg: 'OK',
+        data: {
+          TotalCredits: '3800',
+          SubscriptionPackageName: '标准版',
+          CreditGroups: [
+            { Kind: 'plan_base', Name: '套餐基础积分', CycleTotalCapacity: '2500', CycleRemainCapacity: '1660', CycleUsedCapacity: '840' },
+            { Kind: 'benefit', Name: '平台奖励积分', CycleTotalCapacity: '200', CycleRemainCapacity: '140', CycleUsedCapacity: '60' },
+          ],
+        },
+      });
+    };
+    const mk = () => track(new CheckinService({ listAccounts: () => [acc], file, fetch: f as unknown as typeof fetch, now: () => now, sleep: async () => {} }));
+    const svc = mk();
+    expect(await svc.refreshBalanceThrottled('a1')).toBe(true);
+    let snap = svc.getBalanceSnapshot('a1')!;
+    expect(snap.total).toBe(2700);
+    expect(snap.groups.map((g) => g.kind)).toEqual(['plan_base', 'benefit', 'slice:TCACA_code_008_cfWoLwvjU4']);
+    expect(snap.groups[0]!.resetsAt).toBe(bjMs(2026, 12, 7, 0, 0, 0));
+    expect(snap.groups[1]!.expiringCredits).toBe(100);
+    // 重载后仍在；标识字段不落盘
+    expect(fs.readFileSync(file, 'utf8')).not.toMatch(/secret-/);
+    now += 6 * 60_000;
+    paidFails = true;
+    expect(await svc.refreshBalanceThrottled('a1')).toBe(true);
+    snap = svc.getBalanceSnapshot('a1')!;
+    expect(snap.credits).toBe(3800);
+    expect(snap.groups[0]!.resetsAt).toBe(bjMs(2026, 12, 7, 0, 0, 0)); // 付费包沿用旧数据
+    expect(mk().getBalanceSnapshot('a1')!.groups).toHaveLength(3);
   });
 });

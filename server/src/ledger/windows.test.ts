@@ -88,6 +88,30 @@ describe('windows 纯函数计算', () => {
     ]);
   });
 
+  it('CodeBuddy 日额度快照缺 resetsAt：按北京日下一个零点兜底成窗口，积分请求计入 credits；其它后端仍忽略', () => {
+    const cb = { backend: 'codebuddy' as const, kind: 'scoped' as const, group: 'hy4-flash', windowMs: 24 * 60 * MIN, resetsAt: null };
+    const wins = computeWindows(
+      [
+        snap({ ...cb, at: BASE + 5 * MIN, percent: 3 }),
+        snap({ ...cb, at: BASE + 30 * MIN, percent: 6 }),
+        snap({ ...cb, backend: 'claude', kind: 'weekly', group: null, at: BASE + 5 * MIN }),
+      ],
+      [
+        req({ backend: 'codebuddy', id: 'c1', model: 'hy4-flash', input: 1000, output: 10, credits: 0.5 }),
+        req({ backend: 'codebuddy', id: 'c2', model: 'hy4-flash', input: 1000, output: 10, credits: 0.25, at: BASE + 25 * MIN }),
+      ],
+      { prices: BUILTIN_PRICES, now: BASE + 40 * MIN },
+    );
+    expect(wins).toHaveLength(1);
+    // BASE = 18:00 北京时间 → 兜底重置 = 当天北京 24:00 = 16:00Z
+    expect(wins[0]!.end).toBe(Date.UTC(2026, 10, 27, 16, 0, 0));
+    expect(wins[0]!.start).toBe(Date.UTC(2026, 10, 26, 16, 0, 0));
+    expect(wins[0]!.credits).toBe(0.75);
+    expect(wins[0]!.costUsd).toBe(0);
+    expect(wins[0]!.unpricedRequests).toBe(0);
+    expect(wins[0]!.endPercent).toBe(6);
+  });
+
   it('scoped / agy 分组模型匹配规则', () => {
     expect(modelMatchesGroup('claude-opus-5-5', 'opus')).toBe(true);
     expect(modelMatchesGroup('claude-sonnet-4-6', 'opus')).toBe(false);

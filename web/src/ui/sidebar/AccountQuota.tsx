@@ -5,7 +5,9 @@
 // 颜色阈值沿用输入框里的额度面板（severity：normal / warning / critical → 主题色 / 警告色 / 危险色）。
 // 进度条第一次出现时从 0 长到目标值（transform: scaleX + @starting-style），数据刷新时从当前值平滑过渡，减少动态效果时不动。
 import type { CSSProperties, ReactNode } from 'react';
-import type { AgyQuota, CodeBuddyQuotaObserved, CodexQuota, DshAccountEntry, DshQuota, DshWallet, KiroBalance, UsageInfo, UsageSeverity } from '@cosyee/shared';
+import type { AgyQuota, CodeBuddyCredits, CodeBuddyQuotaObserved, CodexQuota, DshAccountEntry, DshQuota, DshWallet, KiroBalance, UsageInfo, UsageSeverity } from '@cosyee/shared';
+import { CODEBUDDY_CNY_PER_CREDIT } from '@cosyee/shared';
+import { formatCredits, formatCreditsDelta } from '../checkin/credits';
 import { limitShortTitle, resetBrief, resetShort } from '../usage/format';
 import { formatAbsoluteTime, formatRelativeTime } from './formatTime';
 
@@ -27,6 +29,10 @@ export interface QuotaWindow {
   group?: string;
   /** 右侧显示的值，默认「N%」（Kiro 显示「已用 / 总额度」） */
   value?: string;
+  /** 百分比 / 进度条的悬浮说明（如积分的已用、剩余与折合金额） */
+  tip?: string;
+  /** 代替默认「x 后重置」的重置列文字（如「12/31 重置」「27天后过期」） */
+  resetText?: string;
 }
 
 const WINDOW_SHORT: Record<string, string> = { '5h': '5h', weekly: '本周' };
@@ -70,6 +76,82 @@ export function codebuddyWindows(q: readonly CodeBuddyQuotaObserved[], now = Dat
       severity: codexSeverity(x.percent),
       resetsAt: x.resetAt,
     }));
+}
+
+/** 积分类别的短名，和其他账号的「5h / 本周」一样放进名称列 */
+const CREDIT_LABEL: Record<string, string> = { plan_base: '套餐', plan_bonus: '赠送', benefit: '奖励', addon: '加购' };
+function creditGroupLabel(name: string, kind: string): string {
+  return CREDIT_LABEL[kind] ?? (name.replace(/积分/g, '').trim().slice(0, 2) || kind);
+}
+
+const cny = (credits: number) => `¥${(credits * CODEBUDDY_CNY_PER_CREDIT).toFixed(2)}`;
+const PRICE_NOTE = '按加购价 ¥50 / 1000 积分折算';
+
+/** WorkBuddy 积分：每个 total>0 的积分类别一个窗口 */
+export function creditWindows(c: CodeBuddyCredits | undefined, now = Date.now()): QuotaWindow[] {
+  const ws = (c?.groups ?? [])
+    .filter((g) => g.total > 0)
+    .map((g) => {
+      const percent = Math.max(0, Math.min(100, Math.round((g.used / g.total) * 100)));
+      const slice = isSliceGroup(g);
+      const expiry = g.expiresAt && g.expiresAt > now ? expiryText(g.expiresAt, now) : null;
+      const farReset = g.resetsAt && g.resetsAt - now > 2 * DAY ? `${shortDate(g.resetsAt)}重置` : undefined;
+      return {
+        key: `cr:${g.kind || g.name}`,
+        label: slice ? '今日' : creditGroupLabel(g.name, g.kind),
+        percent,
+        severity: codexSeverity(percent),
+        resetsAt: g.resetsAt ?? null,
+        resetText: expiry ?? farReset,
+        tip: `${slice ? '今日切片额度' : g.name}：已用 ${formatCredits(g.used)} / ${formatCredits(g.total)} ≈ ${cny(g.used)}，剩余 ${formatCredits(g.remain)} ≈ ${cny(g.remain)}（${PRICE_NOTE}）${
+          g.resetsAt ? `；${formatAbsoluteTime(g.resetsAt)} 重置` : ''
+        }${g.expiresAt && g.expiresAt > now ? `；最早 ${formatAbsoluteTime(g.expiresAt)} 过期，届时作废 ${formatCredits(g.expiringCredits ?? 0)} 积分` : ''}`,
+      };
+    });
+  // 今日切片放最前
+  return [...ws.filter((w) => w.label === '今日'), ...ws.filter((w) => w.label !== '今日')];
+}
+
+const DAY = 86_400_000;
+const isSliceGroup = (g: { kind: string }) => g.kind.startsWith('slice');
+const shortDate = (ts: number) => {
+  const d = new Date(ts);
+  return `${d.getMonth() + 1}/${d.getDate()}`;
+};
+
+/** 重置列的「27天后过期」；不到 1 天写小时 / 分钟（过期的积分数放在悬浮说明里） */
+function expiryText(expiresAt: number, now: number): string {
+  const diff = expiresAt - now;
+  const rel =
+    diff >= DAY ? `${Math.floor(diff / DAY)}天后` : diff >= 3_600_000 ? `${Math.floor(diff / 3_600_000)}小时后` : `${Math.max(1, Math.ceil(diff / 60_000))}分钟后`;
+  return `${rel}过期`;
+}
+
+/** 弹层一行用的积分总进度；没有总量（接口没给分组）时为 null */
+export function creditBriefWindow(c: CodeBuddyCredits | undefined): QuotaWindow | null {
+  const slice = (c?.groups ?? []).find((g) => isSliceGroup(g) && g.total > 0);
+  if (slice) {
+    const percent = Math.max(0, Math.min(100, Math.round((slice.used / slice.total) * 100)));
+    return {
+      key: 'cr:today',
+      label: '今日',
+      percent,
+      severity: codexSeverity(percent),
+      resetsAt: slice.resetsAt ?? null,
+      tip: `今日切片额度已用 ${formatCredits(slice.used)} / ${formatCredits(slice.total)} ≈ ${cny(slice.used)}，剩余 ${formatCredits(slice.remain)}（${PRICE_NOTE}）`,
+    };
+  }
+  if (!c || !c.total || c.total <= 0) return null;
+  const used = c.used ?? 0;
+  const percent = Math.max(0, Math.min(100, Math.round((used / c.total) * 100)));
+  return {
+    key: 'cr:total',
+    label: '积分',
+    percent,
+    severity: codexSeverity(percent),
+    resetsAt: null,
+    tip: `积分已用 ${formatCredits(used)} / ${formatCredits(c.total)} ≈ ${cny(used)}，剩余 ${formatCredits(c.credits)} ≈ ${cny(c.credits)}（${PRICE_NOTE}）`,
+  };
 }
 
 const codexSeverity = (usedPercent: number): UsageSeverity =>
@@ -152,7 +234,7 @@ export function nearestWindow(ws: QuotaWindow[]): QuotaWindow | null {
 /** 读屏用的完整说明：「Claude · GPT 5h 63% · 1小时30分后重置」 */
 export function windowTip(w: QuotaWindow, now?: number): string {
   const r = resetShort(w.resetsAt, now);
-  return `${w.group ? `${w.group} ` : ''}${w.label} ${w.value ?? `${w.percent}%`}${r ? ` · ${r}` : ''}`;
+  return `${w.group ? `${w.group} ` : ''}${w.label} ${w.tip ?? w.value ?? `${w.percent}%`}${r ? ` · ${r}` : ''}`;
 }
 
 function Bar({ percent, label, text }: { percent: number; label: string; text?: string }) {
@@ -188,12 +270,12 @@ export function QuotaBrief({ win, loading, now }: { win: QuotaWindow | null; loa
 }
 
 function Line({ w, now }: { w: QuotaWindow; now?: number }) {
-  const reset = resetShort(w.resetsAt, now);
+  const reset = w.resetText ?? resetShort(w.resetsAt, now);
   return (
     <span className={`cz-acctq__line is-${w.severity}${w.value ? ' is-value' : ''}`}>
       <span className="cz-acctq__name" title={w.label}>{w.label}</span>
       <Bar percent={w.percent} label={`${w.group ? `${w.group} ` : ''}${w.label}已用`} />
-      <span className="cz-acctq__pct">{w.value ?? `${w.percent}%`}</span>
+      <span className="cz-acctq__pct" title={w.tip}>{w.value ?? `${w.percent}%`}</span>
       <span className="cz-acctq__reset" title={reset || undefined}>
         <span className="cz-acctq__dot"> · </span>
         {reset}
@@ -256,19 +338,31 @@ export function CodexQuotaView({ quota, now }: { quota: CodexQuota; now?: number
 }
 
 /**
- * CodeBuddy 账号的额度（管理面板 / 悬浮卡）：只有委派时观测到的值，底部注明「观测于 x 前」；
- * 还没观测到时说明没有额度查询接口。
+ * CodeBuddy 账号的额度（管理面板 / 悬浮卡），和其他账号同一套 QuotaLines：
+ * - 积分接口数据（credits）：每个积分类别一行「套餐 ━━━ 70% 12/31重置」，已用 / 剩余 / 折合金额在悬浮说明里；
+ * - 委派时观测到的各计费模型百分比（quota）接在积分行之后；
+ * - 底部一行「剩余 x 积分 ≈ ¥y · x 分钟前更新」；两者都没有时显示「暂无积分信息」。
  */
-export function CodeBuddyQuotaView({ quota, now }: { quota: readonly CodeBuddyQuotaObserved[] | undefined; now?: number }) {
-  const ws = codebuddyWindows(quota ?? [], now);
-  if (!ws.length) {
-    return <span className="cz-acctq__hint" title="CodeBuddy 没有查询额度的接口；委派任务运行后会显示观测到的已用比例">无额度接口 · 委派后显示观测值</span>;
-  }
-  const at = Math.max(...(quota ?? []).map((x) => x.at));
+export function CodeBuddyQuotaView({ quota, credits, now }: { quota: readonly CodeBuddyQuotaObserved[] | undefined; credits?: CodeBuddyCredits; now?: number }) {
+  const ws = [...creditWindows(credits, now), ...codebuddyWindows(quota ?? [], now)];
+  if (!ws.length && !credits) return <span className="cz-acctq__hint">暂无积分信息</span>;
+  const observedAt = Math.max(0, ...(quota ?? []).map((x) => x.at));
+  const at = credits?.at || observedAt;
   const ago = at > 0 ? formatRelativeTime(at, now) : null;
+  const agoText = ago ? (ago === '刚刚' ? '刚刚更新' : `${ago}更新`) : '';
+  const used = credits?.used ?? 0;
   const footer = (
-    <span className="cz-acctq__updated" title={`CodeBuddy 没有查询额度的接口，这是委派时从用量里观测到的值${at > 0 ? `（${formatAbsoluteTime(at)}）` : ''}`}>
-      {ago ? (ago === '刚刚' ? '刚刚观测' : `${ago}观测`) : '观测值'} · 无额度接口
+    <span
+      className="cz-acctq__updated"
+      title={[
+        credits &&
+          `${credits.planName ? `${credits.planName} · ` : ''}剩余 ${formatCredits(credits.credits)} 积分 ≈ ${cny(credits.credits)}${credits.total ? `；已用 ${formatCredits(used)} ≈ ${cny(used)}` : ''}（${PRICE_NOTE}）`,
+        credits && formatCreditsDelta(credits.today) && `今日 ${formatCreditsDelta(credits.today)}`,
+        at > 0 && `更新于 ${formatAbsoluteTime(at)}`,
+        observedAt > 0 && '模型百分比为委派时观测值',
+      ].filter(Boolean).join('；')}
+    >
+      {credits ? `剩余 ${formatCredits(credits.credits)} 积分 ≈ ${cny(credits.credits)}${agoText ? ` · ${agoText}` : ''}` : agoText || '观测值'}
     </span>
   );
   return <QuotaLines windows={ws} now={now} footer={footer} />;

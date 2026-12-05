@@ -59,7 +59,7 @@
   - 只能从 `usage_update` 帧的 `_meta.usage` 读取（OpenAI 形状，`prompt_tokens` 已含 cached），按 `_meta["codebuddy.ai/messageId"]` 去重。
   - 窗口取 `size`（如 960000）。
   - 点 id 为 `codebuddy:<sessionId>:<messageId>`。
-- **额度**：没有查询接口。`_meta.usage.quota {model, percent, reset_at}` 会被记作「最近一次观测」，只放内存，界面标明「无额度接口」。
+- **额度**：ACP 本身没有查询接口，但 WorkBuddy 积分接口 `POST https://www.workbuddy.cn/billing/meter/get-user-resource-summary` 可用（`server/src/checkin/client.ts` 的 `fetchWorkbuddyBalance`，解析 `TotalCredits` 与 `CreditGroups`；积分按 ¥0.05/积分折算，`CODEBUDDY_CNY_PER_CREDIT`）。签到服务缓存余额快照，账号列表请求时按账号 5 分钟节流后台刷新，账号条目 `credits` 字段携带，界面显示各积分类别进度条。`_meta.usage.quota {model, percent, reset_at}` 仍会被记作「最近一次观测」（只放内存，`quota` 字段），接在积分行之后。
 - **取消**：取消后立刻在同一会话上 prompt 会直接返回 `cancelled`，约 3 秒后才恢复。flavor 设了 `cancelSettleMs: 3000`，另外还有一次 close + load 重试兜底。
 - 测试：`server/src/codebuddy.test.ts`（单测）；`server/src/codebuddyLive.test.ts`（真机测试，需 `COSYEE_CODEBUDDY_LIVE=1`，在临时账号目录里复制本机登录后跑免费模型）。
 

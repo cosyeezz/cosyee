@@ -37,6 +37,13 @@ export interface PriceTable {
   models: ModelPrice[];
 }
 
+/**
+ * WorkBuddy / CodeBuddy 积分折合人民币：加购积分包 1000 积分 ¥50（/billing/pay/get-price，
+ * commodityCode TCACA_code_009，2026-12-04 实测 Price 5000 分）。CodeBuddy 按积分计费，不按 token 定价，
+ * 金额只作「按加购价折算」的参考。
+ */
+export const CODEBUDDY_CNY_PER_CREDIT = 0.05;
+
 /** inference_geo = us（仅美国境内推理）时所有价格乘这个倍率 */
 export const US_GEO_MULTIPLIER = 1.1;
 

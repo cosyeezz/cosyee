@@ -10,11 +10,14 @@ import {
   type WorkbuddyStatusData,
   fetchWorkbuddyBalance,
   fetchWorkbuddyClaim,
+  fetchWorkbuddyPackages,
+  type WorkbuddyPackage,
   fetchWorkbuddyStatus,
   normalizeWeekProgress,
   readCheckinCredential,
   type CheckinCredentialOk,
 } from './client.js';
+import { type EnrichedCreditGroup, enrichCreditGroups } from './credits.js';
 import {
   ACCOUNT_INTERVAL_MIN_MS,
   DAY_MS,
@@ -80,7 +83,34 @@ interface PersistedAccount {
   planName?: string;
   /** 按北京时间日期记录的当天首次/最后一次余额快照，仅保留最近 8 天 */
   balanceDays?: Record<string, { first: number; last: number }>;
+  /** 最近一次查到的按积分类别额度 */
+  creditGroups?: CreditGroup[];
+  /** 最近一次查到的有效积分包（精简字段）；用于推算重置 / 过期时间与当天切片额度 */
+  packages?: WorkbuddyPackage[];
 }
+
+export interface CreditGroup {
+  kind: string;
+  name: string;
+  total: number;
+  used: number;
+  remain: number;
+}
+
+/** 账号余额快照（给账号列表用） */
+export interface BalanceSnapshot {
+  credits: number;
+  /** 各积分类别 total>0 之和；无分组数据时缺省 */
+  total?: number;
+  used?: number;
+  at: number;
+  planName?: string;
+  today?: number;
+  yesterday?: number;
+  groups: EnrichedCreditGroup[];
+}
+
+const BALANCE_REFRESH_MIN_MS = 5 * 60_000;
 
 interface CheckinStoreData {
   version: 1;
@@ -201,7 +231,60 @@ function sanitizePersistedAccount(raw: unknown): PersistedAccount | null {
     }
     if (Object.keys(days).length > 0) out.balanceDays = days;
   }
+  if (Array.isArray(raw.creditGroups)) {
+    const groups: CreditGroup[] = [];
+    for (const g of raw.creditGroups.slice(0, 20)) {
+      if (!isPlainObj(g)) continue;
+      const total = finiteNumber(g.total);
+      const used = finiteNumber(g.used);
+      const remain = finiteNumber(g.remain);
+      if (total === null || used === null || remain === null || total < 0 || used < 0 || remain < 0) continue;
+      const kind = typeof g.kind === 'string' ? g.kind.slice(0, 40) : '';
+      const name = typeof g.name === 'string' ? g.name.slice(0, 40) : '';
+      if (!kind && !name) continue;
+      groups.push({ kind, name: name || kind, total, used, remain });
+    }
+    if (groups.length > 0) out.creditGroups = groups;
+  }
+  if (Array.isArray(raw.packages)) {
+    const pkgs = raw.packages.slice(0, 200).map(sanitizePackage).filter((p): p is WorkbuddyPackage => p !== null);
+    if (pkgs.length > 0) out.packages = pkgs;
+  }
   return out;
+}
+
+function sanitizePackage(raw: unknown): WorkbuddyPackage | null {
+  if (!isPlainObj(raw)) return null;
+  const code = typeof raw.code === 'string' ? raw.code.slice(0, 60) : '';
+  const total = finiteNumber(raw.total);
+  const remain = finiteNumber(raw.remain);
+  const used = finiteNumber(raw.used);
+  const capacityType = finiteNumber(raw.capacityType);
+  const status = finiteNumber(raw.status);
+  if (!code || total === null || remain === null || used === null || capacityType === null || status === null) return null;
+  const time = (v: unknown) => {
+    const n = finiteNumber(v);
+    return n !== null && n > 0 ? n : null;
+  };
+  const pkg: WorkbuddyPackage = {
+    src: raw.src === 'free' ? 'free' : 'paid',
+    code,
+    name: typeof raw.name === 'string' ? raw.name.slice(0, 40) : code,
+    capacityType,
+    status,
+    cycleStart: time(raw.cycleStart),
+    cycleEnd: time(raw.cycleEnd),
+    deductionEnd: time(raw.deductionEnd),
+    total,
+    remain,
+    used,
+  };
+  if (isPlainObj(raw.slice) && typeof raw.slice.day === 'string' && DATE_KEY_RE.test(raw.slice.day)) {
+    const st = finiteNumber(raw.slice.total);
+    const sr = finiteNumber(raw.slice.remain);
+    if (st !== null && sr !== null && st > 0 && sr >= 0) pkg.slice = { day: raw.slice.day, total: st, remain: sr };
+  }
+  return pkg;
 }
 
 function loadStore(file: string): CheckinStoreData {
@@ -249,6 +332,8 @@ export class CheckinService {
   /** 节流记录：每账号最近一次成功/发起状态查询的时刻与北京日期（仅放内存） */
   private readonly lastStatusAt = new Map<string, number>();
   private readonly lastStatusDate = new Map<string, string>();
+  /** 账号列表触发的余额刷新节流（内存）：每账号最近一次发起时刻 */
+  private readonly lastBalanceTry = new Map<string, number>();
 
   // ── 自动调度状态 ──
   private started = false;
@@ -388,18 +473,30 @@ export class CheckinService {
   /** 在账号锁内查询剩余积分并写入缓存；任何失败都只吞掉，不影响账号状态 */
   private async refreshBalance(id: string, cred: CheckinCredentialOk, signal?: AbortSignal): Promise<void> {
     try {
-      const r = await fetchWorkbuddyBalance(cred, {
-        fetch: this.fetchFn,
-        timeoutMs: this.requestTimeoutMs,
-        signal,
-      });
+      const reqOpts = { fetch: this.fetchFn, timeoutMs: this.requestTimeoutMs, signal };
+      const [r, pk] = await Promise.all([
+        fetchWorkbuddyBalance(cred, reqOpts),
+        // 包列表失败不影响余额：两个接口各自失败时保留对应旧数据
+        fetchWorkbuddyPackages(cred, { ...reqOpts, now: this.now() }).catch(() => null),
+      ]);
       if (this.disposed) return;
       const ts = this.now();
       const rec = this.ensureRecord(id);
+      if (pk && (pk.paid || pk.free)) {
+        const old = rec.packages ?? [];
+        const merged = [
+          ...(pk.paid ?? old.filter((p) => p.src === 'paid')),
+          ...(pk.free ?? old.filter((p) => p.src === 'free')),
+        ];
+        if (merged.length > 0) rec.packages = merged;
+        else delete rec.packages;
+      }
       rec.balance = r.balance;
       rec.balanceAt = ts;
       if (r.planName) rec.planName = r.planName;
       else delete rec.planName;
+      if (r.groups.length > 0) rec.creditGroups = r.groups;
+      else delete rec.creditGroups;
       const days = rec.balanceDays ?? {};
       const key = beijingDateKey(ts);
       const cur = days[key];
@@ -410,6 +507,66 @@ export class CheckinService {
       const why = e instanceof CheckinApiError ? e.message : '未知错误';
       console.warn(`[checkin] 查询额度失败（${id}）：${why}`);
     }
+  }
+
+  /** 只读：账号余额快照；从未查到余额返回 null */
+  getBalanceSnapshot(id: string): BalanceSnapshot | null {
+    const rec = this.data.accounts[id];
+    if (!rec || rec.balance === undefined || rec.balanceAt === undefined) return null;
+    const ts = this.now();
+    const today = balanceChange(rec.balanceDays, beijingDateKey(ts), beijingDateKey(ts - DAY_MS));
+    const yesterday = balanceChange(
+      rec.balanceDays,
+      beijingDateKey(ts - DAY_MS),
+      beijingDateKey(ts - 2 * DAY_MS),
+    );
+    const base = (rec.creditGroups ?? []).map((g) => ({ ...g }));
+    const real = base.filter((g) => g.total > 0);
+    const groups = enrichCreditGroups(base, rec.packages, ts);
+    return {
+      credits: round2(rec.balance),
+      ...(real.length > 0
+        ? {
+            total: round2(real.reduce((s, g) => s + g.total, 0)),
+            used: round2(real.reduce((s, g) => s + g.used, 0)),
+          }
+        : {}),
+      at: rec.balanceAt,
+      ...(rec.planName ? { planName: rec.planName } : {}),
+      ...(today !== undefined ? { today } : {}),
+      ...(yesterday !== undefined ? { yesterday } : {}),
+      groups,
+    };
+  }
+
+  /**
+   * 节流刷新单账号余额（账号列表请求时调用）：同一账号 5 分钟内不重复查，走账号锁；
+   * 失败只吞掉，不改签到状态、不触发签到。有更新时返回 true。
+   */
+  async refreshBalanceThrottled(id: string): Promise<boolean> {
+    if (this.disposed) return false;
+    const acc = this.findSource(id);
+    if (!acc) return false;
+    const ts = this.now();
+    const last = this.lastBalanceTry.get(id) ?? 0;
+    if (ts >= last && ts - last < BALANCE_REFRESH_MIN_MS) return false;
+    const recAt = this.data.accounts[id]?.balanceAt;
+    if (recAt !== undefined && ts >= recAt && ts - recAt < BALANCE_REFRESH_MIN_MS) return false;
+    this.lastBalanceTry.set(id, ts);
+    return this.withAccountLock(id, async () => {
+      try {
+        const cred = readCheckinCredential(acc.dir, this.now());
+        if (cred.kind !== 'ok') return false;
+        const before = this.data.accounts[id]?.balanceAt;
+        await this.refreshBalance(id, cred);
+        const after = this.data.accounts[id]?.balanceAt;
+        if (after === undefined || after === before) return false;
+        this.save();
+        return true;
+      } catch {
+        return false;
+      }
+    });
   }
 
   /** 把状态接口返回写入当天缓存 */

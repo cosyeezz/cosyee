@@ -136,16 +136,31 @@ function defaultWindowStart(kind: LedgerWindowKind, end: number, windowMs: numbe
   return end - WEEK_MS;
 }
 
+const BEIJING_OFFSET_MS = 8 * 3_600_000;
+const DAY_MS = 24 * 3_600_000;
+
+/** CodeBuddy 日额度缺 reset_at 时的兜底：快照所在北京日的下一个零点；其它快照返回 null */
+export function fallbackResetsAt(s: LedgerSnapshot): number | null {
+  if (s.backend !== 'codebuddy' || s.kind !== 'scoped' || !Number.isFinite(s.at)) return null;
+  return (Math.floor((s.at + BEIJING_OFFSET_MS) / DAY_MS) + 1) * DAY_MS - BEIJING_OFFSET_MS;
+}
+
 /**
  * 仅从快照切出窗口骨架（不含请求聚合）：
- * - 丢弃 resetsAt 为 null 的快照；
+ * - 丢弃 resetsAt 为 null 的快照；CodeBuddy 的按模型日额度例外：额度按北京时间每日零点重置，
+ *   缺 reset_at 时按快照所在北京日的下一个零点兜底（见 fallbackResetsAt）；
  * - 按 (backend, account, kind, group) 分组；
  * - 同组内 resetsAt 相差 ≤ 15 分钟聚为同一窗口，end 取该簇最新快照的 resetsAt。
  */
 export function sliceWindowShells(snapshots: readonly LedgerSnapshot[]): WindowShell[] {
   const groups = new Map<string, LedgerSnapshot[]>();
-  for (const s of snapshots) {
-    if (s.resetsAt === null || !Number.isFinite(s.resetsAt)) continue;
+  for (const orig of snapshots) {
+    let s = orig;
+    if (s.resetsAt === null || !Number.isFinite(s.resetsAt)) {
+      const fb = fallbackResetsAt(s);
+      if (fb === null) continue;
+      s = { ...s, resetsAt: fb };
+    }
     const key = `${s.backend}\0${s.account}\0${s.kind}\0${s.group ?? ''}`;
     let list = groups.get(key);
     if (!list) {

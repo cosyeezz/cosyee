@@ -411,7 +411,7 @@ export function CodeBuddyCardBody({ a, now }: { a: CodeBuddyAccountEntry; now: n
       plan={a.plan}
       active={a.active}
       status={a.active ? '新委派使用' : '可切换'}
-      quota={<CodeBuddyQuotaView quota={a.quota} now={now} />}
+      quota={<CodeBuddyQuotaView quota={a.quota} credits={a.credits} now={now} />}
       facts={facts}
     />
   );

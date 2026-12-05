@@ -5,6 +5,7 @@ import { createPortal } from 'react-dom';
 import { ApiError, api } from '../../core/api';
 import type { CheckinAccount, CheckinOverview } from '../../core/checkin/types';
 import { Icon } from '../icons/Icon';
+import { BalanceDelta, formatCredits } from './credits';
 import { MiniSwitch } from '../toolbox/MiniSwitch';
 import { inertLeaving, useAlwaysPresence } from '../twofa/motion';
 import './CheckinPanel.css';
@@ -76,22 +77,6 @@ function formatHHMM(ts: number): string {
   const hh = String(d.getHours()).padStart(2, '0');
   const mm = String(d.getMinutes()).padStart(2, '0');
   return `${hh}:${mm}`;
-}
-
-/** 额度数值：千分位，最多两位小数 */
-function formatCredits(n: number): string {
-  return n.toLocaleString('zh-CN', { maximumFractionDigits: 2 });
-}
-
-/** 额度变化：带符号（减号用 U+2212），无数据显示 — */
-function BalanceDelta({ value }: { value: number | null | undefined }) {
-  if (value === null || value === undefined || !Number.isFinite(value)) {
-    return <span className="cz-ck-delta is-none">—</span>;
-  }
-  const rounded = Math.round(value * 100) / 100;
-  const cls = rounded > 0 ? ' is-up' : rounded < 0 ? ' is-down' : '';
-  const text = rounded > 0 ? `+${formatCredits(rounded)}` : rounded < 0 ? `−${formatCredits(-rounded)}` : '±0';
-  return <span className={`cz-ck-delta cz-ck-num${cls}`}>{text}</span>;
 }
 
 function recalcTotals(accounts: CheckinAccount[]): { todayCredit: number; totalCredits: number } {

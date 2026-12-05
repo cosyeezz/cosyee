@@ -5,6 +5,7 @@ import type {
   LedgerWindowKind,
   LedgerWindowSummary,
 } from '@cosyee/shared';
+import { CODEBUDDY_CNY_PER_CREDIT } from '@cosyee/shared';
 import { formatUsd } from '../context/cost';
 import { formatTokens } from '../context/formatTokens';
 import { prettyModel } from '../flow/format';
@@ -125,6 +126,20 @@ export function formatKiroCredits(used?: number | null, limit?: number | null): 
   if (used == null || limit == null || limit <= 0) return null;
   return `${trimNum(used, 1)} / ${trimNum(limit, 1)} credits`;
 }
+
+/** CodeBuddy 积分：「1.25 积分」；< 0.01 显示「<0.01 积分」 */
+export function formatCodeBuddyCredits(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return '0 积分';
+  return `${n < 0.01 ? '<0.01' : trimNum(n, 2)} 积分`;
+}
+
+/** CodeBuddy 积分折合人民币：「≈ ¥0.06」；按加购价 ¥50 / 1000 积分折算 */
+export function formatCodeBuddyCny(n: number): string {
+  const v = (Number.isFinite(n) && n > 0 ? n : 0) * CODEBUDDY_CNY_PER_CREDIT;
+  return `≈ ¥${v < 0.01 && v > 0 ? '<0.01' : v.toFixed(2)}`;
+}
+
+export const CODEBUDDY_CNY_HINT = `按加购价 ¥50 / 1000 积分折算（¥${CODEBUDDY_CNY_PER_CREDIT} / 积分），不折算美元`;
 
 /** 模型显示名：复用 prettyModel，未知时显示「未知模型」 */
 export function formatModelName(model: string | null): string {

@@ -29,7 +29,7 @@ import { AccountManager, type AddDialogKind } from './AccountManager';
 import { AccountModeSwitch } from './AccountModeSwitch';
 import { AutoSwitchToggle } from './AutoSwitchToggle';
 import {
-  agyWindows, claudeWindows, codebuddyWindows, codexWindows, DshBalanceBrief, kiroWindow, nearestWindow, QuotaBrief, type KiroBalanceState, type QuotaState,
+  agyWindows, claudeWindows, codebuddyWindows, creditBriefWindow, codexWindows, DshBalanceBrief, kiroWindow, nearestWindow, QuotaBrief, type KiroBalanceState, type QuotaState,
 } from './AccountQuota';
 import {
   ActiveMark, agyTitle, Avatar, claudeKind, claudeUsable, isApiAccess, codebuddyTitle, codexPlan, codexTitle, dshTitle, entryTitle, piPlan, piTitle, IssueChip, kiroIssue, loginPending, msg, PlanChip, planChip, type ClaudeKind,
@@ -1091,7 +1091,7 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
                     <span className="cz-acct-pick-grp__tag">仅展示</span>
                   </div>
                   {usableCodeBuddy.map((a) => {
-                    const win = nearestWindow(codebuddyWindows(a.quota ?? [], now));
+                    const win = creditBriefWindow(a.credits) ?? nearestWindow(codebuddyWindows(a.quota ?? [], now));
                     return (
                       <DisplayRow
                         key={a.id}

@@ -12,7 +12,15 @@ import { IconButton, MeterBar, SegmentedControl } from '../kit';
 import { canAnimate } from '../motion/reduced';
 import { useDismiss } from '../sidebar/useDismiss';
 import { useFocusTrap } from '../sidebar/useFocusTrap';
-import { formatLedgerTokens, formatModelName, totalTokens, unpricedHint } from './format';
+import {
+  CODEBUDDY_CNY_HINT,
+  formatCodeBuddyCny,
+  formatCodeBuddyCredits,
+  formatLedgerTokens,
+  formatModelName,
+  totalTokens,
+  unpricedHint,
+} from './format';
 import { LedgerPanel } from './LedgerPanel';
 import {
   accountKey,
@@ -552,7 +560,14 @@ function UsageDetail({
         <Stat
           label="请求"
           value={formatCount(t.requests)}
-          note={t.credits ? `${Math.round(t.credits * 100) / 100} credits` : null}
+          note={
+            t.credits
+              ? node.backend === 'codebuddy'
+                ? `${formatCodeBuddyCredits(t.credits)} ${formatCodeBuddyCny(t.credits)}`
+                : `${Math.round(t.credits * 100) / 100} credits`
+              : null
+          }
+          title={t.credits && node.backend === 'codebuddy' ? `CodeBuddy 按积分计费（${CODEBUDDY_CNY_HINT}）` : undefined}
         />
         <Stat
           label="Token"

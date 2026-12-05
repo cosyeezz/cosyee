@@ -1304,6 +1304,39 @@ export interface CodeBuddyAccountEntry {
    * 还没观测到为空数组。
    */
   quota?: CodeBuddyQuotaObserved[];
+  /** WorkBuddy 积分余额快照（来自积分接口，节流刷新）；还没查到为空 */
+  credits?: CodeBuddyCredits;
+}
+
+/** WorkBuddy 积分余额快照 */
+export interface CodeBuddyCredits {
+  /** 剩余积分合计 */
+  credits: number;
+  /** 各积分类别（total>0）额度之和；接口没给分组时缺省 */
+  total?: number;
+  used?: number;
+  /** 查询时间（毫秒时间戳） */
+  at: number;
+  planName?: string;
+  /** 北京时间今日 / 昨日积分变化（负数为消耗） */
+  today?: number;
+  yesterday?: number;
+  groups: CodeBuddyCreditGroup[];
+}
+
+/** 积分类别（套餐基础 / 套餐赠送 / 购买 / 平台奖励 ...） */
+export interface CodeBuddyCreditGroup {
+  kind: string;
+  name: string;
+  total: number;
+  used: number;
+  remain: number;
+  /** 下次重置时间（毫秒时间戳）：套餐周期 / 月度包 / 今日切片 */
+  resetsAt?: number;
+  /** 最早过期时间（毫秒时间戳）：奖励 / 购买积分 */
+  expiresAt?: number;
+  /** 最早过期的那个包里剩余的积分 */
+  expiringCredits?: number;
 }
 
 /** 委派时观测到的某个计费模型额度 */

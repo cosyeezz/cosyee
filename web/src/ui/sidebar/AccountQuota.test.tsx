@@ -1,0 +1,81 @@
+// @vitest-environment jsdom
+import { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import { describe, expect, it } from 'vitest';
+import type { CodeBuddyCredits } from '@cosyee/shared';
+import { CodeBuddyQuotaView, creditBriefWindow, creditWindows } from './AccountQuota';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+function renderText(el: React.ReactElement): string {
+  const host = document.createElement('div');
+  const root = createRoot(host);
+  act(() => root.render(el));
+  const text = host.textContent ?? '';
+  act(() => root.unmount());
+  return text;
+}
+
+const credits: CodeBuddyCredits = {
+  credits: 5226.09,
+  total: 7117,
+  used: 1890.91,
+  at: Date.now(),
+  today: -12.3,
+  groups: [
+    { kind: 'plan_base', name: '套餐基础积分', total: 500, used: 340.31, remain: 159.69 },
+    { kind: 'plan_bonus', name: '套餐赠送积分', total: 0, used: 0, remain: 0 },
+    { kind: 'benefit', name: '平台奖励积分', total: 6617, used: 1550.6, remain: 5066.4 },
+  ],
+};
+
+describe('CodeBuddy 积分额度', () => {
+  it('creditWindows 去掉 total=0 的组，类别用短名、右侧是百分比', () => {
+    const ws = creditWindows(credits);
+    expect(ws.map((w) => w.label)).toEqual(['套餐', '奖励']);
+    expect(ws[0]!.percent).toBe(68);
+    expect(ws[0]!.value).toBeUndefined();
+    expect(ws[0]!.tip).toContain('340.31 / 500 ≈ ¥17.02');
+  });
+
+  it('creditBriefWindow 是积分总进度；无总量时为 null', () => {
+    expect(creditBriefWindow(credits)).toMatchObject({ label: '积分', percent: 27 });
+    expect(creditBriefWindow({ ...credits, total: undefined, used: undefined })).toBeNull();
+    expect(creditBriefWindow(undefined)).toBeNull();
+  });
+
+  it('CodeBuddyQuotaView 显示进度行、剩余与金额；两者都没有时显示暂无积分信息', () => {
+    const t = renderText(<CodeBuddyQuotaView quota={[]} credits={credits} />);
+    expect(t).toContain('套餐');
+    expect(t).toContain('剩余 5,226.09 积分 ≈ ¥261.30');
+    expect(renderText(<CodeBuddyQuotaView quota={undefined} />)).toBe('暂无积分信息');
+  });
+
+  const NOW = new Date(2026, 11, 5, 10, 0, 0).getTime();
+  const DAYMS = 86_400_000;
+  const timed: CodeBuddyCredits = {
+    ...credits,
+    groups: [
+      { kind: 'plan_base', name: '套餐基础积分', total: 500, used: 340.31, remain: 159.69, resetsAt: NOW + 26 * DAYMS },
+      { kind: 'benefit', name: '平台奖励积分', total: 200, used: 60, remain: 140, expiresAt: NOW + 3 * DAYMS, expiringCredits: 100 },
+      { kind: 'slice:TCACA_code_008', name: '今日切片额度', total: 50, used: 37.5, remain: 12.5, resetsAt: NOW + 14 * 3_600_000 },
+    ],
+  };
+
+  it('重置 / 过期 / 今日切片：切片排最前并叫「今日」，奖励组显示「x天后过期」，远期重置显示日期', () => {
+    const ws = creditWindows(timed, NOW);
+    expect(ws.map((w) => w.label)).toEqual(['今日', '套餐', '奖励']);
+    expect(ws[0]!.resetsAt).toBe(NOW + 14 * 3_600_000);
+    expect(ws[1]!.resetText).toBe('12/31重置');
+    expect(ws[2]!.resetText).toBe('3天后过期');
+    expect(ws[2]!.tip).toContain('作废 100 积分');
+    const t = renderText(<CodeBuddyQuotaView quota={[]} credits={timed} now={NOW} />);
+    expect(t).toContain('3天后过期');
+    expect(t).toContain('今日');
+  });
+
+  it('弹层一行有今日切片时优先显示切片，否则保持总进度', () => {
+    expect(creditBriefWindow(timed)).toMatchObject({ label: '今日', percent: 75 });
+    expect(creditBriefWindow({ ...timed, groups: timed.groups.slice(0, 2) })).toMatchObject({ label: '积分', percent: 27 });
+  });
+});
