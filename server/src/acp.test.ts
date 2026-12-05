@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { setBrowserCallerReleaser } from './browser/caller.js';
 import { AcpPool, type AcpPoolOptions, type AcpRunOptions, AgyBackend } from './delegate/acp.js';
 import { AGY_NOT_LOGGED_IN } from './delegate/agy.js';
 import {
@@ -833,6 +834,34 @@ describe('sweep 回收、hold 与 prewarm', () => {
 });
 
 describe('多账号分桶、模型缓存、hold、移除与默认模型回退', () => {
+  it('进程环境注入进程级 COSYEE_BROWSER_CALLER；processFor 带出同一个值；进程退出时释放', async () => {
+    const released: string[] = [];
+    setBrowserCallerReleaser((c) => void released.push(c));
+    try {
+      const { pool, spawn } = h();
+      const r = await pool.run(runOpts());
+      const env = spawn.mock.calls[0]![2].env;
+      expect(env.COSYEE_BROWSER_CALLER).toMatch(/^p[0-9a-f]{10}$/);
+      expect(pool.processFor(r.sessionId)?.browserCaller).toBe(env.COSYEE_BROWSER_CALLER);
+      expect(released).toEqual([]);
+      pool.stopAll();
+      expect(released).toEqual([env.COSYEE_BROWSER_CALLER]);
+    } finally {
+      setBrowserCallerReleaser(null);
+    }
+  });
+
+  it('不同进程的进程级 caller 互不相同', async () => {
+    const accA = { id: 'default', dir: null };
+    const accB = { id: 'acc22222', dir: 'X:/agy-root/acc22222', label: '工作' };
+    const { pool, spawn } = h();
+    await pool.run(runOpts({ account: accA }));
+    await pool.run(runOpts({ account: accB }));
+    const callers = spawn.mock.calls.map((c: any) => c[2].env.COSYEE_BROWSER_CALLER);
+    expect(callers).toHaveLength(2);
+    expect(callers[0]).not.toBe(callers[1]);
+  });
+
   it('两账号分桶与 env/args 隔离、模型缓存按账号分开', async () => {
     const accA = { id: 'default', dir: null };
     const accB = { id: 'acc22222', dir: 'X:/agy-root/acc22222', label: '工作' };

@@ -6,6 +6,7 @@ import path from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ensureCodexHome } from './accounts/codex-env.js';
+import { setBrowserCallerReleaser } from './browser/caller.js';
 import { BackendError } from './delegate/backend.js';
 import { CodexBackend, DELEGATE_FEATURE_ARGS, DELEGATE_ROLE_INSTRUCTIONS, type CodexAccountRef, type CodexAccountSource, CodexPool, type CodexPoolOptions, type CodexRunOptions } from './delegate/codexAppServer.js';
 import { codexDefaultAccountHome } from './paths.js';
@@ -183,7 +184,9 @@ describe('CodexPool 基本流程', () => {
       'model_auto_compact_token_limit=190000',
       'model_auto_compact_token_limit_scope="total"',
     ];
-    expect(children[0]!.args).toEqual(['-c', 'cli_auth_credentials_store="file"', ...overrides.flatMap((v) => ['-c', v]), 'app-server', '--listen', 'stdio://']);
+    const caller = children[0]!.args.find((a) => a.startsWith('shell_environment_policy.set.COSYEE_BROWSER_CALLER='))!;
+    expect(caller).toMatch(/^shell_environment_policy\.set\.COSYEE_BROWSER_CALLER="p[0-9a-f]{10}"$/);
+    expect(children[0]!.args).toEqual(['-c', 'cli_auth_credentials_store="file"', ...overrides.flatMap((v) => ['-c', v]), '-c', caller, 'app-server', '--listen', 'stdio://']);
   });
 
   it('同步的 MCP 作为线程级 config 覆盖传给 thread/start 与 thread/resume；没有时不带 config', async () => {
@@ -204,6 +207,41 @@ describe('CodexPool 基本流程', () => {
     await pool.run(runOpts());
     const starts = children.flatMap((c) => c.msgs.filter((m) => m.method === 'thread/start'));
     expect(starts.at(-1)!.params).not.toHaveProperty('config');
+  });
+
+  it('浏览器调用方：进程级 -c 默认值；有 taskId 时线程级 config 按任务覆盖（与 MCP 合并）；进程退出释放进程级 caller', async () => {
+    const released: string[] = [];
+    setBrowserCallerReleaser((c) => void released.push(c));
+    try {
+      const { pool, children } = h();
+      const mcpServers: SyncedMcp[] = [{ name: 'web', type: 'http', url: 'https://x/mcp', headers: {} }];
+      const r = await pool.run(runOpts({ taskId: 'job-1', mcpServers }));
+      const key = 'shell_environment_policy.set.COSYEE_BROWSER_CALLER';
+      expect(children[0]!.msgs.find((m) => m.method === 'thread/start')!.params.config).toEqual({
+        'mcp_servers.web': { url: 'https://x/mcp' },
+        [key]: 'job-1',
+      });
+      pool.stopAll();
+      await pool.run(runOpts({ sessionId: r.sessionId, taskId: 'job-1' }));
+      expect(children.at(-1)!.msgs.find((m) => m.method === 'thread/resume')!.params.config).toEqual({ [key]: 'job-1' });
+      // 没有 taskId：不带线程级 config，只剩进程级默认值
+      await pool.run(runOpts());
+      const starts = children.flatMap((c) => c.msgs.filter((m) => m.method === 'thread/start'));
+      expect(starts.at(-1)!.params).not.toHaveProperty('config');
+      // 进程退出（stopAll）时释放进程级 caller
+      const procCaller = /="(p[0-9a-f]{10})"$/.exec(children[0]!.args.find((a) => a.includes('COSYEE_BROWSER_CALLER'))!)![1];
+      expect(released).toContain(procCaller);
+    } finally {
+      setBrowserCallerReleaser(null);
+    }
+  });
+
+  it('processFor 带出进程级 browserCaller，与 -c 参数一致', async () => {
+    const { pool, children } = h();
+    const r = await pool.run(runOpts());
+    const info = pool.processFor(r.sessionId);
+    expect(children[0]!.args.some((a) => a.endsWith(`="${info?.browserCaller}"`))).toBe(true);
+    expect(info?.browserCaller).toMatch(/^p[0-9a-f]{10}$/);
   });
 
   it('可写：每轮 danger-full-access（无人值守，写工作区外也不失败）；线程本身以只读打开，免得 Codex 把目录写进信任列表', async () => {

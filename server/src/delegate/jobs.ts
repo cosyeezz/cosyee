@@ -61,7 +61,7 @@ import { accountCandidates, modelForAccount, type RouteDeps } from './routes.js'
 import type { MentionedSkill } from '../skillMention.js';
 import { mcpServersFor, readMainMcpServers, type SyncedMcp } from './mcpSync.js';
 import { injectSkills, missingMcp, resolveDelegateSkills, syncedMcpNames } from './skillInject.js';
-import { releaseBrowserCaller } from '../browser/caller.js';
+import { releaseBrowserCaller, releaseBrowserCallerId } from '../browser/caller.js';
 import { HELLO_FULL_SKILL } from '../hello/skill.js';
 import { readGlobalInjection } from '../hello/global.js';
 import { delegatePromptEvent } from '../systemPrompt/delegate.js';
@@ -3334,6 +3334,7 @@ export class DelegateJobs {
       }
     }
           releaseBrowserCaller(job.conversationId); // 关掉这个委派开的浏览器标签页和会话
+          this.releaseProcessBrowserCaller(gen); // ACP / Codex：本任务独占所在进程时，连进程级 caller 一起关
     if (this.closing) {
       this.stopJob(job, 'abort', true);
       return;
@@ -3418,6 +3419,18 @@ export class DelegateJobs {
     const agent = job.agent.name;
     const listProcs = this.o.listProcesses ?? listProcesses;
     const listDesc = this.o.listDescendants;
+  /** 池化后端（ACP / Codex）的进程级浏览器 caller：仅当本任务独占该进程（没有其他活跃会话）才释放，别关掉同进程别的任务在用的标签页 */
+  private releaseProcessBrowserCaller(gen: Gen): void {
+    try {
+      const runner = gen.activeRunner;
+      if (!runner?.processFor || !gen.activeBackendSessionId) return;
+      const info = runner.processFor(gen.activeBackendSessionId, gen.activeAccountId || undefined);
+      if (!info?.browserCaller) return;
+      const isExclusive = info.exclusive !== undefined ? info.exclusive : info.activeSessions <= 1;
+      if (isExclusive) releaseBrowserCallerId(info.browserCaller);
+    } catch { /* 清理尽力而为 */ }
+  }
+
     const delayMs = this.orphanCheckDelayMs;
     void (async () => {
       let before: ProcessInfo[];

@@ -12,6 +12,7 @@ import { redactSecrets } from './jsonRpc.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
 import { type UsageAdapter, safePush } from './usage/index.js';
 import { acpMcpServers } from './mcpSync.js';
+import { BROWSER_CALLER_ENV, newProcessCaller, releaseBrowserCallerId } from '../browser/caller.js';
 
 export interface AcpAccountRef {
   id: string;
@@ -441,6 +442,8 @@ class AcpProc {
   private deathError: Error | null = null;
   /** initialize 声明的 MCP 传输能力（stdio 恒支持） */
   mcpCaps = { http: false, sse: false };
+  /** 进程级浏览器调用方标识（注入进程环境 COSYEE_BROWSER_CALLER；进程退出时释放） */
+  readonly browserCaller = newProcessCaller();
   private exited = false;
   private nextId = 1;
   private readonly pending = new Map<number, Pending>();
@@ -467,7 +470,7 @@ class AcpProc {
     try {
       this.proc = ctx.spawn(spec.command, spec.args, {
         cwd,
-        env: flavor.spawnEnv ? flavor.spawnEnv(account, variant) : process.env,
+        env: { ...(flavor.spawnEnv ? flavor.spawnEnv(account, variant) : process.env), [BROWSER_CALLER_ENV]: this.browserCaller },
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
         windowsVerbatimArguments: spec.verbatim,
@@ -706,6 +709,7 @@ class AcpProc {
     this.unexpectedExit = !!opts.unexpected;
     this.deathError = err;
     this.ctx.onGone(this);
+    releaseBrowserCallerId(this.browserCaller); // 进程没了，它开的浏览器标签页和会话一并关掉
     for (const [, p] of this.pending) {
       if (p.timer) clearTimeout(p.timer);
       p.reject(err);
@@ -1711,7 +1715,7 @@ export class AcpPool {
   }
 
   /** 查询指定会话所在常驻进程的 PID、活跃会话数与是否独占该进程（不含本会话外的其他活跃会话） */
-  processFor(sessionId: string, accountId?: string): { pid: number; activeSessions: number; exclusive: boolean } | null {
+  processFor(sessionId: string, accountId?: string): { pid: number; activeSessions: number; exclusive: boolean; browserCaller?: string } | null {
     if (!sessionId) return null;
     for (const bucket of this.buckets.values()) {
       if (accountId !== undefined && bucket.accountId !== accountId) continue;
@@ -1729,6 +1733,7 @@ export class AcpPool {
         const otherSlots = Math.max(0, proc.slots - thisBusy);
         return {
           pid: proc.pid,
+          browserCaller: proc.browserCaller,
           activeSessions: Math.max(totalBusy, proc.slots),
           exclusive: otherBusy === 0 && otherSlots === 0,
         };
@@ -2015,7 +2020,7 @@ export class AcpBackend implements DelegateBackend {
     this.pool.forgetSession(accountId, sessionId);
   }
 
-  processFor(sessionId: string, accountId?: string): { pid: number; activeSessions: number; exclusive: boolean } | null {
+  processFor(sessionId: string, accountId?: string): { pid: number; activeSessions: number; exclusive: boolean; browserCaller?: string } | null {
     return this.pool.processFor(sessionId, accountId);
   }
 }

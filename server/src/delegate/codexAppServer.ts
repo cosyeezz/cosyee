@@ -4,6 +4,7 @@
 import { type ChildProcess, spawn as nodeSpawn } from 'node:child_process';
 import path from 'node:path';
 import { EMPTY_DELEGATE_TUNING, tunedDenyList, type DelegateModelList, type DelegateTuning, type SubagentAvailability } from '@cosyee/shared';
+import { BROWSER_CALLER_ENV, browserCallerOf, newProcessCaller, releaseBrowserCallerId } from '../browser/caller.js';
 import { codexAccountArgs, codexAccountEnv, ensureCodexHome } from '../accounts/codex-env.js';
 import { DEFAULT_ID } from '../accounts/index.js';
 import { killTree, killTreeSync, spawnSpec } from '../claude/bin.js';
@@ -216,6 +217,22 @@ function mcpConfigParam(o: CodexRunOptions): { config?: Record<string, unknown> 
   return config ? { config } : {};
 }
 
+/** 进程级默认调用方：写进 shell_environment_policy.set，线程没有单独指定时 codex 的 shell 命令用它 */
+export function codexBrowserCallerArgs(caller: string): string[] {
+  return ['-c', `shell_environment_policy.set.${BROWSER_CALLER_ENV}="${caller}"`];
+}
+
+/** 线程级调用方（每个委派任务一个）：优先于进程级值；实测 thread/start 与 thread/resume 的 config 都生效 */
+export function browserCallerConfigParam(o: { taskId?: string }): { config?: Record<string, unknown> } {
+  return o.taskId ? { config: { [`shell_environment_policy.set.${BROWSER_CALLER_ENV}`]: browserCallerOf(o.taskId) } } : {};
+}
+
+/** 合并线程级 config：MCP 与浏览器调用方各自一份 */
+function threadConfigParam(o: CodexRunOptions): { config?: Record<string, unknown> } {
+  const config = { ...(mcpConfigParam(o).config ?? {}), ...(browserCallerConfigParam(o).config ?? {}) };
+  return Object.keys(config).length > 0 ? { config } : {};
+}
+
 // ───────────── 进程 ─────────────
 
 /**
@@ -277,6 +294,8 @@ export class CodexProc {
   lastActivity: number;
   emptySince: number | null;
   slots = 0;
+  /** 进程级浏览器调用方标识：codex 的 shell 只继承 shell_environment_policy，进程环境变量到不了，所以用 -c 传；进程退出时释放 */
+  readonly browserCaller = newProcessCaller();
   initialized = false;
   ready!: Promise<void>;
   draining = false;
@@ -313,7 +332,7 @@ export class CodexProc {
         ensureCodexHome(account.dir);
       } catch { /* spawn 之后由 codex 自己报错 */ }
     }
-    const spec = spawnSpec(info.execPath, [...codexAccountArgs(account.dir), ...codexDelegateFeatureArgs(getDelegateTuning()), 'app-server', '--listen', 'stdio://']);
+    const spec = spawnSpec(info.execPath, [...codexAccountArgs(account.dir), ...codexDelegateFeatureArgs(getDelegateTuning()), ...codexBrowserCallerArgs(this.browserCaller), 'app-server', '--listen', 'stdio://']);
     try {
       this.proc = ctx.spawn(spec.command, spec.args, {
         cwd,
@@ -473,6 +492,7 @@ export class CodexProc {
     this.unexpectedExit = !!opts.unexpected;
     this.deathError = err;
     this.ctx.onGone(this);
+    releaseBrowserCallerId(this.browserCaller);
     this.conn.failAll(err);
     this.goneErr = err;
     this.resolveGone(err);
@@ -1037,7 +1057,7 @@ export class CodexPool {
           sandbox: OPEN_SANDBOX,
           ...(choice.model ? { model: choice.model } : {}),
           developerInstructions: o.developerInstructions ?? delegateInstructions(o.systemPrompt),
-          ...mcpConfigParam(o),
+          ...threadConfigParam(o),
         }, this.sessionTimeoutMs),
       );
     } catch (e) {
@@ -1068,7 +1088,7 @@ export class CodexPool {
             approvalPolicy: 'never',
             sandbox: OPEN_SANDBOX,
             ...(choice.model ? { model: choice.model } : {}),
-            ...mcpConfigParam(o),
+            ...threadConfigParam(o),
           },
           this.sessionTimeoutMs,
         ),
@@ -1403,7 +1423,7 @@ export class CodexPool {
   }
 
   /** 查询指定线程所在常驻进程的 PID、活跃会话数与是否独占该进程 */
-  processFor(sessionId: string, accountId?: string): { pid: number; activeSessions: number; exclusive: boolean } | null {
+  processFor(sessionId: string, accountId?: string): { pid: number; activeSessions: number; exclusive: boolean; browserCaller?: string } | null {
     if (!sessionId) return null;
     for (const bucket of this.buckets.values()) {
       if (accountId !== undefined && bucket.accountId !== accountId) continue;
@@ -1421,6 +1441,7 @@ export class CodexPool {
         const otherSlots = Math.max(0, proc.slots - thisBusy);
         return {
           pid: proc.pid,
+          browserCaller: proc.browserCaller,
           activeSessions: Math.max(totalBusy, proc.slots),
           exclusive: otherBusy === 0 && otherSlots === 0,
         };
@@ -1628,7 +1649,7 @@ export class CodexBackend implements DelegateBackend {
     this.pool.forgetSession(accountId, sessionId);
   }
 
-  processFor(sessionId: string, accountId?: string): { pid: number; activeSessions: number; exclusive: boolean } | null {
+  processFor(sessionId: string, accountId?: string): { pid: number; activeSessions: number; exclusive: boolean; browserCaller?: string } | null {
     return this.pool.processFor(sessionId, accountId);
   }
 }

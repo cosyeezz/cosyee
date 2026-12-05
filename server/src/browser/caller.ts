@@ -17,6 +17,11 @@ export function browserCallerEnv(taskId: string | undefined): Record<string, str
   return taskId ? { [BROWSER_CALLER_ENV]: browserCallerOf(taskId) } : {};
 }
 
+/** 后端常驻进程（ACP / Codex）的进程级调用方标识：`p` + 10 位十六进制，满足 [A-Za-z0-9_-] 且 ≤24 字符 */
+export function newProcessCaller(): string {
+  return `p${crypto.randomBytes(5).toString('hex')}`;
+}
+
 let releaser: ((caller: string) => void | Promise<void>) | null = null;
 
 /** server 启动时接上浏览器管理器；委派任务一轮运行结束时据此关掉该调用方的标签页和会话 */
@@ -29,5 +34,13 @@ export function releaseBrowserCaller(taskId: string | undefined): void {
   if (!taskId || !releaser) return;
   try {
     void Promise.resolve(releaser(browserCallerOf(taskId))).catch(() => { /* 清理失败：空闲 1 小时后自己退出 */ });
+  } catch { /* ignore */ }
+}
+
+/** 释放一个已经是调用方标识的会话（进程级 caller：不再做 taskId 清洗；永不抛错） */
+export function releaseBrowserCallerId(caller: string | undefined): void {
+  if (!caller || !releaser) return;
+  try {
+    void Promise.resolve(releaser(caller)).catch(() => { /* 清理失败：空闲 1 小时后自己退出 */ });
   } catch { /* ignore */ }
 }

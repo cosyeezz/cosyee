@@ -1,3 +1,4 @@
+import { setBrowserCallerReleaser } from '../browser/caller.js';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -696,6 +697,38 @@ describe('DelegateJobs 监控埋点与孤儿检测', () => {
     expect(onOrphans).not.toHaveBeenCalled();
   });
 
+  it('浏览器进程级 caller：委派结束时仅当独占所在后端进程才释放；非独占 / 没有 caller 不释放', async () => {
+    const released: string[] = [];
+    setBrowserCallerReleaser((c) => void released.push(c));
+    try {
+      const jobs = mkJobs({});
+      const runOnce = async (info: { pid: number; activeSessions: number; exclusive: boolean; browserCaller?: string }, tu: string) => {
+        const backend = makeBackend(
+          async (o) => {
+            o.onSession?.('acp-bc', 'default');
+            return { stopReason: 'end_turn', response: 'done', sessionId: 'acp-bc', toolCalls: 0 };
+          },
+          { processFor: () => info },
+        );
+        await jobs.callTool(
+          'delegate',
+          { agent: 'research', description: tu, prompt: tu, run_in_background: false },
+          makeCtx(backend),
+          tu,
+          new AbortController().signal,
+        );
+      };
+      await runOnce({ pid: 1, activeSessions: 2, exclusive: false, browserCaller: 'pshared0001' }, 'tu-bc-shared');
+      expect(released).not.toContain('pshared0001');
+      await runOnce({ pid: 1, activeSessions: 1, exclusive: true }, 'tu-bc-none');
+      expect(released.filter((c) => c.startsWith('p'))).toEqual([]);
+      await runOnce({ pid: 1, activeSessions: 1, exclusive: true, browserCaller: 'pexcl00001' }, 'tu-bc-excl');
+      expect(released).toContain('pexcl00001');
+    } finally {
+      setBrowserCallerReleaser(null);
+    }
+  });
+
   it('长上下文与长耗时：超阈值各报一次且只报一次，按单次输入侧上下文计算，且 JobRecord 带峰值', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(now);
@@ -945,7 +978,7 @@ describe('AcpPool.processFor', () => {
       const sid1 = await s1Ready;
       await new Promise((r) => setTimeout(r, 10));
       // 独占一个会话
-      expect(pool.processFor(sid1, 'default')).toEqual({ pid: 4321, activeSessions: 1, exclusive: true });
+      expect(pool.processFor(sid1, 'default')).toMatchObject({ pid: 4321, activeSessions: 1, exclusive: true });
 
       // 同一进程再跑第二个会话 → 不再独占
       const s2Ready = new Promise<string>((r) => {
@@ -959,18 +992,18 @@ describe('AcpPool.processFor', () => {
       });
       const sid2 = await s2Ready;
       await new Promise((r) => setTimeout(r, 10));
-      expect(pool.processFor(sid1, 'default')).toEqual({ pid: 4321, activeSessions: 2, exclusive: false });
-      expect(pool.processFor(sid2, 'default')).toEqual({ pid: 4321, activeSessions: 2, exclusive: false });
+      expect(pool.processFor(sid1, 'default')).toMatchObject({ pid: 4321, activeSessions: 2, exclusive: false });
+      expect(pool.processFor(sid2, 'default')).toMatchObject({ pid: 4321, activeSessions: 2, exclusive: false });
 
       // 结束 sid2 → sid1 恢复独占
       promptResolvers.get(sid2)?.();
       await new Promise((r) => setTimeout(r, 20));
-      expect(pool.processFor(sid1, 'default')).toEqual({ pid: 4321, activeSessions: 1, exclusive: true });
+      expect(pool.processFor(sid1, 'default')).toMatchObject({ pid: 4321, activeSessions: 1, exclusive: true });
 
       // 结束 sid1 → 两个都不再 busy，但会话仍在池里，exclusive 仍为 true（activeSessions = 0）
       promptResolvers.get(sid1)?.();
       await new Promise((r) => setTimeout(r, 20));
-      expect(pool.processFor(sid1, 'default')).toEqual({ pid: 4321, activeSessions: 0, exclusive: true });
+      expect(pool.processFor(sid1, 'default')).toMatchObject({ pid: 4321, activeSessions: 0, exclusive: true });
     } finally {
       pool.dispose();
     }

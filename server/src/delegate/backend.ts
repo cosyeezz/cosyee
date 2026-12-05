@@ -119,5 +119,5 @@ export interface DelegateBackend {
   /** 让进程池 / 后端忘记某账号上某会话的内存缓存（会话迁移到该账号后调用，避免命中旧缓存） */
   forgetSession?(accountId: string, sessionId: string): void;
   /** 池化后端查询某会话所在常驻进程的 PID、活跃会话数与是否独占该进程（孤儿进程检测用） */
-  processFor?(sessionId: string, accountId?: string): { pid: number; activeSessions: number; exclusive?: boolean } | null;
+  processFor?(sessionId: string, accountId?: string): { pid: number; activeSessions: number; exclusive?: boolean; browserCaller?: string } | null;
 }
