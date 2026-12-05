@@ -8,6 +8,7 @@ import {
 } from '@cosyee/shared';
 import type { SpeechUsageView, TranslationMap } from '@cosyee/shared';
 import { api, isTransientDisconnectError, socket } from '../core/api';
+import { getHistory } from '../core/historyCache';
 import { SystemPromptCapsule } from '../ui/flow/systemPrompt/SystemPrompt';
 import { clearActivitySummary, keepActivitySummaryFor, setActivitySummary, useActivitySummary } from '../core/activitySummary';
 import { scheduleIdle } from '../core/idle';
@@ -1028,6 +1029,8 @@ export function MainApp() {
     const hit = found ?? allSessions.find((s) => s.id === id) ?? pins.find((s) => s.id === id);
     const dir = hit?.cwd ?? dirHint ?? cwd;
     if (!dir) return;
+    // 本地没有这个会话的历史缓存：点击当下就发首页请求，不等渲染提交 + useSessionStream 的 effect（useSessionStream 首次读取时复用）
+    if (id !== selIdRef.current && !getHistory(dir, id)) api.prefetchHistory(id, dir);
     setSel({ id, cwd: dir, fresh: false });
     setOpenSub(null);
     // 每个会话各自的配置：本页记着的 > 服务端记下的（刷新页面后也在）> 会话记录里最后用的模型 + 全局默认
