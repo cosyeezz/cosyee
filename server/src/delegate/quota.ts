@@ -78,7 +78,14 @@ export function claudeModelFamily(model: string | null | undefined): string | nu
 export function routePool(backend: string, model: string | null | undefined): string | null {
   if (backend === 'agy') return agyModelPool(model);
   if (backend === 'claude') return claudeModelFamily(model);
+  if (backend === 'codebuddy') return codebuddyModelPool(model);
   return null;
+}
+
+/** CodeBuddy 按模型独立的额度池：池名 = 模型 id（小写）；没有模型为 null */
+export function codebuddyModelPool(model: string | null | undefined): string | null {
+  const m = (model ?? '').trim().toLowerCase();
+  return m && !m.startsWith('<') ? m : null;
 }
 
 /** 剩余时长：「4h32m」「12m」「2d3h」；不到 1 分钟按 1 分钟 */
@@ -99,7 +106,7 @@ const POOL_LABEL: Record<string, string> = {
 };
 
 function blockReason(e: QuotaEntry, now: number): string {
-  const what = e.pool === WHOLE_ACCOUNT ? '' : (POOL_LABEL[`${e.backend}:${e.pool}`] ?? '');
+  const what = e.pool === WHOLE_ACCOUNT ? '' : (POOL_LABEL[`${e.backend}:${e.pool}`] ?? (e.backend === 'codebuddy' ? `${e.pool} 模型` : ''));
   const when = e.resetsAt !== null ? `，约 ${formatResetIn(e.resetsAt - now)} 后重置` : '，重置时间未知，稍后再试';
   return `${what}额度已用完${when}`;
 }
@@ -547,6 +554,28 @@ export function parseResetsClock(text: string, now: number): number | null {
   return null;
 }
 
+/**
+ * CodeBuddy 的「将在 2026-12-05 00:23:11 UTC+8 重置」→ 毫秒。
+ * 兼容 UTC+08:00 / UTC+8 / 无秒 / 全角冒号；没写时区按 UTC+8（服务端是国内的）；已过期或解析不出为 null。
+ */
+export function parseCnResetClock(text: string, now: number): number | null {
+  const m = /(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})日?[ T　]*(\d{1,2})[:：](\d{2})(?:[:：](\d{2}))?\s*(?:(?:UTC|GMT)\s*(?:([+-])\s*(\d{1,2})(?:[:：]?(\d{2}))?)?)?\s*(?:将?)?重置/i.exec(text);
+  if (!m) return null;
+  const [mon, day, hour, min, sec] = [m[2], m[3], m[4], m[5], m[6] ?? '0'].map(Number) as [number, number, number, number, number];
+  if (mon < 1 || mon > 12 || day < 1 || day > 31 || hour > 23 || min > 59 || sec > 59) return null;
+  const sign = m[7] === '-' ? -1 : 1;
+  const offsetMin = m[7] ? sign * (Number(m[8]) * 60 + Number(m[9] ?? 0)) : /UTC|GMT/i.test(m[0]) ? 0 : 480;
+  const at = Date.UTC(Number(m[1]), mon - 1, day, hour, min, sec) - offsetMin * 60_000;
+  return Number.isFinite(at) && at > now ? at : null;
+}
+
+/** CodeBuddy 429 的两类：model = 按模型的额度（6004 / quota_token_limit，有重置时刻）；account = 积分用尽（14018，无重置时刻） */
+export function codebuddyQuotaKind(text: string): 'model' | 'account' | null {
+  if (/频率限制|切换其他模型|\b6004\b|quota_token_limit/i.test(text)) return 'model';
+  if (/\b14018\b|quota_balance_exhausted|额度已用尽/i.test(text)) return 'account';
+  return null;
+}
+
 /** 「try again in 2 days 3 hours」「try again in 45 minutes」→ 毫秒 */
 export function parseTryAgainIn(text: string, now: number): number | null {
   const m = /try again in\s+((?:\d+\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)[\s,]*(?:and\s+)?)+)/i.exec(text);
@@ -606,6 +635,10 @@ export function parseQuotaError(
     const span = r ? parseHms((r[1] ?? r[2] ?? '').trim()) : null;
     const pool = third ? 'third-party' : (agyModelPool(model) ?? 'gemini');
     return { pool, resetsAt: span !== null ? now + span : null };
+  }
+  if (backend === 'codebuddy' && codebuddyQuotaKind(text) === 'model') {
+    // 按模型独立的额度：只挡这个账号的这个模型；拿不到模型时退回整个账号（带真实重置时刻）
+    return { pool: codebuddyModelPool(model) ?? WHOLE_ACCOUNT, resetsAt: parseCnResetClock(text, now) };
   }
   if (!GENERIC_QUOTA_RE.test(text)) return null;
   return { pool: WHOLE_ACCOUNT, resetsAt: parseTryAgainIn(text, now) ?? parseResetsClock(text, now) };

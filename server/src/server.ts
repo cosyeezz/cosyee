@@ -1088,7 +1088,14 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     manager.notifyAccount(false);
   };
   // 额度用完 / 恢复（含到点自动失效）会改变各类型实际走的路线：让界面刷新子代理设置
-  const unsubQuota = delegateQuota.subscribe(() => manager.notifySubagents());
+  const unsubQuota = delegateQuota.subscribe(() => {
+    manager.notifySubagents();
+    // CodeBuddy 按模型的额度用完（错误驱动）：记成该账号的一条 100% 观测，账号卡片就能看到
+    for (const e of delegateQuota.list()) {
+      if (e.backend !== 'codebuddy' || e.pool === '*' || e.resetsAt === null) continue;
+      codebuddyAccounts?.noteQuota(e.accountId, { model: e.pool, percent: 100, resetAt: e.resetsAt });
+    }
+  });
   // 账号信息与额度按账号分开缓存（并行模式下每个会话看它自己账号的）
   const accountInfos = new Map<string, AccountProvider>();
   const usages = new Map<string, UsageProvider>();

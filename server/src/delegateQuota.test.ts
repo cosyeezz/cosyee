@@ -7,12 +7,14 @@ import {
   CLAUDE_LIMIT_RE,
   claudeModelFamily,
   formatResetIn,
+  parseCnResetClock,
   parseHms,
   parseQuotaError,
   parseResetsClock,
   QUOTA_UNKNOWN_RESET_MS,
   QuotaMemory,
 } from './delegate/quota.js';
+import { classifyFailure } from './delegate/failure.js';
 import { fallbackRoute, ownRouteAvailability, resolveRoute, routeAvailability, routeFallbacks } from './delegate/routes.js';
 
 const H = 3_600_000;
@@ -474,5 +476,48 @@ describe('routes.ts 额度不可用', () => {
       quota: () => { throw new Error('boom'); },
     };
     expect(ownRouteAvailability(cfg.delegate.agents!.Explore, deps)).toEqual({ ok: true });
+  });
+});
+
+describe('CodeBuddy 按模型限额（6004）与积分用尽（14018）', () => {
+  const A = 'RequestError: Quota exceeded: 429 您的使用量已超出频率限制，将在 2026-12-05 00:23:11 UTC+8 重置，您也可以切换其他模型继续使用。';
+  const B = 'RequestError: Quota exceeded: 429 额度已用尽，请访问以下链接，购买加量包以获取更多额度：https://www.codebuddy.cn/profile/usage';
+  const reset = Date.UTC(2026, 11, 4, 16, 23, 11); // 2026-12-05 00:23:11 +08:00
+
+  it('parseCnResetClock：时区 / 无秒 / 全角冒号变体', () => {
+    expect(parseCnResetClock(A, T0)).toBe(reset);
+    expect(parseCnResetClock('将在 2026-12-05 00:23:11 UTC+08:00 重置', T0)).toBe(reset);
+    expect(parseCnResetClock('将在 2026-12-05 00：23 UTC+8 重置', T0)).toBe(reset - 11_000);
+    expect(parseCnResetClock('将在 2026-12-04 20:00:00 UTC-4 重置', T0)).toBe(Date.UTC(2026, 11, 5, 0, 0, 0));
+    expect(parseCnResetClock('将在 2026-11-01 00:00:00 UTC+8 重置', T0)).toBeNull(); // 已过
+    expect(parseCnResetClock(B, T0)).toBeNull();
+  });
+
+  it('A 类：按模型分池，resetsAt 为真实时刻，标签带重置', () => {
+    expect(parseQuotaError('codebuddy', A, 'deepseek-v4.1-flash', T0)).toEqual({ pool: 'deepseek-v4.1-flash', resetsAt: reset });
+    const c = classifyFailure({ backend: 'codebuddy', message: A, model: 'deepseek-v4.1-flash', now: T0 });
+    expect(c).toMatchObject({ kind: 'quota', pool: 'deepseek-v4.1-flash', resetsAt: reset });
+    expect(c.label).toMatch(/^模型额度已用完（.+后重置）$/);
+  });
+
+  it('B 类：整个账号，无重置时刻，标签积分已用完', () => {
+    expect(parseQuotaError('codebuddy', B, 'deepseek-v4.1-flash', T0)).toEqual({ pool: '*', resetsAt: null });
+    expect(classifyFailure({ backend: 'codebuddy', message: B, model: 'deepseek-v4.1-flash', now: T0 })).toMatchObject({ kind: 'quota', pool: '*', label: '积分已用完' });
+  });
+
+  it('A 类只挡该账号的这个模型，同账号其它模型与其它账号不受影响', () => {
+    const c = clock();
+    const q = new QuotaMemory({ now: c.now });
+    q.noteFailure('codebuddy', 'a', 'deepseek-v4.1-flash', A);
+    expect(q.check({ backend: 'codebuddy', accountId: 'a', model: 'deepseek-v4.1-flash' })).toMatchObject({ pool: 'deepseek-v4.1-flash', resetsAt: reset });
+    expect(q.check({ backend: 'codebuddy', accountId: 'a', model: 'hy4-flash' })).toBeNull();
+    expect(q.check({ backend: 'codebuddy', accountId: 'a', model: null })).toBeNull();
+    expect(q.check({ backend: 'codebuddy', accountId: 'b', model: 'deepseek-v4.1-flash' })).toBeNull();
+    // 15 分钟后仍挡着（不再按 15 分钟兜底）
+    c.advance(20 * M);
+    expect(q.check({ backend: 'codebuddy', accountId: 'a', model: 'deepseek-v4.1-flash' })).not.toBeNull();
+    // B 类挡整个账号
+    q.noteFailure('codebuddy', 'b', 'hy4-flash', B);
+    expect(q.check({ backend: 'codebuddy', accountId: 'b', model: 'anything' })).toMatchObject({ pool: '*' });
   });
 });

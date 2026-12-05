@@ -1,6 +1,6 @@
 // 委派执行失败分类：把一次后端执行失败归为 quota / auth / rate_limit / transient / fatal / cancelled，
 // 决定是同账号退避重试、立即换账号迁移续接，还是直接失败。
-import { parseHms, parseQuotaError, parseResetsClock, parseTryAgainIn } from './quota.js';
+import { codebuddyQuotaKind, formatResetIn, parseHms, parseQuotaError, parseResetsClock, parseTryAgainIn } from './quota.js';
 
 export type DelegateFailureKind = 'quota' | 'auth' | 'rate_limit' | 'transient' | 'fatal' | 'cancelled';
 
@@ -156,7 +156,15 @@ export function classifyFailure(input: ClassifyFailureInput): FailureClassificat
 
   const quotaHit = parseQuotaError(input.backend, text, input.model ?? null, now);
   if (quotaHit) {
-    return { kind: 'quota', resetsAt: quotaHit.resetsAt, pool: quotaHit.pool, label: '额度已用完' };
+    let label = '额度已用完';
+    if (input.backend === 'codebuddy') {
+      const cb = codebuddyQuotaKind(text);
+      if (cb === 'account') label = '积分已用完';
+      else if (cb === 'model') {
+        label = quotaHit.resetsAt !== null ? `模型额度已用完（${formatResetIn(quotaHit.resetsAt - now)}后重置）` : '模型额度已用完';
+      }
+    }
+    return { kind: 'quota', resetsAt: quotaHit.resetsAt, pool: quotaHit.pool, label };
   }
 
   if (RATE_LIMIT_RE.test(text)) {
