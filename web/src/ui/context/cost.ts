@@ -165,7 +165,10 @@ const creditsOf = (p: CachePoint): number => (typeof p.credits === 'number' && p
 export function inferRunSource(run: SubagentRun, cfg?: SubagentConfig | null): RunCostSource {
   if (run.delegate !== true) return 'native';
   if (run.route?.backend) return run.route.backend === 'remote' ? 'claude' : run.route.backend;
-  if (run.cache?.some((p) => creditsOf(p) > 0)) return 'kirocli';
+  // 按 credits 计量的只有 Kiro CLI 和 CodeBuddy；CodeBuddy 的用量点 id 固定以 codebuddy: 开头
+  if (run.cache?.some((p) => creditsOf(p) > 0)) {
+    return run.cache.some((p) => p.id?.startsWith('codebuddy:')) ? 'codebuddy' : 'kirocli';
+  }
   const route = (run.subagentType ? cfg?.delegate.agents?.[run.subagentType] : undefined) ?? cfg?.delegate.default;
   if (route) return route.backend;
   const m = (run.cache?.length ? run.cache[run.cache.length - 1]!.model : undefined) ?? run.model ?? '';

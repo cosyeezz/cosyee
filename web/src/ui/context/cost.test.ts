@@ -361,6 +361,9 @@ describe('inferRunSource：离真实数据由近到远', () => {
   it('带 credits 的点优先于设置', () => {
     expect(inferRunSource(run({ subagentType: 'impl', cache: [pt({ id: 'k', turn: 0, credits: 1.5 })] }), cfg)).toBe('kirocli');
   });
+  it('带 credits 的 CodeBuddy 点判为 codebuddy，不误判成 Kiro CLI', () => {
+    expect(inferRunSource(run({ subagentType: 'impl', cache: [pt({ id: 'codebuddy:s1:m1', turn: 0, credits: 0.4 })] }), cfg)).toBe('codebuddy');
+  });
   it('设置优先于模型名（pi 也会跑 gpt 模型）', () => {
     expect(inferRunSource(run({ subagentType: 'impl', model: 'gpt-5.3-codex' }), cfg)).toBe('pi');
   });
