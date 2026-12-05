@@ -113,7 +113,7 @@ describe('cosyee:browser 插件', () => {
     expect(fs.readFileSync(path.join(dataDir, 'ua.txt'), 'utf8')).toBe('Mozilla/5.0 Chrome/158.0.0.0 Safari/537.36\n');
     const [boot, first] = calls();
     expect(boot).toEqual(['AGENT_BROWSER_SKILLS_DIR=', '--json', '--namespace', 'cosyee', '--session', 'cosyee', '--profile', path.join(dataDir, 'profile'), '--idle-timeout', '1h', '--args', CHROME_ARGS, 'eval', 'navigator.userAgent']);
-    expect(first).toEqual(['AGENT_BROWSER_SKILLS_DIR=', '--namespace', 'cosyee', '--session', 'cosyee', '--profile', path.join(dataDir, 'profile'), '--idle-timeout', '1h', '--args', chromeArgs('Mozilla/5.0 Chrome/158.0.0.0 Safari/537.36'), 'get', 'url']);
+    expect(first).toEqual(['AGENT_BROWSER_SKILLS_DIR=', '--namespace', 'cosyee', '--session', 'cosyee', '--profile', path.join(dataDir, 'profile'), '--idle-timeout', '1h', '--args', chromeArgs('Mozilla/5.0 Chrome/158.0.0.0 Safari/537.36'), '--input-mode', 'human', 'get', 'url']);
     expect(run('--profile', 'deadbeef', 'click', '#a b').status).toBe(0);
     expect(run('--profile=deadbeef', 'get', 'url').status).toBe(0);
     const c = calls();
@@ -170,14 +170,14 @@ describe('cosyee:browser 插件', () => {
     const { shRun, calls, dataDir } = genSh(fakeBin());
     expect(shRun({}, 'get', 'url').status).toBe(0); // 先让主会话写好 ua.txt
     fs.rmSync(path.join(dir, 'args.log'));
-    expect(shRun({ COSYEE_BROWSER_CALLER: 'job_A-1' }, 'press', 'a').status).toBe(0);
-    expect(shRun({ COSYEE_BROWSER_CALLER: 'job_A-1' }, '--profile', 'deadbeef', 'press', 'b').status).toBe(0);
+    expect(shRun({ COSYEE_BROWSER_CALLER: 'job_A-1' }, 'get', 'title').status).toBe(0);
+    expect(shRun({ COSYEE_BROWSER_CALLER: 'job_A-1' }, '--profile', 'deadbeef', 'get', 'title').status).toBe(0);
     const c = calls();
     const cdp = 'ws://127.0.0.1:9999/devtools/browser/x';
     // 默认身份：先问主会话的 cdp 地址（浏览器在跑，不再拉起），再用独立会话附着
     expect(c).toHaveLength(4);
     expect(c[0]).toEqual(['AGENT_BROWSER_SKILLS_DIR=', '--json', '--namespace', 'cosyee', '--session', 'cosyee', 'get', 'cdp-url']);
-    expect(c[1]).toEqual(['AGENT_BROWSER_SKILLS_DIR=', '--namespace', 'cosyee', '--session', 'cosyee-c-job_A-1', '--cdp', cdp, '--pin-tab', '--idle-timeout', '1h', 'press', 'a']);
+    expect(c[1]).toEqual(['AGENT_BROWSER_SKILLS_DIR=', '--namespace', 'cosyee', '--session', 'cosyee-c-job_A-1', '--cdp', cdp, '--pin-tab', '--idle-timeout', '1h', '--input-mode', 'human', 'get', 'title']);
     expect(c[1]!.join(' ')).not.toMatch(/--profile|--args|--user-agent/);
     // 非默认身份：会话名带身份前缀
     expect(c[2]!.slice(0, 7)).toEqual(['AGENT_BROWSER_SKILLS_DIR=', '--json', '--namespace', 'cosyee', '--session', 'cosyee-deadbeef', 'get']);
@@ -204,7 +204,7 @@ describe('cosyee:browser 插件', () => {
     expect(shRun(env, 'close').status).toBe(2);
     expect(shRun(env, 'skills', 'get', 'core').status).toBe(0);
     expect(fs.existsSync(path.join(dataDir, 'callers'))).toBe(false);
-    expect(shRun(env, 'press', 'a').status).toBe(0);
+    expect(shRun(env, 'get', 'title').status).toBe(0);
     const sessions = calls().flatMap((c) => (c.includes('--pin-tab') ? [c[c.indexOf('--session') + 1]] : []));
     expect(sessions).toEqual([`cosyee-c-${'a'.repeat(24)}`]);
   });
@@ -214,6 +214,67 @@ describe('cosyee:browser 插件', () => {
     expect(shRun({}, 'get', 'url').status).toBe(0);
     expect(calls().flat().some((a) => a === '--pin-tab' || a === '--cdp')).toBe(false);
     expect(fs.existsSync(path.join(dataDir, 'callers'))).toBe(false);
+  });
+
+  it('拟人输入：click / fill / type / press 的简单形式改成一次 batch，失败退回原命令，带选项或 COSYEE_BROWSER_INPUT=fast 原样转发', () => {
+    const g = genSh(fakeBin());
+    // 换成会回应 batch 的假程序：记下 stdin 里的操作序列，FAKE_BATCH=ok 时每步都成功，fill 预备回报「原来有内容」
+    const bin = path.join(dir, 'fake-agent-browser');
+    fs.appendFileSync(
+      bin,
+      `case " $* " in
+  *" batch "*) cat >> ${JSON.stringify(path.join(dir, 'batch.log'))}; echo >> ${JSON.stringify(path.join(dir, 'batch.log'))}
+    if [ -n "\${FAKE_BATCH:-}" ]; then i=0; while [ $i -lt 400 ]; do printf '{"success":true}'; i=$((i+1)); done; echo '{"result":"cosyee-ok:1"}'; fi ;;
+esac
+`,
+    );
+    const plans = () => fs.readFileSync(path.join(dir, 'batch.log'), 'utf8').split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l) as string[][]);
+    const ok = { FAKE_BATCH: '1' };
+    expect(g.shRun({}, 'get', 'url').status).toBe(0); // 先写好 ua.txt
+    fs.rmSync(path.join(dir, 'args.log'));
+
+    const r1 = g.shRun(ok, 'click', '#a "b"');
+    expect(r1.status).toBe(0);
+    expect(r1.stdout).toContain('✓ Done');
+    const click = plans()[0]!;
+    expect(click[0]).toEqual(['hover', '#a "b"']);
+    expect(click.filter((s) => s[0] === 'mouse').map((s) => s[1])).toEqual(['down', 'up']);
+    expect(click.every((s) => s[0] !== 'wait' || /^\d+$/.test(s[1]!))).toBe(true);
+    const batchCall = g.calls().at(-1)!;
+    expect(batchCall.slice(-5)).toEqual(['--input-mode', 'human', '--json', 'batch', '--bail']);
+    expect(g.calls().some((c) => c.at(-2) === 'click')).toBe(false);
+
+    expect(g.shRun(ok, 'fill', '@e1', '--', 'a 中文').status).toBe(0);
+    const [prep, keys] = plans().slice(1);
+    expect(prep!.at(-1)![0]).toBe('eval');
+    expect(prep!.at(-1)![1]).toContain('e.select()');
+    const steps = keys!.filter((s) => s[0] !== 'wait');
+    expect(steps.slice(0, 2)).toEqual([['keydown', '--', 'Backspace'], ['keyup', '--', 'Backspace']]);
+    expect(steps.filter((s) => s[0] === 'keydown').map((s) => s[2])).toEqual(['Backspace', 'a', ' ']);
+    expect(steps.filter((s) => s[0] === 'keyboard').map((s) => s[3]).join('')).toBe('中文');
+
+    expect(g.shRun(ok, 'press', 'Enter').status).toBe(0);
+    expect(plans().at(-1)!.filter((s) => s[0] !== 'wait')).toEqual([['keydown', '--', 'Enter'], ['keyup', '--', 'Enter']]);
+
+    // batch 没有任何一步成功（比如找不到元素）：交给原生命令给出报错
+    fs.rmSync(path.join(dir, 'args.log'));
+    g.shRun({}, 'click', '@e9');
+    expect(g.calls().at(-1)!.slice(-2)).toEqual(['click', '@e9']);
+    g.shRun({}, 'fill', '@e9', 'x');
+    expect(g.calls().at(-1)!.slice(-3)).toEqual(['fill', '@e9', 'x']);
+
+    // 带选项、组合键或显式关闭：原样转发，不走 batch
+    fs.rmSync(path.join(dir, 'args.log'));
+    g.shRun(ok, 'click', '--new-tab', '@e1');
+    g.shRun(ok, 'press', 'Control+a');
+    g.shRun(ok, 'type', '@e1', '--delay', '10', '--', 'x');
+    g.shRun({ ...ok, COSYEE_BROWSER_INPUT: 'fast' }, 'fill', '@e1', 'x');
+    expect(g.calls().map((c) => c.slice(c.indexOf('human') + 1))).toEqual([
+      ['click', '--new-tab', '@e1'],
+      ['press', 'Control+a'],
+      ['type', '@e1', '--delay', '10', '--', 'x'],
+      ['fill', '@e1', 'x'],
+    ]);
   });
 
   it('CHROME_ARGS / chromeArgs：反自动化参数、系统语言解析与 UA 拼接和包装脚本一致', () => {
@@ -237,7 +298,8 @@ describe('cosyee:browser 插件', () => {
     expect(chromeArgs(ua)).toBe(`${CHROME_ARGS},--user-agent=${ua}`);
 
     const script = wrapperScript({ bin: '/b/ab', dataDir: '/d', skillsDir: '/s' });
-    expect(script).toContain('--args "$ARGS,--user-agent=$UA" "$@"');
+    expect(script).toContain('RUN_ARGS="$ARGS,--user-agent=$UA"');
+    expect(script).toContain('--args "$RUN_ARGS" --input-mode human "$@"');
     expect(script).not.toContain('--args "$ARGS" --user-agent "$UA"');
   });
 
@@ -499,7 +561,7 @@ describe('cosyee:browser 插件', () => {
     const binInvokeLines = script
       .split('\n')
       .filter((line) => line.includes('"$BIN"') && !line.includes('if [ -z "$BIN"'));
-    expect(binInvokeLines.length).toBe(7);
+    expect(binInvokeLines.length).toBe(6);
     for (const line of binInvokeLines) {
       expect(line).toContain('HOME="$AB_HOME" USERPROFILE="$AB_HOME"');
     }
