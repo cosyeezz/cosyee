@@ -24,9 +24,13 @@
     background-color var(--dur) var(--ease);
 }
 
+/* left:50% 的绝对定位元素收缩适配时可用宽度只剩容器一半，手机上文字会被挤成一字一行；
+ * 显式按内容宽度排版，上限取容器宽减两侧边距 */
 .cz-drain--floating {
   position: absolute;
   left: 50%;
+  width: max-content;
+  max-width: min(calc(100% - 24px), 620px);
   bottom: calc(var(--composer-h, 120px) + var(--sp-2));
   transform: translateX(-50%) translateY(0) scale(1);
   z-index: 6;
@@ -116,9 +120,11 @@
 }
 
 .cz-drain__text {
+  flex: 1 1 auto;
   min-width: 0;
   color: var(--text);
   font-weight: 500;
+  text-wrap: pretty;
 }
 
 .cz-drain__countdown {
