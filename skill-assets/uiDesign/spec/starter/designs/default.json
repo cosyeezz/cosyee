@@ -1,0 +1,249 @@
+{
+  "id": "default",
+  "name": "默认",
+  "palette": {
+    "dark": {
+      "surface-0": "#17181b",
+      "surface-1": "#1f2024",
+      "surface-2": "#26272c",
+      "surface-input": "#222327",
+      "surface-hover": "#2c2d32",
+      "line": "#2e3036",
+      "line-strong": "#45474f",
+      "text-1": "#ececee",
+      "text-2": "#b9bac0",
+      "text-3": "#8e9098",
+      "accent": "#8ab4ff",
+      "on-accent": "#0d1420",
+      "ok": "#3ddc97",
+      "warn": "#f5b041",
+      "danger": "#ff6b6b"
+    },
+    "light": {
+      "surface-0": "#fbfbfc",
+      "surface-1": "#ffffff",
+      "surface-2": "#ffffff",
+      "surface-input": "#ffffff",
+      "surface-hover": "#f0f1f3",
+      "line": "#e4e5e8",
+      "line-strong": "#c9cbd1",
+      "text-1": "#1b1c1f",
+      "text-2": "#4a4c52",
+      "text-3": "#6b6e76",
+      "accent": "#2f62d6",
+      "on-accent": "#ffffff",
+      "ok": "#11845b",
+      "warn": "#a35f00",
+      "danger": "#cf2c3c"
+    }
+  },
+  "scales": {
+    "fs": {
+      "xs": "12px",
+      "sm": "13px",
+      "md": "14px",
+      "lg": "16px",
+      "xl": "20px"
+    },
+    "radius": {
+      "sm": "6px",
+      "md": "10px",
+      "lg": "14px",
+      "pill": "999px"
+    },
+    "space": {
+      "1": "4px",
+      "2": "8px",
+      "3": "12px",
+      "4": "16px",
+      "5": "24px",
+      "6": "32px"
+    },
+    "ctl": {
+      "sm": "28px",
+      "md": "34px",
+      "lg": "40px"
+    }
+  },
+  "recipes": {
+    "button": {
+      "sm": {
+        "height": "sm",
+        "radius": "md",
+        "fs": "xs",
+        "padx": "2"
+      },
+      "md": {
+        "height": "md",
+        "radius": "md",
+        "fs": "sm",
+        "padx": "3"
+      }
+    },
+    "icon-button": {
+      "sm": {
+        "size": "sm",
+        "radius": "md"
+      },
+      "md": {
+        "size": "md",
+        "radius": "md"
+      }
+    },
+    "toggle-group": {
+      "sm": {
+        "height": "sm",
+        "radius": "md",
+        "fs": "xs"
+      },
+      "md": {
+        "height": "md",
+        "radius": "md",
+        "fs": "sm"
+      }
+    },
+    "text-field": {
+      "sm": {
+        "height": "sm",
+        "radius": "md",
+        "fs": "xs"
+      },
+      "md": {
+        "height": "md",
+        "radius": "md",
+        "fs": "sm"
+      }
+    },
+    "textarea": {
+      "radius": "md",
+      "fs": "sm"
+    },
+    "select": {
+      "sm": {
+        "height": "sm",
+        "radius": "md",
+        "fs": "xs"
+      },
+      "md": {
+        "height": "md",
+        "radius": "md",
+        "fs": "sm"
+      }
+    },
+    "checkbox": {
+      "radius": "md"
+    },
+    "segmented-control": {
+      "sm": {
+        "height": "sm",
+        "radius": "md",
+        "fs": "xs"
+      },
+      "md": {
+        "height": "md",
+        "radius": "md",
+        "fs": "sm"
+      }
+    },
+    "form-field": {
+      "gap": "3",
+      "fs": "sm"
+    },
+    "badge": {
+      "radius": "pill",
+      "fs": "sm"
+    },
+    "chip": {
+      "sm": {
+        "height": "sm",
+        "radius": "pill",
+        "fs": "xs"
+      },
+      "md": {
+        "height": "md",
+        "radius": "pill",
+        "fs": "sm"
+      }
+    },
+    "card": {
+      "radius": "lg",
+      "pad": "4"
+    },
+    "list": {
+      "rowHeight": "md",
+      "radius": "md",
+      "fs": "sm"
+    },
+    "tooltip": {
+      "radius": "md",
+      "fs": "sm"
+    },
+    "toast": {
+      "radius": "md",
+      "fs": "sm"
+    },
+    "progress": {
+      "radius": "md"
+    },
+    "skeleton": {
+      "radius": "md"
+    },
+    "popover": {
+      "radius": "lg",
+      "pad": "3"
+    },
+    "dropdown-menu": {
+      "radius": "md",
+      "itemHeight": "md",
+      "fs": "sm"
+    },
+    "dialog": {
+      "sm": {
+        "radius": "lg",
+        "pad": "4"
+      },
+      "md": {
+        "radius": "lg",
+        "pad": "4"
+      },
+      "lg": {
+        "radius": "lg",
+        "pad": "4"
+      }
+    },
+    "tabs": {
+      "height": "md",
+      "fs": "sm"
+    },
+    "collapsible": {
+      "headerHeight": "md",
+      "fs": "sm"
+    },
+    "surface": {
+      "radius": "lg",
+      "pad": "4"
+    }
+  },
+  "passthrough": {
+    "any": {
+      "--font-sans": "system-ui, -apple-system, \"Segoe UI\", \"Noto Sans SC\", sans-serif",
+      "--font-mono": "ui-monospace, \"Cascadia Code\", Consolas, monospace",
+      "--lh": "1.55",
+      "--dur-fast": "120ms",
+      "--dur": "200ms",
+      "--ease": "cubic-bezier(.2, .8, .2, 1)"
+    },
+    "dark": {
+      "--shadow": "0 8px 28px rgb(0 0 0 / .45)",
+      "--scrim": "rgb(0 0 0 / .45)",
+      "--blur": "blur(20px) saturate(1.5)",
+      "--glass": "rgb(38 39 44 / .72)"
+    },
+    "light": {
+      "--shadow": "0 10px 30px rgb(20 22 28 / .10), 0 1px 3px rgb(20 22 28 / .06)",
+      "--scrim": "rgb(20 22 28 / .18)",
+      "--blur": "blur(20px) saturate(1.8)",
+      "--glass": "rgb(255 255 255 / .78)"
+    }
+  }
+}
