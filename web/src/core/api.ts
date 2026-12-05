@@ -1,6 +1,6 @@
 // 前端访问后端的唯一入口。UI 组件只调用这里的函数；开发阶段可以用 web/src/mock 下的数据代替。
 import type {
-  AgyAccountList, BrowserHistoryItem, BrowserMarks, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateAccountGroup, AccountFamily, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, ModelMapOptions, LedgerBackend, LedgerSummary, LedgerSummaryRange, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SessionActivity as SessionActivitySummary, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechSettingsPatch, SpeechSettingsView, SpeechStatus, SpeechTestOptions, SpeechTestResult, SpeechUsageKind, SpeechUsageView, SubagentConfig, SubagentMode, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, UsageInfo, VideoSettings, VideoStatus, Workspace,
+  AgyAccountList, HandoffChoice, HandoffPrefs, BrowserHistoryItem, BrowserMarks, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateAccountGroup, AccountFamily, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, ModelMapOptions, LedgerBackend, LedgerSummary, LedgerSummaryRange, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SessionActivity as SessionActivitySummary, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechSettingsPatch, SpeechSettingsView, SpeechStatus, SpeechTestOptions, SpeechTestResult, SpeechUsageKind, SpeechUsageView, SubagentConfig, SubagentMode, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, UsageInfo, VideoSettings, VideoStatus, Workspace,
   EvolveApplyInput, EvolveChange, EvolveIssue, EvolveIssueList, EvolveListResult, EvolveMemoryView, EvolveMetrics, EvolveReportInput, IssueLayer, IssueStatus, MonitorStats, NetworkFixPrompt, NetworkStatus, SessionUsageByAccount,
   TailnetAuthKey, TailnetAuthKeyInput, TailnetCredInfo, TailnetCredInput, TailnetDeviceList, TailnetOpResult, TailnetOverview, TailnetPruneResult, TransferRecord, TransferState, TransferTarget,
   CollabInfo, CollabPeersResponse, CollabSettings,
@@ -244,6 +244,14 @@ export const api = {
       ...(o.wait ? { wait: true } : {}),
       ...(o.force ? { force: true } : {}),
     }),
+  /** 交接设置：按原会话交接前的账号 id 记忆的「整理用 / 新会话用」两组选择 */
+  handoffPrefs: () => req<HandoffPrefs>('GET', '/api/handoff-prefs'),
+  /** 整理后交给新会话：202 已开始；会话正在执行 409，会话不存在 404，账号 / 模型不可用 400 */
+  handoffSession: (id: string, o: { organize: HandoffChoice; target: HandoffChoice }) =>
+    req<{ ok: true }>('POST', `/api/sessions/${encodeURIComponent(id)}/handoff`, o),
+  /** 额度等待中设置到点后做什么：retry = 自动重试，handoff = 原账号整理后交给新会话（只允许 rate_limit 且等待中，否则 400） */
+  setRetryAction: (id: string, action: 'retry' | 'handoff') =>
+    req<{ ok: true }>('POST', `/api/sessions/${encodeURIComponent(id)}/retry-action`, { action }),
   /** 取消等待安全点中的单会话账号切换 */
   cancelSessionAccountSwitch: (id: string) =>
     req<{ ok: true; cancelled: boolean }>('DELETE', `/api/sessions/${encodeURIComponent(id)}/account`),

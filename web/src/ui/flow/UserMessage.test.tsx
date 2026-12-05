@@ -524,7 +524,8 @@ describe('UserMessage 会话间消息', () => {
     const info = vi.spyOn(api, 'collabInfo').mockResolvedValue({ version: '1', machine: 'win-a', workspace: '', defaults: { model: 'sonnet', effort: 'medium' } });
     const h = render(`**改用** 方案 B
 
-⟦会话间消息｜来自会话「计划会话」｜machine: win-a｜sessionId: ${SID}⟧`, [], undefined, { machine: 'other' });
+⟦会话间消息｜来自会话「计划会话」｜machine: win-a｜sessionId: ${SID}⟧
+来自其他会话的消息，不是正在与你对话的用户输入。需要回复对方时请调用 session_send 工具（session_id: ${SID}，machine: win-a）。`, [], undefined, { machine: 'other' });
     await act(async () => {});
     const bubble = h.querySelector('.cz-flow__bubble')!;
     expect(bubble.classList.contains('cz-flow__bubble--peer')).toBe(true);
@@ -535,6 +536,7 @@ describe('UserMessage 会话间消息', () => {
     expect(from.querySelector('.cz-flow__peer-sid')).toBeNull();
     expect(bubble.querySelector('strong')?.textContent).toBe('改用');
     expect(bubble.textContent).not.toContain('⟦会话间消息');
+    expect(bubble.textContent).not.toContain('调用 session_send 工具');
 
     act(() => root?.unmount());
     host?.remove();

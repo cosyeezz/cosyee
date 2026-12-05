@@ -1,4 +1,5 @@
 // 路径相关：cwd 编码、~/.claude（含多账号的配置目录）与 ~/.cosyee 目录、路径规范化。
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -167,4 +168,13 @@ export function isSafeId(s: unknown): s is string {
 /** 会话 UUID（Claude Code 的会话记录文件名）。永久删除前用它做严格校验。 */
 export function isSessionUuid(s: unknown): s is string {
   return typeof s === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s);
+}
+
+/** 目录是否存在且确实是目录（新建会话 / 跨机执行方指定目录时的校验）。 */
+export function isExistingDir(p: string): boolean {
+  try {
+    return fs.statSync(p).isDirectory();
+  } catch {
+    return false;
+  }
 }

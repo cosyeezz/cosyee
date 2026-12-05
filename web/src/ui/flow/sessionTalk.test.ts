@@ -31,6 +31,22 @@ describe('collectSessionMsgs', () => {
   });
 });
 
+describe('新建会话的发送', () => {
+  it('不传 session_id 时对方 id 取自工具结果的「已新建会话，sessionId」；结果到达前不单独成组', () => {
+    const newId = 'bbbbbbbb-0000-4000-8000-000000000002';
+    const okText = `消息 id：aaaaaaaa-0000-4000-8000-000000000001；已新建会话，sessionId：${newId}`;
+    const step = { kind: 'tool' as const, id: 's-nav', name: 'mcp__cosyee__session_send', input: { message: '新建一个' }, summary: '', result: { content: okText, isError: false, summary: '' } };
+    const msgs = collectSessionMsgs([turn({ steps: [step] })], 0);
+    expect(msgs).toHaveLength(1);
+    expect(msgs[0]!.peer).toBe(newId);
+    expect(msgs[0]!.status).toBe('sent');
+    // 结果还没回来的发送：peer 为空，不单独成组
+    const pending = collectSessionMsgs([turn({ status: 'running', steps: [{ ...step, id: 's-p', result: undefined }] })], 0);
+    expect(pending[0]!.peer).toBe('');
+    expect(groupTalkThreads(pending)).toEqual([]);
+  });
+});
+
 describe('mergeSessionMsgs / groupTalkThreads', () => {
   it('没加载的轮用汇总补在前面，已加载的取汇总的精确时间；按对方分组', () => {
     const local = collectSessionMsgs([turn({ steps: [sendStep('s9', P, '新的', { content: '消息 id：x', isError: false })] })], 2);

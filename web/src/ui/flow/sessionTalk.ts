@@ -3,6 +3,7 @@
 import {
   parseSessionMsgFailures,
   parseSessionSendMsgId,
+  parseSessionSendNewId,
   splitSessionMsgs,
   type ActivitySessionMsg,
   type SessionActivity,
@@ -64,8 +65,7 @@ export function collectSessionMsgs(turns: readonly Turn[], turnOffset = 0): Talk
     for (const s of turn.steps) {
       if (s.kind !== 'tool' || s.name !== SESSION_SEND_TOOL) continue;
       const input = (s.input && typeof s.input === 'object' ? s.input : {}) as Record<string, unknown>;
-      const peer = typeof input.session_id === 'string' ? input.session_id.trim() : '';
-      if (!peer) continue;
+      let peer = typeof input.session_id === 'string' ? input.session_id.trim() : '';
       const machine = typeof input.machine === 'string' ? input.machine.trim() : '';
       const m: TalkMsg = {
         key: s.id,
@@ -86,6 +86,9 @@ export function collectSessionMsgs(turns: readonly Turn[], turnOffset = 0): Talk
           if (rt.trim()) m.error = rt.trim();
         } else {
           m.status = 'sent';
+          // 不传 session_id 时对方是新建出来的会话，id 在结果文本里
+          if (!peer) peer = parseSessionSendNewId(rt) ?? '';
+          m.peer = peer;
           const id = parseSessionSendMsgId(rt);
           if (id) {
             m.msgId = id;
@@ -145,6 +148,8 @@ export function groupTalkThreads(msgs: readonly TalkMsg[]): TalkThread[] {
   let order = 0;
   const seq = new Map<string, number>();
   for (const m of msgs) {
+    // 新建会话的发送在结果返回前还没有对方 id，先不单独成组（面板避免出现空标题行）
+    if (!m.peer) continue;
     let t = map.get(m.peer);
     if (!t) {
       t = { peer: m.peer, msgs: [], sent: 0, received: 0, failed: 0, sending: false };

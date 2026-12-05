@@ -42,7 +42,7 @@ import {
   REQUEST_COMPACTION_TOOL,
   REQUEST_COMPACTION_TOOL_NAME,
 } from '../delegate/mcp.js';
-import { SESSION_SEND_TOOL, sessionSendOkText } from '../collab/sessionMsg.js';
+import { SESSION_SEND_TOOL, type SessionSendResult, sessionSendOkText } from '../collab/sessionMsg.js';
 import type { EvolveService } from '../evolve/service.js';
 import { currentEvolveWrapper } from '../evolve/skill.js';
 import { DelegateJobs } from '../delegate/jobs.js';
@@ -164,7 +164,7 @@ export interface RunnerInit {
   /** 跨机协同会话的系统提示词（非跨机会话返回空串）；启动时读取一次 */
   peerPrompt?: () => string;
   /** session_send 工具回调：fromSessionId 是本会话；成功返回消息 id，校验失败返回错误文本 */
-  sessionSend?: (fromSessionId: string, args: Record<string, unknown>) => Promise<{ ok: true; msgId: string } | { ok: false; error: string }>;
+  sessionSend?: (fromSessionId: string, args: Record<string, unknown>) => Promise<SessionSendResult>;
   /** 用户消息写给 CLI 前的改写（附上句中引用的 skill 正文）；界面与排队列表仍用原文 */
   expandText?: (text: string) => string;
   /** 用哪个账号启动（多账号）：dir 为 null = 默认账号；不传 = 当前账号 */
@@ -1179,7 +1179,7 @@ export class Runner {
             if (!this.sessionSend) return { content: [{ type: 'text', text: '会话间消息暂不可用' }], isError: true };
             const res = await this.sessionSend(this.sessionId, args ?? {});
             return res.ok
-              ? { content: [{ type: 'text', text: sessionSendOkText(res.msgId) }] }
+              ? { content: [{ type: 'text', text: sessionSendOkText(res) }] }
               : { content: [{ type: 'text', text: res.error }], isError: true };
           },
         },

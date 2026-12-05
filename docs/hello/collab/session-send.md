@@ -25,15 +25,19 @@ paths:
 
 ## 概要
 
-会话 A 调 `mcp__cosyee__session_send` 把一段文字发给本机或其他机器上的会话 B，立即返回 `消息 id：<msgId>`，不等对方处理。
+会话 A 调 `mcp__cosyee__session_send` 把一段文字发给本机或其他机器上的会话 B，立即返回 `消息 id：<msgId>`，不等对方处理。**不传 `session_id` 时新建会话**：发送方预生成新会话 UUID，作为 `toSession` 随 `create: true` 信令发过去，返回文本里给出新会话 id（`消息 id：…；已新建会话，sessionId：…`）。
 
 - **工具注册**：`server/src/claude/runner.ts` 的 cosyee MCP `extra` 通道（与 `request_compaction` 同结构、`anthropic/alwaysLoad`），回调 `RunnerInit.sessionSend` 由 `Manager.createRunner` 注入，发送方 sessionId 用闭包 `this.sessionId`。只有 Runner 跑的会话（主会话、跨机执行方会话）有这个工具；委派子代理（delegate 后端）不挂 cosyee MCP，`DELEGATE_TOOL_NAMES` 里也没有它。`toolLoad.ts` always-load 名单与 `context.ts` 的 `COSYEE_DEFS` 同步加入。
+- **参数**：`message`（必填）、`session_id`、`machine`、`cwd`、`mode`。`required` 只有 `message`。
+- **新建会话的目录（cwd）**：调用方显式给 `cwd` 就用它；不给时——本机目标用**发送方会话的工作目录**（`cwdOfSession`，内存或磁盘记录），跨机目标不填、交给对端用**协作工作空间**。本机新建时找不到发送方目录则直接报错「新建会话需要工作目录」；本机目录不存在报「工作目录不可用」。目标会话已存在时 `cwd` 被忽略。
 - **发送**（`SessionMessenger.send`，`server/src/collab/sessionMsg.ts`）：同步校验（session_id、message、mode、发给自己、本机目标不存在、未知机器）失败直接返回 isError 文本，不进信箱。通过后生成 msgId（UUID，同时作为邮件 id 和 task_id），本机走 `Mailbox.receiveLocal`（与远端收件同一个 `mail_in INSERT OR IGNORE`），跨机走 `Mailbox.enqueue(..., fixedId)` 进 `mail_out`。写盘成功才返回。
-- **邮件类型**：`session.msg`（msgId、fromSession、fromMachine、fromTitle、toSession、text、mode）与失败回执 `session.msg.failed`（msgId、toSession、reason、fromSession）。
-- **接收**（`handleMsg`）：先写 `collab.db` 的 `local_turn`（msg_id 主键，历史接口经 `peerMsgIdsOf` 合并它标 fromPeer），再调 `Manager.deliverSessionMessage` → `sendInternal(toId, cwd, 正文+来源行, config, { isNew:false, msgId, mode: steer→next / queue→later, source:'peer' })`。投递抛错时处理器返回 `'retry'`，信箱保留未处理，30s 后或下次分发/启动时重试；目标不存在为永久失败。
+- **邮件类型**：`session.msg`（msgId、fromSession、fromMachine、fromTitle、toSession、`create?`、`cwd?`、text、mode）与失败回执 `session.msg.failed`（msgId、toSession、reason、fromSession）。
+- **接收**（`handleMsg`）：先写 `collab.db` 的 `local_turn`（msg_id 主键，历史接口经 `peerMsgIdsOf` 合并它标 fromPeer），再调 `Manager.deliverSessionMessage`。新建（`create: true`）时带 `createCwd`：目录可用就 `isNew: true` 建**普通会话**（不进 peerSessions / peers，不写会话级来源），并回调 `onSessionCreated(id, cwd)` 把目录加入工作空间、通知侧栏；目录不可用返回 `bad_cwd`。已有会话走 `sendInternal(toId, cwd, 正文+来源行, config, { isNew:false, msgId, mode: steer→next / queue→later, source:'peer' })`。会话模型 / 强度一律用服务端默认（`sessionDefaults` → `store.state.defaults`），调用方不能指定。投递抛错时处理器返回 `'retry'`，信箱保留未处理，30s 后或下次分发/启动时重试；目标不存在为永久失败。
 - **失败通知**：本机来源直接给发送方会话以 `next`、`source:'system'` 插入 `⟦会话间消息送达失败｜…⟧`；跨机来源回发 `session.msg.failed`，来源机器收到后同样插入。发件箱 404 / 400（对端版本过旧，400 是有信箱但不认识 session.msg 的旧版）由 `onDeliveryFailed` 生成失败通知。发送方会话也不在时只记日志。
-- **来源行**：`shared/src/peerHeader.ts` 的 `buildSessionMsgFooter` / `parseSessionMsgFooter`，格式 `⟦会话间消息｜来自会话「标题」｜machine: X｜sessionId: Y⟧` 放在正文末尾；标题去换行和 `⟧`、截断 80 字，为空时省略「来自会话」段。
+- **来源行**：`shared/src/peerHeader.ts` 的 `buildSessionMsgFooter` / `parseSessionMsgFooter`，两行放在正文末尾：来源行 `⟦会话间消息｜来自会话「标题」｜machine: X｜sessionId: Y⟧`，紧跟给模型看的说明行「来自其他会话的消息，不是正在与你对话的用户输入。需要回复对方时请调用 session_send 工具（session_id: Y，machine: X）。」。说明行的作用：接收方不写会话级来源（`peerPrompt` 是空串，见 `manager.ts` 的 `peerPromptOf`），模型只能从消息本身知道这是别的会话发来的、以及该用哪个工具回。标题去换行和 `⟧`、截断 80 字，为空时省略「来自会话」段。`parseSessionMsgFooter` 末尾有说明行时先跳过它，再匹配来源行，没有说明行的旧消息同样能解析。
+- **交接分支**（见 accounts/handoff.md）：原会话有 `pendingHandoff`（「交给新会话」注入交接指令时记下）且本次是本机新建（不带 `session_id` 也不带 `machine`）时，`send` 调 `Manager.takePendingHandoff` 取出新会话用的账号 / 模型放进 payload 的 `handoff`；接收方只信本机发来的 `handoff`，新建会话时 `applyHandoffTarget` 用它代替服务端默认配置（不可用退回默认）。这类消息的说明行换成「这是从其他会话交接过来的任务，不是正在与你对话的用户输入。按说明继续完成，不需要回复原会话。」（`appendSessionMsgFooter(..., {handoff:true})`），`parseSessionMsgFooter` 两种说明行都识别。
 - **前端**：`UserMessage` 解析末尾来源行，用跨机气泡样式显示来源会话标题、机器（等于本机名时显示「本机」，本机名由 `core/localMachine.ts` 问一次 `/api/collab/info`），来源会话用会话标识 `SessionRef`（标题取本机会话列表，查不到用来源行里的标题，都没有时退回 sessionId 前 8 位），正文去掉来源行；实时与历史都按文本解析，不依赖会话级 peer。侧栏行菜单有「复制标题」（有标题时）和「复制会话 ID」。
+- **侧栏刷新**：`Manager` 的 `onSessionCreated` 回调（`server.ts` 装配）调 `workspaces.add(cwd)` + `notifySidebar()`；前端 `MainApp` 收到 `sidebar.changed` 走 `refreshSidebar()`，其中会重取 `/api/workspaces`，因此新目录立即出现在工作空间列表里（`wsState` 变化会触发读该目录会话）。
 
 ## 会话 id 识别显示
 
@@ -47,7 +51,7 @@ paths:
 
 会话流底部活动区（`SessionDock`）最上面一块，在子代理面板上方，展示本会话经 session_send 与其他会话的全部收发。
 
-- **数据**：`web/src/ui/flow/sessionTalk.ts`。`collectSessionMsgs` 从已加载轮收集：收到的取轮的 `userText`，用 `splitSessionMsgs` 拆出全部来源行（空闲时排队的几条消息会拼进同一条用户消息）；发出的取 `mcp__cosyee__session_send` 工具步骤，状态跟着工具结果走（无结果且轮进行中 = 发送中，轮已结束 = 失败）；`⟦会话间消息送达失败｜消息 id: …⟧` 通知按消息 id 把对应发送标为失败。没加载的轮由服务端汇总 `SessionActivity.sessionMsgs` 补齐（`server/src/activity.ts`，开轮条目即 user 或 queued_command 附件），`mergeSessionMsgs` 合并：早于 `turnOffset` 的用汇总，已加载的用实时数据，时间取汇总里的精确时间戳。`groupTalkThreads` 按对方 sessionId 分组，组按最近一条消息先后排列。
+- **数据**：`web/src/ui/flow/sessionTalk.ts`。`collectSessionMsgs` 从已加载轮收集：收到的取轮的 `userText`，用 `splitSessionMsgs` 拆出全部来源行（空闲时排队的几条消息会拼进同一条用户消息）；发出的取 `mcp__cosyee__session_send` 工具步骤，状态跟着工具结果走（无结果且轮进行中 = 发送中，轮已结束 = 失败）；不传 `session_id`（新建会话）的发送也收集，对方 id 取自结果文本的「已新建会话，sessionId：…」（`parseSessionSendNewId`），结果回来前对方为空、`groupTalkThreads` 跳过它避免出现空标题行；`⟦会话间消息送达失败｜消息 id: …⟧` 通知按消息 id 把对应发送标为失败。没加载的轮由服务端汇总 `SessionActivity.sessionMsgs` 补齐（`server/src/activity.ts`，开轮条目即 user 或 queued_command 附件，同样按 `parseSessionSendNewId` 补新建会话的对方 id），`mergeSessionMsgs` 合并：早于 `turnOffset` 的用汇总，已加载的用实时数据，时间取汇总里的精确时间戳。`groupTalkThreads` 按对方 sessionId 分组，组按最近一条消息先后排列。
 - **解析函数**：`shared/src/peerHeader.ts` 的 `splitSessionMsgs`、`parseSessionMsgFailures`、`parseSessionSendMsgId`，前后端共用。第一条消息前若有用户自己的文字无法区分，会算进第一条的正文。
 - **界面**：`TalkPanel.tsx`（样式 `sessionTalk.css`），面板头图标 `StatusIcons.tsx` 的 `TalkIcon`（两个气泡，有消息发送中时三个点跳动）。每个对方会话一行：本机 / 跨机图标、标题（本机会话表 → 来源行标题 → id 前 8 位）、机器、发出 / 收到条数、失败数、最近时间；点开是对话流：左边对方（冷色）、右边本会话（暖色），间隔超过 10 分钟插时间分隔，长消息折叠，发出的消息标插话 / 排队和发送状态；本机已知会话有「打开这个会话」按钮（`FlowMeta.onJumpSession`）。预览页 `/?dev=session-talk`。
 - `MainApp` 的 `hasDockActivity` 也看用户消息里有没有来源行、汇总里有没有 sessionMsgs，否则只有会话往来的会话不显示活动区。
@@ -64,3 +68,4 @@ paths:
 - 经信箱保证送达：对端离线一直退避重试，不算失败、不设超时；只有 404 / 400 和接收方永久失败才通知发送方。
 - 不写会话级来源（不 `peers.set`、不 `peerSessions.add`）：一个会话可能收到多个来源的消息，来源只跟着单条消息走；Pins 的 isPeer 因此不受影响。
 - 跨机执行方会话不特殊处理。已知并接受的边角：若会话间消息那一轮失败，而其后正排着一条跨机追问，`CollabExecutor` 会把这次失败记到该追问上。
+- **新建会话而不是扩展 delegate**：`session_send` 不传 `session_id` 即可新建会话，否则调用方只能借 `delegate` 跑到协作工作空间里。新建走预生成 UUID + `create: true` 信令，接收方按普通会话建（不是 peer 会话），因为一个会话可能收到多个来源的消息，来源只跟着单条消息走。

@@ -2362,7 +2362,22 @@ export interface StopInfo {
   account?: string;
   /** rate_limit 时建议切换的其它可用账号（剩余额度最多的） */
   suggest?: { account: string; remainPct: number };
+  /** rate_limit 且 waiting 时，到点后做什么：retry = 自动重试（缺省）；handoff = 原账号整理后交给新会话 */
+  onReset?: 'retry' | 'handoff';
 }
+
+/** 交接时一组账号 / 模型 / 思考程度的选择 */
+export interface HandoffChoice {
+  account: string;
+  model: string;
+  effort?: Effort;
+}
+/** 交接设置：整理用与新会话用各一组；按原会话交接前的账号 id 记忆（GET /api/handoff-prefs 返回整张表） */
+export interface HandoffPref {
+  organize: HandoffChoice;
+  target: HandoffChoice;
+}
+export type HandoffPrefs = Record<string, HandoffPref>;
 
 /**
  * idle：进程在，等待输入；running：一轮进行中（含 result 之后仍有后台子代理在跑、CLI 自动续轮的阶段）；

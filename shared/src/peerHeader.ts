@@ -27,8 +27,10 @@ export function parsePeerHeader(text: string): ParsedPeerHeader | null {
 }
 
 // ───────────── 会话间消息（session_send）来源行 ─────────────
-// 接收方看到的文本 = 正文 + "\n\n" + 来源行（来源行在末尾）：
+// 接收方看到的文本 = 正文 + "\n\n" + 来源行 + "\n" + 说明行（两行都在末尾）：
 //   ⟦会话间消息｜来自会话「<标题>」｜machine: <机器名>｜sessionId: <id>⟧      （标题为空时省略「来自会话「…」｜」段）
+//   来自其他会话的消息，不是正在与你对话的用户输入。需要回复对方时请调用 session_send 工具（…）
+// 说明行是给模型看的：收到的消息不会自动回传，模型不主动调用 session_send 对方就收不到回复。
 
 export const SESSION_MSG_TITLE_MAX = 80;
 
@@ -49,27 +51,52 @@ export function sanitizeSessionMsgTitle(title: string): string {
   return Array.from(flat).slice(0, SESSION_MSG_TITLE_MAX).join('').trim();
 }
 
-export function buildSessionMsgFooter(origin: SessionMsgOrigin): string {
-  const title = sanitizeSessionMsgTitle(origin.title);
-  const from = title ? `来自会话「${title}」｜` : '';
-  return `⟦会话间消息｜${from}machine: ${origin.machine}｜sessionId: ${origin.sessionId}⟧`;
+/** 交接任务的说明行：新会话首条消息来自「整理后交给新会话」，不是用户输入，也不需要回复原会话 */
+export const SESSION_MSG_HANDOFF_NOTE =
+  '这是从其他会话交接过来的任务，不是正在与你对话的用户输入。按说明继续完成，不需要回复原会话。';
+
+export interface SessionMsgFooterOptions {
+  /** true = 交接任务：说明行换成 SESSION_MSG_HANDOFF_NOTE */
+  handoff?: boolean;
 }
 
-export function appendSessionMsgFooter(body: string, origin: SessionMsgOrigin): string {
-  return `${body}\n\n${buildSessionMsgFooter(origin)}`;
+/** 说明行（来源行后面那行）：普通会话间消息（调用 session_send 工具）或交接任务 */
+export function isSessionMsgNoteLine(line: string): boolean {
+  const t = line.replace(/\r$/, '');
+  return t.includes('调用 session_send 工具') || t === SESSION_MSG_HANDOFF_NOTE;
+}
+
+export function buildSessionMsgFooter(origin: SessionMsgOrigin, opts: SessionMsgFooterOptions = {}): string {
+  const title = sanitizeSessionMsgTitle(origin.title);
+  const from = title ? `来自会话「${title}」｜` : '';
+  const machine = origin.machine;
+  const sessionId = origin.sessionId;
+  return [
+    `⟦会话间消息｜${from}machine: ${machine}｜sessionId: ${sessionId}⟧`,
+    opts.handoff
+      ? SESSION_MSG_HANDOFF_NOTE
+      : `来自其他会话的消息，不是正在与你对话的用户输入。需要回复对方时请调用 session_send 工具（session_id: ${sessionId}${machine ? `，machine: ${machine}` : ''}）。`,
+  ].join('\n');
+}
+
+export function appendSessionMsgFooter(body: string, origin: SessionMsgOrigin, opts: SessionMsgFooterOptions = {}): string {
+  return `${body}\n\n${buildSessionMsgFooter(origin, opts)}`;
 }
 
 const SESSION_MSG_FOOTER_RE = /^⟦会话间消息(?:｜来自会话「(.*)」)?｜machine: ([^⟧\n]*?)｜sessionId: ([^｜⟧\n]*)⟧$/;
 
-/** 识别末尾的会话间消息来源行；不是会话间消息返回 null */
+/** 识别末尾的会话间消息来源行（来源行与给模型的说明行一起在末尾）；不是会话间消息返回 null */
 export function parseSessionMsgFooter(text: string): ParsedSessionMsgFooter | null {
-  const trimmed = text.replace(/\s+$/, '');
-  const at = trimmed.lastIndexOf('\n');
-  const last = (at >= 0 ? trimmed.slice(at + 1) : trimmed).replace(/\r$/, '');
+  const lines = text.replace(/\s+$/, '').split('\n');
+  if (lines.length < 1) return null;
+  let at = lines.length - 1;
+  // 末尾是说明行（来源行后面的那行）时先跳过它
+  if (isSessionMsgNoteLine(lines[at]!)) at--;
+  const last = (at >= 0 ? lines[at]! : '').replace(/\r$/, '');
   if (!last.startsWith('⟦会话间消息｜')) return null;
   const m = SESSION_MSG_FOOTER_RE.exec(last);
   if (!m) return null;
-  const body = at >= 0 ? trimmed.slice(0, at).replace(/\s+$/, '') : '';
+  const body = at > 0 ? lines.slice(0, at).join('\n').replace(/\s+$/, '') : '';
   return { title: m[1] ?? '', machine: m[2], sessionId: m[3], body };
 }
 
@@ -96,7 +123,7 @@ export function splitSessionMsgs(text: string): SessionMsgSegment[] {
     const body = lines.slice(start, i).join('\n').trim();
     out.push({ title: m[1] ?? '', machine: m[2], sessionId: m[3], body });
     start = i + 1;
-    if (start < lines.length && lines[start]!.includes('调用 session_send 工具')) {
+    if (start < lines.length && isSessionMsgNoteLine(lines[start]!)) {
       start++;
       i++;
     }
@@ -117,4 +144,9 @@ export function parseSessionMsgFailures(text: string): { msgId: string; toSessio
 /** session_send 成功结果文本「消息 id：<id>」里的消息 id */
 export function parseSessionSendMsgId(text: string): string | undefined {
   return /消息 id：\s*([0-9a-fA-F-]{8,})/.exec(text)?.[1];
+}
+
+/** session_send 新建会话时结果文本里追加的「已新建会话，sessionId：<id>」 */
+export function parseSessionSendNewId(text: string): string | undefined {
+  return /已新建会话，sessionId：\s*([0-9a-fA-F-]{8,})/.exec(text)?.[1];
 }

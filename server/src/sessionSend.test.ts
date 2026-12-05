@@ -75,4 +75,47 @@ describe('Manager.deliverSessionMessage', () => {
     expect(await manager.sessionExists('44444444-4444-4444-8444-444444444444')).toBe(false);
     expect(await manager.sessionExists(TO)).toBe(true);
   });
+
+  it('createCwd 存在 → 按新会话发送，通知外层新会话', async () => {
+    const created: Array<[string, string]> = [];
+    const store2 = new StateStore(path.join(dir, 'state2.json'));
+    const dots2 = new DotState(store2);
+    manager = new Manager({
+      dots: dots2,
+      sessions: new Sessions(dots2),
+      claudePath: 'node',
+      onSessionCreated: (id, cwd) => created.push([id, cwd]),
+    });
+    sent = [];
+    vi.spyOn(manager as unknown as { sendInternal: (...a: unknown[]) => void }, 'sendInternal').mockImplementation(
+      (...a: unknown[]) => {
+        sent.push({ id: a[0] as string, cwd: a[1] as string, text: a[2] as string, opts: a[4] as Record<string, unknown> });
+      },
+    );
+    const id = '55555555-5555-4555-8555-555555555555';
+    const res = await manager.deliverSessionMessage({ toId: id, text: 'x', msgId: randomUUID(), mode: 'next', createCwd: dir });
+    expect(res).toBe('ok');
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ id, cwd: dir });
+    expect((sent[0].opts as { isNew: boolean }).isNew).toBe(true);
+    expect(created).toEqual([[id, dir]]);
+  });
+
+  it('createCwd 不可用返回 bad_cwd，不建会话', async () => {
+    const res = await manager.deliverSessionMessage({
+      toId: '66666666-6666-4666-8666-666666666666',
+      text: 'x',
+      msgId: randomUUID(),
+      mode: 'next',
+      createCwd: path.join(dir, 'not-exist'),
+    });
+    expect(res).toBe('bad_cwd');
+    expect(sent).toHaveLength(0);
+  });
+
+  it('cwdOfSession：内存没有时查磁盘记录，非法 id 返回 null', async () => {
+    expect(await manager.cwdOfSession(TO)).toBe(dir);
+    expect(await manager.cwdOfSession('../x')).toBeNull();
+    expect(await manager.cwdOfSession('77777777-7777-4777-8777-777777777777')).toBeNull();
+  });
 });

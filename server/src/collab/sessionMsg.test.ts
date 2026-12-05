@@ -1,5 +1,5 @@
 import type { CollabPeer } from '@cosyee/shared';
-import { buildSessionMsgFooter, parseSessionMsgFooter } from '@cosyee/shared';
+import { SESSION_MSG_HANDOFF_NOTE, buildSessionMsgFooter, parseSessionMsgFooter } from '@cosyee/shared';
 import { describe, expect, it, vi } from 'vitest';
 import { DELEGATE_TOOL_NAMES, DELEGATE_TOOLS } from '../delegate/mcp.js';
 import { CollabDb } from './db.js';
@@ -27,30 +27,44 @@ function peer(name: string): CollabPeer {
   return { name, agent: name, url: `http://100.64.0.9:7878`, online: true };
 }
 
-function makeManager(existing: string[] = [TO, FROM]) {
+function makeManager(existing: string[] = [TO, FROM], cwdOf: Record<string, string> = { [FROM]: '/work/from' }) {
   const delivered: SessionMsgDelivery[] = [];
   const state = { failNext: 0 };
+  // 待交接记录：key = 发送方会话；取走即消费
+  const pending = new Map<string, { account: string; model: string; effort?: 'high' }>();
+  const taken: string[] = [];
   return {
     delivered,
     state,
+    pending,
+    taken,
+    takePendingHandoff: (id: string) => {
+      taken.push(id);
+      const p = pending.get(id) ?? null;
+      pending.delete(id);
+      return p;
+    },
     sessionExists: async (id: string) => existing.includes(id),
-    deliverSessionMessage: async (p: SessionMsgDelivery) => {
+    cwdOfSession: async (id: string) => cwdOf[id] ?? null,
+    deliverSessionMessage: async (p: SessionMsgDelivery): Promise<'ok' | 'not_found' | 'bad_cwd'> => {
       if (state.failNext > 0) {
         state.failNext -= 1;
         throw new Error('stdin 写入失败');
       }
-      if (!existing.includes(p.toId)) return 'not_found' as const;
+      if (!existing.includes(p.toId) && !p.createCwd) return 'not_found' as const;
       delivered.push(p);
       return 'ok' as const;
     },
   };
 }
 
-function setup(opts: { self?: string; peers?: Map<string, CollabPeer>; fetch?: typeof fetch; existing?: string[] } = {}) {
+function setup(
+  opts: { self?: string; peers?: Map<string, CollabPeer>; fetch?: typeof fetch; existing?: string[]; cwdOf?: Record<string, string> } = {},
+) {
   const db = new CollabDb(':memory:');
   const peers = makePeers(opts.self ?? 'win-a', opts.peers);
   const mailbox = new Mailbox({ db, peers, fetch: opts.fetch, backoffMs: [60_000], redispatchMs: 60_000 });
-  const manager = makeManager(opts.existing);
+  const manager = makeManager(opts.existing, opts.cwdOf);
   const logs: string[] = [];
   const messenger = new SessionMessenger({
     db,
@@ -73,24 +87,34 @@ async function waitUntil(cond: () => boolean, timeoutMs = 2000): Promise<void> {
 }
 
 describe('会话间消息来源行', () => {
-  it('构造并解析，正文去掉末尾来源行', () => {
+  it('构造并解析，正文去掉末尾来源行与说明行', () => {
     const footer = buildSessionMsgFooter({ title: '计划', machine: 'win-a', sessionId: FROM });
-    expect(footer).toBe(`⟦会话间消息｜来自会话「计划」｜machine: win-a｜sessionId: ${FROM}⟧`);
+    expect(footer).toBe(
+      [
+        `⟦会话间消息｜来自会话「计划」｜machine: win-a｜sessionId: ${FROM}⟧`,
+        `来自其他会话的消息，不是正在与你对话的用户输入。需要回复对方时请调用 session_send 工具（session_id: ${FROM}，machine: win-a）。`,
+      ].join('\n'),
+    );
     const parsed = parseSessionMsgFooter(`第一行\n\n第二行\n\n${footer}`);
     expect(parsed).toEqual({ title: '计划', machine: 'win-a', sessionId: FROM, body: '第一行\n\n第二行' });
   });
 
   it('标题为空时省略来自会话段', () => {
     const footer = buildSessionMsgFooter({ title: '', machine: 'win-a', sessionId: FROM });
-    expect(footer).toBe(`⟦会话间消息｜machine: win-a｜sessionId: ${FROM}⟧`);
+    expect(footer.split('\n')[0]).toBe(`⟦会话间消息｜machine: win-a｜sessionId: ${FROM}⟧`);
     expect(parseSessionMsgFooter(`hi\n\n${footer}`)).toEqual({ title: '', machine: 'win-a', sessionId: FROM, body: 'hi' });
   });
 
   it('标题里的换行和 ⟧ 换成空格，超过 80 字截断', () => {
     const footer = buildSessionMsgFooter({ title: 'a\nb⟧c', machine: 'm', sessionId: 's' });
-    expect(footer).toBe('⟦会话间消息｜来自会话「a b c」｜machine: m｜sessionId: s⟧');
+    expect(footer.split('\n')[0]).toBe('⟦会话间消息｜来自会话「a b c」｜machine: m｜sessionId: s⟧');
     const long = buildSessionMsgFooter({ title: '长'.repeat(120), machine: 'm', sessionId: 's' });
     expect(parseSessionMsgFooter(`x\n\n${long}`)?.title).toBe('长'.repeat(80));
+  });
+
+  it('没有说明行的旧消息仍能解析', () => {
+    const legacy = `⟦会话间消息｜来自会话「旧」｜machine: m｜sessionId: s⟧`;
+    expect(parseSessionMsgFooter(`hi\n\n${legacy}`)).toEqual({ title: '旧', machine: 'm', sessionId: 's', body: 'hi' });
   });
 
   it('不是来源行返回 null', () => {
@@ -101,7 +125,6 @@ describe('会话间消息来源行', () => {
 
 describe('session_send 同步校验', () => {
   it.each([
-    ['session_id 为空', { session_id: '', message: 'x' }, 'session_id 不能为空'],
     ['session_id 非法', { session_id: '../x', message: 'x' }, 'session_id 不合法'],
     ['message 为空', { session_id: TO, message: '  ' }, 'message 不能为空'],
     ['mode 非法', { session_id: TO, message: 'x', mode: 'now' }, 'mode 只能是 steer 或 queue'],
@@ -116,6 +139,154 @@ describe('session_send 同步校验', () => {
     expect(res.ok ? '' : res.error).toContain(text);
     expect(db.listUnprocessedMailIn()).toHaveLength(0);
     expect(db.listPendingMailOutPeers()).toHaveLength(0);
+    mailbox.stop();
+    db.close();
+  });
+
+  it('新建会话时发送方也没有工作目录 → 拒绝并说明', async () => {
+    const { messenger, db, mailbox } = setup({ cwdOf: {} });
+    const res = await messenger.send(FROM, { message: 'x' });
+    expect(res.ok).toBe(false);
+    expect(res.ok ? '' : res.error).toContain('新建会话需要工作目录');
+    mailbox.stop();
+    db.close();
+  });
+});
+
+describe('session_send 新建会话', () => {
+  it('不传 session_id：返回新会话 id，payload 带 create 与发送方目录', async () => {
+    const { messenger, db, mailbox, manager } = setup();
+    const res = await messenger.send(FROM, { message: '新任务' });
+    expect(res.ok).toBe(true);
+    if (!res.ok) throw new Error('unreachable');
+    expect(res.created).toBe(true);
+    expect(res.sessionId).toBeTruthy();
+    expect(res.sessionId).not.toBe(FROM);
+    const payload = JSON.parse(db.getMailIn(res.msgId)!.payload);
+    expect(payload).toMatchObject({ create: true, cwd: '/work/from', toSession: res.sessionId });
+    await mailbox.drainDispatch();
+    expect(manager.delivered).toHaveLength(1);
+    expect(manager.delivered[0]).toMatchObject({ toId: res.sessionId, createCwd: '/work/from' });
+    mailbox.stop();
+    db.close();
+  });
+
+  it('显式 cwd 优先于发送方目录', async () => {
+    const { messenger, db, mailbox, manager } = setup();
+    const res = await messenger.send(FROM, { message: 'x', cwd: '/work/other' });
+    if (!res.ok) throw new Error('unreachable');
+    await mailbox.drainDispatch();
+    expect(manager.delivered[0].createCwd).toBe('/work/other');
+    mailbox.stop();
+    db.close();
+  });
+
+  it('跨机新建不带 cwd 时 payload 没有 cwd，由对端用协作工作空间', async () => {
+    const sent: MailEnvelope[] = [];
+    const fetchMock = vi.fn(async (_u: string | URL | Request, init?: RequestInit) => {
+      sent.push(JSON.parse(String(init?.body)) as MailEnvelope);
+      return new Response('{}', { status: 200 });
+    });
+    const { messenger, db, mailbox } = setup({
+      peers: new Map([['mac-b', peer('mac-b')]]),
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+    const res = await messenger.send(FROM, { machine: 'mac-b', message: 'x' });
+    expect(res.ok).toBe(true);
+    if (!res.ok) throw new Error('unreachable');
+    await waitUntil(() => sent.length === 1);
+    const payload = sent[0].payload as Record<string, unknown>;
+    expect(payload.create).toBe(true);
+    expect(payload).not.toHaveProperty('cwd');
+    expect(payload.toSession).toBe(res.sessionId);
+    mailbox.stop();
+    db.close();
+  });
+
+  it('新建目录不可用 → 永久失败并给发送方通知', async () => {
+    const { mailbox, db, manager } = setup({ existing: [FROM] });
+    const id = 'abcdefab-0000-4000-8000-000000000009';
+    const newId = '99999999-0000-4000-8000-000000000010';
+    manager.deliverSessionMessage = async (p: SessionMsgDelivery) => {
+      if (p.createCwd && p.createCwd === '/nope') return 'bad_cwd' as const;
+      manager.delivered.push(p);
+      return 'ok' as const;
+    };
+    mailbox.receiveLocal(id, 'session.msg', id, 1, {
+      msgId: id,
+      fromSession: FROM,
+      fromMachine: 'win-a',
+      fromTitle: '',
+      toSession: newId,
+      create: true,
+      cwd: '/nope',
+      text: 'hi',
+      mode: 'steer',
+    });
+    await mailbox.drainDispatch();
+    const row = db.getMailIn(id)!;
+    expect(row.processed_at).not.toBeNull();
+    expect(row.error).toContain('工作目录不可用：/nope');
+    expect(manager.delivered).toHaveLength(1);
+    expect(manager.delivered[0].text).toContain('工作目录不可用：/nope');
+    mailbox.stop();
+    db.close();
+  });
+});
+
+describe('交接：session_send 消费待交接记录', () => {
+  const HANDOFF = { account: 'acc-b', model: 'opus', effort: 'high' as const };
+
+  it('本机新建（不带 session_id 也不带 machine）：消费并把 handoff 带进 payload 与投递，说明行换成交接文案', async () => {
+    const { messenger, db, mailbox, manager } = setup();
+    manager.pending.set(FROM, HANDOFF);
+    const res = await messenger.send(FROM, { message: '交接说明' });
+    if (!res.ok) throw new Error('unreachable');
+    expect(JSON.parse(db.getMailIn(res.msgId)!.payload)).toMatchObject({ create: true, handoff: HANDOFF });
+    expect(manager.pending.has(FROM)).toBe(false);
+    await mailbox.drainDispatch();
+    expect(manager.delivered[0]).toMatchObject({ toId: res.sessionId, handoff: HANDOFF });
+    expect(manager.delivered[0].text.split('\n').at(-1)).toBe(SESSION_MSG_HANDOFF_NOTE);
+    expect(parseSessionMsgFooter(manager.delivered[0].text)?.body).toBe('交接说明');
+    // 只消费一次：同一发送方再次新建不再带 handoff
+    const again = await messenger.send(FROM, { message: '另一个' });
+    if (!again.ok) throw new Error('unreachable');
+    expect(JSON.parse(db.getMailIn(again.msgId)!.payload).handoff).toBeUndefined();
+    mailbox.stop();
+    db.close();
+  });
+
+  it('带 session_id 或 machine 的调用不消费', async () => {
+    const peers = new Map([['mac-b', peer('mac-b')]]);
+    const { messenger, db, mailbox, manager } = setup({ peers });
+    manager.pending.set(FROM, HANDOFF);
+    const toExisting = await messenger.send(FROM, { message: 'x', session_id: TO });
+    expect(toExisting.ok).toBe(true);
+    const remote = await messenger.send(FROM, { message: 'y', machine: 'mac-b' });
+    expect(remote.ok).toBe(true);
+    expect(manager.taken).toEqual([]);
+    expect(manager.pending.get(FROM)).toEqual(HANDOFF);
+    await mailbox.drainDispatch();
+    expect(manager.delivered.every((d) => d.handoff === undefined)).toBe(true);
+    mailbox.stop();
+    db.close();
+  });
+
+  it('跨机来源的 payload 里带 handoff 会被忽略（不能指定本机新会话的账号 / 模型）', async () => {
+    const { mailbox, db, manager } = setup({ self: 'mac-b', peers: new Map([['win-a', peer('win-a')]]) });
+    const id = 'ffffffff-0000-4000-8000-0000000000a1';
+    mailbox.receive({
+      id,
+      from: 'win-a',
+      type: 'session.msg',
+      taskId: id,
+      turn: 1,
+      payload: { msgId: id, fromSession: FROM, fromMachine: 'win-a', fromTitle: '远端', toSession: TO, create: true, cwd: '/work/x', handoff: HANDOFF, text: '你好', mode: 'steer' },
+      createdAt: 1,
+    });
+    await mailbox.drainDispatch();
+    expect(manager.delivered[0].handoff).toBeUndefined();
+    expect(manager.delivered[0].text).not.toContain(SESSION_MSG_HANDOFF_NOTE);
     mailbox.stop();
     db.close();
   });
@@ -134,7 +305,12 @@ describe('本机 session.msg', () => {
     const d = manager.delivered[0];
     expect(d).toMatchObject({ toId: TO, msgId: res.msgId, mode: 'next', source: 'peer' });
     expect(d.text).toBe(
-      `请改用方案 B\n\n⟦会话间消息｜来自会话「我的会话」｜machine: win-a｜sessionId: ${FROM}⟧`,
+      [
+        '请改用方案 B',
+        '',
+        `⟦会话间消息｜来自会话「我的会话」｜machine: win-a｜sessionId: ${FROM}⟧`,
+        `来自其他会话的消息，不是正在与你对话的用户输入。需要回复对方时请调用 session_send 工具（session_id: ${FROM}，machine: win-a）。`,
+      ].join('\n'),
     );
     expect(db.listLocalTurnMsgIdsBySession(TO)).toEqual([res.msgId]);
     mailbox.stop();
@@ -365,16 +541,21 @@ describe('跨机 session.msg', () => {
 describe('工具定义', () => {
   it('文字与参数一字不差', () => {
     expect(SESSION_SEND_FULL_NAME).toBe('mcp__cosyee__session_send');
-    expect(SESSION_SEND_TOOL.description).toBe('把一条消息发给另一个 Cosyee 会话（本机或其他机器），立即返回消息 id，不等对方处理。');
+    expect(SESSION_SEND_TOOL.description).toBe(
+      '把一条消息发给另一个 Cosyee 会话（本机或其他机器），立即返回消息 id，不等对方处理。不传 session_id 时新建一个会话并把这句作为它的第一条消息，返回文本里会给出新会话 id。',
+    );
     const p = SESSION_SEND_TOOL.inputSchema.properties;
-    expect(p.session_id.description).toBe('目标会话的 sessionId');
+    expect(p.session_id.description).toBe('目标会话的 sessionId；不填则新建一个会话，新会话 id 在返回文本里给出');
     expect(p.machine.description).toBe('目标会话所在的机器名，本机不填');
+    expect(p.cwd.description).toBe(
+      '新建会话的工作目录（绝对路径）；不填时本机目标用你当前的工作目录，跨机目标用对端的协作工作空间。目标会话已存在时忽略',
+    );
     expect(p.message.description).toBe('要发给对方的完整内容。对方看不到本会话的上下文，结论和要求要写全。');
     expect(p.mode.enum).toEqual(['steer', 'queue']);
     expect(p.mode.description).toBe(
       'steer（默认）：对方正在执行时插入当前这一轮，用于纠正或补充对方手上的任务；queue：对方当前任务结束后再执行，用于交给对方一件独立的事。',
     );
-    expect(SESSION_SEND_TOOL.inputSchema.required).toEqual(['session_id', 'message']);
+    expect(SESSION_SEND_TOOL.inputSchema.required).toEqual(['message']);
   });
 
   it('委派子代理的工具清单里没有 session_send', () => {

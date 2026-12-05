@@ -28,7 +28,7 @@ import {
   planHandoffMessage,
   isLockedTool,
 } from '@cosyee/shared';
-import type { AppliedSettings, ClientMsg, CliModel, ContextUsage, CosyeeUserEvent, DrainStateView, Effort, LedgerAccountKind, LedgerBackend, PeerOrigin, PendingPrompt, PlanStatus, PromptReply, QueueItem, QueueMode, ReplySource, ServerMsg, SessionConfig, SkillDetail, SkillMode, SkillSaveResult, StopInfo, StopKind, VideoJobView, WaitingDetail } from '@cosyee/shared';
+import type { AppliedSettings, ClientMsg, HandoffChoice, HandoffPref, CliModel, ContextUsage, CosyeeUserEvent, DrainStateView, Effort, LedgerAccountKind, LedgerBackend, PeerOrigin, PendingPrompt, PlanStatus, PromptReply, QueueItem, QueueMode, ReplySource, ServerMsg, SessionConfig, SkillDetail, SkillMode, SkillSaveResult, StopInfo, StopKind, VideoJobView, WaitingDetail } from '@cosyee/shared';
 import { readApiConfig, readEffectiveApiConfig } from '../accounts/api-config.js';
 import { DEFAULT_ID } from '../accounts/index.js';
 import { AccountSwitchLog, type AccountSwitchLogEntry } from '../accounts/switchLog.js';
@@ -43,7 +43,8 @@ import { DELEGATE_AUX_TOOL_NAMES, DELEGATE_TOOL_NAME } from '../delegate/mcp.js'
 import { delegateQuota } from '../delegate/quota.js';
 import { accountCandidates, delegateAvailability, fallbackRoute, resolveRoute, routeDefaults, routeFallbacks, routeStatus, type RouteDeps } from '../delegate/routes.js';
 import type { DelegateIndexEntry, DelegateRecorder, PersistedJob } from '../delegate/record.js';
-import { baseClaudeHome, claudeJsonPath, cosyeeHome, isSafeId, isSessionUuid, normalizeDir } from '../paths.js';
+import { baseClaudeHome, claudeJsonPath, cosyeeHome, isExistingDir, isSafeId, isSessionUuid, normalizeDir } from '../paths.js';
+import type { SessionSendResult } from '../collab/sessionMsg.js';
 import type { Pins } from '../pins.js';
 import { sanitizeReplySources } from '../replies.js';
 import type { Sessions } from '../sessions.js';
@@ -57,6 +58,7 @@ import { MAX_AUTO_RETRIES, RATE_LIMIT_BUFFER_MS, RATE_LIMIT_FALLBACK_MS, type St
 import { ToolProfiles } from '../toolProfiles.js';
 import { AGENT_NAME_RE, HttpError, type PlanRecord, TOOL_NAME_RE, parseSubagents } from '../workspaces.js';
 import { type AlignAccount, alignSessionConfig, modelAvailable } from './accountAlign.js';
+import { HANDOFF_INSTRUCTION, HANDOFF_PENDING_TTL_MS } from './handoff.js';
 import { AutoTitle } from './autotitle.js';
 import { CompactAdvisor, type CompactLimits } from './compactAdvisor.js';
 import { IdleCompactWatch, idleCheckText } from './idleCompact.js';
@@ -184,6 +186,14 @@ export interface ManagerOptions {
    * 由 server 接到 StateStore.rememberModelChoice / setLastDraftAccount（与 /api/defaults、draft-account 共用同一批方法）。
    */
   onNewSessionStart?: (account: string, config: SessionConfig) => void;
+  /** 会话间消息新建会话时用的默认配置（不传 = 内置 sonnet / medium） */
+  sessionDefaults?: () => SessionConfig | null;
+  /** 会话间消息新建会话后通知外层（如把新目录加入工作空间列表、刷新侧栏） */
+  onSessionCreated?: (sessionId: string, cwd: string) => void;
+  /** 取某账号的交接设置记忆（到点自动交接时取整理用设置；没有返回 null） */
+  handoffPrefOf?: (account: string) => HandoffPref | null;
+  /** 用户发起交接时记下本次设置（key = 原会话交接前的账号），由 server 接到 StateStore.setHandoffPref */
+  onHandoffStarted?: (fromAccount: string, pref: HandoffPref) => void;
 }
 
 /** 会话级账号切换状态事件 */
@@ -602,7 +612,13 @@ export class Manager {
   private peerTurnListener: PeerTurnListener | null = null;
   private peerSessions = new Set<string>();
   /** 会话间消息（session_send）发送入口，由 server 装配后注入（Runner 的 session_send 工具回调用） */
-  private sessionSender: ((fromId: string, args: Record<string, unknown>) => Promise<{ ok: true; msgId: string } | { ok: false; error: string }>) | null = null;
+  private sessionSender: ((fromId: string, args: Record<string, unknown>) => Promise<SessionSendResult>) | null = null;
+  private readonly sessionDefaults: () => SessionConfig | null;
+  private readonly onSessionCreated?: (sessionId: string, cwd: string) => void;
+  private readonly handoffPrefOf?: (account: string) => HandoffPref | null;
+  private readonly onHandoffStarted?: (fromAccount: string, pref: HandoffPref) => void;
+  /** 已注入交接指令、等原会话用 session_send 新建会话的记录（内存，30 分钟过期） */
+  private pendingHandoffs = new Map<string, { target: HandoffChoice; at: number }>();
   /** 本进程已投递过的会话间消息 id（崩溃重分发 / 临时失败重试时防重复轮次） */
   private deliveredSessionMsgs = new Set<string>();
   private readonly plans?: PlanStore;
@@ -721,6 +737,10 @@ export class Manager {
     this.onAccountSwitch = opts.onAccountSwitch;
     this.suggestAccount = opts.suggestAccount;
     this.onNewSessionStart = opts.onNewSessionStart;
+    this.sessionDefaults = opts.sessionDefaults ?? (() => null);
+    this.onSessionCreated = opts.onSessionCreated;
+    this.handoffPrefOf = opts.handoffPrefOf;
+    this.onHandoffStarted = opts.onHandoffStarted;
     this.evolve = opts.evolve;
     if (opts.resumeExtras) this.resumeExtrasProviders.push(opts.resumeExtras);
     this.claudePath = opts.claudePath;
@@ -1681,7 +1701,7 @@ export class Manager {
   }
 
   /** 注入会话间消息发送入口（session_send 工具） */
-  setSessionSender(fn: ((fromId: string, args: Record<string, unknown>) => Promise<{ ok: true; msgId: string } | { ok: false; error: string }>) | null): void {
+  setSessionSender(fn: ((fromId: string, args: Record<string, unknown>) => Promise<SessionSendResult>) | null): void {
     this.sessionSender = fn;
   }
 
@@ -1691,10 +1711,17 @@ export class Manager {
     return Boolean(this.cwdOf.get(id) ?? (await this.sessions.findCwd(id)));
   }
 
+  /** 本机会话的工作目录（内存或磁盘记录；找不到返回 null） */
+  async cwdOfSession(id: string): Promise<string | null> {
+    if (!isSafeId(id)) return null;
+    return this.cwdOf.get(id) ?? (await this.sessions.findCwd(id)) ?? null;
+  }
+
   /**
    * 会话间消息投递（session_send 的接收侧）：返回 'ok' 表示已写入 stdin / 已开始执行 / 已写入 queueStore 排队；
-   * 'not_found' 表示目标会话不存在（永久失败）；其余异常（如写 stdin 失败）原样抛出，由信箱保留重试。
-   * 同一 msgId 重复调用不产生重复轮次。不写会话级来源（peers / peerSessions）。
+   * 'not_found' 表示目标会话不存在且没指定 cwd（永久失败）；'bad_cwd' 表示要新建但目录不可用。
+   * createCwd 有值 = 目标不存在时按普通会话新建（不进 peerSessions / peers），新会话 id 由调用方先用 session_id 决定。
+   * 其余异常（如写 stdin 失败）原样抛出，由信箱保留重试。同一 msgId 重复调用不产生重复轮次。不写会话级来源。
    */
   async deliverSessionMessage(p: {
     toId: string;
@@ -1702,7 +1729,11 @@ export class Manager {
     msgId: string;
     mode: 'next' | 'later';
     source?: 'peer' | 'system';
-  }): Promise<'ok' | 'not_found'> {
+    /** 新建会话的目录；目标已存在时忽略 */
+    createCwd?: string;
+    /** 交接任务：新建会话时绑定到该账号并用指定模型 / 思考程度（校验不过退回服务端默认配置） */
+    handoff?: HandoffChoice;
+  }): Promise<'ok' | 'not_found' | 'bad_cwd'> {
     this.requireId(p.toId);
     this.requireMsgId(p.msgId);
     if (this.deliveredSessionMsgs.has(p.msgId)) return 'ok';
@@ -1713,12 +1744,77 @@ export class Manager {
       this.deliveredSessionMsgs.add(p.msgId);
       return 'ok';
     }
-    const cwd = this.cwdOf.get(p.toId) ?? (await this.sessions.findCwd(p.toId));
-    if (!cwd) return 'not_found';
-    const config = this.configs?.get(p.toId) ?? { model: 'sonnet', effort: 'medium' };
-    this.sendInternal(p.toId, cwd, p.text, config, { isNew: false, msgId: p.msgId, mode: p.mode, source: p.source ?? 'peer' });
+    let cwd = this.cwdOf.get(p.toId) ?? (await this.sessions.findCwd(p.toId));
+    const creating = !cwd && typeof p.createCwd === 'string' && p.createCwd.trim() !== '';
+    if (!cwd && !creating) return 'not_found';
+    if (creating) {
+      const target = normalizeDir(p.createCwd!);
+      if (!isExistingDir(target)) return 'bad_cwd';
+      cwd = target;
+    }
+    let config =
+      (creating ? null : (this.configs?.get(p.toId) ?? null)) ?? this.sessionDefaults() ?? { model: 'sonnet', effort: 'medium' };
+    if (creating && p.handoff) config = this.applyHandoffTarget(p.toId, p.handoff, config);
+    this.sendInternal(p.toId, cwd!, p.text, config, {
+      isNew: creating,
+      msgId: p.msgId,
+      mode: p.mode,
+      source: p.source ?? 'peer',
+    });
     this.deliveredSessionMsgs.add(p.msgId);
+    if (creating) {
+      try {
+        this.onSessionCreated?.(p.toId, cwd!);
+      } catch { /* 通知失败不影响投递 */ }
+    }
     return 'ok';
+  }
+
+  /**
+   * 交接的新会话：先对目标账号 / 模型再校验一遍，通过就绑定账号并把会话配置设为指定模型 / 思考程度（须在首条消息发出前调用）；
+   * 不通过退回传入的默认配置并 warn。
+   */
+  private applyHandoffTarget(newId: string, target: HandoffChoice, base: SessionConfig): SessionConfig {
+    const v = this.validateHandoffChoice(newId, target);
+    if (!v.ok) {
+      console.warn(`[handoff] 新会话 ${newId} 的交接设置不可用，退回默认配置：${v.error}`);
+      return base;
+    }
+    this.accounts!.bind(newId, target.account);
+    this.configs?.set(newId, base);
+    return this.applyModelToSession(newId, target.account, target.model, target.effort) ?? base;
+  }
+
+  /** 单组交接设置校验：账号可用、模型在该账号可用 */
+  private validateHandoffChoice(
+    id: string,
+    c: HandoffChoice,
+  ): { ok: true } | { ok: false; error: string; code: 400 | 404 | 409 | 410 } {
+    if (!this.accounts) return { ok: false, error: '多账号未启用', code: 400 };
+    const check = this.accounts.validateTarget?.(c.account);
+    if (check && !check.ok) return { ok: false, error: check.error, code: check.code };
+    if (!this.modelAvailableOnAccount(id, c.account, c.model)) {
+      return { ok: false, error: `该账号不支持模型 ${c.model}`, code: 400 };
+    }
+    return { ok: true };
+  }
+
+  /** 取走原会话的待交接记录（session_send 新建会话时消费）；没有或已过期返回 null */
+  takePendingHandoff(id: string): HandoffChoice | null {
+    const p = this.pendingHandoffs.get(id);
+    if (!p) return null;
+    this.pendingHandoffs.delete(id);
+    if (this.now() - p.at > HANDOFF_PENDING_TTL_MS) return null;
+    return p.target;
+  }
+
+  /** 某账号下的默认模型 / 思考程度：accountConfigs[账号] → defaults → 第一个可用模型（与 alignConfigToAccount 同一套） */
+  defaultConfigForAccount(id: string, accountId: string): SessionConfig {
+    const acc = this.alignAccountOf(accountId, this.targetDirOf(id, accountId));
+    return alignSessionConfig({ model: '', effort: 'medium' }, acc, {
+      remembered: this.accountModels?.remembered?.(accountId) ?? null,
+      defaults: this.accountModels?.defaults?.() ?? null,
+    });
   }
 
   private isPeerSession(id: string): boolean {
@@ -4608,6 +4704,10 @@ export class Manager {
       if (this.isDraining(sessionId) || this.isHolding(sessionId)) continue;
       if (info.state !== 'waiting' || typeof info.retryAt !== 'number' || info.retryAt > now) continue;
       if (this.retrying.has(sessionId) || !this.isSessionIdleForRetry(sessionId)) continue;
+      if (info.kind === 'rate_limit' && info.onReset === 'handoff') {
+        await this.executeResetHandoff(sessionId, info);
+        continue;
+      }
       await this.executeRetry(sessionId, info);
     }
   }
@@ -4821,6 +4921,125 @@ export class Manager {
       models: api?.models ?? null,
       cliModels: this.accountModels?.cliModels?.(accountId) ?? null,
     };
+  }
+
+  /** 会话是否正在执行（运行 / 启动中，或压缩流水线进行中）；交接只在会话没在执行时允许 */
+  private isSessionBusy(id: string): boolean {
+    const r = this.runners.get(id);
+    return Boolean(r && r.alive && (r.status === 'running' || r.status === 'starting')) || this.compactFlows.has(id);
+  }
+
+  /**
+   * 整理后交给新会话（先校验再改状态）：
+   * 校验（会话存在 404、没在执行 409、两组账号与模型可用 400）→ 有 waiting 记录先 retryCancel 避免原请求被自动重试 →
+   * 原会话切到整理账号与模型（不带 run，等完成；同账号只改模型）→ 记 pendingHandoff → 注入交接指令 → 记交接设置。
+   * fromAccount：原会话交接前的账号（设置记忆的 key）；record=false 时不写设置记忆（到点自动交接）。
+   */
+  async handoffSession(
+    id: string,
+    req: HandoffPref,
+    opts: { record?: boolean } = {},
+  ): Promise<SwitchAccountResult> {
+    if (!this.accounts) return { ok: false, error: '多账号未启用', code: 400 };
+    if (this.shuttingDown || this.isDraining(id) || this.isHolding(id)) return { ok: false, error: '服务正在关闭', code: 409 };
+    const cwd =
+      this.cwdOf.get(id) ??
+      this.runners.get(id)?.cwd ??
+      this.stops?.get(id)?.cwd ??
+      (await this.sessions.findCwd(id)) ??
+      null;
+    if (!cwd) return { ok: false, error: '会话不存在', code: 404 };
+    if (this.isSessionBusy(id)) return { ok: false, error: '会话正在执行，停下后再交接', code: 409 };
+    if (this.activeAccountSwitches.has(id)) return { ok: false, error: '该会话正在切换账号', code: 409 };
+    for (const c of [req.organize, req.target]) {
+      const v = this.validateHandoffChoice(id, c);
+      if (!v.ok) return v;
+    }
+    // ── 校验通过，开始改状态 ──
+    const fromAccount = this.runners.get(id)?.accountId ?? this.accounts.resolve(id).id;
+    const stop = this.stops?.get(id);
+    if (stop?.state === 'waiting') this.retryCancel(id);
+    const org = req.organize;
+    if (org.account === fromAccount) {
+      this.applyModelToSession(id, org.account, org.model, org.effort);
+    } else {
+      const r = await this.switchSessionAccount(id, org.account, { model: org.model, ...(org.effort ? { effort: org.effort } : {}) });
+      if (!r.ok) return r;
+    }
+    this.cwdOf.set(id, cwd);
+    this.pendingHandoffs.set(id, { target: { ...req.target }, at: this.now() });
+    const config = this.configs?.get(id) ?? this.runners.get(id)?.config ?? this.sessionDefaults() ?? { model: org.model, effort: org.effort ?? 'medium' };
+    try {
+      this.sendInternal(id, cwd, HANDOFF_INSTRUCTION, config, { source: 'system', skipCompactCheck: true });
+    } catch (e) {
+      this.pendingHandoffs.delete(id);
+      return { ok: false, error: e instanceof Error ? e.message : String(e), code: 409 };
+    }
+    // 交接指令已发出：停止记录（原请求）不再需要，新一轮若再次失败会重新记录
+    this.stops?.clear(id);
+    if (opts.record !== false) {
+      try {
+        this.onHandoffStarted?.(fromAccount, { organize: { ...req.organize }, target: { ...req.target } });
+      } catch { /* 记录失败不影响交接 */ }
+    }
+    return { ok: true };
+  }
+
+  /** 到点交接的设置：整理用取该账号的交接记忆（失效则用原账号 + 会话当前模型）；新会话用原账号 + 该账号默认模型 */
+  private resetHandoffRequest(id: string, fromAccount: string): HandoffPref {
+    const cur = this.configs?.get(id) ?? this.runners.get(id)?.config ?? this.sessionDefaults() ?? { model: 'sonnet', effort: 'medium' };
+    let organize: HandoffChoice = { account: fromAccount, model: cur.model, effort: cur.effort };
+    const saved = this.handoffPrefOf?.(fromAccount) ?? null;
+    if (saved && this.validateHandoffChoice(id, saved.organize).ok) organize = { ...saved.organize };
+    const def = this.defaultConfigForAccount(id, fromAccount);
+    return { organize, target: { account: fromAccount, model: def.model, effort: def.effort } };
+  }
+
+  /** 额度重置到点、用户选了「原账号开新会话继续」：改为执行交接，不重试原请求；失败时 stop 转为 stopped 并写明原因 */
+  private async executeResetHandoff(id: string, expected: StopInfo): Promise<void> {
+    if (this.retrying.has(id) || !this.stops) return;
+    this.retrying.add(id);
+    try {
+      const latest = this.stops.get(id);
+      if (!latest || latest.state !== 'waiting' || latest.onReset !== 'handoff') return;
+      const fromAccount = latest.account ?? expected.account ?? this.accounts?.resolve(id).id ?? 'default';
+      let error: string | null = null;
+      try {
+        const r = await this.handoffSession(id, this.resetHandoffRequest(id, fromAccount), { record: false });
+        if (!r.ok) error = r.error;
+      } catch (e) {
+        error = e instanceof Error ? e.message : String(e);
+      }
+      if (error !== null) {
+        const now = this.stops.get(id) ?? latest;
+        this.stops.set(id, {
+          kind: now.kind,
+          reason: `交接失败：${error}`,
+          ...(now.cwd ? { cwd: now.cwd } : {}),
+          ...(now.account ? { account: now.account } : {}),
+          ...(now.resetsAt !== undefined ? { resetsAt: now.resetsAt } : {}),
+          attempts: now.attempts,
+          state: 'stopped',
+          at: this.now(),
+        });
+      }
+    } finally {
+      this.retrying.delete(id);
+    }
+  }
+
+  /**
+   * 设置额度到点后的动作：retry = 自动重试（缺省）、handoff = 原账号开新会话继续。
+   * 只在 rate_limit 且 waiting 时允许，否则 400；设置后随 stop 更新广播并落盘。
+   */
+  setStopOnReset(id: string, action: 'retry' | 'handoff'): { ok: true } | { ok: false; error: string; code: 400 } {
+    const info = this.stops?.get(id);
+    if (!info || info.kind !== 'rate_limit' || info.state !== 'waiting') {
+      return { ok: false, error: '只有等待额度重置的会话可以设置到点后的动作', code: 400 };
+    }
+    const { onReset: _old, ...rest } = info;
+    this.stops!.set(id, action === 'handoff' ? { ...rest, onReset: 'handoff' } : rest);
+    return { ok: true };
   }
 
   /** 会话换到某账号后该账号的配置目录（校验不过时退回会话当前解析出的目录） */

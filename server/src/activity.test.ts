@@ -741,4 +741,30 @@ describe('computeSessionActivity：会话间消息', () => {
     expect(msgs[1]).toMatchObject({ mode: 'steer', error: '目标会话不存在' });
     expect(msgs[2]).toMatchObject({ peer: PEER, machine: 'pc-b', title: '对方' });
   });
+
+  it('session_send 不传 session_id（新建会话）也收集，对方 id 取自结果文本', async () => {
+    const NEW_ID = 'bbbbbbbb-0000-4000-8000-000000000002';
+    const ts = (s: number) => new Date(1_700_000_000_000 + s * 1000).toISOString();
+    const lines = [
+      jline({ type: 'user', uuid: 'u0', parentUuid: null, timestamp: ts(0), message: { role: 'user', content: '开始' } }),
+      jline({
+        type: 'assistant', uuid: 'a0', parentUuid: 'u0', timestamp: ts(1),
+        message: { id: 'm0', role: 'assistant', content: [
+          { type: 'tool_use', id: 'tu_new', name: 'mcp__cosyee__session_send', input: { message: '开个新会话' } },
+        ] },
+      }),
+      jline({
+        type: 'user', uuid: 'r0', parentUuid: 'a0', timestamp: ts(2),
+        message: { role: 'user', content: [
+          { type: 'tool_result', tool_use_id: 'tu_new', content: `消息 id：aaaaaaaa-0000-4000-8000-000000000009；已新建会话，sessionId：${NEW_ID}` },
+        ] },
+      }),
+    ];
+    const hf = new HistoryFilter();
+    lines.forEach((l, i) => hf.push(l, i + 1));
+    const act = computeSessionActivity(hf.parsed(), { version: 'v' });
+    const msgs = act.sessionMsgs!;
+    expect(msgs).toHaveLength(1);
+    expect(msgs[0]).toMatchObject({ dir: 'out', peer: NEW_ID, text: '开个新会话', status: 'sent', msgId: 'aaaaaaaa-0000-4000-8000-000000000009' });
+  });
 });

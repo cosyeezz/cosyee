@@ -859,8 +859,9 @@ export function MainApp() {
     if (selCwd) api.git(selCwd).then((r) => setBranch(r.branch)).catch(() => setBranch(null));
   }, [selCwd]);
 
-  /** 置顶 / 删除 / 恢复之类的操作之后：三块数据一起重读 */
+  /** 置顶 / 删除 / 恢复之类的操作之后：三块数据一起重读；工作空间列表也重取（会话间消息新建会话会自动加入） */
   const refreshSidebar = useCallback(() => {
+    api.workspaces().then(setWsState).catch(() => {});
     loadSessions(cwdRef.current);
     for (const w of wsListRef.current) if (!samePath(w.path, cwdRef.current)) loadSessions(w.path);
     const cd = collabDirRef.current;

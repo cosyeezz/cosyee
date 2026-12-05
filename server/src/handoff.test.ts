@@ -1,0 +1,518 @@
+// 「整理后交给新会话」：交接设置清洗、Manager 交接流程（校验 / 切号 / 待交接记录 / 指令注入）、
+// 新会话按交接设置绑号设模型、到点动作（retry-action 校验 / 到点交接分支）、HTTP 路由。
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import type { AddressInfo } from 'node:net';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { HandoffPref, SessionConfig } from '@cosyee/shared';
+import { Manager, type SessionAccounts } from './claude/manager.js';
+import { HANDOFF_INSTRUCTION, HANDOFF_PENDING_TTL_MS } from './claude/handoff.js';
+import { Runner } from './claude/runner.js';
+import { captureInputs } from './claude/startInputs.js';
+import { QueueStore } from './claude/queueStore.js';
+import { createHandler, type HttpDeps } from './http.js';
+import { DotState } from './state.js';
+import { StopStore } from './stops.js';
+import { StateStore, sanitizeHandoffPrefs } from './workspaces.js';
+
+type Json = Record<string, any>;
+
+const SID = '11111111-1111-4111-8111-111111111111';
+const NEW_SID = '55555555-5555-4555-8555-555555555555';
+const MSG = 'aaaa1111-1111-4111-8111-111111111111';
+const CFG: SessionConfig = { model: 'sonnet', effort: 'medium' };
+const initFrame = { type: 'system', subtype: 'init', tools: ['Bash', 'Read'] };
+const resultOk = { type: 'result', subtype: 'success' };
+
+let dir = '';
+beforeEach(() => {
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-handoff-'));
+});
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+function makeAccounts() {
+  const valid = new Set(['default', 'acc-b', 'acc-c']);
+  const bindings = new Map<string, string>();
+  const api: SessionAccounts & Required<Pick<SessionAccounts, 'boundAccount'>> & { valid: Set<string>; bindings: Map<string, string> } = {
+    valid,
+    bindings,
+    resolve: (sid) => {
+      const b = bindings.get(sid);
+      if (b && valid.has(b)) return { id: b, dir: b === 'default' ? null : path.join(dir, b) };
+      return { id: 'default', dir: null };
+    },
+    prepare: () => {},
+    bind: (sid, account) => {
+      bindings.set(sid, account);
+    },
+    unbind: (sid) => {
+      bindings.delete(sid);
+    },
+    boundAccount: (sid) => {
+      const b = bindings.get(sid);
+      return b && valid.has(b) ? b : null;
+    },
+    validateTarget: (id) => {
+      if (!valid.has(id)) return { ok: false, code: 404, error: '账号不存在' };
+      return { ok: true, dir: id === 'default' ? null : path.join(dir, id) };
+    },
+  };
+  return api;
+}
+
+function userText(frame: Json): string {
+  const c = frame?.message?.content;
+  if (typeof c === 'string') return c;
+  if (Array.isArray(c)) return c.map((b: any) => b?.text ?? '').join('');
+  return '';
+}
+
+function makeHarness(opts: { now?: () => number; prefs?: Record<string, HandoffPref>; sessionDefaults?: SessionConfig | null } = {}) {
+  const store = new StateStore(path.join(dir, 'state.json'));
+  const dots = new DotState(store);
+  const queues = new QueueStore(dir);
+  const stops = new StopStore(store, opts.now ? { now: opts.now } : undefined);
+  const accounts = makeAccounts();
+  const cfgMap = new Map<string, SessionConfig>();
+  const configs = {
+    get: (id: string) => cfgMap.get(id) ?? null,
+    set: (id: string, c: SessionConfig) => {
+      cfgMap.set(id, { ...c });
+    },
+  };
+  const sessions = { findCwd: async (id: string) => (id === SID ? dir : null), locate: async () => null, scan: async () => null } as any;
+  const writesBySession = new Map<string, Json[]>();
+  const runnersBySession = new Map<string, Runner>();
+  vi.spyOn(Runner.prototype, 'start').mockImplementation(function (this: any) {
+    if (this.proc) return;
+    const writes: Json[] = [];
+    writesBySession.set(this.sessionId, writes);
+    runnersBySession.set(this.sessionId, this);
+    this.proc = {
+      pid: undefined,
+      stdin: {
+        writable: true,
+        destroyed: false,
+        write: (s: string) => writes.push(JSON.parse(s)),
+        end: () => {
+          queueMicrotask(() => {
+            if (!this.closed) this.onClose(0);
+          });
+        },
+      },
+    };
+    this.closed = false;
+    this.intentional = false;
+    this.startBaseDeny = [];
+    this.startMode = 'native';
+    this.startDelegatePrompt = '';
+    this._startSnapshot = { profileId: '', inputs: captureInputs(this.startInputSources()) };
+    if (this.probeMode) this._status = 'idle';
+    else this.setStatus('starting');
+  });
+  const started: Array<{ from: string; pref: HandoffPref }> = [];
+  const prefs = opts.prefs ?? {};
+  const manager = new Manager({
+    dots,
+    sessions,
+    configs,
+    queues,
+    accounts,
+    stops,
+    ...(opts.now ? { now: opts.now } : {}),
+    sessionDefaults: () => (opts.sessionDefaults === undefined ? { model: 'sonnet', effort: 'medium' } : opts.sessionDefaults),
+    accountModels: { remembered: () => null, defaults: () => ({ model: 'opus', effort: 'high' }) },
+    handoffPrefOf: (a) => prefs[a] ?? null,
+    onHandoffStarted: (from, pref) => started.push({ from, pref }),
+    timings: { idleMs: 60_000, limboQuietMs: 5000, limboBusyMs: 30_000, interruptKillMs: 500, requestTimeoutMs: 1000 },
+  });
+  const client = { send: (_m: any) => {} };
+  manager.addClient(client);
+  const startSession = (sid: string, text = 'hello') => {
+    manager.handle(client, { t: 'send', sessionId: sid, cwd: dir, text, config: CFG, id: '00000000-0000-4000-8000-000000000001', isNew: true });
+    const r = runnersBySession.get(sid)!;
+    r.handleMessage(initFrame);
+    return r;
+  };
+  const waitingStop = (extra: Partial<Parameters<StopStore['set']>[1]> = {}) => ({
+    kind: 'rate_limit' as const,
+    reason: '已达额度上限',
+    attempts: 0,
+    state: 'waiting' as const,
+    retryAt: Date.now() + 3_600_000,
+    cwd: dir,
+    account: 'default',
+    at: Date.now(),
+    ...extra,
+  });
+  return { store, stops, accounts, configs, manager, writesBySession, runnersBySession, started, startSession, waitingStop };
+}
+
+const PREF: HandoffPref = {
+  organize: { account: 'acc-b', model: 'opus', effort: 'high' },
+  target: { account: 'acc-c', model: 'haiku', effort: 'low' },
+};
+
+describe('handoffPrefs 清洗', () => {
+  const ok = (a: string) => a === 'default' || a === 'acc-b' || a === 'acc-c';
+
+  it('账号不存在 / 模型或结构不合法的条目丢弃，合法的保留（思考程度不合法时去掉）', () => {
+    const out = sanitizeHandoffPrefs(
+      {
+        default: PREF,
+        'acc-b': { organize: { account: 'acc-b', model: 'opus', effort: 'bogus' }, target: { account: 'default', model: 'sonnet' } },
+        gone: PREF,
+        'acc-c': { organize: { account: 'gone', model: 'opus' }, target: { account: 'acc-c', model: 'sonnet' } },
+        bad: { organize: { account: 'default', model: 'a b c' }, target: { account: 'default', model: 'sonnet' } },
+        'acc-x': 5,
+      },
+      ok,
+    );
+    expect(Object.keys(out).sort()).toEqual(['acc-b', 'default']);
+    expect(out.default).toEqual(PREF);
+    expect(out['acc-b']).toEqual({ organize: { account: 'acc-b', model: 'opus' }, target: { account: 'default', model: 'sonnet' } });
+  });
+
+  it('非对象输入得到空表', () => {
+    expect(sanitizeHandoffPrefs(null, ok)).toEqual({});
+    expect(sanitizeHandoffPrefs([], ok)).toEqual({});
+  });
+
+  it('StateStore 读盘时按 accounts.list 清洗：账号不存在的条目丢弃；setHandoffPref 落盘', async () => {
+    const file = path.join(dir, 'state.json');
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        accounts: { list: [{ id: 'accb', label: 'B', dir: path.join(dir, 'accb'), createdAt: 1 }], active: null, sessions: {} },
+        handoffPrefs: {
+          default: { organize: { account: 'accb', model: 'opus' }, target: { account: 'default', model: 'sonnet' } },
+          'accb': { organize: { account: 'accb', model: 'opus' }, target: { account: 'ghost', model: 'sonnet' } },
+        },
+        stops: {
+          [SID]: { kind: 'rate_limit', reason: 'x', attempts: 0, state: 'waiting', at: 1, retryAt: 5, onReset: 'handoff' },
+        },
+      }),
+    );
+    const s = new StateStore(file);
+    expect(Object.keys(s.state.handoffPrefs)).toEqual(['default']);
+    // onReset 随 stop 记录落盘并恢复
+    expect(s.state.stops[SID]?.onReset).toBe('handoff');
+    s.setHandoffPref('accb', { organize: { account: 'accb', model: 'opus' }, target: { account: 'default', model: 'sonnet' } });
+    await s.idle();
+    const again = new StateStore(file);
+    expect(Object.keys(again.state.handoffPrefs).sort()).toEqual(['accb', 'default']);
+  });
+});
+
+describe('Manager.handoffSession', () => {
+  it('会话不存在 404', async () => {
+    const h = makeHarness();
+    (h.manager as any).sessions = { findCwd: async () => null, locate: async () => null, scan: async () => null };
+    expect(await h.manager.handoffSession(SID, PREF)).toMatchObject({ ok: false, code: 404 });
+  });
+
+  it('会话正在执行 409，且不改任何状态', async () => {
+    const h = makeHarness();
+    const r = h.startSession(SID, '干活');
+    expect(r.status).toBe('running');
+    const res = await h.manager.handoffSession(SID, PREF);
+    expect(res).toEqual({ ok: false, error: '会话正在执行，停下后再交接', code: 409 });
+    expect(h.accounts.boundAccount(SID)).toBe('default');
+    expect(h.manager.takePendingHandoff(SID)).toBeNull();
+    expect(h.started).toEqual([]);
+  });
+
+  it('账号不可用 / 模型在账号不可用返回 400 或账号 code，且不改任何状态（含 waiting 记录）', async () => {
+    const h = makeHarness();
+    h.startSession(SID).handleMessage(resultOk);
+    h.stops.set(SID, h.waitingStop());
+    const badModel: HandoffPref = { ...PREF, target: { account: 'acc-c', model: 'glm-4.6' } };
+    const r1 = await h.manager.handoffSession(SID, badModel);
+    expect(r1).toMatchObject({ ok: false, code: 400 });
+    expect((r1 as { error: string }).error).toContain('该账号不支持模型');
+    const r2 = await h.manager.handoffSession(SID, { ...PREF, organize: { account: 'nope', model: 'opus' } });
+    expect(r2).toMatchObject({ ok: false, code: 404 });
+    expect(h.stops.get(SID)?.state).toBe('waiting');
+    expect(h.accounts.boundAccount(SID)).toBe('default');
+    expect(h.manager.takePendingHandoff(SID)).toBeNull();
+    expect(h.started).toEqual([]);
+  });
+
+  it('成功：waiting 记录先取消、原会话切到整理账号与模型、注入交接指令、记待交接与设置记忆', async () => {
+    const h = makeHarness();
+    const r = h.startSession(SID, '第一条');
+    r.handleMessage(resultOk);
+    h.stops.set(SID, h.waitingStop());
+    const res = await h.manager.handoffSession(SID, PREF);
+    expect(res).toEqual({ ok: true });
+    expect(h.accounts.boundAccount(SID)).toBe('acc-b');
+    expect(h.configs.get(SID)).toMatchObject({ model: 'opus', effort: 'high' });
+    // 原请求不会被自动重试：记录已清除，且没有「自动重试」文案的消息
+    expect(h.stops.get(SID)).toBeNull();
+    await new Promise((res2) => setTimeout(res2, 20));
+    const next = h.runnersBySession.get(SID)!;
+    next.handleMessage(initFrame);
+    await new Promise((res2) => setTimeout(res2, 20));
+    const texts = h.writesBySession.get(SID)!.filter((w) => w.type === 'user').map(userText);
+    expect(texts.some((t) => t === HANDOFF_INSTRUCTION)).toBe(true);
+    expect(texts.some((t) => t.includes('自动重试'))).toBe(false);
+    // 设置记忆用交接前的账号作 key
+    expect(h.started).toEqual([{ from: 'default', pref: PREF }]);
+    // 待交接记录可消费一次
+    expect(h.manager.takePendingHandoff(SID)).toEqual(PREF.target);
+    expect(h.manager.takePendingHandoff(SID)).toBeNull();
+  });
+
+  it('同账号只改模型，不换绑定', async () => {
+    const h = makeHarness();
+    h.startSession(SID).handleMessage(resultOk);
+    const same: HandoffPref = { organize: { account: 'default', model: 'opus', effort: 'high' }, target: { account: 'default', model: 'sonnet' } };
+    expect(await h.manager.handoffSession(SID, same)).toEqual({ ok: true });
+    expect(h.accounts.boundAccount(SID)).toBe('default');
+    expect(h.configs.get(SID)).toMatchObject({ model: 'opus', effort: 'high' });
+  });
+
+  it('待交接记录 30 分钟后过期，过期前仍有效', async () => {
+    let now = 1_000_000;
+    const h = makeHarness({ now: () => now });
+    h.startSession(SID).handleMessage(resultOk);
+    expect(await h.manager.handoffSession(SID, PREF)).toEqual({ ok: true });
+    const copy = (h.manager as any).pendingHandoffs.get(SID);
+    now += HANDOFF_PENDING_TTL_MS - 1000;
+    expect(h.manager.takePendingHandoff(SID)).toEqual(PREF.target);
+    // 过期：放回去再超时
+    (h.manager as any).pendingHandoffs.set(SID, copy);
+    now += 2000;
+    expect(h.manager.takePendingHandoff(SID)).toBeNull();
+    expect((h.manager as any).pendingHandoffs.has(SID)).toBe(false);
+  });
+});
+
+describe('deliverSessionMessage：新会话按交接设置绑号设模型', () => {
+  it('校验通过：首条消息发出前绑定账号并设好 model / effort', async () => {
+    const h = makeHarness();
+    const out = await h.manager.deliverSessionMessage({
+      toId: NEW_SID,
+      text: '交接说明',
+      msgId: MSG,
+      mode: 'next',
+      source: 'peer',
+      createCwd: dir,
+      handoff: { account: 'acc-c', model: 'opus', effort: 'low' },
+    });
+    expect(out).toBe('ok');
+    expect(h.accounts.boundAccount(NEW_SID)).toBe('acc-c');
+    expect(h.configs.get(NEW_SID)).toMatchObject({ model: 'opus', effort: 'low' });
+    const r = h.runnersBySession.get(NEW_SID)!;
+    expect(r.accountId).toBe('acc-c');
+  });
+
+  it('校验不过：退回服务端默认配置，不绑号，并 warn', async () => {
+    const h = makeHarness({ sessionDefaults: { model: 'haiku', effort: 'medium' } });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const out = await h.manager.deliverSessionMessage({
+      toId: NEW_SID,
+      text: '交接说明',
+      msgId: MSG,
+      mode: 'next',
+      source: 'peer',
+      createCwd: dir,
+      handoff: { account: 'acc-c', model: 'glm-4.6' },
+    });
+    expect(out).toBe('ok');
+    expect(h.accounts.boundAccount(NEW_SID)).toBe('default');
+    expect(h.configs.get(NEW_SID)).toMatchObject({ model: 'haiku', effort: 'medium' });
+    expect(warn.mock.calls.some((c) => String(c[0]).includes('交接设置不可用'))).toBe(true);
+  });
+
+  it('没有 handoff 时按原逻辑用默认配置', async () => {
+    const h = makeHarness();
+    await h.manager.deliverSessionMessage({ toId: NEW_SID, text: 'x', msgId: MSG, mode: 'next', source: 'peer', createCwd: dir });
+    expect(h.accounts.boundAccount(NEW_SID)).toBe('default');
+    expect(h.configs.get(NEW_SID)).toMatchObject({ model: 'sonnet', effort: 'medium' });
+  });
+});
+
+describe('到点后的动作：retry-action 校验与到点交接', () => {
+  it('setStopOnReset：只在 rate_limit 且 waiting 时允许，其余 400', () => {
+    const h = makeHarness();
+    expect(h.manager.setStopOnReset(SID, 'handoff')).toMatchObject({ ok: false, code: 400 });
+    h.stops.set(SID, h.waitingStop({ kind: 'transient' }));
+    expect(h.manager.setStopOnReset(SID, 'handoff')).toMatchObject({ ok: false, code: 400 });
+    h.stops.set(SID, h.waitingStop({ state: 'stopped', retryAt: undefined }));
+    expect(h.manager.setStopOnReset(SID, 'handoff')).toMatchObject({ ok: false, code: 400 });
+    h.stops.set(SID, h.waitingStop({ state: 'gave_up', retryAt: undefined }));
+    expect(h.manager.setStopOnReset(SID, 'retry')).toMatchObject({ ok: false, code: 400 });
+  });
+
+  it('设置后落盘并随 stop 广播，切回 retry 去掉 onReset', () => {
+    const h = makeHarness();
+    h.stops.set(SID, h.waitingStop());
+    const seen: Array<unknown> = [];
+    h.stops.onChange((_id, info) => seen.push(info?.onReset));
+    expect(h.manager.setStopOnReset(SID, 'handoff')).toEqual({ ok: true });
+    expect(h.stops.get(SID)?.onReset).toBe('handoff');
+    expect(h.store.state.stops[SID]?.onReset).toBe('handoff');
+    expect(h.manager.setStopOnReset(SID, 'retry')).toEqual({ ok: true });
+    expect(h.stops.get(SID)?.onReset).toBeUndefined();
+    expect(seen).toEqual(['handoff', undefined]);
+  });
+
+  it('retryCancel 与立即重试不保留 onReset', () => {
+    const h = makeHarness();
+    h.startSession(SID).handleMessage(resultOk);
+    h.stops.set(SID, h.waitingStop({ onReset: 'handoff' }));
+    (h.manager as any).retryCancel(SID);
+    expect(h.stops.get(SID)).toMatchObject({ state: 'stopped' });
+    expect(h.stops.get(SID)?.onReset).toBeUndefined();
+  });
+
+  it('到点且 onReset=handoff：不重试原请求，改按「整理记忆 + 原账号默认模型」交接', async () => {
+    let now = 1_000_000;
+    const h = makeHarness({
+      now: () => now,
+      prefs: { default: { organize: { account: 'acc-b', model: 'opus', effort: 'high' }, target: { account: 'acc-c', model: 'haiku' } } },
+    });
+    h.startSession(SID, '第一条').handleMessage(resultOk);
+    h.stops.set(SID, h.waitingStop({ retryAt: now - 1, onReset: 'handoff' }));
+    await h.manager.pollRetries();
+    expect(h.accounts.boundAccount(SID)).toBe('acc-b');
+    expect(h.configs.get(SID)).toMatchObject({ model: 'opus', effort: 'high' });
+    // 新会话用 = 原账号 + 该账号默认模型（accountConfigs 无记忆 → defaults 的 opus / high）
+    expect(h.manager.takePendingHandoff(SID)).toEqual({ account: 'default', model: 'opus', effort: 'high' });
+    expect(h.stops.get(SID)).toBeNull();
+    // 到点自动交接不覆盖用户保存的交接记忆
+    expect(h.started).toEqual([]);
+    await new Promise((res) => setTimeout(res, 20));
+    const next = h.runnersBySession.get(SID)!;
+    next.handleMessage(initFrame);
+    await new Promise((res) => setTimeout(res, 20));
+    const texts = h.writesBySession.get(SID)!.filter((w) => w.type === 'user').map(userText);
+    expect(texts).toContain(HANDOFF_INSTRUCTION);
+    expect(texts.some((t) => t.includes('自动重试'))).toBe(false);
+  });
+
+  it('没有交接记忆：整理用 = 原账号 + 会话当前模型和思考程度', async () => {
+    const now = 1_000_000;
+    const h = makeHarness({ now: () => now });
+    h.startSession(SID, '第一条').handleMessage(resultOk);
+    h.configs.set(SID, { model: 'opus', effort: 'max' });
+    h.stops.set(SID, h.waitingStop({ retryAt: now - 1, onReset: 'handoff' }));
+    await h.manager.pollRetries();
+    expect(h.accounts.boundAccount(SID)).toBe('default');
+    expect(h.configs.get(SID)).toMatchObject({ model: 'opus', effort: 'max' });
+    expect(h.manager.takePendingHandoff(SID)).toMatchObject({ account: 'default' });
+  });
+
+  it('onReset 缺省仍走自动重试', async () => {
+    const now = 1_000_000;
+    const h = makeHarness({ now: () => now });
+    h.startSession(SID, '第一条').handleMessage(resultOk);
+    h.stops.set(SID, h.waitingStop({ retryAt: now - 1 }));
+    await h.manager.pollRetries();
+    expect(h.stops.get(SID)?.state).toBe('retrying');
+    expect(h.manager.takePendingHandoff(SID)).toBeNull();
+  });
+
+  it('交接执行失败：stop 转为 stopped，原因写明交接失败', async () => {
+    const now = 1_000_000;
+    const h = makeHarness({ now: () => now });
+    h.startSession(SID, '第一条').handleMessage(resultOk);
+    h.stops.set(SID, h.waitingStop({ retryAt: now - 1, onReset: 'handoff', account: 'acc-c' }));
+    h.accounts.valid.delete('acc-c');
+    await h.manager.pollRetries();
+    const stop = h.stops.get(SID)!;
+    expect(stop.state).toBe('stopped');
+    expect(stop.reason).toContain('交接失败');
+    expect(stop.onReset).toBeUndefined();
+    expect(h.manager.takePendingHandoff(SID)).toBeNull();
+  });
+});
+
+describe('HTTP：handoff / handoff-prefs / retry-action', () => {
+  async function startHttp(h: ReturnType<typeof makeHarness>, extra: Partial<HttpDeps> = {}) {
+    let port = 0;
+    const deps = {
+      manager: h.manager,
+      accounts: h.accounts,
+      store: h.store,
+      sessions: { findCwd: async (id: string) => (id === SID ? dir : null) },
+      listActive: () => [],
+      ...extra,
+    } as unknown as HttpDeps;
+    const handler = createHandler({ ...deps, port: () => port });
+    const srv = http.createServer((req, res) => void handler(req, res));
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+    port = (srv.address() as AddressInfo).port;
+    const base = `http://127.0.0.1:${port}`;
+    const post = (p: string, body: unknown) =>
+      fetch(`${base}${p}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    return {
+      base,
+      post,
+      close: () =>
+        new Promise<void>((resolve) => {
+          srv.closeAllConnections?.();
+          srv.close(() => resolve());
+        }),
+    };
+  }
+
+  it('GET handoff-prefs 返回整张表；POST handoff 校验与状态码；retry-action 校验', async () => {
+    const h = makeHarness();
+    h.store.setHandoffPref('default', PREF);
+    h.startSession(SID).handleMessage(resultOk);
+    const srv = await startHttp(h);
+    try {
+      const prefs = await (await fetch(`${srv.base}/api/handoff-prefs`)).json();
+      expect(prefs).toEqual({ default: PREF });
+
+      const url = `/api/sessions/${SID}/handoff`;
+      // 400：缺参数 / 字段不合法
+      expect((await srv.post(url, {})).status).toBe(400);
+      expect((await srv.post(url, { organize: PREF.organize })).status).toBe(400);
+      expect((await srv.post(url, { organize: { account: 'default' }, target: PREF.target })).status).toBe(400);
+      // 400：模型在目标账号不可用
+      const bad = await srv.post(url, { organize: PREF.organize, target: { account: 'acc-c', model: 'glm-4.6' } });
+      expect(bad.status).toBe(400);
+      expect(((await bad.json()) as { error: string }).error).toContain('该账号不支持模型');
+      // 404：会话不存在
+      const none = await srv.post('/api/sessions/22222222-2222-4222-8222-222222222222/handoff', PREF);
+      expect(none.status).toBe(404);
+      // 202：成功
+      const ok = await srv.post(url, PREF);
+      expect(ok.status).toBe(202);
+      expect(await ok.json()).toEqual({ ok: true });
+      expect(h.accounts.boundAccount(SID)).toBe('acc-b');
+      expect(h.started).toEqual([{ from: 'default', pref: PREF }]);
+
+      // retry-action：action 不合法 400；没有 stop 记录 400；rate_limit waiting 200
+      expect((await srv.post(`/api/sessions/${SID}/retry-action`, { action: 'x' })).status).toBe(400);
+      expect((await srv.post(`/api/sessions/${SID}/retry-action`, { action: 'handoff' })).status).toBe(400);
+      h.stops.set(SID, h.waitingStop());
+      expect((await srv.post(`/api/sessions/${SID}/retry-action`, { action: 'handoff' })).status).toBe(200);
+      expect(h.stops.get(SID)?.onReset).toBe('handoff');
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it('会话正在执行时 handoff 返回 409', async () => {
+    const h = makeHarness();
+    h.startSession(SID);
+    const srv = await startHttp(h);
+    try {
+      const res = await srv.post(`/api/sessions/${SID}/handoff`, PREF);
+      expect(res.status).toBe(409);
+      expect(((await res.json()) as { error: string }).error).toBe('会话正在执行，停下后再交接');
+    } finally {
+      await srv.close();
+    }
+  });
+});

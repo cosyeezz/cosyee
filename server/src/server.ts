@@ -1013,10 +1013,18 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       },
     },
     replies,
+    sessionDefaults: () => store.state.defaults ?? null,
+    handoffPrefOf: (account) => store.state.handoffPrefs?.[account] ?? null,
+    onHandoffStarted: (account, pref) => store.setHandoffPref(account, pref),
     // 新会话首条消息：记下该账号的模型、全局默认模型、上次新会话账号（与 /api/defaults、draft-account 共用 StateStore 方法）
     onNewSessionStart: (account, config) => {
       store.rememberModelChoice(config, account);
       store.setLastDraftAccount(account);
+    },
+    // 会话间消息新建的会话：目录自动加入工作空间并刷新侧栏（不切换用户当前所在的工作空间）
+    onSessionCreated: (_id, cwd) => {
+      workspaces.add(cwd);
+      notifySidebar();
     },
     suggestAccount: (exclude) => {
       if (!accounts) return null;

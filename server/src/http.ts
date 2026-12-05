@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
-import { EXEC_CODE_LIMIT, ISSUE_LAYERS, SKILL_MODES, SUBAGENT_MODES, isAccountFamily, isDelegateAccountGroup, snippetShell, type Account, type CollabInfo, type CollabPeersResponse, type CollabSettings, type DelegateAccountGroup, type KiroTailnetAccess, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, isDelegateBackendId, type DelegateBackendId, type SubagentMode, type SubagentState, type LedgerBackend, type LedgerSummaryRange, type LedgerWindowKind, type SessionSummary, type SkillMode, type SpeechSettingsPatch, type SpeechTestOptions, type ToolProfilePatch, type ToolStats, type RecentCalls, type CompactStats, type PreviewInfo, type PriceTable, type CodeBuddyAccountEntry, type Effort, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings, type EvolveApplyInput, type EvolveReportInput, type IssueKind, type IssueLayer, type IssueStatus } from '@cosyee/shared';
+import { EXEC_CODE_LIMIT, ISSUE_LAYERS, SKILL_MODES, SUBAGENT_MODES, isAccountFamily, isDelegateAccountGroup, snippetShell, type Account, type CollabInfo, type HandoffChoice, type CollabPeersResponse, type CollabSettings, type DelegateAccountGroup, type KiroTailnetAccess, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, isDelegateBackendId, type DelegateBackendId, type SubagentMode, type SubagentState, type LedgerBackend, type LedgerSummaryRange, type LedgerWindowKind, type SessionSummary, type SkillMode, type SpeechSettingsPatch, type SpeechTestOptions, type ToolProfilePatch, type ToolStats, type RecentCalls, type CompactStats, type PreviewInfo, type PriceTable, type CodeBuddyAccountEntry, type Effort, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings, type EvolveApplyInput, type EvolveReportInput, type IssueKind, type IssueLayer, type IssueStatus } from '@cosyee/shared';
 import type { AgyAccounts } from './accounts/agy.js';
 import type { CodeBuddyAccounts } from './accounts/codebuddy.js';
 import type { CheckinService } from './checkin/index.js';
@@ -2284,6 +2284,47 @@ export function createHandler(deps: HttpDeps) {
       if (!isSafe(id)) throw new HttpError(400, '会话 id 不合法');
       const forced = deps.manager.forceSessionSwitch(id);
       return sendJson(res, 200, { ok: true, forced });
+    }
+
+    // 「交给新会话」的设置记忆：key = 原会话交接前的账号 id，前端按当前账号取用
+    if (method === 'GET' && p === '/api/handoff-prefs') return sendJson(res, 200, deps.store.state.handoffPrefs ?? {});
+
+    // 整理后交给新会话：校验通过后原会话切到整理账号 / 模型并注入交接指令，原会话用 session_send 新建会话（带上新会话设置）
+    if (method === 'POST' && (m = /^\/api\/sessions\/([^/]+)\/handoff$/.exec(p))) {
+      const id = decodeURIComponent(m[1]!);
+      if (!isSafe(id)) throw new HttpError(400, '会话 id 不合法');
+      if (!deps.accounts) throw new HttpError(404, '未找到');
+      const body = await readJson(req);
+      const parseChoice = (v: unknown, name: string): HandoffChoice => {
+        const o = v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+        if (!o) throw new HttpError(400, `${name} 不合法`);
+        if (typeof o.account !== 'string' || !o.account) throw new HttpError(400, `${name}.account 不合法`);
+        if (typeof o.model !== 'string' || !o.model) throw new HttpError(400, `${name}.model 不合法`);
+        if (o.effort !== undefined && typeof o.effort !== 'string') throw new HttpError(400, `${name}.effort 不合法`);
+        try {
+          validateConfig({ model: o.model, effort: (o.effort ?? 'medium') as Effort });
+        } catch (e) {
+          throw new HttpError(400, e instanceof Error ? e.message : String(e));
+        }
+        return { account: o.account, model: o.model, ...(typeof o.effort === 'string' ? { effort: o.effort as Effort } : {}) };
+      };
+      const organize = parseChoice(body.organize, 'organize');
+      const target = parseChoice(body.target, 'target');
+      const r = await deps.manager.handoffSession(id, { organize, target });
+      if (!r.ok) return sendJson(res, r.code, { error: r.error });
+      deps.manager.notifySidebar();
+      return sendJson(res, 202, { ok: true });
+    }
+
+    // 额度重置到点后的动作：retry（自动重试，缺省）/ handoff（原账号开新会话继续）；只在 rate_limit 且 waiting 时允许
+    if (method === 'POST' && (m = /^\/api\/sessions\/([^/]+)\/retry-action$/.exec(p))) {
+      const id = decodeURIComponent(m[1]!);
+      if (!isSafe(id)) throw new HttpError(400, '会话 id 不合法');
+      const body = await readJson(req);
+      if (body.action !== 'retry' && body.action !== 'handoff') throw new HttpError(400, 'action 不合法');
+      const r = deps.manager.setStopOnReset(id, body.action);
+      if (!r.ok) return sendJson(res, r.code, { error: r.error });
+      return sendJson(res, 200, { ok: true });
     }
 
     if (method === 'GET' && p === '/api/pricing') return sendJson(res, 200, deps.pricing.table());

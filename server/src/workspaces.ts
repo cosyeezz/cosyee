@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isLockedTool, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, DEFAULT_TRANSLATE_CONFIG, DEFAULT_VIDEO_SETTINGS, copyTranslateConfig, isTranslateLang, ACCOUNT_FAMILIES, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SUBAGENT_MODES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountFamily, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type ModelAlias, type PeerOrigin, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentTypeOverrides, type ToolProfile, type TranslateConfig, type VideoSettings, type Workspace } from '@cosyee/shared';
+import { isLockedTool, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, DEFAULT_TRANSLATE_CONFIG, DEFAULT_VIDEO_SETTINGS, copyTranslateConfig, isTranslateLang, ACCOUNT_FAMILIES, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SUBAGENT_MODES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountFamily, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type HandoffChoice, type HandoffPref, type ModelAlias, type PeerOrigin, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentTypeOverrides, type ToolProfile, type TranslateConfig, type VideoSettings, type Workspace } from '@cosyee/shared';
 import { sanitizeIdleCompact, type IdleCompactSettings } from '@cosyee/shared';
 import { readApiConfig } from './accounts/api-config.js';
 import { cosyeeHome, defaultCollabWorkspace, isSafeId, normalizeDir, pathKey } from './paths.js';
@@ -32,6 +32,8 @@ export interface PersistedState {
   accountConfigs: Record<string, SessionConfig>;
   /** 上次新会话底栏选的执行账号 id；下次新建会话默认选它（账号已删除 / 停用 / 未登录时前端忽略） */
   lastDraftAccount?: string;
+  /** 「交给新会话」的设置记忆：key = 原会话交接前的账号 id，值 = 整理用 / 新会话用各一组（账号、模型、思考程度） */
+  handoffPrefs: Record<string, HandoffPref>;
   /** 手动置顶：会话 id -> 所属工作空间与置顶时间；一直保留到取消置顶 */
   pinned: Record<string, { cwd: string; pinnedAt: number }>;
   /** 自动置顶：新会话 / 有状态点（橙 / 绿 / 蓝）的会话自动置顶；at = 最近一次状态消失 / 查看 / 活动的时间，无状态后空闲满 15 分钟失效；
@@ -628,7 +630,7 @@ function applySubagentPresetsV2(cfg: SubagentConfig): void {
 function emptyState(): PersistedState {
   const subagents = structuredClone(DEFAULT_SUBAGENTS);
   const profiles = ToolProfiles.migrate({ subagents, disabledTools: [], disabledAgents: [] });
-  return { workspaces: [], current: null, unread: {}, defaults: null, accountConfigs: {}, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveEnabled: true, sessionConfigs: {}, forks: {}, replies: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, sessions: {} }, delegateDefaultAccounts: {}, disabledAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, speech: { ...DEFAULT_SPEECH_SETTINGS, hotwords: [] }, translate: copyTranslateConfig(DEFAULT_TRANSLATE_CONFIG), delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {}, plans: {}, planOrigins: {}, sessionPeers: {}, collab: {} };
+  return { workspaces: [], current: null, unread: {}, defaults: null, accountConfigs: {}, handoffPrefs: {}, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveEnabled: true, sessionConfigs: {}, forks: {}, replies: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, sessions: {} }, delegateDefaultAccounts: {}, disabledAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, speech: { ...DEFAULT_SPEECH_SETTINGS, hotwords: [] }, translate: copyTranslateConfig(DEFAULT_TRANSLATE_CONFIG), delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {}, plans: {}, planOrigins: {}, sessionPeers: {}, collab: {} };
 }
 
 function entries(v: unknown): [string, Record<string, unknown>][] {
@@ -1050,9 +1052,11 @@ function sanitize(raw: unknown): PersistedState {
       if (sg && typeof sg === 'object' && typeof sg.account === 'string' && sg.account.length > 0 && typeof sg.remainPct === 'number' && Number.isFinite(sg.remainPct)) {
         info.suggest = { account: sg.account, remainPct: sg.remainPct };
       }
+      if (e.onReset === 'handoff') info.onReset = 'handoff';
       s.stops[sid] = info;
     }
   }
+  s.handoffPrefs = sanitizeHandoffPrefs(o.handoffPrefs, (aid) => aid === 'default' || s.accounts.list.some((x) => x.id === aid));
   for (const [id, e] of entries(o.inflight)) {
     if (!isSafeId(id)) continue;
     s.inflight[id] = { cwd: e.cwd as string, at: num(e.at, 0) };
@@ -1068,6 +1072,30 @@ function sanitize(raw: unknown): PersistedState {
 }
 
 const EFFORT_IDS: Effort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+function sanitizeHandoffChoice(v: unknown, accountOk: (aid: string) => boolean): HandoffChoice | null {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  const c = v as Record<string, unknown>;
+  if (typeof c.account !== 'string' || !accountOk(c.account)) return null;
+  if (typeof c.model !== 'string' || !MODEL_ID_RE.test(c.model)) return null;
+  const out: HandoffChoice = { account: c.account, model: c.model };
+  if (EFFORT_IDS.includes(c.effort as Effort)) out.effort = c.effort as Effort;
+  return out;
+}
+
+/** 交接设置清洗：key 账号和两组里的账号都须存在，模型 / 思考程度格式合法；不合法的条目丢弃 */
+export function sanitizeHandoffPrefs(raw: unknown, accountOk: (aid: string) => boolean): Record<string, HandoffPref> {
+  const out: Record<string, HandoffPref> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [aid, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!accountOk(aid) || !v || typeof v !== 'object' || Array.isArray(v)) continue;
+    const o = v as Record<string, unknown>;
+    const organize = sanitizeHandoffChoice(o.organize, accountOk);
+    const target = sanitizeHandoffChoice(o.target, accountOk);
+    if (organize && target) out[aid] = { organize, target };
+  }
+  return out;
+}
 const PLAN_STATUSES: PlanStatus[] = ['pending', 'approved', 'handoff', 'dropped'];
 const STOP_KINDS: StopKind[] = ['rate_limit', 'transient', 'fatal', 'interrupted'];
 const STOP_STATES: StopState[] = ['waiting', 'retrying', 'gave_up', 'stopped'];
@@ -1289,6 +1317,16 @@ export class StateStore {
       this.data.accountConfigs ??= {};
       this.data.accountConfigs[account] = { ...c };
     }
+    this.save();
+  }
+
+  /** 记住一次交接设置（key = 原会话交接前的账号 id） */
+  setHandoffPref(account: string, pref: HandoffPref): void {
+    this.data.handoffPrefs ??= {};
+    this.data.handoffPrefs[account] = {
+      organize: { ...pref.organize },
+      target: { ...pref.target },
+    };
     this.save();
   }
 

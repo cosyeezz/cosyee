@@ -15,6 +15,7 @@ import {
   parseDelegateNotification,
   parseSessionMsgFailures,
   parseSessionSendMsgId,
+  parseSessionSendNewId,
   splitSessionMsgs,
 } from '@cosyee/shared';
 import type { DelegateIndexEntry, DelegateRecorder } from './delegate/record.js';
@@ -420,13 +421,15 @@ export function computeSessionActivity(parsed: ParsedHistory, opts: ComputeActiv
             if (!id) continue;
             const isError = b.is_error === true;
 
-            // session_send 结果：成功拿到消息 id，失败记原因
+            // session_send 结果：成功拿到消息 id，失败记原因；新建会话时对方是返回文本里的新会话 id
             const send = sendByToolId.get(id);
             if (send) {
               const rt = textOf(b.content);
               if (isError) failSend(send, rt.trim());
               else {
                 send.status = 'sent';
+                const newId = parseSessionSendNewId(rt);
+                if (newId) send.peer = newId;
                 const msgId = parseSessionSendMsgId(rt);
                 if (msgId) {
                   send.msgId = msgId;
@@ -537,24 +540,23 @@ export function computeSessionActivity(parsed: ParsedHistory, opts: ComputeActiv
           recordMcp(name);
 
           if (name === SESSION_SEND_TOOL) {
+            // 不传 session_id = 新建会话：对方 id 在工具结果里，结果到达时补上（见下方 result 处理）
             const peer = str(input.session_id).trim();
-            if (peer) {
-              const machine = str(input.machine).trim();
-              const mode = input.mode === 'queue' ? 'queue' : 'steer';
-              const m: ActivitySessionMsg = {
-                dir: 'out',
-                peer,
-                ...(machine ? { machine } : {}),
-                text: str(input.message),
-                mode,
-                status: 'sending',
-                toolUseId: id,
-                ...(at > 0 ? { at } : {}),
-                turn: curTurn,
-              };
-              sessionMsgs.push(m);
-              sendByToolId.set(id, m);
-            }
+            const machine = str(input.machine).trim();
+            const mode = input.mode === 'queue' ? 'queue' : 'steer';
+            const m: ActivitySessionMsg = {
+              dir: 'out',
+              peer,
+              ...(machine ? { machine } : {}),
+              text: str(input.message),
+              mode,
+              status: 'sending',
+              toolUseId: id,
+              ...(at > 0 ? { at } : {}),
+              turn: curTurn,
+            };
+            sessionMsgs.push(m);
+            sendByToolId.set(id, m);
           }
 
           if (name === 'Skill') {
