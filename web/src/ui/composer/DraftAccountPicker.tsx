@@ -11,6 +11,8 @@ export interface DraftAccountMenu {
   targets: SwitchAccountTarget[];
   /** 打开选择框时调用（刷新各账号额度） */
   onOpen: () => void;
+  /** 选择框打开期间定时强制重读额度 */
+  onRefresh?: () => void;
 }
 
 export interface DraftAccountPickerProps {
@@ -46,9 +48,11 @@ export function DraftAccountPicker({ menu, value, onChange }: DraftAccountPicker
         <SwitchAccountDialog
           pickOnly
           from={{ id: '', label: menu.defaultLabel }}
+          fromCaption="不选时用"
           targets={menu.targets}
           initial={value}
           running={false}
+          onRefreshQuota={menu.onRefresh}
           onConfirm={(r) => onChange(r.account)}
           onClose={() => setOpen(false)}
         />

@@ -63,6 +63,8 @@ export function useSessionAccount({ accounts, current, view, running, pricing, m
     api.accountsQuota(refresh ? { refresh: true } : {}).then(setQuota).catch(() => { quotaAt.current = 0; });
   }, []);
 
+  const refreshQuota = useCallback(() => loadQuota(true), [loadQuota]);
+
   // 可选账号：停用的账号不出现在任何选择列表里（labelOf 仍用全量列表，已停用账号的名字照常显示）
   const selectable = useMemo(() => (list ?? []).filter((a) => !a.disabled), [list]);
 
@@ -86,18 +88,31 @@ export function useSessionAccount({ accounts, current, view, running, pricing, m
     setDialog({ session: s, initial });
   }, [loadQuota]);
 
+  // 交给新会话：交接设置记忆按原账号取，打开交接框或额度等待时读
+  const [prefs, setPrefs] = useState<HandoffPrefs | null>(null);
+  const loadPrefs = useCallback(() => api.handoffPrefs().then((p) => { setPrefs(p); return p; }).catch(() => ({} as HandoffPrefs)), []);
+  // 交接框：prefs 读到后才渲染（框内默认值只在打开时算一次）
+  const [handoff, setHandoff] = useState<{ session: SessionSummary; pref: HandoffPrefs | null; mode: 'run' | 'settings' } | null>(null);
+  const openHandoff = useCallback((s: SessionSummary, mode: 'run' | 'settings' = 'run') => {
+    loadQuota(true);
+    setHandoff({ session: s, pref: null, mode });
+    void loadPrefs().then((p) => setHandoff((h) => (h && h.session.id === s.id ? { ...h, pref: p } : h)));
+  }, [loadQuota, loadPrefs]);
+  // 可选账号至少两个才能切换；「交给新会话」只要有账号列表就能用
+  const multi = !!list && selectable.length >= 2;
   const rowAccount = useMemo<RowAccountMenu | undefined>(() => {
-    if (!list || selectable.length < 2) return undefined;
+    if (!list) return undefined;
     return {
       active: activeId,
       labelOf,
-      onSwitch: (s) => openDialog(s, null),
+      onSwitch: multi ? (s) => openDialog(s, null) : undefined,
+      onHandoff: (s) => openHandoff(s),
     };
-  }, [list, selectable, activeId, labelOf, openDialog]);
+  }, [list, multi, activeId, labelOf, openDialog, openHandoff]);
 
   // 计划卡「选择账号」：可选账号不含当前会话的账号，一个都不剩就不显示按钮；额度与会话切换框共用同一份数据
   const planAccounts = useMemo<PlanAccountMenu | undefined>(() => {
-    if (!rowAccount || !current || !list) return undefined;
+    if (!multi || !current || !list) return undefined;
     const cur = current.account ?? activeId;
     const targets = selectable
       .filter((a) => a.id !== cur)
@@ -106,19 +121,19 @@ export function useSessionAccount({ accounts, current, view, running, pricing, m
         return { id: a.id, label: o.label, quota: quota ? quota[a.id] ?? null : undefined, disabled: o.disabled, note: o.note };
       });
     if (!targets.length) return undefined;
-    return { from: cur ? { id: cur, label: labelOf(cur) } : null, targets, onOpen: () => loadQuota() };
-  }, [rowAccount, current, activeId, list, selectable, options, quota, labelOf, loadQuota]);
+    return { from: cur ? { id: cur, label: labelOf(cur) } : null, targets, onOpen: () => loadQuota(), onRefresh: () => loadQuota(true) };
+  }, [multi, current, activeId, list, selectable, options, quota, labelOf, loadQuota]);
 
   // 新会话底栏「选择账号」：列出全部账号；只有一个账号时不显示
   const draftAccounts = useMemo<DraftAccountMenu | undefined>(() => {
-    if (!rowAccount || !list) return undefined;
+    if (!multi || !list) return undefined;
     const targets = selectable.map((a) => {
       const o = options.find((x) => x.id === a.id)!;
       return { id: a.id, label: o.label, quota: quota ? quota[a.id] ?? null : undefined, disabled: o.disabled, note: o.note };
     });
     const defaultLabel = activeId ? labelOf(activeId) : '默认账号';
-    return { defaultLabel, targets, onOpen: () => loadQuota() };
-  }, [rowAccount, list, selectable, options, quota, activeId, labelOf, loadQuota]);
+    return { defaultLabel, targets, onOpen: () => loadQuota(), onRefresh: () => loadQuota(true) };
+  }, [multi, list, selectable, options, quota, activeId, labelOf, loadQuota]);
 
   // 当前会话的切换状态：流里的事件优先，刷新页面后由会话摘要里的 accountSwitching 补上
   const live = view && current && view.id === current.id ? view : null;
@@ -130,14 +145,14 @@ export function useSessionAccount({ accounts, current, view, running, pricing, m
   const pendingTo = sw?.state === 'waiting' ? sw.to ?? null : sw ? null : summarySwitching?.to ?? null;
 
   const headerMark = useMemo<HeaderAccountMark | null>(() => {
-    if (!current || !rowAccount) return null;
+    if (!current || !multi) return null;
     const acct = current.account ?? activeId;
     return {
       label: acct ? labelOf(acct) : '',
       switching: pendingTo ? labelOf(pendingTo) : null,
       onOpen: () => openDialog(current, null),
     };
-  }, [current, rowAccount, activeId, labelOf, pendingTo, openDialog]);
+  }, [current, multi, activeId, labelOf, pendingTo, openDialog]);
 
   // 失败提示可关闭：按错误内容记住已关闭的那一条
   const [dismissed, setDismissed] = useState<string | null>(null);
@@ -166,23 +181,12 @@ export function useSessionAccount({ accounts, current, view, running, pricing, m
     );
   }
 
-  // 交给新会话：交接设置记忆按原账号取，打开交接框或额度等待时读
   const stop: StopInfo | null = live?.stop ?? null;
-  const [prefs, setPrefs] = useState<HandoffPrefs | null>(null);
-  const loadPrefs = useCallback(() => api.handoffPrefs().then((p) => { setPrefs(p); return p; }).catch(() => ({} as HandoffPrefs)), []);
-  // 交接框：prefs 读到后才渲染（框内默认值只在打开时算一次）
-  const [handoff, setHandoff] = useState<{ session: SessionSummary; pref: HandoffPrefs | null } | null>(null);
-  const openHandoff = useCallback((s: SessionSummary) => {
-    loadQuota(true);
-    setHandoff({ session: s, pref: null });
-    void loadPrefs().then((p) => setHandoff((h) => (h && h.session.id === s.id ? { ...h, pref: p } : h)));
-  }, [loadQuota, loadPrefs]);
   const curAccount = current ? current.account ?? activeId ?? 'default' : null;
   const onHandoff = useMemo(() => (current && list ? () => openHandoff(current) : undefined), [current, list, openHandoff]);
 
-  // 额度等待倒计时：读交接设置与原账号的模型列表，算出「原账号开新会话继续」的说明小字
-  const resetWaiting = !!stop && stop.kind === 'rate_limit' && stop.state === 'waiting' && stop.retryAt != null;
-  const resetFrom = resetWaiting ? stop!.account ?? curAccount : null;
+  // 有停止记录时：读交接设置与原账号的模型列表，算出「整理到新会话执行」实际用的两组与说明小字
+  const resetFrom = stop && stop.state !== 'retrying' ? stop.account ?? curAccount : null;
   useEffect(() => {
     if (!resetFrom) return;
     void loadPrefs();
@@ -193,20 +197,25 @@ export function useSessionAccount({ accounts, current, view, running, pricing, m
     const src = models?.[acct] ?? NO_MODEL_SOURCE;
     return menuModelLabel(m, src.list, src.map);
   }, [models]);
-  const summary = useMemo(() => {
+  const resetChoices = useMemo(() => {
     if (!resetFrom) return null;
-    const c = resetHandoffChoices({ from: resetFrom, pref: prefs?.[resetFrom] ?? null, session: config, memory: accountConfigs, defaults: defaults ?? FALLBACK_DEFAULTS, models });
-    return handoffSummaryText(c, labelOf, modelLabel);
-  }, [resetFrom, prefs, config, accountConfigs, defaults, models, labelOf, modelLabel]);
+    return resetHandoffChoices({ from: resetFrom, pref: prefs?.[resetFrom] ?? null, session: config, memory: accountConfigs, defaults: defaults ?? FALLBACK_DEFAULTS, models });
+  }, [resetFrom, prefs, config, accountConfigs, defaults, models]);
+  const summary = useMemo(() => (resetChoices ? handoffSummaryText(resetChoices, labelOf, modelLabel) : null), [resetChoices, labelOf, modelLabel]);
   const stopHandoff = useMemo<StopHandoff | null>(() => {
     if (!current || !list || !stop || stop.state === 'retrying') return null;
     const id = current.id;
     return {
-      onOpen: () => openHandoff(current),
+      onOpen: () => openHandoff(current, 'settings'),
+      onRunNow: async () => {
+        if (!resetChoices) throw new Error('交接设置还没读到，稍后再试');
+        await api.handoffSession(id, resetChoices);
+        void loadPrefs();
+      },
       onResetAction: (action) => api.setRetryAction(id, action).then(() => {}),
       summary,
     };
-  }, [current, list, stop, openHandoff, summary]);
+  }, [current, list, stop, openHandoff, resetChoices, loadPrefs, summary]);
 
   // 账号轨迹：切会话、切换完成、一轮结束后重读
   const [trail, setTrail] = useState<{ id: string; segments: SessionAccountUsageSegment[] } | null>(null);
@@ -251,6 +260,7 @@ export function useSessionAccount({ accounts, current, view, running, pricing, m
         onNeedModels={loadModels}
         contextTokens={ctx}
         recacheUsd={ctx ? recacheCost(pricing, isCurrent ? model : s.lastModel, ctx) : null}
+        onRefreshQuota={refreshQuota}
         onConfirm={async ({ account, model: m, effort, run }) => {
           await api.switchSessionAccount(s.id, { account, model: m, effort, run });
         }}
@@ -266,9 +276,11 @@ export function useSessionAccount({ accounts, current, view, running, pricing, m
     const from = s.account ?? activeId ?? 'default';
     const sRunning = isCurrent ? running : s.dot === 'running' || s.dot === 'waiting';
     const close = () => setHandoff(null);
+    const settings = handoff.mode === 'settings';
     handoffNode = (
       <HandoffDialog
-        key={s.id}
+        key={`${s.id}:${handoff.mode}`}
+        mode={handoff.mode}
         from={{ id: from, label: labelOf(from) }}
         accounts={[...selectable]
           .sort((a, b) => Number(b.id === from) - Number(a.id === from))
@@ -283,8 +295,10 @@ export function useSessionAccount({ accounts, current, view, running, pricing, m
         defaults={defaults ?? FALLBACK_DEFAULTS}
         onNeedModels={loadModels}
         running={sRunning}
+        onRefreshQuota={refreshQuota}
         onConfirm={async (r) => {
-          await api.handoffSession(s.id, r);
+          if (settings) await api.saveHandoffPref(from, r);
+          else await api.handoffSession(s.id, r);
           void loadPrefs();
         }}
         onClose={close}

@@ -1,5 +1,5 @@
 // 「交给新会话」确认框：先用「整理用」的账号 / 模型把未完成的工作写成交接说明，再交给「新会话用」的账号 / 模型继续。
-// 两组各有账号（带剩余额度）、模型、思考程度下拉；模型按账号取，默认值规则见 handoffDefaults。
+// 两组各有账号（写明能不能用与各窗口剩余，打开期间定时刷新额度）、模型、思考程度下拉；模型按账号取，默认值规则见 handoffDefaults。
 // 会话正在执行时不能交接（主按钮灰掉并提示），错误显示在框内。
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -7,8 +7,10 @@ import { clampEffort, effortsFor, type Effort, type HandoffChoice, type HandoffP
 import { useMorph } from '../motion/morph';
 import { useFocusTrap } from '../sidebar/useFocusTrap';
 import { Icon } from '../icons/Icon';
-import { Button } from '../kit';
-import { defaultModelConfig, lowText, lowestWindow, remainPct, type AccountModelSource } from './SwitchAccountDialog';
+import { Button, Select } from '../kit';
+import { defaultModelConfig, lowText, lowestWindow, remainPct, useLiveQuota, type AccountModelSource } from './SwitchAccountDialog';
+import { accountAvail, recommendAccount } from './accountAvail';
+import { AccountAvailRow } from './AccountAvailRow';
 import { handoffDefaults } from './handoffDefaults';
 import { NO_MODEL_SOURCE, clampEffortFor, effortOptionList, modelOptionList } from './modelPick';
 import './HandoffDialog.css';
@@ -41,8 +43,12 @@ export interface HandoffDialogProps {
   defaults: SessionConfig;
   /** 选中某账号时调用（让调用方去读该账号的模型列表） */
   onNeedModels?: (account: string) => void;
-  /** 会话正在执行：不能交接 */
+  /** 会话正在执行：不能交接（settings 模式不受限） */
   running: boolean;
+  /** run（默认）= 确认后立即交接；settings = 停止提示条「设置」，只保存设置（到点或「立即执行」时使用） */
+  mode?: 'run' | 'settings';
+  /** 强制重读各账号额度：打开时调一次，之后定时再调 */
+  onRefreshQuota?: () => void;
   onConfirm: (r: HandoffRequest) => Promise<void> | void;
   onClose: () => void;
 }
@@ -71,13 +77,6 @@ export function resolveGroup(
   return { account: g.account, model, ...(effort ? { effort } : {}) };
 }
 
-function optionText(a: HandoffAccountOption): string {
-  if (a.disabled) return `${a.label}（${a.note ?? '不可用'}）`;
-  if (a.quota === undefined) return a.label;
-  const r = remainPct(a.quota);
-  return r === null ? `${a.label} · 无额度信息` : `${a.label} · 余 ${r}%`;
-}
-
 function Group({
   id,
   title,
@@ -88,6 +87,9 @@ function Group({
   memory,
   defaults,
   disabled,
+  fromId,
+  recommended,
+  now,
   onChange,
   onNeedModels,
 }: {
@@ -100,6 +102,9 @@ function Group({
   memory: HandoffDialogProps['memory'];
   defaults: SessionConfig;
   disabled: boolean;
+  fromId: string;
+  recommended: string | null;
+  now: number;
   onChange: (g: GroupState) => void;
   onNeedModels?: (account: string) => void;
 }) {
@@ -113,68 +118,71 @@ function Group({
   }, [value.account]);
   const modelOptions = useMemo(() => modelOptionList(src, eff.model), [src, eff.model]);
   const effortOptions = effortOptionList(eff.model, src);
-  const remain = remainPct(acc?.quota);
+  const remain = remainPct(acc?.quota, now);
   const low = remain !== null && remain < LOW_PCT;
   return (
     <fieldset className="cz-handoff__group" disabled={disabled}>
       <legend className="cz-handoff__legend">{title}</legend>
       <p className="cz-handoff__hint">{hint}</p>
-      <label className="cz-handoff__field cz-handoff__field--wide">
+      <div className="cz-handoff__field cz-handoff__field--wide">
         <span className="cz-handoff__label">账号</span>
-        <select
+        <Select
           id={`${id}-account`}
-          className="ui-select ui-select--sm"
+          size="sm"
+          className="cz-handoff__acct"
           aria-label={`${title}账号`}
           value={value.account}
-          onChange={(e) => onChange({ account: e.target.value })}
-        >
-          {accounts.map((a) => (
-            <option key={a.id} value={a.id} disabled={a.disabled && a.id !== value.account}>{optionText(a)}</option>
-          ))}
-        </select>
-      </label>
+          disabled={disabled}
+          options={accounts.map((a) => ({ value: a.id, label: a.label, disabled: a.disabled && a.id !== value.account }))}
+          onValueChange={(v) => onChange({ account: v })}
+          renderValue={() => (acc ? <AccountAvailRow compact label={acc.label} avail={accountAvail(acc, now)} note={acc.note} current={acc.id === fromId} now={now} /> : null)}
+          renderOption={(o) => {
+            const a = accounts.find((x) => x.id === o.value)!;
+            return <AccountAvailRow label={a.label} avail={accountAvail(a, now)} note={a.note} current={a.id === fromId} recommended={a.id === recommended} now={now} />;
+          }}
+        />
+      </div>
       <div className="cz-handoff__cfg">
-        <label className="cz-handoff__field">
+        <div className="cz-handoff__field">
           <span className="cz-handoff__label">模型</span>
-          <select
-            className="ui-select ui-select--sm"
+          <Select
+            size="sm"
             aria-label={`${title}模型`}
             value={eff.model}
-            disabled={loading}
-            onChange={(e) => {
-              const model = e.target.value;
-              onChange({ account: value.account, model, effort: clampEffortFor(eff.effort ?? 'medium', model, src) });
-            }}
-          >
-            {modelOptions.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
-          </select>
-        </label>
+            disabled={disabled || loading}
+            options={modelOptions.map((o) => ({ value: o.id, label: o.label }))}
+            onValueChange={(model) => onChange({ account: value.account, model, effort: clampEffortFor(eff.effort ?? 'medium', model, src) })}
+          />
+        </div>
         {effortOptions.length > 0 && (
-          <label className="cz-handoff__field">
+          <div className="cz-handoff__field">
             <span className="cz-handoff__label">思考程度</span>
-            <select
-              className="ui-select ui-select--sm"
+            <Select
+              size="sm"
               aria-label={`${title}思考程度`}
               value={eff.effort ?? ''}
-              disabled={loading}
-              onChange={(e) => onChange({ account: value.account, model: eff.model, effort: e.target.value as Effort })}
-            >
-              {effortOptions.map((e) => <option key={e.id} value={e.id}>{e.label}</option>)}
-            </select>
-          </label>
+              disabled={disabled || loading}
+              options={effortOptions.map((e) => ({ value: e.id, label: e.label }))}
+              onValueChange={(v) => onChange({ account: value.account, model: eff.model, effort: v as Effort })}
+            />
+          </div>
         )}
       </div>
       {low && (
         <p className="cz-handoff__warn" role="alert">
           <Icon name="alert" size={14} />
-          <span>{lowText(acc!.label, lowestWindow(acc!.quota), remain!)}</span>
+          <span>{lowText(acc!.label, lowestWindow(acc!.quota, now), remain!, now)}</span>
         </p>
       )}
     </fieldset>
   );
 }
 
-export function HandoffDialog({ from, accounts, pref, session, models, memory, defaults, onNeedModels, running, onConfirm, onClose }: HandoffDialogProps) {
+export function HandoffDialog({ from, accounts, pref, session, models, memory, defaults, onNeedModels, running: runningProp, mode = 'run', onRefreshQuota, onConfirm, onClose }: HandoffDialogProps) {
+  const settings = mode === 'settings';
+  const running = settings ? false : runningProp;
+  const now = useLiveQuota(onRefreshQuota);
+  const recommended = useMemo(() => recommendAccount(accounts, from.id, now), [accounts, from.id, now]);
   const scrimRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const { requestClose } = useMorph(panelRef, { scrimRef, restoreFocus: true });
@@ -194,7 +202,8 @@ export function HandoffDialog({ from, accounts, pref, session, models, memory, d
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !busy) {
+      // 下拉弹层先处理 Esc（会 preventDefault），这时只关下拉
+      if (e.key === 'Escape' && !busy && !e.defaultPrevented) {
         e.preventDefault();
         close();
       }
@@ -223,8 +232,13 @@ export function HandoffDialog({ from, accounts, pref, session, models, memory, d
     <div ref={scrimRef} className="cz-acct-dlg__scrim cz-modal-scrim" onMouseDown={(e) => { if (e.target === e.currentTarget && !busy) close(); }}>
       <div ref={panelRef} className="cz-acct-dlg cz-handoff cz-modal" role="dialog" aria-modal="true" aria-labelledby="cz-handoff-title">
         <div className="cz-handoff__head">
-          <div id="cz-handoff-title" className="cz-acct-dlg__title">交给新会话</div>
-          <p className="cz-handoff__desc">先用整理用的模型把未完成的工作写成交接说明，再交给新会话继续。</p>
+          <div id="cz-handoff-title" className="cz-acct-dlg__title">{settings ? '整理到新会话执行 · 设置' : '交给新会话'}</div>
+          <p className="cz-handoff__desc">
+            {settings
+              ? '到点或点「立即执行」时，先用整理用的模型把未完成的工作写成交接说明，再交给新会话继续。'
+              : '先用整理用的模型把未完成的工作写成交接说明，再交给新会话继续。'}
+          </p>
+          <p className="cz-handoff__from"><span className="cz-handoff__from-cap">当前会话</span><span className="cz-handoff__from-name">{from.label}</span></p>
         </div>
 
         <Group
@@ -237,6 +251,9 @@ export function HandoffDialog({ from, accounts, pref, session, models, memory, d
           memory={memory}
           defaults={defaults}
           disabled={busy}
+          fromId={from.id}
+          recommended={recommended}
+          now={now}
           onChange={(g) => setState((s) => ({ ...s, organize: g }))}
           onNeedModels={onNeedModels}
         />
@@ -250,6 +267,9 @@ export function HandoffDialog({ from, accounts, pref, session, models, memory, d
           memory={memory}
           defaults={defaults}
           disabled={busy}
+          fromId={from.id}
+          recommended={recommended}
+          now={now}
           onChange={(g) => setState((s) => ({ ...s, target: g }))}
           onNeedModels={onNeedModels}
         />
@@ -264,7 +284,7 @@ export function HandoffDialog({ from, accounts, pref, session, models, memory, d
 
         <div className="cz-acct-dlg__btns">
           <Button variant="ghost" onClick={close} disabled={busy}>取消</Button>
-          <Button variant="primary" onClick={() => void confirm()} disabled={running} loading={busy}>交给新会话</Button>
+          <Button variant="primary" onClick={() => void confirm()} disabled={running} loading={busy}>{settings ? '保存' : '交给新会话'}</Button>
         </div>
       </div>
     </div>,

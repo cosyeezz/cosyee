@@ -374,6 +374,21 @@ export function fromLocal(req: IncomingMessage): boolean {
   return !xff || isLoopbackAddr(xff);
 }
 
+/** 交接设置里的一组（账号 / 模型 / 思考程度）：不合法抛 400 */
+function parseHandoffChoice(v: unknown, name: string): HandoffChoice {
+  const o = v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+  if (!o) throw new HttpError(400, `${name} 不合法`);
+  if (typeof o.account !== 'string' || !o.account) throw new HttpError(400, `${name}.account 不合法`);
+  if (typeof o.model !== 'string' || !o.model) throw new HttpError(400, `${name}.model 不合法`);
+  if (o.effort !== undefined && typeof o.effort !== 'string') throw new HttpError(400, `${name}.effort 不合法`);
+  try {
+    validateConfig({ model: o.model, effort: (o.effort ?? 'medium') as Effort });
+  } catch (e) {
+    throw new HttpError(400, e instanceof Error ? e.message : String(e));
+  }
+  return { account: o.account, model: o.model, ...(typeof o.effort === 'string' ? { effort: o.effort as Effort } : {}) };
+}
+
 export function createHandler(deps: HttpDeps) {
   const sessionActivity =
     deps.sessionActivity ??
@@ -2394,6 +2409,18 @@ export function createHandler(deps: HttpDeps) {
 
     // 「交给新会话」的设置记忆：key = 原会话交接前的账号 id，前端按当前账号取用
     if (method === 'GET' && p === '/api/handoff-prefs') return sendJson(res, 200, deps.store.state.handoffPrefs ?? {});
+    // 保存某原账号的交接设置（停止提示条「设置」：只保存，到点交接时使用，不立即执行）
+    if (method === 'PUT' && (m = /^\/api\/handoff-prefs\/([^/]+)$/.exec(p))) {
+      const account = decodeURIComponent(m[1]!);
+      const known = (aid: string) => aid === 'default' || deps.store.state.accounts.list.some((a) => a.id === aid);
+      if (!known(account)) throw new HttpError(400, '账号不存在');
+      const body = await readJson(req);
+      const organize = parseHandoffChoice(body.organize, 'organize');
+      const target = parseHandoffChoice(body.target, 'target');
+      if (!known(organize.account) || !known(target.account)) throw new HttpError(400, '账号不存在');
+      deps.store.setHandoffPref(account, { organize, target });
+      return sendJson(res, 200, { ok: true });
+    }
 
     // 整理后交给新会话：校验通过后原会话切到整理账号 / 模型并注入交接指令，原会话用 session_send 新建会话（带上新会话设置）
     if (method === 'POST' && (m = /^\/api\/sessions\/([^/]+)\/handoff$/.exec(p))) {
@@ -2401,21 +2428,8 @@ export function createHandler(deps: HttpDeps) {
       if (!isSafe(id)) throw new HttpError(400, '会话 id 不合法');
       if (!deps.accounts) throw new HttpError(404, '未找到');
       const body = await readJson(req);
-      const parseChoice = (v: unknown, name: string): HandoffChoice => {
-        const o = v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
-        if (!o) throw new HttpError(400, `${name} 不合法`);
-        if (typeof o.account !== 'string' || !o.account) throw new HttpError(400, `${name}.account 不合法`);
-        if (typeof o.model !== 'string' || !o.model) throw new HttpError(400, `${name}.model 不合法`);
-        if (o.effort !== undefined && typeof o.effort !== 'string') throw new HttpError(400, `${name}.effort 不合法`);
-        try {
-          validateConfig({ model: o.model, effort: (o.effort ?? 'medium') as Effort });
-        } catch (e) {
-          throw new HttpError(400, e instanceof Error ? e.message : String(e));
-        }
-        return { account: o.account, model: o.model, ...(typeof o.effort === 'string' ? { effort: o.effort as Effort } : {}) };
-      };
-      const organize = parseChoice(body.organize, 'organize');
-      const target = parseChoice(body.target, 'target');
+      const organize = parseHandoffChoice(body.organize, 'organize');
+      const target = parseHandoffChoice(body.target, 'target');
       const r = await deps.manager.handoffSession(id, { organize, target });
       if (!r.ok) return sendJson(res, r.code, { error: r.error });
       deps.manager.notifySidebar();

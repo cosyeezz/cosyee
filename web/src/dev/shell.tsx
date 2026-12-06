@@ -585,6 +585,7 @@ export default function ShellDev() {
     active: devAcct,
     labelOf: (id: string) => DEV_ACCTS[id] ?? id,
     onSwitch: (_s: SessionSummary) => setDevSwitch(''),
+    onHandoff: (_s: SessionSummary) => setDevHandoff(true),
   };
   // 切换确认框演示：?swdlg=1 | low | running | stopped（low 预选「个人 Max」，stopped 带「立即执行」）；
   // 点标题栏账号按钮或会话行菜单「切换账号」也会打开（devSwitch 为空串 = 不预选）
@@ -712,6 +713,7 @@ export default function ShellDev() {
             { id: 'b', label: '团队 Pro', quota: devQuota(42, 20) },
             { id: 'a', label: '个人 Max', quota: devQuota(97, 61) },
             { id: 'c', label: '工作账号', quota: devQuota(10, 34) },
+            { id: 'f', label: '共享 Pro', quota: devQuota(0, 100) },
             { id: 'e', label: 'API Key（按量）', quota: null },
             { id: 'd', label: '备用', disabled: true, note: '未登录' },
           ].map((t) => ({ ...t, current: t.id === devAcct })).sort((x, y) => Number(y.current) - Number(x.current))}

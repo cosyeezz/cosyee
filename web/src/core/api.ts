@@ -246,10 +246,13 @@ export const api = {
     }),
   /** 交接设置：按原会话交接前的账号 id 记忆的「整理用 / 新会话用」两组选择 */
   handoffPrefs: () => req<HandoffPrefs>('GET', '/api/handoff-prefs'),
+  /** 保存某原账号的交接设置（只保存，到点或「立即执行」时使用） */
+  saveHandoffPref: (account: string, pref: { organize: HandoffChoice; target: HandoffChoice }) =>
+    req<{ ok: true }>('PUT', `/api/handoff-prefs/${encodeURIComponent(account)}`, pref),
   /** 整理后交给新会话：202 已开始；会话正在执行 409，会话不存在 404，账号 / 模型不可用 400 */
   handoffSession: (id: string, o: { organize: HandoffChoice; target: HandoffChoice }) =>
     req<{ ok: true }>('POST', `/api/sessions/${encodeURIComponent(id)}/handoff`, o),
-  /** 额度等待中设置到点后做什么：retry = 自动重试，handoff = 原账号整理后交给新会话（只允许 rate_limit 且等待中，否则 400） */
+  /** 额度等待中设置到点后做什么：retry = 自动重试，handoff = 按交接设置整理到新会话执行（只允许 rate_limit 且等待中，否则 400） */
   setRetryAction: (id: string, action: 'retry' | 'handoff') =>
     req<{ ok: true }>('POST', `/api/sessions/${encodeURIComponent(id)}/retry-action`, { action }),
   /** 取消等待安全点中的单会话账号切换 */

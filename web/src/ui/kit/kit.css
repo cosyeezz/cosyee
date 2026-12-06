@@ -376,6 +376,19 @@
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--danger) 20%, transparent);
 }
 .ui-select:is(:disabled, [aria-disabled="true"], .is-disabled) { opacity: .48; cursor: not-allowed; }
+/* 按钮形态的下拉（kit Select）：文字左对齐，弹层沿用 .ui-menu */
+.ui-select-btn { display: flex; align-items: center; text-align: left; line-height: 1.2; }
+.ui-select-btn__value { display: block; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ui-select-menu {
+  min-width: var(--radix-select-trigger-width);
+  max-width: min(420px, calc(100vw - 16px));
+  max-height: min(360px, var(--radix-select-content-available-height));
+  overflow: hidden;
+}
+.ui-select-menu__viewport { display: flex; flex-direction: column; gap: 2px; }
+.ui-select-menu__item { min-height: var(--ui-menu-itemHeight, var(--ctl-md)); }
+.ui-select-menu__rich { display: block; flex: 1; min-width: 0; padding: var(--sp-1) 0; }
+@media (pointer: coarse) { .ui-select-menu__item { min-height: 44px; } }
 
 /* checkbox */
 .ui-checkbox {

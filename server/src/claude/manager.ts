@@ -4992,14 +4992,19 @@ export class Manager {
     return { ok: true };
   }
 
-  /** 到点交接的设置：整理用取该账号的交接记忆（失效则用原账号 + 会话当前模型）；新会话用原账号 + 该账号默认模型 */
+  /**
+   * 到点交接的设置：取该账号的交接记忆（停止提示条「设置」保存的，或上次手动交接记下的），某组失效时落到默认：
+   * 整理用 = 原账号 + 会话当前模型，新会话用 = 原账号 + 该账号默认模型
+   */
   private resetHandoffRequest(id: string, fromAccount: string): HandoffPref {
     const cur = this.configs?.get(id) ?? this.runners.get(id)?.config ?? this.sessionDefaults() ?? { model: 'sonnet', effort: 'medium' };
     let organize: HandoffChoice = { account: fromAccount, model: cur.model, effort: cur.effort };
+    const def = this.defaultConfigForAccount(id, fromAccount);
+    let target: HandoffChoice = { account: fromAccount, model: def.model, effort: def.effort };
     const saved = this.handoffPrefOf?.(fromAccount) ?? null;
     if (saved && this.validateHandoffChoice(id, saved.organize).ok) organize = { ...saved.organize };
-    const def = this.defaultConfigForAccount(id, fromAccount);
-    return { organize, target: { account: fromAccount, model: def.model, effort: def.effort } };
+    if (saved && this.validateHandoffChoice(id, saved.target).ok) target = { ...saved.target };
+    return { organize, target };
   }
 
   /** 额度重置到点、用户选了「原账号开新会话继续」：改为执行交接，不重试原请求；失败时 stop 转为 stopped 并写明原因 */

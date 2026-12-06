@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { HANDOFF_RUNNING_HINT, HandoffDialog, type HandoffDialogProps } from './HandoffDialog';
+import { pickSelect, selectValue } from '../kit/selectTestUtils';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -47,14 +48,10 @@ function mount(p: Partial<HandoffDialogProps> = {}) {
   return props;
 }
 const dlg = () => document.querySelector<HTMLElement>('[role="dialog"]')!;
-const sel = (label: string) => dlg().querySelector<HTMLSelectElement>(`select[aria-label="${label}"]`)!;
+const trig = (label: string) => dlg().querySelector<HTMLElement>(`[aria-label="${label}"]`)!;
+const sel = (label: string) => ({ value: selectValue(trig(label)) });
 const btn = (text: string) => [...dlg().querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === text)!;
 const click = async (el: Element) => act(async () => void el.dispatchEvent(new MouseEvent('click', { bubbles: true })));
-const change = async (el: HTMLSelectElement, value: string) =>
-  act(async () => {
-    el.value = value;
-    el.dispatchEvent(new Event('change', { bubbles: true }));
-  });
 
 describe('HandoffDialog', () => {
   it('没有记忆：整理 = 原账号 + 会话当前模型，新会话 = 原账号 + 该账号默认模型', () => {
@@ -91,7 +88,7 @@ describe('HandoffDialog', () => {
   it('提交：回调收到两组生效值（换账号后模型取该账号默认）', async () => {
     const onConfirm = vi.fn();
     mount({ onConfirm });
-    await change(sel('新会话用账号'), 'b');
+    await pickSelect(trig('新会话用账号'), 'b');
     expect(sel('新会话用模型').value).toBe('m3');
     await click(btn('交给新会话'));
     expect(onConfirm).toHaveBeenCalledWith({

@@ -4,6 +4,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { UsageInfo } from '@cosyee/shared';
 import { SwitchAccountDialog, defaultModelConfig, lowText, remainPct, type SwitchAccountDialogProps } from './SwitchAccountDialog';
+import { pickSelect, selectValue } from '../kit/selectTestUtils';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -113,7 +114,7 @@ describe('SwitchAccountDialog', () => {
 
   it('pickOnly：只有「选择」，没有模型下拉与「立即执行」', async () => {
     const p = mount({ pickOnly: true, stopped: true, defaults: { model: 'm1', effort: 'high' }, models: { b: MODELS } });
-    expect(dlg().querySelector('select')).toBeNull();
+    expect(dlg().querySelector('[aria-label="模型"]')).toBeNull();
     expect(btn('立即执行')).toBeUndefined();
     expect(btn('仅切换')).toBeUndefined();
     await click(btn('选择'));
@@ -121,7 +122,7 @@ describe('SwitchAccountDialog', () => {
   });
 
   it('模型默认值：账号记忆 → 全局默认 → 列表第一项，确认时带上所选模型', async () => {
-    const sel = () => dlg().querySelector<HTMLSelectElement>('select')!;
+    const sel = () => ({ value: selectValue(dlg().querySelector<HTMLElement>('[aria-label="模型"]')!) });
     mount({ models: { b: MODELS }, memory: { b: { model: 'm2', effort: 'low' } }, defaults: { model: 'm3', effort: 'high' } });
     expect(sel().value).toBe('m2');
     act(() => root!.unmount());
@@ -154,11 +155,7 @@ describe('SwitchAccountDialog', () => {
     expect(btn('仅切换').disabled).toBe(true);
     expect(dlg().textContent).not.toContain('重新写缓存');
     // 改了模型：可点，回调当前账号 + 新模型
-    const sel = dlg().querySelector<HTMLSelectElement>('select')!;
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(sel, 'm2');
-      sel.dispatchEvent(new Event('change', { bubbles: true }));
-    });
+    await pickSelect(dlg().querySelector<HTMLElement>('[aria-label="模型"]')!, 'm2');
     expect(btn('仅切换').disabled).toBe(false);
     await click(btn('仅切换'));
     expect(p.onConfirm).toHaveBeenCalledWith(expect.objectContaining({ account: 'a', model: 'm2', run: false }));
@@ -181,6 +178,37 @@ describe('SwitchAccountDialog', () => {
     host!.remove();
     mount({ ...common, initial: 'b' });
     expect(radios().map((r) => r.getAttribute('aria-checked'))).toEqual(['false', 'true']);
+  });
+
+  it('能不能用：5h 余 100% 但本周用尽显示「已用尽 · …恢复」；推荐剩余最多的可用账号；顶部写当前会话账号', () => {
+    const now = Date.now();
+    const weekOut: UsageInfo = { at: 0, limits: [
+      { kind: 'session', percent: 0, severity: 'normal', resetsAt: now + 3_600_000 },
+      { kind: 'weekly', percent: 100, severity: 'critical', resetsAt: now + 2 * 3_600_000 },
+    ] as never };
+    mount({ targets: [
+      { id: 'a', label: '个人 Max', quota: q(10), current: true },
+      { id: 'b', label: '团队 Pro', quota: weekOut },
+      { id: 'c', label: '工作账号', quota: q(30) },
+      { id: 'e', label: '低额度', quota: q(90) },
+    ] });
+    expect(dlg().querySelector('.cz-swacct__cap')!.textContent).toContain('当前会话');
+    expect(dlg().querySelector('.cz-swacct__from')!.textContent).toBe('个人 Max');
+    const [a, b, c, e] = radios();
+    expect(a!.textContent).toContain('当前');
+    expect(a!.textContent).not.toContain('推荐');
+    expect(b!.textContent).toMatch(/已用尽 · .*恢复/);
+    expect(b!.textContent).not.toContain('推荐');
+    expect(c!.textContent).toContain('推荐');
+    expect(c!.textContent).toContain('可用 · 余 70%');
+    expect(e!.textContent).toContain('偏低 · 余 10%');
+  });
+
+  it('fromCaption 替换顶部说明；onRefreshQuota 打开即调用', () => {
+    const onRefreshQuota = vi.fn();
+    mount({ fromCaption: '不选时用', onRefreshQuota });
+    expect(dlg().querySelector('.cz-swacct__cap')!.textContent).toContain('不选时用');
+    expect(onRefreshQuota).toHaveBeenCalledTimes(1);
   });
 
   it('确认失败：留在对话框里显示错误', async () => {

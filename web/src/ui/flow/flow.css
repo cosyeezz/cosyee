@@ -1132,6 +1132,8 @@
   white-space: nowrap;
   text-overflow: ellipsis;
 }
+.cz-flow__stop-sub--error { color: var(--danger); }
+.cz-flow__stop-btn:disabled { opacity: .5; cursor: not-allowed; }
 
 /* ---------- 切换执行账号的等待提示条（AccountSwitchNotice，复用停止提示条外观） ---------- */
 .cz-flow__stop.is-switching { border-color: color-mix(in srgb, var(--accent) 42%, var(--border)); }

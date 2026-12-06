@@ -36,10 +36,10 @@ describe('handoffDefaults', () => {
 });
 
 describe('resetHandoffChoices', () => {
-  it('到点交接：整理取记忆，新会话固定原账号 + 默认模型', () => {
+  it('到点交接：整理与新会话都取记忆（记忆的新会话账号 / 模型生效）', () => {
     expect(resetHandoffChoices({ ...base, pref, session: { model: 'm1', effort: 'high' } })).toEqual({
       organize: pref.organize,
-      target: { account: 'a', model: 'm2', effort: 'low' },
+      target: pref.target,
     });
   });
   it('没有记忆：整理 = 原账号 + 会话当前模型', () => {

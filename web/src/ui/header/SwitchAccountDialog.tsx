@@ -1,4 +1,4 @@
-// 会话级切换执行账号的确认框：选目标账号（各窗口剩余额度）、选该账号下的模型与思考程度、
+// 会话级切换执行账号的确认框：选目标账号（每行写明能不能用、各窗口剩余，打开期间定时刷新额度）、选该账号下的模型与思考程度、
 // 看清风险（缓存失效要重新写入的估算花费、执行中会等安全点），再「仅切换」或（会话因额度 / 出错停下时）「立即执行」。
 // 目标账号任一窗口剩余不足 5% 时醒目提示但不禁止。
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -8,12 +8,14 @@ import { fitConfigToModels, type ModelSource } from '../../app/useDraftModelMemo
 import { NO_MODEL_SOURCE, effortOptionList, modelOptionList } from './modelPick';
 import { useMorph } from '../motion/morph';
 import { useFocusTrap } from '../sidebar/useFocusTrap';
-import { claudeWindows, QuotaLines, type QuotaWindow } from '../sidebar/AccountQuota';
+import { claudeWindows, type QuotaWindow } from '../sidebar/AccountQuota';
 import { resetShort } from '../usage/format';
 import { formatTokens } from '../context/formatTokens';
 import { formatUsd } from '../context/cost';
 import { Icon } from '../icons/Icon';
-import { Button } from '../kit';
+import { Button, Select } from '../kit';
+import { accountAvail, recommendAccount } from './accountAvail';
+import { AccountAvailRow } from './AccountAvailRow';
 import './SwitchAccountDialog.css';
 
 /** 某个账号的可选模型来源（CLI 模型列表 + API 映射表）；loading = 还在读 */
@@ -37,12 +39,14 @@ export interface SwitchAccountTarget {
   disabled?: boolean;
   /** 不可选的原因（未登录等） */
   note?: string;
-  /** 会话当前所用的账号（会话切换框里排第一、带「当前」标记；选它只改模型 / 思考程度，或同账号重试） */
+  /** 会话当前所用的账号（排第一、带「当前」标记；会话切换框里选它只改模型 / 思考程度，或同账号重试） */
   current?: boolean;
 }
 
 export interface SwitchAccountDialogProps {
   from: { id: string; label: string } | null;
+  /** 顶部 from 前的说明，默认「当前会话」（新会话底栏传「不选时用」） */
+  fromCaption?: string;
   /** 可选的账号；会话切换框里含会话当前的账号（current），排第一 */
   targets: SwitchAccountTarget[];
   initial?: string | null;
@@ -63,8 +67,29 @@ export interface SwitchAccountDialogProps {
   contextTokens?: number | null;
   /** 换号后重新写缓存的估算花费（美元）；null = 算不出 */
   recacheUsd?: number | null;
+  /** 强制重读各账号额度：打开时调一次，之后每 QUOTA_REFRESH_MS 调一次 */
+  onRefreshQuota?: () => void;
   onConfirm: (r: SwitchAccountResult) => Promise<void> | void;
   onClose: () => void;
+}
+
+/** 对话框打开期间重读额度的间隔 */
+export const QUOTA_REFRESH_MS = 60_000;
+/** 重算「x 分钟后恢复」、过期窗口的间隔 */
+const CLOCK_MS = 30_000;
+
+/** 对话框打开期间的额度实时性：挂载即刷新、定时再刷新，并定时推进 now（倒计时与已重置的窗口跟着变） */
+export function useLiveQuota(onRefresh?: () => void): number {
+  const [now, setNow] = useState(() => Date.now());
+  const ref = useRef(onRefresh);
+  ref.current = onRefresh;
+  useEffect(() => {
+    ref.current?.();
+    const r = window.setInterval(() => ref.current?.(), QUOTA_REFRESH_MS);
+    const c = window.setInterval(() => setNow(Date.now()), CLOCK_MS);
+    return () => { window.clearInterval(r); window.clearInterval(c); };
+  }, []);
+  return now;
 }
 
 /** 还没到重置时间的窗口（resetsAt 已过的窗口数据已失效，忽略） */
@@ -106,14 +131,15 @@ export function lowText(label: string, win: QuotaWindow | null, remain: number, 
 }
 
 /** 额度窗口里用量最高的那个（低额度提示里点名的窗口）；没有窗口返回 null */
-export function lowestWindow(quota: UsageInfo | null | undefined): QuotaWindow | null {
+export function lowestWindow(quota: UsageInfo | null | undefined, now = Date.now()): QuotaWindow | null {
   if (!quota) return null;
-  const ws = claudeWindows({ ...quota, limits: liveLimits(quota) });
+  const ws = claudeWindows({ ...quota, limits: liveLimits(quota, now) });
   return ws.reduce<QuotaWindow | null>((a, w) => (!a || w.percent > a.percent ? w : a), null);
 }
 
 export function SwitchAccountDialog({
   from,
+  fromCaption = '当前会话',
   targets,
   initial,
   pickOnly = false,
@@ -125,9 +151,11 @@ export function SwitchAccountDialog({
   running,
   contextTokens,
   recacheUsd,
+  onRefreshQuota,
   onConfirm,
   onClose,
 }: SwitchAccountDialogProps) {
+  const now = useLiveQuota(onRefreshQuota);
   const scrimRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const { requestClose } = useMorph(panelRef, { scrimRef, restoreFocus: true });
@@ -145,10 +173,10 @@ export function SwitchAccountDialog({
   const [error, setError] = useState<string | null>(null);
 
   const target = useMemo(() => targets.find((t) => t.id === pick) ?? null, [targets, pick]);
-  const targetRemain = remainPct(target?.quota);
+  const targetRemain = remainPct(target?.quota, now);
   const low = targetRemain !== null && targetRemain < LOW_PCT;
-  const targetWindows = useMemo(() => (target?.quota ? claudeWindows({ ...target.quota, limits: liveLimits(target.quota) }) : []), [target]);
-  const lowWindow = useMemo(() => lowestWindow(target?.quota), [target]);
+  const lowWindow = useMemo(() => lowestWindow(target?.quota, now), [target, now]);
+  const recommended = useMemo(() => recommendAccount(targets, from?.id, now), [targets, from, now]);
 
   // 模型 / 思考程度：按选中账号取可选模型；默认值见 defaultModelConfig
   const showModel = !pickOnly && !!defaults && !!pick;
@@ -179,7 +207,8 @@ export function SwitchAccountDialog({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !busy) {
+      // 下拉弹层先处理 Esc（会 preventDefault），这时只关下拉
+      if (e.key === 'Escape' && !busy && !e.defaultPrevented) {
         e.preventDefault();
         close();
       }
@@ -213,7 +242,8 @@ export function SwitchAccountDialog({
         <div className="cz-swacct__head">
           <div id="cz-swacct-title" className="cz-acct-dlg__title">{pickOnly ? '选择执行账号' : '切换执行账号'}</div>
           <div className="cz-swacct__route">
-            <span className="cz-swacct__from" title="当前账号">{from?.label ?? '当前账号'}</span>
+            <span className="cz-swacct__cap">{fromCaption}</span>
+            <span className="cz-swacct__from">{from?.label ?? '默认账号'}</span>
             <Icon name="arrow-right" size={14} className="cz-swacct__arrow" />
             <span className={`cz-swacct__to${target ? '' : ' is-empty'}`}>{target?.label ?? '选择账号'}</span>
           </div>
@@ -224,9 +254,8 @@ export function SwitchAccountDialog({
         ) : (
           <div className="cz-swacct__list" role="radiogroup" aria-label="目标账号">
             {targets.map((t) => {
-              const r = remainPct(t.quota);
               const sel = t.id === pick;
-              const tone = r === null ? '' : r < LOW_PCT ? ' is-danger' : r < 20 ? ' is-warn' : '';
+              const v = accountAvail(t, now);
               return (
                 <button
                   key={t.id}
@@ -234,57 +263,49 @@ export function SwitchAccountDialog({
                   role="radio"
                   aria-checked={sel}
                   disabled={t.disabled || busy}
-                  className={`cz-swacct__opt${sel ? ' is-selected' : ''}${tone}`}
+                  className={`cz-swacct__opt${sel ? ' is-selected' : ''} is-${v.state}`}
                   onClick={() => setPick(t.id)}
                 >
                   <span className="cz-swacct__radio" aria-hidden="true" />
-                  <span className="cz-swacct__name">{t.label}</span>
-                  {t.current && !pickOnly && <span className="cz-swacct__note">当前</span>}
-                  {t.disabled ? (
-                    <span className="cz-swacct__note">{t.note ?? '不可用'}</span>
-                  ) : t.quota === undefined ? (
-                    <span className="cz-swacct__skel" aria-label="正在读取额度" />
-                  ) : r === null ? (
-                    <span className="cz-swacct__note">无额度信息</span>
-                  ) : (
-                    <span className="cz-swacct__remain">
-                      <span className="cz-swacct__bar" aria-hidden="true"><i style={{ width: `${r}%` }} /></span>
-                      <span className="cz-swacct__pct">余 {r}%</span>
-                    </span>
-                  )}
+                  <AccountAvailRow
+                    label={t.label}
+                    avail={v}
+                    note={t.note}
+                    current={!!t.current || t.id === from?.id}
+                    recommended={t.id === recommended}
+                    now={now}
+                  />
                 </button>
               );
             })}
           </div>
         )}
 
-        {targetWindows.length > 0 && <QuotaLines windows={targetWindows} />}
-
         {showModel && (
           <div className="cz-swacct__cfg">
-            <label className="cz-swacct__field">
+            <div className="cz-swacct__field">
               <span className="cz-swacct__field-label">模型</span>
-              <select
-                className="ui-select ui-select--sm"
+              <Select
+                size="sm"
+                aria-label="模型"
                 value={model ?? ''}
                 disabled={busy || modelLoading}
-                onChange={(e) => pickModel(e.target.value)}
-              >
-                {modelOptions.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
-              </select>
-            </label>
+                options={modelOptions.map((o) => ({ value: o.id, label: o.label }))}
+                onValueChange={pickModel}
+              />
+            </div>
             {levels && (
-              <label className="cz-swacct__field">
+              <div className="cz-swacct__field">
                 <span className="cz-swacct__field-label">思考程度</span>
-                <select
-                  className="ui-select ui-select--sm"
+                <Select
+                  size="sm"
+                  aria-label="思考程度"
                   value={effort ?? ''}
                   disabled={busy || modelLoading}
-                  onChange={(e) => pickEffort(e.target.value as Effort)}
-                >
-                  {effortOptions.map((e) => <option key={e.id} value={e.id}>{e.label}</option>)}
-                </select>
-              </label>
+                  options={effortOptions.map((e) => ({ value: e.id, label: e.label }))}
+                  onValueChange={(v) => pickEffort(v as Effort)}
+                />
+              </div>
             )}
           </div>
         )}
@@ -293,7 +314,7 @@ export function SwitchAccountDialog({
           <div className="cz-swacct__warn" role="alert">
             <Icon name="alert" size={15} />
             <span>
-              {lowText(target!.label, lowWindow, targetRemain!)}
+              {lowText(target!.label, lowWindow, targetRemain!, now)}
             </span>
           </div>
         )}

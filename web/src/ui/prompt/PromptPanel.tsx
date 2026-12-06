@@ -29,6 +29,8 @@ export interface PlanAccountMenu {
   targets: SwitchAccountTarget[];
   /** 打开选择框时调用（刷新各账号额度） */
   onOpen: () => void;
+  /** 选择框打开期间定时强制重读额度 */
+  onRefresh?: () => void;
 }
 
 const noop = () => {};
@@ -366,6 +368,7 @@ function PlanCard({ id, plan, planFilePath, stale, onReply, onHandoff, accountMe
           targets={accountMenu.targets}
           initial={picked}
           running={false}
+          onRefreshQuota={accountMenu.onRefresh}
           onConfirm={(r) => setPicked(r.account)}
           onClose={() => setPickOpen(false)}
         />

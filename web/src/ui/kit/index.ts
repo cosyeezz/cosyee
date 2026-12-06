@@ -64,3 +64,4 @@ export { ScrollArea, type ScrollAreaProps, type ScrollAreaAxis } from './ScrollA
 export { Spacer, type SpacerProps } from './Spacer';
 export { Text, type TextProps, type TextVariant, type TextTone } from './Text';
 export { ErrorBoundary, type ErrorBoundaryProps } from './ErrorBoundary';
+export { Select, type SelectProps, type SelectOption, type SelectSize } from './Select';

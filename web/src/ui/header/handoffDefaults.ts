@@ -30,12 +30,11 @@ export function handoffDefaults(args: {
 }
 
 /**
- * 额度重置到点自动交接时服务端实际采用的两组（与 manager.ts 的 resetHandoffRequest 同一规则）：
- * 整理 = 原账号记忆里的整理组，没有时原账号 + 会话当前模型；新会话 = 原账号 + 该账号默认模型（不取记忆的新会话组）。
+ * 「整理到新会话执行」实际采用的两组（到点自动执行、停止提示条「立即执行」；与 manager.ts 的 resetHandoffRequest 同一规则）：
+ * 有原账号的交接设置就用设置，没有时按 handoffDefaults 的默认值。
  */
 export function resetHandoffChoices(args: Parameters<typeof handoffDefaults>[0]): { organize: HandoffChoice; target: HandoffChoice } {
-  const d = handoffDefaults({ ...args, pref: null });
-  return { organize: args.pref ? { ...args.pref.organize } : d.organize, target: d.target };
+  return handoffDefaults(args);
 }
 
 /** 一组选择的简短文字：「账号·模型」 */
@@ -43,7 +42,7 @@ export function choiceText(c: HandoffChoice, labelOf: (account: string) => strin
   return `${labelOf(c.account)}·${modelLabel(c.account, c.model)}`;
 }
 
-/** 停止提示条选「原账号开新会话继续」时的说明小字 */
+/** 停止提示条选「整理到新会话执行」时的说明小字 */
 export function handoffSummaryText(
   c: { organize: HandoffChoice; target: HandoffChoice },
   labelOf: (account: string) => string,

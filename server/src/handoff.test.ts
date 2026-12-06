@@ -385,7 +385,7 @@ describe('到点后的动作：retry-action 校验与到点交接', () => {
     expect(h.stops.get(SID)?.onReset).toBeUndefined();
   });
 
-  it('到点且 onReset=handoff：不重试原请求，改按「整理记忆 + 原账号默认模型」交接', async () => {
+  it('到点且 onReset=handoff：不重试原请求，改按「整理记忆 + 新会话记忆」交接', async () => {
     let now = 1_000_000;
     const h = makeHarness({
       now: () => now,
@@ -396,8 +396,8 @@ describe('到点后的动作：retry-action 校验与到点交接', () => {
     await h.manager.pollRetries();
     expect(h.accounts.boundAccount(SID)).toBe('acc-b');
     expect(h.configs.get(SID)).toMatchObject({ model: 'opus', effort: 'high' });
-    // 新会话用 = 原账号 + 该账号默认模型（accountConfigs 无记忆 → defaults 的 opus / high）
-    expect(h.manager.takePendingHandoff(SID)).toEqual({ account: 'default', model: 'opus', effort: 'high' });
+    // 新会话用 = 记忆里的 target（有效时）
+    expect(h.manager.takePendingHandoff(SID)).toEqual({ account: 'acc-c', model: 'haiku' });
     expect(h.stops.get(SID)).toBeNull();
     // 到点自动交接不覆盖用户保存的交接记忆
     expect(h.started).toEqual([]);
@@ -408,6 +408,19 @@ describe('到点后的动作：retry-action 校验与到点交接', () => {
     const texts = h.writesBySession.get(SID)!.filter((w) => w.type === 'user').map(userText);
     expect(texts).toContain(HANDOFF_INSTRUCTION);
     expect(texts.some((t) => t.includes('自动重试'))).toBe(false);
+  });
+
+  it('记忆 target 无效（账号已不存在）：新会话回落原账号 + 该账号默认模型，整理记忆仍生效', async () => {
+    const now = 1_000_000;
+    const h = makeHarness({
+      now: () => now,
+      prefs: { default: { organize: { account: 'acc-b', model: 'opus', effort: 'high' }, target: { account: 'gone', model: 'haiku' } } },
+    });
+    h.startSession(SID, '第一条').handleMessage(resultOk);
+    h.stops.set(SID, h.waitingStop({ retryAt: now - 1, onReset: 'handoff' }));
+    await h.manager.pollRetries();
+    expect(h.accounts.boundAccount(SID)).toBe('acc-b');
+    expect(h.manager.takePendingHandoff(SID)).toEqual({ account: 'default', model: 'opus', effort: 'high' });
   });
 
   it('没有交接记忆：整理用 = 原账号 + 会话当前模型和思考程度', async () => {
@@ -510,6 +523,35 @@ describe('HTTP：handoff / handoff-prefs / retry-action', () => {
       h.stops.set(SID, h.waitingStop());
       expect((await srv.post(`/api/sessions/${SID}/retry-action`, { action: 'handoff' })).status).toBe(200);
       expect(h.stops.get(SID)?.onReset).toBe('handoff');
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it('PUT handoff-prefs/:account：成功保存；账号不存在或选择里账号不存在被拒', async () => {
+    const h = makeHarness();
+    // 路由按 store.state.accounts.list 校验账号（harness 的 accounts mock 与它是两份数据）
+    h.store.state.accounts.list.push(
+      { id: 'acc-b', label: 'B', dir: path.join(dir, 'acc-b'), createdAt: 1 },
+      { id: 'acc-c', label: 'C', dir: path.join(dir, 'acc-c'), createdAt: 1 },
+    );
+    const srv = await startHttp(h);
+    const put = (account: string, body: unknown) =>
+      fetch(`${srv.base}/api/handoff-prefs/${account}`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    try {
+      const ok = await put('default', PREF);
+      expect(ok.status).toBe(200);
+      expect(await ok.json()).toEqual({ ok: true });
+      expect(h.store.state.handoffPrefs?.default).toEqual(PREF);
+      expect(await (await fetch(`${srv.base}/api/handoff-prefs`)).json()).toEqual({ default: PREF });
+      // 账号不存在
+      const noAcct = await put('nope', PREF);
+      expect(noAcct.status).toBe(400);
+      expect(((await noAcct.json()) as { error: string }).error).toContain('账号不存在');
+      expect(h.store.state.handoffPrefs?.nope).toBeUndefined();
+      // 选择里的账号不存在 / 字段缺失
+      expect((await put('default', { ...PREF, target: { account: 'nope', model: 'opus' } })).status).toBe(400);
+      expect((await put('default', { organize: PREF.organize })).status).toBe(400);
     } finally {
       await srv.close();
     }

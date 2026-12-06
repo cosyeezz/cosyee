@@ -2,6 +2,9 @@
 .cz-handoff { width: min(460px, calc(100vw - 2 * var(--sp-4))); }
 .cz-handoff__head { display: flex; flex-direction: column; gap: var(--sp-1); }
 .cz-handoff__desc { margin: 0; font-size: var(--fs-xs); line-height: 1.55; color: var(--text-2); }
+.cz-handoff__from { display: flex; align-items: baseline; gap: var(--sp-2); min-width: 0; margin: 0; font-size: var(--fs-sm); }
+.cz-handoff__from-cap { flex: none; font-size: var(--fs-2xs); color: var(--text-3); }
+.cz-handoff__from-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; color: var(--text); }
 
 .cz-handoff__group {
   display: flex;

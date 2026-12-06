@@ -32,6 +32,9 @@ describe('rowAccountText', () => {
   it('只有一个账号（不传账号数据）时不显示', () => {
     expect(rowAccountText(S({ account: 'a' }), undefined)).toBeNull();
   });
+  it('没有 onSwitch（只有交接入口）时不显示', () => {
+    expect(rowAccountText(S({ account: 'a' }), acct({ onSwitch: undefined, onHandoff: vi.fn() }))).toBeNull();
+  });
 });
 
 describe('sessionRowMenu', () => {
@@ -69,6 +72,22 @@ describe('sessionRowMenu', () => {
     expect(it.submenu).toBeUndefined();
     it.onSelect!();
     expect(a.onSwitch).toHaveBeenCalledWith(s);
+  });
+
+  it('有 onHandoff 时在切换账号之后出现「交给新会话…」，点击回调 onHandoff(会话)', () => {
+    const onHandoff = vi.fn();
+    const s = S({ account: 'a' });
+    const es = sessionRowMenu({ ...base, s, account: acct({ onHandoff }) });
+    expect(items(es).map((e) => e.key)).toEqual(['pin', 'account', 'handoff', 'copy-title', 'copy-id', 'delete']);
+    expect(byKey(es, 'handoff').label).toBe('交给新会话…');
+    byKey(es, 'handoff').onSelect!();
+    expect(onHandoff).toHaveBeenCalledWith(s);
+  });
+
+  it('没有 onHandoff 时不出现交接项；没有 onSwitch 时不出现切换账号项', () => {
+    expect(items(sessionRowMenu({ ...base, s: S(), account: acct() })).map((e) => e.key)).not.toContain('handoff');
+    const es = sessionRowMenu({ ...base, s: S(), account: acct({ onSwitch: undefined, onHandoff: vi.fn() }) });
+    expect(items(es).map((e) => e.key)).toEqual(['pin', 'handoff', 'copy-title', 'copy-id', 'delete']);
   });
 
   it('切换中在菜单项上标出', () => {

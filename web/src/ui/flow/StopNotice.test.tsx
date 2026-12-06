@@ -4,6 +4,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { StopInfo } from '@cosyee/shared';
 import { StopNotice, type StopNoticeProps } from './StopNotice';
+import { openSelect, pickSelect, selectValue } from '../kit/selectTestUtils';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -190,70 +191,106 @@ describe('StopNotice', () => {
   });
 });
 
-describe('StopNotice 交给新会话与到点后动作', () => {
+describe('StopNotice 重试 / 整理到新会话执行', () => {
   const now = new Date(2026, 10, 24, 14, 0, 0).getTime();
   const waiting: StopInfo = { kind: 'rate_limit', reason: 'limit', retryAt: now + 90_000, attempts: 0, state: 'waiting', at: now };
-  const select = () => host!.querySelector<HTMLSelectElement>('select');
-  const change = async (el: HTMLSelectElement, value: string) =>
-    act(async () => {
-      el.value = value;
-      el.dispatchEvent(new Event('change', { bubbles: true }));
-    });
+  const stopped: StopInfo = { ...waiting, state: 'stopped', retryAt: undefined };
+  const resetTrig = () => host!.querySelector<HTMLElement>('[aria-label="额度重置到点后"]');
+  const nextTrig = () => host!.querySelector<HTMLElement>('[aria-label="接下来怎么做"]');
+  const btn = (text: string) => [...host!.querySelectorAll<HTMLButtonElement>('.cz-flow__stop-btn')].find((b) => b.textContent === text)!;
+  const texts = () => [...host!.querySelectorAll<HTMLButtonElement>('.cz-flow__stop-btn')].map((b) => b.textContent);
 
-  it('额度倒计时：一行显示重置倒计时、到点后下拉与四个按钮', async () => {
-    await mount({ stop: waiting, onRetryNow: vi.fn(), onRetryCancel: vi.fn(), onHandoff: vi.fn(), onResetAction: vi.fn(), now });
+  it('额度倒计时：「到点后」下拉默认自动重试，按钮为立即执行与取消（没有设置）', async () => {
+    await mount({ stop: waiting, onRetryNow: vi.fn(), onRetryCancel: vi.fn(), onHandoff: vi.fn(), onHandoffNow: vi.fn(), onResetAction: vi.fn(), now });
     expect(host!.querySelector('.cz-flow__stop-text')?.textContent).toBe('已达额度上限 · 1 分 30 秒后重置');
-    expect(host!.textContent).toContain('到点后');
-    expect(select()?.value).toBe('retry');
-    expect([...select()!.options].map((o) => o.textContent)).toEqual(['自动重试', '原账号开新会话继续']);
-    expect(buttons().map((b) => b.textContent)).toEqual(['立即重试', '交给新会话…', '取消']);
+    expect(host!.querySelector('.cz-flow__stop-reset-label')?.textContent).toBe('到点后');
+    expect(selectValue(resetTrig()!)).toBe('retry');
+    expect(texts()).toEqual(['立即执行', '取消']);
+    expect(await openSelect(resetTrig()!)).toEqual(['自动重试', '整理到新会话执行']);
     expect(host!.querySelector('.cz-flow__stop-sub')).toBeNull();
   });
 
-  it('下拉切到「原账号开新会话继续」：调用 onResetAction 并显示说明小字', async () => {
+  it('切到「整理到新会话执行」：调用 onResetAction，出现设置按钮与说明小字；切回去设置消失', async () => {
     const onResetAction = vi.fn();
-    await mount({ stop: waiting, onRetryNow: vi.fn(), onRetryCancel: vi.fn(), onResetAction, handoffSummary: '整理 工作·Opus → 新会话 工作·Sonnet', now });
-    await change(select()!, 'handoff');
+    const onHandoff = vi.fn();
+    await mount({ stop: waiting, onRetryNow: vi.fn(), onRetryCancel: vi.fn(), onHandoff, onHandoffNow: vi.fn(), onResetAction, handoffSummary: '整理 工作·Opus → 新会话 工作·Sonnet', now });
+    await pickSelect(resetTrig()!, 'handoff');
     expect(onResetAction).toHaveBeenCalledWith('handoff');
+    expect(texts()).toEqual(['立即执行', '设置', '取消']);
     expect(host!.querySelector('.cz-flow__stop-sub')?.textContent).toBe('整理 工作·Opus → 新会话 工作·Sonnet');
-    await change(select()!, 'retry');
+    await click(btn('设置'));
+    expect(onHandoff).toHaveBeenCalledTimes(1);
+    await pickSelect(resetTrig()!, 'retry');
     expect(onResetAction).toHaveBeenLastCalledWith('retry');
+    expect(texts()).toEqual(['立即执行', '取消']);
     expect(host!.querySelector('.cz-flow__stop-sub')).toBeNull();
   });
 
   it('当前值取 stop.onReset；设置失败时下拉退回原值', async () => {
     const onResetAction = vi.fn(() => Promise.reject(new Error('400')));
-    await mount({ stop: { ...waiting, onReset: 'handoff' }, onResetAction, handoffSummary: '整理 A·X → 新会话 A·Y', now });
-    expect(select()?.value).toBe('handoff');
+    await mount({ stop: { ...waiting, onReset: 'handoff' }, onHandoff: vi.fn(), onHandoffNow: vi.fn(), onResetAction, handoffSummary: '整理 A·X → 新会话 A·Y', now });
+    expect(selectValue(resetTrig()!)).toBe('handoff');
     expect(host!.querySelector('.cz-flow__stop-sub')).not.toBeNull();
-    await change(select()!, 'retry');
-    expect(select()?.value).toBe('handoff');
+    await pickSelect(resetTrig()!, 'retry');
+    expect(selectValue(resetTrig()!)).toBe('handoff');
   });
 
-  it('stopped / gave_up：只有重试与交给新会话', async () => {
-    const onHandoff = vi.fn();
-    await mount({ stop: { ...waiting, state: 'stopped', retryAt: undefined }, onRetryNow: vi.fn(), onRetryCancel: vi.fn(), onHandoff, onResetAction: vi.fn(), now });
-    expect(buttons().map((b) => b.textContent)).toEqual(['重试', '交给新会话…']);
-    expect(select()).toBeNull();
-    await click(buttons()[1]);
-    expect(onHandoff).toHaveBeenCalledTimes(1);
+  it('立即执行：选重试调 onRetryNow，选整理调 onHandoffNow', async () => {
+    const onRetryNow = vi.fn();
+    const onHandoffNow = vi.fn(() => Promise.resolve());
+    await mount({ stop: waiting, onRetryNow, onRetryCancel: vi.fn(), onHandoff: vi.fn(), onHandoffNow, onResetAction: vi.fn(), now });
+    await click(btn('立即执行'));
+    expect(onRetryNow).toHaveBeenCalledTimes(1);
+    expect(onHandoffNow).not.toHaveBeenCalled();
+    await pickSelect(resetTrig()!, 'handoff');
+    await click(btn('立即执行'));
+    expect(onHandoffNow).toHaveBeenCalledTimes(1);
+    expect(onRetryNow).toHaveBeenCalledTimes(1);
+  });
+
+  it('立即整理失败：错误显示在提示条里', async () => {
+    const onHandoffNow = vi.fn(() => Promise.reject(new Error('会话正在执行，停下后再交接')));
+    await mount({ stop: { ...waiting, onReset: 'handoff' }, onRetryNow: vi.fn(), onHandoff: vi.fn(), onHandoffNow, onResetAction: vi.fn(), now });
+    await click(btn('立即执行'));
+    expect(host!.querySelector('[role="alert"]')?.textContent).toBe('会话正在执行，停下后再交接');
+  });
+
+  it('已停止 / 多次失败：同一套下拉（重试 / 整理到新会话执行），没有「到点后」和取消', async () => {
+    const onRetryNow = vi.fn();
+    const onHandoffNow = vi.fn();
+    const onResetAction = vi.fn();
+    await mount({ stop: stopped, onRetryNow, onRetryCancel: vi.fn(), onHandoff: vi.fn(), onHandoffNow, onResetAction, now });
+    expect(resetTrig()).toBeNull();
+    expect(host!.querySelector('.cz-flow__stop-reset-label')).toBeNull();
+    expect(selectValue(nextTrig()!)).toBe('retry');
+    expect(texts()).toEqual(['立即执行']);
+    expect(await openSelect(nextTrig()!)).toEqual(['重试', '整理到新会话执行']);
+    await pickSelect(nextTrig()!, 'handoff');
+    expect(onResetAction).not.toHaveBeenCalled();
+    expect(texts()).toEqual(['立即执行', '设置']);
+    await click(btn('立即执行'));
+    expect(onHandoffNow).toHaveBeenCalledTimes(1);
     act(() => root?.unmount());
     host?.remove();
-    await mount({ stop: { kind: 'transient', reason: '503', attempts: 3, state: 'gave_up', at: now }, onRetryNow: vi.fn(), onHandoff });
-    expect(buttons().map((b) => b.textContent)).toEqual(['重试', '交给新会话…']);
+    await mount({ stop: { kind: 'transient', reason: '503', attempts: 3, state: 'gave_up', at: now }, onRetryNow, onHandoff: vi.fn(), onHandoffNow });
+    expect(selectValue(nextTrig()!)).toBe('retry');
+    expect(texts()).toEqual(['立即执行']);
   });
 
-  it('非额度的等待（请求异常重试）：文案不变，只多一个交给新会话', async () => {
+  it('非额度的等待（请求异常重试）：文案不变，下拉不写「到点后」，保留取消', async () => {
     const stop: StopInfo = { kind: 'transient', reason: '529', retryAt: now + 5_000, attempts: 0, state: 'waiting', at: now };
-    await mount({ stop, onRetryNow: vi.fn(), onRetryCancel: vi.fn(), onHandoff: vi.fn(), onResetAction: vi.fn(), now });
+    await mount({ stop, onRetryNow: vi.fn(), onRetryCancel: vi.fn(), onHandoff: vi.fn(), onHandoffNow: vi.fn(), onResetAction: vi.fn(), now });
     expect(host!.textContent).toContain('请求异常中断 · 5 秒后自动重试（第 1 次）');
-    expect(select()).toBeNull();
-    expect(buttons().map((b) => b.textContent)).toEqual(['立即重试', '交给新会话…', '取消']);
+    expect(resetTrig()).toBeNull();
+    expect(nextTrig()).not.toBeNull();
+    expect(texts()).toEqual(['立即执行', '取消']);
   });
 
-  it('没有 onResetAction：额度倒计时沿用「后自动重试」文案，不显示下拉', async () => {
-    await mount({ stop: waiting, onRetryNow: vi.fn(), now });
+  it('不能交接（没有 onHandoffNow）：额度倒计时沿用「后自动重试」文案与旧按钮，不显示下拉', async () => {
+    await mount({ stop: waiting, onRetryNow: vi.fn(), onRetryCancel: vi.fn(), onHandoff: vi.fn(), onResetAction: vi.fn(), now });
     expect(host!.textContent).toContain('已达额度上限 · 1 分 30 秒后自动重试');
-    expect(select()).toBeNull();
+    expect(resetTrig()).toBeNull();
+    expect(nextTrig()).toBeNull();
+    expect(texts()).toEqual(['立即重试', '取消']);
   });
 });

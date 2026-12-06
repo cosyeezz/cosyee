@@ -1,22 +1,24 @@
 // 会话行的操作菜单：行尾一个「⋯」按钮（悬停 / 聚焦时出现），右键整行也能打开。
-// 菜单项：置顶 / 取消置顶、切换账号（打开切换框）、定位执行会话 / 定位计划来源（有计划互链时）、复制标题（有标题时）、复制会话 ID、删除会话（二次确认）。
+// 菜单项：置顶 / 取消置顶、切换账号（打开切换框）、交给新会话（打开交接框）、定位执行会话 / 定位计划来源（有计划互链时）、复制标题（有标题时）、复制会话 ID、删除会话（二次确认）。
 import type { SessionSummary } from '@cosyee/shared';
 import { copyText } from '../../core/browser';
 import type { MenuEntry } from '../menus/Menu';
 
-/** 会话行「切换账号」所需的数据与回调（MainApp 提供，所有行共用一份） */
+/** 会话行账号相关的数据与回调（MainApp 提供，所有行共用一份） */
 export interface RowAccountMenu {
   /** 全局默认账号 id（会话没带 account 时当作它） */
   active: string | null;
   /** 账号 id → 显示名（找不到时返回 id 本身之外的兜底名） */
   labelOf: (id: string) => string;
-  /** 打开该会话的切换账号框 */
-  onSwitch: (s: SessionSummary) => void;
+  /** 打开该会话的切换账号框；可选账号不到两个时不传（行里也不显示账号名） */
+  onSwitch?: (s: SessionSummary) => void;
+  /** 打开该会话的「交给新会话」框 */
+  onHandoff?: (s: SessionSummary) => void;
 }
 
 /** 行标题下小字里的账号部分：一律显示会话所用账号；切换中显示目标 */
 export function rowAccountText(s: SessionSummary, acct: RowAccountMenu | undefined): string | null {
-  if (!acct) return null;
+  if (!acct?.onSwitch) return null;
   if (s.accountSwitching) return `切换中 → ${acct.labelOf(s.accountSwitching.to)}`;
   const id = s.account ?? acct.active;
   return id ? acct.labelOf(id) : null;
@@ -46,8 +48,13 @@ export function sessionRowMenu({
   const items: MenuEntry[] = [
     { key: 'pin', icon: pinned ? 'bookmark-on' : 'bookmark', label: pinned ? '取消置顶' : '置顶', onSelect: onTogglePin },
   ];
-  if (account) {
-    items.push({ key: 'account', icon: 'users', label: '切换账号', badge: s.accountSwitching ? '切换中' : undefined, onSelect: () => account.onSwitch(s) });
+  if (account?.onSwitch) {
+    const onSwitch = account.onSwitch;
+    items.push({ key: 'account', icon: 'users', label: '切换账号', badge: s.accountSwitching ? '切换中' : undefined, onSelect: () => onSwitch(s) });
+  }
+  if (account?.onHandoff) {
+    const onHandoff = account.onHandoff;
+    items.push({ key: 'handoff', icon: 'arrow-right', label: '交给新会话…', onSelect: () => onHandoff(s) });
   }
   if (onLocate) {
     const to = s.plan?.status === 'handoff' ? s.plan.handoffTo : undefined;

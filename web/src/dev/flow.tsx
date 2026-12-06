@@ -656,6 +656,10 @@ export default function FlowDev() {
           }}
           stopHandoff={{
             onOpen: () => setRecoveryLog('打开交给新会话框'),
+            onRunNow: () => {
+              setRecoveryLog('立即整理到新会话执行');
+              return Promise.resolve();
+            },
             onResetAction: (action) => {
               setStopInfo((prev) => {
                 if (!prev) return prev;
