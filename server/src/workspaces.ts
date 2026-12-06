@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isLockedTool, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, DEFAULT_TRANSLATE_CONFIG, DEFAULT_VIDEO_SETTINGS, copyTranslateConfig, isTranslateLang, ACCOUNT_FAMILIES, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SUBAGENT_MODES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountFamily, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type HandoffChoice, type HandoffPref, type ModelAlias, type PeerOrigin, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentTypeOverrides, type ToolProfile, type TranslateConfig, type VideoSettings, type Workspace } from '@cosyee/shared';
+import { isLockedTool, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, DEFAULT_TRANSLATE_CONFIG, DEFAULT_VIDEO_SETTINGS, copyTranslateConfig, isTranslateLang, ACCOUNT_FAMILIES, isAccountFamily, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SUBAGENT_MODES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountFamily, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type HandoffChoice, type HandoffPref, type ModelAlias, type PeerOrigin, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentTypeOverrides, type ToolProfile, type TranslateConfig, type VideoSettings, type Workspace } from '@cosyee/shared';
 import { sanitizeIdleCompact, type IdleCompactSettings } from '@cosyee/shared';
 import { readApiConfig } from './accounts/api-config.js';
 import { cosyeeHome, defaultCollabWorkspace, isSafeId, normalizeDir, pathKey } from './paths.js';
@@ -102,6 +102,8 @@ export interface PersistedState {
   delegateDefaultAccounts: Partial<Record<DelegateAccountGroup, string>>;
   /** 用户停用的账号（按存储族）：保持登录与刷新，但不可选、不可切换、不参与委派 */
   disabledAccounts: Partial<Record<AccountFamily, string[]>>;
+  /** 在额度面板显示的账号（`${family}:${id}`）；缺省 = 全部显示，首次设置时按当时全部账号初始化 */
+  quotaPanelAccounts?: string[];
   /** Antigravity（agy）额外账号（默认账号 = 本机系统凭据，不在列表里）；active 为 null 表示默认账号 */
   agyAccounts: { list: StoredAccount[]; active: string | null };
   /** Codex 额外账号（默认账号目录 = ~/.cosyee/codex-accounts/default，不在列表里）；active 为 null 表示默认账号 */
@@ -465,6 +467,17 @@ export function sanitizeDisabledAccounts(v: unknown): Partial<Record<AccountFami
   return out;
 }
 
+/** 校验额度面板账号名单：非数组 = undefined（全部显示）；元素须是 `${family}:${id}` 字符串，去重 */
+export function sanitizeQuotaPanelAccounts(v: unknown): string[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  const ok = (x: unknown): x is string => {
+    if (typeof x !== 'string') return false;
+    const i = x.indexOf(':');
+    return i > 0 && isAccountFamily(x.slice(0, i)) && x.length > i + 1;
+  };
+  return [...new Set(v.filter(ok))];
+}
+
 /** 一条委派路线：类型（group）不合法返回 null；模型、强度不合法落回 null（= 默认）。claude 仅允许 Effort，kirocli 不支持强度 */
 export function sanitizeRoute(v: unknown, opts?: RouteSanitizeOptions): SubagentRoute | null {
   if (!isPlainObj(v)) return null;
@@ -813,6 +826,8 @@ function sanitize(raw: unknown): PersistedState {
   }
   s.delegateDefaultAccounts = sanitizeDelegateDefaultAccounts(o.delegateDefaultAccounts);
   s.disabledAccounts = sanitizeDisabledAccounts(o.disabledAccounts);
+  const quotaPanel = sanitizeQuotaPanelAccounts(o.quotaPanelAccounts);
+  if (quotaPanel) s.quotaPanelAccounts = quotaPanel;
   const claudeGroupOf = (accountId: string): 'claude' | 'api' | 'kiro' => {
     if (accountId === 'default') return 'claude';
     const found = s.accounts.list.find((x) => x.id === accountId);
@@ -1362,6 +1377,24 @@ export class StateStore {
     const next = on ? [...cur, id] : cur.filter((x) => x !== id);
     if (next.length) this.data.disabledAccounts[family] = next;
     else delete this.data.disabledAccounts[family];
+    this.save();
+    return true;
+  }
+
+  /** 账号是否在额度面板显示（名单未设置 = 全部显示） */
+  isShownInQuota(family: AccountFamily, id: string): boolean {
+    const list = this.data.quotaPanelAccounts;
+    return !list || list.includes(`${family}:${id}`);
+  }
+
+  /** 设置账号在额度面板的显示并落盘；名单未设置时先用 allKeys（当前全部账号）初始化；返回是否有变化 */
+  setShownInQuota(family: AccountFamily, id: string, shown: boolean, allKeys: string[]): boolean {
+    const key = `${family}:${id}`;
+    const init = this.data.quotaPanelAccounts === undefined;
+    const cur = this.data.quotaPanelAccounts ?? [...new Set(allKeys)];
+    const has = cur.includes(key);
+    if (shown === has && !init) return false;
+    this.data.quotaPanelAccounts = shown ? (has ? cur : [...cur, key]) : cur.filter((x) => x !== key);
     this.save();
     return true;
   }

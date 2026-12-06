@@ -613,12 +613,8 @@
 .cz-sidebar__seg-btn:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 .cz-sidebar__mode .cz-sidebar__acct-confirm { margin-top: var(--sp-2); font-size: var(--fs-xs); }
 .cz-sidebar__mode .cz-sidebar__acct-note { margin-top: var(--sp-1); }
-.cz-sidebar__theme { padding-top: var(--sp-1); padding-bottom: var(--sp-1); }
-.cz-sidebar__theme-label { padding: 0 2px var(--sp-1); font-size: var(--fs-xs); color: var(--text-3); }
-/* 菜单里一行「外观 [跟随系统|浅色|深色]」；侧栏太窄放不下 160px 的分段时整段换到第二行 */
-.cz-sidebar__menu--up .cz-sidebar__theme { display: flex; flex-wrap: wrap; align-items: center; column-gap: 10px; row-gap: 4px; padding: 2px; }
-.cz-sidebar__menu--up .cz-sidebar__theme-label { flex: none; padding: 0 0 0 8px; }
-.cz-sidebar__menu--up .cz-sidebar__theme > .cz-sidebar__seg { flex: 1 1 160px; min-width: 0; }
+/* 顶栏「外观」按钮的下拉菜单：图标与文字之间留一点距离（放在菜单里，不占顶栏布局） */
+.cz-theme-menu .ui-menu__label { margin-left: 2px; }
 
 /* ───── 账号切换菜单（从账户栏向上弹出） ───── */
 .cz-sidebar__account-wrap {
@@ -1257,16 +1253,20 @@ html.cz-browser-docked .cz-acct-dlg { width: min(400px, calc(100vw - var(--cz-br
 @keyframes cz-acctq-pulse { 50% { opacity: .45; } }
 :root[data-motion="reduce"] .cz-acctq__skel { animation: none; }
 
-/* ───── 账号弹层：模式切换 → Claude / API / Kiro 分组 → 分隔线 → Antigravity（仅展示）→ 管理账号 / 外观 ───── */
-.cz-acct-menu { padding: 5px; font-size: 12px; line-height: 1.4; }
+/* ───── 账号弹层：只读额度看板（标题栏 → 按服务商分组 → 管理账号） ───── */
 
-.cz-acct-menu .cz-sidebar__mode { padding: 1px 1px 4px; }
-.cz-acct-menu .cz-sidebar__seg-btn { height: 22px; font-size: 11.5px; }
-.cz-acct-menu .cz-sidebar__theme { padding: 1px; }
-.cz-acct-menu .cz-sidebar__theme-label { font-size: 11px; }
-.cz-acct-menu .cz-sidebar__menu-sep { margin: 4px 4px; }
+/* 全部由角色变量混出来，深浅两套自动跟随 */
+:root {
+  --qb-track: color-mix(in srgb, var(--text) 8%, transparent);
+  --qb-fill: color-mix(in srgb, var(--text) 75%, transparent);
+  --qb-fill-hi: color-mix(in srgb, var(--bg-elev) 40%, transparent);
+  --qb-spot: color-mix(in srgb, var(--text) 6%, transparent);
+  --qb-chip-bg: color-mix(in srgb, var(--danger) 12%, transparent);
+  --qb-win-edge: color-mix(in srgb, var(--text) 18%, transparent);
+}
+
+.cz-acct-menu { padding: 6px; font-size: 12px; line-height: 1.4; }
 .cz-acct-menu .cz-sidebar__acct-confirm { font-size: 11.5px; }
-.cz-acct-menu .cz-sidebar__menu-list { max-height: min(460px, calc(var(--center-h, 100dvh) - 280px)); }
 .cz-acct-pick-empty { padding: 6px 7px; font-size: 11px; color: var(--text-3); }
 .cz-acct-pick-empty--action { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; line-height: 1.45; }
 .cz-acct-empty-btn {
@@ -1283,77 +1283,170 @@ html.cz-browser-docked .cz-acct-dlg { width: min(400px, calc(100vw - var(--cz-br
 }
 .cz-acct-empty-btn:hover { background: var(--bg-hover); border-color: var(--accent); }
 .cz-acct-empty-btn:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
-/* 一组账号共用一套列：名字 | 套餐 | 空白 | 选中勾 / 切换中 / 问题标签。每行用 subgrid 接上这套列：
-   名字列取组里最长的名字（放不下时整列一起截断），套餐标签排成一列，右端的标签和下面的百分比右对齐。
-   列距用各项自己的 margin，整组都没有的列（如 Kiro 组没有套餐）不留缝 */
-.cz-acct-pick-sec { display: grid; grid-template-columns: minmax(0, max-content) auto minmax(0, 1fr) auto; }
-.cz-acct-pick-grp { grid-column: 1 / -1; display: flex; align-items: center; gap: 6px; padding: 6px 7px 1px; font-size: 10.5px; font-weight: 600; letter-spacing: .02em; color: var(--text-3); cursor: default; }
-.cz-acct-pick-sec:first-child > .cz-acct-pick-grp { padding-top: 3px; }
-.cz-acct-pick-grp__tag { margin-left: auto; font-size: 10px; font-weight: 400; letter-spacing: 0; opacity: .75; }
-.cz-acct-pick {
-  grid-column: 1 / -1;
-  display: grid;
-  grid-template-columns: minmax(0, max-content) auto minmax(0, 1fr) auto; /* 不支持 subgrid 时每行各自排 */
-  grid-template-columns: subgrid;
-  row-gap: 1px;
+
+/* 标题栏：额度 · 更新时间 · 刷新 */
+.cz-qb-head { display: flex; align-items: center; gap: var(--sp-2); padding: 4px 4px 6px 10px; }
+.cz-qb-head__title { font-size: var(--fs-sm); font-weight: 600; }
+.cz-qb-head__time { flex: 1; min-width: 0; color: var(--text-3); font-size: var(--fs-2xs); font-variant-numeric: tabular-nums; }
+.cz-qb-refresh { color: var(--text-3); }
+.cz-qb-refresh.is-spinning > svg { animation: cz-qb-spin .9s linear infinite; }
+@keyframes cz-qb-spin { to { transform: rotate(360deg); } }
+
+/* 矮屏跟着缩；按服务商分组之间留一点气口 */
+.cz-qb-list { display: flex; flex-direction: column; gap: 10px; max-height: min(520px, calc(var(--center-h, 100dvh) - 260px)); overflow-y: auto; overscroll-behavior: contain; }
+
+/* 组标签：图标 + 服务商 + 右侧默认窗口 / 单位，只写一次 */
+.cz-qb-grp { display: flex; flex-direction: column; }
+.cz-qb-grp__label {
+  display: flex;
   align-items: center;
-  width: 100%;
-  padding: 4px 7px 4px 26px; /* 左边缩进到和组名（图标之后）对齐 */
-  border: 0;
-  border-radius: var(--r-sm);
-  background: none;
-  color: inherit;
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-  transition: background var(--dur-fast) var(--ease);
+  gap: 6px;
+  padding: 2px 10px 4px;
+  color: var(--text-3);
+  font-size: var(--fs-3xs);
+  font-weight: 600;
+  letter-spacing: .04em;
 }
-.cz-acct-pick:hover:not(:disabled) { background: var(--bg-hover); }
-:root[data-input="keyboard"] .cz-acct-pick:focus-visible { outline: none; background: var(--focus-fill); }
-.cz-acct-pick:disabled { cursor: default; opacity: .6; }
-.cz-acct-pick.is-active { background: color-mix(in srgb, var(--accent) 9%, transparent); }
-/* 只读展示行（Antigravity）：不可点击切换、无悬停高亮，文字略柔和以区别于主账号 */
-.cz-acct-pick--readonly { cursor: default; color: var(--text-2); }
-.cz-acct-pick--readonly:hover { background: none; }
-.cz-acct-pick__name { grid-area: 1 / 1; display: flex; align-items: center; min-width: 0; line-height: 1.3; }
-.cz-acct-pick__name > b { min-width: 0; font-weight: 500; line-height: 1.5; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cz-acct-pick > .cz-acct-chip { grid-area: 1 / 2; justify-self: start; margin-left: 6px; } /* 列宽取组里最宽的套餐，短的不跟着拉长 */
-.cz-acct-pick__end { grid-area: 1 / 4; justify-self: end; display: inline-flex; align-items: center; gap: 5px; margin-left: 8px; white-space: nowrap; }
-.cz-acct-pick .cz-sidebar__acct-check { width: 14px; height: 14px; }
-.cz-acct-pick .cz-sidebar__acct-tag { font-size: 10.5px; }
-.cz-acct-pick .cz-acct-chip, .cz-acct-card .cz-acct-chip { height: 14px; padding: 0 4px; border-radius: 4px; font-size: 9.5px; line-height: 14px; }
-.cz-acct-pick.is-active .cz-acct-chip, .cz-acct-card.is-active .cz-acct-chip {
-  color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 13%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent);
+.cz-qb-grp__unit { margin-left: auto; font-weight: 500; font-variant-numeric: tabular-nums; }
+
+/* 账号行：左两行（名字 + 细条）、右侧大号剩余百分比，跨两行 */
+.cz-qb-row {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: 6px 10px 7px;
+  border-radius: var(--r-md);
+  outline: none;
+  cursor: default;
 }
-/* 问题标签：Kiro 额度用完 / 已停用。红色胶囊，和方角的套餐标签区分开，形状同管理面板的状态徽标；选中时也保持红色 */
-.cz-acct-chip.is-danger, .cz-acct-pick.is-active .cz-acct-chip.is-danger {
+/* 悬停聚光：跟着指针的一团柔光 */
+.cz-qb-row::before,
+.cz-qb-foot::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  background: radial-gradient(160px circle at var(--qb-x, 50%) var(--qb-y, 50%), var(--qb-spot), transparent 70%), var(--bg-hover);
+  opacity: 0;
+  transition: opacity .18s;
+}
+.cz-qb-row:hover::before,
+.cz-qb-foot:hover::before { opacity: .55; }
+:root[data-input="keyboard"] .cz-qb-row:focus-visible { box-shadow: 0 0 0 2px var(--border-strong); }
+/* 新会话默认账号：底色上再点一点主题色，一眼能认出来 */
+.cz-qb-row.is-active::before { background: color-mix(in srgb, var(--accent) 9%, transparent); opacity: 1; }
+.cz-qb-row__main { flex: 1 1 auto; min-width: 0; }
+.cz-qb-row__top { display: flex; align-items: center; gap: 6px; min-width: 0; height: 20px; }
+.cz-qb-name { flex: 0 1 auto; min-width: 3em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.cz-qb-row__meter { display: flex; align-items: center; gap: var(--sp-2); height: 14px; }
+
+/* 套餐：紧随名字的小标签，淡描边，不抢名字 */
+.cz-qb-plan { flex: none; padding: 0 5px; border: 1px solid var(--qb-win-edge); border-radius: var(--r-xs); color: var(--text-2); font-size: var(--fs-3xs); font-weight: 600; line-height: 14px; }
+/* 「新会话默认」标记跟在名字后，略灰 */
+.cz-qb-active { flex: none; display: inline-flex; align-items: center; color: var(--accent); }
+
+/* 异常标签：推到第一行行尾，低饱和底 + 状态点；「查询失败」这类弱提示不用胶囊 */
+.cz-qb-issue {
+  flex: none;
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 18px;
+  padding: 0 7px;
+  border-radius: var(--r-pill);
+  background: var(--qb-chip-bg);
   color: var(--danger);
-  background: color-mix(in srgb, var(--danger) 12%, transparent);
-  box-shadow: none;
+  font-size: var(--fs-3xs);
+  font-weight: 600;
 }
-.cz-acct-pick .cz-acct-chip.is-danger { padding: 0 6px; border-radius: 999px; }
-/* 状态出现时（切换中…、当前、问题标签）淡入，不突然跳出来 */
-.cz-acct-pick .cz-sidebar__acct-tag, .cz-acct-pick .cz-acct-chip.is-danger, .cz-acct-card__badge {
-  transition: opacity var(--dur-fast) var(--ease);
+.cz-qb-issue i { width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
+.cz-qb-issue.is-muted { background: transparent; color: var(--text-3); font-weight: 500; padding: 0; }
+.cz-qb-reset { flex: none; display: inline-flex; align-items: center; justify-content: flex-end; gap: 4px; color: var(--text-3); font-size: var(--fs-2xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.cz-qb-reset:empty { display: none; }
+/* 最紧张窗口不是组默认窗口时，前面标一下是哪一档（如 7d） */
+.cz-qb-win { padding: 0 4px; border: 1px solid var(--qb-win-edge); border-radius: var(--r-xs); font-size: var(--fs-3xs); line-height: 13px; color: var(--text-2); }
+
+/* 细条：剩余量，越短越危险；正常中性色，快用完琥珀，用完红 */
+.cz-qb-bar { position: relative; flex: 1 1 auto; min-width: 40px; height: 3px; border-radius: var(--r-pill); background: var(--qb-track); overflow: hidden; }
+.cz-qb-bar__fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: var(--qb-w);
+  border-radius: inherit;
+  background: linear-gradient(180deg, var(--qb-fill-hi), transparent 70%), var(--qb-fill);
+  background-blend-mode: soft-light, normal;
+  transition: width .5s cubic-bezier(.2, .8, .2, 1);
 }
-@starting-style {
-  .cz-acct-pick .cz-sidebar__acct-tag, .cz-acct-pick .cz-acct-chip.is-danger, .cz-acct-card__badge { opacity: 0; }
+.cz-qb-bar[data-tone="warn"] .cz-qb-bar__fill { background: var(--warn); }
+.cz-qb-bar[data-tone="danger"] .cz-qb-bar__fill { background: var(--danger); }
+/* 金额类（DeepSeek）：没有比例，条不画填充，只用底色标一下就够 */
+.cz-qb-bar[data-money] .cz-qb-bar__fill { display: none; }
+.cz-qb-bar.is-loading { background: linear-gradient(90deg, var(--qb-track) 0 30%, var(--qb-spot) 50%, var(--qb-track) 70%) 0 0 / 300% 100%; animation: cz-qb-shine 1.4s linear infinite; }
+@keyframes cz-qb-shine { to { background-position: -150% 0; } }
+
+/* 大号剩余百分比：跨两行，右对齐；DeepSeek 显示金额 */
+.cz-qb-pct {
+  flex: none;
+  width: 52px;
+  text-align: right;
+  font-size: var(--fs-xl);
+  font-weight: 600;
+  letter-spacing: -.02em;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
 }
-/* 最近额度一行「5h ━━━ 94% 2小时14分后」：名称、进度条、百分比、重置时间四列，和名字左端对齐。
-   百分比列要放得下「100%」（约 3.01em），否则文字会伸出列外、压到后面的重置时间 */
-.cz-acctq-brief { grid-column: 1 / -1; grid-row: 2; min-width: 0; font-size: 10.5px; line-height: 1.25; color: var(--text-3); }
-.cz-acctq-brief.cz-acctq__line { grid-template-columns: 3em minmax(16px, 1fr) 3.2em 6.4em; column-gap: 6px; }
-.cz-acctq-brief__reset { grid-column: 4; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; font-variant-numeric: tabular-nums; color: var(--text-3); }
-.cz-acctq-brief--loading {
-  display: block;
-  height: 6px;
-  margin: 4px calc(3.2em + 6px) 3px 0; /* 右端和读出来后的进度条右端对齐 */
-  border-radius: 3px;
-  background: color-mix(in srgb, var(--text) 6%, transparent);
-  animation: cz-acctq-pulse 1.4s var(--ease) infinite;
+.cz-qb-pct small { margin-left: 1px; font-size: var(--fs-2xs); letter-spacing: 0; font-weight: 500; color: var(--text-3); }
+.cz-qb-pct[data-tone="warn"] { color: var(--warn); }
+.cz-qb-pct[data-tone="danger"] { color: var(--danger); }
+.cz-qb-pct.is-fail { color: var(--text-3); font-weight: 500; }
+.cz-qb-pct.is-money { width: 64px; font-size: var(--fs-lg); letter-spacing: -.01em; }
+.cz-qb-skel { display: inline-block; width: 34px; height: 14px; border-radius: var(--r-pill); background: var(--qb-track); }
+
+/* 空状态 */
+.cz-qb-empty { display: flex; flex-direction: column; gap: 4px; padding: 18px 10px 20px; }
+.cz-qb-empty__title { font-weight: 500; }
+.cz-qb-empty__desc { color: var(--text-3); font-size: var(--fs-xs); }
+
+/* 底部：管理账号 */
+.cz-qb-foot {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin-top: 6px;
+  height: var(--ctl-lg);
+  padding: 0 10px;
+  border: 0;
+  border-top: 1px solid transparent;
+  border-radius: var(--r-md);
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  cursor: pointer;
+  transition: transform .18s cubic-bezier(.34, 1.56, .64, 1);
 }
+.cz-qb-foot span { flex: 1; text-align: left; }
+.cz-qb-foot:active { transform: scale(.98); }
+.cz-qb-foot::after { content: ''; position: absolute; left: 10px; right: 10px; top: -4px; height: 1px; background: var(--border); }
+.cz-qb-foot:hover { color: var(--text); }
+:root[data-input="keyboard"] .cz-qb-foot:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--border-strong); }
+
+/* 浅色下琥珀色对比度不足，文字往正文色压一点（细条保持原色） */
+:root[data-theme="light"] .cz-qb-pct[data-tone="warn"] { color: color-mix(in srgb, var(--warn) 72%, var(--text)); }
+/* 红色 0% 已经说明用完，不再重复「已用完」标签（由数据层过滤，这里兜底） */
+.cz-qb-row .cz-qb-issue:is(.is-used-up) { display: none; }
+
+:root[data-motion="reduce"] .cz-qb-bar.is-loading,
+:root[data-motion="reduce"] .cz-qb-refresh.is-spinning > svg { animation: none; }
+:root[data-motion="reduce"] .cz-qb-bar__fill,
+:root[data-motion="reduce"] .cz-qb-foot { transition: none; }
+
 /* 弹层底部的入口行（管理账号） */
 .cz-comp-entry {
   display: flex;
@@ -1573,10 +1666,9 @@ html.cz-browser-docked .cz-acct-dlg { width: min(400px, calc(100vw - var(--cz-br
 .cz-acctq-lines--loading { gap: 4px; }
 .cz-acctq-lines--loading .cz-acctq__skel { height: 10px; border-radius: 3px; }
 @media (hover: none), (pointer: coarse) {
-  .cz-acct-pick { min-height: 36px; }
+  .cz-qb-row { min-height: 40px; }
 }
-:root[data-motion="reduce"] .cz-acctq-brief--loading { animation: none; }
-:root[data-motion="reduce"] :is(.cz-acct-pick .cz-sidebar__acct-tag, .cz-acct-pick .cz-acct-chip.is-danger, .cz-acct-card__badge) { transition: none; }
+:root[data-motion="reduce"] :is(.cz-sidebar__acct-tag, .cz-acct-chip.is-danger, .cz-acct-card__badge) { transition: none; }
 
 /* 账号菜单：额度用尽自动换同类型账号开关 */
 .cz-sidebar__auto { padding: 2px 10px 6px; }

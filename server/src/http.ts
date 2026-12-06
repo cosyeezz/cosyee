@@ -53,6 +53,7 @@ import { VideoFailure, type FrameMode, type InspectOptions, type VideoApi, type 
 import type { PlatformGate } from './video/gate.js';
 import { ACCOUNT_ID_RE, ROUTE_ACCOUNT_RE, type StateStore, type Workspaces } from './workspaces.js';
 import { type ComponentUpdater, componentRoutes } from './components/updater.js';
+import { setQuotaPanelAccount } from './quotaPanelRoute.js';
 import { packAgentRoutes } from './pack/api.js';
 import type { PackManager } from './pack/manager.js';
 import type { BrowserManager } from './browser/manager.js';
@@ -2720,6 +2721,11 @@ export function createHandler(deps: HttpDeps) {
         throw new HttpError(400, 'accountId 不合法');
       }
       if (accountId !== null) {
+    if (method === 'POST' && p === '/api/quota-panel-account') {
+      setQuotaPanelAccount(deps, await readJson(req));
+      return sendJson(res, 200, { ok: true });
+    }
+
         const exists = ((): boolean | null => {
           switch (group) {
             case 'claude':

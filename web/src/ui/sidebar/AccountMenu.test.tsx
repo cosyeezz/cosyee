@@ -73,10 +73,17 @@ const openMenu = async () => {
 };
 /** 账号弹层 */
 const menu = () => document.querySelector<HTMLElement>('.cz-acct-menu');
-const picks = () => [...document.querySelectorAll<HTMLElement>('.cz-acct-pick')].filter((r) => !r.closest('[aria-label="Antigravity"]'));
-const pickOf = (name: string) => picks().find((b) => b.querySelector('.cz-acct-pick__name b')?.textContent === name);
-const agyRows = () => [...(menu()?.querySelectorAll<HTMLElement>('[aria-label="Antigravity"] .cz-acct-pick') ?? [])];
-const agyRowOf = (name: string) => agyRows().find((r) => r.querySelector('.cz-acct-pick__name b')?.textContent === name);
+/** 弹层看板里的一行（按账号 key 区分，Anitgravity 行也在这里） */
+const rows = () => [...(menu()?.querySelectorAll<HTMLElement>('.cz-qb-row') ?? [])];
+const rowName = (r: HTMLElement) => r.querySelector('.cz-qb-name')?.textContent;
+const rowOf = (name: string) => rows().find((r) => rowName(r) === name);
+const picks = () => [...(menu()?.querySelectorAll<HTMLElement>('.cz-qb-grp:not([aria-label="Antigravity"]) .cz-qb-row') ?? [])];
+const pickOf = (name: string) => picks().find((r) => rowName(r) === name);
+const agyRows = () => [...(menu()?.querySelectorAll<HTMLElement>('[aria-label="Antigravity"] .cz-qb-row') ?? [])];
+const agyRowOf = (name: string) => agyRows().find((r) => rowName(r) === name);
+/** 行里的进度条 / 百分比 / 倒计时 */
+const barOf = (r: Element) => r.querySelector('[role="progressbar"]');
+const pctOf = (r: Element) => r.querySelector('.cz-qb-pct')?.textContent;
 /** 管理账号面板 */
 const manager = () => document.querySelector<HTMLElement>('[role="dialog"][aria-label="管理账号"]');
 const openManager = async () => {
@@ -84,12 +91,47 @@ const openManager = async () => {
   click(button('管理账号')!);
   await flush();
 };
-const section = (title: string) => manager()?.querySelector<HTMLElement>(`section[aria-label="${title}"]`) ?? null;
-const cards = (title: string) => [...(section(title)?.querySelectorAll<HTMLElement>('.cz-acct-card') ?? [])];
+/** 管理面板左侧只渲染选中的服务商：取某个服务商的面板时若还没选中，先点它的导航标签 */
+const section = (title: string) => {
+  if (!manager()) return null;
+  const find = () => manager()!.querySelector<HTMLElement>(`section.cz-am-main[aria-label="${title}"]`);
+  if (!find()) {
+    const tab = [...manager()!.querySelectorAll<HTMLButtonElement>('nav.cz-am-nav [role="tab"]')]
+      .find((t) => t.querySelector('.cz-am-nav__name')?.textContent === title);
+    if (tab) click(tab);
+  }
+  return find();
+};
+/** 服务商里的账号行 */
+const cards = (title: string) => [...(section(title)?.querySelectorAll<HTMLElement>('.cz-am-row') ?? [])];
 const cardOf = (title: string, name: string) =>
-  cards(title).find((c) => c.querySelector('.cz-acct-card__name b')?.textContent === name);
+  cards(title).find((c) => c.querySelector('.cz-am-name')?.textContent === name);
 const btnIn = (el: Element | null | undefined, text: string) =>
   [...(el?.querySelectorAll<HTMLButtonElement>('button') ?? [])].find((b) => b.textContent === text);
+/** 打开行尾「⋯」菜单（Radix 的触发器认 pointerdown，不认 click） */
+const openRowMenu = async (row: Element) => {
+  const more = row.querySelector<HTMLElement>('.cz-am-more')!;
+  act(() => { more.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, ctrlKey: false })); });
+  await flush();
+};
+const menuItems = () => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')];
+const menuItem = (text: string) => menuItems().find((i) => i.querySelector('.ui-menu__label')?.textContent === text);
+/** 某行「⋯」菜单里所有项的文字（看完关掉菜单） */
+const menuLabelsOf = async (row: Element) => {
+  await openRowMenu(row);
+  const labels = menuItems().map((i) => i.querySelector('.ui-menu__label')?.textContent);
+  press(document, 'Escape');
+  await flush();
+  return labels;
+};
+/** 点某行「⋯」菜单里的一项 */
+const rowAct = async (row: Element, text: string) => {
+  await openRowMenu(row);
+  const it = menuItem(text);
+  expect(it, `菜单里没有「${text}」：${menuItems().map((i) => i.textContent).join(' / ')}`).toBeDefined();
+  click(it!);
+  await flush();
+};
 /** 最上层的添加 / 登录对话框（不算管理面板和移除确认气泡） */
 const dlg = () =>
   [...document.querySelectorAll<HTMLElement>('[role="dialog"]')]
@@ -146,31 +188,35 @@ describe('entryTitle / entrySubtitle', () => {
 
 
 describe('AccountMenu 弹层', () => {
-  it('只列出可用的账号，按类型分组，当前账号打勾；没有说明文字和添加 / 移除入口，底部是「管理账号」', async () => {
+  it('只列出有额度数据的账号，按服务商分组，新会话默认账号标出来；底部只有「管理账号」', async () => {
     routes = { 'GET /api/accounts': () => ({ body: mixedList() }) };
     await openMenu();
-    const groups = [...menu()!.querySelectorAll('.cz-acct-pick-sec')].map((g) => g.getAttribute('aria-label'));
-    expect(groups).toEqual(['Claude 订阅', 'API']);
-    const rows = picks();
-    expect(rows.map((r) => r.querySelector('.cz-acct-pick__name b')?.textContent)).toEqual(['cosyeey', 'Bob', '代理', 'Kiro 主号']);
-    expect(rows[0].classList.contains('is-active')).toBe(true);
-    expect(rows[0].getAttribute('aria-current')).toBe('true');
-    expect(rows[0].querySelector('.cz-sidebar__acct-check')).not.toBeNull();
-    expect(rows[1].querySelector('.cz-sidebar__acct-check')).toBeNull();
-    // Kiro 账号不再重复显示「Kiro」套餐标签；API 账号没有额度，只占一行
-    expect(rows[3].querySelector('.cz-acct-chip')).toBeNull();
-    expect(rows[2].querySelector('.cz-acctq-brief')).toBeNull();
-    // 账号行没有头像，图标在组名前
+    const groups = [...menu()!.querySelectorAll('.cz-qb-grp')].map((g) => g.getAttribute('aria-label'));
+    // API 账号没有额度数据，不进看板
+    expect(groups).toEqual(['Claude 订阅', 'Kiro']);
+    // 没登录 / 登录失效的账号也在看板里（带异常标签），API 账号没有额度数据所以不进来
+    expect(picks().map(rowName)).toEqual(['cosyeey', 'Bob', '没登录', 'Expired', 'Kiro 主号']);
+    const first = pickOf('cosyeey')!;
+    expect(first.classList.contains('is-active')).toBe(true);
+    expect(first.querySelector('.cz-sidebar__acct-check')).not.toBeNull();
+    expect(pickOf('Bob')!.classList.contains('is-active')).toBe(false);
+    expect(pickOf('Bob')!.querySelector('.cz-sidebar__acct-check')).toBeNull();
+    // Kiro 行不重复显示「Kiro」套餐标签；组标题右侧只写一次默认窗口 / 单位
+    expect(pickOf('Kiro 主号')!.querySelector('.cz-qb-plan')).toBeNull();
+    expect([...menu()!.querySelectorAll('.cz-qb-grp__unit')].map((e) => e.textContent)).toEqual(['5h', '本月']);
+    // 账号行没有头像，服务商图标在组名前
     expect(menu()!.querySelector('.cz-sidebar__avatar')).toBeNull();
-    expect([...menu()!.querySelectorAll('.cz-acct-pick-grp [data-brand]')].map((e) => e.getAttribute('data-brand'))).toEqual(['claude', 'api']);
+    expect([...menu()!.querySelectorAll('.cz-qb-grp__label [data-brand]')].map((e) => e.getAttribute('data-brand'))).toEqual(['claude', 'kiro']);
     const text = menu()!.textContent!;
-    expect(text).not.toContain('需要登录');
-    expect(text).not.toContain('工作'); // 备注名等副标题不进弹层
+    // 异常直接标在行右端：没登录 / 登录失效
+    expect(pickOf('没登录')!.querySelector('.cz-qb-issue')?.textContent).toBe('需要登录');
+    expect(pickOf('Expired')!.querySelector('.cz-qb-issue')?.textContent).toBe('登录过期');
     expect(text).not.toContain('默认账号');
     expect(menu()!.querySelector('[aria-label^="添加"]')).toBeNull();
     expect(menu()!.querySelector('[aria-label^="移除"]')).toBeNull();
-    expect(menu()!.querySelector('.cz-acct-dup')).toBeNull();
     expect(button('管理账号')).toBeDefined();
+    // 刷新按钮在标题栏
+    expect(menu()!.querySelector('.cz-qb-head [aria-label="刷新额度"]')).not.toBeNull();
   });
 
   it('打开弹层先显示服务端已保存的额度，强制查询失败时保留它；开着时 version 变化只重读不强制查询，重新打开再强制查一次', async () => {
@@ -187,7 +233,8 @@ describe('AccountMenu 弹层', () => {
     mount(el(0));
     click(document.querySelector('[aria-label="账户菜单"]')!);
     await flush();
-    expect(pickOf('cosyeey')!.querySelector('.cz-acctq-brief')?.textContent).toContain('12%');
+    // 看板显示剩余：已用 12% → 剩余 88%
+    expect(pctOf(pickOf('cosyeey')!)).toBe('88%');
     expect(calls.filter((c) => c.url.startsWith('/api/agy-accounts')).map((c) => c.url)).toEqual(['/api/agy-accounts?refresh=1']);
 
     // 强制查询完成后服务端推送 *.changed → version 变化：只重读列表，不再强制查询
@@ -217,10 +264,12 @@ describe('AccountMenu 弹层', () => {
     };
     await openMenu();
     expect(pickOf('cosyeey')).toBeDefined();
-    expect(pickOf('cosyeey')!.querySelector('.cz-acctq-brief')).toBeNull();
+    // 没有 limits：没有进度条，大数字位置是「—」
+    expect(barOf(pickOf('cosyeey')!)).toBeNull();
+    expect(pctOf(pickOf('cosyeey')!)).toBe('—');
   });
 
-  it('读取额度：弹层每个账号只显示最先重置的那个窗口「5h ━━ 32% 2小时14分后」；失败或没登录不显示', async () => {
+  it('读取额度：每个账号取剩余最少的窗口，右端大数字是剩余百分比和重置倒计时；没登录的显示需要登录', async () => {
     const soon = Date.now() + (2 * 60 + 14) * 60_000;
     routes = {
       'GET /api/accounts': () => ({ body: list([
@@ -240,21 +289,27 @@ describe('AccountMenu 弹层', () => {
     expect(document.querySelectorAll('[data-testid="quota-skeleton"]').length).toBeLessThanOrEqual(2);
     await flush();
     const row0 = pickOf('cosyeey')!;
-    const brief = row0.querySelector('.cz-acctq-brief')!;
-    expect(brief.textContent).toBe('5h32%2小时14分后');
-    expect(brief.classList.contains('is-normal')).toBe(true);
-    expect(brief.querySelector('[role="progressbar"]')?.getAttribute('aria-valuetext')).toBe('5h 32% · 2小时14分后重置');
-    const bars = row0.querySelectorAll('[role="progressbar"]');
-    expect(bars.length).toBe(1);
-    expect(bars[0].getAttribute('aria-valuenow')).toBe('32');
-    // 读取失败不显示额度，也不影响切换
-    expect(pickOf('Bob')!.querySelector('.cz-acctq-brief')).toBeNull();
-    // 没登录的账号不取额度，也不在弹层里
-    // 打开时每个账号先读已保存的值，再强制查一次
+    // 本周已用 91% 比 5h 的 32% 更紧张：取它，剩余 9，倒计时显示「2h14m」
+    expect(pctOf(row0)).toBe('9%');
+    expect(row0.querySelector('.cz-qb-pct')?.getAttribute('data-tone')).toBe('warn');
+    // 最紧张的窗口（本周）不是组默认窗口（5h），前面标一下是哪一档
+    expect(row0.querySelector('.cz-qb-win')?.textContent).toBe('7d');
+    // 本周没有重置时间：只显示窗口小标签
+    expect(row0.querySelector('.cz-qb-reset')?.textContent).toBe('7d');
+    const bar = barOf(row0)!;
+    expect(bar.getAttribute('aria-valuenow')).toBe('9');
+    expect(bar.querySelector('.cz-qb-bar__fill')).not.toBeNull();
+    // 读取失败：没有进度条，大数字是「—」，右端标「查询失败」
+    expect(barOf(pickOf('Bob')!)).toBeNull();
+    expect(pctOf(pickOf('Bob')!)).toBe('—');
+    expect(pickOf('Bob')!.querySelector('.cz-qb-issue.is-muted')?.textContent).toBe('查询失败');
+    // 没登录的账号不取额度（只在看板里显示「需要登录」）
+    expect(calls.some((c) => c.url.includes('account=a2'))).toBe(false);
+    // 打开时每个登录的账号先读已保存的值，再强制查一次
     expect(calls.filter((c) => c.url.startsWith('/api/usage')).map((c) => c.url).sort()).toEqual([
       '/api/usage?cached=1&account=a1', '/api/usage?refresh=1&account=a1', '/api/usage?cached=1&account=default', '/api/usage?refresh=1&account=default',
     ].sort());
-    expect(picks().length).toBe(2);
+    expect(picks().length).toBe(3);
   });
 
   it('弹层开着时额度提示每分钟刷新一次，关闭后清理计时器', async () => {
@@ -271,10 +326,10 @@ describe('AccountMenu 弹层', () => {
     };
     try {
       await openMenu();
-      expect(document.querySelector('.cz-acctq-brief [role="progressbar"]')?.getAttribute('aria-valuetext')).toContain('10分钟后重置');
+      expect(pickOf('cosyeey')!.querySelector('.cz-qb-reset')?.textContent).toBe('10m');
 
       await act(async () => { vi.advanceTimersByTime(60_000); });
-      expect(document.querySelector('.cz-acctq-brief [role="progressbar"]')?.getAttribute('aria-valuetext')).toContain('9分钟后重置');
+      expect(pickOf('cosyeey')!.querySelector('.cz-qb-reset')?.textContent).toBe('9m');
 
       const beforeClose = clearSpy.mock.calls.length;
       click(document.querySelector('[aria-label="账户菜单"]')!);
@@ -294,37 +349,49 @@ describe('管理账号面板', () => {
     expect(manager()).not.toBeNull();
     expect(menu()).toBeNull();
     // agy 请求失败：不显示 Antigravity 组，其它组照常
-    expect([...manager()!.querySelectorAll('section')].map((s) => s.getAttribute('aria-label'))).toEqual(['Claude 订阅', 'API']);
+    // 左侧服务商导航：agy 请求失败不出 Antigravity，其它照常；右侧一次只渲染选中的那个服务商
+    expect([...manager()!.querySelectorAll('nav.cz-am-nav [role="tab"] .cz-am-nav__name')].map((n) => n.textContent)).toEqual(['Claude 订阅', 'API']);
+    expect([...manager()!.querySelectorAll('section.cz-am-main')].map((s) => s.getAttribute('aria-label'))).toEqual(['Claude 订阅']);
     expect(cards('Claude 订阅').length).toBe(4);
-    expect(section('Claude 订阅')!.querySelector('.cz-acct-mgr__count')?.textContent).toBe('4');
+    expect(section('Claude 订阅')!.querySelector('.cz-am-main__count')?.textContent).toBe('4 个 · 4 个在额度面板');
     // 每组有自己的添加按钮
     expect(btnIn(section('Claude 订阅'), '用 claude.ai 登录')).toBeDefined();
+    // 点导航切到 API：右侧换成 API 组
     expect(btnIn(section('API'), '添加 API 账号')).toBeDefined();
+    expect([...manager()!.querySelectorAll('section.cz-am-main')].map((s) => s.getAttribute('aria-label'))).toEqual(['API']);
     // Kiro 并入 API 分区，添加入口是同一个按钮（对话框顶部可切到 Kiro）
 
     const cur = cardOf('Claude 订阅', 'cosyeey')!;
     expect(cur.classList.contains('is-active')).toBe(true);
-    expect(cur.querySelector('.cz-acct-card__badge')?.textContent).toBe('当前');
-    expect(btnIn(cur, '切换')).toBeUndefined();
-    expect(btnIn(cur, '改名')).toBeUndefined(); // 默认账号不能改名
-    const rm = cur.querySelector<HTMLButtonElement>('[aria-label="移除账号「cosyeey」"]')!;
-    expect(rm.disabled).toBe(true);
-    expect(rm.title).toBe('默认账号不能移除');
+    expect(cur.querySelector('.ui-badge')?.textContent).toBe('当前');
+    const curMenu = await menuLabelsOf(cur);
+    expect(curMenu).not.toContain('切换');
+    expect(curMenu).not.toContain('改名'); // 默认账号不能改名
+    await openRowMenu(cur);
+    expect(menuItem('移除')!.hasAttribute('data-disabled')).toBe(true);
+    expect(menuItem('移除')!.title).toBe('默认账号不能移除');
+    press(document, 'Escape');
+    await flush();
 
     const bob = cardOf('Claude 订阅', 'Bob')!;
-    expect(bob.querySelector('.cz-acct-card__sub')?.textContent).toBe('工作');
-    expect(btnIn(bob, '切换')).toBeUndefined(); // 全局切换已取消，账号只在会话里切
-    expect(btnIn(bob, '改名')).toBeDefined();
-    expect(bob.querySelector<HTMLButtonElement>('[aria-label="移除账号「Bob」"]')!.disabled).toBe(false);
+    expect(bob.querySelector('.cz-am-sub')?.textContent).toBe('工作');
+    const bobMenu = await menuLabelsOf(bob);
+    expect(bobMenu).not.toContain('切换'); // 全局切换已取消，账号只在会话里切
+    expect(bobMenu).toContain('改名');
+    await openRowMenu(bob);
+    expect(menuItem('移除')!.hasAttribute('data-disabled')).toBe(false);
+    press(document, 'Escape');
+    await flush();
 
+    // 没登录 / 登录已失效：第二行只有一段文字和一个主按钮，更多操作在 ⋯ 里
     const off = cardOf('Claude 订阅', '没登录')!;
     expect(off.classList.contains('is-off')).toBe(true);
-    expect(off.querySelector('.cz-acct-card__badge.is-danger')?.textContent).toBe('需要登录');
-    expect(btnIn(off, '重新登录')).toBeDefined();
-    expect(btnIn(off, '切换')).toBeUndefined();
+    expect(off.querySelector('.cz-am-problem')?.textContent).toContain('需要登录');
+    expect([...off.querySelectorAll('.cz-am-problem button')].map((b) => b.textContent)).toEqual(['重新登录']);
+    expect(await menuLabelsOf(off)).not.toContain('切换');
     const exp = cardOf('Claude 订阅', 'Expired')!;
-    expect(exp.querySelector('.cz-acct-card__badge')?.textContent).toBe('登录已失效');
-    expect(btnIn(exp, '重新登录')).toBeDefined();
+    expect(exp.querySelector('.cz-am-problem')?.textContent).toContain('登录已失效');
+    expect(btnIn(exp.querySelector('.cz-am-problem'), '重新登录')).toBeDefined();
 
     press(document, 'Escape');
     await flush();
@@ -342,12 +409,16 @@ describe('管理账号面板', () => {
       'GET /api/usage?account=a1': () => ({ status: 500, body: { error: 'x' } }),
     };
     await openManager();
+    // 额度明细在行的展开详情里：先点行展开
+    click(cardOf('Claude 订阅', 'cosyeey')!.querySelector('.cz-am-row__head')!);
     const lines = [...cardOf('Claude 订阅', 'cosyeey')!.querySelectorAll('.cz-acctq__line')];
     expect(lines.map((l) => l.querySelector('.cz-acctq__name')?.textContent)).toEqual(['5h', '本周']);
     expect(lines[0].textContent).toContain('32%');
     expect(lines[0].querySelector('.cz-acctq__reset')?.textContent).toContain('2小时14分后重置');
     expect(lines[1].classList.contains('is-warning')).toBe(true);
     expect(lines[1].textContent).toContain('91%');
+    // 同一时间只展开一行：展开 Bob 后 cosyeey 的详情收起
+    click(cardOf('Claude 订阅', 'Bob')!.querySelector('.cz-am-row__head')!);
     expect(cardOf('Claude 订阅', 'Bob')!.textContent).toContain('额度读取失败');
     // 从弹层到管理面板算同一次打开：只读一次已保存值、强制查一次
     expect(calls.filter((c) => c.url.startsWith('/api/usage') && c.url.endsWith('account=default')).map((c) => c.url)).toEqual(['/api/usage?cached=1&account=default', '/api/usage?refresh=1&account=default']);
@@ -370,15 +441,19 @@ describe('管理账号面板', () => {
     };
     try {
       await openManager();
-      const meta = (sec: string, name: string) =>
-        [...(cardOf(sec, name)?.querySelectorAll('.cz-acct-card__meta > span') ?? [])].map((s) => s.textContent);
+      // 到期信息在行的展开详情里：先点行展开（同一时间只展开一行）
+      const meta = (sec: string, name: string) => {
+        click(cardOf(sec, name)!.querySelector('.cz-am-row__head')!);
+        return [...(cardOf(sec, name)?.querySelectorAll('.cz-am-detail__meta > span') ?? [])].map((s) => s.textContent);
+      };
       expect(meta('Claude 订阅', 'cosyeey')).toEqual(['订阅约 12/09 到期', '登录至 12/16']);
-      expect(cardOf('Claude 订阅', 'cosyeey')!.querySelector('.cz-acct-card__meta > span')?.getAttribute('title')).toContain('按订阅开始日 2026/11/09 每月推算');
+      expect(cardOf('Claude 订阅', 'cosyeey')!.querySelector('.cz-am-detail__meta > span')?.getAttribute('title')).toContain('按订阅开始日 2026/11/09 每月推算');
       expect(meta('Claude 订阅', 'WarnUser')).toEqual(['登录 3 天后失效']);
-      expect(cardOf('Claude 订阅', 'WarnUser')!.querySelector('.cz-acct-card__meta .is-warn')).not.toBeNull();
+      expect(cardOf('Claude 订阅', 'WarnUser')!.querySelector('.cz-am-detail__meta .is-warn')).not.toBeNull();
       const exp = cardOf('Claude 订阅', 'ExpUser')!;
-      expect(exp.querySelector('.cz-acct-card__meta')).toBeNull();
-      expect(exp.querySelector('.cz-acct-card__badge')?.textContent).toBe('登录已失效');
+      expect(meta('Claude 订阅', 'ExpUser')).toEqual([]);
+      expect(exp.querySelector('.cz-am-detail__meta')).toBeNull();
+      expect(exp.querySelector('.cz-am-problem')?.textContent).toContain('登录已失效');
       expect(meta('API', 'ApiAcc')).toEqual(['按量计费 · 未配置模型映射']);
       // 已失效的账号不取额度，也不在弹层里
       expect(calls.some((c) => c.url === '/api/usage?account=a2')).toBe(false);
@@ -439,9 +514,10 @@ describe('管理账号面板', () => {
     await openManager();
     expect(entrySubtitle(apiEntry)).toBe('proxy.example.com');
     const card = cardOf('API', '代理')!;
-    expect(card.querySelector('.cz-acct-card__sub')?.textContent).toBe('proxy.example.com');
-    expect(btnIn(card, '编辑')).toBeDefined();
-    expect(btnIn(card, '改名')).toBeUndefined(); // API 账号在编辑里改名
+    expect(card.querySelector('.cz-am-sub')?.textContent).toBe('proxy.example.com');
+    const apiMenu = await menuLabelsOf(card);
+    expect(apiMenu).toContain('编辑');
+    expect(apiMenu).not.toContain('改名'); // API 账号在编辑里改名
     expect(calls.filter((c) => c.url.startsWith('/api/usage')).map((c) => c.url)).toEqual(['/api/usage?cached=1&account=default', '/api/usage?refresh=1&account=default']);
 
     click(btnIn(section('API'), '添加 API 账号')!);
@@ -472,8 +548,7 @@ describe('管理账号面板', () => {
       'POST /api/accounts/api': () => ({ body: { ok: true, id: 'a2' } }),
     };
     await openManager();
-    click(btnIn(cardOf('API', '代理'), '编辑')!);
-    await flush();
+    await rowAct(cardOf('API', '代理')!, '编辑');
     const d = dlg()!;
     expect(d.textContent).toContain('修改 API 账号：代理');
     expect(d.querySelector('[role="radiogroup"][aria-label="添加方式"]')).toBeNull();
@@ -490,7 +565,7 @@ describe('管理账号面板', () => {
     expect(manager()).not.toBeNull();
   });
 
-  it('改名：Esc 只取消改名不关面板，Enter 保存；移除走确认（双击直接移除）', async () => {
+  it('改名：Esc 只取消改名不关面板，Enter 保存；移除走行内确认（Esc 只收起确认）', async () => {
     let accts = [entry({}), entry({ id: 'a1', label: '工作', name: 'Bob', active: false, isDefault: false })];
     routes = {
       'GET /api/accounts': () => ({ body: list(accts) }),
@@ -505,8 +580,7 @@ describe('管理账号面板', () => {
       },
     };
     await openManager();
-    click(btnIn(cardOf('Claude 订阅', 'Bob'), '改名')!);
-    await flush();
+    await rowAct(cardOf('Claude 订阅', 'Bob')!, '改名');
     const inp = manager()!.querySelector<HTMLInputElement>('[aria-label="修改备注名"]')!;
     expect(inp.value).toBe('工作');
     press(inp, 'Escape');
@@ -514,16 +588,25 @@ describe('管理账号面板', () => {
     expect(manager()!.querySelector('[aria-label="修改备注名"]')).toBeNull();
     expect(manager()).not.toBeNull();
 
-    click(btnIn(cardOf('Claude 订阅', 'Bob'), '改名')!);
-    await flush();
+    await rowAct(cardOf('Claude 订阅', 'Bob')!, '改名');
     const inp2 = manager()!.querySelector<HTMLInputElement>('[aria-label="修改备注名"]')!;
     type(inp2, '团队');
     press(inp2, 'Enter');
     await flush();
     expect(calls.find((c) => c.url === '/api/accounts/label')?.body).toEqual({ id: 'a1', label: '团队' });
-    expect(cardOf('Claude 订阅', 'Bob')!.querySelector('.cz-acct-card__sub')?.textContent).toBe('团队');
+    expect(cardOf('Claude 订阅', 'Bob')!.querySelector('.cz-am-sub')?.textContent).toBe('团队');
 
-    dblclick(cardOf('Claude 订阅', 'Bob')!.querySelector('[aria-label="移除账号「Bob」"]')!);
+    // 移除：菜单里点「移除」只是在行内弹出确认，不会直接删；Esc 只收起确认
+    await rowAct(cardOf('Claude 订阅', 'Bob')!, '移除');
+    expect(cardOf('Claude 订阅', 'Bob')!.querySelector('.cz-am-confirm')?.textContent).toContain('移除账号「Bob」？');
+    expect(calls.some((c) => c.url === '/api/accounts/remove')).toBe(false);
+    press(document, 'Escape');
+    await flush();
+    expect(cardOf('Claude 订阅', 'Bob')!.querySelector('.cz-am-confirm')).toBeNull();
+    expect(manager()).not.toBeNull();
+
+    await rowAct(cardOf('Claude 订阅', 'Bob')!, '移除');
+    click(btnIn(cardOf('Claude 订阅', 'Bob')!.querySelector('.cz-am-confirm'), '移除')!);
     await flush();
     expect(calls.find((c) => c.url === '/api/accounts/remove')?.body).toEqual({ id: 'a1' });
     expect(cardOf('Claude 订阅', 'Bob')).toBeUndefined();
@@ -583,8 +666,10 @@ describe('Antigravity 多账号', () => {
     await openMenu();
     const sec = menu()!.querySelector('[role="group"][aria-label="Antigravity"]')!;
     expect(sec).not.toBeNull();
-    expect(sec.querySelector('.cz-acct-pick-grp')?.textContent).toContain('仅展示');
-    expect([...sec.querySelectorAll('.cz-acct-pick__name b')].map((b) => b.textContent)).toEqual(['main@example.com', '工作']);
+    expect(sec.querySelector('.cz-qb-grp__label')?.textContent).toContain('Antigravity');
+    // 没登录的账号也在看板里，标「需要登录」（看板只读，不在这里切换）
+    expect([...sec.querySelectorAll('.cz-qb-name')].map((b) => b.textContent)).toEqual(['main@example.com', '工作', '备用']);
+    expect(sec.querySelector('.cz-qb-issue')?.textContent).toBe('需要登录');
     expect(sec.querySelectorAll('button').length).toBe(0);
     expect(sec.textContent).not.toContain('委派任务');
   });
@@ -596,14 +681,14 @@ describe('Antigravity 多账号', () => {
     };
     await openMenu();
     expect(menu()!.querySelector('[aria-label="Antigravity"]')).toBeNull();
-    expect(menu()!.querySelector('.cz-sidebar__menu-list .cz-sidebar__menu-sep')).toBeNull();
+    expect(menu()!.querySelector('.cz-qb-list [class*="__menu-sep"]')).toBeNull();
 
     click(button('管理账号')!);
     await flush();
     const mgr = section('Antigravity')!;
     expect(cards('Antigravity').length).toBe(0);
-    expect(mgr.querySelector('.cz-acct-mgr__empty')).toBeNull();
-    expect(mgr.querySelector('.cz-acct-mgr__count')?.textContent).toBe('0');
+    expect(mgr.querySelector('.cz-am-empty')?.textContent).toBe('还没有 Antigravity 账号');
+    expect(mgr.querySelector('.cz-am-main__count')?.textContent).toBe('0 个 · 0 个在额度面板');
     expect(btnIn(mgr, '登录 Antigravity')).toBeDefined();
   });
 
@@ -629,27 +714,32 @@ describe('Antigravity 多账号', () => {
     await openMenu();
     expect(calls.some((c) => c.url === '/api/agy-accounts?refresh=1')).toBe(true);
     const row = agyRowOf('me@example.com')!;
-    const chip = row.querySelector('.cz-acct-chip');
-    expect(chip?.textContent).toBe('Pro');
-    const brief = row.querySelector('.cz-acctq-brief')!;
-    expect(brief.classList.contains('is-critical')).toBe(true);
-    expect(brief.textContent).toMatch(/^5h100%(1小时后|60分钟后|59分钟后)$/);
-    expect(brief.querySelector('[role="progressbar"]')?.getAttribute('aria-valuetext')).toMatch(/^Claude · GPT 5h 100% · /);
-    expect(row.querySelector('[role="progressbar"]')?.getAttribute('aria-label')).toBe('Claude · GPT 5h已用');
+    expect(row.querySelector('.cz-qb-plan')?.textContent).toContain('Pro'); // 看板里套餐原样显示（目前是 Google AI Pro，管理面板里缩写成 Pro）
+    // 三个窗口里 Claude · GPT 的 5h 已用 100%（剩余 0）最紧张：大数字 0% 标红
+    expect(pctOf(row)).toBe('0%');
+    expect(row.querySelector('.cz-qb-pct')?.getAttribute('data-tone')).toBe('danger');
+    expect(row.querySelector('.cz-qb-reset')?.textContent).toMatch(/^(1h00m|60m)$/);
+    const bar = barOf(row)!;
+    expect(bar.getAttribute('aria-valuenow')).toBe('0');
+    expect(bar.getAttribute('aria-label')).toBe('me@example.com 剩余');
+    // 最紧张的窗口正好是组默认窗口（5h），不重复标窗口小标签
+    expect(row.querySelector('.cz-qb-win')).toBeNull();
 
     click(button('管理账号')!);
     await flush();
     const card = cardOf('Antigravity', 'me@example.com')!;
-    const bars = [...card.querySelectorAll('[role="progressbar"]')];
+    click(card.querySelector('.cz-am-row__head')!); // 展开详情
+    expect(card.querySelector('.cz-am-row__head [role="progressbar"]')?.getAttribute('aria-valuenow')).toBe('0'); // 行上的细条：最紧张窗口剩余 0%
+    const bars = [...card.querySelectorAll('.cz-am-detail [role="progressbar"]')];
     expect(bars.map((b) => b.getAttribute('aria-label'))).toEqual(['Gemini 5h已用', 'Gemini 本周已用', 'Claude · GPT 5h已用']);
     expect(bars.map((b) => b.getAttribute('aria-valuenow'))).toEqual(['12', '85', '100']);
     expect([...card.querySelectorAll('.cz-acctq__grp-name')].map((g) => g.textContent)).toEqual(['Gemini', 'Claude · GPT']);
     expect(card.querySelector('.cz-acctq__line.is-warning')?.textContent).toContain('85%');
     expect(card.querySelector('.cz-acctq__updated')?.textContent).toContain('更新');
-    // 有备注名时邮箱进副标题；没登录不显示额度，给「重新登录」
+    // 没登录：第二行只有「需要登录」和「重新登录」，不显示额度（异常行不再显示邮箱副标题）
     const off = cardOf('Antigravity', '工作')!;
-    expect(off.querySelector('.cz-acct-card__sub')?.textContent).toBe('w@example.com');
-    expect(off.querySelector('.cz-acct-card__badge')?.textContent).toBe('需要登录');
+    expect(off.querySelector('.cz-am-problem')?.textContent).toContain('需要登录');
+    click(off.querySelector('.cz-am-row__head')!);
     expect(off.querySelector('.cz-acctq-lines')).toBeNull();
     expect(btnIn(off, '重新登录')).toBeDefined();
   });
@@ -704,24 +794,30 @@ describe('Antigravity 多账号', () => {
       },
     };
     await openManager();
-    const rm = (name: string) => cardOf('Antigravity', name)!.querySelector<HTMLButtonElement>(`[aria-label="移除账号「${name}」"]`)!;
+    /** 打开行菜单，读「移除」项的状态后关掉 */
+    const rm = async (name: string) => {
+      await openRowMenu(cardOf('Antigravity', name)!);
+      const it = menuItem('移除')!;
+      const r = { disabled: it.hasAttribute('data-disabled'), title: it.title };
+      press(document, 'Escape');
+      await flush();
+      return r;
+    };
     const cur = cardOf('Antigravity', 'main@example.com')!;
     expect(cur.classList.contains('is-active')).toBe(true);
-    expect(btnIn(cur, '改名')).toBeDefined();
-    expect(rm('main@example.com').disabled).toBe(false);
+    expect(await menuLabelsOf(cur)).toContain('改名');
+    expect((await rm('main@example.com')).disabled).toBe(false);
 
     const busy = cardOf('Antigravity', '工作')!;
-    expect(busy.querySelector('.cz-acct-card__sub')?.textContent).toBe('2 个委派执行中');
-    expect(btnIn(busy, '改名')).toBeDefined();
-    expect(rm('工作').disabled).toBe(true);
-    expect(rm('工作').title).toBe('有 2 个委派任务正在执行，结束后才能移除');
+    expect(busy.querySelector('.cz-am-sub')?.textContent).toBe('2 个委派执行中');
+    expect(await menuLabelsOf(busy)).toContain('改名');
+    expect(await rm('工作')).toEqual({ disabled: true, title: '有 2 个委派任务正在执行，结束后才能移除' });
 
     const pending = cardOf('Antigravity', '个人')!;
-    expect(pending.querySelector('.cz-acct-card__sub')?.textContent ?? '').toBe('');
+    expect(pending.querySelector('.cz-am-sub')?.textContent ?? '').toBe('');
     expect(pending.classList.contains('is-off')).toBe(false);
-    expect(rm('个人').disabled).toBe(false);
-    click(btnIn(pending, '切换')!);
-    await flush();
+    expect((await rm('个人')).disabled).toBe(false);
+    await rowAct(pending, '切换');
     expect(calls.find((c) => c.url === '/api/agy-accounts/switch')?.body).toEqual({ id: 'p' });
     expect(reload).not.toHaveBeenCalled();
     expect(manager()).not.toBeNull();
@@ -740,8 +836,7 @@ describe('Antigravity 多账号', () => {
       },
     };
     await openManager();
-    click(btnIn(cardOf('Antigravity', '工作'), '改名')!);
-    await flush();
+    await rowAct(cardOf('Antigravity', '工作')!, '改名');
     const inp = manager()!.querySelector<HTMLInputElement>('[aria-label="修改备注名"]')!;
     expect(inp.value).toBe('工作');
     press(inp, 'Escape');
@@ -749,8 +844,7 @@ describe('Antigravity 多账号', () => {
     expect(manager()!.querySelector('[aria-label="修改备注名"]')).toBeNull();
     expect(manager()).not.toBeNull();
 
-    click(btnIn(cardOf('Antigravity', '工作'), '改名')!);
-    await flush();
+    await rowAct(cardOf('Antigravity', '工作')!, '改名');
     const inp2 = manager()!.querySelector<HTMLInputElement>('[aria-label="修改备注名"]')!;
     type(inp2, '团队');
     press(inp2, 'Enter');
@@ -1090,11 +1184,16 @@ describe('账号悬浮详情卡', () => {
     routes = {
       'GET /api/accounts': () => ({ body: list([
         entry({ loginExpiresAt: now + 3 * 86_400_000 }),
+        entry({ id: 'b', label: '', name: 'Bob', plan: 'Max', active: false, isDefault: false, loginExpiresAt: now + 5 * 86_400_000 }),
+        // API 账号没有额度数据，不在看板里
         entry({ id: 'p', label: 'RS', name: null, plan: null, active: false, isDefault: false, api: {
           baseUrl: 'https://relay.example.com/v1', authType: 'authToken', keyHint: 'abcd',
           models: { alias: { opus: { id: 'glm-4.6', label: 'GLM 4.6' } } },
         } }),
       ]) }),
+      'GET /api/usage?account=b': () => ({ body: { at: now, limits: [
+        { kind: 'weekly', percent: 20, severity: 'normal', resetsAt: now + 2 * 86_400_000 },
+      ] } }),
       'GET /api/usage?account=default': () => ({ body: { at: now, limits: [
         { kind: 'session', percent: 32, severity: 'normal', resetsAt: now + 3_600_000 },
         { kind: 'weekly', percent: 61, severity: 'normal', resetsAt: now + 86_400_000 },
@@ -1114,14 +1213,14 @@ describe('账号悬浮详情卡', () => {
     expect(pickOf('cosyeey')!.getAttribute('aria-describedby')).toBe(card()!.id);
 
     pointer(pickOf('cosyeey')!, 'pointerout');
-    pointer(pickOf('RS')!, 'pointerover');
+    expect(pickOf('RS')).toBeUndefined();
+    pointer(pickOf('Bob')!, 'pointerover');
     await wait(100);
     const text = card()!.textContent!;
-    expect(text).toContain('https://relay.example.com/v1');
-    expect(text).toContain('•••• abcd');
-    expect(text).toContain('opus → GLM 4.6（glm-4.6）');
+    expect(text).toContain('5 天后失效');
+    expect(text).not.toContain('3 天后失效');
 
-    pointer(pickOf('RS')!, 'pointerout');
+    pointer(pickOf('Bob')!, 'pointerout');
     // 宽限期内移进卡片不关
     await wait(100);
     pointer(card()!, 'pointerover');
@@ -1154,7 +1253,7 @@ describe('账号弹层分组与边界', () => {
     id: 'g1', label: '', email: 'agy@example.com', plan: 'Google AI Pro', loggedIn: true, active: true, isDefault: false, running: 0, ...over,
   });
 
-  it('无分页，按「Claude 订阅 / API / Kiro → 分隔线 → Antigravity」顺序展示；账号行只读，点 Claude 账号不切换', async () => {
+  it('无分页，按「Claude 订阅 / Kiro → Antigravity」顺序展示；看板只读，点账号不切换', async () => {
     routes = {
       'GET /api/accounts': () => ({ body: mixedList() }),
       'GET /api/agy-accounts': () => ({ body: { installed: true, list: [agyItem({})], login: null } satisfies AgyAccountList }),
@@ -1163,15 +1262,11 @@ describe('账号弹层分组与边界', () => {
     expect(menu()!.querySelector('[role="tablist"]')).toBeNull();
     expect(calls.some((c) => c.url === '/api/subagents')).toBe(false);
 
-    const listEl = menu()!.querySelector('.cz-sidebar__menu-list')!;
-    const groups = [...listEl.querySelectorAll('.cz-acct-pick-sec')];
-    expect(groups.map((g) => g.getAttribute('aria-label'))).toEqual(['Claude 订阅', 'API', 'Antigravity']);
-    // Antigravity 分组前有分隔线
-    const agySec = groups[2];
-    expect(agySec.previousElementSibling?.classList.contains('cz-sidebar__menu-sep')).toBe(true);
-    expect(agySec.querySelector('.cz-acct-pick-grp')?.textContent).toContain('仅展示');
+    const groups = [...menu()!.querySelectorAll('.cz-qb-grp')];
+    expect(groups.map((g) => g.getAttribute('aria-label'))).toEqual(['Claude 订阅', 'Kiro', 'Antigravity']);
+    expect(groups.map((g) => g.querySelector('.cz-qb-grp__label')?.textContent)).toEqual(['Claude 订阅5h', 'Kiro本月', 'Antigravity5h']);
 
-    // 账号行只读：点击不发任何切换请求
+    // 看板只读：点击不发任何切换请求
     click(pickOf('Bob')!);
     await flush();
     expect(calls.some((c) => c.url.includes('switch'))).toBe(false);
@@ -1285,31 +1380,28 @@ describe('账号弹层分组与边界', () => {
     await openManager();
 
     const delegateBadges = (c: HTMLElement | undefined) =>
-      [...(c?.querySelectorAll('.cz-acct-card__badge.is-delegate') ?? [])].map((el) => el.textContent);
+      [...(c?.querySelectorAll('.ui-badge[data-tone="delegate"]') ?? [])].map((el) => el.textContent);
 
     // 默认账号显示「委派默认」徽标且不显示「设为委派默认」；未登录账号不显示
     expect(delegateBadges(cardOf('Claude 订阅', 'cosyeey'))).toEqual(['委派默认']);
-    expect(btnIn(cardOf('Claude 订阅', 'cosyeey'), '设为委派默认')).toBeUndefined();
-    expect(btnIn(cardOf('Claude 订阅', '没登录'), '设为委派默认')).toBeUndefined();
+    expect(await menuLabelsOf(cardOf('Claude 订阅', 'cosyeey')!)).not.toContain('设为委派默认');
+    expect(await menuLabelsOf(cardOf('Claude 订阅', '没登录')!)).not.toContain('设为委派默认');
 
     // 把 Bob 设为 Claude 订阅委派默认
-    click(btnIn(cardOf('Claude 订阅', 'Bob'), '设为委派默认')!);
-    await flush();
+    await rowAct(cardOf('Claude 订阅', 'Bob')!, '设为委派默认');
     expect(calls.find((c) => c.url === '/api/delegate-default-account')?.body).toEqual({ group: 'claude', accountId: 'a1' });
     expect(delegateBadges(cardOf('Claude 订阅', 'Bob'))).toEqual(['委派默认']);
     expect(delegateBadges(cardOf('Claude 订阅', 'cosyeey'))).toEqual([]);
 
     // Kiro 一号同时有「委派默认」与「Kiro CLI 默认」，Kiro 二号有两个独立按钮
     expect(delegateBadges(cardOf('API', 'Kiro 一号'))).toEqual(['委派默认', 'Kiro CLI 默认']);
-    click(btnIn(cardOf('API', 'Kiro 二号'), '设为 Kiro CLI 默认')!);
-    await flush();
+    await rowAct(cardOf('API', 'Kiro 二号')!, '设为 Kiro CLI 默认');
     expect(calls.filter((c) => c.url === '/api/delegate-default-account').at(-1)?.body).toEqual({ group: 'kirocli', accountId: 'k2' });
     expect(delegateBadges(cardOf('API', 'Kiro 二号'))).toEqual(['Kiro CLI 默认']);
     expect(delegateBadges(cardOf('API', 'Kiro 一号'))).toEqual(['委派默认']);
 
     // Antigravity 设置委派默认
-    click(btnIn(cardOf('Antigravity', '备用'), '设为委派默认')!);
-    await flush();
+    await rowAct(cardOf('Antigravity', '备用')!, '设为委派默认');
     expect(calls.filter((c) => c.url === '/api/delegate-default-account').at(-1)?.body).toEqual({ group: 'agy', accountId: 'g2' });
     expect(delegateBadges(cardOf('Antigravity', '备用'))).toEqual(['委派默认']);
   });
@@ -1348,35 +1440,39 @@ describe('账号停用', () => {
 
     const bob = cardOf('Claude 订阅', 'Bob')!;
     expect(bob.classList.contains('is-disabled')).toBe(true);
-    expect(bob.querySelector('.cz-acct-card__badge')?.textContent).toBe('已停用');
-    expect(bob.querySelector('.cz-acct-card__badge.is-danger')).toBeNull();
-    expect(btnIn(bob, '启用')?.classList.contains('is-primary')).toBe(true);
-    expect(btnIn(bob, '切换')).toBeUndefined();
-    expect(btnIn(bob, '设为委派默认')).toBeUndefined();
-    expect(btnIn(bob, '改名')).toBeDefined();
-    expect(bob.querySelector('[aria-label^="移除"]')).not.toBeNull();
+    expect(bob.querySelector('.ui-badge[data-off]')?.textContent).toBe('已停用');
+    expect(bob.querySelector('.ui-badge--danger')).toBeNull();
+    const bobMenu = await menuLabelsOf(bob);
+    expect(bobMenu).toContain('启用');
+    expect(bobMenu).not.toContain('停用');
+    expect(bobMenu).not.toContain('切换');
+    expect(bobMenu).not.toContain('设为委派默认');
+    expect(bobMenu).toContain('改名');
+    expect(bobMenu).toContain('移除');
 
     const cur = cardOf('Claude 订阅', 'cosyeey')!;
-    expect(btnIn(cur, '停用')?.disabled).toBe(true);
-    expect(btnIn(cur, '停用')?.title).toBe('当前账号不能停用，先切换到其他账号');
+    await openRowMenu(cur);
+    expect(menuItem('停用')!.hasAttribute('data-disabled')).toBe(true);
+    expect(menuItem('停用')!.title).toBe('当前账号不能停用，先切换到其他账号');
+    press(document, 'Escape');
+    await flush();
 
     const g2 = cardOf('Antigravity', '备用')!;
-    expect(g2.querySelector('.cz-acct-card__badge')?.textContent).toBe('已停用');
-    expect(btnIn(g2, '切换')).toBeUndefined();
-    expect(btnIn(g2, '启用')).toBeDefined();
+    expect(g2.querySelector('.ui-badge[data-off]')?.textContent).toBe('已停用');
+    const g2Menu = await menuLabelsOf(g2);
+    expect(g2Menu).not.toContain('切换');
+    expect(g2Menu).toContain('启用');
 
     // 停用 Carol
     const carol = cardOf('Claude 订阅', 'Carol')!;
-    expect(btnIn(carol, '切换')).toBeUndefined();
-    click(btnIn(carol, '停用')!);
-    await flush();
+    expect(await menuLabelsOf(carol)).not.toContain('切换');
+    await rowAct(carol, '停用');
     expect(calls.find((c) => c.url === '/api/account-disabled')?.body).toEqual({ family: 'claude', id: 'a5', disabled: true });
     expect(cardOf('Claude 订阅', 'Carol')!.classList.contains('is-disabled')).toBe(true);
-    expect(btnIn(cardOf('Claude 订阅', 'Carol'), '启用')).toBeDefined();
+    expect(await menuLabelsOf(cardOf('Claude 订阅', 'Carol')!)).toContain('启用');
 
     // 启用 agy 备用
-    click(btnIn(cardOf('Antigravity', '备用'), '启用')!);
-    await flush();
+    await rowAct(cardOf('Antigravity', '备用')!, '启用');
     expect(calls.filter((c) => c.url === '/api/account-disabled').at(-1)?.body).toEqual({ family: 'agy', id: 'g2', disabled: false });
   });
 
@@ -1401,8 +1497,8 @@ describe('账号停用', () => {
       }),
     };
     await openMenu();
-    expect(picks().map((r) => r.querySelector('.cz-acct-pick__name b')?.textContent)).toEqual(['cosyeey', 'Carol']);
-    expect(agyRows().map((r) => r.querySelector('.cz-acct-pick__name b')?.textContent)).toEqual(['a@example.com']);
+    expect(picks().map(rowName)).toEqual(['cosyeey', 'Carol']);
+    expect(agyRows().map(rowName)).toEqual(['a@example.com']);
   });
 });
 
@@ -1419,13 +1515,13 @@ describe('API 分区按类型分组', () => {
       'POST /api/accounts/group-model-map': () => ({ body: { ok: true } }),
     };
     await openManager();
-    const groups = [...section('API')!.querySelectorAll<HTMLElement>('.cz-acct-mgr__grp')];
+    const groups = [...section('API')!.querySelectorAll<HTMLElement>('.cz-am-grp')];
     expect(groups.map((g) => g.getAttribute('aria-label'))).toEqual(['类型 wb', '未分组']);
-    expect(groups[0].querySelectorAll('.cz-acct-card').length).toBe(2);
+    expect(groups[0].querySelectorAll('.cz-am-row').length).toBe(2);
     expect(groups[0].textContent).toContain('已配分组映射');
     expect(btnIn(groups[1], '模型映射')).toBeUndefined();
     // 卡片上的类型徽标
-    expect(cardOf('API', 'W 一号')!.querySelector('.cz-acct-card__badge')?.textContent).toBe('wb');
+    expect(cardOf('API', 'W 一号')!.querySelector('.ui-badge')?.textContent).toBe('wb');
 
     click(btnIn(groups[0], '模型映射')!);
     await flush();
@@ -1434,5 +1530,92 @@ describe('API 分区按类型分组', () => {
     click(btnIn(dlg(), '清除分组映射')!);
     await flush();
     expect(calls.find((c) => c.url === '/api/accounts/group-model-map' && c.method === 'POST')?.body).toEqual({ tag: 'wb', models: null });
+  });
+});
+
+describe('管理账号：眼睛按钮（在额度面板显示）', () => {
+  const eye = (row: Element | undefined) => row?.querySelector<HTMLButtonElement>('.cz-am-eye');
+  const codexEntry = (over: Record<string, unknown>) => ({
+    id: 'x1', label: '', email: 'c@d.com', plan: 'plus', planType: 'plus', authMode: 'chatgpt', loggedIn: true,
+    active: false, isDefault: false, running: 0, quota: null, ...over,
+  });
+
+  it('点眼睛调用 /api/quota-panel-account（family / id / shown），改完重读列表，弹层随之增减该账号', async () => {
+    let bobShown = true;
+    routes = {
+      'GET /api/accounts': () => ({ body: list([
+        entry({}),
+        entry({ id: 'a1', name: 'Bob', active: false, isDefault: false, showInQuota: bobShown ? undefined : false }),
+      ]) }),
+      'GET /api/usage?account=default': () => ({ body: { at: 1, limits: [] } }),
+      'GET /api/usage?account=a1': () => ({ body: { at: 1, limits: [] } }),
+      'POST /api/quota-panel-account': (b) => {
+        bobShown = (b as { shown: boolean }).shown;
+        return { body: { ok: true } };
+      },
+    };
+    await openManager();
+    expect(eye(cardOf('Claude 订阅', 'Bob'))!.getAttribute('aria-pressed')).toBe('true');
+    expect(section('Claude 订阅')!.querySelector('.cz-am-main__count')?.textContent).toBe('2 个 · 2 个在额度面板');
+
+    // 关掉：shown=false
+    click(eye(cardOf('Claude 订阅', 'Bob'))!);
+    await flush();
+    expect(calls.find((c) => c.url === '/api/quota-panel-account')?.body).toEqual({ family: 'claude', id: 'a1', shown: false });
+    expect(eye(cardOf('Claude 订阅', 'Bob'))!.getAttribute('aria-pressed')).toBe('false');
+    expect(section('Claude 订阅')!.querySelector('.cz-am-main__count')?.textContent).toBe('2 个 · 1 个在额度面板');
+    // 点眼睛不会展开行
+    expect(cardOf('Claude 订阅', 'Bob')!.querySelector('.cz-am-detail')).toBeNull();
+
+    // 再打开：shown=true
+    click(eye(cardOf('Claude 订阅', 'Bob'))!);
+    await flush();
+    expect(calls.filter((c) => c.url === '/api/quota-panel-account').at(-1)?.body).toEqual({ family: 'claude', id: 'a1', shown: true });
+    expect(eye(cardOf('Claude 订阅', 'Bob'))!.getAttribute('aria-pressed')).toBe('true');
+
+    // 关掉后回到弹层：Bob 不在看板里
+    click(eye(cardOf('Claude 订阅', 'Bob'))!);
+    await flush();
+    press(document, 'Escape');
+    await flush();
+    click(document.querySelector('[aria-label="账户菜单"]')!);
+    await flush();
+    expect(rows().map(rowName)).toEqual(['cosyeey']);
+  });
+
+  it('没有额度数据的账号（API Key、Codex API Key）眼睛置灰不可点，不发请求；有额度数据的 Codex 账号可点（family=codex）', async () => {
+    routes = {
+      'GET /api/accounts': () => ({ body: list([entry({}), apiEntry]) }),
+      'GET /api/agy-accounts': () => ({ body: { installed: false, list: [], login: null } }),
+      'GET /api/codex-accounts': () => ({ body: {
+        installed: true,
+        list: [codexEntry({ id: 'x1', label: 'ChatGPT 号' }), codexEntry({ id: 'x2', label: 'Key 号', authMode: 'apiKey', plan: null, planType: null, email: null })],
+        login: null,
+      } }),
+      'GET /api/usage?account=default': () => ({ body: { at: 1, limits: [] } }),
+      'POST /api/quota-panel-account': () => ({ body: { ok: true } }),
+    };
+    await openManager();
+
+    const api1 = eye(cardOf('API', '代理'))!;
+    expect(api1.disabled).toBe(true);
+    expect(api1.getAttribute('aria-pressed')).toBe('false');
+    expect(api1.title).toBe('这个账号没有额度数据，不能在额度面板显示');
+    click(api1);
+    await flush();
+
+    const key = eye(cardOf('Codex', 'Key 号'))!;
+    expect(key.disabled).toBe(true);
+    click(key);
+    await flush();
+    expect(calls.some((c) => c.url === '/api/quota-panel-account')).toBe(false);
+    // 组标题只统计能进额度面板的账号
+    expect(section('Codex')!.querySelector('.cz-am-main__count')?.textContent).toBe('2 个 · 1 个在额度面板');
+
+    const chat = eye(cardOf('Codex', 'ChatGPT 号'))!;
+    expect(chat.disabled).toBe(false);
+    click(chat);
+    await flush();
+    expect(calls.find((c) => c.url === '/api/quota-panel-account')?.body).toEqual({ family: 'codex', id: 'x1', shown: false });
   });
 });

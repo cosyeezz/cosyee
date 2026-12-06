@@ -8,6 +8,7 @@ import { CodexCardBody } from './AccountCard';
 import { CodexQuotaView, codexWindowLabel, codexWindows } from './AccountQuota';
 import { AddTargetSeg } from './AddTargetSeg';
 import { codexPlan, codexRemoveBlock, codexSubtitle, codexTitle, planChip } from './accountParts';
+import { managerRowOf, managerSection, rowAct } from './managerTestUtils';
 
 /** 路由表不区分 refresh=1 / cached=1 / turn=1：找不到精确匹配时去掉这几个参数再找 */
 const routeKey = (key: string) => {
@@ -176,7 +177,7 @@ describe('AccountMenu & AccountManager · Codex 分组', () => {
     }));
   });
 
-  it('弹层展示已登录 Codex 只读分组；管理面板支持切换、去重与打开登录弹窗', async () => {
+  it('弹层只读展示 Codex 分组（没登录的标「需要登录」）；管理面板支持切换、去重与打开登录弹窗', async () => {
     mount(<AccountMenu account={{ name: 'cosyeey', plan: 'Pro' }} remote />);
     click(document.querySelector('[aria-label="账户菜单"]')!);
     await flush();
@@ -185,20 +186,21 @@ describe('AccountMenu & AccountManager · Codex 分组', () => {
     expect(menuCodex).toBeTruthy();
     expect(menuCodex.textContent).toContain('dev@openai.com');
     expect(menuCodex.textContent).toContain('工作 Codex');
-    expect(menuCodex.textContent).not.toContain('已登出');
+    // 看板只读：没登录的账号也列出来，标「需要登录」，没有任何按钮
+    const offRow = [...menuCodex.querySelectorAll('.cz-qb-row')].find((r) => r.querySelector('.cz-qb-name')?.textContent === '已登出')!;
+    expect(offRow.querySelector('.cz-qb-issue')?.textContent).toBe('需要登录');
+    expect(menuCodex.querySelectorAll('button').length).toBe(0);
 
     click([...document.querySelectorAll('button')].find((b) => b.textContent?.includes('管理账号'))!);
     await flush();
 
-    const sec = document.querySelector<HTMLElement>('section[aria-label="Codex"]')!;
+    const sec = managerSection('Codex')!;
     expect(sec).toBeTruthy();
     expect(sec.textContent).toContain('工作 Codex');
     expect(sec.textContent).toContain('已登出');
 
     // 切换工作 Codex
-    const workCard = [...sec.querySelectorAll('.cz-acct-card')].find((c) => c.textContent?.includes('工作 Codex'))!;
-    click([...workCard.querySelectorAll('button')].find((b) => b.textContent === '切换')!);
-    await flush();
+    await rowAct(managerRowOf('Codex', '工作 Codex')!, '切换');
     expect(calls.some((c) => c.method === 'POST' && c.url === '/api/codex-accounts/switch' && (c.body as { id: string }).id === 'cx-2')).toBe(true);
 
     // 点「登录 Codex」打开 CodexAccountDialog，且 remote=true 默认设备码

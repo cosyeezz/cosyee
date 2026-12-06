@@ -282,7 +282,7 @@ export function ApiAccountDialog({ edit, tagOptions, onClose, onDone, onSwitch, 
               value={tag}
               maxLength={16}
               list="cz-api-dlg-tags"
-              placeholder="同类型账号间可自动换号"
+              placeholder="如 wb、kiro；同类型账号可共享模型映射"
               autoComplete="off"
               spellCheck={false}
               onChange={(e) => setTag(e.target.value)}

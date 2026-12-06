@@ -6,6 +6,7 @@ import type { AccountEntry, AccountList, AccountLogin, ComponentList, ComponentS
 import { AccountMenu, accountPage } from './AccountMenu';
 import { AddKindSeg, type AddKind } from './ApiAccountDialog';
 import { KiroAccountDialog } from './KiroAccountDialog';
+import { managerRowOf, managerSection, menuLabelsOf, rowAct } from './managerTestUtils';
 
 /** 路由表不区分 refresh=1 / cached=1 / turn=1：找不到精确匹配时去掉这几个参数再找 */
 const routeKey = (key: string) => {
@@ -327,11 +328,14 @@ describe('AccountMenu Kiro 集成', () => {
     click(document.querySelector('[aria-label="账户菜单"]')!);
     await flush();
   };
-  const pickOf = (name: string) => [...document.querySelectorAll<HTMLElement>('.cz-acct-pick')]
-    .find((b) => b.querySelector('.cz-acct-pick__name b')?.textContent === name);
+  /** 弹层额度看板里的一行 */
+  const pickOf = (name: string) => [...document.querySelectorAll<HTMLElement>('.cz-acct-menu .cz-qb-row')]
+    .find((b) => b.querySelector('.cz-qb-name')?.textContent === name);
   const manager = () => document.querySelector<HTMLElement>('[role="dialog"][aria-label="管理账号"]');
-  const cardOf = (name: string) => [...(manager()?.querySelectorAll<HTMLElement>('.cz-acct-card') ?? [])]
-    .find((c) => c.querySelector('.cz-acct-card__name b')?.textContent === name);
+  /** Kiro 账号在管理面板的「API」服务商里 */
+  const cardOf = (name: string) => managerRowOf('API', name);
+  /** 点行头展开详情 */
+  const expand = (row: Element) => click(row.querySelector('.cz-am-row__head')!);
   const btnIn = (el: Element | null | undefined, text: string) =>
     [...(el?.querySelectorAll<HTMLButtonElement>('button') ?? [])].find((b) => b.textContent === text);
   /** 叠在管理面板上的登录对话框 */
@@ -378,40 +382,44 @@ describe('AccountMenu Kiro 集成', () => {
         '/api/kiro/balance?account=k2&cached=1',
       ]);
 
-      // 弹层：Kiro 行没有套餐标签，一条「本月」进度条，用量放在进度条的读屏说明
+      // 弹层：Kiro 行没有套餐标签，一条「本月」进度条，右侧大数字是剩余百分比（500 里用了 120 → 76%）
       const pick = pickOf('Kiro 主号')!;
-      expect(pick.querySelector('.cz-acct-chip')).toBeNull();
-      expect(pick.querySelector('[role="progressbar"]')?.getAttribute('aria-valuetext')).toContain('120 / 500');
-      // 额度用完的标签在行的右端（和同组其它行的标签、下面的百分比右对齐），不跟在名字后面
-      expect(pickOf('Kiro 异常')!.querySelector('.cz-acct-pick__end > .cz-acct-chip.is-danger')?.textContent).toBe('额度用完');
+      expect(pick.querySelector('.cz-qb-plan')).toBeNull();
+      expect(pick.querySelector('[role="progressbar"]')?.getAttribute('aria-valuenow')).toBe('76');
+      expect(pick.querySelector('.cz-qb-pct')?.textContent).toBe('76%');
+      // 看板不再写「额度用完」标签；读不到额度的 Kiro 行显示淡色「查询失败」
+      expect(pickOf('Kiro 异常')!.querySelector('.cz-qb-issue')?.textContent).toBe('查询失败');
+      expect(pickOf('Kiro 异常')!.textContent).not.toContain('额度用完');
       expect(document.querySelector('.cz-kiro-eng')).toBeNull();
 
       click(btnIn(document.querySelector('.cz-acct-menu'), '管理账号')!);
       await flush();
-      // Kiro 主号：used / limit 与重置时间、没有订阅日期、操作是「重新登录」而不是「编辑」
+      // Kiro 主号（展开详情）：used / limit 与重置时间、没有订阅日期、菜单里是「重新登录」而不是「编辑」
       const ok = cardOf('Kiro 主号')!;
+      expand(ok);
       expect(ok.textContent).toContain('120 / 500');
       expect(ok.textContent).toContain('2小时后重置');
       expect(ok.textContent).not.toContain('订阅约');
-      expect(btnIn(ok, '重新登录')).toBeDefined();
-      expect(btnIn(ok, '编辑')).toBeUndefined();
+      const okMenu = await menuLabelsOf(ok);
+      expect(okMenu).toContain('重新登录');
+      expect(okMenu).not.toContain('编辑');
 
       // Kiro 异常：额度用完的红色标签与额度读取失败
       const bad = cardOf('Kiro 异常')!;
-      expect(bad.querySelector('.cz-acct-card__badge.is-danger')?.textContent).toBe('额度用完');
-      expect(ok.querySelector('.cz-acct-card__badge.is-danger')).toBeNull();
+      expect(bad.querySelector('.ui-badge--danger')?.textContent).toBe('额度用完');
+      expect(ok.querySelector('.ui-badge--danger')).toBeNull();
+      expand(bad);
       expect(bad.textContent).toContain('额度读取失败');
 
-      // kiro.rs 一行：版本、运行中、可用账号数（不足时标黄），没有检查更新 / 更新按钮
-      const eng = manager()!.querySelector('.cz-kiro-eng')!;
+      // kiro.rs 一行（API 组标题下）：版本、运行中、可用账号数（不足时标黄），没有检查更新 / 更新按钮
+      const eng = managerSection('API')!.querySelector('.cz-am-engines .cz-kiro-eng')!;
       expect(eng.textContent).toContain('kiro.rs');
       expect(eng.textContent).toContain('运行中 · 1/2 账号可用');
       expect(eng.querySelector('.cz-kiro-eng__step.is-warn')).not.toBeNull();
       expect(eng.querySelectorAll('button').length).toBe(0);
 
-      // 卡片上的「重新登录」打开 KiroAccountDialog，叠在面板上
-      click(btnIn(cardOf('Kiro 主号'), '重新登录')!);
-      await flush();
+      // 菜单里的「重新登录」打开 KiroAccountDialog，叠在面板上
+      await rowAct(cardOf('Kiro 主号')!, '重新登录');
       expect(topDlg()?.textContent).toContain('重新登录 Kiro：Kiro 主号');
       expect(manager()).not.toBeNull();
     } finally {
@@ -439,8 +447,7 @@ describe('AccountMenu Kiro 集成', () => {
     await openManager();
     click(btnIn(document.querySelector('.cz-acct-menu'), '管理账号')!);
     await flush();
-    click(btnIn(cardOf('Kiro 主号'), '模型映射')!);
-    await flush();
+    await rowAct(cardOf('Kiro 主号')!, '模型映射');
 
     const dlg = topDlg()!;
     expect(dlg.getAttribute('aria-label')).toBe('模型映射：Kiro 主号');
@@ -452,8 +459,7 @@ describe('AccountMenu Kiro 集成', () => {
     expect(calls.find((c) => c.method === 'POST')?.body).toEqual({ account: 'k1', models: auto });
 
     await flush();
-    click(btnIn(cardOf('Kiro 主号'), '模型映射')!);
-    await flush();
+    await rowAct(cardOf('Kiro 主号')!, '模型映射');
     expect(topDlg()!.textContent).toContain('当前是自定义映射');
     click(btnIn(topDlg(), '恢复自动')!);
     await flush();
@@ -481,9 +487,10 @@ describe('AccountMenu Kiro 集成', () => {
     await openManager();
     click(btnIn(document.querySelector('.cz-acct-menu'), '管理账号')!);
     await flush();
-    expect(btnIn(cardOf('CB 主号'), '编辑')).toBeUndefined();
-    click(btnIn(cardOf('CB 主号'), '模型映射')!);
-    await flush();
+    const cbMenu = await menuLabelsOf(cardOf('CB 主号')!);
+    expect(cbMenu).not.toContain('编辑');
+    expect(cbMenu).toContain('模型映射');
+    await rowAct(cardOf('CB 主号')!, '模型映射');
 
     const dlg = topDlg()!;
     expect(dlg.getAttribute('aria-label')).toBe('模型映射：CB 主号');
@@ -495,8 +502,7 @@ describe('AccountMenu Kiro 集成', () => {
     expect(calls.find((c) => c.method === 'POST')?.body).toEqual({ account: 'cb1', models: dflt });
 
     await flush();
-    click(btnIn(cardOf('CB 主号'), '模型映射')!);
-    await flush();
+    await rowAct(cardOf('CB 主号')!, '模型映射');
     expect(topDlg()!.textContent).toContain('当前是自定义映射');
     click(btnIn(topDlg(), '恢复默认')!);
     await flush();
@@ -522,14 +528,15 @@ describe('AccountMenu Kiro 集成', () => {
     click(btnIn(document.querySelector('.cz-acct-menu'), '管理账号')!);
     await flush();
 
-    const eng = manager()!.querySelector('.cz-kiro-eng')!;
+    managerSection('API'); // 切到 API 服务商，kiro.rs 状态随后读回
+    await flush();
+    const eng = managerSection('API')!.querySelector('.cz-kiro-eng')!;
     expect(eng.textContent).toContain('已手动停止');
     expect(eng.textContent).toContain('重启后用新版');
     expect(eng.querySelectorAll('button').length).toBe(0);
 
     // 打开 Kiro 对话框：提示到客户端的「组件」启动
-    click(btnIn(cardOf('Kiro 主号'), '重新登录')!);
-    await flush();
+    await rowAct(cardOf('Kiro 主号')!, '重新登录');
     expect(topDlg()?.textContent).toContain('「组件」');
   });
 
@@ -548,7 +555,9 @@ describe('AccountMenu Kiro 集成', () => {
     await openManager();
     click(btnIn(document.querySelector('.cz-acct-menu'), '管理账号')!);
     await flush();
-    const eng = manager()!.querySelector('.cz-kiro-eng')!;
+    managerSection('API');
+    await flush();
+    const eng = managerSection('API')!.querySelector('.cz-kiro-eng')!;
     expect(eng.textContent).toContain('未安装');
     click(btnIn(eng, '安装')!);
     await flush();

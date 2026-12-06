@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { limitLine, limitShortTitle, limitTitle, loginExpiry, nextBillingDate, resetBrief, resetShort, resetText, subscriptionEstimate, worstLimit } from './format';
+import { fmtCountdown, limitLine, limitShortTitle, limitTitle, loginExpiry, nextBillingDate, resetShort, resetText, subscriptionEstimate, worstLimit } from './format';
 
 describe('resetText', () => {
   const now = new Date(2026, 10, 16, 10, 0).getTime();
@@ -97,15 +97,15 @@ describe('loginExpiry', () => {
   });
 });
 
-describe('resetBrief', () => {
-  const now = new Date(2026, 10, 16, 10, 0).getTime();
-  it('去掉「重置」字样，只留时间', () => {
-    expect(resetBrief(null, now)).toBe('');
-    expect(resetBrief(now - 1, now)).toBe('即将重置');
-    expect(resetBrief(now + 25 * 60_000, now)).toBe('25分钟后');
-    expect(resetBrief(now + (2 * 60 + 14) * 60_000, now)).toBe('2小时14分后');
-    expect(resetBrief(now + 3 * 3_600_000, now)).toBe('3小时后');
-    expect(resetBrief(new Date(2026, 10, 16, 23, 30).getTime(), now)).toBe('今天 23:30');
-    expect(resetBrief(new Date(2026, 10, 19, 9, 0).getTime(), now)).toBe('周四 09:00');
+describe('fmtCountdown', () => {
+  const now = new Date(2026, 11, 5, 10, 0).getTime();
+  const M = 60_000;
+  it('紧凑倒计时：分钟 / 小时分 / 天小时 / 超过 7 天写日期', () => {
+    expect(fmtCountdown(null, now)).toBe('');
+    expect(fmtCountdown(now - 1, now)).toBe('即将重置');
+    expect(fmtCountdown(now + 38 * M, now)).toBe('38m');
+    expect(fmtCountdown(now + (4 * 60 + 9) * M, now)).toBe('4h09m');
+    expect(fmtCountdown(now + (51 * 60) * M, now)).toBe('2d03h');
+    expect(fmtCountdown(new Date(2026, 11, 31, 0, 0).getTime(), now)).toBe('12/31');
   });
 });

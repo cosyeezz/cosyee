@@ -465,6 +465,7 @@ export class AgyAccounts {
     }
     const { kept, hiddenIds } = this.partition({ probe: opts.probe !== false, refresh: opts.refresh });
     for (const e of kept) if (this.deps.store.isAccountDisabled('agy', e.id)) e.disabled = true;
+    for (const e of kept) e.showInQuota = this.deps.store.isShownInQuota('agy', e.id);
     const defId = effectiveDefaultAccount(this.deps.store.state.delegateDefaultAccounts.agy, kept);
     for (const e of kept) if (e.id === defId) e.delegateDefault = true;
     return {

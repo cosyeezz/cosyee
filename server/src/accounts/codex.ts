@@ -603,6 +603,7 @@ export class CodexAccounts implements CodexAccountSource {
     }
     const { kept, hiddenIds } = this.partition();
     for (const e of kept) if (this.deps.store.isAccountDisabled('codex', e.id)) e.disabled = true;
+    for (const e of kept) e.showInQuota = this.deps.store.isShownInQuota('codex', e.id);
     const defId = effectiveDefaultAccount(this.deps.store.state.delegateDefaultAccounts.codex, kept);
     for (const e of kept) if (e.id === defId) e.delegateDefault = true;
     return {

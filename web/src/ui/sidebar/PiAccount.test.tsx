@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { AccountList, AccountLogin, AgyAccountList, CodexAccountList, PiAccountEntry, PiAccountList } from '@cosyee/shared';
+import { managerRowOf, managerSection, rowAct } from './managerTestUtils';
 import { AccountMenu } from './AccountMenu';
 import { PiCardBody } from './AccountCard';
 import { AddTargetSeg } from './AddTargetSeg';
@@ -294,29 +295,28 @@ describe('AccountMenu & AccountManager · Pi 分组', () => {
     };
   });
 
-  it('弹层只读展示已登录 Pi 账号；管理面板可切换、重新登录、打开添加对话框', async () => {
+  it('Pi 没有额度数据：弹层看板里没有 Pi 分组；管理面板可切换、重新登录、打开添加对话框', async () => {
     mount(<AccountMenu account={{ name: 'cosyeey', plan: 'Pro' }} />);
     click(document.querySelector('[aria-label="账户菜单"]')!);
     await flush();
-    const menuPi = document.querySelector<HTMLElement>('.cz-acct-menu [role="group"][aria-label="Pi"]')!;
-    expect(menuPi).toBeTruthy();
-    expect(menuPi.textContent).toContain('me@example.com');
-    expect(menuPi.textContent).toContain('DeepSeek 工作');
-    expect(menuPi.textContent).not.toContain('过期的');
+    // 看板只收有额度数据的账号：Pi 账号（订阅登录 / API Key）都没有额度接口，不进弹层
+    expect(document.querySelector('.cz-acct-menu [role="group"][aria-label="Pi"]')).toBeNull();
+    expect(document.querySelector('.cz-acct-menu')!.textContent).not.toContain('DeepSeek 工作');
 
     click([...document.querySelectorAll('button')].find((b) => b.textContent?.includes('管理账号'))!);
     await flush();
-    const sec = document.querySelector<HTMLElement>('section[aria-label="Pi"]')!;
+    const sec = managerSection('Pi')!;
     expect(sec).toBeTruthy();
     expect(sec.textContent).toContain('过期的');
 
-    const work = [...sec.querySelectorAll('.cz-acct-card')].find((c) => c.textContent?.includes('DeepSeek 工作'))!;
-    click([...work.querySelectorAll('button')].find((b) => b.textContent === '切换')!);
-    await flush();
+    const work = managerRowOf('Pi', 'DeepSeek 工作')!;
+    // 没有额度数据：行尾「在额度面板显示」眼睛不可点
+    expect(work.querySelector<HTMLButtonElement>('.cz-am-eye')!.disabled).toBe(true);
+    await rowAct(work, '切换');
     expect(calls.some((c) => c.method === 'POST' && c.url === '/api/pi-accounts/switch' && (c.body as { id: string }).id === 'p2')).toBe(true);
 
-    const off = [...sec.querySelectorAll('.cz-acct-card')].find((c) => c.textContent?.includes('过期的'))!;
-    click([...off.querySelectorAll('button')].find((b) => b.textContent === '重新登录')!);
+    const off = managerRowOf('Pi', '过期的')!;
+    click([...off.querySelectorAll('.cz-am-problem button')].find((b) => b.textContent === '重新登录')!);
     await flush();
     const re = document.querySelector<HTMLElement>('[role="dialog"][aria-label="重新登录 Pi：过期的"]')!;
     expect(re).toBeTruthy();

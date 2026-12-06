@@ -381,6 +381,7 @@ export class DshAccounts {
     }
     const { kept, hiddenIds } = this.partition({ probe: opts.probe !== false });
     for (const e of kept) if (this.deps.store.isAccountDisabled('dsh', e.id)) e.disabled = true;
+    for (const e of kept) e.showInQuota = this.deps.store.isShownInQuota('dsh', e.id);
     const defId = effectiveDefaultAccount(this.deps.store.state.delegateDefaultAccounts.dsh, kept);
     for (const e of kept) if (e.id === defId) e.delegateDefault = true;
     return {

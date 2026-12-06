@@ -3,7 +3,7 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { describe, expect, it } from 'vitest';
 import type { CodeBuddyCredits } from '@cosyee/shared';
-import { CodeBuddyQuotaView, creditBriefWindow, creditWindows } from './AccountQuota';
+import { CodeBuddyQuotaView, creditBriefWindow, creditWindows, remainTone, remainingOf, tightestWindow, type QuotaWindow } from './AccountQuota';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -77,5 +77,21 @@ describe('CodeBuddy 积分额度', () => {
   it('弹层一行有今日切片时优先显示切片，否则保持总进度', () => {
     expect(creditBriefWindow(timed)).toMatchObject({ label: '今日', percent: 75 });
     expect(creditBriefWindow({ ...timed, groups: timed.groups.slice(0, 2) })).toMatchObject({ label: '积分', percent: 27 });
+  });
+});
+
+describe('剩余口径', () => {
+  const w = (key: string, percent: number, resetsAt: number | null): QuotaWindow => ({ key, label: key, percent, severity: 'normal', resetsAt });
+  it('remainingOf / remainTone：剩余 = 100 - 已用，≤20 warn，0 danger', () => {
+    expect(remainingOf(w('a', 6, null))).toBe(94);
+    expect(remainingOf(w('a', 120, null))).toBe(0);
+    expect(remainTone(94)).toBe('ok');
+    expect(remainTone(20)).toBe('warn');
+    expect(remainTone(0)).toBe('danger');
+  });
+  it('tightestWindow 取剩余最少的窗口，剩余相同取先重置的', () => {
+    expect(tightestWindow([])).toBeNull();
+    expect(tightestWindow([w('5h', 6, 100), w('7d', 82, 900)])?.key).toBe('7d');
+    expect(tightestWindow([w('a', 50, 900), w('b', 50, 100)])?.key).toBe('b');
   });
 });

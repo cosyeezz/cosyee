@@ -220,6 +220,8 @@ export interface AccountEntry {
   delegateDefault?: boolean;
   /** 用户在 Cosyee 里停用了：保持登录与刷新，但不出现在可选列表 */
   disabled?: boolean;
+  /** 是否在额度面板显示 */
+  showInQuota?: boolean;
   /** 订阅开始时间，毫秒（来自登录信息）。官方不提供到期日，前端据此按月推算并标明是推算；读不到为 null / 不带 */
   subscribedAt?: number | null;
   /** 登录凭据的失效时间，毫秒（到时需要重新登录）；读不到为 null / 不带 */
@@ -1077,6 +1079,8 @@ export interface AgyAccountEntry {
   delegateDefault?: boolean;
   /** 用户在 Cosyee 里停用了：保持登录与刷新，但不出现在可选列表 */
   disabled?: boolean;
+  /** 是否在额度面板显示 */
+  showInQuota?: boolean;
   /** 正在用该账号执行的委派任务数 */
   running: number;
   /** 登录的 Google 账号邮箱（优先读自令牌文件，探测结果可作补充，不落盘）；读不到为 null。没起备注名时用它当标题 */
@@ -1176,6 +1180,8 @@ export interface PiAccountEntry {
   delegateDefault?: boolean;
   /** 用户在 Cosyee 里停用了：保持登录与刷新，但不出现在可选列表 */
   disabled?: boolean;
+  /** 是否在额度面板显示 */
+  showInQuota?: boolean;
   /** 正在用该账号执行的委派任务数 */
   running: number;
   /** 登录的邮箱（能从令牌里读到才有）；读不到为 null */
@@ -1240,6 +1246,8 @@ export interface CodexAccountEntry {
   delegateDefault?: boolean;
   /** 用户在 Cosyee 里停用了：保持登录与刷新，但不出现在可选列表 */
   disabled?: boolean;
+  /** 是否在额度面板显示 */
+  showInQuota?: boolean;
   /** 正在用该账号执行的委派任务数 */
   running: number;
   /** 登录的邮箱；还没读到为 null。没起备注名时用它当标题 */
@@ -1287,6 +1295,8 @@ export interface CodeBuddyAccountEntry {
   delegateDefault?: boolean;
   /** 用户在 Cosyee 里停用了：保持登录与刷新，但不出现在可选列表 */
   disabled?: boolean;
+  /** 是否在额度面板显示 */
+  showInQuota?: boolean;
   /** 正在用该账号执行的委派任务数 */
   running: number;
   /** 登录的 CodeBuddy 昵称；读不到为 null。没起备注名时用它当标题 */
@@ -1401,6 +1411,8 @@ export interface DshAccountEntry {
   delegateDefault?: boolean;
   /** 用户在 Cosyee 里停用了：保持登录与刷新，但不出现在可选列表 */
   disabled?: boolean;
+  /** 是否在额度面板显示 */
+  showInQuota?: boolean;
   /** 正在用该账号执行的委派任务数 */
   running: number;
   /** 开放平台账号的邮箱或打码手机号；API Key 账号为 null */

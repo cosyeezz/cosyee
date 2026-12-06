@@ -12,6 +12,7 @@ import type {
 } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { AccountManager } from '../sidebar/AccountManager';
+import { managerRowOf, menuItem, openRowMenu, rowAct } from '../sidebar/managerTestUtils';
 import {
   availableKinds,
   estimateHint,
@@ -301,14 +302,20 @@ describe('LedgerPanel', () => {
     );
     await flush();
 
-    expect(document.querySelector('[aria-label="查看「ClaudeUser」用量"]')).not.toBeNull();
-    expect(document.querySelector('[aria-label="查看「KiroUser」用量"]')).not.toBeNull();
-    expect(document.querySelector('[aria-label="查看「AgyUser」用量"]')).not.toBeNull();
-    const codexBtn = document.querySelector('[aria-label="查看「CodexUser」用量"]')!;
-    expect(codexBtn).not.toBeNull();
+    // 用量入口在每个账号行「⋯」菜单的「用量」项里（各服务商在左侧导航里切换）
+    const usageTitle = async (provider: string, name: string) => {
+      await openRowMenu(managerRowOf(provider, name)!);
+      const title = menuItem('用量')?.title;
+      act(() => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
+      await flush();
+      return title;
+    };
+    expect(await usageTitle('Claude 订阅', 'ClaudeUser')).toBe('查看「ClaudeUser」用量');
+    expect(await usageTitle('API', 'KiroUser')).toBe('查看「KiroUser」用量');
+    expect(await usageTitle('Antigravity', 'AgyUser')).toBe('查看「AgyUser」用量');
+    expect(await usageTitle('Codex', 'CodexUser')).toBe('查看「CodexUser」用量');
 
-    click(codexBtn);
-    await flush();
+    await rowAct(managerRowOf('Codex', 'CodexUser')!, '用量');
 
     expect(summarySpy).toHaveBeenCalledWith('7d');
     expect(document.querySelector('.cz-uov')).not.toBeNull();

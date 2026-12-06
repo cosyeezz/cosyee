@@ -587,6 +587,7 @@ export class CodeBuddyAccounts {
       if (cr) e.credits = cr;
     }
     for (const e of kept) if (this.deps.store.isAccountDisabled('codebuddy', e.id)) e.disabled = true;
+    for (const e of kept) e.showInQuota = this.deps.store.isShownInQuota('codebuddy', e.id);
     const defId = effectiveDefaultAccount(this.deps.store.state.delegateDefaultAccounts.codebuddy, kept);
     for (const e of kept) if (e.id === defId) e.delegateDefault = true;
     return {

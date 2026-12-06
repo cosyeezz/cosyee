@@ -1,0 +1,255 @@
+// 管理账号面板里的一行账号（两行布局）：名字 + 套餐 + 标签 / 额度条或说明 / 大号剩余 / 眼睛（在额度面板显示）/ 「⋯」菜单。
+// 点行展开详情（各窗口额度、到期、主机、备注…）；异常（登录失效 / 需要登录）时第二行只给一个主按钮；已停用整行变淡。
+// 行的数据由 AccountManager 按服务商整理成 RowModel，这里只负责展示和交互。
+import { useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
+import { Icon, type IconName } from '../icons/Icon';
+import { Badge } from '../kit/Badge';
+import { Button } from '../kit/Button';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '../kit/DropdownMenu';
+import { IconButton } from '../kit/IconButton';
+import { remainTone } from './AccountQuota';
+import { planChip } from './accountParts';
+import { useDismiss } from './useDismiss';
+
+/** ⋯ 菜单里的一项 */
+export interface RowAct {
+  key: string;
+  label: string;
+  icon?: IconName;
+  onSelect: () => void;
+  disabled?: boolean;
+  title?: string;
+  /** 菜单项后面的灰色小字（禁用原因等） */
+  hint?: string;
+  danger?: boolean;
+}
+export type RowMenuItem = RowAct | 'sep';
+
+/** 行右侧的大号额度：剩余百分比 / 金额 / 读取中 / 读取失败 / 没有额度数据 */
+export type RowSummary =
+  | { kind: 'pct'; left: number; reset?: string }
+  | { kind: 'money'; text: string; low?: boolean }
+  | { kind: 'loading' }
+  | { kind: 'fail' }
+  | { kind: 'none' };
+
+export interface RowBadge {
+  text: string;
+  tone?: 'danger' | 'delegate';
+  title?: string;
+}
+
+export interface RowModel {
+  /** 行的唯一 key（也是展开 / 改名 / 移除确认的标识） */
+  key: string;
+  title: string;
+  plan?: string | null;
+  /** 次要信息一行：备注名 · 主机 · 邮箱 · N 个委派执行中 */
+  sub?: string;
+  /** 没有额度条时第二行显示的说明（按量计费、无额度接口…） */
+  note?: string;
+  /** 第二行末尾的醒目提示（kiro.rs 代理异常等） */
+  flag?: { text: string; tone: 'warn' | 'danger' };
+  active: boolean;
+  disabled: boolean;
+  /** 不能直接使用（没登录 / 登录已失效）：第二行只留一个主按钮 */
+  problem?: { text: string; action?: { label: string; onClick: () => void } };
+  badges: RowBadge[];
+  summary: RowSummary;
+  /** 眼睛按钮：该账号有没有额度数据可以进额度面板 */
+  hasQuota: boolean;
+  /** 在额度面板显示（读 entry.showInQuota，undefined = 显示） */
+  shown: boolean;
+  onToggleQuota?: (next: boolean) => void;
+  /** 展开后的详情：说明行 + 各窗口额度 */
+  detail: ReactNode;
+  menu: RowMenuItem[];
+  /** 移除：确认问句 / 补充说明 / 不能移除的原因 / 执行 */
+  remove: { confirmText: string; note: string; block: string | null; onConfirm: () => void };
+  /** 正在改名 / 改类型：替换名字那一块 */
+  editing?: ReactNode;
+  /** 类型标签（API 分组用） */
+  tag?: string | null;
+}
+
+export const NO_QUOTA_TITLE = '这个账号没有额度数据，不能在额度面板显示';
+
+function Big({ s }: { s: RowSummary }) {
+  if (s.kind === 'pct') {
+    return <span className="cz-am-pct" data-tone={remainTone(s.left)} title={`剩余 ${s.left}%`}>{s.left}<small>%</small></span>;
+  }
+  if (s.kind === 'money') return <span className="cz-am-pct is-money" data-tone={s.low ? 'danger' : 'ok'}>{s.text}</span>;
+  if (s.kind === 'loading') return <span className="cz-am-pct is-loading" aria-hidden="true"><span className="cz-am-skel" /></span>;
+  return <span className="cz-am-pct is-fail" title={s.kind === 'fail' ? '额度读取失败' : '没有额度数据'}>—</span>;
+}
+
+function Meter({ s }: { s: RowSummary }) {
+  if (s.kind === 'pct') {
+    return (
+      <span className="cz-am-bar" data-tone={remainTone(s.left)} role="progressbar" aria-label="剩余额度" aria-valuenow={s.left} aria-valuemin={0} aria-valuemax={100}>
+        <span className="cz-am-bar__fill" style={{ '--cz-am-w': `${s.left}%` } as CSSProperties} />
+      </span>
+    );
+  }
+  if (s.kind === 'money') return <span className="cz-am-bar" data-tone={s.low ? 'danger' : 'ok'}><span className="cz-am-bar__fill" style={{ '--cz-am-w': '100%' } as CSSProperties} /></span>;
+  if (s.kind === 'loading') return <span className="cz-am-bar is-loading" data-testid="quota-skeleton" />;
+  return null;
+}
+
+/** 移除确认：在行内展开（菜单项没有可锚定的按钮），Esc / 点外面 / 取消都收起，不关外层面板 */
+function RemoveConfirm({ model, onCancel }: { model: RowModel; onCancel: () => void }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useDismiss(true, ref, onCancel);
+  return (
+    <div ref={ref} className="cz-am-confirm" role="dialog" aria-label={model.remove.confirmText}>
+      <div className="cz-am-confirm__text">{model.remove.confirmText}</div>
+      <div className="cz-am-confirm__note">{model.remove.note}</div>
+      <div className="cz-am-confirm__btns">
+        <button type="button" className="cz-sidebar__confirm-btn" autoFocus onClick={onCancel}>取消</button>
+        <button
+          type="button"
+          className="cz-sidebar__confirm-btn cz-sidebar__confirm-btn--danger"
+          onClick={() => {
+            onCancel();
+            model.remove.onConfirm();
+          }}
+        >
+          移除
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** 「⋯」菜单：收纳该账号全部操作。菜单挂在 body 上，自己登记成一层 useDismiss，点菜单项 / Esc 不会误关外层面板 */
+function RowMenu({ title, items }: { title: string; items: RowMenuItem[] }) {
+  const [open, setOpen] = useState(false);
+  const contentRef = useRef<HTMLDivElement>(null);
+  useDismiss(open, contentRef, () => setOpen(false));
+  // 去掉首尾 / 连续的分隔线
+  const list = items.filter((it, i) => it !== 'sep' || (i > 0 && items[i - 1] !== 'sep' && i < items.length - 1));
+  return (
+    <DropdownMenu open={open} onOpenChange={setOpen}>
+      <DropdownMenuTrigger asChild>
+        <IconButton
+          className={`cz-am-more${open ? ' is-on' : ''}`}
+          aria-label={`「${title}」更多操作`}
+          title="更多操作"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <Icon name="more" size={15} />
+        </IconButton>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent ref={contentRef} align="end" className="cz-am-menu" aria-label={`「${title}」的操作`}>
+        {list.map((it, i) => it === 'sep' ? (
+          <DropdownMenuSeparator key={`sep${i}`} />
+        ) : (
+          <DropdownMenuItem
+            key={it.key}
+            className={it.danger ? 'is-danger' : undefined}
+            disabled={it.disabled}
+            title={it.title}
+            onSelect={() => it.onSelect()}
+          >
+            {it.icon && <Icon name={it.icon} size={13} />}
+            <span className="ui-menu__label">{it.label}</span>
+            {it.hint && <span className="cz-am-menu__hint">{it.hint}</span>}
+          </DropdownMenuItem>
+        ))}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+export function AccountRow({ model: m, open, onToggle, removing, onCancelRemove }: {
+  model: RowModel;
+  open: boolean;
+  onToggle: () => void;
+  removing: boolean;
+  onCancelRemove: () => void;
+}) {
+  const eyeOn = m.shown && m.hasQuota;
+  const onHeadClick = (e: MouseEvent<HTMLDivElement>) => {
+    // 菜单 / 确认气泡是 portal 出去的，React 事件仍会冒泡到这里：只处理行自己范围内、不在按钮和输入框上的点击
+    if (!e.currentTarget.contains(e.target as Node)) return;
+    if ((e.target as HTMLElement).closest('button, input, a')) return;
+    onToggle();
+  };
+  const onHeadKey = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.target !== e.currentTarget) return;
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      onToggle();
+    }
+  };
+  const planText = planChip(m.plan);
+  return (
+    <div
+      className={`cz-am-row${open ? ' is-open' : ''}${m.disabled ? ' is-disabled' : ''}${m.active ? ' is-active' : ''}${m.problem ? ' is-off' : ''}`}
+      role="listitem"
+      data-row={m.key}
+    >
+      <div className="cz-am-row__head" tabIndex={0} aria-expanded={open} onClick={onHeadClick} onKeyDown={onHeadKey}>
+        {m.editing ?? (
+          <div className="cz-am-row__main">
+            <div className="cz-am-row__top">
+              <span className="cz-am-name" title={m.title}>{m.title}</span>
+              {planText && <span className="cz-am-plan" title={m.plan ?? undefined}>{planText}</span>}
+              {m.active && <Badge variant="accent">当前</Badge>}
+              {m.tag && <Badge title="类型：用于账号分组和共享模型映射">{m.tag}</Badge>}
+              {m.badges.filter((b) => !m.disabled || b.tone === 'danger').map((b) => (
+                <Badge key={b.text} variant={b.tone === 'delegate' ? 'accent' : b.tone === 'danger' ? 'danger' : 'neutral'} data-tone={b.tone} title={b.title}>{b.text}</Badge>
+              ))}
+              {m.disabled && <Badge data-off="">已停用</Badge>}
+              <span className="cz-am-reset">{m.summary.kind === 'pct' ? m.summary.reset ?? '' : ''}</span>
+            </div>
+            {m.problem ? (
+              <div className="cz-am-problem">
+                <span><i />{m.problem.text}</span>
+                {m.problem.action && (
+                  <Button size="sm" className="cz-am-fix" onClick={m.problem.action.onClick}>{m.problem.action.label}</Button>
+                )}
+              </div>
+            ) : (
+              <div className="cz-am-row__line2">
+                <Meter s={m.summary} />
+                {(m.sub || m.note || m.flag) && (
+                  <span className="cz-am-sub" title={m.sub ?? m.note}>
+                    {m.sub || (m.summary.kind === 'pct' || m.summary.kind === 'money' ? '' : m.note) || ''}
+                    {m.flag && <span className={`cz-am-flag is-${m.flag.tone}`} role="status">{m.flag.text}</span>}
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+        {!m.editing && !m.problem && <Big s={m.summary} />}
+        <span className="cz-am-actions">
+          <IconButton
+            className={`cz-am-eye${eyeOn ? ' is-on' : ''}`}
+            aria-pressed={eyeOn}
+            aria-label="在额度面板显示"
+            disabled={!m.hasQuota}
+            title={!m.hasQuota ? NO_QUOTA_TITLE : eyeOn ? '在额度面板显示中，点击隐藏' : '点击在额度面板显示'}
+            onClick={(e) => {
+              e.stopPropagation();
+              m.onToggleQuota?.(!m.shown);
+            }}
+          >
+            <Icon name={eyeOn ? 'eye' : 'eye-off'} size={16} />
+          </IconButton>
+          <RowMenu title={m.title} items={m.menu} />
+        </span>
+      </div>
+      {removing && <RemoveConfirm model={m} onCancel={onCancelRemove} />}
+      {open && !m.editing && (
+        <div className="cz-am-detail">
+          {/* 行上是剩余，详情沿用各家额度组件显示已用，标一下口径免得对不上 */}
+          {m.summary.kind === 'pct' && m.detail && <div className="cz-am-detail__cap">以下为各窗口已用</div>}
+          {m.detail}
+        </div>
+      )}
+    </div>
+  );
+}
+

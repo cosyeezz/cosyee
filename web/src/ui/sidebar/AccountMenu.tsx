@@ -26,13 +26,12 @@ import { PiAccountDialog } from './PiAccountDialog';
 import { KiroAccountDialog } from './KiroAccountDialog';
 import { ModelMapDialog, type ModelMapDialogProps } from './ModelMapDialog';
 import { AccountManager, type AddDialogKind } from './AccountManager';
+import type { KiroBalanceState, QuotaState } from './AccountQuota';
 import {
-  agyWindows, claudeWindows, codebuddyWindows, creditBriefWindow, codexWindows, DshBalanceBrief, kiroWindow, nearestWindow, QuotaBrief, type KiroBalanceState, type QuotaState,
-} from './AccountQuota';
-import {
-  ActiveMark, agyTitle, Avatar, claudeKind, claudeUsable, isApiAccess, codebuddyTitle, codexPlan, codexTitle, dshTitle, entryTitle, piPlan, piTitle, IssueChip, kiroIssue, loginPending, msg, PlanChip, planChip, type ClaudeKind,
+  agyTitle, Avatar, claudeKind, claudeUsable, codebuddyTitle, codexPlan, codexTitle, dshTitle, entryTitle, piPlan, piTitle, loginPending, msg, type ClaudeKind,
 } from './accountParts';
-import { ThemeSwitch } from './ThemeSwitch';
+import { QuotaBoard, QuotaBoardFoot } from './QuotaBoard';
+import { boardUpdatedAt, buildBoard } from './quotaBoardData';
 import { useDismiss } from './useDismiss';
 
 export {
@@ -74,62 +73,6 @@ function consumeAddKiroParam(): boolean {
   return true;
 }
 
-const MAIN_GROUPS: { kind: ClaudeKind; title: string; tip: string }[] = [
-  { kind: 'claude', title: 'Claude 订阅', tip: 'claude.ai 订阅账号' },
-  { kind: 'api', title: 'API', tip: 'API 接入账号：API Key、Kiro、CodeBuddy 主账号' },
-];
-
-/** 弹层里的一个账号（只读）：名字、套餐，右端是新会话默认账号勾和问题标签，下面一条最近额度。
- *  同组的行共用一套列（CSS subgrid）：套餐标签排成一列，问题标签靠右、和下面的百分比右对齐 */
-function PickRow({
-  title, plan, tag, issue, active, quota, card,
-}: {
-  title: string;
-  plan?: string | null;
-  /** API 接入账号的类型标签 */
-  tag?: string | null;
-  /** 红色问题标签（Kiro 额度用完 / 已停用） */
-  issue?: string | null;
-  active: boolean;
-  quota: ReactNode;
-  /** 悬浮详情卡的事件绑定 */
-  card: ReturnType<ReturnType<typeof useAccountCard>['bind']>;
-}) {
-  const state = active ? <ActiveMark /> : null;
-  return (
-    <div className={`cz-acct-pick cz-acct-pick--readonly${active ? ' is-active' : ''}`} aria-current={active ? 'true' : undefined} {...card}>
-      <span className="cz-acct-pick__name"><b>{title}</b></span>
-      <PlanChip plan={plan} tip={false} />
-      {tag && <span className="cz-sidebar__acct-tag" title="类型">{tag}</span>}
-      {(state || issue) && (
-        <span className="cz-acct-pick__end">
-          {state}
-          <IssueChip text={issue} />
-        </span>
-      )}
-      {quota}
-    </div>
-  );
-}
-
-/** 弹层里的只读账号行（Antigravity）：展示名字、套餐、最近额度与悬浮详情卡，点击不触发任何操作 */
-function DisplayRow({
-  title, plan, quota, card,
-}: {
-  title: string;
-  plan?: string | null;
-  quota: ReactNode;
-  card: ReturnType<ReturnType<typeof useAccountCard>['bind']>;
-}) {
-  return (
-    <div className="cz-acct-pick cz-acct-pick--readonly" {...card}>
-      <span className="cz-acct-pick__name"><b>{title}</b></span>
-      <PlanChip plan={plan} tip={false} />
-      {quota}
-    </div>
-  );
-}
-
 export function AccountMenu({ account, version = 0, remote = false, initialOpen = false }: AccountMenuProps) {
   const [open, setOpen] = useState(initialOpen);
   /** 管理账号面板 */
@@ -153,6 +96,10 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
   const [modelMap, setModelMap] = useState<ModelMapDialogProps['account'] | null>(null);
   /** 弹层或管理面板开着时每分钟推进一次，驱动额度重置倒计时与到期提示刷新 */
   const [now, setNow] = useState(() => Date.now());
+  /** 额度看板「刷新」次数：让 Claude / Kiro 额度按新一轮重新查 */
+  const [refreshTick, setRefreshTick] = useState(0);
+  /** 最近一次强制查额度的时间（打开 / 刷新），看板标题栏「N 分钟前更新」用 */
+  const [fetchedAt, setFetchedAt] = useState<number | null>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const aliveRef = useRef(true);
@@ -179,7 +126,7 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
 
   const loadClaude = useCallback(() => {
     const seq = ++claudeSeq.current;
-    api.accounts().then(
+    return api.accounts().then(
       (res) => {
         if (!aliveRef.current || seq !== claudeSeq.current) return;
         if (res && Array.isArray(res.list)) {
@@ -199,7 +146,7 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
   // 查到的新值通过 *.changed → version 再读一次（不带 refresh，避免循环）
   const loadAgy = useCallback((refresh = false) => {
     const seq = ++agySeq.current;
-    api.agyAccounts(refresh).then(
+    return api.agyAccounts(refresh).then(
       (res) => {
         if (!aliveRef.current || seq !== agySeq.current) return;
         if (res && typeof res.installed === 'boolean' && Array.isArray(res.list)) {
@@ -216,7 +163,7 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
   }, []);
   const loadCodex = useCallback((refresh = false) => {
     const seq = ++codexSeq.current;
-    api.codexAccounts(refresh).then(
+    return api.codexAccounts(refresh).then(
       (res) => {
         if (!aliveRef.current || seq !== codexSeq.current) return;
         if (res && typeof res.installed === 'boolean' && Array.isArray(res.list)) {
@@ -234,7 +181,7 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
   const loadCodeBuddy = useCallback((refresh = false) => {
     const seq = ++codebuddySeq.current;
     // refresh：昵称 / 账号类型过期的账号后台重新探测，结果通过 codebuddy.changed → version 再读一次
-    api.codebuddyAccounts(refresh).then(
+    return api.codebuddyAccounts(refresh).then(
       (res) => {
         if (!aliveRef.current || seq !== codebuddySeq.current) return;
         if (res && typeof res.installed === 'boolean' && Array.isArray(res.list)) {
@@ -251,7 +198,7 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
   }, []);
   const loadDsh = useCallback((refresh = false) => {
     const seq = ++dshSeq.current;
-    api.dshAccounts(refresh).then(
+    return api.dshAccounts(refresh).then(
       (res) => {
         if (!aliveRef.current || seq !== dshSeq.current) return;
         if (res && typeof res.installed === 'boolean' && Array.isArray(res.list)) {
@@ -268,7 +215,7 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
   }, []);
   const loadPi = useCallback(() => {
     const seq = ++piSeq.current;
-    api.piAccounts().then(
+    return api.piAccounts().then(
       (res) => {
         if (!aliveRef.current || seq !== piSeq.current) return;
         if (res && typeof res.installed === 'boolean' && Array.isArray(res.list)) {
@@ -283,14 +230,15 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
       },
     );
   }, []);
-  const load = useCallback((refresh = false) => {
-    loadClaude();
-    loadAgy(refresh);
-    loadCodex(refresh);
-    loadCodeBuddy(refresh);
-    loadDsh(refresh);
-    loadPi();
-  }, [loadClaude, loadAgy, loadCodex, loadCodeBuddy, loadDsh, loadPi]);
+  /** 各家列表都读回来（成功或失败）后 resolve，刷新按钮靠它停转 */
+  const load = useCallback((refresh = false) => Promise.allSettled([
+    loadClaude(),
+    loadAgy(refresh),
+    loadCodex(refresh),
+    loadCodeBuddy(refresh),
+    loadDsh(refresh),
+    loadPi(),
+  ]), [loadClaude, loadAgy, loadCodex, loadCodeBuddy, loadDsh, loadPi]);
 
   // 打开（弹层或管理面板，从弹层切到管理面板不算重新打开）：强制查一次额度；开着时 version 变化：只重读
   const wasShown = useRef(false);
@@ -299,6 +247,7 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
   useEffect(() => {
     if (shown && !wasShown.current) {
       openSeq.current++;
+      setFetchedAt(Date.now());
       load(true);
     }
     wasShown.current = shown;
@@ -349,7 +298,7 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
         () => aliveRef.current && setQuotas((q) => ({ ...q, [id]: q[id]?.status === 'ok' ? q[id]! : { status: 'fail' } })),
       );
     }
-  }, [shown, quotaIds]);
+  }, [shown, quotaIds, refreshTick]);
 
   /** 每个已登录 Kiro 账号的额度 */
   const [kiroBalances, setKiroBalances] = useState<Record<string, KiroBalanceState>>({});
@@ -376,7 +325,7 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
         () => aliveRef.current && setKiroBalances(keepOrFail),
       );
     }
-  }, [shown, kiroBalanceIds]);
+  }, [shown, kiroBalanceIds, refreshTick]);
 
   const doSwitchAgy = async (id: string) => {
     setError(null);
@@ -797,43 +746,54 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
     }
   };
 
+  /** 管理账号里的眼睛按钮：是否在额度面板显示；改完重读该服务商列表，弹层立即跟着变 */
+  const toggleQuota = async (family: AccountFamily, id: string, shown: boolean) => {
+    setError(null);
+    try {
+      await api.setShownInQuota(family, id, shown);
+      if (!aliveRef.current) return;
+      if (family === 'claude') loadClaude();
+      else if (family === 'agy') loadAgy();
+      else if (family === 'codex') loadCodex();
+      else if (family === 'codebuddy') loadCodeBuddy();
+      else if (family === 'dsh') loadDsh();
+      else if (family === 'pi') loadPi();
+    } catch (e) {
+      if (aliveRef.current) setError(msg(e));
+    }
+  };
+
   const errorBar = error && <div className="cz-sidebar__acct-note cz-sidebar__acct-note--error">{error}</div>;
   const notice = errorBar;
 
-  /** 弹层里的 Claude 类账号：最近额度一行 */
-  const claudeBrief = (a: AccountEntry, kind: ClaudeKind) => {
-    if (kind === 'claude') {
-      const q = quotas[a.id];
-      if (!q || q.status === 'loading') return <QuotaBrief win={null} loading />;
-      return q.status === 'ok' ? <QuotaBrief win={nearestWindow(claudeWindows(q.info))} now={now} /> : null;
-    }
-    if (kind === 'kiro') {
-      const b = kiroBalances[a.id];
-      if (!b || b.status === 'loading') return <QuotaBrief win={null} loading />;
-      return b.status === 'ok' ? <QuotaBrief win={kiroWindow(b.info)} now={now} /> : null;
-    }
-    return null;
-  };
-
   const apiTagOptions = [...new Set(['wb', 'kiro', ...list.map((x) => x.apiTag).filter((t): t is string => !!t)])];
 
-  const mainGroupRows = MAIN_GROUPS.map((g) => ({
-    g,
-    rows: list
-      .filter((a) => (g.kind === 'api' ? isApiAccess(a) : claudeKind(a) === g.kind) && claudeUsable(a, now) && !a.disabled)
-      .map((a) => (
-        <PickRow
-          key={a.id}
-          title={entryTitle(a)}
-          plan={claudeKind(a) === 'kiro' && planChip(a.plan)?.toLowerCase() === 'kiro' ? null : a.plan}
-          tag={a.apiTag}
-          issue={kiroIssue(a)}
-          active={a.active}
-          quota={claudeBrief(a, claudeKind(a))}
-          card={card.bind(`c:${a.id}`)}
-        />
-      )),
-  })).filter((x) => x.rows.length > 0);
+  /** 额度看板：只收「在额度面板显示」的账号，按服务商分组 */
+  const board = buildBoard({
+    claude: list, quotas, kiroBalances, now,
+    agy: agyData?.installed ? agyList : null,
+    codex: codexData?.installed ? codexList : null,
+    codebuddy: codebuddyData?.installed ? codebuddyList : null,
+    dsh: dshData?.installed ? dshList : null,
+  });
+  const hasAnyAccount = list.length + agyList.length + codexList.length + codebuddyList.length + dshList.length + piList.length > 0;
+  const openManage = () => {
+    close();
+    setManage(true);
+  };
+  /** 刷新：各家重新强制查一次（Claude / Kiro 额度按「本次打开」去重，所以开一轮新的） */
+  const [refreshing, setRefreshing] = useState(false);
+  const refreshBoard = () => {
+    if (refreshing) return;
+    openSeq.current++;
+    setRefreshTick((t) => t + 1);
+    setFetchedAt(Date.now());
+    setRefreshing(true);
+    // 至少转一圈半：缓存命中时请求几十毫秒就回来，只闪一下看不出刷新过
+    void Promise.all([load(true), new Promise((r) => window.setTimeout(r, 600))]).finally(() => {
+      if (aliveRef.current) setRefreshing(false);
+    });
+  };
 
   const usableAgy = agyData?.installed ? agyList.filter((a) => a.loggedIn === true && !a.disabled) : [];
   const usableCodex = codexData?.installed ? codexList.filter((a) => a.loggedIn === true && !a.disabled) : [];
@@ -894,161 +854,30 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
           {...leavingProps(leaving)}
           style={{ '--pop-origin': 'bottom left', '--pop-dy': '4px' } as CSSProperties}
         >
-          <div className="cz-sidebar__menu-list">
-            {data === null && !error && <div className="cz-acct-pick-empty">正在读取…</div>}
-            {data !== null && mainGroupRows.length === 0 && (
-              <div className="cz-acct-pick-empty cz-acct-pick-empty--action">
-                <span>没有可用的账号，可在「管理账号」中登录</span>
-                <button
-                  type="button"
-                  className="cz-acct-empty-btn"
-                  onClick={() => {
-                    close();
-                    setManage(true);
-                  }}
-                >
-                  添加账号
-                </button>
-              </div>
-            )}
-            {mainGroupRows.map(({ g, rows }) => (
-              <div key={g.kind} className="cz-acct-pick-sec" role="group" aria-label={g.title}>
-                <div className="cz-acct-pick-grp" title={g.tip}><BrandIcon kind={g.kind} size={13} />{g.title}</div>
-                {rows}
-              </div>
-            ))}
-            {usableAgy.length > 0 && (
-              <>
-                <div className="cz-sidebar__menu-sep" />
-                <div className="cz-acct-pick-sec cz-acct-pick-sec--readonly" role="group" aria-label="Antigravity">
-                  <div className="cz-acct-pick-grp" title="子代理委派账号可在右侧子代理面板中配置">
-                    <BrandIcon kind="agy" size={13} />
-                    <span>Antigravity</span>
-                    <span className="cz-acct-pick-grp__tag">仅展示</span>
-                  </div>
-                  {usableAgy.map((a) => {
-                    const win = a.quota && (a.quota.groups ?? []).length > 0 ? nearestWindow(agyWindows(a.quota)) : null;
-                    return (
-                      <DisplayRow
-                        key={a.id}
-                        title={agyTitle(a)}
-                        plan={a.plan}
-                        quota={win ? <QuotaBrief win={win} now={now} /> : null}
-                        card={card.bind(`g:${a.id}`)}
-                      />
-                    );
-                  })}
+          <QuotaBoard
+            groups={board}
+            loading={data === null && !error}
+            updatedAt={boardUpdatedAt({ agy: agyData?.installed ? agyList : null, codebuddy: codebuddyData?.installed ? codebuddyList : null, dsh: dshData?.installed ? dshList : null, fetchedAt })}
+            now={now}
+            refreshing={refreshing}
+            onRefresh={refreshBoard}
+            card={card.bind}
+            notice={!manage && notice}
+            empty={
+              hasAnyAccount ? (
+                <div className="cz-qb-empty">
+                  <span className="cz-qb-empty__title">还没有选择要显示的账号</span>
+                  <span className="cz-qb-empty__desc">在管理账号里打开「在额度面板显示」</span>
                 </div>
-              </>
-            )}
-            {usableCodex.length > 0 && (
-              <>
-                <div className="cz-sidebar__menu-sep" />
-                <div className="cz-acct-pick-sec cz-acct-pick-sec--readonly" role="group" aria-label="Codex">
-                  <div className="cz-acct-pick-grp" title="子代理委派账号可在右侧子代理面板中配置">
-                    <BrandIcon kind="codex" size={13} />
-                    <span>Codex</span>
-                    <span className="cz-acct-pick-grp__tag">仅展示</span>
-                  </div>
-                  {usableCodex.map((a) => {
-                    const win = a.authMode !== 'apiKey' && a.quota ? nearestWindow(codexWindows(a.quota)) : null;
-                    return (
-                      <DisplayRow
-                        key={a.id}
-                        title={codexTitle(a)}
-                        plan={codexPlan(a)}
-                        quota={win ? <QuotaBrief win={win} now={now} /> : null}
-                        card={card.bind(`x:${a.id}`)}
-                      />
-                    );
-                  })}
+              ) : (
+                <div className="cz-acct-pick-empty cz-acct-pick-empty--action">
+                  <span>没有可用的账号，可在「管理账号」中登录</span>
+                  <button type="button" className="cz-acct-empty-btn" onClick={openManage}>添加账号</button>
                 </div>
-              </>
-            )}
-            {usableCodeBuddy.length > 0 && (
-              <>
-                <div className="cz-sidebar__menu-sep" />
-                <div className="cz-acct-pick-sec cz-acct-pick-sec--readonly" role="group" aria-label="CodeBuddy">
-                  <div className="cz-acct-pick-grp" title="子代理委派账号可在右侧子代理面板中配置">
-                    <BrandIcon kind="codebuddy" size={13} />
-                    <span>CodeBuddy</span>
-                    <span className="cz-acct-pick-grp__tag">仅展示</span>
-                  </div>
-                  {usableCodeBuddy.map((a) => {
-                    const win = creditBriefWindow(a.credits) ?? nearestWindow(codebuddyWindows(a.quota ?? [], now));
-                    return (
-                      <DisplayRow
-                        key={a.id}
-                        title={codebuddyTitle(a)}
-                        plan={a.plan}
-                        quota={win ? <QuotaBrief win={win} now={now} /> : null}
-                        card={card.bind(`b:${a.id}`)}
-                      />
-                    );
-                  })}
-                </div>
-              </>
-            )}
-            {usableDsh.length > 0 && (
-              <>
-                <div className="cz-sidebar__menu-sep" />
-                <div className="cz-acct-pick-sec cz-acct-pick-sec--readonly" role="group" aria-label="DeepSeek">
-                  <div className="cz-acct-pick-grp" title="子代理委派账号可在右侧子代理面板中配置">
-                    <BrandIcon kind="dsh" size={13} />
-                    <span>DeepSeek</span>
-                    <span className="cz-acct-pick-grp__tag">仅展示</span>
-                  </div>
-                  {usableDsh.map((a) => (
-                    <DisplayRow
-                      key={a.id}
-                      title={dshTitle(a)}
-                      plan={a.authMode === 'apiKey' ? 'API' : null}
-                      quota={<DshBalanceBrief a={a} />}
-                      card={card.bind(`d:${a.id}`)}
-                    />
-                  ))}
-                </div>
-              </>
-            )}
-            {usablePi.length > 0 && (
-              <>
-                <div className="cz-sidebar__menu-sep" />
-                <div className="cz-acct-pick-sec cz-acct-pick-sec--readonly" role="group" aria-label="Pi">
-                  <div className="cz-acct-pick-grp" title="子代理委派账号可在右侧子代理面板中配置">
-                    <BrandIcon kind="pi" size={13} />
-                    <span>Pi</span>
-                    <span className="cz-acct-pick-grp__tag">仅展示</span>
-                  </div>
-                  {usablePi.map((a) => (
-                    <DisplayRow
-                      key={a.id}
-                      title={piTitle(a)}
-                      plan={piPlan(a)}
-                      quota={null}
-                      card={card.bind(`p:${a.id}`)}
-                    />
-                  ))}
-                </div>
-              </>
-            )}
-          </div>
-
-          {!manage && notice}
-
-          <div className="cz-sidebar__menu-sep" />
-          <button
-            type="button"
-            className="cz-comp-entry cz-acct-manage"
-            onClick={() => {
-              close();
-              setManage(true);
-            }}
-          >
-            <span className="cz-sidebar__menu-icon"><Icon name="users" size={15} /></span>
-            <span className="cz-sidebar__menu-name">管理账号</span>
-            <Icon name="chevron-right" size={13} />
-          </button>
-          <ThemeSwitch />
+              )
+            }
+            footer={<QuotaBoardFoot onClick={openManage} />}
+          />
         </div>
       )}
 
@@ -1076,6 +905,7 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
             setManage(false);
             setError(null);
           }}
+          onToggleQuota={toggleQuota}
           onAdd={add}
           onRelogin={relogin}
           onEditApi={editApi}

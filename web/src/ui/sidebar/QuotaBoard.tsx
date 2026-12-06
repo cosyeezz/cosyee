@@ -1,0 +1,131 @@
+// 账号弹层的只读额度看板（方向 B「大数字」）：标题栏「额度 · N 分钟前更新 · 刷新」→ 按服务商分组 → 每个账号两行。
+// 第一行：名字 + 套餐（没有不显示）……右端异常标签；第二行细条 + 重置倒计时（最紧张窗口≠组默认时前置小标签）——
+// 倒计时放第二行是为了把第一行整行让给名字，侧栏弹层只有 ~300px 宽；
+// 右侧大号剩余百分比跨两行（DeepSeek 显示金额）。悬停仍弹出账号详情卡。数据整理在 quotaBoardData.ts。
+import type { CSSProperties, PointerEvent, ReactNode } from 'react';
+import { BrandIcon } from '../icons/BrandIcon';
+import { Icon } from '../icons/Icon';
+import { IconButton } from '../kit/IconButton';
+import { remainTone } from './AccountQuota';
+import { formatAbsoluteTime, formatRelativeTime } from './formatTime';
+import { ActiveMark, planChip } from './accountParts';
+import type { BoardGroup, BoardRow } from './quotaBoardData';
+
+type CardBind = (key: string) => Record<string, unknown>;
+
+/** 悬停聚光：把指针位置写进 CSS 变量 */
+const spot = (e: PointerEvent<HTMLElement>) => {
+  const r = e.currentTarget.getBoundingClientRect();
+  e.currentTarget.style.setProperty('--qb-x', `${e.clientX - r.left}px`);
+  e.currentTarget.style.setProperty('--qb-y', `${e.clientY - r.top}px`);
+};
+
+function Bar({ row }: { row: BoardRow }) {
+  if (row.money) return <span className="cz-qb-bar" data-tone={row.low ? 'danger' : 'ok'} data-money=""><span className="cz-qb-bar__fill" style={{ '--qb-w': '100%' } as CSSProperties} /></span>;
+  if (row.left === null) return <span className={`cz-qb-bar${row.fail ? '' : ' is-loading'}`} data-testid={row.fail ? undefined : 'quota-skeleton'} />;
+  return (
+    <span className="cz-qb-bar" data-tone={remainTone(row.left)} role="progressbar" aria-label={`${row.name} 剩余`} aria-valuenow={row.left} aria-valuemin={0} aria-valuemax={100}>
+      <span className="cz-qb-bar__fill" style={{ '--qb-w': `${row.left}%` } as CSSProperties} />
+    </span>
+  );
+}
+
+function Big({ row }: { row: BoardRow }) {
+  if (row.money) return <span className="cz-qb-pct is-money" data-tone={row.low ? 'danger' : 'ok'}>{row.money}</span>;
+  if (row.fail) return <span className="cz-qb-pct is-fail" title="额度读取失败">—</span>;
+  if (row.left === null) return <span className="cz-qb-pct is-loading"><span className="cz-qb-skel" /></span>;
+  return (
+    <span className="cz-qb-pct" data-tone={remainTone(row.left)} title={`剩余 ${row.left}%`}>
+      {row.left}<small>%</small>
+    </span>
+  );
+}
+
+function Row({ row, card }: { row: BoardRow; card: CardBind }) {
+  const issue = row.issue ?? (row.fail && row.left === null ? '查询失败' : null);
+  return (
+    <div className={`cz-qb-row${row.active ? ' is-active' : ''}`} tabIndex={0} onPointerMove={spot} data-account={row.key} {...card(row.key)}>
+      <div className="cz-qb-row__main">
+        <div className="cz-qb-row__top">
+          <span className="cz-qb-name" title={row.name}>{row.name}</span>
+          {row.plan && planChip(row.plan) && <span className="cz-qb-plan" title={row.plan}>{planChip(row.plan)}</span>}
+          {row.active && <span className="cz-qb-active" title="新会话默认账号"><ActiveMark /></span>}
+          {issue && <span className={`cz-qb-issue${row.issue ? '' : ' is-muted'}`}>{row.issue && <i />}{issue}</span>}
+        </div>
+        <div className="cz-qb-row__meter">
+          <Bar row={row} />
+          {(row.reset || row.win) && (
+            <span className="cz-qb-reset">
+              {row.win && <span className="cz-qb-win">{row.win}</span>}
+              {row.reset}
+            </span>
+          )}
+        </div>
+      </div>
+      <Big row={row} />
+    </div>
+  );
+}
+
+export function QuotaBoard({
+  groups, loading, updatedAt, now, refreshing, onRefresh, card, empty, notice, footer,
+}: {
+  groups: BoardGroup[];
+  /** 账号列表还没读回来 */
+  loading: boolean;
+  updatedAt: number | null;
+  now: number;
+  refreshing?: boolean;
+  onRefresh: () => void;
+  card: CardBind;
+  /** 没有任何可显示账号时的内容（还没登录任何账号 / 没勾选） */
+  empty: ReactNode;
+  notice?: ReactNode;
+  footer: ReactNode;
+}) {
+  const ago = updatedAt ? formatRelativeTime(updatedAt, now) : null;
+  return (
+    <div className="cz-qb">
+      <header className="cz-qb-head">
+        <span className="cz-qb-head__title">额度</span>
+        <span className="cz-qb-head__time" title={updatedAt ? `更新于 ${formatAbsoluteTime(updatedAt)}` : undefined}>
+          {ago ? (ago === '刚刚' ? '刚刚更新' : `${ago}更新`) : ''}
+        </span>
+        <IconButton size="sm" className={`cz-qb-refresh${refreshing ? ' is-spinning' : ''}`} aria-label="刷新额度" title="刷新额度" onClick={onRefresh}>
+          <Icon name="refresh" size={14} />
+        </IconButton>
+      </header>
+      {loading ? (
+        <div className="cz-acct-pick-empty">正在读取…</div>
+      ) : groups.length === 0 ? (
+        empty
+      ) : (
+        <div className="cz-qb-list">
+          {groups.map((g) => (
+            <section key={g.kind} className="cz-qb-grp" role="group" aria-label={g.title}>
+              <div className="cz-qb-grp__label">
+                <BrandIcon kind={g.kind} size={13} />
+                <span>{g.title}</span>
+                <span className="cz-qb-grp__unit">{g.unit}</span>
+              </div>
+              {g.rows.map((r) => <Row key={r.key} row={r} card={card} />)}
+            </section>
+          ))}
+        </div>
+      )}
+      {notice}
+      {footer}
+    </div>
+  );
+}
+
+/** 底部「管理账号 ›」 */
+export function QuotaBoardFoot({ onClick }: { onClick: () => void }) {
+  return (
+    <button type="button" className="cz-qb-foot cz-acct-manage" onPointerMove={spot} onClick={onClick}>
+      <Icon name="users" size={15} />
+      <span>管理账号</span>
+      <Icon name="chevron-right" size={14} />
+    </button>
+  );
+}

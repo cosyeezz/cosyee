@@ -8,7 +8,6 @@ import '../ui/layout/AppShell.css';
 import '../ui/sidebar/Sidebar.css';
 import './account-mock.css';
 import { Icon } from '../ui/icons/Icon';
-import { ThemeSwitch } from '../ui/sidebar/ThemeSwitch';
 import { avatarColor, avatarInitial } from '../ui/sidebar/avatar';
 import { planChip } from '../ui/sidebar/AccountMenu';
 import { codexWindows, nearestWindow } from '../ui/sidebar/AccountQuota';
@@ -102,7 +101,6 @@ function Switcher({ onManage }: { onManage: () => void }) {
         <span>管理账号</span>
         <Icon name="chevron-right" size={12} />
       </button>
-      <ThemeSwitch />
     </div>
   );
 }

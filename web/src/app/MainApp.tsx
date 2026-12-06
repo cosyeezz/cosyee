@@ -34,6 +34,7 @@ import { Sidebar } from '../ui/sidebar/Sidebar';
 import { excludePinned, samePath } from '../ui/sidebar/sidebarUtil';
 import { WorkspaceMenu } from '../ui/sidebar/WorkspaceMenu';
 import { SessionHeader } from '../ui/header/SessionHeader';
+import { ThemeButton } from '../ui/header/ThemeButton';
 import { useSessionAccount } from './useSessionAccount';
 import { draftModelAccount, draftPreselect, useDraftModelMemory } from './useDraftModelMemory';
 import { DraftAccountPicker } from '../ui/composer/DraftAccountPicker';
@@ -2856,6 +2857,7 @@ export function MainApp() {
               <Icon name="toolbox" size={18} />
               {!toolPlacement.checkin && checkinDot && <span className="cz-shell__dot" aria-hidden="true" />}
             </button>
+            <ThemeButton />
           </>
         ) : undefined}
         sidebar={

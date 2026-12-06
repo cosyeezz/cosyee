@@ -8,7 +8,7 @@ import type { CSSProperties, ReactNode } from 'react';
 import type { AgyQuota, CodeBuddyCredits, CodeBuddyQuotaObserved, CodexQuota, DshAccountEntry, DshQuota, DshWallet, KiroBalance, UsageInfo, UsageSeverity } from '@cosyee/shared';
 import { CODEBUDDY_CNY_PER_CREDIT } from '@cosyee/shared';
 import { formatCredits, formatCreditsDelta } from '../checkin/credits';
-import { limitShortTitle, resetBrief, resetShort } from '../usage/format';
+import { limitShortTitle, resetShort } from '../usage/format';
 import { formatAbsoluteTime, formatRelativeTime } from './formatTime';
 
 /** loading：还没有结果；ok：info 有数据；none：服务端没有额度信息；fail：读取失败 */
@@ -231,6 +231,24 @@ export function nearestWindow(ws: QuotaWindow[]): QuotaWindow | null {
   return best;
 }
 
+/** 剩余百分比（窗口里存的都是已用百分比） */
+export const remainingOf = (w: QuotaWindow): number => Math.max(0, Math.min(100, 100 - w.percent));
+
+/** 额度看板的颜色档：剩余 0 为 danger，≤20 为 warn */
+export type RemainTone = 'ok' | 'warn' | 'danger';
+export const remainTone = (left: number): RemainTone => (left <= 0 ? 'danger' : left <= 20 ? 'warn' : 'ok');
+
+/** 剩余最少的窗口（额度看板一行只看最紧张的那个）；剩余相同取先重置的 */
+export function tightestWindow(ws: QuotaWindow[]): QuotaWindow | null {
+  let best: QuotaWindow | null = null;
+  for (const w of ws) {
+    if (!best) best = w;
+    else if (w.percent > best.percent) best = w;
+    else if (w.percent === best.percent && (w.resetsAt ?? Infinity) < (best.resetsAt ?? Infinity)) best = w;
+  }
+  return best;
+}
+
 /** 读屏用的完整说明：「Claude · GPT 5h 63% · 1小时30分后重置」 */
 export function windowTip(w: QuotaWindow, now?: number): string {
   const r = resetShort(w.resetsAt, now);
@@ -250,21 +268,6 @@ function Bar({ percent, label, text }: { percent: number; label: string; text?: 
       aria-valuetext={text}
     >
       <span className="cz-acctq__fill" style={{ '--p': p / 100 } as CSSProperties} />
-    </span>
-  );
-}
-
-/** 弹层里的一行：窗口名 ━━━ 百分比；loading 时是一条细骨架 */
-export function QuotaBrief({ win, loading, now }: { win: QuotaWindow | null; loading?: boolean; now?: number }) {
-  if (loading) return <span className="cz-acctq-brief cz-acctq-brief--loading" aria-hidden="true" data-testid="quota-skeleton" />;
-  if (!win) return null;
-  const reset = resetBrief(win.resetsAt, now);
-  return (
-    <span className={`cz-acctq-brief cz-acctq__line is-${win.severity}`}>
-      <span className="cz-acctq__name">{win.label}</span>
-      <Bar percent={win.percent} label={`${win.group ? `${win.group} ` : ''}${win.label}已用`} text={windowTip(win, now)} />
-      <span className="cz-acctq__pct">{win.percent}%</span>
-      {reset && <span className="cz-acctq-brief__reset" title={resetShort(win.resetsAt, now)}>{reset}</span>}
     </span>
   );
 }
@@ -387,21 +390,6 @@ const walletDetail = (w: DshWallet): string =>
     w.toppedUp !== null ? `充值 ${formatMoney(w.toppedUp, w.currency)}` : null,
     w.granted !== null && w.granted > 0 ? `赠送 ${formatMoney(w.granted, w.currency)}` : null,
   ].filter(Boolean).join(' · ');
-
-/** DeepSeek 账号弹层里的一行：「余额 ¥12.34 · 按量计费」；没有余额信息时不显示 */
-export function DshBalanceBrief({ a }: { a: DshAccountEntry }) {
-  const q = a.quota;
-  if (!q || !q.wallets.length) return null;
-  const low = dshBalanceLow(q);
-  const tip = q.wallets.map((w) => `${formatMoney(w.total, w.currency)}${walletDetail(w) ? `（${walletDetail(w)}）` : ''}`).join('，');
-  return (
-    <span className={`cz-acctq-brief cz-acctq-bal${low ? ' is-critical' : ''}`} title={`DeepSeek 按量计费，账户余额 ${tip}`}>
-      <span className="cz-acctq__name">余额</span>
-      <span className="cz-acctq-bal__amt">{q.wallets.map((w) => formatMoney(w.total, w.currency)).join(' / ')}</span>
-      <span className="cz-acctq-bal__note">{low ? '余额不足' : '按量计费'}</span>
-    </span>
-  );
-}
 
 /**
  * DeepSeek 账号的余额（管理面板 / 悬浮卡）：每个币种一行「余额 ¥12.34 · 充值 ¥10.34 · 赠送 ¥2.00」，

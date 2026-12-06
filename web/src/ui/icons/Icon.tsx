@@ -73,7 +73,9 @@ export type IconName =
   | 'plan'
   // 工具图标补齐（原先落到 tool-generic 兜底的内置工具）
   | 'pulse' | 'shell-kill' | 'code' | 'schedule' | 'alarm' | 'bell' | 'inbox' | 'question' | 'feedback' | 'message'
-  | 'flag' | 'file-send' | 'exit' | 'workflow' | 'cloud-up' | 'artifact' | 'database' | 'plug' | 'hourglass';
+  | 'flag' | 'file-send' | 'exit' | 'workflow' | 'cloud-up' | 'artifact' | 'database' | 'plug' | 'hourglass'
+  // 管理账号：在额度面板显示 / 不显示；顶栏外观：跟随系统 / 浅色 / 深色
+  | 'eye' | 'eye-off' | 'theme-auto' | 'sun' | 'moon';
 
 export interface IconProps {
   name: IconName;
@@ -664,6 +666,31 @@ const SIMPLE: Record<string, JSX.Element> = {
   plug: <path d="M5.8 2.2v3M10.2 2.2v3M3.8 5.2h8.4v2.2a4.2 4.2 0 01-8.4 0zM8 11.6v2.4" />,
   // 等待：沙漏
   hourglass: <path d="M4.2 2.4h7.6M4.2 13.6h7.6M5.2 2.4c0 3.2 2.8 3.6 2.8 5.6s-2.8 2.4-2.8 5.6M10.8 2.4c0 3.2-2.8 3.6-2.8 5.6s2.8 2.4 2.8 5.6" />,
+  eye: (
+    <>
+      <path d="M1.8 8s2.3-4.2 6.2-4.2S14.2 8 14.2 8 11.9 12.2 8 12.2 1.8 8 1.8 8z" />
+      <circle cx="8" cy="8" r="1.9" fill="currentColor" stroke="none" />
+    </>
+  ),
+  'eye-off': (
+    <>
+      <path d="M1.8 8s2.3-4.2 6.2-4.2S14.2 8 14.2 8 11.9 12.2 8 12.2 1.8 8 1.8 8z" />
+      <path d="M3 13L13 3" />
+    </>
+  ),
+  'theme-auto': (
+    <>
+      <circle cx="8" cy="8" r="5.6" />
+      <path d="M8 2.4a5.6 5.6 0 010 11.2z" fill="currentColor" stroke="none" />
+    </>
+  ),
+  sun: (
+    <>
+      <circle cx="8" cy="8" r="2.8" />
+      <path d="M8 1.6v1.5M8 12.9v1.5M1.6 8h1.5M12.9 8h1.5M3.5 3.5l1 1M11.5 11.5l1 1M3.5 12.5l1-1M11.5 4.5l1-1" />
+    </>
+  ),
+  moon: <path d="M13 9.6A5.4 5.4 0 016.4 3a5.4 5.4 0 106.6 6.6z" />,
 };
 
 /** 设计图标：icons.js 每次调用都会生成新的 id（let uid），所以按 (name, size, running) 只生成一次 */

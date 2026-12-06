@@ -369,6 +369,9 @@ export const api = {
   setAccountLabel: (id: string, label: string) => req<{ ok: true }>('POST', '/api/accounts/label', { id, label }),
   /** 添加（不带 id）或修改 API 账号；baseUrl 空 = 官方地址，修改时 apiKey 留空 = 不变，models 不传 = 不改映射 */
   saveApiAccount: (o: { id?: string; label?: string; baseUrl: string; apiKey?: string; authType: ApiAuthType; models?: ApiModelMap | null; tag?: string }) =>
+  /** 设置账号是否在额度面板显示 */
+  setShownInQuota: (family: AccountFamily, id: string, shown: boolean) =>
+    req<{ ok: true }>('POST', '/api/quota-panel-account', { family, id, shown }),
     req<{ ok: true; id: string }>('POST', '/api/accounts/api', o),
   /** 只改 API 接入账号（含 Kiro / CodeBuddy 主账号）的类型标签；空 = 清空 */
   setApiTag: (account: string, tag: string) => req<{ ok: true }>('POST', '/api/accounts/api-tag', { account, tag }),

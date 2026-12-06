@@ -810,6 +810,7 @@ export class Accounts {
 
   private formatList({ kept, hiddenIds, byKind }: { kept: AccountEntry[]; hiddenIds: string[]; byKind: Partial<Record<DupKind, number>> }): AccountList {
     for (const e of kept) if (this.deps.store.isAccountDisabled('claude', e.id)) e.disabled = true;
+    for (const e of kept) e.showInQuota = this.deps.store.isShownInQuota('claude', e.id);
     const defs = this.deps.store.state.delegateDefaultAccounts;
     const claudeDef = effectiveDefaultAccount(
       defs.claude,

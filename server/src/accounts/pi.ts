@@ -349,6 +349,7 @@ export class PiAccounts implements PiAccountSource {
     const { kept, hiddenIds } = this.partition();
     const list = kept.map((a) => this.entryOf(a, activeId));
     for (const e of list) if (this.deps.store.isAccountDisabled('pi', e.id)) e.disabled = true;
+    for (const e of list) e.showInQuota = this.deps.store.isShownInQuota('pi', e.id);
     const defId = effectiveDefaultAccount(this.deps.store.state.delegateDefaultAccounts.pi, list);
     for (const e of list) if (e.id === defId) e.delegateDefault = true;
     return {

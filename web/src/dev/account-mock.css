@@ -6,8 +6,6 @@
 .mk-pop { position: static; margin-bottom: 6px; padding: 5px; border: 1px solid var(--border-strong); border-radius: var(--r-lg); background: var(--mat-pop); -webkit-backdrop-filter: var(--mat-blur); backdrop-filter: var(--mat-blur); box-shadow: var(--mat-hi), var(--shadow); }
 .mk-pop .cz-sidebar__mode { padding: 1px 1px 3px; }
 .mk-pop .cz-sidebar__seg-btn { height: 22px; font-size: 11.5px; }
-.mk-pop .cz-sidebar__theme { padding: 1px; }
-.mk-pop .cz-sidebar__theme-label { font-size: 11px; }
 .mk-list { max-height: min(460px, calc(100dvh - 300px)); overflow-y: auto; }
 .mk-grp { padding: 6px 7px 1px; font-size: 10.5px; font-weight: 600; color: var(--text-3); letter-spacing: .02em; cursor: default; }
 .mk-row { display: grid; grid-template-columns: 22px minmax(0, 1fr) 14px; column-gap: 7px; row-gap: 1px; align-items: center; width: 100%; padding: 4px 7px; border: 0; border-radius: var(--r-sm); background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }

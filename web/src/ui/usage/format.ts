@@ -34,12 +34,6 @@ export function limitShortTitle(l: UsageLimit): string {
   return l.model ?? '模型';
 }
 
-/** 账号弹层一行里的重置时间，比 resetShort 再短：「38分钟后」「2小时14分后」「今天 18:00」「周四 09:00」 */
-export function resetBrief(at: number | null, now = Date.now()): string {
-  const s = resetShort(at, now);
-  return s === '即将重置' ? s : s.replace(/后重置$/, '后').replace(/ 重置$/, '');
-}
-
 /** 紧凑的重置说明：「2小时14分后重置」「周四 09:00 重置」；不到 1 小时写分钟，12 小时内写小时分钟，其余写星期与时间 */
 export function resetShort(at: number | null, now = Date.now()): string {
   if (at == null) return '';
@@ -56,6 +50,23 @@ export function resetShort(at: number | null, now = Date.now()): string {
   const time = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
   if (d.toDateString() === new Date(now).toDateString()) return `今天 ${time} 重置`;
   return `${WEEKDAY[d.getDay()]} ${time} 重置`;
+}
+
+/**
+ * 额度看板里的紧凑倒计时：「38m」「4h09m」「2d03h」；超过 7 天写日期「12/31」。
+ * 已到点写「即将重置」，没有重置时间返回空串。
+ */
+export function fmtCountdown(at: number | null, now = Date.now()): string {
+  if (at == null) return '';
+  const diff = at - now;
+  if (diff <= 0) return '即将重置';
+  const mins = Math.max(1, Math.ceil(diff / 60_000));
+  if (mins < 60) return `${mins}m`;
+  if (mins < 24 * 60) return `${Math.floor(mins / 60)}h${pad(mins % 60)}m`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 7 * 24) return `${Math.floor(hours / 24)}d${pad(hours % 24)}h`;
+  const d = new Date(at);
+  return `${d.getMonth() + 1}/${d.getDate()}`;
 }
 
 /** 「会话 32% · 2小时14分后重置」 */
