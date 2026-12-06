@@ -2707,6 +2707,11 @@ export function createHandler(deps: HttpDeps) {
       return sendJson(res, 200, { ok: true });
     }
 
+    if (method === 'POST' && p === '/api/quota-panel-account') {
+      setQuotaPanelAccount(deps, await readJson(req));
+      return sendJson(res, 200, { ok: true });
+    }
+
     // 设置某账号类型的默认委派账号（落盘并广播 subagents.changed 与对应账号列表变化事件）
     if (method === 'POST' && p === '/api/delegate-default-account') {
       const body = await readJson(req);
@@ -2721,11 +2726,6 @@ export function createHandler(deps: HttpDeps) {
         throw new HttpError(400, 'accountId 不合法');
       }
       if (accountId !== null) {
-    if (method === 'POST' && p === '/api/quota-panel-account') {
-      setQuotaPanelAccount(deps, await readJson(req));
-      return sendJson(res, 200, { ok: true });
-    }
-
         const exists = ((): boolean | null => {
           switch (group) {
             case 'claude':
