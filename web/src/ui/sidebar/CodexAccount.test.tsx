@@ -110,9 +110,9 @@ describe('Codex accountParts & AccountQuota', () => {
 
     mount(<CodexQuotaView quota={sampleQuota(now)} now={now} />);
     expect(host!.textContent).toContain('5 小时');
-    expect(host!.textContent).toContain('42%');
+    expect(host!.textContent).toContain('剩余58%');
     expect(host!.textContent).toContain('每周');
-    expect(host!.textContent).toContain('91%');
+    expect(host!.textContent).toContain('剩余9%');
   });
 
   it('CodexCardBody 显示 ChatGPT 额度与 API Key 计费说明', () => {

@@ -1,7 +1,7 @@
-// 账号弹层的只读额度看板（方向 B「大数字」）：标题栏「额度 · N 分钟前更新 · 刷新」→ 按服务商分组 → 每个账号两行。
-// 第一行：名字 + 套餐（没有不显示）……右端异常标签；第二行细条 + 重置倒计时（最紧张窗口≠组默认时前置小标签）——
-// 倒计时放第二行是为了把第一行整行让给名字，侧栏弹层只有 ~300px 宽；
-// 右侧大号剩余百分比跨两行（DeepSeek 显示金额）。悬停仍弹出账号详情卡。数据整理在 quotaBoardData.ts。
+// 账号弹层的只读额度看板：标题栏「额度 · N 分钟前更新 · 刷新」→ 按服务商分组（组标题右侧写口径「剩余」）→ 每个账号一块。
+// 第一行：名字 + 套餐（没有不显示）……右端异常标签；下面每个窗口一条「5h ━━━ 4h56m 35%」（Claude / Codex 两条，Antigravity 只看 Gemini）——
+// 侧栏弹层只有 ~300px 宽，名字独占第一行；读取中 / 失败 / 金额（DeepSeek）仍是「细条 + 右侧大号数字」。
+// 悬停仍弹出账号详情卡。数据整理在 quotaBoardData.ts。
 import type { CSSProperties, PointerEvent, ReactNode } from 'react';
 import { BrandIcon } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
@@ -9,7 +9,7 @@ import { IconButton } from '../kit/IconButton';
 import { remainTone } from './AccountQuota';
 import { formatAbsoluteTime, formatRelativeTime } from './formatTime';
 import { ActiveMark, planChip } from './accountParts';
-import type { BoardGroup, BoardRow } from './quotaBoardData';
+import type { BoardGroup, BoardLine, BoardRow } from './quotaBoardData';
 
 type CardBind = (key: string) => Record<string, unknown>;
 
@@ -41,10 +41,28 @@ function Big({ row }: { row: BoardRow }) {
   );
 }
 
+/** 一个窗口一条：短名 · 细条 · 倒计时 · 剩余百分比 */
+function Line({ row, line }: { row: BoardRow; line: BoardLine }) {
+  const tone = remainTone(line.left);
+  return (
+    <div className="cz-qb-line" data-win={line.label}>
+      <span className="cz-qb-line__win">{line.label}</span>
+      <span className="cz-qb-bar" data-tone={tone} role="progressbar" aria-label={`${row.name} ${line.label}剩余`} aria-valuenow={line.left} aria-valuemin={0} aria-valuemax={100}>
+        <span className="cz-qb-bar__fill" style={{ '--qb-w': `${line.left}%` } as CSSProperties} />
+      </span>
+      <span className="cz-qb-reset">{line.reset}</span>
+      <span className="cz-qb-pct is-line" data-tone={tone} title={`${line.label} 剩余 ${line.left}%`}>
+        {line.left}<small>%</small>
+      </span>
+    </div>
+  );
+}
+
 function Row({ row, card }: { row: BoardRow; card: CardBind }) {
   const issue = row.issue ?? (row.fail && row.left === null ? '查询失败' : null);
+  const lines = row.lines?.length ? row.lines : null;
   return (
-    <div className={`cz-qb-row${row.active ? ' is-active' : ''}`} tabIndex={0} onPointerMove={spot} data-account={row.key} {...card(row.key)}>
+    <div className={`cz-qb-row${row.active ? ' is-active' : ''}${lines ? ' has-lines' : ''}`} tabIndex={0} onPointerMove={spot} data-account={row.key} {...card(row.key)}>
       <div className="cz-qb-row__main">
         <div className="cz-qb-row__top">
           <span className="cz-qb-name" title={row.name}>{row.name}</span>
@@ -52,17 +70,15 @@ function Row({ row, card }: { row: BoardRow; card: CardBind }) {
           {row.active && <span className="cz-qb-active" title="新会话默认账号"><ActiveMark /></span>}
           {issue && <span className={`cz-qb-issue${row.issue ? '' : ' is-muted'}`}>{row.issue && <i />}{issue}</span>}
         </div>
-        <div className="cz-qb-row__meter">
-          <Bar row={row} />
-          {(row.reset || row.win) && (
-            <span className="cz-qb-reset">
-              {row.win && <span className="cz-qb-win">{row.win}</span>}
-              {row.reset}
-            </span>
-          )}
-        </div>
+        {lines ? (
+          lines.map((l) => <Line key={l.key} row={row} line={l} />)
+        ) : (
+          <div className="cz-qb-row__meter">
+            <Bar row={row} />
+          </div>
+        )}
       </div>
-      <Big row={row} />
+      {!lines && <Big row={row} />}
     </div>
   );
 }

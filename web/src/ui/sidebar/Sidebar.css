@@ -1090,7 +1090,7 @@ html.cz-browser-docked .cz-acct-dlg { width: min(400px, calc(100vw - var(--cz-br
 .cz-acctq__line {
   --meter: inherit;
   display: grid;
-  grid-template-columns: minmax(2.4em, max-content) minmax(16px, 1fr) 3.2em;
+  grid-template-columns: minmax(2.4em, max-content) minmax(16px, 1fr) 5.4em;
   align-items: center;
   column-gap: 7px;
   min-width: 0;
@@ -1114,6 +1114,8 @@ html.cz-browser-docked .cz-acct-dlg { width: min(400px, calc(100vw - var(--cz-br
 .cz-acctq__line.is-warning > .cz-acctq__pct { color: var(--warn); }
 .cz-acctq__line.is-critical > .cz-acctq__pct { color: var(--danger); }
 .cz-acctq__line.is-normal > .cz-acctq__pct { color: var(--text); }
+/* 百分比前的口径小字「剩余 / 已用」：不跟随告警色 */
+.cz-acctq__cap { margin-right: 3px; font-size: .88em; font-weight: 400; color: var(--text-3); }
 .cz-acctq__track {
   position: relative;
   display: block;
@@ -1367,8 +1369,14 @@ html.cz-browser-docked .cz-acct-dlg { width: min(400px, calc(100vw - var(--cz-br
 .cz-qb-issue.is-muted { background: transparent; color: var(--text-3); font-weight: 500; padding: 0; }
 .cz-qb-reset { flex: none; display: inline-flex; align-items: center; justify-content: flex-end; gap: 4px; color: var(--text-3); font-size: var(--fs-2xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .cz-qb-reset:empty { display: none; }
-/* 最紧张窗口不是组默认窗口时，前面标一下是哪一档（如 7d） */
-.cz-qb-win { padding: 0 4px; border: 1px solid var(--qb-win-edge); border-radius: var(--r-xs); font-size: var(--fs-3xs); line-height: 13px; color: var(--text-2); }
+/* 每个窗口一条：短名 · 细条 · 倒计时 · 剩余百分比；各条的列对齐 */
+.cz-qb-row.has-lines { align-items: stretch; padding-bottom: 6px; }
+.cz-qb-row.has-lines .cz-qb-row__main { display: flex; flex-direction: column; gap: 1px; }
+.cz-qb-row.has-lines .cz-qb-row__top { margin-bottom: 1px; }
+.cz-qb-line { display: grid; grid-template-columns: 2.2em minmax(40px, 1fr) 3.6em 44px; align-items: center; column-gap: var(--sp-2); height: 20px; }
+.cz-qb-line__win { color: var(--text-3); font-size: var(--fs-2xs); font-weight: 500; font-variant-numeric: tabular-nums; }
+.cz-qb-line > .cz-qb-bar { min-width: 0; }
+.cz-qb-pct.is-line { width: auto; font-size: var(--fs-lg); letter-spacing: -.01em; }
 
 /* 细条：剩余量，越短越危险；正常中性色，快用完琥珀，用完红 */
 .cz-qb-bar { position: relative; flex: 1 1 auto; min-width: 40px; height: 3px; border-radius: var(--r-pill); background: var(--qb-track); overflow: hidden; }
@@ -1638,11 +1646,11 @@ html.cz-browser-docked .cz-acct-dlg { width: min(400px, calc(100vw - var(--cz-br
   line-height: 1.35;
   color: var(--text-2);
 }
-.cz-acctq-lines .cz-acctq__line { grid-template-columns: 3.4em minmax(24px, 1fr) 3.2em 8.6em; column-gap: 6px; }
+.cz-acctq-lines .cz-acctq__line { grid-template-columns: 3.4em minmax(24px, 1fr) 5.4em 8.6em; column-gap: 6px; }
 /* Kiro 的「已用 / 总量」：数值列按内容定宽、至少 6.8em（「719.8 / 2000」约 6.56em），同组卡片的进度条一样长；
    五位数的总量只加宽自己那张卡片。卡片太窄时先省略重置时间，数值不压到它上面 */
 .cz-acctq-lines .cz-acctq__line.is-value { grid-template-columns: 3.4em minmax(24px, 1fr) max-content minmax(0, 8.6em); }
-.cz-acctq-lines .cz-acctq__line.is-value > .cz-acctq__pct { min-width: 6.8em; }
+.cz-acctq-lines .cz-acctq__line.is-value > .cz-acctq__pct { min-width: 8.8em; }
 .cz-acctq-lines .cz-acctq__reset { font-size: inherit; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cz-acctq-lines .cz-acctq__grp-name { margin-top: 2px; }
 .cz-acctq-lines .cz-acctq__grp-name:first-child { margin-top: 0; }

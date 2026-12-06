@@ -334,8 +334,6 @@ describe('AccountMenu Kiro 集成', () => {
   const manager = () => document.querySelector<HTMLElement>('[role="dialog"][aria-label="管理账号"]');
   /** Kiro 账号在管理面板的「API」服务商里 */
   const cardOf = (name: string) => managerRowOf('API', name);
-  /** 点行头展开详情 */
-  const expand = (row: Element) => click(row.querySelector('.cz-am-row__head')!);
   const btnIn = (el: Element | null | undefined, text: string) =>
     [...(el?.querySelectorAll<HTMLButtonElement>('button') ?? [])].find((b) => b.textContent === text);
   /** 叠在管理面板上的登录对话框 */
@@ -394,21 +392,21 @@ describe('AccountMenu Kiro 集成', () => {
 
       click(btnIn(document.querySelector('.cz-acct-menu'), '管理账号')!);
       await flush();
-      // Kiro 主号（展开详情）：used / limit 与重置时间、没有订阅日期、菜单里是「重新登录」而不是「编辑」
+      // Kiro 主号（详情默认展开）：used / limit 与重置时间、没有订阅日期、菜单里是「重新登录」而不是「编辑」
       const ok = cardOf('Kiro 主号')!;
-      expand(ok);
-      expect(ok.textContent).toContain('120 / 500');
+      expect(ok.querySelector('.cz-am-row__head')?.getAttribute('aria-expanded')).toBe('true');
+      expect(ok.textContent).toContain('已用120 / 500');
       expect(ok.textContent).toContain('2小时后重置');
       expect(ok.textContent).not.toContain('订阅约');
       const okMenu = await menuLabelsOf(ok);
       expect(okMenu).toContain('重新登录');
       expect(okMenu).not.toContain('编辑');
 
-      // Kiro 异常：额度用完的红色标签与额度读取失败
+      // Kiro 异常（详情默认展开）：额度用完的红色标签与额度读取失败
       const bad = cardOf('Kiro 异常')!;
       expect(bad.querySelector('.ui-badge--danger')?.textContent).toBe('额度用完');
       expect(ok.querySelector('.ui-badge--danger')).toBeNull();
-      expand(bad);
+      expect(bad.querySelector('.cz-am-row__head')?.getAttribute('aria-expanded')).toBe('true');
       expect(bad.textContent).toContain('额度读取失败');
 
       // kiro.rs 一行（API 组标题下）：版本、运行中、可用账号数（不足时标黄），没有检查更新 / 更新按钮

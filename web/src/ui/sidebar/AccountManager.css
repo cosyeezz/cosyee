@@ -147,7 +147,6 @@
 .cz-am-detail { display: flex; flex-direction: column; gap: 6px; padding: 0 10px 10px; animation: cz-am-in .18s var(--ease) both; }
 .cz-am-detail:empty { display: none; }
 .cz-am-detail__meta { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--text-3); font-size: var(--fs-2xs); }
-.cz-am-detail__cap { color: var(--text-3); font-size: var(--fs-3xs); }
 .cz-am-detail__meta .is-warn { color: var(--warn); }
 .cz-am-detail__meta .is-danger { color: var(--danger); }
 @keyframes cz-am-in { from { opacity: 0; transform: translateY(-3px); } }

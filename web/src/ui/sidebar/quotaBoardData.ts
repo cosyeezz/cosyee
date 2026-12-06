@@ -1,5 +1,6 @@
 // 额度看板（账号弹层）的数据整理：把各服务商的账号换成统一的「看板行」，纯函数便于单测。
-// 口径：剩余 = 100 - 已用；一行只看剩余最少的窗口；和组默认窗口不同时前置小标签（如「7d」）。
+// 口径：剩余 = 100 - 已用。有百分比窗口的账号每个窗口一条（Claude / Codex：5h + 7d；Antigravity 只看 Gemini 组的 5h + 7d；
+// Kiro 本月、CodeBuddy 积分各一条），row.left 取各条里剩余最少的，用来排序。
 // 只收在管理账号里打开「在额度面板显示」（showInQuota）且没有停用的账号；没有额度数据的类型（API Key、Pi）不进看板。
 import type { AccountEntry, AgyAccountEntry, CodeBuddyAccountEntry, CodexAccountEntry, DshAccountEntry } from '@cosyee/shared';
 import type { BrandKind } from '../icons/BrandIcon';
@@ -9,6 +10,17 @@ import {
   type KiroBalanceState, type QuotaState, type QuotaWindow,
 } from './AccountQuota';
 import { agyTitle, claudeKind, claudeUsable, codebuddyTitle, codexPlan, codexTitle, dshTitle, entryTitle, kiroIssue, planChip } from './accountParts';
+
+/** 看板行里的一条窗口 */
+export interface BoardLine {
+  key: string;
+  /** 短名：5h / 7d / 本月 / 积分 / 今日 */
+  label: string;
+  /** 剩余百分比 */
+  left: number;
+  /** 紧凑重置倒计时 */
+  reset?: string;
+}
 
 export interface BoardRow {
   /** 悬浮详情卡的 key（c: / g: / x: / b: / d: + 账号 id） */
@@ -23,10 +35,8 @@ export interface BoardRow {
   money?: string;
   /** 金额告急（DeepSeek 余额不足） */
   low?: boolean;
-  /** 紧凑重置倒计时 */
-  reset?: string;
-  /** 最紧张的窗口和组默认窗口不同时的小标签 */
-  win?: string;
+  /** 各窗口；有数据时按这个画，没有（读取中 / 失败 / 金额）时按 left / money 画 */
+  lines?: BoardLine[];
   /** 异常标签（需要登录 / 已停用 …） */
   issue?: string | null;
   /** 新会话默认账号 */
@@ -36,7 +46,7 @@ export interface BoardRow {
 export interface BoardGroup {
   kind: BrandKind;
   title: string;
-  /** 组默认窗口 / 单位，组标题右侧只写一次 */
+  /** 口径，组标题右侧只写一次：剩余 / 余额 */
   unit: string;
   rows: BoardRow[];
 }
@@ -52,11 +62,28 @@ export function shortWin(label: string): string {
 /** DeepSeek 余额低于这个数（元 / 美元）标红 */
 export const DSH_LOW_AMOUNT = 5;
 
-/** 窗口 → 行的额度部分 */
-function fromWindow(w: QuotaWindow | null, unit: string, now: number): Pick<BoardRow, 'left' | 'fail' | 'reset' | 'win'> {
-  if (!w) return { left: null, fail: true };
-  const s = shortWin(w.label);
-  return { left: remainingOf(w), reset: fmtCountdown(w.resetsAt, now) || undefined, ...(s !== unit ? { win: s } : {}) };
+/** 窗口 → 行的额度部分；没有窗口算读取失败 */
+function fromWindows(ws: QuotaWindow[], now: number): Pick<BoardRow, 'left' | 'fail' | 'lines'> {
+  if (!ws.length) return { left: null, fail: true };
+  const lines = ws.map((w): BoardLine => ({ key: w.key, label: shortWin(w.label), left: remainingOf(w), reset: fmtCountdown(w.resetsAt, now) || undefined }));
+  return { left: Math.min(...lines.map((l) => l.left)), lines };
+}
+
+/** 5h 在前、7d 在后，只留这两档（Claude 的模型专属周额度、Codex 其他时长的窗口不进看板） */
+function sessionAndWeek(ws: QuotaWindow[]): QuotaWindow[] {
+  const pick = (s: string) => ws.find((w) => shortWin(w.label) === s);
+  return [pick('5h'), pick('7d')].filter((w): w is QuotaWindow => !!w);
+}
+
+/** Antigravity 只看 Gemini 组；没有叫 Gemini 的组时取第一组 */
+export function agyBoardWindows(ws: QuotaWindow[]): QuotaWindow[] {
+  const group = ws.find((w) => /gemini/i.test(w.group ?? ''))?.group ?? ws[0]?.group;
+  return sessionAndWeek(ws.filter((w) => w.group === group));
+}
+
+/** Codex 只看第一个限额分组（通用额度） */
+function codexBoardWindows(ws: QuotaWindow[]): QuotaWindow[] {
+  return sessionAndWeek(ws.filter((w) => w.group === ws[0]?.group));
 }
 
 const shown = (a: { showInQuota?: boolean; disabled?: boolean }) => a.showInQuota !== false && !a.disabled;
@@ -96,9 +123,9 @@ export function buildBoard(i: BoardInput): BoardGroup[] {
       if (!usable) return { ...base, left: null, fail: true, issue: a.loggedIn ? '登录过期' : '需要登录' };
       if (!q || q.status === 'loading') return { ...base, left: null };
       if (q.status !== 'ok') return { ...base, left: null, fail: true };
-      return { ...base, ...fromWindow(tightestWindow(claudeWindows(q.info)), '5h', now) };
+      return { ...base, ...fromWindows(sessionAndWeek(claudeWindows(q.info)), now) };
     });
-  if (claudeRows.length) groups.push({ kind: 'claude', title: 'Claude 订阅', unit: '5h', rows: claudeRows.sort(byLeft) });
+  if (claudeRows.length) groups.push({ kind: 'claude', title: 'Claude 订阅', unit: '剩余', rows: claudeRows.sort(byLeft) });
 
   const kiroRows = i.claude
     .filter((a) => claudeKind(a) === 'kiro' && shown(a))
@@ -109,27 +136,25 @@ export function buildBoard(i: BoardInput): BoardGroup[] {
       if (!a.loggedIn) return { ...base, left: null, fail: true, issue: '需要登录' };
       if (!b || b.status === 'loading') return { ...base, left: null };
       if (b.status !== 'ok') return { ...base, left: null, fail: true };
-      return { ...base, ...fromWindow(kiroWindow(b.info), '本月', now) };
+      return { ...base, ...fromWindows([kiroWindow(b.info)], now) };
     });
-  if (kiroRows.length) groups.push({ kind: 'kiro', title: 'Kiro', unit: '本月', rows: kiroRows.sort(byLeft) });
+  if (kiroRows.length) groups.push({ kind: 'kiro', title: 'Kiro', unit: '剩余', rows: kiroRows.sort(byLeft) });
 
   const agyRows = (i.agy ?? []).filter(shown).map((a): BoardRow => {
     const base = { key: `g:${a.id}`, name: agyTitle(a), plan: a.plan };
     if (a.loggedIn === false) return { ...base, left: null, fail: true, issue: '需要登录' };
     if (!a.quota) return { ...base, left: null };
-    const ws = agyWindows(a.quota);
-    return { ...base, ...(ws.length ? fromWindow(tightestWindow(ws), '5h', now) : { left: null, fail: true }) };
+    return { ...base, ...fromWindows(agyBoardWindows(agyWindows(a.quota)), now) };
   });
-  if (agyRows.length) groups.push({ kind: 'agy', title: 'Antigravity', unit: '5h', rows: agyRows.sort(byLeft) });
+  if (agyRows.length) groups.push({ kind: 'agy', title: 'Antigravity', unit: '剩余', rows: agyRows.sort(byLeft) });
 
   const codexRows = (i.codex ?? []).filter((a) => shown(a) && hasQuotaData('codex', a)).map((a): BoardRow => {
     const base = { key: `x:${a.id}`, name: codexTitle(a), plan: codexPlan(a) };
     if (a.loggedIn === false) return { ...base, left: null, fail: true, issue: '需要登录' };
     if (!a.quota) return { ...base, left: null };
-    const ws = codexWindows(a.quota);
-    return { ...base, ...(ws.length ? fromWindow(tightestWindow(ws), '5h', now) : { left: null, fail: true }) };
+    return { ...base, ...fromWindows(codexBoardWindows(codexWindows(a.quota)), now) };
   });
-  if (codexRows.length) groups.push({ kind: 'codex', title: 'Codex', unit: '5h', rows: codexRows.sort(byLeft) });
+  if (codexRows.length) groups.push({ kind: 'codex', title: 'Codex', unit: '剩余', rows: codexRows.sort(byLeft) });
 
   const cbRows = (i.codebuddy ?? []).filter(shown).map((a): BoardRow => {
     const base = { key: `b:${a.id}`, name: codebuddyTitle(a), plan: a.plan };
@@ -139,9 +164,9 @@ export function buildBoard(i: BoardInput): BoardGroup[] {
     // 积分总进度没有重置时间：取各积分类别里最早的重置时间
     const resets = (a.credits?.groups ?? []).map((g) => g.resetsAt ?? null).filter((t): t is number => t != null && t > now);
     const withReset = w.resetsAt == null && resets.length ? { ...w, resetsAt: Math.min(...resets) } : w;
-    return { ...base, ...fromWindow(withReset, '积分', now) };
+    return { ...base, ...fromWindows([withReset], now) };
   });
-  if (cbRows.length) groups.push({ kind: 'codebuddy', title: 'CodeBuddy', unit: '积分', rows: cbRows.sort(byLeft) });
+  if (cbRows.length) groups.push({ kind: 'codebuddy', title: 'CodeBuddy', unit: '剩余', rows: cbRows.sort(byLeft) });
 
   const dshRows = (i.dsh ?? []).filter((a) => shown(a) && hasQuotaData('dsh', a)).map((a): BoardRow => {
     const base = { key: `d:${a.id}`, name: dshTitle(a), plan: a.authMode === 'apiKey' ? 'API' : null };

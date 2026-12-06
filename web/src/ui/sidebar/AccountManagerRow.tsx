@@ -1,5 +1,6 @@
 // 管理账号面板里的一行账号（两行布局）：名字 + 套餐 + 标签 / 额度条或说明 / 大号剩余 / 眼睛（在额度面板显示）/ 「⋯」菜单。
-// 点行展开详情（各窗口额度、到期、主机、备注…）；异常（登录失效 / 需要登录）时第二行只给一个主按钮；已停用整行变淡。
+// 行默认展开详情（各窗口额度、到期、主机、备注…），展开时不再显示汇总条和大号剩余，点行收起后才回到汇总；
+// 异常（登录失效 / 需要登录）时第二行只给一个主按钮；已停用整行变淡。
 // 行的数据由 AccountManager 按服务商整理成 RowModel，这里只负责展示和交互。
 import { useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
 import { Icon, type IconName } from '../icons/Icon';
@@ -183,6 +184,8 @@ export function AccountRow({ model: m, open, onToggle, removing, onCancelRemove 
     }
   };
   const planText = planChip(m.plan);
+  // 展开且详情里有各窗口额度时，汇总（细条 + 大号剩余 + 倒计时）和详情重复，只留详情
+  const lined = open && !m.editing && !!m.detail && (m.summary.kind === 'pct' || m.summary.kind === 'loading' || m.summary.kind === 'fail');
   return (
     <div
       className={`cz-am-row${open ? ' is-open' : ''}${m.disabled ? ' is-disabled' : ''}${m.active ? ' is-active' : ''}${m.problem ? ' is-off' : ''}`}
@@ -201,7 +204,7 @@ export function AccountRow({ model: m, open, onToggle, removing, onCancelRemove 
                 <Badge key={b.text} variant={b.tone === 'delegate' ? 'accent' : b.tone === 'danger' ? 'danger' : 'neutral'} data-tone={b.tone} title={b.title}>{b.text}</Badge>
               ))}
               {m.disabled && <Badge data-off="">已停用</Badge>}
-              <span className="cz-am-reset">{m.summary.kind === 'pct' ? m.summary.reset ?? '' : ''}</span>
+              <span className="cz-am-reset">{m.summary.kind === 'pct' && !lined ? m.summary.reset ?? '' : ''}</span>
             </div>
             {m.problem ? (
               <div className="cz-am-problem">
@@ -210,9 +213,9 @@ export function AccountRow({ model: m, open, onToggle, removing, onCancelRemove 
                   <Button size="sm" className="cz-am-fix" onClick={m.problem.action.onClick}>{m.problem.action.label}</Button>
                 )}
               </div>
-            ) : (
+            ) : lined && !m.sub && !m.flag ? null : (
               <div className="cz-am-row__line2">
-                <Meter s={m.summary} />
+                {!lined && <Meter s={m.summary} />}
                 {(m.sub || m.note || m.flag) && (
                   <span className="cz-am-sub" title={m.sub ?? m.note}>
                     {m.sub || (m.summary.kind === 'pct' || m.summary.kind === 'money' ? '' : m.note) || ''}
@@ -223,7 +226,7 @@ export function AccountRow({ model: m, open, onToggle, removing, onCancelRemove 
             )}
           </div>
         )}
-        {!m.editing && !m.problem && <Big s={m.summary} />}
+        {!m.editing && !m.problem && !lined && <Big s={m.summary} />}
         <span className="cz-am-actions">
           <IconButton
             className={`cz-am-eye${eyeOn ? ' is-on' : ''}`}
@@ -244,8 +247,6 @@ export function AccountRow({ model: m, open, onToggle, removing, onCancelRemove 
       {removing && <RemoveConfirm model={m} onCancel={onCancelRemove} />}
       {open && !m.editing && (
         <div className="cz-am-detail">
-          {/* 行上是剩余，详情沿用各家额度组件显示已用，标一下口径免得对不上 */}
-          {m.summary.kind === 'pct' && m.detail && <div className="cz-am-detail__cap">以下为各窗口已用</div>}
           {m.detail}
         </div>
       )}

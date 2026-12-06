@@ -1,5 +1,5 @@
 // 管理账号：居中对话框，左侧服务商导航（Claude 订阅 / API / Antigravity / Codex …）+ 右侧当前服务商的账号列表，每个账号两行。
-// 行尾「眼睛」= 是否在额度面板显示，「⋯」菜单收纳该账号的全部操作；异常（没登录 / 登录失效）时行内只留一个主按钮；点行展开详情。
+// 行尾「眼睛」= 是否在额度面板显示，「⋯」菜单收纳该账号的全部操作；异常（没登录 / 登录失效）时行内只留一个主按钮；行默认展开详情，点行收起。
 // 组标题上有「N 个 · M 个在额度面板」、说明（ⓘ）和添加按钮；API 组标题下是 kiro.rs / Kiro CLI 引擎状态。窄于 720px 时左导航变成顶部横向标签。
 // 状态和接口调用都在 AccountMenu 里，这里只负责展示和回调；kiro.rs 引擎状态自己读。
 import './AccountManager.css';
@@ -327,8 +327,8 @@ export function AccountManager(p: AccountManagerProps) {
   const [mainBusy, setMainBusy] = useState<string | null>(null);
   /** 左侧选中的服务商 */
   const [sel, setSel] = useState<SectionKind>('claude');
-  /** 展开详情的行、正在确认移除的行（同一时间各一行） */
-  const [openRow, setOpenRow] = useState<string | null>(null);
+  /** 行默认展开，这里记手动收起的行；正在确认移除的行同一时间只有一行 */
+  const [closedRows, setClosedRows] = useState<ReadonlySet<string>>(() => new Set());
   const [removing, setRemoving] = useState<string | null>(null);
 
   const list = data?.list ?? [];
@@ -339,6 +339,7 @@ export function AccountManager(p: AccountManagerProps) {
     const busyKey = `${group}:${accountId}`;
     return {
       key: `delegate:${group}`,
+      icon: 'star',
       label: p.delegateDefaultBusy === busyKey ? '设置中…' : label,
       disabled: p.delegateDefaultBusy != null,
       onSelect: () => p.onSetDelegateDefault?.(group, accountId),
@@ -352,6 +353,7 @@ export function AccountManager(p: AccountManagerProps) {
     const blocked = !off && a.active;
     return {
       key: 'disable',
+      icon: off ? 'play' : 'pause',
       label: busy ? (off ? '启用中…' : '停用中…') : off ? '启用' : '停用',
       disabled: p.disabledBusy != null || blocked,
       title: blocked ? '当前账号不能停用，先切换到其他账号' : off ? '启用后可在 Cosyee 里选用' : '停用后保持登录与刷新，但不出现在可选列表',
@@ -456,11 +458,11 @@ export function AccountManager(p: AccountManagerProps) {
     const acts: (RowAct | null | 'sep')[] = [
       usable && !a.disabled && !a.delegateDefault ? delegateAct(kind, a.id, '设为委派默认') : null,
       kind === 'kiro' && usable && a.kiro?.kirocli === true && !a.disabled && !a.kiro?.kirocliDelegateDefault ? delegateAct('kirocli', a.id, '设为 Kiro CLI 默认') : null,
-      a.api && !a.codebuddy ? { key: 'edit', label: '编辑', onSelect: () => p.onEditApi(a) } : null,
-      kind === 'kiro' && usable ? { key: 'relogin', label: '重新登录', onSelect: () => p.onRelogin(a) } : null,
-      a.modelMap && usable && p.onEditModelMap ? { key: 'modelmap', label: '模型映射', onSelect: () => p.onEditModelMap?.(a) } : null,
-      !a.isDefault && (!a.api || a.codebuddy) ? { key: 'rename', label: '改名', onSelect: () => setEditing(key) } : null,
-      managed && p.onSetApiTag ? { key: 'tag', label: '类型', onSelect: () => setEditing(tagKey) } : null,
+      a.api && !a.codebuddy ? { key: 'edit', label: '编辑', icon: 'pencil', onSelect: () => p.onEditApi(a) } : null,
+      kind === 'kiro' && usable ? { key: 'relogin', label: '重新登录', icon: 'refresh', onSelect: () => p.onRelogin(a) } : null,
+      a.modelMap && usable && p.onEditModelMap ? { key: 'modelmap', label: '模型映射', icon: 'transfer', onSelect: () => p.onEditModelMap?.(a) } : null,
+      !a.isDefault && (!a.api || a.codebuddy) ? { key: 'rename', label: '改名', icon: 'pencil', onSelect: () => setEditing(key) } : null,
+      managed && p.onSetApiTag ? { key: 'tag', label: '类型', icon: 'tag', onSelect: () => setEditing(tagKey) } : null,
       'sep',
       usageAct({ backend: 'claude', account: a.id, accountName: title, brand: kind, plan }, title),
       disableAct('claude', a),
@@ -526,10 +528,10 @@ export function AccountManager(p: AccountManagerProps) {
     const ws = !off && a.quota ? agyWindows(a.quota) : [];
     const acts: (RowAct | null | 'sep')[] = [
       !off && !a.active && !a.disabled ? {
-        key: 'switch', label: agySwitching === a.id ? '切换中…' : '切换', disabled: agySwitching !== null, onSelect: () => p.onSwitchAgy(a),
+        key: 'switch', icon: 'swap-h', label: agySwitching === a.id ? '切换中…' : '切换', disabled: agySwitching !== null, onSelect: () => p.onSwitchAgy(a),
       } : null,
       !off && a.loggedIn === true && !a.disabled && !a.delegateDefault ? delegateAct('agy', a.id, '设为委派默认') : null,
-      { key: 'rename', label: '改名', onSelect: () => setEditing(key) },
+      { key: 'rename', label: '改名', icon: 'pencil', onSelect: () => setEditing(key) },
       'sep',
       usageAct({ backend: 'agy', account: a.id, accountName: title, brand: 'agy', plan: a.plan }, title),
       disableAct('agy', a),
@@ -569,10 +571,10 @@ export function AccountManager(p: AccountManagerProps) {
     const key = `x:${a.id}`;
     const acts: (RowAct | null | 'sep')[] = [
       !off && !a.active && !a.disabled && a.loggedIn === true ? {
-        key: 'switch', label: codexSwitching === a.id ? '切换中…' : '切换', disabled: codexSwitching !== null, onSelect: () => p.onSwitchCodex?.(a),
+        key: 'switch', icon: 'swap-h', label: codexSwitching === a.id ? '切换中…' : '切换', disabled: codexSwitching !== null, onSelect: () => p.onSwitchCodex?.(a),
       } : null,
       !off && a.loggedIn === true && !a.disabled && !a.delegateDefault ? delegateAct('codex', a.id, '设为委派默认') : null,
-      !a.isDefault ? { key: 'rename', label: '改名', onSelect: () => setEditing(key) } : null,
+      !a.isDefault ? { key: 'rename', label: '改名', icon: 'pencil', onSelect: () => setEditing(key) } : null,
       'sep',
       usageAct({ backend: 'codex', account: a.id, accountName: title, brand: 'codex', plan }, title),
       disableAct('codex', a),
@@ -616,11 +618,12 @@ export function AccountManager(p: AccountManagerProps) {
     if (asMain) badges.push({ text: '主代理', tone: 'delegate' });
     const acts: (RowAct | null | 'sep')[] = [
       !off && !a.active && !a.disabled && a.loggedIn === true ? {
-        key: 'switch', label: codebuddySwitching === a.id ? '切换中…' : '切换', disabled: codebuddySwitching !== null, onSelect: () => p.onSwitchCodeBuddy?.(a),
+        key: 'switch', icon: 'swap-h', label: codebuddySwitching === a.id ? '切换中…' : '切换', disabled: codebuddySwitching !== null, onSelect: () => p.onSwitchCodeBuddy?.(a),
       } : null,
       !off && a.loggedIn === true && !a.disabled && !a.delegateDefault ? delegateAct('codebuddy', a.id, '设为委派默认') : null,
       !off && a.loggedIn === true && !asMain && p.onUseCodeBuddyMain ? {
         key: 'main',
+        icon: 'plus',
         label: mainBusy === a.id ? '添加中…' : '用作主代理',
         title: '在 Claude 账号里加一个走这个 CodeBuddy 账号的主代理账号，切换过去后主会话就用 CodeBuddy 模型',
         disabled: mainBusy !== null,
@@ -629,7 +632,7 @@ export function AccountManager(p: AccountManagerProps) {
           void p.onUseCodeBuddyMain!(a).finally(() => setMainBusy(null));
         },
       } : null,
-      { key: 'rename', label: '改名', onSelect: () => setEditing(key) },
+      { key: 'rename', label: '改名', icon: 'pencil', onSelect: () => setEditing(key) },
       'sep',
       usageAct({ backend: 'codebuddy', account: a.id, accountName: title, brand: 'codebuddy', plan: a.plan }, title),
       disableAct('codebuddy', a),
@@ -672,10 +675,10 @@ export function AccountManager(p: AccountManagerProps) {
         : { kind: 'none' };
     const acts: (RowAct | null | 'sep')[] = [
       !off && !a.active && !a.disabled && a.loggedIn === true ? {
-        key: 'switch', label: dshSwitching === a.id ? '切换中…' : '切换', disabled: dshSwitching !== null, onSelect: () => p.onSwitchDsh?.(a),
+        key: 'switch', icon: 'swap-h', label: dshSwitching === a.id ? '切换中…' : '切换', disabled: dshSwitching !== null, onSelect: () => p.onSwitchDsh?.(a),
       } : null,
       !off && a.loggedIn === true && !a.disabled && !a.delegateDefault ? delegateAct('dsh', a.id, '设为委派默认') : null,
-      { key: 'rename', label: '改名', onSelect: () => setEditing(key) },
+      { key: 'rename', label: '改名', icon: 'pencil', onSelect: () => setEditing(key) },
       'sep',
       usageAct({ backend: 'dsh', account: a.id, accountName: title, brand: 'dsh', plan: a.plan }, title),
       disableAct('dsh', a),
@@ -719,11 +722,11 @@ export function AccountManager(p: AccountManagerProps) {
     const note = a.authType === 'oauth' ? '无额度接口' : '按量计费（无额度接口）';
     const acts: (RowAct | null | 'sep')[] = [
       !off && !a.active && !a.disabled ? {
-        key: 'switch', label: piSwitching === a.id ? '切换中…' : '切换', disabled: piSwitching !== null, onSelect: () => p.onSwitchPi?.(a),
+        key: 'switch', icon: 'swap-h', label: piSwitching === a.id ? '切换中…' : '切换', disabled: piSwitching !== null, onSelect: () => p.onSwitchPi?.(a),
       } : null,
       !off && !a.disabled && !a.delegateDefault ? delegateAct('pi', a.id, '设为委派默认') : null,
-      !off ? { key: 'relogin', label: a.authType === 'oauth' ? '重新登录' : '更换 Key', onSelect: () => p.onReloginPi?.(a) } : null,
-      { key: 'rename', label: '改名', onSelect: () => setEditing(key) },
+      !off ? { key: 'relogin', label: a.authType === 'oauth' ? '重新登录' : '更换 Key', icon: a.authType === 'oauth' ? 'refresh' : 'key', onSelect: () => p.onReloginPi?.(a) } : null,
+      { key: 'rename', label: '改名', icon: 'pencil', onSelect: () => setEditing(key) },
       'sep',
       usageAct({ backend: 'pi', account: a.id, accountName: title, brand: 'pi', plan }, title),
       disableAct('pi', a),
@@ -778,8 +781,12 @@ export function AccountManager(p: AccountManagerProps) {
     <AccountRow
       key={m.key}
       model={m}
-      open={openRow === m.key}
-      onToggle={() => setOpenRow((k) => (k === m.key ? null : m.key))}
+      open={!closedRows.has(m.key)}
+      onToggle={() => setClosedRows((s) => {
+        const next = new Set(s);
+        if (!next.delete(m.key)) next.add(m.key);
+        return next;
+      })}
       removing={removing === m.key}
       onCancelRemove={() => setRemoving(null)}
     />

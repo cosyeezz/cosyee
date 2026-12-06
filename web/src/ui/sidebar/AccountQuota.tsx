@@ -1,6 +1,6 @@
 // 账号的额度显示。所有额度先换成统一的「窗口」（名称、百分比、颜色、重置时间），再按两种样式画：
 // - QuotaBrief：账号弹层里每个账号一行「5h ━━━ 94% 2小时14分后」，只显示最先重置的那个窗口，全部额度在悬浮详情卡（AccountCard）里；
-// - QuotaLines：管理面板卡片里的全部窗口，一条一行「5h ━━━ 71% 2小时30分后重置」，Antigravity 按模型组分段。
+// - QuotaLines：管理面板卡片里的全部窗口，一条一行「5h ━━━ 剩余 29% 2小时30分后重置」（进度条也按剩余），Antigravity 按模型组分段。
 // 名称统一：Claude 的会话窗口和 Antigravity 的 5 小时窗口都叫「5h」，周额度叫「本周」，Kiro 的月度额度叫「本月」。
 // 颜色阈值沿用输入框里的额度面板（severity：normal / warning / critical → 主题色 / 警告色 / 危险色）。
 // 进度条第一次出现时从 0 长到目标值（transform: scaleX + @starting-style），数据刷新时从当前值平滑过渡，减少动态效果时不动。
@@ -249,10 +249,10 @@ export function tightestWindow(ws: QuotaWindow[]): QuotaWindow | null {
   return best;
 }
 
-/** 读屏用的完整说明：「Claude · GPT 5h 63% · 1小时30分后重置」 */
+/** 读屏用的完整说明：「Claude · GPT 5h 剩余 37% · 1小时30分后重置」 */
 export function windowTip(w: QuotaWindow, now?: number): string {
   const r = resetShort(w.resetsAt, now);
-  return `${w.group ? `${w.group} ` : ''}${w.label} ${w.tip ?? w.value ?? `${w.percent}%`}${r ? ` · ${r}` : ''}`;
+  return `${w.group ? `${w.group} ` : ''}${w.label} ${w.tip ?? (w.value ? `已用 ${w.value}` : `剩余 ${remainingOf(w)}%`)}${r ? ` · ${r}` : ''}`;
 }
 
 function Bar({ percent, label, text }: { percent: number; label: string; text?: string }) {
@@ -272,13 +272,18 @@ function Bar({ percent, label, text }: { percent: number; label: string; text?: 
   );
 }
 
+/** 一条窗口：进度条和数字都按剩余显示（和额度看板同一口径），数字前写明「剩余」；Kiro 这类给了用量值的写「已用 x / y」 */
 function Line({ w, now }: { w: QuotaWindow; now?: number }) {
   const reset = w.resetText ?? resetShort(w.resetsAt, now);
+  const left = remainingOf(w);
   return (
     <span className={`cz-acctq__line is-${w.severity}${w.value ? ' is-value' : ''}`}>
       <span className="cz-acctq__name" title={w.label}>{w.label}</span>
-      <Bar percent={w.percent} label={`${w.group ? `${w.group} ` : ''}${w.label}已用`} />
-      <span className="cz-acctq__pct" title={w.tip}>{w.value ?? `${w.percent}%`}</span>
+      <Bar percent={left} label={`${w.group ? `${w.group} ` : ''}${w.label}剩余`} />
+      <span className="cz-acctq__pct" title={w.tip}>
+        <small className="cz-acctq__cap">{w.value ? '已用' : '剩余'}</small>
+        {w.value ?? `${left}%`}
+      </span>
       <span className="cz-acctq__reset" title={reset || undefined}>
         <span className="cz-acctq__dot"> · </span>
         {reset}

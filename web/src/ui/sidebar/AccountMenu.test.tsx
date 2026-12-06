@@ -201,9 +201,9 @@ describe('AccountMenu 弹层', () => {
     expect(first.querySelector('.cz-sidebar__acct-check')).not.toBeNull();
     expect(pickOf('Bob')!.classList.contains('is-active')).toBe(false);
     expect(pickOf('Bob')!.querySelector('.cz-sidebar__acct-check')).toBeNull();
-    // Kiro 行不重复显示「Kiro」套餐标签；组标题右侧只写一次默认窗口 / 单位
+    // Kiro 行不重复显示「Kiro」套餐标签；组标题右侧统一标口径「剩余」
     expect(pickOf('Kiro 主号')!.querySelector('.cz-qb-plan')).toBeNull();
-    expect([...menu()!.querySelectorAll('.cz-qb-grp__unit')].map((e) => e.textContent)).toEqual(['5h', '本月']);
+    expect([...menu()!.querySelectorAll('.cz-qb-grp__unit')].map((e) => e.textContent)).toEqual(['剩余', '剩余']);
     // 账号行没有头像，服务商图标在组名前
     expect(menu()!.querySelector('.cz-sidebar__avatar')).toBeNull();
     expect([...menu()!.querySelectorAll('.cz-qb-grp__label [data-brand]')].map((e) => e.getAttribute('data-brand'))).toEqual(['claude', 'kiro']);
@@ -269,7 +269,7 @@ describe('AccountMenu 弹层', () => {
     expect(pctOf(pickOf('cosyeey')!)).toBe('—');
   });
 
-  it('读取额度：每个账号取剩余最少的窗口，右端大数字是剩余百分比和重置倒计时；没登录的显示需要登录', async () => {
+  it('读取额度：有数据的账号按 5h / 7d 各显一条（剩余百分比与倒计时）；读取失败显示「—」；没登录的显示需要登录', async () => {
     const soon = Date.now() + (2 * 60 + 14) * 60_000;
     routes = {
       'GET /api/accounts': () => ({ body: list([
@@ -289,16 +289,27 @@ describe('AccountMenu 弹层', () => {
     expect(document.querySelectorAll('[data-testid="quota-skeleton"]').length).toBeLessThanOrEqual(2);
     await flush();
     const row0 = pickOf('cosyeey')!;
-    // 本周已用 91% 比 5h 的 32% 更紧张：取它，剩余 9，倒计时显示「2h14m」
-    expect(pctOf(row0)).toBe('9%');
-    expect(row0.querySelector('.cz-qb-pct')?.getAttribute('data-tone')).toBe('warn');
-    // 最紧张的窗口（本周）不是组默认窗口（5h），前面标一下是哪一档
-    expect(row0.querySelector('.cz-qb-win')?.textContent).toBe('7d');
-    // 本周没有重置时间：只显示窗口小标签
-    expect(row0.querySelector('.cz-qb-reset')?.textContent).toBe('7d');
-    const bar = barOf(row0)!;
-    expect(bar.getAttribute('aria-valuenow')).toBe('9');
-    expect(bar.querySelector('.cz-qb-bar__fill')).not.toBeNull();
+    // 5h 在前、7d 在后，每条显示短名、进度条、倒计时与剩余百分比；不再有右侧大数字或 .cz-qb-win
+    expect(row0.classList.contains('has-lines')).toBe(true);
+    expect(row0.querySelector(':scope > .cz-qb-pct')).toBeNull();
+    expect(row0.querySelector('.cz-qb-win')).toBeNull();
+    const qbLines = [...row0.querySelectorAll('.cz-qb-line')];
+    expect(qbLines.map((l) => l.getAttribute('data-win'))).toEqual(['5h', '7d']);
+    expect(qbLines[0].querySelector('.cz-qb-line__win')?.textContent).toBe('5h');
+    expect(qbLines[0].querySelector('.cz-qb-pct.is-line')?.textContent).toBe('68%');
+    expect(qbLines[0].querySelector('.cz-qb-pct.is-line')?.getAttribute('data-tone')).toBe('ok');
+    expect(qbLines[0].querySelector('.cz-qb-reset')?.textContent).toBe('2h14m');
+    const bar5h = barOf(qbLines[0])!;
+    expect(bar5h.getAttribute('aria-label')).toBe('cosyeey 5h剩余');
+    expect(bar5h.getAttribute('aria-valuenow')).toBe('68');
+    expect(bar5h.querySelector('.cz-qb-bar__fill')).not.toBeNull();
+    expect(qbLines[1].querySelector('.cz-qb-line__win')?.textContent).toBe('7d');
+    expect(qbLines[1].querySelector('.cz-qb-pct.is-line')?.textContent).toBe('9%');
+    expect(qbLines[1].querySelector('.cz-qb-pct.is-line')?.getAttribute('data-tone')).toBe('warn');
+    expect(qbLines[1].querySelector('.cz-qb-reset')?.textContent).toBe('');
+    const bar7d = barOf(qbLines[1])!;
+    expect(bar7d.getAttribute('aria-label')).toBe('cosyeey 7d剩余');
+    expect(bar7d.getAttribute('aria-valuenow')).toBe('9');
     // 读取失败：没有进度条，大数字是「—」，右端标「查询失败」
     expect(barOf(pickOf('Bob')!)).toBeNull();
     expect(pctOf(pickOf('Bob')!)).toBe('—');
@@ -409,16 +420,24 @@ describe('管理账号面板', () => {
       'GET /api/usage?account=a1': () => ({ status: 500, body: { error: 'x' } }),
     };
     await openManager();
-    // 额度明细在行的展开详情里：先点行展开
-    click(cardOf('Claude 订阅', 'cosyeey')!.querySelector('.cz-am-row__head')!);
-    const lines = [...cardOf('Claude 订阅', 'cosyeey')!.querySelectorAll('.cz-acctq__line')];
+    // 行默认展开，直接显示各窗口剩余额度与重置时间（展开时不重复显示行头汇总）
+    const c0 = cardOf('Claude 订阅', 'cosyeey')!;
+    expect(c0.querySelector('.cz-am-row__head')?.getAttribute('aria-expanded')).toBe('true');
+    expect(c0.querySelector('.cz-am-pct')).toBeNull();
+    const lines = [...c0.querySelectorAll('.cz-acctq__line')];
     expect(lines.map((l) => l.querySelector('.cz-acctq__name')?.textContent)).toEqual(['5h', '本周']);
-    expect(lines[0].textContent).toContain('32%');
+    expect(lines[0].textContent).toContain('剩余68%');
     expect(lines[0].querySelector('.cz-acctq__reset')?.textContent).toContain('2小时14分后重置');
     expect(lines[1].classList.contains('is-warning')).toBe(true);
-    expect(lines[1].textContent).toContain('91%');
-    // 同一时间只展开一行：展开 Bob 后 cosyeey 的详情收起
-    click(cardOf('Claude 订阅', 'Bob')!.querySelector('.cz-am-row__head')!);
+    expect(lines[1].textContent).toContain('剩余9%');
+    // 点行头收起后显示汇总剩余，再点重新展开
+    click(c0.querySelector('.cz-am-row__head')!);
+    expect(c0.querySelector('.cz-am-row__head')?.getAttribute('aria-expanded')).toBe('false');
+    expect(c0.querySelector('.cz-am-detail')).toBeNull();
+    expect(c0.querySelector('.cz-am-pct')?.textContent).toBe('9%');
+    click(c0.querySelector('.cz-am-row__head')!);
+    expect(c0.querySelector('.cz-am-row__head')?.getAttribute('aria-expanded')).toBe('true');
+    // Bob 也默认展开，直接显示读取失败提示
     expect(cardOf('Claude 订阅', 'Bob')!.textContent).toContain('额度读取失败');
     // 从弹层到管理面板算同一次打开：只读一次已保存值、强制查一次
     expect(calls.filter((c) => c.url.startsWith('/api/usage') && c.url.endsWith('account=default')).map((c) => c.url)).toEqual(['/api/usage?cached=1&account=default', '/api/usage?refresh=1&account=default']);
@@ -441,11 +460,9 @@ describe('管理账号面板', () => {
     };
     try {
       await openManager();
-      // 到期信息在行的展开详情里：先点行展开（同一时间只展开一行）
-      const meta = (sec: string, name: string) => {
-        click(cardOf(sec, name)!.querySelector('.cz-am-row__head')!);
-        return [...(cardOf(sec, name)?.querySelectorAll('.cz-am-detail__meta > span') ?? [])].map((s) => s.textContent);
-      };
+      // 详情默认展开，到期信息直接可见
+      const meta = (sec: string, name: string) =>
+        [...(cardOf(sec, name)?.querySelectorAll('.cz-am-detail__meta > span') ?? [])].map((s) => s.textContent);
       expect(meta('Claude 订阅', 'cosyeey')).toEqual(['订阅约 12/09 到期', '登录至 12/16']);
       expect(cardOf('Claude 订阅', 'cosyeey')!.querySelector('.cz-am-detail__meta > span')?.getAttribute('title')).toContain('按订阅开始日 2026/11/09 每月推算');
       expect(meta('Claude 订阅', 'WarnUser')).toEqual(['登录 3 天后失效']);
@@ -692,7 +709,7 @@ describe('Antigravity 多账号', () => {
     expect(btnIn(mgr, '登录 Antigravity')).toBeDefined();
   });
 
-  it('agy 额度：弹层取最先重置的窗口，管理面板按模型组列出全部窗口；没登录的不显示额度', async () => {
+  it('agy 额度：弹层只显示 Gemini 组的 5h / 7d，管理面板按模型组列出全部窗口（剩余口径）；没登录的不显示额度', async () => {
     const t = Date.now();
     const quota = {
       at: 1,
@@ -715,31 +732,38 @@ describe('Antigravity 多账号', () => {
     expect(calls.some((c) => c.url === '/api/agy-accounts?refresh=1')).toBe(true);
     const row = agyRowOf('me@example.com')!;
     expect(row.querySelector('.cz-qb-plan')?.textContent).toContain('Pro'); // 看板里套餐原样显示（目前是 Google AI Pro，管理面板里缩写成 Pro）
-    // 三个窗口里 Claude · GPT 的 5h 已用 100%（剩余 0）最紧张：大数字 0% 标红
-    expect(pctOf(row)).toBe('0%');
-    expect(row.querySelector('.cz-qb-pct')?.getAttribute('data-tone')).toBe('danger');
-    expect(row.querySelector('.cz-qb-reset')?.textContent).toMatch(/^(1h00m|60m)$/);
-    const bar = barOf(row)!;
-    expect(bar.getAttribute('aria-valuenow')).toBe('0');
-    expect(bar.getAttribute('aria-label')).toBe('me@example.com 剩余');
-    // 最紧张的窗口正好是组默认窗口（5h），不重复标窗口小标签
+    // Antigravity 在看板里只展示 Gemini 组的 5h（剩余 88%）与 7d（剩余 15%）
+    const qbLines = [...row.querySelectorAll('.cz-qb-line')];
+    expect(qbLines.map((l) => l.getAttribute('data-win'))).toEqual(['5h', '7d']);
+    expect(qbLines[0].querySelector('.cz-qb-pct.is-line')?.textContent).toBe('88%');
+    expect(qbLines[0].querySelector('.cz-qb-pct.is-line')?.getAttribute('data-tone')).toBe('ok');
+    expect(qbLines[0].querySelector('.cz-qb-reset')?.textContent).toMatch(/^(3h00m|2h59m)$/);
+    expect(barOf(qbLines[0])!.getAttribute('aria-valuenow')).toBe('88');
+    expect(barOf(qbLines[0])!.getAttribute('aria-label')).toBe('me@example.com 5h剩余');
+    expect(qbLines[1].querySelector('.cz-qb-pct.is-line')?.textContent).toBe('15%');
+    expect(qbLines[1].querySelector('.cz-qb-pct.is-line')?.getAttribute('data-tone')).toBe('warn');
+    expect(barOf(qbLines[1])!.getAttribute('aria-valuenow')).toBe('15');
+    expect(barOf(qbLines[1])!.getAttribute('aria-label')).toBe('me@example.com 7d剩余');
     expect(row.querySelector('.cz-qb-win')).toBeNull();
 
     click(button('管理账号')!);
     await flush();
     const card = cardOf('Antigravity', 'me@example.com')!;
-    click(card.querySelector('.cz-am-row__head')!); // 展开详情
-    expect(card.querySelector('.cz-am-row__head [role="progressbar"]')?.getAttribute('aria-valuenow')).toBe('0'); // 行上的细条：最紧张窗口剩余 0%
+    // 默认展开，行头不显示汇总细条，详情按模型组列出全部窗口（剩余口径）
+    expect(card.querySelector('.cz-am-row__head')?.getAttribute('aria-expanded')).toBe('true');
+    expect(card.querySelector('.cz-am-row__head [role="progressbar"]')).toBeNull();
     const bars = [...card.querySelectorAll('.cz-am-detail [role="progressbar"]')];
-    expect(bars.map((b) => b.getAttribute('aria-label'))).toEqual(['Gemini 5h已用', 'Gemini 本周已用', 'Claude · GPT 5h已用']);
-    expect(bars.map((b) => b.getAttribute('aria-valuenow'))).toEqual(['12', '85', '100']);
+    expect(bars.map((b) => b.getAttribute('aria-label'))).toEqual(['Gemini 5h剩余', 'Gemini 本周剩余', 'Claude · GPT 5h剩余']);
+    expect(bars.map((b) => b.getAttribute('aria-valuenow'))).toEqual(['88', '15', '0']);
     expect([...card.querySelectorAll('.cz-acctq__grp-name')].map((g) => g.textContent)).toEqual(['Gemini', 'Claude · GPT']);
-    expect(card.querySelector('.cz-acctq__line.is-warning')?.textContent).toContain('85%');
+    expect(card.querySelector('.cz-acctq__line.is-warning')?.textContent).toContain('剩余15%');
     expect(card.querySelector('.cz-acctq__updated')?.textContent).toContain('更新');
+    // 收起后行头显示汇总细条：最紧张窗口（Claude · GPT 5h）剩余 0%
+    click(card.querySelector('.cz-am-row__head')!);
+    expect(card.querySelector('.cz-am-row__head [role="progressbar"]')?.getAttribute('aria-valuenow')).toBe('0');
     // 没登录：第二行只有「需要登录」和「重新登录」，不显示额度（异常行不再显示邮箱副标题）
     const off = cardOf('Antigravity', '工作')!;
     expect(off.querySelector('.cz-am-problem')?.textContent).toContain('需要登录');
-    click(off.querySelector('.cz-am-row__head')!);
     expect(off.querySelector('.cz-acctq-lines')).toBeNull();
     expect(btnIn(off, '重新登录')).toBeDefined();
   });
@@ -1264,7 +1288,7 @@ describe('账号弹层分组与边界', () => {
 
     const groups = [...menu()!.querySelectorAll('.cz-qb-grp')];
     expect(groups.map((g) => g.getAttribute('aria-label'))).toEqual(['Claude 订阅', 'Kiro', 'Antigravity']);
-    expect(groups.map((g) => g.querySelector('.cz-qb-grp__label')?.textContent)).toEqual(['Claude 订阅5h', 'Kiro本月', 'Antigravity5h']);
+    expect(groups.map((g) => g.querySelector('.cz-qb-grp__label')?.textContent)).toEqual(['Claude 订阅剩余', 'Kiro剩余', 'Antigravity剩余']);
 
     // 看板只读：点击不发任何切换请求
     click(pickOf('Bob')!);
@@ -1564,8 +1588,9 @@ describe('管理账号：眼睛按钮（在额度面板显示）', () => {
     expect(calls.find((c) => c.url === '/api/quota-panel-account')?.body).toEqual({ family: 'claude', id: 'a1', shown: false });
     expect(eye(cardOf('Claude 订阅', 'Bob'))!.getAttribute('aria-pressed')).toBe('false');
     expect(section('Claude 订阅')!.querySelector('.cz-am-main__count')?.textContent).toBe('2 个 · 1 个在额度面板');
-    // 点眼睛不会展开行
-    expect(cardOf('Claude 订阅', 'Bob')!.querySelector('.cz-am-detail')).toBeNull();
+    // 点眼睛不会切换行的展开/收起状态（保持默认展开）
+    expect(cardOf('Claude 订阅', 'Bob')!.querySelector('.cz-am-row__head')?.getAttribute('aria-expanded')).toBe('true');
+    expect(cardOf('Claude 订阅', 'Bob')!.querySelector('.cz-am-detail')).not.toBeNull();
 
     // 再打开：shown=true
     click(eye(cardOf('Claude 订阅', 'Bob'))!);
