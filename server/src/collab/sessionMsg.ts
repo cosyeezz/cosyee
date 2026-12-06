@@ -100,6 +100,8 @@ export interface SessionMsgDelivery {
   createCwd?: string;
   /** 交接任务：新建会话时绑定该账号并设模型 / 思考程度 */
   handoff?: HandoffChoice;
+  /** 交接的原会话 id（只在本机交接新建时带） */
+  handoffFrom?: string;
 }
 
 export interface SessionMsgManager {
@@ -287,6 +289,7 @@ export class SessionMessenger {
         source: 'peer',
         ...(creating ? { createCwd: cwd } : {}),
         ...(handoff ? { handoff } : {}),
+        ...(handoff && isSafeId(fromSession) ? { handoffFrom: fromSession } : {}),
       });
     } catch (e) {
       this.log(`投递给 ${toSession} 暂时失败，稍后重试：${errMsg(e)}`);

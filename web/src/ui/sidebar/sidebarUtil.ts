@@ -30,6 +30,50 @@ export function excludePinned(sessions: SessionSummary[], pinned: SessionSummary
   return sessions.filter((s) => !ids.has(s.id));
 }
 
+/** 会话是从哪个原会话接续来的（计划「新会话执行」/ 账号「交给新会话」）；没有返回 undefined */
+export const originIdOf = (s: SessionSummary): string | undefined => s.origin?.sessionId ?? s.planFrom?.sessionId;
+
+/** 列表里的一行：接续会话本身 + 收在它下面的原会话链（近 → 远） */
+export interface OriginNest {
+  session: SessionSummary;
+  origins: SessionSummary[];
+}
+
+/**
+ * 接续会话折叠：原会话不再单独占一行，收到接续它的会话下面；原会话本身也是接续来的就沿来源继续往前收。
+ * 只在同一份列表里归并（原会话已置顶、已删除或在别的组时不收，照常显示）；一个原会话被多个会话接续时归给列表里靠前（更近活跃）的那个。
+ * 来源成环时环上的会话照常单独显示。顺序沿用传入顺序。
+ */
+export function nestOrigins(list: SessionSummary[]): OriginNest[] {
+  const byId = new Map(list.map((s) => [s.id, s]));
+  /** 原会话 id → 收它的接续会话 id */
+  const childOf = new Map<string, string>();
+  for (const s of list) {
+    const o = originIdOf(s);
+    if (o && o !== s.id && byId.has(o) && !childOf.has(o)) childOf.set(o, s.id);
+  }
+  if (childOf.size === 0) return list.map((session) => ({ session, origins: [] }));
+  const chains = new Map<string, SessionSummary[]>();
+  const covered = new Set<string>();
+  for (const root of list) {
+    if (childOf.has(root.id)) continue;
+    const chain: SessionSummary[] = [];
+    const seen = new Set([root.id]);
+    let cur = root;
+    for (;;) {
+      const o = originIdOf(cur);
+      if (!o || seen.has(o) || childOf.get(o) !== cur.id) break;
+      const next = byId.get(o)!;
+      chain.push(next);
+      seen.add(o);
+      covered.add(o);
+      cur = next;
+    }
+    if (chain.length > 0) chains.set(root.id, chain);
+  }
+  return list.filter((s) => !covered.has(s.id)).map((session) => ({ session, origins: chains.get(session.id) ?? [] }));
+}
+
 export interface WorkspaceGroup {
   path: string;
   name: string;

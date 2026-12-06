@@ -1,4 +1,5 @@
 // 会话行：主按钮（状态点 + 标题 + 时间）+ 悬停时出现的「⋯」操作菜单（置顶、切换账号、删除），右键整行也能打开。
+// 接续会话（计划新会话执行 / 交给新会话）在「⋯」左边多一个展开按钮，展开后原会话缩进列在本行下面。
 import { memo, useMemo, useRef, useState, type MouseEvent } from 'react';
 import type { SessionSummary } from '@cosyee/shared';
 import { ACTION_ICON_SIZE } from './ActionButtons';
@@ -24,9 +25,19 @@ export interface SessionRowProps {
   account?: RowAccountMenu;
   /** 菜单里「定位执行会话 / 定位计划来源」：跳到会话并高亮计划工具行；不传则没有 */
   onLocate?: (sessionId: string, toolUseId?: string) => void;
+  /** 收在本行下面的原会话个数（接续会话折叠）；大于 0 且传了 onToggleOrigins 时「⋯」左边出现展开按钮 */
+  originCount?: number;
+  originsOpen?: boolean;
+  onToggleOrigins?: (id: string) => void;
+  /** 本行是收在接续会话下面的原会话 */
+  nested?: boolean;
 }
 
-export const SessionRow = memo(function SessionRow({ session: s, active, now, workspaceLabel, onSelect, onTogglePin, onDelete, account, onLocate }: SessionRowProps) {
+export const SessionRow = memo(function SessionRow({
+  session: s, active, now, workspaceLabel, onSelect, onTogglePin, onDelete, account, onLocate,
+  originCount = 0, originsOpen = false, onToggleOrigins, nested = false,
+}: SessionRowProps) {
+  const hasOrigins = originCount > 0 && !!onToggleOrigins;
   const running = s.dot === 'running' || s.dot === 'waiting';
   // 标题下方的小字：来源机器（跨机会话，列表与置顶区都显示）或工作空间（置顶区）· 账号名（会话所用账号，切换中显示目标）
   const localMachine = useLocalMachine(Boolean(s.peer));
@@ -63,7 +74,7 @@ export const SessionRow = memo(function SessionRow({ session: s, active, now, wo
   return (
     <div
       role="listitem"
-      className={`cz-sidebar__row${active ? ' is-active' : ''}${sub ? ' has-sub' : ''}${menu ? ' is-menu-open' : ''}`}
+      className={`cz-sidebar__row${active ? ' is-active' : ''}${sub ? ' has-sub' : ''}${menu ? ' is-menu-open' : ''}${hasOrigins ? ' has-origins' : ''}${nested ? ' is-nested' : ''}`}
       onContextMenu={(e: MouseEvent) => {
         e.preventDefault();
         openMenu({ x: e.clientX, y: e.clientY });
@@ -101,6 +112,22 @@ export const SessionRow = memo(function SessionRow({ session: s, active, now, wo
       </button>
       {/* 移过操作按钮是去卡片的必经之路，只在按下时关卡片 */}
       <div className="cz-sidebar__actions" onPointerDown={() => card?.closeNow()}>
+        {hasOrigins && (
+          <button
+            type="button"
+            className={`cz-sidebar__act${originsOpen ? ' is-on' : ''}`}
+            title={originsOpen ? '收起原会话' : `展开原会话（${originCount}）`}
+            aria-label={originsOpen ? '收起原会话' : `展开原会话（${originCount}）`}
+            aria-expanded={originsOpen}
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleOrigins!(s.id);
+            }}
+            onDoubleClick={(e) => e.stopPropagation()}
+          >
+            <Icon name="chevron" open={originsOpen} size={ACTION_ICON_SIZE} />
+          </button>
+        )}
         <button
           ref={moreRef}
           type="button"

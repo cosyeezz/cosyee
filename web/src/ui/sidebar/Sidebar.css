@@ -356,6 +356,26 @@
 .cz-sidebar__row:hover .cz-sidebar__row-main,
 .cz-sidebar__row:focus-within .cz-sidebar__row-main,
 .cz-sidebar__row.is-menu-open .cz-sidebar__row-main { padding-right: 32px; }
+/* 接续会话多一个展开按钮：两个 24px 按钮 + 间距 */
+.cz-sidebar__row.has-origins:is(:hover, :focus-within, .is-menu-open) .cz-sidebar__row-main { padding-right: 58px; }
+
+/* 收在接续会话下面的原会话：缩进，左侧一条细引导线表示从属 */
+.cz-sidebar__origins {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-left: 14px;
+  padding-left: 4px;
+  border-left: 1px solid var(--border);
+  animation: cz-origins-in var(--dur-fast) var(--ease);
+}
+@keyframes cz-origins-in {
+  from { opacity: 0; transform: translateY(-4px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cz-sidebar__origins { animation: none; }
+}
+:root[data-motion="reduce"] .cz-sidebar__origins { animation: none; }
 
 /* ───── 行内操作按钮（会话行 / 工作空间行 / 已删除行共用） ───── */
 .cz-sidebar__actions {

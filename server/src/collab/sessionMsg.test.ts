@@ -245,13 +245,23 @@ describe('交接：session_send 消费待交接记录', () => {
     expect(JSON.parse(db.getMailIn(res.msgId)!.payload)).toMatchObject({ create: true, handoff: HANDOFF });
     expect(manager.pending.has(FROM)).toBe(false);
     await mailbox.drainDispatch();
-    expect(manager.delivered[0]).toMatchObject({ toId: res.sessionId, handoff: HANDOFF });
+    expect(manager.delivered[0]).toMatchObject({ toId: res.sessionId, handoff: HANDOFF, handoffFrom: FROM });
     expect(manager.delivered[0].text.split('\n').at(-1)).toBe(SESSION_MSG_HANDOFF_NOTE);
     expect(parseSessionMsgFooter(manager.delivered[0].text)?.body).toBe('交接说明');
     // 只消费一次：同一发送方再次新建不再带 handoff
     const again = await messenger.send(FROM, { message: '另一个' });
     if (!again.ok) throw new Error('unreachable');
     expect(JSON.parse(db.getMailIn(again.msgId)!.payload).handoff).toBeUndefined();
+    mailbox.stop();
+    db.close();
+  });
+
+  it('普通新建（无待交接记录）不带 handoffFrom', async () => {
+    const { messenger, mailbox, db, manager } = setup();
+    const res = await messenger.send(FROM, { message: '普通' });
+    if (!res.ok) throw new Error('unreachable');
+    await mailbox.drainDispatch();
+    expect(manager.delivered[0].handoffFrom).toBeUndefined();
     mailbox.stop();
     db.close();
   });
@@ -267,7 +277,7 @@ describe('交接：session_send 消费待交接记录', () => {
     expect(manager.taken).toEqual([]);
     expect(manager.pending.get(FROM)).toEqual(HANDOFF);
     await mailbox.drainDispatch();
-    expect(manager.delivered.every((d) => d.handoff === undefined)).toBe(true);
+    expect(manager.delivered.every((d) => d.handoff === undefined && d.handoffFrom === undefined)).toBe(true);
     mailbox.stop();
     db.close();
   });
@@ -286,6 +296,7 @@ describe('交接：session_send 消费待交接记录', () => {
     });
     await mailbox.drainDispatch();
     expect(manager.delivered[0].handoff).toBeUndefined();
+    expect(manager.delivered[0].handoffFrom).toBeUndefined();
     expect(manager.delivered[0].text).not.toContain(SESSION_MSG_HANDOFF_NOTE);
     mailbox.stop();
     db.close();

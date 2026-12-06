@@ -160,6 +160,34 @@ describe('Sidebar', () => {
     expect(document.querySelector('.cz-sidebar__pinned')).toBeNull();
   });
 
+  it('接续会话：原会话收在它下面，「⋯」左边的展开按钮展开 / 收起；选中收起的原会话时自动展开', () => {
+    const sessions = [
+      s('c', 'Exec', { origin: { sessionId: 'b', kind: 'handoff' } }),
+      s('a', 'Plan'),
+      s('b', 'Handoff', { origin: { sessionId: 'a', kind: 'plan' } }),
+    ];
+    mount(<Sidebar {...props({ sessions })} />);
+    expect(listTitles()).toEqual(['Exec']);
+    const toggle = byLabel('展开原会话（2）')!;
+    expect(toggle.nextElementSibling?.getAttribute('aria-label')).toBe('更多操作');
+    click(toggle);
+    expect(listTitles()).toEqual(['Exec', 'Handoff', 'Plan']);
+    expect(document.querySelectorAll('.cz-sidebar__origins .cz-sidebar__row.is-nested').length).toBe(2);
+    click(byLabel('收起原会话')!);
+    expect(listTitles()).toEqual(['Exec']);
+    // 搜索时平铺
+    click(byLabel('搜索')!);
+    typeInto(document.querySelector('input') as HTMLInputElement, 'plan');
+    expect(listTitles()).toEqual(['Plan']);
+  });
+
+  it('当前会话是收起的原会话时，接续会话自动展开', () => {
+    const sessions = [s('b', 'New', { origin: { sessionId: 'a', kind: 'handoff' } }), s('a', 'Old')];
+    mount(<Sidebar {...props({ sessions, currentSessionId: 'a' })} />);
+    expect(listTitles()).toEqual(['New', 'Old']);
+    expect(document.querySelector('.cz-sidebar__row.is-nested.is-active')).not.toBeNull();
+  });
+
   it('会话列表按工作空间分组：每个工作空间一组，组头显示名字', () => {
     const sessions = [s('a', 'Alpha'), s('z', 'Zed', { cwd: 'D:\\axiom' })];
     mount(<Sidebar {...props({ sessions })} />);

@@ -281,6 +281,8 @@ export interface PlanStore {
   upsert(sessionId: string, rec: { promptId: string; toolUseId?: string; status: PlanStatus; at: number; handoffTo?: string }): void;
   get(sessionId: string, promptId: string): PlanRecord | undefined;
   setOrigin(newId: string, origin: { sessionId: string; toolUseId?: string }): void;
+  /** 交给新会话新建的会话：记 新会话 → 原会话 */
+  setHandoffOrigin?(newId: string, fromId: string): void;
   forget(sessionId: string): void;
 }
 
@@ -1733,6 +1735,8 @@ export class Manager {
     createCwd?: string;
     /** 交接任务：新建会话时绑定到该账号并用指定模型 / 思考程度（校验不过退回服务端默认配置） */
     handoff?: HandoffChoice;
+    /** 交接的原会话 id：新建且带 handoff 时记为新会话的来源 */
+    handoffFrom?: string;
   }): Promise<'ok' | 'not_found' | 'bad_cwd'> {
     this.requireId(p.toId);
     this.requireMsgId(p.msgId);
@@ -1763,6 +1767,7 @@ export class Manager {
     });
     this.deliveredSessionMsgs.add(p.msgId);
     if (creating) {
+      if (p.handoff && p.handoffFrom && p.handoffFrom !== p.toId) this.plans?.setHandoffOrigin?.(p.toId, p.handoffFrom);
       try {
         this.onSessionCreated?.(p.toId, cwd!);
       } catch { /* 通知失败不影响投递 */ }

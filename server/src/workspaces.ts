@@ -132,6 +132,8 @@ export interface PersistedState {
   planOrigins: Record<string, PlanOrigin>;
   /** 跨机协同来源：sessionId → 来源机器与来源会话（每次请求刷新 title） */
   sessionPeers?: Record<string, PeerOrigin>;
+  /** 账号「交给新会话」新建的会话：新会话 id → 原会话 id（只记本机交接新建） */
+  handoffOrigins: Record<string, { sessionId: string }>;
   /** 跨机协同设置（工作空间等） */
   collab?: CollabSettings;
 }
@@ -630,7 +632,7 @@ function applySubagentPresetsV2(cfg: SubagentConfig): void {
 function emptyState(): PersistedState {
   const subagents = structuredClone(DEFAULT_SUBAGENTS);
   const profiles = ToolProfiles.migrate({ subagents, disabledTools: [], disabledAgents: [] });
-  return { workspaces: [], current: null, unread: {}, defaults: null, accountConfigs: {}, handoffPrefs: {}, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveEnabled: true, sessionConfigs: {}, forks: {}, replies: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, sessions: {} }, delegateDefaultAccounts: {}, disabledAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, speech: { ...DEFAULT_SPEECH_SETTINGS, hotwords: [] }, translate: copyTranslateConfig(DEFAULT_TRANSLATE_CONFIG), delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {}, plans: {}, planOrigins: {}, sessionPeers: {}, collab: {} };
+  return { workspaces: [], current: null, unread: {}, defaults: null, accountConfigs: {}, handoffPrefs: {}, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveEnabled: true, sessionConfigs: {}, forks: {}, replies: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, sessions: {} }, delegateDefaultAccounts: {}, disabledAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, speech: { ...DEFAULT_SPEECH_SETTINGS, hotwords: [] }, translate: copyTranslateConfig(DEFAULT_TRANSLATE_CONFIG), delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {}, plans: {}, planOrigins: {}, handoffOrigins: {}, sessionPeers: {}, collab: {} };
 }
 
 function entries(v: unknown): [string, Record<string, unknown>][] {
@@ -754,6 +756,14 @@ function sanitize(raw: unknown): PersistedState {
   }
   if (Array.isArray(o.knownTools)) {
     for (const t of o.knownTools) {
+  if (o.handoffOrigins && typeof o.handoffOrigins === 'object' && !Array.isArray(o.handoffOrigins)) {
+    for (const [newId, v] of Object.entries(o.handoffOrigins as Record<string, unknown>)) {
+      const e = v as Record<string, unknown> | null;
+      if (!isSafeId(newId) || !e || typeof e !== 'object') continue;
+      if (typeof e.sessionId !== 'string' || !isSafeId(e.sessionId) || e.sessionId === newId) continue;
+      s.handoffOrigins[newId] = { sessionId: e.sessionId };
+    }
+  }
       if (typeof t === 'string' && TOOL_NAME_RE.test(t) && !s.knownTools.includes(t)) s.knownTools.push(t);
     }
   }

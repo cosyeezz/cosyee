@@ -168,6 +168,12 @@ describe('video 设置校验与持久化', () => {
           '../evil': { sessionId: sid }, // 非法 key 丢弃
           [delId]: { sessionId: sid, toolUseId: 'tu_d' },
         },
+        handoffOrigins: {
+          [newId]: { sessionId: sid },
+          [sid]: { sessionId: sid },
+          '../evil': { sessionId: sid },
+          [delId]: { sessionId: '../x' },
+        },
         deleted: {
           [delId]: { cwd: '/tmp/ws', title: 'deleted', deletedAt: 999 },
         },
@@ -200,6 +206,8 @@ describe('video 设置校验与持久化', () => {
       [newId]: { sessionId: sid, toolUseId: 'tu_h' },
       [delId]: { sessionId: sid, toolUseId: 'tu_d' },
     });
+
+    expect(store.state.handoffOrigins).toEqual({ [newId]: { sessionId: sid } });
 
     // 软删除清 pinned 但不删 plans / planOrigins
     expect(store.state.pinned[delId]).toBeUndefined();

@@ -473,7 +473,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     planOf: (id) => {
       const list = store.state.plans[id];
       const origin = store.state.planOrigins[id];
-      if ((!list || list.length === 0) && !origin) return null;
+      const hOrigin = store.state.handoffOrigins[id];
+      if ((!list || list.length === 0) && !origin && !hOrigin) return null;
       const last = list && list.length > 0 ? list[list.length - 1] : undefined;
       const plan = last
         ? {
@@ -493,6 +494,11 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
         ...(plan ? { plan } : {}),
         ...(planHandoffs && planHandoffs.length > 0 ? { planHandoffs } : {}),
         ...(planFrom ? { planFrom } : {}),
+        ...(origin
+          ? { origin: { sessionId: origin.sessionId, kind: 'plan' as const } }
+          : hOrigin
+            ? { origin: { sessionId: hOrigin.sessionId, kind: 'handoff' as const } }
+            : {}),
       };
     },
     persistentOf: (id) => manager.persistentTasks(id),
@@ -1010,8 +1016,24 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
         }
         store.save();
       },
+      setHandoffOrigin: (newId, fromId) => {
+        delete store.state.handoffOrigins[newId];
+        store.state.handoffOrigins[newId] = { sessionId: fromId };
+        const keys = Object.keys(store.state.handoffOrigins);
+        let excess = keys.length - MAX_PLAN_SESSIONS;
+        for (const k of keys) {
+          if (excess <= 0) break;
+          delete store.state.handoffOrigins[k];
+          excess--;
+        }
+        store.save();
+      },
       forget: (sessionId) => {
         let dirty = false;
+        if (store.state.handoffOrigins[sessionId]) {
+          delete store.state.handoffOrigins[sessionId];
+          dirty = true;
+        }
         if (store.state.plans[sessionId]) {
           delete store.state.plans[sessionId];
           dirty = true;

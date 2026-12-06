@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { SessionSummary, Workspace } from '@cosyee/shared';
-import { COLLAB_GROUP_KEY, displayTitle, excludePinned, filterByTitle, collabGroup, groupByWorkspace, samePath, workspaceName } from './sidebarUtil';
+import { COLLAB_GROUP_KEY, displayTitle, excludePinned, filterByTitle, collabGroup, groupByWorkspace, nestOrigins, samePath, workspaceName } from './sidebarUtil';
 
 const mk = (id: string, title: string): SessionSummary => ({ id, cwd: 'F:\\a', title, lastActiveAt: 0, dot: null, pinned: null });
 
@@ -58,5 +58,38 @@ describe('sidebarUtil', () => {
       title: 'C:\\collab',
     });
     expect(collabGroup([local], 'C:\\collab')).toBeNull();
+  });
+
+  describe('nestOrigins', () => {
+    const from = (s: SessionSummary, o: string, kind: 'plan' | 'handoff' = 'handoff'): SessionSummary => ({ ...s, origin: { sessionId: o, kind } });
+    const shape = (list: SessionSummary[]) => nestOrigins(list).map((n) => [n.session.id, n.origins.map((o) => o.id)]);
+
+    it('原会话收到接续会话下面，沿来源一路往前收，顺序沿用传入顺序', () => {
+      const c = from(mk('c', '执行'), 'b', 'plan');
+      const b = from(mk('b', '交接后'), 'a');
+      expect(shape([mk('x', '无关'), c, mk('a', '最早'), b])).toEqual([['x', []], ['c', ['b', 'a']]]);
+    });
+
+    it('原会话比接续会话排得靠前（后来又活跃过）也一样收起', () => {
+      expect(shape([mk('a', '原'), from(mk('b', '新'), 'a')])).toEqual([['b', ['a']]]);
+    });
+
+    it('只认 planFrom 的旧数据也能归并', () => {
+      const b: SessionSummary = { ...mk('b', '执行'), planFrom: { sessionId: 'a' } };
+      expect(shape([b, mk('a', '计划')])).toEqual([['b', ['a']]]);
+    });
+
+    it('原会话不在列表里（置顶 / 删除 / 别的组）时照常单独显示', () => {
+      expect(shape([from(mk('b', '新'), 'gone'), mk('x', 'x')])).toEqual([['b', []], ['x', []]]);
+    });
+
+    it('一个原会话被两个会话接续，归给靠前的那个', () => {
+      expect(shape([from(mk('b1', '一'), 'a'), from(mk('b2', '二'), 'a'), mk('a', '原')])).toEqual([['b1', ['a']], ['b2', []]]);
+    });
+
+    it('来源成环时照常单独显示，不丢会话', () => {
+      const list = [from(mk('a', 'A'), 'b'), from(mk('b', 'B'), 'a')];
+      expect(shape(list)).toEqual([['a', []], ['b', []]]);
+    });
   });
 });

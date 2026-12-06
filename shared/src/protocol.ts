@@ -86,6 +86,8 @@ export interface SessionSummary {
   planHandoffs?: { toolUseId: string; to: string }[];
   /** 这个会话是执行别的会话的计划而新建的：来源会话与计划块 tool_use id */
   planFrom?: { sessionId: string; toolUseId?: string };
+  /** 这个会话是从哪个原会话接续来的（计划「新会话执行」= plan，账号「交给新会话」= handoff）；侧栏据此把原会话收在新会话下 */
+  origin?: { sessionId: string; kind: 'plan' | 'handoff' };
   /** 正在跑的常驻后台任务数（不卡住一轮）；0 不带 */
   persistent?: number;
   /** 跨机协同：这个会话是别的机器上的 agent 委派过来的（来源机器与来源会话）；本机自己发起的会话不带 */

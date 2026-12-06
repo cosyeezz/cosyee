@@ -349,7 +349,9 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
               plan: { status: 'handoff', toolUseId: 'tu_1', handoffTo: '22222222-2222-4222-8222-222222222222', at: 100 },
               planHandoffs: [{ toolUseId: 'tu_1', to: '22222222-2222-4222-8222-222222222222' }],
             }
-          : null,
+          : id === '33333333-3333-4333-8333-333333333333'
+            ? { origin: { sessionId: SID, kind: 'handoff' as const } }
+            : null,
       persistentOf: (id) => (id === SID ? 2 : 0),
     });
 
@@ -364,6 +366,8 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
     expect('planHandoffs' in other).toBe(false);
     expect('planFrom' in other).toBe(false);
     expect('persistent' in other).toBe(false);
+    expect(withPlan.origin).toBeUndefined();
+    expect(sessions.placeholder('33333333-3333-4333-8333-333333333333', dir)!.origin).toEqual({ sessionId: SID, kind: 'handoff' });
   });
 
   it('订阅快照在 waiting 有值时补发 t:"waiting"', async () => {

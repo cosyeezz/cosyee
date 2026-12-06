@@ -2,7 +2,7 @@
 // 工作空间的选择在新会话的输入框左下角（WorkspaceMenu），不在侧栏里。
 // 批量操作放在各自区块的标题行上（悬停出现）：工作空间组头 = 删除这一组的全部会话；已删除标题 = 全部恢复 / 全部永久删除。
 // 受控组件，数据与回调全部来自 props；搜索词是纯界面状态，留在组件内。
-import { memo, Suspense, useCallback, useEffect, useMemo, useState, type CSSProperties } from 'react';
+import { Fragment, memo, Suspense, useCallback, useEffect, useMemo, useState, type CSSProperties } from 'react';
 import type { Account, ApiModelMap, DeletedSession, SessionSummary, Workspace } from '@cosyee/shared';
 import { useVisibleInterval } from '../../core/visibility';
 import { scheduleIdle } from '../../core/idle';
@@ -20,7 +20,7 @@ import { SearchRow } from './SearchRow';
 import { SessionCardProvider, useSessionCard } from './SessionCard';
 import { SessionRow } from './SessionRow';
 import type { RowAccountMenu } from './SessionRowMenu';
-import { collabGroup, excludePinned, filterByTitle, groupByWorkspace, samePath, workspaceName } from './sidebarUtil';
+import { collabGroup, displayTitle, excludePinned, filterByTitle, groupByWorkspace, nestOrigins, samePath, workspaceName } from './sidebarUtil';
 import { usePendingSelect } from './usePendingSelect';
 import { LiquidCapsule } from '../motion/LiquidCapsule';
 import './Sidebar.css';
@@ -113,6 +113,28 @@ export const Sidebar = memo(function Sidebar({
     return collab ? [...wsGroups, collab] : wsGroups;
   }, [sessions, pinned, query, workspaces, searching, collabDir]);
   const listEmpty = groups.every((g) => g.sessions.length === 0);
+  // 接续会话折叠：原会话收到接续它的会话下面（搜索时平铺，免得匹配的原会话被藏起来）。g.sessions 保持完整，整组删除不漏
+  const nests = useMemo(
+    () => new Map(groups.map((g) => [g.path, searching ? g.sessions.map((session) => ({ session, origins: [] })) : nestOrigins(g.sessions)])),
+    [groups, searching],
+  );
+  /** 展开了原会话的接续会话 id */
+  const [originsOpen, setOriginsOpen] = useState<string[]>([]);
+  const toggleOrigins = useCallback(
+    (id: string) => setOriginsOpen((ids) => (ids.includes(id) ? ids.filter((x) => x !== id) : [...ids, id])),
+    [],
+  );
+  // 选中的会话收在某个接续会话下面时自动展开那一行，不让选中行藏起来
+  useEffect(() => {
+    if (!activeId) return;
+    for (const list of nests.values()) {
+      const hit = list.find((n) => n.origins.some((o) => o.id === activeId));
+      if (hit) {
+        setOriginsOpen((ids) => (ids.includes(hit.session.id) ? ids : [...ids, hit.session.id]));
+        return;
+      }
+    }
+  }, [activeId, nests]);
   const toggleGroup = useCallback(
     (path: string) =>
       setFolded((f) => (f.some((p) => samePath(p, path)) ? f.filter((p) => !samePath(p, path)) : [...f, path])),
@@ -193,9 +215,28 @@ export const Sidebar = memo(function Sidebar({
                 </div>
                 {open && g.sessions.length > 0 && (
                   <div className="cz-sidebar__group-body" role="list">
-                    {g.sessions.map((x) => (
-                      <SessionRow key={x.id} session={x} active={x.id === activeId} {...rowProps} />
-                    ))}
+                    {(nests.get(g.path) ?? []).map(({ session: x, origins }) => {
+                      const showOrigins = origins.length > 0 && originsOpen.includes(x.id);
+                      return (
+                        <Fragment key={x.id}>
+                          <SessionRow
+                            session={x}
+                            active={x.id === activeId}
+                            originCount={origins.length}
+                            originsOpen={showOrigins}
+                            onToggleOrigins={toggleOrigins}
+                            {...rowProps}
+                          />
+                          {showOrigins && (
+                            <div className="cz-sidebar__origins" role="list" aria-label={`${displayTitle(x.title)} 的原会话`}>
+                              {origins.map((o) => (
+                                <SessionRow key={o.id} session={o} active={o.id === activeId} nested {...rowProps} />
+                              ))}
+                            </div>
+                          )}
+                        </Fragment>
+                      );
+                    })}
                   </div>
                 )}
               </section>

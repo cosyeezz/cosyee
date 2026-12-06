@@ -312,7 +312,7 @@ export interface SessionFlags {
   /** 会话保存的选中翻译译文（消息 id → 译文列表）；没有记录返回 {} */
   translationsOf?(id: string): TranslationMap;
   /** 会话的计划摘要 / 转新会话记录 / 计划来源 */
-  planOf?(id: string): { plan?: PlanBrief; planHandoffs?: { toolUseId: string; to: string }[]; planFrom?: { sessionId: string; toolUseId?: string } } | null;
+  planOf?(id: string): { plan?: PlanBrief; planHandoffs?: { toolUseId: string; to: string }[]; planFrom?: { sessionId: string; toolUseId?: string }; origin?: SessionSummary['origin'] } | null;
   /** 会话正在运行的常驻后台任务数（不卡住一轮）；0 不带 */
   persistentOf?(id: string): number;
   /** 跨机协同来源（别的机器委派过来的会话）；本机会话返回 undefined / null */
@@ -530,13 +530,14 @@ export class Sessions {
     return peer ? { peer } : {};
   }
 
-  private planField(id: string): Pick<SessionSummary, 'plan' | 'planHandoffs' | 'planFrom'> {
+  private planField(id: string): Pick<SessionSummary, 'plan' | 'planHandoffs' | 'planFrom' | 'origin'> {
     const info = this.flags?.planOf?.(id);
     if (!info) return {};
     return {
       ...(info.plan ? { plan: info.plan } : {}),
       ...(info.planHandoffs && info.planHandoffs.length > 0 ? { planHandoffs: info.planHandoffs } : {}),
       ...(info.planFrom ? { planFrom: info.planFrom } : {}),
+      ...(info.origin ? { origin: info.origin } : {}),
     };
   }
 
