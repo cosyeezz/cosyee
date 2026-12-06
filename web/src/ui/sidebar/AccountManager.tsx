@@ -425,17 +425,19 @@ export function AccountManager(p: AccountManagerProps) {
       && a.kiro.credential !== 'missing' && a.kiro.credential !== 'disabled'
       ? a.kiro.kirocliReason : null;
     const apiNote = a.api ? (a.codebuddy ? apiMapNote(a.api).replace('按量计费', '用 CodeBuddy 额度') : apiMapNote(a.api)) : null;
+    // 没有副标题时第二行已经显示 note，明细里不再重复
+    const metaApiNote = sub ? apiNote : null;
     const proxyFailed = a.kiro?.proxy === 'failed';
     const meta = (
       <>
         {subEst && <span title={subEst.title}>{subEst.text}</span>}
         {exp && exp.tone !== 'danger' && <span className={exp.tone === 'warn' ? 'is-warn' : undefined}>{exp.text}</span>}
-        {apiNote && <span>{apiNote}</span>}
+        {metaApiNote && <span>{metaApiNote}</span>}
         {proxyFailed && <span className="is-danger" role="status">代理异常：{a.kiro?.error ?? '启动失败'}</span>}
         {cliIssue && <span className="is-warn" title="这个 Kiro 账号暂时不能用作 Kiro CLI 子代理">Kiro CLI 不可用：{cliIssue}</span>}
       </>
     );
-    const hasMeta = !!(subEst || (exp && exp.tone !== 'danger') || apiNote || proxyFailed || cliIssue);
+    const hasMeta = !!(subEst || (exp && exp.tone !== 'danger') || metaApiNote || proxyFailed || cliIssue);
     const q = quotas[a.id] ?? { status: 'loading' as const };
     const kb = kiroBalances[a.id] ?? { status: 'loading' as const };
     const summary: RowSummary = !usable ? { kind: 'none' }
@@ -593,7 +595,7 @@ export function AccountManager(p: AccountManagerProps) {
       badges: !off && a.delegateDefault ? [{ text: '委派默认', tone: 'delegate' }] : [],
       summary: off || apiKeyMode || !a.quota ? { kind: 'none' } : ws.length ? fromWin(tightestWindow(ws)) : { kind: 'fail' },
       ...eyeOf('codex', a.id, a, 'codex', a),
-      detail: <>{apiKeyMode && <div className="cz-am-detail__meta"><span>按量计费（API Key）</span></div>}{ws.length > 0 && a.quota ? <CodexQuotaView quota={a.quota} now={now} /> : null}</>,
+      detail: <>{apiKeyMode && sub && <div className="cz-am-detail__meta"><span>按量计费（API Key）</span></div>}{ws.length > 0 && a.quota ? <CodexQuotaView quota={a.quota} now={now} /> : null}</>,
       menu: acts.filter((x): x is RowMenuItem => x !== null),
       remove: { confirmText: `移除账号「${title}」？`, note: REMOVE_NOTE.codex, block, onConfirm: () => p.onRemoveCodex?.(a) },
       editing: editing === key ? renameField(a.label, (v) => p.onRenameCodex?.(a, v) ?? Promise.resolve(false)) : undefined,
@@ -745,7 +747,7 @@ export function AccountManager(p: AccountManagerProps) {
       badges: !off && a.delegateDefault ? [{ text: '委派默认', tone: 'delegate' }] : [],
       summary: { kind: 'none' },
       ...eyeOf('pi', a.id, a, 'pi'),
-      detail: off ? null : <div className="cz-am-detail__meta"><span>{note}</span></div>,
+      detail: off || !sub ? null : <div className="cz-am-detail__meta"><span>{note}</span></div>,
       menu: acts.filter((x): x is RowMenuItem => x !== null),
       remove: { confirmText: `移除账号「${title}」？`, note: REMOVE_NOTE.pi, block, onConfirm: () => p.onRemovePi?.(a) },
       editing: editing === key ? renameField(a.label, (v) => p.onRenamePi?.(a, v) ?? Promise.resolve(false)) : undefined,
