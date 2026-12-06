@@ -44,6 +44,7 @@ description: 设计、实现、打磨网页或桌面应用界面与交互动效�
 - **组装模式（默认）**：只用规范里的组件、阶梯和版式拼界面，**跳过方向稿**。新界面布局直接用「画板」拼真实组件（布局 JSON 存 `design/boards/<id>.json`，模型可先按描述写出 JSON 再让用户在画板里拖拽微调；画板支持多尺寸同屏、自动检查与溢出修复），定稿后 `{{UI}} spec codegen <board.json> --out <file.tsx> --name <组件名>` 生成结构代码，模型再补数据、事件与状态；交付前过 `spec lint --baseline` 和 `shot --check`，再对照总览图核对【模型】规则。
 - **设计系统模式**：改规范、加组件、做新设计时进入；在 `design/gallery.html` 上出方向稿，`validate` → `gen` 后对陈列页跑 `diff` 回归。
 - 规范里没有需要的元素：先切设计系统模式补规范，再回组装模式使用，**不在业务代码里就地自造**。
+- **冲突取舍**：用户已定偏好 > 项目设计规范 > 可用性硬规则（热区、防误操作、按钮写后果）> 通用经验。规则在具体布局里冲突时，按「不误操作 > 能点中 > 视觉整齐」就地取舍，不问用户；会明显改变布局或流程的取舍（弹窗 / 抽屉 / 新页面、确认 / 撤销），做进方向稿让用户选。
 
 ## 必走闭环
 
@@ -66,10 +67,10 @@ description: 设计、实现、打磨网页或桌面应用界面与交互动效�
 | 设计规范格式、组装/设计系统模式、两层检查、补规范、溢出修复 | `references/design-system.md` |
 | 静态排版、信息密集面板 | `references/static-ui.md` |
 | 用户审美偏好 | `references/taste.md` |
-| 液态玻璃选中（滑动胶囊）、粘性融合、玻璃停靠栏（波浪放大） | `references/motion-selection.md` |
-| 聚光、边缘流光、呼吸光晕 | `references/motion-surface.md` |
-| 点击展开放大（FLIP）、弹窗、锚定气泡、折叠、悬停详情卡 | `references/expand-overlay.md` |
-| 数据唤醒、信息流加载（骨架屏）、进度条 | `references/data-loading.md` |
+| 液态玻璃选中（滑动胶囊）、粘性融合、玻璃停靠栏（波浪放大）、弹性回弹（Spring） | `references/motion-selection.md` |
+| 聚光（Spotlight）、边缘流光（Border Beam）、呼吸光晕 | `references/motion-surface.md` |
+| 提示与弹层选型（Tooltip / Toast / 确认气泡 / Modal / 抽屉）、点击展开放大（FLIP）、锚定气泡、子菜单安全三角、折叠、悬停详情卡 | `references/expand-overlay.md` |
+| 数据唤醒（Count Up）、信息流加载（骨架屏、Shimmer、错峰入场 Stagger）、进度条 | `references/data-loading.md` |
 | 模块自由拖动、3D 透视轮播 | `references/drag-carousel.md` |
 | 窄栏、对齐、溢出截断、sticky、玻璃嵌套 | `references/layout-align.md` |
 | 文本高亮、引文标记（点文字跳转） | `references/text-highlight.md` |
