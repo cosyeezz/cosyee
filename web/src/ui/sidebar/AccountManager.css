@@ -82,7 +82,7 @@
 /* 已停用：内容变淡，眼睛和 ⋯ 保持清晰（要能点「启用」） */
 .cz-am-row.is-disabled :is(.cz-am-row__main, .cz-am-pct) { opacity: .5; }
 .cz-am-row__main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
-.cz-am-row__top { display: flex; align-items: center; gap: 6px; min-width: 0; height: 20px; }
+.cz-am-row__top { display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 20px; }
 .cz-am-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
 .cz-am-plan { flex: none; padding: 0 5px; border: 1px solid var(--qb-win-edge); border-radius: var(--r-xs); color: var(--text-2); font-size: var(--fs-3xs); font-weight: 600; line-height: 14px; }
 /* 标签：组件库 Badge；「已停用」用虚线描边，弱于其它标签 */
@@ -113,7 +113,7 @@
 .cz-am-bar.is-loading { background: linear-gradient(90deg, var(--qb-track) 0 30%, var(--qb-spot) 50%, var(--qb-track) 70%) 0 0 / 300% 100%; animation: cz-qb-shine 1.4s linear infinite; }
 
 /* 异常：第二行只有问题文字 + 一个主按钮 */
-.cz-am-problem { display: flex; align-items: center; gap: 8px; height: 22px; color: var(--danger); font-size: var(--fs-2xs); }
+.cz-am-problem { display: flex; align-items: center; gap: 8px; min-height: 22px; color: var(--danger); font-size: var(--fs-2xs); }
 .cz-am-problem > span { display: inline-flex; align-items: center; gap: 5px; }
 .cz-am-problem i { width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
 .cz-am-fix { flex: none; }
