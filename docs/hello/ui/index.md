@@ -1,0 +1,2 @@
+- 设计规范：ui-spec、棘轮基线、存量迁移节奏 → design-system.md
+- 工具图标：toolIconName 映射、tool-generic 兜底 → tool-icons.md

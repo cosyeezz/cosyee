@@ -12,7 +12,7 @@ paths:
 - 所有账号经 `dropExpiredWindows` 去掉 `resetsAt ≤ now` 的窗口（已重置的旧百分比不可信）。
 - `refresh=1`：订阅账号强制刷新、Kiro 调 `balance()`、CodeBuddy `list({refresh})`；不带则 Kiro 用 `cachedBalance`。单个账号出错只让它返回 null。
 - 手动建议账号 `suggestAccountFromQuota`（stop 记录的 `suggest`）保留，换号弹框默认选中它；rate_limit 仍记 `delegateQuota.noteFailure`（委派路线用），下一轮成功 `noteSuccess`。
-- 前端待跟进：`web/` 尚未接这个接口。
+- 前端：`api.accountsQuota`（`useSessionAccount.tsx` `loadQuota`）供会话换号、账户选择使用。
 
 ## 踩坑
 

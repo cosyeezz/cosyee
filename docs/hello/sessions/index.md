@@ -1,7 +1,8 @@
-- 状态点：侧栏 / 置顶栏 / 悬浮卡标题前的会话状态（执行中、待处理、出错、等重试、未读）与优先级、清除时机 → status-dots.md
-- 历史分页：翻页拼接、跨页的后台委派落定（子代理一直「进行中」/用时虚高） → history-paging.md
-- 会话活动汇总：/activity 接口（子代理、技能、MCP、工具次数全量统计）、委派不淘汰索引 → activity.md
-- 系统提示词：会话开头胶囊与抽屉、切段、委派存档 → system-prompt.md
-- 选中翻译：设置与待命进程、NDJSON 接口、译文 sidecar、翻译用量记账 → translate.md
-- 接续会话折叠：计划新会话执行 / 交给新会话后，侧栏把原会话收在新会话下，「⋯」左边展开按钮、SessionSummary.origin → origin-nest.md
-- 闲置预压缩：会话空闲约 50 分钟、1h 缓存即将过期时请模型判断是否预先压缩，设置 / 看门狗 / 安静收尾 → idle-compact.md
+- 状态点：执行中 / 待处理 / 出错 / 未读的优先级与清除 → status-dots.md
+- 打开会话：历史加载、骨架屏、WS 心跳 → stream-load.md
+- 历史分页、跨页委派落定、重启后子代理计数 → history-paging.md
+- /activity 汇总：子代理、技能、工具次数 → activity.md
+- 系统提示词胶囊与抽屉 → system-prompt.md
+- 选中翻译：待命进程、译文、用量 → translate.md
+- 接续会话折叠（origin）→ origin-nest.md
+- 闲置预压缩 → idle-compact.md

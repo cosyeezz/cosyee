@@ -1,1 +1,2 @@
-- 模型可见文本：不写品牌名，中性措辞，机器标识保留 → model-text.md
+- 模型可见文本：不写品牌名、确认时机写成工具限制 → model-text.md
+- 共享工作区提交：按路径提交、拣 hunk、导出 index 验证 → shared-worktree.md

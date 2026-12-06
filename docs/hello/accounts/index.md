@@ -1,9 +1,10 @@
-- 会话绑定账号、换号接口、新会话默认账号 → session-switch.md
-- 额度接口、自动换号已移除 → quota.md
-- 交给新会话、交接框、交接设置记忆、额度到点自动交接、停止提示条「到点后」 → handoff.md
+- 会话绑定账号、换号、新会话默认 → session-switch.md
+- 额度接口 → quota.md
+- 交给新会话、交接设置、到点交接 → handoff.md
 - MCP 同步补漏 → mcp-sync.md
-- 账户菜单白屏防护、额度判空 → account-menu.md
-- 额度看板（弹层）、在额度面板显示（眼睛）、管理账号布局、顶栏外观按钮 → quota-panel.md
-- 账号停用 → disable.md
+- 账户菜单白屏防护 → account-menu.md
+- 额度看板、眼睛开关、管理账号 → quota-panel.md
+- 账号停用：存储、候选池、切换闸门 → disable.md
 - 模型映射、组映射 → model-map.md
 - API 账号类型标签 → api-accounts.md
+- CodeBuddy 用量条、积分明细、金额 → ledger.md

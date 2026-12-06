@@ -1,12 +1,14 @@
-- 委派：子代理后端接入、设计原则、用量口径 → delegate/
-- 约定：模型可见文本的措辞规范 → conventions/
-- Tailnet：客户端 Tailscale 控制器状态机、系统级安装/启停与过程日志 → tailnet/
-- 账号：会话绑定账号与换号、额度接口、MCP 同步、账号停用、账户菜单白屏防护与额度显示 → accounts/
-- 跨机协作：信箱、跨机委派、执行方会话、会话间消息 → collab/
-- 会话状态：侧栏标题前状态点（执行中 / 待处理 / 出错 / 等重试 / 未读）、历史分页与跨页委派落定、选中翻译 → sessions/
-- 计划模式：EnterPlanMode 确认卡、模式同步与交接提示 → plan/
-- 自我优化：问题状态与优化收尾、记忆整理与「记忆」页、CLI 信封与执行日志 → evolve/
-- 社交站点：站点表、免开浏览器的登录态检测、全站点风控冷却、browser / social / video skill 分工、「社交」面板 → social/
-- 管家模式：工作台 / 管家切换（cz-mode、cosyee:mode）、标题栏兼容注入、HubShell（空态，待接后端）→ hub/
-- 服务重启与日志：server.log 轮转与 7 天清理、客户端任务日志、进程退出记录、rebuild 排查顺序 → restart-logs/
-- 内置浏览器：委派子代理的独立浏览器会话（COSYEE_BROWSER_CALLER、--pin-tab、面板「子代理」标签与清理）→ browser/
+- delegate：委派后端、原则、用量
+- conventions：文本措辞、提交方式
+- tailnet：控制器、安装与日志
+- accounts：换号、额度、交接、停用、模型映射
+- collab：跨机信箱与委派、会话间消息
+- sessions：状态点、历史加载、活动、翻译、预压缩
+- plan：计划模式确认卡
+- evolve：自我优化、记忆、apply 校验
+- social：社交站点、风控
+- hub：管家模式
+- restart-logs：重启与 rebuild 日志
+- browser：子代理浏览器会话
+- ui：设计规范基线、工具图标
+- speech：朗读、豆包语音
