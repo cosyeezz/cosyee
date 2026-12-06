@@ -67,9 +67,11 @@ description: 设计、实现、打磨网页或桌面应用界面与交互动效�
 | 设计规范格式、组装/设计系统模式、两层检查、补规范、溢出修复 | `references/design-system.md` |
 | 静态排版、信息密集面板 | `references/static-ui.md` |
 | 用户审美偏好 | `references/taste.md` |
+| 按场景选动效与交互组件（16 种动效、底色进度、卡片托盘、跟手放大、下拉摘要、重叠排列、横向手风琴） | `references/effect-catalog.md` |
+| 配色方案与气质 | `references/palettes.md` |
 | 液态玻璃选中（滑动胶囊）、粘性融合、玻璃停靠栏（波浪放大）、弹性回弹（Spring） | `references/motion-selection.md` |
 | 聚光（Spotlight）、边缘流光（Border Beam）、呼吸光晕 | `references/motion-surface.md` |
-| 提示与弹层选型（Tooltip / Toast / 确认气泡 / Modal / 抽屉）、点击展开放大（FLIP）、锚定气泡、子菜单安全三角、折叠、悬停详情卡 | `references/expand-overlay.md` |
+| 提示与弹层选型（Tooltip / Toast / Alert / 确认气泡 / Modal / 抽屉 / Snackbar / Alert Dialog / Bottom Sheet / Action Sheet / Tour / Lightbox / Inline Alert）、点击展开放大（FLIP）、锚定气泡、子菜单安全三角、折叠、悬停详情卡 | `references/expand-overlay.md` |
 | 数据唤醒（Count Up）、信息流加载（骨架屏、Shimmer、错峰入场 Stagger）、进度条 | `references/data-loading.md` |
 | 模块自由拖动、3D 透视轮播 | `references/drag-carousel.md` |
 | 窄栏、对齐、溢出截断、sticky、玻璃嵌套 | `references/layout-align.md` |
