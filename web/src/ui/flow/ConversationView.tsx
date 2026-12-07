@@ -396,6 +396,8 @@ export function ConversationView({
     if (!loadingMore && snap && firstLoadedId === snap.firstId) {
       prependSnapRef.current = null;
       loadGuardRef.current = false;
+      // 首屏补满时为防跳动暂停了贴底；没加载到更早的轮也要恢复，否则之后发消息、流式输出都不再跟到底
+      if (snap.keepStick) pinToBottom('auto');
     }
   }, [firstLoadedId, loadingMore, pinToBottom]);
 

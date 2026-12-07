@@ -67,13 +67,23 @@ export function useStickToBottom(scrollRef: RefObject<HTMLElement>, contentRef: 
     sc.addEventListener('wheel', onWheel, { passive: true });
     sc.addEventListener('keydown', onKey);
     const ro = new ResizeObserver((entries) => {
-      const h = entries[0]?.borderBoxSize?.[0]?.blockSize ?? entries[0]?.contentRect?.height ?? ct.offsetHeight;
-      if (h === lastObservedHeight) return;
-      lastObservedHeight = h;
-      if (stick.current) toBottom();
+      let changed = false;
+      for (const e of entries) {
+        if (e.target === sc) {
+          // 视口本身变矮（窗口缩放、上方横幅出现等）：scrollTop 不变则离底距离变大，内容高度却没变
+          changed = true;
+          continue;
+        }
+        const h = e.borderBoxSize?.[0]?.blockSize ?? e.contentRect?.height ?? ct.offsetHeight;
+        if (h === lastObservedHeight) continue;
+        lastObservedHeight = h;
+        changed = true;
+      }
+      if (changed && stick.current) toBottom();
     });
     // 量边框盒：内容列用 padding-bottom 给浮在上面的输入框 / 面板让位，展开面板只改 padding，内容盒不变
     ro.observe(ct, { box: 'border-box' });
+    ro.observe(sc);
     toBottom();
     return () => {
       sc.removeEventListener('scroll', onScroll);
@@ -100,7 +110,9 @@ export function useStickToBottom(scrollRef: RefObject<HTMLElement>, contentRef: 
     const sc = scrollRef.current;
     if (!sc || !stick.current) return;
     const sh = sc.scrollHeight;
-    if (sh === lastScrollHeight.current) return;
+    // 高度没变但没贴在底（视口变化、某次跟随漏掉）也要补一次
+    // （平滑跳底的动画期间不打断）
+    if (sh === lastScrollHeight.current && (Date.now() < pinUntil.current || sh - sc.scrollTop - sc.clientHeight <= 1)) return;
     lastScrollHeight.current = sh;
     sc.scrollTop = sh;
   }, [scrollRef]);
