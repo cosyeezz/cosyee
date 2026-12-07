@@ -7,7 +7,7 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import {
   type Account, type AccountApiInfo, type AccountEntry, type AccountList, type ApiModelMap, type AccountLogin,
-  type AgyAccountEntry, type AgyAccountList, type CodexAccountEntry, type CodexAccountList,
+  type AgyAccountEntry, type AgyAccountList, type AgyTestResult, type CodexAccountEntry, type CodexAccountList,
   type AccountFamily, type CodeBuddyAccountEntry, type CodeBuddyAccountList, type DelegateAccountGroup, type DshAccountEntry, type DshAccountList,
   type PiAccountEntry, type PiAccountList, type PiLoginMethod,
 } from '@cosyee/shared';
@@ -85,6 +85,8 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
   const [piData, setPiData] = useState<PiAccountList | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [agySwitching, setAgySwitching] = useState<string | null>(null);
+  const [agyTesting, setAgyTesting] = useState<Record<string, boolean>>({});
+  const [agyTestResults, setAgyTestResults] = useState<Record<string, AgyTestResult>>({});
   const [codexSwitching, setCodexSwitching] = useState<string | null>(null);
   const [codebuddySwitching, setCodeBuddySwitching] = useState<string | null>(null);
   const [dshSwitching, setDshSwitching] = useState<string | null>(null);
@@ -615,6 +617,43 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
     }
   };
 
+  const testAgy = async (a: AgyAccountEntry) => {
+    setError(null);
+    setAgyTesting((prev) => ({ ...prev, [a.id]: true }));
+    try {
+      const res = await api.testAgyAccount(a.id);
+      if (aliveRef.current) {
+        setAgyTestResults((prev) => ({ ...prev, [a.id]: res }));
+        loadAgy();
+      }
+    } catch (e) {
+      if (aliveRef.current) {
+        setAgyTestResults((prev) => ({
+          ...prev,
+          [a.id]: { ok: false, model: '', ms: 0, error: msg(e) },
+        }));
+      }
+    } finally {
+      if (aliveRef.current) {
+        setAgyTesting((prev) => {
+          const next = { ...prev };
+          delete next[a.id];
+          return next;
+        });
+      }
+    }
+  };
+
+  const toggleAgyResetProbe = async (a: AgyAccountEntry, enabled: boolean) => {
+    setError(null);
+    try {
+      const next = await api.setAgyResetProbe(a.id, enabled);
+      if (aliveRef.current) setAgyData(next);
+    } catch (e) {
+      if (aliveRef.current) setError(msg(e));
+    }
+  };
+
   const renameCodex = async (a: CodexAccountEntry, label: string) => {
     setError(null);
     try {
@@ -923,6 +962,10 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
           onReloginAgy={reloginAgy}
           onRenameAgy={renameAgy}
           onRemoveAgy={removeAgy}
+          agyTesting={agyTesting}
+          agyTestResults={agyTestResults}
+          onTestAgy={testAgy}
+          onToggleAgyResetProbe={toggleAgyResetProbe}
           onDedupeAgy={async () => {
             const r = await api.dedupeAgyAccounts();
             loadAgy();

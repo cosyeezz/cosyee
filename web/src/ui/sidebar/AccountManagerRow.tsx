@@ -6,7 +6,7 @@ import { useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEve
 import { Icon, type IconName } from '../icons/Icon';
 import { Badge } from '../kit/Badge';
 import { Button } from '../kit/Button';
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '../kit/DropdownMenu';
+import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '../kit/DropdownMenu';
 import { IconButton } from '../kit/IconButton';
 import { remainTone } from './AccountQuota';
 import { planChip } from './accountParts';
@@ -23,6 +23,8 @@ export interface RowAct {
   /** 菜单项后面的灰色小字（禁用原因等） */
   hint?: string;
   danger?: boolean;
+  /** 传布尔值时渲染为 DropdownMenuCheckboxItem 开关项 */
+  checked?: boolean;
 }
 export type RowMenuItem = RowAct | 'sep';
 
@@ -144,6 +146,19 @@ function RowMenu({ title, items }: { title: string; items: RowMenuItem[] }) {
       <DropdownMenuContent ref={contentRef} align="end" className="cz-am-menu" aria-label={`「${title}」的操作`}>
         {list.map((it, i) => it === 'sep' ? (
           <DropdownMenuSeparator key={`sep${i}`} />
+        ) : it.checked !== undefined ? (
+          <DropdownMenuCheckboxItem
+            key={it.key}
+            className={it.danger ? 'is-danger' : undefined}
+            checked={it.checked}
+            disabled={it.disabled}
+            title={it.title}
+            onCheckedChange={() => it.onSelect()}
+          >
+            {it.icon && <Icon name={it.icon} size={13} />}
+            <span className="ui-menu__label">{it.label}</span>
+            {it.hint && <span className="cz-am-menu__hint">{it.hint}</span>}
+          </DropdownMenuCheckboxItem>
         ) : (
           <DropdownMenuItem
             key={it.key}

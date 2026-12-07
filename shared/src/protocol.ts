@@ -1061,6 +1061,46 @@ export interface AgyQuota {
   at: number;
 }
 
+/** Antigravity 账号「测试连通性」单次结果 */
+export interface AgyTestResult {
+  ok: boolean;
+  /** 实际测试使用的完整模型 id（失败在选模型之前时为空串） */
+  model: string;
+  /** 耗时（毫秒） */
+  ms: number;
+  /** 模型回复文本（截断 200 字） */
+  reply?: string;
+  /** 失败原因（中文） */
+  error?: string;
+  /** 测试后回读的最新额度 */
+  quota?: AgyQuota | null;
+}
+
+export type AgyResetProbeState = 'idle' | 'waiting' | 'sending' | 'checking' | 'warn';
+export type AgyResetProbeWindow = '5h' | 'weekly';
+
+/** Antigravity 账号「重置探测」调度状态 */
+export interface AgyResetProbeStatus {
+  enabled: boolean;
+  state: AgyResetProbeState;
+  /** 当前探测目标窗口（Gemini 组有 5h 桶用 5h，否则用 weekly） */
+  window: AgyResetProbeWindow;
+  /** 下次计划探测 / 检查时间（毫秒时间戳） */
+  nextAt?: number;
+  /** 本轮已完成的 1 分钟检查次数 */
+  checks?: number;
+  /** 告警原因（state = 'warn' 时） */
+  warning?: string;
+  /** 最近一次测试结果摘要 */
+  lastTest?: {
+    ok: boolean;
+    ms: number;
+    model: string;
+    at: number;
+    error?: string;
+  };
+}
+
 /** Antigravity（agy）账号列表里的一项；委派任务用。不含令牌；邮箱只用来显示。 */
 export interface AgyAccountEntry {
   /** 在 Cosyee 里登录的账号 id（各自独立的数据目录）；没有「本机默认账号」 */
@@ -1087,6 +1127,8 @@ export interface AgyAccountEntry {
   email?: string | null;
   /** 各组模型的额度（有存活委派进程时直接读其 language server，无进程时后台探测）；还没读到 / 读取失败为 null */
   quota?: AgyQuota | null;
+  /** 重置探测调度状态（开启或有最近测试记录时下发） */
+  resetProbe?: AgyResetProbeStatus;
 }
 
 export interface AgyAccountList {

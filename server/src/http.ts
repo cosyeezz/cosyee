@@ -593,6 +593,17 @@ export function createHandler(deps: HttpDeps) {
       agy.setLabel(body.id, body.label);
       return sendJson(res, 200, { ok: true });
     }
+    if (method === 'POST' && p === '/api/agy-accounts/test') {
+      const body = await readJson(req);
+      if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
+      return sendJson(res, 200, await agy.testAccount(body.id));
+    }
+    if (method === 'POST' && p === '/api/agy-accounts/reset-probe') {
+      const body = await readJson(req);
+      if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
+      if (typeof body.enabled !== 'boolean') throw new HttpError(400, 'enabled 必须是布尔值');
+      return sendJson(res, 200, agy.setResetProbe(body.id, body.enabled));
+    }
     throw new HttpError(404, '未找到');
   }
 

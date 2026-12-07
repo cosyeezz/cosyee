@@ -6,7 +6,7 @@ import './AccountManager.css';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { KIROCLI_NOT_INSTALLED } from '@cosyee/shared';
-import type { AccountDedupeResult, AccountEntry, ApiModelMap, AccountFamily, AccountList, AgyAccountEntry, AgyAccountList, CodeBuddyAccountEntry, CodeBuddyAccountList, CodexAccountEntry, CodexAccountList, ComponentStatus, DelegateAccountGroup, DshAccountEntry, DshAccountList, PiAccountEntry, PiAccountList } from '@cosyee/shared';
+import type { AccountDedupeResult, AccountEntry, ApiModelMap, AccountFamily, AccountList, AgyAccountEntry, AgyAccountList, AgyTestResult, CodeBuddyAccountEntry, CodeBuddyAccountList, CodexAccountEntry, CodexAccountList, ComponentStatus, DelegateAccountGroup, DshAccountEntry, DshAccountList, PiAccountEntry, PiAccountList } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { BrandIcon } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
@@ -91,6 +91,10 @@ export interface AccountManagerProps {
   onRenameAgy: (a: AgyAccountEntry, label: string) => Promise<boolean>;
   onRemoveAgy: (a: AgyAccountEntry) => void;
   onDedupeAgy: () => Promise<AccountDedupeResult>;
+  agyTesting?: Record<string, boolean>;
+  agyTestResults?: Record<string, AgyTestResult>;
+  onTestAgy?: (a: AgyAccountEntry) => void;
+  onToggleAgyResetProbe?: (a: AgyAccountEntry, enabled: boolean) => void;
   onSwitchCodex?: (a: CodexAccountEntry) => void;
   onReloginCodex?: (a: CodexAccountEntry) => void;
   onRenameCodex?: (a: CodexAccountEntry, label: string) => Promise<boolean>;
@@ -517,6 +521,17 @@ export function AccountManager(p: AccountManagerProps) {
     };
   };
 
+const formatProbeTime = (at: number, now: number): string => {
+  const d = new Date(at);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const cur = new Date(now);
+  if (d.getFullYear() === cur.getFullYear() && d.getMonth() === cur.getMonth() && d.getDate() === cur.getDate()) {
+    return `${hh}:${mm}`;
+  }
+  return `${d.getMonth() + 1}/${d.getDate()} ${hh}:${mm}`;
+};
+
   const agyRow = (a: AgyAccountEntry): RowModel => {
     const title = agyTitle(a);
     const off = a.loggedIn === false;
@@ -528,11 +543,63 @@ export function AccountManager(p: AccountManagerProps) {
     const key = `g:${a.id}`;
     const hasQ = !off && a.quota && (a.quota.groups ?? []).length > 0;
     const ws = !off && a.quota ? agyWindows(a.quota) : [];
+    const rp = a.resetProbe;
+    const rpWinLabel = rp?.window === 'weekly' ? '周窗口' : '5h 窗口';
+    const isTesting = !!p.agyTesting?.[a.id] || rp?.state === 'sending';
+    const localRes = p.agyTestResults?.[a.id];
+    const lastTest = rp?.lastTest ?? (localRes ? { ok: localRes.ok, ms: localRes.ms, model: localRes.model, error: localRes.error } : undefined);
+    const badges: RowBadge[] = [];
+    if (!off && a.delegateDefault) badges.push({ text: '委派默认', tone: 'delegate' });
+    if (!off && rp?.enabled && rp.state === 'warn') {
+      badges.push({ text: '探测告警', tone: 'danger', title: rp.warning });
+    }
+    const probeMeta = !off && (isTesting || lastTest || rp?.enabled) ? (
+      <div className="cz-am-detail__meta">
+        {isTesting ? (
+          <span className="cz-am-probe-loading" role="status">
+            <span className="cz-am-skel" aria-hidden="true" />测试中…
+          </span>
+        ) : lastTest ? (
+          lastTest.ok ? (
+            <span className="cz-am-probe-ok">
+              连通 · {(lastTest.ms / 1000).toFixed(1)}s{lastTest.model ? ` · ${lastTest.model}` : ''}
+            </span>
+          ) : (
+            <span className="is-danger" role="status">失败：{lastTest.error || '测试失败'}</span>
+          )
+        ) : null}
+        {rp?.enabled && rp.state === 'warn' && (
+          <span className="is-danger" role="alert">{rp.warning || `${rpWinLabel}未固定：连续 3 次检测重置时间未固定`}</span>
+        )}
+        {rp?.enabled && rp.state === 'waiting' && rp.nextAt && (
+          <span>下次探测 {formatProbeTime(rp.nextAt, now)}（{rpWinLabel}）</span>
+        )}
+        {rp?.enabled && rp.state === 'checking' && (
+          <span>检测{rpWinLabel}固定中（{rp.checks ?? 0}/3）…</span>
+        )}
+      </div>
+    ) : null;
     const acts: (RowAct | null | 'sep')[] = [
       !off && !a.active && !a.disabled ? {
         key: 'switch', icon: 'swap-h', label: agySwitching === a.id ? '切换中…' : '切换', disabled: agySwitching !== null, onSelect: () => p.onSwitchAgy(a),
       } : null,
       !off && a.loggedIn === true && !a.disabled && !a.delegateDefault ? delegateAct('agy', a.id, '设为委派默认') : null,
+      !off && p.onTestAgy ? {
+        key: 'test',
+        icon: 'pulse',
+        label: isTesting ? '测试中…' : '测试连通性',
+        disabled: isTesting,
+        title: '发送一次轻量 Gemini 请求测试连通性并刷新额度',
+        onSelect: () => p.onTestAgy?.(a),
+      } : null,
+      !off && p.onToggleAgyResetProbe ? {
+        key: 'reset-probe',
+        icon: 'schedule',
+        label: '重置探测',
+        checked: !!rp?.enabled,
+        title: '在 Gemini 额度窗口重置后自动发一次轻量请求固定新窗口',
+        onSelect: () => p.onToggleAgyResetProbe?.(a, !rp?.enabled),
+      } : null,
       { key: 'rename', label: '改名', icon: 'pencil', onSelect: () => setEditing(key) },
       'sep',
       usageAct({ backend: 'agy', account: a.id, accountName: title, brand: 'agy', plan: a.plan }, title),
@@ -548,10 +615,10 @@ export function AccountManager(p: AccountManagerProps) {
       active: a.active,
       disabled: !!a.disabled,
       problem: off ? { text: '需要登录', action: { label: '重新登录', onClick: () => p.onReloginAgy(a) } } : undefined,
-      badges: !off && a.delegateDefault ? [{ text: '委派默认', tone: 'delegate' }] : [],
+      badges,
       summary: off ? { kind: 'none' } : !a.quota ? { kind: 'none' } : ws.length ? fromWin(tightestWindow(ws)) : { kind: 'fail' },
       ...eyeOf('agy', a.id, a, 'agy'),
-      detail: hasQ && a.quota ? <AgyQuotaView quota={a.quota} now={now} showUpdated /> : null,
+      detail: probeMeta || (hasQ && a.quota) ? <>{probeMeta}{hasQ && a.quota ? <AgyQuotaView quota={a.quota} now={now} showUpdated /> : null}</> : null,
       menu: acts.filter((x): x is RowMenuItem => x !== null),
       remove: { confirmText: `移除账号「${title}」？`, note: REMOVE_NOTE.agy, block, onConfirm: () => p.onRemoveAgy(a) },
       editing: editing === key ? renameField(a.label, (v) => p.onRenameAgy(a, v)) : undefined,

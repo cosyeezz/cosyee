@@ -2,7 +2,7 @@
 // 内置价格表来源：
 // - Anthropic Claude：https://platform.claude.com/docs/en/about-claude/pricing（2026-11-22 核对，服务端会定期抓取更新）
 // - OpenAI GPT / Codex：https://openai.com/api/pricing 、https://platform.openai.com/docs/pricing（2026-11-27 核对）
-// - Google Gemini：https://ai.google.dev/gemini-api/docs/pricing（2026-11-27 核对）
+// - Google Gemini：https://aistudio.google.com/docs/pricing（原 ai.google.dev/gemini-api/docs/pricing，2026-12-06 核对）
 // 注：OpenAI 与 Google Gemini 采用自动隐式缓存，没有单独的缓存写入加价（未命中缓存的输入按普通 input 价计费），
 // 因此 write5m / write1h 均填为等于 input（实际请求 create = 0 时写费用为 0；冷缓存预估时按 input 价算，与官方计费一致）。
 
@@ -97,13 +97,18 @@ export const BUILTIN_PRICES: PriceTable = {
     p('gpt-5', 'GPT-5', 1.25, 1.25, 1.25, 0.125, 10),
     p('gpt-5-mini', 'GPT-5 Mini', 0.25, 0.25, 0.25, 0.025, 2),
 
-    // Google Gemini（https://ai.google.dev/gemini-api/docs/pricing ，2026-11-27 核对）
+    // Google Gemini（https://aistudio.google.com/docs/pricing ，2026-12-06 核对）
     // 无单独缓存写价（仅显式缓存有按小时存储费，单次请求按 input / read / output 计费），write5m = write1h = input。
+    // gemini-4-argon 已弃用，2026-12-15 起请求转到 Carbon 并按 Carbon 计费。
+    // gemini-3.8-flash / 3.6-flash 为 2026 年内价格，2027-01-01 起翻倍（1.5 / 0.15 / 7.5）。
     p('gemini-4-neon', 'Gemini 4 Neon', 3, 3, 3, 0.15, 15),
-    p('gemini-4-carbon', 'Gemini 4 Carbon', 2, 2, 2, 0.1, 10),
-    p('gemini-4-argon', 'Gemini 4 Argon', 2, 2, 2, 0.1, 10),
+    p('gemini-4-carbon', 'Gemini 4 Carbon', 4, 4, 4, 0.2, 20),
+    p('gemini-4-argon', 'Gemini 4 Argon', 4, 4, 4, 0.2, 20),
     p('gemini-4-hydrogen', 'Gemini 4 Hydrogen', 1.5, 1.5, 1.5, 0.075, 7.5),
     p('gemini-3.8-flash', 'Gemini 3.8 Flash', 0.75, 0.75, 0.75, 0.075, 3.75),
+    p('gemini-3.5-flash-lite', 'Gemini 3.5 Flash-Lite', 0.3, 0.3, 0.3, 0.03, 2.5),
+    p('gemini-3.1-flash-lite', 'Gemini 3.1 Flash-Lite', 0.25, 0.25, 0.25, 0.025, 1.5),
+    p('gemini-2.5-flash-lite', 'Gemini 2.5 Flash-Lite', 0.1, 0.1, 0.1, 0.01, 0.4),
     p('gemini-3.1-pro', 'Gemini 3.1 Pro', 2, 2, 2, 0.2, 12, {
       long: { threshold: 200_000, input: 4, write5m: 4, write1h: 4, read: 0.4, output: 18 },
     }),

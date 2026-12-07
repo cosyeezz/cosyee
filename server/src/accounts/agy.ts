@@ -9,13 +9,16 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { AccountDedupeResult, AccountLogin, AgyAccountEntry, AgyAccountList, AgyQuota } from '@cosyee/shared';
+import type { AccountDedupeResult, AccountLogin, AgyAccountEntry, AgyAccountList, AgyQuota, AgyTestResult } from '@cosyee/shared';
 import { killTree, spawnSpec } from '../claude/bin.js';
 import { resolveAgy } from '../delegate/agy.js';
+import { agyQuotaError, agyUpstreamError } from '../delegate/agyAcp.js';
+import { parseAvailable } from '../delegate/models.js';
 import { agyAccountsRoot, isSessionUuid, pathKey } from '../paths.js';
 import { type Json, LineSplitter } from '../transcript.js';
 import { ACCOUNT_ID_RE, HttpError, effectiveDefaultAccount, type StateStore, type StoredAccount } from '../workspaces.js';
-import { agyAccountArgs, agyAccountEnv, agyLoginEnv } from './agy-env.js';
+import { AGY_DELEGATE_AGENT_NAME, agyAccountArgs, agyAccountEnv, agyGeminiDir, agyLoginEnv, ensureAgyDelegateAgent } from './agy-env.js';
+import { AGY_TEST_PROMPT, AgyResetProbeScheduler, pickAgyTestModel } from './agy-reset-probe.js';
 import { type AgyStatus, fetchAgyStatus, findLsPort } from './agy-status.js';
 import { hashEmail, lstat, mkdirPrivate, replaceAuthFiles as replaceAuthFilesIn, retrySilently, safeRemoveAccountDir, safeRemoveTreeSync } from './fs.js';
 import { stripAnsi } from './index.js';
@@ -26,6 +29,8 @@ import { delegateQuota } from '../delegate/quota.js';
 const LABEL_MAX = 40;
 const LOGIN_TIMEOUT_MS = 10 * 60_000;
 const PROBE_TIMEOUT_MS = 15_000;
+const TEST_TIMEOUT_MS = 60_000;
+const TEST_REPLY_MAX = 200;
 const PROBE_OK_TTL_MS = 30 * 60_000;
 const PROBE_FAIL_TTL_MS = 60_000;
 /** 账号菜单打开（list refresh）或有存活委派进程时，额度超过这么久没更新就刷新 */
@@ -42,6 +47,7 @@ const OUTPUT_MAX = 16 * 1024;
 const TOKEN_FILE_MAX = 64 * 1024;
 const TOKEN_FILE = 'antigravity-oauth-token';
 const AUTH_STATE_FILE = 'acp-auth-state.json';
+const RESET_PROBE_FILE = 'cosyee-reset-probe.json';
 const EMAIL_RE = /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/;
 
 export { hashEmail };
@@ -79,8 +85,13 @@ export interface AgyAccountsDeps {
   loginTimeoutMs?: number;
   /** 测试替换：后台探测超时 */
   probeTimeoutMs?: number;
+  /** 测试替换：连通性测试超时 */
+  testTimeoutMs?: number;
   /** 测试替换：委派进程就绪后重试读额度的延迟序列（ms） */
   liveRetryDelaysMs?: readonly number[];
+  /** 测试替换：重置探测调度定时器 */
+  setTimer?: (fn: () => void, ms: number) => unknown;
+  clearTimer?: (handle: unknown) => void;
 }
 
 interface StatusCache {
@@ -159,6 +170,36 @@ function hasTokenFile(dir: string): boolean {
   } catch {
     return false;
   }
+}
+
+function readResetProbeEnabled(dir: string): boolean {
+  try {
+    const raw = fs.readFileSync(path.join(dir, RESET_PROBE_FILE), 'utf8');
+    const j = JSON.parse(raw) as { enabled?: unknown };
+    return j?.enabled === true;
+  } catch {
+    return false;
+  }
+}
+
+function writeResetProbeEnabled(dir: string, enabled: boolean): void {
+  const file = path.join(dir, RESET_PROBE_FILE);
+  try {
+    if (enabled) {
+      fs.writeFileSync(file, JSON.stringify({ enabled: true }) + '\n', 'utf8');
+    } else if (fs.existsSync(file)) {
+      fs.unlinkSync(file);
+    }
+  } catch { /* 写盘失败不阻塞内存调度 */ }
+}
+
+function formatRpcError(prefix: string, err: unknown): string {
+  if (err && typeof err === 'object' && 'message' in err && typeof (err as { message?: unknown }).message === 'string') {
+    const msg = (err as { message: string }).message.trim();
+    if (msg) return `${prefix}：${msg.slice(0, 160)}`;
+  }
+  const s = typeof err === 'string' ? err.trim() : '';
+  return s ? `${prefix}：${s.slice(0, 160)}` : prefix;
 }
 
 const emailCache = new Map<string, { mtimeMs: number; size: number; email: string | null }>();
@@ -284,17 +325,20 @@ export class AgyAccounts {
   /** 每个账号的缓存代数：重新登录 / 移除时递增，早于它启动的刷新返回时丢弃 */
   private readonly gen = new Map<string, number>();
   private readonly probing = new Map<string, Promise<void>>();
+  private readonly testing = new Map<string, Promise<AgyTestResult>>();
   private readonly activeProbes = new Set<ChildProcess>();
   /** 正在运行或挂起的探测清理任务（用于 dispose 与删目录前避让，不阻塞结果返回） */
   private readonly pendingCleanups = new Set<Promise<void>>();
   private readonly dirCleanups = new Map<string, Set<Promise<void>>>();
   private readonly pendingProbeCleanups = new Set<() => void>();
   private readonly liveRetryCancels = new Set<() => void>();
+  private readonly resetProbe: AgyResetProbeScheduler;
   private disposed = false;
   private readonly now: () => number;
   private readonly resolveFn: () => string | null;
   private readonly loginTimeoutMs: number;
   private readonly probeTimeoutMs: number;
+  private readonly testTimeoutMs: number;
   private readonly liveRetryDelaysMs: readonly number[];
 
   constructor(private readonly deps: AgyAccountsDeps) {
@@ -302,7 +346,17 @@ export class AgyAccounts {
     this.resolveFn = deps.resolveAgy ?? resolveAgy;
     this.loginTimeoutMs = deps.loginTimeoutMs ?? LOGIN_TIMEOUT_MS;
     this.probeTimeoutMs = deps.probeTimeoutMs ?? PROBE_TIMEOUT_MS;
+    this.testTimeoutMs = deps.testTimeoutMs ?? TEST_TIMEOUT_MS;
     this.liveRetryDelaysMs = deps.liveRetryDelaysMs ?? DEFAULT_LIVE_RETRY_DELAYS_MS;
+    this.resetProbe = new AgyResetProbeScheduler({
+      testAccount: (id) => this.runTestAccount(id, false),
+      readQuota: (id) => this.refreshQuotaNow(id),
+      getCachedQuota: (id) => this.cache.get(id)?.quota ?? null,
+      onChanged: () => this.deps.onChanged?.(),
+      now: this.now,
+      setTimer: deps.setTimer,
+      clearTimer: deps.clearTimer,
+    });
   }
 
   private get s() {
@@ -367,10 +421,17 @@ export class AgyAccounts {
     return true;
   }
 
-  /** 启动时调用：对齐当前账号，并清理遗留的未登记临时目录 */
+  /** 启动时调用：对齐当前账号，清理遗留临时目录，并恢复已开启的重置探测计划 */
   init(): void {
     if (this.syncActive()) this.deps.store.save();
     this.cleanupOrphanDirs();
+    if (this.installed()) {
+      for (const a of this.s.list) {
+        if (hasTokenFile(a.dir) && readResetProbeEnabled(a.dir)) {
+          this.resetProbe.setEnabled(a.id, true);
+        }
+      }
+    }
   }
 
   /**
@@ -466,6 +527,10 @@ export class AgyAccounts {
     const { kept, hiddenIds } = this.partition({ probe: opts.probe !== false, refresh: opts.refresh });
     for (const e of kept) if (this.deps.store.isAccountDisabled('agy', e.id)) e.disabled = true;
     for (const e of kept) e.showInQuota = this.deps.store.isShownInQuota('agy', e.id);
+    for (const e of kept) {
+      const rp = this.resetProbe.statusOf(e.id);
+      if (rp) e.resetProbe = rp;
+    }
     const defId = effectiveDefaultAccount(this.deps.store.state.delegateDefaultAccounts.agy, kept);
     for (const e of kept) if (e.id === defId) e.delegateDefault = true;
     return {
@@ -815,6 +880,316 @@ export class AgyAccounts {
     return fetchAgyStatus(port, STATUS_TIMEOUT_MS, this.now()).catch(() => null);
   }
 
+  /** 立即读取某账号最新额度（不走 TTL，优先存活委派进程，否则起一次性 probeDir），同时更新缓存 */
+  private async refreshQuotaNow(id: string): Promise<AgyQuota | null> {
+    if (this.disposed || !this.installed()) return null;
+    const acc = this.find(id);
+    if (!acc || !hasTokenFile(acc.dir)) return null;
+    const g = this.gen.get(id) ?? 0;
+    const pids = this.deps.livePids?.(id) ?? [];
+    if (pids.length > 0) {
+      const st = await this.readLiveStatus(acc.dir, pids);
+      if (st) {
+        this.applyStatus(id, acc.dir, g, { ok: true, email: st.email, quota: st.quota });
+        return st.quota ?? null;
+      }
+    }
+    const res = await this.probeDir(acc.dir);
+    if (res.kind === 'ok') {
+      this.applyStatus(id, acc.dir, g, { ok: true, plan: res.plan, email: res.email ?? null, quota: res.quota ?? null });
+      return res.quota ?? null;
+    }
+    return null;
+  }
+
+  /**
+   * 一次性连通性测试（不复用 probeDir 的 TTL 缓存，disabled 账号也允许，同账号并发去重）：
+   * 起 agy acp → initialize → session/new → 挑最便宜的 Gemini 组低强度模型 → session/set_model →
+   * 发固定英文短问候 → 收集回复并回读最新额度 → 杀进程并清理 conversations/brain 垃圾。
+   */
+  testAccount(id: string): Promise<AgyTestResult> {
+    return this.runTestAccount(id, true);
+  }
+
+  private runTestAccount(id: string, manual: boolean): Promise<AgyTestResult> {
+    const acc = this.find(id);
+    if (!acc) return Promise.reject(new HttpError(404, '账号不存在'));
+    const agyPath = this.resolveFn();
+    if (!agyPath) return Promise.reject(new HttpError(503, '没有安装 Antigravity CLI（agy）'));
+    if (!hasTokenFile(acc.dir)) return Promise.reject(new HttpError(400, '该账号还没有登录'));
+
+    const existing = this.testing.get(id);
+    if (existing) return existing;
+
+    const dir = acc.dir;
+    const ref: AgyAccountRef = { id: acc.id, dir: acc.dir, label: acc.label };
+    const g = this.gen.get(id) ?? 0;
+    const p = this.execTestAccount(agyPath, id, dir, ref, g)
+      .then((res) => {
+        if (manual && !this.disposed) this.resetProbe.noteManualTest(id, res);
+        return res;
+      })
+      .finally(() => {
+        if (this.testing.get(id) === p) this.testing.delete(id);
+      });
+    this.testing.set(id, p);
+    return p;
+  }
+
+  private execTestAccount(
+    agyPath: string,
+    id: string,
+    dir: string,
+    ref: AgyAccountRef,
+    gen: number,
+  ): Promise<AgyTestResult> {
+    const startMs = this.now();
+    const cwd = os.tmpdir();
+    ensureAgyDelegateAgent(agyGeminiDir(dir));
+    const args = ['acp', '--dangerously-skip-permissions', '--agent', AGY_DELEGATE_AGENT_NAME, ...agyAccountArgs(dir)];
+    const logDir = path.join(dir, 'log');
+    const env = agyAccountEnv(dir);
+    let proc: ChildProcess;
+    try {
+      proc = (this.deps.spawnProbe ?? defaultSpawnProbe)(agyPath, args, env, cwd);
+    } catch (e) {
+      return Promise.resolve({
+        ok: false,
+        model: '',
+        ms: Math.max(0, this.now() - startMs),
+        error: `无法启动 agy：${e instanceof Error ? e.message : String(e)}`,
+        quota: this.cache.get(id)?.quota ?? null,
+      });
+    }
+    this.activeProbes.add(proc);
+
+    return new Promise<AgyTestResult>((resolve) => {
+      let settled = false;
+      let closed = false;
+      let cleanupStarted = false;
+      let probedSid: string | null = null;
+      let plan: string | null = null;
+      let currentModelId: string | null = null;
+      let chosenModel = '';
+      let actualModel = '';
+      let replyText = '';
+      let cleanupFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+      const splitter = new LineSplitter();
+
+      const runCleanup = () => {
+        if (cleanupStarted) return;
+        cleanupStarted = true;
+        if (cleanupFallbackTimer) {
+          clearTimeout(cleanupFallbackTimer);
+          cleanupFallbackTimer = null;
+        }
+        this.pendingProbeCleanups.delete(forceCleanup);
+        if (probedSid && isSessionUuid(probedSid)) {
+          const sid = probedSid;
+          void this.trackCleanup(dir, () => safeCleanupProbeSession(dir, sid));
+        }
+      };
+
+      const scheduleCleanupAfterExit = () => {
+        if (!(probedSid && isSessionUuid(probedSid))) {
+          this.pendingProbeCleanups.delete(forceCleanup);
+          return;
+        }
+        if (closed || proc.exitCode !== null || proc.signalCode !== null) {
+          runCleanup();
+          return;
+        }
+        proc.once('close', () => runCleanup());
+        cleanupFallbackTimer = setTimeout(() => runCleanup(), PROBE_CLEANUP_FALLBACK_MS);
+        cleanupFallbackTimer.unref?.();
+      };
+
+      const forceCleanup = () => {
+        this.activeProbes.delete(proc);
+        killProc(proc);
+        scheduleCleanupAfterExit();
+      };
+      this.pendingProbeCleanups.add(forceCleanup);
+
+      proc.once('close', () => {
+        closed = true;
+        this.activeProbes.delete(proc);
+      });
+
+      const writeMsg = (msg: Json) => {
+        try {
+          proc.stdin?.write(JSON.stringify(msg) + '\n');
+        } catch { /* 由 close 处理 */ }
+      };
+
+      const finish = (r: AgyTestResult) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.activeProbes.delete(proc);
+        killProc(proc);
+        scheduleCleanupAfterExit();
+        resolve(r);
+      };
+
+      const failImmediate = (error: string) => {
+        finish({
+          ok: false,
+          model: actualModel || chosenModel,
+          ms: Math.max(0, this.now() - startMs),
+          error,
+          quota: this.cache.get(id)?.quota ?? null,
+        });
+      };
+
+      const sendPrompt = () => {
+        writeMsg({
+          jsonrpc: '2.0',
+          id: 4,
+          method: 'session/prompt',
+          params: { sessionId: probedSid, prompt: [{ type: 'text', text: AGY_TEST_PROMPT }] },
+        });
+      };
+
+      const timer = setTimeout(
+        () => failImmediate(`测试超时（${Math.round(this.testTimeoutMs / 1000)}s）`),
+        this.testTimeoutMs,
+      );
+      timer.unref?.();
+
+      proc.stdin?.on('error', () => {});
+      proc.stderr?.on('data', (d: Buffer | string) => {
+        if (/Authentication required/i.test(d.toString())) failImmediate('登录已失效，请重新登录');
+      });
+
+      const handleLine = (line: string) => {
+        if (settled) return;
+        let m: Json;
+        try {
+          m = JSON.parse(line);
+        } catch {
+          return;
+        }
+        if (!m || typeof m !== 'object') return;
+
+        // 通知：收集回复文字
+        if (m.method === 'session/update') {
+          if (probedSid && m.params?.sessionId === probedSid) {
+            const u = m.params?.update;
+            if (u?.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text' && typeof u.content.text === 'string') {
+              replyText += u.content.text;
+            }
+          }
+          return;
+        }
+        // agent -> client 请求：测试流程不执行工具，直接回方法未实现避免挂起
+        if (typeof m.method === 'string' && m.id !== undefined && m.id !== null) {
+          writeMsg({ jsonrpc: '2.0', id: m.id, error: { code: -32601, message: `Method not found: ${m.method}` } });
+          return;
+        }
+
+        const rid = typeof m.id === 'string' && /^\d+$/.test(m.id) ? Number(m.id) : m.id;
+        if (rid === 1) {
+          if (m.error) return failImmediate(formatRpcError('初始化失败', m.error));
+          writeMsg({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd, mcpServers: [] } });
+        } else if (rid === 2) {
+          if (m.error) return failImmediate(formatRpcError('建立会话失败', m.error));
+          const sid = typeof m.result?.sessionId === 'string' && m.result.sessionId ? m.result.sessionId : null;
+          if (!sid) return failImmediate('建立会话失败：未返回 sessionId');
+          probedSid = sid;
+          const tier = m.result?._meta?.antigravity?.tier;
+          plan = typeof tier?.name === 'string' && tier.name.trim() ? tier.name.trim() : null;
+          const available = parseAvailable(m.result?.models);
+          currentModelId = typeof m.result?.models?.currentModelId === 'string' && m.result.models.currentModelId
+            ? m.result.models.currentModelId
+            : null;
+          chosenModel = pickAgyTestModel(available, currentModelId) ?? '';
+          if (chosenModel && chosenModel !== currentModelId) {
+            writeMsg({ jsonrpc: '2.0', id: 3, method: 'session/set_model', params: { sessionId: sid, modelId: chosenModel } });
+          } else {
+            actualModel = chosenModel || currentModelId || '';
+            sendPrompt();
+          }
+        } else if (rid === 3) {
+          if (m.error) {
+            if (currentModelId && currentModelId !== chosenModel) {
+              actualModel = currentModelId;
+              sendPrompt();
+              return;
+            }
+            return failImmediate(formatRpcError('切换模型失败', m.error));
+          }
+          actualModel = chosenModel;
+          sendPrompt();
+        } else if (rid === 4) {
+          const trimmedReply = replyText.trim();
+          const reply = trimmedReply ? trimmedReply.slice(0, TEST_REPLY_MAX) : undefined;
+          let error: string | undefined;
+          if (m.error) {
+            error = formatRpcError('请求失败', m.error);
+          } else {
+            const quotaErr = agyQuotaError(replyText, ref);
+            const upstreamErr = agyUpstreamError(replyText);
+            if (quotaErr) error = quotaErr;
+            else if (upstreamErr) error = upstreamErr;
+          }
+          const ok = !error;
+          const ms = Math.max(0, this.now() - startMs);
+          // 进程还活着：回读最新额度并更新 list 缓存，再结束进程
+          void this.readStatus(logDir, proc.pid).then((st) => {
+            if (st || plan) {
+              this.applyStatus(id, dir, gen, {
+                ok: true,
+                plan,
+                email: st?.email ?? null,
+                quota: st?.quota ?? null,
+              });
+            }
+            const quota = st?.quota ?? this.cache.get(id)?.quota ?? null;
+            finish({
+              ok,
+              model: actualModel || chosenModel,
+              ms,
+              ...(reply ? { reply } : {}),
+              ...(error ? { error } : {}),
+              quota,
+            });
+          });
+        }
+      };
+
+      proc.stdout?.on('data', (d: Buffer | string) => {
+        for (const line of splitter.push(d)) handleLine(line);
+      });
+      proc.on('error', () => failImmediate('测试进程启动失败'));
+      proc.on('close', () => {
+        for (const line of splitter.flush()) handleLine(line);
+        if (!settled) failImmediate('测试进程异常退出');
+      });
+
+      writeMsg({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: 1,
+          clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+          clientInfo: { name: 'cosyee', version: '1' },
+        },
+      });
+    });
+  }
+
+  /** 开关某账号的 5h 窗口重置探测，持久化到账号目录并立即重算调度计划 */
+  setResetProbe(id: string, enabled: boolean): AgyAccountList {
+    const a = this.find(id);
+    if (!a) throw new HttpError(404, '账号不存在');
+    if (enabled && !hasTokenFile(a.dir)) throw new HttpError(400, '该账号还没有登录');
+    writeResetProbeEnabled(a.dir, enabled);
+    this.resetProbe.setEnabled(id, enabled);
+    return this.list({ probe: false });
+  }
+
   /** 切换当前账号：只影响新的委派任务，不停任何进程 */
   switchTo(id: string): Promise<void> {
     return this.serial(async () => {
@@ -855,6 +1230,7 @@ export class AgyAccounts {
     this.deps.store.clearAccountDisabled('agy', id);
     this.bumpGen(id);
     this.cache.delete(id);
+    this.resetProbe.remove(id);
     this.syncActive();
   }
 
@@ -1136,9 +1512,10 @@ export class AgyAccounts {
     } catch { /* 留着也无害，下次启动超过 1 小时会被清理 */ }
   }
 
-  /** 服务关闭时：结束进行中的登录与探测进程，并触发探测残留清理 */
+  /** 服务关闭时：结束进行中的登录与探测进程，停止重置探测调度，并触发探测残留清理 */
   dispose(): void {
     this.disposed = true;
+    this.resetProbe.dispose();
     for (const cancel of [...this.liveRetryCancels]) cancel();
     this.liveRetryCancels.clear();
     if (this.login && this.busy()) {
